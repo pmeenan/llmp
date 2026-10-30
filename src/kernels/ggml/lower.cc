@@ -52,6 +52,7 @@
 #include "kernels/ggml/mxfp8_cutlass.h"
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/set_rows_group.h"
+#include "kernels/ggml/sinkhorn.h"
 #include "kernels/ggml/tensors.h"
 #include "kernels/ggml/validate.h"
 #include "kernels/ggml/validate_ext.h"
@@ -1707,7 +1708,7 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
     case Op::kHcMix: {
       const auto p = n.Params<ir::HcParams>();
       if (p.mix != ir::HcMixKind::kSinkhorn || p.streams != 4 || p.iterations < 1 ||
-          p.iterations > 100 || (p.mix_offset != 0 && p.mix_offset != 8) ||
+          p.iterations > INT32_MAX || (p.mix_offset != 0 && p.mix_offset != 8) ||
           (p.scale_index != 0 && p.scale_index != 2))
         return Refused("native HC combination requires four-stream Sinkhorn");
       return ggml_dsv4_hc_comb(c_, s[0], s[1], s[2], p.eps,
@@ -2385,6 +2386,22 @@ std::expected<void, KernelFailure> Lowering::MakeNode(NodeId id) {
       elided_.emplace_back(conv, result);
       return {};
     }
+    case Op::kHcMix:
+      if (Selected(id) == kSinkhornName) {
+        const auto p = n.Params<ir::HcParams>();
+        auto* node = Sinkhorn(c_, made_.at(n.src[0].v), made_.at(n.src[1].v), made_.at(n.src[2].v),
+                              {.streams = p.streams,
+                               .iterations = p.iterations,
+                               .mix_offset = p.mix_offset,
+                               .scale_index = p.scale_index,
+                               .eps = p.eps});
+        if (node == nullptr) return Refused("selected Sinkhorn geometry differs");
+        if (auto valid = Matches(p_.tensor(n.out[0]), node, "Sinkhorn"); !valid) return valid;
+        made_.at(n.out[0].v) = node;
+        Node(node, id);
+        return {};
+      }
+      break;
     case Op::kRoute:
       return MakeRoute(id, n);
     case Op::kExpertReduce:
@@ -5758,6 +5775,9 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           break;
         case LlmpOp::kDsv4Compress:
           valid = CheckDsv4Compress(node);
+          break;
+        case LlmpOp::kSinkhorn:
+          valid = CheckSinkhorn(node);
           break;
         case LlmpOp::kDsv4HcMix:
           valid = CheckDsv4HcMix(node);

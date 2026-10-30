@@ -134,6 +134,7 @@ enum class LlmpOp : std::uint8_t {
   kDsv4Compress,
   kGdnStep,
   kGdnGates,
+  kSinkhorn,
   kDsv4LidTopK,
   kDsv4SparseMask,
   kDsv4WeightedReduce,

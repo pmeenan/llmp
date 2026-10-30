@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <limits>
 #include <memory>
@@ -32,6 +33,7 @@
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/lower.h"
 #include "kernels/ggml/plan_step.h"
+#include "kernels/ggml/sinkhorn.h"
 #include "kernels/ggml/tensors.h"
 #include "kernels/ggml/validate.h"
 #include "kernels/ggml/validate_ext.h"
@@ -1245,7 +1247,7 @@ TEST(GgmlLowerDsv4Test, SinkhornHcMixKeepsUnsupportedFormsOnTheirPrimitiveFallba
     co::StepGraph step{.graph = std::move(*graph), .inputs = inputs, .weights = {}, .state = {}};
     std::vector<ex::Implementation> declarations;
     for (auto d : kg::PlanningImplementations()) {
-      if (control == 6 && d.name == kg::kHcCombName) continue;
+      if (control == 6 && (d.name == kg::kHcCombName || d.name == kg::kSinkhornName)) continue;
       declarations.push_back(std::move(d));
     }
     auto registry = ex::Registry::Create(std::move(declarations));
@@ -1268,6 +1270,10 @@ TEST(GgmlLowerDsv4Test, SinkhornHcMixKeepsUnsupportedFormsOnTheirPrimitiveFallba
         std::ranges::count_if(lowered->plan.steps,
                               [](const auto& s) { return s.implementation == kg::kHcCombName; }),
         native ? 1 : 0);
+    EXPECT_EQ(
+        std::ranges::count_if(lowered->plan.steps,
+                              [](const auto& s) { return s.implementation == kg::kSinkhornName; }),
+        control == 5 || control == 7 ? 1 : 0);
     if (native) {
       ASSERT_EQ(lowered->plan.steps.size(), 1U);
       const auto* node = lowered->plan.steps[0].nodes[0];
@@ -1332,11 +1338,12 @@ TEST(GgmlLowerDsv4Test, SinkhornHcMixAdmissionAndBoundLaunchKeepTheirOwnGuards) 
       EXPECT_FALSE(cap->accepts(query));
       operands = packed;
     }
-    for (const std::uint32_t iterations : {0U, 1U, 100U, 101U, UINT32_MAX}) {
+    for (const std::uint32_t iterations :
+         {0U, 1U, 100U, 101U, std::uint32_t{INT32_MAX}, UINT32_MAX}) {
       auto changed = p;
       changed.iterations = iterations;
       params = ir::ToBytes(changed);
-      EXPECT_EQ(cap->accepts(query), iterations >= 1 && iterations <= 100);
+      EXPECT_EQ(cap->accepts(query), iterations >= 1 && iterations <= INT32_MAX);
     }
     for (const float eps : {-1.0F, 0.0F, std::numeric_limits<float>::infinity(),
                             std::numeric_limits<float>::quiet_NaN()}) {
@@ -1355,6 +1362,195 @@ TEST(GgmlLowerDsv4Test, SinkhornHcMixAdmissionAndBoundLaunchKeepTheirOwnGuards) 
     EXPECT_FALSE(kg::CheckHcComb(out));
     out->data = output_address;
     EXPECT_TRUE(kg::CheckHcComb(out));
+  }
+}
+
+TEST(GgmlLowerDsv4Test, GenericSinkhornChecksFullParametersDescriptorsAndContainedViews) {
+  using llmp::format::Encoding;
+  const auto* cap = kg::CapabilityOf(kg::kSinkhornName);
+  ASSERT_NE(cap, nullptr);
+  for (const std::uint32_t hc : {1U, 3U, 4U, 65U, 257U}) {
+    const auto count = std::uint64_t{hc} * hc + 2 * hc;
+    auto arena = kg::TensorArena::Create(8);
+    ASSERT_TRUE(arena);
+    auto* context = arena->context();
+    std::uint64_t address = 1ULL << 40;
+    const auto bind = [&](ggml_tensor* t) {
+      kg::TensorArena::Bind(t, address);
+      address += 1ULL << 40;
+      return t;
+    };
+    auto* mixes =
+        bind(ggml_new_tensor_2d(context, GGML_TYPE_F32, static_cast<std::int64_t>(count), 3));
+    auto* scale = bind(ggml_new_tensor_1d(context, GGML_TYPE_F32, 3));
+    auto* base = bind(ggml_new_tensor_1d(context, GGML_TYPE_F32, static_cast<std::int64_t>(count)));
+    for (const std::uint32_t iterations :
+         {1U, 101U, 1025U, std::uint32_t{INT32_MAX} + 1, UINT32_MAX}) {
+      kg::SinkhornParams params{.streams = hc, .iterations = iterations, .eps = 1e-6F};
+      // These extreme iteration values are inspected, never executed.
+      auto* node = kg::Sinkhorn(context, mixes, scale, base, params);
+      ASSERT_NE(node, nullptr);
+      bind(node);
+      ASSERT_TRUE(kg::CheckSinkhorn(node));
+      EXPECT_EQ(kg::SinkhornParamsOf(node).iterations, iterations);
+      const std::array<const ggml_tensor*, 4> tensors{mixes, scale, base, node};
+      std::array<ex::OperandFormat, 4> operands{};
+      for (std::size_t i = 0; i < operands.size(); ++i) {
+        operands[i].operand = i == 3 ? ex::kOutputOperand : static_cast<std::uint8_t>(i);
+        operands[i].encoding = Encoding::kF32;
+        operands[i].memory = ex::OperandMemory{};
+        for (std::size_t d = 0; d < 4; ++d) {
+          operands[i].ne[d] = static_cast<std::uint64_t>(tensors[i]->ne[d]);
+          operands[i].memory->nb[d] = tensors[i]->nb[d];
+        }
+      }
+      const ir::HcParams hp{.mix = ir::HcMixKind::kSinkhorn,
+                            .streams = hc,
+                            .iterations = iterations,
+                            .eps = params.eps};
+      const auto bytes = ir::ToBytes(hp);
+      const ex::CapabilityQuery q{
+          .op = cap->op, .operands = operands, .arch = 121, .params = bytes};
+      EXPECT_TRUE(cap->accepts(q));
+      for (std::size_t i = 0; i < operands.size(); ++i) {
+        const auto original = operands[i];
+        operands[i].memory.reset();
+        EXPECT_FALSE(cap->accepts(q));
+        operands[i] = original;
+        operands[i].memory->nb[3] += 4;  // dead dimensions still obey the native contract
+        EXPECT_FALSE(cap->accepts(q));
+        operands[i] = original;
+        operands[i].memory->view_offset = 2;
+        EXPECT_FALSE(cap->accepts(q));
+        operands[i] = original;
+        operands[i].memory->root_alignment = 2;
+        EXPECT_FALSE(cap->accepts(q));
+        operands[i] = original;
+        operands[i].memory->view_offset = UINT64_MAX - 3;
+        EXPECT_FALSE(cap->accepts(q));
+        operands[i] = original;
+        operands[i].encoding = Encoding::kBF16;
+        EXPECT_FALSE(cap->accepts(q));
+        operands[i] = original;
+      }
+      const auto saved = node->data;
+      for (const auto* source : {mixes, scale, base}) {
+        node->data = source->data;
+        EXPECT_FALSE(kg::CheckSinkhorn(node));
+      }
+      node->data = reinterpret_cast<void*>(UINTPTR_MAX - 3);
+      EXPECT_FALSE(kg::CheckSinkhorn(node));
+      node->data = static_cast<char*>(saved) + 2;
+      EXPECT_FALSE(kg::CheckSinkhorn(node));
+      node->data = saved;
+    }
+  }
+  const kg::SinkhornParams valid{.streams = 3, .iterations = 5};
+  EXPECT_FALSE(kg::SinkhornShape(15, 0, 3, valid));
+  EXPECT_FALSE(kg::SinkhornShape(15, UINT64_MAX, 3, valid));
+  EXPECT_FALSE(kg::SinkhornShape(UINT64_MAX, 1, 3, valid));
+  EXPECT_FALSE(kg::SinkhornShape(15, 1, UINT64_MAX, valid));
+  EXPECT_FALSE(kg::SinkhornShape(UINT64_MAX, 1, 3, {.streams = UINT32_MAX, .iterations = 1}));
+  EXPECT_FALSE(kg::SinkhornShape(15, 1, 3, {.streams = 0, .iterations = 1}));
+  EXPECT_FALSE(kg::SinkhornShape(15, 1, 3, {.streams = 3, .iterations = 0}));
+  EXPECT_FALSE(
+      kg::SinkhornShape(15, 1, 3, {.streams = 3, .iterations = 1, .mix_offset = UINT32_MAX}));
+  EXPECT_FALSE(
+      kg::SinkhornShape(15, 1, 3, {.streams = 3, .iterations = 1, .scale_index = UINT32_MAX}));
+  EXPECT_TRUE(kg::SinkhornShape(9, 1, 1, valid));
+  EXPECT_TRUE(kg::SinkhornShape(15, 1, 3, valid));
+  for (const float eps :
+       {-1.0F, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+    auto changed = valid;
+    changed.eps = eps;
+    EXPECT_FALSE(kg::SinkhornShape(15, 1, 3, changed));
+  }
+  auto arena = kg::TensorArena::Create(8);
+  ASSERT_TRUE(arena);
+  auto* c = arena->context();
+  auto* root = ggml_new_tensor_1d(c, GGML_TYPE_F32, 46);
+  kg::TensorArena::Bind(root, 1ULL << 40);
+  auto* mixes = ggml_view_2d(c, root, 15, 3, 60, 4);
+  kg::TensorArena::Bind(mixes, (1ULL << 40) + 4);
+  auto* scale = ggml_new_tensor_1d(c, GGML_TYPE_F32, 3);
+  auto* base = ggml_new_tensor_1d(c, GGML_TYPE_F32, 15);
+  kg::TensorArena::Bind(scale, 2ULL << 40);
+  kg::TensorArena::Bind(base, 3ULL << 40);
+  auto* node = kg::Sinkhorn(c, mixes, scale, base, valid);
+  ASSERT_NE(node, nullptr);
+  kg::TensorArena::Bind(node, 4ULL << 40);
+  EXPECT_TRUE(kg::CheckSinkhorn(node));
+  root->ne[0] = 45;  // the view's final element is outside its actual parent extent
+  EXPECT_FALSE(kg::CheckSinkhorn(node));
+  root->ne[0] = 46;
+  mixes->data = static_cast<char*>(mixes->data) + 4;
+  EXPECT_FALSE(kg::CheckSinkhorn(node));
+  EXPECT_EQ(kg::Sinkhorn(c, mixes, scale, base, {.streams = UINT32_MAX, .iterations = 1}), nullptr);
+}
+
+TEST(GgmlLowerDsv4Test, GenericSinkhornSelectionFundsExactlyItsOutputAndRefusesShortStorage) {
+  using llmp::format::Encoding;
+  for (const std::uint32_t hc : {3U, 4U, 65U}) {
+    for (const std::uint32_t iterations : {1U, 101U, UINT32_MAX}) {
+      SCOPED_TRACE(hc);
+      SCOPED_TRACE(iterations);
+      ir::Builder b;
+      b.SetOwner(0);
+      const auto count = std::uint64_t{hc} * hc + 2 * hc;
+      const auto mixes = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({count, 3})));
+      const auto scale = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({3})));
+      const auto base = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({count})));
+      const auto output = b.HcMix(
+          mixes, scale, base,
+          {.mix = ir::HcMixKind::kSinkhorn, .streams = hc, .iterations = iterations, .eps = 1e-6F});
+      b.Output(output);
+      auto graph = std::move(b).Finish();
+      ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+      co::StepGraph step{.graph = std::move(*graph), .inputs = {}, .weights = {}, .state = {}};
+      const std::vector staged{mixes, scale, base};
+      for (const auto t : staged)
+        step.inputs.push_back({.tensor = t, .kind = co::InputKind::kFeatures});
+      const pl::StepShape shape{.segments = {{.rows = 3, .outputs = 0, .want_head = false}}};
+      auto registry = Registry();
+      auto plan = pl::Plan(step.graph.Clone(), registry, {.device_class = "sm_121", .arch = 121},
+                           {}, {.staged = staged, .written = kg::WrittenBytes, .shape = &shape});
+      ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
+      ASSERT_EQ(plan->steps.size(), 1U);
+      const bool legacy = hc == 4 && iterations <= INT32_MAX;
+      EXPECT_EQ(registry.at(plan->steps[0].implementation).name,
+                legacy ? kg::kHcCombName : kg::kSinkhornName);
+      // WrittenBytes is an extra-storage override; zero keeps the ordinary
+      // packed root. All four roots overlap in lifetime at this one step.
+      EXPECT_EQ(kg::WrittenBytes(plan->graph, output), 0U);
+      const auto output_bytes = pl::RootBytes(plan->graph.tensor(output));
+      ASSERT_TRUE(output_bytes);
+      EXPECT_EQ(*output_bytes, std::uint64_t{hc} * hc * 3 * sizeof(float));
+      std::uint64_t funded = 0;
+      for (const auto tensor : {mixes, scale, base, output}) {
+        const auto bytes = pl::RootBytes(plan->graph.tensor(tensor));
+        ASSERT_TRUE(bytes);
+        funded += (*bytes + 255) / 256 * 256;
+      }
+      EXPECT_EQ(plan->placement.offsets.size(), 4U);
+      EXPECT_EQ(plan->placement.extent, funded);
+      kn::Addresses addresses{.weight = {},
+                              .weight_rows = {},
+                              .state = {},
+                              .save = {},
+                              .activations = 1ULL << 40,
+                              .activation_bytes = plan->placement.extent};
+      auto lowered = kg::LowerStep({*plan, step, shape, addresses, 256}, registry, Device());
+      ASSERT_TRUE(lowered) << (lowered ? "" : lowered.error().detail);
+      ASSERT_EQ(lowered->plan.steps.size(), 1U);
+      auto* node = lowered->plan.steps[0].nodes[0];
+      EXPECT_EQ(ggml_nbytes(node), std::uint64_t{hc} * hc * 3 * sizeof(float));
+      if (!legacy) {
+        EXPECT_TRUE(kg::CheckSinkhorn(node));
+        EXPECT_EQ(kg::SinkhornParamsOf(node).iterations, iterations);
+      }
+      --addresses.activation_bytes;
+      EXPECT_FALSE(kg::LowerStep({*plan, step, shape, addresses, 256}, registry, Device()));
+    }
   }
 }
 

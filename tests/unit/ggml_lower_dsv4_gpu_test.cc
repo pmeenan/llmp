@@ -47,9 +47,11 @@
 #include "kernels/ggml/lower.h"
 #include "kernels/ggml/ops.h"
 #include "kernels/ggml/ops_ext.h"
+#include "kernels/ggml/sinkhorn.h"
 #include "kernels/ggml/step_program.h"
 #include "kernels/ggml/validate.h"
 #include "kernels/ggml/validate_ext.h"
+#include "kernels/reference/exec.h"
 #include "planner/pattern.h"
 #include "planner/plan.h"
 #include "platform/host_probe.h"
@@ -1643,6 +1645,229 @@ TEST_F(GgmlLowerDsv4Gpu, SinkhornPrimitiveMatchesNativeHelperAndChangedInputCapt
       }
     }
   }
+}
+
+TEST_F(GgmlLowerDsv4Gpu, GenericSinkhornMatchesReferenceDecompositionAndJoinedReplay) {
+  // This registry forces the generic competitor even at the qualified
+  // four-stream shape; the normal registry still selects the old helper.
+  std::vector<ex::Implementation> generic_declarations, portable_declarations;
+  for (auto implementation : kg::Implementations()) {
+    if (implementation.name == kg::kHcCombName) continue;
+    generic_declarations.push_back(implementation);
+    if (implementation.name != kg::kSinkhornName)
+      portable_declarations.push_back(std::move(implementation));
+  }
+  auto generic = ex::Registry::Create(std::move(generic_declarations));
+  auto portable = ex::Registry::Create(std::move(portable_declarations));
+  ASSERT_TRUE(generic);
+  ASSERT_TRUE(portable);
+  struct Case {
+    std::uint32_t streams, rows, iterations;
+    // 0: packed pre/post/matrix; 1: matrix only; 2: explicit offsets.
+    unsigned form;
+    float eps;
+  };
+  for (const auto test :
+       std::array{Case{1, 1, 1, 1, 0.0F}, Case{2, 3, 1025, 0, 1e-6F}, Case{3, 3, 2, 2, 1e-5F},
+                  Case{4, 9, 20, 0, 1e-6F}, Case{5, 3, 101, 1, 1e-6F}, Case{8, 1, 5, 2, 1e-5F},
+                  Case{17, 3, 2, 0, -0.0F}, Case{33, 3, 1, 1, 1e-6F}, Case{65, 1, 2, 2, 1e-6F},
+                  Case{257, 1, 1, 0, 1e-6F}}) {
+    SCOPED_TRACE(test.streams);
+    SCOPED_TRACE(test.rows);
+    SCOPED_TRACE(test.iterations);
+    const std::uint64_t hc = test.streams;
+    const auto offset = test.form == 0 ? 2 * hc : (test.form == 1 ? 0 : 3);
+    const auto count = hc * hc + offset;
+    const std::uint64_t scales = test.form == 1 ? 1 : 3;
+    ir::Builder b;
+    b.SetJoined();
+    const auto mixes = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({count, test.rows})));
+    const auto scale = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({scales})));
+    const auto base = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({count})));
+    const auto comb = b.HcMix(mixes, scale, base,
+                              {.mix = ir::HcMixKind::kSinkhorn,
+                               .streams = test.streams,
+                               .iterations = test.iterations,
+                               .eps = test.eps,
+                               .mix_offset = static_cast<std::uint16_t>(test.form == 2 ? 3 : 0),
+                               .scale_index = static_cast<std::uint16_t>(test.form == 2 ? 1 : 0)});
+    b.Output(comb);
+    b.Output(b.Scale(comb, 0.5F));
+    if (test.rows > 1) {
+      for (std::uint8_t owner = 0; owner < 2; ++owner) {
+        b.SetOwner(owner);
+        const auto shape = ir::ShapeOf({hc, hc, owner == 0 ? 1 : test.rows - 1});
+        const auto part = b.View(comb, shape, ir::NaturalStrides(ir::Dense(Encoding::kF32, shape)),
+                                 owner == 0 ? 0 : hc * hc * sizeof(float));
+        b.Output(b.Scale(part, 0.25F));
+      }
+    }
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+    auto reference = llmp::kernels::reference::Executor::Create(*graph);
+    ASSERT_TRUE(reference) << (reference ? "" : reference.error().detail);
+    pl::StepShape shape{.segments = {{.rows = 1, .outputs = 0, .want_head = false}}};
+    if (test.rows > 1)
+      shape.segments.push_back(
+          {.slot = 1, .rows = test.rows - 1, .outputs = 0, .want_head = false});
+    const std::vector<co::StepInput> inputs{{.tensor = mixes, .kind = co::InputKind::kFeatures},
+                                            {.tensor = scale, .kind = co::InputKind::kFeatures},
+                                            {.tensor = base, .kind = co::InputKind::kFeatures}};
+    auto generic_graph = graph->Clone();
+    auto portable_graph = graph->Clone();
+    ASSERT_TRUE(generic_graph);
+    ASSERT_TRUE(portable_graph);
+    auto* selected = Lower(std::move(*generic_graph), inputs, shape, &*generic);
+    ASSERT_NE(selected, nullptr);
+    EXPECT_EQ(std::ranges::count_if(
+                  selected->plan.steps,
+                  [](const auto& step) { return step.implementation == kg::kSinkhornName; }),
+              1);
+    auto* decomposed = Lower(std::move(*portable_graph), inputs, shape, &*portable);
+    ASSERT_NE(decomposed, nullptr);
+    EXPECT_EQ(std::ranges::count_if(decomposed->plan.steps,
+                                    [](const auto& step) {
+                                      return step.implementation == kg::kSinkhornName ||
+                                             step.implementation == kg::kHcCombName;
+                                    }),
+              0);
+    for (unsigned revision = 0; revision < 2; ++revision) {
+      SCOPED_TRACE(revision);
+      const auto values = Values(count * test.rows, 0.2F + 0.1F * static_cast<float>(revision));
+      const auto biases = Values(count, 0.01F + 0.01F * static_cast<float>(revision));
+      const auto multipliers =
+          std::vector<float>(scales, 0.7F + 0.2F * static_cast<float>(revision));
+      ASSERT_TRUE(reference->BindValues(mixes, values));
+      ASSERT_TRUE(reference->BindValues(scale, multipliers));
+      ASSERT_TRUE(reference->BindValues(base, biases));
+      ASSERT_TRUE(reference->Run());
+      for (auto* step : {selected, decomposed}) {
+        Upload(Leaf(*step, mixes), values);
+        Upload(Leaf(*step, scale), multipliers);
+        Upload(Leaf(*step, base), biases);
+        RunAndReplay(*step);
+        ASSERT_FALSE(::testing::Test::HasFatalFailure());
+      }
+      ASSERT_EQ(selected->keep.size(), graph->outputs().size());
+      for (std::size_t i = 0; i < graph->outputs().size(); ++i) {
+        const auto want = reference->Values(graph->outputs()[i]);
+        ASSERT_TRUE(want);
+        const auto actual = Read(selected->keep[i]);
+        const auto ordinary = Read(decomposed->keep[i]);
+        ASSERT_EQ(actual.size(), want->size());
+        ASSERT_EQ(actual.size(), ordinary.size());
+        for (std::size_t j = 0; j < actual.size(); ++j) {
+          EXPECT_NEAR(actual[j], (*want)[j], 1e-6) << j;
+          EXPECT_NEAR(actual[j], ordinary[j], 1e-6) << j;
+        }
+      }
+    }
+  }
+}
+
+TEST_F(GgmlLowerDsv4Gpu, GenericSinkhornNonfiniteClassificationFollowsPortableSoftmax) {
+  std::vector<ex::Implementation> generic_declarations, portable_declarations;
+  for (auto implementation : kg::Implementations()) {
+    if (implementation.name == kg::kHcCombName) continue;
+    generic_declarations.push_back(implementation);
+    if (implementation.name != kg::kSinkhornName)
+      portable_declarations.push_back(std::move(implementation));
+  }
+  auto generic = ex::Registry::Create(std::move(generic_declarations));
+  auto portable = ex::Registry::Create(std::move(portable_declarations));
+  ASSERT_TRUE(generic);
+  ASSERT_TRUE(portable);
+  for (const std::uint32_t hc : {3U, 4U}) {
+    SCOPED_TRACE(hc);
+    const std::uint64_t count = std::uint64_t{hc} * (hc + 2);
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto mixes = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({count, 3})));
+    const auto scale = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({3})));
+    const auto base = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({count})));
+    const auto comb =
+        b.HcMix(mixes, scale, base,
+                {.mix = ir::HcMixKind::kSinkhorn, .streams = hc, .iterations = 2, .eps = 1e-6F});
+    b.Output(comb);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph);
+    const pl::StepShape shape{.segments = {{.rows = 3, .outputs = 0, .want_head = false}}};
+    const std::vector<co::StepInput> inputs{{.tensor = mixes, .kind = co::InputKind::kFeatures},
+                                            {.tensor = scale, .kind = co::InputKind::kFeatures},
+                                            {.tensor = base, .kind = co::InputKind::kFeatures}};
+    auto generic_graph = graph->Clone();
+    auto portable_graph = graph->Clone();
+    ASSERT_TRUE(generic_graph);
+    ASSERT_TRUE(portable_graph);
+    auto* selected = Lower(std::move(*generic_graph), inputs, shape, &*generic);
+    auto* decomposed = Lower(std::move(*portable_graph), inputs, shape, &*portable);
+    ASSERT_NE(selected, nullptr);
+    ASSERT_NE(decomposed, nullptr);
+    ggml_tensor* native =
+        hc == 4 ? Place(ggml_dsv4_hc_comb(Context(), Leaf(*selected, mixes), Leaf(*selected, scale),
+                                          Leaf(*selected, base), 1e-6F, 2))
+                : nullptr;
+    // Reference Executor::SoftmaxRow zeroes nonfinite-max columns, but
+    // its NaN/max handling is not the portable CUDA rule. It is not an
+    // equality oracle here; compare the actual portable CUDA result.
+    for (unsigned poison = 0; poison < 4; ++poison) {
+      SCOPED_TRACE(poison);
+      auto values = Values(count * 3, 0.2F);
+      if (poison < 2)
+        values[2 * hc] = poison == 0 ? std::numeric_limits<float>::quiet_NaN()
+                                     : std::numeric_limits<float>::infinity();
+      else
+        for (std::uint32_t dest = 0; dest < hc; ++dest)
+          values[2 * hc + dest] = poison == 2 ? -std::numeric_limits<float>::infinity()
+                                              : std::numeric_limits<float>::quiet_NaN();
+      for (auto* step : {selected, decomposed}) {
+        Upload(Leaf(*step, mixes), values);
+        Upload(Leaf(*step, scale), std::vector<float>{0.2F, 0.3F, 0.7F});
+        Upload(Leaf(*step, base), Values(count, 0.01F));
+        if (step == selected && native != nullptr) {
+          ASSERT_TRUE(kg::HcComb(*launch, native));
+          ASSERT_TRUE(Finish());
+          const auto legacy = Read(native);
+          for (std::size_t i = 0; i < legacy.size(); ++i)
+            EXPECT_EQ(std::isnan(legacy[i]), i < std::size_t{hc} * hc);
+        }
+        RunAndReplay(*step);
+        ASSERT_FALSE(::testing::Test::HasFatalFailure());
+      }
+      const auto actual = Read(selected->keep[0]);
+      const auto ordinary = Read(decomposed->keep[0]);
+      ASSERT_EQ(actual.size(), ordinary.size());
+      for (std::size_t i = 0; i < actual.size(); ++i) {
+        EXPECT_EQ(std::isnan(actual[i]), std::isnan(ordinary[i])) << i;
+        EXPECT_EQ(std::isinf(actual[i]), std::isinf(ordinary[i])) << i;
+        if (std::isfinite(ordinary[i])) EXPECT_NEAR(actual[i], ordinary[i], 1e-6) << i;
+        if (std::isinf(ordinary[i])) EXPECT_EQ(std::signbit(actual[i]), std::signbit(ordinary[i]));
+      }
+    }
+  }
+}
+
+TEST_F(GgmlLowerDsv4Gpu, GenericSinkhornGridStrideWritesEveryRowWithinItsFundedOutput) {
+  constexpr std::uint64_t rows = 65537;
+  auto* c = Context();
+  auto* mixes = Place(ggml_new_tensor_2d(c, GGML_TYPE_F32, 9, rows));
+  auto* scale = Place(ggml_new_tensor_1d(c, GGML_TYPE_F32, 1));
+  auto* base = Place(ggml_new_tensor_1d(c, GGML_TYPE_F32, 9));
+  auto* storage = Place(ggml_new_tensor_1d(c, GGML_TYPE_F32, 9 * rows + 2));
+  auto* node = kg::Sinkhorn(c, mixes, scale, base, {.streams = 3, .iterations = 2, .eps = 0.0F});
+  ASSERT_NE(node, nullptr);
+  kg::TensorArena::Bind(node, reinterpret_cast<std::uintptr_t>(storage->data) + sizeof(float));
+  Upload(mixes, std::vector<float>(9 * rows, 0.0F));
+  Upload(scale, std::vector<float>{1.0F});
+  Upload(base, std::vector<float>(9, 0.0F));
+  Upload(storage, std::vector<float>(9 * rows + 2, -123.0F));
+  ASSERT_TRUE(kg::RunSinkhorn(*launch, node));
+  ASSERT_TRUE(Finish());
+  const auto values = Read(storage);
+  ASSERT_EQ(values.size(), 9 * rows + 2);
+  EXPECT_EQ(values.front(), -123.0F);
+  EXPECT_EQ(values.back(), -123.0F);
+  for (std::size_t i = 1; i + 1 < values.size(); ++i) EXPECT_NEAR(values[i], 1.0F / 3, 1e-6) << i;
 }
 
 TEST_F(GgmlLowerDsv4Gpu, StateBanksMatchPrimitiveCopiesAndReplayChangedJoinedOperands) {

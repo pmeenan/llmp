@@ -40,6 +40,7 @@
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/rounded_index_score.h"
 #include "kernels/ggml/set_rows_group.h"
+#include "kernels/ggml/sinkhorn.h"
 
 #ifndef LLMP_GGML_CUDA_ARCHITECTURES
 #error "the build names the GGML module's device architectures"
@@ -1412,7 +1413,7 @@ bool AcceptsSinkhornHcMix(const ex::CapabilityQuery& q) {
   const auto tokens = Ne(q, 0, 1);
   constexpr auto max = static_cast<std::uint64_t>(INT32_MAX) * 256 - 1;
   if (!Built(q) || !p || p->mix != ir::HcMixKind::kSinkhorn || p->streams != 4 ||
-      p->iterations < 1 || p->iterations > 100 || !std::isfinite(p->eps) || p->eps < 0 ||
+      p->iterations < 1 || p->iterations > INT32_MAX || !std::isfinite(p->eps) || p->eps < 0 ||
       (p->mix_offset != 0 && p->mix_offset != 8) || (p->scale_index != 0 && p->scale_index != 2) ||
       tokens == 0 || tokens > max || !ShapedOperand(q, 0, {24, tokens, 1, 1}) ||
       !ShapedOperand(q, 1, {3, 1, 1, 1}) || !ShapedOperand(q, 2, {24, 1, 1, 1}) ||
@@ -1431,6 +1432,36 @@ bool AcceptsSinkhornHcMix(const ex::CapabilityQuery& q) {
       if (o->memory->nb[d] != stride) return false;
       stride *= o->ne[d];  // All products are bounded by the geometry above.
     }
+  }
+  return true;
+}
+
+bool AcceptsGenericSinkhorn(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::HcParams>(q);
+  const auto mixes = Ne(q, 0, 0), rows = Ne(q, 0, 1), scales = Ne(q, 1, 0);
+  if (!Built(q) || !p || p->mix != ir::HcMixKind::kSinkhorn || q.operands.size() != 4 ||
+      !SinkhornShape(mixes, rows, scales,
+                     {.streams = p->streams,
+                      .iterations = p->iterations,
+                      .mix_offset = p->mix_offset,
+                      .scale_index = p->scale_index,
+                      .eps = p->eps}) ||
+      !ShapedOperand(q, 0, {mixes, rows, 1, 1}) || !ShapedOperand(q, 1, {scales, 1, 1, 1}) ||
+      !ShapedOperand(q, 2, {mixes, 1, 1, 1}) ||
+      !ShapedOperand(q, kOut, {p->streams, p->streams, rows, 1}))
+    return false;
+  for (const auto& o : q.operands) {
+    if (o.encoding != Encoding::kF32 || o.layout != Layout::kDense || !o.memory ||
+        o.memory->view_offset % sizeof(float) != 0 ||
+        (o.memory->root_alignment != 0 && (o.memory->root_alignment < sizeof(float) ||
+                                           o.memory->root_alignment % sizeof(float) != 0)))
+      return false;
+    std::uint64_t stride = sizeof(float);
+    for (std::size_t d = 0; d < 4; ++d) {
+      if (o.memory->nb[d] != stride || o.ne[d] == 0 || o.ne[d] > INT64_MAX / stride) return false;
+      stride *= o.ne[d];
+    }
+    if (o.memory->view_offset > static_cast<std::uint64_t>(INT64_MAX) - stride) return false;
   }
   return true;
 }
@@ -2910,8 +2941,10 @@ const std::array kEntries = {
     Entry{kDsv4CompressName,
           Cap(F(FusedKind::kSoftmaxPoolCompress), kDsv4CompressRules, &AcceptsDsv4Compress, true),
           "; F32 compressor values/scores, ratio 1..1024, at most 65535 blocks"},
-    Entry{kHcCombName, Cap(P(Op::kHcMix), kSinkhornHcMixRules, &AcceptsSinkhornHcMix, true),
-          "; packed F32 four-stream Sinkhorn, 1..100 iterations; native ordered reductions"},
+    Entry{kHcCombName, Cap(P(Op::kHcMix), kSinkhornHcMixRules, &AcceptsSinkhornHcMix, true, {}, 1),
+          "; packed F32 four-stream Sinkhorn, positive I32 iterations; native ordered reductions"},
+    Entry{kSinkhornName, Cap(P(Op::kHcMix), kSinkhornHcMixRules, &AcceptsGenericSinkhorn, true),
+          "; packed F32 Sinkhorn, positive U32 streams/iterations and checked signed byte extents"},
     Entry{kHcPreName, Cap(P(Op::kHcPre), kWeightedHcPreRules, &AcceptsWeightedHcPre, true),
           "; packed F32 weighted fold of four streams; the original native ordered reduction"},
     Entry{kDsv4HcPrePackedName,

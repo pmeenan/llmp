@@ -24,6 +24,7 @@
 #include "kernels/ggml/moe_layout.h"
 #include "kernels/ggml/mxfp8_cutlass.h"
 #include "kernels/ggml/rounded_index_score.h"
+#include "kernels/ggml/sinkhorn.h"
 #include "kernels/ggml/validate_ext.h"
 #include "kernels/ggml/validate_util.h"
 
@@ -122,6 +123,7 @@ constinit std::array kTagDsv4HcMix = std::to_array("llmp.dsv4.hc_mix");
 constinit std::array kTagDsv4HcPre = std::to_array("llmp.dsv4.hc_pre");
 constinit std::array kTagDsv4Compress = std::to_array("llmp.dsv4.compress");
 constinit std::array kTagGdnStep = std::to_array("llmp.gdn.step");
+constinit std::array kTagSinkhorn = std::to_array("llmp.hc.sinkhorn");
 constinit std::array kTagGdnGates = std::to_array("llmp.gdn.gates");
 constinit std::array kTagVisibleTopK = std::to_array("llmp.visible_top_k");
 constinit std::array kTagSelectedMask = std::to_array("llmp.selected_mask");
@@ -236,6 +238,7 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagDsv4OutA.data(), LlmpOp::kDsv4OutA},
       {kTagGdnStep.data(), LlmpOp::kGdnStep},
       {kTagGdnGates.data(), LlmpOp::kGdnGates},
+      {kTagSinkhorn.data(), LlmpOp::kSinkhorn},
       {kTagVisibleTopK.data(), LlmpOp::kVisibleTopK},
       {kTagSelectedMask.data(), LlmpOp::kSelectedMask},
       {kTagPrefixOverwrite.data(), LlmpOp::kPrefixOverwrite},
@@ -843,6 +846,64 @@ bool ExpertIds(const ggml_tensor* ids, std::int64_t used, std::int64_t t) {
 bool Vector(const ggml_tensor* t, std::int64_t n) { return IsF32(t) && Shaped(t, n, 1, 1); }
 
 }  // namespace
+
+namespace {
+bool SinkhornOperands(const ggml_tensor* mixes, const ggml_tensor* scale, const ggml_tensor* base,
+                      const SinkhornParams& p) {
+  if (!IsF32(mixes) || !IsF32(scale) || !IsF32(base) || mixes->ne[0] <= 0 || mixes->ne[1] <= 0 ||
+      scale->ne[0] <= 0 || !Shaped(mixes, mixes->ne[0], mixes->ne[1], 1) ||
+      !Shaped(scale, scale->ne[0], 1, 1) || !Shaped(base, mixes->ne[0], 1, 1))
+    return false;
+  return SinkhornShape(static_cast<std::uint64_t>(mixes->ne[0]),
+                       static_cast<std::uint64_t>(mixes->ne[1]),
+                       static_cast<std::uint64_t>(scale->ne[0]), p)
+      .has_value();
+}
+// Check containment before Current's pointer arithmetic. A graph tensor
+// has no backend buffer: the planner separately proves/funds root storage.
+bool SinkhornBacking(const ggml_tensor* t) {
+  for (; t != nullptr; t = t->view_src) {
+    const auto extent = detail::Extent(t);
+    if (!Bound(t) || !extent) return false;
+    if (t->view_src != nullptr) {
+      const auto parent = detail::Extent(t->view_src);
+      const auto address = reinterpret_cast<std::uintptr_t>(t->view_src->data);
+      if (!Bound(t->view_src) || !parent || t->view_offs > *parent ||
+          *extent > *parent - t->view_offs || address > UINT64_MAX - t->view_offs ||
+          reinterpret_cast<std::uintptr_t>(t->data) != address + t->view_offs)
+        return false;
+    }
+  }
+  return true;
+}
+}  // namespace
+
+ggml_tensor* Sinkhorn(ggml_context* context, ggml_tensor* mixes, ggml_tensor* scale,
+                      ggml_tensor* base, const SinkhornParams& p) {
+  if (!SinkhornOperands(mixes, scale, base, p)) return nullptr;
+  auto* node = Custom(context, GGML_TYPE_F32, {p.streams, p.streams, mixes->ne[1], 1},
+                      {mixes, scale, base}, kTagSinkhorn.data());
+  static_assert(kEpsOffset + sizeof(p) <= GGML_MAX_OP_PARAMS);
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset, &p, sizeof(p));
+  return node;
+}
+SinkhornParams SinkhornParamsOf(const ggml_tensor* node) {
+  SinkhornParams p{};
+  std::memcpy(&p, reinterpret_cast<const char*>(node->op_params) + kEpsOffset, sizeof(p));
+  return p;
+}
+std::expected<void, KernelFailure> CheckSinkhorn(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kSinkhorn, 3); !checked) return checked;
+  const auto p = SinkhornParamsOf(node);
+  if (!SinkhornOperands(node->src[0], node->src[1], node->src[2], p) || !IsF32(node) ||
+      !Shaped(node, p.streams, p.streams, node->src[0]->ne[1]))
+    return Rejected("Sinkhorn positive U32 parameters and checked F32 matrix extents");
+  for (const auto* t :
+       std::array<const ggml_tensor*, 4>{node, node->src[0], node->src[1], node->src[2]})
+    if (!Aligned(t, sizeof(float)) || !SinkhornBacking(t))
+      return Rejected("Sinkhorn operands need aligned, current, contained backing");
+  return CheckDense(node, {node->src[0], node->src[1], node->src[2]});
+}
 
 std::expected<void, KernelFailure> CheckHcCombine(const ggml_tensor* node) {
   if (auto checked = CheckCustom(node, LlmpOp::kHcCombine, 3); !checked) {

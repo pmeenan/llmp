@@ -591,8 +591,14 @@ D-122).
         products and otherwise retain primitive fallback. Non-reference
         correctness and all 15 legacy regression triplets pass; no new-shape
         throughput claim follows.
-        Remaining kernels: Sinkhorn HC preparation and matrix primitives'
-        width and stream limits, QSA's head and indexer sizes,
+        The [standalone Sinkhorn primitive spike](experiments/sinkhorn/RESULTS.md)
+        adds a generic output-backed matrix recipe for positive stream counts
+        and U32 iterations, preserving the qualified four-stream helper and
+        launch. Finite reference, portable nonfinite, owner/allocation and
+        replay controls pass; all nine legacy regression triplets pass.
+        Remaining kernels: full Sinkhorn HC preparation's width, divisibility,
+        stream and carry-layout limits; fused/schema iteration bounds;
+        QSA's head and indexer sizes,
         DeepSeek's Q-head and output-A shapes and encodings (output-A is Q8_0
         only), owner attention's head counts, sizes and softcap; move
         `lower.cc`'s shape-literal sub-selections into capabilities as

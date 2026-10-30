@@ -109,6 +109,10 @@ The entries below record each change; the record of the milestone is
   portable scalar fallback and unchanged digests, artifact IDs and verification
   passes ([bounded hash screen](docs/experiments/m35-sha256-arm/README.md)).
 
+- Standalone Sinkhorn mixing accepts positive U32 stream and iteration counts
+  within checked storage bounds, using its funded output as scratch and retaining
+  the original four-stream fast path ([qualification](docs/experiments/sinkhorn/RESULTS.md)).
+
 - Shared GDN gate fusion accepts positive head and row counts within checked
   storage bounds, preserving its original pointwise arithmetic (M3.5 U7a).
 

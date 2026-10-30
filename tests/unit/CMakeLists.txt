@@ -1367,7 +1367,7 @@ if(LLMP_CUDA)
                               COMPILE_OPTIONS "-use_fast_math;-extended-lambda")
   target_include_directories(ggml_lower_dsv4_gpu_test SYSTEM PRIVATE
       "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
-  target_link_libraries(ggml_lower_dsv4_gpu_test PRIVATE llmp_kernel_set llmp_ggml_kernels llmp_planner
+  target_link_libraries(ggml_lower_dsv4_gpu_test PRIVATE llmp_reference_kernels llmp_kernel_set llmp_ggml_kernels llmp_planner
                                                         llmp_components llmp_cuda_device_memory llmp_engine_core
                                                         llmp_device_runtime llmp_paging_kernels llmp_platform)
   llmp_gpu_gtest(ggml_lower_dsv4_gpu_test DISCRETE ALL)

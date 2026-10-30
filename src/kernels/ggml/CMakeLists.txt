@@ -119,7 +119,7 @@ if(LLMP_CUDA)
   target_sources(llmp_ggml_objects PRIVATE dsv4_ds4_product_raw.cu dsv4_ds4_attention.cu)
   target_sources(llmp_ggml_objects PRIVATE dsv4_weighted_reduce.cu gemma_moe.cu)
   target_sources(llmp_ggml_objects PRIVATE dsv4_qhead.cu)
-  target_sources(llmp_ggml_objects PRIVATE dsv4_hc_norm.cu)
+  target_sources(llmp_ggml_objects PRIVATE dsv4_hc_norm.cu sinkhorn.cu)
   target_sources(llmp_ggml_objects PRIVATE mul_mat_q_glu.cu)
   target_sources(llmp_ggml_objects PRIVATE dsv4_outa.cu)
   target_sources(llmp_ggml_objects PRIVATE gemma_norm.cu fattn_owner.cu set_rows_group.cu)
@@ -197,7 +197,7 @@ if(LLMP_CUDA)
                    gemma_moe.h gemma_moe.cc gemma_moe.cu
                    graph_read_index.h graph_read_index.cc gemma_moe_fusion.h gemma_moe_fusion.cc
                    dsv4_qhead.h dsv4_qhead.cc dsv4_qhead.cu
-                   dsv4_hc_norm.h dsv4_hc_norm.cc dsv4_hc_norm.cu
+                   dsv4_hc_norm.h dsv4_hc_norm.cc dsv4_hc_norm.cu sinkhorn.h sinkhorn.cu
                    mul_mat_q_glu.cuh mul_mat_q_glu.cu
                    dsv4_outa.h dsv4_outa.cc dsv4_outa.cu
                    gemma_norm.h gemma_norm.cc gemma_norm.cu
@@ -279,7 +279,7 @@ if(LLMP_CUDA)
   # compiles as the nodes' does.
   set_source_files_properties(fattn_owner.cu fattn_mma.cu fattn_mma_common.cu fattn_mma_d128.cu fattn_mma_d256_gqa2.cu fattn_mma_d256.cu fattn_mma_d512.cu fattn_mma_d512_q16.cu
                               mul_mat_q.cu mul_mat_q_glu.cu mul_mat_q2_d2r.cu mmvq_rows.cu ops_ext.cu llmp_fused.cu llmp_moe.cu
-                              vecq.cu dsv4_fast.cu dsv4_sparse.cu dsv4_weighted_reduce.cu gemma_moe.cu dsv4_qhead.cu dsv4_outa.cu dsv4_hc_norm.cu PROPERTIES COMPILE_OPTIONS
+                              vecq.cu dsv4_fast.cu dsv4_sparse.cu dsv4_weighted_reduce.cu gemma_moe.cu dsv4_qhead.cu dsv4_outa.cu dsv4_hc_norm.cu sinkhorn.cu PROPERTIES COMPILE_OPTIONS
                               "-use_fast_math;-extended-lambda")
 
   add_library(llmp_ggml_kernels STATIC)

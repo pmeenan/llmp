@@ -519,6 +519,11 @@ LLMP_GGML_RECIPE("ggml.dsv4_hc_comb", llmp::ir::Primitive(llmp::ir::Op::kHcMix),
                  ([](ConstNodes n) { return CheckHcComb(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return HcComb(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kSinkhornName, llmp::ir::Primitive(llmp::ir::Op::kHcMix),
+                 "SinkhornKernel: one CTA per matrix, funded output scratch, ordered axes", 1,
+                 ([](ConstNodes n) { return CheckSinkhorn(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunSinkhorn(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("ggml.dsv4_hc_pre", llmp::ir::Primitive(llmp::ir::Op::kHcPre),
                  "ggml_cuda_op_dsv4_hc_pre: dsv4_hc_pre_f32; upstream launch configuration", 1,
                  ([](ConstNodes n) { return CheckHcPre(n[0]); }),
