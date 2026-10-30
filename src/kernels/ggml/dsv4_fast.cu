@@ -267,6 +267,47 @@ void LaunchHcMix(const float* x, const W* fn, float* partials, int flat, int tok
                           partials, flat, tokens);
 }
 
+// One block per token/product; the grid strides over logical work. The
+// generic reduction uses one funded partial per product and sum of squares,
+// independent of width, stream count and launch-grid limits.
+template <typename W>
+__global__ void HcMixGeneric(const float* x, const W* fn, float* out, HcFullLayout l) {
+  ggml_cuda_pdl_sync();
+  __shared__ float warps[8];
+  const std::uint64_t flat = l.width * l.streams;
+  for (std::uint64_t work = blockIdx.x; work < l.rows * (l.mixes + 1); work += gridDim.x) {
+    const auto token = work / (l.mixes + 1), mix = work % (l.mixes + 1);
+    float sum = 0.0F;
+    for (std::uint64_t i = threadIdx.x; i < flat; i += blockDim.x) {
+      const float value = x[token * flat + i];
+      sum += value * (mix == l.mixes ? value : HcWeight(fn[mix * flat + i]));
+    }
+    sum = warp_reduce_sum<32>(sum);
+    if ((threadIdx.x & 31) == 0) warps[threadIdx.x >> 5] = sum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      float total = 0.0F;
+      for (int w = 0; w < 8; ++w) total += warps[w];
+      out[work] = total;
+    }
+    __syncthreads();
+  }
+}
+
+template <typename W>
+void LaunchHcMixSchedule(const float* x, const W* fn, float* out, HcFullLayout l,
+                         cudaStream_t stream) {
+  if (l.legacy_mix) {
+    LaunchHcMix(x, fn, out, static_cast<int>(l.width * l.streams), static_cast<int>(l.rows),
+                stream);
+    return;
+  }
+  const auto blocks = static_cast<unsigned>(std::min<std::uint64_t>(l.rows * (l.mixes + 1), 65535));
+  ggml_cuda_kernel_launch(HcMixGeneric<W>,
+                          ggml_cuda_kernel_launch_params(dim3(blocks), dim3(256), 0, stream), x, fn,
+                          out, l);
+}
+
 __device__ __forceinline__ float Sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 // ---------------------------------------------------------------- compressors
@@ -464,6 +505,95 @@ __global__ void __launch_bounds__(kPreThreads) HcPreKernel(const HcPreArgs a) {
   }
 }
 
+// The full generic preparation owns one row's output and tail for every
+// phase. All intermediate values live in that already funded allocation;
+// shared reduction storage is fixed at eight warps. No width-sized locals.
+__device__ float HcPartialSum(const float* partials, HcFullLayout l, std::uint64_t mix) {
+  float sum = 0.0F;
+  for (std::uint64_t chunk = 0; chunk < l.chunks; ++chunk)
+    sum += partials[chunk * (l.mixes + 1) + mix];
+  return sum;
+}
+__global__ void HcPreGeneric(const float* partials, const float* x, const float* scale,
+                             const float* base, const float* norm, float* output, HcFullLayout l,
+                             float rms_eps, float hc_eps, std::uint32_t iterations) {
+  ggml_cuda_pdl_sync();
+  __shared__ float warps[8];
+  const auto hc = l.streams, flat = l.width * hc;
+  for (std::uint64_t token = blockIdx.x; token < l.rows; token += gridDim.x) {
+    const float* p = partials + token * l.chunks * (l.mixes + 1);
+    const float* xt = x + token * flat;
+    float* y = output + token * l.width;
+    float* post = output + l.rows * l.width + token * l.tail;
+    float* comb = post + hc;
+    float* pre = comb + hc * hc;
+    const float rms = rsqrtf(HcPartialSum(p, l, l.mixes) / static_cast<float>(flat) + rms_eps);
+    for (std::uint64_t source = threadIdx.x; source < hc; source += blockDim.x) {
+      pre[source] = Sigmoid(HcPartialSum(p, l, source) * rms * scale[0] + base[source]) + hc_eps;
+      post[source] =
+          2.0F * Sigmoid(HcPartialSum(p, l, hc + source) * rms * scale[1] + base[hc + source]);
+      float top = -INFINITY;
+      for (std::uint64_t dest = 0; dest < hc; ++dest) {
+        const auto i = dest + hc * source, mix = 2 * hc + i;
+        const float v = HcPartialSum(p, l, mix) * rms * scale[2] + base[mix];
+        comb[i] = v;
+        top = fmaxf(top, v);
+      }
+      float sum = 0.0F;
+      for (std::uint64_t dest = 0; dest < hc; ++dest) {
+        const auto i = dest + hc * source;
+        comb[i] = expf(comb[i] - top);
+        sum += comb[i];
+      }
+      const float inverse = 1.0F / sum;
+      for (std::uint64_t dest = 0; dest < hc; ++dest) {
+        const auto i = dest + hc * source;
+        // Same nonfinite-softmax contract as the generic matrix primitive.
+        comb[i] = (isfinite(top) && sum > 0.0F ? comb[i] * inverse : 0.0F) + hc_eps;
+      }
+    }
+    __syncthreads();
+    for (std::uint64_t iteration = 0; iteration < iterations; ++iteration) {
+      if (iteration != 0) {
+        for (std::uint64_t source = threadIdx.x; source < hc; source += blockDim.x) {
+          float sum = hc_eps;
+          for (std::uint64_t dest = 0; dest < hc; ++dest) sum += comb[dest + hc * source];
+          const float inverse = 1.0F / sum;
+          for (std::uint64_t dest = 0; dest < hc; ++dest) comb[dest + hc * source] *= inverse;
+        }
+        __syncthreads();
+      }
+      for (std::uint64_t dest = threadIdx.x; dest < hc; dest += blockDim.x) {
+        float sum = hc_eps;
+        for (std::uint64_t source = 0; source < hc; ++source) sum += comb[dest + hc * source];
+        const float inverse = 1.0F / sum;
+        for (std::uint64_t source = 0; source < hc; ++source) comb[dest + hc * source] *= inverse;
+      }
+      __syncthreads();
+    }
+    float squares = 0.0F;
+    for (std::uint64_t i = threadIdx.x; i < l.width; i += blockDim.x) {
+      float value = xt[i] * pre[0];
+      for (std::uint64_t source = 1; source < hc; ++source)
+        value += xt[source * l.width + i] * pre[source];
+      y[i] = value;
+      squares += value * value;
+    }
+    squares = warp_reduce_sum<32>(squares);
+    if ((threadIdx.x & 31) == 0) warps[threadIdx.x >> 5] = squares;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      float total = 0.0F;
+      for (int w = 0; w < 8; ++w) total += warps[w];
+      warps[0] = rsqrtf(total / static_cast<float>(l.width) + rms_eps);
+    }
+    __syncthreads();
+    for (std::uint64_t i = threadIdx.x; i < l.width; i += blockDim.x)
+      y[i] = y[i] * warps[0] * norm[i];
+    __syncthreads();
+  }
+}
+
 }  // namespace
 std::expected<void, KernelFailure> RunDsv4Route(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckDsv4Route(node); !checked) {
@@ -520,23 +650,23 @@ std::expected<void, KernelFailure> RunDsv4HcMix(LaunchContext& launch, ggml_tens
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* x = node->src[0];
-    const int flat = static_cast<int>(x->ne[0] * x->ne[1]);
-    const int tokens = static_cast<int>(x->ne[2]);
+    const auto layout =
+        *HcFullShape(static_cast<std::uint64_t>(x->ne[0]), static_cast<std::uint64_t>(x->ne[1]),
+                     static_cast<std::uint64_t>(x->ne[2]));
     const auto* xs = static_cast<const float*>(x->data);
     auto* out = static_cast<float*>(node->data);
-    // CheckDsv4HcMix: flat is a multiple of kDsv4HcChunks · kMixThreads, and
-    // the weights F32, F16 or BF16.
+    // Checked storage and encoding; legacy shapes retain their exact launch.
     const ggml_tensor* fn = node->src[1];
     const cudaStream_t stream = context.stream();
     switch (fn->type) {
       case GGML_TYPE_F16:
-        LaunchHcMix(xs, static_cast<const half*>(fn->data), out, flat, tokens, stream);
+        LaunchHcMixSchedule(xs, static_cast<const half*>(fn->data), out, layout, stream);
         break;
       case GGML_TYPE_BF16:
-        LaunchHcMix(xs, static_cast<const nv_bfloat16*>(fn->data), out, flat, tokens, stream);
+        LaunchHcMixSchedule(xs, static_cast<const nv_bfloat16*>(fn->data), out, layout, stream);
         break;
       default:
-        LaunchHcMix(xs, static_cast<const float*>(fn->data), out, flat, tokens, stream);
+        LaunchHcMixSchedule(xs, static_cast<const float*>(fn->data), out, layout, stream);
         break;
     }
   });
@@ -584,6 +714,23 @@ std::expected<void, KernelFailure> RunDsv4HcPre(LaunchContext& launch, ggml_tens
     return checked;
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const auto* x = node->src[1];
+    const auto l =
+        *HcFullShape(static_cast<std::uint64_t>(x->ne[0]), static_cast<std::uint64_t>(x->ne[1]),
+                     static_cast<std::uint64_t>(x->ne[2]));
+    const auto iterations = static_cast<std::uint32_t>(LlmpOpInt(node, 2));
+    if (!HcFullLegacyPre(l, iterations)) {
+      const auto blocks = static_cast<unsigned>(std::min<std::uint64_t>(l.rows, 65535));
+      ggml_cuda_kernel_launch(
+          HcPreGeneric,
+          ggml_cuda_kernel_launch_params(dim3(blocks), dim3(256), 0, context.stream()),
+          static_cast<const float*>(node->src[0]->data), static_cast<const float*>(x->data),
+          static_cast<const float*>(node->src[2]->data),
+          static_cast<const float*>(node->src[3]->data),
+          static_cast<const float*>(node->src[4]->data), static_cast<float*>(node->data), l,
+          LlmpOpFloat(node, 0), LlmpOpFloat(node, 1), iterations);
+      return;
+    }
     HcPreArgs a;
     a.partials = static_cast<const float*>(node->src[0]->data);
     a.x = static_cast<const float*>(node->src[1]->data);

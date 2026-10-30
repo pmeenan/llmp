@@ -4602,9 +4602,14 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const auto p = n.Params<ir::SinkhornPreParams>();
       const auto width = src(0)->ne[0];
       const auto tokens = src(0)->ne[2];
+      const auto layout = HcFullShape(static_cast<std::uint64_t>(width), p.streams,
+                                      static_cast<std::uint64_t>(tokens));
+      if (!layout) return Refused("HC preparation physical extents overflow");
+      const auto hc = static_cast<std::int64_t>(layout->streams);
       ggml_tensor* partials = Dsv4HcMix(c_, src(0), src(1));
-      ggml_tensor* blob = Dsv4HcPre(c_, partials, src(0), src(2), src(3), src(4), p.eps, p.hc_eps,
-                                    static_cast<std::int32_t>(p.iterations));
+      ggml_tensor* blob =
+          Dsv4HcPre(c_, partials, src(0), src(2), src(3), src(4), p.eps, p.hc_eps, p.iterations);
+      if (!partials || !blob) return Refused("HC preparation descriptors");
       Node(partials, id);
       Node(blob, id);
       placed_root_[n.out[0].v] = blob;
@@ -4612,9 +4617,10 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const auto tail = static_cast<std::size_t>(width * tokens) * sizeof(float);
       ggml_tensor* normed =
           ggml_view_2d(c_, blob, width, tokens, static_cast<std::size_t>(width) * sizeof(float), 0);
-      ggml_tensor* post = ggml_view_2d(c_, blob, 4, tokens, kDsv4HcTail * sizeof(float), tail);
-      ggml_tensor* comb = ggml_view_3d(c_, blob, 4, 4, tokens, 4 * sizeof(float),
-                                       kDsv4HcTail * sizeof(float), tail + 4 * sizeof(float));
+      ggml_tensor* post = ggml_view_2d(c_, blob, hc, tokens, layout->tail * sizeof(float), tail);
+      ggml_tensor* comb =
+          ggml_view_3d(c_, blob, hc, hc, tokens, layout->streams * sizeof(float),
+                       layout->tail * sizeof(float), tail + layout->streams * sizeof(float));
       Node(normed, id);
       Node(post, id);
       const bool placed_carries = std::ranges::any_of(placement_.offsets, [&](const auto& p) {
@@ -6163,8 +6169,8 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
       const auto x = rows(0);
       // First output's root: normalized values and pitched carry tails,
       // followed by the mix partials. Packed carry copies have own roots.
-      return Round((x.ne(0) + kDsv4HcTail) * x.ne(2) * sizeof(float), 256) +
-             Round(25 * kDsv4HcChunks * x.ne(2) * sizeof(float), 256);
+      const auto layout = HcFullShape(x.ne(0), x.ne(1), x.ne(2));
+      return layout ? layout->root_bytes : UINT64_MAX;
     }
     if (made.key == ir::Fused(FusedKind::kHcPrep)) {
       const ir::TensorDesc& x = rows(0);

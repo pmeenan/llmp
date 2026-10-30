@@ -1496,14 +1496,18 @@ bool AcceptsDsv4HcPre(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::SinkhornPreParams>(q);
   const auto width = Ne(q, 0, 0);
   const auto tokens = Ne(q, 0, 2);
-  return Built(q) && p && p->streams == 4 && p->iterations >= 1 && p->iterations <= 100 &&
+  const auto l = p ? HcFullShape(width, p->streams, tokens) : std::nullopt;
+  const auto* weights = Operand(q, 1);
+  const std::uint64_t weight_bytes = weights && weights->encoding == Encoding::kF32 ? 4 : 2;
+  return Built(q) && p && l && weights &&
+         width * l->streams <= (INT64_MAX / weight_bytes) / l->mixes && p->iterations >= 1 &&
          std::isfinite(p->eps) && p->eps >= 0 && std::isfinite(p->hc_eps) && p->hc_eps >= 0 &&
-         (width >= 256 && width <= 8192 && (width % 256) == 0) && tokens >= 1 && tokens <= 65535 &&
-         ShapedOperand(q, 0, {width, 4, tokens, 1}) && ShapedOperand(q, 1, {width * 4, 24, 1, 1}) &&
-         ShapedOperand(q, 2, {3, 1, 1, 1}) && ShapedOperand(q, 3, {24, 1, 1, 1}) &&
+         ShapedOperand(q, 0, {width, l->streams, tokens, 1}) &&
+         ShapedOperand(q, 1, {width * l->streams, l->mixes, 1, 1}) &&
+         ShapedOperand(q, 2, {3, 1, 1, 1}) && ShapedOperand(q, 3, {l->mixes, 1, 1, 1}) &&
          ShapedOperand(q, 4, {width, 1, 1, 1}) && ShapedOperand(q, kOut, {width, tokens, 1, 1}) &&
-         ShapedOperand(q, kOut + 1, {4, tokens, 1, 1}) &&
-         ShapedOperand(q, kOut + 2, {4, 4, tokens, 1});
+         ShapedOperand(q, kOut + 1, {l->streams, tokens, 1, 1}) &&
+         ShapedOperand(q, kOut + 2, {l->streams, l->streams, tokens, 1});
 }
 
 // The existing standalone kernel computes each destination with ordered FMAs.
@@ -2950,7 +2954,8 @@ const std::array kEntries = {
     Entry{kDsv4HcPrePackedName,
           Cap(F(FusedKind::kSinkhornHcPre), kDsv4HcPreRules, &AcceptsDsv4HcPre, true, {}, 0, {}, 0,
               kDsv4HcPreSteps),
-          "; full Sinkhorn carry, four F32 streams, widths 256 to 8192; packed carry copies"},
+          "; full Sinkhorn carry, positive width/streams/rows and U32 iterations; "
+          "checked output-funded scratch and packed carry copies"},
     Entry{kHcPostName, Cap(P(Op::kHcPost), kHcPostRules, &AcceptsHcPost, true),
           "four-stream F32 HC post with ordered native FMAs, element strides and bounded grid"},
     Entry{kDsv4HcPostNormF16Name,

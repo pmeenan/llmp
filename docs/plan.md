@@ -596,9 +596,12 @@ D-122).
         and U32 iterations, preserving the qualified four-stream helper and
         launch. Finite reference, portable nonfinite, owner/allocation and
         replay controls pass; all nine legacy regression triplets pass.
-        Remaining kernels: full Sinkhorn HC preparation's width, divisibility,
-        stream and carry-layout limits; fused/schema iteration bounds;
-        QSA's head and indexer sizes,
+        The [full Sinkhorn HC preparation spike](experiments/hc-full-preparation/RESULTS.md)
+        generalizes mixing reductions, normalized output and funded carry
+        tails beyond the four-stream schedule, with positive U32 iterations.
+        All 19 focused controls and 27 legacy regression triplets pass; no
+        new-shape throughput or whole-model speed claim follows.
+        Remaining kernels: QSA's head and indexer sizes,
         DeepSeek's Q-head and output-A shapes and encodings (output-A is Q8_0
         only), owner attention's head counts, sizes and softcap; move
         `lower.cc`'s shape-literal sub-selections into capabilities as

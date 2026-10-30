@@ -401,6 +401,18 @@ TEST(ComponentsDsv4Test, SinkhornHyperConnectionsMatchTheirReferences) {
   EXPECT_FALSE(MakeInstance(mix_ref(false, {P("gather", B(false))}), kHcFacts, Site::kLayer, 0, 2));
 }
 
+TEST(ComponentsDsv4Test, SinkhornIterationsUseTheUnsignedPrimitiveParameterRange) {
+  for (const std::int64_t iterations : {1025LL, 4294967295LL}) {
+    auto instance = MakeInstance(
+        C("hc.mix", {P("eps", R(1e-6)), P("mix", N("sinkhorn")), P("iterations", I(iterations))}),
+        kHcFacts, Site::kLayer, 0, 2);
+    ASSERT_TRUE(instance) << instance.error();
+  }
+  EXPECT_FALSE(MakeInstance(
+      C("hc.mix", {P("eps", R(1e-6)), P("mix", N("sinkhorn")), P("iterations", I(4294967296LL))}),
+      kHcFacts, Site::kLayer, 0, 2));
+}
+
 // ---------------------------------------------------------------- attention.mqa
 
 constexpr std::uint64_t kWidth = 64;

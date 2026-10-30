@@ -152,8 +152,11 @@ constexpr std::array kMixParams{
               .least = 0.0,
               .most = 1.0,
               .fallback = 0.0},
-    ParamSpec{
-        .name = "iterations", .type = ParamType::kInt, .required = false, .least = 0, .most = 1024},
+    ParamSpec{.name = "iterations",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = UINT32_MAX},
     // A head's mix gathers the output rows' streams first; false: every row
     // is an output (a drafter's head).
     MixFlag("gather", 1.0),

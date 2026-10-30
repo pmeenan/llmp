@@ -1357,8 +1357,10 @@ Outputs DecomposeSinkhornHcPre(D& d, const ParamBytes& params) {
     const TensorDesc td = d.t(d.s(at));
     return td.shape().ne == wanted.ne && td.format.encoding == format::Encoding::kF32;
   };
-  if (!d.check(hc >= 2 && hc <= 64 && p.iterations >= 1 && p.iterations <= 1024,
-               GraphError::kParams, "bounded Sinkhorn streams and iterations") ||
+  constexpr std::uint64_t max = INT64_MAX / sizeof(float);
+  if (!d.check(hc > 0 && p.iterations > 0 && hc <= max / (hc + 2) && width > 0 && tokens > 0 &&
+                   width <= max / hc && width * hc <= max / tokens,
+               GraphError::kParams, "positive Sinkhorn parameters with representable storage") ||
       !d.check(shape(0, S(width, hc, tokens)) && shape(2, S(3)) && shape(3, S((2 + hc) * hc)) &&
                    shape(4, S(width)) && d.t(d.s(1)).shape().ne == S(width * hc, (2 + hc) * hc).ne,
                GraphError::kShape, "Sinkhorn streams, mixing weights, scales, bases and norm"))

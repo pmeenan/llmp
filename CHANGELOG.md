@@ -24,6 +24,11 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Full Sinkhorn HC preparation supports additional widths, stream counts and
+  positive U32 iteration counts with funded carry and partial storage,
+  preserving the qualified four-stream schedules
+  ([scope and checks](docs/experiments/hc-full-preparation/RESULTS.md)).
+
 - Shared packed Q1_0 and IQ1_M decoder products, expert tiles and row gathers;
   IQ1_M keeps F32 arithmetic to preserve values beyond F16 range. Weights
   stay compressed and no checkpoint qualification is implied.

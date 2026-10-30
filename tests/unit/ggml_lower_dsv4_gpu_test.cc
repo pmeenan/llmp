@@ -2300,6 +2300,210 @@ TEST_F(GgmlLowerDsv4Gpu, CompressorReadsPitchedOwnerViewsAcrossBlockBoundaries) 
   }
 }
 
+TEST_F(GgmlLowerDsv4Gpu, FullHcPreparationMatchesReferenceAndChangedInputOwnerReplay) {
+  struct Case {
+    std::uint32_t width, hc, rows, iterations;
+    Encoding encoding;
+  };
+  for (const auto test :
+       std::array{Case{1, 1, 1, 1, Encoding::kF32}, Case{17, 3, 3, 5, Encoding::kF32},
+                  Case{129, 4, 3, 101, Encoding::kF16}, Case{8193, 4, 1, 2, Encoding::kBF16},
+                  Case{7, 65, 3, 2, Encoding::kF32}, Case{19, 2, 3, 1025, Encoding::kF32},
+                  Case{33, 5, 3, 5, Encoding::kBF16}, Case{256, 4, 3, 20, Encoding::kF16}}) {
+    SCOPED_TRACE(test.width);
+    SCOPED_TRACE(test.hc);
+    SCOPED_TRACE(test.iterations);
+    const std::uint64_t width = test.width, hc = test.hc, mixes = hc * (hc + 2);
+    ir::Builder b;
+    b.SetJoined();
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, hc, test.rows})));
+    const auto fn = b.Input(ir::Dense(test.encoding, ir::ShapeOf({width * hc, mixes})));
+    const auto scale = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({3})));
+    const auto base = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({mixes})));
+    const auto norm = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width})));
+    const auto outputs = b.Fused(
+        ir::FusedKind::kSinkhornHcPre, std::array{x, fn, scale, base, norm},
+        ir::SinkhornPreParams{
+            .streams = test.hc, .eps = 1e-6F, .hc_eps = 1e-6F, .iterations = test.iterations});
+    for (const auto output : outputs.span()) b.Output(output);
+    const auto next = b.Scale(outputs[0], 0.5F);
+    b.Output(next);
+    for (std::uint8_t owner = 0; owner < (test.rows > 1 ? 2 : 1); ++owner) {
+      b.SetOwner(owner);
+      const auto rows = owner == 0 ? 1U : test.rows - 1;
+      const auto part = [&](ir::TensorId input, const llmp::format::Shape& shape,
+                            std::uint64_t row_elements) {
+        return b.View(input, shape, ir::NaturalStrides(ir::Dense(Encoding::kF32, shape)),
+                      owner == 0 ? 0 : row_elements * sizeof(float));
+      };
+      const auto y = part(next, ir::ShapeOf({width, rows}), width);
+      const auto residual = part(x, ir::ShapeOf({width, hc, rows}), width * hc);
+      const auto post = part(outputs[1], ir::ShapeOf({hc, rows}), hc);
+      const auto comb = part(outputs[2], ir::ShapeOf({hc, hc, rows}), hc * hc);
+      b.Output(b.Scale(post, 0.25F));
+      b.Output(b.Scale(comb, 0.25F));
+      // Real carry consumers exercise the native four-stream recipe and the
+      // primitive fallback for other stream counts on independent owner views.
+      // The 65-stream row checks the same carry layout above without expanding
+      // its unrelated quadratic HcPost primitive fallback into this fixture.
+      if (test.hc <= 5) b.Output(b.HcPost(y, residual, post, comb, {.streams = test.hc}));
+    }
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+    auto reference = llmp::kernels::reference::Executor::Create(*graph);
+    ASSERT_TRUE(reference) << (reference ? "" : reference.error().detail);
+    pl::StepShape shape{.segments = {{.rows = 1, .outputs = 0, .want_head = false}}};
+    if (test.rows > 1)
+      shape.segments.push_back(
+          {.slot = 1, .rows = test.rows - 1, .outputs = 0, .want_head = false});
+    std::vector<co::StepInput> inputs;
+    for (const auto input : {x, fn, scale, base, norm})
+      inputs.push_back({.tensor = input, .kind = co::InputKind::kFeatures});
+    auto clone = graph->Clone();
+    ASSERT_TRUE(clone);
+    auto* step = Lower(std::move(*clone), inputs, shape);
+    ASSERT_NE(step, nullptr);
+    EXPECT_EQ(
+        std::ranges::count_if(step->plan.steps,
+                              [](const auto& s) { return s.implementation == kg::kDsv4HcPreName; }),
+        1);
+    auto weights = Values(width * hc * mixes, 0.01F);
+    if (test.encoding == Encoding::kF32)
+      Upload(Leaf(*step, fn), weights);
+    else if (test.encoding == Encoding::kF16) {
+      std::vector<ggml_fp16_t> encoded(weights.size());
+      ggml_fp32_to_fp16_row(weights.data(), encoded.data(),
+                            static_cast<std::int64_t>(weights.size()));
+      for (std::size_t i = 0; i < weights.size(); ++i) weights[i] = ggml_fp16_to_fp32(encoded[i]);
+      Upload(Leaf(*step, fn), encoded);
+    } else {
+      std::vector<ggml_bf16_t> encoded(weights.size());
+      ggml_fp32_to_bf16_row(weights.data(), encoded.data(),
+                            static_cast<std::int64_t>(weights.size()));
+      for (std::size_t i = 0; i < weights.size(); ++i) weights[i] = ggml_bf16_to_fp32(encoded[i]);
+      Upload(Leaf(*step, fn), encoded);
+    }
+    ASSERT_TRUE(reference->BindValues(fn, weights));
+    const std::vector<float> scales{0.6F, 0.7F, 0.8F};
+    const auto norms = Values(width, 0.7F);
+    ASSERT_TRUE(reference->BindValues(scale, scales));
+    ASSERT_TRUE(reference->BindValues(norm, norms));
+    Upload(Leaf(*step, scale), scales);
+    Upload(Leaf(*step, norm), norms);
+    for (unsigned revision = 0; revision < 2; ++revision) {
+      const auto values =
+          Values(width * hc * test.rows, 0.3F + 0.1F * static_cast<float>(revision));
+      const auto biases = Values(mixes, 0.1F + 0.03F * static_cast<float>(revision));
+      ASSERT_TRUE(reference->BindValues(x, values));
+      ASSERT_TRUE(reference->BindValues(base, biases));
+      ASSERT_TRUE(reference->Run());
+      Upload(Leaf(*step, x), values);
+      Upload(Leaf(*step, base), biases);
+      RunAndReplay(*step);
+      ASSERT_FALSE(HasFatalFailure());
+      ASSERT_EQ(step->keep.size(), graph->outputs().size());
+      for (std::size_t i = 0; i < step->keep.size(); ++i) {
+        const auto want = reference->Values(graph->outputs()[i]);
+        ASSERT_TRUE(want);
+        const auto got = Read(step->keep[i]);
+        ASSERT_EQ(got.size(), want->size());
+        for (std::size_t j = 0; j < got.size(); ++j) {
+          ASSERT_TRUE(std::isfinite(got[j]));
+          EXPECT_NEAR(got[j], (*want)[j],
+                      2e-5 * std::max(1.0, std::abs(static_cast<double>((*want)[j]))))
+              << i << ':' << j;
+        }
+      }
+    }
+  }
+}
+
+TEST_F(GgmlLowerDsv4Gpu, FullHcPreparationGridStrideKeepsBothOutputCanaries) {
+  constexpr std::uint64_t rows = 65537;
+  auto* c = Context(16);
+  auto* x = Place(ggml_new_tensor_3d(c, GGML_TYPE_F32, 1, 1, rows));
+  auto* fn = Place(ggml_new_tensor_2d(c, GGML_TYPE_F32, 1, 3));
+  auto* scale = Place(ggml_new_tensor_1d(c, GGML_TYPE_F32, 3));
+  auto* base = Place(ggml_new_tensor_1d(c, GGML_TYPE_F32, 3));
+  auto* norm = Place(ggml_new_tensor_1d(c, GGML_TYPE_F32, 1));
+  Upload(fn, std::vector<float>(3, 0.01F));
+  Upload(scale, std::vector<float>(3, 0.7F));
+  Upload(base, std::vector<float>(3, 0.1F));
+  Upload(norm, std::vector<float>(1, 1.0F));
+  auto* partials = Place(kg::Dsv4HcMix(c, x, fn));
+  auto* output = kg::Dsv4HcPre(c, partials, x, scale, base, norm, 1e-6F, 1e-6F, 2);
+  ASSERT_NE(output, nullptr);
+  auto* frame = Place(ggml_new_tensor_1d(c, GGML_TYPE_F32, output->ne[0] + 2));
+  kg::TensorArena::Bind(output, reinterpret_cast<std::uintptr_t>(frame->data) + 4);
+  const auto run = [&](kg::LaunchContext& context) -> std::expected<void, kg::KernelFailure> {
+    if (auto result = kg::RunDsv4HcMix(context, partials); !result) return result;
+    return kg::RunDsv4HcPre(context, output);
+  };
+  const auto capture_index = graphs.size();
+  for (const float value : {0.25F, 0.5F}) {
+    Upload(x, std::vector<float>(rows, value));
+    Upload(frame, std::vector<float>(static_cast<std::size_t>(frame->ne[0]), -123.0F));
+    ASSERT_TRUE(run(*launch));
+    ASSERT_TRUE(Finish());
+    if (graphs.size() == capture_index) {
+      auto result = launch->Capture(run);
+      ASSERT_TRUE(result);
+      graphs.push_back(std::move(*result));
+    }
+    ASSERT_TRUE(launch->Launch(graphs[capture_index]));
+    ASSERT_TRUE(Finish());
+    const auto got = Read(frame);
+    EXPECT_EQ(got.front(), -123.0F);
+    EXPECT_EQ(got.back(), -123.0F);
+    const double mix = value * static_cast<double>(0.01F) / std::sqrt(value * value + 1e-6F);
+    const double pre = 1.0 / (1.0 + std::exp(-(mix * 0.7F + 0.1F))) + 1e-6F;
+    const double weighted = value * pre;
+    const double want = weighted / std::sqrt(weighted * weighted + 1e-6F);
+    const double post = 2.0 / (1.0 + std::exp(-(mix * 0.7F + 0.1F)));
+    for (std::uint64_t t = 0; t < rows; ++t) {
+      EXPECT_NEAR(got[1 + t], want, 2e-5);
+      EXPECT_NEAR(got[1 + rows + t * 3], post, 2e-5);
+      EXPECT_NEAR(got[1 + rows + t * 3 + 1], 1.0, 2e-5);
+    }
+  }
+}
+
+TEST_F(GgmlLowerDsv4Gpu, FullHcPreparationNonfiniteMatricesKeepFiniteOtherOutputs) {
+  constexpr std::uint64_t width = 17, hc = 3, mixes = 15;
+  auto* c = Context(32);
+  auto* x = Place(ggml_new_tensor_3d(c, GGML_TYPE_F32, width, hc, 1));
+  auto* fn = Place(ggml_new_tensor_2d(c, GGML_TYPE_F32, width * hc, mixes));
+  auto* scale = Place(ggml_new_tensor_1d(c, GGML_TYPE_F32, 3));
+  auto* base = Place(ggml_new_tensor_1d(c, GGML_TYPE_F32, mixes));
+  auto* norm = Place(ggml_new_tensor_1d(c, GGML_TYPE_F32, width));
+  Upload(x, Values(width * hc));
+  Upload(fn, Values(width * hc * mixes, 0.01F));
+  Upload(scale, std::vector<float>(3, 0.7F));
+  Upload(norm, std::vector<float>(width, 1.0F));
+  auto* partials = Place(kg::Dsv4HcMix(c, x, fn));
+  for (const float eps : {0.0F, 1e-6F}) {
+    auto* pre = Place(kg::Dsv4HcPre(c, partials, x, scale, base, norm, 1e-6F, eps, 2));
+    for (const float nonfinite : {INFINITY, -INFINITY, NAN}) {
+      auto biases = Values(mixes, 0.1F);
+      std::fill(biases.begin() + 2 * hc, biases.end(), nonfinite);
+      Upload(base, biases);
+      ASSERT_TRUE(kg::RunDsv4HcMix(*launch, partials));
+      ASSERT_TRUE(kg::RunDsv4HcPre(*launch, pre));
+      ASSERT_TRUE(Finish());
+      const auto values = Read(pre);
+      for (std::size_t i = 0; i < width + hc; ++i) EXPECT_TRUE(std::isfinite(values[i]));
+      double expected = eps;
+      for (int phase = 0; phase < 3; ++phase) expected /= eps + hc * expected;
+      for (std::size_t i = width + hc; i < width + hc + hc * hc; ++i) {
+        if (eps == 0)
+          EXPECT_TRUE(std::isnan(values[i]));
+        else
+          EXPECT_NEAR(values[i], expected, 1e-6);
+      }
+    }
+  }
+}
+
 TEST_F(GgmlLowerDsv4Gpu, HcCarriesAndDownstreamOwnersMatchExistingHelpers) {
   constexpr std::uint64_t width = 4096;
   for (const auto encoding : {Encoding::kF32, Encoding::kF16, Encoding::kBF16}) {

@@ -26,6 +26,7 @@
 #include "execution/registry.h"
 #include "families/dsv4.h"
 #include "ggml.h"
+#include "ir/decompose.h"
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/dsv4_hc_norm.h"
 #include "kernels/ggml/dsv4_outa.h"
@@ -3166,7 +3167,7 @@ TEST(GgmlLowerDsv4Test, Prefill4096LowersWithExpertFusions) {
   EXPECT_EQ(f.registry.at(*prequant_at).capability->group, "ggml.mul_mat_id");
 }
 
-TEST(GgmlLowerDsv4Test, Dsv4HcPreAcceptsMultiplesOf256) {
+TEST(GgmlLowerDsv4Test, Dsv4HcPreAcceptsWidthsBeyondTheLegacySchedule) {
   using llmp::format::Encoding;
   using llmp::format::Layout;
   const auto* cap = kg::CapabilityOf(kg::kDsv4HcPrePackedName);
@@ -3206,8 +3207,8 @@ TEST(GgmlLowerDsv4Test, Dsv4HcPreAcceptsMultiplesOf256) {
     };
     ex::CapabilityQuery query{
         .op = cap->op, .operands = operands, .arch = 121, .params = param_bytes};
-    const bool valid = width >= 256 && width <= 8192 && (width % 256 == 0);
-    const bool valid_mix = width >= 256 && (width % 256 == 0);
+    const bool valid = true;
+    const bool valid_mix = true;
     EXPECT_EQ(cap->accepts(query), valid);
 
     auto arena = kg::TensorArena::Create(16);
@@ -3229,6 +3230,176 @@ TEST(GgmlLowerDsv4Test, Dsv4HcPreAcceptsMultiplesOf256) {
     kg::TensorArena::Bind(pre, 7ULL << 40);
     EXPECT_EQ(kg::CheckDsv4HcMix(mix).has_value(), valid_mix);
     EXPECT_EQ(kg::CheckDsv4HcPre(pre).has_value(), valid);
+  }
+}
+
+TEST(GgmlLowerDsv4Test, FullHcPreparationSelectedFromPrimitiveDefinition) {
+  using llmp::format::Encoding;
+  auto registry = Registry();
+  for (const auto hc : {1U, 3U, 4U, 65U}) {
+    SCOPED_TRACE(hc);
+    constexpr std::uint64_t width = 17, rows = 3;
+    const auto mixes = std::uint64_t{hc} * (hc + 2);
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, hc, rows})));
+    const auto fn = b.Weight(ir::Dense(Encoding::kF16, ir::ShapeOf({width * hc, mixes})), {});
+    const auto scale = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({3})), {.role = 1});
+    const auto base = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({mixes})), {.role = 2});
+    const auto norm = b.Weight(ir::Dense(Encoding::kF32, ir::ShapeOf({width})), {.role = 3});
+    const auto outputs =
+        ir::Decompose(b, ir::Fused(ir::FusedKind::kSinkhornHcPre),
+                      ir::ToBytes(ir::SinkhornPreParams{
+                          .streams = hc, .eps = 1e-6F, .hc_eps = 1e-6F, .iterations = 1025}),
+                      std::array{x, fn, scale, base, norm}, {});
+    for (const auto output : outputs.span()) b.Output(output);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+    const pl::StepShape shape{.segments = {{.rows = rows, .outputs = 0, .want_head = false}}};
+    const std::vector staged{x};
+    auto plan = pl::Plan(
+        std::move(*graph), registry, {.device_class = "sm_121", .arch = 121}, {},
+        {.staged = staged, .written = kg::WrittenBytes, .within = kg::WithinRoot, .shape = &shape});
+    ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
+    EXPECT_EQ(std::ranges::count_if(
+                  plan->applied,
+                  [](const auto& applied) { return applied.pattern == "sinkhorn_hc_pre"; }),
+              1);
+    EXPECT_EQ(std::ranges::count_if(plan->steps,
+                                    [&](const auto& step) {
+                                      return registry.at(step.implementation).name ==
+                                             kg::kDsv4HcPrePackedName;
+                                    }),
+              1);
+  }
+}
+
+TEST(GgmlLowerDsv4Test, FullHcPreparationChecksStorageAndNativeDescriptors) {
+  for (const auto hc : {1U, 3U, 4U, 65U}) {
+    SCOPED_TRACE(hc);
+    const auto layout = kg::HcFullShape(17, hc, 3);
+    ASSERT_TRUE(layout);
+    EXPECT_EQ(layout->tail, hc == 4 ? 32 : hc * (hc + 2));
+    auto arena = kg::TensorArena::Create(24);
+    ASSERT_TRUE(arena);
+    auto* c = arena->context();
+    auto* root = ggml_new_tensor_1d(c, GGML_TYPE_F32, 17 * hc * 3 + 1);
+    kg::TensorArena::Bind(root, 1ULL << 40);
+    auto* x = ggml_view_3d(c, root, 17, hc, 3, 17 * 4, 17 * hc * 4, 4);
+    kg::TensorArena::Bind(x, (1ULL << 40) + 4);
+    auto* fn =
+        ggml_new_tensor_2d(c, GGML_TYPE_F32, 17 * hc, static_cast<std::int64_t>(layout->mixes));
+    auto* scale = ggml_new_tensor_1d(c, GGML_TYPE_F32, 3);
+    auto* base = ggml_new_tensor_1d(c, GGML_TYPE_F32, static_cast<std::int64_t>(layout->mixes));
+    auto* norm = ggml_new_tensor_1d(c, GGML_TYPE_F32, 17);
+    auto* mix = kg::Dsv4HcMix(c, x, fn);
+    ASSERT_NE(mix, nullptr);
+    std::uint64_t address = 2ULL << 40;
+    for (auto* t : {fn, scale, base, norm, mix}) {
+      kg::TensorArena::Bind(t, address);
+      address += 1ULL << 40;
+    }
+    for (const auto iterations : {1U, 101U, 1025U, UINT32_MAX}) {
+      auto* pre = kg::Dsv4HcPre(c, mix, x, scale, base, norm, 1e-6F, 1e-6F, iterations);
+      ASSERT_NE(pre, nullptr);
+      kg::TensorArena::Bind(pre, 8ULL << 40);
+      EXPECT_TRUE(kg::CheckDsv4HcPre(pre));
+      EXPECT_EQ(static_cast<std::uint32_t>(kg::LlmpOpInt(pre, 2)), iterations);
+      EXPECT_EQ(ggml_nbytes(pre), layout->output_bytes);
+      for (auto* t : {pre, x, fn, scale, base, norm, mix}) {
+        const auto nb = t->nb[1];
+        t->nb[1] += 4;
+        EXPECT_FALSE(kg::CheckDsv4HcPre(pre));
+        t->nb[1] = nb;
+        const auto data = t->data;
+        t->data = static_cast<char*>(data) + 2;
+        EXPECT_FALSE(kg::CheckDsv4HcPre(pre));
+        t->data = reinterpret_cast<void*>(UINTPTR_MAX - 3);
+        EXPECT_FALSE(kg::CheckDsv4HcPre(pre));
+        t->data = data;
+      }
+      const auto data = pre->data;
+      for (const auto* t : {x, scale, base, norm, mix}) {
+        pre->data = t->data;
+        EXPECT_FALSE(kg::CheckDsv4HcPre(pre));
+      }
+      pre->data = data;
+      --root->ne[0];
+      EXPECT_FALSE(kg::CheckDsv4HcPre(pre));
+      ++root->ne[0];
+      EXPECT_TRUE(kg::CheckDsv4HcPre(pre));
+    }
+    EXPECT_EQ(kg::Dsv4HcPre(c, mix, x, scale, base, norm, 1e-6F, 1e-6F, 0), nullptr);
+    EXPECT_EQ(kg::Dsv4HcPre(c, mix, x, scale, base, norm, NAN, 1e-6F, 1), nullptr);
+  }
+  EXPECT_TRUE(kg::HcFullShape(1, 1, 65537));
+  EXPECT_TRUE(kg::HcFullShape(8193, 4, 1));
+  EXPECT_FALSE(kg::HcFullShape(0, 4, 1));
+  EXPECT_FALSE(kg::HcFullShape(1, 0, 1));
+  EXPECT_FALSE(kg::HcFullShape(1, 4, 0));
+  EXPECT_FALSE(kg::HcFullShape(UINT64_MAX, 4, 1));
+  EXPECT_FALSE(kg::HcFullShape(1, UINT32_MAX, 1));
+  EXPECT_FALSE(kg::HcFullShape(1, 4, UINT64_MAX));
+}
+
+TEST(GgmlLowerDsv4Test, FullHcPreparationFundsCarriesAndPartialsAndRefusesShortStorage) {
+  using llmp::format::Encoding;
+  for (const auto hc : {1U, 3U, 4U, 65U}) {
+    for (const auto iterations : {1U, 1025U, UINT32_MAX}) {
+      SCOPED_TRACE(hc);
+      SCOPED_TRACE(iterations);
+      ir::Builder b;
+      const auto mixes = std::uint64_t{hc} * (hc + 2);
+      const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({17, hc, 3})));
+      const auto fn = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({17 * hc, mixes})));
+      const auto scale = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({3})));
+      const auto base = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({mixes})));
+      const auto norm = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({17})));
+      const auto outputs =
+          b.Fused(ir::FusedKind::kSinkhornHcPre, std::array{x, fn, scale, base, norm},
+                  ir::SinkhornPreParams{
+                      .streams = hc, .eps = 1e-6F, .hc_eps = 1e-6F, .iterations = iterations});
+      for (const auto output : outputs.span()) b.Output(output);
+      auto graph = std::move(b).Finish();
+      ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+      co::StepGraph step{.graph = std::move(*graph), .inputs = {}, .weights = {}, .state = {}};
+      const std::vector staged{x, fn, scale, base, norm};
+      for (const auto t : staged)
+        step.inputs.push_back({.tensor = t, .kind = co::InputKind::kFeatures});
+      const pl::StepShape shape{.segments = {{.rows = 3, .outputs = 0, .want_head = false}}};
+      auto registry = Registry();
+      auto plan =
+          pl::Plan(step.graph.Clone(), registry, {.device_class = "sm_121", .arch = 121}, {},
+                   {.staged = staged,
+                    .written = kg::WrittenBytes,
+                    .within = kg::WithinRoot,
+                    .shape = &shape});
+      ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
+      ASSERT_TRUE(std::ranges::any_of(plan->steps, [&](const auto& step) {
+        return registry.at(step.implementation).name == kg::kDsv4HcPrePackedName;
+      }));
+      const auto layout = kg::HcFullShape(17, hc, 3);
+      ASSERT_TRUE(layout);
+      EXPECT_EQ(kg::WrittenBytes(plan->graph, plan->graph.outputs()[0]), layout->root_bytes);
+      kn::Addresses addresses{.weight = {},
+                              .weight_rows = {},
+                              .state = {},
+                              .save = {},
+                              .activations = 1ULL << 40,
+                              .activation_bytes = plan->placement.extent};
+      auto lowered = kg::LowerStep({*plan, step, shape, addresses, 256}, registry, Device());
+      ASSERT_TRUE(lowered) << (lowered ? "" : lowered.error().detail);
+      std::size_t pre_count = 0;
+      for (const auto& s : lowered->plan.steps) {
+        if (s.implementation != kg::kDsv4HcPreName) continue;
+        ++pre_count;
+        EXPECT_TRUE(kg::CheckDsv4HcPre(s.nodes[0]));
+        EXPECT_EQ(ggml_nbytes(s.nodes[0]), layout->output_bytes);
+        EXPECT_EQ(ggml_nbytes(s.nodes[0]->src[0]), layout->partial_bytes);
+      }
+      EXPECT_EQ(pre_count, 1U);
+      --addresses.activation_bytes;
+      EXPECT_FALSE(kg::LowerStep({*plan, step, shape, addresses, 256}, registry, Device()));
+    }
   }
 }
 

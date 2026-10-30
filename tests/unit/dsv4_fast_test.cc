@@ -1952,7 +1952,13 @@ TEST_F(Dsv4FastTest, TheMixReadsF16AndBf16WeightsAsTheirF32Values) {
   EXPECT_FALSE(kg::Dsv4HcMixWeightType(GGML_TYPE_Q8_0));
   ggml_tensor* xt = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, kHc, 1));
   ggml_tensor* quantized = Place(ggml_new_tensor_2d(c(), GGML_TYPE_Q8_0, kFlat, kMixes));
-  EXPECT_FALSE(kg::CheckDsv4HcMix(Place(kg::Dsv4HcMix(c(), xt, quantized))).has_value());
+  EXPECT_EQ(kg::Dsv4HcMix(c(), xt, quantized), nullptr);
+  ggml_tensor* valid = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kFlat, kMixes));
+  ggml_tensor* forged = kg::Dsv4HcMix(c(), xt, valid);
+  ASSERT_NE(forged, nullptr);
+  Place(forged);
+  forged->src[1] = quantized;
+  EXPECT_FALSE(kg::CheckDsv4HcMix(forged).has_value());
 }
 
 TEST_F(Dsv4FastTest, TheCompressorMatchesFp64AndGivesZerosForMaskedBlocks) {

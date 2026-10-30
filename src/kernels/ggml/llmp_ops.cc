@@ -2742,8 +2742,6 @@ namespace {
 constexpr std::int64_t kQ8Block = 32;        // QK8_1
 constexpr std::int64_t kQ8BlockBytes = 36;   // sizeof(block_q8_1)
 constexpr std::int64_t kQ8RowPadding = 512;  // MATRIX_ROW_PADDING
-constexpr std::int64_t kDsv4HcStreams = 4;   // the kernels' hc
-constexpr std::int64_t kDsv4HcMixes = (2 + kDsv4HcStreams) * kDsv4HcStreams;
 
 std::int64_t Q8Padded(std::int64_t k) {
   return (k + kQ8RowPadding - 1) / kQ8RowPadding * kQ8RowPadding;
@@ -2937,16 +2935,68 @@ bool Dsv4HcMixWeightType(ggml_type type) {
   return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
 }
 
+std::optional<HcFullLayout> HcFullShape(std::uint64_t width, std::uint64_t hc, std::uint64_t rows) {
+  // Leave room for both 256-byte alignments before adding physical regions.
+  constexpr std::uint64_t max = (INT64_MAX - 511) / sizeof(float);
+  if (width == 0 || hc == 0 || hc > UINT32_MAX || rows == 0 || hc > max / (hc + 2) ||
+      width > max / hc)
+    return std::nullopt;
+  const auto mixes = hc * (hc + 2), flat = width * hc;
+  if (flat > max / rows) return std::nullopt;
+  const bool legacy = hc == 4 && width % 256 == 0 && flat <= INT32_MAX && rows <= 65535;
+  const std::uint64_t chunks = legacy ? kDsv4HcChunks : 1;
+  const std::uint64_t tail = hc == 4 ? kDsv4HcTail : mixes;
+  if (width > max - tail || width + tail > max / rows || mixes + 1 > max / chunks ||
+      (mixes + 1) * chunks > max / rows)
+    return std::nullopt;
+  const auto output = (width + tail) * rows, partial = (mixes + 1) * chunks * rows;
+  if (output > max - partial) return std::nullopt;
+  const auto round = [](std::uint64_t bytes) { return (bytes + 255) / 256 * 256; };
+  return HcFullLayout{.width = width,
+                      .streams = hc,
+                      .rows = rows,
+                      .mixes = mixes,
+                      .chunks = chunks,
+                      .tail = tail,
+                      .output_bytes = output * 4,
+                      .partial_bytes = partial * 4,
+                      .root_bytes = round(output * 4) + round(partial * 4),
+                      .legacy_mix = legacy};
+}
+bool HcFullLegacyPre(const HcFullLayout& l, std::uint32_t iterations) {
+  return l.legacy_mix && l.width <= 8192 && iterations >= 1 && iterations <= 100;
+}
+
 ggml_tensor* Dsv4HcMix(ggml_context* context, ggml_tensor* x, ggml_tensor* fn) {
-  return Custom(context, GGML_TYPE_F32, {fn->ne[1] + 1, kDsv4HcChunks, x->ne[2], 1}, {x, fn},
-                kTagDsv4HcMix.data());
+  if (!x || !fn) return nullptr;
+  const auto l =
+      HcFullShape(static_cast<std::uint64_t>(x->ne[0]), static_cast<std::uint64_t>(x->ne[1]),
+                  static_cast<std::uint64_t>(x->ne[2]));
+  if (!l || !Dsv4HcMixWeightType(fn->type) ||
+      l->width * l->streams > (INT64_MAX / ggml_type_size(fn->type)) / l->mixes ||
+      !Shaped(x, x->ne[0], x->ne[1], x->ne[2]) ||
+      !Shaped(fn, static_cast<std::int64_t>(l->width * l->streams),
+              static_cast<std::int64_t>(l->mixes), 1))
+    return nullptr;
+  return Custom(
+      context, GGML_TYPE_F32,
+      {static_cast<std::int64_t>(l->mixes + 1), static_cast<std::int64_t>(l->chunks), x->ne[2], 1},
+      {x, fn}, kTagDsv4HcMix.data());
 }
 
 ggml_tensor* Dsv4HcPre(ggml_context* context, ggml_tensor* partials, ggml_tensor* x,
                        ggml_tensor* scale, ggml_tensor* base, ggml_tensor* norm, float rms_eps,
-                       float hc_eps, std::int32_t iterations) {
-  ggml_tensor* node = Custom(context, GGML_TYPE_F32, {(x->ne[0] + kDsv4HcTail) * x->ne[2], 1, 1, 1},
-                             {partials, x, scale, base, norm}, kTagDsv4HcPre.data());
+                       float hc_eps, std::uint32_t iterations) {
+  if (!partials || !x || !scale || !base || !norm || iterations == 0 || !std::isfinite(rms_eps) ||
+      rms_eps < 0 || !std::isfinite(hc_eps) || hc_eps < 0)
+    return nullptr;
+  const auto l =
+      HcFullShape(static_cast<std::uint64_t>(x->ne[0]), static_cast<std::uint64_t>(x->ne[1]),
+                  static_cast<std::uint64_t>(x->ne[2]));
+  if (!l) return nullptr;
+  ggml_tensor* node =
+      Custom(context, GGML_TYPE_F32, {static_cast<std::int64_t>(l->output_bytes / 4), 1, 1, 1},
+             {partials, x, scale, base, norm}, kTagDsv4HcPre.data());
   WithFloat(node, 0, rms_eps);
   WithFloat(node, 1, hc_eps);
   std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset + 8, &iterations,
@@ -3269,36 +3319,43 @@ std::expected<void, KernelFailure> CheckDsv4HcMix(const ggml_tensor* node) {
   }
   const ggml_tensor* x = node->src[0];
   const ggml_tensor* fn = node->src[1];
-  const std::int64_t flat = x->ne[0] * x->ne[1];
-  if (!IsF32(x) || !Dsv4HcMixWeightType(fn->type) || x->ne[1] != kDsv4HcStreams ||
-      fn->ne[0] != flat || fn->ne[1] != kDsv4HcMixes ||
-      !Shaped(node, kDsv4HcMixes + 1, kDsv4HcChunks, x->ne[2]) ||
-      flat < kDsv4HcChunks * kDsv4HcStreams || flat % (kDsv4HcChunks * kDsv4HcStreams) != 0 ||
-      std::cmp_greater(flat, kInt32Max) || x->ne[2] > 65535 || !Aligned(x, 16) ||
-      !Aligned(fn, 16)) {
-    return Rejected(
-        "streams F32 [width, 4, tokens] with width a multiple of 256, and mixing weights F32, F16 "
-        "or "
-        "BF16 [4 · width, 24]");
-  }
+  const auto l =
+      HcFullShape(static_cast<std::uint64_t>(x->ne[0]), static_cast<std::uint64_t>(x->ne[1]),
+                  static_cast<std::uint64_t>(x->ne[2]));
+  if (!l || !IsF32(x) || !Dsv4HcMixWeightType(fn->type) || !IsF32(node) ||
+      l->width * l->streams > (INT64_MAX / ggml_type_size(fn->type)) / l->mixes ||
+      !Shaped(x, x->ne[0], x->ne[1], x->ne[2]) ||
+      !Shaped(fn, static_cast<std::int64_t>(l->width * l->streams),
+              static_cast<std::int64_t>(l->mixes), 1) ||
+      !Shaped(node, static_cast<std::int64_t>(l->mixes + 1), static_cast<std::int64_t>(l->chunks),
+              static_cast<std::int64_t>(l->rows)) ||
+      !Aligned(x, 4) || !Aligned(fn, ggml_type_size(fn->type)) || !Aligned(node, 4))
+    return Rejected("checked packed HC streams and F32/F16/BF16 mixing weights");
+  for (const auto* t : {node, x, fn})
+    if (!SinkhornBacking(t)) return Rejected("current HC backing and contained views");
   return CheckDense(node, {x, fn});
 }
 
 std::expected<void, KernelFailure> CheckDsv4HcPre(const ggml_tensor* node) {
-  if (auto checked = CheckCustom(node, LlmpOp::kDsv4HcPre, 5); !checked) {
-    return checked;
-  }
+  if (auto checked = CheckCustom(node, LlmpOp::kDsv4HcPre, 5); !checked) return checked;
   const ggml_tensor* partials = node->src[0];
   const ggml_tensor* x = node->src[1];
-  const std::int64_t width = x->ne[0];
-  const std::int64_t tokens = x->ne[2];
-  if (LlmpOpOf(partials) != LlmpOp::kDsv4HcMix || partials->src[0] != x || !IsF32(x) ||
-      x->ne[1] != kDsv4HcStreams || !Vector(node->src[2], 3) ||
-      !Vector(node->src[3], kDsv4HcMixes) || !Vector(node->src[4], width) ||
-      !Shaped(node, (width + kDsv4HcTail) * tokens, 1, 1) || width < 256 || width > 8192 ||
-      (width % 256) != 0 || LlmpOpInt(node, 2) < 1 || LlmpOpInt(node, 2) > 100 || tokens > 65535) {
-    return Rejected("a llmp.dsv4.hc_mix of the streams, their scales, bases and norm weight");
-  }
+  const auto l =
+      HcFullShape(static_cast<std::uint64_t>(x->ne[0]), static_cast<std::uint64_t>(x->ne[1]),
+                  static_cast<std::uint64_t>(x->ne[2]));
+  const auto iterations = static_cast<std::uint32_t>(LlmpOpInt(node, 2));
+  if (!l || LlmpOpOf(partials) != LlmpOp::kDsv4HcMix || partials->src[0] != x ||
+      !CheckDsv4HcMix(partials) || !IsF32(node) || !Vector(node->src[2], 3) ||
+      !Vector(node->src[3], static_cast<std::int64_t>(l->mixes)) ||
+      !Vector(node->src[4], x->ne[0]) ||
+      !Shaped(node, static_cast<std::int64_t>(l->output_bytes / 4), 1, 1) || iterations == 0 ||
+      !std::isfinite(LlmpOpFloat(node, 0)) || LlmpOpFloat(node, 0) < 0 ||
+      !std::isfinite(LlmpOpFloat(node, 1)) || LlmpOpFloat(node, 1) < 0)
+    return Rejected("a checked HC mix with positive iterations, scales, bases and norm weight");
+  for (const auto* t : std::array<const ggml_tensor*, 6>{node, partials, x, node->src[2],
+                                                         node->src[3], node->src[4]})
+    if (!Aligned(t, 4) || !SinkhornBacking(t))
+      return Rejected("aligned current HC backing and contained views");
   return CheckDense(node, {partials, x, node->src[2], node->src[3], node->src[4]});
 }
 

@@ -1004,14 +1004,15 @@ LLMP_GGML_RECIPE(kDsv4WeightedReduceName, llmp::ir::Fused(llmp::ir::FusedKind::k
                    return RunDsv4OrderedReduce(launch, n[0]);
                  }))
 
-LLMP_GGML_RECIPE("llmp.dsv4.hc_mix", llmp::ir::Primitive(llmp::ir::Op::kHcPre),
-                 "HcMixKernel: 64 chunks of a token, 24 dot products and the sum of squares", 1,
-                 ([](ConstNodes n) { return CheckDsv4HcMix(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) { return RunDsv4HcMix(launch, n[0]); }))
+LLMP_GGML_RECIPE(
+    "llmp.dsv4.hc_mix", llmp::ir::Primitive(llmp::ir::Op::kHcPre),
+    "HC mixing: legacy 64-chunk schedule or generic grid-stride products and sum of squares", 1,
+    ([](ConstNodes n) { return CheckDsv4HcMix(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunDsv4HcMix(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.dsv4.hc_pre", llmp::ir::Primitive(llmp::ir::Op::kHcPre),
-                 "HcPreKernel: a 1,024-thread block a token; mixes, Sinkhorn, weighted sum, "
-                 "RMSNorm times the weight",
+                 "HC preparation: legacy 1,024-thread schedule or generic output-funded Sinkhorn, "
+                 "weighted sum and RMSNorm times the weight",
                  1, ([](ConstNodes n) { return CheckDsv4HcPre(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunDsv4HcPre(launch, n[0]); }))
 

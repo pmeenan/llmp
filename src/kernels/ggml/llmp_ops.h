@@ -84,6 +84,7 @@
 #include <cstdint>
 #include <expected>
 #include <limits>
+#include <optional>
 #include <span>
 
 #include "ggml.h"
@@ -1105,9 +1106,10 @@ std::expected<void, KernelFailure> RunQsaAttn(LaunchContext& launch, ggml_tensor
 //   llmp.dsv4.hc_pre  the mixes, pre and post weights and the Sinkhorn
 //                       combination, the streams' weighted sum and its
 //                       RMSNorm times the layer's norm weight: F32
-//                       [(width + 32) · tokens], the normed rows packed,
-//                       then each token's 32: post (4) and comb (16,
-//                       dst-major as dsv4_hc_comb writes it).
+//                       [(width + tail) · tokens], the normed rows packed,
+//                       then each token's post, comb and funded pre scratch.
+//                       HcFullLayout defines the tail; the legacy four-stream
+//                       schedule retains its original 32-float pitch.
 //
 // `q8` of a vecq node is a llmp.q8_1 node. Routed products read `ids`
 // (I32 [used, tokens], rows may be strided, as a llmp.dsv4.route node's
@@ -1166,8 +1168,9 @@ ggml_tensor* CombineSelectedWeights(ggml_context* context, ggml_tensor* down, gg
 ggml_tensor* Dsv4Combine(ggml_context* context, ggml_tensor* down, ggml_tensor* route,
                          ggml_tensor* shared);
 // `x` F32 [width, hc, tokens] packed, `fn` [width · hc, mixes] of a type
-// Dsv4HcMixWeightType takes: F32 [mixes + 1, kDsv4HcChunks, tokens]. Each
-// weight is widened to F32 exactly, so every type's sums take one order.
+// Dsv4HcMixWeightType takes: F32 [mixes + 1, chunks, tokens]. HcFullLayout
+// selects the unchanged legacy chunk schedule or one generic partial. Each
+// weight is widened to F32 exactly within its selected reduction schedule.
 ggml_tensor* Dsv4HcMix(ggml_context* context, ggml_tensor* x, ggml_tensor* fn);
 // The mixing weights' types llmp.dsv4.hc_mix reads: F32, F16 and BF16.
 bool Dsv4HcMixWeightType(ggml_type type);
@@ -1175,8 +1178,18 @@ bool Dsv4HcMixWeightType(ggml_type type);
 // F32 [(2 + hc) · hc], `norm` F32 [width].
 ggml_tensor* Dsv4HcPre(ggml_context* context, ggml_tensor* partials, ggml_tensor* x,
                        ggml_tensor* scale, ggml_tensor* base, ggml_tensor* norm, float rms_eps,
-                       float hc_eps, std::int32_t iterations);
-inline constexpr std::int64_t kDsv4HcTail = 32;  // hc_pre's floats after the normed row
+                       float hc_eps, std::uint32_t iterations);
+inline constexpr std::int64_t kDsv4HcTail = 32;  // historical four-stream tail
+// Both launch schedules share this checked, output-funded physical contract.
+// Generic tails contain post[hc], comb[hc*hc], then pre[hc] scratch.
+struct HcFullLayout {
+  std::uint64_t width = 0, streams = 0, rows = 0, mixes = 0, chunks = 0, tail = 0;
+  std::uint64_t output_bytes = 0, partial_bytes = 0, root_bytes = 0;
+  bool legacy_mix = false;
+};
+std::optional<HcFullLayout> HcFullShape(std::uint64_t width, std::uint64_t streams,
+                                        std::uint64_t rows);
+bool HcFullLegacyPre(const HcFullLayout& layout, std::uint32_t iterations);
 // llmp.dsv4.compress: a compressor's blocks before their norm, as
 // deepseek4.cpp's build_overlap_compressed_kv_from_state (overlap) or
 // build_hca_compressed_kv_from_state computes them from the state ring and
