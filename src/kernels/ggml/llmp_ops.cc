@@ -509,11 +509,17 @@ bool GemvBf16Wide(const ggml_tensor* node) {
   return LlmpOpOf(node) == LlmpOp::kGemmBf16 && LlmpOpInt(node, 0) == 2;
 }
 
+bool GemvBf16VectorExtents(std::uint64_t k, std::uint64_t columns) {
+  return k > 0 && k % 8 == 0 && k <= static_cast<std::uint64_t>(kGemvBf16MaxK) && columns > 0 &&
+         columns <= static_cast<std::uint64_t>(kGemvBf16Columns);
+}
+
 bool UsesGemvBf16Vector(const ggml_tensor* node) {
   if (!IsGemvBf16(node) || node->src[0] == nullptr || node->src[1] == nullptr) return false;
   const auto columns = node->src[1]->ne[1];
-  return (columns <= kGemvBf16FastColumns || (GemvBf16Wide(node) && columns <= kGemvBf16Columns)) &&
-         node->src[0]->ne[0] % 8 == 0 && node->src[0]->ne[0] <= kGemvBf16MaxK;
+  return (columns <= kGemvBf16FastColumns || GemvBf16Wide(node)) &&
+         GemvBf16VectorExtents(static_cast<std::uint64_t>(node->src[0]->ne[0]),
+                               static_cast<std::uint64_t>(columns));
 }
 
 ggml_tensor* GdnConv(ggml_context* context, ggml_tensor* x, ggml_tensor* history,
@@ -1977,6 +1983,14 @@ std::expected<void, KernelFailure> CheckGemmBf16(const ggml_tensor* node) {
   return CheckDense(node, {weights, x});
 }
 
+std::expected<void, KernelFailure> CheckGemvBf16Vector(const ggml_tensor* node) {
+  if (auto checked = CheckGemmBf16(node); !checked) return checked;
+  if (!GemvBf16Wide(node) || !UsesGemvBf16Vector(node) || node->src[0]->op != GGML_OP_NONE ||
+      node->src[0]->view_src != nullptr)
+    return Rejected("a concrete row-invariant BF16 vector recipe with an unchanged weight leaf");
+  return {};
+}
+
 ggml_tensor* Mxfp8Quantize(ggml_context* context, ggml_tensor* x) {
   const mxfp8::RowsLayout layout{.k = static_cast<std::uint64_t>(x->ne[0]),
                                  .rows = static_cast<std::uint64_t>(x->ne[1])};
@@ -2096,8 +2110,50 @@ std::expected<void, KernelFailure> CheckMxfp8Gemm(const ggml_tensor* node) {
   return CheckDense(node, {a, codes, scales});
 }
 
+bool HcPrepVectorExtents(std::uint64_t width, std::uint64_t hc, std::uint64_t rows) {
+  return width > 0 && width % 4 == 0 && width / 4 <= 1024 && hc > 0 && hc <= 8 && rows > 0 &&
+         rows <= INT32_MAX;
+}
+
+bool HcPrepExtents(std::uint64_t width, std::uint64_t hc, std::uint64_t rows, bool combine,
+                   bool inject) {
+  constexpr auto max = static_cast<std::uint64_t>(INT64_MAX);
+  if (!HcNormExtents(width, hc, rows)) return false;
+  const auto count = width * hc * rows;
+  // The inject matrix and all aligned blob sections must fit signed bytes.
+  if (inject && width * hc > max / 2 / hc) return false;
+  std::uint64_t total = combine ? count * 4 : 0;
+  const auto append = [&](std::uint64_t bytes) {
+    if (total > max - 255) return false;
+    total = HcPrepLayout::Align(total);
+    if (bytes > max - total) return false;
+    total += bytes;
+    return true;
+  };
+  if (!append(count * 2) || !append(inject ? hc * rows * 4 : 0)) return false;
+  return !inject || HcPrepVectorExtents(width, hc, rows) || append(hc * rows * 4);
+}
+
+std::uint64_t HcPrepLayout::bytes() const {
+  if (!HcPrepExtents(static_cast<std::uint64_t>(width), static_cast<std::uint64_t>(hc),
+                     static_cast<std::uint64_t>(t), combine, inject))
+    return UINT64_MAX;
+  const auto tail =
+      inject ? static_cast<std::uint64_t>(hc) * static_cast<std::uint64_t>(t) * sizeof(float) : 0;
+  return inject &&
+                 !HcPrepVectorExtents(static_cast<std::uint64_t>(width),
+                                      static_cast<std::uint64_t>(hc), static_cast<std::uint64_t>(t))
+             ? inverse() + tail
+             : logits() + tail;
+}
+
 ggml_tensor* HcPrep(ggml_context* context, ggml_tensor* x, ggml_tensor* norm, ggml_tensor* inject,
                     ggml_tensor* out, ggml_tensor* logits, float eps) {
+  if (!x || !norm || (out == nullptr) != (logits == nullptr) ||
+      !HcPrepExtents(static_cast<std::uint64_t>(x->ne[0]), static_cast<std::uint64_t>(x->ne[1]),
+                     static_cast<std::uint64_t>(x->ne[2]), out != nullptr, inject != nullptr) ||
+      !std::isfinite(eps) || eps < 0.0F)
+    return nullptr;
   const HcPrepLayout layout{.width = x->ne[0],
                             .hc = x->ne[1],
                             .t = x->ne[2],
@@ -2170,9 +2226,9 @@ ggml_tensor* HcMixBf16(ggml_context* context, ggml_tensor* normed, ggml_tensor* 
 namespace {
 
 HcPrepLayout HcPrepLayoutOf(const ggml_tensor* node) {
-  return {.width = LlmpOpInt(node, 0),
-          .hc = LlmpOpInt(node, 1),
-          .t = LlmpOpInt(node, 2),
+  return {.width = node && node->src[0] ? node->src[0]->ne[0] : 0,
+          .hc = node && node->src[0] ? node->src[0]->ne[1] : 0,
+          .t = node && node->src[0] ? node->src[0]->ne[2] : 0,
           .combine = LlmpOpInt(node, 3) == 1,
           .inject = LlmpOpInt(node, 4) == 1};
 }
@@ -2186,6 +2242,7 @@ bool Rows(const ggml_tensor* t, ggml_type type, std::int64_t n0, std::int64_t n1
 }  // namespace
 
 std::expected<void, KernelFailure> CheckHcPrep(const ggml_tensor* node) {
+  if (!node) return Rejected("an HC preparation node");
   const HcPrepLayout l = HcPrepLayoutOf(node);
   const int arity = 2 + (l.inject ? 1 : 0) + (l.combine ? 2 : 0);
   if (auto checked = CheckCustom(node, LlmpOp::kHcPrep, arity); !checked) {
@@ -2197,37 +2254,45 @@ std::expected<void, KernelFailure> CheckHcPrep(const ggml_tensor* node) {
   const ggml_tensor* out = l.combine ? node->src[l.inject ? 3 : 2] : nullptr;
   const ggml_tensor* logits = l.combine ? node->src[l.inject ? 4 : 3] : nullptr;
   const float eps = LlmpOpFloat(node, 5);
-  const std::int64_t wide = l.width * l.hc;
-  if (l.width <= 0 || l.width % 8 != 0 || l.width > 4096 || l.hc <= 0 || l.hc > 8 || l.t <= 0 ||
-      std::cmp_greater(wide, 1 << 16) || std::cmp_greater(l.t, kInt32Max) ||
+  if (!HcPrepExtents(static_cast<std::uint64_t>(l.width), static_cast<std::uint64_t>(l.hc),
+                     static_cast<std::uint64_t>(l.t), l.combine, l.inject) ||
       (LlmpOpInt(node, 3) != 0 && !l.combine) || (LlmpOpInt(node, 4) != 0 && !l.inject) ||
-      !std::isfinite(eps) || eps < 0.0f) {
-    return Rejected(
-        "streams of whole 8 values, at most 4,096 of them (a thread a float4 column), at most 8 "
-        "streams, a finite eps");
-  }
-  if (!IsF32(x) || x->ne[0] != l.width || x->ne[1] != l.hc || x->ne[2] != l.t || x->ne[3] != 1 ||
-      !Packed(x) || !Aligned(x, 16) || !Vector(norm, wide) || !Aligned(norm, 16) ||
-      (inject != nullptr && !Rows(inject, GGML_TYPE_BF16, wide, l.hc)) ||
-      (out != nullptr && !Rows(out, GGML_TYPE_F32, l.width, l.t)) ||
-      (logits != nullptr &&
-       (!IsF32(logits) || !Shaped(logits, l.hc, l.t, 1) || logits->nb[0] != sizeof(float) ||
-        logits->nb[1] != static_cast<std::size_t>(l.hc) * sizeof(float) ||
-        !Aligned(logits, sizeof(float))))) {
-    return Rejected(
-        "F32 streams [width, hc, t], a norm weight [width · hc], a BF16 inject weight [width · "
-        "hc, hc], an F32 output [width, t] and logits [hc, t], packed and aligned");
-  }
+      !std::isfinite(eps) || eps < 0.0F)
+    return Rejected("positive HC extents within signed storage and finite nonnegative epsilon");
+  const std::int64_t wide = l.width * l.hc;
+  const bool vector =
+      HcPrepVectorExtents(static_cast<std::uint64_t>(l.width), static_cast<std::uint64_t>(l.hc),
+                          static_cast<std::uint64_t>(l.t));
+  const std::size_t alignment = vector ? 16 : 4;
+  if (!IsF32(x) || !Shaped(x, l.width, l.hc, l.t) || !Aligned(x, alignment) ||
+      !Vector(norm, wide) || !Aligned(norm, alignment) ||
+      (inject && (inject->type != GGML_TYPE_BF16 || !Shaped(inject, wide, l.hc, 1) ||
+                  !Aligned(inject, vector ? 16 : 2))) ||
+      (out && (!IsF32(out) || !Shaped(out, l.width, l.t, 1) || !Aligned(out, alignment))) ||
+      (logits && (!IsF32(logits) || !Shaped(logits, l.hc, l.t, 1) || !Aligned(logits, 4))))
+    return Rejected("packed F32 streams, norm, output and logits; BF16 injection matrix");
+  if (vector &&
+      (LlmpOpInt(node, 0) != l.width || LlmpOpInt(node, 1) != l.hc || LlmpOpInt(node, 2) != l.t))
+    return Rejected("vector schedule dimensions matching the source");
   if (node->type != GGML_TYPE_I8 || !Shaped(node, static_cast<std::int64_t>(l.bytes()), 1, 1) ||
-      !Aligned(node, 256)) {
-    return Rejected("a 256-byte aligned I8 blob of the layout's bytes");
-  }
-  for (const ggml_tensor* t : {x, norm, inject, out, logits}) {
-    if (t != nullptr && !Disjoint(node, t, false)) {
-      return Rejected("an output overlapping an operand");
+      !Aligned(node, 256))
+    return Rejected("a 256-byte aligned I8 blob including all intermediate scales");
+  if (auto checked = CheckDense(node, {x, norm}); !checked) return checked;
+  for (const auto* operand : {inject, out, logits}) {
+    if (operand) {
+      if (auto checked = CheckDense(node, {operand}); !checked) return checked;
     }
   }
-  return CheckDense(node, {x, norm});
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckHcPrepSchedule(const ggml_tensor* node, bool vector) {
+  if (auto checked = CheckHcPrep(node); !checked) return checked;
+  const auto l = HcPrepLayoutOf(node);
+  if (HcPrepVectorExtents(static_cast<std::uint64_t>(l.width), static_cast<std::uint64_t>(l.hc),
+                          static_cast<std::uint64_t>(l.t)) != vector)
+    return Rejected("the selected HC preparation schedule's concrete geometry");
+  return {};
 }
 
 std::expected<void, KernelFailure> CheckHcLo(const ggml_tensor* node) {

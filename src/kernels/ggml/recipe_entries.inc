@@ -666,6 +666,12 @@ LLMP_GGML_RECIPE("llmp.bf16", llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  ([](ConstNodes n) { return CheckBf16(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunBf16(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(
+    "llmp.gemv.bf16.row_invariant", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+    "Existing GemvBf16 vector kernels, every column with single-column arithmetic; no cuBLAS fallback",
+    1, ([](ConstNodes n) { return CheckGemvBf16Vector(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunGemmBf16(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("llmp.gemm.bf16", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
                  "cublasGemmEx BF16 x BF16 into declared F32 or BF16 storage, CUBLAS_COMPUTE_32F, "
                  "default tensor-op algorithm; "
@@ -857,7 +863,14 @@ LLMP_GGML_RECIPE(
     "a thread; the combine, the streams' RMS norms into BF16, the inject logits. Up to "
     "8 tokens, on compute capability 9.0 and later, HcPrepClusterKernel: a token a "
     "cluster of 8 blocks, the sums through distributed shared memory in block order",
-    1, ([](ConstNodes n) { return CheckHcPrep(n[0]); }),
+    1, ([](ConstNodes n) { return CheckHcPrepSchedule(n[0], true); }),
+    ([](LaunchContext& launch, Nodes n) { return RunHcPrep(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(
+    "llmp.hc.prep.scalar", llmp::ir::Fused(llmp::ir::FusedKind::kHcPrep),
+    "HcPrepScalarKernel: 256 threads per stream row, scalar ordered reduction; optional "
+    "HcPrepInjectScalarKernel reconstructs unrounded F32 values with planned inverse RMS scales",
+    1, ([](ConstNodes n) { return CheckHcPrepSchedule(n[0], false); }),
     ([](LaunchContext& launch, Nodes n) { return RunHcPrep(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(

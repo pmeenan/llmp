@@ -711,8 +711,9 @@ TEST(GgmlOwnerProductsTest, UnoptedSingletonAndOldWideFallbackStayUnchanged) {
       EXPECT_FALSE(kg::GemvBf16Wide(node));
     }
   }
-  // width8192/hc4 does not enter hc_prep (width <=4096). Keep its real
-  // BF16-weight/F32-input primitive products as a separate fallback control.
+  // Preparation supports width8192/hc4, but its companion K32768 cannot
+  // preserve per-owner vector arithmetic. The actual primitive products stay
+  // selected for both all-decode and mixed/multirow owner groups.
   for (const auto& widths : {std::vector{1U, 1U}, std::vector{3U, 3U}}) {
     auto primitive = MakeSelectedHc(widths, 8192);
     PlanSelectedHc(primitive, registry);
@@ -723,44 +724,66 @@ TEST(GgmlOwnerProductsTest, UnoptedSingletonAndOldWideFallbackStayUnchanged) {
     ASSERT_NO_FATAL_FAILURE(CheckHcProducts(primitive, *plain, registry, false, products));
     ASSERT_EQ(products.size(), 4U);
   }
-  // Eight streams keep the actual HC prep supported at width4096 while
-  // its down-product K32768 exceeds the existing vector branch's limit.
-  auto old = MakeSelectedHc(std::array{1U, 1U}, 4096, 16, false, 8);
-  PlanSelectedHc(old, registry);
-  ASSERT_TRUE(old.plan);
-  const auto lowered = Lower(old, registry);
-  ASSERT_TRUE(lowered) << Failed(lowered, &kg::KernelFailure::detail).value_or("");
-  std::vector<const ggml_tensor*> products;
-  ASSERT_NO_FATAL_FAILURE(CheckHcProducts(old, *lowered, registry, true, products));
-  ASSERT_EQ(products.size(), 4U);
-  for (std::size_t i = 0; i < products.size(); ++i) {
-    EXPECT_EQ(kg::LlmpOpInt(products[i], 0), 2);
-    EXPECT_TRUE(kg::GemvBf16Wide(products[i]));
-    // The low product retains cuBLAS fallback, the high product fits vector.
-    EXPECT_EQ(kg::UsesGemvBf16Vector(products[i]), i % 2 == 1);
+  // The same companion restriction also protects legacy preparation shapes.
+  for (const auto& widths : {std::vector{1U, 1U}, std::vector{3U, 3U}}) {
+    auto f = MakeSelectedHc(widths, 4096, 16, false, 8);
+    PlanSelectedHc(f, registry);
+    ASSERT_TRUE(f.plan);
+    const auto plain = Lower(f, registry);
+    ASSERT_TRUE(plain) << Failed(plain, &kg::KernelFailure::detail).value_or("");
+    std::vector<const ggml_tensor*> products;
+    ASSERT_NO_FATAL_FAILURE(CheckHcProducts(f, *plain, registry, false, products));
   }
   auto protected_wide = MakeSelectedHc(std::array{3U, 3U}, 4096, 16, false, 8);
-  PlanSelectedHc(protected_wide, registry);
-  ASSERT_TRUE(protected_wide.plan);
-  EXPECT_TRUE(protected_wide.plan->owner_rows_policy_enabled);
-  EXPECT_FALSE(protected_wide.plan->owner_row_invariant);
-  const auto& graph = protected_wide.plan->graph;
-  EXPECT_EQ(std::ranges::count_if(
-                graph.nodes(),
-                [](const ir::Node& n) { return n.key == ir::Fused(ir::FusedKind::kHcPrep); }),
-            2);
+  PlanSelectedHc(protected_wide, registry, false);
+  const auto ordinary = Lower(protected_wide, registry);
+  ASSERT_TRUE(ordinary) << Failed(ordinary, &kg::KernelFailure::detail).value_or("");
+  std::vector<const ggml_tensor*> products;
+  ASSERT_NO_FATAL_FAILURE(CheckHcProducts(protected_wide, *ordinary, registry, true, products));
+  for (const auto* node : products) EXPECT_EQ(kg::LlmpOpInt(node, 0), 1);
+  // A caller cannot forge owner protection onto that ordinary fused plan.
+  protected_wide.plan->owner_rows_policy_enabled = true;
   const auto refused = Lower(protected_wide, registry);
   ASSERT_FALSE(refused);
   EXPECT_EQ(refused.error().detail,
             "lowering onto GGML: selected HC: protected vector geometry is unsupported");
-  // The same graph/shape remains valid without the protected recipe policy.
-  PlanSelectedHc(protected_wide, registry, false);
-  const auto ordinary = Lower(protected_wide, registry);
-  ASSERT_TRUE(ordinary) << Failed(ordinary, &kg::KernelFailure::detail).value_or("");
-  ASSERT_NO_FATAL_FAILURE(CheckHcProducts(protected_wide, *ordinary, registry, true, products));
-  ASSERT_EQ(products.size(), 4U);
-  for (const auto* node : products) EXPECT_EQ(kg::LlmpOpInt(node, 0), 1);
 }
+TEST(GgmlOwnerProductsTest, ScalarPreparationKeepsTheProvedOwnerPairAndFundedBlob) {
+  const auto registry = Registry();
+  for (const auto& widths : {std::vector{1U, 1U}, std::vector{3U, 3U}}) {
+    // Nine streams need scalar preparation; both BF16 products fit the
+    // registered per-row vector domain. No model-dimension exception is needed.
+    auto f = MakeSelectedHc(widths, 128, 16, false, 9);
+    PlanSelectedHc(f, registry);
+    ASSERT_TRUE(f.plan);
+    const auto lowered = Lower(f, registry);
+    ASSERT_TRUE(lowered) << Failed(lowered, &kg::KernelFailure::detail).value_or("");
+    EXPECT_EQ(Count(*lowered, kg::kHcPrepScalarName), 2U);
+    std::vector<const ggml_tensor*> products;
+    ASSERT_NO_FATAL_FAILURE(CheckHcProducts(f, *lowered, registry, true, products));
+    ASSERT_EQ(products.size(), 4U);
+    for (std::size_t i = 0; i < products.size(); ++i) {
+      const bool protected_pair = i >= 2 || widths == std::vector{1U, 1U};
+      EXPECT_EQ(kg::GemvBf16Wide(products[i]), protected_pair);
+      EXPECT_EQ(kg::UsesGemvBf16Vector(products[i]), protected_pair);
+    }
+    std::size_t found = 0;
+    for (const auto& root : lowered->physical_roots) {
+      if (root.operation != ir::Fused(ir::FusedKind::kHcPrep)) continue;
+      ++found;
+      const auto& prep = f.plan->graph.node(root.producer);
+      const auto& x = f.plan->graph.tensor(prep.src[0]);
+      const kg::HcPrepLayout layout{.width = static_cast<std::int64_t>(x.ne(0)),
+                                    .hc = static_cast<std::int64_t>(x.ne(1)),
+                                    .t = static_cast<std::int64_t>(x.ne(2))};
+      EXPECT_EQ(root.bytes, layout.bytes());
+      EXPECT_LE(root.offset + root.bytes, lowered->extent);
+      EXPECT_EQ(kg::WrittenBytes(f.plan->graph, root.root), layout.bytes());
+    }
+    EXPECT_EQ(found, 2U);
+  }
+}
+
 TEST(GgmlOwnerProductsTest, MultipleOutputsKeepTheOrdinaryHcRecipe) {
   const auto registry = Registry();
   for (const auto& widths : {std::vector{3U, 3U}, std::vector{3U, 1U}}) {
@@ -772,7 +795,7 @@ TEST(GgmlOwnerProductsTest, MultipleOutputsKeepTheOrdinaryHcRecipe) {
       ASSERT_TRUE(f.plan);
       const auto lowered = Lower(f, registry);
       ASSERT_TRUE(lowered) << Failed(lowered, &kg::KernelFailure::detail).value_or("");
-      const bool fused = width <= 4096;
+      const bool fused = true;  // Multi-output waves need no protected singleton pair.
       std::vector<const ggml_tensor*> products;
       ASSERT_NO_FATAL_FAILURE(CheckHcProducts(f, *lowered, registry, fused, products));
       ASSERT_EQ(products.size(), 4U);

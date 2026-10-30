@@ -323,7 +323,11 @@ class Qwen38FastTest : public ::testing::Test {
         case kg::LlmpOp::kMxfp8MulMatVec:
           return kg::kMxfp8MulMatVecName;
         case kg::LlmpOp::kHcPrep:
-          return kg::kHcPrepName;
+          return kg::HcPrepVectorExtents(static_cast<std::uint64_t>(node->src[0]->ne[0]),
+                                         static_cast<std::uint64_t>(node->src[0]->ne[1]),
+                                         static_cast<std::uint64_t>(node->src[0]->ne[2]))
+                     ? kg::kHcPrepName
+                     : kg::kHcPrepScalarName;
         case kg::LlmpOp::kHcLo:
           return kg::kHcLoName;
         case kg::LlmpOp::kHcMixBf16:
@@ -588,6 +592,58 @@ class Qwen38FastTest : public ::testing::Test {
       kg::BindViews(nodes);
       if (!NodeFitsFastOp(node)) return {};
       const kg::LlmpOp op = kg::LlmpOpOf(node);
+      if (op == kg::LlmpOp::kHcPrep) {
+        // Query this preparation's real shape and optional operands; the
+        // fixed model below exercises only its qualified legacy geometry.
+        using llmp::format::Encoding;
+        const kg::HcPrepLayout layout{.width = node->src[0]->ne[0],
+                                      .hc = node->src[0]->ne[1],
+                                      .t = node->src[0]->ne[2],
+                                      .combine = kg::LlmpOpInt(node, 3) == 1,
+                                      .inject = kg::LlmpOpInt(node, 4) == 1};
+        const auto width = static_cast<std::uint64_t>(layout.width);
+        const auto hc = static_cast<std::uint64_t>(layout.hc);
+        const auto count = static_cast<std::uint64_t>(layout.t);
+        ir::Builder b;
+        std::vector<ir::TensorId> staged;
+        const auto in = [&](Encoding encoding, llmp::format::Shape shape) {
+          const auto id = b.Input(ir::Dense(encoding, shape));
+          staged.push_back(id);
+          return id;
+        };
+        const std::array sources{
+            in(Encoding::kF32, ir::ShapeOf({width, hc, count})),
+            in(Encoding::kF32, ir::ShapeOf({width * hc})),
+            layout.inject ? in(Encoding::kBF16, ir::ShapeOf({width * hc, hc})) : ir::TensorId{},
+            layout.combine ? in(Encoding::kF32, ir::ShapeOf({width, count})) : ir::TensorId{},
+            layout.combine ? in(Encoding::kF32, ir::ShapeOf({hc, count})) : ir::TensorId{}};
+        const std::array encodings{Encoding::kBF16, Encoding::kF32, Encoding::kF32};
+        const auto outputs =
+            b.Fused(ir::FusedKind::kHcPrep, sources,
+                    ir::HcNormPostParams{.eps = kg::LlmpOpFloat(node, 5),
+                                         .streams = static_cast<std::uint32_t>(hc)},
+                    std::span(encodings).first(1U + (layout.inject ? 1U : 0U) +
+                                               (layout.combine ? 1U : 0U)));
+        for (std::size_t i = 0; i < outputs.n; ++i) b.Output(outputs[i]);
+        auto graph = std::move(b).Finish();
+        EXPECT_TRUE(graph);
+        if (!graph) return {};
+        co::StepGraph step{.graph = std::move(*graph), .inputs = {}, .weights = {}, .state = {}};
+        for (const auto id : staged)
+          step.inputs.push_back({.tensor = id, .kind = co::InputKind::kFeatures});
+        const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121};
+        auto plan = pl::Plan(step.graph.Clone(), *registry_, device, policy,
+                             {.staged = staged, .written = &kg::WrittenBytes});
+        EXPECT_TRUE(plan) << (plan ? "" : plan.error().detail);
+        if (!plan) return {};
+        const pl::StepShape shape{};
+        const llmp::kernels::Addresses addresses{};
+        auto lowered = kg::LowerStep({*plan, step, shape, addresses}, *registry_,
+                                     kg::DeviceChoicesOf(launch()));
+        EXPECT_TRUE(lowered) << (lowered ? "" : lowered.error().detail);
+        if (!lowered || lowered->plan.steps.size() != 1) return {};
+        return std::string(lowered->plan.steps[0].implementation);
+      }
       const std::uint32_t rows =
           (op == kg::LlmpOp::kGdnGates || op == kg::LlmpOp::kGdnStep) ? 8U : 17U;
       auto lowered = LowerModelStep(rows, 7000, policy);
@@ -811,86 +867,156 @@ TEST_F(Qwen38FastTest, Mxfp8QuantizationReadsBf16AndStridedRows) {
 
 // The hyper-connections' prep: [combine,] norm into BF16 and inject logits.
 TEST_F(Qwen38FastTest, HcPrepCombinesNormalizesAndInjects) {
-  // Up to 8 tokens the cluster form (HcPrepClusterKernel), past them a
-  // block a token.
-  for (const auto& [t, combine, inject] : {std::tuple<std::int64_t, bool, bool>{1, true, true},
-                                           {8, true, false},
-                                           {37, true, true},
-                                           {9, false, true},
-                                           {5, false, false}}) {
+  // Keep every qualified form and exercise scalar tails, wide rows and stream counts.
+  for (const auto& [width, hc, t, combine, inject, eps] :
+       {std::tuple<std::int64_t, std::int64_t, std::int64_t, bool, bool, float>{kWidth, kHc, 1,
+                                                                                true, true, kEps},
+        {kWidth, kHc, 8, true, false, kEps},
+        {kWidth, kHc, 37, true, true, kEps},
+        {kWidth, kHc, 9, false, true, kEps},
+        {kWidth, kHc, 5, false, false, kEps},
+        {1, 1, 2, true, true, 0.0F},
+        {31, 9, 3, true, true, 0.03F},
+        {33, 17, 1, false, true, kEps},
+        {255, 3, 2, true, false, 0.0F},
+        {257, 9, 7, false, false, kEps},
+        {4097, 3, 2, true, true, kEps},
+        {8192, 9, 1, false, true, 0.02F},
+        {4, 1, 1, true, true, kEps},
+        {1, 1, 65537, false, true, kEps}}) {
+    SCOPED_TRACE(::testing::Message() << width << "/" << hc << "/" << t << "/" << eps);
     const std::string what =
         "t " + std::to_string(t) + (combine ? " combine" : "") + (inject ? " inject" : "");
-    const std::int64_t wide = kWidth * kHc;
+    const std::int64_t wide = width * hc;
     const auto seed = static_cast<std::uint64_t>(t);
     const auto res_h = Normal(11 + seed, static_cast<std::size_t>(wide * t), 3.0f);
-    const auto out_h = Normal(12 + seed, static_cast<std::size_t>(kWidth * t));
-    const auto logit_h = Normal(13 + seed, static_cast<std::size_t>(kHc * t), 2.0f);
+    const auto out_h = Normal(12 + seed, static_cast<std::size_t>(width * t));
+    const auto logit_h = Normal(13 + seed, static_cast<std::size_t>(hc * t), 2.0f);
     auto norm_h = Normal(14, static_cast<std::size_t>(wide), 0.3f);
     for (float& v : norm_h) {
       v += 1.0f;
     }
-    const auto inj_f = Normal(15, static_cast<std::size_t>(wide * kHc), 0.02f);
+    const auto inj_f = Normal(15, static_cast<std::size_t>(wide * hc), 0.02f);
     const auto inj_b = ToBf16(inj_f);
-    ggml_tensor* res = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, kHc, t), res_h);
+    ggml_tensor* res = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, width, hc, t), res_h);
     ggml_tensor* norm = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, wide), norm_h);
     ggml_tensor* inj_w =
-        inject ? Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, wide, kHc), inj_b) : nullptr;
+        inject ? Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, wide, hc), inj_b) : nullptr;
     ggml_tensor* out =
-        combine ? Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, t), out_h) : nullptr;
+        combine ? Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, t), out_h) : nullptr;
     ggml_tensor* logits =
-        combine ? Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kHc, t), logit_h) : nullptr;
-    ggml_tensor* blob = kg::HcPrep(c(), res, norm, inj_w, out, logits, kEps);
+        combine ? Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hc, t), logit_h) : nullptr;
+    ggml_tensor* blob = kg::HcPrep(c(), res, norm, inj_w, out, logits, eps);
+    ASSERT_NE(blob, nullptr);
+    const auto blob_bytes = ggml_nbytes(blob);
+    const auto guarded = Allocate(blob_bytes + 512);
+    TensorArena::Bind(blob, guarded + 256);
+    ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(guarded), 0x6d, blob_bytes + 512), cudaSuccess);
     Run({blob});
-    EXPECT_EQ(PlannedFor(blob), kg::kHcPrepName);
+    EXPECT_EQ(PlannedFor(blob),
+              kg::HcPrepVectorExtents(static_cast<std::uint64_t>(width),
+                                      static_cast<std::uint64_t>(hc), static_cast<std::uint64_t>(t))
+                  ? kg::kHcPrepName
+                  : kg::kHcPrepScalarName);
     const kg::HcPrepLayout l{
-        .width = kWidth, .hc = kHc, .t = t, .combine = combine, .inject = inject};
+        .width = width, .hc = hc, .t = t, .combine = combine, .inject = inject};
     const auto bytes = Download<std::uint8_t>(blob);
+    EXPECT_EQ(bytes.size(), l.bytes());
+    for (const auto address : {guarded, guarded + 256 + blob_bytes}) {
+      std::array<std::uint8_t, 256> guard{};
+      ASSERT_EQ(cudaMemcpy(guard.data(), reinterpret_cast<void*>(address), guard.size(),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_TRUE(std::ranges::all_of(guard, [](auto value) { return value == 0x6d; }));
+    }
+    EXPECT_EQ(
+        kg::CheckHcPrepSchedule(blob, kg::HcPrepVectorExtents(static_cast<std::uint64_t>(width),
+                                                              static_cast<std::uint64_t>(hc),
+                                                              static_cast<std::uint64_t>(t)))
+            .has_value(),
+        true);
+    EXPECT_EQ(
+        kg::CheckHcPrepSchedule(blob, !kg::HcPrepVectorExtents(static_cast<std::uint64_t>(width),
+                                                               static_cast<std::uint64_t>(hc),
+                                                               static_cast<std::uint64_t>(t)))
+            .has_value(),
+        false);
     // FP64: the combined streams, normalized, and the logits.
     std::vector<double> streams(static_cast<std::size_t>(wide * t));
     std::vector<double> normed(streams.size());
-    std::vector<double> inj(static_cast<std::size_t>(kHc * t), 0.0);
+    std::vector<double> inj(static_cast<std::size_t>(hc * t), 0.0);
     for (std::int64_t r = 0; r < t; ++r) {
-      for (std::int64_t k = 0; k < kHc; ++k) {
-        const double g =
-            combine ? 2.0 * Sigmoid(logit_h[static_cast<std::size_t>((r * kHc) + k)] / kHc) : 0.0;
+      for (std::int64_t k = 0; k < hc; ++k) {
+        const double g = combine ? 2.0 * Sigmoid(logit_h[static_cast<std::size_t>((r * hc) + k)] /
+                                                 static_cast<double>(hc))
+                                 : 0.0;
         double sum = 0.0;
-        for (std::int64_t i = 0; i < kWidth; ++i) {
-          const auto at = static_cast<std::size_t>((((r * kHc) + k) * kWidth) + i);
+        for (std::int64_t i = 0; i < width; ++i) {
+          const auto at = static_cast<std::size_t>((((r * hc) + k) * width) + i);
           const double v =
-              res_h[at] + (combine ? out_h[static_cast<std::size_t>((r * kWidth) + i)] * g : 0.0);
+              res_h[at] + (combine ? out_h[static_cast<std::size_t>((r * width) + i)] * g : 0.0);
           streams[at] = v;
           sum += v * v;
         }
-        const double s = 1.0 / std::sqrt((sum / kWidth) + kEps);
-        for (std::int64_t i = 0; i < kWidth; ++i) {
-          const auto at = static_cast<std::size_t>((((r * kHc) + k) * kWidth) + i);
-          normed[at] = streams[at] * s * norm_h[static_cast<std::size_t>((k * kWidth) + i)];
+        const double s = 1.0 / std::sqrt((sum / static_cast<double>(width)) + eps);
+        for (std::int64_t i = 0; i < width; ++i) {
+          const auto at = static_cast<std::size_t>((((r * hc) + k) * width) + i);
+          normed[at] = streams[at] * s * norm_h[static_cast<std::size_t>((k * width) + i)];
         }
       }
-      for (std::int64_t m = 0; m < kHc; ++m) {
+      for (std::int64_t m = 0; m < hc; ++m) {
         double dot = 0.0;
         for (std::int64_t i = 0; i < wide; ++i) {
           dot += static_cast<double>(FromBf16(inj_b[static_cast<std::size_t>((m * wide) + i)])) *
                  normed[static_cast<std::size_t>((r * wide) + i)];
         }
-        inj[static_cast<std::size_t>((r * kHc) + m)] = dot;
+        inj[static_cast<std::size_t>((r * hc) + m)] = dot;
       }
     }
     if (combine) {
       std::vector<float> got(streams.size());
       std::memcpy(got.data(), bytes.data() + kg::HcPrepLayout::streams(), got.size() * 4);
+      EXPECT_TRUE(std::ranges::all_of(got, [](float x) { return std::isfinite(x); }));
       ExpectNear(got, streams, 1e-12, "streams " + what);
     }
     std::vector<std::uint16_t> xn(normed.size());
     std::memcpy(xn.data(), bytes.data() + l.normed(), xn.size() * 2);
     std::vector<float> xn_f(xn.size());
     std::ranges::transform(xn, xn_f.begin(), FromBf16);
+    EXPECT_TRUE(std::ranges::all_of(xn_f, [](float x) { return std::isfinite(x); }));
     ExpectNear(xn_f, normed, 2e-5, "normalized (BF16) " + what);
     if (inject) {
       std::vector<float> got(inj.size());
       std::memcpy(got.data(), bytes.data() + l.logits(), got.size() * 4);
+      EXPECT_TRUE(std::ranges::all_of(got, [](float x) { return std::isfinite(x); }));
       ExpectNear(got, inj, 1e-9, "inject logits " + what);
     }
+    // Every optional input participates in native backing/shape/alignment checks.
+    for (auto* operand : {res, norm, inj_w, out, logits}) {
+      if (!operand) continue;
+      const auto saved = *operand;
+      operand->nb[3] += 4;
+      EXPECT_FALSE(kg::CheckHcPrep(blob));
+      *operand = saved;
+      operand->data = static_cast<char*>(saved.data) + 1;
+      EXPECT_FALSE(kg::CheckHcPrep(blob));
+      *operand = saved;
+      operand->data = blob->data;
+      EXPECT_FALSE(kg::CheckHcPrep(blob));
+      *operand = saved;
+    }
+    const auto saved_blob = *blob;
+    blob->ne[0] -= 1;
+    EXPECT_FALSE(kg::CheckHcPrep(blob));
+    *blob = saved_blob;
+    const int operands = 2 + (inject ? 1 : 0) + (combine ? 2 : 0);
+    blob->src[operands] = norm;
+    EXPECT_FALSE(kg::CheckHcPrep(blob));
+    *blob = saved_blob;
+    EXPECT_EQ(
+        kg::HcPrep(c(), res, norm, inj_w, out, logits, std::numeric_limits<float>::infinity()),
+        nullptr);
+    if (combine) EXPECT_EQ(kg::HcPrep(c(), res, norm, inj_w, out, nullptr, eps), nullptr);
   }
 }
 
@@ -2358,14 +2484,14 @@ TEST_F(Qwen38FastTest, TheChecksRefuseWhatTheKernelsCannotRun) {
   ggml_tensor* attn = kg::QsaAttn(c(), aq, kv, kv, kept, 0.0625f);
   TensorArena::Bind(attn, Allocate(ggml_nbytes(attn)));
   EXPECT_NE(reason(kg::CheckQsaAttn(attn)), "accepted");
-  // More streams than the prep holds.
+  // More streams select the scalar preparation schedule.
   ggml_tensor* streams = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1024, 9, 1),
                               std::vector<float>(static_cast<std::size_t>(1024 * 9), 1.0f));
   ggml_tensor* norm = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, std::int64_t{1024} * 9),
                            std::vector<float>(static_cast<std::size_t>(1024 * 9), 1.0f));
   ggml_tensor* prep = kg::HcPrep(c(), streams, norm, nullptr, nullptr, nullptr, kEps);
   TensorArena::Bind(prep, Allocate(ggml_nbytes(prep)));
-  EXPECT_NE(reason(kg::CheckHcPrep(prep)), "accepted");
+  EXPECT_EQ(reason(kg::CheckHcPrep(prep)), "accepted");
 }
 
 TEST_F(Qwen38FastTest, ThePlanTakesTheFastOpsOnlyWhenItsOptionsSayTo) {

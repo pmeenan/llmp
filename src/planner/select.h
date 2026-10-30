@@ -167,6 +167,12 @@ class SelectionView {
                     std::span<const std::byte> params = {}, bool state_span = false,
                     bool automatic_fusion = false,
                     std::span<const execution::OperandBinding> bindings = {}) const;
+  // Query a companion operation under the stronger per-row arithmetic
+  // contract, retaining every ordinary selection/qualification constraint.
+  bool HasRowInvariantCandidate(ir::OpKey key, std::span<const ir::TensorDesc* const> sources,
+                                std::span<const ir::TensorDesc* const> outputs,
+                                std::span<const std::byte> params,
+                                std::span<const execution::OperandBinding> bindings) const;
   std::optional<std::size_t> NextCandidate(
       ir::OpKey key, std::span<const ir::TensorDesc* const> sources,
       std::span<const ir::TensorDesc* const> outputs, std::span<const std::byte> params,
@@ -236,7 +242,7 @@ class SelectionView {
       std::span<const execution::OperandBinding> bindings, bool automatic_fusion = false,
       const QueryInspector& inspect = {}, bool* has_candidate = nullptr,
       std::optional<std::size_t>* next_after = nullptr, std::size_t* check_implementation = nullptr,
-      bool* is_candidate = nullptr) const;
+      bool* is_candidate = nullptr, bool require_row_invariant = false) const;
   const execution::Registry& registry_;
   const DeviceFacts& device_;
   const Policy& policy_;

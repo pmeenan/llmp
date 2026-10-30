@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- BF16 HC preparation accepts additional widths and stream counts through
+  a funded scalar path, preserving protected-owner fallback and qualified
+  vector kernels ([scope and checks](docs/experiments/hc-preparation/RESULTS.md)).
+
 - F32 HC normalization and norm/sigmoid folding support more widths and
   streams within checked physical bounds, with unchanged qualified kernels
   ([correctness and bounded regression screen](docs/experiments/hc-norm/RESULTS.md)).

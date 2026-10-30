@@ -356,6 +356,9 @@ bool GemvBf16Wide(const ggml_tensor* node);
 // Exact existing adaptive dispatch predicate, after CheckGemmBf16. False
 // retains cuBLAS fallback, including for ordinary wide-flag callers.
 bool UsesGemvBf16Vector(const ggml_tensor* node);
+// Actual vector schedule resource bounds, shared by capability and binding.
+bool GemvBf16VectorExtents(std::uint64_t k, std::uint64_t columns);
+std::expected<void, KernelFailure> CheckGemvBf16Vector(const ggml_tensor* node);
 
 // The host checks: operands bound, typed and shaped as above, packed where
 // the kernels read them with vector loads (codes and x rows 16-byte
@@ -676,6 +679,11 @@ std::expected<void, KernelFailure> RunMxfp8Gemm(LaunchContext& launch, ggml_tens
 //                       BF16 for its up product;
 //   llmp.hc.mix_bf16  (1 / hc) Σ_k xn_k · sigmoid(g_k) over the BF16
 //                       normalized streams and the up product's BF16 logits.
+// The vector schedule holds eight streams in registers and one float4 per
+// thread (at most 1,024 threads). Other shapes use scalar grid-stride CTAs.
+bool HcPrepVectorExtents(std::uint64_t width, std::uint64_t hc, std::uint64_t rows);
+bool HcPrepExtents(std::uint64_t width, std::uint64_t hc, std::uint64_t rows, bool combine,
+                   bool inject);
 struct HcPrepLayout {
   std::int64_t width = 0;
   std::int64_t hc = 0;
@@ -684,16 +692,26 @@ struct HcPrepLayout {
   bool inject = false;   // and ends with the logits
   static constexpr std::uint64_t Align(std::uint64_t b) { return (b + 255) / 256 * 256; }
   std::uint64_t streams_bytes() const {
-    return combine ? static_cast<std::uint64_t>(width * hc * t) * sizeof(float) : 0;
+    return combine ? (static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(hc) *
+                      static_cast<std::uint64_t>(t)) *
+                         sizeof(float)
+                   : 0;
   }
   static constexpr std::uint64_t streams() { return 0; }
   std::uint64_t normed() const { return Align(streams_bytes()); }
   std::uint64_t logits() const {
-    return Align(normed() + (static_cast<std::uint64_t>(width * hc * t) * 2));
+    return Align(normed() + ((static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(hc) *
+                              static_cast<std::uint64_t>(t)) *
+                             2));
   }
-  std::uint64_t bytes() const {
-    return logits() + (inject ? static_cast<std::uint64_t>(hc * t) * sizeof(float) : 0);
+  std::uint64_t inverse() const {
+    return Align(logits() + (inject ? static_cast<std::uint64_t>(hc) *
+                                          static_cast<std::uint64_t>(t) * sizeof(float)
+                                    : 0));
   }
+  // Generic injection reconstructs unrounded F32 normalized values using
+  // these per-stream scales. The blob owns and funds their full lifetime.
+  std::uint64_t bytes() const;
 };
 // `x` F32 [width, hc, t] (packed), `norm` F32 [width · hc], `inject` BF16
 // [width · hc, hc] or null; with `out` F32 [width, t] and `logits` F32 [hc,
@@ -728,6 +746,7 @@ struct HcMixLayout {
 ggml_tensor* HcMixBf16(ggml_context* context, ggml_tensor* normed, ggml_tensor* gate,
                        std::int64_t hc, bool mxfp8 = false, bool bf16 = false);
 std::expected<void, KernelFailure> CheckHcPrep(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckHcPrepSchedule(const ggml_tensor* node, bool vector);
 std::expected<void, KernelFailure> CheckHcLo(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckHcMixBf16(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunHcPrep(LaunchContext& launch, ggml_tensor* node);

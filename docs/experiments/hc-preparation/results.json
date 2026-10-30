@@ -1,0 +1,1270 @@
+{
+  "date": "2026-10-30",
+  "host": "spark-b / spark-56f5",
+  "gpu": "NVIDIA GB10",
+  "driver": "580.178.04",
+  "cuda_driver_api": 13000,
+  "cuda_runtime": 13040,
+  "sdk": "aarch64-8486b6bf58a61039",
+  "baseline_git": "7e34a9e3",
+  "integrated_baseline_patch_sha256": "f31a20ee585bc2a1fabe379de7f8185f8c06aae2a4e3038555219a75a3d4a309",
+  "candidate_code_patch_sha256": "4870da2e01f0ae9e52a88e04938278aff69e369a3f1b69e85207285a047fb7cc",
+  "original_binary_sha256": "112fa99a4895c2266e536b3366a796504880469e15e837eab5212426c4274a7f",
+  "baseline_binary_sha256": "021df2be8abaa9ccc1b8186184fcc1abafa867a5b435cb3343894be5c8b69d31",
+  "candidate_binary_sha256": "1b2eb7dd95f59c85c3a2df77d0f1fc7f3d7a56d6ad8646399dd0c65c1a1f098f",
+  "collector_sha256": "04490e747be39a43debdf1d46876a7869d185783271250e739f7cd329c35fcaa",
+  "candidate_sources": {
+    "benchmarks/hc_reduce_bench.cc": "04490e747be39a43debdf1d46876a7869d185783271250e739f7cd329c35fcaa",
+    "src/kernels/ggml/capabilities.cc": "484eee66bb7a28facf4adc92f5c9951522d76a5aa9b067a0a0b71d687f45c7ec",
+    "src/kernels/ggml/implementations.cc": "4a2e1d92461ec4406ed45ba5aea839a40a878cc4f41d0627b02be9e3ada6f6d7",
+    "src/kernels/ggml/llmp_fused.cu": "0d05d6eb4e04aa8a2639f5d21a06ffdd4bb81da76ad0019c139e13b3900a4eb6",
+    "src/kernels/ggml/llmp_ops.cc": "4899a9dd2876843d37de7050a0dde777d4f6d01c8af74e2c5af8435df995369e",
+    "src/kernels/ggml/llmp_ops.h": "225f5e000e2fed142d1392ea5a13ebb562e38bd49e21f726562edb8d65b23ba6",
+    "src/kernels/ggml/lower.cc": "c9b534372e5a3aeedef0bf8719b3e0bf348550f2fe277f8dfa80aae185641fae",
+    "src/kernels/ggml/plan_step.h": "d1025e22c061ee86fc70117506a594db6bc58fb7c2513724406382afeab050ea",
+    "src/kernels/ggml/recipe_entries.inc": "8f91dc64205bc4fe46f6beb7f0735b1771e5f32825b8a5b16a44bba225d1faff",
+    "src/planner/fusions.cc": "a55ae2cb7c67ea7cbfaea6efae58d6ce119dadd5b2ab5cbe62081974022c256d",
+    "src/planner/pattern.h": "c435832819cd8ef09243222dc313ea95b9cb4bd0f1935111a0c47e8efe318ba4",
+    "src/planner/select.cc": "9dbe672d9b2bb2050cab0a80b843b1e8d81c36add77b2c3ca4721d5cc6fa2260",
+    "src/planner/select.h": "d3b1f68ead81e9a852d21d29b55ff41560750dba43654fffdbfe657039d55a0d",
+    "tests/unit/ggml_lower_qwen38_test.cc": "8127bcdf74bf1152f12b6c32b421d3bf86903ee44007906252df3f1294dc3e5f",
+    "tests/unit/ggml_owner_products_test.cc": "17d64556d15db4de75f079f79d309dcc6d6ecceecbc0741ec448fafbd4079e28",
+    "tests/unit/qwen38_fast_test.cc": "6949084bb63d2a65623a17f583fb3dba0e935c7cd3cb51f8fbb07475e1d37e9e",
+    "third_party/sources.lock.json": "aac86cd34c04df6112c5bf60cf0da425e0f363d52277748af3bd23b52bd5a939"
+  },
+  "legacy_source_region_sha256": "8e8864ad48aa55f1492f68cea049fa269e694fda055413ff82101a4a072705c2",
+  "protocol": {
+    "triplets": 15,
+    "processes": 45,
+    "median_samples_per_process": 7,
+    "max_ratio": 1.1,
+    "max_bookend_drift": 0.1,
+    "output_hashes_must_match": true
+  },
+  "triplets": [
+    {
+      "kind": "prep_both",
+      "rows": 1,
+      "trial": 0,
+      "arms": [
+        {
+          "arm": "A1",
+          "median_ns": 8997.228927910328,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_both",
+            "rows": 1,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "1a15d621059591c310ebe653de79d157675ad7653c46897349ec7d2bd704732e",
+            "fixture_bytes": 471056,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "B",
+          "median_ns": 8991.105481982231,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_both",
+            "rows": 1,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "c18b6a47ab7526bcbf0dfe1186581039b1faa968b31f075002a1394ef9dd8ce0",
+            "output_sha256": "1a15d621059591c310ebe653de79d157675ad7653c46897349ec7d2bd704732e",
+            "fixture_bytes": 471056,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "A2",
+          "median_ns": 8982.308208942413,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_both",
+            "rows": 1,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "1a15d621059591c310ebe653de79d157675ad7653c46897349ec7d2bd704732e",
+            "fixture_bytes": 471056,
+            "scratch_bytes": 0
+          }
+        }
+      ],
+      "ratio": 1.0001487150137052,
+      "drift": 0.001659744503358934
+    },
+    {
+      "kind": "prep_both",
+      "rows": 1,
+      "trial": 1,
+      "arms": [
+        {
+          "arm": "A1",
+          "median_ns": 9045.112878084183,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_both",
+            "rows": 1,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "1a15d621059591c310ebe653de79d157675ad7653c46897349ec7d2bd704732e",
+            "fixture_bytes": 471056,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "B",
+          "median_ns": 9033.076465129852,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_both",
+            "rows": 1,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "c18b6a47ab7526bcbf0dfe1186581039b1faa968b31f075002a1394ef9dd8ce0",
+            "output_sha256": "1a15d621059591c310ebe653de79d157675ad7653c46897349ec7d2bd704732e",
+            "fixture_bytes": 471056,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "A2",
+          "median_ns": 9052.08196491003,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_both",
+            "rows": 1,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "1a15d621059591c310ebe653de79d157675ad7653c46897349ec7d2bd704732e",
+            "fixture_bytes": 471056,
+            "scratch_bytes": 0
+          }
+        }
+      ],
+      "ratio": 0.9982847113597539,
+      "drift": 0.0007701842065921613
+    },
+    {
+      "kind": "prep_both",
+      "rows": 1,
+      "trial": 2,
+      "arms": [
+        {
+          "arm": "A1",
+          "median_ns": 9076.372720301151,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_both",
+            "rows": 1,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "1a15d621059591c310ebe653de79d157675ad7653c46897349ec7d2bd704732e",
+            "fixture_bytes": 471056,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "B",
+          "median_ns": 9063.704870641232,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_both",
+            "rows": 1,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "c18b6a47ab7526bcbf0dfe1186581039b1faa968b31f075002a1394ef9dd8ce0",
+            "output_sha256": "1a15d621059591c310ebe653de79d157675ad7653c46897349ec7d2bd704732e",
+            "fixture_bytes": 471056,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "A2",
+          "median_ns": 9049.011394381523,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_both",
+            "rows": 1,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "1a15d621059591c310ebe653de79d157675ad7653c46897349ec7d2bd704732e",
+            "fixture_bytes": 471056,
+            "scratch_bytes": 0
+          }
+        }
+      ],
+      "ratio": 1.0001117563405537,
+      "drift": 0.0030191168083951157
+    },
+    {
+      "kind": "prep_combine",
+      "rows": 8,
+      "trial": 0,
+      "arms": [
+        {
+          "arm": "A1",
+          "median_ns": 7090.150378644466,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_combine",
+            "rows": 8,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "2b655d79e30f4e65942e4eabaa8da6293e3349bb82c763b276c53d1bbd873fa9",
+            "fixture_bytes": 2129920,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "B",
+          "median_ns": 7120.007649064064,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_combine",
+            "rows": 8,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "c18b6a47ab7526bcbf0dfe1186581039b1faa968b31f075002a1394ef9dd8ce0",
+            "output_sha256": "2b655d79e30f4e65942e4eabaa8da6293e3349bb82c763b276c53d1bbd873fa9",
+            "fixture_bytes": 2129920,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "A2",
+          "median_ns": 7158.039137721062,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_combine",
+            "rows": 8,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "2b655d79e30f4e65942e4eabaa8da6293e3349bb82c763b276c53d1bbd873fa9",
+            "fixture_bytes": 2129920,
+            "scratch_bytes": 0
+          }
+        }
+      ],
+      "ratio": 0.9994262977602866,
+      "drift": 0.009529457619667116
+    },
+    {
+      "kind": "prep_combine",
+      "rows": 8,
+      "trial": 1,
+      "arms": [
+        {
+          "arm": "A1",
+          "median_ns": 7090.185768902302,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_combine",
+            "rows": 8,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "2b655d79e30f4e65942e4eabaa8da6293e3349bb82c763b276c53d1bbd873fa9",
+            "fixture_bytes": 2129920,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "B",
+          "median_ns": 7148.2970379292965,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_combine",
+            "rows": 8,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "c18b6a47ab7526bcbf0dfe1186581039b1faa968b31f075002a1394ef9dd8ce0",
+            "output_sha256": "2b655d79e30f4e65942e4eabaa8da6293e3349bb82c763b276c53d1bbd873fa9",
+            "fixture_bytes": 2129920,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "A2",
+          "median_ns": 7139.802910387516,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_combine",
+            "rows": 8,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "2b655d79e30f4e65942e4eabaa8da6293e3349bb82c763b276c53d1bbd873fa9",
+            "fixture_bytes": 2129920,
+            "scratch_bytes": 0
+          }
+        }
+      ],
+      "ratio": 1.0046806359491847,
+      "drift": 0.006973602383454671
+    },
+    {
+      "kind": "prep_combine",
+      "rows": 8,
+      "trial": 2,
+      "arms": [
+        {
+          "arm": "A1",
+          "median_ns": 7132.154423743486,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_combine",
+            "rows": 8,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "2b655d79e30f4e65942e4eabaa8da6293e3349bb82c763b276c53d1bbd873fa9",
+            "fixture_bytes": 2129920,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "B",
+          "median_ns": 7139.308378100395,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_combine",
+            "rows": 8,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "c18b6a47ab7526bcbf0dfe1186581039b1faa968b31f075002a1394ef9dd8ce0",
+            "output_sha256": "2b655d79e30f4e65942e4eabaa8da6293e3349bb82c763b276c53d1bbd873fa9",
+            "fixture_bytes": 2129920,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "A2",
+          "median_ns": 7134.662009775639,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_combine",
+            "rows": 8,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "2b655d79e30f4e65942e4eabaa8da6293e3349bb82c763b276c53d1bbd873fa9",
+            "fixture_bytes": 2129920,
+            "scratch_bytes": 0
+          }
+        }
+      ],
+      "ratio": 1.000827116738808,
+      "drift": 0.0003515270619534623
+    },
+    {
+      "kind": "prep_both",
+      "rows": 37,
+      "trial": 0,
+      "arms": [
+        {
+          "arm": "A1",
+          "median_ns": 10311.14999204874,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_both",
+            "rows": 37,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "dcdb3a1a78878ee346146afc450efc6296fca8f55ac6d576f1b5c8bd298040ac",
+            "fixture_bytes": 9851472,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "B",
+          "median_ns": 10084.006004035473,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_both",
+            "rows": 37,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "c18b6a47ab7526bcbf0dfe1186581039b1faa968b31f075002a1394ef9dd8ce0",
+            "output_sha256": "dcdb3a1a78878ee346146afc450efc6296fca8f55ac6d576f1b5c8bd298040ac",
+            "fixture_bytes": 9851472,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "A2",
+          "median_ns": 10368.765331804752,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_both",
+            "rows": 37,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "dcdb3a1a78878ee346146afc450efc6296fca8f55ac6d576f1b5c8bd298040ac",
+            "fixture_bytes": 9851472,
+            "scratch_bytes": 0
+          }
+        }
+      ],
+      "ratio": 0.9752463533933291,
+      "drift": 0.005572105964046658
+    },
+    {
+      "kind": "prep_both",
+      "rows": 37,
+      "trial": 1,
+      "arms": [
+        {
+          "arm": "A1",
+          "median_ns": 10014.39243555069,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_both",
+            "rows": 37,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "dcdb3a1a78878ee346146afc450efc6296fca8f55ac6d576f1b5c8bd298040ac",
+            "fixture_bytes": 9851472,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "B",
+          "median_ns": 10489.058680832386,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_both",
+            "rows": 37,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "c18b6a47ab7526bcbf0dfe1186581039b1faa968b31f075002a1394ef9dd8ce0",
+            "output_sha256": "dcdb3a1a78878ee346146afc450efc6296fca8f55ac6d576f1b5c8bd298040ac",
+            "fixture_bytes": 9851472,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "A2",
+          "median_ns": 10094.297118484974,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_both",
+            "rows": 37,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "dcdb3a1a78878ee346146afc450efc6296fca8f55ac6d576f1b5c8bd298040ac",
+            "fixture_bytes": 9851472,
+            "scratch_bytes": 0
+          }
+        }
+      ],
+      "ratio": 1.0432364230047313,
+      "drift": 0.007947278983005427
+    },
+    {
+      "kind": "prep_both",
+      "rows": 37,
+      "trial": 2,
+      "arms": [
+        {
+          "arm": "A1",
+          "median_ns": 10437.54257261753,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_both",
+            "rows": 37,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "dcdb3a1a78878ee346146afc450efc6296fca8f55ac6d576f1b5c8bd298040ac",
+            "fixture_bytes": 9851472,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "B",
+          "median_ns": 10282.679460942745,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_both",
+            "rows": 37,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "c18b6a47ab7526bcbf0dfe1186581039b1faa968b31f075002a1394ef9dd8ce0",
+            "output_sha256": "dcdb3a1a78878ee346146afc450efc6296fca8f55ac6d576f1b5c8bd298040ac",
+            "fixture_bytes": 9851472,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "A2",
+          "median_ns": 10313.697159290314,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_both",
+            "rows": 37,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "dcdb3a1a78878ee346146afc450efc6296fca8f55ac6d576f1b5c8bd298040ac",
+            "fixture_bytes": 9851472,
+            "scratch_bytes": 0
+          }
+        }
+      ],
+      "ratio": 0.9910424238540053,
+      "drift": 0.011936194167405621
+    },
+    {
+      "kind": "prep_inject",
+      "rows": 9,
+      "trial": 0,
+      "arms": [
+        {
+          "arm": "A1",
+          "median_ns": 7663.413882255554,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_inject",
+            "rows": 9,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "d5bf1d9a24db205f1783991d8cb98638bc9678715e7d99ca9806509b6da2ed45",
+            "fixture_bytes": 2027664,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "B",
+          "median_ns": 7665.8339239656925,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_inject",
+            "rows": 9,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "c18b6a47ab7526bcbf0dfe1186581039b1faa968b31f075002a1394ef9dd8ce0",
+            "output_sha256": "d5bf1d9a24db205f1783991d8cb98638bc9678715e7d99ca9806509b6da2ed45",
+            "fixture_bytes": 2027664,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "A2",
+          "median_ns": 7660.538889467716,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_inject",
+            "rows": 9,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "d5bf1d9a24db205f1783991d8cb98638bc9678715e7d99ca9806509b6da2ed45",
+            "fixture_bytes": 2027664,
+            "scratch_bytes": 0
+          }
+        }
+      ],
+      "ratio": 1.000503465151782,
+      "drift": 0.00037522861505330415
+    },
+    {
+      "kind": "prep_inject",
+      "rows": 9,
+      "trial": 1,
+      "arms": [
+        {
+          "arm": "A1",
+          "median_ns": 7653.113454580307,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_inject",
+            "rows": 9,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "d5bf1d9a24db205f1783991d8cb98638bc9678715e7d99ca9806509b6da2ed45",
+            "fixture_bytes": 2027664,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "B",
+          "median_ns": 7678.511552512646,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_inject",
+            "rows": 9,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "c18b6a47ab7526bcbf0dfe1186581039b1faa968b31f075002a1394ef9dd8ce0",
+            "output_sha256": "d5bf1d9a24db205f1783991d8cb98638bc9678715e7d99ca9806509b6da2ed45",
+            "fixture_bytes": 2027664,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "A2",
+          "median_ns": 7686.521392315626,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_inject",
+            "rows": 9,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "d5bf1d9a24db205f1783991d8cb98638bc9678715e7d99ca9806509b6da2ed45",
+            "fixture_bytes": 2027664,
+            "scratch_bytes": 0
+          }
+        }
+      ],
+      "ratio": 1.001133550981031,
+      "drift": 0.004355767013851628
+    },
+    {
+      "kind": "prep_inject",
+      "rows": 9,
+      "trial": 2,
+      "arms": [
+        {
+          "arm": "A1",
+          "median_ns": 7667.753845453262,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_inject",
+            "rows": 9,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "d5bf1d9a24db205f1783991d8cb98638bc9678715e7d99ca9806509b6da2ed45",
+            "fixture_bytes": 2027664,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "B",
+          "median_ns": 7657.091598957777,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_inject",
+            "rows": 9,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "c18b6a47ab7526bcbf0dfe1186581039b1faa968b31f075002a1394ef9dd8ce0",
+            "output_sha256": "d5bf1d9a24db205f1783991d8cb98638bc9678715e7d99ca9806509b6da2ed45",
+            "fixture_bytes": 2027664,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "A2",
+          "median_ns": 7676.158100366592,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep_inject",
+            "rows": 9,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "d5bf1d9a24db205f1783991d8cb98638bc9678715e7d99ca9806509b6da2ed45",
+            "fixture_bytes": 2027664,
+            "scratch_bytes": 0
+          }
+        }
+      ],
+      "ratio": 0.9980625053109484,
+      "drift": 0.0010954514002694928
+    },
+    {
+      "kind": "prep",
+      "rows": 5,
+      "trial": 0,
+      "arms": [
+        {
+          "arm": "A1",
+          "median_ns": 6513.972766697407,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep",
+            "rows": 5,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "e51380e71b2364a3a37ede064dccc9fa6d9dd84e53910398ee361d8f784178db",
+            "fixture_bytes": 1126400,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "B",
+          "median_ns": 6515.818182379007,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep",
+            "rows": 5,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "c18b6a47ab7526bcbf0dfe1186581039b1faa968b31f075002a1394ef9dd8ce0",
+            "output_sha256": "e51380e71b2364a3a37ede064dccc9fa6d9dd84e53910398ee361d8f784178db",
+            "fixture_bytes": 1126400,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "A2",
+          "median_ns": 6506.965029984713,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep",
+            "rows": 5,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "e51380e71b2364a3a37ede064dccc9fa6d9dd84e53910398ee361d8f784178db",
+            "fixture_bytes": 1126400,
+            "scratch_bytes": 0
+          }
+        }
+      ],
+      "ratio": 1.00082164343636,
+      "drift": 0.001076379723506523
+    },
+    {
+      "kind": "prep",
+      "rows": 5,
+      "trial": 1,
+      "arms": [
+        {
+          "arm": "A1",
+          "median_ns": 6509.44747030735,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep",
+            "rows": 5,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "e51380e71b2364a3a37ede064dccc9fa6d9dd84e53910398ee361d8f784178db",
+            "fixture_bytes": 1126400,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "B",
+          "median_ns": 6520.222872495651,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep",
+            "rows": 5,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "c18b6a47ab7526bcbf0dfe1186581039b1faa968b31f075002a1394ef9dd8ce0",
+            "output_sha256": "e51380e71b2364a3a37ede064dccc9fa6d9dd84e53910398ee361d8f784178db",
+            "fixture_bytes": 1126400,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "A2",
+          "median_ns": 6508.085876703262,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep",
+            "rows": 5,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "e51380e71b2364a3a37ede064dccc9fa6d9dd84e53910398ee361d8f784178db",
+            "fixture_bytes": 1126400,
+            "scratch_bytes": 0
+          }
+        }
+      ],
+      "ratio": 1.0017601182474367,
+      "drift": 0.00020919379544366757
+    },
+    {
+      "kind": "prep",
+      "rows": 5,
+      "trial": 2,
+      "arms": [
+        {
+          "arm": "A1",
+          "median_ns": 6526.199169456959,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep",
+            "rows": 5,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "e51380e71b2364a3a37ede064dccc9fa6d9dd84e53910398ee361d8f784178db",
+            "fixture_bytes": 1126400,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "B",
+          "median_ns": 6496.191490441561,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep",
+            "rows": 5,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "c18b6a47ab7526bcbf0dfe1186581039b1faa968b31f075002a1394ef9dd8ce0",
+            "output_sha256": "e51380e71b2364a3a37ede064dccc9fa6d9dd84e53910398ee361d8f784178db",
+            "fixture_bytes": 1126400,
+            "scratch_bytes": 0
+          }
+        },
+        {
+          "arm": "A2",
+          "median_ns": 6526.847835630178,
+          "metadata": {
+            "event": "identity",
+            "kind": "prep",
+            "rows": 5,
+            "nodes": 128,
+            "replays": 128,
+            "warmups": 4,
+            "samples": 7,
+            "device": "NVIDIA GB10",
+            "driver": 13000,
+            "runtime": 13040,
+            "registry_digest": "a55e256ed30f6064eacf93eab98f596f8174b4b51ec173fa172041298c315c03",
+            "output_sha256": "e51380e71b2364a3a37ede064dccc9fa6d9dd84e53910398ee361d8f784178db",
+            "fixture_bytes": 1126400,
+            "scratch_bytes": 0
+          }
+        }
+      ],
+      "ratio": 0.9953525009003359,
+      "drift": 9.938923424804606e-05
+    }
+  ],
+  "timing_pass": true,
+  "failed_timing_triplets": 0,
+  "functional": {
+    "unique_tests_passed": 66,
+    "host_tests": 51,
+    "gpu_tests": 15,
+    "skips": 0,
+    "initial_failures": 1,
+    "corrected_test_only_helper": true,
+    "max_nmse": {
+      "combined": 1.03383e-15,
+      "normalized_bf16": 2.98868e-06,
+      "injected_logits": 6.16732e-14
+    },
+    "finite": true,
+    "canaries_intact": true
+  },
+  "orchestrator_validation": {
+    "date": "2026-10-30",
+    "base": "2d3a3817",
+    "scope": "Merged source includes the reviewed BF16 HC preparation delta and unadopted MXFP8 import layout. The latter still fails its operator transfer; these checks do not qualify its performance.",
+    "source_sha256": {
+      "benchmarks/CMakeLists.txt": "5a113da3617a76d80911902b103cafa8940c6e6fc1a9efb22fe35525c6336504",
+      "benchmarks/hc_reduce_bench.cc": "04490e747be39a43debdf1d46876a7869d185783271250e739f7cd329c35fcaa",
+      "benchmarks/model_layout_bench.cc": "592b6850445cd4e1f6d6ac0b1e049c84556ff86f428f914918e108fd9dfa4b7c",
+      "benchmarks/mxfp8_layout.cc": "0cbbac6bd6e6cbd6f0418e93bb7a36d0e7a00511f492b5ecb46c33150adef546",
+      "src/format/layout.h": "6deb767f6700754763ee0d68674c997c8286049dd304edeb72305dceefbe390e",
+      "src/import/expert_relayout.cc": "4cf00b61d4c0a8efe1e1abd65ea3b69d526cd6a11cc1509db912b4c1df0733fc",
+      "src/import/expert_relayout.h": "18642cdf48d2cee2ea129feb50f7f30a591e38a7ac8f3856de5349265e9de8d5",
+      "src/import/indexed_parts.cc": "bacc2df31b8a3f9b2bbb691a99783c956c569c5e1c5761651f05d0deea90f571",
+      "src/import/indexed_parts.h": "184ca73820a5f31b8ee06ce2bacf477091ba5646a2d8ca751f4ad246189177fd",
+      "src/import/normalize.cc": "0dcd60298997fa4d268f9b42daadf980bbf175c4ab8620fe5506664a16c8518b",
+      "src/import/route.cc": "337c10eeffd783776ecc2feac43cddf20d0f7f4691beadf36ea86c0be735a513",
+      "src/import/route.h": "ade143ceb0e804cac700cd62ddf0d63608456d285869a2c940df7336576371e3",
+      "src/import/writer.cc": "e48f0359d3ca4e418be197f88e770b8e7c8d639ffea88d7370516e7b2864c524",
+      "src/kernels/decode/decode_mixed.cu": "57cd6d6f05d31854fcc3fce10cb7a7f51306c9f0cc8caa9998a88216aa3d706b",
+      "src/kernels/decode/implementations.cc": "51a135929eb2e9bf1744aa5d9db080caf51d46a80a5a66bb91de644129bf4ff9",
+      "src/kernels/ggml/capabilities.cc": "484eee66bb7a28facf4adc92f5c9951522d76a5aa9b067a0a0b71d687f45c7ec",
+      "src/kernels/ggml/implementations.cc": "4a2e1d92461ec4406ed45ba5aea839a40a878cc4f41d0627b02be9e3ada6f6d7",
+      "src/kernels/ggml/llmp_fused.cu": "0d05d6eb4e04aa8a2639f5d21a06ffdd4bb81da76ad0019c139e13b3900a4eb6",
+      "src/kernels/ggml/llmp_ops.cc": "4899a9dd2876843d37de7050a0dde777d4f6d01c8af74e2c5af8435df995369e",
+      "src/kernels/ggml/llmp_ops.cu": "3ae618ca850dc2b081d400728d32f4715401a264e9cdb70db88bf0c41fc958af",
+      "src/kernels/ggml/llmp_ops.h": "225f5e000e2fed142d1392ea5a13ebb562e38bd49e21f726562edb8d65b23ba6",
+      "src/kernels/ggml/lower.cc": "c9b534372e5a3aeedef0bf8719b3e0bf348550f2fe277f8dfa80aae185641fae",
+      "src/kernels/ggml/measured_ranks.h": "dbce2b1470107d0b018b9d43544d27eb6b0d53129c98afcf656350e15218c4e5",
+      "src/kernels/ggml/plan_step.h": "d1025e22c061ee86fc70117506a594db6bc58fb7c2513724406382afeab050ea",
+      "src/kernels/ggml/recipe_entries.inc": "8f91dc64205bc4fe46f6beb7f0735b1771e5f32825b8a5b16a44bba225d1faff",
+      "src/planner/fusions.cc": "a55ae2cb7c67ea7cbfaea6efae58d6ce119dadd5b2ab5cbe62081974022c256d",
+      "src/planner/pattern.h": "c435832819cd8ef09243222dc313ea95b9cb4bd0f1935111a0c47e8efe318ba4",
+      "src/planner/select.cc": "9dbe672d9b2bb2050cab0a80b843b1e8d81c36add77b2c3ca4721d5cc6fa2260",
+      "src/planner/select.h": "d3b1f68ead81e9a852d21d29b55ff41560750dba43654fffdbfe657039d55a0d",
+      "tests/unit/decode_gpu_test.cc": "690ea7fa4a45b22e0af6260e31cd8651312b9c2e50f6a0abb396273200f72c21",
+      "tests/unit/decode_selected_products_test.cc": "82a7ed0821013ee790b6c8d22c1495d9e014428db621f6327e7e3c957f955be7",
+      "tests/unit/decode_selected_rows_test.cc": "26afeee6259821398e77f71586fcf14c63b6f687c3f9349409805db4e6014f26",
+      "tests/unit/ggml_lower_qwen38_test.cc": "8127bcdf74bf1152f12b6c32b421d3bf86903ee44007906252df3f1294dc3e5f",
+      "tests/unit/ggml_owner_products_test.cc": "17d64556d15db4de75f079f79d309dcc6d6ecceecbc0741ec448fafbd4079e28",
+      "tests/unit/import_expert_relayout_test.cc": "2246649233056a467cf71fd8266e7f759a125b32facce8833ef5e72acad3d771",
+      "tests/unit/import_route_test.cc": "3ddbeca4f2cbedd305ba842c966b3999a6a2aa945f264b2edc595eeafd7516dd",
+      "tests/unit/qwen38_fast_test.cc": "6949084bb63d2a65623a17f583fb3dba0e935c7cd3cb51f8fbb07475e1d37e9e",
+      "tests/unit/qwen38_ops_test.cc": "d9a95825304764fbef9667922f27688a3d44cb874be4f78748a68e183f6efbc3"
+    },
+    "native_builds": [
+      "spark:m35-wave5-main-build-a",
+      "spark-b:m35-wave5-main-build-b"
+    ],
+    "audit": {
+      "inventory": {
+        "spark": "/tmp/llmp-m35-orchestrator-W5cvJM/wave5-spark-inventory.json",
+        "spark_b": "/tmp/llmp-m35-orchestrator-W5cvJM/wave5-spark-b-inventory.json",
+        "sha256": "5e49ee3553a615e5c7080bebf75f17011f009479584e78ddc907cfbef9764fa2",
+        "tests": 4290
+      },
+      "shared": {
+        "expected_total": 4043,
+        "passed_total": 4043,
+        "overlap": 0,
+        "failures_skips": 0,
+        "jobs": [
+          "m35-wave5-shared-cpu",
+          "m35-wave5-shared-gpu"
+        ],
+        "cpu": {
+          "xml": "/tmp/m35-wave5-shared-cpu.xml",
+          "xml_sha256": "3650cc1d8883b7f30e10681751be144759d59f45c4a6dbb76e67404a074368b9",
+          "log": "/tmp/m35-wave5-shared-cpu.log",
+          "log_sha256": "8cb7416c57f7f6d9c779c9b945536b29bb1826e1b02c43cdace77d44fe14ff01",
+          "count": 3556,
+          "unique": 3556,
+          "failures_skips": [],
+          "summary": [
+            "100% tests passed out of 3556",
+            "Total Test time (real) =  48.73 sec"
+          ]
+        },
+        "gpu": {
+          "xml": "/tmp/m35-wave5-shared-gpu.xml",
+          "xml_sha256": "0800dc6ad71cbfa996cfbcce5096eab3c432f6f5b6b3c3a12d060742b9bb8a99",
+          "log": "/tmp/m35-wave5-shared-gpu.log",
+          "log_sha256": "7ca01062aa97f09f4dea0006530c8c4b52ba6f4ae1b7b58d2ba0d6b5caa50cde",
+          "count": 487,
+          "unique": 487,
+          "failures_skips": [],
+          "summary": [
+            "100% tests passed out of 487",
+            "Total Test time (real) = 585.09 sec"
+          ]
+        }
+      },
+      "qwen38_models": {
+        "expected_total": 37,
+        "passed_total": 37,
+        "failures_skips": 0,
+        "jobs": [
+          "m35-wave5-qwen38-1",
+          "m35-wave5-qwen38-2",
+          "m35-wave5-qwen38-3"
+        ],
+        "selection_files": [
+          {
+            "path": "/tmp/llmp-m35-orchestrator-W5cvJM/wave5-models-qwen38-1.txt",
+            "sha256": "f8270c6906ed3c1ce2fd92df55f626d5a884f87aad0ad4e19a153413f75157d7",
+            "count": 13
+          },
+          {
+            "path": "/tmp/llmp-m35-orchestrator-W5cvJM/wave5-models-qwen38-2.txt",
+            "sha256": "05322d5df56daa723a550746a60c7151937c5cdf4ec01d4f4ccf600c5caa3527",
+            "count": 12
+          },
+          {
+            "path": "/tmp/llmp-m35-orchestrator-W5cvJM/wave5-models-qwen38-3.txt",
+            "sha256": "64e7fa60af351d78a5a45e65435a9e276d06f55052398262a3feb5aee7994843",
+            "count": 12
+          }
+        ],
+        "batches": [
+          {
+            "xml": "/tmp/m35-wave5-qwen38-1.xml",
+            "xml_sha256": "0bcf420d7a03f8b3eaf545b2fd6b89c870c0aaa518fb5bf5fc2f25d6732b09fc",
+            "log": "/tmp/m35-wave5-qwen38-1.log",
+            "log_sha256": "7397bca83418825bbf7bde7924a7497d40a8554c3c9cae543672f76eec284e0f",
+            "count": 13,
+            "unique": 13,
+            "failures_skips": [],
+            "summary": [
+              "100% tests passed out of 13",
+              "Total Test time (real) = 182.08 sec"
+            ]
+          },
+          {
+            "xml": "/tmp/m35-wave5-qwen38-2.xml",
+            "xml_sha256": "51f2f710189991bb8ac81625397be7fd93734ecba0a4cf86f55d7dcd726e9a78",
+            "log": "/tmp/m35-wave5-qwen38-2.log",
+            "log_sha256": "f400723346bd7dfc16af99c0aca8c285b55b3143b5104c259f50b6d64f240c39",
+            "count": 12,
+            "unique": 12,
+            "failures_skips": [],
+            "summary": [
+              "100% tests passed out of 12",
+              "Total Test time (real) = 166.27 sec"
+            ]
+          },
+          {
+            "xml": "/tmp/m35-wave5-qwen38-3.xml",
+            "xml_sha256": "2ca334e4eea1bf2aaf785e2114e511dab94983ee3705a633fd7420c18ba5f31b",
+            "log": "/tmp/m35-wave5-qwen38-3.log",
+            "log_sha256": "92b7643c7781f1a741c70972918254b49a716f6b2ab1db7ff3a9c14a3c5f0b37",
+            "count": 12,
+            "unique": 12,
+            "failures_skips": [],
+            "summary": [
+              "100% tests passed out of 12",
+              "Total Test time (real) = 193.12 sec"
+            ]
+          }
+        ]
+      }
+    },
+    "audit_file_sha256": "1d3f5d676f885cd6510242da5c1ad52feefde25e2717b2c2747bd523950db9e2",
+    "local": {
+      "format": "pass",
+      "reuse_headers_files": 2657,
+      "portability_files": 742,
+      "boundary_result": "pass",
+      "cpu_planner_rebuilt_pass": 126,
+      "cpu_xml_sha256": "d689c1d7c61ef2fd2a4fc218409ffcaafa8915675d9224f5815acb4cc4d23385",
+      "execution": "hostlock shared; waited for an existing workstation measurement before running"
+    },
+    "review": "Whole adversarial review and owner-companion / weight-view logic follow-up are clean; final fixture-only corrections checked by main."
+  }
+}

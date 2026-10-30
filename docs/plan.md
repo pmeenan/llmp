@@ -584,8 +584,15 @@ D-122).
         ordered stream chunks, preserving the qualified kernel bodies and
         launches. Non-reference correctness and all 15 legacy operator
         regression triplets pass; no new-shape throughput claim follows.
-        Remaining kernels: HC preparation and Sinkhorn width and stream
-        limits, QSA's head and indexer sizes,
+        The [BF16 HC preparation spike](experiments/hc-preparation/RESULTS.md)
+        adds a scalar recipe for widths and stream counts beyond the packed
+        vector path. Inverse RMS storage is funded in the existing output
+        allocation; owner-protected corridors require compatible companion
+        products and otherwise retain primitive fallback. Non-reference
+        correctness and all 15 legacy regression triplets pass; no new-shape
+        throughput claim follows.
+        Remaining kernels: Sinkhorn HC preparation and matrix primitives'
+        width and stream limits, QSA's head and indexer sizes,
         DeepSeek's Q-head and output-A shapes and encodings (output-A is Q8_0
         only), owner attention's head counts, sizes and softcap; move
         `lower.cc`'s shape-literal sub-selections into capabilities as

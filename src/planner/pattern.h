@@ -189,6 +189,12 @@ class RewriteSelectionView {
                     std::span<const std::byte> params = {}, bool state_span = false) const {
     return view_.HasCandidate(key, sources, outputs, params, state_span, true);
   }
+  bool HasRowInvariantCandidate(ir::OpKey key, std::span<const ir::TensorDesc* const> sources,
+                                std::span<const ir::TensorDesc* const> outputs,
+                                std::span<const std::byte> params,
+                                std::span<const execution::OperandBinding> bindings) const {
+    return view_.HasRowInvariantCandidate(key, sources, outputs, params, bindings);
+  }
   std::optional<std::size_t> NextCandidate(
       ir::OpKey key, std::span<const ir::TensorDesc* const> sources,
       std::span<const ir::TensorDesc* const> outputs, std::span<const std::byte> params,

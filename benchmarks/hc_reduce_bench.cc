@@ -52,6 +52,9 @@ void Run(std::string_view kind, int rows) {
   const auto stream = Must(execution->CreateStream());
   const auto native = Must(execution->Submission(stream));
   const auto cuda_stream = static_cast<cudaStream_t>(native.handle);
+  const bool prep = kind.starts_with("prep");
+  const bool combine = kind == "prep_both" || kind == "prep_combine";
+  const bool inject = kind == "prep_both" || kind == "prep_inject";
   const bool reduce = kind == "reduce";
   const bool lo = kind == "lo";
   const bool norm = kind == "norm" || kind == "norm_bf16";
@@ -62,44 +65,68 @@ void Run(std::string_view kind, int rows) {
   const int slots = reduce ? 6 : 4;
   const std::size_t input_values = static_cast<std::size_t>(width * slots * rows);
   const std::size_t output_values = static_cast<std::size_t>(width * rows * (norm ? slots : 1));
-  const std::size_t input_bytes = input_values * 4;
-  const std::size_t output_bytes = output_values * (bf16_output ? 2 : 4);
+  const std::size_t input_bytes =
+      prep ? std::max(input_values * 4, static_cast<std::size_t>(width * slots * slots * 2))
+           : input_values * 4;
+  const kg::HcPrepLayout prep_layout{
+      .width = width, .hc = slots, .t = rows, .combine = combine, .inject = inject};
+  const std::size_t output_bytes =
+      prep ? prep_layout.bytes() : output_values * (bf16_output ? 2 : 4);
   void* allocation = nullptr;
-  const std::size_t output_offset = (hc_norm ? 3 : 2) * input_bytes;
+  const std::size_t output_offset = (prep ? 5 : (hc_norm ? 3 : 2)) * input_bytes;
   const std::size_t fixture_bytes = output_offset + output_bytes;
   Check(cudaMalloc(&allocation, fixture_bytes));
-  std::vector<float> initial(input_values, 0.25F);
+  std::vector<float> initial(input_bytes / 4, 0.25F);
   // Constant finite fixtures have a closed-form result in every shape.
   Check(cudaMemcpy(allocation, initial.data(), input_bytes, cudaMemcpyHostToDevice));
   Check(cudaMemcpy(static_cast<char*>(allocation) + input_bytes, initial.data(), input_bytes,
                    cudaMemcpyHostToDevice));
+  if (prep) {
+    for (std::size_t region = 2; region < 5; ++region)
+      Check(cudaMemcpy(static_cast<char*>(allocation) + region * input_bytes, initial.data(),
+                       input_bytes, cudaMemcpyHostToDevice));
+    std::vector<std::uint16_t> bf16(static_cast<std::size_t>(width * slots * slots), 0x3e80);
+    Check(cudaMemcpy(static_cast<char*>(allocation) + 2 * input_bytes, bf16.data(), bf16.size() * 2,
+                     cudaMemcpyHostToDevice));
+  }
   if (hc_norm) {
     Check(cudaMemcpy(static_cast<char*>(allocation) + 2 * input_bytes, initial.data(), input_bytes,
                      cudaMemcpyHostToDevice));
   }
-  if (!reduce && !lo && !hc_norm) {
+  if (!reduce && !lo && !hc_norm && !prep) {
     std::vector<std::uint16_t> bf16(input_values, 0x3e80);  // BF16 0.25
     Check(cudaMemcpy(allocation, bf16.data(), input_values * 2, cudaMemcpyHostToDevice));
     Check(cudaMemcpy(static_cast<char*>(allocation) + input_bytes, bf16.data(), input_values * 2,
                      cudaMemcpyHostToDevice));
   }
   Check(cudaDeviceSynchronize());
-  auto arena = Must(kg::TensorArena::Create(8));
+  auto arena = Must(kg::TensorArena::Create(12));
   const auto base = reinterpret_cast<std::uintptr_t>(allocation);
-  auto* x = (reduce || hc_norm)
+  auto* x = (reduce || hc_norm || prep)
                 ? ggml_new_tensor_3d(arena.context(), GGML_TYPE_F32, width, slots, rows)
                 : ggml_new_tensor_2d(arena.context(), lo ? GGML_TYPE_F32 : GGML_TYPE_BF16,
                                      lo ? width : width * slots, rows);
-  auto* weights = hc_norm ? ggml_new_tensor_1d(arena.context(), GGML_TYPE_F32, width * slots)
-                  : reduce
-                      ? ggml_new_tensor_3d(arena.context(), GGML_TYPE_F32, 1, slots, rows)
-                      : ggml_new_tensor_2d(arena.context(), GGML_TYPE_BF16, width * slots, rows);
+  auto* weights =
+      (hc_norm || prep) ? ggml_new_tensor_1d(arena.context(), GGML_TYPE_F32, width * slots)
+      : reduce          ? ggml_new_tensor_3d(arena.context(), GGML_TYPE_F32, 1, slots, rows)
+                        : ggml_new_tensor_2d(arena.context(), GGML_TYPE_BF16, width * slots, rows);
   kg::TensorArena::Bind(x, base);
   kg::TensorArena::Bind(weights, base + input_bytes);
   auto* gate =
       hc_norm ? ggml_new_tensor_2d(arena.context(), GGML_TYPE_F32, width * slots, rows) : nullptr;
   if (gate) kg::TensorArena::Bind(gate, base + 2 * input_bytes);
-  auto* gates = norm       ? kg::HcNorm(arena.context(), x, weights, 1e-5F,
+  auto* inj = prep && inject
+                  ? ggml_new_tensor_2d(arena.context(), GGML_TYPE_BF16, width * slots, slots)
+                  : nullptr;
+  auto* previous =
+      prep && combine ? ggml_new_tensor_2d(arena.context(), GGML_TYPE_F32, width, rows) : nullptr;
+  auto* logits =
+      prep && combine ? ggml_new_tensor_2d(arena.context(), GGML_TYPE_F32, slots, rows) : nullptr;
+  if (inj) kg::TensorArena::Bind(inj, base + 2 * input_bytes);
+  if (previous) kg::TensorArena::Bind(previous, base + 3 * input_bytes);
+  if (logits) kg::TensorArena::Bind(logits, base + 4 * input_bytes);
+  auto* gates = prep       ? kg::HcPrep(arena.context(), x, weights, inj, previous, logits, 1e-5F)
+                : norm     ? kg::HcNorm(arena.context(), x, weights, 1e-5F,
                                         bf16_output ? GGML_TYPE_BF16 : GGML_TYPE_F32)
                 : norm_mix ? kg::HcMix(arena.context(), x, weights, gate, 1e-5F)
                 : reduce   ? kg::Dsv4OrderedReduce(arena.context(), x, weights)
@@ -108,7 +135,8 @@ void Run(std::string_view kind, int rows) {
   if (!gates) Fail("constructor refused fixed fixture");
   kg::TensorArena::Bind(gates, base + output_offset);
   const auto run = [&](kg::LaunchContext& context) {
-    return norm       ? kg::RunHcNorm(context, gates)
+    return prep       ? kg::RunHcPrep(context, gates)
+           : norm     ? kg::RunHcNorm(context, gates)
            : norm_mix ? kg::RunHcMix(context, gates)
            : reduce   ? kg::RunDsv4OrderedReduce(context, gates)
            : lo       ? kg::RunHcLo(context, gates)
@@ -126,7 +154,17 @@ void Run(std::string_view kind, int rows) {
   const auto read = [&] {
     std::vector<std::uint8_t> values(output_bytes);
     Check(cudaMemcpy(values.data(), gates->data, values.size(), cudaMemcpyDeviceToHost));
-    return values;
+    if (!prep) return values;
+    // Hash/check only logical outputs; aligned blob padding is not written.
+    std::vector<std::uint8_t> logical;
+    const auto append = [&](std::size_t offset, std::size_t bytes) {
+      logical.insert(logical.end(), values.begin() + static_cast<std::ptrdiff_t>(offset),
+                     values.begin() + static_cast<std::ptrdiff_t>(offset + bytes));
+    };
+    append(prep_layout.normed(), input_values * 2);
+    if (combine) append(0, input_values * 4);
+    if (inject) append(prep_layout.logits(), static_cast<std::size_t>(slots * rows) * 4);
+    return logical;
   };
   Must(run(*launch));
   finish();
@@ -137,17 +175,44 @@ void Run(std::string_view kind, int rows) {
                       : reduce   ? 0.0625 * slots
                       : lo       ? 0.0625 / (1 + std::exp(-0.0625))
                                  : 0.25 / (1 + std::exp(-0.25));
-  for (std::size_t i = 0; i < output_values; ++i) {
-    float got = 0;
-    if (bf16_output) {
-      std::uint16_t bits = 0;
-      std::memcpy(&bits, expected.data() + i * 2, 2);
-      got = std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16);
-    } else {
-      std::memcpy(&got, expected.data() + i * 4, 4);
+  if (prep) {
+    const double stream_value = 0.25 + (combine ? 0.5 / (1 + std::exp(-0.25 / slots)) : 0);
+    const double normalized = 0.25 * stream_value / std::sqrt(stream_value * stream_value + 1e-5);
+    std::size_t offset = 0;
+    const auto check_values = [&](std::size_t count, double wanted, bool bf16) {
+      for (std::size_t i = 0; i < count; ++i) {
+        float got = 0;
+        if (bf16) {
+          std::uint16_t bits = 0;
+          std::memcpy(&bits, expected.data() + offset, 2);
+          got = std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16);
+        } else {
+          std::memcpy(&got, expected.data() + offset, 4);
+        }
+        offset += bf16 ? 2 : 4;
+        if (!std::isfinite(got) ||
+            std::abs(got - wanted) > (bf16 ? 0.002 : 2e-6) * std::max(1.0, std::abs(wanted)))
+          Fail("preparation fixed fixture output mismatch");
+      }
+    };
+    check_values(input_values, normalized, true);
+    if (combine) check_values(input_values, stream_value, false);
+    if (inject)
+      check_values(static_cast<std::size_t>(slots * rows), normalized * 0.25 * width * slots,
+                   false);
+  } else {
+    for (std::size_t i = 0; i < output_values; ++i) {
+      float got = 0;
+      if (bf16_output) {
+        std::uint16_t bits = 0;
+        std::memcpy(&bits, expected.data() + i * 2, 2);
+        got = std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16);
+      } else {
+        std::memcpy(&got, expected.data() + i * 4, 4);
+      }
+      if (!std::isfinite(got) || std::abs(got - want) > (bf16_output ? 0.0002 : 2e-6))
+        Fail("fixed fixture output mismatch");
     }
-    if (!std::isfinite(got) || std::abs(got - want) > (bf16_output ? 0.0002 : 2e-6))
-      Fail("fixed fixture output mismatch");
   }
   llmp::base::Sha256 hash;
   hash.Update(std::as_bytes(std::span(expected)));
@@ -212,7 +277,8 @@ int main(int argc, char** argv) {
   const std::string_view kind(argv[1]);
   const int rows = std::atoi(argv[2]);
   if ((kind != "reduce" && kind != "fold" && kind != "lo" && kind != "norm" &&
-       kind != "norm_bf16" && kind != "norm_mix") ||
+       kind != "norm_bf16" && kind != "norm_mix" && kind != "prep" && kind != "prep_combine" &&
+       kind != "prep_inject" && kind != "prep_both") ||
       rows < 1 || rows > 64)
     return 2;
   Run(kind, rows);

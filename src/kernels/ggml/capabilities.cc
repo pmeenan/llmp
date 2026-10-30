@@ -765,6 +765,15 @@ bool AcceptsBf16MatrixProduct(const ex::CapabilityQuery& q) {
   };
   return packed(w) && packed(x) && packed(out);
 }
+// This named recipe never falls back to cuBLAS. It is requested only by a
+// per-row arithmetic contract, so ordinary qualified BF16 dispatch is unchanged.
+bool AcceptsInvariantBf16Product(const ex::CapabilityQuery& q) {
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  return q.row_invariant && AcceptsBf16MatrixProduct(q) &&
+         w->binding.source == ex::OperandSource::kWholeWeight && !w->memory->is_view &&
+         x->ne[2] == 1 && x->ne[3] == 1 && GemvBf16VectorExtents(w->ne[0], x->ne[1]);
+}
 // llmp.image.attention_mask_pack's (CheckAttentionMaskPack's bounds).
 bool AcceptsMaskPack(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::MaskPackParams>(q);
@@ -1665,13 +1674,43 @@ bool AcceptsNvfp4Experts(const ex::CapabilityQuery& q) {
          x->ne[2] == ids->ne[1] && ids->ne[0] <= w->ne[2] &&
          (!out || out->ne == std::array{w->ne[1], ids->ne[0], ids->ne[1], std::uint64_t{1}});
 }
-// The BF16 preparation schedule: at most 8 streams, widths of 8.
-bool AcceptsHcPrep(const ex::CapabilityQuery& q) {
-  const ex::OperandFormat* inject = Operand(q, 2);
-  return Built(q) && Ne(q, 0, 1) >= 2 && Ne(q, 0, 1) <= 8 && Ne(q, 0, 0) % 8 == 0 &&
-         Ne(q, 0, 0) <= 4096 &&
-         (inject == nullptr ||
-          (inject->encoding == Encoding::kBF16 && inject->layout == Layout::kDense));
+// Both implementations share the same complete logical/storage contract.
+// Only the vector schedule's register and thread geometry differs.
+template <bool Vector>
+bool AcceptsHcPrepSchedule(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::HcNormPostParams>(q);
+  const auto width = Ne(q, 0, 0), hc = Ne(q, 0, 1), rows = Ne(q, 0, 2);
+  const bool inject = Has(q, 2), combine = Has(q, 3);
+  if (!Built(q) || !p || p->streams != hc || combine != Has(q, 4) || !std::isfinite(p->eps) ||
+      p->eps < 0.0F || !HcPrepExtents(width, hc, rows, combine, inject) ||
+      HcPrepVectorExtents(width, hc, rows) != Vector ||
+      !ShapedOperand(q, 0, {width, hc, rows, 1}) || !ShapedOperand(q, 1, {width * hc, 1, 1, 1}) ||
+      !ShapedOperand(q, kOut, {width * hc, rows, 1, 1}))
+    return false;
+  const auto packed = [&](std::uint8_t index, Encoding encoding, std::uint64_t element,
+                          std::uint64_t alignment) {
+    const auto* o = Operand(q, index);
+    return o && o->encoding == encoding && o->layout == Layout::kDense &&
+           NativePacked(*o, element) && KnownAligned(*o, alignment);
+  };
+  const auto alignment = Vector ? 16U : 4U;
+  if (!packed(0, Encoding::kF32, 4, alignment) || !packed(1, Encoding::kF32, 4, alignment) ||
+      (Has(q, kOut) && !packed(kOut, Encoding::kBF16, 2, 2)))
+    return false;
+  if (inject && (!ShapedOperand(q, 2, {width * hc, hc, 1, 1}) ||
+                 !packed(2, Encoding::kBF16, 2, Vector ? 16 : 2)))
+    return false;
+  if (combine &&
+      (!ShapedOperand(q, 3, {width, rows, 1, 1}) || !ShapedOperand(q, 4, {hc, rows, 1, 1}) ||
+       !packed(3, Encoding::kF32, 4, alignment) || !packed(4, Encoding::kF32, 4, 4)))
+    return false;
+  const auto next = static_cast<std::uint8_t>(kOut + 1);
+  if (inject && (!ShapedOperand(q, next, {hc, rows, 1, 1}) ||
+                 (Has(q, next) && !packed(next, Encoding::kF32, 4, 4))))
+    return false;
+  const auto combined = static_cast<std::uint8_t>(next + (inject ? 1 : 0));
+  return !combine || (ShapedOperand(q, combined, {width, hc, rows, 1}) &&
+                      (!Has(q, combined) || packed(combined, Encoding::kF32, 4, 4)));
 }
 bool AcceptsHcLo(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ScaledUnaryParams>(q);
@@ -2910,6 +2949,9 @@ const std::array kEntries = {
           "; selectable on sm_121: rows of whole 128 values"},
     Entry{kGemmBf16Name, Cap(P(Op::kMatMul), kBf16Product, &AcceptsBf16MatrixProduct, false, {}, 4),
           kBuilt},
+    Entry{kGemvBf16InvariantName,
+          Cap(P(Op::kMatMul), kBf16Product, &AcceptsInvariantBf16Product, true, {}, 4),
+          "; row-invariant BF16 vector recipe within checked vector resources; whole weight only"},
     // The pinned form below the plain one: a policy that ranks it (the
     // image's) takes it.
     Entry{kGemmBf16LtName,
@@ -2922,9 +2964,11 @@ const std::array kEntries = {
     Entry{kQRowsName, Cap(P(Op::kGetRows), kQRowsTable, &AcceptsQRows, true, {}, 2),
           "; selectable for the build's SASS architectures: 32-value blocks of rows GGML's "
           "get_rows does not take"},
-    Entry{kHcPrepName, Cap(F(FusedKind::kHcPrep), kHcPrepRules, &AcceptsHcPrep, true),
-          "; selectable for the build's SASS architectures: 2 to 8 streams of widths of 8 to "
-          "4,096, a BF16 inject"},
+    Entry{kHcPrepName, Cap(F(FusedKind::kHcPrep), kHcPrepRules, &AcceptsHcPrepSchedule<true>, true),
+          "; packed BF16 preparation within float4, 1,024-thread and eight-register-stream bounds"},
+    Entry{kHcPrepScalarName,
+          Cap(F(FusedKind::kHcPrep), kHcPrepRules, &AcceptsHcPrepSchedule<false>, true),
+          "; scalar grid-stride preparation, checked signed storage, planned per-stream scales"},
     Entry{kHcLoName, Cap(F(FusedKind::kScaledUnary), kHcLoRules, &AcceptsHcLo, true),
           "; selectable for the build's SASS architectures: SiLU with the original finite scale"},
     Entry{kHcMixBf16Name, Cap(F(FusedKind::kHcFold), kHcFoldRules, &AcceptsHcFold, true),

@@ -2876,8 +2876,7 @@ std::expected<void, KernelFailure> Lowering::CheckSelectedHc() {
       !planned.Dense(activation->out[0], Encoding::kBF16, ir::ShapeOf({rank, count})) ||
       !planned.Dense(high->src[0], Encoding::kBF16, ir::ShapeOf({rank, hw})) ||
       !planned.Dense(high->out[0], Encoding::kBF16, ir::ShapeOf({hw, count})) || hw % 8 != 0 ||
-      rank % 8 != 0 || hw > static_cast<std::uint64_t>(kGemvBf16MaxK) ||
-      rank > static_cast<std::uint64_t>(kGemvBf16MaxK))
+      !GemvBf16VectorExtents(hw, count) || !GemvBf16VectorExtents(rank, count))
     return Refused("selected HC: protected vector geometry is unsupported");
   // The rewrite elides original low/high results. Pair by the surviving
   // terminal output, never by Plan.from (all fused nodes may share an anchor).
@@ -2995,7 +2994,8 @@ std::expected<void, KernelFailure> Lowering::CheckSelectedHcRecipe(const GraphPl
     std::size_t seen = 0;
     for (const auto& step : graph.steps) {
       if (!std::ranges::contains(step.nodes, node)) continue;
-      if (++seen != 1 || step.nodes.size() != 1 || step.implementation != kGemmBf16Name ||
+      if (++seen != 1 || step.nodes.size() != 1 ||
+          (step.implementation != kGemmBf16Name && step.implementation != kGemvBf16InvariantName) ||
           step.operation != llmp::ir::Primitive(llmp::ir::Op::kMatMul) || !GemvBf16Wide(node) ||
           !UsesGemvBf16Vector(node))
         return Refused("selected HC: actual protected recipe differs");
@@ -4300,8 +4300,9 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
         ggml_tensor* t =
             hc ? GemvBf16(c_, weights, values, out_type) : GemmBf16(c_, weights, values, out_type);
         if (!hc && impl == kGemmBf16LtName) SetGemmBf16Pinned(t);
-        if (hc && (plan_.owner_row_invariant ||
-                   (selected_hc_ && (selected_hc_->low == id || selected_hc_->high == id))))
+        if (impl == kGemvBf16InvariantName ||
+            (hc && (plan_.owner_row_invariant ||
+                    (selected_hc_ && (selected_hc_->low == id || selected_hc_->high == id)))))
           SetGemvBf16Wide(t);
         Node(t, id);
         if (flatten) {
@@ -4640,6 +4641,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       ggml_tensor* out = src(3) != nullptr ? ggml_reshape_2d(c_, src(3), width, nt) : nullptr;
       if (out != nullptr) Node(out, id);
       ggml_tensor* blob = HcPrep(c_, src(0), src(1), src(2), out, src(4), p.eps);
+      if (!blob) return Refused("HC preparation exceeds signed storage bounds");
       Node(blob, id);
       const HcPrepLayout layout{.width = width,
                                 .hc = hc,

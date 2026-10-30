@@ -1144,6 +1144,57 @@ __global__ void __launch_bounds__(256)
 #endif
 }
 
+// Scalar preparation uses one CTA per logical stream row. The physical
+// grid is bounded; no per-thread array depends on width or stream count.
+__global__ void __launch_bounds__(256)
+    HcPrepScalarKernel(const float* x, const float* norm, const float* out, const float* logits_in,
+                       float* streams, nv_bfloat16* normed, float* inverse, std::int64_t width,
+                       std::int64_t hc, std::int64_t rows, float eps) {
+  __shared__ float shared[32];
+  for (std::int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    const auto token = row / hc;
+    const auto stream = row % hc;
+    const float* values = x + row * width;
+    if (out) {
+      const float gain = 2.0f * Sigmoid(logits_in[row] / static_cast<float>(hc));
+      for (std::int64_t c = threadIdx.x; c < width; c += blockDim.x)
+        streams[row * width + c] = fmaf(out[token * width + c], gain, values[c]);
+      __syncthreads();
+      values = streams + row * width;
+    }
+    const float scale = HcRowScaleWide<256>(values, width, eps, shared);
+    if (inverse && threadIdx.x == 0) inverse[row] = scale;
+    for (std::int64_t c = threadIdx.x; c < width; c += blockDim.x)
+      normed[row * width + c] = Store<nv_bfloat16>(scale * values[c] * norm[stream * width + c]);
+    __syncthreads();
+  }
+}
+
+// Reconstruct F32 values from the exact saved scale, never the rounded BF16
+// output. Only hc * tokens scales are retained, in the charged output blob.
+__global__ void __launch_bounds__(256)
+    HcPrepInjectScalarKernel(const float* streams, const float* norm, const nv_bfloat16* weight,
+                             const float* inverse, float* logits, std::int64_t width,
+                             std::int64_t hc, std::int64_t rows) {
+  __shared__ float shared[8];
+  const auto flat = width * hc;
+  for (std::int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    const auto token = row / hc;
+    const auto output = row % hc;
+    float sum = 0.0f;
+    for (std::int64_t c = threadIdx.x; c < flat; c += blockDim.x) {
+      const float value = inverse[token * hc + c / width] * streams[token * flat + c] * norm[c];
+      sum += value * __bfloat162float(weight[output * flat + c]);
+    }
+    sum = WarpSum(sum);
+    if (threadIdx.x % 32 == 0) shared[threadIdx.x / 32] = sum;
+    __syncthreads();
+    sum = WarpSum(threadIdx.x % 32 < 8 ? shared[threadIdx.x % 32] : 0.0f);
+    if (threadIdx.x == 0) logits[row] = sum;
+    __syncthreads();
+  }
+}
+
 // llmp.gemm.bf16's vector form (GemvBf16, up to kGemvBf16Columns
 // columns): y[n, t] = W[k, n] · x[k, t], BF16 weights and activations, F32
 // sums, F32 or BF16 out. Every 16-byte vector of a thread's share of its
@@ -1881,6 +1932,38 @@ std::expected<void, KernelFailure> RunBf16(LaunchContext& launch, ggml_tensor* n
 std::expected<void, KernelFailure> RunHcPrep(LaunchContext& launch, ggml_tensor* node) {
   if (auto checked = CheckHcPrep(node); !checked) {
     return checked;
+  }
+  const HcPrepLayout layout{.width = node->src[0]->ne[0],
+                            .hc = node->src[0]->ne[1],
+                            .t = node->src[0]->ne[2],
+                            .combine = LlmpOpInt(node, 3) == 1,
+                            .inject = LlmpOpInt(node, 4) == 1};
+  if (!HcPrepVectorExtents(static_cast<std::uint64_t>(layout.width),
+                           static_cast<std::uint64_t>(layout.hc),
+                           static_cast<std::uint64_t>(layout.t))) {
+    return launch.Run(base::Bytes(0), [node, layout](ggml_backend_cuda_context& context) {
+      auto* blob = static_cast<std::uint8_t*>(node->data);
+      const auto* x = static_cast<const float*>(node->src[0]->data);
+      const auto* norm = static_cast<const float*>(node->src[1]->data);
+      const int next = layout.inject ? 3 : 2;
+      const auto* out = layout.combine ? static_cast<const float*>(node->src[next]->data) : nullptr;
+      const auto* logits_in =
+          layout.combine ? static_cast<const float*>(node->src[next + 1]->data) : nullptr;
+      auto* streams = layout.combine ? reinterpret_cast<float*>(blob) : nullptr;
+      auto* normed = reinterpret_cast<nv_bfloat16*>(blob + layout.normed());
+      auto* inverse = layout.inject ? reinterpret_cast<float*>(blob + layout.inverse()) : nullptr;
+      const auto rows = layout.hc * layout.t;
+      const auto grid = static_cast<unsigned>(std::min<std::int64_t>(rows, 65535));
+      HcPrepScalarKernel<<<grid, 256, 0, context.stream()>>>(x, norm, out, logits_in, streams,
+                                                             normed, inverse, layout.width,
+                                                             layout.hc, rows, LlmpOpFloat(node, 5));
+      if (layout.inject) {
+        HcPrepInjectScalarKernel<<<grid, 256, 0, context.stream()>>>(
+            layout.combine ? streams : x, norm, static_cast<const nv_bfloat16*>(node->src[2]->data),
+            inverse, reinterpret_cast<float*>(blob + layout.logits()), layout.width, layout.hc,
+            rows);
+      }
+    });
   }
   // The cluster form needs thread-block clusters (compute capability 9.0 and
   // later): not the discrete sm_86 (D-082), which keeps a block a token.

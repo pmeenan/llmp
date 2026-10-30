@@ -559,6 +559,16 @@ bool SelectionView::HasCandidate(ir::OpKey key, std::span<const ir::TensorDesc* 
   return found;
 }
 
+bool SelectionView::HasRowInvariantCandidate(
+    ir::OpKey key, std::span<const ir::TensorDesc* const> sources,
+    std::span<const ir::TensorDesc* const> outputs, std::span<const std::byte> params,
+    std::span<const execution::OperandBinding> bindings) const {
+  bool found = false;
+  (void)ForOperands(key, sources, outputs, params, false, {}, bindings, true, {}, &found, nullptr,
+                    nullptr, nullptr, true);
+  return found;
+}
+
 std::optional<std::size_t> SelectionView::NextCandidate(
     ir::OpKey key, std::span<const ir::TensorDesc* const> sources,
     std::span<const ir::TensorDesc* const> outputs, std::span<const std::byte> params,
@@ -575,7 +585,7 @@ std::vector<std::size_t> SelectionView::ForOperands(
     bool state_span, std::span<const std::uint64_t> alignments,
     std::span<const execution::OperandBinding> bindings, bool automatic_fusion,
     const QueryInspector& inspect, bool* has_candidate, std::optional<std::size_t>* next_after,
-    std::size_t* check_implementation, bool* is_candidate) const {
+    std::size_t* check_implementation, bool* is_candidate, bool require_row_invariant) const {
   const auto clear_cursor = [&] {
     if (next_after != nullptr) next_after->reset();
   };
@@ -646,7 +656,7 @@ std::vector<std::size_t> SelectionView::ForOperands(
       .n = shape.n,
       .arch = device_.arch,
       .features = device_.features,
-      .row_invariant = row_invariant_,
+      .row_invariant = row_invariant_ || require_row_invariant,
       .capturable = capturable_,
       .policy = {.max_decode_rows = policy_.max_decode_rows,
                  .allow_lossy = policy_.allow_lossy,

@@ -697,6 +697,30 @@ std::optional<Match> HcPrepMatch(const MatchContext& c, NodeId anchor) {
            std::span(prep_out).first(prep_out_count), ir::ToBytes(prep_params))) {
     return std::nullopt;
   }
+  // A wave with one selected output per owner must retain a valid final
+  // product pair. Check the companion implementation's actual per-row domain
+  // before replacing any HC corridor in that wave; unsupported pairs keep the
+  // original F32 primitive graph. No backend geometry lives in the matcher.
+  if (c.shape() && c.shape()->segments.size() > 1 &&
+      !Disabled(c.view().policy(), "owner_row_invariant") &&
+      std::ranges::all_of(c.shape()->segments,
+                          [](const auto& segment) { return segment.outputs == 1; })) {
+    const auto columns = c.shape()->segments.size();
+    const auto input = DenseDesc(Encoding::kBF16, {hw, columns});
+    const auto low = DenseDesc(Encoding::kF32, {rank, columns});
+    const auto activated = DenseDesc(Encoding::kBF16, {rank, columns});
+    const auto high = DenseDesc(Encoding::kBF16, {hw, columns});
+    const std::array down_sources{&c.tensor(m.w_down), &input};
+    const std::array up_sources{&c.tensor(m.w_up), &activated};
+    const std::array down_outputs{&low}, up_outputs{&high};
+    const std::array down_bindings{BindingOf(c.graph(), m.w_down), execution::OperandBinding{}};
+    const std::array up_bindings{BindingOf(c.graph(), m.w_up), execution::OperandBinding{}};
+    if (!c.view().HasRowInvariantCandidate(Prim(Op::kMatMul), down_sources, down_outputs,
+                                           c.node(m.d).params, down_bindings) ||
+        !c.view().HasRowInvariantCandidate(Prim(Op::kMatMul), up_sources, up_outputs,
+                                           c.node(m.p).params, up_bindings))
+      return std::nullopt;
+  }
   const ir::TensorDesc lo_d = DenseDesc(Encoding::kF32, {rank, m.rows});
   const ir::TensorDesc lo_b = DenseDesc(Encoding::kBF16, {rank, m.rows});
   const ir::TensorDesc gate_d = DenseDesc(Encoding::kBF16, {hw, m.rows});

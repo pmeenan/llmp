@@ -1594,6 +1594,235 @@ TEST(GgmlLowerQwen38Test, HcFoldCapabilitiesUseVectorAndStorageBounds) {
   EXPECT_FALSE(fold->accepts(q));
 }
 
+TEST(GgmlLowerQwen38Test, NamedInvariantBf16RecipeLowersToTheConcreteVectorSchedule) {
+  ir::Builder b;
+  const ir::WeightRef ref{.role = 1};
+  const auto weight =
+      b.Weight(ir::Dense(llmp::format::Encoding::kBF16, ir::ShapeOf({1152, 16})), ref);
+  const auto input = b.Input(ir::Dense(llmp::format::Encoding::kBF16, ir::ShapeOf({1152, 2})));
+  b.Output(b.MatMul(weight, input));
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph);
+  co::StepGraph step{.graph = std::move(*graph),
+                     .inputs = {{.tensor = input, .kind = co::InputKind::kFeatures}},
+                     .weights = {{.tensor = weight,
+                                  .ref = ref,
+                                  .parts = {{"weight", llmp::format::PartRole::kData}}}},
+                     .state = {}};
+  const auto registry = PlanningRegistry();
+  const pl::Policy policy{.row_invariant = true};
+  auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), policy,
+                       {.staged = std::vector{input}, .written = &kg::WrittenBytes});
+  ASSERT_TRUE(plan) << llmp::test_support::Failed(plan, &pl::PlanFailure::detail).value_or("");
+  const pl::StepShape shape{};
+  const kn::Addresses addresses{};
+  auto lowered = kg::LowerStep({*plan, step, shape, addresses}, registry, Device());
+  ASSERT_TRUE(lowered)
+      << llmp::test_support::Failed(lowered, &kg::KernelFailure::detail).value_or("");
+  const auto selected = std::ranges::find(lowered->plan.steps, kg::kGemvBf16InvariantName,
+                                          &kg::PlanStep::implementation);
+  ASSERT_NE(selected, lowered->plan.steps.end());
+  ASSERT_EQ(selected->nodes.size(), 1U);
+  const auto* product = selected->nodes[0];
+  EXPECT_TRUE(kg::CheckGemvBf16Vector(product));
+  EXPECT_TRUE(kg::GemvBf16Wide(product));
+  EXPECT_TRUE(kg::UsesGemvBf16Vector(product));
+  auto weight_view = *product->src[0];
+  auto forged = *product;
+  forged.src[0] = &weight_view;
+  weight_view.view_src = product->src[0];
+  EXPECT_FALSE(kg::CheckGemvBf16Vector(&forged));
+  weight_view.view_src = nullptr;
+  weight_view.op = GGML_OP_RESHAPE;
+  EXPECT_FALSE(kg::CheckGemvBf16Vector(&forged));
+}
+
+TEST(GgmlLowerQwen38Test, InvariantBf16CompanionRejectsWholeWeightReshapes) {
+  for (const bool reshape : {false, true}) {
+    ir::Builder b;
+    const auto leaf =
+        b.Weight(ir::Dense(llmp::format::Encoding::kBF16,
+                           reshape ? ir::ShapeOf({576, 32}) : ir::ShapeOf({1152, 16})),
+                 {.role = 1});
+    const auto weight = reshape ? b.Reshape(leaf, ir::ShapeOf({1152, 16})) : leaf;
+    const auto input = b.Input(ir::Dense(llmp::format::Encoding::kBF16, ir::ShapeOf({1152, 2})));
+    const auto output = b.MatMul(weight, input);
+    b.Output(output);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph);
+    const auto binding = pl::BindingOf(*graph, weight);
+    ASSERT_EQ(binding.source, ex::OperandSource::kWholeWeight);
+    ASSERT_EQ(graph->tensor(weight).is_view(), reshape);
+    const auto registry = PlanningRegistry();
+    const auto device = Gb10();
+    const pl::Policy policy{};
+    const pl::SelectionView selection(registry, device, policy, false, false);
+    const std::array sources{&graph->tensor(weight), &graph->tensor(input)};
+    const std::array outputs{&graph->tensor(output)};
+    const std::array bindings{binding, ex::OperandBinding{}};
+    const ir::ProductParams params{};
+    EXPECT_EQ(selection.HasRowInvariantCandidate(ir::Primitive(ir::Op::kMatMul), sources, outputs,
+                                                 std::as_bytes(std::span(&params, 1)), bindings),
+              !reshape);
+  }
+}
+
+TEST(GgmlLowerQwen38Test, ScalarPreparationFundsInverseScalesAndAllOutputViews) {
+  for (const bool combine : {false, true}) {
+    constexpr std::int64_t width = 31, streams = 9, rows = 3;
+    ir::Builder b;
+    const auto x =
+        b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, streams, rows})));
+    const auto norm =
+        b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width * streams})));
+    const auto inject =
+        b.Input(ir::Dense(llmp::format::Encoding::kBF16, ir::ShapeOf({width * streams, streams})));
+    const auto prior =
+        combine ? b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({width, rows})))
+                : ir::TensorId{};
+    const auto logits =
+        combine ? b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({streams, rows})))
+                : ir::TensorId{};
+    const std::array sources{x, norm, inject, prior, logits};
+    const std::array encodings{llmp::format::Encoding::kBF16, llmp::format::Encoding::kF32,
+                               llmp::format::Encoding::kF32};
+    const auto outputs = b.Fused(ir::FusedKind::kHcPrep, sources,
+                                 ir::HcNormPostParams{.eps = 0.03F, .streams = streams},
+                                 std::span(encodings).first(combine ? 3 : 2));
+    for (std::size_t i = 0; i < outputs.n; ++i) b.Output(outputs[i]);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph);
+    co::StepGraph step{.graph = std::move(*graph), .inputs = {}, .weights = {}, .state = {}};
+    std::vector<ir::TensorId> staged;
+    for (const auto input : sources) {
+      if (!input.valid()) continue;
+      staged.push_back(input);
+      step.inputs.push_back({.tensor = input, .kind = co::InputKind::kFeatures});
+    }
+    const auto registry = PlanningRegistry();
+    const pl::StepShape shape{.segments = {{.rows = rows, .outputs = rows}}};
+    auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), {},
+                         {.staged = staged,
+                          .written = &kg::WrittenBytes,
+                          .within = &kg::WithinRoot,
+                          .shape = &shape});
+    ASSERT_TRUE(plan) << llmp::test_support::Failed(plan, &pl::PlanFailure::detail).value_or("");
+    const kn::Addresses addresses{};
+    auto lowered = kg::LowerStep({*plan, step, shape, addresses}, registry, Device());
+    ASSERT_TRUE(lowered)
+        << llmp::test_support::Failed(lowered, &kg::KernelFailure::detail).value_or("");
+    const kg::HcPrepLayout layout{
+        .width = width, .hc = streams, .t = rows, .combine = combine, .inject = true};
+    EXPECT_EQ(layout.bytes(), layout.inverse() + streams * rows * sizeof(float));
+    std::size_t found = 0;
+    for (const auto& physical : lowered->physical_roots) {
+      if (physical.operation != ir::Fused(ir::FusedKind::kHcPrep)) continue;
+      ++found;
+      EXPECT_EQ(physical.bytes, layout.bytes());
+      EXPECT_LE(physical.offset + physical.bytes, lowered->extent);
+      EXPECT_EQ(kg::WrittenBytes(plan->graph, physical.root), layout.bytes());
+    }
+    EXPECT_EQ(found, 1U);
+    const auto selected = std::ranges::find(lowered->plan.steps, kg::kHcPrepScalarName,
+                                            &kg::PlanStep::implementation);
+    ASSERT_NE(selected, lowered->plan.steps.end());
+    ASSERT_EQ(selected->nodes.size(), 1U);
+    const auto* blob = selected->nodes[0];
+    EXPECT_EQ(ggml_nbytes(blob), layout.bytes());
+    EXPECT_TRUE(kg::CheckHcPrepSchedule(blob, false));
+    for (const auto* output : lowered->keep) {
+      if (output->view_src != blob) continue;
+      EXPECT_LE(output->view_offs + ggml_nbytes(output), layout.inverse());
+    }
+  }
+}
+
+TEST(GgmlLowerQwen38Test, HcPreparationUsesStorageAndScheduleBounds) {
+  for (const auto [width, hc, rows] :
+       std::array<std::array<std::uint64_t, 3>, 7>{{{2560, 4, 1},
+                                                    {4, 1, 3},
+                                                    {31, 9, 3},
+                                                    {4097, 17, 2},
+                                                    {1, 1, 65537},
+                                                    {std::uint64_t{INT32_MAX} + 1, 1, 1},
+                                                    {1, 1, std::uint64_t{INT32_MAX} + 1}}}) {
+    for (const bool combine : {false, true}) {
+      for (const bool inject : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << width << "/" << hc << "/" << rows << "/" << combine << "/" << inject);
+        const bool vector = kg::HcPrepVectorExtents(width, hc, rows);
+        const auto* capability = kg::CapabilityOf(vector ? kg::kHcPrepName : kg::kHcPrepScalarName);
+        const auto* other = kg::CapabilityOf(vector ? kg::kHcPrepScalarName : kg::kHcPrepName);
+        ASSERT_NE(capability, nullptr);
+        ASSERT_NE(other, nullptr);
+        ir::HcNormPostParams params{.eps = 0.0F, .streams = static_cast<std::uint32_t>(hc)};
+        std::vector inputs{ex::OperandFormat{.operand = 0, .ne = {width, hc, rows, 1}},
+                           ex::OperandFormat{.operand = 1, .ne = {width * hc, 1, 1, 1}}};
+        if (inject)
+          inputs.push_back({.operand = 2,
+                            .encoding = llmp::format::Encoding::kBF16,
+                            .ne = {width * hc, hc, 1, 1}});
+        if (combine) {
+          inputs.push_back({.operand = 3, .ne = {width, rows, 1, 1}});
+          inputs.push_back({.operand = 4, .ne = {hc, rows, 1, 1}});
+        }
+        inputs.push_back({.operand = ex::kOutputOperand,
+                          .encoding = llmp::format::Encoding::kBF16,
+                          .ne = {width * hc, rows, 1, 1}});
+        std::uint8_t output = ex::kOutputOperand + 1;
+        if (inject) inputs.push_back({.operand = output++, .ne = {hc, rows, 1, 1}});
+        if (combine) inputs.push_back({.operand = output, .ne = {width, hc, rows, 1}});
+        const ex::CapabilityQuery q{
+            .operands = inputs, .arch = 121, .params = std::as_bytes(std::span(&params, 1))};
+        EXPECT_TRUE(capability->accepts(q));
+        EXPECT_FALSE(other->accepts(q));
+        for (auto& input : inputs) {
+          const auto element = input.encoding == llmp::format::Encoding::kBF16 ? 2U : 4U;
+          input.memory = ex::OperandMemory{.root_alignment = 256};
+          std::uint64_t stride = element;
+          for (std::size_t axis = 0; axis < 4; ++axis) {
+            input.memory->nb[axis] = stride;
+            stride *= input.ne[axis];
+          }
+        }
+        EXPECT_TRUE(capability->accepts(q));
+        for (auto& input : inputs) {
+          const auto saved = input;
+          for (const auto axis : {1U, 3U}) {
+            input.memory->nb[axis] += 4;
+            EXPECT_FALSE(capability->accepts(q));
+            input = saved;
+          }
+          input.memory->view_offset = 1;
+          EXPECT_FALSE(capability->accepts(q));
+          input = saved;
+          input.ne[0] += 1;
+          EXPECT_FALSE(capability->accepts(q));
+          input = saved;
+          input.encoding = llmp::format::Encoding::kI32;
+          EXPECT_FALSE(capability->accepts(q));
+          input = saved;
+        }
+        for (const float eps : {-1.0F, std::numeric_limits<float>::infinity(),
+                                std::numeric_limits<float>::quiet_NaN()}) {
+          params.eps = eps;
+          EXPECT_FALSE(capability->accepts(q));
+        }
+        params.eps = 0;
+        ++params.streams;
+        EXPECT_FALSE(capability->accepts(q));
+      }
+    }
+  }
+  EXPECT_FALSE(kg::HcPrepExtents(0, 1, 1, false, false));
+  EXPECT_FALSE(kg::HcPrepExtents(1, 0, 1, false, false));
+  EXPECT_FALSE(kg::HcPrepExtents(1, 1, 0, false, false));
+  EXPECT_FALSE(kg::HcPrepExtents(UINT64_MAX, 1, 1, false, false));
+  EXPECT_FALSE(kg::HcPrepExtents(INT64_MAX / 4, 1, 1, true, false));
+  EXPECT_FALSE(kg::HcPrepExtents(1, std::uint64_t{1} << 32, 1, false, true));
+  EXPECT_EQ((kg::HcPrepLayout{.width = INT64_MAX, .hc = 2, .t = 1}).bytes(), UINT64_MAX);
+}
+
 TEST(GgmlLowerQwen38Test, HcF32CapabilitiesUseStorageAndParameterBounds) {
   const auto* norm = kg::CapabilityOf(kg::kHcNormName);
   const auto* mix = kg::CapabilityOf(kg::kHcMixName);
