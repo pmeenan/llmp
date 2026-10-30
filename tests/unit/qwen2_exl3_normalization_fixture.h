@@ -73,7 +73,7 @@ inline import::Checkpoint Qwen2Exl3Checkpoint(bool rate_4_5 = false) {
                                std::uint8_t bits) {
     format::TensorFormat f{
         .encoding = format::Encoding::kExl3Trellis,
-        .params = {.k_bits = bits, .codebook = format::Exl3Codebook::kMcg, .tensor_scale = false},
+        .params = {.k_bits = bits, .codebook = format::Codebook::kMcg, .tensor_scale = false},
         .layout = format::Layout::kExl3Tiles,
         .shape = {.ne = {k, n, 1, 1}, .rank = 2}};
     auto parts = format::PartsOf(f);

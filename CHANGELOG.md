@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- EXL3 3inst 2/3/4-bit weights have native packed products and reconstruction,
+  with exact codebook identity and real low-bit GEMM fallback
+  ([bounded operator results and source audit](docs/experiments/m35-exl3-3inst/README.md)).
+
 - Eligible greedy requests return their prompt's first token from the device
   through a shared owned handoff, preserving head, sampling, tool and resume
   contracts ([state controls and bounded timing factors](docs/experiments/prompt-gpu-tokens/README.md)).

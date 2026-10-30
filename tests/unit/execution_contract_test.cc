@@ -247,6 +247,17 @@ TEST(ExecutionContractTest, TuningOutputPrecisionAndPresenceHaveDistinctIdentiti
   auto rate = seal();
   ASSERT_TRUE(rate);
   EXPECT_NE(full->identity(), rate->identity());
+  in.device.tuned[0].weight_codebook = llmp::format::Codebook::kMcg;
+  auto mcg = seal();
+  ASSERT_TRUE(mcg);
+  EXPECT_NE(rate->identity(), mcg->identity());
+  in.device.tuned[0].weight_codebook = llmp::format::Codebook::k3Inst;
+  auto three = seal();
+  ASSERT_TRUE(three);
+  EXPECT_NE(mcg->identity(), three->identity());
+  in.device.tuned[0].weight_codebook = llmp::format::Codebook::kNone;
+  EXPECT_FALSE(seal());
+  in.device.tuned[0].weight_codebook.reset();
   in.device.tuned[0].weight_bits = 0;
   auto repeated = seal();
   ASSERT_TRUE(repeated) << Failed(repeated).value_or("");
@@ -349,6 +360,28 @@ TEST(OwnedDeviceFactsTest, DuplicateAndUnknownOutputKeysRefuseBeforeCopy) {
   input.tuned.front().output_encoding.reset();
   EXPECT_TRUE(pl::OwnedDeviceFacts::Bound(input));
   input.tuned.front().rows = 0;
+  EXPECT_FALSE(pl::OwnedDeviceFacts::Bound(input));
+}
+
+TEST(OwnedDeviceFactsTest, ExactCodebooksAreDistinctKeysAndInvalidValuesRefuse) {
+  using Codebook = llmp::format::Codebook;
+  pl::DeviceFacts input{.device_class = "sm_121",
+                        .arch = 121,
+                        .tuned = {{.implementation = "native.product",
+                                   .rows = 1,
+                                   .k = 256,
+                                   .n = 512,
+                                   .weight_bits = 4,
+                                   .weight_codebook = Codebook::kMcg}}};
+  input.tuned.push_back(input.tuned.front());
+  input.tuned.back().weight_codebook = Codebook::k3Inst;
+  EXPECT_TRUE(pl::OwnedDeviceFacts::Bound(input));
+  input.tuned.back().weight_codebook = Codebook::kMcg;
+  EXPECT_FALSE(pl::OwnedDeviceFacts::Bound(input));
+  input.tuned.pop_back();
+  input.tuned.front().weight_codebook = Codebook::kNone;
+  EXPECT_FALSE(pl::OwnedDeviceFacts::Bound(input));
+  input.tuned.front().weight_codebook = static_cast<Codebook>(255);
   EXPECT_FALSE(pl::OwnedDeviceFacts::Bound(input));
 }
 

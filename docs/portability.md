@@ -41,9 +41,10 @@ tensor scales reach the grouped decoder under its own implementation identity.
 The EXL3 factory queries current-device GEMV and packed occupancy facts on a
 compiled architecture. It composes the four existing frozen G/O pin sets with
 a separately named occupancy-derived packed GEMM/multi-GEMM source. The latter
-has no borrowed reconstruction algorithms or measured pins. All paths still
-require the four MCG physical parts; importing another codebook does not
-establish execution support. Packed GEMM/GEMV pins require their exact rate;
+has no borrowed reconstruction algorithms or measured pins. All paths require
+their format-derived physical parts: four for MCG, three for 3inst. Compiled
+3inst K2/K3 use GEMM fallback; K4 also has upstream GEMV. Packed GEMM/GEMV
+pins require their exact rate and codebook; frozen pins remain MCG-only;
 reconstruction retains exact shape/output-typed cuBLASLt pins over reconstructed
 F16 slices, independent of the original compiled trellis rate. Reconstruction is
 not offered for decode-shaped products. Architectures

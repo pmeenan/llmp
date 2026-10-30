@@ -76,30 +76,30 @@ constexpr std::array<Kernel::Entry, 6> kEntries = {{
     {.name = "exl3.linear.gemm",
      .operation = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
      .path = Path::kGemm,
-     .variant = "exl3_gemm_kernel<K, false, fp32, 1, shape> at the plan's tile shape and grid, "
+     .variant = "exl3_gemm_kernel<K, false, fp32, CB, shape> at the plan's tile shape and grid, "
                 "cooperative, the context's zeroed lock slots; then add_kernel_hhh for a bias"},
     {.name = "exl3.linear.gemv",
      .operation = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
      .path = Path::kGemv,
-     .variant = "exl3_gemv_kernel<4, fp32, 1, m == 1 ? 0 : 1, cfg, false> at the plan's "
+     .variant = "exl3_gemv_kernel<K, fp32, CB, m == 1 ? 0 : 1, cfg, false> at the plan's "
                 "configuration and grid, cooperative; then add_kernel_hhh for a bias"},
     {.name = "exl3.linear.reconstruct",
      .operation = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
      .path = Path::kReconstruct,
      .variant = "had_hf_r_128_kernel<true, false>; per slice of at most 32768 columns "
-                "reconstruct_kernel<K, 1, false> and cublasLtMatmul (COMPUTE_32F, the plan's "
+                "reconstruct_kernel<K, CB, false> and cublasLtMatmul (COMPUTE_32F, the plan's "
                 "pinned algorithm, no workspace); had_{hf,ff}_r_128_kernel<false, true>; then "
                 "add_kernel_hhh for a bias"},
     {.name = "exl3.linear.reconstruct_fused",
      .operation = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
      .path = Path::kReconstructFused,
-     .variant = "per slice of at most 32768 columns reconstruct_had_kernel<K, 1, false> and "
+     .variant = "per slice of at most 32768 columns reconstruct_had_kernel<K, CB, false> and "
                 "cublasLtMatmul (COMPUTE_32F, the plan's pinned algorithm, no workspace); then "
                 "add_kernel_hhh for a bias"},
     {.name = "exl3.multi_linear.mgemm",
      .operation = llmp::ir::Fused(llmp::ir::FusedKind::kPreparedProducts),
      .path = Path::kMultiGemm,
-     .variant = "exl3_mgemm_kernel<K, false, fp32, 1, shape> for two matrices of one input at "
+     .variant = "exl3_mgemm_kernel<K, false, fp32, CB, shape> for two matrices of one input at "
                 "the plan's tile shape, grid and concurrency, cooperative, no indices, weights, "
                 "range or slices"},
     {.name = "exl3.bias_add",
@@ -186,7 +186,7 @@ const execution::OperandFormat* OperandOf(const execution::CapabilityQuery& q,
 
 // What validate.h's checks of a packed or reconstructed linear refuse
 // that the rules above cannot say: a rate and codebook without kernels in
-// this build (CheckWeights: mcg at K = 2, 3, 4, 5, 6 or 8; the GEMV K = 2, 3 or 4),
+// this build (MCG K2/3/4/5/6/8 or 3inst K2/3/4; GEMV MCG K2/3/4 or 3inst K4),
 // a side beyond 2^19 or a trellis beyond the kernels' int indices
 // (CheckWeights), rows beyond 2^16 (CheckRows), and rows times either
 // side beyond int (CheckExtent, twice for the multi-GEMM's two matrices).
@@ -212,8 +212,8 @@ bool Accepts(const execution::CapabilityQuery& q, std::span<const std::uint8_t> 
   for (const std::uint8_t operand : weights) {
     const execution::OperandFormat* w = OperandOf(q, operand);
     if (w == nullptr || (w->memory && (w->memory->is_view || w->memory->view_offset != 0)) ||
-        w->params.codebook != format::Exl3Codebook::kMcg ||
-        !(gemv ? GemvRateCompiled(w->params.k_bits) : RateCompiled(w->params.k_bits)) ||
+        !(gemv ? GemvRateCompiled(w->params.codebook, w->params.k_bits)
+               : RateCompiled(w->params.codebook, w->params.k_bits)) ||
         (first != nullptr && w->params != first->params)) {
       return false;
     }
@@ -265,24 +265,25 @@ bool AcceptsMulti(const execution::CapabilityQuery& q) { return Accepts(q, kTwoW
 // The predicate's checks, which the variant names (the identity covers the
 // capability but not its predicate).
 constexpr std::string_view kAcceptsText =
-    "; selectable for the build's SASS architectures, the mcg codebook at K = 2, 3, 4, 5, 6 or 8, "
-    "k and n from 128 to 2^19, 1 to 65,536 rows, the trellis and rows times k and n within int";
+    "; selectable for the build's SASS architectures, mcg (CB=1) at K = 2, 3, 4, 5, 6 or 8 "
+    "or 3inst (CB=0) at K = 2, 3 or 4, k and n from 128 to 2^19, 1 to 65,536 rows, the trellis and "
+    "rows times k and n within int";
 constexpr std::string_view kAcceptsGemvText =
-    "; selectable for the build's SASS architectures, the mcg codebook at K = 2, 3 or 4, k and n "
-    "from 128 "
-    "to 2^19, 1 to 8 rows, the trellis and rows times k and n within int";
+    "; selectable for the build's SASS architectures, mcg (CB=1) at K = 2, 3 or 4 "
+    "or 3inst (CB=0) at K = 4, k and n from 128 to 2^19, 1 to 8 rows, the trellis and rows times k "
+    "and n within int";
 constexpr std::string_view kAcceptsMultiText =
     "; selectable for the build's SASS architectures, two trellises of one rate and codebook "
-    "(mcg at K = 2, 3, 4, 5, 6 or 8), k and n from 128 to 2^19, 1 to 65,536 rows, the trellis and "
-    "twice rows times k and n within int";
+    "(mcg/CB=1 at K = 2, 3, 4, 5, 6 or 8; 3inst/CB=0 at K = 2, 3 or 4), k and n from 128 "
+    "to 2^19, 1 to 65,536 rows, the trellis and twice rows times k and n within int";
 // The reconstruction GEMM runs only the algorithms exl3-recon-pin.json
 // pins, recorded on the GB10, for exactly its GEMM: the plan supplies them.
 constexpr std::string_view kAcceptsReconstructText =
     "; selectable on the GB10 (sm_121, where its cuBLASLt algorithms were pinned) with the "
-    "build's SASS, the mcg codebook at K = 2, 3, 4, 5, 6 or 8, k and n from 128 to 2^19, 1 to "
-    "65,536 "
-    "rows, the trellis and rows times k and n within int; a plan supplies the pinned algorithm "
-    "of each slice's GEMM";
+    "build's SASS, mcg (CB=1) at K = 2, 3, 4, 5, 6 or 8 or 3inst (CB=0) at K = 2, 3 or 4, "
+    "k and n from 128 to 2^19, 1 to 65,536 rows, the trellis and rows times k and n within int; a "
+    "plan supplies the pinned algorithm "
+    "of each slice's GEMM; frozen reconstruction tuning qualifies mcg only";
 
 std::optional<execution::Capability> CapabilityOf(Path path) {
   execution::Capability c;

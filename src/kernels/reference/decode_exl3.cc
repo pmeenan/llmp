@@ -20,7 +20,7 @@
 namespace llmp::kernels::reference {
 namespace {
 
-using format::Exl3Codebook;
+using format::Codebook;
 
 // codebook.cuh's lop3.b32 with immediate 0x6A, (x & b) ^ c: each half
 // keeps its sign and low 12 bits under exponent bits 0b011xx, an F16 in
@@ -38,16 +38,16 @@ std::uint16_t HalfSum(std::uint32_t x) {
 
 }  // namespace
 
-std::uint16_t Exl3CodebookValue(format::Exl3Codebook codebook, std::uint16_t state) {
+std::uint16_t Exl3CodebookValue(format::Codebook codebook, std::uint16_t state) {
   std::uint32_t x = state;
   switch (codebook) {
-    case Exl3Codebook::k3Inst:  // decode_3inst<0>
+    case Codebook::k3Inst:  // decode_3inst<0>
       x = (x * 89226354U) + 64248484U;
       return HalfSum(Lop3(x));
-    case Exl3Codebook::kMcg:  // decode_3inst<1>
+    case Codebook::kMcg:  // decode_3inst<1>
       x *= 0xCBAC1FEDU;
       return HalfSum(Lop3(x));
-    case Exl3Codebook::kMul1: {  // decode_3inst<2>
+    case Codebook::kMul1: {  // decode_3inst<2>
       x *= 0x83DCD12DU;
       // __dp4a(x, 0x01010101, 0x6400): the unsigned byte sum plus 0x6400,
       // whose low 16 bits are an F16 in [1024, 2047].
@@ -59,7 +59,7 @@ std::uint16_t Exl3CodebookValue(format::Exl3Codebook codebook, std::uint16_t sta
       const float h = F16ToF32(static_cast<std::uint16_t>(sum & 0xFFFFU));
       return F32ToF16(std::fma(h, F16ToF32(0x1EEEU), F16ToF32(0xC931U)));
     }
-    case Exl3Codebook::kNone:
+    case Codebook::kNone:
       break;
   }
   return 0x7E00U;  // NaN: no codebook (format::Validate refuses it)
@@ -126,36 +126,36 @@ constexpr std::array<std::uint8_t, kPositions> Placement() {
 }
 constexpr std::array<std::uint8_t, kPositions> kPlacement = Placement();
 
-// Every state's value in a codebook, computed once (Exl3CodebookValue is
+// Every state's value in a codebook, computed once (CodebookValue is
 // the definition; a table only saves recomputing it per weight).
 using Table = std::array<std::uint16_t, 65536>;
-Table Tabulate(Exl3Codebook codebook) {
+Table Tabulate(Codebook codebook) {
   Table t{};
   for (std::size_t s = 0; s < t.size(); ++s) {
     t[s] = Exl3CodebookValue(codebook, static_cast<std::uint16_t>(s));
   }
   return t;
 }
-const Table& TableOf(Exl3Codebook codebook) {
-  static const Table three_inst = Tabulate(Exl3Codebook::k3Inst);
-  static const Table mcg = Tabulate(Exl3Codebook::kMcg);
-  static const Table mul1 = Tabulate(Exl3Codebook::kMul1);
-  static const Table none = Tabulate(Exl3Codebook::kNone);
+const Table& TableOf(Codebook codebook) {
+  static const Table three_inst = Tabulate(Codebook::k3Inst);
+  static const Table mcg = Tabulate(Codebook::kMcg);
+  static const Table mul1 = Tabulate(Codebook::kMul1);
+  static const Table none = Tabulate(Codebook::kNone);
   switch (codebook) {
-    case Exl3Codebook::k3Inst:
+    case Codebook::k3Inst:
       return three_inst;
-    case Exl3Codebook::kMcg:
+    case Codebook::kMcg:
       return mcg;
-    case Exl3Codebook::kMul1:
+    case Codebook::kMul1:
       return mul1;
-    case Exl3Codebook::kNone:
+    case Codebook::kNone:
       break;
   }
   return none;
 }
 
 // One tile's 256 values, F16 bits, row-major.
-void Tile(std::span<const std::byte> tile, std::uint32_t bits, Exl3Codebook codebook,
+void Tile(std::span<const std::byte> tile, std::uint32_t bits, Codebook codebook,
           std::array<std::uint16_t, kPositions>& out) {
   const Table& values = TableOf(codebook);
   for (std::uint32_t t = 0; t < kPositions; ++t) {

@@ -25,14 +25,14 @@ namespace llmp::artifact {
 namespace {
 
 using format::AffineScale;
-using format::Exl3Codebook;
+using format::Codebook;
 using format::PartRole;
 using schema::Fail;
 
-constexpr std::array<std::pair<std::string_view, Exl3Codebook>, 3> kCodebooks = {{
-    {"3inst", Exl3Codebook::k3Inst},
-    {"mcg", Exl3Codebook::kMcg},
-    {"mul1", Exl3Codebook::kMul1},
+constexpr std::array<std::pair<std::string_view, Codebook>, 3> kCodebooks = {{
+    {"3inst", Codebook::k3Inst},
+    {"mcg", Codebook::kMcg},
+    {"mul1", Codebook::kMul1},
 }};
 
 constexpr std::array<std::pair<std::string_view, AffineScale>, 3> kScales = {{
@@ -225,7 +225,7 @@ void AppendFormatJson(const format::TensorFormat& f, std::string& out) {
     key("bits");
     out += std::to_string(p.bits);
   }
-  if (p.codebook != Exl3Codebook::kNone) {
+  if (p.codebook != Codebook::kNone) {
     key("codebook");
     Quoted(out, NameOf(kCodebooks, p.codebook));
   }

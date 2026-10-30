@@ -170,8 +170,25 @@ std::expected<void, KernelFailure> CheckSliceBounds(int slices, int blocks) {
 
 }  // namespace
 
-bool RateCompiled(int bits) { return std::ranges::contains(kCompiledRates, bits); }
-bool GemvRateCompiled(int bits) { return std::ranges::contains(kGemvRates, bits); }
+bool RateCompiled(format::Codebook codebook, int bits) {
+  return std::ranges::contains(kCompiledVariants, Variant{bits, codebook});
+}
+bool GemvRateCompiled(format::Codebook codebook, int bits) {
+  return std::ranges::contains(kGemvVariants, Variant{bits, codebook});
+}
+int UpstreamCodebook(format::Codebook codebook) {
+  switch (codebook) {
+    case format::Codebook::k3Inst:
+      return 0;
+    case format::Codebook::kMcg:
+      return 1;
+    case format::Codebook::kMul1:
+      return 2;
+    case format::Codebook::kNone:
+      return -1;
+  }
+  return -1;
+}
 
 int OutputBytes(Output output) { return output == Output::kF32 ? 4 : 2; }
 
@@ -184,8 +201,9 @@ std::uint64_t TrellisBytes(const Weights& w) {
 }
 
 std::expected<void, KernelFailure> CheckWeights(const Weights& w) {
-  if (!RateCompiled(w.bits)) {
-    return Rejected(std::format("K = {}: no compiled EXL3 MCG kernel", w.bits));
+  if (!RateCompiled(w.codebook, w.bits)) {
+    return Rejected(std::format("codebook {} K = {}: no compiled EXL3 kernel",
+                                UpstreamCodebook(w.codebook), w.bits));
   }
   for (const auto& [name, value] : {std::pair{"k", w.k}, std::pair{"n", w.n}}) {
     if (value < kHadamardBlock || value > kMaxDimension || value % kHadamardBlock != 0) {
@@ -237,8 +255,9 @@ std::expected<void, KernelFailure> CheckGemv(const LinearOperands& o, const Gemv
   if (auto linear = CheckLinear(o, locks); !linear) {
     return linear;
   }
-  if (!GemvRateCompiled(o.weights.bits)) {
-    return Rejected(std::format("the GEMV is compiled for K = 2, 3 and 4, not {}", o.weights.bits));
+  if (!GemvRateCompiled(o.weights.codebook, o.weights.bits)) {
+    return Rejected(std::format("no GEMV for codebook {} K = {}",
+                                UpstreamCodebook(o.weights.codebook), o.weights.bits));
   }
   if (o.m > kGemvMaxRows) {
     return Rejected(std::format("{} rows; the GEMV takes at most {}", o.m, kGemvMaxRows));
@@ -277,7 +296,8 @@ std::expected<void, KernelFailure> CheckMultiGemm(const MultiLinearOperands& o,
         "the tables were written for other tensors than the operands' weights: rebuild them "
         "after a move (BP-P5)");
   }
-  if (o.first.k != o.second.k || o.first.n != o.second.n || o.first.bits != o.second.bits) {
+  if (o.first.k != o.second.k || o.first.n != o.second.n || o.first.bits != o.second.bits ||
+      o.first.codebook != o.second.codebook) {
     return Rejected("the two linears of a multi-GEMM share k, n and K");
   }
   if (auto rows = CheckRows(o.m); !rows) {

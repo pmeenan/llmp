@@ -607,7 +607,11 @@ D-122).
         [EXL3 MCG 2/3-bit spike](experiments/m35-exl3-lowbits/README.md)
         is complete (2026-10-30): shared packed GEMM, multi-GEMM, GEMV and
         reconstruction, with actual per-rate occupancy and unchanged frozen
-        higher-rate tuning. 3inst, mul1 and other rates remain open; no new
+        higher-rate tuning. The [3inst K2/K3/K4 spike](experiments/m35-exl3-3inst/README.md)
+        adds packed GEMM, multi-GEMM and reconstruction with exact codebook
+        identity; K4 admits GEMV and K2/K3 retain real GEMM fallback. All 54
+        operator cases pass the declared output bound, with no MCG tuning
+        reuse across codebooks. Mul1 and other rates remain open; no new
         checkpoint or model-speed qualification follows. The
         [head-size-128 quantized KV spike](experiments/m35-u7d-kv128/RESULTS.md)
         is complete (2026-10-30): native Q8_0/Q4_0 vector instances and

@@ -55,41 +55,49 @@ TEST(Exl3KernelTablesTest, TheLookupsFindTheTablesAndTheInstances) {
   namespace k = llmp_exl3;
   for (const RateTables& rate : kRates) {
     for (int shape = 1; shape <= kShapes; ++shape) {
-      EXPECT_EQ(k::GemmKernel(rate.bits, shape, false),
+      EXPECT_EQ(k::GemmKernel(rate.codebook, rate.bits, shape, false),
                 reinterpret_cast<const void*>(rate.gemm_fp16[shape]));
-      EXPECT_EQ(k::GemmKernel(rate.bits, shape, true),
+      EXPECT_EQ(k::GemmKernel(rate.codebook, rate.bits, shape, true),
                 reinterpret_cast<const void*>(rate.gemm_fp32[shape]));
-      EXPECT_EQ(k::MultiGemmKernel(rate.bits, shape, false),
+      EXPECT_EQ(k::MultiGemmKernel(rate.codebook, rate.bits, shape, false),
                 reinterpret_cast<const void*>(rate.mgemm_fp16[shape]));
-      EXPECT_EQ(k::MultiGemmKernel(rate.bits, shape, true),
+      EXPECT_EQ(k::MultiGemmKernel(rate.codebook, rate.bits, shape, true),
                 reinterpret_cast<const void*>(rate.mgemm_fp32[shape]));
     }
-    EXPECT_EQ(k::GemmKernel(rate.bits, 0, false), nullptr);
-    EXPECT_EQ(k::GemmKernel(rate.bits, kShapes + 1, false), nullptr);
-    EXPECT_NE(k::ReconstructKernel(rate.bits), nullptr);
-    EXPECT_NE(k::ReconstructHadKernel(rate.bits), nullptr);
-    EXPECT_NE(k::ReconstructKernel(rate.bits), k::ReconstructHadKernel(rate.bits));
+    EXPECT_EQ(k::GemmKernel(rate.codebook, rate.bits, 0, false), nullptr);
+    EXPECT_EQ(k::GemmKernel(rate.codebook, rate.bits, kShapes + 1, false), nullptr);
+    EXPECT_NE(k::ReconstructKernel(rate.codebook, rate.bits), nullptr);
+    EXPECT_NE(k::ReconstructHadKernel(rate.codebook, rate.bits), nullptr);
+    EXPECT_NE(k::ReconstructKernel(rate.codebook, rate.bits),
+              k::ReconstructHadKernel(rate.codebook, rate.bits));
   }
   for (const int bits : {0, 1, 7, 9}) {
-    EXPECT_EQ(k::GemmKernel(bits, 2, false), nullptr);
-    EXPECT_EQ(k::ReconstructKernel(bits), nullptr);
-    EXPECT_EQ(k::ReconstructHadKernel(bits), nullptr);
+    EXPECT_EQ(k::GemmKernel(1, bits, 2, false), nullptr);
+    EXPECT_EQ(k::ReconstructKernel(1, bits), nullptr);
+    EXPECT_EQ(k::ReconstructHadKernel(1, bits), nullptr);
   }
   // The GEMV: K = 2, 3 and 4, both outputs, both row modes, both configurations.
   std::set<const void*> gemv;
-  for (const int bits : llmp::kernels::exl3::kGemvRates) {
+  for (const auto [bits, codebook] : llmp::kernels::exl3::kGemvVariants) {
     for (const bool fp32 : {false, true}) {
       for (int mmode = 0; mmode < 2; ++mmode) {
         for (int cfg = 0; cfg < 2; ++cfg) {
-          gemv.insert(k::GemvKernel(bits, fp32, mmode, cfg));
-          EXPECT_EQ(k::GemvKernel(5, fp32, mmode, cfg), nullptr);
+          gemv.insert(k::GemvKernel(llmp::kernels::exl3::UpstreamCodebook(codebook), bits, fp32,
+                                    mmode, cfg));
+          EXPECT_EQ(k::GemvKernel(1, 5, fp32, mmode, cfg), nullptr);
         }
       }
     }
   }
-  EXPECT_EQ(gemv.size(), 24U);
+  EXPECT_EQ(gemv.size(), 32U);
   EXPECT_FALSE(gemv.contains(nullptr));
-  EXPECT_EQ(k::GemvKernel(4, false, 2, 0), nullptr);
+  for (const int bits : {2, 3}) EXPECT_EQ(k::GemvKernel(0, bits, false, 0, 0), nullptr);
+  for (const int cb : {-1, 2, 3, 99}) {
+    EXPECT_EQ(k::GemmKernel(cb, 4, 2, false), nullptr);
+    EXPECT_EQ(k::GemvKernel(cb, 4, false, 0, 0), nullptr);
+    EXPECT_EQ(k::ReconstructKernel(cb, 4), nullptr);
+  }
+  EXPECT_EQ(k::GemvKernel(1, 4, false, 2, 0), nullptr);
   // The three Hadamard variants the linear launches, and no other.
   EXPECT_NE(k::HadamardKernel(false, true, false), nullptr);
   EXPECT_NE(k::HadamardKernel(false, false, true), nullptr);

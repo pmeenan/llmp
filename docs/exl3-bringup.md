@@ -124,8 +124,10 @@ U7d additionally implements integer MCG K2/K3 through the shared packed
 GEMM, multi-GEMM, GEMV and reconstruction launchers. Synthetic operator
 coverage and its bounds are recorded in the
 [low-bit report](experiments/m35-exl3-lowbits/README.md); this is not new
-checkpoint qualification. 3inst codebook-aware GPU dispatch, mul1 and
-remaining rate coverage are still separate follow-up work.
+checkpoint qualification. The next [3inst slice](experiments/m35-exl3-3inst/README.md)
+adds K2/K3/K4 GEMM, multi-GEMM and reconstruction, with GEMV only at K4
+and real GEMM fallback for K2/K3. Mul1, remaining rates and broader
+checkpoint qualification remain follow-up work.
 
 ## Correctness and paging gates
 

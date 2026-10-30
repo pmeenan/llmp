@@ -1329,7 +1329,7 @@ TEST(DecodeSelectedRowsGpu, IncompleteOrInconsistentTablePartsRefuseBeforePlanni
 constexpr std::uint32_t kExlWidth = 128;
 fmt::TensorFormat ExlFormat() {
   return {.encoding = fmt::Encoding::kExl3Trellis,
-          .params = {.k_bits = 4, .codebook = fmt::Exl3Codebook::kMcg},
+          .params = {.k_bits = 4, .codebook = fmt::Codebook::kMcg},
           .layout = fmt::Layout::kExl3Tiles,
           .shape = ir::ShapeOf({kExlWidth, kExlWidth})};
 }

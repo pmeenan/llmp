@@ -632,7 +632,7 @@ struct Trellis {
   std::vector<ref::PartView> parts() const {
     std::vector<ref::PartView> out = {
         {PartRole::kCodes, codes}, {PartRole::kInputSigns, suh}, {PartRole::kOutputSigns, svh}};
-    if (format.params.codebook != format::Exl3Codebook::k3Inst) {
+    if (format.params.codebook != format::Codebook::k3Inst) {
       out.push_back({PartRole::kCodebookMarker, marker});
     }
     return out;
@@ -652,7 +652,7 @@ std::vector<std::byte> HalfBytes(std::uint64_t seed, std::size_t n) {
 }
 
 Trellis RandomTrellis(std::uint64_t seed, std::uint64_t k, std::uint64_t n, std::uint8_t bits,
-                      format::Exl3Codebook codebook, std::uint64_t matrices = 1) {
+                      format::Codebook codebook, std::uint64_t matrices = 1) {
   Trellis t;
   t.format = Matrix(Encoding::kExl3Trellis, Layout::kExl3Tiles, k, n, matrices);
   t.format.params.k_bits = bits;
@@ -670,7 +670,7 @@ Trellis RandomTrellis(std::uint64_t seed, std::uint64_t k, std::uint64_t n, std:
 // reference: in Python, from each codebook's integer steps, the two F16
 // halves summed exactly (or mul1's h · 0x1EEE + 0xC931 exactly) and
 // rounded once to F16 with Python's half-even packing (struct 'e').
-TEST(ReferenceDecodeTest, Exl3CodebooksAreUpstreams) {
+TEST(ReferenceDecodeTest, CodebooksAreUpstreams) {
   struct Case {
     std::uint16_t state, three_inst, mcg, mul1;
   };
@@ -681,12 +681,11 @@ TEST(ReferenceDecodeTest, Exl3CodebooksAreUpstreams) {
                                            {0xBEEF, 0x424B, 0xC293, 0x3124},
                                            {0xFFFF, 0xB110, 0x3ACD, 0xB936}}};
   for (const Case& c : kCases) {
-    EXPECT_EQ(ref::Exl3CodebookValue(format::Exl3Codebook::k3Inst, c.state), c.three_inst)
-        << c.state;
-    EXPECT_EQ(ref::Exl3CodebookValue(format::Exl3Codebook::kMcg, c.state), c.mcg) << c.state;
-    EXPECT_EQ(ref::Exl3CodebookValue(format::Exl3Codebook::kMul1, c.state), c.mul1) << c.state;
+    EXPECT_EQ(ref::Exl3CodebookValue(format::Codebook::k3Inst, c.state), c.three_inst) << c.state;
+    EXPECT_EQ(ref::Exl3CodebookValue(format::Codebook::kMcg, c.state), c.mcg) << c.state;
+    EXPECT_EQ(ref::Exl3CodebookValue(format::Codebook::kMul1, c.state), c.mul1) << c.state;
   }
-  EXPECT_EQ(ref::Exl3CodebookValue(format::Exl3Codebook::kNone, 0), 0x7E00);
+  EXPECT_EQ(ref::Exl3CodebookValue(format::Codebook::kNone, 0), 0x7E00);
 }
 
 // A tile's 256 states and where they land, derived apart from the
@@ -701,7 +700,7 @@ TEST(ReferenceDecodeTest, Exl3TilesAreReconstructTilesLayout) {
   constexpr std::uint64_t kN = 48;
   for (std::uint8_t bits = 1; bits <= 8; ++bits) {
     SCOPED_TRACE(static_cast<int>(bits));
-    const Trellis t = RandomTrellis(100 + bits, kK, kN, bits, format::Exl3Codebook::kMcg);
+    const Trellis t = RandomTrellis(100 + bits, kK, kN, bits, format::Codebook::kMcg);
     std::vector<std::uint16_t> want(kK * kN);
     const std::uint64_t tile_bytes = std::uint64_t{32} * bits;
     for (std::uint64_t kt = 0; kt < kK / 16; ++kt) {
@@ -728,7 +727,7 @@ TEST(ReferenceDecodeTest, Exl3TilesAreReconstructTilesLayout) {
           const std::uint64_t row = ((lane % 4) * 2) + kRow.at(i % 4);
           const std::uint64_t column = (2 * ((lane / 8) + (4 * (i / 4)))) + (partner ? 1 : 0);
           want[(((kt * 16) + row) * kN) + (nt * 16) + column] =
-              ref::Exl3CodebookValue(format::Exl3Codebook::kMcg, static_cast<std::uint16_t>(state));
+              ref::Exl3CodebookValue(format::Codebook::kMcg, static_cast<std::uint16_t>(state));
         }
       }
     }
@@ -759,14 +758,14 @@ TEST(ReferenceDecodeTest, Exl3RowsAreTheTransformedRotatedWeights) {
   };
   struct Case {
     std::uint8_t bits;
-    format::Exl3Codebook codebook;
+    format::Codebook codebook;
   };
   std::vector<Case> cases;
   for (std::uint8_t bits = 1; bits <= 8; ++bits) {
-    cases.push_back({bits, format::Exl3Codebook::kMcg});
+    cases.push_back({bits, format::Codebook::kMcg});
   }
-  cases.push_back({3, format::Exl3Codebook::k3Inst});
-  cases.push_back({4, format::Exl3Codebook::kMul1});
+  cases.push_back({3, format::Codebook::k3Inst});
+  cases.push_back({4, format::Codebook::kMul1});
   for (const Case& c : cases) {
     SCOPED_TRACE(std::format("K {} codebook {}", c.bits, static_cast<int>(c.codebook)));
     const Trellis t = RandomTrellis(200 + c.bits, kK, kN, c.bits, c.codebook, 2);
@@ -801,7 +800,7 @@ TEST(ReferenceDecodeTest, Exl3RowsAreTheTransformedRotatedWeights) {
     const std::vector<float> got = Decode(t.format, t.parts(), 1, 0, kN);
     const std::vector<float> some = Decode(t.format, t.parts(), 1, 100, 200);
     for (std::size_t i = 0; i < got.size(); ++i) {
-      if (c.codebook == format::Exl3Codebook::kMul1) {
+      if (c.codebook == format::Codebook::kMul1) {
         ASSERT_NEAR(got[i], want[i], 1e-6 * std::max(1.0f, std::abs(want[i]))) << i;
       } else {
         ASSERT_TRUE(SameBits(got[i], want[i])) << i << ": " << got[i] << " " << want[i];
@@ -814,7 +813,7 @@ TEST(ReferenceDecodeTest, Exl3RowsAreTheTransformedRotatedWeights) {
 }
 
 TEST(ReferenceDecodeTest, Exl3RefusesWhatUpstreamDoesNotTake) {
-  const Trellis t = RandomTrellis(7, 128, 256, 4, format::Exl3Codebook::kMcg);
+  const Trellis t = RandomTrellis(7, 128, 256, 4, format::Codebook::kMcg);
   std::vector<float> row(128);
   // Missing or short side vectors.
   std::vector<ref::PartView> parts = t.parts();
@@ -824,7 +823,7 @@ TEST(ReferenceDecodeTest, Exl3RefusesWhatUpstreamDoesNotTake) {
   parts[2].bytes = parts[2].bytes.first(10);
   EXPECT_EQ(ref::DecodeRows(t.format, parts, 0, 0, 1, row).error(), ref::DecodeError::kParts);
   // K or N off the Hadamard's 128 (whole tiles, so a valid format).
-  const Trellis narrow = RandomTrellis(8, 128, 144, 4, format::Exl3Codebook::kMcg);
+  const Trellis narrow = RandomTrellis(8, 128, 144, 4, format::Codebook::kMcg);
   ASSERT_TRUE(format::Validate(narrow.format).has_value());
   EXPECT_EQ(ref::DecodeRows(narrow.format, narrow.parts(), 0, 0, 1, row).error(),
             ref::DecodeError::kUnsupported);
@@ -847,7 +846,7 @@ TEST(ReferenceDecodeTest, Exl3RefusesWhatUpstreamDoesNotTake) {
             ref::DecodeError::kUnsupported);
   // No codebook, or a rate past 8: not a format.
   TensorFormat none = t.format;
-  none.params.codebook = format::Exl3Codebook::kNone;
+  none.params.codebook = format::Codebook::kNone;
   EXPECT_EQ(ref::DecodeRows(none, t.parts(), 0, 0, 1, row).error(), ref::DecodeError::kFormat);
   TensorFormat nine = t.format;
   nine.params.k_bits = 9;
@@ -1122,7 +1121,7 @@ TEST(ReferenceDecodeTest, RefusesPartsAndRangesThatDoNotFit) {
             ref::DecodeError::kFormat);
   TensorFormat trellis = Matrix(Encoding::kExl3Trellis, Layout::kExl3Tiles, 64, 16);
   trellis.params.k_bits = 4;
-  trellis.params.codebook = format::Exl3Codebook::kMcg;
+  trellis.params.codebook = format::Codebook::kMcg;
   EXPECT_EQ(ref::DecodeRows(trellis, std::vector{c, s}, 0, 0, 1, out).error(),
             ref::DecodeError::kUnsupported);
 }

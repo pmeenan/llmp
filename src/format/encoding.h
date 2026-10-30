@@ -118,7 +118,11 @@ struct PartSpec {
   bool required = true;
 };
 
-enum class Exl3Codebook : std::uint8_t { kNone, kMcg, kMul1, k3Inst };
+// Numerical codebook identity, owned by the format rather than a kernel library.
+// Values are serialized in prepared artifacts and must keep their meanings.
+enum class Codebook : std::uint8_t { kNone = 0, kMcg = 1, kMul1 = 2, k3Inst = 3 };
+// A concrete codebook qualification: kNone and unknown values are not valid.
+bool IsValidCodebook(Codebook codebook);
 
 // The element type of the affine encoding's scales and biases.
 enum class AffineScale : std::uint8_t { kNone, kF16, kBF16, kF32 };
@@ -129,9 +133,9 @@ Encoding AffineScaleEncoding(AffineScale scale);
 // What an encoding leaves to the tensor. Zero (none) wherever the encoding
 // does not use a field.
 struct EncodingParams {
-  std::uint8_t k_bits = 0;                      // EXL3: bits per weight, 1 to 8
-  Exl3Codebook codebook = Exl3Codebook::kNone;  // EXL3
-  bool tensor_scale = false;                    // NVFP4: an F32 scale per matrix
+  std::uint8_t k_bits = 0;              // EXL3: bits per weight, 1 to 8
+  Codebook codebook = Codebook::kNone;  // EXL3
+  bool tensor_scale = false;            // NVFP4: an F32 scale per matrix
   // Affine: bits a code (1 to 8), values a group (a multiple of 8, which
   // ne[0] is a multiple of), the scales' (and biases') element type, and
   // zero points (kZeros) rather than biases (kBiases).
@@ -144,6 +148,11 @@ struct EncodingParams {
   std::uint32_t block_cols = 0;
   bool operator==(const EncodingParams&) const = default;
 };
+
+// The encoding's codebook identity: kNone for an encoding without a codebook;
+// nullopt for an unknown encoding or malformed codebook/rate parameters. This
+// validates identity metadata only; PartsOf validates the whole tensor format.
+std::optional<Codebook> CodebookOf(Encoding encoding, const EncodingParams& params);
 
 // GGML's type for an encoding and its block struct at the locked pin.
 struct GgmlBlock {

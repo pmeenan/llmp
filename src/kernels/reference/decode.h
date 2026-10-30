@@ -114,7 +114,7 @@ std::expected<void, DecodeError> DecodeExl3Rotated(const format::TensorFormat& f
 
 // A 16-bit trellis state's value in a codebook, as F16 bits (NaN for
 // kNone).
-std::uint16_t Exl3CodebookValue(format::Exl3Codebook codebook, std::uint16_t state);
+std::uint16_t Exl3CodebookValue(format::Codebook codebook, std::uint16_t state);
 
 // Element conversions, as DecodeRows makes them.
 float F16ToF32(std::uint16_t bits);

@@ -57,7 +57,7 @@ sp::Source Source(bool exl3) {
     }
     fmt::TensorFormat format{.encoding = Encoding::kExl3Trellis,
                              .params = {.k_bits = static_cast<std::uint8_t>(head ? 8 : 4),
-                                        .codebook = fmt::Exl3Codebook::kMcg},
+                                        .codebook = fmt::Codebook::kMcg},
                              .layout = fmt::Layout::kExl3Tiles,
                              .shape = ir::ShapeOf({k, n})};
     for (const auto& [suffix, role] :
@@ -98,14 +98,14 @@ struct Product {
   kg::SelectedOperand output;
   ir::Node node;
 };
-Product Make(ggml_context* context, int rows, int k, int n, Encoding output, int bits = 4) {
+Product Make(ggml_context* context, int rows, int k, int n, Encoding output, int bits = 4,
+             fmt::Codebook codebook = fmt::Codebook::kMcg) {
   Product result;
   auto& weight = result.inputs[0];
-  weight.desc.format = {
-      .encoding = Encoding::kExl3Trellis,
-      .params = {.k_bits = static_cast<std::uint8_t>(bits), .codebook = fmt::Exl3Codebook::kMcg},
-      .layout = fmt::Layout::kExl3Tiles,
-      .shape = ir::ShapeOf({static_cast<unsigned>(k), static_cast<unsigned>(n)})};
+  weight.desc.format = {.encoding = Encoding::kExl3Trellis,
+                        .params = {.k_bits = static_cast<std::uint8_t>(bits), .codebook = codebook},
+                        .layout = fmt::Layout::kExl3Tiles,
+                        .shape = ir::ShapeOf({static_cast<unsigned>(k), static_cast<unsigned>(n)})};
   const auto extents = fmt::PartsOf(weight.desc.format);
   for (const auto& extent : extents->parts()) {
     auto* tensor =
@@ -137,7 +137,7 @@ TEST(Exl3SelectedTest, LowBitsUseTheirOwnCapacityAndExactPhysicalParts) {
     for (auto& output : *table)
       for (auto& rate : output) rate.fill(48);
   ex::GemvCapacity gemv{.arch = 121, .sms = 48};
-  for (std::size_t rate = 0; rate < ex::kGemvRates.size(); ++rate)
+  for (std::size_t rate = 0; rate < ex::kGemvVariants.size(); ++rate)
     for (auto& output : gemv.blocks[rate])
       for (auto& rows : output) rows.fill(static_cast<int>(rate + 1) * 48);
   const auto source = ex::SelectedSource(ex::FrozenCache::k40G, gemv, packed, true);
@@ -156,8 +156,8 @@ TEST(Exl3SelectedTest, LowBitsUseTheirOwnCapacityAndExactPhysicalParts) {
         short_parts[0].parts.pop_back();
         EXPECT_FALSE((*source)->Lower(*impl, product.node, short_parts, product.output));
       }
-      EXPECT_FALSE(
-          ex::FrozenGemmPlan(ex::FrozenCache::k40G, 121, 48, 2, 896, 896, bits, ex::Output::kF32));
+      EXPECT_FALSE(ex::FrozenGemmPlan(llmp::format::Codebook::kMcg, ex::FrozenCache::k40G, 121, 48,
+                                      2, 896, 896, bits, ex::Output::kF32));
     }
   }
   // K3's upstream shape policy declines a large input and wide output;
@@ -171,9 +171,63 @@ TEST(Exl3SelectedTest, LowBitsUseTheirOwnCapacityAndExactPhysicalParts) {
   }
   auto missing = packed;
   missing.gemm[0][0].fill(0);  // K2 alone.
-  EXPECT_FALSE(ex::DefaultGemmPlan(missing, 1, 384, 640, 2, ex::Output::kF16));
-  EXPECT_TRUE(ex::DefaultGemmPlan(missing, 1, 384, 640, 3, ex::Output::kF16));
-  EXPECT_TRUE(ex::DefaultGemmPlan(missing, 1, 384, 640, 4, ex::Output::kF16));
+  EXPECT_FALSE(
+      ex::DefaultGemmPlan(llmp::format::Codebook::kMcg, missing, 1, 384, 640, 2, ex::Output::kF16));
+  EXPECT_TRUE(
+      ex::DefaultGemmPlan(llmp::format::Codebook::kMcg, missing, 1, 384, 640, 3, ex::Output::kF16));
+  EXPECT_TRUE(
+      ex::DefaultGemmPlan(llmp::format::Codebook::kMcg, missing, 1, 384, 640, 4, ex::Output::kF16));
+}
+
+TEST(Exl3SelectedTest, ThreeInstHasThreePartsExactCapacityAndRealGemmFallback) {
+  ex::PackedCapacity packed{.arch = 121, .sms = 48};
+  for (auto* table : {&packed.gemm, &packed.multi})
+    for (auto& output : *table)
+      for (auto& variant : output) variant.fill(48);
+  ex::GemvCapacity gemv{.arch = 121, .sms = 48};
+  for (auto& variant : gemv.blocks)
+    for (auto& output : variant)
+      for (auto& rows : output) rows.fill(48);
+  auto source = ex::SelectedSource(ex::FrozenCache::k40G, gemv, packed, true).value();
+  const auto declarations = source->Implementations();
+  const auto impl = [&](std::string_view name) -> const llmp::execution::Implementation& {
+    return *std::ranges::find(declarations, name, &llmp::execution::Implementation::name);
+  };
+  auto arena = kg::TensorArena::Create(128).value();
+  for (const int bits : {2, 3, 4}) {
+    auto product = Make(arena.context(), 2, 384, 512, Encoding::kF32, bits, fmt::Codebook::k3Inst);
+    ASSERT_EQ(product.inputs[0].parts.size(), 3U);
+    EXPECT_TRUE(source->Lower(impl("exl3.device.linear.gemm"), product.node, product.inputs,
+                              product.output));
+    EXPECT_EQ(
+        source->Lower(impl("exl3.device.linear.gemv"), product.node, product.inputs, product.output)
+            .has_value(),
+        bits == 4);
+    auto broken = product.inputs;
+    broken[0].parts.push_back({fmt::PartRole::kCodebookMarker, broken[0].parts[0].tensor});
+    EXPECT_FALSE(
+        source->Lower(impl("exl3.device.linear.gemm"), product.node, broken, product.output));
+    broken = product.inputs;
+    broken[0].parts.pop_back();
+    EXPECT_FALSE(
+        source->Lower(impl("exl3.device.linear.gemm"), product.node, broken, product.output));
+    broken = product.inputs;
+    broken[0].parts[1] = broken[0].parts[0];
+    EXPECT_FALSE(
+        source->Lower(impl("exl3.device.linear.gemm"), product.node, broken, product.output));
+    EXPECT_FALSE(ex::FrozenGemmPlan(fmt::Codebook::k3Inst, ex::FrozenCache::k40G, 121, 48, 1, 896,
+                                    896, bits, ex::Output::kF16));
+  }
+  EXPECT_FALSE(
+      ex::ReconstructionAlgorithms(fmt::Codebook::k3Inst, 121, 145, 896, 896, ex::Output::kF32));
+  auto missing = packed;
+  for (std::size_t i = 0; i < ex::kCompiledVariants.size(); ++i)
+    if (ex::kCompiledVariants[i].codebook == fmt::Codebook::k3Inst) missing.gemm[0][i].fill(0);
+  EXPECT_FALSE(
+      ex::DefaultGemmPlan(fmt::Codebook::k3Inst, missing, 1, 384, 512, 4, ex::Output::kF16));
+  EXPECT_TRUE(ex::DefaultGemmPlan(fmt::Codebook::kMcg, missing, 1, 384, 512, 4, ex::Output::kF16));
+  for (const auto& fact : ex::SelectedSource(ex::FrozenCache::k40G).value()->Tuning(121))
+    EXPECT_EQ(fact.weight_codebook, fmt::Codebook::kMcg);
 }
 
 TEST(Exl3SelectedTest, DefaultsCoverNonfixtureWidthsAndDropMissingCapacityOrPins) {
@@ -194,7 +248,8 @@ TEST(Exl3SelectedTest, DefaultsCoverNonfixtureWidthsAndDropMissingCapacityOrPins
     EXPECT_EQ(gemm->capability->device.min_arch, arch);
     const auto call = (*source)->Lower(*gemm, product.node, product.inputs, product.output);
     ASSERT_TRUE(call) << (call ? "" : call.error().detail);
-    const auto fallback = ex::DefaultGemmPlan(capacity, 257, 2048, 6144, 6, ex::Output::kF32);
+    const auto fallback = ex::DefaultGemmPlan(llmp::format::Codebook::kMcg, capacity, 257, 2048,
+                                              6144, 6, ex::Output::kF32);
     ASSERT_TRUE(fallback);
     EXPECT_GE(fallback->shape, 1);
     EXPECT_LE(fallback->shape, ex::kShapes);
@@ -203,10 +258,13 @@ TEST(Exl3SelectedTest, DefaultsCoverNonfixtureWidthsAndDropMissingCapacityOrPins
     for (auto* table : {&missing.gemm, &missing.multi})
       for (auto& output : *table)
         for (auto& rate : output) rate.fill(0);
-    EXPECT_FALSE(ex::DefaultGemmPlan(missing, 257, 2048, 6144, 6, ex::Output::kF32));
+    EXPECT_FALSE(ex::DefaultGemmPlan(llmp::format::Codebook::kMcg, missing, 257, 2048, 6144, 6,
+                                     ex::Output::kF32));
     EXPECT_FALSE(ex::SelectedSource(ex::FrozenCache::k40G, {}, missing));
-    EXPECT_FALSE(ex::ReconstructionAlgorithms(arch, 257, 2048, 6144, ex::Output::kF32));
-    EXPECT_FALSE(ex::DefaultGemmPlan(capacity, 257, 2049, 6144, 6, ex::Output::kF32));
+    EXPECT_FALSE(ex::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, arch, 257, 2048, 6144,
+                                              ex::Output::kF32));
+    EXPECT_FALSE(ex::DefaultGemmPlan(llmp::format::Codebook::kMcg, capacity, 257, 2049, 6144, 6,
+                                     ex::Output::kF32));
     if (arch == 121) {
       namespace execution = llmp::execution;
       const auto operand = [](std::uint8_t index, const kg::SelectedOperand& value) {
@@ -425,9 +483,8 @@ TEST(Exl3SelectedTest, AutomaticPairedProductsNeedQualificationAcrossTheComplete
     ir::Builder b;
     const fmt::TensorFormat weight{
         .encoding = decode_glu ? Encoding::kMxfp8 : Encoding::kExl3Trellis,
-        .params = decode_glu
-                      ? fmt::EncodingParams{}
-                      : fmt::EncodingParams{.k_bits = 4, .codebook = fmt::Exl3Codebook::kMcg},
+        .params = decode_glu ? fmt::EncodingParams{}
+                             : fmt::EncodingParams{.k_bits = 4, .codebook = fmt::Codebook::kMcg},
         .layout = decode_glu ? fmt::Layout::kSplit : fmt::Layout::kExl3Tiles,
         .shape = ir::ShapeOf({width, 4864})};
     const auto wg = b.Weight(weight, {.stage = 0, .component = 1, .role = 0});
@@ -768,60 +825,69 @@ TEST(Exl3SelectedTest, F32InputCompanionsRetainNativePartsAndAccountForConversio
 }
 
 TEST(Exl3SelectedTest, F32InputBindRejectsInsufficientAndAliasedActualScratch) {
-  auto source = ex::SelectedSource(ex::FrozenCache::k40G);
-  ASSERT_TRUE(source);
-  const auto declarations = (*source)->Implementations();
-  const auto implementation =
-      std::ranges::find(declarations, "exl3.pinned.40g.linear.gemm.f32_input",
-                        &llmp::execution::Implementation::name);
-  ASSERT_NE(implementation, declarations.end());
-  auto arena = kg::TensorArena::Create(16).value();
-  auto product = Make(arena.context(), 1, 896, 896, Encoding::kF32);
-  product.inputs[1].desc.format.encoding = Encoding::kF32;
-  product.inputs[1].desc.nb = ir::NaturalStrides(product.inputs[1].desc.format);
-  product.inputs[1].tensor = kg::Ref(ggml_new_tensor_2d(arena.context(), GGML_TYPE_F32, 896, 1));
-  auto call = (*source)->Lower(*implementation, product.node, product.inputs, product.output);
-  ASSERT_TRUE(call) << llmp::test_support::Failed(call)->detail;
-  auto free = [](void* pointer) { EXPECT_EQ(cudaFree(pointer), cudaSuccess); };
-  std::vector<std::unique_ptr<void, decltype(free)>> allocations;
-  const auto allocate = [&](std::uint64_t bytes) {
-    void* pointer = nullptr;
-    EXPECT_EQ(cudaMalloc(&pointer, bytes), cudaSuccess);
-    allocations.emplace_back(pointer, free);
-    return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer));
-  };
-  const auto needed = (*call)->scratch_bytes();
-  const auto input = allocate(std::max<std::uint64_t>(needed, 896 * sizeof(float)));
-  kg::TensorOf(product.inputs[1].tensor)->data = reinterpret_cast<void*>(input);
-  kg::TensorOf(product.output.tensor)->data =
-      reinterpret_cast<void*>(allocate(896 * sizeof(float)));
-  for (auto& part : product.inputs[0].parts)
-    kg::TensorOf(part.tensor)->data =
-        reinterpret_cast<void*>(allocate(ggml_nbytes(kg::TensorOf(part.tensor))));
-  const auto scratch = allocate(needed);
-  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
-  const auto stream = execution->CreateStream().value();
-  auto launch = (*source)->Launch(
-      0, *execution, stream,
-      {.base = allocate((*source)->persistent_bytes()), .bytes = (*source)->persistent_bytes()});
-  ASSERT_TRUE(launch);
-  auto bound = (*call)->Bind(*implementation, **launch, {.base = scratch, .bytes = needed});
-  ASSERT_TRUE(bound) << llmp::test_support::Failed(bound)->detail;
-  EXPECT_FALSE((*call)->Bind(*implementation, **launch, {.base = scratch, .bytes = needed - 1}));
-  EXPECT_FALSE((*call)->Bind(*implementation, **launch, {.base = input, .bytes = needed}));
-  kg::TensorOf(product.inputs[1].tensor)->nb[0] += 4;
-  EXPECT_FALSE((*call)->Bind(*implementation, **launch, {.base = scratch, .bytes = needed}));
-  kg::TensorOf(product.inputs[1].tensor)->nb[0] -= 4;
-  // Bind performs no operand work; retire the source's borrowed submission
-  // and live context before releasing its actual buffers and provider stream.
-  const auto native = execution->Submission(stream).value();
-  const auto fence = execution->Record(stream).value();
-  ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
-  EXPECT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
-  EXPECT_TRUE(execution->Release(fence));
-  bound->reset();
-  launch->reset();
-  EXPECT_TRUE(execution->DestroyStream(stream));
+  for (const auto codebook : {fmt::Codebook::kMcg, fmt::Codebook::k3Inst}) {
+    auto capacity = ex::QueryPackedCapacity(0).value();
+    auto source = ex::SelectedSource(ex::FrozenCache::k40G, {}, capacity, true);
+    ASSERT_TRUE(source);
+    const auto declarations = (*source)->Implementations();
+    const auto implementation = std::ranges::find(declarations, "exl3.device.linear.gemm.f32_input",
+                                                  &llmp::execution::Implementation::name);
+    ASSERT_NE(implementation, declarations.end());
+    auto arena = kg::TensorArena::Create(16).value();
+    auto product = Make(arena.context(), 1, 896, 896, Encoding::kF32, 4, codebook);
+    product.inputs[1].desc.format.encoding = Encoding::kF32;
+    product.inputs[1].desc.nb = ir::NaturalStrides(product.inputs[1].desc.format);
+    product.inputs[1].tensor = kg::Ref(ggml_new_tensor_2d(arena.context(), GGML_TYPE_F32, 896, 1));
+    auto call = (*source)->Lower(*implementation, product.node, product.inputs, product.output);
+    ASSERT_TRUE(call) << llmp::test_support::Failed(call)->detail;
+    auto free = [](void* pointer) { EXPECT_EQ(cudaFree(pointer), cudaSuccess); };
+    std::vector<std::unique_ptr<void, decltype(free)>> allocations;
+    const auto allocate = [&](std::uint64_t bytes) {
+      void* pointer = nullptr;
+      EXPECT_EQ(cudaMalloc(&pointer, bytes), cudaSuccess);
+      allocations.emplace_back(pointer, free);
+      return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer));
+    };
+    const auto needed = (*call)->scratch_bytes();
+    const auto input = allocate(std::max<std::uint64_t>(needed, 896 * sizeof(float)));
+    kg::TensorOf(product.inputs[1].tensor)->data = reinterpret_cast<void*>(input);
+    kg::TensorOf(product.output.tensor)->data =
+        reinterpret_cast<void*>(allocate(896 * sizeof(float)));
+    for (auto& part : product.inputs[0].parts)
+      kg::TensorOf(part.tensor)->data =
+          reinterpret_cast<void*>(allocate(ggml_nbytes(kg::TensorOf(part.tensor))));
+    const auto scratch = allocate(needed);
+    auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
+    const auto stream = execution->CreateStream().value();
+    auto launch = (*source)->Launch(
+        0, *execution, stream,
+        {.base = allocate((*source)->persistent_bytes()), .bytes = (*source)->persistent_bytes()});
+    ASSERT_TRUE(launch);
+    auto bound = (*call)->Bind(*implementation, **launch, {.base = scratch, .bytes = needed});
+    ASSERT_TRUE(bound) << llmp::test_support::Failed(bound)->detail;
+    EXPECT_FALSE((*call)->Bind(*implementation, **launch, {.base = scratch, .bytes = needed - 1}));
+    EXPECT_FALSE((*call)->Bind(*implementation, **launch, {.base = input, .bytes = needed}));
+    for (const auto& part : product.inputs[0].parts) {
+      auto* tensor = kg::TensorOf(part.tensor);
+      void* saved = tensor->data;
+      tensor->data = reinterpret_cast<void*>(scratch);
+      EXPECT_FALSE((*call)->Bind(*implementation, **launch, {.base = scratch, .bytes = needed}));
+      tensor->data = saved;
+    }
+    kg::TensorOf(product.inputs[1].tensor)->nb[0] += 4;
+    EXPECT_FALSE((*call)->Bind(*implementation, **launch, {.base = scratch, .bytes = needed}));
+    kg::TensorOf(product.inputs[1].tensor)->nb[0] -= 4;
+    // Bind performs no operand work; retire the source's borrowed submission
+    // and live context before releasing its actual buffers and provider stream.
+    const auto native = execution->Submission(stream).value();
+    const auto fence = execution->Record(stream).value();
+    ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
+    EXPECT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
+    EXPECT_TRUE(execution->Release(fence));
+    bound->reset();
+    launch->reset();
+    EXPECT_TRUE(execution->DestroyStream(stream));
+  }
 }
 
 TEST(Exl3SelectedTest, BiasCandidatesRequireTheSamePackedGeometryAsLowering) {
@@ -1083,7 +1149,8 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
   EXPECT_EQ(registry->at(candidates[0]).name, "exl3.device.linear.gemv");
   EXPECT_EQ(registry->at(candidates[1]).name, "exl3.device.linear.gemm");
 
-  const auto plan = ex::DefaultMultiGemmPlan(capacity, 1, 2048, 6144, 4, ex::Output::kF32);
+  const auto plan = ex::DefaultMultiGemmPlan(llmp::format::Codebook::kMcg, capacity, 1, 2048, 6144,
+                                             4, ex::Output::kF32);
   ASSERT_TRUE(plan);
   EXPECT_GE(plan->concurrency, 1);
   EXPECT_LE(plan->concurrency, 2);

@@ -16,6 +16,9 @@
   upstream MCG K2/K3 GEMM, multi-GEMM, GEMV and reconstruction instances;
   it changes no upstream kernel body. The four added rate headers/units
   use the existing audited headers and root MIT license at the same pin.
+  Patch `0005-llmp-3inst-instances.patch` adds explicit codebook lookup and
+  the three unchanged K2/K3/K4 cb0 units, under the same MIT license;
+  3inst GEMV remains K4-only, matching upstream. No kernel body changes.
 - **Last upstream check:** 2026-09-29, master `d3739fd393337b1ff4d6c2a342b12f0c87a9592f`
   ("Bump to v1.5.3", 2026-09-27), by reading the files named below; nothing
   was built.

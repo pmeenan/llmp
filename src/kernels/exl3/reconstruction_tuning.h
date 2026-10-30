@@ -17,9 +17,8 @@ namespace llmp::kernels::exl3 {
 // All slices of exactly this full matrix, including the output type and
 // pitch; refuses an incomplete pin set or another device/shape. The
 // launcher still checks the loaded cuBLAS version and each algorithm.
-std::expected<std::vector<LtAlgorithm>, std::string> ReconstructionAlgorithms(std::uint32_t arch,
-                                                                              int rows, int k,
-                                                                              int n, Output output);
+std::expected<std::vector<LtAlgorithm>, std::string> ReconstructionAlgorithms(
+    format::Codebook codebook, std::uint32_t arch, int rows, int k, int n, Output output);
 // Supplies DeviceFacts.tuned. No fact is published for an unpinned type,
 // partial slice or architecture; strings point to static storage.
 std::vector<execution::TunedShape> ReconstructionTuning(std::uint32_t arch);

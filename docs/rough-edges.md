@@ -28,6 +28,28 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-064: Pageable CUDA uploads can race a nonblocking consumer stream  (2026-10-30, status: worked-around)
+
+On spark-b (GB10, driver 580.178.04, SDK `8486b6bf58a61039`, CUDA
+runtime 13.4), the new EXL3 3inst CPU oracle intermittently reported O(1)
+product errors on the first K2 tile-1/F32 launch after operand allocation.
+Later tile launches passed. Ten ordinary repetitions passed, a longer
+bounded repetition failed at another shape; racecheck found no shared-memory
+hazards and initcheck found no errors. A direct 10,000-launch control using
+unchanged allocations also passed.
+
+The test helper used pageable `cudaMemcpy(..., cudaMemcpyHostToDevice)` on
+the legacy stream, then launched through a provider `CU_STREAM_NON_BLOCKING`
+stream. The pinned SDK's `cuda_runtime_api.h`, “Memcpy / Synchronous”,
+explicitly permits return after host staging, before final device DMA completes.
+Returning from that copy therefore did not establish the producer-to-consumer
+ordering. `cudaStreamSynchronize(nullptr)` after each upload fixes that boundary;
+the corrected full 3inst oracle passed 100 repetitions with unchanged numerical
+bounds and upstream kernel bodies. Apply the same completion before timing;
+`exl3_linear_test` already had this protection. This is a harness ordering
+finding, not evidence of an upstream arithmetic bug. Commands, initial failures
+and corrected checks: [3inst report](experiments/m35-exl3-3inst/README.md).
+
 ## RE-063: Prompt scores depend on the scoring geometry, by up to 13% PPL  (2026-10-29, status: wontfix)
 
 `spark` (GB10, driver 580.178.04), `c36589b2`'s runtime and the gate

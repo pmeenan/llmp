@@ -300,6 +300,29 @@ std::string_view PartRoleName(PartRole role) {
   return "unknown";
 }
 
+bool IsValidCodebook(Codebook codebook) {
+  switch (codebook) {
+    case Codebook::kMcg:
+    case Codebook::kMul1:
+    case Codebook::k3Inst:
+      return true;
+    case Codebook::kNone:
+      return false;
+  }
+  return false;
+}
+
+std::optional<Codebook> CodebookOf(Encoding encoding, const EncodingParams& params) {
+  if (static_cast<std::size_t>(encoding) >= kEncodings.size()) return std::nullopt;
+  if (encoding == Encoding::kExl3Trellis) {
+    if (!IsValidCodebook(params.codebook) || params.k_bits < 1 || params.k_bits > 8)
+      return std::nullopt;
+    return params.codebook;
+  }
+  if (params.codebook != Codebook::kNone || params.k_bits != 0) return std::nullopt;
+  return Codebook::kNone;
+}
+
 Encoding AffineScaleEncoding(AffineScale scale) {
   switch (scale) {
     case AffineScale::kF16:

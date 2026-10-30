@@ -108,10 +108,12 @@ std::span<const Record> Records(FrozenCache cache) {
   return {};
 }
 std::uint64_t Mix(std::uint64_t h, std::uint64_t v) { return (h ^ v) * 1099511628211ULL; }
-std::expected<Record, std::string> Lookup(FrozenCache cache, std::uint32_t arch, int sms, int rows,
-                                          int k, int n, int bits, Output output, bool multi) {
-  if (arch != 121 || sms != 48 || rows < 1 || rows > 144 || k < 128 || n < 128 ||
-      k > kMaxDimension || n > kMaxDimension || k % 128 || n % 128 || !RateCompiled(bits))
+std::expected<Record, std::string> Lookup(format::Codebook codebook, FrozenCache cache,
+                                          std::uint32_t arch, int sms, int rows, int k, int n,
+                                          int bits, Output output, bool multi) {
+  if (codebook != format::Codebook::kMcg || arch != 121 || sms != 48 || rows < 1 || rows > 144 ||
+      k < 128 || n < 128 || k > kMaxDimension || n > kMaxDimension || k % 128 || n % 128 ||
+      !RateCompiled(codebook, bits))
     return std::unexpected("packed tuning does not cover this device or shape");
   const auto bucket =
       std::min(std::bit_ceil(static_cast<unsigned>(std::max(rows, multi ? 1 : 2))), 16U);
@@ -139,11 +141,12 @@ std::expected<Record, std::string> Lookup(FrozenCache cache, std::uint32_t arch,
   return *found;
 }
 }  // namespace
-std::expected<GemmPlan, std::string> DefaultGemmPlan(const PackedCapacity& capacity, int rows,
+std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
+                                                     const PackedCapacity& capacity, int rows,
                                                      int k, int n, int bits, Output output,
                                                      bool multi) {
-  constexpr auto rates = kCompiledRates;
-  const auto rate = std::ranges::find(rates, bits);
+  constexpr auto rates = kCompiledVariants;
+  const auto rate = std::ranges::find(rates, Variant{bits, codebook});
   if (capacity.arch < 80 || capacity.sms < 1 ||
       (output != Output::kF16 && output != Output::kF32) || rate == rates.end() || rows < 1 ||
       rows > kMaxRows || k < 128 || n < 128 || k > kMaxDimension || n > kMaxDimension || k % 128 ||
@@ -177,15 +180,16 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(const PackedCapacity& capac
   return best;
 }
 
-std::expected<MultiGemmPlan, std::string> DefaultMultiGemmPlan(const PackedCapacity& capacity,
+std::expected<MultiGemmPlan, std::string> DefaultMultiGemmPlan(format::Codebook codebook,
+                                                               const PackedCapacity& capacity,
                                                                int rows, int k, int n, int bits,
                                                                Output output) {
-  const auto r = DefaultGemmPlan(capacity, rows, k, n, bits, output, true);
+  const auto r = DefaultGemmPlan(codebook, capacity, rows, k, n, bits, output, true);
   if (!r) return std::unexpected(r.error());
   const auto at = static_cast<std::size_t>(r->shape);
   const int slices = (k / kTileK[at]) * (n / kTileN[at]);
-  constexpr auto rates = kCompiledRates;
-  const auto rate = std::ranges::find(rates, bits);
+  constexpr auto rates = kCompiledVariants;
+  const auto rate = std::ranges::find(rates, Variant{bits, codebook});
   if (rate == rates.end()) return std::unexpected("unsupported rate");
   const auto& counts =
       capacity
@@ -194,17 +198,18 @@ std::expected<MultiGemmPlan, std::string> DefaultMultiGemmPlan(const PackedCapac
   return MultiGemmPlan{r->shape, r->blocks, concurrency};
 }
 
-std::expected<GemmPlan, std::string> FrozenGemmPlan(FrozenCache cache, std::uint32_t arch, int sms,
-                                                    int rows, int k, int n, int bits,
-                                                    Output output) {
-  const auto r = Lookup(cache, arch, sms, rows, k, n, bits, output, false);
+std::expected<GemmPlan, std::string> FrozenGemmPlan(format::Codebook codebook, FrozenCache cache,
+                                                    std::uint32_t arch, int sms, int rows, int k,
+                                                    int n, int bits, Output output) {
+  const auto r = Lookup(codebook, cache, arch, sms, rows, k, n, bits, output, false);
   if (!r) return std::unexpected(r.error());
   return GemmPlan{r->shape, r->blocks};
 }
-std::expected<MultiGemmPlan, std::string> FrozenMultiGemmPlan(FrozenCache cache, std::uint32_t arch,
+std::expected<MultiGemmPlan, std::string> FrozenMultiGemmPlan(format::Codebook codebook,
+                                                              FrozenCache cache, std::uint32_t arch,
                                                               int sms, int rows, int k, int n,
                                                               int bits, Output output) {
-  const auto r = Lookup(cache, arch, sms, rows, k, n, bits, output, true);
+  const auto r = Lookup(codebook, cache, arch, sms, rows, k, n, bits, output, true);
   if (!r) return std::unexpected(r.error());
   return MultiGemmPlan{r->shape, r->blocks, r->concurrency};
 }

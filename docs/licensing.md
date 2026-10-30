@@ -683,17 +683,24 @@ instance macros, no independent licenses or additional dependencies. Their
 kernel bodies are the already audited headers; the root MIT license and
 core tier still apply. This adds no new license permission or upstream pin.
 
+The next U7d slice adds the three unchanged `exl3_comp_unit_2_cb0.cu`,
+`_3_cb0.cu` and `_4_cb0.cu` units with patch 0005's explicit codebook
+lookup. Each contains only includes and the same instantiation macro;
+all included headers were already retained and audited. No per-file
+license overrides the root MIT notice. The codebook-0 GEMV instance is
+K4 only, matching upstream; reconstruction and packed instances are K2/K3/K4.
+
 - **What is compiled.** In CUDA profiles only:
   - upstream's compilation units for the mcg codebook at K = 2, 3, 4, 5, 6 and
-    8, with unchanged upstream kernel bodies. They instantiate
+    8, and 3inst at K2/K3/K4, with unchanged upstream kernel bodies. They instantiate
     `exl3_gemm_kernel` and `exl3_mgemm_kernel` for FP16 and FP32 outputs
     at tile shapes 1 to 4;
-  - Llmpalooza's instance unit (`llmp/llmp_exl3_kernels.cu`, patches 0002/0004,
+  - Llmpalooza's instance unit (`llmp/llmp_exl3_kernels.cu`, patches 0002/0004/0005,
     Apache-2.0), which includes the GEMV kernel's header and the three
     sources patch 0003 reduces to their kernels, and instantiates what the
     native linear launches: the K = 2/3/4 mcg GEMV (as upstream's
     `exl3_gemv_select_kernel` does), both reconstruction kernels at the
-    six rates, three Hadamard variants, and `add.cu`'s kernels as that
+    six MCG rates and three 3inst rates, the 3inst K4 GEMV, three Hadamard variants, and `add.cu`'s kernels as that
     file defines them.
 
   The production runtime, tests and benchmarks link them in CUDA profiles.

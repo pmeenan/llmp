@@ -120,9 +120,12 @@ class LaunchContext {
                                                        std::span<const std::uint64_t> words);
 
   // Blocks of the kernel that fit on the device at once.
-  std::expected<int, KernelFailure> GemmCoresident(int bits, int shape, Output output);
-  std::expected<int, KernelFailure> MultiGemmCoresident(int bits, int shape, Output output);
-  std::expected<int, KernelFailure> GemvCoresident(int bits, Output output, int m, int config);
+  std::expected<int, KernelFailure> GemmCoresident(format::Codebook codebook, int bits, int shape,
+                                                   Output output);
+  std::expected<int, KernelFailure> MultiGemmCoresident(format::Codebook codebook, int bits,
+                                                        int shape, Output output);
+  std::expected<int, KernelFailure> GemvCoresident(format::Codebook codebook, int bits,
+                                                   Output output, int m, int config);
   // Where upstream's EXL3-O profile would launch the GEMV (upstream_gemv.h),
   // with this device's class and co-resident limits.
   std::expected<std::optional<GemvPlan>, KernelFailure> UpstreamGemv(const Weights& weights,

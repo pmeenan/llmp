@@ -1795,7 +1795,7 @@ TEST(ImportNormalizeQwen2Exl3Test, RefusesMalformedPartRolesRatesCodebooksAndMet
     if (mutation == 3) Value(input, "use_sliding_window", true);
     if (mutation == 4) Value(input, "rms_norm_eps", 1e-5);
     if (mutation == 5) input.tensors[2].format.params.k_bits = 7;
-    if (mutation == 6) input.tensors[2].format.params.codebook = format::Exl3Codebook::kMul1;
+    if (mutation == 6) input.tensors[2].format.params.codebook = format::Codebook::kMul1;
     if (mutation == 7) input.tensors[5].dims = {1};
     if (mutation == 8) input.tensors[3].format.params.k_bits = 4;  // suh disagrees with trellis
     if (mutation == 9) input.tensors.pop_back();
@@ -1807,14 +1807,14 @@ TEST(ImportNormalizeQwen2Exl3Test, RefusesMalformedPartRolesRatesCodebooksAndMet
 }
 
 TEST(ImportNormalizeQwen2Exl3Test, ReaderCodebooksAndRatesPreserveFormatsAndRequireExactParts) {
-  using format::Exl3Codebook;
+  using format::Codebook;
   using format::PartRole;
-  for (const auto codebook : {Exl3Codebook::kMcg, Exl3Codebook::kMul1, Exl3Codebook::k3Inst}) {
+  for (const auto codebook : {Codebook::kMcg, Codebook::kMul1, Codebook::k3Inst}) {
     for (const auto bits : {1U, 3U, 7U}) {
       SCOPED_TRACE(static_cast<unsigned>(codebook));
       SCOPED_TRACE(bits);
       auto input = test_support::Qwen2Exl3Checkpoint();
-      if (codebook == Exl3Codebook::k3Inst)
+      if (codebook == Codebook::k3Inst)
         std::erase_if(input.tensors,
                       [](const auto& tensor) { return tensor.part == PartRole::kCodebookMarker; });
       std::uint64_t offset = 0;
@@ -1823,7 +1823,7 @@ TEST(ImportNormalizeQwen2Exl3Test, ReaderCodebooksAndRatesPreserveFormatsAndRequ
           tensor.format.params.codebook = codebook;
           tensor.format.params.k_bits = static_cast<std::uint8_t>(bits);
           if (tensor.part == PartRole::kCodes) tensor.dims[2] = 16ULL * bits;
-          if (tensor.part == PartRole::kCodebookMarker && codebook == Exl3Codebook::kMul1)
+          if (tensor.part == PartRole::kCodebookMarker && codebook == Codebook::kMul1)
             tensor.name.replace(tensor.name.size() - 4, 4, ".mul1");
         }
         tensor.extent.offset = offset;
@@ -1840,7 +1840,7 @@ TEST(ImportNormalizeQwen2Exl3Test, ReaderCodebooksAndRatesPreserveFormatsAndRequ
           // The legacy canonical marker spelling is a binding identity only.
           if (tensor.part == PartRole::kCodebookMarker) EXPECT_TRUE(tensor.name.ends_with(".mcg"));
         }
-      if (codebook == Exl3Codebook::k3Inst) {
+      if (codebook == Codebook::k3Inst) {
         const auto trellis = std::ranges::find(input.tensors, "lm_head.trellis", &Tensor::name);
         ASSERT_NE(trellis, input.tensors.end());
         auto marker = *trellis;

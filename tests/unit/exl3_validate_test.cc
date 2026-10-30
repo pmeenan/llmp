@@ -33,7 +33,13 @@ constexpr std::uint64_t kMiB = 1ULL << 20;
 
 // A q_proj-shaped linear at 4 bits, its tensors 1 MiB apart.
 exl3::Weights Q() {
-  return {.trellis = 1 * kMiB, .suh = 2 * kMiB, .svh = 3 * kMiB, .k = 896, .n = 896, .bits = 4};
+  return {.trellis = 1 * kMiB,
+          .suh = 2 * kMiB,
+          .svh = 3 * kMiB,
+          .k = 896,
+          .n = 896,
+          .bits = 4,
+          .codebook = llmp::format::Codebook::kMcg};
 }
 
 exl3::LinearOperands Packed(int m, Output output = Output::kF16) {
@@ -45,10 +51,10 @@ constexpr std::uint64_t kLocks = 16 * kMiB;
 constexpr int kCoresident = 48;
 
 TEST(Exl3ValidateTest, FrozenPackedTuningPreservesRecordedShapeAndGrid) {
-  const auto decode =
-      exl3::FrozenGemmPlan(exl3::FrozenCache::k40G, 121, 48, 1, 896, 896, 4, Output::kF16);
-  const auto prefill =
-      exl3::FrozenGemmPlan(exl3::FrozenCache::k40G, 121, 48, 144, 896, 896, 4, Output::kF16);
+  const auto decode = exl3::FrozenGemmPlan(llmp::format::Codebook::kMcg, exl3::FrozenCache::k40G,
+                                           121, 48, 1, 896, 896, 4, Output::kF16);
+  const auto prefill = exl3::FrozenGemmPlan(llmp::format::Codebook::kMcg, exl3::FrozenCache::k40G,
+                                            121, 48, 144, 896, 896, 4, Output::kF16);
   ASSERT_TRUE(decode.has_value()) << decode.error();
   ASSERT_TRUE(prefill.has_value()) << prefill.error();
   EXPECT_EQ(decode->shape, 2);
@@ -56,9 +62,11 @@ TEST(Exl3ValidateTest, FrozenPackedTuningPreservesRecordedShapeAndGrid) {
   EXPECT_EQ(prefill->shape, 2);
   EXPECT_EQ(prefill->blocks, 14);
   const auto gate40 =
-      exl3::FrozenMultiGemmPlan(exl3::FrozenCache::k40G, 121, 48, 1, 896, 4864, 4, Output::kF32);
+      exl3::FrozenMultiGemmPlan(llmp::format::Codebook::kMcg, exl3::FrozenCache::k40G, 121, 48, 1,
+                                896, 4864, 4, Output::kF32);
   const auto gate45 =
-      exl3::FrozenMultiGemmPlan(exl3::FrozenCache::k45G, 121, 48, 1, 896, 4864, 4, Output::kF32);
+      exl3::FrozenMultiGemmPlan(llmp::format::Codebook::kMcg, exl3::FrozenCache::k45G, 121, 48, 1,
+                                896, 4864, 4, Output::kF32);
   ASSERT_TRUE(gate40.has_value()) << gate40.error();
   ASSERT_TRUE(gate45.has_value()) << gate45.error();
   EXPECT_EQ(gate40->shape, 3);
@@ -68,10 +76,11 @@ TEST(Exl3ValidateTest, FrozenPackedTuningPreservesRecordedShapeAndGrid) {
   EXPECT_EQ(gate45->blocks, 22);
   EXPECT_EQ(gate45->concurrency, 2);
   // P3's frozen row-eight records extend P0 without changing its keys.
-  const auto eight =
-      exl3::FrozenGemmPlan(exl3::FrozenCache::k40G, 121, 48, 8, 896, 896, 4, Output::kF16);
+  const auto eight = exl3::FrozenGemmPlan(llmp::format::Codebook::kMcg, exl3::FrozenCache::k40G,
+                                          121, 48, 8, 896, 896, 4, Output::kF16);
   const auto paired_eight =
-      exl3::FrozenMultiGemmPlan(exl3::FrozenCache::k40O, 121, 48, 8, 896, 4864, 4, Output::kF32);
+      exl3::FrozenMultiGemmPlan(llmp::format::Codebook::kMcg, exl3::FrozenCache::k40O, 121, 48, 8,
+                                896, 4864, 4, Output::kF32);
   ASSERT_TRUE(eight.has_value()) << eight.error();
   ASSERT_TRUE(paired_eight.has_value()) << paired_eight.error();
   EXPECT_EQ(eight->shape, 2);
@@ -83,22 +92,30 @@ TEST(Exl3ValidateTest, FrozenPackedTuningPreservesRecordedShapeAndGrid) {
 
 TEST(Exl3ValidateTest, FrozenPackedTuningRefusesUnrecordedProblemsAndDevices) {
   using exl3::FrozenCache;
-  EXPECT_FALSE(exl3::FrozenGemmPlan(FrozenCache::k40G, 120, 48, 1, 896, 896, 4, Output::kF16));
-  EXPECT_FALSE(exl3::FrozenGemmPlan(FrozenCache::k40G, 121, 47, 1, 896, 896, 4, Output::kF16));
-  EXPECT_FALSE(exl3::FrozenGemmPlan(FrozenCache::k40G, 121, 48, 145, 896, 896, 4, Output::kF16));
-  EXPECT_FALSE(exl3::FrozenGemmPlan(FrozenCache::k40G, 121, 48, 1, 896, 4864, 4, Output::kF32));
-  EXPECT_FALSE(exl3::FrozenGemmPlan(FrozenCache::k45G, 121, 48, 1, 896, 896, 4, Output::kF16));
-  EXPECT_FALSE(exl3::FrozenGemmPlan(FrozenCache::k40G, 121, 48, 1, 1024, 896, 4, Output::kF16));
+  EXPECT_FALSE(exl3::FrozenGemmPlan(llmp::format::Codebook::kMcg, FrozenCache::k40G, 120, 48, 1,
+                                    896, 896, 4, Output::kF16));
+  EXPECT_FALSE(exl3::FrozenGemmPlan(llmp::format::Codebook::kMcg, FrozenCache::k40G, 121, 47, 1,
+                                    896, 896, 4, Output::kF16));
+  EXPECT_FALSE(exl3::FrozenGemmPlan(llmp::format::Codebook::kMcg, FrozenCache::k40G, 121, 48, 145,
+                                    896, 896, 4, Output::kF16));
+  EXPECT_FALSE(exl3::FrozenGemmPlan(llmp::format::Codebook::kMcg, FrozenCache::k40G, 121, 48, 1,
+                                    896, 4864, 4, Output::kF32));
+  EXPECT_FALSE(exl3::FrozenGemmPlan(llmp::format::Codebook::kMcg, FrozenCache::k45G, 121, 48, 1,
+                                    896, 896, 4, Output::kF16));
+  EXPECT_FALSE(exl3::FrozenGemmPlan(llmp::format::Codebook::kMcg, FrozenCache::k40G, 121, 48, 1,
+                                    1024, 896, 4, Output::kF16));
   // The recorded half head is a different typed problem from F32 output.
-  EXPECT_TRUE(exl3::FrozenGemmPlan(FrozenCache::k40G, 121, 48, 144, 896, 151936, 8, Output::kF16));
-  EXPECT_FALSE(exl3::FrozenGemmPlan(FrozenCache::k40G, 121, 48, 144, 896, 151936, 8, Output::kF32));
+  EXPECT_TRUE(exl3::FrozenGemmPlan(llmp::format::Codebook::kMcg, FrozenCache::k40G, 121, 48, 144,
+                                   896, 151936, 8, Output::kF16));
+  EXPECT_FALSE(exl3::FrozenGemmPlan(llmp::format::Codebook::kMcg, FrozenCache::k40G, 121, 48, 144,
+                                    896, 151936, 8, Output::kF32));
 }
 
 TEST(Exl3ValidateTest, WeightsNeedACompiledRateAndAlignedTensors) {
   EXPECT_TRUE(exl3::CheckWeights(Q()).has_value());
   EXPECT_EQ(exl3::TrellisBytes(Q()), 896ULL / 16 * 896 / 16 * 16 * 4 * 2);
   for (const int bits : exl3::kCompiledRates) {
-    EXPECT_TRUE(exl3::RateCompiled(bits));
+    EXPECT_TRUE(exl3::RateCompiled(llmp::format::Codebook::kMcg, bits));
   }
   for (const int bits : {0, 1, 7, 9}) {
     exl3::Weights w = Q();
@@ -204,8 +221,13 @@ TEST(Exl3ValidateTest, TheGemvTakesCompiledRatesUpToEightRows) {
 }
 
 exl3::MultiLinearOperands GateUp(int m) {
-  exl3::Weights gate{
-      .trellis = 1 * kMiB, .suh = 7 * kMiB, .svh = 8 * kMiB, .k = 896, .n = 4864, .bits = 4};
+  exl3::Weights gate{.trellis = 1 * kMiB,
+                     .suh = 7 * kMiB,
+                     .svh = 8 * kMiB,
+                     .k = 896,
+                     .n = 4864,
+                     .bits = 4,
+                     .codebook = llmp::format::Codebook::kMcg};
   exl3::Weights up = gate;
   up.trellis = 9 * kMiB;
   up.suh = 10 * kMiB;
@@ -494,7 +516,8 @@ namespace {
 TEST(Exl3ReconstructionTuning, CompleteMatricesUseOnlyApprovedSlicesAndOutputTypes) {
   namespace exl3 = llmp::kernels::exl3;
   for (const int rows : {145, 1023, 1024}) {
-    const auto head = exl3::ReconstructionAlgorithms(121, rows, 896, 151936, exl3::Output::kF16);
+    const auto head = exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, rows, 896,
+                                                     151936, exl3::Output::kF16);
     ASSERT_TRUE(head.has_value()) << head.error();
     ASSERT_EQ(head->size(), 5U);
     for (std::size_t i = 0; i < head->size(); ++i) {
@@ -504,21 +527,34 @@ TEST(Exl3ReconstructionTuning, CompleteMatricesUseOnlyApprovedSlicesAndOutputTyp
       EXPECT_EQ((*head)[i].ldc, 151936);
       EXPECT_EQ((*head)[i].output, exl3::Output::kF16);
     }
-    EXPECT_FALSE(exl3::ReconstructionAlgorithms(121, rows, 896, 151936, exl3::Output::kF32));
+    EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, rows, 896,
+                                                151936, exl3::Output::kF32));
     // A pinned slice is not a pinned standalone matrix of that width.
-    EXPECT_FALSE(exl3::ReconstructionAlgorithms(121, rows, 896, 32768, exl3::Output::kF16));
-    EXPECT_FALSE(exl3::ReconstructionAlgorithms(121, rows, 896, 20864, exl3::Output::kF16));
-    EXPECT_TRUE(exl3::ReconstructionAlgorithms(121, rows, 896, 128, exl3::Output::kF16));
-    EXPECT_FALSE(exl3::ReconstructionAlgorithms(121, rows, 896, 128, exl3::Output::kF32));
-    EXPECT_TRUE(exl3::ReconstructionAlgorithms(121, rows, 896, 4864, exl3::Output::kF32));
-    EXPECT_FALSE(exl3::ReconstructionAlgorithms(121, rows, 896, 4864, exl3::Output::kF16));
+    EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, rows, 896, 32768,
+                                                exl3::Output::kF16));
+    EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, rows, 896, 20864,
+                                                exl3::Output::kF16));
+    EXPECT_TRUE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, rows, 896, 128,
+                                               exl3::Output::kF16));
+    EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, rows, 896, 128,
+                                                exl3::Output::kF32));
+    EXPECT_TRUE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, rows, 896, 4864,
+                                               exl3::Output::kF32));
+    EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, rows, 896, 4864,
+                                                exl3::Output::kF16));
   }
-  EXPECT_FALSE(exl3::ReconstructionAlgorithms(86, 145, 896, 896, exl3::Output::kF32));
-  EXPECT_FALSE(exl3::ReconstructionAlgorithms(121, 144, 896, 896, exl3::Output::kF32));
-  EXPECT_FALSE(exl3::ReconstructionAlgorithms(121, 146, 896, 896, exl3::Output::kF32));
-  EXPECT_FALSE(exl3::ReconstructionAlgorithms(121, 1025, 896, 896, exl3::Output::kF32));
-  EXPECT_FALSE(exl3::ReconstructionAlgorithms(121, 145, 0, 896, exl3::Output::kF32));
-  const auto pin = exl3::ReconstructionAlgorithms(121, 145, 896, 896, exl3::Output::kF32);
+  EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 86, 145, 896, 896,
+                                              exl3::Output::kF32));
+  EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 144, 896, 896,
+                                              exl3::Output::kF32));
+  EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 146, 896, 896,
+                                              exl3::Output::kF32));
+  EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 1025, 896, 896,
+                                              exl3::Output::kF32));
+  EXPECT_FALSE(exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 145, 0, 896,
+                                              exl3::Output::kF32));
+  const auto pin = exl3::ReconstructionAlgorithms(llmp::format::Codebook::kMcg, 121, 145, 896, 896,
+                                                  exl3::Output::kF32);
   ASSERT_TRUE(pin.has_value());
   EXPECT_EQ(pin->front().config, (std::array<std::uint64_t, 9>{67, 316, 1, 0, 0, 66, 35, 0, 0}));
 }
@@ -533,7 +569,8 @@ TEST(Exl3ReconstructionTuning, PlannerFactsAreCompleteTypedAndOnTheApprovedPath)
     EXPECT_EQ(fact.implementation,
               fact.rows == 1024 ? "exl3.linear.reconstruct_fused" : "exl3.linear.reconstruct");
     EXPECT_TRUE(exl3::ReconstructionAlgorithms(
-        121, static_cast<int>(fact.rows), static_cast<int>(fact.k), static_cast<int>(fact.n),
+        llmp::format::Codebook::kMcg, 121, static_cast<int>(fact.rows), static_cast<int>(fact.k),
+        static_cast<int>(fact.n),
         *fact.output_encoding == llmp::format::Encoding::kF16 ? exl3::Output::kF16
                                                               : exl3::Output::kF32));
   }

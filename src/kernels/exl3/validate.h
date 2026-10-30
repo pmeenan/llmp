@@ -17,9 +17,9 @@
 // not tolerate. Sizes are in checked arithmetic, and bounded so that the
 // kernels' own int arithmetic cannot overflow.
 //
-// The compiled variants use the mcg codebook, integer
-// rates K = 2, 3, 4, 5, 6 and 8, full-length FP16 side vectors (suh, svh), and
-// GEMV at K = 2, 3 and 4 (docs/exl3-bringup.md). Every dimension of an EXL3
+// Compiled variants: MCG K2/3/4/5/6/8 and 3inst K2/3/4, with full-length
+// FP16 side vectors (suh, svh). GEMV supports MCG K2/3/4 and 3inst K4;
+// 3inst K2/K3 use GEMM (docs/exl3-bringup.md). Every dimension of an EXL3
 // linear is a multiple of 128: both sides carry a 128-point Hadamard.
 
 #ifndef LLMP_KERNELS_EXL3_VALIDATE_H_
@@ -30,6 +30,8 @@
 #include <expected>
 #include <string>
 #include <vector>
+
+#include "format/encoding.h"
 
 namespace llmp::kernels::exl3 {
 
@@ -75,12 +77,28 @@ inline constexpr int kReconstructSliceColumns = 32768;
 inline constexpr int kMaxDimension = 1 << 19;
 inline constexpr int kMaxRows = 1 << 16;
 
-// Named rate domains size the lookup and occupancy tables. Codebooks remain
-// a separate format property; these instances implement MCG only.
+// MCG rates retained for fixture controls. The complete named variant
+// inventories below size every device lookup and occupancy table.
 inline constexpr std::array kCompiledRates{2, 3, 4, 5, 6, 8};
 inline constexpr std::array kGemvRates{2, 3, 4};
-bool RateCompiled(int bits);
-bool GemvRateCompiled(int bits);
+struct Variant {
+  int bits;
+  format::Codebook codebook;
+  bool operator==(const Variant&) const = default;
+};
+inline constexpr std::array kCompiledVariants{
+    Variant{2, format::Codebook::kMcg},   Variant{3, format::Codebook::kMcg},
+    Variant{4, format::Codebook::kMcg},   Variant{5, format::Codebook::kMcg},
+    Variant{6, format::Codebook::kMcg},   Variant{8, format::Codebook::kMcg},
+    Variant{2, format::Codebook::k3Inst}, Variant{3, format::Codebook::k3Inst},
+    Variant{4, format::Codebook::k3Inst}};
+inline constexpr std::array kGemvVariants{
+    Variant{2, format::Codebook::kMcg}, Variant{3, format::Codebook::kMcg},
+    Variant{4, format::Codebook::kMcg}, Variant{4, format::Codebook::k3Inst}};
+bool RateCompiled(format::Codebook codebook, int bits);
+bool GemvRateCompiled(format::Codebook codebook, int bits);
+// The format enum deliberately has no numeric relationship to upstream's cb.
+int UpstreamCodebook(format::Codebook codebook);
 
 enum class Output : std::uint8_t { kF16, kF32 };
 int OutputBytes(Output output);
@@ -94,6 +112,7 @@ struct Weights {
   int k = 0;
   int n = 0;
   int bits = 0;
+  format::Codebook codebook = format::Codebook::kNone;
 };
 std::uint64_t TrellisBytes(const Weights& weights);
 // The shape, rate and alignment of the tensors (trellis 16 bytes, side

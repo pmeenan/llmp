@@ -581,7 +581,8 @@ primitive ids). It is deterministic. The steps:
   two-dimensional physical operands; batched forms select the generic decoder.
   GGML NVFP4 expert products consume only their native Data part; optional
   separate tensor scales select the generic grouped decoder.
-  EXL3 execution requires MCG and complete four-part operands; batched EXL3
+  EXL3 execution supports MCG K2/3/4/5/6/8 with four physical parts and
+  3inst K2/3/4 with three; batched EXL3
   products and multipart weight alias views remain unsupported.
   Selected sources receive separate per-backend memory from the runner's
   cataloged Runtime/Pinned kernel allocations, retained across model switches
@@ -2260,7 +2261,7 @@ the rotated weights exactly as `reconstruct_kernel` writes them, and the
 original-basis weights computed in F64 and rounded once to F32 (exact for
 3inst and mcg); upstream's own transforms round to F16 along the way, so
 those agree within that arithmetic. The EXL3 module declares its paths'
-capabilities from their host checks: the GEMV (MCG K = 2/3/4, up to 8 rows), the
+capabilities from their host checks: the GEMV (MCG K2/3/4 and 3inst K4, up to 8 rows), the
 packed GEMM and the multi-GEMM at rung 1, and the two reconstruction paths
 as transient expansions, selectable only on the GB10 (where their cuBLASLt
 algorithms were pinned) and never for a decode-shaped product. Those two
@@ -2270,8 +2271,11 @@ shapes at 145, 1,023 and 1,024 rows, so `Candidates()` offers a
 reconstruction only for a shape the query's tuning data
 (`TunedShape`, the device's, which the planner passes) lists for it. A
 capability query's operand formats now carry the encoding's parameters,
-which the EXL3 predicates read (MCG K = 2, 3, 4, 5, 6 or 8 is compiled;
-[U7d low-bit coverage](experiments/m35-exl3-lowbits/README.md)). The original
+which the EXL3 predicates read (MCG K2/3/4/5/6/8 and 3inst K2/3/4 are compiled;
+[U7d low-bit coverage](experiments/m35-exl3-lowbits/README.md),
+[3inst coverage](experiments/m35-exl3-3inst/README.md)). Tuning qualifications
+name an exact codebook: the existing packed and reconstruction pins remain
+MCG-only. 3inst K2/K3 select real packed GEMM fallback. The original
 2026-10-09 controls on spark-b (`exl3_trellis_test`), `reconstruct_kernel` equals
 the reference bit for bit on every linear of both Qwen2.5 EXL3 fixtures
 (169 each, the head's first and last 1,024 columns) and on random

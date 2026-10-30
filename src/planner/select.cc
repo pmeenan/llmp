@@ -53,6 +53,7 @@ std::expected<std::uint64_t, std::string> OwnedDeviceFacts::Bound(const DeviceFa
     const auto& tune = facts.tuned[i];
     if (tune.implementation.empty() || tune.rows == 0 || (tune.all_rows && tune.rows != 1) ||
         tune.k == 0 || tune.n == 0 || tune.weight_bits > 8 ||
+        (tune.weight_codebook && !format::IsValidCodebook(*tune.weight_codebook)) ||
         (tune.output_encoding &&
          std::ranges::find(format::Encodings(), *tune.output_encoding, &format::EncodingInfo::id) ==
              format::Encodings().end()))
@@ -62,7 +63,8 @@ std::expected<std::uint64_t, std::string> OwnedDeviceFacts::Bound(const DeviceFa
       if (before.implementation == tune.implementation && before.rows == tune.rows &&
           before.k == tune.k && before.n == tune.n &&
           before.output_encoding == tune.output_encoding &&
-          before.weight_bits == tune.weight_bits && before.all_rows == tune.all_rows)
+          before.weight_bits == tune.weight_bits && before.all_rows == tune.all_rows &&
+          before.weight_codebook == tune.weight_codebook)
         return std::unexpected("owned device facts repeat a tuning key");
     }
     if (!add(tune.implementation.size()) || !add(1))

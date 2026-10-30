@@ -124,7 +124,7 @@ TensorFormat Trellis(std::uint64_t k, std::uint64_t n) {
   TensorFormat f = Dense(Encoding::kExl3Trellis, {k, n});
   f.layout = Layout::kExl3Tiles;
   f.params.k_bits = 4;
-  f.params.codebook = format::Exl3Codebook::kMcg;
+  f.params.codebook = format::Codebook::kMcg;
   return f;
 }
 
@@ -401,7 +401,7 @@ TEST(ArtifactV1Test, FormatsRoundTripThroughTheirJson) {
   zeros.params.zero_point = true;
   zeros.params.scale = format::AffineScale::kF16;
   TensorFormat three = Trellis(32, 16);
-  three.params.codebook = format::Exl3Codebook::k3Inst;
+  three.params.codebook = format::Codebook::k3Inst;
   three.params.k_bits = 8;
   TensorFormat interleaved = Dense(Encoding::kNvfp4, {64, 10});
   interleaved.layout = Layout::kRowInterleaved;

@@ -473,9 +473,13 @@ TEST(CapabilityTest, AllRowsQualificationPreservesOtherKeysAndCapabilityBounds) 
                                   .n = 128,
                                   .output_encoding = Encoding::kF32,
                                   .weight_bits = 4,
-                                  .all_rows = true}};
-  std::array operands{ex::OperandFormat{.operand = 0, .params = {.k_bits = 4}},
-                      ex::OperandFormat{.operand = ex::kOutputOperand, .encoding = Encoding::kF32}};
+                                  .all_rows = true,
+                                  .weight_codebook = llmp::format::Codebook::kMcg}};
+  std::array operands{
+      ex::OperandFormat{.operand = 0,
+                        .encoding = Encoding::kExl3Trellis,
+                        .params = {.k_bits = 4, .codebook = llmp::format::Codebook::kMcg}},
+      ex::OperandFormat{.operand = ex::kOutputOperand, .encoding = Encoding::kF32}};
   ex::CapabilityQuery query{
       .op = mm, .operands = operands, .rows = 17, .k = 128, .n = 128, .tuned = tuned};
   for (const auto rows : {1U, 17U, 4122U, 8193U, 16384U}) {
@@ -772,17 +776,100 @@ TEST(CapabilityTest, DeviceRanksSupportWildcardModelAndShape) {
   EXPECT_FALSE(ex::DeviceRank(query, "test.generic", custom_ranks));
 }
 
-TEST(CapabilityTest, TuningPinsCannotBeBorrowedAcrossExl3Rates) {
+TEST(CapabilityTest, TuningPinsCannotBeBorrowedAcrossExl3RatesOrCodebooks) {
+  using Codebook = llmp::format::Codebook;
   const auto op = ir::Primitive(ir::Op::kMatMul);
   auto registry = Registry::Create({Capable("fake.pin", {.op = op, .needs_tuning = true})}).value();
-  const std::array tuned{ex::TunedShape{
-      .implementation = "fake.pin", .rows = 1, .k = 896, .n = 896, .weight_bits = 4}};
-  std::array operands{
-      ex::OperandFormat{.operand = 0, .encoding = Encoding::kExl3Trellis, .params = {.k_bits = 4}}};
+  std::array tuned{ex::TunedShape{.implementation = "fake.pin",
+                                  .rows = 1,
+                                  .k = 896,
+                                  .n = 896,
+                                  .weight_bits = 4,
+                                  .weight_codebook = Codebook::kMcg}};
+  std::array operands{ex::OperandFormat{.operand = 0,
+                                        .encoding = Encoding::kExl3Trellis,
+                                        .params = {.k_bits = 4, .codebook = Codebook::kMcg}}};
   ex::CapabilityQuery query{
       .op = op, .operands = operands, .rows = 1, .k = 896, .n = 896, .tuned = tuned};
   EXPECT_EQ(ex::Candidates(registry, query).size(), 1U);
   operands[0].params.k_bits = 5;
+  EXPECT_TRUE(ex::Candidates(registry, query).empty());
+  operands[0].params.k_bits = 4;
+  operands[0].params.codebook = Codebook::k3Inst;
+  EXPECT_TRUE(ex::Candidates(registry, query).empty());
+  tuned[0].weight_codebook.reset();
+  EXPECT_TRUE(ex::Candidates(registry, query).empty());
+  tuned[0].weight_codebook = Codebook::k3Inst;
+  EXPECT_EQ(ex::Candidates(registry, query).size(), 1U);
+  query.operands = {};
+  EXPECT_TRUE(ex::Candidates(registry, query).empty());
+}
+
+TEST(CapabilityTest, TuningCodebookIdentityRejectsMalformedMetadata) {
+  using llmp::format::Codebook;
+  const auto op = ir::Primitive(ir::Op::kMatMul);
+  auto registry = Registry::Create({Capable("fake.pin", {.op = op, .needs_tuning = true})}).value();
+  std::array tuned{ex::TunedShape{.implementation = "fake.pin", .rows = 1, .k = 128, .n = 128}};
+  std::array operands{ex::OperandFormat{.operand = 0, .encoding = Encoding::kF16}};
+  ex::CapabilityQuery query{
+      .op = op, .operands = operands, .rows = 1, .k = 128, .n = 128, .tuned = tuned};
+  EXPECT_EQ(ex::Candidates(registry, query).size(), 1U);
+  operands[0].encoding = static_cast<Encoding>(65535);
+  EXPECT_TRUE(ex::Candidates(registry, query).empty());
+  operands[0].encoding = Encoding::kF16;
+  operands[0].params.codebook = Codebook::kMcg;
+  EXPECT_TRUE(ex::Candidates(registry, query).empty());
+  tuned[0].weight_codebook = Codebook::kMcg;
+  EXPECT_TRUE(ex::Candidates(registry, query).empty());
+  operands[0].encoding = Encoding::kExl3Trellis;
+  for (const auto bits : {0U, 9U, 255U}) {
+    operands[0].params.k_bits = static_cast<std::uint8_t>(bits);
+    EXPECT_TRUE(ex::Candidates(registry, query).empty());
+  }
+  operands[0].params.k_bits = 4;
+  EXPECT_EQ(ex::Candidates(registry, query).size(), 1U);
+  for (const auto codebook : {Codebook::kNone, static_cast<Codebook>(255)}) {
+    operands[0].params.codebook = codebook;
+    tuned[0].weight_codebook = codebook;
+    EXPECT_TRUE(ex::Candidates(registry, query).empty());
+    tuned[0].weight_codebook.reset();
+    EXPECT_TRUE(ex::Candidates(registry, query).empty());
+  }
+  operands[0].params.codebook = Codebook::kMcg;
+  tuned[0].weight_codebook = Codebook::kMcg;
+  operands[0].operand = 1;
+  EXPECT_TRUE(ex::Candidates(registry, query).empty());
+  query.operands = {};
+  EXPECT_TRUE(ex::Candidates(registry, query).empty());
+  operands[0].operand = 0;
+  std::array duplicates{operands[0], operands[0]};
+  duplicates[1].params.codebook = Codebook::k3Inst;
+  query.operands = duplicates;
+  EXPECT_TRUE(ex::Candidates(registry, query).empty());
+
+  // Every repeated fact must agree with the qualification, in either order.
+  // A matching entry cannot conceal a different rate or output encoding.
+  std::array qualified{
+      operands[0], operands[0],
+      ex::OperandFormat{.operand = ex::kOutputOperand, .encoding = Encoding::kF16},
+      ex::OperandFormat{.operand = ex::kOutputOperand, .encoding = Encoding::kF16}};
+  tuned[0].weight_bits = 4;
+  tuned[0].output_encoding = Encoding::kF16;
+  query.operands = qualified;
+  EXPECT_EQ(ex::Candidates(registry, query).size(), 1U);
+  for (const auto index : {0U, 1U}) {
+    qualified[index].params.k_bits = 3;
+    EXPECT_TRUE(ex::Candidates(registry, query).empty());
+    qualified[index].params.k_bits = 4;
+  }
+  for (const auto index : {2U, 3U}) {
+    qualified[index].encoding = Encoding::kF32;
+    EXPECT_TRUE(ex::Candidates(registry, query).empty());
+    qualified[index].encoding = Encoding::kF16;
+  }
+  query.operands = std::span(qualified).first(2);
+  EXPECT_TRUE(ex::Candidates(registry, query).empty());
+  query.operands = std::span(qualified).last(2);
   EXPECT_TRUE(ex::Candidates(registry, query).empty());
 }
 

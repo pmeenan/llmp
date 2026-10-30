@@ -11,11 +11,11 @@
 #include "kernels/common/selected_operation.h"
 #include "kernels/exl3/packed_tuning.h"
 namespace llmp::kernels::exl3 {
-// Occupancy for kGemvRates, output F16/F32, row case one/multiple, narrow/wide.
+// Occupancy for kGemvVariants, output F16/F32, row case one/multiple, narrow/wide.
 // Queried without allocating payloads or submitting work. It is rechecked
 // when the source launch is made; declarations include every rate's facts.
 struct GemvCapacity {
-  std::array<std::array<std::array<std::array<int, 2>, 2>, 2>, kGemvRates.size()> blocks{};
+  std::array<std::array<std::array<std::array<int, 2>, 2>, 2>, kGemvVariants.size()> blocks{};
   std::uint32_t arch = 121;
   int sms = 48;
   bool operator==(const GemvCapacity&) const = default;

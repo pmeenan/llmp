@@ -217,14 +217,23 @@ bool Tuned(const Implementation& implementation, const CapabilityQuery& q) {
            return t.implementation == implementation.name &&
                   (t.all_rows ? t.rows == 1 && q.rows > 0 : t.rows == q.rows) && t.k == q.k &&
                   t.n == q.n &&
-                  (t.weight_bits == 0 ||
-                   std::ranges::any_of(q.operands,
-                                       [&](const auto& o) {
-                                         return o.operand == 0 && o.params.k_bits == t.weight_bits;
-                                       })) &&
-                  (!t.output_encoding || std::ranges::any_of(q.operands, [&](const auto& o) {
-                    return o.operand == kOutputOperand && o.encoding == *t.output_encoding;
-                  }));
+                  (!t.weight_codebook || format::IsValidCodebook(*t.weight_codebook)) &&
+                  std::ranges::all_of(
+                      q.operands,
+                      [&](const auto& o) {
+                        return o.operand != 0 ||
+                               (format::CodebookOf(o.encoding, o.params) ==
+                                    t.weight_codebook.value_or(format::Codebook::kNone) &&
+                                (t.weight_bits == 0 || o.params.k_bits == t.weight_bits));
+                      }) &&
+                  ((!t.weight_codebook && t.weight_bits == 0) ||
+                   std::ranges::any_of(q.operands, [](const auto& o) { return o.operand == 0; })) &&
+                  (!t.output_encoding ||
+                   (std::ranges::any_of(
+                        q.operands, [](const auto& o) { return o.operand == kOutputOperand; }) &&
+                    std::ranges::all_of(q.operands, [&](const auto& o) {
+                      return o.operand != kOutputOperand || o.encoding == *t.output_encoding;
+                    })));
          });
 }
 

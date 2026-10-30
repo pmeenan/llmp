@@ -223,6 +223,7 @@ class Check(unittest.TestCase):
                     'auto bytes = info.ggml->block_bytes;',
                     'auto layout = format::Layout::kGgmlBlocks;',
                     'auto encoding = format::Encoding::kExl3Trellis;',
+                    'format::Exl3Codebook codebook;',
                     'int my_cutlass_choice = 0;',
                     'Fail("GGML requires whole blocks");',
                     'auto implementation = "ggml.mul_mat";',
@@ -246,6 +247,13 @@ class Check(unittest.TestCase):
                   'auto encoding = format::Encoding::kNvfp4;\n'
                   'auto rank = DeviceRank(query, implementation, table);\n')
         self.assertEqual(self.check({"src/ir/a.inc": sample, "src/execution/a.h": sample}), [])
+
+    def test_shared_tuning_uses_format_owned_codebook_identity(self):
+        sample = ('std::optional<format::Codebook> qualification;\n'
+                  'auto identity = format::CodebookOf(encoding, params);\n'
+                  'bool valid = format::IsValidCodebook(*qualification);\n')
+        self.assertEqual(self.check({f"src/{home}/tuning.cc": sample
+                                     for home in ("engine", "execution", "planner")}), [])
 
     def test_only_sources_under_src_are_checked(self):
         checked, problems = boundaries.check(self.root, [])

@@ -31,8 +31,8 @@ namespace llmp::import {
 namespace {
 
 namespace json = base::json;
+using format::Codebook;
 using format::Encoding;
-using format::Exl3Codebook;
 using format::PartRole;
 
 std::unexpected<Error> Refuse(Rule rule, std::string_view reason) {
@@ -69,28 +69,28 @@ bool EmptyPart(std::span<const SkippedTensor> skipped) {
 
 // config.json's `codebook` (exllamav3's one for every linear), when it
 // gives one.
-std::expected<std::optional<Exl3Codebook>, Error> StatedCodebook(json::Value root) {
+std::expected<std::optional<Codebook>, Error> StatedCodebook(json::Value root) {
   const auto q = root.find("quantization_config");
   const auto codebook = q && q->is_object() ? q->find("codebook") : std::nullopt;
   if (!codebook) {
-    return std::optional<Exl3Codebook>();
+    return std::optional<Codebook>();
   }
   const std::string_view name = codebook->is_string() ? codebook->string() : std::string_view{};
   if (name == "mcg") {
-    return Exl3Codebook::kMcg;
+    return Codebook::kMcg;
   }
   if (name == "mul1") {
-    return Exl3Codebook::kMul1;
+    return Codebook::kMul1;
   }
   if (name == "3inst") {
-    return Exl3Codebook::k3Inst;
+    return Codebook::k3Inst;
   }
   return Refuse(Rule::kUnsupported, "an EXL3 codebook other than mcg, mul1 and 3inst");
 }
 
 std::expected<void, Error> Apply(std::vector<Tensor>& tensors,
                                  std::span<const SkippedTensor> skipped,
-                                 std::optional<Exl3Codebook> stated) {
+                                 std::optional<Codebook> stated) {
   if (EmptyPart(skipped)) {
     return Refuse(Rule::kQuantization, "an EXL3 linear with an empty part");
   }
@@ -139,9 +139,7 @@ std::expected<void, Error> Apply(std::vector<Tensor>& tensors,
       return refuse(Rule::kQuantization, "an EXL3 linear with both mcg and mul1 markers");
     }
     const std::optional<std::size_t> marker = mcg ? mcg : mul1;
-    const Exl3Codebook codebook = mcg    ? Exl3Codebook::kMcg
-                                  : mul1 ? Exl3Codebook::kMul1
-                                         : Exl3Codebook::k3Inst;
+    const Codebook codebook = mcg ? Codebook::kMcg : mul1 ? Codebook::kMul1 : Codebook::k3Inst;
     if (stated && *stated != codebook) {
       return refuse(Rule::kQuantization,
                     "an EXL3 linear whose codebook marker is not the config's codebook");

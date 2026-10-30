@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The tables of EXL3 GEMM kernels that the locked ExLlamaV3 compilation
-// units define (comp_units/exl3_comp_unit_<K>_cb1.cu), for the tests.
+// units define (comp_units/exl3_comp_unit_<K>_cb<CB>.cu), for the tests.
 
 #ifndef LLMP_TESTS_UNIT_EXL3_TABLES_H_
 #define LLMP_TESTS_UNIT_EXL3_TABLES_H_
@@ -16,8 +16,11 @@
 #include "kernels/exl3/launch_contract.h"
 #include "quant/exl3_kernel_map.cuh"
 
-// The tables' declarations for codebook 1 (mcg), the only one the build
-// compiles. comp_units/exl3_comp_unit_<K>.cuh declares all three codebooks'.
+// Retained tables for codebook 1 (mcg) and codebook 0 (3inst).
+// comp_units/exl3_comp_unit_<K>.cuh declares all three upstream codebooks.
+EXL3_KERNEL_EXTERNS_CB(2, 0)
+EXL3_KERNEL_EXTERNS_CB(3, 0)
+EXL3_KERNEL_EXTERNS_CB(4, 0)
 EXL3_KERNEL_EXTERNS_CB(2, 1)
 EXL3_KERNEL_EXTERNS_CB(3, 1)
 EXL3_KERNEL_EXTERNS_CB(4, 1)
@@ -27,29 +30,36 @@ EXL3_KERNEL_EXTERNS_CB(8, 1)
 
 namespace llmp::tests::exl3 {
 
-// One rate's tables for the mcg codebook (cb 1), indexed by tile shape;
+// One codebook/rate variant's tables, indexed by tile shape;
 // index 0 is upstream's unused slot.
 struct RateTables {
   int bits;
+  int codebook;
   fp_exl3_gemm_kernel* gemm_fp16;
   fp_exl3_gemm_kernel* gemm_fp32;
   fp_exl3_mgemm_kernel* mgemm_fp16;
   fp_exl3_mgemm_kernel* mgemm_fp32;
 };
 
-inline const std::array<RateTables, 6> kRates{{
-    {2, tfp_exl3_gemm_kernel_fp16_b2_cb1, tfp_exl3_gemm_kernel_fp32_b2_cb1,
+inline const std::array<RateTables, 9> kRates{{
+    {2, 1, tfp_exl3_gemm_kernel_fp16_b2_cb1, tfp_exl3_gemm_kernel_fp32_b2_cb1,
      tfp_exl3_mgemm_kernel_fp16_b2_cb1, tfp_exl3_mgemm_kernel_fp32_b2_cb1},
-    {3, tfp_exl3_gemm_kernel_fp16_b3_cb1, tfp_exl3_gemm_kernel_fp32_b3_cb1,
+    {3, 1, tfp_exl3_gemm_kernel_fp16_b3_cb1, tfp_exl3_gemm_kernel_fp32_b3_cb1,
      tfp_exl3_mgemm_kernel_fp16_b3_cb1, tfp_exl3_mgemm_kernel_fp32_b3_cb1},
-    {4, tfp_exl3_gemm_kernel_fp16_b4_cb1, tfp_exl3_gemm_kernel_fp32_b4_cb1,
+    {4, 1, tfp_exl3_gemm_kernel_fp16_b4_cb1, tfp_exl3_gemm_kernel_fp32_b4_cb1,
      tfp_exl3_mgemm_kernel_fp16_b4_cb1, tfp_exl3_mgemm_kernel_fp32_b4_cb1},
-    {5, tfp_exl3_gemm_kernel_fp16_b5_cb1, tfp_exl3_gemm_kernel_fp32_b5_cb1,
+    {5, 1, tfp_exl3_gemm_kernel_fp16_b5_cb1, tfp_exl3_gemm_kernel_fp32_b5_cb1,
      tfp_exl3_mgemm_kernel_fp16_b5_cb1, tfp_exl3_mgemm_kernel_fp32_b5_cb1},
-    {6, tfp_exl3_gemm_kernel_fp16_b6_cb1, tfp_exl3_gemm_kernel_fp32_b6_cb1,
+    {6, 1, tfp_exl3_gemm_kernel_fp16_b6_cb1, tfp_exl3_gemm_kernel_fp32_b6_cb1,
      tfp_exl3_mgemm_kernel_fp16_b6_cb1, tfp_exl3_mgemm_kernel_fp32_b6_cb1},
-    {8, tfp_exl3_gemm_kernel_fp16_b8_cb1, tfp_exl3_gemm_kernel_fp32_b8_cb1,
+    {8, 1, tfp_exl3_gemm_kernel_fp16_b8_cb1, tfp_exl3_gemm_kernel_fp32_b8_cb1,
      tfp_exl3_mgemm_kernel_fp16_b8_cb1, tfp_exl3_mgemm_kernel_fp32_b8_cb1},
+    {2, 0, tfp_exl3_gemm_kernel_fp16_b2_cb0, tfp_exl3_gemm_kernel_fp32_b2_cb0,
+     tfp_exl3_mgemm_kernel_fp16_b2_cb0, tfp_exl3_mgemm_kernel_fp32_b2_cb0},
+    {3, 0, tfp_exl3_gemm_kernel_fp16_b3_cb0, tfp_exl3_gemm_kernel_fp32_b3_cb0,
+     tfp_exl3_mgemm_kernel_fp16_b3_cb0, tfp_exl3_mgemm_kernel_fp32_b3_cb0},
+    {4, 0, tfp_exl3_gemm_kernel_fp16_b4_cb0, tfp_exl3_gemm_kernel_fp32_b4_cb0,
+     tfp_exl3_mgemm_kernel_fp16_b4_cb0, tfp_exl3_mgemm_kernel_fp32_b4_cb0},
 }};
 
 constexpr int kShapes = EXL3_GEMM_NUM_SHAPES;

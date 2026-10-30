@@ -160,7 +160,8 @@ class Call final : public SelectedCall {
     // At most 16 reconstruction slices. Cover both descriptors (2 KiB),
     // two pinned-algorithm copies (4 KiB), twice the maximum capacity of
     // both per-run slice vectors (8 KiB), slice indices and allocation
-    // headers (under 1 KiB). The checked sum is below this 16 KiB owner.
+    // headers and the two format-part vectors (under 1 KiB). The checked
+    // sum is below this 16 KiB owner.
     static_assert(sizeof(Call) <= 1024 && sizeof(Bound) <= 1024);
     static_assert(sizeof(LtAlgorithm) <= 128 && sizeof(ReconstructOperands) <= 128 &&
                   sizeof(ReconGemmOperands) <= 128);
@@ -228,7 +229,8 @@ class Call final : public SelectedCall {
                     .svh = Address(parts[2]),
                     .k = k,
                     .n = n,
-                    .bits = bits};
+                    .bits = bits,
+                    .codebook = codebook};
     if (auto checked = CheckWeights(weights); !checked)
       return std::unexpected(Convert(checked.error()));
     if (kind == Kind::kMulti) {
@@ -237,7 +239,8 @@ class Call final : public SelectedCall {
                      .svh = Address(second_parts[2]),
                      .k = k,
                      .n = n,
-                     .bits = bits};
+                     .bits = bits,
+                     .codebook = codebook};
       const auto one_output = static_cast<std::uint64_t>(rows) * static_cast<unsigned>(n) *
                               static_cast<std::uint64_t>(OutputBytes(output));
       if (Address(y) + one_output < Address(y) || Address(second_y) != Address(y) + one_output)
@@ -254,7 +257,7 @@ class Call final : public SelectedCall {
                       .output = output,
                       .m = rows};
       bound->multi_plan = multi_plan;
-      auto resident = runtime.launch->MultiGemmCoresident(bits, multi_plan.shape, output);
+      auto resident = runtime.launch->MultiGemmCoresident(codebook, bits, multi_plan.shape, output);
       if (!resident) return std::unexpected(Convert(resident.error()));
       auto checked = CheckMultiGemm(bound->multi, multi_plan, *resident, runtime.launch->locks());
       if (!checked) return std::unexpected(Convert(checked.error()));
@@ -272,13 +275,13 @@ class Call final : public SelectedCall {
         if (!actual) return std::unexpected(Convert(actual.error()));
         if (!*actual || (*actual)->config != gemv.config || (*actual)->blocks != gemv.blocks)
           return Reject("EXL3 GEMV selection differs from the queried occupancy facts");
-        auto resident = runtime.launch->GemvCoresident(bits, output, rows, gemv.config);
+        auto resident = runtime.launch->GemvCoresident(codebook, bits, output, rows, gemv.config);
         if (!resident) return std::unexpected(Convert(resident.error()));
         if (auto checked = CheckGemv(bound->linear, gemv, *resident, runtime.launch->locks());
             !checked)
           return std::unexpected(Convert(checked.error()));
       } else {
-        auto resident = runtime.launch->GemmCoresident(bits, plan.shape, output);
+        auto resident = runtime.launch->GemmCoresident(codebook, bits, plan.shape, output);
         if (!resident) return std::unexpected(Convert(resident.error()));
         if (auto checked = CheckGemm(bound->linear, plan, *resident, runtime.launch->locks());
             !checked)
@@ -324,13 +327,14 @@ class Call final : public SelectedCall {
   bool convert_input = false;
   const execution::Implementation* native;
   base::Sha256Digest identity;
-  std::array<TensorRef, 4> second_parts{};
+  std::vector<TensorRef> second_parts{};
   TensorRef second_y{};
   MultiGemmPlan multi_plan{};
   GemvPlan gemv{};
   int rows = 0, k = 0, n = 0, bits = 0;
+  format::Codebook codebook = format::Codebook::kNone;
   Output output = Output::kF16;
-  std::array<TensorRef, 4> parts{};
+  std::vector<TensorRef> parts{};
   TensorRef x{};
   TensorRef y{};
   TensorRef bias{};
@@ -414,14 +418,14 @@ std::string_view ProfileName(FrozenCache cache) {
 bool Optimized(FrozenCache cache) {
   return cache == FrozenCache::k40O || cache == FrozenCache::k45O;
 }
-std::expected<std::array<TensorRef, 4>, Failure> PhysicalParts(const SelectedOperand& operand) {
+std::expected<std::vector<TensorRef>, Failure> PhysicalParts(const SelectedOperand& operand) {
   const auto extents = format::PartsOf(operand.desc.format);
-  if (!extents || extents->size() != 4 || operand.parts.size() != 4)
-    return Reject("EXL3 requires all four physical parts");
+  if (!extents || operand.parts.size() != extents->size())
+    return Reject("EXL3 requires exactly its format-derived physical parts");
   constexpr std::array roles{format::PartRole::kCodes, format::PartRole::kInputSigns,
                              format::PartRole::kOutputSigns, format::PartRole::kCodebookMarker};
-  std::array<TensorRef, 4> result{};
-  for (std::size_t i = 0; i < roles.size(); ++i) {
+  std::vector<TensorRef> result(extents->size());
+  for (std::size_t i = 0; i < extents->size(); ++i) {
     const auto found = std::ranges::find(operand.parts, roles[i], &SelectedPart::role);
     const auto extent = extents->Find(roles[i]);
     if (found == operand.parts.end() || !found->tensor || !extent ||
@@ -587,19 +591,23 @@ class Source final : public kernels::SelectedSource {
                                        .output_encoding = output == Output::kF32
                                                               ? format::Encoding::kF32
                                                               : format::Encoding::kF16,
-                                       .weight_bits = static_cast<std::uint8_t>(bits)};
+                                       .weight_bits = static_cast<std::uint8_t>(bits),
+                                       .weight_codebook = format::Codebook::kMcg};
       if (!std::ranges::contains(result, fact)) result.push_back(fact);
     };
     for (const auto [k, n] : shapes) {
       for (int rows = 1; rows <= 144; ++rows) {
         for (const auto output : {Output::kF16, Output::kF32}) {
           for (const int bits : {4, 5, 6, 8}) {
-            if (FrozenGemmPlan(cache_, arch, sms, rows, k, n, bits, output))
+            if (FrozenGemmPlan(llmp::format::Codebook::kMcg, cache_, arch, sms, rows, k, n, bits,
+                               output))
               add("exl3.linear.gemm", rows, k, n, output, bits);
-            if (rows <= 32 && FrozenMultiGemmPlan(cache_, arch, sms, rows, k, n, bits, output))
+            if (rows <= 32 && FrozenMultiGemmPlan(llmp::format::Codebook::kMcg, cache_, arch, sms,
+                                                  rows, k, n, bits, output))
               add("exl3.multi_linear.mgemm", rows, k, n, output, bits);
           }
-          if (Optimized(cache_) && capacity_ && rows <= 8 && Gemv(rows, k, n, 4, output))
+          if (Optimized(cache_) && capacity_ && rows <= 8 &&
+              Gemv(format::Codebook::kMcg, rows, k, n, 4, output))
             add("exl3.linear.gemv", rows, k, n, output, 4);
         }
       }
@@ -619,14 +627,15 @@ class Source final : public kernels::SelectedSource {
   bool Owns(std::string_view name) const override {
     return std::ranges::contains(declarations_, name, &execution::Implementation::name);
   }
-  std::optional<GemvPlan> Gemv(int rows, int k, int n, int bits, Output output) const {
-    const auto rate = std::ranges::find(kGemvRates, bits);
-    if (!capacity_ || rows < 1 || rows > 8 || rate == kGemvRates.end()) return {};
-    const auto& counts = capacity_->blocks[static_cast<std::size_t>(rate - kGemvRates.begin())]
+  std::optional<GemvPlan> Gemv(format::Codebook codebook, int rows, int k, int n, int bits,
+                               Output output) const {
+    const auto rate = std::ranges::find(kGemvVariants, Variant{bits, codebook});
+    if (!capacity_ || rows < 1 || rows > 8 || rate == kGemvVariants.end()) return {};
+    const auto& counts = capacity_->blocks[static_cast<std::size_t>(rate - kGemvVariants.begin())]
                                           [output == Output::kF32 ? 1 : 0][rows == 1 ? 0 : 1];
     return UpstreamGemvPlan(UpstreamCcClass(static_cast<int>(capacity_->arch / 10),
                                             static_cast<int>(capacity_->arch % 10)),
-                            rows, k, n, bits, kCodebookMcg, counts[0], counts[1]);
+                            rows, k, n, bits, UpstreamCodebook(codebook), counts[0], counts[1]);
   }
   std::uint64_t persistent_bytes() const override { return kPersistent; }
   std::optional<base::Sha256Digest> ExecutionIdentity() const override { return identity_; }
@@ -672,9 +681,9 @@ class Source final : public kernels::SelectedSource {
         !Dense(x, convert_input ? format::Encoding::kF32 : format::Encoding::kF16) ||
         (!Dense(out, format::Encoding::kF16) && !Dense(out, format::Encoding::kF32)) ||
         w.desc.format.encoding != format::Encoding::kExl3Trellis ||
-        w.desc.format.layout != format::Layout::kExl3Tiles ||
-        w.desc.format.params.codebook != format::Exl3Codebook::kMcg || w.desc.ne(2) != 1 ||
-        w.desc.ne(3) != 1 || !RateCompiled(w.desc.format.params.k_bits) ||
+        w.desc.format.layout != format::Layout::kExl3Tiles || w.desc.ne(2) != 1 ||
+        w.desc.ne(3) != 1 ||
+        !RateCompiled(w.desc.format.params.codebook, w.desc.format.params.k_bits) ||
         w.desc.ne(0) != x.desc.ne(0) || w.desc.ne(1) != out.desc.ne(0) ||
         x.desc.ne(1) != out.desc.ne(1) || x.desc.ne(1) > kMaxRows || w.desc.ne(0) > kMaxDimension ||
         w.desc.ne(1) > kMaxDimension)
@@ -695,6 +704,7 @@ class Source final : public kernels::SelectedSource {
     call->k = static_cast<int>(w.desc.ne(0));
     call->n = static_cast<int>(w.desc.ne(1));
     call->bits = w.desc.format.params.k_bits;
+    call->codebook = w.desc.format.params.codebook;
     call->output = out.desc.format.encoding == format::Encoding::kF32 ? Output::kF32 : Output::kF16;
     call->x = x.tensor;
     call->y = out.tensor;
@@ -702,18 +712,20 @@ class Source final : public kernels::SelectedSource {
     if (!parts) return std::unexpected(parts.error());
     call->parts = *parts;
     if (kind == Kind::kGemv) {
-      const auto plan = Gemv(call->rows, call->k, call->n, call->bits, call->output);
+      const auto plan =
+          Gemv(call->codebook, call->rows, call->k, call->n, call->bits, call->output);
       if (!plan) return Reject("the frozen O profile does not select this GEMV");
       call->gemv = *plan;
     } else if (kind == Kind::kGemm) {
       const auto arch = defaults_ ? defaults_->arch : capacity_ ? capacity_->arch : 121U;
       const auto sms = defaults_ ? defaults_->sms : capacity_ ? capacity_->sms : 48;
-      auto plan = generic_ ? DefaultGemmPlan(*defaults_, call->rows, call->k, call->n, call->bits,
-                                             call->output)
-                           : FrozenGemmPlan(cache_, arch, sms, call->rows, call->k, call->n,
-                                            call->bits, call->output);
+      auto plan = generic_ ? DefaultGemmPlan(call->codebook, *defaults_, call->rows, call->k,
+                                             call->n, call->bits, call->output)
+                           : FrozenGemmPlan(call->codebook, cache_, arch, sms, call->rows, call->k,
+                                            call->n, call->bits, call->output);
       if (!plan && defaults_)
-        plan = DefaultGemmPlan(*defaults_, call->rows, call->k, call->n, call->bits, call->output);
+        plan = DefaultGemmPlan(call->codebook, *defaults_, call->rows, call->k, call->n, call->bits,
+                               call->output);
       if (!defaults_ && UpstreamPath(call->rows) != LinearPath::kPacked)
         return Reject("EXL3 packed product is outside the approved reference routing");
       if (!plan) return Reject(plan.error());
@@ -727,7 +739,8 @@ class Source final : public kernels::SelectedSource {
       if ((defaults_ && (defaults_->arch != 121 || defaults_->sms != 48)) ||
           (capacity_ && (capacity_->arch != 121 || capacity_->sms != 48)))
         return Reject("reconstruction requires the measured device; use the packed default");
-      auto algorithms = ReconstructionAlgorithms(121, call->rows, call->k, call->n, call->output);
+      auto algorithms =
+          ReconstructionAlgorithms(call->codebook, 121, call->rows, call->k, call->n, call->output);
       if (!algorithms) return Reject(algorithms.error());
       call->algorithms = std::move(*algorithms);
     }
@@ -774,11 +787,11 @@ class Source final : public kernels::SelectedSource {
         !Dense(second, format::Encoding::kF32) || first.desc.format != second.desc.format ||
         w.desc.format != other.desc.format ||
         w.desc.format.encoding != format::Encoding::kExl3Trellis ||
-        w.desc.format.layout != format::Layout::kExl3Tiles ||
-        w.desc.format.params.codebook != format::Exl3Codebook::kMcg ||
-        !format::Validate(w.desc.format) || w.desc.ne(2) != 1 || w.desc.ne(3) != 1 ||
-        !RateCompiled(w.desc.format.params.k_bits) || w.desc.ne(0) != x.desc.ne(0) ||
-        w.desc.ne(1) != first.desc.ne(0) || x.desc.ne(1) != first.desc.ne(1) || x.desc.ne(1) < 1 ||
+        w.desc.format.layout != format::Layout::kExl3Tiles || !format::Validate(w.desc.format) ||
+        w.desc.ne(2) != 1 || w.desc.ne(3) != 1 ||
+        !RateCompiled(w.desc.format.params.codebook, w.desc.format.params.k_bits) ||
+        w.desc.ne(0) != x.desc.ne(0) || w.desc.ne(1) != first.desc.ne(0) ||
+        x.desc.ne(1) != first.desc.ne(1) || x.desc.ne(1) < 1 ||
         x.desc.ne(1) > static_cast<std::uint64_t>(defaults_ ? kMaxRows : 32) ||
         w.desc.ne(0) > kMaxDimension || w.desc.ne(1) > kMaxDimension)
       return Reject("paired EXL3 operands violate the native complete-matrix contract");
@@ -795,16 +808,17 @@ class Source final : public kernels::SelectedSource {
     call->k = static_cast<int>(w.desc.ne(0));
     call->n = static_cast<int>(w.desc.ne(1));
     call->bits = w.desc.format.params.k_bits;
+    call->codebook = w.desc.format.params.codebook;
     call->output = Output::kF32;
     const auto arch = defaults_ ? defaults_->arch : capacity_ ? capacity_->arch : 121U;
     const auto sms = defaults_ ? defaults_->sms : capacity_ ? capacity_->sms : 48;
     std::expected<MultiGemmPlan, std::string> plan = std::unexpected("no measured multi-GEMM pin");
     if (!generic_)
-      plan = FrozenMultiGemmPlan(cache_, arch, sms, call->rows, call->k, call->n, call->bits,
-                                 call->output);
+      plan = FrozenMultiGemmPlan(call->codebook, cache_, arch, sms, call->rows, call->k, call->n,
+                                 call->bits, call->output);
     if (!plan && defaults_) {
-      plan =
-          DefaultMultiGemmPlan(*defaults_, call->rows, call->k, call->n, call->bits, call->output);
+      plan = DefaultMultiGemmPlan(call->codebook, *defaults_, call->rows, call->k, call->n,
+                                  call->bits, call->output);
     }
     if (!plan) return Reject(plan.error());
     call->multi_plan = *plan;
@@ -834,12 +848,13 @@ std::expected<GemvCapacity, std::string> QueryGemvCapacity(int device) {
   GemvCapacity result;
   result.arch = facts->architecture / 10;
   result.sms = sms;
-  for (std::size_t rate = 0; rate < kGemvRates.size(); ++rate) {
+  for (std::size_t rate = 0; rate < kGemvVariants.size(); ++rate) {
     for (std::size_t output = 0; output < 2; ++output) {
       for (std::size_t rows = 0; rows < 2; ++rows) {
         for (std::size_t config = 0; config < 2; ++config) {
           const void* kernel = llmp_exl3::GemvKernel(
-              kGemvRates[rate], output != 0, static_cast<int>(rows), static_cast<int>(config));
+              UpstreamCodebook(kGemvVariants[rate].codebook), kGemvVariants[rate].bits, output != 0,
+              static_cast<int>(rows), static_cast<int>(config));
           int per_sm = 0;
           if (kernel == nullptr ||
               cudaOccupancyMaxActiveBlocksPerMultiprocessor(

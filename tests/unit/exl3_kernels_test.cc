@@ -87,7 +87,7 @@ TEST(Exl3KernelsGpuTest, RecordedKernelsUseTheRecordedRegisters) {
                  " shape " + std::to_string(recorded.shape));
     const RateTables* rate = nullptr;
     for (const RateTables& candidate : kRates) {
-      if (candidate.bits == recorded.bits) rate = &candidate;
+      if (candidate.codebook == 1 && candidate.bits == recorded.bits) rate = &candidate;
     }
     ASSERT_NE(rate, nullptr);
     const fp_exl3_gemm_kernel* table = recorded.fp32 ? rate->gemm_fp32 : rate->gemm_fp16;

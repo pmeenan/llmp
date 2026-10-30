@@ -292,7 +292,7 @@ TEST(ImportExl3Test, PairsTrellisesWithEachCodebook) {
   EXPECT_EQ(c->quantization, "exl3");
   ExpectConsistent(*c);
   const format::TensorFormat q{.encoding = Encoding::kExl3Trellis,
-                               .params = {.k_bits = 4, .codebook = format::Exl3Codebook::kMcg},
+                               .params = {.k_bits = 4, .codebook = format::Codebook::kMcg},
                                .layout = Layout::kExl3Tiles,
                                .shape = {.ne = {32, 48, 1, 1}, .rank = 2}};
   for (const auto& [name, part] : {std::pair{"l.q_proj.trellis", PartRole::kCodes},
@@ -302,10 +302,10 @@ TEST(ImportExl3Test, PairsTrellisesWithEachCodebook) {
     EXPECT_EQ(Named(*c, name).format, q) << name;
     EXPECT_EQ(Named(*c, name).part, part) << name;
   }
-  EXPECT_EQ(Named(*c, "l.k_proj.trellis").format.params.codebook, format::Exl3Codebook::kMul1);
+  EXPECT_EQ(Named(*c, "l.k_proj.trellis").format.params.codebook, format::Codebook::kMul1);
   EXPECT_EQ(Named(*c, "l.k_proj.mul1").part, PartRole::kCodebookMarker);
   const format::TensorFormat& head = Named(*c, "lm_head.trellis").format;
-  EXPECT_EQ(head.params.codebook, format::Exl3Codebook::k3Inst);
+  EXPECT_EQ(head.params.codebook, format::Codebook::k3Inst);
   EXPECT_EQ(head.params.k_bits, 8);
   EXPECT_EQ(Named(*c, "l.q_proj.bias").format.encoding, Encoding::kF16);
   EXPECT_EQ(Named(*c, "orphan.suh").part, PartRole::kData);

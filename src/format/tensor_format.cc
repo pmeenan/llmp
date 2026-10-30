@@ -70,9 +70,7 @@ std::expected<void, FormatError> CheckShape(const TensorFormat& f) {
 
 std::expected<void, FormatError> CheckParams(const TensorFormat& f, const EncodingInfo& info) {
   const EncodingParams& p = f.params;
-  const bool exl3 = f.encoding == Encoding::kExl3Trellis;
-  if (exl3 != (p.k_bits != 0) || exl3 != (p.codebook != Exl3Codebook::kNone) || p.k_bits > 8 ||
-      static_cast<std::uint8_t>(p.codebook) > static_cast<std::uint8_t>(Exl3Codebook::k3Inst)) {
+  if (!CodebookOf(f.encoding, p)) {
     return std::unexpected(FormatError::kParams);
   }
   if (p.tensor_scale && !HasPart(info, PartRole::kTensorScale)) {
@@ -257,7 +255,7 @@ std::expected<PartList, FormatError> MatrixParts(const TensorFormat& f, const En
         ok = add(PartRole::kOutputSigns, Mul(n, 2));
       }
       // The marker that names mcg or mul1; a 3inst trellis has none.
-      if (ok && f.params.codebook != Exl3Codebook::k3Inst) {
+      if (ok && f.params.codebook != Codebook::k3Inst) {
         ok = add(PartRole::kCodebookMarker, Size(std::uint64_t{4}));
       }
       break;

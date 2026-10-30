@@ -295,6 +295,9 @@ struct TunedShape {
   // key has rows==1; K/N, output type, rate and capability limits stay exact.
   // This is a correctness/eligibility class, not a measured speed rank.
   bool all_rows = false;
+  // Codebook-based weights require an exact codebook qualification; absence
+  // qualifies only weights whose format uses no codebook.
+  std::optional<format::Codebook> weight_codebook{};
   bool operator==(const TunedShape&) const = default;
 };
 

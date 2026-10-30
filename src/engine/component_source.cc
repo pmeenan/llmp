@@ -203,9 +203,10 @@ std::expected<std::unique_ptr<ComponentStepSource>, std::string> ComponentStepSo
   for (const auto& tune : source_backend.device.tuned) {
     facts.Update(std::format("{}:", tune.implementation.size()));
     facts.Update(tune.implementation);
-    facts.Update(std::format(":{}:{}:{}:{}:{}:{};", tune.rows, tune.k, tune.n,
+    facts.Update(std::format(":{}:{}:{}:{}:{}:{}:{};", tune.rows, tune.k, tune.n,
                              tune.output_encoding ? static_cast<int>(*tune.output_encoding) : -1,
-                             tune.weight_bits, tune.all_rows));
+                             tune.weight_bits, tune.all_rows,
+                             tune.weight_codebook ? static_cast<int>(*tune.weight_codebook) : -1));
   }
   key.backend = facts.Finish();
   source->key_base_ = std::move(key);

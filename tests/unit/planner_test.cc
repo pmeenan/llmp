@@ -5424,7 +5424,7 @@ TEST(PlannerPatternCoverageTest, TrellisProductsRequireContiguousInputAndAvailab
                                  .layout = Layout::kExl3Tiles,
                                  .shape = ir::ShapeOf({256, 32})};
     encoded.params.k_bits = 4;
-    encoded.params.codebook = format::Exl3Codebook::kMcg;
+    encoded.params.codebook = format::Codebook::kMcg;
     const auto w = b.Weight(encoded, W(0));
     b.Output(b.MatMul(w, x));
     auto graph = Finish(b);

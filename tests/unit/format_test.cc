@@ -55,6 +55,40 @@ FormatError Refusal(const TensorFormat& f) {
   return parts ? FormatError::kUnknown : parts.error();
 }
 
+TEST(FormatTest, CodebookIdentityValidatesEncodingAndPreservesSerializedValues) {
+  using format::Codebook;
+  EXPECT_EQ(static_cast<std::uint8_t>(Codebook::kNone), 0U);
+  EXPECT_EQ(static_cast<std::uint8_t>(Codebook::kMcg), 1U);
+  EXPECT_EQ(static_cast<std::uint8_t>(Codebook::kMul1), 2U);
+  EXPECT_EQ(static_cast<std::uint8_t>(Codebook::k3Inst), 3U);
+  for (const auto codebook : {Codebook::kMcg, Codebook::kMul1, Codebook::k3Inst}) {
+    EXPECT_TRUE(format::IsValidCodebook(codebook));
+    for (const auto bits : {1U, 4U, 8U}) {
+      const format::EncodingParams params{.k_bits = static_cast<std::uint8_t>(bits),
+                                          .codebook = codebook};
+      EXPECT_EQ(format::CodebookOf(Encoding::kExl3Trellis, params), codebook);
+      EXPECT_FALSE(format::CodebookOf(Encoding::kF16, params));
+    }
+  }
+  for (const auto codebook : {Codebook::kNone, static_cast<Codebook>(255)}) {
+    EXPECT_FALSE(format::IsValidCodebook(codebook));
+    EXPECT_FALSE(format::CodebookOf(Encoding::kExl3Trellis, {.k_bits = 4, .codebook = codebook}));
+  }
+  for (const auto bits : {0U, 9U, 255U})
+    EXPECT_FALSE(format::CodebookOf(
+        Encoding::kExl3Trellis,
+        {.k_bits = static_cast<std::uint8_t>(bits), .codebook = Codebook::kMcg}));
+  for (const auto& encoding : format::Encodings()) {
+    if (encoding.id == Encoding::kExl3Trellis) continue;
+    EXPECT_EQ(format::CodebookOf(encoding.id, {}), Codebook::kNone);
+    EXPECT_FALSE(format::CodebookOf(encoding.id, {.codebook = Codebook::kMcg}));
+    EXPECT_FALSE(format::CodebookOf(encoding.id, {.k_bits = 4}));
+  }
+  EXPECT_FALSE(format::CodebookOf(static_cast<Encoding>(65535), {}));
+  EXPECT_FALSE(
+      format::CodebookOf(static_cast<Encoding>(65535), {.k_bits = 4, .codebook = Codebook::kMcg}));
+}
+
 TEST(FormatTest, AddressUnitsDescribePhysicalBlocksRatherThanScaleGroups) {
   struct Case {
     Encoding encoding;
@@ -107,7 +141,7 @@ TEST(FormatTest, AddressUnitsRefuseMultipartTiledAndInvalidMetadata) {
   }
   f = Matrix(Encoding::kExl3Trellis, Layout::kExl3Tiles, 16, 16);
   f.params.k_bits = 4;
-  f.params.codebook = format::Exl3Codebook::kMcg;
+  f.params.codebook = format::Codebook::kMcg;
   EXPECT_TRUE(format::Validate(f));
   EXPECT_FALSE(format::AddressUnitOf(f));
   f = Matrix(Encoding::kF32, Layout::kDense, 4, 2);
@@ -232,7 +266,7 @@ TEST(FormatTest, SplitInterleavedAndAtomLayoutsSizeTheirParts) {
 TEST(FormatTest, TheTrellisHasItsCodesSignsAndMarker) {
   TensorFormat t = Matrix(Encoding::kExl3Trellis, Layout::kExl3Tiles, 896, 4864);
   t.params.k_bits = 5;
-  t.params.codebook = format::Exl3Codebook::kMcg;
+  t.params.codebook = format::Codebook::kMcg;
   const auto parts = Parts(t);
   ASSERT_EQ(parts.size(), 4U);
   // I16 [896 / 16, 4864 / 16, 16 · 5].
@@ -247,16 +281,16 @@ TEST(FormatTest, TheTrellisHasItsCodesSignsAndMarker) {
   t.params.k_bits = 9;
   EXPECT_EQ(Refusal(t), FormatError::kParams);
   t.params.k_bits = 4;
-  t.params.codebook = format::Exl3Codebook::kNone;
+  t.params.codebook = format::Codebook::kNone;
   EXPECT_EQ(Refusal(t), FormatError::kParams);
-  t.params.codebook = format::Exl3Codebook::kMcg;
+  t.params.codebook = format::Codebook::kMcg;
   t.shape.ne[1] = 4865;
   EXPECT_EQ(Refusal(t), FormatError::kBlock);
   // mul1 has its marker too; a 3inst trellis has none.
   t.shape.ne[1] = 4864;
-  t.params.codebook = format::Exl3Codebook::kMul1;
+  t.params.codebook = format::Codebook::kMul1;
   EXPECT_EQ(Parts(t).size(), 4U);
-  t.params.codebook = format::Exl3Codebook::k3Inst;
+  t.params.codebook = format::Codebook::k3Inst;
   const auto three = Parts(t);
   ASSERT_EQ(three.size(), 3U);
   EXPECT_EQ(three[2].role, PartRole::kOutputSigns);

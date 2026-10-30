@@ -252,8 +252,10 @@ class Exl3LinearTest : public ::testing::Test {
   }
 
   exl3::Weights Linear(Placement placement, std::uint64_t seed, int k = kK, int n = kN,
-                       int bits = kBits) {
-    exl3::Weights w{.trellis = 0, .suh = 0, .svh = 0, .k = k, .n = n, .bits = bits};
+                       int bits = kBits,
+                       llmp::format::Codebook codebook = llmp::format::Codebook::kMcg) {
+    exl3::Weights w{
+        .trellis = 0, .suh = 0, .svh = 0, .k = k, .n = n, .bits = bits, .codebook = codebook};
     w.trellis = Upload(placement, Words(exl3::TrellisBytes(w) / 2, seed));
     w.suh = Upload(placement, Signs(static_cast<std::size_t>(k), seed + 1,
                                     1.0F / std::sqrt(static_cast<float>(k))));
@@ -391,10 +393,12 @@ class Exl3LinearTest : public ::testing::Test {
       const std::uint64_t seed = (static_cast<std::uint64_t>(shape.k) * 1000003U) +
                                  (static_cast<std::uint64_t>(shape.n) * 101U) +
                                  static_cast<std::uint64_t>(shape.bits);
-      const exl3::Weights w = Linear(placement, seed, shape.k, shape.n, shape.bits);
-      const bool gate_up = (shape.k == 896 && shape.n == 4864) || shape.bits < 4;
+      const exl3::Weights w = Linear(placement, seed, shape.k, shape.n, shape.bits, shape.codebook);
+      const bool gate_up = (shape.k == 896 && shape.n == 4864) || shape.bits < 4 ||
+                           shape.codebook == llmp::format::Codebook::k3Inst;
       const exl3::Weights second =
-          gate_up ? Linear(placement, seed + 7, shape.k, shape.n, shape.bits) : exl3::Weights{};
+          gate_up ? Linear(placement, seed + 7, shape.k, shape.n, shape.bits, shape.codebook)
+                  : exl3::Weights{};
       std::uint64_t tables = 0;
       if (gate_up) {
         const auto written = exl3::MultiGemmTables(w, second);
@@ -403,7 +407,8 @@ class Exl3LinearTest : public ::testing::Test {
       for (const Output output : {Output::kF16, Output::kF32}) {
         const int out_bytes = exl3::OutputBytes(output);
         for (int m = 1; m <= 16; ++m) {
-          const bool gemv_rows = m <= exl3::kGemvMaxRows && exl3::GemvRateCompiled(shape.bits);
+          const bool gemv_rows =
+              m <= exl3::kGemvMaxRows && exl3::GemvRateCompiled(shape.codebook, shape.bits);
           const bool gemm_rows = m == 1 || m == 3 || m == 8 || m == 16;
           if (!gemv_rows && !gemm_rows) {
             continue;
@@ -420,11 +425,13 @@ class Exl3LinearTest : public ::testing::Test {
                                        .y = Allocate(placement, y_bytes),
                                        .output = output,
                                        .m = m};
-          const std::string at = std::format("{}x{} K{} {} m{}", shape.k, shape.n, shape.bits,
-                                             output == Output::kF32 ? "F32" : "F16", m);
+          const std::string at =
+              std::format("cb{} {}x{} K{} {} m{}", exl3::UpstreamCodebook(shape.codebook), shape.k,
+                          shape.n, shape.bits, output == Output::kF32 ? "F32" : "F16", m);
           if (gemv_rows) {
             for (const int config : {0, 1}) {
-              const auto coresident = launch->GemvCoresident(shape.bits, output, m, config);
+              const auto coresident =
+                  launch->GemvCoresident(shape.codebook, shape.bits, output, m, config);
               if (!coresident) {
                 ADD_FAILURE() << at << ": " << coresident.error().detail;
                 return hashes;
@@ -446,7 +453,8 @@ class Exl3LinearTest : public ::testing::Test {
             }
             const int slices =
                 (shape.k / exl3::kTileK.at(index)) * (shape.n / exl3::kTileN.at(index));
-            const auto coresident = launch->GemmCoresident(shape.bits, tile, output);
+            const auto coresident =
+                launch->GemmCoresident(shape.codebook, shape.bits, tile, output);
             if (!coresident) {
               ADD_FAILURE() << at << ": " << coresident.error().detail;
               return hashes;
@@ -472,7 +480,8 @@ class Exl3LinearTest : public ::testing::Test {
                 .y = Allocate(placement, 2 * y_bytes),
                 .output = output,
                 .m = m};
-            const auto multi = launch->MultiGemmCoresident(shape.bits, tile, output);
+            const auto multi =
+                launch->MultiGemmCoresident(shape.codebook, shape.bits, tile, output);
             if (!multi) {
               ADD_FAILURE() << at << ": " << multi.error().detail;
               return hashes;
@@ -514,21 +523,26 @@ class Exl3LinearTest : public ::testing::Test {
     int k;
     int n;
     int bits;
+    llmp::format::Codebook codebook;
   };
-  static constexpr std::array<ProbeShape, 14> kProbeShapes{{{896, 128, 4},
-                                                            {896, 896, 4},
-                                                            {896, 4864, 4},
-                                                            {4864, 896, 4},
-                                                            {896, 151936, 8},
-                                                            {896, 128, 5},
-                                                            {896, 128, 6},
-                                                            {896, 896, 5},
-                                                            {896, 896, 6},
-                                                            {896, 4864, 5},
-                                                            {4864, 896, 5},
-                                                            {896, 1024, 4},
-                                                            {384, 512, 2},
-                                                            {384, 512, 3}}};
+  static constexpr std::array<ProbeShape, 17> kProbeShapes{
+      {{896, 128, 4, llmp::format::Codebook::kMcg},
+       {896, 896, 4, llmp::format::Codebook::kMcg},
+       {896, 4864, 4, llmp::format::Codebook::kMcg},
+       {4864, 896, 4, llmp::format::Codebook::kMcg},
+       {896, 151936, 8, llmp::format::Codebook::kMcg},
+       {896, 128, 5, llmp::format::Codebook::kMcg},
+       {896, 128, 6, llmp::format::Codebook::kMcg},
+       {896, 896, 5, llmp::format::Codebook::kMcg},
+       {896, 896, 6, llmp::format::Codebook::kMcg},
+       {896, 4864, 5, llmp::format::Codebook::kMcg},
+       {4864, 896, 5, llmp::format::Codebook::kMcg},
+       {896, 1024, 4, llmp::format::Codebook::kMcg},
+       {384, 512, 2, llmp::format::Codebook::kMcg},
+       {384, 512, 3, llmp::format::Codebook::kMcg},
+       {384, 512, 2, llmp::format::Codebook::k3Inst},
+       {384, 512, 3, llmp::format::Codebook::k3Inst},
+       {384, 512, 4, llmp::format::Codebook::k3Inst}}};
 
   std::unique_ptr<llmp::providers::VmmProvider> memory_;
   std::unique_ptr<DeviceExecution> execution_;
@@ -589,7 +603,8 @@ TEST_F(Exl3LinearTest, UnpinnedPackedDefaultsMatchSingleBlockAtNonfixturePrefill
         .y = Allocate(Placement::kCudaMalloc, static_cast<std::uint64_t>(rows * n) * 4),
         .output = Output::kF32,
         .m = rows};
-    const auto plan = exl3::DefaultGemmPlan(*capacity, rows, k, n, bits, Output::kF32);
+    const auto plan = exl3::DefaultGemmPlan(llmp::format::Codebook::kMcg, *capacity, rows, k, n,
+                                            bits, Output::kF32);
     ASSERT_TRUE(plan) << (plan ? "" : plan.error());
     auto ran = exl3::PackedGemmLinear(*launch, operands, *plan, 0);
     ASSERT_TRUE(ran) << (ran ? "" : ran.error().detail);
@@ -666,7 +681,8 @@ TEST_F(Exl3LinearTest, TheRegistryBindsEachPathToItsOwnCalls) {
 TEST_F(Exl3LinearTest, RefusesGridsThatAreNotCoresident) {
   auto launch = Context(Placement::kCudaMalloc);
   ASSERT_NE(launch, nullptr);
-  const auto coresident = launch->GemmCoresident(kBits, 2, Output::kF16);
+  const auto coresident =
+      launch->GemmCoresident(llmp::format::Codebook::kMcg, kBits, 2, Output::kF16);
   ASSERT_TRUE(coresident.has_value());
   EXPECT_GE(*coresident, launch->sm_count());
   const exl3::LinearOperands o{.weights = Linear(Placement::kCudaMalloc, 1),
@@ -680,7 +696,8 @@ TEST_F(Exl3LinearTest, RefusesGridsThatAreNotCoresident) {
   ASSERT_FALSE(refused.has_value());
   EXPECT_EQ(refused.error().error, exl3::KernelError::kRejected);
   EXPECT_TRUE(launch->Gemm(o, {.shape = 2, .blocks = *coresident}).has_value());
-  const auto multi = launch->MultiGemmCoresident(kBits, 2, Output::kF32);
+  const auto multi =
+      launch->MultiGemmCoresident(llmp::format::Codebook::kMcg, kBits, 2, Output::kF32);
   ASSERT_TRUE(multi.has_value());
   EXPECT_EQ(*multi, *coresident);
   Finish();
@@ -879,9 +896,12 @@ TEST_F(Exl3LinearTest, TwoContextsAtTheCoresidentLimitBothComplete) {
                       .m = kRows};
   }
   exl3::LaunchContext& first = *lanes[0].launch;
-  const int gemm_limit = first.GemmCoresident(kBits, 2, Output::kF16).value();
-  const int multi_limit = first.MultiGemmCoresident(kBits, 2, Output::kF16).value();
-  const int gemv_limit = first.GemvCoresident(kBits, Output::kF16, 8, 1).value();
+  const int gemm_limit =
+      first.GemmCoresident(llmp::format::Codebook::kMcg, kBits, 2, Output::kF16).value();
+  const int multi_limit =
+      first.MultiGemmCoresident(llmp::format::Codebook::kMcg, kBits, 2, Output::kF16).value();
+  const int gemv_limit =
+      first.GemvCoresident(llmp::format::Codebook::kMcg, kBits, Output::kF16, 8, 1).value();
   // 896 × 4,864 at tile shape 2 has 1,064 split-K slices and the GEMV's
   // wide configuration 76 column groups: each grid is the most the device
   // holds at once, or the most the problem takes.

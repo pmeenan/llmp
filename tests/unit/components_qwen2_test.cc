@@ -48,7 +48,7 @@ sp::Source Source(bool exl3) {
     }
     fmt::TensorFormat format{.encoding = Encoding::kExl3Trellis,
                              .params = {.k_bits = static_cast<std::uint8_t>(head ? 8 : 4),
-                                        .codebook = fmt::Exl3Codebook::kMcg},
+                                        .codebook = fmt::Codebook::kMcg},
                              .layout = fmt::Layout::kExl3Tiles,
                              .shape = ir::ShapeOf({k, n})};
     for (const auto& [suffix, role] :

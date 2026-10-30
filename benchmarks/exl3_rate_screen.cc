@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Bounded synthetic operator screen for compiled EXL3 MCG rates. Each row
+// Bounded synthetic operator screen for EXL3 MCG and 3inst K2/K3/K4. Each row
 // compares GEMV and occupancy-selected GEMM on identical resident operands;
 // K4 is a control, not a different checkpoint or a quantization-quality oracle.
 #include <cuda_runtime.h>
@@ -47,6 +47,8 @@ class Buffer {
   template <typename T>
   explicit Buffer(const std::vector<T>& values) : Buffer(values.size() * sizeof(T)) {
     Cuda(cudaMemcpy(ptr_, values.data(), bytes_, cudaMemcpyHostToDevice));
+    // Complete pageable-upload DMA before the provider's nonblocking stream.
+    Cuda(cudaStreamSynchronize(nullptr));
   }
   ~Buffer() { Cuda(cudaFree(ptr_)); }
   Buffer(const Buffer&) = delete;
@@ -124,79 +126,86 @@ int main() {
   auto capacity = ex::QueryPackedCapacity(0);
   Require(capacity.has_value(), "query packed capacity");
   std::println(
-      "bits,k,n,rows,gemm_shape,gemm_blocks,gemv_config,gemv_blocks,gemm_us,gemv_us,relative_l2");
-  for (const int bits : {2, 3, 4}) {
-    for (const auto [k, n] : {std::pair{256, 384}, std::pair{1536, 2304}, std::pair{4096, 12288}}) {
-      std::vector<std::uint32_t> words(static_cast<std::size_t>(k) * static_cast<unsigned>(n) *
-                                       static_cast<unsigned>(bits) / 32);
-      std::uint32_t seed = 7919;
-      for (auto& word : words) {
-        seed = seed * 1664525U + 1013904223U;
-        word = seed;
-      }
-      const Buffer codes(words), suh(Halves(static_cast<unsigned>(k), 17)),
-          svh(Halves(static_cast<unsigned>(n), 41));
-      const ex::Weights weights{.trellis = codes.address(),
-                                .suh = suh.address(),
-                                .svh = svh.address(),
-                                .k = k,
-                                .n = n,
-                                .bits = bits};
-      for (const int rows : {1, 4, 8}) {
-        const auto elements = static_cast<std::size_t>(rows) * static_cast<unsigned>(k);
-        const Buffer input(Halves(elements, 101)), scratch(elements * 2),
-            output(static_cast<std::size_t>(rows) * static_cast<unsigned>(n) * 4);
-        const ex::LinearOperands operands{.weights = weights,
-                                          .x = input.address(),
-                                          .a_had = scratch.address(),
-                                          .y = output.address(),
-                                          .output = ex::Output::kF32,
-                                          .m = rows};
-        const auto gemm = ex::DefaultGemmPlan(*capacity, rows, k, n, bits, ex::Output::kF32);
-        const auto gemv = launch->UpstreamGemv(weights, ex::Output::kF32, rows);
-        Require(gemm.has_value() && gemv.has_value(), "plans");
-        const auto run_gemm = [&] { Launch(launch->Gemm(operands, *gemm)); };
-        run_gemm();
-        Cuda(cudaDeviceSynchronize());
-        const auto reference = output.Read();
-        std::array<double, 3> gm{}, gv{};
-        double relative = 0;
-        if (*gemv) {
-          const auto run_gemv = [&] { Launch(launch->Gemv(operands, **gemv)); };
-          run_gemv();
-          Cuda(cudaDeviceSynchronize());
-          const auto actual = output.Read();
-          double norm = 0, error = 0;
-          for (std::size_t i = 0; i < reference.size(); ++i) {
-            norm += static_cast<double>(reference[i]) * reference[i];
-            const double diff = static_cast<double>(actual[i]) - reference[i];
-            error += diff * diff;
-          }
-          relative = std::sqrt(error / norm);
-          Require(std::isfinite(relative) && relative <= 0x1p-8, "GEMV/GEMM numerical control");
-          for (int warm = 0; warm < 10; ++warm) {
-            run_gemm();
-            run_gemv();
-          }
-          for (std::size_t repeat = 0; repeat < gm.size(); ++repeat) {
-            if (repeat % 2 == 0) {
-              gm[repeat] = Measure(run_gemm);
-              gv[repeat] = Measure(run_gemv);
-            } else {
-              gv[repeat] = Measure(run_gemv);
-              gm[repeat] = Measure(run_gemm);
-            }
-          }
-        } else {
-          for (int warm = 0; warm < 10; ++warm) run_gemm();
-          for (auto& value : gm) value = Measure(run_gemm);
+      "codebook,bits,k,n,rows,gemm_shape,gemm_blocks,gemv_config,gemv_blocks,gemm_us,gemv_us,"
+      "relative_l2");
+  for (const auto codebook : {llmp::format::Codebook::kMcg, llmp::format::Codebook::k3Inst}) {
+    for (const int bits : {2, 3, 4}) {
+      for (const auto [k, n] :
+           {std::pair{256, 384}, std::pair{1536, 2304}, std::pair{4096, 12288}}) {
+        std::vector<std::uint32_t> words(static_cast<std::size_t>(k) * static_cast<unsigned>(n) *
+                                         static_cast<unsigned>(bits) / 32);
+        std::uint32_t seed = 7919;
+        for (auto& word : words) {
+          seed = seed * 1664525U + 1013904223U;
+          word = seed;
         }
-        std::ranges::sort(gm);
-        std::ranges::sort(gv);
-        std::println("{},{},{},{},{},{},{},{},{:.3f},{:.3f},{:.7f}", bits, k, n, rows, gemm->shape,
-                     gemm->blocks, *gemv ? (**gemv).config : -1, *gemv ? (**gemv).blocks : 0, gm[1],
-                     gv[1], relative);
-        Finish(*execution, *stream);
+        const Buffer codes(words), suh(Halves(static_cast<unsigned>(k), 17)),
+            svh(Halves(static_cast<unsigned>(n), 41));
+        const ex::Weights weights{.trellis = codes.address(),
+                                  .suh = suh.address(),
+                                  .svh = svh.address(),
+                                  .k = k,
+                                  .n = n,
+                                  .bits = bits,
+                                  .codebook = codebook};
+        for (const int rows : {1, 4, 8}) {
+          const auto elements = static_cast<std::size_t>(rows) * static_cast<unsigned>(k);
+          const Buffer input(Halves(elements, 101)), scratch(elements * 2),
+              output(static_cast<std::size_t>(rows) * static_cast<unsigned>(n) * 4);
+          const ex::LinearOperands operands{.weights = weights,
+                                            .x = input.address(),
+                                            .a_had = scratch.address(),
+                                            .y = output.address(),
+                                            .output = ex::Output::kF32,
+                                            .m = rows};
+          const auto gemm =
+              ex::DefaultGemmPlan(codebook, *capacity, rows, k, n, bits, ex::Output::kF32);
+          const auto gemv = launch->UpstreamGemv(weights, ex::Output::kF32, rows);
+          Require(gemm.has_value() && gemv.has_value(), "plans");
+          const auto run_gemm = [&] { Launch(launch->Gemm(operands, *gemm)); };
+          run_gemm();
+          Cuda(cudaDeviceSynchronize());
+          const auto reference = output.Read();
+          std::array<double, 3> gm{}, gv{};
+          double relative = 0;
+          if (*gemv) {
+            const auto run_gemv = [&] { Launch(launch->Gemv(operands, **gemv)); };
+            run_gemv();
+            Cuda(cudaDeviceSynchronize());
+            const auto actual = output.Read();
+            double norm = 0, error = 0;
+            for (std::size_t i = 0; i < reference.size(); ++i) {
+              norm += static_cast<double>(reference[i]) * reference[i];
+              const double diff = static_cast<double>(actual[i]) - reference[i];
+              error += diff * diff;
+            }
+            relative = std::sqrt(error / norm);
+            Require(std::isfinite(relative) && relative <= 0x1p-8, "GEMV/GEMM numerical control");
+            for (int warm = 0; warm < 10; ++warm) {
+              run_gemm();
+              run_gemv();
+            }
+            for (std::size_t repeat = 0; repeat < gm.size(); ++repeat) {
+              if (repeat % 2 == 0) {
+                gm[repeat] = Measure(run_gemm);
+                gv[repeat] = Measure(run_gemv);
+              } else {
+                gv[repeat] = Measure(run_gemv);
+                gm[repeat] = Measure(run_gemm);
+              }
+            }
+          } else {
+            for (int warm = 0; warm < 10; ++warm) run_gemm();
+            for (auto& value : gm) value = Measure(run_gemm);
+          }
+          std::ranges::sort(gm);
+          std::ranges::sort(gv);
+          std::println("{},{},{},{},{},{},{},{},{},{:.3f},{:.3f},{:.7f}",
+                       ex::UpstreamCodebook(codebook), bits, k, n, rows, gemm->shape, gemm->blocks,
+                       *gemv ? (**gemv).config : -1, *gemv ? (**gemv).blocks : 0, gm[1], gv[1],
+                       relative);
+          Finish(*execution, *stream);
+        }
       }
     }
   }

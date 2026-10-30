@@ -1215,8 +1215,11 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
       if (!queried) return std::unexpected(queried.error());
       gemv = *queried;
       std::ostringstream receipt;
-      for (std::size_t rate = 0; rate < llmp::kernels::exl3::kGemvRates.size(); ++rate) {
-        receipt << "K=" << llmp::kernels::exl3::kGemvRates[rate] << '\n';
+      for (std::size_t rate = 0; rate < llmp::kernels::exl3::kGemvVariants.size(); ++rate) {
+        receipt << "cb="
+                << llmp::kernels::exl3::UpstreamCodebook(
+                       llmp::kernels::exl3::kGemvVariants[rate].codebook)
+                << " K=" << llmp::kernels::exl3::kGemvVariants[rate].bits << '\n';
         for (const auto& output : gemv->blocks[rate])
           for (const auto& rows : output)
             for (const auto blocks : rows) receipt << blocks << '\n';

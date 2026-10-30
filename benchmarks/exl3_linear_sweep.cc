@@ -462,6 +462,7 @@ class Sweep {
       linear.weights.k = std::stoi(fields[0]);
       linear.weights.n = std::stoi(fields[1]);
       linear.weights.bits = std::stoi(fields[2]);
+      linear.weights.codebook = llmp::format::Codebook::kMcg;
       linear.output = fields[3] == "F32" ? Output::kF32 : Output::kF16;
       const bool bias = fields[4] == "1";
       std::string record = std::format(R"({{"linear": "{}")", name);
