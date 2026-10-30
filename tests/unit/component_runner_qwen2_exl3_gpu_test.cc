@@ -1176,7 +1176,11 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
       ASSERT_TRUE(resource.emplace(std::pair{weight.ref, role}, *found).second);
     }
   }
-  const auto parsed_policy = pl::ParsePolicy(mapping.policies.front().text);
+  // These two sealed-legacy diagnostics reproduce their historical recipe.
+  // Current-policy numerics belong to the corpus/lifecycle controls below and
+  // concurrent serving belongs to DenseDecoderServingGpu, never this oracle.
+  const auto parsed_policy = pl::ParsePolicy(!corpus && !lifecycle ? "max_decode_rows 1\n"
+                                                                   : mapping.policies.front().text);
   ASSERT_TRUE(parsed_policy.has_value()) << parsed_policy.error();
   const pl::Policy policy = *parsed_policy;
   std::string scratch = Env("LLMP_TEST_SCRATCH");

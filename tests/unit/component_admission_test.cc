@@ -488,8 +488,8 @@ TEST_F(ComponentAdmissionTest, AliasQ8KvEncodingKeepsTheAdmittedNumericalIdentit
   const auto funder = NumericalFunder(owner);
   const auto semantic = model.Digest();
   const auto bind = [&](const sp::ModelSpec& projected) {
-    return rt::AdmittedNumerics(projected, source, origins, semantic,
-                                {.context = 8192, .slots = 4}, 0, NumericalDevice(), funder);
+    return rt::AdmittedNumerics(projected, source, origins, semantic, {.context = 8192, .slots = 4},
+                                0, NumericalDevice(), funder);
   };
   auto encoded = model;
   const auto bytes = llmp::components::KvCacheEncodingBytes(encoded, fm::Encoding::kQ8_0);
@@ -1389,11 +1389,16 @@ TEST(ComponentAdmissionQwen2Test, FullStoredTargetPreservesProfilePolicyAndClose
   const auto admitted = rt::CheckComponentAdmission(model, source, origins);
   ASSERT_TRUE(admitted) << (admitted ? "" : admitted.error());
   EXPECT_TRUE(rt::OnComponentEngine("qwen2"));
-  auto policy = rt::ComponentAdmissionPolicy(model, source, origins, {.context = 8192, .slots = 1});
+  auto policy = rt::ComponentAdmissionPolicy(model, source, origins, {.context = 8192, .slots = 4});
   ASSERT_TRUE(policy) << (policy ? "" : policy.error());
-  EXPECT_TRUE(policy->text.contains("max_decode_rows 1"));
-  // The stored stage context bounds it; the approval's one owner is a
-  // default an override passes.
+  EXPECT_TRUE(policy->text.contains("max_decode_rows 16\n"));
+  EXPECT_FALSE(policy->owners_alone);
+  EXPECT_TRUE(policy->capture_ahead);
+  const auto* approval = rt::FindApproval(source.architecture, origins);
+  ASSERT_NE(approval, nullptr);
+  EXPECT_TRUE(rt::WithinApprovedEnvelope(*approval, {.context = 8192, .slots = 4}));
+  EXPECT_FALSE(rt::WithinApprovedEnvelope(*approval, {.context = 8192, .slots = 5}));
+  // The stored stage context bounds it; owner defaults remain overridable.
   EXPECT_EQ(rt::ComponentAdmissionPolicy(model, source, origins, {.context = 8193, .slots = 1})
                 .has_value(),
             model.stages.front().context >= 8193);
@@ -1441,9 +1446,15 @@ TEST(ComponentAdmissionQwen2Exl3Test,
     const auto admitted = rt::CheckComponentAdmission(model, source, origins);
     ASSERT_TRUE(admitted) << (admitted ? "" : admitted.error());
     auto policy =
-        rt::ComponentAdmissionPolicy(model, source, origins, {.context = 8192, .slots = 1});
+        rt::ComponentAdmissionPolicy(model, source, origins, {.context = 8192, .slots = 4});
     ASSERT_TRUE(policy) << (policy ? "" : policy.error());
-    EXPECT_TRUE(policy->text.contains("max_decode_rows 1"));
+    EXPECT_TRUE(policy->text.contains("max_decode_rows 16\n"));
+    EXPECT_FALSE(policy->owners_alone);
+    EXPECT_TRUE(policy->capture_ahead);
+    const auto* approval = rt::FindApproval(source.architecture, origins);
+    ASSERT_NE(approval, nullptr);
+    EXPECT_TRUE(rt::WithinApprovedEnvelope(*approval, {.context = 8192, .slots = 4}));
+    EXPECT_FALSE(rt::WithinApprovedEnvelope(*approval, {.context = 8192, .slots = 5}));
     for (unsigned mutation = 0; mutation != 6; ++mutation) {
       auto changed_model = model;
       auto changed_source = source;

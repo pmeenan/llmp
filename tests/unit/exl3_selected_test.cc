@@ -539,6 +539,7 @@ TEST(Exl3SelectedTest, SharedGraphKeepsEveryWeightPartAndExactSelectedOperation)
   ASSERT_TRUE(state.has_value()) << state.error();
   auto policy = pl::ParsePolicy(mapping.policies.front().text);
   ASSERT_TRUE(policy.has_value()) << policy.error();
+  ASSERT_EQ(policy->vector_rows, 16U);
   kg::DeviceChoices choices;
   choices.mul_mat = [](const ggml_tensor*) -> std::expected<kg::MulMatPath, kg::KernelFailure> {
     return kg::MulMatPath::kCublas;
@@ -549,7 +550,7 @@ TEST(Exl3SelectedTest, SharedGraphKeepsEveryWeightPartAndExactSelectedOperation)
   std::vector<std::string> preferred;
   for (const auto& implementation : (*native)->Implementations())
     preferred.push_back(implementation.name);
-  for (const auto rows : {1U, 3U, 7U, 8U, 32U, 33U, 144U, 145U, 1023U, 1024U}) {
+  for (const auto rows : {1U, 3U, 7U, 8U, 16U, 17U, 32U, 33U, 144U, 145U, 1023U, 1024U}) {
     SCOPED_TRACE(rows);
     const pl::StepShape shape{.phase = (rows <= 8) ? pl::Phase::kScore : pl::Phase::kPrefill,
                               .segments = {{.slot = 0,
@@ -610,8 +611,15 @@ TEST(Exl3SelectedTest, SharedGraphKeepsEveryWeightPartAndExactSelectedOperation)
         EXPECT_EQ(sources, 5U);  // four physical parts and the activation
       }
     }
-    for (const auto& selected : lowered->plan.steps)
-      attention += selected.implementation == "ggml.flash_attn_ext.vec";
+    // The shared policy keeps vector attention through 16 rows, then selects
+    // common MMA. Count the operation independently so a missing or unexpected
+    // attention implementation cannot satisfy the 24-layer contract.
+    for (const auto& selected : lowered->plan.steps) {
+      if (selected.operation != ir::Primitive(ir::Op::kAttention)) continue;
+      ++attention;
+      EXPECT_EQ(selected.implementation,
+                rows <= 16 ? "ggml.flash_attn_ext.vec" : "ggml.flash_attn_ext.mma_common");
+    }
     for (const auto& leaf : lowered->leaves) parts += leaf.part.has_value();
     EXPECT_EQ(pairs, rows > 32 ? 0U : 24U);
     EXPECT_EQ(products, 169U);

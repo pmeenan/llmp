@@ -1264,7 +1264,7 @@ in the table below describe the historical implementations.
 | --- | --- | --- |
 | Architecture | `qwen2` (`spec/mappings/dense.*`), GGML FP16 | `qwen2` with EXL3 linears (same mapping) |
 | Checkpoint | `Qwen/Qwen2.5-0.5B-Instruct-GGUF@9217f5db` `qwen2.5-0.5b-instruct-fp16.gguf` ([pins](experiments/first-slice/pins.json)) | `blockblockblock/Qwen2.5-0.5B-Instruct-exl3-4.0bpw@7009334d` and `-4.5bpw@030d3a41` ([pins](experiments/exl3-reference/pins.json)) |
-| Artifact | v0 `b93cdc32…`; v1 `864ec30c…` | v0 `6e96e499…` / `00d77caf…` ([artifact-layout](experiments/artifact-layout/README.md)); v1 `4b995657…` / `a27ae586…` |
+| Artifact | v0 `b93cdc32…`; v1 `864ec30c…` | v0 `6e96e499…` / `00d77caf…` ([artifact-layout](experiments/artifact-layout/README.md)); v1 `e931b03c…` / `d772b542…` ([sampling refresh](experiments/m35-generic-import/exl3-sampling-refresh.md)) |
 | v0 against v1 | bit-identical ([v1 equivalence](experiments/m36-numerical-audit/v1-equivalence.md)) | bit-identical (same) |
 | Template | `d5495a1e5db0611132a97e46a65dbb64a642a499421228b9c8b93229097fa9a4`, the GGUF's `tokenizer.chat_template` ([first-slice](first-slice.md)), through the interpreter | `cd8e9439f0570856fd70470bf8889ebd8b5d1107207f67a5efb46e342330527f`, `tokenizer_config.json`'s `chat_template`, both rates ([runtime.json](experiments/exl3-reference/runtime.json)), through the interpreter |
 | Tokenizer | the GGUF's Qwen2 BPE | `tokenizer.json` |
@@ -1273,8 +1273,21 @@ in the table below describe the historical implementations.
 | Verified | bit-identical to the FP16 bridge (llama.cpp's GGML rebuilt with llmpalooza's SDK) on all four arms, resident and paged, evicted, restored and relocated ([P2](experiments/backend-proof-p2/README.md), [aggregate](experiments/backend-proof/README.md)); served through `rt::Server` (`dense_decoder_serving_gpu_test`: multi-row prompt scoring, greedy decode, idle state spill, zero-step restore, bit-identical state image and continuation) | every linear byte-equal to ExLlamaV3 `6b84a21b` at a forced plan; end to end within Tier C's bounds; paged and restored bit-identical ([P3](experiments/backend-proof-p3/README.md)); served through `rt::Server` (`dense_decoder_serving_gpu_test`: multi-row prompt scoring, greedy decode, idle state spill, zero-step restore, bit-identical state image and continuation) |
 | Known divergences | the GGUF's template differs from the base checkpoint's, and its context from the base's 32,768 | ExLlamaV3's autotuner is part of its numerical plan; the oracle runs a frozen tuning cache ([P0](experiments/backend-proof-p0/README.md)) |
 
-Resident speed against each fixture's reference (BP-F3) is M5's, under
-D-085; not measured.
+**Concurrent batching (U7e, 2026-10-30):** all three formats use the shared
+dense policy and qualify up to four owners within the existing 8,192-token
+approval. C1/C2/C4 controls check distinct ragged histories, solo greedy agreement,
+actual joined execution, spill/restore and continuation. A held-out 802-target
+likelihood pair per format passes the declared numerical bounds; refreshed EXL3
+lifecycle pins retain exact same-plan state/continuation checks. This is bounded
+short-context evidence, not full-context quality qualification.
+
+The [same-format C1/C2/C4 screen](experiments/m35-u7e-qwen2/README.md) measures
+real production batching and preserves C1 decode speed against the current
+single-owner baseline. Competitive end-to-end performance remains open: FP16
+C2/C4 wall throughput is 15.0%/22.7% below llama.cpp on the short workload;
+EXL3's resident-ID ExLlamaV3 comparator is substantially faster, with the
+HTTP/tokenization boundary difference and explicit no-prefix-reuse reference
+policy recorded. No broad speed parity claim follows from the batching gain.
 
 ## Pinned, not run by llmpalooza
 

@@ -9,7 +9,7 @@
 // - multi-row prompt scoring through BeginScoringPrompt and RunPromptWave,
 //   verifying published row indices advance per row;
 // - prompt prefill and greedy generation (two-owner joined decode waves for
-//   Llama 3.2 1B, single-owner waves for Qwen2);
+//   Llama 3.2 1B, one/two/four-owner waves for Qwen2 FP16 and both EXL3 rates);
 // - idle state spill, zero-step restore, bit-identical state image before
 //   spill and after restore, and continuation without recomputing history.
 
@@ -61,11 +61,18 @@ struct Profile {
   std::uint32_t choices = 0;
 };
 
-constexpr std::array<Profile, 4> kProfiles{{
+constexpr std::array<Profile, 11> kProfiles{{
     {"Llama32_1B_Q8_0", "llama32-1b-q8_0", 128256, 2, true, 0},
     {"Llama32_1B_Q4_K_M", "llama32-1b-q4_k_m", 128256, 2, true, 0},
-    {"Qwen2_FP16", "qwen2-fp16", 151936, 1, false, 0},
-    {"Qwen2_EXL3_4_0", "qwen2-exl3-4.0", 151936, 1, false, 151665},
+    {"Qwen2_FP16_C1", "qwen2-fp16", 151936, 1, false, 0},
+    {"Qwen2_FP16_C2", "qwen2-fp16", 151936, 2, true, 0},
+    {"Qwen2_FP16_C4", "qwen2-fp16", 151936, 4, true, 0},
+    {"Qwen2_EXL3_4_0_C1", "qwen2-exl3-4.0", 151936, 1, false, 151665},
+    {"Qwen2_EXL3_4_0_C2", "qwen2-exl3-4.0", 151936, 2, true, 151665},
+    {"Qwen2_EXL3_4_0_C4", "qwen2-exl3-4.0", 151936, 4, true, 151665},
+    {"Qwen2_EXL3_4_5_C1", "qwen2-exl3-4.5", 151936, 1, false, 151665},
+    {"Qwen2_EXL3_4_5_C2", "qwen2-exl3-4.5", 151936, 2, true, 151665},
+    {"Qwen2_EXL3_4_5_C4", "qwen2-exl3-4.5", 151936, 4, true, 151665},
 }};
 
 bool Finite(std::span<const float> row, std::size_t width) {
@@ -75,7 +82,7 @@ bool Finite(std::span<const float> row, std::size_t width) {
 std::vector<std::int32_t> Tokens(std::uint32_t owner, std::size_t rows) {
   constexpr std::array<std::int32_t, 6> seed{2, 818, 5279, 529, 7001, 563};
   std::vector<std::int32_t> out(rows);
-  for (std::size_t i = 0; i < rows; ++i) out[i] = seed[(i + owner * 3 + i / 7) % seed.size()];
+  for (std::size_t i = 0; i < rows; ++i) out[i] = seed[(i + owner + i / 7) % seed.size()];
   return out;
 }
 
@@ -89,10 +96,10 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
     bool operator==(const State&) const = default;
   };
   struct Result {
-    std::array<std::vector<float>, 2> heads, continued;
-    std::array<rt::Generation, 2> generated;
-    std::array<std::vector<std::int32_t>, 2> histories, continued_histories;
-    std::array<State, 2> state, restored, resumed;
+    std::array<std::vector<float>, 4> heads, continued;
+    std::array<rt::Generation, 4> generated;
+    std::array<std::vector<std::int32_t>, 4> histories, continued_histories;
+    std::array<State, 4> state, restored, resumed;
   };
   struct CloseFile {
     void operator()(std::FILE* file) const {
@@ -108,11 +115,13 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
     std::string native_id;
     std::unique_ptr<rt::Server> server;
     Result result;
+    std::array<rt::Generation, 4> solo;
+    std::array<std::vector<float>, 4> solo_heads;
     rt::GenerateOptions generate;
-    std::array<std::vector<std::int32_t>, 2> prompts;
-    std::array<std::unique_ptr<rt::Llm::PromptSession>, 2> sessions;
-    std::array<std::unique_ptr<rt::Llm::GenerationSession>, 2> generations;
-    std::array<std::vector<std::int32_t>, 2> continuation;
+    std::array<std::vector<std::int32_t>, 4> prompts;
+    std::array<std::unique_ptr<rt::Llm::PromptSession>, 4> sessions;
+    std::array<std::unique_ptr<rt::Llm::GenerationSession>, 4> generations;
+    std::array<std::vector<std::int32_t>, 4> continuation;
   };
   std::unique_ptr<Lifetime> life = std::make_unique<Lifetime>();
   rt::Llm* model = nullptr;
@@ -202,7 +211,7 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
   }
 
   rt::Status Select() {
-    std::array<rt::Llm::Branch*, 2> branches{};
+    std::array<rt::Llm::Branch*, 4> branches{};
     for (std::uint32_t owner = 0; owner < profile().slots; ++owner) {
       auto branch = model->branch(owner);
       if (!branch) return std::unexpected(branch.error());
@@ -275,7 +284,7 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
   rt::Status Prompts(Result& out) {
     const std::uint32_t slots = profile().slots;
     for (std::uint32_t owner = 0; owner < slots; ++owner) {
-      life->prompts[owner] = Tokens(owner, 7);
+      life->prompts[owner] = Tokens(owner, 7 + owner);
       if (auto cleared = Branch(owner).Clear(); !cleared) return cleared;
       auto begun = Branch(owner).BeginPrompt(life->prompts[owner]);
       if (!begun) return std::unexpected(begun.error());
@@ -287,14 +296,14 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
     }
     while (std::ranges::any_of(std::span(life->sessions).first(slots),
                                [](const auto& s) { return !s->done(); })) {
-      std::array<rt::Llm::PromptSession*, 2> active{};
+      std::array<rt::Llm::PromptSession*, 4> active{};
       std::size_t count = 0;
       for (std::uint32_t owner = slots; owner > 0; --owner) {
         auto* session = life->sessions[owner - 1].get();
         if (!session->done() && (count == 0 || active[0]->CanJoin(*session)))
           active[count++] = session;
       }
-      const std::array<rt::PrefillGoOn, 2> callbacks{};
+      const std::array<rt::PrefillGoOn, 4> callbacks{};
       if (auto run = model->RunPromptWave(std::span(active).first(count),
                                           std::span(callbacks).first(count));
           !run) {
@@ -315,6 +324,31 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
     return FinishSessions();
   }
 
+  rt::Status SoloControls() {
+    for (std::uint32_t owner = 0; owner < profile().slots; ++owner) {
+      if (auto cleared = Branch(owner).Clear(); !cleared) return cleared;
+      const auto prompt = Tokens(owner, 7 + owner);
+      auto begun = Branch(owner).BeginPrompt(prompt);
+      if (!begun) return std::unexpected(begun.error());
+      life->sessions[owner] = std::move(*begun);
+      while (!life->sessions[owner]->done()) {
+        if (auto run = life->sessions[owner]->Advance(); !run) {
+          uncertain = true;
+          return run;
+        }
+      }
+      life->solo_heads[owner] = life->sessions[owner]->last();
+      if (auto finished = FinishSessions(); !finished) return finished;
+      auto generated =
+          Branch(owner).Generate(life->solo_heads[owner], life->generate, life->solo[owner]);
+      if (!generated) {
+        uncertain = true;
+        return generated;
+      }
+    }
+    return {};
+  }
+
   rt::Status GenerateWaves(Result& out) {
     const std::uint32_t slots = profile().slots;
     if (profile().joined_decode &&
@@ -330,7 +364,7 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
     }
     uncertain = true;
     for (std::uint32_t wave = 0; wave < 3; ++wave) {
-      std::array<rt::Llm::GenerationSession*, 2> active{};
+      std::array<rt::Llm::GenerationSession*, 4> active{};
       for (std::uint32_t i = 0; i < slots; ++i) {
         if (life->generations[i]->done())
           return std::unexpected("generation ended before three steps");
@@ -349,7 +383,7 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
     if (profile().joined_decode &&
         (after.joined_waves != before.joined_waves + 3 ||
          after.joined_units != before.joined_units + 3 * slots || ExecutedSteps() != executed + 3))
-      return std::unexpected("two-owner requests were not three actual joined decode steps");
+      return std::unexpected("requests were not three actual joined decode steps");
     if (auto finished = FinishSessions(); !finished) return finished;
     uncertain = false;
     return {};
@@ -447,6 +481,8 @@ TEST_P(DenseDecoderServingGpu, ServesPromptsScoringWavesSpillAndRestoreOnSharedE
   ASSERT_TRUE(started) << (started ? "" : started.error());
   const auto scored = CheckMultiRowScoring();
   ASSERT_TRUE(scored) << (scored ? "" : scored.error());
+  const auto controlled = SoloControls();
+  ASSERT_TRUE(controlled) << (controlled ? "" : controlled.error());
   auto& out = life->result;
   const auto prompted = Prompts(out);
   ASSERT_TRUE(prompted) << (prompted ? "" : prompted.error());
@@ -455,6 +491,7 @@ TEST_P(DenseDecoderServingGpu, ServesPromptsScoringWavesSpillAndRestoreOnSharedE
   const std::uint32_t slots = profile().slots;
   std::uint64_t spill_bytes = 0;
   for (std::uint32_t owner = 0; owner < slots; ++owner) {
+    EXPECT_EQ(out.generated[owner].tokens, life->solo[owner].tokens) << "owner " << owner;
     ASSERT_EQ(out.generated[owner].tokens.size(), 4U);
     ASSERT_EQ(out.generated[owner].logits.size(), 4U);
     ASSERT_EQ(out.generated[owner].steps, 3U);
@@ -500,6 +537,7 @@ TEST_P(DenseDecoderServingGpu, ServesPromptsScoringWavesSpillAndRestoreOnSharedE
   }
 }
 
-INSTANTIATE_TEST_SUITE_P(Canaries, DenseDecoderServingGpu, ::testing::Values(0U, 1U, 2U, 3U),
+INSTANTIATE_TEST_SUITE_P(Canaries, DenseDecoderServingGpu,
+                         ::testing::Range(std::size_t{0}, kProfiles.size()),
                          [](const auto& info) { return kProfiles.at(info.param).name; });
 }  // namespace

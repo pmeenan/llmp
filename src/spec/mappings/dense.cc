@@ -221,12 +221,6 @@ constexpr std::array<std::string_view, 3> kDenseHfNulls{"rope_scaling", "rope_pa
       FromTensor("attention", "qkv_bias", "model.layers.0.self_attn.q_proj.bias"), \
       Flag("attention", "qkv_bias", false)
 
-// Qwen2's single-slot policy preserves the frozen v1 digests of the approved
-// Qwen2.5-0.5B GGUF and EXL3 fixtures (no capture/row-invariance claim is made
-// for EXL3).
-constexpr std::array kQwen2Policies = {
-    PolicyRule{.text = "max_decode_rows 1\n", .owners_alone = true, .capture_ahead = false},
-};
 constexpr std::array kQwen2Params{
     LLMP_DENSE_DECODER_CORE_PARAMS(Transform::kNone, "neox"),
     Real("attention", "rope_scale", 1.0),
@@ -297,7 +291,7 @@ constexpr Mapping kQwen2Mapping{
     .slots = kSlots,
     .tensors = kGgufTensors,
     .params = kQwen2Params,
-    .policies = kQwen2Policies,
+    .policies = kDensePolicies,
     .containers = kContainers,
     .dialects = kQwen2Dialects,
 };

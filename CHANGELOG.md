@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Qwen2 FP16 and EXL3 4.0/4.5 now batch concurrent requests on the shared
+  dense-decoder policy, with bounded C1/C2/C4 state, quality and speed controls
+  ([results and remaining comparator gaps](docs/experiments/m35-u7e-qwen2/README.md)).
+
 - A `wave_read_buckets` model setting (default 0, unchanged behaviour) rounds
   each step's state reads geometrically, cutting a 262K-context decode's
   distinct plans and graphs from about 1,024 to about 36 at 4 classes per

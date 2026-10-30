@@ -601,11 +601,15 @@ D-122).
         (`components/attention.cc`); the MXFP8 scale swizzle done once at
         import and recorded as a layout (D-108, D-113), not on every prefill
         step.
-      - **U7e:** Qwen2 batches: remove its single-owner policy
-        (`max_decode_rows 1`, `owners_alone`, kept to preserve frozen v1
-        digests) and re-pin the digests (rule 11: every model batches, speed
-        over bit-exactness); record any remaining single-owner envelopes
-        (Gemma 4 outside its envelope) as exceptions with their reason.
+      - **U7e (complete 2026-10-30):** Qwen2 uses the shared dense policy;
+        FP16 and EXL3 4.0/4.5 execute actual C1/C2/C4 waves with distinct
+        ragged histories, solo greedy controls and exact spill/restore.
+        Four-owner approvals retain the existing context envelope; production
+        EXL3 digests were re-pinned after a passing held-out likelihood check.
+        Short C4 decode improves 2.3–3.2 times over the single-owner baseline;
+        same-format comparator measurements still show end-to-end gaps.
+        Gemma 4's wider single-owner fallbacks and their reasons remain
+        explicit ([results and scope](experiments/m35-u7e-qwen2/README.md)).
       **Exit:** a capability test on a synthetic non-reference shape takes
       each formerly whitelisted fast path; the lint passes; the M3.6 speed
       rows hold; the format coverage report lists a device path for every
