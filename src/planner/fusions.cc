@@ -2270,6 +2270,10 @@ std::optional<Match> BlockSparseAttentionMatch(const MatchContext& c, NodeId anc
     ir::TensorDesc qv = qid;
     if (qi_view.valid()) {
       qv.format.shape = ir::ShapeOf({qid.ne(0), qid.ne(1), t});
+      // Query the exact packed owner view emitted below, including its
+      // singleton stride and offset, rather than the joined source's extent.
+      qv.nb[3] = qid.nb[2] * t;
+      qv.view_offset += qi_offset;
     }
     sd[3] = &qv;
     sd[4] = &kv;

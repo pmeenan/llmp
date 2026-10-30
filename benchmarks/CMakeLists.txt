@@ -84,6 +84,14 @@ if(LLMP_CUDA)
   target_link_options(llmp_gdn_gates_bench PRIVATE
     "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
 
+  add_executable(llmp_qsa_indexer_bench qsa_indexer_bench.cc)
+  target_include_directories(llmp_qsa_indexer_bench SYSTEM PRIVATE
+    "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(llmp_qsa_indexer_bench PRIVATE llmp_ggml_kernels
+    llmp_cuda_device_memory llmp_warnings)
+  target_link_options(llmp_qsa_indexer_bench PRIVATE
+    "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
+
   add_executable(llmp_sinkhorn_bench sinkhorn_bench.cc)
   target_include_directories(llmp_sinkhorn_bench SYSTEM PRIVATE
     "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")

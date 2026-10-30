@@ -2180,9 +2180,8 @@ std::uint32_t HostOrderKey(float f) {
 // best in (key descending, cell ascending) order, then ascending, then -1.
 std::vector<std::int32_t> SelectCells(const std::vector<float>& q, const std::vector<float>& keys,
                                       std::int64_t r, std::int64_t pos, std::int64_t ratio,
-                                      std::int64_t width, std::int64_t row) {
-  constexpr std::int64_t d = 128;
-  constexpr std::int64_t heads = 4;
+                                      std::int64_t width, std::int64_t row, std::int64_t d = 128,
+                                      std::int64_t heads = 4) {
   const std::int64_t own = (pos + 1) / ratio;
   std::vector<std::uint32_t> block_key(static_cast<std::size_t>(own));
   for (std::int64_t b = 0; b < own; ++b) {
@@ -2295,6 +2294,121 @@ TEST_F(Qwen38FastTest, QsaTopKKeepsTheBestCellsTiesToTheLowerCell) {
       }
     }
     EXPECT_EQ(wrong, 0U);
+  }
+}
+
+// Tail dimensions, non-reference head counts, both sides of the old vector
+// threshold, and selection across tile boundaries. Exact binary operands make
+// the independent FP64 ranking an unambiguous oracle for the F32 accumulation.
+TEST_F(Qwen38FastTest, GenericQsaIndexerMatchesReferenceAndChangedInputCapture) {
+  for (const auto [d, heads, t, blocks] : {std::array<std::int64_t, 4>{1, 1, 1, 41},
+                                           {33, 3, 3, 83},
+                                           {96, 7, 17, 129},
+                                           {160, 5, 20, 257},
+                                           {513, 2, 2, 8193},
+                                           {640, 5, 3, 65}}) {
+    SCOPED_TRACE(std::format("d={} heads={} t={} blocks={}", d, heads, t, blocks));
+    constexpr std::int64_t ratio = 4, width = 7;
+    const auto row = kg::QsaTopKRow(width);
+    const kg::QsaTopKLayout layout{
+        .t = t, .n_blocks = blocks, .width = width, .ratio = ratio, .d = d, .heads = heads};
+    ASSERT_TRUE(layout.valid());
+    std::vector<float> queries(static_cast<std::size_t>(d * heads * t));
+    std::vector<float> keys(static_cast<std::size_t>(d * blocks));
+    for (std::size_t i = 0; i < keys.size(); ++i)
+      keys[i] = static_cast<float>(static_cast<int>((i * 17 + i / 7) % 19) - 9) * 0.5F;
+    auto* q = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, d, heads, t), queries);
+    auto* k = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, d, blocks), ToBf16(keys));
+    // An actual canonical indexed store is the dependency for arbitrary d;
+    // the bounded native RoPE pool is deliberately not used for tail shapes.
+    auto* stored = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, d, blocks), ToBf16(keys));
+    std::vector<std::int64_t> ids(static_cast<std::size_t>(blocks));
+    std::iota(ids.begin(), ids.end(), 0);
+    auto* id = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I64, blocks), ids);
+    auto* update = ggml_set_rows(c(), k, stored, id);
+    std::vector<std::int32_t> positions(static_cast<std::size_t>(4 * t));
+    for (std::int64_t r = 0; r < t; ++r)
+      for (std::int64_t section = 0; section < 4; ++section)
+        positions[static_cast<std::size_t>(section * t + r)] =
+            static_cast<std::int32_t>(r == 0 ? 0 : blocks * ratio - 2);
+    auto* pos = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I32, 4 * t), positions);
+    auto* output = kg::QsaTopK(c(), q, k, pos, update, blocks, width, ratio);
+    const auto bytes = ggml_nbytes(output);
+    const auto guarded = Allocate(bytes + 512);
+    TensorArena::Bind(output, guarded + 256);
+    kg::BindViews(kg::GraphOrder(std::array{output}));
+    ASSERT_TRUE(kg::CheckQsaTopK(output));
+    EXPECT_EQ(kg::PlanQsaTopK(output), layout.bytes());
+    EXPECT_EQ(layout.pairs() - layout.query(),
+              kg::QsaTopKLayout::Align(static_cast<std::uint64_t>(t * d * heads * 2)));
+    auto short_launch = LaunchContext::Create(
+        0, *execution_, stream_,
+        {.base = Allocate(layout.bytes()), .size = Bytes(layout.bytes() - 1)});
+    ASSERT_TRUE(short_launch);
+    EXPECT_FALSE(kg::RunQsaTopK(**short_launch, output));
+    auto paid_launch = LaunchContext::Create(
+        0, *execution_, stream_, {.base = Allocate(layout.bytes()), .size = Bytes(layout.bytes())});
+    ASSERT_TRUE(paid_launch);
+    ASSERT_TRUE(kg::RunQsaTopK(**paid_launch, output));
+    Finish();
+    auto captured = (*paid_launch)->Capture([&](LaunchContext& context) {
+      return kg::RunQsaTopK(context, output);
+    });
+    ASSERT_TRUE(captured);
+    for (const int frame : {0, 1, 2}) {
+      for (std::size_t i = 0; i < queries.size(); ++i)
+        queries[i] =
+            frame == 0
+                ? 0.0F
+                : static_cast<float>(
+                      static_cast<int>((i * static_cast<std::size_t>(13 + frame) + i / 3) % 7) -
+                      3) *
+                      0.5F;
+      ASSERT_EQ(cudaMemcpy(q->data, queries.data(), ggml_nbytes(q), cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      ASSERT_TRUE((*paid_launch)->Launch(*captured));
+      Finish();
+      const auto got = Download<std::int32_t>(output);
+      for (std::int64_t r = 0; r < t; ++r) {
+        const auto want = SelectCells(queries, keys, r, positions[static_cast<std::size_t>(r)],
+                                      ratio, width, row, d, heads);
+        EXPECT_TRUE(std::equal(want.begin(), want.end(), got.begin() + r * row));
+      }
+      std::array<std::uint8_t, 256> before{}, after{};
+      ASSERT_EQ(
+          cudaMemcpy(before.data(), reinterpret_cast<void*>(guarded), 256, cudaMemcpyDeviceToHost),
+          cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(after.data(), reinterpret_cast<void*>(guarded + 256 + bytes), 256,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_TRUE(std::ranges::all_of(before, [](auto v) { return v == 0x7B; }));
+      EXPECT_EQ(before, after);
+    }
+    // Live descriptor, alias and stale-view guards are shared with legacy.
+    for (auto* tensor : {q, k, pos, output}) {
+      const auto saved = *tensor;
+      tensor->nb[3] += 4;
+      EXPECT_FALSE(kg::CheckQsaTopK(output));
+      *tensor = saved;
+      tensor->data = static_cast<char*>(tensor->data) + 1;
+      EXPECT_FALSE(kg::CheckQsaTopK(output));
+      *tensor = saved;
+    }
+    const auto saved = *output;
+    output->data = q->data;
+    EXPECT_FALSE(kg::CheckQsaTopK(output));
+    *output = saved;
+    auto* q_view = ggml_view_3d(c(), q, d, heads, t, q->nb[1], q->nb[2], 0);
+    output->src[0] = q_view;
+    ASSERT_TRUE(kg::CheckQsaTopK(output));
+    q_view->data = static_cast<char*>(q_view->data) + 16;
+    EXPECT_FALSE(kg::CheckQsaTopK(output));
+    q_view->data = q->data;
+    --q->ne[2];
+    EXPECT_FALSE(kg::CheckQsaTopK(output));
+    ++q->ne[2];
+    output->src[0] = q;
   }
 }
 

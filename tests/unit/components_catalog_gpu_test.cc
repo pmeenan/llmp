@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <map>
 #include <memory>
 #include <optional>
@@ -37,6 +38,7 @@
 #include "components/spatial.h"
 #include "components/step.h"
 #include "execution/registry.h"
+#include "expected_error.h"
 #include "format/encoding.h"
 #include "ggml.h"
 #include "ir/graph.h"
@@ -45,6 +47,7 @@
 #include "kernels/ggml/executor.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/launch.h"
+#include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/lower.h"
 #include "kernels/reference/decode.h"
 #include "kernels/reference/exec.h"
@@ -244,7 +247,7 @@ class CatalogGpuEnvironment {
   std::unique_ptr<ex::Registry> registry_;
 };
 
-void RunCatalogTokenGpuCase(const CatalogTokenCase& tc) {
+void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = false) {
   auto& env = CatalogGpuEnvironment::Instance();
   DeviceBufferScope mem{env.execution(), env.stream(), {}};
 
@@ -316,6 +319,7 @@ void RunCatalogTokenGpuCase(const CatalogTokenCase& tc) {
   }
 
   std::map<ir::StateRef, std::pair<std::uint64_t, std::size_t>> state_addrs;
+  std::map<ir::StateRef, std::vector<std::byte>> initial_state;
   std::map<std::uint8_t, std::vector<std::vector<double>>> ref_state;
   for (const StepState& st : graph->step.state) {
     const std::uint8_t slot = tc.shape.segments.at(st.ref.segment).slot;
@@ -335,6 +339,7 @@ void RunCatalogTokenGpuCase(const CatalogTokenCase& tc) {
     const std::uint64_t addr = mem.Allocate(state_bytes.size());
     mem.Upload(addr, state_bytes);
     state_addrs[st.ref] = {addr, state_bytes.size()};
+    if (check_qsa) initial_state[st.ref] = {state_bytes.begin(), state_bytes.end()};
   }
   for (const planner::Segment& s : tc.shape.segments) {
     io.segments.push_back(
@@ -467,6 +472,31 @@ void RunCatalogTokenGpuCase(const CatalogTokenCase& tc) {
   ASSERT_TRUE(lowered.has_value())
       << tc.ref.kind << " (" << tc.label << "): " << lowered.error().detail;
 
+  if (check_qsa) {
+    std::size_t selections = 0;
+    for (const auto& operation : lowered->plan.steps)
+      for (const auto* node : operation.nodes)
+        selections += kg::LlmpOpOf(node) == kg::LlmpOp::kQsaTopK;
+    ASSERT_EQ(selections, tc.shape.segments.size());
+    auto short_addresses = bound_addrs;
+    ASSERT_GT(measured->extent, 0U);
+    short_addresses.activation_bytes = measured->extent - 1;
+    EXPECT_FALSE(kg::LowerStep(
+        {*plan, step, tc.shape, short_addresses, static_cast<std::uint32_t>(tc.stage.context)},
+        env.registry(), choices));
+    for (auto& input : step.inputs) {
+      if (input.kind != InputKind::kPositions || input.sections != 1) continue;
+      const auto saved = input.segment;
+      ASSERT_EQ(saved, ir::kJoinedSegment);
+      input.segment = 0;
+      ASSERT_NE(input.segment, saved);
+      EXPECT_FALSE(kg::LowerStep(
+          {*plan, step, tc.shape, bound_addrs, static_cast<std::uint32_t>(tc.stage.context)},
+          env.registry(), choices));
+      input.segment = saved;
+      break;
+    }
+  }
   for (const kn::InputSlot& slot : lowered->inputs) {
     const auto it = input_bytes.find(slot.tensor.v);
     ASSERT_NE(it, input_bytes.end())
@@ -527,12 +557,81 @@ void RunCatalogTokenGpuCase(const CatalogTokenCase& tc) {
     std::span<const float> got_span(*values);
     std::span<const double> want_span(io.state[st.ref.segment][st.ref.tensor]);
     if (tc.ref.kind == "attention.qsa" && st.ref.tensor == 3) {
-      // llmp.qsa.pool writes only the blocks completed by this step (1 block * 64 dims).
-      got_span = got_span.first(64);
-      want_span = want_span.first(64);
+      // Native pool writes only blocks completed by this owner's step.
+      const auto& owner = tc.shape.segments.at(st.ref.segment);
+      const auto dim = graph->step.graph.tensor(st.tensor).ne(0);
+      const auto count = (owner.past + owner.rows) / 4 * dim;
+      got_span = got_span.first(count);
+      want_span = want_span.first(count);
     }
     EXPECT_LE(Gap(got_span, want_span), tc.state_tolerance)
         << tc.ref.kind << " (" << tc.label << ") state " << st.ref.tensor;
+  }
+  if (check_qsa) {
+    // Same component with the selection fusion disabled is the portable
+    // production oracle; all source weights, owner stores and typed staging
+    // are shared. Restore state before each arm, including captured replay.
+    auto fallback_plan =
+        pl::Plan(step.graph.Clone(), env.registry(), {.device_class = "sm_121", .arch = 121},
+                 pl::Policy{.disabled = {"block_sparse_attention"}},
+                 {.staged = staged,
+                  .written = kg::WrittenBytes,
+                  .within = kg::WithinRoot,
+                  .shape = &tc.shape,
+                  .activation_alignment = 256,
+                  .alignment_staged = staged});
+    ASSERT_TRUE(fallback_plan);
+    auto fallback_measure = kg::LowerStep({*fallback_plan, step, tc.shape, measure_addrs,
+                                           static_cast<std::uint32_t>(tc.stage.context)},
+                                          env.registry(), choices);
+    ASSERT_TRUE(fallback_measure);
+    auto fallback_addresses = measure_addrs;
+    fallback_addresses.activation_bytes =
+        std::max(fallback_measure->extent, fallback_plan->placement.extent);
+    fallback_addresses.activations = mem.Allocate(fallback_addresses.activation_bytes);
+    auto fallback = kg::LowerStep({*fallback_plan, step, tc.shape, fallback_addresses,
+                                   static_cast<std::uint32_t>(tc.stage.context)},
+                                  env.registry(), choices);
+    ASSERT_TRUE(fallback);
+    for (const auto& operation : fallback->plan.steps)
+      for (const auto* node : operation.nodes) ASSERT_NE(kg::LlmpOpOf(node), kg::LlmpOp::kQsaTopK);
+    auto fallback_bound = kg::BoundGraph::Bind(env.registry(), fallback->plan);
+    ASSERT_TRUE(fallback_bound) << test_support::Failed(fallback_bound, [](const auto& error) {
+                                     return error.detail;
+                                   }).value_or("");
+    auto captured =
+        env.launch().Capture([&](kg::LaunchContext& context) { return bound->Run(context); });
+    ASSERT_TRUE(captured);
+    for (const int frame : {0, 1}) {
+      for (const auto& input : step.inputs) {
+        if (input.kind != InputKind::kFeatures || frame == 0) continue;
+        auto& bytes = input_bytes.at(input.tensor.v);
+        for (std::size_t at = 0; at < bytes.size(); at += sizeof(float)) {
+          float value = 0.0F;
+          std::memcpy(&value, bytes.data() + at, sizeof(value));
+          value = value * 0.5F + 0.125F;
+          std::memcpy(bytes.data() + at, &value, sizeof(value));
+        }
+      }
+      const auto restore = [&](const auto& program) {
+        for (const auto& [ref, bytes] : initial_state) mem.Upload(state_addrs.at(ref).first, bytes);
+        for (const auto& slot : program.inputs)
+          mem.Upload(slot.device_address, input_bytes.at(slot.tensor.v));
+      };
+      restore(*fallback);
+      ASSERT_TRUE(fallback_bound->Run(env.launch()));
+      env.Finish();
+      ASSERT_EQ(fallback->keep.size(), lowered->keep.size());
+      std::vector<std::vector<float>> expected;
+      for (auto* output : fallback->keep) expected.push_back(mem.ReadTensorValues(output));
+      restore(*lowered);
+      ASSERT_TRUE(env.launch().Launch(*captured));
+      env.Finish();
+      for (std::size_t i = 0; i < expected.size(); ++i) {
+        const auto got = mem.ReadTensorValues(lowered->keep[i]);
+        EXPECT_LE(Gap(got, std::vector<double>(expected[i].begin(), expected[i].end())), 2e-2);
+      }
+    }
   }
 }
 
@@ -785,6 +884,36 @@ void RunCatalogSpatialGpuCase(const CatalogSpatialCase& sc) {
   EXPECT_LE(Gap(got, oracle.output), sc.tolerance)
       << sc.ref.kind << " (" << sc.label << ") actual[0]=" << (got.empty() ? 0.0F : got[0])
       << " expected[0]=" << (oracle.output.empty() ? 0.0 : oracle.output[0]);
+}
+
+TEST(ComponentsCatalogGpuTest, GenericQsaIndexerUsesSelectedProductionPlanAndPrimitiveReplay) {
+  using namespace test_catalog;
+  for (const auto [dim, heads] : {std::pair{96, 3}, {160, 7}, {640, 5}}) {
+    for (const bool joined : {false, true}) {
+      CatalogTokenCase tc{
+          .label = std::format("indexer-{}x{}-joined-{}", dim, heads, joined),
+          .ref = MakeRef(
+              "attention.qsa", 1,
+              {P("budget", I(4)), P("eps", R(1e-6)), P("head_dim", I(256)), P("heads", I(4)),
+               P("indexer", N("fused")), P("indexer_dim", I(dim)), P("indexer_heads", I(heads)),
+               P("kv_heads", I(2)), P("ratio", I(4)), P("rope_base", R(10000.0)),
+               P("rope_dims", I(64)), P("rope_sections", L({11, 11, 10, 0}))}),
+          .stage = {.width = 64, .context = 256, .streams = 4},
+          .cells = {256, 256, 256, 64},
+          .shape = {.phase = pl::Phase::kPrefill,
+                    .segments = joined ? std::vector{Seg(0, 3, 0, 256, 3), Seg(1, 5, 0, 256, 5)}
+                                       : std::vector{Seg(0, 20, 0, 256, 20)}}};
+      auto instance = MakeInstance(tc.ref, tc.stage, tc.site, 0, 1);
+      ASSERT_TRUE(instance);
+      auto shapes = instance->def->shapes(*instance);
+      ASSERT_TRUE(shapes);
+      tc.formats.resize(instance->def->roles.size());
+      for (const auto& role : *shapes)
+        tc.formats[role.role] = MakeRoleFormat(role, Encoding::kF32, tc.table_rows);
+      SCOPED_TRACE(tc.label);
+      RunCatalogTokenGpuCase(tc, true);
+    }
+  }
 }
 
 TEST(ComponentsCatalogGpuTest, EveryCatalogComponentAndFormatMatchesCpuReferenceOnGpu) {

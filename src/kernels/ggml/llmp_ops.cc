@@ -2583,11 +2583,13 @@ std::expected<void, KernelFailure> CheckQsaPool(const ggml_tensor* node) {
 }
 
 std::uint64_t PlanQsaTopK(const ggml_tensor* node) {
-  return QsaTopKLayout{.t = LlmpOpInt(node, 3),
-                       .n_blocks = LlmpOpInt(node, 0),
-                       .width = LlmpOpInt(node, 1),
-                       .ratio = LlmpOpInt(node, 2)}
-      .bytes();
+  const QsaTopKLayout layout{.t = LlmpOpInt(node, 3),
+                             .n_blocks = LlmpOpInt(node, 0),
+                             .width = LlmpOpInt(node, 1),
+                             .ratio = LlmpOpInt(node, 2),
+                             .d = node->src[0]->ne[0],
+                             .heads = node->src[0]->ne[1]};
+  return layout.valid() ? layout.bytes() : 0;
 }
 
 std::expected<void, KernelFailure> CheckQsaTopK(const ggml_tensor* node) {
@@ -2602,13 +2604,19 @@ std::expected<void, KernelFailure> CheckQsaTopK(const ggml_tensor* node) {
   const std::int64_t width = LlmpOpInt(node, 1);
   const std::int64_t ratio = LlmpOpInt(node, 2);
   const std::int64_t t = LlmpOpInt(node, 3);
-  const QsaTopKLayout layout{.t = t, .n_blocks = n_blocks, .width = width, .ratio = ratio};
-  if (n_blocks < 1 || layout.tiles() > kQsaTopKMaxTiles || width < 1 || ratio < 1 || ratio > 32 ||
-      t < 1 || t > 65535 || width > n_blocks * ratio ||
-      layout.tiles() * layout.candidates() > kQsaTopKCandidates) {
+  const QsaTopKLayout layout{.t = t,
+                             .n_blocks = n_blocks,
+                             .width = width,
+                             .ratio = ratio,
+                             .d = q->ne[0],
+                             .heads = q->ne[1]};
+  if (!layout.valid()) {
     return Rejected(
         "at most 8 tiles of 8,192 blocks, a width within the blocks' cells, at most 65,535 "
         "tokens");
+  }
+  for (const auto* tensor : {node, q, blocks, positions}) {
+    if (!WithinRoot(tensor)) return Rejected("QSA selection requires current contained views");
   }
   const bool native_pool =
       LlmpOpOf(pool) == LlmpOp::kQsaPool && pool->src[1] == blocks && pool->src[3] == positions;
@@ -2623,12 +2631,12 @@ std::expected<void, KernelFailure> CheckQsaTopK(const ggml_tensor* node) {
       std::equal(std::begin(pool->nb), std::end(pool->nb), std::begin(blocks->nb)) &&
       CheckSetRowsExt(pool).has_value() && pool->src[0]->ne[1] == n_blocks &&
       pool->src[0]->type == GGML_TYPE_BF16 && pool->src[1]->type == GGML_TYPE_I64;
-  if (!IsF32(q) || !Shaped(q, kQsaIndexDim, kQsaIndexHeads, t) || !Packed(q) || !Aligned(q, 16) ||
-      !Bf16Rows(blocks, kQsaIndexDim) || blocks->ne[1] < n_blocks || !Positions(positions, t) ||
+  if (!IsF32(q) || !Shaped(q, layout.d, layout.heads, t) || !Packed(q) || !Aligned(q, 16) ||
+      !Bf16Rows(blocks, layout.d) || blocks->ne[1] < n_blocks || !Positions(positions, t) ||
       (!native_pool && !indexed_store) || node->type != GGML_TYPE_I32 ||
       !Shaped(node, QsaTopKRow(width), t, 1) || !Packed(node) || !Aligned(node, 16)) {
     return Rejected(
-        "F32 queries [128, 4, t], BF16 block keys with their actual pool/store update and "
+        "F32 queries [d, heads, t], BF16 block keys with their actual pool/store update and "
         "typed positions, into I32 cells [row, t]");
   }
   if (AnyEmpty({node, q, blocks, positions}) || !AllSane({node, q, blocks, positions}) ||

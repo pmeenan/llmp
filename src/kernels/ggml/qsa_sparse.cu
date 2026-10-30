@@ -8,10 +8,10 @@
 //
 // - The pool writes each block's key once, when the block completes, as
 //   llmp.qsa.prep computes a pooled key.
-// - The selection scores every complete block against the token's four
-//   indexer heads (a thread a block up to kQsaTopKVecRows tokens; past them
-//   BF16 tensor-core products, the block keys held in registers while the
-//   tokens stream through), into one order-preserving key a block, then
+// - The selection scores every complete block against the token's
+//   indexer heads (generic scalar scores; the 128-by-4 shape retains its
+//   vector and BF16 tensor-core recipes), into one order-preserving key
+//   a block, then
 //   selects the width best cells with a byte-wise radix select over tiles
 //   of kQsaTopKTile blocks, ties to the lower cell, and the tiles'
 //   candidates once more (TensorFold #93's technique, written for llmpalooza).
@@ -213,6 +213,31 @@ __global__ void QsaQueryBf16Kernel(const float* __restrict__ q, __nv_bfloat16* _
   if (i < n) {
     out[i] = __float2bfloat16_rn(q[i]);
   }
+}
+
+// Generic indexer: one thread owns a (token, block) score. Scalar loads
+// admit any positive dimension, including tails; no dimension-sized local
+// arrays or shared-memory allocation. BF16 products accumulate in F32 in
+// dimension order, then relu heads in head order, as the vector recipe does.
+__global__ void QsaScoreGenericKernel(const __nv_bfloat16* __restrict__ q,
+                                      const __nv_bfloat16* __restrict__ blocks,
+                                      const std::int32_t* __restrict__ positions,
+                                      std::uint32_t* __restrict__ keys, int n_blocks, int d,
+                                      int heads, int ratio) {
+  const int b =
+      static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (b >= n_blocks) return;
+  const auto r = static_cast<std::int64_t>(blockIdx.y);
+  const auto* key = blocks + static_cast<std::int64_t>(b) * d;
+  float score = 0.0F;
+  for (int h = 0; h < heads; ++h) {
+    const auto* query = q + (r * heads + h) * d;
+    float dot = 0.0F;
+    for (int i = 0; i < d; ++i)
+      dot = fmaf(__bfloat162float(query[i]), __bfloat162float(key[i]), dot);
+    score += Relu(dot);
+  }
+  keys[r * n_blocks + b] = BlockKey(b, positions[r], ratio, score);
 }
 
 // Up to kQsaTopKVecRows tokens: a thread a block, its key read once for
@@ -1109,7 +1134,12 @@ std::expected<void, KernelFailure> RunQsaTopK(LaunchContext& launch, ggml_tensor
     const int width = LlmpOpInt(node, 1);
     const int ratio = LlmpOpInt(node, 2);
     const int t = LlmpOpInt(node, 3);
-    const QsaTopKLayout layout{.t = t, .n_blocks = n_blocks, .width = width, .ratio = ratio};
+    const QsaTopKLayout layout{.t = t,
+                               .n_blocks = n_blocks,
+                               .width = width,
+                               .ratio = ratio,
+                               .d = node->src[0]->ne[0],
+                               .heads = node->src[0]->ne[1]};
     const auto row = static_cast<int>(QsaTopKRow(width));
     const auto tiles = static_cast<int>(layout.tiles());
     const auto candidates = static_cast<int>(layout.candidates());
@@ -1123,10 +1153,15 @@ std::expected<void, KernelFailure> RunQsaTopK(LaunchContext& launch, ggml_tensor
     const auto* blocks = static_cast<const __nv_bfloat16*>(node->src[1]->data);
     auto* out = static_cast<std::int32_t*>(node->data);
     const cudaStream_t stream = context.stream();
-    const std::int64_t values = static_cast<std::int64_t>(t) * kQueryValues;
+    const std::int64_t values = static_cast<std::int64_t>(t) * layout.d * layout.heads;
     QsaQueryBf16Kernel<<<Blocks(values, 256), 256, 0, stream>>>(
         static_cast<const float*>(node->src[0]->data), query, values);
-    if (t <= kQsaTopKVecRows) {
+    if (!layout.legacy_scores()) {
+      QsaScoreGenericKernel<<<dim3(Blocks(n_blocks, 128), static_cast<unsigned>(t)), 128, 0,
+                              stream>>>(query, blocks, positions, keys, n_blocks,
+                                        static_cast<int>(layout.d), static_cast<int>(layout.heads),
+                                        ratio);
+    } else if (t <= kQsaTopKVecRows) {
       QsaScoreVecKernel<<<Blocks(n_blocks, kVecThreads), kVecThreads,
                           static_cast<std::size_t>(values) * sizeof(float), stream>>>(
           query, blocks, positions, keys, n_blocks, t, ratio);

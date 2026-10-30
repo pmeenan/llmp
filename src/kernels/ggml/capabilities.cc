@@ -1881,7 +1881,7 @@ bool AcceptsQsaPool(const ex::CapabilityQuery& q) {
          d <= 512 && d % 32 == 0 && Has(q, 5);
 }
 // llmp.qsa.topk and llmp.qsa.attn: 256-wide heads at most 16 to a KV head,
-// an indexer of 4 heads of 128, the selection within its tiles.
+// arbitrary positive indexer dimensions/heads, the selection within its tiles.
 bool AcceptsQsaAttention(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::BlockSparseAttnParams>(q);
   const ex::OperandFormat* k_op = Operand(q, 1);
@@ -1897,12 +1897,15 @@ bool AcceptsQsaAttention(const ex::CapabilityQuery& q) {
   const QsaTopKLayout layout{.t = static_cast<std::int64_t>(Ne(q, 0, 2)),
                              .n_blocks = static_cast<std::int64_t>(Ne(q, 4, 1)),
                              .width = static_cast<std::int64_t>(p->width),
-                             .ratio = static_cast<std::int64_t>(p->ratio)};
+                             .ratio = static_cast<std::int64_t>(p->ratio),
+                             .d = static_cast<std::int64_t>(Ne(q, 3, 0)),
+                             .heads = static_cast<std::int64_t>(Ne(q, 3, 1))};
   return Ne(q, 0, 0) == static_cast<std::uint64_t>(kQsaAttnHead) && kv >= 1 && heads % kv == 0 &&
-         heads / kv <= 16 && Ne(q, 3, 0) == static_cast<std::uint64_t>(kQsaIndexDim) &&
-         Ne(q, 3, 1) == static_cast<std::uint64_t>(kQsaIndexHeads) && p->ratio >= 1 &&
-         p->ratio <= 32 && layout.tiles() <= kQsaTopKMaxTiles &&
-         layout.tiles() * layout.candidates() <= kQsaTopKCandidates;
+         heads / kv <= 16 && layout.valid() &&
+         ShapedOperand(q, 3, {Ne(q, 3, 0), Ne(q, 3, 1), Ne(q, 0, 2), 1}) &&
+         ShapedOperand(q, 4, {Ne(q, 3, 0), Ne(q, 4, 1), 1, 1}) && NativePacked(*Operand(q, 3), 4) &&
+         NativePacked(*Operand(q, 4), 2) && KnownAligned(*Operand(q, 3), 16) &&
+         KnownAligned(*Operand(q, 4), 16);
 }
 bool AcceptsHeadGate(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::HeadGateParams>(q);
@@ -3061,7 +3064,8 @@ const std::array kEntries = {
           Cap(F(FusedKind::kBlockSparseAttention), kQsaAttnRules, &AcceptsQsaAttention, false, {},
               0, {}, 0, kQsaAttentionSteps),
           "; selectable for the build's SASS architectures: heads of 256, at most 16 a KV head, "
-          "an indexer of 4 heads of 128, the selection within its tiles; lowering requires "
+          "checked positive indexer dimensions and heads, selection within its tiles; lowering "
+          "requires "
           "canonical typed position tables, stores and causal masks"},
     Entry{kQsaGateQuantizeName,
           Cap(F(FusedKind::kHeadGate), kHeadGateRules, &AcceptsHeadGate, true),

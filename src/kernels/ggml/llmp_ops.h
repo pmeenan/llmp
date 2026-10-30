@@ -996,8 +996,8 @@ std::expected<void, KernelFailure> RunQsaGateQuantize(LaunchContext& launch, ggm
 ggml_tensor* QsaPool(ggml_context* context, ggml_tensor* raw, ggml_tensor* blocks,
                      ggml_tensor* weight, ggml_tensor* positions, std::int64_t ratio, float eps,
                      float theta_scale);
-// `q` F32 [128, 4, t] (llmp.qsa.prep's indexer queries), `blocks` BF16
-// [128, at least n_blocks] (the block keys), `positions` as the pool's,
+// `q` F32 [d, heads, t] (indexer queries), `blocks` BF16
+// [d, at least n_blocks] (the block keys), `positions` as the pool's,
 // `pool` its llmp.qsa.pool node: I32 [QsaTopKRow(width), t]. Draws scratch
 // (PlanQsaTopK). At most kQsaTopKMaxTiles tiles.
 inline constexpr std::int64_t kQsaTopKVecRows = 16;
@@ -1013,13 +1013,26 @@ inline constexpr std::int64_t kQsaAttnHead = 256;
 // gathers.
 constexpr std::int64_t QsaTopKRow(std::int64_t width) { return (width + 15) / 16 * 16; }
 // The selection's scratch: each token's block keys (U32 [n_blocks, t]), the
-// queries in BF16 ([128, 4, t]), and past one tile each tile's candidates
+// queries in BF16 ([d, heads, t]), and past one tile each tile's candidates
 // (U32 key and block pairs, `candidates` a tile) and their counts.
 struct QsaTopKLayout {
   std::int64_t t = 0;
   std::int64_t n_blocks = 0;
   std::int64_t width = 0;
   std::int64_t ratio = 0;
+  std::int64_t d = kQsaIndexDim;
+  std::int64_t heads = kQsaIndexHeads;
+  // Selection has a bounded tile/candidate array and a CUDA grid-y per row.
+  // Conversion uses grid-x; input byte addressing and generic loop counters
+  // must also fit. These are algorithm/launch bounds, not model dimensions.
+  bool valid() const {
+    constexpr std::int64_t max_grid_values = std::int64_t{INT32_MAX} * 256;
+    return t >= 1 && t <= 65535 && n_blocks >= 1 && n_blocks <= kQsaTopKTile * kQsaTopKMaxTiles &&
+           ratio >= 1 && ratio <= 32 && width >= 1 && width <= n_blocks * ratio && d >= 1 &&
+           d <= INT32_MAX && heads >= 1 && heads <= INT32_MAX && d <= max_grid_values / heads / t &&
+           tiles() * candidates() <= kQsaTopKCandidates;
+  }
+  bool legacy_scores() const { return d == kQsaIndexDim && heads == kQsaIndexHeads; }
   static constexpr std::uint64_t Align(std::uint64_t b) { return (b + 255) / 256 * 256; }
   std::int64_t tiles() const { return (n_blocks + kQsaTopKTile - 1) / kQsaTopKTile; }
   // A tile keeps at most every block with a kept cell: whole blocks but the
@@ -1030,7 +1043,7 @@ struct QsaTopKLayout {
     return Align(static_cast<std::uint64_t>(t) * static_cast<std::uint64_t>(n_blocks) * 4);
   }
   std::uint64_t pairs() const {
-    return query() + Align(static_cast<std::uint64_t>(t * kQsaIndexDim * kQsaIndexHeads) * 2);
+    return query() + Align(static_cast<std::uint64_t>(t * d * heads) * 2);
   }
   std::uint64_t counts() const {
     return pairs() +

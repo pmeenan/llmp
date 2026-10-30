@@ -1926,6 +1926,73 @@ TEST(GgmlLowerQwen38Test, HcF32CapabilitiesMatchKnownPhysicalStorage) {
   }
 }
 
+TEST(GgmlLowerQwen38Test, QsaIndexerCapabilityChecksShapesStorageAndScratchBounds) {
+  const auto* capability = kg::CapabilityOf("llmp.qsa.topk_attn");
+  ASSERT_NE(capability, nullptr);
+  ir::BlockSparseAttnParams params{.width = 7, .ratio = 4};
+  for (const auto [d, heads] :
+       {std::pair{1U, 1U}, {33U, 3U}, {96U, 7U}, {128U, 4U}, {513U, 2U}, {640U, 5U}}) {
+    std::array operands{
+        ex::OperandFormat{.operand = 0, .ne = {256, 4, 17, 1}},
+        ex::OperandFormat{
+            .operand = 1, .encoding = llmp::format::Encoding::kF16, .ne = {256, 128, 2, 1}},
+        ex::OperandFormat{
+            .operand = 2, .encoding = llmp::format::Encoding::kF16, .ne = {256, 128, 2, 1}},
+        ex::OperandFormat{.operand = 3, .ne = {d, heads, 17, 1}},
+        ex::OperandFormat{
+            .operand = 4, .encoding = llmp::format::Encoding::kBF16, .ne = {d, 32, 1, 1}},
+        ex::OperandFormat{.operand = 8}};
+    const ex::CapabilityQuery query{
+        .operands = operands, .arch = 121, .params = std::as_bytes(std::span(&params, 1))};
+    ASSERT_TRUE(capability->accepts(query));
+    for (const std::size_t index : {3U, 4U}) {
+      auto& operand = operands[index];
+      const auto saved = operand;
+      operand.memory = ex::OperandMemory{.root_alignment = 256};
+      std::uint64_t stride = index == 3 ? 4 : 2;
+      for (std::size_t axis = 0; axis < 4; ++axis) {
+        operand.memory->nb[axis] = stride;
+        stride *= operand.ne[axis];
+      }
+      EXPECT_TRUE(capability->accepts(query));
+      for (std::size_t axis = 0; axis < 4; ++axis) {
+        operand.memory->nb[axis] += 4;
+        EXPECT_FALSE(capability->accepts(query));
+        operand.memory->nb[axis] -= 4;
+      }
+      operand.memory->is_view = true;
+      operand.memory->view_offset = 16;
+      EXPECT_TRUE(capability->accepts(query));
+      operand.memory->view_offset = 2;
+      EXPECT_FALSE(capability->accepts(query));
+      operand = saved;
+      operand.ne[0] = 0;
+      EXPECT_FALSE(capability->accepts(query));
+      operand = saved;
+      operand.ne[3] = 2;
+      EXPECT_FALSE(capability->accepts(query));
+      operand = saved;
+    }
+    operands[3].ne[1] = std::uint64_t{INT32_MAX} + 1;
+    EXPECT_FALSE(capability->accepts(query));
+    operands[3].ne[1] = heads;
+    operands[3].ne[2]++;
+    EXPECT_FALSE(capability->accepts(query));
+  }
+  kg::QsaTopKLayout layout{.t = 17, .n_blocks = 8193, .width = 7, .ratio = 4, .d = 513, .heads = 5};
+  ASSERT_TRUE(layout.valid());
+  EXPECT_EQ(layout.pairs() - layout.query(), kg::QsaTopKLayout::Align(17ULL * 513 * 5 * 2));
+  for (const auto [d, heads] : {std::pair<std::int64_t, std::int64_t>{0, 1},
+                                {-1, 1},
+                                {1, 0},
+                                {INT32_MAX, INT32_MAX},
+                                {INT64_MAX, 1}}) {
+    layout.d = d;
+    layout.heads = heads;
+    EXPECT_FALSE(layout.valid());
+  }
+}
+
 TEST(GgmlLowerQwen38Test, FastCapabilitiesPreserveTheOperationsParameters) {
   const ex::Capability* lo = kg::CapabilityOf(kg::kHcLoName);
   ASSERT_NE(lo, nullptr);

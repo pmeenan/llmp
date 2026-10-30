@@ -601,7 +601,11 @@ D-122).
         tails beyond the four-stream schedule, with positive U32 iterations.
         All 19 focused controls and 27 legacy regression triplets pass; no
         new-shape throughput or whole-model speed claim follows.
-        Remaining kernels: QSA's head and indexer sizes,
+        The [QSA indexer capability spike](experiments/qsa-indexer/RESULTS.md)
+        removes its scoring dimension/head whitelist with funded actual-shape
+        scratch. All 22 focused controls, nine legacy regression triplets
+        and independent whole-source review pass.
+        Remaining kernels: QSA's attention-head sizes and prep/pool limits,
         DeepSeek's Q-head and output-A shapes and encodings (output-A is Q8_0
         only), owner attention's head counts, sizes and softcap; move
         `lower.cc`'s shape-literal sub-selections into capabilities as
