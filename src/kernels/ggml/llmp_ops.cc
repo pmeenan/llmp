@@ -2092,8 +2092,16 @@ ggml_tensor* HcPrep(ggml_context* context, ggml_tensor* x, ggml_tensor* norm, gg
 }
 
 ggml_tensor* HcLo(ggml_context* context, ggml_tensor* lo, std::int64_t hc) {
-  return WithInts(
-      Custom(context, GGML_TYPE_BF16, {lo->ne[0], lo->ne[1], 1, 1}, {lo}, kTagHcLo.data()), {hc});
+  if (hc <= 0) return nullptr;
+  return ScaledSiluBf16(context, lo, 1.0f / static_cast<float>(hc));
+}
+
+ggml_tensor* ScaledSiluBf16(ggml_context* context, ggml_tensor* lo, float scale) {
+  if (!IsF32(lo) || lo->ne[0] <= 0 || lo->ne[1] <= 0 || lo->ne[2] != 1 || lo->ne[3] != 1 ||
+      lo->ne[0] > INT32_MAX / lo->ne[1] || !std::isfinite(scale))
+    return nullptr;
+  return WithEps(
+      Custom(context, GGML_TYPE_BF16, {lo->ne[0], lo->ne[1], 1, 1}, {lo}, kTagHcLo.data()), scale);
 }
 
 std::uint64_t HcMixLayout::quantized_bytes() const {
@@ -2102,8 +2110,17 @@ std::uint64_t HcMixLayout::quantized_bytes() const {
       .bytes();
 }
 
+bool HcFoldExtents(std::int64_t width, std::int64_t hc, std::int64_t rows, bool prepared) {
+  return width > 0 && width <= INT32_MAX && width % 8 == 0 && hc > 0 && hc <= INT32_MAX &&
+         rows > 0 && rows <= INT32_MAX && width / 8 <= INT32_MAX / rows &&
+         width * hc <= INT64_MAX / 2 / rows && (!prepared || Mxfp8Extents(width, rows));
+}
+
 ggml_tensor* HcMixBf16(ggml_context* context, ggml_tensor* normed, ggml_tensor* gate,
                        std::int64_t hc, bool mxfp8, bool bf16) {
+  if (!normed || !gate || hc <= 0 || normed->ne[0] % hc != 0 ||
+      !HcFoldExtents(normed->ne[0] / hc, hc, normed->ne[1], mxfp8) || (bf16 && !mxfp8))
+    return nullptr;
   const std::int64_t width = normed->ne[0] / hc;
   const std::int64_t t = normed->ne[1];
   if (!mxfp8) {
@@ -2186,12 +2203,12 @@ std::expected<void, KernelFailure> CheckHcLo(const ggml_tensor* node) {
     return checked;
   }
   const ggml_tensor* lo = node->src[0];
-  const std::int64_t hc = LlmpOpInt(node, 0);
-  if (!IsF32(lo) || lo->ne[2] != 1 || lo->ne[3] != 1 || node->type != GGML_TYPE_BF16 ||
-      !ggml_are_same_shape(node, lo) || hc <= 0 || hc > 8 ||
-      std::cmp_greater(ggml_nelements(lo), kInt32Max) || !Aligned(lo, sizeof(float)) ||
-      !Aligned(node, 2)) {
-    return Rejected("F32 [rank, t] into BF16 of its shape, at most 8 streams");
+  const float scale = LlmpOpEps(node);
+  if (!AllSane({lo, node}) || !IsF32(lo) || lo->ne[2] != 1 || lo->ne[3] != 1 ||
+      node->type != GGML_TYPE_BF16 || !ggml_are_same_shape(node, lo) || !std::isfinite(scale) ||
+      lo->ne[0] <= 0 || lo->ne[1] <= 0 || lo->ne[0] > INT32_MAX / lo->ne[1] ||
+      !Aligned(lo, sizeof(float)) || !Aligned(node, 2)) {
+    return Rejected("bounded F32 [rank, t] into BF16 of its shape, with a finite scale");
   }
   return CheckDense(node, {lo});
 }
@@ -2207,9 +2224,8 @@ std::expected<void, KernelFailure> CheckHcMixBf16(const ggml_tensor* node) {
   const std::int64_t t = LlmpOpInt(node, 2);
   const bool blob = LlmpOpInt(node, 3) == 1;
   const HcMixLayout layout{.width = width, .t = t, .bf16 = LlmpOpInt(node, 4) == 1};
-  if (hc <= 0 || hc > 8 || width <= 0 || width % 8 != 0 || t <= 0 ||
-      (LlmpOpInt(node, 3) != 0 && !blob) || (LlmpOpInt(node, 4) != 0 && !layout.bf16) ||
-      (layout.bf16 && !blob) || (blob && !Mxfp8Extents(width, t)) ||
+  if (!HcFoldExtents(width, hc, t, blob) || (LlmpOpInt(node, 3) != 0 && !blob) ||
+      (LlmpOpInt(node, 4) != 0 && !layout.bf16) || (layout.bf16 && !blob) ||
       !Rows(normed, GGML_TYPE_BF16, width * hc, t) || !Rows(gate, GGML_TYPE_BF16, width * hc, t) ||
       !Aligned(node, blob ? 256 : 16) || std::cmp_greater(width * t / 8, kInt32Max)) {
     return Rejected(
@@ -2725,6 +2741,7 @@ ggml_tensor* CombineSelectedWeights(ggml_context* context, ggml_tensor* down, gg
 }
 
 ggml_tensor* Dsv4OrderedReduce(ggml_context* context, ggml_tensor* down, ggml_tensor* weights) {
+  if (!Dsv4WeightedReduceFits(down, weights)) return nullptr;
   return Custom(context, GGML_TYPE_F32, {down->ne[0], down->ne[2], 1, 1}, {down, weights},
                 kTagDsv4WeightedReduce.data());
 }

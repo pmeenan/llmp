@@ -4668,8 +4668,8 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
     }
     case FusedKind::kScaledUnary: {
       const auto p = n.Params<ir::ScaledUnaryParams>();
-      const auto hc = static_cast<std::int64_t>(std::lround(1.0 / static_cast<double>(p.scale)));
-      ggml_tensor* t = HcLo(c_, src(0), hc);
+      ggml_tensor* t = ScaledSiluBf16(c_, src(0), p.scale);
+      if (!t) return Refused("scaled SiLU shape or scale exceeds native bounds");
       Node(t, id);
       set(0, t);
       return {};
@@ -4688,11 +4688,13 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const auto nt = static_cast<std::int64_t>(od.ne(1));
       if (!p.prepared) {
         ggml_tensor* t = HcMixBf16(c_, src(0), src(1), hc);
+        if (!t) return Refused("HC fold exceeds native parameter or storage bounds");
         Node(t, id);
         set(0, t);
         return {};
       }
       ggml_tensor* both = HcMixBf16(c_, src(0), src(1), hc, true, p.rounded);
+      if (!both) return Refused("prepared HC fold exceeds native storage bounds");
       Node(both, id);
       const HcMixLayout mix{.width = width, .t = nt, .bf16 = p.rounded};
       ggml_tensor* mixed = TypedView(c_, both, GGML_TYPE_F32, width, nt, HcMixLayout::mixed());

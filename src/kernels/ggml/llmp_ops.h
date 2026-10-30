@@ -675,6 +675,10 @@ ggml_tensor* HcPrep(ggml_context* context, ggml_tensor* x, ggml_tensor* norm, gg
                     ggml_tensor* out, ggml_tensor* logits, float eps);
 // `lo` F32 [rank, t], `hc` the streams: BF16 [rank, t].
 ggml_tensor* HcLo(ggml_context* context, ggml_tensor* lo, std::int64_t hc);
+// Preserve the IR scale without reconstructing an integer stream count.
+ggml_tensor* ScaledSiluBf16(ggml_context* context, ggml_tensor* lo, float scale);
+// Native scalar parameters, vector width, output grid and input byte bounds.
+bool HcFoldExtents(std::int64_t width, std::int64_t hc, std::int64_t rows, bool prepared = false);
 // `normed` and `gate` BF16 [width · hc, t] (packed rows): F32 [width, t];
 // or, with `mxfp8`, a blob of that F32 output, its MXFP8 quantization (as
 // llmp.mxfp8.quantize's, for the products that read it) and, with

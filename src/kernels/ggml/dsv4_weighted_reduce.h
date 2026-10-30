@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// DeepSeek V4's post-down route weighting followed
-// by its six selected contributions' ascending sum. No graph selection,
-// shared expert addition, router, allocation or stream ownership.
+// Post-down route weighting followed by all selected contributions' ascending sum. No graph
+// selection, shared expert addition, router, allocation or stream ownership.
 #ifndef LLMP_KERNELS_GGML_DSV4_WEIGHTED_REDUCE_H_
 #define LLMP_KERNELS_GGML_DSV4_WEIGHTED_REDUCE_H_
 
@@ -18,9 +17,6 @@ namespace llmp::kernels::ggml {
 
 class LaunchContext;
 
-inline constexpr std::int64_t kDsv4WeightedReduceWidth = 4096;
-inline constexpr std::int64_t kDsv4WeightedReduceSlots = 6;
-inline constexpr std::int64_t kDsv4WeightedReduceMaxRows = 4096;
 inline constexpr const char* kDsv4WeightedReduceName = "llmp.dsv4.weighted_reduce";
 
 // Metadata-only selection: exact canonical F32 inputs, without requiring
@@ -42,8 +38,8 @@ struct Dsv4WeightedReduceOperand {
   base::Bytes bytes;
 };
 
-// down [4096,6,rows,1], weights [1,6,rows,1], values [4096,rows,1,1],
-// all F32 with exact canonical contiguous byte strides. rows is 1..4096.
+// down [width,slots,rows,1], weights [1,slots,rows,1], values [width,rows,1,1],
+// all positive F32 shapes with exact canonical strides and signed-byte extents.
 // Every slot contributes, in original slot order. Read-only operands may
 // overlap; the output's accessed range must not overlap either input.
 // No intermediate output, scale, shared contribution or scratch is used.
@@ -60,9 +56,9 @@ std::expected<void, KernelFailure> CheckDsv4WeightedReduce(const Dsv4WeightedRed
 // all operand owners remain protected until recovery proves quiescence.
 // Graph capture stores addresses and fixed rows, reads current operand
 // contents on replay, and owns no metadata or device storage itself.
-// Builds with GGML's device math flags, uses an initial mul_rn and five
-// ascending add_rn(mul_rn) steps, with no FMA contraction. Exactness versus
-// this build's ordinary GGML MUL/ADD still requires operand qualification.
+// Builds with GGML's device math flags, uses an initial mul_rn and
+// ascending add_rn(mul_rn) steps for every remaining slot, with no FMA contraction. Exactness
+// versus this build's ordinary GGML MUL/ADD still requires operand qualification.
 std::expected<void, KernelFailure> RunDsv4WeightedReduce(LaunchContext& launch,
                                                          const Dsv4WeightedReduce& desc);
 

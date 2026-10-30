@@ -569,8 +569,13 @@ D-122).
       - **U7a:** the [first shared GDN gate spike](experiments/gdn-gates/RESULTS.md)
         removes the 48-head and 16-row whitelist with checked storage bounds,
         non-reference-shape correctness and a passing registered 48×1 speed
-        screen. Remaining kernels: HC width and stream count, the
-        weighted reduce's width and slots, QSA's head and indexer sizes,
+        screen. The [ordered reduction and sigmoid HC spike](experiments/hc-reduce/RESULTS.md)
+        removes the reduction width/slot/row whitelist and sigmoid fold's
+        eight-stream cap, and carries the original finite SiLU scale through
+        lowering. Non-reference shapes and checked bounds pass; the five
+        captured-kernel screen medians stay within about 1% of baseline.
+        Remaining kernels: HC preparation and the F32/Sinkhorn paths' width
+        and stream limits, QSA's head and indexer sizes,
         DeepSeek's Q-head and output-A shapes and encodings (output-A is Q8_0
         only), owner attention's head counts, sizes and softcap, and the MXFP8
         GEMV schedule by shape class (keyed on `ne[0] == 2560` today); move

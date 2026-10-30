@@ -950,7 +950,7 @@ LLMP_GGML_RECIPE("llmp.dsv4.combine", llmp::ir::Fused(llmp::ir::FusedKind::kMoeC
 
 LLMP_GGML_RECIPE(kDsv4WeightedReduceName, llmp::ir::Fused(llmp::ir::FusedKind::kMoeCombine),
                  "WeightedReduceKernel: one column per thread, initial rounded F32 multiply "
-                 "then five ascending rounded multiply/adds; no contraction or scratch",
+                 "then every remaining slot in ascending rounded multiply/adds; no contraction or scratch",
                  1, ([](ConstNodes n) { return CheckDsv4OrderedReduce(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) {
                    return RunDsv4OrderedReduce(launch, n[0]);

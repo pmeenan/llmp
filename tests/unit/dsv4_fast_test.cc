@@ -1664,8 +1664,6 @@ TEST_F(Dsv4FastTest, CombineIsTheWeightedSumPlusTheSharedExpert) {
 }
 
 TEST_F(Dsv4FastTest, OrderedReductionMatchesSeparateGgmlProductsAndAdds) {
-  constexpr std::int64_t kWidth = 4096;
-  constexpr std::int64_t kSlots = 6;
   // One token, the first wide chunk and the admitted maximum exercise
   // both grid dimensions. Compare the actual GPU primitives, including
   // cancellation, signed zero, subnormals and large finite magnitudes.
@@ -1677,7 +1675,21 @@ TEST_F(Dsv4FastTest, OrderedReductionMatchesSeparateGgmlProductsAndAdds) {
                                             -1e20f,
                                             1.0f,
                                             1.0000001f};
-  for (const std::int64_t rows : {1, 9, 4096}) {
+  for (const auto [kWidth, kSlots, rows] :
+       std::array<std::array<std::int64_t, 3>, 13>{{{4096, 6, 1},
+                                                    {4096, 6, 9},
+                                                    {4096, 6, 4096},
+                                                    {257, 1, 2},
+                                                    {257, 3, 9},
+                                                    {513, 9, 3},
+                                                    {7, 2, 65536},
+                                                    {257, 4, 3},
+                                                    {257, 5, 3},
+                                                    {257, 7, 3},
+                                                    {257, 8, 3},
+                                                    {7, 9, 65536},
+                                                    {65535 * 256 + 1, 1, 1}}}) {
+    SCOPED_TRACE(::testing::Message() << kWidth << "/" << kSlots << "/" << rows);
     std::vector<float> input(static_cast<std::size_t>(kWidth * kSlots * rows));
     for (std::size_t i = 0; i < input.size(); ++i) {
       input[i] = pattern[(i + (i / static_cast<std::size_t>(kWidth))) % pattern.size()];
@@ -1686,7 +1698,7 @@ TEST_F(Dsv4FastTest, OrderedReductionMatchesSeparateGgmlProductsAndAdds) {
     auto* down = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, kSlots, rows), input);
     auto* scale = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, kSlots, rows), weights);
     auto* product = Place(ggml_mul(c(), down, scale));
-    Launched(kg::Mul(launch(), product), "ordinary six products");
+    Launched(kg::Mul(launch(), product), "ordinary slot products");
     auto* ordinary = ggml_view_2d(c(), product, kWidth, rows, product->nb[2], 0);
     ordinary->data = product->data;
     for (std::int64_t slot = 1; slot < kSlots; ++slot) {
@@ -1754,6 +1766,22 @@ TEST_F(Dsv4FastTest, OrderedReductionRefusesInvalidBoundsAndAliasesBeforeLaunch)
   auto extra = *out;
   extra.src[2] = weights;
   EXPECT_FALSE(kg::RunDsv4OrderedReduce(launch(), &extra).has_value());
+  for (const auto extent : {std::int64_t{0}, std::int64_t{-1}, INT64_MAX}) {
+    for (int dim = 0; dim < 3; ++dim) {
+      auto invalid = *down;
+      invalid.ne[dim] = extent;
+      EXPECT_FALSE(kg::Dsv4WeightedReduceFits(&invalid, weights));
+      EXPECT_EQ(kg::Dsv4OrderedReduce(c(), &invalid, weights), nullptr);
+    }
+  }
+  // A shape whose canonical prefixes overflow must fail before ggml_nbytes.
+  auto huge = *down;
+  huge.ne[0] = INT64_MAX / 4;
+  huge.nb[1] = static_cast<std::size_t>(huge.ne[0]) * 4;
+  EXPECT_FALSE(kg::Dsv4WeightedReduceFits(&huge, weights));
+  auto short_output = good;
+  short_output.values.bytes = Bytes(ggml_nbytes(out) - 1);
+  EXPECT_FALSE(kg::RunDsv4WeightedReduce(launch(), short_output));
   const auto unchanged = Download(out);
   EXPECT_TRUE(std::ranges::all_of(unchanged, [](float value) { return value == 17.0f; }));
 }

@@ -378,6 +378,17 @@ TEST_F(Dsv4StagesTest, TheHcPostFormsTheExpertSumItLeavesUnwritten) {
     EXPECT_EQ(fused_nodes.add, add);
     EXPECT_EQ(fused_nodes.post, post);
     EXPECT_EQ(fused_nodes.norm, norm);
+    // General reduction admission must not expand this separately hard-coded fusion.
+    auto different_down = *down;
+    different_down.ne[1] = 5;
+    auto different_reduce = *reduce;
+    different_reduce.src[0] = &different_down;
+    auto different_add = *add;
+    different_add.src[0] = &different_reduce;
+    auto different_post = *post;
+    different_post.src[0] = &different_add;
+    EXPECT_FALSE(kg::CheckDsv4HcPostExpertsNormF16(&different_reduce, &different_add,
+                                                   &different_post, norm));
     // A sum another node reads must be written: no fusion then.
     auto* reader = ggml_scale(c(), add, 2.0f);
     const std::array<ggml_tensor*, 6> read = {reduce, add, post, flat, norm, reader};

@@ -895,59 +895,125 @@ TEST_F(Qwen38FastTest, HcPrepCombinesNormalizesAndInjects) {
 }
 
 TEST_F(Qwen38FastTest, HcLoAndMixAreTheirFormulas) {
-  constexpr std::int64_t t = 21;
-  constexpr std::int64_t rank = 320;
-  const std::int64_t wide = kWidth * kHc;
-  const auto lo_h = Normal(21, static_cast<std::size_t>(rank * t), 4.0f);
-  const auto xn_f = Normal(22, static_cast<std::size_t>(wide * t));
-  const auto gate_f = Normal(23, static_cast<std::size_t>(wide * t), 3.0f);
-  const auto xn_b = ToBf16(xn_f);
-  const auto gate_b = ToBf16(gate_f);
-  ggml_tensor* lo = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, rank, t), lo_h);
-  ggml_tensor* xn = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, wide, t), xn_b);
-  ggml_tensor* gate = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, wide, t), gate_b);
-  ggml_tensor* act = kg::HcLo(c(), lo, kHc);
-  ggml_tensor* mixed = kg::HcMixBf16(c(), xn, gate, kHc);
-  ggml_tensor* blob = kg::HcMixBf16(c(), xn, gate, kHc, true, true);
-  Run({act, mixed, blob});
-  EXPECT_EQ(PlannedFor(act), kg::kHcLoName);
-  EXPECT_EQ(PlannedFor(mixed), kg::kHcMixBf16Name);
-  std::vector<double> want_lo(lo_h.size());
-  for (std::size_t i = 0; i < lo_h.size(); ++i) {
-    const double v = lo_h[i] / static_cast<double>(kHc);
-    want_lo[i] = v * Sigmoid(v);
-  }
-  const auto act_b = Download<std::uint16_t>(act);
-  std::vector<float> act_f(act_b.size());
-  std::ranges::transform(act_b, act_f.begin(), FromBf16);
-  ExpectNear(act_f, want_lo, 2e-5, "silu(lo / hc) in BF16");
-  std::vector<double> want(static_cast<std::size_t>(kWidth * t), 0.0);
-  for (std::int64_t r = 0; r < t; ++r) {
-    for (std::int64_t i = 0; i < kWidth; ++i) {
-      double sum = 0.0;
-      for (std::int64_t k = 0; k < kHc; ++k) {
-        const auto at = static_cast<std::size_t>((r * wide) + (k * kWidth) + i);
-        sum += static_cast<double>(FromBf16(xn_b[at])) * Sigmoid(FromBf16(gate_b[at]));
-      }
-      want[static_cast<std::size_t>((r * kWidth) + i)] = sum / kHc;
+  for (const auto [width, hc] : std::array<std::array<std::int64_t, 2>, 4>{
+           {{kWidth, kHc}, {384, 9}, {128, 17}, {8192, 3}}}) {
+    SCOPED_TRACE(::testing::Message() << width << "/" << hc);
+    constexpr std::int64_t t = 21;
+    constexpr std::int64_t rank = 320;
+    const std::int64_t wide = width * hc;
+    const auto lo_h = Normal(21, static_cast<std::size_t>(rank * t), 4.0f);
+    const auto xn_f = Normal(22, static_cast<std::size_t>(wide * t));
+    const auto gate_f = Normal(23, static_cast<std::size_t>(wide * t), 3.0f);
+    const auto xn_b = ToBf16(xn_f);
+    const auto gate_b = ToBf16(gate_f);
+    ggml_tensor* lo = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, rank, t), lo_h);
+    ggml_tensor* xn = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, wide, t), xn_b);
+    ggml_tensor* gate = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, wide, t), gate_b);
+    ggml_tensor* act = kg::HcLo(c(), lo, hc);
+    ggml_tensor* mixed = kg::HcMixBf16(c(), xn, gate, hc);
+    ggml_tensor* blob = kg::HcMixBf16(c(), xn, gate, hc, true, true);
+    Run({act, mixed, blob});
+    EXPECT_EQ(PlannedFor(act), kg::kHcLoName);
+    EXPECT_EQ(PlannedFor(mixed), kg::kHcMixBf16Name);
+    std::vector<double> want_lo(lo_h.size());
+    for (std::size_t i = 0; i < lo_h.size(); ++i) {
+      const double v = lo_h[i] / static_cast<double>(hc);
+      want_lo[i] = v * Sigmoid(v);
     }
+    const auto act_b = Download<std::uint16_t>(act);
+    std::vector<float> act_f(act_b.size());
+    std::ranges::transform(act_b, act_f.begin(), FromBf16);
+    ExpectNear(act_f, want_lo, 2e-5, "silu(lo / hc) in BF16");
+    std::vector<double> want(static_cast<std::size_t>(width * t), 0.0);
+    for (std::int64_t r = 0; r < t; ++r) {
+      for (std::int64_t i = 0; i < width; ++i) {
+        double sum = 0.0;
+        for (std::int64_t k = 0; k < hc; ++k) {
+          const auto at = static_cast<std::size_t>((r * wide) + (k * width) + i);
+          sum += static_cast<double>(FromBf16(xn_b[at])) * Sigmoid(FromBf16(gate_b[at]));
+        }
+        want[static_cast<std::size_t>((r * width) + i)] = sum / static_cast<double>(hc);
+      }
+    }
+    const auto got = Download(mixed);
+    ExpectNear(got, want, 1e-11, "mix");
+    // The blob: the same mix, its MXFP8 quantization and its BF16.
+    const kg::HcMixLayout ml{.width = width, .t = t, .bf16 = true};
+    const auto bytes = Download<std::uint8_t>(blob);
+    std::vector<float> blob_mixed(want.size());
+    std::memcpy(blob_mixed.data(), bytes.data() + kg::HcMixLayout::mixed(), blob_mixed.size() * 4);
+    EXPECT_EQ(blob_mixed, got);
+    const std::vector<std::uint8_t> quantized(
+        bytes.begin() + static_cast<std::ptrdiff_t>(ml.quantized()),
+        bytes.begin() + static_cast<std::ptrdiff_t>(ml.quantized() + ml.quantized_bytes()));
+    const std::vector<double> got_d(got.begin(), got.end());
+    ExpectQuantized(quantized, got_d, width, t, "the mix's MXFP8");
+    std::vector<std::uint16_t> rounded(want.size());
+    std::memcpy(rounded.data(), bytes.data() + ml.rounded(), rounded.size() * 2);
+    EXPECT_EQ(rounded, ToBf16(got));
   }
-  const auto got = Download(mixed);
-  ExpectNear(got, want, 1e-11, "mix");
-  // The blob: the same mix, its MXFP8 quantization and its BF16.
-  const kg::HcMixLayout ml{.width = kWidth, .t = t, .bf16 = true};
-  const auto bytes = Download<std::uint8_t>(blob);
-  std::vector<float> blob_mixed(want.size());
-  std::memcpy(blob_mixed.data(), bytes.data() + kg::HcMixLayout::mixed(), blob_mixed.size() * 4);
-  EXPECT_EQ(blob_mixed, got);
-  const std::vector<std::uint8_t> quantized(
-      bytes.begin() + static_cast<std::ptrdiff_t>(ml.quantized()),
-      bytes.begin() + static_cast<std::ptrdiff_t>(ml.quantized() + ml.quantized_bytes()));
-  const std::vector<double> got_d(got.begin(), got.end());
-  ExpectQuantized(quantized, got_d, kWidth, t, "the mix's MXFP8");
-  std::vector<std::uint16_t> rounded(want.size());
-  std::memcpy(rounded.data(), bytes.data() + ml.rounded(), rounded.size() * 2);
-  EXPECT_EQ(rounded, ToBf16(got));
+}
+
+TEST_F(Qwen38FastTest, ScaledSiluPreservesFiniteScaleAndRefusesInvalidMetadata) {
+  const auto source = Normal(151, 91, 4.0f);
+  auto* lo = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 13, 7), source);
+  for (const float scale : {0.3f, 0.0f, -0.0f, -1.0f, 1.0f / 9.0f, 1e-5f}) {
+    auto* act = kg::ScaledSiluBf16(c(), lo, scale);
+    ASSERT_NE(act, nullptr);
+    Run({act});
+    EXPECT_EQ(PlannedFor(act), kg::kHcLoName);
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(kg::LlmpOpEps(act)),
+              std::bit_cast<std::uint32_t>(scale));
+    std::vector<double> expected(source.size());
+    for (std::size_t i = 0; i < source.size(); ++i) {
+      const double x = static_cast<double>(source[i] * scale);
+      expected[i] = x * Sigmoid(x);
+    }
+    const auto raw = Download<std::uint16_t>(act);
+    std::vector<float> actual(raw.size());
+    std::ranges::transform(raw, actual.begin(), FromBf16);
+    ExpectNear(actual, expected, 2e-5, "finite scaled SiLU");
+  }
+  EXPECT_EQ(kg::ScaledSiluBf16(c(), lo, std::numeric_limits<float>::infinity()), nullptr);
+  EXPECT_EQ(kg::ScaledSiluBf16(c(), lo, std::numeric_limits<float>::quiet_NaN()), nullptr);
+  auto oversized = *lo;
+  oversized.ne[0] = INT64_MAX;
+  EXPECT_EQ(kg::ScaledSiluBf16(c(), &oversized, 0.3f), nullptr);
+  EXPECT_EQ(kg::HcLo(c(), lo, 0), nullptr);
+}
+
+TEST_F(Qwen38FastTest, HcFoldRefusesStorageVectorAndParameterBounds) {
+  auto* x =
+      Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, 128 * 9, 3), ToBf16(Normal(153, 128 * 9 * 3)));
+  auto* gate =
+      Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_BF16, 128 * 9, 3), ToBf16(Normal(154, 128 * 9 * 3)));
+  auto* mixed = kg::HcMixBf16(c(), x, gate, 9);
+  ASSERT_NE(mixed, nullptr);
+  Run({mixed});
+  ASSERT_TRUE(kg::CheckHcMixBf16(mixed));
+  EXPECT_EQ(kg::HcMixBf16(c(), x, gate, 0), nullptr);
+  EXPECT_EQ(kg::HcMixBf16(c(), x, gate, 7), nullptr);
+  EXPECT_FALSE(kg::HcFoldExtents(8, INT64_MAX, 1));
+  EXPECT_FALSE(kg::HcFoldExtents(8, 9, INT64_MAX));
+  EXPECT_FALSE(kg::HcFoldExtents(8 * 1024, INT32_MAX, INT32_MAX));
+  EXPECT_FALSE(kg::HcFoldExtents(127, 9, 3));
+  EXPECT_FALSE(kg::HcFoldExtents((1 << 20) + 128, 9, 21, true));
+  EXPECT_TRUE(kg::HcFoldExtents((1 << 20) + 128, 9, 21, false));
+  const auto saved = Download(mixed);
+  auto bad = *mixed;
+  bad.data = x->data;
+  EXPECT_FALSE(kg::CheckHcMixBf16(&bad));
+  auto pitched = *x;
+  pitched.nb[1] += 2;
+  bad = *mixed;
+  bad.src[0] = &pitched;
+  EXPECT_FALSE(kg::CheckHcMixBf16(&bad));
+  auto truncated = *gate;
+  truncated.ne[0] -= 8;
+  bad = *mixed;
+  bad.src[1] = &truncated;
+  EXPECT_FALSE(kg::CheckHcMixBf16(&bad));
+  EXPECT_EQ(Download(mixed), saved);
 }
 
 TEST_F(Qwen38FastTest, TheRouterPicksTheTopExpertsAndTheSharedGate) {

@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -1524,17 +1525,93 @@ TEST(GgmlLowerQwen38Test, QsaPrepTokenRowsComeFromTheLogicalHeadStrides) {
   }
 }
 
+TEST(GgmlLowerQwen38Test, ScaledSiluLoweringRetainsTheOriginalScale) {
+  for (const float scale : {0.3F, -1.0F, 0.0F, -0.0F, 1.0F / 17.0F}) {
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({13, 7})));
+    const std::array sources{x};
+    const std::array encodings{llmp::format::Encoding::kBF16};
+    b.Output(b.Fused(ir::FusedKind::kScaledUnary, sources, ir::ScaledUnaryParams{.scale = scale},
+                     encodings)[0]);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph);
+    co::StepGraph step{.graph = std::move(*graph),
+                       .inputs = {{.tensor = x, .kind = co::InputKind::kFeatures}},
+                       .weights = {},
+                       .state = {}};
+    const pl::StepShape shape{.segments = {{.rows = 7, .outputs = 7}}};
+    const auto registry = PlanningRegistry();
+    auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), {},
+                         {.staged = std::vector<ir::TensorId>{x},
+                          .written = &kg::WrittenBytes,
+                          .within = &kg::WithinRoot,
+                          .shape = &shape});
+    ASSERT_TRUE(plan) << llmp::test_support::Failed(plan, [](const auto& e) {
+                           return e.detail;
+                         }).value_or("");
+    const kn::Addresses addresses{};
+    const kn::LowerInput input{*plan, step, shape, addresses};
+    auto lowered = kg::LowerStep(input, registry, Device());
+    ASSERT_TRUE(lowered) << llmp::test_support::Failed(lowered, [](const auto& e) {
+                              return e.detail;
+                            }).value_or("");
+    std::size_t found = 0;
+    for (const auto* node : lowered->nodes) {
+      if (kg::LlmpOpOf(node) != kg::LlmpOp::kHcLo) continue;
+      ++found;
+      EXPECT_EQ(std::bit_cast<std::uint32_t>(kg::LlmpOpEps(node)),
+                std::bit_cast<std::uint32_t>(scale));
+    }
+    EXPECT_EQ(found, 1U);
+  }
+}
+
+TEST(GgmlLowerQwen38Test, HcFoldCapabilitiesUseVectorAndStorageBounds) {
+  const auto* fold = kg::CapabilityOf(kg::kHcMixBf16Name);
+  ASSERT_NE(fold, nullptr);
+  ir::HcFoldParams p{.streams = 9};
+  std::array inputs{ex::OperandFormat{.operand = 0, .ne = {384 * 9, 21, 1, 1}},
+                    ex::OperandFormat{.operand = 1, .ne = {384 * 9, 21, 1, 1}}};
+  ex::CapabilityQuery q{.operands = inputs, .arch = 121, .params = std::as_bytes(std::span(&p, 1))};
+  EXPECT_TRUE(fold->accepts(q));
+  p.prepared = true;
+  p.rounded = true;
+  EXPECT_TRUE(fold->accepts(q));
+  inputs[0].ne[0] = inputs[1].ne[0] = ((1U << 20) + 128U) * 9ULL;
+  EXPECT_FALSE(fold->accepts(q));
+  p.prepared = false;
+  p.rounded = false;
+  EXPECT_TRUE(fold->accepts(q));
+  p.prepared = true;
+  p.rounded = true;
+  inputs[0].ne[0] = inputs[1].ne[0] = 384 * 9;
+  inputs[0].ne[0] += 1;
+  EXPECT_FALSE(fold->accepts(q));
+  inputs[0].ne[0] = UINT64_MAX;
+  EXPECT_FALSE(fold->accepts(q));
+  inputs[0].ne[0] = 384 * 9;
+  inputs[0].ne[1] = UINT64_MAX;
+  EXPECT_FALSE(fold->accepts(q));
+}
+
 TEST(GgmlLowerQwen38Test, FastCapabilitiesPreserveTheOperationsParameters) {
   const ex::Capability* lo = kg::CapabilityOf(kg::kHcLoName);
   ASSERT_NE(lo, nullptr);
   ASSERT_NE(lo->accepts, nullptr);
   ir::ScaledUnaryParams unary;
-  ex::CapabilityQuery q{.arch = 121, .params = std::as_bytes(std::span(&unary, 1))};
-  for (const std::uint32_t streams : {1U, 2U, 3U, 4U, 8U}) {
+  const std::array lo_inputs{ex::OperandFormat{.operand = 0, .ne = {13, 7, 1, 1}}};
+  ex::CapabilityQuery q{
+      .operands = lo_inputs, .arch = 121, .params = std::as_bytes(std::span(&unary, 1))};
+  for (const std::uint32_t streams : {1U, 2U, 3U, 4U, 8U, 9U, 17U}) {
     unary.scale = 1.0F / static_cast<float>(streams);
     EXPECT_TRUE(lo->accepts(q));
   }
   for (const float scale : {0.3F, 0.0F, -1.0F, 1.0F / 9.0F}) {
+    unary.scale = scale;
+    EXPECT_TRUE(lo->accepts(q));
+  }
+  for (const float scale :
+       {std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
     unary.scale = scale;
     EXPECT_FALSE(lo->accepts(q));
   }

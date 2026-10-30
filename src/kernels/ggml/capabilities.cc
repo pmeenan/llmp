@@ -1650,18 +1650,23 @@ bool AcceptsHcPrep(const ex::CapabilityQuery& q) {
 bool AcceptsHcLo(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::ScaledUnaryParams>(q);
   if (!Built(q) || !p || p->fn != ir::UnaryFn::kSilu) return false;
-  // HcLo scales by the reciprocal of its integer stream count. Rounding
-  // an arbitrary scale to a count would silently change the operation.
-  for (std::uint32_t streams = 1; streams <= 8; ++streams) {
-    if (p->scale == 1.0F / static_cast<float>(streams)) return true;
-  }
-  return false;
+  const auto* x = Operand(q, 0);
+  return std::isfinite(p->scale) && x && x->ne[0] > 0 && x->ne[1] > 0 &&
+         x->ne[0] <= INT32_MAX / x->ne[1] && x->ne[2] == 1 && x->ne[3] == 1;
 }
 bool AcceptsHcFold(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::HcFoldParams>(q);
-  if (!Built(q) || Has(q, 2) || !p || p->streams < 2 || p->streams > 8) return false;
+  if (!Built(q) || Has(q, 2) || !p || p->streams < 2 || p->streams > INT32_MAX ||
+      Ne(q, 0, 0) > INT64_MAX || Ne(q, 0, 1) > INT32_MAX || Ne(q, 0, 0) % p->streams != 0)
+    return false;
+  if (!ShapedOperand(q, 0, {Ne(q, 0, 0), Ne(q, 0, 1), 1, 1}) ||
+      !ShapedOperand(q, 1, {Ne(q, 0, 0), Ne(q, 0, 1), 1, 1}))
+    return false;
   const std::uint64_t width = Ne(q, 0, 0) / p->streams;
   const std::uint64_t rows = Ne(q, 0, 1);
+  if (!HcFoldExtents(static_cast<std::int64_t>(width), p->streams, static_cast<std::int64_t>(rows),
+                     p->prepared))
+    return false;
   // The prepared and rounded rows past the vector product's columns, of
   // whole 128-value MXFP8 rows (HcMixLayout), rounded only beside prepared.
   if (p->prepared && (rows <= static_cast<std::uint64_t>(kMxfp8VecWaveColumns) || width % 128 != 0))
@@ -2804,10 +2809,10 @@ const std::array kEntries = {
           "; selectable for the build's SASS architectures: 2 to 8 streams of widths of 8 to "
           "4,096, a BF16 inject"},
     Entry{kHcLoName, Cap(F(FusedKind::kScaledUnary), kHcLoRules, &AcceptsHcLo, true),
-          "; selectable for the build's SASS architectures: SiLU scaled by the reciprocal of "
-          "1 to 8 streams"},
+          "; selectable for the build's SASS architectures: SiLU with the original finite scale"},
     Entry{kHcMixBf16Name, Cap(F(FusedKind::kHcFold), kHcFoldRules, &AcceptsHcFold, true),
-          "; selectable for the build's SASS architectures: 2 to 8 streams; prepared past 16 "
+          "; selectable for the build's SASS architectures: positive I32 streams within signed "
+          "storage; prepared past 16 "
           "rows of whole 128-value rows"},
     Entry{kHcCombineName, Cap(F(FusedKind::kHcCombine), kHcCombineRules, &AcceptsHcCombine, true),
           kBuilt},

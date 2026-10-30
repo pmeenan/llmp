@@ -27,11 +27,12 @@ bool Shape(const ggml_tensor* tensor, const std::array<std::int64_t, 4>& shape) 
 bool ContiguousStrides(const ggml_tensor* tensor) {
   std::uint64_t stride = sizeof(float);
   for (int i = 0; i < GGML_MAX_DIMS; ++i) {
-    if (tensor->nb[i] != stride) {
+    if (tensor->ne[i] <= 0 || tensor->nb[i] != stride ||
+        static_cast<std::uint64_t>(tensor->ne[i]) >
+            static_cast<std::uint64_t>(INT64_MAX) / stride) {
       return false;
     }
-    // Called only after the fixed shapes have been checked. The largest
-    // complete operand is 4096*6*4096 F32, so this cannot overflow.
+    // Bound every prefix product before GGML byte-count arithmetic.
     stride *= static_cast<std::uint64_t>(tensor->ne[i]);
   }
   return true;
@@ -54,9 +55,7 @@ bool Dsv4WeightedReduceFits(const ggml_tensor* down, const ggml_tensor* weights)
     return false;
   }
   const std::int64_t rows = down->ne[2];
-  return rows > 0 && rows <= kDsv4WeightedReduceMaxRows &&
-         Shape(down, {kDsv4WeightedReduceWidth, kDsv4WeightedReduceSlots, rows, 1}) &&
-         Shape(weights, {1, kDsv4WeightedReduceSlots, rows, 1}) && ContiguousStrides(down) &&
+  return down->ne[3] == 1 && Shape(weights, {1, down->ne[1], rows, 1}) && ContiguousStrides(down) &&
          ContiguousStrides(weights);
 }
 
@@ -69,14 +68,15 @@ std::expected<void, KernelFailure> CheckDsv4WeightedReduce(const Dsv4WeightedRed
   }
   const std::int64_t rows = desc.down.tensor->ne[2];
   if (!Dsv4WeightedReduceFits(desc.down.tensor, desc.weights.tensor) ||
-      !Shape(desc.values.tensor, {kDsv4WeightedReduceWidth, rows, 1, 1})) {
+      !Shape(desc.values.tensor, {desc.down.tensor->ne[0], rows, 1, 1})) {
     return detail::Rejected(
-        "dsv4 weighted reduction requires width4096, six slots and rows1..4096");
+        "weighted reduction requires matching positive width, slots and rows within signed bytes");
   }
   std::array<Access, 3> accessed{};
   for (std::size_t i = 0; i < operands.size(); ++i) {
     const auto& operand = operands[i];
-    if (!ContiguousStrides(operand.tensor) || !detail::Aligned(operand.tensor, alignof(float))) {
+    if (!ContiguousStrides(operand.tensor) || !detail::Aligned(operand.tensor, alignof(float)) ||
+        !detail::AllCurrent({operand.tensor})) {
       return detail::Rejected("dsv4 weighted reduction requires contiguous, aligned F32 operands");
     }
     const auto address = reinterpret_cast<std::uintptr_t>(operand.tensor->data);
@@ -104,8 +104,7 @@ std::expected<void, KernelFailure> CheckDsv4OrderedReduce(const ggml_tensor* nod
     }
   }
   if (!Dsv4WeightedReduceFits(node->src[0], node->src[1]) || !detail::IsF32(node) ||
-      !Shape(node, {kDsv4WeightedReduceWidth, node->src[0]->ne[2], 1, 1}) ||
-      !ContiguousStrides(node)) {
+      !Shape(node, {node->src[0]->ne[0], node->src[0]->ne[2], 1, 1}) || !ContiguousStrides(node)) {
     return detail::Rejected("ordered weighted-reduction graph metadata differs");
   }
   // The executor protects the graph's bound allocation extents through

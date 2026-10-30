@@ -1849,7 +1849,7 @@ std::expected<void, KernelFailure> RunHcLo(LaunchContext& launch, ggml_tensor* n
     const std::int64_t n = ggml_nelements(node);
     HcLoKernel<<<Blocks(n, kThreads), kThreads, 0, context.stream()>>>(
         static_cast<const float*>(node->src[0]->data), static_cast<nv_bfloat16*>(node->data), n,
-        1.0f / static_cast<float>(LlmpOpInt(node, 0)));
+        LlmpOpEps(node));
   });
 }
 

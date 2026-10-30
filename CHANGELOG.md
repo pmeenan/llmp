@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Ordered reduction and sigmoid HC accept more widths, slots and streams
+  within checked storage bounds, while scaled SiLU preserves its original
+  finite scale ([bounded correctness and kernel speed results](docs/experiments/hc-reduce/RESULTS.md)).
+
 - Qwen2 FP16 and EXL3 4.0/4.5 now batch concurrent requests on the shared
   dense-decoder policy, with bounded C1/C2/C4 state, quality and speed controls
   ([results and remaining comparator gaps](docs/experiments/m35-u7e-qwen2/README.md)).
