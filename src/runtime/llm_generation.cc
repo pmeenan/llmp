@@ -59,13 +59,18 @@ Llm::GenerationSession::~GenerationSession() {
 
 std::expected<std::unique_ptr<Llm::GenerationSession>, std::string> Llm::BeginGeneration(
     Branch& branch, const std::vector<float>& last, const GenerateOptions& options, Generation& out,
-    bool resume) {
+    bool resume, std::optional<std::int32_t> chosen) {
   CheckBranch(branch);
   // A resumed generation chooses nothing from `last`: after a restore of its
   // spilled state (no prefill) there are none.
-  if (last.empty() && !resume) {
+  if (last.empty() && !resume && !chosen) {
     return Error(std::format("{} has no prefill's logits to generate from", name_));
   }
+  if (chosen && (resume || options.keep_logits || options.on_logits || options.tool_sampling ||
+                 (options.sampling && options.sampling->temperature > 0) ||
+                 !execution::InVocabulary(*chosen, tokenizer_ ? tokenizer_->size() : 0) ||
+                 std::cmp_greater_equal(*chosen, logit_width_)))
+    return Error("the prompt token does not satisfy the generation output contract");
   if (options.max_tokens == 0) {
     return Error("generation needs a positive token budget");
   }
@@ -80,7 +85,7 @@ std::expected<std::unique_ptr<Llm::GenerationSession>, std::string> Llm::BeginGe
   auto session =
       std::unique_ptr<GenerationSession>(new GenerationSession(*this, branch, options, out));
   branch.generation_session_ = session.get();
-  if (auto began = session->Begin(last, resume); !began) {
+  if (auto began = session->Begin(last, resume, chosen); !began) {
     session->Close();
     return std::unexpected(began.error());
   }
@@ -135,7 +140,8 @@ bool Llm::GenerationSession::Report() {
   return options_.on_tokens(fresh);
 }
 
-Status Llm::GenerationSession::Begin(const std::vector<float>& last, bool resume) {
+Status Llm::GenerationSession::Begin(const std::vector<float>& last, bool resume,
+                                     std::optional<std::int32_t> chosen) {
   if (!model_.ReserveTokens(branch_, all_, all_charge_, branch_.history_.size() + 1)) {
     return Error("native generation history exceeds the execution budget");
   }
@@ -169,7 +175,8 @@ Status Llm::GenerationSession::Begin(const std::vector<float>& last, bool resume
   }
   if (options_.tool_sampling)
     options_.tool_sampling->Budget(options_.max_tokens, model_.context_ - branch_.history_.size());
-  auto first = model_.Choose(branch_, last, branch_.history_.size());
+  auto first = chosen ? std::expected<std::int32_t, std::string>(*chosen)
+                      : model_.Choose(branch_, last, branch_.history_.size());
   if (!first) {
     return std::unexpected(first.error());
   }

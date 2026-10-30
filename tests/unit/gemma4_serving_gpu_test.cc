@@ -30,6 +30,7 @@
 
 #include "base/sha256.h"
 #include "engine/paged_node.h"
+#include "plain_token_serving_checks.h"
 #include "runtime/serving.h"
 #include "tokenizer_fixtures.h"
 #include "v1_frozen.h"
@@ -434,6 +435,14 @@ class Gemma4AssistantServingGpu : public Gemma4EnvelopeServingGpu {
  protected:
   bool Assistant() const override { return true; }
 };
+
+TEST_P(Gemma4AssistantServingGpu, PromptDeviceTokenPreservesStateAndContinuation) {
+  const auto checked = llmp::test::CheckPromptPublication(
+      *server, *model, 262144,
+      [&](std::uint32_t slot) { return llmp::test::PromptStateHash(*server, *model, slot); },
+      [&] { return model->counts().greedy_tokens; });
+  ASSERT_TRUE(checked) << (checked ? "" : checked.error());
+}
 
 TEST_P(Gemma4AssistantServingGpu, DraftsFromTheTargetsStateAreVerifiedAndKept) {
   ASSERT_TRUE(model->speculative());

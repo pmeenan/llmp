@@ -1805,6 +1805,53 @@ class LlmTools : public LlmScores {
   }
 };
 
+TEST_F(LlmTools, DevicePromptTokenRejectsChangedOutputConsumers) {
+  auto constraint = Constraint();
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    SCOPED_TRACE(mode);
+    ASSERT_TRUE(BranchAt(0).Clear());
+    rt::GenerateOptions options;
+    options.max_tokens = 1;
+    options.stop = false;
+    auto opened = BranchAt(0).BeginPrompt(std::array<std::int32_t, 3>{'x', 'y', 'z'});
+    ASSERT_TRUE(opened);
+    auto& prompt = **opened;
+    prompt.SetGenerationOutput(options);
+    while (!prompt.done()) ASSERT_TRUE(prompt.Advance());
+    ASSERT_TRUE(prompt.has_device_token());
+    if (mode == 0) options.keep_logits = true;
+    if (mode == 1) options.on_logits = [](std::int32_t, std::span<const float>) { return true; };
+    if (mode == 2) options.sampling = llmp::execution::SamplingParams{.temperature = 0.5F};
+    if (mode == 3) options.tool_sampling = constraint;
+    rt::Generation out;
+    auto begun = prompt.BeginGeneration(options, out);
+    EXPECT_FALSE(begun);
+    EXPECT_TRUE(out.tokens.empty());
+    EXPECT_FALSE(prompt.has_device_token());
+    ASSERT_TRUE(prompt.Finish());
+  }
+}
+
+TEST_F(LlmTools, ConstrainedFirstTokenRetainsItsCompletePromptRow) {
+  auto constraint = Constraint();
+  rt::GenerateOptions options;
+  options.max_tokens = 1;
+  options.stop = false;
+  options.tool_sampling = constraint;
+  auto opened = BranchAt(0).BeginPrompt(std::array<std::int32_t, 3>{'x', 'y', 'z'});
+  ASSERT_TRUE(opened);
+  auto& prompt = **opened;
+  prompt.SetGenerationOutput(options);
+  while (!prompt.done()) ASSERT_TRUE(prompt.Advance());
+  EXPECT_FALSE(prompt.has_device_token());
+  EXPECT_EQ(prompt.last().size(), 259U);
+  rt::Generation out;
+  auto begun = prompt.BeginGeneration(options, out);
+  ASSERT_TRUE(begun) << Failed(begun).value_or("");
+  ASSERT_TRUE((*begun)->Finish());
+  EXPECT_EQ(out.tokens.size(), 1U);
+}
+
 // A tools request keeps the device's greedy choice wherever its constraint
 // restricts nothing (B3): every unconstrained auto step outside a call; a
 // named choice forces its opener on the host.
@@ -1879,14 +1926,19 @@ TEST_P(LlmPaddedHead, APaddingRowTheDeviceChoosesIsChosenAgainOnTheHost) {
   };
   source_->options().transform_native_token = [](pl::Phase, std::int32_t, std::int32_t,
                                                  std::int32_t) { return std::int32_t{262}; };
-  std::vector<float> last;
-  ASSERT_TRUE(BranchAt(0).Prefill(std::array<std::int32_t, 1>{'x'}, last));
   rt::GenerateOptions options;
   options.max_tokens = 4;
   options.stop = false;
   const auto before = llm_->counts().greedy_tokens;
   rt::Generation output;
-  ASSERT_TRUE(BranchAt(0).Generate(last, options, output));
+  auto opened = BranchAt(0).BeginPrompt(std::array<std::int32_t, 1>{'x'});
+  ASSERT_TRUE(opened);
+  (*opened)->SetGenerationOutput(options);
+  while (!(*opened)->done()) ASSERT_TRUE((*opened)->Advance());
+  auto begun = (*opened)->BeginGeneration(options, output);
+  ASSERT_TRUE(begun) << Failed(begun).value_or("");
+  while (!(*begun)->done()) ASSERT_TRUE((*begun)->RunScalarStep());
+  ASSERT_TRUE((*begun)->Finish());
   EXPECT_EQ(output.tokens, (std::vector<std::int32_t>(4, 'a')));
   EXPECT_EQ(llm_->counts().greedy_tokens, before);  // no device choice kept
 }
@@ -1914,18 +1966,22 @@ TEST_F(LlmTools, ABoundHeadKeepsTheDeviceGreedyChoiceWithoutRetainedRows) {
   // padding one.
   source_->options().transform_native_token = [](pl::Phase, std::int32_t, std::int32_t,
                                                  std::int32_t) { return std::int32_t{'a'}; };
-  std::vector<float> last;
-  ASSERT_TRUE(BranchAt(0).Prefill(std::array<std::int32_t, 1>{'x'}, last));
   rt::GenerateOptions options;
   options.max_tokens = 4;
   options.stop = false;
   const auto before = llm_->counts().greedy_tokens;
   rt::Generation output;
-  ASSERT_TRUE(BranchAt(0).Generate(last, options, output));
+  auto opened = BranchAt(0).BeginPrompt(std::array<std::int32_t, 1>{'x'});
+  ASSERT_TRUE(opened);
+  (*opened)->SetGenerationOutput(options);
+  while (!(*opened)->done()) ASSERT_TRUE((*opened)->Advance());
+  auto begun = (*opened)->BeginGeneration(options, output);
+  ASSERT_TRUE(begun) << Failed(begun).value_or("");
+  while (!(*begun)->done()) ASSERT_TRUE((*begun)->RunScalarStep());
+  ASSERT_TRUE((*begun)->Finish());
   EXPECT_EQ(output.tokens, (std::vector<std::int32_t>(4, 'a')));
-  // The first token comes from the prompt's own row; the rest are the
-  // device's choices.
-  EXPECT_EQ(llm_->counts().greedy_tokens - before, 3U);
+  // The bounded prompt frontier and all decode rows choose on device.
+  EXPECT_EQ(llm_->counts().greedy_tokens - before, 4U);
 }
 
 // The host's proposals from drafters' head rows (no native draft tokens)

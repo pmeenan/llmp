@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Eligible greedy requests return their prompt's first token from the device
+  through a shared owned handoff, preserving head, sampling, tool and resume
+  contracts ([state controls and bounded timing factors](docs/experiments/prompt-gpu-tokens/README.md)).
+
 - MXFP8 vector products select named schedules by CTA and column class,
   replacing one model's dimension selector while preserving measured-rank
   priority ([bounded correctness and schedule screens](docs/experiments/mxfp8-schedule-capability/README.md)).

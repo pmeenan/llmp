@@ -894,12 +894,14 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
       neutral (−0.108%, overlapping ranges), whole diagnostic +0.224%; keep
       host masks selected. This closes only the block sub-investigation as
       not adopted; compressed visible-count masks keep composite T22/T69 open.
-- [ ] **Publish the greedy prompt-completion token on device.** Extend the
-      shared first-token contract across all LLM families, including injected
-      prefill, retained assistant features, catch-up/export/carry and pending
-      rows; preserve requested-score/sampling fallbacks and exact state/head
-      controls. This is a compatible extension of decode publication, not
-      completed T27 decode work or a new public capability.
+- [x] **Publish the greedy prompt-completion token on device** (2026-10-30).
+      One owned `PromptSession` contract covers scalar, joined and mixed
+      prefill, injected writes, assistant features, catch-up/export/carry and
+      pending rows. Requested heads, sampling, tools and resume retain their
+      row/anchor contracts. Short real-model state/head and malformed-owner
+      recovery controls pass; the two paid factors do not establish a broad
+      speed gain. This extends T27's decode publication without a public
+      setting ([results and scope](experiments/prompt-gpu-tokens/README.md)).
 - [ ] **Reduce remaining repeated Setup graph construction/selection cost.**
       Preserve exact configured funding and shape/selector distinctions; the
       selected T96 placement shortcut does not remove graph sizing/building.

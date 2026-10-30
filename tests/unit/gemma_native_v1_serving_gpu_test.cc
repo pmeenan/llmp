@@ -32,6 +32,7 @@
 #include "base/sha256.h"
 #include "engine/live_state.h"
 #include "engine/paged_node.h"
+#include "plain_token_serving_checks.h"
 #include "runtime/serving.h"
 #include "v1_frozen.h"
 
@@ -411,6 +412,15 @@ class GemmaNativeV1ServingGpu : public ::testing::TestWithParam<std::size_t> {
     return {};
   }
 };
+
+TEST_P(GemmaNativeV1ServingGpu, PromptDeviceTokenPreservesStateAndContinuation) {
+  const auto started = Start();
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+  const auto checked = llmp::test::CheckPromptPublication(
+      *life->server, *model, profile().vocab, [&](std::uint32_t slot) { return StateImage(slot); },
+      [&] { return Engine().counts().greedy_tokens; });
+  ASSERT_TRUE(checked) << (checked ? "" : checked.error());
+}
 
 TEST_P(GemmaNativeV1ServingGpu, PublishedMatchesFrozenRowsStateAndSpillContinuation) {
   const auto started = Start();

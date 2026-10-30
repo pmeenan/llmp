@@ -872,6 +872,7 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> NodeBackend::Wor
     ChatWork& frame) {
   const auto budgeted = [&](std::expected<std::unique_ptr<Llm::PromptSession>, std::string> begun) {
     if (begun) {
+      (*begun)->SetGenerationOutput(frame.options);
       // Fresh generation samples one token from prompt logits; resumed
       // generation already owns its anchor and samples nothing here.
       (*begun)->SetContinuationRows(
@@ -901,31 +902,38 @@ Status NodeBackend::BeginChatGeneration(ChatWork& frame) {
     frame.reused = frame.prompt_session->reused();
   }
   const bool stopped = frame.prompt_session->run().stopped;
-  if (auto finished = frame.prompt_session->Finish(); !finished) {
-    frame.error = Failure(500, "the prompt failed: " + finished.error());
-    return {};
+  // A device token remains owned until the direct generation handoff. Full
+  // rows (including scoring settlement) retain the ordinary Finish contract.
+  if (!frame.prompt_session->has_device_token()) {
+    if (auto finished = frame.prompt_session->Finish(); !finished) {
+      frame.error = Failure(500, "the prompt failed: " + finished.error());
+      return {};
+    }
   }
   if (frame.literal != nullptr) {
     frame.literal->EndPrompt();
     if (frame.literal->error()) {
+      (void)frame.prompt_session->Finish();
       frame.error = *frame.literal->error();
       return {};
     }
   }
   if (frame.rendered.max_tokens == 0) {
+    (void)frame.prompt_session->Finish();
     frame.stage = ChatWork::Stage::kDone;
     return {};
   }
   if (stopped || frame.cancelled || !frame.exchange.Next(Phase::kDecode, 0)) {
+    (void)frame.prompt_session->Finish();
     frame.stage = ChatWork::Stage::kDone;
     return {};
   }
   // After a preemption the rebuilt state continues the generation from its
   // anchor; nothing is chosen or streamed again.
-  auto generation = frame.resume ? frame.branch.ResumeGeneration(frame.prompt_session->last(),
-                                                                 frame.options, frame.generation)
-                                 : frame.branch.BeginGeneration(frame.prompt_session->last(),
-                                                                frame.options, frame.generation);
+  auto generation = frame.resume
+                        ? frame.branch.ResumeGeneration(frame.prompt_session->last(), frame.options,
+                                                        frame.generation)
+                        : frame.prompt_session->BeginGeneration(frame.options, frame.generation);
   if (!generation) {
     frame.error = Failure(500, "the generation could not start: " + generation.error());
     return {};

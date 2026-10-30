@@ -517,7 +517,8 @@ class LlmFixture : public ::testing::Test {
       }
     }
   };
-  std::expected<std::unique_ptr<CausalSessions>, std::string> ReadyCausal() {
+  std::expected<std::unique_ptr<CausalSessions>, std::string> ReadyCausal(
+      bool prompt_token = false) {
     auto sessions = std::make_unique<CausalSessions>();
     std::vector<float> head;
     auto warm = BranchAt(0).Prefill(sessions->original, head);
@@ -528,6 +529,7 @@ class LlmFixture : public ::testing::Test {
     auto prompt = BranchAt(1).BeginPrompt(sessions->incoming);
     if (!prompt) return std::unexpected(Failed(prompt).value_or("prompt"));
     sessions->prompt = std::move(*prompt);
+    if (prompt_token) sessions->prompt->SetGenerationOutput(sessions->options);
     while (!sessions->prompt->done()) {
       const auto next = sessions->prompt->NextUnit();
       if (!next) return std::unexpected(Failed(next).value_or("unit"));

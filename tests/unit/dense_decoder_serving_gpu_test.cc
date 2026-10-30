@@ -38,6 +38,7 @@
 #include "base/sha256.h"
 #include "engine/live_state.h"
 #include "engine/paged_node.h"
+#include "plain_token_serving_checks.h"
 #include "runtime/serving.h"
 #include "v1_frozen.h"
 
@@ -475,6 +476,18 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
     return {};
   }
 };
+
+class DensePromptPublicationGpu : public DenseDecoderServingGpu {};
+TEST_P(DensePromptPublicationGpu, PromptDeviceTokenPreservesStateAndContinuation) {
+  const auto started = Start();
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+  const auto checked = llmp::test::CheckPromptPublication(
+      *life->server, *model, profile().vocab, [&](std::uint32_t slot) { return StateImage(slot); },
+      [&] { return model->counts().greedy_tokens; });
+  ASSERT_TRUE(checked) << (checked ? "" : checked.error());
+}
+INSTANTIATE_TEST_SUITE_P(Formats, DensePromptPublicationGpu, ::testing::Values(0U, 1U, 2U, 5U, 8U),
+                         [](const auto& info) { return kProfiles[info.param].name; });
 
 TEST_P(DenseDecoderServingGpu, ServesPromptsScoringWavesSpillAndRestoreOnSharedEngine) {
   const auto started = Start();

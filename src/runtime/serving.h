@@ -1060,6 +1060,13 @@ class Llm final : public Served {
                                                     std::span<PromptSession* const> sessions);
     const PrefillRun& run() const { return run_; }
     const std::vector<float>& last() const { return last_; }
+    // Opt in before the first chunk using the actual generation contract.
+    // Call BeginGeneration on this session to consume its result while it
+    // still owns the branch. Finish alone discards a device token.
+    void SetGenerationOutput(const GenerateOptions& options);
+    bool has_device_token() const { return chosen_.has_value(); }
+    std::expected<std::unique_ptr<GenerationSession>, std::string> BeginGeneration(
+        const GenerateOptions& options, Generation& out);
 
    private:
     friend class Llm;
@@ -1085,6 +1092,8 @@ class Llm final : public Served {
     const bool scoring_;
     const std::function<bool(std::int32_t, std::span<const float>)> on_row_;
     std::vector<float> last_;
+    std::optional<std::int32_t> chosen_;
+    bool device_first_ = false;
     std::uint32_t reused_ = 0;
     PrefillRun run_;
     // Its chunks' seconds, and whether they started at position 0: a whole
@@ -1179,7 +1188,8 @@ class Llm final : public Served {
    private:
     friend class Llm;
     GenerationSession(Llm& model, Branch& branch, const GenerateOptions& options, Generation& out);
-    Status Begin(const std::vector<float>& last, bool resume);
+    Status Begin(const std::vector<float>& last, bool resume,
+                 std::optional<std::int32_t> chosen = std::nullopt);
     bool IsStop(std::int32_t token, const chat::ToolSampling* constraint = nullptr) const;
     bool Report();
     // Ends a deferred capacity refusal as an undeferred one would have.
@@ -1589,7 +1599,7 @@ class Llm final : public Served {
       std::function<bool(std::int32_t, std::span<const float>)> on_row = {});
   std::expected<std::unique_ptr<GenerationSession>, std::string> BeginGeneration(
       Branch& branch, const std::vector<float>& last, const GenerateOptions& options,
-      Generation& out, bool resume = false);
+      Generation& out, bool resume = false, std::optional<std::int32_t> chosen = std::nullopt);
   Status Generate(Branch& branch, const std::vector<float>& last, const GenerateOptions& options,
                   Generation& out, bool resume = false);
   Status SaveState(Branch& branch, void* host);

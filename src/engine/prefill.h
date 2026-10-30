@@ -90,7 +90,7 @@ struct PrefillUnit {
   // Actual future target input rows remaining in this generation session.
   // Absence never supplies an invented peer lifetime.
   std::optional<std::uint32_t> remaining{};
-  bool decode_greedy = false, verify_greedy = false, all_outputs = false;
+  bool prompt_greedy = false, decode_greedy = false, verify_greedy = false, all_outputs = false;
   bool generation_expected = false, sampling = false;
 };
 struct PrefillPeer {

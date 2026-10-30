@@ -54,6 +54,7 @@
 #include "kept_restart_serving_checks.h"
 #include "kernels/common/step_program.h"
 #include "kernels/ggml/plan_step.h"
+#include "plain_token_serving_checks.h"
 #include "planner/plan.h"
 #include "platform/host_probe.h"
 #include "runtime/component_build.h"
@@ -1130,12 +1131,13 @@ class Qwen38GgufKeptGpu : public testing::Test {
   std::FILE* log = nullptr;
   bool retirement_failed = false;
   void CheckKeptRestartContinuesExactly(bool expect_drafts);
+  bool native = false;
   bool mtp = false;  // the native target with its MTP drafter (a per-row tap)
 
   void SetUp() override {
     const auto checkpoint = fs::path(llmp::test_support::ModelsDir()) /
                             "models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6";
-    const std::string_view id = mtp ? kModelOpt : kGguf;
+    const std::string_view id = mtp || native ? kModelOpt : kGguf;
     std::error_code error;
     if (!fs::exists(Store() / id, error))
       GTEST_FAIL() << "no Qwen3.8 artifact " << id << " in " << Store();
@@ -1183,7 +1185,7 @@ class Qwen38GgufKeptGpu : public testing::Test {
     if (dynamic_cast<rt::Llm*>(model) == nullptr)
       return std::unexpected("Qwen3.8 is not on the component engine");
     if (model->logit_width() != kVocab || model->generation_wave_capacity() != 2 ||
-        model->choice_vocabulary() != (mtp ? kModelOptTokens : 0))
+        model->choice_vocabulary() != (mtp || native ? kModelOptTokens : 0))
       return std::unexpected("wrong serving envelope");
     rt::SwapParts parts;
     if (auto r = life->server->Activate(*model, parts); !r) return r;
@@ -1325,4 +1327,34 @@ class Qwen38MtpKeptGpu : public Qwen38GgufKeptGpu {
 };
 TEST_F(Qwen38MtpKeptGpu, ConversationKeptAcrossARestartContinuesExactly) {
   CheckKeptRestartContinuesExactly(true);
+}
+
+TEST_F(Qwen38GgufKeptGpu, PromptDeviceTokenPreservesStateAndContinuation) {
+  const auto started = Start();
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+  const auto checked = llmp::test::CheckPromptPublication(
+      *life->server, *model, kVocab, [&](std::uint32_t slot) { return StateHash(slot); },
+      [&] { return Engine().counts().greedy_tokens; });
+  ASSERT_TRUE(checked) << (checked ? "" : checked.error());
+}
+TEST_F(Qwen38MtpKeptGpu, PromptDeviceTokenPreservesStateAndContinuation) {
+  const auto started = Start();
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+  const auto checked = llmp::test::CheckPromptPublication(
+      *life->server, *model, kVocab, [&](std::uint32_t slot) { return StateHash(slot); },
+      [&] { return Engine().counts().greedy_tokens; });
+  ASSERT_TRUE(checked) << (checked ? "" : checked.error());
+}
+
+class Qwen38NativePromptGpu : public Qwen38GgufKeptGpu {
+ protected:
+  Qwen38NativePromptGpu() { native = true; }
+};
+TEST_F(Qwen38NativePromptGpu, PromptDeviceTokenPreservesStateAndContinuation) {
+  const auto started = Start();
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+  const auto checked = llmp::test::CheckPromptPublication(
+      *life->server, *model, kVocab, [&](std::uint32_t slot) { return StateHash(slot); },
+      [&] { return Engine().counts().greedy_tokens; });
+  ASSERT_TRUE(checked) << (checked ? "" : checked.error());
 }

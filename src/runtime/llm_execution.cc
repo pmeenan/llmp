@@ -1084,6 +1084,11 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
       unit.result = Error(std::format("{} needs its own nonempty prompt chunks", name_));
       continue;
     }
+    if (unit.session && unit.session->device_first_ && unit.want_head && !scoring &&
+        unit.all.size() == unit.session->tokens_.size()) {
+      unit.session->chosen_.reset();
+      unit.chosen = &unit.session->chosen_;
+    }
     en::PrefillHint next{.rows = unit.next.rows,
                          .want_head = unit.next.want_head,
                          .after_rows = unit.next.after_rows,
@@ -1121,6 +1126,7 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
          .next = next,
          .prompt_end = unit.session ? std::optional(unit.session->prompt_rows()) : std::nullopt,
          .remaining = unit.session ? unit.session->continuation_rows() : std::nullopt,
+         .prompt_greedy = unit.session && unit.session->device_first_,
          .decode_greedy = device_greedy_ && unit.session &&
                           !unit.session->continuation_sampling().value_or(true) &&
                           DeviceChooses(*unit.branch),
@@ -1220,16 +1226,22 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
     if (unit.chosen) {
       std::int32_t token = 0;
       if (outcome.outputs.size() != sizeof(token)) {
-        unit.result = Error("mixed decode returned no complete device token");
+        unit.result = Error("causal step returned no complete device token");
+        if (unit.session) unit.branch->needs_clear_ = true;
         continue;
       }
       std::memcpy(&token, outcome.outputs.data(), sizeof(token));
       if (!execution::InVocabulary(token, tokenizer_ ? tokenizer_->size() : 0) ||
           std::cmp_greater_equal(token, logit_width_)) {
-        unit.result = Error("mixed decode returned an invalid device token");
+        unit.result = Error("causal step returned an invalid device token");
+        // Native work already advanced the slot, but CompleteChunk will not
+        // publish the failed prompt's history. Reuse must clear that unmatched
+        // state before admitting another prompt, leaving healthy peers intact.
+        if (unit.session) unit.branch->needs_clear_ = true;
         continue;
       }
       *unit.chosen = token;
+      if (unit.logits) unit.logits->clear();
       ++counts_.greedy_tokens;
     } else if (unit.want_head) {
       const bool scoring = unit.session && unit.session->scoring();

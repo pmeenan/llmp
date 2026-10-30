@@ -324,6 +324,10 @@ if(LLMP_CUDA)
 endif()
 
 if(LLMP_CUDA)
+  add_executable(llmp_prompt_token_bench prompt_token_bench.cc)
+  target_link_libraries(llmp_prompt_token_bench PRIVATE llmp_runtime_serving llmp_warnings)
+  target_link_options(llmp_prompt_token_bench PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../lib/llmp")
+
   # The same screen on the shared engine (M3.6's assistant gate); manual, never CTest.
   add_executable(llmp_gemma_engine_greedy gemma_engine_greedy.cc)
   target_link_libraries(llmp_gemma_engine_greedy PRIVATE llmp_runtime_serving llmp_warnings)

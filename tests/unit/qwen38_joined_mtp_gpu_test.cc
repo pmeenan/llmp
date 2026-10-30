@@ -53,10 +53,11 @@ using llmp::test_support::Failed;
 constexpr std::uint64_t kMiB = 1ULL << 20, kGiB = 1ULL << 30;
 constexpr std::uint64_t kDomain = 104 * kGiB;
 constexpr std::uint32_t kVocabulary = 248320, kDraftLimit = 32768;
-// Factory: at most eleven classes for each of lone/joined owners. Actual
+// Factory: at most twelve classes for each of lone/joined owners, including
+// both full-row and device-token prompt outputs. Actual
 // script: two lone prompts + two companion tails + three joined shapes.
 // Commit: three possible accepted widths for each of two real slots.
-constexpr std::size_t kFactoryClasses = 2 * (1 + 2 + 4 + 4);
+constexpr std::size_t kFactoryClasses = 2 * (2 + 2 + 4 + 4);
 constexpr std::size_t kClasses = kFactoryClasses + 2 * 2 + 5 + 2 * 3;
 constexpr std::uint64_t kProgram = 64 * kMiB;
 constexpr std::uint64_t kNodes = llmp::ir::Graph::kMaxNodes;

@@ -205,6 +205,234 @@ class LlmPromptSessions : public LlmFixture {
   Bytes full_budget_{};
 };
 
+TEST_F(LlmPromptSessions, DevicePromptTokenOwnsHandoffAndPreservesInjectedState) {
+  StartPrompts(64, 8, 2, true);
+  const std::vector<std::int32_t> tokens(19, 2);
+  rt::GenerateOptions options;
+  options.max_tokens = 1;
+  options.stop = false;
+  rt::Generation generated;
+  auto opened = BranchAt(0).BeginPrompt(tokens, 8);
+  ASSERT_TRUE(opened);
+  auto& prompt = **opened;
+  prompt.SetGenerationOutput(options);
+  const auto before = llm_->counts().greedy_tokens;
+  while (!prompt.done()) {
+    ASSERT_TRUE(prompt.Advance());
+    if (!prompt.done()) EXPECT_FALSE(prompt.has_device_token());
+  }
+  EXPECT_TRUE(prompt.has_device_token());
+  EXPECT_TRUE(prompt.last().empty());
+  EXPECT_EQ(llm_->counts().greedy_tokens - before, 1U);
+  EXPECT_EQ(State(0), tokens);
+  CheckInjection(0, tokens);
+  auto begun = prompt.BeginGeneration(options, generated);
+  ASSERT_TRUE(begun) << Failed(begun).value_or("");
+  EXPECT_FALSE(prompt.has_device_token());
+  EXPECT_EQ(generated.tokens, Chain(tokens, 1));
+  EXPECT_TRUE((*begun)->done());
+  ASSERT_TRUE((*begun)->Finish());
+  EXPECT_EQ(BranchAt(0).history(), tokens);  // first output is still the pending anchor
+  EXPECT_FALSE(prompt.BeginGeneration(options, generated));
+  auto continuation = tokens;
+  continuation.push_back(generated.tokens.front());
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(continuation, 0, head, reused));
+  EXPECT_EQ(reused, tokens.size());
+  EXPECT_EQ(head, Head(continuation));
+  CheckInjection(0, continuation);
+}
+
+TEST_F(LlmPromptSessions, FullyReusedPromptResumesItsAnchorWithoutPublishingAnotherFirstToken) {
+  StartPrompts(64, 8, 2);
+  const auto tokens = Prompt(19, 2);
+  rt::GenerateOptions options;
+  options.max_tokens = 4;
+  options.stop = false;
+  rt::Generation out;
+  auto opened = BranchAt(0).BeginPrompt(tokens);
+  ASSERT_TRUE(opened);
+  (*opened)->SetGenerationOutput(options);
+  while (!(*opened)->done()) ASSERT_TRUE((*opened)->Advance());
+  auto begun = (*opened)->BeginGeneration(options, out);
+  ASSERT_TRUE(begun);
+  ASSERT_EQ(out.tokens, Chain(tokens, 1));
+  (*begun)->Cancel();
+  ASSERT_TRUE((*begun)->Finish());
+  const auto before = source_->executed();
+  const auto published = llm_->counts().greedy_tokens;
+  auto reused = BranchAt(0).BeginPrompt(tokens, 0, false, true);
+  ASSERT_TRUE(reused);
+  (*reused)->SetGenerationOutput(options);
+  while (!(*reused)->done()) ASSERT_TRUE((*reused)->Advance());
+  EXPECT_EQ((*reused)->reused(), tokens.size());
+  EXPECT_EQ((*reused)->run().chunks, 0U);
+  EXPECT_TRUE((*reused)->last().empty());
+  EXPECT_FALSE((*reused)->has_device_token());
+  EXPECT_EQ(source_->executed(), before);
+  EXPECT_EQ(llm_->counts().greedy_tokens, published);
+  ASSERT_TRUE((*reused)->Finish());
+  auto resumed = BranchAt(0).ResumeGeneration((*reused)->last(), options, out);
+  ASSERT_TRUE(resumed);
+  while (!(*resumed)->done()) ASSERT_TRUE((*resumed)->RunScalarStep());
+  ASSERT_TRUE((*resumed)->Finish());
+  EXPECT_EQ(out.tokens, Chain(tokens, 4));
+  EXPECT_EQ(llm_->counts().greedy_tokens - published, 3U);
+}
+
+TEST_F(LlmPromptSessions, JoinedPromptTokensKeepIndependentOwnerHandoffs) {
+  StartPrompts(64, 8, 2);
+  rt::GenerateOptions options;
+  options.max_tokens = 1;
+  options.stop = false;
+  std::array<std::unique_ptr<Session>, 2> sessions;
+  std::array<rt::Generation, 2> generated;
+  const std::array<std::vector<std::int32_t>, 2> tokens{Prompt(19, 2), Prompt(19, 4)};
+  for (std::size_t owner = 0; owner < 2; ++owner) {
+    auto opened = BranchAt(owner).BeginPrompt(tokens[owner]);
+    ASSERT_TRUE(opened);
+    sessions[owner] = std::move(*opened);
+    sessions[owner]->SetGenerationOutput(options);
+    ASSERT_TRUE(sessions[owner]->Advance());
+  }
+  const auto before = llm_->counts();
+  while (!sessions[0]->done()) {
+    const std::array active{sessions[1].get(), sessions[0].get()};
+    const std::array<rt::PrefillGoOn, 2> callbacks{};
+    ASSERT_TRUE(llm_->RunPromptWave(active, callbacks));
+  }
+  EXPECT_EQ(llm_->counts().greedy_tokens - before.greedy_tokens, 2U);
+  EXPECT_EQ(llm_->counts().joined_prefill_steps - before.joined_prefill_steps, 3U);
+  for (std::size_t owner = 0; owner < 2; ++owner) {
+    EXPECT_TRUE(sessions[owner]->has_device_token());
+    EXPECT_EQ(State(owner), tokens[owner]);
+    auto begun = sessions[owner]->BeginGeneration(options, generated[owner]);
+    ASSERT_TRUE(begun) << Failed(begun).value_or("");
+    ASSERT_TRUE((*begun)->Finish());
+    EXPECT_EQ(generated[owner].tokens, Chain(tokens[owner], 1));
+    EXPECT_EQ(BranchAt(owner).history(), tokens[owner]);
+  }
+}
+
+TEST_F(LlmPromptSessions, InvalidJoinedPromptTokenPreservesItsHealthyPeer) {
+  StartPrompts(64, 8, 2);
+  rt::GenerateOptions options;
+  options.max_tokens = 1;
+  options.stop = false;
+  const std::array<std::vector<std::int32_t>, 2> tokens{Prompt(11, 2), Prompt(11, 4)};
+  std::array<std::unique_ptr<Session>, 2> sessions;
+  for (std::size_t owner = 0; owner < 2; ++owner) {
+    auto opened = BranchAt(owner).BeginPrompt(tokens[owner]);
+    ASSERT_TRUE(opened);
+    sessions[owner] = std::move(*opened);
+    sessions[owner]->SetGenerationOutput(options);
+    ASSERT_TRUE(sessions[owner]->Advance());
+  }
+  source_->options().transform_native_token = [](pl::Phase phase, std::int32_t slot, std::int32_t,
+                                                 std::int32_t token) {
+    return phase == pl::Phase::kPrefill && slot == 1 ? -1 : token;
+  };
+  const std::array active{sessions[0].get(), sessions[1].get()};
+  const std::array<rt::PrefillGoOn, 2> callbacks{};
+  while (!sessions[0]->done()) ASSERT_TRUE(llm_->RunPromptWave(active, callbacks));
+  EXPECT_TRUE(sessions[0]->last_unit_result());
+  EXPECT_FALSE(sessions[1]->last_unit_result());
+  EXPECT_TRUE(sessions[0]->has_device_token());
+  EXPECT_FALSE(sessions[1]->has_device_token());
+  EXPECT_EQ(sessions[1]->run().chunks, 1U);
+  EXPECT_FALSE(sessions[1]->Finish());
+  rt::Generation out;
+  auto begun = sessions[0]->BeginGeneration(options, out);
+  ASSERT_TRUE(begun);
+  ASSERT_TRUE((*begun)->Finish());
+  EXPECT_EQ(out.tokens, Chain(tokens[0], 1));
+  source_->options().transform_native_token = {};
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(tokens[1], 0, head, reused));
+  EXPECT_EQ(reused, 0U);
+  EXPECT_EQ(head, Head(tokens[1]));
+  EXPECT_EQ(State(0), tokens[0]);
+  EXPECT_EQ(State(1), tokens[1]);
+}
+
+TEST_F(LlmPromptSessions, FirstTokenRowsRemainAvailableForEveryRequestedConsumer) {
+  StartPrompts();
+  const std::vector<std::int32_t> tokens(11, 3);
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    SCOPED_TRACE(mode);
+    ASSERT_TRUE(BranchAt(0).Clear());
+    rt::GenerateOptions options;
+    options.max_tokens = 1;
+    options.stop = false;
+    if (mode == 0) options.keep_logits = true;
+    if (mode == 1) options.sampling = llmp::execution::SamplingParams{.temperature = 0.7F};
+    if (mode == 2) options.on_logits = [](std::int32_t, std::span<const float>) { return true; };
+    auto opened =
+        mode == 3 ? BranchAt(0).BeginScoringPrompt(tokens, {}) : BranchAt(0).BeginPrompt(tokens);
+    ASSERT_TRUE(opened);
+    auto& prompt = **opened;
+    prompt.SetGenerationOutput(options);
+    const auto before = llm_->counts().greedy_tokens;
+    while (!prompt.done()) ASSERT_TRUE(prompt.Advance());
+    EXPECT_FALSE(prompt.has_device_token());
+    EXPECT_EQ(prompt.last(), Head(tokens));
+    EXPECT_EQ(llm_->counts().greedy_tokens, before);
+    rt::Generation generated;
+    auto begun = prompt.BeginGeneration(options, generated);
+    ASSERT_TRUE(begun) << Failed(begun).value_or("");
+    ASSERT_TRUE((*begun)->Finish());
+    EXPECT_EQ(generated.tokens.size(), 1U);
+    EXPECT_EQ(generated.logits.size(), mode == 0 ? 1U : 0U);
+  }
+}
+
+TEST_F(LlmPromptSessions, FinishedCancelledAndFailedPromptsCannotPublishAStaleToken) {
+  StartPrompts();
+  const std::vector<std::int32_t> tokens(11, 3);
+  rt::GenerateOptions options;
+  options.max_tokens = 1;
+  options.stop = false;
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    SCOPED_TRACE(mode);
+    ASSERT_TRUE(BranchAt(0).Clear());
+    auto opened = BranchAt(0).BeginPrompt(tokens);
+    ASSERT_TRUE(opened);
+    auto& prompt = **opened;
+    prompt.SetGenerationOutput(options);
+    if (mode >= 2) {
+      source_->options().native_token = mode == 2 ? -1 : static_cast<std::int32_t>(kWidth);
+      source_->options().native_token_phase = pl::Phase::kPrefill;
+    }
+    while (!prompt.done()) {
+      const auto result = prompt.Advance();
+      if (!result) {
+        EXPECT_GE(mode, 2U);
+        break;
+      }
+    }
+    if (mode == 1) prompt.Cancel();
+    const auto finished = prompt.Finish();
+    EXPECT_EQ(finished.has_value(), mode < 2);
+    EXPECT_FALSE(prompt.has_device_token());
+    rt::Generation generated;
+    EXPECT_FALSE(prompt.BeginGeneration(options, generated));
+    EXPECT_TRUE(generated.tokens.empty());
+    source_->options().native_token.reset();
+    if (mode >= 2) {
+      // No explicit Clear: failed publication must not leave a usable native
+      // cursor beyond the history the prompt session retained.
+      std::vector<float> head;
+      std::uint32_t reused = 0;
+      ASSERT_TRUE(BranchAt(0).PreparePrompt(tokens, 0, head, reused));
+      EXPECT_EQ(reused, 0U);
+      EXPECT_EQ(head, Head(tokens));
+      EXPECT_EQ(State(0), tokens);
+    }
+  }
+}
+
 TEST_F(LlmPromptSessions, ResumablePromptAdmissionIsHostOnlyAndOwnsItsPrompt) {
   StartPrompts(64, 8, 4, true);
   const auto queued = source_->queued();

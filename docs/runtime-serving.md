@@ -1013,10 +1013,18 @@ the head row the runner reads back ([tool calls](tool-calls.md)). DeepSeek adapt
 device IDs through the existing kept-token contract, preserving every target
 feature and drafter-ring write; scalar speculation and draft/verify are
 unchanged. Qwen speculative Draft/Verify keeps its existing lean ID contract. Prompt
-completion still publishes its first-token head to the host across families;
-that compatible device-publication extension remains open. Plain device
-argmax matches host ties and NaN placement, including a NaN at index zero.
-[Own-state/output and bounded performance controls](experiments/plain-gpu-tokens/README.md).
+completion uses the same device publication for an eligible greedy request,
+through the shared prompt session. The actual generation options select the
+output before work; requested logits, positive-temperature sampling, tool constraints, scoring and
+unbounded padded heads retain full rows. A bounded padded head remains eligible.
+The session consumes its chosen token directly into generation while it still
+owns the branch; Finish, cancellation and failure discard the token. Resumed
+sessions reuse their existing anchor without another first-token choice.
+Assistant features, injected state, catch-up, exports and carry remain in the
+same graph and completion path. Setup measures both prompt output variants.
+Plain device argmax matches host ties and NaN placement, including a NaN at
+index zero. [Decode controls](experiments/plain-gpu-tokens/README.md) and
+[prompt publication controls](experiments/prompt-gpu-tokens/README.md).
 
 Qwen3.8 greedy speculation chooses depth two or three using a moving
 acceptance average and a measured relative step cost of 1.16 (its

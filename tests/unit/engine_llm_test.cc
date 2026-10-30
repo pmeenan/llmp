@@ -115,6 +115,35 @@ TEST_F(EngineLlmTest, MixedCausalUnitKeepsEachRoleResultHistoryAndNextStep) {
   Close();
 }
 
+TEST_F(EngineLlmTest, MixedCausalPromptTokenHandoffKeepsBothOwnersAndPendingAnchor) {
+  mixed_causal_ = mixed_outputs_ = true;
+  Start(false, false);
+  Open({&BranchAt(0), &BranchAt(1)});
+  auto ready = ReadyCausal(true);
+  ASSERT_TRUE(ready) << Failed(ready).value_or("");
+  auto& sessions = **ready;
+  const auto before = llm_->counts().greedy_tokens;
+  const std::array prompts{sessions.prompt.get()};
+  const std::array generations{sessions.generation.get()};
+  const std::array<rt::PrefillGoOn, 1> callbacks{};
+  ASSERT_TRUE(llm_->RunCausalWave(prompts, callbacks, generations));
+  EXPECT_EQ(llm_->counts().greedy_tokens - before, 2U);
+  EXPECT_TRUE(sessions.prompt->has_device_token());
+  EXPECT_TRUE(sessions.prompt->last().empty());
+  EXPECT_EQ(BranchAt(1).history(), sessions.incoming);
+  rt::Generation out;
+  auto begun = sessions.prompt->BeginGeneration(sessions.options, out);
+  ASSERT_TRUE(begun) << Failed(begun).value_or("");
+  auto second = std::move(*begun);
+  while (!second->done()) ASSERT_TRUE(second->RunScalarStep());
+  ASSERT_TRUE(second->Finish());
+  EXPECT_EQ(out.tokens, Chain(sessions.incoming, sessions.options.max_tokens));
+  while (!sessions.generation->done()) ASSERT_TRUE(llm_->RunGenerationWave(generations));
+  ASSERT_TRUE(sessions.generation->Finish());
+  EXPECT_EQ(sessions.out.tokens, Chain(sessions.original, sessions.options.max_tokens));
+  Close();
+}
+
 TEST_F(EngineLlmTest, MixedCausalPromptCancellationLeavesItsPeerAndCursorExact) {
   mixed_causal_ = mixed_outputs_ = true;
   Start(false, false);

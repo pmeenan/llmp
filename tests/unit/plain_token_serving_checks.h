@@ -15,6 +15,133 @@
 #include "runtime/serving.h"
 
 namespace llmp::test {
+inline std::expected<base::Sha256Digest, std::string> PromptStateHash(runtime::Server& server,
+                                                                      runtime::Llm& model,
+                                                                      std::uint32_t owner) {
+  auto& node = server.node();
+  auto& slots = model.runner().slots();
+  constexpr std::uint64_t part_bytes = 1ULL << 20U;
+  std::vector<catalog::ExtentId> staging;
+  auto buffer = node.Pinned(part_bytes, 0, staging);
+  if (!buffer) return std::unexpected(buffer.error());
+  base::Sha256 hash;
+  for (std::size_t stage = 0; stage < slots.stages(); ++stage) {
+    for (const auto& range : slots.live(owner, stage).used_ranges()) {
+      const std::array<std::uint64_t, 3> coordinates{stage, range.offset, range.bytes};
+      hash.Update(std::as_bytes(std::span(coordinates)));
+      for (std::uint64_t at = 0; at < range.bytes; at += part_bytes) {
+        const engine::LiveState::Range part{.region = stage,
+                                            .offset = range.offset + at,
+                                            .bytes = std::min(part_bytes, range.bytes - at)};
+        auto retired = engine::LiveState::CopyRetirement::kUnproven;
+        const auto copied = slots.CopyState(owner, *buffer, std::span(&part, 1), true, &retired);
+        if (retired == engine::LiveState::CopyRetirement::kUnproven) {
+          node.KeepPinned(*buffer);
+          return std::unexpected(copied ? "state copy did not retire" : copied.error());
+        }
+        if (!copied) {
+          (void)node.FreePinned(*buffer);
+          return std::unexpected(copied.error());
+        }
+        hash.Update(std::span(static_cast<const std::byte*>(*buffer), part.bytes));
+      }
+    }
+  }
+  if (auto freed = node.FreePinned(*buffer); !freed) return std::unexpected(freed.error());
+  return hash.Finish();
+}
+
+// The complete prompt frontier, including retained feature/carry state, then
+// endogenous generation and a full-head continuation from its pending anchor.
+// The caller observes every initialized stage, not just target KV.
+template <class StateHash, class TokenCount>
+runtime::Status CheckPromptPublication(runtime::Server& server, runtime::Llm& model,
+                                       std::uint32_t vocab, StateHash state_hash,
+                                       TokenCount token_count) {
+  namespace rt = runtime;
+  auto& branch = **model.branch(0);
+  const std::array<rt::Llm::Branch*, 1> active{&branch};
+  if (auto selected = server.SelectRequestBranches(model, active); !selected) return selected;
+  auto payment = server.node().PrepayHost(16ULL << 20U);
+  if (!payment) return std::unexpected(payment.error());
+  std::vector<std::int32_t> tokens(19);
+  for (std::size_t i = 0; i < tokens.size(); ++i) tokens[i] = 100 + (i * 13) % 200;
+  using State = typename decltype(state_hash(0))::value_type;
+  std::array<State, 3> expected_state;
+  std::vector<std::int32_t> expected_tokens, expected_history;
+  std::vector<float> expected_head;
+  for (const bool device : {false, true}) {
+    if (auto cleared = branch.Clear(); !cleared) return cleared;
+    rt::GenerateOptions options;
+    options.max_tokens = 4;
+    options.stop = false;
+    rt::Generation out;
+    auto opened = branch.BeginPrompt(tokens);
+    if (!opened) return std::unexpected(opened.error());
+    struct Sessions {
+      std::unique_ptr<rt::Llm::PromptSession> prompt;
+      std::unique_ptr<rt::Llm::GenerationSession> generation;
+      ~Sessions() {
+        if (generation) {
+          if (!generation->done()) generation->Cancel();
+          (void)generation->Finish();
+        }
+        if (prompt) {
+          prompt->Cancel();
+          (void)prompt->Finish();
+        }
+      }
+    } sessions{.prompt = std::move(*opened), .generation = {}};
+    if (device) sessions.prompt->SetGenerationOutput(options);
+    const auto before = token_count();
+    while (!sessions.prompt->done())
+      if (auto step = sessions.prompt->Advance(); !step) return step;
+    if (sessions.prompt->has_device_token() != device ||
+        token_count() - before != (device ? 1U : 0U) ||
+        sessions.prompt->last().size() != (device ? 0U : vocab))
+      return std::unexpected("prompt publication contract was not selected");
+    auto prompt_state = state_hash(0);
+    if (!prompt_state) return std::unexpected(prompt_state.error());
+    if (device && *prompt_state != expected_state[0])
+      return std::unexpected("prompt publication changed complete initialized state");
+    if (!device) expected_state[0] = *prompt_state;
+    auto generation = sessions.prompt->BeginGeneration(options, out);
+    if (!generation) return std::unexpected(generation.error());
+    sessions.generation = std::move(*generation);
+    while (!sessions.generation->done())
+      if (auto step = sessions.generation->RunScalarStep(); !step) return step;
+    if (auto finished = sessions.generation->Finish(); !finished) return finished;
+    auto generated_state = state_hash(0);
+    if (!generated_state) return std::unexpected(generated_state.error());
+    if (device && (out.tokens != expected_tokens || branch.history() != expected_history ||
+                   *generated_state != expected_state[1]))
+      return std::unexpected("prompt token changed endogenous generation or pending state");
+    if (!device) {
+      expected_tokens = out.tokens;
+      expected_history = branch.history();
+      expected_state[1] = *generated_state;
+    }
+    auto continuation = branch.history();
+    continuation.push_back(out.tokens.back());
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    if (auto continued = branch.PreparePrompt(continuation, 0, head, reused); !continued)
+      return continued;
+    if (head.size() != vocab ||
+        !std::ranges::all_of(head, [](float v) { return std::isfinite(v); }))
+      return std::unexpected("complete finite continuation head is missing");
+    auto continued_state = state_hash(0);
+    if (!continued_state) return std::unexpected(continued_state.error());
+    if (device && (head != expected_head || *continued_state != expected_state[2]))
+      return std::unexpected("prompt publication changed continuation head or state");
+    if (!device) {
+      expected_head = std::move(head);
+      expected_state[2] = *continued_state;
+    }
+  }
+  return {};
+}
+
 // Actual adapter oracle shared by the small-family and paged-LLM fixtures.
 // StateHash observes every initialized range; TokenCount comes from the runner,
 // rather than the requested serving option. All host observations are funded.
@@ -52,12 +179,37 @@ runtime::Status CheckPlainServing(runtime::Server& server, runtime::Llm& model, 
       std::array<std::vector<float>, 2> last;
       std::array<rt::GenerateOptions, 2> options;
       std::array<rt::Generation, 2> outputs;
+      std::array<std::unique_ptr<rt::Llm::PromptSession>, 2> prompts;
+      struct PromptCleanup {
+        decltype(prompts)& owned;
+        ~PromptCleanup() {
+          for (auto& p : owned)
+            if (p) {
+              p->Cancel();
+              (void)p->Finish();
+            }
+        }
+      } prompt_cleanup{prompts};
+      const auto before = token_count();
       for (std::uint32_t id = 0; id < 2; ++id) {
         if (auto r = branch(id).Clear(); !r) return r;
-        if (auto r = branch(id).Prefill(std::span(seed).first(6 + id), last[id]); !r) return r;
         options[id].max_tokens = width == 2 && id == 1 ? 3 : 4;
         options[id].stop = false;
         options[id].keep_logits = rows;
+        auto begun = branch(id).BeginPrompt(std::span(seed).first(6 + id));
+        if (!begun) return std::unexpected(begun.error());
+        prompts[id] = std::move(*begun);
+        // The idle peer keeps the ordinary full-head API; active owners
+        // explicitly carry the same generation intent as the service.
+        if (id < width) prompts[id]->SetGenerationOutput(options[id]);
+        while (!prompts[id]->done())
+          if (auto r = prompts[id]->Advance(); !r) return r;
+        if (prompts[id]->has_device_token() != (!rows && id < width))
+          return std::unexpected("prompt first-token publication mode differs");
+        last[id] = prompts[id]->last();
+        if (rows && !finite(last[id])) return std::unexpected("prompt full head is incomplete");
+        if (id >= width)
+          if (auto r = prompts[id]->Finish(); !r) return r;
       }
       auto peer = state_hash(1);
       if (!peer) return std::unexpected(peer.error());
@@ -72,9 +224,8 @@ runtime::Status CheckPlainServing(runtime::Server& server, runtime::Llm& model, 
             }
         }
       } sessions;
-      const auto before = token_count();
       for (std::uint32_t id = 0; id < width; ++id) {
-        auto opened = branch(id).BeginGeneration(last[id], options[id], outputs[id]);
+        auto opened = prompts[id]->BeginGeneration(options[id], outputs[id]);
         if (!opened) return std::unexpected(opened.error());
         sessions.owned[id] = std::move(*opened);
       }
@@ -117,7 +268,7 @@ runtime::Status CheckPlainServing(runtime::Server& server, runtime::Llm& model, 
                    branch(id).history() != expected_history[id] || *state != expected_state[id])
           return std::unexpected("row/token complete state or history differs");
       }
-      if (token_count() - before != (rows ? 0U : expected_device_counts[width - 1]))
+      if (token_count() - before != (rows ? 0U : expected_device_counts[width - 1] + width))
         return std::unexpected("actual device-token selection count differs");
       if (width == 1) {
         const auto untouched = state_hash(1);

@@ -56,10 +56,10 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     if (verify > UINT32_MAX) return Error("setup verify rows overflow");
   }
   // Reserve the actual representation bound before filling: two owner
-  // frontiers, one prompt/two output modes each, then complete draft frontiers.
+  // frontiers, prompt/decode in both output modes, then complete draft frontiers.
   // The ordinary construction payment owns this schedule inventory. Explicit
   // diagnostic entries add exactly their separately prepaid vector capacity.
-  std::size_t capacity = 6 + (mode.drafters.empty() ? 0U : 4U);
+  std::size_t capacity = 8 + (mode.drafters.empty() ? 0U : 4U);
   for (const auto& draft : mode.drafters)
     if (__builtin_add_overflow(capacity, std::size_t{4} + (draft.catch_up ? 8U : 0U), &capacity))
       return Error("setup shape capacity overflows");
@@ -116,11 +116,11 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     return rows;
   }();
   for (const auto width : {1U, std::min(owners, batching.front().max_segments)}) {
-    if (width == 1 || batching.front().join_prefill)
-      if (auto result = add(0, planner::Phase::kPrefill, width, chunk, 1, false); !result)
-        return Error(result.error());
     for (const bool greedy : {false, true}) {
       if (greedy && !device_tokens) continue;
+      if (width == 1 || batching.front().join_prefill)
+        if (auto result = add(0, planner::Phase::kPrefill, width, chunk, 1, greedy); !result)
+          return Error(result.error());
       if (auto result = add(0, planner::Phase::kDecode, width, 1, 1, greedy); !result)
         return Error(result.error());
       if (verify != 0) {

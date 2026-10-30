@@ -124,6 +124,7 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
       next.past = stages[depth].first;
       next.rows = stages[depth].rows;
       next.want_head = stages[depth].want_head;
+      next.greedy = next.want_head && unit.prompt_greedy;
       next.outputs = next.want_head ? (unit.all_outputs ? next.rows : 1U) : 0U;
       pending.push_back(next);
     }

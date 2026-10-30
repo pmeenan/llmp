@@ -3,6 +3,10 @@
 
 # Plain greedy decode tokens on the GPU — 2026-10-08
 
+**2026-10-30 update:** the separate [prompt-completion extension](../prompt-gpu-tokens/README.md)
+now publishes eligible first tokens through the shared prompt session. The
+measurements and scope below describe the earlier decode-only slice.
+
 DeepSeek V4 and native/GGUF Qwen3.8 now select an eligible plain greedy
 decode token on the GPU and copy its I32 value to the host. The complete
 head still computes with the same arithmetic. Sampling, requested scores and
@@ -15,8 +19,8 @@ Decode means improve 0.37–1.24%; these are bounded n=2 results, not reference
 parity or a claim about every context, batch size or quantization. Total paid
 changes are smaller and often within bookend movement. The fifth screen
 extends DeepSeek adaptive joined plain waves while preserving feature
-injection and the drafter ring. Shared prompt-completion first-token
-publication remains an open M3.5 transfer.
+injection and the drafter ring. At this run, shared prompt-completion first-token
+publication remained an open M3.5 transfer.
 
 ## Mechanism and limits
 
@@ -47,8 +51,8 @@ writes. Mixed sampling/scoring retains rows, and scalar speculation plus
 draft/verify keep their prior contracts. Native Qwen speculative scalar/joined
 generation always runs lean Draft/Verify ID paths; it has no separate plain
 decode fallback. Native and GGUF target T27 decode consumers are adopted.
-Every family's prompt-completion head still feeds host first-token choice;
-shared device publication there is a separate compatible open plan extension,
+At this run, every family's prompt-completion head fed host first-token choice;
+shared device publication was a separate compatible open plan extension,
 including injected prefill, retained features and catch-up/export/carry/
 pending-row contracts. This slice changes no public admission or numerical
 tolerance and makes no first-token publication claim.

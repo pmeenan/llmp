@@ -128,6 +128,27 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
   return session;
 }
 
+void Llm::PromptSession::SetGenerationOutput(const GenerateOptions& options) {
+  base::Check(!started(), "the prompt output contract changes only before work");
+  device_first_ = !resume_ && !scoring_ && model_.device_greedy_ && !model_.PaddedHead() &&
+                  options.max_tokens != 0 && !options.keep_logits && !options.on_logits &&
+                  !options.tool_sampling &&
+                  !(options.sampling && options.sampling->temperature > 0);
+}
+
+std::expected<std::unique_ptr<Llm::GenerationSession>, std::string>
+Llm::PromptSession::BeginGeneration(const GenerateOptions& options, Generation& out) {
+  if (!done() || run_.stopped || !ran_)
+    return Error("generation needs a successfully completed prompt");
+  // Capture only under this session's live branch ownership. Finish discards
+  // the publication, so it can never outlive a later prompt or state mutation.
+  const auto chosen = chosen_;
+  if (chosen && (finished_ || branch_.prompt_session_ != this))
+    return Error("the prompt token lost its branch ownership");
+  if (auto finished = Finish(); !finished) return Error(finished.error());
+  return model_.BeginGeneration(branch_, last_, options, out, false, chosen);
+}
+
 bool Llm::PromptSession::done() const { return complete_ || finished_; }
 
 bool Llm::PromptSession::started() const { return phase_ != Phase::kReuse; }
@@ -182,6 +203,7 @@ Status Llm::PromptSession::Fail(std::string error) {
     model_.ReleaseTokens(branch_.history_, branch_.history_charge_);
   }
   last_.clear();
+  chosen_.reset();
   complete_ = true;
   ran_ = std::unexpected(std::move(error));
   return ran_;
@@ -542,6 +564,7 @@ void Llm::PromptSession::Stop() {
   }
   run_.stopped = true;
   last_.clear();
+  chosen_.reset();
   complete_ = true;
 }
 
@@ -560,6 +583,7 @@ Status Llm::PromptSession::Finish() {
         ran_ = std::move(settled);
       }
     }
+    chosen_.reset();
     model_.ReleaseTokens(tokens_, tokens_charge_);
     branch_.prompt_session_ = nullptr;
     finished_ = true;
