@@ -87,7 +87,7 @@ constexpr std::array kBf16 = {Encoding::kBF16};
 constexpr std::array kF32Bf16 = {Encoding::kF32, Encoding::kBF16};
 constexpr std::array kMxfp8 = {Encoding::kMxfp8};
 constexpr std::array kNvfp4 = {Encoding::kNvfp4};
-constexpr std::array kSplitLayout = {Layout::kSplit};
+constexpr std::array kMxfp8WeightLayouts = {Layout::kSplit, Layout::kScaleAtoms};
 constexpr std::array kAtoms = {Layout::kScaleAtoms};
 constexpr std::array kRowsLayout = {Layout::kRowInterleaved};
 constexpr std::array kNvfp4Ggml = {Layout::kGgmlNvfp4Blocks};
@@ -320,11 +320,11 @@ constexpr std::array<Rule, 3> kNvfp4Experts = {
 // The fast forms' products (w, x) and their results.
 constexpr std::uint8_t kOut = ex::kOutputOperand;
 constexpr std::array<Rule, 3> kMxfp8Vec = {
-    {{.operand = 0, .encodings = kMxfp8, .layouts = kSplitLayout},
+    {{.operand = 0, .encodings = kMxfp8, .layouts = kMxfp8WeightLayouts},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 3> kMxfp8Gemm = {
-    {{.operand = 0, .encodings = kMxfp8, .layouts = kSplitLayout},
+    {{.operand = 0, .encodings = kMxfp8, .layouts = kMxfp8WeightLayouts},
      {.operand = 1, .encodings = kMxfp8, .layouts = kAtoms},
      {.operand = kOut, .encodings = kF32Bf16, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kMxfp8Prepare = {
@@ -1586,6 +1586,7 @@ bool AcceptsMxfp8Vec(const ex::CapabilityQuery& q) {
   const auto* x = Operand(q, 1);
   const auto* out = Operand(q, ex::kOutputOperand);
   if (!w || !x) return false;
+  if (w->layout == Layout::kScaleAtoms && q.k % 128 != 0) return false;
   // Queries without logical extents carry no physical geometry yet.
   if (w->ne[0] == 0 || x->ne[0] == 0) return true;
   if (w->ne != std::array{q.k, q.n, std::uint64_t{1}, std::uint64_t{1}} ||
@@ -3174,7 +3175,11 @@ struct KernelVersionEntry {
 // 2: llmp.vecq's GB10 prefetch list matches the pinned MMVQ's and its
 // prefetches compile for the GB10 only (docs/experiments/vecq-columns).
 constexpr auto kKernelVersions = std::to_array<KernelVersionEntry>({
-    {kMxfp8MulMatVecName, 2},
+    {kMxfp8MulMatVecName, 3},
+    {kMxfp8VecR1W4Name, 2},
+    {kMxfp8VecR2W4Name, 2},
+    {kMxfp8VecR4W4Name, 2},
+    {kMxfp8GemmName, 2},
     {kVecQDenseName, 2},
     {kVecQGluName, 2},
     {kVecQExpertsName, 2},

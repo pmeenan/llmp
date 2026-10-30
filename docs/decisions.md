@@ -1050,6 +1050,12 @@ the decode implementations' names and so their identities: v0 Qwen
 calibration records and kept conversations recorded before it are not
 reused (acceptable while serving moves to v1 artifacts only).
 
+*Implementation extension, 2026-10-30:* dense MXFP8 matrices of whole scale
+atoms use the same `split`→`scale_atoms` relayout record, including when a
+source head permutation precedes it. No schema, encoding or payload-size
+change is needed. Partial-atom matrices retain `split`; the existing
+no-growth requirement remains in force (U7d).
+
 *Clarified 2026-10-22 (U3 stored preprocessing).* The new transformation
 vocabulary item `source-fold` has the same `{kind, fold, tensors}` shape as
 `fold`, and records converter work already present in the source rather than

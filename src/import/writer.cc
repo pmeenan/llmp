@@ -261,7 +261,8 @@ struct GroupKey {
 // The shared workspace every route cursor borrows (one route streams at a
 // time): 64 KiB covers the folds and permuted folds; a scale-atom route
 // needs two of its 128-row bands, so a wide table (NVFP4 at hidden 7168:
-// 448 scales a row, 112 KiB) sizes it. Place funds it before Transfers
+// 448 scales a row, 112 KiB) sizes it. A permuted MXFP8 scale plane
+// needs that plane plus one atom band. Place funds it before Transfers
 // allocates it.
 std::uint64_t PublicationWorkspaceBytes(const PublicationView& plan) {
   constexpr std::uint64_t kFoldWorkspace = 65536;

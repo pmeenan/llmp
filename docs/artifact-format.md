@@ -984,6 +984,13 @@ cannot be a relayout). A spec synthesized from a v1 artifact without one
 (`spec::SourceOf`, then its mapping) lists, on the stage made of it, the
 importer's folds with its container's.
 
+Dense MXFP8 resources may also record `split`→`scale_atoms` in the existing
+v1 relayout record. Their logical shape and E4M3/E8M0 encoding are unchanged;
+whole 128-row/four-scale atoms preserve the payload byte count. Source head
+permutations precede the relayout, and source authentication and output part
+hashes cover the same publication path. Partial atoms and declared lookup
+tables (including copied/tied embeddings) remain `split`.
+
 ### spec.json
 
 The model spec ([engine-components.md](engine-components.md#the-model-spec)),

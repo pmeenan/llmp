@@ -81,6 +81,10 @@ class PartRoutePlan {
   // band's atoms occupy the band's own byte range, so the route buffers
   // one band in its workspace and emits it whole.
   static std::expected<PartRoutePlan, Error> ScaleAtoms(std::uint64_t rows, std::uint64_t blocks);
+  // Permute split MXFP8 scales, then emit scale atoms. The scale plane is
+  // buffered (codes never are), plus one output band; all workspace is
+  // explicit, checked and funded by the publication plan.
+  static std::expected<PartRoutePlan, Error> PermuteScaleAtoms(const HeadPermutationPlan& plan);
   // Row-major rows of `row_bytes` into every `stride`-th byte run at `lane`
   // in its row (format::Layout::kRowInterleaved: one part's rows beside
   // another's, each source routed into its lane), written as they arrive.
@@ -100,8 +104,9 @@ class PartRoutePlan {
   // execution. A fold needs >=4 bytes and uses at most 64 KiB; a permuted
   // fold its input and output (4 * 16 KiB = 64 KiB); a scale-atom
   // route two bands (256 * blocks bytes) and keeps a partial band there between
-  // Consume calls, so no other route may use the workspace until it
-  // finishes (the writer streams one route at a time); other routes 0.
+  // Consume calls; a permuted scale-atom route needs the whole scale plane
+  // plus one band. No other route may use the workspace until it finishes (the writer streams one
+  // route at a time); other routes 0.
   std::expected<PartRouteExecution, Error> Start(std::span<std::byte> workspace = {}) const;
   // The least workspace Start accepts (above).
   std::uint64_t workspace_bytes() const;

@@ -2119,9 +2119,25 @@ reference decoders read the layout (`kernels/reference`), and
 `import_expert_relayout_test` checks that a relaid table decodes to its
 split sources' values element for element. The relayout's encoding list
 (`expert_relayout.cc`) names NVFP4, MXFP8 and MXFP4 and the importer relays
-out any of them by tensor role, but only NVFP4 has a grouped product that
-reads the atoms; relaid MXFP8 and MXFP4 tables have no kernel yet (M3.5 owes
-the products), and dense NVFP4 linears are not relaid out. A row-gathered NVFP4
+out any of them by tensor role. Native tensor-core grouped products read
+NVFP4 atoms; format-ladder decoders also execute MXFP8 and MXFP4 atom
+tables. Dense NVFP4 linears are not relaid out.
+
+Dense MXFP8 matrices also take `scale_atoms` when K and N are multiples
+of 128 (zero payload growth), except declared row-lookup tables and their
+tied aliases, which retain row-addressable split scales.
+`RelayoutMxfp8Matrix` preserves codes and
+records `split` as the source layout. Existing head permutations compose
+before the scale relayout: codes stream through the permutation; E8M0
+scales use a funded scale-plane buffer plus one atom band, with complete
+coverage checked before publication. Native vector products read either
+layout directly; tensor products bind imported atoms without a per-step
+swizzle or its transient workspace. Primitive decoding and mixed MXFP8/BF16
+GLU support the same layout. Partial atoms stay split, including small
+48-row matrices, and retain their paid prefill swizzle. This is the
+[bounded U7d slice](experiments/m35-u7d-mxfp8-layout/README.md).
+
+A row-gathered NVFP4
 table (an embedding or side table, by role) is relaid out from split row
 blocks into `row_interleaved` (`RelayoutRowTable`: each row's codes then
 its scales, so a paged row is one read and `llmp.nvfp4.get_rows` and the

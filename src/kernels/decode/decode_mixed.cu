@@ -16,6 +16,9 @@ Launcher MixedGluLauncher(DecoderId gate, DecoderId up) {
   if (gate == DecoderId::kMxfp8Split && up == DecoderId::kBf16Dense) {
     return &LaunchVectorGlu<Mxfp8Split, Bf16Dense>;
   }
+  if (gate == DecoderId::kMxfp8Atoms && up == DecoderId::kBf16Dense) {
+    return &LaunchVectorGlu<Mxfp8Atoms, Bf16Dense>;
+  }
   if (gate == DecoderId::kNvfp4Split && up == DecoderId::kQ8_0Blocks) {
     return &LaunchVectorGlu<Nvfp4Split, Q8_0Blocks>;
   }

@@ -117,26 +117,10 @@ inline std::vector<execution::DeviceMeasuredRank> MeasuredMmvqRanks() {
 
 // The backend owns these measurements; unrelated registries do not inherit them.
 inline execution::RankData MeasuredRanks() {
-  // The two exact rows from the frozen protocol in
-  // docs/experiments/decode-ladder-r6.md; then MeasuredMmvqRanks' bands.
+  // The remaining exact NVFP4 row from docs/experiments/decode-ladder-r6.md,
+  // then MeasuredMmvqRanks' bands. The historical MXFP8 v2 row is retired:
+  // scale-layout-aware v3 changes device loads and has no fresh rank.
   auto data = execution::RankData{{
-      {.device_class = "sm_121",
-       .device_model = "NVIDIA GB10",
-       .arch = 121,
-       .multiprocessors = 48,
-       .op = ir::Primitive(ir::Op::kMatMul),
-       .encoding = format::Encoding::kMxfp8,
-       .layout = format::Layout::kSplit,
-       .rows_min = 1,
-       .rows_max = 1,
-       .k = 2560,
-       .n = 10240,
-       .implementation = "llmp.mxfp8.mul_mat_vec",
-       .rank = 0,
-       .params = {},
-       // U7a names the alternate multi-column schedules separately. This
-       // exact one-column schedule and its launch remain unchanged in v2.
-       .version = 2},
       {.device_class = "sm_121",
        .device_model = "NVIDIA GB10",
        .arch = 121,

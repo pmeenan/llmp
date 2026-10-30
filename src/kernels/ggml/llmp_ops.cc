@@ -41,6 +41,8 @@ static_assert(CUTLASS_MAJOR == 4 && CUTLASS_MINOR == 7 && CUTLASS_PATCH == 1,
 
 namespace {
 
+ggml_tensor* WithInts(ggml_tensor* node, std::initializer_list<std::int64_t> values);
+
 // GGML's layout of a custom node's op_params (ggml-impl.h
 // ggml_custom_op_params), which ggml_custom_4d fills.
 struct LlmpCustomParams {
@@ -147,7 +149,7 @@ bool Matrix2d(const ggml_tensor* t) { return t->ne[2] == 1 && t->ne[3] == 1; }
 // MXFP8 weights: codes I8 [k, n] and scales I8 [k / 32, n], both packed,
 // codes 16-byte aligned for the kernels' vector loads.
 std::expected<void, KernelFailure> CheckMxfp8Weights(const ggml_tensor* codes,
-                                                     const ggml_tensor* scales) {
+                                                     const ggml_tensor* scales, bool atoms) {
   if (!IsBytes(codes) || !IsBytes(scales) || !Bound(codes) || !Bound(scales)) {
     return Rejected("MXFP8 weights are bound I8 codes and scales");
   }
@@ -157,14 +159,19 @@ std::expected<void, KernelFailure> CheckMxfp8Weights(const ggml_tensor* codes,
   }
   const std::int64_t k = codes->ne[0];
   const std::int64_t n = codes->ne[1];
-  if (k % 32 != 0 || scales->ne[0] != k / 32 || scales->ne[1] != n) {
+  if (std::cmp_greater(n, kInt32Max) || std::cmp_greater(k, kInt32Max))
+    return Rejected("MXFP8 weights beyond the kernels' 32-bit extents");
+  if (k % 32 != 0 ||
+      (atoms
+           ? (k % 128 != 0 ||
+              scales->ne[0] != static_cast<std::int64_t>(mxfp8::SwizzledScaleBytes(
+                                   static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(k))) ||
+              scales->ne[1] != 1)
+           : (scales->ne[0] != k / 32 || scales->ne[1] != n))) {
     return Rejected("MXFP8 weights: k a multiple of 32, one scale per 32 codes a row");
   }
   if (!Packed(codes) || !Packed(scales) || !Aligned(codes, 16)) {
     return Rejected("MXFP8 weights packed, the codes 16-byte aligned");
-  }
-  if (std::cmp_greater(n, kInt32Max) || std::cmp_greater(k, kInt32Max)) {
-    return Rejected("MXFP8 weights beyond the kernels' 32-bit extents");
   }
   return {};
 }
@@ -371,9 +378,10 @@ std::expected<void, KernelFailure> CheckArgmax(const ggml_tensor* node) {
 }
 
 ggml_tensor* Mxfp8MulMatVec(ggml_context* context, ggml_tensor* codes, ggml_tensor* scales,
-                            ggml_tensor* x) {
-  return Custom(context, GGML_TYPE_F32, {codes->ne[1], x->ne[1], 1, 1}, {codes, scales, x},
-                kTagMxfp8MulMatVec.data());
+                            ggml_tensor* x, bool scale_atoms) {
+  return WithInts(Custom(context, GGML_TYPE_F32, {codes->ne[1], x->ne[1], 1, 1}, {codes, scales, x},
+                         kTagMxfp8MulMatVec.data()),
+                  {scale_atoms ? 1 : 0});
 }
 
 ggml_tensor* Nvfp4Rows(ggml_context* context, ggml_tensor* table, ggml_tensor* ids,
@@ -704,7 +712,9 @@ std::expected<void, KernelFailure> CheckMxfp8MulMatVec(const ggml_tensor* node,
   const ggml_tensor* codes = node->src[0];
   const ggml_tensor* scales = node->src[1];
   const ggml_tensor* x = node->src[2];
-  if (auto checked = CheckMxfp8Weights(codes, scales); !checked) {
+  if (LlmpOpInt(node, 0) != 0 && LlmpOpInt(node, 0) != 1)
+    return Rejected("unknown MXFP8 scale layout");
+  if (auto checked = CheckMxfp8Weights(codes, scales, LlmpOpInt(node, 0) == 1); !checked) {
     return checked;
   }
   if (!IsF32(x) || !IsF32(node) || AnyEmpty({x, node}) || !AllSane({x, node}) || !Matrix2d(x) ||
@@ -2156,8 +2166,14 @@ std::expected<void, KernelFailure> CheckMxfp8Gemm(const ggml_tensor* node) {
   if (!Mxfp8Extents(k, t) || !Mxfp8Extents(k, n) || !IsBytes(a) ||
       !Shaped(a, static_cast<std::int64_t>(rows.bytes()), 1, 1) ||
       (LlmpOpOf(a) == LlmpOp::kMxfp8Quantize && (LlmpOpInt(a, 0) != k || LlmpOpInt(a, 1) != t)) ||
-      LlmpOpOf(scales) != LlmpOp::kMxfp8Swizzle || LlmpOpInt(scales, 0) != n ||
-      LlmpOpInt(scales, 1) != k || !Aligned(a, 16) || !Aligned(scales, 16)) {
+      !IsBytes(scales) ||
+      !Shaped(scales,
+              static_cast<std::int64_t>(mxfp8::SwizzledScaleBytes(static_cast<std::uint64_t>(n),
+                                                                  static_cast<std::uint64_t>(k))),
+              1, 1) ||
+      (LlmpOpOf(scales) == LlmpOp::kMxfp8Swizzle &&
+       (LlmpOpInt(scales, 0) != n || LlmpOpInt(scales, 1) != k)) ||
+      !Aligned(a, 16) || !Aligned(scales, 16)) {
     return Rejected("the quantized activations [k, t] and the weight's swizzled scales [n, k]");
   }
   if (!IsBytes(codes) || !Shaped(codes, k, n, 1) || !Aligned(codes, 16)) {

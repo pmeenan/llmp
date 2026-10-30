@@ -43,7 +43,8 @@
 //                       matrices take whole atoms each when their rows are
 //                       a multiple of 128. The importer relays routed
 //                       experts out into it by role and encoding
-//                       (import/expert_relayout.h); the IR prepares MXFP8
+//                       (import/expert_relayout.h), and dense MXFP8 matrices
+//                       into whole atoms without growing them; the IR prepares MXFP8
 //                       activations in it.
 //   kExl3Tiles          ExLlamaV3's trellis, I16 [K / 16, N / 16, 16 · k_bits]
 //                       in container order, with its sign vectors and

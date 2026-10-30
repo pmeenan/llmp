@@ -219,19 +219,23 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
       }
       const bool interleaved = kind == PartAssemblyKind::kInterleavedRows;
       const bool atom_table = relaid && out.format.layout == format::Layout::kScaleAtoms;
+      const bool atom_matrix = atom_table && out.format.encoding == format::Encoding::kMxfp8 &&
+                               out.format.shape.rank == 2 && out.format.stacked == 1 &&
+                               kind == PartAssemblyKind::kCopy;
       const bool row_table = relaid && out.format.layout == format::Layout::kRowInterleaved;
-      if (relaid &&
-          (out.permutation || out.fold || *out.relayout_from != format::Layout::kSplit ||
-           (atom_table && (kind != PartAssemblyKind::kMatrices || out.format.params.tensor_scale ||
-                           out.format.shape.rank != 3 || out.format.stacked == 0 ||
-                           (assembly.part != format::PartRole::kCodes &&
-                            assembly.part != format::PartRole::kBlockScales))) ||
-           (row_table && (out.format.shape.rank != 2 || out.format.stacked != 1 ||
-                          (assembly.part == format::PartRole::kData
-                               ? !interleaved
-                               : (assembly.part != format::PartRole::kTensorScale ||
-                                  kind != PartAssemblyKind::kSharedTensorScale)))) ||
-           (!atom_table && !row_table)))
+      if (relaid && ((out.permutation && !atom_matrix) || out.fold ||
+                     *out.relayout_from != format::Layout::kSplit ||
+                     (atom_table && ((!atom_matrix && (kind != PartAssemblyKind::kMatrices ||
+                                                       out.format.shape.rank != 3)) ||
+                                     out.format.params.tensor_scale || out.format.stacked == 0 ||
+                                     (assembly.part != format::PartRole::kCodes &&
+                                      assembly.part != format::PartRole::kBlockScales))) ||
+                     (row_table && (out.format.shape.rank != 2 || out.format.stacked != 1 ||
+                                    (assembly.part == format::PartRole::kData
+                                         ? !interleaved
+                                         : (assembly.part != format::PartRole::kTensorScale ||
+                                            kind != PartAssemblyKind::kSharedTensorScale)))) ||
+                     (!atom_table && !row_table)))
         return std::unexpected(Bad("invalid indexed relayout"));
       if (interleaved && (!row_table || assembly.sources.size() % 2 != 0))
         return std::unexpected(Bad("invalid indexed row interleave"));
@@ -242,10 +246,12 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
            out.format.layout != format::Layout::kDense || out.format.shape.rank != 1 ||
            out.format.shape.ne[0] != assembly.sources.size()))
         return std::unexpected(Bad("invalid indexed scalar gather"));
+      auto permutation_format = unfolded;
+      if (atom_matrix) permutation_format.layout = *out.relayout_from;
       if ((single && assembly.sources.size() != 1) ||
           (out.permutation &&
            (kind != PartAssemblyKind::kCopy && kind != PartAssemblyKind::kDenseReshape)) ||
-          (out.permutation && out.permutation->format() != unfolded) ||
+          (out.permutation && out.permutation->format() != permutation_format) ||
           (out.fold && (kind != PartAssemblyKind::kCopy || out.parts.size() != 1 ||
                         out.format.layout != format::Layout::kDense ||
                         out.format.encoding != format::Encoding::kF32)))
@@ -298,7 +304,7 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
                                 SameEncoding(as_output, out.format) &&
                                 t.format.layout == format::Layout::kDense &&
                                 as_output.shape == out.format.shape)
-                             : t.format == out.format;
+                             : as_output == out.format;
             break;
           case PartAssemblyKind::kDenseReshape:
             valid = DenseReshape(t.format, out.format);
@@ -353,7 +359,8 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
                                                       ordinal % 2 == 0 ? 0 : *stride - *row_bytes)
             : out.permutation && out.fold
                 ? PartRoutePlan::PermuteFold(*out.permutation, assembly.part, *out.fold)
-            : out.permutation ? PartRoutePlan::Permute(*out.permutation, assembly.part)
+            : out.permutation && atoms ? PartRoutePlan::PermuteScaleAtoms(*out.permutation)
+            : out.permutation          ? PartRoutePlan::Permute(*out.permutation, assembly.part)
             : out.fold
                 ? PartRoutePlan::Fold(*out.fold, t.extent.bytes / elem_size, t.format.encoding)
             : atoms ? PartRoutePlan::ScaleAtoms(t.format.shape.ne[1],

@@ -220,6 +220,44 @@ TEST(ImportRouteTest, ScaleAtomsSwizzleWholeBandsLosslessly) {
   EXPECT_TRUE(plan->Start(std::span(workspace).first(2 * 128 * kBlocks)));
 }
 
+TEST(ImportRouteTest, PermutedAtomsHaveFundedWorkspaceAndTerminalSinkFailures) {
+  const format::TensorFormat f{.encoding = Encoding::kMxfp8,
+                               .layout = Layout::kSplit,
+                               .shape = {.ne = {384, 384, 1, 1}, .rank = 2}};
+  auto permutation = HeadPermutationPlan::Make(f, HeadAxis::kRows, 2, 6, 32, 64);
+  ASSERT_TRUE(permutation);
+  auto plan = PartRoutePlan::PermuteScaleAtoms(*permutation);
+  ASSERT_TRUE(plan);
+  constexpr std::uint64_t kBlocks = 12, kRows = 384;
+  EXPECT_EQ(plan->workspace_bytes(), (kRows + 128) * kBlocks);
+  std::vector<std::byte> workspace(static_cast<std::size_t>(plan->workspace_bytes()));
+  EXPECT_FALSE(plan->Start(std::span(workspace).first(workspace.size() - 1)));
+  std::vector<std::byte> source(kRows * kBlocks), expected(source.size());
+  for (std::uint64_t r = 0; r < kRows; ++r) {
+    const auto head = r >= 64 && r < 256 ? (r - 64) / 32 : 0;
+    const auto dest = r >= 64 && r < 256 ? 64 + (head % 3 * 2 + head / 3) * 32 + r % 32 : r;
+    for (std::uint64_t b = 0; b < kBlocks; ++b) {
+      const auto value = static_cast<std::byte>((r * 17 + b * 13) % 251);
+      source[r * kBlocks + b] = value;
+      expected[format::ScaleAtomOffset(dest, b, kBlocks)] = value;
+    }
+  }
+  for (const std::size_t chunk : {1U, 37U, 1536U, 4096U})
+    Check(*plan, source, expected, chunk, workspace);
+  auto run = plan->Start(workspace);
+  ASSERT_TRUE(run);
+  unsigned calls = 0;
+  const PartSink fail = [&](std::uint64_t, std::span<const std::byte>) {
+    ++calls;
+    return Stop();
+  };
+  EXPECT_FALSE(run->Consume(0, source, fail));
+  EXPECT_EQ(calls, 1U);
+  EXPECT_FALSE(run->Finish());
+  EXPECT_FALSE(run->Consume(source.size(), {}, fail));
+  EXPECT_EQ(calls, 1U);
+}
+
 // Past 256 scales a row (NVFP4 at hidden 5120 and 7168: 320 and 448), a
 // band outgrows half of 64 KiB: the route asks for its own two bands.
 TEST(ImportRouteTest, ScaleAtomsOfWideRowsNeedTheirOwnTwoBands) {

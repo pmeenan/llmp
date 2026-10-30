@@ -608,7 +608,9 @@ std::expected<std::vector<std::uint32_t>, Error> OrderHeads(const spec::Stage& s
         if (!selected.insert(oi).second) continue;
         const auto axis = transform.head_axis == components::HeadAxis::kRows ? HeadAxis::kRows
                                                                              : HeadAxis::kColumns;
-        auto permutation = HeadPermutationPlan::Make(at->format, axis, keys, values,
+        auto source_format = at->format;
+        if (at->relayout_from) source_format.layout = *at->relayout_from;
+        auto permutation = HeadPermutationPlan::Make(source_format, axis, keys, values,
                                                      transform.head_width ? dim : 1,
                                                      transform.leading_key_heads * keys * dim);
         if (!permutation) return std::unexpected(permutation.error());
@@ -1685,6 +1687,9 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     if (selected_output) assembled->outputs.push_back(std::move(*selected_output));
     auto relaid = RelayoutExpertTables(assembled->outputs, table);
     if (!relaid) return std::unexpected(relaid.error());
+    for (auto& out : assembled->outputs)
+      if (auto relaid_matrix = RelayoutMxfp8Matrix(out, table); !relaid_matrix)
+        return std::unexpected(relaid_matrix.error());
     // Row-gathered lookup tables, by their roles' declared transform.
     for (auto& out : assembled->outputs) {
       const auto role = std::ranges::find_if(table.tensors, [&](const auto& r) {

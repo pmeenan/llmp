@@ -640,10 +640,14 @@ D-122).
         is complete (2026-10-30): native Q8_0/Q4_0 vector instances and
         checked primitive fallback, including softcap and blocked state.
         Q8 remains a default-off per-alias mode and Q4 kernel-only; operator
-        error/speed screens do not qualify model quality. Remaining: the
-        MXFP8 scale swizzle done once at
-        import and recorded as a layout (D-108, D-113), not on every prefill
-        step.
+        error/speed screens do not qualify model quality. The
+        [MXFP8 import-layout spike](experiments/m35-u7d-mxfp8-layout/whole-workload-results.md)
+        prepares whole scale atoms once at import (D-108, D-113). All six
+        C1/C2/C4 plain/MTP cells and twelve phase bounds pass the prospectively
+        registered product comparison; 312 target-prefill swizzles are removed.
+        Earlier operator failures remain recorded; no general speedup or
+        physical-peak reduction is claimed. Partial atoms, including N48 tails,
+        remain split and still pay their runtime swizzle.
       - **U7e (complete 2026-10-30):** Qwen2 uses the shared dense policy;
         FP16 and EXL3 4.0/4.5 execute actual C1/C2/C4 waves with distinct
         ragged histories, solo greedy controls and exact spill/restore.

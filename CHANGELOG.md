@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Prepare whole dense MXFP8 scale atoms once at import, preserving encoded
+  values and payload size. Native products bind them directly; partial-atom
+  matrices retain their existing layout and runtime preparation.
+
 - Full Sinkhorn HC preparation supports additional widths, stream counts and
   positive U32 iteration counts with funded carry and partial storage,
   preserving the qualified four-stream schedules

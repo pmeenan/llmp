@@ -88,6 +88,14 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
 std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
     std::vector<TensorAssembly>& outputs, const spec::Mapping& mapping);
 
+// A single dense MXFP8 matrix copied from split parts. Whole scale atoms
+// preserve the source byte count; other shapes remain split. Composes
+// with an existing head permutation of the source's split parts. Uses the same authenticated routes
+// and relayout receipt as expert tables, without changing codes or numerical values.
+// Declared lookup-table roles stay split, including copied or tied tables.
+std::expected<bool, Error> RelayoutMxfp8Matrix(TensorAssembly& matrix,
+                                               const spec::Mapping& mapping);
+
 // A row-gathered table (an embedding or side table: the caller names it by
 // role) of a block-scaled encoding a device kernel reads row-interleaved
 // (NVFP4 alone today), gathered from split row blocks (kRows

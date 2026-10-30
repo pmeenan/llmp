@@ -301,6 +301,42 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
   return RelayoutExpertTables(outputs, tables);
 }
 
+std::expected<bool, Error> RelayoutMxfp8Matrix(TensorAssembly& matrix,
+                                               const spec::Mapping& mapping) {
+  // A copied table can still be gathered or row-paged by its component.
+  // Preserve row-addressable split scales even if another role uses it as
+  // a linear (for example, a tied embedding/output head).
+  const auto row_table = [&](const spec::Mapping& m) {
+    const auto in_rules = [&](std::span<const spec::TensorRule> rules) {
+      return std::ranges::any_of(rules, [&](const auto& rule) {
+        const auto* transform = TransformOf(m, rule);
+        return transform && transform->row_table &&
+               (MatchLayer(rule.pattern, matrix.name) ||
+                (!rule.fallback.empty() && MatchLayer(rule.fallback, matrix.name)));
+      });
+    };
+    return in_rules(m.tensors) || std::ranges::any_of(m.dialects, [&](const auto& dialect) {
+             return in_rules(dialect.tensors);
+           });
+  };
+  if (row_table(mapping) || (mapping.companion && row_table(*mapping.companion))) return false;
+  const auto& f = matrix.format;
+  if (f.encoding != Encoding::kMxfp8 || f.layout != Layout::kSplit || f.shape.rank != 2 ||
+      f.stacked != 1 || f.shape.ne[0] % 128 != 0 || f.shape.ne[1] % 128 != 0 || matrix.fold ||
+      matrix.relayout_from)
+    return false;
+  if (!format::PartsOf(f) || matrix.parts.size() != 2 ||
+      PartOf(matrix, PartRole::kCodes) == nullptr ||
+      PartOf(matrix, PartRole::kBlockScales) == nullptr ||
+      std::ranges::any_of(matrix.parts, [](const auto& part) {
+        return part.kind != PartAssemblyKind::kCopy || part.sources.size() != 1;
+      }))
+    return false;
+  matrix.format.layout = Layout::kScaleAtoms;
+  matrix.relayout_from = Layout::kSplit;
+  return true;
+}
+
 std::expected<bool, Error> RelayoutRowTable(TensorAssembly& table) {
   const auto& f = table.format;
   const PartAssembly* codes = PartOf(table, PartRole::kCodes);

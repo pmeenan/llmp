@@ -271,9 +271,11 @@ inline constexpr std::int64_t kMxfp8VecColumns = 8;
 // column's arithmetic is the eight-column kernel's.
 inline constexpr std::int64_t kMxfp8VecWaveColumns = 16;
 
-// Builders. `codes` I8 [k, n], `scales` I8 [k / 32, n], `x` F32 [k, t].
+// Builders. `codes` I8 [k, n], `x` F32 [k, t]. Scales are row-major I8
+// [k / 32, n], or with scale_atoms, a flat I8 plane of SwizzledScaleBytes.
+// The layout is independent of the vector launch schedule.
 ggml_tensor* Mxfp8MulMatVec(ggml_context* context, ggml_tensor* codes, ggml_tensor* scales,
-                            ggml_tensor* x);
+                            ggml_tensor* x, bool scale_atoms = false);
 // `table` I8 [values / 2 + values / 16, rows], `ids` I32 [n], `scale` F32
 // [1]: F32 [values, n]. Invalid IDs write zeros, matching the generic
 // decode row gather (which also accepts an optional bad-ID flag).
@@ -644,7 +646,8 @@ ggml_tensor* Mxfp8Quantize(ggml_context* context, ggml_tensor* x);
 ggml_tensor* Mxfp8Swizzle(ggml_context* context, ggml_tensor* scales);
 // `a` the MXFP8 rows of [k, t] (llmp.mxfp8.quantize's, or a fusion's
 // ending in the same quantization: RowsLayout's bytes), `codes` I8 [k, n],
-// `scales` a llmp.mxfp8.swizzle node of the weight's scales: `type` (F32
+// `scales` the weight's flat scale-atom plane (an artifact part or a
+// llmp.mxfp8.swizzle node): `type` (F32
 // or BF16) [n, t].
 ggml_tensor* Mxfp8Gemm(ggml_context* context, ggml_tensor* a, ggml_tensor* codes,
                        ggml_tensor* scales, ggml_type type, std::int64_t t);

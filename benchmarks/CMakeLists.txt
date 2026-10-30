@@ -262,6 +262,13 @@ if(LLMP_CUDA)
   target_link_options(llmp_qwen38_mxfp8_tune PRIVATE
                       "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
 
+  add_executable(llmp_mxfp8_layout mxfp8_layout.cc)
+  target_include_directories(llmp_mxfp8_layout SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(llmp_mxfp8_layout PRIVATE llmp_ggml_kernels llmp_warnings)
+  target_link_options(llmp_mxfp8_layout PRIVATE
+                      "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
+
   # The FP16 swap fixture. Its binaries link the launch recorder themselves
   # (an object library, whose wrappers must be in the link).
   add_library(llmp_paged_runners STATIC fp16_runner.cc fp16_common.cc)
@@ -345,6 +352,9 @@ if(LLMP_CUDA)
   target_link_options(llmp_prompt_token_bench PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../lib/llmp")
 
   # The same screen on the shared engine (M3.6's assistant gate); manual, never CTest.
+  add_executable(llmp_model_layout_bench model_layout_bench.cc)
+  target_link_libraries(llmp_model_layout_bench PRIVATE llmp_runtime_serving llmp_warnings)
+  target_link_options(llmp_model_layout_bench PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../lib/llmp")
   add_executable(llmp_gemma_engine_greedy gemma_engine_greedy.cc)
   target_link_libraries(llmp_gemma_engine_greedy PRIVATE llmp_runtime_serving llmp_warnings)
   target_link_options(llmp_gemma_engine_greedy PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../lib/llmp")

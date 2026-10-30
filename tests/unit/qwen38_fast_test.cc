@@ -471,7 +471,7 @@ class Qwen38FastTest : public ::testing::Test {
   }
 
   std::optional<kg::LoweredStep> LowerModelStep(std::uint32_t rows, std::uint32_t past,
-                                                pl::Policy policy) {
+                                                pl::Policy policy, bool imported_atoms = false) {
     fam::Qwen38Profile p = fam::Qwen38Flash();
     p.layers = 4;
     std::vector<std::int64_t> offsets;
@@ -490,8 +490,13 @@ class Qwen38FastTest : public ::testing::Test {
         if (!r.roles.empty() && r.roles[0].ends_with("ffn_gate_inp_shexp.weight")) r.type = "F32";
       }
     }
-    const sp::Source source =
-        fx::SourceOf("qwen4exp", "safetensors", resources, fx::ModelOptFolds());
+    sp::Source source = fx::SourceOf("qwen4exp", "safetensors", resources, fx::ModelOptFolds());
+    if (imported_atoms)
+      for (auto& tensor : source.tensors)
+        if (tensor.format.encoding == llmp::format::Encoding::kMxfp8 &&
+            tensor.format.layout == llmp::format::Layout::kSplit && tensor.format.shape.rank == 2 &&
+            tensor.format.shape.ne[0] % 128 == 0 && tensor.format.shape.ne[1] % 128 == 0)
+          tensor.format.layout = llmp::format::Layout::kScaleAtoms;
     const auto values = fx::TargetValues(p, *hash, fx::Form::kCutlass);
     EXPECT_TRUE(values.has_value()) << (values ? "" : values.error());
     if (!values) return std::nullopt;
@@ -825,6 +830,15 @@ TEST_F(Qwen38FastTest, TheMxfp8ProductIsTheProductOfItsQuantizedOperands) {
       }
     }
     const auto got = Download(y);
+    // The import's explicit atom plane is a bound leaf, not a swizzle node.
+    // It must produce exactly the same product, including BF16 output.
+    auto* imported =
+        Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(sw.size())), sw);
+    auto* direct = kg::Mxfp8Gemm(c(), q, codes, imported, GGML_TYPE_F32, t);
+    auto* direct16 = kg::Mxfp8Gemm(c(), q, codes, imported, GGML_TYPE_BF16, t);
+    Run({direct, direct16});
+    EXPECT_EQ(Download(direct), got);
+    EXPECT_EQ(Download<std::uint16_t>(direct16), Download<std::uint16_t>(y16));
     ExpectNear(got, want, 1e-10, "product " + what);
     // And against the unquantized activations: MXFP8's rounding.
     ExpectNear(got, exact, 3e-3, "product (activations unquantized) " + what);
@@ -2492,6 +2506,24 @@ TEST_F(Qwen38FastTest, TheChecksRefuseWhatTheKernelsCannotRun) {
   ggml_tensor* prep = kg::HcPrep(c(), streams, norm, nullptr, nullptr, nullptr, kEps);
   TensorArena::Bind(prep, Allocate(ggml_nbytes(prep)));
   EXPECT_EQ(reason(kg::CheckHcPrep(prep)), "accepted");
+}
+
+TEST_F(Qwen38FastTest, ImportedMxfp8AtomsRemoveBulkSwizzleSteps) {
+  const auto baseline = LowerModelStep(17, 7000, FastPolicy());
+  const auto imported = LowerModelStep(17, 7000, FastPolicy(), true);
+  ASSERT_TRUE(baseline);
+  ASSERT_TRUE(imported);
+  const auto count = [](const kg::LoweredStep& step, std::string_view name) {
+    return std::ranges::count_if(step.plan.steps,
+                                 [&](const auto& item) { return item.implementation == name; });
+  };
+  EXPECT_GT(count(*baseline, kg::kMxfp8SwizzleName), count(*imported, kg::kMxfp8SwizzleName));
+  EXPECT_GT(count(*imported, kg::kMxfp8SwizzleName), 0);  // The 48-row tails remain split.
+  EXPECT_EQ(count(*baseline, kg::kMxfp8GemmName), count(*imported, kg::kMxfp8GemmName));
+  const auto vectors = LowerModelStep(8, 7000, FastPolicy(), true);
+  ASSERT_TRUE(vectors);
+  EXPECT_GT(count(*vectors, kg::kMxfp8MulMatVecName), 0);
+  EXPECT_EQ(count(*vectors, kg::kMxfp8SwizzleName), 0);
 }
 
 TEST_F(Qwen38FastTest, ThePlanTakesTheFastOpsOnlyWhenItsOptionsSayTo) {

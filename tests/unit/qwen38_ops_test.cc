@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <cstring>
 #include <expected>
+#include <format>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -47,12 +48,14 @@
 
 #include "base/bytes.h"
 #include "expected_error.h"
+#include "format/layout.h"
 #include "ggml.h"
 #include "ir/graph.h"
 #include "kernels/decode/products.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
+#include "kernels/ggml/mxfp8_cutlass.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/tensors.h"
 #include "kernels/ggml/validate_ext.h"
@@ -241,6 +244,47 @@ TEST_F(Qwen38OpsTest, Mxfp8VectorProductMatchesTheReference) {
         }
       }
       ExpectNmse(Download(y), want, kDefaultNmse, what);
+    }
+  }
+}
+
+TEST_F(Qwen38OpsTest, ImportedMxfp8AtomsMatchSplitVectorsBitForBit) {
+  constexpr std::int64_t k = 384;
+  for (const std::int64_t n : {128, 256, 384}) {
+    const auto codes = E4m3Codes(47, static_cast<std::size_t>(k * n));
+    std::vector<std::uint8_t> split(static_cast<std::size_t>(k / 32 * n));
+    std::vector<std::uint8_t> atoms(split.size());
+    for (std::int64_t r = 0; r < n; ++r)
+      for (std::int64_t b = 0; b < k / 32; ++b) {
+        const auto scale = static_cast<std::uint8_t>(122 + ((r + b) % 9));
+        split[static_cast<std::size_t>(r * (k / 32) + b)] = scale;
+        atoms[llmp::format::ScaleAtomOffset(static_cast<std::uint64_t>(r),
+                                            static_cast<std::uint64_t>(b), k / 32)] = scale;
+      }
+    auto* wc = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, k, n), codes);
+    auto* ws = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, k / 32, n), split);
+    auto* wa = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I8, static_cast<std::int64_t>(atoms.size())),
+                     atoms);
+    for (const std::int64_t columns : {1, 4, 8, 9, 12, 16}) {
+      SCOPED_TRACE(std::format("N={} columns={}", n, columns));
+      std::vector<float> values(static_cast<std::size_t>(k * columns));
+      for (std::size_t i = 0; i < values.size(); ++i)
+        values[i] = static_cast<float>(static_cast<int>(i % 23) - 11) / 13.0f;
+      auto* x = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, columns), values);
+      auto* baseline = Place(kg::Mxfp8MulMatVec(c(), wc, ws, x));
+      auto* imported = Place(kg::Mxfp8MulMatVec(c(), wc, wa, x, true));
+      for (const auto schedule :
+           {kg::Mxfp8VecSchedule::kDefault, kg::Mxfp8VecSchedule::kRows1Warps4,
+            kg::Mxfp8VecSchedule::kRows2Warps4, kg::Mxfp8VecSchedule::kRows4Warps4}) {
+        if (columns > kg::kMxfp8VecColumns && schedule != kg::Mxfp8VecSchedule::kDefault) continue;
+        SCOPED_TRACE(static_cast<int>(schedule));
+        ASSERT_TRUE(kg::RunMxfp8MulMatVec(launch(), baseline, schedule));
+        ASSERT_TRUE(kg::RunMxfp8MulMatVec(launch(), imported, schedule));
+        EXPECT_EQ(Download(imported), Download(baseline));
+      }
+      // A row-major plane cannot be silently interpreted as scale atoms.
+      auto* wrong = Place(kg::Mxfp8MulMatVec(c(), wc, ws, x, true));
+      EXPECT_FALSE(kg::CheckMxfp8MulMatVec(wrong));
     }
   }
 }

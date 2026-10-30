@@ -606,7 +606,7 @@ TEST(DecodeSelectedRows, NativeDecoderCompetitorsRefuseUnsupportedPhysicalFacts)
   EXPECT_TRUE(std::ranges::contains(llmp::execution::Candidates(registry, query), native));
 }
 
-TEST(DecodeSelectedRows, Mxfp8UnchangedSingleColumnRetainsItsMeasuredRank) {
+TEST(DecodeSelectedRows, Mxfp8ChangedLayoutVersionRetiresItsHistoricalRank) {
   namespace ex = llmp::execution;
   const auto registry = ex::Registry::Create(kg::Implementations(), kg::MeasuredRanks()).value();
   const std::array operands{ex::OperandFormat{.operand = 0,
@@ -631,8 +631,9 @@ TEST(DecodeSelectedRows, Mxfp8UnchangedSingleColumnRetainsItsMeasuredRank) {
                               .device_model = "NVIDIA GB10",
                               .multiprocessors = 48};
   const auto& native = registry.at(*registry.Find("llmp.mxfp8.mul_mat_vec"));
-  EXPECT_EQ(ex::DeviceRank(q, native.name, registry.ranks().records, native.version), 0U);
-  EXPECT_FALSE(ex::DeviceRank(q, native.name, registry.ranks().records, native.version + 1));
+  EXPECT_EQ(native.version, 3U);
+  EXPECT_FALSE(ex::DeviceRank(q, native.name, registry.ranks().records, 2));
+  EXPECT_FALSE(ex::DeviceRank(q, native.name, registry.ranks().records, native.version));
   EXPECT_EQ(registry.at(ex::Candidates(registry, q).front()).name, native.name);
 }
 
@@ -888,56 +889,63 @@ TEST(DecodeSelectedRows, LoweringRequiresTheDirectSideInputAndPagedComponent) {
           encoding == fmt::Encoding::kI32 || width == 256);
     }
   }
-  for (int bad = 0; bad != 4; ++bad) {
-    SCOPED_TRACE(bad);
-    ir::Builder builder;
-    const auto weight = builder.Weight(Format(), kWeight);
-    const auto ids = builder.Input(ir::Dense(fmt::Encoding::kI32, ir::ShapeOf({kRows})));
-    const auto output = builder.GetRows(weight, ids);
-    builder.Output(output);
-    auto graph = std::move(builder).Finish();
-    ASSERT_TRUE(graph) << graph.error().detail;
-    co::StepGraph step{
-        .graph = std::move(*graph),
-        .inputs = {{.tensor = ids,
-                    .kind = bad == 1 ? co::InputKind::kTokens : co::InputKind::kSideRows,
-                    .component =
-                        static_cast<std::uint16_t>(kWeight.component + (bad == 2 ? 1 : 0))}},
-        .weights = {{.tensor = weight,
-                     .ref = kWeight,
-                     .parts = {{"codes", Role::kCodes},
-                               {"scales", Role::kBlockScales},
-                               {"scale", Role::kTensorScale}}}},
-        .state = {},
-        .logits = output};
-    const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121};
-    auto plan = pl::Plan(step.graph.Clone(), *registry, device, {});
-    ASSERT_TRUE(plan) << plan.error().detail;
-    ASSERT_EQ(plan->steps.size(), 1U);
-    EXPECT_EQ(registry->at(plan->steps.front().implementation).name,
-              "llmp.decode.rows.nvfp4.split");
-    const auto shape = Shape();
-    const kn::Addresses addresses{.weight = {},
-                                  .weight_rows = [bad](const ir::WeightRef& ref) -> std::uint64_t {
-                                    return bad != 3 && ref == kWeight ? kRows : 0;
-                                  },
-                                  .state = {},
-                                  .save = {}};
-    auto lowered = kg::LowerStep({*plan, step, shape, addresses, kContext}, *registry, {},
-                                 {.selected_source = source->get()});
-    if (bad == 0) {
-      ASSERT_TRUE(lowered) << lowered.error().detail;
-      ASSERT_EQ(lowered->selected.size(), 1U);
-      ASSERT_EQ(lowered->inputs.size(), 1U);
-      EXPECT_EQ(lowered->inputs[0].kind, kn::InputKind::kSideRows);
-      EXPECT_EQ(lowered->inputs[0].component, kWeight.component);
-    } else {
-      ASSERT_FALSE(lowered);
-      EXPECT_TRUE(
-          lowered.error().detail ==
-              "selected rows require a complete split table and its checked side-row input" ||
-          lowered.error().detail ==
-              "resident rows require matching batched I32 IDs and F32 output");
+  for (const auto encoding : {fmt::Encoding::kNvfp4, fmt::Encoding::kMxfp8}) {
+    for (int bad = 0; bad != 4; ++bad) {
+      SCOPED_TRACE(bad);
+      ir::Builder builder;
+      auto format = Format(encoding == fmt::Encoding::kNvfp4);
+      format.encoding = encoding;
+      const auto weight = builder.Weight(format, kWeight);
+      const auto ids = builder.Input(ir::Dense(fmt::Encoding::kI32, ir::ShapeOf({kRows})));
+      const auto output = builder.GetRows(weight, ids);
+      builder.Output(output);
+      auto graph = std::move(builder).Finish();
+      ASSERT_TRUE(graph) << graph.error().detail;
+      co::StepGraph step{
+          .graph = std::move(*graph),
+          .inputs = {{.tensor = ids,
+                      .kind = bad == 1 ? co::InputKind::kTokens : co::InputKind::kSideRows,
+                      .component =
+                          static_cast<std::uint16_t>(kWeight.component + (bad == 2 ? 1 : 0))}},
+          .weights = {{.tensor = weight,
+                       .ref = kWeight,
+                       .parts = {{"codes", Role::kCodes},
+                                 {"scales", Role::kBlockScales},
+                                 {"scale", Role::kTensorScale}}}},
+          .state = {},
+          .logits = output};
+      if (encoding == fmt::Encoding::kMxfp8) step.weights[0].parts.pop_back();
+      const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121};
+      auto plan = pl::Plan(step.graph.Clone(), *registry, device, {});
+      ASSERT_TRUE(plan) << plan.error().detail;
+      ASSERT_EQ(plan->steps.size(), 1U);
+      EXPECT_EQ(registry->at(plan->steps.front().implementation).name,
+                encoding == fmt::Encoding::kNvfp4 ? "llmp.decode.rows.nvfp4.split"
+                                                  : "llmp.decode.rows.mxfp8.split");
+      const auto shape = Shape();
+      const kn::Addresses addresses{
+          .weight = {},
+          .weight_rows = [bad](const ir::WeightRef& ref) -> std::uint64_t {
+            return bad != 3 && ref == kWeight ? kRows : 0;
+          },
+          .state = {},
+          .save = {}};
+      auto lowered = kg::LowerStep({*plan, step, shape, addresses, kContext}, *registry, {},
+                                   {.selected_source = source->get()});
+      if (bad == 0) {
+        ASSERT_TRUE(lowered) << lowered.error().detail;
+        ASSERT_EQ(lowered->selected.size(), 1U);
+        ASSERT_EQ(lowered->inputs.size(), 1U);
+        EXPECT_EQ(lowered->inputs[0].kind, kn::InputKind::kSideRows);
+        EXPECT_EQ(lowered->inputs[0].component, kWeight.component);
+      } else {
+        ASSERT_FALSE(lowered);
+        EXPECT_TRUE(
+            lowered.error().detail ==
+                "selected rows require a complete split table and its checked side-row input" ||
+            lowered.error().detail ==
+                "resident rows require matching batched I32 IDs and F32 output");
+      }
     }
   }
 }

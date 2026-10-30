@@ -519,6 +519,7 @@ TEST_F(DecodeGpuTest, GluOfEveryDecoderAndMixedPairs) {
     cases.push_back({id, id});
   }
   cases.push_back({DecoderId::kMxfp8Split, DecoderId::kBf16Dense});
+  cases.push_back({DecoderId::kMxfp8Atoms, DecoderId::kBf16Dense});
   cases.push_back({DecoderId::kNvfp4Split, DecoderId::kQ8_0Blocks});
   for (const Case& c : cases) {
     std::uint64_t k =
@@ -951,7 +952,7 @@ TEST_F(DecodeGpuTest, RefusesWhatTheDecodersCannotRead) {
 
 TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   const std::vector<execution::Implementation> declared = decode::Implementations();
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 6 - 1);
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 7 - 1);
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
   for (const execution::Implementation& impl : declared) {

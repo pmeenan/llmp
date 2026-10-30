@@ -93,7 +93,9 @@ struct TensorAssembly {
   // source matrices a slice, in order (gate then up), at the same bytes:
   // codes copied, block scales by PartRoutePlan::ScaleAtoms, the sources'
   // tensor scales not this output's (kScalars outputs); or a row table's
-  // kInterleavedRows assembly in format::Layout::kRowInterleaved.
+  // kInterleavedRows assembly in format::Layout::kRowInterleaved. A dense
+  // MXFP8 kCopy assembly also takes kScaleAtoms at the same byte count,
+  // optionally composed after its split-format head permutation.
   std::optional<format::Layout> relayout_from{};
   // A routed expert table may keep its packed layout while moving each
   // matrix's scalar into a separately bound F32 projection-scale vector.

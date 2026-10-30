@@ -141,6 +141,104 @@ std::vector<float> Decode(const TensorFormat& f,
   return out;
 }
 
+TEST(ImportExpertRelayoutTest, DenseMxfp8AtomsPreserveValuesAndHeadPermutations) {
+  for (int permutation : {0, 1, 2}) {
+    SCOPED_TRACE(permutation);
+    const TensorFormat f{.encoding = Encoding::kMxfp8,
+                         .layout = Layout::kSplit,
+                         .shape = {.ne = {384, 256, 1, 1}, .rank = 2}};
+    Source source;
+    TensorAssembly matrix{.name = "matrix", .format = f};
+    for (const auto role : {PartRole::kCodes, PartRole::kBlockScales}) {
+      const auto index = static_cast<std::uint32_t>(source.checkpoint.tensors.size());
+      source.Add(std::to_string(index), f, role, 3);
+      matrix.parts.push_back({.part = role, .sources = {index}});
+    }
+    source.checkpoint.container = "safetensors";
+    source.checkpoint.files.push_back({.name = "weights", .bytes = source.file.size()});
+    if (permutation) {
+      auto plan =
+          HeadPermutationPlan::Make(f, permutation == 1 ? HeadAxis::kRows : HeadAxis::kColumns, 2,
+                                    4, permutation == 1 ? 32 : 96, permutation == 1 ? 64 : 0);
+      ASSERT_TRUE(plan);
+      matrix.permutation = *plan;
+    }
+    const auto original = matrix;
+    ASSERT_EQ(RelayoutMxfp8Matrix(matrix, {}), true);
+    EXPECT_EQ(matrix.format.layout, Layout::kScaleAtoms);
+    EXPECT_EQ(matrix.relayout_from, Layout::kSplit);
+    std::vector<TensorAssembly> outputs{matrix};
+    std::vector<SourceDisposition> dispositions(source.checkpoint.tensors.size());
+    auto cost = IndexedPartPlan::Bound(source.checkpoint, outputs);
+    ASSERT_TRUE(cost);
+    auto plan = IndexedPartPlan::Make(Checkpoint(source.checkpoint), outputs, dispositions, *cost);
+    ASSERT_TRUE(plan) << (plan ? "" : plan.error().reason);
+    const auto published = Publish(*plan, source.file);
+    std::vector<TensorAssembly> controls{original};
+    auto control_cost = IndexedPartPlan::Bound(source.checkpoint, controls);
+    ASSERT_TRUE(control_cost);
+    auto control =
+        IndexedPartPlan::Make(Checkpoint(source.checkpoint), controls, dispositions, *control_cost);
+    ASSERT_TRUE(control);
+    const auto split = Publish(*control, source.file);
+    std::array<kernels::reference::PartView, 2> atoms_view{}, split_view{};
+    std::size_t i = 0;
+    for (const auto role : {PartRole::kCodes, PartRole::kBlockScales}) {
+      atoms_view[i] = {role, published.at({0, role})};
+      split_view[i] = {role, split.at({0, role})};
+      EXPECT_EQ(published.at({0, role}).size(), split.at({0, role}).size());
+      ++i;
+    }
+    const auto actual = Decode(matrix.format, atoms_view);
+    const auto expected = Decode(f, split_view);
+    ASSERT_EQ(actual.size(), expected.size());
+    EXPECT_EQ(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)), 0);
+    EXPECT_EQ(published.at({0, PartRole::kCodes}), split.at({0, PartRole::kCodes}));
+    // Index trust boundary: refuse truncated scales and a transformed
+    // source whose advertised format no longer matches its authenticated part.
+    auto bad = source.checkpoint;
+    --bad.tensors[1].extent.bytes;
+    EXPECT_FALSE(IndexedPartPlan::Make(std::move(bad), outputs, dispositions, *cost));
+    outputs[0].format.shape.ne[1] = 128;
+    EXPECT_FALSE(
+        IndexedPartPlan::Make(Checkpoint(source.checkpoint), outputs, dispositions, *cost));
+  }
+}
+
+TEST(ImportExpertRelayoutTest, DenseMxfp8RelayoutKeepsPartialAtomsSplit) {
+  for (const auto shape : {std::array<std::uint64_t, 2>{384, 48}, {352, 256}, {384, 255}}) {
+    TensorAssembly matrix{.name = "matrix",
+                          .format = {.encoding = Encoding::kMxfp8,
+                                     .layout = Layout::kSplit,
+                                     .shape = {.ne = {shape[0], shape[1], 1, 1}, .rank = 2}},
+                          .parts = {{.part = PartRole::kCodes, .sources = {0}},
+                                    {.part = PartRole::kBlockScales, .sources = {1}}}};
+    EXPECT_EQ(RelayoutMxfp8Matrix(matrix, {}), false);
+    EXPECT_EQ(matrix.format.layout, Layout::kSplit);
+    EXPECT_FALSE(matrix.relayout_from);
+  }
+}
+
+TEST(ImportExpertRelayoutTest, CopiedMxfp8LookupAndTiedTablesKeepRowAddressableScales) {
+  const std::array slots{spec::SlotRule{.slot = "embed", .kind = "embedding.token"}};
+  const std::array rules{
+      spec::TensorRule{.pattern = "lookup", .slot = "embed", .role = "table", .fallback = "tied"}};
+  const spec::Mapping mapping{.architecture = "fixture", .slots = slots, .tensors = rules};
+  for (const std::string name : {"lookup", "tied", "linear"}) {
+    TensorAssembly matrix{.name = name,
+                          .format = {.encoding = Encoding::kMxfp8,
+                                     .layout = Layout::kSplit,
+                                     .shape = {.ne = {384, 256, 1, 1}, .rank = 2}},
+                          .parts = {{.part = PartRole::kCodes, .sources = {0}},
+                                    {.part = PartRole::kBlockScales, .sources = {1}}}};
+    const bool linear = name == "linear";
+    EXPECT_EQ(RelayoutMxfp8Matrix(matrix, mapping), linear);
+    EXPECT_EQ(matrix.format.layout, linear ? Layout::kScaleAtoms : Layout::kSplit);
+    EXPECT_EQ(matrix.relayout_from.has_value(), linear);
+    EXPECT_EQ(format::RowBytes(matrix.format, PartRole::kBlockScales).has_value(), !linear);
+  }
+}
+
 // Gate and up [K hidden, N 128], down [K 128, N 128]: whole atoms. Hidden
 // 5120 and 7168 (Llama 4 Scout's and the DeepSeek V3 class's) have 320 and
 // 448 scales a row, wider than a 64 KiB workspace's two bands.

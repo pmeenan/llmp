@@ -1428,11 +1428,18 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
         part(extent.role, bytes(static_cast<std::int64_t>(*rb), rows, 1));
       }
     }
-  } else if (d.format.encoding == Encoding::kMxfp8 && d.format.layout == format::Layout::kSplit &&
-             matrices == 1) {
+  } else if (d.format.encoding == Encoding::kMxfp8 &&
+             (d.format.layout == format::Layout::kSplit ||
+              d.format.layout == format::Layout::kScaleAtoms) &&
+             (d.format.layout == format::Layout::kSplit || slots == 0) && matrices == 1) {
     // E4M3 codes [k, n] and E8M0 scales [k / 32, n], each a byte.
     part(format::PartRole::kCodes, bytes(k, rows, 1));
-    part(format::PartRole::kBlockScales, bytes(k / 32, rows, 1));
+    part(format::PartRole::kBlockScales,
+         d.format.layout == format::Layout::kScaleAtoms
+             ? bytes(static_cast<std::int64_t>(mxfp8::SwizzledScaleBytes(
+                         static_cast<std::uint64_t>(rows), static_cast<std::uint64_t>(k))),
+                     1, 1)
+             : bytes(k / 32, rows, 1));
   } else if (d.format.encoding == Encoding::kNvfp4 &&
              d.format.layout == format::Layout::kRowInterleaved && matrices == 1) {
     // Keep the native gather's row-shaped data while deriving optional
@@ -4269,19 +4276,21 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
         ggml_tensor* scales = Part(n.src[0], format::PartRole::kBlockScales);
         if (codes == nullptr || scales == nullptr) return Refused("an MXFP8 product's parts");
         if (x.format.encoding == Encoding::kF32) {
-          ggml_tensor* t = Mxfp8MulMatVec(c_, codes, scales, src(1));
+          ggml_tensor* t = Mxfp8MulMatVec(c_, codes, scales, src(1),
+                                          w.format.layout == format::Layout::kScaleAtoms);
           made_.at(n.out[0].v) = t;
           Node(t, id);
           return {};
         }
         if (!ir::PreparedRows(x.format)) return Refused("an MXFP8 product of an unprepared input");
-        ggml_tensor* swizzled = Mxfp8Swizzle(c_, scales);
+        const bool imported_atoms = w.format.layout == format::Layout::kScaleAtoms;
+        ggml_tensor* swizzled = imported_atoms ? scales : Mxfp8Swizzle(c_, scales);
         ggml_tensor* t =
             Mxfp8Gemm(c_, src(1), codes, swizzled, out_type, static_cast<std::int64_t>(x.ne(1)));
-        Node(swizzled, id);
+        if (!imported_atoms) Node(swizzled, id);
         Node(t, id);
         made_.at(n.out[0].v) = t;
-        Inside(swizzled, n.out[0], Round(ggml_nbytes(t), 256));
+        if (!imported_atoms) Inside(swizzled, n.out[0], Round(ggml_nbytes(t), 256));
         return {};
       }
       if (w.format.encoding == Encoding::kBF16 && x.format.encoding == Encoding::kBF16) {
@@ -6070,7 +6079,9 @@ std::uint64_t KernelBytes(const ir::Graph& graph, const ir::Node& n) {
   } else if (n.key == ir::Primitive(Op::kMatMul)) {
     const ir::TensorDesc& w = graph.tensor(n.src[0]);
     total = Round(planner::RootBytes(graph.tensor(n.out[0])).value_or(0), 256) +
-            Round(mxfp8::SwizzledScaleBytes(w.ne(1), w.ne(0)), 256);
+            (w.format.layout == format::Layout::kScaleAtoms
+                 ? 0
+                 : Round(mxfp8::SwizzledScaleBytes(w.ne(1), w.ne(0)), 256));
   } else if (n.key == ir::Primitive(Op::kGatedDeltaNet)) {
     ggml_tensor* r =
         ggml_gated_delta_net(c, leaf(n.src[0], GGML_TYPE_F32), leaf(n.src[1], GGML_TYPE_F32),
@@ -6227,7 +6238,7 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
   }
   // MXFP8 rows as llmp.mxfp8.quantize (or a fusion ending in it) writes
   // them: the scales at a 256-byte boundary past the codes.
-  if (ir::PreparedRows(t.format)) {
+  if (t.role != ir::Role::kWeight && ir::PreparedRows(t.format)) {
     return mxfp8::RowsLayout{.k = t.ne(0), .rows = t.ne(1)}.bytes();
   }
   if (made.key != ir::Primitive(Op::kPrepare) || t.format.encoding != Encoding::kQ8_1 ||

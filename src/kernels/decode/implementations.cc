@@ -72,8 +72,9 @@ constexpr std::array<Encoding, 1> kI32 = {Encoding::kI32};
 constexpr std::array<Layout, 1> kDense = {Layout::kDense};
 
 // The GLUs over two decoders that decode_mixed.cu instantiates.
-constexpr std::array<std::array<DecoderId, 2>, 6> kMixedGlu = {{
+constexpr std::array<std::array<DecoderId, 2>, 7> kMixedGlu = {{
     {DecoderId::kMxfp8Split, DecoderId::kBf16Dense},
+    {DecoderId::kMxfp8Atoms, DecoderId::kBf16Dense},
     {DecoderId::kNvfp4Split, DecoderId::kQ8_0Blocks},
     {DecoderId::kNvfp4Split, DecoderId::kBf16Dense},
     {DecoderId::kMxfp4Split, DecoderId::kBf16Dense},
@@ -381,6 +382,8 @@ Implementation Declaration(const Declared& d) {
   if (d.bound.gate != d.bound.up) {
     if (d.bound.gate == DecoderId::kMxfp8Split && d.bound.up == DecoderId::kBf16Dense) {
       c.accepts = &AcceptsMixed<DecoderId::kMxfp8Split, DecoderId::kBf16Dense>;
+    } else if (d.bound.gate == DecoderId::kMxfp8Atoms && d.bound.up == DecoderId::kBf16Dense) {
+      c.accepts = &AcceptsMixed<DecoderId::kMxfp8Atoms, DecoderId::kBf16Dense>;
     } else if (d.bound.gate == DecoderId::kNvfp4Split && d.bound.up == DecoderId::kQ8_0Blocks) {
       c.accepts = &AcceptsMixed<DecoderId::kNvfp4Split, DecoderId::kQ8_0Blocks>;
     } else if (d.bound.gate == DecoderId::kNvfp4Split && d.bound.up == DecoderId::kBf16Dense) {

@@ -92,6 +92,22 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::ScaleAtoms(std::uint64_t rows
   out.atom_blocks_ = blocks;
   return out;
 }
+std::expected<PartRoutePlan, Error> PartRoutePlan::PermuteScaleAtoms(
+    const HeadPermutationPlan& permutation) {
+  const auto& f = permutation.format();
+  if (f.encoding != format::Encoding::kMxfp8 || f.layout != format::Layout::kSplit ||
+      f.shape.rank != 2 || f.stacked != 1)
+    return Bad("permuted scale atoms need a split MXFP8 matrix");
+  auto out = ScaleAtoms(f.shape.ne[1], f.shape.ne[0] / 32);
+  if (!out) return out;
+  const auto band = format::kScaleAtomRows * out->atom_blocks_;
+  if (out->input_bytes_ > std::numeric_limits<std::uint64_t>::max() - band)
+    return Bad("permuted scale-atom workspace overflows");
+  auto cursor = permutation.CursorFor(format::PartRole::kBlockScales);
+  if (!cursor) return std::unexpected(cursor.error());
+  out->permutation_ = *cursor;
+  return out;
+}
 std::expected<PartRoutePlan, Error> PartRoutePlan::Strided(std::uint64_t rows,
                                                            std::uint64_t row_bytes,
                                                            std::uint64_t stride,
@@ -107,7 +123,9 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Strided(std::uint64_t rows,
   return out;
 }
 std::uint64_t PartRoutePlan::workspace_bytes() const {
-  if (atom_blocks_ != 0) return 2 * format::kScaleAtomRows * atom_blocks_;
+  if (atom_blocks_ != 0)
+    return (permutation_ ? input_bytes_ : format::kScaleAtomRows * atom_blocks_) +
+           format::kScaleAtomRows * atom_blocks_;
   if (fold_ && permutation_) return input_bytes_ + output_bytes_;
   return fold_ ? 4 : 0;
 }
@@ -116,8 +134,7 @@ std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
   if (fold_ && workspace.size() < 4) return Bad("scalar route workspace was not provided");
   if (fold_ && permutation_ && workspace.size() < input_bytes_ + output_bytes_)
     return Bad("permuted fold workspace was not provided");
-  const auto band = format::kScaleAtomRows * atom_blocks_;
-  if (atom_blocks_ != 0 && workspace.size() < 2 * band)
+  if (atom_blocks_ != 0 && workspace.size() < workspace_bytes())
     return Bad("scale-atom route workspace was not provided");
   PartRouteExecution out;
   out.input_bytes_ = input_bytes_;
@@ -130,7 +147,8 @@ std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
   out.lane_ = lane_;
   out.source_encoding_ = source_encoding_;
   if (fold_) out.workspace_ = workspace.first(std::min<std::size_t>(workspace.size(), 65536));
-  if (atom_blocks_ != 0) out.workspace_ = workspace.first(static_cast<std::size_t>(2 * band));
+  if (atom_blocks_ != 0)
+    out.workspace_ = workspace.first(static_cast<std::size_t>(workspace_bytes()));
   return out;
 }
 PartRouteExecution::PartRouteExecution(PartRouteExecution&& other) noexcept {
@@ -241,6 +259,38 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
       }
       if (auto ok = emit(0, output); !ok) return ok;
       acknowledged_ = output_bytes_;
+    }
+    complete = true;
+    return {};
+  }
+  if (atom_blocks_ != 0 && permutation_) {
+    // Scatter incoming source runs into one bounded scale plane. Only after
+    // complete source coverage, emit each atom band from a disjoint buffer.
+    while (!input.empty()) {
+      auto next = permutation_->Next(input.size());
+      if (!next) return std::unexpected(next.error());
+      if (!*next || (**next).source != received_ || (**next).bytes == 0 ||
+          (**next).bytes > input.size() || (**next).bytes > input_bytes_ ||
+          (**next).destination > input_bytes_ - (**next).bytes)
+        return Bad("permuted scale atoms lost source coverage");
+      const auto& run = **next;
+      std::memcpy(workspace_.data() + run.destination, input.data(), run.bytes);
+      received_ += run.bytes;
+      input = input.subspan(static_cast<std::size_t>(run.bytes));
+    }
+    if (received_ == input_bytes_) {
+      const auto band = format::kScaleAtomRows * atom_blocks_;
+      auto atoms = workspace_.subspan(static_cast<std::size_t>(input_bytes_));
+      while (acknowledged_ < output_bytes_) {
+        const auto rows = workspace_.subspan(static_cast<std::size_t>(acknowledged_),
+                                             static_cast<std::size_t>(band));
+        for (std::uint64_t r = 0; r < format::kScaleAtomRows; ++r)
+          for (std::uint64_t b = 0; b < atom_blocks_; ++b)
+            atoms[static_cast<std::size_t>(format::ScaleAtomOffset(r, b, atom_blocks_))] =
+                rows[static_cast<std::size_t>(r * atom_blocks_ + b)];
+        if (auto ok = emit(acknowledged_, atoms); !ok) return ok;
+        acknowledged_ += band;
+      }
     }
     complete = true;
     return {};

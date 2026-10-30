@@ -114,6 +114,14 @@ __global__ void CausalMaskKernel(const std::int32_t* positions, Bits* mask, std:
 using precision::E4m3x2;
 using precision::E8m0;
 
+// Explicit weight layout, independent of the selected launch schedule.
+__device__ __forceinline__ std::uint64_t Mxfp8ScaleOffset(int row, int block, int blocks,
+                                                          bool atoms) {
+  return atoms ? moe::SfOffset(static_cast<std::uint64_t>(row), static_cast<std::uint64_t>(block),
+                               static_cast<std::uint64_t>(blocks))
+               : static_cast<std::uint64_t>(row) * blocks + block;
+}
+
 // Sixteen E4M3 codes as floats.
 __device__ __forceinline__ void Decode16(const uint4 q, float out[16]) {
   const std::uint32_t words[4] = {q.x, q.y, q.z, q.w};
@@ -145,7 +153,7 @@ __device__ __forceinline__ void Decode16(const uint4 q, float out[16]) {
 template <int kColumns, int kRows, int kWarps>
 __global__ void __launch_bounds__(kWarps * 32)
     Mxfp8Gemv(const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
-              const float* x, float* y, int n, int k, int x_stride) {
+              const float* x, float* y, int n, int k, int x_stride, bool atoms) {
   const int lane = static_cast<int>(threadIdx.x) % 32;
   const int row0 =
       ((static_cast<int>(blockIdx.x) * kWarps) + (static_cast<int>(threadIdx.x) / 32)) * kRows;
@@ -190,10 +198,9 @@ __global__ void __launch_bounds__(kWarps * 32)
       // A short last group rereads its last row (not written).
       const int row = row0 + min(r, rows - 1);
       const std::uint8_t* w = codes + static_cast<std::int64_t>(row) * k;
-      const std::uint8_t* s = scales + static_cast<std::int64_t>(row) * (k / 32);
       float wf[16];
       Decode16(*reinterpret_cast<const uint4*>(w + static_cast<std::int64_t>(v) * 16), wf);
-      const float scale = E8m0(s[v / 2]);
+      const float scale = E8m0(scales[Mxfp8ScaleOffset(row, v / 2, k / 32, atoms)]);
 #pragma unroll
       for (int c = 0; c < kColumns; ++c) {
         float dot = 0.0f;
@@ -236,7 +243,7 @@ constexpr int kWideLaneStride = 20;  // floats a lane's 16 values take
 template <int kColumns, int kRows, int kWarps>
 __global__ void __launch_bounds__(kWarps * 32)
     Mxfp8GemvWide(const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
-                  const float* x, float* y, int n, int k, int x_stride, int columns) {
+                  const float* x, float* y, int n, int k, int x_stride, int columns, bool atoms) {
   __shared__ __align__(16) float xs[kColumns][32 * kWideLaneStride];
   const int lane = static_cast<int>(threadIdx.x) % 32;
   const int row0 =
@@ -273,7 +280,7 @@ __global__ void __launch_bounds__(kWarps * 32)
         const int row = row0 + min(r, rows - 1);
         q[r] = *reinterpret_cast<const uint4*>(codes + (static_cast<std::int64_t>(row) * k) +
                                                (static_cast<std::int64_t>(v) * 16));
-        sb[r] = scales[(static_cast<std::int64_t>(row) * (k / 32)) + (v / 2)];
+        sb[r] = scales[Mxfp8ScaleOffset(row, v / 2, k / 32, atoms)];
       }
     }
     // Stage this chunk's vectors of every column: float4 j of the chunk is
@@ -351,7 +358,7 @@ template <int kColumns, int kRows, int kWarps>
 __global__ void __launch_bounds__(kWarps * 32)
     Mxfp8GemvWideRows(const std::uint8_t* __restrict__ codes,
                       const std::uint8_t* __restrict__ scales, const float* x, float* y, int n,
-                      int k, int x_stride, int columns) {
+                      int k, int x_stride, int columns, bool atoms) {
   const int lane = static_cast<int>(threadIdx.x) % 32;
   const int row0 =
       ((static_cast<int>(blockIdx.x) * kWarps) + (static_cast<int>(threadIdx.x) / 32)) * kRows;
@@ -378,7 +385,7 @@ __global__ void __launch_bounds__(kWarps * 32)
       Decode16(*reinterpret_cast<const uint4*>(codes + (static_cast<std::int64_t>(row) * k) +
                                                (static_cast<std::int64_t>(v) * 16)),
                wf[r]);
-      scale[r] = E8m0(scales[(static_cast<std::int64_t>(row) * (k / 32)) + (v / 2)]);
+      scale[r] = E8m0(scales[Mxfp8ScaleOffset(row, v / 2, k / 32, atoms)]);
     }
 #pragma unroll
     for (int c = 0; c < kColumns; ++c) {
@@ -675,7 +682,7 @@ void LaunchGemvSchedule(const ggml_tensor* node, cudaStream_t stream) {
                           static_cast<const std::uint8_t*>(codes->data),
                           static_cast<const std::uint8_t*>(node->src[1]->data),
                           static_cast<const float*>(x->data), static_cast<float*>(node->data), n, k,
-                          static_cast<int>(x->nb[1] / sizeof(float)));
+                          static_cast<int>(x->nb[1] / sizeof(float)), LlmpOpInt(node, 0) == 1);
 }
 
 template <int kColumns, int kRows, int kWarps, typename K>
@@ -686,12 +693,12 @@ void LaunchGemvWideKernel(K kernel, const ggml_tensor* node, cudaStream_t stream
   const int k = static_cast<int>(codes->ne[0]);
   const int per_block = kWarps * kRows;
   const dim3 grid(static_cast<unsigned>((n + (per_block - 1)) / per_block));
-  ggml_cuda_kernel_launch(kernel,
-                          ggml_cuda_kernel_launch_params(grid, dim3(kWarps * 32), 0, stream),
-                          static_cast<const std::uint8_t*>(codes->data),
-                          static_cast<const std::uint8_t*>(node->src[1]->data),
-                          static_cast<const float*>(x->data), static_cast<float*>(node->data), n, k,
-                          static_cast<int>(x->nb[1] / sizeof(float)), static_cast<int>(x->ne[1]));
+  ggml_cuda_kernel_launch(
+      kernel, ggml_cuda_kernel_launch_params(grid, dim3(kWarps * 32), 0, stream),
+      static_cast<const std::uint8_t*>(codes->data),
+      static_cast<const std::uint8_t*>(node->src[1]->data), static_cast<const float*>(x->data),
+      static_cast<float*>(node->data), n, k, static_cast<int>(x->nb[1] / sizeof(float)),
+      static_cast<int>(x->ne[1]), LlmpOpInt(node, 0) == 1);
 }
 
 // 9 to 16 columns: a wave's shared products. Measured on GB10 (16 columns,
