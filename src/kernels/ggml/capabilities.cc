@@ -1665,7 +1665,7 @@ bool AcceptsNvfp4Experts(const ex::CapabilityQuery& q) {
          x->ne[2] == ids->ne[1] && ids->ne[0] <= w->ne[2] &&
          (!out || out->ne == std::array{w->ne[1], ids->ne[0], ids->ne[1], std::uint64_t{1}});
 }
-// The hyper-connections' kernels: at most 8 streams, widths of 8.
+// The BF16 preparation schedule: at most 8 streams, widths of 8.
 bool AcceptsHcPrep(const ex::CapabilityQuery& q) {
   const ex::OperandFormat* inject = Operand(q, 2);
   return Built(q) && Ne(q, 0, 1) >= 2 && Ne(q, 0, 1) <= 8 && Ne(q, 0, 0) % 8 == 0 &&
@@ -1702,16 +1702,42 @@ bool AcceptsHcFold(const ex::CapabilityQuery& q) {
 bool AcceptsHcCombine(const ex::CapabilityQuery& q) {
   return Built(q) && Ne(q, 0, 0) % 4 == 0 && Ne(q, 0, 1) >= 2;
 }
+// Hypothetical queries may lack memory facts. Once known, every axis must
+// agree with CheckDense, including singleton axes; aligned packed views work.
+bool HcNativeStorage(const ex::OperandFormat* operand, std::uint64_t bytes) {
+  return operand && operand->layout == Layout::kDense && NativePacked(*operand, bytes) &&
+         KnownAligned(*operand, bytes);
+}
+bool HcNormOperands(const ex::CapabilityQuery& q) {
+  const auto width = Ne(q, 0, 0), streams = Ne(q, 0, 1), rows = Ne(q, 0, 2);
+  return Built(q) && HcNormExtents(width, streams, rows) &&
+         ShapedOperand(q, 0, {width, streams, rows, 1}) &&
+         ShapedOperand(q, 1, {width * streams, 1, 1, 1}) && HcNativeStorage(Operand(q, 0), 4) &&
+         HcNativeStorage(Operand(q, 1), 4);
+}
 bool AcceptsHcNorm(const ex::CapabilityQuery& q) {
-  return Built(q) && Ne(q, 0, 0) >= 1024 && Ne(q, 0, 1) >= 2;
+  const auto p = ParamsOf<ir::NormParams>(q);
+  const auto* out = Operand(q, kOut);
+  return HcNormOperands(q) && !Has(q, 2) && p && std::isfinite(p->eps) && p->eps >= 0.0F &&
+         (!out || ((out->encoding == Encoding::kF32 || out->encoding == Encoding::kBF16) &&
+                   ShapedOperand(q, kOut, {Ne(q, 0, 0) * Ne(q, 0, 1), Ne(q, 0, 2), 1, 1}) &&
+                   HcNativeStorage(out, out->encoding == Encoding::kF32 ? 4 : 2)));
 }
 bool AcceptsHcMix(const ex::CapabilityQuery& q) {
-  if (!AcceptsHcNorm(q) || !Has(q, 2)) return false;
+  if (!HcNormOperands(q) || !Has(q, 2) || Has(q, 3) ||
+      !ShapedOperand(q, 2, {Ne(q, 0, 0) * Ne(q, 0, 1), Ne(q, 0, 2), 1, 1}) ||
+      !HcNativeStorage(Operand(q, 2), 4))
+    return false;
+  const auto* out = Operand(q, kOut);
+  if (out &&
+      (out->encoding != Encoding::kF32 ||
+       !ShapedOperand(q, kOut, {Ne(q, 0, 0), Ne(q, 0, 2), 1, 1}) || !HcNativeStorage(out, 4)))
+    return false;
   if (const auto p = ParamsOf<ir::HcFoldParams>(q)) {
     return p->streams == Ne(q, 0, 1) && std::isfinite(p->eps) && p->eps >= 0.0F && !p->prepared &&
            !p->rounded;
   }
-  return q.params.empty();
+  return false;
 }
 // llmp.gdn.conv: 128-wide heads, a kernel of 4 (3 taps).
 // GGML's convolution of one sequence (past 32 tokens not whole windows, the
@@ -2908,9 +2934,11 @@ const std::array kEntries = {
     Entry{kHcCombineName, Cap(F(FusedKind::kHcCombine), kHcCombineRules, &AcceptsHcCombine, true),
           kBuilt},
     Entry{kHcNormName, Cap(F(FusedKind::kHcNorm), kHcNormRules, &AcceptsHcNorm, true),
-          "; selectable for the build's SASS architectures: streams of at least 1,024"},
+          "; selectable for the build's SASS architectures: positive HC extents within signed byte "
+          "indexing"},
     Entry{kHcMixName, Cap(F(FusedKind::kHcFold), kHcMixRules, &AcceptsHcMix, true),
-          "; selectable for the build's SASS architectures: streams of at least 1,024"},
+          "; selectable for the build's SASS architectures: positive HC extents within signed byte "
+          "indexing"},
     Entry{kSsmConvName,
           Cap(P(Op::kSsmConv), kSsmConvRules, &AcceptsSsmConv, true, {}, 0, {}, 0, kSsmConvSteps),
           "; one sequence; past 32 tokens of a partial window, its input padded"},

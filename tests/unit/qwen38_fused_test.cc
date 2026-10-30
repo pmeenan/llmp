@@ -15,12 +15,14 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <random>
@@ -352,7 +354,8 @@ class Qwen38FusedTest : public ::testing::Test {
         }
         case kg::LlmpOp::kHcNorm: {
           const std::array src{in(node->src[0]), in(node->src[1])};
-          b.Output(b.Fused(ir::FusedKind::kHcNorm, src, ir::NormParams{.eps = kEps}, out_enc)[0]);
+          b.Output(b.Fused(ir::FusedKind::kHcNorm, src, ir::NormParams{.eps = kg::LlmpOpEps(node)},
+                           out_enc)[0]);
           break;
         }
         case kg::LlmpOp::kHcMix: {
@@ -360,7 +363,7 @@ class Qwen38FusedTest : public ::testing::Test {
           b.Output(
               b.Fused(ir::FusedKind::kHcFold, src,
                       ir::HcFoldParams{.streams = static_cast<std::uint32_t>(node->src[0]->ne[1]),
-                                       .eps = kEps},
+                                       .eps = kg::LlmpOpEps(node)},
                       out_enc)[0]);
           break;
         }
@@ -541,48 +544,64 @@ TEST_F(Qwen38FusedTest, CombineIsTheUnfusedNodes) {
 
 // FP64 rms_norm of each stream times the weight: [width · hc, t].
 std::vector<double> NormReference(const std::vector<float>& x, const std::vector<float>& w,
-                                  std::int64_t t) {
+                                  std::int64_t t, std::int64_t width = kWidth,
+                                  std::int64_t hc = kHc, float eps = kEps) {
   std::vector<double> out(x.size());
-  for (std::int64_t row = 0; row < t * kHc; ++row) {
+  for (std::int64_t row = 0; row < t * hc; ++row) {
     double sum = 0.0;
-    for (std::int64_t i = 0; i < kWidth; ++i) {
-      const double v = x[static_cast<std::size_t>((row * kWidth) + i)];
+    for (std::int64_t i = 0; i < width; ++i) {
+      const double v = x[static_cast<std::size_t>((row * width) + i)];
       sum += v * v;
     }
-    const double scale = 1.0 / std::sqrt((sum / kWidth) + kEps);
-    for (std::int64_t i = 0; i < kWidth; ++i) {
-      const auto at = static_cast<std::size_t>((row * kWidth) + i);
-      out[at] = x[at] * scale * w[static_cast<std::size_t>(((row % kHc) * kWidth) + i)];
+    const double scale = 1.0 / std::sqrt((sum / static_cast<double>(width)) + eps);
+    for (std::int64_t i = 0; i < width; ++i) {
+      const auto at = static_cast<std::size_t>((row * width) + i);
+      out[at] = x[at] * scale * w[static_cast<std::size_t>(((row % hc) * width) + i)];
     }
   }
   return out;
 }
 
 // Streams whose scales differ, as the residual's do.
-std::vector<float> Streams(std::uint64_t seed, std::int64_t t) {
-  std::vector<float> x = Normal(seed, static_cast<std::size_t>(kWidth * kHc * t));
+std::vector<float> Streams(std::uint64_t seed, std::int64_t t, std::int64_t width = kWidth,
+                           std::int64_t hc = kHc) {
+  std::vector<float> x = Normal(seed, static_cast<std::size_t>(width * hc * t));
   for (std::size_t i = 0; i < x.size(); ++i) {
-    x[i] *= static_cast<float>(1 + ((i / kWidth) % 7));
+    x[i] *= static_cast<float>(1 + ((i / static_cast<std::size_t>(width)) % 7));
   }
   return x;
 }
 
+struct HcNormCase {
+  std::int64_t width, streams, rows;
+  float eps;
+};
+constexpr std::array kHcNormCases{
+    HcNormCase{kWidth, kHc, 1, kEps},  HcNormCase{kWidth, kHc, 7, kEps},
+    HcNormCase{kWidth, kHc, 33, kEps}, HcNormCase{1, 2, 3, 0.0F},
+    HcNormCase{33, 1, 2, -0.0F},       HcNormCase{31, 3, 2, 0.03F},
+    HcNormCase{255, 8, 1, 1e-12F},     HcNormCase{256, 9, 3, 0.0F},
+    HcNormCase{257, 17, 2, 0.1F},      HcNormCase{1023, 9, 3, 0.2F},
+    HcNormCase{1024, 17, 1, 1e-3F},    HcNormCase{1025, 8, 2, kEps},
+    HcNormCase{4097, 9, 1, 0.0F}};
+
 TEST_F(Qwen38FusedTest, NormIsTheUnfusedNodesInF32AndRoundedInBf16) {
-  for (const std::int64_t t : {1, 7, 33}) {
-    const auto x_h = Streams(4, t);
-    const auto w_h = Normal(5, static_cast<std::size_t>(kWidth * kHc), 0.3f, 1.0f);
-    ggml_tensor* x = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, kHc, t), x_h);
-    ggml_tensor* w = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kWidth * kHc), w_h);
+  for (const auto [width, hc, t, eps] : kHcNormCases) {
+    SCOPED_TRACE(std::to_string(width) + "/" + std::to_string(hc) + "/" + std::to_string(t));
+    const auto x_h = Streams(4, t, width, hc);
+    const auto w_h = Normal(5, static_cast<std::size_t>(width * hc), 0.3f, 1.0f);
+    ggml_tensor* x = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, width, hc, t), x_h);
+    ggml_tensor* w = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, width * hc), w_h);
     ggml_tensor* unfused =
-        ggml_mul(c(), ggml_reshape_2d(c(), ggml_rms_norm(c(), x, kEps), kWidth * kHc, t), w);
-    ggml_tensor* f32 = kg::HcNorm(c(), x, w, kEps, GGML_TYPE_F32);
-    ggml_tensor* bf16 = kg::HcNorm(c(), x, w, kEps, GGML_TYPE_BF16);
+        ggml_mul(c(), ggml_reshape_2d(c(), ggml_rms_norm(c(), x, eps), width * hc, t), w);
+    ggml_tensor* f32 = kg::HcNorm(c(), x, w, eps, GGML_TYPE_F32);
+    ggml_tensor* bf16 = kg::HcNorm(c(), x, w, eps, GGML_TYPE_BF16);
     Run({unfused, f32, bf16});
     EXPECT_EQ(PlannedFor(f32), kg::kHcNormName);
     const auto want = Download(unfused);
     const auto got = Download(f32);
     ExpectSame(got, want, "norm t " + std::to_string(t));
-    ExpectNear(got, NormReference(x_h, w_h, t), "norm t " + std::to_string(t));
+    ExpectNear(got, NormReference(x_h, w_h, t, width, hc, eps), "norm t " + std::to_string(t));
     const auto rounded = Download<std::uint16_t>(bf16);
     std::size_t differing = 0;
     for (std::size_t i = 0; i < rounded.size(); ++i) {
@@ -593,43 +612,115 @@ TEST_F(Qwen38FusedTest, NormIsTheUnfusedNodesInF32AndRoundedInBf16) {
 }
 
 TEST_F(Qwen38FusedTest, MixIsTheUnfusedNodes) {
-  for (const std::int64_t t : {1, 7, 33}) {
-    const auto x_h = Streams(6, t);
-    const auto w_h = Normal(7, static_cast<std::size_t>(kWidth * kHc), 0.3f, 1.0f);
-    const auto g_h = Normal(8, static_cast<std::size_t>(kWidth * kHc * t), 3.0f);
-    ggml_tensor* x = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, kHc, t), x_h);
-    ggml_tensor* w = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, kWidth * kHc), w_h);
-    ggml_tensor* g = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth * kHc, t), g_h);
+  for (const auto [width, hc, t, eps] : kHcNormCases) {
+    SCOPED_TRACE(std::to_string(width) + "/" + std::to_string(hc) + "/" + std::to_string(t));
+    const auto x_h = Streams(6, t, width, hc);
+    const auto w_h = Normal(7, static_cast<std::size_t>(width * hc), 0.3f, 1.0f);
+    const auto g_h = Normal(8, static_cast<std::size_t>(width * hc * t), 3.0f);
+    ggml_tensor* x = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, width, hc, t), x_h);
+    ggml_tensor* w = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, width * hc), w_h);
+    ggml_tensor* g = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width * hc, t), g_h);
     // build_hc_mix's gate and fold, unfused.
     ggml_tensor* xn =
-        ggml_mul(c(), ggml_reshape_2d(c(), ggml_rms_norm(c(), x, kEps), kWidth * kHc, t), w);
+        ggml_mul(c(), ggml_reshape_2d(c(), ggml_rms_norm(c(), x, eps), width * hc, t), w);
     ggml_tensor* gated =
-        ggml_reshape_3d(c(), ggml_mul(c(), xn, ggml_sigmoid(c(), g)), kWidth, kHc, t);
-    const std::size_t row = ggml_row_size(GGML_TYPE_F32, kWidth);
-    ggml_tensor* unfused = ggml_cont(c(), ggml_view_2d(c(), gated, kWidth, t, row * kHc, 0));
-    for (std::int64_t k = 1; k < kHc; ++k) {
-      unfused = ggml_add(
-          c(), unfused,
-          ggml_view_2d(c(), gated, kWidth, t, row * kHc, row * static_cast<std::size_t>(k)));
+        ggml_reshape_3d(c(), ggml_mul(c(), xn, ggml_sigmoid(c(), g)), width, hc, t);
+    const std::size_t row = ggml_row_size(GGML_TYPE_F32, width);
+    ggml_tensor* unfused =
+        ggml_cont(c(), ggml_view_2d(c(), gated, width, t, row * static_cast<std::size_t>(hc), 0));
+    for (std::int64_t k = 1; k < hc; ++k) {
+      unfused = ggml_add(c(), unfused,
+                         ggml_view_2d(c(), gated, width, t, row * static_cast<std::size_t>(hc),
+                                      row * static_cast<std::size_t>(k)));
     }
-    unfused = ggml_scale(c(), unfused, 1.0f / static_cast<float>(kHc));
-    ggml_tensor* fused = kg::HcMix(c(), x, w, g, kEps);
+    unfused = ggml_scale(c(), unfused, 1.0f / static_cast<float>(hc));
+    ggml_tensor* fused = kg::HcMix(c(), x, w, g, eps);
     Run({unfused, fused});
     EXPECT_EQ(PlannedFor(fused), kg::kHcMixName);
     const auto got = Download(fused);
     ExpectSame(got, Download(unfused), "mix t " + std::to_string(t));
-    const std::vector<double> norm = NormReference(x_h, w_h, t);
+    const std::vector<double> norm = NormReference(x_h, w_h, t, width, hc, eps);
     std::vector<double> want(got.size(), 0.0);
     for (std::int64_t r = 0; r < t; ++r) {
-      for (std::int64_t k = 0; k < kHc; ++k) {
-        for (std::int64_t i = 0; i < kWidth; ++i) {
-          const auto at = static_cast<std::size_t>((((r * kHc) + k) * kWidth) + i);
-          want[static_cast<std::size_t>((r * kWidth) + i)] +=
-              norm[at] * Sigmoid(g_h[at]) / static_cast<double>(kHc);
+      for (std::int64_t k = 0; k < hc; ++k) {
+        for (std::int64_t i = 0; i < width; ++i) {
+          const auto at = static_cast<std::size_t>((((r * hc) + k) * width) + i);
+          want[static_cast<std::size_t>((r * width) + i)] +=
+              norm[at] * Sigmoid(g_h[at]) / static_cast<double>(hc);
         }
       }
     }
     ExpectNear(got, want, "mix t " + std::to_string(t));
+  }
+}
+
+TEST_F(Qwen38FusedTest, HcNormAndFoldCrossThePhysicalGridWithIntactCanaries) {
+  for (const bool many_streams : {false, true}) {
+    const std::int64_t hc = many_streams ? 65536 : 9;
+    const std::int64_t rows = many_streams ? 1 : 65536;
+    auto* x = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 1, hc, rows),
+                   std::vector<float>(static_cast<std::size_t>(hc * rows), 1.0F));
+    auto* w = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, hc),
+                   std::vector<float>(static_cast<std::size_t>(hc), 1.0F));
+    auto* g = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, hc, rows),
+                   std::vector<float>(static_cast<std::size_t>(hc * rows), 0.0F));
+    auto* norm = kg::HcNorm(c(), x, w, 0.0F, GGML_TYPE_F32);
+    auto* mix = many_streams ? nullptr : kg::HcMix(c(), x, w, g, 0.0F);
+    for (auto* node : {norm, mix}) {
+      if (!node) continue;
+      const auto bytes = ggml_nbytes(node);
+      TensorArena::Bind(node, Allocate(bytes + 64));
+      ASSERT_EQ(cudaMemset(node->data, 0x6b, bytes + 64), cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      Run({node});
+      const auto got = Download(node);
+      EXPECT_TRUE(
+          std::ranges::all_of(got, [&](float v) { return v == (node == norm ? 1.0F : 0.5F); }));
+      std::array<unsigned char, 64> canary{};
+      ASSERT_EQ(cudaMemcpy(canary.data(), static_cast<char*>(node->data) + bytes, canary.size(),
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_TRUE(std::ranges::all_of(canary, [](auto v) { return v == 0x6b; }));
+    }
+  }
+}
+
+TEST_F(Qwen38FusedTest, HcNormAndFoldRefuseInvalidStorageAndOperands) {
+  auto* x = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 257, 9, 2), Normal(123, 257 * 9 * 2));
+  auto* w = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, 257 * 9), Normal(124, 257 * 9));
+  auto* g = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, 257 * 9, 2), Normal(125, 257 * 9 * 2));
+  auto* norm = kg::HcNorm(c(), x, w, 0.03F, GGML_TYPE_F32);
+  auto* mix = kg::HcMix(c(), x, w, g, 0.03F);
+  Run({norm, mix});
+  for (auto* node : {norm, mix}) {
+    const auto check = [&](const ggml_tensor* n) {
+      return (node == norm ? kg::CheckHcNorm(n) : kg::CheckHcMix(n)).has_value();
+    };
+    ASSERT_TRUE(check(node));
+    auto bad = *node;
+    bad.data = x->data;
+    EXPECT_FALSE(check(&bad));
+    bad = *node;
+    bad.data = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(node->data) + 1);
+    EXPECT_FALSE(check(&bad));
+    auto input = *x;
+    input.ne[0] = INT64_MAX;
+    bad = *node;
+    bad.src[0] = &input;
+    EXPECT_FALSE(check(&bad));
+    input = *x;
+    input.nb[1] += sizeof(float);
+    EXPECT_FALSE(check(&bad));
+    input = *x;
+    input.data = reinterpret_cast<void*>(UINTPTR_MAX - 3);
+    EXPECT_FALSE(check(&bad));
+    bad = *node;
+    bad.src[node == norm ? 2 : 3] = w;
+    EXPECT_FALSE(check(&bad));
+    input = *x;
+    input.ne[0] = INT64_MAX;
+    EXPECT_EQ(kg::HcNorm(c(), &input, w, 0.0F, GGML_TYPE_F32), nullptr);
+    EXPECT_EQ(kg::HcMix(c(), &input, w, g, 0.0F), nullptr);
   }
 }
 
@@ -1125,8 +1216,9 @@ TEST_F(Qwen38FusedTest, TheChecksRefuseWhatTheKernelsCannotRun) {
     return Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, a, b, d),
                 std::vector<float>(static_cast<std::size_t>(a * b * d), 1.0f));
   };
-  // Streams narrower than rms_norm's 1,024 threads.
-  EXPECT_EQ(code(kg::HcNorm(c(), f32(512, 4, 2), f32(2048, 1), kEps, GGML_TYPE_F32)),
+  // Nonfinite epsilon is rejected even for a supported short row.
+  EXPECT_EQ(code(kg::HcNorm(c(), f32(512, 4, 2), f32(2048, 1),
+                            std::numeric_limits<float>::infinity(), GGML_TYPE_F32)),
             KernelError::kRejected);
   // A weight of the wrong length.
   EXPECT_EQ(code(kg::HcMix(c(), f32(1024, 4, 2), f32(1024, 1), f32(4096, 2), kEps)),
@@ -1225,9 +1317,9 @@ TEST_F(Qwen38FusedTest, PlansPickFusedOpsOnlyWhenEnabledAndSupported) {
   };
   EXPECT_NE(PlannedFor(kg::HcCombine(c(), f32(1026, 4, 2), f32(1026, 2), f32(4, 2))),
             kg::kHcCombineName);
-  EXPECT_NE(PlannedFor(kg::HcNorm(c(), f32(512, 4, 2), f32(2048, 1), kEps, GGML_TYPE_F32)),
+  EXPECT_EQ(PlannedFor(kg::HcNorm(c(), f32(512, 4, 2), f32(2048, 1), kEps, GGML_TYPE_F32)),
             kg::kHcNormName);
-  EXPECT_NE(PlannedFor(kg::HcMix(c(), f32(512, 4, 2), f32(2048, 1), f32(2048, 2), kEps)),
+  EXPECT_EQ(PlannedFor(kg::HcMix(c(), f32(512, 4, 2), f32(2048, 1), f32(2048, 2), kEps)),
             kg::kHcMixName);
   EXPECT_NE(PlannedFor(kg::GdnConv(c(), f32(10240, 3), f32(20480, 1), f32(3, 10240), 4096, 128,
                                    kEps / 128.0f, 1.0f / std::sqrt(128.0f))),

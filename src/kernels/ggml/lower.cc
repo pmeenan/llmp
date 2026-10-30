@@ -4678,6 +4678,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       const auto p = n.Params<ir::HcFoldParams>();
       if (n.nsrc == 3) {
         ggml_tensor* t = HcMix(c_, src(0), src(1), src(2), p.eps);
+        if (!t) return Refused("HC norm fold exceeds native storage bounds");
         Node(t, id);
         set(0, t);
         return {};
@@ -4728,6 +4729,7 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       ggml_tensor* t = HcNorm(
           c_, src(0), src(1), p.eps,
           p_.tensor(n.out[0]).format.encoding == Encoding::kBF16 ? GGML_TYPE_BF16 : GGML_TYPE_F32);
+      if (!t) return Refused("HC norm exceeds native storage bounds");
       Node(t, id);
       set(0, t);
       return {};

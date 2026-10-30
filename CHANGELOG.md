@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- F32 HC normalization and norm/sigmoid folding support more widths and
+  streams within checked physical bounds, with unchanged qualified kernels
+  ([correctness and bounded regression screen](docs/experiments/hc-norm/RESULTS.md)).
+
 - EXL3 3inst 2/3/4-bit weights have native packed products and reconstruction,
   with exact codebook identity and real low-bit GEMM fallback
   ([bounded operator results and source audit](docs/experiments/m35-exl3-3inst/README.md)).

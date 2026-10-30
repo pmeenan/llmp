@@ -579,8 +579,13 @@ D-122).
         measured-rank-first preference by CTA/column class. Non-reference
         shapes and all 13 bounded operator screens pass; no whole-model
         speed qualification follows.
-        Remaining kernels: HC preparation and the F32/Sinkhorn paths' width
-        and stream limits, QSA's head and indexer sizes,
+        The [F32 HC norm/fold spike](experiments/hc-norm/RESULTS.md) removes
+        width and stream limits through checked generic reductions and
+        ordered stream chunks, preserving the qualified kernel bodies and
+        launches. Non-reference correctness and all 15 legacy operator
+        regression triplets pass; no new-shape throughput claim follows.
+        Remaining kernels: HC preparation and Sinkhorn width and stream
+        limits, QSA's head and indexer sizes,
         DeepSeek's Q-head and output-A shapes and encodings (output-A is Q8_0
         only), owner attention's head counts, sizes and softcap; move
         `lower.cc`'s shape-literal sub-selections into capabilities as

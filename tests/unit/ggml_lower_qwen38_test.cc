@@ -1594,6 +1594,109 @@ TEST(GgmlLowerQwen38Test, HcFoldCapabilitiesUseVectorAndStorageBounds) {
   EXPECT_FALSE(fold->accepts(q));
 }
 
+TEST(GgmlLowerQwen38Test, HcF32CapabilitiesUseStorageAndParameterBounds) {
+  const auto* norm = kg::CapabilityOf(kg::kHcNormName);
+  const auto* mix = kg::CapabilityOf(kg::kHcMixName);
+  ASSERT_NE(norm, nullptr);
+  ASSERT_NE(mix, nullptr);
+  constexpr std::array<std::array<std::uint64_t, 3>, 5> shapes{
+      {{1, 1, 1},
+       {257, 17, 3},
+       {4097, 9, 65536},
+       {1, 65536, 1},
+       {std::uint64_t{INT32_MAX} + 1, 9, 1}}};
+  for (const auto [width, streams, rows] : shapes) {
+    std::array inputs{ex::OperandFormat{.operand = 0, .ne = {width, streams, rows, 1}},
+                      ex::OperandFormat{.operand = 1, .ne = {width * streams, 1, 1, 1}},
+                      ex::OperandFormat{.operand = 2, .ne = {width * streams, rows, 1, 1}}};
+    ir::NormParams np{.eps = 0.03F};
+    ex::CapabilityQuery q{.operands = std::span(inputs).first(2),
+                          .arch = 121,
+                          .params = std::as_bytes(std::span(&np, 1))};
+    EXPECT_TRUE(norm->accepts(q));
+    for (float eps :
+         {-1.0F, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+      np.eps = eps;
+      EXPECT_FALSE(norm->accepts(q));
+    }
+    ir::HcFoldParams mp{.streams = static_cast<std::uint32_t>(streams), .eps = 0.03F};
+    q.operands = inputs;
+    q.params = std::as_bytes(std::span(&mp, 1));
+    EXPECT_TRUE(mix->accepts(q));
+    mp.eps = -1;
+    EXPECT_FALSE(mix->accepts(q));
+    mp.eps = 0;
+    mp.prepared = true;
+    EXPECT_FALSE(mix->accepts(q));
+    mp.prepared = false;
+    inputs[2].ne[0] -= 1;
+    EXPECT_FALSE(mix->accepts(q));
+  }
+  EXPECT_FALSE(kg::HcNormExtents(0, 2, 1));
+  EXPECT_FALSE(kg::HcNormExtents(1, 0, 1));
+  EXPECT_FALSE(kg::HcNormExtents(1, 1, 0));
+  EXPECT_FALSE(kg::HcNormExtents(UINT64_MAX, 2, 1));
+  EXPECT_FALSE(kg::HcNormExtents(INT64_MAX / 4, 2, 1));
+  EXPECT_TRUE(kg::HcNormExtents(INT64_MAX / 4, 1, 1));
+  EXPECT_FALSE(kg::HcNormExtents(INT64_MAX / 4, 1, 2));
+}
+
+TEST(GgmlLowerQwen38Test, HcF32CapabilitiesMatchKnownPhysicalStorage) {
+  for (const int kind : {0, 1, 2}) {
+    SCOPED_TRACE(kind);
+    const bool fold = kind == 2;
+    const auto* capability = kg::CapabilityOf(fold ? kg::kHcMixName : kg::kHcNormName);
+    ASSERT_NE(capability, nullptr);
+    std::vector inputs{ex::OperandFormat{.operand = 0, .ne = {257, 9, 3, 1}},
+                       ex::OperandFormat{.operand = 1, .ne = {257 * 9, 1, 1, 1}}};
+    if (fold) inputs.push_back({.operand = 2, .ne = {257 * 9, 3, 1, 1}});
+    inputs.push_back(
+        {.operand = ex::kOutputOperand,
+         .encoding = kind == 1 ? llmp::format::Encoding::kBF16 : llmp::format::Encoding::kF32,
+         .ne = {fold ? 257U : 257U * 9, 3, 1, 1}});
+    const ir::NormParams np{.eps = 0.03F};
+    const ir::HcFoldParams fp{.streams = 9, .eps = 0.03F};
+    const ex::CapabilityQuery q{
+        .operands = inputs,
+        .arch = 121,
+        .params = fold ? std::as_bytes(std::span(&fp, 1)) : std::as_bytes(std::span(&np, 1))};
+    EXPECT_TRUE(capability->accepts(q));  // Unknown descriptors remain hypothetical.
+    for (auto& input : inputs) {
+      const std::uint64_t bytes = input.encoding == llmp::format::Encoding::kBF16 ? 2 : 4;
+      input.memory = ex::OperandMemory{.root_alignment = 256};
+      std::uint64_t stride = bytes;
+      for (std::size_t axis = 0; axis < 4; ++axis) {
+        input.memory->nb[axis] = stride;
+        stride *= input.ne[axis];
+      }
+    }
+    EXPECT_TRUE(capability->accepts(q));
+    for (auto& input : inputs) {
+      SCOPED_TRACE(input.operand);
+      const auto saved = input;
+      // A padded live axis and a noncanonical singleton/dead axis.
+      for (const std::size_t axis : {std::size_t{1}, std::size_t{3}}) {
+        input.memory->nb[axis] += 4;
+        EXPECT_FALSE(capability->accepts(q));
+        input = saved;
+      }
+      input.memory->view_offset = 1;
+      EXPECT_FALSE(capability->accepts(q));
+      input = saved;
+      input.memory->root_alignment = 1;
+      EXPECT_FALSE(capability->accepts(q));
+      input = saved;
+      input.layout = llmp::format::Layout::kGgmlBlocks;
+      EXPECT_FALSE(capability->accepts(q));
+      input = saved;
+      input.memory->is_view = true;
+      input.memory->view_offset = input.encoding == llmp::format::Encoding::kBF16 ? 2 : 4;
+      EXPECT_TRUE(capability->accepts(q));  // Packed aligned subviews need no copy.
+      input = saved;
+    }
+  }
+}
+
 TEST(GgmlLowerQwen38Test, FastCapabilitiesPreserveTheOperationsParameters) {
   const ex::Capability* lo = kg::CapabilityOf(kg::kHcLoName);
   ASSERT_NE(lo, nullptr);

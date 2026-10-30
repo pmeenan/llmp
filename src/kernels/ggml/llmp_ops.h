@@ -305,7 +305,8 @@ ggml_tensor* Argmax(ggml_context* context, ggml_tensor* x, bool probability = fa
 ggml_tensor* HcCombine(ggml_context* context, ggml_tensor* res, ggml_tensor* out,
                        ggml_tensor* inject);
 // `x` F32 [width, hc, t], `weight` F32 [width · hc]: [width · hc, t] of
-// `type` (F32 or BF16).
+// `type` (F32 or BF16). Positive extents must fit signed byte indexing.
+bool HcNormExtents(std::uint64_t width, std::uint64_t streams, std::uint64_t rows);
 ggml_tensor* HcNorm(ggml_context* context, ggml_tensor* x, ggml_tensor* weight, float eps,
                     ggml_type type);
 // `x` and `weight` as HcNorm's, `gate` F32 [width · hc, t] (before its
@@ -398,8 +399,8 @@ std::expected<void, KernelFailure> CheckArgmax(const ggml_tensor* node);
 // aligned where a kernel loads four floats, within 32-bit grids, and the
 // output disjoint from every operand. The expert ids are not read here: the
 // kernels write NaN for an id outside the scales rather than read out of
-// bounds. The norms take streams of at least 1,024 elements (GGML's
-// rms_norm reduces those over 1,024 threads, which the kernels repeat).
+// bounds. HC norms repeat GGML's 256/1024-thread RMS reduction according to
+// row width; positive dimensions must fit complete signed byte indexing.
 std::expected<void, KernelFailure> CheckHcCombine(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckHcNorm(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckHcMix(const ggml_tensor* node);

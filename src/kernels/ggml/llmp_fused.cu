@@ -48,7 +48,7 @@ std::unexpected<KernelFailure> Refused(std::string detail) {
 constexpr int kThreads = 256;
 constexpr int kGdnColumns = 4;      // value columns a warp of the recurrence keeps
 constexpr int kNormThreads = 1024;  // rms_norm_f32's block for rows of 1,024 or more
-constexpr int kMaxStreams = 8;      // the checks' bound on hc
+constexpr int kMaxStreams = 8;      // scales resident per block in the small-stream schedule
 
 // GGML's op_sigmoid and ggml_cuda_op_silu_single.
 __device__ __forceinline__ float Sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -168,6 +168,84 @@ __global__ void __launch_bounds__(kNormThreads)
     }
     dst[(t * width) + c] = Scale(acc, inv_hc, bias);
   }
+}
+
+// The generic schedules use the same reduction as GGML: 256 threads below
+// 1024 columns, 1024 otherwise. Wide indices and bounded grids cover complete
+// tensors; no array or launch dimension is sized by the logical stream count.
+template <int Threads>
+__device__ float HcRowScaleWide(const float* x, std::int64_t width, float eps, float* shared) {
+  const int tid = static_cast<int>(threadIdx.x);
+  float sum = 0.0f;
+  for (std::int64_t c = tid; c < width; c += Threads) {
+    const float v = x[c];
+    sum += v * v;
+  }
+  sum = WarpSum(sum);
+  if (tid % 32 == 0) shared[tid / 32] = sum;
+  __syncthreads();
+  sum = WarpSum(tid % 32 < Threads / 32 ? shared[tid % 32] : 0.0f);
+  __syncthreads();
+  return rsqrtf(fmaf(sum, 1.0f / static_cast<float>(width), eps));
+}
+
+template <typename T, int Threads>
+__global__ void __launch_bounds__(Threads)
+    HcNormWideKernel(const float* __restrict__ x, const float* __restrict__ weight,
+                     T* __restrict__ dst, std::int64_t width, std::int64_t hc,
+                     std::int64_t stream_rows, float eps) {
+  __shared__ float shared[32];
+  for (std::int64_t row = blockIdx.x; row < stream_rows; row += gridDim.x) {
+    const float* xr = x + row * width;
+    const float* wk = weight + (row % hc) * width;
+    const float scale = HcRowScaleWide<Threads>(xr, width, eps, shared);
+    for (std::int64_t c = threadIdx.x; c < width; c += Threads)
+      dst[row * width + c] = Store<T>(scale * xr[c] * wk[c]);
+    __syncthreads();
+  }
+}
+
+template <int Threads>
+__global__ void __launch_bounds__(Threads)
+    HcMixWideKernel(const float* __restrict__ x, const float* __restrict__ weight,
+                    const float* __restrict__ gate, float* __restrict__ dst, std::int64_t width,
+                    std::int64_t hc, std::int64_t rows, float eps, float inv_hc, float bias) {
+  __shared__ float shared[32];
+  __shared__ float scales[kMaxStreams];
+  const std::int64_t stride = width * hc;
+  for (std::int64_t t = blockIdx.x; t < rows; t += gridDim.x) {
+    const float* xt = x + t * stride;
+    const float* gt = gate + t * stride;
+    float* out = dst + t * width;
+    // Partial sums are stored in the output in F32, as each ordinary ADD
+    // materializes them. Only the final chunk applies the stream reciprocal.
+    for (std::int64_t first = 0; first < hc; first += kMaxStreams) {
+      const int count = static_cast<int>(hc - first < kMaxStreams ? hc - first : kMaxStreams);
+      for (int k = 0; k < count; ++k) {
+        const float scale = HcRowScaleWide<Threads>(xt + (first + k) * width, width, eps, shared);
+        if (threadIdx.x == 0) scales[k] = scale;
+      }
+      __syncthreads();
+      for (std::int64_t c = threadIdx.x; c < width; c += Threads) {
+        float acc = first == 0 ? 0.0f : out[c];
+        for (int k = 0; k < count; ++k) {
+          const std::int64_t at = (first + k) * width + c;
+          const float xn = scales[k] * xt[at] * weight[at];
+          const float gated = __fmul_rn(xn, Sigmoid(gt[at]));
+          acc = first == 0 && k == 0 ? gated : acc + gated;
+        }
+        out[c] = first + count == hc ? Scale(acc, inv_hc, bias) : acc;
+      }
+      __syncthreads();
+    }
+  }
+}
+
+// The original schedule's signed column increments and physical grid bounds.
+// This is an implementation choice, never an admission limit.
+bool HcSmallSchedule(const ggml_tensor* x) {
+  return x->ne[0] >= kNormThreads && x->ne[0] <= INT32_MAX - kNormThreads &&
+         x->ne[1] <= kMaxStreams && x->ne[2] <= INT32_MAX;
 }
 
 __device__ __forceinline__ float ExpertScale(const float* __restrict__ scales, std::int32_t id,
@@ -1459,6 +1537,28 @@ std::expected<void, KernelFailure> RunHcNorm(LaunchContext& launch, ggml_tensor*
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* x = node->src[0];
+    if (!HcSmallSchedule(x)) {
+      const auto go = [&]<typename T, int Threads>() {
+        const auto stream_rows = x->ne[1] * x->ne[2];
+        HcNormWideKernel<T, Threads>
+            <<<static_cast<unsigned>(std::min<std::int64_t>(stream_rows, 65535)), Threads, 0,
+               context.stream()>>>(
+                static_cast<const float*>(x->data), static_cast<const float*>(node->src[1]->data),
+                static_cast<T*>(node->data), x->ne[0], x->ne[1], stream_rows, LlmpOpEps(node));
+      };
+      if (node->type == GGML_TYPE_BF16) {
+        if (x->ne[0] < kNormThreads)
+          go.template operator()<nv_bfloat16, 256>();
+        else
+          go.template operator()<nv_bfloat16, kNormThreads>();
+      } else {
+        if (x->ne[0] < kNormThreads)
+          go.template operator()<float, 256>();
+        else
+          go.template operator()<float, kNormThreads>();
+      }
+      return;
+    }
     const int width = static_cast<int>(x->ne[0]);
     const int hc = static_cast<int>(x->ne[1]);
     const dim3 grid(static_cast<unsigned>(x->ne[2]), static_cast<unsigned>(hc));
@@ -1481,6 +1581,21 @@ std::expected<void, KernelFailure> RunHcMix(LaunchContext& launch, ggml_tensor* 
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* x = node->src[0];
+    if (!HcSmallSchedule(x)) {
+      const auto go = [&]<int Threads>() {
+        HcMixWideKernel<Threads><<<static_cast<unsigned>(std::min<std::int64_t>(x->ne[2], 65535)),
+                                   Threads, 0, context.stream()>>>(
+            static_cast<const float*>(x->data), static_cast<const float*>(node->src[1]->data),
+            static_cast<const float*>(node->src[2]->data), static_cast<float*>(node->data),
+            x->ne[0], x->ne[1], x->ne[2], LlmpOpEps(node), 1.0f / static_cast<float>(x->ne[1]),
+            0.0f);
+      };
+      if (x->ne[0] < kNormThreads)
+        go.template operator()<256>();
+      else
+        go.template operator()<kNormThreads>();
+      return;
+    }
     const int hc = static_cast<int>(x->ne[1]);
     HcMixKernel<<<static_cast<unsigned>(x->ne[2]), kNormThreads, 0, context.stream()>>>(
         static_cast<const float*>(x->data), static_cast<const float*>(node->src[1]->data),

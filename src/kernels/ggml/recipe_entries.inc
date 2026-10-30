@@ -640,14 +640,14 @@ LLMP_GGML_RECIPE("llmp.hc.combine", llmp::ir::Fused(llmp::ir::FusedKind::kHcComb
                  ([](LaunchContext& launch, Nodes n) { return RunHcCombine(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.hc.norm", llmp::ir::Fused(llmp::ir::FusedKind::kHcNorm),
-                 "HcNormKernel<F32 or BF16>: a stream of a token a 1,024-thread block, "
-                 "rms_norm_f32<1024>'s reduction",
+                 "HcNormKernel or HcNormWideKernel<F32 or BF16>: GGML 256/1024-thread RMS "
+                 "reduction; bounded grids and signed-wide indices for general extents",
                  1, ([](ConstNodes n) { return CheckHcNorm(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunHcNorm(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.hc.mix", llmp::ir::Primitive(llmp::ir::Op::kHcPre),
-                 "HcMixKernel: a token a 1,024-thread block, rms_norm_f32<1024>'s reduction per "
-                 "stream",
+                 "HcMixKernel or HcMixWideKernel: GGML 256/1024-thread RMS per stream, ordered "
+                 "F32 folding, eight resident scales per chunk for general stream counts",
                  1, ([](ConstNodes n) { return CheckHcMix(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunHcMix(launch, n[0]); }))
 

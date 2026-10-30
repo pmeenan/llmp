@@ -432,8 +432,18 @@ ggml_tensor* WithInts(ggml_tensor* node, std::initializer_list<std::int64_t> val
 
 }  // namespace
 
+bool HcNormExtents(std::uint64_t width, std::uint64_t streams, std::uint64_t rows) {
+  constexpr auto limit = static_cast<std::uint64_t>(INT64_MAX) / sizeof(float);
+  return width > 0 && streams > 0 && rows > 0 && width <= limit / streams &&
+         width * streams <= limit / rows;
+}
+
 ggml_tensor* HcNorm(ggml_context* context, ggml_tensor* x, ggml_tensor* weight, float eps,
                     ggml_type type) {
+  if (!x || !weight ||
+      !HcNormExtents(static_cast<std::uint64_t>(x->ne[0]), static_cast<std::uint64_t>(x->ne[1]),
+                     static_cast<std::uint64_t>(x->ne[2])))
+    return nullptr;
   return WithEps(
       Custom(context, type, {x->ne[0] * x->ne[1], x->ne[2], 1, 1}, {x, weight}, kTagHcNorm.data()),
       eps);
@@ -441,6 +451,10 @@ ggml_tensor* HcNorm(ggml_context* context, ggml_tensor* x, ggml_tensor* weight, 
 
 ggml_tensor* HcMix(ggml_context* context, ggml_tensor* x, ggml_tensor* weight, ggml_tensor* gate,
                    float eps) {
+  if (!x || !weight || !gate ||
+      !HcNormExtents(static_cast<std::uint64_t>(x->ne[0]), static_cast<std::uint64_t>(x->ne[1]),
+                     static_cast<std::uint64_t>(x->ne[2])))
+    return nullptr;
   return WithEps(Custom(context, GGML_TYPE_F32, {x->ne[0], x->ne[2], 1, 1}, {x, weight, gate},
                         kTagHcMix.data()),
                  eps);
@@ -848,18 +862,21 @@ std::expected<void, KernelFailure> CheckHcCombine(const ggml_tensor* node) {
 namespace {
 
 // The norms' streams: x F32 [width, hc, t] and its weight F32 [width · hc],
-// width at least GGML's 1,024-thread rms_norm's.
+// with positive extents and complete signed byte indexing.
 std::expected<void, KernelFailure> CheckNormOperands(const ggml_tensor* node, const ggml_tensor* x,
                                                      const ggml_tensor* weight) {
   const std::int64_t width = x->ne[0];
   const std::int64_t hc = x->ne[1];
   const float eps = LlmpOpEps(node);
+  if (!HcNormExtents(static_cast<std::uint64_t>(width), static_cast<std::uint64_t>(hc),
+                     static_cast<std::uint64_t>(x->ne[2]))) {
+    return Rejected("positive HC extents within signed byte indexing");
+  }
   if (!IsF32(x) || x->ne[3] != 1 || !Vector(weight, width * hc)) {
     return Rejected("F32 streams [width, hc, t] and an F32 weight [width · hc]");
   }
-  if (width < 1024 || std::cmp_greater(width, kInt32Max) || hc > 8 ||
-      std::cmp_greater(x->ne[2], kInt32Max) || !std::isfinite(eps) || eps < 0.0f) {
-    return Rejected("streams of 1,024 to 2^31 elements, at most 8 of them, a finite epsilon");
+  if (!std::isfinite(eps) || eps < 0.0f) {
+    return Rejected("a finite nonnegative epsilon");
   }
   if (!Aligned(x, sizeof(float)) || !Aligned(weight, sizeof(float))) {
     return Rejected("aligned F32 operands");
