@@ -28,9 +28,9 @@
 #include "kernels/decode/products.h"
 
 // The build's part of each identity, from CMakeLists.txt.
-#if !defined(LLMP_DECODE_SDK) || !defined(LLMP_DECODE_TARGET) ||                    \
-    !defined(LLMP_DECODE_CUDA_ARCHITECTURES) || !defined(LLMP_DECODE_BUILD_TYPE) || \
-    !defined(LLMP_DECODE_SANITIZE)
+#if !defined(LLMP_DECODE_GGML_TREE) || !defined(LLMP_DECODE_SDK) ||             \
+    !defined(LLMP_DECODE_TARGET) || !defined(LLMP_DECODE_CUDA_ARCHITECTURES) || \
+    !defined(LLMP_DECODE_BUILD_TYPE) || !defined(LLMP_DECODE_SANITIZE)
 #error "implementations.cc needs the SDK, target, architectures and build type"
 #endif
 
@@ -59,13 +59,14 @@ constexpr std::size_t kDecoderCount = static_cast<std::size_t>(DecoderId::kCount
 
 // Each decoder's encoding and layout, for the operand rules' spans.
 constexpr std::array<Encoding, kDecoderCount> kEncodings = {
-    Encoding::kBF16,  Encoding::kF16,   Encoding::kQ8_0,  Encoding::kNvfp4,
-    Encoding::kNvfp4, Encoding::kNvfp4, Encoding::kNvfp4, Encoding::kMxfp8,
-    Encoding::kMxfp8, Encoding::kMxfp4, Encoding::kMxfp4, Encoding::kAffine};
+    Encoding::kBF16,  Encoding::kF16,    Encoding::kQ8_0,  Encoding::kNvfp4, Encoding::kNvfp4,
+    Encoding::kNvfp4, Encoding::kNvfp4,  Encoding::kMxfp8, Encoding::kMxfp8, Encoding::kMxfp4,
+    Encoding::kMxfp4, Encoding::kAffine, Encoding::kQ1_0,  Encoding::kIQ1_M};
 constexpr std::array<Layout, kDecoderCount> kLayouts = {
     Layout::kDense,      Layout::kDense,          Layout::kGgmlBlocks,      Layout::kSplit,
     Layout::kScaleAtoms, Layout::kRowInterleaved, Layout::kGgmlNvfp4Blocks, Layout::kSplit,
-    Layout::kScaleAtoms, Layout::kSplit,          Layout::kScaleAtoms,      Layout::kSplit};
+    Layout::kScaleAtoms, Layout::kSplit,          Layout::kScaleAtoms,      Layout::kSplit,
+    Layout::kGgmlBlocks, Layout::kGgmlBlocks};
 constexpr std::array<Encoding, 1> kF32 = {Encoding::kF32};
 constexpr std::array<Encoding, 1> kI32 = {Encoding::kI32};
 constexpr std::array<Layout, 1> kDense = {Layout::kDense};
@@ -238,11 +239,11 @@ std::string TemplateText(Template t, std::string_view mma) {
              "by 1), fmaf in k order, times the tensor scale";
     case Template::kGrouped:
       return std::format(
-          "TileKernel<D, 16|64 rows, mma, grouped>: the matrix tiles ({} mma.sync) over each "
+          "TileKernel<D, 16|64 rows, grouped>: the matrix tiles ({}) over each "
           "expert's pairs of a worklist sorted by expert, a block per 64 outputs and expert, rows "
           "gathered from the input and scattered to the output, each expert's operand from a "
           "device array",
-          mma);
+          mma == "f32" ? "F32 fmaf in k order" : std::format("{} mma.sync", mma));
     case Template::kRows:
       return "RowsKernel<D>: a block of 128 threads per id, segments decoded to F32 times the "
              "tensor scale; an id outside the matrix writes zeros and sets the flag";
@@ -311,6 +312,7 @@ const std::vector<Declared>& Table() {
     for (std::size_t i = 0; i < kDecoderCount; ++i) {
       const auto id = static_cast<DecoderId>(i);
       for (std::size_t j = 0; j < static_cast<std::size_t>(Template::kCount); ++j) {
+        if (static_cast<Template>(j) == Template::kMatrix && !DecoderHasMma(id)) continue;
         t.push_back(Declare({.tmpl = static_cast<Template>(j), .gate = id, .up = id}));
       }
     }
@@ -362,8 +364,10 @@ Implementation Declaration(const Declared& d) {
     case Template::kGrouped:
       c.op = ir::Primitive(ir::Op::kMatMulId);
       c.accepts = &AcceptsGrouped;
-      c.device.min_arch = 80;
-      c.device.needs = execution::kBf16Mma;
+      if (DecoderHasMma(d.bound.gate)) {
+        c.device.min_arch = 80;
+        c.device.needs = execution::kBf16Mma;
+      }
       operation = llmp::ir::Primitive(llmp::ir::Op::kMatMulId);
       break;
     case Template::kRows:
@@ -391,9 +395,10 @@ Implementation Declaration(const Declared& d) {
   }
   const std::string build = std::format(
       "sdk {}; target {}; cuda architectures {}; build type {} ({}, {}); sanitize {}; module "
-      "sources {}",
+      "sources {}; GGML table source tree {}",
       LLMP_DECODE_SDK, LLMP_DECODE_TARGET, LLMP_DECODE_CUDA_ARCHITECTURES, LLMP_DECODE_BUILD_TYPE,
-      kAsserts, kLibraryAsserts, LLMP_DECODE_SANITIZE, ModuleSourcesDigest());
+      kAsserts, kLibraryAsserts, LLMP_DECODE_SANITIZE, ModuleSourcesDigest(),
+      LLMP_DECODE_GGML_TREE);
   return Implementation{.name = d.name,
                         .operation = operation,
                         .source = "llmp",

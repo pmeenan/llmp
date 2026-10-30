@@ -188,6 +188,10 @@ StorageType StorageOf(ggml_type type) {
       return StorageType::kQ8_0;
     case GGML_TYPE_NVFP4:
       return StorageType::kNvfp4;
+    case GGML_TYPE_Q1_0:
+      return StorageType::kQ1_0;
+    case GGML_TYPE_IQ1_M:
+      return StorageType::kIq1M;
     default:
       return StorageType::kOther;
   }

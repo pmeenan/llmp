@@ -277,7 +277,7 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   auto source = de::ProductsSelectedSource();
   ASSERT_TRUE(source);
   const auto implementations = (*source)->Implementations();
-  ASSERT_EQ(implementations.size(), static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 6);
+  ASSERT_EQ(implementations.size(), static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 6 - 1);
 
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.affine.split"));
@@ -437,12 +437,14 @@ TEST(DecodeSelectedProducts, EveryDecoderLowersAllProductTemplatesWithBatchedBro
     node.nout = 1;
     for (const auto tmpl :
          {de::Template::kVector, de::Template::kMatrix, de::Template::kMatrixFma}) {
+      if (tmpl == de::Template::kMatrix && !de::DecoderHasMma(decoder)) continue;
       const auto name = de::ImplementationName({.tmpl = tmpl, .gate = decoder, .up = decoder});
       const auto at = std::ranges::find(implementations, name, &ex::Implementation::name);
       ASSERT_NE(at, implementations.end());
       auto call = (*source)->Lower(*at, node, inputs, outputs);
       ASSERT_TRUE(call) << call.error().detail;
       EXPECT_EQ((*call)->launches(), 8U);
+      EXPECT_EQ((*call)->scratch_bytes(), 0U);
       // A different matrix count cannot be hidden by equal total elements.
       auto wrong = outputs;
       wrong[0].desc.format.shape = ir::ShapeOf({130, 6, 2, 2});
@@ -495,17 +497,33 @@ TEST(DecodeSelectedProducts, CanonicalSingletonRowsAndExpertsUseLogicalExtents) 
   auto resident = de::DecodeResidentSelectedSource();
   ASSERT_TRUE(resident);
   const auto implementations = (*source)->Implementations();
-  for (std::size_t index = 0; index < static_cast<std::size_t>(de::DecoderId::kCount); ++index) {
-    const auto decoder = static_cast<de::DecoderId>(index);
+  constexpr auto count = static_cast<std::size_t>(de::DecoderId::kCount);
+  for (std::size_t index = 0; index < 2 * count; ++index) {
+    const auto decoder = static_cast<de::DecoderId>(index % count);
+    const bool native = index >= count;
     SCOPED_TRACE(de::DecoderName(decoder));
+    SCOPED_TRACE(native ? "native descriptor" : "raw parts");
     auto arena = kg::TensorArena::Create(24).value();
     auto* c = arena.context();
     auto format = DecoderFormat(decoder);
     format.shape = ir::ShapeOf({256});
     format.stacked = 1;
-    std::array inputs{
-        RawWeight(c, format, 0x100000),
-        Activation(c, ir::ShapeOf({256, 2}), fmt::Encoding::kF32, GGML_TYPE_F32, 0x1000000)};
+    const auto extents = fmt::PartsOf(format).value();
+    if (native && (extents.size() != 1 || extents[0].role != Role::kData)) continue;
+    // Actual native GGML descriptors must cross the same shared boundary as
+    // raw parts. This catches missing storage identities before GPU execution.
+    const auto weight = [&](std::uint64_t base) {
+      if (!native) return RawWeight(c, format, base);
+      kg::SelectedOperand w;
+      w.desc.format = format;
+      w.desc.nb = ir::NaturalStrides(format);
+      const auto type = kg::GgmlTypeOf(fmt::Info(format.encoding).name).value();
+      w.tensor = kg::Ref(ggml_new_tensor_1d(c, type, 256));
+      kg::TensorArena::Bind(kg::TensorOf(w.tensor), base);
+      return w;
+    };
+    std::array inputs{weight(0x100000), Activation(c, ir::ShapeOf({256, 2}), fmt::Encoding::kF32,
+                                                   GGML_TYPE_F32, 0x1000000)};
     std::array outputs{
         Activation(c, ir::ShapeOf({1, 2}), fmt::Encoding::kF32, GGML_TYPE_F32, 0x2000000)};
     const auto implementation = [&](de::Template tmpl) -> const ex::Implementation& {
@@ -520,10 +538,22 @@ TEST(DecodeSelectedProducts, CanonicalSingletonRowsAndExpertsUseLogicalExtents) 
     node.SetParams(ir::ProductParams{});
     for (const auto tmpl :
          {de::Template::kVector, de::Template::kMatrix, de::Template::kMatrixFma}) {
+      if (tmpl == de::Template::kMatrix && !de::DecoderHasMma(decoder)) continue;
       auto call = (*source)->Lower(implementation(tmpl), node, inputs, outputs);
       ASSERT_TRUE(call) << call.error().detail;
+      if (native) {
+        auto wrong = inputs;
+        // Keep the exact dimensions, byte extent and strides; change only
+        // the backend's claimed storage identity, which must be refused.
+        auto facts = inputs[0].tensor.facts();
+        facts.type = llmp::kernels::StorageType::kOther;
+        wrong[0].tensor = llmp::kernels::TensorRef{
+            &facts,
+            [](const void* p) { return *static_cast<const llmp::kernels::TensorFacts*>(p); }};
+        EXPECT_FALSE((*source)->Lower(implementation(tmpl), node, wrong, outputs));
+      }
     }
-    std::array glu{inputs[0], RawWeight(c, format, 0x500000), inputs[1]};
+    std::array glu{inputs[0], weight(0x500000), inputs[1]};
     node.key = ir::Fused(ir::FusedKind::kMatMulGlu);
     node.nsrc = 3;
     node.SetParams(ir::GluParams{.kind = ir::GluKind::kSwiGlu});
@@ -548,11 +578,22 @@ TEST(DecodeSelectedProducts, CanonicalSingletonRowsAndExpertsUseLogicalExtents) 
     auto call = (*source)->Lower(implementation(de::Template::kGrouped), node, grouped, products);
     ASSERT_TRUE(call) << call.error().detail;
     alignas(256) std::array<de::Operand, 1> descriptor{};
-    ASSERT_TRUE((*call)->StageDescriptors(std::as_writable_bytes(std::span(descriptor))));
+    auto staged = (*call)->StageDescriptors(std::as_writable_bytes(std::span(descriptor)));
+    ASSERT_TRUE(staged) << staged.error().detail;
     EXPECT_EQ(descriptor[0].k, 256U);
     EXPECT_EQ(descriptor[0].rows, 1U);
     ASSERT_TRUE(
         (*resident)->Lower(implementation(de::Template::kGrouped), node, grouped, products));
+    if (native) {
+      auto facts = grouped[0].tensor.facts();
+      facts.type = llmp::kernels::StorageType::kOther;
+      grouped[0].tensor = llmp::kernels::TensorRef{
+          &facts, [](const void* p) { return *static_cast<const llmp::kernels::TensorFacts*>(p); }};
+      auto wrong =
+          (*source)->Lower(implementation(de::Template::kGrouped), node, grouped, products);
+      ASSERT_TRUE(wrong) << wrong.error().detail;
+      EXPECT_FALSE((*wrong)->StageDescriptors(std::as_writable_bytes(std::span(descriptor))));
+    }
   }
 }
 

@@ -464,8 +464,11 @@ TEST(DecodeSelectedGrouped, EveryDecoderRetainsPitchedCompletePhysicalParts) {
   auto resident = de::ResidentGroupedSelectedSource();
   ASSERT_TRUE(resident);
   const auto implementations = (*routed)->Implementations();
-  for (std::size_t index = 0; index < static_cast<std::size_t>(de::DecoderId::kCount); ++index) {
-    const auto decoder = static_cast<de::DecoderId>(index);
+  constexpr auto count = static_cast<std::size_t>(de::DecoderId::kCount);
+  for (std::size_t index = 0; index < 2 * count; ++index) {
+    const auto decoder = static_cast<de::DecoderId>(index % count);
+    const bool native = index >= count;
+    SCOPED_TRACE(native ? "native packed experts" : "pitched raw parts");
     SCOPED_TRACE(de::DecoderName(decoder));
     auto arena = kg::TensorArena::Create(12);
     ASSERT_TRUE(arena);
@@ -491,16 +494,28 @@ TEST(DecodeSelectedGrouped, EveryDecoderRetainsPitchedCompletePhysicalParts) {
     matrix.shape.ne[2] = 1;
     const auto extents = fmt::PartsOf(matrix);
     ASSERT_TRUE(extents);
-    std::uint64_t base = 0x100000;
-    for (const auto& e : extents->parts()) {
-      auto* t = ggml_new_tensor_2d(c, GGML_TYPE_I8, static_cast<std::int64_t>(e.readable), 4);
-      t->nb[1] = (e.readable + 255) / 256 * 256;
-      t->nb[2] = t->nb[3] = t->nb[1] * 3 + e.readable;
-      kg::TensorArena::Bind(t, base);
-      base += 0x100000;
-      weight.parts.push_back({e.role, kg::Ref(t)});
+    if (native) {
+      if (extents->size() != 1 || (*extents)[0].role != Role::kData) continue;
+      const auto type = kg::GgmlTypeOf(fmt::Info(weight.desc.format.encoding).name).value();
+      auto* t = ggml_new_tensor_3d(c, type, 256, 130, 4);
+      kg::TensorArena::Bind(t, 0x100000);
+      weight.tensor = kg::Ref(t);
+      weight.desc.nb = ir::NaturalStrides(weight.desc.format);
+      // Ordinary native experts contain exact packed bytes, with no MMQ tail.
+      EXPECT_EQ(ggml_nbytes(t), 4 * (*extents)[0].bytes);
+      EXPECT_EQ(t->nb[2], (*extents)[0].bytes);
+    } else {
+      std::uint64_t base = 0x100000;
+      for (const auto& e : extents->parts()) {
+        auto* t = ggml_new_tensor_2d(c, GGML_TYPE_I8, static_cast<std::int64_t>(e.readable), 4);
+        t->nb[1] = (e.readable + 255) / 256 * 256;
+        t->nb[2] = t->nb[3] = t->nb[1] * 3 + e.readable;
+        kg::TensorArena::Bind(t, base);
+        base += 0x100000;
+        weight.parts.push_back({e.role, kg::Ref(t)});
+      }
+      weight.tensor = weight.parts[0].tensor;
     }
-    weight.tensor = weight.parts[0].tensor;
     inputs[1].desc.format = ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({256, 1, 3}));
     inputs[1].desc.nb = ir::NaturalStrides(inputs[1].desc.format);
     inputs[1].tensor = kg::Ref(ggml_new_tensor_3d(c, GGML_TYPE_F32, 256, 1, 3));
@@ -530,6 +545,11 @@ TEST(DecodeSelectedGrouped, EveryDecoderRetainsPitchedCompletePhysicalParts) {
     ASSERT_TRUE(staged) << staged.error().detail;
     EXPECT_EQ(descriptors[3].k, 256U);
     EXPECT_EQ(descriptors[3].rows, 130U);
+    if (native) {
+      for (std::size_t e = 0; e != descriptors.size(); ++e)
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(descriptors[e].data),
+                  0x100000 + e * (*extents)[0].bytes);
+    }
     auto ordinary = (*resident)->Lower(*at, node, inputs, outputs);
     ASSERT_TRUE(ordinary) << ordinary.error().detail;
     // IR accepts an explicit degenerate fourth dimension as the same experts.
@@ -543,7 +563,10 @@ TEST(DecodeSelectedGrouped, EveryDecoderRetainsPitchedCompletePhysicalParts) {
     EXPECT_FALSE((*resident)->Lower(*at, node, inputs, outputs));
     weight.desc.format.shape.ne[3] = 1;
     // Complete-read coverage is authoritative even when the pitch is larger.
-    kg::TensorOf(weight.parts[0].tensor)->ne[0] -= 1;
+    if (native)
+      kg::TensorOf(weight.tensor)->ne[1] -= 1;
+    else
+      kg::TensorOf(weight.parts[0].tensor)->ne[0] -= 1;
     EXPECT_FALSE((*call)->StageDescriptors(std::as_writable_bytes(std::span(descriptors))));
   }
 }

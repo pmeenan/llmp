@@ -568,8 +568,9 @@ primitive ids). It is deterministic. The steps:
   Planning never compares exact sites or relowers alternatives: one
   ordinary plan and one lowering per step shape.
   Backend construction owns the compiled decode and EXL3 sources; runtime
-  assembly does not scan policy strings to attach them. Twelve decoders over
-  six templates plus two mixed GLUs expose 74 decode implementations. Physical
+  assembly does not scan policy strings to attach them. Decoder declarations
+  enumerate supported template arithmetic and instantiated mixed GLUs;
+  F32-only decoders omit MMA and use F32 grouped tiles. Physical
   part layouts, index and stride bounds, device features and per-matrix batch
   broadcasting remain capability requirements. Resident row gathers cover all
   decoders; authenticated paged rows remain limited to split NVFP4 and affine.
@@ -2156,7 +2157,7 @@ discrete target has no on-demand expert paging (D-082).
 
 **Where it stands (2026-10-08).** `src/format` names the encodings and
 layouts; `kernels/reference` decodes every format on the CPU;
-`kernels/decode` holds CUDA's block decoders (BF16, F16, Q8_0; NVFP4
+`kernels/decode` holds CUDA's block decoders (BF16, F16, Q8_0, Q1_0 and IQ1_M; NVFP4
 split, in scale atoms, row-interleaved and in GGML's blocks;
 MXFP8 split and in scale atoms) under the vector (1 to 16 rows), GLU
 (a decoder per input, mixed pairs instantiated where used), matrix
@@ -2172,6 +2173,13 @@ takes a workspace, each capturing into a graph as one kernel node
 (`decode_gpu_test`). The templates are not wired into a
 model; their speed against the tuned kernels is in
 [m36-decode-templates](experiments/m36-decode-templates/README.md).
+The U7d Q1_0/IQ1_M implementation preserves GGML's packed blocks across products,
+experts and row gathers. IQ1_M uses F32 throughout: valid decoded values may
+exceed F16 range, so it declares no MMA path. Q1_0 also exposes the existing
+F16 MMA arithmetic with its documented input range. The
+[operator results](experiments/m35-u7d-onebit/README.md) record the passing
+checks; these operator controls do not qualify a checkpoint.
+Transient prefill expansion remains separate.
 v0's CUTLASS import keeps gate's and up's per-expert tensor scales as two
 resources, while a stacked format has one tensor-scale part ordered
 [matrix][stacked]: a launch gathers them until the importer writes that

@@ -35,6 +35,8 @@ std::expected<void, GroupedBindingError> BindGroupedInto(const format::TensorFor
   const auto bound = GroupedBindingBound(f);
   if (!bound) return std::unexpected(bound.error());
   const auto matrix = MatrixFormat(f);
+  // These on-chip decoders consume logical block bytes only. GGML MMQ
+  // padding in PartExtent::readable is not part of an expert or its pitch.
   const auto extents = format::PartsOf(matrix);
   if (!extents) return std::unexpected(GroupedBindingError::kFormat);
   if (parts.size() != extents->size() || into.size() != bound->experts)
@@ -59,8 +61,8 @@ std::expected<void, GroupedBindingError> BindGroupedInto(const format::TensorFor
     const auto* part = ordered[i];
     if (part == nullptr) return std::unexpected(GroupedBindingError::kParts);
     if (part->address == 0 || part->address > max || part->bytes > max - part->address ||
-        part->matrix_pitch < extent.readable || part->bytes < extent.readable ||
-        (bound->experts - 1) > (part->bytes - extent.readable) / part->matrix_pitch)
+        part->matrix_pitch < extent.bytes || part->bytes < extent.bytes ||
+        (bound->experts - 1) > (part->bytes - extent.bytes) / part->matrix_pitch)
       return std::unexpected(GroupedBindingError::kAddress);
     if (Overlap(dest, into.size_bytes(), part->address, part->bytes))
       return std::unexpected(GroupedBindingError::kAlias);
@@ -72,9 +74,9 @@ std::expected<void, GroupedBindingError> BindGroupedInto(const format::TensorFor
       while (a != bound->experts && b != bound->experts) {
         const auto x = part->address + a * part->matrix_pitch;
         const auto y = other.address + b * other.matrix_pitch;
-        if (Overlap(x, extent.readable, y, (*extents)[j].readable))
+        if (Overlap(x, extent.bytes, y, (*extents)[j].bytes))
           return std::unexpected(GroupedBindingError::kAlias);
-        if (x + extent.readable <= y)
+        if (x + extent.bytes <= y)
           ++a;
         else
           ++b;
@@ -87,7 +89,7 @@ std::expected<void, GroupedBindingError> BindGroupedInto(const format::TensorFor
       const auto& part = *ordered[i];
       local[i] = {.role = part.role,
                   .address = reinterpret_cast<const void*>(part.address + e * part.matrix_pitch),
-                  .bytes = (*extents)[i].readable};
+                  .bytes = (*extents)[i].bytes};
     }
     return OperandOf({matrix, std::span(local).first(extents->size()), 0});
   };

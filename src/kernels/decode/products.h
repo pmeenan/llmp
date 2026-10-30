@@ -27,10 +27,11 @@
 // path keep the inputs in F32 and sum in F32. The mma path rounds inputs
 // to the decoder's matrix element: BF16 for BF16, NVFP4 and MXFP8 weights
 // (whose decoded values are exactly BF16, MXFP8's for block scales from
-// 2^-124 to 2^119), F16 for F16 and Q8_0 weights (Q8_0's d · q rounded to F16, as
+// 2^-124 to 2^119), F16 for F16, Q1_0 and Q8_0 weights (Q8_0's d · q rounded to F16, as
 // GGML's dequantization to F16 rounds it); it sums in F32. On the F16 path
 // an input of magnitude 65520 or more rounds to infinity, as on GGML's F16
-// path. Each product is
+// path. IQ1_M uses only F32 tiles (including grouped), with no MMA path.
+// Each product is
 // row-invariant: an input row's outputs do not depend on the other rows or
 // how many there are (D-092).
 //
@@ -90,8 +91,9 @@ format::Layout DecoderLayout(DecoderId id);
 // The multiple of K a decoder's rows must be: its blocks, scale atoms and
 // 16-value segments.
 std::uint32_t DecoderKMultiple(DecoderId id);
-// What a matrix kernel decodes a decoder's values to: "bf16" or "f16".
+// Matrix arithmetic: "bf16", "f16", or "f32" (no MMA instantiation).
 std::string_view DecoderMmaElement(DecoderId id);
+bool DecoderHasMma(DecoderId id);
 
 // One matrix of a weight as the device decoders read it, checked: a
 // decoder exists, the parts hold the format's bytes (format::PartsOf) with

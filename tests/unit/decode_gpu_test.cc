@@ -187,7 +187,17 @@ HostWeight MakeWeight(DecoderId id, std::uint64_t k, std::uint64_t n, std::uint6
     std::vector<std::byte> bytes(e.bytes);
     switch (e.role) {
       case PartRole::kData:
-        if (f.layout == Layout::kDense || f.layout == Layout::kGgmlBlocks) {
+        if (f.encoding == Encoding::kIQ1_M) {
+          for (auto& b : bytes) b = B(static_cast<std::uint8_t>(rng()));
+          for (std::size_t b = 0; b < bytes.size(); b += decode::kIq1MBlockBytes) {
+            const std::uint16_t scale = static_cast<std::uint16_t>(0x2400U + rng() % 0x1000U);
+            for (std::size_t nibble = 0; nibble < 4; ++nibble) {
+              auto& high = bytes[b + 49 + 2 * nibble];
+              high = (high & B(15)) |
+                     B(static_cast<std::uint8_t>(((scale >> (4 * nibble)) & 15U) << 4U));
+            }
+          }
+        } else if (f.layout == Layout::kDense || f.layout == Layout::kGgmlBlocks) {
           for (std::uint64_t m = 0; m < matrices; ++m) {
             const std::vector<float> values = Normal(n * k, rng);
             EXPECT_TRUE(ref::EncodeRows(f, m, 0, values, bytes).has_value());
@@ -308,7 +318,7 @@ Dot DotOf(const float* w, const float* x, std::uint64_t k) {
 
 double Tolerance(DecoderId id, bool mma, std::uint64_t k) {
   double t = static_cast<double>(k + 4) * 0x1p-24;
-  if (mma) {
+  if (mma && decode::DecoderHasMma(id)) {
     t += decode::DecoderMmaElement(id) == "f16" ? 0x1p-11 : 0x1p-8;
     if (id == DecoderId::kQ8_0Blocks) {
       t += 0x1p-11;
@@ -401,6 +411,7 @@ TEST_F(DecodeGpuTest, VectorAndMatrixProductsOfEveryDecoder) {
     const auto w = Upload(MakeWeight(id, k, kN, 1, rng_));
     for (const decode::Template t :
          {decode::Template::kVector, decode::Template::kMatrix, decode::Template::kMatrixFma}) {
+      if (t == decode::Template::kMatrix && !decode::DecoderHasMma(id)) continue;
       double worst = 0;
       for (const std::uint64_t rows : kRows) {
         if (t == decode::Template::kVector && rows > decode::kMaxVectorRows) {
@@ -432,6 +443,7 @@ TEST_F(DecodeGpuTest, ProductsAreRowInvariant) {
     const auto w = Upload(MakeWeight(id, k, kN, 1, rng_));
     for (const decode::Template t :
          {decode::Template::kVector, decode::Template::kMatrix, decode::Template::kMatrixFma}) {
+      if (t == decode::Template::kMatrix && !decode::DecoderHasMma(id)) continue;
       const std::uint64_t rows = t == decode::Template::kVector ? 16 : 64;
       SCOPED_TRACE(std::format("{}.{}", decode::TemplateName(t), decode::DecoderName(id)));
       const Inputs x = MakeInputs(rows, k, rng_);
@@ -703,9 +715,9 @@ TEST_F(DecodeGpuTest, ResidentRoutesBuildTheirWorklistOnTheDevice) {
   constexpr std::uint64_t kExperts = 7;
   constexpr std::uint64_t kUsed = 3;
   // The scale-atom tables are the importer's relaid-out experts.
-  for (const DecoderId id :
-       {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms, DecoderId::kAffineSplit,
-        DecoderId::kBf16Dense, DecoderId::kMxfp8Split}) {
+  for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms,
+                             DecoderId::kAffineSplit, DecoderId::kBf16Dense, DecoderId::kMxfp8Split,
+                             DecoderId::kQ1_0Blocks, DecoderId::kIq1MBlocks}) {
     const std::uint64_t k = KFor(id);
     const auto w = Upload(MakeWeight(id, k, kN, kExperts, rng_));
     std::vector<decode::Operand> operands;
@@ -939,7 +951,7 @@ TEST_F(DecodeGpuTest, RefusesWhatTheDecodersCannotRead) {
 
 TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   const std::vector<execution::Implementation> declared = decode::Implementations();
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 6);
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 6 - 1);
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
   for (const execution::Implementation& impl : declared) {
@@ -1059,7 +1071,7 @@ TEST_F(DecodeGpuTest, MatricesOfOneWeightAndGroupedEdges) {
   for (const DecoderId id :
        {DecoderId::kNvfp4Atoms, DecoderId::kNvfp4Split, DecoderId::kNvfp4GgmlBlocks,
         DecoderId::kNvfp4Interleaved, DecoderId::kMxfp8Atoms, DecoderId::kQ8_0Blocks,
-        DecoderId::kBf16Dense}) {
+        DecoderId::kBf16Dense, DecoderId::kQ1_0Blocks, DecoderId::kIq1MBlocks}) {
     SCOPED_TRACE(decode::DecoderName(id));
     const std::uint64_t k = KFor(id);
     const auto w = Upload(MakeWeight(id, k, kN, kMatrices, rng_));
@@ -1072,9 +1084,11 @@ TEST_F(DecodeGpuTest, MatricesOfOneWeightAndGroupedEdges) {
       ExpectProduct(y3.Get<float>(), kOutputs, x3, *w, m, Tolerance(id, false, k),
                     std::format("vector matrix {}", m));
       const Buffer y(kTokens * kOutputs * sizeof(float));
-      ASSERT_TRUE(
-          decode::RunMatrix(ProductOf(*w, m, x, y, kOutputs), decode::MatrixPath::kMma, nullptr)
-              .has_value());
+      ASSERT_TRUE(decode::RunMatrix(ProductOf(*w, m, x, y, kOutputs),
+                                    decode::DecoderHasMma(id) ? decode::MatrixPath::kMma
+                                                              : decode::MatrixPath::kFma,
+                                    nullptr)
+                      .has_value());
       matrix_out[m] = y.Get<float>();
       ExpectProduct(matrix_out[m], kOutputs, x, *w, m, Tolerance(id, true, k),
                     std::format("matrix matrix {}", m));
@@ -1266,6 +1280,209 @@ TEST_F(DecodeGpuTest, EdgeCodesDecodeAsTheReference) {
 // ---------------------------------------------------------------- capture
 
 // Releases a capture's stream, graph and executable.
+// Packed fixtures write format fields only; their expected values come from
+// the independently compiled pinned ggml-quants.c CPU decoder in Upload.
+void Put16(std::span<std::byte> b, std::size_t offset, std::uint16_t value) {
+  b[offset] = B(static_cast<std::uint8_t>(value & 255U));
+  b[offset + 1] = B(static_cast<std::uint8_t>(value >> 8U));
+}
+void Iq1Scale(std::span<std::byte> block, std::uint16_t value) {
+  for (std::size_t nibble = 0; nibble < 4; ++nibble) {
+    auto& high = block[49 + 2 * nibble];
+    high = (high & B(15)) | B(static_cast<std::uint8_t>(((value >> (4 * nibble)) & 15U) << 4U));
+  }
+}
+HostWeight PackedOneBit(DecoderId id, std::uint64_t k, std::uint64_t n) {
+  HostWeight h;
+  h.format = {.encoding = decode::DecoderEncoding(id),
+              .layout = Layout::kGgmlBlocks,
+              .shape = ir::ShapeOf({k, n})};
+  h.roles = {PartRole::kData};
+  h.bytes.emplace_back(format::PartsOf(h.format).value()[0].bytes);
+  return h;
+}
+void ExactPackedGather(const HostWeight& h) {
+  const auto w = Upload(h);
+  const auto k = h.format.shape.ne[0];
+  const auto n = h.format.shape.ne[1];
+  const Buffer ids(Iota(static_cast<std::int32_t>(n)));
+  const Buffer y(n * k * sizeof(float));
+  ASSERT_TRUE(decode::RunRows({.weight = w->weight(),
+                               .ids = ids.as<std::int32_t>(),
+                               .count = n,
+                               .out = y.as<float>(),
+                               .out_stride = k},
+                              nullptr));
+  const auto got = y.Get<float>();
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    if (std::isnan(w->values[i])) {
+      ASSERT_TRUE(std::isnan(got[i])) << i;
+    } else {
+      ASSERT_EQ(std::bit_cast<std::uint32_t>(got[i]), std::bit_cast<std::uint32_t>(w->values[i]))
+          << i;
+    }
+  }
+}
+
+TEST_F(DecodeGpuTest, Iq1MExhaustiveGridLocalScalesAndBothShiftNibbles) {
+  // Each grid index crosses all eight local scales and both shift signs,
+  // in each nibble position of qh. The second eight segments reverse signs.
+  auto h = PackedOneBit(DecoderId::kIq1MBlocks, 256, 2048);
+  for (std::uint32_t grid = 0; grid < 2048; ++grid) {
+    auto b = std::span(h.bytes[0]).subspan(grid * 56, 56);
+    for (std::uint32_t sub = 0; sub < 16; ++sub) {
+      b[sub * 2] = b[sub * 2 + 1] = B(static_cast<std::uint8_t>(grid));
+      const std::uint32_t high = grid >> 8U;
+      b[32 + sub] = B(static_cast<std::uint8_t>(high | (high << 4U) | (sub < 8 ? 0x08U : 0x80U)));
+    }
+    for (std::uint32_t word = 0; word < 4; ++word) {
+      std::uint16_t scales = 0;
+      for (std::uint32_t field = 0; field < 4; ++field)
+        scales |= static_cast<std::uint16_t>(((word * 4 + field) % 8) << (field * 3));
+      Put16(b, 48 + word * 2, scales);
+    }
+    Iq1Scale(b, 0x3555);  // non-power-of-two F16 scale
+  }
+  ExactPackedGather(h);
+}
+
+TEST_F(DecodeGpuTest, OneBitGlobalScaleFieldsAndExceptionalCodes) {
+  std::vector<std::uint16_t> scales{0,      0x8000, 1,      0x03ff, 0x0400, 0x7bff,
+                                    0xfbff, 0x7c00, 0xfc00, 0x7e00, 0xfe00};
+  for (std::uint32_t nibble = 0; nibble < 4; ++nibble)
+    for (std::uint32_t value = 0; value < 16; ++value)
+      scales.push_back(
+          static_cast<std::uint16_t>((0x3555U & ~(15U << (4 * nibble))) | (value << (4 * nibble))));
+  for (const auto id : {DecoderId::kQ1_0Blocks, DecoderId::kIq1MBlocks}) {
+    SCOPED_TRACE(decode::DecoderName(id));
+    auto h = PackedOneBit(id, decode::DecoderKMultiple(id), scales.size());
+    const std::size_t block = id == DecoderId::kQ1_0Blocks ? 18 : 56;
+    for (std::size_t i = 0; i < scales.size(); ++i) {
+      auto b = std::span(h.bytes[0]).subspan(i * block, block);
+      std::ranges::fill(b, B(0xff));
+      if (id == DecoderId::kQ1_0Blocks) {
+        Put16(b, 0, scales[i]);
+        for (std::size_t j = 2; j < block; ++j) b[j] = B(j % 2 ? 0x55 : 0xaa);
+      } else {
+        Iq1Scale(b, scales[i]);
+      }
+    }
+    ExactPackedGather(h);
+  }
+  // Every byte pattern at every Q1 bit position, including all zero/one.
+  auto q = PackedOneBit(DecoderId::kQ1_0Blocks, 128, 256);
+  for (std::size_t pattern = 0; pattern < 256; ++pattern) {
+    auto b = std::span(q.bytes[0]).subspan(pattern * 18, 18);
+    std::ranges::fill(b, B(static_cast<std::uint8_t>(pattern)));
+    Put16(b, 0, 0xb555);
+  }
+  ExactPackedGather(q);
+}
+
+TEST_F(DecodeGpuTest, OneBitRangeSafeF32ProductsAndAdmission) {
+  for (const auto id : {DecoderId::kQ1_0Blocks, DecoderId::kIq1MBlocks}) {
+    for (const auto k : {std::uint64_t{decode::DecoderKMultiple(id)},
+                         std::uint64_t{decode::DecoderKMultiple(id)} * 3}) {
+      SCOPED_TRACE(std::format("{} K{}", decode::DecoderName(id), k));
+      auto h = MakeWeight(id, k, kN, 1, rng_);
+      const std::size_t block = id == DecoderId::kQ1_0Blocks ? 18 : 56;
+      for (std::size_t i = 0; i < h.bytes[0].size(); i += block) {
+        auto b = std::span(h.bytes[0]).subspan(i, block);
+        if (id == DecoderId::kQ1_0Blocks)
+          Put16(b, 0, 0x7bff);
+        else
+          Iq1Scale(b, 0x7bff);
+      }
+      const auto w = Upload(h);
+      if (id == DecoderId::kIq1MBlocks)
+        ASSERT_TRUE(std::ranges::any_of(w->values, [](float v) { return std::abs(v) > 65504.0f; }));
+      for (const auto rows : {1U, 3U, 17U, 63U}) {
+        auto x = MakeInputs(rows, k, rng_);
+        for (auto& v : x.host) v *= 100000.0f;  // F32 inputs also exceed F16
+        x.device = std::make_unique<Buffer>(x.host);
+        const Buffer y(rows * kOutputs * sizeof(float));
+        for (const auto t : {decode::Template::kVector, decode::Template::kMatrixFma}) {
+          if (t == decode::Template::kVector && rows > 16) continue;
+          ASSERT_TRUE(RunProduct(t, *w, x, y, kOutputs));
+          const double ku = static_cast<double>(k + 4) * 0x1p-24;
+          ExpectProduct(y.Get<float>(), kOutputs, x, *w, 0, ku / (1.0 - ku), "large finite F32");
+        }
+        if (!decode::DecoderHasMma(id)) {
+          EXPECT_FALSE(RunProduct(decode::Template::kMatrix, *w, x, y, kOutputs));
+          const Buffer experts(
+              std::vector<decode::Operand>{decode::OperandOf(w->weight()).value()});
+          const Worklist work = WorklistOf({Iota(static_cast<std::int32_t>(rows))}, {0});
+          ASSERT_TRUE(decode::RunGrouped({.format = w->format,
+                                          .experts = experts.as<decode::Operand>(),
+                                          .experts_count = 1,
+                                          .first = kFirst,
+                                          .outputs = kOutputs,
+                                          .offsets = work.offsets->as<std::int32_t>(),
+                                          .pair_rows = work.rows->as<std::int32_t>(),
+                                          .pair_out = work.out->as<std::int32_t>(),
+                                          .pairs = rows,
+                                          .x = x.device->as<float>(),
+                                          .x_rows = rows,
+                                          .x_stride = x.stride,
+                                          .y = y.as<float>(),
+                                          .y_rows = rows,
+                                          .y_stride = kOutputs,
+                                          .rows_hint = rows},
+                                         nullptr));
+          const double ku = static_cast<double>(k + 4) * 0x1p-24;
+          ExpectProduct(y.Get<float>(), kOutputs, x, *w, 0, ku / (1.0 - ku),
+                        "large finite grouped F32");
+        }
+      }
+      // The new packed formats go through the existing checked part contract.
+      auto parts = w->parts;
+      --parts[0].bytes;
+      EXPECT_FALSE(decode::OperandOf({.format = h.format, .parts = parts}));
+      parts = w->parts;
+      parts[0].address = static_cast<const std::byte*>(parts[0].address) + 1;
+      EXPECT_FALSE(decode::OperandOf({.format = h.format, .parts = parts}));
+      auto bad = h.format;
+      --bad.shape.ne[0];
+      EXPECT_FALSE(decode::OperandOf({.format = bad, .parts = w->parts}));
+      bad = h.format;
+      bad.layout = Layout::kSplit;
+      EXPECT_FALSE(decode::DecoderOf(bad));
+    }
+  }
+}
+
+TEST_F(DecodeGpuTest, OneBitCapabilitiesExcludeUnimplementedMmaAndExpansion) {
+  const auto registry = execution::Registry::Create(decode::Implementations()).value();
+  for (const auto id : {DecoderId::kQ1_0Blocks, DecoderId::kIq1MBlocks}) {
+    const std::array operands = {
+        execution::OperandFormat{
+            .operand = 0, .encoding = decode::DecoderEncoding(id), .layout = Layout::kGgmlBlocks},
+        execution::OperandFormat{
+            .operand = 1, .encoding = Encoding::kF32, .layout = Layout::kDense},
+        execution::OperandFormat{
+            .operand = 2, .encoding = Encoding::kI32, .layout = Layout::kDense}};
+    execution::CapabilityQuery q{.op = ir::Primitive(ir::Op::kMatMul),
+                                 .operands = std::span(operands).first(2),
+                                 .rows = 17,
+                                 .k = 768,
+                                 .n = 37,
+                                 .arch = arch_,
+                                 .features = execution::kBf16Mma};
+    auto candidates = execution::Candidates(registry, q);
+    ASSERT_EQ(candidates.size(), decode::DecoderHasMma(id) ? 2U : 1U);
+    for (const auto i : candidates) {
+      EXPECT_EQ(registry.at(i).capability->expansion, execution::Expansion::kNone);
+      if (!decode::DecoderHasMma(id))
+        EXPECT_EQ(decode::Bind(registry.at(i))->tmpl, decode::Template::kMatrixFma);
+    }
+    q.op = ir::Primitive(ir::Op::kMatMulId);
+    q.operands = operands;
+    q.features = 0;
+    candidates = execution::Candidates(registry, q);
+    EXPECT_EQ(candidates.size(), decode::DecoderHasMma(id) ? 0U : 1U);
+  }
+}
+
 struct Captured {
   cudaStream_t stream = nullptr;
   cudaGraph_t graph = nullptr;
@@ -1348,12 +1565,13 @@ TEST_F(DecodeGpuTest, EveryTemplateCapturesAsOneKernel) {
     check(
         "vector", [&](decode::Stream s, float* y) { return decode::RunVector(product(x2, y), s); },
         2 * kOutputs);
-    check(
-        "matrix",
-        [&](decode::Stream s, float* y) {
-          return decode::RunMatrix(product(x, y), decode::MatrixPath::kMma, s);
-        },
-        x.rows * kOutputs);
+    if (decode::DecoderHasMma(id))
+      check(
+          "matrix",
+          [&](decode::Stream s, float* y) {
+            return decode::RunMatrix(product(x, y), decode::MatrixPath::kMma, s);
+          },
+          x.rows * kOutputs);
     check(
         "matrix_fma",
         [&](decode::Stream s, float* y) {
@@ -1477,6 +1695,7 @@ TEST_F(DecodeGpuTest, SelectedProductsExecuteBatchedBroadcastAndPitchesForEveryD
     node.nout = 1;
     for (const auto tmpl :
          {decode::Template::kVector, decode::Template::kMatrix, decode::Template::kMatrixFma}) {
+      if (tmpl == decode::Template::kMatrix && !decode::DecoderHasMma(decoder)) continue;
       const auto name = decode::ImplementationName({.tmpl = tmpl, .gate = decoder, .up = decoder});
       const auto at = std::ranges::find(implementations, name, &execution::Implementation::name);
       ASSERT_NE(at, implementations.end());
@@ -1770,79 +1989,85 @@ TEST_F(DecodeGpuTest, CombinedRegistryExecutesBatchedNativeFallbacks) {
   for (const bool gather : {false, true}) {
     for (const std::uint64_t weight_batches : {1U, 2U}) {
       if (gather && weight_batches == 1) continue;
-      const auto decoder = gather ? DecoderId::kQ8_0Blocks : DecoderId::kMxfp8Split;
-      const std::uint64_t k = gather ? 160 : 256;
-      const auto weight = Upload(MakeWeight(decoder, k, kN, weight_batches, rng_));
-      const auto x = Normal(k * rows * batches, rng_);
-      const std::vector<std::int32_t> ids{0, 68, 135, 135, 0, 68};
-      ir::Builder builder;
-      builder.SetOwner(0);
-      const auto w = builder.Weight(weight->format, ref);
-      const auto input =
-          builder.Input(gather ? ir::Dense(Encoding::kI32, ir::ShapeOf({rows, batches}))
-                               : ir::Dense(Encoding::kF32, ir::ShapeOf({k, rows, batches})));
-      builder.Output(gather ? builder.GetRows(w, input) : builder.MatMul(w, input));
-      auto graph = std::move(builder).Finish();
-      ASSERT_TRUE(graph) << graph.error().detail;
-      std::vector<std::pair<std::string, PartRole>> parts;
-      for (const auto& part : weight->parts)
-        parts.emplace_back(std::format("part{}", parts.size()), part.role);
-      const std::array weights{co::StepWeight{.tensor = w, .ref = ref, .parts = parts}};
-      auto plan = pl::Plan(graph->Clone(), registry, device, {},
-                           {.staged = std::vector<ir::TensorId>{input}});
-      ASSERT_TRUE(plan) << plan.error().detail;
-      ASSERT_EQ(plan->steps.size(), 1U);
-      EXPECT_EQ(registry.at(plan->steps[0].implementation).name,
-                gather ? "llmp.decode.rows.q8_0.ggml_blocks" : "llmp.decode.vector.mxfp8.split");
-      Buffer activations(activation_bytes);
-      const kn::Addresses addresses{
-          .weight = [&](const ir::WeightRef& key, PartRole role) -> std::uint64_t {
-            if (key != ref) return 0;
-            const auto at = std::ranges::find(weight->parts, role, &decode::DevicePart::role);
-            return at == weight->parts.end() ? 0 : reinterpret_cast<std::uintptr_t>(at->address);
-          },
-          .weight_rows = {},
-          .state = {},
-          .save = {},
-          .activations = reinterpret_cast<std::uintptr_t>(activations.as<void>()),
-          .activation_bytes = activation_bytes};
-      auto lowered = kg::LowerStep(
-          {*plan, co::GraphBuildIO{*graph, graph->inputs(), graph->outputs(), weights}, addresses},
-          registry, {}, {.selected_source = source.get()});
-      ASSERT_TRUE(lowered) << lowered.error().detail;
-      ASSERT_EQ(lowered->selected.size(), 1U);
-      ASSERT_EQ(lowered->inputs.size(), 1U);
-      const auto bytes = gather ? ids.size() * sizeof(std::int32_t) : x.size() * sizeof(float);
-      ASSERT_EQ(
-          cudaMemcpyAsync(
-              reinterpret_cast<void*>(lowered->inputs[0].device_address),
-              gather ? static_cast<const void*>(ids.data()) : static_cast<const void*>(x.data()),
-              bytes, cudaMemcpyHostToDevice, static_cast<cudaStream_t>(native.handle)),
-          cudaSuccess);
-      const auto& selected = lowered->selected[0];
-      auto bound = selected.call->Bind(*selected.implementation, *launch, {});
-      ASSERT_TRUE(bound) << Failed(bound)->detail;
-      ASSERT_TRUE((*bound)->Run(native));
-      ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
-      const auto width = gather ? k : kN;
-      std::vector<float> got(width * rows * batches);
-      ASSERT_EQ(cudaMemcpy(got.data(), selected.tensor->data, got.size() * sizeof(float),
-                           cudaMemcpyDeviceToHost),
-                cudaSuccess);
-      for (std::uint64_t b = 0; b < batches; ++b)
-        for (std::uint64_t r = 0; r < rows; ++r)
-          for (std::uint64_t j = 0; j < width; ++j) {
-            const auto at = b * rows + r;
-            const auto matrix = weight_batches == 1 ? 0 : b;
-            if (gather) {
-              EXPECT_EQ(got[at * width + j],
-                        weight->row(matrix, static_cast<std::uint64_t>(ids[at]))[j]);
-            } else {
-              const auto dot = DotOf(weight->row(matrix, j), x.data() + at * k, k);
-              EXPECT_LE(std::abs(got[at * width + j] - dot.sum),
-                        Bound(dot, Tolerance(decoder, false, k)));
+      for (const auto decoder : {gather ? DecoderId::kQ8_0Blocks : DecoderId::kMxfp8Split,
+                                 DecoderId::kQ1_0Blocks, DecoderId::kIq1MBlocks}) {
+        const std::uint64_t k = decoder == DecoderId::kQ8_0Blocks ? 160 : 256;
+        const auto weight = Upload(MakeWeight(decoder, k, kN, weight_batches, rng_));
+        const auto x = Normal(k * rows * batches, rng_);
+        const std::vector<std::int32_t> ids{0, 68, 135, 135, 0, 68};
+        ir::Builder builder;
+        builder.SetOwner(0);
+        const auto w = builder.Weight(weight->format, ref);
+        const auto input =
+            builder.Input(gather ? ir::Dense(Encoding::kI32, ir::ShapeOf({rows, batches}))
+                                 : ir::Dense(Encoding::kF32, ir::ShapeOf({k, rows, batches})));
+        builder.Output(gather ? builder.GetRows(w, input) : builder.MatMul(w, input));
+        auto graph = std::move(builder).Finish();
+        ASSERT_TRUE(graph) << graph.error().detail;
+        std::vector<std::pair<std::string, PartRole>> parts;
+        for (const auto& part : weight->parts)
+          parts.emplace_back(std::format("part{}", parts.size()), part.role);
+        const std::array weights{co::StepWeight{.tensor = w, .ref = ref, .parts = parts}};
+        auto plan = pl::Plan(graph->Clone(), registry, device, {},
+                             {.staged = std::vector<ir::TensorId>{input}});
+        ASSERT_TRUE(plan) << plan.error().detail;
+        ASSERT_EQ(plan->steps.size(), 1U);
+        EXPECT_EQ(registry.at(plan->steps[0].implementation).name,
+                  decode::ImplementationName(
+                      {.tmpl = gather ? decode::Template::kRows : decode::Template::kVector,
+                       .gate = decoder,
+                       .up = decoder}));
+        Buffer activations(activation_bytes);
+        const kn::Addresses addresses{
+            .weight = [&](const ir::WeightRef& key, PartRole role) -> std::uint64_t {
+              if (key != ref) return 0;
+              const auto at = std::ranges::find(weight->parts, role, &decode::DevicePart::role);
+              return at == weight->parts.end() ? 0 : reinterpret_cast<std::uintptr_t>(at->address);
+            },
+            .weight_rows = {},
+            .state = {},
+            .save = {},
+            .activations = reinterpret_cast<std::uintptr_t>(activations.as<void>()),
+            .activation_bytes = activation_bytes};
+        auto lowered = kg::LowerStep(
+            {*plan, co::GraphBuildIO{*graph, graph->inputs(), graph->outputs(), weights},
+             addresses},
+            registry, {}, {.selected_source = source.get()});
+        ASSERT_TRUE(lowered) << lowered.error().detail;
+        ASSERT_EQ(lowered->selected.size(), 1U);
+        ASSERT_EQ(lowered->inputs.size(), 1U);
+        const auto bytes = gather ? ids.size() * sizeof(std::int32_t) : x.size() * sizeof(float);
+        ASSERT_EQ(
+            cudaMemcpyAsync(
+                reinterpret_cast<void*>(lowered->inputs[0].device_address),
+                gather ? static_cast<const void*>(ids.data()) : static_cast<const void*>(x.data()),
+                bytes, cudaMemcpyHostToDevice, static_cast<cudaStream_t>(native.handle)),
+            cudaSuccess);
+        const auto& selected = lowered->selected[0];
+        auto bound = selected.call->Bind(*selected.implementation, *launch, {});
+        ASSERT_TRUE(bound) << Failed(bound)->detail;
+        ASSERT_TRUE((*bound)->Run(native));
+        ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
+        const auto width = gather ? k : kN;
+        std::vector<float> got(width * rows * batches);
+        ASSERT_EQ(cudaMemcpy(got.data(), selected.tensor->data, got.size() * sizeof(float),
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        for (std::uint64_t b = 0; b < batches; ++b)
+          for (std::uint64_t r = 0; r < rows; ++r)
+            for (std::uint64_t j = 0; j < width; ++j) {
+              const auto at = b * rows + r;
+              const auto matrix = weight_batches == 1 ? 0 : b;
+              if (gather) {
+                EXPECT_EQ(got[at * width + j],
+                          weight->row(matrix, static_cast<std::uint64_t>(ids[at]))[j]);
+              } else {
+                const auto dot = DotOf(weight->row(matrix, j), x.data() + at * k, k);
+                EXPECT_LE(std::abs(got[at * width + j] - dot.sum),
+                          Bound(dot, Tolerance(decoder, false, k)));
+              }
             }
-          }
+      }
     }
   }
   const auto fence = execution->Record(stream).value();

@@ -619,8 +619,10 @@ D-122).
         exceptions; `d2r` is not bit-identical and takes the same-quality
         check (rule 11).
       - **U7d:** encoding coverage (rule 11): a dequantize-to-F16 plus
-        cuBLAS rung for any GGML type without a tile kernel (IQ1_M and Q1_0
-        have no device path today); an FP8 E4M3 block-scaled product for the
+        cuBLAS rung for any GGML type without a tile kernel. The
+        [packed IQ1_M/Q1_0 spike](experiments/m35-u7d-onebit/README.md)
+        adds shared on-chip decoder coverage (70 focused tests pass on Spark B);
+        transient prefill expansion is a separate follow-up. An FP8 E4M3 block-scaled product for the
         DeepSeek and Qwen FP8 safetensors U3b imports. The
         [EXL3 MCG 2/3-bit spike](experiments/m35-exl3-lowbits/README.md)
         is complete (2026-10-30): shared packed GEMM, multi-GEMM, GEMV and

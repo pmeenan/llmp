@@ -19,7 +19,18 @@ namespace llmp::kernels {
 
 // One element's (or block's) storage as the selected sources check it.
 // kOther: anything else, which every source refuses.
-enum class StorageType : std::uint8_t { kOther, kF32, kF16, kBF16, kI8, kI32, kQ8_0, kNvfp4 };
+enum class StorageType : std::uint8_t {
+  kOther,
+  kF32,
+  kF16,
+  kBF16,
+  kI8,
+  kI32,
+  kQ8_0,
+  kNvfp4,
+  kQ1_0,
+  kIq1M
+};
 
 // What a backend-owned tensor is when read: extents (ne) and byte strides
 // (nb) in the backend's dimension order, its address once placed, and the

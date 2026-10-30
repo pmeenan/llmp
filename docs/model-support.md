@@ -878,9 +878,11 @@ primitive ([controls](experiments/qwen-device-masks/README.md)).
   Q8_0, Q4_0, Q2_0, the K-quants Q2_K–Q6_K, IQ1_S, IQ2_XXS/XS/S,
   IQ3_XXS/S, IQ4_NL/XS, MXFP4 and NVFP4 (MMVQ and MMQ); the n-gram table
   Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 or IQ4_NL. Only UD-IQ3_XXS has been run.
-  IQ1_M (in unsloth's UD-IQ1 builds) has no tile kernel upstream, so a
-  checkpoint with IQ1_M matrices or experts is refused when it is set up;
-  ISTA-DASLab's GSQ-RCO Q2_0 builds are untested.
+  IQ1_M (in unsloth's UD-IQ1 builds) has no MMQ tile kernel upstream.
+  The U7d packed-decoder spike adds a native F32 operator path; its
+  [passing operator checks](experiments/m35-u7d-onebit/README.md) do not
+  qualify an IQ1_M checkpoint or its speed. ISTA-DASLab's GSQ-RCO Q2_0
+  builds are untested.
 - **Components:** the target alone; speculation (its MTP GGUF) is not
   built.
 - **Template and tokenizer:** the configuration names the NVFP4

@@ -36,6 +36,8 @@ enum class DecoderId : std::uint8_t {
   kMxfp4Split,        // E2M1 codes K / 2 bytes, E8M0 scales K / 32
   kMxfp4Atoms,        // codes as split, E8M0 scales in SM1xx atoms
   kAffineSplit,       // MLX affine: 4/8-bit codes, BF16/F16 scales and biases per group
+  kQ1_0Blocks,        // GGML: F16 scale, 128 sign bits (18 bytes)
+  kIq1MBlocks,        // GGML: 256 grid values in 56 bytes; F32 arithmetic
   kCount
 };
 
@@ -50,6 +52,11 @@ inline constexpr std::uint32_t kQ8_0BlockBytes = 34;  // sizeof(block_q8_0)
 inline constexpr std::uint32_t kGgmlNvfp4Block = 64;  // GGML's QK_NVFP4
 inline constexpr std::uint32_t kGgmlNvfp4BlockBytes = 36;
 inline constexpr std::uint32_t kAffineBlock = 8;  // format::Info(kAffine).block_elements
+
+inline constexpr std::uint32_t kQ1_0Block = 128;
+inline constexpr std::uint32_t kQ1_0BlockBytes = 18;
+inline constexpr std::uint32_t kIq1MBlock = 256;
+inline constexpr std::uint32_t kIq1MBlockBytes = 56;
 
 // CUTLASS's SM1xx scale atoms (format/layout.h's).
 inline constexpr std::uint64_t kAtomRows = 128;

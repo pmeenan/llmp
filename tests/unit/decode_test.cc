@@ -27,12 +27,17 @@ TEST(DecodeGeometryTest, BlocksMatchTheFormatLayer) {
   EXPECT_EQ(decode::kQ8_0BlockBytes, format::Info(format::Encoding::kQ8_0).ggml->block_bytes);
   EXPECT_EQ(decode::kGgmlNvfp4Block, format::Info(format::Encoding::kNvfp4).ggml->block_elements);
   EXPECT_EQ(decode::kGgmlNvfp4BlockBytes, format::Info(format::Encoding::kNvfp4).ggml->block_bytes);
+  EXPECT_EQ(decode::kQ1_0Block, format::Info(format::Encoding::kQ1_0).block_elements);
+  EXPECT_EQ(decode::kQ1_0BlockBytes, format::Info(format::Encoding::kQ1_0).ggml->block_bytes);
+  EXPECT_EQ(decode::kIq1MBlock, format::Info(format::Encoding::kIQ1_M).block_elements);
+  EXPECT_EQ(decode::kIq1MBlockBytes, format::Info(format::Encoding::kIQ1_M).ggml->block_bytes);
   EXPECT_EQ(decode::kAffineBlock, format::Info(format::Encoding::kAffine).block_elements);
   EXPECT_EQ(format::Info(format::Encoding::kNvfp4).element_bits, 4U);
   EXPECT_EQ(format::Info(format::Encoding::kMxfp8).element_bits, 8U);
   // Every block a whole number of segments.
   for (const std::uint32_t block :
-       {decode::kNvfp4Block, decode::kMxfp8Block, decode::kQ8_0Block, decode::kGgmlNvfp4Block}) {
+       {decode::kNvfp4Block, decode::kMxfp8Block, decode::kQ8_0Block, decode::kGgmlNvfp4Block,
+        decode::kQ1_0Block, decode::kIq1MBlock}) {
     EXPECT_EQ(block % decode::kSegment, 0U) << block;
   }
   for (const std::uint32_t group : {32U, 64U, 128U}) {

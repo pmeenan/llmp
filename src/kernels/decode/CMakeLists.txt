@@ -9,7 +9,7 @@
 # builds only. Device code takes the format geometry from operand.h's
 # local copies, which decode_test checks against the format layer.
 if(LLMP_CUDA)
-  add_library(llmp_decode_kernels STATIC decode_affine.cu decode_dense.cu decode_q8_0.cu decode_nvfp4.cu
+  add_library(llmp_decode_kernels STATIC decode_affine.cu decode_dense.cu decode_iq1.cu decode_q8_0.cu decode_nvfp4.cu
                                          decode_mxfp8.cu decode_mixed.cu products.cc
                                          implementations.cc grouped_binding.cc grouped_route.cu)
   target_include_directories(llmp_decode_kernels PUBLIC "${PROJECT_SOURCE_DIR}/src")
@@ -17,6 +17,27 @@ if(LLMP_CUDA)
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(llmp_decode_kernels PUBLIC llmp_execution llmp_format llmp_ir
                                             PRIVATE llmp_step_common llmp_warnings)
+  # Only the packed IQ decoder TU reads ggml-common.h's MIT grid table.
+  # Its include directory belongs to the prepared, validated component.
+  get_target_property(ggml_project_dir llmp_ggml_base SOURCE_DIR)
+  target_include_directories(llmp_decode_kernels SYSTEM PRIVATE
+    "${ggml_project_dir}/../ggml/src")
+  get_property(sources GLOBAL PROPERTY LLMP_SOURCES_ENTRIES)
+  set(ggml_tree "")
+  string(JSON count LENGTH "${sources}")
+  if(count GREATER 0)
+    math(EXPR last "${count} - 1")
+    foreach(i RANGE ${last})
+      string(JSON id GET "${sources}" ${i} id)
+      if(id STREQUAL "ggml")
+        string(JSON ggml_tree GET "${sources}" ${i} source_tree)
+      endif()
+    endforeach()
+  endif()
+  string(LENGTH "${ggml_tree}" tree_length)
+  if(NOT tree_length EQUAL 64 OR NOT ggml_tree MATCHES "^[0-9a-f]+$")
+    message(FATAL_ERROR "The source receipt has no GGML tree for decode identities")
+  endif()
   # sm_121a, as the other kernel modules build, and the profile's discrete
   # GPUs (D-082).
   set_target_properties(llmp_decode_kernels PROPERTIES
@@ -27,12 +48,12 @@ if(LLMP_CUDA)
   get_target_property(architectures llmp_decode_kernels CUDA_ARCHITECTURES)
   list(JOIN architectures "," architecture_text)
   set_source_files_properties(implementations.cc PROPERTIES COMPILE_DEFINITIONS
-    "LLMP_DECODE_SDK=\"${LLMP_SDK_IDENTITY}\";LLMP_DECODE_TARGET=\"${LLMP_TARGET_TRIPLE}\";LLMP_DECODE_CUDA_ARCHITECTURES=\"${architecture_text}\";LLMP_DECODE_BUILD_TYPE=\"${CMAKE_BUILD_TYPE}\";LLMP_DECODE_SANITIZE=\"${sanitize}\"")
+    "LLMP_DECODE_GGML_TREE=\"${ggml_tree}\";LLMP_DECODE_SDK=\"${LLMP_SDK_IDENTITY}\";LLMP_DECODE_TARGET=\"${LLMP_TARGET_TRIPLE}\";LLMP_DECODE_CUDA_ARCHITECTURES=\"${architecture_text}\";LLMP_DECODE_BUILD_TYPE=\"${CMAKE_BUILD_TYPE}\";LLMP_DECODE_SANITIZE=\"${sanitize}\"")
 
   # And llmpalooza's own code in the module: every file in this directory,
   # hashed at build time into a generated source (module_digest.cmake). A
   # file added here without being listed fails the next configure.
-  set(module_files CMakeLists.txt decode_affine.cu decode_dense.cu decode_mixed.cu decode_mxfp8.cu decode_nvfp4.cu
+  set(module_files CMakeLists.txt decode_affine.cu decode_dense.cu decode_iq1.cu decode_mixed.cu decode_mxfp8.cu decode_nvfp4.cu
                    decode_q8_0.cu decoders.cuh ../device/float_formats.cuh grouped_binding.cc grouped_binding.h grouped_route.cu grouped_route.h implementations.cc implementations.h launch.h
                    module_digest.cmake operand.h products.cc products.h selected_grouped.cc selected_grouped.h selected_products.cc selected_products.h selected_weight.h selected_rows.cc selected_rows.h selected_source.cc selected_source.h templates.cuh)
   file(GLOB present CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"

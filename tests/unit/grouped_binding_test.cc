@@ -122,6 +122,37 @@ TEST(GroupedBindingTest, ScalePresenceFollowsTheFullFormatAndExactOutputCapacity
       de::BindGroupedInto(f.format, std::span(f.parts).first(2), std::span(f.out).first(3)));
 }
 
+TEST(GroupedBindingTest, NativePackedExpertsNeedOnlyConsumedBytes) {
+  for (const auto encoding :
+       {fmt::Encoding::kQ8_0, fmt::Encoding::kQ1_0, fmt::Encoding::kIQ1_M, fmt::Encoding::kNvfp4}) {
+    SCOPED_TRACE(fmt::Info(encoding).name);
+    const fmt::TensorFormat format{.encoding = encoding,
+                                   .layout = encoding == fmt::Encoding::kNvfp4
+                                                 ? fmt::Layout::kGgmlNvfp4Blocks
+                                                 : fmt::Layout::kGgmlBlocks,
+                                   .shape = llmp::ir::ShapeOf({256, 3, 4})};
+    auto matrix = format;
+    matrix.shape = llmp::ir::ShapeOf({256, 3});
+    const auto extents = fmt::PartsOf(matrix);
+    ASSERT_TRUE(extents);
+    ASSERT_EQ(extents->size(), 1U);
+    const auto bytes = (*extents)[0].bytes;
+    ASSERT_LT(bytes, (*extents)[0].readable);
+    std::array<de::PitchedExpertPart, 1> parts{{{Role::kData, 0x10000, 4 * bytes, bytes}}};
+    std::array<de::Operand, 4> out{};
+    ASSERT_TRUE(de::BindGroupedInto(format, parts, out));
+    for (std::size_t e = 0; e != out.size(); ++e) {
+      EXPECT_EQ(reinterpret_cast<std::uintptr_t>(out[e].data), 0x10000 + e * bytes);
+      EXPECT_EQ(out[e].rows, 3U);
+      out[e].pad = 0xFFFFFFFFU;
+    }
+    // An actual missing byte still refuses atomically, independent of padding.
+    --parts[0].bytes;
+    EXPECT_FALSE(de::BindGroupedInto(format, parts, out));
+    for (const auto& op : out) EXPECT_EQ(op.pad, 0xFFFFFFFFU);
+  }
+}
+
 TEST(GroupedBindingTest, AffineExpertArrayBindsDescriptorsWithScalesAndBiases) {
   fmt::TensorFormat format{.encoding = fmt::Encoding::kAffine,
                            .params = {.bits = 4, .group = 32, .scale = fmt::AffineScale::kBF16},

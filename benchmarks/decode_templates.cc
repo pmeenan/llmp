@@ -31,7 +31,8 @@
 // replay's time per launch is reported (JSON lines), with the batches'
 // range. Informational: nothing here selects an implementation.
 //
-//   llmp_decode_templates [--case all|mxfp8|glu|grouped|rows|dense] [--rows 1|16|512]
+//   llmp_decode_templates [--case all|mxfp8|glu|grouped|rows|dense|onebit|onebit_rect] [--rows
+//   1|16|512]
 //                         [--reps 64] [--batches 7]
 
 #include <cuda_runtime.h>
@@ -67,6 +68,7 @@
 #include "ggml.h"
 #include "ir/builder.h"
 #include "ir/op.h"
+#include "kernels/decode/implementations.h"
 #include "kernels/decode/products.h"
 #include "kernels/ggml/executor.h"
 #include "kernels/ggml/fusion.h"
@@ -842,6 +844,108 @@ void Dense(Bench& b) {
     }
   }
 }
+// Explicit operator screen. No tuning entries or model qualification follow.
+// Eight packed copies rotate; the report does not assume they miss in L2.
+void OneBit(Bench& b, bool rectangular) {
+  const std::int64_t k = rectangular ? 768 : 4096;
+  const std::int64_t n = rectangular ? 384 : 4096;
+  for (const auto type : {GGML_TYPE_Q1_0, GGML_TYPE_IQ1_M}) {
+    const auto encoding = type == GGML_TYPE_Q1_0 ? Encoding::kQ1_0 : Encoding::kIQ1_M;
+    const auto f = Format(encoding, Layout::kGgmlBlocks, k, n);
+    const auto decoder = decode::DecoderOf(f).value();
+    const auto bytes = ggml_row_size(type, k) * static_cast<std::size_t>(n);
+    std::vector<std::uint8_t> packed(bytes);
+    std::mt19937 random(20261030);
+    for (auto& byte : packed) byte = static_cast<std::uint8_t>(random());
+    const std::size_t block = type == GGML_TYPE_Q1_0 ? 18 : 56;
+    for (std::size_t offset = 0; offset < bytes; offset += block) {
+      if (type == GGML_TYPE_Q1_0) {
+        packed[offset] = 0x55;
+        packed[offset + 1] = 0x35;
+      } else {
+        constexpr std::uint16_t d = 0x2555;
+        for (std::size_t nibble = 0; nibble < 4; ++nibble) {
+          auto& high = packed[offset + 49 + nibble * 2];
+          high = static_cast<std::uint8_t>((high & 15U) | (((d >> (4 * nibble)) & 15U) << 4U));
+        }
+      }
+    }
+    std::vector<decode::DevicePart> weights;
+    for (int copy = 0; copy < 8; ++copy)
+      weights.push_back({PartRole::kData, b.Upload(packed), bytes});
+    std::println(
+        R"({{"kind":"packed_onebit","encoding":"{}","k":{},"n":{},"weight_bytes":{},"copies":8,"expanded_weight_bytes":0}})",
+        format::Info(encoding).name, k, n, bytes);
+    for (const std::int64_t rows : {1, 4, 16, 64, 256}) {
+      if (!b.RowsEnabled(rows)) continue;
+      const auto inputs = Normal(static_cast<std::size_t>(k * rows), 17);
+      auto* x = b.Upload(inputs);
+      auto* y = Pointer<float>(b.Allocate(static_cast<std::uint64_t>(n * rows * 4)));
+      const auto product = [&](std::size_t r) {
+        return decode::Product{
+            .weight = {.format = f, .parts = std::span(weights).subspan(r % 8, 1)},
+            .outputs = static_cast<std::uint64_t>(n),
+            .x = x,
+            .rows = static_cast<std::uint64_t>(rows),
+            .x_stride = static_cast<std::uint64_t>(k),
+            .y = y,
+            .y_stride = static_cast<std::uint64_t>(n)};
+      };
+      std::vector<std::string> names;
+      std::vector<Bench::Replay> arms;
+      for (const auto t :
+           {decode::Template::kVector, decode::Template::kMatrixFma, decode::Template::kMatrix}) {
+        if ((t == decode::Template::kVector && rows > 16) ||
+            (t == decode::Template::kMatrix && !decode::DecoderHasMma(decoder)))
+          continue;
+        auto replay = b.Ours([&](void* stream, std::size_t r) {
+          return t == decode::Template::kVector
+                     ? decode::RunVector(product(r), stream)
+                     : decode::RunMatrix(product(r),
+                                         t == decode::Template::kMatrix ? decode::MatrixPath::kMma
+                                                                        : decode::MatrixPath::kFma,
+                                         stream);
+        });
+        replay();
+        Cuda(cudaDeviceSynchronize(), "onebit correctness");
+        std::vector<float> got(static_cast<std::size_t>(n * rows));
+        Cuda(cudaMemcpy(got.data(), y, got.size() * sizeof(float), cudaMemcpyDeviceToHost),
+             "onebit output");
+        // Pinned CPU decoder and F64 dot products for nonadjacent sampled
+        // outputs, at the first and last input rows. Unit tests cover all outputs.
+        std::vector<float> decoded(static_cast<std::size_t>(k));
+        const auto* traits = ggml_get_type_traits(type);
+        if (!traits || !traits->to_float) Die("missing pinned CPU decoder");
+        for (const std::int64_t row : {std::int64_t{0}, rows - 1}) {
+          for (const std::int64_t out : {std::int64_t{0}, n / 3, n - 1}) {
+            traits->to_float(packed.data() + static_cast<std::size_t>(out) * ggml_row_size(type, k),
+                             decoded.data(), k);
+            double sum = 0, abs = 0, wabs = 0;
+            for (std::int64_t i = 0; i < k; ++i) {
+              const double w = decoded[static_cast<std::size_t>(i)];
+              const double p = w * inputs[static_cast<std::size_t>(row * k + i)];
+              sum += p;
+              abs += std::abs(p);
+              wabs += std::abs(w);
+            }
+            const double ku = static_cast<double>(k + 4) * 0x1p-24;
+            const double tolerance =
+                ku / (1 - ku) + (t == decode::Template::kMatrix ? 0x1p-11 : 0.0);
+            const double bound = tolerance * abs + 0x1p-24 * wabs;
+            const double value = got[static_cast<std::size_t>(row * n + out)];
+            if (!std::isfinite(value) || std::abs(value - sum) > bound)
+              Die("onebit CPU oracle bound failed");
+          }
+        }
+        names.push_back(decode::ImplementationName({.tmpl = t, .gate = decoder, .up = decoder}));
+        arms.push_back(std::move(replay));
+      }
+      b.Report("onebit", std::format("{} K{} N{}", decode::DecoderName(decoder), k, n), rows, names,
+               arms);
+    }
+  }
+}
+
 std::string_view Case(int argc, char** argv) {
   for (int i = 1; i + 1 < argc; ++i)
     if (std::string_view(argv[i]) == "--case") return argv[i + 1];
@@ -868,7 +972,8 @@ int Flag(int argc, char** argv, std::string_view name, int fallback) {
 int main(int argc, char** argv) {
   const auto selected = Case(argc, argv);
   if (selected != "all" && selected != "mxfp8" && selected != "glu" && selected != "grouped" &&
-      selected != "rows" && selected != "dense")
+      selected != "rows" && selected != "dense" && selected != "onebit" &&
+      selected != "onebit_rect")
     Die("unknown --case");
   const int reps = Flag(argc, argv, "--reps", 64), batches = Flag(argc, argv, "--batches", 7);
   const int rows = Flag(argc, argv, "--rows", 0);
@@ -887,5 +992,6 @@ int main(int argc, char** argv) {
   if (selected == "all" || selected == "grouped") Grouped(b);
   if (selected == "all" || selected == "rows") Rows(b);
   if (selected == "all" || selected == "dense") Dense(b);
+  if (selected == "onebit" || selected == "onebit_rect") OneBit(b, selected == "onebit_rect");
   std::_Exit(0);  // the process ends; its GPU resources go with it
 }

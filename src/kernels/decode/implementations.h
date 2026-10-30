@@ -3,7 +3,7 @@
 
 // The decode module's entries in the implementation registry (D-053,
 // D-108; execution/registry.h), CUDA builds only: every template over
-// every decoder, named
+// every decoder that supports its arithmetic, named
 //
 //   llmp.decode.<template>.<encoding>.<layout>
 //
@@ -19,8 +19,9 @@
 // matrix path, on devices with or without a native kernel for the
 // encoding); no expansion; row-invariant and capturable. vector and
 // vector_glu take 1 to 16 rows, matrix and matrix_fma 1 to
-// kMaxMatrixRows; matrix and grouped need BF16 mma.sync
-// (sm_80 on); K is a multiple of the decoder's segment, blocks and scale
+// kMaxMatrixRows; matrix and MMA grouped need BF16 mma.sync
+// (sm_80 on); F32-only decoders expose matrix_fma and F32 grouped instead.
+// K is a multiple of the decoder's segment, blocks and scale
 // atoms (DecoderKMultiple). Each accepts only the device architectures the
 // build has SASS for (CompiledFor), K below 2^30 and N below 2^31.
 //

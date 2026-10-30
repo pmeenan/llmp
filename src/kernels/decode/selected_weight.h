@@ -28,6 +28,10 @@ inline bool NativeType(StorageType type, const format::TensorFormat& f) {
       return type == StorageType::kQ8_0;
     case format::Encoding::kNvfp4:
       return type == StorageType::kNvfp4;
+    case format::Encoding::kQ1_0:
+      return type == StorageType::kQ1_0;
+    case format::Encoding::kIQ1_M:
+      return type == StorageType::kIq1M;
     default:
       return false;
   }

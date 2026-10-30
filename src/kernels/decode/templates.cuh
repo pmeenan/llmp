@@ -24,7 +24,8 @@
 //              whatever its tile, so it is row-invariant too.
 //   MatrixFma  the same tiles in F32 shared memory, F32 FMA: devices
 //              without mma.sync, and exact-input checks.
-//   Grouped    Matrix's tiles over an expert's rows: a block per 64
+//   Grouped    Matrix's tiles (MatrixFma for F32-only decoders) over an
+//              expert's rows: a block per 64
 //              outputs and expert, its pairs [offsets[e], offsets[e + 1])
 //              of a worklist sorted by expert gathered from x and
 //              scattered to y, 16 or 64 a tile; each expert's operand from
@@ -534,9 +535,11 @@ Status LaunchGrouped(const Args& a, Stream stream) {
   auto* s = static_cast<cudaStream_t>(stream);
   const dim3 grid(Blocks(a.outputs, kTileN), a.experts_count);
   if (a.tile_rows == 16) {
-    TileKernel<D, 16, true, true><<<grid, kTileThreads, 0, s>>>(a);
+    TileKernel<D, 16, !std::is_same_v<typename D::Mma, float>, true>
+        <<<grid, kTileThreads, 0, s>>>(a);
   } else {
-    TileKernel<D, 64, true, true><<<grid, kTileThreads, 0, s>>>(a);
+    TileKernel<D, 64, !std::is_same_v<typename D::Mma, float>, true>
+        <<<grid, kTileThreads, 0, s>>>(a);
   }
   return Launched("llmp.decode.grouped");
 }
@@ -552,7 +555,11 @@ constexpr DecoderKernels KernelsOf() {
   DecoderKernels k;
   k.by_template[static_cast<int>(Template::kVector)] = &LaunchVector<D>;
   k.by_template[static_cast<int>(Template::kVectorGlu)] = &LaunchVectorGlu<D, D>;
-  k.by_template[static_cast<int>(Template::kMatrix)] = &LaunchMatrix<D, true>;
+  // F32-only decoders never instantiate a narrowing MMA path. Their
+  // grouped products use the very same F32 tile loop as MatrixFma.
+  if constexpr (!std::is_same_v<typename D::Mma, float>) {
+    k.by_template[static_cast<int>(Template::kMatrix)] = &LaunchMatrix<D, true>;
+  }
   k.by_template[static_cast<int>(Template::kMatrixFma)] = &LaunchMatrix<D, false>;
   k.by_template[static_cast<int>(Template::kGrouped)] = &LaunchGrouped<D>;
   k.by_template[static_cast<int>(Template::kRows)] = &LaunchRows<D>;

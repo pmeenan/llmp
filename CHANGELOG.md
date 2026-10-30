@@ -24,6 +24,9 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Shared packed Q1_0 and IQ1_M decoder products, expert tiles and row gathers;
+  IQ1_M keeps F32 arithmetic to preserve values beyond F16 range. Weights
+  stay compressed and no checkpoint qualification is implied.
 - BF16 HC preparation accepts additional widths and stream counts through
   a funded scalar path, preserving protected-owner fallback and qualified
   vector kernels ([scope and checks](docs/experiments/hc-preparation/RESULTS.md)).

@@ -198,8 +198,8 @@ std::expected<std::array<PitchedExpertPart, format::PartList::kMax>, Failure> Pa
       if (e > (UINT64_MAX - out[i].address) / out[i].matrix_pitch)
         return Reject("grouped part pitch overflow");
       const auto address = out[i].address + e * out[i].matrix_pitch;
-      if (part->readable > UINT64_MAX - address ||
-          overlaps(AddressOf(y), y.bytes, address, part->readable))
+      if (part->bytes > UINT64_MAX - address ||
+          overlaps(AddressOf(y), y.bytes, address, part->bytes))
         return Reject("grouped output overlaps source bytes");
     }
   }

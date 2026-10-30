@@ -60,6 +60,10 @@ constexpr std::array<DecoderRow, static_cast<std::size_t>(DecoderId::kCount)> kD
      "bf16", 8},
     {DecoderId::kAffineSplit, Encoding::kAffine, Layout::kSplit, "affine.split", kSegment, "bf16",
      8},
+    {DecoderId::kQ1_0Blocks, Encoding::kQ1_0, Layout::kGgmlBlocks, "q1_0.ggml_blocks", kQ1_0Block,
+     "f16", 2},
+    {DecoderId::kIq1MBlocks, Encoding::kIQ1_M, Layout::kGgmlBlocks, "iq1_m.ggml_blocks", kIq1MBlock,
+     "f32", 2},
 }};
 
 constexpr bool InIdOrder() {
@@ -89,8 +93,8 @@ bool Aligned(const void* p, std::uint64_t alignment) {
 }
 
 const DecoderKernels* KernelsFor(DecoderId id) {
-  for (const DecoderKernels* k :
-       {DenseKernels(id), Q8_0Kernels(id), Nvfp4Kernels(id), Mxfp8Kernels(id), AffineKernels(id)}) {
+  for (const DecoderKernels* k : {DenseKernels(id), Iq1Kernels(id), Q8_0Kernels(id),
+                                  Nvfp4Kernels(id), Mxfp8Kernels(id), AffineKernels(id)}) {
     if (k != nullptr) {
       return k;
     }
@@ -134,6 +138,7 @@ format::Encoding DecoderEncoding(DecoderId id) { return Row(id).encoding; }
 format::Layout DecoderLayout(DecoderId id) { return Row(id).layout; }
 std::uint32_t DecoderKMultiple(DecoderId id) { return Row(id).k_multiple; }
 std::string_view DecoderMmaElement(DecoderId id) { return Row(id).mma; }
+bool DecoderHasMma(DecoderId id) { return Row(id).mma != "f32"; }
 
 std::expected<Operand, std::string> OperandOf(const Weight& weight) {
   const format::TensorFormat& f = weight.format;
@@ -298,7 +303,9 @@ Status RunMatrix(const Product& p, MatrixPath path, Stream stream) {
   a.y_stride = p.y_stride;
   a.tile_rows = static_cast<std::uint32_t>(tile);
   const Template t = path == MatrixPath::kMma ? Template::kMatrix : Template::kMatrixFma;
-  return LauncherFor(*DecoderOf(p.weight.format), t)(a, stream);
+  const auto launch = LauncherFor(*DecoderOf(p.weight.format), t);
+  if (launch == nullptr) return Refused("matrix: decoder does not support this arithmetic");
+  return launch(a, stream);
 }
 
 Status RunVectorGlu(const GluProduct& p, Stream stream) {

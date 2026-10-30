@@ -27,7 +27,7 @@ enum class Template : std::uint8_t {
   kVectorGlu,  // the same over a gate and an up weight, then a GLU
   kMatrix,     // tiles decoded to shared memory, mma.sync
   kMatrixFma,  // the same tiles, F32 FMA
-  kGrouped,    // tiles of an expert's rows from a sorted worklist, mma.sync
+  kGrouped,    // expert tiles; MMA when supported, otherwise F32 FMA
   kRows,       // rows gathered by index, decoded to F32
   kCount
 };
@@ -81,6 +81,7 @@ struct DecoderKernels {
 
 // Each per-encoding unit's decoders (null for another unit's).
 const DecoderKernels* DenseKernels(DecoderId id);   // decode_dense.cu: BF16, F16
+const DecoderKernels* Iq1Kernels(DecoderId id);     // decode_iq1.cu: Q1_0, IQ1_M
 const DecoderKernels* Q8_0Kernels(DecoderId id);    // decode_q8_0.cu
 const DecoderKernels* Nvfp4Kernels(DecoderId id);   // decode_nvfp4.cu
 const DecoderKernels* Mxfp8Kernels(DecoderId id);   // decode_mxfp8.cu
