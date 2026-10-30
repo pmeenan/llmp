@@ -3,6 +3,11 @@
 
 # Qwen3.8 MXFP8 vector scheduling — 2026-09-30
 
+The exact-shape dispatch below is historical. The [U7a capability
+screen](../mxfp8-schedule-capability/README.md) replaces it with named schedules
+and a GB10 CTA/column-class preference, preserving the original measured
+schedules and qualifying bounded non-reference shapes.
+
 Small-output MXFP8 products benefit from more independent warps and fewer
 rows per warp. A bounded GB10 schedule transfer improves the original
 128K, 512-output trial by 0.8% with the prefix head and 1.3% with the

@@ -673,7 +673,8 @@ ggml_tensor* MoeGemvSwiglu(ggml_context* context, ggml_tensor* weights, ggml_ten
 
 bool IsMoeGemvSwiglu(const ggml_tensor* node) { return node != nullptr && node->src[3] != nullptr; }
 
-std::expected<void, KernelFailure> CheckMxfp8MulMatVec(const ggml_tensor* node) {
+std::expected<void, KernelFailure> CheckMxfp8MulMatVec(const ggml_tensor* node,
+                                                       Mxfp8VecSchedule schedule) {
   if (auto checked = CheckCustom(node, LlmpOp::kMxfp8MulMatVec, 3); !checked) {
     return checked;
   }
@@ -688,15 +689,29 @@ std::expected<void, KernelFailure> CheckMxfp8MulMatVec(const ggml_tensor* node) 
     return Rejected("F32 activations and output, matrices");
   }
   const std::int64_t t = x->ne[1];
+  switch (schedule) {
+    case Mxfp8VecSchedule::kDefault:
+      break;
+    case Mxfp8VecSchedule::kRows1Warps4:
+    case Mxfp8VecSchedule::kRows2Warps4:
+    case Mxfp8VecSchedule::kRows4Warps4:
+      if (t > kMxfp8VecColumns) return Rejected("the named narrow schedule takes up to 8 columns");
+      break;
+    default:
+      return Rejected("unknown MXFP8 vector schedule");
+  }
   if (x->ne[0] != codes->ne[0] || node->ne[0] != codes->ne[1] || node->ne[1] != t ||
       t > kMxfp8VecWaveColumns) {
     return Rejected("y[n, t] = W[n, k] x[k, t] for at most 16 columns");
   }
+  // The checked matrices above have positive extents.
+  const auto grid_padding = Mxfp8VecGridPadding(schedule, static_cast<std::uint64_t>(t),
+                                                static_cast<std::uint64_t>(codes->ne[1]));
   // The kernel reads x in 16-byte vectors along each column.
-  // The kernel's grid counts rows in int, 8 a block.
+  // Grid rounding uses signed int and the concrete schedule's rows per block.
   if (x->nb[0] != sizeof(float) || x->nb[1] % 16 != 0 || !Aligned(x, 16) || !Packed(node) ||
       !Aligned(node, sizeof(float)) || std::cmp_greater(x->nb[1] / sizeof(float), kInt32Max) ||
-      std::cmp_greater(codes->ne[1], kInt32Max - 8)) {
+      std::cmp_greater(codes->ne[1], kInt32Max - grid_padding)) {
     return Rejected("x columns 16-byte aligned at 16-byte strides, and a packed, aligned output");
   }
   if (!AllCurrent({node, codes, scales, x}) || !Disjoint(node, codes, false) ||

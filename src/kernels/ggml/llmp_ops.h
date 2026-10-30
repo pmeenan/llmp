@@ -363,7 +363,31 @@ bool UsesGemvBf16Vector(const ggml_tensor* node);
 // the caller builds them within the table (the n-gram hash over the
 // offsets and sizes the stored spec's side.ngram holds); the kernel writes NaN for
 // an id outside the table rather than read out of bounds.
-std::expected<void, KernelFailure> CheckMxfp8MulMatVec(const ggml_tensor* node);
+enum class Mxfp8VecSchedule { kDefault, kRows1Warps4, kRows2Warps4, kRows4Warps4 };
+// Both launch helpers round N with signed (N + (warps * rows_per_warp - 1)).
+// Admission must reserve only the padding of the concrete launch, including
+// the default wide dispatch's N classes. Call after validating the schedule.
+constexpr std::uint64_t Mxfp8VecGridPadding(Mxfp8VecSchedule schedule, std::uint64_t columns,
+                                            std::uint64_t outputs) {
+  switch (schedule) {
+    case Mxfp8VecSchedule::kRows1Warps4:
+      return 4 * 1 - 1;
+    case Mxfp8VecSchedule::kRows2Warps4:
+      return 4 * 2 - 1;
+    case Mxfp8VecSchedule::kRows4Warps4:
+      return 4 * 4 - 1;
+    case Mxfp8VecSchedule::kDefault:
+      if (columns == 1) return 8 * 1 - 1;
+      if (columns <= 4) return 8 * 4 - 1;
+      if (columns <= 8) return 8 * 2 - 1;
+      if (outputs >= 4096) return 16 * 2 - 1;
+      if (outputs >= 256) return 4 * 4 - 1;  // Also 8 * 2 for N >= 2048.
+      return 4 * 1 - 1;
+  }
+  return 0;
+}
+std::expected<void, KernelFailure> CheckMxfp8MulMatVec(
+    const ggml_tensor* node, Mxfp8VecSchedule schedule = Mxfp8VecSchedule::kDefault);
 std::expected<void, KernelFailure> CheckNvfp4Rows(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckQRows(const ggml_tensor* node);
 // Packed F32 rows of at most 2^31 - 1 values into a packed I32 row of one
@@ -559,7 +583,9 @@ std::expected<void, KernelFailure> CheckMoeGemv(const ggml_tensor* node);
 // draws scratch; the product needs the context's cuBLAS handle and writes
 // its workspace.
 class LaunchContext;
-std::expected<void, KernelFailure> RunMxfp8MulMatVec(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunMxfp8MulMatVec(
+    LaunchContext& launch, ggml_tensor* node,
+    Mxfp8VecSchedule schedule = Mxfp8VecSchedule::kDefault);
 std::expected<void, KernelFailure> RunNvfp4Rows(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunQRows(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunArgmax(LaunchContext& launch, ggml_tensor* node);

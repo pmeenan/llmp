@@ -594,6 +594,36 @@ LLMP_GGML_RECIPE("llmp.mxfp8.mul_mat_vec", llmp::ir::Primitive(llmp::ir::Op::kMa
                  1, ([](ConstNodes n) { return CheckMxfp8MulMatVec(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunMxfp8MulMatVec(launch, n[0]); }))
 
+LLMP_GGML_RECIPE("llmp.mxfp8.mul_mat_vec.r1_w4", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+                 "Mxfp8Gemv<columns 1-8, rows 1, warps 4>; ordered F32 sums and PDL; "
+                 "GB10 CTA-occupancy preference, all valid K/N; schedule policy v1",
+                 1, ([](ConstNodes n) {
+                   return CheckMxfp8MulMatVec(n[0], Mxfp8VecSchedule::kRows1Warps4);
+                 }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunMxfp8MulMatVec(launch, n[0], Mxfp8VecSchedule::kRows1Warps4);
+                 }))
+
+LLMP_GGML_RECIPE("llmp.mxfp8.mul_mat_vec.r2_w4", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+                 "Mxfp8Gemv<columns 1-8, rows 2, warps 4>; ordered F32 sums and PDL; "
+                 "GB10 CTA-occupancy preference, all valid K/N; schedule policy v1",
+                 1, ([](ConstNodes n) {
+                   return CheckMxfp8MulMatVec(n[0], Mxfp8VecSchedule::kRows2Warps4);
+                 }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunMxfp8MulMatVec(launch, n[0], Mxfp8VecSchedule::kRows2Warps4);
+                 }))
+
+LLMP_GGML_RECIPE("llmp.mxfp8.mul_mat_vec.r4_w4", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+                 "Mxfp8Gemv<columns 1-8, rows 4, warps 4>; ordered F32 sums and PDL; "
+                 "GB10 CTA-occupancy preference, all valid K/N; schedule policy v1",
+                 1, ([](ConstNodes n) {
+                   return CheckMxfp8MulMatVec(n[0], Mxfp8VecSchedule::kRows4Warps4);
+                 }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunMxfp8MulMatVec(launch, n[0], Mxfp8VecSchedule::kRows4Warps4);
+                 }))
+
 LLMP_GGML_RECIPE("llmp.nvfp4.get_rows", llmp::ir::Primitive(llmp::ir::Op::kGetRows),
                  "Nvfp4RowsKernel: a block an id, a thread a value", 1,
                  ([](ConstNodes n) { return CheckNvfp4Rows(n[0]); }),

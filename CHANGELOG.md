@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- MXFP8 vector products select named schedules by CTA and column class,
+  replacing one model's dimension selector while preserving measured-rank
+  priority ([bounded correctness and schedule screens](docs/experiments/mxfp8-schedule-capability/README.md)).
+
 - MCG EXL3 integer 2/3-bit weights have native packed GEMM, multi-GEMM,
   GEMV and reconstruction paths, with rate-specific occupancy and unchanged
   higher-rate tuning ([bounded operator results](docs/experiments/m35-exl3-lowbits/README.md)).

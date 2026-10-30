@@ -17,13 +17,14 @@ namespace ir = llmp::ir;
 using ex::Registry;
 using llmp::format::Encoding;
 using llmp::format::Layout;
-ex::Implementation Capable(std::string name, ex::Capability capability) {
+ex::Implementation Capable(std::string name, ex::Capability capability, std::uint32_t version = 1) {
   return {.name = std::move(name),
           .operation = capability.op,
           .source = "test",
           .revision = "test",
           .build = "test",
           .variant = "test",
+          .version = version,
           .capability = capability};
 }
 TEST(GgmlMeasuredRanksTest, DeviceRanksRequireEveryMeasuredFactAndUnbatchedOperands) {
@@ -58,23 +59,27 @@ TEST(GgmlMeasuredRanksTest, DeviceRanksRequireEveryMeasuredFactAndUnbatchedOpera
                               .device_class = record.device_class,
                               .device_model = record.device_model,
                               .multiprocessors = record.multiprocessors};
-    ASSERT_EQ(ex::DeviceRank(query, record.implementation, data.records), 0U);
+    ASSERT_EQ(ex::DeviceRank(query, record.implementation, data.records, record.version), 0U);
     EXPECT_FALSE(ex::DeviceRank(query, "fake.unmeasured", data.records));
+    EXPECT_FALSE(
+        ex::DeviceRank(query, record.implementation, data.records, record.version == 1 ? 2U : 1U));
     auto registry =
-        Registry::Create({Capable(std::string(record.implementation), {.op = record.op}),
-                          Capable("fake.alternative", {.op = record.op, .priority = 100})},
-                         ex::RankData{{record}})
+        Registry::Create(
+            {Capable(std::string(record.implementation), {.op = record.op}, record.version),
+             Capable("fake.alternative", {.op = record.op, .priority = 100})},
+            ex::RankData{{record}})
             .value();
     const auto unranked =
-        Registry::Create({Capable(std::string(record.implementation), {.op = record.op}),
-                          Capable("fake.alternative", {.op = record.op, .priority = 100})})
+        Registry::Create(
+            {Capable(std::string(record.implementation), {.op = record.op}, record.version),
+             Capable("fake.alternative", {.op = record.op, .priority = 100})})
             .value();
     EXPECT_EQ(unranked.at(ex::Candidates(unranked, query).front()).name, "fake.alternative");
     EXPECT_EQ(registry.at(ex::Candidates(registry, query).front()).name, record.implementation);
     const auto original = query;
     const auto original_operands = operands;
     const auto misses = [&] {
-      EXPECT_FALSE(ex::DeviceRank(query, record.implementation, data.records));
+      EXPECT_FALSE(ex::DeviceRank(query, record.implementation, data.records, record.version));
       query = original;
       operands = original_operands;
     };
@@ -101,17 +106,19 @@ TEST(GgmlMeasuredRanksTest, DeviceRanksRequireEveryMeasuredFactAndUnbatchedOpera
     auto block_rows_record = record;
     ++block_rows_record.params.block_rows;
     const auto block_rows_registry =
-        Registry::Create({Capable(std::string(record.implementation), {.op = record.op}),
-                          Capable("fake.alternative", {.op = record.op, .priority = 100})},
-                         ex::RankData{{block_rows_record}})
+        Registry::Create(
+            {Capable(std::string(record.implementation), {.op = record.op}, record.version),
+             Capable("fake.alternative", {.op = record.op, .priority = 100})},
+            ex::RankData{{block_rows_record}})
             .value();
     EXPECT_NE(block_rows_registry.RankDigest(), registry.RankDigest());
     auto block_cols_record = record;
     ++block_cols_record.params.block_cols;
     const auto block_cols_registry =
-        Registry::Create({Capable(std::string(record.implementation), {.op = record.op}),
-                          Capable("fake.alternative", {.op = record.op, .priority = 100})},
-                         ex::RankData{{block_cols_record}})
+        Registry::Create(
+            {Capable(std::string(record.implementation), {.op = record.op}, record.version),
+             Capable("fake.alternative", {.op = record.op, .priority = 100})},
+            ex::RankData{{block_cols_record}})
             .value();
     EXPECT_NE(block_cols_registry.RankDigest(), registry.RankDigest());
     ++operands[0].stacked;
@@ -124,7 +131,7 @@ TEST(GgmlMeasuredRanksTest, DeviceRanksRequireEveryMeasuredFactAndUnbatchedOpera
     }
     query.rows = record.rows_max;
     if (product) operands[1].ne[1] = record.rows_max;
-    EXPECT_EQ(ex::DeviceRank(query, record.implementation, data.records), 0U);
+    EXPECT_EQ(ex::DeviceRank(query, record.implementation, data.records, record.version), 0U);
     query = original;
     operands = original_operands;
     ++query.k;

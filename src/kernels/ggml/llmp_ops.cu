@@ -669,7 +669,7 @@ void LaunchGemvSchedule(const ggml_tensor* node, cudaStream_t stream) {
   const int n = static_cast<int>(codes->ne[1]);
   const int k = static_cast<int>(codes->ne[0]);
   const int per_block = kWarps * kRows;
-  const dim3 grid(static_cast<unsigned>((n + per_block - 1) / per_block));
+  const dim3 grid(static_cast<unsigned>((n + (per_block - 1)) / per_block));
   ggml_cuda_kernel_launch(Mxfp8Gemv<kColumns, kRows, kWarps>,
                           ggml_cuda_kernel_launch_params(grid, dim3(kWarps * 32), 0, stream),
                           static_cast<const std::uint8_t*>(codes->data),
@@ -685,7 +685,7 @@ void LaunchGemvWideKernel(K kernel, const ggml_tensor* node, cudaStream_t stream
   const int n = static_cast<int>(codes->ne[1]);
   const int k = static_cast<int>(codes->ne[0]);
   const int per_block = kWarps * kRows;
-  const dim3 grid(static_cast<unsigned>((n + per_block - 1) / per_block));
+  const dim3 grid(static_cast<unsigned>((n + (per_block - 1)) / per_block));
   ggml_cuda_kernel_launch(kernel,
                           ggml_cuda_kernel_launch_params(grid, dim3(kWarps * 32), 0, stream),
                           static_cast<const std::uint8_t*>(codes->data),
@@ -713,65 +713,57 @@ void LaunchGemvWideColumns(const ggml_tensor* node, cudaStream_t stream) {
 }
 
 template <int kColumns>
-void LaunchGemv(const ggml_tensor* node, cudaStream_t stream, bool gb10) {
-  if constexpr (kColumns > 1) {
-    const auto* codes = node->src[0];
-    if (gb10 && codes->ne[0] == 2560) {
-      if (codes->ne[1] == 48) {
-        // The 48-output beta/alpha products have too few CTAs at the
-        // wider row grouping. Measured for every multi-row column count.
-        LaunchGemvSchedule<kColumns, 1, 4>(node, stream);
-        return;
-      }
-      if (codes->ne[1] == 512 || codes->ne[1] == 640) {
-        if constexpr (kColumns == 3 || kColumns == 4) {
-          LaunchGemvSchedule<kColumns, 2, 4>(node, stream);
-          return;
-        } else if constexpr (kColumns == 5 || kColumns == 7) {
-          LaunchGemvSchedule<kColumns, 4, 4>(node, stream);
-          return;
-        }
-      }
-    }
+void LaunchGemv(const ggml_tensor* node, cudaStream_t stream, Mxfp8VecSchedule schedule) {
+  switch (schedule) {
+    case Mxfp8VecSchedule::kRows1Warps4:
+      LaunchGemvSchedule<kColumns, 1, 4>(node, stream);
+      return;
+    case Mxfp8VecSchedule::kRows2Warps4:
+      LaunchGemvSchedule<kColumns, 2, 4>(node, stream);
+      return;
+    case Mxfp8VecSchedule::kRows4Warps4:
+      LaunchGemvSchedule<kColumns, 4, 4>(node, stream);
+      return;
+    default:
+      break;
   }
-  // Original scheduling for one-row decode, other shapes and devices.
   constexpr int kRows = kColumns == 1 ? 1 : (kColumns <= 4 ? 4 : 2);
   LaunchGemvSchedule<kColumns, kRows, 8>(node, stream);
 }
 
 }  // namespace
 
-std::expected<void, KernelFailure> RunMxfp8MulMatVec(LaunchContext& launch, ggml_tensor* node) {
-  if (auto checked = CheckMxfp8MulMatVec(node); !checked) {
+std::expected<void, KernelFailure> RunMxfp8MulMatVec(LaunchContext& launch, ggml_tensor* node,
+                                                     Mxfp8VecSchedule schedule) {
+  if (auto checked = CheckMxfp8MulMatVec(node, schedule); !checked) {
     return checked;
   }
-  const bool gb10 = ggml_cuda_info().devices[launch.device()].cc == 1210;
-  return launch.Run(base::Bytes(0), [node, gb10](ggml_backend_cuda_context& context) {
+  return launch.Run(base::Bytes(0), [node, schedule](ggml_backend_cuda_context& context) {
     cudaStream_t stream = context.stream();
     switch (node->src[2]->ne[1]) {
       case 1:
-        LaunchGemv<1>(node, stream, gb10);
+        LaunchGemv<1>(node, stream, schedule);
         break;
       case 2:
-        LaunchGemv<2>(node, stream, gb10);
+        LaunchGemv<2>(node, stream, schedule);
         break;
       case 3:
-        LaunchGemv<3>(node, stream, gb10);
+        LaunchGemv<3>(node, stream, schedule);
         break;
       case 4:
-        LaunchGemv<4>(node, stream, gb10);
+        LaunchGemv<4>(node, stream, schedule);
         break;
       case 5:
-        LaunchGemv<5>(node, stream, gb10);
+        LaunchGemv<5>(node, stream, schedule);
         break;
       case 6:
-        LaunchGemv<6>(node, stream, gb10);
+        LaunchGemv<6>(node, stream, schedule);
         break;
       case 7:
-        LaunchGemv<7>(node, stream, gb10);
+        LaunchGemv<7>(node, stream, schedule);
         break;
       case 8:
-        LaunchGemv<8>(node, stream, gb10);
+        LaunchGemv<8>(node, stream, schedule);
         break;
       default:
         if (node->src[2]->ne[1] <= 12) {

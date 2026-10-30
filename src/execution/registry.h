@@ -185,6 +185,10 @@ struct Capability {
   // (views, reshapes, permutes) and values the step returns or keeps then
   // read a compact copy, which the planner makes.
   bool pitched_output = false;
+  // Performance preference among legal schedules; never changes admission.
+  // Explicit and device measured ranks take precedence. The implementation
+  // variant/source identity covers the policy, as for accepts/rung_for.
+  std::uint16_t (*priority_for)(const CapabilityQuery&) = nullptr;
 };
 
 // An output's format in a capability query: the operand at this index

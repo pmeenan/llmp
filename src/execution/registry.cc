@@ -101,6 +101,7 @@ std::string CapabilityText(const Capability& c) {
   if (c.needs_state_span) text += "; needs contiguous state span";
   if (c.expands) text += "; concrete expansion predicate";
   if (c.fusion_needs_measurement) text += "; automatic fusion requires measurement";
+  if (c.priority_for) text += "; concrete workload priority";
   if (c.rung_for) text += "; concrete operand rung";
   if (c.product_arithmetic) text += "; authenticated product arithmetic recipe";
   if (c.pitched_output) text += "; output 0 at source 0's row pitch";
@@ -546,7 +547,9 @@ RankedCandidate RankCandidate(const Registry& registry, const CapabilityQuery& q
           .measured = rank != query.measured.end() ? std::uint64_t{rank->rank}
                       : device_rank                ? (std::uint64_t{1} << 32U) + *device_rank
                                                    : ~std::uint64_t{0},
-          .priority = implementation.capability->priority,
+          .priority = implementation.capability->priority_for
+                          ? implementation.capability->priority_for(query)
+                          : implementation.capability->priority,
           .preferred = std::ranges::contains(query.preferred, implementation.name),
           .name = implementation.name};
 }

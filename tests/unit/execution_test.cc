@@ -642,6 +642,40 @@ ex::RankData SyntheticRanks() {
             .rank = 1}}};
 }
 
+TEST(CapabilityTest, WorkloadPriorityPreservesAdmissionAndYieldsToMeasuredRanks) {
+  const auto op = ir::Primitive(ir::Op::kMatMul);
+  auto preferred = Capable("test.alternate", {.op = op, .priority = 0});
+  const auto before = ex::IdentityOf(preferred);
+  preferred.capability->priority_for =
+      +[](const ex::CapabilityQuery& q) -> std::uint16_t { return q.multiprocessors ? 10 : 0; };
+  EXPECT_NE(before, ex::IdentityOf(preferred));
+  const std::vector declarations{Capable("test.product", {.op = op, .priority = 5}), preferred};
+  const auto registry = Registry::Create(declarations).value();
+  const std::array operands{
+      ex::OperandFormat{
+          .operand = 0, .encoding = Encoding::kF32, .layout = Layout::kDense, .ne = {16, 32, 1, 1}},
+      ex::OperandFormat{
+          .operand = 1, .encoding = Encoding::kF32, .layout = Layout::kDense, .ne = {16, 1, 1, 1}}};
+  ex::CapabilityQuery q{.op = op,
+                        .operands = operands,
+                        .rows = 1,
+                        .k = 16,
+                        .n = 32,
+                        .arch = 7,
+                        .device_class = "test.device",
+                        .device_model = "test model"};
+  EXPECT_EQ(Names(registry, ex::Candidates(registry, q)).front(), "test.product");
+  q.multiprocessors = 9;
+  EXPECT_EQ(Names(registry, ex::Candidates(registry, q)).front(), "test.alternate");
+  const auto measured_registry = Registry::Create(declarations, SyntheticRanks()).value();
+  EXPECT_EQ(Names(measured_registry, ex::Candidates(measured_registry, q)).front(), "test.product");
+  const std::array measured{ex::MeasuredRank{"test.alternate", 1}};
+  q.measured = measured;
+  EXPECT_EQ(Names(measured_registry, ex::Candidates(measured_registry, q)).front(),
+            "test.alternate");
+  EXPECT_EQ(ex::Candidates(measured_registry, q).size(), 2U);
+}
+
 TEST(PlanRegistryTest, BackendRanksAreOwnedExplicitAndPartOfTheRegistryIdentity) {
   const auto declarations =
       std::vector{Capable("test.product", {.op = ir::Primitive(ir::Op::kMatMul)})};

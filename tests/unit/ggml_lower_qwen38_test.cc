@@ -1979,3 +1979,84 @@ TEST(GgmlLowerQwen38Test, GdnGatesCapabilityUsesRepresentableShapes) {
   EXPECT_FALSE(kg::GdnGatesShapeFits(1, max_values + 1));
   EXPECT_FALSE(kg::GdnGatesShapeFits(max_values, 2));
 }
+
+TEST(GgmlLowerQwen38Test, Mxfp8GridBoundsFollowTheConcreteSchedule) {
+  using Schedule = kg::Mxfp8VecSchedule;
+  struct Case {
+    Schedule schedule;
+    std::string_view name;
+    std::uint64_t columns;
+    std::uint64_t padding;
+  };
+  const std::array cases{Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 1, 7},
+                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 2, 31},
+                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 4, 31},
+                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 5, 15},
+                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 8, 15},
+                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 9, 31},
+                         Case{Schedule::kDefault, kg::kMxfp8MulMatVecName, 16, 31},
+                         Case{Schedule::kRows1Warps4, kg::kMxfp8VecR1W4Name, 1, 3},
+                         Case{Schedule::kRows1Warps4, kg::kMxfp8VecR1W4Name, 8, 3},
+                         Case{Schedule::kRows2Warps4, kg::kMxfp8VecR2W4Name, 1, 7},
+                         Case{Schedule::kRows2Warps4, kg::kMxfp8VecR2W4Name, 8, 7},
+                         Case{Schedule::kRows4Warps4, kg::kMxfp8VecR4W4Name, 1, 15},
+                         Case{Schedule::kRows4Warps4, kg::kMxfp8VecR4W4Name, 8, 15}};
+  constexpr auto max = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.name);
+    SCOPED_TRACE(test.columns);
+    const auto* cap = kg::CapabilityOf(test.name);
+    ASSERT_NE(cap, nullptr);
+    ASSERT_NE(cap->accepts, nullptr);
+    for (const bool overflow : {false, true}) {
+      const auto n = max - test.padding + static_cast<std::uint64_t>(overflow);
+      SCOPED_TRACE(n);
+      EXPECT_EQ(kg::Mxfp8VecGridPadding(test.schedule, test.columns, n), test.padding);
+      const std::array operands{ex::OperandFormat{.operand = 0,
+                                                  .encoding = llmp::format::Encoding::kMxfp8,
+                                                  .layout = llmp::format::Layout::kSplit,
+                                                  .ne = {32, n, 1, 1}},
+                                ex::OperandFormat{.operand = 1,
+                                                  .encoding = llmp::format::Encoding::kF32,
+                                                  .layout = llmp::format::Layout::kDense,
+                                                  .ne = {32, test.columns, 1, 1}},
+                                ex::OperandFormat{.operand = ex::kOutputOperand,
+                                                  .encoding = llmp::format::Encoding::kF32,
+                                                  .layout = llmp::format::Layout::kDense,
+                                                  .ne = {n, test.columns, 1, 1}}};
+      const ex::CapabilityQuery query{.op = ir::Primitive(ir::Op::kMatMul),
+                                      .operands = operands,
+                                      .rows = test.columns,
+                                      .k = 32,
+                                      .n = n,
+                                      .arch = kGb10};
+      EXPECT_EQ(cap->accepts(query), !overflow);
+
+      // Metadata only: no tensor storage allocation or device launch. These
+      // distinct synthetic ranges fit even the largest descriptor's extent.
+      auto arena = kg::TensorArena::Create(4);
+      ASSERT_TRUE(arena.has_value());
+      auto* context = arena->context();
+      const auto tensor_n = static_cast<std::int64_t>(n);
+      auto* codes = ggml_new_tensor_2d(context, GGML_TYPE_I8, 32, tensor_n);
+      auto* scales = ggml_new_tensor_2d(context, GGML_TYPE_I8, 1, tensor_n);
+      auto* x =
+          ggml_new_tensor_2d(context, GGML_TYPE_F32, 32, static_cast<std::int64_t>(test.columns));
+      auto* output = kg::Mxfp8MulMatVec(context, codes, scales, x);
+      kg::TensorArena::Bind(codes, 1ULL << 40);
+      kg::TensorArena::Bind(scales, 2ULL << 40);
+      kg::TensorArena::Bind(x, 3ULL << 40);
+      kg::TensorArena::Bind(output, 4ULL << 40);
+      EXPECT_EQ(kg::CheckMxfp8MulMatVec(output, test.schedule).has_value(), !overflow);
+    }
+  }
+  // Both wide middle classes cover 16 rows despite different row/warp counts.
+  for (const auto columns : {9U, 16U}) {
+    EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, columns, 255), 3U);
+    EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, columns, 256), 15U);
+    EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, columns, 2047), 15U);
+    EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, columns, 2048), 15U);
+    EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, columns, 4095), 15U);
+    EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, columns, 4096), 31U);
+  }
+}

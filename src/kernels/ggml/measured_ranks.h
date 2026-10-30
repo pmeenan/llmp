@@ -133,7 +133,10 @@ inline execution::RankData MeasuredRanks() {
        .n = 10240,
        .implementation = "llmp.mxfp8.mul_mat_vec",
        .rank = 0,
-       .params = {}},
+       .params = {},
+       // U7a names the alternate multi-column schedules separately. This
+       // exact one-column schedule and its launch remain unchanged in v2.
+       .version = 2},
       {.device_class = "sm_121",
        .device_model = "NVIDIA GB10",
        .arch = 121,

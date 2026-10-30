@@ -9,6 +9,8 @@
 // Timing captures every bank in a rotating ~256 MiB weight set, capped at
 // 1,024 banks and explicitly reporting any smaller set. Three graph/event
 // batches are reported as a median, with production controls at both ends.
+// --selected-only on binds the registry-selected production schedule and
+// compares it to the frozen pre-U7a dispatch, retaining bookended timings.
 // CUDA/unknown-completion failures terminate without resource destructors.
 
 #include <cuda_runtime_api.h>
@@ -37,6 +39,7 @@
 
 #include "base/bytes.h"
 #include "ggml.h"
+#include "kernels/ggml/implementations.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/tensors.h"
@@ -75,6 +78,7 @@ struct Options {
   int reps = 128;
   int warmup_ms = 20;
   bool check_only = false;
+  bool selected_only = false;
   std::vector<Shape> shapes;
 };
 bool Integer(std::string_view text, int& value) {
@@ -109,6 +113,9 @@ std::expected<Options, std::string> Parse(std::span<char*> args) {
       ok = Integer(value, options.reps) && options.reps >= 1 && options.reps <= 16384;
     } else if (option == "--warmup-ms") {
       ok = Integer(value, options.warmup_ms) && options.warmup_ms >= 0 && options.warmup_ms <= 100;
+    } else if (option == "--selected-only") {
+      ok = value == "on" || value == "off";
+      options.selected_only = value == "on";
     } else if (option == "--check-only") {
       ok = value == "on" || value == "off";
       options.check_only = value == "on";
@@ -367,6 +374,93 @@ Status Tune(Fixture& fixture, const Options& options, const Shape& shape) {
                  copies, weight_bytes * copies, capture_calls);
     (void)std::fflush(stdout);
   };
+  if (options.selected_only) {
+    // Freeze the pre-U7a dispatch as a comparison arm, never a production
+    // rule. Both arms use the unchanged production kernel body: a separately
+    // compiled arithmetic copy is not an unchanged-schedule timing control.
+    int legacy_rows = shape.columns == 1 ? 1 : shape.columns <= 4 ? 4 : 2;
+    int legacy_warps = 8;
+    if (shape.inputs == 2560 && shape.columns > 1) {
+      if (shape.outputs == 48) {
+        legacy_rows = 1;
+        legacy_warps = 4;
+      } else if (shape.outputs == 512 || shape.outputs == 640) {
+        if (shape.columns == 3 || shape.columns == 4) {
+          legacy_rows = 2;
+          legacy_warps = 4;
+        } else if (shape.columns == 5 || shape.columns == 7) {
+          legacy_rows = 4;
+          legacy_warps = 4;
+        }
+      }
+    }
+    const auto legacy_schedule = legacy_warps == 8  ? kg::Mxfp8VecSchedule::kDefault
+                                 : legacy_rows == 1 ? kg::Mxfp8VecSchedule::kRows1Warps4
+                                 : legacy_rows == 2 ? kg::Mxfp8VecSchedule::kRows2Warps4
+                                                    : kg::Mxfp8VecSchedule::kRows4Warps4;
+    const auto legacy = [&](float* destination, std::uint64_t copy) {
+      wc->data = codes + copy * code_bytes;
+      ws->data = scales + copy * scale_bytes;
+      y->data = destination;
+      Kernel(kg::RunMxfp8MulMatVec(fixture.launch(), y, legacy_schedule));
+    };
+    cudaDeviceProp device{};
+    Cuda(cudaGetDeviceProperties(&device, 0), "device");
+    namespace ex = llmp::execution;
+    namespace fmt = llmp::format;
+    const auto registry = ex::Registry::Create(kg::Implementations()).value();
+    const std::array operands{
+        ex::OperandFormat{
+            .operand = 0, .encoding = fmt::Encoding::kMxfp8, .layout = fmt::Layout::kSplit},
+        ex::OperandFormat{
+            .operand = 1, .encoding = fmt::Encoding::kF32, .layout = fmt::Layout::kDense},
+        ex::OperandFormat{.operand = ex::kOutputOperand,
+                          .encoding = fmt::Encoding::kF32,
+                          .layout = fmt::Layout::kDense}};
+    const ex::CapabilityQuery query{
+        .op = llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+        .operands = operands,
+        .rows = t,
+        .k = k,
+        .n = n,
+        .arch = static_cast<std::uint32_t>(device.major * 10 + device.minor),
+        .multiprocessors = static_cast<std::uint32_t>(device.multiProcessorCount)};
+    const auto candidates = ex::Candidates(registry, query);
+    if (candidates.empty()) return Error("no MXFP8 candidate");
+    const auto selected = kg::Kernel::Bind(registry.at(candidates.front())).value();
+    const std::array nodes{y};
+    const auto run = [&](float* destination, std::uint64_t copy) {
+      wc->data = codes + copy * code_bytes;
+      ws->data = scales + copy * scale_bytes;
+      y->data = destination;
+      Kernel(selected.Run(fixture.launch(), nodes));
+    };
+    legacy(reference, 0);
+    run(output, 0);
+    run(repeat, 0);
+    Cuda(cudaStreamSynchronize(fixture.stream()), "selected completion");
+    const auto difference = Compare(output, reference, outputs);
+    const auto repetition = Compare(output, repeat, outputs);
+    const auto timing = [&](bool candidate) {
+      return options.check_only ? 0.0 : Time(options, fixture.stream(), capture_calls, [&] {
+        const auto copy = (index++) % copies;
+        if (candidate)
+          run(output, copy);
+        else
+          legacy(output, copy);
+      });
+    };
+    const auto before = timing(false), selected_ms = timing(true), after = timing(false);
+    std::println(R"({{"shape":[{},{},{}],"padding":{},"arm":"selected",)"
+                 R"("implementation":"{}","before_ms":{},"ms":{},"after_ms":{},)"
+                 R"("reference_differ":{},"repeat_differ":{},"nonfinite":{},"working_set":{}}})",
+                 shape.columns, shape.outputs, shape.inputs, options.padding, selected.name(),
+                 before, selected_ms, after, difference.bits, repetition.bits,
+                 difference.nonfinite + repetition.nonfinite, weight_bytes * copies);
+    return difference.bits || repetition.bits || difference.nonfinite || repetition.nonfinite
+               ? Error("selected schedule differs from legacy")
+               : Status{};
+  }
   if (!options.check_only) print_control("production-before");
   bool failed = false;
   for (bool column_at_a_time : {false, true}) {

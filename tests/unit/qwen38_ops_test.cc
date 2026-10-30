@@ -50,6 +50,7 @@
 #include "ggml.h"
 #include "ir/graph.h"
 #include "kernels/decode/products.h"
+#include "kernels/ggml/implementations.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/ops_ext.h"
@@ -248,10 +249,11 @@ TEST_F(Qwen38OpsTest, Mxfp8VectorProductMatchesTheReference) {
 // including each column's padded stride, while grouping different rows
 // and warps. Covers tuned and untuned column counts over the same weights.
 TEST_F(Qwen38OpsTest, SmallMxfp8ProductsMatchLoneColumnsBitForBit) {
-  constexpr std::int64_t k = 2560;
-  constexpr std::int64_t kStride = k + 12;
   constexpr std::int64_t kColumns = 8;
-  for (const std::int64_t rows : {48, 512, 640}) {
+  const auto registry = llmp::execution::Registry::Create(kg::Implementations()).value();
+  for (const auto [k, rows] : std::array<std::array<std::int64_t, 2>, 6>{
+           {{2560, 48}, {2560, 512}, {2560, 640}, {32, 5}, {640, 193}, {6144, 769}}}) {
+    const auto kStride = k + 12;
     const auto codes =
         E4m3Codes(static_cast<std::uint64_t>(rows), static_cast<std::size_t>(k * rows));
     std::vector<std::uint8_t> scales(static_cast<std::size_t>(k / 32 * rows));
@@ -272,15 +274,20 @@ TEST_F(Qwen38OpsTest, SmallMxfp8ProductsMatchLoneColumnsBitForBit) {
       const auto bits = Download<std::uint32_t>(y);
       want.insert(want.end(), bits.begin(), bits.end());
     }
-    for (std::int64_t columns = 2; columns <= kColumns; ++columns) {
+    for (std::int64_t columns = 1; columns <= kColumns; ++columns) {
       auto* x =
           ggml_view_2d(c(), full, k, columns, static_cast<std::size_t>(kStride) * sizeof(float), 0);
       auto* y = Place(kg::Mxfp8MulMatVec(c(), wc, ws, x));
-      ASSERT_TRUE(kg::RunMxfp8MulMatVec(launch(), y).has_value());
-      const auto bits = Download<std::uint32_t>(y);
-      ASSERT_EQ(bits.size(), static_cast<std::size_t>(rows * columns));
-      EXPECT_TRUE(std::equal(bits.begin(), bits.end(), want.begin()))
-          << "outputs " << rows << ", columns " << columns;
+      for (const auto* name : {"llmp.mxfp8.mul_mat_vec.r1_w4", "llmp.mxfp8.mul_mat_vec.r2_w4",
+                               "llmp.mxfp8.mul_mat_vec.r4_w4"}) {
+        const auto kernel = kg::Kernel::Bind(registry.at(*registry.Find(name))).value();
+        const std::array nodes{y};
+        ASSERT_TRUE(kernel.Run(launch(), nodes).has_value());
+        const auto bits = Download<std::uint32_t>(y);
+        ASSERT_EQ(bits.size(), static_cast<std::size_t>(rows * columns));
+        EXPECT_TRUE(std::equal(bits.begin(), bits.end(), want.begin()))
+            << name << ", K " << k << ", outputs " << rows << ", columns " << columns;
+      }
     }
   }
 }
@@ -351,14 +358,15 @@ TEST_F(Qwen38OpsTest, WideMxfp8ProductsMatchLoneColumnsBitForBit) {
 // The vector product's refusals: more than 16 columns, k not whole 32-code
 // blocks, activations off their 16-byte alignment.
 TEST_F(Qwen38OpsTest, Mxfp8VectorProductRefusesWhatItCannotRun) {
-  const auto refused = [&](std::int64_t k, std::int64_t columns, std::size_t x_offset) {
+  const auto refused = [&](std::int64_t k, std::int64_t columns, std::size_t x_offset,
+                           kg::Mxfp8VecSchedule schedule = kg::Mxfp8VecSchedule::kDefault) {
     ggml_tensor* wc = Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, k, 32));
     ggml_tensor* ws =
         Place(ggml_new_tensor_2d(c(), GGML_TYPE_I8, std::max<std::int64_t>(k / 32, 1), 32));
     ggml_tensor* in = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, k, columns), {}, 16);
     in->data = static_cast<char*>(in->data) + x_offset;
     ggml_tensor* y = Place(kg::Mxfp8MulMatVec(c(), wc, ws, in));
-    return FailedCode(kg::RunMxfp8MulMatVec(launch(), y)) == KernelError::kRejected;
+    return FailedCode(kg::RunMxfp8MulMatVec(launch(), y, schedule)) == KernelError::kRejected;
   };
   EXPECT_FALSE(refused(64, 8, 0));
   EXPECT_FALSE(refused(64, 9, 0));
@@ -366,6 +374,15 @@ TEST_F(Qwen38OpsTest, Mxfp8VectorProductRefusesWhatItCannotRun) {
   EXPECT_TRUE(refused(64, 17, 0));
   EXPECT_TRUE(refused(48, 1, 0));
   EXPECT_TRUE(refused(64, 1, 4));
+  for (const auto schedule :
+       {kg::Mxfp8VecSchedule::kRows1Warps4, kg::Mxfp8VecSchedule::kRows2Warps4,
+        kg::Mxfp8VecSchedule::kRows4Warps4}) {
+    EXPECT_FALSE(refused(64, 8, 0, schedule));
+    EXPECT_TRUE(refused(64, 9, 0, schedule));
+    EXPECT_TRUE(refused(48, 1, 0, schedule));
+    EXPECT_TRUE(refused(64, 1, 4, schedule));
+  }
+  EXPECT_TRUE(refused(64, 1, 0, static_cast<kg::Mxfp8VecSchedule>(99)));
 }
 
 // E8M0 scales at the ends of their range decode as powers of two, 0x00 the

@@ -574,11 +574,15 @@ D-122).
         eight-stream cap, and carries the original finite SiLU scale through
         lowering. Non-reference shapes and checked bounds pass; the five
         captured-kernel screen medians stay within about 1% of baseline.
+        The [MXFP8 GEMV schedule spike](experiments/mxfp8-schedule-capability/README.md)
+        replaces the K/N whitelist with named schedule implementations and
+        measured-rank-first preference by CTA/column class. Non-reference
+        shapes and all 13 bounded operator screens pass; no whole-model
+        speed qualification follows.
         Remaining kernels: HC preparation and the F32/Sinkhorn paths' width
         and stream limits, QSA's head and indexer sizes,
         DeepSeek's Q-head and output-A shapes and encodings (output-A is Q8_0
-        only), owner attention's head counts, sizes and softcap, and the MXFP8
-        GEMV schedule by shape class (keyed on `ne[0] == 2560` today); move
+        only), owner attention's head counts, sizes and softcap; move
         `lower.cc`'s shape-literal sub-selections into capabilities as
         separate implementations so plans and plan keys show them; merge or
         select by capability the ops with one kernel per family (`kRoute`,

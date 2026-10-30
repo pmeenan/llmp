@@ -32,6 +32,7 @@
 #include "kernels/decode/selected_rows.h"
 #include "kernels/decode/selected_source.h"
 #include "kernels/ggml/implementations.h"
+#include "kernels/ggml/measured_ranks.h"
 #include "kernels/ggml/step_program.h"
 #include "kernels/ggml/tensors.h"
 #include "model/state_contract.h"
@@ -603,6 +604,101 @@ TEST(DecodeSelectedRows, NativeDecoderCompetitorsRefuseUnsupportedPhysicalFacts)
   }
   operands[1].memory->nb[1] += 16;  // The native vector accepts pitched input rows.
   EXPECT_TRUE(std::ranges::contains(llmp::execution::Candidates(registry, query), native));
+}
+
+TEST(DecodeSelectedRows, Mxfp8UnchangedSingleColumnRetainsItsMeasuredRank) {
+  namespace ex = llmp::execution;
+  const auto registry = ex::Registry::Create(kg::Implementations(), kg::MeasuredRanks()).value();
+  const std::array operands{ex::OperandFormat{.operand = 0,
+                                              .encoding = fmt::Encoding::kMxfp8,
+                                              .layout = fmt::Layout::kSplit,
+                                              .ne = {2560, 10240, 1, 1}},
+                            ex::OperandFormat{.operand = 1,
+                                              .encoding = fmt::Encoding::kF32,
+                                              .layout = fmt::Layout::kDense,
+                                              .ne = {2560, 1, 1, 1}},
+                            ex::OperandFormat{.operand = ex::kOutputOperand,
+                                              .encoding = fmt::Encoding::kF32,
+                                              .layout = fmt::Layout::kDense,
+                                              .ne = {10240, 1, 1, 1}}};
+  const ex::CapabilityQuery q{.op = ir::Primitive(ir::Op::kMatMul),
+                              .operands = operands,
+                              .rows = 1,
+                              .k = 2560,
+                              .n = 10240,
+                              .arch = 121,
+                              .device_class = "sm_121",
+                              .device_model = "NVIDIA GB10",
+                              .multiprocessors = 48};
+  const auto& native = registry.at(*registry.Find("llmp.mxfp8.mul_mat_vec"));
+  EXPECT_EQ(ex::DeviceRank(q, native.name, registry.ranks().records, native.version), 0U);
+  EXPECT_FALSE(ex::DeviceRank(q, native.name, registry.ranks().records, native.version + 1));
+  EXPECT_EQ(registry.at(ex::Candidates(registry, q).front()).name, native.name);
+}
+
+TEST(DecodeSelectedRows, Mxfp8SchedulesSelectByWorkloadAndRemainExplicitInPlanIdentity) {
+  namespace ex = llmp::execution;
+  const auto registry = ex::Registry::Create(kg::Implementations()).value();
+  const std::array operands{
+      ex::OperandFormat{
+          .operand = 0, .encoding = fmt::Encoding::kMxfp8, .layout = fmt::Layout::kSplit},
+      ex::OperandFormat{
+          .operand = 1, .encoding = fmt::Encoding::kF32, .layout = fmt::Layout::kDense},
+      ex::OperandFormat{.operand = ex::kOutputOperand,
+                        .encoding = fmt::Encoding::kF32,
+                        .layout = fmt::Layout::kDense}};
+  ex::CapabilityQuery query{.op = ir::Primitive(ir::Op::kMatMul),
+                            .operands = operands,
+                            .rows = 3,
+                            .k = 640,
+                            .n = 193,
+                            .arch = 121,
+                            .multiprocessors = 48};
+  const auto chosen = [&] { return registry.at(ex::Candidates(registry, query).front()).name; };
+  for (const auto k : {32U, 640U, 2560U, 6144U}) {
+    query.k = k;
+    for (const auto n : {193U, 512U, 640U, 768U}) {
+      query.n = n;
+      EXPECT_EQ(chosen(), "llmp.mxfp8.mul_mat_vec.r2_w4");
+    }
+    query.n = 192;
+    EXPECT_EQ(chosen(), "llmp.mxfp8.mul_mat_vec.r1_w4");
+    query.n = 769;
+    EXPECT_EQ(chosen(), "llmp.mxfp8.mul_mat_vec");
+  }
+  query.n = 640;
+  for (const auto rows : {1U, 2U, 6U, 8U, 9U, 16U}) {
+    query.rows = rows;
+    EXPECT_EQ(chosen(), "llmp.mxfp8.mul_mat_vec");
+  }
+  for (const auto rows : {5U, 7U}) {
+    query.rows = rows;
+    EXPECT_EQ(chosen(), "llmp.mxfp8.mul_mat_vec.r4_w4");
+  }
+  query.multiprocessors = 0;
+  EXPECT_EQ(chosen(), "llmp.mxfp8.mul_mat_vec");
+  query.multiprocessors = 48;
+  query.arch = 86;
+  if (!ex::Candidates(registry, query).empty()) EXPECT_EQ(chosen(), "llmp.mxfp8.mul_mat_vec");
+  query.arch = 121;
+  // Eligibility is independent of priority: an explicit measured row selects
+  // a valid schedule outside its automatic preference class.
+  query.n = 4097;
+  const std::array measured{ex::MeasuredRank{"llmp.mxfp8.mul_mat_vec.r1_w4", 1}};
+  query.measured = measured;
+  ASSERT_EQ(chosen(), measured[0].implementation);
+  std::array choices{ex::Choice{query.op, chosen()}};
+  const auto alternate = ex::Plan::Build(registry, choices).value();
+  choices[0].implementation = "llmp.mxfp8.mul_mat_vec";
+  const auto original = ex::Plan::Build(registry, choices).value();
+  EXPECT_NE(original.identity(), alternate.identity());
+  EXPECT_EQ(ex::Resolve(registry, alternate)->at(0).name, measured[0].implementation);
+  // Every schedule inherits block-size and signed grid rounding bounds.
+  query.k = 33;
+  EXPECT_TRUE(ex::Candidates(registry, query).empty());
+  query.k = 640;
+  query.n = static_cast<std::uint64_t>(INT32_MAX) - 2;
+  EXPECT_TRUE(ex::Candidates(registry, query).empty());
 }
 
 TEST(DecodeSelectedRows, CombinedRegistryPreservesOptionalExpertTensorScales) {

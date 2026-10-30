@@ -1529,9 +1529,12 @@ bool NativeRows(const ex::CapabilityQuery& q) {
            out->ne == std::array{table->ne[0], ids->ne[0], std::uint64_t{1}, std::uint64_t{1}} &&
            NativePacked(*out, 4) && KnownAligned(*out, 4)));
 }
+template <Mxfp8VecSchedule schedule = Mxfp8VecSchedule::kDefault>
 bool AcceptsMxfp8Vec(const ex::CapabilityQuery& q) {
-  if (!Built(q) || q.rows < 1 || q.rows > kMxfp8VecWaveColumns || q.k == 0 || q.k % 32 ||
-      q.k > INT32_MAX || q.n == 0 || q.n > INT32_MAX - 8)
+  constexpr auto max_columns =
+      schedule == Mxfp8VecSchedule::kDefault ? kMxfp8VecWaveColumns : kMxfp8VecColumns;
+  if (!Built(q) || q.rows < 1 || q.rows > max_columns || q.k == 0 || q.k % 32 || q.k > INT32_MAX ||
+      q.n == 0 || q.n > INT32_MAX - Mxfp8VecGridPadding(schedule, q.rows, q.n))
     return false;
   const auto p = ParamsOf<ir::ProductParams>(q);
   if (p && p->hint != ir::ProductHint::kNone) return false;
@@ -1550,6 +1553,29 @@ bool AcceptsMxfp8Vec(const ex::CapabilityQuery& q) {
     return false;
   return !out || (out->ne == std::array{q.n, q.rows, std::uint64_t{1}, std::uint64_t{1}} &&
                   NativePacked(*out, 4) && KnownAligned(*out, 4));
+}
+// Native product/row kernels rank above the generic decoder at the same rung.
+constexpr std::uint16_t kNativeProductPriority = 8;
+
+// The schedule is a performance preference, not a storage restriction. Every
+// narrow variant admits every K/N its own signed grid rounding supports.
+// A four-warp one-row block exposes parallelism for grids smaller than one CTA
+// per SM. Medium grids
+// trade that parallelism for reuse; the measured column classes retain their
+// different register occupancy. No model dimension or input-width whitelist.
+template <Mxfp8VecSchedule schedule>
+std::uint16_t Mxfp8SchedulePriority(const ex::CapabilityQuery& q) {
+  if (q.arch != 121 || q.multiprocessors == 0 || q.rows <= 1) return 0;
+  const auto sms = static_cast<std::uint64_t>(q.multiprocessors);
+  if (q.n <= sms * 4)
+    return schedule == Mxfp8VecSchedule::kRows1Warps4 ? kNativeProductPriority + 5 : 0;
+  if (q.n <= sms * 16) {
+    if (q.rows == 3 || q.rows == 4)
+      return schedule == Mxfp8VecSchedule::kRows2Warps4 ? kNativeProductPriority + 5 : 0;
+    if (q.rows == 5 || q.rows == 7)
+      return schedule == Mxfp8VecSchedule::kRows4Warps4 ? kNativeProductPriority + 5 : 0;
+  }
+  return 0;
 }
 // llmp.mxfp8.gemm.cutlass: past the vector product's columns, on the GB10.
 bool AcceptsMxfp8Gemm(const ex::CapabilityQuery& q) {
@@ -2460,7 +2486,7 @@ constexpr ex::Capability Cap(ir::OpKey op, std::span<const Rule> rules,
           priority + ((op.op == Op::kMatMul || op.op == Op::kMatMulId || op.op == Op::kGetRows ||
                        op.op == Op::kAdd || op.fused == FusedKind::kMatMulGlu ||
                        op.fused == FusedKind::kMatMulIdGlu)
-                          ? 8
+                          ? kNativeProductPriority
                           : 0)),
       .batch = batch,
       .accepts = accepts,
@@ -2541,6 +2567,13 @@ constexpr std::string_view kVecQDenseName = "llmp.vecq.dense";
 constexpr std::string_view kVecQGluName = "llmp.vecq.glu";
 constexpr std::string_view kVecQExpertsName = "llmp.vecq.experts";
 constexpr std::string_view kVecQExpertsGluName = "llmp.vecq.experts_glu";
+template <Mxfp8VecSchedule schedule>
+constexpr ex::Capability Mxfp8ScheduleCapability() {
+  auto cap = Cap(P(Op::kMatMul), kMxfp8Vec, &AcceptsMxfp8Vec<schedule>, false, {}, 0,
+                 {.min_rows = 1, .max_rows = kMxfp8VecColumns});
+  cap.priority_for = &Mxfp8SchedulePriority<schedule>;
+  return cap;
+}
 constexpr ex::Capability SpatialTiled() {
   // The qualified geometry predicate supplies default eligibility. Explicit
   // caller ranks still take precedence over this measured ordinary preference.
@@ -2831,8 +2864,17 @@ const std::array kEntries = {
     // Qwen3.8's fast forms (slice G3b): the MXFP8 and BF16
     // products, the n-gram tables' rows, the hyper-connections, Gated
     // DeltaNet, QSA and the routed experts.
-    Entry{kMxfp8MulMatVecName, Cap(P(Op::kMatMul), kMxfp8Vec, &AcceptsMxfp8Vec, false, {}, 4),
-          "; selectable for the build's SASS architectures: up to 16 columns"},
+    Entry{
+        kMxfp8MulMatVecName, Cap(P(Op::kMatMul), kMxfp8Vec, &AcceptsMxfp8Vec<>, false, {}, 4),
+        "; selectable for the build's SASS architectures: up to 16 columns; concrete grid padding"},
+    Entry{kMxfp8VecR1W4Name, Mxfp8ScheduleCapability<Mxfp8VecSchedule::kRows1Warps4>(),
+          "; narrow products within concrete grid padding; preference from GB10 CTA occupancy"},
+    Entry{kMxfp8VecR2W4Name, Mxfp8ScheduleCapability<Mxfp8VecSchedule::kRows2Warps4>(),
+          "; narrow products within concrete grid padding; preference from GB10 CTA occupancy and "
+          "column class"},
+    Entry{kMxfp8VecR4W4Name, Mxfp8ScheduleCapability<Mxfp8VecSchedule::kRows4Warps4>(),
+          "; narrow products within concrete grid padding; preference from GB10 CTA occupancy and "
+          "column class"},
     Entry{kMxfp8GemmName,
           NativeBlockScaled(Cap(P(Op::kMatMul), kMxfp8Gemm, &AcceptsMxfp8Gemm, false, {}, 4, {}, 0,
                                 kMxfp8GemmSteps),
@@ -3022,6 +3064,7 @@ struct KernelVersionEntry {
 // 2: llmp.vecq's GB10 prefetch list matches the pinned MMVQ's and its
 // prefetches compile for the GB10 only (docs/experiments/vecq-columns).
 constexpr auto kKernelVersions = std::to_array<KernelVersionEntry>({
+    {kMxfp8MulMatVecName, 2},
     {kVecQDenseName, 2},
     {kVecQGluName, 2},
     {kVecQExpertsName, 2},
