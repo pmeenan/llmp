@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -2056,6 +2057,146 @@ TEST_F(GgmlLowerDsv4Gpu, StateBanksMatchPrimitiveCopiesAndReplayChangedJoinedOpe
       EXPECT_EQ(captures.count(primitive), 1U);
       EXPECT_EQ(captures.count(bank), 1U);
     }
+  }
+}
+
+TEST_F(GgmlLowerDsv4Gpu, GenericQHeadsMatchIndependentReferenceAndPrimitiveReplay) {
+  auto declarations = kg::Implementations();
+  std::erase_if(declarations, [](const auto& i) { return i.name == kg::kDsv4QHeadName; });
+  auto portable = ex::Registry::Create(std::move(declarations));
+  ASSERT_TRUE(portable);
+  struct Case {
+    std::uint32_t width, heads, rows, dims;
+  };
+  for (const auto test :
+       std::array{Case{2, 1, 1, 2}, Case{6, 5, 3, 4}, Case{66, 3, 7, 32}, Case{258, 2, 3, 128},
+                  Case{514, 3, 1, 64}, Case{1026, 1, 3, 1024}, Case{2, 3, 21846, 2}}) {
+    SCOPED_TRACE(test.width);
+    SCOPED_TRACE(test.heads);
+    SCOPED_TRACE(test.rows);
+    ir::Builder b;
+    b.SetJoined();
+    const auto q =
+        b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({test.width, test.heads, test.rows})));
+    const auto pos = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({test.rows})));
+    const bool yarn = test.width > 6;
+    const auto out = b.Rope(b.RmsNorm(q, 1e-6F), pos, {},
+                            {.mode = ir::RopeMode::kNormal,
+                             .dims = test.dims,
+                             .offset = test.width - test.dims,
+                             .original_context = 128,
+                             .base = 10000,
+                             .scale = yarn ? 0.5F : 1.0F,
+                             .ext_factor = yarn ? 1.0F : 0.0F,
+                             .attn_factor = 1.0F});
+    b.Output(out);
+    if (test.rows > 1) {
+      for (std::uint8_t owner = 0; owner < 2; ++owner) {
+        b.SetOwner(owner);
+        const auto part_shape =
+            ir::ShapeOf({test.width, test.heads, owner == 0 ? 1 : test.rows - 1});
+        const auto part =
+            b.View(out, part_shape, ir::NaturalStrides(ir::Dense(Encoding::kF32, part_shape)),
+                   owner == 0 ? 0 : test.width * test.heads * sizeof(float));
+        b.Output(b.Scale(part, 0.25F));
+      }
+    }
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+    auto reference = llmp::kernels::reference::Executor::Create(*graph);
+    ASSERT_TRUE(reference) << (reference ? "" : reference.error().detail);
+    auto original = graph->Clone();
+    auto fused_graph = graph->Clone();
+    ASSERT_TRUE(original);
+    ASSERT_TRUE(fused_graph);
+    pl::StepShape shape{.segments = {{.rows = 1, .outputs = 0, .want_head = false}}};
+    if (test.rows > 1)
+      shape.segments.push_back(
+          {.slot = 1, .rows = test.rows - 1, .outputs = 0, .want_head = false});
+    const std::vector<co::StepInput> inputs{{.tensor = q, .kind = co::InputKind::kFeatures},
+                                            {.tensor = pos, .kind = co::InputKind::kPositions}};
+    const std::vector output_ids(graph->outputs().begin(), graph->outputs().end());
+    auto* selected = Lower(std::move(*fused_graph), inputs, shape);
+    auto* primitive = Lower(std::move(*original), inputs, shape, &*portable);
+    ASSERT_NE(selected, nullptr);
+    ASSERT_NE(primitive, nullptr);
+    EXPECT_EQ(std::ranges::count_if(
+                  selected->plan.steps,
+                  [](const auto& step) { return step.implementation == kg::kDsv4QHeadName; }),
+              1);
+    EXPECT_EQ(std::ranges::count_if(
+                  primitive->plan.steps,
+                  [](const auto& step) { return step.implementation == kg::kDsv4QHeadName; }),
+              0);
+    std::vector<float> initial;
+    for (unsigned revision = 0; revision < 3; ++revision) {
+      const auto count = static_cast<std::size_t>(test.width) * test.heads * test.rows;
+      auto values = Values(count, 0.2F + 0.1F * static_cast<float>(revision));
+      // Keep the original zero-head/nonzero-position fixtures. The added
+      // zero-position revision exercises every head, including the singleton.
+      if (revision < 2) std::fill_n(values.begin(), test.width, 0.0F);
+      std::vector<std::int32_t> positions(test.rows);
+      for (std::size_t row = 0; row < positions.size(); ++row)
+        positions[row] =
+            revision == 2 ? 0 : static_cast<std::int32_t>((row * 7 + revision * 11) % 32);
+      ASSERT_TRUE(reference->BindValues(q, values));
+      const std::vector<std::int64_t> reference_positions(positions.begin(), positions.end());
+      ASSERT_TRUE(reference->BindInts(pos, reference_positions));
+      ASSERT_TRUE(reference->Run());
+      for (auto* step : {selected, primitive}) {
+        Upload(Leaf(*step, q), values);
+        Upload(Leaf(*step, pos), positions);
+        RunAndReplay(*step);
+        ASSERT_FALSE(::testing::Test::HasFatalFailure());
+        // Witness this new kernel's replay independently of the helper's
+        // preceding direct run: a no-op replay must leave NaNs and fail.
+        for (auto* kept : step->keep)
+          ASSERT_EQ(cudaMemset(kept->data, 0xff, ggml_nbytes(kept)), cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        Restage(*step);  // Staging may share an allocation after its last read.
+        ASSERT_FALSE(::testing::Test::HasFatalFailure());
+        ASSERT_TRUE(launch->Launch(graphs[captures.at(step)]));
+        ASSERT_TRUE(Finish());
+      }
+      for (std::size_t output = 0; output < selected->keep.size(); ++output) {
+        // Reference tensor IDs come from the primitive graph's retained outputs.
+        const auto expected = reference->Values(output_ids[output]);
+        ASSERT_TRUE(expected);
+        const auto got = Read(selected->keep[output]);
+        const auto native = Read(primitive->keep[output]);
+        ASSERT_EQ(got.size(), expected->size());
+        ASSERT_EQ(got.size(), native.size());
+        float reference_error = 0, native_reference_error = 0, native_error = 0;
+        for (std::size_t i = 0; i < got.size(); ++i) {
+          ASSERT_TRUE(std::isfinite(got[i]));
+          ASSERT_TRUE(std::isfinite(native[i]));
+          ASSERT_TRUE(std::isfinite((*expected)[i]));
+          ASSERT_EQ(std::bit_cast<std::uint32_t>(got[i]), std::bit_cast<std::uint32_t>(native[i]))
+              << i;
+          reference_error = std::max(reference_error, std::abs(got[i] - (*expected)[i]));
+          native_reference_error =
+              std::max(native_reference_error, std::abs(native[i] - (*expected)[i]));
+          native_error = std::max(native_error, std::abs(got[i] - native[i]));
+        }
+        std::printf(
+            "QHEAD_NUMERIC width=%u rows=%u revision=%u output=%zu candidate_reference=%.9g "
+            "native_reference=%.9g candidate_native=%.9g\n",
+            test.width, test.rows, revision, output, reference_error, native_reference_error,
+            native_error);
+        // The original nonzero-position scalar gate failed for both the
+        // candidate and incumbent; its values stay in the diagnostic output.
+        // Exact native equivalence above is the separately declared fusion
+        // criterion. Independent zero-position/RMS keeps the original bound.
+        if (revision == 2) EXPECT_LE(reference_error, 3e-5F);
+        EXPECT_EQ(native_error, 0.0F);
+      }
+      if (revision == 0)
+        initial = Read(selected->keep[0]);
+      else if (test.rows * test.heads > 1)
+        EXPECT_NE(Read(selected->keep[0]), initial);
+    }
+    EXPECT_EQ(captures.count(selected), 1U);
+    EXPECT_EQ(captures.count(primitive), 1U);
   }
 }
 

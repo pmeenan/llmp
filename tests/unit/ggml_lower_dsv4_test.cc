@@ -1366,6 +1366,208 @@ TEST(GgmlLowerDsv4Test, SinkhornHcMixAdmissionAndBoundLaunchKeepTheirOwnGuards) 
   }
 }
 
+TEST(GgmlLowerDsv4Test, GenericQHeadChecksGeometryPhysicalFactsAndContainedViews) {
+  using llmp::format::Encoding;
+  const auto* cap = kg::CapabilityOf(kg::kDsv4QHeadName);
+  ASSERT_NE(cap, nullptr);
+  kg::Dsv4QHeadParams params{
+      .eps = 1e-6F, .base = 10000, .scale = 1, .attention = 1, .dims = 32, .offset = 34};
+  EXPECT_TRUE(kg::Dsv4QHeadShape(66, 3, 8193, params));
+  EXPECT_TRUE(kg::Dsv4QHeadShape(66, 1, INT32_MAX, params));
+  for (const auto shape : std::array<std::array<std::uint64_t, 3>, 6>{{{0, 3, 7},
+                                                                       {66, 0, 7},
+                                                                       {66, 3, 0},
+                                                                       {65, 3, 7},
+                                                                       {66, UINT64_MAX, 1},
+                                                                       {66, 1, UINT64_MAX}}})
+    EXPECT_FALSE(kg::Dsv4QHeadShape(shape[0], shape[1], shape[2], params));
+  for (unsigned mutation = 0; mutation < 8; ++mutation) {
+    auto invalid = params;
+    switch (mutation) {
+      case 0:
+        invalid.dims = 0;
+        break;
+      case 1:
+        invalid.dims = 31;
+        break;
+      case 2:
+        invalid.offset = 33;
+        break;
+      case 3:
+        invalid.eps = -1;
+        break;
+      case 4:
+        invalid.base = 0;
+        break;
+      case 5:
+        invalid.scale = 0;
+        break;
+      case 6:
+        invalid.attention = std::numeric_limits<float>::infinity();
+        break;
+      case 7:
+        invalid.extension = 1;
+        break;  // missing YaRN context/betas
+    }
+    EXPECT_FALSE(kg::Dsv4QHeadShape(66, 3, 7, invalid));
+  }
+  auto arena = kg::TensorArena::Create(16);
+  ASSERT_TRUE(arena);
+  auto* c = arena->context();
+  auto* root = ggml_new_tensor_1d(c, GGML_TYPE_F32, 66 * 3 * 7 + 4);
+  kg::TensorArena::Bind(root, 1ULL << 40);
+  auto* x = ggml_view_3d(c, root, 66, 3, 7, 66 * 4, 66 * 3 * 4, 4 * sizeof(float));
+  auto* pos = ggml_new_tensor_1d(c, GGML_TYPE_I32, 7);
+  kg::TensorArena::Bind(pos, 2ULL << 40);
+  auto* out = kg::Dsv4QHead(c, x, pos, params);
+  ASSERT_NE(out, nullptr);
+  kg::TensorArena::Bind(out, 3ULL << 40);
+  ASSERT_TRUE(kg::CheckDsv4QHead(out));
+  EXPECT_EQ(kg::Dsv4QHead(c, x, pos, params, GGML_TYPE_F16), nullptr);
+  const std::array<const ggml_tensor*, 3> tensors{x, pos, out};
+  std::array<ex::OperandFormat, 3> operands{};
+  for (std::size_t i = 0; i < operands.size(); ++i) {
+    operands[i].operand = i == 2 ? ex::kOutputOperand : static_cast<std::uint8_t>(i);
+    operands[i].encoding = i == 1 ? Encoding::kI32 : Encoding::kF32;
+    operands[i].memory = ex::OperandMemory{};
+    for (std::size_t d = 0; d < 4; ++d) {
+      operands[i].ne[d] = static_cast<std::uint64_t>(tensors[i]->ne[d]);
+      operands[i].memory->nb[d] = tensors[i]->nb[d];
+    }
+  }
+  ir::NormRopeParams ir_params{.eps = params.eps,
+                               .rope = {.mode = ir::RopeMode::kNormal,
+                                        .dims = 32,
+                                        .offset = 34,
+                                        .base = params.base,
+                                        .scale = params.scale,
+                                        .attn_factor = params.attention}};
+  auto bytes = ir::ToBytes(ir_params);
+  ex::CapabilityQuery query{.op = cap->op, .operands = operands, .arch = 121, .params = bytes};
+  ASSERT_TRUE(cap->accepts(query));
+  for (std::size_t i = 0; i < operands.size(); ++i) {
+    const auto original = operands[i];
+    operands[i].memory.reset();
+    EXPECT_FALSE(cap->accepts(query));
+    operands[i] = original;
+    operands[i].memory->nb[3] += 4;
+    EXPECT_FALSE(cap->accepts(query));
+    operands[i] = original;
+    operands[i].memory->view_offset = 2;
+    EXPECT_FALSE(cap->accepts(query));
+    operands[i] = original;
+    operands[i].memory->root_alignment = 2;
+    EXPECT_FALSE(cap->accepts(query));
+    operands[i] = original;
+    operands[i].memory->view_offset = UINT64_MAX - 3;
+    EXPECT_FALSE(cap->accepts(query));
+    operands[i] = original;
+    operands[i].encoding = Encoding::kBF16;
+    EXPECT_FALSE(cap->accepts(query));
+    operands[i] = original;
+  }
+  for (unsigned mutation = 0; mutation < 6; ++mutation) {
+    auto changed = ir_params;
+    switch (mutation) {
+      case 0:
+        changed.rope.inverse = true;
+        break;
+      case 1:
+        changed.rope.table = true;
+        break;
+      case 2:
+        changed.rope.llama3 = true;
+        break;
+      case 3:
+        changed.rope.rotated_dims = 16;
+        break;
+      case 4:
+        changed.rope.mode = ir::RopeMode::kNeox;
+        break;
+      case 5:
+        changed.rope.offset = 32;
+        break;
+    }
+    bytes = ir::ToBytes(changed);
+    query.params = bytes;
+    EXPECT_FALSE(cap->accepts(query));
+  }
+  const auto address = out->data;
+  for (const auto* source : {x, pos}) {
+    out->data = source->data;
+    EXPECT_FALSE(kg::CheckDsv4QHead(out));
+  }
+  out->data = reinterpret_cast<void*>(UINTPTR_MAX - 3);
+  EXPECT_FALSE(kg::CheckDsv4QHead(out));
+  out->data = address;
+  --root->ne[0];  // The valid view now extends beyond its parent's declared extent.
+  EXPECT_FALSE(kg::CheckDsv4QHead(out));
+  ++root->ne[0];
+  const auto parent_address = root->data;
+  root->data = static_cast<char*>(root->data) + 4;
+  EXPECT_FALSE(kg::CheckDsv4QHead(out));
+  root->data = parent_address;
+  ++x->nb[3];
+  EXPECT_FALSE(kg::CheckDsv4QHead(out));
+  --x->nb[3];
+  out->src[2] = x;
+  EXPECT_FALSE(kg::CheckDsv4QHead(out));
+  out->src[2] = nullptr;
+  EXPECT_TRUE(kg::CheckDsv4QHead(out));
+}
+
+TEST(GgmlLowerDsv4Test, GenericQHeadPrimitiveSelectionFundsInputsAndOutput) {
+  using llmp::format::Encoding;
+  for (const std::uint32_t rows : {1U, 3U, 8193U}) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({66, 3, rows})));
+    const auto pos = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({rows})));
+    const auto output = b.Rope(b.RmsNorm(x, 1e-6F), pos, {},
+                               {.mode = ir::RopeMode::kNormal,
+                                .dims = 32,
+                                .offset = 34,
+                                .base = 10000,
+                                .scale = 1,
+                                .attn_factor = 1});
+    b.Output(output);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+    co::StepGraph step{.graph = std::move(*graph),
+                       .inputs = {{.tensor = x, .kind = co::InputKind::kFeatures},
+                                  {.tensor = pos, .kind = co::InputKind::kPositions}},
+                       .weights = {},
+                       .state = {}};
+    const std::vector staged{x, pos};
+    const pl::StepShape shape{.segments = {{.rows = rows, .outputs = 0, .want_head = false}}};
+    auto registry = Registry();
+    auto plan = pl::Plan(step.graph.Clone(), registry, {.device_class = "sm_121", .arch = 121}, {},
+                         {.staged = staged, .written = kg::WrittenBytes, .shape = &shape});
+    ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
+    ASSERT_EQ(plan->steps.size(), 1U);
+    EXPECT_EQ(registry.at(plan->steps[0].implementation).name, kg::kDsv4QHeadName);
+    // The original norm intermediate is absent. Every input and the output
+    // overlap in lifetime and have an independently funded root.
+    EXPECT_EQ(plan->placement.offsets.size(), 3U);
+    kn::Addresses addresses{.weight = {},
+                            .weight_rows = {},
+                            .state = {},
+                            .save = {},
+                            .activations = 1ULL << 40,
+                            .activation_bytes = plan->placement.extent};
+    auto lowered = kg::LowerStep({*plan, step, shape, addresses, 256}, registry, Device());
+    ASSERT_TRUE(lowered) << (lowered ? "" : lowered.error().detail);
+    ASSERT_EQ(lowered->plan.steps.size(), 1U);
+    auto* node = lowered->plan.steps[0].nodes[0];
+    EXPECT_EQ(node->type, GGML_TYPE_F32);
+    EXPECT_EQ(kg::Dsv4QHeadParamsOf(node).dims, 32U);
+    EXPECT_EQ(kg::Dsv4QHeadParamsOf(node).offset, 34U);
+    EXPECT_TRUE(kg::CheckDsv4QHead(node));
+    --addresses.activation_bytes;
+    EXPECT_FALSE(kg::LowerStep({*plan, step, shape, addresses, 256}, registry, Device()));
+  }
+}
+
 TEST(GgmlLowerDsv4Test, GenericSinkhornChecksFullParametersDescriptorsAndContainedViews) {
   using llmp::format::Encoding;
   const auto* cap = kg::CapabilityOf(kg::kSinkhornName);

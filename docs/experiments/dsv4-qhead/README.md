@@ -3,6 +3,10 @@
 
 # DeepSeek Q-head RMSNorm and RoPE fusion
 
+The measurements below are historical. U7a later generalizes checked packed
+head geometry while retaining this qualified body and F16 corridor; see the
+[capability results and numerical limits](../qhead-capability/RESULTS.md).
+
 The native fast prefill path can combine its unweighted per-head F32 RMSNorm
 and normal-offset RoPE without changing either operation's arithmetic.
 The selected graph node directly depends on the original Q projection and

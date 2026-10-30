@@ -4849,7 +4849,9 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       if (Selected(id) == kDsv4QHeadName) {
         const auto& r = p.rope;
         const bool f16_q =
-            src(0)->ne[0] == 512 && src(0)->ne[2] >= 64 && !readers_.at(n.out[0].v).empty() &&
+            src(0)->ne[0] == 512 && src(0)->ne[1] == 64 && src(0)->ne[2] >= 64 &&
+            src(0)->ne[2] <= 8192 && r.dims == 64 && r.offset == 448 &&
+            !readers_.at(n.out[0].v).empty() &&
             std::ranges::all_of(readers_.at(n.out[0].v), [&](NodeId v_id) {
               const ir::Node& v = p_.node(v_id);
               return v.key == ir::Primitive(Op::kView) && !readers_.at(v.out[0].v).empty() &&
@@ -4880,7 +4882,9 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
                        .extension = r.ext_factor,
                        .attention = r.attn_factor,
                        .beta_fast = r.beta_fast,
-                       .beta_slow = r.beta_slow},
+                       .beta_slow = r.beta_slow,
+                       .dims = r.dims,
+                       .offset = r.offset},
                       f16_q ? GGML_TYPE_F16 : GGML_TYPE_F32);
         if (f16_q) f16_queries_.insert(out);
         Node(out, id);

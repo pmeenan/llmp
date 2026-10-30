@@ -605,14 +605,24 @@ D-122).
         removes its scoring dimension/head whitelist with funded actual-shape
         scratch. All 22 focused controls, nine legacy regression triplets
         and independent whole-source review pass.
+        The [shared Q-head suffix-RoPE spike](experiments/qhead-capability/RESULTS.md)
+        admits checked packed F32 head geometry while preserving the qualified
+        body/F16 corridor. Native-equivalence, independent zero-position and
+        replay controls pass; six legacy regression cases pass (two after the
+        registered drift repeat). Two separately registered C1 operation comparisons
+        pass with bitwise native output and ratios 0.795472–0.823284; integrated
+        native/shared/affected-model checks pass. The original nonzero
+        ideal-scalar tolerance failure remains explicit; no general new-shape
+        throughput or whole-model speed claim follows.
         Remaining kernels: QSA's attention-head sizes and prep/pool limits,
-        DeepSeek's Q-head and output-A shapes and encodings (output-A is Q8_0
-        only), owner attention's head counts, sizes and softcap; move
+        output-A shapes and encodings (Q8_0 only), owner attention's head counts, sizes and softcap; move
         `lower.cc`'s shape-literal sub-selections into capabilities as
         separate implementations so plans and plan keys show them; merge or
         select by capability the ops with one kernel per family (`kRoute`,
         `kMoeCombine`, `kRmsNormMulRope`, the two HC sets); rename the
-        family-named kernel files and implementation IDs.
+        family-named kernel files and implementation IDs. Classify the remaining
+        GDN width/kernel-specific recipes against their primitive fallback
+        before adding the U7b lint.
       - **U7b:** a boundary-style lint rejecting model-dimension literals
         in `capabilities.cc`, `lower.cc` and kernel sources (an allowlist
         for hardware and algorithm constants), and "a fast path gated on one

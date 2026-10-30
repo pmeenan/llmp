@@ -15,8 +15,8 @@ namespace llmp::kernels::ggml {
 class LaunchContext;
 inline constexpr const char* kDsv4QHeadName = "llmp.dsv4.qhead";
 
-// Normal RoPE on the last64 values of a512-value head, after unweighted
-// F32 RMSNorm. Parameters are graph-owned values, never device pointers.
+// Normal RoPE on an even suffix at an even offset, after unweighted F32
+// RMSNorm. Parameters are graph-owned values, never device pointers.
 struct Dsv4QHeadParams {
   float eps = 0;
   std::int32_t original_context = 0;
@@ -26,10 +26,20 @@ struct Dsv4QHeadParams {
   float attention = 0;
   float beta_fast = 0;
   float beta_slow = 0;
+  std::uint32_t dims = 64;
+  std::uint32_t offset = 448;
 };
 
-// Metadata selection only: contiguous F32[512,64,16..8192,1] and one
-// contiguous I32 position per token. Unsupported graphs keep both primitives.
+// Shared logical admission: positive head and token counts, even suffix and
+// offset, and signed byte extents. No model dimensions or token-count caps.
+bool Dsv4QHeadShape(std::uint64_t width, std::uint64_t heads, std::uint64_t rows,
+                    const Dsv4QHeadParams& params);
+// The historically qualified body and launch, including the optional F16
+// output, remain confined to their original corridor.
+bool Dsv4QHeadLegacy(std::uint64_t width, std::uint64_t heads, std::uint64_t rows,
+                     const Dsv4QHeadParams& params);
+// Metadata selection only: packed F32[width,heads,rows,1], one packed I32
+// position per token. Unsupported graphs keep both primitives.
 bool Dsv4QHeadFits(const ggml_tensor* x, const ggml_tensor* positions,
                    const Dsv4QHeadParams& params);
 // `type` F32, or F16 (experimental): the same values rounded to nearest.

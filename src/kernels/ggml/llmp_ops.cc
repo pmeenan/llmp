@@ -2928,11 +2928,28 @@ ggml_tensor* Dsv4OrderedReduce(ggml_context* context, ggml_tensor* down, ggml_te
 
 ggml_tensor* Dsv4QHead(ggml_context* context, ggml_tensor* x, ggml_tensor* positions,
                        const Dsv4QHeadParams& params, ggml_type type) {
-  static_assert(sizeof(params) == 32 && kEpsOffset + sizeof(params) <= GGML_MAX_OP_PARAMS);
+  // Q-head uses the complete space after GGML's custom header, including
+  // the eight bytes left unused by the common 32-byte payload accessor.
+  constexpr auto offset = GGML_MAX_OP_PARAMS - sizeof(Dsv4QHeadParams);
+  static_assert(sizeof(Dsv4QHeadParams) == 40 && sizeof(LlmpCustomParams) <= offset);
+  if (!Dsv4QHeadFits(x, positions, params) ||
+      (type != GGML_TYPE_F32 &&
+       (type != GGML_TYPE_F16 ||
+        !Dsv4QHeadLegacy(static_cast<std::uint64_t>(x->ne[0]), static_cast<std::uint64_t>(x->ne[1]),
+                         static_cast<std::uint64_t>(x->ne[2]), params))))
+    return nullptr;
   ggml_tensor* node = Custom(context, type, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]},
                              {x, positions}, kTagDsv4QHead.data());
-  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset, &params, sizeof(params));
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + offset, &params, sizeof(params));
   return node;
+}
+
+Dsv4QHeadParams Dsv4QHeadParamsOf(const ggml_tensor* node) {
+  constexpr auto offset = GGML_MAX_OP_PARAMS - sizeof(Dsv4QHeadParams);
+  static_assert(sizeof(LlmpCustomParams) <= offset);
+  Dsv4QHeadParams params{};
+  std::memcpy(&params, reinterpret_cast<const char*>(node->op_params) + offset, sizeof(params));
+  return params;
 }
 
 ggml_tensor* Dsv4F16Copy(ggml_context* context, ggml_tensor* x) {

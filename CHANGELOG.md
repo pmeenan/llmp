@@ -24,6 +24,11 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Unweighted RMS-norm plus normal suffix-RoPE fusion accepts checked packed
+  F32 head widths, head counts and token counts beyond its original model
+  shape, preserving qualified kernels and F16 folding
+  ([scope, numerical limits and regression checks](docs/experiments/qhead-capability/RESULTS.md)).
+
 - Shared packed EXL3 mul1 integer K1–K8 kernels, with real GEMV at
   K2/K3/K4 and exact codebook/rate capacity and part validation. The bounded
   native operator screen passes; no new model checkpoint is qualified.

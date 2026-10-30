@@ -74,8 +74,8 @@ LLMP_GGML_RECIPE("ggml.rms_norm", llmp::ir::Primitive(llmp::ir::Op::kRmsNorm),
                  ([](LaunchContext& launch, Nodes n) { return RmsNorm(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kDsv4QHeadName, llmp::ir::Primitive(llmp::ir::Op::kRope),
-                 "QHeadKernel: native 256-thread RMS reduction at width512, explicit F32 "
-                 "normalization rounding and normal tail64 RoPE multiply/FMA order",
+                 "QHeadKernel: unchanged qualified body; QHeadGenericKernel: checked packed "
+                 "heads, native-width RMS reduction, F32 rounding and normal suffix RoPE",
                  1, ([](ConstNodes n) { return CheckDsv4QHead(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunDsv4QHead(launch, n[0]); }))
 

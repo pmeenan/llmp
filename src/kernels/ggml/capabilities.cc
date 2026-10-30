@@ -1349,22 +1349,41 @@ bool ShapedOperand(const ex::CapabilityQuery& q, std::uint8_t at,
 
 bool AcceptsDsv4QHead(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::NormRopeParams>(q);
-  const auto tokens = Ne(q, 0, 2);
-  if (!Built(q) || !p || tokens < 16 || tokens > 8192 ||
-      !ShapedOperand(q, 0, {512, 64, tokens, 1}) || !ShapedOperand(q, 1, {tokens, 1, 1, 1}) ||
-      !ShapedOperand(q, kOut, {512, 64, tokens, 1}) || Has(q, 2))
+  const auto width = Ne(q, 0, 0), heads = Ne(q, 0, 1), tokens = Ne(q, 0, 2);
+  if (!Built(q) || !p || q.operands.size() != 3 ||
+      !ShapedOperand(q, 0, {width, heads, tokens, 1}) || !ShapedOperand(q, 1, {tokens, 1, 1, 1}) ||
+      !ShapedOperand(q, kOut, {width, heads, tokens, 1}))
     return false;
   const auto& r = p->rope;
-  const std::array values{p->eps,        r.base,      r.scale,    r.ext_factor,
-                          r.attn_factor, r.beta_fast, r.beta_slow};
-  return r.mode == ir::RopeMode::kNormal && !r.inverse && !r.table && !r.llama3 &&
-         r.rotated_dims == UINT32_MAX && r.dims == 64 && r.offset == 448 &&
-         r.original_context <=
-             static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) &&
-         std::ranges::all_of(values, [](float v) { return std::isfinite(v); }) && p->eps >= 0 &&
-         r.base > 0 && r.scale > 0 && r.ext_factor >= 0 &&
-         (r.ext_factor == 0 ||
-          (r.original_context > 0 && r.beta_fast > 0 && r.beta_slow > 0 && r.base != 1));
+  if (r.mode != ir::RopeMode::kNormal || r.inverse || r.table || r.llama3 ||
+      r.rotated_dims != UINT32_MAX || r.original_context > INT32_MAX ||
+      !Dsv4QHeadShape(width, heads, tokens,
+                      {.eps = p->eps,
+                       .original_context = static_cast<std::int32_t>(r.original_context),
+                       .base = r.base,
+                       .scale = r.scale,
+                       .extension = r.ext_factor,
+                       .attention = r.attn_factor,
+                       .beta_fast = r.beta_fast,
+                       .beta_slow = r.beta_slow,
+                       .dims = r.dims,
+                       .offset = r.offset}))
+    return false;
+  for (const auto& o : q.operands) {
+    const auto encoding = o.operand == 1 ? Encoding::kI32 : Encoding::kF32;
+    if (o.encoding != encoding || o.layout != Layout::kDense || !o.memory ||
+        o.memory->view_offset % sizeof(float) != 0 ||
+        (o.memory->root_alignment != 0 && (o.memory->root_alignment < sizeof(float) ||
+                                           o.memory->root_alignment % sizeof(float) != 0)))
+      return false;
+    std::uint64_t stride = sizeof(float);
+    for (std::size_t d = 0; d < 4; ++d) {
+      if (o.memory->nb[d] != stride || o.ne[d] == 0 || o.ne[d] > INT64_MAX / stride) return false;
+      stride *= o.ne[d];
+    }
+    if (o.memory->view_offset > static_cast<std::uint64_t>(INT64_MAX) - stride) return false;
+  }
+  return true;
 }
 
 bool AcceptsDsv4OutA(const ex::CapabilityQuery& q) {
@@ -2945,7 +2964,7 @@ const std::array kEntries = {
           "; closed rounded-query score, visible selection and complete sparse mask"},
     Entry{kDsv4QHeadName,
           Cap(F(FusedKind::kRmsNormMulRope), kDsv4QHeadRules, &AcceptsDsv4QHead, true),
-          "; packed F32 [512, 64, 16..8192] Q heads and normal rotary tail"},
+          "; checked packed F32 heads, normal even rotary suffix and one I32 position per token"},
     Entry{kDsv4CompressName,
           Cap(F(FusedKind::kSoftmaxPoolCompress), kDsv4CompressRules, &AcceptsDsv4Compress, true),
           "; F32 compressor values/scores, ratio 1..1024, at most 65535 blocks"},
