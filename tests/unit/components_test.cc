@@ -1664,37 +1664,41 @@ TEST(ComponentsTest, Q8CacheOverrideIsPaidAtomicAndChangesStateIdentity) {
 }
 
 TEST(ComponentsTest, Q8CacheReferenceUsesBlockStateAcrossRingAndOwners) {
-  auto component = Attention(8, 0.0, false, "neox", "pre");
-  for (auto& p : component.params) {
-    if (p.name == "key_dim" || p.name == "value_dim" || p.name == "rope_dims") p.value = I(64);
-    if (p.name == "rope_scale") p.value = R(1e-30);
+  for (const std::int64_t dim : {64, 128}) {
+    SCOPED_TRACE(dim);
+    auto component = Attention(8, 0.0, false, "neox", "pre");
+    for (auto& p : component.params) {
+      if (p.name == "key_dim" || p.name == "value_dim" || p.name == "rope_dims") p.value = I(dim);
+      if (p.name == "rope_scale") p.value = R(1e-30);
+    }
+    component.params.push_back(P("kv_encoding", N("q8_0")));
+    component.params.push_back(P("qkv_bias", true));
+    std::ranges::sort(component.params, {}, &Param::name);
+    const auto instance = MakeInstance(component, kFacts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(instance) << instance.error();
+    const auto d = static_cast<std::uint64_t>(dim);
+    auto formats = AttentionFormats(Encoding::kF32);
+    formats[1] = Matrix(Encoding::kF32, kWidth, 4 * d);
+    formats[2] = formats[3] = Matrix(Encoding::kF32, kWidth, 2 * d);
+    formats[4] = Matrix(Encoding::kF32, 4 * d, kWidth);
+    formats.push_back(Vector(4 * d));
+    formats.push_back(Vector(2 * d));
+    formats.push_back(Vector(2 * d));
+    const std::array<std::uint64_t, 2> cells{20, 20};
+    // Exact nonzero bias-driven blocks isolate encode/store/read and ring
+    // geometry from projection-rounding differences between the two references.
+    Compare(*instance, formats, cells, AttentionSteps(32), kOutputTolerance, kF16StateTolerance,
+            {{1, {0.0F, 0.0F}},
+             {2, {0.0F, 0.0F}},
+             {3, {0.0F, 0.0F}},
+             {9, {0.125F, 0.0F}},
+             {10, {0.25F, 0.0F}},
+             {11, {0.5F, 0.0F}}});
   }
-  component.params.push_back(P("kv_encoding", N("q8_0")));
-  component.params.push_back(P("qkv_bias", true));
-  std::ranges::sort(component.params, {}, &Param::name);
-  const auto instance = MakeInstance(component, kFacts, Site::kLayer, 0, 1);
-  ASSERT_TRUE(instance) << instance.error();
-  auto formats = AttentionFormats(Encoding::kF32);
-  formats[1] = Matrix(Encoding::kF32, kWidth, 256);
-  formats[2] = formats[3] = Matrix(Encoding::kF32, kWidth, 128);
-  formats[4] = Matrix(Encoding::kF32, 256, kWidth);
-  formats.push_back(Vector(256));
-  formats.push_back(Vector(128));
-  formats.push_back(Vector(128));
-  const std::array<std::uint64_t, 2> cells{20, 20};
-  // Exact nonzero bias-driven blocks isolate encode/store/read and ring
-  // geometry from projection-rounding differences between the two references.
-  Compare(*instance, formats, cells, AttentionSteps(32), kOutputTolerance, kF16StateTolerance,
-          {{1, {0.0F, 0.0F}},
-           {2, {0.0F, 0.0F}},
-           {3, {0.0F, 0.0F}},
-           {9, {0.125F, 0.0F}},
-           {10, {0.25F, 0.0F}},
-           {11, {0.5F, 0.0F}}});
 }
 
 TEST(ComponentsTest, Q8CacheViewsPreserveWholeHeadBlocksAndRefuseUnsupportedGeometry) {
-  for (const std::int64_t dim : {64, 256}) {
+  for (const std::int64_t dim : {64, 128, 256}) {
     auto component = Attention(0, 0.0, false, "neox", "pre");
     for (auto& p : component.params)
       if (p.name == "key_dim" || p.name == "value_dim" || p.name == "rope_dims") p.value = I(dim);

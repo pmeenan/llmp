@@ -351,11 +351,11 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     return std::unexpected("stateless attention does not use quantized KV state");
   }
   if (d.kv_encoding == Encoding::kQ8_0 &&
-      (d.kd != d.vd || (d.kd != 64 && d.kd != 256 && d.kd != 512) || d.explicit_scores ||
-       (d.kd != 256 && d.softcap != 0.0F)))
+      (d.kd != d.vd || (d.kd != 64 && d.kd != 128 && d.kd != 256 && d.kd != 512) ||
+       d.explicit_scores || (d.kd != 128 && d.kd != 256 && d.softcap != 0.0F)))
     return std::unexpected(
-        "quantized KV requires owned D64/D256/D512 attention, equal K/V, "
-        "no explicit scores and softcap only at D256");
+        "quantized KV requires owned D64/D128/D256/D512 attention, equal K/V, "
+        "no explicit scores and softcap only at D128/D256");
   if (d.heads % d.kv_heads != 0) return std::unexpected("heads are not a multiple of kv_heads");
   if (d.rope_dims % 2 != 0 || d.rope_offset + d.rope_dims > d.kd) {
     return std::unexpected("rope_dims is odd or past key_dim");

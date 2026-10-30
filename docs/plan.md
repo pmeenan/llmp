@@ -601,9 +601,12 @@ D-122).
         have no device path today); an FP8 E4M3 block-scaled product for the
         DeepSeek and Qwen FP8 safetensors U3b imports; EXL3 device instances
         for 3inst, mul1 and 2–3 bpw (MCG at 4/5/6/8 bpw only today);
-        quantized KV at head size 128 by capability fallback and kernel
-        instances instead of a refusal in component validation
-        (`components/attention.cc`); the MXFP8 scale swizzle done once at
+        the [head-size-128 quantized KV spike](experiments/m35-u7d-kv128/RESULTS.md)
+        is complete (2026-10-30): native Q8_0/Q4_0 vector instances and
+        checked primitive fallback, including softcap and blocked state.
+        Q8 remains a default-off per-alias mode and Q4 kernel-only; operator
+        error/speed screens do not qualify model quality. Remaining: the
+        MXFP8 scale swizzle done once at
         import and recorded as a layout (D-108, D-113), not on every prefill
         step.
       - **U7e (complete 2026-10-30):** Qwen2 uses the shared dense policy;

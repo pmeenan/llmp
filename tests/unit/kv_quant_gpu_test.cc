@@ -833,7 +833,12 @@ struct AttentionCase {
 };
 
 TEST_F(KvQuantTest, AttentionMatchesTheReferenceExecutorAtDecodeAndPrefillShapes) {
-  const std::array<AttentionCase, 12> cases = {{
+  const std::array<AttentionCase, 17> cases = {{
+      {.head = 128, .heads = 14, .kv_heads = 2, .rows = 1, .cells = 512},
+      {.head = 128, .heads = 4, .kv_heads = 2, .rows = 2, .cells = 512, .softcap = 30.0f},
+      {.head = 128, .heads = 14, .kv_heads = 2, .rows = 33, .cells = 768},
+      {.head = 128, .heads = 2, .kv_heads = 2, .rows = 1025, .cells = 1280},
+      {.head = 128, .heads = 2, .kv_heads = 2, .rows = 1, .cells = 256},
       {.head = 64, .heads = 14, .kv_heads = 2, .rows = 1, .cells = 512},
       // No GQA; and from 1,024 odd rows, the pre-pass reading a padding row.
       {.head = 64, .heads = 2, .kv_heads = 2, .rows = 1, .cells = 256},
@@ -968,10 +973,14 @@ TEST_F(KvQuantTest, ChecksRefuseWhatTheKernelsWouldNotTake) {
   };
   EXPECT_TRUE(kg::CheckFlashAttnVecQuant(attention(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 64, 256, 0)));
   EXPECT_TRUE(kg::CheckFlashAttnVecQuant(attention(GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, 256, 256, 9)));
-  // Mixed encodings, an F16 V, D 128, softcap at D 64, unpadded cells.
+  for (const auto type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+    EXPECT_TRUE(kg::CheckFlashAttnVecQuant(attention(type, type, 128, 256, 0)));
+    EXPECT_TRUE(kg::CheckFlashAttnVecQuant(attention(type, type, 128, 256, 9)));
+  }
+  // Mixed encodings, an F16 V, D 192, softcap at D 64, unpadded cells.
   for (ggml_tensor* node : {attention(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 64, 256, 0),
                             attention(GGML_TYPE_Q8_0, GGML_TYPE_F16, 64, 256, 0),
-                            attention(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 128, 256, 0),
+                            attention(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 192, 256, 0),
                             attention(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 64, 256, 5),
                             attention(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 64, 320, 0)}) {
     EXPECT_FALSE(kg::CheckFlashAttnVecQuant(node));
@@ -1109,8 +1118,13 @@ TEST_F(KvQuantTest, TheRegistryDeclaresEachWithItsCapability) {
     EXPECT_EQ(attention(Encoding::kQ8_0, 256, rows, arch),
               Of{std::string(kg::kFlashAttnVecQ8Name)});
     EXPECT_EQ(attention(Encoding::kQ4_0, 64, rows, arch), Of{std::string(kg::kFlashAttnVecQ4Name)});
+    EXPECT_EQ(attention(Encoding::kQ8_0, 128, rows, arch),
+              Of{std::string(kg::kFlashAttnVecQ8Name)});
+    EXPECT_EQ(attention(Encoding::kQ4_0, 128, rows, arch),
+              Of{std::string(kg::kFlashAttnVecQ4Name)});
   }
-  EXPECT_EQ(attention(Encoding::kQ8_0, 128, 1, arch), Of{});
+  EXPECT_EQ(attention(Encoding::kQ8_0, 192, 1, arch), Of{});
+  EXPECT_EQ(attention(Encoding::kQ4_0, 192, 1, arch), Of{});
   // D 512 (Gemma 4's global layers) is compiled for Q8_0 alone.
   EXPECT_EQ(attention(Encoding::kQ8_0, 512, 1, arch), Of{std::string(kg::kFlashAttnVecQ8Name)});
   EXPECT_EQ(attention(Encoding::kQ4_0, 512, 1, arch), Of{});

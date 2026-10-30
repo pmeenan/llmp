@@ -2328,7 +2328,7 @@ GGML's attention reads at the pin, Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0.
 Membership is not a device claim: a state may use an encoding only where
 its plan finds an attention that reads it and a cache store that writes
 it, which today means F16 or F32 everywhere and, on CUDA, Q8_0 at head
-sizes 64, 256 and 512 and Q4_0 at 64 and 256 (below). Whether one is
+sizes 64, 128, 256 and 512 and Q4_0 at 64, 128 and 256 (below). Whether one is
 exact for a state is `format::Lossless(the contract's encoding, the stored
 one)`: an F16 KV cache stores exactly as F16 or F32 and lossily as BF16 or
 any block. The CPU reference encodes and decodes each (`EncodeRows`
@@ -2339,12 +2339,12 @@ executor's cache stores can write them.
 `src/kernels/ggml/kv_quant.h` reads and writes block-quantized KV caches,
 declared with capabilities; the bounded dense Q8_0 opt-in below now consumes them:
 - *Attention.* GGML's vector kernel at the pin, compiled for K and V both
-  Q8_0 (D 64, 256 and 512) or both Q4_0 (D 64 and 256 only)
-  (`fattn_vec_quant.cu`, five `ggml_cuda_flash_attn_ext_vec_case` instances
+  Q8_0 (D 64, 128, 256 and 512) or both Q4_0 (D 64, 128 and 256)
+  (`fattn_vec_quant.cu`, seven `ggml_cuda_flash_attn_ext_vec_case` instances
   with GGML's device flags),
   as `ggml.flash_attn_ext.vec_q8_0` and `_q4_0`: Q F32, K and V in GGML's
-  blocks, an F16 mask; GQA of any whole ratio, softcap at D 256, no sinks
-  or ALiBi. The kernel reads the blocks directly at every number of query
+  blocks, an F16 mask; GQA of any whole ratio, softcap at D 128/256,
+  optional F32 sinks, no ALiBi. The kernel reads the blocks directly at every number of query
   rows (one, or two to a CUDA block), quantizing Q to Q8_1 in shared
   memory for the K product; so the capability takes any rows at rung 1
   with no expansion. The earlier note here had the conversion wrong: it
@@ -2358,10 +2358,13 @@ declared with capabilities; the bounded dense Q8_0 opt-in below now consumes the
   not measured. D 64 serves Qwen2 and D 256 Gemma 2 and 3, Gemma 4's
   local layers and Qwen3.8's head size, and Q8_0 at D 512 (Gemma 4's global
   layers, DeepSeek V4, DSpark) was added by K1 beyond upstream's 256 limit.
-  No current model's K or V has D 128, the most common size elsewhere, and
-  the component validation (`attention.cc`) refuses a quantized cache at any
-  head size other than 64, 256 and 512 rather than falling back by
-  capability. On spark-b the unit compiles in 19.0 s alone
+  U7d adds the pinned upstream D128 Q8_0/Q4_0 instances and D128 softcap.
+  Dense Q8 components admit D128; the capability selects blocked vector
+  attention for decode and prefill, including ragged owners whose F16-only
+  owner fusion falls back to one quantized primitive per segment. Persistent
+  K/V are never widened. Shape, stride, mask-padding and finite-parameter
+  checks refuse unsupported queries before lowering.
+  Historical compilation measurement: On spark-b the unit compiles in 19.0 s alone
   (`fattn.cu`'s two F16 cases: 7.5 s) into a 1.77 MB object, and with the
   stores below `llmp-runtime` grows from 226.3 to 228.3 MB (sm_121a SASS
   only; the workstation's profile adds sm_86's).
@@ -2408,7 +2411,7 @@ declared with capabilities; the bounded dense Q8_0 opt-in below now consumes the
 
 **Bounded dense Q8_0 opt-in (D-117).** The shared dense component computes
 blocked K/V cell strides with the format size rule, uses existing quantizing
-stores and vector attention at D64/D256, and retains the F16 primitive/fusion
+stores and vector attention at D64/D128/D256/D512, and retains the F16 primitive/fusion
 behavior by default. The CPU component oracle reuses `EncodeRows`/`DecodeRows`
 through a synchronous bounded row codec. An alias's `kv_cache_encoding` override
 validates the complete authenticated target spec and pays parameter storage

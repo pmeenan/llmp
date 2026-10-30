@@ -24,6 +24,11 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Quantized attention supports head size 128 with native Q8_0/Q4_0 vector
+  kernels, softcap and checked primitive fallback. Q8 remains default-off
+  per alias; Q4 is kernel-only
+  ([operator results and limits](docs/experiments/m35-u7d-kv128/RESULTS.md)).
+
 - Ordered reduction and sigmoid HC accept more widths, slots and streams
   within checked storage bounds, while scaled SiLU preserves its original
   finite scale ([bounded correctness and kernel speed results](docs/experiments/hc-reduce/RESULTS.md)).

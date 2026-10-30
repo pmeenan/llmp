@@ -2251,30 +2251,79 @@ bool AcceptsGatedCombine(const ex::CapabilityQuery& q) { return Built(q) && Has(
 bool AcceptsAny(const ex::CapabilityQuery& q) { return Built(q); }
 bool AcceptsPrepared(const ex::CapabilityQuery& q) { return Built(q) && Routed(q); }
 
-// kv_quant.h's: head sizes 64, 256 (with optional positive logit softcap
-// at D=256), and 512 for Q8_0 alone (fattn_vec_quant.cu compiles no Q4_0 instance
+// kv_quant.h's: head sizes 64, 128, 256 (with optional positive logit softcap
+// at D=128/256), and 512 for Q8_0 alone (fattn_vec_quant.cu compiles no Q4_0 instance
 // there), optional F32 sinks; rows of whole blocks.
 bool QuantAttention(const ex::CapabilityQuery& q, bool d512 = true) {
   const auto* sinks = Operand(q, 4);
-  if (!Built(q) || !(q.k == 64 || q.k == 256 || (d512 && q.k == 512)) || q.n != q.k) {
+  if (!Built(q) || !(q.k == 64 || q.k == 128 || q.k == 256 || (d512 && q.k == 512)) || q.n != q.k) {
     return false;
   }
   if (sinks && (sinks->encoding != Encoding::kF32 || sinks->layout != Layout::kDense)) {
     return false;
   }
   if (const auto p = ParamsOf<ir::AttnParams>(q)) {
-    if (p->max_bias > 0.0F || p->sparse_any ||
-        (p->softcap != 0.0F && !(q.k == 256 && p->softcap > 0.0F))) {
+    if (!std::isfinite(p->scale) || p->scale <= 0.0F || p->max_bias != 0.0F ||
+        p->accumulate != ir::Accumulate::kF32 || p->sparse_any || p->n_kv_max != 0 ||
+        !std::isfinite(p->softcap) ||
+        (p->softcap != 0.0F && !std::isfinite(p->scale / p->softcap)) ||
+        (p->softcap != 0.0F && !((q.k == 128 || q.k == 256) && p->softcap > 0.0F))) {
       return false;
     }
   }
   const auto* qo = Operand(q, 0);
   const auto* ko = Operand(q, 1);
-  if (qo != nullptr && qo->ne[0] > 0 && qo->ne[3] != 1) return false;
-  if (ko != nullptr && ko->ne[0] > 0 && (ko->ne[3] != 1 || ko->ne[1] % 256 != 0)) {
+  // Shape-free probes enumerate implementations; real planner queries carry
+  // all operands. Match the launch contract before selecting the primitive.
+  if (!qo || qo->ne[0] == 0) return true;
+  const auto* vo = Operand(q, 2);
+  const auto* mask = Operand(q, 3);
+  const auto* out = Operand(q, kOut);
+  if (!ko || !vo || !mask || !out || qo->ne[0] != q.k || ko->ne[0] != q.k || vo->ne != ko->ne ||
+      qo->ne[3] != 1 || ko->ne[3] != 1 || qo->ne[1] == 0 || qo->ne[2] == 0 || ko->ne[1] == 0 ||
+      ko->ne[2] == 0 || qo->ne[2] % ko->ne[2] != 0 || ko->ne[1] % 256 != 0 ||
+      mask->ne[0] != ko->ne[1] || mask->ne[1] < qo->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+      (qo->ne[1] >= 1024 && mask->ne[1] - qo->ne[1] < qo->ne[1] % 2) ||
+      out->encoding != Encoding::kF32 || out->layout != Layout::kDense ||
+      out->ne != std::array<std::uint64_t, 4>{q.k, qo->ne[2], qo->ne[1], 1})
     return false;
-  }
-  return true;
+  const auto bounded = [](const ex::OperandFormat* op, std::uint64_t element, std::uint64_t block,
+                          std::uint64_t alignment, std::uint64_t limit, bool every_stride) {
+    if (!op->memory || op->memory->nb[0] != element || op->ne[0] % block != 0 ||
+        op->memory->view_offset % alignment != 0 ||
+        (op->memory->root_alignment && op->memory->root_alignment % alignment != 0))
+      return false;
+    std::uint64_t extent = 0;
+    if (__builtin_mul_overflow(op->ne[0] / block, element, &extent)) return false;
+    for (std::size_t i = 1; i < 4; ++i) {
+      const auto stride = op->memory->nb[i];
+      if (op->ne[i] == 0 || stride > std::uint64_t{INT64_MAX} ||
+          (every_stride && stride % alignment != 0) || (block > 1 && stride % element != 0))
+        return false;
+      std::uint64_t term = 0;
+      if (__builtin_mul_overflow(op->ne[i] - 1, stride, &term) ||
+          __builtin_add_overflow(extent, term, &extent))
+        return false;
+    }
+    return extent <= limit;
+  };
+  const std::uint64_t block = ko->encoding == Encoding::kQ8_0 ? 34 : 18;
+  if (!bounded(qo, 4, 1, 16, INT32_MAX, true) || !bounded(ko, block, 32, 2, INT32_MAX, false) ||
+      !bounded(vo, block, 32, 2, INT32_MAX, false) ||
+      !bounded(mask, 2, 1, 16, std::uint64_t{INT32_MAX} * 2, true) || !PackedOf(mask, 2) ||
+      !bounded(out, 4, 1, 16, std::uint64_t{INT32_MAX} * 4, false) || !PackedOf(out, 4))
+    return false;
+  if (mask->memory->nb[1] > INT32_MAX / std::max<std::uint64_t>(1, qo->ne[1] - 1)) return false;
+  // PlanVectorGrid's launch-time bounds: x=query tiles, z=query heads,
+  // and the pinned launcher's signed tail-efficiency product (times100).
+  const auto tiles_x = qo->ne[1] / 2 + qo->ne[1] % 2;
+  const auto tiles_kv = ko->ne[1] / q.k + (ko->ne[1] % q.k != 0);
+  std::uint64_t tiles = 0;
+  if (tiles_x > INT32_MAX || qo->ne[2] > 65535 ||
+      __builtin_mul_overflow(tiles_x, qo->ne[2], &tiles) || tiles_kv > (INT32_MAX / 100) / tiles)
+    return false;
+  return !sinks || (sinks->ne == std::array<std::uint64_t, 4>{qo->ne[2], 1, 1, 1} &&
+                    bounded(sinks, 4, 1, 4, INT32_MAX, false));
 }
 bool AcceptsQuantAttention(const ex::CapabilityQuery& q) { return QuantAttention(q, true); }
 bool AcceptsQ4Attention(const ex::CapabilityQuery& q) { return QuantAttention(q, false); }
@@ -2901,11 +2950,13 @@ const std::array kEntries = {
               kMulMatIdSteps),
           kBuilt},
     // Block-quantized KV caches (kv_quant.h).
-    Entry{kFlashAttnVecQ8Name, Cap(P(Op::kAttention), kQ8Attention, &AcceptsQuantAttention, false),
-          "; selectable for the build's SASS architectures at head size 64, 256 or 512 (K's and "
-          "V's), with or without F32 sinks"},
+    Entry{
+        kFlashAttnVecQ8Name, Cap(P(Op::kAttention), kQ8Attention, &AcceptsQuantAttention, false),
+        "; selectable for the build's SASS architectures at head size 64, 128, 256 or 512 (K's and "
+        "V's), with or without F32 sinks"},
     Entry{kFlashAttnVecQ4Name, Cap(P(Op::kAttention), kQ4Attention, &AcceptsQ4Attention, false),
-          "; selectable for the build's SASS architectures at head size 64 or 256 (K's and V's), "
+          "; selectable for the build's SASS architectures at head size 64, 128 or 256 (K's and "
+          "V's), "
           "with or without F32 sinks"},
     Entry{kSetRowsQuantName,
           Cap(P(Op::kCacheStore), kQuantStore, &AcceptsQuantStore, true, {}, 0, {.k_multiple = 32}),

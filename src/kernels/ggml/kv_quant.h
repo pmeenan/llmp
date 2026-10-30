@@ -145,9 +145,9 @@ std::string_view FlashAttnVecQuantName(ggml_type k_type);
 // A ggml_flash_attn_ext node: F32 Q [D, rows, heads], K and V [D, cells,
 // KV heads] of one encoding (Q8_0 or Q4_0) over cells padded to 256, a
 // whole number of query heads per KV head, an F16 mask [cells, >= rows]
-// (rows rounded up to even from 1,024, which the mask pre-pass reads), no
-// sinks, one sequence; D 64 or 256, a positive finite scale, a finite
-// positive softcap at D 256 only (upstream compiles none at D 64), no
+// (rows rounded up to even from 1,024, which the mask pre-pass reads),
+// optional F32 sinks, one sequence; D 64, 128 or 256 (also 512 for Q8_0),
+// a positive finite scale, a finite positive softcap at D 128 or 256, no
 // ALiBi, F32 precision; F32 output [D, heads, rows]. K's and V's bases and
 // strides whole blocks at 2-byte alignment (the kernel's block reads), Q
 // and the mask 16-byte aligned, everything within the kernel's 32-bit

@@ -139,7 +139,7 @@ TEST(Q8StateTest, DenseAttentionD512ShapesAndState) {
     EXPECT_EQ(state.tensors[1].cell_bytes, 1088U);
   }
 
-  // Refused: D=512 with softcap != 0.0 (softcap is only valid at D256).
+  // Refused: D=512 with softcap != 0.0 (softcap is only valid at D128/D256).
   {
     auto comp = MakeDenseAttention(512, "q8_0", 50.0);
     auto inst = MakeInstance(comp, kFacts, Site::kLayer, 0, 1);
@@ -157,11 +157,25 @@ TEST(Q8StateTest, DenseAttentionD512ShapesAndState) {
     EXPECT_FALSE(inst.has_value());
   }
 
-  // Refused: unsupported head dimension D=128 for Q8_0.
+  // Refused: unsupported head dimension D=192 for Q8_0.
   {
-    auto comp = MakeDenseAttention(128, "q8_0", 0.0);
+    auto comp = MakeDenseAttention(192, "q8_0", 0.0);
     auto inst = MakeInstance(comp, kFacts, Site::kLayer, 0, 1);
     EXPECT_FALSE(inst.has_value());
+  }
+}
+
+TEST(Q8StateTest, DenseAttentionD128StateAndSoftcap) {
+  for (const double softcap : {0.0, 30.0}) {
+    const auto component = MakeDenseAttention(128, "q8_0", softcap);
+    const auto instance = MakeInstance(component, kFacts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(instance) << instance.error();
+    const auto state = instance->def->state(*instance);
+    ASSERT_EQ(state.tensors.size(), 2U);
+    for (const auto& tensor : state.tensors) {
+      EXPECT_EQ(tensor.encoding, Encoding::kQ8_0);
+      EXPECT_EQ(tensor.cell_bytes, 272U);  // Two heads, four 34-byte blocks each.
+    }
   }
 }
 
@@ -594,8 +608,8 @@ TEST(Q8StateTest, AcceptsQuantAttentionPredicate) {
   ASSERT_NE(cap, nullptr);
   ASSERT_NE(cap->accepts, nullptr);
 
-  // Accepted head dimensions: 64, 256, 512.
-  for (const std::uint64_t head : {64U, 256U, 512U}) {
+  // Accepted head dimensions: 64, 128, 256, 512.
+  for (const std::uint64_t head : {64U, 128U, 256U, 512U}) {
     execution::CapabilityQuery q{
         .k = head,
         .n = head,
@@ -604,11 +618,11 @@ TEST(Q8StateTest, AcceptsQuantAttentionPredicate) {
     EXPECT_TRUE(cap->accepts(q)) << "head dim: " << head;
   }
 
-  // Rejected head dimension 128.
+  // Rejected uncompiled head dimension 192.
   {
     execution::CapabilityQuery q{
-        .k = 128,
-        .n = 128,
+        .k = 192,
+        .n = 192,
         .arch = 121,
     };
     EXPECT_FALSE(cap->accepts(q));
@@ -689,12 +703,12 @@ TEST(Q8StateTest, CheckFlashAttnVecQuantHead512) {
       kg::CheckFlashAttnVecQuant(make_attention(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 512, 256, 0.0f))
           .has_value());
 
-  // D=512, Q4_0 -> Rejected (Q4_0 is only compiled at 64 and 256).
+  // D=512, Q4_0 -> Rejected (Q4_0 is only compiled at 64, 128 and 256).
   EXPECT_FALSE(
       kg::CheckFlashAttnVecQuant(make_attention(GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, 512, 256, 0.0f))
           .has_value());
 
-  // D=512, softcap = 5.0 -> Rejected (softcap is only valid at D256).
+  // D=512, softcap = 5.0 -> Rejected (softcap is only valid at D128/D256).
   EXPECT_FALSE(
       kg::CheckFlashAttnVecQuant(make_attention(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 512, 256, 5.0f))
           .has_value());

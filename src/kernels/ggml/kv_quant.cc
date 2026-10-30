@@ -107,9 +107,9 @@ std::expected<void, KernelFailure> CheckFlashAttnVecQuant(const ggml_tensor* nod
     return Rejected("attention over an empty or unmeasurable tensor");
   }
   const std::int64_t head = q->ne[0];
-  if (head != 64 && head != 256 && (head != 512 || k->type != GGML_TYPE_Q8_0)) {
+  if (head != 64 && head != 128 && head != 256 && (head != 512 || k->type != GGML_TYPE_Q8_0)) {
     return Rejected(
-        "quantized vector attention is compiled at head sizes 64 and 256 (and 512 for Q8_0)");
+        "quantized vector attention is compiled at head sizes 64, 128 and 256 (and 512 for Q8_0)");
   }
   // ggml_flash_attn_ext's shapes (ggml.c) at head size D: Q [D, rows,
   // heads], K and V [D, cells, kv heads], one sample, a whole number of
@@ -136,14 +136,14 @@ std::expected<void, KernelFailure> CheckFlashAttnVecQuant(const ggml_tensor* nod
   if (q->ne[1] >= 1024 && mask->ne[1] < q->ne[1] + (q->ne[1] % 2)) {
     return Rejected("attention from 1,024 odd query rows without the mask row the pre-pass reads");
   }
-  // A positive finite scale; a finite positive softcap at D 256 (the vector
+  // A positive finite scale; a finite positive softcap at D 128 or 256 (the vector
   // kernel compiles none at other sizes: fattn-vec.cuh's use_logit_softcap
   // guard); no ALiBi; the precision llama.cpp sets.
   const float scale = ParamF32(node, 0);
   const float softcap = ParamF32(node, 2);
   constexpr float kInf = std::numeric_limits<float>::infinity();
-  const bool cap_valid = softcap == 0.0f || (head == 256 && softcap > 0.0f && softcap < kInf &&
-                                             scale / softcap < kInf);
+  const bool cap_valid = softcap == 0.0f || ((head == 128 || head == 256) && softcap > 0.0f &&
+                                             softcap < kInf && scale / softcap < kInf);
   if (!(scale > 0.0f) || !(scale < kInf) || ParamF32(node, 1) != 0.0f || !cap_valid ||
       node->op_params[3] != GGML_PREC_F32) {
     return Rejected(

@@ -3,15 +3,10 @@
 // SPDX-License-Identifier: MIT AND Apache-2.0
 
 // GGML's vector flash-attention kernel over Q8_0 or Q4_0 K and V
-// (kv_quant.h FlashAttnVecQuant). The kernel, launch_fattn and the combine
-// and mask pre-pass kernels are GGML's own, from fattn-vec.cuh and
-// fattn-common.cuh at the pin: this unit instantiates exactly the cases
-// llmpalooza's models need, ggml_cuda_flash_attn_ext_vec_case<D, T, T> for
-// D 64 (Qwen2), 256 (Gemma 2, 3 and 4's local layers, Qwen3.8), and 512
-// (Gemma 4's global layers) and T Q8_0 (and Q4_0 at 64 and 256), as GGML's
-// template-instances/fattn-vec-instance-q8_0-q8_0.cu and -q4_0-q4_0.cu do for
-// D 64, 128 and 256, with GGML's device flags (CMakeLists.txt), as fattn.cu
-// builds its F16 cases. No model's K or V has head size 128 today.
+// (kv_quant.h FlashAttnVecQuant). The kernels and launch helpers come from
+// the pinned GGML fattn-vec.cuh and fattn-common.cuh. Compile Q8_0 at D64,
+// D128, D256 and D512, and Q4_0 at D64, D128 and D256, under GGML's device
+// flags. D128 is also an upstream template instance; D512 extends it.
 
 #include <cstdint>
 #include <cstring>
@@ -25,9 +20,11 @@
 #include "kernels/ggml/ops.h"
 
 DECL_FATTN_VEC_CASE(64, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+DECL_FATTN_VEC_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 DECL_FATTN_VEC_CASE(256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 DECL_FATTN_VEC_CASE(512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 DECL_FATTN_VEC_CASE(64, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
+DECL_FATTN_VEC_CASE(128, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 DECL_FATTN_VEC_CASE(256, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 
 namespace llmp::kernels::ggml {
@@ -71,16 +68,16 @@ std::expected<FlashAttnPlan, KernelFailure> PlanFlashAttnVecQuant(const LaunchCo
   int per_sm = 0;
   const bool capped = softcap != 0.0f;
   const std::int64_t head = q->ne[0];
+  const auto occupancy_for = [&]<int kHead>() {
+    return q8 ? Occupancy<kHead, GGML_TYPE_Q8_0>(threads, plan.columns_per_block, capped, &per_sm)
+              : Occupancy<kHead, GGML_TYPE_Q4_0>(threads, plan.columns_per_block, capped, &per_sm);
+  };
   const cudaError_t occupancy =
-      head == 64
-          ? (q8 ? Occupancy<64, GGML_TYPE_Q8_0>(threads, plan.columns_per_block, capped, &per_sm)
-                : Occupancy<64, GGML_TYPE_Q4_0>(threads, plan.columns_per_block, capped, &per_sm))
-          : (head == 256 ? (q8 ? Occupancy<256, GGML_TYPE_Q8_0>(threads, plan.columns_per_block,
-                                                                capped, &per_sm)
-                               : Occupancy<256, GGML_TYPE_Q4_0>(threads, plan.columns_per_block,
-                                                                capped, &per_sm))
-                         : Occupancy<512, GGML_TYPE_Q8_0>(threads, plan.columns_per_block, capped,
-                                                          &per_sm));
+      head == 64    ? occupancy_for.template operator()<64>()
+      : head == 128 ? occupancy_for.template operator()<128>()
+      : head == 256
+          ? occupancy_for.template operator()<256>()
+          : Occupancy<512, GGML_TYPE_Q8_0>(threads, plan.columns_per_block, capped, &per_sm);
   if (occupancy != cudaSuccess || per_sm <= 0) {
     return std::unexpected(
         KernelFailure{.error = KernelError::kUnknown,
@@ -101,8 +98,9 @@ std::expected<void, KernelFailure> FlashAttnVecQuant(LaunchContext& launch, ggml
   const bool q8 = node->src[1]->type == GGML_TYPE_Q8_0;
   const std::int64_t head = node->src[0]->ne[0];
   void (*run)(ggml_backend_cuda_context&, ggml_tensor*) =
-      head == 64
-          ? (q8 ? &RunCase<64, GGML_TYPE_Q8_0> : &RunCase<64, GGML_TYPE_Q4_0>)
+      head == 64 ? (q8 ? &RunCase<64, GGML_TYPE_Q8_0> : &RunCase<64, GGML_TYPE_Q4_0>)
+      : head == 128
+          ? (q8 ? &RunCase<128, GGML_TYPE_Q8_0> : &RunCase<128, GGML_TYPE_Q4_0>)
           : (head == 256 ? (q8 ? &RunCase<256, GGML_TYPE_Q8_0> : &RunCase<256, GGML_TYPE_Q4_0>)
                          : &RunCase<512, GGML_TYPE_Q8_0>);
   return launch.Run(base::Bytes(plan->scratch),

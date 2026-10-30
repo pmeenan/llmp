@@ -2085,35 +2085,184 @@ TEST(GgmlLowerTest, Gemma2LowersEverySetupShape) { ExpectFamilyLowers<Gemma2Fami
 TEST(GgmlLowerTest, Gemma3LowersEverySetupShape) { ExpectFamilyLowers<Gemma3Family>(); }
 
 TEST(GgmlLowerTest, Q8DenseCacheUsesBlockedPrimitiveAttentionAndStores) {
-  Ir inputs{.spec = Gemma2Family::Spec(), .source = Gemma2Family::Source()};
-  const auto bytes = co::KvCacheEncodingBytes(inputs.spec, llmp::format::Encoding::kQ8_0);
-  ASSERT_TRUE(bytes) << bytes.error();
-  ASSERT_TRUE(co::ApplyKvCacheEncoding(inputs.spec, llmp::format::Encoding::kQ8_0, *bytes));
-  auto layout = co::StageLayoutUniform(inputs.spec, 0, 512, 8, kExtent);
-  ASSERT_TRUE(layout) << layout.error();
-  inputs.layout.emplace(std::move(*layout));
-  const Cells cells = Gemma2Family::State(512, 8);
-  for (const Case& c :
-       {Case{.segments = {{0, 3, 0}, {1, 1, 5}}}, Case{.segments = {{0, 1, 256}, {1, 1, 300}}}}) {
-    const auto lowered = Lower<Gemma2Family>(inputs, c, cells, true, Gemma2Family::Policy());
-    ASSERT_TRUE(lowered.lowered);
-    ExpectWellFormed(lowered);
-    EXPECT_EQ(lowered.owners,
-              0U);  // F16-only owner fusion must fall back, not forge a dense Q8 view
-    std::size_t attentions = 0, stores = 0;
-    for (const auto& step : lowered.lowered->plan.steps) {
-      if (step.implementation == kg::kFlashAttnVecQ8Name) ++attentions;
-      if (step.implementation == kg::kSetRowsQuantName ||
-          step.implementation == kg::kSetRowsQuantGroupName ||
-          step.implementation == kg::kRopeSetRowsQuantName)
-        ++stores;
+  for (const bool head128 : {false, true}) {
+    SCOPED_TRACE(head128);
+    Ir inputs{.spec = Gemma2Family::Spec(), .source = Gemma2Family::Source()};
+    if (head128) {
+      // A synthetic D128/GQA7 shape, independent of the checkpoint profile.
+      for (auto& layer : inputs.spec.stages[0].layers) {
+        for (auto& component : layer.components) {
+          if (component.kind != "attention.dense") continue;
+          for (auto& param : component.params) {
+            if (param.name == "key_dim" || param.name == "value_dim" || param.name == "rope_dims")
+              param.value = std::int64_t{128};
+            if (param.name == "heads") param.value = std::int64_t{14};
+            if (param.name == "kv_heads") param.value = std::int64_t{2};
+          }
+        }
+      }
+      for (auto& tensor : inputs.source.tensors) {
+        auto& ne = tensor.format.shape.ne;
+        if (tensor.name.ends_with(".attn_q.weight")) ne[1] = 14 * 128;
+        if (tensor.name.ends_with(".attn_k.weight") || tensor.name.ends_with(".attn_v.weight"))
+          ne[1] = 2 * 128;
+        if (tensor.name.ends_with(".attn_output.weight")) ne[0] = 14 * 128;
+      }
     }
-    EXPECT_EQ(attentions, Gemma2Family::P().layers * c.segments.size());
-    EXPECT_GT(stores, 0U);
-    for (const auto& state : lowered.step->state) {
-      const auto& tensor = lowered.step->graph.tensor(state.tensor);
-      EXPECT_EQ(tensor.format.encoding, llmp::format::Encoding::kQ8_0);
+    const auto bytes = co::KvCacheEncodingBytes(inputs.spec, llmp::format::Encoding::kQ8_0);
+    ASSERT_TRUE(bytes) << bytes.error();
+    ASSERT_TRUE(co::ApplyKvCacheEncoding(inputs.spec, llmp::format::Encoding::kQ8_0, *bytes));
+    auto layout = co::StageLayoutUniform(inputs.spec, 0, 1536, 1025, kExtent);
+    ASSERT_TRUE(layout) << layout.error();
+    inputs.layout.emplace(std::move(*layout));
+    const Cells cells = Gemma2Family::State(1536, 1025);
+    for (const Case& c : {Case{.segments = {{0, 33, 0}, {1, 3, 5}, {2, 1, 256}}},
+                          Case{.segments = {{0, 1, 256}, {1, 1, 300}}},
+                          Case{.segments = {{0, 1025, 0}, {1, 2, 5}}}}) {
+      const auto lowered = Lower<Gemma2Family>(inputs, c, cells, true, Gemma2Family::Policy());
+      ASSERT_TRUE(lowered.lowered);
+      ExpectWellFormed(lowered);
+      EXPECT_EQ(lowered.owners,
+                0U);  // F16-only owner fusion must fall back, not forge a dense Q8 view
+      std::size_t attentions = 0, stores = 0;
+      for (const auto& step : lowered.lowered->plan.steps) {
+        if (step.implementation == kg::kFlashAttnVecQ8Name) ++attentions;
+        if (step.implementation == kg::kSetRowsQuantName ||
+            step.implementation == kg::kSetRowsQuantGroupName ||
+            step.implementation == kg::kRopeSetRowsQuantName)
+          ++stores;
+      }
+      EXPECT_EQ(attentions, Gemma2Family::P().layers * c.segments.size());
+      EXPECT_GT(stores, 0U);
+      for (const auto& state : lowered.step->state) {
+        const auto& tensor = lowered.step->graph.tensor(state.tensor);
+        EXPECT_EQ(tensor.format.encoding, llmp::format::Encoding::kQ8_0);
+      }
     }
+  }
+}
+
+TEST(GgmlLowerTest, QuantizedHead128CapabilityRefusesInvalidLayoutsBeforeLowering) {
+  using llmp::format::Encoding;
+  const auto registry = PlanningRegistry();
+  const pl::Policy policy{};
+  const pl::SelectionView selection(registry, Gb10(), policy, false, false);
+  const auto tensor = [](Encoding encoding, std::initializer_list<std::uint64_t> shape) {
+    ir::TensorDesc t{.format = {.encoding = encoding,
+                                .layout = encoding == Encoding::kQ8_0 || encoding == Encoding::kQ4_0
+                                              ? llmp::format::Layout::kGgmlBlocks
+                                              : llmp::format::Layout::kDense,
+                                .shape = ir::ShapeOf(shape)}};
+    t.nb = ir::NaturalStrides(t.format);
+    return t;
+  };
+  for (const auto encoding : {Encoding::kQ8_0, Encoding::kQ4_0}) {
+    for (const std::uint64_t rows : {1U, 33U, 1025U}) {
+      SCOPED_TRACE(std::format("encoding {} rows {}", static_cast<int>(encoding), rows));
+      auto q = tensor(Encoding::kF32, {128, rows, 14});
+      auto k = tensor(encoding, {128, 1280, 2});
+      auto v = k;
+      auto m = tensor(Encoding::kF16, {1280, rows + rows % 2});
+      auto out = tensor(Encoding::kF32, {128, 14, rows});
+      std::array<const ir::TensorDesc*, 4> inputs{&q, &k, &v, &m};
+      const std::array<const ir::TensorDesc*, 1> outputs{&out};
+      ir::AttnParams params{.scale = 0.125F, .softcap = 30.0F, .accumulate = ir::Accumulate::kF32};
+      const auto accepts = [&] {
+        return !selection
+                    .Candidates(ir::Primitive(ir::Op::kAttention), inputs, outputs,
+                                std::as_bytes(std::span(&params, 1)))
+                    .empty();
+      };
+      ASSERT_TRUE(accepts());
+      k.nb[2] += 2;
+      EXPECT_FALSE(accepts());
+      k.nb[2] -= 2;
+      k.view_offset = 1;
+      EXPECT_FALSE(accepts());
+      k.view_offset = 0;
+      v.format.shape.ne[2] = 1;
+      EXPECT_FALSE(accepts());
+      v = k;
+      q.format.shape.ne[2] = 13;
+      EXPECT_FALSE(accepts());
+      q.format.shape.ne[2] = 14;
+      params.softcap = std::numeric_limits<float>::infinity();
+      EXPECT_FALSE(accepts());
+      params.softcap = 30.0F;
+      params.scale = std::numeric_limits<float>::quiet_NaN();
+      EXPECT_FALSE(accepts());
+      params.scale = 0.125F;
+      k.nb[1] = std::uint64_t{1} << 32;
+      EXPECT_FALSE(accepts());
+      k = v;
+      if (rows == 1025) {
+        m.format.shape.ne[1] = rows;
+        m.nb = ir::NaturalStrides(m.format);
+        EXPECT_FALSE(accepts());
+      }
+    }
+  }
+}
+
+TEST(GgmlLowerTest, QuantizedHead128CapabilityMatchesLaunchByteAndGridBounds) {
+  using llmp::format::Encoding;
+  const auto registry = PlanningRegistry();
+  const pl::Policy policy{};
+  const pl::SelectionView selection(registry, Gb10(), policy, false, false);
+  // No allocation or GPU: compare descriptor admission with bound descriptors
+  // at disjoint synthetic addresses. CheckFlashAttnVecQuant never reads payloads.
+  const auto tensor = [](Encoding encoding, std::initializer_list<std::uint64_t> shape) {
+    ir::TensorDesc t{.format = {.encoding = encoding,
+                                .layout = encoding == Encoding::kQ8_0
+                                              ? llmp::format::Layout::kGgmlBlocks
+                                              : llmp::format::Layout::kDense,
+                                .shape = ir::ShapeOf(shape)}};
+    t.nb = ir::NaturalStrides(t.format);
+    return t;
+  };
+  struct Case {
+    std::uint64_t rows, heads, cells;
+    bool broadcast_query, launch_valid, selected;
+  };
+  for (const auto c : {
+           Case{8193, 128, 256, false, true, true},    // Q/output >512MiB, valid grid.
+           Case{8193, 128, 8448, false, true, false},  // Launch grid exceeds its tail product.
+           Case{32767, 512, 256, true, true, true},  // Output just below its 32-bit element bound.
+           Case{32769, 512, 256, true, false, false},   // Output exceeds it.
+           Case{32768, 128, 256, false, false, false},  // Q exceeds its byte bound.
+       }) {
+    SCOPED_TRACE(std::format("rows {} heads {} cells {} broadcast {}", c.rows, c.heads, c.cells,
+                             c.broadcast_query));
+    auto q = tensor(Encoding::kF32, {128, c.rows, c.heads});
+    if (c.broadcast_query) q.nb = {4, 0, 512, 512 * c.heads};
+    auto k = tensor(Encoding::kQ8_0, {128, c.cells, 1});
+    auto v = k;
+    auto mask = tensor(Encoding::kF16, {c.cells, c.rows + c.rows % 2});
+    auto out = tensor(Encoding::kF32, {128, c.heads, c.rows});
+    const std::array<const ir::TensorDesc*, 4> inputs{&q, &k, &v, &mask};
+    const std::array<const ir::TensorDesc*, 1> outputs{&out};
+    const ir::AttnParams params{.scale = 0.125F, .accumulate = ir::Accumulate::kF32};
+    EXPECT_EQ(!selection
+                   .Candidates(ir::Primitive(ir::Op::kAttention), inputs, outputs,
+                               std::as_bytes(std::span(&params, 1)))
+                   .empty(),
+              c.selected);
+    std::array<ggml_tensor, 5> gg{};
+    const std::array<const ir::TensorDesc*, 5> descriptors{&q, &k, &v, &mask, &out};
+    for (std::size_t i = 0; i < gg.size(); ++i) {
+      gg[i].type = i == 1 || i == 2 ? GGML_TYPE_Q8_0 : i == 3 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+      gg[i].data = reinterpret_cast<void*>((i + 1) * (std::uintptr_t{1} << 36));
+      for (std::size_t d = 0; d < 4; ++d) {
+        gg[i].ne[d] = static_cast<std::int64_t>(descriptors[i]->format.shape.ne[d]);
+        gg[i].nb[d] = descriptors[i]->nb[d];
+      }
+    }
+    auto& node = gg.back();
+    node.op = GGML_OP_FLASH_ATTN_EXT;
+    for (std::size_t i = 0; i < 4; ++i) node.src[i] = &gg[i];
+    std::memcpy(node.op_params, &params.scale, sizeof(float));
+    node.op_params[3] = GGML_PREC_F32;
+    EXPECT_EQ(kg::CheckFlashAttnVecQuant(&node).has_value(), c.launch_valid);
   }
 }
 
