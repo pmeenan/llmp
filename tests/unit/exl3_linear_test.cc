@@ -392,7 +392,7 @@ class Exl3LinearTest : public ::testing::Test {
                                  (static_cast<std::uint64_t>(shape.n) * 101U) +
                                  static_cast<std::uint64_t>(shape.bits);
       const exl3::Weights w = Linear(placement, seed, shape.k, shape.n, shape.bits);
-      const bool gate_up = shape.k == 896 && shape.n == 4864;
+      const bool gate_up = (shape.k == 896 && shape.n == 4864) || shape.bits < 4;
       const exl3::Weights second =
           gate_up ? Linear(placement, seed + 7, shape.k, shape.n, shape.bits) : exl3::Weights{};
       std::uint64_t tables = 0;
@@ -403,7 +403,7 @@ class Exl3LinearTest : public ::testing::Test {
       for (const Output output : {Output::kF16, Output::kF32}) {
         const int out_bytes = exl3::OutputBytes(output);
         for (int m = 1; m <= 16; ++m) {
-          const bool gemv_rows = m <= exl3::kGemvMaxRows && shape.bits == 4;
+          const bool gemv_rows = m <= exl3::kGemvMaxRows && exl3::GemvRateCompiled(shape.bits);
           const bool gemm_rows = m == 1 || m == 3 || m == 8 || m == 16;
           if (!gemv_rows && !gemm_rows) {
             continue;
@@ -515,7 +515,7 @@ class Exl3LinearTest : public ::testing::Test {
     int n;
     int bits;
   };
-  static constexpr std::array<ProbeShape, 12> kProbeShapes{{{896, 128, 4},
+  static constexpr std::array<ProbeShape, 14> kProbeShapes{{{896, 128, 4},
                                                             {896, 896, 4},
                                                             {896, 4864, 4},
                                                             {4864, 896, 4},
@@ -526,7 +526,9 @@ class Exl3LinearTest : public ::testing::Test {
                                                             {896, 896, 6},
                                                             {896, 4864, 5},
                                                             {4864, 896, 5},
-                                                            {896, 1024, 4}}};
+                                                            {896, 1024, 4},
+                                                            {384, 512, 2},
+                                                            {384, 512, 3}}};
 
   std::unique_ptr<llmp::providers::VmmProvider> memory_;
   std::unique_ptr<DeviceExecution> execution_;
@@ -577,7 +579,7 @@ TEST_F(Exl3LinearTest, UnpinnedPackedDefaultsMatchSingleBlockAtNonfixturePrefill
   auto launch = Context(Placement::kCudaMalloc);
   ASSERT_TRUE(launch);
   constexpr int rows = 257, k = 512, n = 1536;
-  for (const int bits : {4, 5, 6, 8}) {
+  for (const int bits : exl3::kCompiledRates) {
     SCOPED_TRACE(bits);
     const auto weight = Linear(Placement::kCudaMalloc, 971, k, n, bits);
     exl3::LinearOperands operands{
@@ -800,7 +802,7 @@ TEST_F(Exl3LinearTest, NoKernelReadsOrWritesOutsideItsOperands) {
 
 namespace {
 
-// The over-read probe at the fixtures' shapes (see Probe): the kernels and
+// The over-read probe at fixture and non-reference low-bit shapes (see Probe): the kernels and
 // variants the sweep never launched there (the GEMV's wide configuration,
 // its row-guarded mode at two to seven rows, the GEMM at tile shapes 3 and
 // 4, the multi-GEMM at tile shapes 1 and 4, grids below the co-resident

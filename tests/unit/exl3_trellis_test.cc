@@ -8,14 +8,14 @@
 // fixtures' test reads their published v1 artifacts where the store holds
 // them, on spark and spark-b); the selection and synthetic tests also run on a
 // discrete GPU the build targets (`gpu-discrete`, D-082).
-// - Candidates(): at decode rows (1 to 16) the GEMV (K = 4, up to 8 rows)
+// - Candidates(): at decode rows (1 to 16) the GEMV (K = 2/3/4, up to 8 rows)
 //   and the packed GEMM, never a reconstruction, whatever is measured; at
 //   prefill rows the packed GEMM and, on the GB10, both reconstruction
 //   paths where the device's tuning data pins the shape's GEMMs (none
 //   otherwise); nothing for a rate, codebook, input encoding, shape or device
 //   without kernels; the multi-GEMM for two trellises of one rate.
 // - reconstruct_kernel's rotated weights equal the reference's bit for bit
-//   at K = 4, 5, 6 and 8 on random trellises, and reconstruct_had_kernel's
+//   at every compiled rate on random trellises, and reconstruct_had_kernel's
 //   original-basis weights agree with DecodeRows within its F16
 //   arithmetic.
 // - On both fixtures (4.0 and 4.5 bpw): every linear's rotated weights
@@ -175,14 +175,19 @@ TEST(Exl3TrellisSelectionTest, CandidatesFollowRowsRatesShapesAndDevices) {
   EXPECT_EQ(Names(r, measured).front(), "exl3.linear.reconstruct_fused");
   measured.rows = 16;
   EXPECT_EQ(Names(r, measured), Strings{"exl3.linear.gemm"});
-  // The GEMV is compiled for K = 4 only.
+  for (const int bits : {2, 3}) {
+    const std::array kb = {Trellis(0, static_cast<std::uint8_t>(bits)), Dense(1, Encoding::kF16)};
+    EXPECT_EQ(Names(r, Product(kb, 1, 256, 384)), packed);
+    EXPECT_EQ(Names(r, Product(kb, 9, 384, 640)), Strings{"exl3.linear.gemm"});
+  }
+  // Higher compiled rates use packed GEMM.
   for (const int bits : {5, 6, 8}) {
     const std::array kb = {Trellis(0, static_cast<std::uint8_t>(bits)), Dense(1, Encoding::kF16)};
     EXPECT_EQ(Names(r, Product(kb, 1)), Strings{"exl3.linear.gemm"}) << bits;
     EXPECT_EQ(Names(r, Tuned(Product(kb, 145), tuned)), prefill) << bits;
   }
   // Rates and codebooks without kernels, no rate at all, an F32 input.
-  for (const int bits : {1, 2, 3, 7}) {
+  for (const int bits : {1, 7}) {
     const std::array kb = {Trellis(0, static_cast<std::uint8_t>(bits)), Dense(1, Encoding::kF16)};
     EXPECT_TRUE(Names(r, Product(kb, 1)).empty()) << bits;
     EXPECT_TRUE(Names(r, Product(kb, 1024)).empty()) << bits;
@@ -565,7 +570,8 @@ class Exl3TrellisTest : public ::testing::Test {
 
   // Every candidate for `rows` rows of the linear, run through its bound
   // implementation, against the reference.
-  void CheckProducts(const Linear& l, std::span<const float> w, int rows) {
+  void CheckProducts(const Linear& l, std::span<const float> w, int rows,
+                     Output output = Output::kF32) {
     const int k = l.k();
     const int n = l.n();
     const std::array operands = {Trellis(0, static_cast<std::uint8_t>(l.bits())),
@@ -591,8 +597,8 @@ class Exl3TrellisTest : public ::testing::Test {
     const std::vector<float> x = Values(xs);
     const Buffer dx{std::span<const std::byte>(xs)};
     const std::size_t x_bytes = xs.size();
-    const std::size_t y_bytes =
-        std::size_t{4} * static_cast<std::size_t>(rows) * static_cast<std::size_t>(n);
+    const std::size_t y_bytes = static_cast<std::size_t>(exl3::OutputBytes(output)) *
+                                static_cast<std::size_t>(rows) * static_cast<std::size_t>(n);
     bool reconstructed = false;
     for (const std::size_t i : candidates) {
       const ex::Implementation& impl = registry_->at(i);
@@ -607,30 +613,60 @@ class Exl3TrellisTest : public ::testing::Test {
                                    .x = dx.address(),
                                    .a_had = scratch.address(),
                                    .y = y.address(),
-                                   .output = Output::kF32,
+                                   .output = output,
                                    .m = rows};
       if (impl.name == "exl3.linear.gemv") {
-        auto plan = launch_->UpstreamGemv(o.weights, Output::kF32, rows);
+        auto plan = launch_->UpstreamGemv(o.weights, output, rows);
         ASSERT_TRUE(plan.has_value()) << plan.error().detail;
         exl3::GemvPlan p{.config = 0, .blocks = 0};
         if (*plan) {
           p = **plan;
         } else {
-          const auto coresident = launch_->GemvCoresident(l.bits(), Output::kF32, rows, 0);
+          const auto coresident = launch_->GemvCoresident(l.bits(), output, rows, 0);
           ASSERT_TRUE(coresident.has_value()) << coresident.error().detail;
           p.blocks = std::min(n / exl3::GemvColumns(0), *coresident);
         }
-        Check(kernel->Run(*launch_, o, p, 0), what);
+        if (l.bits() < 4) {
+          for (const int config : {0, 1}) {
+            const auto resident = launch_->GemvCoresident(l.bits(), output, rows, config);
+            ASSERT_TRUE(resident);
+            Check(
+                kernel->Run(
+                    *launch_, o,
+                    exl3::GemvPlan{config, std::min(n / exl3::GemvColumns(config), *resident)}, 0),
+                what);
+            const auto actual =
+                output == Output::kF32 ? y.Get<float>() : Values(y.Get<std::byte>());
+            CheckOutputs(std::format("{} config {}", what, config), w, x, actual, rows, k, n);
+          }
+        } else {
+          Check(kernel->Run(*launch_, o, p, 0), what);
+        }
       } else if (impl.name == "exl3.linear.gemm") {
         const int shape = k % exl3::kTileK[2] == 0 && n % exl3::kTileN[2] == 0 ? 2 : 1;
-        const auto coresident = launch_->GemmCoresident(l.bits(), shape, Output::kF32);
+        const auto coresident = launch_->GemmCoresident(l.bits(), shape, output);
         ASSERT_TRUE(coresident.has_value()) << coresident.error().detail;
         const int slices = (k / exl3::kTileK.at(static_cast<std::size_t>(shape))) *
                            (n / exl3::kTileN.at(static_cast<std::size_t>(shape)));
-        Check(
-            kernel->Run(*launch_, o,
-                        exl3::GemmPlan{.shape = shape, .blocks = std::min(slices, *coresident)}, 0),
-            what);
+        if (l.bits() < 4) {
+          for (int tile = 1; tile <= exl3::kShapes; ++tile) {
+            const auto at = static_cast<std::size_t>(tile);
+            if (k % exl3::kTileK[at] || n % exl3::kTileN[at]) continue;
+            const auto resident = launch_->GemmCoresident(l.bits(), tile, output);
+            ASSERT_TRUE(resident);
+            const int work = (k / exl3::kTileK[at]) * (n / exl3::kTileN[at]);
+            Check(kernel->Run(*launch_, o, exl3::GemmPlan{tile, std::min(work, *resident)}, 0),
+                  what);
+            const auto actual =
+                output == Output::kF32 ? y.Get<float>() : Values(y.Get<std::byte>());
+            CheckOutputs(std::format("{} tile {}", what, tile), w, x, actual, rows, k, n);
+          }
+        } else {
+          Check(kernel->Run(*launch_, o,
+                            exl3::GemmPlan{.shape = shape, .blocks = std::min(slices, *coresident)},
+                            0),
+                what);
+        }
       } else {
         const auto pin = PinFor(k, n, rows);
         ASSERT_TRUE(pin.has_value()) << "no pinned algorithm for " << what;
@@ -645,25 +681,26 @@ class Exl3TrellisTest : public ::testing::Test {
                                              .xh = scratch.address(),
                                              .w = weights.address(),
                                              .y = y.address(),
-                                             .output = Output::kF32,
+                                             .output = output,
                                              .m = rows,
                                              .bias = 0};
         const std::array pins = {*pin};
         Check(kernel->Run(*launch_, *gemm_, ro, pins), what);
         reconstructed = true;
       }
-      const std::vector<float> got = y.Get<float>();
+      const std::vector<float> got =
+          output == Output::kF32 ? y.Get<float>() : Values(y.Get<std::byte>());
       CheckOutputs(what, w, x, got, rows, k, n);
     }
     // At prefill rows on the GB10 the reconstruction paths are candidates.
-    if (rows > 16 && arch_ == 121) {
+    if (rows > 16 && arch_ == 121 && PinFor(k, n, rows)) {
       EXPECT_TRUE(reconstructed) << l.name << " at " << rows << " rows";
     }
   }
 
   // gate and up through the multi-GEMM, against each one's reference.
   void CheckMulti(const Linear& gate, std::span<const float> gate_w, const Linear& up,
-                  std::span<const float> up_w, int rows) {
+                  std::span<const float> up_w, int rows, Output output = Output::kF32) {
     const int k = gate.k();
     const int n = gate.n();
     const std::array operands = {Trellis(0, static_cast<std::uint8_t>(gate.bits())),
@@ -689,7 +726,7 @@ class Exl3TrellisTest : public ::testing::Test {
     const Buffer tables{std::as_bytes(std::span(written))};
     const Buffer scratch(2 * xs.size());
     const std::size_t y_values = 2 * static_cast<std::size_t>(rows) * static_cast<std::size_t>(n);
-    const Buffer y(4 * y_values);
+    const Buffer y(static_cast<std::size_t>(exl3::OutputBytes(output)) * y_values);
     const exl3::MultiLinearOperands o{.first = gate.weights(),
                                       .second = up.weights(),
                                       .trellis_table = tables.address(),
@@ -699,22 +736,28 @@ class Exl3TrellisTest : public ::testing::Test {
                                       .x = dx.address(),
                                       .a_had = scratch.address(),
                                       .y = y.address(),
-                                      .output = Output::kF32,
+                                      .output = output,
                                       .m = rows};
-    const auto coresident = launch_->MultiGemmCoresident(gate.bits(), 2, Output::kF32);
-    ASSERT_TRUE(coresident.has_value()) << coresident.error().detail;
-    const int slices = (k / exl3::kTileK[2]) * (n / exl3::kTileN[2]);
-    Check(
-        kernel->Run(*launch_, o,
-                    exl3::MultiGemmPlan{
-                        .shape = 2, .blocks = std::min(slices, *coresident / 2), .concurrency = 2}),
-        "multi-GEMM");
-    const std::vector<float> got = y.Get<float>();
-    const std::size_t half = y_values / 2;
-    CheckOutputs(std::format("{} through the multi-GEMM", gate.name), gate_w, x,
-                 std::span(got).first(half), rows, k, n);
-    CheckOutputs(std::format("{} through the multi-GEMM", up.name), up_w, x,
-                 std::span(got).subspan(half), rows, k, n);
+    for (int shape = 1; shape <= exl3::kShapes; ++shape) {
+      if (gate.bits() >= 4 && shape != 2) continue;
+      const auto at = static_cast<std::size_t>(shape);
+      if (k % exl3::kTileK[at] || n % exl3::kTileN[at]) continue;
+      const auto coresident = launch_->MultiGemmCoresident(gate.bits(), shape, output);
+      ASSERT_TRUE(coresident.has_value()) << coresident.error().detail;
+      const int slices = (k / exl3::kTileK[at]) * (n / exl3::kTileN[at]);
+      Check(kernel->Run(
+                *launch_, o,
+                exl3::MultiGemmPlan{
+                    .shape = shape, .blocks = std::min(slices, *coresident / 2), .concurrency = 2}),
+            "multi-GEMM");
+      const std::vector<float> got =
+          output == Output::kF32 ? y.Get<float>() : Values(y.Get<std::byte>());
+      const std::size_t half = y_values / 2;
+      CheckOutputs(std::format("{} through multi-GEMM tile {}", gate.name, shape), gate_w, x,
+                   std::span(got).first(half), rows, k, n);
+      CheckOutputs(std::format("{} through multi-GEMM tile {}", up.name, shape), up_w, x,
+                   std::span(got).subspan(half), rows, k, n);
+    }
   }
 
   std::uint32_t arch_ = 0;
@@ -729,11 +772,28 @@ class Exl3TrellisTest : public ::testing::Test {
 // Random trellises at every compiled rate: the reconstruction kernels
 // against the reference (no pinned GEMM, so on a discrete GPU too).
 TEST_F(Exl3TrellisTest, ReconstructionIsTheReferenceDecode) {
-  for (const int bits : {4, 5, 6, 8}) {
+  for (const int bits : exl3::kCompiledRates) {
     const auto l = RandomLinear(static_cast<std::uint64_t>(bits) * 1000003U, 256, 384, bits);
     CheckRotated(*l, 0, 384);
     CheckRotated(*l, 128, 256);
     CheckFused(*l);
+  }
+}
+
+// Small non-reference shapes exercise real low-bit operands, all row modes,
+// packed prefill fallback and both result types against independent CPU decode.
+TEST_F(Exl3TrellisTest, LowBitPackedProductsMatchIndependentCpuDecode) {
+  for (const int bits : {2, 3}) {
+    for (const auto [k, n] : {std::pair{256, 384}, std::pair{384, 640}, std::pair{384, 512}}) {
+      auto linear = RandomLinear(7001, k, n, bits);
+      const auto weights = linear->Rows();
+      auto second = RandomLinear(9199, k, n, bits);
+      const auto second_weights = second->Rows();
+      for (const auto output : {Output::kF16, Output::kF32}) {
+        for (const int rows : {1, 2, 8, 9, 17}) CheckProducts(*linear, weights, rows, output);
+        CheckMulti(*linear, weights, *second, second_weights, 2, output);
+      }
+    }
   }
 }
 

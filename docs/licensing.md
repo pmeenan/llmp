@@ -661,7 +661,7 @@ The source lock's `exllamav3` component brings ExLlamaV3's kernels for the
 native EXL3 linear into the core build (D-017 incorporated implementation,
 core tier, MIT), as GGML entered (D-077): GitHub's archive of the reference
 revision [`6b84a21b`][exl], hash-pinned, narrowed by `archive.keep`, with
-three reviewed patches. Checked **2026-09-27**: the GEMM kernels in
+four patches. Original subset checked **2026-09-27**: the GEMM kernels in
 backend-proof P1, the GEMV, reconstruction, Hadamard and bias-add kernels
 in P3.
 
@@ -676,23 +676,30 @@ unchanged. This promotion clears neither additional source files nor different
 license terms. The package source closure now includes this component and its
 root MIT notice.
 
+U7d (2026-10-30) separately extends the kept set by the K2/K3 rate headers
+and MCG instance units, plus patch 0004's build/lookup changes. Inspection
+of these four files at the same pinned archive found only includes and
+instance macros, no independent licenses or additional dependencies. Their
+kernel bodies are the already audited headers; the root MIT license and
+core tier still apply. This adds no new license permission or upstream pin.
+
 - **What is compiled.** In CUDA profiles only:
-  - upstream's compilation units for the mcg codebook at K = 4, 5, 6 and
-    8, the M2 fixtures' rates, unchanged. They instantiate
+  - upstream's compilation units for the mcg codebook at K = 2, 3, 4, 5, 6 and
+    8, with unchanged upstream kernel bodies. They instantiate
     `exl3_gemm_kernel` and `exl3_mgemm_kernel` for FP16 and FP32 outputs
     at tile shapes 1 to 4;
-  - Llmpalooza's instance unit (`llmp/llmp_exl3_kernels.cu`, patch 0002,
+  - Llmpalooza's instance unit (`llmp/llmp_exl3_kernels.cu`, patches 0002/0004,
     Apache-2.0), which includes the GEMV kernel's header and the three
     sources patch 0003 reduces to their kernels, and instantiates what the
-    native linear launches: the K = 4 mcg GEMV (as upstream's
+    native linear launches: the K = 2/3/4 mcg GEMV (as upstream's
     `exl3_gemv_select_kernel` does), both reconstruction kernels at the
-    four rates, three Hadamard variants, and `add.cu`'s kernels as that
+    six rates, three Hadamard variants, and `add.cu`'s kernels as that
     file defines them.
 
   The production runtime, tests and benchmarks link them in CUDA profiles.
   In every profile llmpalooza includes `exl3_devctx.cuh` for the device context's sizes.
-- **What is kept.** Exactly the files those units include (23 files,
-  5,087 lines at the pin), and the root `LICENSE`. A test follows the
+- **What is kept.** Exactly the files those units include, and the root `LICENSE`;
+  `archive.keep` in the source lock is the current inventory. A test follows the
   includes of the prepared tree and fails if `keep` holds more or less
   (`tools/tests/test_sources.py`).
 - **What is not kept.** Everything else:

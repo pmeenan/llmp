@@ -12,6 +12,10 @@
   and benchmarks (`use: product`, R6). No archive, kept source, patch or
   license scope was expanded by the production promotion. Its changes are in
   [third_party/patches/exllamav3/](../../third_party/patches/exllamav3/).
+  U7d patch `0004-llmp-low-bit-instances.patch` extends the build tables to
+  upstream MCG K2/K3 GEMM, multi-GEMM, GEMV and reconstruction instances;
+  it changes no upstream kernel body. The four added rate headers/units
+  use the existing audited headers and root MIT license at the same pin.
 - **Last upstream check:** 2026-09-29, master `d3739fd393337b1ff4d6c2a342b12f0c87a9592f`
   ("Bump to v1.5.3", 2026-09-27), by reading the files named below; nothing
   was built.

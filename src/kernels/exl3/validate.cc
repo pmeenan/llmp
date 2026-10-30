@@ -170,7 +170,8 @@ std::expected<void, KernelFailure> CheckSliceBounds(int slices, int blocks) {
 
 }  // namespace
 
-bool RateCompiled(int bits) { return bits == 4 || bits == 5 || bits == 6 || bits == 8; }
+bool RateCompiled(int bits) { return std::ranges::contains(kCompiledRates, bits); }
+bool GemvRateCompiled(int bits) { return std::ranges::contains(kGemvRates, bits); }
 
 int OutputBytes(Output output) { return output == Output::kF32 ? 4 : 2; }
 
@@ -184,7 +185,7 @@ std::uint64_t TrellisBytes(const Weights& w) {
 
 std::expected<void, KernelFailure> CheckWeights(const Weights& w) {
   if (!RateCompiled(w.bits)) {
-    return Rejected(std::format("K = {}: this build has kernels for K = 4, 5, 6 and 8", w.bits));
+    return Rejected(std::format("K = {}: no compiled EXL3 MCG kernel", w.bits));
   }
   for (const auto& [name, value] : {std::pair{"k", w.k}, std::pair{"n", w.n}}) {
     if (value < kHadamardBlock || value > kMaxDimension || value % kHadamardBlock != 0) {
@@ -236,8 +237,8 @@ std::expected<void, KernelFailure> CheckGemv(const LinearOperands& o, const Gemv
   if (auto linear = CheckLinear(o, locks); !linear) {
     return linear;
   }
-  if (o.weights.bits != 4) {
-    return Rejected(std::format("the GEMV is compiled for K = 4, not {}", o.weights.bits));
+  if (!GemvRateCompiled(o.weights.bits)) {
+    return Rejected(std::format("the GEMV is compiled for K = 2, 3 and 4, not {}", o.weights.bits));
   }
   if (o.m > kGemvMaxRows) {
     return Rejected(std::format("{} rows; the GEMV takes at most {}", o.m, kGemvMaxRows));

@@ -142,7 +142,7 @@ std::expected<Record, std::string> Lookup(FrozenCache cache, std::uint32_t arch,
 std::expected<GemmPlan, std::string> DefaultGemmPlan(const PackedCapacity& capacity, int rows,
                                                      int k, int n, int bits, Output output,
                                                      bool multi) {
-  constexpr std::array rates{4, 5, 6, 8};
+  constexpr auto rates = kCompiledRates;
   const auto rate = std::ranges::find(rates, bits);
   if (capacity.arch < 80 || capacity.sms < 1 ||
       (output != Output::kF16 && output != Output::kF32) || rate == rates.end() || rows < 1 ||
@@ -184,7 +184,7 @@ std::expected<MultiGemmPlan, std::string> DefaultMultiGemmPlan(const PackedCapac
   if (!r) return std::unexpected(r.error());
   const auto at = static_cast<std::size_t>(r->shape);
   const int slices = (k / kTileK[at]) * (n / kTileN[at]);
-  constexpr std::array rates{4, 5, 6, 8};
+  constexpr auto rates = kCompiledRates;
   const auto rate = std::ranges::find(rates, bits);
   if (rate == rates.end()) return std::unexpected("unsupported rate");
   const auto& counts =

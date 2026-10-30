@@ -599,9 +599,13 @@ D-122).
       - **U7d:** encoding coverage (rule 11): a dequantize-to-F16 plus
         cuBLAS rung for any GGML type without a tile kernel (IQ1_M and Q1_0
         have no device path today); an FP8 E4M3 block-scaled product for the
-        DeepSeek and Qwen FP8 safetensors U3b imports; EXL3 device instances
-        for 3inst, mul1 and 2–3 bpw (MCG at 4/5/6/8 bpw only today);
-        the [head-size-128 quantized KV spike](experiments/m35-u7d-kv128/RESULTS.md)
+        DeepSeek and Qwen FP8 safetensors U3b imports. The
+        [EXL3 MCG 2/3-bit spike](experiments/m35-exl3-lowbits/README.md)
+        is complete (2026-10-30): shared packed GEMM, multi-GEMM, GEMV and
+        reconstruction, with actual per-rate occupancy and unchanged frozen
+        higher-rate tuning. 3inst, mul1 and other rates remain open; no new
+        checkpoint or model-speed qualification follows. The
+        [head-size-128 quantized KV spike](experiments/m35-u7d-kv128/RESULTS.md)
         is complete (2026-10-30): native Q8_0/Q4_0 vector instances and
         checked primitive fallback, including softcap and blocked state.
         Q8 remains a default-off per-alias mode and Q4 kernel-only; operator

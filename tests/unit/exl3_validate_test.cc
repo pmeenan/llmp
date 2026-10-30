@@ -97,10 +97,10 @@ TEST(Exl3ValidateTest, FrozenPackedTuningRefusesUnrecordedProblemsAndDevices) {
 TEST(Exl3ValidateTest, WeightsNeedACompiledRateAndAlignedTensors) {
   EXPECT_TRUE(exl3::CheckWeights(Q()).has_value());
   EXPECT_EQ(exl3::TrellisBytes(Q()), 896ULL / 16 * 896 / 16 * 16 * 4 * 2);
-  for (const int bits : {4, 5, 6, 8}) {
+  for (const int bits : exl3::kCompiledRates) {
     EXPECT_TRUE(exl3::RateCompiled(bits));
   }
-  for (const int bits : {0, 1, 2, 3, 7, 9}) {
+  for (const int bits : {0, 1, 7, 9}) {
     exl3::Weights w = Q();
     w.bits = bits;
     EXPECT_FALSE(exl3::CheckWeights(w).has_value()) << bits;
@@ -181,12 +181,16 @@ TEST(Exl3ValidateTest, GemmOperandsMustBeAlignedAndDisjoint) {
   EXPECT_EQ(exl3::ScratchBytes(Packed(16)), 16ULL * 896 * 2);
 }
 
-TEST(Exl3ValidateTest, TheGemvTakesFourBitsUpToEightRows) {
+TEST(Exl3ValidateTest, TheGemvTakesCompiledRatesUpToEightRows) {
   const exl3::GemvPlan plan{.config = 0, .blocks = 28};
   EXPECT_TRUE(exl3::CheckGemv(Packed(1), plan, 96, kLocks).has_value());
   EXPECT_TRUE(exl3::CheckGemv(Packed(8), plan, 96, kLocks).has_value());
   EXPECT_FALSE(exl3::CheckGemv(Packed(9), plan, 96, kLocks).has_value());
   exl3::LinearOperands o = Packed(1);
+  for (const int bits : exl3::kGemvRates) {
+    o.weights.bits = bits;
+    EXPECT_TRUE(exl3::CheckGemv(o, plan, 96, kLocks));
+  }
   o.weights.bits = 5;
   EXPECT_FALSE(exl3::CheckGemv(o, plan, 96, kLocks).has_value());
   EXPECT_FALSE(exl3::CheckGemv(Packed(1), {.config = 2, .blocks = 28}, 96, kLocks).has_value());

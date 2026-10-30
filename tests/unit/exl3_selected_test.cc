@@ -131,6 +131,51 @@ Product Make(ggml_context* context, int rows, int k, int n, Encoding output, int
   return result;
 }
 
+TEST(Exl3SelectedTest, LowBitsUseTheirOwnCapacityAndExactPhysicalParts) {
+  ex::PackedCapacity packed{.arch = 121, .sms = 48};
+  for (auto* table : {&packed.gemm, &packed.multi})
+    for (auto& output : *table)
+      for (auto& rate : output) rate.fill(48);
+  ex::GemvCapacity gemv{.arch = 121, .sms = 48};
+  for (std::size_t rate = 0; rate < ex::kGemvRates.size(); ++rate)
+    for (auto& output : gemv.blocks[rate])
+      for (auto& rows : output) rows.fill(static_cast<int>(rate + 1) * 48);
+  const auto source = ex::SelectedSource(ex::FrozenCache::k40G, gemv, packed, true);
+  ASSERT_TRUE(source);
+  const auto declarations = (*source)->Implementations();
+  auto arena = kg::TensorArena::Create(128).value();
+  for (const int bits : {2, 3}) {
+    for (const auto output : {Encoding::kF16, Encoding::kF32}) {
+      auto product = Make(arena.context(), 2, 384, 640, output, bits);
+      for (const auto name : {"exl3.device.linear.gemm", "exl3.device.linear.gemv"}) {
+        const auto impl =
+            std::ranges::find(declarations, name, &llmp::execution::Implementation::name);
+        ASSERT_NE(impl, declarations.end());
+        EXPECT_TRUE((*source)->Lower(*impl, product.node, product.inputs, product.output));
+        auto short_parts = product.inputs;
+        short_parts[0].parts.pop_back();
+        EXPECT_FALSE((*source)->Lower(*impl, product.node, short_parts, product.output));
+      }
+      EXPECT_FALSE(
+          ex::FrozenGemmPlan(ex::FrozenCache::k40G, 121, 48, 2, 896, 896, bits, ex::Output::kF32));
+    }
+  }
+  // K3's upstream shape policy declines a large input and wide output;
+  // the same physical product remains executable with a packed GEMM.
+  auto large = Make(arena.context(), 1, 4096, 12288, Encoding::kF32, 3);
+  for (const auto& impl : declarations) {
+    if (impl.name == "exl3.device.linear.gemm")
+      EXPECT_TRUE((*source)->Lower(impl, large.node, large.inputs, large.output));
+    if (impl.name == "exl3.device.linear.gemv")
+      EXPECT_FALSE((*source)->Lower(impl, large.node, large.inputs, large.output));
+  }
+  auto missing = packed;
+  missing.gemm[0][0].fill(0);  // K2 alone.
+  EXPECT_FALSE(ex::DefaultGemmPlan(missing, 1, 384, 640, 2, ex::Output::kF16));
+  EXPECT_TRUE(ex::DefaultGemmPlan(missing, 1, 384, 640, 3, ex::Output::kF16));
+  EXPECT_TRUE(ex::DefaultGemmPlan(missing, 1, 384, 640, 4, ex::Output::kF16));
+}
+
 TEST(Exl3SelectedTest, DefaultsCoverNonfixtureWidthsAndDropMissingCapacityOrPins) {
   for (const auto arch : {86U, 121U}) {
     ex::PackedCapacity capacity{.arch = arch, .sms = arch == 86 ? 84 : 48};
@@ -252,8 +297,9 @@ TEST(Exl3SelectedTest, DefaultsCoverNonfixtureWidthsAndDropMissingCapacityOrPins
 
 TEST(Exl3SelectedTest, GemvCapacityCannotBorrowPackedPinsFromAnotherSmCount) {
   ex::GemvCapacity capacity{.arch = 121, .sms = 24};  // Synthetic device facts.
-  for (auto& output : capacity.blocks)
-    for (auto& rows : output) rows.fill(capacity.sms);
+  for (auto& rate : capacity.blocks)
+    for (auto& output : rate)
+      for (auto& rows : output) rows.fill(capacity.sms);
   const auto source = ex::SelectedSource(ex::FrozenCache::k40O, capacity);
   ASSERT_TRUE(source);
   for (const auto& fact : (*source)->Tuning(121))
@@ -631,8 +677,9 @@ TEST(Exl3SelectedTest, SharedGraphKeepsEveryWeightPartAndExactSelectedOperation)
 
 TEST(Exl3SelectedTest, ProfileIdentityAndGemvFactsAreExplicit) {
   ex::GemvCapacity capacity;
-  for (auto& output : capacity.blocks)
-    for (auto& rows : output) rows = {96, 96};  // synthetic capacity, no device claim
+  for (auto& rate : capacity.blocks)
+    for (auto& output : rate)
+      for (auto& rows : output) rows = {96, 96};  // synthetic capacity, no device claim
   const auto g = ex::SelectedSource(ex::FrozenCache::k40G);
   const auto o = ex::SelectedSource(ex::FrozenCache::k40O, capacity);
   ASSERT_TRUE(g.has_value());
@@ -640,7 +687,7 @@ TEST(Exl3SelectedTest, ProfileIdentityAndGemvFactsAreExplicit) {
   EXPECT_FALSE(ex::SelectedSource(ex::FrozenCache::k40G, capacity));
   EXPECT_FALSE(ex::SelectedSource(ex::FrozenCache::k40O));
   auto invalid = capacity;
-  invalid.blocks[0][0][0] = 95;
+  invalid.blocks[0][0][0][0] = 95;
   EXPECT_FALSE(ex::SelectedSource(ex::FrozenCache::k40O, invalid));
   const auto gfacts = (*g)->Tuning(121);
   const auto ofacts = (*o)->Tuning(121);
@@ -908,8 +955,9 @@ TEST(Exl3SelectedTest, AllProfilesCoverPackedPairsGemvAndReconstructionBoundarie
       Problem{4864, 896, 4, Encoding::kF32},  Problem{4864, 896, 5, Encoding::kF32},
       Problem{896, 151936, 8, Encoding::kF16}};
   ex::GemvCapacity capacity;
-  for (auto& output : capacity.blocks)
-    for (auto& rows : output) rows = {96, 96};  // synthetic host control only
+  for (auto& rate : capacity.blocks)
+    for (auto& output : rate)
+      for (auto& rows : output) rows = {96, 96};  // synthetic host control only
   for (const auto cache : {ex::FrozenCache::k40G, ex::FrozenCache::k45G, ex::FrozenCache::k40O,
                            ex::FrozenCache::k45O}) {
     const bool optimized = cache == ex::FrozenCache::k40O || cache == ex::FrozenCache::k45O;
@@ -979,12 +1027,13 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
     }
   }
   ex::GemvCapacity gemv_capacity{.arch = 121, .sms = 48};
-  for (auto& output : gemv_capacity.blocks) {
-    for (auto& rows : output) {
-      rows.fill(gemv_capacity.sms);
+  for (auto& rate : gemv_capacity.blocks) {
+    for (auto& output : rate) {
+      for (auto& rows : output) {
+        rows.fill(gemv_capacity.sms);
+      }
     }
   }
-
   auto generic_source =
       ex::SelectedSource(ex::FrozenCache::k40G, gemv_capacity, capacity, /*generic=*/true);
   ASSERT_TRUE(generic_source);

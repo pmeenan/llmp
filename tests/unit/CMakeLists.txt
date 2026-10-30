@@ -1115,7 +1115,8 @@ if(LLMP_CUDA)
                                                   llmp_test_v1_frozen)
   llmp_gpu_gtest(exl3_trellis_test MODELS
                    DISCRETE Exl3TrellisSelectionTest.CandidatesFollowRowsRatesShapesAndDevices
-                            Exl3TrellisTest.ReconstructionIsTheReferenceDecode)
+                            Exl3TrellisTest.ReconstructionIsTheReferenceDecode
+                            Exl3TrellisTest.LowBitPackedProductsMatchIndependentCpuDecode)
 
   # The module's implementation identities follow every one of its source
   # files (src/kernels/exl3/module_digest.cmake), checked as the GGML

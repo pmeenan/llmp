@@ -284,6 +284,12 @@ if(LLMP_CUDA)
   # hashed for comparison with upstream's outputs
   # (docs/experiments/backend-proof-p3/). Finds the SDK's cuBLAS in
   # build/<preset>/cublas.
+  add_executable(llmp_exl3_rate_screen exl3_rate_screen.cc)
+  target_link_libraries(llmp_exl3_rate_screen PRIVATE llmp_exl3_kernels llmp_cuda_device_memory
+                                                      llmp_warnings)
+  target_link_options(llmp_exl3_rate_screen PRIVATE
+                      "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
+
   add_executable(llmp_exl3_linear_sweep exl3_linear_sweep.cc)
   target_link_libraries(llmp_exl3_linear_sweep PRIVATE llmp_exl3_kernels llmp_cuda_device_memory
                                                          llmp_artifact llmp_warnings)

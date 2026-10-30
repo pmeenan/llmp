@@ -13,12 +13,12 @@ namespace llmp::kernels::exl3 {
 // These identify tuning data, not architecture graphs or runtime dispatchers.
 enum class FrozenCache : std::uint8_t { k40G, k45G, k40O, k45O };
 // Device occupancy facts, without model dimensions: output F16/F32, rate
-// 4/5/6/8, and shapes1..4. Zero means no legal launch for that kernel.
+// kCompiledRates, and shapes1..4. Zero means no legal launch for that kernel.
 struct PackedCapacity {
   std::uint32_t arch = 0;
   int sms = 0;
-  std::array<std::array<std::array<int, kShapes>, 4>, 2> gemm{};
-  std::array<std::array<std::array<int, kShapes>, 4>, 2> multi{};
+  std::array<std::array<std::array<int, kShapes>, kCompiledRates.size()>, 2> gemm{};
+  std::array<std::array<std::array<int, kShapes>, kCompiledRates.size()>, 2> multi{};
   bool operator==(const PackedCapacity&) const = default;
 };
 // CUDA only: current-device occupancy, no launches or payload allocation.

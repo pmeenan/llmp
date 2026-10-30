@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- MCG EXL3 integer 2/3-bit weights have native packed GEMM, multi-GEMM,
+  GEMV and reconstruction paths, with rate-specific occupancy and unchanged
+  higher-rate tuning ([bounded operator results](docs/experiments/m35-exl3-lowbits/README.md)).
+
 - Quantized attention supports head size 128 with native Q8_0/Q4_0 vector
   kernels, softcap and checked primitive fallback. Q8 remains default-off
   per alias; Q4 is kernel-only

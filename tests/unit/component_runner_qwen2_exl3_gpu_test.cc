@@ -1215,9 +1215,12 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
       if (!queried) return std::unexpected(queried.error());
       gemv = *queried;
       std::ostringstream receipt;
-      for (const auto& output : gemv->blocks)
-        for (const auto& rows : output)
-          for (const auto blocks : rows) receipt << blocks << '\n';
+      for (std::size_t rate = 0; rate < llmp::kernels::exl3::kGemvRates.size(); ++rate) {
+        receipt << "K=" << llmp::kernels::exl3::kGemvRates[rate] << '\n';
+        for (const auto& output : gemv->blocks[rate])
+          for (const auto& rows : output)
+            for (const auto blocks : rows) receipt << blocks << '\n';
+      }
       testing::Test::RecordProperty("corpus_gemv_capacity", receipt.str());
     }
     const auto cache = optimized    ? (mixed_rate ? llmp::kernels::exl3::FrozenCache::k45O

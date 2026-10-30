@@ -120,6 +120,13 @@ represent their differences without assuming one global bitrate or
 codebook. Dense success never means all EXL3 variants work.
 [Rate validation](https://github.com/turboderp-org/exllamav3/blob/6b84a21b6f1e5da3f291b9e1019061f0de788279/exllamav3/exllamav3_ext/quant/bits_k.cuh#L4-L19)
 
+U7d additionally implements integer MCG K2/K3 through the shared packed
+GEMM, multi-GEMM, GEMV and reconstruction launchers. Synthetic operator
+coverage and its bounds are recorded in the
+[low-bit report](experiments/m35-exl3-lowbits/README.md); this is not new
+checkpoint qualification. 3inst codebook-aware GPU dispatch, mul1 and
+remaining rate coverage are still separate follow-up work.
+
 ## Correctness and paging gates
 
 M2 runs both real fixtures from prepared artifacts on llmpalooza-owned

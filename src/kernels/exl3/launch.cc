@@ -59,8 +59,6 @@ bool AreasOverlap(std::uint64_t a, std::uint64_t b) {
   return a < b + kLockBytes && b < a + kLockBytes;
 }
 
-constexpr std::array<int, 4> kCompiledRates{4, 5, 6, 8};
-
 // Kernel arguments: the CUDA runtime copies each from the address given.
 // NOLINTBEGIN(performance-no-int-to-ptr): device addresses.
 void* Pointer(std::uint64_t address) { return reinterpret_cast<void*>(address); }
@@ -283,7 +281,7 @@ std::expected<int, KernelFailure> LaunchContext::GemvCoresident(int bits, Output
 
 std::expected<std::optional<GemvPlan>, KernelFailure> LaunchContext::UpstreamGemv(
     const Weights& weights, Output output, int m) {
-  if (weights.bits != 4 || m < 1 || m > kGemvMaxRows) {
+  if (!GemvRateCompiled(weights.bits) || m < 1 || m > kGemvMaxRows) {
     return std::optional<GemvPlan>();  // no GEMV instance: upstream keeps the GEMM
   }
   auto narrow = GemvCoresident(weights.bits, output, m, 0);
@@ -519,7 +517,7 @@ std::expected<PackedCapacity, std::string> QueryPackedCapacity(int device) {
     return std::unexpected("packed EXL3 occupancy requires a current compiled CUDA device");
   }
   PackedCapacity result{.arch = static_cast<std::uint32_t>(major * 10 + minor), .sms = sms};
-  constexpr std::array rates{4, 5, 6, 8};
+  constexpr auto rates = kCompiledRates;
   for (std::size_t output = 0; output < 2; ++output)
     for (std::size_t rate = 0; rate < rates.size(); ++rate)
       for (int shape = 1; shape <= kShapes; ++shape)

@@ -17,9 +17,9 @@
 // not tolerate. Sizes are in checked arithmetic, and bounded so that the
 // kernels' own int arithmetic cannot overflow.
 //
-// Only the variants the M2 fixtures use exist: the mcg codebook, integer
-// rates K = 4, 5, 6 and 8, full-length FP16 side vectors (suh, svh), and the
-// GEMV at K = 4 only (docs/exl3-bringup.md). Every dimension of an EXL3
+// The compiled variants use the mcg codebook, integer
+// rates K = 2, 3, 4, 5, 6 and 8, full-length FP16 side vectors (suh, svh), and
+// GEMV at K = 2, 3 and 4 (docs/exl3-bringup.md). Every dimension of an EXL3
 // linear is a multiple of 128: both sides carry a 128-point Hadamard.
 
 #ifndef LLMP_KERNELS_EXL3_VALIDATE_H_
@@ -75,8 +75,12 @@ inline constexpr int kReconstructSliceColumns = 32768;
 inline constexpr int kMaxDimension = 1 << 19;
 inline constexpr int kMaxRows = 1 << 16;
 
-// Whether the rate has kernels in this build: K = 4, 5, 6 or 8.
+// Named rate domains size the lookup and occupancy tables. Codebooks remain
+// a separate format property; these instances implement MCG only.
+inline constexpr std::array kCompiledRates{2, 3, 4, 5, 6, 8};
+inline constexpr std::array kGemvRates{2, 3, 4};
 bool RateCompiled(int bits);
+bool GemvRateCompiled(int bits);
 
 enum class Output : std::uint8_t { kF16, kF32 };
 int OutputBytes(Output output);

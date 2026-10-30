@@ -18,6 +18,8 @@
 
 // The tables' declarations for codebook 1 (mcg), the only one the build
 // compiles. comp_units/exl3_comp_unit_<K>.cuh declares all three codebooks'.
+EXL3_KERNEL_EXTERNS_CB(2, 1)
+EXL3_KERNEL_EXTERNS_CB(3, 1)
 EXL3_KERNEL_EXTERNS_CB(4, 1)
 EXL3_KERNEL_EXTERNS_CB(5, 1)
 EXL3_KERNEL_EXTERNS_CB(6, 1)
@@ -35,7 +37,11 @@ struct RateTables {
   fp_exl3_mgemm_kernel* mgemm_fp32;
 };
 
-inline const std::array<RateTables, 4> kRates{{
+inline const std::array<RateTables, 6> kRates{{
+    {2, tfp_exl3_gemm_kernel_fp16_b2_cb1, tfp_exl3_gemm_kernel_fp32_b2_cb1,
+     tfp_exl3_mgemm_kernel_fp16_b2_cb1, tfp_exl3_mgemm_kernel_fp32_b2_cb1},
+    {3, tfp_exl3_gemm_kernel_fp16_b3_cb1, tfp_exl3_gemm_kernel_fp32_b3_cb1,
+     tfp_exl3_mgemm_kernel_fp16_b3_cb1, tfp_exl3_mgemm_kernel_fp32_b3_cb1},
     {4, tfp_exl3_gemm_kernel_fp16_b4_cb1, tfp_exl3_gemm_kernel_fp32_b4_cb1,
      tfp_exl3_mgemm_kernel_fp16_b4_cb1, tfp_exl3_mgemm_kernel_fp32_b4_cb1},
     {5, tfp_exl3_gemm_kernel_fp16_b5_cb1, tfp_exl3_gemm_kernel_fp32_b5_cb1,

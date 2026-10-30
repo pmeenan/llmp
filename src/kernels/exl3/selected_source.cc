@@ -462,10 +462,11 @@ class Source final : public kernels::SelectedSource {
       }
       if (capacity_) {
         declaration.variant += std::format("; GEMV arch{} SMs{}", capacity_->arch, capacity_->sms);
-        for (const auto& output : capacity_->blocks)
-          for (const auto& rows : output)
-            for (const auto count : rows)
-              declaration.variant += std::format("; occupancy={}", count);
+        for (const auto& rate : capacity_->blocks)
+          for (const auto& output : rate)
+            for (const auto& rows : output)
+              for (const auto count : rows)
+                declaration.variant += std::format("; occupancy={}", count);
       }
       if (native_name == "exl3.bias_add") {
         declaration.capability =
@@ -619,8 +620,10 @@ class Source final : public kernels::SelectedSource {
     return std::ranges::contains(declarations_, name, &execution::Implementation::name);
   }
   std::optional<GemvPlan> Gemv(int rows, int k, int n, int bits, Output output) const {
-    if (!capacity_ || rows < 1 || rows > 8) return {};
-    const auto& counts = capacity_->blocks[output == Output::kF32 ? 1 : 0][rows == 1 ? 0 : 1];
+    const auto rate = std::ranges::find(kGemvRates, bits);
+    if (!capacity_ || rows < 1 || rows > 8 || rate == kGemvRates.end()) return {};
+    const auto& counts = capacity_->blocks[static_cast<std::size_t>(rate - kGemvRates.begin())]
+                                          [output == Output::kF32 ? 1 : 0][rows == 1 ? 0 : 1];
     return UpstreamGemvPlan(UpstreamCcClass(static_cast<int>(capacity_->arch / 10),
                                             static_cast<int>(capacity_->arch % 10)),
                             rows, k, n, bits, kCodebookMcg, counts[0], counts[1]);
@@ -831,20 +834,22 @@ std::expected<GemvCapacity, std::string> QueryGemvCapacity(int device) {
   GemvCapacity result;
   result.arch = facts->architecture / 10;
   result.sms = sms;
-  for (std::size_t output = 0; output < 2; ++output) {
-    for (std::size_t rows = 0; rows < 2; ++rows) {
-      for (std::size_t config = 0; config < 2; ++config) {
-        const void* kernel =
-            llmp_exl3::GemvKernel(4, output != 0, static_cast<int>(rows), static_cast<int>(config));
-        int per_sm = 0;
-        if (kernel == nullptr ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &per_sm, kernel, GemvThreads(static_cast<int>(config)), 0) != cudaSuccess ||
-            per_sm < 1 || per_sm > 32) {
-          (void)cudaGetLastError();
-          return std::unexpected("the frozen GEMV kernel occupancy query failed");
+  for (std::size_t rate = 0; rate < kGemvRates.size(); ++rate) {
+    for (std::size_t output = 0; output < 2; ++output) {
+      for (std::size_t rows = 0; rows < 2; ++rows) {
+        for (std::size_t config = 0; config < 2; ++config) {
+          const void* kernel = llmp_exl3::GemvKernel(
+              kGemvRates[rate], output != 0, static_cast<int>(rows), static_cast<int>(config));
+          int per_sm = 0;
+          if (kernel == nullptr ||
+              cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                  &per_sm, kernel, GemvThreads(static_cast<int>(config)), 0) != cudaSuccess ||
+              per_sm < 1 || per_sm > 32) {
+            (void)cudaGetLastError();
+            return std::unexpected("the frozen GEMV kernel occupancy query failed");
+          }
+          result.blocks[rate][output][rows][config] = per_sm * sms;
         }
-        result.blocks[output][rows][config] = per_sm * sms;
       }
     }
   }
@@ -857,12 +862,13 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Selec
     return std::unexpected(
         "the frozen O profile requires queried GEMV capacities; G requires none");
   if (capacity) {
-    for (const auto& output : capacity->blocks)
-      for (const auto& rows : output)
-        for (const auto count : rows)
-          if (capacity->arch < 80 || capacity->sms < 1 || count < capacity->sms ||
-              count > 32LL * capacity->sms || count % capacity->sms != 0)
-            return std::unexpected("invalid GEMV co-resident count");
+    for (const auto& rate : capacity->blocks)
+      for (const auto& output : rate)
+        for (const auto& rows : output)
+          for (const auto count : rows)
+            if (capacity->arch < 80 || capacity->sms < 1 || count < capacity->sms ||
+                count > 32LL * capacity->sms || count % capacity->sms != 0)
+              return std::unexpected("invalid GEMV co-resident count");
   }
   if (defaults) {
     if (defaults->arch < 80 || defaults->sms < 1 ||

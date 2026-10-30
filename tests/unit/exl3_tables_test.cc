@@ -3,7 +3,7 @@
 
 // The locked ExLlamaV3 kernels link into llmpalooza's build (every CUDA
 // profile, no GPU; docs/backend-proof.md, P1 and P3): upstream's
-// compilation units for the mcg codebook at K = 4, 5, 6 and 8 each define
+// compilation units for the mcg codebook at K = 2, 3, 4, 5, 6 and 8 each define
 // their GEMM and multi-GEMM tables, for FP16 and FP32 outputs, with a
 // kernel for each of tile shapes 1 to 4; llmpalooza's instance unit
 // (llmp_exl3_kernels.h) finds them and defines the GEMV, reconstruction,
@@ -47,8 +47,8 @@ TEST(Exl3KernelTablesTest, EveryRateHasAKernelPerShape) {
       EXPECT_NE(rate.mgemm_fp32[shape], nullptr);
     }
   }
-  // 4 rates x 4 shapes x {GEMM, multi-GEMM} x {FP16, FP32}, all distinct.
-  EXPECT_EQ(AllKernels().size(), 64U);
+  // Compiled rates x 4 shapes x {GEMM, multi-GEMM} x {FP16, FP32}, all distinct.
+  EXPECT_EQ(AllKernels().size(), kRates.size() * 16U);
 }
 
 TEST(Exl3KernelTablesTest, TheLookupsFindTheTablesAndTheInstances) {
@@ -70,22 +70,24 @@ TEST(Exl3KernelTablesTest, TheLookupsFindTheTablesAndTheInstances) {
     EXPECT_NE(k::ReconstructHadKernel(rate.bits), nullptr);
     EXPECT_NE(k::ReconstructKernel(rate.bits), k::ReconstructHadKernel(rate.bits));
   }
-  for (const int bits : {1, 2, 3, 7, 9}) {
+  for (const int bits : {0, 1, 7, 9}) {
     EXPECT_EQ(k::GemmKernel(bits, 2, false), nullptr);
     EXPECT_EQ(k::ReconstructKernel(bits), nullptr);
     EXPECT_EQ(k::ReconstructHadKernel(bits), nullptr);
   }
-  // The GEMV: K = 4 only, both outputs, both row modes, both configurations.
+  // The GEMV: K = 2, 3 and 4, both outputs, both row modes, both configurations.
   std::set<const void*> gemv;
-  for (const bool fp32 : {false, true}) {
-    for (int mmode = 0; mmode < 2; ++mmode) {
-      for (int cfg = 0; cfg < 2; ++cfg) {
-        gemv.insert(k::GemvKernel(4, fp32, mmode, cfg));
-        EXPECT_EQ(k::GemvKernel(5, fp32, mmode, cfg), nullptr);
+  for (const int bits : llmp::kernels::exl3::kGemvRates) {
+    for (const bool fp32 : {false, true}) {
+      for (int mmode = 0; mmode < 2; ++mmode) {
+        for (int cfg = 0; cfg < 2; ++cfg) {
+          gemv.insert(k::GemvKernel(bits, fp32, mmode, cfg));
+          EXPECT_EQ(k::GemvKernel(5, fp32, mmode, cfg), nullptr);
+        }
       }
     }
   }
-  EXPECT_EQ(gemv.size(), 8U);
+  EXPECT_EQ(gemv.size(), 24U);
   EXPECT_FALSE(gemv.contains(nullptr));
   EXPECT_EQ(k::GemvKernel(4, false, 2, 0), nullptr);
   // The three Hadamard variants the linear launches, and no other.
