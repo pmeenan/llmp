@@ -9,9 +9,9 @@
 // of the locked, patched tree.
 //
 // Cooperative kernels: exl3_gemm_kernel and exl3_mgemm_kernel, both in
-// quant/exl3_gemm_kernel.cuh, in all 144 instances of the tables
+// quant/exl3_gemm_kernel.cuh, in all 272 instances of the tables
 // tfp_exl3_gemm_kernel_* and tfp_exl3_mgemm_kernel_*; and exl3_gemv_kernel
-// (quant/exl3_gemv_kernel.cuh), in the 24 MCG K2/3/4 and 8 3inst K4 instances of
+// (quant/exl3_gemv_kernel.cuh), in the 24 MCG K2/3/4, 8 3inst K4 and 24 mul1 K2/3/4 instances of
 // llmp/llmp_exl3_kernels.cu.
 //
 // 1. Launch cooperatively, with every block co-resident:

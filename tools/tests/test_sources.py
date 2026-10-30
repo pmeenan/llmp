@@ -103,7 +103,7 @@ class ExllamaV3Component(unittest.TestCase):
     # The compilation units the build compiles: the mcg codebook (cb1) at the M2 fixtures' rates,
     # and llmpalooza's instance unit.
     UNITS = ["exllamav3/exllamav3_ext/quant/comp_units/exl3_comp_unit_" + str(bits) + "_cb" + str(cb) + ".cu"
-             for cb, rates in ((1, (2, 3, 4, 5, 6, 8)), (0, (2, 3, 4))) for bits in rates]
+             for cb, rates in ((1, (2, 3, 4, 5, 6, 8)), (0, (2, 3, 4)), (2, tuple(range(1, 9)))) for bits in rates]
     UNITS += ["llmp/llmp_exl3_kernels.cu"]
     # Kept sources the instance unit includes rather than compiles on their own.
     INCLUDED_SOURCES = [EXT + "add.cu", EXT + "quant/hadamard.cu", EXT + "quant/reconstruct.cu"]
@@ -231,6 +231,8 @@ class ExllamaV3Component(unittest.TestCase):
         self.assertIn('foreach(bits IN ITEMS 2 3 4)', build)
         self.assertIn('exl3_comp_unit_${bits}_cb0.cu', build)
         self.assertIn('exl3_comp_unit_${bits}_cb1.cu', build)
+        self.assertIn('foreach(bits IN ITEMS 1 2 3 4 5 6 7 8)', build)
+        self.assertIn('exl3_comp_unit_${bits}_cb2.cu', build)
         self.assertIn('list(APPEND units "${CMAKE_CURRENT_SOURCE_DIR}/llmp_exl3_kernels.cu")', build)
         # Every include, quoted or angle, that resolves in the tree is followed; nothing gated is reached.
         seen, problems = self.include_closure(tree, self.UNITS, [self.EXT.rstrip("/")])

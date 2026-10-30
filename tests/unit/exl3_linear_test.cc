@@ -395,7 +395,7 @@ class Exl3LinearTest : public ::testing::Test {
                                  static_cast<std::uint64_t>(shape.bits);
       const exl3::Weights w = Linear(placement, seed, shape.k, shape.n, shape.bits, shape.codebook);
       const bool gate_up = (shape.k == 896 && shape.n == 4864) || shape.bits < 4 ||
-                           shape.codebook == llmp::format::Codebook::k3Inst;
+                           shape.codebook != llmp::format::Codebook::kMcg;
       const exl3::Weights second =
           gate_up ? Linear(placement, seed + 7, shape.k, shape.n, shape.bits, shape.codebook)
                   : exl3::Weights{};
@@ -525,7 +525,7 @@ class Exl3LinearTest : public ::testing::Test {
     int bits;
     llmp::format::Codebook codebook;
   };
-  static constexpr std::array<ProbeShape, 17> kProbeShapes{
+  static constexpr std::array<ProbeShape, 25> kProbeShapes{
       {{896, 128, 4, llmp::format::Codebook::kMcg},
        {896, 896, 4, llmp::format::Codebook::kMcg},
        {896, 4864, 4, llmp::format::Codebook::kMcg},
@@ -542,7 +542,15 @@ class Exl3LinearTest : public ::testing::Test {
        {384, 512, 3, llmp::format::Codebook::kMcg},
        {384, 512, 2, llmp::format::Codebook::k3Inst},
        {384, 512, 3, llmp::format::Codebook::k3Inst},
-       {384, 512, 4, llmp::format::Codebook::k3Inst}}};
+       {384, 512, 4, llmp::format::Codebook::k3Inst},
+       {384, 512, 1, llmp::format::Codebook::kMul1},
+       {384, 512, 2, llmp::format::Codebook::kMul1},
+       {384, 512, 3, llmp::format::Codebook::kMul1},
+       {384, 512, 4, llmp::format::Codebook::kMul1},
+       {384, 512, 5, llmp::format::Codebook::kMul1},
+       {384, 512, 6, llmp::format::Codebook::kMul1},
+       {384, 512, 7, llmp::format::Codebook::kMul1},
+       {384, 512, 8, llmp::format::Codebook::kMul1}}};
 
   std::unique_ptr<llmp::providers::VmmProvider> memory_;
   std::unique_ptr<DeviceExecution> execution_;

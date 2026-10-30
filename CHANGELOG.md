@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Shared packed EXL3 mul1 integer K1–K8 kernels, with real GEMV at
+  K2/K3/K4 and exact codebook/rate capacity and part validation. The bounded
+  native operator screen passes; no new model checkpoint is qualified.
+
 - Prepare whole dense MXFP8 scale atoms once at import, preserving encoded
   values and payload size. Native products bind them directly; partial-atom
   matrices retain their existing layout and runtime preparation.

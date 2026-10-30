@@ -19,6 +19,10 @@
   Patch `0005-llmp-3inst-instances.patch` adds explicit codebook lookup and
   the three unchanged K2/K3/K4 cb0 units, under the same MIT license;
   3inst GEMV remains K4-only, matching upstream. No kernel body changes.
+  Patch `0006-llmp-mul1-instances.patch` adds the unchanged upstream mul1
+  integer K1..8 units, reconstruction instances and K2/K3/K4 GEMV. K1/K7
+  add their small extern headers; all other includes were already retained.
+  The pin and MIT/core terms are unchanged ([source closure](../experiments/m35-exl3-mul1/README.md)).
 - **Last upstream check:** 2026-09-29, master `d3739fd393337b1ff4d6c2a342b12f0c87a9592f`
   ("Bump to v1.5.3", 2026-09-27), by reading the files named below; nothing
   was built.

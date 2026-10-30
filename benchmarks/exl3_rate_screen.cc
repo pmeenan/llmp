@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Bounded synthetic operator screen for EXL3 MCG and 3inst K2/K3/K4. Each row
+// Bounded synthetic operator screen for EXL3 MCG/3inst K2/K3/K4 and mul1 K1..8. Each row
 // compares GEMV and occupancy-selected GEMM on identical resident operands;
 // K4 is a control, not a different checkpoint or a quantization-quality oracle.
 #include <cuda_runtime.h>
@@ -128,8 +128,10 @@ int main() {
   std::println(
       "codebook,bits,k,n,rows,gemm_shape,gemm_blocks,gemv_config,gemv_blocks,gemm_us,gemv_us,"
       "relative_l2");
-  for (const auto codebook : {llmp::format::Codebook::kMcg, llmp::format::Codebook::k3Inst}) {
-    for (const int bits : {2, 3, 4}) {
+  for (const auto codebook : {llmp::format::Codebook::kMcg, llmp::format::Codebook::k3Inst,
+                              llmp::format::Codebook::kMul1}) {
+    for (int bits = 1; bits <= 8; ++bits) {
+      if (codebook != llmp::format::Codebook::kMul1 && (bits < 2 || bits > 4)) continue;
       for (const auto [k, n] :
            {std::pair{256, 384}, std::pair{1536, 2304}, std::pair{4096, 12288}}) {
         std::vector<std::uint32_t> words(static_cast<std::size_t>(k) * static_cast<unsigned>(n) *

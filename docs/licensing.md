@@ -690,17 +690,25 @@ all included headers were already retained and audited. No per-file
 license overrides the root MIT notice. The codebook-0 GEMV instance is
 K4 only, matching upstream; reconstruction and packed instances are K2/K3/K4.
 
+The mul1 U7d slice adds the eight unchanged integer cb2 units K1..8
+and the K1/K7 rate headers through patch 0006. Inspection of all ten files
+from the hash-verified pinned archive found only includes and instantiation/
+extern macros, with no per-file license. Their kernel include closure is the
+already audited MIT set. GEMV is K2/K3/K4 only; packed GEMM, multi-GEMM and
+both reconstruction forms cover K1..8. The [source record](experiments/m35-exl3-mul1/README.md)
+records every added upstream file hash, the patch and prepared-tree digest.
+
 - **What is compiled.** In CUDA profiles only:
   - upstream's compilation units for the mcg codebook at K = 2, 3, 4, 5, 6 and
-    8, and 3inst at K2/K3/K4, with unchanged upstream kernel bodies. They instantiate
+    8, 3inst at K2/K3/K4, and mul1 at K1..8, with unchanged upstream kernel bodies. They instantiate
     `exl3_gemm_kernel` and `exl3_mgemm_kernel` for FP16 and FP32 outputs
     at tile shapes 1 to 4;
-  - Llmpalooza's instance unit (`llmp/llmp_exl3_kernels.cu`, patches 0002/0004/0005,
+  - Llmpalooza's instance unit (`llmp/llmp_exl3_kernels.cu`, patches 0002/0004/0005/0006,
     Apache-2.0), which includes the GEMV kernel's header and the three
     sources patch 0003 reduces to their kernels, and instantiates what the
     native linear launches: the K = 2/3/4 mcg GEMV (as upstream's
     `exl3_gemv_select_kernel` does), both reconstruction kernels at the
-    six MCG rates and three 3inst rates, the 3inst K4 GEMV, three Hadamard variants, and `add.cu`'s kernels as that
+    six MCG rates, three 3inst rates and eight mul1 rates, the 3inst K4 and mul1 K2/K3/K4 GEMV, three Hadamard variants, and `add.cu`'s kernels as that
     file defines them.
 
   The production runtime, tests and benchmarks link them in CUDA profiles.

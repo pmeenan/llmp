@@ -199,9 +199,15 @@ TEST(Exl3TrellisSelectionTest, CandidatesFollowRowsRatesShapesAndDevices) {
     EXPECT_TRUE(Names(r, Product(kb, 1)).empty()) << bits;
     EXPECT_TRUE(Names(r, Product(kb, 1024)).empty()) << bits;
   }
-  for (const Codebook codebook : {Codebook::kMul1}) {
-    const std::array other = {Trellis(0, 4, codebook), Dense(1, Encoding::kF16)};
-    EXPECT_TRUE(Names(r, Product(other, 1)).empty());
+  for (int bits = 1; bits <= 8; ++bits) {
+    const std::array other = {Trellis(0, static_cast<std::uint8_t>(bits), Codebook::kMul1),
+                              Dense(1, Encoding::kF16)};
+    EXPECT_EQ(Names(r, Product(other, 1)),
+              bits >= 2 && bits <= 4 ? packed : Strings{"exl3.linear.gemm"});
+    EXPECT_EQ(Names(r, Tuned(Product(other, 145), tuned)), Strings{"exl3.linear.gemm"});
+    auto captured = Product(other, 1);
+    captured.capturable = true;
+    EXPECT_TRUE(Names(r, captured).empty());
   }
   for (const int bits : {2, 3, 4}) {
     const std::array other = {Trellis(0, static_cast<std::uint8_t>(bits), Codebook::k3Inst),
@@ -650,7 +656,7 @@ class Exl3TrellisTest : public ::testing::Test {
           ASSERT_TRUE(coresident.has_value()) << coresident.error().detail;
           p.blocks = std::min(n / exl3::GemvColumns(0), *coresident);
         }
-        if (l.bits() < 4 || l.format.params.codebook == Codebook::k3Inst) {
+        if (l.bits() < 4 || l.format.params.codebook != Codebook::kMcg) {
           for (const int config : {0, 1}) {
             const auto resident =
                 launch_->GemvCoresident(l.format.params.codebook, l.bits(), output, rows, config);
@@ -674,7 +680,7 @@ class Exl3TrellisTest : public ::testing::Test {
         ASSERT_TRUE(coresident.has_value()) << coresident.error().detail;
         const int slices = (k / exl3::kTileK.at(static_cast<std::size_t>(shape))) *
                            (n / exl3::kTileN.at(static_cast<std::size_t>(shape)));
-        if (l.bits() < 4 || l.format.params.codebook == Codebook::k3Inst) {
+        if (l.bits() < 4 || l.format.params.codebook != Codebook::kMcg) {
           for (int tile = 1; tile <= exl3::kShapes; ++tile) {
             const auto at = static_cast<std::size_t>(tile);
             if (k % exl3::kTileK[at] || n % exl3::kTileN[at]) continue;
@@ -722,6 +728,25 @@ class Exl3TrellisTest : public ::testing::Test {
     // At prefill rows on the GB10 the reconstruction paths are candidates.
     if (rows > 16 && arch_ == 121 && PinFor(k, n, rows)) {
       EXPECT_TRUE(reconstructed) << l.name << " at " << rows << " rows";
+    }
+  }
+
+  void CheckCodebookProducts(Codebook codebook, std::span<const int> rates) {
+    for (const int bits : rates) {
+      for (const auto [k, n] : {std::pair{256, 384}, std::pair{384, 640}, std::pair{384, 512}}) {
+        auto linear = RandomLinear(7001, k, n, bits, codebook);
+        auto second = RandomLinear(9199, k, n, bits, codebook);
+        auto mcg = RandomLinear(7001, k, n, bits);
+        const auto weights = linear->Rows(), second_weights = second->Rows(),
+                   mcg_weights = mcg->Rows();
+        EXPECT_EQ(linear->codes, mcg->codes);
+        EXPECT_NE(weights, mcg_weights);
+        for (const auto output : {Output::kF16, Output::kF32}) {
+          for (const int rows : {1, 2, 8, 9, 17}) CheckProducts(*linear, weights, rows, output);
+          CheckMulti(*linear, weights, *second, second_weights, 2, output);
+          CheckMulti(*linear, weights, *mcg, mcg_weights, 2, output);
+        }
+      }
     }
   }
 
@@ -828,22 +853,13 @@ TEST_F(Exl3TrellisTest, LowBitPackedProductsMatchIndependentCpuDecode) {
 }
 
 TEST_F(Exl3TrellisTest, ThreeInstProductsAndCodebookControlsMatchCpuDecode) {
-  for (const int bits : {2, 3, 4}) {
-    for (const auto [k, n] : {std::pair{256, 384}, std::pair{384, 640}, std::pair{384, 512}}) {
-      auto linear = RandomLinear(7001, k, n, bits, Codebook::k3Inst);
-      auto second = RandomLinear(9199, k, n, bits, Codebook::k3Inst);
-      auto mcg = RandomLinear(7001, k, n, bits);
-      const auto weights = linear->Rows(), second_weights = second->Rows(),
-                 mcg_weights = mcg->Rows();
-      EXPECT_EQ(linear->codes, mcg->codes);
-      EXPECT_NE(weights, mcg_weights);
-      for (const auto output : {Output::kF16, Output::kF32}) {
-        for (const int rows : {1, 2, 8, 9, 17}) CheckProducts(*linear, weights, rows, output);
-        CheckMulti(*linear, weights, *second, second_weights, 2, output);
-        CheckMulti(*linear, weights, *mcg, mcg_weights, 2, output);
-      }
-    }
-  }
+  constexpr std::array rates{2, 3, 4};
+  CheckCodebookProducts(Codebook::k3Inst, rates);
+}
+
+TEST_F(Exl3TrellisTest, Mul1IntegerProductsAndCodebookControlsMatchCpuDecode) {
+  constexpr std::array rates{1, 2, 3, 4, 5, 6, 7, 8};
+  CheckCodebookProducts(Codebook::kMul1, rates);
 }
 
 // ---------------------------------------------------------------- fixtures

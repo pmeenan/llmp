@@ -89,14 +89,16 @@ TEST(Exl3KernelTablesTest, TheLookupsFindTheTablesAndTheInstances) {
       }
     }
   }
-  EXPECT_EQ(gemv.size(), 32U);
+  EXPECT_EQ(gemv.size(), llmp::kernels::exl3::kGemvVariants.size() * 8U);
   EXPECT_FALSE(gemv.contains(nullptr));
   for (const int bits : {2, 3}) EXPECT_EQ(k::GemvKernel(0, bits, false, 0, 0), nullptr);
-  for (const int cb : {-1, 2, 3, 99}) {
+  for (const int cb : {-1, 3, 99}) {
     EXPECT_EQ(k::GemmKernel(cb, 4, 2, false), nullptr);
     EXPECT_EQ(k::GemvKernel(cb, 4, false, 0, 0), nullptr);
     EXPECT_EQ(k::ReconstructKernel(cb, 4), nullptr);
   }
+  for (const int bits : {1, 5, 6, 7, 8}) EXPECT_EQ(k::GemvKernel(2, bits, false, 0, 0), nullptr);
+  for (const int bits : {0, 9}) EXPECT_EQ(k::GemmKernel(2, bits, 2, false), nullptr);
   EXPECT_EQ(k::GemvKernel(1, 4, false, 2, 0), nullptr);
   // The three Hadamard variants the linear launches, and no other.
   EXPECT_NE(k::HadamardKernel(false, true, false), nullptr);

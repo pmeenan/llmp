@@ -16,7 +16,15 @@
 #include "kernels/exl3/launch_contract.h"
 #include "quant/exl3_kernel_map.cuh"
 
-// Retained tables for codebook 1 (mcg) and codebook 0 (3inst).
+// Retained tables for codebooks 1 (mcg), 0 (3inst), and 2 (mul1).
+EXL3_KERNEL_EXTERNS_CB(1, 2)
+EXL3_KERNEL_EXTERNS_CB(2, 2)
+EXL3_KERNEL_EXTERNS_CB(3, 2)
+EXL3_KERNEL_EXTERNS_CB(4, 2)
+EXL3_KERNEL_EXTERNS_CB(5, 2)
+EXL3_KERNEL_EXTERNS_CB(6, 2)
+EXL3_KERNEL_EXTERNS_CB(7, 2)
+EXL3_KERNEL_EXTERNS_CB(8, 2)
 // comp_units/exl3_comp_unit_<K>.cuh declares all three upstream codebooks.
 EXL3_KERNEL_EXTERNS_CB(2, 0)
 EXL3_KERNEL_EXTERNS_CB(3, 0)
@@ -41,7 +49,7 @@ struct RateTables {
   fp_exl3_mgemm_kernel* mgemm_fp32;
 };
 
-inline const std::array<RateTables, 9> kRates{{
+inline const std::array<RateTables, 17> kRates{{
     {2, 1, tfp_exl3_gemm_kernel_fp16_b2_cb1, tfp_exl3_gemm_kernel_fp32_b2_cb1,
      tfp_exl3_mgemm_kernel_fp16_b2_cb1, tfp_exl3_mgemm_kernel_fp32_b2_cb1},
     {3, 1, tfp_exl3_gemm_kernel_fp16_b3_cb1, tfp_exl3_gemm_kernel_fp32_b3_cb1,
@@ -60,6 +68,22 @@ inline const std::array<RateTables, 9> kRates{{
      tfp_exl3_mgemm_kernel_fp16_b3_cb0, tfp_exl3_mgemm_kernel_fp32_b3_cb0},
     {4, 0, tfp_exl3_gemm_kernel_fp16_b4_cb0, tfp_exl3_gemm_kernel_fp32_b4_cb0,
      tfp_exl3_mgemm_kernel_fp16_b4_cb0, tfp_exl3_mgemm_kernel_fp32_b4_cb0},
+    {1, 2, tfp_exl3_gemm_kernel_fp16_b1_cb2, tfp_exl3_gemm_kernel_fp32_b1_cb2,
+     tfp_exl3_mgemm_kernel_fp16_b1_cb2, tfp_exl3_mgemm_kernel_fp32_b1_cb2},
+    {2, 2, tfp_exl3_gemm_kernel_fp16_b2_cb2, tfp_exl3_gemm_kernel_fp32_b2_cb2,
+     tfp_exl3_mgemm_kernel_fp16_b2_cb2, tfp_exl3_mgemm_kernel_fp32_b2_cb2},
+    {3, 2, tfp_exl3_gemm_kernel_fp16_b3_cb2, tfp_exl3_gemm_kernel_fp32_b3_cb2,
+     tfp_exl3_mgemm_kernel_fp16_b3_cb2, tfp_exl3_mgemm_kernel_fp32_b3_cb2},
+    {4, 2, tfp_exl3_gemm_kernel_fp16_b4_cb2, tfp_exl3_gemm_kernel_fp32_b4_cb2,
+     tfp_exl3_mgemm_kernel_fp16_b4_cb2, tfp_exl3_mgemm_kernel_fp32_b4_cb2},
+    {5, 2, tfp_exl3_gemm_kernel_fp16_b5_cb2, tfp_exl3_gemm_kernel_fp32_b5_cb2,
+     tfp_exl3_mgemm_kernel_fp16_b5_cb2, tfp_exl3_mgemm_kernel_fp32_b5_cb2},
+    {6, 2, tfp_exl3_gemm_kernel_fp16_b6_cb2, tfp_exl3_gemm_kernel_fp32_b6_cb2,
+     tfp_exl3_mgemm_kernel_fp16_b6_cb2, tfp_exl3_mgemm_kernel_fp32_b6_cb2},
+    {7, 2, tfp_exl3_gemm_kernel_fp16_b7_cb2, tfp_exl3_gemm_kernel_fp32_b7_cb2,
+     tfp_exl3_mgemm_kernel_fp16_b7_cb2, tfp_exl3_mgemm_kernel_fp32_b7_cb2},
+    {8, 2, tfp_exl3_gemm_kernel_fp16_b8_cb2, tfp_exl3_gemm_kernel_fp32_b8_cb2,
+     tfp_exl3_mgemm_kernel_fp16_b8_cb2, tfp_exl3_mgemm_kernel_fp32_b8_cb2},
 }};
 
 constexpr int kShapes = EXL3_GEMM_NUM_SHAPES;

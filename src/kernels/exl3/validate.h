@@ -17,8 +17,8 @@
 // not tolerate. Sizes are in checked arithmetic, and bounded so that the
 // kernels' own int arithmetic cannot overflow.
 //
-// Compiled variants: MCG K2/3/4/5/6/8 and 3inst K2/3/4, with full-length
-// FP16 side vectors (suh, svh). GEMV supports MCG K2/3/4 and 3inst K4;
+// Compiled variants: MCG K2/3/4/5/6/8, 3inst K2/3/4 and mul1 K1..8, with full-length
+// FP16 side vectors (suh, svh). GEMV supports MCG/mul1 K2/3/4 and 3inst K4;
 // 3inst K2/K3 use GEMM (docs/exl3-bringup.md). Every dimension of an EXL3
 // linear is a multiple of 128: both sides carry a 128-point Hadamard.
 
@@ -91,10 +91,16 @@ inline constexpr std::array kCompiledVariants{
     Variant{4, format::Codebook::kMcg},   Variant{5, format::Codebook::kMcg},
     Variant{6, format::Codebook::kMcg},   Variant{8, format::Codebook::kMcg},
     Variant{2, format::Codebook::k3Inst}, Variant{3, format::Codebook::k3Inst},
-    Variant{4, format::Codebook::k3Inst}};
+    Variant{4, format::Codebook::k3Inst}, Variant{1, format::Codebook::kMul1},
+    Variant{2, format::Codebook::kMul1},  Variant{3, format::Codebook::kMul1},
+    Variant{4, format::Codebook::kMul1},  Variant{5, format::Codebook::kMul1},
+    Variant{6, format::Codebook::kMul1},  Variant{7, format::Codebook::kMul1},
+    Variant{8, format::Codebook::kMul1}};
 inline constexpr std::array kGemvVariants{
-    Variant{2, format::Codebook::kMcg}, Variant{3, format::Codebook::kMcg},
-    Variant{4, format::Codebook::kMcg}, Variant{4, format::Codebook::k3Inst}};
+    Variant{2, format::Codebook::kMcg},  Variant{3, format::Codebook::kMcg},
+    Variant{4, format::Codebook::kMcg},  Variant{4, format::Codebook::k3Inst},
+    Variant{2, format::Codebook::kMul1}, Variant{3, format::Codebook::kMul1},
+    Variant{4, format::Codebook::kMul1}};
 bool RateCompiled(format::Codebook codebook, int bits);
 bool GemvRateCompiled(format::Codebook codebook, int bits);
 // The format enum deliberately has no numeric relationship to upstream's cb.

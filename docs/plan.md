@@ -634,8 +634,12 @@ D-122).
         adds packed GEMM, multi-GEMM and reconstruction with exact codebook
         identity; K4 admits GEMV and K2/K3 retain real GEMM fallback. All 54
         operator cases pass the declared output bound, with no MCG tuning
-        reuse across codebooks. Mul1 and other rates remain open; no new
-        checkpoint or model-speed qualification follows. The
+        reuse across codebooks. The [mul1 integer spike](experiments/m35-exl3-mul1/README.md)
+        adds K1..8 packed/reconstruction instances and real K2/K3/K4 GEMV;
+        focused native correctness and all 126 screen cases pass; independent
+        review and merged native/shared/affected-model checks pass.
+        Other rates remain open; no new checkpoint or model-speed
+        qualification follows. The
         [head-size-128 quantized KV spike](experiments/m35-u7d-kv128/RESULTS.md)
         is complete (2026-10-30): native Q8_0/Q4_0 vector instances and
         checked primitive fallback, including softcap and blocked state.

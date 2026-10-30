@@ -230,6 +230,77 @@ TEST(Exl3SelectedTest, ThreeInstHasThreePartsExactCapacityAndRealGemmFallback) {
     EXPECT_EQ(fact.weight_codebook, fmt::Codebook::kMcg);
 }
 
+TEST(Exl3SelectedTest, Mul1UsesExactPartsCapacityAndSourceIdentityWithoutFrozenPins) {
+  ex::PackedCapacity packed{.arch = 121, .sms = 48};
+  for (auto* table : {&packed.gemm, &packed.multi})
+    for (auto& output : *table)
+      for (auto& variant : output) variant.fill(48);
+  ex::GemvCapacity gemv{.arch = 121, .sms = 48};
+  for (auto& variant : gemv.blocks)
+    for (auto& output : variant)
+      for (auto& rows : output) rows.fill(48);
+  auto created = ex::SelectedSource(ex::FrozenCache::k40G, gemv, packed, true);
+  ASSERT_TRUE(created) << llmp::test_support::Failed(created).value_or(std::string{});
+  auto source = *created;
+  const auto declarations = source->Implementations();
+  const auto& gemm = *std::ranges::find(declarations, "exl3.device.linear.gemm",
+                                        &llmp::execution::Implementation::name);
+  const auto& vector = *std::ranges::find(declarations, "exl3.device.linear.gemv",
+                                          &llmp::execution::Implementation::name);
+  class ForeignLaunch final : public llmp::kernels::SelectedLaunch {
+   public:
+    ForeignLaunch() : SelectedLaunch(nullptr, {}) {}
+    bool faulted() const override { return false; }
+  } foreign_launch;
+  auto arena = kg::TensorArena::Create(512).value();
+  for (int bits = 1; bits <= 8; ++bits) {
+    SCOPED_TRACE(bits);
+    auto product = Make(arena.context(), 2, 384, 512, Encoding::kF32, bits, fmt::Codebook::kMul1);
+    ASSERT_EQ(product.inputs[0].parts.size(), 4U);
+    const auto call = source->Lower(gemm, product.node, product.inputs, product.output);
+    ASSERT_TRUE(call);
+    EXPECT_EQ((*call)->owner(), source.get());
+    EXPECT_FALSE((*call)->Bind(gemm, foreign_launch, {}));
+    EXPECT_EQ((*call)->scratch_bytes(), 2U * 384U * 2U);
+    EXPECT_FALSE(gemm.capability->capturable);
+    EXPECT_EQ(source->Lower(vector, product.node, product.inputs, product.output).has_value(),
+              bits >= 2 && bits <= 4);
+    auto foreign = gemm;
+    foreign.revision += "; different source";
+    EXPECT_FALSE(source->Lower(foreign, product.node, product.inputs, product.output));
+    auto broken = product.inputs;
+    broken[0].parts.pop_back();
+    EXPECT_FALSE(source->Lower(gemm, product.node, broken, product.output));
+    broken = product.inputs;
+    broken[0].parts[1] = broken[0].parts[0];
+    EXPECT_FALSE(source->Lower(gemm, product.node, broken, product.output));
+    broken = product.inputs;
+    broken[0].parts[0].tensor = kg::Ref(ggml_new_tensor_3d(
+        arena.context(), GGML_TYPE_I16, 16 * (bits == 8 ? 7 : bits + 1), 512 / 16, 384 / 16));
+    EXPECT_FALSE(source->Lower(gemm, product.node, broken, product.output));
+    auto missing = packed;
+    const auto index = static_cast<std::size_t>(
+        std::ranges::find(ex::kCompiledVariants, ex::Variant{bits, fmt::Codebook::kMul1}) -
+        ex::kCompiledVariants.begin());
+    missing.gemm[1][index].fill(0);
+    EXPECT_FALSE(
+        ex::DefaultGemmPlan(fmt::Codebook::kMul1, missing, 2, 384, 512, bits, ex::Output::kF32));
+    EXPECT_TRUE(
+        ex::DefaultGemmPlan(fmt::Codebook::kMcg, missing, 2, 384, 512, 4, ex::Output::kF32));
+    EXPECT_FALSE(ex::FrozenGemmPlan(fmt::Codebook::kMul1, ex::FrozenCache::k40G, 121, 48, 1, 896,
+                                    896, bits, ex::Output::kF16));
+    EXPECT_FALSE(ex::SelectedSource(ex::FrozenCache::k40G, gemv, missing, true));
+    auto changed_capacity = packed;
+    changed_capacity.gemm[1][index].fill(96);
+    auto changed = ex::SelectedSource(ex::FrozenCache::k40G, gemv, changed_capacity, true);
+    ASSERT_TRUE(changed) << llmp::test_support::Failed(changed).value_or(std::string{});
+    EXPECT_NE(source->ExecutionIdentity(), (*changed)->ExecutionIdentity());
+  }
+  EXPECT_TRUE(source->Tuning(121).empty());
+  EXPECT_FALSE(
+      ex::ReconstructionAlgorithms(fmt::Codebook::kMul1, 121, 145, 896, 896, ex::Output::kF32));
+}
+
 TEST(Exl3SelectedTest, DefaultsCoverNonfixtureWidthsAndDropMissingCapacityOrPins) {
   for (const auto arch : {86U, 121U}) {
     ex::PackedCapacity capacity{.arch = arch, .sms = arch == 86 ? 84 : 48};
@@ -825,7 +896,7 @@ TEST(Exl3SelectedTest, F32InputCompanionsRetainNativePartsAndAccountForConversio
 }
 
 TEST(Exl3SelectedTest, F32InputBindRejectsInsufficientAndAliasedActualScratch) {
-  for (const auto codebook : {fmt::Codebook::kMcg, fmt::Codebook::k3Inst}) {
+  for (const auto codebook : {fmt::Codebook::kMcg, fmt::Codebook::k3Inst, fmt::Codebook::kMul1}) {
     auto capacity = ex::QueryPackedCapacity(0).value();
     auto source = ex::SelectedSource(ex::FrozenCache::k40G, {}, capacity, true);
     ASSERT_TRUE(source);

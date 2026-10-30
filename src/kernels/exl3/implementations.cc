@@ -186,7 +186,7 @@ const execution::OperandFormat* OperandOf(const execution::CapabilityQuery& q,
 
 // What validate.h's checks of a packed or reconstructed linear refuse
 // that the rules above cannot say: a rate and codebook without kernels in
-// this build (MCG K2/3/4/5/6/8 or 3inst K2/3/4; GEMV MCG K2/3/4 or 3inst K4),
+// this build (MCG K2/3/4/5/6/8, 3inst K2/3/4 or mul1 K1..8; GEMV MCG/mul1 K2/3/4 or 3inst K4),
 // a side beyond 2^19 or a trellis beyond the kernels' int indices
 // (CheckWeights), rows beyond 2^16 (CheckRows), and rows times either
 // side beyond int (CheckExtent, twice for the multi-GEMM's two matrices).
@@ -266,21 +266,24 @@ bool AcceptsMulti(const execution::CapabilityQuery& q) { return Accepts(q, kTwoW
 // capability but not its predicate).
 constexpr std::string_view kAcceptsText =
     "; selectable for the build's SASS architectures, mcg (CB=1) at K = 2, 3, 4, 5, 6 or 8 "
-    "or 3inst (CB=0) at K = 2, 3 or 4, k and n from 128 to 2^19, 1 to 65,536 rows, the trellis and "
+    "or 3inst (CB=0) at K = 2, 3 or 4 or mul1 (CB=2) at K = 1 through 8, k and n from 128 to 2^19, "
+    "1 to 65,536 rows, the trellis and "
     "rows times k and n within int";
 constexpr std::string_view kAcceptsGemvText =
-    "; selectable for the build's SASS architectures, mcg (CB=1) at K = 2, 3 or 4 "
+    "; selectable for the build's SASS architectures, mcg (CB=1) or mul1 (CB=2) at K = 2, 3 or 4 "
     "or 3inst (CB=0) at K = 4, k and n from 128 to 2^19, 1 to 8 rows, the trellis and rows times k "
     "and n within int";
 constexpr std::string_view kAcceptsMultiText =
     "; selectable for the build's SASS architectures, two trellises of one rate and codebook "
-    "(mcg/CB=1 at K = 2, 3, 4, 5, 6 or 8; 3inst/CB=0 at K = 2, 3 or 4), k and n from 128 "
+    "(mcg/CB=1 at K = 2, 3, 4, 5, 6 or 8; 3inst/CB=0 at K = 2, 3 or 4; mul1/CB=2 at K = 1 through "
+    "8), k and n from 128 "
     "to 2^19, 1 to 65,536 rows, the trellis and twice rows times k and n within int";
 // The reconstruction GEMM runs only the algorithms exl3-recon-pin.json
 // pins, recorded on the GB10, for exactly its GEMM: the plan supplies them.
 constexpr std::string_view kAcceptsReconstructText =
     "; selectable on the GB10 (sm_121, where its cuBLASLt algorithms were pinned) with the "
-    "build's SASS, mcg (CB=1) at K = 2, 3, 4, 5, 6 or 8 or 3inst (CB=0) at K = 2, 3 or 4, "
+    "build's SASS, mcg (CB=1) at K = 2, 3, 4, 5, 6 or 8 or 3inst (CB=0) at K = 2, 3 or 4 or mul1 "
+    "(CB=2) at K = 1 through 8, "
     "k and n from 128 to 2^19, 1 to 65,536 rows, the trellis and rows times k and n within int; a "
     "plan supplies the pinned algorithm "
     "of each slice's GEMM; frozen reconstruction tuning qualifies mcg only";

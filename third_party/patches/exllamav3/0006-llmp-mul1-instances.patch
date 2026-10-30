@@ -1,0 +1,65 @@
+Add mul1 integer K1-K8 packed/reconstruction instances and real K2/K3/K4 GEMV.
+No upstream kernel bodies change; the existing pin and MIT/core terms apply.
+
+--- a/llmp/CMakeLists.txt
++++ b/llmp/CMakeLists.txt
+@@ -16 +16 @@
+-#                     and 8, and 3inst at K = 2, 3 and 4, with FP16 and
++#                     and 8, 3inst at K = 2, 3 and 4, and mul1 K = 1 to 8, with FP16 and
+@@ -18 +18 @@
+-#                     compilation units exl3_comp_unit_<K>_cb<0/1>.cu, unchanged.
++#                     compilation units exl3_comp_unit_<K>_cb<0/1/2>.cu, unchanged.
+@@ -59,0 +60,3 @@
++  foreach(bits IN ITEMS 1 2 3 4 5 6 7 8)
++    list(APPEND units "${ext}/quant/comp_units/exl3_comp_unit_${bits}_cb2.cu")
++  endforeach()
+--- a/llmp/llmp_exl3_kernels.h
++++ b/llmp/llmp_exl3_kernels.h
+@@ -13,2 +13,2 @@
+-// rate, shape or variant. Explicit upstream codebooks: 0=3inst, 1=MCG.
+-// MCG supports K2/3/4/5/6/8, 3inst K2/3/4. GEMV supports MCG K2/3/4
++// rate, shape or variant. Explicit upstream codebooks: 0=3inst, 1=MCG, 2=mul1.
++// MCG supports K2/3/4/5/6/8, 3inst K2/3/4, mul1 K1..8. GEMV supports MCG/mul1 K2/3/4
+@@ -29 +29 @@
+-// exl3_gemv_select_kernel (exl3_gemv.cu) returns for MCG K2/3/4 and
++// exl3_gemv_select_kernel (exl3_gemv.cu) returns for MCG/mul1 K2/3/4 and
+--- a/llmp/llmp_exl3_kernels.cu
++++ b/llmp/llmp_exl3_kernels.cu
+@@ -32 +32,9 @@
+-// The GEMM tables of the compiled units: 3inst (cb 0) and MCG (cb 1).
++// The GEMM tables: 3inst (cb 0), MCG (cb 1), mul1 (cb 2).
++EXL3_KERNEL_EXTERNS_CB(1, 2)
++EXL3_KERNEL_EXTERNS_CB(2, 2)
++EXL3_KERNEL_EXTERNS_CB(3, 2)
++EXL3_KERNEL_EXTERNS_CB(4, 2)
++EXL3_KERNEL_EXTERNS_CB(5, 2)
++EXL3_KERNEL_EXTERNS_CB(6, 2)
++EXL3_KERNEL_EXTERNS_CB(7, 2)
++EXL3_KERNEL_EXTERNS_CB(8, 2)
+@@ -49 +57 @@
+-                                 {2, 0}, {3, 0}, {4, 0}};
++                                 {2, 0}, {3, 0}, {4, 0}, {1, 2}, {2, 2}, {3, 2}, {4, 2}, {5, 2}, {6, 2}, {7, 2}, {8, 2}};
+@@ -56,4 +64,4 @@
+-fp_exl3_gemm_kernel* const kGemmFp16[] = {tfp_exl3_gemm_kernel_fp16_b2_cb1, tfp_exl3_gemm_kernel_fp16_b3_cb1, tfp_exl3_gemm_kernel_fp16_b4_cb1, tfp_exl3_gemm_kernel_fp16_b5_cb1, tfp_exl3_gemm_kernel_fp16_b6_cb1, tfp_exl3_gemm_kernel_fp16_b8_cb1, tfp_exl3_gemm_kernel_fp16_b2_cb0, tfp_exl3_gemm_kernel_fp16_b3_cb0, tfp_exl3_gemm_kernel_fp16_b4_cb0};
+-fp_exl3_gemm_kernel* const kGemmFp32[] = {tfp_exl3_gemm_kernel_fp32_b2_cb1, tfp_exl3_gemm_kernel_fp32_b3_cb1, tfp_exl3_gemm_kernel_fp32_b4_cb1, tfp_exl3_gemm_kernel_fp32_b5_cb1, tfp_exl3_gemm_kernel_fp32_b6_cb1, tfp_exl3_gemm_kernel_fp32_b8_cb1, tfp_exl3_gemm_kernel_fp32_b2_cb0, tfp_exl3_gemm_kernel_fp32_b3_cb0, tfp_exl3_gemm_kernel_fp32_b4_cb0};
+-fp_exl3_mgemm_kernel* const kMgemmFp16[] = {tfp_exl3_mgemm_kernel_fp16_b2_cb1, tfp_exl3_mgemm_kernel_fp16_b3_cb1, tfp_exl3_mgemm_kernel_fp16_b4_cb1, tfp_exl3_mgemm_kernel_fp16_b5_cb1, tfp_exl3_mgemm_kernel_fp16_b6_cb1, tfp_exl3_mgemm_kernel_fp16_b8_cb1, tfp_exl3_mgemm_kernel_fp16_b2_cb0, tfp_exl3_mgemm_kernel_fp16_b3_cb0, tfp_exl3_mgemm_kernel_fp16_b4_cb0};
+-fp_exl3_mgemm_kernel* const kMgemmFp32[] = {tfp_exl3_mgemm_kernel_fp32_b2_cb1, tfp_exl3_mgemm_kernel_fp32_b3_cb1, tfp_exl3_mgemm_kernel_fp32_b4_cb1, tfp_exl3_mgemm_kernel_fp32_b5_cb1, tfp_exl3_mgemm_kernel_fp32_b6_cb1, tfp_exl3_mgemm_kernel_fp32_b8_cb1, tfp_exl3_mgemm_kernel_fp32_b2_cb0, tfp_exl3_mgemm_kernel_fp32_b3_cb0, tfp_exl3_mgemm_kernel_fp32_b4_cb0};
++fp_exl3_gemm_kernel* const kGemmFp16[] = {tfp_exl3_gemm_kernel_fp16_b2_cb1, tfp_exl3_gemm_kernel_fp16_b3_cb1, tfp_exl3_gemm_kernel_fp16_b4_cb1, tfp_exl3_gemm_kernel_fp16_b5_cb1, tfp_exl3_gemm_kernel_fp16_b6_cb1, tfp_exl3_gemm_kernel_fp16_b8_cb1, tfp_exl3_gemm_kernel_fp16_b2_cb0, tfp_exl3_gemm_kernel_fp16_b3_cb0, tfp_exl3_gemm_kernel_fp16_b4_cb0, tfp_exl3_gemm_kernel_fp16_b1_cb2, tfp_exl3_gemm_kernel_fp16_b2_cb2, tfp_exl3_gemm_kernel_fp16_b3_cb2, tfp_exl3_gemm_kernel_fp16_b4_cb2, tfp_exl3_gemm_kernel_fp16_b5_cb2, tfp_exl3_gemm_kernel_fp16_b6_cb2, tfp_exl3_gemm_kernel_fp16_b7_cb2, tfp_exl3_gemm_kernel_fp16_b8_cb2};
++fp_exl3_gemm_kernel* const kGemmFp32[] = {tfp_exl3_gemm_kernel_fp32_b2_cb1, tfp_exl3_gemm_kernel_fp32_b3_cb1, tfp_exl3_gemm_kernel_fp32_b4_cb1, tfp_exl3_gemm_kernel_fp32_b5_cb1, tfp_exl3_gemm_kernel_fp32_b6_cb1, tfp_exl3_gemm_kernel_fp32_b8_cb1, tfp_exl3_gemm_kernel_fp32_b2_cb0, tfp_exl3_gemm_kernel_fp32_b3_cb0, tfp_exl3_gemm_kernel_fp32_b4_cb0, tfp_exl3_gemm_kernel_fp32_b1_cb2, tfp_exl3_gemm_kernel_fp32_b2_cb2, tfp_exl3_gemm_kernel_fp32_b3_cb2, tfp_exl3_gemm_kernel_fp32_b4_cb2, tfp_exl3_gemm_kernel_fp32_b5_cb2, tfp_exl3_gemm_kernel_fp32_b6_cb2, tfp_exl3_gemm_kernel_fp32_b7_cb2, tfp_exl3_gemm_kernel_fp32_b8_cb2};
++fp_exl3_mgemm_kernel* const kMgemmFp16[] = {tfp_exl3_mgemm_kernel_fp16_b2_cb1, tfp_exl3_mgemm_kernel_fp16_b3_cb1, tfp_exl3_mgemm_kernel_fp16_b4_cb1, tfp_exl3_mgemm_kernel_fp16_b5_cb1, tfp_exl3_mgemm_kernel_fp16_b6_cb1, tfp_exl3_mgemm_kernel_fp16_b8_cb1, tfp_exl3_mgemm_kernel_fp16_b2_cb0, tfp_exl3_mgemm_kernel_fp16_b3_cb0, tfp_exl3_mgemm_kernel_fp16_b4_cb0, tfp_exl3_mgemm_kernel_fp16_b1_cb2, tfp_exl3_mgemm_kernel_fp16_b2_cb2, tfp_exl3_mgemm_kernel_fp16_b3_cb2, tfp_exl3_mgemm_kernel_fp16_b4_cb2, tfp_exl3_mgemm_kernel_fp16_b5_cb2, tfp_exl3_mgemm_kernel_fp16_b6_cb2, tfp_exl3_mgemm_kernel_fp16_b7_cb2, tfp_exl3_mgemm_kernel_fp16_b8_cb2};
++fp_exl3_mgemm_kernel* const kMgemmFp32[] = {tfp_exl3_mgemm_kernel_fp32_b2_cb1, tfp_exl3_mgemm_kernel_fp32_b3_cb1, tfp_exl3_mgemm_kernel_fp32_b4_cb1, tfp_exl3_mgemm_kernel_fp32_b5_cb1, tfp_exl3_mgemm_kernel_fp32_b6_cb1, tfp_exl3_mgemm_kernel_fp32_b8_cb1, tfp_exl3_mgemm_kernel_fp32_b2_cb0, tfp_exl3_mgemm_kernel_fp32_b3_cb0, tfp_exl3_mgemm_kernel_fp32_b4_cb0, tfp_exl3_mgemm_kernel_fp32_b1_cb2, tfp_exl3_mgemm_kernel_fp32_b2_cb2, tfp_exl3_mgemm_kernel_fp32_b3_cb2, tfp_exl3_mgemm_kernel_fp32_b4_cb2, tfp_exl3_mgemm_kernel_fp32_b5_cb2, tfp_exl3_mgemm_kernel_fp32_b6_cb2, tfp_exl3_mgemm_kernel_fp32_b7_cb2, tfp_exl3_mgemm_kernel_fp32_b8_cb2};
+@@ -61 +69 @@
+-// Upstream shuffle-extraction instances: MCG K2/3/4, 3inst K4; [variant][fp32][mmode][cfg].
++// Upstream shuffle-extraction instances: MCG K2/3/4, 3inst K4, mul1 K2/3/4; [variant][fp32][mmode][cfg].
+@@ -67 +75 @@
+-const void* const kGemv[][2][2][2] = {LLMP_GEMV_RATE(2, 1), LLMP_GEMV_RATE(3, 1), LLMP_GEMV_RATE(4, 1), LLMP_GEMV_RATE(4, 0)};
++const void* const kGemv[][2][2][2] = {LLMP_GEMV_RATE(2, 1), LLMP_GEMV_RATE(3, 1), LLMP_GEMV_RATE(4, 1), LLMP_GEMV_RATE(4, 0), LLMP_GEMV_RATE(2, 2), LLMP_GEMV_RATE(3, 2), LLMP_GEMV_RATE(4, 2)};
+@@ -70,2 +78,2 @@
+-const void* const kReconstruct[] = {(const void*) reconstruct_kernel<2, 1>, (const void*) reconstruct_kernel<3, 1>, (const void*) reconstruct_kernel<4, 1>, (const void*) reconstruct_kernel<5, 1>, (const void*) reconstruct_kernel<6, 1>, (const void*) reconstruct_kernel<8, 1>, (const void*) reconstruct_kernel<2, 0>, (const void*) reconstruct_kernel<3, 0>, (const void*) reconstruct_kernel<4, 0>};
+-const void* const kReconstructHad[] = {(const void*) reconstruct_had_kernel<2, 1>, (const void*) reconstruct_had_kernel<3, 1>, (const void*) reconstruct_had_kernel<4, 1>, (const void*) reconstruct_had_kernel<5, 1>, (const void*) reconstruct_had_kernel<6, 1>, (const void*) reconstruct_had_kernel<8, 1>, (const void*) reconstruct_had_kernel<2, 0>, (const void*) reconstruct_had_kernel<3, 0>, (const void*) reconstruct_had_kernel<4, 0>};
++const void* const kReconstruct[] = {(const void*) reconstruct_kernel<2, 1>, (const void*) reconstruct_kernel<3, 1>, (const void*) reconstruct_kernel<4, 1>, (const void*) reconstruct_kernel<5, 1>, (const void*) reconstruct_kernel<6, 1>, (const void*) reconstruct_kernel<8, 1>, (const void*) reconstruct_kernel<2, 0>, (const void*) reconstruct_kernel<3, 0>, (const void*) reconstruct_kernel<4, 0>, (const void*) reconstruct_kernel<1, 2>, (const void*) reconstruct_kernel<2, 2>, (const void*) reconstruct_kernel<3, 2>, (const void*) reconstruct_kernel<4, 2>, (const void*) reconstruct_kernel<5, 2>, (const void*) reconstruct_kernel<6, 2>, (const void*) reconstruct_kernel<7, 2>, (const void*) reconstruct_kernel<8, 2>};
++const void* const kReconstructHad[] = {(const void*) reconstruct_had_kernel<2, 1>, (const void*) reconstruct_had_kernel<3, 1>, (const void*) reconstruct_had_kernel<4, 1>, (const void*) reconstruct_had_kernel<5, 1>, (const void*) reconstruct_had_kernel<6, 1>, (const void*) reconstruct_had_kernel<8, 1>, (const void*) reconstruct_had_kernel<2, 0>, (const void*) reconstruct_had_kernel<3, 0>, (const void*) reconstruct_had_kernel<4, 0>, (const void*) reconstruct_had_kernel<1, 2>, (const void*) reconstruct_had_kernel<2, 2>, (const void*) reconstruct_had_kernel<3, 2>, (const void*) reconstruct_had_kernel<4, 2>, (const void*) reconstruct_had_kernel<5, 2>, (const void*) reconstruct_had_kernel<6, 2>, (const void*) reconstruct_had_kernel<7, 2>, (const void*) reconstruct_had_kernel<8, 2>};
+@@ -89 +97,2 @@
+-                      codebook == 0 && bits == 4 ? 3 : -1;
++                      codebook == 0 && bits == 4 ? 3 :
++                      codebook == 2 && bits >= 2 && bits <= 4 ? bits + 2 : -1;
