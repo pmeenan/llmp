@@ -661,7 +661,12 @@ D-122).
         cuBLAS rung for any GGML type without a tile kernel. The
         [packed IQ1_M/Q1_0 spike](experiments/m35-u7d-onebit/README.md)
         adds shared on-chip decoder coverage (70 focused tests pass on Spark B);
-        transient prefill expansion is a separate follow-up. The
+        the [prefill dequantize-to-F16 plus cuBLAS spike](experiments/m35-q1-dequant-cublas/README.md)
+        adds the `ggml.mul_mat.cublas_q` transient-workspace rung for contiguous
+        `Q1_0` and `IQ1_M` weights, ranked above `decode.matrix_fma.iq1_m` on
+        GB10 prefill (up to 4.88x faster at `M=512`) while preserving
+        `decode.matrix.q1_0`'s faster on-chip FP16 MMA kernel and D-108's
+        zero-expansion decode gate. The
         [block-scaled FP8 E4M3 spike](experiments/m35-fp8-scaled/README.md)
         adds shared on-chip `fp8_scaled.split` decode products (`vector`,
         `vector_glu`, `matrix`, `matrix_fma`, `grouped`, `rows`) for the

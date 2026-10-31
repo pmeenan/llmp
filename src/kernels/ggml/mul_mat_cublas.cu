@@ -532,4 +532,37 @@ std::expected<void, KernelFailure> MulMatCublas(LaunchContext& launch, ggml_tens
                     });
 }
 
+std::expected<CublasMulMat, KernelFailure> PlanMulMatCublasQ(const LaunchContext& launch,
+                                                             const ggml_tensor* node) {
+  if (auto checked = CheckMulMatCublasQOperands(node); !checked) {
+    return std::unexpected(checked.error());
+  }
+  const auto& device = ggml_cuda_info().devices[launch.device()];
+  const ggml_type compute =
+      node->op_params[0] == GGML_PREC_F32
+          ? GGML_TYPE_F32
+          : (fast_fp16_hardware_available(device.cc) ? GGML_TYPE_F16 : GGML_TYPE_F32);
+  return CheckMulMatCublasQ(node, compute, F32Output(compute, device.cc));
+}
+
+std::expected<void, KernelFailure> MulMatCublasQ(LaunchContext& launch, ggml_tensor* target) {
+  auto plan = PlanMulMatCublasQ(launch, target);
+  if (!plan) {
+    return std::unexpected(plan.error());
+  }
+  if (launch.cublas() == nullptr) {
+    return Rejected("the launch context lends no cuBLAS handle");
+  }
+  for (const LaunchContext::Workspace workspace :
+       {launch.workspace(), launch.cublas()->workspace()}) {
+    if (auto clear = CheckClearOf(target, workspace.base, workspace.size.value()); !clear) {
+      return clear;
+    }
+  }
+  return launch.Run(base::Bytes(plan->scratch),
+                    [&plan = *plan, target](ggml_backend_cuda_context& context) {
+                      LaunchPlanned(context, plan, target);
+                    });
+}
+
 }  // namespace llmp::kernels::ggml

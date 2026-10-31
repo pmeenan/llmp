@@ -186,6 +186,7 @@ inline constexpr std::string_view kMulName = "ggml.mul";
 inline constexpr std::string_view kMulMatVector = "ggml.mul_mat.mmvf";
 inline constexpr std::string_view kMulMatTensorCore = "ggml.mul_mat.mmf";
 inline constexpr std::string_view kMulMatCublas = "ggml.mul_mat.cublas";
+inline constexpr std::string_view kMulMatCublasQ = "ggml.mul_mat.cublas_q";
 inline constexpr std::string_view kGetRowsName = "ggml.get_rows";
 inline constexpr std::string_view kSetRowsName = "ggml.set_rows";
 inline constexpr std::string_view kRopeName = "ggml.rope.neox";

@@ -43,6 +43,8 @@ using llmp::kernels::ggml::CheckCont;
 using llmp::kernels::ggml::CheckGetRows;
 using llmp::kernels::ggml::CheckMulMat;
 using llmp::kernels::ggml::CheckMulMatCublas;
+using llmp::kernels::ggml::CheckMulMatCublasQ;
+using llmp::kernels::ggml::CheckMulMatCublasQOperands;
 using llmp::kernels::ggml::CheckMulMatF;
 using llmp::kernels::ggml::CheckMulMatVecBias;
 using llmp::kernels::ggml::CheckMulMatVecGlu;
@@ -662,6 +664,105 @@ TEST_F(GgmlValidateTest, WhatCublasWouldRefuseIsRefused) {
   Rejected(CheckMulMatCublas(plain, GGML_TYPE_Q8_0, false));
   plain->op_params[1] = GGML_HINT_SRC0_IS_HADAMARD;
   Rejected(CheckMulMat(plain));
+}
+
+TEST_F(GgmlValidateTest, CublasQAcceptsContiguousQ1AndIq1WithExactScratchAndScaledStrides) {
+  // Test Q1_0 (block size 128, type size 18)
+  {
+    constexpr std::int64_t k = 256;  // 2 blocks of 128
+    constexpr std::int64_t n = 64;
+    constexpr std::int64_t rows = 32;
+    ggml_tensor* w_q1 = Bound(ggml_new_tensor_2d(context(), GGML_TYPE_Q1_0, k, n));
+    ggml_tensor* x = F32(k, rows);
+    ggml_tensor* node = Bound(ggml_mul_mat(context(), w_q1, x));
+
+    auto operands_ok = CheckMulMatCublasQOperands(node);
+    ASSERT_TRUE(operands_ok.has_value()) << operands_ok.error().detail;
+
+    // F16 compute, f32_output = false
+    auto plan_f16 = CheckMulMatCublasQ(node, GGML_TYPE_F16, /*f32_output=*/false);
+    ASSERT_TRUE(plan_f16.has_value()) << plan_f16.error().detail;
+    EXPECT_EQ(plan_f16->compute, GGML_TYPE_F16);
+    EXPECT_EQ(plan_f16->weights, CublasOperand::kConverted);
+    EXPECT_EQ(plan_f16->input, CublasOperand::kConverted);
+    EXPECT_FALSE(plan_f16->f32_output);
+    EXPECT_EQ(plan_f16->gemm, CublasGemm::kGemmEx);
+    EXPECT_EQ(plan_f16->s01, k);  // (nb[1] / ts0) * bs0 = ((k/128*18)/18)*128 = k
+    EXPECT_EQ(plan_f16->s11, k);
+
+    // Scratch calculation verification:
+    // 1. weights: round_up(k * n * sizeof(half), 256)
+    // 2. input: round_up(k * rows * sizeof(half), 256)
+    // 3. output: round_up(n * rows * sizeof(half), 256)
+    const std::uint64_t w_bytes = (k * n * sizeof(ggml_fp16_t) + 255) / 256 * 256;
+    const std::uint64_t x_bytes = (k * rows * sizeof(ggml_fp16_t) + 255) / 256 * 256;
+    const std::uint64_t out_bytes = n * rows * sizeof(ggml_fp16_t);
+    EXPECT_EQ(plan_f16->scratch, w_bytes + x_bytes + out_bytes);
+
+    // F32 compute
+    auto plan_f32 = CheckMulMatCublasQ(node, GGML_TYPE_F32, /*f32_output=*/true);
+    ASSERT_TRUE(plan_f32.has_value()) << plan_f32.error().detail;
+    EXPECT_EQ(plan_f32->compute, GGML_TYPE_F32);
+    EXPECT_EQ(plan_f32->weights, CublasOperand::kConverted);
+    EXPECT_EQ(plan_f32->input, CublasOperand::kDirect);
+    EXPECT_TRUE(plan_f32->f32_output);
+    EXPECT_EQ(plan_f32->gemm, CublasGemm::kSgemm);
+    EXPECT_EQ(plan_f32->scratch, static_cast<std::uint64_t>(k * n * sizeof(float)));
+  }
+
+  // Test IQ1_M (block size 256, type size 56)
+  {
+    constexpr std::int64_t k = 512;  // 2 blocks of 256
+    constexpr std::int64_t n = 128;
+    constexpr std::int64_t rows = 16;
+    ggml_tensor* w_iq1 = Bound(ggml_new_tensor_2d(context(), GGML_TYPE_IQ1_M, k, n));
+    ggml_tensor* x = F32(k, rows);
+    ggml_tensor* node = Bound(ggml_mul_mat(context(), w_iq1, x));
+
+    auto operands_ok = CheckMulMatCublasQOperands(node);
+    ASSERT_TRUE(operands_ok.has_value()) << operands_ok.error().detail;
+
+    auto plan_f16 = CheckMulMatCublasQ(node, GGML_TYPE_F16, /*f32_output=*/true);
+    ASSERT_TRUE(plan_f16.has_value()) << plan_f16.error().detail;
+    EXPECT_EQ(plan_f16->compute, GGML_TYPE_F16);
+    EXPECT_TRUE(plan_f16->f32_output);
+    EXPECT_EQ(plan_f16->gemm, CublasGemm::kGemmEx);
+    EXPECT_EQ(plan_f16->s01, k);
+    EXPECT_EQ(plan_f16->s11, k);
+
+    const std::uint64_t w_bytes = (k * n * sizeof(ggml_fp16_t) + 255) / 256 * 256;
+    const std::uint64_t x_bytes = k * rows * sizeof(ggml_fp16_t);
+    EXPECT_EQ(plan_f16->scratch, w_bytes + x_bytes);
+  }
+}
+
+TEST_F(GgmlValidateTest, CublasQRejectsNonContiguousUnsupportedTypesAndBf16Compute) {
+  // Rejection of unsupported quantized type (e.g. Q4_0)
+  {
+    ggml_tensor* w_q4 = Bound(ggml_new_tensor_2d(context(), GGML_TYPE_Q4_0, 128, 64));
+    ggml_tensor* x = F32(128, 16);
+    ggml_tensor* node = Bound(ggml_mul_mat(context(), w_q4, x));
+    Rejected(CheckMulMatCublasQOperands(node));
+    Rejected(CheckMulMatCublasQ(node, GGML_TYPE_F16, false));
+  }
+
+  // Rejection of BF16 compute
+  {
+    ggml_tensor* w_q1 = Bound(ggml_new_tensor_2d(context(), GGML_TYPE_Q1_0, 128, 64));
+    ggml_tensor* x = F32(128, 16);
+    ggml_tensor* node = Bound(ggml_mul_mat(context(), w_q1, x));
+    ASSERT_TRUE(CheckMulMatCublasQOperands(node).has_value());
+    Rejected(CheckMulMatCublasQ(node, GGML_TYPE_BF16, false));
+  }
+
+  // Rejection of non-contiguous weights (view of sub-rows)
+  {
+    ggml_tensor* w_q1_big = Bound(ggml_new_tensor_2d(context(), GGML_TYPE_Q1_0, 256, 64));
+    ggml_tensor* w_view = ggml_view_2d(context(), w_q1_big, 128, 64, w_q1_big->nb[1], 0);
+    ggml_tensor* x = F32(128, 16);
+    ggml_tensor* node = Bound(ggml_mul_mat(context(), w_view, x));
+    Rejected(CheckMulMatCublasQOperands(node));
+  }
 }
 
 // Qwen2.5-0.5B's attention and FFN shapes, as llama.cpp builds them at the

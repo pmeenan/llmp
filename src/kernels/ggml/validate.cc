@@ -590,6 +590,284 @@ std::expected<CublasMulMat, KernelFailure> CheckMulMatCublas(const ggml_tensor* 
 
 namespace {
 
+struct ScratchReservation {
+  std::uint64_t bytes_{0};
+  bool overflowed_{false};
+
+  void Draw(std::uint64_t elements, std::uint64_t element_size) {
+    if (overflowed_) return;
+    std::uint64_t bytes = 0;
+    if (__builtin_mul_overflow(elements, element_size, &bytes)) {
+      overflowed_ = true;
+      return;
+    }
+    Draw(bytes);
+  }
+
+  void Draw(std::uint64_t bytes) {
+    if (overflowed_) return;
+    std::uint64_t aligned = 0, next = 0;
+    if (__builtin_add_overflow(bytes_, std::uint64_t{255}, &aligned) ||
+        __builtin_add_overflow(aligned / 256 * 256, bytes, &next) ||
+        next > static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
+      overflowed_ = true;
+      return;
+    }
+    bytes_ = next;
+  }
+
+  bool overflowed() const { return overflowed_; }
+  std::uint64_t bytes() const { return bytes_; }
+};
+
+}  // namespace
+
+std::expected<void, KernelFailure> CheckMulMatCublasQOperands(const ggml_tensor* node) {
+  if (node == nullptr || node->op != GGML_OP_MUL_MAT || !Bound(node) || !Bound(node->src[0]) ||
+      !Bound(node->src[1])) {
+    return Rejected("not a bound mul_mat node");
+  }
+  const ggml_tensor* weights = node->src[0];
+  const ggml_tensor* input = node->src[1];
+
+  if ((weights->type != GGML_TYPE_Q1_0 && weights->type != GGML_TYPE_IQ1_M) || !IsF32(input) ||
+      !IsF32(node)) {
+    return Rejected("Q1_0 or IQ1_M weights with F32 activations and output");
+  }
+
+  std::int32_t hint = 0;
+  std::memcpy(&hint, &node->op_params[1], sizeof(hint));
+  if (hint != GGML_HINT_NONE) {
+    return Rejected("a mul_mat node with a routing hint");
+  }
+
+  if (AnyEmpty({node, weights, input}) || !AllSane({node, weights, input})) {
+    return Rejected("mul_mat on an empty or unmeasurable tensor");
+  }
+
+  if (weights->ne[0] != input->ne[0] || weights->ne[1] != node->ne[0] ||
+      input->ne[1] != node->ne[1] || input->ne[2] != node->ne[2] || input->ne[3] != node->ne[3] ||
+      weights->ne[2] <= 0 || weights->ne[3] <= 0 || input->ne[2] % weights->ne[2] != 0 ||
+      input->ne[3] % weights->ne[3] != 0) {
+    return Rejected("mul_mat whose shape does not follow from its operands");
+  }
+
+  const std::int64_t bs = ggml_blck_size(weights->type);
+  const std::size_t ts0 = ggml_type_size(weights->type);
+  if (bs <= 0 || ts0 == 0 || weights->ne[0] % bs != 0) {
+    return Rejected("weights block size invalid or does not divide row width");
+  }
+
+  if (!ggml_is_contiguous(weights)) {
+    return Rejected("weights must be contiguously allocated");
+  }
+
+  const std::size_t expected_nb1 =
+      (static_cast<std::size_t>(weights->ne[0]) / static_cast<std::size_t>(bs)) * ts0;
+  const std::size_t expected_nb2 = expected_nb1 * static_cast<std::size_t>(weights->ne[1]);
+  const std::size_t expected_nb3 = expected_nb2 * static_cast<std::size_t>(weights->ne[2]);
+  if (weights->nb[0] != ts0 || weights->nb[1] != expected_nb1 || weights->nb[2] != expected_nb2 ||
+      weights->nb[3] != expected_nb3) {
+    return Rejected("weights strides must be contiguous GGML block strides");
+  }
+
+  if (!AlignedEverywhere(weights, 2) || !AlignedEverywhere(input, 4) ||
+      !AlignedEverywhere(node, 4)) {
+    return Rejected("mul_mat operands at misaligned addresses or strides");
+  }
+
+  if (!Packed(input)) {
+    return Rejected("input must be packed");
+  }
+
+  if (!Packed(node)) {
+    return Rejected("cuBLAS writes a packed output");
+  }
+
+  if (node->ne[2] > 65535LL * 16 - 15 || node->ne[3] > 65535LL * 16 - 15) {
+    return Rejected("batch grid dimensions exceed 65535 blocks");
+  }
+
+  constexpr auto kObjectMax =
+      static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max());
+  const auto cublas_object_fits = [](const ggml_tensor* tensor, std::size_t element_size) {
+    std::uint64_t elements = 1;
+    for (const auto dim : tensor->ne) {
+      if (dim > std::numeric_limits<std::int32_t>::max() ||
+          __builtin_mul_overflow(elements, static_cast<std::uint64_t>(dim), &elements) ||
+          elements > kObjectMax / element_size)
+        return false;
+    }
+    const auto ext = Extent(tensor);
+    return ext.has_value() && *ext <= kObjectMax;
+  };
+
+  if (!cublas_object_fits(weights, ts0) || !cublas_object_fits(input, sizeof(float)) ||
+      !cublas_object_fits(node, sizeof(float))) {
+    return Rejected("mul_mat operands exceed object limits");
+  }
+
+  if (!AllCurrent({node, weights, input}) || !Disjoint(node, weights, /*in_place=*/false) ||
+      !Disjoint(node, input, /*in_place=*/false)) {
+    return Rejected("a stale view, or an output overlapping an operand");
+  }
+
+  return {};
+}
+
+std::expected<CublasMulMat, KernelFailure> CheckMulMatCublasQ(const ggml_tensor* node,
+                                                              ggml_type compute, bool f32_output) {
+  if (auto checked = CheckMulMatCublasQOperands(node); !checked) {
+    return std::unexpected(checked.error());
+  }
+  if (compute != GGML_TYPE_F16 && compute != GGML_TYPE_F32) {
+    return Rejected("cuBLAS computes Q1_0 / IQ1_M in F16 or F32");
+  }
+  const ggml_tensor* src0 = node->src[0];
+  const ggml_tensor* src1 = node->src[1];
+  const std::int64_t src0_elements = ggml_nelements(src0);
+
+  if (src0->type == GGML_TYPE_Q1_0) {
+    if ((static_cast<std::uint64_t>(src0_elements) + 511) / 512 > kInt32Max) {
+      return Rejected("Q1_0 dequantization grid exceeds limits");
+    }
+  } else if (src0->type == GGML_TYPE_IQ1_M) {
+    if (static_cast<std::uint64_t>(src0_elements) / 256 > kInt32Max) {
+      return Rejected("IQ1_M dequantization grid exceeds limits");
+    }
+  }
+
+  CublasMulMat plan;
+  plan.compute = compute;
+  plan.f32_output = f32_output;
+  plan.weights = CublasOperand::kConverted;
+  plan.input = (compute == GGML_TYPE_F32) ? CublasOperand::kDirect : CublasOperand::kConverted;
+
+  const std::size_t ts0 = ggml_type_size(src0->type);
+  const std::size_t bs0 = static_cast<std::size_t>(ggml_blck_size(src0->type));
+  plan.s01 = static_cast<std::int64_t>((src0->nb[1] / ts0) * bs0);
+  plan.s02 = static_cast<std::int64_t>((src0->nb[2] / ts0) * bs0);
+  plan.s03 = static_cast<std::int64_t>((src0->nb[3] / ts0) * bs0);
+
+  if (plan.s01 > static_cast<std::int64_t>(kInt32Max)) {
+    return Rejected("weights leading dimension exceeds int32");
+  }
+  if (src0_elements > 0) {
+    const std::size_t last_elem_offset =
+        static_cast<std::size_t>(src0->ne[3] - 1) * static_cast<std::size_t>(plan.s03) +
+        static_cast<std::size_t>(src0->ne[2] - 1) * static_cast<std::size_t>(plan.s02);
+    if (last_elem_offset >= static_cast<std::size_t>(src0_elements)) {
+      return Rejected("weights batch offset exceeds element count");
+    }
+  }
+
+  plan.s11 = static_cast<std::int64_t>(src1->nb[1] / sizeof(float));
+  plan.s12 = static_cast<std::int64_t>(src1->nb[2] / sizeof(float));
+  plan.s13 = static_cast<std::int64_t>(src1->nb[3] / sizeof(float));
+
+  if (plan.s11 > static_cast<std::int64_t>(kInt32Max)) {
+    return Rejected("input leading dimension exceeds int32");
+  }
+  if (plan.input == CublasOperand::kConverted) {
+    if (plan.s11 != src1->ne[0] || plan.s12 != plan.s11 * src1->ne[1] ||
+        plan.s13 != plan.s12 * src1->ne[2]) {
+      return Rejected("converted input must have dense strides");
+    }
+  }
+
+  if (plan.s01 < src0->ne[0] || plan.s11 < src0->ne[0]) {
+    return Rejected("cuBLAS needs rows at least k elements apart in both operands");
+  }
+
+  const std::int64_t batches = src1->ne[2] * src1->ne[3];
+  if (batches > static_cast<std::int64_t>(kInt32Max)) {
+    return Rejected("batches exceed int32");
+  }
+  const bool broadcast = src1->ne[2] != src0->ne[2] || src1->ne[3] != src0->ne[3];
+  if (src1->ne[2] == 1 && src1->ne[3] == 1) {
+    plan.gemm = (compute == GGML_TYPE_F32) ? CublasGemm::kSgemm : CublasGemm::kGemmEx;
+  } else if (!broadcast) {
+    plan.gemm = CublasGemm::kGemmStridedBatchedEx;
+  } else {
+    plan.gemm = CublasGemm::kGemmBatchedEx;
+  }
+
+  const std::uint64_t compute_size = ggml_type_size(compute);
+
+  const auto contiguous_conversion_fits = [](std::uint64_t elements, std::uint64_t src,
+                                             std::uint64_t src_size, std::uint64_t dst,
+                                             std::uint64_t dst_size) {
+    const bool vec4 = elements % 4 == 0 && src % (4 * src_size) == 0 && dst % (4 * dst_size) == 0;
+    const auto threads = vec4 ? elements / 4 : elements;
+    return (threads + 255) / 256 <= kInt32Max;
+  };
+
+  if (plan.input == CublasOperand::kConverted) {
+    if (!contiguous_conversion_fits(static_cast<std::uint64_t>(ggml_nelements(src1)),
+                                    reinterpret_cast<std::uintptr_t>(src1->data), sizeof(float),
+                                    256, compute_size)) {
+      return Rejected("cuBLAS input conversion exceeds the CUDA grid");
+    }
+  }
+  const bool output_direct = f32_output || compute == GGML_TYPE_F32;
+  if (!output_direct) {
+    if (!contiguous_conversion_fits(static_cast<std::uint64_t>(ggml_nelements(node)), 256,
+                                    compute_size, reinterpret_cast<std::uintptr_t>(node->data),
+                                    sizeof(float))) {
+      return Rejected("cuBLAS output conversion exceeds the CUDA grid");
+    }
+  }
+
+  const auto align = [&plan](std::uint64_t value) {
+    if (value != 0) {
+      plan.alignment = std::min(plan.alignment, value & (~value + 1));
+    }
+  };
+  const auto operand = [&align](const ggml_tensor* src, CublasOperand how, std::uint64_t size,
+                                std::initializer_list<std::int64_t> strides) {
+    align(how == CublasOperand::kDirect
+              ? static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(src->data))
+              : 256);
+    for (const std::int64_t stride : strides) {
+      align(static_cast<std::uint64_t>(stride) * size);
+    }
+  };
+  operand(src0, plan.weights, compute_size, {plan.s01, plan.s02, plan.s03});
+  operand(src1, plan.input, plan.input == CublasOperand::kDirect ? sizeof(float) : compute_size,
+          {plan.s11, plan.s12, plan.s13});
+  const std::uint64_t output_size = output_direct ? sizeof(float) : compute_size;
+  align(output_direct ? static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(node->data))
+                      : 256);
+  for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+    align(node->nb[i] / sizeof(float) * output_size);
+  }
+
+  ScratchReservation scratch;
+  // 1. weights
+  scratch.Draw(static_cast<std::uint64_t>(src0_elements), compute_size);
+  // 2. input
+  if (plan.input == CublasOperand::kConverted) {
+    scratch.Draw(static_cast<std::uint64_t>(ggml_nelements(src1)), compute_size);
+  }
+  // 3. output
+  if (!output_direct) {
+    scratch.Draw(static_cast<std::uint64_t>(ggml_nelements(node)), compute_size);
+  }
+  // 4. batched pointers if kGemmBatchedEx
+  if (plan.gemm == CublasGemm::kGemmBatchedEx) {
+    scratch.Draw(2 * static_cast<std::uint64_t>(batches) * sizeof(void*));
+    scratch.Draw(static_cast<std::uint64_t>(batches) * sizeof(void*));
+  }
+
+  if (scratch.overflowed()) {
+    return Rejected("cuBLAS scratch exceeds its addressable object domain");
+  }
+  plan.scratch = scratch.bytes();
+  return plan;
+}
+
+namespace {
+
 // What llmpalooza's RoPE takes, fused or not: forward NEOX over F32 rows with
 // I32 positions, optional packed F32 frequency factors and no rotation offset, and what the
 // launcher and kernel assume of the input (rope.cu:122-197, 401-445,

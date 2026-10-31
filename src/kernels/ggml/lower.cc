@@ -94,8 +94,8 @@ void AssignLanes(GraphPlan& plan, const LaneTags& tags,
   }
   const auto stays = [&](std::string_view implementation) {
     return on_stream ? on_stream(implementation)
-                     : implementation == kMulMatCublas || implementation == kGemmBf16Name ||
-                           implementation == kGemmBf16LtName;
+                     : implementation == kMulMatCublas || implementation == kMulMatCublasQ ||
+                           implementation == kGemmBf16Name || implementation == kGemmBf16LtName;
   };
   std::unordered_map<const ggml_tensor*, LaneTag> tag;
   tag.reserve(tags.size());

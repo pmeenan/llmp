@@ -35,11 +35,20 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "execution/registry.h"
+#include "format/encoding.h"
+#include "format/layout.h"
 #include "ggml.h"
+#include "ir/op.h"
+#include "kernels/decode/implementations.h"
+#include "kernels/decode/products.h"
 #include "kernels/ggml/cublas.h"
+#include "kernels/ggml/executor.h"
 #include "kernels/ggml/ggml_support.h"
+#include "kernels/ggml/implementations.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/ops.h"
+#include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/tensors.h"
 #include "kernels/ggml/validate.h"
 #include "providers/cuda/cuda_device_execution.h"
@@ -50,11 +59,21 @@
 namespace {
 
 using llmp::base::Bytes;
+using llmp::execution::CapabilityQuery;
+using llmp::execution::OperandFormat;
+using llmp::format::Encoding;
+using llmp::format::Layout;
+using llmp::ir::Op;
+using llmp::ir::Primitive;
+using llmp::kernels::ggml::BoundGraph;
 using llmp::kernels::ggml::CublasGemm;
 using llmp::kernels::ggml::CublasHandle;
 using llmp::kernels::ggml::CublasOperand;
+using llmp::kernels::ggml::GraphPlan;
 using llmp::kernels::ggml::KernelError;
+using llmp::kernels::ggml::kMulMatCublasQ;
 using llmp::kernels::ggml::LaunchContext;
+using llmp::kernels::ggml::PlanScratch;
 using llmp::kernels::ggml::TensorArena;
 using llmp::providers::Access;
 using llmp::providers::BackingKind;
@@ -803,6 +822,499 @@ TEST_F(GgmlCublasTest, WhatThePathCannotRunIsRefusedBeforeLaunch) {
   EXPECT_FALSE(launch->faulted());
   launch.reset();
   tight.reset();
+}
+
+void FillQ1_0(std::span<std::byte> bytes, std::int64_t elements) {
+  const std::size_t n_blocks = static_cast<std::size_t>(elements / 128);
+  for (std::size_t b = 0; b < n_blocks; ++b) {
+    auto blk = bytes.subspan(b * 18, 18);
+    const float scale_val = 0.02f + 0.005f * static_cast<float>((b % 7) + 1);
+    const ggml_fp16_t scale_fp16 = ggml_fp32_to_fp16(scale_val);
+    std::memcpy(blk.data(), &scale_fp16, sizeof(scale_fp16));
+    for (std::size_t i = 2; i < 18; ++i) {
+      blk[i] = static_cast<std::byte>((b * 31 + i * 17) & 0xFF);
+    }
+  }
+}
+
+void FillIQ1_M(std::span<std::byte> bytes, std::int64_t elements) {
+  const std::size_t n_blocks = static_cast<std::size_t>(elements / 256);
+  for (std::size_t b = 0; b < n_blocks; ++b) {
+    auto blk = bytes.subspan(b * 56, 56);
+    for (std::size_t i = 0; i < 48; ++i) {
+      blk[i] = static_cast<std::byte>((b * 19 + i * 23) & 0xFF);
+    }
+    for (std::size_t i = 48; i < 56; ++i) {
+      blk[i] = static_cast<std::byte>((b * 13 + i * 7) & 0xFF);
+    }
+    const std::uint16_t target_scale = 0x2400U;
+    for (std::size_t nibble = 0; nibble < 4; ++nibble) {
+      auto& high = blk[49 + 2 * nibble];
+      high = (high & static_cast<std::byte>(0x0F)) |
+             static_cast<std::byte>(((target_scale >> (4 * nibble)) & 0x0FU) << 4U);
+    }
+  }
+}
+
+std::vector<float> DequantizeCpu(ggml_type type, const void* data, std::int64_t elements) {
+  std::vector<float> out(static_cast<std::size_t>(elements));
+  const auto* traits = ggml_get_type_traits(type);
+  traits->to_float(data, out.data(), elements);
+  return out;
+}
+
+std::vector<double> GemmReference(const std::vector<float>& w_f32, const std::vector<float>& x_f32,
+                                  std::int64_t k, std::int64_t n, std::int64_t rows,
+                                  std::int64_t batch, bool broadcast_w) {
+  std::vector<double> y(static_cast<std::size_t>(n * rows * batch));
+  for (std::int64_t b = 0; b < batch; ++b) {
+    const std::int64_t wb = broadcast_w ? 0 : b;
+    for (std::int64_t r = 0; r < rows; ++r) {
+      for (std::int64_t c = 0; c < n; ++c) {
+        double sum = 0.0;
+        for (std::int64_t i = 0; i < k; ++i) {
+          sum += static_cast<double>(w_f32[static_cast<std::size_t>((wb * n + c) * k + i)]) *
+                 static_cast<double>(x_f32[static_cast<std::size_t>((b * rows + r) * k + i)]);
+        }
+        y[static_cast<std::size_t>((b * rows + r) * n + c)] = sum;
+      }
+    }
+  }
+  return y;
+}
+
+double CosineSimilarity(const std::vector<float>& got, const std::vector<double>& want) {
+  if (got.size() != want.size() || got.empty()) return 0.0;
+  double dot = 0.0, norm_got = 0.0, norm_want = 0.0;
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    dot += static_cast<double>(got[i]) * want[i];
+    norm_got += static_cast<double>(got[i]) * static_cast<double>(got[i]);
+    norm_want += want[i] * want[i];
+  }
+  if (norm_got <= 0.0 || norm_want <= 0.0) return 0.0;
+  return dot / (std::sqrt(norm_got) * std::sqrt(norm_want));
+}
+
+TEST_F(GgmlCublasTest, PlanAndRunMulMatCublasQDirectMatchesCpuReference) {
+  auto handle = Handle();
+  ASSERT_NE(handle, nullptr);
+  auto launch = Launcher(handle.get(), Bytes(64ULL << 20));
+  ASSERT_NE(launch, nullptr);
+
+  for (const ggml_type type : {GGML_TYPE_Q1_0, GGML_TYPE_IQ1_M}) {
+    SCOPED_TRACE(ggml_type_name(type));
+    const std::int64_t k = 256;
+    const std::int64_t n = 128;
+
+    for (const std::int64_t rows : {1, 16, 64, 128}) {
+      SCOPED_TRACE(rows);
+      auto arena = TensorArena::Create(16).value();
+      ggml_context* context = arena.context();
+
+      ggml_tensor* w = ggml_new_tensor_2d(context, type, k, n);
+      ggml_tensor* x = ggml_new_tensor_2d(context, GGML_TYPE_F32, k, rows);
+      TensorArena::Bind(w, Allocate(Memory::kDeviceVmm, ggml_nbytes(w)));
+      TensorArena::Bind(x, Allocate(Memory::kDeviceVmm, ggml_nbytes(x)));
+
+      std::vector<std::byte> w_host(ggml_nbytes(w));
+      if (type == GGML_TYPE_Q1_0) {
+        FillQ1_0(w_host, k * n);
+      } else {
+        FillIQ1_M(w_host, k * n);
+      }
+      Upload(reinterpret_cast<std::uintptr_t>(w->data), w_host.data(), w_host.size());
+
+      std::vector<float> x_host(static_cast<std::size_t>(k * rows));
+      for (std::size_t i = 0; i < x_host.size(); ++i) {
+        x_host[i] = Value(7, i) * 0.1f;
+      }
+      Upload(reinterpret_cast<std::uintptr_t>(x->data), x_host.data(),
+             x_host.size() * sizeof(float));
+
+      ggml_tensor* out = ggml_mul_mat(context, w, x);
+      TensorArena::Bind(out, Allocate(Memory::kDeviceVmm, ggml_nbytes(out)));
+
+      const auto plan = llmp::kernels::ggml::PlanMulMatCublasQ(*launch, out);
+      ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+      EXPECT_EQ(plan->weights, CublasOperand::kConverted);
+      EXPECT_GT(plan->scratch, 0U);
+
+      const auto ran = llmp::kernels::ggml::MulMatCublasQ(*launch, out);
+      ASSERT_TRUE(ran.has_value()) << ran.error().detail;
+      Finish();
+
+      const std::vector<float> got =
+          Download(reinterpret_cast<std::uintptr_t>(out->data), static_cast<std::size_t>(n * rows));
+      const std::vector<float> w_f32 = DequantizeCpu(type, w_host.data(), k * n);
+      const std::vector<double> want = GemmReference(w_f32, x_host, k, n, rows, 1, false);
+
+      EXPECT_LT(Worst(got, want), 2e-2);
+      EXPECT_GE(CosineSimilarity(got, want), 0.9999);
+    }
+
+    // Batched product with broadcast weights: w is [k, n, 1], x is [k, 32, 2].
+    {
+      const std::int64_t rows = 32;
+      const std::int64_t batch = 2;
+      SCOPED_TRACE(std::format("batched {}", ggml_type_name(type)));
+      auto arena = TensorArena::Create(16).value();
+      ggml_context* context = arena.context();
+
+      ggml_tensor* w = ggml_new_tensor_3d(context, type, k, n, 1);
+      ggml_tensor* x = ggml_new_tensor_3d(context, GGML_TYPE_F32, k, rows, batch);
+      TensorArena::Bind(w, Allocate(Memory::kDeviceVmm, ggml_nbytes(w)));
+      TensorArena::Bind(x, Allocate(Memory::kDeviceVmm, ggml_nbytes(x)));
+
+      std::vector<std::byte> w_host(ggml_nbytes(w));
+      if (type == GGML_TYPE_Q1_0) {
+        FillQ1_0(w_host, k * n);
+      } else {
+        FillIQ1_M(w_host, k * n);
+      }
+      Upload(reinterpret_cast<std::uintptr_t>(w->data), w_host.data(), w_host.size());
+
+      std::vector<float> x_host(static_cast<std::size_t>(k * rows * batch));
+      for (std::size_t i = 0; i < x_host.size(); ++i) {
+        x_host[i] = Value(11, i) * 0.1f;
+      }
+      Upload(reinterpret_cast<std::uintptr_t>(x->data), x_host.data(),
+             x_host.size() * sizeof(float));
+
+      ggml_tensor* out = ggml_mul_mat(context, w, x);
+      TensorArena::Bind(out, Allocate(Memory::kDeviceVmm, ggml_nbytes(out)));
+
+      const auto plan = llmp::kernels::ggml::PlanMulMatCublasQ(*launch, out);
+      ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+      EXPECT_EQ(plan->weights, CublasOperand::kConverted);
+      EXPECT_EQ(plan->gemm, CublasGemm::kGemmBatchedEx);
+      EXPECT_GT(plan->scratch, 0U);
+
+      const auto ran = llmp::kernels::ggml::MulMatCublasQ(*launch, out);
+      ASSERT_TRUE(ran.has_value()) << ran.error().detail;
+      Finish();
+
+      const std::vector<float> got = Download(reinterpret_cast<std::uintptr_t>(out->data),
+                                              static_cast<std::size_t>(n * rows * batch));
+      const std::vector<float> w_f32 = DequantizeCpu(type, w_host.data(), k * n);
+      const std::vector<double> want = GemmReference(w_f32, x_host, k, n, rows, batch, true);
+
+      EXPECT_LT(Worst(got, want), 2e-2);
+      EXPECT_GE(CosineSimilarity(got, want), 0.9999);
+    }
+  }
+}
+
+TEST_F(GgmlCublasTest, MulMatCublasQPlannerSelectsPrefillAndExecutesBoundGraph) {
+  std::vector<llmp::execution::Implementation> impls = llmp::kernels::ggml::Implementations();
+  for (const auto& impl : llmp::kernels::decode::Implementations()) {
+    impls.push_back(impl);
+  }
+  auto reg = llmp::execution::Registry::Create(impls);
+  ASSERT_TRUE(reg.has_value());
+
+  // 1. IQ1_M candidate selection:
+  {
+    const std::array operands{OperandFormat{.operand = 0,
+                                            .encoding = Encoding::kIQ1_M,
+                                            .layout = Layout::kGgmlBlocks,
+                                            .ne = {256, 128, 1, 1}},
+                              OperandFormat{.operand = 1,
+                                            .encoding = Encoding::kF32,
+                                            .layout = Layout::kDense,
+                                            .ne = {256, 8, 1, 1}},
+                              OperandFormat{.operand = llmp::execution::kOutputOperand,
+                                            .encoding = Encoding::kF32,
+                                            .layout = Layout::kDense,
+                                            .ne = {128, 8, 1, 1}}};
+
+    // Decode query (rows = 8 <= max_decode_rows = 8):
+    CapabilityQuery decode_q{.op = Primitive(Op::kMatMul),
+                             .operands = operands,
+                             .rows = 8,
+                             .k = 256,
+                             .n = 128,
+                             .arch = 121,
+                             .features = llmp::execution::kBf16Mma,
+                             .policy = {.max_decode_rows = 8}};
+    auto best_decode = llmp::execution::BestCandidate(*reg, decode_q);
+    ASSERT_TRUE(best_decode.has_value());
+    EXPECT_NE(reg->at(*best_decode).name, "ggml.mul_mat.cublas_q");
+    EXPECT_TRUE(reg->at(*best_decode).name.starts_with("llmp.decode."));
+
+    // Prefill query (rows = 32 > max_decode_rows = 8):
+    // For IQ1_M, priority_for returns 2, beating llmp.decode.matrix_fma.iq1_m (priority 1).
+    std::array prefill_operands = operands;
+    prefill_operands[1].ne[1] = 32;
+    prefill_operands[2].ne[1] = 32;
+    CapabilityQuery prefill_q{.op = Primitive(Op::kMatMul),
+                              .operands = prefill_operands,
+                              .rows = 32,
+                              .k = 256,
+                              .n = 128,
+                              .arch = 121,
+                              .features = llmp::execution::kBf16Mma,
+                              .policy = {.max_decode_rows = 8}};
+    auto best_prefill = llmp::execution::BestCandidate(*reg, prefill_q);
+    ASSERT_TRUE(best_prefill.has_value());
+    EXPECT_EQ(reg->at(*best_prefill).name, "ggml.mul_mat.cublas_q");
+  }
+
+  // 2. Q1_0 candidate selection:
+  {
+    const std::array operands{OperandFormat{.operand = 0,
+                                            .encoding = Encoding::kQ1_0,
+                                            .layout = Layout::kGgmlBlocks,
+                                            .ne = {256, 128, 1, 1}},
+                              OperandFormat{.operand = 1,
+                                            .encoding = Encoding::kF32,
+                                            .layout = Layout::kDense,
+                                            .ne = {256, 32, 1, 1}},
+                              OperandFormat{.operand = llmp::execution::kOutputOperand,
+                                            .encoding = Encoding::kF32,
+                                            .layout = Layout::kDense,
+                                            .ne = {128, 32, 1, 1}}};
+
+    // On sm_80+ with kBf16Mma, llmp.decode.matrix.q1_0 has priority 2 and beats cublas_q (priority
+    // 1):
+    CapabilityQuery mma_q{.op = Primitive(Op::kMatMul),
+                          .operands = operands,
+                          .rows = 32,
+                          .k = 256,
+                          .n = 128,
+                          .arch = 121,
+                          .features = llmp::execution::kBf16Mma,
+                          .policy = {.max_decode_rows = 8}};
+    auto best_mma = llmp::execution::BestCandidate(*reg, mma_q);
+    ASSERT_TRUE(best_mma.has_value());
+    EXPECT_EQ(reg->at(*best_mma).name, "llmp.decode.matrix.q1_0.ggml_blocks");
+
+    // Without kBf16Mma (or on arch < 80), priority_for returns 2, and llmp.decode.matrix.q1_0 is
+    // rejected:
+    CapabilityQuery no_mma_q{.op = Primitive(Op::kMatMul),
+                             .operands = operands,
+                             .rows = 32,
+                             .k = 256,
+                             .n = 128,
+                             .arch = 121,
+                             .features = 0,
+                             .policy = {.max_decode_rows = 8}};
+    auto best_no_mma = llmp::execution::BestCandidate(*reg, no_mma_q);
+    ASSERT_TRUE(best_no_mma.has_value());
+    EXPECT_EQ(reg->at(*best_no_mma).name, "ggml.mul_mat.cublas_q");
+  }
+
+  // 3. BoundGraph execution with ggml.mul_mat.cublas_q for Q1_0 and IQ1_M:
+  auto handle = Handle();
+  ASSERT_NE(handle, nullptr);
+  auto launch = Launcher(handle.get(), Bytes(64ULL << 20));
+  ASSERT_NE(launch, nullptr);
+
+  for (const auto [enc, type] :
+       {std::pair{Encoding::kQ1_0, GGML_TYPE_Q1_0}, std::pair{Encoding::kIQ1_M, GGML_TYPE_IQ1_M}}) {
+    const std::int64_t rows = (enc == Encoding::kQ1_0) ? 32 : 64;
+    auto arena = TensorArena::Create(16).value();
+    ggml_context* ctx = arena.context();
+    const std::int64_t k = 256, n = 128;
+    ggml_tensor* w = ggml_new_tensor_2d(ctx, type, k, n);
+    ggml_tensor* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
+    ggml_tensor* out = ggml_mul_mat(ctx, w, x);
+
+    TensorArena::Bind(w, Allocate(Memory::kDeviceVmm, ggml_nbytes(w)));
+    TensorArena::Bind(x, Allocate(Memory::kDeviceVmm, ggml_nbytes(x)));
+    TensorArena::Bind(out, Allocate(Memory::kDeviceVmm, ggml_nbytes(out)));
+
+    std::vector<std::byte> w_host(ggml_nbytes(w));
+    if (type == GGML_TYPE_Q1_0) {
+      FillQ1_0(w_host, k * n);
+    } else {
+      FillIQ1_M(w_host, k * n);
+    }
+    Upload(reinterpret_cast<std::uintptr_t>(w->data), w_host.data(), w_host.size());
+
+    std::vector<float> x_host(static_cast<std::size_t>(k * rows), 0.05f);
+    Upload(reinterpret_cast<std::uintptr_t>(x->data), x_host.data(), x_host.size() * sizeof(float));
+
+    GraphPlan plan;
+    plan.steps.push_back(
+        {.operation = Primitive(Op::kMatMul), .implementation = kMulMatCublasQ, .nodes = {out}});
+
+    auto scratch = PlanScratch(*launch, plan);
+    ASSERT_TRUE(scratch.has_value());
+    EXPECT_GT(*scratch, 0U);
+
+    auto bound = BoundGraph::Bind(*reg, plan);
+    ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+
+    auto ran = bound->Run(*launch);
+    ASSERT_TRUE(ran.has_value()) << ran.error().detail;
+    Finish();
+
+    auto out_vals =
+        Download(reinterpret_cast<std::uintptr_t>(out->data), static_cast<std::size_t>(n * rows));
+    EXPECT_TRUE(std::ranges::all_of(out_vals, [](float v) { return std::isfinite(v); }));
+  }
+}
+
+TEST_F(GgmlCublasTest, PrefillDequantCublasCrossoverBenchmark) {
+  auto handle = Handle();
+  ASSERT_NE(handle, nullptr);
+  auto launch = Launcher(handle.get(), Bytes(256ULL << 20));
+  ASSERT_NE(launch, nullptr);
+
+  const std::int64_t k = 4096;
+  const cudaStream_t stream =
+      reinterpret_cast<cudaStream_t>(execution_->Submission(stream_).value().handle);
+
+  cudaEvent_t start{}, end{};
+  EXPECT_EQ(cudaEventCreate(&start), cudaSuccess);
+  EXPECT_EQ(cudaEventCreate(&end), cudaSuccess);
+
+  std::cout << "\n================================================================================="
+               "=======\n";
+  std::cout << "Prefill Dequant-to-F16 cuBLAS vs Decode GEMM (GB10 sm_121)\n";
+  std::cout << "Encoding | Shape [K, N]  | M    | decode.gemm (us) | TFLOPS | cublas_q (us) | "
+               "TFLOPS | Speedup\n";
+  std::cout << "-----------------------------------------------------------------------------------"
+               "-----\n";
+
+  struct Config {
+    Encoding encoding;
+    ggml_type type;
+    std::int64_t n;
+    std::vector<std::int64_t> rows_list;
+  };
+
+  const std::vector<Config> configs = {
+      {Encoding::kQ1_0, GGML_TYPE_Q1_0, 4096, {16, 32, 64, 128, 256, 512}},
+      {Encoding::kIQ1_M, GGML_TYPE_IQ1_M, 4096, {16, 32, 64, 128, 256, 512}},
+      {Encoding::kQ1_0, GGML_TYPE_Q1_0, 12288, {16, 32, 128, 512}},
+      {Encoding::kIQ1_M, GGML_TYPE_IQ1_M, 12288, {16, 32, 128, 512}},
+  };
+
+  for (const auto& cfg : configs) {
+    const std::int64_t n = cfg.n;
+    auto arena = TensorArena::Create(64).value();
+    ggml_context* ctx = arena.context();
+
+    ggml_tensor* w_tensor = ggml_new_tensor_2d(ctx, cfg.type, k, n);
+    const std::uint64_t w_addr = Allocate(Memory::kDeviceVmm, ggml_nbytes(w_tensor));
+    TensorArena::Bind(w_tensor, w_addr);
+
+    std::vector<std::byte> w_host(ggml_nbytes(w_tensor));
+    if (cfg.type == GGML_TYPE_Q1_0) {
+      FillQ1_0(w_host, k * n);
+    } else {
+      FillIQ1_M(w_host, k * n);
+    }
+    Upload(w_addr, w_host.data(), w_host.size());
+
+    llmp::format::TensorFormat fmt;
+    fmt.encoding = cfg.encoding;
+    fmt.layout = Layout::kGgmlBlocks;
+    fmt.shape =
+        llmp::format::ShapeOf(std::array<std::uint64_t, 3>{static_cast<std::uint64_t>(k),
+                                                           static_cast<std::uint64_t>(n), 1})
+            .value();
+    llmp::kernels::decode::DevicePart part{.role = llmp::format::PartRole::kData,
+                                           .address = reinterpret_cast<const void*>(w_addr),
+                                           .bytes = w_host.size()};
+    llmp::kernels::decode::Weight dw{.format = fmt, .parts = std::span(&part, 1), .matrix = 0};
+    const auto decode_path = (cfg.encoding == Encoding::kQ1_0)
+                                 ? llmp::kernels::decode::MatrixPath::kMma
+                                 : llmp::kernels::decode::MatrixPath::kFma;
+
+    for (const std::int64_t rows : cfg.rows_list) {
+      const std::size_t x_bytes = static_cast<std::size_t>(k * rows) * sizeof(float);
+      const std::size_t y_bytes = static_cast<std::size_t>(n * rows) * sizeof(float);
+      const std::uint64_t x_addr = Allocate(Memory::kDeviceVmm, x_bytes);
+      const std::uint64_t y_decode_addr = Allocate(Memory::kDeviceVmm, y_bytes);
+      const std::uint64_t y_cublas_addr = Allocate(Memory::kDeviceVmm, y_bytes);
+
+      std::vector<float> x_host(static_cast<std::size_t>(k * rows), 0.01f);
+      Upload(x_addr, x_host.data(), x_bytes);
+
+      // 1. Measure decode.gemm
+      llmp::kernels::decode::Product prod;
+      prod.weight = dw;
+      prod.first = 0;
+      prod.outputs = static_cast<std::uint64_t>(n);
+      prod.x = reinterpret_cast<const float*>(x_addr);
+      prod.rows = static_cast<std::uint64_t>(rows);
+      prod.x_stride = static_cast<std::uint64_t>(k);
+      prod.y = reinterpret_cast<float*>(y_decode_addr);
+      prod.y_stride = static_cast<std::uint64_t>(n);
+
+      for (int i = 0; i < 8; ++i) {
+        ASSERT_TRUE(llmp::kernels::decode::RunMatrix(prod, decode_path, stream).has_value());
+      }
+      Finish();
+
+      std::vector<double> decode_batch_us;
+      for (int b = 0; b < 7; ++b) {
+        EXPECT_EQ(cudaEventRecord(start, stream), cudaSuccess);
+        for (int i = 0; i < 64; ++i) {
+          (void)llmp::kernels::decode::RunMatrix(prod, decode_path, stream);
+        }
+        EXPECT_EQ(cudaEventRecord(end, stream), cudaSuccess);
+        EXPECT_EQ(cudaEventSynchronize(end), cudaSuccess);
+        float ms = 0.0f;
+        EXPECT_EQ(cudaEventElapsedTime(&ms, start, end), cudaSuccess);
+        decode_batch_us.push_back((ms * 1000.0) / 64.0);
+      }
+      std::ranges::sort(decode_batch_us);
+      const double decode_med_us = decode_batch_us[3];
+
+      // 2. Measure ggml.mul_mat.cublas_q
+      ggml_tensor* x_tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
+      TensorArena::Bind(x_tensor, x_addr);
+      ggml_tensor* out_tensor = ggml_mul_mat(ctx, w_tensor, x_tensor);
+      TensorArena::Bind(out_tensor, y_cublas_addr);
+
+      for (int i = 0; i < 8; ++i) {
+        ASSERT_TRUE(llmp::kernels::ggml::MulMatCublasQ(*launch, out_tensor).has_value());
+      }
+      Finish();
+
+      std::vector<double> cublas_batch_us;
+      for (int b = 0; b < 7; ++b) {
+        EXPECT_EQ(cudaEventRecord(start, stream), cudaSuccess);
+        for (int i = 0; i < 64; ++i) {
+          (void)llmp::kernels::ggml::MulMatCublasQ(*launch, out_tensor);
+        }
+        EXPECT_EQ(cudaEventRecord(end, stream), cudaSuccess);
+        EXPECT_EQ(cudaEventSynchronize(end), cudaSuccess);
+        float ms = 0.0f;
+        EXPECT_EQ(cudaEventElapsedTime(&ms, start, end), cudaSuccess);
+        cublas_batch_us.push_back((ms * 1000.0) / 64.0);
+      }
+      std::ranges::sort(cublas_batch_us);
+      const double cublas_med_us = cublas_batch_us[3];
+
+      const double flops =
+          2.0 * static_cast<double>(rows) * static_cast<double>(n) * static_cast<double>(k);
+      const double decode_tflops = (flops / (decode_med_us * 1e-6)) / 1e12;
+      const double cublas_tflops = (flops / (cublas_med_us * 1e-6)) / 1e12;
+      const double speedup = decode_med_us / cublas_med_us;
+
+      std::cout << std::format(
+          "{:<8} | [{:4}, {:5}] | {:<4} | {:16.2f} | {:6.2f} | {:13.2f} | {:6.2f} | {:6.2f}x\n",
+          llmp::format::Info(cfg.encoding).name, k, n, rows, decode_med_us, decode_tflops,
+          cublas_med_us, cublas_tflops, speedup);
+
+      EXPECT_GT(cublas_med_us, 0.0);
+      EXPECT_GT(decode_med_us, 0.0);
+      // For IQ1_M, cuBLAS Tensor Core GEMM is substantially faster than F32 FMA decode:
+      if (cfg.encoding == Encoding::kIQ1_M && rows >= 128) {
+        EXPECT_GT(speedup, 1.0) << "Expected cublas_q to be faster than decode for IQ1_M at rows "
+                                << rows;
+      }
+    }
+  }
+  std::cout << "==================================================================================="
+               "=====\n";
+
+  EXPECT_EQ(cudaEventDestroy(start), cudaSuccess);
+  EXPECT_EQ(cudaEventDestroy(end), cudaSuccess);
 }
 
 }  // namespace

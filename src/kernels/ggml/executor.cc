@@ -143,6 +143,12 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
        if (!cublas) return std::unexpected(cublas.error());
        return cublas->scratch;
      }},
+    {kMulMatCublasQ,
+     [](const LaunchContext& launch, const PlanStep& step) -> Planned {
+       auto cublas = PlanMulMatCublasQ(launch, step.nodes.front());
+       if (!cublas) return std::unexpected(cublas.error());
+       return cublas->scratch;
+     }},
     {kMmvqPreparedName, &First<&PlanMmvqPrepared>},
     {kMulMatVecQ, &First<&PlanMulMatVecQ>},
     {kMulMatIdVecQ, &First<&PlanMulMatVecQ>},

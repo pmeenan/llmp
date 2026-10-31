@@ -84,6 +84,10 @@ std::expected<CublasMulMat, KernelFailure> PlanMulMatCublas(const LaunchContext&
 // only for activations (BP-A3).
 std::expected<void, KernelFailure> MulMatCublas(LaunchContext& launch, ggml_tensor* node);
 
+std::expected<CublasMulMat, KernelFailure> PlanMulMatCublasQ(const LaunchContext& launch,
+                                                             const ggml_tensor* node);
+std::expected<void, KernelFailure> MulMatCublasQ(LaunchContext& launch, ggml_tensor* target);
+
 // The operations of the FP16 bridge's recorded plan beyond those above
 // (validate.h). None draws scratch. The row indices GetRows, SetRows and
 // RopeSetRows read from device memory are not checked: an index outside

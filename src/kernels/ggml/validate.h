@@ -228,6 +228,10 @@ std::expected<void, KernelFailure> CheckClearOf(const ggml_tensor* node, std::ui
 std::expected<CublasMulMat, KernelFailure> CheckMulMatCublas(const ggml_tensor* node,
                                                              ggml_type compute, bool f32_output);
 
+std::expected<void, KernelFailure> CheckMulMatCublasQOperands(const ggml_tensor* node);
+std::expected<CublasMulMat, KernelFailure> CheckMulMatCublasQ(const ggml_tensor* node,
+                                                              ggml_type compute, bool f32_output);
+
 }  // namespace llmp::kernels::ggml
 
 #endif  // LLMP_KERNELS_GGML_VALIDATE_H_

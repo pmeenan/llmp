@@ -256,6 +256,11 @@ constexpr std::array<Rule, 4> kQ4Attention = {
      {.operand = 2, .encodings = kQ4, .layouts = kGgml},
      {.operand = 3, .encodings = kF16, .layouts = kDense}}};
 // Products (w, x).
+constexpr std::array kCublasQWeights = {Encoding::kQ1_0, Encoding::kIQ1_M};
+constexpr std::array<Rule, 3> kCublasQProduct = {
+    {{.operand = 0, .encodings = kCublasQWeights, .layouts = kGgml},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kQuantProduct = {
     {{.operand = 0, .encodings = kQuantized, .layouts = kGgml},
      {.operand = 1, .encodings = kF32, .layouts = kDense}}};
@@ -733,6 +738,78 @@ bool PackedOf(const ex::OperandFormat* operand, std::uint64_t bytes) {
       return false;
     bytes *= operand->ne[d];
   }
+  return true;
+}
+
+bool AcceptsMulMatCublasQ(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto p = ParamsOf<ir::ProductParams>(q);
+  if (p && (p->hint != ir::ProductHint::kNone || p->reserved[0] || p->reserved[1] ||
+            p->arithmetic_reserved[0] || p->arithmetic_reserved[1] || p->arithmetic_reserved[2])) {
+    return false;
+  }
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!w || (w->encoding != Encoding::kQ1_0 && w->encoding != Encoding::kIQ1_M) ||
+      w->layout != Layout::kGgmlBlocks) {
+    return false;
+  }
+  if (w->ne[0] == 0) return true;  // shape-free probe
+  if (!x || !out) return false;
+
+  if (w->ne[0] == 0 || w->ne[1] == 0 || w->ne[2] == 0 || w->ne[3] == 0) return false;
+  if (x->ne[0] == 0 || x->ne[1] == 0 || x->ne[2] == 0 || x->ne[3] == 0) return false;
+  if (w->ne[0] != x->ne[0]) return false;
+  if (out->ne != std::array<std::uint64_t, 4>{w->ne[1], x->ne[1], x->ne[2], x->ne[3]}) return false;
+  if (x->ne[2] % w->ne[2] != 0 || x->ne[3] % w->ne[3] != 0) return false;
+
+  const std::uint64_t bs = w->encoding == Encoding::kQ1_0 ? 128U : 256U;
+  if (w->ne[0] % bs != 0) return false;
+  if (w->ne[0] > INT32_MAX || w->ne[1] > INT32_MAX || x->ne[1] > INT32_MAX) return false;
+  if (out->ne[2] > 65535ULL * 16 - 15 || out->ne[3] > 65535ULL * 16 - 15) return false;
+  if (x->ne[2] * x->ne[3] > INT32_MAX) return false;
+
+  std::uint64_t w_elements = 0;
+  if (__builtin_mul_overflow(w->ne[0] * w->ne[1], w->ne[2] * w->ne[3], &w_elements)) return false;
+  if (w->encoding == Encoding::kQ1_0) {
+    if ((w_elements + 511) / 512 > INT32_MAX) return false;
+  } else {
+    if (w_elements / 256 > INT32_MAX) return false;
+  }
+
+  std::uint64_t x_elements = 0;
+  if (__builtin_mul_overflow(x->ne[0] * x->ne[1], x->ne[2] * x->ne[3], &x_elements)) return false;
+  if ((x_elements + 255) / 256 > INT32_MAX) return false;
+
+  std::uint64_t out_elements = 0;
+  if (__builtin_mul_overflow(out->ne[0] * out->ne[1], out->ne[2] * out->ne[3], &out_elements))
+    return false;
+  if ((out_elements + 255) / 256 > INT32_MAX) return false;
+
+  if (w->memory) {
+    const std::uint64_t ts0 = w->encoding == Encoding::kQ1_0 ? 18U : 56U;
+    if (w->memory->nb[0] != ts0 || w->memory->nb[1] != (w->ne[0] / bs) * ts0 ||
+        w->memory->nb[2] != w->memory->nb[1] * w->ne[1] ||
+        w->memory->nb[3] != w->memory->nb[2] * w->ne[2]) {
+      return false;
+    }
+    if (w->memory->view_offset % 2 != 0) return false;
+    if (w->memory->root_alignment != 0 && w->memory->root_alignment % 2 != 0) return false;
+  }
+
+  if (x->memory) {
+    if (!PackedOf(x, 4)) return false;
+    if (x->memory->view_offset % 4 != 0) return false;
+    if (x->memory->root_alignment != 0 && x->memory->root_alignment % 4 != 0) return false;
+  }
+
+  if (out->memory) {
+    if (!PackedOf(out, 4)) return false;
+    if (out->memory->view_offset % 4 != 0) return false;
+    if (out->memory->root_alignment != 0 && out->memory->root_alignment % 4 != 0) return false;
+  }
+
   return true;
 }
 // The existing two-dimensional BF16 kernel also covers packed activation
@@ -2843,6 +2920,21 @@ constexpr ex::Capability Mxfp8ScheduleCapability() {
   cap.priority_for = &Mxfp8SchedulePriority<schedule>;
   return cap;
 }
+constexpr ex::Capability CublasQProduct() {
+  auto cap = Cap(P(Op::kMatMul), kCublasQProduct, &AcceptsMulMatCublasQ, false);
+  cap.rung = ex::Rung::kOnChipDecode;
+  cap.expansion = ex::Expansion::kTransientWorkspace;
+  cap.expands = +[](const ex::CapabilityQuery& q) { return q.rows > 0; };
+  cap.priority = 1;
+  cap.priority_for = +[](const ex::CapabilityQuery& q) -> std::uint16_t {
+    const auto* w = Operand(q, 0);
+    if (w != nullptr && w->encoding == Encoding::kIQ1_M) return 2;
+    if (q.arch < 80 || (q.features & ex::kBf16Mma) == 0) return 2;
+    return 1;
+  };
+  return cap;
+}
+
 constexpr ex::Capability SpatialTiled() {
   // The qualified geometry predicate supplies default eligibility. Explicit
   // caller ranks still take precedence over this measured ordinary preference.
@@ -2981,6 +3073,8 @@ const std::array kEntries = {
           Cap(P(Op::kMatMul), kFloatProduct, &AcceptsFloatProduct, false, kMulMatGroup, 1), kBuilt},
     Entry{"ggml.mul_mat.cublas",
           Cap(P(Op::kMatMul), kFloatProduct, &AcceptsFloatProduct, false, kMulMatGroup), kBuilt},
+    Entry{kMulMatCublasQ, CublasQProduct(),
+          "; contiguous Q1_0 or IQ1_M weights dequantized into transient workspace for cuBLAS"},
     Entry{"ggml.mul_mat.fwht", Cap(P(Op::kMatMul), kFloatProduct, &AcceptsHadamard, false, {}, 3),
           "; selectable for the build's SASS architectures: a square Hadamard hint"},
     Entry{

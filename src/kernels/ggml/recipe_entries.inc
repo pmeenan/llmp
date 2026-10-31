@@ -152,6 +152,11 @@ LLMP_GGML_RECIPE("ggml.mul_mat.cublas", llmp::ir::Primitive(llmp::ir::Op::kMatMu
                  1, ([](ConstNodes n) { return CheckMulMatCublasOperands(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return MulMatCublas(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kMulMatCublasQ, llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+                 "dequantize to F16/F32 scratch, cuBLAS GEMM",
+                 1, ([](ConstNodes n) { return CheckMulMatCublasQOperands(n[0]); }),
+                 ([](LaunchContext& l, Nodes n) { return MulMatCublasQ(l, n[0]); }))
+
 LLMP_GGML_RECIPE(
     "ggml.get_rows", llmp::ir::Primitive(llmp::ir::Op::kGetRows),
     "ggml_cuda_op_get_rows: F32 rows through k_get_rows_float_vec on 16-byte "
