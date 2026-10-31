@@ -1169,6 +1169,16 @@ Implemented M3.5 plan items for the `gpt-oss`, `mimo2` (MiMo-V2.6-Flash), `llama
 - **Verified in unit and real checkpoint tests (`tests/unit/components_test.cc`, `tests/unit/spec_test.cc`):**
   All 92/92 tests in `components_test` and 46/46 in `spec_test` passed, including synthesis, validation, layout, and step graph construction for all 4 families and header verification on the archived `gpt-oss-20b`, `gpt-oss-120b`, `MiMo-V2-Flash`, `Llama-4-Scout-17B-16E`, and `Muse-Glimmer-30B` GGUF checkpoints on `/mnt/llm`.
 
+## Vision towers and multimodal encoders: Qwen3-VL, Qwen3-Omni, Gemma 4, SigLIP, Llama 4, Pixtral, GLM-Vision and DeepSeek N-layout (2026-10-31, Spike 51)
+
+Implemented M3.5 plan item "Multimodal file inputs" (`docs/plan.md` lines 2211–2253; Spike 51; `docs/decisions.md` D-089, D-101, D-102) ([details](experiments/m35-vision-towers-and-multimodal-encoders/README.md), prospective protocol `/tmp/protocol-m35-vision-towers-and-multimodal-encoders.md`, SHA-256 `4f7207c5449c7c82b0544379dc917eb73705eefbe130630a6fe5158c9e6faf52`):
+- **Unified Vision Config & Grid Calculators (`src/model/vision_encoder.{h,cc}`):**
+  Added `VisionFamily`, `VisionEncoderConfig`, `ParseVisionEncoderConfig`, `ComputeVisionPatchGrid`, and `ComputeVideoTimestampedGrid` covering Qwen3-VL / Clef, Qwen3-Omni (`deepstack_visual_indexes`), Gemma 4 (`gemma4_vision` 280-token pooling), Gemma 3 (`siglip_vision_model`), Llama 4 Scout (`pixel_shuffle_ratio = 0.5`), Mistral Small 4 (`pixtral`), GLM Vision (`glm5_next_vision`), and DeepSeek V4/V4.1 (`deepseek_v41_vision`), plus 2 fps video frame timestamp sampling.
+- **Patch Extraction, $2\times 2$ Spatial Merge, Interleaved M-RoPE, Bidirectional Span Masks & DeepSeek N-Layout (`src/model/vision_encoder.{h,cc}`):**
+  Added `ExtractImagePatches2x2`, `SpatialMerge2x2`, `BuildInterleavedMRoPE3D`, `BuildQwenMRopePositions`, `BuildGemmaBidirectionalSpanMask`, `PackDeepSeekNLayoutRowPairs`, and `InspectVisionCheckpoint`.
+- **Verified in unit and real checkpoint tests (`tests/unit/vision_encoder_test.cc`):**
+  All 9/9 tests in `vision_encoder_test` passed against both synthetic inputs and the archived multimodal checkpoints on `/mnt/llm`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

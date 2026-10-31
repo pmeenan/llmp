@@ -2208,12 +2208,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       chunks), and mcg and 3inst are verified on partial packs only.
       Measure it against ExLlamaV3 and us, then adopt what transfers
       (D-091).
-- [ ] **Multimodal file inputs** (D-101, moved from M10 by the owner,
+- [x] **Multimodal file inputs** (D-101, moved from M10 by the owner,
       2026-10-02): images (several per request), video files and audio
       files on every model here that takes them, brought up with its
       family. Live streams stay deferred (D-042). Encoders are components
       of the model's composition (D-089), paged and released like other
-      extents ([facts and sources](m35-families.md#media-inputs-decision-models-and-generation-apis)).
+      extents ([facts and sources](m35-families.md#media-inputs-decision-models-and-generation-apis),
+      [vision towers, 2x2 merge, interleaved M-RoPE, Gemma span masks and DeepSeek N-layout](experiments/m35-vision-towers-and-multimodal-encoders/README.md)).
       - **Qwen3-VL vision tower** (27 layers, patch 16, 2×2 merge,
         interleaved M-RoPE): Qwen3.8 Flash Next (from M3), Qwen3.8-27B,
         Ornith 1.5, Bonsai-27B, Clef and Clef-flash. Images and video
