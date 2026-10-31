@@ -24,6 +24,18 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Multi-Latent Attention (`attention.mla`), Kimi Delta Attention (`attention.kda`), and Mamba2 SSD (`attention.mamba2`) components
+  (`src/components/mla.cc`, `src/components/kda.cc`, `src/components/mamba2.cc`, `src/components/defs.h`, `src/components/catalog.cc`,
+  `src/components/CMakeLists.txt`, `tests/unit/component_catalog_cases.h`, `tests/unit/components_test.cc`):
+  added `attention.mla` v1 supporting low-rank (`q_a -> q_a_norm -> q_b`) and direct (`q`) query projections, joint latent KV and
+  decoupled RoPE key projection (`kv_a -> kv_a_norm -> kv_b`), and NoPE MLA (`qk_rope_dim == 0`) for DeepSeek-V2/V3, Mistral Small 4,
+  GLM-4.7-Flash, GLM-5.3-Flash, and Kimi Linear; added `attention.kda` v1 supporting separate `q`, `k`, `v` projections and causal
+  convolutions, low-rank decay projections (`f_a -> f_b` with optional `gate_lower_bound` clamping), low-rank output gating (`g_a -> g_b`),
+  and recurrent `GatedDeltaNet` state with verify/commit for Kimi Linear and GLM-5.3-Flash; and added `attention.mamba2` v1 supporting
+  fused `in_proj` (`z, xbc, dt`), causal convolution with optional bias, `GatedDeltaNet` SSD lowering over `[state_size, head_dim, heads, 1]`
+  state, skip connection `d`, and gated RMSNorm for Nemotron 3 Super and Nemotron 3.5 Lightning, verified on x86_64 and `spark-b`,
+  completing Spike 40 ([evidence](docs/experiments/m35-mla-kda-and-mamba2-components/README.md)).
+
 - Symmetric `compressed-tensors` `pack-quantized` import (`"symmetric": true`, synthesized midpoint zeros, `.weight_shape` and `.weight_g_idx` companions), GPTQ on-disk static `g_idx` verification, and safe non-executing PyTorch `.pth`/`.pt` ZIP and restricted-pickle reader
   (`src/import/readers/pytorch_zip.{h,cc}`, `src/import/readers/hf_quant.{h,cc}`, `src/import/readers/safetensors.cc`,
   `src/import/reader.cc`, `src/import/checkpoint.{h,cc}`, `src/import/transforms.{h,cc}`, `src/import/route.cc`,

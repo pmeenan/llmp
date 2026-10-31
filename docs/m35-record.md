@@ -1065,6 +1065,18 @@ Implemented M3.5 plan items for symmetric `compressed-tensors` `pack-quantized` 
 - **Verified in unit tests and against live NAS archives (`transforms_test`, `import_route_test`, `import_test`):**
   14/14 in `transforms_test`, 16/16 in `import_route_test`, and 70/70 in `import_test` passed (including live verification against `google/gemma-4-12B-it-qat-w4a16-ct`, `casperhansen/llama-3.3-70b-instruct-awq`, refusal of non-static `g_idx` in `RedHatAI/Llama-3.3-70B-Instruct-quantized.w4a16` and `shuyuej/Llama-3.3-70B-Instruct-GPTQ`, and `hexgrad/Kokoro-82M`).
 
+## Multi-Latent Attention (`attention.mla`), Kimi Delta Attention (`attention.kda`) and Mamba2 SSD (`attention.mamba2`) components (2026-10-31, Spike 40)
+
+Implemented M3.5 plan items for frontier attention and state-space components (`docs/m35-families.md` lines 191–228; Spike 40; `docs/decisions.md` D-107) ([details](experiments/m35-mla-kda-and-mamba2-components/README.md), prospective protocol `/tmp/protocol-m35-mla-kda-and-mamba2-components.md`, SHA-256 `c6b831c5a4e0451eec38a5f91c3fd2a826e678b8c5a4a5033797bd3dc5bba63e`):
+- **Multi-Latent Attention (`attention.mla` v1, `src/components/mla.cc`):**
+  Added `AttentionMla` supporting both low-rank (`q_a -> q_a_norm -> q_b`) and direct (`q`) query projections, joint latent KV compression (`kv_a -> kv_a_norm -> kv_b`), decoupled RoPE key (`qk_rope_dim > 0`) and NoPE MLA (`qk_rope_dim == 0`), `f.stream_needed` KV-only store path, and exact scalar `Reference` for DeepSeek-V2/V3, Mistral Small 4, GLM-4.7-Flash, GLM-5.3-Flash, and Kimi Linear.
+- **Kimi Delta Attention (`attention.kda` v1, `src/components/kda.cc`):**
+  Added `AttentionKda` supporting separate `q`, `k`, `v` projections and causal depthwise convolutions (`q_conv`, `k_conv`, `v_conv`), low-rank decay projections (`f_a -> f_b` with `dt_bias`, `a`, and optional `gate_lower_bound` clamping), low-rank output gating (`g_a -> g_b`), recurrent `GatedDeltaNet` state with speculative verify/commit, and exact scalar `Reference` for Kimi Linear and GLM-5.3-Flash.
+- **Mamba2 SSD (`attention.mamba2` v1, `src/components/mamba2.cc`):**
+  Added `AttentionMamba2` supporting fused `in_proj` (`z, xbc, dt`), causal depthwise convolution with optional `conv_bias`, `GatedDeltaNet` SSD lowering over `[state_size, head_dim, heads, 1]` recurrent state, skip connection `d`, gated RMSNorm, speculative verify/commit, and exact scalar `Reference` for Nemotron 3 Super and Nemotron 3.5 Lightning.
+- **Verified on x86_64 and `spark-b` (`tests/unit/components_test.cc`, `tests/unit/component_catalog_cases.h`):**
+  6/6 new unit and catalog tests and all 77/77 tests in `unit.ComponentsTest` passed on both x86_64 and `spark-b`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

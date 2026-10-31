@@ -3881,5 +3881,203 @@ TEST(ComponentsTest, MoeScaleExpertInputMatchesReference) {
   EXPECT_EQ(CountIn(g->step.graph, ir::Op::kGlu), 1U);
 }
 
+TEST(ComponentsTest, MlaLoraAndRoPeMatchesReference) {
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kQLoraRank = 16;
+  constexpr std::uint64_t kKvLoraRank = 16;
+  constexpr std::uint64_t kQkNopeDim = 16;
+  constexpr std::uint64_t kQkRopeDim = 16;
+  constexpr std::uint64_t kVDim = 16;
+  constexpr std::uint64_t kQkDim = kQkNopeDim + kQkRopeDim;
+  auto in = MakeInstance(
+      C("attention.mla",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+         P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+         P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)),
+         P("v_dim", I(kVDim)), P("rope_base", R(10000.0))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value());
+  std::vector<format::TensorFormat> formats(10);
+  formats[1] = Matrix(Encoding::kF32, kWidth, kQLoraRank);
+  formats[2] = Vector(kQLoraRank);
+  formats[3] = Matrix(Encoding::kF32, kQLoraRank, kHeads * kQkDim);
+  formats[4] = Matrix(Encoding::kF32, kWidth, kKvLoraRank + kQkRopeDim);
+  formats[5] = Vector(kKvLoraRank);
+  formats[6] = Matrix(Encoding::kF32, kKvLoraRank, kHeads * (kQkNopeDim + kVDim));
+  formats[7] = Matrix(Encoding::kF32, kHeads * kVDim, kWidth);
+  formats[8] = Vector(kWidth);
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 3, 0, 256, 3)}}},
+      {.shape = {.segments = {Seg(0, 1, 3, 256, 1)}}},
+  };
+  const std::array<std::uint64_t, 2> cells{256, 256};
+  Compare(*in, formats, cells, steps, 1e-4);
+}
+
+TEST(ComponentsTest, MlaNoPeMatchesReference) {
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kQLoraRank = 16;
+  constexpr std::uint64_t kKvLoraRank = 16;
+  constexpr std::uint64_t kQkNopeDim = 32;
+  constexpr std::uint64_t kQkRopeDim = 0;
+  constexpr std::uint64_t kVDim = 16;
+  constexpr std::uint64_t kQkDim = kQkNopeDim;
+  auto in = MakeInstance(
+      C("attention.mla",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+         P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+         P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)),
+         P("v_dim", I(kVDim))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value());
+  std::vector<format::TensorFormat> formats(10);
+  formats[1] = Matrix(Encoding::kF32, kWidth, kQLoraRank);
+  formats[2] = Vector(kQLoraRank);
+  formats[3] = Matrix(Encoding::kF32, kQLoraRank, kHeads * kQkDim);
+  formats[4] = Matrix(Encoding::kF32, kWidth, kKvLoraRank);
+  formats[5] = Vector(kKvLoraRank);
+  formats[6] = Matrix(Encoding::kF32, kKvLoraRank, kHeads * (kQkNopeDim + kVDim));
+  formats[7] = Matrix(Encoding::kF32, kHeads * kVDim, kWidth);
+  formats[8] = Vector(kWidth);
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 3, 0, 256, 3)}}},
+      {.shape = {.segments = {Seg(0, 1, 3, 256, 1)}}},
+  };
+  const std::array<std::uint64_t, 2> cells{256, 256};
+  Compare(*in, formats, cells, steps, 1e-4);
+}
+
+TEST(ComponentsTest, MlaDirectQueryMatchesReference) {
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kQLoraRank = 0;
+  constexpr std::uint64_t kKvLoraRank = 16;
+  constexpr std::uint64_t kQkNopeDim = 16;
+  constexpr std::uint64_t kQkRopeDim = 16;
+  constexpr std::uint64_t kVDim = 16;
+  constexpr std::uint64_t kQkDim = kQkNopeDim + kQkRopeDim;
+  auto in = MakeInstance(
+      C("attention.mla",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+         P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+         P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)),
+         P("v_dim", I(kVDim)), P("rope_base", R(10000.0))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value());
+  std::vector<format::TensorFormat> formats(10);
+  formats[0] = Matrix(Encoding::kF32, kWidth, kHeads * kQkDim);
+  formats[4] = Matrix(Encoding::kF32, kWidth, kKvLoraRank + kQkRopeDim);
+  formats[5] = Vector(kKvLoraRank);
+  formats[6] = Matrix(Encoding::kF32, kKvLoraRank, kHeads * (kQkNopeDim + kVDim));
+  formats[7] = Matrix(Encoding::kF32, kHeads * kVDim, kWidth);
+  formats[8] = Vector(kWidth);
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 3, 0, 256, 3)}}},
+      {.shape = {.segments = {Seg(0, 1, 3, 256, 1)}}},
+  };
+  const std::array<std::uint64_t, 2> cells{256, 256};
+  Compare(*in, formats, cells, steps, 1e-4);
+}
+
+TEST(ComponentsTest, KdaPrefillDecodeMultiSegmentAndVerifyCommitMatchReference) {
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kHeadDim = 16;
+  constexpr std::uint64_t kConv = 4;
+  constexpr std::uint64_t kFRank = 8;
+  constexpr std::uint64_t kGRank = 8;
+  constexpr std::uint64_t kHd = kHeads * kHeadDim;
+  auto in = MakeInstance(
+      C("attention.kda",
+        {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)),
+         P("heads", I(kHeads)), P("f_rank", I(kFRank)), P("g_rank", I(kGRank)),
+         P("gate_lower_bound", R(-5.0))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value());
+  std::vector<format::TensorFormat> formats(17);
+  formats[0] = Matrix(Encoding::kF32, kWidth, kHd);
+  formats[1] = Matrix(Encoding::kF32, kWidth, kHd);
+  formats[2] = Matrix(Encoding::kF32, kWidth, kHd);
+  formats[3] = Matrix(Encoding::kF32, kConv, kHd);
+  formats[4] = Matrix(Encoding::kF32, kConv, kHd);
+  formats[5] = Matrix(Encoding::kF32, kConv, kHd);
+  formats[6] = Matrix(Encoding::kF32, kWidth, kFRank);
+  formats[7] = Matrix(Encoding::kF32, kFRank, kHd);
+  formats[8] = Vector(kHd);
+  formats[9] = Vector(kHeads);
+  formats[10] = Matrix(Encoding::kF32, kWidth, kHeads);
+  formats[11] = Matrix(Encoding::kF32, kWidth, kGRank);
+  formats[12] = Matrix(Encoding::kF32, kGRank, kHd);
+  formats[13] = Vector(kHeadDim);
+  formats[14] = Matrix(Encoding::kF32, kHd, kWidth);
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 3, 0, 0, 3)}}},
+      {.shape = {.segments = {Seg(0, 1, 3, 0, 1)}}},
+      {.shape = {.segments = {Seg(0, 2, 4, 0, 2), Seg(1, 3, 0, 0, 3)}}},
+  };
+  const std::array<std::uint64_t, 2> fixed_cells{1, 1};
+  Compare(*in, formats, fixed_cells, steps, 1e-4);
+
+  const planner::StepShape verify_shape{
+      .phase = planner::Phase::kVerify,
+      .segments = {Seg(0, 4, 0, 0, 4)},
+  };
+  auto g = BuildComponent(*in, verify_shape, formats, fixed_cells);
+  ASSERT_TRUE(g.has_value()) << g.error();
+  EXPECT_EQ(g->step.saves.size(), 4U);
+  EXPECT_NE(in->def->commit, nullptr);
+}
+
+TEST(ComponentsTest, Mamba2PrefillDecodeMultiSegmentAndVerifyCommitMatchReference) {
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kHeadDim = 16;
+  constexpr std::uint64_t kStateSize = 16;
+  constexpr std::uint64_t kGroups = 2;
+  constexpr std::uint64_t kConv = 4;
+  constexpr std::uint64_t kDInner = kHeads * kHeadDim;
+  constexpr std::uint64_t kConvCh = kDInner + 2 * kGroups * kStateSize;
+  constexpr std::uint64_t kTot = kDInner + kConvCh + kHeads;
+  auto in = MakeInstance(
+      C("attention.mamba2",
+        {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)),
+         P("heads", I(kHeads)), P("state_size", I(kStateSize)), P("groups", I(kGroups)),
+         P("conv_bias", ParamValue(true))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value());
+  std::vector<format::TensorFormat> formats(10);
+  formats[0] = Matrix(Encoding::kF32, kWidth, kTot);
+  formats[1] = Matrix(Encoding::kF32, kConv, kConvCh);
+  formats[2] = Vector(kConvCh);
+  formats[3] = Vector(kHeads);
+  formats[4] = Vector(kHeads);
+  formats[5] = Vector(kHeads);
+  formats[6] = Vector(kDInner);
+  formats[7] = Matrix(Encoding::kF32, kDInner, kWidth);
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 3, 0, 0, 3)}}},
+      {.shape = {.segments = {Seg(0, 1, 3, 0, 1)}}},
+      {.shape = {.segments = {Seg(0, 2, 4, 0, 2), Seg(1, 3, 0, 0, 3)}}},
+  };
+  const std::array<std::uint64_t, 2> fixed_cells{1, 1};
+  Compare(*in, formats, fixed_cells, steps, 1e-4);
+
+  const planner::StepShape verify_shape{
+      .phase = planner::Phase::kVerify,
+      .segments = {Seg(0, 4, 0, 0, 4)},
+  };
+  auto g = BuildComponent(*in, verify_shape, formats, fixed_cells);
+  ASSERT_TRUE(g.has_value()) << g.error();
+  EXPECT_EQ(g->step.saves.size(), 3U);
+  EXPECT_NE(in->def->commit, nullptr);
+}
+
 }  // namespace
 }  // namespace llmp::components

@@ -1,0 +1,548 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// attention.mamba2, version 1: Mamba2 SSD state-space mixer (Nemotron 3
+// Super / Nemotron 3.5 Lightning). Supports fused input projection (z, xbc,
+// dt), causal depthwise convolution with optional bias, GatedDeltaNet
+// lowering over [state_size, head_dim, heads, 1] recurrent state, skip
+// connection d, and gated RMSNorm.
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <expected>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "components/component.h"
+#include "components/defs.h"
+#include "components/step.h"
+#include "format/encoding.h"
+#include "ir/graph.h"
+#include "ir/op.h"
+#include "model/state_contract.h"
+
+namespace llmp::components::defs {
+namespace {
+
+constexpr std::array<std::string_view, 3> kPlacements{"none", "pre", "sandwich"};
+
+constexpr ParamSpec Flag(std::string_view name) {
+  return {.name = name,
+          .type = ParamType::kBool,
+          .required = false,
+          .least = 0,
+          .most = 1,
+          .fallback = 0.0};
+}
+
+constexpr std::array kParams{
+    kNormZeroCentered,
+    ParamSpec{
+        .name = "placement", .type = ParamType::kName, .required = false, .choices = kPlacements},
+    ParamSpec{.name = "eps", .type = ParamType::kReal, .least = 0.0, .most = 1.0},
+    ParamSpec{.name = "heads", .type = ParamType::kInt, .least = 1, .most = 1024},
+    ParamSpec{.name = "head_dim", .type = ParamType::kInt, .least = 1, .most = 1024},
+    ParamSpec{.name = "state_size", .type = ParamType::kInt, .least = 1, .most = 1024},
+    ParamSpec{.name = "groups", .type = ParamType::kInt, .least = 1, .most = 1024},
+    ParamSpec{.name = "conv", .type = ParamType::kInt, .least = 2, .most = 64},
+    Flag("a_log"),
+    Flag("conv_bias"),
+};
+
+enum : std::uint16_t {
+  kInProj,
+  kConv,
+  kConvBias,
+  kDtBias,
+  kA,
+  kD,
+  kNorm,
+  kOutput,
+  kInputNorm,
+  kPostNorm,
+};
+
+constexpr std::array kRoles{
+    WeightRole{.name = "in_proj"},
+    WeightRole{.name = "conv",
+               .encodings = kNormEncodings,
+               .import_transform = {.squeeze_rank = 3, .squeeze_axes = 0b011}},
+    WeightRole{.name = "conv_bias", .encodings = kNormEncodings},
+    WeightRole{.name = "dt_bias", .encodings = kNormEncodings},
+    WeightRole{.name = "a", .encodings = kNormEncodings, .derived = kLogDecay},
+    WeightRole{.name = "d", .encodings = kNormEncodings},
+    WeightRole{.name = "norm", .encodings = kNormEncodings},
+    WeightRole{.name = "output"},
+    WeightRole{.name = "input_norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
+    WeightRole{.name = "post_norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
+};
+
+struct Dims {
+  std::uint64_t width = 0;
+  std::uint64_t heads = 0;
+  std::uint64_t head_dim = 0;
+  std::uint64_t state_size = 0;
+  std::uint64_t groups = 0;
+  std::uint64_t conv = 0;
+  float eps = 1e-6F;
+  std::string_view placement;
+  bool a_log = false;
+  bool conv_bias = false;
+  std::uint64_t d_inner() const { return heads * head_dim; }
+  std::uint64_t conv_ch() const { return d_inner() + 2 * groups * state_size; }
+  std::uint64_t total_in_proj() const { return d_inner() + conv_ch() + heads; }
+};
+
+Dims DimsOf(const Instance& in) {
+  const Params& p = in.params;
+  return {
+      .width = in.stage.width,
+      .heads = static_cast<std::uint64_t>(p.Int("heads")),
+      .head_dim = static_cast<std::uint64_t>(p.Int("head_dim")),
+      .state_size = static_cast<std::uint64_t>(p.Int("state_size")),
+      .groups = static_cast<std::uint64_t>(p.Int("groups")),
+      .conv = static_cast<std::uint64_t>(p.Int("conv")),
+      .eps = F32(p.Real("eps")),
+      .placement = p.Name("placement"),
+      .a_log = p.Flag("a_log"),
+      .conv_bias = p.Flag("conv_bias"),
+  };
+}
+
+std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
+  const Dims d = DimsOf(in);
+  if (d.heads % d.groups != 0) return std::unexpected("heads must be a multiple of groups");
+  if (d.eps <= 0.0F) {
+    return std::unexpected("attention.mamba2 requires eps > 0");
+  }
+  if (d.placement == "none") {
+    if (in.params.Flag("norm_zero_centered")) {
+      return std::unexpected(
+          "attention.mamba2 does not support norm_zero_centered when placement is none");
+    }
+  } else if (NormOffsetContradictsFold(in)) {
+    return std::unexpected("zero-centered norms contradict the norm.plus_one fold");
+  }
+  const std::uint64_t w = d.width;
+  const std::uint64_t d_inner = d.d_inner();
+  const std::uint64_t conv_ch = d.conv_ch();
+  const std::uint64_t tot = d.total_in_proj();
+  std::vector<RoleShape> out{
+      Role(kInProj, {w, tot}),
+      Role(kConv, {d.conv, conv_ch}),
+  };
+  if (d.conv_bias) {
+    out.push_back(Role(kConvBias, {conv_ch}));
+  }
+  out.push_back(Role(kDtBias, {d.heads}));
+  out.push_back(Role(kA, {d.heads}));
+  out.push_back(Role(kD, {d.heads}));
+  out.push_back(Role(kNorm, {d_inner}));
+  out.push_back(Role(kOutput, {d_inner, w}));
+  if (d.placement == "pre" || d.placement == "sandwich") {
+    out.push_back(Role(kInputNorm, {w}));
+  }
+  if (d.placement == "sandwich") {
+    out.push_back(Role(kPostNorm, {w}));
+  }
+  return out;
+}
+
+model::StateTensorContract Fixed(std::string name, model::StateKind kind, std::uint64_t bytes) {
+  return {.name = std::move(name),
+          .kind = kind,
+          .encoding = format::Encoding::kF32,
+          .cell_bytes = bytes,
+          .cells = model::CellRule::kFixed,
+          .fixed_cells = 1,
+          .rollback = model::Rollback::kCommit};
+}
+
+model::StateContract State(const Instance& in) {
+  const Dims d = DimsOf(in);
+  return {
+      .tensors = {
+          Fixed("conv", model::StateKind::kConvolution, (d.conv - 1) * d.conv_ch() * 4),
+          Fixed("recurrent", model::StateKind::kRecurrent,
+                d.state_size * d.head_dim * d.heads * 4),
+      },
+  };
+}
+
+constexpr std::array<SplitOption, 0> kSplits{};
+
+std::expected<FragmentOut, std::string> Emit(Fragment& f) {
+  ir::Builder& b = f.b;
+  const Instance& in = f.instance;
+  const Dims d = DimsOf(in);
+  F32Parameters<kRoles.size()> parameters(f);
+  const auto w = [&](std::uint16_t role) {
+    if (role == kInputNorm || role == kPostNorm) return parameters.Norm(role);
+    if (role == kA) return parameters.Get(role, in.params.Flag("a_log"));
+    if (role == kDtBias || role == kD || role == kNorm || role == kConvBias) {
+      return parameters.Get(role, false);
+    }
+    return f.Weight(role);
+  };
+  const std::uint64_t rows = f.step.rows();
+  const ir::TensorId x = f.stream;
+
+  const ir::TensorId in_stream = (d.placement == "pre" || d.placement == "sandwich")
+                                     ? b.Mul(b.RmsNorm(x, d.eps), parameters.Norm(kInputNorm))
+                                     : x;
+  const std::uint64_t d_inner = d.d_inner();
+  const std::uint64_t conv_ch = d.conv_ch();
+  const std::uint64_t tot = d.total_in_proj();
+  const std::uint64_t hist = d.conv - 1;
+  const auto segments = f.step.segments();
+  const bool verify = f.step.phase() == planner::Phase::kVerify;
+  const bool one = segments.size() == 1;
+
+  const auto rows_of = [&](ir::TensorId t, std::size_t s, std::size_t dim) {
+    if (one) return t;
+    const ir::TensorDesc td = Desc(b, t);
+    format::Shape shape = td.shape();
+    shape.ne.at(dim) = segments[s].rows;
+    auto nb = td.nb;
+    for (std::size_t d_idx = dim + 1; d_idx < nb.size(); ++d_idx) {
+      nb.at(d_idx) = nb.at(d_idx - 1) * shape.ne.at(d_idx - 1);
+    }
+    return b.View(t, shape, nb, segments[s].first_row * td.nb.at(dim));
+  };
+
+  std::vector<ir::TensorId> history(segments.size());
+  for (std::size_t s = 0; s < segments.size(); ++s) {
+    b.SetOwner(static_cast<std::uint8_t>(s));
+    history[s] = b.Reshape(f.State(s, 0), Shape({hist, conv_ch, 1}));
+    b.SetJoined();
+  }
+
+  // in_proj product: [tot, rows]
+  const ir::TensorId proj = b.MatMul(w(kInProj), in_stream);
+  const std::uint64_t el = 4;
+  const ir::TensorId z = b.View(proj, Shape({d_inner, rows}), {el, tot * el}, 0);
+  const ir::TensorId xbc = b.View(proj, Shape({conv_ch, rows, 1}),
+                                  {el, tot * el, tot * rows * el, tot * rows * el}, d_inner * el);
+  const ir::TensorId dt_raw =
+      b.View(proj, Shape({d.heads, rows, 1}), {el, tot * el, tot * rows * el, tot * rows * el},
+             (d_inner + conv_ch) * el);
+
+  const ir::TensorId dt = b.Unary(b.Add(dt_raw, w(kDtBias)), ir::UnaryFn::kSoftplus);
+  const ir::TensorId dt_heads = b.Reshape(dt, Shape({1, d.heads, rows, 1}));
+  const ir::TensorId a_head = b.Reshape(w(kA), Shape({1, d.heads, 1, 1}));
+  const ir::TensorId gate = b.Mul(dt_heads, a_head);
+  const ir::TensorId beta = b.Unary(dt_heads, ir::UnaryFn::kSigmoid);
+
+  std::vector<ir::TensorId> inputs(segments.size());
+  for (std::size_t s = 0; s < segments.size(); ++s) {
+    b.SetOwner(static_cast<std::uint8_t>(s));
+    const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
+    if (seg_verify) {
+      f.step.Save(in, "xbc", b.Reshape(b.Cont(rows_of(xbc, s, 1)), Shape({conv_ch, segments[s].rows})),
+                  static_cast<std::uint8_t>(s));
+    }
+    const ir::TensorId cols = b.Cont(b.Transpose(rows_of(xbc, s, 1)));
+    inputs[s] = b.Concat(history[s], cols, 0);
+    if (!seg_verify) {
+      const ir::TensorDesc it = Desc(b, inputs[s]);
+      const ir::TensorId tail =
+          b.View(inputs[s], Shape({hist, conv_ch, 1}), {it.nb[0], it.nb[1], it.nb[2], it.nb[2]},
+                 (it.ne(0) - hist) * it.nb[0]);
+      const ir::TensorId kept = b.Reshape(b.Cont(tail), Shape({hist * conv_ch, 1}));
+      b.CacheStore(f.State(s, 0), kept, f.step.StateRow());
+    }
+    b.SetJoined();
+  }
+
+  std::vector<ir::TensorId> outputs;
+  for (std::size_t s = 0; s < segments.size(); ++s) {
+    b.SetOwner(static_cast<std::uint8_t>(s));
+    ir::TensorId conv_raw = b.SsmConv(inputs[s], w(kConv));
+    if (d.conv_bias) {
+      conv_raw = b.Add(conv_raw, b.Reshape(w(kConvBias), Shape({conv_ch, 1, 1})));
+    }
+    const ir::TensorId conv = b.Unary(conv_raw, ir::UnaryFn::kSilu);
+    const std::uint64_t n = segments[s].rows;
+
+    const ir::TensorId x_ssm = b.View(conv, Shape({d.head_dim, d.heads, n, 1}),
+                                      {el, d.head_dim * el, conv_ch * el, conv_ch * n * el}, 0);
+    const ir::TensorId b_ssm = b.View(conv, Shape({d.state_size, d.groups, n, 1}),
+                                      {el, d.state_size * el, conv_ch * el, conv_ch * n * el},
+                                      d_inner * el);
+    const ir::TensorId c_ssm =
+        b.View(conv, Shape({d.state_size, d.groups, n, 1}),
+               {el, d.state_size * el, conv_ch * el, conv_ch * n * el},
+               (d_inner + d.groups * d.state_size) * el);
+
+    const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
+    if (seg_verify) {
+      f.step.Save(in, "conv", b.Reshape(b.Cont(conv), Shape({conv_ch, n})),
+                  static_cast<std::uint8_t>(s));
+      f.step.Save(in, "dt", b.Reshape(rows_of(dt, s, 1), Shape({d.heads, n})),
+                  static_cast<std::uint8_t>(s));
+    }
+
+    const ir::TensorId state =
+        b.Reshape(f.State(s, 1), Shape({d.state_size, d.head_dim, d.heads, 1}));
+    const ir::Outputs ran =
+        b.GatedDeltaNet(b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), rows_of(gate, s, 2),
+                        rows_of(beta, s, 2), state);
+    if (!seg_verify) {
+      const ir::TensorId recurrent =
+          b.Reshape(ran[1], Shape({d.state_size * d.head_dim * d.heads, 1}));
+      b.CacheStore(f.State(s, 1), recurrent, f.step.StateRow());
+    }
+
+    // Skip connection: ran[0] + x_ssm * d
+    const ir::TensorId d_head = b.Reshape(w(kD), Shape({1, d.heads, 1, 1}));
+    const ir::TensorId with_skip = b.Add(ran[0], b.Mul(x_ssm, d_head));
+    outputs.push_back(with_skip);
+    b.SetJoined();
+  }
+
+  if (!f.stream_needed) return FragmentOut{.stream = x};
+  ir::TensorId out = outputs.front();
+  for (std::size_t s = 1; s < outputs.size(); ++s) out = b.Concat(out, outputs[s], 2);
+
+  const ir::TensorId out_flat = b.Reshape(out, Shape({d_inner, rows}));
+  const ir::TensorId normed = b.Mul(b.RmsNorm(out_flat, d.eps), w(kNorm));
+  const ir::TensorId gated = b.Mul(normed, b.Unary(b.Cont(z), ir::UnaryFn::kSilu));
+  ir::TensorId projected = b.MatMul(w(kOutput), gated);
+
+  if (d.placement == "sandwich") {
+    projected = b.Mul(b.RmsNorm(projected, d.eps), parameters.Norm(kPostNorm));
+  }
+  if (d.placement == "pre" || d.placement == "sandwich") {
+    projected = b.Add(projected, x);
+  }
+  return FragmentOut{.stream = projected};
+}
+
+std::expected<void, std::string> Commit(Fragment& f) {
+  ir::Builder& b = f.b;
+  const Instance& in = f.instance;
+  const Dims d = DimsOf(in);
+  F32Parameters<kRoles.size()> parameters(f);
+  const auto w = [&](std::uint16_t role) {
+    if (role == kA) return parameters.Get(role, in.params.Flag("a_log"));
+    if (role == kDtBias || role == kD || role == kNorm || role == kConvBias) {
+      return parameters.Get(role, false);
+    }
+    return f.Weight(role);
+  };
+  const std::uint64_t d_inner = d.d_inner();
+  const std::uint64_t conv_ch = d.conv_ch();
+  const std::uint64_t hist = d.conv - 1;
+  const auto segments = f.step.segments();
+
+  for (std::size_t s = 0; s < segments.size(); ++s) {
+    const std::uint64_t n = segments[s].rows;
+    b.SetOwner(static_cast<std::uint8_t>(s));
+    const ir::TensorId history = b.Reshape(f.State(s, 0), Shape({hist, conv_ch, 1}));
+    const ir::TensorId xbc = b.Reshape(f.step.Saved(in, "xbc", s, conv_ch), Shape({conv_ch, n, 1}));
+    const ir::TensorId input = b.Concat(history, b.Cont(b.Transpose(xbc)), 0);
+    const ir::TensorDesc it = Desc(b, input);
+    const ir::TensorId tail =
+        b.View(input, Shape({hist, conv_ch, 1}), {it.nb[0], it.nb[1], it.nb[2], it.nb[2]},
+               (it.ne(0) - hist) * it.nb[0]);
+    const ir::TensorId kept = b.Reshape(b.Cont(tail), Shape({hist * conv_ch, 1}));
+    b.CacheStore(f.State(s, 0), kept, f.step.StateRow());
+
+    const ir::TensorId conv = f.step.Saved(in, "conv", s, conv_ch);
+    const std::uint64_t el = 4;
+    const ir::TensorId x_ssm = b.View(conv, Shape({d.head_dim, d.heads, n, 1}),
+                                      {el, d.head_dim * el, conv_ch * el, conv_ch * n * el}, 0);
+    const ir::TensorId b_ssm = b.View(conv, Shape({d.state_size, d.groups, n, 1}),
+                                      {el, d.state_size * el, conv_ch * el, conv_ch * n * el},
+                                      d_inner * el);
+    const ir::TensorId c_ssm =
+        b.View(conv, Shape({d.state_size, d.groups, n, 1}),
+               {el, d.state_size * el, conv_ch * el, conv_ch * n * el},
+               (d_inner + d.groups * d.state_size) * el);
+
+    const ir::TensorId dt_saved = f.step.Saved(in, "dt", s, d.heads);
+    const ir::TensorId dt_heads = b.Reshape(dt_saved, Shape({1, d.heads, n, 1}));
+    const ir::TensorId a_head = b.Reshape(w(kA), Shape({1, d.heads, 1, 1}));
+    const ir::TensorId gate = b.Mul(dt_heads, a_head);
+    const ir::TensorId beta = b.Unary(dt_heads, ir::UnaryFn::kSigmoid);
+
+    const ir::TensorId state =
+        b.Reshape(f.State(s, 1), Shape({d.state_size, d.head_dim, d.heads, 1}));
+    const ir::Outputs ran =
+        b.GatedDeltaNet(b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate, beta, state);
+    const ir::TensorId recurrent =
+        b.Reshape(ran[1], Shape({d.state_size * d.head_dim * d.heads, 1}));
+    b.CacheStore(f.State(s, 1), recurrent, f.step.StateRow());
+    b.SetJoined();
+  }
+  return {};
+}
+
+double Softplus(double x) { return x > 20.0 ? x : std::log1p(std::exp(x)); }
+double Sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+
+std::expected<void, std::string> Reference(RefIO& io) {
+  const Instance& in = *io.instance;
+  const Dims d = DimsOf(in);
+  const std::uint64_t w = d.width;
+  const std::uint64_t d_inner = d.d_inner();
+  const std::uint64_t conv_ch = d.conv_ch();
+  const std::uint64_t tot = d.total_in_proj();
+  const std::uint64_t hist = d.conv - 1;
+  const std::uint64_t rows = io.rows();
+  if (io.stream.size() != w * rows || io.state.size() != io.segments.size()) {
+    return std::unexpected("mamba2 reference: stream or state shape mismatch");
+  }
+
+  std::array<std::vector<float>, kRoles.size()> adjusted;
+  if (in.params.Flag("norm_zero_centered")) {
+    for (const auto role : {kInputNorm, kPostNorm}) {
+      if (role < io.weights.size() && !io.weights.at(role).empty()) {
+        adjusted[role] = io.weights.at(role);
+        for (float& value : adjusted[role]) value += 1.0F;
+      }
+    }
+  }
+  const auto weight = [&](std::uint16_t role) {
+    return std::span<const float>(adjusted[role].empty() ? io.weights.at(role) : adjusted[role]);
+  };
+
+  const std::vector<double> residual = io.stream;
+  std::vector<double> in_stream = io.stream;
+  if (d.placement == "pre" || d.placement == "sandwich") {
+    RmsRows(in_stream, w, d.eps, weight(kInputNorm));
+  }
+
+  const std::vector<double> proj = Product(weight(kInProj), w, tot, in_stream);
+
+  std::vector<double> z(rows * d_inner);
+  std::vector<double> xbc(rows * conv_ch);
+  std::vector<double> dt_raw(rows * d.heads);
+  for (std::uint64_t r = 0; r < rows; ++r) {
+    std::copy_n(&proj[r * tot], d_inner, &z[r * d_inner]);
+    std::copy_n(&proj[r * tot + d_inner], conv_ch, &xbc[r * conv_ch]);
+    std::copy_n(&proj[r * tot + d_inner + conv_ch], d.heads, &dt_raw[r * d.heads]);
+  }
+
+  const auto conv_w = weight(kConv);
+  std::vector<double> out(rows * d_inner, 0.0);
+  std::uint64_t first = 0;
+
+  for (std::size_t si = 0; si < io.segments.size(); ++si) {
+    const RefSegment& seg = io.segments[si];
+    auto& history = io.state[si].at(0);
+    auto& recurrent = io.state[si].at(1);
+
+    std::vector<double> sx((hist + seg.rows) * conv_ch);
+    for (std::uint64_t c = 0; c < conv_ch; ++c) {
+      for (std::uint64_t j = 0; j < hist; ++j) {
+        sx[(c * (hist + seg.rows)) + j] = history[(c * hist) + j];
+      }
+      for (std::uint64_t t = 0; t < seg.rows; ++t) {
+        sx[(c * (hist + seg.rows)) + hist + t] = xbc[((first + t) * conv_ch) + c];
+      }
+    }
+    for (std::uint64_t c = 0; c < conv_ch; ++c) {
+      for (std::uint64_t j = 0; j < hist; ++j) {
+        history[(c * hist) + j] =
+            Stored(format::Encoding::kF32, sx[(c * (hist + seg.rows)) + seg.rows + j]);
+      }
+    }
+
+    for (std::uint64_t t = 0; t < seg.rows; ++t) {
+      const std::uint64_t r = first + t;
+      std::vector<double> conv(conv_ch);
+      for (std::uint64_t c = 0; c < conv_ch; ++c) {
+        double s = 0.0;
+        for (std::uint64_t j = 0; j < d.conv; ++j) {
+          s += sx[(c * (hist + seg.rows)) + t + j] * static_cast<double>(conv_w[(c * d.conv) + j]);
+        }
+        if (d.conv_bias) {
+          s += static_cast<double>(weight(kConvBias)[c]);
+        }
+        conv[c] = Silu(s);
+      }
+
+      // Slices from conv: x_ssm [head_dim, heads], b_ssm [state_size, groups], c_ssm [state_size, groups]
+      const double* x_ssm = &conv[0];
+      const double* b_ssm = &conv[d_inner];
+      const double* c_ssm = &conv[d_inner + d.groups * d.state_size];
+
+      for (std::uint64_t h = 0; h < d.heads; ++h) {
+        const std::uint64_t gh = h % d.groups;
+        const double* q = &c_ssm[gh * d.state_size];
+        const double* k = &b_ssm[gh * d.state_size];
+        const double* v = &x_ssm[h * d.head_dim];
+
+        const double dt_val = Softplus(dt_raw[(r * d.heads) + h] + static_cast<double>(weight(kDtBias)[h]));
+        const double a_val = d.a_log ? -static_cast<double>(std::exp(weight(kA)[h]))
+                                     : static_cast<double>(weight(kA)[h]);
+        const double decay = std::exp(dt_val * a_val);
+        const double beta = Sigmoid(dt_val);
+
+        double* s = &recurrent[h * d.state_size * d.head_dim];
+        for (std::uint64_t i = 0; i < d.state_size * d.head_dim; ++i) s[i] *= decay;
+
+        for (std::uint64_t c = 0; c < d.head_dim; ++c) {
+          double kv = 0.0;
+          for (std::uint64_t i = 0; i < d.state_size; ++i) kv += s[i + (d.state_size * c)] * k[i];
+          const double delta = beta * (v[c] - kv);
+          for (std::uint64_t i = 0; i < d.state_size; ++i) s[i + (d.state_size * c)] += k[i] * delta;
+        }
+
+        double* o = &out[(r * d_inner) + (h * d.head_dim)];
+        const double scale = 1.0 / std::sqrt(static_cast<double>(d.state_size));
+        const double d_mult = static_cast<double>(weight(kD)[h]);
+        for (std::uint64_t c = 0; c < d.head_dim; ++c) {
+          double a_out = 0.0;
+          for (std::uint64_t i = 0; i < d.state_size; ++i) a_out += s[i + (d.state_size * c)] * q[i];
+          o[c] = a_out * scale + v[c] * d_mult;
+        }
+      }
+    }
+    for (double& val : recurrent) val = Stored(format::Encoding::kF32, val);
+    first += seg.rows;
+  }
+
+  RmsRows(out, d_inner, d.eps, weight(kNorm));
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    out[i] *= Silu(z[i]);
+  }
+  std::vector<double> projected = Product(weight(kOutput), d_inner, w, out);
+  if (d.placement == "sandwich") {
+    RmsRows(projected, w, d.eps, weight(kPostNorm));
+  }
+  if (d.placement == "pre" || d.placement == "sandwich") {
+    for (std::size_t i = 0; i < projected.size(); ++i) {
+      projected[i] += residual[i];
+    }
+  }
+  io.stream = std::move(projected);
+  return {};
+}
+
+}  // namespace
+
+const ComponentDef& AttentionMamba2() {
+  static const ComponentDef def{
+      .kind = "attention.mamba2",
+      .version = 1,
+      .params = kParams,
+      .roles = kRoles,
+      .shapes = Shapes,
+      .state = State,
+      .max_state_tensors = 2,
+      .splits = kSplits,
+      .emit = Emit,
+      .reference = Reference,
+      .commit = Commit,
+      .max_commit_saves = 4,
+  };
+  return def;
+}
+
+}  // namespace llmp::components::defs

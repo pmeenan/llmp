@@ -273,6 +273,25 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
       {}, {1, 1}, Seg(0, 3, 0, 256, 3), {},
       {{4, {-0.5F, 0.5F}}, {5, {-1.2F, 0.5F}}, {6, {-0.6F, 0.6F}}});
 
+  // attention.kda v1
+  add("attention.kda", 1, Site::kLayer, {.width = 64, .context = 4096, .streams = 4},
+      {P("conv", I(4)), P("eps", R(1e-6)), P("head_dim", I(16)), P("heads", I(4)),
+       P("f_rank", I(8)), P("g_rank", I(8))},
+      {}, {1, 1}, Seg(0, 3, 0, 256, 3));
+
+  // attention.mamba2 v1
+  add("attention.mamba2", 1, Site::kLayer, {.width = 64, .context = 4096, .streams = 4},
+      {P("conv", I(4)), P("eps", R(1e-6)), P("head_dim", I(16)), P("heads", I(4)),
+       P("state_size", I(16)), P("groups", I(2))},
+      {}, {1, 1}, Seg(0, 3, 0, 256, 3));
+
+  // attention.mla v1
+  add("attention.mla", 1, Site::kLayer, {.width = 64, .context = 4096},
+      {P("eps", R(1e-6)), P("heads", I(4)), P("q_lora_rank", I(16)), P("kv_lora_rank", I(16)),
+       P("qk_nope_dim", I(16)), P("qk_rope_dim", I(16)), P("v_dim", I(16)),
+       P("rope_base", R(10000.0))},
+      {}, {256, 256}, Seg(0, 3, 0, 256, 3));
+
   // 4. attention.mqa v1 (head_dim = 256, heads = 8, o_groups = 4 -> per = 512)
   add("attention.mqa", 1, Site::kLayer, {.width = 64, .context = 4096, .streams = 1},
       {P("cache", N("ring")), P("eps", R(1e-6)), P("head_dim", I(256)), P("heads", I(8)),
