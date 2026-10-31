@@ -11,7 +11,7 @@
 add_library(llmp_spec STATIC spec.cc expr.cc mapping.cc stored.cc image_spatial.cc image_family.cc
                              mappings/gemma2.cc mappings/gemma3.cc
                              mappings/gemma4.cc mappings/qwen38.cc mappings/dsv4.cc mappings/dense.cc
-                             mappings/qwen35.cc
+                             mappings/qwen35.cc mappings/nemotron_h.cc
                              mappings/qwen_image.cc mappings/qwen_image_vae.cc
                              mappings/ming_transformer.cc)
 target_include_directories(llmp_spec PUBLIC "${PROJECT_SOURCE_DIR}/src")

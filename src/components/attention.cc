@@ -66,7 +66,7 @@ namespace {
 using format::Encoding;
 
 constexpr std::array<std::string_view, 3> kPlacements{"sandwich", "pre", "bare"};
-constexpr std::array<std::string_view, 2> kRotations{"neox", "normal"};
+constexpr std::array<std::string_view, 3> kRotations{"neox", "normal", "none"};
 
 constexpr ParamSpec Flag(std::string_view name) {
   return {.name = name,

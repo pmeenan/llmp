@@ -706,5 +706,55 @@ TEST(ImportMlxNormalizeTest, RealStagedQwen35DenseAndMoeMlxCheckpointsNormalizeA
   }
 }
 
+TEST(ImportMlxNormalizeTest, RealStagedNemotronLightningNormalizesCleanly) {
+  const char* env_path = std::getenv("LLMP_MLX_NEMOTRON_SOURCE");
+  const std::filesystem::path path =
+      env_path != nullptr ? std::filesystem::path(env_path)
+                          : std::filesystem::path(
+                                "/mnt/llm/checkpoints/hf/TensorFold/"
+                                "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit@8bbcb5b6a46a4409d47832b6fdc2fcc9183c83e8");
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) {
+    GTEST_SKIP() << "no staged MLX Nemotron source: " << path;
+  }
+  auto checkpoint = ReadCheckpoint(path);
+  ASSERT_TRUE(checkpoint) << checkpoint.error().ToString();
+  EXPECT_EQ(checkpoint->container, "mlx");
+  EXPECT_EQ(checkpoint->architecture, "nemotron_h");
+  EXPECT_EQ(checkpoint->tensors.size(), 729U);
+
+  auto bound = NormalizationBound(*checkpoint);
+  ASSERT_TRUE(bound) << bound.error().ToString();
+
+  NormalizationLimits limits{bound->metadata_bytes, bound->work_units};
+  auto plan = Normalize(std::move(*checkpoint), limits);
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  EXPECT_EQ(plan->canonical().architecture, "nemotron_h");
+  EXPECT_EQ(plan->canonical().container, "mlx");
+  EXPECT_EQ(plan->canonical().tensors.size(), 729U);
+
+  ASSERT_EQ(plan->spec().stages.size(), 1U);
+  const auto& stage = plan->spec().stages[0];
+  EXPECT_EQ(stage.layers.size(), 52U);
+
+  unsigned mamba_count = 0;
+  unsigned attention_count = 0;
+  unsigned moe_count = 0;
+  for (const auto& layer : stage.layers) {
+    for (const auto& c : layer.components) {
+      if (c.kind == "attention.mamba2") {
+        ++mamba_count;
+      } else if (c.kind == "attention.dense") {
+        ++attention_count;
+      } else if (c.kind == "ffn.moe") {
+        ++moe_count;
+      }
+    }
+  }
+  EXPECT_EQ(mamba_count, 23U);
+  EXPECT_EQ(attention_count, 6U);
+  EXPECT_EQ(moe_count, 23U);
+}
+
 }  // namespace
 }  // namespace llmp::import

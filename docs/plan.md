@@ -2003,7 +2003,12 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       TensorFold is a same-format oracle and gated comparator (D-085)
       instead of cross-quantization information. Spike 42 adds Qwen3.5
       dense and MoE mapping across GGUF, HuggingFace and MLX containers
-      ([results](experiments/m35-qwen35-mlx-and-moe-mapping/README.md)).
+      ([results](experiments/m35-qwen35-mlx-and-moe-mapping/README.md));
+      Spike 43 adds the declarative `nemotron_h` hybrid Mamba2 + NoPE
+      attention + ungated squared-ReLU MoE mapping across GGUF,
+      safetensors and MLX containers, verified on the staged
+      `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit` checkpoint
+      ([results](experiments/m35-nemotron-h-mapping/README.md)).
 - [ ] **EmbeddingGemma 2 research addition** (owner, 2026-10-06): add
       Google's newly released multimodal embedding checkpoint to the
       [candidate list](m35-families.md#owner-requested-research-addition-embeddinggemma-2).

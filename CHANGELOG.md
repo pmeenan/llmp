@@ -24,6 +24,11 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Declarative `nemotron_h` hybrid Mamba2 + NoPE attention + squared-ReLU MoE mapping
+  (`src/spec/mappings/nemotron_h.{h,cc}`, `src/spec/mapping.cc`, `src/components/attention.cc`,
+  `tests/unit/spec_test.cc`, `tests/unit/import_mlx_normalize_test.cc`):
+  added `spec::mappings::NemotronHMapping()` supporting `nemotron_h`, `nemotron_h_moe`, and `nemotron_h_text` across GGUF, safetensors, and MLX containers with `kNemotronHLayerTypeCodes` (`'m'` `attention.mamba2`, `'a'` `attention.dense` with `rotation = "none"`, `'e'` `ffn.moe` with ungated `relu2`, `sigmoid_topk`, `router_bias`, and optional `latent_dim`, `'d'` `ffn.glu`), `backbone.layers.{layer}.mixer.*` and `switch_mlp.fc{1,2}` aliases, and verified against both synthetic multi-layer fixtures and the 52-layer, 729-tensor `TensorFold/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit` checkpoint on x86_64 and `spark-b`, completing Spike 43 ([evidence](docs/experiments/m35-nemotron-h-mapping/README.md)).
+
 - Stable Diffusion WebUI routes (`/sdapi/v1/{txt2img,img2img,sd-models,options}`), OpenRouter images in chat responses (`message.images` and `delta.images`, D-046), and OpenAI audio transcriptions (`POST /v1/audio/transcriptions`)
   (`src/runtime/api.{h,cc}`, `src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`, `src/runtime/api_server.{h,cc}`, `src/runtime/api_server_internal.h`, `tests/unit/api_test.cc`):
   added `ParseSdWebUiRequest`, `FormatSdWebUiResponse`, `FormatSdModelsJson`, and `FormatSdOptionsJson` serving Automatic1111 / SD WebUI endpoints over the shared image generation pipeline with pre-decode `InspectImageHeader` checks on `init_images` and `mask`; extended `CompletionJson` and added `ImageChunkJson` so `/v1/chat/completions` requests to an image model return generated images in `choices[0].message.images` or SSE `choices[0].delta.images`; and added `ParseAudioTranscriptionRequest`, `FormatAudioTranscriptionResponse`, and `Backend::TranscribeAudio` supporting `multipart/form-data` and `application/json`, pre-decode WAV header verification, 30-second windowing at 16 kHz mono, and `json`, `text`, `verbose_json`, `srt`, and `vtt` responses, completing Spike 41 ([evidence](docs/experiments/m35-sd-webui-transcriptions-and-chat-images/README.md)).

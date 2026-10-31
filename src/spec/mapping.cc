@@ -31,6 +31,7 @@
 #include "spec/mappings/gemma3.h"
 #include "spec/mappings/gemma4.h"
 #include "spec/mappings/ming_transformer.h"
+#include "spec/mappings/nemotron_h.h"
 #include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
 #include "spec/mappings/qwen_image_vae.h"
@@ -131,6 +132,16 @@ std::optional<std::uint32_t> Match(std::string_view pattern, std::string_view na
     layer = (layer * 10) + static_cast<std::uint32_t>(c - '0');
   }
   return layer < layers ? std::optional<std::uint32_t>(layer) : std::nullopt;
+}
+
+bool HasLayerType(const Mapping& m, char type) {
+  if (m.layer_types.contains(type)) return true;
+  return std::ranges::any_of(m.layer_type_codes,
+                             [&](const LayerTypeCode& code) { return code.type == type; });
+}
+
+bool TypesWithin(std::string_view types, const Mapping& m) {
+  return std::ranges::all_of(types, [&](char c) { return HasLayerType(m, c); });
 }
 
 bool TypesWithin(std::string_view types, std::string_view letters) {
@@ -948,7 +959,7 @@ std::expected<std::string, std::string> LayerTypes(const Mapping& m, const Value
         return Refuse(m.layer_type_key, std::format("not a value for each of {} layers", layers));
       }
       for (std::uint64_t il = 0; il < layers; ++il) {
-        if (!m.layer_types.contains((*str)[il])) {
+        if (!HasLayerType(m, (*str)[il])) {
           return Refuse(
               m.layer_type_key,
               std::format("layer {}'s '{}' is none of the mapping's layer types", il, (*str)[il]));
@@ -1392,7 +1403,7 @@ std::span<const Mapping* const> Mappings() {
       &mappings::LlamaMapping(),        &mappings::MistralMapping(),
       &mappings::Phi3Mapping(),         &mappings::CommandRMapping(),
       &mappings::Cohere2Mapping(),      &mappings::QwenImageVaeMapping(),
-      &mappings::MingTransformerMapping()};
+      &mappings::MingTransformerMapping(), &mappings::NemotronHMapping()};
   return all;
 }
 
@@ -1986,7 +1997,7 @@ Status ValidateMapping(const Mapping& m) {
       (!m.layer_type_key.empty() &&
        (!IsText(m.layer_type_key) ||
         !std::ranges::all_of(m.layer_type_codes, [&](const LayerTypeCode& c) {
-          return m.layer_types.contains(c.type) && (c.label.empty() || IsName(c.label)) &&
+          return HasLayerType(m, c.type) && (c.label.empty() || IsName(c.label)) &&
                  std::ranges::count(m.layer_type_codes, c.value, &LayerTypeCode::value) == 1;
         })))) {
     return Refuse(where, "a layer type key without codes of the mapping's types (each value once)");
@@ -2067,7 +2078,7 @@ Status ValidateMapping(const Mapping& m) {
                     "or count key off a layer");
     }
     if (s.site != Site::kLayer ? !s.layer_types.empty()
-                               : !TypesWithin(s.layer_types, m.layer_types)) {
+                               : !TypesWithin(s.layer_types, m)) {
       return Refuse(at, "layer types off a layer slot, or not the mapping's");
     }
     if ((!s.gate.empty() && !IsText(s.gate)) || (s.gate.empty() && s.gate_absent)) {
@@ -2123,7 +2134,7 @@ Status ValidateMapping(const Mapping& m) {
     }
     const std::string_view slot_types =
         slot->layer_types.empty() ? m.layer_types : slot->layer_types;
-    if (layered ? (!TypesWithin(t.layer_types, m.layer_types) ||
+    if (layered ? (!TypesWithin(t.layer_types, m) ||
                    !TypesWithin(t.layer_types, slot_types))
                 : !t.layer_types.empty()) {
       return Refuse(at, "layer types off a layer slot, or not the mapping's");
@@ -2236,7 +2247,7 @@ Status ValidateMapping(const Mapping& m) {
       return Refuse(at, "a slot the mapping does not have");
     }
     if (!r.layer_types.empty() &&
-        (slot->site != Site::kLayer || !TypesWithin(r.layer_types, m.layer_types))) {
+        (slot->site != Site::kLayer || !TypesWithin(r.layer_types, m))) {
       return Refuse(at, "layer types off a layer slot, or not the mapping's");
     }
     if (r.per_layer && (slot->site != Site::kLayer || r.key.empty() ||

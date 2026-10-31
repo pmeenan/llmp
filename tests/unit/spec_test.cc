@@ -35,6 +35,7 @@
 #include "spec/mappings/gemma3.h"
 #include "spec/mappings/gemma4.h"
 #include "spec/mappings/ming_transformer.h"
+#include "spec/mappings/nemotron_h.h"
 #include "spec/mappings/qwen38.h"
 #include "spec/mappings/qwen_image_vae.h"
 #include "spec/mappings/rules.h"
@@ -2427,6 +2428,95 @@ TEST(MappingTest, SynthesizeAndBuildStepForPhi3CommandRAndCohere2) {
     auto step = components::BuildStep(*spec, 0, shape, bindings);
     ASSERT_TRUE(step.has_value()) << step.error();
   }
+}
+
+TEST(MappingTest, SynthesizeNemotronHWithMambaAttentionAndMoeLayers) {
+  const auto add_tensor = [](spec::Source& s, std::string name,
+                             std::initializer_list<std::uint64_t> ne, bool experts = false) {
+    s.tensors.push_back({.name = std::move(name),
+                         .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf(ne)),
+                         .experts = experts});
+  };
+
+  spec::Source source{.architecture = "nemotron_h", .container = "gguf"};
+  add_tensor(source, "token_embd.weight", {64, 256});
+
+  // Layer 0: 'm' (mamba)
+  add_tensor(source, "blk.0.attn_norm.weight", {64});
+  add_tensor(source, "blk.0.ssm_in.weight", {64, 164});
+  add_tensor(source, "blk.0.ssm_conv1d.weight", {4, 96});
+  add_tensor(source, "blk.0.ssm_conv1d.bias", {96});
+  add_tensor(source, "blk.0.ssm_dt.bias", {4});
+  add_tensor(source, "blk.0.ssm_a", {4});
+  add_tensor(source, "blk.0.ssm_d", {4});
+  add_tensor(source, "blk.0.ssm_norm.weight", {64});
+  add_tensor(source, "blk.0.ssm_out.weight", {64, 64});
+
+  // Layer 1: 'a' (attention)
+  add_tensor(source, "blk.1.attn_norm.weight", {64});
+  add_tensor(source, "blk.1.attn_q.weight", {64, 64});
+  add_tensor(source, "blk.1.attn_k.weight", {64, 32});
+  add_tensor(source, "blk.1.attn_v.weight", {64, 32});
+  add_tensor(source, "blk.1.attn_output.weight", {64, 64});
+
+  // Layer 2: 'e' (moe)
+  add_tensor(source, "blk.2.attn_norm.weight", {64});
+  add_tensor(source, "blk.2.ffn_gate_inp.weight", {64, 8});
+  add_tensor(source, "blk.2.exp_probs_b.bias", {8});
+  add_tensor(source, "blk.2.ffn_up_shexp.weight", {64, 128});
+  add_tensor(source, "blk.2.ffn_down_shexp.weight", {128, 64});
+  add_tensor(source, "blk.2.ffn_up_exps.weight", {64, 128, 8}, true);
+  add_tensor(source, "blk.2.ffn_down_exps.weight", {128, 64, 8}, true);
+
+  // final norm and output
+  add_tensor(source, "output_norm.weight", {64});
+  add_tensor(source, "output.weight", {64, 256});
+
+  const std::vector<SourceValue> values{
+      {.key = "nemotron_h.block_count", .value = std::int64_t{3}},
+      {.key = "nemotron_h.context_length", .value = std::int64_t{8192}},
+      {.key = "nemotron_h.embedding_length", .value = std::int64_t{64}},
+      {.key = "nemotron_h.layer_types", .value = std::vector<std::int64_t>{0, 1, 2}},
+      {.key = "nemotron_h.attention.layer_norm_rms_epsilon", .value = 1e-5},
+      {.key = "nemotron_h.ssm.time_step_rank", .value = std::int64_t{4}},
+      {.key = "nemotron_h.ssm.head_dim", .value = std::int64_t{16}},
+      {.key = "nemotron_h.ssm.state_size", .value = std::int64_t{16}},
+      {.key = "nemotron_h.ssm.group_count", .value = std::int64_t{1}},
+      {.key = "nemotron_h.ssm.conv_kernel", .value = std::int64_t{4}},
+      {.key = "nemotron_h.attention.head_count", .value = std::int64_t{4}},
+      {.key = "nemotron_h.attention.head_count_kv", .value = std::int64_t{2}},
+      {.key = "nemotron_h.attention.key_length", .value = std::int64_t{16}},
+      {.key = "nemotron_h.attention.value_length", .value = std::int64_t{16}},
+      {.key = "nemotron_h.expert_count", .value = std::int64_t{8}},
+      {.key = "nemotron_h.expert_used_count", .value = std::int64_t{2}},
+      {.key = "nemotron_h.expert_feed_forward_length", .value = std::int64_t{128}},
+      {.key = "nemotron_h.expert_shared_feed_forward_length", .value = std::int64_t{128}},
+      {.key = "nemotron_h.hidden_act", .value = std::string("relu2")},
+      {.key = "nemotron_h.ssm.hidden_act", .value = std::string("silu")},
+      {.key = "nemotron_h.mamba_ssm_dtype", .value = std::string("float32")},
+      {.key = "nemotron_h.expert_group_count", .value = std::int64_t{1}},
+      {.key = "nemotron_h.expert_group_used_count", .value = std::int64_t{1}},
+      {.key = "nemotron_h.expert_shared_count", .value = std::int64_t{1}},
+      {.key = "nemotron_h.expert_weights_norm", .value = true},
+      {.key = "nemotron_h.expert_weights_scale", .value = 1.0},
+  };
+
+  const auto spec = Synthesize(mappings::NemotronHMapping(), source, values);
+  ASSERT_TRUE(spec.has_value()) << spec.error();
+  EXPECT_EQ(spec->stages.size(), 1U);
+  EXPECT_EQ(spec->stages[0].layers.size(), 3U);
+
+  // Validate the model spec
+  const auto valid = Validate(*spec);
+  EXPECT_TRUE(valid.has_value()) << (valid ? "" : valid.error());
+
+  // Validate against component catalog
+  const auto valid_comp = components::ValidateSpec(*spec, source.tensors);
+  EXPECT_TRUE(valid_comp.has_value()) << (valid_comp ? "" : valid_comp.error());
+
+  EXPECT_EQ(spec->stages[0].layers[0].components[0].kind, "attention.mamba2");
+  EXPECT_EQ(spec->stages[0].layers[1].components[0].kind, "attention.dense");
+  EXPECT_EQ(spec->stages[0].layers[2].components[0].kind, "ffn.moe");
 }
 
 }  // namespace

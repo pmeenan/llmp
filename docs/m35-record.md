@@ -1099,6 +1099,16 @@ Implemented M3.5 plan items for Stable Diffusion WebUI compatibility routes, Ope
 - **Verified in unit tests (`tests/unit/api_test.cc`):**
   All 195/195 tests in `api_test` passed (`ServerTest.StableDiffusionWebUiRoutes`, `ServerTest.ChatCompletionsImageModelNonStreamingAndStreaming`, `ServerTest.AudioTranscriptionsRoutesAndWindowing`, `ServerTest.RefusesBeforeAnyWork`).
 
+## Nemotron-H hybrid Mamba2, NoPE attention and squared-ReLU MoE mapping (2026-10-31, Spike 43)
+
+Implemented M3.5 plan items for the declarative `nemotron_h` family mapping across GGUF, safetensors, and MLX containers (`docs/plan.md` lines 2000–2007, `docs/m35-families.md` lines 203–228; Spike 43; `docs/decisions.md` D-085, D-107) ([details](experiments/m35-nemotron-h-mapping/README.md), prospective protocol `/tmp/protocol-m35-nemotron-h-mapping.md`, SHA-256 `7934e60bdb241992433fa091274a804409742705cd4dafd7447c55935f33d7e9`):
+- **Declarative `nemotron_h` Mapping (`src/spec/mappings/nemotron_h.{h,cc}`, `src/spec/mapping.cc`, `src/spec/CMakeLists.txt`):**
+  Added `NemotronHMapping()` admitting `"nemotron_h"`, `"nemotron_h_moe"`, and `"nemotron_h_text"` across `"gguf"`, `"safetensors"`, and `"mlx"` containers with `kNemotronHLayerTypeCodes` (`0:'m'` `attention.mamba2`, `1:'a'` `attention.dense` with `rotation = "none"` and `rope_dims = 0`, `2:'e'` `ffn.moe` with `activation = "relu2"`, `ungated = true`, `router = "sigmoid_topk"`, `router_bias = true`, and optional `latent_dim`, `3:'d'` `ffn.glu` with `relu2` `ungated`), `ssm.a_neg_exp` fold rules, `backbone.layers.{layer}.mixer.*` and `switch_mlp.fc{1,2}` tensor aliases, and complete metadata classification.
+- **NoPE Rotation & Custom Layer Type Code Validation (`src/components/attention.cc`, `src/spec/mapping.cc`):**
+  Added `"none"` to `kRotations` in `src/components/attention.cc` for declarative NoPE attention and extended `HasLayerType` / `TypesWithin` in `src/spec/mapping.cc` to recognize layer type characters declared in `mapping.layer_type_codes`.
+- **Verified on x86_64 and `spark-b` (`tests/unit/spec_test.cc`, `tests/unit/import_mlx_normalize_test.cc`):**
+  `MappingTest.SynthesizeNemotronHWithMambaAttentionAndMoeLayers`, `ImportMlxNormalizeModelsTest.RealStagedNemotronLightningNormalizesCleanly` (normalizing all 52 layers — 23 Mamba2, 23 MoE, 6 Attention — and all 729 tensors of `TensorFold/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit`), and all 33/33 `MappingTest`, 8/8 `ImportMlxNormalizeTest`, and 35/35 `ImportNormalizeTest` suites passed on x86_64 and `spark-b`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,
