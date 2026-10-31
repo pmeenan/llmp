@@ -232,18 +232,131 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
       return std::optional<Quantization>(std::move(q));
     }
     if (m == "compressed-tensors") {
-      if (StringMember(object, "format") == "dense") {
+      const auto fmt = StringMember(object, "format");
+      if (fmt == "dense") {
         return std::optional<Quantization>();
       }
-      return Refuse(Rule::kUnsupported,
-                    "a compressed-tensors format the reader cannot describe (its NVFP4 global "
-                    "scale is the reciprocal of NVFP4's tensor scale, which needs a fold)");
+      if (fmt == "nvfp4-pack-quantized") {
+        auto exclude = Patterns(object);
+        if (!exclude) return std::unexpected(exclude.error());
+        Quantization q{
+            .method = "compressed-tensors",
+            .algorithm = "nvfp4-pack-quantized",
+            .scheme = QuantScheme::kCompressedNvfp4,
+            .exclude = std::move(*exclude),
+        };
+        return std::optional<Quantization>(std::move(q));
+      }
+      if (fmt == "pack-quantized") {
+        const auto cfg_groups = object.find("config_groups");
+        if (!cfg_groups || !cfg_groups->is_object() || cfg_groups->size() == 0) {
+          return Refuse(Rule::kConfig, "compressed-tensors pack-quantized requires config_groups");
+        }
+        const json::Value first_grp = cfg_groups->member(0);
+        if (!first_grp.is_object()) {
+          return Refuse(Rule::kConfig, "compressed-tensors config group must be an object");
+        }
+        const auto weights_obj = first_grp.find("weights");
+        if (!weights_obj || !weights_obj->is_object()) {
+          return Refuse(Rule::kConfig, "compressed-tensors config group missing weights");
+        }
+        const auto num_bits = weights_obj->find("num_bits");
+        if (!num_bits || !num_bits->int64() ||
+            (*num_bits->int64() != 4 && *num_bits->int64() != 8)) {
+          return Refuse(Rule::kConfig, "compressed-tensors pack-quantized num_bits must be 4 or 8");
+        }
+        const auto grp_size = weights_obj->find("group_size");
+        if (!grp_size || !grp_size->int64() ||
+            (*grp_size->int64() != 32 && *grp_size->int64() != 64 && *grp_size->int64() != 128)) {
+          return Refuse(Rule::kConfig,
+                        "compressed-tensors pack-quantized group_size must be 32, 64, or 128");
+        }
+        const auto strategy = StringMember(*weights_obj, "strategy");
+        if (strategy && *strategy != "group") {
+          return Refuse(Rule::kUnsupported,
+                        "compressed-tensors pack-quantized strategy must be group");
+        }
+        auto exclude = Patterns(object);
+        if (!exclude) return std::unexpected(exclude.error());
+        Quantization q{
+            .method = "compressed-tensors",
+            .algorithm = "pack-quantized",
+            .scheme = QuantScheme::kCompressedPack,
+            .exclude = std::move(*exclude),
+            .bits = static_cast<std::uint8_t>(*num_bits->int64()),
+            .group_size = static_cast<std::uint32_t>(*grp_size->int64()),
+            .zero_point = true,
+        };
+        return std::optional<Quantization>(std::move(q));
+      }
+      return Refuse(Rule::kUnsupported, "a compressed-tensors format the reader cannot describe");
     }
-    if (m == "awq" || m == "gptq") {
-      return Refuse(Rule::kUnsupported,
-                    "an AWQ or GPTQ quantization: the affine encoding with zero points, but "
-                    "packed across output columns (AWQ in its own nibble order), which no "
-                    "layout describes yet");
+    if (m == "awq") {
+      std::int64_t bits = 0;
+      if (const auto b = object.find("bits"); b && b->int64()) {
+        bits = *b->int64();
+      } else if (const auto wb = object.find("w_bit"); wb && wb->int64()) {
+        bits = *wb->int64();
+      }
+      if (bits != 4) {
+        return Refuse(Rule::kUnsupported, "AWQ bits must be 4");
+      }
+      std::int64_t grp = 0;
+      if (const auto g = object.find("group_size"); g && g->int64()) {
+        grp = *g->int64();
+      } else if (const auto qg = object.find("q_group_size"); qg && qg->int64()) {
+        grp = *qg->int64();
+      }
+      if (grp != 32 && grp != 64 && grp != 128) {
+        return Refuse(Rule::kUnsupported, "AWQ group_size must be 32, 64, or 128");
+      }
+      if (const auto zp = object.find("zero_point"); zp && zp->is_bool() && !zp->boolean()) {
+        return Refuse(Rule::kUnsupported, "AWQ requires zero_point true");
+      }
+      if (const auto v = StringMember(object, "version"); v && *v != "gemm") {
+        return Refuse(Rule::kUnsupported, "AWQ version must be gemm");
+      }
+      auto exclude = Patterns(object);
+      if (!exclude) return std::unexpected(exclude.error());
+      Quantization q{
+          .method = "awq",
+          .algorithm = "gemm",
+          .scheme = QuantScheme::kAwq,
+          .exclude = std::move(*exclude),
+          .bits = 4,
+          .group_size = static_cast<std::uint32_t>(grp),
+          .zero_point = true,
+      };
+      return std::optional<Quantization>(std::move(q));
+    }
+    if (m == "gptq") {
+      const auto b = object.find("bits");
+      if (!b || !b->int64() || (*b->int64() != 4 && *b->int64() != 8)) {
+        return Refuse(Rule::kUnsupported, "GPTQ bits must be 4 or 8");
+      }
+      const auto g = object.find("group_size");
+      if (!g || !g->int64() || (*g->int64() != 32 && *g->int64() != 64 && *g->int64() != 128)) {
+        return Refuse(Rule::kUnsupported, "GPTQ group_size must be 32, 64, or 128");
+      }
+      if (const auto da = object.find("desc_act"); da && da->is_bool() && da->boolean()) {
+        return Refuse(Rule::kUnsupported, "GPTQ desc_act runtime permutation is not supported");
+      }
+      const bool gptq_v2 = (StringMember(object, "checkpoint_format") == "gptq_v2" ||
+                            StringMember(object, "format") == "gptq_v2");
+      auto exclude = Patterns(object);
+      if (!exclude) return std::unexpected(exclude.error());
+      Quantization q{
+          .method = "gptq",
+          .algorithm = gptq_v2 ? "gptq_v2" : "gptq",
+          .scheme = QuantScheme::kGptq,
+          .exclude = std::move(*exclude),
+          .bits = static_cast<std::uint8_t>(*b->int64()),
+          .group_size = static_cast<std::uint32_t>(*g->int64()),
+          .zero_point = true,
+          .desc_act = false,
+          .gptq_v2 = gptq_v2,
+      };
+      return std::optional<Quantization>(std::move(q));
     }
     if (m == "exl3") {
       return Refuse(Rule::kUnsupported, "an EXL3 quantization, which the EXL3 reader reads");
@@ -554,8 +667,7 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     const std::string_view name = t.name;
     if (name.ends_with(".weight_scale.nvfp4_csf_fixed") ||
         name.ends_with(".weight_scale.mxfp4_csf_fixed") ||
-        name.ends_with(".scale.mxfp4_csf_fixed") ||
-        name.ends_with(".scale.nvfp4_csf_fixed")) {
+        name.ends_with(".scale.mxfp4_csf_fixed") || name.ends_with(".scale.nvfp4_csf_fixed")) {
       return Refuse(Rule::kQuantization, "a quantized weight with an empty part");
     }
     if (name.ends_with(".weight_scale.nvfp4_csf_exceptions") ||
@@ -569,16 +681,344 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     }
     const bool scale = name.ends_with(kScale) || name.ends_with(".weight_scale") ||
                        name.ends_with(".weight_scale_inv") || name.ends_with(".weight_scale_2");
-    const bool weight = name.ends_with(".weight") &&
-                        (find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale") ||
-                         find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale_inv") ||
-                         find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale.nvfp4_csf_fixed") ||
-                         find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale.mxfp4_csf_fixed") ||
-                         find(std::string(name.substr(0, name.size() - 7)) + ".scale.mxfp4_csf_fixed") ||
-                         find(std::string(name.substr(0, name.size() - 7)) + ".scale.nvfp4_csf_fixed"));
-    if (scale || weight) {
+    const bool weight =
+        name.ends_with(".weight") &&
+        (find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale") ||
+         find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale_inv") ||
+         find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale.nvfp4_csf_fixed") ||
+         find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale.mxfp4_csf_fixed") ||
+         find(std::string(name.substr(0, name.size() - 7)) + ".scale.mxfp4_csf_fixed") ||
+         find(std::string(name.substr(0, name.size() - 7)) + ".scale.nvfp4_csf_fixed"));
+    const bool awq_gptq_part =
+        name.ends_with(".weight_packed") || name.ends_with(".weight_global_scale") ||
+        name.ends_with(".qweight") || name.ends_with(".scales") || name.ends_with(".qzeros") ||
+        name.ends_with(".weight_zero_point") || name.ends_with(".g_idx") || name == "g_idx";
+    if (scale || weight || awq_gptq_part) {
       return Refuse(Rule::kQuantization, "a quantized weight with an empty part");
     }
+  }
+
+  if (q.scheme == QuantScheme::kCompressedNvfp4) {
+    std::uint64_t budget = kMatchBudget;
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+      const std::string_view name = tensors[i].name;
+      constexpr std::string_view kSuffix = ".weight_packed";
+      if (!name.ends_with(kSuffix) || name.size() <= kSuffix.size()) {
+        continue;
+      }
+      const std::string module(name.substr(0, name.size() - kSuffix.size()));
+      const auto covered = Configured(q, module, budget);
+      if (!covered) {
+        return Refuse(Rule::kBounds, "quantization exclusions beyond the reader's matching budget");
+      }
+      if (!covered->scheme) {
+        continue;
+      }
+      const auto scale_idx = find(module + ".weight_scale");
+      const auto s2_idx = find(module + ".weight_global_scale");
+      if (!scale_idx || !s2_idx) {
+        return RefuseTensor(
+            Rule::kQuantization,
+            "compressed-tensors nvfp4 missing weight_scale or weight_global_scale companion",
+            tensors[i], i);
+      }
+      Tensor& w = tensors[i];
+      Tensor& s = tensors[*scale_idx];
+      Tensor& s2 = tensors[*s2_idx];
+      if (w.dtype != "U8" || s.dtype != "F8_E4M3") {
+        return RefuseTensor(Rule::kQuantization,
+                            "NVFP4 codes that are not U8 or block scales that are not F8_E4M3", w,
+                            i);
+      }
+      if ((s2.dtype != "F32" && s2.dtype != "BF16" && s2.dtype != "F16") || Elements(s2) != 1 ||
+          s2.dims.size() > 1) {
+        return RefuseTensor(Rule::kQuantization,
+                            "an NVFP4 tensor scale that is not one F32, BF16 or F16 value", s2,
+                            *s2_idx);
+      }
+      if (w.dims.size() != 2 || s.dims.size() != 2) {
+        return RefuseTensor(Rule::kQuantization,
+                            "a scaled weight or its scales of other than two dimensions", w, i);
+      }
+      const std::uint64_t n = w.dims[0];
+      const std::uint64_t k = w.dims[1] * 2;
+      if (k % 16 != 0 || s.dims[0] != n || s.dims[1] != k / 16) {
+        return RefuseTensor(
+            Rule::kQuantization,
+            "a scaled weight's physical dimensions disagree with its block geometry", w, i);
+      }
+      format::TensorFormat f{
+          .encoding = Encoding::kNvfp4,
+          .params = {.tensor_scale = true},
+          .layout = format::Layout::kSplit,
+          .shape = {.ne = {k, n, 1, 1}, .rank = 2},
+      };
+      const auto parts = format::PartsOf(f);
+      if (!parts) {
+        return RefuseTensor(Rule::kQuantization, "a scaled weight whose rows are not whole blocks",
+                            w, i);
+      }
+      if (parts->Find(PartRole::kCodes)->bytes != w.extent.bytes ||
+          parts->Find(PartRole::kBlockScales)->bytes != s.extent.bytes) {
+        return RefuseTensor(Rule::kQuantization,
+                            "a scaled weight's parts are not the sizes its format gives them", w,
+                            i);
+      }
+      const std::uint64_t s2_bytes = s2.dtype == "F32" ? 4U : 2U;
+      if (s2.extent.bytes != s2_bytes) {
+        return RefuseTensor(Rule::kQuantization,
+                            "a scaled weight's parts are not the sizes its format gives them", s2,
+                            *s2_idx);
+      }
+      w.name = module + ".weight";
+      w.format = f;
+      w.part = PartRole::kCodes;
+      w.experts = false;
+
+      s.format = f;
+      s.part = PartRole::kBlockScales;
+      s.experts = false;
+
+      s2.name = module + ".weight_scale_2";
+      s2.format = f;
+      s2.part = PartRole::kTensorScale;
+      s2.experts = false;
+      s2.scalar_storage = format::EncodingOfDtype(s2.dtype);
+      s2.scalar_fold = ScalarFold::kReciprocal;
+    }
+    return {};
+  }
+
+  if (q.scheme == QuantScheme::kAwq || q.scheme == QuantScheme::kGptq ||
+      q.scheme == QuantScheme::kCompressedPack) {
+    std::uint64_t budget = kMatchBudget;
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+      const std::string_view name = tensors[i].name;
+      std::string module;
+      if (name.ends_with(".qweight") && name.size() > 8) {
+        module = std::string(name.substr(0, name.size() - 8));
+      } else if (name.ends_with(".weight_packed") && name.size() > 14) {
+        module = std::string(name.substr(0, name.size() - 14));
+      } else {
+        continue;
+      }
+      const auto covered = Configured(q, module, budget);
+      if (!covered) {
+        return Refuse(Rule::kBounds, "quantization exclusions beyond the reader's matching budget");
+      }
+      if (!covered->scheme) {
+        continue;
+      }
+      std::optional<std::size_t> scale_idx = find(module + ".scales");
+      if (!scale_idx) {
+        scale_idx = find(module + ".weight_scale");
+      }
+      if (!scale_idx) {
+        return RefuseTensor(Rule::kQuantization, "quantized weight missing scale companion",
+                            tensors[i], i);
+      }
+      std::optional<std::size_t> zero_idx = find(module + ".qzeros");
+      if (!zero_idx) {
+        zero_idx = find(module + ".weight_zero_point");
+      }
+      if (!zero_idx) {
+        return RefuseTensor(Rule::kQuantization, "quantized weight missing zero companion",
+                            tensors[i], i);
+      }
+      std::optional<std::size_t> g_idx = find(module + ".g_idx");
+
+      Tensor& w = tensors[i];
+      Tensor& s = tensors[*scale_idx];
+      Tensor& z = tensors[*zero_idx];
+
+      if (w.dims.size() != 2 || s.dims.size() != 2 || z.dims.size() != 2) {
+        return RefuseTensor(Rule::kQuantization,
+                            "a quantized weight or companions of other than two dimensions", w, i);
+      }
+
+      std::uint64_t K = 0;
+      std::uint64_t N = 0;
+      const std::uint32_t group = q.group_size;
+      std::uint8_t bits = q.bits;
+      AffinePackKind w_kind = AffinePackKind::kAwqCodes;
+      AffinePackKind s_kind = AffinePackKind::kTransposeScales;
+      AffinePackKind z_kind = AffinePackKind::kAwqZeros;
+      bool s_needs_transpose = true;
+      bool gptq_v1_offset = false;
+
+      if (q.scheme == QuantScheme::kAwq) {
+        if (w.dtype != "I32" || z.dtype != "I32") {
+          return RefuseTensor(Rule::kQuantization, "AWQ weights and zeros must be I32", w, i);
+        }
+        K = w.dims[0];
+        N = w.dims[1] * 8;
+        bits = 4;
+        w_kind = AffinePackKind::kAwqCodes;
+        s_kind = AffinePackKind::kTransposeScales;
+        z_kind = AffinePackKind::kAwqZeros;
+      } else if (q.scheme == QuantScheme::kGptq) {
+        if (w.dtype != "I32" || z.dtype != "I32") {
+          return RefuseTensor(Rule::kQuantization, "GPTQ weights and zeros must be I32", w, i);
+        }
+        const std::uint64_t pack = 32U / bits;
+        K = w.dims[0] * pack;
+        N = w.dims[1];
+        w_kind = AffinePackKind::kGptqCodes;
+        s_kind = AffinePackKind::kTransposeScales;
+        z_kind = AffinePackKind::kGptqZeros;
+        gptq_v1_offset = !q.gptq_v2;
+      } else {
+        // kCompressedPack
+        if (w.dtype != "I32") {
+          return RefuseTensor(Rule::kQuantization,
+                              "compressed-tensors pack-quantized weight must be I32", w, i);
+        }
+        const std::uint64_t pack = 32U / bits;
+        const std::uint64_t G = s.dims[0] < s.dims[1] ? s.dims[0] : s.dims[1];
+        if (s.dims[0] == G && w.dims[0] == G * (group / pack)) {
+          K = w.dims[0] * pack;
+          N = w.dims[1];
+          w_kind = AffinePackKind::kGptqCodes;
+          s_kind = AffinePackKind::kTransposeScales;
+          s_needs_transpose = true;
+        } else if (s.dims[1] == G && w.dims[1] == G * (group / pack)) {
+          N = w.dims[0];
+          K = w.dims[1] * pack;
+          w_kind = AffinePackKind::kRowPackedCodes;
+          s_needs_transpose = false;
+        } else {
+          return RefuseTensor(
+              Rule::kQuantization,
+              "compressed-tensors pack-quantized weight and scale dimensions mismatch", w, i);
+        }
+        z_kind = AffinePackKind::kGptqZeros;
+        gptq_v1_offset = false;
+      }
+
+      if (K == 0 || N == 0 || group == 0 || K % group != 0) {
+        return RefuseTensor(Rule::kQuantization,
+                            "a quantized weight's dimensions disagree with group geometry", w, i);
+      }
+      const std::uint64_t G = K / group;
+
+      format::AffineScale scale_type = format::AffineScale::kNone;
+      std::uint8_t scale_bytes = 2;
+      if (s.dtype == "BF16") {
+        scale_type = format::AffineScale::kBF16;
+        scale_bytes = 2;
+      } else if (s.dtype == "F16") {
+        scale_type = format::AffineScale::kF16;
+        scale_bytes = 2;
+      } else if (s.dtype == "F32") {
+        scale_type = format::AffineScale::kF32;
+        scale_bytes = 4;
+      } else {
+        return RefuseTensor(Rule::kQuantization, "unsupported scale dtype for affine quantization",
+                            s, *scale_idx);
+      }
+
+      if (s_needs_transpose) {
+        if (s.dims[0] != G || s.dims[1] != N) {
+          return RefuseTensor(Rule::kQuantization,
+                              "quantized scale dimensions disagree with K and N", s, *scale_idx);
+        }
+      } else {
+        if (s.dims[0] != N || s.dims[1] != G) {
+          return RefuseTensor(Rule::kQuantization,
+                              "quantized scale dimensions disagree with K and N", s, *scale_idx);
+        }
+      }
+
+      if (q.scheme == QuantScheme::kAwq) {
+        if (z.dims[0] != G || z.dims[1] != N / 8) {
+          return RefuseTensor(Rule::kQuantization, "AWQ zero dimensions disagree with G and N", z,
+                              *zero_idx);
+        }
+      } else {
+        const std::uint64_t pack = 32U / bits;
+        if (z.dims[0] != G || z.dims[1] != N / pack) {
+          return RefuseTensor(Rule::kQuantization,
+                              "quantized zero dimensions disagree with G and N", z, *zero_idx);
+        }
+      }
+
+      if (g_idx) {
+        const Tensor& gt = tensors[*g_idx];
+        if (gt.dtype != "I32" || Elements(gt) != K || gt.extent.bytes != K * 4) {
+          return RefuseTensor(Rule::kQuantization, "GPTQ g_idx extent does not match K elements",
+                              gt, *g_idx);
+        }
+      }
+
+      format::TensorFormat f{
+          .encoding = format::Encoding::kAffine,
+          .params =
+              {
+                  .bits = bits,
+                  .group = group,
+                  .scale = scale_type,
+                  .zero_point = true,
+              },
+          .layout = format::Layout::kSplit,
+          .shape = {.ne = {K, N, 1, 1}, .rank = 2},
+      };
+
+      const auto parts = format::PartsOf(f);
+      if (!parts) {
+        return RefuseTensor(Rule::kQuantization, "invalid affine format", w, i);
+      }
+
+      w.name = module + ".weight";
+      w.dims = {N, K * bits / 8};
+      w.dtype = "U8";
+      w.format = f;
+      w.part = format::PartRole::kCodes;
+      w.experts = false;
+      w.affine_pack = AffinePackInfo{
+          .kind = w_kind,
+          .k = K,
+          .n = N,
+          .group = group,
+          .bits = bits,
+          .scale_bytes = scale_bytes,
+          .gptq_v1_offset = gptq_v1_offset,
+          .g_idx_tensor_index = g_idx,
+      };
+
+      s.name = module + ".weight_scale";
+      s.dims = {N, G};
+      s.format = f;
+      s.part = format::PartRole::kBlockScales;
+      s.experts = false;
+      if (s_needs_transpose) {
+        s.affine_pack = AffinePackInfo{
+            .kind = s_kind,
+            .k = K,
+            .n = N,
+            .group = group,
+            .bits = bits,
+            .scale_bytes = scale_bytes,
+            .gptq_v1_offset = gptq_v1_offset,
+        };
+      }
+
+      z.name = module + ".weight_zero";
+      z.dims = {N, ((G * bits) + 7) / 8};
+      z.dtype = "U8";
+      z.format = f;
+      z.part = format::PartRole::kZeros;
+      z.experts = false;
+      z.affine_pack = AffinePackInfo{
+          .kind = z_kind,
+          .k = K,
+          .n = N,
+          .group = group,
+          .bits = bits,
+          .scale_bytes = scale_bytes,
+          .gptq_v1_offset = gptq_v1_offset,
+      };
+    }
+    return {};
   }
   // An NVFP4 weight without a tensor scale of its own takes its nearest
   // ancestor module's, when that module has one and no block scales (a
@@ -667,9 +1107,8 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
         }
         exc_index = *found_exc;
       } else {
-        const auto sk = std::ranges::find_if(skipped, [&](const auto& s) {
-          return s.name == exc_name;
-        });
+        const auto sk =
+            std::ranges::find_if(skipped, [&](const auto& s) { return s.name == exc_name; });
         if (sk != skipped.end()) {
           if (sk->dims.size() != 1 || sk->dims[0] != 0) {
             return Refuse(Rule::kQuantization, "a quantized weight with an empty part");
@@ -704,7 +1143,8 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     if (is_csf) {
       const Tensor& w = tensors[*weight];
       if (w.dims.size() != 2) {
-        return RefuseTensor(Rule::kQuantization, "a scaled weight of other than two dimensions", w, *weight);
+        return RefuseTensor(Rule::kQuantization, "a scaled weight of other than two dimensions", w,
+                            *weight);
       }
       const std::uint64_t rows = w.dims[0];
       std::uint64_t cols = 0;
@@ -733,7 +1173,8 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
       const std::uint64_t expected_fixed =
           (codec == CsfCodec::kNvfp4Csf) ? (rows + (rows * cols) / 2) : (rows + (rows * cols) / 8);
       if (tensors[i].extent.bytes != expected_fixed) {
-        return Refuse(Rule::kQuantization, "a CSF scale tensor extent disagrees with its compressed size");
+        return Refuse(Rule::kQuantization,
+                      "a CSF scale tensor extent disagrees with its compressed size");
       }
       tensors[i].csf = CsfScaleInfo{.codec = codec, .exceptions_tensor_index = exc_index};
       tensors[i].dims = {rows, cols};

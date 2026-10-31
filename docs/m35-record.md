@@ -1003,6 +1003,16 @@ Implemented M3.5 plan items for the Jev / SystemOne decision route `POST /v1/sys
 - **Verified in unit tests (`tests/unit/api_test.cc`):**
   12/12 new `SystemOne*` unit tests and all 185/185 tests in `api_test` passed.
 
+## AWQ, GPTQ and `compressed-tensors` native importer support (2026-10-31, Spike 30)
+
+Implemented M3.5 plan items for AWQ, GPTQ (v1 and v2, 4-bit and 8-bit), and `compressed-tensors` (`nvfp4-pack-quantized` and `pack-quantized`) native importer support (`docs/plan.md` lines 1992–1999; Spike 30; `docs/decisions.md` D-108, D-109) ([details](experiments/m35-awq-gptq-compressed-tensors-import/README.md), prospective protocol `/tmp/protocol-m35-awq-gptq-compressed-tensors-import.md`, SHA-256 `3621f6e9995c54c1f712f202bb8a1bed7b50d413f1014256252413062eecaca8`):
+- **Streaming Route Unpackers & Reciprocal Scalar Fold (`src/import/route.{h,cc}`, `src/import/transforms.{h,cc}`, `src/import/checkpoint.{h,cc}`):**
+  Added `PartRoutePlan::AffineUnpack` unpacking AWQ interleaved 4-bit nibbles (`kAwqCodes`, `kAwqZeros`), GPTQ 4-bit/8-bit column-packed (`kGptqCodes`) and row-packed (`kRowPackedCodes`) weights, GPTQ v1/v2 zero-points (`kGptqZeros` with `+1` offset for v1), and `[K/group, N] -> [N, K/group]` scale matrices (`kTransposeScales`) into canonical split `Encoding::kAffine` parts (`kCodes`, `kBlockScales`, `kZeros`) with optional head permutation; added `ScalarFold::kReciprocal` (`1.0f / val`) for `compressed-tensors` `nvfp4-pack-quantized` `weight_global_scale` (`s_2 = 1 / weight_global_scale`) and zero-point support in `HeadPermutationPlan::Make`.
+- **HF Quantization Recognition, Pairing & Static `g_idx` Provenance (`src/import/readers/hf_quant.{h,cc}`, `src/import/normalize.cc`, `src/import/indexed_parts.cc`):**
+  Added `kAwq`, `kGptq`, `kCompressedNvfp4`, and `kCompressedPack` to `QuantScheme`; paired `.qweight`/`.weight_packed`, `.scales`/`.weight_scale`, `.qzeros`/`.weight_zero_point`, and `.weight_global_scale`; validated GPTQ `g_idx` static group order (`g_idx[k] == k / group_size`), hashing `g_idx` into `plan.semantic_` and refusing non-static `g_idx` permutations with `Rule::kUnsupported`.
+- **Verified in unit tests (`transforms_test`, `import_route_test`, `import_test`):**
+  14/14 in `transforms_test`, 16/16 in `import_route_test` (including exact `kernels::reference::DecodeRows` parity for AWQ, GPTQ v1/v2 4-bit/8-bit, and row-packed weights), and 66/66 in `import_test` passed.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

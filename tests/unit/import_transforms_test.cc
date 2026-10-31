@@ -199,6 +199,55 @@ TEST(ImportTransformsTest, FoldScalarSupportsF16AndF32) {
   EXPECT_EQ(val, -1.0f);
 }
 
+TEST(ImportTransformsTest, ReciprocalScalarFoldExactAndRefusals) {
+  float val_f32 = 2.0f;
+  std::array<std::byte, 4> in_f32{};
+  std::array<std::byte, 4> out_f32{};
+  std::memcpy(in_f32.data(), &val_f32, 4);
+  ASSERT_TRUE(FoldScalar(ScalarFold::kReciprocal, Encoding::kF32, in_f32, out_f32).has_value());
+  float res = 0.0f;
+  std::memcpy(&res, out_f32.data(), 4);
+  EXPECT_EQ(res, 0.5f);
+
+  // F16: 4.0 is 0x4400. 1.0 / 4.0 = 0.25f.
+  const std::array<std::byte, 2> f16_four = {std::byte{0x00}, std::byte{0x44}};
+  ASSERT_TRUE(FoldScalar(ScalarFold::kReciprocal, Encoding::kF16, f16_four, out_f32).has_value());
+  std::memcpy(&res, out_f32.data(), 4);
+  EXPECT_EQ(res, 0.25f);
+
+  // BF16: 0.125 is 0x3E00. 1.0 / 0.125 = 8.0f.
+  const std::array<std::byte, 2> bf16_eighth = {std::byte{0x00}, std::byte{0x3E}};
+  ASSERT_TRUE(
+      FoldScalar(ScalarFold::kReciprocal, Encoding::kBF16, bf16_eighth, out_f32).has_value());
+  std::memcpy(&res, out_f32.data(), 4);
+  EXPECT_EQ(res, 8.0f);
+
+  // Refusal: 0.0f
+  val_f32 = 0.0f;
+  std::memcpy(in_f32.data(), &val_f32, 4);
+  EXPECT_FALSE(FoldScalar(ScalarFold::kReciprocal, Encoding::kF32, in_f32, out_f32).has_value());
+
+  // Refusal: -0.0f
+  val_f32 = -0.0f;
+  std::memcpy(in_f32.data(), &val_f32, 4);
+  EXPECT_FALSE(FoldScalar(ScalarFold::kReciprocal, Encoding::kF32, in_f32, out_f32).has_value());
+
+  // Refusal: Infinity
+  val_f32 = std::numeric_limits<float>::infinity();
+  std::memcpy(in_f32.data(), &val_f32, 4);
+  EXPECT_FALSE(FoldScalar(ScalarFold::kReciprocal, Encoding::kF32, in_f32, out_f32).has_value());
+
+  // Refusal: NaN
+  val_f32 = std::numeric_limits<float>::quiet_NaN();
+  std::memcpy(in_f32.data(), &val_f32, 4);
+  EXPECT_FALSE(FoldScalar(ScalarFold::kReciprocal, Encoding::kF32, in_f32, out_f32).has_value());
+
+  // Refusal: Overflow (1e-40f -> 1e40 overflows F32)
+  val_f32 = 1e-40f;
+  std::memcpy(in_f32.data(), &val_f32, 4);
+  EXPECT_FALSE(FoldScalar(ScalarFold::kReciprocal, Encoding::kF32, in_f32, out_f32).has_value());
+}
+
 format::TensorFormat Matrix(Encoding encoding, std::uint64_t columns, std::uint64_t rows) {
   return {.encoding = encoding,
           .layout = encoding == Encoding::kMxfp8 ? Layout::kSplit : Layout::kDense,
@@ -482,10 +531,12 @@ TEST(ImportTransformsTest, AffineHeadFactoryRefusesPartialGroupsAndUnsupportedFo
     bad.params.scale = scale;
     refuse(bad);
   }
+  auto zp = good;
+  zp.params.zero_point = true;
+  EXPECT_TRUE(HeadPermutationPlan::Make(zp, HeadAxis::kRows, 2, 6, 2, 3).has_value());
+  // Column heads that leave partial zero-point bytes are refused.
+  refuse(zp, HeadAxis::kColumns, 2, 6, 32, 0);
   auto bad = good;
-  bad.params.zero_point = true;
-  refuse(bad);
-  bad = good;
   bad.params.tensor_scale = true;
   refuse(bad);
   bad = good;

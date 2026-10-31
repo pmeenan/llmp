@@ -24,6 +24,17 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- AWQ, GPTQ (v1/v2, 4-bit/8-bit), and `compressed-tensors` (`nvfp4-pack-quantized`, `pack-quantized`) native importer support
+  (`src/import/readers/hf_quant.{h,cc}`, `src/import/checkpoint.{h,cc}`, `src/import/transforms.{h,cc}`,
+  `src/import/route.{h,cc}`, `src/import/normalize.cc`, `src/import/indexed_parts.cc`,
+  `tests/unit/import_transforms_test.cc`, `tests/unit/import_route_test.cc`, `tests/unit/import_test.cc`):
+  added `PartRoutePlan::AffineUnpack` unpacking AWQ interleaved nibbles (`{0, 2, 4, 6, 1, 3, 5, 7}`), GPTQ column-packed
+  and row-packed 4-bit/8-bit codes, GPTQ v1/v2 zero-points, and `[K/group, N] -> [N, K/group]` scale transpositions into
+  canonical split `Encoding::kAffine` parts (`kCodes`, `kBlockScales`, `kZeros`) without widening bulk weights (D-108);
+  added `ScalarFold::kReciprocal` for `compressed-tensors` `weight_global_scale` (`1 / s_2`); and added static `g_idx`
+  group-order validation and SHA-256 semantic provenance recording, completing Spike 30
+  ([evidence](docs/experiments/m35-awq-gptq-compressed-tensors-import/README.md)).
+
 - Jev / SystemOne decision API (`POST /v1/systemone`) and published confidence formulas
   (`src/runtime/api.{h,cc}`, `src/runtime/api_server.h`, `src/runtime/api_server_internal.h`,
   `src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`, `tests/unit/api_test.cc`):

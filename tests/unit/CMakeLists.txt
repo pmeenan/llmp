@@ -1600,7 +1600,7 @@ target_link_libraries(import_indexed_parts_test PRIVATE llmp_import)
 llmp_gtest(import_indexed_parts_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(import_route_test import_route_test.cc)
-target_link_libraries(import_route_test PRIVATE llmp_import)
+target_link_libraries(import_route_test PRIVATE llmp_import llmp_reference_kernels)
 llmp_gtest(import_route_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 # The importer's routed-expert relayout into the scale-atom layout, decoded
@@ -1618,6 +1618,8 @@ llmp_gtest(import_parameter_folds_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 add_executable(import_transforms_test import_transforms_test.cc)
 target_link_libraries(import_transforms_test PRIVATE llmp_import llmp_base)
 llmp_gtest(import_transforms_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+add_custom_target(transforms_test DEPENDS import_transforms_test
+  COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE:import_transforms_test> ${CMAKE_CURRENT_BINARY_DIR}/transforms_test)
 
 add_executable(import_normalize_test import_normalize_test.cc)
 target_link_libraries(import_normalize_test PRIVATE llmp_import llmp_model llmp_json llmp_base)

@@ -35,6 +35,10 @@ struct CsfExecution {
   bool scale_atoms = false;
 };
 
+struct AffineUnpackExecution {
+  AffinePackInfo info{};
+};
+
 class PartRouteExecution {
  public:
   PartRouteExecution(const PartRouteExecution&) = delete;
@@ -65,6 +69,7 @@ class PartRouteExecution {
   // A strided route's row bytes, output row stride and offset in a row.
   std::uint64_t row_bytes_ = 0, stride_ = 0, lane_ = 0;
   std::unique_ptr<CsfExecution> csf_{};
+  std::unique_ptr<AffineUnpackExecution> affine_unpack_{};
   std::span<std::byte> workspace_{};
   std::array<std::byte, 4> carry_{};
   std::uint8_t carried_ = 0;
@@ -111,9 +116,13 @@ class PartRoutePlan {
                                                      std::uint64_t stride, std::uint64_t lane);
   // Decodes CSF compressed scale streams directly into uncompressed row-major
   // or scale-atom block scales with exceptions applied.
-  static std::expected<PartRoutePlan, Error> Csf(
-      CsfCodec codec, std::uint64_t rows, std::uint64_t cols, bool scale_atoms,
-      std::vector<std::uint32_t> exceptions = {});
+  static std::expected<PartRoutePlan, Error> Csf(CsfCodec codec, std::uint64_t rows,
+                                                 std::uint64_t cols, bool scale_atoms,
+                                                 std::vector<std::uint32_t> exceptions = {});
+  // Unpacks and transposes packed AWQ and GPTQ codes and zero points, and
+  // transposes scales, into canonical affine layout.
+  static std::expected<PartRoutePlan, Error> AffineUnpack(
+      const AffinePackInfo& info, std::optional<HeadPermutationPlan> permutation = std::nullopt);
   std::uint64_t input_bytes() const { return input_bytes_; }
   // The bytes it writes, and the output range they lie in (a strided
   // route's rows · stride; otherwise the same).
@@ -148,6 +157,7 @@ class PartRoutePlan {
   std::uint64_t csf_rows_ = 0;
   std::uint64_t csf_cols_ = 0;
   std::shared_ptr<const std::vector<std::uint32_t>> csf_exceptions_{};
+  std::optional<AffinePackInfo> affine_pack_{};
 };
 }  // namespace llmp::import
 #endif  // LLMP_IMPORT_ROUTE_H_

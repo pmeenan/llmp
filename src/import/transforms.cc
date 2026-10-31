@@ -150,7 +150,7 @@ std::expected<void, Error> FoldScalar(ScalarFold fold, format::Encoding source_e
                                       std::span<const std::byte> input,
                                       std::span<std::byte> output) {
   if (fold != ScalarFold::kNormPlusOne && fold != ScalarFold::kANegExp &&
-      fold != ScalarFold::kIdentity) {
+      fold != ScalarFold::kIdentity && fold != ScalarFold::kReciprocal) {
     return Refuse("unknown scalar fold");
   }
   const std::size_t elem_size =
@@ -193,6 +193,10 @@ std::expected<void, Error> FoldScalar(ScalarFold fold, format::Encoding source_e
   };
 
   const auto fold_element = [&](std::size_t offset) -> std::uint32_t {
+    if (fold == ScalarFold::kReciprocal) {
+      const double value = read_double(offset);
+      return F32Bits(1.0 / value);
+    }
     if (fold == ScalarFold::kIdentity) {
       if (source_encoding == format::Encoding::kBF16) return InputBits(input, offset);
       if (source_encoding == format::Encoding::kF32) {
@@ -242,6 +246,21 @@ std::expected<void, Error> FoldScalar(ScalarFold fold, format::Encoding source_e
     return F32Bits(result);
   };
 
+  if (fold == ScalarFold::kReciprocal) {
+    for (std::size_t i = 0; i < input.size(); i += elem_size) {
+      const double v = read_double(i);
+      if (!std::isfinite(v) || v == 0.0) {
+        return Refuse(
+            "reciprocal scalar fold requires nonzero finite source and finite nonzero F32 result");
+      }
+      const auto bits = F32Bits(1.0 / v);
+      if ((bits & 0x7F800000U) == 0x7F800000U || (bits & 0x7FFFFFFFU) == 0U) {
+        return Refuse(
+            "reciprocal scalar fold requires nonzero finite source and finite nonzero F32 result");
+      }
+    }
+  }
+
   if (fold == ScalarFold::kANegExp) {
     for (std::size_t i = 0; i < input.size(); i += elem_size) {
       const double value = read_double(i);
@@ -283,7 +302,7 @@ std::expected<HeadPermutationPlan, Error> HeadPermutationPlan::Make(
       (format.params.scale == format::AffineScale::kBF16 ||
        format.params.scale == format::AffineScale::kF16 ||
        format.params.scale == format::AffineScale::kF32) &&
-      !format.params.zero_point && !format.params.tensor_scale;
+      !format.params.tensor_scale;
   if (!parts || format.stacked != 1 || format.shape.rank < 1 || format.shape.rank > 2 ||
       !((dense && format.layout == Layout::kDense) ||
         (format.encoding == Encoding::kMxfp8 && format.layout == Layout::kSplit &&
@@ -297,7 +316,9 @@ std::expected<HeadPermutationPlan, Error> HeadPermutationPlan::Make(
        (parts->size() != 2 || !parts->Find(PartRole::kCodes) ||
         !parts->Find(PartRole::kBlockScales))) ||
       (affine && (parts->size() != 3 || !parts->Find(PartRole::kCodes) ||
-                  !parts->Find(PartRole::kBlockScales) || !parts->Find(PartRole::kBiases)))) {
+                  !parts->Find(PartRole::kBlockScales) ||
+                  !(format.params.zero_point ? parts->Find(PartRole::kZeros)
+                                             : parts->Find(PartRole::kBiases))))) {
     return Refuse("head permutation lacks complete format parts");
   }
   if (key_heads == 0 || value_heads == 0 || value_heads % key_heads != 0 || head_elements == 0 ||
@@ -314,7 +335,9 @@ std::expected<HeadPermutationPlan, Error> HeadPermutationPlan::Make(
     if (first_value_row != 0 || extent != format.shape.ne[0] ||
         (format.encoding == Encoding::kMxfp8 && head_elements % 32 != 0) ||
         (affine && (head_elements % format.params.group != 0 ||
-                    head_elements % (8 / format.params.bits) != 0))) {
+                    head_elements % (8 / format.params.bits) != 0 ||
+                    (format.params.zero_point &&
+                     (head_elements / format.params.group) % (8 / format.params.bits) != 0)))) {
       return Refuse("column heads must cover the row and whole scale blocks");
     }
   } else {

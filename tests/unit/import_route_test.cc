@@ -17,7 +17,9 @@
 
 #include "base/sha256.h"
 #include "format/layout.h"
+#include "format/tensor_format.h"
 #include "import/route.h"
+#include "kernels/reference/decode.h"
 
 namespace llmp::import {
 namespace {
@@ -451,9 +453,9 @@ TEST(ImportRouteTest, SinkFailureCancellationReentryAndAssignmentAreTerminal) {
 TEST(ImportRouteTest, CsfNvfp4DecodesSplitAndScaleAtoms) {
   constexpr std::uint64_t kRows = 128;
   constexpr std::uint64_t kCols = 32;
-  constexpr std::uint64_t kTileBytes = 16 + 16 * (kCols / 2);  // 16 + 256 = 272
+  constexpr std::uint64_t kTileBytes = 16 + 16 * (kCols / 2);    // 16 + 256 = 272
   constexpr std::uint64_t kTotalIn = (kRows / 16) * kTileBytes;  // 8 * 272 = 2176
-  constexpr std::uint64_t kTotalOut = kRows * kCols;  // 4096
+  constexpr std::uint64_t kTotalOut = kRows * kCols;             // 4096
 
   std::vector<std::byte> input(kTotalIn);
   std::vector<std::byte> expected_split(kTotalOut);
@@ -475,8 +477,7 @@ TEST(ImportRouteTest, CsfNvfp4DecodesSplitAndScaleAtoms) {
           nib_data[c >> 1] |= static_cast<std::uint8_t>(nib << 4);
         }
         const std::uint64_t r_global = t * 16 + r_in;
-        expected_split[r_global * kCols + c] =
-            static_cast<std::byte>(tile[r_in] + nib);
+        expected_split[r_global * kCols + c] = static_cast<std::byte>(tile[r_in] + nib);
       }
     }
   }
@@ -525,9 +526,9 @@ TEST(ImportRouteTest, CsfNvfp4DecodesSplitAndScaleAtoms) {
 TEST(ImportRouteTest, CsfMxfp4DecodesSplitAndScaleAtoms) {
   constexpr std::uint64_t kRows = 128;
   constexpr std::uint64_t kCols = 32;
-  constexpr std::uint64_t kTileBytes = 16 + 16 * (kCols / 8);  // 16 + 64 = 80
+  constexpr std::uint64_t kTileBytes = 16 + 16 * (kCols / 8);    // 16 + 64 = 80
   constexpr std::uint64_t kTotalIn = (kRows / 16) * kTileBytes;  // 8 * 80 = 640
-  constexpr std::uint64_t kTotalOut = kRows * kCols;  // 4096
+  constexpr std::uint64_t kTotalOut = kRows * kCols;             // 4096
 
   std::vector<std::byte> input(kTotalIn);
   std::vector<std::byte> expected_split(kTotalOut);
@@ -547,8 +548,7 @@ TEST(ImportRouteTest, CsfMxfp4DecodesSplitAndScaleAtoms) {
           bit_data[c >> 3] |= static_cast<std::uint8_t>(1U << (c & 7));
         }
         const std::uint64_t r_global = t * 16 + r_in;
-        expected_split[r_global * kCols + c] =
-            static_cast<std::byte>(tile[r_in] + bit);
+        expected_split[r_global * kCols + c] = static_cast<std::byte>(tile[r_in] + bit);
       }
     }
   }
@@ -599,7 +599,7 @@ TEST(ImportRouteTest, CsfRefusesInvalidGeometryExceptionsAndUndefinedCodes) {
   // MXFP4: cols % 8 != 0
   EXPECT_FALSE(PartRoutePlan::Csf(CsfCodec::kMxfp4Csf, 16, 4, false));
   // Out of range exception
-  EXPECT_FALSE(PartRoutePlan::Csf(CsfCodec::kNvfp4Csf, 16, 16, false, { (0x10u << 24) | 256u }));
+  EXPECT_FALSE(PartRoutePlan::Csf(CsfCodec::kNvfp4Csf, 16, 16, false, {(0x10u << 24) | 256u}));
   // Scale atoms requires rows % 128 == 0 and cols % 4 == 0
   EXPECT_FALSE(PartRoutePlan::Csf(CsfCodec::kNvfp4Csf, 64, 16, true));
   EXPECT_FALSE(PartRoutePlan::Csf(CsfCodec::kNvfp4Csf, 128, 2, true));
@@ -614,9 +614,8 @@ TEST(ImportRouteTest, CsfRefusesInvalidGeometryExceptionsAndUndefinedCodes) {
     ASSERT_TRUE(run);
     std::vector<std::byte> in(plan->input_bytes(), std::byte{0});
     in[0] = std::byte{0x7F};
-    const PartSink sink = [](std::uint64_t, std::span<const std::byte>) -> std::expected<void, Error> {
-      return {};
-    };
+    const PartSink sink =
+        [](std::uint64_t, std::span<const std::byte>) -> std::expected<void, Error> { return {}; };
     auto res = run->Consume(0, in, sink);
     EXPECT_FALSE(res);
   }
@@ -630,9 +629,8 @@ TEST(ImportRouteTest, CsfRefusesInvalidGeometryExceptionsAndUndefinedCodes) {
     ASSERT_TRUE(run);
     std::vector<std::byte> in(plan->input_bytes(), std::byte{0});
     in[0] = std::byte{0xFF};
-    const PartSink sink = [](std::uint64_t, std::span<const std::byte>) -> std::expected<void, Error> {
-      return {};
-    };
+    const PartSink sink =
+        [](std::uint64_t, std::span<const std::byte>) -> std::expected<void, Error> { return {}; };
     auto res = run->Consume(0, in, sink);
     EXPECT_FALSE(res);
   }
@@ -661,7 +659,8 @@ TEST(ImportRouteTest, CsfRealCheckpointBitExact) {
     std::vector<std::byte> ws(plan->workspace_bytes());
     auto run = plan->Start(ws);
     ASSERT_TRUE(run);
-    const PartSink sink = [&](std::uint64_t at, std::span<const std::byte> part) -> std::expected<void, Error> {
+    const PartSink sink = [&](std::uint64_t at,
+                              std::span<const std::byte> part) -> std::expected<void, Error> {
       std::memcpy(output.data() + at, part.data(), part.size());
       return {};
     };
@@ -693,7 +692,8 @@ TEST(ImportRouteTest, CsfRealCheckpointBitExact) {
     std::vector<std::byte> ws(plan->workspace_bytes());
     auto run = plan->Start(ws);
     ASSERT_TRUE(run);
-    const PartSink sink = [&](std::uint64_t at, std::span<const std::byte> part) -> std::expected<void, Error> {
+    const PartSink sink = [&](std::uint64_t at,
+                              std::span<const std::byte> part) -> std::expected<void, Error> {
       std::memcpy(output.data() + at, part.data(), part.size());
       return {};
     };
@@ -701,6 +701,385 @@ TEST(ImportRouteTest, CsfRealCheckpointBitExact) {
     ASSERT_TRUE(run->Finish());
     const auto hash = base::ToHex(base::Sha256().Update(output).Finish());
     EXPECT_EQ(hash, "e7a16aa0efb0bebaf528eb5053d011875e12ed7b06e183ecebd07ff14ea99220");
+  }
+}
+
+TEST(ImportRouteTest, AffineUnpackAwqAndGptqMatchReferenceDecode) {
+  constexpr std::array<std::uint8_t, 8> kAwqOrder = {0, 2, 4, 6, 1, 3, 5, 7};
+  auto RunUnpack = [](const PartRoutePlan& plan,
+                      std::span<const std::byte> input) -> std::vector<std::byte> {
+    std::vector<std::byte> output(static_cast<std::size_t>(plan.output_bytes()));
+    std::vector<std::byte> ws(static_cast<std::size_t>(plan.workspace_bytes()));
+    auto run = plan.Start(ws);
+    EXPECT_TRUE(run);
+    const PartSink sink = [&](std::uint64_t at,
+                              std::span<const std::byte> part) -> std::expected<void, Error> {
+      std::memcpy(output.data() + at, part.data(), part.size());
+      return {};
+    };
+    EXPECT_TRUE(run->Consume(0, input, sink));
+    EXPECT_TRUE(run->Finish());
+    return output;
+  };
+
+  // 1. AWQ: K = 64, N = 16, group = 32, bits = 4
+  {
+    constexpr std::uint64_t K = 64;
+    constexpr std::uint64_t N = 16;
+    constexpr std::uint32_t group = 32;
+    constexpr std::uint64_t G = K / group;
+
+    std::vector<std::uint8_t> codes(N * K);
+    std::vector<float> scales(N * G);
+    std::vector<std::uint8_t> zeros(N * G);
+    std::vector<float> expected(N * K);
+
+    for (std::uint64_t n = 0; n < N; ++n) {
+      for (std::uint64_t g = 0; g < G; ++g) {
+        scales[n * G + g] = 0.25f + static_cast<float>(n + g) * 0.125f;
+        zeros[n * G + g] = static_cast<std::uint8_t>((n + g * 3) % 16);
+      }
+      for (std::uint64_t k = 0; k < K; ++k) {
+        codes[n * K + k] = static_cast<std::uint8_t>((n * 3 + k * 7) % 16);
+        const auto g = k / group;
+        expected[n * K + k] =
+            scales[n * G + g] * static_cast<float>(static_cast<int>(codes[n * K + k]) -
+                                                   static_cast<int>(zeros[n * G + g]));
+      }
+    }
+
+    // Pack into AWQ layout
+    // qweight: [K, N / 8] uint32
+    std::vector<std::uint32_t> awq_qweight(K * (N / 8), 0);
+    for (std::uint64_t k = 0; k < K; ++k) {
+      for (std::uint64_t c = 0; c < N / 8; ++c) {
+        std::uint32_t word = 0;
+        for (std::uint8_t p = 0; p < 8; ++p) {
+          const auto n = c * 8 + kAwqOrder[p];
+          word |= (static_cast<std::uint32_t>(codes[n * K + k] & 0xFU)) << (4U * p);
+        }
+        awq_qweight[k * (N / 8) + c] = word;
+      }
+    }
+
+    // qzeros: [G, N / 8] uint32
+    std::vector<std::uint32_t> awq_qzeros(G * (N / 8), 0);
+    for (std::uint64_t g = 0; g < G; ++g) {
+      for (std::uint64_t c = 0; c < N / 8; ++c) {
+        std::uint32_t word = 0;
+        for (std::uint8_t p = 0; p < 8; ++p) {
+          const auto n = c * 8 + kAwqOrder[p];
+          word |= (static_cast<std::uint32_t>(zeros[n * G + g] & 0xFU)) << (4U * p);
+        }
+        awq_qzeros[g * (N / 8) + c] = word;
+      }
+    }
+
+    // scales: [G, N] float
+    std::vector<float> awq_scales(G * N);
+    for (std::uint64_t g = 0; g < G; ++g) {
+      for (std::uint64_t n = 0; n < N; ++n) {
+        awq_scales[g * N + n] = scales[n * G + g];
+      }
+    }
+
+    // Unpack
+    auto w_plan = PartRoutePlan::AffineUnpack(AffinePackInfo{
+        .kind = AffinePackKind::kAwqCodes, .k = K, .n = N, .group = group, .bits = 4});
+    ASSERT_TRUE(w_plan);
+    auto z_plan = PartRoutePlan::AffineUnpack(AffinePackInfo{
+        .kind = AffinePackKind::kAwqZeros, .k = K, .n = N, .group = group, .bits = 4});
+    ASSERT_TRUE(z_plan);
+    auto s_plan =
+        PartRoutePlan::AffineUnpack(AffinePackInfo{.kind = AffinePackKind::kTransposeScales,
+                                                   .k = K,
+                                                   .n = N,
+                                                   .group = group,
+                                                   .bits = 4,
+                                                   .scale_bytes = 4});
+    ASSERT_TRUE(s_plan);
+
+    auto unpacked_codes =
+        RunUnpack(*w_plan, std::as_bytes(std::span<const std::uint32_t>(awq_qweight)));
+    auto unpacked_zeros =
+        RunUnpack(*z_plan, std::as_bytes(std::span<const std::uint32_t>(awq_qzeros)));
+    auto unpacked_scales = RunUnpack(*s_plan, std::as_bytes(std::span<const float>(awq_scales)));
+
+    format::TensorFormat f{
+        .encoding = Encoding::kAffine,
+        .params =
+            {
+                .bits = 4,
+                .group = group,
+                .scale = format::AffineScale::kF32,
+                .zero_point = true,
+            },
+        .layout = Layout::kSplit,
+        .shape = {.ne = {K, N, 1, 1}, .rank = 2},
+    };
+    std::array<kernels::reference::PartView, 3> views{
+        kernels::reference::PartView{PartRole::kCodes, unpacked_codes},
+        kernels::reference::PartView{PartRole::kBlockScales, unpacked_scales},
+        kernels::reference::PartView{PartRole::kZeros, unpacked_zeros},
+    };
+    std::vector<float> decoded(N * K);
+    auto decode_ok = kernels::reference::DecodeRows(f, views, 0, 0, N, decoded);
+    ASSERT_TRUE(decode_ok);
+    for (std::size_t i = 0; i < N * K; ++i) {
+      EXPECT_FLOAT_EQ(decoded[i], expected[i]);
+    }
+  }
+
+  // 2. GPTQ 4-bit (v1 and v2): K = 64, N = 16, group = 32, bits = 4
+  for (bool v1 : {true, false}) {
+    constexpr std::uint64_t K = 64;
+    constexpr std::uint64_t N = 16;
+    constexpr std::uint32_t group = 32;
+    constexpr std::uint64_t G = K / group;
+    constexpr std::uint64_t P = 32 / 4;  // 8
+
+    std::vector<std::uint8_t> codes(N * K);
+    std::vector<float> scales(N * G);
+    std::vector<std::uint8_t> zeros(N * G);
+    std::vector<float> expected(N * K);
+
+    for (std::uint64_t n = 0; n < N; ++n) {
+      for (std::uint64_t g = 0; g < G; ++g) {
+        scales[n * G + g] = 0.5f + static_cast<float>(n * 2 + g) * 0.1f;
+        zeros[n * G + g] = static_cast<std::uint8_t>((n * 2 + g) % 16);
+      }
+      for (std::uint64_t k = 0; k < K; ++k) {
+        codes[n * K + k] = static_cast<std::uint8_t>((n * 5 + k * 11) % 16);
+        const auto g = k / group;
+        expected[n * K + k] =
+            scales[n * G + g] * static_cast<float>(static_cast<int>(codes[n * K + k]) -
+                                                   static_cast<int>(zeros[n * G + g]));
+      }
+    }
+
+    // Pack into GPTQ layout
+    // qweight: [K / 8, N] uint32
+    std::vector<std::uint32_t> gptq_qweight((K / P) * N, 0);
+    for (std::uint64_t w_idx = 0; w_idx < K / P; ++w_idx) {
+      for (std::uint64_t n = 0; n < N; ++n) {
+        std::uint32_t word = 0;
+        for (std::uint8_t p = 0; p < P; ++p) {
+          const auto k = w_idx * P + p;
+          word |= (static_cast<std::uint32_t>(codes[n * K + k] & 0xFU)) << (4U * p);
+        }
+        gptq_qweight[w_idx * N + n] = word;
+      }
+    }
+
+    // qzeros: [G, N / 8] uint32
+    std::vector<std::uint32_t> gptq_qzeros(G * (N / P), 0);
+    for (std::uint64_t g = 0; g < G; ++g) {
+      for (std::uint64_t c = 0; c < N / P; ++c) {
+        std::uint32_t word = 0;
+        for (std::uint8_t p = 0; p < P; ++p) {
+          const auto n = c * P + p;
+          const auto raw_z = zeros[n * G + g] & 0xFU;
+          const auto stored_z = v1 ? (raw_z + 15U) & 0xFU : raw_z;
+          word |= stored_z << (4U * p);
+        }
+        gptq_qzeros[g * (N / P) + c] = word;
+      }
+    }
+
+    // scales: [G, N] float
+    std::vector<float> gptq_scales(G * N);
+    for (std::uint64_t g = 0; g < G; ++g) {
+      for (std::uint64_t n = 0; n < N; ++n) {
+        gptq_scales[g * N + n] = scales[n * G + g];
+      }
+    }
+
+    auto w_plan = PartRoutePlan::AffineUnpack(AffinePackInfo{
+        .kind = AffinePackKind::kGptqCodes, .k = K, .n = N, .group = group, .bits = 4});
+    ASSERT_TRUE(w_plan);
+    auto z_plan = PartRoutePlan::AffineUnpack(AffinePackInfo{.kind = AffinePackKind::kGptqZeros,
+                                                             .k = K,
+                                                             .n = N,
+                                                             .group = group,
+                                                             .bits = 4,
+                                                             .gptq_v1_offset = v1});
+    ASSERT_TRUE(z_plan);
+    auto s_plan =
+        PartRoutePlan::AffineUnpack(AffinePackInfo{.kind = AffinePackKind::kTransposeScales,
+                                                   .k = K,
+                                                   .n = N,
+                                                   .group = group,
+                                                   .bits = 4,
+                                                   .scale_bytes = 4});
+    ASSERT_TRUE(s_plan);
+
+    auto unpacked_codes =
+        RunUnpack(*w_plan, std::as_bytes(std::span<const std::uint32_t>(gptq_qweight)));
+    auto unpacked_zeros =
+        RunUnpack(*z_plan, std::as_bytes(std::span<const std::uint32_t>(gptq_qzeros)));
+    auto unpacked_scales = RunUnpack(*s_plan, std::as_bytes(std::span<const float>(gptq_scales)));
+
+    format::TensorFormat f{
+        .encoding = Encoding::kAffine,
+        .params =
+            {
+                .bits = 4,
+                .group = group,
+                .scale = format::AffineScale::kF32,
+                .zero_point = true,
+            },
+        .layout = Layout::kSplit,
+        .shape = {.ne = {K, N, 1, 1}, .rank = 2},
+    };
+    std::array<kernels::reference::PartView, 3> views{
+        kernels::reference::PartView{PartRole::kCodes, unpacked_codes},
+        kernels::reference::PartView{PartRole::kBlockScales, unpacked_scales},
+        kernels::reference::PartView{PartRole::kZeros, unpacked_zeros},
+    };
+    std::vector<float> decoded(N * K);
+    auto decode_ok = kernels::reference::DecodeRows(f, views, 0, 0, N, decoded);
+    ASSERT_TRUE(decode_ok);
+    for (std::size_t i = 0; i < N * K; ++i) {
+      EXPECT_FLOAT_EQ(decoded[i], expected[i]);
+    }
+  }
+
+  // 3. GPTQ 8-bit: K = 64, N = 16, group = 32, bits = 8
+  {
+    constexpr std::uint64_t K = 64;
+    constexpr std::uint64_t N = 16;
+    constexpr std::uint32_t group = 32;
+    constexpr std::uint64_t G = K / group;
+    constexpr std::uint64_t P = 32 / 8;  // 4
+
+    std::vector<std::uint8_t> codes(N * K);
+    std::vector<float> scales(N * G);
+    std::vector<std::uint8_t> zeros(N * G);
+    std::vector<float> expected(N * K);
+
+    for (std::uint64_t n = 0; n < N; ++n) {
+      for (std::uint64_t g = 0; g < G; ++g) {
+        scales[n * G + g] = 0.125f + static_cast<float>(n + g) * 0.05f;
+        zeros[n * G + g] = static_cast<std::uint8_t>((n * 7 + g * 13) % 256);
+      }
+      for (std::uint64_t k = 0; k < K; ++k) {
+        codes[n * K + k] = static_cast<std::uint8_t>((n * 13 + k * 17) % 256);
+        const auto g = k / group;
+        expected[n * K + k] =
+            scales[n * G + g] * static_cast<float>(static_cast<int>(codes[n * K + k]) -
+                                                   static_cast<int>(zeros[n * G + g]));
+      }
+    }
+
+    std::vector<std::uint32_t> gptq_qweight((K / P) * N, 0);
+    for (std::uint64_t w_idx = 0; w_idx < K / P; ++w_idx) {
+      for (std::uint64_t n = 0; n < N; ++n) {
+        std::uint32_t word = 0;
+        for (std::uint8_t p = 0; p < P; ++p) {
+          const auto k = w_idx * P + p;
+          word |= (static_cast<std::uint32_t>(codes[n * K + k])) << (8U * p);
+        }
+        gptq_qweight[w_idx * N + n] = word;
+      }
+    }
+
+    std::vector<std::uint32_t> gptq_qzeros(G * (N / P), 0);
+    for (std::uint64_t g = 0; g < G; ++g) {
+      for (std::uint64_t c = 0; c < N / P; ++c) {
+        std::uint32_t word = 0;
+        for (std::uint8_t p = 0; p < P; ++p) {
+          const auto n = c * P + p;
+          word |= (static_cast<std::uint32_t>(zeros[n * G + g])) << (8U * p);
+        }
+        gptq_qzeros[g * (N / P) + c] = word;
+      }
+    }
+
+    std::vector<float> gptq_scales(G * N);
+    for (std::uint64_t g = 0; g < G; ++g) {
+      for (std::uint64_t n = 0; n < N; ++n) {
+        gptq_scales[g * N + n] = scales[n * G + g];
+      }
+    }
+
+    auto w_plan = PartRoutePlan::AffineUnpack(AffinePackInfo{
+        .kind = AffinePackKind::kGptqCodes, .k = K, .n = N, .group = group, .bits = 8});
+    ASSERT_TRUE(w_plan);
+    auto z_plan = PartRoutePlan::AffineUnpack(AffinePackInfo{.kind = AffinePackKind::kGptqZeros,
+                                                             .k = K,
+                                                             .n = N,
+                                                             .group = group,
+                                                             .bits = 8,
+                                                             .gptq_v1_offset = false});
+    ASSERT_TRUE(z_plan);
+    auto s_plan =
+        PartRoutePlan::AffineUnpack(AffinePackInfo{.kind = AffinePackKind::kTransposeScales,
+                                                   .k = K,
+                                                   .n = N,
+                                                   .group = group,
+                                                   .bits = 8,
+                                                   .scale_bytes = 4});
+    ASSERT_TRUE(s_plan);
+
+    auto unpacked_codes =
+        RunUnpack(*w_plan, std::as_bytes(std::span<const std::uint32_t>(gptq_qweight)));
+    auto unpacked_zeros =
+        RunUnpack(*z_plan, std::as_bytes(std::span<const std::uint32_t>(gptq_qzeros)));
+    auto unpacked_scales = RunUnpack(*s_plan, std::as_bytes(std::span<const float>(gptq_scales)));
+
+    format::TensorFormat f{
+        .encoding = Encoding::kAffine,
+        .params =
+            {
+                .bits = 8,
+                .group = group,
+                .scale = format::AffineScale::kF32,
+                .zero_point = true,
+            },
+        .layout = Layout::kSplit,
+        .shape = {.ne = {K, N, 1, 1}, .rank = 2},
+    };
+    std::array<kernels::reference::PartView, 3> views{
+        kernels::reference::PartView{PartRole::kCodes, unpacked_codes},
+        kernels::reference::PartView{PartRole::kBlockScales, unpacked_scales},
+        kernels::reference::PartView{PartRole::kZeros, unpacked_zeros},
+    };
+    std::vector<float> decoded(N * K);
+    auto decode_ok = kernels::reference::DecodeRows(f, views, 0, 0, N, decoded);
+    ASSERT_TRUE(decode_ok);
+    for (std::size_t i = 0; i < N * K; ++i) {
+      EXPECT_FLOAT_EQ(decoded[i], expected[i]);
+    }
+  }
+
+  // 4. Row packed codes: K = 64, N = 16, group = 32, bits = 4
+  {
+    constexpr std::uint64_t K = 64;
+    constexpr std::uint64_t N = 16;
+    constexpr std::uint32_t group = 32;
+    constexpr std::uint64_t P = 32 / 4;  // 8
+
+    std::vector<std::uint32_t> row_packed(N * (K / P));
+    for (std::size_t i = 0; i < row_packed.size(); ++i) {
+      row_packed[i] = static_cast<std::uint32_t>(0x12345678U + i);
+    }
+    auto plan = PartRoutePlan::AffineUnpack(AffinePackInfo{
+        .kind = AffinePackKind::kRowPackedCodes, .k = K, .n = N, .group = group, .bits = 4});
+    ASSERT_TRUE(plan);
+    auto unpacked = RunUnpack(*plan, std::as_bytes(std::span<const std::uint32_t>(row_packed)));
+    EXPECT_EQ(unpacked.size(), N * (K / 2));
+    EXPECT_TRUE(std::memcmp(unpacked.data(), row_packed.data(), unpacked.size()) == 0);
+
+    // 5. Reciprocal scalar fold route (for compressed-tensors nvfp4 weight_global_scale)
+    auto recip_plan = PartRoutePlan::Fold(ScalarFold::kReciprocal, 1, Encoding::kF32);
+    ASSERT_TRUE(recip_plan);
+    const float global_scale = 4.0f;
+    auto recip_out =
+        RunUnpack(*recip_plan, std::as_bytes(std::span<const float>(&global_scale, 1)));
+    ASSERT_EQ(recip_out.size(), 4U);
+    float inverted = 0.0f;
+    std::memcpy(&inverted, recip_out.data(), sizeof(float));
+    EXPECT_FLOAT_EQ(inverted, 0.25f);
   }
 }
 }  // namespace

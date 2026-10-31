@@ -357,11 +357,12 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         const std::uint64_t matrix_rows = t.format.shape.ne[1];
         const std::uint64_t cols = block == 0 ? 0 : t.format.shape.ne[0] / block;
         auto route =
-            is_csf
-                ? PartRoutePlan::Csf(t.csf->codec, matrix_rows, cols, atoms, t.csf->exceptions)
-            : t.scalar_storage ? PartRoutePlan::Fold(ScalarFold::kIdentity, 1, *t.scalar_storage)
-            : interleaved    ? PartRoutePlan::Strided(t.format.shape.ne[1], *row_bytes, *stride,
-                                                      ordinal % 2 == 0 ? 0 : *stride - *row_bytes)
+            t.affine_pack ? PartRoutePlan::AffineUnpack(*t.affine_pack, out.permutation)
+            : is_csf ? PartRoutePlan::Csf(t.csf->codec, matrix_rows, cols, atoms, t.csf->exceptions)
+            : t.scalar_storage ? PartRoutePlan::Fold(t.scalar_fold.value_or(ScalarFold::kIdentity),
+                                                     1, *t.scalar_storage)
+            : interleaved      ? PartRoutePlan::Strided(t.format.shape.ne[1], *row_bytes, *stride,
+                                                        ordinal % 2 == 0 ? 0 : *stride - *row_bytes)
             : out.permutation && out.fold
                 ? PartRoutePlan::PermuteFold(*out.permutation, assembly.part, *out.fold)
             : out.permutation && atoms ? PartRoutePlan::PermuteScaleAtoms(*out.permutation)
@@ -371,10 +372,16 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
             : atoms ? PartRoutePlan::ScaleAtoms(t.format.shape.ne[1],
                                                 block == 0 ? 0 : t.format.shape.ne[0] / block)
                     : PartRoutePlan::Copy(t.extent.bytes);
-        const std::uint64_t produced = is_csf           ? (matrix_rows * cols)
+        const auto t_part = t.affine_pack ? ([&]() -> std::optional<format::PartExtent> {
+          const auto p = format::PartsOf(t.format);
+          return p ? p->Find(t.part) : std::nullopt;
+        }())
+                                          : std::nullopt;
+        const std::uint64_t produced = t.affine_pack      ? (t_part ? t_part->bytes : 0U)
+                                       : is_csf           ? (matrix_rows * cols)
                                        : t.scalar_storage ? 4U
-                                       : out.fold       ? (t.extent.bytes / elem_size) * 4U
-                                                        : t.extent.bytes;
+                                       : out.fold         ? (t.extent.bytes / elem_size) * 4U
+                                                          : t.extent.bytes;
         // The output range it writes in (an interleaved lane's rows' span).
         const std::uint64_t span = route ? route->span() : 0;
         if (!route || route->input_bytes() != t.extent.bytes || route->output_bytes() != produced ||

@@ -78,7 +78,16 @@
 
 namespace llmp::import {
 
-enum class QuantScheme : std::uint8_t { kNvfp4, kMxfp4, kMxfp8, kFp8Scaled };
+enum class QuantScheme : std::uint8_t {
+  kNvfp4,
+  kMxfp4,
+  kMxfp8,
+  kFp8Scaled,
+  kAwq,
+  kGptq,
+  kCompressedNvfp4,
+  kCompressedPack
+};
 
 struct Quantization {
   std::string method{};                          // "modelopt"
@@ -88,6 +97,11 @@ struct Quantization {
   std::map<std::string, QuantScheme> layers{};   // MIXED_PRECISION's modules
   std::vector<std::string> exclude{};            // a single algorithm's exclusions
   std::uint32_t block_rows = 0, block_cols = 0;  // HF fine-grained FP8 only
+  std::uint8_t bits = 0;
+  std::uint32_t group_size = 0;
+  bool zero_point = true;
+  bool desc_act = false;
+  bool gptq_v2 = false;
   bool operator==(const Quantization&) const = default;
 };
 

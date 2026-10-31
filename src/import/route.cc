@@ -22,6 +22,12 @@ bool Overlap(std::span<const std::byte> a, std::span<const std::byte> b) {
   const std::less<const std::byte*> less;
   return less(a.data(), b.data() + b.size()) && less(b.data(), a.data() + a.size());
 }
+inline std::uint32_t ReadU32Le(const std::byte* p) {
+  return static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[0])) |
+         (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[1])) << 8U) |
+         (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[2])) << 16U) |
+         (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[3])) << 24U);
+}
 }  // namespace
 
 std::expected<PartRoutePlan, Error> PartRoutePlan::Copy(std::uint64_t bytes) {
@@ -45,7 +51,7 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Permute(const HeadPermutation
 std::expected<PartRoutePlan, Error> PartRoutePlan::Fold(ScalarFold fold, std::uint64_t elements,
                                                         format::Encoding source_encoding) {
   if ((fold != ScalarFold::kNormPlusOne && fold != ScalarFold::kANegExp &&
-       fold != ScalarFold::kIdentity) ||
+       fold != ScalarFold::kIdentity && fold != ScalarFold::kReciprocal) ||
       elements == 0 ||
       (source_encoding != format::Encoding::kBF16 && source_encoding != format::Encoding::kF16 &&
        source_encoding != format::Encoding::kF32) ||
@@ -66,7 +72,7 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::PermuteFold(const HeadPermuta
   if (!out) return out;
   const auto enc = plan.format().encoding;
   if ((fold != ScalarFold::kNormPlusOne && fold != ScalarFold::kANegExp &&
-       fold != ScalarFold::kIdentity) ||
+       fold != ScalarFold::kIdentity && fold != ScalarFold::kReciprocal) ||
       (enc != format::Encoding::kBF16 && enc != format::Encoding::kF16 &&
        enc != format::Encoding::kF32))
     return Bad("a permuted fold needs a small whole BF16/F16/F32 part");
@@ -122,9 +128,9 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Strided(std::uint64_t rows,
   out.lane_ = lane;
   return out;
 }
-std::expected<PartRoutePlan, Error> PartRoutePlan::Csf(
-    CsfCodec codec, std::uint64_t rows, std::uint64_t cols, bool scale_atoms,
-    std::vector<std::uint32_t> exceptions) {
+std::expected<PartRoutePlan, Error> PartRoutePlan::Csf(CsfCodec codec, std::uint64_t rows,
+                                                       std::uint64_t cols, bool scale_atoms,
+                                                       std::vector<std::uint32_t> exceptions) {
   if (rows == 0 || rows % 16 != 0) {
     return Bad("CSF scale rows must be a multiple of 16");
   }
@@ -161,8 +167,7 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Csf(
   std::ranges::sort(exceptions, [](std::uint32_t a, std::uint32_t b) {
     return (a & 0x00ffffffu) < (b & 0x00ffffffu);
   });
-  out.csf_exceptions_ =
-      std::make_shared<const std::vector<std::uint32_t>>(std::move(exceptions));
+  out.csf_exceptions_ = std::make_shared<const std::vector<std::uint32_t>>(std::move(exceptions));
   out.output_bytes_ = rows * cols;
   if (codec == CsfCodec::kNvfp4Csf) {
     out.input_bytes_ = rows + (rows * cols) / 2;
@@ -171,12 +176,107 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Csf(
   }
   return out;
 }
+std::expected<PartRoutePlan, Error> PartRoutePlan::AffineUnpack(
+    const AffinePackInfo& info, std::optional<HeadPermutationPlan> permutation) {
+  if (info.k == 0 || info.n == 0) {
+    return Bad("affine unpack dimensions must be positive");
+  }
+  if (info.group != 32 && info.group != 64 && info.group != 128) {
+    return Bad("affine unpack group size must be 32, 64, or 128");
+  }
+  if (info.k % info.group != 0) {
+    return Bad("affine unpack K must be a multiple of group size");
+  }
+  if (info.bits != 4 && info.bits != 8) {
+    return Bad("affine unpack bits must be 4 or 8");
+  }
+  if (info.kind == AffinePackKind::kAwqCodes || info.kind == AffinePackKind::kAwqZeros) {
+    if (info.bits != 4 || info.n % 8 != 0) {
+      return Bad("AWQ requires 4 bits and N multiple of 8");
+    }
+  } else if (info.kind == AffinePackKind::kGptqCodes || info.kind == AffinePackKind::kGptqZeros) {
+    const auto p = 32U / info.bits;
+    if (info.n % p != 0 || info.k % p != 0) {
+      return Bad("GPTQ requires N and K multiple of 32 / bits");
+    }
+  } else if (info.kind == AffinePackKind::kRowPackedCodes) {
+    const auto p = 32U / info.bits;
+    if (info.k % p != 0) {
+      return Bad("Row-packed codes require K multiple of 32 / bits");
+    }
+  } else if (info.kind == AffinePackKind::kTransposeScales) {
+    if (info.scale_bytes != 2 && info.scale_bytes != 4) {
+      return Bad("transpose scales scale_bytes must be 2 or 4");
+    }
+  }
+
+  const std::uint64_t K = info.k;
+  const std::uint64_t N = info.n;
+  const std::uint64_t G = K / info.group;
+  PartRoutePlan out;
+  out.affine_pack_ = info;
+
+  format::PartRole role = format::PartRole::kCodes;
+  switch (info.kind) {
+    case AffinePackKind::kAwqCodes:
+      out.input_bytes_ = K * (N / 8) * 4;
+      out.row_bytes_ = K / 2;
+      out.output_bytes_ = N * out.row_bytes_;
+      role = format::PartRole::kCodes;
+      break;
+    case AffinePackKind::kAwqZeros:
+      out.input_bytes_ = G * (N / 8) * 4;
+      out.row_bytes_ = ((G * 4) + 7) / 8;
+      out.output_bytes_ = N * out.row_bytes_;
+      role = format::PartRole::kZeros;
+      break;
+    case AffinePackKind::kGptqCodes: {
+      const auto p = 32U / info.bits;
+      out.input_bytes_ = (K / p) * N * 4;
+      out.row_bytes_ = K * info.bits / 8;
+      out.output_bytes_ = N * out.row_bytes_;
+      role = format::PartRole::kCodes;
+      break;
+    }
+    case AffinePackKind::kRowPackedCodes: {
+      const auto p = 32U / info.bits;
+      out.input_bytes_ = N * (K / p) * 4;
+      out.row_bytes_ = K * info.bits / 8;
+      out.output_bytes_ = N * out.row_bytes_;
+      role = format::PartRole::kCodes;
+      break;
+    }
+    case AffinePackKind::kGptqZeros: {
+      const auto p = 32U / info.bits;
+      out.input_bytes_ = G * (N / p) * 4;
+      out.row_bytes_ = (G * info.bits + 7) / 8;
+      out.output_bytes_ = N * out.row_bytes_;
+      role = format::PartRole::kZeros;
+      break;
+    }
+    case AffinePackKind::kTransposeScales:
+      out.input_bytes_ = G * N * info.scale_bytes;
+      out.row_bytes_ = G * info.scale_bytes;
+      out.output_bytes_ = N * out.row_bytes_;
+      role = format::PartRole::kBlockScales;
+      break;
+  }
+
+  if (permutation) {
+    auto cursor = permutation->CursorFor(role);
+    if (!cursor) return std::unexpected(cursor.error());
+    out.permutation_ = *cursor;
+  }
+  return out;
+}
 std::uint64_t PartRoutePlan::workspace_bytes() const {
+  if (affine_pack_) {
+    return input_bytes_ + (permutation_ ? output_bytes_ : row_bytes_);
+  }
   if (is_csf_) {
     const std::uint64_t step_rows = csf_scale_atoms_ ? 128 : 16;
-    const std::uint64_t tile_bytes = csf_codec_ == CsfCodec::kNvfp4Csf
-                                         ? 16 + 16 * (csf_cols_ / 2)
-                                         : 16 + 16 * (csf_cols_ / 8);
+    const std::uint64_t tile_bytes =
+        csf_codec_ == CsfCodec::kNvfp4Csf ? 16 + 16 * (csf_cols_ / 2) : 16 + 16 * (csf_cols_ / 8);
     const std::uint64_t step_in = (step_rows / 16) * tile_bytes;
     const std::uint64_t step_out = step_rows * csf_cols_;
     return csf_scale_atoms_ ? (step_in + 2 * step_out) : (step_in + step_out);
@@ -191,6 +291,8 @@ std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
     std::span<std::byte> workspace) const {
   if (is_csf_ && workspace.size() < workspace_bytes())
     return Bad("CSF route workspace was not provided");
+  if (affine_pack_ && workspace.size() < workspace_bytes())
+    return Bad("affine unpack route workspace was not provided");
   if (fold_ && workspace.size() < 4) return Bad("scalar route workspace was not provided");
   if (fold_ && permutation_ && workspace.size() < input_bytes_ + output_bytes_)
     return Bad("permuted fold workspace was not provided");
@@ -206,7 +308,10 @@ std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
   out.stride_ = stride_;
   out.lane_ = lane_;
   out.source_encoding_ = source_encoding_;
-  if (is_csf_) {
+  if (affine_pack_) {
+    out.affine_unpack_ = std::make_unique<AffineUnpackExecution>(*affine_pack_);
+    out.workspace_ = workspace.first(static_cast<std::size_t>(workspace_bytes()));
+  } else if (is_csf_) {
     out.csf_ = std::make_unique<CsfExecution>();
     out.csf_->exceptions = csf_exceptions_;
     out.csf_->codec = csf_codec_;
@@ -214,9 +319,8 @@ std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
     out.csf_->rows = csf_rows_;
     out.csf_->cols = csf_cols_;
     out.csf_->step_rows = csf_scale_atoms_ ? 128 : 16;
-    const std::uint64_t tile_bytes = csf_codec_ == CsfCodec::kNvfp4Csf
-                                         ? 16 + 16 * (csf_cols_ / 2)
-                                         : 16 + 16 * (csf_cols_ / 8);
+    const std::uint64_t tile_bytes =
+        csf_codec_ == CsfCodec::kNvfp4Csf ? 16 + 16 * (csf_cols_ / 2) : 16 + 16 * (csf_cols_ / 8);
     out.csf_->step_in = (out.csf_->step_rows / 16) * tile_bytes;
     out.csf_->step_out = out.csf_->step_rows * csf_cols_;
     out.workspace_ = workspace.first(static_cast<std::size_t>(workspace_bytes()));
@@ -251,6 +355,7 @@ PartRouteExecution& PartRouteExecution::operator=(PartRouteExecution&& other) no
   stride_ = other.stride_;
   lane_ = other.lane_;
   csf_ = std::move(other.csf_);
+  affine_unpack_ = std::move(other.affine_unpack_);
   workspace_ = other.workspace_;
   carry_ = other.carry_;
   carried_ = other.carried_;
@@ -291,20 +396,162 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
     if (failed_) return std::expected<void, Error>(Bad("part route cancelled during its sink"));
     return result;
   };
+  if (affine_unpack_) {
+    const auto take =
+        std::min<std::size_t>(input.size(), static_cast<std::size_t>(input_bytes_ - received_));
+    std::memcpy(workspace_.data() + received_, input.data(), take);
+    received_ += take;
+    input = input.subspan(take);
+    if (received_ < input_bytes_) {
+      complete = true;
+      return {};
+    }
+
+    const auto& pack = affine_unpack_->info;
+    const auto K = pack.k;
+    const auto N = pack.n;
+    const auto G = K / pack.group;
+    const auto bits = pack.bits;
+    constexpr std::array<unsigned, 8> kAwqInv = {0, 4, 1, 5, 2, 6, 3, 7};
+    const std::byte* in = workspace_.data();
+
+    const auto unpack_row = [&](std::uint64_t n, std::span<std::byte> out_row) {
+      switch (pack.kind) {
+        case AffinePackKind::kAwqCodes: {
+          const auto c = n / 8U;
+          const auto shift = kAwqInv[n % 8U] * 4U;
+          for (std::uint64_t j = 0; j < K / 2U; ++j) {
+            const auto k0 = 2U * j;
+            const auto k1 = k0 + 1U;
+            const auto w0 = ReadU32Le(in + (k0 * (N / 8U) + c) * 4U);
+            const auto w1 = ReadU32Le(in + (k1 * (N / 8U) + c) * 4U);
+            const auto nib0 = (w0 >> shift) & 0x0FU;
+            const auto nib1 = (w1 >> shift) & 0x0FU;
+            out_row[j] = static_cast<std::byte>(nib0 | (nib1 << 4U));
+          }
+          break;
+        }
+        case AffinePackKind::kAwqZeros: {
+          const auto c = n / 8U;
+          const auto shift = kAwqInv[n % 8U] * 4U;
+          std::memset(out_row.data(), 0, static_cast<std::size_t>(row_bytes_));
+          for (std::uint64_t g = 0; g < G; ++g) {
+            const auto w = ReadU32Le(in + (g * (N / 8U) + c) * 4U);
+            const auto zp = (w >> shift) & 0x0FU;
+            if ((g & 1U) == 0U) {
+              out_row[g / 2U] = static_cast<std::byte>(zp);
+            } else {
+              out_row[g / 2U] = static_cast<std::byte>(
+                  std::to_integer<std::uint8_t>(out_row[g / 2U]) | (zp << 4U));
+            }
+          }
+          break;
+        }
+        case AffinePackKind::kGptqCodes: {
+          const auto P = 32U / bits;
+          auto* out_words = reinterpret_cast<std::uint32_t*>(out_row.data());
+          for (std::uint64_t w_idx = 0; w_idx < K / P; ++w_idx) {
+            out_words[w_idx] = ReadU32Le(in + (w_idx * N + n) * 4U);
+          }
+          break;
+        }
+        case AffinePackKind::kRowPackedCodes: {
+          std::memcpy(out_row.data(), in + n * row_bytes_, static_cast<std::size_t>(row_bytes_));
+          break;
+        }
+        case AffinePackKind::kGptqZeros: {
+          const auto P = 32U / bits;
+          const auto c = n / P;
+          const auto p = n % P;
+          const auto shift = p * bits;
+          if (bits == 4U) {
+            std::memset(out_row.data(), 0, static_cast<std::size_t>(row_bytes_));
+            for (std::uint64_t g = 0; g < G; ++g) {
+              const auto w = ReadU32Le(in + (g * (N / P) + c) * 4U);
+              const auto raw_zp = (w >> shift) & 0x0FU;
+              const auto zp = (raw_zp + (pack.gptq_v1_offset ? 1U : 0U)) & 0x0FU;
+              if ((g & 1U) == 0U) {
+                out_row[g / 2U] = static_cast<std::byte>(zp);
+              } else {
+                out_row[g / 2U] = static_cast<std::byte>(
+                    std::to_integer<std::uint8_t>(out_row[g / 2U]) | (zp << 4U));
+              }
+            }
+          } else {
+            for (std::uint64_t g = 0; g < G; ++g) {
+              const auto w = ReadU32Le(in + (g * (N / P) + c) * 4U);
+              const auto raw_zp = (w >> shift) & 0xFFU;
+              const auto zp = (raw_zp + (pack.gptq_v1_offset ? 1U : 0U)) & 0xFFU;
+              out_row[g] = static_cast<std::byte>(zp);
+            }
+          }
+          break;
+        }
+        case AffinePackKind::kTransposeScales: {
+          if (pack.scale_bytes == 2U) {
+            auto* out_scales = reinterpret_cast<std::uint16_t*>(out_row.data());
+            const auto* in_scales = reinterpret_cast<const std::uint16_t*>(in);
+            for (std::uint64_t g = 0; g < G; ++g) {
+              out_scales[g] = in_scales[g * N + n];
+            }
+          } else {
+            auto* out_scales = reinterpret_cast<std::uint32_t*>(out_row.data());
+            const auto* in_scales = reinterpret_cast<const std::uint32_t*>(in);
+            for (std::uint64_t g = 0; g < G; ++g) {
+              out_scales[g] = in_scales[g * N + n];
+            }
+          }
+          break;
+        }
+      }
+    };
+
+    if (permutation_) {
+      auto out_buf = workspace_.subspan(static_cast<std::size_t>(input_bytes_),
+                                        static_cast<std::size_t>(output_bytes_));
+      for (std::uint64_t n = 0; n < N; ++n) {
+        unpack_row(n, out_buf.subspan(static_cast<std::size_t>(n * row_bytes_),
+                                      static_cast<std::size_t>(row_bytes_)));
+      }
+      for (std::uint64_t at = 0; at < output_bytes_;) {
+        auto next = permutation_->Next(output_bytes_ - at);
+        if (!next) return std::unexpected(next.error());
+        if (!*next || (**next).source != at || (**next).bytes == 0 ||
+            (**next).bytes > output_bytes_ - at)
+          return Bad("permutation cursor lost source coverage");
+        const auto& run = **next;
+        if (auto ok = emit(run.destination, out_buf.subspan(static_cast<std::size_t>(run.source),
+                                                            static_cast<std::size_t>(run.bytes)));
+            !ok)
+          return ok;
+        at += run.bytes;
+      }
+      acknowledged_ = output_bytes_;
+    } else {
+      auto row_buf = workspace_.subspan(static_cast<std::size_t>(input_bytes_),
+                                        static_cast<std::size_t>(row_bytes_));
+      for (std::uint64_t n = 0; n < N; ++n) {
+        unpack_row(n, row_buf);
+        if (auto ok = emit(n * row_bytes_, row_buf); !ok) return ok;
+        acknowledged_ += row_bytes_;
+      }
+    }
+
+    complete = true;
+    return {};
+  }
   if (csf_) {
     auto& csf = *csf_;
-    const auto tile_bytes = csf.codec == CsfCodec::kNvfp4Csf
-                                ? 16 + 16 * (csf.cols / 2)
-                                : 16 + 16 * (csf.cols / 8);
+    const auto tile_bytes =
+        csf.codec == CsfCodec::kNvfp4Csf ? 16 + 16 * (csf.cols / 2) : 16 + 16 * (csf.cols / 8);
     const auto band_tiles = csf.step_rows / 16;
     auto in_buf = workspace_.subspan(0, static_cast<std::size_t>(csf.step_in));
     auto rows_buf = workspace_.subspan(static_cast<std::size_t>(csf.step_in),
                                        static_cast<std::size_t>(csf.step_out));
     std::span<std::byte> atoms_buf;
     if (csf.scale_atoms) {
-      atoms_buf = workspace_.subspan(
-          static_cast<std::size_t>(csf.step_in + csf.step_out),
-          static_cast<std::size_t>(csf.step_out));
+      atoms_buf = workspace_.subspan(static_cast<std::size_t>(csf.step_in + csf.step_out),
+                                     static_cast<std::size_t>(csf.step_out));
     }
 
     while (!input.empty()) {
@@ -350,9 +597,7 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
         const auto& excs = *csf.exceptions;
         auto it = std::lower_bound(
             excs.begin(), excs.end(), start_byte,
-            [](std::uint32_t exc, std::uint64_t val) {
-              return (exc & 0x00ffffffu) < val;
-            });
+            [](std::uint32_t exc, std::uint64_t val) { return (exc & 0x00ffffffu) < val; });
         for (; it != excs.end(); ++it) {
           const std::uint32_t idx = (*it) & 0x00ffffffu;
           if (idx >= end_byte) break;
@@ -361,12 +606,15 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
         }
       }
 
-      const auto code = (csf.codec == CsfCodec::kNvfp4Csf) ? format::ScaleCode::kUe4m3
-                                                            : format::ScaleCode::kE8m0;
+      const auto code =
+          (csf.codec == CsfCodec::kNvfp4Csf) ? format::ScaleCode::kUe4m3 : format::ScaleCode::kE8m0;
       for (std::uint64_t i = 0; i < csf.step_out; ++i) {
         const auto b = static_cast<std::uint8_t>(rows_buf[static_cast<std::size_t>(i)]);
         if (!format::DefinedScale(code, b)) {
-          return Bad("a block scale is NaN or outside its code (UE4M3 0x00-0x7E, E8M0 0x00-0xFE), which readers decode apart", Rule::kQuantization);
+          return Bad(
+              "a block scale is NaN or outside its code (UE4M3 0x00-0x7E, E8M0 0x00-0xFE), which "
+              "readers decode apart",
+              Rule::kQuantization);
         }
       }
 

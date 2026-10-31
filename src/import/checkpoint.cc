@@ -42,12 +42,40 @@ std::optional<std::uint64_t> SourcePartBytes(const Tensor& tensor) {
     }
     return std::nullopt;
   }
+  if (tensor.affine_pack) {
+    switch (tensor.affine_pack->kind) {
+      case AffinePackKind::kAwqCodes:
+        return (tensor.affine_pack->k * (tensor.affine_pack->n / 8)) * 4;
+      case AffinePackKind::kAwqZeros:
+        return ((tensor.affine_pack->k / tensor.affine_pack->group) * (tensor.affine_pack->n / 8)) *
+               4;
+      case AffinePackKind::kGptqCodes:
+      case AffinePackKind::kRowPackedCodes: {
+        const std::uint64_t pack = 32U / tensor.affine_pack->bits;
+        return ((tensor.affine_pack->k / pack) * tensor.affine_pack->n) * 4;
+      }
+      case AffinePackKind::kGptqZeros: {
+        const std::uint64_t pack = 32U / tensor.affine_pack->bits;
+        return ((tensor.affine_pack->k / tensor.affine_pack->group) *
+                (tensor.affine_pack->n / pack)) *
+               4;
+      }
+      case AffinePackKind::kTransposeScales:
+        return (tensor.affine_pack->k / tensor.affine_pack->group) * tensor.affine_pack->n *
+               tensor.affine_pack->scale_bytes;
+    }
+    return std::nullopt;
+  }
   if (!tensor.scalar_storage) return part->bytes;
   if (tensor.part != format::PartRole::kTensorScale ||
       tensor.format.encoding != format::Encoding::kNvfp4 || !tensor.format.params.tensor_scale ||
-      tensor.format.stacked != 1 || part->bytes != 4 ||
-      (*tensor.scalar_storage != format::Encoding::kBF16 &&
-       *tensor.scalar_storage != format::Encoding::kF16))
+      tensor.format.stacked != 1 || part->bytes != 4)
+    return std::nullopt;
+  if (*tensor.scalar_storage == format::Encoding::kF32 && tensor.scalar_fold.has_value()) {
+    return 4;
+  }
+  if (*tensor.scalar_storage != format::Encoding::kBF16 &&
+      *tensor.scalar_storage != format::Encoding::kF16)
     return std::nullopt;
   return 2;
 }

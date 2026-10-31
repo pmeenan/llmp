@@ -39,6 +39,7 @@
 #include "format/tensor_format.h"
 #include "import/error.h"
 #include "import/files.h"
+#include "import/transforms.h"
 #include "spec/mapping.h"
 
 namespace llmp::import {
@@ -102,6 +103,26 @@ struct CsfScaleInfo {
   std::vector<std::uint32_t> exceptions{};
 };
 
+enum class AffinePackKind : std::uint8_t {
+  kAwqCodes,
+  kAwqZeros,
+  kGptqCodes,
+  kGptqZeros,
+  kTransposeScales,
+  kRowPackedCodes
+};
+
+struct AffinePackInfo {
+  AffinePackKind kind = AffinePackKind::kAwqCodes;
+  std::uint64_t k = 0;
+  std::uint64_t n = 0;
+  std::uint32_t group = 0;
+  std::uint8_t bits = 4;
+  std::uint8_t scale_bytes = 2;
+  bool gptq_v1_offset = false;
+  std::optional<std::size_t> g_idx_tensor_index{};
+};
+
 struct Extent {
   std::uint32_t file = 0;
   std::uint64_t offset = 0;  // in the file
@@ -124,7 +145,9 @@ struct Tensor {
   // its canonical logical format. Only F16/BF16 tensor scales are accepted;
   // import emits an authenticated, lossless conversion to canonical F32.
   std::optional<format::Encoding> scalar_storage{};
+  std::optional<ScalarFold> scalar_fold{};
   std::optional<CsfScaleInfo> csf{};
+  std::optional<AffinePackInfo> affine_pack{};
 };
 // Physical source bytes, validating any scalar-storage override separately
 // from the canonical logical format. A missing result denotes invalid metadata.

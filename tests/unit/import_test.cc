@@ -47,6 +47,7 @@
 #include "import/checkpoint.h"
 #include "import/error.h"
 #include "import/files.h"
+#include "import/normalize.h"
 #include "import/reader.h"
 #include "import/readers/gguf.h"
 #include "import/readers/hf_quant.h"
@@ -1734,10 +1735,14 @@ TEST(ImportQuantizationTest, RecognizesAndRefusesMethods) {
   EXPECT_EQ(config_rule(R"({"quant_method":"compressed-tensors","format":"dense"})"), std::nullopt);
   for (
       const std::string_view qc : {
-          R"({"quant_method":"compressed-tensors","format":"nvfp4-pack-quantized"})",
           R"({"quant_method":"compressed-tensors","format":"float-quantized"})",
-          R"({"quant_method":"awq","bits":4,"group_size":128})",
-          R"({"quant_method":"gptq","bits":4,"group_size":128})",
+          R"({"quant_method":"awq","bits":3,"group_size":128})",
+          R"({"quant_method":"awq","bits":4,"group_size":256})",
+          R"({"quant_method":"awq","bits":4,"group_size":128,"version":"marlin"})",
+          R"({"quant_method":"awq","bits":4,"group_size":128,"zero_point":false})",
+          R"({"quant_method":"gptq","bits":4,"group_size":128,"desc_act":true})",
+          R"({"quant_method":"gptq","bits":3,"group_size":128})",
+          R"({"quant_method":"gptq","bits":4,"group_size":256})",
           R"({"quant_method":"bitsandbytes"})",
           R"({"quant_method":"modelopt","quant_algo":"FP8"})",
           R"({"quant_method":"modelopt","quant_algo":"MIXED_PRECISION","quantized_layers":{"a":{"quant_algo":"INT4_AWQ"}}})",
@@ -1850,6 +1855,216 @@ TEST(ImportQuantizationTest, PairsModelOptNvfp4AndMxfp4Csf) {
             Rule::kQuantization);
 }
 
+TEST(ImportQuantizationTest, PairsAwqAndGptqAndCompressedTensors) {
+  // 1. AWQ: bits 4, group 32, zero_point true, version "gemm"
+  {
+    const std::string awq_cfg =
+        R"({"quant_method":"awq","bits":4,"group_size":32,"zero_point":true,"version":"gemm"})";
+    const auto shard = Shard({
+        E("m.qweight", "I32", {64, 2}),  // K = 64, N = 16 -> 512 bytes
+        E("m.scales", "F16", {2, 16}),   // G = 2, N = 16 -> 64 bytes
+        E("m.qzeros", "I32", {2, 2}),    // G = 2, N / 8 = 2 -> 16 bytes
+    });
+    const auto c = ParseSafetensors(
+        shard, std::format(R"({{"model_type":"t","quantization_config":{}}})", awq_cfg));
+    ASSERT_TRUE(c.has_value()) << c.error().ToString();
+
+    const Tensor& w = Named(*c, "m.weight");
+    EXPECT_EQ(w.format.encoding, Encoding::kAffine);
+    EXPECT_EQ(w.format.params.bits, 4);
+    EXPECT_EQ(w.format.params.group, 32);
+    EXPECT_TRUE(w.format.params.zero_point);
+    EXPECT_EQ(w.format.params.scale, format::AffineScale::kF16);
+    EXPECT_EQ(w.part, PartRole::kCodes);
+    EXPECT_EQ(w.dims, (std::vector<std::uint64_t>{16, 32}));
+    EXPECT_EQ(w.dtype, "U8");
+    ASSERT_TRUE(w.affine_pack.has_value());
+    EXPECT_EQ(w.affine_pack->kind, AffinePackKind::kAwqCodes);
+    EXPECT_EQ(w.affine_pack->k, 64U);
+    EXPECT_EQ(w.affine_pack->n, 16U);
+    EXPECT_EQ(w.affine_pack->group, 32U);
+    EXPECT_EQ(w.affine_pack->bits, 4U);
+
+    const Tensor& s = Named(*c, "m.weight_scale");
+    EXPECT_EQ(s.part, PartRole::kBlockScales);
+    EXPECT_EQ(s.dims, (std::vector<std::uint64_t>{16, 2}));
+    EXPECT_EQ(s.dtype, "F16");
+    ASSERT_TRUE(s.affine_pack.has_value());
+    EXPECT_EQ(s.affine_pack->kind, AffinePackKind::kTransposeScales);
+
+    const Tensor& z = Named(*c, "m.weight_zero");
+    EXPECT_EQ(z.part, PartRole::kZeros);
+    EXPECT_EQ(z.dims, (std::vector<std::uint64_t>{16, 1}));
+    EXPECT_EQ(z.dtype, "U8");
+    ASSERT_TRUE(z.affine_pack.has_value());
+    EXPECT_EQ(z.affine_pack->kind, AffinePackKind::kAwqZeros);
+
+    EXPECT_EQ(SourcePartBytes(w), 512U);
+    EXPECT_EQ(SourcePartBytes(s), 64U);
+    EXPECT_EQ(SourcePartBytes(z), 16U);
+
+    // Refusals
+    EXPECT_EQ(
+        RuleOf(ParseSafetensors(
+            shard,
+            R"({"model_type":"t","quantization_config":{"quant_method":"awq","bits":8,"group_size":32}})")),
+        Rule::kUnsupported);
+    EXPECT_EQ(
+        RuleOf(ParseSafetensors(
+            shard,
+            R"({"model_type":"t","quantization_config":{"quant_method":"awq","bits":4,"group_size":256}})")),
+        Rule::kUnsupported);
+    EXPECT_EQ(
+        RuleOf(ParseSafetensors(
+            shard,
+            R"({"model_type":"t","quantization_config":{"quant_method":"awq","bits":4,"group_size":32,"zero_point":false}})")),
+        Rule::kUnsupported);
+    EXPECT_EQ(
+        RuleOf(ParseSafetensors(
+            shard,
+            R"({"model_type":"t","quantization_config":{"quant_method":"awq","bits":4,"group_size":32,"version":"marlin"}})")),
+        Rule::kUnsupported);
+  }
+
+  // 2. GPTQ: v1, v2, 8-bit, g_idx
+  {
+    // v1: 4-bit with g_idx
+    const std::string gptq_v1_cfg =
+        R"({"quant_method":"gptq","bits":4,"group_size":32,"desc_act":false})";
+    const auto shard_v1 = Shard({
+        E("m.qweight", "I32", {8, 16}),  // K / 8 = 8, N = 16 -> 512 bytes
+        E("m.scales", "F32", {2, 16}),   // G = 2, N = 16 -> 128 bytes
+        E("m.qzeros", "I32", {2, 2}),    // G = 2, N / 8 = 2 -> 16 bytes
+        E("m.g_idx", "I32", {64}),       // K = 64 -> 256 bytes
+    });
+    const auto c_v1 = ParseSafetensors(
+        shard_v1, std::format(R"({{"model_type":"t","quantization_config":{}}})", gptq_v1_cfg));
+    ASSERT_TRUE(c_v1.has_value()) << c_v1.error().ToString();
+
+    const Tensor& w = Named(*c_v1, "m.weight");
+    EXPECT_EQ(w.format.encoding, Encoding::kAffine);
+    EXPECT_EQ(w.format.params.bits, 4);
+    EXPECT_EQ(w.format.params.group, 32);
+    EXPECT_TRUE(w.format.params.zero_point);
+    EXPECT_EQ(w.format.params.scale, format::AffineScale::kF32);
+    ASSERT_TRUE(w.affine_pack.has_value());
+    EXPECT_EQ(w.affine_pack->kind, AffinePackKind::kGptqCodes);
+    EXPECT_TRUE(w.affine_pack->gptq_v1_offset);
+    ASSERT_TRUE(w.affine_pack->g_idx_tensor_index.has_value());
+
+    const Tensor& s = Named(*c_v1, "m.weight_scale");
+    EXPECT_EQ(s.part, PartRole::kBlockScales);
+    ASSERT_TRUE(s.affine_pack.has_value());
+    EXPECT_EQ(s.affine_pack->kind, AffinePackKind::kTransposeScales);
+
+    const Tensor& z = Named(*c_v1, "m.weight_zero");
+    EXPECT_EQ(z.part, PartRole::kZeros);
+    ASSERT_TRUE(z.affine_pack.has_value());
+    EXPECT_EQ(z.affine_pack->kind, AffinePackKind::kGptqZeros);
+    EXPECT_TRUE(z.affine_pack->gptq_v1_offset);
+
+    EXPECT_EQ(SourcePartBytes(w), 512U);
+    EXPECT_EQ(SourcePartBytes(s), 128U);
+    EXPECT_EQ(SourcePartBytes(z), 16U);
+
+    // v2: checkpoint_format "gptq_v2"
+    const std::string gptq_v2_cfg =
+        R"({"quant_method":"gptq","bits":4,"group_size":32,"checkpoint_format":"gptq_v2"})";
+    const auto c_v2 = ParseSafetensors(
+        shard_v1, std::format(R"({{"model_type":"t","quantization_config":{}}})", gptq_v2_cfg));
+    ASSERT_TRUE(c_v2.has_value()) << c_v2.error().ToString();
+    EXPECT_FALSE(Named(*c_v2, "m.weight").affine_pack->gptq_v1_offset);
+    EXPECT_FALSE(Named(*c_v2, "m.weight_zero").affine_pack->gptq_v1_offset);
+
+    // 8-bit GPTQ
+    const std::string gptq_8b_cfg = R"({"quant_method":"gptq","bits":8,"group_size":32})";
+    const auto shard_8b = Shard({
+        E("m.qweight", "I32", {16, 16}),  // K / 4 = 16, N = 16 -> 1024 bytes
+        E("m.scales", "F16", {2, 16}),    // G = 2, N = 16 -> 64 bytes
+        E("m.qzeros", "I32", {2, 4}),     // G = 2, N / 4 = 4 -> 32 bytes
+    });
+    const auto c_8b = ParseSafetensors(
+        shard_8b, std::format(R"({{"model_type":"t","quantization_config":{}}})", gptq_8b_cfg));
+    ASSERT_TRUE(c_8b.has_value()) << c_8b.error().ToString();
+    const Tensor& w8 = Named(*c_8b, "m.weight");
+    EXPECT_EQ(w8.dims, (std::vector<std::uint64_t>{16, 64}));
+    EXPECT_EQ(w8.format.params.bits, 8);
+    const Tensor& z8 = Named(*c_8b, "m.weight_zero");
+    EXPECT_EQ(z8.dims, (std::vector<std::uint64_t>{16, 2}));
+    EXPECT_EQ(SourcePartBytes(w8), 1024U);
+    EXPECT_EQ(SourcePartBytes(z8), 32U);
+
+    // Refusals
+    EXPECT_EQ(
+        RuleOf(ParseSafetensors(
+            shard_v1,
+            R"({"model_type":"t","quantization_config":{"quant_method":"gptq","bits":4,"group_size":32,"desc_act":true}})")),
+        Rule::kUnsupported);
+    EXPECT_EQ(RuleOf(ParseSafetensors(
+                  Shard({E("m.qweight", "I32", {8, 16})}),
+                  std::format(R"({{"model_type":"t","quantization_config":{}}})", gptq_v1_cfg))),
+              Rule::kQuantization);
+  }
+
+  // 3. compressed-tensors: nvfp4-pack-quantized and pack-quantized
+  {
+    // nvfp4-pack-quantized
+    const std::string nvfp4_cfg =
+        R"({"quant_method":"compressed-tensors","format":"nvfp4-pack-quantized"})";
+    const auto nvfp4_shard = Shard({
+        E("m.weight_packed", "U8", {16, 32}),     // N = 16, K = 64
+        E("m.weight_scale", "F8_E4M3", {16, 4}),  // N = 16, K / 16 = 4
+        E("m.weight_global_scale", "F32", {1}),
+    });
+    const auto c_nv = ParseSafetensors(
+        nvfp4_shard, std::format(R"({{"model_type":"t","quantization_config":{}}})", nvfp4_cfg));
+    ASSERT_TRUE(c_nv.has_value()) << c_nv.error().ToString();
+
+    const Tensor& w = Named(*c_nv, "m.weight");
+    EXPECT_EQ(w.format.encoding, Encoding::kNvfp4);
+    EXPECT_EQ(w.part, PartRole::kCodes);
+    EXPECT_TRUE(w.format.params.tensor_scale);
+
+    const Tensor& s = Named(*c_nv, "m.weight_scale");
+    EXPECT_EQ(s.format.encoding, Encoding::kNvfp4);
+    EXPECT_EQ(s.part, PartRole::kBlockScales);
+
+    const Tensor& s2 = Named(*c_nv, "m.weight_scale_2");
+    EXPECT_EQ(s2.format.encoding, Encoding::kNvfp4);
+    EXPECT_EQ(s2.part, PartRole::kTensorScale);
+    EXPECT_EQ(s2.scalar_storage, Encoding::kF32);
+    EXPECT_EQ(s2.scalar_fold, ScalarFold::kReciprocal);
+    EXPECT_EQ(SourcePartBytes(s2), 4U);
+
+    // pack-quantized
+    const std::string pack_cfg =
+        R"({"quant_method":"compressed-tensors","format":"pack-quantized","config_groups":{"g":{"weights":{"num_bits":4,"group_size":32,"strategy":"group","symmetric":false}}}})";
+    const auto pack_shard = Shard({
+        E("m.weight_packed", "I32", {16, 8}),     // [N, K / 8] -> row packed
+        E("m.weight_scale", "F16", {16, 2}),      // [N, G] -> already row major
+        E("m.weight_zero_point", "I32", {2, 2}),  // [G, N / 8]
+    });
+    const auto c_pack = ParseSafetensors(
+        pack_shard, std::format(R"({{"model_type":"t","quantization_config":{}}})", pack_cfg));
+    ASSERT_TRUE(c_pack.has_value()) << c_pack.error().ToString();
+
+    const Tensor& pw = Named(*c_pack, "m.weight");
+    EXPECT_EQ(pw.format.encoding, Encoding::kAffine);
+    ASSERT_TRUE(pw.affine_pack.has_value());
+    EXPECT_EQ(pw.affine_pack->kind, AffinePackKind::kRowPackedCodes);
+
+    const Tensor& ps = Named(*c_pack, "m.weight_scale");
+    EXPECT_EQ(ps.format.encoding, Encoding::kAffine);
+    EXPECT_FALSE(ps.affine_pack.has_value());  // row major, no transpose needed
+
+    const Tensor& pz = Named(*c_pack, "m.weight_zero");
+    EXPECT_EQ(pz.format.encoding, Encoding::kAffine);
+    ASSERT_TRUE(pz.affine_pack.has_value());
+    EXPECT_EQ(pz.affine_pack->kind, AffinePackKind::kGptqZeros);
+    EXPECT_FALSE(pz.affine_pack->gptq_v1_offset);
+  }
+}
+
 // ---------------------------------------------------------------- directories
 
 using ImportSafetensorsFilesTest = ScratchTest;
@@ -1932,10 +2147,9 @@ TEST_F(ImportSafetensorsFilesTest, ReadsShardsWithRelativeTensorsPrefix) {
   const auto b = Shard({E("c", "BF16", {4})});
   Write(dir_ / "tensors" / "model-00001.safetensors", a);
   Write(dir_ / "tensors" / "model-00002.safetensors", b);
-  Write(dir_ / "model.safetensors.index.json",
-        Index({{"a", "tensors/model-00001.safetensors"},
-               {"b", "tensors/model-00001.safetensors"},
-               {"c", "tensors/model-00002.safetensors"}}));
+  Write(dir_ / "model.safetensors.index.json", Index({{"a", "tensors/model-00001.safetensors"},
+                                                      {"b", "tensors/model-00001.safetensors"},
+                                                      {"c", "tensors/model-00002.safetensors"}}));
   const auto c = ReadCheckpoint(dir_);
   ASSERT_TRUE(c.has_value()) << c.error().ToString();
   EXPECT_EQ(c->architecture, "test");
@@ -1953,8 +2167,7 @@ TEST_F(ImportSafetensorsFilesTest, ReadsShardsWithRelativeTensorsPrefix) {
   Write(dir_ / "model.safetensors.index.json",
         Index({{"a", "tensors/../model-00001.safetensors"}}));
   EXPECT_EQ(RuleOf(ReadSafetensors(dir_)), Rule::kConfig);
-  Write(dir_ / "model.safetensors.index.json",
-        Index({{"a", "other/model-00001.safetensors"}}));
+  Write(dir_ / "model.safetensors.index.json", Index({{"a", "other/model-00001.safetensors"}}));
   EXPECT_EQ(RuleOf(ReadSafetensors(dir_)), Rule::kConfig);
 }
 
@@ -2063,6 +2276,92 @@ TEST_F(ImportSafetensorsFilesTest, OpensDirectoriesThroughLinks) {
   // fetched) is a broken checkpoint, not one without that document.
   std::filesystem::create_symlink("../blobs/never-fetched", dir_ / "ckpt" / "hf_quant_config.json");
   EXPECT_EQ(RuleOf(ReadSafetensors(dir_ / "ckpt")), Rule::kFileType);
+}
+
+TEST_F(ImportSafetensorsFilesTest, GptqStaticGidxValidationAndRefusal) {
+  constexpr NormalizationLimits kFunded{std::uint64_t{2} << 30U, std::uint64_t{1} << 45U};
+  const std::string config = R"({
+    "model_type": "llama",
+    "architectures": ["LlamaForCausalLM"],
+    "hidden_size": 32,
+    "intermediate_size": 64,
+    "num_hidden_layers": 1,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 1,
+    "head_dim": 16,
+    "max_position_embeddings": 128,
+    "rms_norm_eps": 0.000001,
+    "rope_theta": 10000,
+    "hidden_act": "silu",
+    "vocab_size": 10,
+    "tie_word_embeddings": false,
+    "quantization_config": {
+      "quant_method": "gptq",
+      "bits": 4,
+      "group_size": 32,
+      "desc_act": false
+    }
+  })";
+
+  std::vector<Entry> entries{
+      E("model.embed_tokens.weight", "F16", {10, 32}),
+      E("model.norm.weight", "F16", {32}),
+      E("lm_head.weight", "F16", {10, 32}),
+      E("model.layers.0.input_layernorm.weight", "F16", {32}),
+      E("model.layers.0.post_attention_layernorm.weight", "F16", {32}),
+      E("model.layers.0.self_attn.q_proj.qweight", "I32", {4, 32}),
+      E("model.layers.0.self_attn.q_proj.scales", "F16", {1, 32}),
+      E("model.layers.0.self_attn.q_proj.qzeros", "I32", {1, 4}),
+      E("model.layers.0.self_attn.q_proj.g_idx", "I32", {32}),
+      E("model.layers.0.self_attn.k_proj.weight", "F16", {16, 32}),
+      E("model.layers.0.self_attn.v_proj.weight", "F16", {16, 32}),
+      E("model.layers.0.self_attn.o_proj.weight", "F16", {32, 32}),
+      E("model.layers.0.mlp.gate_proj.weight", "F16", {64, 32}),
+      E("model.layers.0.mlp.up_proj.weight", "F16", {64, 32}),
+      E("model.layers.0.mlp.down_proj.weight", "F16", {32, 64}),
+  };
+
+  Write(dir_ / "config.json", config);
+  Write(dir_ / "model.safetensors", Shard(entries));
+
+  auto cp_info = ReadSafetensors(dir_);
+  ASSERT_TRUE(cp_info.has_value()) << cp_info.error().ToString();
+  const Tensor& g_tensor = Named(*cp_info, "model.layers.0.self_attn.q_proj.g_idx");
+  const auto g_offset = g_tensor.extent.offset;
+
+  // 1. Static group order: g_idx[k] = k / 32 = 0
+  {
+    int fd = ::open((dir_ / "model.safetensors").c_str(), O_WRONLY);
+    ASSERT_GE(fd, 0);
+    std::vector<std::int32_t> static_g(32, 0);
+    ASSERT_EQ(
+        ::pwrite(fd, static_g.data(), 32 * sizeof(std::int32_t), static_cast<off_t>(g_offset)),
+        static_cast<ssize_t>(32 * sizeof(std::int32_t)));
+    ::close(fd);
+
+    auto cp = ReadSafetensors(dir_);
+    ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+    auto plan = Normalize(std::move(*cp), kFunded);
+    ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
+  }
+
+  // 2. Non-static order: g_idx[0] = 1 != 0
+  {
+    int fd = ::open((dir_ / "model.safetensors").c_str(), O_WRONLY);
+    ASSERT_GE(fd, 0);
+    std::vector<std::int32_t> bad_g(32, 0);
+    bad_g[0] = 1;
+    ASSERT_EQ(::pwrite(fd, bad_g.data(), 32 * sizeof(std::int32_t), static_cast<off_t>(g_offset)),
+              static_cast<ssize_t>(32 * sizeof(std::int32_t)));
+    ::close(fd);
+
+    auto cp = ReadSafetensors(dir_);
+    ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+    auto plan = Normalize(std::move(*cp), kFunded);
+    ASSERT_FALSE(plan.has_value());
+    EXPECT_EQ(plan.error().rule, Rule::kUnsupported);
+    EXPECT_TRUE(plan.error().reason.contains("GPTQ g_idx is not static group order"));
+  }
 }
 
 }  // namespace

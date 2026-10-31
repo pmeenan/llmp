@@ -308,7 +308,8 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
     }
   if (!found && source_part != format::PartRole::kData && source_part != format::PartRole::kCodes) {
     std::string_view stripped_name = name;
-    if (stripped_name.ends_with(".nvfp4_csf_fixed") || stripped_name.ends_with(".mxfp4_csf_fixed")) {
+    if (stripped_name.ends_with(".nvfp4_csf_fixed") ||
+        stripped_name.ends_with(".mxfp4_csf_fixed")) {
       stripped_name.remove_suffix(16);
     }
     for (std::string_view suffix :
@@ -376,9 +377,9 @@ std::string WeightName(std::string_view name, format::PartRole part) {
   if (stripped.ends_with(".nvfp4_csf_fixed") || stripped.ends_with(".mxfp4_csf_fixed")) {
     stripped.remove_suffix(16);
   }
-  for (std::string_view suffix : {".weight_scale_2", ".weight_scale_inv", ".weight_scale",
-                                  ".weight_bias", ".weight_zero", ".scales", ".scale", ".biases",
-                                  ".zeros"})
+  for (std::string_view suffix :
+       {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".weight_bias", ".weight_zero",
+        ".scales", ".scale", ".biases", ".zeros"})
     if (stripped.ends_with(suffix))
       return std::string(stripped.substr(0, stripped.size() - suffix.size())) + ".weight";
   return std::string(name);
@@ -396,9 +397,15 @@ bool SourceDescriptor(const Tensor& tensor) {
   for (const auto dim : tensor.dims)
     if (dim == 0 || __builtin_mul_overflow(elements, dim, &elements)) return false;
   std::uint64_t physical_bytes = 0;
-  if (__builtin_mul_overflow(elements, static_cast<std::uint64_t>(*element), &physical_bytes) ||
-      physical_bytes != *bytes)
+  if (__builtin_mul_overflow(elements, static_cast<std::uint64_t>(*element), &physical_bytes))
     return false;
+  if (tensor.csf || tensor.affine_pack) {
+    const auto parts = format::PartsOf(tensor.format);
+    const auto part = parts ? parts->Find(tensor.part) : std::nullopt;
+    if (!part || physical_bytes != part->bytes || tensor.extent.bytes != *bytes) return false;
+  } else {
+    if (physical_bytes != *bytes) return false;
+  }
   if (tensor.scalar_storage && *physical != *tensor.scalar_storage) return false;
   if (tensor.part == format::PartRole::kTensorScale)
     return (*physical == format::Encoding::kF32 || tensor.scalar_storage) && elements == 1 &&
@@ -415,8 +422,14 @@ bool SourceDescriptor(const Tensor& tensor) {
         (expected.ne[0] * bits) % (*element * 8U) != 0)
       return false;
     expected.ne[0] = expected.ne[0] * bits / (*element * 8U);
+  } else if (tensor.part == format::PartRole::kZeros &&
+             tensor.format.encoding == format::Encoding::kAffine) {
+    if (*physical != format::Encoding::kU8) return false;
+    const auto group = tensor.format.params.group;
+    if (group == 0 || expected.ne[0] % group != 0) return false;
+    expected.ne[0] = ((expected.ne[0] / group) * tensor.format.params.bits + 7U) / 8U;
   } else if (tensor.part == format::PartRole::kBlockScales ||
-             tensor.part == format::PartRole::kBiases || tensor.part == format::PartRole::kZeros) {
+             tensor.part == format::PartRole::kBiases) {
     if (tensor.format.encoding == format::Encoding::kFp8Scaled &&
         tensor.part == format::PartRole::kBlockScales) {
       if (*physical != format::Encoding::kF32) return false;
@@ -474,9 +487,9 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
           return std::ranges::contains(part.sources, ti);
         }))
       continue;
-    if (SemanticTensor(table, tensor.name) ||
-        tensor.name.ends_with(".nvfp4_csf_exceptions") ||
-        tensor.name.ends_with(".mxfp4_csf_exceptions")) {
+    if (SemanticTensor(table, tensor.name) || tensor.name.ends_with(".nvfp4_csf_exceptions") ||
+        tensor.name.ends_with(".mxfp4_csf_exceptions") || tensor.name.ends_with(".g_idx") ||
+        tensor.name == "g_idx") {
       inventory.dispositions[ti] = {SourceDispositionKind::kSemantic, 1};
       continue;
     }
@@ -1265,8 +1278,12 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       return Bad("invalid source tensor name", ItemKind::kTensor, i);
     const auto name =
         TensorName(t, s.container, tensor.name, static_cast<std::uint32_t>(layers), tensor.part);
+    const bool is_semantic = SemanticTensor(m, tensor.name) ||
+                             tensor.name.ends_with(".nvfp4_csf_exceptions") ||
+                             tensor.name.ends_with(".mxfp4_csf_exceptions") ||
+                             tensor.name.ends_with(".g_idx") || tensor.name == "g_idx";
     if ((!name && IgnoredTensor(t, tensor.name, static_cast<std::uint32_t>(layers))) ||
-        SemanticTensor(m, tensor.name)) {
+        is_semantic) {
       const auto& extent = tensor.extent;
       const auto parts = format::PartsOf(tensor.format);
       const auto part = parts ? parts->Find(tensor.part) : std::nullopt;
@@ -1950,6 +1967,35 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
         plan.semantic_.push_back({static_cast<std::uint32_t>(exc_ti), exc_tensor.extent,
                                   base::Sha256{}.Update(exc_bytes).Finish()});
       }
+    }
+  }
+  std::set<std::size_t> recorded_g_idx;
+  for (std::size_t ti = 0; ti < plan.source_.tensors.size(); ++ti) {
+    auto& tensor = plan.source_.tensors[ti];
+    if (!tensor.affine_pack || !tensor.affine_pack->g_idx_tensor_index) continue;
+    const std::size_t g_idx_ti = *tensor.affine_pack->g_idx_tensor_index;
+    if (g_idx_ti >= input.tensors.size()) return Bad("GPTQ g_idx tensor index out of range");
+    const auto& g_tensor = input.tensors[g_idx_ti];
+    const std::uint64_t k = tensor.affine_pack->k;
+    const std::uint32_t group = tensor.affine_pack->group;
+    if (group == 0 || g_tensor.extent.bytes != k * 4) {
+      return Bad("GPTQ g_idx extent does not match K elements", ItemKind::kTensor,
+                 static_cast<std::uint32_t>(g_idx_ti), Rule::kBounds);
+    }
+    std::vector<std::byte> g_bytes(static_cast<std::size_t>(g_tensor.extent.bytes));
+    if (auto read = input.Read(g_tensor.extent, 0, g_bytes); !read)
+      return std::unexpected(read.error());
+    for (std::uint64_t i = 0; i < k; ++i) {
+      std::int32_t val = 0;
+      std::memcpy(&val, g_bytes.data() + i * 4, sizeof(std::int32_t));
+      if (val != static_cast<std::int32_t>(i / group)) {
+        return Bad("GPTQ g_idx is not static group order", ItemKind::kTensor,
+                   static_cast<std::uint32_t>(g_idx_ti), Rule::kUnsupported);
+      }
+    }
+    if (recorded_g_idx.insert(g_idx_ti).second) {
+      plan.semantic_.push_back({static_cast<std::uint32_t>(g_idx_ti), g_tensor.extent,
+                                base::Sha256{}.Update(g_bytes).Finish()});
     }
   }
   const bool drafter = table.role == spec::StageRole::kDrafter;
