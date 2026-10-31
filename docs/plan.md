@@ -2311,7 +2311,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         image-to-video, on D-041's job machinery, with generated media kept
         only until fetched or expired.
       - `/v1/audio/speech` on three text-to-speech testbeds (owner,
-        2026-10-02; Qwen3-TTS added 2026-10-09):
+        2026-10-02; Qwen3-TTS added 2026-10-09; **done 2026-10-31** in `src/model/speech_pipeline.{h,cc}` and `tests/unit/speech_pipeline_test.cc`: [speech TTS pipelines, native Kokoro G2P, voice cache and priority streaming](experiments/m35-speech-tts-pipelines/README.md)):
         - **Breeze-TTS-2:** 3.47B in BF16. A T5Gemma2 text encoder (26
           layers), a Qwen3 backbone (28 layers, 2048 wide), a depth
           decoder over 16 codebooks and a Mimi-style codec at 24 kHz.

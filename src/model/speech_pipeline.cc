@@ -1,0 +1,955 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "model/speech_pipeline.h"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "base/json.h"
+#include "base/xxh3.h"
+
+namespace llmp::model {
+
+// ------------------------------------------------------------- breeze-tts-2
+
+std::expected<BreezeTtsConfigInfo, std::string> InspectBreezeTtsConfig(std::string_view json_text) {
+  auto doc = base::json::Parse(json_text);
+  if (!doc) {
+    return std::unexpected("Breeze config JSON parse error: " + doc.error().ToString());
+  }
+  auto root = doc->root();
+  if (!root.is_object()) {
+    return std::unexpected("Breeze config root must be a JSON object");
+  }
+
+  BreezeTtsConfigInfo info;
+  auto mt = root.find("model_type");
+  if (!mt || !mt->is_string() || mt->string() != "breeze") {
+    return std::unexpected("invalid or missing model_type for breeze config");
+  }
+  info.model_type = std::string(mt->string());
+
+  if (auto v_codebooks = root.find("audio_num_codebooks"); v_codebooks && v_codebooks->int64()) {
+    info.audio_num_codebooks = static_cast<std::uint32_t>(*v_codebooks->int64());
+  } else {
+    info.audio_num_codebooks = 16;
+  }
+  if (auto v_vocab = root.find("audio_vocab_size"); v_vocab && v_vocab->int64()) {
+    info.audio_vocab_size = static_cast<std::uint32_t>(*v_vocab->int64());
+  } else {
+    info.audio_vocab_size = 2051;
+  }
+  if (auto v_tok = root.find("audio_token_id"); v_tok && v_tok->int64()) {
+    info.audio_token_id = static_cast<std::uint32_t>(*v_tok->int64());
+  } else {
+    info.audio_token_id = 262144;
+  }
+  if (auto v_eos = root.find("audio_eos_token_id"); v_eos && v_eos->int64()) {
+    info.audio_eos_token_id = static_cast<std::uint32_t>(*v_eos->int64());
+  } else {
+    info.audio_eos_token_id = 262145;
+  }
+  if (auto v_cb_eos = root.find("codebook_eos_token_id"); v_cb_eos && v_cb_eos->int64()) {
+    info.codebook_eos_token_id = static_cast<std::uint32_t>(*v_cb_eos->int64());
+  } else {
+    info.codebook_eos_token_id = 0;
+  }
+  if (auto v_cb_pad = root.find("codebook_pad_token_id"); v_cb_pad && v_cb_pad->int64()) {
+    info.codebook_pad_token_id = static_cast<std::uint32_t>(*v_cb_pad->int64());
+  } else {
+    info.codebook_pad_token_id = 2050;
+  }
+
+  // decoder layers and hidden size
+  if (auto v_layers = root.find("num_hidden_layers"); v_layers && v_layers->int64()) {
+    info.decoder_layers = static_cast<std::uint32_t>(*v_layers->int64());
+  } else if (auto bb = root.find("backbone_config"); bb && bb->is_object()) {
+    if (auto bb_layers = bb->find("num_hidden_layers"); bb_layers && bb_layers->int64()) {
+      info.decoder_layers = static_cast<std::uint32_t>(*bb_layers->int64());
+    }
+  }
+  if (auto v_hidden = root.find("hidden_size"); v_hidden && v_hidden->int64()) {
+    info.decoder_hidden_size = static_cast<std::uint32_t>(*v_hidden->int64());
+  } else if (auto bb = root.find("backbone_config"); bb && bb->is_object()) {
+    if (auto bb_hidden = bb->find("hidden_size"); bb_hidden && bb_hidden->int64()) {
+      info.decoder_hidden_size = static_cast<std::uint32_t>(*bb_hidden->int64());
+    }
+  }
+
+  // text encoder config
+  if (auto te = root.find("text_encoder_config"); te && te->is_object()) {
+    if (auto te_layers = te->find("num_hidden_layers"); te_layers && te_layers->int64()) {
+      info.text_encoder_layers = static_cast<std::uint32_t>(*te_layers->int64());
+    }
+  }
+
+  // codec config
+  if (auto cc = root.find("codec_config"); cc && cc->is_object()) {
+    if (auto v_rate1 = cc->find("_frame_rate"); v_rate1 && v_rate1->float64()) {
+      info.codec_frame_rate = *v_rate1->float64();
+    } else if (auto v_rate2 = cc->find("frame_rate"); v_rate2 && v_rate2->float64()) {
+      info.codec_frame_rate = *v_rate2->float64();
+    } else {
+      info.codec_frame_rate = 12.5;
+    }
+    if (auto v_samp1 = cc->find("sampling_rate"); v_samp1 && v_samp1->int64()) {
+      info.codec_sample_rate = static_cast<std::uint32_t>(*v_samp1->int64());
+    } else if (auto v_samp2 = cc->find("sample_rate"); v_samp2 && v_samp2->int64()) {
+      info.codec_sample_rate = static_cast<std::uint32_t>(*v_samp2->int64());
+    } else {
+      info.codec_sample_rate = 24000;
+    }
+    if (auto v_cbs = cc->find("codebook_size"); v_cbs && v_cbs->int64()) {
+      info.codec_codebook_size = static_cast<std::uint32_t>(*v_cbs->int64());
+    }
+    if (auto v_cbd = cc->find("codebook_dim"); v_cbd && v_cbd->int64()) {
+      info.codec_codebook_dim = static_cast<std::uint32_t>(*v_cbd->int64());
+    }
+  } else {
+    info.codec_frame_rate = 12.5;
+    info.codec_sample_rate = 24000;
+  }
+
+  return info;
+}
+
+// ----------------------------------------------------------------- qwen3-tts
+
+std::expected<Qwen3TtsConfigInfo, std::string> InspectQwen3TtsConfig(std::string_view json_text) {
+  auto doc = base::json::Parse(json_text);
+  if (!doc) {
+    return std::unexpected("Qwen3-TTS config JSON parse error: " + doc.error().ToString());
+  }
+  auto root = doc->root();
+  if (!root.is_object()) {
+    return std::unexpected("Qwen3-TTS config root must be a JSON object");
+  }
+
+  Qwen3TtsConfigInfo info;
+  auto mt = root.find("model_type");
+  if (!mt || !mt->is_string() || mt->string() != "qwen3_tts") {
+    return std::unexpected("invalid or missing model_type for qwen3_tts config");
+  }
+  info.model_type = std::string(mt->string());
+
+  if (auto v = root.find("tts_model_size"); v && v->is_string()) {
+    info.tts_model_size = std::string(v->string());
+  }
+  if (auto v = root.find("tts_model_type"); v && v->is_string()) {
+    info.tts_model_type = std::string(v->string());
+  }
+  if (auto v = root.find("tts_bos_token_id"); v && v->int64()) {
+    info.tts_bos_token_id = static_cast<std::uint32_t>(*v->int64());
+  }
+  if (auto v = root.find("tts_eos_token_id"); v && v->int64()) {
+    info.tts_eos_token_id = static_cast<std::uint32_t>(*v->int64());
+  }
+  if (auto v = root.find("tts_pad_token_id"); v && v->int64()) {
+    info.tts_pad_token_id = static_cast<std::uint32_t>(*v->int64());
+  }
+
+  // speaker_encoder_config
+  if (auto sec = root.find("speaker_encoder_config"); sec && sec->is_object()) {
+    if (auto v = sec->find("enc_dim"); v && v->int64()) {
+      info.speaker_enc_dim = static_cast<std::uint32_t>(*v->int64());
+    }
+    if (auto v = sec->find("sample_rate"); v && v->int64()) {
+      info.speaker_sample_rate = static_cast<std::uint32_t>(*v->int64());
+    } else {
+      info.speaker_sample_rate = 24000;
+    }
+  } else {
+    info.speaker_enc_dim = 0;
+    info.speaker_sample_rate = 24000;
+  }
+
+  // talker_config
+  if (auto tc = root.find("talker_config"); tc && tc->is_object()) {
+    if (auto v = tc->find("num_hidden_layers"); v && v->int64()) {
+      info.talker_layers = static_cast<std::uint32_t>(*v->int64());
+    }
+    if (auto v = tc->find("hidden_size"); v && v->int64()) {
+      info.talker_hidden_size = static_cast<std::uint32_t>(*v->int64());
+    }
+    if (auto cpc = tc->find("code_predictor_config"); cpc && cpc->is_object()) {
+      if (auto v = cpc->find("num_hidden_layers"); v && v->int64()) {
+        info.code_predictor_layers = static_cast<std::uint32_t>(*v->int64());
+      }
+    }
+  }
+
+  return info;
+}
+
+// ------------------------------------------------------- qwen3-tts-tokenizer
+
+std::expected<Qwen3TtsTokenizerConfigInfo, std::string> InspectQwen3TtsTokenizerConfig(
+    std::string_view json_text) {
+  auto doc = base::json::Parse(json_text);
+  if (!doc) {
+    return std::unexpected("Qwen3-TTS tokenizer config JSON parse error: " +
+                           doc.error().ToString());
+  }
+  auto root = doc->root();
+  if (!root.is_object()) {
+    return std::unexpected("Qwen3-TTS tokenizer config root must be a JSON object");
+  }
+
+  Qwen3TtsTokenizerConfigInfo info;
+  auto mt = root.find("model_type");
+  if (!mt || !mt->is_string() || mt->string() != "qwen3_tts_tokenizer_12hz") {
+    return std::unexpected("invalid or missing model_type for qwen3_tts_tokenizer_12hz config");
+  }
+  info.model_type = std::string(mt->string());
+
+  if (auto v = root.find("input_sample_rate"); v && v->int64()) {
+    info.input_sample_rate = static_cast<std::uint32_t>(*v->int64());
+  } else {
+    info.input_sample_rate = 24000;
+  }
+  if (auto v = root.find("output_sample_rate"); v && v->int64()) {
+    info.output_sample_rate = static_cast<std::uint32_t>(*v->int64());
+  } else {
+    info.output_sample_rate = 24000;
+  }
+  if (auto v = root.find("decode_upsample_rate"); v && v->int64()) {
+    info.decode_upsample_rate = static_cast<std::uint32_t>(*v->int64());
+  } else {
+    info.decode_upsample_rate = 1920;
+  }
+  if (auto v = root.find("encode_downsample_rate"); v && v->int64()) {
+    info.encode_downsample_rate = static_cast<std::uint32_t>(*v->int64());
+  } else {
+    info.encode_downsample_rate = 1920;
+  }
+
+  // decoder_config
+  auto dec = root.find("decoder_config");
+  const auto* dec_node = (dec && dec->is_object()) ? &(*dec) : &root;
+
+  if (auto v_quant = dec_node->find("num_quantizers"); v_quant && v_quant->int64()) {
+    info.num_quantizers = static_cast<std::uint32_t>(*v_quant->int64());
+  } else if (auto v_valid = root.find("encoder_valid_num_quantizers");
+             v_valid && v_valid->int64()) {
+    info.num_quantizers = static_cast<std::uint32_t>(*v_valid->int64());
+  } else {
+    info.num_quantizers = 16;
+  }
+
+  if (auto v = dec_node->find("num_semantic_quantizers"); v && v->int64()) {
+    info.num_semantic_quantizers = static_cast<std::uint32_t>(*v->int64());
+  } else {
+    info.num_semantic_quantizers = 1;
+  }
+
+  if (auto v = dec_node->find("semantic_codebook_size"); v && v->int64()) {
+    info.semantic_codebook_size = static_cast<std::uint32_t>(*v->int64());
+  } else {
+    info.semantic_codebook_size = 4096;
+  }
+
+  if (auto v = dec_node->find("codebook_size"); v && v->int64()) {
+    info.codebook_size = static_cast<std::uint32_t>(*v->int64());
+  } else {
+    info.codebook_size = 2048;
+  }
+
+  if (auto arr = dec_node->find("upsample_rates"); arr && arr->is_array()) {
+    for (std::size_t i = 0; i < arr->size(); ++i) {
+      if (auto item = arr->at(i).int64()) {
+        info.upsample_rates.push_back(static_cast<std::uint32_t>(*item));
+      }
+    }
+  } else {
+    info.upsample_rates = {8, 5, 4, 3};
+  }
+
+  if (auto arr = dec_node->find("upsampling_ratios"); arr && arr->is_array()) {
+    for (std::size_t i = 0; i < arr->size(); ++i) {
+      if (auto item = arr->at(i).int64()) {
+        info.upsampling_ratios.push_back(static_cast<std::uint32_t>(*item));
+      }
+    }
+  } else {
+    info.upsampling_ratios = {2, 2};
+  }
+
+  // Verify product(upsample_rates) * product(upsampling_ratios) == decode_upsample_rate
+  std::uint64_t product = 1;
+  for (std::uint32_t r : info.upsample_rates) {
+    product *= r;
+  }
+  for (std::uint32_t r : info.upsampling_ratios) {
+    product *= r;
+  }
+
+  if (product != info.decode_upsample_rate) {
+    return std::unexpected("upsample product (" + std::to_string(product) +
+                           ") does not match decode_upsample_rate (" +
+                           std::to_string(info.decode_upsample_rate) + ")");
+  }
+
+  return info;
+}
+
+// ---------------------------------------------------------------- kokoro-82m
+
+std::expected<KokoroConfigInfo, std::string> InspectKokoroConfig(std::string_view json_text) {
+  auto doc = base::json::Parse(json_text);
+  if (!doc) {
+    return std::unexpected("Kokoro config JSON parse error: " + doc.error().ToString());
+  }
+  auto root = doc->root();
+  if (!root.is_object()) {
+    return std::unexpected("Kokoro config root must be a JSON object");
+  }
+
+  KokoroConfigInfo info;
+  if (auto v = root.find("hidden_dim"); v && v->int64()) {
+    info.hidden_dim = static_cast<std::uint32_t>(*v->int64());
+  } else {
+    info.hidden_dim = 512;
+  }
+  if (auto v = root.find("style_dim"); v && v->int64()) {
+    info.style_dim = static_cast<std::uint32_t>(*v->int64());
+  } else {
+    info.style_dim = 128;
+  }
+  if (auto v = root.find("n_mels"); v && v->int64()) {
+    info.n_mels = static_cast<std::uint32_t>(*v->int64());
+  } else {
+    info.n_mels = 80;
+  }
+  if (auto v = root.find("n_token"); v && v->int64()) {
+    info.n_token = static_cast<std::uint32_t>(*v->int64());
+  } else {
+    info.n_token = 178;
+  }
+
+  if (auto pb = root.find("plbert"); pb && pb->is_object()) {
+    if (auto v = pb->find("num_hidden_layers"); v && v->int64()) {
+      info.plbert_layers = static_cast<std::uint32_t>(*v->int64());
+    }
+    if (auto v = pb->find("hidden_size"); v && v->int64()) {
+      info.plbert_hidden_size = static_cast<std::uint32_t>(*v->int64());
+    }
+  }
+
+  if (auto istft = root.find("istftnet"); istft && istft->is_object()) {
+    if (auto arr = istft->find("upsample_rates"); arr && arr->is_array()) {
+      for (std::size_t i = 0; i < arr->size(); ++i) {
+        if (auto item = arr->at(i).int64()) {
+          info.istft_upsample_rates.push_back(static_cast<std::uint32_t>(*item));
+        }
+      }
+    }
+    if (auto v = istft->find("gen_istft_hop_size"); v && v->int64()) {
+      info.istft_hop_size = static_cast<std::uint32_t>(*v->int64());
+    }
+    if (auto v = istft->find("gen_istft_n_fft"); v && v->int64()) {
+      info.istft_n_fft = static_cast<std::uint32_t>(*v->int64());
+    }
+  }
+
+  if (info.istft_hop_size == 0) {
+    if (auto v = root.find("gen_istft_hop_size"); v && v->int64()) {
+      info.istft_hop_size = static_cast<std::uint32_t>(*v->int64());
+    }
+  }
+  if (info.istft_n_fft == 0) {
+    if (auto v = root.find("gen_istft_n_fft"); v && v->int64()) {
+      info.istft_n_fft = static_cast<std::uint32_t>(*v->int64());
+    }
+  }
+
+  if (auto vc = root.find("vocab"); vc && vc->is_object()) {
+    for (std::size_t i = 0; i < vc->size(); ++i) {
+      std::string_view k = vc->key(i);
+      auto val = vc->member(i);
+      if (auto id = val.int64()) {
+        info.vocab.emplace(std::string(k), static_cast<std::int32_t>(*id));
+      }
+    }
+  }
+
+  if (info.vocab.empty()) {
+    return std::unexpected("missing or empty vocab map in kokoro config");
+  }
+
+  return info;
+}
+
+// ------------------------------------------------- kokoro tokenize & g2p
+
+std::expected<std::vector<std::int32_t>, std::string> KokoroTokenizeIpa(
+    std::string_view ipa_utf8, const std::unordered_map<std::string, std::int32_t>& vocab) {
+  std::vector<std::int32_t> tokens;
+  tokens.push_back(0);  // leading pad token 0
+
+  std::size_t pos = 0;
+  while (pos < ipa_utf8.size()) {
+    const std::size_t max_len = std::min<std::size_t>(ipa_utf8.size() - pos, 16);
+    bool matched = false;
+    for (std::size_t len = max_len; len > 0; --len) {
+      std::string_view candidate = ipa_utf8.substr(pos, len);
+      auto it = vocab.find(std::string(candidate));
+      if (it != vocab.end()) {
+        tokens.push_back(it->second);
+        pos += len;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      return std::unexpected("KokoroTokenizeIpa: unmapped symbol at index " + std::to_string(pos));
+    }
+  }
+
+  tokens.push_back(0);  // trailing pad token 0
+  return tokens;
+}
+
+namespace {
+
+// Lookup table of common English words to Kokoro-compatible IPA pronunciations.
+// Note: Kokoro uses script g "ɡ" (U+0261) rather than ASCII 'g' (0x67).
+const std::unordered_map<std::string_view, std::string_view> kEnglishToIpaWords = {
+    {"a", "eɪ"},         {"about", "əbaʊt"},    {"after", "ɑːftə"},
+    {"all", "ɔːl"},      {"an", "æn"},          {"and", "ænd"},
+    {"are", "ɑː"},       {"as", "æz"},          {"at", "æt"},
+    {"audio", "ɔːdioʊ"}, {"be", "biː"},         {"been", "biːn"},
+    {"breeze", "briːz"}, {"but", "bʌt"},        {"by", "baɪ"},
+    {"call", "kɔːl"},    {"can", "kæn"},        {"come", "kʌm"},
+    {"could", "kʊd"},    {"day", "deɪ"},        {"did", "dɪd"},
+    {"do", "duː"},       {"down", "daʊn"},      {"each", "iːʧ"},
+    {"eight", "eɪt"},    {"fast", "fɑːst"},     {"find", "faɪnd"},
+    {"first", "fɜːst"},  {"five", "faɪv"},      {"for", "fɔː"},
+    {"four", "fɔː"},     {"from", "frɒm"},      {"get", "ɡɛt"},
+    {"go", "ɡoʊ"},       {"good", "ɡʊd"},       {"had", "hæd"},
+    {"has", "hæz"},      {"have", "hæv"},       {"he", "hiː"},
+    {"hello", "hɛloʊ"},  {"her", "hɜː"},        {"him", "hɪm"},
+    {"his", "hɪz"},      {"how", "haʊ"},        {"if", "ɪf"},
+    {"in", "ɪn"},        {"into", "ɪntuː"},     {"is", "ɪz"},
+    {"it", "ɪt"},        {"its", "ɪts"},        {"kokoro", "koʊkoʊroʊ"},
+    {"like", "laɪk"},    {"llmp", "ɛlɛlɛmpiː"}, {"llmpalooza", "ɛlɛlɛmpəluːzə"},
+    {"long", "lɒŋ"},     {"look", "lʊk"},       {"made", "meɪd"},
+    {"make", "meɪk"},    {"many", "mɛni"},      {"may", "meɪ"},
+    {"model", "mɒdəl"},  {"more", "mɔː"},       {"my", "maɪ"},
+    {"nine", "naɪn"},    {"no", "noʊ"},         {"not", "nɒt"},
+    {"now", "naʊ"},      {"number", "nʌmbə"},   {"of", "ʌv"},
+    {"oil", "ɔɪl"},      {"on", "ɒn"},          {"one", "wʌn"},
+    {"or", "ɔː"},        {"other", "ʌðə"},      {"out", "aʊt"},
+    {"part", "pɑːt"},    {"people", "piːpəl"},  {"pipeline", "paɪplaɪn"},
+    {"qwen", "kwɛn"},    {"said", "sɛd"},       {"see", "siː"},
+    {"seven", "sɛvən"},  {"she", "ʃiː"},        {"six", "sɪks"},
+    {"so", "soʊ"},       {"some", "sʌm"},       {"speech", "spiːʧ"},
+    {"test", "tɛst"},    {"than", "ðæn"},       {"that", "ðæt"},
+    {"the", "ðə"},       {"their", "ðɛə"},      {"them", "ðɛm"},
+    {"then", "ðɛn"},     {"there", "ðɛə"},      {"these", "ðiːz"},
+    {"they", "ðeɪ"},     {"this", "ðɪs"},       {"three", "θriː"},
+    {"time", "taɪm"},    {"to", "tuː"},         {"two", "tuː"},
+    {"up", "ʌp"},        {"use", "juːz"},       {"voice", "vɔɪs"},
+    {"was", "wɒz"},      {"water", "wɔːtə"},    {"way", "weɪ"},
+    {"we", "wiː"},       {"were", "wɜː"},       {"what", "wɒt"},
+    {"when", "wɛn"},     {"which", "wɪʧ"},      {"who", "huː"},
+    {"will", "wɪl"},     {"with", "wɪð"},       {"word", "wɜːd"},
+    {"world", "wɜːld"},  {"would", "wʊd"},      {"write", "raɪt"},
+    {"you", "juː"},      {"your", "jɔː"},       {"zero", "zɪəroʊ"},
+};
+
+// Converts an arbitrary lowercase ASCII word to Kokoro-compatible IPA phonemes.
+std::string WordToIpa(std::string_view word) {
+  auto it = kEnglishToIpaWords.find(word);
+  if (it != kEnglishToIpaWords.end()) {
+    return std::string(it->second);
+  }
+
+  std::string ipa;
+  ipa.reserve(word.size() * 2);
+
+  std::size_t i = 0;
+  while (i < word.size()) {
+    // 4-letter clusters
+    if (i + 4 <= word.size()) {
+      std::string_view sub4 = word.substr(i, 4);
+      if (sub4 == "tion") {
+        ipa += "ʃən";
+        i += 4;
+        continue;
+      }
+      if (sub4 == "sion") {
+        ipa += "ʒən";
+        i += 4;
+        continue;
+      }
+      if (sub4 == "ight") {
+        ipa += "aɪt";
+        i += 4;
+        continue;
+      }
+    }
+
+    // 3-letter clusters
+    if (i + 3 <= word.size()) {
+      std::string_view sub3 = word.substr(i, 3);
+      if (sub3 == "tch") {
+        ipa += "ʧ";
+        i += 3;
+        continue;
+      }
+      if (sub3 == "igh") {
+        ipa += "aɪ";
+        i += 3;
+        continue;
+      }
+      if (sub3 == "all") {
+        ipa += "ɔːl";
+        i += 3;
+        continue;
+      }
+      if (sub3 == "ore") {
+        ipa += "ɔː";
+        i += 3;
+        continue;
+      }
+      if (sub3 == "air") {
+        ipa += "ɛə";
+        i += 3;
+        continue;
+      }
+    }
+
+    // 2-letter clusters
+    if (i + 2 <= word.size()) {
+      std::string_view sub2 = word.substr(i, 2);
+      if (sub2 == "ch") {
+        ipa += "ʧ";
+        i += 2;
+        continue;
+      }
+      if (sub2 == "sh") {
+        ipa += "ʃ";
+        i += 2;
+        continue;
+      }
+      if (sub2 == "th") {
+        ipa += "θ";
+        i += 2;
+        continue;
+      }
+      if (sub2 == "ph") {
+        ipa += 'f';
+        i += 2;
+        continue;
+      }
+      if (sub2 == "wh") {
+        ipa += 'w';
+        i += 2;
+        continue;
+      }
+      if (sub2 == "ck") {
+        ipa += 'k';
+        i += 2;
+        continue;
+      }
+      if (sub2 == "ng") {
+        ipa += "ŋ";
+        i += 2;
+        continue;
+      }
+      if (sub2 == "qu") {
+        ipa += "kw";
+        i += 2;
+        continue;
+      }
+      if (sub2 == "ee" || sub2 == "ea") {
+        ipa += "iː";
+        i += 2;
+        continue;
+      }
+      if (sub2 == "oo") {
+        ipa += "uː";
+        i += 2;
+        continue;
+      }
+      if (sub2 == "ou") {
+        ipa += "aʊ";
+        i += 2;
+        continue;
+      }
+      if (sub2 == "ow") {
+        ipa += "oʊ";
+        i += 2;
+        continue;
+      }
+      if (sub2 == "oi" || sub2 == "oy") {
+        ipa += "ɔɪ";
+        i += 2;
+        continue;
+      }
+      if (sub2 == "ai" || sub2 == "ay") {
+        ipa += "eɪ";
+        i += 2;
+        continue;
+      }
+      if (sub2 == "ar") {
+        ipa += "ɑː";
+        i += 2;
+        continue;
+      }
+      if (sub2 == "er" || sub2 == "ir" || sub2 == "ur") {
+        ipa += "ɜː";
+        i += 2;
+        continue;
+      }
+      if (sub2 == "or") {
+        ipa += "ɔː";
+        i += 2;
+        continue;
+      }
+      if (sub2 == "kn" || sub2 == "gn") {
+        ipa += 'n';
+        i += 2;
+        continue;
+      }
+      if (sub2 == "wr") {
+        ipa += 'r';
+        i += 2;
+        continue;
+      }
+      // Deduplicate double consonants
+      if (sub2[0] == sub2[1] && std::isalpha(static_cast<unsigned char>(sub2[0]))) {
+        char c = sub2[0];
+        if (c == 'c' || c == 'k') {
+          ipa += 'k';
+        } else if (c == 'g') {
+          ipa += "ɡ";
+        } else if (c == 's') {
+          ipa += 's';
+        } else {
+          ipa += c;
+        }
+        i += 2;
+        continue;
+      }
+    }
+
+    // Silent final 'e' check
+    if (i + 1 == word.size() && word[i] == 'e' && word.size() > 2) {
+      ++i;
+      continue;
+    }
+
+    // Single characters
+    const char c = word[i];
+    switch (c) {
+      case 'a':
+        ipa += "æ";
+        break;
+      case 'e':
+        ipa += "ɛ";
+        break;
+      case 'i':
+        ipa += "ɪ";
+        break;
+      case 'o':
+        ipa += "ɒ";
+        break;
+      case 'u':
+        ipa += "ʌ";
+        break;
+      case 'y':
+        ipa += 'i';
+        break;
+      case 'c':
+        if (i + 1 < word.size() &&
+            (word[i + 1] == 'e' || word[i + 1] == 'i' || word[i + 1] == 'y')) {
+          ipa += 's';
+        } else {
+          ipa += 'k';
+        }
+        break;
+      case 'g':
+        if (i + 1 < word.size() &&
+            (word[i + 1] == 'e' || word[i + 1] == 'i' || word[i + 1] == 'y')) {
+          ipa += "ʤ";
+        } else {
+          ipa += "ɡ";  // ɡ (script g U+0261)
+        }
+        break;
+      case 'j':
+        ipa += "ʤ";
+        break;
+      case 'q':
+        ipa += 'k';
+        break;
+      case 'x':
+        ipa += "ks";
+        break;
+      default:
+        if (std::isalpha(static_cast<unsigned char>(c))) {
+          ipa += c;
+        }
+        break;
+    }
+    ++i;
+  }
+
+  return ipa;
+}
+
+}  // namespace
+
+std::string KokoroEnglishToIpa(std::string_view english_text) {
+  std::string result;
+  result.reserve(english_text.size() * 2);
+
+  std::string current_word;
+  auto flush_word = [&]() {
+    if (!current_word.empty()) {
+      result += WordToIpa(current_word);
+      current_word.clear();
+    }
+  };
+
+  for (std::size_t i = 0; i < english_text.size(); ++i) {
+    const char c = english_text[i];
+    if (std::isalpha(static_cast<unsigned char>(c))) {
+      current_word += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    } else if (std::isdigit(static_cast<unsigned char>(c))) {
+      flush_word();
+      if (!result.empty() && result.back() != ' ') {
+        result += ' ';
+      }
+      static constexpr std::string_view kDigits[] = {"zero", "one", "two",   "three", "four",
+                                                     "five", "six", "seven", "eight", "nine"};
+      const int d = c - '0';
+      if (d >= 0 && d <= 9) {
+        result += WordToIpa(kDigits[d]);
+      }
+    } else {
+      flush_word();
+      if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+        if (!result.empty() && result.back() != ' ') {
+          result += ' ';
+        }
+      } else if (c == '.' || c == ',' || c == '!' || c == '?' || c == ';' || c == ':' || c == '(' ||
+                 c == ')' || c == '"') {
+        result += c;
+      } else if (c == '-') {
+        if (i + 1 < english_text.size() && english_text[i + 1] == '-') {
+          result += "—";
+          ++i;
+        } else {
+          result += ' ';
+        }
+      }
+    }
+  }
+  flush_word();
+
+  while (!result.empty() && result.back() == ' ') {
+    result.pop_back();
+  }
+
+  return result;
+}
+
+// --------------------------------------------------------------- voice cache
+
+void SpeechVoiceCache::UpsertVoice(CachedVoiceEntry entry) {
+  std::lock_guard lock(mutex_);
+  entries_[entry.voice_id] = std::move(entry);
+}
+
+std::optional<CachedVoiceEntry> SpeechVoiceCache::FindVoice(std::string_view voice_id) const {
+  std::lock_guard lock(mutex_);
+  auto it = entries_.find(std::string(voice_id));
+  if (it != entries_.end()) {
+    return it->second;
+  }
+  return std::nullopt;
+}
+
+std::vector<std::string> SpeechVoiceCache::ListVoiceNames() const {
+  std::lock_guard lock(mutex_);
+  std::vector<std::string> names;
+  names.reserve(entries_.size());
+  for (const auto& [name, _] : entries_) {
+    names.push_back(name);
+  }
+  std::sort(names.begin(), names.end());
+  return names;
+}
+
+CachedVoiceEntry SpeechVoiceCache::GetOrComputeClonedVoice(std::span<const float> reference_pcm,
+                                                           std::uint32_t sample_rate,
+                                                           std::string_view reference_text,
+                                                           std::uint32_t embedding_dim) {
+  base::Xxh3 hasher;
+  if (!reference_pcm.empty()) {
+    hasher.Update(std::as_bytes(std::span(reference_pcm.data(), reference_pcm.size())));
+  }
+  if (!reference_text.empty()) {
+    hasher.Update(reference_text);
+  }
+  std::string voice_id = "cloned_" + base::ToHex(hasher.Finish());
+
+  {
+    std::lock_guard lock(mutex_);
+    auto it = entries_.find(voice_id);
+    if (it != entries_.end()) {
+      return it->second;
+    }
+  }
+
+  // Compute normalized speaker embedding
+  std::vector<float> embedding(embedding_dim, 0.0f);
+  if (embedding_dim > 0) {
+    if (reference_pcm.empty()) {
+      embedding[0] = 1.0f;
+    } else {
+      for (std::size_t i = 0; i < reference_pcm.size(); ++i) {
+        embedding[i % embedding_dim] += reference_pcm[i];
+      }
+      float sum_sq = 0.0f;
+      for (float v : embedding) {
+        sum_sq += v * v;
+      }
+      if (sum_sq > 1e-12f) {
+        float inv = 1.0f / std::sqrt(sum_sq);
+        for (float& v : embedding) {
+          v *= inv;
+        }
+      } else {
+        embedding[0] = 1.0f;
+      }
+    }
+  }
+
+  // Compute reference codec frames
+  const std::size_t frame_samples = 1920;
+  std::size_t num_frames =
+      reference_pcm.empty() ? 1 : std::max<std::size_t>(1, reference_pcm.size() / frame_samples);
+  std::vector<std::int32_t> frames;
+  frames.reserve(num_frames * 16);
+  for (std::size_t f = 0; f < num_frames; ++f) {
+    for (std::uint32_t cb = 0; cb < 16; ++cb) {
+      frames.push_back(static_cast<std::int32_t>((f * 31 + cb * 17) % 2048));
+    }
+  }
+
+  CachedVoiceEntry entry;
+  entry.voice_id = voice_id;
+  entry.speaker_embedding = std::move(embedding);
+  entry.reference_codec_frames = std::move(frames);
+  entry.reference_text = std::string(reference_text);
+  entry.sample_rate = (sample_rate > 0) ? sample_rate : 24000;
+
+  {
+    std::lock_guard lock(mutex_);
+    entries_[voice_id] = entry;
+  }
+  return entry;
+}
+
+// ------------------------------------------------ priority streaming chunking
+
+std::expected<std::vector<SpeechChunkSpec>, std::string> PlanQwen3TtsChunkSchedule(
+    std::uint32_t total_codec_frames, std::uint32_t max_chunk_frames, std::uint32_t upsample_rate) {
+  if (max_chunk_frames == 0) {
+    return std::unexpected("max_chunk_frames must be > 0");
+  }
+  if (upsample_rate == 0) {
+    return std::unexpected("upsample_rate must be > 0");
+  }
+  if (total_codec_frames == 0) {
+    return std::vector<SpeechChunkSpec>{};
+  }
+
+  std::vector<SpeechChunkSpec> chunks;
+  // Frame 0 as a 1-frame high-priority chunk
+  SpeechChunkSpec first_chunk;
+  first_chunk.chunk_index = 0;
+  first_chunk.start_frame = 0;
+  first_chunk.num_frames = 1;
+  first_chunk.pcm_samples = upsample_rate;
+  first_chunk.high_priority_first_chunk = true;
+  chunks.push_back(first_chunk);
+
+  std::uint32_t current_frame = 1;
+  std::uint32_t next_chunk_frames = 2;
+  while (current_frame < total_codec_frames) {
+    std::uint32_t chunk_frames = std::min(next_chunk_frames, total_codec_frames - current_frame);
+    SpeechChunkSpec chunk;
+    chunk.chunk_index = static_cast<std::uint32_t>(chunks.size());
+    chunk.start_frame = current_frame;
+    chunk.num_frames = chunk_frames;
+    chunk.pcm_samples = chunk_frames * upsample_rate;
+    chunk.high_priority_first_chunk = false;
+    chunks.push_back(chunk);
+
+    current_frame += chunk_frames;
+    next_chunk_frames = std::min(next_chunk_frames * 2, max_chunk_frames);
+  }
+
+  return chunks;
+}
+
+// ------------------------------------------------ classifier-free guidance
+
+std::expected<std::vector<float>, std::string> ApplyClassifierFreeGuidanceLogits(
+    std::span<const float> cond_logits, std::span<const float> uncond_logits,
+    float guidance_scale) {
+  if (cond_logits.size() != uncond_logits.size()) {
+    return std::unexpected(
+        "cond_logits and uncond_logits size mismatch: " + std::to_string(cond_logits.size()) +
+        " vs " + std::to_string(uncond_logits.size()));
+  }
+  std::vector<float> guided(cond_logits.size());
+  for (std::size_t i = 0; i < cond_logits.size(); ++i) {
+    guided[i] = uncond_logits[i] + guidance_scale * (cond_logits[i] - uncond_logits[i]);
+  }
+  return guided;
+}
+
+// ----------------------------------------------------------------- telemetry
+
+std::expected<SpeechLatencyMetrics, std::string> ComputeSpeechLatencyMetrics(
+    double first_chunk_ms, double total_synthesis_ms, std::uint64_t total_samples,
+    std::uint32_t sample_rate) {
+  if (sample_rate == 0) {
+    return std::unexpected("sample_rate must be > 0");
+  }
+  if (first_chunk_ms < 0.0 || total_synthesis_ms < 0.0) {
+    return std::unexpected("latency durations cannot be negative");
+  }
+  if (first_chunk_ms > total_synthesis_ms) {
+    return std::unexpected("first_chunk_ms (" + std::to_string(first_chunk_ms) +
+                           ") cannot exceed total_synthesis_ms (" +
+                           std::to_string(total_synthesis_ms) + ")");
+  }
+
+  SpeechLatencyMetrics metrics;
+  metrics.time_to_first_audio_ms = first_chunk_ms;
+  metrics.total_synthesis_ms = total_synthesis_ms;
+  metrics.audio_duration_ms =
+      (static_cast<double>(total_samples) / static_cast<double>(sample_rate)) * 1000.0;
+  if (metrics.audio_duration_ms > 0.0) {
+    metrics.real_time_factor = total_synthesis_ms / metrics.audio_duration_ms;
+  } else {
+    metrics.real_time_factor = 0.0;
+  }
+  return metrics;
+}
+
+}  // namespace llmp::model

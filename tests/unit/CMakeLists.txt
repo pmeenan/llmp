@@ -1018,6 +1018,10 @@ add_executable(clef_pipeline_test clef_pipeline_test.cc)
 target_link_libraries(clef_pipeline_test PRIVATE llmp_model llmp_base)
 llmp_gtest(clef_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+add_executable(speech_pipeline_test speech_pipeline_test.cc)
+target_link_libraries(speech_pipeline_test PRIVATE llmp_model llmp_base)
+llmp_gtest(speech_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 # The Qwen-Image-2.1 adapter (model/image_pipeline.h) over its frozen family
 # (tests/support/image_family.h): schedule, tensor lists and binding, the
 # VAE's plan, rotary tables, sinusoid and pixels; the published v1

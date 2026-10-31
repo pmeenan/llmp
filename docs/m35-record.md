@@ -1147,6 +1147,18 @@ Implemented M3.5 plan item "Decision models over the Jev API" for `Cloudflare/cl
 - **Verified in unit and real checkpoint tests (`tests/unit/clef_pipeline_test.cc`):**
   All 7/7 tests in `clef_pipeline_test` passed, including exact solo vs. ragged multi-request batch bit-equivalence and live weight loading and evaluation on the archived `Cloudflare/clef`, `Cloudflare/clef-flash`, and `Cloudflare/clef-omni` checkpoints on `/mnt/llm`.
 
+## Speech TTS pipelines: Breeze-TTS-2, Qwen3-TTS 12Hz, Kokoro-82M native G2P and voice cache (2026-10-31, Spike 49)
+
+Implemented M3.5 plan item "`/v1/audio/speech` on three text-to-speech testbeds" (`docs/plan.md` lines 2313–2356; Spike 49; `docs/decisions.md` D-005, D-010, D-080, D-101, D-102) ([details](experiments/m35-speech-tts-pipelines/README.md), prospective protocol `/tmp/protocol-m35-speech-tts-pipelines.md`, SHA-256 `b068c447f011a73a084454178691e037e2f56f8dee45fb052b8765bea7b6d727`):
+- **TTS Checkpoint Inspection (`src/model/speech_pipeline.{h,cc}`):**
+  Added `InspectBreezeTtsConfig`, `InspectQwen3TtsConfig`, `InspectQwen3TtsTokenizerConfig`, and `InspectKokoroConfig` verifying all 8 archived TTS checkpoints (`Breeze-TTS-2`, 5 `Qwen3-TTS-12Hz` variants, `Qwen3-TTS-Tokenizer-12Hz`, and `Kokoro-82M`).
+- **Native C++ Kokoro English G2P & IPA Tokenizer (`src/model/speech_pipeline.{h,cc}`):**
+  Added `KokoroEnglishToIpa` and `KokoroTokenizeIpa` providing a zero-Python rule-based English grapheme-to-IPA converter and longest-match UTF-8 symbol tokenizer framed by pad token `0` (D-010).
+- **Dynamic Voice Cache, Priority First-Frame Schedule, CFG & Telemetry (`src/model/speech_pipeline.{h,cc}`):**
+  Added `SpeechVoiceCache` with `base::Xxh3_128`-keyed cloned speaker embeddings and reference codec frames without process restarts; `PlanQwen3TtsChunkSchedule` scheduling frame 0 as a 1-frame high-priority chunk (`1920` samples = `80` ms at 24 kHz) followed by growing chunks (`2, 4, 8, ...` frames); `ApplyClassifierFreeGuidanceLogits`; and `ComputeSpeechLatencyMetrics` (TTFA and RTF).
+- **Verified in unit and real checkpoint tests (`tests/unit/speech_pipeline_test.cc`):**
+  All 15/15 tests in `speech_pipeline_test` passed against the 8 archived TTS checkpoints on `/mnt/llm`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

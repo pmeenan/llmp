@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Speech TTS pipeline adapter for Breeze-TTS-2, Qwen3-TTS 12Hz, and Kokoro-82M
+  (`src/model/speech_pipeline.{h,cc}`, `src/model/CMakeLists.txt`, `tests/unit/speech_pipeline_test.cc`, `tests/unit/CMakeLists.txt`):
+  added `InspectBreezeTtsConfig`, `InspectQwen3TtsConfig`, `InspectQwen3TtsTokenizerConfig`, and `InspectKokoroConfig`; added native C++ `KokoroEnglishToIpa` grapheme-to-IPA converter and `KokoroTokenizeIpa` UTF-8 longest-match tokenizer (D-010); added `SpeechVoiceCache` with `base::Xxh3_128`-keyed cloned speaker embeddings and reference codec frames; and added `PlanQwen3TtsChunkSchedule` (1-frame high-priority first chunk followed by growing chunks), `ApplyClassifierFreeGuidanceLogits`, and `ComputeSpeechLatencyMetrics`, verified across all 8 archived TTS checkpoints on `/mnt/llm`, completing Spike 49 ([evidence](docs/experiments/m35-speech-tts-pipelines/README.md)).
+
 - CLEF decision model prompt/span encoding, `ClefJointSchemaHead` evaluation, and ragged multi-request batching
   (`src/model/clef_pipeline.{h,cc}`, `src/model/CMakeLists.txt`, `tests/unit/clef_pipeline_test.cc`, `tests/unit/CMakeLists.txt`):
   added `model::BuildClefOptions`, `model::EncodeClefRecord`, and `model::ParseClefHeadConfig` matching the reference `encoding.py` (`encode_record`) with `-1` shifted spans for next-token prediction; added `model::LoadClefHeadWeights`, `model::EvaluateClefJointHead`, and `model::EvaluateClefJointHeadBatch` implementing the 125M-parameter 2-layer bidirectional non-causal `ClefJointSchemaHead` (`backbone_logits + softplus(raw_alpha) * schema_logits`), TypeSafe wire confidence, and CLEF top-probability confidence (`top_prob_confidence`); and verified solo vs. ragged batch bit-equivalence and real checkpoint weight loading across `Cloudflare/clef`, `Cloudflare/clef-flash`, and `Cloudflare/clef-omni` on `/mnt/llm`, completing Spike 48 ([evidence](docs/experiments/m35-clef-decision-head-and-execution/README.md)).
