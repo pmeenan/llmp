@@ -16,10 +16,11 @@
 namespace llmp::kernels::ggml {
 namespace {
 using detail::Rejected;
-constexpr std::uint64_t kIndexMax = std::numeric_limits<std::int32_t>::max();
+constexpr std::int64_t kIndexMax = std::numeric_limits<std::int32_t>::max();
+
 // Bound the address chain without an arbitrary parent allocation size or depth
 // limit. Floyd traversal detects cycles; every real view must lie in its parent.
-bool CurrentView(const ggml_tensor* t) {
+bool CurrentView(const ggml_tensor* t, std::size_t min_align) {
   const auto* slow = t;
   const auto* fast = t;
   while (fast && fast->view_src) {
@@ -29,7 +30,7 @@ bool CurrentView(const ggml_tensor* t) {
   }
   for (; t; t = t->view_src) {
     if (!t->data || (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32) ||
-        reinterpret_cast<std::uintptr_t>(t->data) % 16 != 0)
+        reinterpret_cast<std::uintptr_t>(t->data) % min_align != 0)
       return false;
     const auto bytes = detail::Extent(t);
     if (!bytes) return false;
@@ -47,43 +48,55 @@ bool CurrentView(const ggml_tensor* t) {
   }
   return true;
 }
+
 bool Shape(const ggml_tensor* t, ggml_type type, std::array<std::uint64_t, 4> ne,
-           std::array<std::uint64_t, 4> nb) {
-  if (!t || t->type != type || !CurrentView(t)) return false;
+           std::array<std::uint64_t, 4> nb, std::size_t min_align) {
+  if (!t || t->type != type || !CurrentView(t, min_align)) return false;
   for (std::size_t i = 0; i < ne.size(); ++i)
     if (t->ne[i] <= 0 || static_cast<std::uint64_t>(t->ne[i]) != ne[i] ||
-        (ne[i] != 1 && t->nb[i] != nb[i]) || t->nb[i] > kIndexMax)
+        (ne[i] != 1 && t->nb[i] != nb[i]) || static_cast<std::int64_t>(t->nb[i]) > kIndexMax)
       return false;
   const auto bytes = detail::Extent(t);
-  return bytes && *bytes <= kIndexMax;
+  return bytes && static_cast<std::int64_t>(*bytes) <= kIndexMax;
 }
 }  // namespace
+
 std::expected<void, KernelFailure> CheckOwnerCommonShape(const OwnerCommonShape& s) {
-  // These are actual pinned MMA specializations. Softcap is compiled only for
-  // D128/256/512 by the shared process_tile implementation.
-  switch (s.head) {
-    case 64:
-    case 80:
-    case 96:
-    case 112:
-    case 128:
-    case 192:
-    case 256:
-    case 512:
-      break;
-    default:
-      return Rejected("owner common MMA has no compiled head specialization");
+  const auto cohort = s.cohort == 0 ? s.owners : s.cohort;
+  if (!OwnerCohortCarrierValid(cohort, s.owners, s.offset))
+    return Rejected("owner common attention has invalid carrier cohort/offset");
+  if (!OwnerCommonHeadSupported(s.kd, s.vd))
+    return Rejected("owner common attention has unsupported head dimension");
+  if (!std::isfinite(s.softcap) || s.softcap < 0.0F)
+    return Rejected("owner common attention requires a finite nonnegative softcap");
+  const auto q_heads = s.q_heads != 0 ? s.q_heads : s.heads;
+  if (s.owners < 1 || s.owners > 4 || !s.rows || !q_heads || !s.kv_heads ||
+      q_heads % s.kv_heads != 0 || !s.cells || s.rows > kIndexMax - 31 || q_heads > kIndexMax ||
+      s.kv_heads > kIndexMax || s.cells > kIndexMax - 255)
+    return Rejected("owner common attention has invalid carrier, GQA or padded extents");
+
+  if (s.mma_compiled) {
+    if (!OwnerCommonMmaCompiled(s.kd, s.vd, s.cells, s.softcap))
+      return Rejected("owner common MMA has no compiled head/softcap specialization");
+    if (s.cells % 256 != 0) return Rejected("owner common MMA requires 256-padded KV cells");
+    if (s.bounded_roots) {
+      for (std::size_t o = 0; o < static_cast<std::size_t>(s.owners); ++o) {
+        if (s.kv_cells[o] <= 0 || s.kv_cells[o] > s.cells || s.kv_cells[o] % 256 != 0)
+          return Rejected("owner common MMA bounded roots require 256-aligned actual widths");
+      }
+    }
+  } else {
+    if (s.bounded_roots) {
+      for (std::size_t o = 0; o < static_cast<std::size_t>(s.owners); ++o) {
+        if (s.kv_cells[o] <= 0 || s.kv_cells[o] > s.cells)
+          return Rejected("owner common runtime bounded roots require valid actual widths");
+      }
+    }
   }
-  if (!std::isfinite(s.softcap) || s.softcap < 0 ||
-      (s.softcap != 0 && s.head != 128 && s.head != 256 && s.head != 512))
-    return Rejected("owner common MMA requires a compiled finite nonnegative softcap");
-  if (s.owners < 1 || s.owners > 4 || !s.rows || !s.heads || !s.kv_heads ||
-      s.heads % s.kv_heads != 0 || !s.cells || s.cells % 256 != 0 || s.rows > kIndexMax - 31 ||
-      s.heads > kIndexMax || s.kv_heads > kIndexMax || s.cells > kIndexMax - 255)
-    return Rejected("owner common MMA has invalid carrier, GQA or padded extents");
+
   // Every executed Q/output, cache and mask fits the signed byte offsets in
   // pinned kernel expressions. Parent backing is independently checked and
-  // need not fit this executed-view bound. Checked division avoids overflow.
+  // need not fit this executed-view bound. Checked multiplication avoids overflow.
   const auto fits = [](std::initializer_list<std::uint64_t> factors) {
     std::uint64_t bytes = 1;
     for (const auto f : factors) {
@@ -93,69 +106,143 @@ std::expected<void, KernelFailure> CheckOwnerCommonShape(const OwnerCommonShape&
     return true;
   };
   const auto mask_rows = (s.rows + 31) / 32 * 32;
-  if (!fits({s.head, s.rows, s.heads, s.owners, 4}) || !fits({s.head, s.kv_heads, s.cells, 2}) ||
-      !fits({s.cells, mask_rows, s.owners, 2}))
-    return Rejected("owner common MMA exceeds the pinned signed byte indexing");
+  if (!fits({static_cast<std::uint64_t>(s.kd), static_cast<std::uint64_t>(s.rows),
+             static_cast<std::uint64_t>(q_heads), static_cast<std::uint64_t>(s.owners), 4}) ||
+      !fits({static_cast<std::uint64_t>(s.vd), static_cast<std::uint64_t>(s.rows),
+             static_cast<std::uint64_t>(q_heads), static_cast<std::uint64_t>(s.owners), 4}) ||
+      !fits({static_cast<std::uint64_t>(s.kd), static_cast<std::uint64_t>(s.kv_heads),
+             static_cast<std::uint64_t>(s.cells), 2}) ||
+      !fits({static_cast<std::uint64_t>(s.vd), static_cast<std::uint64_t>(s.kv_heads),
+             static_cast<std::uint64_t>(s.cells), 2}) ||
+      !fits({static_cast<std::uint64_t>(s.cells), static_cast<std::uint64_t>(mask_rows),
+             static_cast<std::uint64_t>(s.owners), 2}))
+    return Rejected("owner common attention exceeds signed byte indexing");
+  if (s.mma_compiled) {
+    const std::int64_t columns = s.rows <= 8 ? 8 : 32;
+    const std::int64_t query_tiles = (s.rows + columns - 1) / columns;
+    const std::int64_t tiles = query_tiles * q_heads * s.owners;
+    const std::int64_t max_kv_tiles = s.cells / 64;
+    if (tiles <= 0 || tiles > kIndexMax / 100 || max_kv_tiles > (kIndexMax + 1) / (tiles + 1))
+      return Rejected("owner common MMA exceeds signed stream-K iteration arithmetic");
+  }
   return {};
 }
+
 std::expected<void, KernelFailure> CheckFlashAttnOwnersCommon(const FlashAttnOwners& in) {
-  if (!in.q || !in.mask || !in.k[0] || !in.output || in.bounded_roots ||
-      in.logical_cohort != in.owner_count || in.owner_offset != 0 || in.output->view_src)
-    return Rejected("owner common MMA requires a whole equal-width physical carrier");
-  const OwnerCommonShape s{.head = static_cast<std::uint64_t>(in.q->ne[0]),
-                           .rows = static_cast<std::uint64_t>(in.q->ne[1]),
-                           .heads = static_cast<std::uint64_t>(in.q->ne[2]),
-                           .kv_heads = static_cast<std::uint64_t>(in.k[0]->ne[2]),
-                           .cells = static_cast<std::uint64_t>(in.mask->ne[0]),
-                           .owners = in.owner_count,
-                           .softcap = in.logit_softcap};
+  if (!in.q || !in.mask || !in.k[0] || !in.v[0] || !in.output || in.output->view_src)
+    return Rejected("owner common attention requires valid operands and unaliased output");
+
+  OwnerCommonShape s{
+      .head = in.q->ne[0],
+      .kd = in.q->ne[0],
+      .vd = in.v[0]->ne[0],
+      .cells = in.mask->ne[0],
+      .batch = 256,
+      .rows = in.q->ne[1],
+      .q_heads = in.q->ne[2],
+      .heads = in.q->ne[2],
+      .kv_heads = in.k[0]->ne[2],
+      .owners = in.owner_count,
+      .cohort = in.logical_cohort == 0 ? in.owner_count : in.logical_cohort,
+      .offset = in.owner_offset,
+      .scale = 1.0F,
+      .softcap = in.logit_softcap,
+      .bounded_roots = in.bounded_roots,
+  };
+  for (std::size_t o = 0; o < in.owner_count; ++o) {
+    if (!in.k[o] || !in.v[o] || in.k[o]->ne[1] != in.v[o]->ne[1])
+      return Rejected("owner common attention requires matching actual K/V widths");
+    s.kv_cells[o] = in.k[o]->ne[1];
+  }
+  s.mma_compiled = OwnerCommonMmaCompiled(s.kd, s.vd, s.cells, s.softcap);
+  if (s.mma_compiled && s.bounded_roots) {
+    for (std::size_t o = 0; o < in.owner_count; ++o) {
+      if (s.kv_cells[o] <= 0 || s.kv_cells[o] > s.cells || s.kv_cells[o] % 256 != 0) {
+        s.mma_compiled = false;
+        break;
+      }
+    }
+  }
+
   if (auto checked = CheckOwnerCommonShape(s); !checked) return checked;
-  const auto qr = s.head * s.heads * 4, kr = s.head * s.kv_heads * 2;
-  const auto mr = (s.rows + 31) / 32 * 32;
-  if (!Shape(in.q, GGML_TYPE_F32, {s.head, s.rows, s.heads, s.owners},
-             {4, qr, s.head * 4, qr * s.rows}) ||
-      !Shape(in.output, GGML_TYPE_F32, {s.head, s.heads, s.rows, s.owners},
-             {4, s.head * 4, qr, qr * s.rows}) ||
-      !Shape(in.mask, GGML_TYPE_F16, {s.cells, mr, 1, s.owners},
-             {2, s.cells * 2, s.cells * mr * 2, s.cells * mr * 2}))
-    return Rejected("owner common MMA requires current packed Q/mask/output views");
+
+  const std::size_t align = s.mma_compiled ? 16 : 4;
+  const std::size_t f16_align = s.mma_compiled ? 16 : 2;
+
+  const auto qr_in = static_cast<std::uint64_t>(s.kd * s.q_heads * 4);
+  const auto qr_out = static_cast<std::uint64_t>(s.vd * s.q_heads * 4);
+  const auto kr = static_cast<std::uint64_t>(s.kd * s.kv_heads * 2);
+  const auto vr = static_cast<std::uint64_t>(s.vd * s.kv_heads * 2);
+  const auto mr = static_cast<std::uint64_t>((s.rows + 31) / 32 * 32);
+
+  if (!Shape(in.q, GGML_TYPE_F32,
+             {static_cast<std::uint64_t>(s.kd), static_cast<std::uint64_t>(s.rows),
+              static_cast<std::uint64_t>(s.q_heads), static_cast<std::uint64_t>(s.owners)},
+             {4, qr_in, static_cast<std::uint64_t>(s.kd * 4),
+              qr_in * static_cast<std::uint64_t>(s.rows)},
+             align) ||
+      !Shape(in.output, GGML_TYPE_F32,
+             {static_cast<std::uint64_t>(s.vd), static_cast<std::uint64_t>(s.q_heads),
+              static_cast<std::uint64_t>(s.rows), static_cast<std::uint64_t>(s.owners)},
+             {4, static_cast<std::uint64_t>(s.vd * 4), qr_out,
+              qr_out * static_cast<std::uint64_t>(s.rows)},
+             align) ||
+      !Shape(
+          in.mask, GGML_TYPE_F16,
+          {static_cast<std::uint64_t>(s.cells), mr, 1, static_cast<std::uint64_t>(s.owners)},
+          {2, static_cast<std::uint64_t>(s.cells) * 2, static_cast<std::uint64_t>(s.cells) * mr * 2,
+           static_cast<std::uint64_t>(s.cells) * mr * 2},
+          f16_align))
+    return Rejected("owner common attention requires current packed Q/mask/output views");
+
   std::array<const ggml_tensor*, 10> reads{in.q, in.mask};
   for (std::size_t o = 0; o < 4; ++o) {
     if (o >= in.owner_count) {
-      if (in.k[o] || in.v[o]) return Rejected("owner common MMA has inactive roots");
+      if (in.k[o] || in.v[o]) return Rejected("owner common attention has inactive roots");
       continue;
     }
-    for (const auto* kv : {in.k[o], in.v[o]})
-      if (!Shape(kv, GGML_TYPE_F16, {s.head, s.cells, s.kv_heads, 1},
-                 {2, kr, s.head * 2, kr * s.cells}))
-        return Rejected("owner common MMA requires equal-width current cell-major cache views");
+    const auto actual = static_cast<std::uint64_t>(s.kv_cells[o]);
+    if (!Shape(
+            in.k[o], GGML_TYPE_F16,
+            {static_cast<std::uint64_t>(s.kd), actual, static_cast<std::uint64_t>(s.kv_heads), 1},
+            {2, kr, static_cast<std::uint64_t>(s.kd * 2), kr * actual}, f16_align) ||
+        !Shape(
+            in.v[o], GGML_TYPE_F16,
+            {static_cast<std::uint64_t>(s.vd), actual, static_cast<std::uint64_t>(s.kv_heads), 1},
+            {2, vr, static_cast<std::uint64_t>(s.vd * 2), vr * actual}, f16_align))
+      return Rejected("owner common attention requires current cell-major cache views");
     reads[2 + o] = in.k[o];
     reads[6 + o] = in.v[o];
   }
+
   for (const auto* read : reads)
     if (read && detail::Overlap(in.output, read))
-      return Rejected("owner common MMA output overlaps a real operand");
+      return Rejected("owner common attention output overlaps a real operand");
   for (std::size_t a = 0; a < in.owner_count; ++a)
     for (std::size_t b = a + 1; b < in.owner_count; ++b)
       for (const auto* x : {in.k[a], in.v[a]})
         for (const auto* y : {in.k[b], in.v[b]})
-          if (detail::Overlap(x, y)) return Rejected("owner common MMA cache owners overlap");
+          if (detail::Overlap(x, y)) return Rejected("owner common attention cache owners overlap");
   return {};
 }
+
 std::expected<FlashAttnOwners, KernelFailure> FlashAttnOwnersCommonFromNode(ggml_tensor* node) {
-  if (!node || LlmpOpOf(node) != LlmpOp::kFlashAttnOwners || node->view_src ||
-      LlmpOpInt(node, 2) != 0 || LlmpOpInt(node, 4) != 0)
-    return Rejected("not a whole equal-width owner carrier");
+  if (!node || LlmpOpOf(node) != LlmpOp::kFlashAttnOwners || node->view_src)
+    return Rejected("not a valid owner carrier node");
   for (int i = 5; i < 8; ++i)
     if (LlmpOpInt(node, i) != 0) return Rejected("owner common MMA has unknown parameters");
   const auto count = LlmpOpInt(node, 1);
   if (count < 0 || count > 3) return Rejected("owner common MMA has invalid root count");
-  FlashAttnOwners in{.q = node->src[0],
-                     .mask = node->src[1],
-                     .output = node,
-                     .logical_cohort = static_cast<std::uint32_t>(LlmpOpInt(node, 0)),
-                     .owner_count = count == 0 ? 4U : static_cast<std::uint32_t>(count),
-                     .logit_softcap = LlmpOpFloat(node, 3)};
+  FlashAttnOwners in{
+      .q = node->src[0],
+      .mask = node->src[1],
+      .output = node,
+      .logical_cohort = static_cast<std::uint32_t>(LlmpOpInt(node, 0)),
+      .owner_count = count == 0 ? 4U : static_cast<std::uint32_t>(count),
+      .owner_offset = static_cast<std::uint32_t>(LlmpOpInt(node, 2)),
+      .logit_softcap = LlmpOpFloat(node, 3),
+      .bounded_roots = LlmpOpInt(node, 4) != 0,
+  };
   for (std::size_t o = 0; o < 4; ++o) {
     in.k[o] = node->src[2 + o];
     in.v[o] = node->src[6 + o];
@@ -164,4 +251,11 @@ std::expected<FlashAttnOwners, KernelFailure> FlashAttnOwnersCommonFromNode(ggml
     return std::unexpected(checked.error());
   return in;
 }
+
+std::expected<void, KernelFailure> CheckFlashAttnOwnersCommonNode(const ggml_tensor* node) {
+  auto in = FlashAttnOwnersCommonFromNode(const_cast<ggml_tensor*>(node));
+  if (!in) return std::unexpected(in.error());
+  return {};
+}
+
 }  // namespace llmp::kernels::ggml

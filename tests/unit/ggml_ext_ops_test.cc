@@ -173,6 +173,9 @@ void Launched(const std::expected<void, KernelFailure>& result, const std::strin
 class GgmlExtOpsTest : public ::testing::Test {
  protected:
   void RunCommonOwnerAttention(bool extreme_caps);
+  void RunRuntimeOwnerAttention();
+  void RunBoundedOwnerAttention();
+  void RunMultiCarrierCohortAttention();
   void SmallOwnerControl(std::uint32_t cap, std::uint32_t small_owners = 0);
   void BoundedOwnerControl(std::uint32_t cap);
   void MultirowOwnerControl(std::span<const std::pair<std::int64_t, std::int64_t>> shapes);
@@ -7852,6 +7855,591 @@ TEST_F(GgmlExtOpsTest, CommonOwnerAttentionSelectedValuesViewsAndReplay) {
 }
 TEST_F(GgmlExtOpsTest, CommonOwnerAttentionExtremeSoftcapValuesAndReplay) {
   RunCommonOwnerAttention(true);
+}
+
+void GgmlExtOpsTest::RunRuntimeOwnerAttention() {
+  const auto registry = llmp::execution::Registry::Create(kg::Implementations()).value();
+  const auto arch = static_cast<std::uint32_t>(ComputeCapability() / 10);
+  struct Case {
+    std::uint64_t kd, vd, rows, heads, kv, owners, cells;
+    float cap;
+  };
+  const std::vector<Case> cases{
+      {48, 48, 1, 4, 2, 2, 256, 0.0F}, {72, 72, 3, 4, 2, 2, 256, 0.0F},
+      {96, 64, 2, 4, 2, 3, 256, 0.0F}, {64, 64, 1, 4, 2, 2, 256, 15.0F},
+      {64, 64, 1, 4, 2, 2, 300, 0.0F},
+  };
+  for (const auto& test : cases) {
+    const auto [kd, vd, rows, heads, kv, owners, cells, cap] = test;
+    SCOPED_TRACE(std::format("kd{} vd{} rows{} heads{} kv{} owners{} cells{} cap{}", kd, vd, rows,
+                             heads, kv, owners, cells, cap));
+    const auto mask_rows = (rows + 31) / 32 * 32;
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto q_input = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kd, heads, rows, owners})));
+    const auto query = b.Permute(q_input, {0, 2, 1, 3});
+    const auto mask =
+        b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({cells, mask_rows, 1, owners})));
+    std::vector<ir::TensorId> sources{query, mask}, k_parents, v_parents;
+    for (std::uint64_t o = 0; o < owners; ++o) {
+      const auto kp = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kd, kv, cells + 1, 1})));
+      k_parents.push_back(kp);
+      const auto kview = b.View(kp, ir::ShapeOf({kd, kv, cells, 1}), b.tensor(kp).nb,
+                                kd * kv * sizeof(ggml_fp16_t));
+      sources.push_back(b.Permute(kview, {0, 2, 1, 3}));
+    }
+    for (std::uint64_t o = 0; o < owners; ++o) {
+      const auto vp = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({vd, kv, cells + 1, 1})));
+      v_parents.push_back(vp);
+      const auto vview = b.View(vp, ir::ShapeOf({vd, kv, cells, 1}), b.tensor(vp).nb,
+                                vd * kv * sizeof(ggml_fp16_t));
+      sources.push_back(b.Permute(vview, {0, 2, 1, 3}));
+    }
+    const auto output =
+        b.Fused(ir::FusedKind::kOwnerAttention, sources,
+                ir::OwnerAttnParams{.attn = {.scale = 1.0F, .softcap = cap},
+                                    .owners = static_cast<std::uint32_t>(owners),
+                                    .cohort = static_cast<std::uint32_t>(owners)})[0];
+    b.Output(output);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+    const std::vector<ir::TensorId> staged(graph->inputs().begin(), graph->inputs().end());
+    auto plan = pl::Plan(graph->Clone(), registry, {.device_class = "owner-test", .arch = arch}, {},
+                         {.staged = staged,
+                          .written = kg::WrittenBytes,
+                          .within = kg::WithinRoot,
+                          .activation_alignment = 256,
+                          .alignment_staged = staged});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    ASSERT_EQ(plan->steps.size(), 1U);
+    EXPECT_EQ(registry.at(plan->steps[0].implementation).name, kg::kFlashAttnOwnersCommonName);
+    const co::GraphBuildIO io{
+        .graph = *graph, .inputs = graph->inputs(), .outputs = graph->outputs(), .weights = {}};
+    kn::Addresses addresses{};
+    addresses.activation_alignment = 256;
+    const auto choices = kg::DeviceChoicesOf(launch());
+    auto measured = kg::LowerStep({*plan, io, addresses}, registry, choices);
+    ASSERT_TRUE(measured) << measured.error().detail;
+    addresses.activation_bytes = std::max(plan->placement.extent, measured->extent);
+    addresses.activations = Allocate(addresses.activation_bytes);
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, choices);
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+    ASSERT_EQ(lowered->plan.steps.size(), 1U);
+    EXPECT_EQ(lowered->plan.steps[0].implementation, kg::kFlashAttnOwnersCommonName);
+    auto* node = lowered->plan.steps[0].nodes[0];
+    auto inputs = kg::FlashAttnOwnersCommonFromNode(node);
+    ASSERT_TRUE(inputs) << inputs.error().detail;
+    auto scratch = kg::PlanScratch(launch(), lowered->plan);
+    ASSERT_TRUE(scratch) << scratch.error().detail;
+    EXPECT_EQ(*scratch, 0U);
+    const auto workspace = Allocate(std::max<std::uint64_t>(*scratch, 256U));
+    auto paid =
+        LaunchContext::Create(0, *execution_, stream_, {.base = workspace, .size = Bytes(256)});
+    ASSERT_TRUE(paid);
+    auto bound = kg::BoundGraph::Bind(registry, lowered->plan);
+    ASSERT_TRUE(bound) << bound.error().detail;
+    const auto run = [&](LaunchContext& context) { return bound->Run(context); };
+    auto captured = (*paid)->Capture(run);
+    ASSERT_TRUE(captured) << captured.error().detail;
+
+    for (int pass = 0; pass < 2; ++pass) {
+      auto qdata =
+          Normal(8100 + static_cast<std::uint64_t>(pass), kd * heads * rows * owners, 0.25F);
+      std::vector<std::vector<ggml_fp16_t>> k_cache, v_cache;
+      for (std::size_t n = 0; n < k_parents.size(); ++n)
+        k_cache.push_back(Halves(Normal(8200 + n + static_cast<std::uint64_t>(pass) * 17,
+                                        kd * kv * (cells + 1), 0.25F)));
+      for (std::size_t n = 0; n < v_parents.size(); ++n)
+        v_cache.push_back(Halves(Normal(8300 + n + static_cast<std::uint64_t>(pass) * 19,
+                                        vd * kv * (cells + 1), 0.25F)));
+      std::vector<ggml_fp16_t> masks(cells * mask_rows * owners, ggml_fp32_to_fp16(-INFINITY));
+      for (std::uint64_t o = 0; o < owners; ++o)
+        for (std::uint64_t r = 0; r < rows; ++r) {
+          if (pass == 1 && o == 1 && r == 0) continue;
+          const std::uint64_t vis = std::min<std::uint64_t>(
+              cells, 16U + o * 10U + r * 5U + static_cast<std::uint64_t>(pass) * 7U);
+          std::fill_n(masks.begin() + static_cast<std::ptrdiff_t>((o * mask_rows + r) * cells), vis,
+                      ggml_fp16_t{0});
+        }
+      const auto upload = [&](ir::TensorId tensor, auto& data) {
+        const auto at = std::ranges::find(lowered->inputs, tensor, &kn::InputSlot::tensor);
+        ASSERT_NE(at, lowered->inputs.end());
+        ASSERT_EQ(at->bytes, data.size() * sizeof(data[0]));
+        ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(at->device_address), data.data(), at->bytes,
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+      };
+      upload(q_input, qdata);
+      upload(mask, masks);
+      for (std::size_t n = 0; n < k_parents.size(); ++n) upload(k_parents[n], k_cache[n]);
+      for (std::size_t n = 0; n < v_parents.size(); ++n) upload(v_parents[n], v_cache[n]);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      ASSERT_TRUE(run(**paid));
+      const auto eager = Download(node);
+
+      std::vector<double> want(eager.size(), 0.0);
+      for (std::uint64_t o = 0; o < owners; ++o)
+        for (std::uint64_t r = 0; r < rows; ++r)
+          for (std::uint64_t h = 0; h < heads; ++h) {
+            const auto kvh = h / (heads / kv);
+            std::vector<double> logits(cells, 0.0);
+            double max_logit = -INFINITY;
+            for (std::uint64_t c = 0; c < cells; ++c) {
+              const auto mask_v = ggml_fp16_to_fp32(masks[(o * mask_rows + r) * cells + c]);
+              if (mask_v <= -10000.0F) {
+                logits[c] = -INFINITY;
+                continue;
+              }
+              double dot = 0.0;
+              const auto qoff = ((o * rows + r) * heads + h) * kd;
+              const auto koff = ((c + 1) * kv + kvh) * kd;
+              for (std::uint64_t i = 0; i < kd; ++i) {
+                dot += static_cast<double>(qdata[qoff + i]) *
+                       static_cast<double>(ggml_fp16_to_fp32(k_cache[o][koff + i]));
+              }
+              dot *= (cap != 0.0F ? (1.0 / cap) : 1.0);
+              if (cap != 0.0F) dot = cap * std::tanh(dot);
+              dot += mask_v;
+              logits[c] = dot;
+              max_logit = std::max(max_logit, dot);
+            }
+            double sum = 0.0;
+            if (std::isfinite(max_logit)) {
+              for (std::uint64_t c = 0; c < cells; ++c) {
+                if (logits[c] <= -10000.0F) {
+                  logits[c] = 0.0;
+                  continue;
+                }
+                logits[c] = std::exp(logits[c] - max_logit);
+                sum += logits[c];
+              }
+            }
+            const auto out_off = ((o * rows + r) * heads + h) * vd;
+            if (sum == 0.0) continue;
+            for (std::uint64_t c = 0; c < cells; ++c) {
+              if (logits[c] == 0.0) continue;
+              const auto voff = ((c + 1) * kv + kvh) * vd;
+              for (std::uint64_t i = 0; i < vd; ++i) {
+                want[out_off + i] += logits[c] / sum * ggml_fp16_to_fp32(v_cache[o][voff + i]);
+              }
+            }
+          }
+
+      for (std::size_t i = 0; i < eager.size(); ++i) {
+        EXPECT_NEAR(eager[i], static_cast<float>(want[i]), 2e-3F);
+      }
+      ASSERT_EQ(cudaMemset(node->data, 0xFF, ggml_nbytes(node)), cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      ASSERT_TRUE((*paid)->Launch(*captured));
+      const auto replay = Download(node);
+      EXPECT_EQ(replay, eager);
+    }
+    Finish();
+  }
+}
+
+void GgmlExtOpsTest::RunBoundedOwnerAttention() {
+  const auto registry = llmp::execution::Registry::Create(kg::Implementations()).value();
+  const auto arch = static_cast<std::uint32_t>(ComputeCapability() / 10);
+  struct Case {
+    std::uint64_t kd, vd, rows, heads, kv, owners, cells;
+    float cap;
+    std::vector<std::uint64_t> kv_cells;
+  };
+  const std::vector<Case> cases{
+      {128, 128, 1, 4, 2, 3, 1024, 0.0F, {512, 256, 768}},
+      {72, 64, 2, 4, 2, 3, 512, 0.0F, {192, 120, 300}},
+  };
+  for (const auto& test : cases) {
+    const auto [kd, vd, rows, heads, kv, owners, cells, cap, kv_cells] = test;
+    SCOPED_TRACE(std::format("bounded kd{} vd{} rows{} heads{} kv{} owners{} cells{}", kd, vd, rows,
+                             heads, kv, owners, cells));
+    const auto mask_rows = (rows + 31) / 32 * 32;
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto q_input = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({kd, heads, rows, owners})));
+    const auto query = b.Permute(q_input, {0, 2, 1, 3});
+    const auto mask =
+        b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({cells, mask_rows, 1, owners})));
+    std::vector<ir::TensorId> sources{query, mask}, k_parents, v_parents;
+    for (std::uint64_t o = 0; o < owners; ++o) {
+      const auto kp = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({kd, kv, kv_cells[o] + 1, 1})));
+      k_parents.push_back(kp);
+      const auto kview = b.View(kp, ir::ShapeOf({kd, kv, kv_cells[o], 1}), b.tensor(kp).nb,
+                                kd * kv * sizeof(ggml_fp16_t));
+      sources.push_back(b.Permute(kview, {0, 2, 1, 3}));
+    }
+    for (std::uint64_t o = 0; o < owners; ++o) {
+      const auto vp = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({vd, kv, kv_cells[o] + 1, 1})));
+      v_parents.push_back(vp);
+      const auto vview = b.View(vp, ir::ShapeOf({vd, kv, kv_cells[o], 1}), b.tensor(vp).nb,
+                                vd * kv * sizeof(ggml_fp16_t));
+      sources.push_back(b.Permute(vview, {0, 2, 1, 3}));
+    }
+    const auto output =
+        b.Fused(ir::FusedKind::kOwnerAttention, sources,
+                ir::OwnerAttnParams{.attn = {.scale = 1.0F, .softcap = cap},
+                                    .owners = static_cast<std::uint32_t>(owners),
+                                    .cohort = static_cast<std::uint32_t>(owners)})[0];
+    b.Output(output);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+    const std::vector<ir::TensorId> staged(graph->inputs().begin(), graph->inputs().end());
+    auto plan = pl::Plan(graph->Clone(), registry, {.device_class = "owner-test", .arch = arch}, {},
+                         {.staged = staged,
+                          .written = kg::WrittenBytes,
+                          .within = kg::WithinRoot,
+                          .activation_alignment = 256,
+                          .alignment_staged = staged});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    ASSERT_EQ(plan->steps.size(), 1U);
+    EXPECT_EQ(registry.at(plan->steps[0].implementation).name, kg::kFlashAttnOwnersCommonName);
+    const co::GraphBuildIO io{
+        .graph = *graph, .inputs = graph->inputs(), .outputs = graph->outputs(), .weights = {}};
+    kn::Addresses addresses{};
+    addresses.activation_alignment = 256;
+    const auto choices = kg::DeviceChoicesOf(launch());
+    auto measured = kg::LowerStep({*plan, io, addresses}, registry, choices);
+    ASSERT_TRUE(measured) << measured.error().detail;
+    addresses.activation_bytes = std::max(plan->placement.extent, measured->extent);
+    addresses.activations = Allocate(addresses.activation_bytes);
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, choices);
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+    ASSERT_EQ(lowered->plan.steps.size(), 1U);
+    EXPECT_EQ(lowered->plan.steps[0].implementation, kg::kFlashAttnOwnersCommonName);
+    auto* node = lowered->plan.steps[0].nodes[0];
+    auto inputs = kg::FlashAttnOwnersCommonFromNode(node);
+    ASSERT_TRUE(inputs) << inputs.error().detail;
+    EXPECT_TRUE(inputs->bounded_roots);
+    auto scratch = kg::PlanScratch(launch(), lowered->plan);
+    ASSERT_TRUE(scratch) << scratch.error().detail;
+    const auto workspace = Allocate(std::max<std::uint64_t>(*scratch, 256U));
+    auto paid = LaunchContext::Create(
+        0, *execution_, stream_,
+        {.base = workspace, .size = Bytes(std::max<std::uint64_t>(*scratch, 256U))});
+    ASSERT_TRUE(paid);
+    auto bound = kg::BoundGraph::Bind(registry, lowered->plan);
+    ASSERT_TRUE(bound) << bound.error().detail;
+    const auto run = [&](LaunchContext& context) { return bound->Run(context); };
+    auto captured = (*paid)->Capture(run);
+    ASSERT_TRUE(captured) << captured.error().detail;
+
+    for (int pass = 0; pass < 2; ++pass) {
+      auto qdata =
+          Normal(8400 + static_cast<std::uint64_t>(pass), kd * heads * rows * owners, 0.25F);
+      std::vector<std::vector<ggml_fp16_t>> k_cache, v_cache;
+      for (std::size_t n = 0; n < k_parents.size(); ++n)
+        k_cache.push_back(Halves(Normal(8500 + n + static_cast<std::uint64_t>(pass) * 17,
+                                        kd * kv * (kv_cells[n] + 1), 0.25F)));
+      for (std::size_t n = 0; n < v_parents.size(); ++n)
+        v_cache.push_back(Halves(Normal(8600 + n + static_cast<std::uint64_t>(pass) * 19,
+                                        vd * kv * (kv_cells[n] + 1), 0.25F)));
+      std::vector<ggml_fp16_t> masks(cells * mask_rows * owners, ggml_fp32_to_fp16(-INFINITY));
+      for (std::uint64_t o = 0; o < owners; ++o)
+        for (std::uint64_t r = 0; r < rows; ++r) {
+          const std::uint64_t vis = std::min<std::uint64_t>(
+              kv_cells[o], 20U + o * 10U + r * 5U + static_cast<std::uint64_t>(pass) * 7U);
+          std::fill_n(masks.begin() + static_cast<std::ptrdiff_t>((o * mask_rows + r) * cells), vis,
+                      ggml_fp16_t{0});
+        }
+      const auto upload = [&](ir::TensorId tensor, auto& data) {
+        const auto at = std::ranges::find(lowered->inputs, tensor, &kn::InputSlot::tensor);
+        ASSERT_NE(at, lowered->inputs.end());
+        ASSERT_EQ(at->bytes, data.size() * sizeof(data[0]));
+        ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(at->device_address), data.data(), at->bytes,
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+      };
+      upload(q_input, qdata);
+      upload(mask, masks);
+      for (std::size_t n = 0; n < k_parents.size(); ++n) upload(k_parents[n], k_cache[n]);
+      for (std::size_t n = 0; n < v_parents.size(); ++n) upload(v_parents[n], v_cache[n]);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      ASSERT_TRUE(run(**paid));
+      const auto eager = Download(node);
+
+      std::vector<double> want(eager.size(), 0.0);
+      for (std::uint64_t o = 0; o < owners; ++o)
+        for (std::uint64_t r = 0; r < rows; ++r)
+          for (std::uint64_t h = 0; h < heads; ++h) {
+            const auto kvh = h / (heads / kv);
+            std::vector<double> logits(cells, 0.0);
+            double max_logit = -INFINITY;
+            for (std::uint64_t c = 0; c < kv_cells[o]; ++c) {
+              const auto mask_v = ggml_fp16_to_fp32(masks[(o * mask_rows + r) * cells + c]);
+              if (mask_v <= -10000.0F) {
+                logits[c] = -INFINITY;
+                continue;
+              }
+              double dot = 0.0;
+              const auto qoff = ((o * rows + r) * heads + h) * kd;
+              const auto koff = ((c + 1) * kv + kvh) * kd;
+              for (std::uint64_t i = 0; i < kd; ++i) {
+                dot += static_cast<double>(qdata[qoff + i]) *
+                       static_cast<double>(ggml_fp16_to_fp32(k_cache[o][koff + i]));
+              }
+              dot *= (cap != 0.0F ? (1.0 / cap) : 1.0);
+              if (cap != 0.0F) dot = cap * std::tanh(dot);
+              dot += mask_v;
+              logits[c] = dot;
+              max_logit = std::max(max_logit, dot);
+            }
+            double sum = 0.0;
+            if (std::isfinite(max_logit)) {
+              for (std::uint64_t c = 0; c < kv_cells[o]; ++c) {
+                if (logits[c] <= -10000.0F) {
+                  logits[c] = 0.0;
+                  continue;
+                }
+                logits[c] = std::exp(logits[c] - max_logit);
+                sum += logits[c];
+              }
+            }
+            const auto out_off = ((o * rows + r) * heads + h) * vd;
+            if (sum == 0.0) continue;
+            for (std::uint64_t c = 0; c < kv_cells[o]; ++c) {
+              if (logits[c] == 0.0) continue;
+              const auto voff = ((c + 1) * kv + kvh) * vd;
+              for (std::uint64_t i = 0; i < vd; ++i) {
+                want[out_off + i] += logits[c] / sum * ggml_fp16_to_fp32(v_cache[o][voff + i]);
+              }
+            }
+          }
+
+      for (std::size_t i = 0; i < eager.size(); ++i) {
+        EXPECT_NEAR(eager[i], static_cast<float>(want[i]), 2e-3F);
+      }
+      ASSERT_EQ(cudaMemset(node->data, 0xFF, ggml_nbytes(node)), cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      ASSERT_TRUE((*paid)->Launch(*captured));
+      const auto replay = Download(node);
+      EXPECT_EQ(replay, eager);
+    }
+    Finish();
+  }
+}
+
+void GgmlExtOpsTest::RunMultiCarrierCohortAttention() {
+  const auto registry = llmp::execution::Registry::Create(kg::Implementations()).value();
+  const auto arch = static_cast<std::uint32_t>(ComputeCapability() / 10);
+  for (const std::uint32_t cohort : {6U, 9U}) {
+    SCOPED_TRACE(std::format("cohort{}", cohort));
+    constexpr std::uint64_t d = 64, rows = 1, heads = 2, kv = 2, cells = 256;
+    const auto mask_rows = (rows + 31) / 32 * 32;
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto q_input = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({d, heads, rows, cohort})));
+    b.Keep(q_input);
+    const auto query = b.Permute(q_input, {0, 2, 1, 3});
+    const auto mask =
+        b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({cells, mask_rows, 1, cohort})));
+    b.Keep(mask);
+    std::vector<ir::TensorId> k_parents, v_parents;
+    for (std::uint64_t o = 0; o < cohort; ++o) {
+      const auto kp = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({d, kv, cells + 1, 1})));
+      b.Keep(kp);
+      k_parents.push_back(kp);
+      const auto vp = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({d, kv, cells + 1, 1})));
+      b.Keep(vp);
+      v_parents.push_back(vp);
+    }
+    const std::uint32_t expected_carriers = (cohort + 3) / 4;
+    std::vector<ir::TensorId> carrier_outputs;
+    for (std::uint32_t c = 0; c < expected_carriers; ++c) {
+      const std::uint32_t first = c * 4;
+      const std::uint32_t active = std::min(4U, cohort - first);
+      const auto qn = b.tensor(query).nb;
+      const auto q = b.View(query, ir::ShapeOf({d, rows, heads, active}), qn, first * qn[3]);
+      const auto mn = b.tensor(mask).nb;
+      const auto m = b.View(mask, ir::ShapeOf({cells, mask_rows, 1, active}), mn, first * mn[3]);
+      std::vector<ir::TensorId> sources{q, m};
+      for (std::uint32_t o = first; o < first + active; ++o) {
+        const auto kview = b.View(k_parents[o], ir::ShapeOf({d, kv, cells, 1}),
+                                  b.tensor(k_parents[o]).nb, d * kv * sizeof(ggml_fp16_t));
+        sources.push_back(b.Permute(kview, {0, 2, 1, 3}));
+      }
+      for (std::uint32_t o = first; o < first + active; ++o) {
+        const auto vview = b.View(v_parents[o], ir::ShapeOf({d, kv, cells, 1}),
+                                  b.tensor(v_parents[o]).nb, d * kv * sizeof(ggml_fp16_t));
+        sources.push_back(b.Permute(vview, {0, 2, 1, 3}));
+      }
+      const auto output = b.Fused(
+          ir::FusedKind::kOwnerAttention, sources,
+          ir::OwnerAttnParams{
+              .attn = {.scale = 1.0F}, .owners = active, .cohort = cohort, .offset = first})[0];
+      carrier_outputs.push_back(output);
+      b.Output(output);
+    }
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+
+    const std::vector<ir::TensorId> staged(graph->inputs().begin(), graph->inputs().end());
+    auto plan = pl::Plan(graph->Clone(), registry, {.device_class = "owner-test", .arch = arch}, {},
+                         {.staged = staged,
+                          .written = kg::WrittenBytes,
+                          .within = kg::WithinRoot,
+                          .activation_alignment = 256,
+                          .alignment_staged = staged});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    ASSERT_EQ(plan->steps.size(), expected_carriers);
+    for (std::size_t i = 0; i < expected_carriers; ++i) {
+      EXPECT_EQ(registry.at(plan->steps[i].implementation).name, kg::kFlashAttnOwnersCommonName);
+    }
+
+    const co::GraphBuildIO io{
+        .graph = *graph, .inputs = graph->inputs(), .outputs = graph->outputs(), .weights = {}};
+    kn::Addresses addresses{};
+    addresses.activation_alignment = 256;
+    const auto choices = kg::DeviceChoicesOf(launch());
+    auto measured = kg::LowerStep({*plan, io, addresses}, registry, choices);
+    ASSERT_TRUE(measured) << measured.error().detail;
+    addresses.activation_bytes = std::max(plan->placement.extent, measured->extent);
+    addresses.activations = Allocate(addresses.activation_bytes);
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, choices);
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+    ASSERT_EQ(lowered->plan.steps.size(), expected_carriers);
+    for (std::uint32_t c = 0; c < expected_carriers; ++c) {
+      auto* node = lowered->plan.steps[c].nodes[0];
+      auto inputs = kg::FlashAttnOwnersCommonFromNode(node);
+      ASSERT_TRUE(inputs) << inputs.error().detail;
+      EXPECT_EQ(inputs->logical_cohort, cohort);
+      EXPECT_EQ(inputs->owner_offset, c * 4);
+      EXPECT_EQ(inputs->owner_count, std::min(4U, cohort - c * 4));
+    }
+
+    auto scratch = kg::PlanScratch(launch(), lowered->plan);
+    ASSERT_TRUE(scratch) << scratch.error().detail;
+    const auto workspace = Allocate(std::max<std::uint64_t>(*scratch, 256U));
+    auto paid = LaunchContext::Create(
+        0, *execution_, stream_,
+        {.base = workspace, .size = Bytes(std::max<std::uint64_t>(*scratch, 256U))});
+    ASSERT_TRUE(paid);
+    auto bound = kg::BoundGraph::Bind(registry, lowered->plan);
+    ASSERT_TRUE(bound) << bound.error().detail;
+    const auto run = [&](LaunchContext& context) { return bound->Run(context); };
+    auto captured = (*paid)->Capture(run);
+    ASSERT_TRUE(captured) << captured.error().detail;
+
+    auto qdata = Normal(8700, d * heads * rows * cohort, 0.25F);
+    std::vector<std::vector<ggml_fp16_t>> k_cache, v_cache;
+    for (std::size_t n = 0; n < cohort; ++n)
+      k_cache.push_back(Halves(Normal(8800 + n, d * kv * (cells + 1), 0.25F)));
+    for (std::size_t n = 0; n < cohort; ++n)
+      v_cache.push_back(Halves(Normal(8900 + n, d * kv * (cells + 1), 0.25F)));
+    std::vector<ggml_fp16_t> masks(cells * mask_rows * cohort, ggml_fp32_to_fp16(-INFINITY));
+    for (std::uint64_t o = 0; o < cohort; ++o) {
+      for (std::uint64_t r = 0; r < rows; ++r) {
+        const std::uint64_t vis = std::min<std::uint64_t>(cells, 32U + o * 16U + r * 8U);
+        std::fill_n(masks.begin() + static_cast<std::ptrdiff_t>((o * mask_rows + r) * cells), vis,
+                    ggml_fp16_t{0});
+      }
+    }
+
+    const auto upload = [&](ir::TensorId tensor, auto& data) {
+      const auto at = std::ranges::find(lowered->inputs, tensor, &kn::InputSlot::tensor);
+      ASSERT_NE(at, lowered->inputs.end());
+      ASSERT_EQ(at->bytes, data.size() * sizeof(data[0]));
+      ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(at->device_address), data.data(), at->bytes,
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+    };
+    upload(q_input, qdata);
+    upload(mask, masks);
+    for (std::size_t n = 0; n < cohort; ++n) {
+      upload(k_parents[n], k_cache[n]);
+      upload(v_parents[n], v_cache[n]);
+    }
+
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_TRUE(run(**paid));
+
+    std::vector<std::vector<float>> eager_outputs;
+    for (std::uint32_t c = 0; c < expected_carriers; ++c) {
+      const std::uint32_t first = c * 4;
+      const std::uint32_t active = std::min(4U, cohort - first);
+      auto* node = lowered->plan.steps[c].nodes[0];
+      const auto eager = Download(node);
+      eager_outputs.push_back(eager);
+
+      std::vector<double> want(eager.size(), 0.0);
+      for (std::uint64_t loc = 0; loc < active; ++loc) {
+        const std::uint64_t o = first + loc;
+        for (std::uint64_t r = 0; r < rows; ++r) {
+          for (std::uint64_t h = 0; h < heads; ++h) {
+            const auto kvh = h / (heads / kv);
+            std::vector<double> logits(cells, 0.0);
+            double max_logit = -INFINITY;
+            for (std::uint64_t cell = 0; cell < cells; ++cell) {
+              const auto mask_v = ggml_fp16_to_fp32(masks[(o * mask_rows + r) * cells + cell]);
+              if (mask_v <= -10000.0F) {
+                logits[cell] = -INFINITY;
+                continue;
+              }
+              double dot = 0.0;
+              const auto qoff = ((o * rows + r) * heads + h) * d;
+              const auto koff = ((cell + 1) * kv + kvh) * d;
+              for (std::uint64_t i = 0; i < d; ++i) {
+                dot += static_cast<double>(qdata[qoff + i]) *
+                       static_cast<double>(ggml_fp16_to_fp32(k_cache[o][koff + i]));
+              }
+              dot += mask_v;
+              logits[cell] = dot;
+              max_logit = std::max(max_logit, dot);
+            }
+            double sum = 0.0;
+            if (std::isfinite(max_logit)) {
+              for (std::uint64_t cell = 0; cell < cells; ++cell) {
+                if (logits[cell] <= -10000.0F) {
+                  logits[cell] = 0.0;
+                  continue;
+                }
+                logits[cell] = std::exp(logits[cell] - max_logit);
+                sum += logits[cell];
+              }
+            }
+            const auto out_off = ((loc * rows + r) * heads + h) * d;
+            if (sum == 0.0) continue;
+            for (std::uint64_t cell = 0; cell < cells; ++cell) {
+              if (logits[cell] == 0.0) continue;
+              const auto voff = ((cell + 1) * kv + kvh) * d;
+              for (std::uint64_t i = 0; i < d; ++i) {
+                want[out_off + i] += logits[cell] / sum * ggml_fp16_to_fp32(v_cache[o][voff + i]);
+              }
+            }
+          }
+        }
+      }
+
+      for (std::size_t i = 0; i < eager.size(); ++i) {
+        EXPECT_NEAR(eager[i], static_cast<float>(want[i]), 2e-3F);
+      }
+    }
+
+    for (std::uint32_t c = 0; c < expected_carriers; ++c) {
+      auto* node = lowered->plan.steps[c].nodes[0];
+      ASSERT_EQ(cudaMemset(node->data, 0x55, ggml_nbytes(node)), cudaSuccess);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_TRUE((*paid)->Launch(*captured));
+    for (std::uint32_t c = 0; c < expected_carriers; ++c) {
+      auto* node = lowered->plan.steps[c].nodes[0];
+      const auto replay = Download(node);
+      EXPECT_EQ(replay, eager_outputs[c]);
+    }
+    Finish();
+  }
+}
+
+TEST_F(GgmlExtOpsTest, CommonOwnerAttentionRuntimeHeadValuesAndReplay) {
+  RunRuntimeOwnerAttention();
+}
+
+TEST_F(GgmlExtOpsTest, CommonOwnerAttentionBoundedRootsValuesAndReplay) {
+  RunBoundedOwnerAttention();
+}
+
+TEST_F(GgmlExtOpsTest, CommonOwnerAttentionMultiCarrierCohortEndToEndAndReplay) {
+  RunMultiCarrierCohortAttention();
 }
 
 }  // namespace

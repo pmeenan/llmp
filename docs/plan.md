@@ -687,8 +687,13 @@ D-122).
         (`ggml.dsv4_*`, `ggml.gemma.*`, `llmp.dsv4.*` to neutral `ggml.hc_*`,
         `ggml.topk_moe.*`, `llmp.moe.*`, `llmp.hc.*`, `llmp.mqa.*`), and removes
         remaining model-dimension literals from `capabilities.cc`, `mul_mat_q.cu`,
-        `mul_mat_q2_d2r.cu`, `mul_mat_q_glu.cu`, and `validate_ext.cc`; U7a remains
-        open. Remaining kernels: owner-attention dynamic carriers and runtime head sizes.
+        `mul_mat_q2_d2r.cu`, `mul_mat_q_glu.cu`, and `validate_ext.cc`.
+        The [owner-attention dynamic carriers and runtime head sizes slice](experiments/owner-attention-capability/README.md#spike-9-u7a-dynamic-carriers-and-runtime-head-sizes-2026-10-31)
+        raises `kMaxOwnerCohort` to 255, preserves carrier offsets for multi-carrier cohorts
+        on `llmp.flash_attn.owner_roots.mma_common`, adds post-`Bind()` validation,
+        relaxes bounded root constraints for MMA compilation, and adds a warp-per-item
+        online-softmax runtime kernel for arbitrary head widths, softcaps, and unaligned cells,
+        closing U7a.
       - **U7b:** complete: implemented `family` and `dimension` rules in
         `tools/llmp_boundaries.py` with unit tests in `tools/tests/test_boundaries.py`,
         enforcing the `HARDWARE_AND_ALGORITHM_CONSTANTS` allowlist, rejecting

@@ -5743,6 +5743,46 @@ TEST(PlannerPatternCoverageTest, PairedAndFloatingGluPreserveSharedInputAndVisib
   }
 }
 
+TEST(PlannerPatternTest, OwnerAttentionMultiCarrierCohortRewritesIntoGroups) {
+  const auto registry = Registry({Fake("test.owners", Any(ir::Fused(FusedKind::kOwnerAttention)))});
+  ir::Builder b;
+  b.SetJoined();
+  constexpr std::uint32_t kCohort = 6;
+  const auto joined = b.Input(F32({4, 2, kCohort}));
+  std::vector<TensorId> outputs(kCohort), masks(kCohort);
+  for (std::uint8_t owner = 0; owner != kCohort; ++owner) {
+    b.SetOwner(owner);
+    const auto qpos = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({1})));
+    const auto cells = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({4})));
+    masks[owner] = b.MaskBuild(qpos, cells, 1, {.exact_rows = true});
+  }
+  for (std::uint8_t owner = 0; owner != kCohort; ++owner) {
+    b.SetOwner(owner);
+    const auto cache_format = ir::Dense(Encoding::kF16, ir::ShapeOf({4, 2, 4}));
+    const auto k = b.State(cache_format, {.tensor = 0, .segment = owner});
+    const auto v = b.State(cache_format, {.tensor = 1, .segment = owner});
+    const auto qview = b.View(joined, ir::ShapeOf({4, 2, 1}), b.tensor(joined).nb, owner * 32);
+    const auto key = b.View(k, ir::ShapeOf({4, 2, 4}), b.tensor(k).nb, 0);
+    const auto value = b.View(v, ir::ShapeOf({4, 2, 4}), b.tensor(v).nb, 0);
+    const auto q = b.Permute(qview, {0, 2, 1, 3});
+    const auto attention =
+        b.Attention(q, b.Permute(key, {0, 2, 1, 3}), b.Permute(value, {0, 2, 1, 3}), masks[owner],
+                    {}, {.scale = 0.5F});
+    outputs[owner] = b.Reshape(attention, ir::ShapeOf({8, 1}));
+  }
+  b.SetJoined();
+  TensorId cat = outputs[0];
+  for (std::size_t i = 1; i < kCohort; ++i) cat = b.Concat(cat, outputs[i], 1);
+  b.Output(cat);
+  auto graph = Finish(b);
+  StepShape shape;
+  shape.phase = Phase::kDecode;
+  for (std::uint32_t i = 0; i < kCohort; ++i) {
+    shape.segments.push_back({.slot = static_cast<std::uint8_t>(i), .rows = 1, .outputs = 1});
+  }
+  CheckRegisteredRewrite("owner_attention", graph, registry, true, &shape);
+}
+
 TEST(PlannerPatternCoverageTest, OwnerAttentionRequiresCompatibleOwnersAndPrivateQueries) {
   const auto registry = Registry({Fake("test.owners", Any(ir::Fused(FusedKind::kOwnerAttention)))});
   for (unsigned mutation = 0; mutation != 3; ++mutation) {

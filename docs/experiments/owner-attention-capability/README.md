@@ -421,3 +421,15 @@ the final 3,572 CPU checks with 255 GPU checks per Spark; the two CPU-only
 assertion repairs leave each host’s 37 GPU executables byte-identical. This is
 not a new GPU rerun or a claim of cross-host binary identity. See the
 [merged verification record](../../m35-record.md#memory-modes-and-u1u10).
+
+## Spike 9: U7a Dynamic Carriers and Runtime Head Sizes (2026-10-31)
+
+1. **Dynamic Carriers & Cohorts:**
+   - Raised `ir::kMaxOwnerCohort` from 64 to 255 matching segment identity domain `0..254`.
+   - `Lowering::MakeOwners` preserves `p.offset` on `llmp.flash_attn.owner_roots.mma_common` for multi-carrier cohorts produced by `OwnerRewrite`.
+   - Post-`Bind()` validation in `LowerStep` checks `CheckFlashAttnOwnersCommonNode` and `CheckFlashAttnOwnersNode`.
+   - `Bounded` static assertion in `fattn_owner_kernel.cuh` relaxed for `Common` to enable `flash_attn_owner_f16` with `Bounded=true` on compiled MMA heads.
+2. **Runtime Head Sizes & Unaligned Cell Counts:**
+   - Extended `OwnerCommonShape` and `AcceptsOwnerAttentionCommon` to admit runtime heads (`OwnerHeadDimValid`), bounded roots, and non-256 cells.
+   - Compiled MMA heads run `flash_attn_owner_f16`.
+   - Non-compiled heads/softcap/unaligned cells run `flash_attn_owner_runtime_f16` with online softmax, warp-coalesced loads, and early mask-infeasible prune.

@@ -17,7 +17,17 @@ namespace llmp::kernels::ggml {
 namespace {
 using detail::Rejected;
 using llmp_fattn_owner::flash_attn_owner_f16;
-template <int D, int Columns, bool Softcap>
+
+bool AllKvCellsAligned(const FlashAttnOwners& in) {
+  for (std::size_t o = 0; o < in.owner_count; ++o) {
+    if (in.k[o]->ne[1] <= 0 || in.k[o]->ne[1] % 256 != 0 || in.k[o]->ne[1] > in.mask->ne[0]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+template <int D, int Columns, bool Softcap, bool Bounded = false>
 std::expected<void, KernelFailure> Resources(int device, OwnerCommonPlan& plan) {
   constexpr int cols = Columns;
   const int cc = ggml_cuda_info().devices[device].cc;
@@ -44,7 +54,7 @@ std::expected<void, KernelFailure> Resources(int device, OwnerCommonPlan& plan) 
   const auto kv = stages <= 1 ? kv1 : kv2;
   plan.shared_bytes = std::max(join, q_in_reg ? std::max(q, kv + mask) : q + kv + mask);
   plan.threads = threads;
-  const auto kernel = flash_attn_owner_f16<D, D, Columns, 1, Softcap, false, false, false, true>;
+  const auto kernel = flash_attn_owner_f16<D, D, Columns, 1, Softcap, false, false, Bounded, true>;
   auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                      static_cast<int>(plan.shared_bytes));
   if (status == cudaSuccess)
@@ -56,7 +66,7 @@ std::expected<void, KernelFailure> Resources(int device, OwnerCommonPlan& plan) 
   return {};
 }
 
-template <int D, int Columns, bool Softcap>
+template <int D, int Columns, bool Softcap, bool Bounded = false>
 void Queue(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in, const OwnerCommonPlan& plan) {
   auto stream = ctx.stream();
   ggml_cuda_pool_alloc<int> maximum(ctx.pool());
@@ -84,10 +94,13 @@ void Queue(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in, const Owne
                           in.mask->nb[3] / sizeof(half2));
   CUDA_CHECK(cudaGetLastError());
   if (tiles % plan.blocks != 0) metadata.alloc(std::size_t(blocks) * Columns * (2 + D / 2));
-  llmp_fattn_owner::OwnerBases bases{};
+  llmp_fattn_owner::OwnerRootBases<Bounded> bases{};
   for (std::size_t owner = 0; owner < in.owner_count; ++owner) {
     bases.k[owner] = static_cast<const char*>(in.k[owner]->data);
     bases.v[owner] = static_cast<const char*>(in.v[owner]->data);
+    if constexpr (Bounded) {
+      bases.cells[owner] = static_cast<int>(in.k[owner]->ne[1]);
+    }
   }
   const auto* k = in.k[0];
   const auto* v = in.v[0];
@@ -97,7 +110,7 @@ void Queue(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in, const Owne
   // Match the original case's constants and dimensions exactly. ne13 is a
   // logical stream count only; no contiguous K/V sequence span is accessed.
   ggml_cuda_kernel_launch(
-      flash_attn_owner_f16<D, D, Columns, 1, Softcap, false, false, false, true>, main_launch,
+      flash_attn_owner_f16<D, D, Columns, 1, Softcap, false, false, Bounded, true>, main_launch,
       static_cast<const char*>(in.q->data), bases, static_cast<const char*>(in.mask->data),
       static_cast<const char*>(nullptr), maximum.ptr, static_cast<float*>(in.output->data),
       metadata.ptr, 1.0f, 0.0f, 1.0f, 1.0f, static_cast<std::uint32_t>(heads),
@@ -135,42 +148,214 @@ void Queue(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in, const Owne
   }
   CUDA_CHECK(cudaGetLastError());
 }
-// This list describes built template instances. It neither chooses a GQA
-// ratio nor identifies a family. Capability and runtime validation share the
-// shape contract; dispatch rejects rather than inventing an uncompiled case.
-// Explicit returns prevent NVCC 13.4.92 from instantiating generated kernel
-// wrappers during host-side return deduction before their specializations (RE-065).
-template <int D, class Call>
+
+template <int D, bool Bounded, class Call>
 std::expected<void, KernelFailure> DispatchColumns(const FlashAttnOwners& in, Call&& call) {
   const auto column = [&]<int Columns>() -> std::expected<void, KernelFailure> {
     if constexpr (D == 128 || D == 256 || D == 512) {
-      if (in.logit_softcap != 0) return call.template operator()<D, Columns, true>();
+      if (in.logit_softcap != 0) return call.template operator()<D, Columns, true, Bounded>();
     }
-    return call.template operator()<D, Columns, false>();
+    return call.template operator()<D, Columns, false, Bounded>();
   };
   return in.q->ne[1] <= 8 ? column.template operator()<8>() : column.template operator()<32>();
 }
-template <class Call>
+
+template <bool Bounded, class Call>
 std::expected<void, KernelFailure> Dispatch(const FlashAttnOwners& in, Call&& call) {
   switch (in.q->ne[0]) {
     case 64:
-      return DispatchColumns<64>(in, call);
+      return DispatchColumns<64, Bounded>(in, call);
     case 80:
-      return DispatchColumns<80>(in, call);
+      return DispatchColumns<80, Bounded>(in, call);
     case 96:
-      return DispatchColumns<96>(in, call);
+      return DispatchColumns<96, Bounded>(in, call);
     case 112:
-      return DispatchColumns<112>(in, call);
+      return DispatchColumns<112, Bounded>(in, call);
     case 128:
-      return DispatchColumns<128>(in, call);
+      return DispatchColumns<128, Bounded>(in, call);
     case 192:
-      return DispatchColumns<192>(in, call);
+      return DispatchColumns<192, Bounded>(in, call);
     case 256:
-      return DispatchColumns<256>(in, call);
+      return DispatchColumns<256, Bounded>(in, call);
     case 512:
-      return DispatchColumns<512>(in, call);
+      return DispatchColumns<512, Bounded>(in, call);
   }
   return Rejected("owner common MMA has no compiled head");
+}
+
+template <bool Bounded>
+__global__ void flash_attn_owner_runtime_f16(
+    const char* q_ptr, llmp_fattn_owner::OwnerRootBases<Bounded> bases, const char* mask_ptr,
+    float* dst_ptr, float scale, float softcap, std::uint32_t kd, std::uint32_t vd,
+    std::uint32_t q_heads, std::uint32_t kv_heads, std::uint32_t rows, std::uint32_t owners,
+    std::uint32_t cells, std::int32_t q_nb1, std::int32_t q_nb2, std::int32_t q_nb3,
+    std::int32_t k_nb1, std::int32_t k_nb2, std::int32_t v_nb1, std::int32_t v_nb2,
+    std::int32_t mask_nb1, std::int32_t mask_nb3, std::int32_t dst_nb1, std::int32_t dst_nb2,
+    std::int32_t dst_nb3) {
+  const std::uint64_t warp_id = static_cast<std::uint64_t>(blockIdx.x) * blockDim.y + threadIdx.y;
+  const std::uint64_t total_warps = static_cast<std::uint64_t>(owners) * rows * q_heads;
+  if (warp_id >= total_warps) return;
+
+  const std::uint32_t lane_id = threadIdx.x;
+  const std::uint32_t owner = warp_id / (rows * q_heads);
+  const std::uint64_t rem = warp_id % (rows * q_heads);
+  const std::uint32_t row = rem / q_heads;
+  const std::uint32_t q_head = rem % q_heads;
+
+  const std::uint32_t gqa_ratio = q_heads / kv_heads;
+  const std::uint32_t kv_head = q_head / gqa_ratio;
+
+  const std::uint32_t owner_cells = [&]() {
+    if constexpr (Bounded) {
+      return static_cast<std::uint32_t>(bases.cells[owner]);
+    } else {
+      return cells;
+    }
+  }();
+
+  const char* q_row_ptr = q_ptr + static_cast<std::int64_t>(owner) * q_nb3 +
+                          static_cast<std::int64_t>(q_head) * q_nb2 +
+                          static_cast<std::int64_t>(row) * q_nb1;
+  const float* q_row = reinterpret_cast<const float*>(q_row_ptr);
+
+  float q_reg[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const std::uint32_t d = lane_id + i * 32;
+    q_reg[i] = (d < kd) ? q_row[d] : 0.0f;
+  }
+
+  float o_reg[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    o_reg[i] = 0.0f;
+  }
+
+  float m = -INFINITY;
+  float l = 0.0f;
+
+  const float effective_scale = (softcap > 0.0f) ? (scale / softcap) : scale;
+
+  const char* mask_row_ptr = mask_ptr ? (mask_ptr + static_cast<std::int64_t>(owner) * mask_nb3 +
+                                         static_cast<std::int64_t>(row) * mask_nb1)
+                                      : nullptr;
+  const half* mask_row = reinterpret_cast<const half*>(mask_row_ptr);
+
+  const char* k_head_ptr = bases.k[owner] + static_cast<std::int64_t>(kv_head) * k_nb2;
+  const char* v_head_ptr = bases.v[owner] + static_cast<std::int64_t>(kv_head) * v_nb2;
+
+  for (std::uint32_t c = 0; c < owner_cells; ++c) {
+    float m_val = 0.0f;
+    if (mask_row) {
+      if (lane_id == 0) {
+        m_val = __half2float(mask_row[c]);
+      }
+      m_val = __shfl_sync(0xffffffff, m_val, 0);
+      if (m_val <= -10000.0f || isnan(m_val) || isinf(m_val)) {
+        continue;
+      }
+    }
+
+    const half* k_row =
+        reinterpret_cast<const half*>(k_head_ptr + static_cast<std::int64_t>(c) * k_nb1);
+
+    float lane_dot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const std::uint32_t d = lane_id + i * 32;
+      if (d < kd) {
+        lane_dot += q_reg[i] * __half2float(k_row[d]);
+      }
+    }
+
+#pragma unroll
+    for (int offset = 16; offset > 0; offset /= 2) {
+      lane_dot += __shfl_down_sync(0xffffffff, lane_dot, offset);
+    }
+    float score = __shfl_sync(0xffffffff, lane_dot, 0);
+
+    if (softcap > 0.0f) {
+      score = softcap * tanhf(score * effective_scale);
+    } else {
+      score = score * effective_scale;
+    }
+    score += m_val;
+
+    const float m_new = fmaxf(m, score);
+    const float alpha = expf(m - m_new);
+    const float p = expf(score - m_new);
+    m = m_new;
+    l = l * alpha + p;
+
+    const half* v_row =
+        reinterpret_cast<const half*>(v_head_ptr + static_cast<std::int64_t>(c) * v_nb1);
+
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const std::uint32_t d = lane_id + i * 32;
+      o_reg[i] *= alpha;
+      if (d < vd) {
+        o_reg[i] += p * __half2float(v_row[d]);
+      }
+    }
+  }
+
+  const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+  char* out_row_ptr =
+      reinterpret_cast<char*>(dst_ptr) + static_cast<std::int64_t>(owner) * dst_nb3 +
+      static_cast<std::int64_t>(row) * dst_nb2 + static_cast<std::int64_t>(q_head) * dst_nb1;
+  float* out_row = reinterpret_cast<float*>(out_row_ptr);
+
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const std::uint32_t d = lane_id + i * 32;
+    if (d < vd) {
+      out_row[d] = o_reg[i] * inv_l;
+    }
+  }
+}
+
+template <bool Bounded>
+void QueueRuntime(ggml_backend_cuda_context& ctx, const FlashAttnOwners& in) {
+  auto stream = ctx.stream();
+  const std::uint32_t kd = static_cast<std::uint32_t>(in.q->ne[0]);
+  const std::uint32_t vd = static_cast<std::uint32_t>(in.v[0]->ne[0]);
+  const std::uint32_t rows = static_cast<std::uint32_t>(in.q->ne[1]);
+  const std::uint32_t q_heads = static_cast<std::uint32_t>(in.q->ne[2]);
+  const std::uint32_t kv_heads = static_cast<std::uint32_t>(in.k[0]->ne[2]);
+  const std::uint32_t owners = in.owner_count;
+  const std::uint32_t cells = static_cast<std::uint32_t>(in.mask->ne[0]);
+
+  llmp_fattn_owner::OwnerRootBases<Bounded> bases{};
+  for (std::size_t owner = 0; owner < in.owner_count; ++owner) {
+    bases.k[owner] = static_cast<const char*>(in.k[owner]->data);
+    bases.v[owner] = static_cast<const char*>(in.v[owner]->data);
+    if constexpr (Bounded) {
+      bases.cells[owner] = static_cast<int>(in.k[owner]->ne[1]);
+    }
+  }
+
+  const std::uint64_t total_warps = static_cast<std::uint64_t>(owners) * rows * q_heads;
+  constexpr std::uint32_t warps_per_block = 4;
+  const std::uint32_t blocks =
+      static_cast<std::uint32_t>((total_warps + warps_per_block - 1) / warps_per_block);
+  const dim3 block_dim(32, warps_per_block, 1);
+  const dim3 grid_dim(blocks, 1, 1);
+
+  const auto* mask_data = in.mask ? static_cast<const char*>(in.mask->data) : nullptr;
+  const std::int32_t mask_nb1 = in.mask ? static_cast<std::int32_t>(in.mask->nb[1]) : 0;
+  const std::int32_t mask_nb3 = in.mask ? static_cast<std::int32_t>(in.mask->nb[3]) : 0;
+
+  flash_attn_owner_runtime_f16<Bounded><<<grid_dim, block_dim, 0, stream>>>(
+      static_cast<const char*>(in.q->data), bases, mask_data, static_cast<float*>(in.output->data),
+      1.0f, in.logit_softcap, kd, vd, q_heads, kv_heads, rows, owners, cells,
+      static_cast<std::int32_t>(in.q->nb[1]), static_cast<std::int32_t>(in.q->nb[2]),
+      static_cast<std::int32_t>(in.q->nb[3]), static_cast<std::int32_t>(in.k[0]->nb[1]),
+      static_cast<std::int32_t>(in.k[0]->nb[2]), static_cast<std::int32_t>(in.v[0]->nb[1]),
+      static_cast<std::int32_t>(in.v[0]->nb[2]), mask_nb1, mask_nb3,
+      static_cast<std::int32_t>(in.output->nb[1]), static_cast<std::int32_t>(in.output->nb[2]),
+      static_cast<std::int32_t>(in.output->nb[3]));
+  CUDA_CHECK(cudaGetLastError());
 }
 }  // namespace
 
@@ -178,6 +363,21 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(const La
                                                                         const FlashAttnOwners& in) {
   if (auto checked = CheckFlashAttnOwnersCommon(in); !checked)
     return std::unexpected(checked.error());
+  const bool mma =
+      OwnerCommonMmaCompiled(in.q->ne[0], in.v[0]->ne[0], in.mask->ne[0], in.logit_softcap) &&
+      (!in.bounded_roots || AllKvCellsAligned(in));
+  if (!mma) {
+    OwnerCommonPlan plan;
+    plan.columns = 1;
+    plan.query_tiles = static_cast<int>(in.q->ne[1]);
+    plan.gqa = static_cast<int>(in.q->ne[2] / in.k[0]->ne[2]);
+    plan.kv_tiles = static_cast<int>((in.mask->ne[0] + 255) / 256);
+    plan.tiles = static_cast<int>(plan.query_tiles * plan.gqa * in.k[0]->ne[2] * in.owner_count);
+    plan.blocks = plan.tiles;
+    plan.scratch = 0;
+    return plan;
+  }
+
   const auto& device = ggml_cuda_info().devices[launch.device()];
   if (!GGML_CUDA_CC_IS_NVIDIA(device.cc) || !turing_mma_available(device.cc) || device.nsm <= 0)
     return Rejected("owner common MMA requires Turing+ tensor cores");
@@ -185,26 +385,40 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(const La
   plan.columns = in.q->ne[1] <= 8 ? 8 : 32;
   plan.query_tiles = static_cast<int>((in.q->ne[1] + plan.columns - 1) / plan.columns);
   plan.gqa = static_cast<int>(in.q->ne[2] / in.k[0]->ne[2]);
-  if (auto result = Dispatch(in,
-                             [&]<int D, int Columns, bool Softcap>() {
-                               return Resources<D, Columns, Softcap>(launch.device(), plan);
-                             });
-      !result)
-    return std::unexpected(result.error());
+  const auto dispatch_res =
+      in.bounded_roots
+          ? Dispatch<true>(in,
+                           [&]<int D, int Columns, bool Softcap, bool Bounded>()
+                               -> std::expected<void, KernelFailure> {
+                             return Resources<D, Columns, Softcap, Bounded>(launch.device(), plan);
+                           })
+          : Dispatch<false>(in,
+                            [&]<int D, int Columns, bool Softcap, bool Bounded>()
+                                -> std::expected<void, KernelFailure> {
+                              return Resources<D, Columns, Softcap, Bounded>(launch.device(), plan);
+                            });
+  if (!dispatch_res) return std::unexpected(dispatch_res.error());
+
   const auto batch = ggml_cuda_fattn_mma_get_nbatch_fa(
       static_cast<int>(in.q->ne[0]), static_cast<int>(in.q->ne[0]), plan.columns, device.cc);
   if (batch <= 0 || in.mask->ne[0] % batch != 0)
     return Rejected("owner common MMA needs complete compiled KV tiles");
   plan.kv_tiles = static_cast<int>(in.mask->ne[0] / batch);
-  // Pin the same integer-intermediate bounds as the common shared launcher:
-  // efficiency multiplies tiles by 100; kbc advances one KV tile range and
-  // forms kb0_start + kbc_stop before subtracting the current iterator.
+
   const std::int64_t tiles =
       std::int64_t(plan.query_tiles) * plan.gqa * in.k[0]->ne[2] * in.owner_count;
   if (tiles <= 0 || tiles > INT_MAX / 100 ||
       plan.kv_tiles > (std::int64_t(INT_MAX) + 1) / (tiles + 1))
     return Rejected("owner common MMA exceeds signed stream-K iteration arithmetic");
   plan.tiles = static_cast<int>(tiles);
+
+  const auto round = [](std::uint64_t n) { return (n + 255) / 256 * 256; };
+  if (in.bounded_roots) {
+    plan.blocks = plan.tiles;
+    plan.scratch = round(std::uint64_t(plan.query_tiles) * in.owner_count * sizeof(int));
+    return plan;
+  }
+
   const auto max_blocks = std::int64_t(plan.blocks_per_sm) * device.nsm;
   if (max_blocks <= 0 || max_blocks > INT_MAX)
     return Rejected("owner common MMA exceeds occupancy grid arithmetic");
@@ -214,29 +428,49 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(const La
   const auto blocks = loss <= 5 ? rounded : raw;
   if (blocks <= 0 || blocks > INT_MAX) return Rejected("owner common MMA has an invalid grid");
   plan.blocks = static_cast<int>(blocks);
-  const auto round = [](std::uint64_t n) { return (n + 255) / 256 * 256; };
+
   plan.scratch = round(std::uint64_t(plan.query_tiles) * in.owner_count * sizeof(int));
   if (tiles % blocks != 0) {
     const auto metadata = std::uint64_t(blocks) * static_cast<std::uint64_t>(plan.columns) *
                           static_cast<std::uint64_t>(2 + in.q->ne[0] / 2) * sizeof(float2);
-    // Metadata is indexed by signed integers in both pinned fixup kernels.
     if (metadata / sizeof(float2) > INT_MAX)
       return Rejected("owner common MMA exceeds fixup metadata indexing");
     plan.scratch += round(metadata);
   }
   return plan;
 }
+
 std::expected<void, KernelFailure> FlashAttnOwnerRootsCommon(LaunchContext& launch,
                                                              const FlashAttnOwners& in) {
   auto plan = PlanFlashAttnOwnersCommon(launch, in);
   if (!plan) return std::unexpected(plan.error());
+  const bool mma =
+      OwnerCommonMmaCompiled(in.q->ne[0], in.v[0]->ne[0], in.mask->ne[0], in.logit_softcap) &&
+      (!in.bounded_roots || AllKvCellsAligned(in));
   return launch.Run(base::Bytes(plan->scratch), [&](ggml_backend_cuda_context& context) {
-    // The checked dispatcher cannot fail after its plan was selected.
-    (void)Dispatch(in,
-                   [&]<int D, int Columns, bool Softcap>() -> std::expected<void, KernelFailure> {
-                     Queue<D, Columns, Softcap>(context, in, *plan);
-                     return {};
-                   });
+    if (!mma) {
+      if (in.bounded_roots) {
+        QueueRuntime<true>(context, in);
+      } else {
+        QueueRuntime<false>(context, in);
+      }
+      return;
+    }
+    if (in.bounded_roots) {
+      (void)Dispatch<true>(in,
+                           [&]<int D, int Columns, bool Softcap, bool Bounded>()
+                               -> std::expected<void, KernelFailure> {
+                             Queue<D, Columns, Softcap, true>(context, in, *plan);
+                             return {};
+                           });
+    } else {
+      (void)Dispatch<false>(in,
+                            [&]<int D, int Columns, bool Softcap, bool Bounded>()
+                                -> std::expected<void, KernelFailure> {
+                              Queue<D, Columns, Softcap, false>(context, in, *plan);
+                              return {};
+                            });
+    }
   });
 }
 }  // namespace llmp::kernels::ggml

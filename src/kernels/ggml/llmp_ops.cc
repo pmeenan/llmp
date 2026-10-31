@@ -3563,8 +3563,9 @@ ggml_tensor* FlashAttnOwnersNode(ggml_context* context, ggml_tensor* q, ggml_ten
   // The pinned factory requires fewer than GGML_MAX_SRC arguments, although
   // descriptors and traversal support all ten slots. Preserve its custom tag
   // parameters, then install the final real dependency in the remaining slot.
+  const auto vd = v[0] != nullptr ? v[0]->ne[0] : q->ne[0];
   auto* node =
-      Custom(context, GGML_TYPE_F32, {q->ne[0], q->ne[2], q->ne[1], owner_count},
+      Custom(context, GGML_TYPE_F32, {vd, q->ne[2], q->ne[1], owner_count},
              {q, mask, k[0], k[1], k[2], k[3], v[0], v[1], v[2]}, kTagFlashAttnOwners.data());
   node->src[9] = v[3];
   // The softcap is an F32 operation parameter, including fractional values.

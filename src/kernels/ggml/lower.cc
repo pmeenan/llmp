@@ -43,6 +43,7 @@
 #include "kernels/ggml/qhead.h"
 #include "kernels/ggml/weighted_reduce.h"
 #include "kernels/ggml/fattn_owner.h"
+#include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/topk_moe_fusion.h"
 #include "kernels/ggml/norm_fused.h"
 #include "kernels/ggml/graph_read_index.h"
@@ -2057,9 +2058,10 @@ std::expected<void, KernelFailure> Lowering::MakeOwners(NodeId id, const ir::Nod
   }
   if (q == nullptr || mask == nullptr) return Refused("an owner attention's sources were not made");
   for (std::uint32_t o = 0; o < owners; ++o) bounded = bounded || k.at(o)->ne[1] != mask->ne[0];
-  ggml_tensor* t = FlashAttnOwnersNode(c_, q, mask, k, v, cohort, owners,
-                                       detail::PartialOwnerCohort(cohort) ? p.offset : 0U,
-                                       p.attn.softcap, bounded);
+  const std::uint32_t node_offset =
+      (Selected(id) == kFlashAttnOwnersName && !detail::PartialOwnerCohort(cohort)) ? 0U : p.offset;
+  ggml_tensor* t =
+      FlashAttnOwnersNode(c_, q, mask, k, v, cohort, owners, node_offset, p.attn.softcap, bounded);
   if (auto m = Matches(p_.tensor(n.out[0]), t, "owner attention"); !m) {
     return std::unexpected(m.error());
   }
@@ -6042,6 +6044,13 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
             break;
           case LlmpOp::kDsv4OutA:
             valid = CheckDsv4OutA(node);
+            break;
+          case LlmpOp::kFlashAttnOwners:
+            if (step.implementation == kFlashAttnOwnersCommonName) {
+              valid = CheckFlashAttnOwnersCommonNode(node);
+            } else {
+              valid = CheckFlashAttnOwnersNode(node);
+            }
             break;
           default:
             break;

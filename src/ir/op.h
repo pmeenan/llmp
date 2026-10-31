@@ -590,7 +590,7 @@ struct CompressorParams {
 };
 
 // The most owners a step joins under kOwnerAttention's groups.
-inline constexpr std::uint32_t kMaxOwnerCohort = 64;
+inline constexpr std::uint32_t kMaxOwnerCohort = 255;
 struct OwnerAttnParams {
   AttnParams attn{};
   std::uint32_t owners = 0;

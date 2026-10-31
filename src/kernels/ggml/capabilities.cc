@@ -540,6 +540,24 @@ const ex::OperandFormat* Operand(const ex::CapabilityQuery& q, std::uint8_t oper
 
 bool Built(const ex::CapabilityQuery& q) { return CompiledFor(q.arch); }
 
+// The native competitors' known physical facts, before a binding exists.
+bool KnownAligned(const ex::OperandFormat& operand, std::uint64_t bytes) {
+  return !operand.memory ||
+         (operand.memory->view_offset % bytes == 0 &&
+          (operand.memory->root_alignment == 0 || (operand.memory->root_alignment >= bytes &&
+                                                   operand.memory->root_alignment % bytes == 0)));
+}
+bool NativePacked(const ex::OperandFormat& operand, std::uint64_t bytes) {
+  for (std::size_t d = 0; d < 4; ++d) {
+    if ((operand.memory && operand.memory->nb[d] != bytes) ||
+        __builtin_mul_overflow(bytes, operand.ne[d], &bytes) ||
+        bytes > static_cast<std::uint64_t>(INT64_MAX))
+      return false;
+  }
+  return !operand.memory ||
+         operand.memory->view_offset <= static_cast<std::uint64_t>(INT64_MAX) - bytes;
+}
+
 bool AcceptsUnary(const ex::CapabilityQuery& q) {
   if (!Built(q)) return false;
   const auto p = ParamsOf<ir::UnaryParams>(q);
@@ -1163,34 +1181,129 @@ bool AcceptsOwnerAttention(const ex::CapabilityQuery& q) {
 // priority; this accepts the same shared operation over additional shapes.
 bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::OwnerAttnParams>(q);
-  if (!Built(q) || !p || p->owners < 1 || p->owners > 4 || p->offset != 0 ||
-      (p->cohort != 0 && p->cohort != p->owners))
-    return false;
+  if (!Built(q) || !p || p->owners < 1 || p->owners > 4) return false;
+  const std::int64_t cohort = p->cohort == 0 ? p->owners : p->cohort;
+  if (!OwnerCohortCarrierValid(cohort, p->owners, p->offset)) return false;
   const auto& a = p->attn;
   if (a.scale != 1.0F || a.max_bias != 0 || a.sinks || a.sparse_any || a.n_kv_max != 0)
     return false;
+  if (!std::isfinite(a.softcap) || a.softcap < 0.0F) return false;
+
   const auto* query = Operand(q, 0);
   const auto* mask = Operand(q, 1);
-  const auto* key = Operand(q, 2);
-  if (!query || !mask || !key) return false;
-  const OwnerCommonShape shape{.head = query->ne[0],
-                               .rows = query->ne[1],
-                               .heads = query->ne[2],
-                               .kv_heads = key->ne[2],
-                               .cells = mask->ne[0],
-                               .owners = p->owners,
-                               .softcap = a.softcap};
-  if (!CheckOwnerCommonShape(shape) || query->ne[3] != p->owners ||
-      mask->ne[1] != (shape.rows + 31) / 32 * 32 || mask->ne[2] != 1 || mask->ne[3] != p->owners)
-    return false;
+  const auto* key0 = Operand(q, 2);
+  const auto* val0 = Operand(q, static_cast<std::uint8_t>(2 + p->owners));
+  if (!query || !mask || !key0 || !val0) return false;
+
   const auto sources = std::ranges::count_if(
       q.operands, [](const ex::OperandFormat& o) { return o.operand < ex::kOutputOperand; });
   if (sources != 2 + 2 * static_cast<std::ptrdiff_t>(p->owners)) return false;
-  for (std::uint32_t o = 0; o < 2 * p->owners; ++o) {
-    const auto* kv = Operand(q, static_cast<std::uint8_t>(2 + o));
-    if (!kv || kv->encoding != Encoding::kF16 || kv->layout != Layout::kDense ||
-        kv->ne != std::array<std::uint64_t, 4>{shape.head, shape.cells, shape.kv_heads, 1})
+
+  const auto kd = static_cast<std::int64_t>(query->ne[0]);
+  const auto vd = static_cast<std::int64_t>(val0->ne[0]);
+  if (!OwnerCommonHeadSupported(kd, vd)) return false;
+
+  const auto rows = static_cast<std::int64_t>(query->ne[1]);
+  const auto q_heads = static_cast<std::int64_t>(query->ne[2]);
+  const auto kv_heads = static_cast<std::int64_t>(key0->ne[2]);
+  const auto cells = static_cast<std::int64_t>(mask->ne[0]);
+  if (rows <= 0 || q_heads <= 0 || kv_heads <= 0 || q_heads % kv_heads != 0 || cells <= 0)
+    return false;
+
+  if (query->ne[3] != p->owners ||
+      static_cast<std::int64_t>(mask->ne[1]) != (rows + 31) / 32 * 32 || mask->ne[2] != 1 ||
+      mask->ne[3] != p->owners)
+    return false;
+
+  if (query->encoding != Encoding::kF32 || query->layout != Layout::kDense ||
+      mask->encoding != Encoding::kF16 || mask->layout != Layout::kDense)
+    return false;
+
+  if (const auto* out = Operand(q, ex::kOutputOperand)) {
+    if (out->encoding != Encoding::kF32 || out->layout != Layout::kDense ||
+        (out->memory && out->memory->is_view != 0) ||
+        out->ne != std::array<std::uint64_t, 4>{static_cast<std::uint64_t>(vd),
+                                                static_cast<std::uint64_t>(q_heads),
+                                                static_cast<std::uint64_t>(rows), p->owners})
       return false;
+  }
+
+  OwnerCommonShape shape{
+      .head = kd,
+      .kd = kd,
+      .vd = vd,
+      .cells = cells,
+      .batch = 256,
+      .rows = rows,
+      .q_heads = q_heads,
+      .heads = q_heads,
+      .kv_heads = kv_heads,
+      .owners = p->owners,
+      .cohort = cohort,
+      .offset = p->offset,
+      .scale = 1.0F,
+      .softcap = a.softcap,
+  };
+
+  bool bounded = false;
+  bool all_aligned = true;
+  for (std::uint32_t o = 0; o < p->owners; ++o) {
+    const auto* k = Operand(q, static_cast<std::uint8_t>(2 + o));
+    const auto* v = Operand(q, static_cast<std::uint8_t>(2 + p->owners + o));
+    if (!k || !v || k->encoding != Encoding::kF16 || v->encoding != Encoding::kF16 ||
+        k->layout != Layout::kDense || v->layout != Layout::kDense ||
+        static_cast<std::int64_t>(k->ne[0]) != kd || static_cast<std::int64_t>(v->ne[0]) != vd ||
+        static_cast<std::int64_t>(k->ne[2]) != kv_heads ||
+        static_cast<std::int64_t>(v->ne[2]) != kv_heads || k->ne[3] != 1 || v->ne[3] != 1 ||
+        k->ne[1] != v->ne[1] || k->ne[1] <= 0 || static_cast<std::int64_t>(k->ne[1]) > cells)
+      return false;
+    shape.kv_cells[o] = static_cast<std::int64_t>(k->ne[1]);
+    if (static_cast<std::int64_t>(k->ne[1]) != cells) bounded = true;
+    if (k->ne[1] % 256 != 0) all_aligned = false;
+  }
+  shape.bounded_roots = bounded;
+  shape.mma_compiled =
+      OwnerCommonMmaCompiled(kd, vd, cells, a.softcap) && (!bounded || all_aligned);
+
+  if (!CheckOwnerCommonShape(shape).has_value()) return false;
+
+  const std::uint64_t align = shape.mma_compiled ? 16 : 4;
+  const std::uint64_t f16_align = shape.mma_compiled ? 16 : 2;
+  const auto qr_in = static_cast<std::uint64_t>(kd * q_heads * 4);
+  const auto kr = static_cast<std::uint64_t>(kd * kv_heads * 2);
+  const auto vr = static_cast<std::uint64_t>(vd * kv_heads * 2);
+
+  if (!KnownAligned(*query, align) || !KnownAligned(*mask, f16_align) || !NativePacked(*mask, 2))
+    return false;
+  if (query->memory) {
+    const bool permuted_q =
+        query->memory->nb[0] == 4 && (rows == 1 || query->memory->nb[1] == qr_in) &&
+        (q_heads == 1 || query->memory->nb[2] == static_cast<std::uint64_t>(kd * 4)) &&
+        (p->owners == 1 || query->memory->nb[3] == qr_in * static_cast<std::uint64_t>(rows));
+    const bool packed_q = !query->memory->is_view && NativePacked(*query, 4);
+    if (!permuted_q && !packed_q) return false;
+  }
+  if (const auto* out = Operand(q, ex::kOutputOperand)) {
+    if (!NativePacked(*out, 4) || !KnownAligned(*out, align)) return false;
+  }
+  for (std::uint32_t o = 0; o < p->owners; ++o) {
+    const auto* k = Operand(q, static_cast<std::uint8_t>(2 + o));
+    const auto* v = Operand(q, static_cast<std::uint8_t>(2 + p->owners + o));
+    if (!KnownAligned(*k, f16_align) || !KnownAligned(*v, f16_align)) return false;
+    if (k->memory) {
+      const bool cell_major_k =
+          k->memory->nb[0] == 2 && (k->ne[1] == 1 || k->memory->nb[1] == kr) &&
+          (kv_heads == 1 || k->memory->nb[2] == static_cast<std::uint64_t>(kd * 2));
+      const bool packed_k = !k->memory->is_view && NativePacked(*k, 2);
+      if (!cell_major_k && !packed_k) return false;
+    }
+    if (v->memory) {
+      const bool cell_major_v =
+          v->memory->nb[0] == 2 && (v->ne[1] == 1 || v->memory->nb[1] == vr) &&
+          (kv_heads == 1 || v->memory->nb[2] == static_cast<std::uint64_t>(vd * 2));
+      const bool packed_v = !v->memory->is_view && NativePacked(*v, 2);
+      if (!cell_major_v && !packed_v) return false;
+    }
   }
   return true;
 }
@@ -1683,24 +1796,6 @@ bool AcceptsGenericSinkhorn(const ex::CapabilityQuery& q) {
     if (o.memory->view_offset > static_cast<std::uint64_t>(INT64_MAX) - stride) return false;
   }
   return true;
-}
-
-// The native competitors' known physical facts, before a binding exists.
-bool KnownAligned(const ex::OperandFormat& operand, std::uint64_t bytes) {
-  return !operand.memory ||
-         (operand.memory->view_offset % bytes == 0 &&
-          (operand.memory->root_alignment == 0 || (operand.memory->root_alignment >= bytes &&
-                                                   operand.memory->root_alignment % bytes == 0)));
-}
-bool NativePacked(const ex::OperandFormat& operand, std::uint64_t bytes) {
-  for (std::size_t d = 0; d < 4; ++d) {
-    if ((operand.memory && operand.memory->nb[d] != bytes) ||
-        __builtin_mul_overflow(bytes, operand.ne[d], &bytes) ||
-        bytes > static_cast<std::uint64_t>(INT64_MAX))
-      return false;
-  }
-  return !operand.memory ||
-         operand.memory->view_offset <= static_cast<std::uint64_t>(INT64_MAX) - bytes;
 }
 
 bool AcceptsWeightedHcPre(const ex::CapabilityQuery& q) {

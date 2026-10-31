@@ -153,8 +153,8 @@ LLMP_GGML_RECIPE("ggml.mul_mat.cublas", llmp::ir::Primitive(llmp::ir::Op::kMatMu
                  ([](LaunchContext& launch, Nodes n) { return MulMatCublas(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(kMulMatCublasQ, llmp::ir::Primitive(llmp::ir::Op::kMatMul),
-                 "dequantize to F16/F32 scratch, cuBLAS GEMM",
-                 1, ([](ConstNodes n) { return CheckMulMatCublasQOperands(n[0]); }),
+                 "dequantize to F16/F32 scratch, cuBLAS GEMM", 1,
+                 ([](ConstNodes n) { return CheckMulMatCublasQOperands(n[0]); }),
                  ([](LaunchContext& l, Nodes n) { return MulMatCublasQ(l, n[0]); }))
 
 LLMP_GGML_RECIPE(
@@ -1069,11 +1069,7 @@ LLMP_GGML_RECIPE(kDsv4LidTopKName, llmp::ir::Primitive(llmp::ir::Op::kIndexScore
 
 LLMP_GGML_RECIPE(kFlashAttnOwnersCommonName, llmp::ir::Fused(llmp::ir::FusedKind::kOwnerAttention),
                  "compiled group-one MMA tiles over explicit owner roots and actual GQA", 1,
-                 ([](ConstNodes n) -> std::expected<void, KernelFailure> {
-                   auto inputs = FlashAttnOwnersCommonFromNode(const_cast<ggml_tensor*>(n[0]));
-                   if (!inputs) return std::unexpected(inputs.error());
-                   return {};
-                 }),
+                 ([](ConstNodes n) { return CheckFlashAttnOwnersCommonNode(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) -> std::expected<void, KernelFailure> {
                    auto inputs = FlashAttnOwnersCommonFromNode(n[0]);
                    if (!inputs) return std::unexpected(inputs.error());
