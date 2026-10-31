@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <expected>
 #include <format>
@@ -25,6 +26,8 @@
 
 #include "base/check.h"
 #include "base/json.h"
+#include "model/audio_pipeline.h"
+#include "model/image_pipeline.h"
 
 namespace llmp::runtime::api {
 namespace {
@@ -48,6 +51,102 @@ std::string Quoted(std::string_view text) {
   json::AppendQuoted(text, out);
   return out;
 }
+
+}  // namespace
+
+constexpr std::string_view kBase64Alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+std::string Base64Encode(std::span<const std::uint8_t> data) {
+  std::string out;
+  out.reserve(((data.size() + 2) / 3) * 4);
+  std::size_t i = 0;
+  while (i + 2 < data.size()) {
+    const std::uint32_t val = (static_cast<std::uint32_t>(data[i]) << 16) |
+                              (static_cast<std::uint32_t>(data[i + 1]) << 8) |
+                              static_cast<std::uint32_t>(data[i + 2]);
+    out.push_back(kBase64Alphabet[(val >> 18) & 0x3F]);
+    out.push_back(kBase64Alphabet[(val >> 12) & 0x3F]);
+    out.push_back(kBase64Alphabet[(val >> 6) & 0x3F]);
+    out.push_back(kBase64Alphabet[val & 0x3F]);
+    i += 3;
+  }
+  if (i + 1 == data.size()) {
+    const std::uint32_t val = static_cast<std::uint32_t>(data[i]) << 16;
+    out.push_back(kBase64Alphabet[(val >> 18) & 0x3F]);
+    out.push_back(kBase64Alphabet[(val >> 12) & 0x3F]);
+    out.push_back('=');
+    out.push_back('=');
+  } else if (i + 2 == data.size()) {
+    const std::uint32_t val = (static_cast<std::uint32_t>(data[i]) << 16) |
+                              (static_cast<std::uint32_t>(data[i + 1]) << 8);
+    out.push_back(kBase64Alphabet[(val >> 18) & 0x3F]);
+    out.push_back(kBase64Alphabet[(val >> 12) & 0x3F]);
+    out.push_back(kBase64Alphabet[(val >> 6) & 0x3F]);
+    out.push_back('=');
+  }
+  return out;
+}
+
+std::optional<std::vector<std::uint8_t>> Base64Decode(std::string_view input) {
+  if (input.starts_with("data:")) {
+    const auto comma = input.find(',');
+    if (comma != std::string_view::npos) {
+      input.remove_prefix(comma + 1);
+    }
+  }
+  std::string cleaned;
+  cleaned.reserve(input.size());
+  for (char ch : input) {
+    if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+      cleaned.push_back(ch);
+    }
+  }
+  if (cleaned.empty()) {
+    return std::vector<std::uint8_t>{};
+  }
+  if (cleaned.size() % 4 != 0) {
+    return std::nullopt;
+  }
+  auto b64_val = [](char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+  };
+
+  std::vector<std::uint8_t> out;
+  out.reserve((cleaned.size() / 4) * 3);
+  for (std::size_t i = 0; i < cleaned.size(); i += 4) {
+    char c0 = cleaned[i];
+    char c1 = cleaned[i + 1];
+    char c2 = cleaned[i + 2];
+    char c3 = cleaned[i + 3];
+
+    int v0 = b64_val(c0);
+    int v1 = b64_val(c1);
+    if (v0 < 0 || v1 < 0) return std::nullopt;
+    if ((c2 == '=' || c3 == '=') && i + 4 != cleaned.size()) return std::nullopt;
+    if (c2 == '=' && c3 != '=') return std::nullopt;
+
+    int v2 = c2 == '=' ? 0 : b64_val(c2);
+    int v3 = c3 == '=' ? 0 : b64_val(c3);
+    if (v2 < 0 || v3 < 0) return std::nullopt;
+
+    out.push_back(static_cast<std::uint8_t>((v0 << 2) | (v1 >> 4)));
+    if (c2 != '=') {
+      out.push_back(static_cast<std::uint8_t>(((v1 & 0x0F) << 4) | (v2 >> 2)));
+      if (c3 != '=') {
+        out.push_back(static_cast<std::uint8_t>(((v2 & 0x03) << 6) | v3));
+      }
+    }
+  }
+  return out;
+}
+
+namespace {
 
 // A number that must equal `value` (a parameter accepted only at the
 // value that means "off").
@@ -1150,6 +1249,56 @@ std::uint64_t RequestBytes(const SystemOneRequest& request) {
   return bytes;
 }
 
+std::uint64_t RequestBytes(const ImageGenerationRequest& request) {
+  std::uint64_t bytes = sizeof(ImageGenerationRequest) + request.model.capacity() +
+                        request.prompt.capacity() + request.size.capacity() +
+                        request.response_format.capacity() + request.background.capacity();
+  if (request.negative_prompt) {
+    bytes += request.negative_prompt->capacity();
+  }
+  for (const auto& img : request.reference_images) {
+    bytes += img.capacity() * sizeof(std::byte);
+  }
+  if (request.mask_image) {
+    bytes += request.mask_image->capacity() * sizeof(std::byte);
+  }
+  bytes += request.ignored.capacity() * sizeof(std::string);
+  for (const std::string& name : request.ignored) {
+    bytes += name.capacity();
+  }
+  return bytes;
+}
+
+std::uint64_t RequestBytes(const AudioSpeechRequest& request) {
+  std::uint64_t bytes = sizeof(AudioSpeechRequest) + request.model.capacity() +
+                        request.input.capacity() + request.voice.capacity() +
+                        request.response_format.capacity();
+  if (request.instructions) {
+    bytes += request.instructions->capacity();
+  }
+  if (request.reference_audio) {
+    bytes += request.reference_audio->capacity() * sizeof(std::byte);
+  }
+  bytes += request.ignored.capacity() * sizeof(std::string);
+  for (const std::string& name : request.ignored) {
+    bytes += name.capacity();
+  }
+  return bytes;
+}
+
+std::uint64_t RequestBytes(const VideoJobRequest& request) {
+  std::uint64_t bytes = sizeof(VideoJobRequest) + request.model.capacity() +
+                        request.prompt.capacity() + request.size.capacity();
+  if (request.image) {
+    bytes += request.image->capacity() * sizeof(std::byte);
+  }
+  bytes += request.ignored.capacity() * sizeof(std::string);
+  for (const std::string& name : request.ignored) {
+    bytes += name.capacity();
+  }
+  return bytes;
+}
+
 std::expected<ChatRequest, Error> ParseChatRequest(std::string_view body, RequestMemory* memory) {
   return ParseRequest(body, nullptr, memory);
 }
@@ -2014,6 +2163,601 @@ std::string SystemOneJson(std::string_view id, std::string_view model,
       std::uint64_t{result.usage.prompt_tokens} + std::uint64_t{result.usage.completion_tokens});
   out += "}";
   return out;
+}
+
+// ---------------------------------------------------------------- Media Generation (D-101, D-102)
+
+std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(std::string_view body,
+                                                                         bool is_edit,
+                                                                         std::uint32_t granule,
+                                                                         std::uint32_t max_side,
+                                                                         std::uint32_t max_pixels) {
+  const std::size_t bytes = std::min<std::size_t>(body.size(), config::kMaxBodyCeiling);
+  const json::Limits limits{.max_bytes = static_cast<std::size_t>(config::kMaxBodyCeiling),
+                            .max_depth = kMaxJsonDepth,
+                            .max_values = bytes + 1,
+                            .max_string_bytes = bytes + 1};
+  auto document = json::Parse(body, limits);
+  if (!document) {
+    return Bad(std::format("the body is not valid JSON: {}", document.error().ToString()));
+  }
+  const json::Value root = document->root();
+  if (!root.is_object()) {
+    return Bad("the body must be a JSON object");
+  }
+
+  ImageGenerationRequest request;
+  request.is_edit = is_edit;
+  Ignored ignored(request.ignored);
+  bool has_model = false;
+  bool has_prompt = false;
+  std::optional<json::Value> image_node;
+  std::optional<json::Value> mask_node;
+
+  for (std::size_t k = 0; k < root.size(); ++k) {
+    const std::string_view key = root.key(k);
+    const json::Value v = root.member(k);
+    if (key == "model") {
+      if (!v.is_string() || v.string().empty() || v.string().size() > kMaxModelBytes) {
+        return Bad(std::format("model must be a string of 1 to {} bytes", kMaxModelBytes), "model");
+      }
+      request.model = std::string(v.string());
+      has_model = true;
+    } else if (key == "prompt") {
+      if (!v.is_string() || v.string().empty()) {
+        return Bad("prompt must be a non-empty string", "prompt");
+      }
+      request.prompt = std::string(v.string());
+      has_prompt = true;
+    } else if (key == "negative_prompt") {
+      if (v.is_string()) {
+        request.negative_prompt = std::string(v.string());
+      }
+    } else if (key == "size") {
+      if (!v.is_string()) {
+        return Bad("size must be a string", "size");
+      }
+      request.size = std::string(v.string());
+    } else if (key == "n") {
+      if (!v.is_integer()) {
+        return Bad("n must be an integer", "n");
+      }
+      auto val = v.int64();
+      if (!val || *val < 1 || *val > 16) {
+        return Bad("n must be between 1 and 16", "n");
+      }
+      request.n = static_cast<std::uint32_t>(*val);
+    } else if (key == "num_inference_steps" || key == "steps") {
+      if (!v.is_integer()) {
+        return Bad("num_inference_steps must be an integer", "num_inference_steps");
+      }
+      auto val = v.int64();
+      if (!val || *val < 1 || *val > 200) {
+        return Bad("num_inference_steps must be between 1 and 200", "num_inference_steps");
+      }
+      request.num_inference_steps = static_cast<std::uint32_t>(*val);
+    } else if (key == "guidance_scale" || key == "true_cfg_scale" || key == "cfg_scale") {
+      auto val = v.float64();
+      if (!val || *val < 0.0) {
+        return Bad("guidance_scale must be a non-negative number", "guidance_scale");
+      }
+      request.guidance_scale = static_cast<float>(*val);
+    } else if (key == "seed") {
+      if (v.is_integer()) {
+        auto val = v.int64();
+        if (val && *val >= 0) {
+          request.seed = static_cast<std::uint64_t>(*val);
+        }
+      }
+    } else if (key == "response_format") {
+      if (!v.is_string()) {
+        return Bad("response_format must be a string", "response_format");
+      }
+      if (v.string() == "url") {
+        return Bad("url response_format is not supported; use b64_json", "response_format");
+      }
+      if (v.string() != "b64_json" && v.string() != "png") {
+        return Bad("response_format must be 'b64_json' or 'png'", "response_format");
+      }
+      request.response_format = std::string(v.string());
+    } else if (key == "background") {
+      if (!v.is_string()) {
+        return Bad("background must be a string", "background");
+      }
+      if (v.string() != "auto" && v.string() != "transparent" && v.string() != "opaque") {
+        return Bad("background must be 'auto', 'transparent', or 'opaque'", "background");
+      }
+      request.background = std::string(v.string());
+    } else if (key == "image") {
+      image_node = v;
+    } else if (key == "mask") {
+      mask_node = v;
+    } else {
+      ignored.Add("", key);
+    }
+  }
+
+  if (!has_model) {
+    return Bad("model is required", "model");
+  }
+  if (!has_prompt) {
+    return Bad("prompt is required", "prompt");
+  }
+
+  model::ImageSizeLimits size_limits{.granule = granule,
+                                     .max_side = max_side,
+                                     .max_pixels = max_pixels,
+                                     .default_width = 1024,
+                                     .default_height = 1024};
+  auto adjusted = model::ParseAndAdjustImageSize(request.size, size_limits);
+  if (!adjusted) {
+    return Bad(std::format("invalid size '{}': {}", request.size, adjusted.error()), "size");
+  }
+  request.adjusted_width = adjusted->width;
+  request.adjusted_height = adjusted->height;
+  request.size_adjusted = adjusted->adjusted;
+  request.size_adjustment_log = adjusted->log_message;
+
+  if (is_edit) {
+    if (!image_node.has_value()) {
+      return Bad("image is required for image edit", "image");
+    }
+    const auto process_image =
+        [&](std::string_view b64_str) -> std::expected<std::vector<std::byte>, Error> {
+      auto decoded = Base64Decode(b64_str);
+      if (!decoded || decoded->empty()) {
+        return Bad("image must be valid non-empty base64 or data-URI", "image");
+      }
+      auto info = model::InspectImageHeader(*decoded, 32ULL * 1024 * 1024, 4096ULL * 4096ULL);
+      if (!info) {
+        return Bad(std::format("invalid image: {}", info.error()), "image");
+      }
+      std::vector<std::byte> result(decoded->size());
+      std::memcpy(result.data(), decoded->data(), decoded->size());
+      return result;
+    };
+
+    if (image_node->is_string()) {
+      auto res = process_image(image_node->string());
+      if (!res) return std::unexpected(res.error());
+      request.reference_images.push_back(std::move(*res));
+    } else if (image_node->is_array()) {
+      if (image_node->size() == 0) {
+        return Bad("image array must not be empty", "image");
+      }
+      for (std::size_t i = 0; i < image_node->size(); ++i) {
+        auto item = image_node->at(i);
+        if (!item.is_string()) {
+          return Bad("image array element must be a string", "image");
+        }
+        auto res = process_image(item.string());
+        if (!res) return std::unexpected(res.error());
+        request.reference_images.push_back(std::move(*res));
+      }
+    } else {
+      return Bad("image must be a string or array of strings", "image");
+    }
+
+    if (mask_node.has_value() && !mask_node->is_null()) {
+      if (!mask_node->is_string()) {
+        return Bad("mask must be a string", "mask");
+      }
+      auto decoded = Base64Decode(mask_node->string());
+      if (!decoded || decoded->empty()) {
+        return Bad("mask must be valid non-empty base64 or data-URI", "mask");
+      }
+      auto info = model::InspectImageHeader(*decoded, 32ULL * 1024 * 1024, 4096ULL * 4096ULL);
+      if (!info) {
+        return Bad(std::format("invalid mask: {}", info.error()), "mask");
+      }
+      std::vector<std::byte> result(decoded->size());
+      std::memcpy(result.data(), decoded->data(), decoded->size());
+      request.mask_image = std::move(result);
+    }
+  }
+
+  return request;
+}
+
+std::expected<std::string, Error> EncodeImageAsBase64Png(std::span<const std::uint8_t> pixels,
+                                                         std::uint32_t width, std::uint32_t height,
+                                                         std::uint32_t channels) {
+  auto encoded = model::EncodePng(pixels, channels, height, width);
+  if (!encoded) {
+    return std::unexpected(
+        Error{.status = 500,
+              .type = "server_error",
+              .message = std::format("failed to encode PNG: {}", encoded.error()),
+              .param = {},
+              .code = "png_encode_failed"});
+  }
+  return Base64Encode(*encoded);
+}
+
+std::string FormatImageGenerationResponse(const ImageGenerationResult& result) {
+  std::string out;
+  out.reserve(256 + result.b64_images.size() * 1024);
+  out += "{\"created\":";
+  out += std::to_string(result.created);
+  out += ",\"data\":[";
+  for (std::size_t i = 0; i < result.b64_images.size(); ++i) {
+    if (i > 0) out += ",";
+    out += "{\"b64_json\":";
+    json::AppendQuoted(result.b64_images[i], out);
+    out += "}";
+  }
+  out += "]}";
+  return out;
+}
+
+std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_view body) {
+  const std::size_t bytes = std::min<std::size_t>(body.size(), config::kMaxBodyCeiling);
+  const json::Limits limits{.max_bytes = static_cast<std::size_t>(config::kMaxBodyCeiling),
+                            .max_depth = kMaxJsonDepth,
+                            .max_values = bytes + 1,
+                            .max_string_bytes = bytes + 1};
+  auto document = json::Parse(body, limits);
+  if (!document) {
+    return Bad(std::format("the body is not valid JSON: {}", document.error().ToString()));
+  }
+  const json::Value root = document->root();
+  if (!root.is_object()) {
+    return Bad("the body must be a JSON object");
+  }
+
+  AudioSpeechRequest request;
+  Ignored ignored(request.ignored);
+  bool has_model = false;
+  bool has_input = false;
+
+  for (std::size_t k = 0; k < root.size(); ++k) {
+    const std::string_view key = root.key(k);
+    const json::Value v = root.member(k);
+    if (key == "model") {
+      if (!v.is_string() || v.string().empty() || v.string().size() > kMaxModelBytes) {
+        return Bad(std::format("model must be a string of 1 to {} bytes", kMaxModelBytes), "model");
+      }
+      request.model = std::string(v.string());
+      has_model = true;
+    } else if (key == "input") {
+      if (!v.is_string() || v.string().empty()) {
+        return Bad("input must be a non-empty string", "input");
+      }
+      request.input = std::string(v.string());
+      has_input = true;
+    } else if (key == "voice") {
+      if (!v.is_string() || v.string().empty()) {
+        return Bad("voice must be a non-empty string", "voice");
+      }
+      request.voice = std::string(v.string());
+    } else if (key == "instructions") {
+      if (v.is_string()) {
+        request.instructions = std::string(v.string());
+      }
+    } else if (key == "reference_audio") {
+      if (v.is_string() && !v.string().empty()) {
+        auto decoded = Base64Decode(v.string());
+        if (!decoded || decoded->empty()) {
+          return Bad("reference_audio must be valid base64 or data-URI", "reference_audio");
+        }
+        auto info = model::InspectWavHeader(*decoded, 64ULL * 1024 * 1024, 300.0);
+        if (!info) {
+          return Bad(std::format("invalid reference_audio: {}", info.error()), "reference_audio");
+        }
+        std::vector<std::byte> result(decoded->size());
+        std::memcpy(result.data(), decoded->data(), decoded->size());
+        request.reference_audio = std::move(result);
+      }
+    } else if (key == "response_format") {
+      if (!v.is_string()) {
+        return Bad("response_format must be a string", "response_format");
+      }
+      if (v.string() != "wav" && v.string() != "pcm") {
+        return Bad("response_format must be 'wav' or 'pcm'", "response_format");
+      }
+      request.response_format = std::string(v.string());
+    } else if (key == "speed") {
+      auto val = v.float64();
+      if (!val || *val < 0.25 || *val > 4.0) {
+        return Bad("speed must be between 0.25 and 4.0", "speed");
+      }
+      request.speed = static_cast<float>(*val);
+    } else if (key == "stream") {
+      if (v.is_bool()) {
+        request.stream = v.boolean();
+      }
+    } else {
+      ignored.Add("", key);
+    }
+  }
+
+  if (!has_model) {
+    return Bad("model is required", "model");
+  }
+  if (!has_input) {
+    return Bad("input is required", "input");
+  }
+  return request;
+}
+
+std::expected<std::vector<std::uint8_t>, Error> EncodeAudioSpeechWav(
+    std::span<const float> samples_24khz, std::uint32_t sample_rate) {
+  auto encoded = model::EncodeWavPcm16(samples_24khz, sample_rate, 1);
+  if (!encoded) {
+    return std::unexpected(
+        Error{.status = 500,
+              .type = "server_error",
+              .message = std::format("failed to encode WAV: {}", encoded.error()),
+              .param = {},
+              .code = "wav_encode_failed"});
+  }
+  return *encoded;
+}
+
+std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body) {
+  const std::size_t bytes = std::min<std::size_t>(body.size(), config::kMaxBodyCeiling);
+  const json::Limits limits{.max_bytes = static_cast<std::size_t>(config::kMaxBodyCeiling),
+                            .max_depth = kMaxJsonDepth,
+                            .max_values = bytes + 1,
+                            .max_string_bytes = bytes + 1};
+  auto document = json::Parse(body, limits);
+  if (!document) {
+    return Bad(std::format("the body is not valid JSON: {}", document.error().ToString()));
+  }
+  const json::Value root = document->root();
+  if (!root.is_object()) {
+    return Bad("the body must be a JSON object");
+  }
+
+  VideoJobRequest request;
+  Ignored ignored(request.ignored);
+  bool has_model = false;
+  bool has_prompt = false;
+
+  for (std::size_t k = 0; k < root.size(); ++k) {
+    const std::string_view key = root.key(k);
+    const json::Value v = root.member(k);
+    if (key == "model") {
+      if (!v.is_string() || v.string().empty() || v.string().size() > kMaxModelBytes) {
+        return Bad(std::format("model must be a string of 1 to {} bytes", kMaxModelBytes), "model");
+      }
+      request.model = std::string(v.string());
+      has_model = true;
+    } else if (key == "prompt") {
+      if (!v.is_string() || v.string().empty()) {
+        return Bad("prompt must be a non-empty string", "prompt");
+      }
+      request.prompt = std::string(v.string());
+      has_prompt = true;
+    } else if (key == "image") {
+      if (v.is_string() && !v.string().empty()) {
+        auto decoded = Base64Decode(v.string());
+        if (!decoded || decoded->empty()) {
+          return Bad("image must be valid base64 or data-URI", "image");
+        }
+        auto info = model::InspectImageHeader(*decoded, 32ULL * 1024 * 1024, 4096ULL * 4096ULL);
+        if (!info) {
+          return Bad(std::format("invalid image: {}", info.error()), "image");
+        }
+        std::vector<std::byte> result(decoded->size());
+        std::memcpy(result.data(), decoded->data(), decoded->size());
+        request.image = std::move(result);
+      }
+    } else if (key == "size") {
+      if (!v.is_string()) {
+        return Bad("size must be a string", "size");
+      }
+      request.size = std::string(v.string());
+    } else if (key == "num_frames") {
+      if (!v.is_integer()) {
+        return Bad("num_frames must be an integer", "num_frames");
+      }
+      auto val = v.int64();
+      if (!val || *val < 1 || *val > 241) {
+        return Bad("num_frames must be between 1 and 241", "num_frames");
+      }
+      request.num_frames = static_cast<std::uint32_t>(*val);
+    } else if (key == "fps") {
+      if (!v.is_integer()) {
+        return Bad("fps must be an integer", "fps");
+      }
+      auto val = v.int64();
+      if (!val || *val < 1 || *val > 60) {
+        return Bad("fps must be between 1 and 60", "fps");
+      }
+      request.fps = static_cast<std::uint32_t>(*val);
+    } else if (key == "num_inference_steps") {
+      if (!v.is_integer()) {
+        return Bad("num_inference_steps must be an integer", "num_inference_steps");
+      }
+      auto val = v.int64();
+      if (!val || *val < 1 || *val > 200) {
+        return Bad("num_inference_steps must be between 1 and 200", "num_inference_steps");
+      }
+      request.num_inference_steps = static_cast<std::uint32_t>(*val);
+    } else if (key == "guidance_scale") {
+      auto val = v.float64();
+      if (!val || *val < 0.0) {
+        return Bad("guidance_scale must be a non-negative number", "guidance_scale");
+      }
+      request.guidance_scale = static_cast<float>(*val);
+    } else if (key == "seed") {
+      if (v.is_integer()) {
+        auto val = v.int64();
+        if (val && *val >= 0) {
+          request.seed = static_cast<std::uint64_t>(*val);
+        }
+      }
+    } else {
+      ignored.Add("", key);
+    }
+  }
+
+  if (!has_model) {
+    return Bad("model is required", "model");
+  }
+  if (!has_prompt) {
+    return Bad("prompt is required", "prompt");
+  }
+
+  model::ImageSizeLimits size_limits{.granule = 16,
+                                     .max_side = 2048,
+                                     .max_pixels = 2048ULL * 2048ULL,
+                                     .default_width = 832,
+                                     .default_height = 480};
+  auto adjusted = model::ParseAndAdjustImageSize(request.size, size_limits);
+  if (!adjusted) {
+    return Bad(std::format("invalid size '{}': {}", request.size, adjusted.error()), "size");
+  }
+  request.adjusted_width = adjusted->width;
+  request.adjusted_height = adjusted->height;
+  request.size_adjusted = adjusted->adjusted;
+
+  return request;
+}
+
+std::string FormatVideoJobStatus(const VideoJobStatus& status) {
+  std::string state_str;
+  switch (status.state) {
+    case VideoJobState::kQueued:
+      state_str = "queued";
+      break;
+    case VideoJobState::kRunning:
+      state_str = "running";
+      break;
+    case VideoJobState::kCompleted:
+      state_str = "completed";
+      break;
+    case VideoJobState::kFailed:
+      state_str = "failed";
+      break;
+    case VideoJobState::kExpired:
+      state_str = "expired";
+      break;
+  }
+  std::string out;
+  out.reserve(256);
+  out += "{\"id\":";
+  json::AppendQuoted(status.id, out);
+  out += ",\"model\":";
+  json::AppendQuoted(status.model, out);
+  out += ",\"status\":";
+  json::AppendQuoted(state_str, out);
+  out += ",\"created_at\":";
+  out += std::to_string(status.created_at);
+  out += ",\"expires_at\":";
+  out += std::to_string(status.expires_at);
+  out += ",\"width\":";
+  out += std::to_string(status.width);
+  out += ",\"height\":";
+  out += std::to_string(status.height);
+  out += ",\"num_frames\":";
+  out += std::to_string(status.num_frames);
+  out += ",\"fps\":";
+  out += std::to_string(status.fps);
+  out += ",\"content_available\":";
+  out += status.content_available ? "true" : "false";
+  if (!status.error_message.empty()) {
+    out += ",\"error\":";
+    json::AppendQuoted(status.error_message, out);
+  }
+  out += "}";
+  return out;
+}
+
+std::expected<VideoJobStatus, Error> VideoJobStore::CreateJob(const VideoJobRequest& req,
+                                                              std::int64_t now_epoch_s,
+                                                              std::int64_t ttl_s) {
+  const std::scoped_lock lock(mutex_);
+  ExpireBeforeLocked(now_epoch_s);
+  std::string id = std::format("video_{:016x}", next_id_++);
+  VideoJobStatus status{
+      .id = id,
+      .model = req.model,
+      .state = VideoJobState::kQueued,
+      .created_at = now_epoch_s,
+      .expires_at = now_epoch_s + ttl_s,
+      .width = req.adjusted_width,
+      .height = req.adjusted_height,
+      .num_frames = req.num_frames,
+      .fps = req.fps,
+      .error_message = {},
+      .content_available = false,
+  };
+  jobs_[id] = Entry{.status = status, .content = std::nullopt};
+  return status;
+}
+
+bool VideoJobStore::CompleteJob(std::string_view job_id, std::vector<std::byte> mp4_bytes,
+                                std::int64_t now_epoch_s) {
+  const std::scoped_lock lock(mutex_);
+  ExpireBeforeLocked(now_epoch_s);
+  auto it = jobs_.find(std::string(job_id));
+  if (it == jobs_.end() || it->second.status.state == VideoJobState::kExpired) {
+    return false;
+  }
+  it->second.status.state = VideoJobState::kCompleted;
+  it->second.status.content_available = true;
+  it->second.content = std::move(mp4_bytes);
+  return true;
+}
+
+bool VideoJobStore::FailJob(std::string_view job_id, std::string_view error_message,
+                            std::int64_t now_epoch_s) {
+  const std::scoped_lock lock(mutex_);
+  ExpireBeforeLocked(now_epoch_s);
+  auto it = jobs_.find(std::string(job_id));
+  if (it == jobs_.end() || it->second.status.state == VideoJobState::kExpired) {
+    return false;
+  }
+  it->second.status.state = VideoJobState::kFailed;
+  it->second.status.error_message = std::string(error_message);
+  it->second.status.content_available = false;
+  it->second.content.reset();
+  return true;
+}
+
+std::optional<VideoJobStatus> VideoJobStore::GetJob(std::string_view job_id,
+                                                    std::int64_t now_epoch_s) {
+  const std::scoped_lock lock(mutex_);
+  ExpireBeforeLocked(now_epoch_s);
+  auto it = jobs_.find(std::string(job_id));
+  if (it == jobs_.end()) {
+    return std::nullopt;
+  }
+  return it->second.status;
+}
+
+std::optional<std::vector<std::byte>> VideoJobStore::TakeJobContent(std::string_view job_id,
+                                                                    std::int64_t now_epoch_s) {
+  const std::scoped_lock lock(mutex_);
+  ExpireBeforeLocked(now_epoch_s);
+  auto it = jobs_.find(std::string(job_id));
+  if (it == jobs_.end() || it->second.status.state == VideoJobState::kExpired) {
+    return std::nullopt;
+  }
+  if (!it->second.content.has_value()) {
+    return std::nullopt;
+  }
+  std::vector<std::byte> bytes = std::move(*it->second.content);
+  it->second.content.reset();
+  it->second.status.content_available = false;
+  return bytes;
+}
+
+bool VideoJobStore::DeleteJob(std::string_view job_id) {
+  const std::scoped_lock lock(mutex_);
+  return jobs_.erase(std::string(job_id)) > 0;
+}
+
+void VideoJobStore::ExpireBeforeLocked(std::int64_t now_epoch_s) {
+  for (auto& [_, entry] : jobs_) {
+    if (entry.status.state != VideoJobState::kExpired && entry.status.expires_at <= now_epoch_s) {
+      entry.status.state = VideoJobState::kExpired;
+      entry.content.reset();
+      entry.status.content_available = false;
+    }
+  }
 }
 
 // ---------------------------------------------------------------- IgnoredFields

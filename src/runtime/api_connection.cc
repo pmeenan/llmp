@@ -507,6 +507,19 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
     }
     return std::nullopt;
   }
+  if (request.path.starts_with("/v1/videos/")) {
+    std::string_view rest = std::string_view(request.path).substr(11);
+    if (rest.ends_with("/content")) {
+      if (request.method != "GET") {
+        return method_not_allowed("GET");
+      }
+      return std::nullopt;
+    }
+    if (request.method != "GET" && request.method != "DELETE") {
+      return method_not_allowed("GET, DELETE");
+    }
+    return std::nullopt;
+  }
   if (request.path == "/v1/messages" || request.path == "/v1/messages/count_tokens") {
     if (const std::string* version = request.Find("anthropic-version");
         version != nullptr && version->empty()) {
@@ -515,10 +528,13 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
   }
   if (request.path != "/v1/chat/completions" && request.path != "/v1/completions" &&
       request.path != "/v1/messages" && request.path != "/v1/messages/count_tokens" &&
-      request.path != "/v1/systemone") {
+      request.path != "/v1/systemone" && request.path != "/v1/images/generations" &&
+      request.path != "/v1/images/edits" && request.path != "/v1/audio/speech" &&
+      request.path != "/v1/videos") {
     return refuse(Refusal(404,
                           "no such route; this runtime serves /v1/chat/completions, "
-                          "/v1/completions, /v1/messages, /v1/systemone and /v1/models"));
+                          "/v1/completions, /v1/messages, /v1/systemone, /v1/images/generations, "
+                          "/v1/images/edits, /v1/audio/speech, /v1/videos and /v1/models"));
   }
   if (request.method != "POST") {
     return method_not_allowed("POST");
@@ -598,10 +614,93 @@ void Server::OnRequest(Connection& c, http::Request request) {
     answer(anthropic_client ? AnthropicModelJson(*it, created_) : ModelJson(*it, created_));
     return;
   }
+  if (request.path.starts_with("/v1/videos/")) {
+    std::string_view rest = std::string_view(request.path).substr(11);
+    const std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
+    if (rest.ends_with("/content")) {
+      if (request.method != "GET") {
+        Refuse(c, Refusal(405, "use GET"), {"Allow: GET"});
+        return;
+      }
+      std::string_view id = rest.substr(0, rest.size() - 8);
+      auto content = video_jobs_.TakeJobContent(id, now);
+      if (!content) {
+        Refuse(c,
+               Refusal(404, "video content not found or already retrieved", "content_not_found"));
+        return;
+      }
+      {
+        const std::scoped_lock lock(mutex_);
+        channel->PutHead(200, "video/mp4", content->size());
+        channel->PutBody(
+            std::string_view(reinterpret_cast<const char*>(content->data()), content->size()));
+        channel->PutEnd();
+      }
+      Flush(c);
+      return;
+    }
+    std::string_view id = rest;
+    if (request.method == "DELETE") {
+      if (!video_jobs_.DeleteJob(id)) {
+        Refuse(c, Refusal(404, "video job not found", "job_not_found"));
+        return;
+      }
+      std::string out = "{\"id\":";
+      base::json::AppendQuoted(id, out);
+      out += ",\"deleted\":true}";
+      answer(out);
+      return;
+    }
+    if (request.method == "GET") {
+      auto job = video_jobs_.GetJob(id, now);
+      if (!job) {
+        Refuse(c, Refusal(404, "video job not found", "job_not_found"));
+        return;
+      }
+      answer(FormatVideoJobStatus(*job));
+      return;
+    }
+    Refuse(c, Refusal(405, "use GET, DELETE"), {"Allow: GET, DELETE"});
+    return;
+  }
+  if (request.path == "/v1/videos") {
+    auto parsed_req = ParseVideoJobRequest(request.body);
+    if (!parsed_req) {
+      Refuse(c, parsed_req.error());
+      return;
+    }
+    for (const std::string& name :
+         ignored_.Record(parsed_req->ignored, static_cast<std::int64_t>(std::time(nullptr)))) {
+      Log(
+          std::format("an unknown request field is ignored: {} (logged once; "
+                      "GET /llmp/v1/ignored-fields counts them)",
+                      base::Printable(name)));
+    }
+    const auto it = std::ranges::find(models_, parsed_req->model, &ModelInfo::name);
+    if (it == models_.end()) {
+      Error error = Refusal(404, "The model does not exist or is not configured on this node",
+                            "model_not_found");
+      error.param = "model";
+      Refuse(c, error);
+      return;
+    }
+    auto created =
+        video_jobs_.CreateJob(*parsed_req, static_cast<std::int64_t>(std::time(nullptr)));
+    if (!created) {
+      Refuse(c, created.error());
+      return;
+    }
+    answer(FormatVideoJobStatus(*created));
+    return;
+  }
   const bool literal_route = request.path == "/v1/completions";
   const bool messages_route = request.path == "/v1/messages";
   const bool count_tokens_route = request.path == "/v1/messages/count_tokens";
   const bool systemone_route = request.path == "/v1/systemone";
+  const bool image_gen_route =
+      request.path == "/v1/images/generations" || request.path == "/v1/images/edits";
+  const bool is_edit = request.path == "/v1/images/edits";
+  const bool audio_speech_route = request.path == "/v1/audio/speech";
   if (messages_route || count_tokens_route) {
     channel->encoder = StreamEncoder(StreamRoute::kMessages);
     if (messages_route) {
@@ -613,6 +712,10 @@ void Server::OnRequest(Connection& c, http::Request request) {
       channel->id.replace(0, 9, "cmpl-");
     } else if (systemone_route) {
       channel->id.replace(0, 9, "sys1-");
+    } else if (image_gen_route) {
+      channel->id.replace(0, 9, "img-");
+    } else if (audio_speech_route) {
+      channel->id.replace(0, 9, "aud-");
     }
   }
   auto parse = std::make_unique<Parse>();
@@ -622,6 +725,9 @@ void Server::OnRequest(Connection& c, http::Request request) {
   parse->messages_route = messages_route;
   parse->count_tokens_route = count_tokens_route;
   parse->systemone_route = systemone_route;
+  parse->image_gen_route = image_gen_route;
+  parse->is_edit = is_edit;
+  parse->audio_speech_route = audio_speech_route;
   parse->body = std::move(request.body);
   parse->body_charge = std::move(body_charge);
   // A large body is parsed on the parse thread, so this thread goes on
@@ -821,14 +927,21 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   const bool messages_route = parse.messages_route;
   const bool count_tokens_route = parse.count_tokens_route;
   const bool systemone_route = parse.systemone_route;
+  const bool image_gen_route = parse.image_gen_route;
+  const bool audio_speech_route = parse.audio_speech_route;
   std::expected<ChatRequest, Error>& parsed = parse.parsed;
   std::optional<CompletionRequest>& literal = parse.literal;
   std::optional<SystemOneRequest>& systemone = parse.systemone;
+  std::optional<ImageGenerationRequest>& image_gen = parse.image_gen;
+  std::optional<AudioSpeechRequest>& audio_speech = parse.audio_speech;
   if (!parsed) {
     Refuse(c, parsed.error());
     return;
   }
-  const auto& ignored_names = systemone ? systemone->ignored : parsed->ignored;
+  const auto& ignored_names = image_gen      ? image_gen->ignored
+                              : audio_speech ? audio_speech->ignored
+                              : systemone    ? systemone->ignored
+                                             : parsed->ignored;
   for (const std::string& name :
        ignored_.Record(ignored_names, static_cast<std::int64_t>(std::time(nullptr)))) {
     Log(
@@ -844,7 +957,7 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     Refuse(c, error);
     return;
   }
-  if (!model->chat) {
+  if (!model->chat && !image_gen_route && !audio_speech_route) {
     Error error =
         Refusal(400, "This is not a text model and thus not supported by a completions endpoint",
                 "model_not_supported");
@@ -867,8 +980,9 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   if (systemone) {
     text += RenderSystemOnePrompt(*systemone).text.size();
   }
-  if ((model->render_bytes != 0 && text > model->render_bytes) ||
-      (literal && model->context != 0 && literal->token_ids.size() > model->context)) {
+  if (!image_gen_route && !audio_speech_route &&
+      ((model->render_bytes != 0 && text > model->render_bytes) ||
+       (literal && model->context != 0 && literal->token_ids.size() > model->context))) {
     Error error = Refusal(
         400,
         std::format("This model's maximum context length is {} tokens. However, your {} resulted "
@@ -890,7 +1004,8 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   if (literal_route) {
     channel->id.replace(0, 9, "cmpl-");
   }
-  channel->stream = systemone_route ? false : parsed->stream;
+  channel->stream =
+      (systemone_route || image_gen_route || audio_speech_route) ? false : parsed->stream;
   channel->queued_at = Clock::now();
   bool stopping = false;
   bool unhealthy = false;
@@ -922,9 +1037,13 @@ void Server::OnParsed(Connection& c, Parse& parse) {
       pending.request = std::move(*parsed);
       pending.literal = std::move(literal);
       pending.systemone = std::move(systemone);
+      pending.image_gen = std::move(image_gen);
+      pending.audio_speech = std::move(audio_speech);
       pending.messages_route = messages_route;
       pending.count_tokens_route = count_tokens_route;
       pending.systemone_route = systemone_route;
+      pending.image_gen_route = image_gen_route;
+      pending.audio_speech_route = audio_speech_route;
       pending.charge = std::move(parse.request_charge);
       queue_.push_back(std::move(pending));
       ++enqueued_;

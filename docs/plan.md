@@ -2260,7 +2260,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         cancelling its peers.
       - `POST /v1/images/generations` and `/v1/images/edits` for
         Qwen-Image-2.1, in OpenAI's shape with vLLM-Omni's diffusion
-        fields. Edits take reference images and a mask.
+        fields. Edits take reference images and a mask ([media generation HTTP routes](experiments/m35-media-generation-routes/README.md)).
       - **Ming-Image-0.1-Design** (owner, 2026-10-03), a second
         text-to-image model to flesh out the image pipelines and API
         ([details](m35-families.md#generative-media-video-and-image)):

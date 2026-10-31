@@ -50,6 +50,8 @@
 
 #include "base/json.h"
 #include "config/node_config.h"
+#include "model/audio_pipeline.h"
+#include "model/image_pipeline.h"
 #include "platform/interfaces.h"
 #include "runtime/api_server.h"
 #include "runtime/api_server_internal.h"
@@ -1944,6 +1946,251 @@ TEST(SystemOneJson, SerializesAnswersAndUsage) {
   EXPECT_NEAR(In(answers.at(2), {"value"}).float64().value(), 2.5, 1e-3);
 }
 
+TEST(ApiMediaRoutes, ImageGenerationRequestParsingAndAdjustment) {
+  // Size adjustment tests
+  const std::string body_1000x500 =
+      R"({"model":"image-model","prompt":"a serene landscape","size":"1000x500"})";
+  auto parsed_1000 = api::ParseImageGenerationRequest(body_1000x500);
+  ASSERT_TRUE(parsed_1000.has_value()) << parsed_1000.error().message;
+  EXPECT_EQ(parsed_1000->model, "image-model");
+  EXPECT_EQ(parsed_1000->prompt, "a serene landscape");
+  EXPECT_EQ(parsed_1000->adjusted_width, 992U);
+  EXPECT_EQ(parsed_1000->adjusted_height, 496U);
+  EXPECT_TRUE(parsed_1000->size_adjusted);
+  EXPECT_FALSE(parsed_1000->size_adjustment_log.empty());
+
+  const std::string body_4096 =
+      R"({"model":"image-model","prompt":"high res scene","size":"4096x2048"})";
+  auto parsed_4096 = api::ParseImageGenerationRequest(body_4096);
+  ASSERT_TRUE(parsed_4096.has_value()) << parsed_4096.error().message;
+  EXPECT_EQ(parsed_4096->adjusted_width, 2048U);
+  EXPECT_EQ(parsed_4096->adjusted_height, 1024U);
+  EXPECT_TRUE(parsed_4096->size_adjusted);
+
+  // vLLM-Omni diffusion fields
+  const std::string omni_body =
+      R"({"model":"omni-model","prompt":"cat","negative_prompt":"blurry",)"
+      R"("num_inference_steps":25,"true_cfg_scale":4.5,"seed":4242,)"
+      R"("background":"transparent","response_format":"b64_json"})";
+  auto parsed_omni = api::ParseImageGenerationRequest(omni_body);
+  ASSERT_TRUE(parsed_omni.has_value()) << parsed_omni.error().message;
+  EXPECT_EQ(parsed_omni->negative_prompt.value_or(""), "blurry");
+  EXPECT_EQ(parsed_omni->num_inference_steps, 25U);
+  EXPECT_FLOAT_EQ(parsed_omni->guidance_scale, 4.5f);
+  ASSERT_TRUE(parsed_omni->seed.has_value());
+  EXPECT_EQ(*parsed_omni->seed, 4242U);
+  EXPECT_EQ(parsed_omni->background, "transparent");
+  EXPECT_EQ(parsed_omni->response_format, "b64_json");
+
+  // Ming-Image 4-channel RGBA PNG encoding and base64 round-trip header check
+  std::vector<std::uint8_t> rgba_pixels(16 * 16 * 4, 128);
+  for (std::size_t i = 0; i < 16 * 16; ++i) {
+    rgba_pixels[i * 4 + 3] = 0;  // transparent alpha
+  }
+  auto b64_png = api::EncodeImageAsBase64Png(rgba_pixels, 16, 16, 4);
+  ASSERT_TRUE(b64_png.has_value()) << b64_png.error().message;
+  auto decoded_png = api::Base64Decode(*b64_png);
+  ASSERT_TRUE(decoded_png.has_value());
+  auto img_hdr = llmp::model::InspectImageHeader(*decoded_png, 1024 * 1024, 1024 * 1024);
+  ASSERT_TRUE(img_hdr.has_value()) << img_hdr.error();
+  EXPECT_EQ(img_hdr->width, 16U);
+  EXPECT_EQ(img_hdr->height, 16U);
+  EXPECT_EQ(img_hdr->channels, 4U);
+
+  // FormatImageGenerationResponse
+  api::ImageGenerationResult res;
+  res.created = 1700000000;
+  res.width = 992;
+  res.height = 496;
+  res.b64_images.push_back(*b64_png);
+  std::string formatted = api::FormatImageGenerationResponse(res);
+  auto doc = json::Parse(formatted);
+  ASSERT_TRUE(doc.has_value());
+  EXPECT_EQ(In(doc->root(), {"created"}).int64(), 1700000000);
+  EXPECT_EQ(In(doc->root(), {"data"}).size(), 1U);
+  EXPECT_EQ(In(In(doc->root(), {"data"}).at(0), {"b64_json"}).string(), *b64_png);
+
+  // Refusal of malformed / non-positive size
+  EXPECT_FALSE(api::ParseImageGenerationRequest(R"({"model":"m","prompt":"p","size":"invalid"})")
+                   .has_value());
+  EXPECT_FALSE(
+      api::ParseImageGenerationRequest(R"({"model":"m","prompt":"p","size":"0x500"})").has_value());
+  EXPECT_FALSE(api::ParseImageGenerationRequest(R"({"model":"m","prompt":"p","size":"-100x500"})")
+                   .has_value());
+
+  // Refusal of url response_format
+  auto url_req =
+      api::ParseImageGenerationRequest(R"({"model":"m","prompt":"p","response_format":"url"})");
+  EXPECT_FALSE(url_req.has_value());
+  EXPECT_EQ(url_req.error().param, "response_format");
+}
+
+TEST(ApiMediaRoutes, ImageEditRequestParsing) {
+  // Create a minimal 16x16 reference PNG
+  std::vector<std::uint8_t> rgb_pixels(16 * 16 * 3, 200);
+  auto ref_png = llmp::model::EncodePng(rgb_pixels, 3, 16, 16);
+  ASSERT_TRUE(ref_png.has_value()) << ref_png.error();
+  std::string b64_ref = api::Base64Encode(*ref_png);
+
+  std::vector<std::uint8_t> mask_pixels(16 * 16 * 3, 255);
+  auto mask_png = llmp::model::EncodePng(mask_pixels, 3, 16, 16);
+  ASSERT_TRUE(mask_png.has_value()) << mask_png.error();
+  std::string b64_mask = api::Base64Encode(*mask_png);
+
+  // Valid edit request with data-URI image and mask
+  std::string valid_edit = std::format(
+      R"({{"model":"edit-model","prompt":"remove background","image":"data:image/png;base64,{}","mask":"{}"}})",
+      b64_ref, b64_mask);
+  auto parsed = api::ParseImageGenerationRequest(valid_edit, /*is_edit=*/true);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+  EXPECT_TRUE(parsed->is_edit);
+  ASSERT_EQ(parsed->reference_images.size(), 1U);
+  EXPECT_EQ(parsed->reference_images[0].size(), ref_png->size());
+  ASSERT_TRUE(parsed->mask_image.has_value());
+  EXPECT_EQ(parsed->mask_image->size(), mask_png->size());
+
+  // Array of images
+  std::string multi_edit = std::format(
+      R"({{"model":"edit-model","prompt":"combine","image":["{}","{}"]}})", b64_ref, b64_ref);
+  auto multi_parsed = api::ParseImageGenerationRequest(multi_edit, /*is_edit=*/true);
+  ASSERT_TRUE(multi_parsed.has_value()) << multi_parsed.error().message;
+  EXPECT_EQ(multi_parsed->reference_images.size(), 2U);
+
+  // Refusal when image is missing for edit
+  auto missing_img =
+      api::ParseImageGenerationRequest(R"({"model":"edit-model","prompt":"p"})", /*is_edit=*/true);
+  EXPECT_FALSE(missing_img.has_value());
+  EXPECT_EQ(missing_img.error().param, "image");
+
+  // Refusal when image is invalid
+  auto invalid_img = api::ParseImageGenerationRequest(
+      R"({"model":"edit-model","prompt":"p","image":"not_an_image_data"})", /*is_edit=*/true);
+  EXPECT_FALSE(invalid_img.has_value());
+  EXPECT_EQ(invalid_img.error().param, "image");
+}
+
+TEST(ApiMediaRoutes, AudioSpeechRequestParsing) {
+  // Create a minimal 24 kHz WAV clip
+  std::vector<float> samples(24000, 0.0f);
+  auto wav = llmp::model::EncodeWavPcm16(samples, 24000, 1);
+  ASSERT_TRUE(wav.has_value()) << wav.error();
+  std::string b64_wav = api::Base64Encode(*wav);
+
+  std::string body =
+      std::format(R"({{"model":"breeze-tts-2","input":"Hello world","voice":"custom",)"
+                  R"("instructions":"speak softly with a warm tone",)"
+                  R"("reference_audio":"{}","speed":1.25,"response_format":"wav"}})",
+                  b64_wav);
+  auto parsed = api::ParseAudioSpeechRequest(body);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+  EXPECT_EQ(parsed->model, "breeze-tts-2");
+  EXPECT_EQ(parsed->input, "Hello world");
+  EXPECT_EQ(parsed->voice, "custom");
+  ASSERT_TRUE(parsed->instructions.has_value());
+  EXPECT_EQ(*parsed->instructions, "speak softly with a warm tone");
+  ASSERT_TRUE(parsed->reference_audio.has_value());
+  EXPECT_EQ(parsed->reference_audio->size(), wav->size());
+  EXPECT_FLOAT_EQ(parsed->speed, 1.25f);
+  EXPECT_EQ(parsed->response_format, "wav");
+
+  // EncodeAudioSpeechWav verification
+  auto encoded_wav = api::EncodeAudioSpeechWav(samples, 24000);
+  ASSERT_TRUE(encoded_wav.has_value()) << encoded_wav.error().message;
+  auto wav_info = llmp::model::InspectWavHeader(*encoded_wav, 1024 * 1024, 10.0);
+  ASSERT_TRUE(wav_info.has_value()) << wav_info.error();
+  EXPECT_EQ(wav_info->sample_rate, 24000U);
+  EXPECT_EQ(wav_info->channels, 1U);
+
+  // Refusal of invalid reference audio WAV header
+  auto invalid_audio = api::ParseAudioSpeechRequest(
+      R"({"model":"m","input":"hi","reference_audio":"aW52YWxpZF93YXZfZGF0YQ=="})");
+  EXPECT_FALSE(invalid_audio.has_value());
+  EXPECT_EQ(invalid_audio.error().param, "reference_audio");
+
+  // Refusal of out-of-range speed
+  auto bad_speed_low = api::ParseAudioSpeechRequest(R"({"model":"m","input":"hi","speed":0.1})");
+  EXPECT_FALSE(bad_speed_low.has_value());
+  EXPECT_EQ(bad_speed_low.error().param, "speed");
+
+  auto bad_speed_high = api::ParseAudioSpeechRequest(R"({"model":"m","input":"hi","speed":5.0})");
+  EXPECT_FALSE(bad_speed_high.has_value());
+  EXPECT_EQ(bad_speed_high.error().param, "speed");
+}
+
+TEST(ApiMediaRoutes, VideoJobStoreLifecycle) {
+  api::VideoJobStore store;
+  api::VideoJobRequest req;
+  req.model = "wan2.1";
+  req.prompt = "timelapse of blooming flowers";
+  req.size = "832x480";
+  req.adjusted_width = 832;
+  req.adjusted_height = 480;
+  req.num_frames = 81;
+  req.fps = 24;
+
+  const std::int64_t t0 = 1000;
+  auto created = store.CreateJob(req, t0, 100);
+  ASSERT_TRUE(created.has_value()) << created.error().message;
+  EXPECT_EQ(created->state, api::VideoJobState::kQueued);
+  EXPECT_FALSE(created->content_available);
+  EXPECT_EQ(created->expires_at, 1100);
+  const std::string job_id = created->id;
+
+  // Polling queued status
+  auto get_queued = store.GetJob(job_id, t0 + 10);
+  ASSERT_TRUE(get_queued.has_value());
+  EXPECT_EQ(get_queued->state, api::VideoJobState::kQueued);
+  EXPECT_FALSE(get_queued->content_available);
+
+  // Complete job with video payload
+  std::vector<std::byte> mp4_payload(1024, std::byte{0x55});
+  EXPECT_TRUE(store.CompleteJob(job_id, mp4_payload, t0 + 20));
+
+  // Polling completed status
+  auto get_completed = store.GetJob(job_id, t0 + 25);
+  ASSERT_TRUE(get_completed.has_value());
+  EXPECT_EQ(get_completed->state, api::VideoJobState::kCompleted);
+  EXPECT_TRUE(get_completed->content_available);
+
+  // FormatVideoJobStatus
+  std::string status_json = api::FormatVideoJobStatus(*get_completed);
+  auto doc = json::Parse(status_json);
+  ASSERT_TRUE(doc.has_value());
+  EXPECT_EQ(In(doc->root(), {"status"}).string(), "completed");
+  EXPECT_EQ(In(doc->root(), {"content_available"}).boolean(), true);
+
+  // Single-fetch reclamation ("kept only until fetched or expired")
+  auto fetched = store.TakeJobContent(job_id, t0 + 30);
+  ASSERT_TRUE(fetched.has_value());
+  EXPECT_EQ(fetched->size(), 1024U);
+  EXPECT_EQ((*fetched)[0], std::byte{0x55});
+
+  // Verify status now shows content_available = false
+  auto get_after_fetch = store.GetJob(job_id, t0 + 31);
+  ASSERT_TRUE(get_after_fetch.has_value());
+  EXPECT_FALSE(get_after_fetch->content_available);
+
+  // Second fetch returns nullopt (reclaimed!)
+  auto second_fetch = store.TakeJobContent(job_id, t0 + 32);
+  EXPECT_FALSE(second_fetch.has_value());
+
+  // Expiration test
+  auto exp_job = store.CreateJob(req, t0, 50);
+  ASSERT_TRUE(exp_job.has_value());
+  EXPECT_TRUE(store.CompleteJob(exp_job->id, mp4_payload, t0 + 10));
+  // Advance past expiration (t0 + 60 > t0 + 50)
+  auto get_expired = store.GetJob(exp_job->id, t0 + 60);
+  ASSERT_TRUE(get_expired.has_value());
+  EXPECT_EQ(get_expired->state, api::VideoJobState::kExpired);
+  EXPECT_FALSE(get_expired->content_available);
+  EXPECT_FALSE(store.TakeJobContent(exp_job->id, t0 + 60).has_value());
+
+  // DeleteJob
+  EXPECT_TRUE(store.DeleteJob(job_id));
+  EXPECT_FALSE(store.GetJob(job_id, t0 + 70).has_value());
+  EXPECT_FALSE(store.DeleteJob(job_id));
+}
+
 TEST(ApiHost, OnlyLoopbackNames) {
   for (const std::string_view ok : {"localhost", "localhost:8114", "127.0.0.1", "127.0.0.1:8114",
                                     "127.9.9.9:1", "[::1]", "[::1]:8114", "LocalHost:8114"}) {
@@ -2468,6 +2715,44 @@ class FakeBackend final : public api::Backend {
     return result;
   }
 
+  std::expected<api::ImageGenerationResult, api::Error> GenerateImages(
+      const api::ImageGenerationRequest& request, api::Exchange& exchange) override {
+    (void)exchange;
+    ++generate_images_calls;
+    if (request.model == "fail") {
+      return std::unexpected(api::Error{.status = 500,
+                                        .type = "server_error",
+                                        .message = "image generation failed",
+                                        .param = {},
+                                        .code = {}});
+    }
+    api::ImageGenerationResult res;
+    res.created = 1234567890;
+    res.width = request.adjusted_width;
+    res.height = request.adjusted_height;
+    res.size_adjusted = request.size_adjusted;
+    res.size_adjustment_log = request.size_adjustment_log;
+    for (std::uint32_t i = 0; i < request.n; ++i) {
+      res.b64_images.push_back("fake_b64_image_data");
+    }
+    return res;
+  }
+
+  std::expected<std::vector<std::uint8_t>, api::Error> SynthesizeSpeech(
+      const api::AudioSpeechRequest& request, api::Exchange& exchange) override {
+    (void)exchange;
+    ++synthesize_speech_calls;
+    if (request.model == "fail") {
+      return std::unexpected(api::Error{.status = 500,
+                                        .type = "server_error",
+                                        .message = "speech synthesis failed",
+                                        .param = {},
+                                        .code = {}});
+    }
+    std::vector<std::uint8_t> dummy(64, 0x42);
+    return dummy;
+  }
+
   // Set before the server starts.
   api::Exchange::Admission admission{
       .prompt_tokens = 10, .max_tokens = 1000, .swap_bytes = 0, .floors = {}};
@@ -2480,6 +2765,8 @@ class FakeBackend final : public api::Backend {
   std::atomic<unsigned> chat_calls{0};
   std::atomic<unsigned> count_tokens_calls{0};
   std::atomic<unsigned> decide_calls{0};
+  std::atomic<unsigned> generate_images_calls{0};
+  std::atomic<unsigned> synthesize_speech_calls{0};
   std::atomic<unsigned> yields{0};
   std::atomic<unsigned> resumes{0};
   std::atomic<bool> fail_release_working_set{false};
@@ -2998,6 +3285,14 @@ class ServerTest : public ::testing::Test {
         "POST /v1/systemone HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: "
         "application/json\r\n{}Content-Length: {}\r\n\r\n{}",
         extra, body.size(), body);
+  }
+
+  static std::string PostPath(std::string_view path, std::string_view body,
+                              std::string_view extra = "") {
+    return std::format(
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: "
+        "application/json\r\n{}Content-Length: {}\r\n\r\n{}",
+        path, extra, body.size(), body);
   }
 
   static std::string Chat(std::string_view text, std::string_view fields = "",
@@ -6030,6 +6325,103 @@ TEST_F(ServerTest, SystemOneRefusesContextLengthExceeded) {
   ASSERT_TRUE(doc.has_value()) << json_body;
   EXPECT_EQ(In(doc->root(), {"error", "code"}).string(), "context_length_exceeded");
   EXPECT_EQ(In(doc->root(), {"error", "param"}).string(), "state");
+}
+
+TEST_F(ServerTest, ServesImageGenerationsAndEdits) {
+  // POST /v1/images/generations
+  const std::string gen_body =
+      R"({"model":"image","prompt":"a futuristic city","size":"1000x500"})";
+  const std::string gen_raw = Exchange(PostPath("/v1/images/generations", gen_body));
+  EXPECT_THAT(gen_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(gen_raw, HasSubstr("Content-Type: application/json\r\n"));
+  const std::string gen_json = BodyOf(gen_raw);
+  auto gen_doc = json::Parse(gen_json);
+  ASSERT_TRUE(gen_doc.has_value()) << gen_json;
+  EXPECT_EQ(In(gen_doc->root(), {"created"}).int64(), 1234567890);
+  EXPECT_EQ(In(gen_doc->root(), {"data"}).size(), 1U);
+  EXPECT_EQ(backend_.generate_images_calls.load(), 1U);
+
+  // POST /v1/images/edits
+  std::vector<std::uint8_t> rgb_pixels(16 * 16 * 3, 100);
+  auto png = llmp::model::EncodePng(rgb_pixels, 3, 16, 16);
+  ASSERT_TRUE(png.has_value());
+  std::string b64_img = api::Base64Encode(*png);
+  const std::string edit_body =
+      std::format(R"({{"model":"image","prompt":"add neon lights","image":"{}"}})", b64_img);
+  const std::string edit_raw = Exchange(PostPath("/v1/images/edits", edit_body));
+  EXPECT_THAT(edit_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(backend_.generate_images_calls.load(), 2U);
+}
+
+TEST_F(ServerTest, ServesAudioSpeechSynthesis) {
+  const std::string speech_body =
+      R"({"model":"alpha","input":"Good morning","voice":"alloy","response_format":"wav"})";
+  const std::string raw = Exchange(PostPath("/v1/audio/speech", speech_body));
+  EXPECT_THAT(raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(raw, HasSubstr("Content-Type: audio/wav\r\n"));
+  EXPECT_EQ(BodyOf(raw).size(), 64U);
+  EXPECT_EQ(backend_.synthesize_speech_calls.load(), 1U);
+}
+
+TEST_F(ServerTest, VideoJobLifecycleRoutes) {
+  // POST /v1/videos
+  const std::string create_body = R"({"model":"image","prompt":"flowing river","size":"832x480"})";
+  const std::string create_raw = Exchange(PostPath("/v1/videos", create_body));
+  EXPECT_THAT(create_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  const std::string create_json = BodyOf(create_raw);
+  auto create_doc = json::Parse(create_json);
+  ASSERT_TRUE(create_doc.has_value()) << create_json;
+  std::string job_id = std::string(In(create_doc->root(), {"id"}).string());
+  EXPECT_THAT(job_id, StartsWith("video_"));
+  EXPECT_EQ(In(create_doc->root(), {"status"}).string(), "queued");
+  EXPECT_EQ(In(create_doc->root(), {"content_available"}).boolean(), false);
+
+  // GET /v1/videos/{id} (queued)
+  const std::string get_queued_raw =
+      Exchange(std::format("GET /v1/videos/{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", job_id));
+  EXPECT_THAT(get_queued_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  auto queued_doc = json::Parse(BodyOf(get_queued_raw));
+  ASSERT_TRUE(queued_doc.has_value());
+  EXPECT_EQ(In(queued_doc->root(), {"status"}).string(), "queued");
+
+  // Complete job in store
+  std::vector<std::byte> mp4_data = {std::byte{'M'}, std::byte{'P'}, std::byte{'4'}, std::byte{0}};
+  ASSERT_TRUE(server_->video_jobs().CompleteJob(job_id, mp4_data,
+                                                static_cast<std::int64_t>(std::time(nullptr))));
+
+  // GET /v1/videos/{id} (completed)
+  const std::string get_completed_raw =
+      Exchange(std::format("GET /v1/videos/{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", job_id));
+  EXPECT_THAT(get_completed_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  auto completed_doc = json::Parse(BodyOf(get_completed_raw));
+  ASSERT_TRUE(completed_doc.has_value());
+  EXPECT_EQ(In(completed_doc->root(), {"status"}).string(), "completed");
+  EXPECT_EQ(In(completed_doc->root(), {"content_available"}).boolean(), true);
+
+  // GET /v1/videos/{id}/content (first fetch succeeds)
+  const std::string content_raw = Exchange(
+      std::format("GET /v1/videos/{}/content HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", job_id));
+  EXPECT_THAT(content_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(content_raw, HasSubstr("Content-Type: video/mp4\r\n"));
+  EXPECT_EQ(BodyOf(content_raw), std::string("\x4d\x50\x34\x00", 4));
+
+  // GET /v1/videos/{id}/content (second fetch returns 404: single-fetch reclamation)
+  const std::string second_content_raw = Exchange(
+      std::format("GET /v1/videos/{}/content HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", job_id));
+  EXPECT_THAT(second_content_raw, StartsWith("HTTP/1.1 404 "));
+
+  // DELETE /v1/videos/{id}
+  const std::string delete_raw =
+      Exchange(std::format("DELETE /v1/videos/{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", job_id));
+  EXPECT_THAT(delete_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  auto delete_doc = json::Parse(BodyOf(delete_raw));
+  ASSERT_TRUE(delete_doc.has_value());
+  EXPECT_EQ(In(delete_doc->root(), {"deleted"}).boolean(), true);
+
+  // GET /v1/videos/{id} after DELETE returns 404
+  const std::string get_deleted_raw =
+      Exchange(std::format("GET /v1/videos/{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", job_id));
+  EXPECT_THAT(get_deleted_raw, StartsWith("HTTP/1.1 404 "));
 }
 
 }  // namespace

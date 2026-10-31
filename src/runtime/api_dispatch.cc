@@ -188,6 +188,71 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     Progress(Phase::kIdle, 0);
     return;
   }
+  if (pending.image_gen) {
+    Stream stream(*this, pending, wake_fd, on_wake, started);
+    auto result = backend_.GenerateImages(*pending.image_gen, stream);
+    int status = 200;
+    std::string body;
+    if (result) {
+      body = FormatImageGenerationResponse(*result);
+    } else {
+      status = result.error().status;
+      body = ErrorJson(result.error());
+    }
+    {
+      const std::scoped_lock lock(mutex_);
+      blocked_ = false;
+      std::erase(running_, pending.channel);
+      channel.PutHead(status, server_detail::kJson, body.size());
+      channel.PutBody(body);
+      channel.PutEnd();
+      if (!channel.dirty) {
+        channel.dirty = true;
+        dirty_.push_back(channel.connection);
+      }
+    }
+    WakeIo();
+    Log(std::format("request {}: {} {} (images), {} images, {:.3f} s", channel.id,
+                    pending.image_gen->model, status, result ? result->b64_images.size() : 0,
+                    Seconds(Clock::now() - started)));
+    backend_.AfterResponse();
+    Progress(Phase::kIdle, 0);
+    return;
+  }
+  if (pending.audio_speech) {
+    Stream stream(*this, pending, wake_fd, on_wake, started);
+    auto result = backend_.SynthesizeSpeech(*pending.audio_speech, stream);
+    int status = 200;
+    std::string content_type =
+        pending.audio_speech->response_format == "pcm" ? "audio/pcm" : "audio/wav";
+    std::string body;
+    if (result) {
+      body = std::string(reinterpret_cast<const char*>(result->data()), result->size());
+    } else {
+      status = result.error().status;
+      content_type = server_detail::kJson;
+      body = ErrorJson(result.error());
+    }
+    {
+      const std::scoped_lock lock(mutex_);
+      blocked_ = false;
+      std::erase(running_, pending.channel);
+      channel.PutHead(status, content_type, body.size());
+      channel.PutBody(body);
+      channel.PutEnd();
+      if (!channel.dirty) {
+        channel.dirty = true;
+        dirty_.push_back(channel.connection);
+      }
+    }
+    WakeIo();
+    Log(std::format("request {}: {} {} (audio), {} bytes, {:.3f} s", channel.id,
+                    pending.audio_speech->model, status, result ? result->size() : 0,
+                    Seconds(Clock::now() - started)));
+    backend_.AfterResponse();
+    Progress(Phase::kIdle, 0);
+    return;
+  }
   Stream stream(*this, pending, wake_fd, on_wake, started);
   std::expected<Completion, Error> result;
   if (pending.literal) {
@@ -390,7 +455,8 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
     return Policy::Look(
         queue_, model, [](const Pending& p) -> std::string_view { return p.request.model; },
         [&](const Pending& head) {
-          if (head.count_tokens_route || head.systemone_route) {
+          if (head.count_tokens_route || head.systemone_route || head.image_gen_route ||
+              head.audio_speech_route) {
             return false;
           }
           return cooperative.Supports({.options = head.request,
@@ -742,6 +808,7 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
     }
     if (replacement) {
       if (!replacement->count_tokens_route && !replacement->systemone_route &&
+          !replacement->image_gen_route && !replacement->audio_speech_route &&
           cooperative.Supports({.options = replacement->request,
                                 .literal = replacement->literal ? &*replacement->literal : nullptr,
                                 .resume = replacement->resume.get()})) {
@@ -829,6 +896,7 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
         ++dispatching_;
       }
       if (cooperative != nullptr && !next->count_tokens_route && !next->systemone_route &&
+          !next->image_gen_route && !next->audio_speech_route &&
           cooperative->Supports({.options = next->request,
                                  .literal = next->literal ? &*next->literal : nullptr,
                                  .resume = next->resume.get()})) {

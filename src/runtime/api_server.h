@@ -387,6 +387,26 @@ class Backend {
                                  .param = {},
                                  .code = {}});
   }
+  virtual std::expected<ImageGenerationResult, Error> GenerateImages(
+      const ImageGenerationRequest& request, Exchange& exchange) {
+    (void)request;
+    (void)exchange;
+    return std::unexpected(Error{.status = 501,
+                                 .type = "not_implemented_error",
+                                 .message = "image generation models are unavailable",
+                                 .param = {},
+                                 .code = {}});
+  }
+  virtual std::expected<std::vector<std::uint8_t>, Error> SynthesizeSpeech(
+      const AudioSpeechRequest& request, Exchange& exchange) {
+    (void)request;
+    (void)exchange;
+    return std::unexpected(Error{.status = 501,
+                                 .type = "not_implemented_error",
+                                 .message = "speech synthesis models are unavailable",
+                                 .param = {},
+                                 .code = {}});
+  }
   // Absent, every request retains the existing serial Complete path.
   virtual CooperativeBackend* cooperative() { return nullptr; }
   // After the response is handed to the I/O thread: work off the
@@ -510,6 +530,9 @@ class Server {
   // listener; the log says each change).
   Health health() const;
 
+  VideoJobStore& video_jobs() { return video_jobs_; }
+  const VideoJobStore& video_jobs() const { return video_jobs_; }
+
   struct Channel;
   struct Connection;
 
@@ -519,9 +542,13 @@ class Server {
     ChatRequest request;
     std::optional<CompletionRequest> literal;
     std::optional<SystemOneRequest> systemone;
+    std::optional<ImageGenerationRequest> image_gen;
+    std::optional<AudioSpeechRequest> audio_speech;
     bool messages_route = false;
     bool count_tokens_route = false;
     bool systemone_route = false;
+    bool image_gen_route = false;
+    bool audio_speech_route = false;
     MemoryCharge charge;  // the parsed request's bytes
     // A request that yielded its place: what its backend continues it from
     // and its response's progress (Stream).
@@ -721,6 +748,8 @@ class Server {
   std::deque<std::unique_ptr<Parse>> parse_in_;
   std::vector<std::unique_ptr<Parse>> parse_out_;
   std::jthread parser_;
+
+  VideoJobStore video_jobs_;
 };
 
 }  // namespace llmp::runtime::api

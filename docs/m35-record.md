@@ -1033,6 +1033,18 @@ Implemented M3.5 plan items for frontier/modern open-model attention, FFN, and M
 - **Verified on x86_64 and `spark-b` (`tests/unit/components_test.cc`):**
   5/5 new unit tests and all 72/72 tests in `unit.ComponentsTest` passed on both x86_64 and `spark-b`.
 
+## Media generation HTTP routes: images, edits, speech synthesis and async video jobs (2026-10-31, Spike 36)
+
+Implemented M3.5 plan items for media generation routes (`POST /v1/images/generations`, `POST /v1/images/edits`, `POST /v1/audio/speech`, and `/v1/videos` async jobs; `docs/plan.md` lines 2254–2305; Spike 36; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-media-generation-routes/README.md), prospective protocol `/tmp/protocol-m35-media-generation-routes.md`, SHA-256 `91d4751b87f4694dda194d61f6f74eb5b0418a43d53c2051face9d0ad101799a`):
+- **Image Generation & Edit Routes (`src/runtime/api.{h,cc}`, `src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`):**
+  Added `ParseImageGenerationRequest`, `EncodeImageAsBase64Png`, and `FormatImageGenerationResponse` supporting OpenAI image generations/edits, vLLM-Omni diffusion extensions (`num_inference_steps`, `guidance_scale` / `true_cfg_scale`, `negative_prompt`, `seed`), Ming-Image `background: "transparent"` 4-channel RGBA PNGs, automatic size adjustment via `model::ParseAndAdjustImageSize`, and pre-decode header validation for reference and mask images.
+- **Audio Speech Route (`POST /v1/audio/speech`):**
+  Added `ParseAudioSpeechRequest` and `EncodeAudioSpeechWav` supporting OpenAI TTS fields and Breeze-TTS-2 / Qwen3-TTS `instructions` and `reference_audio` WAV header validation, returning 24 kHz 16-bit mono WAV streams.
+- **Asynchronous Video Jobs (`/v1/videos`):**
+  Added `ParseVideoJobRequest` and `VideoJobStore` (`POST /v1/videos`, `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, `DELETE /v1/videos/{id}`) enforcing single-fetch content reclamation (`TakeJobContent` frees stored MP4 bytes upon first fetch) and TTL expiry reclamation.
+- **Verified in unit tests (`tests/unit/api_test.cc`):**
+  7/7 new media route unit and HTTP integration tests and all 192/192 tests in `api_test` passed.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

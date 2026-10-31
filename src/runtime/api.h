@@ -38,6 +38,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -298,6 +299,133 @@ SystemOneRenderedPrompt RenderSystemOnePrompt(const SystemOneRequest& request);
 // Serializes a SystemOneResult to TypeSafe Jev OpenAPI 0.2.0 JSON.
 std::string SystemOneJson(std::string_view id, std::string_view model,
                           const SystemOneResult& result);
+
+// ---------------------------------------------------------------- Media Generation (D-101, D-102)
+
+using ApiError = Error;
+
+struct ImageGenerationRequest {
+  std::string model;
+  std::string prompt;
+  std::optional<std::string> negative_prompt;
+  std::string size = "1024x1024";
+  std::uint32_t adjusted_width = 1024;
+  std::uint32_t adjusted_height = 1024;
+  bool size_adjusted = false;
+  std::string size_adjustment_log;
+  std::uint32_t n = 1;
+  std::uint32_t num_inference_steps = 20;
+  float guidance_scale = 4.0f;
+  std::optional<std::uint64_t> seed;
+  std::string response_format = "b64_json";
+  std::string background = "auto";
+  bool is_edit = false;
+  std::vector<std::vector<std::byte>> reference_images;
+  std::optional<std::vector<std::byte>> mask_image;
+  std::vector<std::string> ignored;
+};
+
+struct ImageGenerationResult {
+  std::int64_t created = 0;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  bool size_adjusted = false;
+  std::string size_adjustment_log;
+  std::vector<std::string> b64_images;
+};
+
+struct AudioSpeechRequest {
+  std::string model;
+  std::string input;
+  std::string voice = "alloy";
+  std::optional<std::string> instructions;
+  std::optional<std::vector<std::byte>> reference_audio;
+  std::string response_format = "wav";
+  float speed = 1.0f;
+  bool stream = false;
+  std::vector<std::string> ignored;
+};
+
+struct VideoJobRequest {
+  std::string model;
+  std::string prompt;
+  std::optional<std::vector<std::byte>> image;
+  std::string size = "832x480";
+  std::uint32_t adjusted_width = 832;
+  std::uint32_t adjusted_height = 480;
+  bool size_adjusted = false;
+  std::uint32_t num_frames = 81;
+  std::uint32_t fps = 24;
+  std::uint32_t num_inference_steps = 30;
+  float guidance_scale = 6.0f;
+  std::optional<std::uint64_t> seed;
+  std::vector<std::string> ignored;
+};
+
+enum class VideoJobState : std::uint8_t { kQueued, kRunning, kCompleted, kFailed, kExpired };
+
+struct VideoJobStatus {
+  std::string id;
+  std::string model;
+  VideoJobState state = VideoJobState::kQueued;
+  std::int64_t created_at = 0;
+  std::int64_t expires_at = 0;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::uint32_t num_frames = 0;
+  std::uint32_t fps = 0;
+  std::string error_message;
+  bool content_available = false;
+};
+
+class VideoJobStore {
+ public:
+  using ApiError = Error;
+
+  std::expected<VideoJobStatus, Error> CreateJob(const VideoJobRequest& req,
+                                                 std::int64_t now_epoch_s,
+                                                 std::int64_t ttl_s = 3600);
+  bool CompleteJob(std::string_view job_id, std::vector<std::byte> mp4_bytes,
+                   std::int64_t now_epoch_s);
+  bool FailJob(std::string_view job_id, std::string_view error_message, std::int64_t now_epoch_s);
+  std::optional<VideoJobStatus> GetJob(std::string_view job_id, std::int64_t now_epoch_s);
+  std::optional<std::vector<std::byte>> TakeJobContent(std::string_view job_id,
+                                                       std::int64_t now_epoch_s);
+  bool DeleteJob(std::string_view job_id);
+
+ private:
+  struct Entry {
+    VideoJobStatus status;
+    std::optional<std::vector<std::byte>> content;
+  };
+  void ExpireBeforeLocked(std::int64_t now_epoch_s);
+
+  mutable std::mutex mutex_;
+  std::unordered_map<std::string, Entry> jobs_;
+  std::uint64_t next_id_ = 1;
+};
+
+std::string Base64Encode(std::span<const std::uint8_t> data);
+std::optional<std::vector<std::uint8_t>> Base64Decode(std::string_view input);
+
+std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(
+    std::string_view body, bool is_edit = false, std::uint32_t granule = 16,
+    std::uint32_t max_side = 2048, std::uint32_t max_pixels = 2048U * 2048U);
+std::expected<std::string, Error> EncodeImageAsBase64Png(std::span<const std::uint8_t> pixels,
+                                                         std::uint32_t width, std::uint32_t height,
+                                                         std::uint32_t channels = 3);
+std::string FormatImageGenerationResponse(const ImageGenerationResult& result);
+
+std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_view body);
+std::expected<std::vector<std::uint8_t>, Error> EncodeAudioSpeechWav(
+    std::span<const float> samples_24khz, std::uint32_t sample_rate = 24000);
+
+std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body);
+std::string FormatVideoJobStatus(const VideoJobStatus& status);
+
+std::uint64_t RequestBytes(const ImageGenerationRequest& request);
+std::uint64_t RequestBytes(const AudioSpeechRequest& request);
+std::uint64_t RequestBytes(const VideoJobRequest& request);
 
 // The refusal for a charge of `bytes` that `memory` could not take: a 413
 // when it is more than the whole pool, a 503 (retry) otherwise; `what`

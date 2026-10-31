@@ -24,6 +24,17 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Media generation HTTP routes (`POST /v1/images/generations`, `POST /v1/images/edits`, `POST /v1/audio/speech`,
+  `POST /v1/videos`, `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, `DELETE /v1/videos/{id}`)
+  (`src/runtime/api.{h,cc}`, `src/runtime/api_server.h`, `src/runtime/api_server_internal.h`,
+  `src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`, `tests/unit/api_test.cc`):
+  added `ParseImageGenerationRequest`, `EncodeImageAsBase64Png`, and `FormatImageGenerationResponse` supporting OpenAI image
+  generation/edits, vLLM-Omni diffusion fields, Ming-Image `background: "transparent"` 4-channel RGBA PNGs, and automatic
+  size adjustment (`model::ParseAndAdjustImageSize`); added `ParseAudioSpeechRequest` and `EncodeAudioSpeechWav` supporting
+  OpenAI TTS and Breeze-TTS-2 / Qwen3-TTS `instructions` and `reference_audio` WAV header validation; and added
+  `ParseVideoJobRequest` and `VideoJobStore` with single-fetch and TTL-expiry media reclamation (D-101, D-102), completing Spike 36
+  ([evidence](docs/experiments/m35-media-generation-routes/README.md)).
+
 - Unweighted QK-Norm (`qk_norm_unweighted`), attention value scaling (`value_scale`), output projection bias (`output_bias`),
   ungated and gated squared-ReLU (`activation = "relu2"`, `ungated`), LatentMoE (`latent_dim`, `latent_in`, `latent_out`),
   `router_bias` on `sigmoid_topk`/`softmax_topk`, and expert-input scaling (`scale_expert_input`)
