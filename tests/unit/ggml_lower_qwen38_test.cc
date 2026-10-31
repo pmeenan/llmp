@@ -2995,3 +2995,499 @@ TEST(GgmlLowerQwen38Test, Mxfp8GridBoundsFollowTheConcreteSchedule) {
     EXPECT_EQ(kg::Mxfp8VecGridPadding(Schedule::kDefault, columns, 4096), 31U);
   }
 }
+
+TEST(GgmlLowerQwen38Test, GatedDeltaNetCapabilitiesSelectLanesColumnsUpstreamOrDecompose) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  EXPECT_TRUE(kg::CapabilityOf(kg::kGatedDeltaNetName)->group.empty());
+  EXPECT_TRUE(kg::CapabilityOf(kg::kGatedDeltaNetColumnsName)->group.empty());
+  EXPECT_TRUE(kg::CapabilityOf(kg::kGatedDeltaNetLanesName)->group.empty());
+
+  const auto registry = PlanningRegistry();
+  const pl::StepShape shape{};
+  const kn::Addresses addresses{};
+
+  auto build_graph = [](std::uint64_t s, std::uint64_t tokens, std::uint64_t heads,
+                        std::uint64_t gate_dim) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto q = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({s, heads, tokens, 1})));
+    const auto k = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({s, heads, tokens, 1})));
+    const auto v = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({s, heads, tokens, 1})));
+    const auto g = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({gate_dim, heads, tokens, 1})));
+    const auto beta = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({1, heads, tokens, 1})));
+    const auto state = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({s, s, heads, 1})));
+    const auto outputs = b.GatedDeltaNet(q, k, v, g, beta, state);
+    b.Output(outputs[0]);
+    b.Output(outputs[1]);
+    return std::pair{std::move(b).Finish().value(), q};
+  };
+
+  // 1. s = 128, tokens = 24, scalar gate -> selects lanes directly
+  {
+    auto [graph, q] = build_graph(128, 24, 4, 1);
+    const co::GraphBuildIO io{graph, graph.inputs(), graph.outputs(), {}};
+    const auto plan = pl::Plan(graph.Clone(), registry, Gb10(), {});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    ASSERT_GE(plan->steps.size(), 1U);
+    EXPECT_EQ(registry.at(plan->steps[0].implementation).name, kg::kGatedDeltaNetLanesName);
+    EXPECT_TRUE(plan->steps[0].group.empty());
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, Device());
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+    ASSERT_FALSE(lowered->plan.steps.empty());
+    EXPECT_EQ(lowered->plan.steps[0].implementation, kg::kGatedDeltaNetLanesName);
+  }
+
+  // 2. s = 128, tokens = 8, scalar gate -> selects columns directly
+  {
+    auto [graph, q] = build_graph(128, 8, 4, 1);
+    const co::GraphBuildIO io{graph, graph.inputs(), graph.outputs(), {}};
+    const auto plan = pl::Plan(graph.Clone(), registry, Gb10(), {});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    ASSERT_GE(plan->steps.size(), 1U);
+    EXPECT_EQ(registry.at(plan->steps[0].implementation).name, kg::kGatedDeltaNetColumnsName);
+    EXPECT_TRUE(plan->steps[0].group.empty());
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, Device());
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+    ASSERT_FALSE(lowered->plan.steps.empty());
+    EXPECT_EQ(lowered->plan.steps[0].implementation, kg::kGatedDeltaNetColumnsName);
+  }
+
+  // 3. s = 128, tokens = 24, scalar gate with root_alignment = 4 -> lanes rejects, selects columns
+  {
+    auto [graph, q] = build_graph(128, 24, 4, 1);
+    pl::PlanOptions opts;
+    const std::array facts{pl::RootAlignmentFact{q, 4}};
+    opts.root_alignment = pl::GraphRootAlignments(graph, facts);
+    const co::GraphBuildIO io{graph, graph.inputs(), graph.outputs(), {}};
+    const auto plan = pl::Plan(graph.Clone(), registry, Gb10(), {}, opts);
+    ASSERT_TRUE(plan) << plan.error().detail;
+    ASSERT_GE(plan->steps.size(), 1U);
+    EXPECT_EQ(registry.at(plan->steps[0].implementation).name, kg::kGatedDeltaNetColumnsName);
+    EXPECT_TRUE(plan->steps[0].group.empty());
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, Device());
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+    ASSERT_FALSE(lowered->plan.steps.empty());
+    EXPECT_EQ(lowered->plan.steps[0].implementation, kg::kGatedDeltaNetColumnsName);
+  }
+
+  // 4. s = 64, tokens = 24, scalar gate -> lanes and columns reject, selects upstream
+  // ggml.gated_delta_net
+  {
+    auto [graph, q] = build_graph(64, 24, 4, 1);
+    const co::GraphBuildIO io{graph, graph.inputs(), graph.outputs(), {}};
+    const auto plan = pl::Plan(graph.Clone(), registry, Gb10(), {});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    ASSERT_GE(plan->steps.size(), 1U);
+    EXPECT_EQ(registry.at(plan->steps[0].implementation).name, kg::kGatedDeltaNetName);
+    EXPECT_TRUE(plan->steps[0].group.empty());
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, Device());
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+    ASSERT_FALSE(lowered->plan.steps.empty());
+    EXPECT_EQ(lowered->plan.steps[0].implementation, kg::kGatedDeltaNetName);
+  }
+
+  // 5. s = 128, tokens = 24, vector gate [128, heads, tokens, 1] -> selects upstream
+  // ggml.gated_delta_net
+  {
+    auto [graph, q] = build_graph(128, 24, 4, 128);
+    const co::GraphBuildIO io{graph, graph.inputs(), graph.outputs(), {}};
+    const auto plan = pl::Plan(graph.Clone(), registry, Gb10(), {});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    ASSERT_GE(plan->steps.size(), 1U);
+    EXPECT_EQ(registry.at(plan->steps[0].implementation).name, kg::kGatedDeltaNetName);
+    EXPECT_TRUE(plan->steps[0].group.empty());
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, Device());
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+    ASSERT_FALSE(lowered->plan.steps.empty());
+    EXPECT_EQ(lowered->plan.steps[0].implementation, kg::kGatedDeltaNetName);
+  }
+
+  // 6. s = 96, tokens = 4, scalar gate -> all reject, decomposes via
+  // DecomposePrimitiveGatedDeltaNet
+  {
+    auto [graph, q] = build_graph(96, 4, 4, 1);
+    const co::GraphBuildIO io{graph, graph.inputs(), graph.outputs(), {}};
+    const auto plan = pl::Plan(graph.Clone(), registry, Gb10(), {});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    ASSERT_GE(plan->steps.size(), 1U);
+    EXPECT_NE(registry.at(plan->steps[0].implementation).name, kg::kGatedDeltaNetLanesName);
+    EXPECT_NE(registry.at(plan->steps[0].implementation).name, kg::kGatedDeltaNetColumnsName);
+    EXPECT_NE(registry.at(plan->steps[0].implementation).name, kg::kGatedDeltaNetName);
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, Device());
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+  }
+
+  // 7. Verify strict AcceptsGatedDelta checks:
+  {
+    const auto* cap = kg::CapabilityOf(kg::kGatedDeltaNetName);
+    ASSERT_NE(cap, nullptr);
+    const std::array valid_ops{
+        ex::OperandFormat{.operand = 0,
+                          .encoding = Encoding::kF32,
+                          .layout = Layout::kDense,
+                          .ne = {128, 4, 8, 1},
+                          .memory = ex::OperandMemory{.nb = {4, 512, 2048, 16384}}},
+        ex::OperandFormat{.operand = 1,
+                          .encoding = Encoding::kF32,
+                          .layout = Layout::kDense,
+                          .ne = {128, 4, 8, 1},
+                          .memory = ex::OperandMemory{.nb = {4, 512, 2048, 16384}}},
+        ex::OperandFormat{.operand = 2,
+                          .encoding = Encoding::kF32,
+                          .layout = Layout::kDense,
+                          .ne = {128, 4, 8, 1},
+                          .memory = ex::OperandMemory{.nb = {4, 512, 2048, 16384}}},
+        ex::OperandFormat{.operand = 3,
+                          .encoding = Encoding::kF32,
+                          .layout = Layout::kDense,
+                          .ne = {1, 4, 8, 1},
+                          .memory = ex::OperandMemory{.nb = {4, 4, 16, 128}}},
+        ex::OperandFormat{.operand = 4,
+                          .encoding = Encoding::kF32,
+                          .layout = Layout::kDense,
+                          .ne = {1, 4, 8, 1},
+                          .memory = ex::OperandMemory{.nb = {4, 4, 16, 128}}},
+        ex::OperandFormat{.operand = 5,
+                          .encoding = Encoding::kF32,
+                          .layout = Layout::kDense,
+                          .ne = {128, 128, 4, 1},
+                          .memory = ex::OperandMemory{.nb = {4, 512, 65536, 262144}}},
+        ex::OperandFormat{.operand = ex::kOutputOperand,
+                          .encoding = Encoding::kF32,
+                          .layout = Layout::kDense,
+                          .ne = {128, 4, 8, 1},
+                          .memory = ex::OperandMemory{.nb = {4, 512, 2048, 16384}}},
+        ex::OperandFormat{.operand = ex::kOutputOperand + 1,
+                          .encoding = Encoding::kF32,
+                          .layout = Layout::kDense,
+                          .ne = {128, 128, 4, 1},
+                          .memory = ex::OperandMemory{.nb = {4, 512, 65536, 262144}}}};
+    EXPECT_TRUE(cap->accepts(ex::CapabilityQuery{
+        .op = ir::Primitive(ir::Op::kGatedDeltaNet), .operands = valid_ops, .arch = kGb10}));
+
+    // Beta broadcast is rejected:
+    auto bcast_ops = valid_ops;
+    bcast_ops[4].ne = {1, 1, 8, 1};
+    EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+        .op = ir::Primitive(ir::Op::kGatedDeltaNet), .operands = bcast_ops, .arch = kGb10}));
+
+    // 1D state is rejected:
+    auto flat_state_ops = valid_ops;
+    flat_state_ops[5].ne = {128 * 128 * 4, 1, 1, 1};
+    EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+        .op = ir::Primitive(ir::Op::kGatedDeltaNet), .operands = flat_state_ops, .arch = kGb10}));
+
+    // q and k stride mismatch is rejected:
+    auto stride_mismatch_ops = valid_ops;
+    stride_mismatch_ops[1].memory->nb[1] = 1024;
+    EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{.op = ir::Primitive(ir::Op::kGatedDeltaNet),
+                                                  .operands = stride_mismatch_ops,
+                                                  .arch = kGb10}));
+
+    // Strided byte span overflow is rejected:
+    auto overflow_ops = valid_ops;
+    overflow_ops[0].memory->nb[3] =
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) - 10;
+    EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+        .op = ir::Primitive(ir::Op::kGatedDeltaNet), .operands = overflow_ops, .arch = kGb10}));
+  }
+}
+
+TEST(GgmlLowerQwen38Test, GdnConvSsmConvStepAndNormGateCapabilitiesAndFallbacks) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  using llmp::ir::FusedKind;
+  using llmp::ir::Op;
+
+  const auto registry = PlanningRegistry();
+  const pl::StepShape shape{};
+  const kn::Addresses addresses{};
+
+  // 1. SsmConv:
+  {
+    const auto* cap = kg::CapabilityOf(kg::kSsmConvName);
+    ASSERT_NE(cap, nullptr);
+    const std::array valid_ops{ex::OperandFormat{.operand = 0,
+                                                 .encoding = Encoding::kF32,
+                                                 .layout = Layout::kDense,
+                                                 .ne = {11, 128, 1, 1}},
+                               ex::OperandFormat{.operand = 1,
+                                                 .encoding = Encoding::kF32,
+                                                 .layout = Layout::kDense,
+                                                 .ne = {4, 128, 1, 1}},
+                               ex::OperandFormat{.operand = ex::kOutputOperand,
+                                                 .encoding = Encoding::kF32,
+                                                 .layout = Layout::kDense,
+                                                 .ne = {128, 8, 1, 1}}};
+    EXPECT_TRUE(cap->accepts(ex::CapabilityQuery{
+        .op = ir::Primitive(Op::kSsmConv), .operands = valid_ops, .arch = kGb10}));
+
+    // conv = 6 (not in {3,4,5,9,15}):
+    auto conv6_ops = valid_ops;
+    conv6_ops[1].ne = {6, 128, 1, 1};
+    conv6_ops[0].ne = {13, 128, 1, 1};
+    EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+        .op = ir::Primitive(Op::kSsmConv), .operands = conv6_ops, .arch = kGb10}));
+
+    // channels = 64 (not a multiple of 128):
+    auto chan64_ops = valid_ops;
+    chan64_ops[0].ne = {11, 64, 1, 1};
+    chan64_ops[1].ne = {4, 64, 1, 1};
+    chan64_ops[2].ne = {64, 8, 1, 1};
+    EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+        .op = ir::Primitive(Op::kSsmConv), .operands = chan64_ops, .arch = kGb10}));
+
+    // Non-packed output:
+    auto nonpacked_out_ops = valid_ops;
+    nonpacked_out_ops[2].memory =
+        ex::OperandMemory{.nb = {sizeof(float), 256 * sizeof(float), 256 * 8 * sizeof(float),
+                                 256 * 8 * sizeof(float)}};
+    EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+        .op = ir::Primitive(Op::kSsmConv), .operands = nonpacked_out_ops, .arch = kGb10}));
+
+    // Decomposes and lowers:
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({13, 128, 1, 1})));
+    const auto w = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({6, 128, 1, 1})));
+    b.Output(b.SsmConv(x, w));
+    auto graph = std::move(b).Finish().value();
+    const co::GraphBuildIO io{graph, graph.inputs(), graph.outputs(), {}};
+    const auto plan = pl::Plan(graph.Clone(), registry, Gb10(), {});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    EXPECT_NE(registry.at(plan->steps[0].implementation).name, kg::kSsmConvName);
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, Device());
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+  }
+
+  // 2. GdnConv:
+  {
+    const auto* cap = kg::CapabilityOf(kg::kGdnConvName);
+    ASSERT_NE(cap, nullptr);
+    const ir::GdnConvParams valid_p{.eps = 1e-5F, .scale = 1.0F, .qk_channels = 128, .head = 128};
+    const auto valid_p_bytes = ir::ToBytes(valid_p);
+    const std::array valid_ops{ex::OperandFormat{.operand = 0,
+                                                 .encoding = Encoding::kF32,
+                                                 .layout = Layout::kDense,
+                                                 .ne = {128, 8, 1, 1}},
+                               ex::OperandFormat{.operand = 1,
+                                                 .encoding = Encoding::kF32,
+                                                 .layout = Layout::kDense,
+                                                 .ne = {3 * 128, 1, 1, 1}},
+                               ex::OperandFormat{.operand = 2,
+                                                 .encoding = Encoding::kF32,
+                                                 .layout = Layout::kDense,
+                                                 .ne = {4, 128, 1, 1}},
+                               ex::OperandFormat{.operand = ex::kOutputOperand,
+                                                 .encoding = Encoding::kF32,
+                                                 .layout = Layout::kDense,
+                                                 .ne = {128, 8, 1, 1}}};
+    EXPECT_TRUE(cap->accepts(ex::CapabilityQuery{.op = ir::Fused(FusedKind::kGdnConv),
+                                                 .operands = valid_ops,
+                                                 .arch = kGb10,
+                                                 .params = valid_p_bytes}));
+
+    // head = 64:
+    const ir::GdnConvParams head64_p{.eps = 1e-5F, .scale = 1.0F, .qk_channels = 64, .head = 64};
+    const auto head64_bytes = ir::ToBytes(head64_p);
+    EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{.op = ir::Fused(FusedKind::kGdnConv),
+                                                  .operands = valid_ops,
+                                                  .arch = kGb10,
+                                                  .params = head64_bytes}));
+
+    // Decomposes and lowers:
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 8, 1, 1})));
+    const auto hist = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({3 * 128, 1, 1, 1})));
+    const auto w = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({4, 128, 1, 1})));
+    b.Output(b.Fused(FusedKind::kGdnConv, std::array{x, hist, w}, head64_p)[0]);
+    auto graph = std::move(b).Finish().value();
+    const co::GraphBuildIO io{graph, graph.inputs(), graph.outputs(), {}};
+    const auto plan = pl::Plan(graph.Clone(), registry, Gb10(), {});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    EXPECT_NE(registry.at(plan->steps[0].implementation).name, kg::kGdnConvName);
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, Device());
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+  }
+
+  // 3. GdnStep:
+  {
+    const auto* cap = kg::CapabilityOf(kg::kGdnStepName);
+    ASSERT_NE(cap, nullptr);
+    const ir::GdnStepParams valid_p{.write = false};
+    const auto valid_p_bytes = ir::ToBytes(valid_p);
+    const std::array valid_ops{
+        ex::OperandFormat{.operand = 0,
+                          .encoding = Encoding::kF32,
+                          .layout = Layout::kDense,
+                          .ne = {128, 4, 8, 1}},
+        ex::OperandFormat{.operand = 1,
+                          .encoding = Encoding::kF32,
+                          .layout = Layout::kDense,
+                          .ne = {128, 4, 8, 1}},
+        ex::OperandFormat{.operand = 2,
+                          .encoding = Encoding::kF32,
+                          .layout = Layout::kDense,
+                          .ne = {128, 4, 8, 1}},
+        ex::OperandFormat{
+            .operand = 3, .encoding = Encoding::kF32, .layout = Layout::kDense, .ne = {1, 4, 8, 1}},
+        ex::OperandFormat{
+            .operand = 4, .encoding = Encoding::kF32, .layout = Layout::kDense, .ne = {1, 4, 8, 1}},
+        ex::OperandFormat{.operand = 5,
+                          .encoding = Encoding::kF32,
+                          .layout = Layout::kDense,
+                          .ne = {128, 128, 4, 1}},
+        ex::OperandFormat{.operand = ex::kOutputOperand,
+                          .encoding = Encoding::kF32,
+                          .layout = Layout::kDense,
+                          .ne = {128, 4, 8, 1}}};
+    EXPECT_TRUE(cap->accepts(ex::CapabilityQuery{.op = ir::Fused(FusedKind::kGdnStep),
+                                                 .operands = valid_ops,
+                                                 .arch = kGb10,
+                                                 .params = valid_p_bytes}));
+
+    // s = 64:
+    auto s64_ops = valid_ops;
+    s64_ops[0].ne = {64, 4, 8, 1};
+    s64_ops[1].ne = {64, 4, 8, 1};
+    s64_ops[2].ne = {64, 4, 8, 1};
+    s64_ops[5].ne = {64, 64, 4, 1};
+    s64_ops[6].ne = {64, 4, 8, 1};
+    EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{.op = ir::Fused(FusedKind::kGdnStep),
+                                                  .operands = s64_ops,
+                                                  .arch = kGb10,
+                                                  .params = valid_p_bytes}));
+
+    // State elements != 128 * 128 * heads:
+    auto bad_st_ops = valid_ops;
+    bad_st_ops[5].ne = {128, 128, 2, 1};
+    EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{.op = ir::Fused(FusedKind::kGdnStep),
+                                                  .operands = bad_st_ops,
+                                                  .arch = kGb10,
+                                                  .params = valid_p_bytes}));
+
+    // Non-packed state:
+    auto nonpacked_st_ops = valid_ops;
+    nonpacked_st_ops[5].memory =
+        ex::OperandMemory{.nb = {sizeof(float), 256 * sizeof(float), 256 * 128 * sizeof(float),
+                                 256 * 128 * 4 * sizeof(float)}};
+    EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{.op = ir::Fused(FusedKind::kGdnStep),
+                                                  .operands = nonpacked_st_ops,
+                                                  .arch = kGb10,
+                                                  .params = valid_p_bytes}));
+
+    // q and k stride mismatch:
+    auto qk_mismatch = valid_ops;
+    qk_mismatch[0].memory =
+        ex::OperandMemory{.nb = {sizeof(float), 128 * sizeof(float), 128 * 4 * sizeof(float),
+                                 128 * 4 * 8 * sizeof(float)}};
+    qk_mismatch[1].memory =
+        ex::OperandMemory{.nb = {sizeof(float), 256 * sizeof(float), 256 * 4 * sizeof(float),
+                                 256 * 4 * 8 * sizeof(float)}};
+    EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{.op = ir::Fused(FusedKind::kGdnStep),
+                                                  .operands = qk_mismatch,
+                                                  .arch = kGb10,
+                                                  .params = valid_p_bytes}));
+
+    // Stateless lowering refuses GdnStep when write == true:
+    {
+      const ir::GdnStepParams write_p{.write = true};
+      ir::Builder wb;
+      wb.SetOwner(0);
+      const auto wq = wb.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 4, 8, 1})));
+      const auto wk = wb.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 4, 8, 1})));
+      const auto wv = wb.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 4, 8, 1})));
+      const auto wg = wb.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({1, 4, 8, 1})));
+      const auto wbeta = wb.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({1, 4, 8, 1})));
+      const auto wstate = wb.State(ir::Dense(Encoding::kF32, ir::ShapeOf({128 * 128 * 4, 1, 1, 1})),
+                                   ir::StateRef{.tensor = 0});
+      const auto widx = wb.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({1, 1, 1, 1})));
+      const auto wouts =
+          wb.Fused(FusedKind::kGdnStep, std::array{wq, wk, wv, wg, wbeta, wstate, widx}, write_p);
+      wb.Output(wouts[0]);
+      wb.Output(wouts[1]);
+      auto wgraph = std::move(wb).Finish();
+      ASSERT_TRUE(wgraph.has_value()) << wgraph.error().detail;
+      const co::GraphBuildIO wio{*wgraph, wgraph->inputs(), wgraph->outputs(), {}};
+      const auto wplan = pl::Plan(wgraph->Clone(), registry, Gb10(), {});
+      ASSERT_TRUE(wplan) << wplan.error().detail;
+      auto wlowered = kg::LowerStep({*wplan, wio, addresses}, registry, Device());
+      EXPECT_FALSE(wlowered.has_value());
+    }
+
+    // Decomposes via DecomposeGdnStep to Op::kGatedDeltaNet (ggml.gated_delta_net):
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto q = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 4, 8, 1})));
+    const auto k = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 4, 8, 1})));
+    const auto v = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 4, 8, 1})));
+    const auto g = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({1, 4, 8, 1})));
+    const auto beta = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({1, 4, 8, 1})));
+    const auto state = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 64, 4, 1})));
+    b.Output(b.Fused(FusedKind::kGdnStep, std::array{q, k, v, g, beta, state}, valid_p)[0]);
+    auto graph = std::move(b).Finish().value();
+    const co::GraphBuildIO io{graph, graph.inputs(), graph.outputs(), {}};
+    const auto plan = pl::Plan(graph.Clone(), registry, Gb10(), {});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    ASSERT_GE(plan->steps.size(), 1U);
+    EXPECT_EQ(registry.at(plan->steps[0].implementation).name, kg::kGatedDeltaNetName);
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, Device());
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+  }
+
+  // 4. NormGate:
+  {
+    const auto* cap = kg::CapabilityOf(kg::kGdnNormGateName);
+    ASSERT_NE(cap, nullptr);
+    const ir::NormGateParams valid_p{.eps = 1e-5F, .gate = ir::NormGateFn::kSilu};
+    const auto valid_p_bytes = ir::ToBytes(valid_p);
+    const std::array valid_ops{ex::OperandFormat{.operand = 0,
+                                                 .encoding = Encoding::kF32,
+                                                 .layout = Layout::kDense,
+                                                 .ne = {128, 4, 8, 1}},
+                               ex::OperandFormat{.operand = 1,
+                                                 .encoding = Encoding::kF32,
+                                                 .layout = Layout::kDense,
+                                                 .ne = {128, 1, 1, 1}},
+                               ex::OperandFormat{.operand = 2,
+                                                 .encoding = Encoding::kF32,
+                                                 .layout = Layout::kDense,
+                                                 .ne = {128, 4, 8, 1}},
+                               ex::OperandFormat{.operand = ex::kOutputOperand,
+                                                 .encoding = Encoding::kF32,
+                                                 .layout = Layout::kDense,
+                                                 .ne = {128, 4, 8, 1}}};
+    EXPECT_TRUE(cap->accepts(ex::CapabilityQuery{.op = ir::Fused(FusedKind::kNormGate),
+                                                 .operands = valid_ops,
+                                                 .arch = kGb10,
+                                                 .params = valid_p_bytes}));
+
+    // d = 64:
+    auto d64_ops = valid_ops;
+    d64_ops[0].ne = {64, 4, 8, 1};
+    d64_ops[1].ne = {64, 1, 1, 1};
+    d64_ops[2].ne = {64, 4, 8, 1};
+    d64_ops[3].ne = {64, 4, 8, 1};
+    EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{.op = ir::Fused(FusedKind::kNormGate),
+                                                  .operands = d64_ops,
+                                                  .arch = kGb10,
+                                                  .params = valid_p_bytes}));
+
+    // Decomposes and lowers:
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto o = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 4, 8, 1})));
+    const auto weight = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 1, 1, 1})));
+    const auto z = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 4, 8, 1})));
+    b.Output(b.Fused(FusedKind::kNormGate, std::array{o, weight, z}, valid_p)[0]);
+    auto graph = std::move(b).Finish().value();
+    const co::GraphBuildIO io{graph, graph.inputs(), graph.outputs(), {}};
+    const auto plan = pl::Plan(graph.Clone(), registry, Gb10(), {});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    EXPECT_NE(registry.at(plan->steps[0].implementation).name, kg::kGdnNormGateName);
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, Device());
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+  }
+}

@@ -438,9 +438,23 @@ constexpr std::array<Rule, 4> kVecQExpertsGlu = {
      {.operand = 1, .encodings = kQuantized, .layouts = kGgml},
      {.operand = 2, .encodings = kQ8_1, .layouts = kGgml},
      {.operand = 3, .encodings = kI32, .layouts = kDense}}};
-constexpr std::array<Rule, 2> kGatedDeltaRules = {
+constexpr std::array<Rule, 7> kGatedDeltaStepRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
-     {.operand = 5, .encodings = kF32, .layouts = {}}}};
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = 3, .encodings = kF32, .layouts = kDense},
+     {.operand = 4, .encodings = kF32, .layouts = kDense},
+     {.operand = 5, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 8> kGatedDeltaRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kF32, .layouts = kDense},
+     {.operand = 3, .encodings = kF32, .layouts = kDense},
+     {.operand = 4, .encodings = kF32, .layouts = kDense},
+     {.operand = 5, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut, .encodings = kF32, .layouts = kDense},
+     {.operand = kOut + 1, .encodings = kF32, .layouts = kDense}}};
 
 // kRoute's logits; kExpertReduce's (x, w, ids, scale).
 constexpr std::array<Rule, 1> kRouteLogits = kF32In;
@@ -1992,10 +2006,150 @@ bool AcceptsHcMix(const ex::CapabilityQuery& q) {
 // llmp.gdn.conv: 128-wide heads, a kernel of 4 (3 taps).
 // GGML's convolution of one sequence (past 32 tokens not whole windows, the
 // lowering pads its input, RE-032).
-bool AcceptsSsmConv(const ex::CapabilityQuery& q) { return Built(q) && Ne(q, 0, 2) <= 1; }
+bool AcceptsSsmConv(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto* x = Operand(q, 0);
+  const auto* w = Operand(q, 1);
+  const auto* out = Operand(q, kOut);
+  if (!x || !w || !out || Has(q, 2) || Has(q, kOut + 1)) return false;
+  if (x->encoding != Encoding::kF32 || x->layout != Layout::kDense ||
+      w->encoding != Encoding::kF32 || w->layout != Layout::kDense ||
+      out->encoding != Encoding::kF32 || out->layout != Layout::kDense) {
+    return false;
+  }
+  const std::uint64_t conv = w->ne[0];
+  const std::uint64_t channels = w->ne[1];
+  if (conv != 3 && conv != 4 && conv != 5 && conv != 9 && conv != 15) return false;
+  if (channels == 0 || channels % 128 != 0 || w->ne[2] != 1 || w->ne[3] != 1) return false;
+  if (x->ne[0] < conv || x->ne[1] != channels || x->ne[2] != 1 || x->ne[3] != 1) return false;
+  const std::uint64_t tokens = x->ne[0] - conv + 1;
+  if (tokens == 0 || !ShapedOperand(q, kOut, {channels, tokens, 1, 1})) return false;
+
+  const std::uint64_t padded_tokens =
+      tokens > 32 && tokens % 32 != 0 ? (tokens + 31) / 32 * 32 : tokens;
+  if (channels / 128 > 65535 || (padded_tokens + 31) / 32 > 65535) return false;
+
+  std::uint64_t x_items = 0, x_span = 0;
+  if (__builtin_add_overflow(conv - 1, padded_tokens, &x_items) ||
+      __builtin_mul_overflow(x_items, channels, &x_items) ||
+      __builtin_mul_overflow(x_items, 4ULL, &x_span) ||
+      x_span > static_cast<std::uint64_t>(INT32_MAX)) {
+    return false;
+  }
+
+  std::uint64_t w_items = 0, w_span = 0;
+  if (__builtin_mul_overflow(conv, channels, &w_items) ||
+      __builtin_mul_overflow(w_items, 4ULL, &w_span) ||
+      w_span > static_cast<std::uint64_t>(INT32_MAX)) {
+    return false;
+  }
+
+  std::uint64_t out_items = 0, out_span = 0;
+  if (__builtin_mul_overflow(channels, padded_tokens, &out_items) ||
+      __builtin_mul_overflow(out_items, 4ULL, &out_span) ||
+      out_span > static_cast<std::uint64_t>(INT32_MAX)) {
+    return false;
+  }
+
+  if (out->memory && !PackedOf(out, 4)) return false;
+  if (x->memory) {
+    if (padded_tokens == tokens) {
+      if (!PackedOf(x, 4)) return false;
+    } else {
+      if (x->memory->nb[0] != sizeof(float)) return false;
+      const std::uint64_t seqs = x->ne[2] * x->ne[3];
+      if (!PackedOf(x, 4) && seqs > 65535) return false;
+      std::uint64_t padded_width = 0, concat_plane = 0;
+      if (__builtin_add_overflow(x->ne[0], padded_tokens - tokens, &padded_width) ||
+          __builtin_mul_overflow(padded_width, channels, &concat_plane) ||
+          __builtin_mul_overflow(concat_plane, seqs, &concat_plane) ||
+          concat_plane > static_cast<std::uint64_t>(INT32_MAX) * 256ULL) {
+        return false;
+      }
+    }
+  }
+
+  for (const auto* op : {x, w, out}) {
+    if (!op->memory) continue;
+    const auto& m = *op->memory;
+    if (m.view_offset % 4 != 0 || (m.root_alignment != 0 && m.root_alignment % 4 != 0)) {
+      return false;
+    }
+    if ((op == w || op == out || (op == x && padded_tokens != tokens)) &&
+        m.nb[0] != sizeof(float)) {
+      return false;
+    }
+    std::uint64_t strided_span = sizeof(float);
+    for (std::size_t d = 0; d < 4; ++d) {
+      if (m.nb[d] % 4 != 0 || m.nb[d] > static_cast<std::uint64_t>(INT32_MAX)) return false;
+      std::uint64_t dim_span = 0;
+      if (__builtin_mul_overflow(op->ne[d] - 1, m.nb[d], &dim_span) ||
+          __builtin_add_overflow(strided_span, dim_span, &strided_span)) {
+        return false;
+      }
+    }
+    if (strided_span > static_cast<std::uint64_t>(INT32_MAX)) return false;
+  }
+  return true;
+}
+
 bool AcceptsGdnConv(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
   const auto p = ParamsOf<ir::GdnConvParams>(q);
-  return Built(q) && p && p->head == 128 && Ne(q, 2, 0) == 4;
+  const auto* x = Operand(q, 0);
+  const auto* history = Operand(q, 1);
+  const auto* weight = Operand(q, 2);
+  const auto* out = Operand(q, kOut);
+  if (!p || !x || !history || !weight || !out || Has(q, 3) || Has(q, kOut + 1)) return false;
+
+  if (p->head != 128 || p->eps < 0.0F || !std::isfinite(p->eps) || !std::isfinite(p->scale)) {
+    return false;
+  }
+  const std::uint64_t channels = x->ne[0], t = x->ne[1];
+  if (channels == 0 || channels % 128 != 0 || p->qk_channels % 128 != 0 ||
+      p->qk_channels > channels || t == 0 || t > 65535 || x->ne[2] != 1 || x->ne[3] != 1) {
+    return false;
+  }
+  std::uint64_t items = 0;
+  if (__builtin_mul_overflow(channels, t, &items) ||
+      items > static_cast<std::uint64_t>(INT32_MAX)) {
+    return false;
+  }
+  if ((x->encoding != Encoding::kF32 && x->encoding != Encoding::kBF16) ||
+      x->layout != Layout::kDense) {
+    return false;
+  }
+  if (weight->encoding != Encoding::kF32 || weight->layout != Layout::kDense ||
+      !ShapedOperand(q, 2, {4, channels, 1, 1})) {
+    return false;
+  }
+  if (out->encoding != Encoding::kF32 || out->layout != Layout::kDense ||
+      !ShapedOperand(q, kOut, {channels, t, 1, 1})) {
+    return false;
+  }
+  if (history->encoding != Encoding::kF32 || history->layout != Layout::kDense) return false;
+  std::uint64_t hist_count = 1;
+  for (const auto dim : history->ne) {
+    if (dim == 0 || __builtin_mul_overflow(hist_count, dim, &hist_count)) return false;
+  }
+  if (hist_count != 3 * channels) return false;
+
+  for (const auto* op : {x, history, weight, out}) {
+    if (!op->memory) continue;
+    const auto elem = op->encoding == Encoding::kBF16 ? 2U : 4U;
+    const auto& m = *op->memory;
+    if (m.nb[0] != elem) return false;
+    std::uint64_t stride = elem;
+    for (std::size_t d = 1; d < 4; ++d) {
+      if (__builtin_mul_overflow(stride, op->ne[d - 1], &stride) || m.nb[d] != stride) {
+        return false;
+      }
+    }
+    if (m.view_offset % elem != 0 || (m.root_alignment != 0 && m.root_alignment % elem != 0)) {
+      return false;
+    }
+  }
+  return true;
 }
 bool AcceptsGdnHistory(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::GdnHistoryParams>(q);
@@ -2039,8 +2193,88 @@ bool AcceptsGdnHistory(const ex::CapabilityQuery& q) {
 }
 // llmp.gdn.step: 128-wide heads, up to kGatedDeltaNetLanesTokens tokens.
 bool AcceptsGdnStep(const ex::CapabilityQuery& q) {
-  return Built(q) && Ne(q, 0, 0) == 128 && Ne(q, 2, 0) == 128 && Ne(q, 2, 2) >= 1 &&
-         Ne(q, 2, 2) <= static_cast<std::uint64_t>(kGatedDeltaNetLanesTokens) && Ne(q, 2, 3) == 1;
+  if (!Built(q)) return false;
+  const auto p = ParamsOf<ir::GdnStepParams>(q);
+  if (!p) return false;
+  const auto* q_op = Operand(q, 0);
+  const auto* k_op = Operand(q, 1);
+  const auto* v_op = Operand(q, 2);
+  const auto* g_op = Operand(q, 3);
+  const auto* b_op = Operand(q, 4);
+  const auto* s_op = Operand(q, 5);
+  const auto* out0 = Operand(q, kOut);
+  if (!q_op || !k_op || !v_op || !g_op || !b_op || !s_op || !out0) return false;
+  if (p->write) {
+    const auto* idx = Operand(q, 6);
+    const auto* out1 = Operand(q, kOut + 1);
+    if (!idx || (idx->encoding != Encoding::kI32 && idx->encoding != Encoding::kI64) ||
+        idx->layout != Layout::kDense || Has(q, 7) || !out1 || out1->encoding != Encoding::kF32 ||
+        out1->layout != Layout::kDense || Has(q, kOut + 2) || out1->ne != s_op->ne) {
+      return false;
+    }
+  } else {
+    if (Has(q, 6) || Has(q, kOut + 1)) return false;
+  }
+  const auto* out1 = p->write ? Operand(q, kOut + 1) : nullptr;
+
+  for (const auto* op : {q_op, k_op, v_op, g_op, b_op, s_op, out0}) {
+    if (op->encoding != Encoding::kF32 || op->layout != Layout::kDense) return false;
+  }
+  if (out1 && (out1->encoding != Encoding::kF32 || out1->layout != Layout::kDense)) return false;
+
+  const std::uint64_t s = q_op->ne[0], qk_heads = q_op->ne[1], tokens = q_op->ne[2],
+                      heads = v_op->ne[1];
+  if (s != 128 || v_op->ne[0] != 128 || qk_heads == 0 || heads == 0 || heads > 65535 ||
+      heads % qk_heads != 0 || tokens < 1 ||
+      tokens > static_cast<std::uint64_t>(kGatedDeltaNetLanesTokens) || q_op->ne[3] != 1 ||
+      v_op->ne[2] != tokens || v_op->ne[3] != 1 || k_op->ne != q_op->ne) {
+    return false;
+  }
+  if (!ShapedOperand(q, 3, {1, heads, tokens, 1}) || !ShapedOperand(q, 4, {1, heads, tokens, 1})) {
+    return false;
+  }
+  const std::uint64_t state_matrix = 128ULL * 128ULL * heads;
+  std::uint64_t state_elements = 1;
+  for (const auto dim : s_op->ne) {
+    if (dim == 0 || __builtin_mul_overflow(state_elements, dim, &state_elements)) return false;
+  }
+  if (state_elements != state_matrix) return false;
+  if (!ShapedOperand(q, kOut, {128, heads, tokens, 1})) return false;
+  if (p->write && out1->ne != s_op->ne) return false;
+
+  if (q_op->memory && k_op->memory && q_op->memory->nb != k_op->memory->nb) return false;
+
+  for (const auto* op : {q_op, k_op, v_op, g_op, b_op, s_op, out0, out1}) {
+    if (!op || !op->memory) continue;
+    const auto& m = *op->memory;
+    if (m.view_offset % 4 != 0 || (m.root_alignment != 0 && m.root_alignment % 4 != 0) ||
+        m.nb[0] != 4 || m.nb[1] % 4 != 0 || m.nb[2] % 4 != 0 || m.nb[3] % 4 != 0) {
+      return false;
+    }
+  }
+  for (const auto* op : {g_op, b_op, s_op, out0, out1}) {
+    if (op && op->memory && !PackedOf(op, 4)) {
+      return false;
+    }
+  }
+  for (const auto* op : {q_op, k_op, v_op}) {
+    if (!op || !op->memory) continue;
+    const auto& m = *op->memory;
+    if (m.nb[2] / 4 > static_cast<std::uint64_t>(INT32_MAX)) return false;
+    std::uint64_t extent = 4;
+    for (std::size_t d = 0; d < 4; ++d) {
+      if (m.nb[d] > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return false;
+      }
+      std::uint64_t step = 0;
+      if (__builtin_mul_overflow(op->ne[d] - 1, m.nb[d], &step) ||
+          __builtin_add_overflow(extent, step, &extent) ||
+          extent > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 // llmp.gdn.gates: independent pointwise rows, two F32 output views.
 bool AcceptsGdnGates(const ex::CapabilityQuery& q) {
@@ -2061,14 +2295,180 @@ bool AcceptsGdnGates(const ex::CapabilityQuery& q) {
   return true;
 }
 bool AcceptsGdnNormGate(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
   const auto p = ParamsOf<ir::NormGateParams>(q);
-  return Built(q) && p &&
-         (p->gate == ir::NormGateFn::kSigmoid || p->gate == ir::NormGateFn::kSilu) &&
-         Ne(q, 0, 0) == 128 && Ne(q, 0, 3) <= 1;
+  const auto* o = Operand(q, 0);
+  const auto* weight = Operand(q, 1);
+  const auto* z = Operand(q, 2);
+  const auto* out = Operand(q, kOut);
+  if (!p || !o || !weight || !z || !out || Has(q, 3) || Has(q, kOut + 1)) return false;
+
+  if ((p->gate != ir::NormGateFn::kSigmoid && p->gate != ir::NormGateFn::kSilu) ||
+      !std::isfinite(p->eps) || p->eps < 0.0F) {
+    return false;
+  }
+  const std::uint64_t d = o->ne[0], heads = o->ne[1], t = o->ne[2];
+  if (d != 128 || heads == 0 || t == 0 || o->ne[3] != 1) return false;
+  std::uint64_t rows = 0, k = 0;
+  if (__builtin_mul_overflow(heads, t, &rows) || rows > static_cast<std::uint64_t>(INT32_MAX) ||
+      __builtin_mul_overflow(d, heads, &k)) {
+    return false;
+  }
+  if (o->encoding != Encoding::kF32 || o->layout != Layout::kDense) return false;
+  if (weight->encoding != Encoding::kF32 || weight->layout != Layout::kDense ||
+      !ShapedOperand(q, 1, {128, 1, 1, 1})) {
+    return false;
+  }
+  if ((z->encoding != Encoding::kF32 && z->encoding != Encoding::kBF16) ||
+      z->layout != Layout::kDense ||
+      (!ShapedOperand(q, 2, {128, heads, t, 1}) && !ShapedOperand(q, 2, {k, t, 1, 1}))) {
+    return false;
+  }
+  if ((out->encoding != Encoding::kF32 && out->encoding != Encoding::kBF16) ||
+      out->layout != Layout::kDense || !ShapedOperand(q, kOut, {128, heads, t, 1})) {
+    return false;
+  }
+  for (const auto* op : {o, weight, z, out}) {
+    if (!op->memory) continue;
+    const auto elem = op->encoding == Encoding::kBF16 ? 2U : 4U;
+    const auto& m = *op->memory;
+    if (m.nb[0] != elem) return false;
+    std::uint64_t stride = elem;
+    for (std::size_t axis = 1; axis < 4; ++axis) {
+      if (__builtin_mul_overflow(stride, op->ne[axis - 1], &stride) || m.nb[axis] != stride) {
+        return false;
+      }
+    }
+    if (m.view_offset % elem != 0 || (m.root_alignment != 0 && m.root_alignment % elem != 0)) {
+      return false;
+    }
+  }
+  return true;
 }
-// GGML's gated delta rule (upstream's or llmpalooza's column-blocked
-// kernels, which the planner picks by shape): one sequence.
-bool AcceptsGatedDelta(const ex::CapabilityQuery& q) { return Built(q) && Ne(q, 2, 3) <= 1; }
+
+bool AcceptsGatedDelta(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto* q_op = Operand(q, 0);
+  const auto* k_op = Operand(q, 1);
+  const auto* v_op = Operand(q, 2);
+  const auto* g_op = Operand(q, 3);
+  const auto* b_op = Operand(q, 4);
+  const auto* s_op = Operand(q, 5);
+  const auto* out0 = Operand(q, kOut);
+  const auto* out1 = Operand(q, kOut + 1);
+  if (!q_op || !k_op || !v_op || !g_op || !b_op || !s_op || !out0 || !out1 || Has(q, 6) ||
+      Has(q, kOut + 2)) {
+    return false;
+  }
+  for (const auto* op : {q_op, k_op, v_op, g_op, b_op, s_op, out0, out1}) {
+    if (op->encoding != Encoding::kF32 || op->layout != Layout::kDense) return false;
+  }
+  const std::uint64_t s = q_op->ne[0], hk = q_op->ne[1], tokens = q_op->ne[2], seqs = q_op->ne[3],
+                      heads = v_op->ne[1];
+  if ((s != 16 && s != 32 && s != 64 && s != 128) || hk == 0 || heads == 0 || tokens == 0 ||
+      seqs != 1) {
+    return false;
+  }
+  if (v_op->ne[0] != s || v_op->ne[2] != tokens || v_op->ne[3] != seqs || k_op->ne != q_op->ne ||
+      heads % hk != 0) {
+    return false;
+  }
+  if ((g_op->ne[0] != 1 && g_op->ne[0] != s) || g_op->ne[1] != heads || g_op->ne[2] != tokens ||
+      g_op->ne[3] != seqs) {
+    return false;
+  }
+  if (!ShapedOperand(q, 4, {1, heads, tokens, seqs})) {
+    return false;
+  }
+  if (!ShapedOperand(q, 5, {s, s, heads, seqs}) ||
+      !ShapedOperand(q, kOut, {s, heads, tokens, seqs}) ||
+      !ShapedOperand(q, kOut + 1, {s, s, heads, seqs})) {
+    return false;
+  }
+  if (heads > static_cast<std::uint64_t>(INT32_MAX) ||
+      tokens > static_cast<std::uint64_t>(UINT32_MAX)) {
+    return false;
+  }
+  std::uint64_t total_t = 0, total_vals = 0;
+  if (__builtin_add_overflow(tokens, s, &total_t) ||
+      __builtin_mul_overflow(s, heads, &total_vals) ||
+      __builtin_mul_overflow(total_vals, total_t, &total_vals) ||
+      total_vals > static_cast<std::uint64_t>(INT64_MAX) / sizeof(float)) {
+    return false;
+  }
+
+  if (q_op->memory && k_op->memory && q_op->memory->nb != k_op->memory->nb) return false;
+
+  for (const auto* op : {q_op, k_op, v_op}) {
+    if (!op->memory) continue;
+    const auto& m = *op->memory;
+    if (m.nb[0] != 4 || m.nb[1] % 4 != 0 || m.nb[2] % 4 != 0 || m.nb[3] % 4 != 0 ||
+        m.view_offset % 4 != 0 || (m.root_alignment != 0 && m.root_alignment % 4 != 0)) {
+      return false;
+    }
+  }
+  for (const auto* op : {g_op, b_op, s_op, out0, out1}) {
+    if (!op->memory) continue;
+    const auto& m = *op->memory;
+    if (!PackedOf(op, 4) || m.view_offset % 4 != 0 ||
+        (m.root_alignment != 0 && m.root_alignment % 4 != 0)) {
+      return false;
+    }
+  }
+  for (const auto* op : {q_op, k_op, v_op, g_op, b_op, s_op, out0, out1}) {
+    if (!op || !op->memory) continue;
+    const auto& m = *op->memory;
+    std::uint64_t extent = 4;
+    for (std::size_t d = 0; d < 4; ++d) {
+      if (m.nb[d] > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return false;
+      }
+      std::uint64_t step = 0;
+      if (__builtin_mul_overflow(op->ne[d] - 1, m.nb[d], &step) ||
+          __builtin_add_overflow(extent, step, &extent) ||
+          extent > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool AcceptsGatedDeltaColumns(const ex::CapabilityQuery& q) {
+  if (!AcceptsGatedDelta(q)) return false;
+  const auto* q_op = Operand(q, 0);
+  const auto* v_op = Operand(q, 2);
+  const auto* g_op = Operand(q, 3);
+  const auto* b_op = Operand(q, 4);
+  return q_op->ne[0] == 128 && g_op->ne[0] == 1 && b_op->ne == g_op->ne && v_op->ne[1] <= 65535 &&
+         q_op->ne[2] <= static_cast<std::uint64_t>(INT32_MAX);
+}
+
+bool AcceptsGatedDeltaLanes(const ex::CapabilityQuery& q) {
+  if (!AcceptsGatedDeltaColumns(q)) return false;
+  const auto* q_op = Operand(q, 0);
+  const auto* k_op = Operand(q, 1);
+  const auto* v_op = Operand(q, 2);
+  const auto* s_op = Operand(q, 5);
+  const auto* out0 = Operand(q, kOut);
+  const auto* out1 = Operand(q, kOut + 1);
+  if (v_op->ne[2] <= static_cast<std::uint64_t>(kGatedDeltaNetLanesTokens)) return false;
+
+  for (const auto* op : {q_op, k_op, v_op}) {
+    if (op->memory && (op->memory->nb[1] % 16 != 0 || op->memory->nb[2] % 16 != 0)) {
+      return false;
+    }
+  }
+  for (const auto* op : {q_op, k_op, v_op, s_op, out0, out1}) {
+    if (op->memory) {
+      const auto& m = *op->memory;
+      if (m.view_offset % 16 != 0 || (m.root_alignment != 0 && m.root_alignment % 16 != 0)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
 // llmp.qsa.prep: the interleaved multi-section rotation of 64 dimensions,
 // heads of whole warps from 64 to 512 values.
 bool QsaRope(const ir::RopeParams& r) {
@@ -2946,7 +3346,6 @@ constexpr ir::OpKey P(Op op) { return ir::Primitive(op); }
 constexpr ir::OpKey F(FusedKind kind) { return ir::Fused(kind); }
 
 constexpr std::string_view kMulMatGroup = "ggml.mul_mat";
-constexpr std::string_view kGatedDeltaGroup = "ggml.gated_delta_net";
 // The IR implementations whose nodes launch several of the module's steps,
 // or a step named otherwise (Capability::launches).
 constexpr std::string_view kQsaAttentionName = "llmp.qsa.topk_attn";
@@ -3337,7 +3736,7 @@ const std::array kEntries = {
           "; selectable for the build's SASS architectures: heads of 128, a kernel of 4"},
     Entry{kGdnHistoryName, Cap(F(FusedKind::kGdnHistory), kRowsRules, &AcceptsGdnHistory, true),
           "; positive representable F32/BF16 rows and U32 taps; old history for short chunks"},
-    Entry{kGdnStepName, Cap(F(FusedKind::kGdnStep), kGatedDeltaRules, &AcceptsGdnStep, false),
+    Entry{kGdnStepName, Cap(F(FusedKind::kGdnStep), kGatedDeltaStepRules, &AcceptsGdnStep, false),
           "; selectable for the build's SASS architectures: heads of 128, up to 16 tokens"},
     Entry{kGdnGatesName, Cap(F(FusedKind::kGdnGates), kHcNormRules, &AcceptsGdnGates, true),
           "; selectable for the build's SASS architectures: positive heads/rows, representable F32 "
@@ -3345,16 +3744,17 @@ const std::array kEntries = {
     Entry{kGdnNormGateName, Cap(F(FusedKind::kNormGate), kNormGateRules, &AcceptsGdnNormGate, true),
           "; selectable for the build's SASS architectures: heads of 128"},
     Entry{kGatedDeltaNetName,
-          Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsGatedDelta, false, kGatedDeltaGroup),
-          kBuilt},
+          Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsGatedDelta, false),
+          "; selectable for the build's SASS architectures: one sequence, heads of 16, 32, 64 or "
+          "128 within launcher grid and stride bounds"},
     Entry{kGatedDeltaNetColumnsName,
-          Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsGatedDelta, false, kGatedDeltaGroup,
-              1),
-          kBuilt},
+          Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsGatedDeltaColumns, false, {}, 1),
+          "; selectable for the build's SASS architectures: one sequence of 128-wide heads and a "
+          "scalar gate within column-blocked grid bounds"},
     Entry{kGatedDeltaNetLanesName,
-          Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsGatedDelta, false, kGatedDeltaGroup,
-              2),
-          kBuilt},
+          Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsGatedDeltaLanes, false, {}, 2),
+          "; selectable for the build's SASS architectures: one sequence of 128-wide heads, a "
+          "scalar gate, past 16 tokens with 16-byte aligned operands and strides"},
     Entry{kQsaPrepName,
           Cap(F(FusedKind::kRmsNormMulRope), kNormMulRope, &AcceptsQsaPrep, true, {}, 1),
           "; selectable for the build's SASS architectures: the interleaved multi-section "

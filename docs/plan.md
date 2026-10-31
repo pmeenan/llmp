@@ -641,18 +641,24 @@ D-122).
         qualified 16,384-column F16/F32 kernels and guarding expert-combine
         co-emission with `Dsv4HcPostExpertsFits` and single-reader ownership.
         All 194 focused tests across five suites, ten legacy A/B/A screens (one
-        drift repeat) and independent review/repair verification pass; U7a
-        remains open.
+        drift repeat) and independent review/repair verification pass.
+        The GDN capability classification and sub-selection slice moves
+        `ggml.gated_delta_net.lanes`, `ggml.gated_delta_net.columns` and
+        `ggml.gated_delta_net` out of `lower.cc`'s group sub-selection into
+        separate capability entries, tightens `AcceptsGdnConv`,
+        `AcceptsSsmConv`, `AcceptsGdnStep`, `AcceptsNormGate` and
+        `AcceptsGatedDelta` against their validator bounds so unsupported shapes
+        and strides fall back cleanly to primitive decomposition, and passes all
+        168 focused tests across five suites and independent review/repair
+        verification; U7a remains open.
         Remaining kernels: QSA attention-head sizes, whole-weight output-A
         regrouping and fused encodings, owner-attention dynamic carriers and
         runtime head sizes; move
-        `lower.cc`'s shape-literal sub-selections into capabilities as
+        `lower.cc`'s remaining shape-literal sub-selections into capabilities as
         separate implementations so plans and plan keys show them; merge or
         select by capability the ops with one kernel per family (`kRoute`,
         `kMoeCombine`, `kRmsNormMulRope`, the two HC sets); rename the
-        family-named kernel files and implementation IDs. Classify the remaining
-        GDN width/kernel-specific recipes against their primitive fallback
-        before adding the U7b lint.
+        family-named kernel files and implementation IDs.
       - **U7b:** a boundary-style lint rejecting model-dimension literals
         in `capabilities.cc`, `lower.cc` and kernel sources (an allowlist
         for hardware and algorithm constants), and "a fast path gated on one

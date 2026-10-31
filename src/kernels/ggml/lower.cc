@@ -3740,11 +3740,6 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
       auto name = attention(node, s);
       if (!name) return std::unexpected(name.error());
       if (auto e = emit(*name, {node}, one); !e) return e;
-    } else if (s.group == "ggml.gated_delta_net") {
-      const auto name = GatedDeltaNetLanesFits(node)     ? kGatedDeltaNetLanesName
-                        : GatedDeltaNetColumnsFits(node) ? kGatedDeltaNetColumnsName
-                                                         : kGatedDeltaNetName;
-      if (auto e = emit(name, {node}, one); !e) return e;
     } else
       return Refused(std::format("unresolved selected group {}", s.group));
   }
@@ -4468,6 +4463,8 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
       ggml_tensor* t = ggml_view_3d(c_, conv, conv->ne[0], nt, conv->ne[2], conv->nb[1],
                                     conv->nb[1] * static_cast<std::size_t>(nt), 0);
       for (ggml_tensor* g : {first, copy, wide, conv, t}) Node(g, id);
+      if (auto m = Matches(p_.tensor(n.out[0]), t, ir::OpKeyName(n.key)); !m)
+        return std::unexpected(m.error());
       made_.at(n.out[0].v) = t;
       placed_root_[n.out[0].v] = conv;
       Inside(copy, n.out[0], Round(ggml_nbytes(conv), 256));
@@ -4493,6 +4490,10 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
                                         ggml_row_size(result->type, d * hv * nt));
       Node(attn, id);
       Node(state, id);
+      if (auto m = Matches(p_.tensor(n.out[0]), attn, ir::OpKeyName(n.key)); !m)
+        return std::unexpected(m.error());
+      if (auto m = Matches(p_.tensor(n.out[1]), state, ir::OpKeyName(n.key)); !m)
+        return std::unexpected(m.error());
       made_.at(n.out[0].v) = attn;
       made_.at(n.out[1].v) = state;
       placed_root_[n.out[0].v] = result;
@@ -5684,6 +5685,25 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         return planned_implementation(graph, n) == kHcCombineName;
       if (n.key == ir::Fused(FusedKind::kGdnGates))
         return planned_implementation(graph, n) == kGdnGatesName;
+      if (n.key == ir::Fused(FusedKind::kGdnConv)) {
+        if (&graph == &g_) return true;
+        return planned_implementation(graph, n) == kGdnConvName;
+      }
+      if (n.key == ir::Fused(FusedKind::kGdnStep)) {
+        if (n.Params<ir::GdnStepParams>().write) return false;
+        if (&graph == &g_) return true;
+        return planned_implementation(graph, n) == kGdnStepName;
+      }
+      if (n.key == ir::Primitive(Op::kSsmConv)) {
+        if (&graph == &g_) return true;
+        return planned_implementation(graph, n) == kSsmConvName;
+      }
+      if (n.key == ir::Primitive(Op::kGatedDeltaNet)) {
+        if (&graph == &g_) return true;
+        const auto selected = planned_implementation(graph, n);
+        return selected == kGatedDeltaNetLanesName || selected == kGatedDeltaNetColumnsName ||
+               selected == kGatedDeltaNetName;
+      }
       if (n.key == ir::Fused(FusedKind::kHcNormPost))
         return planned_implementation(graph, n) == kDsv4HcPostNormF16Name;
       if (n.key == ir::Primitive(Op::kHcPost)) {
@@ -5691,8 +5711,10 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         const auto selected = planned_implementation(graph, n);
         return selected == kHcPostName || selected == kDsv4HcPostNormF16Name;
       }
-      if (n.key == ir::Fused(FusedKind::kNormGate))
+      if (n.key == ir::Fused(FusedKind::kNormGate)) {
+        if (&graph == &g_) return true;
         return planned_implementation(graph, n) == kGdnNormGateName;
+      }
       if (n.key == ir::Fused(FusedKind::kRmsNormMulRope))
         return planned_implementation(graph, n) == kGemmaNormRopeName;
       if (n.key == ir::Fused(FusedKind::kRmsNormMulAdd))
@@ -5737,6 +5759,7 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         case Op::kRepeat:
         case Op::kConvert:
         case Op::kAdd:
+        case Op::kSub:
         case Op::kMul:
         case Op::kScale:
         case Op::kClamp:
@@ -5751,6 +5774,8 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         case Op::kGetRows:
         case Op::kSoftMax:
         case Op::kAttention:
+        case Op::kGatedDeltaNet:
+        case Op::kSsmConv:
           return true;
         default:
           return false;
@@ -5834,39 +5859,64 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           CheckDsv4HcPostExpertsNormF16(step.nodes[0], step.nodes[1], step.nodes[2], step.nodes[3]);
     } else if (step.nodes.size() == 1) {
       const auto* node = step.nodes[0];
-      switch (LlmpOpOf(node)) {
-        case LlmpOp::kSelect:
-          valid = CheckSelect(node);
-          break;
-        case LlmpOp::kDsv4LidTopK:
-          valid = CheckDsv4LidTopK(node);
-          break;
-        case LlmpOp::kDsv4SparseMask:
-          valid = CheckDsv4SparseMask(node);
-          break;
-        case LlmpOp::kRoundedIndexScore:
-          valid = CheckRoundedIndexScore(node);
-          break;
-        case LlmpOp::kDsv4QHead:
-          valid = CheckDsv4QHead(node);
-          break;
-        case LlmpOp::kDsv4Compress:
-          valid = CheckDsv4Compress(node);
-          break;
-        case LlmpOp::kSinkhorn:
-          valid = CheckSinkhorn(node);
-          break;
-        case LlmpOp::kDsv4HcMix:
-          valid = CheckDsv4HcMix(node);
-          break;
-        case LlmpOp::kDsv4HcPre:
-          valid = CheckDsv4HcPre(node);
-          break;
-        case LlmpOp::kDsv4OutA:
-          valid = CheckDsv4OutA(node);
-          break;
-        default:
-          break;
+      if (!in_.addresses.measuring() && step.implementation == kGatedDeltaNetLanesName) {
+        valid = CheckGatedDeltaNetLanes(node);
+      } else if (!in_.addresses.measuring() && step.implementation == kGatedDeltaNetColumnsName) {
+        valid = CheckGatedDeltaNetColumns(node);
+      } else if (!in_.addresses.measuring() && step.implementation == kGatedDeltaNetName) {
+        valid = CheckGatedDeltaNet(node);
+      } else if (!in_.addresses.measuring() && step.implementation == kSsmConvName) {
+        valid = CheckSsmConv(node);
+      } else {
+        switch (LlmpOpOf(node)) {
+          case LlmpOp::kGdnConv:
+            valid = CheckGdnConv(node);
+            break;
+          case LlmpOp::kGdnHistory:
+            valid = CheckGdnHistory(node);
+            break;
+          case LlmpOp::kGdnStep:
+            valid = CheckGdnStep(node);
+            break;
+          case LlmpOp::kGdnGates:
+            valid = CheckGdnGates(node);
+            break;
+          case LlmpOp::kGdnNormGate:
+            valid = CheckGdnNormGate(node);
+            break;
+          case LlmpOp::kSelect:
+            valid = CheckSelect(node);
+            break;
+          case LlmpOp::kDsv4LidTopK:
+            valid = CheckDsv4LidTopK(node);
+            break;
+          case LlmpOp::kDsv4SparseMask:
+            valid = CheckDsv4SparseMask(node);
+            break;
+          case LlmpOp::kRoundedIndexScore:
+            valid = CheckRoundedIndexScore(node);
+            break;
+          case LlmpOp::kDsv4QHead:
+            valid = CheckDsv4QHead(node);
+            break;
+          case LlmpOp::kDsv4Compress:
+            valid = CheckDsv4Compress(node);
+            break;
+          case LlmpOp::kSinkhorn:
+            valid = CheckSinkhorn(node);
+            break;
+          case LlmpOp::kDsv4HcMix:
+            valid = CheckDsv4HcMix(node);
+            break;
+          case LlmpOp::kDsv4HcPre:
+            valid = CheckDsv4HcPre(node);
+            break;
+          case LlmpOp::kDsv4OutA:
+            valid = CheckDsv4OutA(node);
+            break;
+          default:
+            break;
+        }
       }
     }
     if (!valid) return std::unexpected(valid.error());
