@@ -55,7 +55,7 @@ if(LLMP_CUDA)
   # file added here without being listed fails the next configure.
   set(module_files CMakeLists.txt decode_affine.cu decode_dense.cu decode_iq1.cu decode_mixed.cu decode_mxfp8.cu decode_nvfp4.cu
                    decode_q8_0.cu decoders.cuh ../device/float_formats.cuh grouped_binding.cc grouped_binding.h grouped_route.cu grouped_route.h implementations.cc implementations.h launch.h
-                   module_digest.cmake operand.h products.cc products.h selected_grouped.cc selected_grouped.h selected_products.cc selected_products.h selected_weight.h selected_rows.cc selected_rows.h selected_source.cc selected_source.h templates.cuh)
+                   module_digest.cmake operand.h product_rows.h products.cc products.h selected_grouped.cc selected_grouped.h selected_products.cc selected_products.h selected_weight.h selected_rows.cc selected_rows.h selected_source.cc selected_source.h templates.cuh)
   file(GLOB present CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
        "${CMAKE_CURRENT_SOURCE_DIR}/[!.]*")
   foreach(name IN LISTS present)

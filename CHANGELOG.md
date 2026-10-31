@@ -24,6 +24,11 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Shared format-decoder products accept disjoint interleaved activation rows
+  through checked physical strides; output-A matching leaves weight encoding
+  acceptance to implementation capabilities. The specialized Q8 fused kernel
+  is unchanged.
+
 - Unweighted RMS-norm plus normal suffix-RoPE fusion accepts checked packed
   F32 head widths, head counts and token counts beyond its original model
   shape, preserving qualified kernels and F16 folding

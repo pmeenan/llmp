@@ -1760,12 +1760,6 @@ std::optional<Match> InverseRopeGroupedMatMulMatch(const MatchContext& c, NodeId
   if (Is(c, groups_node, Op::kReshape) && Only(c, mm.src[0]) == matmul) {
     weight_out_a = c.node(groups_node).src[0];
   }
-  const ir::TensorDesc& w = c.tensor(weight_out_a);
-  if (w.format.encoding != Encoding::kQ8_0 && w.format.encoding != Encoding::kF32 &&
-      w.format.encoding != Encoding::kF16) {
-    return std::nullopt;
-  }
-
   const std::array<TensorId, 3> sources = {weight_out_a, ro.src[0], ro.src[1]};
   const std::array<TensorId, 1> outputs = {cont.out[0]};
   const std::array<const ir::TensorDesc*, 1> descs = {&c.tensor(cont.out[0])};

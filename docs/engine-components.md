@@ -1674,6 +1674,14 @@ also rounds queries to F16. No Lid capability or changed TopK semantics
 is introduced by the bank form.
 
 Default policy, broader same-quantized-reference quality and performance remain open.
+The shared selected-product row-layout slice removes logical batch-stride
+ordering from the decoder adapters, with one checked physical-span proof for
+capability and binding. Interleaved activation groups keep their actual
+strides. Its [bounded scope and results](experiments/selected-product-rows/README.md)
+pass 21 native focused controls and six legacy regression triplets; multipart
+flat-weight regrouping and the existing Q8-only fused output-A kernel remain
+separate work.
+
 G4b2c ports output-A and product policies after G4b2b2, executing all selected
 contributions and preserving same-implementation state, rollback and replay.
 Legacy bit parity is historical diagnostic evidence, not the prospective

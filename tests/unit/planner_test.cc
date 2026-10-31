@@ -1331,22 +1331,37 @@ TEST(PlannerPatternTest, GroupedOutputMatcherDelegatesSpecializedDimensionsToThe
   const auto registry = Registry(std::move(implementations));
   const Policy policy{};
   const SelectionView selection(registry, kDevice, policy, false, false);
-  ir::Builder b;
-  const auto weight = b.Input(F32({128, 384, 2}));
-  const auto heads = b.Input(F32({64, 4, 5}));
-  const auto positions = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({5})));
-  const auto rotated =
-      b.Rope(heads, positions, {},
-             {.mode = ir::RopeMode::kNormal, .inverse = true, .dims = 32, .offset = 32});
-  const auto reshaped = b.Reshape(rotated, ir::ShapeOf({128, 2, 5}));
-  const auto low = b.MatMul(weight, b.Permute(reshaped, {0, 2, 1, 3}));
-  const auto out = b.Cont(b.Permute(low, {0, 2, 1, 3}), ir::ShapeOf({768, 5}));
-  b.Output(out);
-  const auto graph = std::move(b).Finish();
-  ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
-  const auto match = fusions::InverseRopeGroupedMatMulMatch(
-      MatchContext(*graph, selection, nullptr), graph->producer(out));
-  EXPECT_TRUE(match);
+  for (const auto encoding :
+       {Encoding::kF32, Encoding::kBF16, Encoding::kQ8_0, Encoding::kNvfp4, Encoding::kMxfp8}) {
+    SCOPED_TRACE(static_cast<int>(encoding));
+    ir::Builder b;
+    auto weight_format = F32({128, 384, 2});
+    weight_format.encoding = encoding;
+    weight_format.layout = encoding == Encoding::kQ8_0 ? llmp::format::Layout::kGgmlBlocks
+                           : encoding == Encoding::kNvfp4 || encoding == Encoding::kMxfp8
+                               ? llmp::format::Layout::kSplit
+                               : llmp::format::Layout::kDense;
+    const auto weight = b.Input(weight_format);
+    const auto heads = b.Input(F32({64, 4, 5}));
+    const auto positions = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({5})));
+    const auto rotated =
+        b.Rope(heads, positions, {},
+               {.mode = ir::RopeMode::kNormal, .inverse = true, .dims = 32, .offset = 32});
+    const auto reshaped = b.Reshape(rotated, ir::ShapeOf({128, 2, 5}));
+    const auto low = b.MatMul(weight, b.Permute(reshaped, {0, 2, 1, 3}));
+    const auto out = b.Cont(b.Permute(low, {0, 2, 1, 3}), ir::ShapeOf({768, 5}));
+    b.Output(out);
+    const auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+    const auto match = fusions::InverseRopeGroupedMatMulMatch(
+        MatchContext(*graph, selection, nullptr), graph->producer(out));
+    EXPECT_TRUE(match);
+    // No encoding is permission to fuse without an accepting implementation.
+    const auto absent = Registry(Everything());
+    const SelectionView unavailable(absent, kDevice, policy, false, false);
+    EXPECT_FALSE(fusions::InverseRopeGroupedMatMulMatch(MatchContext(*graph, unavailable, nullptr),
+                                                        graph->producer(out)));
+  }
 }
 
 TEST(PlannerPatternTest, Dsv4QHeadChecksTailOwnershipSideReadersAndInterveningWrites) {

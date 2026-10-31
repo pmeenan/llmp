@@ -19,6 +19,7 @@
 #include "kernels/common/composite_source.h"
 #include "kernels/decode/implementations.h"
 #include "kernels/decode/operand.h"
+#include "kernels/decode/product_rows.h"
 #include "kernels/decode/products.h"
 #include "kernels/decode/selected_products.h"
 #include "kernels/decode/selected_rows.h"
@@ -415,6 +416,31 @@ kg::SelectedOperand Activation(ggml_context* c, const fmt::Shape& shape, fmt::En
   kg::TensorArena::Bind(kg::TensorOf(operand.tensor), base);
   return operand;
 }
+TEST(DecodeSelectedProducts, ProductRowSpansFollowPhysicalAxesAndRejectInvalidStorage) {
+  const std::array<std::uint64_t, 4> shape{32, 3, 4, 2};
+  std::array<std::size_t, 3> order{1, 2, 3};
+  do {
+    std::array<std::uint64_t, 4> strides{4, 0, 0, 0};
+    std::uint64_t span = 144;  // a padded row, with no trailing pitch charged
+    for (const auto axis : order) {
+      strides[axis] = span;
+      span *= shape[axis];
+    }
+    EXPECT_EQ(de::ProductRowsExtent(shape, strides), span - 16);
+    auto bad = strides;
+    bad[order[1]] = bad[order[0]];  // two live axes overlap
+    EXPECT_FALSE(de::ProductRowsExtent(shape, bad));
+    bad = strides;
+    bad[order[0]] += 4;  // the templates use aligned float4 input loads
+    EXPECT_FALSE(de::ProductRowsExtent(shape, bad));
+  } while (std::ranges::next_permutation(order).found);
+  EXPECT_EQ(de::ProductRowsExtent({32, 1, 4, 1}, {4, 3, 128, UINT64_MAX}), 512U);
+  EXPECT_FALSE(de::ProductRowsExtent({0, 1, 1, 1}, {4, 0, 0, 0}));
+  EXPECT_FALSE(de::ProductRowsExtent({UINT64_MAX, 1, 1, 1}, {4, 0, 0, 0}));
+  EXPECT_FALSE(de::ProductRowsExtent({32, UINT64_MAX, 1, 1}, {4, 128, 0, 0}));
+  EXPECT_FALSE(de::ProductRowsExtent({32, 2, 1, 1}, {4, UINT64_MAX - 15, 0, 0}));
+}
+
 TEST(DecodeSelectedProducts, EveryDecoderLowersAllProductTemplatesWithBatchedBroadcast) {
   auto source = de::ProductsSelectedSource();
   ASSERT_TRUE(source);
@@ -458,6 +484,19 @@ TEST(DecodeSelectedProducts, EveryDecoderLowersAllProductTemplatesWithBatchedBro
         de::ImplementationName({.tmpl = de::Template::kVector, .gate = decoder, .up = decoder}),
         &ex::Implementation::name);
     ASSERT_TRUE((*source)->Lower(*vector, node, inputs, outputs));
+    std::array<std::size_t, 3> order{1, 2, 3};
+    do {
+      std::uint64_t stride = 1040;
+      for (const auto axis : order) {
+        inputs[1].desc.nb[axis] = stride;
+        stride *= inputs[1].desc.ne(axis);
+      }
+      std::ranges::copy(inputs[1].desc.nb, kg::TensorOf(inputs[1].tensor)->nb);
+      ASSERT_TRUE((*source)->Lower(*vector, node, inputs, outputs));
+    } while (std::ranges::next_permutation(order).found);
+    inputs[1].desc.nb[2] = inputs[1].desc.nb[1];
+    std::ranges::copy(inputs[1].desc.nb, kg::TensorOf(inputs[1].tensor)->nb);
+    EXPECT_FALSE((*source)->Lower(*vector, node, inputs, outputs));
   }
 }
 TEST(DecodeSelectedProducts, EverySameAndMixedGluPairLowersInBothOperandOrders) {

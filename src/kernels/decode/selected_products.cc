@@ -17,6 +17,7 @@
 
 #include "base/sha256.h"
 #include "kernels/decode/implementations.h"
+#include "kernels/decode/product_rows.h"
 #include "kernels/decode/products.h"
 #include "kernels/decode/selected_weight.h"
 #include "providers/device_runtime.h"
@@ -45,6 +46,7 @@ struct ActivationGeometry {
   std::uint64_t k = 0, outputs = 0, rows = 0, batches2 = 1, batches3 = 1;
   std::array<std::int64_t, 4> x_ne{}, y_ne{};
   std::array<std::uint64_t, 4> x_nb{}, y_nb{};
+  std::uint64_t x_bytes = 0, y_bytes = 0;
 };
 struct SingleGeometry : ActivationGeometry {
   WeightGeometry weight;
@@ -56,15 +58,29 @@ struct GluGeometry : ActivationGeometry {
   ir::GluParams glu{};
 };
 bool InputRows(const ir::TensorDesc& desc) {
-  return desc.nb[0] == 4 && desc.nb[1] % 16 == 0 && desc.nb[1] >= desc.ne(0) * 4 &&
-         desc.nb[2] >= desc.nb[1] * desc.ne(1) && desc.nb[3] >= desc.nb[2] * desc.ne(2) &&
-         (desc.ne(2) == 1 || desc.nb[2] % 16 == 0) && (desc.ne(3) == 1 || desc.nb[3] % 16 == 0);
+  return ProductRowsExtent(desc.shape().ne, desc.nb).has_value();
+}
+bool Matches(const ir::TensorDesc& desc, const TensorFacts& facts) {
+  for (std::size_t d = 0; d < 4; ++d)
+    if (facts.ne[d] <= 0 || static_cast<std::uint64_t>(facts.ne[d]) != desc.ne(d) ||
+        facts.nb[d] != desc.nb[d])
+      return false;
+  return true;
 }
 void Remember(ActivationGeometry& g, const TensorFacts& x, const TensorFacts& y) {
   g.x_ne = x.ne;
   g.y_ne = y.ne;
   g.x_nb = x.nb;
   g.y_nb = y.nb;
+  std::array<std::uint64_t, 4> ne{};
+  for (std::size_t d = 0; d < 4; ++d) ne[d] = static_cast<std::uint64_t>(x.ne[d]);
+  g.x_bytes = ProductRowsExtent(ne, x.nb).value_or(UINT64_MAX);
+  g.y_bytes = sizeof(float);
+  for (const auto n : y.ne)
+    if (n <= 0 || __builtin_mul_overflow(g.y_bytes, static_cast<std::uint64_t>(n), &g.y_bytes)) {
+      g.y_bytes = UINT64_MAX;
+      break;
+    }
 }
 // The activations' addresses (x, y), when their descriptors are current and
 // still those lowering saw; nothing otherwise.
@@ -73,7 +89,8 @@ std::optional<std::array<void*, 2>> CurrentActivations(const ActivationGeometry&
   const auto x = g.x.facts(), y = g.y.facts();
   if (!x.current || !y.current || !x.extent || !y.extent || x.type != StorageType::kF32 ||
       y.type != StorageType::kF32 || x.ne != g.x_ne || y.ne != g.y_ne || x.nb != g.x_nb ||
-      y.nb != g.y_nb || AddressOf(x) % 16 != 0 || AddressOf(y) % 4 != 0)
+      y.nb != g.y_nb || *x.extent < g.x_bytes || x.bytes < g.x_bytes || *y.extent < g.y_bytes ||
+      y.bytes < g.y_bytes || AddressOf(x) % 16 != 0 || AddressOf(y) % 4 != 0)
     return std::nullopt;
   return std::array{x.data, y.data};
 }
@@ -87,7 +104,9 @@ std::expected<void, Failure> Disjoint(std::span<const TensorRef> all) {
     if (t.bytes > UINT64_MAX - AddressOf(t))
       return Reject("selected product address range overflows");
     for (std::size_t j = 0; j < i; ++j) {
-      if (all[i] == all[j]) continue;
+      // Reusing a weight for both GLU operands is legal; an output alias
+      // remains illegal even when it reuses the exact same descriptor.
+      if (all[i] == all[j] && i + 1 != all.size()) continue;
       const auto other = all[j].facts();
       if (AddressOf(t) < AddressOf(other) + other.bytes &&
           AddressOf(other) < AddressOf(t) + t.bytes)
@@ -153,8 +172,8 @@ std::expected<SingleGeometry, Failure> ShapeSingle(Template tmpl, const ir::Node
     return Reject("selected product activation physical geometry differs");
 
   Remember(g, xf, yf);
-  if (!std::ranges::equal(xf.nb, x.desc.nb) || !std::ranges::equal(yf.nb, y.desc.nb))
-    return Reject("selected product activation strides differ");
+  if (!Matches(x.desc, xf) || !Matches(y.desc, yf))
+    return Reject("selected product activation dimensions or strides differ");
   if (x.desc.ne(2) % g.weight.format.shape.ne[2] || x.desc.ne(3) % g.weight.format.shape.ne[3])
     return Reject("selected product weight batches do not broadcast to input");
   return g;
@@ -222,8 +241,8 @@ std::expected<GluGeometry, Failure> ShapeGlu(const ir::Node& node,
     return Reject("selected vector_glu activation physical geometry differs");
 
   Remember(g, xf, yf);
-  if (!std::ranges::equal(xf.nb, x.desc.nb) || !std::ranges::equal(yf.nb, y.desc.nb))
-    return Reject("selected GLU activation strides differ");
+  if (!Matches(x.desc, xf) || !Matches(y.desc, yf))
+    return Reject("selected GLU activation dimensions or strides differ");
   if (x.desc.ne(2) % g.gate.format.shape.ne[2] || x.desc.ne(3) % g.gate.format.shape.ne[3])
     return Reject("selected GLU weight batches do not broadcast to input");
   return g;
@@ -273,7 +292,7 @@ class BoundCall final : public BoundSelectedCall {
               .x = reinterpret_cast<const float*>(static_cast<const std::byte*>(x_data) +
                                                   b2 * g.x_nb[2] + b3 * g.x_nb[3]),
               .rows = g.rows,
-              .x_stride = g.x_nb[1] / sizeof(float),
+              .x_stride = g.rows == 1 ? g.k : g.x_nb[1] / sizeof(float),
               .y = static_cast<float*>(y_data) + offset * g.outputs,
               .y_stride = g.outputs,
           };
@@ -313,7 +332,7 @@ class BoundCall final : public BoundSelectedCall {
               .x = reinterpret_cast<const float*>(static_cast<const std::byte*>(x_data) +
                                                   b2 * g.x_nb[2] + b3 * g.x_nb[3]),
               .rows = g.rows,
-              .x_stride = g.x_nb[1] / sizeof(float),
+              .x_stride = g.rows == 1 ? g.k : g.x_nb[1] / sizeof(float),
               .y = static_cast<float*>(y_data) + offset * g.outputs,
               .y_stride = g.outputs,
           };

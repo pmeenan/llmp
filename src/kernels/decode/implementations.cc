@@ -25,6 +25,7 @@
 #include "kernels/common/grouped_worklist.h"
 #include "kernels/decode/launch.h"
 #include "kernels/decode/operand.h"
+#include "kernels/decode/product_rows.h"
 #include "kernels/decode/products.h"
 
 // The build's part of each identity, from CMakeLists.txt.
@@ -124,10 +125,7 @@ bool WeightReadable(const execution::OperandFormat& o) {
 }
 bool ProductRows(const execution::OperandFormat& o) {
   if (!o.memory || !o.ne[0]) return true;
-  const auto& nb = o.memory->nb;
-  return nb[0] == 4 && nb[1] % 16 == 0 && nb[1] >= o.ne[0] * 4 && nb[2] >= nb[1] * o.ne[1] &&
-         nb[3] >= nb[2] * o.ne[2] && (o.ne[2] == 1 || nb[2] % 16 == 0) &&
-         (o.ne[3] == 1 || nb[3] % 16 == 0);
+  return ProductRowsExtent(o.ne, o.memory->nb).has_value();
 }
 bool Accepts(const execution::CapabilityQuery& q) {
   if (!CompiledFor(q.arch) || q.k >= (1ULL << 30) || q.n >= (1ULL << 31)) return false;

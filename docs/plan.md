@@ -614,6 +614,11 @@ D-122).
         native/shared/affected-model checks pass. The original nonzero
         ideal-scalar tolerance failure remains explicit; no general new-shape
         throughput or whole-model speed claim follows.
+        The [shared selected-product row-layout slice](experiments/selected-product-rows/README.md)
+        accepts physical row permutations with checked spans and capability-owned
+        output-A encoding acceptance. Native build, 21 focused controls and
+        all six registered legacy triplets pass; whole-weight multipart
+        regrouping and generalized fused output-A remain open.
         Remaining kernels: QSA's attention-head sizes and prep/pool limits,
         output-A shapes and encodings (Q8_0 only), owner attention's head counts, sizes and softcap; move
         `lower.cc`'s shape-literal sub-selections into capabilities as

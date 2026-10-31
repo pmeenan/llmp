@@ -268,6 +268,15 @@ if(LLMP_CUDA)
   target_link_options(llmp_decode_templates PRIVATE
                       "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
 
+  # Shared selected-product metadata/dispatch regression screen; never CTest.
+  add_executable(llmp_selected_product_rows selected_product_rows.cc)
+  target_include_directories(llmp_selected_product_rows SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(llmp_selected_product_rows PRIVATE llmp_ggml_kernels llmp_decode_selected
+                                                           llmp_warnings)
+  target_link_options(llmp_selected_product_rows PRIVATE
+                      "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
+
   # GB10-only scheduling sweep, run only by explicit benchmark invocation.
   add_executable(llmp_qwen38_mxfp8_tune qwen38_mxfp8_tune.cc qwen38_mxfp8_tune_kernels.cu)
   target_include_directories(llmp_qwen38_mxfp8_tune SYSTEM PRIVATE
