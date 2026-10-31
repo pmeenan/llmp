@@ -14,6 +14,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <format>
 #include <limits>
 #include <optional>
@@ -27,6 +28,8 @@
 #include "components/step.h"
 #include "families/dsv4.h"
 #include "families/gemma.h"
+#include "import/normalize.h"
+#include "import/readers/gguf.h"
 #include "spec/expr.h"
 #include "spec/mapping.h"
 #include "spec/mappings/dense.h"
@@ -35,6 +38,7 @@
 #include "spec/mappings/gemma3.h"
 #include "spec/mappings/gemma4.h"
 #include "spec/mappings/ming_transformer.h"
+#include "spec/mappings/mla.h"
 #include "spec/mappings/nemotron_h.h"
 #include "spec/mappings/qwen38.h"
 #include "spec/mappings/qwen_image_vae.h"
@@ -2192,11 +2196,12 @@ TEST(SpecTest, BindStageScalarsRequiresBoundNamesAndAcceptsTheWholeVocabulary) {
 TEST(MappingTest, SynthesizeAndBuildStepForPhi3CommandRAndCohere2) {
   const auto add_tensor = [](spec::Source& s, std::string name,
                              std::initializer_list<std::uint64_t> ne) {
-    s.tensors.push_back({.name = std::move(name),
-                         .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf(ne))});
+    s.tensors.push_back(
+        {.name = std::move(name), .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf(ne))});
   };
 
-  const auto find_weight = [](const ComponentRef& c, std::string_view role) -> const WeightBinding* {
+  const auto find_weight = [](const ComponentRef& c,
+                              std::string_view role) -> const WeightBinding* {
     for (const auto& w : c.weights) {
       if (w.role == role) return &w;
     }
@@ -2250,7 +2255,8 @@ TEST(MappingTest, SynthesizeAndBuildStepForPhi3CommandRAndCohere2) {
     ASSERT_TRUE(short_layout.has_value()) << short_layout.error();
     const components::Bindings short_bindings{.tensors = source.tensors, .state = &*short_layout};
     const planner::StepShape shape{
-        .segments = {planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 64, .outputs = 1}}};
+        .segments = {
+            planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 64, .outputs = 1}}};
     auto short_step = components::BuildStep(*short_spec, 0, shape, short_bindings);
     ASSERT_TRUE(short_step.has_value()) << short_step.error();
 
@@ -2288,7 +2294,8 @@ TEST(MappingTest, SynthesizeAndBuildStepForPhi3CommandRAndCohere2) {
 
     const auto long_layout = components::StageLayout(*long_spec, 0, 16384, 64);
     ASSERT_TRUE(long_layout.has_value()) << long_layout.error();
-    const components::Bindings long_bindings{.tensors = long_source.tensors, .state = &*long_layout};
+    const components::Bindings long_bindings{.tensors = long_source.tensors,
+                                             .state = &*long_layout};
     auto long_step = components::BuildStep(*long_spec, 0, shape, long_bindings);
     ASSERT_TRUE(long_step.has_value()) << long_step.error();
   }
@@ -2361,7 +2368,8 @@ TEST(MappingTest, SynthesizeAndBuildStepForPhi3CommandRAndCohere2) {
     ASSERT_TRUE(layout.has_value()) << layout.error();
     const components::Bindings bindings{.tensors = source.tensors, .state = &*layout};
     const planner::StepShape shape{
-        .segments = {planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 64, .outputs = 1}}};
+        .segments = {
+            planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 64, .outputs = 1}}};
     auto step = components::BuildStep(*spec, 0, shape, bindings);
     ASSERT_TRUE(step.has_value()) << step.error();
   }
@@ -2424,7 +2432,8 @@ TEST(MappingTest, SynthesizeAndBuildStepForPhi3CommandRAndCohere2) {
     ASSERT_TRUE(layout.has_value()) << layout.error();
     const components::Bindings bindings{.tensors = source.tensors, .state = &*layout};
     const planner::StepShape shape{
-        .segments = {planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 64, .outputs = 1}}};
+        .segments = {
+            planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 64, .outputs = 1}}};
     auto step = components::BuildStep(*spec, 0, shape, bindings);
     ASSERT_TRUE(step.has_value()) << step.error();
   }
@@ -2517,6 +2526,252 @@ TEST(MappingTest, SynthesizeNemotronHWithMambaAttentionAndMoeLayers) {
   EXPECT_EQ(spec->stages[0].layers[0].components[0].kind, "attention.mamba2");
   EXPECT_EQ(spec->stages[0].layers[1].components[0].kind, "attention.dense");
   EXPECT_EQ(spec->stages[0].layers[2].components[0].kind, "ffn.moe");
+}
+
+TEST(MappingTest, SynthesizeAndValidateKimiLinearDeepSeek2AndMistral4) {
+  const auto add_tensor = [](spec::Source& s, std::string name,
+                             std::initializer_list<std::uint64_t> ne, bool experts = false) {
+    s.tensors.push_back({.name = std::move(name),
+                         .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf(ne)),
+                         .experts = experts});
+  };
+
+  // 1. KimiLinearMapping: 3 layers (layer 0, 1: KDA + dense FFN; layer 2: MLA + MoE FFN)
+  {
+    spec::Source source{.architecture = "kimi-linear", .container = "gguf"};
+    add_tensor(source, "token_embd.weight", {64, 256});
+    add_tensor(source, "output_norm.weight", {64});
+    add_tensor(source, "output.weight", {64, 256});
+
+    for (int l = 0; l <= 1; ++l) {
+      const std::string p = std::format("blk.{}.", l);
+      add_tensor(source, p + "attn_norm.weight", {64});
+      add_tensor(source, p + "attn_q.weight", {64, 64});
+      add_tensor(source, p + "attn_k.weight", {64, 64});
+      add_tensor(source, p + "attn_v.weight", {64, 64});
+      add_tensor(source, p + "ssm_conv1d_q.weight", {4, 64});
+      add_tensor(source, p + "ssm_conv1d_k.weight", {4, 64});
+      add_tensor(source, p + "ssm_conv1d_v.weight", {4, 64});
+      add_tensor(source, p + "ssm_f_a.weight", {64, 16});
+      add_tensor(source, p + "ssm_f_b.weight", {16, 64});
+      add_tensor(source, p + "ssm_beta.weight", {64, 4});
+      add_tensor(source, p + "ssm_a", {4});
+      add_tensor(source, p + "ssm_dt.bias", {64});
+      add_tensor(source, p + "ssm_g_a.weight", {64, 16});
+      add_tensor(source, p + "ssm_g_b.weight", {16, 64});
+      add_tensor(source, p + "ssm_norm.weight", {16});
+      add_tensor(source, p + "attn_output.weight", {64, 64});
+
+      add_tensor(source, p + "ffn_norm.weight", {64});
+      add_tensor(source, p + "ffn_gate.weight", {64, 128});
+      add_tensor(source, p + "ffn_up.weight", {64, 128});
+      add_tensor(source, p + "ffn_down.weight", {128, 64});
+    }
+
+    // Layer 2: MLA + MoE
+    add_tensor(source, "blk.2.attn_norm.weight", {64});
+    add_tensor(source, "blk.2.attn_q.weight", {64, 128});
+    add_tensor(source, "blk.2.attn_kv_a_mqa.weight", {64, 32});
+    add_tensor(source, "blk.2.attn_kv_a_norm.weight", {16});
+    add_tensor(source, "blk.2.attn_k_b.weight", {16, 16, 4});
+    add_tensor(source, "blk.2.attn_v_b.weight", {16, 16, 4});
+    add_tensor(source, "blk.2.attn_output.weight", {64, 64});
+
+    add_tensor(source, "blk.2.ffn_norm.weight", {64});
+    add_tensor(source, "blk.2.ffn_gate_inp.weight", {64, 8});
+    add_tensor(source, "blk.2.exp_probs_b.bias", {8});
+    add_tensor(source, "blk.2.ffn_gate_exps.weight", {64, 64, 8}, true);
+    add_tensor(source, "blk.2.ffn_up_exps.weight", {64, 64, 8}, true);
+    add_tensor(source, "blk.2.ffn_down_exps.weight", {64, 64, 8}, true);
+    add_tensor(source, "blk.2.ffn_gate_shexp.weight", {64, 64});
+    add_tensor(source, "blk.2.ffn_up_shexp.weight", {64, 64});
+    add_tensor(source, "blk.2.ffn_down_shexp.weight", {64, 64});
+
+    const std::vector<SourceValue> values{
+        {.key = "kimi-linear.context_length", .value = std::int64_t{4096}},
+        {.key = "kimi-linear.embedding_length", .value = std::int64_t{64}},
+        {.key = "kimi-linear.block_count", .value = std::int64_t{3}},
+        {.key = "kimi-linear.leading_dense_block_count", .value = std::int64_t{2}},
+        {.key = "kimi-linear.feed_forward_length", .value = std::int64_t{128}},
+        {.key = "kimi-linear.expert_feed_forward_length", .value = std::int64_t{64}},
+        {.key = "kimi-linear.expert_count", .value = std::int64_t{8}},
+        {.key = "kimi-linear.expert_used_count", .value = std::int64_t{2}},
+        {.key = "kimi-linear.expert_weights_scale", .value = 1.0},
+        {.key = "kimi-linear.attention.head_count", .value = std::int64_t{4}},
+        {.key = "kimi-linear.attention.key_length", .value = std::int64_t{16}},
+        {.key = "kimi-linear.attention.kv_lora_rank", .value = std::int64_t{16}},
+        {.key = "kimi-linear.attention.layer_norm_rms_epsilon", .value = 1e-5},
+        {.key = "kimi-linear.ssm.conv_kernel", .value = std::int64_t{4}},
+        {.key = "kimi-linear.rope.dimension_count", .value = std::int64_t{16}},
+        {.key = "kimi-linear.rope.freq_base", .value = 10000.0},
+        {.key = "kimi-linear.attention.head_count_kv", .value = std::vector<std::int64_t>{0, 0, 1}},
+    };
+
+    const auto spec = Synthesize(mappings::KimiLinearMapping(), source, values);
+    ASSERT_TRUE(spec.has_value()) << spec.error();
+    ASSERT_EQ(spec->stages[0].layers.size(), 3U);
+    EXPECT_EQ(spec->stages[0].layers[0].components[0].kind, "attention.kda");
+    EXPECT_EQ(spec->stages[0].layers[0].components[1].kind, "ffn.glu");
+    EXPECT_EQ(spec->stages[0].layers[2].components[0].kind, "attention.mla");
+    EXPECT_EQ(spec->stages[0].layers[2].components[1].kind, "ffn.moe");
+
+    auto valid = components::ValidateSpec(*spec, source.tensors);
+    ASSERT_TRUE(valid.has_value()) << valid.error();
+  }
+
+  // 2. DeepSeek2Mapping: 2 layers (layer 0: MLA + dense FFN; layer 1: MLA + MoE FFN)
+  {
+    spec::Source source{.architecture = "deepseek2", .container = "gguf"};
+    add_tensor(source, "token_embd.weight", {64, 256});
+    add_tensor(source, "output_norm.weight", {64});
+    add_tensor(source, "output.weight", {64, 256});
+
+    for (int l = 0; l <= 1; ++l) {
+      const std::string p = std::format("blk.{}.", l);
+      add_tensor(source, p + "attn_norm.weight", {64});
+      add_tensor(source, p + "attn_q_a.weight", {64, 32});
+      add_tensor(source, p + "attn_q_a_norm.weight", {32});
+      add_tensor(source, p + "attn_q_b.weight", {32, 128});
+      add_tensor(source, p + "attn_kv_a_mqa.weight", {64, 32});
+      add_tensor(source, p + "attn_kv_a_norm.weight", {16});
+      add_tensor(source, p + "attn_k_b.weight", {16, 16, 4});
+      add_tensor(source, p + "attn_v_b.weight", {16, 16, 4});
+      add_tensor(source, p + "attn_output.weight", {64, 64});
+    }
+
+    add_tensor(source, "blk.0.ffn_norm.weight", {64});
+    add_tensor(source, "blk.0.ffn_gate.weight", {64, 128});
+    add_tensor(source, "blk.0.ffn_up.weight", {64, 128});
+    add_tensor(source, "blk.0.ffn_down.weight", {128, 64});
+
+    add_tensor(source, "blk.1.ffn_norm.weight", {64});
+    add_tensor(source, "blk.1.ffn_gate_inp.weight", {64, 8});
+    add_tensor(source, "blk.1.exp_probs_b.bias", {8});
+    add_tensor(source, "blk.1.ffn_gate_exps.weight", {64, 64, 8}, true);
+    add_tensor(source, "blk.1.ffn_up_exps.weight", {64, 64, 8}, true);
+    add_tensor(source, "blk.1.ffn_down_exps.weight", {64, 64, 8}, true);
+    add_tensor(source, "blk.1.ffn_gate_shexp.weight", {64, 64});
+    add_tensor(source, "blk.1.ffn_up_shexp.weight", {64, 64});
+    add_tensor(source, "blk.1.ffn_down_shexp.weight", {64, 64});
+
+    const std::vector<SourceValue> values{
+        {.key = "deepseek2.context_length", .value = std::int64_t{4096}},
+        {.key = "deepseek2.embedding_length", .value = std::int64_t{64}},
+        {.key = "deepseek2.block_count", .value = std::int64_t{2}},
+        {.key = "deepseek2.leading_dense_block_count", .value = std::int64_t{1}},
+        {.key = "deepseek2.feed_forward_length", .value = std::int64_t{128}},
+        {.key = "deepseek2.expert_feed_forward_length", .value = std::int64_t{64}},
+        {.key = "deepseek2.expert_count", .value = std::int64_t{8}},
+        {.key = "deepseek2.expert_used_count", .value = std::int64_t{2}},
+        {.key = "deepseek2.expert_weights_scale", .value = 1.0},
+        {.key = "deepseek2.attention.head_count", .value = std::int64_t{4}},
+        {.key = "deepseek2.attention.q_lora_rank", .value = std::int64_t{32}},
+        {.key = "deepseek2.attention.kv_lora_rank", .value = std::int64_t{16}},
+        {.key = "deepseek2.attention.layer_norm_rms_epsilon", .value = 1e-5},
+        {.key = "deepseek2.rope.dimension_count", .value = std::int64_t{16}},
+        {.key = "deepseek2.rope.freq_base", .value = 10000.0},
+    };
+
+    const auto spec = Synthesize(mappings::DeepSeek2Mapping(), source, values);
+    ASSERT_TRUE(spec.has_value()) << spec.error();
+    ASSERT_EQ(spec->stages[0].layers.size(), 2U);
+    EXPECT_EQ(spec->stages[0].layers[0].components[0].kind, "attention.mla");
+    EXPECT_EQ(spec->stages[0].layers[0].components[1].kind, "ffn.glu");
+    EXPECT_EQ(spec->stages[0].layers[1].components[0].kind, "attention.mla");
+    EXPECT_EQ(spec->stages[0].layers[1].components[1].kind, "ffn.moe");
+
+    auto valid = components::ValidateSpec(*spec, source.tensors);
+    ASSERT_TRUE(valid.has_value()) << valid.error();
+  }
+
+  // 3. Mistral4Mapping: 1 layer MLA + MoE FFN (stacked = true in GGUF)
+  {
+    spec::Source source{.architecture = "mistral4", .container = "gguf"};
+    add_tensor(source, "token_embd.weight", {64, 256});
+    add_tensor(source, "output_norm.weight", {64});
+    add_tensor(source, "output.weight", {64, 256});
+
+    add_tensor(source, "blk.0.attn_norm.weight", {64});
+    add_tensor(source, "blk.0.attn_q_a.weight", {64, 32});
+    add_tensor(source, "blk.0.attn_q_a_norm.weight", {32});
+    add_tensor(source, "blk.0.attn_q_b.weight", {32, 128});
+    add_tensor(source, "blk.0.attn_kv_a_mqa.weight", {64, 32});
+    add_tensor(source, "blk.0.attn_kv_a_norm.weight", {16});
+    add_tensor(source, "blk.0.attn_k_b.weight", {16, 16, 4});
+    add_tensor(source, "blk.0.attn_v_b.weight", {16, 16, 4});
+    add_tensor(source, "blk.0.attn_output.weight", {64, 64});
+
+    add_tensor(source, "blk.0.ffn_norm.weight", {64});
+    add_tensor(source, "blk.0.ffn_gate_inp.weight", {64, 8});
+    add_tensor(source, "blk.0.ffn_gate_up_exps.weight", {64, 128, 8}, true);
+    add_tensor(source, "blk.0.ffn_down_exps.weight", {64, 64, 8}, true);
+    add_tensor(source, "blk.0.ffn_gate_shexp.weight", {64, 64});
+    add_tensor(source, "blk.0.ffn_up_shexp.weight", {64, 64});
+    add_tensor(source, "blk.0.ffn_down_shexp.weight", {64, 64});
+
+    const std::vector<SourceValue> values{
+        {.key = "mistral4.context_length", .value = std::int64_t{4096}},
+        {.key = "mistral4.embedding_length", .value = std::int64_t{64}},
+        {.key = "mistral4.block_count", .value = std::int64_t{1}},
+        {.key = "mistral4.expert_feed_forward_length", .value = std::int64_t{64}},
+        {.key = "mistral4.expert_count", .value = std::int64_t{8}},
+        {.key = "mistral4.expert_used_count", .value = std::int64_t{2}},
+        {.key = "mistral4.attention.head_count", .value = std::int64_t{4}},
+        {.key = "mistral4.attention.q_lora_rank", .value = std::int64_t{32}},
+        {.key = "mistral4.attention.kv_lora_rank", .value = std::int64_t{16}},
+        {.key = "mistral4.attention.key_length", .value = std::int64_t{16}},
+        {.key = "mistral4.rope.dimension_count", .value = std::int64_t{16}},
+        {.key = "mistral4.attention.value_length", .value = std::int64_t{16}},
+        {.key = "mistral4.attention.layer_norm_rms_epsilon", .value = 1e-5},
+        {.key = "mistral4.rope.freq_base", .value = 10000.0},
+        {.key = "mistral4.rope.scaling.factor", .value = 8.0},
+        {.key = "mistral4.rope.scaling.original_context_length", .value = std::int64_t{2048}},
+        {.key = "mistral4.rope.scaling.yarn_log_multiplier", .value = 0.1},
+    };
+
+    const auto spec = Synthesize(mappings::Mistral4Mapping(), source, values);
+    ASSERT_TRUE(spec.has_value()) << spec.error();
+    ASSERT_EQ(spec->stages[0].layers.size(), 1U);
+    EXPECT_EQ(spec->stages[0].layers[0].components[0].kind, "attention.mla");
+    EXPECT_EQ(spec->stages[0].layers[0].components[1].kind, "ffn.moe");
+
+    const ComponentRef& attn = spec->stages[0].layers[0].components[0];
+    const Param* p_split = attn.Find("split_kv_b");
+    ASSERT_NE(p_split, nullptr);
+    EXPECT_TRUE(std::get<bool>(p_split->value));
+
+    const ComponentRef& moe = spec->stages[0].layers[0].components[1];
+    const Param* p_stacked = moe.Find("stacked");
+    ASSERT_NE(p_stacked, nullptr);
+    EXPECT_TRUE(std::get<bool>(p_stacked->value));
+
+    auto valid = components::ValidateSpec(*spec, source.tensors);
+    ASSERT_TRUE(valid.has_value()) << valid.error();
+  }
+
+  // 4. Real GGUF checkpoint headers if /mnt/llm is mounted
+  const std::array real_paths{
+      "/mnt/llm/checkpoints/hf/bartowski/"
+      "moonshotai_Kimi-Linear-48B-A3B-Instruct-GGUF@228dbe476e5a02091624a19068f4c962caa8a1c5/"
+      "moonshotai_Kimi-Linear-48B-A3B-Instruct-Q8_0/"
+      "moonshotai_Kimi-Linear-48B-A3B-Instruct-Q8_0-00001-of-00002.gguf",
+      "/mnt/llm/checkpoints/hf/unsloth/GLM-4.7-Flash-GGUF@0d32489ecb9db6d2a4fc93bd27ef01519f95474d/"
+      "GLM-4.7-Flash-Q8_0.gguf",
+      "/mnt/llm/checkpoints/hf/unsloth/"
+      "Mistral-Small-4-119B-2603-GGUF@bd93c721735aa32c035c0f19e738cb3371fd56ff/UD-Q4_K_XL/"
+      "Mistral-Small-4-119B-2603-UD-Q4_K_XL-00001-of-00003.gguf",
+  };
+  for (const auto* p : real_paths) {
+    if (std::filesystem::exists(p)) {
+      auto source = import::ReadGguf(p);
+      ASSERT_TRUE(source.has_value()) << p << ": " << source.error().ToString();
+      auto plan = import::Normalize(std::move(*source), {4ULL << 30U, 1ULL << 48U});
+      ASSERT_TRUE(plan.has_value()) << p << ": " << plan.error().ToString();
+      auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
+      ASSERT_TRUE(valid.has_value()) << p << ": " << valid.error();
+      EXPECT_FALSE(plan->spec().stages.empty());
+    }
+  }
 }
 
 }  // namespace

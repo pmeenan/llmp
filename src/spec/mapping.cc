@@ -31,6 +31,7 @@
 #include "spec/mappings/gemma3.h"
 #include "spec/mappings/gemma4.h"
 #include "spec/mappings/ming_transformer.h"
+#include "spec/mappings/mla.h"
 #include "spec/mappings/nemotron_h.h"
 #include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
@@ -293,14 +294,15 @@ class LoweredRule {
     }
     gate_ = gate;
 
-    // A tensor's presence (a flag) or its innermost extent (an integer).
+    // A tensor's presence (a flag) or an extent (an integer).
     if (!r.tensor.empty()) {
-      value_ = r.type == ValueType::kInt
-                   ? Add({.kind = ExprKind::kTensorDim, .name = r.tensor, .fixed_index = -1})
-                   : Add({.kind = ExprKind::kSelect,
-                          .left = Add({.kind = ExprKind::kTensorPresent, .name = r.tensor}),
-                          .right = Add({.literal = true}),
-                          .alternate = Add({.kind = ExprKind::kAbsent})});
+      value_ =
+          r.type == ValueType::kInt
+              ? Add({.kind = ExprKind::kTensorDim, .name = r.tensor, .fixed_index = r.tensor_axis})
+              : Add({.kind = ExprKind::kSelect,
+                     .left = Add({.kind = ExprKind::kTensorPresent, .name = r.tensor}),
+                     .right = Add({.literal = true}),
+                     .alternate = Add({.kind = ExprKind::kAbsent})});
       return;
     }
     const bool keyed = !constant && !r.key.empty();
@@ -1402,8 +1404,10 @@ std::span<const Mapping* const> Mappings() {
       &mappings::Qwen2Mapping(),        &mappings::Qwen35Mapping(),
       &mappings::LlamaMapping(),        &mappings::MistralMapping(),
       &mappings::Phi3Mapping(),         &mappings::CommandRMapping(),
-      &mappings::Cohere2Mapping(),      &mappings::QwenImageVaeMapping(),
-      &mappings::MingTransformerMapping(), &mappings::NemotronHMapping()};
+      &mappings::Cohere2Mapping(),      &mappings::KimiLinearMapping(),
+      &mappings::DeepSeek2Mapping(),    &mappings::Mistral4Mapping(),
+      &mappings::QwenImageVaeMapping(), &mappings::MingTransformerMapping(),
+      &mappings::NemotronHMapping()};
   return all;
 }
 
@@ -2077,8 +2081,7 @@ Status ValidateMapping(const Mapping& m) {
                     "a side input without its layers' key, one key of its layers, or a layers "
                     "or count key off a layer");
     }
-    if (s.site != Site::kLayer ? !s.layer_types.empty()
-                               : !TypesWithin(s.layer_types, m)) {
+    if (s.site != Site::kLayer ? !s.layer_types.empty() : !TypesWithin(s.layer_types, m)) {
       return Refuse(at, "layer types off a layer slot, or not the mapping's");
     }
     if ((!s.gate.empty() && !IsText(s.gate)) || (s.gate.empty() && s.gate_absent)) {
@@ -2134,8 +2137,7 @@ Status ValidateMapping(const Mapping& m) {
     }
     const std::string_view slot_types =
         slot->layer_types.empty() ? m.layer_types : slot->layer_types;
-    if (layered ? (!TypesWithin(t.layer_types, m) ||
-                   !TypesWithin(t.layer_types, slot_types))
+    if (layered ? (!TypesWithin(t.layer_types, m) || !TypesWithin(t.layer_types, slot_types))
                 : !t.layer_types.empty()) {
       return Refuse(at, "layer types off a layer slot, or not the mapping's");
     }
@@ -2246,8 +2248,7 @@ Status ValidateMapping(const Mapping& m) {
     if (slot == nullptr) {
       return Refuse(at, "a slot the mapping does not have");
     }
-    if (!r.layer_types.empty() &&
-        (slot->site != Site::kLayer || !TypesWithin(r.layer_types, m))) {
+    if (!r.layer_types.empty() && (slot->site != Site::kLayer || !TypesWithin(r.layer_types, m))) {
       return Refuse(at, "layer types off a layer slot, or not the mapping's");
     }
     if (r.per_layer && (slot->site != Site::kLayer || r.key.empty() ||

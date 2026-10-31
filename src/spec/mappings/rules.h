@@ -85,6 +85,7 @@ struct ParamEdit {
   std::optional<std::string_view> key{};
   bool drop = false;
   std::optional<std::string_view> set_key{}, numerator_key{}, divisor_key{}, tensor{}, text{};
+  std::optional<std::int32_t> tensor_axis{};
   std::optional<Transform> transform{};
   std::optional<bool> optional{};
   std::optional<ParamRule> then{};
@@ -98,6 +99,7 @@ constexpr ParamRule Edited(ParamRule rule, const ParamEdit& edit) {
   if (edit.numerator_key) rule.numerator_key = *edit.numerator_key;
   if (edit.divisor_key) rule.divisor_key = *edit.divisor_key;
   if (edit.tensor) rule.tensor = *edit.tensor;
+  if (edit.tensor_axis) rule.tensor_axis = *edit.tensor_axis;
   if (edit.text) rule.value.text = *edit.text;
   if (edit.transform) rule.transform = *edit.transform;
   if (edit.optional) rule.optional = *edit.optional;
@@ -450,6 +452,20 @@ constexpr ParamRule FromTensor(std::string_view slot, std::string_view param,
           .layer_types = layer_types,
           .tensor = tensor,
           .type = ValueType::kBool,
+          .optional = true};
+}
+
+// An integer parameter read from dimension `axis` of `tensor` in the source;
+// absent when the tensor is absent.
+constexpr ParamRule FromTensorDim(std::string_view slot, std::string_view param,
+                                  std::string_view tensor, std::int32_t axis = -1,
+                                  std::string_view layer_types = {}) {
+  return {.slot = slot,
+          .param = param,
+          .layer_types = layer_types,
+          .tensor = tensor,
+          .tensor_axis = axis,
+          .type = ValueType::kInt,
           .optional = true};
 }
 

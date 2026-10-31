@@ -100,7 +100,10 @@ constexpr std::array kRoles{
     WeightRole{.name = "f_a"},
     WeightRole{.name = "f_b"},
     WeightRole{.name = "dt_bias", .encodings = kNormEncodings},
-    WeightRole{.name = "a", .encodings = kNormEncodings, .derived = kLogDecay},
+    WeightRole{.name = "a",
+               .encodings = kNormEncodings,
+               .derived = kLogDecay,
+               .import_transform = {.squeeze_rank = 2, .squeeze_axes = 0b001}},
     WeightRole{.name = "beta"},
     WeightRole{.name = "g_a"},
     WeightRole{.name = "g_b"},
@@ -159,21 +162,11 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   const std::uint64_t w = d.width;
   const std::uint64_t hd = d.hd();
   std::vector<RoleShape> out{
-      Role(kQ, {w, hd}),
-      Role(kK, {w, hd}),
-      Role(kV, {w, hd}),
-      Role(kQConv, {d.conv, hd}),
-      Role(kKConv, {d.conv, hd}),
-      Role(kVConv, {d.conv, hd}),
-      Role(kFa, {w, d.f_rank}),
-      Role(kFb, {d.f_rank, hd}),
-      Role(kDtBias, {hd}),
-      Role(kA, {d.heads}),
-      Role(kBeta, {w, d.heads}),
-      Role(kGa, {w, d.g_rank}),
-      Role(kGb, {d.g_rank, hd}),
-      Role(kNorm, {d.head_dim}),
-      Role(kOutput, {hd, w}),
+      Role(kQ, {w, hd}),          Role(kK, {w, hd}),          Role(kV, {w, hd}),
+      Role(kQConv, {d.conv, hd}), Role(kKConv, {d.conv, hd}), Role(kVConv, {d.conv, hd}),
+      Role(kFa, {w, d.f_rank}),   Role(kFb, {d.f_rank, hd}),  Role(kDtBias, {hd}),
+      Role(kA, {d.heads}),        Role(kBeta, {w, d.heads}),  Role(kGa, {w, d.g_rank}),
+      Role(kGb, {d.g_rank, hd}),  Role(kNorm, {d.head_dim}),  Role(kOutput, {hd, w}),
   };
   if (d.placement == "pre" || d.placement == "sandwich") {
     out.push_back(Role(kInputNorm, {w}));
@@ -197,10 +190,12 @@ model::StateTensorContract Fixed(std::string name, model::StateKind kind, std::u
 model::StateContract State(const Instance& in) {
   const Dims d = DimsOf(in);
   return {
-      .tensors = {
-          Fixed("conv", model::StateKind::kConvolution, (d.conv - 1) * d.channels() * 4),
-          Fixed("recurrent", model::StateKind::kRecurrent, d.head_dim * d.head_dim * d.heads * 4),
-      },
+      .tensors =
+          {
+              Fixed("conv", model::StateKind::kConvolution, (d.conv - 1) * d.channels() * 4),
+              Fixed("recurrent", model::StateKind::kRecurrent,
+                    d.head_dim * d.head_dim * d.heads * 4),
+          },
   };
 }
 
@@ -258,8 +253,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const ir::TensorId qkv = b.Reshape(qkv_cat, Shape({ch, rows, 1}));
 
   // Convolution weight: q_conv, k_conv, v_conv concatenated along dim 1: [conv, 3 * hd]
-  const ir::TensorId conv_w =
-      b.Concat(b.Concat(w(kQConv), w(kKConv), 1), w(kVConv), 1);
+  const ir::TensorId conv_w = b.Concat(b.Concat(w(kQConv), w(kKConv), 1), w(kVConv), 1);
 
   std::vector<ir::TensorId> inputs(segments.size());
   for (std::size_t s = 0; s < segments.size(); ++s) {
@@ -388,8 +382,8 @@ std::expected<void, std::string> Commit(Fragment& f) {
 
     const ir::TensorId conv = f.step.Saved(in, "conv", s, ch);
     const auto head = [&](std::uint64_t heads, std::uint64_t first) {
-      return b.View(conv, Shape({d.head_dim, heads, n, 1}),
-                    {4, d.head_dim * 4, ch * 4, ch * n * 4}, first * 4);
+      return b.View(conv, Shape({d.head_dim, heads, n, 1}), {4, d.head_dim * 4, ch * 4, ch * n * 4},
+                    first * 4);
     };
     const ir::TensorId q = head(d.heads, 0);
     const ir::TensorId k = head(d.heads, hd);
@@ -401,8 +395,7 @@ std::expected<void, std::string> Commit(Fragment& f) {
     const ir::TensorId state =
         b.Reshape(f.State(s, 1), Shape({d.head_dim, d.head_dim, d.heads, 1}));
     const ir::Outputs ran = b.GatedDeltaNet(q, k, v, gate, beta, state);
-    const ir::TensorId recurrent =
-        b.Reshape(ran[1], Shape({d.head_dim * d.head_dim * d.heads, 1}));
+    const ir::TensorId recurrent = b.Reshape(ran[1], Shape({d.head_dim * d.head_dim * d.heads, 1}));
     b.CacheStore(f.State(s, 1), recurrent, f.step.StateRow());
     b.SetJoined();
   }

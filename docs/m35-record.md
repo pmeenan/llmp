@@ -1127,6 +1127,16 @@ Implemented M3.5 plan item "An optional MCP media server" (`docs/plan.md` lines 
 - **Verified in unit and loopback socket tests (`tests/unit/mcp_media_test.cc`):**
   All 7/7 tests in `mcp_media_test` and 19/19 in `cli_test` passed, including a live loopback TCP server test on `127.0.0.1:0`.
 
+## Kimi-Linear, GLM-4.7-Flash (`deepseek2`) and Mistral-Small-4 (`mistral4`) MLA and KDA mappings (2026-10-31, Spike 44)
+
+Implemented M3.5 plan items for the `kimi-linear`, `deepseek2` (GLM-4.7-Flash), and `mistral4` (Mistral-Small-4) declarative architecture mappings (`docs/m35-families.md` lines 155–265; Spike 44; `docs/decisions.md` D-107) ([details](experiments/m35-kimi-linear-and-glm-mla-mappings/README.md), prospective protocol `/tmp/protocol-m35-kimi-linear-and-glm-mla-mappings.md`, SHA-256 `8554f06329bc6787b4b9f1e8da99743322c3885906aec63c5a46efac41f19929`):
+- **Split `k_b`/`v_b` MLA Projections, YaRN Scaling & Unit-Axis Squeezing (`src/components/mla.cc`, `src/components/kda.cc`, `src/components/step.cc`):**
+  Extended `attention.mla` with `split_kv_b` (`k_b` `[qk_nope_dim, kv_lora_rank, heads]` and `v_b` `[kv_lora_rank, v_dim, heads]`), `nope` (`qk_rope_dim` unrotated when `nope == true`), and YaRN RoPE scaling (`rope_factor`, `yarn_context`, `beta_fast`, `beta_slow`, `yarn_log_multiplier`); extended `attention.kda` `a` role with `squeeze_rank = 2, squeeze_axes = 0b001`; and taught `RoleFormats` in `src/components/step.cc` to apply `ImportTransform::squeeze_rank` on dense GGUF tensors (`[1, heads]` `ssm_a` and `[conv, 1, channels]` `ssm_conv1d_{q,k,v}.weight`).
+- **Declarative `kimi-linear`, `deepseek2`, and `mistral4` Mappings (`src/spec/mappings/mla.{h,cc}`, `src/spec/mapping.{h,cc}`, `src/spec/mappings/rules.h`):**
+  Added `KimiLinearMapping()`, `DeepSeek2Mapping()`, and `Mistral4Mapping()` with `FromTensorDim` and `FromTensor` rule helpers, `kKimiLinearCodes` (`0:'k'` `attention.kda`, `1:'m'` `attention.mla`), `leading_dense_block_count` dense/MoE FFN split, and GGUF/safetensors dialects.
+- **Verified in unit and real checkpoint tests (`tests/unit/components_test.cc`, `tests/unit/spec_test.cc`):**
+  All 89/89 tests in `components_test` and 44/44 in `spec_test` passed, including `import::ReadGguf`, `import::Normalize`, and `components::ValidateSpec` on the archived `Kimi-Linear-48B-A3B-Instruct-Q8_0`, `GLM-4.7-Flash-Q8_0`, and `Mistral-Small-4-119B-2603-UD-Q4_K_XL` checkpoints on `/mnt/llm`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

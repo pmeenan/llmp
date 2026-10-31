@@ -185,6 +185,7 @@ struct ParamRule {
   std::string_view divisor_key{};
   std::string_view
       tensor{};  // an optional kBool parameter set true when this source tensor is present
+  std::int32_t tensor_axis = -1;
   ValueType type = ValueType::kInt;
   Transform transform = Transform::kNone;
   Literal value{};

@@ -2008,7 +2008,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       attention + ungated squared-ReLU MoE mapping across GGUF,
       safetensors and MLX containers, verified on the staged
       `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit` checkpoint
-      ([results](experiments/m35-nemotron-h-mapping/README.md)).
+      ([results](experiments/m35-nemotron-h-mapping/README.md));
+      Spike 44 adds `KimiLinearMapping()`, `DeepSeek2Mapping()`, and
+      `Mistral4Mapping()` with split `k_b`/`v_b` MLA projections and
+      2D/3D GGUF `ImportTransform` unit-axis squeezing, verified on the
+      archived `Kimi-Linear-48B-A3B-Instruct-Q8_0`, `GLM-4.7-Flash-Q8_0`,
+      and `Mistral-Small-4-119B-2603-UD-Q4_K_XL` checkpoints
+      ([results](experiments/m35-kimi-linear-and-glm-mla-mappings/README.md)).
 - [x] **EmbeddingGemma 2 research addition** (owner, 2026-10-06): add
       Google's newly released multimodal embedding checkpoint to the
       [candidate list](m35-families.md#owner-requested-research-addition-embeddinggemma-2).

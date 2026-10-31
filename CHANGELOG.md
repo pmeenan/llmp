@@ -24,6 +24,11 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Declarative `kimi-linear`, `deepseek2` (GLM-4.7-Flash), and `mistral4` (Mistral-Small-4) architecture mappings and split `k_b`/`v_b` MLA projections
+  (`src/components/mla.cc`, `src/components/kda.cc`, `src/components/step.cc`, `src/spec/mappings/mla.{h,cc}`,
+  `src/spec/mapping.{h,cc}`, `src/spec/mappings/rules.h`, `tests/unit/components_test.cc`, `tests/unit/spec_test.cc`):
+  extended `attention.mla` with `split_kv_b` (`k_b` `[qk_nope_dim, kv_lora_rank, heads]` and `v_b` `[kv_lora_rank, v_dim, heads]`), `nope` (`qk_rope_dim` unrotated when `nope == true`), and YaRN RoPE scaling (`rope_factor`, `yarn_context`, `beta_fast`, `beta_slow`, `yarn_log_multiplier`); added `KimiLinearMapping()`, `DeepSeek2Mapping()`, and `Mistral4Mapping()` with `FromTensorDim`/`FromTensor` rule helpers; and verified against synthetic fixtures and the archived `Kimi-Linear-48B-A3B-Instruct-Q8_0`, `GLM-4.7-Flash-Q8_0`, and `Mistral-Small-4-119B-2603-UD-Q4_K_XL` checkpoints on `/mnt/llm`, completing Spike 44 ([evidence](docs/experiments/m35-kimi-linear-and-glm-mla-mappings/README.md)).
+
 - Optional MCP media server (`llmp mcp-media`) and EmbeddingGemma 2 assessment & pooling pipeline
   (`src/cli/mcp_media.{h,cc}`, `src/cli/cli.cc`, `src/model/embedding_pipeline.{h,cc}`,
   `tests/unit/mcp_media_test.cc`, `tests/unit/embedding_pipeline_test.cc`):

@@ -73,10 +73,8 @@ constexpr std::array kParams{
               .least = 1e-30,
               .most = 1e12,
               .fallback = 10000.0},
-    ParamSpec{.name = "rope_style",
-              .type = ParamType::kName,
-              .required = false,
-              .choices = kRopeStyles},
+    ParamSpec{
+        .name = "rope_style", .type = ParamType::kName, .required = false, .choices = kRopeStyles},
     ParamSpec{.name = "kv_encoding",
               .type = ParamType::kName,
               .required = false,
@@ -84,6 +82,38 @@ constexpr std::array kParams{
     ParamSpec{
         .name = "rollback", .type = ParamType::kName, .required = false, .choices = kRollbacks},
     Flag("replayable"),
+    Flag("split_kv_b"),
+    Flag("nope"),
+    ParamSpec{.name = "rope_factor",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 1.0,
+              .most = 1e6,
+              .fallback = 1.0},
+    ParamSpec{.name = "yarn_context",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1048576,
+              .fallback = 0.0},
+    ParamSpec{.name = "beta_fast",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1e6,
+              .fallback = 32.0},
+    ParamSpec{.name = "beta_slow",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1e6,
+              .fallback = 1.0},
+    ParamSpec{.name = "yarn_log_multiplier",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 10.0,
+              .fallback = 0.0},
 };
 
 enum : std::uint16_t {
@@ -97,6 +127,8 @@ enum : std::uint16_t {
   kOutput,
   kNorm,
   kPostNorm,
+  kKB,
+  kVB,
 };
 
 constexpr std::array kRoles{
@@ -110,6 +142,8 @@ constexpr std::array kRoles{
     WeightRole{.name = "output"},
     WeightRole{.name = "norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
     WeightRole{.name = "post_norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
+    WeightRole{.name = "k_b"},
+    WeightRole{.name = "v_b"},
 };
 
 struct Dims {
@@ -122,11 +156,18 @@ struct Dims {
   std::uint64_t v_dim = 0;
   float eps = 1e-6F;
   float rope_base = 10000.0F;
+  float rope_factor = 1.0F;
+  std::uint32_t yarn_context = 0;
+  float beta_fast = 32.0F;
+  float beta_slow = 1.0F;
+  float yarn_log_multiplier = 0.0F;
   std::string_view placement;
   std::string_view rope_style;
   std::string_view kv_encoding;
   std::string_view rollback;
   bool replayable = false;
+  bool split_kv_b = false;
+  bool nope = false;
   std::uint64_t qk_dim() const { return qk_nope_dim + qk_rope_dim; }
 };
 
@@ -142,12 +183,33 @@ Dims DimsOf(const Instance& in) {
       .v_dim = static_cast<std::uint64_t>(p.Int("v_dim")),
       .eps = F32(p.Real("eps")),
       .rope_base = F32(p.Real("rope_base")),
+      .rope_factor = p.Given("rope_factor") ? F32(p.Real("rope_factor")) : 1.0F,
+      .yarn_context =
+          p.Given("yarn_context") ? static_cast<std::uint32_t>(p.Int("yarn_context")) : 0,
+      .beta_fast = p.Given("beta_fast") ? F32(p.Real("beta_fast")) : 32.0F,
+      .beta_slow = p.Given("beta_slow") ? F32(p.Real("beta_slow")) : 1.0F,
+      .yarn_log_multiplier =
+          p.Given("yarn_log_multiplier") ? F32(p.Real("yarn_log_multiplier")) : 0.0F,
       .placement = p.Name("placement"),
       .rope_style = p.Name("rope_style"),
       .kv_encoding = p.Name("kv_encoding"),
       .rollback = p.Name("rollback"),
       .replayable = p.Flag("replayable"),
+      .split_kv_b = p.Flag("split_kv_b"),
+      .nope = p.Flag("nope"),
   };
+}
+
+ir::RopeParams MakeRopeParams(const Dims& d) {
+  const YarnParams yarn{
+      .factor = d.rope_factor,
+      .context = d.yarn_context,
+      .beta_fast = d.beta_fast,
+      .beta_slow = d.beta_slow,
+  };
+  const auto mode = d.rope_style == "neox" ? ir::RopeMode::kNeox : ir::RopeMode::kNormal;
+  return MakeRopeParams(mode, static_cast<std::uint32_t>(d.qk_rope_dim), 0, d.yarn_context,
+                        d.rope_base, 1.0F, yarn);
 }
 
 std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
@@ -174,7 +236,12 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   }
   out.push_back(Role(kKvA, {w, d.kv_lora_rank + d.qk_rope_dim}));
   out.push_back(Role(kKvANorm, {d.kv_lora_rank}));
-  out.push_back(Role(kKvB, {d.kv_lora_rank, d.heads * (d.qk_nope_dim + d.v_dim)}));
+  if (d.split_kv_b) {
+    out.push_back(Role(kKB, {d.qk_nope_dim, d.kv_lora_rank, d.heads}));
+    out.push_back(Role(kVB, {d.kv_lora_rank, d.v_dim, d.heads}));
+  } else {
+    out.push_back(Role(kKvB, {d.kv_lora_rank, d.heads * (d.qk_nope_dim + d.v_dim)}));
+  }
   out.push_back(Role(kOutput, {d.heads * d.v_dim, w}));
   if (d.placement == "sandwich") {
     out.push_back(Role(kPostNorm, {w}));
@@ -187,36 +254,37 @@ model::StateContract State(const Instance& in) {
   const auto enc = d.kv_encoding == "q8_0" ? format::Encoding::kQ8_0 : format::Encoding::kF16;
   const auto rollback =
       d.rollback == "snapshot" ? model::Rollback::kSnapshot : model::Rollback::kTruncate;
-  const auto k_cells = model::CellBytes(enc, d.heads * d.qk_dim());
-  const auto v_cells = model::CellBytes(enc, d.heads * d.v_dim);
+  const auto k_cells = d.split_kv_b ? model::CellBytes(enc, d.kv_lora_rank + d.qk_rope_dim)
+                                    : model::CellBytes(enc, d.heads * d.qk_dim());
+  const auto v_cells = d.split_kv_b ? model::CellBytes(enc, d.kv_lora_rank)
+                                    : model::CellBytes(enc, d.heads * d.v_dim);
   base::Check(k_cells.has_value() && v_cells.has_value(), "validated mla cell geometry");
   return {
-      .tensors = {
-          model::StateTensorContract{
-              .name = "k",
-              .kind = model::StateKind::kKv,
-              .encoding = enc,
-              .cell_bytes = *k_cells,
-              .cells = model::CellRule::kPerPosition,
-              .rollback = rollback,
-              .replayable = d.replayable,
+      .tensors =
+          {
+              model::StateTensorContract{
+                  .name = "k",
+                  .kind = model::StateKind::kKv,
+                  .encoding = enc,
+                  .cell_bytes = *k_cells,
+                  .cells = model::CellRule::kPerPosition,
+                  .rollback = rollback,
+                  .replayable = d.replayable,
+              },
+              model::StateTensorContract{
+                  .name = "v",
+                  .kind = model::StateKind::kKv,
+                  .encoding = enc,
+                  .cell_bytes = *v_cells,
+                  .cells = model::CellRule::kPerPosition,
+                  .rollback = rollback,
+                  .replayable = d.replayable,
+              },
           },
-          model::StateTensorContract{
-              .name = "v",
-              .kind = model::StateKind::kKv,
-              .encoding = enc,
-              .cell_bytes = *v_cells,
-              .cells = model::CellRule::kPerPosition,
-              .rollback = rollback,
-              .replayable = d.replayable,
-          },
-      },
   };
 }
 
-std::vector<MaskUse> Masks(const Instance& /*in*/) {
-  return {{.tensor = 0, .window = 0}};
-}
+std::vector<MaskUse> Masks(const Instance& /*in*/) { return {{.tensor = 0, .window = 0}}; }
 
 CellKey CellsOf(const Fragment& f, std::size_t tensor) {
   return {.capacity = f.b.tensor(f.State(0, tensor)).ne(1), .ring = false, .frozen = false};
@@ -243,6 +311,124 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                                      : x;
   const std::uint64_t qk_dim = d.qk_dim();
 
+  if (d.split_kv_b) {
+    // 1. Query projection
+    ir::TensorId q_lat{};
+    if (f.stream_needed) {
+      ir::TensorId q_raw{};
+      if (d.q_lora_rank > 0) {
+        const ir::TensorId q_lat_in =
+            b.Mul(b.RmsNorm(b.MatMul(w(kQa), in_stream), d.eps), parameters.Norm(kQaNorm));
+        q_raw = b.MatMul(w(kQb), q_lat_in);
+      } else {
+        q_raw = b.MatMul(w(kQ), in_stream);
+      }
+
+      if (d.qk_rope_dim > 0) {
+        const std::uint64_t el = 4;
+        const std::uint64_t stride_head = qk_dim * el;
+        const std::uint64_t stride_row = d.heads * qk_dim * el;
+        const std::uint64_t stride_batch = stride_row * rows;
+        const format::Shape shape_nope = Shape({d.qk_nope_dim, d.heads, rows, 1});
+        const format::Shape shape_rope = Shape({d.qk_rope_dim, d.heads, rows, 1});
+        const ir::TensorId q_nope =
+            b.Cont(b.View(q_raw, shape_nope, {el, stride_head, stride_row, stride_batch}, 0));
+        const ir::TensorId q_rope = b.Cont(b.View(
+            q_raw, shape_rope, {el, stride_head, stride_row, stride_batch}, d.qk_nope_dim * el));
+        ir::TensorId q_rot = q_rope;
+        if (!d.nope) {
+          q_rot = b.Rope(q_rope, f.step.Positions(), {}, MakeRopeParams(d));
+        }
+        const ir::TensorId q_nope_3d = b.Cont(b.Permute(q_nope, {0, 2, 1, 3}));
+        const ir::TensorId q_abs = b.MatMul(w(kKB), q_nope_3d);
+        const ir::TensorId q_rope_3d = b.Cont(b.Permute(q_rot, {0, 2, 1, 3}));
+        const ir::TensorId q_lat_3d = b.Concat(q_abs, q_rope_3d, 0);
+        q_lat = b.Cont(b.Permute(q_lat_3d, {0, 2, 1, 3}));
+      } else {
+        const ir::TensorId q_nope = b.Reshape(q_raw, Shape({d.qk_nope_dim, d.heads, rows, 1}));
+        const ir::TensorId q_nope_3d = b.Cont(b.Permute(q_nope, {0, 2, 1, 3}));
+        const ir::TensorId q_abs = b.MatMul(w(kKB), q_nope_3d);
+        q_lat = b.Cont(b.Permute(q_abs, {0, 2, 1, 3}));
+      }
+    }
+
+    // 2. Key/Value projection
+    const ir::TensorId kva = b.MatMul(w(kKvA), in_stream);
+    const std::uint64_t el = 4;
+    const std::uint64_t kva_stride = (d.kv_lora_rank + d.qk_rope_dim) * el;
+    const ir::TensorId c_kv =
+        b.Cont(b.View(kva, Shape({d.kv_lora_rank, rows}), {el, kva_stride}, 0));
+    const ir::TensorId c_norm = b.Mul(b.RmsNorm(c_kv, d.eps), parameters.Norm(kKvANorm));
+
+    ir::TensorId k_rows{};
+    if (d.qk_rope_dim > 0) {
+      const ir::TensorId k_r = b.Cont(
+          b.View(kva, Shape({d.qk_rope_dim, 1, rows, 1}),
+                 {el, d.qk_rope_dim * el, kva_stride, kva_stride * rows}, d.kv_lora_rank * el));
+      ir::TensorId k_r_rot = k_r;
+      if (!d.nope) {
+        k_r_rot = b.Rope(k_r, f.step.Positions(), {}, MakeRopeParams(d));
+      }
+      const ir::TensorId k_r_2d = b.Reshape(k_r_rot, Shape({d.qk_rope_dim, rows}));
+      k_rows = b.Concat(c_norm, k_r_2d, 0);
+    } else {
+      k_rows = c_norm;
+    }
+    const ir::TensorId v_rows = c_norm;
+
+    // 3. KV Cache Store and Attention per segment
+    const std::uint64_t kd = d.kv_lora_rank + d.qk_rope_dim;
+    const std::uint64_t vd = d.kv_lora_rank;
+    const CellKey cells = CellsOf(f, 0);
+    const auto kv_enc = d.kv_encoding == "q8_0" ? format::Encoding::kQ8_0 : format::Encoding::kF16;
+
+    std::vector<ir::TensorId> outputs;
+    for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
+      const SegmentRows& seg = f.step.segments()[s];
+      const auto slice = [&](ir::TensorId t, std::uint64_t width) {
+        const auto nb = b.tensor(t).nb;
+        const format::Shape shape = Shape({width, seg.rows});
+        return b.View(t, shape, ViewStrides(nb[0], nb[1], 0, shape),
+                      std::uint64_t{seg.first_row} * nb[1]);
+      };
+      const ir::TensorId store = f.step.StoreCells(s, cells);
+      EmitKvCacheStore(b, f.State(s, 0), slice(k_rows, kd), store, kv_enc);
+      EmitKvCacheStore(b, f.State(s, 1), slice(v_rows, vd), store, kv_enc);
+      if (!f.stream_needed) continue;
+
+      const float scale = 1.0F / std::sqrt(static_cast<float>(qk_dim));
+      const ir::AttnParams attn_params{.scale = scale, .accumulate = ir::Accumulate::kF32};
+      const std::uint64_t read = f.step.ReadCells(s, cells);
+      auto mask = f.step.Mask(s, cells, 0);
+      if (!mask) return std::unexpected(mask.error());
+
+      b.SetOwner(static_cast<std::uint8_t>(s));
+      const ir::TensorId queries = EmitSegmentQueries(b, q_lat, kd, d.heads, seg, false, true);
+      const ir::TensorId keys = EmitKvCacheView(b, f.State(s, 0), kd, 1, read);
+      const ir::TensorId values = EmitKvCacheView(b, f.State(s, 1), vd, 1, read);
+      outputs.push_back(EmitSegmentAttention(b, queries, keys, values, *mask, {}, attn_params, vd,
+                                             d.heads, seg.rows));
+      b.SetJoined();
+    }
+
+    // 4. Output projection
+    if (!f.stream_needed) return FragmentOut{.stream = x};
+    const ir::TensorId out = JoinSegmentOutputs(b, outputs);
+    const ir::TensorId out_4d = b.Reshape(out, Shape({vd, d.heads, rows, 1}));
+    const ir::TensorId out_perm = b.Cont(b.Permute(out_4d, {0, 2, 1, 3}));
+    const ir::TensorId v_out = b.MatMul(w(kVB), out_perm);
+    const ir::TensorId v_out_perm = b.Cont(b.Permute(v_out, {0, 2, 1, 3}));
+    const ir::TensorId v_flat = b.Reshape(v_out_perm, Shape({d.v_dim * d.heads, rows}));
+    ir::TensorId projected = b.MatMul(w(kOutput), v_flat);
+    if (d.placement == "sandwich") {
+      projected = b.Mul(b.RmsNorm(projected, d.eps), parameters.Norm(kPostNorm));
+    }
+    if (d.placement == "pre" || d.placement == "sandwich") {
+      projected = b.Add(projected, x);
+    }
+    return FragmentOut{.stream = projected};
+  }
+
   // 1. Query projection
   ir::TensorId q{};
   if (f.stream_needed) {
@@ -266,14 +452,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
           b.Cont(b.View(q_raw, shape_nope, {el, stride_head, stride_row, stride_batch}, 0));
       const ir::TensorId q_rope = b.Cont(b.View(
           q_raw, shape_rope, {el, stride_head, stride_row, stride_batch}, d.qk_nope_dim * el));
-      const ir::RopeParams rope_params{
-          .mode = d.rope_style == "neox" ? ir::RopeMode::kNeox : ir::RopeMode::kNormal,
-          .dims = static_cast<std::uint32_t>(d.qk_rope_dim),
-          .base = d.rope_base,
-          .scale = 1.0F,
-          .attn_factor = 1.0F,
-      };
-      const ir::TensorId q_rot = b.Rope(q_rope, f.step.Positions(), {}, rope_params);
+      const ir::RopeParams rope_params = MakeRopeParams(d);
+      const ir::TensorId q_rot =
+          d.nope ? q_rope : b.Rope(q_rope, f.step.Positions(), {}, rope_params);
       q = b.Concat(q_nope, q_rot, 0);
     } else {
       q = b.Reshape(q_raw, Shape({qk_dim, d.heads, rows, 1}));
@@ -301,17 +482,11 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
 
   ir::TensorId k{};
   if (d.qk_rope_dim > 0) {
-    const ir::TensorId k_r =
-        b.Cont(b.View(kva, Shape({d.qk_rope_dim, 1, rows, 1}),
-                      {el, d.qk_rope_dim * el, kva_stride, kva_stride * rows}, d.kv_lora_rank * el));
-    const ir::RopeParams rope_params{
-        .mode = d.rope_style == "neox" ? ir::RopeMode::kNeox : ir::RopeMode::kNormal,
-        .dims = static_cast<std::uint32_t>(d.qk_rope_dim),
-        .base = d.rope_base,
-        .scale = 1.0F,
-        .attn_factor = 1.0F,
-    };
-    const ir::TensorId k_r_rot = b.Rope(k_r, f.step.Positions(), {}, rope_params);
+    const ir::TensorId k_r = b.Cont(b.View(kva, Shape({d.qk_rope_dim, 1, rows, 1}),
+                                           {el, d.qk_rope_dim * el, kva_stride, kva_stride * rows},
+                                           d.kv_lora_rank * el));
+    const ir::RopeParams rope_params = MakeRopeParams(d);
+    const ir::TensorId k_r_rot = d.nope ? k_r : b.Rope(k_r, f.step.Positions(), {}, rope_params);
     const ir::TensorId k_r_rep = b.Repeat(k_r_rot, Shape({d.qk_rope_dim, d.heads, rows, 1}));
     k = b.Concat(k_nope, k_r_rep, 0);
   } else {
@@ -422,16 +597,126 @@ std::expected<void, std::string> Reference(RefIO& io) {
     }
   }
   RmsRows(c_kv, d.kv_lora_rank, d.eps, weight(kKvANorm));
+
+  const ir::RopeParams rope_params = MakeRopeParams(d);
+
+  if (d.split_kv_b) {
+    const std::uint64_t kd = d.kv_lora_rank + d.qk_rope_dim;
+    const std::uint64_t vd = d.kv_lora_rank;
+    const std::span<const float> w_kb = weight(kKB);
+    const std::span<const float> w_vb = weight(kVB);
+
+    std::vector<double> q_lat(rows * d.heads * kd, 0.0);
+    std::vector<double> k_lat(rows * kd, 0.0);
+    std::vector<double> v_lat(rows * vd, 0.0);
+
+    std::uint64_t cur_row = 0;
+    for (std::size_t si = 0; si < io.segments.size(); ++si) {
+      const RefSegment& seg = io.segments[si];
+      for (std::uint64_t t = 0; t < seg.rows; ++t) {
+        const std::uint64_t r = cur_row + t;
+        const std::int64_t pos = static_cast<std::int64_t>(seg.past + t);
+
+        std::vector<double> k_r_token(d.qk_rope_dim);
+        if (d.qk_rope_dim > 0) {
+          std::copy_n(&k_r_all[r * d.qk_rope_dim], d.qk_rope_dim, k_r_token.begin());
+          if (!d.nope) {
+            RotateHeads(std::span(k_r_token), 1, d.qk_rope_dim, rope_params, pos);
+          }
+        }
+
+        std::copy_n(&c_kv[r * d.kv_lora_rank], d.kv_lora_rank, &k_lat[r * kd]);
+        if (d.qk_rope_dim > 0) {
+          std::copy_n(k_r_token.begin(), d.qk_rope_dim, &k_lat[r * kd + d.kv_lora_rank]);
+        }
+        std::copy_n(&c_kv[r * d.kv_lora_rank], d.kv_lora_rank, &v_lat[r * vd]);
+
+        for (std::uint64_t h = 0; h < d.heads; ++h) {
+          const double* q_nope_src = &q_raw[r * d.heads * qk_dim + h * qk_dim];
+          double* q_dst = &q_lat[r * d.heads * kd + h * kd];
+          const float* kb_h = &w_kb[h * (d.kv_lora_rank * d.qk_nope_dim)];
+          for (std::uint64_t j = 0; j < d.kv_lora_rank; ++j) {
+            const float* kb_row = &kb_h[j * d.qk_nope_dim];
+            double s = 0.0;
+            for (std::uint64_t k_idx = 0; k_idx < d.qk_nope_dim; ++k_idx) {
+              s += static_cast<double>(kb_row[k_idx]) * q_nope_src[k_idx];
+            }
+            q_dst[j] = s;
+          }
+          if (d.qk_rope_dim > 0) {
+            std::vector<double> q_rope_token(d.qk_rope_dim);
+            std::copy_n(q_nope_src + d.qk_nope_dim, d.qk_rope_dim, q_rope_token.begin());
+            if (!d.nope) {
+              RotateHeads(std::span(q_rope_token), 1, d.qk_rope_dim, rope_params, pos);
+            }
+            std::copy_n(q_rope_token.begin(), d.qk_rope_dim, q_dst + d.kv_lora_rank);
+          }
+        }
+      }
+      cur_row += seg.rows;
+    }
+
+    const auto kv_enc = d.kv_encoding == "q8_0" ? format::Encoding::kQ8_0 : format::Encoding::kF16;
+    std::vector<double> attended(rows * d.heads * vd, 0.0);
+    cur_row = 0;
+    for (std::size_t si = 0; si < io.segments.size(); ++si) {
+      const RefSegment& seg = io.segments[si];
+      auto& k_cache = io.state[si].at(0);
+      auto& v_cache = io.state[si].at(1);
+      for (std::uint64_t t = 0; t < seg.rows; ++t) {
+        const std::uint64_t r = cur_row + t;
+        const std::uint64_t cell = seg.past + t;
+        auto sk = StoreKvCacheRow(k_cache, cell, k_lat, r, 1, kd, kv_enc, io.store_row);
+        if (!sk) return std::unexpected(sk.error());
+        auto sv = StoreKvCacheRow(v_cache, cell, v_lat, r, 1, vd, kv_enc, io.store_row);
+        if (!sv) return std::unexpected(sv.error());
+      }
+
+      const double score_scale = 1.0 / std::sqrt(static_cast<double>(qk_dim));
+      for (std::uint64_t t = 0; t < seg.rows; ++t) {
+        const std::uint64_t r = cur_row + t;
+        const std::uint64_t read_cells = seg.past + t + 1;
+        std::vector<std::uint8_t> visible(read_cells, 1);
+        std::span<const double> q_row(q_lat.data() + r * d.heads * kd, d.heads * kd);
+        std::span<double> out_row(attended.data() + r * d.heads * vd, d.heads * vd);
+        AttendCacheRow(q_row, k_cache, v_cache, read_cells, visible, d.heads, 1, kd, vd, 1.0,
+                       score_scale, 0.0, {}, out_row);
+      }
+      cur_row += seg.rows;
+    }
+
+    std::vector<double> v_flat(rows * d.heads * d.v_dim, 0.0);
+    for (std::uint64_t r = 0; r < rows; ++r) {
+      for (std::uint64_t h = 0; h < d.heads; ++h) {
+        const double* att_h = &attended[r * d.heads * vd + h * vd];
+        double* v_dst = &v_flat[r * d.heads * d.v_dim + h * d.v_dim];
+        const float* vb_h = &w_vb[h * (d.v_dim * d.kv_lora_rank)];
+        for (std::uint64_t m = 0; m < d.v_dim; ++m) {
+          const float* vb_row = &vb_h[m * d.kv_lora_rank];
+          double s = 0.0;
+          for (std::uint64_t j = 0; j < d.kv_lora_rank; ++j) {
+            s += static_cast<double>(vb_row[j]) * att_h[j];
+          }
+          v_dst[m] = s;
+        }
+      }
+    }
+
+    std::vector<double> projected = Product(weight(kOutput), d.heads * d.v_dim, w, v_flat);
+    if (d.placement == "sandwich") {
+      RmsRows(projected, w, d.eps, weight(kPostNorm));
+    }
+    if (d.placement == "pre" || d.placement == "sandwich") {
+      for (std::size_t i = 0; i < projected.size(); ++i) {
+        projected[i] += residual[i];
+      }
+    }
+    io.stream = std::move(projected);
+    return {};
+  }
+
   const std::vector<double> kv_b =
       Product(weight(kKvB), d.kv_lora_rank, d.heads * (d.qk_nope_dim + d.v_dim), c_kv);
-
-  const ir::RopeParams rope_params{
-      .mode = d.rope_style == "neox" ? ir::RopeMode::kNeox : ir::RopeMode::kNormal,
-      .dims = static_cast<std::uint32_t>(d.qk_rope_dim),
-      .base = d.rope_base,
-      .scale = 1.0F,
-      .attn_factor = 1.0F,
-  };
 
   std::vector<double> q(rows * d.heads * qk_dim);
   std::vector<double> k(rows * d.heads * qk_dim);
@@ -447,7 +732,9 @@ std::expected<void, std::string> Reference(RefIO& io) {
       std::vector<double> k_r_token(d.qk_rope_dim);
       if (d.qk_rope_dim > 0) {
         std::copy_n(&k_r_all[r * d.qk_rope_dim], d.qk_rope_dim, k_r_token.begin());
-        RotateHeads(std::span(k_r_token), 1, d.qk_rope_dim, rope_params, pos);
+        if (!d.nope) {
+          RotateHeads(std::span(k_r_token), 1, d.qk_rope_dim, rope_params, pos);
+        }
       }
 
       for (std::uint64_t h = 0; h < d.heads; ++h) {
@@ -457,7 +744,9 @@ std::expected<void, std::string> Reference(RefIO& io) {
         if (d.qk_rope_dim > 0) {
           std::vector<double> q_rope_token(d.qk_rope_dim);
           std::copy_n(q_src + d.qk_nope_dim, d.qk_rope_dim, q_rope_token.begin());
-          RotateHeads(std::span(q_rope_token), 1, d.qk_rope_dim, rope_params, pos);
+          if (!d.nope) {
+            RotateHeads(std::span(q_rope_token), 1, d.qk_rope_dim, rope_params, pos);
+          }
           std::copy_n(q_rope_token.begin(), d.qk_rope_dim, q_dst + d.qk_nope_dim);
         }
 

@@ -392,6 +392,24 @@ std::expected<std::vector<std::optional<RoleFormat>>, std::string> RoleFormats(
     }
     slot->parts.emplace_back(w.tensor, w.part);
   }
+  for (std::size_t r = 0; r < out.size(); ++r) {
+    if (!out[r]) continue;
+    const auto& transform = in.def->roles[r].import_transform;
+    auto& fmt = out[r]->format;
+    if (transform.squeeze_rank != 0 && fmt.shape.rank == transform.squeeze_rank &&
+        fmt.layout == format::Layout::kDense) {
+      for (std::size_t d = 0; d < fmt.shape.rank; ++d) {
+        if (((transform.squeeze_axes >> d) & 1U) != 0 && fmt.shape.ne[d] == 1) {
+          for (std::size_t j = d; j + 1 < format::kMaxDims; ++j) {
+            fmt.shape.ne[j] = fmt.shape.ne[j + 1];
+          }
+          fmt.shape.ne[format::kMaxDims - 1] = 1;
+          --fmt.shape.rank;
+          break;
+        }
+      }
+    }
+  }
   return out;
 }
 

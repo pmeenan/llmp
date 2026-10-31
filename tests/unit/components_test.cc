@@ -2312,8 +2312,8 @@ std::vector<format::TensorFormat> MoeFormats(Encoding e, bool stacked) {
           Vector(kWidth),
           // Qwen3.8's roles, unused here: each product's expert scales,
           // the shared expert's gate, router_bias, latent_in, latent_out.
-          Vector(kExperts), Vector(kExperts), Vector(kExperts), Vector(kWidth),
-          Vector(kExperts), Matrix(e, kWidth, kWidth), Matrix(e, kWidth, kWidth)};
+          Vector(kExperts), Vector(kExperts), Vector(kExperts), Vector(kWidth), Vector(kExperts),
+          Matrix(e, kWidth, kWidth), Matrix(e, kWidth, kWidth)};
 }
 
 ComponentRef Moe(bool stacked, bool scales, bool normalize) {
@@ -3557,7 +3557,7 @@ TEST(ComponentCatalogTest, ImportTransformsAreConsistentWithTheirComponents) {
   }
   EXPECT_EQ(ordered, 8U);  // GDN's tiled roles
   EXPECT_EQ(experts, 3U);  // a MoE's gate, up and down
-  EXPECT_EQ(squeezed, 3U);
+  EXPECT_EQ(squeezed, 8U);
   EXPECT_GE(tables, 5U);
   EXPECT_EQ(ImportTransformOf("ffn.moe", 1, "no-such-role"), nullptr);
   EXPECT_EQ(ImportTransformOf("no.such", 1, "table"), nullptr);
@@ -3576,10 +3576,10 @@ TEST(ComponentsTest, CenteredLayerNormMatchesReferenceAcrossComponents) {
   Compare(*norm, nf, {}, rows, 1e-5);
 
   // 2. ffn.glu with norm = "layer"
-  auto ffn = MakeInstance(C("ffn.glu", {P("norm", N("layer")), P("placement", N("pre")),
-                                        P("eps", R(1e-5)), P("activation", N("silu")),
-                                        P("hidden", I(96))}),
-                          kFacts, Site::kLayer, 0, 2);
+  auto ffn =
+      MakeInstance(C("ffn.glu", {P("norm", N("layer")), P("placement", N("pre")), P("eps", R(1e-5)),
+                                 P("activation", N("silu")), P("hidden", I(96))}),
+                   kFacts, Site::kLayer, 0, 2);
   ASSERT_TRUE(ffn.has_value()) << ffn.error();
   const std::vector<format::TensorFormat> ffn_formats{
       Vector(kWidth), Matrix(Encoding::kF32, kWidth, 96), Matrix(Encoding::kF32, kWidth, 96),
@@ -3587,14 +3587,13 @@ TEST(ComponentsTest, CenteredLayerNormMatchesReferenceAcrossComponents) {
   Compare(*ffn, ffn_formats, {}, rows, 1e-5);
 
   // 3. attention.dense with norm = "layer"
-  auto attn = MakeInstance(C("attention.dense", {P("norm", N("layer")), P("placement", N("pre")),
-                                                 P("eps", R(1e-5)), P("heads", I(4)),
-                                                 P("kv_heads", I(2)), P("key_dim", I(32)),
-                                                 P("value_dim", I(32)), P("scale", R(0.125)),
-                                                 P("window", I(0)), P("rotation", N("normal")),
-                                                 P("rope_dims", I(32)), P("rope_base", R(10000.0)),
-                                                 P("rope_scale", R(1.0))}),
-                           kFacts, Site::kLayer, 0, 1);
+  auto attn = MakeInstance(
+      C("attention.dense",
+        {P("norm", N("layer")), P("placement", N("pre")), P("eps", R(1e-5)), P("heads", I(4)),
+         P("kv_heads", I(2)), P("key_dim", I(32)), P("value_dim", I(32)), P("scale", R(0.125)),
+         P("window", I(0)), P("rotation", N("normal")), P("rope_dims", I(32)),
+         P("rope_base", R(10000.0)), P("rope_scale", R(1.0))}),
+      kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(attn.has_value()) << attn.error();
   const std::vector<format::TensorFormat> attn_formats{
       Vector(kWidth), Matrix(Encoding::kF32, kWidth, 128), Matrix(Encoding::kF32, kWidth, 64),
@@ -3609,14 +3608,13 @@ TEST(ComponentsTest, ParallelAttentionAndFfnMatchReference) {
        .tokens = {4, 0, 19, 7, 3}},
   };
   // attention.dense with parallel = true
-  auto attn = MakeInstance(C("attention.dense", {P("parallel", ParamValue(true)),
-                                                 P("placement", N("pre")), P("eps", R(1e-5)),
-                                                 P("heads", I(4)), P("kv_heads", I(2)),
-                                                 P("key_dim", I(32)), P("value_dim", I(32)),
-                                                 P("scale", R(0.125)), P("window", I(0)),
-                                                 P("rotation", N("normal")), P("rope_dims", I(32)),
-                                                 P("rope_base", R(10000.0)), P("rope_scale", R(1.0))}),
-                           kFacts, Site::kLayer, 0, 1);
+  auto attn = MakeInstance(
+      C("attention.dense",
+        {P("parallel", ParamValue(true)), P("placement", N("pre")), P("eps", R(1e-5)),
+         P("heads", I(4)), P("kv_heads", I(2)), P("key_dim", I(32)), P("value_dim", I(32)),
+         P("scale", R(0.125)), P("window", I(0)), P("rotation", N("normal")), P("rope_dims", I(32)),
+         P("rope_base", R(10000.0)), P("rope_scale", R(1.0))}),
+      kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(attn.has_value()) << attn.error();
   const std::vector<format::TensorFormat> attn_formats{
       Vector(kWidth), Matrix(Encoding::kF32, kWidth, 128), Matrix(Encoding::kF32, kWidth, 64),
@@ -3625,10 +3623,10 @@ TEST(ComponentsTest, ParallelAttentionAndFfnMatchReference) {
   Compare(*attn, attn_formats, cells, AttentionSteps(32), 1e-5, 1e-5);
 
   // ffn.glu with gated = false
-  auto ffn_ungated = MakeInstance(C("ffn.glu", {P("gated", ParamValue(false)),
-                                                P("placement", N("pre")), P("eps", R(1e-5)),
-                                                P("activation", N("silu")), P("hidden", I(96))}),
-                                  kFacts, Site::kLayer, 0, 2);
+  auto ffn_ungated = MakeInstance(
+      C("ffn.glu", {P("gated", ParamValue(false)), P("placement", N("pre")), P("eps", R(1e-5)),
+                    P("activation", N("silu")), P("hidden", I(96))}),
+      kFacts, Site::kLayer, 0, 2);
   ASSERT_TRUE(ffn_ungated.has_value()) << ffn_ungated.error();
   const auto ffn_shapes = ffn_ungated->def->shapes(*ffn_ungated);
   ASSERT_TRUE(ffn_shapes.has_value());
@@ -3644,13 +3642,13 @@ TEST(ComponentsTest, ParallelAttentionAndFfnMatchReference) {
 TEST(ComponentsTest, LongRopeAndFusedQkvAndNoPeMatchReference) {
   const std::array<std::uint64_t, 2> cells{64, 64};
   // 1. NoPE: rope_dims = 0
-  auto nope = MakeInstance(C("attention.dense", {P("placement", N("pre")), P("eps", R(1e-5)),
-                                                 P("heads", I(4)), P("kv_heads", I(2)),
-                                                 P("key_dim", I(32)), P("value_dim", I(32)),
-                                                 P("scale", R(0.125)), P("window", I(0)),
-                                                 P("rotation", N("normal")), P("rope_dims", I(0)),
-                                                 P("rope_base", R(10000.0)), P("rope_scale", R(1.0))}),
-                           kFacts, Site::kLayer, 0, 1);
+  auto nope =
+      MakeInstance(C("attention.dense",
+                     {P("placement", N("pre")), P("eps", R(1e-5)), P("heads", I(4)),
+                      P("kv_heads", I(2)), P("key_dim", I(32)), P("value_dim", I(32)),
+                      P("scale", R(0.125)), P("window", I(0)), P("rotation", N("normal")),
+                      P("rope_dims", I(0)), P("rope_base", R(10000.0)), P("rope_scale", R(1.0))}),
+                   kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(nope.has_value()) << nope.error();
   const std::vector<format::TensorFormat> attn_formats{
       Vector(kWidth), Matrix(Encoding::kF32, kWidth, 128), Matrix(Encoding::kF32, kWidth, 64),
@@ -3658,15 +3656,13 @@ TEST(ComponentsTest, LongRopeAndFusedQkvAndNoPeMatchReference) {
   Compare(*nope, attn_formats, cells, AttentionSteps(32), kOutputTolerance, kF16StateTolerance);
 
   // 2. Fused QKV: qkv_fused = true
-  auto qkv_fused = MakeInstance(C("attention.dense", {P("qkv_fused", ParamValue(true)),
-                                                      P("placement", N("pre")), P("eps", R(1e-5)),
-                                                      P("heads", I(4)), P("kv_heads", I(2)),
-                                                      P("key_dim", I(32)), P("value_dim", I(32)),
-                                                      P("scale", R(0.125)), P("window", I(0)),
-                                                      P("rotation", N("normal")),
-                                                      P("rope_dims", I(32)), P("rope_base", R(10000.0)),
-                                                      P("rope_scale", R(1.0))}),
-                                kFacts, Site::kLayer, 0, 1);
+  auto qkv_fused = MakeInstance(
+      C("attention.dense",
+        {P("qkv_fused", ParamValue(true)), P("placement", N("pre")), P("eps", R(1e-5)),
+         P("heads", I(4)), P("kv_heads", I(2)), P("key_dim", I(32)), P("value_dim", I(32)),
+         P("scale", R(0.125)), P("window", I(0)), P("rotation", N("normal")), P("rope_dims", I(32)),
+         P("rope_base", R(10000.0)), P("rope_scale", R(1.0))}),
+      kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(qkv_fused.has_value()) << qkv_fused.error();
   const auto qkv_shapes = qkv_fused->def->shapes(*qkv_fused);
   ASSERT_TRUE(qkv_shapes.has_value());
@@ -3682,17 +3678,14 @@ TEST(ComponentsTest, LongRopeAndFusedQkvAndNoPeMatchReference) {
   for (const std::uint32_t ctx : {32U, 128U}) {
     StageFacts facts = kFacts;
     facts.context = ctx;
-    auto longrope = MakeInstance(C("attention.dense", {P("longrope", ParamValue(true)),
-                                                       P("yarn_context", I(64)),
-                                                       P("rope_factor", R(4.0)),
-                                                       P("placement", N("pre")), P("eps", R(1e-5)),
-                                                       P("heads", I(4)), P("kv_heads", I(2)),
-                                                       P("key_dim", I(32)), P("value_dim", I(32)),
-                                                       P("scale", R(0.125)), P("window", I(0)),
-                                                       P("rotation", N("normal")),
-                                                       P("rope_dims", I(32)), P("rope_base", R(10000.0)),
-                                                       P("rope_scale", R(1.0))}),
-                                 facts, Site::kLayer, 0, 1);
+    auto longrope = MakeInstance(
+        C("attention.dense",
+          {P("longrope", ParamValue(true)), P("yarn_context", I(64)), P("rope_factor", R(4.0)),
+           P("placement", N("pre")), P("eps", R(1e-5)), P("heads", I(4)), P("kv_heads", I(2)),
+           P("key_dim", I(32)), P("value_dim", I(32)), P("scale", R(0.125)), P("window", I(0)),
+           P("rotation", N("normal")), P("rope_dims", I(32)), P("rope_base", R(10000.0)),
+           P("rope_scale", R(1.0))}),
+        facts, Site::kLayer, 0, 1);
     ASSERT_TRUE(longrope.has_value()) << longrope.error();
     std::vector<format::TensorFormat> lr_formats(15);
     lr_formats[0] = Vector(kWidth);
@@ -3804,12 +3797,11 @@ TEST(ComponentsTest, MoeLatentAndUngatedSquaredReluWithSigmoidBiasMatchesReferen
   constexpr std::uint64_t kExperts = 8;
   constexpr std::uint64_t kExpertHidden = 16;
   auto in = MakeInstance(
-      C("ffn.moe",
-        {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("relu2")),
-         P("ungated", ParamValue(true)), P("latent_dim", I(kLatentDim)), P("hidden", I(0)),
-         P("experts", I(kExperts)), P("used", I(2)), P("expert_hidden", I(kExpertHidden)),
-         P("router", N("sigmoid_topk")), P("router_bias", ParamValue(true)),
-         P("router_input", N("stream"))}),
+      C("ffn.moe", {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("relu2")),
+                    P("ungated", ParamValue(true)), P("latent_dim", I(kLatentDim)),
+                    P("hidden", I(0)), P("experts", I(kExperts)), P("used", I(2)),
+                    P("expert_hidden", I(kExpertHidden)), P("router", N("sigmoid_topk")),
+                    P("router_bias", ParamValue(true)), P("router_input", N("stream"))}),
       kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value()) << in.error();
   const auto shapes = in->def->shapes(*in);
@@ -3847,11 +3839,10 @@ TEST(ComponentsTest, MoeScaleExpertInputMatchesReference) {
   constexpr std::uint64_t kExperts = 8;
   constexpr std::uint64_t kExpertHidden = 32;
   auto in = MakeInstance(
-      C("ffn.moe",
-        {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("silu")),
-         P("hidden", I(0)), P("experts", I(kExperts)), P("used", I(2)),
-         P("expert_hidden", I(kExpertHidden)), P("router", N("softmax_topk")),
-         P("router_input", N("stream")), P("scale_expert_input", ParamValue(true))}),
+      C("ffn.moe", {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("silu")),
+                    P("hidden", I(0)), P("experts", I(kExperts)), P("used", I(2)),
+                    P("expert_hidden", I(kExpertHidden)), P("router", N("softmax_topk")),
+                    P("router_input", N("stream")), P("scale_expert_input", ParamValue(true))}),
       kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value()) << in.error();
   const auto shapes = in->def->shapes(*in);
@@ -3890,11 +3881,10 @@ TEST(ComponentsTest, MlaLoraAndRoPeMatchesReference) {
   constexpr std::uint64_t kVDim = 16;
   constexpr std::uint64_t kQkDim = kQkNopeDim + kQkRopeDim;
   auto in = MakeInstance(
-      C("attention.mla",
-        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
-         P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
-         P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)),
-         P("v_dim", I(kVDim)), P("rope_base", R(10000.0))}),
+      C("attention.mla", {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+                          P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+                          P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)),
+                          P("v_dim", I(kVDim)), P("rope_base", R(10000.0))}),
       kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value()) << in.error();
   const auto shapes = in->def->shapes(*in);
@@ -3928,8 +3918,7 @@ TEST(ComponentsTest, MlaNoPeMatchesReference) {
       C("attention.mla",
         {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
          P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
-         P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)),
-         P("v_dim", I(kVDim))}),
+         P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)), P("v_dim", I(kVDim))}),
       kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value()) << in.error();
   const auto shapes = in->def->shapes(*in);
@@ -3960,11 +3949,10 @@ TEST(ComponentsTest, MlaDirectQueryMatchesReference) {
   constexpr std::uint64_t kVDim = 16;
   constexpr std::uint64_t kQkDim = kQkNopeDim + kQkRopeDim;
   auto in = MakeInstance(
-      C("attention.mla",
-        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
-         P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
-         P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)),
-         P("v_dim", I(kVDim)), P("rope_base", R(10000.0))}),
+      C("attention.mla", {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+                          P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+                          P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)),
+                          P("v_dim", I(kVDim)), P("rope_base", R(10000.0))}),
       kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value()) << in.error();
   const auto shapes = in->def->shapes(*in);
@@ -3993,9 +3981,8 @@ TEST(ComponentsTest, KdaPrefillDecodeMultiSegmentAndVerifyCommitMatchReference) 
   constexpr std::uint64_t kHd = kHeads * kHeadDim;
   auto in = MakeInstance(
       C("attention.kda",
-        {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)),
-         P("heads", I(kHeads)), P("f_rank", I(kFRank)), P("g_rank", I(kGRank)),
-         P("gate_lower_bound", R(-5.0))}),
+        {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)), P("heads", I(kHeads)),
+         P("f_rank", I(kFRank)), P("g_rank", I(kGRank)), P("gate_lower_bound", R(-5.0))}),
       kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value()) << in.error();
   const auto shapes = in->def->shapes(*in);
@@ -4044,10 +4031,9 @@ TEST(ComponentsTest, Mamba2PrefillDecodeMultiSegmentAndVerifyCommitMatchReferenc
   constexpr std::uint64_t kConvCh = kDInner + 2 * kGroups * kStateSize;
   constexpr std::uint64_t kTot = kDInner + kConvCh + kHeads;
   auto in = MakeInstance(
-      C("attention.mamba2",
-        {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)),
-         P("heads", I(kHeads)), P("state_size", I(kStateSize)), P("groups", I(kGroups)),
-         P("conv_bias", ParamValue(true))}),
+      C("attention.mamba2", {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)),
+                             P("heads", I(kHeads)), P("state_size", I(kStateSize)),
+                             P("groups", I(kGroups)), P("conv_bias", ParamValue(true))}),
       kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value()) << in.error();
   const auto shapes = in->def->shapes(*in);
@@ -4077,6 +4063,198 @@ TEST(ComponentsTest, Mamba2PrefillDecodeMultiSegmentAndVerifyCommitMatchReferenc
   ASSERT_TRUE(g.has_value()) << g.error();
   EXPECT_EQ(g->step.saves.size(), 3U);
   EXPECT_NE(in->def->commit, nullptr);
+}
+
+TEST(ComponentsTest, MlaSplitKvBMatchesReference) {
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kQLoraRank = 16;
+  constexpr std::uint64_t kKvLoraRank = 16;
+  constexpr std::uint64_t kQkNopeDim = 16;
+  constexpr std::uint64_t kQkRopeDim = 16;
+  constexpr std::uint64_t kVDim = 16;
+  constexpr std::uint64_t kQkDim = kQkNopeDim + kQkRopeDim;
+  auto in = MakeInstance(
+      C("attention.mla",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+         P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+         P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)), P("v_dim", I(kVDim)),
+         P("rope_base", R(10000.0)), P("split_kv_b", ParamValue(true))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value());
+  std::vector<format::TensorFormat> formats(12);
+  formats[1] = Matrix(Encoding::kF32, kWidth, kQLoraRank);
+  formats[2] = Vector(kQLoraRank);
+  formats[3] = Matrix(Encoding::kF32, kQLoraRank, kHeads * kQkDim);
+  formats[4] = Matrix(Encoding::kF32, kWidth, kKvLoraRank + kQkRopeDim);
+  formats[5] = Vector(kKvLoraRank);
+  formats[7] = Matrix(Encoding::kF32, kHeads * kVDim, kWidth);
+  formats[8] = Vector(kWidth);
+  formats[10] = Matrix3(Encoding::kF32, kQkNopeDim, kKvLoraRank, kHeads);
+  formats[11] = Matrix3(Encoding::kF32, kKvLoraRank, kVDim, kHeads);
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 3, 0, 256, 3)}}},
+      {.shape = {.segments = {Seg(0, 1, 3, 256, 1)}}},
+  };
+  const std::array<std::uint64_t, 2> cells{256, 256};
+  Compare(*in, formats, cells, steps, 1e-4);
+}
+
+TEST(ComponentsTest, MlaSplitKvBNoPeMatchesReference) {
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kQLoraRank = 16;
+  constexpr std::uint64_t kKvLoraRank = 16;
+  constexpr std::uint64_t kQkNopeDim = 16;
+  constexpr std::uint64_t kQkRopeDim = 16;
+  constexpr std::uint64_t kVDim = 16;
+  constexpr std::uint64_t kQkDim = kQkNopeDim + kQkRopeDim;
+  auto in = MakeInstance(
+      C("attention.mla", {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+                          P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+                          P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)),
+                          P("v_dim", I(kVDim)), P("rope_base", R(10000.0)),
+                          P("split_kv_b", ParamValue(true)), P("nope", ParamValue(true))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value());
+  std::vector<format::TensorFormat> formats(12);
+  formats[1] = Matrix(Encoding::kF32, kWidth, kQLoraRank);
+  formats[2] = Vector(kQLoraRank);
+  formats[3] = Matrix(Encoding::kF32, kQLoraRank, kHeads * kQkDim);
+  formats[4] = Matrix(Encoding::kF32, kWidth, kKvLoraRank + kQkRopeDim);
+  formats[5] = Vector(kKvLoraRank);
+  formats[7] = Matrix(Encoding::kF32, kHeads * kVDim, kWidth);
+  formats[8] = Vector(kWidth);
+  formats[10] = Matrix3(Encoding::kF32, kQkNopeDim, kKvLoraRank, kHeads);
+  formats[11] = Matrix3(Encoding::kF32, kKvLoraRank, kVDim, kHeads);
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 3, 0, 256, 3)}}},
+      {.shape = {.segments = {Seg(0, 1, 3, 256, 1)}}},
+  };
+  const std::array<std::uint64_t, 2> cells{256, 256};
+  Compare(*in, formats, cells, steps, 1e-4);
+}
+
+TEST(ComponentsTest, MlaAbsorbedSplitKvBMatchesUnabsorbed) {
+  constexpr std::uint64_t kHeads = 2;
+  constexpr std::uint64_t kQLoraRank = 8;
+  constexpr std::uint64_t kKvLoraRank = 8;
+  constexpr std::uint64_t kQkNopeDim = 8;
+  constexpr std::uint64_t kQkRopeDim = 8;
+  constexpr std::uint64_t kVDim = 8;
+  constexpr std::uint64_t kQkDim = kQkNopeDim + kQkRopeDim;
+
+  auto unsplit = MakeInstance(
+      C("attention.mla",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+         P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+         P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)), P("v_dim", I(kVDim)),
+         P("rope_base", R(10000.0)), P("split_kv_b", ParamValue(false))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(unsplit.has_value()) << unsplit.error();
+
+  auto split = MakeInstance(
+      C("attention.mla",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+         P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+         P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)), P("v_dim", I(kVDim)),
+         P("rope_base", R(10000.0)), P("split_kv_b", ParamValue(true))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(split.has_value()) << split.error();
+
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<float> dist(-0.5F, 0.5F);
+
+  std::vector<float> w_norm(kWidth, 1.0F);
+  std::vector<float> w_qa(kWidth * kQLoraRank);
+  for (float& x : w_qa) x = dist(rng);
+  std::vector<float> w_qa_norm(kQLoraRank, 1.0F);
+  std::vector<float> w_qb(kQLoraRank * kHeads * kQkDim);
+  for (float& x : w_qb) x = dist(rng);
+  std::vector<float> w_kva(kWidth * (kKvLoraRank + kQkRopeDim));
+  for (float& x : w_kva) x = dist(rng);
+  std::vector<float> w_kva_norm(kKvLoraRank, 1.0F);
+  std::vector<float> w_out(kHeads * kVDim * kWidth);
+  for (float& x : w_out) x = dist(rng);
+
+  std::vector<float> w_kb(kQkNopeDim * kKvLoraRank * kHeads);
+  for (float& x : w_kb) x = dist(rng);
+  std::vector<float> w_vb(kKvLoraRank * kVDim * kHeads);
+  for (float& x : w_vb) x = dist(rng);
+
+  std::vector<float> w_kvb(kKvLoraRank * kHeads * (kQkNopeDim + kVDim), 0.0F);
+  for (std::uint64_t h = 0; h < kHeads; ++h) {
+    for (std::uint64_t k_idx = 0; k_idx < kQkNopeDim; ++k_idx) {
+      const std::uint64_t col = h * (kQkNopeDim + kVDim) + k_idx;
+      for (std::uint64_t j = 0; j < kKvLoraRank; ++j) {
+        w_kvb[col * kKvLoraRank + j] =
+            w_kb[h * (kKvLoraRank * kQkNopeDim) + j * kQkNopeDim + k_idx];
+      }
+    }
+    for (std::uint64_t m = 0; m < kVDim; ++m) {
+      const std::uint64_t col = h * (kQkNopeDim + kVDim) + kQkNopeDim + m;
+      for (std::uint64_t j = 0; j < kKvLoraRank; ++j) {
+        w_kvb[col * kKvLoraRank + j] = w_vb[h * (kVDim * kKvLoraRank) + m * kKvLoraRank + j];
+      }
+    }
+  }
+
+  RefIO io_unsplit{.instance = &*unsplit};
+  io_unsplit.store_row = &ref::StoreStateRow;
+  io_unsplit.weights.resize(unsplit->def->roles.size());
+  io_unsplit.weights[1] = w_qa;
+  io_unsplit.weights[2] = w_qa_norm;
+  io_unsplit.weights[3] = w_qb;
+  io_unsplit.weights[4] = w_kva;
+  io_unsplit.weights[5] = w_kva_norm;
+  io_unsplit.weights[6] = w_kvb;
+  io_unsplit.weights[7] = w_out;
+  io_unsplit.weights[8] = w_norm;
+
+  RefIO io_split{.instance = &*split};
+  io_split.store_row = &ref::StoreStateRow;
+  io_split.weights.resize(split->def->roles.size());
+  io_split.weights[1] = w_qa;
+  io_split.weights[2] = w_qa_norm;
+  io_split.weights[3] = w_qb;
+  io_split.weights[4] = w_kva;
+  io_split.weights[5] = w_kva_norm;
+  io_split.weights[7] = w_out;
+  io_split.weights[8] = w_norm;
+  io_split.weights[10] = w_kb;
+  io_split.weights[11] = w_vb;
+
+  constexpr std::uint64_t kRows = 4;
+  std::vector<double> input_stream(kWidth * kRows);
+  for (double& x : input_stream) x = dist(rng);
+
+  io_unsplit.stream = input_stream;
+  io_split.stream = input_stream;
+
+  io_unsplit.segments = {{.rows = kRows, .past = 0, .read_cells = kRows, .outputs = true}};
+  io_split.segments = {{.rows = kRows, .past = 0, .read_cells = kRows, .outputs = true}};
+
+  io_unsplit.state = {{{std::vector<double>(kRows * kHeads * kQkDim, 0.0),
+                        std::vector<double>(kRows * kHeads * kVDim, 0.0)}}};
+  io_split.state = {{{std::vector<double>(kRows * (kKvLoraRank + kQkRopeDim), 0.0),
+                      std::vector<double>(kRows * kKvLoraRank, 0.0)}}};
+
+  ASSERT_TRUE(unsplit->def->reference(io_unsplit).has_value());
+  ASSERT_TRUE(split->def->reference(io_split).has_value());
+
+  ASSERT_EQ(io_unsplit.stream.size(), io_split.stream.size());
+  for (std::size_t i = 0; i < io_unsplit.stream.size(); ++i) {
+    EXPECT_NEAR(io_unsplit.stream[i], io_split.stream[i], 1e-3) << "Mismatch at " << i;
+  }
+}
+
+TEST(ComponentsTest, KdaSsmAImportTransformSqueezes2DTo1D) {
+  const auto* t = ImportTransformOf("attention.kda", 1, "a");
+  ASSERT_NE(t, nullptr);
+  EXPECT_EQ(t->squeeze_rank, 2);
+  EXPECT_EQ(t->squeeze_axes, 0b001);
 }
 
 }  // namespace
