@@ -43,11 +43,12 @@ ir::RopeParams MakeRopeParams(ir::RopeMode mode, std::uint32_t dims, std::uint32
                               float default_beta_slow = 1.0F);
 
 ir::TensorId EmitHeadNorm(ir::Builder& b, ir::TensorId heads, float eps,
-                          ir::TensorId norm_weight = {});
+                          ir::TensorId norm_weight = {}, bool layer_norm = false);
 
 ir::TensorId EmitHeadNormRope(ir::Builder& b, ir::TensorId heads, float eps,
                               ir::TensorId norm_weight, ir::TensorId positions, ir::TensorId freqs,
-                              const ir::RopeParams& rope, bool apply_norm = true);
+                              const ir::RopeParams& rope, bool apply_norm = true,
+                              bool layer_norm = false);
 
 ir::TensorId EmitInterleavedHeadSlice(ir::Builder& b, ir::TensorId full, std::uint64_t dim,
                                       std::uint64_t stride_dim, std::uint64_t heads,

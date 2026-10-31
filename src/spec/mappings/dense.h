@@ -15,5 +15,8 @@ namespace llmp::spec::mappings {
 const Mapping& Qwen2Mapping();
 const Mapping& LlamaMapping();
 const Mapping& MistralMapping();
+const Mapping& Phi3Mapping();
+const Mapping& CommandRMapping();
+const Mapping& Cohere2Mapping();
 }  // namespace llmp::spec::mappings
 #endif  // LLMP_SPEC_MAPPINGS_DENSE_H_

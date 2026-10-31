@@ -2188,5 +2188,246 @@ TEST(SpecTest, BindStageScalarsRequiresBoundNamesAndAcceptsTheWholeVocabulary) {
   EXPECT_FALSE(IsStageScalarName("image_rows"));
 }
 
+TEST(MappingTest, SynthesizeAndBuildStepForPhi3CommandRAndCohere2) {
+  const auto add_tensor = [](spec::Source& s, std::string name,
+                             std::initializer_list<std::uint64_t> ne) {
+    s.tensors.push_back({.name = std::move(name),
+                         .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf(ne))});
+  };
+
+  const auto find_weight = [](const ComponentRef& c, std::string_view role) -> const WeightBinding* {
+    for (const auto& w : c.weights) {
+      if (w.role == role) return &w;
+    }
+    return nullptr;
+  };
+
+  // 1. Phi3Mapping (short context & long context with LongRoPE)
+  {
+    spec::Source source{.architecture = "phi3", .container = "gguf"};
+    add_tensor(source, "token_embd.weight", {64, 256});
+    add_tensor(source, "blk.0.attn_norm.weight", {64});
+    add_tensor(source, "blk.0.attn_qkv.weight", {64, 192});
+    add_tensor(source, "blk.0.attn_output.weight", {64, 64});
+    add_tensor(source, "blk.0.ffn_norm.weight", {64});
+    add_tensor(source, "blk.0.ffn_up.weight", {64, 256});
+    add_tensor(source, "blk.0.ffn_down.weight", {128, 64});
+    add_tensor(source, "output_norm.weight", {64});
+    add_tensor(source, "output.weight", {64, 256});
+
+    const std::vector<SourceValue> short_values{
+        {.key = "phi3.context_length", .value = std::int64_t{4096}},
+        {.key = "phi3.embedding_length", .value = std::int64_t{64}},
+        {.key = "phi3.block_count", .value = std::int64_t{1}},
+        {.key = "phi3.feed_forward_length", .value = std::int64_t{128}},
+        {.key = "phi3.attention.head_count", .value = std::int64_t{4}},
+        {.key = "phi3.attention.head_count_kv", .value = std::int64_t{4}},
+        {.key = "phi3.attention.key_length", .value = std::int64_t{16}},
+        {.key = "phi3.attention.value_length", .value = std::int64_t{16}},
+        {.key = "phi3.attention.layer_norm_rms_epsilon", .value = 1e-5},
+        {.key = "phi3.rope.dimension_count", .value = std::int64_t{16}},
+        {.key = "phi3.rope.freq_base", .value = 10000.0},
+    };
+
+    const auto short_spec = Synthesize(mappings::Phi3Mapping(), source, short_values);
+    ASSERT_TRUE(short_spec.has_value()) << short_spec.error();
+    const ComponentRef& short_attn = short_spec->stages[0].layers[0].components[0];
+    const ComponentRef& short_ffn = short_spec->stages[0].layers[0].components[1];
+    EXPECT_EQ(short_attn.kind, "attention.dense");
+    const Param* p_qkv_fused = short_attn.Find("qkv_fused");
+    ASSERT_NE(p_qkv_fused, nullptr);
+    EXPECT_TRUE(std::get<bool>(p_qkv_fused->value));
+    const Param* p_longrope_short = short_attn.Find("longrope");
+    EXPECT_TRUE(p_longrope_short == nullptr || !std::get<bool>(p_longrope_short->value));
+    EXPECT_EQ(short_ffn.kind, "ffn.glu");
+    const Param* p_gated = short_ffn.Find("gated");
+    ASSERT_NE(p_gated, nullptr);
+    EXPECT_FALSE(std::get<bool>(p_gated->value));
+
+    // StageLayout and BuildStep for short context
+    const auto short_layout = components::StageLayout(*short_spec, 0, 4096, 64);
+    ASSERT_TRUE(short_layout.has_value()) << short_layout.error();
+    const components::Bindings short_bindings{.tensors = source.tensors, .state = &*short_layout};
+    const planner::StepShape shape{
+        .segments = {planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 64, .outputs = 1}}};
+    auto short_step = components::BuildStep(*short_spec, 0, shape, short_bindings);
+    ASSERT_TRUE(short_step.has_value()) << short_step.error();
+
+    // Now test long context LongRoPE:
+    spec::Source long_source = source;
+    add_tensor(long_source, "rope_factors_short.weight", {8});
+    add_tensor(long_source, "rope_factors_long.weight", {8});
+    std::vector<SourceValue> long_values = short_values;
+    for (auto& v : long_values) {
+      if (v.key == "phi3.context_length") v.value = std::int64_t{16384};
+    }
+    long_values.push_back({.key = "phi3.rope.scaling.type", .value = std::string("longrope")});
+    long_values.push_back({.key = "phi3.rope.scaling.factor", .value = 4.0});
+    long_values.push_back(
+        {.key = "phi3.rope.scaling.original_context_length", .value = std::int64_t{4096}});
+
+    const auto long_spec = Synthesize(mappings::Phi3Mapping(), long_source, long_values);
+    ASSERT_TRUE(long_spec.has_value()) << long_spec.error();
+    const ComponentRef& long_attn = long_spec->stages[0].layers[0].components[0];
+    const Param* p_longrope = long_attn.Find("longrope");
+    ASSERT_NE(p_longrope, nullptr);
+    EXPECT_TRUE(std::get<bool>(p_longrope->value));
+    const Param* p_factor = long_attn.Find("rope_factor");
+    ASSERT_NE(p_factor, nullptr);
+    EXPECT_DOUBLE_EQ(std::get<double>(p_factor->value), 4.0);
+    const Param* p_yarn_ctx = long_attn.Find("yarn_context");
+    ASSERT_NE(p_yarn_ctx, nullptr);
+    EXPECT_EQ(std::get<std::int64_t>(p_yarn_ctx->value), 4096);
+    const WeightBinding* w_short = find_weight(long_attn, "rope_freqs_short");
+    ASSERT_NE(w_short, nullptr);
+    EXPECT_EQ(w_short->tensor, "rope_factors_short.weight");
+    const WeightBinding* w_long = find_weight(long_attn, "rope_freqs_long");
+    ASSERT_NE(w_long, nullptr);
+    EXPECT_EQ(w_long->tensor, "rope_factors_long.weight");
+
+    const auto long_layout = components::StageLayout(*long_spec, 0, 16384, 64);
+    ASSERT_TRUE(long_layout.has_value()) << long_layout.error();
+    const components::Bindings long_bindings{.tensors = long_source.tensors, .state = &*long_layout};
+    auto long_step = components::BuildStep(*long_spec, 0, shape, long_bindings);
+    ASSERT_TRUE(long_step.has_value()) << long_step.error();
+  }
+
+  // 2. CommandRMapping
+  {
+    spec::Source source{.architecture = "command-r", .container = "gguf"};
+    add_tensor(source, "token_embd.weight", {64, 256});
+    add_tensor(source, "blk.0.attn_norm.weight", {64});
+    add_tensor(source, "blk.0.attn_q.weight", {64, 64});
+    add_tensor(source, "blk.0.attn_k.weight", {64, 32});
+    add_tensor(source, "blk.0.attn_v.weight", {64, 32});
+    add_tensor(source, "blk.0.attn_q_norm.weight", {16});
+    add_tensor(source, "blk.0.attn_k_norm.weight", {16});
+    add_tensor(source, "blk.0.attn_output.weight", {64, 64});
+    add_tensor(source, "blk.0.ffn_gate.weight", {64, 128});
+    add_tensor(source, "blk.0.ffn_up.weight", {64, 128});
+    add_tensor(source, "blk.0.ffn_down.weight", {128, 64});
+    add_tensor(source, "output_norm.weight", {64});
+    add_tensor(source, "output.weight", {64, 256});
+
+    const std::vector<SourceValue> values{
+        {.key = "command-r.context_length", .value = std::int64_t{8192}},
+        {.key = "command-r.embedding_length", .value = std::int64_t{64}},
+        {.key = "command-r.block_count", .value = std::int64_t{1}},
+        {.key = "command-r.feed_forward_length", .value = std::int64_t{128}},
+        {.key = "command-r.attention.head_count", .value = std::int64_t{4}},
+        {.key = "command-r.attention.head_count_kv", .value = std::int64_t{2}},
+        {.key = "command-r.attention.key_length", .value = std::int64_t{16}},
+        {.key = "command-r.attention.value_length", .value = std::int64_t{16}},
+        {.key = "command-r.attention.layer_norm_epsilon", .value = 1e-5},
+        {.key = "command-r.rope.dimension_count", .value = std::int64_t{16}},
+        {.key = "command-r.rope.freq_base", .value = 10000.0},
+        {.key = "command-r.logit_scale", .value = 0.5},
+    };
+
+    const auto spec = Synthesize(mappings::CommandRMapping(), source, values);
+    ASSERT_TRUE(spec.has_value()) << spec.error();
+    const ComponentRef& attn = spec->stages[0].layers[0].components[0];
+    const ComponentRef& ffn = spec->stages[0].layers[0].components[1];
+    const ComponentRef& final_norm = *spec->stages[0].heads.final_norm;
+    const ComponentRef& output = *spec->stages[0].heads.output;
+
+    const Param* p_attn_norm = attn.Find("norm");
+    ASSERT_NE(p_attn_norm, nullptr);
+    EXPECT_EQ(std::get<std::string>(p_attn_norm->value), "layer");
+    const Param* p_attn_par = attn.Find("parallel");
+    ASSERT_NE(p_attn_par, nullptr);
+    EXPECT_TRUE(std::get<bool>(p_attn_par->value));
+    const Param* p_attn_qk = attn.Find("qk_norm");
+    ASSERT_NE(p_attn_qk, nullptr);
+    EXPECT_TRUE(std::get<bool>(p_attn_qk->value));
+
+    const Param* p_ffn_norm = ffn.Find("norm");
+    ASSERT_NE(p_ffn_norm, nullptr);
+    EXPECT_EQ(std::get<std::string>(p_ffn_norm->value), "layer");
+    const Param* p_ffn_par = ffn.Find("parallel");
+    ASSERT_NE(p_ffn_par, nullptr);
+    EXPECT_TRUE(std::get<bool>(p_ffn_par->value));
+
+    const Param* p_fn_norm = final_norm.Find("norm");
+    ASSERT_NE(p_fn_norm, nullptr);
+    EXPECT_EQ(std::get<std::string>(p_fn_norm->value), "layer");
+
+    const Param* p_head_scale = output.Find("scale");
+    ASSERT_NE(p_head_scale, nullptr);
+    EXPECT_DOUBLE_EQ(std::get<double>(p_head_scale->value), 0.5);
+
+    const auto layout = components::StageLayout(*spec, 0, 8192, 64);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    const components::Bindings bindings{.tensors = source.tensors, .state = &*layout};
+    const planner::StepShape shape{
+        .segments = {planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 64, .outputs = 1}}};
+    auto step = components::BuildStep(*spec, 0, shape, bindings);
+    ASSERT_TRUE(step.has_value()) << step.error();
+  }
+
+  // 3. Cohere2Mapping
+  {
+    spec::Source source{.architecture = "cohere2", .container = "gguf"};
+    add_tensor(source, "token_embd.weight", {64, 256});
+    for (std::uint32_t il = 0; il < 4; ++il) {
+      add_tensor(source, std::format("blk.{}.attn_norm.weight", il), {64});
+      add_tensor(source, std::format("blk.{}.attn_q.weight", il), {64, 64});
+      add_tensor(source, std::format("blk.{}.attn_k.weight", il), {64, 32});
+      add_tensor(source, std::format("blk.{}.attn_v.weight", il), {64, 32});
+      add_tensor(source, std::format("blk.{}.attn_output.weight", il), {64, 64});
+      add_tensor(source, std::format("blk.{}.ffn_gate.weight", il), {64, 128});
+      add_tensor(source, std::format("blk.{}.ffn_up.weight", il), {64, 128});
+      add_tensor(source, std::format("blk.{}.ffn_down.weight", il), {128, 64});
+    }
+    add_tensor(source, "output_norm.weight", {64});
+    add_tensor(source, "output.weight", {64, 256});
+
+    const std::vector<SourceValue> values{
+        {.key = "cohere2.context_length", .value = std::int64_t{8192}},
+        {.key = "cohere2.embedding_length", .value = std::int64_t{64}},
+        {.key = "cohere2.block_count", .value = std::int64_t{4}},
+        {.key = "cohere2.feed_forward_length", .value = std::int64_t{128}},
+        {.key = "cohere2.attention.head_count", .value = std::int64_t{4}},
+        {.key = "cohere2.attention.head_count_kv", .value = std::int64_t{2}},
+        {.key = "cohere2.attention.key_length", .value = std::int64_t{16}},
+        {.key = "cohere2.attention.value_length", .value = std::int64_t{16}},
+        {.key = "cohere2.attention.layer_norm_epsilon", .value = 1e-5},
+        {.key = "cohere2.rope.dimension_count", .value = std::int64_t{16}},
+        {.key = "cohere2.rope.freq_base", .value = 10000.0},
+        {.key = "cohere2.attention.sliding_window", .value = std::int64_t{4096}},
+    };
+
+    const auto spec = Synthesize(mappings::Cohere2Mapping(), source, values);
+    ASSERT_TRUE(spec.has_value()) << spec.error();
+    ASSERT_EQ(spec->stages[0].layers.size(), 4U);
+
+    for (std::uint32_t il = 0; il < 3; ++il) {
+      const ComponentRef& s_attn = spec->stages[0].layers[il].components[0];
+      const Param* p_win = s_attn.Find("window");
+      ASSERT_NE(p_win, nullptr);
+      EXPECT_EQ(std::get<std::int64_t>(p_win->value), 4096);
+      const Param* p_rope = s_attn.Find("rope_dims");
+      ASSERT_NE(p_rope, nullptr);
+      EXPECT_EQ(std::get<std::int64_t>(p_rope->value), 16);
+    }
+
+    const ComponentRef& g_attn = spec->stages[0].layers[3].components[0];
+    const Param* p_win = g_attn.Find("window");
+    ASSERT_NE(p_win, nullptr);
+    EXPECT_EQ(std::get<std::int64_t>(p_win->value), 0);
+    const Param* p_rope = g_attn.Find("rope_dims");
+    ASSERT_NE(p_rope, nullptr);
+    EXPECT_EQ(std::get<std::int64_t>(p_rope->value), 0);
+
+    const auto layout = components::StageLayout(*spec, 0, 8192, 64);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    const components::Bindings bindings{.tensors = source.tensors, .state = &*layout};
+    const planner::StepShape shape{
+        .segments = {planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 64, .outputs = 1}}};
+    auto step = components::BuildStep(*spec, 0, shape, bindings);
+    ASSERT_TRUE(step.has_value()) << step.error();
+  }
+}
+
 }  // namespace
 }  // namespace llmp::spec

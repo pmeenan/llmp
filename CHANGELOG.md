@@ -24,6 +24,15 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- LongRoPE magnitude scaling, LayerNorm and parallel decoder blocks, logit scaling, and Phi-3 / Command R / Cohere 2 mappings
+  (`src/components/defs.h`, `src/components/blocks.cc`, `src/components/attention_core.{h,cc}`, `src/components/attention.cc`,
+  `src/components/ffn.cc`, `src/components/moe.cc`, `src/spec/mapping.cc`, `src/spec/mappings/dense.{h,cc}`):
+  added `norm = "rms" | "layer"` (mean-centered LayerNorm) across `norm.rms`, `attention.dense`, `ffn.glu`, and `ffn.moe`;
+  added `placement = "parallel"` (omitting residual add so `ffn.glu` reads the pre-attention stream and adds `x + attn + ffn`);
+  added LongRoPE `mscale` (`sqrt(1 + ln(s) / ln(L_0))` for $s > 1$) in `attention.dense` and `attention.borrowed`;
+  added logit `scale` in `head.linear`; and added declarative mappings for `phi3`, `command-r`, and `cohere2`, completing Spike 29
+  ([evidence](docs/experiments/m35-legacy-longrope-parallel-layernorm/README.md)).
+
 - Audio intake pre-decode header bounds, 30-second window splitting, 128-bin Slaney log-mel filterbank, and 24 kHz WAV encoding
   (`src/model/audio_pipeline.{h,cc}`, `src/model/CMakeLists.txt`, `tests/unit/audio_pipeline_test.cc`,
   `tests/unit/CMakeLists.txt`):

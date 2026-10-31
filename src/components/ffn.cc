@@ -28,12 +28,24 @@ namespace {
 constexpr std::array<std::string_view, 3> kPlacements{"sandwich", "pre", "bare"};
 constexpr std::array<std::string_view, 2> kActivations{"gelu_tanh", "silu"};
 
+constexpr ParamSpec Flag(std::string_view name, double fallback = 0.0) {
+  return {.name = name,
+          .type = ParamType::kBool,
+          .required = false,
+          .least = 0.0,
+          .most = 1.0,
+          .fallback = fallback};
+}
+
 constexpr std::array kParams{
     kNormZeroCentered,
+    kNormKind,
     ParamSpec{.name = "placement", .type = ParamType::kName, .choices = kPlacements},
     ParamSpec{.name = "eps", .type = ParamType::kReal, .least = 0.0, .most = 1.0},
     ParamSpec{.name = "activation", .type = ParamType::kName, .choices = kActivations},
     ParamSpec{.name = "hidden", .type = ParamType::kInt, .least = 1, .most = 1 << 20},
+    Flag("parallel"),
+    Flag("gated", 1.0),
 };
 
 enum : std::uint16_t { kNorm, kGate, kUp, kDown, kPostNorm };
@@ -47,6 +59,9 @@ constexpr std::array kRoles{
 
 bool Sandwich(const Instance& in) { return in.params.Name("placement") == "sandwich"; }
 bool Bare(const Instance& in) { return in.params.Name("placement") == "bare"; }
+bool Parallel(const Instance& in) { return in.params.Flag("parallel"); }
+bool Gated(const Instance& in) { return in.params.Flag("gated"); }
+bool LayerNormKind(const Instance& in) { return in.params.Name("norm") == "layer"; }
 std::uint64_t Hidden(const Instance& in) {
   return static_cast<std::uint64_t>(in.params.Int("hidden"));
 }
@@ -54,12 +69,21 @@ std::uint64_t Hidden(const Instance& in) {
 std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if (NormOffsetContradictsFold(in))
     return std::unexpected("zero-centered norms contradict the norm.plus_one fold");
+  const bool parallel = Parallel(in);
+  if (parallel && (Bare(in) || Sandwich(in)))
+    return std::unexpected("parallel FFN requires pre placement");
   const std::uint64_t w = in.stage.width;
   const std::uint64_t h = Hidden(in);
-  if (Bare(in))
-    return std::vector<RoleShape>{Role(kGate, {w, h}), Role(kUp, {w, h}), Role(kDown, {h, w})};
-  std::vector<RoleShape> out{Role(kNorm, {w}), Role(kGate, {w, h}), Role(kUp, {w, h}),
-                             Role(kDown, {h, w})};
+  const bool gated = Gated(in);
+  std::vector<RoleShape> out;
+  if (!Bare(in) && !parallel) out.push_back(Role(kNorm, {w}));
+  if (gated) {
+    out.push_back(Role(kGate, {w, h}));
+    out.push_back(Role(kUp, {w, h}));
+  } else {
+    out.push_back(Role(kUp, {w, 2 * h}));
+  }
+  out.push_back(Role(kDown, {h, w}));
   if (Sandwich(in)) out.push_back(Role(kPostNorm, {w}));
   return out;
 }
@@ -92,11 +116,26 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     return role == kNorm || role == kPostNorm ? parameters.Norm(role) : f.Weight(role);
   };
   const ir::TensorId x = f.stream;
-  const ir::TensorId h = Bare(f.instance) ? x : b.Mul(b.RmsNorm(x, eps), NormScale(b, w(kNorm)));
-  const ir::TensorId down = moe::EmitGlu(b, h, w(kGate), w(kUp), w(kDown), Kind(f.instance));
+  const bool parallel = Parallel(f.instance);
+  const bool layer_norm = LayerNormKind(f.instance);
+  ir::TensorId h{};
+  if (parallel) {
+    if (!f.carry.valid()) return std::unexpected("parallel FFN requires valid carry");
+    h = f.carry;
+  } else if (Bare(f.instance)) {
+    h = x;
+  } else {
+    const ir::TensorId normed = layer_norm ? b.LayerNorm(x, eps) : b.RmsNorm(x, eps);
+    h = b.Mul(normed, NormScale(b, w(kNorm)));
+  }
+  const bool gated = Gated(f.instance);
+  const ir::TensorId gate = gated ? w(kGate) : ir::TensorId{};
+  const ir::TensorId down = moe::EmitGlu(b, h, gate, w(kUp), w(kDown), Kind(f.instance));
   if (Bare(f.instance)) return FragmentOut{.stream = down};
+  if (parallel) return FragmentOut{.stream = b.Add(down, x)};
   if (!Sandwich(f.instance)) return FragmentOut{.stream = b.Add(down, x)};
-  return FragmentOut{.stream = b.Add(b.Mul(b.RmsNorm(down, eps), w(kPostNorm)), x)};
+  const ir::TensorId normed_down = layer_norm ? b.LayerNorm(down, eps) : b.RmsNorm(down, eps);
+  return FragmentOut{.stream = b.Add(b.Mul(normed_down, w(kPostNorm)), x)};
 }
 
 std::expected<void, std::string> Reference(RefIO& io) {
@@ -107,26 +146,57 @@ std::expected<void, std::string> Reference(RefIO& io) {
     return std::unexpected("ffn reference: a stream of another shape");
   }
   const bool bare = Bare(in);
+  const bool parallel = Parallel(in);
+  const bool layer_norm = LayerNormKind(in);
+  const bool gated = Gated(in);
+  if (parallel && io.carry.size() != width * io.rows()) {
+    return std::unexpected("parallel ffn reference: carry of another shape");
+  }
   std::array<std::vector<float>, kRoles.size()> adjusted;
-  if (!bare && in.params.Flag("norm_zero_centered")) {
+  if (!bare && !parallel && in.params.Flag("norm_zero_centered")) {
     for (const auto role : {kNorm, kPostNorm}) {
-      adjusted[role] = io.weights.at(role);
-      for (float& value : adjusted[role]) value += 1.0F;
+      if (role < io.weights.size() && !io.weights.at(role).empty()) {
+        adjusted[role] = io.weights.at(role);
+        for (float& value : adjusted[role]) value += 1.0F;
+      }
     }
   }
   const auto weight = [&](std::uint16_t role) -> std::span<const float> {
+    if (role >= io.weights.size() || io.weights.at(role).empty()) return {};
     return adjusted[role].empty() ? io.weights.at(role) : adjusted[role];
   };
   const double eps = F32(in.params.Real("eps"));
-  std::vector<double> h = io.stream;
-  if (!bare) RmsRows(h, width, eps, weight(kNorm));
-  std::vector<double> down = moe::GluReference(h, io.weights.at(kGate), io.weights.at(kUp),
+  std::vector<double> h;
+  if (parallel) {
+    h = io.carry;
+  } else {
+    h = io.stream;
+    if (!bare) {
+      if (layer_norm) {
+        LayerRows(h, width, eps, weight(kNorm));
+      } else {
+        RmsRows(h, width, eps, weight(kNorm));
+      }
+    }
+  }
+  std::span<const float> gate_w = gated ? io.weights.at(kGate) : std::span<const float>{};
+  std::vector<double> down = moe::GluReference(h, gate_w, io.weights.at(kUp),
                                                io.weights.at(kDown), width, hidden, Kind(in));
   if (bare) {
     io.stream = std::move(down);
     return {};
   }
-  if (Sandwich(in)) RmsRows(down, width, eps, weight(kPostNorm));
+  if (parallel) {
+    for (std::size_t i = 0; i < down.size(); ++i) io.stream[i] += down[i];
+    return {};
+  }
+  if (Sandwich(in)) {
+    if (layer_norm) {
+      LayerRows(down, width, eps, weight(kPostNorm));
+    } else {
+      RmsRows(down, width, eps, weight(kPostNorm));
+    }
+  }
   for (std::size_t i = 0; i < down.size(); ++i) io.stream[i] += down[i];
   return {};
 }

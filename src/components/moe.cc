@@ -63,6 +63,19 @@ namespace moe {
 
 ir::TensorId EmitGlu(ir::Builder& b, ir::TensorId h, ir::TensorId gate, ir::TensorId up,
                      ir::TensorId down, ir::GluKind kind, float limit) {
+  if (!gate.valid()) {
+    const ir::TensorId pair = b.MatMul(up, h);
+    const ir::TensorDesc pd = defs::Desc(b, pair);
+    const std::uint64_t hidden = pd.ne(0) / 2;
+    const std::uint64_t rows = pd.ne(1);
+    const format::Shape half = defs::Shape({hidden, rows});
+    const ir::TensorId g =
+        b.Cont(b.View(pair, half, defs::ViewStrides(pd.nb[0], pd.nb[1], 0, half), 0));
+    const ir::TensorId u = b.Cont(b.View(pair, half,
+                                         defs::ViewStrides(pd.nb[0], pd.nb[1], 0, half),
+                                         hidden * pd.nb[0]));
+    return b.MatMul(down, b.Glu(g, u, {.kind = kind, .limit = limit}));
+  }
   const ir::TensorId g = b.MatMul(gate, h);
   const ir::TensorId u = b.MatMul(up, h);
   return b.MatMul(down, b.Glu(g, u, {.kind = kind, .limit = limit}));
@@ -85,6 +98,19 @@ std::vector<double> GluReference(std::span<const double> h, std::span<const floa
                                  std::span<const float> up, std::span<const float> down,
                                  std::uint64_t width, std::uint64_t hidden, ir::GluKind kind,
                                  float limit) {
+  if (gate.empty()) {
+    const std::vector<double> pair = defs::Product(up, width, 2 * hidden, h);
+    const std::size_t rows = h.size() / width;
+    std::vector<double> u(rows * hidden);
+    for (std::size_t r = 0; r < rows; ++r) {
+      for (std::size_t i = 0; i < hidden; ++i) {
+        const double g_val = pair[(r * 2 * hidden) + i];
+        const double u_val = pair[(r * 2 * hidden) + hidden + i];
+        u[(r * hidden) + i] = GluOf(kind, g_val, u_val, limit);
+      }
+    }
+    return defs::Product(down, hidden, width, u);
+  }
   const std::vector<double> g = defs::Product(gate, width, hidden, h);
   std::vector<double> u = defs::Product(up, width, hidden, h);
   for (std::size_t i = 0; i < u.size(); ++i) u[i] = GluOf(kind, g[i], u[i], limit);

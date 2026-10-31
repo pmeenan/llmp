@@ -976,6 +976,18 @@ Implemented M3.5 plan items for audio pre-decode header bounds, 30-second window
 - **Verified in unit tests (`tests/unit/audio_pipeline_test.cc`):**
   9/9 unit tests in `audio_pipeline_test` passed.
 
+## LongRoPE magnitude scaling, LayerNorm and parallel blocks, logit scaling and Phi-3 / Command R / Cohere 2 mappings (2026-10-31, Spike 29)
+
+Implemented M3.5 legacy-tier component and mapping features for LongRoPE, LayerNorm, parallel attention + FFN blocks, logit scaling, and Phi-3 / Command R / Cohere 2 declarative mappings (`docs/plan.md` lines 2024–2025; Spike 29) ([details](experiments/m35-legacy-longrope-parallel-layernorm/README.md), prospective protocol `/tmp/protocol-m35-legacy-longrope-parallel-layernorm.md`, SHA-256 `b3869352c44495433679faf24072d4580ed57f66ab89b2d8a47e4afd9d0b69c8`):
+- **LayerNorm & Parallel Blocks (`src/components/defs.h`, `src/components/blocks.cc`, `src/components/attention_core.{h,cc}`, `src/components/attention.cc`, `src/components/ffn.cc`, `src/components/moe.cc`):**
+  Added `norm = "rms" | "layer"` (mean-centered LayerNorm via `b.LayerNorm` and `LayerRows`) to `norm.rms`, `attention.dense`, `ffn.glu`, and `ffn.moe`; added `placement = "parallel"` to `attention.dense` (`carry = f.stream`, omitting residual add) and `ffn.glu` (normalizing `f.carry` when valid and adding `f.stream + down + f.carry`).
+- **LongRoPE Magnitude Scaling & Head Logit Scale (`src/components/attention.cc`, `src/components/blocks.cc`):**
+  Added `longrope` (`attn_factor = sqrt(1 + ln(rope_factor) / ln(yarn_context))` for `rope_factor > 1.0`, combined with per-pair `rope_freqs`) to `attention.dense` and `attention.borrowed`; added `scale` to `head.linear` for Cohere's `logit_scale`.
+- **Declarative Mappings (`src/spec/mapping.cc`, `src/spec/mappings/dense.{h,cc}`):**
+  Added `phi3`, `command-r`, and `cohere2` mappings and wired parallel block carry wiring in `Synthesize`.
+- **Verified on Spark (`spark-b`, `spark-native`):**
+  All 5 new component tests, `EveryCatalogComponentHasAReferenceAndIsTested`, `SynthesizeAndBuildStepForPhi3CommandRAndCohere2`, and `CompiledMappingsAreValid` passed on both x86_64 and `spark-b`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

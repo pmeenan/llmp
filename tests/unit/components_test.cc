@@ -3562,5 +3562,163 @@ TEST(ComponentCatalogTest, ImportTransformsAreConsistentWithTheirComponents) {
   EXPECT_EQ(ImportTransformOf("no.such", 1, "table"), nullptr);
 }
 
+TEST(ComponentsTest, CenteredLayerNormMatchesReferenceAcrossComponents) {
+  const std::vector<Step> rows{
+      {.shape = {.segments = {Seg(0, 3, 0, 256, 1), Seg(1, 2, 7, 256, 2)}},
+       .tokens = {4, 0, 19, 7, 3}},
+  };
+  // 1. norm.rms with norm = "layer"
+  auto norm = MakeInstance(C("norm.rms", {P("norm", N("layer")), P("eps", R(1e-5))}), kFacts,
+                           Site::kFinalNorm, 0, 3);
+  ASSERT_TRUE(norm.has_value()) << norm.error();
+  const std::vector<format::TensorFormat> nf{Vector(kWidth)};
+  Compare(*norm, nf, {}, rows, 1e-5);
+
+  // 2. ffn.glu with norm = "layer"
+  auto ffn = MakeInstance(C("ffn.glu", {P("norm", N("layer")), P("placement", N("pre")),
+                                        P("eps", R(1e-5)), P("activation", N("silu")),
+                                        P("hidden", I(96))}),
+                          kFacts, Site::kLayer, 0, 2);
+  ASSERT_TRUE(ffn.has_value()) << ffn.error();
+  const std::vector<format::TensorFormat> ffn_formats{
+      Vector(kWidth), Matrix(Encoding::kF32, kWidth, 96), Matrix(Encoding::kF32, kWidth, 96),
+      Matrix(Encoding::kF32, 96, kWidth)};
+  Compare(*ffn, ffn_formats, {}, rows, 1e-5);
+
+  // 3. attention.dense with norm = "layer"
+  auto attn = MakeInstance(C("attention.dense", {P("norm", N("layer")), P("placement", N("pre")),
+                                                 P("eps", R(1e-5)), P("heads", I(4)),
+                                                 P("kv_heads", I(2)), P("key_dim", I(32)),
+                                                 P("value_dim", I(32)), P("scale", R(0.125)),
+                                                 P("window", I(0)), P("rotation", N("normal")),
+                                                 P("rope_dims", I(32)), P("rope_base", R(10000.0)),
+                                                 P("rope_scale", R(1.0))}),
+                           kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(attn.has_value()) << attn.error();
+  const std::vector<format::TensorFormat> attn_formats{
+      Vector(kWidth), Matrix(Encoding::kF32, kWidth, 128), Matrix(Encoding::kF32, kWidth, 64),
+      Matrix(Encoding::kF32, kWidth, 64), Matrix(Encoding::kF32, 128, kWidth)};
+  const std::array<std::uint64_t, 2> cells{64, 64};
+  Compare(*attn, attn_formats, cells, AttentionSteps(32), 1e-5, 1e-5);
+}
+
+TEST(ComponentsTest, ParallelAttentionAndFfnMatchReference) {
+  const std::vector<Step> rows{
+      {.shape = {.segments = {Seg(0, 3, 0, 256, 1), Seg(1, 2, 7, 256, 2)}},
+       .tokens = {4, 0, 19, 7, 3}},
+  };
+  // attention.dense with parallel = true
+  auto attn = MakeInstance(C("attention.dense", {P("parallel", ParamValue(true)),
+                                                 P("placement", N("pre")), P("eps", R(1e-5)),
+                                                 P("heads", I(4)), P("kv_heads", I(2)),
+                                                 P("key_dim", I(32)), P("value_dim", I(32)),
+                                                 P("scale", R(0.125)), P("window", I(0)),
+                                                 P("rotation", N("normal")), P("rope_dims", I(32)),
+                                                 P("rope_base", R(10000.0)), P("rope_scale", R(1.0))}),
+                           kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(attn.has_value()) << attn.error();
+  const std::vector<format::TensorFormat> attn_formats{
+      Vector(kWidth), Matrix(Encoding::kF32, kWidth, 128), Matrix(Encoding::kF32, kWidth, 64),
+      Matrix(Encoding::kF32, kWidth, 64), Matrix(Encoding::kF32, 128, kWidth)};
+  const std::array<std::uint64_t, 2> cells{64, 64};
+  Compare(*attn, attn_formats, cells, AttentionSteps(32), 1e-5, 1e-5);
+
+  // ffn.glu with gated = false
+  auto ffn_ungated = MakeInstance(C("ffn.glu", {P("gated", ParamValue(false)),
+                                                P("placement", N("pre")), P("eps", R(1e-5)),
+                                                P("activation", N("silu")), P("hidden", I(96))}),
+                                  kFacts, Site::kLayer, 0, 2);
+  ASSERT_TRUE(ffn_ungated.has_value()) << ffn_ungated.error();
+  const auto ffn_shapes = ffn_ungated->def->shapes(*ffn_ungated);
+  ASSERT_TRUE(ffn_shapes.has_value());
+  EXPECT_EQ(ffn_shapes->size(), 3U);
+  std::vector<format::TensorFormat> ffn_ungated_formats(4);
+  ffn_ungated_formats[0] = Vector(kWidth);
+  ffn_ungated_formats[1] = Vector(1);
+  ffn_ungated_formats[2] = Matrix(Encoding::kF32, kWidth, 192);
+  ffn_ungated_formats[3] = Matrix(Encoding::kF32, 96, kWidth);
+  Compare(*ffn_ungated, ffn_ungated_formats, {}, rows, 1e-5);
+}
+
+TEST(ComponentsTest, LongRopeAndFusedQkvAndNoPeMatchReference) {
+  const std::array<std::uint64_t, 2> cells{64, 64};
+  // 1. NoPE: rope_dims = 0
+  auto nope = MakeInstance(C("attention.dense", {P("placement", N("pre")), P("eps", R(1e-5)),
+                                                 P("heads", I(4)), P("kv_heads", I(2)),
+                                                 P("key_dim", I(32)), P("value_dim", I(32)),
+                                                 P("scale", R(0.125)), P("window", I(0)),
+                                                 P("rotation", N("normal")), P("rope_dims", I(0)),
+                                                 P("rope_base", R(10000.0)), P("rope_scale", R(1.0))}),
+                           kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(nope.has_value()) << nope.error();
+  const std::vector<format::TensorFormat> attn_formats{
+      Vector(kWidth), Matrix(Encoding::kF32, kWidth, 128), Matrix(Encoding::kF32, kWidth, 64),
+      Matrix(Encoding::kF32, kWidth, 64), Matrix(Encoding::kF32, 128, kWidth)};
+  Compare(*nope, attn_formats, cells, AttentionSteps(32), kOutputTolerance, kF16StateTolerance);
+
+  // 2. Fused QKV: qkv_fused = true
+  auto qkv_fused = MakeInstance(C("attention.dense", {P("qkv_fused", ParamValue(true)),
+                                                      P("placement", N("pre")), P("eps", R(1e-5)),
+                                                      P("heads", I(4)), P("kv_heads", I(2)),
+                                                      P("key_dim", I(32)), P("value_dim", I(32)),
+                                                      P("scale", R(0.125)), P("window", I(0)),
+                                                      P("rotation", N("normal")),
+                                                      P("rope_dims", I(32)), P("rope_base", R(10000.0)),
+                                                      P("rope_scale", R(1.0))}),
+                                kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(qkv_fused.has_value()) << qkv_fused.error();
+  const auto qkv_shapes = qkv_fused->def->shapes(*qkv_fused);
+  ASSERT_TRUE(qkv_shapes.has_value());
+  EXPECT_EQ(qkv_shapes->size(), 3U);
+  std::vector<format::TensorFormat> qkv_fused_formats(16);
+  qkv_fused_formats[0] = Vector(kWidth);
+  qkv_fused_formats[4] = Matrix(Encoding::kF32, 128, kWidth);
+  qkv_fused_formats[15] = Matrix(Encoding::kF32, kWidth, 256);
+  Compare(*qkv_fused, qkv_fused_formats, cells, AttentionSteps(32), kOutputTolerance,
+          kF16StateTolerance);
+
+  // 3. LongRoPE: longrope = true
+  for (const std::uint32_t ctx : {32U, 128U}) {
+    StageFacts facts = kFacts;
+    facts.context = ctx;
+    auto longrope = MakeInstance(C("attention.dense", {P("longrope", ParamValue(true)),
+                                                       P("yarn_context", I(64)),
+                                                       P("rope_factor", R(4.0)),
+                                                       P("placement", N("pre")), P("eps", R(1e-5)),
+                                                       P("heads", I(4)), P("kv_heads", I(2)),
+                                                       P("key_dim", I(32)), P("value_dim", I(32)),
+                                                       P("scale", R(0.125)), P("window", I(0)),
+                                                       P("rotation", N("normal")),
+                                                       P("rope_dims", I(32)), P("rope_base", R(10000.0)),
+                                                       P("rope_scale", R(1.0))}),
+                                 facts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(longrope.has_value()) << longrope.error();
+    std::vector<format::TensorFormat> lr_formats(15);
+    lr_formats[0] = Vector(kWidth);
+    lr_formats[1] = Matrix(Encoding::kF32, kWidth, 128);
+    lr_formats[2] = Matrix(Encoding::kF32, kWidth, 64);
+    lr_formats[3] = Matrix(Encoding::kF32, kWidth, 64);
+    lr_formats[4] = Matrix(Encoding::kF32, 128, kWidth);
+    lr_formats[13] = Vector(16);
+    lr_formats[14] = Vector(16);
+    Compare(*longrope, lr_formats, cells, AttentionSteps(32), kOutputTolerance, kF16StateTolerance,
+            {{13, {1.0F, 0.5F}}, {14, {2.0F, 0.5F}}});
+  }
+}
+
+TEST(ComponentsTest, LinearHeadScaleMatchesReference) {
+  const std::vector<Step> rows{
+      {.shape = {.segments = {Seg(0, 3, 0, 256, 1), Seg(1, 2, 7, 256, 2)}},
+       .tokens = {4, 0, 19, 7, 3}},
+  };
+  for (const double scale : {0.5, 2.0}) {
+    StageFacts facts = kFacts;
+    auto head = MakeInstance(C("head.linear", {P("scale", R(scale))}), facts, Site::kOutput, 0, 4);
+    ASSERT_TRUE(head.has_value());
+    const std::vector<format::TensorFormat> hf{Matrix(Encoding::kF32, kWidth, 40)};
+    Compare(*head, hf, {}, rows, 1e-5);
+  }
+}
+
 }  // namespace
 }  // namespace llmp::components

@@ -87,6 +87,11 @@ inline ir::TensorId NormScale(ir::Builder& b, ir::TensorId weight) {
 
 // Explicit source convention for the norm roles a component declares. A
 // recorded fold already changed those bytes; applying the offset again is invalid.
+inline constexpr std::array<std::string_view, 2> kNormKinds{"rms", "layer"};
+inline constexpr ParamSpec kNormKind{.name = "norm",
+                                     .type = ParamType::kName,
+                                     .required = false,
+                                     .choices = kNormKinds};
 inline constexpr ParamSpec kNormZeroCentered{.name = "norm_zero_centered",
                                              .type = ParamType::kBool,
                                              .required = false,
@@ -240,6 +245,25 @@ inline void RmsRows(std::span<double> x, std::size_t n, double eps, std::span<co
     const double inv = 1.0 / std::sqrt((ss / static_cast<double>(n)) + eps);
     for (std::size_t i = 0; i < n; ++i) {
       x[r + i] *= inv;
+      if (!w.empty()) x[r + i] *= static_cast<double>(w[i % w.size()]);
+    }
+  }
+}
+
+// layer_norm(x) · w over each row of `n` values (w empty: unweighted).
+inline void LayerRows(std::span<double> x, std::size_t n, double eps, std::span<const float> w) {
+  for (std::size_t r = 0; r + n <= x.size(); r += n) {
+    double sum = 0.0;
+    for (std::size_t i = 0; i < n; ++i) sum += x[r + i];
+    const double mean = sum / static_cast<double>(n);
+    double sq = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      const double d = x[r + i] - mean;
+      sq += d * d;
+    }
+    const double inv = 1.0 / std::sqrt((sq / static_cast<double>(n)) + eps);
+    for (std::size_t i = 0; i < n; ++i) {
+      x[r + i] = (x[r + i] - mean) * inv;
       if (!w.empty()) x[r + i] *= static_cast<double>(w[i % w.size()]);
     }
   }

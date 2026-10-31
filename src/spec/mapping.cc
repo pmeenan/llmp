@@ -1390,7 +1390,9 @@ std::span<const Mapping* const> Mappings() {
       &mappings::Dsv4Mapping(),         &mappings::DsparkMapping(),
       &mappings::Qwen2Mapping(),        &mappings::Qwen35Mapping(),
       &mappings::LlamaMapping(),        &mappings::MistralMapping(),
-      &mappings::QwenImageVaeMapping(), &mappings::MingTransformerMapping()};
+      &mappings::Phi3Mapping(),         &mappings::CommandRMapping(),
+      &mappings::Cohere2Mapping(),      &mappings::QwenImageVaeMapping(),
+      &mappings::MingTransformerMapping()};
   return all;
 }
 

@@ -2021,8 +2021,8 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         place; [tokenizer](tokenizer.md));
       - linear RoPE scaling;
       - attention logit soft-capping;
-      - LongRoPE;
-      - LayerNorm with parallel attention and FFN blocks;
+      - LongRoPE ([magnitude scaling and Phi-3 mapping](experiments/m35-legacy-longrope-parallel-layernorm/README.md));
+      - LayerNorm with parallel attention and FFN blocks ([LayerNorm, parallel placement, logit scale and Command R / Cohere 2 mappings](experiments/m35-legacy-longrope-parallel-layernorm/README.md));
       - the older GGUF block types (Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL).
 
       Their four GGUF fixtures (Gemma 3 4B QAT Q4_0, Gemma 2 2B, Phi-3.5

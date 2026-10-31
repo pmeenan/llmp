@@ -61,15 +61,18 @@ ir::RopeParams MakeRopeParams(ir::RopeMode mode, std::uint32_t dims, std::uint32
           .sections = sections};
 }
 
-ir::TensorId EmitHeadNorm(ir::Builder& b, ir::TensorId heads, float eps, ir::TensorId norm_weight) {
-  const ir::TensorId normed = b.RmsNorm(heads, eps);
+ir::TensorId EmitHeadNorm(ir::Builder& b, ir::TensorId heads, float eps, ir::TensorId norm_weight,
+                          bool layer_norm) {
+  const ir::TensorId normed = layer_norm ? b.LayerNorm(heads, eps) : b.RmsNorm(heads, eps);
   return norm_weight.valid() ? b.Mul(normed, norm_weight) : normed;
 }
 
 ir::TensorId EmitHeadNormRope(ir::Builder& b, ir::TensorId heads, float eps,
                               ir::TensorId norm_weight, ir::TensorId positions, ir::TensorId freqs,
-                              const ir::RopeParams& rope, bool apply_norm) {
-  const ir::TensorId in = apply_norm ? EmitHeadNorm(b, heads, eps, norm_weight) : heads;
+                              const ir::RopeParams& rope, bool apply_norm, bool layer_norm) {
+  const ir::TensorId in =
+      apply_norm ? EmitHeadNorm(b, heads, eps, norm_weight, layer_norm) : heads;
+  if (rope.dims == 0) return in;
   return b.Rope(in, positions, freqs, rope);
 }
 

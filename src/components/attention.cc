@@ -87,10 +87,12 @@ constexpr ParamSpec OptionalInt(std::string_view name, double most) {
 }
 
 // The parameters both kinds take, in order; the dense kind adds its V's
+// The parameters both kinds take, in order; the dense kind adds its V's
 // form, the borrowed one the target layer it reads.
-constexpr std::size_t kCommon = 31;
+constexpr std::size_t kCommon = 36;
 constexpr std::array<ParamSpec, kCommon> kCommonParams{
     kNormZeroCentered,
+    kNormKind,
     ParamSpec{.name = "placement", .type = ParamType::kName, .choices = kPlacements},
     ParamSpec{.name = "eps", .type = ParamType::kReal, .least = 0.0, .most = 1.0},
     ParamSpec{.name = "heads", .type = ParamType::kInt, .least = 1, .most = 1024},
@@ -109,7 +111,7 @@ constexpr std::array<ParamSpec, kCommon> kCommonParams{
     // The positions a query sees, its own included; 0: all (a global layer).
     ParamSpec{.name = "window", .type = ParamType::kInt, .least = 0, .most = 1 << 30},
     ParamSpec{.name = "rotation", .type = ParamType::kName, .choices = kRotations},
-    ParamSpec{.name = "rope_dims", .type = ParamType::kInt, .least = 2, .most = 1024},
+    ParamSpec{.name = "rope_dims", .type = ParamType::kInt, .least = 0, .most = 1024},
     ParamSpec{.name = "rope_partial_factor",
               .type = ParamType::kReal,
               .required = false,
@@ -176,6 +178,15 @@ constexpr std::array<ParamSpec, kCommon> kCommonParams{
     Flag("sinks"),
     // Interleaved per-head output gate in the Q projection, applied via sigmoid.
     Flag("output_gate"),
+    Flag("parallel"),
+    Flag("longrope"),
+    ParamSpec{.name = "attn_factor",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1e6,
+              .fallback = 0.0},
+    Flag("qkv_fused"),
 };
 
 template <std::size_t N>
@@ -231,7 +242,10 @@ enum : std::uint16_t {
   kQBias,
   kKBias,
   kVBias,
-  kSinks
+  kSinks,
+  kRopeFreqsShort,
+  kRopeFreqsLong,
+  kQkv,
 };
 constexpr std::array kRoles{
     WeightRole{.name = "norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
@@ -247,6 +261,9 @@ constexpr std::array kRoles{
     WeightRole{.name = "k_bias", .encodings = kBiasEncodings},
     WeightRole{.name = "v_bias", .encodings = kBiasEncodings},
     WeightRole{.name = "sinks", .encodings = kF32Only},
+    WeightRole{.name = "rope_freqs_short", .encodings = kF32Only},
+    WeightRole{.name = "rope_freqs_long", .encodings = kF32Only},
+    WeightRole{.name = "qkv"},
 };
 
 struct Dims {
@@ -255,9 +272,10 @@ struct Dims {
   std::uint32_t window, rotated_dims;
   bool sandwich, bare, qk_norm, neox, freqs, kv_tie, v_norm, borrowed, stateless;
   bool qkv_bias, scale_scores, explicit_scores, sinks, output_gate, yarn_enabled, llama3_rope;
+  bool parallel, longrope, qkv_fused, layer_norm;
   std::array<std::uint64_t, 3> rope_axes{};
   std::uint32_t target_layer;
-  float eps, scale, softcap, base, freq_scale, low_freq_factor, high_freq_factor;
+  float eps, scale, softcap, base, freq_scale, low_freq_factor, high_freq_factor, attn_factor;
   YarnParams yarn;
 };
 Dims DimsOf(const Instance& in) {
@@ -283,6 +301,10 @@ Dims DimsOf(const Instance& in) {
                                      : in.stage.context;
   const auto enc_name = p.Name("kv_encoding");
   const Encoding kv_enc = enc_name == "q8_0" ? Encoding::kQ8_0 : Encoding::kF16;
+  const bool parallel = !borrowed && p.Flag("parallel");
+  const bool longrope = !borrowed && p.Flag("longrope");
+  const bool qkv_fused = !borrowed && p.Flag("qkv_fused");
+  const bool layer_norm = p.Name("norm") == "layer";
   return {.kv_encoding = kv_enc,
           .width = in.stage.width,
           .heads = static_cast<std::uint64_t>(p.Int("heads")),
@@ -313,6 +335,10 @@ Dims DimsOf(const Instance& in) {
           .output_gate = p.Flag("output_gate"),
           .yarn_enabled = yarn_enabled,
           .llama3_rope = llama3_rope,
+          .parallel = parallel,
+          .longrope = longrope,
+          .qkv_fused = qkv_fused,
+          .layer_norm = layer_norm,
           .rope_axes = rope_axes,
           .target_layer = borrowed ? static_cast<std::uint32_t>(p.Int("target_layer")) : 0U,
           .eps = F32(p.Real("eps")),
@@ -322,6 +348,7 @@ Dims DimsOf(const Instance& in) {
           .freq_scale = F32(p.Real("rope_scale")),
           .low_freq_factor = F32(p.Real("low_freq_factor")),
           .high_freq_factor = F32(p.Real("high_freq_factor")),
+          .attn_factor = F32(p.Real("attn_factor")),
           .yarn = {.factor = (yarn_enabled || llama3_rope) ? yarn_factor : 1.0F,
                    .context = yarn_ctx,
                    .beta_fast = F32(p.Real("beta_fast")),
@@ -333,6 +360,9 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if (NormOffsetContradictsFold(in))
     return std::unexpected("zero-centered norms contradict the norm.plus_one fold");
   const Dims d = DimsOf(in);
+  if (in.params.Flag("parallel") && (d.borrowed || d.bare || d.sandwich || d.stateless)) {
+    return std::unexpected("parallel attention requires owned pre placement");
+  }
   if (in.def->kind == "attention.dense" && d.borrowed &&
       (in.params.Flag("stateless") || in.params.Flag("kv_tie") || in.params.Flag("v_norm") ||
        in.params.Int("rope_axis0") != 0 || in.params.Int("rope_axis1") != 0 ||
@@ -360,6 +390,9 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if (d.rope_dims % 2 != 0 || d.rope_offset + d.rope_dims > d.kd) {
     return std::unexpected("rope_dims is odd or past key_dim");
   }
+  if (d.rope_dims == 0 && (d.yarn_enabled || d.llama3_rope || d.freqs || d.longrope)) {
+    return std::unexpected("NoPE (rope_dims == 0) cannot be combined with RoPE scaling");
+  }
   if (d.rotated_dims != UINT32_MAX &&
       (d.yarn_enabled || d.llama3_rope || d.rope_axes[1] != 0 || d.rope_axes[2] != 0)) {
     return std::unexpected("proportional RoPE requires one-dimensional unscaled frequency pairs");
@@ -382,6 +415,16 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if (d.yarn_enabled && (!(d.yarn.factor > 1.0F) || d.yarn.context == 0)) {
     return std::unexpected("YaRN requires rope_factor > 1 and a positive original context");
   }
+  if (d.longrope) {
+    if (d.rope_dims == 0) return std::unexpected("LongRoPE requires positive rope_dims");
+    if (d.yarn.context == 0) return std::unexpected("LongRoPE requires positive yarn_context");
+    if (in.params.Flag("yarn") || d.llama3_rope || d.freqs) {
+      return std::unexpected("LongRoPE cannot be combined with YaRN, Llama 3 RoPE or rope_freqs");
+    }
+  }
+  if (d.qkv_fused && (d.borrowed || d.kv_tie || d.qkv_bias)) {
+    return std::unexpected("qkv_fused requires owned separate QKV without bias");
+  }
   if (d.kv_tie && d.kd != d.vd) return std::unexpected("V tied to K of another width");
   if (d.qkv_bias && (d.borrowed || d.kv_tie)) {
     return std::unexpected("Q/K/V biases require separate owned Q/K/V products");
@@ -392,9 +435,14 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   const std::uint64_t q_stride = d.output_gate ? (d.kd + d.vd) : d.kd;
   std::vector<RoleShape> out;
   if (!d.bare) out.push_back(Role(kNorm, {d.width}));
-  out.push_back(Role(kQ, {d.width, d.heads * q_stride}));
+  if (d.qkv_fused) {
+    out.push_back(
+        Role(kQkv, {d.width, d.heads * q_stride + d.kv_heads * d.kd + d.kv_heads * d.vd}));
+  } else {
+    out.push_back(Role(kQ, {d.width, d.heads * q_stride}));
+  }
   out.push_back(Role(kOutput, {d.heads * d.vd, d.width}));
-  if (!d.borrowed) {
+  if (!d.borrowed && !d.qkv_fused) {
     out.push_back(Role(kK, {d.width, d.kv_heads * d.kd}));
     if (!d.kv_tie) out.push_back(Role(kV, {d.width, d.kv_heads * d.vd}));
   }
@@ -404,6 +452,10 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
     if (!d.borrowed) out.push_back(Role(kKNorm, {d.kd}));
   }
   if (d.freqs) out.push_back(Role(kRopeFreqs, {d.rope_dims / 2}));
+  if (d.longrope) {
+    out.push_back(Role(kRopeFreqsShort, {d.rope_dims / 2}));
+    out.push_back(Role(kRopeFreqsLong, {d.rope_dims / 2}));
+  }
   if (d.qkv_bias) {
     out.push_back(Role(kQBias, {d.heads * q_stride}));
     out.push_back(Role(kKBias, {d.kv_heads * d.kd}));
@@ -479,6 +531,25 @@ constexpr std::array kSplits{SplitOption{.kind = SplitKind::kHeads,
                                          .state = kHeadState}};
 
 ir::RopeParams Rotation(const Instance& in, const Dims& d) {
+  if (d.longrope) {
+    float attn_factor = d.attn_factor;
+    if (attn_factor <= 0.0F) {
+      if (d.yarn.factor > 1.0F && d.yarn.context > 0) {
+        attn_factor = std::sqrt(1.0F + std::log(d.yarn.factor) /
+                                           std::log(static_cast<float>(d.yarn.context)));
+      } else {
+        attn_factor = 1.0F;
+      }
+    }
+    return {.mode = d.neox ? ir::RopeMode::kNeox : ir::RopeMode::kNormal,
+            .dims = static_cast<std::uint32_t>(d.rope_dims),
+            .offset = static_cast<std::uint32_t>(d.rope_offset),
+            .original_context = d.yarn.context,
+            .base = d.base,
+            .scale = 1.0F,
+            .ext_factor = 0.0F,
+            .attn_factor = attn_factor};
+  }
   if (d.llama3_rope) {
     return {.mode = d.neox ? ir::RopeMode::kNeox : ir::RopeMode::kNormal,
             .llama3 = true,
@@ -594,7 +665,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::TensorId normed = b.Mul(b.RmsNorm(projected, d.eps), pw);
     return FragmentOut{.stream = b.Add(normed, x)};
   }
-  const ir::TensorId normalized = b.Mul(b.RmsNorm(x, d.eps), NormScale(b, w(kNorm)));
+  const ir::TensorId norm_in = d.layer_norm ? b.LayerNorm(x, d.eps) : b.RmsNorm(x, d.eps);
+  const ir::TensorId normalized = b.Mul(norm_in, NormScale(b, w(kNorm)));
   const auto projection = [&](std::uint16_t role, std::uint16_t bias) {
     ir::TensorId product = b.MatMul(w(role), normalized);
     if (d.qkv_bias) product = b.Add(product, w(bias));
@@ -602,29 +674,51 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   };
   const ir::RopeParams rope = Rotation(f.instance, d);
   const ir::TensorId positions = f.step.Positions();
-  const ir::TensorId freqs = d.freqs ? w(kRopeFreqs) : ir::TensorId{};
+  ir::TensorId freqs{};
+  if (d.longrope) {
+    const std::uint16_t freq_role =
+        f.instance.stage.context > d.yarn.context ? kRopeFreqsLong : kRopeFreqsShort;
+    freqs = w(freq_role);
+  } else if (d.freqs) {
+    freqs = w(kRopeFreqs);
+  }
+  const std::uint64_t q_stride = d.output_gate ? (d.kd + d.vd) : d.kd;
   ir::TensorId q_full{};
   ir::TensorId q{};
+  ir::TensorId k_product{};
+  ir::TensorId v_product{};
+  if (d.qkv_fused) {
+    const ir::TensorId qkv = b.MatMul(w(kQkv), normalized);
+    const ir::TensorDesc qkvd = Desc(b, qkv);
+    const format::Shape shape_q = Shape({d.heads * q_stride, rows});
+    const format::Shape shape_k = Shape({d.kv_heads * d.kd, rows});
+    const format::Shape shape_v = Shape({d.kv_heads * d.vd, rows});
+    q_full = b.Cont(b.View(qkv, shape_q, ViewStrides(4, qkvd.nb[1], 0, shape_q), 0));
+    k_product = b.Cont(b.View(qkv, shape_k, ViewStrides(4, qkvd.nb[1], 0, shape_k),
+                              d.heads * q_stride * 4));
+    v_product = b.Cont(b.View(qkv, shape_v, ViewStrides(4, qkvd.nb[1], 0, shape_v),
+                              (d.heads * q_stride + d.kv_heads * d.kd) * 4));
+  }
   if (f.stream_needed) {
-    q_full = projection(kQ, kQBias);
+    if (!d.qkv_fused) q_full = projection(kQ, kQBias);
     q = d.output_gate ? EmitInterleavedHeadSlice(b, q_full, d.kd, d.kd + d.vd, d.heads, rows, 0)
                       : b.Reshape(q_full, Shape({d.kd, d.heads, rows}));
     q = EmitHeadNormRope(b, q, d.eps, d.qk_norm ? w(kQNorm) : ir::TensorId{}, positions, freqs,
-                         rope, d.qk_norm);
+                         rope, d.qk_norm, d.layer_norm);
     if (!d.scale_scores && d.scale != 1.0F) q = b.Scale(q, d.scale);
   }
   ir::TensorId k{};
   ir::TensorId v{};
   if (!d.borrowed) {
-    // V before K, as the builders' graphs order them; a tied V is K's
-    // product, which K then reshapes again.
-    const ir::TensorId v_product = projection(d.kv_tie ? kK : kV, kVBias);
+    if (!d.qkv_fused) {
+      v_product = projection(d.kv_tie ? kK : kV, kVBias);
+      k_product = d.kv_tie ? v_product : projection(kK, kKBias);
+    }
     v = b.Reshape(v_product, Shape({d.vd, d.kv_heads, rows}));
-    if (d.v_norm) v = EmitHeadNorm(b, v, d.eps);
-    const ir::TensorId k_product = d.kv_tie ? v_product : projection(kK, kKBias);
+    if (d.v_norm) v = EmitHeadNorm(b, v, d.eps, {}, d.layer_norm);
     k = b.Reshape(k_product, Shape({d.kd, d.kv_heads, rows}));
     k = EmitHeadNormRope(b, k, d.eps, d.qk_norm ? w(kKNorm) : ir::TensorId{}, positions, freqs,
-                         rope, d.qk_norm);
+                         rope, d.qk_norm, d.layer_norm);
   }
 
   const std::uint64_t k_width = d.kd * d.kv_heads;
@@ -692,8 +786,14 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     return f.narrow ? b.GetRows(t, f.step.OutputRows()) : t;
   };
   projected = narrowed(projected);
+  if (d.parallel) {
+    return FragmentOut{.stream = b.Add(projected, narrowed(x)),
+                       .carry = f.carry_needed ? narrowed(normalized) : ir::TensorId{}};
+  }
   if (!d.sandwich) return FragmentOut{.stream = b.Add(projected, narrowed(x))};
-  const ir::TensorId normed = b.Mul(b.RmsNorm(projected, d.eps), w(kPostNorm));
+  const ir::TensorId post_norm =
+      d.layer_norm ? b.LayerNorm(projected, d.eps) : b.RmsNorm(projected, d.eps);
+  const ir::TensorId normed = b.Mul(post_norm, w(kPostNorm));
   return FragmentOut{.stream = b.Add(normed, narrowed(x))};
 }
 
@@ -739,17 +839,43 @@ std::expected<void, std::string> Reference(RefIO& io) {
     if (role >= io.weights.size() || io.weights.at(role).empty()) return {};
     return adjusted[role].empty() ? io.weights.at(role) : adjusted[role];
   };
-  const std::span<const float> freqs = d.freqs ? weight(kRopeFreqs) : std::span<const float>{};
+  std::span<const float> freqs{};
+  if (d.longrope) {
+    const std::uint16_t freq_role =
+        in.stage.context > d.yarn.context ? kRopeFreqsLong : kRopeFreqsShort;
+    freqs = weight(freq_role);
+  } else if (d.freqs) {
+    freqs = weight(kRopeFreqs);
+  }
   const std::span<const float> sinks = d.sinks ? weight(kSinks) : std::span<const float>{};
   std::vector<double> normalized = io.stream;
-  if (!d.bare) RmsRows(normalized, width, d.eps, weight(kNorm));
+  if (!d.bare) (d.layer_norm ? LayerRows : RmsRows)(normalized, width, d.eps, weight(kNorm));
   const std::uint64_t q_stride = d.output_gate ? (d.kd + d.vd) : d.kd;
-  std::vector<double> qg = Product(weight(kQ), width, d.heads * q_stride, normalized);
+  const std::uint64_t q_cols = d.heads * q_stride;
+  const std::uint64_t k_cols = d.kv_heads * d.kd;
+  const std::uint64_t v_cols = d.kv_heads * d.vd;
+  std::vector<double> qg;
   std::vector<double> k;
   std::vector<double> v;
-  if (!d.borrowed) {
-    k = Product(weight(kK), width, d.kv_heads * d.kd, normalized);
-    v = d.kv_tie ? k : Product(weight(kV), width, d.kv_heads * d.vd, normalized);
+  if (d.qkv_fused) {
+    const std::vector<double> qkv =
+        Product(weight(kQkv), width, q_cols + k_cols + v_cols, normalized);
+    qg.resize(rows * q_cols);
+    k.resize(rows * k_cols);
+    v.resize(rows * v_cols);
+    for (std::uint64_t r = 0; r < rows; ++r) {
+      const auto row_src =
+          std::span(qkv).subspan(r * (q_cols + k_cols + v_cols), q_cols + k_cols + v_cols);
+      std::copy_n(row_src.data(), q_cols, qg.data() + (r * q_cols));
+      std::copy_n(row_src.data() + q_cols, k_cols, k.data() + (r * k_cols));
+      std::copy_n(row_src.data() + q_cols + k_cols, v_cols, v.data() + (r * v_cols));
+    }
+  } else {
+    qg = Product(weight(kQ), width, q_cols, normalized);
+    if (!d.borrowed) {
+      k = Product(weight(kK), width, k_cols, normalized);
+      v = d.kv_tie ? k : Product(weight(kV), width, v_cols, normalized);
+    }
   }
   const auto bias = [&](std::vector<double>& values, std::uint16_t role) {
     const auto bs = d.qkv_bias ? weight(role) : std::span<const float>{};
@@ -758,7 +884,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
       values[i] += bs[i % bs.size()];
     }
   };
-  bias(qg, kQBias);
+  if (!d.qkv_fused) bias(qg, kQBias);
   std::vector<double> q;
   if (d.output_gate) {
     q.resize(rows * d.heads * d.kd);
@@ -773,13 +899,15 @@ std::expected<void, std::string> Reference(RefIO& io) {
     q = qg;
   }
   if (!d.borrowed) {
-    bias(k, kKBias);
-    bias(v, kVBias);
-    if (d.v_norm) RmsRows(v, d.vd, d.eps, {});
+    if (!d.qkv_fused) {
+      bias(k, kKBias);
+      bias(v, kVBias);
+    }
+    if (d.v_norm) (d.layer_norm ? LayerRows : RmsRows)(v, d.vd, d.eps, {});
   }
   if (d.qk_norm) {
-    RmsRows(q, d.kd, d.eps, weight(kQNorm));
-    if (!d.borrowed) RmsRows(k, d.kd, d.eps, weight(kKNorm));
+    (d.layer_norm ? LayerRows : RmsRows)(q, d.kd, d.eps, weight(kQNorm));
+    if (!d.borrowed) (d.layer_norm ? LayerRows : RmsRows)(k, d.kd, d.eps, weight(kKNorm));
   }
   const ir::RopeParams rope = Rotation(in, d);
   std::vector<double> attended(rows * d.heads * d.vd, 0.0);
@@ -789,6 +917,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
       return !io.side.empty() ? static_cast<std::int64_t>(io.side[index]) : io.side_ids[index];
     };
     const auto rotate_stateless = [&](std::vector<double>& values, std::uint64_t head_count) {
+      if (d.rope_dims == 0) return;
       for (std::uint64_t r = 0; r < rows; ++r) {
         std::uint64_t offset = 0;
         for (std::size_t axis = 0; axis < d.rope_axes.size(); ++axis) {
@@ -858,7 +987,10 @@ std::expected<void, std::string> Reference(RefIO& io) {
       io.stream = std::move(projected);
       return {};
     }
-    if (d.sandwich) RmsRows(projected, width, d.eps, weight(kPostNorm));
+    if (d.parallel) {
+      io.carry = normalized;
+    }
+    if (d.sandwich) (d.layer_norm ? LayerRows : RmsRows)(projected, width, d.eps, weight(kPostNorm));
     for (std::size_t i = 0; i < projected.size(); ++i) io.stream[i] += projected[i];
     return {};
   }
@@ -869,10 +1001,12 @@ std::expected<void, std::string> Reference(RefIO& io) {
       for (std::uint64_t i = 0; i < seg.rows; ++i) {
         const std::uint64_t r = first + i;
         const auto pos = static_cast<std::int64_t>(seg.past + i);
-        RotateHeads(std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd), d.heads, d.kd, rope,
-                    pos, freqs);
-        RotateHeads(std::span(k).subspan(r * d.kv_heads * d.kd, d.kv_heads * d.kd), d.kv_heads,
-                    d.kd, rope, pos, freqs);
+        if (d.rope_dims > 0) {
+          RotateHeads(std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd), d.heads, d.kd, rope,
+                      pos, freqs);
+          RotateHeads(std::span(k).subspan(r * d.kv_heads * d.kd, d.kv_heads * d.kd), d.kv_heads,
+                      d.kd, rope, pos, freqs);
+        }
       }
       const auto seg_k = std::span<const double>(k).subspan(first * d.kv_heads * d.kd,
                                                             seg.rows * d.kv_heads * d.kd);
@@ -912,11 +1046,15 @@ std::expected<void, std::string> Reference(RefIO& io) {
     for (std::uint64_t i = 0; i < seg.rows; ++i) {
       const std::uint64_t r = first + i;
       const auto pos = static_cast<std::int64_t>(seg.past + i);
-      RotateHeads(std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd), d.heads, d.kd, rope,
-                  pos, freqs);
+      if (d.rope_dims > 0) {
+        RotateHeads(std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd), d.heads, d.kd, rope,
+                    pos, freqs);
+      }
       if (d.borrowed) continue;
-      RotateHeads(std::span(k).subspan(r * d.kv_heads * d.kd, d.kv_heads * d.kd), d.kv_heads, d.kd,
-                  rope, pos, freqs);
+      if (d.rope_dims > 0) {
+        RotateHeads(std::span(k).subspan(r * d.kv_heads * d.kd, d.kv_heads * d.kd), d.kv_heads,
+                    d.kd, rope, pos, freqs);
+      }
       const std::uint64_t cell = ring ? (seg.past + i) % capacity : seg.past + i;
       if (cell >= capacity) return std::unexpected("attention reference: a row past the cache");
       if (auto stored =
@@ -953,7 +1091,10 @@ std::expected<void, std::string> Reference(RefIO& io) {
   }
   if (d.output_gate) ApplySigmoidOutputGateRef(attended, qg, rows, d.heads, d.kd, d.vd);
   std::vector<double> projected = Product(weight(kOutput), d.heads * d.vd, width, attended);
-  if (d.sandwich) RmsRows(projected, width, d.eps, weight(kPostNorm));
+  if (d.parallel) {
+    io.carry = normalized;
+  }
+  if (d.sandwich) (d.layer_norm ? LayerRows : RmsRows)(projected, width, d.eps, weight(kPostNorm));
   for (std::size_t i = 0; i < projected.size(); ++i) io.stream[i] += projected[i];
   return {};
 }
@@ -999,9 +1140,9 @@ const SpatialOps kAttentionDenseSpatial{
 }  // namespace
 
 const ComponentDef& AttentionDense() {
-  static constexpr std::array kNumericalProductRoles{std::string_view{"q"}, std::string_view{"k"},
-                                                     std::string_view{"v"},
-                                                     std::string_view{"output"}};
+  static constexpr std::array kNumericalProductRoles{
+      std::string_view{"q"}, std::string_view{"k"}, std::string_view{"v"},
+      std::string_view{"qkv"}, std::string_view{"output"}};
   static constexpr std::array kStatelessNumerical{
       NumericalCondition{.parameter = "stateless", .flag = true}};
   static constexpr std::array kNumericalSites{

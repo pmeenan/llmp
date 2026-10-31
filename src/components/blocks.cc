@@ -55,6 +55,7 @@ namespace {
 
 constexpr std::array kNormParams{
     kNormZeroCentered,
+    kNormKind,
     ParamSpec{.name = "channels",
               .type = ParamType::kInt,
               .required = false,
@@ -85,7 +86,9 @@ std::expected<FragmentOut, std::string> NormEmit(Fragment& f) {
   if (f.b.tensor(f.stream).ne(0) != NormChannels(f.instance))
     return std::unexpected("norm stream width does not match configured channels");
   const float eps = F32(f.instance.params.Real("eps"));
-  const ir::TensorId normed = f.b.RmsNorm(f.stream, eps);
+  const ir::TensorId normed = f.instance.params.Name("norm") == "layer"
+                                  ? f.b.LayerNorm(f.stream, eps)
+                                  : f.b.RmsNorm(f.stream, eps);
   ir::TensorId weight = NormScale(f.b, f.Weight(0));
   if (f.instance.params.Flag("norm_zero_centered")) weight = f.b.Scale(weight, 1.0F, 1.0F);
   return FragmentOut{.stream = f.b.Mul(normed, weight)};
@@ -100,7 +103,11 @@ std::expected<void, std::string> NormReference(RefIO& io) {
   auto weight = io.weights.at(0);
   if (in.params.Flag("norm_zero_centered"))
     for (float& value : weight) value += 1.0F;
-  RmsRows(io.stream, width, F32(in.params.Real("eps")), weight);
+  if (in.params.Name("norm") == "layer") {
+    LayerRows(io.stream, width, F32(in.params.Real("eps")), weight);
+  } else {
+    RmsRows(io.stream, width, F32(in.params.Real("eps")), weight);
+  }
   return {};
 }
 
@@ -315,6 +322,12 @@ constexpr std::array kHeadParams{
               .least = 0,
               .most = 1,
               .fallback = 0.0},
+    ParamSpec{.name = "scale",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1e6,
+              .fallback = 1.0},
 };
 enum : std::uint16_t { kHeadWeight, kHeadProjection, kHeadIds, kMarkovW1, kMarkovW2, kConfProj };
 constexpr std::array<format::Encoding, 1> kI32Only{format::Encoding::kI32};
@@ -475,6 +488,8 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
     logits = b.Unary(logits, ir::UnaryFn::kTanh);
     logits = b.Scale(logits, cap);
   }
+  const float scale = F32(f.instance.params.Real("scale"));
+  if (scale != 1.0F) logits = b.Scale(logits, scale);
   if (f.instance.params.Flag("markov")) {
     auto markov = Markov(f, logits, rows);
     if (!markov) return std::unexpected(markov.error());
@@ -549,6 +564,10 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
   if (in.stage.softcap.has_value()) {
     const double cap = *in.stage.softcap;
     for (double& l : io.logits) l = cap * std::tanh(l / cap);
+  }
+  const double scale = in.params.Real("scale");
+  if (scale != 1.0) {
+    for (double& l : io.logits) l *= scale;
   }
   const auto pick = [](std::span<const double> row, ir::ArgmaxNan nan) {
     std::size_t best = 0;
