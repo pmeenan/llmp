@@ -672,6 +672,33 @@ Final merged F17–F20 checks (2026-10-30):
   Qwen3.8/DeepSeek placements are unchanged. The final native cache-focused
   builder set on `spark-b` passes 103/103 without skips.
 
+## Reference-free quality tripwires foundation (2026-10-31)
+
+Implemented the shared, reference-free quality tripwire tooling and diagnostic
+protections ([details](experiments/m35-quality-tripwires/README.md), prospective protocol
+`/tmp/protocol-m35-quality-tripwires.md`, SHA-256 `4fb60bd0b2c1c69a7519e53c825e956dc7501e927a85aa6d98413f79089f9431`):
+- Sampler PIT/KS uniformity verification (`src/execution/sampling.h`, `src/execution/sampling.cc`):
+  `RandomizedPit` over exact filtered distributions, asymptotic `KolmogorovSmirnovBound`,
+  and `EvaluatePitUniformity` on live rollouts.
+- Tripwire metrics (`src/execution/tripwire_metrics.h`, `src/execution/tripwire_metrics.cc`):
+  full-vocabulary double-precision KL, top-1 margin ($z_{\text{ref}}(\text{top1}) - z_{\text{ref}}(\text{top2})$),
+  and top-10 overlap. Near-tie top-1 flips within `benign_top1_margin` are classified as benign;
+  `DeriveThreeWayBounds` derives three-way noise-floor bounds from reference-vs-canonical comparisons.
+- Submit-region sync guard (`src/providers/device_runtime.h`, `src/providers/cuda/cuda_device_runtime.cc`,
+  `src/providers/fake/fake_device_runtime.cc`): thread-local `ScopedSubmitRegion` and
+  `GuardBlockingDriverCall()` rejecting blocking driver calls (`cudaErrorNotPermitted`)
+  inside `DeviceService::Run` and `PagedNode` step submission.
+- Diagnostic poison-on-remap and lane delay stress (`src/providers/device_memory.h`,
+  `src/providers/cuda/cuda_device_memory.cc`, `src/kernels/ggml/launch.h`, `src/kernels/ggml/launch.cu`,
+  `src/kernels/ggml/executor.cc`): `SetPoisonOnRemap(true)` (`LLMP_POISON_ON_REMAP=1`) fills discardable
+  extents with `0xa5` on map and lazy-handoff reuse; `SetLaneDelayCycles` (`LLMP_LANE_DELAY_CYCLES`)
+  launches 1-thread `clock64()` delay kernels on auxiliary lane streams (`lane > 0`).
+
+Targeted validation on `spark` passes 73/73 unit tests across `sampling_test` (29),
+`device_runtime_test` (1), `fake_device_runtime_test` (1), `cuda_device_memory_test` (2),
+`pagein_test` (14), `cuda_pagein_test` (18), and `cuda_graph_test` (8) with zero regressions,
+zero skips, and default behaviors unchanged.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

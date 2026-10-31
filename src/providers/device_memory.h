@@ -191,6 +191,13 @@ class VmmProvider : public DeviceMemory {
     return released_backings_.load(std::memory_order_relaxed);
   }
 
+  void SetPoisonOnRemap(bool enabled) {
+    poison_on_remap_.store(enabled, std::memory_order_relaxed);
+  }
+  bool poison_on_remap() const { return poison_on_remap_.load(std::memory_order_relaxed); }
+  std::uint64_t poisoned_remaps() const { return poisoned_remaps_.load(std::memory_order_relaxed); }
+  std::expected<void, Failure> Poison(ReservationId reservation, Bytes offset, Bytes size);
+
  protected:
   // The implementation's handle for a backing: an opaque number.
   using Handle = std::uint64_t;
@@ -210,6 +217,10 @@ class VmmProvider : public DeviceMemory {
   virtual std::expected<void, Failure> DoSetAccess(std::uint64_t address, Bytes size, Access access,
                                                    bool host) = 0;
   virtual std::expected<void, Failure> DoUnmap(std::uint64_t address, Bytes size) = 0;
+  virtual std::expected<void, Failure> DoPoison(std::uint64_t /*address*/, Bytes /*size*/,
+                                                bool /*host*/) {
+    return {};
+  }
 
  private:
   struct Mapping {
@@ -253,6 +264,8 @@ class VmmProvider : public DeviceMemory {
 
   Bytes granularity_;
   std::atomic<bool> changing_{false};
+  std::atomic<bool> poison_on_remap_{false};
+  std::atomic<std::uint64_t> poisoned_remaps_{0};
   std::atomic<std::uint64_t> created_backings_{0};
   std::atomic<std::uint64_t> released_backings_{0};
   std::atomic<std::size_t> live_backings_{0};

@@ -36,7 +36,7 @@ void* At(std::uint64_t address) {
 }
 
 // Fills a backing file with the poison pattern through a temporary mapping.
-bool Poison(int fd, Bytes size) {
+bool PoisonFile(int fd, Bytes size) {
   void* view = ::mmap(nullptr, size.value(), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   if (view == MAP_FAILED) {
     return false;
@@ -160,7 +160,7 @@ std::expected<FakeDeviceMemory::Handle, Failure> FakeDeviceMemory::DoCreate(
     return SystemFailure("memfd_create");
   }
   const int fd = *opened;
-  if (::ftruncate(fd, static_cast<off_t>(size.value())) != 0 || !Poison(fd, size)) {
+  if (::ftruncate(fd, static_cast<off_t>(size.value())) != 0 || !PoisonFile(fd, size)) {
     auto failure = SystemFailure("ftruncate");
     (void)::close(fd);
     return failure;
@@ -181,7 +181,7 @@ std::expected<void, Failure> FakeDeviceMemory::DoRelease(Handle handle, Bytes si
   }
   if (contents_ == Contents::kPoisoned) {
     const int fd = static_cast<int>(handle);
-    (void)Poison(fd, size);  // what is freed reads as poison to any stale view
+    (void)PoisonFile(fd, size);  // what is freed reads as poison to any stale view
     (void)::close(fd);
   }
   files_.erase(handle);
@@ -251,6 +251,14 @@ std::expected<void, Failure> FakeDeviceMemory::DoUnmap(std::uint64_t address, By
   if (script) {
     return std::unexpected(
         Failure{.error = script->error, .detail = "scripted by the test, and applied"});
+  }
+  return {};
+}
+
+std::expected<void, Failure> FakeDeviceMemory::DoPoison(std::uint64_t address, Bytes size,
+                                                        bool /*host*/) {
+  if (contents_ == Contents::kPoisoned && size != Bytes()) {
+    std::memset(At(address), 0xa5, size.value());
   }
   return {};
 }

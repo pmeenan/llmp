@@ -239,4 +239,40 @@ TEST_F(DeviceRuntimeTest, AFailedRecordingLeavesTheStreamUsable) {
   EXPECT_TRUE(HostHolds(0x6B));
 }
 
+TEST_F(DeviceRuntimeTest, ScopedSubmitRegionGuardsBlockingDriverCalls) {
+  pr::ResetSubmitRegionViolations();
+  EXPECT_FALSE(pr::InSubmitRegion());
+  EXPECT_EQ(pr::SubmitRegionViolations(), 0U);
+  EXPECT_TRUE(pr::GuardBlockingDriverCall().ok());
+  EXPECT_EQ(pr::SubmitRegionViolations(), 0U);
+
+  {
+    const pr::ScopedSubmitRegion guard;
+    EXPECT_TRUE(pr::InSubmitRegion());
+    const auto blocked = pr::GuardBlockingDriverCall();
+    EXPECT_FALSE(blocked.ok());
+    EXPECT_EQ(blocked.code(), static_cast<int>(cudaErrorNotPermitted));
+    EXPECT_EQ(pr::SubmitRegionViolations(), 1U);
+
+    {
+      const pr::ScopedSubmitRegion nested;
+      EXPECT_TRUE(pr::InSubmitRegion());
+      const auto nested_blocked = pr::GuardBlockingDriverCall();
+      EXPECT_FALSE(nested_blocked.ok());
+      EXPECT_EQ(nested_blocked.code(), static_cast<int>(cudaErrorNotPermitted));
+      EXPECT_EQ(pr::SubmitRegionViolations(), 2U);
+    }
+
+    EXPECT_TRUE(pr::InSubmitRegion());
+    EXPECT_FALSE(pr::GuardBlockingDriverCall().ok());
+    EXPECT_EQ(pr::SubmitRegionViolations(), 3U);
+  }
+
+  EXPECT_FALSE(pr::InSubmitRegion());
+  EXPECT_TRUE(pr::GuardBlockingDriverCall().ok());
+  EXPECT_EQ(pr::SubmitRegionViolations(), 3U);
+  pr::ResetSubmitRegionViolations();
+  EXPECT_EQ(pr::SubmitRegionViolations(), 0U);
+}
+
 }  // namespace

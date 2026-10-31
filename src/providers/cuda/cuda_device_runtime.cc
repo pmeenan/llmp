@@ -8,6 +8,7 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -201,6 +202,14 @@ void FreePinned(void* pointer) {
   if (pointer != nullptr) {
     (void)cudaFreeHost(pointer);
   }
+}
+
+DeviceStatus GuardBlockingDriverCall() {
+  if (InSubmitRegion()) {
+    RecordSubmitRegionViolation();
+    return Status(cudaErrorNotPermitted);
+  }
+  return DeviceStatus();
 }
 
 }  // namespace llmp::providers

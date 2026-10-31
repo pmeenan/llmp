@@ -917,6 +917,53 @@ TEST_F(CudaGraphTest, AGraphReplaysAfterSwapsThatRestoreEveryAddress) {
   EXPECT_EQ(a_.captures(), 1);  // captured once, before the swaps
 }
 
+TEST_F(CudaGraphTest, LanesWithDelayInjectionAndPoisonOnRemapReplayAfterSwaps) {
+  std::vector<std::uint16_t> control_cache;
+  const auto control = Control(control_cache);
+  node_.memory().SetPoisonOnRemap(true);
+  a_.launch().SetLaneDelayCycles(50000);
+  a_.UseLanes();
+  a_.ClearCache();
+  int k = 0;
+  const auto steps = [&](int until) {
+    for (; k < until; ++k) {
+      auto out = a_.Step(k, ModeOf(k));
+      ASSERT_TRUE(out.has_value()) << "step " << k << ": " << out.error();
+      EXPECT_EQ(*out, control[static_cast<std::size_t>(k)]) << "step " << k;
+    }
+  };
+  steps(4);
+  for (const bool handoff : {true, false}) {
+    Settle();
+    const auto before = a_.Backings();
+    for (const auto& backing : before) {
+      ASSERT_TRUE(backing.has_value());
+    }
+    ts::SwapReport out;
+    ASSERT_TRUE(node_.Swap(a_.all_out(), b_.closure(), handoff, out).has_value());
+    Settle();
+    for (const auto& backing : a_.Backings()) {
+      EXPECT_FALSE(backing.has_value());
+    }
+    ts::SwapReport back;
+    ASSERT_TRUE(node_.Swap(b_.weights(), a_.closure(), handoff, back).has_value());
+    Settle();
+    EXPECT_TRUE(a_.AtItsPlaces()) << "handoff " << handoff;
+    const auto after = a_.Backings();
+    for (std::size_t i = 0; i < after.size(); ++i) {
+      ASSERT_TRUE(after[i].has_value()) << i;
+      if (!handoff) {
+        EXPECT_NE(after[i], before[i]) << i;
+      }
+    }
+    steps(handoff ? 8 : kSteps);
+  }
+  EXPECT_EQ(a_.Cache(), control_cache);
+  EXPECT_EQ(a_.captures(), 1);
+  EXPECT_GT(a_.launch().lane_delays_injected(), 0U);
+  EXPECT_GT(node_.memory().poisoned_remaps(), 0U);
+}
+
 // A capture that cannot be made is refused, and the context is as it was:
 // not faulted, not capturing, and it runs the step as before. A nested
 // capture is refused and leaves the outer one to finish; a graph replays

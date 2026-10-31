@@ -65,12 +65,7 @@ namespace {
 
 constexpr float kInfinity = std::numeric_limits<float>::infinity();
 
-// One pass over the logits: whether they may be sampled, their largest
-// and how many are finite.
-struct Scan {
-  float max = -kInfinity;
-  std::size_t finite = 0;
-};
+}  // namespace
 
 std::expected<Scan, SamplingError> ScanLogits(std::span<const float> logits) {
   if (logits.empty()) {
@@ -93,7 +88,7 @@ std::expected<Scan, SamplingError> ScanLogits(std::span<const float> logits) {
   return scan;
 }
 
-}  // namespace
+namespace {}  // namespace
 
 std::expected<void, SamplingError> ValidateLogits(std::span<const float> logits) {
   const auto scan = ScanLogits(logits);
@@ -447,6 +442,96 @@ std::expected<DraftVerdict, SamplingError> VerifyDraft(std::span<const float> lo
   // holding all the weight is never rejected: its probability is 1.)
   const Kept rest{.keep = kept.keep, .total = kept.total - weight, .dense = kept.dense};
   return DraftVerdict{.accepted = false, .token = Draw(scratch, rest, UniformAt(key), draft)};
+}
+
+std::expected<double, SamplingError> RandomizedPit(std::span<const float> logits,
+                                                   std::int32_t token, const SamplingParams& params,
+                                                   const SamplingKey& key,
+                                                   std::vector<SamplingCandidate>& scratch) {
+  if (!ParamsValid(params)) {
+    return std::unexpected(SamplingError::kInvalidParams);
+  }
+  if (token < 0 || !std::cmp_less(token, logits.size())) {
+    return std::unexpected(SamplingError::kInvalidParams);
+  }
+  const auto scan = ScanLogits(logits);
+  if (!scan) {
+    return std::unexpected(scan.error());
+  }
+  const double u = UniformAt(
+      {.seed = key.seed, .stream = key.stream ^ kPitJitterStream, .position = key.position});
+  if (params.temperature == 0 || params.top_k == 1) {
+    const auto g = Greedy(logits);
+    if (!g || *g != token) {
+      return std::unexpected(SamplingError::kInvalidParams);
+    }
+    return u;
+  }
+  const Kept kept = Distribution(logits, params, *scan, scratch);
+  if (kept.total <= 0.0) {
+    return std::unexpected(SamplingError::kInvalidParams);
+  }
+  double before = 0.0;
+  double token_weight = 0.0;
+  bool found = false;
+  for (std::size_t i = 0; i < kept.keep; ++i) {
+    const SamplingCandidate& c = scratch[i];
+    if (c.id == token) {
+      if (c.value > 0.0) {
+        token_weight = c.value;
+        found = true;
+      }
+      break;
+    }
+    if (c.value > 0.0) {
+      before += c.value;
+    }
+  }
+  if (!found || token_weight <= 0.0) {
+    return std::unexpected(SamplingError::kInvalidParams);
+  }
+  return std::clamp((before + (u * token_weight)) / kept.total, 0.0, std::nextafter(1.0, 0.0));
+}
+
+double KolmogorovSmirnovUniform(std::span<const double> pit_values) {
+  if (pit_values.empty()) {
+    return 1.0;
+  }
+  std::vector<double> sorted(pit_values.begin(), pit_values.end());
+  std::ranges::sort(sorted);
+  const double n = static_cast<double>(sorted.size());
+  double d_max = 0.0;
+  for (std::size_t i = 0; i < sorted.size(); ++i) {
+    const double f_upper = static_cast<double>(i + 1) / n;
+    const double f_lower = static_cast<double>(i) / n;
+    const double y = sorted[i];
+    d_max = std::max(d_max, std::max(f_upper - y, y - f_lower));
+  }
+  return d_max;
+}
+
+double KolmogorovSmirnovBound(std::size_t n, double alpha) {
+  if (n == 0 || alpha <= 0.0 || alpha >= 1.0) {
+    return 0.0;
+  }
+  return std::sqrt(-0.5 * std::log(alpha * 0.5) / static_cast<double>(n));
+}
+
+PitKsReport EvaluatePitUniformity(std::span<const double> pit_values, std::size_t out_of_support,
+                                  double alpha) {
+  PitKsReport report;
+  report.samples = pit_values.size();
+  report.out_of_support = out_of_support;
+  if (pit_values.empty() || out_of_support > 0) {
+    report.ks_statistic = 1.0;
+    report.bound = KolmogorovSmirnovBound(pit_values.size(), alpha);
+    report.passed = false;
+    return report;
+  }
+  report.ks_statistic = KolmogorovSmirnovUniform(pit_values);
+  report.bound = KolmogorovSmirnovBound(pit_values.size(), alpha);
+  report.passed = (report.ks_statistic < report.bound);
+  return report;
 }
 
 }  // namespace llmp::execution

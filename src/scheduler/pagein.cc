@@ -480,15 +480,16 @@ bool Scheduler::OpenStage(catalog::ExtentId extent, Load& load) {
         kind = BackingWork::Kind::kRelease;
       }
       operation.route = BackingRoute();
-      operation.device =
-          DeviceCommand{.operation = operation.id,
-                        .work = BackingWork{.kind = kind,
-                                            .reservation = place.reservation,
-                                            .offset = place.offset,
-                                            .size = place.size,
-                                            .allocation_class = place.allocation_class,
-                                            .retain = false,
-                                            .reuse = load.stage == Stage::kMapping && load.reuse}};
+      operation.device = DeviceCommand{
+          .operation = operation.id,
+          .work = BackingWork{.kind = kind,
+                              .reservation = place.reservation,
+                              .offset = place.offset,
+                              .size = place.size,
+                              .allocation_class = place.allocation_class,
+                              .retain = false,
+                              .reuse = load.stage == Stage::kMapping && load.reuse,
+                              .discardable = load.stage == Stage::kMapping && load.source.fresh}};
       break;
     }
     case Stage::kReading: {

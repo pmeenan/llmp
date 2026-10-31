@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "execution/tripwire_metrics.h"
 #include "expected_error.h"
 
 namespace {
@@ -643,6 +644,215 @@ TEST(VerifyDraft, GreedyAndFilteredDrafts) {
   EXPECT_TRUE(only->accepted);
   EXPECT_EQ(Failed(ex::VerifyDraft(logits, 1, {.top_p = 0}, {}, scratch)),
             ex::SamplingError::kInvalidParams);
+}
+
+TEST(SamplingPitKs, SevenFilterCombinationsPassUniformity) {
+  std::vector<ex::SamplingCandidate> scratch;
+  std::vector<float> logits(50);
+  for (std::size_t i = 0; i < logits.size(); ++i) {
+    logits[i] = static_cast<float>(i) * 0.12F;
+  }
+  constexpr std::size_t kDraws = 2000;
+  const std::array<ex::SamplingParams, 7> combos = {
+      ex::SamplingParams{.temperature = 0.8F},
+      ex::SamplingParams{.temperature = 0.8F, .top_k = 15},
+      ex::SamplingParams{.temperature = 0.8F, .top_p = 0.8F},
+      ex::SamplingParams{.temperature = 0.8F, .min_p = 0.05F},
+      ex::SamplingParams{.temperature = 0.8F, .top_k = 20, .top_p = 0.8F},
+      ex::SamplingParams{.temperature = 0.8F, .top_k = 20, .min_p = 0.05F},
+      ex::SamplingParams{.temperature = 0.8F, .top_k = 20, .top_p = 0.8F, .min_p = 0.05F},
+  };
+  for (std::size_t c = 0; c < combos.size(); ++c) {
+    const auto& p = combos[c];
+    std::vector<double> pit_values;
+    pit_values.reserve(kDraws);
+    for (std::size_t s = 0; s < kDraws; ++s) {
+      const ex::SamplingKey key{.seed = 42 + c, .stream = 1, .position = s};
+      const auto token = ex::Sample(logits, p, key, scratch);
+      ASSERT_TRUE(token.has_value()) << "combo " << c << " step " << s;
+      const auto pit = ex::RandomizedPit(logits, *token, p, key, scratch);
+      ASSERT_TRUE(pit.has_value()) << "combo " << c << " step " << s;
+      pit_values.push_back(*pit);
+    }
+    const auto report = ex::EvaluatePitUniformity(pit_values, 0, 1e-4);
+    EXPECT_EQ(report.out_of_support, 0U);
+    EXPECT_TRUE(report.passed) << "combo " << c << " KS: " << report.ks_statistic
+                               << " bound: " << report.bound;
+  }
+}
+
+TEST(SamplingPitKs, SpeculativeVerifyDraftUniformity) {
+  std::vector<ex::SamplingCandidate> scratch;
+  std::vector<float> logits(40);
+  for (std::size_t i = 0; i < logits.size(); ++i) {
+    logits[i] = static_cast<float>(i) * 0.15F;
+  }
+  constexpr std::size_t kDraws = 2000;
+  const ex::SamplingParams p{.temperature = 0.85F, .top_k = 25, .top_p = 0.9F};
+
+  // Draft 39 is the most likely token; draft 10 is an unlikely token.
+  for (const std::int32_t draft : {39, 10}) {
+    std::vector<double> pit_values;
+    pit_values.reserve(kDraws);
+    for (std::size_t s = 0; s < kDraws; ++s) {
+      const ex::SamplingKey key{
+          .seed = 1234, .stream = static_cast<std::uint64_t>(draft), .position = s};
+      const auto verdict = ex::VerifyDraft(logits, draft, p, key, scratch);
+      ASSERT_TRUE(verdict.has_value());
+      const auto pit = ex::RandomizedPit(logits, verdict->token, p, key, scratch);
+      ASSERT_TRUE(pit.has_value());
+      pit_values.push_back(*pit);
+    }
+    const auto report = ex::EvaluatePitUniformity(pit_values, 0, 1e-4);
+    EXPECT_EQ(report.out_of_support, 0U);
+    EXPECT_TRUE(report.passed) << "draft " << draft << " KS: " << report.ks_statistic
+                               << " bound: " << report.bound;
+  }
+}
+
+TEST(SamplingPitKs, LiveAutoregressiveRolloutUniformity) {
+  std::vector<ex::SamplingCandidate> scratch;
+  constexpr std::size_t kDraws = 2000;
+  std::vector<double> pit_values;
+  pit_values.reserve(kDraws);
+  std::int32_t prev_token = 0;
+  std::vector<float> step_logits(40);
+  const ex::SamplingParams p{.temperature = 0.75F, .top_p = 0.9F};
+
+  for (std::size_t t = 0; t < kDraws; ++t) {
+    for (std::size_t i = 0; i < step_logits.size(); ++i) {
+      step_logits[i] =
+          std::sin(static_cast<float>(t) + static_cast<float>(i) + static_cast<float>(prev_token)) *
+          2.0F;
+    }
+    const ex::SamplingKey key{.seed = 999, .stream = 0, .position = t};
+    const auto token = ex::Sample(step_logits, p, key, scratch);
+    ASSERT_TRUE(token.has_value());
+    const auto pit = ex::RandomizedPit(step_logits, *token, p, key, scratch);
+    ASSERT_TRUE(pit.has_value());
+    pit_values.push_back(*pit);
+    prev_token = *token;
+  }
+  const auto report = ex::EvaluatePitUniformity(pit_values, 0, 1e-4);
+  EXPECT_EQ(report.out_of_support, 0U);
+  EXPECT_TRUE(report.passed) << "Rollout KS: " << report.ks_statistic << " bound: " << report.bound;
+}
+
+TEST(SamplingPitKs, NegativeControlsFailUniformityOrReportInvalid) {
+  std::vector<ex::SamplingCandidate> scratch;
+  std::vector<float> logits(50);
+  for (std::size_t i = 0; i < logits.size(); ++i) {
+    logits[i] = static_cast<float>(i) * 0.15F;
+  }
+  // Negative control 1: Tokens sampled at T = 1.25 evaluated against T = 1.0.
+  constexpr std::size_t kDraws = 2000;
+  std::vector<double> pit_values;
+  pit_values.reserve(kDraws);
+  for (std::size_t s = 0; s < kDraws; ++s) {
+    const ex::SamplingKey key{.seed = 777, .stream = 0, .position = s};
+    const auto token = ex::Sample(logits, {.temperature = 1.25F}, key, scratch);
+    ASSERT_TRUE(token.has_value());
+    const auto pit = ex::RandomizedPit(logits, *token, {.temperature = 1.0F}, key, scratch);
+    ASSERT_TRUE(pit.has_value());
+    pit_values.push_back(*pit);
+  }
+  const auto report = ex::EvaluatePitUniformity(pit_values, 0, 1e-4);
+  EXPECT_FALSE(report.passed) << "Perturbed temperature must fail PIT/KS test: KS = "
+                              << report.ks_statistic << " bound = " << report.bound;
+
+  // Negative control 2: Out of support token returns kInvalidParams.
+  // With top_k = 2, only tokens 49 and 48 are kept. Token 0 is outside support.
+  const auto out_token =
+      ex::RandomizedPit(logits, 0, {.temperature = 1.0F, .top_k = 2}, {}, scratch);
+  EXPECT_EQ(Failed(out_token), ex::SamplingError::kInvalidParams);
+
+  // Negative control 3: Temperature 0 greedily chooses 49. Token 48 is invalid.
+  const auto greedy_invalid = ex::RandomizedPit(logits, 48, {.temperature = 0.0F}, {}, scratch);
+  EXPECT_EQ(Failed(greedy_invalid), ex::SamplingError::kInvalidParams);
+}
+
+TEST(TripwireMetrics, IdenticalRowsYieldZeroKlAndFullOverlap) {
+  const std::vector<float> row = {1.0F, 5.0F, 3.0F, -1.0F, 2.5F, 0.0F,
+                                  4.0F, 1.5F, 2.0F, 3.5F,  0.5F};
+  auto metrics = ex::CompareLogitRow(row, row);
+  ASSERT_TRUE(metrics.has_value());
+  EXPECT_DOUBLE_EQ(metrics->kl_divergence, 0.0);
+  EXPECT_DOUBLE_EQ(metrics->top10_overlap, 1.0);
+  EXPECT_TRUE(metrics->top1_agreed);
+  EXPECT_EQ(metrics->ref_top1, 1);
+  EXPECT_EQ(metrics->cand_top1, 1);
+  EXPECT_NEAR(metrics->ref_top1_margin, 1.0, 1e-5);  // 5.0 - 4.0
+
+  const std::vector<ex::RowTripwireMetrics> rows = {*metrics, *metrics, *metrics};
+  auto summary = ex::SummarizeTripwireRows(rows, 0.0);
+  ASSERT_TRUE(summary.has_value());
+  EXPECT_EQ(summary->rows, 3U);
+  EXPECT_DOUBLE_EQ(summary->mean_kl, 0.0);
+  EXPECT_DOUBLE_EQ(summary->max_kl, 0.0);
+  EXPECT_DOUBLE_EQ(summary->mean_top10_overlap, 1.0);
+  EXPECT_DOUBLE_EQ(summary->min_top10_overlap, 1.0);
+  EXPECT_EQ(summary->total_top1_flips, 0U);
+  EXPECT_EQ(summary->benign_top1_flips, 0U);
+  EXPECT_EQ(summary->non_benign_top1_flips, 0U);
+
+  ex::TripwireBounds bounds;
+  EXPECT_TRUE(summary->passed(bounds));
+}
+
+TEST(TripwireMetrics, BenignVsNonBenignTop1Flips) {
+  // Near-tie flip: ref = [5.0, 4.99, 1.0], cand = [4.99, 5.0, 1.0]
+  const std::vector<float> ref_near = {5.0F, 4.99F, 1.0F};
+  const std::vector<float> cand_near = {4.99F, 5.0F, 1.0F};
+  auto near_metrics = ex::CompareLogitRow(ref_near, cand_near);
+  ASSERT_TRUE(near_metrics.has_value());
+  EXPECT_FALSE(near_metrics->top1_agreed);
+  EXPECT_NEAR(near_metrics->ref_top1_margin, 0.01, 1e-4);
+
+  // With benign margin 0.05, the near-tie flip is benign.
+  const std::vector<ex::RowTripwireMetrics> near_rows = {*near_metrics};
+  auto benign_summary = ex::SummarizeTripwireRows(near_rows, 0.05);
+  ASSERT_TRUE(benign_summary.has_value());
+  EXPECT_EQ(benign_summary->total_top1_flips, 1U);
+  EXPECT_EQ(benign_summary->benign_top1_flips, 1U);
+  EXPECT_EQ(benign_summary->non_benign_top1_flips, 0U);
+
+  ex::TripwireBounds bounds;
+  bounds.max_non_benign_flips = 0;
+  bounds.max_mean_kl = 1.0;
+  bounds.max_row_kl = 1.0;
+  EXPECT_TRUE(benign_summary->passed(bounds));
+
+  // Big flip: ref = [5.0, 1.0, 0.0], cand = [1.0, 5.0, 0.0]
+  const std::vector<float> ref_far = {5.0F, 1.0F, 0.0F};
+  const std::vector<float> cand_far = {1.0F, 5.0F, 0.0F};
+  auto far_metrics = ex::CompareLogitRow(ref_far, cand_far);
+  ASSERT_TRUE(far_metrics.has_value());
+  EXPECT_FALSE(far_metrics->top1_agreed);
+  EXPECT_NEAR(far_metrics->ref_top1_margin, 4.0, 1e-4);
+
+  const std::vector<ex::RowTripwireMetrics> far_rows = {*far_metrics};
+  auto non_benign_summary = ex::SummarizeTripwireRows(far_rows, 0.05);
+  ASSERT_TRUE(non_benign_summary.has_value());
+  EXPECT_EQ(non_benign_summary->total_top1_flips, 1U);
+  EXPECT_EQ(non_benign_summary->benign_top1_flips, 0U);
+  EXPECT_EQ(non_benign_summary->non_benign_top1_flips, 1U);
+  EXPECT_FALSE(non_benign_summary->passed(bounds));
+}
+
+TEST(TripwireMetrics, DeriveThreeWayBoundsFromReferenceSummary) {
+  ex::SequenceTripwireSummary noise_floor;
+  noise_floor.rows = 100;
+  noise_floor.mean_kl = 0.0002;
+  noise_floor.max_kl = 0.001;
+  noise_floor.mean_top10_overlap = 0.99;
+  noise_floor.max_flipped_ref_margin = 0.02;
+
+  const auto bounds = ex::DeriveThreeWayBounds(noise_floor, 2.0);
+  EXPECT_GE(bounds.max_mean_kl, noise_floor.mean_kl * 2.0);
+  EXPECT_GE(bounds.max_row_kl, noise_floor.max_kl * 2.0);
+  EXPECT_GE(bounds.benign_top1_margin, noise_floor.max_flipped_ref_margin * 2.0);
+  EXPECT_LE(bounds.min_mean_top10_overlap, noise_floor.mean_top10_overlap);
+  EXPECT_EQ(bounds.max_non_benign_flips, 0U);
 }
 
 }  // namespace

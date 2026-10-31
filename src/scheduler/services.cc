@@ -22,6 +22,7 @@
 #include "base/check.h"
 #include "providers/device_execution.h"
 #include "providers/device_memory.h"
+#include "providers/device_runtime.h"
 #include "providers/direct_reader.h"
 #include "providers/storage.h"
 #include "scheduler/commands.h"
@@ -323,6 +324,21 @@ void CarryOut(providers::DeviceMemory* memory, HandoffStash& stash, HandleReserv
         stash.Put(work.allocation_class, work.size, *here, /*oldest=*/true);
         not_started();
         return;
+      }
+      if (work.discardable) {
+        if (auto* vmm = dynamic_cast<providers::VmmProvider*>(memory);
+            vmm != nullptr && vmm->poison_on_remap()) {
+          if (const auto poisoned = vmm->Poison(place.reservation, place.offset, work.size);
+              !poisoned) {
+            if (unknown(poisoned.error())) {
+              unproven(Acceptance::kUnknown);
+            } else {
+              stash.Put(work.allocation_class, work.size, *here, /*oldest=*/true);
+              not_started();
+            }
+            return;
+          }
+        }
       }
       (void)board.Accept(operation, Acceptance::kAccepted);
       (void)board.Complete(operation, Terminal{.outcome = Outcome::kSucceeded,
@@ -1005,6 +1021,7 @@ void DeviceService::Run(OperationId operation, LaunchWork& work) {
   const auto native = execution_.Submission(stream);
   JobResult result = JobResult::kNotStarted;
   if (native) {
+    const providers::ScopedSubmitRegion submit_guard;
     result = work.job(*native);
   } else if (native.error().error == providers::ProviderError::kUnknown) {
     result = JobResult::kUnknown;

@@ -1058,7 +1058,7 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
       Preserve exact configured funding and shape/selector distinctions; the
       selected T96 placement shortcut does not remove graph sizing/building.
       Qualify equivalent descriptor/template reuse before dropping any probes.
-- [ ] **Reference-free quality tripwires** (owner, 2026-10-20, from
+- [x] **Reference-free quality tripwires** (owner, 2026-10-20, from
       [DeepInfer](deepinfer-assessment.md#9-reference-free-quality-tripwires)),
       shared tooling that every served family runs unchanged: a
       decode-against-prefill check (teacher-force about 1K tokens through
@@ -1077,7 +1077,8 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
       extents with a poison pattern on every (re)map and the swap, wave
       and verify model tests run under it (the RE-058 class, where a value
       prepared once in shared scratch is lost on re-backing); and
-      concurrent lanes (T15) get delay-injection stress.
+      concurrent lanes (T15) get delay-injection stress. Foundation
+      complete 2026-10-31 ([evidence and tests](experiments/m35-quality-tripwires/README.md)).
 - [ ] **Small serving items from Flare** (owner, 2026-10-20,
       [assessment](flare-assessment.md#11-smaller-items)):
       - sampling defaults recorded at import from the model card for

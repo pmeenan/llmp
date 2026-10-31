@@ -276,4 +276,36 @@ TEST_F(FakeDeviceRuntimeTest, AStreamWithUnfencedWorkIsNotDestroyed) {
   EXPECT_TRUE(Holds(on_device_, 3));
 }
 
+TEST_F(FakeDeviceRuntimeTest, ScopedSubmitRegionGuardsBlockingDriverCalls) {
+  pr::ResetSubmitRegionViolations();
+  EXPECT_FALSE(pr::InSubmitRegion());
+  EXPECT_EQ(pr::SubmitRegionViolations(), 0U);
+  EXPECT_TRUE(pr::GuardBlockingDriverCall().ok());
+  EXPECT_EQ(pr::SubmitRegionViolations(), 0U);
+
+  {
+    const pr::ScopedSubmitRegion guard;
+    EXPECT_TRUE(pr::InSubmitRegion());
+    EXPECT_FALSE(pr::GuardBlockingDriverCall().ok());
+    EXPECT_EQ(pr::SubmitRegionViolations(), 1U);
+
+    {
+      const pr::ScopedSubmitRegion nested;
+      EXPECT_TRUE(pr::InSubmitRegion());
+      EXPECT_FALSE(pr::GuardBlockingDriverCall().ok());
+      EXPECT_EQ(pr::SubmitRegionViolations(), 2U);
+    }
+
+    EXPECT_TRUE(pr::InSubmitRegion());
+    EXPECT_FALSE(pr::GuardBlockingDriverCall().ok());
+    EXPECT_EQ(pr::SubmitRegionViolations(), 3U);
+  }
+
+  EXPECT_FALSE(pr::InSubmitRegion());
+  EXPECT_TRUE(pr::GuardBlockingDriverCall().ok());
+  EXPECT_EQ(pr::SubmitRegionViolations(), 3U);
+  pr::ResetSubmitRegionViolations();
+  EXPECT_EQ(pr::SubmitRegionViolations(), 0U);
+}
+
 }  // namespace

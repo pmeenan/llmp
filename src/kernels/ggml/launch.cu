@@ -256,7 +256,11 @@ LaunchContext::LaunchContext(int device, providers::DeviceExecution& execution,
       pool_(std::move(pool)),
       context_(std::move(context)),
       workspace_(workspace),
-      cublas_(cublas) {}
+      cublas_(cublas) {
+  if (const char* env = std::getenv("LLMP_LANE_DELAY_CYCLES"); env != nullptr) {
+    lane_delay_cycles_ = std::strtoull(env, nullptr, 10);
+  }
+}
 
 LaunchContext::~LaunchContext() {
   if (capturing_) {
@@ -344,6 +348,38 @@ void LaunchContext::SelectLane(std::uint32_t lane) {
 void* LaunchContext::StreamOf(std::uint32_t lane) const {
   return lane_source_ ? lane_source_->StreamOf(lane)
                       : (lane == 0 ? native_.handle : lanes_[lane - 1]->stream);
+}
+
+namespace {
+
+__global__ void SpinLaneCyclesKernel(std::uint64_t cycles) {
+  const std::uint64_t start = static_cast<std::uint64_t>(clock64());
+  while (static_cast<std::uint64_t>(clock64()) - start < cycles) {
+  }
+}
+
+}  // namespace
+
+std::expected<void, KernelFailure> LaunchContext::InjectLaneDelay(std::uint32_t lane,
+                                                                  std::uint32_t step) {
+  if (lane == 0 || lane_delay_cycles_ == 0) {
+    return {};
+  }
+  if (lane > lanes()) {
+    return Rejected("invalid lane for delay injection");
+  }
+  const std::uint64_t cycles = lane_delay_cycles_ * (((step + lane) % 3U) + 1U);
+  auto stream = static_cast<cudaStream_t>(StreamOf(lane));
+  SpinLaneCyclesKernel<<<1, 1, 0, stream>>>(cycles);
+  const cudaError_t error = cudaGetLastError();
+  if (error != cudaSuccess) {
+    faulted_ = true;
+    return std::unexpected(
+        KernelFailure{.error = KernelError::kUnknown,
+                      .detail = std::string("delay kernel: ") + cudaGetErrorString(error)});
+  }
+  ++lane_delays_injected_;
+  return {};
 }
 
 std::expected<void, KernelFailure> LaunchContext::LaneWait(std::uint32_t waiter, std::uint32_t on) {

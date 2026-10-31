@@ -242,6 +242,11 @@ class LaunchContext {
   // is refused there (implementations.h UsesCublas).
   const CublasHandle* cublas() const { return active_ == 0 ? cublas_ : nullptr; }
 
+  void SetLaneDelayCycles(std::uint64_t cycles) { lane_delay_cycles_ = cycles; }
+  std::uint64_t lane_delay_cycles() const { return lane_delay_cycles_; }
+  std::uint64_t lane_delays_injected() const { return lane_delays_injected_; }
+  std::expected<void, KernelFailure> InjectLaneDelay(std::uint32_t lane, std::uint32_t step);
+
  private:
   friend class GgmlBackend;
   // Only the backend's non-executing descriptor context changes its loan.
@@ -285,6 +290,8 @@ class LaunchContext {
   bool faulted_ = false;
   bool capturing_ = false;
   std::int64_t capture_started_ = 0;  // steady_clock ticks, while capturing
+  std::uint64_t lane_delay_cycles_ = 0;
+  std::uint64_t lane_delays_injected_ = 0;
 };
 
 }  // namespace llmp::kernels::ggml

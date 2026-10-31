@@ -102,6 +102,7 @@ struct BackingWork {
   // release takes it (the unmap then runs as that work's first step).
   bool lazy = false;
   bool reuse = false;  // kMap: map a handed-off backing
+  bool discardable = false;
 };
 
 // The overlap between already charged region extents and the pool's empty

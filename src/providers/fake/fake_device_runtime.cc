@@ -288,6 +288,14 @@ void FreePinned(void* pointer) {
   if (after_free) after_free();
 }
 
+DeviceStatus GuardBlockingDriverCall() {
+  if (InSubmitRegion()) {
+    RecordSubmitRegionViolation();
+    return DeviceStatus(1);
+  }
+  return DeviceStatus();
+}
+
 }  // namespace llmp::providers
 
 namespace llmp::providers::fake {

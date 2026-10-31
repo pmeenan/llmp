@@ -6,6 +6,8 @@
 #include <cuda.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <expected>
 #include <format>
 #include <memory>
@@ -128,6 +130,20 @@ class CudaDeviceMemory final : public VmmProvider {
     return Call(cuMemUnmap(Pointer(address), size.value()), "cuMemUnmap");
   }
 
+  std::expected<void, Failure> DoPoison(std::uint64_t address, Bytes size, bool host) override {
+    if (size == Bytes()) {
+      return {};
+    }
+    if (host) {
+      std::memset(reinterpret_cast<void*>(address), 0xa5, size.value());
+      return {};
+    }
+    if (auto current = Current(); !current) {
+      return std::unexpected(current.error());
+    }
+    return Call(cuMemsetD8(Pointer(address), 0xa5, size.value()), "cuMemsetD8");
+  }
+
  private:
   std::expected<void, Failure> Current() {
     if (const CUresult result = cuCtxSetCurrent(context_); result != CUDA_SUCCESS) {
@@ -209,7 +225,13 @@ std::expected<std::unique_ptr<VmmProvider>, Failure> OpenDeviceMemory(int ordina
   if (const CUresult result = cuDevicePrimaryCtxRetain(&context, device); result != CUDA_SUCCESS) {
     return Error(result, "cuDevicePrimaryCtxRetain");
   }
-  return std::make_unique<CudaDeviceMemory>(device, context, std::move(classes), Bytes(common));
+  auto memory =
+      std::make_unique<CudaDeviceMemory>(device, context, std::move(classes), Bytes(common));
+  if (const char* env = std::getenv("LLMP_POISON_ON_REMAP");
+      env != nullptr && std::string_view(env) == "1") {
+    memory->SetPoisonOnRemap(true);
+  }
+  return memory;
 }
 
 }  // namespace llmp::providers::cuda

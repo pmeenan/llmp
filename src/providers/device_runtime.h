@@ -32,6 +32,7 @@
 #define LLMP_PROVIDERS_DEVICE_RUNTIME_H_
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -178,6 +179,48 @@ DeviceStatus Replay(const RecordedWork& work, NativeStream stream);
 std::expected<void*, DeviceStatus> AllocatePinned(std::size_t bytes);
 // Once nothing queued reads or writes it.
 void FreePinned(void* pointer);
+
+// ---- submit-region sync guard (M3.5 tripwires)
+// Guards step-submission regions against blocking driver synchronization or
+// synchronous copies on the hot path.
+namespace detail {
+inline thread_local int g_submit_depth = 0;
+inline std::atomic<std::uint64_t> g_submit_violations{0};
+}  // namespace detail
+
+inline void EnterSubmitRegion() { ++detail::g_submit_depth; }
+
+inline void LeaveSubmitRegion() {
+  if (detail::g_submit_depth > 0) {
+    --detail::g_submit_depth;
+  }
+}
+
+inline bool InSubmitRegion() { return detail::g_submit_depth > 0; }
+
+inline std::uint64_t SubmitRegionViolations() {
+  return detail::g_submit_violations.load(std::memory_order_relaxed);
+}
+
+inline void ResetSubmitRegionViolations() {
+  detail::g_submit_violations.store(0, std::memory_order_relaxed);
+}
+
+inline void RecordSubmitRegionViolation() {
+  detail::g_submit_violations.fetch_add(1, std::memory_order_relaxed);
+}
+
+DeviceStatus GuardBlockingDriverCall();
+
+class ScopedSubmitRegion {
+ public:
+  ScopedSubmitRegion() { EnterSubmitRegion(); }
+  ~ScopedSubmitRegion() { LeaveSubmitRegion(); }
+  ScopedSubmitRegion(const ScopedSubmitRegion&) = delete;
+  ScopedSubmitRegion& operator=(const ScopedSubmitRegion&) = delete;
+  ScopedSubmitRegion(ScopedSubmitRegion&&) = delete;
+  ScopedSubmitRegion& operator=(ScopedSubmitRegion&&) = delete;
+};
 
 }  // namespace llmp::providers
 

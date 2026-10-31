@@ -239,4 +239,69 @@ TEST(CudaDeviceMemory, ReservationAlignmentIsAnExplicitPhysicalGuarantee) {
   }
 }
 
+TEST(CudaDeviceMemory, SetPoisonOnRemapFillsDeviceAndHostMappings) {
+  auto memory = Open();
+  ASSERT_NE(memory, nullptr);
+  const Bytes granule = memory->Granularity();
+  ASSERT_GT(granule.value(), 0U);
+
+  EXPECT_FALSE(memory->poison_on_remap());
+  EXPECT_EQ(memory->poisoned_remaps(), 0U);
+  memory->SetPoisonOnRemap(true);
+  EXPECT_TRUE(memory->poison_on_remap());
+
+  const auto reservation = memory->Reserve(Bytes(granule.value() * 4)).value();
+  const auto base = memory->RangeOf(reservation).value().base;
+
+  // 1. Host mapping
+  const auto host_backing = memory->Create(ClassOf(*memory, BackingKind::kHost), granule).value();
+  ASSERT_TRUE(memory->Map(reservation, Bytes(0), host_backing).has_value());
+  ASSERT_TRUE(memory->SetAccess(reservation, Bytes(0), granule, Access::kReadWrite).has_value());
+  EXPECT_GT(memory->poisoned_remaps(), 0U);
+  const auto* host_ptr = reinterpret_cast<const std::uint8_t*>(base);
+  EXPECT_EQ(host_ptr[0], 0xa5);
+  EXPECT_EQ(host_ptr[granule.value() - 1], 0xa5);
+
+  // Overwrite host memory
+  auto* mutable_host_ptr = reinterpret_cast<std::uint8_t*>(base);
+  std::memset(mutable_host_ptr, 0x55, granule.value());
+  EXPECT_EQ(host_ptr[0], 0x55);
+
+  // Explicit Poison call on host mapping
+  const std::uint64_t before_poison = memory->poisoned_remaps();
+  ASSERT_TRUE(memory->Poison(reservation, Bytes(0), granule).has_value());
+  EXPECT_EQ(memory->poisoned_remaps(), before_poison + 1);
+  EXPECT_EQ(host_ptr[0], 0xa5);
+  EXPECT_EQ(host_ptr[granule.value() - 1], 0xa5);
+
+  // 2. Device mapping
+  const auto dev_backing = memory->Create(ClassOf(*memory, BackingKind::kDevice), granule).value();
+  ASSERT_TRUE(memory->Map(reservation, granule, dev_backing).has_value());
+  ASSERT_TRUE(memory->SetAccess(reservation, granule, granule, Access::kReadWrite).has_value());
+  EXPECT_GT(memory->poisoned_remaps(), before_poison + 1);
+
+  // Read back device memory to check 0xa5 fill
+  std::memset(mutable_host_ptr, 0, granule.value());
+  EXPECT_EQ(host_ptr[0], 0);
+
+  auto opened = llmp::providers::cuda::OpenDeviceExecution(0);
+  ASSERT_TRUE(opened.has_value()) << (opened ? "" : opened.error().detail);
+  llmp::providers::DeviceExecution& execution = **opened;
+  const auto stream = execution.CreateStream().value();
+  ASSERT_TRUE(execution.Copy(stream, base, base + granule.value(), granule).has_value());
+  const auto fence = execution.Record(stream).value();
+  while (execution.Query(fence).value() == llmp::providers::FenceState::kPending) {
+  }
+  EXPECT_EQ(host_ptr[0], 0xa5);
+  EXPECT_EQ(host_ptr[granule.value() - 1], 0xa5);
+  ASSERT_TRUE(execution.Release(fence).has_value());
+  ASSERT_TRUE(execution.DestroyStream(stream).has_value());
+
+  // Clean up
+  ASSERT_TRUE(memory->Unmap(reservation, Bytes(0), Bytes(granule.value() * 2)).has_value());
+  ASSERT_TRUE(memory->Release(host_backing).has_value());
+  ASSERT_TRUE(memory->Release(dev_backing).has_value());
+  ASSERT_TRUE(memory->Free(reservation).has_value());
+}
+
 }  // namespace

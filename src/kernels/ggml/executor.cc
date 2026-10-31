@@ -22,7 +22,6 @@
 #include "ggml.h"
 #include "kernels/ggml/attention_f32.h"
 #include "kernels/ggml/conv2d_tiled.h"
-#include "kernels/ggml/outa.h"
 #include "kernels/ggml/fattn_owner.h"
 #include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/implementations.h"
@@ -31,6 +30,7 @@
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/ops.h"
 #include "kernels/ggml/ops_ext.h"
+#include "kernels/ggml/outa.h"
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/tensors.h"
 
@@ -560,6 +560,12 @@ std::expected<void, KernelFailure> BoundGraph::RunLanesRange(LaunchContext& laun
       }
     }
     launch.SelectLane(lane);
+    if (lane > 0 && launch.lane_delay_cycles() > 0) {
+      result = launch.InjectLaneDelay(lane, static_cast<std::uint32_t>(i));
+      if (!result) {
+        break;
+      }
+    }
     result = RunStep(launch, i);
     if (open) {
       order.Queued(lane, reads, writes);

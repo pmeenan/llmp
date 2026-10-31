@@ -318,16 +318,92 @@ std::expected<void, Failure> VmmProvider::SetAccess(ReservationId reservation, B
         }
         return set;
       }
+      if (poison_on_remap() && access == Access::kReadWrite) {
+        if (auto poisoned = DoPoison(place->base + run_start, Bytes(run_end - run_start), run_host);
+            !poisoned) {
+          if (Unknown(poisoned.error())) {
+            quarantine();
+          }
+          return poisoned;
+        }
+        poisoned_remaps_.fetch_add(1, std::memory_order_relaxed);
+      }
       run_start = run_end;
     }
     run_host = host;
     run_end = at + mapping.size.value();
   }
   auto set = DoSetAccess(place->base + run_start, Bytes(run_end - run_start), access, run_host);
-  if (!set && Unknown(set.error())) {
-    quarantine();
+  if (!set) {
+    if (Unknown(set.error())) {
+      quarantine();
+    }
+    return set;
   }
-  return set;
+  if (poison_on_remap() && access == Access::kReadWrite) {
+    if (auto poisoned = DoPoison(place->base + run_start, Bytes(run_end - run_start), run_host);
+        !poisoned) {
+      if (Unknown(poisoned.error())) {
+        quarantine();
+      }
+      return poisoned;
+    }
+    poisoned_remaps_.fetch_add(1, std::memory_order_relaxed);
+  }
+  return {};
+}
+
+std::expected<void, Failure> VmmProvider::Poison(ReservationId reservation, Bytes offset,
+                                                 Bytes size) {
+  const Exclusive exclusive(changing_);
+  Reservation* place = reservations_.Find(reservation);
+  if (place == nullptr) {
+    return Invalid("stale or unknown reservation");
+  }
+  if (place->undetermined) {
+    return RefuseUndetermined();
+  }
+  auto covered = Covered(*place, offset, size);
+  if (!covered) {
+    return std::unexpected(covered.error());
+  }
+  const auto quarantine = [&] {
+    place->undetermined = true;
+    for (const std::uint64_t at : *covered) {
+      backings_.Find(place->mappings.at(at).backing)->undetermined = true;
+    }
+  };
+  std::uint64_t run_start = offset.value();
+  std::uint64_t run_end = run_start;
+  bool run_host = false;
+  for (const std::uint64_t at : *covered) {
+    const Mapping& mapping = place->mappings.at(at);
+    const Backing* backing = backings_.Find(mapping.backing);
+    base::Check(backing != nullptr, "a mapping of a released backing");
+    const bool host = Classes()[backing->allocation_class].kind == BackingKind::kHost;
+    if (run_end > run_start && host != run_host) {
+      if (auto poisoned = DoPoison(place->base + run_start, Bytes(run_end - run_start), run_host);
+          !poisoned) {
+        if (Unknown(poisoned.error())) {
+          quarantine();
+        }
+        return poisoned;
+      }
+      poisoned_remaps_.fetch_add(1, std::memory_order_relaxed);
+      run_start = run_end;
+    }
+    run_host = host;
+    run_end = at + mapping.size.value();
+  }
+  if (auto poisoned = DoPoison(place->base + run_start, Bytes(run_end - run_start), run_host);
+      !poisoned) {
+    if (Unknown(poisoned.error())) {
+      quarantine();
+    }
+    return poisoned;
+  }
+  poisoned_remaps_.fetch_add(1, std::memory_order_relaxed);
+  return {};
 }
 
 std::expected<void, Failure> VmmProvider::Unmap(ReservationId reservation, Bytes offset,

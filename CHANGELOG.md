@@ -24,6 +24,14 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Shared reference-free quality tripwires and diagnostics provide sampler
+  randomized PIT / Kolmogorov-Smirnov uniformity checking across live rollouts,
+  full-vocabulary KL, top-1 margin and top-10 overlap metrics with benign near-tie
+  classification, submit-region blocking driver synchronization guards,
+  diagnostic poison-on-remap (`LLMP_POISON_ON_REMAP=1`), and concurrent-lane
+  delay-injection stress (`LLMP_LANE_DELAY_CYCLES`)
+  ([evidence](docs/experiments/m35-quality-tripwires/README.md)).
+
 - Shared on-chip decode products (`src/kernels/decode/`) and prefill
   dequantize-to-F16/F32 cuBLAS support (`ggml.mul_mat.cublas_q`) cover `TQ1_0`,
   `TQ2_0`, `Q8_1` and `Q8_K`, completing device coverage for all 26 GGML block

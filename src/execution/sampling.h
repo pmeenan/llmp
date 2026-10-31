@@ -35,6 +35,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -76,6 +77,14 @@ std::expected<void, SamplingError> ValidateLogits(std::span<const float> logits)
 std::span<const float> VocabularyRow(std::span<const float> logits, std::size_t vocabulary);
 // Whether a head row's index names a token of the vocabulary (0: any).
 bool InVocabulary(std::int32_t token, std::size_t vocabulary);
+
+// One pass over the logits: whether they may be sampled, their largest
+// and how many are finite.
+struct Scan {
+  float max = -std::numeric_limits<float>::infinity();
+  std::size_t finite = 0;
+};
+std::expected<Scan, SamplingError> ScanLogits(std::span<const float> logits);
 
 // The greedy choice.
 std::expected<std::int32_t, SamplingError> Greedy(std::span<const float> logits);
@@ -140,6 +149,31 @@ std::array<std::uint32_t, 4> Philox4x32(std::array<std::uint32_t, 4> counter,
 
 // The uniform number in [0, 1) a key draws, with 53 random bits.
 double UniformAt(const SamplingKey& key);
+
+inline constexpr std::uint64_t kPitJitterStream = std::uint64_t{1} << 62U;
+
+struct PitKsReport {
+  double ks_statistic = 1.0;
+  double bound = 0.0;
+  std::size_t samples = 0;
+  std::size_t out_of_support = 0;
+  bool passed = false;
+};
+
+// Randomized Probability Integral Transform (PIT) for a token drawn from
+// `logits` under `params`: (sum of preceding kept weights + U * token weight)
+// / total kept weight, in [0, 1). U is drawn from `key` with its stream
+// xor kPitJitterStream so it is independent of Sample's and VerifyDraft's
+// streams. Returns kInvalidParams when `token` is outside the kept support.
+std::expected<double, SamplingError> RandomizedPit(std::span<const float> logits,
+                                                   std::int32_t token, const SamplingParams& params,
+                                                   const SamplingKey& key,
+                                                   std::vector<SamplingCandidate>& scratch);
+
+double KolmogorovSmirnovUniform(std::span<const double> pit_values);
+double KolmogorovSmirnovBound(std::size_t n, double alpha = 1e-4);
+PitKsReport EvaluatePitUniformity(std::span<const double> pit_values,
+                                  std::size_t out_of_support = 0, double alpha = 1e-4);
 
 }  // namespace llmp::execution
 

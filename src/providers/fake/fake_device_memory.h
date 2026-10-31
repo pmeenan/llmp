@@ -90,6 +90,7 @@ class FakeDeviceMemory final : public VmmProvider {
   std::expected<void, Failure> DoSetAccess(std::uint64_t address, Bytes size, Access access,
                                            bool host) override;
   std::expected<void, Failure> DoUnmap(std::uint64_t address, Bytes size) override;
+  std::expected<void, Failure> DoPoison(std::uint64_t address, Bytes size, bool host) override;
 
  private:
   struct Scripted {
