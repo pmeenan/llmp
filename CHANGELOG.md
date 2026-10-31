@@ -24,6 +24,16 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Jev / SystemOne decision API (`POST /v1/systemone`) and published confidence formulas
+  (`src/runtime/api.{h,cc}`, `src/runtime/api_server.h`, `src/runtime/api_server_internal.h`,
+  `src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`, `tests/unit/api_test.cc`):
+  added `ParseSystemOneRequest`, `ComputeSystemOneDecision`, and `FormatSystemOneResponse` implementing
+  TypeSafe's Jev/SystemOne wire contract (`yes_no` margin confidence $|p_{\text{yes}} - p_{\text{no}}|$,
+  `multiple_choice` normalized Shannons entropy confidence $1 - H(p)/\ln K$ for 2–255 options, and
+  `score` continuous expected value with variance-based confidence $1 - \sigma^2/\sigma_{\max}^2$ for
+  2–10 levels), without artificial question or image count ceilings (D-101, D-102), completing Spike 31
+  ([evidence](docs/experiments/m35-jev-systemone-api/README.md)).
+
 - LongRoPE magnitude scaling, LayerNorm and parallel decoder blocks, logit scaling, and Phi-3 / Command R / Cohere 2 mappings
   (`src/components/defs.h`, `src/components/blocks.cc`, `src/components/attention_core.{h,cc}`, `src/components/attention.cc`,
   `src/components/ffn.cc`, `src/components/moe.cc`, `src/spec/mapping.cc`, `src/spec/mappings/dense.{h,cc}`):

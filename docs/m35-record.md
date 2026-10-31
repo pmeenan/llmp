@@ -988,6 +988,21 @@ Implemented M3.5 legacy-tier component and mapping features for LongRoPE, LayerN
 - **Verified on Spark (`spark-b`, `spark-native`):**
   All 5 new component tests, `EveryCatalogComponentHasAReferenceAndIsTested`, `SynthesizeAndBuildStepForPhi3CommandRAndCohere2`, and `CompiledMappingsAreValid` passed on both x86_64 and `spark-b`.
 
+## Jev / SystemOne decision API (`POST /v1/systemone`) and confidence contract (2026-10-31, Spike 31)
+
+Implemented M3.5 plan items for the Jev / SystemOne decision route `POST /v1/systemone`, TypeSafe's published confidence formulas, and D-102 permissive question bounds (`docs/plan.md` lines 2228–2253; Spike 31; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-jev-systemone-api/README.md), prospective protocol `/tmp/protocol-m35-jev-systemone-api.md`, SHA-256 `b1a17772d8d9431d287641b31ebed0661175a2eedad74a02a2399a4637e5f074`):
+- **Wire Parsing & D-102 Permissive Bounds (`src/runtime/api.{h,cc}`):**
+  Added `ParseSystemOneRequest` accepting both object-map (`{"q1": {...}}`) and array (`[{"id": "q1", ...}]`) question schemas, validating TypeSafe's wire option ranges (`multiple_choice`: 2–255 options, `score`: 2–10 levels) without enforcing Workers AI's 1–64 question count cap (D-102).
+- **Published Confidence Formulas (`src/runtime/api.{h,cc}`):**
+  Added `ComputeSystemOneDecision` implementing numerically stable softmax and TypeSafe's published confidence formulas:
+  - `yes_no`: margin confidence $|p_{\text{yes}} - p_{\text{no}}|$.
+  - `multiple_choice`: normalized entropy confidence $1 - H(p)/\ln K$.
+  - `score`: continuous expected value $\mu = \sum_{k=1}^L k p_k$ rounded to nearest integer `answer` alongside continuous `expected_score`, and normalized variance confidence $1 - \text{Var}(X)/((L-1)^2/4)$, while recording that Clef's Python reference reports $\max_k p_k$.
+- **HTTP Route Dispatch (`src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`):**
+  Wired `POST /v1/systemone` through `Server` and `Service::SystemOne`, returning `"object": "systemone.decision"` with `"id": "sys1-..."`, per-question answers/confidences/probabilities, and `usage`.
+- **Verified in unit tests (`tests/unit/api_test.cc`):**
+  12/12 new `SystemOne*` unit tests and all 185/185 tests in `api_test` passed.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

@@ -1490,8 +1490,8 @@ TEST(MessageJson, FormatsEnvelopeWithTruthfulUsageAndToolCalls) {
   const api::Usage usage{.prompt_tokens = 50, .completion_tokens = 20, .cached_tokens = 15};
   const std::vector<llmp::chat::ToolUsePart> tools = {
       {.id = "call_1", .name = "search", .input_json = R"({"q":"abc"})"}};
-  const std::string json = api::MessageJson(
-      "msg_123", "claude-3", "Here is your answer", api::Finish::kToolCalls, usage, tools);
+  const std::string json = api::MessageJson("msg_123", "claude-3", "Here is your answer",
+                                            api::Finish::kToolCalls, usage, tools);
   auto doc = json::Parse(json);
   ASSERT_TRUE(doc.has_value()) << json;
   EXPECT_EQ(In(doc->root(), {"id"}).string(), "msg_123");
@@ -1517,11 +1517,18 @@ TEST(MessageJson, FormatsEnvelopeWithTruthfulUsageAndToolCalls) {
 }
 
 TEST(AnthropicModelsJson, ShapesParseBack) {
-  const std::vector<api::ModelInfo> models = {
-      {.name = "alpha", .chat = true, .context = 100, .render_bytes = 0,
-       .display_name = "Alpha 1", .description = "Alpha model"},
-      {.name = "beta", .chat = true, .context = 50, .render_bytes = 0,
-       .display_name = {}, .description = {}}};
+  const std::vector<api::ModelInfo> models = {{.name = "alpha",
+                                               .chat = true,
+                                               .context = 100,
+                                               .render_bytes = 0,
+                                               .display_name = "Alpha 1",
+                                               .description = "Alpha model"},
+                                              {.name = "beta",
+                                               .chat = true,
+                                               .context = 50,
+                                               .render_bytes = 0,
+                                               .display_name = {},
+                                               .description = {}}};
   const std::string single = api::AnthropicModelJson(models[0], 12345);
   auto doc_single = json::Parse(single);
   ASSERT_TRUE(doc_single.has_value()) << single;
@@ -1539,6 +1546,402 @@ TEST(AnthropicModelsJson, ShapesParseBack) {
   ASSERT_EQ(data.size(), 2U);
   EXPECT_EQ(In(data.at(0), {"id"}).string(), "alpha");
   EXPECT_EQ(In(data.at(1), {"id"}).string(), "beta");
+}
+
+TEST(SystemOneRequest, ReadsHonoredFieldsAndTypes) {
+  const std::string body = R"({
+    "model": "clef-flash",
+    "state": "The system temperature is 85C with fan speed 100%.",
+    "questions": {
+      "q_overheat": {
+        "type": "noul",
+        "prompt": "Is the system overheating?",
+        "instructions": "Consider 85C normal under load.",
+        "criteria": "Threshold is 95C."
+      },
+      "q_mode": {
+        "type": "choice",
+        "prompt": "What action should be taken?",
+        "options": ["throttle", "maintain", "reboot"]
+      },
+      "q_severity": {
+        "type": "score",
+        "prompt": "Rate severity 1 to 5.",
+        "levels": 5,
+        "legend": ["normal", "elevated", "high", "critical", "fatal"]
+      }
+    }
+  })";
+  auto parsed = api::ParseSystemOneRequest(body);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+  EXPECT_EQ(parsed->model, "clef-flash");
+  EXPECT_EQ(parsed->state, "The system temperature is 85C with fan speed 100%.");
+  ASSERT_EQ(parsed->questions.size(), 3U);
+
+  EXPECT_EQ(parsed->questions[0].id, "q_overheat");
+  EXPECT_EQ(parsed->questions[0].type, api::SystemOneQuestionType::kNoul);
+  EXPECT_EQ(parsed->questions[0].prompt, "Is the system overheating?");
+  EXPECT_EQ(parsed->questions[0].instructions, "Consider 85C normal under load.");
+  EXPECT_EQ(parsed->questions[0].criteria, "Threshold is 95C.");
+  EXPECT_THAT(parsed->questions[0].options, ::testing::ElementsAre("false", "true"));
+
+  EXPECT_EQ(parsed->questions[1].id, "q_mode");
+  EXPECT_EQ(parsed->questions[1].type, api::SystemOneQuestionType::kChoice);
+  EXPECT_THAT(parsed->questions[1].options,
+              ::testing::ElementsAre("throttle", "maintain", "reboot"));
+
+  EXPECT_EQ(parsed->questions[2].id, "q_severity");
+  EXPECT_EQ(parsed->questions[2].type, api::SystemOneQuestionType::kScore);
+  EXPECT_EQ(parsed->questions[2].levels, 5U);
+  EXPECT_THAT(parsed->questions[2].options,
+              ::testing::ElementsAre("normal", "elevated", "high", "critical", "fatal"));
+
+  // Verify JSON-object state is serialized to text
+  const std::string json_state_body = R"({
+    "model": "clef",
+    "state": {"device": "gpu0", "temp_c": 85},
+    "questions": [
+      {"id": "q1", "type": "noul", "prompt": "Active?"}
+    ]
+  })";
+  auto parsed_json_state = api::ParseSystemOneRequest(json_state_body);
+  ASSERT_TRUE(parsed_json_state.has_value()) << parsed_json_state.error().message;
+  EXPECT_EQ(parsed_json_state->state, R"({"device":"gpu0","temp_c":85})");
+  EXPECT_EQ(parsed_json_state->questions[0].id, "q1");
+
+  // Verify RequestBytes non-zero
+  EXPECT_GT(api::RequestBytes(*parsed), 0U);
+}
+
+TEST(SystemOneRequest, AcceptsObjectAndArrayQuestionFormats) {
+  const std::string array_body = R"({
+    "model": "clef",
+    "state": "input context",
+    "questions": [
+      {"id": "first", "type": "noul", "prompt": "First question?"},
+      {"id": "second", "type": "choice", "prompt": "Second question?", "options": ["opt1", "opt2"]}
+    ]
+  })";
+  auto parsed = api::ParseSystemOneRequest(array_body);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+  ASSERT_EQ(parsed->questions.size(), 2U);
+  EXPECT_EQ(parsed->questions[0].id, "first");
+  EXPECT_EQ(parsed->questions[1].id, "second");
+}
+
+TEST(SystemOneRequest, EnforcesBoundsAndRejectsInvalid) {
+  // Missing model
+  EXPECT_EQ(api::ParseSystemOneRequest(R"({"state": "x", "questions": {"q1": {}}})").error().param,
+            "model");
+
+  // Missing state
+  EXPECT_EQ(api::ParseSystemOneRequest(R"({"model": "m", "questions": {"q1": {}}})").error().param,
+            "state");
+
+  // Missing questions
+  EXPECT_EQ(api::ParseSystemOneRequest(R"({"model": "m", "state": "x"})").error().param,
+            "questions");
+
+  // Empty questions
+  EXPECT_EQ(api::ParseSystemOneRequest(R"({"model": "m", "state": "x", "questions": {}})")
+                .error()
+                .message,
+            "questions must not be empty");
+  EXPECT_EQ(api::ParseSystemOneRequest(R"({"model": "m", "state": "x", "questions": []})")
+                .error()
+                .message,
+            "questions must not be empty");
+
+  // Duplicate question ID in array
+  const std::string dup_id_body = R"({
+    "model": "m",
+    "state": "x",
+    "questions": [
+      {"id": "same", "type": "noul"},
+      {"id": "same", "type": "noul"}
+    ]
+  })";
+  EXPECT_THAT(api::ParseSystemOneRequest(dup_id_body).error().message,
+              ::testing::HasSubstr("duplicate question id"));
+
+  // Empty question ID
+  const std::string empty_id_body = R"({
+    "model": "m",
+    "state": "x",
+    "questions": [
+      {"id": "", "type": "noul"}
+    ]
+  })";
+  EXPECT_EQ(api::ParseSystemOneRequest(empty_id_body).error().param, "questions");
+
+  // Choice with < 2 options
+  const std::string choice_single = R"({
+    "model": "m", "state": "x",
+    "questions": [{"id": "c1", "type": "choice", "options": ["only_one"]}]
+  })";
+  EXPECT_EQ(api::ParseSystemOneRequest(choice_single).error().param, "options");
+
+  // Choice with duplicate options
+  const std::string choice_dup = R"({
+    "model": "m", "state": "x",
+    "questions": [{"id": "c1", "type": "choice", "options": ["optA", "optA"]}]
+  })";
+  EXPECT_THAT(api::ParseSystemOneRequest(choice_dup).error().message,
+              ::testing::HasSubstr("duplicate choice option"));
+
+  // Score with < 2 levels
+  const std::string score_low = R"({
+    "model": "m", "state": "x",
+    "questions": [{"id": "s1", "type": "score", "levels": 1}]
+  })";
+  EXPECT_EQ(api::ParseSystemOneRequest(score_low).error().param, "levels");
+
+  // Score with > 10 levels
+  const std::string score_high = R"({
+    "model": "m", "state": "x",
+    "questions": [{"id": "s1", "type": "score", "levels": 11}]
+  })";
+  EXPECT_EQ(api::ParseSystemOneRequest(score_high).error().param, "levels");
+
+  // Score mismatched levels vs legend length
+  const std::string score_mismatch = R"({
+    "model": "m", "state": "x",
+    "questions": [{"id": "s1", "type": "score", "levels": 3, "legend": ["a", "b"]}]
+  })";
+  EXPECT_THAT(api::ParseSystemOneRequest(score_mismatch).error().message,
+              ::testing::HasSubstr("must match legend/options array length"));
+
+  // Stream true refused with 400
+  const std::string stream_true = R"({
+    "model": "m", "state": "x", "stream": true,
+    "questions": {"q1": {}}
+  })";
+  EXPECT_EQ(api::ParseSystemOneRequest(stream_true).error().status, 400);
+}
+
+TEST(SystemOneRequest, AcceptsMoreThan64Questions) {
+  // D-102 removes Workers AI's 64-question cap; llmpalooza accepts >64 questions
+  std::string body = R"({"model": "clef", "state": "batch state", "questions": [)";
+  for (int i = 0; i < 70; ++i) {
+    if (i > 0) body += ",";
+    body += std::format(R"({{"id": "q_{}", "type": "noul", "prompt": "Question {}?"}})", i, i);
+  }
+  body += "]}";
+  auto parsed = api::ParseSystemOneRequest(body);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+  EXPECT_EQ(parsed->questions.size(), 70U);
+}
+
+TEST(SystemOneRequest, IgnoresUnknownFields) {
+  const std::string body = R"({
+    "model": "clef",
+    "state": "context",
+    "extra_root_field": 123,
+    "questions": {
+      "q1": {
+        "type": "noul",
+        "custom_tag": "metadata"
+      }
+    }
+  })";
+  auto parsed = api::ParseSystemOneRequest(body);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+  EXPECT_THAT(parsed->ignored, ::testing::Contains("extra_root_field"));
+  EXPECT_THAT(parsed->ignored, ::testing::Contains("questions.q1.custom_tag"));
+}
+
+TEST(SystemOneEvaluation, NoulConfidenceAndProbabilities) {
+  api::SystemOneQuestion q;
+  q.id = "q1";
+  q.type = api::SystemOneQuestionType::kNoul;
+  q.options = {"false", "true"};
+
+  // Uniform logits -> probabilities {0.5, 0.5}, confidence = 0.0, top_probability = 0.5
+  std::vector<double> uniform_logits = {1.0, 1.0};
+  auto ans_unif = api::EvaluateSystemOneQuestion(q, uniform_logits);
+  EXPECT_NEAR(ans_unif.probabilities[0], 0.5, 1e-5);
+  EXPECT_NEAR(ans_unif.probabilities[1], 0.5, 1e-5);
+  EXPECT_NEAR(ans_unif.top_probability, 0.5, 1e-5);
+  EXPECT_NEAR(ans_unif.confidence, 0.0, 1e-5);
+  EXPECT_TRUE(ans_unif.noul_true.value());
+
+  // Certain logits -> p_true ~ 1.0, confidence = 1.0, top_probability = 1.0
+  std::vector<double> certain_logits = {-20.0, 20.0};
+  auto ans_cert = api::EvaluateSystemOneQuestion(q, certain_logits);
+  EXPECT_NEAR(ans_cert.probabilities[1], 1.0, 1e-5);
+  EXPECT_NEAR(ans_cert.top_probability, 1.0, 1e-5);
+  EXPECT_NEAR(ans_cert.confidence, 1.0, 1e-5);
+  EXPECT_TRUE(ans_cert.noul_true.value());
+
+  // False certain logits -> p_false ~ 1.0, confidence = 1.0
+  std::vector<double> false_logits = {20.0, -20.0};
+  auto ans_false = api::EvaluateSystemOneQuestion(q, false_logits);
+  EXPECT_NEAR(ans_false.probabilities[0], 1.0, 1e-5);
+  EXPECT_NEAR(ans_false.confidence, 1.0, 1e-5);
+  EXPECT_FALSE(ans_false.noul_true.value());
+}
+
+TEST(SystemOneEvaluation, ChoiceConfidenceAndProbabilities) {
+  api::SystemOneQuestion q;
+  q.id = "q_choice";
+  q.type = api::SystemOneQuestionType::kChoice;
+  q.options = {"a", "b", "c", "d"};
+
+  // 4 options uniform -> p = 0.25, confidence = 0.0
+  std::vector<double> unif_logits = {2.0, 2.0, 2.0, 2.0};
+  auto ans_unif = api::EvaluateSystemOneQuestion(q, unif_logits);
+  EXPECT_NEAR(ans_unif.top_probability, 0.25, 1e-5);
+  EXPECT_NEAR(ans_unif.confidence, 0.0, 1e-5);
+
+  // 4 options certain on option 'b' (index 1) -> p = 1.0, confidence = 1.0, choice_answer = "b"
+  std::vector<double> cert_logits = {-10.0, 20.0, -10.0, -10.0};
+  auto ans_cert = api::EvaluateSystemOneQuestion(q, cert_logits);
+  EXPECT_NEAR(ans_cert.top_probability, 1.0, 1e-5);
+  EXPECT_NEAR(ans_cert.confidence, 1.0, 1e-5);
+  ASSERT_TRUE(ans_cert.choice_answer.has_value());
+  EXPECT_EQ(*ans_cert.choice_answer, "b");
+}
+
+TEST(SystemOneEvaluation, ScoreConfidenceAndExpectedValue) {
+  api::SystemOneQuestion q;
+  q.id = "q_score";
+  q.type = api::SystemOneQuestionType::kScore;
+  q.options = {"1", "2", "3"};
+  q.levels = 3;
+
+  // Uniform for 3 levels: mu = 2.0, mad = 2/3, max_mad = 1.0 -> confidence = 1/3 ~ 0.333333
+  std::vector<double> unif_logits = {0.0, 0.0, 0.0};
+  auto ans_unif = api::EvaluateSystemOneQuestion(q, unif_logits);
+  ASSERT_TRUE(ans_unif.score_value.has_value());
+  EXPECT_NEAR(*ans_unif.score_value, 2.0, 1e-5);
+  EXPECT_NEAR(ans_unif.confidence, 1.0 / 3.0, 1e-5);
+
+  // Bimodal extremes for 3 levels (p = {0.5, 0.0, 0.5}): mu = 2.0, mad = 1.0 -> confidence = 0.0
+  std::vector<double> bimodal_logits = {100.0, -100.0, 100.0};
+  auto ans_bimodal = api::EvaluateSystemOneQuestion(q, bimodal_logits);
+  ASSERT_TRUE(ans_bimodal.score_value.has_value());
+  EXPECT_NEAR(*ans_bimodal.score_value, 2.0, 1e-5);
+  EXPECT_NEAR(ans_bimodal.confidence, 0.0, 1e-5);
+
+  // Point mass on level 2 (index 1): mu = 2.0, mad = 0.0 -> confidence = 1.0
+  std::vector<double> cert_logits = {-100.0, 100.0, -100.0};
+  auto ans_cert = api::EvaluateSystemOneQuestion(q, cert_logits);
+  ASSERT_TRUE(ans_cert.score_value.has_value());
+  EXPECT_NEAR(*ans_cert.score_value, 2.0, 1e-5);
+  EXPECT_NEAR(ans_cert.confidence, 1.0, 1e-5);
+}
+
+TEST(SystemOnePrompt, RendersSpansAndCanonicalText) {
+  api::SystemOneRequest req;
+  req.state = "system state payload";
+  api::SystemOneQuestion q1;
+  q1.id = "q1";
+  q1.type = api::SystemOneQuestionType::kNoul;
+  q1.prompt = "Is active?";
+  q1.instructions = "Check flag";
+  q1.criteria = "Must be 1";
+  q1.options = {"false", "true"};
+  req.questions.push_back(std::move(q1));
+
+  api::SystemOneQuestion q2;
+  q2.id = "q2";
+  q2.type = api::SystemOneQuestionType::kChoice;
+  q2.prompt = "Choose color";
+  q2.options = {"red", "green", "blue"};
+  req.questions.push_back(std::move(q2));
+
+  auto rendered = api::RenderSystemOnePrompt(req);
+  EXPECT_FALSE(rendered.text.empty());
+
+  // State span
+  EXPECT_EQ(rendered.text.substr(rendered.state_span.first,
+                                 rendered.state_span.second - rendered.state_span.first),
+            req.state);
+
+  // Question spans
+  ASSERT_EQ(rendered.question_spans.size(), 2U);
+  std::string_view q1_text(rendered.text.data() + rendered.question_spans[0].first,
+                           rendered.question_spans[0].second - rendered.question_spans[0].first);
+  EXPECT_THAT(q1_text, ::testing::HasSubstr("Is active?"));
+  EXPECT_THAT(q1_text, ::testing::HasSubstr("Check flag"));
+
+  // Option spans
+  ASSERT_EQ(rendered.option_spans.size(), 2U);
+  ASSERT_EQ(rendered.option_spans[0].size(), 2U);
+  EXPECT_EQ(
+      rendered.text.substr(rendered.option_spans[0][0].first,
+                           rendered.option_spans[0][0].second - rendered.option_spans[0][0].first),
+      "false");
+  EXPECT_EQ(
+      rendered.text.substr(rendered.option_spans[0][1].first,
+                           rendered.option_spans[0][1].second - rendered.option_spans[0][1].first),
+      "true");
+
+  ASSERT_EQ(rendered.option_spans[1].size(), 3U);
+  EXPECT_EQ(
+      rendered.text.substr(rendered.option_spans[1][0].first,
+                           rendered.option_spans[1][0].second - rendered.option_spans[1][0].first),
+      "red");
+  EXPECT_EQ(
+      rendered.text.substr(rendered.option_spans[1][2].first,
+                           rendered.option_spans[1][2].second - rendered.option_spans[1][2].first),
+      "blue");
+}
+
+TEST(SystemOneJson, SerializesAnswersAndUsage) {
+  api::SystemOneResult res;
+  res.model = "clef-flash";
+  res.usage = api::Usage{.prompt_tokens = 50, .completion_tokens = 1, .cached_tokens = 0};
+
+  api::SystemOneAnswer ans1;
+  ans1.question_id = "q1";
+  ans1.type = api::SystemOneQuestionType::kNoul;
+  ans1.confidence = 0.95;
+  ans1.top_probability = 0.975;
+  ans1.probabilities = {0.025, 0.975};
+  ans1.noul_true = true;
+  res.answers.push_back(std::move(ans1));
+
+  api::SystemOneAnswer ans2;
+  ans2.question_id = "q2";
+  ans2.type = api::SystemOneQuestionType::kChoice;
+  ans2.confidence = 0.8;
+  ans2.top_probability = 0.85;
+  ans2.probabilities = {0.85, 0.15};
+  ans2.choice_answer = "option_a";
+  res.answers.push_back(std::move(ans2));
+
+  api::SystemOneAnswer ans3;
+  ans3.question_id = "q3";
+  ans3.type = api::SystemOneQuestionType::kScore;
+  ans3.confidence = 0.7;
+  ans3.top_probability = 0.6;
+  ans3.probabilities = {0.1, 0.3, 0.6};
+  ans3.score_value = 2.5;
+  ans3.legend = {"low", "mid", "high"};
+  res.answers.push_back(std::move(ans3));
+
+  const std::string json_str = api::SystemOneJson("sys1-test1234", res.model, res);
+  auto doc = json::Parse(json_str);
+  ASSERT_TRUE(doc.has_value()) << json_str;
+  EXPECT_EQ(In(doc->root(), {"id"}).string(), "sys1-test1234");
+  EXPECT_EQ(In(doc->root(), {"model"}).string(), "clef-flash");
+  EXPECT_EQ(In(doc->root(), {"usage", "prompt_tokens"}).int64(), 50);
+  EXPECT_EQ(In(doc->root(), {"usage", "total_tokens"}).int64(), 51);
+
+  const json::Value answers = In(doc->root(), {"answers"});
+  ASSERT_EQ(answers.size(), 3U);
+  EXPECT_EQ(In(answers.at(0), {"id"}).string(), "q1");
+  EXPECT_EQ(In(answers.at(0), {"type"}).string(), "noul");
+  EXPECT_EQ(In(answers.at(0), {"value"}).boolean(), true);
+
+  EXPECT_EQ(In(answers.at(1), {"id"}).string(), "q2");
+  EXPECT_EQ(In(answers.at(1), {"type"}).string(), "choice");
+  EXPECT_EQ(In(answers.at(1), {"value"}).string(), "option_a");
+
+  EXPECT_EQ(In(answers.at(2), {"id"}).string(), "q3");
+  EXPECT_EQ(In(answers.at(2), {"type"}).string(), "score");
+  EXPECT_NEAR(In(answers.at(2), {"value"}).float64().value(), 2.5, 1e-3);
 }
 
 TEST(ApiHost, OnlyLoopbackNames) {
@@ -1814,8 +2217,7 @@ class FakeBackend final : public api::Backend {
              .display_name = {},
              .description = {}}};
   }
-  std::expected<std::uint32_t, api::Error> CountTokens(
-      const api::ChatRequest& request) override {
+  std::expected<std::uint32_t, api::Error> CountTokens(const api::ChatRequest& request) override {
     ++count_tokens_calls;
     if (request.model == "fail") {
       return std::unexpected(api::Error{.status = 400,
@@ -2034,6 +2436,38 @@ class FakeBackend final : public api::Backend {
     return result;
   }
 
+  std::expected<api::SystemOneResult, api::Error> Decide(const api::SystemOneRequest& request,
+                                                         api::Exchange& exchange) override {
+    (void)exchange;
+    ++decide_calls;
+    if (request.model == "fail") {
+      return std::unexpected(api::Error{.status = 500,
+                                        .type = "server_error",
+                                        .message = "decision failed",
+                                        .param = {},
+                                        .code = {}});
+    }
+    api::SystemOneResult result;
+    result.model = request.model;
+    result.usage = api::Usage{.prompt_tokens = 42, .completion_tokens = 0, .cached_tokens = 0};
+    for (const auto& q : request.questions) {
+      if (q.type == api::SystemOneQuestionType::kNoul) {
+        std::vector<double> logits = {0.1, 0.9};
+        result.answers.push_back(api::EvaluateSystemOneQuestion(q, logits));
+      } else if (q.type == api::SystemOneQuestionType::kChoice) {
+        std::vector<double> logits(q.options.size(), 1.0);
+        if (!logits.empty()) {
+          logits[0] = 5.0;
+        }
+        result.answers.push_back(api::EvaluateSystemOneQuestion(q, logits));
+      } else if (q.type == api::SystemOneQuestionType::kScore) {
+        std::vector<double> logits(q.options.size(), 2.0);
+        result.answers.push_back(api::EvaluateSystemOneQuestion(q, logits));
+      }
+    }
+    return result;
+  }
+
   // Set before the server starts.
   api::Exchange::Admission admission{
       .prompt_tokens = 10, .max_tokens = 1000, .swap_bytes = 0, .floors = {}};
@@ -2045,6 +2479,7 @@ class FakeBackend final : public api::Backend {
   std::atomic<unsigned> literal_calls{0};
   std::atomic<unsigned> chat_calls{0};
   std::atomic<unsigned> count_tokens_calls{0};
+  std::atomic<unsigned> decide_calls{0};
   std::atomic<unsigned> yields{0};
   std::atomic<unsigned> resumes{0};
   std::atomic<bool> fail_release_working_set{false};
@@ -2554,6 +2989,13 @@ class ServerTest : public ::testing::Test {
   static std::string PostCountTokens(std::string_view body, std::string_view extra = "") {
     return std::format(
         "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: "
+        "application/json\r\n{}Content-Length: {}\r\n\r\n{}",
+        extra, body.size(), body);
+  }
+
+  static std::string PostSystemOne(std::string_view body, std::string_view extra = "") {
+    return std::format(
+        "POST /v1/systemone HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: "
         "application/json\r\n{}Content-Length: {}\r\n\r\n{}",
         extra, body.size(), body);
   }
@@ -5484,7 +5926,8 @@ TEST_F(ServerTest, CountsTokensOnMessagesRoute) {
 TEST_F(ServerTest, ServesAnthropicModelsShapeWhenRequested) {
   // GET /v1/models with anthropic-version header
   std::string pending;
-  int fd = Connect("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nanthropic-version: 2023-06-01\r\n\r\n");
+  int fd = Connect(
+      "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nanthropic-version: 2023-06-01\r\n\r\n");
   std::string response = ReadResponse(fd, pending);
   (void)::close(fd);
   EXPECT_THAT(response, StartsWith("HTTP/1.1 200 "));
@@ -5527,6 +5970,66 @@ TEST_F(ServerTest, AnthropicErrorsFormattedWithEnvelope) {
   const std::string empty_ver = Exchange(PostMessages(body, "anthropic-version: \r\n"));
   EXPECT_THAT(empty_ver, StartsWith("HTTP/1.1 400 "));
   EXPECT_THAT(BodyOf(empty_ver), HasSubstr("anthropic-version header must not be empty"));
+}
+
+TEST_F(ServerTest, AnswersASystemOneDecision) {
+  const std::string body = R"({
+    "model": "alpha",
+    "state": "The user is asking about order #12345.",
+    "questions": {
+      "q_refund": {
+        "type": "noul",
+        "prompt": "Is this a refund request?"
+      },
+      "q_topic": {
+        "type": "choice",
+        "prompt": "Topic category?",
+        "options": ["billing", "technical", "general"]
+      },
+      "q_priority": {
+        "type": "score",
+        "prompt": "Priority level 1 to 3",
+        "levels": 3
+      }
+    }
+  })";
+
+  const std::string raw = Exchange(PostSystemOne(body));
+  EXPECT_THAT(raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(raw, HasSubstr("Content-Type: application/json\r\n"));
+  const std::string json_body = BodyOf(raw);
+  auto doc = json::Parse(json_body);
+  ASSERT_TRUE(doc.has_value()) << json_body;
+  EXPECT_THAT(In(doc->root(), {"id"}).string(), StartsWith("sys1-"));
+  EXPECT_EQ(In(doc->root(), {"model"}).string(), "alpha");
+  const json::Value answers = In(doc->root(), {"answers"});
+  ASSERT_EQ(answers.size(), 3U);
+  EXPECT_EQ(In(answers.at(0), {"id"}).string(), "q_refund");
+  EXPECT_EQ(In(answers.at(0), {"type"}).string(), "noul");
+  EXPECT_EQ(In(answers.at(1), {"id"}).string(), "q_topic");
+  EXPECT_EQ(In(answers.at(1), {"type"}).string(), "choice");
+  EXPECT_EQ(In(answers.at(2), {"id"}).string(), "q_priority");
+  EXPECT_EQ(In(answers.at(2), {"type"}).string(), "score");
+  EXPECT_EQ(backend_.decide_calls.load(), 1U);
+}
+
+TEST_F(ServerTest, SystemOneRefusesContextLengthExceeded) {
+  // tiny model has render_bytes = 128
+  std::string long_state(300, 'x');
+  const std::string body = std::format(R"({{
+    "model": "tiny",
+    "state": "{}",
+    "questions": {{"q1": {{"type": "noul", "prompt": "check"}}}}
+  }})",
+                                       long_state);
+
+  const std::string raw = Exchange(PostSystemOne(body));
+  EXPECT_THAT(raw, StartsWith("HTTP/1.1 400 "));
+  const std::string json_body = BodyOf(raw);
+  auto doc = json::Parse(json_body);
+  ASSERT_TRUE(doc.has_value()) << json_body;
+  EXPECT_EQ(In(doc->root(), {"error", "code"}).string(), "context_length_exceeded");
+  EXPECT_EQ(In(doc->root(), {"error", "param"}).string(), "state");
 }
 
 }  // namespace

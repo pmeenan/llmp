@@ -236,10 +236,12 @@ struct Server::Parse {
   bool literal_route = false;
   bool messages_route = false;
   bool count_tokens_route = false;
+  bool systemone_route = false;
   std::string body;
   MemoryCharge body_charge;  // the body's buffer
   std::expected<ChatRequest, Error> parsed;
   std::optional<CompletionRequest> literal;
+  std::optional<SystemOneRequest> systemone;
   MemoryCharge request_charge;  // the parsed request's bytes
   std::uint64_t denials = 0;    // the request memory's when it began to wait
   bool large = false;           // its body was large (the heap is trimmed after it)
@@ -249,7 +251,17 @@ struct Server::Parse {
   // cannot take the charges now but its driver may grow it (`may_wait`):
   // the caller waits for it and runs the parse again.
   bool Run(RequestMemory& memory, bool may_wait) {
-    if (literal_route) {
+    if (systemone_route) {
+      auto raw = ParseSystemOneRequest(body, &memory);
+      if (raw) {
+        systemone = std::move(*raw);
+        ChatRequest req;
+        req.model = systemone->model;
+        parsed = std::move(req);
+      } else {
+        parsed = std::unexpected(raw.error());
+      }
+    } else if (literal_route) {
       auto raw = ParseCompletionRequest(body, &memory);
       if (raw) {
         parsed = raw->options;
@@ -269,14 +281,18 @@ struct Server::Parse {
       return !parsed && parsed.error().code == "request_memory_busy" && may_wait && memory.grows();
     };
     if (parsed) {
-      const std::uint64_t bytes = literal ? RequestBytes(*literal) : RequestBytes(*parsed);
+      const std::uint64_t bytes = systemone ? RequestBytes(*systemone)
+                                  : literal ? RequestBytes(*literal)
+                                            : RequestBytes(*parsed);
       if (!request_charge.Add(memory, bytes)) {
         parsed = std::unexpected(MemoryRefusal(memory, bytes, "the parsed request"));
         literal.reset();
+        systemone.reset();
       }
     }
     if (busy()) {
       literal.reset();
+      systemone.reset();
       return false;
     }
     large = body.size() >= server_detail::kTrimAfterBytes;

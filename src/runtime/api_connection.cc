@@ -514,10 +514,11 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
     }
   }
   if (request.path != "/v1/chat/completions" && request.path != "/v1/completions" &&
-      request.path != "/v1/messages" && request.path != "/v1/messages/count_tokens") {
+      request.path != "/v1/messages" && request.path != "/v1/messages/count_tokens" &&
+      request.path != "/v1/systemone") {
     return refuse(Refusal(404,
                           "no such route; this runtime serves /v1/chat/completions, "
-                          "/v1/completions, /v1/messages and /v1/models"));
+                          "/v1/completions, /v1/messages, /v1/systemone and /v1/models"));
   }
   if (request.method != "POST") {
     return method_not_allowed("POST");
@@ -600,6 +601,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
   const bool literal_route = request.path == "/v1/completions";
   const bool messages_route = request.path == "/v1/messages";
   const bool count_tokens_route = request.path == "/v1/messages/count_tokens";
+  const bool systemone_route = request.path == "/v1/systemone";
   if (messages_route || count_tokens_route) {
     channel->encoder = StreamEncoder(StreamRoute::kMessages);
     if (messages_route) {
@@ -609,6 +611,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
     channel->encoder = StreamEncoder(StreamRoute::kChatCompletions);
     if (literal_route) {
       channel->id.replace(0, 9, "cmpl-");
+    } else if (systemone_route) {
+      channel->id.replace(0, 9, "sys1-");
     }
   }
   auto parse = std::make_unique<Parse>();
@@ -617,6 +621,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
   parse->literal_route = literal_route;
   parse->messages_route = messages_route;
   parse->count_tokens_route = count_tokens_route;
+  parse->systemone_route = systemone_route;
   parse->body = std::move(request.body);
   parse->body_charge = std::move(body_charge);
   // A large body is parsed on the parse thread, so this thread goes on
@@ -815,14 +820,17 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   const bool literal_route = parse.literal_route;
   const bool messages_route = parse.messages_route;
   const bool count_tokens_route = parse.count_tokens_route;
+  const bool systemone_route = parse.systemone_route;
   std::expected<ChatRequest, Error>& parsed = parse.parsed;
   std::optional<CompletionRequest>& literal = parse.literal;
+  std::optional<SystemOneRequest>& systemone = parse.systemone;
   if (!parsed) {
     Refuse(c, parsed.error());
     return;
   }
+  const auto& ignored_names = systemone ? systemone->ignored : parsed->ignored;
   for (const std::string& name :
-       ignored_.Record(parsed->ignored, static_cast<std::int64_t>(std::time(nullptr)))) {
+       ignored_.Record(ignored_names, static_cast<std::int64_t>(std::time(nullptr)))) {
     Log(
         std::format("an unknown request field is ignored: {} (logged once; "
                     "GET /llmp/v1/ignored-fields counts them)",
@@ -856,16 +864,25 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   if (literal && literal->prompt) {
     text += literal->prompt->size();
   }
+  if (systemone) {
+    text += RenderSystemOnePrompt(*systemone).text.size();
+  }
   if ((model->render_bytes != 0 && text > model->render_bytes) ||
       (literal && model->context != 0 && literal->token_ids.size() > model->context)) {
     Error error = Refusal(
         400,
         std::format("This model's maximum context length is {} tokens. However, your {} resulted "
                     "in more than {} tokens. Please reduce the length of the {}.",
-                    model->context, literal ? "prompt" : "messages", model->context,
-                    literal ? "prompt" : "messages"),
+                    model->context,
+                    systemone ? "state"
+                    : literal ? "prompt"
+                              : "messages",
+                    model->context,
+                    systemone ? "state"
+                    : literal ? "prompt"
+                              : "messages"),
         "context_length_exceeded");
-    error.param = literal ? "prompt" : "messages";
+    error.param = systemone ? "state" : literal ? "prompt" : "messages";
     Refuse(c, error);
     return;
   }
@@ -873,7 +890,7 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   if (literal_route) {
     channel->id.replace(0, 9, "cmpl-");
   }
-  channel->stream = parsed->stream;
+  channel->stream = systemone_route ? false : parsed->stream;
   channel->queued_at = Clock::now();
   bool stopping = false;
   bool unhealthy = false;
@@ -904,8 +921,10 @@ void Server::OnParsed(Connection& c, Parse& parse) {
       pending.channel = channel;
       pending.request = std::move(*parsed);
       pending.literal = std::move(literal);
+      pending.systemone = std::move(systemone);
       pending.messages_route = messages_route;
       pending.count_tokens_route = count_tokens_route;
+      pending.systemone_route = systemone_route;
       pending.charge = std::move(parse.request_charge);
       queue_.push_back(std::move(pending));
       ++enqueued_;

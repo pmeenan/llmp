@@ -149,8 +149,40 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
       }
     }
     WakeIo();
-    Log(std::format("request {}: {} {} (count_tokens), {} tokens, {:.3f} s",
-                    channel.id, pending.request.model, status, tokens ? *tokens : 0,
+    Log(std::format("request {}: {} {} (count_tokens), {} tokens, {:.3f} s", channel.id,
+                    pending.request.model, status, tokens ? *tokens : 0,
+                    Seconds(Clock::now() - started)));
+    backend_.AfterResponse();
+    Progress(Phase::kIdle, 0);
+    return;
+  }
+  if (pending.systemone) {
+    Stream stream(*this, pending, wake_fd, on_wake, started);
+    auto result = backend_.Decide(*pending.systemone, stream);
+    int status = 200;
+    std::string body;
+    if (result) {
+      body = SystemOneJson(
+          channel.id, result->model.empty() ? pending.systemone->model : result->model, *result);
+    } else {
+      status = result.error().status;
+      body = ErrorJson(result.error());
+    }
+    {
+      const std::scoped_lock lock(mutex_);
+      blocked_ = false;
+      std::erase(running_, pending.channel);
+      channel.PutHead(status, server_detail::kJson, body.size());
+      channel.PutBody(body);
+      channel.PutEnd();
+      if (!channel.dirty) {
+        channel.dirty = true;
+        dirty_.push_back(channel.connection);
+      }
+    }
+    WakeIo();
+    Log(std::format("request {}: {} {} (systemone), {} answers, {:.3f} s", channel.id,
+                    pending.systemone->model, status, result ? result->answers.size() : 0,
                     Seconds(Clock::now() - started)));
     backend_.AfterResponse();
     Progress(Phase::kIdle, 0);
@@ -358,7 +390,7 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
     return Policy::Look(
         queue_, model, [](const Pending& p) -> std::string_view { return p.request.model; },
         [&](const Pending& head) {
-          if (head.count_tokens_route) {
+          if (head.count_tokens_route || head.systemone_route) {
             return false;
           }
           return cooperative.Supports({.options = head.request,
@@ -709,7 +741,7 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
       }
     }
     if (replacement) {
-      if (!replacement->count_tokens_route &&
+      if (!replacement->count_tokens_route && !replacement->systemone_route &&
           cooperative.Supports({.options = replacement->request,
                                 .literal = replacement->literal ? &*replacement->literal : nullptr,
                                 .resume = replacement->resume.get()})) {
@@ -796,7 +828,7 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
         queue_.pop_front();
         ++dispatching_;
       }
-      if (cooperative != nullptr && !next->count_tokens_route &&
+      if (cooperative != nullptr && !next->count_tokens_route && !next->systemone_route &&
           cooperative->Supports({.options = next->request,
                                  .literal = next->literal ? &*next->literal : nullptr,
                                  .resume = next->resume.get()})) {

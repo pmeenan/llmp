@@ -214,6 +214,59 @@ struct CompletionRequest {
   std::optional<std::uint32_t> prompt_logprobs;
 };
 
+struct Usage {
+  std::uint32_t prompt_tokens = 0;
+  std::uint32_t completion_tokens = 0;
+  std::uint32_t cached_tokens = 0;  // the prompt's tokens the conversation state already held
+};
+
+// ---------------------------------------------------------------- Jev / SystemOne decision API
+// (D-101)
+
+enum class SystemOneQuestionType : std::uint8_t { kNoul, kChoice, kScore };
+
+struct SystemOneQuestion {
+  std::string id;
+  SystemOneQuestionType type = SystemOneQuestionType::kNoul;
+  std::string prompt;
+  std::optional<std::string> instructions;
+  std::optional<std::string> criteria;
+  std::vector<std::string> options;
+  std::optional<std::uint32_t> levels;
+};
+
+struct SystemOneRequest {
+  std::string model;
+  std::string state;
+  std::vector<SystemOneQuestion> questions;
+  std::vector<std::string> ignored;
+};
+
+struct SystemOneAnswer {
+  std::string question_id;
+  SystemOneQuestionType type = SystemOneQuestionType::kNoul;
+  double confidence = 0.0;
+  double top_probability = 0.0;
+  std::vector<double> probabilities;
+  std::optional<bool> noul_true;
+  std::optional<std::string> choice_answer;
+  std::optional<double> score_value;
+  std::vector<std::string> legend;
+};
+
+struct SystemOneResult {
+  std::vector<SystemOneAnswer> answers;
+  Usage usage{};
+  std::string model;
+};
+
+struct SystemOneRenderedPrompt {
+  std::string text;
+  std::pair<std::size_t, std::size_t> state_span{0, 0};
+  std::vector<std::pair<std::size_t, std::size_t>> question_spans;
+  std::vector<std::vector<std::pair<std::size_t, std::size_t>>> option_spans;
+};
+
 // Parses and checks a request body (JSON), before any model work. With
 // `memory`, the parse's working set (json::ParseWorkingBytes and the
 // request it builds) and the stop matcher's building are charged to it
@@ -226,11 +279,25 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body,
                                                        bool require_max_tokens = true);
 std::expected<CompletionRequest, Error> ParseCompletionRequest(std::string_view body,
                                                                RequestMemory* memory = nullptr);
+std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view body,
+                                                             RequestMemory* memory = nullptr);
 
 // The bytes a parsed request holds (its strings, prompt IDs and stop
 // matcher, by allocation), which the server charges while it lives.
 std::uint64_t RequestBytes(const ChatRequest& request);
 std::uint64_t RequestBytes(const CompletionRequest& request);
+std::uint64_t RequestBytes(const SystemOneRequest& request);
+
+// Numerically stable softmax and TypeSafe-published confidence calculation.
+SystemOneAnswer EvaluateSystemOneQuestion(const SystemOneQuestion& question,
+                                          std::span<const double> option_logits);
+
+// Renders the canonical Clef/SystemOne joint prompt and computes exact byte spans.
+SystemOneRenderedPrompt RenderSystemOnePrompt(const SystemOneRequest& request);
+
+// Serializes a SystemOneResult to TypeSafe Jev OpenAPI 0.2.0 JSON.
+std::string SystemOneJson(std::string_view id, std::string_view model,
+                          const SystemOneResult& result);
 
 // The refusal for a charge of `bytes` that `memory` could not take: a 413
 // when it is more than the whole pool, a 503 (retry) otherwise; `what`
@@ -288,12 +355,6 @@ inline Finish FinishReason(bool text_stopped, bool generation_stopped, std::uint
   if (!text_stopped && !generation_stopped) return Finish::kLength;
   return tool_calls != 0 ? Finish::kToolCalls : Finish::kStop;
 }
-
-struct Usage {
-  std::uint32_t prompt_tokens = 0;
-  std::uint32_t completion_tokens = 0;
-  std::uint32_t cached_tokens = 0;  // the prompt's tokens the conversation state already held
-};
 
 struct TokenLogprob {
   struct Ranked {

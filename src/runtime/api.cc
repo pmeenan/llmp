@@ -15,6 +15,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -921,7 +922,8 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
 
 bool IsStandaloneAttributionHeader(std::string_view text) {
   std::string_view s = text;
-  while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) {
+  while (!s.empty() &&
+         (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) {
     s.remove_suffix(1);
   }
   if (!s.starts_with("x-anthropic-billing-header:")) {
@@ -1124,6 +1126,30 @@ std::uint64_t RequestBytes(const CompletionRequest& request) {
          (request.token_ids.capacity() * sizeof(std::int32_t));
 }
 
+std::uint64_t RequestBytes(const SystemOneRequest& request) {
+  std::uint64_t bytes =
+      sizeof(SystemOneRequest) + request.model.capacity() + request.state.capacity();
+  bytes += request.questions.capacity() * sizeof(SystemOneQuestion);
+  for (const SystemOneQuestion& q : request.questions) {
+    bytes += q.id.capacity() + q.prompt.capacity();
+    if (q.instructions) {
+      bytes += q.instructions->capacity();
+    }
+    if (q.criteria) {
+      bytes += q.criteria->capacity();
+    }
+    bytes += q.options.capacity() * sizeof(std::string);
+    for (const std::string& opt : q.options) {
+      bytes += opt.capacity();
+    }
+  }
+  bytes += request.ignored.capacity() * sizeof(std::string);
+  for (const std::string& name : request.ignored) {
+    bytes += name.capacity();
+  }
+  return bytes;
+}
+
 std::expected<ChatRequest, Error> ParseChatRequest(std::string_view body, RequestMemory* memory) {
   return ParseRequest(body, nullptr, memory);
 }
@@ -1159,12 +1185,24 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
   std::vector<std::string> system_texts;
   std::vector<Message> conv_messages;
 
-  constexpr std::array<std::string_view, 18> kMessagesKnown = {
-      "model", "max_tokens", "system", "messages", "tools", "tool_choice",
-      "temperature", "top_p", "top_k", "stop_sequences", "stream",
-      "thinking", "context_management", "output_config",
-      "metadata", "cache_control", "service_tier", "container"
-  };
+  constexpr std::array<std::string_view, 18> kMessagesKnown = {"model",
+                                                               "max_tokens",
+                                                               "system",
+                                                               "messages",
+                                                               "tools",
+                                                               "tool_choice",
+                                                               "temperature",
+                                                               "top_p",
+                                                               "top_k",
+                                                               "stop_sequences",
+                                                               "stream",
+                                                               "thinking",
+                                                               "context_management",
+                                                               "output_config",
+                                                               "metadata",
+                                                               "cache_control",
+                                                               "service_tier",
+                                                               "container"};
 
   for (std::size_t k = 0; k < root.size(); ++k) {
     const std::string_view key = root.key(k);
@@ -1302,10 +1340,12 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
                                                   .name = std::string(tname->string()),
                                                   .input_json = std::move(input_json)});
               } else if (btype == "thinking" || btype == "redacted_thinking") {
-                return Bad("thinking block signature is bound to a different conversation", "messages");
-              } else {
-                return Bad(std::format("unsupported content block type '{}' in assistant message", btype),
+                return Bad("thinking block signature is bound to a different conversation",
                            "messages");
+              } else {
+                return Bad(
+                    std::format("unsupported content block type '{}' in assistant message", btype),
+                    "messages");
               }
               for (std::size_t k2 = 0; k2 < block.size(); ++k2) {
                 const std::string_view bkey = block.key(k2);
@@ -1315,10 +1355,9 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
                 }
               }
             }
-            conv_messages.push_back(
-                Message{.role = Role::kAssistant,
-                        .content = chat::Content(std::move(parts)),
-                        .reasoning = std::nullopt});
+            conv_messages.push_back(Message{.role = Role::kAssistant,
+                                            .content = chat::Content(std::move(parts)),
+                                            .reasoning = std::nullopt});
           } else {
             // role == "user"
             std::vector<chat::MessagePart> user_text_parts;
@@ -1370,26 +1409,27 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
                       if (rblock.is_object()) {
                         auto rtype = rblock.find("type");
                         auto rtext = rblock.find("text");
-                        if (rtype && rtype->is_string() && rtype->string() == "text" &&
-                            rtext && rtext->is_string()) {
+                        if (rtype && rtype->is_string() && rtype->string() == "text" && rtext &&
+                            rtext->is_string()) {
                           res_text += rtext->string();
                         }
                       }
                     }
                   }
                 }
-                conv_messages.push_back(Message{
-                    .role = Role::kTool,
-                    .content = chat::Content(std::vector<chat::MessagePart>{chat::ToolResultPart{
-                        .tool_use_id = std::string(tuid->string()),
-                        .text = std::move(res_text),
-                        .is_error = is_error}}),
-                    .reasoning = std::nullopt});
+                conv_messages.push_back(
+                    Message{.role = Role::kTool,
+                            .content = chat::Content(std::vector<chat::MessagePart>{
+                                chat::ToolResultPart{.tool_use_id = std::string(tuid->string()),
+                                                     .text = std::move(res_text),
+                                                     .is_error = is_error}}),
+                            .reasoning = std::nullopt});
               } else if (btype == "tool_use") {
                 return Bad("tool_use is not allowed in user messages", "messages");
               } else {
-                return Bad(std::format("unsupported content block type '{}' in user message", btype),
-                           "messages");
+                return Bad(
+                    std::format("unsupported content block type '{}' in user message", btype),
+                    "messages");
               }
               for (std::size_t k2 = 0; k2 < block.size(); ++k2) {
                 const std::string_view bkey = block.key(k2);
@@ -1454,14 +1494,17 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
       auto type = v.find("type");
       auto keep = v.find("keep");
       auto edits = v.find("edits");
-      if (type && type->is_string() && type->string() == "clear_thinking_20251015" &&
-          keep && keep->is_string() && keep->string() == "all" && !edits) {
+      if (type && type->is_string() && type->string() == "clear_thinking_20251015" && keep &&
+          keep->is_string() && keep->string() == "all" && !edits) {
         valid = true;
       } else if (edits && edits->is_array()) {
         valid = true;
         for (std::size_t ei = 0; ei < edits->size(); ++ei) {
           const json::Value edit = edits->at(ei);
-          if (!edit.is_object()) { valid = false; break; }
+          if (!edit.is_object()) {
+            valid = false;
+            break;
+          }
           auto etype = edit.find("type");
           auto ekeep = edit.find("keep");
           if (!etype || !etype->is_string() || etype->string() != "clear_thinking_20251015" ||
@@ -1515,10 +1558,8 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
 
   request.messages.reserve(system_texts.size() + conv_messages.size());
   for (auto& st : system_texts) {
-    request.messages.push_back(
-        Message{.role = Role::kSystem,
-                .content = chat::Content(std::move(st)),
-                .reasoning = std::nullopt});
+    request.messages.push_back(Message{
+        .role = Role::kSystem, .content = chat::Content(std::move(st)), .reasoning = std::nullopt});
   }
   for (auto& cm : conv_messages) {
     request.messages.push_back(std::move(cm));
@@ -1546,6 +1587,433 @@ std::expected<CompletionRequest, Error> ParseCompletionRequest(std::string_view 
   }
   literal.options = std::move(*options);
   return literal;
+}
+
+std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view body,
+                                                             RequestMemory* memory) {
+  MemoryCharge charge;
+  if (memory != nullptr) {
+    const std::uint64_t working =
+        std::uint64_t{json::ParseWorkingBytes(body)} + (std::uint64_t{2} * body.size());
+    if (!charge.Add(*memory, working)) {
+      return std::unexpected(MemoryRefusal(*memory, working, "the request body"));
+    }
+  }
+  const std::size_t bytes = std::min<std::size_t>(body.size(), config::kMaxBodyCeiling);
+  const json::Limits limits{.max_bytes = static_cast<std::size_t>(config::kMaxBodyCeiling),
+                            .max_depth = kMaxJsonDepth,
+                            .max_values = bytes + 1,
+                            .max_string_bytes = bytes + 1};
+  auto document = json::Parse(body, limits);
+  if (!document) {
+    return Bad(std::format("the body is not valid JSON: {}", document.error().ToString()));
+  }
+  const json::Value root = document->root();
+  if (!root.is_object()) {
+    return Bad("the body must be a JSON object");
+  }
+  SystemOneRequest request;
+  Ignored ignored(request.ignored);
+  bool has_model = false;
+  bool has_state = false;
+  std::optional<json::Value> questions_node;
+
+  for (std::size_t k = 0; k < root.size(); ++k) {
+    const std::string_view key = root.key(k);
+    const json::Value v = root.member(k);
+    if (key == "model") {
+      if (!v.is_string() || v.string().empty() || v.string().size() > kMaxModelBytes) {
+        return Bad(std::format("model must be a string of 1 to {} bytes", kMaxModelBytes), "model");
+      }
+      request.model = std::string(v.string());
+      has_model = true;
+    } else if (key == "state") {
+      has_state = true;
+      if (v.is_string()) {
+        request.state = std::string(v.string());
+      } else {
+        json::AppendValue(v, request.state);
+      }
+    } else if (key == "questions") {
+      questions_node = v;
+    } else if (key == "stream") {
+      if (!v.is_bool()) {
+        return Bad("stream must be a boolean", "stream");
+      }
+      if (v.boolean()) {
+        return Bad("streaming is not supported on /v1/systemone", "stream");
+      }
+    } else {
+      ignored.Add("", key);
+    }
+  }
+
+  if (!has_model) {
+    return Bad("model is required", "model");
+  }
+  if (!has_state) {
+    return Bad("state is required", "state");
+  }
+  if (!questions_node) {
+    return Bad("questions is required", "questions");
+  }
+  if (!questions_node->is_object() && !questions_node->is_array()) {
+    return Bad("questions must be an object or an array", "questions");
+  }
+  if (questions_node->size() == 0) {
+    return Bad("questions must not be empty", "questions");
+  }
+
+  std::set<std::string> seen_ids;
+  for (std::size_t i = 0; i < questions_node->size(); ++i) {
+    std::string_view q_id_sv;
+    json::Value q_val =
+        questions_node->is_object() ? questions_node->member(i) : questions_node->at(i);
+    if (questions_node->is_object()) {
+      q_id_sv = questions_node->key(i);
+    } else {
+      if (!q_val.is_object()) {
+        return Bad("question element must be an object", "questions");
+      }
+      auto id_node = q_val.find("id");
+      if (!id_node || !id_node->is_string()) {
+        return Bad("question id is required and must be a string", "questions");
+      }
+      q_id_sv = id_node->string();
+    }
+
+    if (q_id_sv.empty()) {
+      return Bad("question id must not be empty", "questions");
+    }
+    std::string q_id(q_id_sv);
+    if (!seen_ids.insert(q_id).second) {
+      return Bad(std::format("duplicate question id: {}", q_id), "questions");
+    }
+    if (!q_val.is_object()) {
+      return Bad("question must be an object", "questions");
+    }
+
+    SystemOneQuestion q;
+    q.id = std::move(q_id);
+    std::optional<std::string_view> type_sv;
+    std::optional<json::Value> options_node;
+    std::optional<json::Value> legend_node;
+
+    for (std::size_t m = 0; m < q_val.size(); ++m) {
+      const std::string_view key = q_val.key(m);
+      const json::Value val = q_val.member(m);
+      if (key == "id") {
+        // already handled
+      } else if (key == "type" || key == "kind") {
+        if (!val.is_string()) {
+          return Bad("question type must be a string", "type");
+        }
+        type_sv = val.string();
+      } else if (key == "prompt" || key == "question" || key == "text") {
+        if (!val.is_null() && !val.is_string()) {
+          return Bad("question prompt must be a string", "questions");
+        }
+        if (val.is_string()) {
+          q.prompt = std::string(val.string());
+        }
+      } else if (key == "instructions") {
+        if (!val.is_null() && !val.is_string()) {
+          return Bad("question instructions must be a string", "questions");
+        }
+        if (val.is_string()) {
+          q.instructions = std::string(val.string());
+        }
+      } else if (key == "criteria") {
+        if (!val.is_null() && !val.is_string()) {
+          return Bad("question criteria must be a string", "questions");
+        }
+        if (val.is_string()) {
+          q.criteria = std::string(val.string());
+        }
+      } else if (key == "options") {
+        options_node = val;
+      } else if (key == "legend") {
+        legend_node = val;
+      } else if (key == "levels") {
+        if (val.is_integer()) {
+          auto lvl = val.int64();
+          if (lvl && *lvl >= 2 && *lvl <= 10) {
+            q.levels = static_cast<std::uint32_t>(*lvl);
+          } else {
+            return Bad("levels must be an integer between 2 and 10", "levels");
+          }
+        } else {
+          return Bad("levels must be an integer between 2 and 10", "levels");
+        }
+      } else {
+        ignored.Add(std::format("questions.{}.", q.id), key);
+      }
+    }
+
+    if (!type_sv || *type_sv == "noul" || *type_sv == "boolean" || *type_sv == "bool") {
+      q.type = SystemOneQuestionType::kNoul;
+    } else if (*type_sv == "choice" || *type_sv == "multiple_choice") {
+      q.type = SystemOneQuestionType::kChoice;
+    } else if (*type_sv == "score" || *type_sv == "scale" || *type_sv == "rating") {
+      q.type = SystemOneQuestionType::kScore;
+    } else {
+      return Bad(std::format("unsupported question type: {}", *type_sv), "type");
+    }
+
+    if (q.type == SystemOneQuestionType::kNoul) {
+      q.options = {"false", "true"};
+    } else if (q.type == SystemOneQuestionType::kChoice) {
+      if (!options_node || !options_node->is_array()) {
+        return Bad("choice question requires an options array", "options");
+      }
+      const std::size_t num_opts = options_node->size();
+      if (num_opts < 2 || num_opts > 255) {
+        return Bad("choice options must have between 2 and 255 elements", "options");
+      }
+      std::set<std::string> seen_opts;
+      for (std::size_t opt_idx = 0; opt_idx < num_opts; ++opt_idx) {
+        const json::Value opt_val = options_node->at(opt_idx);
+        if (!opt_val.is_string() || opt_val.string().empty()) {
+          return Bad("choice options must be non-empty strings", "options");
+        }
+        std::string opt_str(opt_val.string());
+        if (!seen_opts.insert(opt_str).second) {
+          return Bad(std::format("duplicate choice option: {}", opt_str), "options");
+        }
+        q.options.push_back(std::move(opt_str));
+      }
+    } else if (q.type == SystemOneQuestionType::kScore) {
+      const auto& list_node = legend_node ? legend_node : options_node;
+      if (list_node) {
+        if (!list_node->is_array()) {
+          return Bad("score legend/options must be an array", "legend");
+        }
+        const std::size_t num_lvls = list_node->size();
+        if (num_lvls < 2 || num_lvls > 10) {
+          return Bad("score levels must be between 2 and 10", "legend");
+        }
+        if (q.levels && *q.levels != num_lvls) {
+          return Bad("levels count must match legend/options array length", "levels");
+        }
+        q.levels = static_cast<std::uint32_t>(num_lvls);
+        for (std::size_t lvl_idx = 0; lvl_idx < num_lvls; ++lvl_idx) {
+          const json::Value lvl_val = list_node->at(lvl_idx);
+          if (!lvl_val.is_string() || lvl_val.string().empty()) {
+            return Bad("score legend/options elements must be non-empty strings", "legend");
+          }
+          q.options.push_back(std::string(lvl_val.string()));
+        }
+      } else if (q.levels) {
+        for (std::uint32_t lvl = 1; lvl <= *q.levels; ++lvl) {
+          q.options.push_back(std::to_string(lvl));
+        }
+      } else {
+        return Bad("score question requires levels (2..10) or a legend/options array", "levels");
+      }
+    }
+
+    request.questions.push_back(std::move(q));
+  }
+
+  return request;
+}
+
+SystemOneAnswer EvaluateSystemOneQuestion(const SystemOneQuestion& question,
+                                          std::span<const double> option_logits) {
+  SystemOneAnswer answer;
+  answer.question_id = question.id;
+  answer.type = question.type;
+  const std::size_t n = option_logits.size();
+  if (n == 0) {
+    return answer;
+  }
+
+  double max_logit = -std::numeric_limits<double>::infinity();
+  for (double x : option_logits) {
+    if (x > max_logit) {
+      max_logit = x;
+    }
+  }
+
+  double sum_exp = 0.0;
+  answer.probabilities.resize(n, 0.0);
+  for (std::size_t i = 0; i < n; ++i) {
+    const double e = std::exp(option_logits[i] - max_logit);
+    answer.probabilities[i] = e;
+    sum_exp += e;
+  }
+
+  if (sum_exp > 0.0 && std::isfinite(sum_exp)) {
+    for (std::size_t i = 0; i < n; ++i) {
+      answer.probabilities[i] /= sum_exp;
+    }
+  } else {
+    for (std::size_t i = 0; i < n; ++i) {
+      answer.probabilities[i] = 1.0 / static_cast<double>(n);
+    }
+  }
+
+  std::size_t best_idx = 0;
+  double top_p = -1.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (answer.probabilities[i] > top_p) {
+      top_p = answer.probabilities[i];
+      best_idx = i;
+    }
+  }
+  answer.top_probability = top_p;
+
+  if (question.type == SystemOneQuestionType::kNoul) {
+    const double p_true = (n >= 2) ? answer.probabilities[1] : answer.probabilities[0];
+    answer.noul_true = (p_true >= 0.5);
+    answer.confidence = std::clamp((answer.top_probability - 0.5) / 0.5, 0.0, 1.0);
+  } else if (question.type == SystemOneQuestionType::kChoice) {
+    if (best_idx < question.options.size()) {
+      answer.choice_answer = question.options[best_idx];
+    }
+    if (n > 1) {
+      const double unif = 1.0 / static_cast<double>(n);
+      answer.confidence = std::clamp((answer.top_probability - unif) / (1.0 - unif), 0.0, 1.0);
+    } else {
+      answer.confidence = 1.0;
+    }
+  } else if (question.type == SystemOneQuestionType::kScore) {
+    answer.legend = question.options;
+    double mu = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      mu += static_cast<double>(i + 1) * answer.probabilities[i];
+    }
+    answer.score_value = mu;
+    double mad = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      mad += answer.probabilities[i] * std::abs(static_cast<double>(i + 1) - mu);
+    }
+    if (n > 1) {
+      const double max_mad = static_cast<double>(n - 1) / 2.0;
+      answer.confidence = std::clamp(1.0 - (mad / max_mad), 0.0, 1.0);
+    } else {
+      answer.confidence = 1.0;
+    }
+  }
+
+  return answer;
+}
+
+SystemOneRenderedPrompt RenderSystemOnePrompt(const SystemOneRequest& request) {
+  SystemOneRenderedPrompt prompt;
+  prompt.state_span.first = prompt.text.size();
+  prompt.text += request.state;
+  prompt.state_span.second = prompt.text.size();
+
+  for (const SystemOneQuestion& q : request.questions) {
+    prompt.text += "\n\nQuestion " + q.id + ": ";
+    const std::size_t q_start = prompt.text.size();
+    if (!q.prompt.empty()) {
+      prompt.text += q.prompt;
+    }
+    if (q.instructions && !q.instructions->empty()) {
+      if (prompt.text.size() > q_start) {
+        prompt.text += "\n";
+      }
+      prompt.text += *q.instructions;
+    }
+    if (q.criteria && !q.criteria->empty()) {
+      if (prompt.text.size() > q_start) {
+        prompt.text += "\n";
+      }
+      prompt.text += *q.criteria;
+    }
+    if (prompt.text.size() == q_start) {
+      prompt.text += q.id;
+    }
+    const std::size_t q_end = prompt.text.size();
+    prompt.question_spans.push_back({q_start, q_end});
+
+    std::vector<std::pair<std::size_t, std::size_t>> opt_spans;
+    for (const std::string& opt : q.options) {
+      prompt.text += "\nOption: ";
+      const std::size_t opt_start = prompt.text.size();
+      prompt.text += opt;
+      const std::size_t opt_end = prompt.text.size();
+      opt_spans.push_back({opt_start, opt_end});
+    }
+    prompt.option_spans.push_back(std::move(opt_spans));
+  }
+
+  return prompt;
+}
+
+std::string SystemOneJson(std::string_view id, std::string_view model,
+                          const SystemOneResult& result) {
+  std::string out;
+  out.reserve(512 + result.answers.size() * 128);
+  out += "{\"id\":";
+  json::AppendQuoted(id, out);
+  out += ",\"model\":";
+  json::AppendQuoted(model, out);
+  out += ",\"answers\":[";
+  for (std::size_t i = 0; i < result.answers.size(); ++i) {
+    if (i > 0) {
+      out += ",";
+    }
+    const auto& ans = result.answers[i];
+    out += "{\"id\":";
+    json::AppendQuoted(ans.question_id, out);
+    out += ",\"type\":";
+    switch (ans.type) {
+      case SystemOneQuestionType::kNoul:
+        out += "\"noul\"";
+        break;
+      case SystemOneQuestionType::kChoice:
+        out += "\"choice\"";
+        break;
+      case SystemOneQuestionType::kScore:
+        out += "\"score\"";
+        break;
+    }
+    out += std::format(",\"confidence\":{:.6f},\"top_probability\":{:.6f},\"probabilities\":[",
+                       ans.confidence, ans.top_probability);
+    for (std::size_t j = 0; j < ans.probabilities.size(); ++j) {
+      if (j > 0) {
+        out += ",";
+      }
+      out += std::format("{:.6f}", ans.probabilities[j]);
+    }
+    out += "]";
+    if (ans.type == SystemOneQuestionType::kNoul) {
+      const bool val = ans.noul_true.value_or(false);
+      out += std::format(",\"value\":{},\"answer\":{}", val ? "true" : "false",
+                         val ? "true" : "false");
+    } else if (ans.type == SystemOneQuestionType::kChoice) {
+      if (ans.choice_answer) {
+        out += ",\"value\":";
+        json::AppendQuoted(*ans.choice_answer, out);
+        out += ",\"answer\":";
+        json::AppendQuoted(*ans.choice_answer, out);
+      }
+    } else if (ans.type == SystemOneQuestionType::kScore) {
+      if (ans.score_value) {
+        out +=
+            std::format(",\"value\":{:.4f},\"answer\":{:.4f}", *ans.score_value, *ans.score_value);
+      }
+      out += ",\"legend\":[";
+      for (std::size_t j = 0; j < ans.legend.size(); ++j) {
+        if (j > 0) {
+          out += ",";
+        }
+        json::AppendQuoted(ans.legend[j], out);
+      }
+      out += "]";
+    }
+    out += "}";
+  }
+  out += "],\"usage\":";
+  out += std::format(
+      R"({{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}})",
+      result.usage.prompt_tokens, result.usage.completion_tokens,
+      std::uint64_t{result.usage.prompt_tokens} + std::uint64_t{result.usage.completion_tokens});
+  out += "}";
+  return out;
 }
 
 // ---------------------------------------------------------------- IgnoredFields
@@ -1986,8 +2454,8 @@ std::string AnthropicModelsJson(const std::vector<ModelInfo>& models, std::int64
     last_id.clear();
     json::AppendQuoted(models.back().name, last_id);
   }
-  return std::format(R"({{"data":{},"has_more":false,"first_id":{},"last_id":{}}})", data,
-                     first_id, last_id);
+  return std::format(R"({{"data":{},"has_more":false,"first_id":{},"last_id":{}}})", data, first_id,
+                     last_id);
 }
 
 // ---------------------------------------------------------------- OutputText

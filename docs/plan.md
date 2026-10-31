@@ -2243,12 +2243,12 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         including the joint head, without requiring a batch API route.
       - **Wire behavior:** confidence follows TypeSafe's published
         formulas; Clef's reference reports the top probability instead,
-        and that difference is recorded.
+        and that difference is recorded ([Jev /v1/systemone route and confidence formulas](experiments/m35-jev-systemone-api/README.md)).
       - **Intake bounds** (D-102 revises D-101's starting bounds): no
         question or image counts (Workers AI's 1–64 questions and 4
         images are not adopted); TypeSafe's wire ranges stay (2–255
         options, 2–10 score levels); image bytes and pixels follow memory
-        and the context, as the chat route's media do.
+        and the context, as the chat route's media do ([Jev /v1/systemone route and confidence formulas](experiments/m35-jev-systemone-api/README.md)).
       - **Clients:** the TypeSafe Python and JavaScript SDKs, unmodified,
         pointed at llmpalooza by base URL.
 - [ ] **Media generation routes** (D-101, the owner, 2026-10-02):
