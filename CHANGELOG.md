@@ -24,6 +24,15 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Token-keyed row read-ahead and device-keyed row delivery (`src/engine/ple_rows.h`,
+  `src/engine/ple_rows.cc`): multi-chunk row and 4 KiB block reuse measurement
+  (`MeasurePleRowReuse`), two-phase read-ahead state machine (`PleRowReadAhead`)
+  overlapping chunk reads with execution, and cache-line aligned host-mapped mailbox
+  (`DeviceRowMailboxHeader`, `DeviceRowMailboxView`, `PublishDeviceRowRequest`,
+  `ServiceDeviceRowMailbox`) delivering GPU-selected decode and draft token rows via
+  direct I/O without CPU payload copies (`GatherPleRows` on GPU)
+  ([evidence](docs/experiments/m35-token-keyed-row-read-ahead/README.md)).
+
 - Checkpoints off the turn path: mutable byte range capture (`CheckpointMutableRanges`
   and `MeasureMutableVsWholePageStateBytes`) reducing checkpoint transfer and file size by
   up to 28.6% on Qwen3.8 Flash and up to 36.65% on DeepSeek V4 Flash (112.1 MiB saved per

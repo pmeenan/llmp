@@ -42,14 +42,21 @@
 
 namespace {
 
+using llmp::engine::DeviceRowMailboxHeader;
+using llmp::engine::DeviceRowMailboxView;
 using llmp::engine::kPleBlock;
 using llmp::engine::kPleMaxRead;
+using llmp::engine::MeasurePleRowReuse;
 using llmp::engine::PlanPleRows;
 using llmp::engine::PleLandingBound;
 using llmp::engine::PleRowPlan;
+using llmp::engine::PleRowReadAhead;
+using llmp::engine::PleRowReuseReport;
 using llmp::engine::PleTable;
+using llmp::engine::PublishDeviceRowRequest;
 using llmp::engine::ReadPleRows;
 using llmp::engine::RowPagingPays;
+using llmp::engine::ServiceDeviceRowMailbox;
 using llmp::kernels::paging::GatherPleRows;
 
 constexpr std::uint64_t kChunk = std::uint64_t{2} << 20U;
@@ -272,6 +279,236 @@ TEST(PleRowsTest, UnknownSubmissionsAreWaitedForAndShortOrFailedReadsRefuseAfter
   EXPECT_TRUE(drained);
 }
 
+TEST(PleRowsTest, MeasureRowReuseOnMultiChunkSequences) {
+  const PleTable table = Table();
+
+  // 1. Non-repeating chunks: distinct rows and distinct blocks across chunks
+  std::vector<std::int32_t> c1 = {0, 1, 2};
+  std::vector<std::int32_t> c2 = {1000, 1001, 1002};
+  std::vector<std::span<const std::int32_t>> non_rep = {c1, c2};
+  auto rep_non = MeasurePleRowReuse(table, non_rep);
+  ASSERT_TRUE(rep_non.has_value()) << rep_non.error();
+  EXPECT_EQ(rep_non->chunk_count, 2U);
+  EXPECT_EQ(rep_non->total_lookups, 6U);
+  EXPECT_EQ(rep_non->sum_within_chunk_distinct_rows, 6U);
+  EXPECT_EQ(rep_non->global_distinct_rows, 6U);
+  EXPECT_EQ(rep_non->cross_chunk_repeated_rows, 0U);
+  EXPECT_EQ(rep_non->cross_chunk_repeated_block_bytes, 0U);
+
+  // 2. Explicit repeating chunks:
+  // c_a has 10, 20, 30
+  // c_b has 10, 40, 50 (10 repeated)
+  // c_c has 20, 30, 60 (20, 30 repeated)
+  std::vector<std::int32_t> c_a = {10, 20, 30};
+  std::vector<std::int32_t> c_b = {10, 40, 50};
+  std::vector<std::int32_t> c_c = {20, 30, 60};
+  std::vector<std::span<const std::int32_t>> rep_chunks = {c_a, c_b, c_c};
+  auto rep_res = MeasurePleRowReuse(table, rep_chunks);
+  ASSERT_TRUE(rep_res.has_value()) << rep_res.error();
+  EXPECT_EQ(rep_res->chunk_count, 3U);
+  EXPECT_EQ(rep_res->total_lookups, 9U);
+  EXPECT_EQ(rep_res->sum_within_chunk_distinct_rows, 9U);
+  EXPECT_EQ(rep_res->global_distinct_rows, 6U);
+  EXPECT_EQ(rep_res->cross_chunk_repeated_rows, 3U);
+  EXPECT_GT(rep_res->cross_chunk_repeated_block_bytes, 0U);
+
+  // 3. Multi-chunk n-gram hash simulation:
+  // Simulate 3 chunks of 64 tokens with realistic 2-gram to 5-gram multi-head hashing
+  // across a 70,000 row table.
+  constexpr std::array<std::uint64_t, 4> multipliers = {0x517cc1b727220a95ULL, 0x6d618b7eULL,
+                                                        0x7b8dULL, 0x9e3779b97f4a7c15ULL};
+  constexpr std::size_t kTokensPerChunk = 64;
+  std::vector<std::int32_t> tokens(kTokensPerChunk * 3);
+  for (std::size_t i = 0; i < tokens.size(); ++i) {
+    tokens[i] = static_cast<std::int32_t>((i * 17 + 23) % 32000);
+  }
+  std::vector<std::vector<std::int32_t>> ngram_chunks(3);
+  for (std::size_t c = 0; c < 3; ++c) {
+    for (std::size_t t = 0; t < kTokensPerChunk; ++t) {
+      const std::size_t pos = c * kTokensPerChunk + t;
+      for (std::size_t head = 0; head < 16; ++head) {
+        std::uint64_t hash = static_cast<std::uint64_t>(tokens[pos]) * multipliers[0];
+        if (pos >= 1) hash ^= static_cast<std::uint64_t>(tokens[pos - 1]) * multipliers[1];
+        if (pos >= 2) hash ^= static_cast<std::uint64_t>(tokens[pos - 2]) * multipliers[2];
+        if (pos >= 3) hash ^= static_cast<std::uint64_t>(tokens[pos - 3]) * multipliers[3];
+        const auto row = static_cast<std::int32_t>((hash + head * 1009) % table.rows);
+        ngram_chunks[c].push_back(row);
+      }
+    }
+  }
+  std::vector<std::span<const std::int32_t>> ngram_spans = {ngram_chunks[0], ngram_chunks[1],
+                                                            ngram_chunks[2]};
+  auto ngram_rep = MeasurePleRowReuse(table, ngram_spans);
+  ASSERT_TRUE(ngram_rep.has_value()) << ngram_rep.error();
+  EXPECT_EQ(ngram_rep->chunk_count, 3U);
+  EXPECT_EQ(ngram_rep->total_lookups, 3 * kTokensPerChunk * 16);
+  EXPECT_GT(ngram_rep->global_distinct_rows, 0U);
+  EXPECT_LE(ngram_rep->global_distinct_rows, ngram_rep->sum_within_chunk_distinct_rows);
+  EXPECT_LE(ngram_rep->global_distinct_block_bytes, ngram_rep->sum_within_chunk_landing_bytes);
+}
+
+TEST(PleRowsTest, AsyncReadAheadMatchesSyncAndPreservesDrainInvariants) {
+  using llmp::providers::Submission;
+  using llmp::providers::fake::FakeStorage;
+  PleTable table = Table();
+  const auto file = Pattern(table.file_bytes);
+
+  std::vector<std::int32_t> lookups;
+  lookups.reserve(8);
+  for (std::int32_t r = 0; r < 8; ++r) {
+    lookups.push_back(r * 1000);
+  }
+  const auto plan = PlanPleRows(table, lookups, PleLandingBound(lookups.size()), lookups.size());
+  ASSERT_TRUE(plan.has_value()) << plan.error();
+
+  // Part 1: Verify PleRowReadAhead matches ReadPleRows bit-for-bit
+  {
+    FakeStorage storage_sync(4, static_cast<std::uint32_t>(kPleBlock));
+    const int fd_sync = storage_sync.AddFile(file);
+    std::vector<std::byte> landing_sync(plan->landing_bytes + kPleBlock);
+    const auto at_sync = reinterpret_cast<std::uintptr_t>(landing_sync.data());
+    std::byte* aligned_sync =
+        landing_sync.data() + ((kPleBlock - (at_sync % kPleBlock)) % kPleBlock);
+    ASSERT_TRUE(ReadPleRows(storage_sync, fd_sync, *plan, aligned_sync).has_value());
+
+    FakeStorage storage_async(4, static_cast<std::uint32_t>(kPleBlock));
+    const int fd_async = storage_async.AddFile(file);
+    std::vector<std::byte> landing_async(plan->landing_bytes + kPleBlock);
+    const auto at_async = reinterpret_cast<std::uintptr_t>(landing_async.data());
+    std::byte* aligned_async =
+        landing_async.data() + ((kPleBlock - (at_async % kPleBlock)) % kPleBlock);
+
+    PleRowReadAhead ahead;
+    ahead.Begin(storage_async, fd_async, *plan, aligned_async);
+    EXPECT_TRUE(ahead.active());
+    while (ahead.active() && ahead.in_flight() > 0) {
+      if (ahead.Pump()) break;
+    }
+    auto wait_res = ahead.Wait();
+    ASSERT_TRUE(wait_res.has_value()) << wait_res.error();
+    EXPECT_FALSE(ahead.active());
+    EXPECT_EQ(ahead.in_flight(), 0U);
+    EXPECT_EQ(storage_async.in_flight(), 0U);
+    EXPECT_EQ(std::memcmp(aligned_async, aligned_sync, plan->landing_bytes), 0);
+  }
+
+  // Part 2: Unknown submissions are waited for and drained
+  {
+    FakeStorage storage(4, static_cast<std::uint32_t>(kPleBlock));
+    const int fd = storage.AddFile(file);
+    storage.ScriptNext(FakeStorage::Script{
+        .submission = Submission::kUnknown, .result = std::nullopt, .hold = false});
+    std::vector<std::byte> landing(plan->landing_bytes + kPleBlock);
+    const auto at = reinterpret_cast<std::uintptr_t>(landing.data());
+    std::byte* aligned = landing.data() + ((kPleBlock - (at % kPleBlock)) % kPleBlock);
+
+    PleRowReadAhead ahead;
+    ahead.Begin(storage, fd, *plan, aligned);
+    EXPECT_TRUE(ahead.active());
+    auto wait_res = ahead.Wait();
+    EXPECT_TRUE(wait_res.has_value()) << wait_res.error();
+    EXPECT_EQ(storage.in_flight(), 0U);
+    EXPECT_FALSE(ahead.active());
+  }
+
+  // Part 3: Short/failed reads drain all in-flight before returning error
+  {
+    FakeStorage storage(4, static_cast<std::uint32_t>(kPleBlock));
+    const int fd = storage.AddFile(file);
+    storage.ScriptNext(FakeStorage::Script{
+        .submission = Submission::kAccepted, .result = std::nullopt, .hold = false});
+    storage.ScriptNext(FakeStorage::Script{
+        .submission = Submission::kAccepted, .result = 100, .hold = false});  // short read
+
+    std::vector<std::byte> landing(plan->landing_bytes + kPleBlock);
+    const auto at = reinterpret_cast<std::uintptr_t>(landing.data());
+    std::byte* aligned = landing.data() + ((kPleBlock - (at % kPleBlock)) % kPleBlock);
+
+    PleRowReadAhead ahead;
+    ahead.Begin(storage, fd, *plan, aligned);
+    auto wait_res = ahead.Wait();
+    EXPECT_FALSE(wait_res.has_value());
+    EXPECT_EQ(storage.in_flight(), 0U);
+    EXPECT_FALSE(ahead.active());
+  }
+}
+
+TEST(PleRowsTest, DeviceRowMailboxPublishesPollsAndLoadsRows) {
+  using llmp::providers::fake::FakeStorage;
+  PleTable table = Table();
+  const auto file = Pattern(table.file_bytes);
+  FakeStorage storage(4, static_cast<std::uint32_t>(kPleBlock));
+  const int fd = storage.AddFile(file);
+
+  constexpr std::uint32_t kMaxRows = 16;
+  struct alignas(64) Storage {
+    DeviceRowMailboxHeader header;
+    std::int32_t requested_rows[kMaxRows];
+    std::int32_t slots_out[kMaxRows];
+    std::uint64_t sources_out[kMaxRows];
+  } mb{};
+
+  DeviceRowMailboxView mailbox{
+      .header = &mb.header,
+      .requested_rows = mb.requested_rows,
+      .slots_out = mb.slots_out,
+      .sources_out = mb.sources_out,
+      .max_rows = kMaxRows,
+  };
+
+  const std::uint64_t capacity = PleLandingBound(kMaxRows);
+  std::vector<std::byte> landing(capacity + kPleBlock);
+  const auto at = reinterpret_cast<std::uintptr_t>(landing.data());
+  std::byte* aligned = landing.data() + ((kPleBlock - (at % kPleBlock)) % kPleBlock);
+
+  // Seq 1: normal request
+  const std::vector<std::int32_t> req1 = {10, 20, 30, 20};
+  PublishDeviceRowRequest(mailbox, 1, req1);
+  EXPECT_EQ(mailbox.header->request_seq.load(), 1U);
+  EXPECT_EQ(mailbox.header->row_count, 4U);
+
+  auto plan1 = ServiceDeviceRowMailbox(mailbox, 1, table, storage, fd, aligned, capacity);
+  ASSERT_TRUE(plan1.has_value()) << plan1.error();
+  EXPECT_EQ(mailbox.header->ready_seq.load(), 1U);
+  EXPECT_EQ(mailbox.header->status, 0);
+  EXPECT_EQ(mailbox.header->distinct_count, 3U);
+  EXPECT_EQ(plan1->slots.size(), 4U);
+  for (std::size_t i = 0; i < req1.size(); ++i) {
+    EXPECT_EQ(mailbox.slots_out[i], plan1->slots[i]);
+  }
+  for (std::size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(mailbox.sources_out[i], plan1->sources[i]);
+  }
+
+  // Seq 2: second request with different rows
+  const std::vector<std::int32_t> req2 = {50, 60};
+  PublishDeviceRowRequest(mailbox, 2, req2);
+  EXPECT_EQ(mailbox.header->request_seq.load(), 2U);
+  EXPECT_EQ(mailbox.header->row_count, 2U);
+
+  auto plan2 = ServiceDeviceRowMailbox(mailbox, 2, table, storage, fd, aligned, capacity);
+  ASSERT_TRUE(plan2.has_value()) << plan2.error();
+  EXPECT_EQ(mailbox.header->ready_seq.load(), 2U);
+  EXPECT_EQ(mailbox.header->status, 0);
+  EXPECT_EQ(mailbox.header->distinct_count, 2U);
+
+  // Seq 3: row outside table -> refused with status = -1
+  const std::vector<std::int32_t> bad_req = {static_cast<std::int32_t>(table.rows + 100)};
+  PublishDeviceRowRequest(mailbox, 3, bad_req);
+  auto bad_res = ServiceDeviceRowMailbox(mailbox, 3, table, storage, fd, aligned, capacity);
+  EXPECT_FALSE(bad_res.has_value());
+  EXPECT_EQ(mailbox.header->ready_seq.load(), 3U);
+  EXPECT_EQ(mailbox.header->status, -1);
+
+  // Seq 4: row count exceeds capacity -> refused with status = -1
+  std::vector<std::int32_t> overflow_req(kMaxRows + 1, 0);
+  PublishDeviceRowRequest(mailbox, 4, overflow_req);
+  auto over_res = ServiceDeviceRowMailbox(mailbox, 4, table, storage, fd, aligned, capacity);
+  EXPECT_FALSE(over_res.has_value());
+  EXPECT_EQ(mailbox.header->ready_seq.load(), 4U);
+  EXPECT_EQ(mailbox.header->status, -1);
+}
+
 TEST(PleRowsTest, EachRowsBlockSpanMustFitOneBoundedDirectRead) {
   const PleTable table{.rows = 2, .row_bytes = kPleMaxRead, .file_bytes = 2 * kPleMaxRead};
   const std::int32_t rows[] = {0, 1};
@@ -414,6 +651,133 @@ TEST(CudaPleRowsTest, GatherAddressesSparseVirtualLandingBeyondFourGiB) {
   EXPECT_EQ(cuMemUnmap(base + high, granularity), CUDA_SUCCESS);
   EXPECT_EQ(cuMemRelease(backing), CUDA_SUCCESS);
   EXPECT_EQ(cuMemAddressFree(base, high + granularity), CUDA_SUCCESS);
+}
+
+TEST(CudaPleRowsTest, DeviceKeyedMailboxAndReadAheadOnGpu) {
+  const char* scratch = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
+  const std::filesystem::path directory = scratch != nullptr
+                                              ? std::filesystem::path(scratch)
+                                              : std::filesystem::path(::testing::TempDir());
+  std::filesystem::create_directories(directory);
+  PleTable table = Table();
+  const auto file = Pattern(table.file_bytes);
+  const std::filesystem::path path = directory / "ple_rows_mailbox_test.bin";
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(file.data()),
+              static_cast<std::streamsize>(file.size()));
+  }
+  const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+  ASSERT_GE(fd, 0);
+  table.fd = fd;
+
+  auto ring = llmp::providers::UringStorage::Create(16);
+  ASSERT_TRUE(ring.has_value());
+
+  constexpr std::uint32_t kMaxRows = 4096;
+  struct alignas(64) MailboxStorage {
+    DeviceRowMailboxHeader header;
+    std::int32_t requested_rows[kMaxRows];
+    std::int32_t slots_out[kMaxRows];
+    std::uint64_t sources_out[kMaxRows];
+  };
+
+  void* raw_mb = nullptr;
+  ASSERT_EQ(cudaHostAlloc(&raw_mb, sizeof(MailboxStorage), cudaHostAllocMapped), cudaSuccess);
+  auto* mb_storage = new (raw_mb) MailboxStorage();
+
+  DeviceRowMailboxView mailbox{
+      .header = &mb_storage->header,
+      .requested_rows = mb_storage->requested_rows,
+      .slots_out = mb_storage->slots_out,
+      .sources_out = mb_storage->sources_out,
+      .max_rows = kMaxRows,
+  };
+
+  const std::uint64_t landing_capacity = PleLandingBound(kMaxRows);
+  void* landing = nullptr;
+  ASSERT_EQ(cudaMallocHost(&landing, landing_capacity), cudaSuccess);
+
+  const std::size_t grid = kMaxRows + 16;
+  void* dev_slots = nullptr;
+  ASSERT_EQ(cudaMalloc(&dev_slots, grid * 90), cudaSuccess);
+  ASSERT_EQ(cudaMemset(dev_slots, 0xCD, grid * 90), cudaSuccess);
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+
+  // 1. Functional test of device mailbox + gather kernel on GPU
+  std::mt19937 rng(42);  // NOLINT(bugprone-random-generator-seed): reproducible
+  std::uniform_int_distribution<std::int32_t> row_dist(0,
+                                                       static_cast<std::int32_t>(table.rows) - 1);
+  std::vector<std::int32_t> test_rows(256);
+  for (auto& r : test_rows) r = row_dist(rng);
+
+  PublishDeviceRowRequest(mailbox, 1, test_rows);
+  auto service_plan = ServiceDeviceRowMailbox(mailbox, 1, table, **ring, fd,
+                                              static_cast<std::byte*>(landing), landing_capacity);
+  ASSERT_TRUE(service_plan.has_value()) << service_plan.error();
+  EXPECT_EQ(mailbox.header->ready_seq.load(), 1U);
+  EXPECT_EQ(mailbox.header->status, 0);
+
+  // Gather on GPU using mailbox-populated sources and distinct_count
+  ASSERT_TRUE(GatherPleRows(static_cast<const std::byte*>(landing), mailbox.sources_out,
+                            &mailbox.header->distinct_count, static_cast<std::uint32_t>(grid), 90,
+                            static_cast<std::byte*>(dev_slots), stream));
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+  std::vector<std::byte> gathered(grid * 90);
+  ASSERT_EQ(cudaMemcpy(gathered.data(), dev_slots, gathered.size(), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+
+  for (std::size_t i = 0; i < test_rows.size(); ++i) {
+    const auto slot = static_cast<std::size_t>(service_plan->slots[i]);
+    const std::uint64_t at = table.file_offset + (static_cast<std::uint64_t>(test_rows[i]) * 90);
+    EXPECT_EQ(std::memcmp(gathered.data() + (slot * 90), file.data() + at, 90), 0)
+        << "lookup " << i;
+  }
+
+  // 2. Direct-read latency measurement on Spark GB10 for decode and prefill lookup sizes
+  const std::vector<std::pair<std::size_t, const char*>> sizes = {
+      {16, "decode (1 token, 16 lookups)"},
+      {64, "decode draft (4 tokens, 64 lookups)"},
+      {1024, "prefill (64 tokens, 1024 lookups)"},
+      {4096, "prefill (256 tokens, 4096 lookups)"},
+  };
+
+  std::cout << "\n=== Direct-I/O Row Read Latency on Storage ===\n";
+  for (const auto& [lookup_count, label] : sizes) {
+    std::vector<std::int32_t> lookups(lookup_count);
+    for (auto& l : lookups) l = row_dist(rng);
+    const auto plan = PlanPleRows(table, lookups, PleLandingBound(lookup_count), lookup_count);
+    ASSERT_TRUE(plan.has_value()) << plan.error();
+
+    // Warmup 3 iterations
+    for (int w = 0; w < 3; ++w) {
+      ASSERT_TRUE(ReadPleRows(**ring, fd, *plan, static_cast<std::byte*>(landing)).has_value());
+    }
+
+    // Time 10 iterations
+    constexpr int kIters = 10;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int it = 0; it < kIters; ++it) {
+      ASSERT_TRUE(ReadPleRows(**ring, fd, *plan, static_cast<std::byte*>(landing)).has_value());
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double elapsed_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kIters;
+    std::cout << "[PLE Direct-Read Latency] " << label << ": avg " << elapsed_us
+              << " us, reads=" << plan->reads.size() << ", landing=" << plan->landing_bytes
+              << " B (" << (plan->landing_bytes / 1024) << " KiB)\n";
+  }
+  std::cout << "===============================================\n\n";
+
+  (void)cudaStreamDestroy(stream);
+  (void)cudaFree(dev_slots);
+  (void)cudaFreeHost(landing);
+  mb_storage->~MailboxStorage();
+  (void)cudaFreeHost(raw_mb);
+  (void)::close(fd);
+  std::filesystem::remove(path);
 }
 
 }  // namespace

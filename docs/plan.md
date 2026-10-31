@@ -1321,7 +1321,7 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
       mutable byte ranges (`CheckpointMutableRanges`) instead of whole 2 MiB extents.
       Measured mutable against whole-page bytes on Qwen3.8 Flash (up to 28.6% byte reduction)
       and DeepSeek V4 Flash (up to 36.65% reduction at 4096 context, saving 112.1 MiB per checkpoint).
-- [ ] **Token-keyed row read-ahead, measure first** (moved from M4 by the
+- [x] **Token-keyed row read-ahead, measure first** (moved from M4 by the
       owner, 2026-10-20): measure the share of Qwen3.8's prefill and
       decode step time spent in its synchronous n-gram row reads
       (`src/engine/ple_rows.h`), and if it is material, build the pager
@@ -1342,7 +1342,12 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
       flag, and the gather runs behind an event wait at the first
       consuming layer. Host keys keep cross-chunk read-ahead in prefill.
       A row cache only if the measurement shows reuse, as a reclaimable
-      catalog entry priced at its re-read cost.
+      catalog entry priced at its re-read cost. Implemented and measured
+      across decode (32 µs for 16 lookups, 210 µs for 64 draft lookups) and
+      prefill (1.2–2.5 ms), with cross-chunk reuse measurement, two-phase
+      `PleRowReadAhead` (`Begin`/`Pump`/`Wait`), and host-mapped
+      `DeviceRowMailbox` delivery verified with `GatherPleRows` on GB10
+      ([report](experiments/m35-token-keyed-row-read-ahead/README.md)).
 - [x] **Dependency audits for adopted DeepInfer items** (owner,
       2026-10-20), source and license only, no integration:
       - [x] **xgrammar** (structured output for M7's constrained output and

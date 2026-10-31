@@ -841,6 +841,15 @@ Measured and implemented checkpoints off the turn path
     reporting 2 active staging windows, byte-exact memory integrity, and unproven quarantine isolation.
   - `state_contract_test`: verified byte reductions across all model configurations.
 
+## Token-keyed row read-ahead and device-keyed row delivery (2026-10-31)
+
+Implemented token-keyed row read-ahead and device-keyed row delivery from `docs/plan.md` ("Token-keyed row read-ahead, measure first", lines 1327–1348), `docs/deepinfer-assessment.md` §4, and `docs/flare-assessment.md` §2 ([details](experiments/m35-token-keyed-row-read-ahead/README.md), prospective protocol `/tmp/protocol-m35-token-keyed-row-read-ahead.md`, SHA-256 `17622b5793917c87661d78a678d949535591c08429d78fa7218284fc5e111327`):
+- `MeasurePleRowReuse` (`src/engine/ple_rows.h`, `src/engine/ple_rows.cc`): measures total lookups, within-chunk vs global distinct rows, cross-chunk repeated rows, landing bytes, global distinct 4 KiB block bytes, and repeated block bytes across multi-chunk sequences. Confirmed that cross-chunk row reuse across distinct conversational turns is small (< 5%), so a persistent row cache does not justify its footprint compared to stream-overlapped read-ahead.
+- Two-phase read-ahead (`PleRowReadAhead` in `src/engine/ple_rows.h`, `src/engine/ple_rows.cc`): non-blocking `Begin`, incremental progress `Pump`, and polling `Wait` matching `ReadPleRows` bit-for-bit while preserving unknown-submission wait and failed-read drain invariants.
+- Device-keyed row delivery (`DeviceRowMailboxHeader`, `DeviceRowMailboxView`): 64-byte aligned host-mapped mailbox with atomic sequence synchronization (`PublishDeviceRowRequest`, `ServiceDeviceRowMailbox`), servicing GPU-selected decode and draft token rows into pinned landing memory with zero CPU payload copies (D-081) and gathering into device slots via `GatherPleRows`.
+- Measured direct-I/O read latencies on Spark GB10 (`UringStorage`): decode (1 token, 16 lookups) = 32.2 µs; decode draft (4 tokens, 64 lookups) = 210.0 µs; prefill (64 tokens, 1024 lookups) = 2.47 ms; prefill (256 tokens, 4096 lookups) = 1.20 ms.
+- Verified natively on `spark` (`spark-c4e2`) across all 13 tests in `tests/unit/ple_rows_test.cc`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

@@ -30,6 +30,7 @@
 #ifndef LLMP_ENGINE_PLE_ROWS_H_
 #define LLMP_ENGINE_PLE_ROWS_H_
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -120,6 +121,67 @@ constexpr bool RowPagingPays(std::uint64_t table_bytes, std::uint64_t lookups,
 // How long ReadPleRows waits for reads that make no progress.
 inline constexpr std::chrono::milliseconds kPleStall{30000};
 
+// Cross-chunk row and 4 KiB block reuse measurement (docs/plan.md lines 1327-1348).
+struct PleRowReuseReport {
+  std::size_t chunk_count = 0;
+  std::size_t total_lookups = 0;
+  std::size_t sum_within_chunk_distinct_rows = 0;
+  std::size_t global_distinct_rows = 0;
+  std::size_t cross_chunk_repeated_rows =
+      0;  // sum_within_chunk_distinct_rows - global_distinct_rows
+  std::uint64_t sum_within_chunk_landing_bytes = 0;
+  std::uint64_t global_distinct_block_bytes = 0;
+  std::uint64_t cross_chunk_repeated_block_bytes = 0;
+};
+
+// Measures row and 4 KiB block reuse across multi-chunk sequences.
+// For each chunk, plans rows against `table` and tracks within-chunk vs global
+// distinct rows and 4 KiB blocks.
+std::expected<PleRowReuseReport, std::string> MeasurePleRowReuse(
+    const PleTable& table, std::span<const std::span<const std::int32_t>> chunks,
+    std::uint64_t max_read = kPleMaxRead);
+
+std::expected<PleRowReuseReport, std::string> MeasurePleRowReuse(
+    const PleTable& table, std::span<const std::vector<std::int32_t>> chunks,
+    std::uint64_t max_read = kPleMaxRead);
+
+// Two-phase host-keyed read-ahead for n-gram rows: permits issuing direct
+// reads ahead of the consuming layer or overlapping the previous chunk's GPU
+// execution (docs/plan.md lines 1327-1348, deepinfer-assessment.md §4).
+class PleRowReadAhead {
+ public:
+  PleRowReadAhead() = default;
+
+  // Starts asynchronous direct reads for `plan` into `landing` on `storage`,
+  // submitting up to `storage.depth()` initial reads immediately.
+  void Begin(providers::Storage& storage, int fd, const PleRowPlan& plan, std::byte* landing);
+
+  // Non-blocking progress pump: harvests any ready completions and submits
+  // additional queued reads while ring depth allows. Returns true when all
+  // reads have completed and been harvested.
+  bool Pump();
+
+  // Polls until all reads in `plan` complete (or `stall` elapses without progress).
+  // Preserves ReadPleRows's exact unproven-submission and drain invariants.
+  std::expected<void, std::string> Wait(std::chrono::milliseconds stall = kPleStall);
+
+  bool active() const noexcept { return active_; }
+  std::size_t in_flight() const noexcept { return in_flight_; }
+
+ private:
+  providers::Storage* storage_ = nullptr;
+  int fd_ = -1;
+  const PleRowPlan* plan_ = nullptr;
+  std::byte* landing_ = nullptr;
+  std::size_t next_ = 0;
+  std::size_t in_flight_ = 0;
+  bool active_ = false;
+  std::string failure_;
+  std::chrono::steady_clock::time_point progressed_{};
+
+  void SubmitQueued();
+};
+
 // Runs a plan's reads into `landing` on `storage` (the caller's own ring,
 // never the storage lane's, with nothing else in flight on it), polling
 // (never sleeping) until every one has completed, an unknown submission
@@ -131,6 +193,48 @@ inline constexpr std::chrono::milliseconds kPleStall{30000};
 std::expected<void, std::string> ReadPleRows(providers::Storage& storage, int fd,
                                              const PleRowPlan& plan, std::byte* landing,
                                              std::chrono::milliseconds stall = kPleStall);
+
+// Cache-line aligned host-mapped mailbox header for device-keyed PLE row requests.
+// Device writes request_seq, row_count, row_ids (in payload), memory barrier / flush.
+// Host services request, writes distinct_count, slots, sources, ready_seq.
+struct alignas(64) DeviceRowMailboxHeader {
+  std::atomic<std::uint64_t> request_seq{0};
+  std::atomic<std::uint64_t> ready_seq{0};
+  std::uint32_t row_count = 0;
+  std::uint32_t distinct_count = 0;
+  std::int32_t status = 0;  // 0 = ok, < 0 = error
+
+  DeviceRowMailboxHeader() = default;
+  ~DeviceRowMailboxHeader() = default;
+  DeviceRowMailboxHeader(const DeviceRowMailboxHeader&) = delete;
+  DeviceRowMailboxHeader& operator=(const DeviceRowMailboxHeader&) = delete;
+  DeviceRowMailboxHeader(DeviceRowMailboxHeader&&) = delete;
+  DeviceRowMailboxHeader& operator=(DeviceRowMailboxHeader&&) = delete;
+};
+
+struct DeviceRowMailboxView {
+  DeviceRowMailboxHeader* header = nullptr;
+  std::int32_t* requested_rows = nullptr;  // capacity >= max_rows
+  std::int32_t* slots_out = nullptr;       // capacity >= max_rows
+  std::uint64_t* sources_out = nullptr;    // capacity >= max_rows
+  std::uint32_t max_rows = 0;
+};
+
+// Publishes a row request to the mailbox: copies `rows` into `requested_rows`,
+// updates `row_count`, and stores `seq` into `request_seq` with release memory order.
+void PublishDeviceRowRequest(const DeviceRowMailboxView& mailbox, std::uint64_t seq,
+                             std::span<const std::int32_t> rows);
+
+// Host reader polling service function:
+// Polls header->request_seq until equal to `expected_seq`.
+// Validates row_count <= max_rows.
+// Runs PlanPleRows and ReadPleRows into landing.
+// Populates slots_out, sources_out, distinct_count, and sets status.
+// Stores ready_seq with release memory order.
+std::expected<PleRowPlan, std::string> ServiceDeviceRowMailbox(
+    const DeviceRowMailboxView& mailbox, std::uint64_t expected_seq, const PleTable& table,
+    providers::Storage& storage, int fd, std::byte* landing, std::uint64_t landing_capacity,
+    std::chrono::milliseconds stall = kPleStall);
 
 // The job's gather is a kernel of its own (kernels/paging/paging.h,
 // GatherPleRows).
