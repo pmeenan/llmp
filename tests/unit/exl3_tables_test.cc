@@ -71,7 +71,7 @@ TEST(Exl3KernelTablesTest, TheLookupsFindTheTablesAndTheInstances) {
     EXPECT_NE(k::ReconstructKernel(rate.codebook, rate.bits),
               k::ReconstructHadKernel(rate.codebook, rate.bits));
   }
-  for (const int bits : {0, 1, 7, 9}) {
+  for (const int bits : {0, 9}) {
     EXPECT_EQ(k::GemmKernel(1, bits, 2, false), nullptr);
     EXPECT_EQ(k::ReconstructKernel(1, bits), nullptr);
     EXPECT_EQ(k::ReconstructHadKernel(1, bits), nullptr);
@@ -91,7 +91,10 @@ TEST(Exl3KernelTablesTest, TheLookupsFindTheTablesAndTheInstances) {
   }
   EXPECT_EQ(gemv.size(), llmp::kernels::exl3::kGemvVariants.size() * 8U);
   EXPECT_FALSE(gemv.contains(nullptr));
-  for (const int bits : {2, 3}) EXPECT_EQ(k::GemvKernel(0, bits, false, 0, 0), nullptr);
+  for (const int bits : {1, 2, 3, 5, 6, 7, 8})
+    EXPECT_EQ(k::GemvKernel(0, bits, false, 0, 0), nullptr);
+  for (const int bits : {1, 5, 6, 7, 8}) EXPECT_EQ(k::GemvKernel(1, bits, false, 0, 0), nullptr);
+  for (const int bits : {0, 9}) EXPECT_EQ(k::GemmKernel(0, bits, 2, false), nullptr);
   for (const int cb : {-1, 3, 99}) {
     EXPECT_EQ(k::GemmKernel(cb, 4, 2, false), nullptr);
     EXPECT_EQ(k::GemvKernel(cb, 4, false, 0, 0), nullptr);

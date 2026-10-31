@@ -188,13 +188,13 @@ TEST(Exl3TrellisSelectionTest, CandidatesFollowRowsRatesShapesAndDevices) {
     EXPECT_EQ(Names(r, Product(kb, 9, 384, 640)), Strings{"exl3.linear.gemm"});
   }
   // Higher compiled rates use packed GEMM.
-  for (const int bits : {5, 6, 8}) {
+  for (const int bits : {1, 5, 6, 7, 8}) {
     const std::array kb = {Trellis(0, static_cast<std::uint8_t>(bits)), Dense(1, Encoding::kF16)};
     EXPECT_EQ(Names(r, Product(kb, 1)), Strings{"exl3.linear.gemm"}) << bits;
     EXPECT_EQ(Names(r, Tuned(Product(kb, 145), tuned)), prefill) << bits;
   }
   // Rates and codebooks without kernels, no rate at all, an F32 input.
-  for (const int bits : {1, 7}) {
+  for (const int bits : {0, 9}) {
     const std::array kb = {Trellis(0, static_cast<std::uint8_t>(bits)), Dense(1, Encoding::kF16)};
     EXPECT_TRUE(Names(r, Product(kb, 1)).empty()) << bits;
     EXPECT_TRUE(Names(r, Product(kb, 1024)).empty()) << bits;
@@ -209,7 +209,7 @@ TEST(Exl3TrellisSelectionTest, CandidatesFollowRowsRatesShapesAndDevices) {
     captured.capturable = true;
     EXPECT_TRUE(Names(r, captured).empty());
   }
-  for (const int bits : {2, 3, 4}) {
+  for (int bits = 1; bits <= 8; ++bits) {
     const std::array other = {Trellis(0, static_cast<std::uint8_t>(bits), Codebook::k3Inst),
                               Dense(1, Encoding::kF16)};
     EXPECT_EQ(Names(r, Product(other, 1)), bits == 4 ? packed : Strings{"exl3.linear.gemm"});
@@ -852,8 +852,23 @@ TEST_F(Exl3TrellisTest, LowBitPackedProductsMatchIndependentCpuDecode) {
   }
 }
 
+TEST_F(Exl3TrellisTest, McgAllIntegerRatesMatchIndependentCpuDecode) {
+  for (const int bits : {1, 7}) {
+    for (const auto [k, n] : {std::pair{256, 384}, std::pair{384, 640}, std::pair{384, 512}}) {
+      auto linear = RandomLinear(7001, k, n, bits);
+      const auto weights = linear->Rows();
+      auto second = RandomLinear(9199, k, n, bits);
+      const auto second_weights = second->Rows();
+      for (const auto output : {Output::kF16, Output::kF32}) {
+        for (const int rows : {1, 2, 8, 9, 17}) CheckProducts(*linear, weights, rows, output);
+        CheckMulti(*linear, weights, *second, second_weights, 2, output);
+      }
+    }
+  }
+}
+
 TEST_F(Exl3TrellisTest, ThreeInstProductsAndCodebookControlsMatchCpuDecode) {
-  constexpr std::array rates{2, 3, 4};
+  constexpr std::array rates{1, 2, 3, 4, 5, 6, 7, 8};
   CheckCodebookProducts(Codebook::k3Inst, rates);
 }
 

@@ -700,17 +700,26 @@ already audited MIT set. GEMV is K2/K3/K4 only; packed GEMM, multi-GEMM and
 both reconstruction forms cover K1..8. The [source record](experiments/m35-exl3-mul1/README.md)
 records every added upstream file hash, the patch and prepared-tree digest.
 
+The complete-integer U7d slice adds the remaining seven unchanged integer
+compilation units (`exl3_comp_unit_{1,5,6,7,8}_cb0.cu` and `exl3_comp_unit_{1,7}_cb1.cu`)
+through patch 0007. Inspection of all seven files from the hash-verified pinned
+archive found only includes and instantiation macros, with no per-file license.
+Their kernel include closure is the already audited MIT set. All 24 integer
+`(codebook, k_bits)` variants across 3inst, MCG, and mul1 K1..8 are compiled
+and instantiated for packed GEMM, multi-GEMM, and both reconstruction forms;
+GEMV remains K2/K3/K4 for MCG/mul1 and K4 for 3inst. The [source record](experiments/m35-exl3-integer-complete/README.md)
+records every added upstream file hash, the patch and prepared-tree digest (`7dc4d2cd8cc4b895da49ffd4ea7690bd7d32bf458a73c126bd304046fc48d9fe`).
+
 - **What is compiled.** In CUDA profiles only:
-  - upstream's compilation units for the mcg codebook at K = 2, 3, 4, 5, 6 and
-    8, 3inst at K2/K3/K4, and mul1 at K1..8, with unchanged upstream kernel bodies. They instantiate
+  - upstream's compilation units for all three codebooks (mcg, 3inst, mul1) at
+    K = 1 to 8, with unchanged upstream kernel bodies. They instantiate
     `exl3_gemm_kernel` and `exl3_mgemm_kernel` for FP16 and FP32 outputs
     at tile shapes 1 to 4;
-  - Llmpalooza's instance unit (`llmp/llmp_exl3_kernels.cu`, patches 0002/0004/0005/0006,
+  - Llmpalooza's instance unit (`llmp/llmp_exl3_kernels.cu`, patches 0002/0004/0005/0006/0007,
     Apache-2.0), which includes the GEMV kernel's header and the three
     sources patch 0003 reduces to their kernels, and instantiates what the
-    native linear launches: the K = 2/3/4 mcg GEMV (as upstream's
-    `exl3_gemv_select_kernel` does), both reconstruction kernels at the
-    six MCG rates, three 3inst rates and eight mul1 rates, the 3inst K4 and mul1 K2/K3/K4 GEMV, three Hadamard variants, and `add.cu`'s kernels as that
+    native linear launches: both reconstruction kernels across all 24 integer
+    variants, the 3inst K4 and MCG/mul1 K2/K3/K4 GEMV, three Hadamard variants, and `add.cu`'s kernels as that
     file defines them.
 
   The production runtime, tests and benchmarks link them in CUDA profiles.

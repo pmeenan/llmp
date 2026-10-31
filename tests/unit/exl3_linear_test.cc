@@ -525,7 +525,7 @@ class Exl3LinearTest : public ::testing::Test {
     int bits;
     llmp::format::Codebook codebook;
   };
-  static constexpr std::array<ProbeShape, 25> kProbeShapes{
+  static constexpr std::array<ProbeShape, 32> kProbeShapes{
       {{896, 128, 4, llmp::format::Codebook::kMcg},
        {896, 896, 4, llmp::format::Codebook::kMcg},
        {896, 4864, 4, llmp::format::Codebook::kMcg},
@@ -538,11 +538,18 @@ class Exl3LinearTest : public ::testing::Test {
        {896, 4864, 5, llmp::format::Codebook::kMcg},
        {4864, 896, 5, llmp::format::Codebook::kMcg},
        {896, 1024, 4, llmp::format::Codebook::kMcg},
+       {384, 512, 1, llmp::format::Codebook::kMcg},
        {384, 512, 2, llmp::format::Codebook::kMcg},
        {384, 512, 3, llmp::format::Codebook::kMcg},
+       {384, 512, 7, llmp::format::Codebook::kMcg},
+       {384, 512, 1, llmp::format::Codebook::k3Inst},
        {384, 512, 2, llmp::format::Codebook::k3Inst},
        {384, 512, 3, llmp::format::Codebook::k3Inst},
        {384, 512, 4, llmp::format::Codebook::k3Inst},
+       {384, 512, 5, llmp::format::Codebook::k3Inst},
+       {384, 512, 6, llmp::format::Codebook::k3Inst},
+       {384, 512, 7, llmp::format::Codebook::k3Inst},
+       {384, 512, 8, llmp::format::Codebook::k3Inst},
        {384, 512, 1, llmp::format::Codebook::kMul1},
        {384, 512, 2, llmp::format::Codebook::kMul1},
        {384, 512, 3, llmp::format::Codebook::kMul1},

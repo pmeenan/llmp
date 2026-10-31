@@ -23,6 +23,12 @@
   integer K1..8 units, reconstruction instances and K2/K3/K4 GEMV. K1/K7
   add their small extern headers; all other includes were already retained.
   The pin and MIT/core terms are unchanged ([source closure](../experiments/m35-exl3-mul1/README.md)).
+  Patch `0007-llmp-all-integer-instances.patch` completes integer rate coverage
+  across all three codebooks (`3inst`, `MCG`, and `mul1` at K1..8), adding the
+  remaining 7 unchanged upstream compilation units (`exl3_comp_unit_{1,5,6,7,8}_cb0.cu`
+  and `exl3_comp_unit_{1,7}_cb1.cu`) and instantiating all 24 variants for GEMM,
+  multi-GEMM, and reconstruction in `llmp_exl3_kernels.cu` (384 total instances).
+  The pin and MIT/core terms are unchanged ([source closure](../experiments/m35-exl3-integer-complete/README.md)).
 - **Last upstream check:** 2026-09-29, master `d3739fd393337b1ff4d6c2a342b12f0c87a9592f`
   ("Bump to v1.5.3", 2026-09-27), by reading the files named below; nothing
   was built.

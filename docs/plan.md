@@ -741,8 +741,13 @@ D-122).
         reuse across codebooks. The [mul1 integer spike](experiments/m35-exl3-mul1/README.md)
         adds K1..8 packed/reconstruction instances and real K2/K3/K4 GEMV;
         focused native correctness and all 126 screen cases pass; independent
-        review and merged native/shared/affected-model checks pass.
-        Other rates remain open; no new checkpoint or model-speed
+        review and merged native/shared/affected-model checks pass. The
+        [complete EXL3 integer spike](experiments/m35-exl3-integer-complete/README.md)
+        (2026-10-31, Spike 12) closes integer rate coverage across all 24
+        `(codebook, k_bits)` combinations (`3inst`, `MCG`, `mul1` at K1..8):
+        384 GEMM/MGEMM table instances, all 24 reconstruction instances,
+        all 216 operator screen cases pass on Spark (`--gpu`), closing U7d's
+        EXL3 rate coverage item; no new checkpoint or model-speed
         qualification follows. The
         [head-size-128 quantized KV spike](experiments/m35-u7d-kv128/RESULTS.md)
         is complete (2026-10-30): native Q8_0/Q4_0 vector instances and

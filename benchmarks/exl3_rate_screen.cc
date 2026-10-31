@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Bounded synthetic operator screen for EXL3 MCG/3inst K2/K3/K4 and mul1 K1..8. Each row
+// Bounded synthetic operator screen for EXL3 MCG, 3inst and mul1 integer rates K1..8. Each row
 // compares GEMV and occupancy-selected GEMM on identical resident operands;
 // K4 is a control, not a different checkpoint or a quantization-quality oracle.
 #include <cuda_runtime.h>
@@ -14,9 +14,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <expected>
+#include <format>
+#include <fstream>
 #include <memory>
 #include <print>
 #include <span>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -103,9 +106,147 @@ double Measure(F&& launch) {
              .count() /
          kRepeats;
 }
+
+struct CaseRecord {
+  std::string codebook;
+  int bits = 0;
+  int k = 0;
+  int n = 0;
+  int rows = 0;
+  int gemm_shape = 0;
+  int gemm_blocks = 0;
+  int gemv_config = -1;
+  int gemv_blocks = 0;
+  double gemm_us = 0.0;
+  double gemv_us = 0.0;
+  double relative_l2 = 0.0;
+  bool has_gemv = false;
+};
+
+std::string_view CodebookName(llmp::format::Codebook cb) {
+  switch (cb) {
+    case llmp::format::Codebook::kNone:
+      return "none";
+    case llmp::format::Codebook::kMcg:
+      return "mcg";
+    case llmp::format::Codebook::k3Inst:
+      return "3inst";
+    case llmp::format::Codebook::kMul1:
+      return "mul1";
+  }
+  return "unknown";
+}
+
+void WriteJsonReport(const std::string& path, const std::vector<CaseRecord>& cases) {
+  std::ofstream out(path);
+  Require(out.is_open(), "open json output file");
+
+  int gemv_cases = 0;
+  int gemm_fallback_cases = 0;
+  int gemv_over_10_percent = 0;
+  double max_paired_relative_l2 = 0.0;
+
+  for (const auto& c : cases) {
+    if (c.has_gemv) {
+      ++gemv_cases;
+      if (c.relative_l2 > max_paired_relative_l2) {
+        max_paired_relative_l2 = c.relative_l2;
+      }
+      if (c.gemv_us > 1.10 * c.gemm_us) {
+        ++gemv_over_10_percent;
+      }
+    } else {
+      ++gemm_fallback_cases;
+    }
+  }
+
+  out << "{\n";
+  out << "  \"schema\": 1,\n";
+  out << "  \"experiment\": \"M3.5 U7d complete integer EXL3 device coverage\",\n";
+  out << "  \"date\": \"2026-10-31\",\n";
+  out << "  \"host\": \"spark\",\n";
+  out << "  \"screen\": {\n";
+  out << std::format("    \"exact_cases\": {},\n", cases.size());
+  out << std::format("    \"gemv_cases\": {},\n", gemv_cases);
+  out << std::format("    \"gemm_fallback_cases\": {},\n", gemm_fallback_cases);
+  out << "    \"rows\": [\n      1,\n      4,\n      8\n    ],\n";
+  out << "    \"matrix_shapes\": [\n";
+  out << "      [\n        256,\n        384\n      ],\n";
+  out << "      [\n        1536,\n        2304\n      ],\n";
+  out << "      [\n        4096,\n        12288\n      ]\n";
+  out << "    ],\n";
+  out << "    \"warmup_pairs\": 10,\n";
+  out << "    \"batches\": 3,\n";
+  out << "    \"launches_per_batch\": 100,\n";
+  out << "    \"statistic\": \"median wall microseconds including dispatch and completion, "
+         "alternating pair order\",\n";
+  out << "    \"relative_l2_limit\": 0.00390625,\n";
+  out << std::format("    \"max_paired_relative_l2\": {:.7f},\n", max_paired_relative_l2);
+  out << std::format("    \"gemv_over_10_percent_slower_cases\": {},\n", gemv_over_10_percent);
+
+  out << "    \"aggregates\": [\n";
+  bool first_agg = true;
+  for (const auto codebook_name : {"mcg", "3inst", "mul1"}) {
+    for (int bits = 1; bits <= 8; ++bits) {
+      if (!first_agg) out << ",\n";
+      first_agg = false;
+
+      int agg_cases = 0;
+      int agg_gemv_cases = 0;
+      int agg_gemm_fallback = 0;
+      double gemm_us_min = 1e9;
+      double gemm_us_max = 0.0;
+      double gemv_to_gemm_min = 1e9;
+      double gemv_to_gemm_max = 0.0;
+      double agg_max_l2 = 0.0;
+
+      for (const auto& c : cases) {
+        if (c.codebook == codebook_name && c.bits == bits) {
+          ++agg_cases;
+          gemm_us_min = std::min(gemm_us_min, c.gemm_us);
+          gemm_us_max = std::max(gemm_us_max, c.gemm_us);
+          if (c.has_gemv) {
+            ++agg_gemv_cases;
+            const double ratio = c.gemv_us / c.gemm_us;
+            gemv_to_gemm_min = std::min(gemv_to_gemm_min, ratio);
+            gemv_to_gemm_max = std::max(gemv_to_gemm_max, ratio);
+            agg_max_l2 = std::max(agg_max_l2, c.relative_l2);
+          } else {
+            ++agg_gemm_fallback;
+          }
+        }
+      }
+
+      out << "      {\n";
+      out << std::format("        \"codebook\": \"{}\",\n", codebook_name);
+      out << std::format("        \"bits\": {},\n", bits);
+      out << std::format("        \"cases\": {},\n", agg_cases);
+      out << std::format("        \"gemv_cases\": {},\n", agg_gemv_cases);
+      out << std::format("        \"gemm_fallback_cases\": {},\n", agg_gemm_fallback);
+      out << std::format("        \"gemm_us_min\": {:.3f},\n", gemm_us_min);
+      out << std::format("        \"gemm_us_max\": {:.3f},\n", gemm_us_max);
+      if (agg_gemv_cases > 0) {
+        out << std::format("        \"gemv_to_gemm_min\": {:.16f},\n", gemv_to_gemm_min);
+        out << std::format("        \"gemv_to_gemm_max\": {:.16f},\n", gemv_to_gemm_max);
+        out << std::format("        \"max_paired_relative_l2\": {:.7f}\n", agg_max_l2);
+      } else {
+        out << "        \"gemv_to_gemm_min\": null,\n";
+        out << "        \"gemv_to_gemm_max\": null,\n";
+        out << "        \"max_paired_relative_l2\": null\n";
+      }
+      out << "      }";
+    }
+  }
+  out << "\n    ],\n";
+  out << "    \"scope\": \"Synthetic production-kernel operator screen; no new checkpoint/model "
+         "quality or end-to-end/prefill competitiveness qualification.\"\n";
+  out << "  }\n";
+  out << "}\n";
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  const std::string json_path = (argc > 1) ? argv[1] : "";
   Cuda(cudaSetDevice(0));
   cudaDeviceProp prop{};
   Cuda(cudaGetDeviceProperties(&prop, 0));
@@ -128,10 +269,11 @@ int main() {
   std::println(
       "codebook,bits,k,n,rows,gemm_shape,gemm_blocks,gemv_config,gemv_blocks,gemm_us,gemv_us,"
       "relative_l2");
+  std::vector<CaseRecord> records;
+  records.reserve(216);
   for (const auto codebook : {llmp::format::Codebook::kMcg, llmp::format::Codebook::k3Inst,
                               llmp::format::Codebook::kMul1}) {
     for (int bits = 1; bits <= 8; ++bits) {
-      if (codebook != llmp::format::Codebook::kMul1 && (bits < 2 || bits > 4)) continue;
       for (const auto [k, n] :
            {std::pair{256, 384}, std::pair{1536, 2304}, std::pair{4096, 12288}}) {
         std::vector<std::uint32_t> words(static_cast<std::size_t>(k) * static_cast<unsigned>(n) *
@@ -206,6 +348,21 @@ int main() {
                        ex::UpstreamCodebook(codebook), bits, k, n, rows, gemm->shape, gemm->blocks,
                        *gemv ? (**gemv).config : -1, *gemv ? (**gemv).blocks : 0, gm[1], gv[1],
                        relative);
+          records.push_back(CaseRecord{
+              .codebook = std::string(CodebookName(codebook)),
+              .bits = bits,
+              .k = k,
+              .n = n,
+              .rows = rows,
+              .gemm_shape = gemm->shape,
+              .gemm_blocks = gemm->blocks,
+              .gemv_config = *gemv ? (**gemv).config : -1,
+              .gemv_blocks = *gemv ? (**gemv).blocks : 0,
+              .gemm_us = gm[1],
+              .gemv_us = *gemv ? gv[1] : 0.0,
+              .relative_l2 = relative,
+              .has_gemv = gemv->has_value(),
+          });
           Finish(*execution, *stream);
         }
       }
@@ -214,4 +371,8 @@ int main() {
   Finish(*execution, *stream);
   launch.reset();
   Require(execution->DestroyStream(*stream).has_value(), "destroy stream");
+
+  if (!json_path.empty()) {
+    WriteJsonReport(json_path, records);
+  }
 }

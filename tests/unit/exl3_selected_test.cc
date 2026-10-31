@@ -170,7 +170,10 @@ TEST(Exl3SelectedTest, LowBitsUseTheirOwnCapacityAndExactPhysicalParts) {
       EXPECT_FALSE((*source)->Lower(impl, large.node, large.inputs, large.output));
   }
   auto missing = packed;
-  missing.gemm[0][0].fill(0);  // K2 alone.
+  const auto k2_index = static_cast<std::size_t>(
+      std::ranges::find(ex::kCompiledVariants, ex::Variant{2, llmp::format::Codebook::kMcg}) -
+      ex::kCompiledVariants.begin());
+  missing.gemm[0][k2_index].fill(0);  // K2 alone.
   EXPECT_FALSE(
       ex::DefaultGemmPlan(llmp::format::Codebook::kMcg, missing, 1, 384, 640, 2, ex::Output::kF16));
   EXPECT_TRUE(
@@ -194,7 +197,7 @@ TEST(Exl3SelectedTest, ThreeInstHasThreePartsExactCapacityAndRealGemmFallback) {
     return *std::ranges::find(declarations, name, &llmp::execution::Implementation::name);
   };
   auto arena = kg::TensorArena::Create(128).value();
-  for (const int bits : {2, 3, 4}) {
+  for (int bits = 1; bits <= 8; ++bits) {
     auto product = Make(arena.context(), 2, 384, 512, Encoding::kF32, bits, fmt::Codebook::k3Inst);
     ASSERT_EQ(product.inputs[0].parts.size(), 3U);
     EXPECT_TRUE(source->Lower(impl("exl3.device.linear.gemm"), product.node, product.inputs,

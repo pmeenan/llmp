@@ -2316,12 +2316,13 @@ shapes at 145, 1,023 and 1,024 rows, so `Candidates()` offers a
 reconstruction only for a shape the query's tuning data
 (`TunedShape`, the device's, which the planner passes) lists for it. A
 capability query's operand formats now carry the encoding's parameters,
-which the EXL3 predicates read (MCG K2/3/4/5/6/8, 3inst K2/3/4 and mul1 K1..8 are compiled;
+which the EXL3 predicates read (all 24 integer variants for MCG, 3inst and mul1 at K1..8 are compiled;
 [U7d low-bit coverage](experiments/m35-exl3-lowbits/README.md),
 [3inst coverage](experiments/m35-exl3-3inst/README.md),
-[mul1 coverage](experiments/m35-exl3-mul1/README.md)). Tuning qualifications
+[mul1 coverage](experiments/m35-exl3-mul1/README.md),
+[complete integer coverage](experiments/m35-exl3-integer-complete/README.md)). Tuning qualifications
 name an exact codebook: the existing packed and reconstruction pins remain
-MCG-only. 3inst K2/K3 and mul1 K1/K5/K6/K7/K8 select real packed GEMM fallback. The original
+MCG-only. Refused GEMV configurations select real packed GEMM fallback. The original
 2026-10-09 controls on spark-b (`exl3_trellis_test`), `reconstruct_kernel` equals
 the reference bit for bit on every linear of both Qwen2.5 EXL3 fixtures
 (169 each, the head's first and last 1,024 columns) and on random

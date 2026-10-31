@@ -24,6 +24,12 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Shared EXL3 device kernels provide complete integer rate coverage across
+  all three codebooks (`3inst`, `MCG`, and `mul1` at K1..8), instantiating
+  384 GEMM and multi-GEMM table entries and 24 reconstruction kernels from
+  the pinned upstream source without changes to kernel bodies, closing U7d's
+  EXL3 rate coverage item ([evidence](docs/experiments/m35-exl3-integer-complete/README.md)).
+
 - Shared QSA preparation/pooling supports additional widths, rotation spans
   and pooling ratios through streaming recipes, preserving typed state
   ownership and qualified kernels

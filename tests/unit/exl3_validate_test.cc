@@ -114,10 +114,13 @@ TEST(Exl3ValidateTest, FrozenPackedTuningRefusesUnrecordedProblemsAndDevices) {
 TEST(Exl3ValidateTest, WeightsNeedACompiledRateAndAlignedTensors) {
   EXPECT_TRUE(exl3::CheckWeights(Q()).has_value());
   EXPECT_EQ(exl3::TrellisBytes(Q()), 896ULL / 16 * 896 / 16 * 16 * 4 * 2);
-  for (const int bits : exl3::kCompiledRates) {
-    EXPECT_TRUE(exl3::RateCompiled(llmp::format::Codebook::kMcg, bits));
+  for (const auto cb : {llmp::format::Codebook::kMcg, llmp::format::Codebook::k3Inst,
+                        llmp::format::Codebook::kMul1}) {
+    for (const int bits : exl3::kCompiledRates) {
+      EXPECT_TRUE(exl3::RateCompiled(cb, bits));
+    }
   }
-  for (const int bits : {0, 1, 7, 9}) {
+  for (const int bits : {0, 9}) {
     exl3::Weights w = Q();
     w.bits = bits;
     EXPECT_FALSE(exl3::CheckWeights(w).has_value()) << bits;
