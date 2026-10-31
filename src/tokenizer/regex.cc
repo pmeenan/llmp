@@ -32,6 +32,22 @@ std::optional<std::uint32_t> CategoryMask(std::u32string_view name) {
   if (mask == 0) return std::nullopt;
   return mask;
 }
+bool IsHan(char32_t cp) {
+  return (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) ||
+         (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0x20000 && cp <= 0x2A6DF) ||
+         (cp >= 0x2A700 && cp <= 0x2B73F) || (cp >= 0x2B740 && cp <= 0x2B81F) ||
+         (cp >= 0x2B820 && cp <= 0x2CEAF) || (cp >= 0x2CEB0 && cp <= 0x2EBEF) ||
+         (cp >= 0x2F800 && cp <= 0x2FA1F);
+}
+bool IsWordChar(char32_t cp) {
+  if ((cp >= U'a' && cp <= U'z') || (cp >= U'A' && cp <= U'Z') || (cp >= U'0' && cp <= U'9') ||
+      cp == U'_') {
+    return true;
+  }
+  const auto cat = unicode::GetCategory(cp);
+  return (cat >= unicode::Category::kLu && cat <= unicode::Category::kNo) ||
+         cat == unicode::Category::kPc;
+}
 }  // namespace
 
 std::expected<void, Error> RegexBudget::Pay(std::uint64_t amount) {
@@ -78,7 +94,8 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
     kRepeat,
     kBegin,
     kEnd,
-    kSpace
+    kSpace,
+    kDigitGroupBoundary
   };
   struct Node {
     Kind kind = Kind::kEmpty;
@@ -103,7 +120,8 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
   const auto escape = [&](bool caseless) -> std::expected<Term, Error> {
     if (at >= input.size()) return error();
     const char32_t c = input[at++];
-    if (c == U's' || c == U'S') return Term{0, 0, 0, true, c == U'S'};
+    if (c == U's' || c == U'S') return Term{0, 0, 0, true, false, c == U'S'};
+    if (c == U'd' || c == U'D') return Term{U'0', U'9', 0, false, false, c == U'D'};
     if (c == U'p' || c == U'P') {
       if (caseless) return Fail(Rule::kUnsupported, "caseless Unicode category", at);
       if (at == input.size() || input[at++] != U'{') return error();
@@ -115,9 +133,11 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
         ++at;
       }
       if (at == input.size()) return error();
-      auto mask = CategoryMask(std::u32string_view(input.data() + begin, at++ - begin));
+      const std::u32string_view prop(input.data() + begin, at++ - begin);
+      if (prop == U"Han") return Term{0, 0, 0, false, true, c == U'P'};
+      auto mask = CategoryMask(prop);
       if (!mask) return Fail(Rule::kUnsupported, "regex Unicode property", begin);
-      return Term{0, 0, *mask, false, c == U'P'};
+      return Term{0, 0, *mask, false, false, c == U'P'};
     }
     char32_t literal = c;
     if (c == U'n')
@@ -223,9 +243,14 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
     } else if (c == U'(') {
       // This assertion is a position predicate; it never recursively runs a VM.
       constexpr std::u32string_view assertion = U"?!\\S)";
+      constexpr std::u32string_view digit_group_assertion = U"?=(?:\\d{3})*\\b)";
       if (std::u32string_view(input.data() + at, input.size() - at).starts_with(assertion)) {
         at += assertion.size();
         value = node({Kind::kSpace});
+      } else if (std::u32string_view(input.data() + at, input.size() - at)
+                     .starts_with(digit_group_assertion)) {
+        at += digit_group_assertion.size();
+        value = node({Kind::kDigitGroupBoundary});
       } else {
         bool caseless = frames.back().caseless;
         bool lookahead = false;
@@ -337,8 +362,9 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
               auto last =
                   end == U'\\' ? escape(caseless) : std::expected<Term, Error>(Term{end, end});
               if (!last) return std::unexpected(last.error());
-              if (term->categories || term->whitespace || last->categories || last->whitespace ||
-                  term->first > last->first)
+              if (term->categories || term->whitespace || term->han || term->inverse ||
+                  term->first != term->last || last->categories || last->whitespace || last->han ||
+                  last->inverse || last->first != last->last || term->first > last->first)
                 return error();
               term->last = last->first;
             }
@@ -357,7 +383,8 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
       } else {
         auto term = c == U'\\' ? escape(caseless) : std::expected<Term, Error>(Term{c, c});
         if (!term) return std::unexpected(term.error());
-        if (!term->categories && !term->whitespace) {
+        if (!term->categories && !term->whitespace && !term->han && !term->inverse &&
+            term->first == term->last) {
           const auto offset = static_cast<std::uint32_t>(out.literals_.size());
           out.literals_.push_back(term->first);
           value = node({.kind = Kind::kLiteral, .a = offset, .b = 1, .caseless = caseless});
@@ -461,6 +488,9 @@ std::expected<Regex, Error> Regex::Compile(std::string_view expression, RegexDia
         case Kind::kSpace:
           emit({Op::kNotNonSpace});
           break;
+        case Kind::kDigitGroupBoundary:
+          emit({Op::kDigitGroupBoundary});
+          break;
         case Kind::kConcat:
           tasks.push_back({n.b});
           tasks.push_back({n.a});
@@ -561,6 +591,8 @@ std::expected<bool, Error> Regex::TestClass(std::uint32_t index, char32_t cp, Re
                (std::uint32_t{1} << static_cast<unsigned>(unicode::GetCategory(cp)))) != 0;
       else if (term.whitespace)
         hit = unicode::IsWhiteSpace(cp);
+      else if (term.han)
+        hit = IsHan(cp);
       else if (!cls.caseless)
         hit = cp >= term.first && cp <= term.last;
       else if (folded.length == 1) {
@@ -767,6 +799,19 @@ std::expected<std::size_t, Error> Regex::Match(std::span<const char32_t> text, s
         matched = pos == text.size() || unicode::IsWhiteSpace(text[pos]);
         if (matched) ++pc;
         break;
+      case Op::kDigitGroupBoundary: {
+        std::size_t p = pos;
+        while (p < text.size() && text[p] >= U'0' && text[p] <= U'9') {
+          if (auto paid = budget.Pay(); !paid) return std::unexpected(paid.error());
+          ++p;
+        }
+        if (p == text.size()) end_read();
+        const bool before_word = p > 0 && IsWordChar(text[p - 1]);
+        const bool after_word = p < text.size() && IsWordChar(text[p]);
+        matched = ((p - pos) % 3 == 0) && (before_word != after_word);
+        if (matched) ++pc;
+        break;
+      }
       case Op::kAccept:
         return pos;
     }

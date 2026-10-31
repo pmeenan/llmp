@@ -69,6 +69,28 @@ constexpr std::string_view kTEKKEN[] = {
 constexpr std::string_view kGPT4O[] = {
     R"rx([^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))*((?=[\p{L}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))+((?=[\p{L}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx",
 };
+constexpr std::string_view kBAILINGMOE[] = {
+    R"rx('(?:[sSdDmMtT]|[lL][lL]|[vV][eE]|[rR][eE])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+)rx",
+};
+constexpr std::string_view kSEED_CODER[] = {
+    R"rx((?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s)rx",
+};
+constexpr std::string_view kLAGUNA[] = {
+    R"rx([^\n]+|[\n]+)rx",
+    R"rx((?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx",
+};
+constexpr std::string_view kUFAKZEKA[] = {
+    R"rx(\p{N}{1,3})rx",
+    R"rx([一-龥぀-ゟ゠-ヿ]+)rx",
+    R"rx([!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx",
+};
+constexpr std::string_view kKIMI_K2[] = {
+    R"rx([\p{Han}]+|[^\r\n\p{L}\p{N}]?((?=[^\p{Han}])[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}])*((?=[^\p{Han}])[\p{Ll}\p{Lm}\p{Lo}\p{M}])+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[^\p{Han}])[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}])+((?=[^\p{Han}])[\p{Ll}\p{Lm}\p{Lo}\p{M}])*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx",
+};
+constexpr std::string_view kTINY_AYA[] = {
+    R"rx(\d{1,3}(?=(?:\d{3})*\b))rx",
+    kGPT4O[0],
+};
 struct Preset {
   std::string_view name;
   std::span<const std::string_view> expressions;
@@ -133,6 +155,20 @@ const Preset kPresets[] = {
     {"kanana2", kGPT4O},
     {"talkie", kGPT4O},
     {"minimax-m2", kGPT4O},
+    {"glm4", kLLAMA3, true, false},
+    {"glm5", kLLAMA3, true, false},
+    {"chatglm-bpe", kLLAMA3},
+    {"bailingmoe", kBAILINGMOE},
+    {"bailingmoe2", kBAILINGMOE},
+    {"llada-moe", kBAILINGMOE},
+    {"seed-coder", kSEED_CODER},
+    {"laguna", kLAGUNA},
+    {"ufakzeka", kUFAKZEKA},
+    {"kimi-k2", kKIMI_K2},
+    {"tiny_aya", kTINY_AYA},
+    {"cohere2moe", kTINY_AYA},
+    {"afmoe", kTINY_AYA},
+    {"grok-2", kQWEN2},
 };
 }  // namespace
 std::expected<PreTokenizerPreset, Error> ReadPreTokenizerPreset(std::string_view name) {

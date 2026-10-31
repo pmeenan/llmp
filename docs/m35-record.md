@@ -1045,6 +1045,16 @@ Implemented M3.5 plan items for media generation routes (`POST /v1/images/genera
 - **Verified in unit tests (`tests/unit/api_test.cc`):**
   7/7 new media route unit and HTTP integration tests and all 192/192 tests in `api_test` passed.
 
+## M3.5 GGUF pre-tokenizers, Kimi-K2 Han script property and Tiny-Aya digit-grouping assertion (2026-10-31, Spike 38)
+
+Implemented M3.5 plan items for GGUF pre-tokenizer presets and regex VM extensions (`docs/m35-families.md` lines 244–253; Spike 38; `docs/decisions.md` D-088) ([details](experiments/m35-tokenizers-and-pretokenizers/README.md), prospective protocol `/tmp/protocol-m35-tokenizers-and-pretokenizers.md`, SHA-256 `122ea82efe7cd371c25299055a5f5e1b10ffc76607d13d6f54ad09b4cba2913c`):
+- **Regex VM Extensions (`src/tokenizer/regex.{h,cc}`):**
+  Added `\p{Han}` and `\P{Han}` matching the 9 CJK Unified and Compatibility Ideograph ranges from `llama.cpp` `unicode_cpt_is_han` across GGUF and HuggingFace dialects; added `\d` and `\D` ASCII digit escapes; and added `Op::kDigitGroupBoundary` evaluating `(?=(?:\d{3})*\b)` for Tiny-Aya / Cohere 2 MoE right-aligned 3-digit grouping without recursive VM execution.
+- **GGUF Pre-Tokenizer Presets (`src/tokenizer/presets.cc`):**
+  Added expression arrays (`kBAILINGMOE`, `kSEED_CODER`, `kLAGUNA`, `kUFAKZEKA`, `kKIMI_K2`, `kTINY_AYA`) and registered 14 M3.5 GGUF pre-tokenizer presets (`glm4`, `glm5`, `chatglm-bpe`, `bailingmoe`, `bailingmoe2`, `llada-moe`, `seed-coder`, `laguna`, `ufakzeka`, `kimi-k2`, `tiny_aya`, `cohere2moe`, `afmoe`, `grok-2`) transcribed from `llama.cpp` v0.6.0.
+- **Verified in unit tests (`tests/unit/tokenizer_test.cc`):**
+  4/4 new unit tests (`Regex.HanScriptPropertyMatchesCjkIdeographsAndInverts`, `Regex.DigitGroupingAssertionSplitsRightAlignedThreeDigitGroups`, `PreTokenizer.M35GgufPresetsResolveAndCompile`, `PreTokenize.M35PresetsSplitHanDigitGroupsAndStages`) and all 147/147 tests in `tokenizer_test` passed.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

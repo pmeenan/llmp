@@ -2149,7 +2149,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       32.180 seconds, 1.31% above an interleaved stock control (31.820), with
       every frozen head exact and warm repeats unchanged.
       The deferred and dropped
-      features stay as recorded ([LongRoPE, parallel blocks, LayerNorm and legacy mappings](experiments/m35-legacy-longrope-parallel-layernorm/README.md), [NoPE, unweighted QK-Norm, value scale, squared-ReLU, LatentMoE and expert-input scaling](experiments/m35-nope-chunked-attn-and-moe-variants/README.md)). *Owner, 2026-09-29:* PrismML's Bonsai
+      features stay as recorded ([LongRoPE, parallel blocks, LayerNorm and legacy mappings](experiments/m35-legacy-longrope-parallel-layernorm/README.md), [NoPE, unweighted QK-Norm, value scale, squared-ReLU, LatentMoE and expert-input scaling](experiments/m35-nope-chunked-attn-and-moe-variants/README.md), [M3.5 GGUF pre-tokenizers, Kimi-K2 Han property and Tiny-Aya digit grouping](experiments/m35-tokenizers-and-pretokenizers/README.md)). *Owner, 2026-09-29:* PrismML's Bonsai
       join too, both 1-bit and 2-bit, because they are hugely popular:
       - Bonsai-27B Q1_0 (with its Q4_1 drafter);
       - a 2-bit Ternary Bonsai.

@@ -449,10 +449,52 @@ TEST(Regex, GeneralCategoryAggregatesInversesAndCaseCategories) {
   EXPECT_EQ(RegexPieces(R"([^a-c]+|[a-c]+)", U"xyabcz"), (Strings{"xy", "abc", "z"}));
 }
 
+TEST(Regex, HanScriptPropertyMatchesCjkIdeographsAndInverts) {
+  // \p{Han} in GGUF dialect
+  EXPECT_EQ(
+      RegexPieces(R"(\p{Han}+|[^\p{Han}]+)", U"你好世界HelloWorld123", tok::RegexDialect::kGguf),
+      (Strings{"你好世界", "HelloWorld123"}));
+
+  // \P{Han} in GGUF dialect
+  EXPECT_EQ(
+      RegexPieces(R"(\P{Han}+|[\p{Han}]+)", U"你好世界HelloWorld123", tok::RegexDialect::kGguf),
+      (Strings{"你好世界", "HelloWorld123"}));
+
+  // \p{Han} in HuggingFace dialect with character class intersection [ ... && [^\p{Han}] ]
+  EXPECT_EQ(RegexPieces(R"([\p{L}&&[^\p{Han}]]+|\p{Han}+)", U"你好世界HelloWorld",
+                        tok::RegexDialect::kHuggingFace),
+            (Strings{"你好世界", "HelloWorld"}));
+
+  // CJK Unified / Compatibility ranges:
+  // Extension A: U+3400..U+4DBF
+  // Unified CJK: U+4E00..U+9FFF
+  // Compatibility: U+F900..U+FAFF
+  // Extension B: U+20000..U+2A6DF
+  EXPECT_EQ(RegexPieces(R"(\p{Han}+)", U"\u3400\u4E00\uF900\U00020000"),
+            (Strings{"\u3400\u4E00\uF900\U00020000"}));
+  EXPECT_EQ(RegexPieces(R"(\P{Han}+)", U"abc\u4E00xyz"), (Strings{"abc", "\u4E00", "xyz"}));
+}
+
+TEST(Regex, DigitGroupingAssertionSplitsRightAlignedThreeDigitGroups) {
+  const std::string_view expr = R"(\d{1,3}(?=(?:\d{3})*\b))";
+  EXPECT_EQ(RegexPieces(expr, U"1234567"), (Strings{"1", "234", "567"}));
+  EXPECT_EQ(RegexPieces(expr, U"123456"), (Strings{"123", "456"}));
+  EXPECT_EQ(RegexPieces(expr, U"12345"), (Strings{"12", "345"}));
+  EXPECT_EQ(RegexPieces(expr, U"42"), (Strings{"42"}));
+  EXPECT_EQ(RegexPieces(expr, U"1"), (Strings{"1"}));
+
+  // When digits do not end at a word boundary, the assertion does not match:
+  EXPECT_EQ(RegexPieces(expr, U"abc1234def"), (Strings{"abc1234def"}));
+
+  // Standalone \d and \D:
+  EXPECT_EQ(RegexPieces(R"(\d+|\D+)", U"hello123world456"),
+            (Strings{"hello", "123", "world", "456"}));
+}
+
 TEST(Regex, ParserLimitsUnsupportedSyntaxAndCompactCounts) {
   for (const auto expression :
-       {R"(\1)", R"(\p{Han})", R"((?=a))", R"((?i:[é]))", R"((?i:\p{L}))", R"(\w)", "[a-", "[z-a]",
-        "a{3,2}", "(", "a**", "\\", "a{4294967296}"}) {
+       {R"(\1)", R"(\p{Greek})", R"((?=a))", R"((?i:[é]))", R"((?i:\p{L}))", R"(\w)", "[a-",
+        "[z-a]", "a{3,2}", "(", "a**", "\\", "a{4294967296}"}) {
     EXPECT_FALSE(tok::Regex::Compile(expression)) << expression;
   }
   EXPECT_TRUE(tok::Regex::Compile(std::string(65, '(') + "a" + std::string(65, ')')));
@@ -3646,4 +3688,37 @@ TEST(Tokenizer, PieceIsWhatDecodeAppendsForOneToken) {
       }
   EXPECT_TRUE(plain.Piece(-1).empty());
   EXPECT_TRUE(plain.Piece(static_cast<TokenId>(plain.size())).empty());
+}
+
+TEST(PreTokenizer, M35GgufPresetsResolveAndCompile) {
+  const std::string_view presets[] = {
+      "glm4",   "glm5",     "chatglm-bpe", "bailingmoe", "bailingmoe2", "llada-moe", "seed-coder",
+      "laguna", "ufakzeka", "kimi-k2",     "tiny_aya",   "cohere2moe",  "afmoe",     "grok-2",
+  };
+  for (const auto name : presets) {
+    auto preset = tok::ReadPreTokenizerPreset(name);
+    ASSERT_TRUE(preset.has_value()) << "Failed to read preset " << name;
+    EXPECT_FALSE(preset->expressions.empty()) << "Empty preset " << name;
+    for (const auto& expr : preset->expressions) {
+      auto compiled = tok::Regex::Compile(expr, tok::RegexDialect::kGguf);
+      EXPECT_TRUE(compiled.has_value())
+          << "Failed to compile regex in preset " << name << ": " << expr;
+    }
+    EXPECT_TRUE(tok::ReadGgufTokenizer(SmallGguf(name).Bytes()).has_value()) << name;
+  }
+}
+
+TEST(PreTokenize, M35PresetsSplitHanDigitGroupsAndStages) {
+  EXPECT_EQ(Pieces("kimi-k2", "你好世界Hello1234"),
+            (Strings{"你好世界", "Hello", "123", "4"}));
+  EXPECT_EQ(Pieces("tiny_aya", "count 1234567 items"),
+            (Strings{"count", " ", "1", "234", "567", " items"}));
+  EXPECT_EQ(Pieces("laguna", "line1\n\nline2's 42"),
+            (Strings{"line", "1", "\n\n", "line", "2", "'s", " ", "4", "2"}));
+  EXPECT_EQ(Pieces("ufakzeka", "日本語1234#tag"),
+            (Strings{"日本語", "123", "4", "#tag"}));
+  EXPECT_EQ(Pieces("bailingmoe", "Hello's 42!"),
+            (Strings{"Hello", "'s", " ", "4", "2", "!"}));
+  EXPECT_EQ(Pieces("seed-coder", "fn's 123"),
+            (Strings{"fn", "'s", " ", "1", "2", "3"}));
 }

@@ -24,6 +24,15 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- M3.5 GGUF pre-tokenizer presets (`glm4`, `glm5`, `chatglm-bpe`, `bailingmoe`, `bailingmoe2`, `llada-moe`, `seed-coder`,
+  `laguna`, `ufakzeka`, `kimi-k2`, `tiny_aya`, `cohere2moe`, `afmoe`, `grok-2`), `\p{Han}` / `\P{Han}` CJK script property,
+  `\d` / `\D` digit escapes, and non-recursive `(?=(?:\d{3})*\b)` digit-grouping assertion
+  (`src/tokenizer/regex.{h,cc}`, `src/tokenizer/presets.cc`, `tests/unit/tokenizer_test.cc`):
+  extended `Regex` with the 9 CJK Unified and Compatibility Ideograph ranges from `llama.cpp` `unicode_cpt_is_han`,
+  ASCII digit escapes, and `Op::kDigitGroupBoundary` for Tiny-Aya / Cohere 2 MoE right-aligned 3-digit grouping without
+  VM recursion, and registered all 14 M3.5 GGUF pre-tokenizer presets transcribed from `llama.cpp` v0.6.0, completing Spike 38
+  ([evidence](docs/experiments/m35-tokenizers-and-pretokenizers/README.md)).
+
 - Media generation HTTP routes (`POST /v1/images/generations`, `POST /v1/images/edits`, `POST /v1/audio/speech`,
   `POST /v1/videos`, `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, `DELETE /v1/videos/{id}`)
   (`src/runtime/api.{h,cc}`, `src/runtime/api_server.h`, `src/runtime/api_server_internal.h`,

@@ -66,6 +66,7 @@ class Regex {
     kBegin,
     kEnd,
     kNotNonSpace,
+    kDigitGroupBoundary,
     kAccept
   };
   struct Instruction {
@@ -75,7 +76,7 @@ class Regex {
   struct Term {
     char32_t first = 0, last = 0;
     std::uint32_t categories = 0;
-    bool whitespace = false, inverse = false;
+    bool whitespace = false, han = false, inverse = false;
   };
   enum class ClassOp : std::uint8_t { kTerms, kUnion, kIntersection };
   struct Class {
