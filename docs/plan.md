@@ -2019,7 +2019,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       and `MuseGlimmerMapping()` with `separate_output_gate`, `swiglu_oai`,
       per-expert biases (`expert_bias`), and `head.linear` scale-before-softcap,
       completing the declarative architecture mappings across the M3.5
-      covering set ([results](experiments/m35-gpt-oss-mimo-scout-muse-mappings/README.md)).
+      covering set ([results](experiments/m35-gpt-oss-mimo-scout-muse-mappings/README.md));
+      Spike 50 adds `src/model/drafter_pipeline.{h,cc}` covering all 8 drafter
+      family variants (`kEagle3`, `kMistralEagle`, `kCohereEagle`,
+      `kGemma4Assistant`, `kDFlash`, `kDFlash2`, `kDFlashLaguna`, and
+      `kMuseGlimmerAssistant`), EAGLE-3 feature fusion, DFlash2 Markov candidate
+      selector, and Gemma 4 masked embedding centroids across all 15 archived
+      drafter checkpoints ([results](experiments/m35-drafters-eagle3-dflash2-and-mtp/README.md)).
 - [x] **EmbeddingGemma 2 research addition** (owner, 2026-10-06): add
       Google's newly released multimodal embedding checkpoint to the
       [candidate list](m35-families.md#owner-requested-research-addition-embeddinggemma-2).

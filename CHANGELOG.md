@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- EAGLE-3, DFlash/DFlash2, Gemma 4 assistant masked embedding centroids, and Muse-Glimmer drafter pipelines
+  (`src/model/drafter_pipeline.{h,cc}`, `src/model/CMakeLists.txt`, `tests/unit/drafter_pipeline_test.cc`, `tests/unit/CMakeLists.txt`):
+  added `InspectDrafterConfig`, `InspectDrafterSafetensorsHeader`, `InspectDrafterDirectory`, `ExecuteEagle3ConcatFc`, `EvaluateEagle3FeatureFusion`, `ExecuteDFlashHiddenContextFc`, `EvaluateDFlash2CandidateSelector`, `LoadMaskedEmbeddingCentroids`, `LookupMaskedEmbeddingCentroid`, `EvaluateGemma4CentroidShortlist`, `MapDrafterToTargetVocab`, `ComputeMtpStageLogits`, and `VerifyDrafterTargetAlignment` covering all 8 drafter family variants and verified across all 15 archived drafter checkpoints on `/mnt/llm`, completing Spike 50 ([evidence](docs/experiments/m35-drafters-eagle3-dflash2-and-mtp/README.md)).
+
 - Multimodal vision encoder configuration, patch/video grid geometry, $2\times 2$ spatial merge, interleaved 3D M-RoPE, Gemma 4 bidirectional span masks, and DeepSeek N-layout row-pair ordering
   (`src/model/vision_encoder.{h,cc}`, `src/model/CMakeLists.txt`, `tests/unit/vision_encoder_test.cc`, `tests/unit/CMakeLists.txt`):
   added `ParseVisionEncoderConfig`, `ComputeVisionPatchGrid`, `ComputeVideoTimestampedGrid`, `ExtractImagePatches2x2`, `SpatialMerge2x2`, `BuildInterleavedMRoPE3D`, `BuildQwenMRopePositions`, `BuildGemmaBidirectionalSpanMask`, `PackDeepSeekNLayoutRowPairs`, and `InspectVisionCheckpoint` covering Qwen3-VL / Clef, Qwen3-Omni, Gemma 4, Gemma 3 SigLIP, Llama 4 Scout, Pixtral, GLM Vision, and DeepSeek V4/V4.1 Vision, verified against the archived multimodal checkpoints on `/mnt/llm`, completing Spike 51 ([evidence](docs/experiments/m35-vision-towers-and-multimodal-encoders/README.md)).

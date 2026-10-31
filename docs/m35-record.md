@@ -1179,6 +1179,16 @@ Implemented M3.5 plan item "Multimodal file inputs" (`docs/plan.md` lines 2211â€
 - **Verified in unit and real checkpoint tests (`tests/unit/vision_encoder_test.cc`):**
   All 9/9 tests in `vision_encoder_test` passed against both synthetic inputs and the archived multimodal checkpoints on `/mnt/llm`.
 
+## EAGLE-3, DFlash/DFlash2, Gemma 4 assistant centroids and Muse-Glimmer drafter pipelines (2026-10-31, Spike 50)
+
+Implemented M3.5 drafter family inspection, tensor verification, and mathematical operator pipelines (`docs/m35-families.md` lines 241â€“306; Spike 50; `docs/decisions.md` D-089, D-107) ([details](experiments/m35-drafters-eagle3-dflash2-and-mtp/README.md), prospective protocol `/tmp/protocol-m35-drafters-eagle3-dflash2-and-mtp.md`, SHA-256 `6d668eb16d5aa8585b88bd0a4f4a19f16c79ccb14786daf52c2366bafba1992a`):
+- **Drafter Family Inspection & Tensor Verification (`src/model/drafter_pipeline.{h,cc}`):**
+  Added `DrafterFamilyKind` (`kEagle3`, `kMistralEagle`, `kCohereEagle`, `kGemma4Assistant`, `kDFlash`, `kDFlash2`, `kDFlashLaguna`, `kMuseGlimmerAssistant`), `InspectDrafterConfig`, `InspectDrafterSafetensorsHeader`, and `InspectDrafterDirectory` verifying all 15 archived drafter checkpoints on `/mnt/llm`.
+- **EAGLE-3 Fusion, DFlash2 Markov Selector & Gemma 4 Masked Embedding Centroids (`src/model/drafter_pipeline.{h,cc}`):**
+  Added `ExecuteEagle3ConcatFc` and `EvaluateEagle3FeatureFusion` ($2 \times \text{hidden\_size}$ layer-0 attention input); `ExecuteDFlashHiddenContextFc` and `EvaluateDFlash2CandidateSelector` (low-rank Markov transition codebooks); `LoadMaskedEmbeddingCentroids`, `LookupMaskedEmbeddingCentroid`, and `EvaluateGemma4CentroidShortlist` (2048 centroids and 262,144-element `token_ordering` permutation); `MapDrafterToTargetVocab`; `ComputeMtpStageLogits`; and `VerifyDrafterTargetAlignment`.
+- **Verified in unit and real checkpoint tests (`tests/unit/drafter_pipeline_test.cc`):**
+  All 9/9 tests in `drafter_pipeline_test` passed, including inspection of all 15 archived drafter checkpoints and live centroid loading on `google/gemma-4-E2B-it-assistant`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

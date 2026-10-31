@@ -1,0 +1,1017 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "model/drafter_pipeline.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <expected>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "base/json.h"
+
+namespace llmp::model {
+namespace {
+
+namespace fs = std::filesystem;
+
+std::optional<std::uint32_t> GetUint32(const base::json::Value& obj, std::string_view key) {
+  const auto val = obj.find(key);
+  if (!val) return std::nullopt;
+  const auto i = val->int64();
+  if (!i || *i < 0) return std::nullopt;
+  return static_cast<std::uint32_t>(*i);
+}
+
+std::optional<bool> GetBool(const base::json::Value& obj, std::string_view key) {
+  const auto val = obj.find(key);
+  if (!val || !val->is_bool()) return std::nullopt;
+  return val->boolean();
+}
+
+std::optional<std::string_view> GetString(const base::json::Value& obj, std::string_view key) {
+  const auto val = obj.find(key);
+  if (!val || !val->is_string()) return std::nullopt;
+  return val->string();
+}
+
+std::vector<std::uint32_t> GetUint32Array(const base::json::Value& obj, std::string_view key) {
+  std::vector<std::uint32_t> res;
+  const auto val = obj.find(key);
+  if (!val || !val->is_array()) return res;
+  const std::size_t sz = val->size();
+  res.reserve(sz);
+  for (std::size_t i = 0; i < sz; ++i) {
+    const auto item = val->at(i);
+    const auto int_val = item.int64();
+    if (int_val && *int_val >= 0) {
+      res.push_back(static_cast<std::uint32_t>(*int_val));
+    }
+  }
+  return res;
+}
+
+// Convert 16-bit bfloat16 to 32-bit float.
+inline float DecodeBf16(std::uint16_t bits) {
+  const std::uint32_t u = static_cast<std::uint32_t>(bits) << 16U;
+  return std::bit_cast<float>(u);
+}
+
+// Convert 16-bit IEEE 754 half-precision float to 32-bit float.
+inline float DecodeF16(std::uint16_t h) {
+  const std::uint32_t sign = static_cast<std::uint32_t>(h >> 15U) & 1U;
+  std::uint32_t exp = static_cast<std::uint32_t>(h >> 10U) & 0x1FU;
+  std::uint32_t mant = static_cast<std::uint32_t>(h) & 0x3FFU;
+  std::uint32_t f;
+  if (exp == 0) {
+    if (mant == 0) {
+      f = sign << 31U;
+    } else {
+      while ((mant & 0x400U) == 0) {
+        mant <<= 1U;
+        exp--;
+      }
+      exp++;
+      mant &= 0x3FFU;
+      f = (sign << 31U) | ((exp + (127 - 15)) << 23U) | (mant << 13U);
+    }
+  } else if (exp == 31) {
+    f = (sign << 31U) | 0x7F800000U | (mant << 13U);
+  } else {
+    f = (sign << 31U) | ((exp + (127 - 15)) << 23U) | (mant << 13U);
+  }
+  return std::bit_cast<float>(f);
+}
+
+// Internal tensor record extracted from safetensors header.
+struct SafetensorsTensorHeader {
+  std::string name;
+  std::string dtype;
+  std::vector<std::uint64_t> shape;
+  std::uint64_t data_begin = 0;
+  std::uint64_t data_end = 0;
+
+  std::uint64_t ElementSize() const {
+    if (dtype == "F32" || dtype == "I32" || dtype == "U32") return 4;
+    if (dtype == "F16" || dtype == "BF16" || dtype == "I16" || dtype == "U16") return 2;
+    if (dtype == "I64" || dtype == "U64" || dtype == "F64") return 8;
+    if (dtype == "I8" || dtype == "U8" || dtype == "BOOL" || dtype == "F8_E4M3" ||
+        dtype == "F8_E5M2")
+      return 1;
+    return 1;
+  }
+
+  std::uint64_t TotalBytes() const {
+    std::uint64_t count = 1;
+    for (auto d : shape) count *= d;
+    return count * ElementSize();
+  }
+};
+
+std::expected<std::vector<SafetensorsTensorHeader>, std::string> ReadSafetensorsHeaders(
+    std::string_view safetensors_path) {
+  std::ifstream f(std::string(safetensors_path), std::ios::binary);
+  if (!f.is_open()) {
+    return std::unexpected(std::format("failed to open safetensors file: {}", safetensors_path));
+  }
+
+  std::uint8_t len_bytes[8];
+  f.read(reinterpret_cast<char*>(len_bytes), 8);
+  if (f.gcount() < 8) {
+    return std::unexpected("safetensors file smaller than 8 bytes");
+  }
+
+  std::uint64_t header_len = 0;
+  for (int i = 0; i < 8; ++i) {
+    header_len |= (static_cast<std::uint64_t>(len_bytes[i]) << (i * 8));
+  }
+
+  if (header_len == 0 || header_len > 100ULL * 1024ULL * 1024ULL) {
+    return std::unexpected(std::format("invalid safetensors header length: {} bytes", header_len));
+  }
+
+  std::string header_json(header_len, '\0');
+  f.read(header_json.data(), static_cast<std::streamsize>(header_len));
+  if (static_cast<std::uint64_t>(f.gcount()) < header_len) {
+    return std::unexpected("truncated safetensors header");
+  }
+
+  auto doc = base::json::Parse(header_json);
+  if (!doc) {
+    return std::unexpected(
+        std::format("failed to parse safetensors header JSON: {}", doc.error().ToString()));
+  }
+
+  const auto root = doc->root();
+  if (!root.is_object()) {
+    return std::unexpected("safetensors header root is not a JSON object");
+  }
+
+  std::vector<SafetensorsTensorHeader> tensors;
+  const std::size_t num_members = root.size();
+  tensors.reserve(num_members);
+
+  for (std::size_t i = 0; i < num_members; ++i) {
+    const std::string_view name = root.key(i);
+    if (name == "__metadata__") continue;
+
+    const auto tensor_val = root.member(i);
+    if (!tensor_val.is_object()) continue;
+
+    SafetensorsTensorHeader th{};
+    th.name = std::string(name);
+
+    const auto dtype_val = tensor_val.find("dtype");
+    if (dtype_val && dtype_val->is_string()) {
+      th.dtype = std::string(dtype_val->string());
+    }
+
+    const auto shape_val = tensor_val.find("shape");
+    if (shape_val && shape_val->is_array()) {
+      const std::size_t rank = shape_val->size();
+      th.shape.reserve(rank);
+      for (std::size_t r = 0; r < rank; ++r) {
+        const auto d = shape_val->at(r).int64();
+        if (d && *d >= 0) {
+          th.shape.push_back(static_cast<std::uint64_t>(*d));
+        }
+      }
+    }
+
+    const auto offsets_val = tensor_val.find("data_offsets");
+    if (offsets_val && offsets_val->is_array() && offsets_val->size() >= 2) {
+      const auto b = offsets_val->at(0).int64();
+      const auto e = offsets_val->at(1).int64();
+      if (b && e && *b >= 0 && *e >= *b) {
+        th.data_begin = static_cast<std::uint64_t>(*b);
+        th.data_end = static_cast<std::uint64_t>(*e);
+      }
+    }
+
+    tensors.push_back(std::move(th));
+  }
+
+  return tensors;
+}
+
+// Computes Root Mean Square Layer Normalization: y = (x / rms(x)) * weight.
+std::vector<float> ComputeRmsNorm(std::span<const float> x, std::span<const float> weight,
+                                  float eps) {
+  const std::size_t n = x.size();
+  if (n == 0) return {};
+  double sum_sq = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    sum_sq += static_cast<double>(x[i]) * static_cast<double>(x[i]);
+  }
+  const float scale = static_cast<float>(1.0 / std::sqrt(sum_sq / static_cast<double>(n) + eps));
+  std::vector<float> y(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    const float w = (i < weight.size()) ? weight[i] : 1.0f;
+    y[i] = x[i] * scale * w;
+  }
+  return y;
+}
+
+}  // namespace
+
+std::expected<DrafterConfigInfo, std::string> InspectDrafterConfig(std::string_view json_text) {
+  auto doc = base::json::Parse(json_text);
+  if (!doc) {
+    return std::unexpected(std::format("failed to parse JSON: {}", doc.error().ToString()));
+  }
+
+  const auto root = doc->root();
+  if (!root.is_object()) {
+    return std::unexpected("config root is not an object");
+  }
+
+  DrafterConfigInfo info{};
+
+  // Check architectures array
+  const auto arch_val = root.find("architectures");
+  std::vector<std::string> archs;
+  if (arch_val && arch_val->is_array()) {
+    for (std::size_t i = 0; i < arch_val->size(); ++i) {
+      const auto a = arch_val->at(i);
+      if (a.is_string()) {
+        archs.emplace_back(a.string());
+      }
+    }
+  }
+  if (!archs.empty()) {
+    info.architecture = archs[0];
+  }
+
+  const auto model_type_str = GetString(root, "model_type").value_or("");
+
+  // Determine drafter family kind
+  const bool has_dim = root.find("dim").has_value();
+  const bool has_llama4_scaling = root.find("llama_4_scaling").has_value();
+  const bool has_q_lora = root.find("q_lora_rank").has_value();
+  const bool has_params_structure =
+      has_dim && (has_llama4_scaling || has_q_lora || root.find("n_heads").has_value());
+
+  if (has_params_structure && model_type_str.empty()) {
+    info.family = DrafterFamilyKind::kMistralEagle;
+    info.architecture = "MistralEagleForCausalLM";
+  } else if (info.architecture == "LlamaForCausalLMEagle3") {
+    info.family = DrafterFamilyKind::kEagle3;
+  } else if (info.architecture == "EagleCohereForCausalLM" || model_type_str == "cohere2") {
+    info.family = DrafterFamilyKind::kCohereEagle;
+  } else if (info.architecture == "Gemma4AssistantForCausalLM" ||
+             info.architecture == "Gemma4UnifiedAssistantForCausalLM" ||
+             model_type_str == "gemma4_assistant" || model_type_str == "gemma4_unified_assistant") {
+    info.family = DrafterFamilyKind::kGemma4Assistant;
+  } else if (info.architecture == "DFlash2DraftModel") {
+    info.family = DrafterFamilyKind::kDFlash2;
+  } else if (info.architecture == "DFlashLagunaForCausalLM" || model_type_str == "laguna") {
+    info.family = DrafterFamilyKind::kDFlashLaguna;
+  } else if (info.architecture == "DFlashDraftModel") {
+    info.family = DrafterFamilyKind::kDFlash;
+  } else if (info.architecture == "MuseGlimmerAssistantModel" ||
+             model_type_str == "muse_glimmer_assistant") {
+    info.family = DrafterFamilyKind::kMuseGlimmerAssistant;
+  } else if (root.find("eagle_config").has_value() ||
+             root.find("eagle_aux_hidden_state_layer_ids").has_value()) {
+    info.family = DrafterFamilyKind::kEagle3;
+  } else {
+    info.family = DrafterFamilyKind::kEagle3;
+  }
+
+  // Nested text_config if present (e.g. Gemma 4 assistant)
+  const auto text_config = root.find("text_config");
+
+  // Read num_layers
+  if (auto nl1 = GetUint32(root, "num_hidden_layers")) {
+    info.num_layers = *nl1;
+  } else if (auto nl2 = GetUint32(root, "n_layers")) {
+    info.num_layers = *nl2;
+  } else if (text_config && text_config->is_object()) {
+    if (auto nl3 = GetUint32(*text_config, "num_hidden_layers")) {
+      info.num_layers = *nl3;
+    }
+  }
+
+  // Read hidden_size
+  if (auto hs1 = GetUint32(root, "hidden_size")) {
+    info.hidden_size = *hs1;
+  } else if (auto hs2 = GetUint32(root, "dim")) {
+    info.hidden_size = *hs2;
+  } else if (text_config && text_config->is_object()) {
+    if (auto hs3 = GetUint32(*text_config, "hidden_size")) {
+      info.hidden_size = *hs3;
+    }
+  }
+
+  // Read backbone_hidden_size
+  if (auto bhs = GetUint32(root, "backbone_hidden_size")) {
+    info.backbone_hidden_size = *bhs;
+  }
+
+  // Read intermediate_size
+  if (auto is1 = GetUint32(root, "intermediate_size")) {
+    info.intermediate_size = *is1;
+  } else if (auto is2 = GetUint32(root, "hidden_dim")) {
+    info.intermediate_size = *is2;
+  } else if (text_config && text_config->is_object()) {
+    if (auto is3 = GetUint32(*text_config, "intermediate_size")) {
+      info.intermediate_size = *is3;
+    }
+  }
+
+  // Read num_attention_heads
+  if (auto ah1 = GetUint32(root, "num_attention_heads")) {
+    info.num_attention_heads = *ah1;
+  } else if (auto ah2 = GetUint32(root, "n_heads")) {
+    info.num_attention_heads = *ah2;
+  } else if (text_config && text_config->is_object()) {
+    if (auto ah3 = GetUint32(*text_config, "num_attention_heads")) {
+      info.num_attention_heads = *ah3;
+    }
+  }
+
+  // Read num_kv_heads
+  if (auto kvh1 = GetUint32(root, "num_key_value_heads")) {
+    info.num_kv_heads = *kvh1;
+  } else if (auto kvh2 = GetUint32(root, "n_kv_heads")) {
+    info.num_kv_heads = *kvh2;
+  } else if (text_config && text_config->is_object()) {
+    if (auto kvh3 = GetUint32(*text_config, "num_key_value_heads")) {
+      info.num_kv_heads = *kvh3;
+    }
+  }
+
+  // Read head_dim
+  if (auto hd1 = GetUint32(root, "head_dim")) {
+    info.head_dim = *hd1;
+  } else if (text_config && text_config->is_object()) {
+    if (auto hd2 = GetUint32(*text_config, "head_dim")) {
+      info.head_dim = *hd2;
+    }
+  } else if (info.num_attention_heads > 0 && info.hidden_size > 0) {
+    info.head_dim = info.hidden_size / info.num_attention_heads;
+  }
+
+  // Read vocab_size
+  if (auto vs1 = GetUint32(root, "vocab_size")) {
+    info.vocab_size = *vs1;
+  } else if (text_config && text_config->is_object()) {
+    if (auto vs2 = GetUint32(*text_config, "vocab_size")) {
+      info.vocab_size = *vs2;
+    }
+  }
+
+  // Read draft_vocab_size
+  if (auto dvs = GetUint32(root, "draft_vocab_size")) {
+    info.draft_vocab_size = *dvs;
+  } else {
+    info.draft_vocab_size = info.vocab_size;
+  }
+
+  // DFlash config inspection
+  const auto dflash_cfg = root.find("dflash_config");
+  if (dflash_cfg && dflash_cfg->is_object()) {
+    if (auto bs = GetUint32(*dflash_cfg, "block_size")) info.block_size = *bs;
+    if (auto mt = GetUint32(*dflash_cfg, "mask_token_id")) info.mask_token_id = *mt;
+    if (auto cgs = GetUint32(*dflash_cfg, "conv_group_size")) info.conv_group_size = *cgs;
+    if (auto cks = GetUint32(*dflash_cfg, "conv_kernel_size")) info.conv_kernel_size = *cks;
+    if (auto sr = GetUint32(*dflash_cfg, "selector_rank")) info.selector_rank = *sr;
+    if (auto stk = GetUint32(*dflash_cfg, "selector_top_k")) info.selector_top_k = *stk;
+    auto tlayers = GetUint32Array(*dflash_cfg, "target_layer_ids");
+    if (!tlayers.empty()) info.target_layer_ids = std::move(tlayers);
+  }
+
+  if (info.block_size == 0) {
+    if (auto bs = GetUint32(root, "block_size")) info.block_size = *bs;
+  }
+  if (info.mask_token_id == 0) {
+    if (auto mt = GetUint32(root, "mask_token_id")) info.mask_token_id = *mt;
+  }
+
+  // Target layer IDs from root
+  if (info.target_layer_ids.empty()) {
+    auto tlayers = GetUint32Array(root, "eagle_aux_hidden_state_layer_ids");
+    if (!tlayers.empty()) {
+      info.target_layer_ids = std::move(tlayers);
+    } else {
+      tlayers = GetUint32Array(root, "target_layer_ids");
+      if (!tlayers.empty()) {
+        info.target_layer_ids = std::move(tlayers);
+      }
+    }
+  }
+
+  // Eagle config & norm_before_fc
+  const auto eagle_cfg = root.find("eagle_config");
+  if (eagle_cfg && eagle_cfg->is_object()) {
+    if (auto nbf = GetBool(*eagle_cfg, "norm_before_fc")) info.norm_before_fc = *nbf;
+    if (info.target_layer_ids.empty()) {
+      auto tlayers = GetUint32Array(*eagle_cfg, "eagle_aux_hidden_state_layer_ids");
+      if (!tlayers.empty()) info.target_layer_ids = std::move(tlayers);
+    }
+  }
+  if (auto nbf = GetBool(root, "norm_before_fc")) {
+    info.norm_before_fc = *nbf;
+  }
+
+  // Centroids for Gemma 4
+  if (auto nc = GetUint32(root, "num_centroids")) {
+    info.num_centroids = *nc;
+  }
+  if (auto ctk1 = GetUint32(root, "centroid_intermediate_top_k")) {
+    info.centroid_top_k = *ctk1;
+  } else if (auto ctk2 = GetUint32(root, "centroid_top_k")) {
+    info.centroid_top_k = *ctk2;
+  }
+
+  // MLA parameters (Mistral Small 4 Eagle)
+  if (auto qlr = GetUint32(root, "q_lora_rank")) {
+    info.q_lora_rank = *qlr;
+  }
+  if (auto klr = GetUint32(root, "kv_lora_rank")) {
+    info.kv_lora_rank = *klr;
+  }
+
+  return info;
+}
+
+std::expected<DrafterInspectionResult, std::string> InspectDrafterSafetensorsHeader(
+    std::string_view safetensors_path, const DrafterConfigInfo& info) {
+  auto tensors_expected = ReadSafetensorsHeaders(safetensors_path);
+  if (!tensors_expected) {
+    return std::unexpected(tensors_expected.error());
+  }
+
+  const auto& tensors = *tensors_expected;
+  DrafterInspectionResult result{};
+  result.config = info;
+  result.safetensors_path = std::string(safetensors_path);
+  result.tensor_names.reserve(tensors.size());
+
+  auto FindTensor = [&](std::string_view name) -> const SafetensorsTensorHeader* {
+    for (const auto& th : tensors) {
+      if (th.name == name) return &th;
+    }
+    return nullptr;
+  };
+
+  for (const auto& th : tensors) {
+    result.tensor_names.push_back(th.name);
+    result.total_tensor_bytes += th.TotalBytes();
+  }
+
+  // Family-specific structure verification
+  switch (info.family) {
+    case DrafterFamilyKind::kEagle3: {
+      const auto* fc = FindTensor("fc.weight");
+      if (!fc) fc = FindTensor("eagle_linear.weight");
+      if (!fc) {
+        return std::unexpected("EAGLE-3 missing fc.weight projection tensor");
+      }
+      if (info.norm_before_fc) {
+        if (!FindTensor("input_norm.weight")) {
+          return std::unexpected("EAGLE-3 norm_before_fc=true missing input_norm.weight");
+        }
+      }
+      const bool has_hidden_norm = FindTensor("hidden_norm.weight") ||
+                                   FindTensor("midlayer.hidden_norm.weight") ||
+                                   FindTensor("layers.0.hidden_norm.weight");
+      if (!has_hidden_norm) {
+        return std::unexpected("EAGLE-3 missing hidden_norm.weight");
+      }
+      break;
+    }
+
+    case DrafterFamilyKind::kMistralEagle: {
+      const auto* el = FindTensor("eagle_linear.weight");
+      if (!el) {
+        return std::unexpected("Mistral EAGLE missing eagle_linear.weight projection tensor");
+      }
+      if (info.q_lora_rank > 0) {
+        const bool has_mla = FindTensor("layers.0.attention.wq_a.weight") ||
+                             FindTensor("layers.0.attention.q_a_norm.weight") ||
+                             FindTensor("layers.0.attention.kv_a_norm.weight");
+        if (!has_mla) {
+          return std::unexpected("Mistral Small 4 EAGLE missing MLA attention projections");
+        }
+      }
+      break;
+    }
+
+    case DrafterFamilyKind::kCohereEagle: {
+      const auto* fc = FindTensor("model.fc.weight");
+      if (!fc) fc = FindTensor("fc.weight");
+      if (!fc) {
+        return std::unexpected("Cohere EAGLE missing fc.weight projection tensor");
+      }
+      break;
+    }
+
+    case DrafterFamilyKind::kGemma4Assistant: {
+      const auto* pre_proj = FindTensor("pre_projection.weight");
+      const auto* post_proj = FindTensor("post_projection.weight");
+      if (!pre_proj || !post_proj) {
+        return std::unexpected(
+            "Gemma 4 Assistant missing pre_projection or post_projection weights");
+      }
+      if (info.num_centroids > 0) {
+        const auto* centroids = FindTensor("masked_embedding.centroids.weight");
+        const auto* ordering = FindTensor("masked_embedding.token_ordering");
+        if (centroids && !ordering) {
+          return std::unexpected("Gemma 4 Assistant has centroids but missing token_ordering");
+        }
+      }
+      break;
+    }
+
+    case DrafterFamilyKind::kDFlash: {
+      if (!FindTensor("fc.weight") || !FindTensor("hidden_norm.weight")) {
+        return std::unexpected("DFlash missing fc.weight or hidden_norm.weight");
+      }
+      break;
+    }
+
+    case DrafterFamilyKind::kDFlashLaguna: {
+      if (!FindTensor("fc.weight") || !FindTensor("hidden_norm.weight")) {
+        return std::unexpected("Laguna DFlash missing fc.weight or hidden_norm.weight");
+      }
+      if (!FindTensor("aux_hidden_norms.0.weight")) {
+        return std::unexpected("Laguna DFlash missing aux_hidden_norms.0.weight");
+      }
+      break;
+    }
+
+    case DrafterFamilyKind::kDFlash2: {
+      if (!FindTensor("fc.weight") || !FindTensor("hidden_norm.weight")) {
+        return std::unexpected("DFlash2 missing fc.weight or hidden_norm.weight");
+      }
+      if (!FindTensor("candidate_selector.hidden_projection.weight") ||
+          !FindTensor("candidate_selector.predecessor_codebook") ||
+          !FindTensor("candidate_selector.successor_codebook")) {
+        return std::unexpected("DFlash2 missing candidate_selector codebooks or projection");
+      }
+      if (!FindTensor("layers.0.attention_conv.base_kernel") ||
+          !FindTensor("layers.0.mlp_conv.base_kernel")) {
+        return std::unexpected("DFlash2 missing dynamic conv base_kernel weights");
+      }
+      break;
+    }
+
+    case DrafterFamilyKind::kMuseGlimmerAssistant: {
+      if (!FindTensor("encoder.fc.weight") || !FindTensor("encoder.output_norm_enc.weight")) {
+        return std::unexpected("Muse Glimmer Assistant missing encoder.fc or output_norm_enc");
+      }
+      break;
+    }
+  }
+
+  return result;
+}
+
+std::expected<DrafterInspectionResult, std::string> InspectDrafterDirectory(
+    std::string_view dir_path) {
+  const fs::path root(dir_path);
+  if (!fs::exists(root) || !fs::is_directory(root)) {
+    return std::unexpected(std::format("directory does not exist: {}", dir_path));
+  }
+
+  fs::path config_file = root / "config.json";
+  if (!fs::exists(config_file)) {
+    config_file = root / "params.json";
+  }
+  if (!fs::exists(config_file)) {
+    return std::unexpected(
+        std::format("neither config.json nor params.json found in {}", dir_path));
+  }
+
+  std::ifstream cfg_in(config_file);
+  if (!cfg_in.is_open()) {
+    return std::unexpected(std::format("failed to open config file: {}", config_file.string()));
+  }
+
+  std::string cfg_text((std::istreambuf_iterator<char>(cfg_in)), std::istreambuf_iterator<char>());
+
+  auto info = InspectDrafterConfig(cfg_text);
+  if (!info) {
+    return std::unexpected(info.error());
+  }
+
+  // Find safetensors file
+  fs::path st_file = root / "model.safetensors";
+  if (!fs::exists(st_file)) {
+    st_file = root / "consolidated.safetensors";
+  }
+  if (!fs::exists(st_file)) {
+    st_file = root / "worker-000-000.safetensors";
+  }
+  if (!fs::exists(st_file)) {
+    for (const auto& entry : fs::directory_iterator(root)) {
+      if (entry.is_regular_file() && entry.path().extension() == ".safetensors") {
+        st_file = entry.path();
+        break;
+      }
+    }
+  }
+
+  if (!fs::exists(st_file)) {
+    return std::unexpected(std::format("no .safetensors file found in {}", dir_path));
+  }
+
+  auto inspection = InspectDrafterSafetensorsHeader(st_file.string(), *info);
+  if (!inspection) {
+    return std::unexpected(inspection.error());
+  }
+
+  inspection->config_path = config_file.string();
+  return inspection;
+}
+
+std::expected<MaskedEmbeddingCentroidData, std::string> LoadMaskedEmbeddingCentroids(
+    std::string_view safetensors_path, std::uint32_t num_centroids, std::uint32_t hidden_size,
+    std::uint32_t vocab_size) {
+  auto headers = ReadSafetensorsHeaders(safetensors_path);
+  if (!headers) return std::unexpected(headers.error());
+
+  const SafetensorsTensorHeader* c_hdr = nullptr;
+  const SafetensorsTensorHeader* o_hdr = nullptr;
+
+  for (const auto& th : *headers) {
+    if (th.name == "masked_embedding.centroids.weight") c_hdr = &th;
+    if (th.name == "masked_embedding.token_ordering") o_hdr = &th;
+  }
+
+  if (!c_hdr || !o_hdr) {
+    return std::unexpected("safetensors missing masked_embedding centroids or token_ordering");
+  }
+
+  std::ifstream f(std::string(safetensors_path), std::ios::binary);
+  if (!f.is_open()) {
+    return std::unexpected("failed to open safetensors file");
+  }
+
+  std::uint8_t len_bytes[8];
+  f.read(reinterpret_cast<char*>(len_bytes), 8);
+  std::uint64_t header_len = 0;
+  for (int i = 0; i < 8; ++i) {
+    header_len |= (static_cast<std::uint64_t>(len_bytes[i]) << (i * 8));
+  }
+  const std::uint64_t base_offset = 8 + header_len;
+
+  MaskedEmbeddingCentroidData data{};
+  data.num_centroids = num_centroids;
+  data.hidden_size = hidden_size;
+  data.vocab_size = vocab_size;
+
+  const std::size_t total_c_elements = static_cast<std::size_t>(num_centroids) * hidden_size;
+  data.centroids.resize(total_c_elements);
+
+  f.seekg(static_cast<std::streamoff>(base_offset + c_hdr->data_begin));
+  if (c_hdr->dtype == "BF16") {
+    std::vector<std::uint16_t> raw(total_c_elements);
+    f.read(reinterpret_cast<char*>(raw.data()),
+           static_cast<std::streamsize>(total_c_elements * sizeof(std::uint16_t)));
+    for (std::size_t i = 0; i < total_c_elements; ++i) {
+      data.centroids[i] = DecodeBf16(raw[i]);
+    }
+  } else if (c_hdr->dtype == "F16") {
+    std::vector<std::uint16_t> raw(total_c_elements);
+    f.read(reinterpret_cast<char*>(raw.data()),
+           static_cast<std::streamsize>(total_c_elements * sizeof(std::uint16_t)));
+    for (std::size_t i = 0; i < total_c_elements; ++i) {
+      data.centroids[i] = DecodeF16(raw[i]);
+    }
+  } else if (c_hdr->dtype == "F32") {
+    f.read(reinterpret_cast<char*>(data.centroids.data()),
+           static_cast<std::streamsize>(total_c_elements * sizeof(float)));
+  } else {
+    return std::unexpected(std::format("unsupported centroid dtype: {}", c_hdr->dtype));
+  }
+
+  data.token_ordering.resize(vocab_size);
+  f.seekg(static_cast<std::streamoff>(base_offset + o_hdr->data_begin));
+  if (o_hdr->dtype == "I64") {
+    f.read(reinterpret_cast<char*>(data.token_ordering.data()),
+           static_cast<std::streamsize>(vocab_size * sizeof(std::int64_t)));
+  } else if (o_hdr->dtype == "I32") {
+    std::vector<std::int32_t> raw32(vocab_size);
+    f.read(reinterpret_cast<char*>(raw32.data()),
+           static_cast<std::streamsize>(vocab_size * sizeof(std::int32_t)));
+    for (std::size_t i = 0; i < vocab_size; ++i) {
+      data.token_ordering[i] = raw32[i];
+    }
+  } else {
+    return std::unexpected(std::format("unsupported token_ordering dtype: {}", o_hdr->dtype));
+  }
+
+  return data;
+}
+
+std::optional<std::uint32_t> LookupMaskedEmbeddingCentroid(
+    std::uint32_t token_id, std::span<const std::int64_t> token_ordering,
+    std::uint32_t num_centroids) {
+  if (num_centroids == 0 || token_ordering.empty()) return std::nullopt;
+  const std::size_t cluster_size = token_ordering.size() / num_centroids;
+  if (cluster_size == 0) return std::nullopt;
+
+  for (std::size_t idx = 0; idx < token_ordering.size(); ++idx) {
+    if (token_ordering[idx] == static_cast<std::int64_t>(token_id)) {
+      return static_cast<std::uint32_t>(idx / cluster_size);
+    }
+  }
+  return std::nullopt;
+}
+
+std::vector<std::uint32_t> EvaluateGemma4CentroidShortlist(
+    std::span<const float> query_vec, std::span<const float> centroids_weight,
+    std::span<const std::int64_t> token_ordering, std::uint32_t num_centroids,
+    std::uint32_t hidden_size, std::uint32_t vocab_size, std::uint32_t centroid_top_k) {
+  if (num_centroids == 0 || hidden_size == 0 || vocab_size == 0 || centroid_top_k == 0) {
+    return {};
+  }
+  if (query_vec.size() < hidden_size ||
+      centroids_weight.size() < static_cast<std::size_t>(num_centroids) * hidden_size ||
+      token_ordering.size() < vocab_size) {
+    return {};
+  }
+
+  const std::size_t cluster_size = vocab_size / num_centroids;
+  if (cluster_size == 0) return {};
+
+  std::vector<std::pair<std::uint32_t, float>> centroid_scores;
+  centroid_scores.reserve(num_centroids);
+
+  for (std::uint32_t c = 0; c < num_centroids; ++c) {
+    double dot = 0.0;
+    const std::size_t c_offset = static_cast<std::size_t>(c) * hidden_size;
+    for (std::uint32_t j = 0; j < hidden_size; ++j) {
+      dot +=
+          static_cast<double>(query_vec[j]) * static_cast<double>(centroids_weight[c_offset + j]);
+    }
+    centroid_scores.emplace_back(c, static_cast<float>(dot));
+  }
+
+  const std::size_t k = std::min<std::size_t>(centroid_top_k, centroid_scores.size());
+  std::partial_sort(centroid_scores.begin(),
+                    centroid_scores.begin() + static_cast<std::ptrdiff_t>(k), centroid_scores.end(),
+                    [](const auto& a, const auto& b) { return a.second > b.second; });
+
+  std::vector<std::uint32_t> shortlist;
+  shortlist.reserve(k * cluster_size);
+
+  for (std::size_t i = 0; i < k; ++i) {
+    const std::uint32_t c = centroid_scores[i].first;
+    const std::size_t start = static_cast<std::size_t>(c) * cluster_size;
+    for (std::size_t j = 0; j < cluster_size; ++j) {
+      shortlist.push_back(static_cast<std::uint32_t>(token_ordering[start + j]));
+    }
+  }
+
+  return shortlist;
+}
+
+std::vector<float> ExecuteEagle3ConcatFc(std::span<const float> aux_hidden_states,
+                                         std::span<const float> input_norm_weight,
+                                         std::span<const float> fc_weight,
+                                         std::uint32_t hidden_size, std::uint32_t num_aux_layers,
+                                         bool norm_before_fc, float eps) {
+  if (hidden_size == 0 || num_aux_layers == 0) return {};
+  const std::size_t total_in = static_cast<std::size_t>(hidden_size) * num_aux_layers;
+  if (aux_hidden_states.size() < total_in ||
+      fc_weight.size() < static_cast<std::size_t>(hidden_size) * total_in) {
+    return {};
+  }
+
+  std::vector<float> norm_aux;
+  std::span<const float> effective_in = aux_hidden_states.subspan(0, total_in);
+  if (norm_before_fc && !input_norm_weight.empty()) {
+    norm_aux = ComputeRmsNorm(effective_in, input_norm_weight, eps);
+    effective_in = norm_aux;
+  }
+
+  std::vector<float> fc_out(hidden_size, 0.0f);
+  for (std::uint32_t i = 0; i < hidden_size; ++i) {
+    double sum = 0.0;
+    const std::size_t row_offset = static_cast<std::size_t>(i) * total_in;
+    for (std::size_t j = 0; j < total_in; ++j) {
+      sum += static_cast<double>(fc_weight[row_offset + j]) * static_cast<double>(effective_in[j]);
+    }
+    fc_out[i] = static_cast<float>(sum);
+  }
+  return fc_out;
+}
+
+std::vector<float> EvaluateEagle3FeatureFusion(
+    std::span<const float> aux_hidden_states, std::span<const float> input_norm_weight,
+    std::span<const float> fc_weight, std::span<const float> token_embed,
+    std::span<const float> input_layernorm_weight, std::span<const float> hidden_norm_weight,
+    std::uint32_t hidden_size, std::uint32_t num_aux_layers, bool norm_before_fc, float eps) {
+  if (hidden_size == 0) return {};
+  auto fc_out = ExecuteEagle3ConcatFc(aux_hidden_states, input_norm_weight, fc_weight, hidden_size,
+                                      num_aux_layers, norm_before_fc, eps);
+  if (fc_out.empty()) return {};
+  if (token_embed.size() < hidden_size) return {};
+
+  auto norm_embed =
+      ComputeRmsNorm(token_embed.subspan(0, hidden_size), input_layernorm_weight, eps);
+  auto norm_fc = ComputeRmsNorm(fc_out, hidden_norm_weight, eps);
+
+  std::vector<float> fused(2 * hidden_size);
+  std::copy(norm_embed.begin(), norm_embed.end(), fused.begin());
+  std::copy(norm_fc.begin(), norm_fc.end(),
+            fused.begin() + static_cast<std::ptrdiff_t>(hidden_size));
+  return fused;
+}
+
+std::vector<float> ExecuteDFlashHiddenContextFc(std::span<const float> target_hidden_states,
+                                                std::span<const float> fc_weight,
+                                                std::span<const float> hidden_norm_weight,
+                                                std::span<const float> aux_norms_weights,
+                                                std::uint32_t hidden_size,
+                                                std::uint32_t num_target_layers, float eps) {
+  if (hidden_size == 0 || num_target_layers == 0) return {};
+  const std::size_t total_in = static_cast<std::size_t>(hidden_size) * num_target_layers;
+  if (target_hidden_states.size() < total_in ||
+      fc_weight.size() < static_cast<std::size_t>(hidden_size) * total_in) {
+    return {};
+  }
+
+  std::vector<float> norm_in;
+  std::span<const float> in_span = target_hidden_states.subspan(0, total_in);
+  if (!aux_norms_weights.empty() && aux_norms_weights.size() >= total_in) {
+    norm_in.resize(total_in);
+    for (std::uint32_t k = 0; k < num_target_layers; ++k) {
+      const std::size_t offset = static_cast<std::size_t>(k) * hidden_size;
+      auto slice_norm = ComputeRmsNorm(in_span.subspan(offset, hidden_size),
+                                       aux_norms_weights.subspan(offset, hidden_size), eps);
+      std::copy(slice_norm.begin(), slice_norm.end(),
+                norm_in.begin() + static_cast<std::ptrdiff_t>(offset));
+    }
+    in_span = norm_in;
+  }
+
+  std::vector<float> fc_out(hidden_size, 0.0f);
+  for (std::uint32_t i = 0; i < hidden_size; ++i) {
+    double sum = 0.0;
+    const std::size_t row_offset = static_cast<std::size_t>(i) * total_in;
+    for (std::size_t j = 0; j < total_in; ++j) {
+      sum += static_cast<double>(fc_weight[row_offset + j]) * static_cast<double>(in_span[j]);
+    }
+    fc_out[i] = static_cast<float>(sum);
+  }
+
+  if (!hidden_norm_weight.empty()) {
+    fc_out = ComputeRmsNorm(fc_out, hidden_norm_weight, eps);
+  }
+  return fc_out;
+}
+
+std::vector<std::pair<std::uint32_t, float>> EvaluateDFlash2CandidateSelector(
+    std::span<const float> h, std::span<const float> hidden_proj_weight,
+    std::span<const float> pred_codebook, std::span<const float> succ_codebook,
+    std::uint32_t prev_token, std::uint32_t hidden_size, std::uint32_t vocab_size,
+    std::uint32_t rank, std::uint32_t top_k) {
+  if (rank == 0 || vocab_size == 0 || top_k == 0 || hidden_size == 0) return {};
+  if (h.size() < hidden_size ||
+      hidden_proj_weight.size() < static_cast<std::size_t>(rank) * hidden_size) {
+    return {};
+  }
+  if (succ_codebook.size() < static_cast<std::size_t>(vocab_size) * rank) return {};
+
+  std::vector<float> q(rank, 0.0f);
+  for (std::uint32_t r = 0; r < rank; ++r) {
+    double sum = 0.0;
+    const std::size_t row_offset = static_cast<std::size_t>(r) * hidden_size;
+    for (std::uint32_t j = 0; j < hidden_size; ++j) {
+      sum += static_cast<double>(hidden_proj_weight[row_offset + j]) * static_cast<double>(h[j]);
+    }
+    q[r] = static_cast<float>(sum);
+  }
+
+  if (prev_token < vocab_size &&
+      pred_codebook.size() >= static_cast<std::size_t>(vocab_size) * rank) {
+    const std::size_t pred_offset = static_cast<std::size_t>(prev_token) * rank;
+    for (std::uint32_t r = 0; r < rank; ++r) {
+      q[r] += pred_codebook[pred_offset + r];
+    }
+  }
+
+  std::vector<std::pair<std::uint32_t, float>> candidates;
+  candidates.reserve(vocab_size);
+
+  for (std::uint32_t v = 0; v < vocab_size; ++v) {
+    double dot = 0.0;
+    const std::size_t succ_offset = static_cast<std::size_t>(v) * rank;
+    for (std::uint32_t r = 0; r < rank; ++r) {
+      dot += static_cast<double>(q[r]) * static_cast<double>(succ_codebook[succ_offset + r]);
+    }
+    candidates.emplace_back(v, static_cast<float>(dot));
+  }
+
+  const std::size_t k = std::min<std::size_t>(top_k, candidates.size());
+  std::partial_sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(k),
+                    candidates.end(),
+                    [](const auto& a, const auto& b) { return a.second > b.second; });
+  candidates.resize(k);
+  return candidates;
+}
+
+std::expected<std::uint32_t, std::string> MapDrafterToTargetVocab(
+    std::uint32_t draft_token, std::uint32_t draft_vocab_size, std::uint32_t target_vocab_size,
+    std::span<const std::uint32_t> vocab_map) {
+  if (draft_token >= draft_vocab_size) {
+    return std::unexpected(
+        std::format("draft token {} exceeds draft vocab size {}", draft_token, draft_vocab_size));
+  }
+  if (!vocab_map.empty()) {
+    if (draft_token >= vocab_map.size()) {
+      return std::unexpected(
+          std::format("draft token {} out of vocab_map range {}", draft_token, vocab_map.size()));
+    }
+    const std::uint32_t mapped = vocab_map[draft_token];
+    if (mapped >= target_vocab_size) {
+      return std::unexpected(
+          std::format("mapped token {} exceeds target vocab size {}", mapped, target_vocab_size));
+    }
+    return mapped;
+  }
+  if (draft_token >= target_vocab_size) {
+    return std::unexpected(
+        std::format("draft token {} exceeds target vocab size {}", draft_token, target_vocab_size));
+  }
+  return draft_token;
+}
+
+std::vector<float> ComputeMtpStageLogits(std::span<const float> hidden_state,
+                                         std::span<const float> norm_weight,
+                                         std::span<const float> head_weight,
+                                         std::uint32_t hidden_size, std::uint32_t vocab_size,
+                                         float eps) {
+  if (hidden_size == 0 || vocab_size == 0) return {};
+  if (hidden_state.size() < hidden_size) return {};
+  if (head_weight.size() < static_cast<std::size_t>(vocab_size) * hidden_size) return {};
+
+  auto norm_h = ComputeRmsNorm(hidden_state.subspan(0, hidden_size), norm_weight, eps);
+  std::vector<float> logits(vocab_size, 0.0f);
+
+  for (std::uint32_t v = 0; v < vocab_size; ++v) {
+    double dot = 0.0;
+    const std::size_t head_offset = static_cast<std::size_t>(v) * hidden_size;
+    for (std::uint32_t j = 0; j < hidden_size; ++j) {
+      dot += static_cast<double>(head_weight[head_offset + j]) * static_cast<double>(norm_h[j]);
+    }
+    logits[v] = static_cast<float>(dot);
+  }
+
+  return logits;
+}
+
+std::expected<void, std::string> VerifyDrafterTargetAlignment(const DrafterConfigInfo& drafter,
+                                                              std::uint32_t target_hidden_size,
+                                                              std::uint32_t target_num_layers,
+                                                              std::uint32_t target_vocab_size) {
+  if (drafter.backbone_hidden_size > 0 && drafter.backbone_hidden_size != target_hidden_size) {
+    return std::unexpected(
+        std::format("drafter backbone_hidden_size {} does not match target hidden_size {}",
+                    drafter.backbone_hidden_size, target_hidden_size));
+  }
+
+  if (drafter.family == DrafterFamilyKind::kEagle3 ||
+      drafter.family == DrafterFamilyKind::kDFlash ||
+      drafter.family == DrafterFamilyKind::kDFlash2 ||
+      drafter.family == DrafterFamilyKind::kDFlashLaguna ||
+      drafter.family == DrafterFamilyKind::kMuseGlimmerAssistant) {
+    if (drafter.hidden_size != target_hidden_size) {
+      return std::unexpected(
+          std::format("drafter hidden_size {} does not match target hidden_size {}",
+                      drafter.hidden_size, target_hidden_size));
+    }
+  }
+
+  for (const auto layer : drafter.target_layer_ids) {
+    if (layer >= target_num_layers) {
+      return std::unexpected(std::format(
+          "drafter target layer index {} exceeds target layer count {}", layer, target_num_layers));
+    }
+  }
+
+  if (drafter.draft_vocab_size > 0 && drafter.draft_vocab_size > target_vocab_size) {
+    return std::unexpected(std::format("drafter draft_vocab_size {} exceeds target_vocab_size {}",
+                                       drafter.draft_vocab_size, target_vocab_size));
+  }
+
+  return {};
+}
+
+}  // namespace llmp::model
