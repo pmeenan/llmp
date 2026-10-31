@@ -1195,7 +1195,7 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
       checked with OpenCode, the named client on this route. The
       Responses route, and with it Codex, stays M5's; Messages moves with
       the next item; strict tool arguments stay M7's constrained output.
-- [ ] **Messages route and the Claude Code profile** (moved from M5 by the
+- [x] **Messages route and the Claude Code profile** (moved from M5 by the
       owner, 2026-10-20), on the same front door and the tool-call engine
       above, as [client-api-baseline.md](client-api-baseline.md#messages)
       specifies them:
@@ -1235,17 +1235,7 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
       - the protocol's error shapes and wording with `retry-after` and
         `x-should-retry` (D-045), inside D-097's listener and intake
         bounds.
-
-      Done when a pinned Claude Code build, with the pinned profile's
-      settings, completes an agentic session with tool use against a served
-      LLM, in the shape of Flare's coding-client test (isolated settings
-      sources, an empty strict MCP config and a fixed tool list, normal and
-      `--bare`): it fixes a seeded bug in a temporary repository, the test
-      passes, the test file is untouched and a tool call ran; OpenCode runs
-      the same task on the chat route
-      ([Flare](flare-assessment.md#5-tool-calls-and-the-messages-profile)). M5 keeps the Responses
-      route, the rest of D-045's front-door rules and its acceptance, which
-      re-verifies Messages.
+      ([Results and provenance](experiments/m35-messages-route/README.md))
 - [ ] **Shared-prefix reuse across conversations, minimal** (moved from
       M6 by the owner, 2026-10-20): a new conversation whose rendered
       tokens begin with a retained boundary's (the renderer-reported end of

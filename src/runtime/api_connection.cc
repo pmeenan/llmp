@@ -216,6 +216,9 @@ void Server::Refuse(Connection& c, const Error& error, std::vector<std::string> 
     c.close_after = true;
     auto channel = std::make_shared<Channel>();
     channel->connection = c.id;
+    if (c.request.path == "/v1/messages" || c.request.path == "/v1/messages/count_tokens") {
+      channel->encoder = StreamEncoder(StreamRoute::kMessages);
+    }
     channel->http10 = c.request.http10;
     channel->idle_timeout = std::chrono::duration_cast<std::chrono::seconds>(options_.idle_timeout);
     c.channel = std::move(channel);
@@ -504,10 +507,17 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
     }
     return std::nullopt;
   }
-  if (request.path != "/v1/chat/completions" && request.path != "/v1/completions") {
+  if (request.path == "/v1/messages" || request.path == "/v1/messages/count_tokens") {
+    if (const std::string* version = request.Find("anthropic-version");
+        version != nullptr && version->empty()) {
+      return refuse(Refusal(400, "anthropic-version header must not be empty"));
+    }
+  }
+  if (request.path != "/v1/chat/completions" && request.path != "/v1/completions" &&
+      request.path != "/v1/messages" && request.path != "/v1/messages/count_tokens") {
     return refuse(Refusal(404,
                           "no such route; this runtime serves /v1/chat/completions, "
-                          "/v1/completions and /v1/models"));
+                          "/v1/completions, /v1/messages and /v1/models"));
   }
   if (request.method != "POST") {
     return method_not_allowed("POST");
@@ -570,8 +580,11 @@ void Server::OnRequest(Connection& c, http::Request request) {
     answer(ignored_.Json());
     return;
   }
+  const bool anthropic_client =
+      request.Find("anthropic-version") != nullptr || request.Find("x-api-key") != nullptr;
   if (request.path == "/v1/models") {
-    answer(ModelsJson(models_, created_));
+    answer(anthropic_client ? AnthropicModelsJson(models_, created_)
+                            : ModelsJson(models_, created_));
     return;
   }
   if (request.path.starts_with("/v1/models/")) {
@@ -581,17 +594,29 @@ void Server::OnRequest(Connection& c, http::Request request) {
       Refuse(c, Refusal(404, "The model does not exist", "model_not_found"));
       return;
     }
-    answer(ModelJson(*it, created_));
+    answer(anthropic_client ? AnthropicModelJson(*it, created_) : ModelJson(*it, created_));
     return;
   }
-  // Both current routes use the Chat Completions stream shape. Messages
-  // selects its encoder here when its request/response contract is implemented.
-  channel->encoder = StreamEncoder(StreamRoute::kChatCompletions);
   const bool literal_route = request.path == "/v1/completions";
+  const bool messages_route = request.path == "/v1/messages";
+  const bool count_tokens_route = request.path == "/v1/messages/count_tokens";
+  if (messages_route || count_tokens_route) {
+    channel->encoder = StreamEncoder(StreamRoute::kMessages);
+    if (messages_route) {
+      channel->id.replace(0, 9, "msg_");
+    }
+  } else {
+    channel->encoder = StreamEncoder(StreamRoute::kChatCompletions);
+    if (literal_route) {
+      channel->id.replace(0, 9, "cmpl-");
+    }
+  }
   auto parse = std::make_unique<Parse>();
   parse->connection = c.id;
   parse->channel = channel;
   parse->literal_route = literal_route;
+  parse->messages_route = messages_route;
+  parse->count_tokens_route = count_tokens_route;
   parse->body = std::move(request.body);
   parse->body_charge = std::move(body_charge);
   // A large body is parsed on the parse thread, so this thread goes on
@@ -788,6 +813,8 @@ void Server::RetryBody(Connection& c) {
 void Server::OnParsed(Connection& c, Parse& parse) {
   const std::shared_ptr<Channel>& channel = parse.channel;
   const bool literal_route = parse.literal_route;
+  const bool messages_route = parse.messages_route;
+  const bool count_tokens_route = parse.count_tokens_route;
   std::expected<ChatRequest, Error>& parsed = parse.parsed;
   std::optional<CompletionRequest>& literal = parse.literal;
   if (!parsed) {
@@ -877,6 +904,8 @@ void Server::OnParsed(Connection& c, Parse& parse) {
       pending.channel = channel;
       pending.request = std::move(*parsed);
       pending.literal = std::move(literal);
+      pending.messages_route = messages_route;
+      pending.count_tokens_route = count_tokens_route;
       pending.charge = std::move(parse.request_charge);
       queue_.push_back(std::move(pending));
       ++enqueued_;

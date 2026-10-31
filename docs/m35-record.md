@@ -850,6 +850,26 @@ Implemented token-keyed row read-ahead and device-keyed row delivery from `docs/
 - Measured direct-I/O read latencies on Spark GB10 (`UringStorage`): decode (1 token, 16 lookups) = 32.2 µs; decode draft (4 tokens, 64 lookups) = 210.0 µs; prefill (64 tokens, 1024 lookups) = 2.47 ms; prefill (256 tokens, 4096 lookups) = 1.20 ms.
 - Verified natively on `spark` (`spark-c4e2`) across all 13 tests in `tests/unit/ple_rows_test.cc`.
 
+## Messages route and Claude Code profile (2026-10-31)
+
+Implemented the Anthropic Messages route and Claude Code client profile on the runtime front door
+([details](experiments/m35-messages-route/README.md), prospective protocol
+`/tmp/protocol-m35-messages-route.md`, SHA-256 `ea4e6615332ceab62d7181dd93f329855179d4954f9534797107fd1b807a00a9`):
+- `POST /v1/messages` request parsing (`ParseMessagesRequest` in `src/runtime/api.{h,cc}`):
+  - Top-level `system` strings and text block arrays parsed into leading `Role::kSystem` messages.
+  - Standalone `x-anthropic-billing-header:` attribution blocks on block 0 of an array are stripped so that shared-prefix caching excludes per-conversation fingerprinting; merged blocks or later entries are retained intact.
+  - User and assistant messages parsed into structured content parts; `tool_use` and `tool_result` blocks linked by `tool_use_id` and normalized to `Role::kTool`. Unverified `thinking` blocks in assistant history rejected with 400 naming `"bound to a different conversation"`.
+  - Tools and tool choice (`auto`, `none`, `any`, `tool`) parsed into `chat::ToolRequest`.
+  - Claude Code default fields: `thinking` (other than `{type: "disabled"}`) rejected naming `"thinking"`; `context_management` accepted for `clear_thinking_20251015` with `keep: "all"` and otherwise rejected naming `"context_management"`; `output_config.effort` mapped to `ChatRequest::reasoning_effort` and checked via trial render against the model template, rejecting unsupported effort naming `"output_config"`; `cache_control` advisory markers accepted and ignored.
+- Responses, token counting, and discovery:
+  - Non-streaming `MessageJson` and `MessageJsonBytes` producing the Anthropic message envelope with `stop_reason` and truthful usage (`input_tokens = prompt_tokens - cached_tokens`, `cache_creation_input_tokens = 0`, `cache_read_input_tokens = cached_tokens`, `output_tokens = completion_tokens`).
+  - Streaming on `POST /v1/messages` wired to `StreamEncoder(StreamRoute::kMessages)` with `message_start`, `content_block_start`, `content_block_delta` (`text_delta`, `input_json_delta`), `content_block_stop`, `message_delta`, `message_stop`, and `: ping` keepalives during queues and swaps.
+  - `POST /v1/messages/count_tokens` counting tokens from the model's own tokenizer and chat template (`Backend::CountTokens`) without decode or GPU weight residency, returning `{"input_tokens": N}` with `Phase::kIdle`.
+  - `GET /v1/models` and `GET /v1/models/{id}` returning the Anthropic model list and model shapes when `anthropic-version` or `x-api-key` is present, carrying `display_name` and `description`.
+  - Protocol-shaped error responses (`{"type":"error","error":{"type":...,"message":...}}`) on `/v1/messages` and `/v1/messages/count_tokens`, with `Retry-After: 10` and `x-should-retry: true` on 429/503.
+- Verification:
+  - 14 focused unit and server integration tests in `tests/unit/api_test.cc` covering request parsing, attribution stripping, tool conversion, default field handling, truthful usage calculation, Anthropic model discovery shapes, and live HTTP `POST /v1/messages`, `POST /v1/messages/count_tokens`, SSE streaming, and error envelopes.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

@@ -126,6 +126,36 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     return;
   }
   Recovered(recovered);
+  if (pending.count_tokens_route) {
+    auto tokens = backend_.CountTokens(pending.request);
+    int status = 200;
+    std::string body;
+    if (tokens) {
+      body = std::format(R"({{"input_tokens":{}}})", *tokens);
+    } else {
+      status = tokens.error().status;
+      body = channel.encoder.ErrorBody(tokens.error());
+    }
+    {
+      const std::scoped_lock lock(mutex_);
+      blocked_ = false;
+      std::erase(running_, pending.channel);
+      channel.PutHead(status, server_detail::kJson, body.size());
+      channel.PutBody(body);
+      channel.PutEnd();
+      if (!channel.dirty) {
+        channel.dirty = true;
+        dirty_.push_back(channel.connection);
+      }
+    }
+    WakeIo();
+    Log(std::format("request {}: {} {} (count_tokens), {} tokens, {:.3f} s",
+                    channel.id, pending.request.model, status, tokens ? *tokens : 0,
+                    Seconds(Clock::now() - started)));
+    backend_.AfterResponse();
+    Progress(Phase::kIdle, 0);
+    return;
+  }
   Stream stream(*this, pending, wake_fd, on_wake, started);
   std::expected<Completion, Error> result;
   if (pending.literal) {
@@ -328,6 +358,9 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
     return Policy::Look(
         queue_, model, [](const Pending& p) -> std::string_view { return p.request.model; },
         [&](const Pending& head) {
+          if (head.count_tokens_route) {
+            return false;
+          }
           return cooperative.Supports({.options = head.request,
                                        .literal = head.literal ? &*head.literal : nullptr,
                                        .resume = head.resume.get()});
@@ -676,7 +709,8 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
       }
     }
     if (replacement) {
-      if (cooperative.Supports({.options = replacement->request,
+      if (!replacement->count_tokens_route &&
+          cooperative.Supports({.options = replacement->request,
                                 .literal = replacement->literal ? &*replacement->literal : nullptr,
                                 .resume = replacement->resume.get()})) {
         auto ran = ServeCooperative(std::move(*replacement), cooperative, wake_fd, on_wake, true);
@@ -762,7 +796,7 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
         queue_.pop_front();
         ++dispatching_;
       }
-      if (cooperative != nullptr &&
+      if (cooperative != nullptr && !next->count_tokens_route &&
           cooperative->Supports({.options = next->request,
                                  .literal = next->literal ? &*next->literal : nullptr,
                                  .resume = next->resume.get()})) {

@@ -184,6 +184,7 @@ struct ChatRequest {
   std::shared_ptr<const StopMatcher> stop;
   bool stream = false;
   bool include_usage = false;
+  std::optional<std::string> reasoning_effort;
   // The unknown fields' names, each once, at most kMaxIgnoredPerRequest:
   // "x" at the top, "messages[].x", "messages[].content[].x",
   // "stream_options.x"; a name cut to kMaxIgnoredNameBytes at a character.
@@ -220,6 +221,9 @@ struct CompletionRequest {
 // whole pool, else 503) before the work.
 std::expected<ChatRequest, Error> ParseChatRequest(std::string_view body,
                                                    RequestMemory* memory = nullptr);
+std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body,
+                                                       RequestMemory* memory = nullptr,
+                                                       bool require_max_tokens = true);
 std::expected<CompletionRequest, Error> ParseCompletionRequest(std::string_view body,
                                                                RequestMemory* memory = nullptr);
 
@@ -323,6 +327,13 @@ std::string CompletionJson(std::string_view id, std::int64_t created, std::strin
                            std::string_view content, std::optional<std::string_view> reasoning,
                            Finish finish, const Usage& usage,
                            std::span<const chat::ToolUsePart> calls = {});
+// Anthropic Messages non-streaming envelope.
+std::optional<std::size_t> MessageJsonBytes(std::string_view id, std::string_view model,
+                                            std::string_view content,
+                                            std::span<const chat::ToolUsePart> calls = {});
+std::string MessageJson(std::string_view id, std::string_view model, std::string_view content,
+                        Finish finish, const Usage& usage,
+                        std::span<const chat::ToolUsePart> calls = {});
 // Legacy OpenAI arrays and the vLLM prompt_logprobs extension. The result's
 // scores come from the natural target distribution, before sampling filters.
 // The body is at most `max_bytes` (the request memory's capacity).
@@ -349,9 +360,13 @@ struct ModelInfo {
   // (runtime/intake_limits.h RenderBytes; 0: unknown): a request whose text
   // is longer is refused before it is queued (D-102).
   std::uint64_t render_bytes = 0;
+  std::string display_name = {};
+  std::string description = {};
 };
 std::string ModelJson(const ModelInfo& model, std::int64_t created);
 std::string ModelsJson(const std::vector<ModelInfo>& models, std::int64_t created);
+std::string AnthropicModelJson(const ModelInfo& model, std::int64_t created);
+std::string AnthropicModelsJson(const std::vector<ModelInfo>& models, std::int64_t created);
 
 // The generated text on its way out: the reasoning (before the template's
 // end-of-reasoning marker) and the answer, with the request's stop strings

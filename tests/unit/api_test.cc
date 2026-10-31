@@ -1194,6 +1194,353 @@ TEST(ApiJson, ShapesParseBack) {
               HasSubstr(R"("delta":{},"logprobs":null,"finish_reason":"stop")"));
 }
 
+TEST(MessagesRequest, ParsesSimpleUserMessageAndOptions) {
+  const std::string body = R"({
+    "model": "claude-3-5-sonnet",
+    "max_tokens": 1024,
+    "temperature": 0.7,
+    "top_p": 0.9,
+    "top_k": 40,
+    "stop_sequences": ["\n\nHuman:", "END"],
+    "messages": [{"role": "user", "content": "Hello Claude"}]
+  })";
+  auto req = api::ParseMessagesRequest(body);
+  ASSERT_TRUE(req.has_value()) << req.error().message;
+  EXPECT_EQ(req->model, "claude-3-5-sonnet");
+  EXPECT_EQ(req->max_tokens, 1024);
+  EXPECT_DOUBLE_EQ(req->temperature, 0.7);
+  EXPECT_DOUBLE_EQ(req->top_p, 0.9);
+  EXPECT_EQ(req->top_k, 40U);
+  ASSERT_EQ(req->messages.size(), 1U);
+  EXPECT_EQ(req->messages[0].role, api::Role::kUser);
+  EXPECT_EQ(req->messages[0].content.text().value(), "Hello Claude");
+  ASSERT_NE(req->stop, nullptr);
+  EXPECT_EQ(req->stop->count(), 2U);
+  EXPECT_EQ(req->stop->longest(), 8U);
+}
+
+TEST(MessagesRequest, HandlesSystemStringAndBlocksWithAttributionStripping) {
+  // 1. Simple system string
+  const std::string str_body = R"({
+    "model": "m",
+    "max_tokens": 10,
+    "system": "You are a coding assistant",
+    "messages": [{"role": "user", "content": "hi"}]
+  })";
+  auto req1 = api::ParseMessagesRequest(str_body);
+  ASSERT_TRUE(req1.has_value());
+  ASSERT_EQ(req1->messages.size(), 2U);
+  EXPECT_EQ(req1->messages[0].role, api::Role::kSystem);
+  EXPECT_EQ(req1->messages[0].content.text().value(), "You are a coding assistant");
+  EXPECT_EQ(req1->messages[1].role, api::Role::kUser);
+
+  // 2. Standalone attribution block at index 0 is stripped
+  const std::string attrib_body = R"({
+    "model": "m",
+    "max_tokens": 10,
+    "system": [
+      {"type": "text", "text": "x-anthropic-billing-header: cc-attribution-123\r\n"},
+      {"type": "text", "text": "System prompt"}
+    ],
+    "messages": [{"role": "user", "content": "hi"}]
+  })";
+  auto req2 = api::ParseMessagesRequest(attrib_body);
+  ASSERT_TRUE(req2.has_value());
+  ASSERT_EQ(req2->messages.size(), 2U);
+  EXPECT_EQ(req2->messages[0].role, api::Role::kSystem);
+  EXPECT_EQ(req2->messages[0].content.text().value(), "System prompt");
+
+  // 3. Merged attribution block (has non-whitespace text after newline) is retained
+  const std::string merged_body = R"({
+    "model": "m",
+    "max_tokens": 10,
+    "system": [
+      {"type": "text", "text": "x-anthropic-billing-header: cc-123\nMerged instruction"}
+    ],
+    "messages": [{"role": "user", "content": "hi"}]
+  })";
+  auto req3 = api::ParseMessagesRequest(merged_body);
+  ASSERT_TRUE(req3.has_value());
+  ASSERT_EQ(req3->messages.size(), 2U);
+  EXPECT_EQ(req3->messages[0].role, api::Role::kSystem);
+  EXPECT_EQ(req3->messages[0].content.text().value(),
+            "x-anthropic-billing-header: cc-123\nMerged instruction");
+
+  // 4. Attribution block at index > 0 is retained
+  const std::string later_body = R"({
+    "model": "m",
+    "max_tokens": 10,
+    "system": [
+      {"type": "text", "text": "First system prompt"},
+      {"type": "text", "text": "x-anthropic-billing-header: cc-later\r\n"}
+    ],
+    "messages": [{"role": "user", "content": "hi"}]
+  })";
+  auto req4 = api::ParseMessagesRequest(later_body);
+  ASSERT_TRUE(req4.has_value());
+  ASSERT_EQ(req4->messages.size(), 3U);
+  EXPECT_EQ(req4->messages[0].content.text().value(), "First system prompt");
+  EXPECT_EQ(req4->messages[1].content.text().value(), "x-anthropic-billing-header: cc-later\r\n");
+}
+
+TEST(MessagesRequest, ParsesToolsAndToolChoice) {
+  const std::string body = R"({
+    "model": "m",
+    "max_tokens": 100,
+    "tools": [{
+      "name": "lookup",
+      "description": "Look up an entry",
+      "input_schema": {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"]
+      }
+    }],
+    "tool_choice": {"type": "tool", "name": "lookup"},
+    "messages": [{"role": "user", "content": "find x"}]
+  })";
+  auto req = api::ParseMessagesRequest(body);
+  ASSERT_TRUE(req.has_value()) << req.error().message;
+  ASSERT_NE(req->tools, nullptr);
+  EXPECT_EQ(req->tools->request.size(), 1U);
+  EXPECT_EQ(req->tools->request.choice().kind, llmp::chat::ToolChoiceKind::kNamed);
+  EXPECT_EQ(req->tools->request.choice().name, "lookup");
+}
+
+TEST(MessagesRequest, ParsesToolUseAndToolResultConversation) {
+  const std::string body = R"({
+    "model": "m",
+    "max_tokens": 100,
+    "messages": [
+      {"role": "user", "content": "calculate 2+2"},
+      {
+        "role": "assistant",
+        "content": [
+          {"type": "text", "text": "Let me calculate that."},
+          {"type": "tool_use", "id": "call_1", "name": "calc", "input": {"expr": "2+2"}}
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {"type": "tool_result", "tool_use_id": "call_1", "content": "4"}
+        ]
+      }
+    ]
+  })";
+  auto req = api::ParseMessagesRequest(body);
+  ASSERT_TRUE(req.has_value()) << req.error().message;
+  ASSERT_EQ(req->messages.size(), 3U);
+  EXPECT_EQ(req->messages[0].role, api::Role::kUser);
+  EXPECT_EQ(req->messages[1].role, api::Role::kAssistant);
+  EXPECT_EQ(req->messages[2].role, api::Role::kTool);
+  const auto* parts = req->messages[2].content.parts();
+  ASSERT_NE(parts, nullptr);
+  ASSERT_EQ(parts->size(), 1U);
+  EXPECT_EQ(std::get<llmp::chat::ToolResultPart>((*parts)[0]).tool_use_id, "call_1");
+  EXPECT_EQ(std::get<llmp::chat::ToolResultPart>((*parts)[0]).text, "4");
+}
+
+TEST(MessagesRequest, RejectsAssistantThinkingBlocksWithBoundError) {
+  const std::string body = R"({
+    "model": "m",
+    "max_tokens": 100,
+    "messages": [
+      {"role": "user", "content": "hi"},
+      {
+        "role": "assistant",
+        "content": [
+          {"type": "thinking", "thinking": "pondering...", "signature": "sig123"},
+          {"type": "text", "text": "hello"}
+        ]
+      },
+      {"role": "user", "content": "again"}
+    ]
+  })";
+  auto req = api::ParseMessagesRequest(body);
+  ASSERT_FALSE(req.has_value());
+  EXPECT_EQ(req.error().status, 400);
+  EXPECT_THAT(req.error().message, HasSubstr("bound to a different conversation"));
+}
+
+TEST(MessagesRequest, HandlesClaudeCodeDefaultFields) {
+  // 1. thinking: {type: "disabled"} is accepted
+  const std::string disabled_thinking = R"({
+    "model": "m",
+    "max_tokens": 10,
+    "thinking": {"type": "disabled"},
+    "messages": [{"role": "user", "content": "hi"}]
+  })";
+  EXPECT_TRUE(api::ParseMessagesRequest(disabled_thinking).has_value());
+
+  // 2. thinking enabled or budget is rejected with error naming thinking
+  const std::string enabled_thinking = R"({
+    "model": "m",
+    "max_tokens": 10,
+    "thinking": {"type": "enabled", "budget_tokens": 1024},
+    "messages": [{"role": "user", "content": "hi"}]
+  })";
+  auto err1 = api::ParseMessagesRequest(enabled_thinking);
+  ASSERT_FALSE(err1.has_value());
+  EXPECT_EQ(err1.error().status, 400);
+  EXPECT_THAT(err1.error().message, HasSubstr("thinking"));
+
+  // 3. context_management: clear_thinking_20251015 keep: all is accepted
+  const std::string cm_ok = R"({
+    "model": "m",
+    "max_tokens": 10,
+    "context_management": {
+      "edits": [{"type": "clear_thinking_20251015", "keep": "all"}]
+    },
+    "messages": [{"role": "user", "content": "hi"}]
+  })";
+  EXPECT_TRUE(api::ParseMessagesRequest(cm_ok).has_value());
+
+  // 4. context_management with other edits rejected
+  const std::string cm_bad = R"({
+    "model": "m",
+    "max_tokens": 10,
+    "context_management": {
+      "edits": [{"type": "clear_thinking_20251015", "keep": "last"}]
+    },
+    "messages": [{"role": "user", "content": "hi"}]
+  })";
+  auto err2 = api::ParseMessagesRequest(cm_bad);
+  ASSERT_FALSE(err2.has_value());
+  EXPECT_EQ(err2.error().status, 400);
+  EXPECT_THAT(err2.error().message, HasSubstr("context_management"));
+
+  // 5. output_config.effort is mapped to reasoning_effort
+  const std::string oc_ok = R"({
+    "model": "m",
+    "max_tokens": 10,
+    "output_config": {"effort": "high"},
+    "messages": [{"role": "user", "content": "hi"}]
+  })";
+  auto req_oc = api::ParseMessagesRequest(oc_ok);
+  ASSERT_TRUE(req_oc.has_value());
+  EXPECT_EQ(req_oc->reasoning_effort.value_or(""), "high");
+
+  // 6. output_config with unsupported fields is rejected
+  const std::string oc_bad = R"({
+    "model": "m",
+    "max_tokens": 10,
+    "output_config": {"effort": "high", "extra": 1},
+    "messages": [{"role": "user", "content": "hi"}]
+  })";
+  auto err3 = api::ParseMessagesRequest(oc_bad);
+  ASSERT_FALSE(err3.has_value());
+  EXPECT_EQ(err3.error().status, 400);
+  EXPECT_THAT(err3.error().message, HasSubstr("output_config"));
+
+  // 7. cache_control markers accepted as advisory
+  const std::string cc_ok = R"({
+    "model": "m",
+    "max_tokens": 10,
+    "system": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}],
+    "messages": [
+      {
+        "role": "user",
+        "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}],
+        "cache_control": {"type": "ephemeral"}
+      }
+    ]
+  })";
+  EXPECT_TRUE(api::ParseMessagesRequest(cc_ok).has_value());
+}
+
+TEST(MessagesRequest, EnforcesRoleSequenceAndLastMessage) {
+  // Last message assistant is rejected
+  const std::string last_asst = R"({
+    "model": "m",
+    "max_tokens": 10,
+    "messages": [
+      {"role": "user", "content": "hi"},
+      {"role": "assistant", "content": "hello"}
+    ]
+  })";
+  auto err1 = api::ParseMessagesRequest(last_asst);
+  ASSERT_FALSE(err1.has_value());
+  EXPECT_EQ(err1.error().status, 400);
+
+  // User turn with tool_use is rejected
+  const std::string user_tool_use = R"({
+    "model": "m",
+    "max_tokens": 10,
+    "messages": [
+      {"role": "user", "content": [{"type": "tool_use", "id": "1", "name": "a", "input": {}}]}
+    ]
+  })";
+  auto err2 = api::ParseMessagesRequest(user_tool_use);
+  ASSERT_FALSE(err2.has_value());
+  EXPECT_EQ(err2.error().status, 400);
+
+  // require_max_tokens=false allows omitting max_tokens
+  const std::string no_max_tokens = R"({
+    "model": "m",
+    "messages": [{"role": "user", "content": "hi"}]
+  })";
+  auto count_req = api::ParseMessagesRequest(no_max_tokens, nullptr, false);
+  EXPECT_TRUE(count_req.has_value());
+  auto chat_req = api::ParseMessagesRequest(no_max_tokens, nullptr, true);
+  EXPECT_FALSE(chat_req.has_value());
+}
+
+TEST(MessageJson, FormatsEnvelopeWithTruthfulUsageAndToolCalls) {
+  const api::Usage usage{.prompt_tokens = 50, .completion_tokens = 20, .cached_tokens = 15};
+  const std::vector<llmp::chat::ToolUsePart> tools = {
+      {.id = "call_1", .name = "search", .input_json = R"({"q":"abc"})"}};
+  const std::string json = api::MessageJson(
+      "msg_123", "claude-3", "Here is your answer", api::Finish::kToolCalls, usage, tools);
+  auto doc = json::Parse(json);
+  ASSERT_TRUE(doc.has_value()) << json;
+  EXPECT_EQ(In(doc->root(), {"id"}).string(), "msg_123");
+  EXPECT_EQ(In(doc->root(), {"type"}).string(), "message");
+  EXPECT_EQ(In(doc->root(), {"role"}).string(), "assistant");
+  EXPECT_EQ(In(doc->root(), {"stop_reason"}).string(), "tool_use");
+
+  // Verify truthful usage calculation
+  EXPECT_EQ(In(doc->root(), {"usage", "input_tokens"}).int64(), 35);
+  EXPECT_EQ(In(doc->root(), {"usage", "cache_creation_input_tokens"}).int64(), 0);
+  EXPECT_EQ(In(doc->root(), {"usage", "cache_read_input_tokens"}).int64(), 15);
+  EXPECT_EQ(In(doc->root(), {"usage", "output_tokens"}).int64(), 20);
+
+  // Content array has text block followed by tool_use block
+  const json::Value content = In(doc->root(), {"content"});
+  ASSERT_EQ(content.size(), 2U);
+  EXPECT_EQ(In(content.at(0), {"type"}).string(), "text");
+  EXPECT_EQ(In(content.at(0), {"text"}).string(), "Here is your answer");
+  EXPECT_EQ(In(content.at(1), {"type"}).string(), "tool_use");
+  EXPECT_EQ(In(content.at(1), {"id"}).string(), "call_1");
+  EXPECT_EQ(In(content.at(1), {"name"}).string(), "search");
+  EXPECT_EQ(In(content.at(1), {"input", "q"}).string(), "abc");
+}
+
+TEST(AnthropicModelsJson, ShapesParseBack) {
+  const std::vector<api::ModelInfo> models = {
+      {.name = "alpha", .chat = true, .context = 100, .render_bytes = 0,
+       .display_name = "Alpha 1", .description = "Alpha model"},
+      {.name = "beta", .chat = true, .context = 50, .render_bytes = 0,
+       .display_name = {}, .description = {}}};
+  const std::string single = api::AnthropicModelJson(models[0], 12345);
+  auto doc_single = json::Parse(single);
+  ASSERT_TRUE(doc_single.has_value()) << single;
+  EXPECT_EQ(In(doc_single->root(), {"id"}).string(), "alpha");
+  EXPECT_EQ(In(doc_single->root(), {"type"}).string(), "model");
+  EXPECT_EQ(In(doc_single->root(), {"display_name"}).string(), "Alpha 1");
+
+  const std::string list = api::AnthropicModelsJson(models, 12345);
+  auto doc_list = json::Parse(list);
+  ASSERT_TRUE(doc_list.has_value()) << list;
+  EXPECT_EQ(In(doc_list->root(), {"has_more"}).boolean(), false);
+  EXPECT_EQ(In(doc_list->root(), {"first_id"}).string(), "alpha");
+  EXPECT_EQ(In(doc_list->root(), {"last_id"}).string(), "beta");
+  const json::Value data = In(doc_list->root(), {"data"});
+  ASSERT_EQ(data.size(), 2U);
+  EXPECT_EQ(In(data.at(0), {"id"}).string(), "alpha");
+  EXPECT_EQ(In(data.at(1), {"id"}).string(), "beta");
+}
+
 TEST(ApiHost, OnlyLoopbackNames) {
   for (const std::string_view ok : {"localhost", "localhost:8114", "127.0.0.1", "127.0.0.1:8114",
                                     "127.9.9.9:1", "[::1]", "[::1]:8114", "LocalHost:8114"}) {
@@ -1448,9 +1795,40 @@ TEST(ApiServerTest, PeerIsLoopbackIdentifiesLoopbackAddresses) {
 class FakeBackend final : public api::Backend {
  public:
   std::vector<api::ModelInfo> Models() const override {
-    return {{.name = "alpha", .chat = true, .context = 100, .render_bytes = 0},
-            {.name = "image", .chat = false, .context = 0, .render_bytes = 0},
-            {.name = "tiny", .chat = true, .context = 16, .render_bytes = 128}};
+    return {{.name = "alpha",
+             .chat = true,
+             .context = 100,
+             .render_bytes = 0,
+             .display_name = "Alpha Model",
+             .description = "A fast test model"},
+            {.name = "image",
+             .chat = false,
+             .context = 0,
+             .render_bytes = 0,
+             .display_name = {},
+             .description = {}},
+            {.name = "tiny",
+             .chat = true,
+             .context = 16,
+             .render_bytes = 128,
+             .display_name = {},
+             .description = {}}};
+  }
+  std::expected<std::uint32_t, api::Error> CountTokens(
+      const api::ChatRequest& request) override {
+    ++count_tokens_calls;
+    if (request.model == "fail") {
+      return std::unexpected(api::Error{.status = 400,
+                                        .type = "invalid_request_error",
+                                        .message = "counting failed",
+                                        .param = "messages",
+                                        .code = "count_failed"});
+    }
+    std::uint32_t tokens = 0;
+    for (const auto& m : request.messages) {
+      tokens += static_cast<std::uint32_t>(m.content.PayloadBytes());
+    }
+    return tokens;
   }
   std::expected<api::Completion, api::Error> Complete(const api::ChatRequest& request,
                                                       api::Exchange& exchange) override {
@@ -1666,6 +2044,7 @@ class FakeBackend final : public api::Backend {
   static constexpr int kPourPieces = 8192;
   std::atomic<unsigned> literal_calls{0};
   std::atomic<unsigned> chat_calls{0};
+  std::atomic<unsigned> count_tokens_calls{0};
   std::atomic<unsigned> yields{0};
   std::atomic<unsigned> resumes{0};
   std::atomic<bool> fail_release_working_set{false};
@@ -2163,6 +2542,20 @@ class ServerTest : public ::testing::Test {
         "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
         "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
         body.size(), body);
+  }
+
+  static std::string PostMessages(std::string_view body, std::string_view extra = "") {
+    return std::format(
+        "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: "
+        "application/json\r\n{}Content-Length: {}\r\n\r\n{}",
+        extra, body.size(), body);
+  }
+
+  static std::string PostCountTokens(std::string_view body, std::string_view extra = "") {
+    return std::format(
+        "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: "
+        "application/json\r\n{}Content-Length: {}\r\n\r\n{}",
+        extra, body.size(), body);
   }
 
   static std::string Chat(std::string_view text, std::string_view fields = "",
@@ -5033,6 +5426,107 @@ TEST_F(ServerTest, CooperativeRefusedIntakeCannotStarveAnExistingDecode) {
   EXPECT_LE(cooperative_->rejections_between_units.load(), api::kMaxActiveRequests);
   EXPECT_EQ(backend_.chat_calls.load(), 0U);
   EXPECT_FALSE(cooperative_->early_destruction.load());
+}
+
+TEST_F(ServerTest, AnswersAnAnthropicMessage) {
+  const std::string body = R"({
+    "model": "alpha",
+    "max_tokens": 16,
+    "messages": [{"role": "user", "content": "Hello"}]
+  })";
+  const std::string raw = Exchange(PostMessages(body));
+  EXPECT_THAT(raw, StartsWith("HTTP/1.1 200 "));
+  EXPECT_THAT(raw, HasSubstr("llmp-inference-version:"));
+  const std::string json_body = BodyOf(raw);
+  auto doc = json::Parse(json_body);
+  ASSERT_TRUE(doc.has_value()) << json_body;
+  EXPECT_THAT(In(doc->root(), {"id"}).string(), StartsWith("msg_"));
+  EXPECT_EQ(In(doc->root(), {"type"}).string(), "message");
+  EXPECT_EQ(In(doc->root(), {"role"}).string(), "assistant");
+  EXPECT_EQ(In(doc->root(), {"stop_reason"}).string(), "end_turn");
+  EXPECT_EQ(In(doc->root(), {"content"}).at(0).find("text")->string(), "Hello");
+}
+
+TEST_F(ServerTest, StreamsAnAnthropicMessage) {
+  const std::string body = R"({
+    "model": "alpha",
+    "max_tokens": 16,
+    "stream": true,
+    "messages": [{"role": "user", "content": "Hi"}]
+  })";
+  const std::string raw = Exchange(PostMessages(body));
+  EXPECT_THAT(raw, StartsWith("HTTP/1.1 200 "));
+  EXPECT_THAT(raw, HasSubstr("Content-Type: text/event-stream"));
+  EXPECT_THAT(raw, HasSubstr("event: message_start"));
+  EXPECT_THAT(raw, HasSubstr("event: content_block_start"));
+  EXPECT_THAT(raw, HasSubstr("event: content_block_delta"));
+  EXPECT_THAT(raw, HasSubstr("text_delta"));
+  EXPECT_THAT(raw, HasSubstr("event: content_block_stop"));
+  EXPECT_THAT(raw, HasSubstr("event: message_delta"));
+  EXPECT_THAT(raw, HasSubstr("event: message_stop"));
+}
+
+TEST_F(ServerTest, CountsTokensOnMessagesRoute) {
+  const std::string body = R"({
+    "model": "alpha",
+    "messages": [{"role": "user", "content": "Count me"}]
+  })";
+  const std::string raw = Exchange(PostCountTokens(body));
+  EXPECT_THAT(raw, StartsWith("HTTP/1.1 200 "));
+  const std::string json_body = BodyOf(raw);
+  auto doc = json::Parse(json_body);
+  ASSERT_TRUE(doc.has_value()) << json_body;
+  EXPECT_EQ(In(doc->root(), {"input_tokens"}).int64(), 8);
+  EXPECT_EQ(backend_.chat_calls.load(), 0U);
+  EXPECT_EQ(backend_.count_tokens_calls.load(), 1U);
+}
+
+TEST_F(ServerTest, ServesAnthropicModelsShapeWhenRequested) {
+  // GET /v1/models with anthropic-version header
+  std::string pending;
+  int fd = Connect("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nanthropic-version: 2023-06-01\r\n\r\n");
+  std::string response = ReadResponse(fd, pending);
+  (void)::close(fd);
+  EXPECT_THAT(response, StartsWith("HTTP/1.1 200 "));
+  std::string body = BodyOf(response);
+  auto doc = json::Parse(body);
+  ASSERT_TRUE(doc.has_value()) << body;
+  EXPECT_TRUE(doc->root().find("data").has_value());
+  EXPECT_TRUE(doc->root().find("has_more").has_value());
+  EXPECT_EQ(In(doc->root(), {"data"}).at(0).find("display_name")->string(), "Alpha Model");
+
+  // GET /v1/models/alpha with x-api-key header
+  fd = Connect("GET /v1/models/alpha HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: test\r\n\r\n");
+  response = ReadResponse(fd, pending);
+  (void)::close(fd);
+  EXPECT_THAT(response, StartsWith("HTTP/1.1 200 "));
+  body = BodyOf(response);
+  auto doc_model = json::Parse(body);
+  ASSERT_TRUE(doc_model.has_value()) << body;
+  EXPECT_EQ(In(doc_model->root(), {"type"}).string(), "model");
+  EXPECT_EQ(In(doc_model->root(), {"id"}).string(), "alpha");
+  EXPECT_EQ(In(doc_model->root(), {"display_name"}).string(), "Alpha Model");
+}
+
+TEST_F(ServerTest, AnthropicErrorsFormattedWithEnvelope) {
+  // Refusal on /v1/messages returns Anthropic error shape
+  const std::string body = R"({
+    "model": "nonexistent",
+    "max_tokens": 10,
+    "messages": [{"role": "user", "content": "hi"}]
+  })";
+  const std::string raw = Exchange(PostMessages(body));
+  EXPECT_THAT(raw, StartsWith("HTTP/1.1 404 "));
+  const std::string json_body = BodyOf(raw);
+  auto doc = json::Parse(json_body);
+  ASSERT_TRUE(doc.has_value()) << json_body;
+  EXPECT_EQ(In(doc->root(), {"type"}).string(), "error");
+  EXPECT_EQ(In(doc->root(), {"error", "type"}).string(), "not_found_error");
+
+  // Empty anthropic-version returns 400
+  const std::string empty_ver = Exchange(PostMessages(body, "anthropic-version: \r\n"));
+  EXPECT_THAT(empty_ver, StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(BodyOf(empty_ver), HasSubstr("anthropic-version header must not be empty"));
 }
 
 }  // namespace

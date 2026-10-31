@@ -234,6 +234,8 @@ struct Server::Parse {
   std::uint64_t connection = 0;
   std::shared_ptr<Channel> channel;
   bool literal_route = false;
+  bool messages_route = false;
+  bool count_tokens_route = false;
   std::string body;
   MemoryCharge body_charge;  // the body's buffer
   std::expected<ChatRequest, Error> parsed;
@@ -254,6 +256,11 @@ struct Server::Parse {
         literal = std::move(*raw);
       } else {
         parsed = std::unexpected(raw.error());
+      }
+    } else if (messages_route || count_tokens_route) {
+      parsed = ParseMessagesRequest(body, &memory, /*require_max_tokens=*/!count_tokens_route);
+      if (count_tokens_route && parsed) {
+        parsed->stream = false;
       }
     } else {
       parsed = ParseChatRequest(body, &memory);

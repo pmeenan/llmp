@@ -369,6 +369,14 @@ class Backend {
                                  .param = {},
                                  .code = {}});
   }
+  virtual std::expected<std::uint32_t, Error> CountTokens(const ChatRequest& request) {
+    (void)request;
+    return std::unexpected(Error{.status = 501,
+                                 .type = "server_error",
+                                 .message = "token counting is unavailable",
+                                 .param = {},
+                                 .code = {}});
+  }
   // Absent, every request retains the existing serial Complete path.
   virtual CooperativeBackend* cooperative() { return nullptr; }
   // After the response is handed to the I/O thread: work off the
@@ -500,6 +508,8 @@ class Server {
     std::shared_ptr<Channel> channel;
     ChatRequest request;
     std::optional<CompletionRequest> literal;
+    bool messages_route = false;
+    bool count_tokens_route = false;
     MemoryCharge charge;  // the parsed request's bytes
     // A request that yielded its place: what its backend continues it from
     // and its response's progress (Stream).

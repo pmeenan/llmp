@@ -218,7 +218,15 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
     // The body's most: what the request memory could hold besides it.
     const std::uint64_t most = server_.memory_->capacity();
     bool funded = true;
-    if (!pending_.literal) {
+    if (pending_.messages_route) {
+      const auto bound = MessageJsonBytes(channel_.id, pending_.request.model, content_, tool_calls_);
+      std::uint64_t peak = 0;
+      funded = bound && !__builtin_add_overflow(std::uint64_t{*bound}, std::uint64_t{512}, &peak) &&
+               body_charge.Add(*server_.memory_, peak);
+      if (!funded)
+        body = std::unexpected(
+            MemoryRefusal(*server_.memory_, peak, "serializing the completed response"));
+    } else if (!pending_.literal) {
       const auto bound = CompletionJsonBytes(
           channel_.id, pending_.request.model, content_,
           reasoning_.empty() ? std::nullopt : std::optional<std::string_view>(reasoning_),
@@ -230,16 +238,22 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
         body = std::unexpected(
             MemoryRefusal(*server_.memory_, peak, "serializing the completed response"));
     }
-    if (funded)
-      body =
-          pending_.literal
-              ? LiteralCompletionJson(channel_.id, channel_.created, *pending_.literal, content_,
-                                      result->literal, finish, usage_,
-                                      static_cast<std::size_t>(most))
-              : std::expected<std::string, Error>(CompletionJson(
-                    channel_.id, channel_.created, pending_.request.model, content_,
-                    reasoning_.empty() ? std::nullopt : std::optional<std::string_view>(reasoning_),
-                    finish, usage_, tool_calls_));
+    if (funded) {
+      if (pending_.messages_route) {
+        body = std::expected<std::string, Error>(MessageJson(
+            channel_.id, pending_.request.model, content_, finish, usage_, tool_calls_));
+      } else if (pending_.literal) {
+        body =
+            LiteralCompletionJson(channel_.id, channel_.created, *pending_.literal, content_,
+                                  result->literal, finish, usage_,
+                                  static_cast<std::size_t>(most));
+      } else {
+        body = std::expected<std::string, Error>(CompletionJson(
+            channel_.id, channel_.created, pending_.request.model, content_,
+            reasoning_.empty() ? std::nullopt : std::optional<std::string_view>(reasoning_),
+            finish, usage_, tool_calls_));
+      }
+    }
     std::string().swap(content_);
     std::string().swap(reasoning_);
     text_charge_.Reset();
@@ -343,7 +357,7 @@ void Server::Stream::EmitLocked(const OutputText::Out& out) {
   if (!channel_.head_sent) {
     channel_.PutStart();
   }
-  if (!out.reasoning.empty()) {
+  if (!out.reasoning.empty() && !pending_.messages_route) {
     channel_.PutText(StreamText::kReasoning, out.reasoning);
   }
   if (!out.content.empty()) {

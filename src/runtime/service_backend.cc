@@ -38,6 +38,17 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
   return models;
 }
 
+namespace {
+class DummyExchange final : public api::Exchange {
+ public:
+  bool Admit(const Admission&) override { return true; }
+  bool Next(api::Phase, std::uint64_t) override { return true; }
+  bool Reasoning(std::string_view) override { return true; }
+  bool Content(std::string_view) override { return true; }
+  bool Continue() override { return true; }
+};
+}  // namespace
+
 std::expected<api::Completion, api::Error> NodeBackend::Complete(const api::ChatRequest& request,
                                                                  api::Exchange& exchange) {
   Served* m = server_.Find(request.model);
@@ -475,6 +486,21 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
   }
   server_.TouchActivity();
   return result;
+}
+
+std::expected<std::uint32_t, api::Error> NodeBackend::CountTokens(
+    const api::ChatRequest& request) {
+  Served* m = server_.Find(request.model);
+  if (m == nullptr || !m->llm()) {
+    return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
+  }
+  auto& l = static_cast<Llm&>(*m);
+  DummyExchange dummy;
+  auto rendered = PrepareChat(l, request, dummy, *memory_);
+  if (!rendered) {
+    return std::unexpected(rendered.error());
+  }
+  return static_cast<std::uint32_t>(rendered->tokens().size());
 }
 
 void NodeBackend::CollectSwaps() {

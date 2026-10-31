@@ -24,6 +24,18 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Anthropic Messages API surface and Claude Code client profile on the runtime
+  front door: `POST /v1/messages` with non-streaming and SSE streaming, system
+  string/blocks handling, standalone attribution block stripping, `tool_use` and
+  `tool_result` conversion, stop reason, truthful usage, and `: ping` keepalive;
+  `POST /v1/messages/count_tokens` for fast token counting directly from the model's
+  tokenizer without decode or GPU residency; Anthropic `GET /v1/models` and `GET /v1/models/{id}`
+  list/model shapes carrying `display_name` and `description` when `anthropic-version` or
+  `x-api-key` is present; Claude Code default fields handling (`thinking` rejection,
+  `context_management` strategy admission, `output_config.effort` template mapping,
+  `cache_control` advisory); and protocol-shaped error envelopes
+  ([evidence](docs/experiments/m35-messages-route/README.md)).
+
 - Token-keyed row read-ahead and device-keyed row delivery (`src/engine/ple_rows.h`,
   `src/engine/ple_rows.cc`): multi-chunk row and 4 KiB block reuse measurement
   (`MeasurePleRowReuse`), two-phase read-ahead state machine (`PleRowReadAhead`)

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <expected>
 #include <format>
 #include <limits>
@@ -918,6 +919,151 @@ std::expected<ChatRequest, Error> ParseRequest(std::string_view body, Completion
   return request;
 }
 
+bool IsStandaloneAttributionHeader(std::string_view text) {
+  std::string_view s = text;
+  while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) {
+    s.remove_suffix(1);
+  }
+  if (!s.starts_with("x-anthropic-billing-header:")) {
+    return false;
+  }
+  const auto nl = s.find('\n');
+  if (nl == std::string_view::npos) {
+    return true;
+  }
+  for (std::size_t i = nl + 1; i < s.size(); ++i) {
+    const char c = s[i];
+    if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::expected<std::shared_ptr<const ToolOptions>, Error> ParseAnthropicTools(
+    const json::Value& root, Ignored& ignored, RequestMemory* memory, MemoryCharge& charge) {
+  (void)charge;
+  auto tools = root.find("tools");
+  auto tool_choice = root.find("tool_choice");
+  const auto present = [](const std::optional<json::Value>& v) { return v && !v->is_null(); };
+  if (!present(tools) && !present(tool_choice)) {
+    return std::shared_ptr<const ToolOptions>();
+  }
+  std::vector<chat::ToolDefinition> definitions;
+  if (present(tools)) {
+    if (!tools->is_array()) {
+      return Bad("tools must be an array", "tools");
+    }
+    definitions.reserve(tools->size());
+    for (std::size_t i = 0; i < tools->size(); ++i) {
+      const json::Value item = tools->at(i);
+      const std::string where = std::format("tools[{}]", i);
+      if (!item.is_object()) {
+        return Bad(where + " must be an object", "tools");
+      }
+      auto name = item.find("name");
+      if (!name || !name->is_string() || name->string().empty()) {
+        return Bad(where + ".name must be a nonempty string", "tools");
+      }
+      auto type = item.find("type");
+      if (type && type->is_string() && type->string() != "custom") {
+        return Bad(std::format("unsupported tool type '{}'", type->string()), "tools");
+      }
+      auto schema = item.find("input_schema");
+      if (!schema || !schema->is_object()) {
+        return Bad(where + ".input_schema must be an object", "tools");
+      }
+      chat::ToolDefinition def;
+      def.name = std::string(name->string());
+      auto desc = item.find("description");
+      if (desc && desc->is_string()) {
+        def.description = std::string(desc->string());
+      }
+      def.parameters_json.clear();
+      AppendJson(*schema, def.parameters_json);
+
+      def.function_json = "{\"name\":";
+      json::AppendQuoted(def.name, def.function_json);
+      if (!def.description.empty()) {
+        def.function_json += ",\"description\":";
+        json::AppendQuoted(def.description, def.function_json);
+      }
+      def.function_json += ",\"parameters\":";
+      def.function_json += def.parameters_json;
+      def.function_json += "}";
+
+      for (std::size_t k = 0; k < item.size(); ++k) {
+        const std::string_view kkey = item.key(k);
+        if (kkey != "name" && kkey != "type" && kkey != "description" && kkey != "input_schema" &&
+            kkey != "cache_control") {
+          ignored.Add("tools[].", kkey);
+        }
+      }
+      definitions.push_back(std::move(def));
+    }
+  }
+
+  chat::ToolChoice choice{.kind = chat::ToolChoiceKind::kAuto, .name = {}};
+  bool parallel_calls = true;
+  if (present(tool_choice)) {
+    if (!tool_choice->is_object()) {
+      return Bad("tool_choice must be an object", "tool_choice");
+    }
+    auto type = tool_choice->find("type");
+    if (!type || !type->is_string()) {
+      return Bad("tool_choice.type must be a string", "tool_choice");
+    }
+    const std::string_view tstr = type->string();
+    if (tstr == "auto") {
+      choice.kind = chat::ToolChoiceKind::kAuto;
+    } else if (tstr == "none") {
+      choice.kind = chat::ToolChoiceKind::kNone;
+    } else if (tstr == "any") {
+      choice.kind = chat::ToolChoiceKind::kRequired;
+    } else if (tstr == "tool") {
+      choice.kind = chat::ToolChoiceKind::kNamed;
+      auto name = tool_choice->find("name");
+      if (!name || !name->is_string() || name->string().empty()) {
+        return Bad("tool_choice with type 'tool' requires a nonempty name", "tool_choice");
+      }
+      choice.name = std::string(name->string());
+    } else {
+      return Bad(std::format("unsupported tool_choice type '{}'", tstr), "tool_choice");
+    }
+
+    auto disable_parallel = tool_choice->find("disable_parallel_tool_use");
+    if (disable_parallel && disable_parallel->is_bool() && disable_parallel->boolean()) {
+      parallel_calls = false;
+    }
+    for (std::size_t k = 0; k < tool_choice->size(); ++k) {
+      const std::string_view kkey = tool_choice->key(k);
+      if (kkey != "type" && kkey != "name" && kkey != "disable_parallel_tool_use") {
+        ignored.Add("tool_choice.", kkey);
+      }
+    }
+  }
+
+  const auto bound = chat::ToolRequestBytes(definitions);
+  if (!bound || *bound > std::numeric_limits<std::uint64_t>::max() - sizeof(ToolOptions) -
+                             choice.name.capacity()) {
+    return Bad("tool definitions exceed addressable memory", "tools");
+  }
+  const std::uint64_t bytes = *bound + sizeof(ToolOptions) + choice.name.capacity();
+  MemoryCharge owned;
+  if (memory != nullptr && !owned.Add(*memory, bytes)) {
+    return std::unexpected(MemoryRefusal(*memory, bytes, "normalized tool definitions"));
+  }
+  const json::Limits limits{.max_bytes = *bound,
+                            .max_depth = kMaxJsonDepth,
+                            .max_values = *bound,
+                            .max_string_bytes = *bound};
+  auto req = chat::ToolRequest::Create(definitions, std::move(choice), parallel_calls, limits);
+  if (!req) {
+    return Bad(req.error(), present(tools) ? "tools" : "tool_choice");
+  }
+  return std::make_shared<const ToolOptions>(ToolOptions{std::move(*req), std::move(owned)});
+}
+
 }  // namespace
 
 Error MemoryRefusal(const RequestMemory& memory, std::uint64_t bytes, std::string_view what) {
@@ -948,6 +1094,9 @@ std::uint64_t RequestBytes(const ChatRequest& request) {
   for (const Message& m : request.messages) {
     bytes += m.content.StorageBytes() + (m.reasoning ? m.reasoning->capacity() : 0);
   }
+  if (request.reasoning_effort) {
+    bytes += request.reasoning_effort->capacity();
+  }
   bytes += request.ignored.capacity() * sizeof(std::string);
   for (const std::string& name : request.ignored) {
     bytes += name.capacity();
@@ -977,6 +1126,409 @@ std::uint64_t RequestBytes(const CompletionRequest& request) {
 
 std::expected<ChatRequest, Error> ParseChatRequest(std::string_view body, RequestMemory* memory) {
   return ParseRequest(body, nullptr, memory);
+}
+
+std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, RequestMemory* memory,
+                                                       bool require_max_tokens) {
+  MemoryCharge charge;
+  if (memory != nullptr) {
+    const std::uint64_t working =
+        std::uint64_t{json::ParseWorkingBytes(body)} + (std::uint64_t{2} * body.size());
+    if (!charge.Add(*memory, working)) {
+      return std::unexpected(MemoryRefusal(*memory, working, "the request body"));
+    }
+  }
+  const std::size_t bytes = std::min<std::size_t>(body.size(), config::kMaxBodyCeiling);
+  const json::Limits limits{.max_bytes = static_cast<std::size_t>(config::kMaxBodyCeiling),
+                            .max_depth = kMaxJsonDepth,
+                            .max_values = bytes + 1,
+                            .max_string_bytes = bytes + 1};
+  auto document = json::Parse(body, limits);
+  if (!document) {
+    return Bad(std::format("the body is not valid JSON: {}", document.error().ToString()));
+  }
+  const json::Value root = document->root();
+  if (!root.is_object()) {
+    return Bad("the body must be a JSON object");
+  }
+
+  ChatRequest request;
+  Ignored ignored(request.ignored);
+  bool has_model = false;
+  bool has_messages = false;
+  std::vector<std::string> system_texts;
+  std::vector<Message> conv_messages;
+
+  constexpr std::array<std::string_view, 18> kMessagesKnown = {
+      "model", "max_tokens", "system", "messages", "tools", "tool_choice",
+      "temperature", "top_p", "top_k", "stop_sequences", "stream",
+      "thinking", "context_management", "output_config",
+      "metadata", "cache_control", "service_tier", "container"
+  };
+
+  for (std::size_t k = 0; k < root.size(); ++k) {
+    const std::string_view key = root.key(k);
+    const json::Value v = root.member(k);
+    const std::string name(key);
+
+    if (key == "model") {
+      if (!v.is_string() || v.string().empty() || v.string().size() > kMaxModelBytes) {
+        return Bad(std::format("model must be a string of 1 to {} bytes", kMaxModelBytes), "model");
+      }
+      request.model = std::string(v.string());
+      has_model = true;
+    } else if (key == "max_tokens") {
+      if (!v.is_null()) {
+        auto n = ParseMaxTokens(v, key, 1);
+        if (!n) return std::unexpected(n.error());
+        request.max_tokens = *n;
+      }
+    } else if (key == "system") {
+      if (v.is_string()) {
+        system_texts.push_back(std::string(v.string()));
+      } else if (v.is_array()) {
+        bool strip_first = false;
+        if (v.size() > 0 && v.at(0).is_object()) {
+          auto type = v.at(0).find("type");
+          auto text = v.at(0).find("text");
+          if (type && type->is_string() && type->string() == "text" && text && text->is_string()) {
+            if (IsStandaloneAttributionHeader(text->string())) {
+              strip_first = true;
+            }
+          }
+        }
+        for (std::size_t j = (strip_first ? 1 : 0); j < v.size(); ++j) {
+          const json::Value item = v.at(j);
+          if (!item.is_object()) {
+            return Bad(std::format("system[{}] must be an object", j), "system");
+          }
+          auto type = item.find("type");
+          if (!type || !type->is_string() || type->string() != "text") {
+            return Bad(std::format("system[{}] must be a text block", j), "system");
+          }
+          auto text = item.find("text");
+          if (!text || !text->is_string()) {
+            return Bad(std::format("system[{}] text must be a string", j), "system");
+          }
+          for (std::size_t k2 = 0; k2 < item.size(); ++k2) {
+            const std::string_view skey = item.key(k2);
+            if (skey != "type" && skey != "text" && skey != "cache_control") {
+              ignored.Add("system[].", skey);
+            }
+          }
+          system_texts.push_back(std::string(text->string()));
+        }
+      } else if (!v.is_null()) {
+        return Bad("system must be a string or an array of text blocks", "system");
+      }
+    } else if (key == "messages") {
+      has_messages = true;
+      if (!v.is_array() || v.size() == 0) {
+        return Bad("messages must be a nonempty array", "messages");
+      }
+      for (std::size_t i = 0; i < v.size(); ++i) {
+        const json::Value item = v.at(i);
+        const std::string at = std::format("messages[{}]", i);
+        if (!item.is_object()) {
+          return Bad(at + " must be an object", "messages");
+        }
+        auto role_val = item.find("role");
+        if (!role_val || !role_val->is_string()) {
+          return Bad(at + ".role must be a string", "messages");
+        }
+        const std::string_view rstr = role_val->string();
+        if (rstr != "user" && rstr != "assistant") {
+          return Bad(at + ".role must be 'user' or 'assistant'", "messages");
+        }
+        auto content_val = item.find("content");
+        if (!content_val) {
+          return Bad(at + ".content is required", "messages");
+        }
+        for (std::size_t k2 = 0; k2 < item.size(); ++k2) {
+          const std::string_view mkey = item.key(k2);
+          if (mkey != "role" && mkey != "content" && mkey != "cache_control") {
+            ignored.Add("messages[].", mkey);
+          }
+        }
+
+        if (content_val->is_string()) {
+          if (rstr == "user") {
+            conv_messages.push_back(
+                Message{.role = Role::kUser,
+                        .content = chat::Content(std::string(content_val->string())),
+                        .reasoning = std::nullopt});
+          } else {
+            conv_messages.push_back(
+                Message{.role = Role::kAssistant,
+                        .content = chat::Content(std::string(content_val->string())),
+                        .reasoning = std::nullopt});
+          }
+        } else if (content_val->is_array()) {
+          if (rstr == "assistant") {
+            std::vector<chat::MessagePart> parts;
+            for (std::size_t j = 0; j < content_val->size(); ++j) {
+              const json::Value block = content_val->at(j);
+              const std::string bat = std::format("{}.content[{}]", at, j);
+              if (!block.is_object()) {
+                return Bad(bat + " must be an object", "messages");
+              }
+              auto type = block.find("type");
+              if (!type || !type->is_string()) {
+                return Bad(bat + ".type must be a string", "messages");
+              }
+              const std::string_view btype = type->string();
+              if (btype == "text") {
+                auto text = block.find("text");
+                if (!text || !text->is_string()) {
+                  return Bad(bat + ".text must be a string", "messages");
+                }
+                parts.push_back(chat::TextPart{.text = std::string(text->string())});
+              } else if (btype == "tool_use") {
+                auto tid = block.find("id");
+                if (!tid || !tid->is_string() || tid->string().empty()) {
+                  return Bad(bat + ".id must be a nonempty string", "messages");
+                }
+                auto tname = block.find("name");
+                if (!tname || !tname->is_string() || tname->string().empty()) {
+                  return Bad(bat + ".name must be a nonempty string", "messages");
+                }
+                auto tinput = block.find("input");
+                if (!tinput || !tinput->is_object()) {
+                  return Bad(bat + ".input must be an object", "messages");
+                }
+                std::string input_json;
+                AppendJson(*tinput, input_json);
+                parts.push_back(chat::ToolUsePart{.id = std::string(tid->string()),
+                                                  .name = std::string(tname->string()),
+                                                  .input_json = std::move(input_json)});
+              } else if (btype == "thinking" || btype == "redacted_thinking") {
+                return Bad("thinking block signature is bound to a different conversation", "messages");
+              } else {
+                return Bad(std::format("unsupported content block type '{}' in assistant message", btype),
+                           "messages");
+              }
+              for (std::size_t k2 = 0; k2 < block.size(); ++k2) {
+                const std::string_view bkey = block.key(k2);
+                if (bkey != "type" && bkey != "text" && bkey != "id" && bkey != "name" &&
+                    bkey != "input" && bkey != "cache_control") {
+                  ignored.Add("messages[].content[].", bkey);
+                }
+              }
+            }
+            conv_messages.push_back(
+                Message{.role = Role::kAssistant,
+                        .content = chat::Content(std::move(parts)),
+                        .reasoning = std::nullopt});
+          } else {
+            // role == "user"
+            std::vector<chat::MessagePart> user_text_parts;
+            const auto flush_user_texts = [&] {
+              if (!user_text_parts.empty()) {
+                conv_messages.push_back(
+                    Message{.role = Role::kUser,
+                            .content = chat::Content(std::move(user_text_parts)),
+                            .reasoning = std::nullopt});
+                user_text_parts.clear();
+              }
+            };
+            for (std::size_t j = 0; j < content_val->size(); ++j) {
+              const json::Value block = content_val->at(j);
+              const std::string bat = std::format("{}.content[{}]", at, j);
+              if (!block.is_object()) {
+                return Bad(bat + " must be an object", "messages");
+              }
+              auto type = block.find("type");
+              if (!type || !type->is_string()) {
+                return Bad(bat + ".type must be a string", "messages");
+              }
+              const std::string_view btype = type->string();
+              if (btype == "text") {
+                auto text = block.find("text");
+                if (!text || !text->is_string()) {
+                  return Bad(bat + ".text must be a string", "messages");
+                }
+                user_text_parts.push_back(chat::TextPart{.text = std::string(text->string())});
+              } else if (btype == "tool_result") {
+                flush_user_texts();
+                auto tuid = block.find("tool_use_id");
+                if (!tuid || !tuid->is_string() || tuid->string().empty()) {
+                  return Bad(bat + ".tool_use_id must be a nonempty string", "messages");
+                }
+                bool is_error = false;
+                auto is_err_val = block.find("is_error");
+                if (is_err_val && is_err_val->is_bool()) {
+                  is_error = is_err_val->boolean();
+                }
+                std::string res_text;
+                auto res_content = block.find("content");
+                if (res_content && !res_content->is_null()) {
+                  if (res_content->is_string()) {
+                    res_text = std::string(res_content->string());
+                  } else if (res_content->is_array()) {
+                    for (std::size_t k3 = 0; k3 < res_content->size(); ++k3) {
+                      const json::Value rblock = res_content->at(k3);
+                      if (rblock.is_object()) {
+                        auto rtype = rblock.find("type");
+                        auto rtext = rblock.find("text");
+                        if (rtype && rtype->is_string() && rtype->string() == "text" &&
+                            rtext && rtext->is_string()) {
+                          res_text += rtext->string();
+                        }
+                      }
+                    }
+                  }
+                }
+                conv_messages.push_back(Message{
+                    .role = Role::kTool,
+                    .content = chat::Content(std::vector<chat::MessagePart>{chat::ToolResultPart{
+                        .tool_use_id = std::string(tuid->string()),
+                        .text = std::move(res_text),
+                        .is_error = is_error}}),
+                    .reasoning = std::nullopt});
+              } else if (btype == "tool_use") {
+                return Bad("tool_use is not allowed in user messages", "messages");
+              } else {
+                return Bad(std::format("unsupported content block type '{}' in user message", btype),
+                           "messages");
+              }
+              for (std::size_t k2 = 0; k2 < block.size(); ++k2) {
+                const std::string_view bkey = block.key(k2);
+                if (bkey != "type" && bkey != "text" && bkey != "tool_use_id" &&
+                    bkey != "content" && bkey != "is_error" && bkey != "cache_control") {
+                  ignored.Add("messages[].content[].", bkey);
+                }
+              }
+            }
+            flush_user_texts();
+          }
+        } else {
+          return Bad(at + ".content must be a string or an array of blocks", "messages");
+        }
+      }
+    } else if (key == "temperature") {
+      const std::optional<double> t = v.is_number() ? v.float64() : std::nullopt;
+      if (!t || !std::isfinite(*t) || *t < 0 || *t > kMaxTemperature) {
+        return Bad(std::format("temperature must be a number from 0 to {}", kMaxTemperature), name);
+      }
+      request.temperature = *t;
+      request.sent |= ChatRequest::kSentTemperature;
+    } else if (key == "top_p") {
+      const std::optional<double> p = v.is_number() ? v.float64() : std::nullopt;
+      if (!p || !std::isfinite(*p) || *p <= 0 || *p > 1 || static_cast<float>(*p) <= 0.0F) {
+        return Bad("top_p must be a number greater than 0 and at most 1", name);
+      }
+      request.top_p = *p;
+      request.sent |= ChatRequest::kSentTopP;
+    } else if (key == "top_k") {
+      const std::optional<std::int64_t> n = v.int64();
+      if (!v.is_integer() || !n || *n < -1 || *n >= kMaxTopK) {
+        return Bad(std::format("top_k must be an integer from -1 (or 0: off) to {}", kMaxTopK - 1),
+                   name);
+      }
+      request.top_k = *n < 0 ? 0U : static_cast<std::uint32_t>(*n);
+      request.sent |= ChatRequest::kSentTopK;
+    } else if (key == "stop_sequences") {
+      if (!v.is_null()) {
+        auto stops = ParseStop(v, memory, charge);
+        if (!stops) return std::unexpected(stops.error());
+        request.stop = std::move(*stops);
+      }
+    } else if (key == "stream") {
+      if (!v.is_bool()) {
+        return Bad("stream must be a boolean", name);
+      }
+      request.stream = v.boolean();
+    } else if (key == "thinking") {
+      if (v.is_object()) {
+        auto type = v.find("type");
+        if (type && type->is_string() && type->string() == "disabled") {
+          continue;
+        }
+      }
+      return Bad("thinking is not supported by this model", "thinking");
+    } else if (key == "context_management") {
+      if (!v.is_object()) {
+        return Bad("context_management must be an object", "context_management");
+      }
+      bool valid = false;
+      auto type = v.find("type");
+      auto keep = v.find("keep");
+      auto edits = v.find("edits");
+      if (type && type->is_string() && type->string() == "clear_thinking_20251015" &&
+          keep && keep->is_string() && keep->string() == "all" && !edits) {
+        valid = true;
+      } else if (edits && edits->is_array()) {
+        valid = true;
+        for (std::size_t ei = 0; ei < edits->size(); ++ei) {
+          const json::Value edit = edits->at(ei);
+          if (!edit.is_object()) { valid = false; break; }
+          auto etype = edit.find("type");
+          auto ekeep = edit.find("keep");
+          if (!etype || !etype->is_string() || etype->string() != "clear_thinking_20251015" ||
+              !ekeep || !ekeep->is_string() || ekeep->string() != "all") {
+            valid = false;
+            break;
+          }
+        }
+      }
+      if (!valid) {
+        return Bad("context_management strategy is not supported", "context_management");
+      }
+    } else if (key == "output_config") {
+      if (!v.is_object()) {
+        return Bad("output_config must be an object", "output_config");
+      }
+      for (std::size_t j = 0; j < v.size(); ++j) {
+        const std::string_view okey = v.key(j);
+        const json::Value oval = v.member(j);
+        if (okey == "effort") {
+          if (!oval.is_string() || oval.string().empty()) {
+            return Bad("output_config.effort must be a nonempty string", "output_config");
+          }
+          request.reasoning_effort = std::string(oval.string());
+        } else {
+          return Bad(std::format("output_config.{} is not supported", okey), "output_config");
+        }
+      }
+    } else if (key == "tools" || key == "tool_choice") {
+      // Handled together below
+    } else if (key == "metadata" || key == "cache_control" || key == "service_tier" ||
+               key == "container") {
+      // Recognized advisory fields; ignored
+    } else if (std::ranges::find(kMessagesKnown, key) == kMessagesKnown.end()) {
+      ignored.Add({}, key);
+    }
+  }
+
+  if (!has_model) {
+    return Bad("model is required", "model");
+  }
+  if (require_max_tokens && !request.max_tokens) {
+    return Bad("max_tokens is required", "max_tokens");
+  }
+  if (!has_messages || conv_messages.empty()) {
+    return Bad("messages is required", "messages");
+  }
+  if (conv_messages.back().role != Role::kUser && conv_messages.back().role != Role::kTool) {
+    return Bad("the last message must be the user's or a tool result", "messages");
+  }
+
+  request.messages.reserve(system_texts.size() + conv_messages.size());
+  for (auto& st : system_texts) {
+    request.messages.push_back(
+        Message{.role = Role::kSystem,
+                .content = chat::Content(std::move(st)),
+                .reasoning = std::nullopt});
+  }
+  for (auto& cm : conv_messages) {
+    request.messages.push_back(std::move(cm));
+  }
+
+  auto tools = ParseAnthropicTools(root, ignored, memory, charge);
+  if (!tools) return std::unexpected(tools.error());
+  request.tools = std::move(*tools);
+
+  return request;
 }
 
 std::expected<CompletionRequest, Error> ParseCompletionRequest(std::string_view body,
@@ -1126,6 +1678,84 @@ std::string CompletionJson(std::string_view id, std::int64_t created, std::strin
   out += UsageJson(usage);
   out += '}';
   base::Check(out.size() <= *bound, "completion serialization exceeded its paid bound");
+  return out;
+}
+
+std::optional<std::size_t> MessageJsonBytes(std::string_view id, std::string_view model,
+                                            std::string_view content,
+                                            std::span<const chat::ToolUsePart> calls) {
+  std::size_t bytes = 1024;
+  const auto quoted = [&](std::string_view value) {
+    if (__builtin_add_overflow(bytes, std::size_t{2}, &bytes)) return false;
+    for (const char ch : value) {
+      const auto c = static_cast<unsigned char>(ch);
+      const std::size_t width =
+          c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c == '\b' || c == '\f' ? 2
+          : c < 0x20                                                                             ? 6
+                     : 1;
+      if (__builtin_add_overflow(bytes, width, &bytes)) return false;
+    }
+    return true;
+  };
+  if (!quoted(id) || !quoted(model) || !quoted(content)) return std::nullopt;
+  for (const auto& call : calls) {
+    if (__builtin_add_overflow(bytes, std::size_t{128}, &bytes) || !quoted(call.id) ||
+        !quoted(call.name) || !quoted(call.input_json)) {
+      return std::nullopt;
+    }
+  }
+  return bytes;
+}
+
+std::string MessageJson(std::string_view id, std::string_view model, std::string_view content,
+                        Finish finish, const Usage& usage,
+                        std::span<const chat::ToolUsePart> calls) {
+  const auto bound = MessageJsonBytes(id, model, content, calls);
+  base::Check(bound.has_value(), "message serialization exceeds addressable storage");
+  std::string out;
+  out.reserve(*bound);
+  out = "{\"id\":";
+  json::AppendQuoted(id, out);
+  out += ",\"type\":\"message\",\"role\":\"assistant\",\"model\":";
+  json::AppendQuoted(model, out);
+  out += ",\"content\":[";
+  bool first_block = true;
+  if (!content.empty()) {
+    out += "{\"type\":\"text\",\"text\":";
+    json::AppendQuoted(content, out);
+    out += '}';
+    first_block = false;
+  }
+  for (const auto& call : calls) {
+    if (!first_block) out += ',';
+    first_block = false;
+    out += "{\"type\":\"tool_use\",\"id\":";
+    json::AppendQuoted(call.id, out);
+    out += ",\"name\":";
+    json::AppendQuoted(call.name, out);
+    out += ",\"input\":";
+    if (call.input_json.empty()) {
+      out += "{}";
+    } else {
+      out += call.input_json;
+    }
+    out += '}';
+  }
+  out += "],\"stop_reason\":";
+  const std::string_view reason = (finish == Finish::kToolCalls || !calls.empty()) ? "tool_use"
+                                  : finish == Finish::kLength                      ? "max_tokens"
+                                                                                   : "end_turn";
+  json::AppendQuoted(reason, out);
+  out += ",\"stop_sequence\":null,\"usage\":";
+  const std::uint64_t prompt_tokens = usage.prompt_tokens;
+  const std::uint64_t cached_tokens = usage.cached_tokens;
+  const std::uint64_t input_tokens =
+      prompt_tokens >= cached_tokens ? prompt_tokens - cached_tokens : 0;
+  out += std::format(
+      R"({{"input_tokens":{},"cache_creation_input_tokens":0,"cache_read_input_tokens":{},"output_tokens":{}}})",
+      input_tokens, cached_tokens, usage.completion_tokens);
+  out += '}';
+  base::Check(out.size() <= *bound, "message serialization exceeded its paid bound");
   return out;
 }
 
@@ -1315,6 +1945,49 @@ std::string ModelsJson(const std::vector<ModelInfo>& models, std::int64_t create
     data += (data.empty() ? "" : ",") + ModelJson(m, created);
   }
   return std::format(R"({{"object":"list","data":[{}]}})", data);
+}
+
+std::string AnthropicModelJson(const ModelInfo& model, std::int64_t created) {
+  std::time_t t = static_cast<std::time_t>(created);
+  std::tm tm{};
+  gmtime_r(&t, &tm);
+  char buf[32];
+  const std::size_t n = std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm);
+  const std::string_view rfc3339(buf, n);
+
+  std::string out;
+  out.reserve(256 + model.name.size() + model.display_name.size() + model.description.size());
+  out = "{\"id\":";
+  json::AppendQuoted(model.name, out);
+  out += ",\"type\":\"model\",\"display_name\":";
+  json::AppendQuoted(model.display_name.empty() ? model.name : model.display_name, out);
+  if (!model.description.empty()) {
+    out += ",\"description\":";
+    json::AppendQuoted(model.description, out);
+  }
+  out += ",\"created_at\":";
+  json::AppendQuoted(rfc3339, out);
+  out += '}';
+  return out;
+}
+
+std::string AnthropicModelsJson(const std::vector<ModelInfo>& models, std::int64_t created) {
+  std::string data = "[";
+  for (std::size_t i = 0; i < models.size(); ++i) {
+    if (i != 0) data += ',';
+    data += AnthropicModelJson(models[i], created);
+  }
+  data += ']';
+  std::string first_id = "null";
+  std::string last_id = "null";
+  if (!models.empty()) {
+    first_id.clear();
+    json::AppendQuoted(models.front().name, first_id);
+    last_id.clear();
+    json::AppendQuoted(models.back().name, last_id);
+  }
+  return std::format(R"({{"data":{},"has_more":false,"first_id":{},"last_id":{}}})", data,
+                     first_id, last_id);
 }
 
 // ---------------------------------------------------------------- OutputText

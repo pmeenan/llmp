@@ -188,6 +188,45 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
       return std::unexpected(api::MemoryRefusal(memory, bound, "projecting the conversation"));
     conversation.max_projection_bytes = static_cast<std::size_t>(bound);
   }
+  if (request.reasoning_effort) {
+    conversation.reasoning_effort = *request.reasoning_effort;
+    chat::Conversation baseline_conv = conversation;
+    baseline_conv.reasoning_effort.reset();
+    auto baseline = model.RenderChat(baseline_conv);
+    auto trial = model.RenderChat(conversation);
+    if (!trial || !baseline || *trial == *baseline) {
+      return std::unexpected(Failure(400,
+          "output_config.effort is not supported by this model's template",
+          "unsupported_parameter", "output_config"));
+    }
+  }
+  bool has_later_system = false;
+  for (std::size_t i = 1; i < conversation.messages.size(); ++i) {
+    if (conversation.messages[i].role == chat::Role::kSystem) {
+      has_later_system = true;
+      break;
+    }
+  }
+  if (has_later_system) {
+    chat::Conversation stripped = conversation;
+    for (std::size_t i = 1; i < stripped.messages.size(); ++i) {
+      if (stripped.messages[i].role == chat::Role::kSystem) {
+        stripped.messages[i].content = chat::Content(std::string{});
+      }
+    }
+    auto with_sys = model.RenderChat(conversation);
+    auto without_sys = model.RenderChat(stripped);
+    if (!with_sys || (without_sys && *with_sys == *without_sys)) {
+      for (std::size_t i = 1; i < conversation.messages.size(); ++i) {
+        if (conversation.messages[i].role == chat::Role::kSystem) {
+          const std::string text_val = conversation.messages[i].content.text().value_or("");
+          conversation.messages[i].role = chat::Role::kUser;
+          conversation.messages[i].content =
+              chat::Content(std::format("<system>\n{}\n</system>", text_val));
+        }
+      }
+    }
+  }
   ChatPrompt result;
   // Each check beats the driver's pulse (a long rendering or tokenization
   // is progress, not a hang), and stops it when a confirmed hang's rung 1
