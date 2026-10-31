@@ -1242,8 +1242,8 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
         `x-should-retry` (D-045), inside D-097's listener and intake
         bounds.
       ([Results and provenance](experiments/m35-messages-route/README.md))
-- [ ] **Shared-prefix reuse across conversations, minimal** (moved from
-      M6 by the owner, 2026-10-20): a new conversation whose rendered
+- [x] **Shared-prefix reuse across conversations, minimal** (moved from
+      M6 by the owner, 2026-10-20; measured and implemented 2026-10-31, [protocol and report](experiments/m35-shared-prefix-reuse/README.md)): a new conversation whose rendered
       tokens begin with a retained boundary's (the renderer-reported end of
       the leading system/tool segment, D-055's declared boundary, saved like
       a turn checkpoint) starts from a copy of that state and prefills only

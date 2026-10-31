@@ -73,6 +73,8 @@ struct ChatPrompt {
   std::shared_ptr<const api::PromptTokens> token_storage;
   const std::vector<std::int32_t>& tokens() const { return token_storage->values(); }
   std::uint32_t stable_boundary = 0;
+  std::uint32_t prefix_boundary = 0;
+  std::string caller_scope;
   std::uint32_t max_tokens = 0;
   bool reasoning = false;
   bool may_reason = false;  // ChatRenderOptions::may_reason

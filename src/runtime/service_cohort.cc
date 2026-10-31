@@ -75,7 +75,12 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
       return std::unexpected(held.error());
     }
     rendered = ChatPrompt{.token_storage = std::move(*held),
+                          .stable_boundary = 0,
+                          .prefix_boundary = 0,
+                          .caller_scope = {},
                           .max_tokens = request.options.max_tokens.value_or(16),
+                          .reasoning = false,
+                          .may_reason = false,
                           .tools = nullptr,
                           .output_charge = nullptr};
   } else {
@@ -923,7 +928,8 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> NodeBackend::Wor
   const bool started = frame.literal != nullptr && frame.literal->prompt_started();
   return budgeted(frame.branch.BeginPrompt(
       frame.resume ? frame.resume_tokens : frame.rendered.tokens(), frame.rendered.stable_boundary,
-      frame.literal != nullptr && !started, frame.resume || started));
+      frame.literal != nullptr && !started, frame.resume || started,
+      frame.rendered.prefix_boundary, frame.rendered.caller_scope));
 }
 
 Status NodeBackend::BeginChatGeneration(ChatWork& frame) {

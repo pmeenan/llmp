@@ -140,6 +140,13 @@ std::uint64_t Server::TurnCheckpointBytes(bool held_only) {
           checkpoints += bytes;
         }
       }
+      if (!held_only || l.shared_prefix_capture_bytes() != 0 ||
+          l.shared_prefix_transfers_active()) {
+        const auto sp_bytes = l.shared_prefix_checkpoint_bytes();
+        if (sp_bytes > std::numeric_limits<std::uint64_t>::max() - checkpoints)
+          return std::numeric_limits<std::uint64_t>::max();
+        checkpoints += sp_bytes;
+      }
     }
   }
   return checkpoints;
@@ -149,7 +156,8 @@ bool Server::TrimTurnCheckpoints(std::uint64_t extra, SpillView view) {
   std::size_t dropped = 0;
   std::uint64_t dropped_bytes = 0;
   const auto drop = [&]() {
-    // The oldest checkpoint of any idle conversation no request holds.
+    // The oldest checkpoint of any idle conversation no request holds,
+    // or the oldest unheld shared-prefix checkpoint.
     Llm* model = nullptr;
     Llm::Branch* branch = nullptr;
     std::optional<Clock::time_point> oldest;
@@ -169,11 +177,17 @@ bool Server::TrimTurnCheckpoints(std::uint64_t extra, SpillView view) {
           branch = *b;
         }
       }
+      if (const auto at = l.OldestSharedPrefixCheckpoint(); at && (!oldest || *at < *oldest)) {
+        oldest = at;
+        model = &l;
+        branch = nullptr;
+      }
     }
-    if (branch == nullptr) {
+    if (model == nullptr) {
       return false;  // what is left, requests hold
     }
-    const std::uint64_t bytes = model->DropOldestTurnCheckpoint(*branch);
+    const std::uint64_t bytes = branch != nullptr ? model->DropOldestTurnCheckpoint(*branch)
+                                                  : model->DropOldestSharedPrefixCheckpoint();
     if (bytes == 0) {
       return false;
     }

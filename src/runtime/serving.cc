@@ -1676,6 +1676,7 @@ void Server::Maintain() {
         expired_bytes += bytes;
       }
     }
+    (void)l.ExpireSharedPrefixCheckpoints(now);
   }
   if (expired != 0) {
     Log(std::format("deleted {} idle conversations ({:.1f} MiB) past their retention of {} h",

@@ -244,7 +244,8 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
                                     .memory = &memory,
                                     .memory_needed = &needed,
                                     .reasoning = &result.reasoning,
-                                    .may_reason = &result.may_reason},
+                                    .may_reason = &result.may_reason,
+                                    .prefix_boundary = &result.prefix_boundary},
                                    &failure);
   if (!rendered && failure == ChatRenderFailure::kTooLong) {
     return std::unexpected(ContextExceeded(usable));

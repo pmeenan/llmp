@@ -149,6 +149,13 @@ PrefixEndpointKey ComputePrefixEndpointKey(const PrefixDomain& domain,
 
 void PrefixBucketTable::Insert(const PrefixEndpointKey& key, std::uint64_t handle,
                                std::chrono::steady_clock::time_point now) {
+  Insert(key, handle, now, now, 0);
+}
+
+void PrefixBucketTable::Insert(const PrefixEndpointKey& key, std::uint64_t handle,
+                               std::chrono::steady_clock::time_point created,
+                               std::chrono::steady_clock::time_point last_used,
+                               std::uint64_t reuses) {
   if (key.token_count == 0) return;
   const base::Xxh3Digest& bucket_digest =
       (key.tail_count == 0) ? key.endpoint_digest : key.parent_digest;
@@ -156,16 +163,17 @@ void PrefixBucketTable::Insert(const PrefixEndpointKey& key, std::uint64_t handl
   for (auto& entry : bucket) {
     if (entry.key == key) {
       entry.handle = handle;
-      entry.last_used = now;
+      entry.last_used = last_used;
+      entry.reuses = reuses;
       return;
     }
   }
   bucket.push_back(PrefixEntry{
       .key = key,
       .handle = handle,
-      .created = now,
-      .last_used = now,
-      .reuses = 0,
+      .created = created,
+      .last_used = last_used,
+      .reuses = reuses,
   });
 }
 

@@ -95,6 +95,7 @@
 #include "runtime/memory_policy.h"
 #include "runtime/model_settings.h"
 #include "runtime/prefill.h"
+#include "runtime/prefix_key.h"
 #include "runtime/pressure_trim.h"
 #include "runtime/snapshot_store.h"
 #include "runtime/state_keeper.h"
@@ -466,6 +467,7 @@ struct ChatRenderOptions {
   // The generation suffix neither opens nor closes the template's reasoning:
   // the model may open it itself (its tool format's reasoning_begin).
   bool* may_reason = nullptr;
+  std::uint32_t* prefix_boundary = nullptr;
 };
 enum class ChatRenderFailure : std::uint8_t { kOther, kTooLong, kCancelled, kMemory };
 
@@ -497,6 +499,23 @@ class Llm final : public Served {
     // from the same features as at the capture. None for one adopted from a
     // kept record (its next draft starts without them, as before).
     engine::SlotTapRows taps;
+  };
+
+  struct SharedPrefixCheckpoint {
+    std::uint64_t handle = 0;
+    PrefixEndpointKey key;
+    MemoryCharge tokens_charge;
+    std::vector<std::int32_t> tokens;
+    std::string caller_scope;
+    engine::CheckpointFile file;
+    std::vector<engine::LiveState::Range> footprint;
+    std::uint32_t cursor = 0;
+    execution::AdaptiveDepth decoding{1};
+    std::string layout;
+    engine::SlotTapRows taps;
+    Clock::time_point created;
+    Clock::time_point last_used;
+    std::uint64_t reuses = 0;
   };
 
  public:
@@ -538,7 +557,8 @@ class Llm final : public Served {
     Status PreparePrompt(std::span<const std::int32_t> tokens, std::uint32_t stable_boundary,
                          std::vector<float>& last, std::uint32_t& reused,
                          const PrefillGoOn& go_on = {}, PrefillRun* run = nullptr,
-                         bool fresh = false, bool resume = false);
+                         bool fresh = false, bool resume = false, std::uint32_t prefix_boundary = 0,
+                         std::string_view caller_scope = {});
     // Host-only admission. The session owns the supplied prompt and performs
     // reuse, chunks and checkpointing only through declared completed units.
     // With `resume`, `tokens` may equal the history exactly (a generation
@@ -547,7 +567,8 @@ class Llm final : public Served {
     // needs none).
     std::expected<std::unique_ptr<PromptSession>, std::string> BeginPrompt(
         std::span<const std::int32_t> tokens, std::uint32_t stable_boundary = 0, bool fresh = false,
-        bool resume = false) &;
+        bool resume = false, std::uint32_t prefix_boundary = 0,
+        std::string_view caller_scope = {}) &;
     // Literal teacher forcing in resource-admitted batches, as ScorePrompt.
     // A new scorer clears history; a resumed scorer restores its completed
     // prefix and first publishes any undelivered retired rows. The first supplied token has
@@ -997,7 +1018,8 @@ class Llm final : public Served {
   Status PreparePrompt(std::span<const std::int32_t> tokens, std::uint32_t stable_boundary,
                        std::vector<float>& last, std::uint32_t& reused,
                        const PrefillGoOn& go_on = {}, PrefillRun* run = nullptr, bool fresh = false,
-                       bool resume = false);
+                       bool resume = false, std::uint32_t prefix_boundary = 0,
+                       std::string_view caller_scope = {});
   // A prompt on one branch, advanced separately from peer decode steps.
   // NextUnit is host-only; Advance owns native work through its completed
   // boundary. Finish releases host ownership, not proof of GPU retirement.
@@ -1073,7 +1095,8 @@ class Llm final : public Served {
     friend struct LlmTestAccess;
     PromptSession(Llm& model, Branch& branch, std::uint32_t stable_boundary, bool fresh,
                   bool resume, bool scoring,
-                  std::function<bool(std::int32_t, std::span<const float>)> on_row);
+                  std::function<bool(std::int32_t, std::span<const float>)> on_row,
+                  std::uint32_t prefix_boundary = 0, std::string_view caller_scope = {});
     void NextPhase();
     PrefillHint NextPrefillHint(std::uint32_t current_end) const;
     Status PrepareChunk(std::uint32_t rows, bool defer_capacity);
@@ -1087,6 +1110,8 @@ class Llm final : public Served {
     MemoryCharge tokens_charge_;
     std::vector<std::int32_t> tokens_;
     const std::uint32_t stable_boundary_;
+    const std::uint32_t prefix_boundary_ = 0;
+    const std::string caller_scope_;
     const bool fresh_;
     const bool resume_;
     const bool scoring_;
@@ -1106,6 +1131,7 @@ class Llm final : public Served {
     std::optional<std::uint32_t> continuation_rows_{};
     std::optional<bool> continuation_sampling_{};
     bool checkpoint_pending_ = false;
+    bool prefix_checkpoint_pending_ = false;
     bool complete_ = false;
     bool finished_ = false;
     bool advancing_ = false;
@@ -1129,6 +1155,23 @@ class Llm final : public Served {
                          bool peer_want_head = true) const;
   std::size_t turn_checkpoints() const { return default_branch_.turn_checkpoints(); }
   std::uint64_t turn_checkpoint_bytes() const;
+  std::size_t shared_prefix_checkpoints() const { return shared_prefix_checkpoints_.size(); }
+  std::uint64_t shared_prefix_checkpoint_bytes() const;
+  std::uint64_t shared_prefix_reuses() const;
+  std::uint64_t shared_prefix_capture_bytes() const { return shared_prefix_capture_bytes_; }
+  bool shared_prefix_transfers_active() const { return prefix_transfers_.ActiveTransfers() != 0; }
+  std::size_t ReusableSharedPrefix(std::span<const std::int32_t> tokens,
+                                   std::string_view caller_scope = {}) const;
+  bool HasSharedPrefixCheckpoint(std::span<const std::int32_t> prefix,
+                                 std::string_view caller_scope = {}) const;
+  PrefixDomain PrefixDomainFor(std::string_view caller_scope) const;
+  void RebuildPrefixIndex() const;
+  std::size_t ExpireSharedPrefixCheckpoints(Clock::time_point now);
+  std::optional<Clock::time_point> OldestSharedPrefixCheckpoint() const;
+  std::uint64_t DropOldestSharedPrefixCheckpoint();
+  Status CaptureSharedPrefixCheckpoint(Branch& branch, std::string_view caller_scope,
+                                       const PrefillGoOn& go_on, bool& stopped,
+                                       const PromptSession* prompt = nullptr);
   // One resumable generation on the default conversation. The model,
   // options and `out` outlive the session; no other operation may mutate that
   // conversation before Finish. Borrowing preserves stateful callbacks.
@@ -1581,22 +1624,24 @@ class Llm final : public Served {
   Status PreparePrompt(Branch& branch, std::span<const std::int32_t> tokens,
                        std::uint32_t stable_boundary, std::vector<float>& last,
                        std::uint32_t& reused, const PrefillGoOn& go_on, PrefillRun* run, bool fresh,
-                       bool resume);
+                       bool resume, std::uint32_t prefix_boundary = 0,
+                       std::string_view caller_scope = {});
   Status CaptureTurnCheckpoint(Branch& branch, const PrefillGoOn& go_on, bool& stopped,
                                const PromptSession* prompt = nullptr);
   Status ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, std::uint32_t& reused,
                      bool fresh, bool resume, const PrefillGoOn& go_on, bool& stopped,
-                     const PromptSession* prompt = nullptr);
+                     const PromptSession* prompt = nullptr, std::string_view caller_scope = {});
   // The prompt tokens ReusePrompt would keep now, without its effects
   // (ReusablePrefix, with its fresh and resume cases): the live history it
   // continues, or a matching turn checkpoint's boundary; none where it
   // would clear (a stale history that shares a few tokens).
   std::uint32_t ReusableFor(const Branch& branch, std::span<const std::int32_t> tokens, bool fresh,
-                            bool resume) const;
+                            bool resume, std::string_view caller_scope = {}) const;
   std::expected<std::unique_ptr<PromptSession>, std::string> BeginPrompt(
       Branch& branch, std::span<const std::int32_t> tokens, std::uint32_t stable_boundary,
       bool fresh, bool resume = false, bool scoring = false,
-      std::function<bool(std::int32_t, std::span<const float>)> on_row = {});
+      std::function<bool(std::int32_t, std::span<const float>)> on_row = {},
+      std::uint32_t prefix_boundary = 0, std::string_view caller_scope = {});
   std::expected<std::unique_ptr<GenerationSession>, std::string> BeginGeneration(
       Branch& branch, const std::vector<float>& last, const GenerateOptions& options,
       Generation& out, bool resume = false, std::optional<std::int32_t> chosen = std::nullopt);
@@ -1644,6 +1689,11 @@ class Llm final : public Served {
   Clock::duration retention_ = kTurnCheckpointRetention;
   bool turn_checkpoints_ = true;  // set_turn_checkpoints
   std::function<bool(std::uint64_t)> checkpoint_admission_;
+  std::vector<SharedPrefixCheckpoint> shared_prefix_checkpoints_;
+  std::uint64_t next_shared_prefix_handle_ = 1;
+  std::uint64_t shared_prefix_capture_bytes_ = 0;
+  mutable PrefixBucketTable prefix_index_;
+  mutable SharedPrefixTransfers prefix_transfers_;
   std::function<void(std::string_view)> log_;
   void Say(std::string_view text) const {
     if (log_) {

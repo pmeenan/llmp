@@ -106,6 +106,9 @@ std::uint64_t Llm::token_history_bytes() const {
     const Branch& b = slot == 0 ? default_branch_ : *extra_branches_[slot - 1];
     bytes += b.history_charge_.bytes() + b.saved_history_charge_.bytes();
   }
+  for (const auto& c : shared_prefix_checkpoints_) {
+    bytes += c.tokens_charge.bytes();
+  }
   return bytes;
 }
 
@@ -191,15 +194,17 @@ Status Llm::Branch::ScorePrompt(
 Status Llm::Branch::PreparePrompt(std::span<const std::int32_t> tokens,
                                   std::uint32_t stable_boundary, std::vector<float>& last,
                                   std::uint32_t& reused, const PrefillGoOn& go_on, PrefillRun* run,
-                                  bool fresh, bool resume) {
+                                  bool fresh, bool resume, std::uint32_t prefix_boundary,
+                                  std::string_view caller_scope) {
   return model_.PreparePrompt(*this, tokens, stable_boundary, last, reused, go_on, run, fresh,
-                              resume);
+                              resume, prefix_boundary, caller_scope);
 }
 
 std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::BeginPrompt(
-    std::span<const std::int32_t> tokens, std::uint32_t stable_boundary, bool fresh,
-    bool resume) & {
-  return model_.BeginPrompt(*this, tokens, stable_boundary, fresh, resume);
+    std::span<const std::int32_t> tokens, std::uint32_t stable_boundary, bool fresh, bool resume,
+    std::uint32_t prefix_boundary, std::string_view caller_scope) & {
+  return model_.BeginPrompt(*this, tokens, stable_boundary, fresh, resume, false, {},
+                            prefix_boundary, caller_scope);
 }
 
 std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::BeginScoringPrompt(
@@ -249,12 +254,19 @@ Status Llm::ScorePrompt(std::span<const std::int32_t> tokens, std::vector<float>
 
 Status Llm::PreparePrompt(std::span<const std::int32_t> tokens, std::uint32_t stable_boundary,
                           std::vector<float>& last, std::uint32_t& reused, const PrefillGoOn& go_on,
-                          PrefillRun* run, bool fresh, bool resume) {
+                          PrefillRun* run, bool fresh, bool resume, std::uint32_t prefix_boundary,
+                          std::string_view caller_scope) {
   return default_branch_.PreparePrompt(tokens, stable_boundary, last, reused, go_on, run, fresh,
-                                       resume);
+                                       resume, prefix_boundary, caller_scope);
 }
 
-std::uint64_t Llm::turn_checkpoint_bytes() const { return default_branch_.turn_checkpoint_bytes(); }
+std::uint64_t Llm::turn_checkpoint_bytes() const {
+  std::uint64_t bytes = default_branch_.turn_checkpoint_bytes();
+  const auto sp = shared_prefix_checkpoint_bytes();
+  if (sp > std::numeric_limits<std::uint64_t>::max() - bytes)
+    return std::numeric_limits<std::uint64_t>::max();
+  return bytes + sp;
+}
 
 std::expected<std::unique_ptr<Llm::GenerationSession>, std::string> Llm::BeginGeneration(
     const std::vector<float>& last, const GenerateOptions& options, Generation& out) & {
@@ -337,6 +349,9 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
   if (stable_boundary != nullptr) {
     *stable_boundary = 0;
   }
+  if (options.prefix_boundary != nullptr) {
+    *options.prefix_boundary = 0;
+  }
   if (failure != nullptr) {
     *failure = ChatRenderFailure::kOther;
   }
@@ -402,12 +417,13 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
   // by the model's context (D-102).
   std::vector<tokenizer::TokenId> ids;
   std::vector<std::size_t> span_tokens;
+  const bool want_spans = stable_boundary != nullptr || options.prefix_boundary != nullptr;
   if (auto r = tokenizer_->EncodeMarked(rendered->text, rendered->specials,
                                         {.special = tokenizer::SpecialTokens::kUserDefinedOnly,
                                          .add_bos_eos = false,
                                          .max_bytes = rendered->text.size(),
                                          .max_tokens = options.max_tokens},
-                                        ids, stable_boundary == nullptr ? nullptr : &span_tokens);
+                                        ids, want_spans ? &span_tokens : nullptr);
       !r) {
     if (failure != nullptr && r.error().rule == tokenizer::Rule::kOutputTooLarge) {
       *failure = ChatRenderFailure::kTooLong;
@@ -427,6 +443,73 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
           *stable_boundary = static_cast<std::uint32_t>(span_tokens[i]);
           break;
         }
+      }
+    }
+  }
+  if (options.prefix_boundary != nullptr) {
+    for (const chat::Boundary& boundary : rendered->boundaries) {
+      if (boundary.kind != chat::BoundaryKind::kPrefixEnd || boundary.offset == 0 ||
+          boundary.offset >= rendered->text.size()) {
+        continue;
+      }
+      bool resolved = false;
+      for (std::size_t i = 0; i < rendered->specials.size(); ++i) {
+        if (rendered->specials[i].offset == boundary.offset && 0 < span_tokens[i] &&
+            span_tokens[i] < ids.size()) {
+          *options.prefix_boundary = static_cast<std::uint32_t>(span_tokens[i]);
+          resolved = true;
+          break;
+        }
+      }
+      if (!resolved) {
+        std::vector<tokenizer::SpecialSpan> prefix_specials;
+        for (const auto& sp : rendered->specials) {
+          if (sp.offset + sp.length <= boundary.offset) {
+            prefix_specials.push_back(sp);
+          }
+        }
+        std::vector<tokenizer::TokenId> prefix_ids;
+        MemoryCharge prefix_charge;
+        bool charge_ok = true;
+        if (options.memory != nullptr) {
+          const auto prefix_text = rendered->text.substr(0, boundary.offset);
+          const auto output = std::min<std::uint64_t>(
+              tokenizer_->OutputTokensBound(prefix_text.size()), options.max_tokens);
+          std::uint64_t need = 0, output_bytes = 0, span_bytes = 0;
+          if (__builtin_mul_overflow(output, std::uint64_t{2 * sizeof(tokenizer::TokenId)},
+                                     &output_bytes) ||
+              __builtin_mul_overflow(static_cast<std::uint64_t>(prefix_specials.size()),
+                                     std::uint64_t{2 * sizeof(std::size_t)}, &span_bytes) ||
+              __builtin_add_overflow(tokenizer_->WorkingBytes(prefix_text), output_bytes, &need) ||
+              __builtin_add_overflow(need, span_bytes, &need)) {
+            charge_ok = false;
+          } else {
+            charge_ok = prefix_charge.Add(*options.memory, need);
+          }
+        }
+        if (charge_ok) {
+          if (auto pr = tokenizer_->EncodeMarked(
+                  rendered->text.substr(0, boundary.offset), prefix_specials,
+                  {.special = tokenizer::SpecialTokens::kUserDefinedOnly,
+                   .add_bos_eos = false,
+                   .max_bytes = boundary.offset,
+                   .max_tokens = options.max_tokens},
+                  prefix_ids, nullptr);
+              pr) {
+            if (0 < prefix_ids.size() && prefix_ids.size() < ids.size() &&
+                CommonPrefix(prefix_ids, ids) == prefix_ids.size()) {
+              *options.prefix_boundary = static_cast<std::uint32_t>(prefix_ids.size());
+              resolved = true;
+            }
+          }
+        }
+      }
+      if (resolved) {
+        if (stable_boundary != nullptr && *stable_boundary != 0 &&
+            *options.prefix_boundary > *stable_boundary) {
+          *options.prefix_boundary = *stable_boundary;
+        }
+        break;
       }
     }
   }
@@ -1520,121 +1603,436 @@ std::uint64_t Llm::DropOldestTurnCheckpoint(Branch& branch) {
 }
 
 std::uint32_t Llm::ReusableFor(const Branch& branch, std::span<const std::int32_t> tokens,
-                               bool fresh, bool resume) const {
+                               bool fresh, bool resume, std::string_view caller_scope) const {
   if (fresh) {
     return 0;
   }
   const std::size_t prefix = ReusablePrefix(branch, tokens);
+  if (prefix != 0) {
+    return static_cast<std::uint32_t>(prefix);
+  }
   // A generation set aside for its peers resumes from its whole prompt.
-  if (prefix == 0 && resume && !branch.history_.empty() &&
-      branch.history_.size() == tokens.size() && !branch.needs_clear_ && StateUsableFor(branch) &&
+  if (resume && !branch.history_.empty() && branch.history_.size() == tokens.size() &&
+      !branch.needs_clear_ && StateUsableFor(branch) &&
       CommonPrefix(branch.history_, tokens) == tokens.size()) {
     return static_cast<std::uint32_t>(tokens.size());
   }
-  return static_cast<std::uint32_t>(prefix);
+  return static_cast<std::uint32_t>(ReusableSharedPrefix(tokens, caller_scope));
 }
 
 Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, std::uint32_t& reused,
                         bool fresh, bool resume, const PrefillGoOn& go_on, bool& stopped,
-                        const PromptSession* prompt) {
+                        const PromptSession* prompt, std::string_view caller_scope) {
   reused = 0;
   const auto now = Clock::now();
-  if (fresh || branch.needs_clear_ || !StateUsableFor(branch) ||
-      (!branch.HeldByContinuation() && now - branch.history_used_.at >= retention_)) {
-    return Clear(branch, prompt);
-  }
-  std::erase_if(branch.turn_checkpoints_, [&](const TurnCheckpoint& checkpoint) {
-    return now - checkpoint.boundary.created >= retention_;
-  });
-  const std::size_t common = CommonPrefix(branch.history_, tokens);
-  // The live state continues the prompt (with `resume`, it may be the
-  // whole prompt: a generation set aside for its peers resumes from it).
-  const bool live = !branch.history_.empty() && common == branch.history_.size() &&
-                    (common < tokens.size() || (resume && common == tokens.size()));
-  std::vector<TurnBoundary> boundaries;
-  boundaries.reserve(branch.turn_checkpoints_.size());
-  for (const TurnCheckpoint& checkpoint : branch.turn_checkpoints_) {
-    boundaries.push_back(checkpoint.boundary);
-  }
-  const auto match = live
-                         ? std::nullopt
-                         : MatchingTurnBoundary(boundaries, common, tokens.size(), now, retention_);
-  if (!live && !match) {
-    return Clear(branch, prompt);  // a spilled state is discarded with it
-  }
-  // Spill, not clear: an idle conversation's state spilled for capacity
-  // comes back exactly as it left before it is reused (refused for
-  // capacity: the unit runs again once the runtime made room).
-  if (bool refused = false; SpilledFor(branch)) {
-    if (auto restored = RestoreSpilled(branch, refused); !restored) {
-      if (refused) {
-        return restored;  // the caller defers it (PromptSession::Advance)
+  const bool branch_expired =
+      !branch.HeldByContinuation() && now - branch.history_used_.at >= retention_;
+  const bool branch_usable =
+      !fresh && !branch.needs_clear_ && StateUsableFor(branch) && !branch_expired;
+  bool live = false;
+  std::optional<std::size_t> match;
+  std::size_t common = 0;
+  if (branch_usable) {
+    std::erase_if(branch.turn_checkpoints_, [&](const TurnCheckpoint& checkpoint) {
+      return now - checkpoint.boundary.created >= retention_;
+    });
+    common = CommonPrefix(branch.history_, tokens);
+    live = !branch.history_.empty() && common == branch.history_.size() &&
+           (common < tokens.size() || (resume && common == tokens.size()));
+    if (!live) {
+      std::vector<TurnBoundary> boundaries;
+      boundaries.reserve(branch.turn_checkpoints_.size());
+      for (const TurnCheckpoint& checkpoint : branch.turn_checkpoints_) {
+        boundaries.push_back(checkpoint.boundary);
       }
-      Say(
-          std::format("{}: a spilled conversation of {} tokens was not restored ({}): the "
-                      "prompt is prefilled from its start",
-                      name(), branch.history_.size(), restored.error()));
-      return Clear(branch, prompt);
+      match = MatchingTurnBoundary(boundaries, common, tokens.size(), now, retention_);
     }
   }
+
   if (live) {
+    if (bool refused = false; SpilledFor(branch)) {
+      if (auto restored = RestoreSpilled(branch, refused); !restored) {
+        if (refused) {
+          return restored;
+        }
+        Say(
+            std::format("{}: a spilled conversation of {} tokens was not restored ({}): the "
+                        "prompt is prefilled from its start",
+                        name(), branch.history_.size(), restored.error()));
+        return Clear(branch, prompt);
+      }
+    }
     reused = static_cast<std::uint32_t>(common);
     branch.history_used_ = now;
     return {};
   }
-  TurnCheckpoint& checkpoint = branch.turn_checkpoints_[*match];
-  const auto position = static_cast<std::uint32_t>(checkpoint.boundary.position);
-  const auto restored_cursor = checkpoint.cursor;
-  const auto restored_decoding = checkpoint.decoding;
-  const auto restored_taps = checkpoint.taps;
+
+  if (match) {
+    if (bool refused = false; SpilledFor(branch)) {
+      if (auto restored = RestoreSpilled(branch, refused); !restored) {
+        if (refused) {
+          return restored;
+        }
+        Say(
+            std::format("{}: a spilled conversation of {} tokens was not restored ({}): the "
+                        "prompt is prefilled from its start",
+                        name(), branch.history_.size(), restored.error()));
+        return Clear(branch, prompt);
+      }
+    }
+    TurnCheckpoint& checkpoint = branch.turn_checkpoints_[*match];
+    const auto position = static_cast<std::uint32_t>(checkpoint.boundary.position);
+    const auto restored_cursor = checkpoint.cursor;
+    const auto restored_decoding = checkpoint.decoding;
+    const auto restored_taps = checkpoint.taps;
+    if (auto settled = SettleFor(branch); !settled) {
+      Forget(branch, prompt);
+      return settled;
+    }
+    const engine::CheckpointFile::Continue progress =
+        go_on ? engine::CheckpointFile::Continue([&]() { return go_on(0); })
+              : engine::CheckpointFile::Continue{};
+    auto restored = checkpoint.file.Restore(
+        *node_,
+        [&]() {
+          return PreparePositionRestoreFor(branch, position, restored_cursor, checkpoint.footprint,
+                                           checkpoint.layout);
+        },
+        [&](void* host, std::span<const engine::LiveState::Range> page,
+            engine::LiveState::CopyRetirement* retirement) {
+          return CopyCheckpointStateFor(branch, host, page, false, retirement);
+        },
+        progress);
+    if (!restored) {
+      if (StateRefusedFor(branch) && StateUsableFor(branch)) return Error(restored.error().detail);
+      if (restored.error().cancelled) {
+        stopped = true;
+        return restored.error().invalid_state ? Clear(branch, prompt) : Status{};
+      }
+      Say(
+          std::format("{}: the turn checkpoint at {} tokens was not restored ({}): the prompt is "
+                      "prefilled from its start",
+                      name(), position, restored.error().detail));
+      return Clear(branch, prompt);
+    }
+    if (auto completed = CompletePositionRestoreFor(branch, position); !completed) {
+      Forget(branch, prompt);
+      return completed;
+    }
+    branch.history_.resize(position);
+    RestoreTurnDecodingStateFor(branch, restored_decoding);
+    if (restored_taps.stages != 0)
+      std::ignore = runner_->RestoreTapRows(Slot(branch), restored_taps);
+    std::erase_if(branch.turn_checkpoints_,
+                  [&](const TurnCheckpoint& c) { return c.boundary.position > position; });
+    reused = static_cast<std::uint32_t>(position);
+    branch.needs_clear_ = false;
+    branch.history_used_ = now;
+    return {};
+  }
+
+  ExpireSharedPrefixCheckpoints(now);
+  if (!fresh) {
+    auto hit = prefix_index_.LookupLongest(PrefixDomainFor(caller_scope), tokens, now, retention_);
+    if (hit) {
+      auto it = std::ranges::find_if(
+          shared_prefix_checkpoints_,
+          [&](const SharedPrefixCheckpoint& c) { return c.handle == hit->handle; });
+      if (it != shared_prefix_checkpoints_.end()) {
+        SharedPrefixCheckpoint& c = *it;
+        const auto position = static_cast<std::uint32_t>(c.key.token_count);
+        if (position < tokens.size() && c.caller_scope == caller_scope &&
+            c.layout == KeptLayout() && CommonPrefix(c.tokens, tokens) == position) {
+          auto ticket = prefix_transfers_.Acquire(c.key.endpoint_digest);
+          bool transfer_ok = false;
+          Llm& self = *this;
+          struct TransferGuard {
+            Llm& model;
+            SharedPrefixTransfers& transfers;
+            std::uint64_t ticket_id;
+            bool& ok;
+            ~TransferGuard() {
+              transfers.Complete(ticket_id, ok);
+              if (!ok) {
+                model.RebuildPrefixIndex();
+              }
+            }
+          } guard{self, prefix_transfers_, ticket.ticket_id, transfer_ok};
+
+          if (auto r = Clear(branch, prompt); !r) {
+            return r;
+          }
+
+          if (!ReserveTokens(branch, branch.history_, branch.history_charge_, position)) {
+            return Clear(branch, prompt);
+          }
+
+          if (auto settled = SettleFor(branch); !settled) {
+            Forget(branch, prompt);
+            return settled;
+          }
+
+          const engine::CheckpointFile::Continue progress =
+              go_on ? engine::CheckpointFile::Continue([&]() { return go_on(0); })
+                    : engine::CheckpointFile::Continue{};
+          const auto restored_cursor = c.cursor;
+          const auto restored_decoding = c.decoding;
+          const auto restored_taps = c.taps;
+          auto restored = c.file.Restore(
+              *node_,
+              [&]() {
+                return PreparePositionRestoreFor(branch, position, restored_cursor, c.footprint,
+                                                 c.layout);
+              },
+              [&](void* host, std::span<const engine::LiveState::Range> page,
+                  engine::LiveState::CopyRetirement* retirement) {
+                return CopyCheckpointStateFor(branch, host, page, false, retirement);
+              },
+              progress);
+          if (!restored) {
+            if (StateRefusedFor(branch) && StateUsableFor(branch))
+              return Error(restored.error().detail);
+            if (restored.error().cancelled) {
+              stopped = true;
+              return restored.error().invalid_state ? Clear(branch, prompt) : Status{};
+            }
+            Say(
+                std::format("{}: the shared prefix checkpoint at {} tokens was not restored ({}): "
+                            "the prompt is prefilled from its start",
+                            name(), position, restored.error().detail));
+            return Clear(branch, prompt);
+          }
+          if (auto completed = CompletePositionRestoreFor(branch, position); !completed) {
+            Forget(branch, prompt);
+            return completed;
+          }
+          c.last_used = now;
+          c.reuses = hit->reuses;
+          branch.history_.assign(c.tokens.begin(), c.tokens.end());
+          RestoreTurnDecodingStateFor(branch, restored_decoding);
+          if (restored_taps.stages != 0)
+            std::ignore = runner_->RestoreTapRows(Slot(branch), restored_taps);
+          branch.turn_checkpoints_.clear();
+          reused = position;
+          branch.needs_clear_ = false;
+          branch.history_used_ = now;
+          transfer_ok = true;
+          return {};
+        }
+      }
+      RebuildPrefixIndex();
+    }
+  }
+
+  return Clear(branch, prompt);
+}
+
+Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, std::string_view caller_scope,
+                                          const PrefillGoOn& go_on, bool& stopped,
+                                          const PromptSession* prompt) {
+  if (branch.history_.empty()) {
+    return {};
+  }
+  const std::size_t position = branch.history_.size();
+  if (HasSharedPrefixCheckpoint(branch.history_, caller_scope)) {
+    return {};
+  }
   if (auto settled = SettleFor(branch); !settled) {
-    Forget(branch, prompt);
     return settled;
   }
+  auto ranges = CheckpointRangesFor(branch, static_cast<std::uint32_t>(position));
+  if (!ranges) {
+    return std::unexpected(ranges.error());
+  }
+  if (!turn_checkpoints_) {
+    return {};
+  }
+  std::uint64_t file_bytes = 0;
+  for (const auto& range : *ranges) {
+    constexpr auto alignment = kept::kFileAlignment;
+    const auto most = std::numeric_limits<std::uint64_t>::max();
+    if (range.bytes > most - (alignment - 1)) return {};
+    const auto padded = (range.bytes + alignment - 1) / alignment * alignment;
+    if (padded > most - file_bytes) return {};
+    file_bytes += padded;
+  }
+  if (checkpoint_admission_ && !checkpoint_admission_(file_bytes)) {
+    return {};
+  }
+  base::Check(shared_prefix_capture_bytes_ == 0,
+              "a shared prefix checkpoint capture is already under way");
+  struct CaptureCapacity {
+    std::uint64_t& bytes;
+    ~CaptureCapacity() { bytes = 0; }
+  } capacity{shared_prefix_capture_bytes_};
+  capacity.bytes = file_bytes;
+
+  MemoryCharge tokens_charge;
+  std::vector<std::int32_t> tokens;
+  if (!ReserveTokens(branch, tokens, tokens_charge, position)) {
+    return {};
+  }
+  tokens.assign(branch.history_.begin(), branch.history_.end());
+
   const engine::CheckpointFile::Continue progress =
       go_on ? engine::CheckpointFile::Continue([&]() { return go_on(0); })
             : engine::CheckpointFile::Continue{};
-  auto restored = checkpoint.file.Restore(
-      *node_,
-      [&]() {
-        return PreparePositionRestoreFor(branch, position, restored_cursor, checkpoint.footprint,
-                                         checkpoint.layout);
-      },
+  const engine::CheckpointFile::Place place{
+      .directory = checkpoint_directory_, .dir = -1, .name = {}};
+  auto file = engine::CheckpointFile::Capture(
+      *node_, place, *ranges,
       [&](void* host, std::span<const engine::LiveState::Range> page,
           engine::LiveState::CopyRetirement* retirement) {
-        return CopyCheckpointStateFor(branch, host, page, false, retirement);
+        return CopyCheckpointStateFor(branch, host, page, true, retirement);
       },
       progress);
-  if (!restored) {
-    if (StateRefusedFor(branch) && StateUsableFor(branch)) return Error(restored.error().detail);
-    if (restored.error().cancelled) {
-      stopped = true;
-      return restored.error().invalid_state ? Clear(branch, prompt) : Status{};
+  if (!file) {
+    ReleaseTokens(tokens, tokens_charge);
+    if (file.error().invalid_state) {
+      Forget(branch, prompt);
+      return Error("saving a shared prefix checkpoint: " + file.error().detail);
     }
-    Say(
-        std::format("{}: the turn checkpoint at {} tokens was not restored ({}): the prompt is "
-                    "prefilled from its start",
-                    name(), position, restored.error().detail));
-    // Before mutation this is an optional cache miss. After mutation, Clear
-    // drops the branch before any fresh prefill; an uncertain device copy
-    // may make Clear fail, in which case the runtime stops normally.
-    return Clear(branch, prompt);
+    stopped = file.error().cancelled;
+    if (!stopped) {
+      Say(std::format("{}: a shared prefix checkpoint at {} tokens was not saved: {}", name(),
+                      position, file.error().detail));
+    }
+    return {};
   }
-  if (auto completed = CompletePositionRestoreFor(branch, position); !completed) {
-    Forget(branch, prompt);
-    return completed;
+  const auto now = Clock::now();
+  PrefixDomain domain = PrefixDomainFor(caller_scope);
+  PrefixEndpointKey key = ComputePrefixEndpointKey(domain, tokens, position);
+  const std::uint64_t handle = next_shared_prefix_handle_++;
+  SharedPrefixCheckpoint cp{
+      .handle = handle,
+      .key = key,
+      .tokens_charge = std::move(tokens_charge),
+      .tokens = std::move(tokens),
+      .caller_scope = std::string(caller_scope),
+      .file = std::move(*file),
+      .footprint = UsedStateRangesFor(branch),
+      .cursor = CursorFor(branch),
+      .decoding = TurnDecodingStateFor(branch),
+      .layout = KeptLayout(),
+      .taps = runner_->SaveTapRows(Slot(branch)),
+      .created = now,
+      .last_used = now,
+      .reuses = 0,
+  };
+  shared_prefix_checkpoints_.push_back(std::move(cp));
+  prefix_index_.Insert(key, handle, now, now, 0);
+  capacity.bytes = 0;
+  if (shared_prefix_checkpoints_.size() > kept::kMostCheckpoints) {
+    (void)DropOldestSharedPrefixCheckpoint();
   }
-  branch.history_.resize(position);
-  RestoreTurnDecodingStateFor(branch, restored_decoding);
-  // The saved tap cells, described (refused, harmlessly, unless the state
-  // is exactly the one captured: the same committed positions).
-  if (restored_taps.stages != 0) std::ignore = runner_->RestoreTapRows(Slot(branch), restored_taps);
-  std::erase_if(branch.turn_checkpoints_,
-                [&](const TurnCheckpoint& c) { return c.boundary.position > position; });
-  reused = static_cast<std::uint32_t>(position);
-  branch.needs_clear_ = false;
-  branch.history_used_ = now;
   return {};
+}
+
+std::uint64_t Llm::shared_prefix_checkpoint_bytes() const {
+  std::uint64_t bytes = shared_prefix_capture_bytes_;
+  for (const auto& cp : shared_prefix_checkpoints_) {
+    const auto file_bytes = cp.file.file_bytes();
+    if (file_bytes > std::numeric_limits<std::uint64_t>::max() - bytes)
+      return std::numeric_limits<std::uint64_t>::max();
+    bytes += file_bytes;
+  }
+  return bytes;
+}
+
+std::uint64_t Llm::shared_prefix_reuses() const {
+  std::uint64_t total = 0;
+  for (const auto& cp : shared_prefix_checkpoints_) {
+    total += cp.reuses;
+  }
+  return total;
+}
+
+std::size_t Llm::ReusableSharedPrefix(std::span<const std::int32_t> tokens,
+                                      std::string_view caller_scope) const {
+  if (tokens.size() <= 1) return 0;
+  const auto now = Clock::now();
+  std::size_t best = 0;
+  for (const auto& cp : shared_prefix_checkpoints_) {
+    if (now - cp.last_used < retention_ && cp.caller_scope == caller_scope &&
+        cp.layout == KeptLayout() && cp.tokens.size() < tokens.size() && cp.tokens.size() > best &&
+        CommonPrefix(cp.tokens, tokens) == cp.tokens.size()) {
+      best = cp.tokens.size();
+    }
+  }
+  return best;
+}
+
+bool Llm::HasSharedPrefixCheckpoint(std::span<const std::int32_t> prefix,
+                                    std::string_view caller_scope) const {
+  const auto now = Clock::now();
+  for (const auto& cp : shared_prefix_checkpoints_) {
+    if (now - cp.last_used < retention_ && cp.caller_scope == caller_scope &&
+        cp.layout == KeptLayout() && cp.tokens.size() == prefix.size() &&
+        CommonPrefix(cp.tokens, prefix) == prefix.size()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+PrefixDomain Llm::PrefixDomainFor(std::string_view caller_scope) const {
+  return PrefixDomain{
+      .artifact_id = entry_.artifact.value_or(name_),
+      .plan_id = KeptLayout(),
+      .caller_scope = std::string(caller_scope),
+      .conditioning = {},
+  };
+}
+
+void Llm::RebuildPrefixIndex() const {
+  prefix_index_.Clear();
+  for (const auto& cp : shared_prefix_checkpoints_) {
+    prefix_index_.Insert(cp.key, cp.handle, cp.created, cp.last_used, cp.reuses);
+  }
+}
+
+std::size_t Llm::ExpireSharedPrefixCheckpoints(Clock::time_point now) {
+  if (shared_prefix_capture_bytes_ != 0 || shared_prefix_transfers_active()) {
+    return 0;
+  }
+  std::size_t expired = 0;
+  for (auto it = shared_prefix_checkpoints_.begin(); it != shared_prefix_checkpoints_.end();) {
+    if (now - it->last_used >= retention_) {
+      ReleaseTokens(it->tokens, it->tokens_charge);
+      it = shared_prefix_checkpoints_.erase(it);
+      ++expired;
+    } else {
+      ++it;
+    }
+  }
+  if (expired != 0) {
+    RebuildPrefixIndex();
+  }
+  return expired;
+}
+
+std::optional<Clock::time_point> Llm::OldestSharedPrefixCheckpoint() const {
+  if (shared_prefix_checkpoints_.empty() || shared_prefix_capture_bytes_ != 0 ||
+      shared_prefix_transfers_active()) {
+    return std::nullopt;
+  }
+  return std::ranges::min_element(shared_prefix_checkpoints_, {},
+                                  [](const SharedPrefixCheckpoint& c) { return c.last_used; })
+      ->last_used;
+}
+
+std::uint64_t Llm::DropOldestSharedPrefixCheckpoint() {
+  if (shared_prefix_checkpoints_.empty() || shared_prefix_capture_bytes_ != 0 ||
+      shared_prefix_transfers_active()) {
+    return 0;
+  }
+  const auto oldest = std::ranges::min_element(
+      shared_prefix_checkpoints_, {}, [](const SharedPrefixCheckpoint& c) { return c.last_used; });
+  const std::uint64_t bytes = oldest->file.file_bytes();
+  ReleaseTokens(oldest->tokens, oldest->tokens_charge);
+  shared_prefix_checkpoints_.erase(oldest);
+  RebuildPrefixIndex();
+  return bytes;
 }
 
 Status Llm::SaveState(Branch& branch, void* host) {

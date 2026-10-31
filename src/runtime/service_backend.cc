@@ -42,7 +42,7 @@ namespace {
 class DummyExchange final : public api::Exchange {
  public:
   bool Admit(const Admission&) override { return true; }
-  bool Next(api::Phase, std::uint64_t) override { return true; }
+  bool Next(Phase, std::uint64_t) override { return true; }
   bool Reasoning(std::string_view) override { return true; }
   bool Content(std::string_view) override { return true; }
   bool Continue() override { return true; }
@@ -202,7 +202,8 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     if (max_tokens == 0 || generation.stopped) return {};
     std::vector<float> last;
     if (auto r = l.PreparePrompt(tokens, rendered.stable_boundary, last, reused, go_on, &prefill,
-                                 false, resume != nullptr);
+                                 false, resume != nullptr, rendered.prefix_boundary,
+                                 rendered.caller_scope);
         !r) {
       return capacity(r, "the prompt could not be processed: ");
     }

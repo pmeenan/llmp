@@ -78,6 +78,8 @@ struct PrefillRun {
   // Scoring only: last token position delivered to the score callback. This
   // can precede end when cancellation follows a retired multirow batch.
   std::uint32_t published = 0;
+  std::uint32_t expected_chunks = 0;
+  bool hit_launches_verified = false;
 };
 
 // Runs positions [from, end) in chunks of at most `rows`, in order (one of

@@ -24,6 +24,20 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Minimal shared-prefix reuse across conversations
+  (`src/runtime/serving.h`, `src/runtime/serving.cc`, `src/runtime/llm.cc`,
+  `src/runtime/llm_prompt.cc`, `src/runtime/service_request.h`, `src/runtime/service_request.cc`,
+  `src/runtime/service_cohort.cc`, `src/runtime/service_backend.cc`, `src/runtime/prefill.h`):
+  cross-conversation shared-prefix checkpoint capture and restoration across full KV, sliding window,
+  recurrent state, compressor carries, and drafter taps from renderer-reported declared prefix
+  boundaries (`BoundaryKind::kPrefixEnd`); model-wide shared prefix cache with independent
+  retention ($T_{\text{prefix}}$ = 168h, D-031), transfer rendezvous deduplication (`SharedPrefixTransfers`),
+  and domain separation by artifact, plan, layout, and `caller_scope`; prefill launch hit predictor
+  verification (`expected_chunks`, `hit_launches_verified`); byte stability measurements for
+  multi-kilobyte OpenCode v1.19.3, Claude Code, and Codex agent prompts across Qwen 3.8, DeepSeek V4,
+  and Gemma 4 templates with exact divergence documentation for cross-folder and cross-date variations
+  ([evidence](docs/experiments/m35-shared-prefix-reuse/README.md)).
+
 - Lossless scale compression (CSF) streaming decoders in the native importer
   (`src/import/route.h`, `src/import/route.cc`, `src/import/readers/hf_quant.cc`):
   support for NVFP4 (`byte-window4-fixed-stream-u24-exceptions/1`) and MXFP4

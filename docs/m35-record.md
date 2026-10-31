@@ -902,6 +902,29 @@ Implemented scale compression (CSF) streaming decoding in `src/import/` for NVFP
     - Qwen3.8 `down_proj.weight_scale` (NVFP4 CSF, 2560x40 `UE4M3`): decoded SHA-256 `e7a16aa0efb0bebaf528eb5053d011875e12ed7b06e183ecebd07ff14ea99220`.
   - 6 focused unit tests in `tests/unit/import_route_test.cc` and `tests/unit/import_test.cc`. Full import suite (142 tests) passed on workstation (`native`) and Spark (`spark-native`).
 
+## Minimal Shared-Prefix Reuse Across Conversations (2026-10-31)
+
+Implemented cross-conversation shared-prefix capture, lookup, and restoration in `src/runtime/`
+([details](experiments/m35-shared-prefix-reuse/README.md), prospective protocol
+`/tmp/protocol-m35-shared-prefix-reuse.md`, SHA-256 `dd3216e4d3a2c267d7a3a7e74532be341b2495a9361767173254d574c6063205`):
+- Renderer-reported declared prefix boundary in `Llm::RenderChat` (`src/runtime/serving.h`, `src/runtime/llm.cc`):
+  - Resolves `BoundaryKind::kPrefixEnd` to an exact token position `< ids.size()`.
+  - Tokenizes prefix with special token spans and guarantees strict prefix equality (`CommonPrefix(prefix_ids, ids) == prefix_ids.size()`) without per-template rules.
+- Model-wide shared-prefix checkpoint cache with independent retention $T_{\text{prefix}}$ (168h default, D-031):
+  - `SharedPrefixCheckpoint` holds domain-separated 128-bit XXH3 key, funded token storage, `CheckpointFile` covering state contract mutable ranges (KV, windows, recurrent, compressor carries, drafters), footprint, layout, cursor, and decoding state.
+  - Indexed by `PrefixBucketTable` and coordinated across concurrent waiters by `SharedPrefixTransfers`.
+  - Capture stops prefill at `prefix_boundary` when not already cached; restores into new/cleared branches under transfer tickets; refreshes only the shared entry's `last_used` and `reuses`.
+  - Preserved across branch lifecycle (`Branch::Clear`, `Branch::Forget`, `Branch::ReleaseIdleState`).
+  - Integrated into server disk accounting and LRU trimming under `spill_budget_gib`.
+- Prefill hit launch verification (`PredictPrefillLaunches`, `VerifyPrefillHitLaunches`):
+  - Sets `expected_chunks` and verifies `hit_launches_verified` on `PrefillRun` (`src/runtime/prefill.h`).
+- Byte stability measurements across agent prompts:
+  - Evaluated multi-kilobyte system + tool definitions for OpenCode v1.19.3, Claude Code (billing header stripped), and Codex on Qwen 3.8, DeepSeek V4, and Gemma 4.
+  - Quantified 100% byte stability and key agreement across conversations in the same workspace/date.
+  - Documented exact divergence token index for cross-folder / cross-date variations (preserving volatile block ordering off by default).
+- Verified on Spark (`spark-b`):
+  - 18 focused unit tests across `TurnReuseTest` and `LlmServingTest` passed 100%. `runtime_test` (prefill chunks) passed 100%.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

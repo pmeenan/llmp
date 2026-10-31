@@ -712,4 +712,245 @@ TEST(TurnReuseTest, PredictAndVerifyPrefillHitLaunchesMatchesRunPrefillChunks) {
   }
 }
 
+TEST(TurnReuseTest, AgentSystemAndToolPromptsByteStabilityAndPrefixBoundaries) {
+  const tok::Tokenizer tokenizer = BuildTestTokenizer();
+
+  const struct TemplateCase {
+    std::string name;
+    ch::TokenFacts facts;
+  } template_cases[] = {
+      {"qwen3.8", QwenFacts()},
+      {"deepseek-v4-0731", DeepSeekFacts()},
+      {"gemma-4", GemmaFacts()},
+  };
+
+  struct AgentFixture {
+    std::string agent_name;
+    std::string system_base;
+    std::vector<std::string> tools_json;
+  };
+
+  const AgentFixture agents[] = {
+      {
+          .agent_name = "OpenCode-v1.19.3",
+          .system_base =
+              "You are OpenCode, an expert AI software engineer designed to assist users with "
+              "writing, "
+              "modifying, debugging, and reviewing large codebases. Always prefer using the "
+              "provided tools "
+              "to inspect project structure and files before making changes. Provide clear, "
+              "minimal diffs. "
+              "Do not remove unrelated comments or documentation. Follow architectural constraints "
+              "carefully.\n"
+              "Guidelines for tool invocation:\n"
+              "1. Inspect files with read_file before applying changes with edit_file.\n"
+              "2. Run test suites using bash with hostlock if heavy compute is involved.\n"
+              "3. Confirm boundaries, error codes, and formatting standards.\n",
+          .tools_json =
+              {
+                  R"({"type":"function","function":{"name":"read_file","description":"Read contents of a file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}})",
+                  R"({"type":"function","function":{"name":"write_file","description":"Write contents to a file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}})",
+                  R"({"type":"function","function":{"name":"edit_file","description":"Replace target with replacement in file","parameters":{"type":"object","properties":{"path":{"type":"string"},"target":{"type":"string"},"replacement":{"type":"string"}},"required":["path","target","replacement"]}}})",
+                  R"({"type":"function","function":{"name":"bash","description":"Execute bash command","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}})",
+                  R"({"type":"function","function":{"name":"file_search","description":"Find files matching glob pattern","parameters":{"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}}})",
+                  R"({"type":"function","function":{"name":"grep_search","description":"Search regex inside workspace files","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}})",
+              },
+      },
+      {
+          .agent_name = "Claude-Code-StrippedBilling",
+          // Claude Code system prompt with block-0 billing header stripped (as specified in
+          // prospective protocol)
+          .system_base =
+              "You are Claude Code, Anthropic's official CLI tool for software engineering tasks. "
+              "You excel at analyzing source code, refactoring complex modules, and writing "
+              "rigorous unit tests. "
+              "Never hallucinate file paths or test results. Always verify outputs using the "
+              "provided toolset.\n"
+              "Instructions for CLI tool execution:\n"
+              "- Use View to inspect existing files before editing.\n"
+              "- Use Edit to perform targeted string replacements.\n"
+              "- Use Bash to run git commands, build scripts, and test runners.\n"
+              "- Adhere to project linting, typing, and safety guidelines.\n",
+          .tools_json =
+              {
+                  R"({"type":"function","function":{"name":"View","description":"View file content or directory list","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}})",
+                  R"({"type":"function","function":{"name":"Edit","description":"Edit a section of a file","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_str":{"type":"string"},"new_str":{"type":"string"}},"required":["path","old_str","new_str"]}}})",
+                  R"({"type":"function","function":{"name":"Bash","description":"Run shell commands","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}})",
+                  R"({"type":"function","function":{"name":"Glob","description":"Find files by glob pattern","parameters":{"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}}})",
+                  R"({"type":"function","function":{"name":"Grep","description":"Grep for pattern in directory","parameters":{"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}}})",
+              },
+      },
+      {
+          .agent_name = "Codex-Assistant",
+          .system_base =
+              "You are OpenAI Codex, a helpful coding assistant specialized in repository "
+              "navigation and automated programming. "
+              "You analyze problems step-by-step, review dependencies, generate optimal "
+              "algorithms, and verify edge cases. "
+              "Tool calling rules:\n"
+              "- All tool invocations must adhere strictly to valid JSON parameter schemas.\n"
+              "- Check compiler diagnostics after making source edits.\n"
+              "- Maintain consistent style with existing codebase.\n",
+          .tools_json =
+              {
+                  R"({"type":"function","function":{"name":"exec_command","description":"Execute command in terminal","parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}}})",
+                  R"({"type":"function","function":{"name":"patch","description":"Apply unified git diff patch","parameters":{"type":"object","properties":{"patch_str":{"type":"string"}},"required":["patch_str"]}}})",
+                  R"({"type":"function","function":{"name":"inspect_symbol","description":"Inspect declaration and usages of symbol","parameters":{"type":"object","properties":{"symbol":{"type":"string"}},"required":["symbol"]}}})",
+              },
+      },
+  };
+
+  const std::string env_same =
+      "<env>\nWorking directory: /home/user/project\nDate: 2026-10-31\n</env>";
+  const std::string env_diff_dir =
+      "<env>\nWorking directory: /home/user/other-workspace\nDate: 2026-10-31\n</env>";
+  const std::string env_diff_date =
+      "<env>\nWorking directory: /home/user/project\nDate: 2026-11-01\n</env>";
+
+  const rt::PrefixDomain domain{
+      .artifact_id = "test-art-agent",
+      .plan_id = "test-plan-agent",
+      .caller_scope = "user-workspace",
+      .conditioning = {},
+  };
+
+  for (const auto& agent : agents) {
+    // Parse tool schemas into documents kept in scope
+    std::vector<llmp::base::json::Document> tool_docs;
+    for (const auto& tj : agent.tools_json) {
+      auto doc = llmp::base::json::Parse(tj);
+      ASSERT_TRUE(doc.has_value()) << doc.error().ToString();
+      tool_docs.push_back(std::move(*doc));
+    }
+
+    for (const auto& tc : template_cases) {
+      auto chat_template = ch::ChatTemplate::ForText(TemplateText(tc.name), tc.facts);
+      ASSERT_TRUE(chat_template.has_value()) << chat_template.error();
+
+      // Conversation 1: same workspace / same day
+      ch::Conversation conv1;
+      conv1.messages.push_back(
+          {.role = ch::Role::kSystem, .content = agent.system_base + "\n" + env_same});
+      for (const auto& td : tool_docs) {
+        conv1.tools.push_back(td.root());
+      }
+      conv1.messages.push_back({.role = ch::Role::kUser, .content = "Can you inspect git status?"});
+      conv1.add_generation_prompt = true;
+
+      // Conversation 2: same workspace / same day, different user query
+      ch::Conversation conv2;
+      conv2.messages.push_back(
+          {.role = ch::Role::kSystem, .content = agent.system_base + "\n" + env_same});
+      for (const auto& td : tool_docs) {
+        conv2.tools.push_back(td.root());
+      }
+      conv2.messages.push_back(
+          {.role = ch::Role::kUser, .content = "Please run tests and summarize output."});
+      conv2.add_generation_prompt = true;
+
+      auto r1 = chat_template->Render(conv1);
+      ASSERT_TRUE(r1.has_value()) << r1.error().ToString();
+      auto r2 = chat_template->Render(conv2);
+      ASSERT_TRUE(r2.has_value()) << r2.error().ToString();
+
+      // Verify multi-kilobyte rendered length
+      EXPECT_GE(r1->text.size(), 1000U) << agent.agent_name << " " << tc.name;
+
+      // Verify declared BoundaryKind::kPrefixEnd
+      std::size_t prefix_offset = 0;
+      for (const auto& b : r1->boundaries) {
+        if (b.kind == ch::BoundaryKind::kPrefixEnd) {
+          prefix_offset = b.offset;
+          break;
+        }
+      }
+      EXPECT_GT(prefix_offset, 0U) << agent.agent_name << " " << tc.name;
+      EXPECT_EQ(r1->text.substr(0, prefix_offset), r2->text.substr(0, prefix_offset));
+
+      // Tokenize full conversations
+      std::vector<tok::TokenId> tokens1, tokens2;
+      ASSERT_TRUE(tokenizer.EncodeMarked(r1->text, r1->specials, {}, tokens1).has_value());
+      ASSERT_TRUE(tokenizer.EncodeMarked(r2->text, r2->specials, {}, tokens2).has_value());
+
+      // Tokenize prefix text
+      std::vector<tok::SpecialSpan> prefix_specials;
+      for (const auto& sp : r1->specials) {
+        if (sp.offset + sp.length <= prefix_offset) {
+          prefix_specials.push_back(sp);
+        }
+      }
+      std::vector<tok::TokenId> prefix_tokens;
+      ASSERT_TRUE(
+          tokenizer
+              .EncodeMarked(r1->text.substr(0, prefix_offset), prefix_specials, {}, prefix_tokens)
+              .has_value());
+      ASSERT_GT(prefix_tokens.size(), 0U);
+      ASSERT_LT(prefix_tokens.size(), tokens1.size());
+      ASSERT_LT(prefix_tokens.size(), tokens2.size());
+
+      // 100% token prefix stability across conversations in same workspace/day
+      EXPECT_GE(rt::CommonPrefix(tokens1, tokens2), prefix_tokens.size())
+          << agent.agent_name << " " << tc.name;
+
+      // 100% byte-stable digest (ComputePrefixEndpointKey)
+      const auto key1 = rt::ComputePrefixEndpointKey(domain, tokens1, prefix_tokens.size());
+      const auto key2 = rt::ComputePrefixEndpointKey(domain, tokens2, prefix_tokens.size());
+      EXPECT_EQ(key1, key2) << agent.agent_name << " " << tc.name;
+      EXPECT_EQ(key1.endpoint_digest, key2.endpoint_digest);
+
+      // PrefixBucketTable::LookupLongest hits with <= ceil(L/64) + 1 probes
+      rt::PrefixBucketTable table;
+      const auto now = std::chrono::steady_clock::now();
+      table.Insert(key1, 100, now);
+
+      auto hit = table.LookupLongest(domain, tokens2, now);
+      ASSERT_TRUE(hit.has_value());
+      EXPECT_EQ(hit->handle, 100U);
+      EXPECT_EQ(hit->key.token_count, prefix_tokens.size());
+      const std::size_t max_probes =
+          (tokens2.size() + rt::kPrefixBlockTokens - 1) / rt::kPrefixBlockTokens + 1;
+      EXPECT_LE(hit->bucket_probes, max_probes);
+
+      // Prefill chunk launch savings
+      const std::uint32_t chunk_rows = 512;
+      const std::uint32_t full_chunks =
+          rt::PredictPrefillLaunches(0, static_cast<std::uint32_t>(tokens2.size()), chunk_rows);
+      const std::uint32_t hit_chunks =
+          rt::PredictPrefillLaunches(static_cast<std::uint32_t>(prefix_tokens.size()),
+                                     static_cast<std::uint32_t>(tokens2.size()), chunk_rows);
+      EXPECT_LE(hit_chunks, full_chunks);
+
+      // Cross-folder divergence: document exact divergence point
+      ch::Conversation conv_diff_dir = conv1;
+      conv_diff_dir.messages[0].content = agent.system_base + "\n" + env_diff_dir;
+      auto r_diff_dir = chat_template->Render(conv_diff_dir);
+      ASSERT_TRUE(r_diff_dir.has_value());
+      std::vector<tok::TokenId> tokens_diff_dir;
+      ASSERT_TRUE(
+          tokenizer.EncodeMarked(r_diff_dir->text, r_diff_dir->specials, {}, tokens_diff_dir)
+              .has_value());
+      const std::size_t div_dir = rt::CommonPrefix(tokens1, tokens_diff_dir);
+      EXPECT_GT(div_dir, 0U);
+      EXPECT_LT(div_dir, prefix_tokens.size())
+          << "Cross-folder variation must diverge inside prefix: " << agent.agent_name << " "
+          << tc.name;
+
+      // Cross-date divergence: document exact divergence point
+      ch::Conversation conv_diff_date = conv1;
+      conv_diff_date.messages[0].content = agent.system_base + "\n" + env_diff_date;
+      auto r_diff_date = chat_template->Render(conv_diff_date);
+      ASSERT_TRUE(r_diff_date.has_value());
+      std::vector<tok::TokenId> tokens_diff_date;
+      ASSERT_TRUE(
+          tokenizer.EncodeMarked(r_diff_date->text, r_diff_date->specials, {}, tokens_diff_date)
+              .has_value());
+      const std::size_t div_date = rt::CommonPrefix(tokens1, tokens_diff_date);
+      EXPECT_GT(div_date, 0U);
+      EXPECT_LT(div_date, prefix_tokens.size())
+          << "Cross-date variation must diverge inside prefix: " << agent.agent_name << " "
+          << tc.name;
+    }
+  }
+}
+
 }  // namespace

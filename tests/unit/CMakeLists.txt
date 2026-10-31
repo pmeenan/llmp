@@ -707,6 +707,13 @@ target_link_libraries(engine_llm_test PRIVATE llmp_runtime_llm llmp_engine_core
 llmp_gtest(engine_llm_test TEST_PREFIX unit.fake. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
+add_executable(llm_serving_test llm_serving_test.cc)
+target_link_libraries(llm_serving_test PRIVATE llmp_runtime_llm llmp_engine_core
+                                               llmp_fake_step_source llmp_fake_device_backend
+                                               llmp_platform)
+llmp_gtest(llm_serving_test TEST_PREFIX unit.fake. PROPERTIES LABELS unit
+             ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+
 # Weight files open only while their model is active (engine/paged_node.h
 # SetActive, scheduler/files.h): artifacts written for the test
 # paged on the fake device backend, the process's descriptors counted.

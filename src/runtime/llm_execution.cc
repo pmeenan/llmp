@@ -51,6 +51,10 @@ Llm::Llm(en::PagedNode& node, const config::ModelEntry& entry, const ModelSettin
 }
 
 Llm::~Llm() {
+  for (auto& c : shared_prefix_checkpoints_) {
+    ReleaseTokens(c.tokens, c.tokens_charge);
+  }
+  shared_prefix_checkpoints_.clear();
   // These chat-owned payloads live in the base settings. Retire them before
   // member destruction returns the chat charge (the base dies last).
   // Empty assignment may retain string capacity; swaps transfer the buffers

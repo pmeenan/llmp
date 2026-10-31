@@ -218,7 +218,7 @@ struct PreparedPlacement {
 std::expected<PreparedPlacement, std::string> PrepareComponentPlacement(
     ComponentHold& hold, const ja::Artifact& artifact, const ja::Artifact* draft_artifact,
     StoredComponentBindings& bindings, std::span<const planner::StepShape> setup,
-    bool indexed_masks) {
+    [[maybe_unused]] bool indexed_masks) {
   // Each weight's place, by what the steps bind (the head's included;
   // a state-only prompt chunk binds a subset), and a head row's width:
   // its logits' (the head's vocabulary).
