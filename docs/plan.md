@@ -2216,7 +2216,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         (owner, 2026-10-02): 16 kHz,
         128 mels, 30 s per encoder window, sharing Gemma 4's tokenizer,
         template and vision. Longer audio is split into windows, not
-        refused (D-102).
+        refused (D-102; [audio header bounds, 30s windowing, 128-mel features and WAV encoding](experiments/m35-audio-intake-and-windowing/README.md)).
       - **Intake** on the chat route: Chat Completions `image_url`,
         `input_audio` and vLLM's `video_url`, inline data only, with
         remote URL fetching off by default. Byte, pixel, frame and

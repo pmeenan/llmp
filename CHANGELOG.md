@@ -24,6 +24,16 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Audio intake pre-decode header bounds, 30-second window splitting, 128-bin Slaney log-mel filterbank, and 24 kHz WAV encoding
+  (`src/model/audio_pipeline.{h,cc}`, `src/model/CMakeLists.txt`, `tests/unit/audio_pipeline_test.cc`,
+  `tests/unit/CMakeLists.txt`):
+  added `InspectWavHeader` validating RIFF/WAVE headers and enforcing `max_bytes` and `max_duration_seconds` before
+  sample decoding; added `DecodeAndWindowWav` decoding PCM16/24/32 and Float32 audio, downmixing to mono, linearly
+  resampling to 16 kHz, and splitting long clips into contiguous 30-second windows without refusal (D-102); added
+  `BuildMelFilterbank` and `ComputeLogMelSpectrogram` (128-bin Slaney-normalized triangular mel filterbank with periodic
+  Hann windowing), and `EncodeWavPcm16` for 24 kHz `/v1/audio/speech` PCM16 WAV responses, completing Spike 33
+  ([evidence](docs/experiments/m35-audio-intake-and-windowing/README.md)).
+
 - Image size adjustment, rectangular 3-axis denoiser RoPE, RGB/RGBA PNG encoding, and pre-decode media header bounds
   (`src/model/image_pipeline.{h,cc}`, `tests/unit/image_pipeline_test.cc`, `tests/unit/CMakeLists.txt`):
   added `AdjustImageSize` and `ParseAndAdjustImageSize` implementing aspect-ratio-preserving scaling when a side or

@@ -964,6 +964,18 @@ Implemented M3.5 plan items for image size adjustment, Ming-Image 3-axis RoPE / 
 - **Verified in unit tests (`tests/unit/image_pipeline_test.cc`):**
   25/25 unit tests in `image_pipeline_test` and all existing `qwen_image_test` tests passed.
 
+## Audio intake header bounds, 30-second window splitting, 128-bin log-mel filterbank and 24 kHz WAV encoding (2026-10-31, Spike 33)
+
+Implemented M3.5 plan items for audio pre-decode header bounds, 30-second window splitting without refusal (D-102), 16 kHz 128-bin log-mel feature extraction, and 24 kHz WAV encoding (`docs/plan.md` lines 2213–2226, 2290–2300; Spike 33; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-audio-intake-and-windowing/README.md), prospective protocol `/tmp/protocol-m35-audio-intake-and-windowing.md`, SHA-256 `66e9880301f026e1a21678ae3bf79c68a1081aa7b8b7203b7c879e8f5d1be77f`):
+- **Pre-Decode Audio Header Inspection (`src/model/audio_pipeline.{h,cc}`):**
+  Added `InspectWavHeader` validating RIFF `WAVE` containers (`fmt ` and `data` chunks, PCM 16/24/32-bit, WAVE_FORMAT_EXTENSIBLE, and IEEE Float32) and enforcing `max_bytes` and `max_duration_seconds` before decoding any audio samples.
+- **WAV Decoding, Downmixing, Resampling & 30s Window Splitting (`src/model/audio_pipeline.{h,cc}`):**
+  Added `DecodeAndWindowWav` downmixing multi-channel audio to mono, linearly resampling to `target_sample_rate` (16 kHz default), and splitting long clips into contiguous 30-second windows (480,000 samples per window at 16 kHz) preserving the final partial window rather than refusing clips longer than 30 s (D-102).
+- **128-Bin Log-Mel Spectrogram & 24 kHz PCM16 WAV Encoder (`src/model/audio_pipeline.{h,cc}`):**
+  Added `BuildMelFilterbank` ($128 \times 201$ Slaney-normalized triangular filterbank), `ComputeLogMelSpectrogram` (periodic Hann window + log10-mel energy), and `EncodeWavPcm16` for 24 kHz `/v1/audio/speech` responses.
+- **Verified in unit tests (`tests/unit/audio_pipeline_test.cc`):**
+  9/9 unit tests in `audio_pipeline_test` passed.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

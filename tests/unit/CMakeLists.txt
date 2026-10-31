@@ -998,6 +998,10 @@ llmp_gtest(composition_test TEST_PREFIX unit.
              PROPERTIES LABELS unit
                         ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
+add_executable(audio_pipeline_test audio_pipeline_test.cc)
+target_link_libraries(audio_pipeline_test PRIVATE llmp_model)
+llmp_gtest(audio_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 add_executable(image_pipeline_test image_pipeline_test.cc)
 target_link_libraries(image_pipeline_test PRIVATE llmp_model)
 llmp_gtest(image_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
