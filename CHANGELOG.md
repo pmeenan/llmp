@@ -24,6 +24,12 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Native Hugging Face checkpoint import falls back to model-card (`README.md`)
+  sampling defaults (`temperature`, `top_p`, `top_k`, `min_p`, `do_sample`)
+  when neither `generation_config.json` nor `config.json` carries structured
+  sampling parameters, retaining `meta/README.md` with verified source
+  provenance ([evidence](docs/experiments/m35-model-card-sampling/README.md)).
+
 - Shared reference-free quality tripwires and diagnostics provide sampler
   randomized PIT / Kolmogorov-Smirnov uniformity checking across live rollouts,
   full-vocabulary KL, top-1 margin and top-10 overlap metrics with benign near-tie

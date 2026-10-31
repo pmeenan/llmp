@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -20,6 +22,7 @@ namespace llmp::import {
 namespace {
 namespace json = base::json;
 constexpr std::string_view kGeneration = "generation_config.json";
+constexpr std::string_view kModelCard = "README.md";
 constexpr std::uint64_t kMaxDocument = json::Limits{}.max_bytes;
 
 std::unexpected<Error> Bad(std::string_view reason, Rule rule = Rule::kConfig) {
@@ -51,22 +54,217 @@ void Merge(spec::SamplingDefaults& out, std::optional<double> temperature,
 }
 }  // namespace
 
+ModelCardSampling ParseModelCardSamplingDefaults(std::string_view text) {
+  ModelCardSampling card;
+  const std::size_t n = text.size();
+  std::size_t i = 0;
+
+  enum class TargetKey : std::uint8_t {
+    kTemperature,
+    kTopP,
+    kTopK,
+    kMinP,
+    kDoSample,
+  };
+
+  struct KeyMatch {
+    TargetKey key;
+    std::string_view name;
+  };
+
+  constexpr std::array<KeyMatch, 13> kMatches = {{
+      {TargetKey::kTemperature, "temperature"},
+      {TargetKey::kTopP, "top_p"},
+      {TargetKey::kTopP, "top-p"},
+      {TargetKey::kTopP, "top p"},
+      {TargetKey::kTopK, "top_k"},
+      {TargetKey::kTopK, "top-k"},
+      {TargetKey::kTopK, "top k"},
+      {TargetKey::kMinP, "min_p"},
+      {TargetKey::kMinP, "min-p"},
+      {TargetKey::kMinP, "min p"},
+      {TargetKey::kDoSample, "do_sample"},
+      {TargetKey::kDoSample, "do-sample"},
+      {TargetKey::kDoSample, "do sample"},
+  }};
+
+  const auto equals_ci = [](std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t k = 0; k < a.size(); ++k) {
+      if (std::tolower(static_cast<unsigned char>(a[k])) !=
+          std::tolower(static_cast<unsigned char>(b[k])))
+        return false;
+    }
+    return true;
+  };
+
+  while (i < n) {
+    if (card.temperature && card.top_p && card.top_k && card.min_p && card.do_sample) {
+      break;
+    }
+
+    // Word start boundary check: previous char must not be alphanumeric, '_', or '-'
+    if (i > 0) {
+      const char prev = text[i - 1];
+      if (std::isalnum(static_cast<unsigned char>(prev)) || prev == '_' || prev == '-') {
+        ++i;
+        continue;
+      }
+    }
+
+    std::optional<TargetKey> matched_key;
+    std::size_t matched_len = 0;
+    for (const auto& m : kMatches) {
+      if (i + m.name.size() <= n) {
+        if (equals_ci(text.substr(i, m.name.size()), m.name)) {
+          // Word end boundary check: char immediately following must not be alnum, '_', or '-'
+          if (i + m.name.size() == n ||
+              (!std::isalnum(static_cast<unsigned char>(text[i + m.name.size()])) &&
+               text[i + m.name.size()] != '_' && text[i + m.name.size()] != '-')) {
+            matched_key = m.key;
+            matched_len = m.name.size();
+            break;
+          }
+        }
+      }
+    }
+
+    if (!matched_key) {
+      ++i;
+      continue;
+    }
+
+    std::size_t j = i + matched_len;
+
+    // Scan forward on the same line to find separator (':', '=', or '|')
+    bool found_sep = false;
+    char sep = '\0';
+    while (j < n && text[j] != '\n' && text[j] != '\r') {
+      const char c = text[j];
+      if (c == ':' || c == '=' || c == '|') {
+        sep = c;
+        found_sep = true;
+        ++j;
+        break;
+      }
+      if (c == '(') {
+        while (j < n && text[j] != ')' && text[j] != '\n' && text[j] != '\r') {
+          ++j;
+        }
+        if (j < n && text[j] == ')') {
+          ++j;
+        }
+        continue;
+      }
+      if (c == ' ' || c == '\t' || c == '*' || c == '_' || c == '`' || c == '"' || c == '\'') {
+        ++j;
+        continue;
+      }
+      break;
+    }
+
+    if (!found_sep) {
+      i += matched_len;
+      continue;
+    }
+
+    // Skip whitespace, formatting, quotes, backticks, or extra '|' after separator
+    while (j < n && (text[j] == ' ' || text[j] == '\t' || text[j] == '*' || text[j] == '_' ||
+                     text[j] == '`' || text[j] == '"' || text[j] == '\'' ||
+                     (sep == '|' && text[j] == '|'))) {
+      ++j;
+    }
+
+    if (j >= n || text[j] == '\n' || text[j] == '\r') {
+      i = j;
+      continue;
+    }
+
+    if (*matched_key == TargetKey::kDoSample) {
+      if (j + 4 <= n && equals_ci(text.substr(j, 4), "true")) {
+        if (j + 4 == n || !std::isalnum(static_cast<unsigned char>(text[j + 4]))) {
+          if (!card.do_sample) card.do_sample = true;
+          j += 4;
+        }
+      } else if (j + 5 <= n && equals_ci(text.substr(j, 5), "false")) {
+        if (j + 5 == n || !std::isalnum(static_cast<unsigned char>(text[j + 5]))) {
+          if (!card.do_sample) card.do_sample = false;
+          j += 5;
+        }
+      } else if (text[j] == '0' &&
+                 (j + 1 == n || !std::isalnum(static_cast<unsigned char>(text[j + 1])))) {
+        if (!card.do_sample) card.do_sample = false;
+        ++j;
+      } else if (text[j] == '1' &&
+                 (j + 1 == n || !std::isalnum(static_cast<unsigned char>(text[j + 1])))) {
+        if (!card.do_sample) card.do_sample = true;
+        ++j;
+      }
+    } else if (*matched_key == TargetKey::kTopK) {
+      std::int64_t v = 0;
+      const char* first = text.data() + j;
+      const char* last = text.data() + n;
+      const auto [ptr, ec] = std::from_chars(first, last, v);
+      if (ec == std::errc{} && ptr != first) {
+        if (ptr == last || (*ptr != '.' && !std::isalnum(static_cast<unsigned char>(*ptr)))) {
+          if (v >= 0 && v <= std::numeric_limits<std::int32_t>::max()) {
+            if (!card.top_k) card.top_k = v;
+          }
+          j += static_cast<std::size_t>(ptr - first);
+        }
+      }
+    } else {
+      double v = 0.0;
+      const char* first = text.data() + j;
+      const char* last = text.data() + n;
+      const auto [ptr, ec] = std::from_chars(first, last, v);
+      if (ec == std::errc{} && ptr != first) {
+        if (ptr == last || (!std::isalnum(static_cast<unsigned char>(*ptr)) && *ptr != '.')) {
+          if (*matched_key == TargetKey::kTemperature) {
+            if (std::isfinite(v) && v >= 0.0 && v <= 2.0) {
+              if (!card.temperature) card.temperature = v;
+            }
+          } else if (*matched_key == TargetKey::kTopP) {
+            if (std::isfinite(v) && static_cast<float>(v) > 0.0f && v <= 1.0) {
+              if (!card.top_p) card.top_p = v;
+            }
+          } else if (*matched_key == TargetKey::kMinP) {
+            if (std::isfinite(v) && v >= 0.0 && v <= 1.0) {
+              if (!card.min_p) card.min_p = v;
+            }
+          }
+          j += static_cast<std::size_t>(ptr - first);
+        }
+      }
+    }
+
+    i = std::max(i + matched_len, j);
+  }
+
+  return card;
+}
+
 std::expected<SamplingDefaultsCost, Error> SamplingDefaultsBound(const Checkpoint& source) {
   SamplingDefaultsCost cost;
   if (source.container == "gguf") return cost;
-  bool found = false;
+  bool found_gen = false;
+  bool found_readme = false;
   for (const auto& file : source.files) {
-    if (file.name != kGeneration) continue;
-    if (found) return Bad("duplicate generation_config.json source");
-    found = true;
+    if (file.name == kGeneration) {
+      if (found_gen) return Bad("duplicate generation_config.json source");
+      found_gen = true;
+    } else if (file.name == kModelCard) {
+      if (found_readme) return Bad("duplicate README.md source");
+      found_readme = true;
+    } else {
+      continue;
+    }
     if (file.bytes > kMaxDocument)
-      return Bad("generation_config.json exceeds the JSON document bound", Rule::kBounds);
-    // JSON nodes, child indices, decoded strings, sorting temporaries and
-    // their vector growth fit within 128 bytes per input byte; the fixed
-    // term covers the depth-bounded parser stack and allocation overhead.
-    // kMaxDocument makes both products nonoverflowing on supported targets.
-    cost.metadata_bytes = 65536 + file.bytes * 128;
-    cost.work_units = 4096 + file.bytes * 128;
+      return Bad(file.name == kGeneration ? "generation_config.json exceeds the JSON document bound"
+                                          : "README.md exceeds the document bound",
+                 Rule::kBounds);
+    cost.metadata_bytes += 65536 + file.bytes * 128;
+    cost.work_units += 4096 + file.bytes * 128;
   }
   return cost;
 }
@@ -113,9 +311,11 @@ std::expected<spec::SamplingDefaults, Error> ReadSamplingDefaults(Checkpoint& so
       if (const auto* value = nested_value("do_sample"))
         if (const auto* flag = std::get_if<bool>(value)) sample = *flag;
   }
+  bool has_generation = false;
   for (std::size_t i = 0; i < source.files.size(); ++i) {
     auto& file = source.files[i];
     if (file.name != kGeneration) continue;
+    has_generation = true;
     auto opened = OpenCheckpointFile(file.path, i);
     if (!opened) return std::unexpected(opened.error());
     if (opened->device != file.device || opened->inode != file.inode || opened->bytes != file.bytes)
@@ -140,6 +340,29 @@ std::expected<spec::SamplingDefaults, Error> ReadSamplingDefaults(Checkpoint& so
     if (const auto value = root.find("do_sample"); value && value->is_bool())
       sample = value->boolean();
     file.parsed = {file.bytes, base::Sha256().Update(*text).Finish()};
+  }
+  if (!has_generation && !out.temperature && !out.top_p && !out.top_k && !out.min_p && !sample) {
+    for (std::size_t i = 0; i < source.files.size(); ++i) {
+      auto& file = source.files[i];
+      if (file.name != kModelCard) continue;
+      auto opened = OpenCheckpointFile(file.path, i);
+      if (!opened) return std::unexpected(opened.error());
+      if (opened->device != file.device || opened->inode != file.inode ||
+          opened->bytes != file.bytes)
+        return Bad("README.md changed identity or size after reading", Rule::kIo);
+      auto text = ReadDocument(*opened, kMaxDocument, i);
+      if (!text) return std::unexpected(text.error());
+      if (file.parsed.bytes > file.bytes ||
+          (file.parsed.bytes != 0 &&
+           base::Sha256().Update(std::string_view(*text).substr(0, file.parsed.bytes)).Finish() !=
+               file.parsed.sha256))
+        return Bad("README.md changed after reading", Rule::kIo);
+      const auto card = ParseModelCardSamplingDefaults(*text);
+      Merge(out, card.temperature, card.top_p, card.top_k, card.min_p);
+      if (card.do_sample && !*card.do_sample) out.temperature = 0.0;
+      file.parsed = {file.bytes, base::Sha256().Update(*text).Finish()};
+      break;
+    }
   }
   if (sample && !*sample) out.temperature = 0.0;
   return out;

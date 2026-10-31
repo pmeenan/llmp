@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <string_view>
 
 #include "import/checkpoint.h"
@@ -14,6 +15,20 @@ namespace llmp::import {
 struct SamplingDefaultsCost {
   std::uint64_t metadata_bytes = 0, work_units = 0;
 };
+
+struct ModelCardSampling {
+  std::optional<double> temperature{};
+  std::optional<double> top_p{};
+  std::optional<std::int64_t> top_k{};
+  std::optional<double> min_p{};
+  std::optional<bool> do_sample{};
+  constexpr bool empty() const { return !temperature && !top_p && !top_k && !min_p && !do_sample; }
+};
+
+// Deterministic, non-regex, locale-independent parser for sampling defaults
+// in a checkpoint's README.md (YAML frontmatter, bullet lists, Markdown
+// tables, or inline `key=value` / `key: value` pairs).
+ModelCardSampling ParseModelCardSamplingDefaults(std::string_view text);
 
 // Bounds the simultaneous document, JSON arena and parser temporaries before
 // allocation. Generation defaults are independent of model architecture.

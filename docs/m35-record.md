@@ -699,6 +699,23 @@ Targeted validation on `spark` passes 73/73 unit tests across `sampling_test` (2
 `pagein_test` (14), `cuda_pagein_test` (18), and `cuda_graph_test` (8) with zero regressions,
 zero skips, and default behaviors unchanged.
 
+## Model-card sampling defaults fallback at import (2026-10-31)
+
+Implemented the model-card (`README.md`) sampling defaults fallback at import
+([details](experiments/m35-model-card-sampling/README.md), prospective protocol
+`/tmp/protocol-m35-model-card-sampling.md`, SHA-256 `c13bf2084cd345aad254b56ebb35e6d9c2f35cbed909c76871440fbd7c8985f5`):
+- `ParseModelCardSamplingDefaults` (`src/import/sampling_defaults.h`,
+  `src/import/sampling_defaults.cc`) parses `temperature`, `top_p`, `top_k`,
+  `min_p`, and `do_sample` from YAML frontmatter, Markdown bullets, Markdown
+  tables, and inline keyword arguments using `std::from_chars` without `<regex>`.
+- `ReadHfDirectory` (`src/import/readers/safetensors.cc`), `ReadSamplingDefaults`
+  (`src/import/sampling_defaults.cc`), and `WriteArtifact` (`src/import/writer.cc`)
+  retain `README.md` in `meta/README.md` with anti-TOCTOU SHA-256 verification
+  only when `generation_config.json` and `config.json` carry no sampling defaults
+  and `README.md` provides valid defaults, preserving existing artifact IDs.
+- Focused import unit suites (88/88) and `ImportModelsTest` (31/31) pass on
+  `spark-b`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

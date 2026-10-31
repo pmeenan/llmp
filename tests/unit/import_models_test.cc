@@ -869,10 +869,11 @@ TEST_P(ImportExl3ModelsTest, FixturesAreTheirV1Imports) {
     const auto s = std::ranges::find(a->sources(), f.name, &artifact::Source::name);
     if (s == a->sources().end()) {
       // Old v1 imports predate preservation of optional tokenizer documents.
-      constexpr std::array<std::string_view, 7> documents{
-          "tokenizer.json",         "tokenizer_config.json", "special_tokens_map.json",
-          "generation_config.json", "chat_template.jinja",   "chat_template.json",
-          "tokenizer.model"};
+      constexpr std::array<std::string_view, 8> documents{
+          "tokenizer.json",          "tokenizer_config.json",
+          "special_tokens_map.json", "generation_config.json",
+          "chat_template.jinja",     "chat_template.json",
+          "tokenizer.model",         "README.md"};
       EXPECT_TRUE(std::ranges::contains(documents, f.name)) << f.name;
       EXPECT_EQ(f.parsed.bytes, f.bytes) << f.name;
       continue;

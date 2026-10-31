@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "base/json.h"
+#include "base/sha256.h"
 #include "format/encoding.h"
 #include "format/layout.h"
 #include "format/tensor_format.h"
@@ -36,6 +37,7 @@
 #include "import/files.h"
 #include "import/readers/hf_quant.h"
 #include "import/readers/mlx.h"
+#include "import/sampling_defaults.h"
 
 namespace llmp::import {
 namespace {
@@ -737,6 +739,7 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
   std::vector<SkippedFile> skipped_files;
   // Auxiliary documents travel with the prepared artifact; never follow a
   // kept-file link outside the checkpoint tree (HF cache blobs count).
+  bool has_generation_config = false;
   for (const auto name :
        {"tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
         "generation_config.json", "chat_template.jinja", "chat_template.json", "tokenizer.model"}) {
@@ -744,12 +747,53 @@ std::expected<HfDirectory, Error> ReadHfDirectory(const std::filesystem::path& d
     auto file = OpenCheckpointFileIfPresent(path, kNoItem);
     if (!file) return std::unexpected(file.error());
     if (!*file) continue;
+    if (std::string_view(name) == "generation_config.json") {
+      has_generation_config = true;
+    }
     if (!ResolvesInside(*root, path)) {
       skipped_files.push_back({name, "kept document resolves outside the checkpoint tree"});
       continue;
     }
     auto text = keep(name, **file, artifact::kMaxMetadataBytes);
     if (!text) return std::unexpected(text.error());
+  }
+
+  const auto is_sampling_key = [](std::string_view k) {
+    constexpr std::array<std::string_view, 5> keys = {"temperature", "top_p", "top_k", "min_p",
+                                                      "do_sample"};
+    for (const auto name : keys) {
+      if (k == name ||
+          (k.ends_with(name) && k.size() > name.size() && k[k.size() - name.size() - 1] == '.')) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const bool has_config_sampling = std::ranges::any_of(
+      config->metadata, [&](const MetaEntry& e) { return is_sampling_key(e.key); });
+
+  if (!has_generation_config && !has_config_sampling) {
+    const auto readme_path = *root / "README.md";
+    auto file = OpenCheckpointFileIfPresent(readme_path, kNoItem);
+    if (!file) return std::unexpected(file.error());
+    if (*file) {
+      if (!ResolvesInside(*root, readme_path)) {
+        skipped_files.push_back(
+            {"README.md", "kept document resolves outside the checkpoint tree"});
+      } else if ((*file)->bytes <= artifact::kMaxMetadataBytes) {
+        auto text = ReadDocument(**file, artifact::kMaxMetadataBytes, kNoItem);
+        if (!text) return std::unexpected(text.error());
+        const auto card = ParseModelCardSamplingDefaults(*text);
+        if (!card.empty()) {
+          sources.push_back({.name = "README.md",
+                             .path = readme_path,
+                             .bytes = (*file)->bytes,
+                             .device = (*file)->device,
+                             .inode = (*file)->inode,
+                             .parsed = {(*file)->bytes, base::Sha256().Update(*text).Finish()}});
+        }
+      }
+    }
   }
   auto weights = FindWeights(*root);
   if (!weights) {

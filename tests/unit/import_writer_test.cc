@@ -522,6 +522,222 @@ TEST_F(ImportWriterTest, SamplingDefaultsRefuseChangedRetainedDocumentBeforeInte
   EXPECT_FALSE(std::filesystem::exists(dir_ / "store"));
 }
 
+TEST_F(ImportWriterTest, ModelCardSamplingDefaultsParseYamlBulletsTablesAndInline) {
+  // 1. YAML frontmatter
+  {
+    constexpr std::string_view yaml = R"(---
+temperature: 0.75
+top_p: 0.85
+top_k: 40
+min_p: 0.05
+do_sample: true
+---
+# Model Details
+)";
+    const auto card = ParseModelCardSamplingDefaults(yaml);
+    EXPECT_EQ(card.temperature, 0.75);
+    EXPECT_EQ(card.top_p, 0.85);
+    EXPECT_EQ(card.top_k, 40);
+    EXPECT_EQ(card.min_p, 0.05);
+    EXPECT_EQ(card.do_sample, true);
+  }
+
+  // 2. Markdown bullet items with mixed formatting and parenthetical aliases
+  {
+    constexpr std::string_view bullets = R"(
+# Generation Parameters
+- **Temperature**: 0.7
+* `top_p`: 0.95
+- **Top-K** (`top_k`): 20
+- min_p: 0.1
+* do_sample: false
+)";
+    const auto card = ParseModelCardSamplingDefaults(bullets);
+    EXPECT_EQ(card.temperature, 0.7);
+    EXPECT_EQ(card.top_p, 0.95);
+    EXPECT_EQ(card.top_k, 20);
+    EXPECT_EQ(card.min_p, 0.1);
+    EXPECT_EQ(card.do_sample, false);
+  }
+
+  // 3. Markdown table rows
+  {
+    constexpr std::string_view table = R"(
+| Parameter | Default |
+| :--- | :--- |
+| temperature | 0.6 |
+| **Top-P** | `0.9` |
+| `top_k` | 50 |
+| `min_p` | 0.02 |
+| do_sample | true |
+)";
+    const auto card = ParseModelCardSamplingDefaults(table);
+    EXPECT_EQ(card.temperature, 0.6);
+    EXPECT_EQ(card.top_p, 0.9);
+    EXPECT_EQ(card.top_k, 50);
+    EXPECT_EQ(card.min_p, 0.02);
+    EXPECT_EQ(card.do_sample, true);
+  }
+
+  // 4. Inline comma-separated assignments
+  {
+    constexpr std::string_view inline_kwargs =
+        "model.generate(input_ids, temperature=0.7, top_p=0.8, top_k=20, min_p=0.0, "
+        "do_sample=True)";
+    const auto card = ParseModelCardSamplingDefaults(inline_kwargs);
+    EXPECT_EQ(card.temperature, 0.7);
+    EXPECT_EQ(card.top_p, 0.8);
+    EXPECT_EQ(card.top_k, 20);
+    EXPECT_EQ(card.min_p, 0.0);
+    EXPECT_EQ(card.do_sample, true);
+  }
+
+  // 5. Out-of-range values ignored
+  {
+    constexpr std::string_view out_of_range = R"(
+temperature: 5.0
+top_p: 0.0
+top_k: 0.5
+min_p: 1.5
+do_sample: invalid
+)";
+    const auto card = ParseModelCardSamplingDefaults(out_of_range);
+    EXPECT_FALSE(card.temperature.has_value());
+    EXPECT_FALSE(card.top_p.has_value());
+    EXPECT_FALSE(card.top_k.has_value());
+    EXPECT_FALSE(card.min_p.has_value());
+    EXPECT_FALSE(card.do_sample.has_value());
+    EXPECT_TRUE(card.empty());
+  }
+}
+
+TEST_F(ImportWriterTest, ModelCardSamplingDefaultsFallbackRoundTripsWhenGenerationConfigAbsent) {
+  const auto source = dir_ / "model-card-source";
+  auto config = fixtures::TinyQwen2HfConfig();
+  constexpr std::string_view target = "\"generation_config\":{\"top_k\":20},";
+  const auto at = config.find(target);
+  if (at != std::string::npos) config.erase(at, target.size());
+  Write(source / "config.json", config);
+  Write(source / "model.safetensors", fixtures::Shard(fixtures::TinyQwen2HfEntries()));
+  constexpr std::string_view readme = R"(---
+language: en
+tags:
+- text-generation
+---
+# Tiny Model
+## Sampling Settings
+- **Temperature**: 0.65
+- **Top-P**: 0.88
+- **Top-K**: 35
+- min_p: 0.04
+- do_sample: true
+)";
+  Write(source / "README.md", readme);
+
+  auto input = ReadCheckpoint(source);
+  ASSERT_TRUE(input) << test_support::Failed(input, &Error::ToString).value_or("");
+  const auto readme_file = std::ranges::find(input->files, "README.md", &SourceFile::name);
+  ASSERT_NE(readme_file, input->files.end());
+
+  auto bound = NormalizationBound(*input);
+  ASSERT_TRUE(bound);
+  auto plan = Normalize(std::move(*input), {bound->metadata_bytes, bound->work_units});
+  ASSERT_TRUE(plan) << test_support::Failed(plan, &Error::ToString).value_or("");
+
+  const auto& defaults = plan->spec().stages.front().sampling;
+  EXPECT_EQ(defaults.temperature, 0.65);
+  EXPECT_EQ(defaults.top_p, 0.88);
+  EXPECT_EQ(defaults.top_k, 35);
+  EXPECT_EQ(defaults.min_p, 0.04);
+
+  auto published = WriteArtifact(*plan, Options("model-card-store"));
+  ASSERT_TRUE(published) << test_support::Failed(published, &Error::ToString).value_or("");
+  const auto opened = artifact::Artifact::Open(published->path);
+  ASSERT_TRUE(opened);
+  const auto stored = spec::StoredSpec(*opened);
+  ASSERT_TRUE(stored);
+  EXPECT_EQ(stored->stages.front().sampling, defaults);
+
+  const auto meta_readme = published->path / "meta/README.md";
+  EXPECT_TRUE(std::filesystem::exists(meta_readme));
+  const auto artifact_source =
+      std::ranges::find(opened->sources(), "README.md", &artifact::Source::name);
+  ASSERT_NE(artifact_source, opened->sources().end());
+}
+
+TEST_F(ImportWriterTest, StructuredGenerationConfigAndConfigJsonOverrideModelCard) {
+  // Case A: generation_config.json present -> README.md not retained, defaults from
+  // generation_config
+  {
+    const auto source = dir_ / "override-gen-config";
+    Write(source / "config.json", fixtures::TinyQwen2HfConfig());
+    Write(source / "model.safetensors", fixtures::Shard(fixtures::TinyQwen2HfEntries()));
+    Write(source / "generation_config.json",
+          R"({"temperature":0.3,"top_p":0.7,"top_k":10,"do_sample":true})");
+    Write(source / "README.md", "- Temperature: 0.9\n- Top-P: 0.99\n- Top-K: 100\n- min_p: 0.05\n");
+
+    auto input = ReadCheckpoint(source);
+    ASSERT_TRUE(input) << test_support::Failed(input, &Error::ToString).value_or("");
+    EXPECT_EQ(std::ranges::find(input->files, "README.md", &SourceFile::name), input->files.end());
+
+    auto bound = NormalizationBound(*input);
+    ASSERT_TRUE(bound);
+    auto plan = Normalize(std::move(*input), {bound->metadata_bytes, bound->work_units});
+    ASSERT_TRUE(plan) << test_support::Failed(plan, &Error::ToString).value_or("");
+    const auto& defaults = plan->spec().stages.front().sampling;
+    EXPECT_EQ(defaults.temperature, 0.3);
+    EXPECT_EQ(defaults.top_p, 0.7);
+    EXPECT_EQ(defaults.top_k, 10);
+    EXPECT_FALSE(defaults.min_p.has_value());
+  }
+
+  // Case B: config.json has sampling key -> README.md not retained
+  {
+    const auto source = dir_ / "override-config-json";
+    auto config = fixtures::TinyQwen2HfConfig();
+    config.pop_back();
+    config += R"(,"temperature":0.4,"top_p":0.75})";
+    Write(source / "config.json", config);
+    Write(source / "model.safetensors", fixtures::Shard(fixtures::TinyQwen2HfEntries()));
+    Write(source / "README.md", "- Temperature: 0.9\n- Top-P: 0.99\n- Top-K: 100\n- min_p: 0.05\n");
+
+    auto input = ReadCheckpoint(source);
+    ASSERT_TRUE(input) << test_support::Failed(input, &Error::ToString).value_or("");
+    EXPECT_EQ(std::ranges::find(input->files, "README.md", &SourceFile::name), input->files.end());
+
+    auto bound = NormalizationBound(*input);
+    ASSERT_TRUE(bound);
+    auto plan = Normalize(std::move(*input), {bound->metadata_bytes, bound->work_units});
+    ASSERT_TRUE(plan) << test_support::Failed(plan, &Error::ToString).value_or("");
+    const auto& defaults = plan->spec().stages.front().sampling;
+    EXPECT_EQ(defaults.temperature, 0.4);
+    EXPECT_EQ(defaults.top_p, 0.75);
+    EXPECT_FALSE(defaults.top_k.has_value());
+    EXPECT_FALSE(defaults.min_p.has_value());
+  }
+}
+
+TEST_F(ImportWriterTest, ModelCardSamplingDefaultsRefuseChangedRetainedDocument) {
+  const auto source = dir_ / "toctou-readme-source";
+  auto config = fixtures::TinyQwen2HfConfig();
+  constexpr std::string_view target = "\"generation_config\":{\"top_k\":20},";
+  const auto at = config.find(target);
+  if (at != std::string::npos) config.erase(at, target.size());
+  Write(source / "config.json", config);
+  Write(source / "model.safetensors", fixtures::Shard(fixtures::TinyQwen2HfEntries()));
+  Write(source / "README.md", "- Temperature: 0.7\n- Top-P: 0.9\n");
+
+  auto input = ReadCheckpoint(source);
+  ASSERT_TRUE(input) << test_support::Failed(input, &Error::ToString).value_or("");
+  const auto cost = SamplingDefaultsBound(*input);
+  ASSERT_TRUE(cost);
+
+  Write(source / "README.md", "- Temperature: 0.2\n- Top-P: 0.5\n");
+  const auto changed = ReadSamplingDefaults(*input, *cost);
+  ASSERT_FALSE(changed);
+  EXPECT_EQ(changed.error().rule, Rule::kIo);
+}
+
 TEST_F(ImportWriterTest, HfPublicationKeepsTokenizerDocumentsAndUsesTheirChatTemplate) {
   const auto source = dir_ / "source";
   Write(source / "config.json", fixtures::TinyQwen2HfConfig());
