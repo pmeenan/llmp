@@ -944,11 +944,30 @@ TEST_F(GgmlExtValidateTest, DeepSeekV4sIndexerAndHyperConnectionsFollowTheirShap
       c(), New(GGML_TYPE_F32, 24, 5), New(GGML_TYPE_F32, 3), New(GGML_TYPE_F32, 24), 1e-6f, 20))));
   ggml_tensor* x = New(GGML_TYPE_F32, 4096, 4, 5);
   Accepted(kg::CheckHcPre(Bound(ggml_dsv4_hc_pre(c(), x, New(GGML_TYPE_F32, 4, 5)))));
-  Refused(kg::CheckHcPre(Bound(ggml_dsv4_hc_pre(c(), New(GGML_TYPE_F32, 4096, 3, 5),
-                                                New(GGML_TYPE_F32, 3, 5)))));  // 3 streams
+  ggml_tensor* pre3 = Bound(ggml_dsv4_hc_pre(c(), New(GGML_TYPE_F32, 4096, 3, 5),
+                                             New(GGML_TYPE_F32, 3, 5)));  // 3 streams
+  Accepted(kg::CheckHcPre(pre3));
+  pre3->src[1]->ne[0] = 4;  // mismatched streams
+  Refused(kg::CheckHcPre(pre3));
+  pre3->src[1]->ne[0] = 3;
+  pre3->op_params[1] = 1;  // gated unsupported
+  Refused(kg::CheckHcPre(pre3));
+  pre3->op_params[1] = 0;
+  pre3->op_params[0] = std::bit_cast<std::int32_t>(0.5f);  // scale != 1.0 unsupported
+  Refused(kg::CheckHcPre(pre3));
+  pre3->op_params[0] = std::bit_cast<std::int32_t>(1.0f);
+  Accepted(kg::CheckHcPre(pre3));
+
   Accepted(kg::CheckHcPost(
       Bound(ggml_dsv4_hc_post(c(), New(GGML_TYPE_F32, 4096, 5), x, New(GGML_TYPE_F32, 4, 5),
                               New(GGML_TYPE_F32, 4, 4, 5)))));
+  ggml_tensor* post3 =
+      Bound(ggml_dsv4_hc_post(c(), New(GGML_TYPE_F32, 256, 5), New(GGML_TYPE_F32, 256, 3, 5),
+                              New(GGML_TYPE_F32, 3, 5), New(GGML_TYPE_F32, 3, 3, 5)));
+  Accepted(kg::CheckHcPost(post3));
+  post3->src[2]->ne[0] = 4;  // mismatched streams
+  Refused(kg::CheckHcPost(post3));
+  post3->src[2]->ne[0] = 3;
 }
 
 // RE-030: the tensor-core kernels read a whole group of 8 sinks from each

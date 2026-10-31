@@ -32,10 +32,9 @@ class LaunchContext;
 inline constexpr const char* kDsv4HcNormF16Name = "llmp.dsv4.hc_norm_f16";
 inline constexpr const char* kDsv4HcPostNormF16Name = "llmp.dsv4.hc_post_norm_f16";
 
-// The flat streams this takes: canonical F32 [16384, rows], rows at most
-// 65535, and a finite positive epsilon.
+// The flat streams this takes: canonical F32 [flat, rows] and a finite positive epsilon.
 bool Dsv4HcNormF16Fits(const ggml_tensor* flat, float eps);
-// `type` (F16, or F32) [16384, rows]: the custom node (llmp_ops.h
+// `type` (F16, or F32) [flat, rows]: the custom node (llmp_ops.h
 // kDsv4HcNormF16).
 ggml_tensor* Dsv4HcNormF16(ggml_context* context, ggml_tensor* flat, float eps,
                            ggml_type type = GGML_TYPE_F16);
@@ -67,6 +66,10 @@ struct Dsv4HcPostExpertsNodes {
 std::optional<Dsv4HcPostExpertsNodes> Dsv4HcPostExpertsAt(std::span<ggml_tensor* const> graph,
                                                           std::size_t index,
                                                           std::size_t* add_index);
+bool Dsv4HcPostExpertsFits(std::uint64_t width, std::uint32_t used, std::uint32_t streams,
+                           std::uint64_t tokens, bool norm_f16_or_f32);
+bool Dsv4HcPostExpertsFits(const ggml_tensor* reduce, const ggml_tensor* add,
+                           const ggml_tensor* post, const ggml_tensor* norm);
 std::expected<void, KernelFailure> CheckDsv4HcPostExpertsNormF16(const ggml_tensor* reduce,
                                                                  const ggml_tensor* add,
                                                                  const ggml_tensor* post,

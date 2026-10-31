@@ -1763,7 +1763,7 @@ TEST(GgmlLowerDsv4Test, WeightedHcPreKeepsUnsupportedFormsOnTheirPrimitiveFallba
     SCOPED_TRACE(control);
     ir::Builder b;
     b.SetOwner(0);
-    const std::uint64_t hc = control == 4 ? 2 : 4;
+    const std::uint64_t hc = 4;
     std::vector<co::StepInput> inputs;
     const auto input = [&](llmp::format::Shape shape, bool strided, bool offset) {
       const auto strides = ir::NaturalStrides(ir::Dense(Encoding::kF32, shape));
@@ -1781,7 +1781,8 @@ TEST(GgmlLowerDsv4Test, WeightedHcPreKeepsUnsupportedFormsOnTheirPrimitiveFallba
         input(gated ? ir::ShapeOf({32, hc, 3}) : ir::ShapeOf({hc, 3}), control == 2, false);
     b.Output(b.HcPre(x, weights,
                      {.fold = gated ? ir::HcFold::kGated : ir::HcFold::kWeights,
-                      .streams = static_cast<std::uint32_t>(hc)}));
+                      .streams = static_cast<std::uint32_t>(hc),
+                      .scale = control == 4 ? 2.0F : 1.0F}));
     auto graph = std::move(b).Finish();
     ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
     co::StepGraph step{.graph = std::move(*graph), .inputs = inputs, .weights = {}, .state = {}};
@@ -3603,6 +3604,421 @@ TEST(GgmlLowerDsv4Test, FullHcPreparationFundsCarriesAndPartialsAndRefusesShortS
       EXPECT_FALSE(kg::LowerStep({*plan, step, shape, addresses, 256}, registry, Device()));
     }
   }
+}
+
+TEST(GgmlLowerDsv4Test, WeightedHcPreCapabilityAcceptsNonReferenceStreamsAndWidths) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  const auto* cap = kg::CapabilityOf(kg::kHcPreName);
+  ASSERT_NE(cap, nullptr);
+
+  const auto packed_mem = [](std::initializer_list<std::uint64_t> dims) {
+    ex::OperandMemory m{};
+    std::uint64_t stride = sizeof(float);
+    std::size_t d = 0;
+    for (const auto dim : dims) {
+      m.nb[d++] = stride;
+      stride *= dim;
+    }
+    for (; d < 4; ++d) m.nb[d] = stride;
+    return m;
+  };
+
+  for (const std::uint32_t streams : {1U, 2U, 3U, 6U}) {
+    for (const std::uint64_t width : {64ULL, 512ULL, 1536ULL}) {
+      SCOPED_TRACE(std::format("streams {}, width {}", streams, width));
+      const auto params = ir::ToBytes(ir::HcParams{.streams = streams});
+      constexpr std::uint64_t tokens = 3;
+      std::vector<ex::OperandFormat> operands{
+          {.operand = 0,
+           .encoding = Encoding::kF32,
+           .layout = Layout::kDense,
+           .ne = {width, static_cast<std::uint64_t>(streams), tokens, 1},
+           .memory = packed_mem({width, static_cast<std::uint64_t>(streams), tokens, 1})},
+          {.operand = 1,
+           .encoding = Encoding::kF32,
+           .layout = Layout::kDense,
+           .ne = {static_cast<std::uint64_t>(streams), tokens, 1, 1},
+           .memory = packed_mem({static_cast<std::uint64_t>(streams), tokens, 1, 1})},
+          {.operand = ex::kOutputOperand,
+           .encoding = Encoding::kF32,
+           .layout = Layout::kDense,
+           .ne = {width, tokens, 1, 1},
+           .memory = packed_mem({width, tokens, 1, 1})},
+      };
+      const ex::CapabilityQuery query{
+          .op = cap->op, .operands = operands, .arch = 121, .params = params};
+      EXPECT_TRUE(cap->accepts(query));
+
+      const auto zero_params = ir::ToBytes(ir::HcParams{.streams = 0});
+      const ex::CapabilityQuery zero_query{
+          .op = cap->op, .operands = operands, .arch = 121, .params = zero_params};
+      EXPECT_FALSE(cap->accepts(zero_query));
+
+      // Singleton axis with stride > INT64_MAX rejected
+      auto bad_stride_ops = operands;
+      bad_stride_ops[0].memory->nb[2] = static_cast<std::uint64_t>(INT64_MAX) + 1;
+      const ex::CapabilityQuery bad_stride_query{
+          .op = cap->op, .operands = bad_stride_ops, .arch = 121, .params = params};
+      EXPECT_FALSE(cap->accepts(bad_stride_query));
+
+      // Non-packed output rejected
+      auto unpacked_out_ops = operands;
+      unpacked_out_ops.back().memory->nb[1] *= 2;
+      const ex::CapabilityQuery unpacked_query{
+          .op = cap->op, .operands = unpacked_out_ops, .arch = 121, .params = params};
+      EXPECT_FALSE(cap->accepts(unpacked_query));
+
+      auto arena = kg::TensorArena::Create(8);
+      ASSERT_TRUE(arena);
+      auto* xt =
+          ggml_new_tensor_3d(arena->context(), GGML_TYPE_F32, static_cast<std::int64_t>(width),
+                             static_cast<std::int64_t>(streams), static_cast<std::int64_t>(tokens));
+      auto* wt =
+          ggml_new_tensor_2d(arena->context(), GGML_TYPE_F32, static_cast<std::int64_t>(streams),
+                             static_cast<std::int64_t>(tokens));
+      auto* out = ggml_dsv4_hc_pre(arena->context(), xt, wt);
+      kg::TensorArena::Bind(xt, 1ULL << 40);
+      kg::TensorArena::Bind(wt, 2ULL << 40);
+      kg::TensorArena::Bind(out, 3ULL << 40);
+      EXPECT_TRUE(kg::CheckHcPre(out).has_value());
+    }
+  }
+}
+
+TEST(GgmlLowerDsv4Test, HcPostCapabilityAcceptsNonReferenceStreamsAndWidths) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  const auto* cap = kg::CapabilityOf(kg::kHcPostName);
+  ASSERT_NE(cap, nullptr);
+
+  const auto packed_mem = [](std::initializer_list<std::uint64_t> dims) {
+    ex::OperandMemory m{};
+    std::uint64_t stride = sizeof(float);
+    std::size_t d = 0;
+    for (const auto dim : dims) {
+      m.nb[d++] = stride;
+      stride *= dim;
+    }
+    for (; d < 4; ++d) m.nb[d] = stride;
+    return m;
+  };
+
+  for (const std::uint32_t streams : {1U, 2U, 3U, 6U}) {
+    for (const std::uint64_t width : {64ULL, 512ULL, 1536ULL}) {
+      SCOPED_TRACE(std::format("streams {}, width {}", streams, width));
+      const auto params = ir::ToBytes(ir::HcParams{.streams = streams});
+      constexpr std::uint64_t tokens = 3;
+      std::vector<ex::OperandFormat> operands{
+          {.operand = 0,
+           .encoding = Encoding::kF32,
+           .layout = Layout::kDense,
+           .ne = {width, tokens, 1, 1},
+           .memory = packed_mem({width, tokens, 1, 1})},
+          {.operand = 1,
+           .encoding = Encoding::kF32,
+           .layout = Layout::kDense,
+           .ne = {width, static_cast<std::uint64_t>(streams), tokens, 1},
+           .memory = packed_mem({width, static_cast<std::uint64_t>(streams), tokens, 1})},
+          {.operand = 2,
+           .encoding = Encoding::kF32,
+           .layout = Layout::kDense,
+           .ne = {static_cast<std::uint64_t>(streams), tokens, 1, 1},
+           .memory = packed_mem({static_cast<std::uint64_t>(streams), tokens, 1, 1})},
+          {.operand = 3,
+           .encoding = Encoding::kF32,
+           .layout = Layout::kDense,
+           .ne = {static_cast<std::uint64_t>(streams), static_cast<std::uint64_t>(streams), tokens,
+                  1},
+           .memory = packed_mem({static_cast<std::uint64_t>(streams),
+                                 static_cast<std::uint64_t>(streams), tokens, 1})},
+          {.operand = ex::kOutputOperand,
+           .encoding = Encoding::kF32,
+           .layout = Layout::kDense,
+           .ne = {width, static_cast<std::uint64_t>(streams), tokens, 1},
+           .memory = packed_mem({width, static_cast<std::uint64_t>(streams), tokens, 1})},
+      };
+      const ex::CapabilityQuery query{
+          .op = cap->op, .operands = operands, .arch = 121, .params = params};
+      EXPECT_TRUE(cap->accepts(query));
+
+      const auto zero_params = ir::ToBytes(ir::HcParams{.streams = 0});
+      const ex::CapabilityQuery zero_query{
+          .op = cap->op, .operands = operands, .arch = 121, .params = zero_params};
+      EXPECT_FALSE(cap->accepts(zero_query));
+
+      // Singleton axis with stride > INT64_MAX rejected
+      auto bad_stride_ops = operands;
+      bad_stride_ops[0].memory->nb[2] = static_cast<std::uint64_t>(INT64_MAX) + 1;
+      const ex::CapabilityQuery bad_stride_query{
+          .op = cap->op, .operands = bad_stride_ops, .arch = 121, .params = params};
+      EXPECT_FALSE(cap->accepts(bad_stride_query));
+
+      // Non-packed output rejected
+      auto unpacked_out_ops = operands;
+      unpacked_out_ops.back().memory->nb[1] *= 2;
+      const ex::CapabilityQuery unpacked_query{
+          .op = cap->op, .operands = unpacked_out_ops, .arch = 121, .params = params};
+      EXPECT_FALSE(cap->accepts(unpacked_query));
+
+      auto arena = kg::TensorArena::Create(8);
+      ASSERT_TRUE(arena);
+      auto* yt =
+          ggml_new_tensor_2d(arena->context(), GGML_TYPE_F32, static_cast<std::int64_t>(width),
+                             static_cast<std::int64_t>(tokens));
+      auto* rt =
+          ggml_new_tensor_3d(arena->context(), GGML_TYPE_F32, static_cast<std::int64_t>(width),
+                             static_cast<std::int64_t>(streams), static_cast<std::int64_t>(tokens));
+      auto* pt =
+          ggml_new_tensor_2d(arena->context(), GGML_TYPE_F32, static_cast<std::int64_t>(streams),
+                             static_cast<std::int64_t>(tokens));
+      auto* ct =
+          ggml_new_tensor_3d(arena->context(), GGML_TYPE_F32, static_cast<std::int64_t>(streams),
+                             static_cast<std::int64_t>(streams), static_cast<std::int64_t>(tokens));
+      auto* out = ggml_dsv4_hc_post(arena->context(), yt, rt, pt, ct);
+      kg::TensorArena::Bind(yt, 1ULL << 40);
+      kg::TensorArena::Bind(rt, 2ULL << 40);
+      kg::TensorArena::Bind(pt, 3ULL << 40);
+      kg::TensorArena::Bind(ct, 4ULL << 40);
+      kg::TensorArena::Bind(out, 5ULL << 40);
+      EXPECT_TRUE(kg::CheckHcPost(out).has_value());
+    }
+  }
+}
+
+TEST(GgmlLowerDsv4Test, Dsv4HcPostCapabilityAcceptsNonReferenceStreamsAndWidths) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  const auto* cap = kg::CapabilityOf(kg::kDsv4HcPostNormF16Name);
+  ASSERT_NE(cap, nullptr);
+
+  const auto packed_mem = [](std::initializer_list<std::uint64_t> dims) {
+    ex::OperandMemory m{};
+    std::uint64_t stride = sizeof(float);
+    std::size_t d = 0;
+    for (const auto dim : dims) {
+      m.nb[d++] = stride;
+      stride *= dim;
+    }
+    for (; d < 4; ++d) m.nb[d] = stride;
+    return m;
+  };
+
+  for (const std::uint32_t streams : {1U, 2U, 3U, 6U}) {
+    for (const std::uint64_t width : {64ULL, 512ULL, 1536ULL}) {
+      SCOPED_TRACE(std::format("streams {}, width {}", streams, width));
+      const auto params = ir::ToBytes(ir::HcNormPostParams{.eps = 1e-5f, .streams = streams});
+      constexpr std::uint64_t tokens = 3;
+      const std::uint64_t flat = width * static_cast<std::uint64_t>(streams);
+      std::vector<ex::OperandFormat> operands{
+          {.operand = 0,
+           .encoding = Encoding::kF32,
+           .layout = Layout::kDense,
+           .ne = {width, tokens, 1, 1},
+           .memory = packed_mem({width, tokens, 1, 1})},
+          {.operand = 1,
+           .encoding = Encoding::kF32,
+           .layout = Layout::kDense,
+           .ne = {width, static_cast<std::uint64_t>(streams), tokens, 1},
+           .memory = packed_mem({width, static_cast<std::uint64_t>(streams), tokens, 1})},
+          {.operand = 2,
+           .encoding = Encoding::kF32,
+           .layout = Layout::kDense,
+           .ne = {static_cast<std::uint64_t>(streams), tokens, 1, 1},
+           .memory = packed_mem({static_cast<std::uint64_t>(streams), tokens, 1, 1})},
+          {.operand = 3,
+           .encoding = Encoding::kF32,
+           .layout = Layout::kDense,
+           .ne = {static_cast<std::uint64_t>(streams), static_cast<std::uint64_t>(streams), tokens,
+                  1},
+           .memory = packed_mem({static_cast<std::uint64_t>(streams),
+                                 static_cast<std::uint64_t>(streams), tokens, 1})},
+          {.operand = ex::kOutputOperand,
+           .encoding = Encoding::kF32,
+           .layout = Layout::kDense,
+           .ne = {width, static_cast<std::uint64_t>(streams), tokens, 1},
+           .memory = packed_mem({width, static_cast<std::uint64_t>(streams), tokens, 1})},
+          {.operand = ex::kOutputOperand + 1,
+           .encoding = Encoding::kF32,
+           .layout = Layout::kDense,
+           .ne = {flat, tokens, 1, 1},
+           .memory = packed_mem({flat, tokens, 1, 1})},
+      };
+      const ex::CapabilityQuery query{
+          .op = cap->op, .operands = operands, .arch = 121, .params = params};
+      EXPECT_TRUE(cap->accepts(query));
+
+      const auto zero_params = ir::ToBytes(ir::HcNormPostParams{.eps = 1e-5f, .streams = 0});
+      const ex::CapabilityQuery zero_query{
+          .op = cap->op, .operands = operands, .arch = 121, .params = zero_params};
+      EXPECT_FALSE(cap->accepts(zero_query));
+
+      // Singleton axis with stride > INT64_MAX rejected
+      auto bad_stride_ops = operands;
+      bad_stride_ops[0].memory->nb[2] = static_cast<std::uint64_t>(INT64_MAX) + 1;
+      const ex::CapabilityQuery bad_stride_query{
+          .op = cap->op, .operands = bad_stride_ops, .arch = 121, .params = params};
+      EXPECT_FALSE(cap->accepts(bad_stride_query));
+
+      // Non-packed output rejected
+      auto unpacked_out_ops = operands;
+      unpacked_out_ops.back().memory->nb[1] *= 2;
+      const ex::CapabilityQuery unpacked_query{
+          .op = cap->op, .operands = unpacked_out_ops, .arch = 121, .params = params};
+      EXPECT_FALSE(cap->accepts(unpacked_query));
+
+      auto arena = kg::TensorArena::Create(8);
+      ASSERT_TRUE(arena);
+      auto* yt =
+          ggml_new_tensor_2d(arena->context(), GGML_TYPE_F32, static_cast<std::int64_t>(width),
+                             static_cast<std::int64_t>(tokens));
+      auto* rt =
+          ggml_new_tensor_3d(arena->context(), GGML_TYPE_F32, static_cast<std::int64_t>(width),
+                             static_cast<std::int64_t>(streams), static_cast<std::int64_t>(tokens));
+      auto* pt =
+          ggml_new_tensor_2d(arena->context(), GGML_TYPE_F32, static_cast<std::int64_t>(streams),
+                             static_cast<std::int64_t>(tokens));
+      auto* ct =
+          ggml_new_tensor_3d(arena->context(), GGML_TYPE_F32, static_cast<std::int64_t>(streams),
+                             static_cast<std::int64_t>(streams), static_cast<std::int64_t>(tokens));
+      auto* post = ggml_dsv4_hc_post(arena->context(), yt, rt, pt, ct);
+      auto* flat_tensor = ggml_reshape_2d(arena->context(), post, static_cast<std::int64_t>(flat),
+                                          static_cast<std::int64_t>(tokens));
+      auto* norm = kg::Dsv4HcNormF16(arena->context(), flat_tensor, 1e-5f);
+      kg::TensorArena::Bind(yt, 1ULL << 40);
+      kg::TensorArena::Bind(rt, 2ULL << 40);
+      kg::TensorArena::Bind(pt, 3ULL << 40);
+      kg::TensorArena::Bind(ct, 4ULL << 40);
+      kg::TensorArena::Bind(post, 5ULL << 40);
+      flat_tensor->data = post->data;
+      kg::TensorArena::Bind(flat_tensor, 5ULL << 40);
+      kg::TensorArena::Bind(norm, 6ULL << 40);
+      EXPECT_TRUE(kg::CheckDsv4HcPostNormF16(post, norm).has_value());
+    }
+  }
+}
+
+TEST(GgmlLowerDsv4Test, MoeCombineFollowedByHcPostNormOnNonReferenceShapeLowersAsTwoSteps) {
+  using llmp::format::Encoding;
+  constexpr std::uint64_t width = 512;
+  constexpr std::uint64_t used = 4;
+  constexpr std::uint32_t streams = 3;
+  constexpr std::uint64_t tokens = 16;
+  ir::Builder b;
+  const auto down = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, used, tokens})));
+  const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({used, tokens})));
+  const auto weights = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({used, tokens})));
+  const auto shared = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, tokens})));
+  const auto combined =
+      b.Fused(ir::FusedKind::kMoeCombine, std::array{down, ids, weights, shared}, {});
+
+  const auto residual = b.Input(
+      ir::Dense(Encoding::kF32, ir::ShapeOf({width, static_cast<std::uint64_t>(streams), tokens})));
+  const auto post = b.Input(
+      ir::Dense(Encoding::kF32, ir::ShapeOf({static_cast<std::uint64_t>(streams), tokens})));
+  const auto comb = b.Input(
+      ir::Dense(Encoding::kF32, ir::ShapeOf({static_cast<std::uint64_t>(streams),
+                                             static_cast<std::uint64_t>(streams), tokens})));
+  const auto post_norm =
+      b.Fused(ir::FusedKind::kHcNormPost, std::array{combined[0], residual, post, comb},
+              ir::HcNormPostParams{.eps = 1e-5f, .streams = streams});
+  b.Output(post_norm[0]);
+  b.Output(post_norm[1]);
+
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph) << graph.error().detail;
+
+  std::vector<co::StepInput> inputs;
+  for (const auto t : {down, ids, weights, shared, residual, post, comb}) {
+    inputs.push_back({.tensor = t, .kind = co::InputKind::kFeatures});
+  }
+  co::StepGraph step{.graph = std::move(*graph), .inputs = inputs, .weights = {}, .state = {}};
+  const pl::StepShape shape{.segments = {{.rows = tokens, .outputs = 0, .want_head = false}}};
+  auto registry = Registry();
+  std::vector<ir::TensorId> staged;
+  for (const auto& in : inputs) staged.push_back(in.tensor);
+  auto plan = pl::Plan(step.graph.Clone(), registry, {.device_class = "sm_121", .arch = 121}, {},
+                       {.staged = staged, .written = kg::WrittenBytes, .shape = &shape});
+  ASSERT_TRUE(plan) << plan.error().detail;
+
+  auto lowered = kg::LowerStep({*plan, step, shape, {}, 65536}, registry, Device());
+  ASSERT_TRUE(lowered) << lowered.error().detail;
+
+  EXPECT_EQ(
+      std::ranges::count_if(lowered->plan.steps,
+                            [](const auto& s) { return s.implementation == kg::kDsv4CombineName; }),
+      1);
+  EXPECT_EQ(std::ranges::count_if(
+                lowered->plan.steps,
+                [](const auto& s) { return s.implementation == kg::kDsv4HcPostNormF16Name; }),
+            1);
+  EXPECT_EQ(std::ranges::count_if(lowered->plan.steps,
+                                  [](const auto& s) {
+                                    return s.implementation == kg::kDsv4HcPostExpertsNormF16Name;
+                                  }),
+            0);
+}
+
+TEST(GgmlLowerDsv4Test, MoeCombineOutputAsGraphOutputDoesNotFuseIntoHcPostExpertsNorm) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+
+  constexpr std::uint64_t width = 4096;
+  constexpr std::uint32_t used = 6;
+  constexpr std::uint32_t streams = 4;
+  constexpr std::uint64_t tokens = 16;
+
+  ir::Builder b;
+  const auto down = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, used, tokens})));
+  const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({used, tokens})));
+  const auto weights = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({used, tokens})));
+  const auto shared = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, tokens})));
+  const auto residual = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, streams, tokens})));
+  const auto post = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({streams, tokens})));
+  const auto comb = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({streams, streams, tokens})));
+
+  const auto combined =
+      b.Fused(ir::FusedKind::kMoeCombine, std::array{down, ids, weights, shared}, {});
+  const auto post_norm =
+      b.Fused(ir::FusedKind::kHcNormPost, std::array{combined[0], residual, post, comb},
+              ir::HcNormPostParams{.eps = 1e-5f, .streams = streams});
+  // Return combined[0] as a graph output as well!
+  b.Output(combined[0]);
+  b.Output(post_norm[0]);
+  b.Output(post_norm[1]);
+
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph) << graph.error().detail;
+
+  std::vector<co::StepInput> inputs;
+  for (const auto t : {down, ids, weights, shared, residual, post, comb}) {
+    inputs.push_back({.tensor = t, .kind = co::InputKind::kFeatures});
+  }
+  co::StepGraph step{.graph = std::move(*graph), .inputs = inputs, .weights = {}, .state = {}};
+  const pl::StepShape shape{.segments = {{.rows = tokens, .outputs = 0, .want_head = false}}};
+  auto registry = Registry();
+  std::vector<ir::TensorId> staged;
+  for (const auto& in : inputs) staged.push_back(in.tensor);
+  auto plan = pl::Plan(step.graph.Clone(), registry, {.device_class = "sm_121", .arch = 121}, {},
+                       {.staged = staged, .written = kg::WrittenBytes, .shape = &shape});
+  ASSERT_TRUE(plan) << plan.error().detail;
+
+  auto lowered = kg::LowerStep({*plan, step, shape, {}, 65536}, registry, Device());
+  ASSERT_TRUE(lowered) << lowered.error().detail;
+
+  EXPECT_EQ(
+      std::ranges::count_if(lowered->plan.steps,
+                            [](const auto& s) { return s.implementation == kg::kDsv4CombineName; }),
+      1);
+  EXPECT_EQ(std::ranges::count_if(
+                lowered->plan.steps,
+                [](const auto& s) { return s.implementation == kg::kDsv4HcPostNormF16Name; }),
+            1);
+  EXPECT_EQ(std::ranges::count_if(lowered->plan.steps,
+                                  [](const auto& s) {
+                                    return s.implementation == kg::kDsv4HcPostExpertsNormF16Name;
+                                  }),
+            0);
 }
 
 }  // namespace

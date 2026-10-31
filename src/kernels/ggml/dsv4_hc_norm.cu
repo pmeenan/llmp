@@ -11,6 +11,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <expected>
 #include <type_traits>
@@ -20,6 +21,7 @@
 #include "kernels/ggml/dsv4_hc_norm.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
+#include "kernels/ggml/validate_util.h"
 
 namespace llmp::kernels::ggml {
 namespace {
@@ -149,6 +151,82 @@ void WithRows(ggml_tensor* norm, F&& launch) {
   }
 }
 
+template <int kBlock, typename T>
+__global__ __launch_bounds__(kBlock) void GenericHcNormF16Kernel(const float* __restrict__ x,
+                                                                 T* __restrict__ normalized,
+                                                                 std::size_t cols, std::size_t rows,
+                                                                 float epsilon) {
+  extern __shared__ float sums[];
+  const auto tid = static_cast<std::size_t>(threadIdx.x);
+  for (std::size_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    const float* __restrict__ xr = x + (row * cols);
+    T* __restrict__ nr = normalized + (row * cols);
+    float sum = 0.0f;
+    for (std::size_t col = tid; col < cols; col += kBlock) {
+      const float v = xr[col];
+      sum += v * v;
+    }
+    sum = block_reduce<block_reduce_method::SUM, kBlock>(sum, sums);
+    const float mean = sum / static_cast<float>(cols);
+    const float scale = rsqrtf(mean + epsilon);
+    for (std::size_t col = tid; col < cols; col += kBlock) {
+      const float y = scale * xr[col];
+      if constexpr (std::is_same_v<T, half>) {
+        nr[col] = __float2half_rn(y);
+      } else {
+        nr[col] = y;
+      }
+    }
+    if (row + gridDim.x < rows) {
+      __syncthreads();
+    }
+  }
+}
+
+template <int kBlock, typename T>
+__global__ __launch_bounds__(kBlock) void GenericHcPostNormF16Kernel(
+    const float* __restrict__ x, const float* __restrict__ residual, const float* __restrict__ post,
+    const float* __restrict__ comb, float* __restrict__ expanded, T* __restrict__ normalized,
+    std::size_t width, std::size_t streams, std::size_t rows, float epsilon) {
+  extern __shared__ float sums[];
+  const auto tid = static_cast<std::size_t>(threadIdx.x);
+  const std::size_t flat = width * streams;
+  const std::size_t comb_stride = streams * streams;
+  for (std::size_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    const float* __restrict__ xr = x + (row * width);
+    const float* __restrict__ rr = residual + (row * flat);
+    const float* __restrict__ pr = post + (row * streams);
+    const float* __restrict__ cr = comb + (row * comb_stride);
+    float* __restrict__ er = expanded + (row * flat);
+    T* __restrict__ nr = normalized + (row * flat);
+    float sum = 0.0f;
+    for (std::size_t col = tid; col < flat; col += kBlock) {
+      const std::size_t feature = col % width;
+      const std::size_t destination = col / width;
+      float v = xr[feature] * pr[destination];
+      for (std::size_t source = 0; source < streams; ++source) {
+        v += rr[feature + (source * width)] * cr[destination + (source * streams)];
+      }
+      er[col] = v;
+      sum += v * v;
+    }
+    sum = block_reduce<block_reduce_method::SUM, kBlock>(sum, sums);
+    const float mean = sum / static_cast<float>(flat);
+    const float scale = rsqrtf(mean + epsilon);
+    for (std::size_t col = tid; col < flat; col += kBlock) {
+      const float y = scale * er[col];
+      if constexpr (std::is_same_v<T, half>) {
+        nr[col] = __float2half_rn(y);
+      } else {
+        nr[col] = y;
+      }
+    }
+    if (row + gridDim.x < rows) {
+      __syncthreads();
+    }
+  }
+}
+
 }  // namespace
 
 std::expected<void, KernelFailure> RunDsv4HcNormF16(LaunchContext& launch, ggml_tensor* norm) {
@@ -156,12 +234,32 @@ std::expected<void, KernelFailure> RunDsv4HcNormF16(LaunchContext& launch, ggml_
     return checked;
   }
   const auto* x = static_cast<const float*>(norm->src[0]->data);
-  const auto rows = static_cast<unsigned>(norm->ne[1]);
+  const auto cols = static_cast<std::size_t>(norm->src[0]->ne[0]);
+  const auto rows = static_cast<std::size_t>(norm->ne[1]);
   const float epsilon = LlmpOpEps(norm);
+
+  const bool legacy = cols == 16384 && rows <= 65535 && detail::Aligned(norm, 16) &&
+                      detail::Aligned(norm->src[0], 16);
+  if (legacy) {
+    return launch.Run(base::Bytes(0), [=](auto& context) {
+      WithRows(norm, [&](auto* normalized) {
+        HcNormF16Kernel<<<static_cast<unsigned>(rows), kThreads, 32 * sizeof(float),
+                          context.stream()>>>(x, normalized, epsilon);
+      });
+      CUDA_CHECK(cudaGetLastError());
+    });
+  }
+
+  const unsigned grid = static_cast<unsigned>(std::min<std::size_t>(rows, 65535));
   return launch.Run(base::Bytes(0), [=](auto& context) {
     WithRows(norm, [&](auto* normalized) {
-      HcNormF16Kernel<<<rows, kThreads, 32 * sizeof(float), context.stream()>>>(x, normalized,
-                                                                                epsilon);
+      if (cols < 1024) {
+        GenericHcNormF16Kernel<256><<<grid, 256, 32 * sizeof(float), context.stream()>>>(
+            x, normalized, cols, rows, epsilon);
+      } else {
+        GenericHcNormF16Kernel<1024><<<grid, 1024, 32 * sizeof(float), context.stream()>>>(
+            x, normalized, cols, rows, epsilon);
+      }
     });
     CUDA_CHECK(cudaGetLastError());
   });
@@ -177,12 +275,36 @@ std::expected<void, KernelFailure> RunDsv4HcPostNormF16(LaunchContext& launch, g
   const auto* weights = static_cast<const float*>(post->src[2]->data);
   const auto* comb = static_cast<const float*>(post->src[3]->data);
   auto* expanded = static_cast<float*>(post->data);
-  const auto rows = static_cast<unsigned>(post->ne[2]);
+  const auto width = static_cast<std::size_t>(post->ne[0]);
+  const auto streams = static_cast<std::size_t>(post->ne[1]);
+  const auto flat = width * streams;
+  const auto rows = static_cast<std::size_t>(post->ne[2]);
   const float epsilon = LlmpOpEps(norm);
+
+  const bool legacy = width == 4096 && streams == 4 && rows <= 65535 && detail::Aligned(norm, 16) &&
+                      detail::Aligned(post, 16);
+  if (legacy) {
+    return launch.Run(base::Bytes(0), [=](auto& context) {
+      WithRows(norm, [&](auto* normalized) {
+        HcPostNormF16Kernel<false>
+            <<<static_cast<unsigned>(rows), kThreads, 32 * sizeof(float), context.stream()>>>(
+                x, nullptr, nullptr, nullptr, residual, weights, comb, expanded, normalized,
+                epsilon);
+      });
+      CUDA_CHECK(cudaGetLastError());
+    });
+  }
+
+  const unsigned grid = static_cast<unsigned>(std::min<std::size_t>(rows, 65535));
   return launch.Run(base::Bytes(0), [=](auto& context) {
     WithRows(norm, [&](auto* normalized) {
-      HcPostNormF16Kernel<false><<<rows, kThreads, 32 * sizeof(float), context.stream()>>>(
-          x, nullptr, nullptr, nullptr, residual, weights, comb, expanded, normalized, epsilon);
+      if (flat < 1024) {
+        GenericHcPostNormF16Kernel<256><<<grid, 256, 32 * sizeof(float), context.stream()>>>(
+            x, residual, weights, comb, expanded, normalized, width, streams, rows, epsilon);
+      } else {
+        GenericHcPostNormF16Kernel<1024><<<grid, 1024, 32 * sizeof(float), context.stream()>>>(
+            x, residual, weights, comb, expanded, normalized, width, streams, rows, epsilon);
+      }
     });
     CUDA_CHECK(cudaGetLastError());
   });

@@ -18,10 +18,9 @@
 namespace llmp::kernels::ggml {
 namespace {
 
-constexpr std::int64_t kWidth = 4096;
-constexpr std::int64_t kStreams = 4;
-constexpr std::int64_t kFlat = kWidth * kStreams;
-constexpr std::int64_t kMaxRows = 65535;
+constexpr std::int64_t kLegacyWidth = 4096;
+constexpr std::int64_t kLegacyStreams = 4;
+constexpr std::int64_t kLegacyMaxRows = 65535;
 
 bool OnlySources(const ggml_tensor* tensor, std::size_t count) {
   for (std::size_t i = count; i < GGML_MAX_SRC; ++i) {
@@ -38,27 +37,44 @@ bool Shaped(const ggml_tensor* t, ggml_type type, std::int64_t n0, std::int64_t 
          t->ne[3] == 1 && detail::Packed(t);
 }
 
-bool Rows(std::int64_t rows) { return rows >= 1 && rows <= kMaxRows; }
-
-// The fused kernel's hard-coded HC post: width 4096, four streams, every
-// operand packed.
 bool PostShaped(const ggml_tensor* post) {
-  if (post == nullptr) {
+  if (post == nullptr || !OnlySources(post, 4)) {
     return false;
   }
+  const std::int64_t width = post->ne[0];
+  const std::int64_t streams = post->ne[1];
   const std::int64_t rows = post->ne[2];
-  return Rows(rows) && Shaped(post, GGML_TYPE_F32, kWidth, kStreams, rows) &&
-         Shaped(post->src[0], GGML_TYPE_F32, kWidth, rows, 1) &&
-         Shaped(post->src[1], GGML_TYPE_F32, kWidth, kStreams, rows) &&
-         Shaped(post->src[2], GGML_TYPE_F32, kStreams, rows, 1) &&
-         Shaped(post->src[3], GGML_TYPE_F32, kStreams, kStreams, rows) && OnlySources(post, 4);
+  if (width < 1 || streams < 1 || rows < 1) {
+    return false;
+  }
+  std::int64_t flat = 0;
+  if (__builtin_mul_overflow(width, streams, &flat) || std::cmp_greater(flat, detail::kInt32Max)) {
+    return false;
+  }
+  const auto threads = detail::Product({width, streams, rows});
+  if (!threads || *threads / 256 >= detail::kInt32Max) {
+    return false;
+  }
+  return Shaped(post, GGML_TYPE_F32, width, streams, rows) &&
+         Shaped(post->src[0], GGML_TYPE_F32, width, rows, 1) &&
+         Shaped(post->src[1], GGML_TYPE_F32, width, streams, rows) &&
+         Shaped(post->src[2], GGML_TYPE_F32, streams, rows, 1) &&
+         Shaped(post->src[3], GGML_TYPE_F32, streams, streams, rows) &&
+         detail::AllSane({post, post->src[0], post->src[1], post->src[2], post->src[3]});
+}
+
+bool LegacyPostShaped(const ggml_tensor* post) {
+  return PostShaped(post) && post->ne[0] == kLegacyWidth && post->ne[1] == kLegacyStreams &&
+         post->ne[2] <= kLegacyMaxRows;
 }
 
 }  // namespace
 
 bool Dsv4HcNormF16Fits(const ggml_tensor* flat, float eps) {
-  return flat != nullptr && Rows(flat->ne[1]) &&
-         Shaped(flat, GGML_TYPE_F32, kFlat, flat->ne[1], 1) && std::isfinite(eps) && eps > 0;
+  return flat != nullptr && flat->ne[0] >= 1 &&
+         std::cmp_less_equal(flat->ne[0], detail::kInt32Max) && flat->ne[1] >= 1 &&
+         Shaped(flat, GGML_TYPE_F32, flat->ne[0], flat->ne[1], 1) && detail::AllSane({flat}) &&
+         std::isfinite(eps) && eps > 0;
 }
 
 std::expected<void, KernelFailure> CheckDsv4HcNormF16(const ggml_tensor* norm) {
@@ -67,14 +83,15 @@ std::expected<void, KernelFailure> CheckDsv4HcNormF16(const ggml_tensor* norm) {
     return detail::Rejected("not a bound DeepSeek HC F16 norm node");
   }
   const ggml_tensor* flat = norm->src[0];
+  const auto norm_align = norm->type == GGML_TYPE_F16 ? sizeof(ggml_fp16_t) : sizeof(float);
   if (!Dsv4HcNormF16Fits(flat, LlmpOpEps(norm)) ||
-      (!Shaped(norm, GGML_TYPE_F16, kFlat, flat->ne[1], 1) &&
-       !Shaped(norm, GGML_TYPE_F32, kFlat, flat->ne[1], 1)) ||
+      (!Shaped(norm, GGML_TYPE_F16, flat->ne[0], flat->ne[1], 1) &&
+       !Shaped(norm, GGML_TYPE_F32, flat->ne[0], flat->ne[1], 1)) ||
       !detail::AllSane({norm, flat}) || !detail::AllCurrent({norm, flat}) ||
-      !detail::Aligned(norm, 16) || !detail::Aligned(flat, 16) ||
+      !detail::Aligned(norm, norm_align) || !detail::Aligned(flat, sizeof(float)) ||
       !detail::Disjoint(norm, flat, false)) {
     return detail::Rejected(
-        "DeepSeek HC F16 norm requires canonical F32 [16384, rows] input and a disjoint F16 or "
+        "DeepSeek HC F16 norm requires canonical F32 [flat, rows] input and a disjoint F16 or "
         "F32 output");
   }
   return {};
@@ -94,7 +111,7 @@ std::optional<Dsv4HcPostNormF16Nodes> Dsv4HcPostNormF16At(std::span<ggml_tensor*
     return std::nullopt;
   }
   if (!PostShaped(post) || !Dsv4HcNormF16Fits(flat, LlmpOpEps(norm)) ||
-      post->ne[2] != flat->ne[1]) {
+      flat->ne[0] != post->ne[0] * post->ne[1] || post->ne[2] != flat->ne[1]) {
     return std::nullopt;
   }
   return Dsv4HcPostNormF16Nodes{.post = post, .norm = norm};
@@ -113,11 +130,8 @@ std::expected<void, KernelFailure> CheckDsv4HcPostNormF16(const ggml_tensor* pos
     return checked;
   }
   const ggml_tensor* flat = norm->src[0];
-  // The kernel's fixed width, streams and packed layout, which CheckHcPost
-  // (the unfused post's) does not require.
-  if (!PostShaped(post) || post->ne[2] != flat->ne[1]) {
-    return detail::Rejected(
-        "HC post/F16 norm requires the packed [4096, 4, rows] post of the norm's rows");
+  if (!PostShaped(post) || flat->ne[0] != post->ne[0] * post->ne[1] || post->ne[2] != flat->ne[1]) {
+    return detail::Rejected("HC post/F16 norm requires the packed post of the norm's rows");
   }
   if (flat->data != post->data || !detail::Disjoint(norm, post, false)) {
     return detail::Rejected("HC post/F16 norm requires separate outputs over the post");
@@ -158,11 +172,11 @@ bool ExpertsShape(const ggml_tensor* reduce, const ggml_tensor* add, std::int64_
   const ggml_tensor* weights = reduce->src[1];
   const ggml_tensor* shared = add->src[0] == reduce ? add->src[1] : add->src[0];
   return OnlySources(reduce, 2) && OnlySources(add, 2) &&
-         Shaped(reduce, GGML_TYPE_F32, kWidth, rows, 1) &&
-         Shaped(down, GGML_TYPE_F32, kWidth, 6, rows) && weights != nullptr &&
+         Shaped(reduce, GGML_TYPE_F32, kLegacyWidth, rows, 1) &&
+         Shaped(down, GGML_TYPE_F32, kLegacyWidth, 6, rows) && weights != nullptr &&
          weights->type == GGML_TYPE_F32 && ggml_nelements(weights) == 6 * rows &&
-         detail::Packed(weights) && Shaped(add, GGML_TYPE_F32, kWidth, rows, 1) &&
-         Shaped(shared, GGML_TYPE_F32, kWidth, rows, 1);
+         detail::Packed(weights) && Shaped(add, GGML_TYPE_F32, kLegacyWidth, rows, 1) &&
+         Shaped(shared, GGML_TYPE_F32, kLegacyWidth, rows, 1);
 }
 
 }  // namespace
@@ -183,8 +197,9 @@ std::optional<Dsv4HcPostExpertsNodes> Dsv4HcPostExpertsAt(std::span<ggml_tensor*
       continue;
     }
     const auto f = Dsv4HcPostNormF16At(graph, a + 1);
-    if (!f || f->post->src[0] != add || add->view_src != nullptr ||
-        !ExpertsShape(reduce, add, f->post->ne[2]) || ReadElsewhere(graph, reduce, add) ||
+    if (!f || f->post->src[0] != add || add->view_src != nullptr || !LegacyPostShaped(f->post) ||
+        !ExpertsShape(reduce, add, f->post->ne[2]) || !detail::Aligned(f->norm, 16) ||
+        !detail::Aligned(f->post, 16) || ReadElsewhere(graph, reduce, add) ||
         ReadElsewhere(graph, add, f->post)) {
       return std::nullopt;
     }
@@ -194,13 +209,26 @@ std::optional<Dsv4HcPostExpertsNodes> Dsv4HcPostExpertsAt(std::span<ggml_tensor*
   return std::nullopt;
 }
 
+bool Dsv4HcPostExpertsFits(std::uint64_t width, std::uint32_t used, std::uint32_t streams,
+                           std::uint64_t tokens, bool norm_f16_or_f32) {
+  return width == kLegacyWidth && used == 6 && streams == kLegacyStreams &&
+         tokens <= kLegacyMaxRows && norm_f16_or_f32;
+}
+
+bool Dsv4HcPostExpertsFits(const ggml_tensor* reduce, const ggml_tensor* add,
+                           const ggml_tensor* post, const ggml_tensor* norm) {
+  return reduce != nullptr && add != nullptr && post != nullptr && norm != nullptr &&
+         post->src[0] == add && (add->src[0] == reduce || add->src[1] == reduce) &&
+         LlmpOpOf(reduce) == LlmpOp::kDsv4WeightedReduce && LegacyPostShaped(post) &&
+         ExpertsShape(reduce, add, post->ne[2]) && detail::Aligned(norm, 16) &&
+         detail::Aligned(post, 16);
+}
+
 std::expected<void, KernelFailure> CheckDsv4HcPostExpertsNormF16(const ggml_tensor* reduce,
                                                                  const ggml_tensor* add,
                                                                  const ggml_tensor* post,
                                                                  const ggml_tensor* norm) {
-  if (reduce == nullptr || add == nullptr || post == nullptr || post->src[0] != add ||
-      (add->src[0] != reduce && add->src[1] != reduce) ||
-      LlmpOpOf(reduce) != LlmpOp::kDsv4WeightedReduce || !ExpertsShape(reduce, add, post->ne[2])) {
+  if (!Dsv4HcPostExpertsFits(reduce, add, post, norm)) {
     return detail::Rejected("not the ordered expert reduction and shared add of an HC post");
   }
   if (auto checked = CheckDsv4HcPostNormF16(post, norm); !checked) {

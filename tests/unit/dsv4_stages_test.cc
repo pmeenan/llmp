@@ -251,23 +251,38 @@ class Dsv4StagesTest : public ::testing::Test {
     ggml_tensor* comb;
   };
   HcInputs PlaceHcInputs(std::int64_t rows, std::uint64_t seed) {
-    return {.streams = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kWidth, kStreams, rows),
-                             Normal(seed, N(kFlat * rows))),
-            .post = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kStreams, rows),
-                          Normal(seed + 1, N(kStreams * rows))),
-            .comb = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kStreams, kStreams, rows),
-                          Normal(seed + 2, N(kStreams * kStreams * rows), 0.5f))};
+    return PlaceHcInputsGeneral(kWidth, kStreams, rows, seed);
+  }
+
+  HcInputs PlaceHcInputsGeneral(std::int64_t width, std::int64_t streams, std::int64_t rows,
+                                std::uint64_t seed) {
+    const std::int64_t flat = width * streams;
+    return {.streams = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, width, streams, rows),
+                             Normal(seed, N(flat * rows))),
+            .post = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, streams, rows),
+                          Normal(seed + 1, N(streams * rows))),
+            .comb = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, streams, streams, rows),
+                          Normal(seed + 2, N(streams * streams * rows), 0.5f))};
   }
 
   // The reference: the HC post, then native rms_norm over its flat view.
   std::pair<std::vector<float>, std::vector<float>> ReferencePostNorm(ggml_tensor* y,
                                                                       const HcInputs& in,
                                                                       std::int64_t rows) {
+    return ReferencePostNormGeneral(y, in, kWidth, kStreams, rows);
+  }
+
+  std::pair<std::vector<float>, std::vector<float>> ReferencePostNormGeneral(ggml_tensor* y,
+                                                                             const HcInputs& in,
+                                                                             std::int64_t width,
+                                                                             std::int64_t streams,
+                                                                             std::int64_t rows) {
+    const std::int64_t flat = width * streams;
     auto* post = Place(ggml_dsv4_hc_post(c(), y, in.streams, in.post, in.comb));
     Launched(kg::HcPost(launch(), post), "reference HC post");
-    auto* flat = ggml_reshape_2d(c(), post, kFlat, rows);
-    flat->data = post->data;
-    auto* norm = Place(ggml_rms_norm(c(), flat, kEps));
+    auto* flat_tensor = ggml_reshape_2d(c(), post, flat, rows);
+    flat_tensor->data = post->data;
+    auto* norm = Place(ggml_rms_norm(c(), flat_tensor, kEps));
     Launched(kg::RmsNorm(launch(), norm), "reference flat norm");
     return {Download(post), Download(norm)};
   }
@@ -301,7 +316,8 @@ TEST_F(Dsv4StagesTest, TheHcMixInputRowsAreTheNativeNormRoundedToNearest) {
   auto* flat = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kFlat, 8));
   EXPECT_FALSE(kg::Dsv4HcNormF16Fits(flat, 0.0f));
   EXPECT_FALSE(kg::Dsv4HcNormF16Fits(flat, std::numeric_limits<float>::quiet_NaN()));
-  EXPECT_FALSE(kg::Dsv4HcNormF16Fits(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, 8), kEps));
+  EXPECT_TRUE(kg::Dsv4HcNormF16Fits(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, 8), kEps));
+  EXPECT_FALSE(kg::Dsv4HcNormF16Fits(ggml_new_tensor_3d(c(), GGML_TYPE_F32, kFlat, 8, 2), kEps));
   EXPECT_FALSE(kg::Dsv4HcNormF16Fits(ggml_new_tensor_2d(c(), GGML_TYPE_F16, kFlat, 8), kEps));
   auto* aliased = kg::Dsv4HcNormF16(c(), flat, kEps);
   TensorArena::Bind(aliased, Address(flat));
@@ -340,6 +356,79 @@ TEST_F(Dsv4StagesTest, TheHcPostWritesItsStreamsAndTheNextMixInputRows) {
     auto alias = *norm;
     alias.data = in.streams->data;
     EXPECT_FALSE(kg::CheckDsv4HcPostNormF16(post, &alias).has_value()) << what;
+  }
+}
+
+TEST_F(Dsv4StagesTest, GenericHcNormMatchesRmsNormAcrossWidthsAndStreams) {
+  struct Case {
+    std::int64_t cols;
+    std::int64_t rows;
+  };
+  for (const auto [cols, rows] :
+       std::array<Case, 4>{Case{192, 16}, Case{1920, 8}, Case{32, 65537}, Case{512, 1}}) {
+    const std::string what = std::format("{} cols, {} rows", cols, rows);
+    auto* flat = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, cols, rows),
+                       Normal(400 + static_cast<std::uint64_t>(cols + rows), N(cols * rows), 2.0f));
+    auto* ref_norm = Place(ggml_rms_norm(c(), flat, kEps));
+    Launched(kg::RmsNorm(launch(), ref_norm), what + " native norm");
+    const auto want_norm = Download(ref_norm);
+
+    ASSERT_TRUE(kg::Dsv4HcNormF16Fits(flat, kEps)) << what;
+
+    // F32 rows
+    auto* norm32 = Place(kg::Dsv4HcNormF16(c(), flat, kEps, GGML_TYPE_F32));
+    ASSERT_TRUE(kg::CheckDsv4HcNormF16(norm32).has_value()) << what;
+    Launched(kg::RunDsv4HcNormF16(launch(), norm32), what + " F32 rows");
+    ExpectSameBytes(Download(norm32), want_norm, what + " F32 bit-exact");
+
+    // F16 rows
+    auto* norm16 = Place(kg::Dsv4HcNormF16(c(), flat, kEps, GGML_TYPE_F16));
+    ASSERT_TRUE(kg::CheckDsv4HcNormF16(norm16).has_value()) << what;
+    Launched(kg::RunDsv4HcNormF16(launch(), norm16), what + " F16 rows");
+    ExpectSameBytes(Download<ggml_fp16_t>(norm16), Halves(want_norm), what + " F16 bit-exact");
+  }
+}
+
+TEST_F(Dsv4StagesTest, GenericHcPostNormMatchesReferenceAcrossWidthsAndStreams) {
+  struct Case {
+    std::int64_t width;
+    std::int64_t streams;
+    std::int64_t rows;
+  };
+  for (const auto [width, streams, rows] : std::array<Case, 5>{
+           Case{64, 3, 16}, Case{384, 5, 8}, Case{128, 1, 4}, Case{64, 8, 4}, Case{16, 2, 65537}}) {
+    const std::int64_t flat_dim = width * streams;
+    const std::string what = std::format("width {}, streams {}, rows {}", width, streams, rows);
+    const auto seed = static_cast<std::uint64_t>(width + streams * 100 + rows);
+    auto* y =
+        Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, width, rows), Normal(seed, N(width * rows)));
+    const HcInputs in = PlaceHcInputsGeneral(width, streams, rows, seed + 10);
+    const auto [want_streams, want_norm] = ReferencePostNormGeneral(y, in, width, streams, rows);
+
+    // F16 output
+    auto* post16 = Place(ggml_dsv4_hc_post(c(), y, in.streams, in.post, in.comb));
+    auto* flat16 = ggml_reshape_2d(c(), post16, flat_dim, rows);
+    flat16->data = post16->data;
+    auto* norm16 = Place(kg::Dsv4HcNormF16(c(), flat16, kEps));
+    const std::array<ggml_tensor*, 3> nodes16 = {post16, flat16, norm16};
+    const auto found16 = kg::Dsv4HcPostNormF16At(nodes16, 0);
+    ASSERT_TRUE(found16.has_value()) << what;
+    EXPECT_EQ(found16->post, post16);
+    EXPECT_EQ(found16->norm, norm16);
+    ASSERT_TRUE(kg::CheckDsv4HcPostNormF16(post16, norm16).has_value()) << what;
+    Launched(kg::RunDsv4HcPostNormF16(launch(), post16, norm16), what + " F16 launch");
+    ExpectSameBytes(Download(post16), want_streams, what + " streams");
+    ExpectSameBytes(Download<ggml_fp16_t>(norm16), Halves(want_norm), what + " F16 mix rows");
+
+    // F32 output
+    auto* post32 = Place(ggml_dsv4_hc_post(c(), y, in.streams, in.post, in.comb));
+    auto* flat32 = ggml_reshape_2d(c(), post32, flat_dim, rows);
+    flat32->data = post32->data;
+    auto* norm32 = Place(kg::Dsv4HcNormF16(c(), flat32, kEps, GGML_TYPE_F32));
+    ASSERT_TRUE(kg::CheckDsv4HcPostNormF16(post32, norm32).has_value()) << what;
+    Launched(kg::RunDsv4HcPostNormF16(launch(), post32, norm32), what + " F32 launch");
+    ExpectSameBytes(Download(post32), want_streams, what + " streams F32");
+    ExpectSameBytes(Download(norm32), want_norm, what + " F32 mix rows");
   }
 }
 

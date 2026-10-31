@@ -1667,8 +1667,8 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
     case Op::kConcat:
       return ggml_concat(c_, s[0], s[1], n.Params<ir::ConcatParams>().dim);
     case Op::kHcPost:
-      if (n.nsrc != 4 || s[3] == nullptr || n.Params<ir::HcParams>().streams != 4)
-        return Refused("native HC post requires four streams and a combination matrix");
+      if (n.nsrc != 4 || s[3] == nullptr || n.Params<ir::HcParams>().streams == 0)
+        return Refused("native HC post requires positive streams and a combination matrix");
       return ggml_dsv4_hc_post(c_, s[0], s[1], s[2], s[3]);
     case Op::kSsmConv:
       return ggml_ssm_conv(c_, s[0], s[1]);
@@ -1727,8 +1727,8 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
     }
     case Op::kHcPre: {
       const auto p = n.Params<ir::HcParams>();
-      if (p.fold != ir::HcFold::kWeights || p.streams != 4 || p.scale != 1.0F)
-        return Refused("native HC pre requires four weighted streams");
+      if (p.fold != ir::HcFold::kWeights || p.streams == 0 || p.scale != 1.0F)
+        return Refused("native HC pre requires positive weighted streams");
       return ggml_dsv4_hc_pre(c_, s[0], s[1]);
     }
     case Op::kRmsNorm:
@@ -3607,7 +3607,8 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     }
     if (impl.name == kDsv4CombineName && want.size() == 2 && i + 1 < plan_.steps.size() &&
         registry_.at(plan_.steps[i + 1].implementation).name == kDsv4HcPostNormF16Name &&
-        plan_.steps[i + 1].lane == s.lane && wanted[i + 1].size() == 2) {
+        plan_.steps[i + 1].lane == s.lane && wanted[i + 1].size() == 2 &&
+        Dsv4HcPostExpertsFits(want[0], want[1], wanted[i + 1][0], wanted[i + 1][1])) {
       want.insert(want.end(), wanted[i + 1].begin(), wanted[i + 1].end());
       const std::array origins{i, i + 1};
       if (auto e = emit(kDsv4HcPostExpertsNormF16Name, std::move(want), origins); !e) return e;
@@ -4191,9 +4192,22 @@ std::expected<void, KernelFailure> Lowering::PlacePhysical() {
         // sources at the post. The backend owns this recipe and its extra reads.
         const auto& made = p_.node(p_.producer(p_.root(t)));
         if (n.key == ir::Fused(FusedKind::kHcNormPost) &&
-            made.key == ir::Fused(FusedKind::kMoeCombine))
-          for (const auto extra : made.sources())
-            if (extra.valid()) reads.push_back(extra);
+            made.key == ir::Fused(FusedKind::kMoeCombine) &&
+            readers_.at(made.out[0].v).size() == 1 &&
+            !std::ranges::contains(p_.outputs(), made.out[0]) &&
+            !std::ranges::contains(p_.keep(), made.out[0]) && n.nsrc >= 1 &&
+            n.src[0] == made.out[0]) {
+          const auto& post_out = p_.tensor(n.out[0]);
+          const auto& norm_out = p_.tensor(n.out[1]);
+          if (Dsv4HcPostExpertsFits(post_out.ne(0),
+                                    static_cast<std::uint32_t>(p_.tensor(made.src[0]).ne(1)),
+                                    n.Params<ir::HcNormPostParams>().streams, post_out.ne(2),
+                                    norm_out.format.encoding == Encoding::kF16 ||
+                                        norm_out.format.encoding == Encoding::kF32)) {
+            for (const auto extra : made.sources())
+              if (extra.valid()) reads.push_back(extra);
+          }
+        }
       }
     }
   } else if (scheduled_) {
@@ -5031,10 +5045,21 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
           Node(w_down, id);
         }
         const bool has_hc_norm_post =
-            !readers_.at(n.out[0].v).empty() &&
-            std::ranges::any_of(readers_.at(n.out[0].v), [&](NodeId r_id) {
-              return p_.node(r_id).key == ir::Fused(FusedKind::kHcNormPost);
-            });
+            readers_.at(n.out[0].v).size() == 1 && !std::ranges::contains(p_.outputs(), n.out[0]) &&
+            !std::ranges::contains(p_.keep(), n.out[0]) && [&] {
+              const NodeId r_id = readers_.at(n.out[0].v).front();
+              const ir::Node& reader = p_.node(r_id);
+              if (reader.key != ir::Fused(FusedKind::kHcNormPost) || reader.nsrc < 1 ||
+                  reader.src[0] != n.out[0])
+                return false;
+              const auto& post_out = p_.tensor(reader.out[0]);
+              const auto& norm_out = p_.tensor(reader.out[1]);
+              return Dsv4HcPostExpertsFits(
+                  post_out.ne(0), static_cast<std::uint32_t>(p_.tensor(n.src[0]).ne(1)),
+                  reader.Params<ir::HcNormPostParams>().streams, post_out.ne(2),
+                  norm_out.format.encoding == Encoding::kF16 ||
+                      norm_out.format.encoding == Encoding::kF32);
+            }();
         if (has_hc_norm_post && src(0)->ne[2] > kVecQTokens &&
             (device_.hc_post_experts || (in_.token && in_.token->shape.stage == 0)) &&
             Dsv4WeightedReduceFits(src(0), w_down)) {

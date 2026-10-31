@@ -4742,4 +4742,141 @@ TEST_F(GgmlLowerDsv4Gpu, NonpackedVerifySaveStoresItsPackedCopyAtTheSaveRows) {
           << row << "," << col;
 }
 
+TEST_F(GgmlLowerDsv4Gpu, MoeCombineFollowedByHcPostNormOnNonReferenceShapeExecutesAccurately) {
+  constexpr std::uint64_t width = 256;
+  constexpr std::uint64_t used = 4;
+  constexpr std::uint32_t streams = 3;
+  constexpr std::uint64_t tokens = 4;
+  const float epsilon = 1e-5f;
+
+  ir::Builder b;
+  const auto down = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, used, tokens})));
+  const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({used, tokens})));
+  const auto weights = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({used, tokens})));
+  const auto shared = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, tokens})));
+  const auto combined =
+      b.Fused(ir::FusedKind::kMoeCombine, std::array{down, ids, weights, shared}, {});
+
+  const auto residual = b.Input(
+      ir::Dense(Encoding::kF32, ir::ShapeOf({width, static_cast<std::uint64_t>(streams), tokens})));
+  const auto post = b.Input(
+      ir::Dense(Encoding::kF32, ir::ShapeOf({static_cast<std::uint64_t>(streams), tokens})));
+  const auto comb = b.Input(
+      ir::Dense(Encoding::kF32, ir::ShapeOf({static_cast<std::uint64_t>(streams),
+                                             static_cast<std::uint64_t>(streams), tokens})));
+  const auto post_norm =
+      b.Fused(ir::FusedKind::kHcNormPost, std::array{combined[0], residual, post, comb},
+              ir::HcNormPostParams{.eps = epsilon, .streams = streams});
+  b.Output(combined[0]);
+  b.Output(post_norm[0]);
+  b.Output(post_norm[1]);
+
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph) << graph.error().detail;
+
+  std::vector<co::StepInput> inputs;
+  for (const auto t : {down, ids, weights, shared, residual, post, comb}) {
+    inputs.push_back({.tensor = t, .kind = co::InputKind::kFeatures});
+  }
+  const pl::StepShape shape{.segments = {{.rows = tokens, .outputs = 0, .want_head = false}}};
+  auto* step = Lower(std::move(*graph), inputs, shape);
+  ASSERT_NE(step, nullptr);
+
+  EXPECT_EQ(
+      std::ranges::count_if(step->plan.steps,
+                            [](const auto& s) { return s.implementation == kg::kDsv4CombineName; }),
+      1);
+  EXPECT_EQ(std::ranges::count_if(
+                step->plan.steps,
+                [](const auto& s) { return s.implementation == kg::kDsv4HcPostNormF16Name; }),
+            1);
+  EXPECT_EQ(std::ranges::count_if(step->plan.steps,
+                                  [](const auto& s) {
+                                    return s.implementation == kg::kDsv4HcPostExpertsNormF16Name;
+                                  }),
+            0);
+
+  const auto down_data = Values(width * used * tokens, 0.05f);
+  std::vector<std::int32_t> ids_data(used * tokens);
+  for (std::size_t r = 0; r < tokens; ++r) {
+    for (std::size_t u = 0; u < used; ++u) {
+      ids_data[r * used + u] = static_cast<std::int32_t>(u);
+    }
+  }
+  const auto weights_data = Values(used * tokens, 0.25f);
+  const auto shared_data = Values(width * tokens, 0.1f);
+  const auto residual_data = Values(width * streams * tokens, 0.02f);
+  const auto post_data = Values(streams * tokens, 0.5f);
+  const auto comb_data = Values(streams * streams * tokens, 0.1f);
+
+  Upload(Leaf(*step, down), down_data);
+  Upload(Leaf(*step, ids), ids_data);
+  Upload(Leaf(*step, weights), weights_data);
+  Upload(Leaf(*step, shared), shared_data);
+  Upload(Leaf(*step, residual), residual_data);
+  Upload(Leaf(*step, post), post_data);
+  Upload(Leaf(*step, comb), comb_data);
+
+  std::vector<float> want_combined(width * tokens);
+  for (std::size_t t = 0; t < tokens; ++t) {
+    for (std::size_t f = 0; f < width; ++f) {
+      float sum = shared_data[t * width + f];
+      for (std::size_t u = 0; u < used; ++u) {
+        sum += down_data[t * (used * width) + u * width + f] * weights_data[t * used + u];
+      }
+      want_combined[t * width + f] = sum;
+    }
+  }
+
+  const std::size_t flat = width * streams;
+  std::vector<float> want_post(flat * tokens);
+  for (std::size_t t = 0; t < tokens; ++t) {
+    for (std::size_t s = 0; s < streams; ++s) {
+      for (std::size_t f = 0; f < width; ++f) {
+        float sum = want_combined[t * width + f] * post_data[t * streams + s];
+        for (std::size_t src = 0; src < streams; ++src) {
+          sum += residual_data[t * flat + src * width + f] *
+                 comb_data[t * (streams * streams) + s + src * streams];
+        }
+        want_post[t * flat + s * width + f] = sum;
+      }
+    }
+  }
+
+  std::vector<float> want_norm(flat * tokens);
+  for (std::size_t t = 0; t < tokens; ++t) {
+    float sum_sq = 0.0f;
+    for (std::size_t c = 0; c < flat; ++c) {
+      const float v = want_post[t * flat + c];
+      sum_sq += v * v;
+    }
+    const float scale = 1.0f / std::sqrt((sum_sq / static_cast<float>(flat)) + epsilon);
+    for (std::size_t c = 0; c < flat; ++c) {
+      want_norm[t * flat + c] = want_post[t * flat + c] * scale;
+    }
+  }
+
+  RunAndReplay(*step);
+  ASSERT_FALSE(HasFatalFailure());
+  ASSERT_EQ(step->keep.size(), 3U);
+
+  const auto got_combined = Read(step->keep[0]);
+  ASSERT_EQ(got_combined.size(), want_combined.size());
+  for (std::size_t i = 0; i < got_combined.size(); ++i) {
+    EXPECT_NEAR(got_combined[i], want_combined[i], 1e-5f);
+  }
+
+  const auto got_post = Read(step->keep[1]);
+  ASSERT_EQ(got_post.size(), want_post.size());
+  for (std::size_t i = 0; i < got_post.size(); ++i) {
+    EXPECT_NEAR(got_post[i], want_post[i], 1e-4f);
+  }
+
+  const auto got_norm = Read(step->keep[2]);
+  ASSERT_EQ(got_norm.size(), want_norm.size());
+  for (std::size_t i = 0; i < got_norm.size(); ++i) {
+    EXPECT_NEAR(got_norm[i], want_norm[i], 1e-4f);
+  }
+}
+
 }  // namespace

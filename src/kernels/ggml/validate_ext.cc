@@ -1201,8 +1201,7 @@ std::expected<void, KernelFailure> CheckLightningIndexer(const ggml_tensor* node
 
 namespace {
 
-// The hyper-connections' kernels take 64-bit element strides and one
-// thread per output element (dsv4-hc.cu), four streams.
+// Upstream dsv4-hc.cu's dsv4_hc_comb_f32 has DSV4_HC = 4 fixed in its grid.
 constexpr std::int64_t kStreams = 4;
 
 std::expected<void, KernelFailure> CheckHcOperands(const ggml_tensor* node, ggml_op op,
@@ -1257,10 +1256,14 @@ std::expected<void, KernelFailure> CheckHcPre(const ggml_tensor* node) {
   if (auto checked = CheckHcOperands(node, GGML_OP_DSV4_HC_PRE, {x, weights}); !checked) {
     return checked;
   }
-  if (x->ne[1] != kStreams || x->ne[3] != 1 || weights->ne[0] != kStreams ||
-      weights->ne[1] != x->ne[2] || weights->ne[2] != 1 || weights->ne[3] != 1 ||
-      node->ne[0] != x->ne[0] || node->ne[1] != x->ne[2] || node->ne[2] != 1 || node->ne[3] != 1) {
+  const std::int64_t streams = x->ne[1];
+  if (streams < 1 || x->ne[3] != 1 || weights->ne[0] != streams || weights->ne[1] != x->ne[2] ||
+      weights->ne[2] != 1 || weights->ne[3] != 1 || node->ne[0] != x->ne[0] ||
+      node->ne[1] != x->ne[2] || node->ne[2] != 1 || node->ne[3] != 1) {
     return Rejected("hc_pre whose shapes do not follow ggml_dsv4_hc_pre's");
+  }
+  if (node->op_params[1] != 0 || detail::ParamF32(node, 0) != 1.0f) {
+    return Rejected("hc_pre parameters unsupported");
   }
   const auto threads = Product({x->ne[0], x->ne[2]});
   if (!threads || *threads / 256 >= kInt32Max) {
@@ -1283,14 +1286,15 @@ std::expected<void, KernelFailure> CheckHcPost(const ggml_tensor* node) {
   }
   const std::int64_t embd = x->ne[0];
   const std::int64_t tokens = x->ne[1];
-  if (x->ne[2] != 1 || x->ne[3] != 1 || residual->ne[0] != embd || residual->ne[1] != kStreams ||
-      residual->ne[2] != tokens || residual->ne[3] != 1 || post->ne[0] != kStreams ||
-      post->ne[1] != tokens || post->ne[2] != 1 || post->ne[3] != 1 || comb->ne[0] != kStreams ||
-      comb->ne[1] != kStreams || comb->ne[2] != tokens || comb->ne[3] != 1 || node->ne[0] != embd ||
-      node->ne[1] != kStreams || node->ne[2] != tokens || node->ne[3] != 1) {
+  const std::int64_t streams = residual->ne[1];
+  if (streams < 1 || x->ne[2] != 1 || x->ne[3] != 1 || residual->ne[0] != embd ||
+      residual->ne[2] != tokens || residual->ne[3] != 1 || post->ne[0] != streams ||
+      post->ne[1] != tokens || post->ne[2] != 1 || post->ne[3] != 1 || comb->ne[0] != streams ||
+      comb->ne[1] != streams || comb->ne[2] != tokens || comb->ne[3] != 1 || node->ne[0] != embd ||
+      node->ne[1] != streams || node->ne[2] != tokens || node->ne[3] != 1) {
     return Rejected("hc_post whose shapes do not follow ggml_dsv4_hc_post's");
   }
-  const auto threads = Product({embd, kStreams, tokens});
+  const auto threads = Product({embd, streams, tokens});
   if (!threads || *threads / 256 >= kInt32Max) {
     return Rejected("hc_post beyond its grid");
   }

@@ -1999,10 +1999,10 @@ TEST(GgmlLowerTest, StandaloneHcPostKeepsNativeAndMissingImplementationDecompose
 }
 
 TEST(GgmlLowerTest, UnsupportedHcPostFormsStillLowerThroughPrimitives) {
-  const auto registry = PlanningRegistry();
   for (const std::uint32_t streams : {3U, 4U}) {
-    // Three streams with a combination matrix, or four without one.
+    // Three streams with a missing implementation, or four without one.
     const bool has_comb = streams == 3;
+    const auto registry = PlanningRegistry(!has_comb);
     ir::Builder b;
     const auto y = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({17, 1})));
     const auto x = b.Input(ir::Dense(llmp::format::Encoding::kF32, ir::ShapeOf({17, streams, 1})));

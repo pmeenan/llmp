@@ -1599,28 +1599,45 @@ bool AcceptsGenericSinkhorn(const ex::CapabilityQuery& q) {
   return true;
 }
 
+// The native competitors' known physical facts, before a binding exists.
+bool KnownAligned(const ex::OperandFormat& operand, std::uint64_t bytes) {
+  return !operand.memory ||
+         (operand.memory->view_offset % bytes == 0 &&
+          (operand.memory->root_alignment == 0 || (operand.memory->root_alignment >= bytes &&
+                                                   operand.memory->root_alignment % bytes == 0)));
+}
+bool NativePacked(const ex::OperandFormat& operand, std::uint64_t bytes) {
+  if (!operand.memory) return true;
+  for (std::size_t d = 0; d < 4; ++d) {
+    if (operand.memory->nb[d] != bytes || __builtin_mul_overflow(bytes, operand.ne[d], &bytes))
+      return false;
+  }
+  return true;
+}
+
 bool AcceptsWeightedHcPre(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::HcParams>(q);
   const auto width = Ne(q, 0, 0), tokens = Ne(q, 0, 2);
+  const std::uint64_t streams = p ? p->streams : 0;
   constexpr auto max = static_cast<std::uint64_t>(INT32_MAX) * 256 - 1;
-  if (!Built(q) || !p || p->fold != ir::HcFold::kWeights || p->streams != 4 || p->scale != 1.0F ||
+  if (!Built(q) || !p || p->fold != ir::HcFold::kWeights || streams == 0 || p->scale != 1.0F ||
       width == 0 || tokens == 0 || width > max / tokens ||
-      !ShapedOperand(q, 0, {width, 4, tokens, 1}) || !ShapedOperand(q, 1, {4, tokens, 1, 1}) ||
+      !ShapedOperand(q, 0, {width, streams, tokens, 1}) ||
+      !ShapedOperand(q, 1, {streams, tokens, 1, 1}) ||
       !ShapedOperand(q, kOut, {width, tokens, 1, 1}))
     return false;
-  // Concrete packed descriptors only. Hypothetical/strided operands keep
-  // the portable decomposition; the bound launch checks actual addresses,
-  // full backing and output/input disjointness independently.
   for (const auto index : {std::uint8_t{0}, std::uint8_t{1}, kOut}) {
     const auto* o = Operand(q, index);
     if (!o || o->encoding != Encoding::kF32 || o->layout != Layout::kDense || !o->memory ||
-        o->memory->view_offset % sizeof(float) != 0)
+        !KnownAligned(*o, sizeof(float)))
       return false;
     std::uint64_t stride = sizeof(float);
     for (std::size_t d = 0; d < 4; ++d) {
-      if (o->memory->nb[d] != stride) return false;
-      stride *= o->ne[d];  // Geometry/product bounded above.
+      if (o->memory->nb[d] != stride || __builtin_mul_overflow(stride, o->ne[d], &stride) ||
+          stride > static_cast<std::uint64_t>(INT64_MAX))
+        return false;
     }
+    if (o->memory->view_offset > static_cast<std::uint64_t>(INT64_MAX) - stride) return false;
   }
   return true;
 }
@@ -1644,52 +1661,77 @@ bool AcceptsDsv4HcPre(const ex::CapabilityQuery& q) {
 }
 
 // The existing standalone kernel computes each destination with ordered FMAs.
-// Keep its exact four-stream F32 contract; other forms still decompose.
 // Addresses, alignment, current views and disjoint output are checked at bind.
 bool AcceptsHcPost(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::HcParams>(q);
   const auto width = Ne(q, 0, 0), tokens = Ne(q, 0, 1);
+  const std::uint64_t streams = p ? p->streams : 0;
   constexpr std::uint64_t max_elements =
       static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) * 256 - 1;
-  if (!Built(q) || !p || p->streams != 4 || width == 0 || tokens == 0 ||
-      width > (max_elements / 4) / tokens || q.operands.size() != 5 ||
-      !ShapedOperand(q, 0, {width, tokens, 1, 1}) || !ShapedOperand(q, 1, {width, 4, tokens, 1}) ||
-      !ShapedOperand(q, 2, {4, tokens, 1, 1}) || !ShapedOperand(q, 3, {4, 4, tokens, 1}) ||
-      !ShapedOperand(q, kOut, {width, 4, tokens, 1}))
+  if (!Built(q) || !p || streams == 0 || width == 0 || tokens == 0 ||
+      width > (max_elements / streams) / tokens || q.operands.size() != 5 ||
+      !ShapedOperand(q, 0, {width, tokens, 1, 1}) ||
+      !ShapedOperand(q, 1, {width, streams, tokens, 1}) ||
+      !ShapedOperand(q, 2, {streams, tokens, 1, 1}) ||
+      !ShapedOperand(q, 3, {streams, streams, tokens, 1}) ||
+      !ShapedOperand(q, kOut, {width, streams, tokens, 1}))
     return false;
   for (const auto& operand : q.operands) {
-    if (!operand.memory || operand.memory->view_offset % sizeof(float) != 0) return false;
-    for (const auto stride : operand.memory->nb)
+    if (operand.encoding != Encoding::kF32 || operand.layout != Layout::kDense || !operand.memory ||
+        operand.memory->nb[0] != sizeof(float) || !KnownAligned(operand, sizeof(float)))
+      return false;
+    if (operand.operand == kOut && !NativePacked(operand, sizeof(float))) return false;
+    std::uint64_t span = sizeof(float);
+    for (std::size_t d = 0; d < 4; ++d) {
+      const auto stride = operand.memory->nb[d];
       if (stride % sizeof(float) != 0 ||
-          stride / sizeof(float) >
-              static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+          stride > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
         return false;
+      if (operand.ne[d] > 1) {
+        std::uint64_t extent = 0;
+        if (__builtin_mul_overflow(operand.ne[d] - 1, stride, &extent) ||
+            __builtin_add_overflow(span, extent, &span) ||
+            span > static_cast<std::uint64_t>(INT64_MAX))
+          return false;
+      }
+    }
+    if (operand.memory->view_offset > static_cast<std::uint64_t>(INT64_MAX) - span) return false;
   }
   return true;
 }
 
 bool AcceptsDsv4HcPost(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::HcNormPostParams>(q);
-  const auto tokens = Ne(q, 0, 1);
-  return Built(q) && p && p->streams == 4 && std::isfinite(p->eps) && p->eps > 0 && tokens >= 1 &&
-         tokens <= 65535 && ShapedOperand(q, 0, {4096, tokens, 1, 1}) &&
-         ShapedOperand(q, 1, {4096, 4, tokens, 1}) && ShapedOperand(q, 2, {4, tokens, 1, 1}) &&
-         ShapedOperand(q, 3, {4, 4, tokens, 1}) && ShapedOperand(q, kOut, {4096, 4, tokens, 1}) &&
-         ShapedOperand(q, kOut + 1, {16384, tokens, 1, 1});
-}
-
-// The native competitors' known physical facts, before a binding exists.
-bool KnownAligned(const ex::OperandFormat& operand, std::uint64_t bytes) {
-  return !operand.memory ||
-         (operand.memory->view_offset % bytes == 0 &&
-          (operand.memory->root_alignment == 0 || (operand.memory->root_alignment >= bytes &&
-                                                   operand.memory->root_alignment % bytes == 0)));
-}
-bool NativePacked(const ex::OperandFormat& operand, std::uint64_t bytes) {
-  if (!operand.memory) return true;
-  for (std::size_t d = 0; d < 4; ++d) {
-    if (operand.memory->nb[d] != bytes || __builtin_mul_overflow(bytes, operand.ne[d], &bytes))
+  const auto width = Ne(q, 0, 0), tokens = Ne(q, 0, 1);
+  const std::uint64_t streams = p ? p->streams : 0;
+  constexpr std::uint64_t max_post_elements =
+      static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) * 256 - 1;
+  constexpr std::uint64_t max_f32_elements =
+      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) / sizeof(float);
+  std::uint64_t flat = 0;
+  std::uint64_t comb_row = 0;
+  if (!Built(q) || !p || streams == 0 || width == 0 || tokens == 0 || !std::isfinite(p->eps) ||
+      p->eps <= 0.0F || __builtin_mul_overflow(width, streams, &flat) ||
+      flat > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) ||
+      flat > max_post_elements / tokens || flat > max_f32_elements / tokens ||
+      __builtin_mul_overflow(streams, streams, &comb_row) || comb_row > max_f32_elements / tokens)
+    return false;
+  if (!ShapedOperand(q, 0, {width, tokens, 1, 1}) ||
+      !ShapedOperand(q, 1, {width, streams, tokens, 1}) ||
+      !ShapedOperand(q, 2, {streams, tokens, 1, 1}) ||
+      !ShapedOperand(q, 3, {streams, streams, tokens, 1}) ||
+      !ShapedOperand(q, kOut, {width, streams, tokens, 1}) ||
+      !ShapedOperand(q, kOut + 1, {flat, tokens, 1, 1}))
+    return false;
+  for (const auto& operand : q.operands) {
+    if (operand.encoding != Encoding::kF32 || operand.layout != Layout::kDense ||
+        !KnownAligned(operand, sizeof(float)) || !NativePacked(operand, sizeof(float)))
       return false;
+    if (operand.memory) {
+      const std::uint64_t bytes =
+          operand.ne[0] * operand.ne[1] * operand.ne[2] * operand.ne[3] * sizeof(float);
+      if (operand.memory->view_offset > static_cast<std::uint64_t>(INT64_MAX) - bytes) return false;
+    }
   }
   return true;
 }
@@ -3217,17 +3259,17 @@ const std::array kEntries = {
     Entry{kSinkhornName, Cap(P(Op::kHcMix), kSinkhornHcMixRules, &AcceptsGenericSinkhorn, true),
           "; packed F32 Sinkhorn, positive U32 streams/iterations and checked signed byte extents"},
     Entry{kHcPreName, Cap(P(Op::kHcPre), kWeightedHcPreRules, &AcceptsWeightedHcPre, true),
-          "; packed F32 weighted fold of four streams; the original native ordered reduction"},
+          "; packed F32 weighted fold; the original native ordered reduction"},
     Entry{kDsv4HcPrePackedName,
           Cap(F(FusedKind::kSinkhornHcPre), kDsv4HcPreRules, &AcceptsDsv4HcPre, true, {}, 0, {}, 0,
               kDsv4HcPreSteps),
           "; full Sinkhorn carry, positive width/streams/rows and U32 iterations; "
           "checked output-funded scratch and packed carry copies"},
     Entry{kHcPostName, Cap(P(Op::kHcPost), kHcPostRules, &AcceptsHcPost, true),
-          "four-stream F32 HC post with ordered native FMAs, element strides and bounded grid"},
+          "F32 HC post with ordered native FMAs, element strides and bounded grid"},
     Entry{kDsv4HcPostNormF16Name,
           Cap(F(FusedKind::kHcNormPost), kDsv4HcPostRules, &AcceptsDsv4HcPost, true),
-          "; four 4096-value streams, post and flat F32 norm"},
+          "; checked F32 streams, post and flat norm"},
     Entry{kDsv4OutAFastPackName,
           Cap(F(FusedKind::kInverseRopeGroupedMatMul), kDsv4OutARules, &AcceptsDsv4OutA, true),
           "; paid raw-Q8 packing, inverse tail64 RoPE, staged F16/HMMA grouped output-A"},

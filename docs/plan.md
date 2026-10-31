@@ -634,7 +634,15 @@ D-122).
         eight-tap whitelist with shared checked geometry and authenticated wide
         lowering. Nine focused CTests pass after the nested-ancestry review repair, including selected two-owner taps
         9/14 and real U64-tail replay; four legacy screens pass (one drift repeat).
-        Independent repair review and merged gates pass; U7a remains open.
+        Independent repair review and merged gates pass.
+        The [weighted HC pre, post and post-norm slice](experiments/hc-post-norm/README.md)
+        removes the four-stream and 4,096-width whitelists from `ggml.dsv4_hc_pre`,
+        `ggml.dsv4_hc_post` and `llmp.dsv4.hc_post_norm_f16`, preserving the
+        qualified 16,384-column F16/F32 kernels and guarding expert-combine
+        co-emission with `Dsv4HcPostExpertsFits` and single-reader ownership.
+        All 194 focused tests across five suites, ten legacy A/B/A screens (one
+        drift repeat) and independent review/repair verification pass; U7a
+        remains open.
         Remaining kernels: QSA attention-head sizes, whole-weight output-A
         regrouping and fused encodings, owner-attention dynamic carriers and
         runtime head sizes; move
