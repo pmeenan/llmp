@@ -1990,7 +1990,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       - GGUF K-quants, I-quants and dynamic per-tensor mixes;
       - MXFP4, NVFP4, MXFP8 and FP8;
       - AWQ and GPTQ ([native importer support for AWQ, GPTQ and compressed-tensors](experiments/m35-awq-gptq-compressed-tensors-import/README.md), [symmetric pack-quantized, static g_idx verification and safe PyTorch zip/pickle reader](experiments/m35-symmetric-pack-and-safe-pickle-import/README.md));
-      - MLX affine;
+      - MLX affine ([Qwen3.5 dense and MoE MLX mapping](experiments/m35-qwen35-mlx-and-moe-mapping/README.md));
       - EXL3.
 
       Each is as fast as its same-format reference. The bounded
@@ -2001,7 +2001,9 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       import and run TensorFold's MLX 4-bit checkpoints (reconcile the
       group size, 32 or 64), starting with Qwen3.8 Flash Next's, so
       TensorFold is a same-format oracle and gated comparator (D-085)
-      instead of cross-quantization information.
+      instead of cross-quantization information. Spike 42 adds Qwen3.5
+      dense and MoE mapping across GGUF, HuggingFace and MLX containers
+      ([results](experiments/m35-qwen35-mlx-and-moe-mapping/README.md)).
 - [ ] **EmbeddingGemma 2 research addition** (owner, 2026-10-06): add
       Google's newly released multimodal embedding checkpoint to the
       [candidate list](m35-families.md#owner-requested-research-addition-embeddinggemma-2).

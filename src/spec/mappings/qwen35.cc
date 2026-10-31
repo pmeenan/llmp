@@ -13,7 +13,8 @@
 namespace llmp::spec::mappings {
 namespace {
 using enum ValueType;
-constexpr std::array<std::string_view, 2> kQwen35SourceArchitectures{"qwen3_5", "qwen3_5_text"};
+constexpr std::array<std::string_view, 5> kQwen35SourceArchitectures{
+    "qwen35moe", "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"};
 constexpr std::array<std::string_view, 3> kQwen35Containers{"gguf", "safetensors", "mlx"};
 constexpr std::array kQwen35LayerTypeCodes{
     LayerTypeCode{.value = 0, .type = 'l', .label = "linear_attention"},
@@ -306,9 +307,11 @@ constexpr auto kQwen35TensorAliases = Aliases(
     names::kFfnUp, names::kFfnDown, names::kFfnGateInp, names::kFfnGateInpShexp,
     names::kFfnGateShexp, names::kFfnUpShexp, names::kFfnDownShexp, names::kFfnGateUpExpsFused,
     names::kFfnGateUpExpsFusedWeight, names::kFfnDownExpsFused, names::kFfnDownExpsFusedWeight,
-    names::kFfnGateExps, names::kFfnUpExps, names::kFfnDownExps);
-constexpr std::array<std::string_view, 5> kQwen35IgnoredPrefixes{
-    "model.vision_tower.", "model.visual.", "vision_tower.", "visual.", "multi_modal_projector."};
+    names::kFfnGateExps, names::kFfnUpExps, names::kFfnDownExps, names::kFfnGateExpsSwitch,
+    names::kFfnUpExpsSwitch, names::kFfnDownExpsSwitch);
+constexpr std::array<std::string_view, 7> kQwen35IgnoredPrefixes{
+    "model.vision_tower.", "model.visual.", "vision_tower.", "visual.", "multi_modal_projector.",
+    "mtp.", "language_model.mtp."};
 constexpr std::array kQwen35Requirements = {
     ScalarRequirement{.key = "rope.mrope_interleaved", .optional = true, .boolean = true},
     ScalarRequirement{

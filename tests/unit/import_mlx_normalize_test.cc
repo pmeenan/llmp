@@ -25,6 +25,7 @@
 #endif
 #include "qwen38_fixture.h"
 #include "runtime/component_admission.h"
+#include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
 #include "tokenizer_fixtures.h"
 
@@ -472,6 +473,237 @@ TEST(ImportMlxNormalizeModelsTest, RealStagedCheckpointNormalizesMlxDrafter) {
   ASSERT_EQ(plan->spec().stages.size(), 2U);
   EXPECT_EQ(plan->spec().stages[0].role, spec::StageRole::kTarget);
   EXPECT_EQ(plan->spec().stages[1].role, spec::StageRole::kDrafter);
+}
+
+TEST(ImportMlxNormalizeTest, Qwen35DenseAndMoeMlxSynthesizeAndValidateSplitParts) {
+  using format::AffineScale;
+  using format::Encoding;
+  using format::Layout;
+  using format::PartRole;
+
+  for (const bool is_moe : {false, true}) {
+    spec::Source source;
+    source.architecture = is_moe ? "qwen3_5_moe" : "qwen3_5";
+    source.container = "mlx";
+    source.folds = {"gdn.value_heads_tiled", "norm.plus_one", "ssm.a_neg_exp"};
+
+    const auto dense = [&](std::string name, Encoding enc, std::vector<std::uint64_t> ne) {
+      format::TensorFormat f{
+          .encoding = enc,
+          .layout = Layout::kDense,
+          .shape = {.ne = {1, 1, 1, 1}, .rank = static_cast<std::uint8_t>(ne.size())}};
+      for (std::size_t i = 0; i < ne.size(); ++i) f.shape.ne[i] = ne[i];
+      source.tensors.push_back(
+          {.name = std::move(name), .format = f, .part = PartRole::kData, .experts = false});
+    };
+
+    const auto affine = [&](const std::string& base, std::uint8_t bits, std::uint32_t group,
+                            std::vector<std::uint64_t> ne, bool experts = false) {
+      format::TensorFormat f{
+          .encoding = Encoding::kAffine,
+          .params = {.bits = bits, .group = group, .scale = AffineScale::kBF16},
+          .layout = Layout::kSplit,
+          .shape = {.ne = {1, 1, 1, 1}, .rank = static_cast<std::uint8_t>(ne.size())}};
+      for (std::size_t i = 0; i < ne.size(); ++i) f.shape.ne[i] = ne[i];
+      source.tensors.push_back(
+          {.name = base + ".weight", .format = f, .part = PartRole::kCodes, .experts = experts});
+      source.tensors.push_back({.name = base + ".weight_scale",
+                                .format = f,
+                                .part = PartRole::kBlockScales,
+                                .experts = experts});
+      source.tensors.push_back({.name = base + ".weight_bias",
+                                .format = f,
+                                .part = PartRole::kBiases,
+                                .experts = experts});
+    };
+
+    affine("token_embd", 4, 32, {1024, 248320});
+    dense("output_norm.weight", Encoding::kF32, {1024});
+    affine("output", 4, 32, {1024, 248320});
+
+    // 4 layers: 0, 1, 2 = linear (l), 3 = full attention (f)
+    for (std::uint32_t l = 0; l < 4; ++l) {
+      dense(std::format("blk.{}.attn_norm.weight", l), Encoding::kF32, {1024});
+      if (l < 3) {
+        // linear attention (attention.gdn)
+        affine(std::format("blk.{}.attn_qkv", l), 4, 32, {1024, 2048});
+        affine(std::format("blk.{}.attn_gate", l), 4, 32, {1024, 1024});
+        affine(std::format("blk.{}.ssm_beta", l), 4, 32, {1024, 16});
+        affine(std::format("blk.{}.ssm_alpha", l), 4, 32, {1024, 16});
+        dense(std::format("blk.{}.ssm_dt.bias", l), Encoding::kF32, {16});
+        dense(std::format("blk.{}.ssm_a", l), Encoding::kF32, {16});
+        dense(std::format("blk.{}.ssm_conv1d.weight", l), Encoding::kBF16, {4, 2048});
+        dense(std::format("blk.{}.ssm_norm.weight", l), Encoding::kF32, {64});
+        affine(std::format("blk.{}.ssm_out", l), 4, 32, {1024, 1024});
+      } else {
+        // full attention (attention.dense)
+        affine(std::format("blk.{}.attn_q", l), 4, 32, {1024, 2048});
+        affine(std::format("blk.{}.attn_k", l), 4, 32, {1024, 256});
+        affine(std::format("blk.{}.attn_v", l), 4, 32, {1024, 256});
+        dense(std::format("blk.{}.attn_q_norm.weight", l), Encoding::kF32, {128});
+        dense(std::format("blk.{}.attn_k_norm.weight", l), Encoding::kF32, {128});
+        affine(std::format("blk.{}.attn_output", l), 4, 32, {1024, 1024});
+      }
+
+      dense(std::format("blk.{}.ffn_norm.weight", l), Encoding::kF32, {1024});
+      if (!is_moe) {
+        // dense FFN
+        affine(std::format("blk.{}.ffn_gate", l), 4, 32, {1024, 2048});
+        affine(std::format("blk.{}.ffn_up", l), 4, 32, {1024, 2048});
+        affine(std::format("blk.{}.ffn_down", l), 4, 32, {2048, 1024});
+      } else {
+        // MoE
+        // 8-bit affine router and shared-expert gate
+        affine(std::format("blk.{}.ffn_gate_inp", l), 8, 64, {1024, 64});
+        affine(std::format("blk.{}.ffn_gate_inp_shexp", l), 8, 64, {1024, 1});
+        // 4-bit affine shared-expert projections
+        affine(std::format("blk.{}.ffn_gate_shexp", l), 4, 32, {1024, 512});
+        affine(std::format("blk.{}.ffn_up_shexp", l), 4, 32, {1024, 512});
+        affine(std::format("blk.{}.ffn_down_shexp", l), 4, 32, {512, 1024});
+        // 3D expert tensors with .experts = true
+        affine(std::format("blk.{}.ffn_gate_exps", l), 4, 32, {1024, 512, 64}, true);
+        affine(std::format("blk.{}.ffn_up_exps", l), 4, 32, {1024, 512, 64}, true);
+        affine(std::format("blk.{}.ffn_down_exps", l), 4, 32, {512, 1024, 64}, true);
+      }
+    }
+
+    std::vector<spec::SourceValue> values{
+        {"context_length", std::int64_t{8192}},
+        {"embedding_length", std::int64_t{1024}},
+        {"block_count", std::int64_t{4}},
+        {"attention.layer_norm_rms_epsilon", 1e-6},
+        {"ssm.group_count", std::int64_t{8}},
+        {"ssm.time_step_rank", std::int64_t{16}},
+        {"ssm.state_size", std::int64_t{64}},
+        {"ssm.conv_kernel", std::int64_t{4}},
+        {"ssm.value_head_dim", std::int64_t{64}},
+        {"attention.head_count", std::int64_t{8}},
+        {"attention.head_count_kv", std::int64_t{2}},
+        {"attention.key_length", std::int64_t{128}},
+        {"attention.value_length", std::int64_t{128}},
+        {"rope.dimension_count", std::int64_t{64}},
+        {"rope.freq_base", 10000000.0},
+        {"rope.scaling.type", "default"},
+        {"hidden_act", "silu"},
+        {"mamba_ssm_dtype", "float32"},
+        {"output_gate_type", "swish"},
+        {"attn_output_gate", true},
+        {"attention_bias", false},
+        {"is_encoder_decoder", false},
+        {"rope.mrope_interleaved", true},
+    };
+
+    if (!is_moe) {
+      values.push_back({"feed_forward_length", std::int64_t{2048}});
+    } else {
+      values.push_back({"expert_count", std::int64_t{64}});
+      values.push_back({"expert_used_count", std::int64_t{8}});
+      values.push_back({"expert_feed_forward_length", std::int64_t{512}});
+      values.push_back({"expert_shared_feed_forward_length", std::int64_t{512}});
+    }
+
+    auto resolved = spec::ResolveSourceMapping(spec::mappings::Qwen35Mapping(),
+                                               source.architecture, source.container);
+    ASSERT_TRUE(resolved) << (is_moe ? "moe: " : "dense: ") << resolved.error();
+    const auto& mapping = resolved->mapping;
+
+    auto spec = spec::Synthesize(mapping, source, values);
+    ASSERT_TRUE(spec) << (is_moe ? "moe: " : "dense: ") << spec.error();
+
+    auto valid = components::ValidateSpec(*spec, source.tensors);
+    ASSERT_TRUE(valid) << (is_moe ? "moe: " : "dense: ") << valid.error();
+
+    ASSERT_EQ(spec->stages.size(), 1U);
+    const auto& stage = spec->stages[0];
+    ASSERT_EQ(stage.layers.size(), 4U);
+
+    for (const auto& layer : stage.layers) {
+      for (const auto& c : layer.components) {
+        EXPECT_EQ(c.Find("norm_zero_centered"), nullptr) << c.kind;
+        if (c.kind == "attention.gdn") {
+          EXPECT_EQ(c.Find("a_log"), nullptr);
+        }
+        if (c.kind == "ffn.moe") {
+          for (const auto role : {"gate_experts", "up_experts", "down_experts"}) {
+            EXPECT_EQ(
+                std::ranges::count_if(c.weights, [&](const auto& w) { return w.role == role; }),
+                3);
+            EXPECT_EQ(std::ranges::count_if(c.weights,
+                                            [&](const auto& w) {
+                                              return w.role == role && w.part == PartRole::kBiases &&
+                                                     w.experts;
+                                            }),
+                      1);
+            EXPECT_EQ(std::ranges::count_if(c.weights,
+                                            [&](const auto& w) {
+                                              return w.role == role &&
+                                                     w.part == PartRole::kBlockScales && w.experts;
+                                            }),
+                      1);
+            EXPECT_EQ(std::ranges::count_if(c.weights,
+                                            [&](const auto& w) {
+                                              return w.role == role && w.part == PartRole::kCodes &&
+                                                     w.experts;
+                                            }),
+                      1);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(ImportMlxNormalizeTest, RealStagedQwen35DenseAndMoeMlxCheckpointsNormalizeAndValidate) {
+  const std::array<std::filesystem::path, 2> paths = {
+      "/mnt/llm/checkpoints/hf/TensorFold/Qwen3.8-27B-MLX-4bit@70ae7fac63274ff2eac54152031433374cb80f2f",
+      "/mnt/llm/checkpoints/hf/TensorFold/Qwen3.6-35B-A3B-MLX-4bit-MTP@81169a9bc511a27c1b4eedb77a2cd98ced431847",
+  };
+
+  for (const auto& path : paths) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+      GTEST_SKIP() << "checkpoint does not exist: " << path;
+    }
+
+    auto checkpoint = ReadCheckpoint(path);
+    ASSERT_TRUE(checkpoint.has_value()) << path << ": " << checkpoint.error().ToString();
+    EXPECT_EQ(checkpoint->container, "mlx");
+
+    auto bound = NormalizationBound(*checkpoint);
+    ASSERT_TRUE(bound.has_value()) << path << ": " << bound.error().ToString();
+
+    NormalizationLimits limits{bound->metadata_bytes, bound->work_units};
+    auto plan = Normalize(std::move(*checkpoint), limits);
+    ASSERT_TRUE(plan.has_value()) << path << ": " << plan.error().ToString();
+
+    // Verify component spec validation and stage layout for admitted spec
+    const std::array<std::span<const spec::SourceTensor>, 1> tables{plan->canonical().tensors};
+    auto valid_spec = components::ValidateSpec(plan->spec(), tables);
+    ASSERT_TRUE(valid_spec) << path << ": " << (valid_spec ? "" : valid_spec.error());
+
+    auto stage_layout = components::StageLayout(plan->spec(), 0, 8192, 512);
+    ASSERT_TRUE(stage_layout) << path << ": " << (stage_layout ? "" : stage_layout.error());
+    EXPECT_GT(stage_layout->bytes, 0U);
+
+    // Verify planned folds contains gdn.value_heads_tiled and ssm.a_neg_exp (2 planned folds)
+    EXPECT_EQ(plan->planned_folds().size(), 2U);
+    bool has_gdn = false, has_ssm = false, has_norm = false;
+    for (const auto& f : plan->planned_folds()) {
+      if (f.fold == "gdn.value_heads_tiled") has_gdn = true;
+      if (f.fold == "ssm.a_neg_exp") has_ssm = true;
+      if (f.fold == "norm.plus_one") has_norm = true;
+    }
+    EXPECT_TRUE(has_gdn) << path;
+    EXPECT_TRUE(has_ssm) << path;
+    EXPECT_FALSE(has_norm) << path;  // norm.plus_one is NOT planned/double-folded
+
+    // Verify plan->spec().stages[0].folds contains all three folds
+    ASSERT_FALSE(plan->spec().stages.empty());
+    const auto& stage_folds = plan->spec().stages[0].folds;
+    EXPECT_TRUE(std::ranges::contains(stage_folds, "gdn.value_heads_tiled")) << path;
+    EXPECT_TRUE(std::ranges::contains(stage_folds, "norm.plus_one")) << path;
+    EXPECT_TRUE(std::ranges::contains(stage_folds, "ssm.a_neg_exp")) << path;
+  }
 }
 
 }  // namespace

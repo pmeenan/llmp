@@ -1040,6 +1040,20 @@ evidence only, not a composed pipeline or serving qualification. See the
 configuration, artifact, source and validation details. Final integrated U8
 checks passed, with the coverage accounting described there.
 
+## Qwen3.5 Dense and MoE MLX — import evidence only
+
+These checkpoints have bounded native import and normalization evidence across
+GGUF, HuggingFace safetensors, and MLX (`mlx-lm` affine split-part and `SwitchGLU` expert)
+containers (`spec/mappings/qwen35.cc`, Spike 42,
+[m35-qwen35-mlx-and-moe-mapping](experiments/m35-qwen35-mlx-and-moe-mapping/README.md)).
+
+- **Architectures:** `qwen35moe`, `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text`.
+- **Supported Checkpoints:**
+  - `Qwen3.8-27B-MLX-4bit` (`TensorFold/Qwen3.8-27B-MLX-4bit@70ae7fac`): dense FFN with MLX 4-bit affine split parts (`kCodes`, `kBlockScales`, `kBiases`).
+  - `Qwen3.6-35B-A3B-MLX-4bit-MTP` (`TensorFold/Qwen3.6-35B-A3B-MLX-4bit-MTP@81169a9b`): MoE with 3D stacked `SwitchGLU` expert projections (`switch_mlp.{gate,up,down}_proj`), 8-bit affine router and shared-expert gate, 4-bit affine shared-expert projections, and excluded auxiliary MTP drafter weights (`mtp.`, `language_model.mtp.`).
+- **Fold Semantics:** Zero-centered RMSNorm scale `norm.plus_one` is recorded in effective stage folds without double-folding at import (`mlx-lm` already folds `+1.0` into weights), while `gdn.value_heads_tiled` and `ssm.a_neg_exp` are folded at import time.
+- **Status:** Bounded native import, normalization, spec synthesis, validation, and stage layout qualification; runtime serving qualification remains open.
+
 ## Gemma 2 2B
 
 - **Architecture:** Gemma 2 (`spec/mappings/gemma2.*`); its approval row pins

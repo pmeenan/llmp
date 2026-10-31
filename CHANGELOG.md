@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Qwen3.5 dense and MoE MLX mapping, SwitchGLU expert aliases, and auxiliary MTP prefix exclusion
+  (`src/spec/mappings/qwen35.cc`, `tests/unit/import_mlx_normalize_test.cc`):
+  extended `spec::mappings::Qwen35Mapping()` to recognize `qwen35moe`, `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, and `qwen3_5_moe_text` source architectures across GGUF, HuggingFace, and MLX containers; added `switch_mlp` expert tensor aliases (`blk.{layer}.ffn_{gate,up,down}_exps.{weight,weight_scale,weight_bias}`) mapping 3D stacked expert arrays with `.experts = true` and `.any_part = true`; ignored `"mtp."` and `"language_model.mtp."` auxiliary drafter prefixes during target import; and verified normalization, synthesis, validation, and staging layout on synthetic dense and MoE MLX models as well as real staged `Qwen3.8-27B-MLX-4bit` and `Qwen3.6-35B-A3B-MLX-4bit-MTP` checkpoints, completing Spike 42 ([evidence](docs/experiments/m35-qwen35-mlx-and-moe-mapping/README.md)).
+
 - Multi-Latent Attention (`attention.mla`), Kimi Delta Attention (`attention.kda`), and Mamba2 SSD (`attention.mamba2`) components
   (`src/components/mla.cc`, `src/components/kda.cc`, `src/components/mamba2.cc`, `src/components/defs.h`, `src/components/catalog.cc`,
   `src/components/CMakeLists.txt`, `tests/unit/component_catalog_cases.h`, `tests/unit/components_test.cc`):

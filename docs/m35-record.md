@@ -1077,6 +1077,16 @@ Implemented M3.5 plan items for frontier attention and state-space components (`
 - **Verified on x86_64 and `spark-b` (`tests/unit/components_test.cc`, `tests/unit/component_catalog_cases.h`):**
   6/6 new unit and catalog tests and all 77/77 tests in `unit.ComponentsTest` passed on both x86_64 and `spark-b`.
 
+## Qwen3.5 dense and MoE MLX mapping, SwitchGLU expert aliases and MTP prefix exclusion (2026-10-31, Spike 42)
+
+Implemented M3.5 plan item "MLX affine import" for Qwen3.5 dense and MoE architectures (`docs/plan.md` lines 2003–2007; Spike 42; `docs/decisions.md` D-085, D-107) ([details](experiments/m35-qwen35-mlx-and-moe-mapping/README.md), prospective protocol `/tmp/protocol-m35-qwen35-mlx-and-moe-mapping.md`, SHA-256 `c684a3cb5c7c07aad43bdba1bdd215b48412cb083452b84e612476017b6582fe`):
+- **Expanded Source Architectures & SwitchGLU Expert Aliases (`src/spec/mappings/qwen35.cc`):**
+  Admitted `qwen35moe`, `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, and `qwen3_5_moe_text` across GGUF, HuggingFace safetensors, and MLX containers; added `switch_mlp.{gate,up,down}_proj` aliases (`names::kFfnGateExpsSwitch`, `names::kFfnUpExpsSwitch`, `names::kFfnDownExpsSwitch`) mapping 3D stacked expert arrays to `blk.{layer}.ffn_{gate,up,down}_exps.{weight,weight_scale,weight_bias}` with `.experts = true` and `.any_part = true`; and added `"mtp."` and `"language_model.mtp."` to ignored prefixes during target model import.
+- **MLX Folds Contract (`src/spec/mappings/qwen35.cc`):**
+  Maintained `norm.plus_one` with `.imported = false` so `Normalize` records it in the stage's effective folds without double-folding `+1.0` into weights that `mlx-lm` already converted; preserved `gdn.value_heads_tiled` and `ssm.a_neg_exp` with `.imported = true`.
+- **Verified in unit and staged checkpoint tests (`tests/unit/import_mlx_normalize_test.cc`, `tests/unit/spec_test.cc`):**
+  Added `ImportMlxNormalizeTest.Qwen35DenseAndMoeMlxSynthesizeAndValidateSplitParts` verifying synthetic dense and MoE MLX sources with `Encoding::kAffine` split parts, spec synthesis, validation, and binding of all 3 affine parts (`kCodes`, `kBlockScales`, `kBiases`); added `ImportMlxNormalizeTest.RealStagedQwen35DenseAndMoeMlxCheckpointsNormalizeAndValidate` verifying `TensorFold/Qwen3.8-27B-MLX-4bit` and `TensorFold/Qwen3.6-35B-A3B-MLX-4bit-MTP` through `ReadCheckpoint`, `NormalizationBound`, `Normalize`, `ValidateSpec`, and `StageLayout`; all 42/42 tests in `spec_test` pass.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,
