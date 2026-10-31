@@ -153,6 +153,10 @@ The entries below record each change; the record of the milestone is
   within checked storage bounds, using its funded output as scratch and retaining
   the original four-stream fast path ([qualification](docs/experiments/sinkhorn/RESULTS.md)).
 
+- Shared GDN history removes the eight-tap whitelist within checked storage and
+  index bounds, preserving the original launch for qualified geometry
+  ([native checks and bounded regression screen](docs/experiments/gdn-history/RESULTS.md)).
+
 - Shared GDN gate fusion accepts positive head and row counts within checked
   storage bounds, preserving its original pointwise arithmetic (M3.5 U7a).
 

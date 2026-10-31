@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <format>
 #include <limits>
 #include <map>
 #include <memory>
@@ -3845,6 +3846,387 @@ TEST(GgmlRoundedConsumerGpu, DeclaredCountsSelectOneFullMaskAcrossChangedCapture
   RecordProperty("completed_count_capacity", 64);
   RecordProperty("raw_mask_bits_checked", 192);
   RecordProperty("full_mask_elements_checked", 6336);
+}
+
+TEST(GgmlGdnHistoryGpu, SelectedTwoOwnerCommitsAndPoisonedChangedInputReplay) {
+  namespace rc = rounded_corridor;
+  namespace pr = llmp::providers;
+  const auto available = llmp::platform::AvailableMemoryBytes();
+  ASSERT_TRUE(available);
+  ASSERT_GE(*available, rc::kHost + rc::kDevice + (6ULL << 30));
+  ASSERT_LE(kg::Implementations().size(), 4096U);
+  // Fixed complete 64MiB host/192MiB device inventory is admitted before
+  // construction. The wrapper separately confines process/cache/runtime.
+  std::unique_ptr<rc::Owner, rc::Retire> life(new rc::Owner);
+  auto execution = pr::cuda::OpenDeviceExecution(0);
+  ASSERT_TRUE(execution);
+  life->execution = std::move(*execution);
+  auto stream = life->execution->CreateStream();
+  ASSERT_TRUE(stream);
+  life->stream = *stream;
+  life->streaming = true;
+  auto facts = pr::QueryDeviceFacts(0);
+  ASSERT_TRUE(facts);
+  const auto workspace = kg::CublasHandle::UpstreamWorkspace(static_cast<int>(facts->architecture));
+  ASSERT_LE(workspace.value(), rc::kDevice - rc::kPool - rc::kActivation - (32U << 20));
+  const auto cublas_address = life->Allocate(workspace.value());
+  ASSERT_NE(cublas_address, 0U);
+  auto cublas = kg::CublasHandle::Create(0, *life->execution, life->stream,
+                                         {.base = cublas_address, .size = workspace});
+  ASSERT_TRUE(cublas);
+  life->cublas = std::move(*cublas);
+  static_cast<void>(llmp::kernels::RegisterBuildKernels());
+  auto backend = kg::GgmlBackend::Create(0, *life->execution, life->stream, nullptr,
+                                         {.lower = {.index_scratch_limit = 1U << 20}});
+  ASSERT_TRUE(backend);
+  life->backend = std::move(*backend);
+  life->metadata_catalog = std::make_shared<llmp::catalog::Catalog>();
+  const auto metadata_domain = life->metadata_catalog->AddDomain("corridor host inventory");
+  auto paid = llmp::engine::ExecutionMetadataAllowance::Admit(
+      *life->metadata_catalog, metadata_domain, 16U << 20U, *available, 6ULL << 30U);
+  ASSERT_TRUE(paid) << (paid ? "" : paid.error());
+  life->metadata_paid = *paid;
+  // The existing complete 64MiB host envelope includes this finite category.
+  const auto charge = [paid = *paid, keep = life->metadata_catalog](std::uint64_t bytes) {
+    (void)keep;
+    return paid->Charge(bytes);
+  };
+  const auto refund = [paid = *paid, keep = life->metadata_catalog](std::uint64_t bytes) {
+    (void)keep;
+    EXPECT_LE(bytes, paid->used());
+    paid->Release(bytes);
+  };
+  ASSERT_TRUE(life->backend->FundConstruction(charge, refund));
+  ASSERT_TRUE(life->backend->Declare({}, workspace.value(), charge, refund));
+  ASSERT_FALSE(life->backend->Backend().owner->Ready());
+  ASSERT_TRUE(life->backend->LendCublas(life->cublas.get()));
+  const auto table = life->backend->Backend();
+  ASSERT_NE(table.owner, nullptr);
+  ASSERT_TRUE(table.owner->Ready());
+  const auto& native = table.owner->backend();
+  ASSERT_LE(life->backend->persistent_bytes(), 32U << 20);
+  life->selected_state.bytes = life->backend->persistent_bytes();
+  life->selected_state.base =
+      life->selected_state.bytes ? life->Allocate(life->selected_state.bytes) : 0;
+  const auto pool = life->Allocate(rc::kPool);
+  ASSERT_NE(pool, 0U);
+  auto launch = life->backend->Launch({.base = pool, .size = llmp::base::Bytes(rc::kPool)},
+                                      life->selected_state);
+  ASSERT_TRUE(launch) << (launch ? "" : launch.error());
+  life->launch = std::move(*launch);
+  life->activation = life->Allocate(rc::kActivation);
+  ASSERT_NE(life->activation, 0U);
+  auto pinned = pr::AllocatePinned(rc::kPinned);
+  ASSERT_TRUE(pinned);
+  life->pinned = *pinned;
+  std::memset(life->pinned, 0, rc::kPinned);
+
+  // Reuse the single paid allocation across each retired geometry. State lives
+  // in a separate tail; exact activation funding stops before that tail.
+  constexpr std::uint64_t channels = 37, state_offset = 1U << 20;
+  constexpr std::uint64_t owner_pitch = 4096;
+  auto submission = life->execution->Submission(life->stream);
+  ASSERT_TRUE(submission);
+  for (const auto taps : {9U, 14U}) {
+    for (const auto rows : {1U, taps, taps + 3U}) {
+      for (const auto encoding : {Encoding::kF32, Encoding::kBF16}) {
+        SCOPED_TRACE(
+            std::format("taps={} rows={} bf16={}", taps, rows, encoding == Encoding::kBF16));
+        ASSERT_TRUE(life->Finish());
+        life->captured.reset();
+        life->program.reset();
+        life->plan.reset();
+        life->step.reset();
+        ir::Builder b(64);
+        std::vector<co::StepInput> inputs;
+        std::vector<co::StepState> states;
+        std::array<ir::TensorId, 2> row_ids{}, index_ids{};
+        const pl::StepShape shape{
+            .segments = {{.slot = 7, .rows = rows, .outputs = 0, .want_head = false},
+                         {.slot = 2, .rows = rows, .outputs = 0, .want_head = false}}};
+        for (std::uint8_t owner = 0; owner < 2; ++owner) {
+          b.SetOwner(owner);
+          const ir::StateRef ref{.segment = owner};
+          const auto state =
+              b.State(ir::Dense(Encoding::kF32, ir::ShapeOf({channels * taps, 1})), ref);
+          const auto x = b.Input(ir::Dense(encoding, ir::ShapeOf({channels, rows, 1})));
+          const auto idx = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
+          row_ids[owner] = x;
+          index_ids[owner] = idx;
+          ir::TensorId kept{};
+          if (encoding == Encoding::kF32) {
+            // The actual standalone Commit pattern, not an explicitly fused surrogate.
+            const auto history = b.Reshape(state, ir::ShapeOf({taps, channels, 1}));
+            const auto input = b.Concat(history, b.Cont(b.Transpose(x)), 0);
+            const std::uint64_t stride = (taps + rows) * sizeof(float);
+            const auto tail = b.View(input, ir::ShapeOf({taps, channels, 1}),
+                                     {4, stride, channels * stride, channels * stride}, rows * 4);
+            kept = b.Reshape(b.Cont(tail), ir::ShapeOf({channels * taps, 1}));
+          } else {
+            // BF16 is the explicit physical input contract after numerical selection.
+            kept = b.Fused(ir::FusedKind::kGdnHistory,
+                           std::array{x, rows < taps ? state : ir::TensorId{}},
+                           ir::GdnHistoryParams{.taps = taps})[0];
+          }
+          b.CacheStore(state, kept, idx);
+          b.Output(x);
+          inputs.push_back({.tensor = x, .kind = co::InputKind::kFeatures, .segment = owner});
+          inputs.push_back({.tensor = idx,
+                            .kind = co::InputKind::kStoreCells,
+                            .segment = owner,
+                            .cells = {.capacity = 1, .fixed = true}});
+          states.push_back({.tensor = state,
+                            .ref = ref,
+                            .read = encoding == Encoding::kF32 || rows < taps,
+                            .written = true});
+        }
+        auto graph = std::move(b).Finish();
+        ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+        life->step = std::make_unique<co::StepGraph>(co::StepGraph{.graph = std::move(*graph),
+                                                                   .inputs = std::move(inputs),
+                                                                   .weights = {},
+                                                                   .state = std::move(states)});
+        std::vector<ir::TensorId> staged;
+        for (const auto& input : life->step->inputs) staged.push_back(input.tensor);
+        pl::Policy policy{.enabled = {"gdn_conv"}};
+        pl::Canonicalize(policy);
+        auto planned = pl::Plan(life->step->graph.Clone(), *native.registry, native.device, policy,
+                                {.capturable = true,
+                                 .staged = staged,
+                                 .on_stream = native.on_stream,
+                                 .written = native.written,
+                                 .within = native.within,
+                                 .shape = &shape,
+                                 .activation_alignment = 256});
+        ASSERT_TRUE(planned) << (planned ? "" : planned.error().detail);
+        life->plan.emplace(std::move(*planned));
+        ASSERT_TRUE(life->plan->decomposed.empty());
+        ASSERT_EQ(
+            std::ranges::count_if(life->plan->steps,
+                                  [&](const auto& selected) {
+                                    return native.registry->at(selected.implementation).name ==
+                                           kg::kGdnHistoryName;
+                                  }),
+            2);
+        ASSERT_LT(life->plan->placement.extent, state_offset);
+        const auto state_address = [&](const ir::StateRef& ref) {
+          return life->activation + state_offset + ref.segment * owner_pitch;
+        };
+        kn::Addresses addresses{.weight = {},
+                                .weight_rows = {},
+                                .state = state_address,
+                                .save = {},
+                                .activations = life->activation,
+                                .activation_bytes = life->plan->placement.extent,
+                                .activation_alignment = 256};
+        ASSERT_GT(addresses.activation_bytes, 0U);
+        auto short_paid = addresses;
+        --short_paid.activation_bytes;
+        EXPECT_FALSE(native.lower({*life->plan, *life->step, shape, short_paid, 64}));
+        auto made = native.lower({*life->plan, *life->step, shape, addresses, 64});
+        ASSERT_TRUE(made) << (made ? "" : made.error());
+        life->program = std::move(*made);
+        ASSERT_EQ(life->program->launches(), 4U);  // history and state store per owner
+        ASSERT_TRUE(life->program->Bind(*life->launch));
+        for (std::uint32_t revision = 0; revision < 3; ++revision) {
+          ASSERT_TRUE(life->Finish());
+          std::array<std::vector<float>, 2> expected;
+          // Poison all activation destinations before restaging inputs. A replay
+          // cannot inherit a correct direct output; states also change each time.
+          ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(life->activation), 0x7b,
+                               addresses.activation_bytes),
+                    cudaSuccess);
+          ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+          auto* bytes = static_cast<std::byte*>(life->pinned);
+          for (std::uint8_t owner = 0; owner < 2; ++owner) {
+            auto* old = reinterpret_cast<float*>(bytes + owner * 16384);
+            auto* values = reinterpret_cast<float*>(bytes + owner * 16384 + 4096);
+            auto* packed = reinterpret_cast<std::uint16_t*>(bytes + owner * 16384 + 8192);
+            auto* zero = reinterpret_cast<std::int64_t*>(bytes + owner * 16384 + 12288);
+            *zero = 0;
+            for (std::size_t i = 0; i < channels * taps; ++i)
+              old[i] = -static_cast<float>(i + 1 + owner * 1024 + revision * 2048);
+            for (std::size_t i = 0; i < channels * rows; ++i) {
+              values[i] = static_cast<float>((i % 97) + 1 + owner * 128 + revision * 256) / 8.0F;
+              packed[i] =
+                  static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(values[i]) >> 16U);
+              if (encoding == Encoding::kBF16)
+                values[i] = std::bit_cast<float>(std::uint32_t{packed[i]} << 16U);
+            }
+            expected[owner].resize(channels * taps);
+            for (std::size_t c = 0; c < channels; ++c)
+              for (std::size_t j = 0; j < taps; ++j) {
+                const auto at = rows + j;
+                expected[owner][c * taps + j] =
+                    at < taps ? old[c * taps + at] : values[(at - taps) * channels + c];
+              }
+            ASSERT_TRUE(life->Copy(*submission,
+                                   reinterpret_cast<void*>(state_address({.segment = owner})), old,
+                                   channels * taps * sizeof(float), pr::CopyKind::kHostToDevice));
+            for (const auto& input : life->program->inputs()) {
+              if (input.tensor != row_ids[owner] && input.tensor != index_ids[owner]) continue;
+              const void* from = input.tensor == index_ids[owner] ? static_cast<void*>(zero)
+                                 : encoding == Encoding::kBF16    ? static_cast<void*>(packed)
+                                                                  : static_cast<void*>(values);
+              ASSERT_TRUE(life->Copy(*submission, reinterpret_cast<void*>(input.device_address),
+                                     from, input.bytes, pr::CopyKind::kHostToDevice));
+            }
+          }
+          ASSERT_TRUE(life->Finish());
+          if (revision == 0) {
+            auto captured = life->program->Record(*life->launch, *submission, [&] {
+              return life->program->Run(*life->launch, *submission);
+            });
+            ASSERT_TRUE(captured) << (captured ? "" : captured.error().detail);
+            life->captured = std::move(*captured);
+            ASSERT_EQ(life->captured->nodes(), 4U);
+            ASSERT_TRUE(life->program->Run(*life->launch, *submission));
+          } else {
+            ASSERT_TRUE(life->launch->Launch(*submission, *life->captured));
+          }
+          ASSERT_TRUE(life->Finish());
+          for (std::uint8_t owner = 0; owner < 2; ++owner) {
+            auto* got = reinterpret_cast<float*>(bytes + 32768 + owner * 4096);
+            ASSERT_TRUE(life->Copy(*submission, got,
+                                   reinterpret_cast<void*>(state_address({.segment = owner})),
+                                   channels * taps * sizeof(float), pr::CopyKind::kDeviceToHost));
+            ASSERT_TRUE(life->Finish());
+            for (std::size_t i = 0; i < channels * taps; ++i)
+              EXPECT_EQ(std::bit_cast<std::uint32_t>(got[i]),
+                        std::bit_cast<std::uint32_t>(expected[owner][i]));
+          }
+        }
+      }
+    }
+  }
+  RecordProperty("geometry_encoding_cases", 12);
+  RecordProperty("owners_per_case", 2);
+  RecordProperty("revisions_per_case", 3);
+}
+
+namespace history_wide {
+// Smallest dense BF16 row stream whose complete consumed tail lies beyond I32.
+constexpr std::uint64_t kRows = std::uint64_t{INT32_MAX} + 15, kTaps = 14;
+constexpr std::uint64_t kInputBytes = (kRows + 1) * sizeof(std::uint16_t);
+constexpr std::uint64_t kDevice = kInputBytes + 256;
+struct Owner : rounded_corridor::Owner {
+  std::unique_ptr<kg::LaunchContext> direct;
+  std::optional<kg::CapturedGraph> graph;
+  std::unique_ptr<kg::TensorArena> arena;
+  // This probe has its own admitted physical inventory, not the corridor's
+  // small allocation limit. The common retirement code owns these handles.
+  std::uint64_t AllocateWide(std::uint64_t bytes) {
+    if (!bytes || bytes > kDevice - allocated || allocation_count == allocations.size()) return 0;
+    void* address = nullptr;
+    if (cudaMalloc(&address, bytes) != cudaSuccess) return 0;
+    allocations[allocation_count++] = address;
+    allocated += bytes;
+    return reinterpret_cast<std::uintptr_t>(address);
+  }
+};
+struct Retire {
+  void operator()(Owner* owner) const {
+    if (!owner) return;
+    if (!owner->Finish()) {
+      ADD_FAILURE() << "unknown wide-history completion; complete owner retained";
+      return;
+    }
+    owner->graph.reset();
+    owner->direct.reset();
+    owner->arena.reset();
+    if (!owner->Close()) {
+      ADD_FAILURE() << "unknown wide-history retirement; complete owner retained";
+      return;
+    }
+    delete owner;
+  }
+};
+}  // namespace history_wide
+
+TEST(GgmlGdnHistoryGpu, RealWideTailUsesU64AddressingAndPoisonedReplay) {
+  namespace hw = history_wide;
+  namespace pr = llmp::providers;
+  const auto available = llmp::platform::AvailableMemoryBytes();
+  ASSERT_TRUE(available);
+  // Shared Spark RAM includes the complete backing, host metadata/runtime and
+  // OS headroom. No input-sized host allocation or upload is made.
+  ASSERT_GE(*available, hw::kDevice + (64ULL << 20) + (6ULL << 30));
+  std::unique_ptr<hw::Owner, hw::Retire> life(new hw::Owner);
+  auto execution = pr::cuda::OpenDeviceExecution(0);
+  ASSERT_TRUE(execution);
+  life->execution = std::move(*execution);
+  std::size_t free = 0, total = 0;
+  ASSERT_EQ(cudaMemGetInfo(&free, &total), cudaSuccess);
+  ASSERT_GE(free, hw::kDevice + (256ULL << 20));
+  auto stream = life->execution->CreateStream();
+  ASSERT_TRUE(stream);
+  life->stream = *stream;
+  life->streaming = true;
+  auto direct = kg::LaunchContext::Create(0, *life->execution, life->stream,
+                                          {.base = 0, .size = llmp::base::Bytes(0)});
+  ASSERT_TRUE(direct);
+  life->direct = std::move(*direct);
+  auto arena = kg::TensorArena::Create(8);
+  ASSERT_TRUE(arena);
+  life->arena = std::make_unique<kg::TensorArena>(std::move(*arena));
+  const auto backing = life->AllocateWide(hw::kInputBytes);
+  const auto output = life->AllocateWide(256);
+  ASSERT_NE(backing, 0U);
+  ASSERT_NE(output, 0U);
+  ASSERT_EQ(life->allocated, hw::kDevice);
+  auto* parent = ggml_new_tensor_2d(life->arena->context(), GGML_TYPE_BF16, 1, hw::kRows + 1);
+  kg::TensorArena::Bind(parent, backing);
+  ASSERT_EQ(ggml_nbytes(parent), hw::kInputBytes);
+  auto* rows = ggml_view_2d(life->arena->context(), parent, 1, hw::kRows, sizeof(std::uint16_t),
+                            sizeof(std::uint16_t));
+  kg::BindViews(std::array{rows});
+  auto* history = kg::GdnHistory(life->arena->context(), rows, hw::kTaps);
+  ASSERT_NE(history, nullptr);
+  kg::TensorArena::Bind(history, output);
+  ASSERT_FALSE(kg::GdnHistoryNarrowIndices(1, hw::kRows, hw::kTaps));
+  ASSERT_TRUE(kg::CheckGdnHistory(history));
+  --parent->ne[1];  // Physical bytes exist, but the current parent's extent is short.
+  EXPECT_FALSE(kg::CheckGdnHistory(history));
+  ++parent->ne[1];
+  ASSERT_TRUE(kg::CheckGdnHistory(history));
+  const auto first = hw::kRows - hw::kTaps;
+  ASSERT_GT(first, std::uint64_t{INT32_MAX});
+  const auto tail_address = backing + sizeof(std::uint16_t) + first * sizeof(std::uint16_t);
+  ASSERT_EQ(tail_address + hw::kTaps * sizeof(std::uint16_t), backing + hw::kInputBytes);
+  auto captured = life->direct->Capture(
+      [&](kg::LaunchContext& launch) { return kg::RunGdnHistory(launch, history); });
+  ASSERT_TRUE(captured);
+  life->graph.emplace(std::move(*captured));
+  ASSERT_EQ(life->graph->nodes(), 1U);
+  ASSERT_TRUE(life->Finish());
+  for (std::uint32_t revision = 0; revision < 3; ++revision) {
+    std::array<std::uint16_t, hw::kTaps> tail{};
+    std::array<float, hw::kTaps> expected{}, got{};
+    for (std::size_t j = 0; j < tail.size(); ++j) {
+      expected[j] = static_cast<float>(1 + j + revision * 16) / 8.0F;
+      tail[j] = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(expected[j]) >> 16U);
+    }
+    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(tail_address), tail.data(), sizeof(tail),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(output), 0x7b, 256), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    if (revision == 0) {
+      ASSERT_TRUE(kg::RunGdnHistory(*life->direct, history));
+    } else {
+      ASSERT_TRUE(life->direct->Launch(*life->graph));
+    }
+    ASSERT_TRUE(life->Finish());
+    ASSERT_EQ(cudaMemcpy(got.data(), reinterpret_cast<const void*>(output), sizeof(got),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(got, expected);
+  }
+  RecordProperty("input_backing_bytes", std::to_string(hw::kInputBytes));
+  RecordProperty("first_consumed_element", std::to_string(first));
+  RecordProperty("host_available_before", std::to_string(*available));
+  RecordProperty("device_free_before", std::to_string(free));
+  ASSERT_TRUE(life->Finish());
 }
 
 // Actual mapped source execution, deliberately excluding FFN/routing and model admission.

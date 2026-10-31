@@ -6727,9 +6727,7 @@ std::expected<LoweredStep, KernelFailure> LowerStep(const LowerInput& input,
                                                     const LowerOptions& options) {
   // The original graph preserves primitive stride requirements that a fusion
   // hides; the planned graph also authenticates any generated descriptors.
-  if (auto bounds = CheckIrIndexBounds(input.io.graph); !bounds)
-    return std::unexpected(bounds.error());
-  if (auto bounds = CheckIrIndexBounds(input.plan.graph); !bounds)
+  if (auto bounds = CheckSelectedIrIndexBounds(input, registry); !bounds)
     return std::unexpected(bounds.error());
   Lowering lowering(input, registry, device, options);
   return lowering.Run();

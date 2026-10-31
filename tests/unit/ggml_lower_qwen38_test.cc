@@ -1000,10 +1000,76 @@ TEST(GgmlLowerQwen38Test, CommitsOfKeptRowsLower) {
               n->op == GGML_OP_CUSTOM && kg::LlmpOpOf(n) == kg::LlmpOp::kGdnHistory ? 1 : 0;
           stores += n->op == GGML_OP_SET_ROWS ? 1 : 0;
         }
-        // Each layer's recurrence and history, and the n-gram layer's.
+        // Derive each history from its original typed state and saved rows,
+        // rather than treating a count increase as evidence of the right fusion.
+        // PLE stores F32 convolution inputs, not token IDs: its dilated history
+        // is nine taps in this fixture and now uses the shared history copy too.
+        std::set<ir::StateRef> expected_histories;
+        std::size_t gdn_histories = 0, ple_histories = 0;
+        for (const auto& state : commit->state) {
+          const auto& contract = im.layouts_mtp[state.ref.stage].items[state.item].contract;
+          if (contract.kind != md::StateKind::kConvolution) continue;
+          ASSERT_TRUE(state.written);
+          ASSERT_TRUE(expected_histories.insert(state.ref).second);
+          const bool ple = contract.name == "ple_conv";
+          EXPECT_EQ(contract.name, ple ? "ple_conv" : "conv");
+          ple_histories += ple ? 1U : 0U;
+          gdn_histories += ple ? 0U : 1U;
+          const auto saved = std::ranges::find_if(commit->inputs, [&](const co::StepInput& in) {
+            return in.kind == co::InputKind::kCommitRows && in.layer == state.ref.layer &&
+                   in.segment == state.ref.segment && in.what == (ple ? "ple" : "qkv");
+          });
+          ASSERT_NE(saved, commit->inputs.end());
+          const auto& rows = commit->graph.tensor(saved->tensor);
+          ASSERT_EQ(rows.format.encoding, llmp::format::Encoding::kF32);
+          ASSERT_EQ(contract.encoding, llmp::format::Encoding::kF32);
+          ASSERT_GT(rows.ne(0), 0U);
+          ASSERT_EQ(contract.cell_bytes % (rows.ne(0) * sizeof(float)), 0U);
+          const auto taps = contract.cell_bytes / (rows.ne(0) * sizeof(float));
+          EXPECT_EQ(taps, ple ? 9U : 3U);
+          EXPECT_EQ(rows.ne(1), keep);
+          std::size_t matched_stores = 0;
+          for (const auto& original : commit->graph.nodes()) {
+            if (original.key != ir::Primitive(ir::Op::kCacheStore) ||
+                original.src[0] != state.tensor)
+              continue;
+            ++matched_stores;
+            const auto mapped_store = plan->tensors[original.out[0].v];
+            ASSERT_TRUE(mapped_store.valid());
+            const auto& store = plan->graph.node(plan->graph.producer(mapped_store));
+            ASSERT_EQ(store.key, ir::Primitive(ir::Op::kCacheStore));
+            EXPECT_EQ(store.src[0], plan->tensors[state.tensor.v]);
+            EXPECT_EQ(store.src[2], plan->tensors[original.src[2].v]);
+            const auto history_id = plan->graph.producer(store.src[1]);
+            const auto& history = plan->graph.node(history_id);
+            ASSERT_EQ(history.key, ir::Fused(ir::FusedKind::kGdnHistory));
+            EXPECT_EQ(history.Params<ir::GdnHistoryParams>().taps, taps);
+            EXPECT_EQ(plan->graph.tensor(history.out[0]).segment, state.ref.segment);
+            EXPECT_EQ(plan->graph.tensor(history.out[0]).format.encoding,
+                      llmp::format::Encoding::kF32);
+            EXPECT_EQ(history.src[1], keep < taps ? plan->tensors[state.tensor.v] : ir::TensorId{});
+            auto source = history.src[0];
+            for (std::size_t depth = 0; depth < plan->graph.nodes().size(); ++depth) {
+              const auto& node = plan->graph.node(plan->graph.producer(source));
+              if (node.key != ir::Primitive(ir::Op::kReshape)) break;
+              source = node.src[0];
+            }
+            EXPECT_EQ(source, plan->tensors[saved->tensor.v]);
+            std::size_t selected = 0;
+            for (const auto& call : plan->steps) {
+              if (!std::ranges::contains(call.nodes, history_id)) continue;
+              ++selected;
+              EXPECT_EQ(registry.at(call.implementation).name, kg::kGdnHistoryName);
+            }
+            EXPECT_EQ(selected, 1U);
+          }
+          EXPECT_EQ(matched_stores, 1U);
+        }
         EXPECT_EQ(steps, 36U * owners);
-        EXPECT_EQ(histories, 36U * owners);
-        EXPECT_EQ(stores, ((36U + 1U) * owners));
+        EXPECT_EQ(gdn_histories, 36U * owners);
+        EXPECT_EQ(ple_histories, owners);
+        EXPECT_EQ(histories, expected_histories.size());
+        EXPECT_EQ(stores, expected_histories.size());
         EXPECT_TRUE(lowered->outputs.empty());
       }
     }
@@ -2527,6 +2593,326 @@ TEST(GgmlLowerQwen38Test, GdnGatesCapabilityUsesRepresentableShapes) {
   EXPECT_TRUE(kg::GdnGatesShapeFits(1, max_values));
   EXPECT_FALSE(kg::GdnGatesShapeFits(1, max_values + 1));
   EXPECT_FALSE(kg::GdnGatesShapeFits(max_values, 2));
+}
+
+TEST(GgmlLowerQwen38Test, GdnHistoryCapabilityUsesCheckedGeometry) {
+  using llmp::format::Encoding;
+  const auto* cap = kg::CapabilityOf(kg::kGdnHistoryName);
+  ASSERT_NE(cap, nullptr);
+  for (const auto taps : {3U, 9U, 14U}) {
+    for (const std::uint64_t rows : {1U, taps, taps + 3U}) {
+      for (const auto encoding : {Encoding::kF32, Encoding::kBF16}) {
+        constexpr std::uint64_t channels = 37;
+        const auto params = ir::ToBytes(ir::GdnHistoryParams{.taps = taps});
+        std::array operands{ex::OperandFormat{.operand = 0,
+                                              .encoding = encoding,
+                                              .layout = llmp::format::Layout::kDense,
+                                              .ne = {channels, rows, 1, 1}},
+                            ex::OperandFormat{.operand = ex::kOutputOperand,
+                                              .encoding = Encoding::kF32,
+                                              .layout = llmp::format::Layout::kDense,
+                                              .ne = {channels * taps, 1, 1, 1}},
+                            ex::OperandFormat{.operand = 1,
+                                              .encoding = Encoding::kF32,
+                                              .layout = llmp::format::Layout::kDense,
+                                              .ne = {taps, channels, 1, 1}}};
+        ex::CapabilityQuery q{.op = cap->op, .operands = operands, .arch = 121, .params = params};
+        EXPECT_TRUE(cap->accepts(q));
+        q.operands = std::span(operands).first(2);
+        EXPECT_EQ(cap->accepts(q), rows >= taps);
+        q.operands = operands;
+        for (auto& operand : operands) {
+          const auto saved = operand;
+          operand.ne[0] = 0;
+          EXPECT_FALSE(cap->accepts(q));
+          operand = saved;
+          operand.ne[0] = UINT64_MAX;
+          EXPECT_FALSE(cap->accepts(q));
+          operand = saved;
+          operand.encoding = Encoding::kI32;
+          EXPECT_FALSE(cap->accepts(q));
+          operand = saved;
+        }
+      }
+    }
+  }
+  constexpr auto max = static_cast<std::uint64_t>(INT64_MAX);
+  EXPECT_TRUE(kg::GdnHistoryShapeFits(1, max / 2, UINT32_MAX, 2, true));
+  EXPECT_FALSE(kg::GdnHistoryShapeFits(1, max / 2 + 1, 1, 2, true));
+  EXPECT_TRUE(kg::GdnHistoryShapeFits(max / 4 / 14, 1, 14, 4, true));
+  EXPECT_FALSE(kg::GdnHistoryShapeFits(max / 4 / 14 + 1, 1, 14, 4, true));
+  EXPECT_FALSE(kg::GdnHistoryShapeFits(1, 1, std::uint64_t{UINT32_MAX} + 1, 4, true));
+  EXPECT_FALSE(kg::GdnHistoryShapeFits(1, 1, 0, 4, true));
+  EXPECT_FALSE(kg::GdnHistoryShapeFits(1, 1, 1, 1, true));
+  EXPECT_TRUE(kg::GdnHistoryNarrowIndices(INT32_MAX - 255U, INT32_MAX - 13U, 14));
+  EXPECT_FALSE(kg::GdnHistoryNarrowIndices(INT32_MAX - 254U, 1, 14));
+  EXPECT_FALSE(kg::GdnHistoryNarrowIndices(1, INT32_MAX - 12U, 14));
+  // Typed owners cannot borrow another owner's old history, including a view.
+  for (const bool through_view : {false, true}) {
+    ir::Builder b;
+    b.SetOwner(0);
+    auto history = b.State(ir::Dense(Encoding::kF32, ir::ShapeOf({37 * 14, 1})), {.segment = 0});
+    if (through_view) history = b.Reshape(history, ir::ShapeOf({14, 37}));
+    b.SetOwner(1);
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({37, 1})));
+    const auto result = b.Fused(ir::FusedKind::kGdnHistory, std::array{x, history},
+                                ir::GdnHistoryParams{.taps = 14})[0];
+    b.Output(result);
+    EXPECT_FALSE(std::move(b).Finish());
+  }
+}
+
+TEST(GgmlLowerQwen38Test, GdnHistoryWideLoweringAuthenticatesTheSelectedClosure) {
+  using llmp::format::Encoding;
+  const auto registry = PlanningRegistry();
+  constexpr std::uint32_t rows = std::uint32_t{INT32_MAX} + 1;
+  for (const bool commit : {false, true}) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto state = b.State(ir::Dense(Encoding::kF32, ir::ShapeOf({9, 1})), {.segment = 0});
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({1, rows, 1})));
+    const auto index = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
+    ir::TensorId history;
+    if (commit) {
+      const auto cat =
+          b.Concat(b.Reshape(state, ir::ShapeOf({9, 1, 1})), b.Cont(b.Transpose(x)), 0);
+      const std::uint64_t stride = (std::uint64_t{rows} + 9) * 4;
+      const auto tail =
+          b.View(cat, ir::ShapeOf({9, 1, 1}), {4, stride, stride, stride}, std::uint64_t{rows} * 4);
+      history = b.Reshape(b.Cont(tail), ir::ShapeOf({9, 1}));
+    } else {
+      history = b.Fused(ir::FusedKind::kGdnHistory, std::array{x, ir::TensorId{}},
+                        ir::GdnHistoryParams{.taps = 9})[0];
+    }
+    b.CacheStore(state, history, index);
+    b.Output(x);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph);
+    co::StepGraph step{
+        .graph = std::move(*graph),
+        .inputs = {{.tensor = x, .kind = co::InputKind::kFeatures, .segment = 0},
+                   {.tensor = index,
+                    .kind = co::InputKind::kStoreCells,
+                    .segment = 0,
+                    .cells = {.capacity = 1, .fixed = true}}},
+        .weights = {},
+        .state = {{.tensor = state, .ref = {.segment = 0}, .read = commit, .written = true}}};
+    const pl::StepShape shape{.segments = {{.rows = rows, .outputs = 0, .want_head = false}}};
+    pl::Policy policy{.enabled = {"gdn_conv"}};
+    pl::Canonicalize(policy);
+    auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), policy,
+                         {.written = &kg::WrittenBytes, .within = &kg::WithinRoot});
+    ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
+    EXPECT_FALSE(kg::CheckIrIndexBounds(step.graph));
+    const kn::Addresses addresses{};  // Metadata measurement, no payload allocation or execution.
+    const kn::LowerInput input{*plan, step, shape, addresses};
+    ASSERT_TRUE(kg::CheckSelectedIrIndexBounds(input, registry));
+    auto lowered = kg::LowerStep(input, registry, Device());
+    ASSERT_TRUE(lowered) << (lowered ? "" : lowered.error().detail);
+    EXPECT_TRUE(lowered->measuring);
+    EXPECT_GT(lowered->extent, std::uint64_t{INT32_MAX});
+    // A malformed original-to-planned leaf map, or its provenance, cannot grant a waiver.
+    const auto mapped = plan->tensors[x.v];
+    plan->tensors[x.v] = {};
+    EXPECT_FALSE(kg::CheckSelectedIrIndexBounds(input, registry));
+    plan->tensors[x.v] = mapped;
+    const auto producer = plan->graph.producer(mapped);
+    const auto from = plan->from[producer.v];
+    plan->from[producer.v] = {};
+    EXPECT_FALSE(kg::CheckSelectedIrIndexBounds(input, registry));
+    plan->from[producer.v] = from;
+    // Original and materialized strides, owner and current view extent stay authenticated.
+    for (auto* d : {&const_cast<ir::TensorDesc&>(step.graph.tensor(x)),
+                    &const_cast<ir::TensorDesc&>(plan->graph.tensor(mapped))}) {
+      const auto saved = *d;
+      d->nb[2] = UINT64_MAX;
+      EXPECT_FALSE(kg::CheckSelectedIrIndexBounds(input, registry));
+      *d = saved;
+      d->segment = 1;
+      EXPECT_FALSE(kg::CheckSelectedIrIndexBounds(input, registry));
+      *d = saved;
+    }
+    if (commit) {
+      auto& tail = const_cast<ir::TensorDesc&>(
+          step.graph.tensor(step.graph.node(step.graph.producer(history)).src[0]));
+      // The Cont output no longer has its inferred shape/extent.
+      const auto saved = tail;
+      tail.format.shape.ne[0] += 1;
+      EXPECT_FALSE(kg::CheckSelectedIrIndexBounds(input, registry));
+      tail = saved;
+    }
+    const auto selected = std::ranges::find_if(plan->steps, [&](const auto& s) {
+      return registry.at(s.implementation).name == kg::kGdnHistoryName;
+    });
+    ASSERT_NE(selected, plan->steps.end());
+    const auto implementation = selected->implementation;
+    selected->implementation = registry.size();
+    EXPECT_FALSE(kg::CheckSelectedIrIndexBounds(input, registry));
+    selected->implementation = implementation;
+  }
+  // Membership in the history closure does not widen another real consumer,
+  // including a state writer whose output looks like an ordinary history.
+  for (const bool store_wide : {false, true}) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({1, rows})));
+    const auto history = b.Fused(ir::FusedKind::kGdnHistory, std::array{x, ir::TensorId{}},
+                                 ir::GdnHistoryParams{.taps = 9})[0];
+    b.Output(history);
+    if (store_wide) {
+      const auto state = b.State(ir::Dense(Encoding::kF32, ir::ShapeOf({1, rows})), {.segment = 0});
+      const auto ids = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({rows})));
+      b.CacheStore(state, x, ids);
+    } else {
+      b.Output(b.Unary(x, ir::UnaryFn::kRelu));
+    }
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph);
+    auto plan = pl::Plan(graph->Clone(), registry, Gb10(), {});
+    ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
+    const co::GraphBuildIO io{*graph, graph->inputs(), graph->outputs(), {}};
+    const kn::Addresses addresses{};
+    EXPECT_FALSE(kg::CheckSelectedIrIndexBounds({*plan, io, addresses}, registry));
+  }
+}
+
+TEST(GgmlLowerQwen38Test, GdnHistoryWideAncestryAuthenticatesEveryViewAndRoot) {
+  using llmp::format::Encoding;
+  const auto registry = PlanningRegistry();
+  // Direct long rows, direct long rows with old history, direct short rows
+  // with a wide old history, and the actual standalone Commit rewrite.
+  for (const unsigned mode : {0U, 1U, 2U, 3U}) {
+    SCOPED_TRACE(mode);
+    const bool commit = mode == 3;
+    const bool old_history = mode == 1 || mode == 2;
+    const std::uint32_t rows = mode == 2 ? 1 : std::uint32_t{INT32_MAX} + 1;
+    const std::uint32_t taps = mode == 2 ? std::uint32_t{INT32_MAX} + 1 : 9;
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto nested = [&](ir::TensorId root, std::uint64_t count, bool column) {
+      const auto first =
+          b.View(root, ir::ShapeOf({count}), {4, count * 4, count * 4, count * 4}, 4);
+      const auto reshaped = b.Reshape(first, ir::ShapeOf({1, count}));
+      const auto second =
+          b.View(reshaped, ir::ShapeOf({1, count}), {4, 4, count * 4, count * 4}, 0);
+      const auto last =
+          b.Reshape(second, column ? ir::ShapeOf({count, 1}) : ir::ShapeOf({1, count}));
+      return std::vector{root, first, reshaped, second, last};
+    };
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({1, std::uint64_t{rows} + 1})));
+    const auto row_chain = nested(x, rows, false);
+    ir::TensorId state{}, index{}, old{};
+    std::vector<ir::TensorId> old_chain;
+    if (old_history || commit) {
+      state = b.State(
+          ir::Dense(Encoding::kF32, ir::ShapeOf({std::uint64_t{taps} + (commit ? 0U : 1U), 1})),
+          {.segment = 0});
+      if (old_history) {
+        old_chain = nested(state, taps, true);
+        old = old_chain.back();
+      }
+    }
+    ir::TensorId history;
+    if (commit) {
+      index = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({1})));
+      const auto cat = b.Concat(b.Reshape(state, ir::ShapeOf({taps, 1, 1})),
+                                b.Cont(b.Transpose(row_chain.back())), 0);
+      const std::uint64_t stride = (std::uint64_t{rows} + taps) * 4;
+      const auto tail = b.View(cat, ir::ShapeOf({taps, 1, 1}), {4, stride, stride, stride},
+                               std::uint64_t{rows} * 4);
+      history = b.Reshape(b.Cont(tail), ir::ShapeOf({taps, 1}));
+      b.CacheStore(state, history, index);
+      b.Output(x);
+    } else {
+      history = b.Fused(ir::FusedKind::kGdnHistory, std::array{row_chain.back(), old},
+                        ir::GdnHistoryParams{.taps = taps})[0];
+      b.Output(history);
+    }
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+    co::StepGraph step{.graph = std::move(*graph),
+                       .inputs = {{.tensor = x, .kind = co::InputKind::kFeatures, .segment = 0}},
+                       .weights = {},
+                       .state = {}};
+    if (state.valid())
+      step.state.push_back(
+          {.tensor = state, .ref = {.segment = 0}, .read = true, .written = commit});
+    if (index.valid())
+      step.inputs.push_back({.tensor = index,
+                             .kind = co::InputKind::kStoreCells,
+                             .segment = 0,
+                             .cells = {.capacity = 1, .fixed = true}});
+    const pl::StepShape shape{.segments = {{.rows = rows + 1, .outputs = 0, .want_head = false}}};
+    pl::Policy policy{.enabled = {"gdn_conv"}};
+    pl::Canonicalize(policy);
+    auto plan = pl::Plan(step.graph.Clone(), registry, Gb10(), policy,
+                         {.written = &kg::WrittenBytes, .within = &kg::WithinRoot});
+    ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
+    const kn::Addresses addresses{};
+    const kn::LowerInput input{*plan, step, shape, addresses};
+    ASSERT_TRUE(kg::CheckSelectedIrIndexBounds(input, registry));
+    auto lowered = kg::LowerStep(input, registry, Device());
+    ASSERT_TRUE(lowered) << (lowered ? "" : lowered.error().detail);
+    EXPECT_TRUE(lowered->measuring);
+    // Every paired structural edge, not just the directly named operand, has
+    // to retain its own tensor map and node provenance. In particular these
+    // checks reproduce the review's missing-root-from bypass under nested views.
+    auto ancestry = row_chain;
+    ancestry.insert(ancestry.end(), old_chain.begin(), old_chain.end());
+    if (commit) ancestry.push_back(state);
+    for (const auto original : ancestry) {
+      SCOPED_TRACE(original.v);
+      const auto mapped = plan->tensors[original.v];
+      ASSERT_TRUE(mapped.valid());
+      const auto producer = plan->graph.producer(mapped);
+      const auto from = plan->from[producer.v];
+      plan->from[producer.v] = {};
+      EXPECT_FALSE(kg::CheckSelectedIrIndexBounds(input, registry));
+      plan->from[producer.v] = plan->graph.producer(
+          plan->tensors[history.v].valid() ? plan->tensors[history.v] : plan->tensors[x.v]);
+      if (plan->from[producer.v] != from)
+        EXPECT_FALSE(kg::CheckSelectedIrIndexBounds(input, registry));
+      plan->from[producer.v] = from;
+      plan->tensors[original.v] = {};
+      EXPECT_FALSE(kg::CheckSelectedIrIndexBounds(input, registry));
+      plan->tensors[original.v] = mapped;
+      auto& node = const_cast<ir::Node&>(plan->graph.node(producer));
+      const auto params = node.params;
+      node.params[0] ^= std::byte{1};
+      EXPECT_FALSE(kg::CheckSelectedIrIndexBounds(input, registry));
+      node.params = params;
+    }
+    // Root bindings and physical descriptors remain authenticated even when
+    // all immediate view descriptors and their root IDs still agree.
+    for (const auto root : {x, state}) {
+      if (!root.valid()) continue;
+      const auto mapped = plan->tensors[root.v];
+      auto& d = const_cast<ir::TensorDesc&>(plan->graph.tensor(mapped));
+      const auto saved = d;
+      d.segment = 1;
+      EXPECT_FALSE(kg::CheckSelectedIrIndexBounds(input, registry));
+      d = saved;
+      d.format.encoding = Encoding::kBF16;
+      EXPECT_FALSE(kg::CheckSelectedIrIndexBounds(input, registry));
+      d = saved;
+      d.nb[2] += 4;
+      EXPECT_FALSE(kg::CheckSelectedIrIndexBounds(input, registry));
+      d = saved;
+      if (root == state) {
+        auto changed = std::get<ir::StateRef>(d.binding);
+        ++changed.tensor;
+        d.binding = changed;
+        ASSERT_TRUE(ir::Verify(plan->graph));  // Valid graph, wrong leaf identity for this map.
+        EXPECT_FALSE(kg::CheckSelectedIrIndexBounds(input, registry));
+        d = saved;
+      }
+      plan->tensors[root.v] = plan->tensors[row_chain.back().v];
+      if (plan->tensors[root.v] != mapped)
+        EXPECT_FALSE(kg::CheckSelectedIrIndexBounds(input, registry));
+      plan->tensors[root.v] = mapped;
+    }
+    EXPECT_TRUE(kg::CheckSelectedIrIndexBounds(input, registry));
+  }
 }
 
 TEST(GgmlLowerQwen38Test, Mxfp8GridBoundsFollowTheConcreteSchedule) {

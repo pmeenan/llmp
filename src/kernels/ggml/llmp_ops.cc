@@ -567,16 +567,62 @@ ggml_tensor* GdnNormGate(ggml_context* context, ggml_tensor* o, ggml_tensor* wei
   return node;
 }
 
+namespace {
+bool GdnHistoryOperands(const ggml_tensor* x, std::uint64_t taps, const ggml_tensor* history) {
+  if (!x || (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16) || x->ne[0] <= 0 ||
+      x->ne[1] <= 0 || x->ne[2] != 1 || x->ne[3] != 1 ||
+      !GdnHistoryShapeFits(static_cast<std::uint64_t>(x->ne[0]),
+                           static_cast<std::uint64_t>(x->ne[1]), taps, ggml_type_size(x->type),
+                           history != nullptr))
+    return false;
+  if (!history) return true;
+  const auto elements = taps * static_cast<std::uint64_t>(x->ne[0]);
+  std::uint64_t count = 1;
+  for (const auto dim : history->ne) {
+    if (dim <= 0 || static_cast<std::uint64_t>(dim) > elements / count) return false;
+    count *= static_cast<std::uint64_t>(dim);
+  }
+  return IsF32(history) && count == elements;
+}
+
+// Allocation capacities are the lowerer's proof. A view additionally has to
+// remain contained in every current parent, not merely point at its address.
+bool GdnHistoryBacked(const ggml_tensor* tensor) {
+  for (auto* t = tensor; t; t = t->view_src) {
+    const auto extent = detail::Extent(t);
+    if (!Bound(t) || !extent) return false;
+    if (t->view_src) {
+      const auto parent = detail::Extent(t->view_src);
+      const auto base = reinterpret_cast<std::uintptr_t>(t->view_src->data);
+      if (!Bound(t->view_src) || !parent || t->view_offs > *parent ||
+          *extent > *parent - t->view_offs || base > UINT64_MAX - t->view_offs ||
+          reinterpret_cast<std::uintptr_t>(t->data) != base + t->view_offs)
+        return false;
+    }
+  }
+  return true;
+}
+}  // namespace
+
+std::uint32_t GdnHistoryTaps(const ggml_tensor* node) {
+  std::uint32_t taps = 0;
+  std::memcpy(&taps, reinterpret_cast<const char*>(node->op_params) + kEpsOffset, sizeof(taps));
+  return taps;
+}
+
 ggml_tensor* GdnHistory(ggml_context* context, ggml_tensor* x, std::int64_t taps,
                         ggml_tensor* history) {
-  if (history != nullptr) {
-    return WithInts(Custom(context, GGML_TYPE_F32, {taps * x->ne[0], 1, 1, 1}, {x, history},
-                           kTagGdnHistory.data()),
-                    {taps});
-  }
-  return WithInts(
-      Custom(context, GGML_TYPE_F32, {taps * x->ne[0], 1, 1, 1}, {x}, kTagGdnHistory.data()),
-      {taps});
+  if (taps <= 0 || !GdnHistoryOperands(x, static_cast<std::uint64_t>(taps), history))
+    return nullptr;
+  const auto count = static_cast<std::int64_t>(static_cast<std::uint64_t>(taps) *
+                                               static_cast<std::uint64_t>(x->ne[0]));
+  auto* node =
+      history
+          ? Custom(context, GGML_TYPE_F32, {count, 1, 1, 1}, {x, history}, kTagGdnHistory.data())
+          : Custom(context, GGML_TYPE_F32, {count, 1, 1, 1}, {x}, kTagGdnHistory.data());
+  const auto encoded = static_cast<std::uint32_t>(taps);
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset, &encoded, sizeof(encoded));
+  return node;
 }
 
 namespace {
@@ -1860,25 +1906,20 @@ std::expected<void, KernelFailure> CheckGdnHistory(const ggml_tensor* node) {
     return checked;
   }
   const ggml_tensor* x = node->src[0];
-  const std::int64_t taps = LlmpOpInt(node, 0);
-  const std::int64_t channels = x->ne[0];
-  if ((!IsF32(x) && x->type != GGML_TYPE_BF16) || !Shaped(x, channels, x->ne[1], 1) || taps <= 0 ||
-      taps > 8 || (x->ne[1] < taps && !with_history) || !IsF32(node) ||
-      !Shaped(node, taps * channels, 1, 1) || std::cmp_greater(ggml_nelements(node), kInt32Max) ||
-      !Aligned(x, ggml_type_size(x->type)) || !Aligned(node, sizeof(float))) {
-    return Rejected(
-        "F32 or BF16 rows [channels, t] into the history of their last rows (fewer rows than "
-        "taps with the old history)");
+  const auto taps = GdnHistoryTaps(node);
+  const auto* history = node->src[1];
+  if (!GdnHistoryOperands(x, taps, history) || !IsF32(node) ||
+      !Shaped(node,
+              static_cast<std::int64_t>(std::uint64_t{taps} * static_cast<std::uint64_t>(x->ne[0])),
+              1, 1)) {
+    return Rejected("representable F32/BF16 rows and U32 taps, with old history for short chunks");
   }
-  if (with_history) {
-    const ggml_tensor* history = node->src[1];
-    if (!IsF32(history) || ggml_nelements(history) != taps * channels ||
-        !Aligned(history, sizeof(float))) {
-      return Rejected("the old history is F32 [taps · channels]");
-    }
-    return CheckDense(node, {x, history});
+  for (const auto* tensor : {node, x, history}) {
+    if (!tensor) continue;
+    if (!GdnHistoryBacked(tensor) || !Aligned(tensor, ggml_type_size(tensor->type)))
+      return Rejected("aligned, current and contained history operands");
   }
-  return CheckDense(node, {x});
+  return history ? CheckDense(node, {x, history}) : CheckDense(node, {x});
 }
 
 std::expected<void, KernelFailure> CheckGdnNormGate(const ggml_tensor* node) {

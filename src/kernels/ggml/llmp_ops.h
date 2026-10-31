@@ -475,6 +475,24 @@ ggml_tensor* GdnNormGate(ggml_context* context, ggml_tensor* o, ggml_tensor* wei
 // fast graph's decode, whose chunks are shorter than the history).
 ggml_tensor* GdnHistory(ggml_context* context, ggml_tensor* x, std::int64_t taps,
                         ggml_tensor* history = nullptr);
+// The IR encodes taps as U32. All packed byte extents fit signed GGML
+// offsets; the runtime loop uses wide indices outside the original I32 domain.
+inline constexpr bool GdnHistoryShapeFits(std::uint64_t channels, std::uint64_t rows,
+                                          std::uint64_t taps, std::uint64_t row_element_bytes,
+                                          bool with_history) {
+  constexpr auto max = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+  return channels > 0 && rows > 0 && taps > 0 && taps <= UINT32_MAX &&
+         (row_element_bytes == 2 || row_element_bytes == 4) &&
+         channels <= max / sizeof(float) / taps && channels <= max / row_element_bytes / rows &&
+         (with_history || rows >= taps);
+}
+inline constexpr bool GdnHistoryNarrowIndices(std::uint64_t channels, std::uint64_t rows,
+                                              std::uint64_t taps) {
+  constexpr auto max = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+  // Blocks(channels, 256), and the old loop's t+j, both use signed ints.
+  return channels <= max - 255 && taps > 0 && taps <= max && rows <= max - (taps - 1);
+}
+std::uint32_t GdnHistoryTaps(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckGdnConv(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckGdnNormGate(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckGdnHistory(const ggml_tensor* node);

@@ -218,6 +218,10 @@ ir::TensorId WithinRoot(const ir::Graph& graph, ir::TensorId root);
 // Backend indexing limits (RE-037), checked before creating any GGML tensor.
 // A wide graph remains valid IR and may be accepted by another backend.
 std::expected<void, KernelFailure> CheckIrIndexBounds(const ir::Graph& graph);
+// The history recipe may widen only its authenticated original/materialized
+// closure. Every other actual consumer keeps the ordinary index requirements.
+std::expected<void, KernelFailure> CheckSelectedIrIndexBounds(const LowerInput& input,
+                                                              const execution::Registry& registry);
 
 // Steps 1 to 6 above, with `device` the device's own choices (executor.h
 // DeviceChoicesOf on CUDA builds; a model of it in tests) and `registry` the

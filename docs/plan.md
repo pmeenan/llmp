@@ -630,6 +630,11 @@ D-122).
         positive softcaps. Focused correctness, eight legacy case medians and
         a separately registered Gemma2 C4 operation comparison pass; merged
         checks pass.
+        The [GDN history slice](experiments/gdn-history/RESULTS.md) replaces the
+        eight-tap whitelist with shared checked geometry and authenticated wide
+        lowering. Nine focused CTests pass after the nested-ancestry review repair, including selected two-owner taps
+        9/14 and real U64-tail replay; four legacy screens pass (one drift repeat).
+        Independent repair review and merged gates pass; U7a remains open.
         Remaining kernels: QSA attention-head sizes, whole-weight output-A
         regrouping and fused encodings, owner-attention dynamic carriers and
         runtime head sizes; move

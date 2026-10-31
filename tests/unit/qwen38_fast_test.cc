@@ -1384,8 +1384,61 @@ TEST_F(Qwen38FastTest, GdnHistoryShiftsTheOldHistoryForShortChunks) {
   ggml_tensor* one = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, channels, 1),
                           std::vector<float>(static_cast<std::size_t>(channels), 1.0f));
   ggml_tensor* bare = kg::GdnHistory(c(), one, taps);
-  TensorArena::Bind(bare, Allocate(ggml_nbytes(bare)));
+  EXPECT_EQ(bare, nullptr);
   EXPECT_FALSE(kg::CheckGdnHistory(bare).has_value());
+}
+
+TEST_F(Qwen38FastTest, GdnHistoryChecksGeometryAliasesAndCurrentParentBounds) {
+  constexpr std::int64_t channels = 37, taps = 14, rows = 1;
+  auto* x = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F32, channels, rows),
+                 std::vector<float>(channels, 2.0F));
+  auto* old = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, channels * taps),
+                   std::vector<float>(channels * taps, -3.0F));
+  auto* out = kg::GdnHistory(c(), x, taps, old);
+  ASSERT_NE(out, nullptr);
+  TensorArena::Bind(out, Allocate(ggml_nbytes(out)));
+  ASSERT_TRUE(kg::CheckGdnHistory(out));
+  EXPECT_EQ(kg::GdnHistoryTaps(out), taps);
+  const auto output = *out;
+  for (auto* other : {x, old}) {
+    out->data = other->data;
+    EXPECT_FALSE(kg::CheckGdnHistory(out));
+    *out = output;
+  }
+  const auto source = *x;
+  x->nb[1] = UINT64_MAX;
+  EXPECT_FALSE(kg::CheckGdnHistory(out));
+  *x = source;
+  x->ne[1] = INT64_MAX;
+  EXPECT_EQ(kg::GdnHistory(c(), x, taps, old), nullptr);
+  EXPECT_FALSE(kg::CheckGdnHistory(out));
+  *x = source;
+  EXPECT_EQ(kg::GdnHistory(c(), nullptr, taps, old), nullptr);
+  EXPECT_EQ(kg::GdnHistory(c(), x, -1, old), nullptr);
+  EXPECT_EQ(kg::GdnHistory(c(), x, std::int64_t{UINT32_MAX} + 1, old), nullptr);
+  EXPECT_EQ(kg::GdnHistory(c(), x, taps), nullptr);
+  auto* parent = Leaf(ggml_new_tensor_1d(c(), GGML_TYPE_F32, channels * taps + 1),
+                      std::vector<float>(channels * taps + 1, 4.0F));
+  auto* view = ggml_view_1d(c(), parent, channels * taps, sizeof(float));
+  const std::array nodes{view};
+  kg::BindViews(nodes);
+  out->src[1] = view;
+  ASSERT_TRUE(kg::CheckGdnHistory(out));
+  const auto saved_parent = *parent;
+  --parent->ne[0];  // Same current address, insufficient immediate-parent extent.
+  EXPECT_FALSE(kg::CheckGdnHistory(out));
+  *parent = saved_parent;
+  parent->data = static_cast<char*>(parent->data) + sizeof(float);
+  EXPECT_FALSE(kg::CheckGdnHistory(out));
+  *parent = saved_parent;
+  ASSERT_TRUE(kg::CheckGdnHistory(out));
+  *out = output;
+  // U32 taps beyond signed I32 are metadata, not a request to allocate payload.
+  auto huge_history = *old;
+  huge_history.ne[0] = std::int64_t{UINT32_MAX} * channels;
+  auto* wide = kg::GdnHistory(c(), x, UINT32_MAX, &huge_history);
+  ASSERT_NE(wide, nullptr);
+  EXPECT_EQ(kg::GdnHistoryTaps(wide), UINT32_MAX);
 }
 
 // llmp.gdn.step is the columns kernel over the state in place: its

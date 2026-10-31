@@ -51,7 +51,7 @@ target_sources(llmp_ggml_tensors PRIVATE fattn_owner.cc fattn_owner_common.cc)
 target_sources(llmp_ggml_tensors PRIVATE kv_quant.cc)
 # The module's capabilities (capabilities.h) and the lowering of planned IR
 # steps onto GGML graphs (lower.h).
-target_sources(llmp_ggml_tensors PRIVATE capabilities.cc lower.cc)
+target_sources(llmp_ggml_tensors PRIVATE capabilities.cc lower.cc history_bounds.cc)
 set_source_files_properties(capabilities.cc PROPERTIES COMPILE_DEFINITIONS
   "LLMP_GGML_CUDA_ARCHITECTURES=\"${architecture_text}\"")
 target_link_libraries(llmp_ggml_tensors PUBLIC llmp_base llmp_ggml_base llmp_execution
@@ -191,7 +191,7 @@ if(LLMP_CUDA)
   # build's configure (CONFIGURE_DEPENDS), so none escapes the identity;
   # editors' hidden, backup and autosave files (.x, x~, #x#, x.orig, x.rej)
   # are not sources and are skipped (as in ggml_module_digest_test.cmake).
-  set(module_files measured_ranks.h ../device/float_formats.cuh float_route.cc float_route.h CMakeLists.txt capabilities.cc capabilities.h recipe_entries.inc lower.cc lower.h step_program.cc
+  set(module_files measured_ranks.h ../device/float_formats.cuh float_route.cc float_route.h CMakeLists.txt capabilities.cc capabilities.h recipe_entries.inc lower.cc lower.h history_bounds.cc step_program.cc
                    step_program.h cublas.cc cublas.h vecq.cu vecq.h rope_scaled.cuh binary_shift.h dsv4_fast.cu dsv4_sparse.cu
                    dsv4_weighted_reduce.h dsv4_weighted_reduce.cc dsv4_weighted_reduce.cu
                    gemma_moe.h gemma_moe.cc gemma_moe.cu

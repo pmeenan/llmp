@@ -1880,7 +1880,43 @@ bool AcceptsGdnConv(const ex::CapabilityQuery& q) {
 }
 bool AcceptsGdnHistory(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::GdnHistoryParams>(q);
-  return Built(q) && p && p->taps >= 1 && p->taps <= 8;
+  const auto* x = Operand(q, 0);
+  const auto* history = Operand(q, 1);
+  const auto* out = Operand(q, kOut);
+  if (!Built(q) || !p || !x || !out || Has(q, 2) ||
+      (x->encoding != Encoding::kF32 && x->encoding != Encoding::kBF16) ||
+      !ShapedOperand(q, 0, {x->ne[0], x->ne[1], 1, 1}) ||
+      !GdnHistoryShapeFits(x->ne[0], x->ne[1], p->taps, x->encoding == Encoding::kF32 ? 4 : 2,
+                           history != nullptr))
+    return false;
+  const auto elements = x->ne[0] * p->taps;
+  if (out->encoding != Encoding::kF32 || !ShapedOperand(q, kOut, {elements, 1, 1, 1})) return false;
+  if (history) {
+    if (history->encoding != Encoding::kF32) return false;
+    std::uint64_t count = 1;
+    for (const auto dim : history->ne) {
+      if (dim == 0 || dim > elements / count) return false;
+      count *= dim;
+    }
+    if (count != elements) return false;
+  }
+  for (const auto* operand : {x, history, out}) {
+    if (!operand) continue;
+    if (operand->layout != Layout::kDense) return false;
+    if (operand->memory) {
+      const auto element = operand->encoding == Encoding::kBF16 ? 2U : 4U;
+      const auto& m = *operand->memory;
+      std::uint64_t stride = element;
+      for (std::size_t axis = 0; axis < 4; ++axis) {
+        if (m.nb[axis] != stride) return false;
+        stride *= operand->ne[axis];  // Shape products already fit signed bytes.
+      }
+      if (m.view_offset % element != 0 ||
+          (m.root_alignment != 0 && m.root_alignment % element != 0))
+        return false;
+    }
+  }
+  return true;
 }
 // llmp.gdn.step: 128-wide heads, up to kGatedDeltaNetLanesTokens tokens.
 bool AcceptsGdnStep(const ex::CapabilityQuery& q) {
@@ -3164,7 +3200,7 @@ const std::array kEntries = {
     Entry{kGdnConvName, Cap(F(FusedKind::kGdnConv), kGdnConvRules, &AcceptsGdnConv, true),
           "; selectable for the build's SASS architectures: heads of 128, a kernel of 4"},
     Entry{kGdnHistoryName, Cap(F(FusedKind::kGdnHistory), kRowsRules, &AcceptsGdnHistory, true),
-          kBuilt},
+          "; positive representable F32/BF16 rows and U32 taps; old history for short chunks"},
     Entry{kGdnStepName, Cap(F(FusedKind::kGdnStep), kGatedDeltaRules, &AcceptsGdnStep, false),
           "; selectable for the build's SASS architectures: heads of 128, up to 16 tokens"},
     Entry{kGdnGatesName, Cap(F(FusedKind::kGdnGates), kHcNormRules, &AcceptsGdnGates, true),

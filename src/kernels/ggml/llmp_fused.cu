@@ -870,6 +870,22 @@ __global__ void GdnHistoryKernel(const T* __restrict__ x, const float* __restric
   }
 }
 
+// The same copy for geometry beyond the original signed-int launch/index
+// domain. Grid-stride channels cap physical launch dimensions, not model size.
+template <typename T>
+__global__ void GdnHistoryWideKernel(const T* __restrict__ x, const float* __restrict__ history,
+                                     float* __restrict__ out, std::uint64_t channels,
+                                     std::uint64_t rows, std::uint64_t taps) {
+  const auto first = std::uint64_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  const auto step = std::uint64_t{gridDim.x} * blockDim.x;
+  for (auto c = first; c < channels; c += step) {
+    for (std::uint64_t j = 0; j < taps; ++j) {
+      const auto i = rows + j;  // Both packed objects fit signed byte offsets.
+      out[c * taps + j] = i < taps ? history[c * taps + i] : Load(x + (i - taps) * channels + c);
+    }
+  }
+}
+
 // The fast path's hyper-connections (llmp_ops.h llmp.hc.prep, .lo and
 // .mix_bf16): not GGML's order of operations, so not bit for bit.
 
@@ -1863,19 +1879,29 @@ std::expected<void, KernelFailure> RunGdnHistory(LaunchContext& launch, ggml_ten
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
     const ggml_tensor* x = node->src[0];
-    const int channels = static_cast<int>(x->ne[0]);
-    const int t = static_cast<int>(x->ne[1]);
-    const int taps = LlmpOpInt(node, 0);
+    const auto channels = static_cast<std::uint64_t>(x->ne[0]);
+    const auto rows = static_cast<std::uint64_t>(x->ne[1]);
+    const auto taps = GdnHistoryTaps(node);
     auto* out = static_cast<float*>(node->data);
     const auto* history =
         node->src[1] != nullptr ? static_cast<const float*>(node->src[1]->data) : nullptr;
-    if (x->type == GGML_TYPE_BF16) {
-      GdnHistoryKernel<<<Blocks(channels, kThreads), kThreads, 0, context.stream()>>>(
-          static_cast<const nv_bfloat16*>(x->data), history, out, channels, t, taps);
-    } else {
-      GdnHistoryKernel<<<Blocks(channels, kThreads), kThreads, 0, context.stream()>>>(
-          static_cast<const float*>(x->data), history, out, channels, t, taps);
-    }
+    const auto run = [&](const auto* input) {
+      if (GdnHistoryNarrowIndices(channels, rows, taps)) {
+        // Preserve the qualified body and launch throughout their safe index domain.
+        GdnHistoryKernel<<<Blocks(static_cast<int>(channels), kThreads), kThreads, 0,
+                           context.stream()>>>(input, history, out, static_cast<int>(channels),
+                                               static_cast<int>(rows), static_cast<int>(taps));
+      } else {
+        const auto blocks = static_cast<unsigned>(
+            std::min((channels + kThreads - 1) / kThreads, std::uint64_t{65535}));
+        GdnHistoryWideKernel<<<blocks, kThreads, 0, context.stream()>>>(input, history, out,
+                                                                        channels, rows, taps);
+      }
+    };
+    if (x->type == GGML_TYPE_BF16)
+      run(static_cast<const nv_bfloat16*>(x->data));
+    else
+      run(static_cast<const float*>(x->data));
   });
 }
 

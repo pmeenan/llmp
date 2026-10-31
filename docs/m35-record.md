@@ -62,6 +62,7 @@ The regressions F10b's final checks found are fixed or explained by F15
 | **U7a** Shared selected-product row layouts (2026-10-30) | [Results and provenance](experiments/selected-product-rows/README.md) | Checked disjoint row permutations replace packed-row restrictions without changing original physical weight parts. Capability-owned output-A encoding admission replaces the matcher whitelist; the qualified Q8 fused kernel stays unchanged. All 21 focused controls, six legacy triplets and independent whole-source review pass. Whole-weight regrouping and generalized fused output-A remain open. Both Spark native builds, 4,082 shared and 168 affected-model checks pass. |
 | **U7a** Common-MMA owner attention (2026-10-30) | [Results and provenance](experiments/owner-attention-capability/README.md) | A named shared variant supports additional compiled head sizes and actual KV geometry with funded masks/fixups and stable F32 softcaps. All 16 focused identities and 464 numerical comparisons pass after the reviewed arithmetic repair. All eight final legacy case medians pass; the registered Gemma2 C4 operation comparison has median ratio 0.857840. Runtime head sizes and dynamic carriers remain open; no whole-model speed claim. Both Spark native builds, 4,082 shared and 168 affected-model checks pass. |
 | **U7a** QSA preparation/pooling (2026-10-30) | [Results and provenance](experiments/qsa-preparation/RESULTS.md) | Named streaming recipes remove preparation/pooling width, rotation-span and ratio whitelists within checked indexing and storage, preserving qualified kernels and typed owner contracts. The pre-review candidate passed native build, 12 focused CTest identities and all 18 legacy triplets (ratios 0.976391–1.015498, maximum movement 3.15550%). Review repairs for contiguous pool weights and wide RMS accumulation pass a fresh native build and 13 focused identities; independent repair review and merged checks pass. No new-shape throughput, model-speed or attention-head claim ([results](experiments/qsa-preparation/RESULTS.md)). Both Spark native builds, 4,082 shared and 168 affected-model checks pass. |
+| **U7a** GDN history (2026-10-30) | [Results and provenance](experiments/gdn-history/RESULTS.md) | Shared storage/index proof removes the eight-tap whitelist, retains the qualified launch and authenticates wide history closures without relaxing other actual consumers. Nine distinct focused CTests pass after the nested-ancestry review repair, containing 18 logical and 12 selected production geometry/encoding combinations, two-owner stores/replay, funding/refusals and a real BF16 U64-tail probe. Four legacy regression cases pass (ratios 0.987039–1.009573; one permitted drift repeat). Independent repair review closes the ancestry finding; merged model gates pass; no wide-throughput or model-speed claim. Both Spark native builds, 4,082 shared and 168 affected-model checks pass. |
 | **U7d** Quantized KV head size 128 (2026-10-30) | `ba9e9ec3` | Native Q8_0/Q4_0 vector kernels, softcap and blocked-state primitive fallback replace the D128 refusal. Layout, byte and launch-grid bounds are checked before binding. Synthetic NMSE stays below 5e-4; native/upstream GPU-work ratios stay below 1.063. Encoded payload is 53.125%/28.125% of F16, but both quantized paths are slower than the F16 vector control. Q8 remains default-off per alias; Q4 is kernel-only; no model-quality qualification. |
 | **U7d** Dense MXFP8 import-time scale atoms (2026-10-30) | `34f1fe9d` | Whole atoms are prepared losslessly at import, excluding paged row tables; partial atoms stay split. The prospective C1/C2/C4 plain/MTP comparison passes all twelve phase bounds, exact semantic/work controls and integrated native/shared/model checks. Executed target prefill removes 312 bulk swizzles; no activation or resident-weight reduction is demonstrated, and catalog boundary occupancy grows by 2.5–8.8 MB. Original operator and repair screens remain failed; adoption is the separately registered D-085 product tradeoff, not general speed or peak-memory qualification. |
 | **U7d** Packed Q1_0 / IQ1_M device coverage (2026-10-30) | `45927a4` | Shared packed products, same-format GLU, grouped experts and row gathers preserve source blocks. IQ1_M uses F32 throughout and declares no F16 MMA; Q1_0 retains its qualified F16 arithmetic plus F32 alternatives. Native storage identities and consumed-byte grouped bounds support tightly packed experts. All 70 focused tests and the single registered informational screen pass on Spark B; main's two native builds, exact 4,060 shared coverage and 80 affected-model checks pass. Transient prefill expansion and checkpoint/quality/speed qualification remain open. |
@@ -92,6 +93,32 @@ timeout/resume batches on both Sparks and a corrected joined-MTP fixture on
 `spark`. All pass without skips. Changed-source formatting, boundaries and
 the 2,646-file REUSE/header check pass. Independent review and challenge are
 clean; the two fixture corrections were checked by main.
+
+Merged row-layout/QSA-preparation/owner-attention/history verification
+(2026-10-30): both Spark native builds pass on the final source; 4,082 unique
+shared checks (3,572 CPU on `spark-b`, 255 GPU on each Spark), 168 affected-model
+checks across six bounded exclusive jobs, and 278 scoped x86 CPU controls pass,
+with no skips. Independent whole-source reviews and their targeted repair
+followups close all findings. The model selection adds the touched Gemma areas
+to the preceding dense/Qwen3.8/DeepSeek union; it is not an all-model sweep.
+Changed-source formatting, pinned REUSE, the 2,697-file header check and the
+750-file portability check pass under `hostlock shared`.
+
+The initial portable/shared runs exposed three obsolete selection assertions:
+PLE’s nine-tap F32 history now uses the shared copy, and two synthetic joined
+Gemma4 prefill fixtures now select common MMA. Main checked the stronger
+state/recipe/geometry assertions; no production code or bound changed. The
+final CPU set is rerun in full. The GPU results predate these two test-file
+repairs; each host’s final full native rebuild proves all 37 GPU executables
+byte-identical before/after, so those passing results remain applicable.
+This is neither a GPU rerun after repair nor cross-host binary identity.
+Both final CTest inventories have 4,330 entries and SHA-256
+`3e59b0b4bb6a094f4422ff244c9cad4044107dc572e520dfae64614cc97612f3`;
+the 41-input final source manifest is
+`df61ea3ddca875710e094d7c55d12e7480fde1b29112a8883852a454f2575d53`.
+Initial failures, source/binary manifests, positive supervisor waits and exact
+XML audits remain outside Git under `/tmp/llmp-m35-orchestrator-W5cvJM` until
+milestone closeout. M3.5 and U7 remain open.
 
 Shared prompt-completion publication (`7e34a9e3`, 2026-10-30) now keeps the chosen token
 inside its prompt session until direct generation handoff. Scalar, joined and
