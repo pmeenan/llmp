@@ -1,15 +1,20 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 
 #include "base/bytes.h"
 #include "common.cuh"
+#include "dequantize.cuh"
 #include "kernels/ggml/dsv4_ds4_product_raw.h"
 #include "kernels/ggml/dsv4_outa.h"
 #include "kernels/ggml/ggml_support.h"
@@ -70,6 +75,125 @@ bool WorkspaceOverlaps(const LaunchContext& launch, const ggml_tensor* node) {
   return false;
 }
 
+__device__ __forceinline__ float WarpSum(float x) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    x += __shfl_xor_sync(0xffffffffu, x, offset, 32);
+  }
+  return x;
+}
+
+template <ggml_type kType>
+__device__ __forceinline__ float QRowValue(const void* row, int j) {
+  if constexpr (kType == GGML_TYPE_F32) {
+    return static_cast<const float*>(row)[j];
+  } else if constexpr (kType == GGML_TYPE_F16) {
+    return __half2float(static_cast<const half*>(row)[j]);
+  } else if constexpr (kType == GGML_TYPE_BF16) {
+    return __bfloat162float(static_cast<const __nv_bfloat16*>(row)[j]);
+  } else {
+    const int ib = j / 32;
+    const int within = j % 32;
+    if constexpr (kType == GGML_TYPE_IQ4_NL) {
+      const auto* b = static_cast<const block_iq4_nl*>(row) + ib;
+      const std::uint8_t q = b->qs[within % 16];
+      return __half2float(b->d) * static_cast<float>(kvalues_iq4nl[within < 16 ? q & 0xf : q >> 4]);
+    } else if constexpr (kType == GGML_TYPE_Q8_0) {
+      float2 v;
+      dequantize_q8_0(row, ib, within & ~1, v);
+      return (within & 1) == 0 ? v.x : v.y;
+    } else {
+      float2 v;
+      if constexpr (kType == GGML_TYPE_Q4_0) {
+        dequantize_q4_0(row, ib, within % 16, v);
+      } else if constexpr (kType == GGML_TYPE_Q4_1) {
+        dequantize_q4_1(row, ib, within % 16, v);
+      } else if constexpr (kType == GGML_TYPE_Q5_0) {
+        dequantize_q5_0(row, ib, within % 16, v);
+      } else {
+        dequantize_q5_1(row, ib, within % 16, v);
+      }
+      return within < 16 ? v.x : v.y;
+    }
+  }
+}
+
+template <ggml_type kType>
+__global__ void OutAGenericKernel(const void* __restrict__ w_data, std::uint64_t w_nb1,
+                                  std::uint64_t w_nb2, const float* __restrict__ heads,
+                                  const std::int32_t* __restrict__ positions,
+                                  float* __restrict__ low, std::uint64_t per, std::uint64_t o_rank,
+                                  std::uint64_t groups, std::uint64_t head_dim,
+                                  std::uint64_t heads_count, std::uint64_t rows,
+                                  std::uint64_t padded_rows, std::uint32_t p_dims,
+                                  std::uint32_t p_offset, float p_base, float p_scale,
+                                  float p_extension, float corr0, float corr1, float mscale_ext) {
+  const std::uint64_t out_cols = o_rank * groups;
+  const std::uint64_t total_items = padded_rows * out_cols;
+  const std::uint64_t warp_id =
+      (static_cast<std::uint64_t>(blockIdx.x) * (blockDim.x / 32)) + (threadIdx.x / 32);
+  const std::uint64_t total_warps = static_cast<std::uint64_t>(gridDim.x) * (blockDim.x / 32);
+  const unsigned int lane = threadIdx.x & 31;
+  const std::uint64_t heads_per_group = per / head_dim;
+
+  for (std::uint64_t idx = warp_id; idx < total_items; idx += total_warps) {
+    const std::uint64_t row = idx / out_cols;
+    const std::uint64_t out_col = idx % out_cols;
+
+    if (row >= rows) {
+      if (lane == 0) {
+        low[idx] = 0.0f;
+      }
+      continue;
+    }
+
+    const std::uint64_t g = out_col / o_rank;
+    const std::uint64_t col = out_col % o_rank;
+    const auto* row_ptr = static_cast<const char*>(w_data) + (col * w_nb1 + g * w_nb2);
+    const std::int32_t pos_t = positions[row];
+
+    float acc = 0.0f;
+    for (std::uint64_t k = lane; k < per; k += 32) {
+      const std::uint64_t sub_h = k / head_dim;
+      const std::uint64_t hd = k % head_dim;
+      const std::uint64_t h = g * heads_per_group + sub_h;
+
+      const float* head_ptr = heads + ((row * heads_count + h) * head_dim);
+      float rot_x = 0.0f;
+      if (hd < p_offset) {
+        rot_x = head_ptr[hd];
+      } else {
+        const std::uint32_t rel = static_cast<std::uint32_t>(hd) - p_offset;
+        const std::uint32_t i = rel & ~1u;
+        const std::uint32_t pair_base = p_offset + i;
+        const float f0 = head_ptr[pair_base];
+        const float f1 = head_ptr[pair_base + 1];
+        const float theta_extrap =
+            static_cast<float>(pos_t) *
+            powf(p_base, -static_cast<float>(i) / static_cast<float>(p_dims));
+        const float theta_interp = p_scale * theta_extrap;
+        float theta = theta_interp;
+        if (p_extension != 0.0f) {
+          const float y = (static_cast<float>(i / 2) - corr0) / fmaxf(0.001f, corr1 - corr0);
+          const float ramp = (1.0f - fminf(1.0f, fmaxf(0.0f, y))) * p_extension;
+          theta = theta_interp * (1.0f - ramp) + theta_extrap * ramp;
+        }
+        const float c = cosf(theta) * mscale_ext;
+        const float s = -sinf(theta) * mscale_ext;
+        rot_x = (rel & 1u) == 0 ? __fmaf_rn(c, f0, -__fmul_rn(s, f1))
+                                : __fmaf_rn(s, f0, __fmul_rn(c, f1));
+      }
+      const float w_val = QRowValue<kType>(row_ptr, static_cast<int>(k));
+      acc += w_val * rot_x;
+    }
+
+    acc = WarpSum(acc);
+    if (lane == 0) {
+      low[idx] = acc;
+    }
+  }
+}
+
 }  // namespace
 
 bool Dsv4OutASupported(const LaunchContext& launch) {
@@ -82,54 +206,159 @@ bool Dsv4OutASupported(const LaunchContext& launch) {
 std::expected<std::uint64_t, KernelFailure> PlanDsv4OutA(const LaunchContext& launch,
                                                          const ggml_tensor* node) {
   if (auto checked = CheckDsv4OutA(node); !checked) return std::unexpected(checked.error());
-  if (!Dsv4OutASupported(launch))
-    return detail::Rejected("DeepSeek staged output-A is measured only on GB10");
-  return kScratch;
+  const auto p = Dsv4OutAParamsOf(node);
+  if (Dsv4OutALegacy(node->src[0], node->src[1], node->src[2], p) && detail::Aligned(node, 16) &&
+      Dsv4OutASupported(launch)) {
+    return kScratch;
+  }
+  const auto& info = ggml_cuda_info();
+  if (launch.device() < 0 || launch.device() >= info.device_count ||
+      info.devices[launch.device()].warp_size != 32) {
+    return detail::Rejected("generic output-A requires 32-thread warps");
+  }
+  return 0;
 }
 
 std::expected<void, KernelFailure> RunDsv4OutA(LaunchContext& launch, ggml_tensor* node,
                                                bool fast_pack) {
   auto planned = PlanDsv4OutA(launch, node);
   if (!planned) return std::unexpected(planned.error());
-  if (WorkspaceOverlaps(launch, node))
-    return detail::Rejected("DeepSeek output-A scratch overlaps an operand");
   const auto p = Dsv4OutAParamsOf(node);
-  const ds4_product::Rope rope = {
-      .positions = static_cast<const std::int32_t*>(node->src[2]->data),
-      .original_context = static_cast<std::uint32_t>(p.original_context),
-      .rotary = 64,
-      .base = p.base,
-      .scale = p.scale,
-      .extension = p.extension,
-      .attention = p.attention,
-      .beta_fast = p.beta_fast,
-      .beta_slow = p.beta_slow,
-      .inverse = true};
-  return launch.Run(base::Bytes(*planned), [node, rope, fast_pack](auto& context) {
-    ggml_cuda_pool_alloc<std::byte> scratch(context.pool(), static_cast<std::size_t>(kScratch));
-    auto* bytes = scratch.get();
-    auto* scales = reinterpret_cast<std::uint16_t*>(bytes);
-    auto* codes = reinterpret_cast<std::int8_t*>(bytes + kScales);
-    auto* table = bytes + kScales + kCodes;
-    if (fast_pack) {
-      PackOutAFast<<<static_cast<unsigned>(((kBlocks * 17) + 255) / 256), 256, 0,
-                     context.stream()>>>(static_cast<const std::uint16_t*>(node->src[0]->data),
-                                         scales, reinterpret_cast<std::uint16_t*>(codes));
-    } else {
-      PackOutA<<<static_cast<unsigned>((kBlocks + 255) / 256), 256, 0, context.stream()>>>(
-          static_cast<const std::uint16_t*>(node->src[0]->data), scales, codes);
+  if (Dsv4OutALegacy(node->src[0], node->src[1], node->src[2], p) && detail::Aligned(node, 16) &&
+      Dsv4OutASupported(launch)) {
+    if (WorkspaceOverlaps(launch, node))
+      return detail::Rejected("DeepSeek output-A scratch overlaps an operand");
+    const ds4_product::Rope rope = {
+        .positions = static_cast<const std::int32_t*>(node->src[2]->data),
+        .original_context = static_cast<std::uint32_t>(p.original_context),
+        .rotary = 64,
+        .base = p.base,
+        .scale = p.scale,
+        .extension = p.extension,
+        .attention = p.attention,
+        .beta_fast = p.beta_fast,
+        .beta_slow = p.beta_slow,
+        .inverse = true};
+    return launch.Run(base::Bytes(*planned), [node, rope, fast_pack](auto& context) {
+      ggml_cuda_pool_alloc<std::byte> scratch(context.pool(), static_cast<std::size_t>(kScratch));
+      auto* bytes = scratch.get();
+      auto* scales = reinterpret_cast<std::uint16_t*>(bytes);
+      auto* codes = reinterpret_cast<std::int8_t*>(bytes + kScales);
+      auto* table = bytes + kScales + kCodes;
+      if (fast_pack) {
+        PackOutAFast<<<static_cast<unsigned>(((kBlocks * 17) + 255) / 256), 256, 0,
+                       context.stream()>>>(static_cast<const std::uint16_t*>(node->src[0]->data),
+                                           scales, reinterpret_cast<std::uint16_t*>(codes));
+      } else {
+        PackOutA<<<static_cast<unsigned>((kBlocks + 255) / 256), 256, 0, context.stream()>>>(
+            static_cast<const std::uint16_t*>(node->src[0]->data), scales, codes);
+      }
+      CUDA_CHECK(cudaGetLastError());
+      if (internal::CudaErrorPending()) return;
+      const auto rows = static_cast<std::uint32_t>(node->src[1]->ne[2]);
+      CUDA_CHECK(ds4_product::OutA(scales, codes, static_cast<const float*>(node->src[1]->data),
+                                   static_cast<float*>(node->data), table, nullptr, rows, rope,
+                                   context.stream()));
+    });
+  }
+
+  std::array<float, 2> corr{};
+  if (p.extension != 0.0f) {
+    ggml_rope_yarn_corr_dims(static_cast<int>(p.dims), p.original_context, p.base, p.beta_fast,
+                             p.beta_slow, corr.data());
+  }
+  const float corr0 = corr[0];
+  const float corr1 = corr[1];
+  const float mscale_ext =
+      (p.extension != 0.0f) ? p.attention * (1.0f + 0.1f * logf(1.0f / p.scale)) : p.attention;
+
+  const auto* w = node->src[0];
+  const auto* x = node->src[1];
+  const auto* pos = node->src[2];
+
+  const void* w_data = w->data;
+  const std::uint64_t w_nb1 = w->nb[1];
+  const std::uint64_t w_nb2 = w->nb[2];
+  const auto* heads = static_cast<const float*>(x->data);
+  const auto* positions = static_cast<const std::int32_t*>(pos->data);
+  auto* low = static_cast<float*>(node->data);
+
+  const auto per = static_cast<std::uint64_t>(w->ne[0]);
+  const auto o_rank = static_cast<std::uint64_t>(w->ne[1]);
+  const auto groups = static_cast<std::uint64_t>(w->ne[2]);
+  const auto head_dim = static_cast<std::uint64_t>(x->ne[0]);
+  const auto heads_count = static_cast<std::uint64_t>(x->ne[1]);
+  const auto rows = static_cast<std::uint64_t>(x->ne[2]);
+  const auto padded_rows = static_cast<std::uint64_t>(node->ne[1]);
+
+  const std::uint64_t out_cols = o_rank * groups;
+  const std::uint64_t total_items = padded_rows * out_cols;
+  const unsigned blocks = static_cast<unsigned>(
+      std::clamp((total_items + 7) / 8, std::uint64_t{1}, std::uint64_t{65535}));
+
+  const auto w_type = w->type;
+
+  return launch.Run(base::Bytes(0), [=](auto& context) {
+    auto stream = context.stream();
+    switch (w_type) {
+      case GGML_TYPE_F32:
+        OutAGenericKernel<GGML_TYPE_F32><<<blocks, 256, 0, stream>>>(
+            w_data, w_nb1, w_nb2, heads, positions, low, per, o_rank, groups, head_dim, heads_count,
+            rows, padded_rows, p.dims, p.offset, p.base, p.scale, p.extension, corr0, corr1,
+            mscale_ext);
+        break;
+      case GGML_TYPE_F16:
+        OutAGenericKernel<GGML_TYPE_F16><<<blocks, 256, 0, stream>>>(
+            w_data, w_nb1, w_nb2, heads, positions, low, per, o_rank, groups, head_dim, heads_count,
+            rows, padded_rows, p.dims, p.offset, p.base, p.scale, p.extension, corr0, corr1,
+            mscale_ext);
+        break;
+      case GGML_TYPE_BF16:
+        OutAGenericKernel<GGML_TYPE_BF16><<<blocks, 256, 0, stream>>>(
+            w_data, w_nb1, w_nb2, heads, positions, low, per, o_rank, groups, head_dim, heads_count,
+            rows, padded_rows, p.dims, p.offset, p.base, p.scale, p.extension, corr0, corr1,
+            mscale_ext);
+        break;
+      case GGML_TYPE_Q8_0:
+        OutAGenericKernel<GGML_TYPE_Q8_0><<<blocks, 256, 0, stream>>>(
+            w_data, w_nb1, w_nb2, heads, positions, low, per, o_rank, groups, head_dim, heads_count,
+            rows, padded_rows, p.dims, p.offset, p.base, p.scale, p.extension, corr0, corr1,
+            mscale_ext);
+        break;
+      case GGML_TYPE_Q4_0:
+        OutAGenericKernel<GGML_TYPE_Q4_0><<<blocks, 256, 0, stream>>>(
+            w_data, w_nb1, w_nb2, heads, positions, low, per, o_rank, groups, head_dim, heads_count,
+            rows, padded_rows, p.dims, p.offset, p.base, p.scale, p.extension, corr0, corr1,
+            mscale_ext);
+        break;
+      case GGML_TYPE_Q4_1:
+        OutAGenericKernel<GGML_TYPE_Q4_1><<<blocks, 256, 0, stream>>>(
+            w_data, w_nb1, w_nb2, heads, positions, low, per, o_rank, groups, head_dim, heads_count,
+            rows, padded_rows, p.dims, p.offset, p.base, p.scale, p.extension, corr0, corr1,
+            mscale_ext);
+        break;
+      case GGML_TYPE_Q5_0:
+        OutAGenericKernel<GGML_TYPE_Q5_0><<<blocks, 256, 0, stream>>>(
+            w_data, w_nb1, w_nb2, heads, positions, low, per, o_rank, groups, head_dim, heads_count,
+            rows, padded_rows, p.dims, p.offset, p.base, p.scale, p.extension, corr0, corr1,
+            mscale_ext);
+        break;
+      case GGML_TYPE_Q5_1:
+        OutAGenericKernel<GGML_TYPE_Q5_1><<<blocks, 256, 0, stream>>>(
+            w_data, w_nb1, w_nb2, heads, positions, low, per, o_rank, groups, head_dim, heads_count,
+            rows, padded_rows, p.dims, p.offset, p.base, p.scale, p.extension, corr0, corr1,
+            mscale_ext);
+        break;
+      case GGML_TYPE_IQ4_NL:
+        OutAGenericKernel<GGML_TYPE_IQ4_NL><<<blocks, 256, 0, stream>>>(
+            w_data, w_nb1, w_nb2, heads, positions, low, per, o_rank, groups, head_dim, heads_count,
+            rows, padded_rows, p.dims, p.offset, p.base, p.scale, p.extension, corr0, corr1,
+            mscale_ext);
+        break;
+      default:
+        break;
     }
     CUDA_CHECK(cudaGetLastError());
-    if (internal::CudaErrorPending()) return;
-    // The borrowed core queues table zero/preparation and the full canonical
-    // product on this provider-owned stream. No output-B or D4 emission. Its
-    // table holds the rows rounded up to 128 (kTable: 4,096, the most), and
-    // it stores whole 16-row tiles, which the output's rows hold
-    // (Dsv4OutARows).
-    const auto rows = static_cast<std::uint32_t>(node->src[1]->ne[2]);
-    CUDA_CHECK(ds4_product::OutA(scales, codes, static_cast<const float*>(node->src[1]->data),
-                                 static_cast<float*>(node->data), table, nullptr, rows, rope,
-                                 context.stream()));
   });
 }
 

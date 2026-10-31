@@ -3106,12 +3106,22 @@ ggml_tensor* Dsv4HcNormF16(ggml_context* context, ggml_tensor* flat, float eps, 
 
 ggml_tensor* Dsv4OutA(ggml_context* context, ggml_tensor* weights, ggml_tensor* heads,
                       ggml_tensor* positions, const Dsv4OutAParams& params) {
-  static_assert(sizeof(params) == 28 && kEpsOffset + sizeof(params) <= GGML_MAX_OP_PARAMS);
-  // The core stores whole 16-row tiles: the output holds the rows rounded up.
-  ggml_tensor* node = Custom(context, GGML_TYPE_F32, {8192, Dsv4OutARows(heads->ne[2]), 1, 1},
+  constexpr auto offset = GGML_MAX_OP_PARAMS - sizeof(Dsv4OutAParams);
+  static_assert(sizeof(Dsv4OutAParams) == 36 && sizeof(LlmpCustomParams) <= offset);
+  if (!Dsv4OutAFits(weights, heads, positions, params)) return nullptr;
+  const std::int64_t out_cols = weights->ne[1] * weights->ne[2];
+  ggml_tensor* node = Custom(context, GGML_TYPE_F32, {out_cols, Dsv4OutARows(heads->ne[2]), 1, 1},
                              {weights, heads, positions}, kTagDsv4OutA.data());
-  std::memcpy(reinterpret_cast<char*>(node->op_params) + kEpsOffset, &params, sizeof(params));
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + offset, &params, sizeof(params));
   return node;
+}
+
+Dsv4OutAParams Dsv4OutAParamsOf(const ggml_tensor* node) {
+  constexpr auto offset = GGML_MAX_OP_PARAMS - sizeof(Dsv4OutAParams);
+  static_assert(sizeof(LlmpCustomParams) <= offset);
+  Dsv4OutAParams params{};
+  std::memcpy(&params, reinterpret_cast<const char*>(node->op_params) + offset, sizeof(params));
+  return params;
 }
 
 bool Dsv4HcMixWeightType(ggml_type type) {

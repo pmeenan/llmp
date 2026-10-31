@@ -675,8 +675,17 @@ D-122).
         `kRmsNormMulRope` lowering with `Dsv4QHeadLegacy`, and adds post-`Bind()`
         validator enforcement for MoE router/GLU/combine and DSV4 route/combine.
         All 409 focused CPU and GPU tests pass on `spark`; U7a remains open.
-        Remaining kernels: fused output-A encodings,
-        owner-attention dynamic carriers and runtime head sizes; rename the
+        The [fused output-A shapes and encodings slice](experiments/dsv4-outa-capability/README.md)
+        (`dsv4_outa`) removes the hardcoded model-dimension literals from
+        `AcceptsDsv4OutA`, lowering, and written byte tracking, admits 9 weight
+        encodings (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`,
+        `IQ4_NL`), enables direct reshaping of 2D row-addressable multipart
+        weights in `DecomposeInverseRopeGroupedMatMul`, preserves the qualified
+        `ds4_product::OutA` launch for legacy DeepSeek shapes on GB10, and adds
+        a zero-scratch generic CUDA kernel. All 294 focused tests pass; U7a
+        remains open.
+        Remaining kernels: owner-attention dynamic carriers and runtime head
+        sizes; rename the
         family-named kernel files and implementation IDs.
       - **U7b:** a boundary-style lint rejecting model-dimension literals
         in `capabilities.cc`, `lower.cc` and kernel sources (an allowlist

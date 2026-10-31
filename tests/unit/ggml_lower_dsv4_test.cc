@@ -2141,6 +2141,7 @@ TEST(GgmlLowerDsv4Test, OutARequiresItsKernelGeometryAndTailRotation) {
         const std::array<ex::OperandFormat, 4> operands{
             {{.operand = 0,
               .encoding = Encoding::kQ8_0,
+              .layout = llmp::format::Layout::kGgmlBlocks,
               .ne = grouped ? std::array<std::uint64_t, 4>{per, 1024, 8, 1}
                             : std::array<std::uint64_t, 4>{per, 8192, 1, 1}},
              {.operand = 1, .encoding = Encoding::kF32, .ne = {512, 64, 64, 1}},
@@ -2148,9 +2149,94 @@ TEST(GgmlLowerDsv4Test, OutARequiresItsKernelGeometryAndTailRotation) {
              {.operand = ex::kOutputOperand, .encoding = Encoding::kF32, .ne = {8192, 64, 1, 1}}}};
         const ex::CapabilityQuery query{
             .op = capability->op, .operands = operands, .arch = 121, .params = raw};
-        EXPECT_EQ(capability->accepts(query), per == 4096 && offset == 448);
+        EXPECT_EQ(capability->accepts(query), offset == 448 && (!grouped || per == 4096));
       }
     }
+  }
+}
+
+TEST(GgmlLowerDsv4Test, OutAAcceptsGeneralShapesAndWeightEncodings) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  const auto* capability = kg::CapabilityOf(kg::kDsv4OutAFastPackName);
+  ASSERT_NE(capability, nullptr);
+  const std::array encodings = {Encoding::kF32,  Encoding::kF16,  Encoding::kBF16,
+                                Encoding::kQ8_0, Encoding::kQ4_0, Encoding::kQ4_1,
+                                Encoding::kQ5_0, Encoding::kQ5_1, Encoding::kIQ4_NL};
+
+  for (const auto enc : encodings) {
+    const bool is_float = enc == Encoding::kF32 || enc == Encoding::kF16 || enc == Encoding::kBF16;
+    const auto layout = is_float ? Layout::kDense : Layout::kGgmlBlocks;
+    ir::RopeParams p{
+        .inverse = true, .dims = 32, .offset = 32, .base = 10000, .scale = 1, .attn_factor = 1};
+    const auto raw = ir::ToBytes(p);
+    const std::array<ex::OperandFormat, 4> operands{
+        {{.operand = 0, .encoding = enc, .layout = layout, .ne = {128, 32, 4, 1}},
+         {.operand = 1, .encoding = Encoding::kF32, .layout = Layout::kDense, .ne = {64, 8, 64, 1}},
+         {.operand = 2, .encoding = Encoding::kI32, .layout = Layout::kDense, .ne = {64, 1, 1, 1}},
+         {.operand = ex::kOutputOperand,
+          .encoding = Encoding::kF32,
+          .layout = Layout::kDense,
+          .ne = {128, 64, 1, 1}}}};
+    const ex::CapabilityQuery query{
+        .op = capability->op, .operands = operands, .arch = 121, .params = raw};
+    EXPECT_TRUE(capability->accepts(query)) << static_cast<int>(enc);
+  }
+
+  // Refusals on mismatched geometry or parameters:
+  {
+    // offset != head_dim - dims
+    ir::RopeParams p{.inverse = true, .dims = 32, .offset = 16, .base = 10000};
+    const auto raw = ir::ToBytes(p);
+    const std::array<ex::OperandFormat, 4> operands{
+        {{.operand = 0,
+          .encoding = Encoding::kQ8_0,
+          .layout = Layout::kGgmlBlocks,
+          .ne = {128, 32, 4, 1}},
+         {.operand = 1, .encoding = Encoding::kF32, .layout = Layout::kDense, .ne = {64, 8, 64, 1}},
+         {.operand = 2, .encoding = Encoding::kI32, .layout = Layout::kDense, .ne = {64, 1, 1, 1}},
+         {.operand = ex::kOutputOperand,
+          .encoding = Encoding::kF32,
+          .layout = Layout::kDense,
+          .ne = {128, 64, 1, 1}}}};
+    EXPECT_FALSE(capability->accepts(
+        {.op = capability->op, .operands = operands, .arch = 121, .params = raw}));
+  }
+  {
+    // odd dims
+    ir::RopeParams p{.inverse = true, .dims = 31, .offset = 33, .base = 10000};
+    const auto raw = ir::ToBytes(p);
+    const std::array<ex::OperandFormat, 4> operands{
+        {{.operand = 0,
+          .encoding = Encoding::kQ8_0,
+          .layout = Layout::kGgmlBlocks,
+          .ne = {128, 32, 4, 1}},
+         {.operand = 1, .encoding = Encoding::kF32, .layout = Layout::kDense, .ne = {64, 8, 64, 1}},
+         {.operand = 2, .encoding = Encoding::kI32, .layout = Layout::kDense, .ne = {64, 1, 1, 1}},
+         {.operand = ex::kOutputOperand,
+          .encoding = Encoding::kF32,
+          .layout = Layout::kDense,
+          .ne = {128, 64, 1, 1}}}};
+    EXPECT_FALSE(capability->accepts(
+        {.op = capability->op, .operands = operands, .arch = 121, .params = raw}));
+  }
+  {
+    // quantized weight not multiple of 32
+    ir::RopeParams p{.inverse = true, .dims = 24, .offset = 24, .base = 10000};
+    const auto raw = ir::ToBytes(p);
+    const std::array<ex::OperandFormat, 4> operands{
+        {{.operand = 0,
+          .encoding = Encoding::kQ8_0,
+          .layout = Layout::kGgmlBlocks,
+          .ne = {48, 32, 4, 1}},
+         {.operand = 1, .encoding = Encoding::kF32, .layout = Layout::kDense, .ne = {48, 4, 64, 1}},
+         {.operand = 2, .encoding = Encoding::kI32, .layout = Layout::kDense, .ne = {64, 1, 1, 1}},
+         {.operand = ex::kOutputOperand,
+          .encoding = Encoding::kF32,
+          .layout = Layout::kDense,
+          .ne = {128, 64, 1, 1}}}};
+    EXPECT_FALSE(capability->accepts(
+        {.op = capability->op, .operands = operands, .arch = 121, .params = raw}));
   }
 }
 
@@ -2201,7 +2287,7 @@ TEST(GgmlLowerDsv4Test, OutAFusionKeepsUnsupportedShapesAndFrequenciesPrimitive)
     auto plan = pl::Plan(step.graph.Clone(), registry, {.device_class = "sm_121", .arch = 121},
                          policy, {.staged = staged, .written = kg::WrittenBytes, .shape = &shape});
     ASSERT_TRUE(plan) << plan.error().detail;
-    const bool supported = variant == 0 || variant == 4;
+    const bool supported = variant == 0 || variant == 1 || variant == 4;
     EXPECT_EQ(plan->applied.empty(), !supported);
     if (!supported) {
       EXPECT_TRUE(std::ranges::any_of(plan->graph.nodes(), [](const auto& node) {

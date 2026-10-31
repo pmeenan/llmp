@@ -148,6 +148,38 @@ void ExpectSameBytes(const std::vector<T>& got, const std::vector<T>& want,
                 << " values differ, the first at " << first;
 }
 
+std::vector<std::uint8_t> QuantizeWeights(ggml_type type, std::int64_t k, std::int64_t rows,
+                                          std::uint64_t seed) {
+  const std::size_t total = static_cast<std::size_t>(k * rows);
+  std::mt19937_64 rng(seed);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  std::vector<float> source(total);
+  for (auto& v : source) v = dist(rng);
+
+  std::vector<std::uint8_t> bytes(ggml_row_size(type, k) * static_cast<std::size_t>(rows));
+  if (type == GGML_TYPE_F32) {
+    std::memcpy(bytes.data(), source.data(), bytes.size());
+    return bytes;
+  }
+  if (type == GGML_TYPE_F16) {
+    auto* dst = reinterpret_cast<ggml_fp16_t*>(bytes.data());
+    for (std::size_t i = 0; i < total; ++i) dst[i] = ggml_fp32_to_fp16(source[i]);
+    return bytes;
+  }
+  if (type == GGML_TYPE_BF16) {
+    auto* dst = reinterpret_cast<ggml_bf16_t*>(bytes.data());
+    for (std::size_t i = 0; i < total; ++i) dst[i] = ggml_fp32_to_bf16(source[i]);
+    return bytes;
+  }
+  ggml_quantize_init(type);
+  const std::vector<float> imatrix(static_cast<std::size_t>(k), 1.0f);
+  const auto* im = ggml_quantize_requires_imatrix(type) ? imatrix.data() : nullptr;
+  const std::size_t written =
+      ggml_quantize_chunk(type, source.data(), bytes.data(), 0, rows, k, im);
+  EXPECT_EQ(written, bytes.size());
+  return bytes;
+}
+
 void Launched(const std::expected<void, KernelFailure>& result, const std::string& what) {
   EXPECT_TRUE(result.has_value()) << what << ": " << (result ? "" : result.error().detail);
 }
@@ -728,6 +760,159 @@ TEST_F(Dsv4StagesTest, OutputAsCoalescedRepackGivesTheSameProduct) {
                          after.size(), cudaMemcpyDeviceToHost),
               cudaSuccess);
     EXPECT_EQ(after, guard) << what;
+  }
+}
+
+TEST_F(Dsv4StagesTest, OutAGenericShapesAndEncodingsMatchOracle) {
+  constexpr std::uint64_t per = 64;
+  constexpr std::uint64_t o_rank = 16;
+  constexpr std::uint64_t groups = 4;
+  constexpr std::uint64_t head_dim = 32;
+  constexpr std::uint64_t heads = 8;
+  constexpr std::uint32_t dims = 16;
+  constexpr std::uint32_t offset = 16;
+  constexpr std::uint64_t out_cols = o_rank * groups;
+
+  const std::array types = {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
+                            GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL,
+                            GGML_TYPE_F16,  GGML_TYPE_BF16, GGML_TYPE_F32};
+
+  for (const auto type : types) {
+    const auto w_bytes = QuantizeWeights(type, static_cast<std::int64_t>(per),
+                                         static_cast<std::int64_t>(o_rank * groups), 501);
+    for (const std::int64_t rows : {std::int64_t{64}, std::int64_t{67}}) {
+      for (const bool use_yarn : {false, true}) {
+        const std::string what =
+            std::format("type {} rows {} yarn {}", ggml_type_name(type), rows, use_yarn);
+        const kg::Dsv4OutAParams params{
+            .original_context = use_yarn ? 4096 : 0,
+            .base = 10000.0f,
+            .scale = use_yarn ? 2.0f : 1.0f,
+            .extension = use_yarn ? 1.0f : 0.0f,
+            .attention = 1.0f,
+            .beta_fast = use_yarn ? 32.0f : 0.0f,
+            .beta_slow = use_yarn ? 1.0f : 0.0f,
+            .dims = dims,
+            .offset = offset,
+        };
+
+        const auto total_heads =
+            static_cast<std::size_t>(head_dim * heads * static_cast<std::uint64_t>(rows));
+        const auto heads_f = Normal(502 + static_cast<std::uint64_t>(rows), total_heads, 0.2f);
+        std::vector<std::int32_t> positions(static_cast<std::size_t>(rows));
+        std::ranges::iota(positions, 100);
+
+        auto* w = Place(ggml_new_tensor_3d(c(), type, per, o_rank, groups), w_bytes);
+        auto* x = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, head_dim, heads, rows), heads_f);
+        auto* pos = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, rows), positions);
+
+        ASSERT_TRUE(kg::Dsv4OutAFits(w, x, pos, params)) << what;
+        auto* node = Place(kg::Dsv4OutA(c(), w, x, pos, params));
+        Poison(node, 0xAA);
+        Launched(kg::RunDsv4OutA(launch(), node), what);
+        const auto got = Download(node);
+
+        // Compute FP64 reference oracle:
+        std::array<float, 2> corr{};
+        if (params.extension != 0.0f) {
+          ggml_rope_yarn_corr_dims(static_cast<int>(params.dims), params.original_context,
+                                   params.base, params.beta_fast, params.beta_slow, corr.data());
+        }
+        const double corr0 = corr[0];
+        const double corr1 = corr[1];
+        const double mscale_ext =
+            (params.extension != 0.0f)
+                ? params.attention * (1.0 + 0.1 * std::log(1.0 / static_cast<double>(params.scale)))
+                : static_cast<double>(params.attention);
+
+        std::vector<float> w_dequant(static_cast<std::size_t>(per * o_rank * groups));
+        if (type == GGML_TYPE_F32) {
+          std::memcpy(w_dequant.data(), w_bytes.data(), w_bytes.size());
+        } else if (type == GGML_TYPE_F16) {
+          const auto* src = reinterpret_cast<const ggml_fp16_t*>(w_bytes.data());
+          for (std::size_t i = 0; i < w_dequant.size(); ++i) {
+            w_dequant[i] = ggml_fp16_to_fp32(src[i]);
+          }
+        } else if (type == GGML_TYPE_BF16) {
+          const auto* src = reinterpret_cast<const ggml_bf16_t*>(w_bytes.data());
+          for (std::size_t i = 0; i < w_dequant.size(); ++i) {
+            w_dequant[i] = ggml_bf16_to_fp32(src[i]);
+          }
+        } else {
+          const auto* traits = ggml_get_type_traits(type);
+          ASSERT_NE(traits, nullptr) << what;
+          ASSERT_NE(traits->to_float, nullptr) << what;
+          const std::size_t row_size = ggml_row_size(type, static_cast<std::int64_t>(per));
+          for (std::size_t r = 0; r < o_rank * groups; ++r) {
+            traits->to_float(w_bytes.data() + r * row_size, w_dequant.data() + r * per,
+                             static_cast<std::int64_t>(per));
+          }
+        }
+
+        std::vector<double> rot_heads(total_heads);
+        for (std::uint64_t r = 0; r < static_cast<std::uint64_t>(rows); ++r) {
+          const auto pos_t = static_cast<double>(positions[r]);
+          for (std::uint64_t h = 0; h < heads; ++h) {
+            const float* in_h = heads_f.data() + ((r * heads + h) * head_dim);
+            double* out_h = rot_heads.data() + ((r * heads + h) * head_dim);
+            for (std::uint64_t hd = 0; hd < head_dim; ++hd) {
+              if (hd < params.offset) {
+                out_h[hd] = static_cast<double>(in_h[hd]);
+              } else {
+                const std::uint32_t rel = static_cast<std::uint32_t>(hd) - params.offset;
+                const std::uint32_t i = rel & ~1u;
+                const std::uint32_t pair_base = params.offset + i;
+                const auto f0 = static_cast<double>(in_h[pair_base]);
+                const auto f1 = static_cast<double>(in_h[pair_base + 1]);
+                const double theta_extrap =
+                    pos_t * std::pow(static_cast<double>(params.base),
+                                     -static_cast<double>(i) / static_cast<double>(params.dims));
+                const double theta_interp = static_cast<double>(params.scale) * theta_extrap;
+                double theta = theta_interp;
+                if (params.extension != 0.0f) {
+                  const double y =
+                      (static_cast<double>(i / 2) - corr0) / std::max(0.001, corr1 - corr0);
+                  const double ramp = (1.0 - std::min(1.0, std::max(0.0, y))) *
+                                      static_cast<double>(params.extension);
+                  theta = theta_interp * (1.0 - ramp) + theta_extrap * ramp;
+                }
+                const double c = std::cos(theta) * mscale_ext;
+                const double s = -std::sin(theta) * mscale_ext;
+                out_h[hd] = (rel & 1u) == 0 ? (c * f0 - s * f1) : (s * f0 + c * f1);
+              }
+            }
+          }
+        }
+
+        const auto padded_rows = static_cast<std::uint64_t>(kg::Dsv4OutARows(rows));
+        const std::size_t want_size = static_cast<std::size_t>(padded_rows * out_cols);
+        ASSERT_EQ(got.size(), want_size) << what;
+
+        const std::uint64_t heads_per_group = per / head_dim;
+        for (std::uint64_t r = 0; r < padded_rows; ++r) {
+          for (std::uint64_t oc = 0; oc < out_cols; ++oc) {
+            const std::size_t idx = static_cast<std::size_t>(r * out_cols + oc);
+            if (r >= static_cast<std::uint64_t>(rows)) {
+              EXPECT_EQ(got[idx], 0.0f) << what << " at row " << r << " col " << oc;
+            } else {
+              const std::uint64_t g = oc / o_rank;
+              const std::uint64_t col = oc % o_rank;
+              const float* w_row = w_dequant.data() + (g * o_rank + col) * per;
+              double acc = 0.0;
+              for (std::uint64_t k = 0; k < per; ++k) {
+                const std::uint64_t sub_h = k / head_dim;
+                const std::uint64_t hd = k % head_dim;
+                const std::uint64_t h = g * heads_per_group + sub_h;
+                const double rot_val = rot_heads[(r * heads + h) * head_dim + hd];
+                acc += static_cast<double>(w_row[k]) * rot_val;
+              }
+              EXPECT_NEAR(got[idx], static_cast<float>(acc), 2e-3f)
+                  << what << " at row " << r << " col " << oc;
+            }
+          }
+        }
+      }
+    }
   }
 }
 

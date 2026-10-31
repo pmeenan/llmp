@@ -504,8 +504,12 @@ constexpr std::array<Rule, 6> kDsv4HcPostRules = {
      {.operand = 3, .encodings = kF32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense},
      {.operand = kOut + 1, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array kDsv4OutAWeights = {Encoding::kF32,  Encoding::kF16,  Encoding::kBF16,
+                                         Encoding::kQ8_0, Encoding::kQ4_0, Encoding::kQ4_1,
+                                         Encoding::kQ5_0, Encoding::kQ5_1, Encoding::kIQ4_NL};
+constexpr std::array kDsv4OutALayouts = {Layout::kDense, Layout::kGgmlBlocks};
 constexpr std::array<Rule, 4> kDsv4OutARules = {
-    {{.operand = 0, .encodings = kQ8, .layouts = kGgml},
+    {{.operand = 0, .encodings = kDsv4OutAWeights, .layouts = kDsv4OutALayouts},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
      {.operand = 2, .encodings = kI32, .layouts = kDense},
      {.operand = kOut, .encodings = kF32, .layouts = kDense}}};
@@ -1514,25 +1518,92 @@ bool AcceptsDsv4QHead(const ex::CapabilityQuery& q) {
   return true;
 }
 
+bool KnownAligned(const ex::OperandFormat& operand, std::uint64_t bytes);
+bool NativePacked(const ex::OperandFormat& operand, std::uint64_t bytes);
+
 bool AcceptsDsv4OutA(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::RopeParams>(q);
-  const auto tokens = Ne(q, 1, 2);
-  if (!Built(q) || !p || tokens < static_cast<std::uint64_t>(kDsv4OutAMinRows) ||
-      tokens > static_cast<std::uint64_t>(kDsv4OutAMaxRows) ||
-      (!ShapedOperand(q, 0, {4096, 8192, 1, 1}) && !ShapedOperand(q, 0, {4096, 1024, 8, 1})) ||
-      !ShapedOperand(q, 1, {512, 64, tokens, 1}) || !ShapedOperand(q, 2, {tokens, 1, 1, 1}) ||
-      !ShapedOperand(q, kOut, {8192, tokens, 1, 1}) || Has(q, 3))
-    return false;
+  if (!Built(q) || !p || Has(q, 3) || q.operands.size() != 4) return false;
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  const auto* pos = Operand(q, 2);
+  const auto* out = Operand(q, kOut);
+  if (!w || !x || !pos || !out) return false;
+
+  const bool is_float = w->encoding == Encoding::kF32 || w->encoding == Encoding::kF16 ||
+                        w->encoding == Encoding::kBF16;
+  if (is_float) {
+    if (w->layout != Layout::kDense) return false;
+  } else {
+    if (w->layout != Layout::kGgmlBlocks || w->ne[0] % 32 != 0) return false;
+  }
+
+  const auto per = w->ne[0];
+  const auto head_dim = x->ne[0];
+  const auto heads = x->ne[1];
+  const auto tokens = x->ne[2];
+  if (per == 0 || head_dim == 0 || heads == 0 || per % head_dim != 0) return false;
+  const std::uint64_t heads_per_group = per / head_dim;
+  if (heads_per_group == 0 || heads % heads_per_group != 0) return false;
+  const std::uint64_t groups = heads / heads_per_group;
+  if (w->ne[3] != 1) return false;
+  if (w->ne[2] != groups && w->ne[2] != 1) return false;
+  if (w->ne[2] == 1 && (groups == 0 || w->ne[1] % groups != 0)) return false;
+  const std::uint64_t o_rank = w->ne[2] == groups ? w->ne[1] : w->ne[1] / groups;
+
   const auto& r = *p;
-  const std::array values{r.base, r.scale, r.ext_factor, r.attn_factor, r.beta_fast, r.beta_slow};
-  return r.mode == ir::RopeMode::kNormal && r.inverse && !r.table && !r.llama3 &&
-         r.rotated_dims == UINT32_MAX && r.dims == 64 && r.offset == 448 &&
-         r.original_context <=
-             static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) &&
-         std::ranges::all_of(values, [](float v) { return std::isfinite(v); }) && r.base > 0 &&
-         r.scale > 0 && r.ext_factor >= 0 &&
-         (r.ext_factor == 0 ||
-          (r.original_context > 0 && r.beta_fast > 0 && r.beta_slow > 0 && r.base != 1));
+  if (r.mode != ir::RopeMode::kNormal || !r.inverse || r.table || r.llama3 ||
+      r.rotated_dims != UINT32_MAX ||
+      r.original_context > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()))
+    return false;
+
+  const Dsv4OutAParams outa_params{
+      .original_context = static_cast<std::int32_t>(r.original_context),
+      .base = r.base,
+      .scale = r.scale,
+      .extension = r.ext_factor,
+      .attention = r.attn_factor,
+      .beta_fast = r.beta_fast,
+      .beta_slow = r.beta_slow,
+      .dims = r.dims,
+      .offset = r.offset,
+  };
+  if (!Dsv4OutAShape(per, o_rank, groups, head_dim, heads, tokens, outa_params)) return false;
+
+  if (!ShapedOperand(q, 1, {head_dim, heads, tokens, 1}) ||
+      !ShapedOperand(q, 2, {tokens, 1, 1, 1}) ||
+      !ShapedOperand(q, kOut, {o_rank * groups, tokens, 1, 1}))
+    return false;
+
+  const bool legacy =
+      w->encoding == Encoding::kQ8_0 && q.arch == 121 &&
+      Dsv4OutALegacyShape(per, o_rank, groups, head_dim, heads, tokens, outa_params);
+
+  if (is_float) {
+    const std::uint64_t elem_bytes = w->encoding == Encoding::kF32 ? 4 : 2;
+    if (!NativePacked(*w, elem_bytes) || !KnownAligned(*w, elem_bytes)) return false;
+  } else {
+    const auto info = format::Info(w->encoding);
+    if (!info.ggml) return false;
+    const auto& ggml_info = *info.ggml;
+    const std::uint64_t align =
+        (w->encoding == Encoding::kQ4_1 || w->encoding == Encoding::kQ5_1) ? 4 : 2;
+    if (!KnownAligned(*w, align)) return false;
+    if (w->memory) {
+      if (w->memory->view_offset != 0) return false;
+      if (w->memory->nb[0] != ggml_info.block_bytes) return false;
+      const std::uint64_t row_bytes = (per / ggml_info.block_elements) * ggml_info.block_bytes;
+      if (w->memory->nb[1] != row_bytes) return false;
+      if (w->memory->nb[2] != row_bytes * w->ne[1]) return false;
+      if (w->memory->nb[3] != w->memory->nb[2] * w->ne[2]) return false;
+    }
+  }
+
+  if (!NativePacked(*x, 4) || !KnownAligned(*x, legacy ? 16 : 4)) return false;
+  if (!NativePacked(*pos, 4) || !KnownAligned(*pos, 4)) return false;
+  if (!NativePacked(*out, 4) || !KnownAligned(*out, legacy ? 16 : 4)) return false;
+
+  return true;
 }
 
 bool AcceptsDsv4Compress(const ex::CapabilityQuery& q) {

@@ -56,6 +56,7 @@
 #include "kernels/ggml/tensors.h"
 #include "kernels/ggml/validate.h"
 #include "kernels/ggml/validate_ext.h"
+#include "kernels/ggml/validate_util.h"
 #include "planner/placement.h"
 #include "planner/plan.h"
 #include "planner/select.h"
@@ -5289,17 +5290,27 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
           .attention = p.attn_factor,
           .beta_fast = p.beta_fast,
           .beta_slow = p.beta_slow,
+          .dims = p.dims,
+          .offset = p.offset,
       };
       ggml_tensor* w_outa = src(0);
-      if (w_outa->ne[1] == 8192 && w_outa->ne[2] == 1) {
-        w_outa = ggml_reshape_3d(c_, w_outa, 4096, 1024, 8);
+      if (!detail::Packed(w_outa) || w_outa->ne[0] <= 0) {
+        return Refused("fused DeepSeek output-A stage requires a packed weight");
+      }
+      if (w_outa->ne[2] == 1) {
+        const auto groups = (src(1)->ne[0] * src(1)->ne[1]) / w_outa->ne[0];
+        if (groups <= 0 || w_outa->ne[1] % groups != 0) {
+          return Refused("fused DeepSeek output-A stage weight rows do not divide into groups");
+        }
+        w_outa = ggml_reshape_3d(c_, w_outa, w_outa->ne[0], w_outa->ne[1] / groups, groups);
         Node(w_outa, id);
       }
       ggml_tensor* low = Dsv4OutA(c_, w_outa, src(1), src(2), outa_params);
+      if (low == nullptr) return Refused("output-A geometry differs");
       Node(low, id);
       const auto rows = src(1)->ne[2];
       if (rows % 16 != 0) {
-        ggml_tensor* view = ggml_view_2d(c_, low, 8192, rows, low->nb[1], 0);
+        ggml_tensor* view = ggml_view_2d(c_, low, low->ne[0], rows, low->nb[1], 0);
         Node(view, id);
         placed_root_[n.out[0].v] = low;
         set(0, view);
@@ -6440,7 +6451,8 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
       return rows(0).ne(0) * rows(0).ne(1) * 2 * sizeof(float);
     }
     if (made.key == ir::Fused(FusedKind::kInverseRopeGroupedMatMul)) {
-      return 8192 * static_cast<std::uint64_t>(Dsv4OutARows(static_cast<std::int64_t>(t.ne(1)))) *
+      return t.ne(0) *
+             static_cast<std::uint64_t>(Dsv4OutARows(static_cast<std::int64_t>(t.ne(1)))) *
              sizeof(float);
     }
     if ((made.key == ir::Primitive(Op::kSsmConv) && SsmConvPad(graph, made) != 0) ||

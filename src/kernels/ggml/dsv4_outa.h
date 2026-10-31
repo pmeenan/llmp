@@ -25,17 +25,26 @@ struct Dsv4OutAParams {
   float attention = 0;
   float beta_fast = 0;
   float beta_slow = 0;
+  std::uint32_t dims = 64;
+  std::uint32_t offset = 448;
 };
 
 // A prefill chunk of T rows, kDsv4OutAMinRows <= T <= kDsv4OutAMaxRows:
-// unrotated packed F32[512,64,T,1], raw Q8_0[4096,1024,8,1], and I32
-// positions [T]. Emits F32[8192,Dsv4OutARows(T),1,1]: the core stores whole
-// 16-row WMMA tiles, so the output holds T rounded up to 16 rows, of which
-// the graph reads the first T. Decode and verify chunks, and other graph
-// shapes, retain inverse RoPE, native MMQ and its layout copy.
+// unrotated packed F32 heads, weights and I32 positions [T]. Emits
+// F32[out_cols, Dsv4OutARows(T), 1, 1], where the output holds T rounded up
+// to 16 rows.
 inline constexpr std::int64_t kDsv4OutAMinRows = 64;
 inline constexpr std::int64_t kDsv4OutAMaxRows = 4096;
 constexpr std::int64_t Dsv4OutARows(std::int64_t rows) { return (rows + 15) / 16 * 16; }
+bool Dsv4OutAWeightType(ggml_type type);
+bool Dsv4OutALegacy(const ggml_tensor* w, const ggml_tensor* x, const ggml_tensor* pos,
+                    const Dsv4OutAParams& params);
+bool Dsv4OutALegacyShape(std::uint64_t per, std::uint64_t o_rank, std::uint64_t groups,
+                         std::uint64_t head_dim, std::uint64_t heads, std::uint64_t rows,
+                         const Dsv4OutAParams& params);
+bool Dsv4OutAShape(std::uint64_t per, std::uint64_t o_rank, std::uint64_t groups,
+                   std::uint64_t head_dim, std::uint64_t heads, std::uint64_t rows,
+                   const Dsv4OutAParams& params);
 bool Dsv4OutAFits(const ggml_tensor* w, const ggml_tensor* x, const ggml_tensor* pos,
                   const Dsv4OutAParams& params);
 ggml_tensor* Dsv4OutA(ggml_context* context, ggml_tensor* weights, ggml_tensor* heads,

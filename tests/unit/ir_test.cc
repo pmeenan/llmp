@@ -1801,5 +1801,30 @@ TEST(IrTest, GatedDeltaNetExpandsAt4096TokensWithinNodeLimit) {
   }
 }
 
+TEST(IrTest, InverseRopeGroupedMatMulDecomposesMultipartRowAddressableWeights) {
+  const RopeParams rope{.mode = RopeMode::kNormal, .dims = 32, .offset = 32};
+  format::TensorFormat w_format{};
+  w_format.encoding = format::Encoding::kNvfp4;
+  w_format.layout = format::Layout::kSplit;
+  w_format.shape = ShapeOf({128, 64});
+  Builder b;
+  const TensorId w = b.Input(w_format);
+  const TensorId x = b.Input(F32({64, 8, 2}));
+  const TensorId pos = b.Input(I32({2}));
+  const Outputs out = b.Fused(FusedKind::kInverseRopeGroupedMatMul, std::array{w, x, pos}, rope);
+  ASSERT_TRUE(b.ok()) << b.error()->detail;
+  b.Output(out[0]);
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+  auto expanded = Expand(*graph, true);
+  ASSERT_TRUE(expanded.has_value()) << expanded.error().detail;
+  bool saw_matmul = false;
+  for (const Node& n : expanded->nodes()) {
+    EXPECT_FALSE(HasDecomposition(n.key)) << OpKeyName(n.key);
+    if (n.key == Primitive(Op::kMatMul)) saw_matmul = true;
+  }
+  EXPECT_TRUE(saw_matmul);
+}
+
 }  // namespace
 }  // namespace llmp::ir

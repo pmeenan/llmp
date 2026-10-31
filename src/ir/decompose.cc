@@ -1017,7 +1017,11 @@ Outputs DecomposeInverseRopeGroupedMatMul(D& d, const ParamBytes& params) {
   const std::uint64_t rows = x.ne(2);
   TensorId rotated = b.Rope(d.s(1), d.s(2), {}, p);
   TensorId out = b.Permute(b.Reshape(rotated, S(per, groups, rows)), {0, 2, 1, 3});
-  TensorId g = stacked ? d.s(0) : b.Reshape(d.Packed(d.s(0)), S(per, o_rank, groups));
+  const bool direct_reshape =
+      IsContiguous(w) || (!w.is_view() && w.view_offset == 0 && RowAddressable(w.format));
+  TensorId g = stacked
+                   ? d.s(0)
+                   : b.Reshape(direct_reshape ? d.s(0) : d.Packed(d.s(0)), S(per, o_rank, groups));
   TensorId low = b.Permute(b.MatMul(g, out), {0, 2, 1, 3});
   return One(b.Cont(low, S(o_rank * groups, rows)));
 }
