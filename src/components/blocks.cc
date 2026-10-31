@@ -482,14 +482,14 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
                                   ? f.vocabulary
                                   : 0;
   ir::TensorId logits = b.MatMul(weight, rows);
+  const float scale = F32(f.instance.params.Real("scale"));
+  if (scale != 1.0F) logits = b.Scale(logits, scale);
   if (f.instance.stage.softcap.has_value()) {
     const float cap = F32(*f.instance.stage.softcap);
     logits = b.Scale(logits, 1.0F / cap);
     logits = b.Unary(logits, ir::UnaryFn::kTanh);
     logits = b.Scale(logits, cap);
   }
-  const float scale = F32(f.instance.params.Real("scale"));
-  if (scale != 1.0F) logits = b.Scale(logits, scale);
   if (f.instance.params.Flag("markov")) {
     auto markov = Markov(f, logits, rows);
     if (!markov) return std::unexpected(markov.error());
@@ -561,13 +561,13 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
     first += s.rows;
   }
   io.logits = Product(w, width, vocab, selected);
-  if (in.stage.softcap.has_value()) {
-    const double cap = *in.stage.softcap;
-    for (double& l : io.logits) l = cap * std::tanh(l / cap);
-  }
   const double scale = in.params.Real("scale");
   if (scale != 1.0) {
     for (double& l : io.logits) l *= scale;
+  }
+  if (in.stage.softcap.has_value()) {
+    const double cap = *in.stage.softcap;
+    for (double& l : io.logits) l = cap * std::tanh(l / cap);
   }
   const auto pick = [](std::span<const double> row, ir::ArgmaxNan nan) {
     std::size_t best = 0;

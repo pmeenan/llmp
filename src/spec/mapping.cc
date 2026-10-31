@@ -27,6 +27,7 @@
 #include "format/tensor_format.h"
 #include "spec/mappings/dense.h"
 #include "spec/mappings/dsv4.h"
+#include "spec/mappings/frontier.h"
 #include "spec/mappings/gemma2.h"
 #include "spec/mappings/gemma3.h"
 #include "spec/mappings/gemma4.h"
@@ -1407,7 +1408,9 @@ std::span<const Mapping* const> Mappings() {
       &mappings::Cohere2Mapping(),      &mappings::KimiLinearMapping(),
       &mappings::DeepSeek2Mapping(),    &mappings::Mistral4Mapping(),
       &mappings::QwenImageVaeMapping(), &mappings::MingTransformerMapping(),
-      &mappings::NemotronHMapping()};
+      &mappings::NemotronHMapping(),    &mappings::GptOssMapping(),
+      &mappings::Mimo2Mapping(),        &mappings::Llama4Mapping(),
+      &mappings::MuseGlimmerMapping()};
   return all;
 }
 

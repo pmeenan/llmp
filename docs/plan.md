@@ -2014,7 +2014,12 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       2D/3D GGUF `ImportTransform` unit-axis squeezing, verified on the
       archived `Kimi-Linear-48B-A3B-Instruct-Q8_0`, `GLM-4.7-Flash-Q8_0`,
       and `Mistral-Small-4-119B-2603-UD-Q4_K_XL` checkpoints
-      ([results](experiments/m35-kimi-linear-and-glm-mla-mappings/README.md)).
+      ([results](experiments/m35-kimi-linear-and-glm-mla-mappings/README.md));
+      Spike 45 adds `GptOssMapping()`, `Mimo2Mapping()`, `Llama4Mapping()`,
+      and `MuseGlimmerMapping()` with `separate_output_gate`, `swiglu_oai`,
+      per-expert biases (`expert_bias`), and `head.linear` scale-before-softcap,
+      completing the declarative architecture mappings across the M3.5
+      covering set ([results](experiments/m35-gpt-oss-mimo-scout-muse-mappings/README.md)).
 - [x] **EmbeddingGemma 2 research addition** (owner, 2026-10-06): add
       Google's newly released multimodal embedding checkpoint to the
       [candidate list](m35-families.md#owner-requested-research-addition-embeddinggemma-2).

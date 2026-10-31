@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Declarative `gpt-oss`, `mimo2` (MiMo-V2.6-Flash), `llama4` (Llama 4 Scout), and `muse-glimmer` (Muse Glimmer 30B) architecture mappings and component extensions
+  (`src/components/attention.cc`, `src/components/moe.{h,cc}`, `src/components/blocks.cc`, `src/spec/mappings/frontier.{h,cc}`, `src/spec/mapping.cc`, `src/spec/CMakeLists.txt`, `tests/unit/components_test.cc`, `tests/unit/spec_test.cc`):
+  added `separate_output_gate` and role `kGate` (`"gate"`) to `attention.dense`; extended `ffn.moe` with `swiglu_oai`, `expert_bias` (`gate_experts_bias`, `up_experts_bias`, `down_experts_bias`), and `router_bias` on `softmax_topk`; ordered `scale` before `softcap` in `head.linear`; registered `GptOssMapping()`, `Mimo2Mapping()`, `Llama4Mapping()`, and `MuseGlimmerMapping()`; and verified synthesis, validation, layout, and step graph construction across all four families and archived GGUF checkpoints on `/mnt/llm`, completing Spike 45 ([evidence](docs/experiments/m35-gpt-oss-mimo-scout-muse-mappings/README.md)).
+
 - Speech TTS pipeline adapter for Breeze-TTS-2, Qwen3-TTS 12Hz, and Kokoro-82M
   (`src/model/speech_pipeline.{h,cc}`, `src/model/CMakeLists.txt`, `tests/unit/speech_pipeline_test.cc`, `tests/unit/CMakeLists.txt`):
   added `InspectBreezeTtsConfig`, `InspectQwen3TtsConfig`, `InspectQwen3TtsTokenizerConfig`, and `InspectKokoroConfig`; added native C++ `KokoroEnglishToIpa` grapheme-to-IPA converter and `KokoroTokenizeIpa` UTF-8 longest-match tokenizer (D-010); added `SpeechVoiceCache` with `base::Xxh3_128`-keyed cloned speaker embeddings and reference codec frames; and added `PlanQwen3TtsChunkSchedule` (1-frame high-priority first chunk followed by growing chunks), `ApplyClassifierFreeGuidanceLogits`, and `ComputeSpeechLatencyMetrics`, verified across all 8 archived TTS checkpoints on `/mnt/llm`, completing Spike 49 ([evidence](docs/experiments/m35-speech-tts-pipelines/README.md)).

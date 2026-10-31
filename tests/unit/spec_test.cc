@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <string>
@@ -24,6 +25,7 @@
 #include <vector>
 
 #include "artifact/json.h"
+#include "base/gguf.h"
 #include "base/sha256.h"
 #include "components/step.h"
 #include "families/dsv4.h"
@@ -34,6 +36,7 @@
 #include "spec/mapping.h"
 #include "spec/mappings/dense.h"
 #include "spec/mappings/dsv4.h"
+#include "spec/mappings/frontier.h"
 #include "spec/mappings/gemma2.h"
 #include "spec/mappings/gemma3.h"
 #include "spec/mappings/gemma4.h"
@@ -2771,6 +2774,447 @@ TEST(MappingTest, SynthesizeAndValidateKimiLinearDeepSeek2AndMistral4) {
       ASSERT_TRUE(valid.has_value()) << p << ": " << valid.error();
       EXPECT_FALSE(plan->spec().stages.empty());
     }
+  }
+}
+
+TEST(MappingTest, SynthesizeAndValidateGptOssMimo2Llama4AndMuseGlimmer) {
+  const auto add_tensor = [](spec::Source& s, std::string name,
+                             std::initializer_list<std::uint64_t> ne, bool expert = false) {
+    s.tensors.push_back({.name = std::move(name),
+                         .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf(ne)),
+                         .experts = expert});
+  };
+
+  const planner::StepShape shape{
+      .segments = {
+          planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 64, .outputs = 1}}};
+
+  // 1. gpt-oss
+  {
+    spec::Source source{.architecture = "gpt-oss", .container = "gguf"};
+    add_tensor(source, "token_embd.weight", {256, 1024});
+    for (std::uint32_t il = 0; il < 2; ++il) {
+      add_tensor(source, std::format("blk.{}.attn_norm.weight", il), {256});
+      add_tensor(source, std::format("blk.{}.attn_q.weight", il), {256, 256});
+      add_tensor(source, std::format("blk.{}.attn_k.weight", il), {256, 128});
+      add_tensor(source, std::format("blk.{}.attn_v.weight", il), {256, 128});
+      add_tensor(source, std::format("blk.{}.attn_output.weight", il), {256, 256});
+      add_tensor(source, std::format("blk.{}.attn_q.bias", il), {256});
+      add_tensor(source, std::format("blk.{}.attn_k.bias", il), {128});
+      add_tensor(source, std::format("blk.{}.attn_v.bias", il), {128});
+      add_tensor(source, std::format("blk.{}.attn_output.bias", il), {256});
+      add_tensor(source, std::format("blk.{}.attn_sinks.weight", il), {4});
+      add_tensor(source, std::format("blk.{}.ffn_norm.weight", il), {256});
+      add_tensor(source, std::format("blk.{}.ffn_gate_inp.weight", il), {256, 4});
+      add_tensor(source, std::format("blk.{}.ffn_gate_inp.bias", il), {4});
+      add_tensor(source, std::format("blk.{}.ffn_gate_exps.weight", il), {256, 128, 4}, true);
+      add_tensor(source, std::format("blk.{}.ffn_gate_exps.bias", il), {128, 4}, true);
+      add_tensor(source, std::format("blk.{}.ffn_up_exps.weight", il), {256, 128, 4}, true);
+      add_tensor(source, std::format("blk.{}.ffn_up_exps.bias", il), {128, 4}, true);
+      add_tensor(source, std::format("blk.{}.ffn_down_exps.weight", il), {128, 256, 4}, true);
+      add_tensor(source, std::format("blk.{}.ffn_down_exps.bias", il), {256, 4}, true);
+    }
+    add_tensor(source, "output_norm.weight", {256});
+    add_tensor(source, "output.weight", {256, 1024});
+
+    const std::vector<SourceValue> values{
+        {.key = "gpt-oss.context_length", .value = std::int64_t{4096}},
+        {.key = "gpt-oss.embedding_length", .value = std::int64_t{256}},
+        {.key = "gpt-oss.block_count", .value = std::int64_t{2}},
+        {.key = "gpt-oss.attention.head_count", .value = std::int64_t{4}},
+        {.key = "gpt-oss.attention.head_count_kv", .value = std::int64_t{2}},
+        {.key = "gpt-oss.attention.key_length", .value = std::int64_t{64}},
+        {.key = "gpt-oss.attention.value_length", .value = std::int64_t{64}},
+        {.key = "gpt-oss.attention.layer_norm_rms_epsilon", .value = 1e-5},
+        {.key = "gpt-oss.rope.freq_base", .value = 150000.0},
+        {.key = "gpt-oss.rope.scaling.type", .value = std::string("yarn")},
+        {.key = "gpt-oss.rope.scaling.factor", .value = 32.0},
+        {.key = "gpt-oss.rope.scaling.original_context_length", .value = std::int64_t{4096}},
+        {.key = "gpt-oss.attention.sliding_window", .value = std::int64_t{128}},
+        {.key = "gpt-oss.expert_count", .value = std::int64_t{4}},
+        {.key = "gpt-oss.expert_used_count", .value = std::int64_t{2}},
+        {.key = "gpt-oss.feed_forward_length", .value = std::int64_t{128}},
+    };
+
+    const auto spec = Synthesize(mappings::GptOssMapping(), source, values);
+    ASSERT_TRUE(spec.has_value()) << spec.error();
+    ASSERT_EQ(spec->stages[0].layers.size(), 2U);
+
+    // Layer 0 is 's' (sliding window 128)
+    const ComponentRef& s_attn = spec->stages[0].layers[0].components[0];
+    const Param* p_win = s_attn.Find("window");
+    ASSERT_NE(p_win, nullptr);
+    EXPECT_EQ(std::get<std::int64_t>(p_win->value), 128);
+    const Param* p_sinks = s_attn.Find("sinks");
+    ASSERT_NE(p_sinks, nullptr);
+    EXPECT_TRUE(std::get<bool>(p_sinks->value));
+
+    // Layer 1 is 'f' (full attention)
+    const ComponentRef& f_attn = spec->stages[0].layers[1].components[0];
+    const Param* p_fwin = f_attn.Find("window");
+    ASSERT_NE(p_fwin, nullptr);
+    EXPECT_EQ(std::get<std::int64_t>(p_fwin->value), 0);
+
+    // Both layers have swiglu_oai and expert_bias in MoE
+    for (std::uint32_t il = 0; il < 2; ++il) {
+      const ComponentRef& moe = spec->stages[0].layers[il].components[1];
+      EXPECT_EQ(moe.kind, "ffn.moe");
+      const Param* p_act = moe.Find("activation");
+      ASSERT_NE(p_act, nullptr);
+      EXPECT_EQ(std::get<std::string>(p_act->value), "swiglu_oai");
+      const Param* p_bias = moe.Find("expert_bias");
+      ASSERT_NE(p_bias, nullptr);
+      EXPECT_TRUE(std::get<bool>(p_bias->value));
+      const Param* p_router = moe.Find("router");
+      ASSERT_NE(p_router, nullptr);
+      EXPECT_EQ(std::get<std::string>(p_router->value), "softmax_topk");
+      const Param* p_rbias = moe.Find("router_bias");
+      ASSERT_NE(p_rbias, nullptr);
+      EXPECT_TRUE(std::get<bool>(p_rbias->value));
+    }
+
+    const auto valid_spec = components::ValidateSpec(*spec, source.tensors);
+    ASSERT_TRUE(valid_spec.has_value()) << valid_spec.error();
+
+    const auto layout = components::StageLayout(*spec, 0, 4096, 64);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    const components::Bindings bindings{.tensors = source.tensors, .state = &*layout};
+    auto step = components::BuildStep(*spec, 0, shape, bindings);
+    ASSERT_TRUE(step.has_value()) << step.error();
+  }
+
+  // 2. mimo2
+  {
+    spec::Source source{.architecture = "mimo2", .container = "gguf"};
+    add_tensor(source, "token_embd.weight", {256, 1024});
+    // Layer 0: 'f' full attention + dense FFN
+    add_tensor(source, "blk.0.attn_norm.weight", {256});
+    add_tensor(source, "blk.0.attn_q.weight", {256, 256});
+    add_tensor(source, "blk.0.attn_k.weight", {256, 128});
+    add_tensor(source, "blk.0.attn_v.weight", {256, 128});
+    add_tensor(source, "blk.0.attn_output.weight", {256, 256});
+    add_tensor(source, "blk.0.ffn_norm.weight", {256});
+    add_tensor(source, "blk.0.ffn_gate.weight", {256, 128});
+    add_tensor(source, "blk.0.ffn_up.weight", {256, 128});
+    add_tensor(source, "blk.0.ffn_down.weight", {128, 256});
+
+    // Layer 1: 's' sliding attention + MoE FFN
+    add_tensor(source, "blk.1.attn_norm.weight", {256});
+    add_tensor(source, "blk.1.attn_q.weight", {256, 256});
+    add_tensor(source, "blk.1.attn_k.weight", {256, 256});
+    add_tensor(source, "blk.1.attn_v.weight", {256, 256});
+    add_tensor(source, "blk.1.attn_output.weight", {256, 256});
+    add_tensor(source, "blk.1.attn_sinks.weight", {4});
+    add_tensor(source, "blk.1.ffn_norm.weight", {256});
+    add_tensor(source, "blk.1.ffn_gate_inp.weight", {256, 4});
+    add_tensor(source, "blk.1.ffn_gate_inp.bias", {4});
+    add_tensor(source, "blk.1.ffn_gate_exps.weight", {256, 128, 4}, true);
+    add_tensor(source, "blk.1.ffn_up_exps.weight", {256, 128, 4}, true);
+    add_tensor(source, "blk.1.ffn_down_exps.weight", {128, 256, 4}, true);
+
+    add_tensor(source, "output_norm.weight", {256});
+    add_tensor(source, "output.weight", {256, 1024});
+
+    const std::vector<SourceValue> values{
+        {.key = "mimo2.context_length", .value = std::int64_t{4096}},
+        {.key = "mimo2.embedding_length", .value = std::int64_t{256}},
+        {.key = "mimo2.block_count", .value = std::int64_t{2}},
+        {.key = "mimo2.hybrid_layer_pattern", .value = std::vector<std::int64_t>{0, 1}},
+        {.key = "mimo2.leading_dense_block_count", .value = std::int64_t{1}},
+        {.key = "mimo2.attention.head_count", .value = std::int64_t{4}},
+        {.key = "mimo2.attention.head_count_kv", .value = std::int64_t{2}},
+        {.key = "mimo2.attention.head_count_kv_swa", .value = std::int64_t{4}},
+        {.key = "mimo2.attention.key_length", .value = std::int64_t{64}},
+        {.key = "mimo2.attention.value_length", .value = std::int64_t{64}},
+        {.key = "mimo2.attention.layer_norm_rms_epsilon", .value = 1e-5},
+        {.key = "mimo2.rope.freq_base", .value = 10000000.0},
+        {.key = "mimo2.rope.freq_base_swa", .value = 10000.0},
+        {.key = "mimo2.attention.sliding_window", .value = std::int64_t{128}},
+        {.key = "mimo2.feed_forward_length", .value = std::int64_t{128}},
+        {.key = "mimo2.expert_count", .value = std::int64_t{4}},
+        {.key = "mimo2.expert_used_count", .value = std::int64_t{2}},
+        {.key = "mimo2.expert_feed_forward_length", .value = std::int64_t{128}},
+    };
+
+    const auto spec = Synthesize(mappings::Mimo2Mapping(), source, values);
+    ASSERT_TRUE(spec.has_value()) << spec.error();
+    ASSERT_EQ(spec->stages[0].layers.size(), 2U);
+
+    // Layer 0 is 'f' with dense FFN
+    EXPECT_EQ(spec->stages[0].layers[0].components[0].kind, "attention.dense");
+    EXPECT_EQ(spec->stages[0].layers[0].components[1].kind, "ffn.glu");
+    const Param* p_l0_kv = spec->stages[0].layers[0].components[0].Find("kv_heads");
+    ASSERT_NE(p_l0_kv, nullptr);
+    EXPECT_EQ(std::get<std::int64_t>(p_l0_kv->value), 2);
+    const Param* p_l0_vscale = spec->stages[0].layers[0].components[0].Find("value_scale");
+    ASSERT_NE(p_l0_vscale, nullptr);
+    EXPECT_DOUBLE_EQ(std::get<double>(p_l0_vscale->value), 0.707);
+
+    // Layer 1 is 's' with MoE FFN
+    EXPECT_EQ(spec->stages[0].layers[1].components[0].kind, "attention.dense");
+    EXPECT_EQ(spec->stages[0].layers[1].components[1].kind, "ffn.moe");
+    const Param* p_l1_kv = spec->stages[0].layers[1].components[0].Find("kv_heads");
+    ASSERT_NE(p_l1_kv, nullptr);
+    EXPECT_EQ(std::get<std::int64_t>(p_l1_kv->value), 4);
+    const Param* p_l1_sinks = spec->stages[0].layers[1].components[0].Find("sinks");
+    ASSERT_NE(p_l1_sinks, nullptr);
+    EXPECT_TRUE(std::get<bool>(p_l1_sinks->value));
+
+    const ComponentRef& moe = spec->stages[0].layers[1].components[1];
+    const Param* p_router = moe.Find("router");
+    ASSERT_NE(p_router, nullptr);
+    EXPECT_EQ(std::get<std::string>(p_router->value), "sigmoid_topk");
+    const Param* p_rbias = moe.Find("router_bias");
+    ASSERT_NE(p_rbias, nullptr);
+    EXPECT_TRUE(std::get<bool>(p_rbias->value));
+
+    const auto valid_spec = components::ValidateSpec(*spec, source.tensors);
+    ASSERT_TRUE(valid_spec.has_value()) << valid_spec.error();
+
+    const auto layout = components::StageLayout(*spec, 0, 4096, 64);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    const components::Bindings bindings{.tensors = source.tensors, .state = &*layout};
+    auto step = components::BuildStep(*spec, 0, shape, bindings);
+    ASSERT_TRUE(step.has_value()) << step.error();
+  }
+
+  // 3. llama4
+  {
+    spec::Source source{.architecture = "llama4", .container = "gguf"};
+    add_tensor(source, "token_embd.weight", {256, 1024});
+    for (std::uint32_t il = 0; il < 4; ++il) {
+      add_tensor(source, std::format("blk.{}.attn_norm.weight", il), {256});
+      add_tensor(source, std::format("blk.{}.attn_q.weight", il), {256, 256});
+      add_tensor(source, std::format("blk.{}.attn_k.weight", il), {256, 128});
+      add_tensor(source, std::format("blk.{}.attn_v.weight", il), {256, 128});
+      add_tensor(source, std::format("blk.{}.attn_output.weight", il), {256, 256});
+      add_tensor(source, std::format("blk.{}.ffn_norm.weight", il), {256});
+      add_tensor(source, std::format("blk.{}.ffn_gate_inp.weight", il), {256, 4});
+      add_tensor(source, std::format("blk.{}.ffn_gate_shexp.weight", il), {256, 128});
+      add_tensor(source, std::format("blk.{}.ffn_up_shexp.weight", il), {256, 128});
+      add_tensor(source, std::format("blk.{}.ffn_down_shexp.weight", il), {128, 256});
+      add_tensor(source, std::format("blk.{}.ffn_gate_exps.weight", il), {256, 128, 4}, true);
+      add_tensor(source, std::format("blk.{}.ffn_up_exps.weight", il), {256, 128, 4}, true);
+      add_tensor(source, std::format("blk.{}.ffn_down_exps.weight", il), {128, 256, 4}, true);
+    }
+    add_tensor(source, "output_norm.weight", {256});
+    add_tensor(source, "output.weight", {256, 1024});
+
+    const std::vector<SourceValue> values{
+        {.key = "llama4.context_length", .value = std::int64_t{8192}},
+        {.key = "llama4.embedding_length", .value = std::int64_t{256}},
+        {.key = "llama4.block_count", .value = std::int64_t{4}},
+        {.key = "llama4.layer_types", .value = std::vector<std::int64_t>{0, 0, 0, 1}},
+        {.key = "llama4.attention.head_count", .value = std::int64_t{4}},
+        {.key = "llama4.attention.head_count_kv", .value = std::int64_t{2}},
+        {.key = "llama4.attention.key_length", .value = std::int64_t{64}},
+        {.key = "llama4.attention.value_length", .value = std::int64_t{64}},
+        {.key = "llama4.attention.layer_norm_rms_epsilon", .value = 1e-5},
+        {.key = "llama4.rope.dimension_count", .value = std::int64_t{64}},
+        {.key = "llama4.rope.freq_base", .value = 500000.0},
+        {.key = "llama4.attention.sliding_window", .value = std::int64_t{8192}},
+        {.key = "llama4.expert_count", .value = std::int64_t{4}},
+        {.key = "llama4.expert_used_count", .value = std::int64_t{1}},
+        {.key = "llama4.expert_feed_forward_length", .value = std::int64_t{128}},
+        {.key = "llama4.expert_shared_feed_forward_length", .value = std::int64_t{128}},
+    };
+
+    const auto spec = Synthesize(mappings::Llama4Mapping(), source, values);
+    ASSERT_TRUE(spec.has_value()) << spec.error();
+    ASSERT_EQ(spec->stages[0].layers.size(), 4U);
+
+    // Layers 0..2 are 's' (chunked/sliding attention with qk_norm_unweighted)
+    for (std::uint32_t il = 0; il < 3; ++il) {
+      const ComponentRef& attn = spec->stages[0].layers[il].components[0];
+      const Param* p_win = attn.Find("window");
+      ASSERT_NE(p_win, nullptr);
+      EXPECT_EQ(std::get<std::int64_t>(p_win->value), 8192);
+      const Param* p_qknorm = attn.Find("qk_norm_unweighted");
+      ASSERT_NE(p_qknorm, nullptr);
+      EXPECT_TRUE(std::get<bool>(p_qknorm->value));
+      const Param* p_rot = attn.Find("rotation");
+      ASSERT_NE(p_rot, nullptr);
+      EXPECT_EQ(std::get<std::string>(p_rot->value), "neox");
+      const Param* p_rope = attn.Find("rope_dims");
+      ASSERT_NE(p_rope, nullptr);
+      EXPECT_EQ(std::get<std::int64_t>(p_rope->value), 64);
+    }
+
+    // Layer 3 is 'g' (full attention, NoPE)
+    const ComponentRef& g_attn = spec->stages[0].layers[3].components[0];
+    const Param* p_win = g_attn.Find("window");
+    ASSERT_NE(p_win, nullptr);
+    EXPECT_EQ(std::get<std::int64_t>(p_win->value), 0);
+    const Param* p_qknorm = g_attn.Find("qk_norm_unweighted");
+    ASSERT_NE(p_qknorm, nullptr);
+    EXPECT_FALSE(std::get<bool>(p_qknorm->value));
+    const Param* p_rot = g_attn.Find("rotation");
+    ASSERT_NE(p_rot, nullptr);
+    EXPECT_EQ(std::get<std::string>(p_rot->value), "neox");
+    const Param* p_rope = g_attn.Find("rope_dims");
+    ASSERT_NE(p_rope, nullptr);
+    EXPECT_EQ(std::get<std::int64_t>(p_rope->value), 0);
+
+    // All layers have MoE with shared expert and scale_expert_input
+    for (std::uint32_t il = 0; il < 4; ++il) {
+      const ComponentRef& moe = spec->stages[0].layers[il].components[1];
+      EXPECT_EQ(moe.kind, "ffn.moe");
+      const Param* p_scale = moe.Find("scale_expert_input");
+      ASSERT_NE(p_scale, nullptr);
+      EXPECT_TRUE(std::get<bool>(p_scale->value));
+      const Param* p_router = moe.Find("router");
+      ASSERT_NE(p_router, nullptr);
+      EXPECT_EQ(std::get<std::string>(p_router->value), "sigmoid_topk");
+      const Param* p_shared = moe.Find("hidden");
+      ASSERT_NE(p_shared, nullptr);
+      EXPECT_EQ(std::get<std::int64_t>(p_shared->value), 128);
+    }
+
+    const auto valid_spec = components::ValidateSpec(*spec, source.tensors);
+    ASSERT_TRUE(valid_spec.has_value()) << valid_spec.error();
+
+    const auto layout = components::StageLayout(*spec, 0, 8192, 64);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    const components::Bindings bindings{.tensors = source.tensors, .state = &*layout};
+    auto step = components::BuildStep(*spec, 0, shape, bindings);
+    ASSERT_TRUE(step.has_value()) << step.error();
+  }
+
+  // 4. muse-glimmer
+  {
+    spec::Source source{.architecture = "muse-glimmer", .container = "gguf"};
+    add_tensor(source, "token_embd.weight", {256, 1024});
+    for (std::uint32_t il = 0; il < 4; ++il) {
+      add_tensor(source, std::format("blk.{}.attn_norm.weight", il), {256});
+      add_tensor(source, std::format("blk.{}.attn_q.weight", il), {256, 256});
+      add_tensor(source, std::format("blk.{}.attn_k.weight", il), {256, 128});
+      add_tensor(source, std::format("blk.{}.attn_v.weight", il), {256, 128});
+      add_tensor(source, std::format("blk.{}.attn_output.weight", il), {256, 256});
+      add_tensor(source, std::format("blk.{}.attn_gate.weight", il), {256, 256});
+      add_tensor(source, std::format("blk.{}.attn_q_norm.weight", il), {64});
+      add_tensor(source, std::format("blk.{}.attn_k_norm.weight", il), {64});
+      add_tensor(source, std::format("blk.{}.post_attention_norm.weight", il), {256});
+      add_tensor(source, std::format("blk.{}.ffn_norm.weight", il), {256});
+      add_tensor(source, std::format("blk.{}.ffn_gate.weight", il), {256, 128});
+      add_tensor(source, std::format("blk.{}.ffn_up.weight", il), {256, 128});
+      add_tensor(source, std::format("blk.{}.ffn_down.weight", il), {128, 256});
+      add_tensor(source, std::format("blk.{}.post_ffw_norm.weight", il), {256});
+    }
+    add_tensor(source, "output_norm.weight", {256});
+    add_tensor(source, "output.weight", {256, 1024});
+
+    const std::vector<SourceValue> values{
+        {.key = "muse-glimmer.context_length", .value = std::int64_t{4096}},
+        {.key = "muse-glimmer.embedding_length", .value = std::int64_t{256}},
+        {.key = "muse-glimmer.block_count", .value = std::int64_t{4}},
+        {.key = "muse-glimmer.sliding_window_pattern",
+         .value = std::vector<std::int64_t>{1, 1, 1, 0}},
+        {.key = "muse-glimmer.attention.head_count", .value = std::int64_t{4}},
+        {.key = "muse-glimmer.attention.head_count_kv", .value = std::int64_t{2}},
+        {.key = "muse-glimmer.attention.key_length", .value = std::int64_t{64}},
+        {.key = "muse-glimmer.attention.value_length", .value = std::int64_t{64}},
+        {.key = "muse-glimmer.attention.layer_norm_rms_epsilon", .value = 1e-5},
+        {.key = "muse-glimmer.rope.dimension_count", .value = std::int64_t{64}},
+        {.key = "muse-glimmer.rope.freq_base", .value = 500000.0},
+        {.key = "muse-glimmer.attention.sliding_window", .value = std::int64_t{2048}},
+        {.key = "muse-glimmer.feed_forward_length", .value = std::int64_t{128}},
+        {.key = "muse-glimmer.logit_scale", .value = 0.1961161345243454},
+        {.key = "muse-glimmer.final_logit_softcapping", .value = 20.0},
+    };
+
+    const auto spec = Synthesize(mappings::MuseGlimmerMapping(), source, values);
+    ASSERT_TRUE(spec.has_value()) << spec.error();
+    ASSERT_EQ(spec->stages[0].layers.size(), 4U);
+
+    // Sandwich placement and separate output gate on all layers
+    for (std::uint32_t il = 0; il < 4; ++il) {
+      const ComponentRef& attn = spec->stages[0].layers[il].components[0];
+      const ComponentRef& ffn = spec->stages[0].layers[il].components[1];
+      const Param* p_aplace = attn.Find("placement");
+      ASSERT_NE(p_aplace, nullptr);
+      EXPECT_EQ(std::get<std::string>(p_aplace->value), "sandwich");
+      const Param* p_fplace = ffn.Find("placement");
+      ASSERT_NE(p_fplace, nullptr);
+      EXPECT_EQ(std::get<std::string>(p_fplace->value), "sandwich");
+      const Param* p_gate = attn.Find("separate_output_gate");
+      ASSERT_NE(p_gate, nullptr);
+      EXPECT_TRUE(std::get<bool>(p_gate->value));
+      const Param* p_qknorm = attn.Find("qk_norm");
+      ASSERT_NE(p_qknorm, nullptr);
+      EXPECT_TRUE(std::get<bool>(p_qknorm->value));
+    }
+
+    // Softcap and scale on heads
+    EXPECT_DOUBLE_EQ(*spec->stages[0].heads.softcap, 20.0);
+    const Param* p_scale = spec->stages[0].heads.output->Find("scale");
+    ASSERT_NE(p_scale, nullptr);
+    EXPECT_DOUBLE_EQ(std::get<double>(p_scale->value), 0.1961161345243454);
+
+    const auto valid_spec = components::ValidateSpec(*spec, source.tensors);
+    ASSERT_TRUE(valid_spec.has_value()) << valid_spec.error();
+
+    const auto layout = components::StageLayout(*spec, 0, 4096, 64);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    const components::Bindings bindings{.tensors = source.tensors, .state = &*layout};
+    auto step = components::BuildStep(*spec, 0, shape, bindings);
+    ASSERT_TRUE(step.has_value()) << step.error();
+  }
+}
+
+TEST(MappingTest, RealStagedFrontierGgufCheckpointsInspectHeaders) {
+  const auto inspect = [](const std::filesystem::path& path, std::string_view expected_arch) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+      return false;
+    }
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) return false;
+    std::vector<std::byte> buf(32ULL << 20);
+    f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    const std::streamsize bytes_read = f.gcount();
+    if (bytes_read <= 0) return false;
+    buf.resize(static_cast<std::size_t>(bytes_read));
+    auto header = base::gguf::ParseMetadata(buf);
+    EXPECT_TRUE(header.has_value()) << path << ": " << header.error().ToString();
+    if (!header.has_value()) return false;
+    const auto* arch = header->Find("general.architecture");
+    EXPECT_NE(arch, nullptr) << path;
+    if (arch) {
+      EXPECT_EQ(base::gguf::String(*arch), expected_arch) << path;
+    }
+    return true;
+  };
+
+  bool inspected_any = false;
+  inspected_any |= inspect(
+      "/mnt/llm/checkpoints/hf/unsloth/gpt-oss-20b-GGUF@bd0adcbcaaa3a8eb8da4bdff3c2fd9108ee2bb3d/"
+      "gpt-oss-20b-MXFP4.gguf",
+      "gpt-oss");
+  inspected_any |= inspect(
+      "/mnt/llm/checkpoints/hf/ggml-org/gpt-oss-20b-GGUF@ef9b12f2ff56c69cf32153a02784e7a3c88bf524/"
+      "gpt-oss-20b-MXFP4.gguf",
+      "gpt-oss");
+  inspected_any |= inspect(
+      "/mnt/llm/checkpoints/hf/ggml-org/gpt-oss-120b-GGUF@238abdd290bb874b90a5da1b4549881b7d05c091/"
+      "gpt-oss-120b-MXFP4.gguf",
+      "gpt-oss");
+  inspected_any |= inspect(
+      "/mnt/llm/checkpoints/hf/unsloth/MiMo-V2-Flash-GGUF@c59571eb184ba6bd2141ab143be843b30b984688/"
+      "UD-Q4_K_XL/MiMo-V2-Flash-UD-Q4_K_XL-00001-of-00004.gguf",
+      "mimo2");
+  inspected_any |= inspect(
+      "/mnt/llm/checkpoints/hf/unsloth/"
+      "Llama-4-Scout-17B-16E-Instruct-GGUF@72a6853f56a66dc13a3a4b6bdc9cf7ee4c364b47/UD-Q4_K_XL/"
+      "Llama-4-Scout-17B-16E-Instruct-UD-Q4_K_XL-00001-of-00002.gguf",
+      "llama4");
+  inspected_any |= inspect(
+      "/mnt/llm/checkpoints/hf/meta-models/"
+      "Muse-Glimmer-30B-GGUF@70bf1b61ac09f91b24d39038091b41c582bc5d7a/"
+      "Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
+      "muse-glimmer");
+
+  if (!inspected_any) {
+    GTEST_SKIP() << "No frontier GGUF checkpoints found on /mnt/llm";
   }
 }
 

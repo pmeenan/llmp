@@ -89,7 +89,7 @@ constexpr ParamSpec OptionalInt(std::string_view name, double most) {
 // The parameters both kinds take, in order; the dense kind adds its V's
 // The parameters both kinds take, in order; the dense kind adds its V's
 // form, the borrowed one the target layer it reads.
-constexpr std::size_t kCommon = 39;
+constexpr std::size_t kCommon = 40;
 constexpr std::array<ParamSpec, kCommon> kCommonParams{
     kNormZeroCentered,
     kNormKind,
@@ -195,6 +195,7 @@ constexpr std::array<ParamSpec, kCommon> kCommonParams{
               .most = 1e6,
               .fallback = 1.0},
     Flag("output_bias"),
+    Flag("separate_output_gate"),
 };
 
 template <std::size_t N>
@@ -255,6 +256,7 @@ enum : std::uint16_t {
   kRopeFreqsLong,
   kQkv,
   kOutputBias,
+  kGate,
 };
 constexpr std::array kRoles{
     WeightRole{.name = "norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
@@ -274,15 +276,17 @@ constexpr std::array kRoles{
     WeightRole{.name = "rope_freqs_long", .encodings = kF32Only},
     WeightRole{.name = "qkv"},
     WeightRole{.name = "output_bias", .encodings = kBiasEncodings},
+    WeightRole{.name = "gate"},
 };
 
 struct Dims {
   Encoding kv_encoding;
   std::uint64_t width, heads, kv_heads, kd, vd, rope_dims, rope_offset;
   std::uint32_t window, rotated_dims;
-  bool sandwich, bare, qk_norm, qk_norm_unweighted, neox, freqs, kv_tie, v_norm, borrowed, stateless;
+  bool sandwich, bare, qk_norm, qk_norm_unweighted, neox, freqs, kv_tie, v_norm, borrowed,
+      stateless;
   bool qkv_bias, scale_scores, explicit_scores, sinks, output_gate, yarn_enabled, llama3_rope;
-  bool parallel, longrope, qkv_fused, layer_norm, output_bias;
+  bool parallel, longrope, qkv_fused, layer_norm, output_bias, separate_output_gate;
   std::array<std::uint64_t, 3> rope_axes{};
   std::uint32_t target_layer;
   float eps, scale, softcap, base, freq_scale, low_freq_factor, high_freq_factor, attn_factor,
@@ -352,6 +356,7 @@ Dims DimsOf(const Instance& in) {
           .qkv_fused = qkv_fused,
           .layer_norm = layer_norm,
           .output_bias = p.Flag("output_bias"),
+          .separate_output_gate = !borrowed && p.Flag("separate_output_gate"),
           .rope_axes = rope_axes,
           .target_layer = borrowed ? static_cast<std::uint32_t>(p.Int("target_layer")) : 0U,
           .eps = F32(p.Real("eps")),
@@ -452,9 +457,13 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if (d.borrowed && d.value_scale != 1.0F) {
     return std::unexpected("borrowed attention does not admit value_scale");
   }
+  if (d.output_gate && d.separate_output_gate) {
+    return std::unexpected("output_gate and separate_output_gate cannot both be set");
+  }
   const std::uint64_t q_stride = d.output_gate ? (d.kd + d.vd) : d.kd;
   std::vector<RoleShape> out;
   if (!d.bare) out.push_back(Role(kNorm, {d.width}));
+  if (d.separate_output_gate) out.push_back(Role(kGate, {d.width, d.heads * d.vd}));
   if (d.qkv_fused) {
     out.push_back(
         Role(kQkv, {d.width, d.heads * q_stride + d.kv_heads * d.kd + d.kv_heads * d.vd}));
@@ -680,6 +689,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     ir::TensorId att_rows = b.Reshape(attention, Shape({d.vd * d.heads, rows}));
     if (d.output_gate)
       att_rows = EmitSigmoidOutputGate(b, att_rows, q_product, d.kd, d.vd, d.heads, rows);
+    if (d.separate_output_gate) {
+      const ir::TensorId gate = b.MatMul(w(kGate), normalized);
+      att_rows = b.Mul(att_rows, b.Unary(gate, ir::UnaryFn::kSigmoid));
+    }
     ir::TensorId projected = b.MatMul(w(kOutput), att_rows);
     if (d.output_bias) projected = b.Add(projected, w(kOutputBias));
     if (d.bare) return FragmentOut{.stream = projected};
@@ -717,8 +730,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const format::Shape shape_k = Shape({d.kv_heads * d.kd, rows});
     const format::Shape shape_v = Shape({d.kv_heads * d.vd, rows});
     q_full = b.Cont(b.View(qkv, shape_q, ViewStrides(4, qkvd.nb[1], 0, shape_q), 0));
-    k_product = b.Cont(b.View(qkv, shape_k, ViewStrides(4, qkvd.nb[1], 0, shape_k),
-                              d.heads * q_stride * 4));
+    k_product = b.Cont(
+        b.View(qkv, shape_k, ViewStrides(4, qkvd.nb[1], 0, shape_k), d.heads * q_stride * 4));
     v_product = b.Cont(b.View(qkv, shape_v, ViewStrides(4, qkvd.nb[1], 0, shape_v),
                               (d.heads * q_stride + d.kv_heads * d.kd) * 4));
   }
@@ -802,6 +815,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   if (!f.stream_needed) return FragmentOut{.stream = x};
   ir::TensorId joined = JoinSegmentOutputs(b, outputs);
   if (d.output_gate) joined = EmitSigmoidOutputGate(b, joined, q_full, d.kd, d.vd, d.heads, rows);
+  if (d.separate_output_gate) {
+    const ir::TensorId gate = b.MatMul(w(kGate), normalized);
+    joined = b.Mul(joined, b.Unary(gate, ir::UnaryFn::kSigmoid));
+  }
   ir::TensorId projected = b.MatMul(w(kOutput), joined);
   if (d.output_bias) projected = b.Add(projected, w(kOutputBias));
   // Narrowed (the head's rows only follow): the projection's and the
@@ -1012,6 +1029,12 @@ std::expected<void, std::string> Reference(RefIO& io) {
       }
     }
     if (d.output_gate) ApplySigmoidOutputGateRef(attended, qg, rows, d.heads, d.kd, d.vd);
+    if (d.separate_output_gate) {
+      const std::vector<double> gate = Product(weight(kGate), width, d.heads * d.vd, normalized);
+      for (std::size_t i = 0; i < attended.size(); ++i) {
+        attended[i] *= 1.0 / (1.0 + std::exp(-gate[i]));
+      }
+    }
     std::vector<double> projected = Product(weight(kOutput), d.heads * d.vd, width, attended);
     if (d.output_bias) {
       const auto ob = weight(kOutputBias);
@@ -1026,7 +1049,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
     if (d.parallel) {
       io.carry = normalized;
     }
-    if (d.sandwich) (d.layer_norm ? LayerRows : RmsRows)(projected, width, d.eps, weight(kPostNorm));
+    if (d.sandwich)
+      (d.layer_norm ? LayerRows : RmsRows)(projected, width, d.eps, weight(kPostNorm));
     for (std::size_t i = 0; i < projected.size(); ++i) io.stream[i] += projected[i];
     return {};
   }
@@ -1126,6 +1150,12 @@ std::expected<void, std::string> Reference(RefIO& io) {
     first += seg.rows;
   }
   if (d.output_gate) ApplySigmoidOutputGateRef(attended, qg, rows, d.heads, d.kd, d.vd);
+  if (d.separate_output_gate) {
+    const std::vector<double> gate = Product(weight(kGate), width, d.heads * d.vd, normalized);
+    for (std::size_t i = 0; i < attended.size(); ++i) {
+      attended[i] *= 1.0 / (1.0 + std::exp(-gate[i]));
+    }
+  }
   std::vector<double> projected = Product(weight(kOutput), d.heads * d.vd, width, attended);
   if (d.output_bias) {
     const auto ob = weight(kOutputBias);
@@ -1182,9 +1212,9 @@ const SpatialOps kAttentionDenseSpatial{
 }  // namespace
 
 const ComponentDef& AttentionDense() {
-  static constexpr std::array kNumericalProductRoles{
-      std::string_view{"q"}, std::string_view{"k"}, std::string_view{"v"},
-      std::string_view{"qkv"}, std::string_view{"output"}};
+  static constexpr std::array kNumericalProductRoles{std::string_view{"q"}, std::string_view{"k"},
+                                                     std::string_view{"v"}, std::string_view{"qkv"},
+                                                     std::string_view{"output"}};
   static constexpr std::array kStatelessNumerical{
       NumericalCondition{.parameter = "stateless", .flag = true}};
   static constexpr std::array kNumericalSites{

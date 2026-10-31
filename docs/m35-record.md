@@ -1159,6 +1159,16 @@ Implemented M3.5 plan item "`/v1/audio/speech` on three text-to-speech testbeds"
 - **Verified in unit and real checkpoint tests (`tests/unit/speech_pipeline_test.cc`):**
   All 15/15 tests in `speech_pipeline_test` passed against the 8 archived TTS checkpoints on `/mnt/llm`.
 
+## Declarative `gpt-oss`, `mimo2`, `llama4` and `muse-glimmer` architecture mappings and component extensions (2026-10-31, Spike 45)
+
+Implemented M3.5 plan items for the `gpt-oss`, `mimo2` (MiMo-V2.6-Flash), `llama4` (Llama 4 Scout), and `muse-glimmer` (Muse Glimmer 30B) declarative architecture mappings (`docs/m35-families.md` lines 490–729; Spike 45; `docs/decisions.md` D-107) ([details](experiments/m35-gpt-oss-mimo-scout-muse-mappings/README.md), prospective protocol `/tmp/protocol-m35-gpt-oss-mimo-scout-muse-mappings.md`, SHA-256 `87af6d7c2a84d4745edc3d908350aa27954b559f88195d1820175bbbb1d32a54`):
+- **Component Extensions (`src/components/attention.cc`, `src/components/moe.{h,cc}`, `src/components/blocks.cc`):**
+  Added `separate_output_gate` and role `kGate` (`"gate"`) to `attention.dense` for Muse Glimmer; extended `ffn.moe` with `swiglu_oai` (`min(gate, limit) * sigmoid(1.702 * min(gate, limit)) * (clamp(up, -limit, limit) + 1.0)`), `expert_bias` (`gate_experts_bias`, `up_experts_bias`, `down_experts_bias`), and `router_bias` on `softmax_topk` for `gpt-oss`; and ordered `scale` before `softcap` in `head.linear`.
+- **Declarative Frontier Mappings (`src/spec/mappings/frontier.{h,cc}`, `src/spec/mapping.cc`, `src/spec/CMakeLists.txt`):**
+  Registered `GptOssMapping()`, `Mimo2Mapping()`, `Llama4Mapping()`, and `MuseGlimmerMapping()` across GGUF, safetensors, and EXL3 dialects.
+- **Verified in unit and real checkpoint tests (`tests/unit/components_test.cc`, `tests/unit/spec_test.cc`):**
+  All 92/92 tests in `components_test` and 46/46 in `spec_test` passed, including synthesis, validation, layout, and step graph construction for all 4 families and header verification on the archived `gpt-oss-20b`, `gpt-oss-120b`, `MiMo-V2-Flash`, `Llama-4-Scout-17B-16E`, and `Muse-Glimmer-30B` GGUF checkpoints on `/mnt/llm`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

@@ -4257,5 +4257,80 @@ TEST(ComponentsTest, KdaSsmAImportTransformSqueezes2DTo1D) {
   EXPECT_EQ(t->squeeze_axes, 0b001);
 }
 
+TEST(ComponentsTest, DenseAttentionSeparateOutputGateMatchesReference) {
+  const std::vector<std::uint64_t> cells{32, 32};
+  auto in = MakeInstance(
+      C("attention.dense",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("kv_heads", I(2)),
+         P("key_dim", I(32)), P("value_dim", I(32)), P("scale", R(0.125)), P("window", I(0)),
+         P("rotation", N("normal")), P("rope_dims", I(32)), P("rope_base", R(10000.0)),
+         P("rope_scale", R(1.0)), P("separate_output_gate", ParamValue(true))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value());
+  EXPECT_EQ(shapes->size(), 6U);
+  // Roles: kNorm (0), kQ (1), kK (2), kV (3), kOutput (4), kGate (17)
+  std::vector<format::TensorFormat> formats(18);
+  formats[0] = Vector(kWidth);
+  formats[1] = Matrix(Encoding::kF32, kWidth, 128);
+  formats[2] = Matrix(Encoding::kF32, kWidth, 64);
+  formats[3] = Matrix(Encoding::kF32, kWidth, 64);
+  formats[4] = Matrix(Encoding::kF32, 128, kWidth);
+  formats[17] = Matrix(Encoding::kF32, kWidth, 128);
+  Compare(*in, formats, cells, AttentionSteps(32), 1e-5, kF16StateTolerance);
+  auto g = BuildComponent(*in, AttentionSteps(32)[0].shape, formats, cells);
+  ASSERT_TRUE(g.has_value()) << g.error();
+  EXPECT_GE(CountIn(g->step.graph, ir::Op::kMatMul), 5U);
+}
+
+TEST(ComponentsTest, MoeSwigluOaiAndExpertBiasWithSoftmaxTopkMatchesReference) {
+  constexpr std::uint64_t kExperts = 8;
+  constexpr std::uint64_t kExpertHidden = 16;
+  auto in = MakeInstance(
+      C("ffn.moe",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("swiglu_oai")),
+         P("limit", R(7.0)), P("hidden", I(0)), P("experts", I(kExperts)), P("used", I(2)),
+         P("expert_hidden", I(kExpertHidden)), P("router", N("softmax_topk")),
+         P("router_bias", ParamValue(true)), P("normalize", ParamValue(true)),
+         P("expert_bias", ParamValue(true)), P("router_input", N("stream"))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value());
+  std::vector<format::TensorFormat> formats(25);
+  formats[0] = Vector(kWidth);
+  formats[5] = Matrix(Encoding::kF32, kWidth, kExperts);
+  formats[9] = Matrix3(Encoding::kF32, kWidth, kExpertHidden, kExperts);
+  formats[10] = Matrix3(Encoding::kF32, kWidth, kExpertHidden, kExperts);
+  formats[11] = Matrix3(Encoding::kF32, kExpertHidden, kWidth, kExperts);
+  formats[19] = Vector(kExperts);
+  formats[22] = Matrix(Encoding::kF32, kExpertHidden, kExperts);
+  formats[23] = Matrix(Encoding::kF32, kExpertHidden, kExperts);
+  formats[24] = Matrix(Encoding::kF32, kWidth, kExperts);
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 3, 0, 0, 1), Seg(1, 2, 7, 0, 2)}}},
+      {.shape = {.segments = {Seg(0, 1, 3, 0, 1)}}},
+  };
+  Compare(*in, formats, {}, steps, 1e-5);
+  auto g = BuildComponent(*in, steps[0].shape, formats, {});
+  ASSERT_TRUE(g.has_value()) << g.error();
+  EXPECT_EQ(CountIn(g->step.graph, ir::Op::kRoute), 1U);
+}
+
+TEST(ComponentsTest, LinearHeadScaleAndSoftcapMatchesReference) {
+  const std::vector<Step> rows{
+      {.shape = {.segments = {Seg(0, 3, 0, 256, 1), Seg(1, 2, 7, 256, 2)}},
+       .tokens = {4, 0, 19, 7, 3}},
+  };
+  StageFacts facts = kFacts;
+  facts.softcap = 20.0;
+  auto head = MakeInstance(C("head.linear", {P("scale", R(0.1961161345243454))}), facts,
+                           Site::kOutput, 0, 4);
+  ASSERT_TRUE(head.has_value()) << head.error();
+  const std::vector<format::TensorFormat> hf{Matrix(Encoding::kF32, kWidth, 40)};
+  Compare(*head, hf, {}, rows, 1e-5);
+}
+
 }  // namespace
 }  // namespace llmp::components

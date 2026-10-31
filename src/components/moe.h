@@ -106,6 +106,7 @@ struct ExpertParams {
   bool ungated = false;
   bool relu2 = false;
   bool scale_expert_input = false;
+  bool swiglu_oai = false;
 };
 // h [width, rows]; gate_up [width, 2 · hidden, experts] when stacked, else
 // gate and up [width, hidden, experts]; down [hidden, width, experts];
@@ -117,14 +118,18 @@ struct ExpertParams {
 ir::TensorId EmitExperts(ir::Builder& b, ir::TensorId h, const Routed& routed, ir::TensorId gate,
                          ir::TensorId up, ir::TensorId down, ir::TensorId scale,
                          const ExpertParams& p, ir::TensorId gate_scale = {},
-                         ir::TensorId up_scale = {});
+                         ir::TensorId up_scale = {}, ir::TensorId gate_bias = {},
+                         ir::TensorId up_bias = {}, ir::TensorId down_bias = {});
 // The same over decoded expert arrays (each expert's matrix after the
 // last, GGML order; `up` unused when stacked) and the routing.
 std::vector<double> ExpertsReference(std::span<const double> h, const RoutedRef& routed,
                                      std::span<const float> gate, std::span<const float> up,
                                      std::span<const float> down, std::span<const float> scale,
                                      const ExpertParams& p, std::span<const float> gate_scale = {},
-                                     std::span<const float> up_scale = {});
+                                     std::span<const float> up_scale = {},
+                                     std::span<const float> gate_bias = {},
+                                     std::span<const float> up_bias = {},
+                                     std::span<const float> down_bias = {});
 
 }  // namespace llmp::components::moe
 
