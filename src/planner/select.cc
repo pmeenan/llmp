@@ -462,11 +462,9 @@ execution::OperandBinding BindingOf(const ir::Graph& graph, ir::TensorId operand
   // The weight itself, or a reshape of all of it: contiguous, at its start.
   ir::TensorId whole = operand;
   const ir::Node& producer = graph.node(graph.producer(operand));
-  if (producer.key == ir::Primitive(Op::kReshape)) {
-    const ir::TensorDesc& reshaped = graph.tensor(operand);
-    if (producer.nsrc != 1 || !producer.src[0].valid() || reshaped.view_offset != 0 ||
-        !ir::IsContiguous(reshaped))
-      return other;
+  const bool reshaped_view = producer.key == ir::Primitive(Op::kReshape);
+  if (reshaped_view) {
+    if (producer.nsrc != 1 || !producer.src[0].valid()) return other;
     whole = producer.src[0];
   }
   const ir::TensorDesc& weight = graph.tensor(whole);
@@ -474,6 +472,13 @@ execution::OperandBinding BindingOf(const ir::Graph& graph, ir::TensorId operand
   if (ref == nullptr || weight.is_view() ||
       graph.node(graph.producer(whole)).key != ir::Primitive(Op::kWeight))
     return other;
+  if (reshaped_view) {
+    const ir::TensorDesc& reshaped = graph.tensor(operand);
+    const bool regrouped = !ref->expert_array && ir::RowAddressable(weight.format) &&
+                           reshaped.ne(0) == weight.ne(0) &&
+                           ir::Elements(reshaped.shape()) == ir::Elements(weight.shape());
+    if (reshaped.view_offset != 0 || (!ir::IsContiguous(reshaped) && !regrouped)) return other;
+  }
   return {.source = execution::OperandSource::kWholeWeight,
           .stored = {.rank = weight.format.shape.rank,
                      .stacked = weight.format.stacked,

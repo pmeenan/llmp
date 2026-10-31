@@ -69,6 +69,7 @@
 #include "kernels/ggml/lower.h"
 #include "kernels/ggml/tensors.h"
 #include "kernels/reference/decode.h"
+#include "kernels/reference/exec.h"
 #include "planner/plan.h"
 #include "providers/cuda/cuda_device_execution.h"
 
@@ -2181,6 +2182,150 @@ TEST_F(DecodeGpuTest, SharedLoweringExecutesOptionalAndStackedRowInterleavedScal
       }
     }
   }
+  const auto fence = execution->Record(stream).value();
+  ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
+  ASSERT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  EXPECT_TRUE(execution->Release(fence));
+  launch.reset();
+  EXPECT_TRUE(execution->DestroyStream(stream));
+}
+
+TEST_F(DecodeGpuTest, SharedLoweringExecutesWholeWeightRegroupedProducts) {
+  namespace kg = llmp::kernels::ggml;
+  namespace co = llmp::components;
+  namespace pl = llmp::planner;
+  namespace kn = llmp::kernels;
+  auto execution = llmp::providers::cuda::OpenDeviceExecution(0).value();
+  const auto stream = execution->CreateStream().value();
+  const auto native = execution->Submission(stream).value();
+  auto source = decode::DecodeResidentSelectedSource().value();
+  auto launch = source->Launch(0, *execution, stream, {}).value();
+  auto registry = execution::Registry::Create(source->Implementations()).value();
+  constexpr std::uint64_t n = 128, groups = 2, rows = 3, activation_bytes = 1U << 20;
+  const ir::WeightRef ref_weight{.stage = 0, .component = 7, .role = 0};
+  const pl::DeviceFacts device{
+      .device_class = "sm_121", .arch = arch_, .features = execution::kBf16Mma};
+
+  struct Case {
+    DecoderId decoder;
+    std::uint8_t stacked = 1;
+    bool tensor_scale = false;
+    std::uint32_t block_rows = 1;
+  };
+
+  const std::array cases{
+      Case{.decoder = DecoderId::kNvfp4Split, .stacked = 1, .tensor_scale = true},
+      Case{.decoder = DecoderId::kNvfp4Split, .stacked = 2, .tensor_scale = true},
+      Case{.decoder = DecoderId::kNvfp4Interleaved, .stacked = 1, .tensor_scale = false},
+      Case{.decoder = DecoderId::kMxfp8Split, .stacked = 1},
+      Case{.decoder = DecoderId::kMxfp4Split, .stacked = 1},
+      Case{.decoder = DecoderId::kAffineSplit, .stacked = 1},
+      Case{.decoder = DecoderId::kFp8ScaledSplit, .stacked = 1, .block_rows = 1},
+      Case{.decoder = DecoderId::kQ8_0Blocks, .stacked = 1},
+      Case{.decoder = DecoderId::kBf16Dense, .stacked = 1},
+      Case{.decoder = DecoderId::kF16Dense, .stacked = 1},
+      Case{.decoder = DecoderId::kQ1_0Blocks, .stacked = 1},
+      Case{.decoder = DecoderId::kIq1MBlocks, .stacked = 1},
+  };
+
+  for (const auto& c_info : cases) {
+    SCOPED_TRACE(std::format("decoder {} stacked {} scale {}", decode::DecoderName(c_info.decoder),
+                             c_info.stacked, c_info.tensor_scale));
+    const std::uint64_t k = KFor(c_info.decoder);
+    const auto host_weight = MakeWeight(c_info.decoder, k, n * groups, 1, rng_, c_info.tensor_scale,
+                                        c_info.stacked, c_info.block_rows, 128);
+    const auto weight = Upload(host_weight);
+    const auto x = Normal(k * rows * groups, rng_);
+
+    ir::Builder builder;
+    builder.SetOwner(0);
+    const auto w = builder.Weight(weight->format, ref_weight);
+    const auto regrouped = builder.Reshape(w, ir::ShapeOf({k, n, groups}));
+    const auto input = builder.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({k, rows, groups})));
+    const auto output = builder.MatMul(regrouped, input);
+    builder.Output(output);
+    auto graph = std::move(builder).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+
+    // Check CPU reference executor
+    auto reference = ref::Executor::Create(*graph);
+    ASSERT_TRUE(reference) << reference.error().detail;
+    std::vector<ref::PartView> ref_parts;
+    for (std::size_t i = 0; i < host_weight.roles.size(); ++i) {
+      ref_parts.push_back(ref::PartView{
+          .role = host_weight.roles[i],
+          .bytes = std::as_bytes(std::span(host_weight.bytes[i])),
+      });
+    }
+    ASSERT_TRUE(reference->Bind(w, ref_parts));
+    ASSERT_TRUE(reference->BindValues(input, x));
+    ASSERT_TRUE(reference->Run());
+    const auto ref_y = reference->Values(output);
+    ASSERT_TRUE(ref_y);
+
+    // Plan & Lower on GPU
+    std::vector<std::pair<std::string, PartRole>> parts;
+    for (const auto& part : weight->parts)
+      parts.emplace_back(std::format("part{}", parts.size()), part.role);
+    const std::array weights{co::StepWeight{.tensor = w, .ref = ref_weight, .parts = parts}};
+    auto plan = pl::Plan(graph->Clone(), registry, device, {},
+                         {.staged = std::vector<ir::TensorId>{input}});
+    ASSERT_TRUE(plan) << plan.error().detail;
+
+    Buffer activations(activation_bytes);
+    const kn::Addresses addresses{
+        .weight = [&](const ir::WeightRef& ref, PartRole role) -> std::uint64_t {
+          if (ref != ref_weight) return 0;
+          const auto at = std::ranges::find(weight->parts, role, &decode::DevicePart::role);
+          return at == weight->parts.end() ? 0 : reinterpret_cast<std::uintptr_t>(at->address);
+        },
+        .weight_rows = {},
+        .state = {},
+        .save = {},
+        .activations = reinterpret_cast<std::uintptr_t>(activations.as<void>()),
+        .activation_bytes = activation_bytes};
+
+    auto lowered = kg::LowerStep(
+        {*plan, co::GraphBuildIO{*graph, graph->inputs(), graph->outputs(), weights}, addresses},
+        registry, {}, {.selected_source = source.get()});
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+    ASSERT_EQ(lowered->selected.size(), 1U);
+    ASSERT_EQ(lowered->inputs.size(), 1U);
+
+    const auto input_bytes = x.size() * sizeof(float);
+    ASSERT_EQ(lowered->inputs[0].bytes, input_bytes);
+    ASSERT_EQ(cudaMemcpyAsync(reinterpret_cast<void*>(lowered->inputs[0].device_address), x.data(),
+                              input_bytes, cudaMemcpyHostToDevice,
+                              static_cast<cudaStream_t>(native.handle)),
+              cudaSuccess);
+
+    const auto& selected = lowered->selected[0];
+    auto bound = selected.call->Bind(*selected.implementation, *launch, {});
+    ASSERT_TRUE(bound) << Failed(bound)->detail;
+    ASSERT_TRUE((*bound)->Run(native));
+    ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
+
+    std::vector<float> got(n * rows * groups);
+    ASSERT_EQ(cudaMemcpy(got.data(), selected.tensor->data, got.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+
+    const double tol = Tolerance(c_info.decoder, false, k);
+    for (std::uint64_t g = 0; g < groups; ++g) {
+      for (std::uint64_t r = 0; r < rows; ++r) {
+        for (std::uint64_t j = 0; j < n; ++j) {
+          const auto at = (g * rows + r) * n + j;
+          const auto x_at = (g * rows + r) * k;
+          const auto dot = DotOf(weight->row(0, g * n + j), x.data() + x_at, k);
+          const double tol_bound = Bound(dot, tol);
+          EXPECT_LE(std::abs(got[at] - dot.sum), tol_bound);
+          EXPECT_LE(std::abs((*ref_y)[at] - dot.sum), tol_bound);
+          EXPECT_LE(std::abs(got[at] - (*ref_y)[at]), 2.0 * tol_bound);
+        }
+      }
+    }
+  }
+
   const auto fence = execution->Record(stream).value();
   ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
   ASSERT_EQ(execution->Query(fence).value(), llmp::providers::FenceState::kComplete);

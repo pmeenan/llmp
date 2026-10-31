@@ -212,6 +212,44 @@ TEST(IrTest, PackedSingletonAxesReshapeWithoutCopiesButLiveGapsRefuse) {
   EXPECT_FALSE(IsContiguous(overflow));
 }
 
+TEST(IrTest, WholeWeightRowAddressableRegroupingReshapesDirectly) {
+  // Row-addressable multipart weight reshapes without copies or layout failure.
+  Builder b;
+  const format::TensorFormat split{
+      .encoding = Encoding::kMxfp8, .layout = Layout::kSplit, .shape = ShapeOf({64, 32})};
+  const auto w = b.Weight(split, WeightRef{.role = 1});
+  const auto reshaped = b.Reshape(w, ShapeOf({64, 16, 2}));
+  ASSERT_TRUE(b.ok());
+  EXPECT_TRUE(b.tensor(reshaped).is_view());
+  EXPECT_EQ(UnitBytes(b.tensor(reshaped).format), 0U);
+  EXPECT_EQ(b.tensor(reshaped).ne(0), 64U);
+  EXPECT_EQ(b.tensor(reshaped).ne(1), 16U);
+  EXPECT_EQ(b.tensor(reshaped).ne(2), 2U);
+
+  // Non-row-addressable format (scale atoms) fails InferReshape.
+  Builder bad_layout;
+  const format::TensorFormat atoms{
+      .encoding = Encoding::kMxfp8, .layout = Layout::kScaleAtoms, .shape = ShapeOf({128, 128})};
+  const auto bad_w = bad_layout.Weight(atoms, WeightRef{.role = 2});
+  ASSERT_TRUE(bad_layout.ok());
+  bad_layout.Reshape(bad_w, ShapeOf({128, 64, 2}));
+  EXPECT_EQ(ErrorOf(bad_layout), GraphError::kShape);
+
+  // Mismatched ne(0) fails InferReshape.
+  Builder bad_k;
+  const auto bad_kw = bad_k.Weight(split, WeightRef{.role = 3});
+  bad_k.Reshape(bad_kw, ShapeOf({32, 32, 2}));
+  EXPECT_EQ(ErrorOf(bad_k), GraphError::kShape);
+
+  // Reshaping an existing view of a multipart weight fails.
+  Builder bad_view;
+  const auto vw = bad_view.Weight(split, WeightRef{.role = 4});
+  const auto v1 = bad_view.Reshape(vw, ShapeOf({64, 16, 2}));
+  ASSERT_TRUE(bad_view.ok());
+  bad_view.Reshape(v1, ShapeOf({64, 8, 4}));
+  EXPECT_EQ(ErrorOf(bad_view), GraphError::kShape);
+}
+
 TEST(IrTest, StorageBytesUsesCheckedStridedEnvelopeAndMultipartParts) {
   TensorDesc strided;
   strided.format = Dense(Encoding::kF32, ShapeOf({4, 3}));

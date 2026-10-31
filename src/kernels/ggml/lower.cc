@@ -457,6 +457,7 @@ class Lowering {
   // Whether a fused block-scaled grouped GEMM (moe_experts) reads the
   // weight: its scale-atom tables then take the GEMM's slab form.
   bool BlockScaledGemm(TensorId weight) const;
+  std::optional<TensorId> WholeWeightReshape(TensorId tensor) const;
   std::expected<ggml_tensor*, KernelFailure> MakeParts(TensorId out, const ir::TensorDesc& d,
                                                        const co::StepWeight& w);
   // GGML's builder call for primitive node `n` of `graph` over its
@@ -2187,6 +2188,39 @@ std::expected<void, KernelFailure> Lowering::MakeReduce(NodeId id, const ir::Nod
   return {};
 }
 
+std::optional<TensorId> Lowering::WholeWeightReshape(TensorId tensor) const {
+  if (!tensor.valid() || tensor.v >= p_.tensor_count()) return std::nullopt;
+  const ir::Node& reshape = p_.node(p_.producer(tensor));
+  if (reshape.key != ir::Primitive(Op::kReshape) || reshape.nsrc != 1 || !reshape.src[0].valid())
+    return std::nullopt;
+  const TensorId whole = reshape.src[0];
+  if (!whole.valid() || whole.v >= p_.tensor_count()) return std::nullopt;
+  const ir::Node& leaf = p_.node(p_.producer(whole));
+  const ir::TensorDesc& whole_desc = p_.tensor(whole);
+  const ir::TensorDesc& reshaped_desc = p_.tensor(tensor);
+  if (leaf.key != ir::Primitive(Op::kWeight) || whole_desc.is_view() || p_.root(whole) != whole ||
+      p_.root(tensor) != whole || reshaped_desc.view_offset != 0)
+    return std::nullopt;
+  const TensorId orig = primitive_.at(whole.v);
+  const auto at = orig.valid() ? weights_.find(orig.v) : weights_.end();
+  if (at == weights_.end() || at->second->ref.expert_array ||
+      (in_.addresses.weight_rows && in_.addresses.weight_rows(at->second->ref) != 0))
+    return std::nullopt;
+  for (const auto& node : p_.nodes()) {
+    bool written = false;
+    ir::ForEachWrite(p_, node, [&](TensorId r) {
+      if (r == whole || r == tensor) written = true;
+    });
+    if (written) return std::nullopt;
+  }
+  if (!ir::RowAddressable(whole_desc.format) || reshaped_desc.ne(0) != whole_desc.ne(0) ||
+      reshaped_desc.ne(1) == 0 ||
+      ir::Elements(reshaped_desc.shape()) != ir::Elements(whole_desc.shape()) ||
+      reshaped_desc.ne(1) * format::Matrices(reshaped_desc.format) != whole_desc.ne(1))
+    return std::nullopt;
+  return whole;
+}
+
 std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::Node& n) {
   const bool paired = n.key == ir::Fused(FusedKind::kPreparedProducts) && n.nout == 2;
   if ((!paired && n.nout != 1) || n.nsrc > GGML_MAX_SRC)
@@ -2200,6 +2234,33 @@ std::expected<void, KernelFailure> Lowering::MakeSelected(NodeId id, const ir::N
     SelectedOperand operand{
         .id = tensor, .desc = p_.tensor(tensor), .tensor = Ref(made), .parts = {}};
     if (made == nullptr) return Refused("a selected-source input was not made");
+    if (((n.key == ir::Primitive(Op::kMatMul) && i == 0) ||
+         (n.key == ir::Fused(FusedKind::kMatMulGlu) && i < 2))) {
+      if (const auto whole = WholeWeightReshape(tensor)) {
+        ggml_tensor* whole_made = made_.at(whole->v);
+        if (whole_made == nullptr) return Refused("a regrouped weight's leaf was not made");
+        SelectedWeightRegroup regroup{.stored_format = p_.tensor(*whole).format,
+                                      .stored_tensor = Ref(whole_made),
+                                      .logical_matrices = {}};
+        const std::uint64_t matrices = format::Matrices(operand.desc.format);
+        for (std::uint64_t m = 0; m < matrices; ++m) {
+          regroup.logical_matrices.push_back(SelectedRowRange{
+              .matrix = 0, .first = m * operand.desc.ne(1), .rows = operand.desc.ne(1)});
+        }
+        operand.regrouped_weight = std::move(regroup);
+        const auto parts = parts_.find(whole->v);
+        if (parts != parts_.end()) {
+          for (const auto& [role, part] : parts->second) {
+            operand.parts.push_back({role, Ref(part)});
+            dependencies.push_back(part);
+          }
+        } else {
+          dependencies.push_back(made);
+        }
+        inputs.push_back(std::move(operand));
+        continue;
+      }
+    }
     if (n.key == ir::Primitive(Op::kMatMulId) && i == 2) {
       const auto producer = p_.producer(tensor);
       const auto& route = p_.node(producer);
@@ -2314,6 +2375,34 @@ std::expected<void, KernelFailure> Lowering::MakeNode(NodeId id) {
   if (options_.selected_source && options_.selected_source->Owns(Selected(id)))
     return MakeSelected(id, n);
   switch (n.key.op) {
+    case Op::kReshape: {
+      if (n.nsrc == 1 && n.nout == 1 &&
+          (parts_.contains(n.src[0].v) || ir::UnitBytes(p_.tensor(n.out[0]).format) == 0)) {
+        const auto whole = WholeWeightReshape(n.out[0]);
+        if (!whole || made_.at(whole->v) == nullptr ||
+            std::ranges::contains(p_.outputs(), n.out[0]) ||
+            std::ranges::contains(p_.keep(), n.out[0])) {
+          return Refused(
+              "a multipart reshape is only valid as a selected product's whole-weight regrouping");
+        }
+        for (const NodeId r : readers_.at(n.out[0].v)) {
+          const auto& reader = p_.node(r);
+          const bool ok =
+              options_.selected_source && options_.selected_source->Owns(Selected(r)) &&
+              ((reader.key == ir::Primitive(Op::kMatMul) && reader.src[0] == n.out[0]) ||
+               (reader.key == ir::Fused(FusedKind::kMatMulGlu) &&
+                (reader.src[0] == n.out[0] || reader.src[1] == n.out[0])));
+          if (!ok) {
+            return Refused(
+                "a multipart reshape is only valid as a selected product's whole-weight "
+                "regrouping");
+          }
+        }
+        made_.at(n.out[0].v) = made_.at(whole->v);
+        return {};
+      }
+      break;
+    }
     case Op::kInput:
     case Op::kWeight:
     case Op::kState: {

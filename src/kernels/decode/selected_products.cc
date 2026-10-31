@@ -284,11 +284,12 @@ class BoundCall final : public BoundSelectedCall {
       for (std::uint64_t b3 = 0; b3 < g.batches3; ++b3) {
         for (std::uint64_t b2 = 0; b2 < g.batches2; ++b2) {
           const auto offset = (b3 * g.batches2 + b2) * g.rows;
+          const auto range = g.weight.Range(MatrixAt(g.weight, b2, b3, g.batches2, g.batches3));
           Product p{
-              .weight = {g.weight.format, std::span(*parts).first(g.weight.count),
-                         MatrixAt(g.weight, b2, b3, g.batches2, g.batches3)},
-              .first = 0,
-              .outputs = g.outputs,
+              .weight = {g.weight.stored_format, std::span(*parts).first(g.weight.count),
+                         range.matrix},
+              .first = range.first,
+              .outputs = range.rows,
               .x = reinterpret_cast<const float*>(static_cast<const std::byte*>(x_data) +
                                                   b2 * g.x_nb[2] + b3 * g.x_nb[3]),
               .rows = g.rows,
@@ -320,13 +321,14 @@ class BoundCall final : public BoundSelectedCall {
       for (std::uint64_t b3 = 0; b3 < g.batches3; ++b3) {
         for (std::uint64_t b2 = 0; b2 < g.batches2; ++b2) {
           const auto offset = (b3 * g.batches2 + b2) * g.rows;
+          const auto gate_range = g.gate.Range(MatrixAt(g.gate, b2, b3, g.batches2, g.batches3));
+          const auto up_range = g.up.Range(MatrixAt(g.up, b2, b3, g.batches2, g.batches3));
           GluProduct p{
-              .gate = {g.gate.format, std::span(*gate_parts).first(g.gate.count),
-                       MatrixAt(g.gate, b2, b3, g.batches2, g.batches3)},
-              .gate_first = 0,
-              .up = {g.up.format, std::span(*up_parts).first(g.up.count),
-                     MatrixAt(g.up, b2, b3, g.batches2, g.batches3)},
-              .up_first = 0,
+              .gate = {g.gate.stored_format, std::span(*gate_parts).first(g.gate.count),
+                       gate_range.matrix},
+              .gate_first = gate_range.first,
+              .up = {g.up.stored_format, std::span(*up_parts).first(g.up.count), up_range.matrix},
+              .up_first = up_range.first,
               .outputs = g.outputs,
               .glu = g.glu,
               .x = reinterpret_cast<const float*>(static_cast<const std::byte*>(x_data) +

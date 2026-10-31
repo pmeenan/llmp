@@ -616,6 +616,34 @@ std::expected<Vec, ExecFailure> Executor::Load(TensorId id,
   out.reserve(matrix ? ne[0] * ne[1] : Count(ne));
   const std::uint64_t unit = ir::UnitBytes(t.format);
   if (unit == 0) {
+    if (t.is_view()) {
+      const TensorDesc& root_desc = graph().tensor(graph().root(id));
+      if (t.view_offset != 0 || t.ne(0) != root_desc.ne(0) ||
+          !ir::RowAddressable(root_desc.format) ||
+          t.ne(1) * format::Matrices(t.format) != root_desc.ne(1)) {
+        return Fail(ExecError::kUnsupported, "an unsupported multipart view");
+      }
+      auto list = format::PartsOf(root_desc.format);
+      if (!list) {
+        return Fail(ExecError::kUnsupported, "a format without a size");
+      }
+      std::vector<PartView> views;
+      for (std::size_t i = 0; i < list->size(); ++i) {
+        views.push_back({.role = (*list)[i].role, .bytes = r.parts.at(i)});
+      }
+      const std::uint64_t rows = ne[1];
+      std::vector<float> f(static_cast<std::size_t>(ne[0] * rows));
+      const std::uint64_t end = matrix ? m0 + 1 : format::Matrices(t.format);
+      for (std::uint64_t m = m0; m < end; ++m) {
+        if (auto d = DecodeRows(root_desc.format, views, 0, m * rows, rows, f); !d) {
+          return Fail(ExecError::kUnsupported,
+                      std::format("decoding {}: {}", format::Info(root_desc.format.encoding).name,
+                                  DecodeErrorName(d.error())));
+        }
+        out.insert(out.end(), f.begin(), f.end());
+      }
+      return out;
+    }
     // A format in parts: a root, decoded whole.
     auto list = format::PartsOf(t.format);
     if (!list) {

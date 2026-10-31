@@ -510,7 +510,9 @@ Out InferReshape(const Ctx& c) {
   if (r == nullptr) {
     return Fail(GraphError::kArity, c, "a reshape needs its shape");
   }
-  LLMP_TRY(Want(IsContiguous(a), c, "reshapes a contiguous tensor"));
+  const bool row_regroup = UnitBytes(a.format) == 0 && !a.is_view() && a.view_offset == 0 &&
+                           RowAddressable(a.format) && r->ne(0) == a.ne(0);
+  LLMP_TRY(Want(IsContiguous(a) || row_regroup, c, "reshapes a contiguous tensor"));
   LLMP_TRY(Want(Elements(r->shape()) == Elements(a.shape()), c,
                 std::format("{} has another count than {}", Text(r->shape()), Text(a.shape()))));
   format::TensorFormat f = a.format;

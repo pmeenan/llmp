@@ -660,7 +660,13 @@ D-122).
         GQA ratios. All 235 focused tests across four suites, four legacy A/B/A
         screens (12 triplets) and independent review/repair verification pass;
         U7a remains open.
-        Remaining kernels: whole-weight output-A regrouping and fused encodings,
+        The [whole-weight regrouping with physical-part authority slice](experiments/selected-product-regroup/README.md)
+        enables 2D row-addressable weights (`[K, N * G]` -> `[K, N, G2, G3]`, such as `attention.mqa`'s `out_a`)
+        to execute directly from their stored physical parts without fictional part views or grouped copies across
+        all row-addressable decoders in shared selected products (`vector`, `matrix`, `matrix_fma`, `vector_glu`),
+        matching the CPU reference executor. All 344 focused unit, planner, IR, decode and GPU tests pass;
+        U7a remains open.
+        Remaining kernels: fused output-A encodings,
         owner-attention dynamic carriers and runtime head sizes; move
         `lower.cc`'s remaining shape-literal sub-selections into capabilities as
         separate implementations so plans and plan keys show them; merge or

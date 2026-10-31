@@ -121,7 +121,21 @@ bool WeightReadable(const execution::OperandFormat& o) {
                          .shape = {.ne = o.ne, .rank = 4}};
   // Multipart aliases have no physical part-view map in the shared lowering.
   // Native one-part contiguous aliases retain their supported offset semantics.
-  if (ir::UnitBytes(f) == 0) return !o.memory->is_view && o.memory->view_offset == 0;
+  if (ir::UnitBytes(f) == 0) {
+    if (!o.memory->is_view) return o.memory->view_offset == 0;
+    if (o.memory->view_offset != 0 || o.binding.source != execution::OperandSource::kWholeWeight ||
+        o.binding.stored.expert_array || o.binding.stored.rank == 0 || o.binding.stored.rank > 2 ||
+        o.binding.stored.stacked == 0)
+      return false;
+    std::uint64_t rows = o.ne[1];
+    if (__builtin_mul_overflow(rows, o.ne[2], &rows) ||
+        __builtin_mul_overflow(rows, o.ne[3], &rows))
+      return false;
+    format::TensorFormat stored = f;
+    stored.stacked = o.binding.stored.stacked;
+    stored.shape = ir::ShapeOf({o.ne[0], rows});
+    return ir::RowAddressable(stored);
+  }
   return o.memory->nb == ir::NaturalStrides(f);
 }
 bool ProductRows(const execution::OperandFormat& o) {

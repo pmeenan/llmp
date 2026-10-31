@@ -41,31 +41,84 @@ inline bool NativeType(const TensorRef& t, const format::TensorFormat& f) {
 }
 struct WeightGeometry {
   format::TensorFormat format{};
+  format::TensorFormat stored_format{};
   std::array<TensorRef, format::PartList::kMax> parts{};
   std::array<format::PartRole, format::PartList::kMax> roles{};
   std::array<StorageType, format::PartList::kMax> types{};
   std::array<std::array<std::int64_t, 4>, format::PartList::kMax> ne{};
   std::array<std::array<std::uint64_t, 4>, format::PartList::kMax> nb{};
   std::size_t count = 0;
+  bool regrouped = false;
+
+  SelectedRowRange Range(std::uint64_t m) const {
+    const std::uint64_t rows = format.shape.ne[1];
+    return regrouped ? SelectedRowRange{.matrix = 0, .first = m * rows, .rows = rows}
+                     : SelectedRowRange{.matrix = m, .first = 0, .rows = rows};
+  }
 };
 inline std::expected<WeightGeometry, Failure> WeightOf(const SelectedOperand& w) {
-  const auto& f = w.desc.format;
-  const auto decoder = DecoderOf(f);
-  const auto extents = format::PartsOf(f);
-  if (!decoder || !extents || f.shape.ne[0] >= (1ULL << 30) || f.shape.ne[1] >= (1ULL << 31) ||
-      f.shape.ne[0] % DecoderKMultiple(*decoder))
+  const auto& logical = w.desc.format;
+  const auto& stored = w.regrouped_weight ? w.regrouped_weight->stored_format : logical;
+  const auto decoder = DecoderOf(stored);
+  const auto logical_decoder = DecoderOf(logical);
+  const auto extents = format::PartsOf(stored);
+  if (auto ok = format::Validate(logical); !ok)
     return RefuseWeight("selected decoder weight format or index range is unsupported");
+  if (!decoder || !logical_decoder || *decoder != *logical_decoder || !extents ||
+      stored.shape.ne[0] >= (1ULL << 30) || stored.shape.ne[1] >= (1ULL << 31) ||
+      stored.shape.ne[0] % DecoderKMultiple(*decoder))
+    return RefuseWeight("selected decoder weight format or index range is unsupported");
+
+  if (w.regrouped_weight) {
+    if (!w.desc.is_view() || w.desc.view_offset != 0 || !ir::RowAddressable(stored))
+      return RefuseWeight(
+          "regrouped weight view offset must be 0 and stored format must be row addressable");
+    if (logical.encoding != stored.encoding || logical.layout != stored.layout ||
+        logical.params != stored.params || logical.shape.ne[0] != stored.shape.ne[0] ||
+        logical.shape.ne[1] == 0 || format::Matrices(stored) != 1)
+      return RefuseWeight("regrouped weight format attributes or matrices mismatch");
+    const std::uint64_t logical_matrices = format::Matrices(logical);
+    std::uint64_t total_rows = 0;
+    if (__builtin_mul_overflow(logical.shape.ne[1], logical_matrices, &total_rows) ||
+        total_rows != stored.shape.ne[1] ||
+        w.regrouped_weight->logical_matrices.size() != logical_matrices)
+      return RefuseWeight("regrouped weight row count or logical matrices count mismatch");
+    for (std::uint64_t m = 0; m < logical_matrices; ++m) {
+      const SelectedRowRange expected{
+          .matrix = 0, .first = m * logical.shape.ne[1], .rows = logical.shape.ne[1]};
+      if (w.regrouped_weight->logical_matrices[m] != expected)
+        return RefuseWeight("regrouped weight row range mismatch");
+    }
+  } else {
+    if (ir::UnitBytes(logical) == 0 && w.desc.is_view())
+      return RefuseWeight("an unauthenticated multipart weight view cannot be read directly");
+  }
+
   const bool native = w.parts.empty();
   if ((native && (extents->size() != 1 || (*extents)[0].role != format::PartRole::kData ||
                   !ir::IsContiguous(w.desc))) ||
       (!native && w.parts.size() != extents->size()))
     return RefuseWeight("selected decoder needs every physical weight part exactly once");
+
+  if (native && w.regrouped_weight) {
+    const TensorRef physical = w.regrouped_weight->stored_tensor;
+    if (!w.tensor || !physical || w.tensor.facts().data != physical.facts().data ||
+        w.tensor.facts().bytes != physical.facts().bytes)
+      return RefuseWeight("regrouped native weight physical storage mismatch");
+    for (std::size_t d = 0; d < 4; ++d) {
+      if (w.tensor.facts().ne[d] != static_cast<std::int64_t>(logical.shape.ne[d]))
+        return RefuseWeight("regrouped native weight logical dimensions mismatch");
+    }
+  }
+
   WeightGeometry g;
-  g.format = f;
+  g.format = logical;
+  g.stored_format = stored;
+  g.regrouped = w.regrouped_weight.has_value();
   g.count = extents->size();
   for (std::size_t i = 0; i < g.count; ++i) {
     const auto& e = (*extents)[i];
-    TensorRef t = w.tensor;
+    TensorRef t = (native && w.regrouped_weight) ? w.regrouped_weight->stored_tensor : w.tensor;
     if (!native) {
       const auto at = std::ranges::find(w.parts, e.role, &SelectedPart::role);
       if (at == w.parts.end() || std::ranges::count(w.parts, e.role, &SelectedPart::role) != 1)
@@ -77,10 +130,10 @@ inline std::expected<WeightGeometry, Failure> WeightOf(const SelectedOperand& w)
     if (!facts.contiguous || facts.bytes < e.bytes || facts.bytes > e.readable)
       return RefuseWeight("selected decoder weight part physical extent differs");
     if (native) {
-      if (!NativeType(facts.type, f))
+      if (!NativeType(facts.type, stored))
         return RefuseWeight("selected decoder native scalar type differs");
       for (std::size_t d = 0; d < 4; ++d)
-        if (facts.ne[d] != static_cast<std::int64_t>(f.shape.ne[d]))
+        if (facts.ne[d] != static_cast<std::int64_t>(stored.shape.ne[d]))
           return RefuseWeight("selected decoder native weight dimensions differ");
     } else if (facts.type != StorageType::kI8 &&
                !(e.role == format::PartRole::kTensorScale && facts.type == StorageType::kF32)) {
@@ -109,10 +162,17 @@ inline std::expected<std::array<DevicePart, format::PartList::kMax>, Failure> Bi
       return RefuseWeight("selected decoder weight address overflows");
     parts[i] = {g.roles[i], t.data, t.bytes};
   }
-  // Every matrix is checked before any kernel can be queued.
-  for (std::uint64_t m = 0; m < format::Matrices(g.format); ++m) {
-    if (auto operand = OperandOf({g.format, std::span(parts).first(g.count), m}); !operand)
+  // Every stored matrix is checked before any kernel can be queued.
+  for (std::uint64_t m = 0; m < format::Matrices(g.stored_format); ++m) {
+    if (auto operand = OperandOf({g.stored_format, std::span(parts).first(g.count), m}); !operand)
       return std::unexpected(Failure{.detail = operand.error()});
+  }
+  for (std::uint64_t m = 0; m < format::Matrices(g.format); ++m) {
+    const auto range = g.Range(m);
+    auto operand = OperandOf({g.stored_format, std::span(parts).first(g.count), range.matrix});
+    if (!operand || range.rows == 0 || range.first > operand->rows ||
+        range.rows > operand->rows - range.first)
+      return RefuseWeight("selected decoder weight matrix row range is out of bounds");
   }
   return parts;
 }

@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <limits>
 #include <memory>
 #include <span>
@@ -718,6 +719,286 @@ TEST(DecodeSelectedProducts, AffineWithF32ScaleAndZeroPointLowersSuccessfully) {
       ASSERT_TRUE(call) << call.error().detail;
     }
   }
+}
+
+TEST(DecodeSelectedProducts, WholeWeightRegroupedProductsLowerAcrossRowAddressableDecoders) {
+  auto source = de::ProductsSelectedSource();
+  ASSERT_TRUE(source);
+  const auto implementations = (*source)->Implementations();
+
+  struct Case {
+    de::DecoderId decoder;
+    std::uint8_t stacked = 1;
+    bool tensor_scale = false;
+    std::uint32_t block_rows = 1;
+  };
+
+  const std::array cases{
+      Case{.decoder = de::DecoderId::kNvfp4Split, .stacked = 1, .tensor_scale = true},
+      Case{.decoder = de::DecoderId::kNvfp4Split, .stacked = 2, .tensor_scale = true},
+      Case{.decoder = de::DecoderId::kNvfp4Interleaved, .stacked = 1, .tensor_scale = false},
+      Case{.decoder = de::DecoderId::kMxfp8Split, .stacked = 1},
+      Case{.decoder = de::DecoderId::kMxfp4Split, .stacked = 1},
+      Case{.decoder = de::DecoderId::kAffineSplit, .stacked = 1},
+      Case{.decoder = de::DecoderId::kFp8ScaledSplit, .stacked = 1, .block_rows = 1},
+      Case{.decoder = de::DecoderId::kQ8_0Blocks, .stacked = 1},
+      Case{.decoder = de::DecoderId::kBf16Dense, .stacked = 1},
+      Case{.decoder = de::DecoderId::kF16Dense, .stacked = 1},
+      Case{.decoder = de::DecoderId::kQ1_0Blocks, .stacked = 1},
+      Case{.decoder = de::DecoderId::kIq1MBlocks, .stacked = 1},
+  };
+
+  constexpr std::uint64_t k = 256;
+  constexpr std::uint64_t n = 128;
+  constexpr std::uint64_t groups = 2;
+  constexpr std::uint64_t n_total = n * groups;
+
+  for (const auto& c_info : cases) {
+    SCOPED_TRACE(
+        std::format("decoder {} stacked {}", de::DecoderName(c_info.decoder), c_info.stacked));
+    fmt::TensorFormat stored{.encoding = de::DecoderEncoding(c_info.decoder),
+                             .layout = de::DecoderLayout(c_info.decoder),
+                             .stacked = c_info.stacked,
+                             .shape = ir::ShapeOf({k, n_total})};
+    if (stored.encoding == fmt::Encoding::kNvfp4) {
+      stored.params.tensor_scale = c_info.tensor_scale;
+    } else if (stored.encoding == fmt::Encoding::kAffine) {
+      stored.params.bits = 4;
+      stored.params.group = 32;
+      stored.params.scale = fmt::AffineScale::kBF16;
+    } else if (stored.encoding == fmt::Encoding::kFp8Scaled) {
+      stored.params.block_rows = c_info.block_rows;
+      stored.params.block_cols = 128;
+    }
+
+    ASSERT_TRUE(ir::RowAddressable(stored));
+
+    fmt::TensorFormat logical = stored;
+    logical.shape = ir::ShapeOf({k, n, groups});
+
+    auto arena = kg::TensorArena::Create(32);
+    ASSERT_TRUE(arena);
+    auto* ctx = arena->context();
+
+    auto raw_w = RawWeight(ctx, stored, 0x100000);
+    raw_w.desc.format = logical;
+    raw_w.desc.nb = ir::NaturalStrides(logical);
+    raw_w.desc.view_of = ir::TensorId{1};
+    std::vector<kg::SelectedRowRange> ranges;
+    for (std::uint64_t m = 0; m < groups; ++m) {
+      ranges.push_back(kg::SelectedRowRange{.matrix = 0, .first = m * n, .rows = n});
+    }
+    raw_w.regrouped_weight = kg::SelectedWeightRegroup{
+        .stored_format = stored, .stored_tensor = raw_w.tensor, .logical_matrices = ranges};
+
+    for (const auto tmpl :
+         {de::Template::kVector, de::Template::kMatrix, de::Template::kMatrixFma}) {
+      if (tmpl == de::Template::kMatrix && !de::DecoderHasMma(c_info.decoder)) continue;
+      const auto impl = std::ranges::find(
+          implementations,
+          de::ImplementationName({.tmpl = tmpl, .gate = c_info.decoder, .up = c_info.decoder}),
+          &ex::Implementation::name);
+      ASSERT_NE(impl, implementations.end());
+
+      const std::uint64_t rows = tmpl == de::Template::kVector ? 2 : 32;
+      std::array inputs{raw_w, Activation(ctx, ir::ShapeOf({k, rows, groups}), fmt::Encoding::kF32,
+                                          GGML_TYPE_F32, 0x1000000)};
+      std::array outputs{Activation(ctx, ir::ShapeOf({n, rows, groups}), fmt::Encoding::kF32,
+                                    GGML_TYPE_F32, 0x2000000)};
+
+      ir::Node node;
+      node.key = ir::Primitive(ir::Op::kMatMul);
+      node.nsrc = 2;
+      node.nout = 1;
+      node.SetParams(ir::ProductParams{});
+
+      auto call = (*source)->Lower(*impl, node, inputs, outputs);
+      ASSERT_TRUE(call) << call.error().detail;
+      EXPECT_EQ((*call)->launches(), groups);
+    }
+
+    const auto glu_impl = std::ranges::find(
+        implementations,
+        de::ImplementationName(
+            {.tmpl = de::Template::kVectorGlu, .gate = c_info.decoder, .up = c_info.decoder}),
+        &ex::Implementation::name);
+    if (glu_impl != implementations.end()) {
+      auto raw_up = RawWeight(ctx, stored, 0x500000);
+      raw_up.desc.format = logical;
+      raw_up.desc.nb = ir::NaturalStrides(logical);
+      raw_up.desc.view_of = ir::TensorId{2};
+      std::vector<kg::SelectedRowRange> up_ranges;
+      for (std::uint64_t m = 0; m < groups; ++m) {
+        up_ranges.push_back(kg::SelectedRowRange{.matrix = 0, .first = m * n, .rows = n});
+      }
+      raw_up.regrouped_weight = kg::SelectedWeightRegroup{
+          .stored_format = stored, .stored_tensor = raw_up.tensor, .logical_matrices = up_ranges};
+
+      std::array glu_inputs{raw_w, raw_up,
+                            Activation(ctx, ir::ShapeOf({k, 2, groups}), fmt::Encoding::kF32,
+                                       GGML_TYPE_F32, 0x3000000)};
+      std::array glu_outputs{Activation(ctx, ir::ShapeOf({n, 2, groups}), fmt::Encoding::kF32,
+                                        GGML_TYPE_F32, 0x4000000)};
+
+      ir::Node glu_node;
+      glu_node.key = ir::Fused(ir::FusedKind::kMatMulGlu);
+      glu_node.nsrc = 3;
+      glu_node.nout = 1;
+      glu_node.SetParams(ir::GluParams{.kind = ir::GluKind::kSwiGlu, .swapped = false});
+
+      auto glu_call = (*source)->Lower(*glu_impl, glu_node, glu_inputs, glu_outputs);
+      ASSERT_TRUE(glu_call) << glu_call.error().detail;
+      EXPECT_EQ((*glu_call)->launches(), groups);
+    }
+  }
+}
+
+TEST(DecodeSelectedProducts, WholeWeightRegroupingRejectsUnauthenticatedMultipartViews) {
+  auto source = de::ProductsSelectedSource();
+  ASSERT_TRUE(source);
+  const auto implementations = (*source)->Implementations();
+  const auto impl = std::ranges::find(implementations, "llmp.decode.vector.affine.split",
+                                      &ex::Implementation::name);
+  ASSERT_NE(impl, implementations.end());
+
+  auto arena = kg::TensorArena::Create(16);
+  ASSERT_TRUE(arena);
+  auto* ctx = arena->context();
+
+  fmt::TensorFormat format{.encoding = fmt::Encoding::kAffine,
+                           .params = {.bits = 4, .group = 32, .scale = fmt::AffineScale::kBF16},
+                           .layout = fmt::Layout::kSplit,
+                           .shape = ir::ShapeOf({256, 128, 2})};
+  auto raw_w = RawWeight(ctx, format, 0x100000);
+  raw_w.desc.view_of = ir::TensorId{1};  // is_view() == true
+  // BUT regrouped_weight is not set!
+
+  std::array inputs{raw_w, Activation(ctx, ir::ShapeOf({256, 2, 2}), fmt::Encoding::kF32,
+                                      GGML_TYPE_F32, 0x1000000)};
+  std::array outputs{
+      Activation(ctx, ir::ShapeOf({128, 2, 2}), fmt::Encoding::kF32, GGML_TYPE_F32, 0x2000000)};
+
+  ir::Node node;
+  node.key = ir::Primitive(ir::Op::kMatMul);
+  node.nsrc = 2;
+  node.nout = 1;
+  node.SetParams(ir::ProductParams{});
+
+  auto call = (*source)->Lower(*impl, node, inputs, outputs);
+  EXPECT_FALSE(call.has_value());
+}
+
+TEST(DecodeSelectedProducts, WholeWeightRegroupingRejectsNonRowAddressableFormats) {
+  auto source = de::ProductsSelectedSource();
+  ASSERT_TRUE(source);
+  const auto implementations = (*source)->Implementations();
+
+  auto arena = kg::TensorArena::Create(16);
+  ASSERT_TRUE(arena);
+  auto* ctx = arena->context();
+
+  const std::array non_row_addressable{
+      fmt::TensorFormat{.encoding = fmt::Encoding::kNvfp4,
+                        .layout = fmt::Layout::kScaleAtoms,
+                        .shape = ir::ShapeOf({256, 256})},
+      fmt::TensorFormat{.encoding = fmt::Encoding::kMxfp8,
+                        .layout = fmt::Layout::kScaleAtoms,
+                        .shape = ir::ShapeOf({256, 256})},
+      fmt::TensorFormat{.encoding = fmt::Encoding::kMxfp4,
+                        .layout = fmt::Layout::kScaleAtoms,
+                        .shape = ir::ShapeOf({256, 256})},
+      fmt::TensorFormat{.encoding = fmt::Encoding::kFp8Scaled,
+                        .params = {.block_rows = 128, .block_cols = 128},
+                        .layout = fmt::Layout::kSplit,
+                        .shape = ir::ShapeOf({256, 256})},
+  };
+
+  for (const auto& stored : non_row_addressable) {
+    SCOPED_TRACE(fmt::Info(stored.encoding).name);
+    EXPECT_FALSE(ir::RowAddressable(stored));
+
+    fmt::TensorFormat logical = stored;
+    logical.shape = ir::ShapeOf({256, 128, 2});
+
+    const auto decoder = de::DecoderOf(stored);
+    if (!decoder) continue;
+    const auto impl = std::ranges::find(
+        implementations,
+        de::ImplementationName({.tmpl = de::Template::kVector, .gate = *decoder, .up = *decoder}),
+        &ex::Implementation::name);
+    if (impl == implementations.end()) continue;
+
+    auto raw_w = RawWeight(ctx, stored, 0x100000);
+    raw_w.desc.format = logical;
+    raw_w.desc.nb = ir::NaturalStrides(logical);
+    raw_w.desc.view_of = ir::TensorId{1};
+    std::vector<kg::SelectedRowRange> ranges;
+    for (std::uint64_t m = 0; m < 2; ++m) {
+      ranges.push_back(kg::SelectedRowRange{.matrix = 0, .first = m * 128, .rows = 128});
+    }
+    raw_w.regrouped_weight = kg::SelectedWeightRegroup{
+        .stored_format = stored, .stored_tensor = raw_w.tensor, .logical_matrices = ranges};
+
+    std::array inputs{raw_w, Activation(ctx, ir::ShapeOf({256, 2, 2}), fmt::Encoding::kF32,
+                                        GGML_TYPE_F32, 0x1000000)};
+    std::array outputs{
+        Activation(ctx, ir::ShapeOf({128, 2, 2}), fmt::Encoding::kF32, GGML_TYPE_F32, 0x2000000)};
+
+    ir::Node node;
+    node.key = ir::Primitive(ir::Op::kMatMul);
+    node.nsrc = 2;
+    node.nout = 1;
+    node.SetParams(ir::ProductParams{});
+
+    auto call = (*source)->Lower(*impl, node, inputs, outputs);
+    EXPECT_FALSE(call.has_value());
+  }
+}
+
+TEST(DecodeSelectedProducts, WholeWeightRegroupingRejectsMismatchedRowRanges) {
+  auto source = de::ProductsSelectedSource();
+  ASSERT_TRUE(source);
+  const auto implementations = (*source)->Implementations();
+  const auto impl = std::ranges::find(implementations, "llmp.decode.vector.affine.split",
+                                      &ex::Implementation::name);
+  ASSERT_NE(impl, implementations.end());
+
+  auto arena = kg::TensorArena::Create(16);
+  ASSERT_TRUE(arena);
+  auto* ctx = arena->context();
+
+  fmt::TensorFormat stored{.encoding = fmt::Encoding::kAffine,
+                           .params = {.bits = 4, .group = 32, .scale = fmt::AffineScale::kBF16},
+                           .layout = fmt::Layout::kSplit,
+                           .shape = ir::ShapeOf({256, 256})};
+  fmt::TensorFormat logical = stored;
+  logical.shape = ir::ShapeOf({256, 128, 2});
+
+  auto raw_w = RawWeight(ctx, stored, 0x100000);
+  raw_w.desc.format = logical;
+  raw_w.desc.nb = ir::NaturalStrides(logical);
+  raw_w.desc.view_of = ir::TensorId{1};
+  // Mismatched row range: rows = 64 != 128
+  std::vector<kg::SelectedRowRange> bad_ranges{
+      kg::SelectedRowRange{.matrix = 0, .first = 0, .rows = 64},
+      kg::SelectedRowRange{.matrix = 0, .first = 64, .rows = 64},
+  };
+  raw_w.regrouped_weight = kg::SelectedWeightRegroup{
+      .stored_format = stored, .stored_tensor = raw_w.tensor, .logical_matrices = bad_ranges};
+
+  std::array inputs{raw_w, Activation(ctx, ir::ShapeOf({256, 2, 2}), fmt::Encoding::kF32,
+                                      GGML_TYPE_F32, 0x1000000)};
+  std::array outputs{
+      Activation(ctx, ir::ShapeOf({128, 2, 2}), fmt::Encoding::kF32, GGML_TYPE_F32, 0x2000000)};
+
+  ir::Node node;
+  node.key = ir::Primitive(ir::Op::kMatMul);
+  node.nsrc = 2;
+  node.nout = 1;
+  node.SetParams(ir::ProductParams{});
+
+  auto call = (*source)->Lower(*impl, node, inputs, outputs);
+  EXPECT_FALSE(call.has_value());
 }
 
 }  // namespace

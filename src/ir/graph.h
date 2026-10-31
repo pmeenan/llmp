@@ -147,6 +147,11 @@ std::expected<std::uint64_t, std::string> StorageBytes(const TensorDesc& tensor)
 // A root's natural strides: units in order, rows packed (all zero where
 // UnitBytes is 0).
 std::array<std::uint64_t, format::kMaxDims> NaturalStrides(const format::TensorFormat& format);
+// Whether a 2D stored format's non-tensor-scale parts are all row-addressable,
+// so regrouping its rows [K, N * G] into [K, N, G2, G3] needs no part views
+// or format conversion.
+bool RowAddressable(const format::TensorFormat& format);
+
 // Whether its addressed units are packed in logical order. Strides of
 // singleton axes (one block on axis zero) are unobservable and may differ.
 bool IsContiguous(const TensorDesc& tensor);

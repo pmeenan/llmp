@@ -123,6 +123,19 @@ bool IsContiguous(const TensorDesc& tensor) {
   return true;
 }
 
+bool RowAddressable(const format::TensorFormat& format) {
+  const auto parts = format::PartsOf(format);
+  if (!parts || format.shape.rank == 0 || format.shape.rank > 2 || format.shape.ne[2] != 1 ||
+      format.shape.ne[3] != 1)
+    return false;
+  for (const auto& part : parts->parts()) {
+    if (part.role != format::PartRole::kTensorScale && !format::RowBytes(format, part.role)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool SameViewSource(const TensorDesc& was, const TensorDesc& now) {
   return was.format.shape == now.format.shape && was.format.encoding == now.format.encoding &&
          was.format.layout == now.format.layout && was.format.params == now.format.params &&

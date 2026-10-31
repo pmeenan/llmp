@@ -38,11 +38,23 @@ struct SelectedPart {
   format::PartRole role = format::PartRole::kData;
   TensorRef tensor{};
 };
+struct SelectedRowRange {
+  std::uint64_t matrix = 0;
+  std::uint64_t first = 0;
+  std::uint64_t rows = 0;
+  bool operator==(const SelectedRowRange&) const = default;
+};
+struct SelectedWeightRegroup {
+  format::TensorFormat stored_format{};
+  TensorRef stored_tensor{};
+  std::vector<SelectedRowRange> logical_matrices;
+};
 struct SelectedOperand {
   ir::TensorId id{};
   ir::TensorDesc desc{};
   TensorRef tensor{};
   std::vector<SelectedPart> parts;
+  std::optional<SelectedWeightRegroup> regrouped_weight{};
   // Typed evidence from direct, unmodified shared-step leaves. Row adapters
   // use both facts to tie device IDs to the runner's checked host slot map.
   std::optional<std::uint16_t> side_rows_component{};
