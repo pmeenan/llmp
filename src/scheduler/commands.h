@@ -68,6 +68,7 @@ struct DeviceWork {
   std::uint32_t stream = 0;  // an index into the lane's streams
   std::array<DeviceCopy, kMaxDeviceCopies> copies{};
   std::size_t count = 0;
+  bool coalesce = false;
 };
 
 // Device submission lane, VMM work (D-006, D-033): kMap creates backing

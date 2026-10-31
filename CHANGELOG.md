@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Registered `io_uring` buffers on the host-VMM landing zone and bounded
+  batched copies on a low-priority stream for write-back spills
+  ([evidence](docs/experiments/m35-uring-fixed-spill-stream/README.md)).
+
 - Throughput-first cohort scheduling bounds concurrent request starvation
   by calibrated unit time (`[client] starvation_bound_seconds = 60`, D-102),
   replacing unit-count aging so decode waves are not interrupted after single

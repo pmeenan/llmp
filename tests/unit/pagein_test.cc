@@ -266,7 +266,8 @@ class PageInTest : public ::testing::TestWithParam<bool> {
   // `copy`: the zone's copies on a copy lane of their own (Lanes::copy,
   // RE-029), with a stream of its own.
   void Build(std::size_t slots = kSlots, std::size_t board = 32, std::uint64_t budget = kSize * 64,
-             std::uint32_t span = llmp::providers::kNoCoalescing, bool copy = false) {
+             std::uint32_t span = llmp::providers::kNoCoalescing, bool copy = false,
+             bool spill_stream = false) {
     board_ = std::make_unique<CompletionBoard>(board, wake_);
     storage_lane_ = std::make_unique<StorageService>(
         storage_,
@@ -288,13 +289,23 @@ class PageInTest : public ::testing::TestWithParam<bool> {
     }
     if (copy) {
       copy_stream_ = execution_.CreateStream().value();
+      copy_streams_.push_back(copy_stream_);
+      if (spill_stream) {
+        spill_copy_stream_ =
+            execution_.CreateStream(llmp::providers::StreamPriority::kLow).value();
+        copy_streams_.push_back(spill_copy_stream_);
+      }
       copy_lane_ = std::make_unique<DeviceService>(
-          execution_, std::span<const StreamId>(&copy_stream_, 1), *board_,
+          execution_, copy_streams_, *board_,
           DeviceSettings{.queue = {.capacity = 16, .reserved = 4, .batch = 16}, .handoff = 16},
           nullptr);
     }
     ASSERT_LE(slots, kMostSlots);
-    LandingZone landing{.slots = {}, .slot_bytes = Bytes(kSize), .stream = 0};
+    LandingZone landing{
+        .slots = {},
+        .slot_bytes = Bytes(kSize),
+        .stream = 0,
+        .spill_stream = spill_stream ? std::optional<std::uint32_t>(1) : std::nullopt};
     for (std::size_t i = 0; i < slots; ++i) {
       landing.slots.push_back(Slot(i));
     }
@@ -537,6 +548,8 @@ class PageInTest : public ::testing::TestWithParam<bool> {
   std::unique_ptr<Scheduler> scheduler_;
 
   StreamId copy_stream_;
+  StreamId spill_copy_stream_;
+  std::vector<StreamId> copy_streams_;
   ReservationId zone_;
   llmp::providers::BackingId zone_backing_;
   ReservationId weights_;
@@ -1680,6 +1693,42 @@ TEST_P(PageInTest, WriteBackPreservesStateAcrossEvictionAndRestore) {
   Settle();
   EXPECT_EQ(restored_again.outcome, TaskOutcome::kSucceeded);
   EXPECT_TRUE(StateIs(0));
+}
+
+// Bounded batched copies on a low-priority spill stream: evicting multiple
+// live state extents dispatches their kCopyOut copies on LandingZone::spill_stream
+// and coalesces up to kMaxDeviceCopies spill copies under a single device fence,
+// preserving all state bytes across spill and restore.
+TEST_P(PageInTest, BatchedSpillCopiesOnLowPrioritySpillStream) {
+  Build(4, 32, kSize * 64, llmp::providers::kNoCoalescing, /*copy=*/true, /*spill_stream=*/true);
+  const ExtentId s0 = AddState(0);
+  const ExtentId s1 = AddState(1);
+  const ExtentId s2 = AddState(2);
+  const Closure before = catalog_.ClosureOfExtents(std::vector{s0, s1, s2}).value();
+
+  EvictProgram::Report e0;
+  EvictProgram::Report e1;
+  EvictProgram::Report e2;
+  ASSERT_TRUE(scheduler_->Start(1, Evicting(e0, {s0})).has_value());
+  ASSERT_TRUE(scheduler_->Start(2, Evicting(e1, {s1})).has_value());
+  ASSERT_TRUE(scheduler_->Start(3, Evicting(e2, {s2})).has_value());
+  Settle();
+  EXPECT_EQ(e0.outcome, TaskOutcome::kSucceeded);
+  EXPECT_EQ(e1.outcome, TaskOutcome::kSucceeded);
+  EXPECT_EQ(e2.outcome, TaskOutcome::kSucceeded);
+
+  // Multiple operations coalesced into batches on the copy lane:
+  EXPECT_GT(copy_lane_->coalesced_operations(), copy_lane_->coalesced_batches());
+  EXPECT_GE(copy_lane_->coalesced_batches(), 1U);
+
+  // Restoring through the zone brings every byte back faithfully:
+  LoadProgram::Report restored;
+  ASSERT_TRUE(scheduler_->Start(4, Load(restored, before)).has_value());
+  Settle();
+  EXPECT_EQ(restored.outcome, TaskOutcome::kSucceeded);
+  EXPECT_TRUE(StateIs(0));
+  EXPECT_TRUE(StateIs(1));
+  EXPECT_TRUE(StateIs(2));
 }
 
 // Incremental spill: restored from its place and not written since (its

@@ -140,6 +140,31 @@ void IoUring::Release() {
   fd_ = -1;
 }
 
+std::expected<void, std::error_code> IoUring::RegisterBuffers(const struct iovec* buffers,
+                                                              unsigned count) {
+  if (fd_ < 0) {
+    return std::unexpected(std::make_error_code(std::errc::bad_file_descriptor));
+  }
+  const long result =
+      ::syscall(__NR_io_uring_register, fd_, IORING_REGISTER_BUFFERS, buffers, count);
+  if (result < 0) {
+    return std::unexpected(LastError());
+  }
+  return {};
+}
+
+std::expected<void, std::error_code> IoUring::UnregisterBuffers() {
+  if (fd_ < 0) {
+    return std::unexpected(std::make_error_code(std::errc::bad_file_descriptor));
+  }
+  const long result =
+      ::syscall(__NR_io_uring_register, fd_, IORING_UNREGISTER_BUFFERS, nullptr, 0);
+  if (result < 0) {
+    return std::unexpected(LastError());
+  }
+  return {};
+}
+
 void* IoUring::NextEntry() {
   const unsigned head = Acquire(sq_head_);
   const unsigned tail = *sq_tail_ + sq_prepared_;
@@ -181,6 +206,39 @@ bool IoUring::PrepareWrite(int fd, const void* memory, std::uint32_t length, std
   entry->off = offset;
   entry->addr = reinterpret_cast<std::uint64_t>(memory);
   entry->len = length;
+  entry->user_data = user_data;
+  return true;
+}
+
+bool IoUring::PrepareReadFixed(int fd, void* memory, std::uint32_t length, std::uint64_t offset,
+                               std::uint16_t buf_index, std::uint64_t user_data) {
+  auto* entry = static_cast<io_uring_sqe*>(NextEntry());
+  if (entry == nullptr) {
+    return false;
+  }
+  entry->opcode = IORING_OP_READ_FIXED;
+  entry->fd = fd;
+  entry->off = offset;
+  entry->addr = reinterpret_cast<std::uint64_t>(memory);
+  entry->len = length;
+  entry->buf_index = buf_index;
+  entry->user_data = user_data;
+  return true;
+}
+
+bool IoUring::PrepareWriteFixed(int fd, const void* memory, std::uint32_t length,
+                                std::uint64_t offset, std::uint16_t buf_index,
+                                std::uint64_t user_data) {
+  auto* entry = static_cast<io_uring_sqe*>(NextEntry());
+  if (entry == nullptr) {
+    return false;
+  }
+  entry->opcode = IORING_OP_WRITE_FIXED;
+  entry->fd = fd;
+  entry->off = offset;
+  entry->addr = reinterpret_cast<std::uint64_t>(memory);
+  entry->len = length;
+  entry->buf_index = buf_index;
   entry->user_data = user_data;
   return true;
 }

@@ -733,6 +733,31 @@ requests on a resident model ([details](experiments/m35-starvation-bound/README.
 Targeted validation on `spark` passes `config_test`, `cohort_schedule_test`, `llm_prompt_sessions_test`,
 `api_test`, and `llm_scores_test` with zero failures.
 
+## Registered io_uring buffers on landing zone & low-priority batched spill stream (2026-10-31)
+
+Implemented registered `io_uring` buffers on the host-VMM landing zone and bounded
+batched copies on a low-priority stream for spills (`docs/plan.md` lines 1097–1098;
+`docs/flare-assessment.md` §11; [evidence and tests](experiments/m35-uring-fixed-spill-stream/README.md),
+prospective protocol `/tmp/protocol-m35-uring-fixed-spill-stream.md`,
+SHA-256 `296532da8f535e49c5d7102045206ebb611c24ab73d3c7cf23ec4553debc486f`):
+- `platform::IoUring` implements `RegisterBuffers`, `UnregisterBuffers`, `PrepareReadFixed`,
+  and `PrepareWriteFixed`.
+- `providers::UringStorage` implements `RegisterBuffers` (aligned at 4 KiB), uses
+  `IORING_OP_READ_FIXED` / `IORING_OP_WRITE_FIXED` (`fixed_submissions() > 0`) when
+  requests lie within registered buffers, and falls back to non-fixed I/O for
+  unregistered memory ranges.
+- `engine::PagedNode::Open()` registers the persistent host-VMM landing zone (`zone_`)
+  with storage best-effort, exposing `zone_buffers_registered()`, and unregisters it
+  at teardown.
+- `providers::DeviceExecution` adds `StreamPriority::kLow` (using `cuStreamCreateWithPriority`
+  with `cuCtxGetStreamPriorityRange` under CUDA).
+- `scheduler::LandingZone` supports `spill_stream`. In `Scheduler::OpenEvictStage`,
+  `kCopyOut` evictions dispatch on `spill_stream` with `coalesce = true`.
+- `scheduler::DeviceService` coalesces up to 4 consecutive `DeviceWork` commands with
+  `coalesce = true` on the same stream, launching copies back-to-back under a single
+  device fence (`coalesced_operations() > coalesced_batches()`).
+- All unit suites pass on the workstation and on `spark-b`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

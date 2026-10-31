@@ -378,6 +378,7 @@ struct LandingZone {
   std::vector<std::uint64_t> slots = {};  // NOLINT(readability-redundant-member-init)
   Bytes slot_bytes = {};                  // NOLINT(readability-redundant-member-init)
   std::uint32_t stream = 0;
+  std::optional<std::uint32_t> spill_stream = std::nullopt;
 };
 
 // What a page-in reached, reported to a PageInObserver.
@@ -720,7 +721,11 @@ class Scheduler {
   // Where the zone's copies go: the copy lane, or the device lane without
   // one.
   Route CopyRoute() const { return lanes_.copy != nullptr ? Route::kCopy : Route::kDevice; }
-  bool CanCopy() const { return lanes_.copy != nullptr || lanes_.device != nullptr; }
+  bool CanCopy() const {
+    const auto* copy = lanes_.copy != nullptr ? lanes_.copy : lanes_.device;
+    return copy != nullptr && (!settings_.landing.spill_stream.has_value() ||
+                               *settings_.landing.spill_stream < copy->streams());
+  }
 
   // A page-in's stages (the header's list).
   enum class Stage : std::uint8_t {

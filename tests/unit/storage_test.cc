@@ -824,6 +824,94 @@ TEST_F(UringTest, DirectReadsLandInPlace) {
   EXPECT_EQ(finished[0].bytes, 4 * kAlignment);
 }
 
+TEST_F(UringTest, FixedBufferRegistrationAndSubmissions) {
+  Buffer registered(4 * kAlignment);
+  Buffer unregistered(4 * kAlignment);
+  const std::array<llmp::providers::IoSegment, 1> segments = {{
+      {.memory = registered.data, .length = static_cast<std::uint32_t>(registered.size)},
+  }};
+  auto reg = storage_->RegisterBuffers(segments);
+  if (!reg && reg.error() == std::errc::operation_not_permitted) {
+    GTEST_SKIP() << "buffer registration denied by host policy";
+  }
+  ASSERT_TRUE(reg.has_value()) << reg.error().message();
+  EXPECT_EQ(storage_->registered_buffers(), 1U);
+  const std::uint64_t initial_fixed = storage_->fixed_submissions();
+
+  // Read inside registered buffer: uses IORING_OP_READ_FIXED
+  ASSERT_EQ(storage_->Submit(IoRequest{
+                .token = 10,
+                .kind = IoKind::kRead,
+                .fd = fd_,
+                .offset = 0,
+                .memory = registered.data,
+                .length = static_cast<std::uint32_t>(2 * kAlignment),
+                .segments = {},
+            }),
+            Submission::kAccepted);
+  EXPECT_EQ(storage_->fixed_submissions(), initial_fixed + 1);
+
+  // Write inside registered buffer: uses IORING_OP_WRITE_FIXED
+  ASSERT_EQ(storage_->Submit(IoRequest{
+                .token = 11,
+                .kind = IoKind::kWrite,
+                .fd = fd_,
+                .offset = 0,
+                .memory = registered.data,
+                .length = static_cast<std::uint32_t>(2 * kAlignment),
+                .segments = {},
+            }),
+            Submission::kAccepted);
+  EXPECT_EQ(storage_->fixed_submissions(), initial_fixed + 2);
+
+  // Read outside registered buffer: falls back to non-fixed IORING_OP_READ
+  ASSERT_EQ(storage_->Submit(IoRequest{
+                .token = 12,
+                .kind = IoKind::kRead,
+                .fd = fd_,
+                .offset = 0,
+                .memory = unregistered.data,
+                .length = static_cast<std::uint32_t>(2 * kAlignment),
+                .segments = {},
+            }),
+            Submission::kAccepted);
+  EXPECT_EQ(storage_->fixed_submissions(), initial_fixed + 2);
+
+  std::array<IoCompletion, 4> completions{};
+  std::size_t seen = 0;
+  for (int i = 0; i < 100 && storage_->in_flight() > 0; ++i) {
+    seen += storage_->Harvest(std::span(completions).subspan(seen), true);
+  }
+  EXPECT_EQ(storage_->in_flight(), 0U);
+  EXPECT_EQ(seen, 3U);
+  for (std::size_t i = 0; i < seen; ++i) {
+    EXPECT_EQ(completions[i].result, static_cast<std::int64_t>(2 * kAlignment));
+  }
+
+  // Unregister buffers cleanly
+  ASSERT_TRUE(storage_->RegisterBuffers({}).has_value());
+  EXPECT_EQ(storage_->registered_buffers(), 0U);
+
+  // Subsequent request falls back to plain read
+  ASSERT_EQ(storage_->Submit(IoRequest{
+                .token = 13,
+                .kind = IoKind::kRead,
+                .fd = fd_,
+                .offset = 0,
+                .memory = registered.data,
+                .length = static_cast<std::uint32_t>(kAlignment),
+                .segments = {},
+            }),
+            Submission::kAccepted);
+  EXPECT_EQ(storage_->fixed_submissions(), initial_fixed + 2);
+  seen = 0;
+  for (int i = 0; i < 100 && storage_->in_flight() > 0; ++i) {
+    seen += storage_->Harvest(std::span(completions).subspan(seen), true);
+  }
+  EXPECT_EQ(storage_->in_flight(), 0U);
+  EXPECT_EQ(seen, 1U);
+}
+
 // Vectored requests through the kernel (READV and WRITEV): each segment
 // takes its own part of the file range, in order, wherever it is; a span
 // past the file's end fills a prefix. Through the reader, adjacent pieces

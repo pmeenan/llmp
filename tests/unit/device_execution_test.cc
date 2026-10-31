@@ -182,4 +182,17 @@ TEST_F(DeviceExecutionTest, SubmissionAndCompletionLanesShareTheProvider) {
   EXPECT_TRUE(execution_.DestroyStream(stream).has_value());
 }
 
+TEST_F(DeviceExecutionTest, LowPriorityStreamCreatedCleanly) {
+  const auto default_stream = execution_.CreateStream(llmp::providers::StreamPriority::kDefault);
+  ASSERT_TRUE(default_stream.has_value());
+  EXPECT_EQ(execution_.PriorityOf(*default_stream), llmp::providers::StreamPriority::kDefault);
+
+  const auto low_stream = execution_.CreateStream(llmp::providers::StreamPriority::kLow);
+  ASSERT_TRUE(low_stream.has_value());
+  EXPECT_EQ(execution_.PriorityOf(*low_stream), llmp::providers::StreamPriority::kLow);
+
+  EXPECT_TRUE(execution_.DestroyStream(*default_stream).has_value());
+  EXPECT_TRUE(execution_.DestroyStream(*low_stream).has_value());
+}
+
 }  // namespace

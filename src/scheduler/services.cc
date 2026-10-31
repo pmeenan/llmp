@@ -984,32 +984,86 @@ void DeviceService::Launch(DeviceCommand& command) {
       command.work);
 }
 
+std::optional<DeviceCommand> DeviceService::PopCommand() {
+  if (pending_.has_value()) {
+    std::optional<DeviceCommand> cmd = std::move(pending_);
+    pending_.reset();
+    return cmd;
+  }
+  return queue_.TryPop();
+}
+
 void DeviceService::Copy(OperationId operation, const DeviceWork& work) {
   if (work.stream >= streams_.size() || work.count == 0 || work.count > kMaxDeviceCopies) {
     (void)board_.Accept(operation, Acceptance::kNotStarted);
     return;
   }
-  const providers::StreamId stream = streams_[work.stream];
-  bool queued = false;
-  bool refused = false;
-  bool unknown = false;
-  std::uint64_t bytes = 0;
-  for (std::size_t i = 0; i < work.count; ++i) {
-    const DeviceCopy& copy = work.copies.at(i);
-    const auto copied = copy.zero
-                            ? execution_.Zero(stream, copy.destination, copy.size)
-                            : execution_.Copy(stream, copy.destination, copy.source, copy.size);
-    if (copied) {
-      queued = true;
-      bytes += copy.size.value();
+  const providers::StreamId stream_id = streams_[work.stream];
+
+  struct BatchItem {
+    OperationId operation;
+    DeviceWork work;
+  };
+  std::array<BatchItem, kMaxDeviceCopies> batch;
+  std::size_t batch_count = 1;
+  batch[0] = BatchItem{.operation = operation, .work = work};
+
+  if (work.coalesce) {
+    std::size_t total_copies = work.count;
+    while (batch_count < kMaxDeviceCopies) {
+      auto next = PopCommand();
+      if (!next) {
+        break;
+      }
+      if (std::holds_alternative<DeviceWork>(next->work)) {
+        auto& next_work = std::get<DeviceWork>(next->work);
+        if (next_work.coalesce && next_work.stream == work.stream &&
+            next_work.count > 0 && total_copies + next_work.count <= kMaxDeviceCopies) {
+          total_copies += next_work.count;
+          batch[batch_count++] = BatchItem{.operation = next->operation, .work = next_work};
+          continue;
+        }
+      }
+      pending_ = std::move(*next);
+      break;
+    }
+    if (batch_count > 1) {
+      coalesced_batches_.fetch_add(1, std::memory_order_relaxed);
+      coalesced_operations_.fetch_add(batch_count, std::memory_order_relaxed);
+    }
+  }
+
+  std::array<BatchOp, kMaxDeviceCopies> ops{};
+  bool stop_batch = false;
+  for (std::size_t b = 0; b < batch_count; ++b) {
+    BatchOp& op = ops[b];
+    op.operation = batch[b].operation;
+    if (stop_batch) {
+      op.queued = false;
+      op.refused = true;
+      op.unknown = false;
+      op.bytes = 0;
       continue;
     }
-    // A known refusal queued nothing; an unknown outcome may have.
-    refused = true;
-    unknown = copied.error().error == providers::ProviderError::kUnknown;
-    break;
+    const DeviceWork& w = batch[b].work;
+    for (std::size_t i = 0; i < w.count; ++i) {
+      const DeviceCopy& c = w.copies.at(i);
+      const auto copied = c.zero
+                              ? execution_.Zero(stream_id, c.destination, c.size)
+                              : execution_.Copy(stream_id, c.destination, c.source, c.size);
+      if (copied) {
+        op.queued = true;
+        op.bytes += c.size.value();
+        continue;
+      }
+      op.refused = true;
+      op.unknown = copied.error().error == providers::ProviderError::kUnknown;
+      stop_batch = true;
+      break;
+    }
   }
-  Fence(operation, work.stream, queued, refused, unknown, bytes);
+
+  FenceBatch(work.stream, std::span(ops.data(), batch_count));
 }
 
 void DeviceService::Run(OperationId operation, LaunchWork& work) {
@@ -1031,20 +1085,25 @@ void DeviceService::Run(OperationId operation, LaunchWork& work) {
         result == JobResult::kUnknown, 0);
 }
 
-void DeviceService::Fence(OperationId operation, std::uint32_t stream, bool queued, bool refused,
-                          bool unknown, std::uint64_t bytes) {
-  // Recorded even when nothing started: the provider counts an attempted
-  // copy or launch as queued work, and only a fence seen complete balances
-  // it.
+void DeviceService::FenceBatch(std::uint32_t stream, std::span<const BatchOp> ops) {
   const auto fence = execution_.Record(streams_[stream]);
   const Clock::time_point recorded = Clock::now();
-  if (!queued && !unknown) {
-    (void)board_.Accept(operation, Acceptance::kNotStarted);
+
+  bool any_queued_or_unknown = false;
+  for (const auto& op : ops) {
+    if (!op.queued && !op.unknown) {
+      (void)board_.Accept(op.operation, Acceptance::kNotStarted);
+    } else {
+      (void)board_.Accept(op.operation, op.unknown ? Acceptance::kUnknown : Acceptance::kAccepted);
+      any_queued_or_unknown = true;
+    }
+  }
+
+  if (!any_queued_or_unknown) {
     if (fence) {
-      Hand(Watch{.operation = {},
+      Hand(Watch{.operations = {},
+                 .operation_count = 0,
                  .fence = *fence,
-                 .outcome = Outcome::kFailed,
-                 .bytes = 0,
                  .refusals = 0,
                  .stream = stream,
                  .recorded = recorded,
@@ -1052,22 +1111,47 @@ void DeviceService::Fence(OperationId operation, std::uint32_t stream, bool queu
     }
     return;
   }
-  (void)board_.Accept(operation, unknown ? Acceptance::kUnknown : Acceptance::kAccepted);
+
   if (!fence) {
-    // Nothing can show when the queued work ends.
-    (void)board_.Complete(
-        operation,
-        Terminal{.outcome = Outcome::kFailed, .bytes = bytes, .no_further_access = false});
+    for (const auto& op : ops) {
+      if (op.queued || op.unknown) {
+        (void)board_.Complete(
+            op.operation,
+            Terminal{.outcome = Outcome::kFailed, .bytes = op.bytes, .no_further_access = false});
+      }
+    }
     return;
   }
-  Hand(Watch{.operation = operation,
-             .fence = *fence,
-             .outcome = refused ? Outcome::kFailed : Outcome::kSucceeded,
-             .bytes = bytes,
-             .refusals = 0,
-             .stream = stream,
-             .recorded = recorded,
-             .relayed = {}});
+
+  Watch watch{.operations = {},
+              .operation_count = 0,
+              .fence = *fence,
+              .refusals = 0,
+              .stream = stream,
+              .recorded = recorded,
+              .relayed = {}};
+  for (const auto& op : ops) {
+    if (op.queued || op.unknown) {
+      watch.operations[watch.operation_count++] = Watch::WatchedOperation{
+          .operation = op.operation,
+          .outcome = op.refused ? Outcome::kFailed : Outcome::kSucceeded,
+          .bytes = op.bytes,
+      };
+    }
+  }
+  Hand(watch);
+}
+
+void DeviceService::Fence(OperationId operation, std::uint32_t stream, bool queued, bool refused,
+                          bool unknown, std::uint64_t bytes) {
+  const BatchOp op{
+      .operation = operation,
+      .queued = queued,
+      .refused = refused,
+      .unknown = unknown,
+      .bytes = bytes,
+  };
+  FenceBatch(stream, std::span(&op, 1));
 }
 
 void DeviceService::Back(OperationId operation, const BackingWork& work) {
@@ -1110,7 +1194,7 @@ void DeviceService::Finish() {
 bool DeviceService::SubmissionTurn() {
   bool progress = HandPending();
   for (std::size_t i = 0; i < settings_.queue.batch && !unhanded_; ++i) {
-    std::optional<DeviceCommand> command = queue_.TryPop();
+    std::optional<DeviceCommand> command = PopCommand();
     if (!command) {
       break;
     }
@@ -1118,7 +1202,7 @@ bool DeviceService::SubmissionTurn() {
     Launch(*command);
     progress = true;
   }
-  if (!unhanded_ && queue_.drained()) {
+  if (!unhanded_ && !pending_.has_value() && queue_.drained()) {
     Finish();
   }
   return progress;
@@ -1136,9 +1220,9 @@ void DeviceService::RunSubmission() {
     // Consumed before looking: a command queued after the look signals
     // again, so the sleep below returns at once.
     (void)submission_wake_.Consume();
-    std::optional<DeviceCommand> command = queue_.TryPop();
+    std::optional<DeviceCommand> command = PopCommand();
     if (!command) {
-      if (queue_.drained()) {
+      if (!pending_.has_value() && queue_.drained()) {
         break;
       }
       const auto now = Clock::now();
@@ -1178,12 +1262,15 @@ bool DeviceService::CompletionTurn() {
       continue;
     }
     if (state) {
-      if (it->operation.valid()) {
-        (void)board_.Complete(
-            it->operation,
-            Terminal{.outcome = it->outcome, .bytes = it->bytes, .no_further_access = true});
-        // Seen now, or later if the lane slept past it: then an
-        // overestimate, a likely end a little past the true one.
+      for (std::size_t i = 0; i < it->operation_count; ++i) {
+        const auto& op = it->operations[i];
+        if (op.operation.valid()) {
+          (void)board_.Complete(
+              op.operation,
+              Terminal{.outcome = op.outcome, .bytes = op.bytes, .no_further_access = true});
+        }
+      }
+      if (it->operation_count > 0) {
         expected_[it->stream].Add(Clock::now() - it->recorded);
       }
       releases_.push_back(Release{.fence = it->fence, .refusals = 0});
@@ -1192,10 +1279,13 @@ bool DeviceService::CompletionTurn() {
                 ++it->refusals >= settings_.refusals)) {
       // A device fault, or a refusal that persists: the work is unproven,
       // and its fence is never touched again.
-      if (it->operation.valid()) {
-        (void)board_.Complete(
-            it->operation,
-            Terminal{.outcome = Outcome::kFailed, .bytes = it->bytes, .no_further_access = false});
+      for (std::size_t i = 0; i < it->operation_count; ++i) {
+        const auto& op = it->operations[i];
+        if (op.operation.valid()) {
+          (void)board_.Complete(
+              op.operation,
+              Terminal{.outcome = Outcome::kFailed, .bytes = op.bytes, .no_further_access = false});
+        }
       }
     } else {
       base::Check(state.error().error == providers::ProviderError::kFailed,

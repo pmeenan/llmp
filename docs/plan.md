@@ -1095,7 +1095,8 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
         files, torn or corrupt data, not an adversary; artifacts keep
         SHA-256 under D-054), amending D-105's record format when it lands;
       - registered io_uring buffers on the host-VMM landing zone, and
-        bounded batched copies on a low-priority stream for spills.
+        bounded batched copies on a low-priority stream for spills
+        ([evidence and tests](experiments/m35-uring-fixed-spill-stream/README.md));
 - [x] **Seven-day retention default** (owner, 2026-10-20; D-055 as
       amended): idle conversations and turn checkpoints survive an idle
       weekend. Move `[memory] retention_hours`' default from 24 to 168

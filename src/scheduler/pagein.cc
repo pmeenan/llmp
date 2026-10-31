@@ -1002,7 +1002,8 @@ bool Scheduler::OpenEvictStage(catalog::ExtentId extent, Eviction& eviction) {
     case EvictStage::kCopyOut: {
       base::Check(eviction.slot.has_value(), "a write-back's copy without a slot");
       DeviceWork work;
-      work.stream = settings_.landing.stream;
+      work.stream = settings_.landing.spill_stream.value_or(settings_.landing.stream);
+      work.coalesce = true;
       work.copies.at(0) =
           DeviceCopy{.destination = settings_.landing.slots.at(eviction.slot.value_or(0)),
                      .source = place.destination,

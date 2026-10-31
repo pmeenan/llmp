@@ -44,12 +44,23 @@ class IoUring {
   unsigned submission_entries() const { return sq_entries_; }
   unsigned completion_entries() const { return cq_entries_; }
 
+  // Fixed buffer registration (IORING_REGISTER_BUFFERS,
+  // IORING_UNREGISTER_BUFFERS).
+  std::expected<void, std::error_code> RegisterBuffers(const struct iovec* buffers, unsigned count);
+  std::expected<void, std::error_code> UnregisterBuffers();
+
   // Queue one request; false if the submission queue is full. Nothing
   // reaches the kernel until Submit().
   bool PrepareRead(int fd, void* memory, std::uint32_t length, std::uint64_t offset,
                    std::uint64_t user_data);
   bool PrepareWrite(int fd, const void* memory, std::uint32_t length, std::uint64_t offset,
                     std::uint64_t user_data);
+  // Fixed buffers (IORING_OP_READ_FIXED, IORING_OP_WRITE_FIXED): `buf_index`
+  // identifies the registered buffer table entry.
+  bool PrepareReadFixed(int fd, void* memory, std::uint32_t length, std::uint64_t offset,
+                        std::uint16_t buf_index, std::uint64_t user_data);
+  bool PrepareWriteFixed(int fd, const void* memory, std::uint32_t length, std::uint64_t offset,
+                         std::uint16_t buf_index, std::uint64_t user_data);
   // Vectored (IORING_OP_READV, IORING_OP_WRITEV): `count` iovecs at
   // `vectors`, which must stay valid until the request completes (the
   // kernel may read them when it consumes the entry, on a later Submit()).

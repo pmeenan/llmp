@@ -98,6 +98,13 @@ class Storage {
   // still completes either way.
   virtual Submission Cancel(std::uint64_t token) = 0;
 
+  // Registers fixed buffers for direct I/O where the underlying provider
+  // supports it (io_uring). Default is a no-op returning success.
+  virtual std::expected<void, std::error_code> RegisterBuffers(
+      std::span<const IoSegment> /*buffers*/) {
+    return {};
+  }
+
   // Completions, up to out.size(); with `wait`, blocks until at least one
   // arrives if any request is in flight, or until woken.
   virtual std::size_t Harvest(std::span<IoCompletion> out, bool wait) = 0;

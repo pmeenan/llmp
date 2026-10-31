@@ -26,6 +26,7 @@
 #include <expected>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <system_error>
@@ -63,6 +64,10 @@ class UringStorage final : public Storage {
   Submission Cancel(std::uint64_t token) override;
   std::size_t Harvest(std::span<IoCompletion> out, bool wait) override;
   void Wake() override;
+  std::expected<void, std::error_code> RegisterBuffers(std::span<const IoSegment> buffers) override;
+
+  std::size_t registered_buffers() const noexcept { return registered_buffers_.size(); }
+  std::uint64_t fixed_submissions() const noexcept { return fixed_submissions_; }
 
  private:
   // Tokens with this bit are cancellations, never reported.
@@ -93,6 +98,12 @@ class UringStorage final : public Storage {
   std::map<std::uint64_t, std::uint32_t> cancelling_;
   std::vector<platform::Completion> scratch_;
   std::error_code last_error_;
+  struct RegisteredBuffer {
+    std::byte* base = nullptr;
+    std::size_t length = 0;
+  };
+  std::vector<RegisteredBuffer> registered_buffers_;
+  std::uint64_t fixed_submissions_ = 0;
   int wake_fd_ = -1;
   std::atomic<bool> woken_{false};  // any thread sets it; the owner clears it
   bool wake_armed_ = false;

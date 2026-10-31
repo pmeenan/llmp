@@ -532,6 +532,13 @@ class DeviceService {
     return submission_wake_.Anticipating(now);
   }
 
+  std::uint64_t coalesced_batches() const noexcept {
+    return coalesced_batches_.load(std::memory_order_relaxed);
+  }
+  std::uint64_t coalesced_operations() const noexcept {
+    return coalesced_operations_.load(std::memory_order_relaxed);
+  }
+
   // The submission lane's thread.
   bool SubmissionTurn();
   void RunSubmission();
@@ -542,10 +549,14 @@ class DeviceService {
  private:
   using Clock = base::WakeFlag::Clock;
   struct Watch {
-    OperationId operation;  // invalid for a fence that only balances its stream
+    struct WatchedOperation {
+      OperationId operation;
+      Outcome outcome = Outcome::kSucceeded;
+      std::uint64_t bytes = 0;
+    };
+    std::array<WatchedOperation, kMaxDeviceCopies> operations{};
+    std::size_t operation_count = 0;
     providers::FenceId fence;
-    Outcome outcome = Outcome::kSucceeded;
-    std::uint64_t bytes = 0;
     std::uint32_t refusals = 0;  // known query failures in a row
     std::uint32_t stream = 0;    // an index into streams_
     Clock::time_point recorded;  // when the fence was recorded
@@ -566,8 +577,17 @@ class DeviceService {
   void Back(OperationId operation, const BackingWork& work);
   // Records a fence after what a copy or job queued on streams_[stream]
   // and hands it over.
+  struct BatchOp {
+    OperationId operation;
+    bool queued = false;
+    bool refused = false;
+    bool unknown = false;
+    std::uint64_t bytes = 0;
+  };
+  void FenceBatch(std::uint32_t stream, std::span<const BatchOp> ops);
   void Fence(OperationId operation, std::uint32_t stream, bool queued, bool refused, bool unknown,
              std::uint64_t bytes);
+  std::optional<DeviceCommand> PopCommand();
   // Completion lane: how long it waits (or spins) before its next turn,
   // relaying to the owner and the submission lane as fences near their end.
   void AwaitCompletion(bool releasing);
@@ -585,6 +605,9 @@ class DeviceService {
   DeviceSettings settings_;
   base::BoundedQueue<DeviceCommand> queue_;
   base::BoundedQueue<Watch> handoff_;
+  std::optional<DeviceCommand> pending_;
+  std::atomic<std::uint64_t> coalesced_batches_{0};
+  std::atomic<std::uint64_t> coalesced_operations_{0};
   // Held by the submission lane around its provider calls; the completion
   // lane only ever tries it.
   std::mutex submitting_;

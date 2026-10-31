@@ -67,13 +67,17 @@ FakeDeviceExecution::~FakeDeviceExecution() {
   }
 }
 
-std::expected<StreamId, Failure> FakeDeviceExecution::CreateStream() {
+std::expected<StreamId, Failure> FakeDeviceExecution::CreateStream(StreamPriority priority) {
   const std::uint64_t token = NextToken();
   StreamId id;
   {
     const std::scoped_lock lock(mutex_);
-    id = streams_.Insert(
-        Stream{.steps = {}, .fences = 0, .unfenced = false, .native = token, .recording = nullptr});
+    id = streams_.Insert(Stream{.priority = priority,
+                                .steps = {},
+                                .fences = 0,
+                                .unfenced = false,
+                                .native = token,
+                                .recording = nullptr});
   }
   if (!id.valid()) {
     return std::unexpected(

@@ -57,7 +57,8 @@ class FakeDeviceExecution final : public DeviceExecution {
   FakeDeviceExecution(FakeDeviceExecution&&) = delete;
   FakeDeviceExecution& operator=(FakeDeviceExecution&&) = delete;
 
-  std::expected<StreamId, Failure> CreateStream() override;
+  std::expected<StreamId, Failure> CreateStream(
+      StreamPriority priority = StreamPriority::kDefault) override;
   std::expected<void, Failure> DestroyStream(StreamId stream) override;
   std::expected<void, Failure> Copy(StreamId stream, std::uint64_t destination,
                                     std::uint64_t source, Bytes size) override;
@@ -117,6 +118,14 @@ class FakeDeviceExecution final : public DeviceExecution {
     const std::scoped_lock lock(mutex_);
     return fences_.size();
   }
+  std::optional<StreamPriority> PriorityOf(StreamId stream) const {
+    const std::scoped_lock lock(mutex_);
+    const Stream* s = streams_.Find(stream);
+    if (s == nullptr) {
+      return std::nullopt;
+    }
+    return s->priority;
+  }
 
  private:
   struct Queued {
@@ -128,6 +137,7 @@ class FakeDeviceExecution final : public DeviceExecution {
     HostWork work;  // kHost
   };
   struct Stream {
+    StreamPriority priority = StreamPriority::kDefault;
     std::deque<Queued> steps;
     std::size_t fences = 0;    // unreleased fences recorded on it
     bool unfenced = false;     // work queued since its last fence

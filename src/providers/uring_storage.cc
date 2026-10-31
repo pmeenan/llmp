@@ -23,6 +23,11 @@
 #include "providers/storage.h"
 
 namespace llmp::providers {
+namespace {
+
+constexpr std::size_t kRequiredAlignment = 4096;
+
+}  // namespace
 
 std::expected<std::unique_ptr<UringStorage>, std::error_code> UringStorage::Create(
     std::size_t depth) {
@@ -167,16 +172,80 @@ Submission UringStorage::Submit(const IoRequest& request) {
   if (request.memory == nullptr || request.length == 0) {
     return Submission::kNotStarted;
   }
-  const bool prepared = request.kind == IoKind::kRead
-                            ? ring_.PrepareRead(request.fd, request.memory, request.length,
-                                                request.offset, request.token)
-                            : ring_.PrepareWrite(request.fd, request.memory, request.length,
-                                                 request.offset, request.token);
+  std::optional<std::uint16_t> fixed_index;
+  const auto req_addr = reinterpret_cast<std::uintptr_t>(request.memory);
+  const auto req_len = static_cast<std::uintptr_t>(request.length);
+  for (std::size_t i = 0; i < registered_buffers_.size(); ++i) {
+    const auto buf_addr = reinterpret_cast<std::uintptr_t>(registered_buffers_[i].base);
+    const auto buf_len = static_cast<std::uintptr_t>(registered_buffers_[i].length);
+    if (req_addr >= buf_addr && (req_addr + req_len) <= (buf_addr + buf_len)) {
+      fixed_index = static_cast<std::uint16_t>(i);
+      break;
+    }
+  }
+  bool prepared = false;
+  if (fixed_index.has_value()) {
+    prepared = request.kind == IoKind::kRead
+                   ? ring_.PrepareReadFixed(request.fd, request.memory, request.length,
+                                            request.offset, *fixed_index, request.token)
+                   : ring_.PrepareWriteFixed(request.fd, request.memory, request.length,
+                                             request.offset, *fixed_index, request.token);
+    if (prepared) {
+      ++fixed_submissions_;
+    }
+  } else {
+    prepared = request.kind == IoKind::kRead
+                   ? ring_.PrepareRead(request.fd, request.memory, request.length,
+                                       request.offset, request.token)
+                   : ring_.PrepareWrite(request.fd, request.memory, request.length,
+                                        request.offset, request.token);
+  }
   if (!prepared) {
     return Submission::kNotStarted;
   }
   in_flight_.insert(request.token);
   return Hand();
+}
+
+std::expected<void, std::error_code> UringStorage::RegisterBuffers(
+    std::span<const IoSegment> buffers) {
+  if (in_flight() != 0) {
+    return std::unexpected(std::make_error_code(std::errc::device_or_resource_busy));
+  }
+  if (!registered_buffers_.empty()) {
+    auto unreg = ring_.UnregisterBuffers();
+    registered_buffers_.clear();
+    if (!unreg) {
+      return std::unexpected(unreg.error());
+    }
+  }
+  if (buffers.empty()) {
+    return {};
+  }
+  if (buffers.size() > kMaxSegments) {
+    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+  }
+  for (const IoSegment& segment : buffers) {
+    const auto addr = reinterpret_cast<std::uintptr_t>(segment.memory);
+    if (segment.memory == nullptr || segment.length == 0 ||
+        (addr % kRequiredAlignment != 0) || (segment.length % kRequiredAlignment != 0)) {
+      return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    }
+  }
+  std::vector<iovec> iovs;
+  iovs.reserve(buffers.size());
+  for (const IoSegment& segment : buffers) {
+    iovs.push_back(iovec{.iov_base = segment.memory, .iov_len = segment.length});
+  }
+  auto reg = ring_.RegisterBuffers(iovs.data(), static_cast<unsigned>(iovs.size()));
+  if (!reg) {
+    return std::unexpected(reg.error());
+  }
+  registered_buffers_.reserve(buffers.size());
+  for (const IoSegment& segment : buffers) {
+    registered_buffers_.push_back({.base = segment.memory, .length = segment.length});
+  }
+  return {};
 }
 
 Submission UringStorage::Cancel(std::uint64_t token) {

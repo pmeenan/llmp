@@ -47,6 +47,8 @@ using FenceId = base::Id<FenceTag>;
 
 enum class FenceState : std::uint8_t { kPending, kComplete };
 
+enum class StreamPriority : std::uint8_t { kDefault, kLow };
+
 // A stream's native handle, opaque to the core: only a kernel module built
 // for the provider's device interprets it (D-053).
 struct NativeStream {
@@ -62,7 +64,8 @@ class DeviceExecution {
   DeviceExecution& operator=(DeviceExecution&&) = delete;
   virtual ~DeviceExecution() = default;
 
-  virtual std::expected<StreamId, Failure> CreateStream() = 0;
+  virtual std::expected<StreamId, Failure> CreateStream(
+      StreamPriority priority = StreamPriority::kDefault) = 0;
   virtual std::expected<void, Failure> DestroyStream(StreamId stream) = 0;
 
   // Queues a copy of `size` bytes between device addresses (backing mapped

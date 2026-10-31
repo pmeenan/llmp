@@ -1655,4 +1655,17 @@ TEST(CudaPagedNodeTest, APageableWorkspaceTearsDownBeforeStartAndUnderARequest) 
   EXPECT_TRUE(finished.has_value()) << finished.error();
 }
 
+TEST(CudaPagedNodeTest, ZoneBuffersRegisteredAndLowPrioritySpillStream) {
+  ts::PagedNode node({.compute_streams = 2, .slots = 4, .inline_lanes = false});
+  ASSERT_TRUE(node.Open());
+  EXPECT_TRUE(node.zone_buffers_registered());
+  ASSERT_TRUE(node.MapWorkspace(kExtent, kExtent));
+  const std::uint64_t fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
+  ASSERT_TRUE(node.Start(Bytes(fixed + kExtent)));
+  node.Run();
+  const ts::Status finished = node.TearDown(std::span<ts::PagedModel* const>{});
+  EXPECT_TRUE(finished.has_value()) << finished.error();
+  EXPECT_FALSE(node.zone_buffers_registered());
+}
+
 }  // namespace

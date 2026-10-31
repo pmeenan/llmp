@@ -65,13 +65,24 @@ class CudaDeviceExecution final : public DeviceExecution {
   CudaDeviceExecution(CudaDeviceExecution&&) = delete;
   CudaDeviceExecution& operator=(CudaDeviceExecution&&) = delete;
 
-  std::expected<StreamId, Failure> CreateStream() override {
+  std::expected<StreamId, Failure> CreateStream(StreamPriority priority) override {
     if (auto current = Current(); !current) {
       return std::unexpected(current.error());
     }
     CUstream stream = nullptr;
-    if (const CUresult result = cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING);
-        result != CUDA_SUCCESS) {
+    CUresult result = CUDA_SUCCESS;
+    if (priority == StreamPriority::kLow) {
+      int least_priority = 0;
+      int greatest_priority = 0;
+      if (cuCtxGetStreamPriorityRange(&least_priority, &greatest_priority) == CUDA_SUCCESS) {
+        result = cuStreamCreateWithPriority(&stream, CU_STREAM_NON_BLOCKING, least_priority);
+      } else {
+        result = cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING);
+      }
+    } else {
+      result = cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING);
+    }
+    if (result != CUDA_SUCCESS) {
       return Error(result, "cuStreamCreate");
     }
     StreamId id;

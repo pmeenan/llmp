@@ -325,6 +325,10 @@ class CountingStorage final : public providers::Storage {
   providers::Submission Cancel(std::uint64_t token) override;
   std::size_t Harvest(std::span<providers::IoCompletion> out, bool wait) override;
   void Wake() override { inner_.Wake(); }
+  std::expected<void, std::error_code> RegisterBuffers(
+      std::span<const providers::IoSegment> buffers) override {
+    return inner_.RegisterBuffers(buffers);
+  }
 
   // When the oldest operation still in flight (submitted, its completion
   // not yet harvested) was submitted; none when nothing is. Any thread.
@@ -822,6 +826,7 @@ class PagedNode {
   std::uint64_t hang_cancels() const { return hang_cancels_; }
   // The storage wrapper (its held reads, NodeSettings::hold_reads).
   const CountingStorage& counting() const { return *counting_; }
+  bool zone_buffers_registered() const noexcept { return zone_buffers_registered_; }
 
   // Posts a program and waits for it to be destroyed. It refers to `done`,
   // and a job it queues may refer to the caller's frame, so this never
@@ -1260,6 +1265,7 @@ class PagedNode {
   std::optional<std::expected<void, scheduler::Fault>> stopped_;
   std::uint64_t request_ = 0;
   bool torn_down_ = false;
+  bool zone_buffers_registered_ = false;
   bool hang_cancelled_ = false;   // TakeHangCancelled
   std::vector<StepTimes> times_;  // by compute stream
   std::uint64_t direct_steps_ = 0;

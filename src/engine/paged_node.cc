@@ -208,13 +208,23 @@ Status PagedNode::Open() {
   }
   memory_ = std::move(device->memory);
   execution_ = std::move(device->execution);
-  for (std::size_t i = 0; i <= settings_.compute_streams; ++i) {
-    auto created = execution_->CreateStream();
+  for (std::size_t i = 0; i < settings_.compute_streams; ++i) {
+    auto created = execution_->CreateStream(providers::StreamPriority::kDefault);
     if (!created) {
       return Error("CreateStream failed");
     }
     streams_.push_back(*created);
   }
+  auto pagein_copy = execution_->CreateStream(providers::StreamPriority::kDefault);
+  if (!pagein_copy) {
+    return Error("CreateStream failed for copy stream");
+  }
+  streams_.push_back(*pagein_copy);
+  auto spill_copy = execution_->CreateStream(providers::StreamPriority::kLow);
+  if (!spill_copy) {
+    return Error("CreateStream failed for spill copy stream");
+  }
+  streams_.push_back(*spill_copy);
   // Two timing marks per compute stream (StepTimes), made now: made while
   // another thread launches into a full stream, one would block (RE-029).
   times_.assign(settings_.compute_streams, StepTimes{});
@@ -262,9 +272,22 @@ Status PagedNode::Open() {
   pool_metadata_ = std::move(*pool_metadata);
   base::Check(pool_metadata_->Charge(pool_bytes), "fixed pool metadata was prepaid");
   // The zone first: a persistent pool, mapped before anything pages.
-  return MapResident(zone_, "the landing zone", settings_.slots * settings_.slot_bytes,
-                     providers::BackingKind::kHost, MemoryClass::kStaging,
-                     catalog::Recovery::kPinned, kShared);
+  auto mapped = MapResident(zone_, "the landing zone", settings_.slots * settings_.slot_bytes,
+                            providers::BackingKind::kHost, MemoryClass::kStaging,
+                            catalog::Recovery::kPinned, kShared);
+  if (!mapped) {
+    return mapped;
+  }
+  std::vector<providers::IoSegment> segments;
+  segments.reserve(settings_.slots);
+  for (std::size_t i = 0; i < settings_.slots; ++i) {
+    segments.push_back(providers::IoSegment{
+        .memory = reinterpret_cast<std::byte*>(zone_.base + (i * settings_.slot_bytes)),
+        .length = static_cast<std::uint32_t>(settings_.slot_bytes),
+    });
+  }
+  zone_buffers_registered_ = storage_->RegisterBuffers(segments).has_value();
+  return {};
 }
 
 base::Bytes PagedNode::budget() const noexcept {
@@ -470,10 +493,12 @@ Status PagedNode::Start(Bytes budget, std::optional<NodePool> pool) {
       std::make_unique<sc::DeviceService>(*execution_, streams_, *board_, device, nullptr);
   if (settings_.copy_lane) {
     // The zone's copies on their own submission and completion lanes, on
-    // the copy stream alone: a model's job launching into a full stream
-    // (RE-029) blocks only the device lane.
+    // both copy streams (page-in and low-priority spill): a model's job
+    // launching into a full stream (RE-029) blocks only the device lane.
     copy_lane_ = std::make_unique<sc::DeviceService>(
-        *execution_, std::span<const providers::StreamId>(&streams_.back(), 1), *board_,
+        *execution_,
+        std::span<const providers::StreamId>(streams_.data() + settings_.compute_streams, 2),
+        *board_,
         sc::DeviceSettings{.queue = {.capacity = 256, .reserved = 16, .batch = 32},
                            .handoff = kLaneHandoff},
         nullptr);
@@ -515,7 +540,8 @@ Status PagedNode::Start(Bytes budget, std::optional<NodePool> pool) {
   sc::LandingZone landing{
       .slots = {},
       .slot_bytes = Bytes(settings_.slot_bytes),
-      .stream = copy_lane_ != nullptr ? 0 : static_cast<std::uint32_t>(settings_.compute_streams)};
+      .stream = copy_lane_ != nullptr ? 0 : static_cast<std::uint32_t>(settings_.compute_streams),
+      .spill_stream = copy_lane_ != nullptr ? 1 : static_cast<std::uint32_t>(settings_.compute_streams + 1)};
   for (std::size_t i = 0; i < settings_.slots; ++i) {
     landing.slots.push_back(zone_.base + (i * settings_.slot_bytes));
   }
@@ -983,6 +1009,10 @@ Status PagedNode::TearDown(std::span<PagedModel* const> models) {
   }
   events_.clear();
   if (memory_ != nullptr) {
+    if (zone_buffers_registered_ && storage_ != nullptr && storage_->in_flight() == 0) {
+      (void)storage_->RegisterBuffers({});
+      zone_buffers_registered_ = false;
+    }
     for (Mapped* mapped : {&zone_, &activations_, &pool_}) {
       if (!::llmp::engine::ReleaseMapped(*memory_, *mapped)) {
         problems.push_back(std::format("{} could not be released", mapped->name));
