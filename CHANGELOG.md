@@ -24,6 +24,15 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Multimodal chat content intake (`AudioPart`, `VideoPart`), inline data URI decoding, and context-derived media bounds
+  (`src/chat/chat.{h,cc}`, `src/chat/media_intake.{h,cc}`, `src/chat/CMakeLists.txt`, `tests/unit/chat_test.cc`):
+  extended `MessagePart` with `AudioPart` and `VideoPart`; added `ParseMediaSource` decoding RFC 2397 `data:...;base64,...`
+  URIs and raw base64 payloads with pre-decode byte bounds and default refusal of remote URLs (`http://`, `https://`,
+  `file://`, `ftp://`, `ws://`, `wss://`); and added `DeriveMediaIntakeBounds` and `InspectAndValidateChatMedia` inspecting
+  PNG/JPEG/WebP, WAV, and MP4 headers, splitting >30 s audio into 30 s windows, sampling video at 2 fps, and enforcing
+  aggregate context token budgets without artificial item-count caps (D-102), completing Spike 35
+  ([evidence](docs/experiments/m35-multimodal-chat-intake/README.md)).
+
 - AWQ, GPTQ (v1/v2, 4-bit/8-bit), and `compressed-tensors` (`nvfp4-pack-quantized`, `pack-quantized`) native importer support
   (`src/import/readers/hf_quant.{h,cc}`, `src/import/checkpoint.{h,cc}`, `src/import/transforms.{h,cc}`,
   `src/import/route.{h,cc}`, `src/import/normalize.cc`, `src/import/indexed_parts.cc`,

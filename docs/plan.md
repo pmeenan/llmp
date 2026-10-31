@@ -2224,7 +2224,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         the model's context (encoder tokens) rather than fixed counts,
         configurable, permissive by default (D-102). The image, audio and
         video decoders are chosen under D-017 and D-080, and they and the
-        intake take the heavy path.
+        intake take the heavy path ([multimodal chat intake, data URI decode and context bounds](experiments/m35-multimodal-chat-intake/README.md)).
 - [ ] **Decision models over the Jev API** (D-101, the owner,
       2026-10-02): `POST /v1/systemone`, wire-compatible with TypeSafe's
       Jev/SystemOne OpenAPI spec, which the TypeSafe SDKs, gateways and

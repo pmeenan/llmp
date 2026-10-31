@@ -121,7 +121,17 @@ struct ImagePart {
   std::string media_type;
   std::string source;
 };
-using MessagePart = std::variant<TextPart, ToolUsePart, ToolResultPart, ImagePart>;
+struct AudioPart {
+  std::string media_type;
+  std::string source;
+  std::string format = {};
+};
+struct VideoPart {
+  std::string media_type;
+  std::string source;
+};
+using MessagePart =
+    std::variant<TextPart, ToolUsePart, ToolResultPart, ImagePart, AudioPart, VideoPart>;
 
 class Content {
  public:

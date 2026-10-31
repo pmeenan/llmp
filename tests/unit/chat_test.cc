@@ -14,16 +14,19 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "base/json.h"
 #include "base/sha256.h"
+#include "chat/media_intake.h"
 #include "chat/pyjson.h"
 #include "expected_error.h"
 #include "tokenizer/unicode.h"
@@ -1191,6 +1194,383 @@ TEST(ToolHistory, LegacyNameStorageIsCountedBeforeProjection) {
   auto refused = chat::ProjectContent(*projected);
   ASSERT_FALSE(refused);
   EXPECT_TRUE(refused.error().bound);
+}
+
+std::string Base64Encode(std::span<const std::uint8_t> data) {
+  static constexpr char kChars[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((data.size() + 2) / 3) * 4);
+  std::size_t i = 0;
+  for (; i + 2 < data.size(); i += 3) {
+    const std::uint32_t n = (static_cast<std::uint32_t>(data[i]) << 16) |
+                            (static_cast<std::uint32_t>(data[i + 1]) << 8) |
+                            static_cast<std::uint32_t>(data[i + 2]);
+    out.push_back(kChars[(n >> 18) & 0x3F]);
+    out.push_back(kChars[(n >> 12) & 0x3F]);
+    out.push_back(kChars[(n >> 6) & 0x3F]);
+    out.push_back(kChars[n & 0x3F]);
+  }
+  if (i + 1 == data.size()) {
+    const std::uint32_t n = static_cast<std::uint32_t>(data[i]) << 16;
+    out.push_back(kChars[(n >> 18) & 0x3F]);
+    out.push_back(kChars[(n >> 12) & 0x3F]);
+    out.push_back('=');
+    out.push_back('=');
+  } else if (i + 2 == data.size()) {
+    const std::uint32_t n = (static_cast<std::uint32_t>(data[i]) << 16) |
+                            (static_cast<std::uint32_t>(data[i + 1]) << 8);
+    out.push_back(kChars[(n >> 18) & 0x3F]);
+    out.push_back(kChars[(n >> 12) & 0x3F]);
+    out.push_back(kChars[(n >> 6) & 0x3F]);
+    out.push_back('=');
+  }
+  return out;
+}
+
+std::vector<std::uint8_t> MakeMinimalPng(std::uint32_t width, std::uint32_t height) {
+  std::vector<std::uint8_t> png = {
+      0x89,
+      0x50,
+      0x4E,
+      0x47,
+      0x0D,
+      0x0A,
+      0x1A,
+      0x0A,  // signature
+      0x00,
+      0x00,
+      0x00,
+      0x0D,  // chunk len = 13
+      'I',
+      'H',
+      'D',
+      'R',
+      static_cast<std::uint8_t>((width >> 24) & 0xFF),
+      static_cast<std::uint8_t>((width >> 16) & 0xFF),
+      static_cast<std::uint8_t>((width >> 8) & 0xFF),
+      static_cast<std::uint8_t>(width & 0xFF),
+      static_cast<std::uint8_t>((height >> 24) & 0xFF),
+      static_cast<std::uint8_t>((height >> 16) & 0xFF),
+      static_cast<std::uint8_t>((height >> 8) & 0xFF),
+      static_cast<std::uint8_t>(height & 0xFF),
+      0x08,
+      0x02,
+      0x00,
+      0x00,
+      0x00,  // 8-bit RGB
+      0x00,
+      0x00,
+      0x00,
+      0x00,  // CRC
+  };
+  return png;
+}
+
+std::vector<std::uint8_t> MakeMinimalWav(std::uint32_t sample_rate, double duration_seconds) {
+  const std::uint32_t num_frames =
+      static_cast<std::uint32_t>(std::llround(sample_rate * duration_seconds));
+  const std::uint32_t data_bytes = num_frames * 2;  // 16-bit mono
+  const std::uint32_t riff_size = 36 + data_bytes;
+  std::vector<std::uint8_t> wav;
+  wav.reserve(44 + data_bytes);
+  // RIFF header
+  wav.push_back('R');
+  wav.push_back('I');
+  wav.push_back('F');
+  wav.push_back('F');
+  wav.push_back(static_cast<std::uint8_t>(riff_size & 0xFF));
+  wav.push_back(static_cast<std::uint8_t>((riff_size >> 8) & 0xFF));
+  wav.push_back(static_cast<std::uint8_t>((riff_size >> 16) & 0xFF));
+  wav.push_back(static_cast<std::uint8_t>((riff_size >> 24) & 0xFF));
+  wav.push_back('W');
+  wav.push_back('A');
+  wav.push_back('V');
+  wav.push_back('E');
+  // fmt chunk
+  wav.push_back('f');
+  wav.push_back('m');
+  wav.push_back('t');
+  wav.push_back(' ');
+  wav.push_back(16);
+  wav.push_back(0);
+  wav.push_back(0);
+  wav.push_back(0);  // len 16
+  wav.push_back(1);
+  wav.push_back(0);  // PCM = 1
+  wav.push_back(1);
+  wav.push_back(0);  // channels = 1
+  wav.push_back(static_cast<std::uint8_t>(sample_rate & 0xFF));
+  wav.push_back(static_cast<std::uint8_t>((sample_rate >> 8) & 0xFF));
+  wav.push_back(static_cast<std::uint8_t>((sample_rate >> 16) & 0xFF));
+  wav.push_back(static_cast<std::uint8_t>((sample_rate >> 24) & 0xFF));
+  const std::uint32_t byte_rate = sample_rate * 2;
+  wav.push_back(static_cast<std::uint8_t>(byte_rate & 0xFF));
+  wav.push_back(static_cast<std::uint8_t>((byte_rate >> 8) & 0xFF));
+  wav.push_back(static_cast<std::uint8_t>((byte_rate >> 16) & 0xFF));
+  wav.push_back(static_cast<std::uint8_t>((byte_rate >> 24) & 0xFF));
+  wav.push_back(2);
+  wav.push_back(0);  // block_align = 2
+  wav.push_back(16);
+  wav.push_back(0);  // bits_per_sample = 16
+  // data chunk
+  wav.push_back('d');
+  wav.push_back('a');
+  wav.push_back('t');
+  wav.push_back('a');
+  wav.push_back(static_cast<std::uint8_t>(data_bytes & 0xFF));
+  wav.push_back(static_cast<std::uint8_t>((data_bytes >> 8) & 0xFF));
+  wav.push_back(static_cast<std::uint8_t>((data_bytes >> 16) & 0xFF));
+  wav.push_back(static_cast<std::uint8_t>((data_bytes >> 24) & 0xFF));
+  wav.resize(44 + data_bytes, 0);
+  return wav;
+}
+
+std::vector<std::uint8_t> MakeMinimalMp4(std::uint32_t width, std::uint32_t height,
+                                         std::uint32_t timescale, std::uint32_t duration) {
+  // mvhd box: header (8 bytes) + payload (24 bytes) = 32 bytes
+  // version 0: timescale at payload 12..15, duration at payload 16..19
+  std::vector<std::uint8_t> mvhd = {
+      0x00,
+      0x00,
+      0x00,
+      0x20,  // size = 32
+      'm',
+      'v',
+      'h',
+      'd',
+      0x00,
+      0x00,
+      0x00,
+      0x00,  // version = 0, flags = 0
+      0x00,
+      0x00,
+      0x00,
+      0x00,  // creation time
+      0x00,
+      0x00,
+      0x00,
+      0x00,  // mod time
+      static_cast<std::uint8_t>((timescale >> 24) & 0xFF),
+      static_cast<std::uint8_t>((timescale >> 16) & 0xFF),
+      static_cast<std::uint8_t>((timescale >> 8) & 0xFF),
+      static_cast<std::uint8_t>(timescale & 0xFF),
+      static_cast<std::uint8_t>((duration >> 24) & 0xFF),
+      static_cast<std::uint8_t>((duration >> 16) & 0xFF),
+      static_cast<std::uint8_t>((duration >> 8) & 0xFF),
+      static_cast<std::uint8_t>(duration & 0xFF),
+      0x00,
+      0x01,
+      0x00,
+      0x00,  // rate = 1.0
+  };
+
+  // tkhd box: header (8 bytes) + payload (84 bytes) = 92 bytes
+  // version 0: dim_offset = 76 -> width at 76..77 (16.16), height at 80..81 (16.16)
+  std::vector<std::uint8_t> tkhd(92, 0);
+  tkhd[0] = 0x00;
+  tkhd[1] = 0x00;
+  tkhd[2] = 0x00;
+  tkhd[3] = 0x5C;  // size = 92
+  tkhd[4] = 't';
+  tkhd[5] = 'k';
+  tkhd[6] = 'h';
+  tkhd[7] = 'd';
+  // box index 8 + 76 = 84:
+  tkhd[84] = static_cast<std::uint8_t>((width >> 8) & 0xFF);
+  tkhd[85] = static_cast<std::uint8_t>(width & 0xFF);
+  tkhd[86] = 0x00;
+  tkhd[87] = 0x00;
+  // box index 8 + 80 = 88:
+  tkhd[88] = static_cast<std::uint8_t>((height >> 8) & 0xFF);
+  tkhd[89] = static_cast<std::uint8_t>(height & 0xFF);
+  tkhd[90] = 0x00;
+  tkhd[91] = 0x00;
+
+  // trak box wrapping tkhd: size = 8 + 92 = 100
+  std::vector<std::uint8_t> trak;
+  trak.reserve(100);
+  trak.push_back(0x00);
+  trak.push_back(0x00);
+  trak.push_back(0x00);
+  trak.push_back(100);
+  trak.push_back('t');
+  trak.push_back('r');
+  trak.push_back('a');
+  trak.push_back('k');
+  trak.insert(trak.end(), tkhd.begin(), tkhd.end());
+
+  // moov box wrapping mvhd and trak: size = 8 + 32 + 100 = 140
+  std::vector<std::uint8_t> moov;
+  moov.reserve(140);
+  moov.push_back(0x00);
+  moov.push_back(0x00);
+  moov.push_back(0x00);
+  moov.push_back(140);
+  moov.push_back('m');
+  moov.push_back('o');
+  moov.push_back('o');
+  moov.push_back('v');
+  moov.insert(moov.end(), mvhd.begin(), mvhd.end());
+  moov.insert(moov.end(), trak.begin(), trak.end());
+
+  return moov;
+}
+
+TEST(ChatContent, ProjectContentRefusesAudioAndVideoOnTextOnlyRenderer) {
+  chat::Conversation conv_aud;
+  conv_aud.messages.push_back(chat::Message{
+      .role = chat::Role::kUser,
+      .content = std::vector<chat::MessagePart>{chat::AudioPart{"audio/wav", "dummy", "wav"}},
+  });
+  auto res_aud = chat::ProjectContent(conv_aud);
+  EXPECT_FALSE(res_aud.has_value());
+  EXPECT_NE(res_aud.error().reason.find("audio content requires a multimodal renderer"),
+            std::string_view::npos);
+
+  chat::Conversation conv_vid;
+  conv_vid.messages.push_back(chat::Message{
+      .role = chat::Role::kUser,
+      .content = std::vector<chat::MessagePart>{chat::VideoPart{"video/mp4", "dummy"}},
+  });
+  auto res_vid = chat::ProjectContent(conv_vid);
+  EXPECT_FALSE(res_vid.has_value());
+  EXPECT_NE(res_vid.error().reason.find("video content requires a multimodal renderer"),
+            std::string_view::npos);
+}
+
+TEST(MediaIntake, RefusesRemoteUrlsByDefaultForImageAudioAndVideo) {
+  EXPECT_FALSE(chat::ParseMediaSource("http://example.com/photo.png", "image/png", 1024, false));
+  EXPECT_FALSE(chat::ParseMediaSource("https://example.com/audio.wav", "audio/wav", 1024, false));
+  EXPECT_FALSE(chat::ParseMediaSource("file:///local/video.mp4", "video/mp4", 1024, false));
+  EXPECT_FALSE(chat::ParseMediaSource("ftp://remote.org/clip.mp4", "video/mp4", 1024, false));
+
+  // Even when allow_remote_urls is requested, fetching is not implemented
+  auto allow = chat::ParseMediaSource("https://example.com/img.jpg", "image/jpeg", 1024, true);
+  EXPECT_FALSE(allow.has_value());
+  EXPECT_NE(allow.error().find("remote media URL fetching is not implemented"), std::string::npos);
+
+  chat::Conversation conv;
+  conv.messages.push_back(chat::Message{
+      .role = chat::Role::kUser,
+      .content =
+          std::vector<chat::MessagePart>{
+              chat::TextPart{"look at this"},
+              chat::ImagePart{"image/png", "https://example.com/photo.png"},
+          },
+  });
+  chat::MediaIntakeBounds bounds;
+  bounds.allow_remote_urls = false;
+  auto res = chat::InspectAndValidateChatMedia(conv, bounds);
+  EXPECT_FALSE(res.has_value());
+  EXPECT_NE(res.error().find("remote media URLs are not permitted"), std::string::npos);
+}
+
+TEST(MediaIntake, EnforcesByteBoundBeforeBase64Decode) {
+  std::vector<std::uint8_t> dummy(100, 0x42);
+  const std::string b64 = Base64Encode(dummy);
+  const std::string uri = "data:image/png;base64," + b64;
+
+  auto res = chat::ParseMediaSource(uri, "image/png", 50, false);
+  EXPECT_FALSE(res.has_value());
+  EXPECT_NE(res.error().find("exceeds max_bytes bound"), std::string::npos);
+
+  auto ok = chat::ParseMediaSource(uri, "image/png", 150, false);
+  ASSERT_TRUE(ok.has_value()) << ok.error();
+  EXPECT_EQ(ok->bytes.size(), 100U);
+  EXPECT_EQ(ok->media_type, "image/png");
+}
+
+TEST(MediaIntake, AcceptsMultipleImagesBeyondFourWhenContextAndMemoryPermit) {
+  const auto png_bytes = MakeMinimalPng(32, 32);
+  const std::string b64 = "data:image/png;base64," + Base64Encode(png_bytes);
+  chat::Conversation conv;
+  std::vector<chat::MessagePart> parts;
+  for (int i = 0; i < 6; ++i) {
+    parts.push_back(chat::ImagePart{"image/png", b64});
+  }
+  conv.messages.push_back(chat::Message{
+      .role = chat::Role::kUser,
+      .content = std::move(parts),
+  });
+
+  chat::MediaIntakeBounds bounds = chat::DeriveMediaIntakeBounds(1ULL << 30, 32768, 100);
+  auto res = chat::InspectAndValidateChatMedia(conv, bounds);
+  ASSERT_TRUE(res.has_value()) << res.error();
+  EXPECT_EQ(res->size(), 6U);
+  for (const auto& item : *res) {
+    EXPECT_EQ(item.kind, chat::MediaKind::kImage);
+    EXPECT_EQ(item.width, 32U);
+    EXPECT_EQ(item.height, 32U);
+    EXPECT_GT(item.estimated_tokens, 0U);
+  }
+}
+
+TEST(MediaIntake, SplitsLongAudioInto30SecondWindowsAndChecksContextBudget) {
+  const auto wav_bytes = MakeMinimalWav(1000, 65.0);
+  const std::string b64 = "data:audio/wav;base64," + Base64Encode(wav_bytes);
+  chat::Conversation conv;
+  conv.messages.push_back(chat::Message{
+      .role = chat::Role::kUser,
+      .content = std::vector<chat::MessagePart>{chat::AudioPart{"audio/wav", b64, "wav"}},
+  });
+  chat::MediaIntakeBounds bounds;
+  bounds.tokens_per_audio_window = 750;
+  bounds.context_tokens = 32768;
+  auto res = chat::InspectAndValidateChatMedia(conv, bounds);
+  ASSERT_TRUE(res.has_value()) << res.error();
+  ASSERT_EQ(res->size(), 1U);
+  EXPECT_EQ(res->front().kind, chat::MediaKind::kAudio);
+  EXPECT_NEAR(res->front().duration_seconds, 65.0, 0.1);
+  EXPECT_EQ(res->front().audio_windows, 3U);
+  EXPECT_EQ(res->front().estimated_tokens, 2250U);
+}
+
+TEST(MediaIntake, InspectsMp4VideoHeaderAndSamples2FpsFrames) {
+  const auto mp4_bytes = MakeMinimalMp4(640, 480, 1000, 5000);
+  const std::string b64 = "data:video/mp4;base64," + Base64Encode(mp4_bytes);
+  chat::Conversation conv;
+  conv.messages.push_back(chat::Message{
+      .role = chat::Role::kUser,
+      .content = std::vector<chat::MessagePart>{chat::VideoPart{"video/mp4", b64}},
+  });
+  chat::MediaIntakeBounds bounds;
+  bounds.tokens_per_video_frame = 256;
+  bounds.context_tokens = 32768;
+  auto res = chat::InspectAndValidateChatMedia(conv, bounds);
+  ASSERT_TRUE(res.has_value()) << res.error();
+  ASSERT_EQ(res->size(), 1U);
+  EXPECT_EQ(res->front().kind, chat::MediaKind::kVideo);
+  EXPECT_EQ(res->front().width, 640U);
+  EXPECT_EQ(res->front().height, 480U);
+  EXPECT_NEAR(res->front().duration_seconds, 5.0, 0.01);
+  EXPECT_EQ(res->front().video_frames, 10U);
+  EXPECT_EQ(res->front().estimated_tokens, 2560U);
+}
+
+TEST(MediaIntake, RefusesWhenAggregateMediaTokensExceedContextBudget) {
+  const auto wav_bytes = MakeMinimalWav(1000, 65.0);
+  const std::string b64 = "data:audio/wav;base64," + Base64Encode(wav_bytes);
+  chat::Conversation conv;
+  conv.messages.push_back(chat::Message{
+      .role = chat::Role::kUser,
+      .content = std::vector<chat::MessagePart>{chat::AudioPart{"audio/wav", b64, "wav"}},
+  });
+
+  // 1. Media tokens exceed context_tokens directly (2250 > 2000)
+  chat::MediaIntakeBounds bounds;
+  bounds.context_tokens = 2000;
+  bounds.used_prompt_tokens = 0;
+  auto res = chat::InspectAndValidateChatMedia(conv, bounds);
+  EXPECT_FALSE(res.has_value());
+  EXPECT_NE(res.error().find("media intake context budget exceeded"), std::string::npos);
+
+  // 2. Used prompt tokens + media tokens exceed context_tokens (1000 + 2250 = 3250 > 3000)
+  bounds.context_tokens = 3000;
+  bounds.used_prompt_tokens = 1000;
+  res = chat::InspectAndValidateChatMedia(conv, bounds);
+  EXPECT_FALSE(res.has_value());
+  EXPECT_NE(res.error().find("media intake context budget exceeded"), std::string::npos);
 }
 
 }  // namespace

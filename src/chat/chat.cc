@@ -67,6 +67,8 @@ std::uint64_t PartBytes(const MessagePart& part, bool storage) {
           return AddBytes(AddBytes(bytes(p.id), bytes(p.name)), bytes(p.input_json));
         } else if constexpr (std::is_same_v<T, ToolResultPart>) {
           return AddBytes(AddBytes(bytes(p.tool_use_id), bytes(p.text)), bytes(p.name));
+        } else if constexpr (std::is_same_v<T, AudioPart>) {
+          return AddBytes(AddBytes(bytes(p.media_type), bytes(p.source)), bytes(p.format));
         } else {
           return AddBytes(bytes(p.media_type), bytes(p.source));
         }
@@ -238,8 +240,12 @@ std::expected<Conversation, Error> ProjectContent(const Conversation& conversati
         m.tool_result_is_error = result->is_error;
         m.tool_result_normalized = false;
         text = result->text;
-      } else {
+      } else if (std::holds_alternative<ImagePart>(part)) {
         return fail("image content requires a multimodal renderer");
+      } else if (std::holds_alternative<AudioPart>(part)) {
+        return fail("audio content requires a multimodal renderer");
+      } else if (std::holds_alternative<VideoPart>(part)) {
+        return fail("video content requires a multimodal renderer");
       }
     }
     m.content = calls && !has_text ? Content(std::nullopt) : Content(std::move(text));

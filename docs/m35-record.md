@@ -1013,6 +1013,16 @@ Implemented M3.5 plan items for AWQ, GPTQ (v1 and v2, 4-bit and 8-bit), and `com
 - **Verified in unit tests (`transforms_test`, `import_route_test`, `import_test`):**
   14/14 in `transforms_test`, 16/16 in `import_route_test` (including exact `kernels::reference::DecodeRows` parity for AWQ, GPTQ v1/v2 4-bit/8-bit, and row-packed weights), and 66/66 in `import_test` passed.
 
+## Multimodal chat content intake, inline data URI decoding and context-derived media bounds (2026-10-31, Spike 35)
+
+Implemented M3.5 plan items for multimodal chat content intake (`AudioPart`, `VideoPart`), inline RFC 2397 data URI decoding with remote URL refusal by default, and context/memory-derived media bounds (`docs/plan.md` lines 2220–2227; Spike 35; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-multimodal-chat-intake/README.md), prospective protocol `/tmp/protocol-m35-multimodal-chat-intake.md`, SHA-256 `e002810893ff2583eacf75990a8069ca562c6584f0b9bd1fdef24e442e947229`):
+- **Structured Content Parts (`src/chat/chat.{h,cc}`):**
+  Added `AudioPart` (`media_type`, `source`, `format`) and `VideoPart` (`media_type`, `source`) to `MessagePart`, updating `Content::PayloadBytes`, `StorageBytes`, `ProjectionBytes`, and `ProjectContent` so text-only renderers refuse non-text media parts with explicit diagnostic errors.
+- **Inline Data URI Decoding & Pre-Decode Header Inspection (`src/chat/media_intake.{h,cc}`):**
+  Added `ParseMediaSource` refusing remote URLs (`http://`, `https://`, `file://`, `ftp://`, `ws://`, `wss://`) by default (`allow_remote_urls = false`) and enforcing `max_bytes` before base64 buffer allocation; added layer-compliant pre-decode header inspectors for PNG/JPEG/WebP, WAV (`RIFF/WAVE`), and MP4 (`moov`/`mvhd`/`tkhd`); and added `DeriveMediaIntakeBounds` and `InspectAndValidateChatMedia` deriving permissive bounds from memory and remaining context tokens without fixed count caps (D-102), splitting >30 s audio into 30 s windows, sampling video at 2 fps, and enforcing aggregate prompt + media token budgets.
+- **Verified in unit tests (`tests/unit/chat_test.cc`):**
+  7/7 new `MediaIntake*` and `ChatContent*` unit tests and all 49/49 tests in `chat_test` passed.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,
