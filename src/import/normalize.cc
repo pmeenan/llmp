@@ -307,11 +307,16 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
                                match->is_shard};
     }
   if (!found && source_part != format::PartRole::kData && source_part != format::PartRole::kCodes) {
+    std::string_view stripped_name = name;
+    if (stripped_name.ends_with(".nvfp4_csf_fixed") || stripped_name.ends_with(".mxfp4_csf_fixed")) {
+      stripped_name.remove_suffix(16);
+    }
     for (std::string_view suffix :
          {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".weight_bias", ".weight_zero",
-          ".scales", ".biases", ".zeros"}) {
-      if (!name.ends_with(suffix)) continue;
-      const std::string base = std::string(name.substr(0, name.size() - suffix.size())) + ".weight";
+          ".scales", ".scale", ".biases", ".zeros"}) {
+      if (!stripped_name.ends_with(suffix)) continue;
+      const std::string base =
+          std::string(stripped_name.substr(0, stripped_name.size() - suffix.size())) + ".weight";
       if (auto weight = TensorName(t, container, base, layers, format::PartRole::kCodes, false)) {
         if (!weight->digits.empty())
           weight->digits = name.substr(
@@ -367,10 +372,15 @@ std::string PartName(std::string_view name, format::PartRole part, format::Encod
 }
 std::string WeightName(std::string_view name, format::PartRole part) {
   if (part == format::PartRole::kData || part == format::PartRole::kCodes) return std::string(name);
+  std::string_view stripped = name;
+  if (stripped.ends_with(".nvfp4_csf_fixed") || stripped.ends_with(".mxfp4_csf_fixed")) {
+    stripped.remove_suffix(16);
+  }
   for (std::string_view suffix : {".weight_scale_2", ".weight_scale_inv", ".weight_scale",
-                                  ".weight_bias", ".weight_zero", ".scales", ".biases", ".zeros"})
-    if (name.ends_with(suffix))
-      return std::string(name.substr(0, name.size() - suffix.size())) + ".weight";
+                                  ".weight_bias", ".weight_zero", ".scales", ".scale", ".biases",
+                                  ".zeros"})
+    if (stripped.ends_with(suffix))
+      return std::string(stripped.substr(0, stripped.size() - suffix.size())) + ".weight";
   return std::string(name);
 }
 bool IndexedSource(const Checkpoint& source) {
@@ -464,7 +474,9 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
           return std::ranges::contains(part.sources, ti);
         }))
       continue;
-    if (SemanticTensor(table, tensor.name)) {
+    if (SemanticTensor(table, tensor.name) ||
+        tensor.name.ends_with(".nvfp4_csf_exceptions") ||
+        tensor.name.ends_with(".mxfp4_csf_exceptions")) {
       inventory.dispositions[ti] = {SourceDispositionKind::kSemantic, 1};
       continue;
     }
@@ -1903,6 +1915,42 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     } else
       plan.values_.push_back({key, std::move(values)});
     plan.semantic_.push_back({ti, tensor.extent, base::Sha256{}.Update(bytes).Finish()});
+  }
+  std::set<std::size_t> recorded_exceptions;
+  for (std::size_t ti = 0; ti < plan.source_.tensors.size(); ++ti) {
+    auto& tensor = plan.source_.tensors[ti];
+    if (!tensor.csf) continue;
+    if (tensor.csf->exceptions_tensor_index) {
+      const std::size_t exc_ti = *tensor.csf->exceptions_tensor_index;
+      if (exc_ti >= input.tensors.size()) return Bad("CSF exceptions tensor index out of range");
+      const auto& exc_tensor = input.tensors[exc_ti];
+      const auto block = format::Info(tensor.format.encoding).block_elements;
+      if (block == 0) return Bad("CSF tensor encoding has 0 block elements");
+      const std::uint64_t max_elements =
+          tensor.format.shape.ne[1] * (tensor.format.shape.ne[0] / block);
+      if (exc_tensor.extent.bytes % 4 != 0 || exc_tensor.extent.bytes / 4 > max_elements)
+        return Bad("CSF exceptions tensor extent is invalid or exceeds scale grid", Rule::kBounds);
+      std::vector<std::byte> exc_bytes(static_cast<std::size_t>(exc_tensor.extent.bytes));
+      if (auto read = input.Read(exc_tensor.extent, 0, exc_bytes); !read)
+        return std::unexpected(read.error());
+      const std::size_t num_exc = exc_tensor.extent.bytes / 4;
+      tensor.csf->exceptions.reserve(num_exc);
+      for (std::size_t e = 0; e < num_exc; ++e) {
+        std::uint32_t word = 0;
+        for (unsigned b = 0; b < 4; ++b) {
+          word |= std::to_integer<std::uint32_t>(exc_bytes[e * 4 + b]) << (8 * b);
+        }
+        const std::uint32_t idx = word & 0x00ffffffu;
+        if (idx >= max_elements) {
+          return Bad("CSF exception index exceeds scale grid", Rule::kBounds);
+        }
+        tensor.csf->exceptions.push_back(word);
+      }
+      if (recorded_exceptions.insert(exc_ti).second) {
+        plan.semantic_.push_back({static_cast<std::uint32_t>(exc_ti), exc_tensor.extent,
+                                  base::Sha256{}.Update(exc_bytes).Finish()});
+      }
+    }
   }
   const bool drafter = table.role == spec::StageRole::kDrafter;
   if (drafter) {

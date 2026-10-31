@@ -140,6 +140,23 @@ std::expected<Quantization, Error> ModelOpt(json::Value object) {
       if (layers->key(i).empty() || !layer_algorithm) {
         return Refuse(Rule::kConfig, "a quantized layer without a name or quant_algo");
       }
+      if (layer.is_object()) {
+        if (const auto val = layer.find("weight_scale_encoding"); val && !val->is_string()) {
+          return Refuse(Rule::kConfig, "weight_scale_encoding must be a string");
+        }
+      }
+      const auto layer_scale_enc =
+          layer.is_object() ? StringMember(layer, "weight_scale_encoding") : std::nullopt;
+      if (layer_scale_enc) {
+        if (*layer_scale_enc != "csf") {
+          return Refuse(Rule::kUnsupported, "an unknown weight_scale_encoding");
+        }
+        if (*layer_algorithm != "NVFP4" && *layer_algorithm != "MXFP8" &&
+            *layer_algorithm != "MXFP4") {
+          return Refuse(Rule::kUnsupported,
+                        "weight_scale_encoding is supported only for NVFP4 and MXFP8");
+        }
+      }
       auto scheme = LayerScheme(*layer_algorithm, layer.find("group_size"));
       if (!scheme) {
         return std::unexpected(scheme.error());
@@ -147,6 +164,19 @@ std::expected<Quantization, Error> ModelOpt(json::Value object) {
       q.layers.emplace(std::string(layers->key(i)), *scheme);
     }
   } else {
+    if (const auto val = object.find("weight_scale_encoding"); val && !val->is_string()) {
+      return Refuse(Rule::kConfig, "weight_scale_encoding must be a string");
+    }
+    const auto scale_enc = StringMember(object, "weight_scale_encoding");
+    if (scale_enc) {
+      if (*scale_enc != "csf") {
+        return Refuse(Rule::kUnsupported, "an unknown weight_scale_encoding");
+      }
+      if (q.algorithm != "NVFP4" && q.algorithm != "MXFP8" && q.algorithm != "MXFP4") {
+        return Refuse(Rule::kUnsupported,
+                      "weight_scale_encoding is supported only for NVFP4 and MXFP8");
+      }
+    }
     auto scheme = LayerScheme(q.algorithm, object.find("group_size"));
     if (!scheme) {
       return std::unexpected(scheme.error());
@@ -429,13 +459,13 @@ std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pa
     k = w.dims[1];
     f.shape = {.ne = {k, n, 1, 1}, .rank = 2};
   }
+  const std::uint64_t group = scheme == QuantScheme::kNvfp4 ? 16U : 32U;
   if (scheme == QuantScheme::kFp8Scaled) {
     const auto physical = format::Fp8ScaleShapeOf(f);
     if (!physical || s.dims[0] != physical->ne[1] || s.dims[1] != physical->ne[0]) {
       return refuse("an HF FP8 scale grid whose physical dimensions disagree with block geometry");
     }
   } else {
-    const std::uint64_t group = scheme == QuantScheme::kNvfp4 ? 16U : 32U;
     if (k % group != 0 || s.dims[0] != n || s.dims[1] != k / group) {
       return refuse("a scaled weight's physical dimensions disagree with its block geometry");
     }
@@ -445,8 +475,11 @@ std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pa
     return refuse("a scaled weight whose rows are not whole blocks");
   }
   const auto bytes = [&](PartRole role) { return parts->Find(role)->bytes; };
-  if (bytes(PartRole::kCodes) != w.extent.bytes ||
-      bytes(PartRole::kBlockScales) != s.extent.bytes ||
+  const bool scales_bytes_match =
+      s.csf ? (s.csf->codec == CsfCodec::kNvfp4Csf ? n + (n * (k / group)) / 2
+                                                   : n + (n * (k / group)) / 8) == s.extent.bytes
+            : bytes(PartRole::kBlockScales) == s.extent.bytes;
+  if (bytes(PartRole::kCodes) != w.extent.bytes || !scales_bytes_match ||
       (p.tensor_scale && (tensors[*p.tensor_scale].dtype == "F32" ? 4U : 2U) !=
                              tensors[*p.tensor_scale].extent.bytes)) {
     return refuse("a scaled weight's parts are not the sizes its format gives them");
@@ -519,11 +552,30 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
   // it or take an ancestor's. Each is refused.
   for (const SkippedTensor& t : skipped) {
     const std::string_view name = t.name;
+    if (name.ends_with(".weight_scale.nvfp4_csf_fixed") ||
+        name.ends_with(".weight_scale.mxfp4_csf_fixed") ||
+        name.ends_with(".scale.mxfp4_csf_fixed") ||
+        name.ends_with(".scale.nvfp4_csf_fixed")) {
+      return Refuse(Rule::kQuantization, "a quantized weight with an empty part");
+    }
+    if (name.ends_with(".weight_scale.nvfp4_csf_exceptions") ||
+        name.ends_with(".weight_scale.mxfp4_csf_exceptions") ||
+        name.ends_with(".scale.mxfp4_csf_exceptions") ||
+        name.ends_with(".scale.nvfp4_csf_exceptions")) {
+      if (t.dims.size() == 1 && t.dims[0] == 0) {
+        continue;
+      }
+      return Refuse(Rule::kQuantization, "a quantized weight with an empty part");
+    }
     const bool scale = name.ends_with(kScale) || name.ends_with(".weight_scale") ||
                        name.ends_with(".weight_scale_inv") || name.ends_with(".weight_scale_2");
     const bool weight = name.ends_with(".weight") &&
                         (find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale") ||
-                         find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale_inv"));
+                         find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale_inv") ||
+                         find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale.nvfp4_csf_fixed") ||
+                         find(std::string(name.substr(0, name.size() - 7)) + ".weight_scale.mxfp4_csf_fixed") ||
+                         find(std::string(name.substr(0, name.size() - 7)) + ".scale.mxfp4_csf_fixed") ||
+                         find(std::string(name.substr(0, name.size() - 7)) + ".scale.nvfp4_csf_fixed"));
     if (scale || weight) {
       return Refuse(Rule::kQuantization, "a quantized weight with an empty part");
     }
@@ -546,14 +598,56 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
   std::vector<bool> described(tensors.size(), false);
   for (std::size_t i = 0; i < tensors.size(); ++i) {
     const std::string_view name = tensors[i].name;
-    if (!name.ends_with(kScale) || name.size() == kScale.size()) {
+    bool is_csf = false;
+    CsfCodec codec = CsfCodec::kNvfp4Csf;
+    std::string module;
+    std::string exc_name;
+
+    constexpr std::string_view kWeightScaleNvfp4Csf = ".weight_scale.nvfp4_csf_fixed";
+    constexpr std::string_view kWeightScaleMxfp4Csf = ".weight_scale.mxfp4_csf_fixed";
+    constexpr std::string_view kScaleMxfp4Csf = ".scale.mxfp4_csf_fixed";
+    constexpr std::string_view kScaleNvfp4Csf = ".scale.nvfp4_csf_fixed";
+
+    if (name.ends_with(kWeightScaleNvfp4Csf) && name.size() > kWeightScaleNvfp4Csf.size()) {
+      is_csf = true;
+      codec = CsfCodec::kNvfp4Csf;
+      module = std::string(name.substr(0, name.size() - kWeightScaleNvfp4Csf.size()));
+      exc_name = module + ".weight_scale.nvfp4_csf_exceptions";
+    } else if (name.ends_with(kWeightScaleMxfp4Csf) && name.size() > kWeightScaleMxfp4Csf.size()) {
+      is_csf = true;
+      codec = CsfCodec::kMxfp4Csf;
+      module = std::string(name.substr(0, name.size() - kWeightScaleMxfp4Csf.size()));
+      exc_name = module + ".weight_scale.mxfp4_csf_exceptions";
+    } else if (name.ends_with(kScaleMxfp4Csf) && name.size() > kScaleMxfp4Csf.size()) {
+      is_csf = true;
+      codec = CsfCodec::kMxfp4Csf;
+      module = std::string(name.substr(0, name.size() - kScaleMxfp4Csf.size()));
+      exc_name = module + ".scale.mxfp4_csf_exceptions";
+    } else if (name.ends_with(kScaleNvfp4Csf) && name.size() > kScaleNvfp4Csf.size()) {
+      is_csf = true;
+      codec = CsfCodec::kNvfp4Csf;
+      module = std::string(name.substr(0, name.size() - kScaleNvfp4Csf.size()));
+      exc_name = module + ".scale.nvfp4_csf_exceptions";
+    } else if (name.ends_with(kScale) && name.size() > kScale.size()) {
+      module = std::string(name.substr(0, name.size() - kScale.size()));
+    } else {
       continue;
     }
-    const std::string module(name.substr(0, name.size() - kScale.size()));
-    const std::string_view competing =
-        q.scheme == QuantScheme::kFp8Scaled ? ".weight_scale" : ".weight_scale_inv";
-    if (find(module + std::string(competing))) {
-      return Refuse(Rule::kQuantization, "a weight with ambiguous scale companion spellings");
+
+    if (!is_csf) {
+      const std::string_view competing =
+          q.scheme == QuantScheme::kFp8Scaled ? ".weight_scale" : ".weight_scale_inv";
+      if (find(module + std::string(competing))) {
+        return Refuse(Rule::kQuantization, "a weight with ambiguous scale companion spellings");
+      }
+    } else {
+      if (find(module + ".weight_scale") || find(module + ".scale") ||
+          find(module + ".weight_scale_inv")) {
+        return Refuse(Rule::kQuantization, "a weight with ambiguous scale companion spellings");
+      }
+      if (tensors[i].dtype != "U8") {
+        return Refuse(Rule::kQuantization, "CSF fixed scale tensor must have U8 dtype");
+      }
     }
     const auto weight = find(module + ".weight");
     if (!weight) {
@@ -563,13 +657,87 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     if (!covered) {
       return Refuse(Rule::kBounds, "quantization exclusions beyond the reader's matching budget");
     }
-    // A module no scheme covers (excluded, or not configured) is described
-    // by its dtypes and shapes, which say what its parts are.
-    const auto scheme = covered->scheme ? covered->scheme : Inferred(tensors[*weight], tensors[i]);
+
+    std::optional<std::size_t> exc_index{};
+    if (is_csf) {
+      if (const auto found_exc = find(exc_name)) {
+        const auto& exc = tensors[*found_exc];
+        if (exc.dtype != "U32") {
+          return Refuse(Rule::kQuantization, "CSF exceptions tensor must have U32 dtype");
+        }
+        exc_index = *found_exc;
+      } else {
+        const auto sk = std::ranges::find_if(skipped, [&](const auto& s) {
+          return s.name == exc_name;
+        });
+        if (sk != skipped.end()) {
+          if (sk->dims.size() != 1 || sk->dims[0] != 0) {
+            return Refuse(Rule::kQuantization, "a quantized weight with an empty part");
+          }
+          exc_index = std::nullopt;
+        } else {
+          return Refuse(Rule::kQuantization, "a CSF scale tensor without an exceptions companion");
+        }
+      }
+    }
+
+    std::optional<QuantScheme> scheme;
+    if (is_csf) {
+      if (covered->scheme) {
+        scheme = covered->scheme;
+      } else if (codec == CsfCodec::kNvfp4Csf) {
+        scheme = QuantScheme::kNvfp4;
+      } else if (tensors[*weight].dtype == "F8_E4M3") {
+        scheme = QuantScheme::kMxfp8;
+      } else {
+        scheme = QuantScheme::kMxfp4;
+      }
+    } else {
+      scheme = covered->scheme ? covered->scheme : Inferred(tensors[*weight], tensors[i]);
+    }
     if (!scheme) {
       return RefuseTensor(Rule::kQuantization,
                           "a scaled weight the quantization config does not describe",
                           tensors[*weight], *weight);
+    }
+
+    if (is_csf) {
+      const Tensor& w = tensors[*weight];
+      if (w.dims.size() != 2) {
+        return RefuseTensor(Rule::kQuantization, "a scaled weight of other than two dimensions", w, *weight);
+      }
+      const std::uint64_t rows = w.dims[0];
+      std::uint64_t cols = 0;
+      if (*scheme == QuantScheme::kNvfp4) {
+        cols = (w.dims[1] * 2) / 16;
+      } else if (*scheme == QuantScheme::kMxfp8) {
+        cols = w.dims[1] / 32;
+      } else {
+        cols = (w.dims[1] * 2) / 32;
+      }
+      if (rows == 0 || rows % 16 != 0) {
+        return Refuse(Rule::kQuantization, "CSF scale rows must be a multiple of 16");
+      }
+      if (codec == CsfCodec::kNvfp4Csf) {
+        if (cols == 0 || cols % 2 != 0) {
+          return Refuse(Rule::kQuantization, "NVFP4 CSF scale cols must be a multiple of 2");
+        }
+      } else {
+        if (cols == 0 || cols % 8 != 0) {
+          return Refuse(Rule::kQuantization, "MXFP4 CSF scale cols must be a multiple of 8");
+        }
+      }
+      if (rows * cols > 0x00ffffffu) {
+        return Refuse(Rule::kQuantization, "CSF scale elements exceed 24-bit exception indexing");
+      }
+      const std::uint64_t expected_fixed =
+          (codec == CsfCodec::kNvfp4Csf) ? (rows + (rows * cols) / 2) : (rows + (rows * cols) / 8);
+      if (tensors[i].extent.bytes != expected_fixed) {
+        return Refuse(Rule::kQuantization, "a CSF scale tensor extent disagrees with its compressed size");
+      }
+      tensors[i].csf = CsfScaleInfo{.codec = codec, .exceptions_tensor_index = exc_index};
+      tensors[i].dims = {rows, cols};
+      tensors[i].dtype = (codec == CsfCodec::kNvfp4Csf) ? "F8_E4M3" : "F8_E8M0";
     }
     Pair pair{.weight = *weight,
               .scale = i,

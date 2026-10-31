@@ -24,6 +24,19 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Lossless scale compression (CSF) streaming decoders in the native importer
+  (`src/import/route.h`, `src/import/route.cc`, `src/import/readers/hf_quant.cc`):
+  support for NVFP4 (`byte-window4-fixed-stream-u24-exceptions/1`) and MXFP4
+  (`row-base-offset1-u24-exceptions/1`) compressed scale streams from `local-inference-lab`
+  split-directory safetensors checkpoints into canonical `UE4M3` and `E8M0` block-scale
+  parts (`kSplit` and `kScaleAtoms` layout) without runtime kernel changes; support for relative
+  `"tensors/<shard>.safetensors"` shard paths in safetensors indices and artifact source
+  provenance (`src/import/readers/safetensors.cc`, `src/artifact/artifact.cc`,
+  `src/import/archive_input.cc`, `src/import/writer.cc`); ModelOpt `"weight_scale_encoding": "csf"`
+  quantization parsing and fixed/exceptions stream pairing with bit-exact verification against
+  DeepSeek-V4 and Qwen3.8 real checkpoint scales
+  ([evidence](docs/experiments/m35-nvfp4-csf-decoder/README.md)).
+
 - Repeated Setup graph construction and selection cost reduction
   (`src/runtime/component_build.cc`, `src/ir/infer.{h,cc}`, `src/engine/component_source.{h,cc}`,
   `src/planner/placement.{h,cc}`, `src/planner/plan.{h,cc}`, `src/kernels/common/step_program.h`,

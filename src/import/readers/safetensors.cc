@@ -98,6 +98,10 @@ bool PlainName(std::string_view name) {
          NoControlCharacters(name);
 }
 
+bool ShardName(std::string_view name) {
+  return PlainName(name) || (name.starts_with("tensors/") && PlainName(name.substr(8)));
+}
+
 bool TensorName(std::string_view name) {
   return !name.empty() && name.size() <= kMaxNameBytes && NoControlCharacters(name);
 }
@@ -402,7 +406,10 @@ std::expected<std::vector<Tensor>, Error> ParseHeader(std::string_view header, s
     }
     if (elements == 0) {
       if (*end > size - data) return refuse(Rule::kContainer, "empty tensor offset past file");
-      skipped.push_back({.name = std::string(name), .file = file, .reason = "zero-element tensor"});
+      skipped.push_back({.name = std::string(name),
+                         .file = file,
+                         .reason = "zero-element tensor",
+                         .dims = std::move(t.dims)});
       continue;
     }
     // GGML's order, dimensions past the fourth folded into ne[3].
@@ -502,7 +509,7 @@ std::expected<std::map<std::string, std::string, std::less<>>, Error> ParseIndex
   std::map<std::string, std::string, std::less<>> out;
   for (std::size_t i = 0; i < map->size(); ++i) {
     const json::Value shard = map->member(i);
-    if (!TensorName(map->key(i)) || !shard.is_string() || !PlainName(shard.string()) ||
+    if (!TensorName(map->key(i)) || !shard.is_string() || !ShardName(shard.string()) ||
         !shard.string().ends_with(kShardSuffix)) {
       return Fail(Rule::kConfig, "a shard index entry that is not a tensor and a shard file name",
                   kNoItem, ItemKind::kKey, i);

@@ -8,9 +8,11 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 
+#include "import/checkpoint.h"
 #include "import/transforms.h"
 
 namespace llmp::import {
@@ -20,12 +22,26 @@ namespace llmp::import {
 using PartSink =
     std::function<std::expected<void, Error>(std::uint64_t, std::span<const std::byte>)>;
 class PartRoutePlan;
+
+struct CsfExecution {
+  std::shared_ptr<const std::vector<std::uint32_t>> exceptions{};
+  std::uint64_t rows = 0;
+  std::uint64_t cols = 0;
+  std::uint64_t step_in = 0;
+  std::uint64_t step_out = 0;
+  std::uint64_t step_rows = 0;
+  std::uint64_t buffered_in = 0;
+  CsfCodec codec = CsfCodec::kNvfp4Csf;
+  bool scale_atoms = false;
+};
+
 class PartRouteExecution {
  public:
   PartRouteExecution(const PartRouteExecution&) = delete;
   PartRouteExecution& operator=(const PartRouteExecution&) = delete;
   PartRouteExecution(PartRouteExecution&& other) noexcept;
   PartRouteExecution& operator=(PartRouteExecution&& other) noexcept;
+  ~PartRouteExecution();
 
   // Exactly the next source-relative offset, with no gaps or duplicates.
   // Every Consume error is terminal, including a sink error after partial private
@@ -48,6 +64,7 @@ class PartRouteExecution {
   std::uint64_t atom_blocks_ = 0;  // a scale-atom route's scales a row
   // A strided route's row bytes, output row stride and offset in a row.
   std::uint64_t row_bytes_ = 0, stride_ = 0, lane_ = 0;
+  std::unique_ptr<CsfExecution> csf_{};
   std::span<std::byte> workspace_{};
   std::array<std::byte, 4> carry_{};
   std::uint8_t carried_ = 0;
@@ -92,6 +109,11 @@ class PartRoutePlan {
   // its sibling lanes cover the rest of the span.
   static std::expected<PartRoutePlan, Error> Strided(std::uint64_t rows, std::uint64_t row_bytes,
                                                      std::uint64_t stride, std::uint64_t lane);
+  // Decodes CSF compressed scale streams directly into uncompressed row-major
+  // or scale-atom block scales with exceptions applied.
+  static std::expected<PartRoutePlan, Error> Csf(
+      CsfCodec codec, std::uint64_t rows, std::uint64_t cols, bool scale_atoms,
+      std::vector<std::uint32_t> exceptions = {});
   std::uint64_t input_bytes() const { return input_bytes_; }
   // The bytes it writes, and the output range they lie in (a strided
   // route's rows · stride; otherwise the same).
@@ -120,6 +142,12 @@ class PartRoutePlan {
   format::Encoding source_encoding_ = format::Encoding::kBF16;
   std::uint64_t atom_blocks_ = 0;
   std::uint64_t row_bytes_ = 0, stride_ = 0, lane_ = 0;
+  bool is_csf_ = false;
+  CsfCodec csf_codec_ = CsfCodec::kNvfp4Csf;
+  bool csf_scale_atoms_ = false;
+  std::uint64_t csf_rows_ = 0;
+  std::uint64_t csf_cols_ = 0;
+  std::shared_ptr<const std::vector<std::uint32_t>> csf_exceptions_{};
 };
 }  // namespace llmp::import
 #endif  // LLMP_IMPORT_ROUTE_H_

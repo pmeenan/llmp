@@ -42,6 +42,7 @@
 #include "base/bytes.h"
 #include "base/json.h"
 #include "base/sha256.h"
+#include "base/xxh3.h"
 #include "compiler_inventory.h"
 #include "components/step.h"
 #include "corpus_score.h"
@@ -676,7 +677,7 @@ en::Status CheckKeptFile(Lifetime& life, const kept::Record& record, bool sync) 
       read += static_cast<std::size_t>(count);
     }
     const auto bytes = std::span(static_cast<const std::byte*>(life.state_readback), read);
-    if (llmp::base::Sha256().Update(bytes).Finish() != extent.digest ||
+    if (llmp::base::Xxh3_128(bytes) != extent.digest ||
         std::memcmp(life.state_readback, life.oracle.data() + kStateCopyLimit + packed, read) != 0)
       return std::unexpected("kept file bytes differ from completed state");
     packed += read;
@@ -721,10 +722,9 @@ en::Status PublishKept(Lifetime& life) {
     record.extents.push_back(
         {.region = 0,
          .index = static_cast<std::uint32_t>(range.offset / en::kPagedExtent),
-         .digest = llmp::base::Sha256()
-                       .Update(std::span(static_cast<const std::byte*>(life.saved_state) + packed,
-                                         static_cast<std::size_t>(range.bytes)))
-                       .Finish()});
+         .digest = llmp::base::Xxh3_128(
+             std::span(static_cast<const std::byte*>(life.saved_state) + packed,
+                       static_cast<std::size_t>(range.bytes)))});
     packed += range.bytes;
   }
   if (packed != receipt.saved_bytes) return std::unexpected("kept footprint byte count differs");

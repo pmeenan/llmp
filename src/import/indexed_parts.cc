@@ -345,6 +345,7 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
             break;
         }
         if (!valid) return std::unexpected(Bad("indexed assembly geometry mismatch"));
+        const bool is_csf = t.csf.has_value();
         const bool atoms = atom_table && assembly.part == format::PartRole::kBlockScales;
         const auto block = format::Info(t.format.encoding).block_elements;
         std::optional<std::uint64_t> row_bytes;
@@ -353,8 +354,12 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         if (interleaved && !row_bytes)
           return std::unexpected(Bad("invalid indexed row interleave"));
         const std::uint64_t elem_size = (t.format.encoding == format::Encoding::kF32) ? 4U : 2U;
+        const std::uint64_t matrix_rows = t.format.shape.ne[1];
+        const std::uint64_t cols = block == 0 ? 0 : t.format.shape.ne[0] / block;
         auto route =
-            t.scalar_storage ? PartRoutePlan::Fold(ScalarFold::kIdentity, 1, *t.scalar_storage)
+            is_csf
+                ? PartRoutePlan::Csf(t.csf->codec, matrix_rows, cols, atoms, t.csf->exceptions)
+            : t.scalar_storage ? PartRoutePlan::Fold(ScalarFold::kIdentity, 1, *t.scalar_storage)
             : interleaved    ? PartRoutePlan::Strided(t.format.shape.ne[1], *row_bytes, *stride,
                                                       ordinal % 2 == 0 ? 0 : *stride - *row_bytes)
             : out.permutation && out.fold
@@ -366,7 +371,8 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
             : atoms ? PartRoutePlan::ScaleAtoms(t.format.shape.ne[1],
                                                 block == 0 ? 0 : t.format.shape.ne[0] / block)
                     : PartRoutePlan::Copy(t.extent.bytes);
-        const std::uint64_t produced = t.scalar_storage ? 4U
+        const std::uint64_t produced = is_csf           ? (matrix_rows * cols)
+                                       : t.scalar_storage ? 4U
                                        : out.fold       ? (t.extent.bytes / elem_size) * 4U
                                                         : t.extent.bytes;
         // The output range it writes in (an interleaved lane's rows' span).

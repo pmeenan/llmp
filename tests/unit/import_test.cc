@@ -1776,6 +1776,80 @@ TEST(ImportQuantizationTest, RecognizesAndRefusesMethods) {
   EXPECT_EQ(RuleOf(ParseSafetensors(shard, with, "{")), Rule::kConfig);
 }
 
+TEST(ImportQuantizationTest, PairsModelOptNvfp4AndMxfp4Csf) {
+  // NVFP4 with CSF encoding:
+  // 16 rows, 64 cols (group 16 -> 4 scale columns).
+  // Fixed scale tile = 16 base bytes + 16 * (4 / 2) = 48 bytes -> shape [16, 3] U8.
+  // Exceptions shape [0] U32.
+  const std::string nvfp4_csf_cfg =
+      R"({"quant_method":"modelopt","quant_algo":"NVFP4","group_size":16,"weight_scale_encoding":"csf"})";
+  const auto nvfp4_shard = Shard({
+      E("m.weight", "U8", {16, 32}),
+      E("m.weight_scale.nvfp4_csf_fixed", "U8", {16, 3}),
+      E("m.weight_scale.nvfp4_csf_exceptions", "U32", {0}),
+  });
+  const auto nv_c = ParseSafetensors(
+      nvfp4_shard, std::format(R"({{"model_type":"t","quantization_config":{}}})", nvfp4_csf_cfg));
+  ASSERT_TRUE(nv_c.has_value()) << nv_c.error().ToString();
+  const Tensor& nv_scale = Named(*nv_c, "m.weight_scale.nvfp4_csf_fixed");
+  EXPECT_EQ(nv_scale.part, PartRole::kBlockScales);
+  ASSERT_TRUE(nv_scale.csf.has_value());
+  EXPECT_EQ(nv_scale.csf->codec, CsfCodec::kNvfp4Csf);
+  EXPECT_TRUE(nv_scale.csf->exceptions.empty());
+  EXPECT_EQ(nv_scale.format.shape.ne[0], 64U);
+  EXPECT_EQ(nv_scale.format.shape.ne[1], 16U);
+
+  // MXFP4 with CSF encoding:
+  // 16 rows, 256 cols (group 32 -> 8 scale columns).
+  // Fixed scale tile = 16 base bytes + 16 * (8 / 8) = 32 bytes -> shape [16, 2] U8.
+  // Exceptions shape [1] U32.
+  const std::string mxfp4_csf_cfg =
+      R"({"quant_method":"modelopt","quant_algo":"MXFP4","group_size":32,"weight_scale_encoding":"csf"})";
+  const auto mxfp4_shard = Shard({
+      E("m.weight", "U8", {16, 128}),
+      E("m.weight_scale.mxfp4_csf_fixed", "U8", {16, 2}),
+      E("m.weight_scale.mxfp4_csf_exceptions", "U32", {1}),
+  });
+  const auto mx_c = ParseSafetensors(
+      mxfp4_shard, std::format(R"({{"model_type":"t","quantization_config":{}}})", mxfp4_csf_cfg));
+  ASSERT_TRUE(mx_c.has_value()) << mx_c.error().ToString();
+  const Tensor& mx_scale = Named(*mx_c, "m.weight_scale.mxfp4_csf_fixed");
+  EXPECT_EQ(mx_scale.part, PartRole::kBlockScales);
+  ASSERT_TRUE(mx_scale.csf.has_value());
+  EXPECT_EQ(mx_scale.csf->codec, CsfCodec::kMxfp4Csf);
+  EXPECT_EQ(mx_scale.format.shape.ne[0], 256U);
+  EXPECT_EQ(mx_scale.format.shape.ne[1], 16U);
+
+  // Refusal: unknown weight_scale_encoding
+  const std::string bad_encoding_cfg =
+      R"({"quant_method":"modelopt","quant_algo":"NVFP4","group_size":16,"weight_scale_encoding":"unknown"})";
+  EXPECT_EQ(RuleOf(ParseSafetensors(
+                nvfp4_shard,
+                std::format(R"({{"model_type":"t","quantization_config":{}}})", bad_encoding_cfg))),
+            Rule::kUnsupported);
+
+  // Refusal: missing exceptions tensor
+  const auto missing_exc_shard = Shard({
+      E("m.weight", "U8", {16, 32}),
+      E("m.weight_scale.nvfp4_csf_fixed", "U8", {16, 3}),
+  });
+  EXPECT_EQ(RuleOf(ParseSafetensors(
+                missing_exc_shard,
+                std::format(R"({{"model_type":"t","quantization_config":{}}})", nvfp4_csf_cfg))),
+            Rule::kQuantization);
+
+  // Refusal: fixed dimensions mismatch (e.g. 64 bytes instead of 48)
+  const auto bad_fixed_shard = Shard({
+      E("m.weight", "U8", {16, 32}),
+      E("m.weight_scale.nvfp4_csf_fixed", "U8", {16, 4}),
+      E("m.weight_scale.nvfp4_csf_exceptions", "U32", {0}),
+  });
+  EXPECT_EQ(RuleOf(ParseSafetensors(
+                bad_fixed_shard,
+                std::format(R"({{"model_type":"t","quantization_config":{}}})", nvfp4_csf_cfg))),
+            Rule::kQuantization);
+}
+
 // ---------------------------------------------------------------- directories
 
 using ImportSafetensorsFilesTest = ScratchTest;
@@ -1849,6 +1923,38 @@ TEST_F(ImportSafetensorsFilesTest, ReadsShardedAndSingleCheckpoints) {
   // No config.json.
   Write(dir_ / "model.safetensors", a);
   std::filesystem::remove(dir_ / "config.json");
+  EXPECT_EQ(RuleOf(ReadSafetensors(dir_)), Rule::kConfig);
+}
+
+TEST_F(ImportSafetensorsFilesTest, ReadsShardsWithRelativeTensorsPrefix) {
+  Write(dir_ / "config.json", kConfig);
+  const auto a = Shard({E("a", "F32", {2}), E("b", "F16", {3})});
+  const auto b = Shard({E("c", "BF16", {4})});
+  Write(dir_ / "tensors" / "model-00001.safetensors", a);
+  Write(dir_ / "tensors" / "model-00002.safetensors", b);
+  Write(dir_ / "model.safetensors.index.json",
+        Index({{"a", "tensors/model-00001.safetensors"},
+               {"b", "tensors/model-00001.safetensors"},
+               {"c", "tensors/model-00002.safetensors"}}));
+  const auto c = ReadCheckpoint(dir_);
+  ASSERT_TRUE(c.has_value()) << c.error().ToString();
+  EXPECT_EQ(c->architecture, "test");
+  ASSERT_EQ(c->files.size(), 4U);
+  EXPECT_EQ(c->files[0].name, "tensors/model-00001.safetensors");
+  EXPECT_EQ(c->files[1].name, "tensors/model-00002.safetensors");
+  EXPECT_EQ(c->files[2].name, "config.json");
+  EXPECT_EQ(c->files[3].name, "model.safetensors.index.json");
+  ASSERT_EQ(c->tensors.size(), 3U);
+  EXPECT_EQ(c->tensors[0].name, "a");
+  EXPECT_EQ(c->tensors[2].name, "c");
+  EXPECT_EQ(c->tensors[2].extent.file, 1U);
+
+  // Refusal: directory traversal or invalid shard path under tensors/
+  Write(dir_ / "model.safetensors.index.json",
+        Index({{"a", "tensors/../model-00001.safetensors"}}));
+  EXPECT_EQ(RuleOf(ReadSafetensors(dir_)), Rule::kConfig);
+  Write(dir_ / "model.safetensors.index.json",
+        Index({{"a", "other/model-00001.safetensors"}}));
   EXPECT_EQ(RuleOf(ReadSafetensors(dir_)), Rule::kConfig);
 }
 

@@ -24,6 +24,24 @@ std::optional<std::uint64_t> SourcePartBytes(const Tensor& tensor) {
   const auto parts = format::PartsOf(tensor.format);
   const auto part = parts ? parts->Find(tensor.part) : std::nullopt;
   if (!part) return std::nullopt;
+  if (tensor.csf) {
+    if (tensor.part != format::PartRole::kBlockScales || tensor.format.shape.rank != 2)
+      return std::nullopt;
+    const auto block = format::Info(tensor.format.encoding).block_elements;
+    if (block == 0) return std::nullopt;
+    const std::uint64_t rows = tensor.format.shape.ne[1];
+    const std::uint64_t cols = tensor.format.shape.ne[0] / block;
+    if (rows % 16 != 0 || rows * cols > 0x00ffffffu) return std::nullopt;
+    if (tensor.csf->codec == CsfCodec::kNvfp4Csf) {
+      if (cols % 2 != 0) return std::nullopt;
+      return rows + (rows * cols) / 2;
+    }
+    if (tensor.csf->codec == CsfCodec::kMxfp4Csf) {
+      if (cols % 8 != 0) return std::nullopt;
+      return rows + (rows * cols) / 8;
+    }
+    return std::nullopt;
+  }
   if (!tensor.scalar_storage) return part->bytes;
   if (tensor.part != format::PartRole::kTensorScale ||
       tensor.format.encoding != format::Encoding::kNvfp4 || !tensor.format.params.tensor_scale ||

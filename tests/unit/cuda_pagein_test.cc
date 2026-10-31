@@ -822,8 +822,10 @@ class UnknownQueries final : public llmp::providers::DeviceExecution {
   explicit UnknownQueries(llmp::providers::DeviceExecution& inner) : inner_(inner) {}
   std::atomic<bool> unknown{false};  // every query from now on
 
-  std::expected<StreamId, llmp::providers::Failure> CreateStream() override {
-    return inner_.CreateStream();
+  std::expected<StreamId, llmp::providers::Failure> CreateStream(
+      llmp::providers::StreamPriority priority =
+          llmp::providers::StreamPriority::kDefault) override {
+    return inner_.CreateStream(priority);
   }
   std::expected<void, llmp::providers::Failure> DestroyStream(StreamId stream) override {
     return inner_.DestroyStream(stream);

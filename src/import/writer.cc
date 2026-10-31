@@ -898,8 +898,9 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
   if (!layout) return std::unexpected(layout.error());
   std::set<std::string_view> source_names;
   for (const auto& file : source.files) {
-    if (!SafeName(file.name) || !source_names.insert(file.name).second || file.path.empty() ||
-        (file.parsed.bytes == 0 && file.bytes != 0) || file.parsed.bytes > file.bytes)
+    if (!artifact::schema::IsKeptName(file.name) || !source_names.insert(file.name).second ||
+        file.path.empty() || (file.parsed.bytes == 0 && file.bytes != 0) ||
+        file.parsed.bytes > file.bytes)
       return Bad("a parsed source lacks a valid identity receipt", Rule::kConfig);
   }
   std::error_code error;
@@ -977,15 +978,17 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
               // A scale only some readers agree on (format::ScaleCode):
               // NVFP4's above 0x7E, an E8M0 0xFF.
               const Tensor& from = source.tensors[c.source_tensor];
-              if (const auto bad = format::FirstUndefinedScale(
-                      format::ScaleBytesOf(from.format, from.part), first - c.source, piece))
-                return std::unexpected(
-                    Error{.rule = Rule::kQuantization,
-                          .reason = "a block scale is NaN or outside its code (UE4M3 "
-                                    "0x00-0x7E, E8M0 0x00-0xFE), which readers decode apart",
-                          .file = f,
-                          .kind = ItemKind::kByte,
-                          .item = first + *bad});
+              if (!from.csf) {
+                if (const auto bad = format::FirstUndefinedScale(
+                        format::ScaleBytesOf(from.format, from.part), first - c.source, piece))
+                  return std::unexpected(
+                      Error{.rule = Rule::kQuantization,
+                            .reason = "a block scale is NaN or outside its code (UE4M3 "
+                                      "0x00-0x7E, E8M0 0x00-0xFE), which readers decode apart",
+                            .file = f,
+                            .kind = ItemKind::kByte,
+                            .item = first + *bad});
+              }
               if (!c.route) return Bad("copy route lacks its checked cursor");
               base::Check(!active_cursor || *active_cursor == i,
                           "only one publication cursor may borrow the shared workspace");

@@ -479,7 +479,7 @@ class Opener {
       if (auto ok = schema::Object(s, {"name", "bytes", "sha256"}, {}, "source keys", i); !ok) {
         return ok;
       }
-      auto name = schema::Str(schema::Get(s, "name"), schema::IsFileName, "source.name", i);
+      auto name = schema::Str(schema::Get(s, "name"), schema::IsKeptName, "source.name", i);
       if (!name) {
         return Pass(name);
       }

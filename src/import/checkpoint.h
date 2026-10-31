@@ -91,6 +91,15 @@ struct SkippedTensor {
   std::string name{};
   std::uint32_t file = 0;
   std::string_view reason{};
+  std::vector<std::uint64_t> dims{};
+};
+
+enum class CsfCodec : std::uint8_t { kNvfp4Csf, kMxfp4Csf };
+
+struct CsfScaleInfo {
+  CsfCodec codec = CsfCodec::kNvfp4Csf;
+  std::optional<std::size_t> exceptions_tensor_index{};
+  std::vector<std::uint32_t> exceptions{};
 };
 
 struct Extent {
@@ -115,6 +124,7 @@ struct Tensor {
   // its canonical logical format. Only F16/BF16 tensor scales are accepted;
   // import emits an authenticated, lossless conversion to canonical F32.
   std::optional<format::Encoding> scalar_storage{};
+  std::optional<CsfScaleInfo> csf{};
 };
 // Physical source bytes, validating any scalar-storage override separately
 // from the canonical logical format. A missing result denotes invalid metadata.

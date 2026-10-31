@@ -1357,7 +1357,7 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
         gate kernels V4.1 needs): pinned its revision and license and recorded
         the sourced formulas in [the source audit](tilekernels-audit.md); no
         integration was done.
-- [ ] **NVFP4 scale compression (CSF) in the importer** (owner,
+- [x] **NVFP4 scale compression (CSF) in the importer** (owner,
       2026-10-20), for [Qwen3.8 FP4-Local](m35-families.md#owner-requested-addition-qwen38-flash-next-fp4-local):
       Flare describes a lossless NVFP4 scale compression, CSF
       (`csf_32x2_v1` and the slab variant), and ships an independent
@@ -1371,6 +1371,7 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
       the reference decoder. Reused by M4's GLM FP4-Local. If FP4-Local
       is not CSF, the Flare Qwen3.8 pin of the comparator item below is
       the byte-for-byte test input.
+      ([Results and provenance](experiments/m35-nvfp4-csf-decoder/README.md))
 - [ ] **Flare's pinned checkpoints as same-checkpoint comparators**
       (owner, 2026-10-20): archive the exact revisions Flare `e7b8c01`
       pins (D-114; its recipes hash-pin them, so they are the only inputs

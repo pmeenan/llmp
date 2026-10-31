@@ -14,8 +14,8 @@
 
 namespace llmp::import {
 namespace {
-std::unexpected<Error> Bad(std::string_view reason) {
-  return std::unexpected(Error{.rule = Rule::kBounds, .reason = reason});
+std::unexpected<Error> Bad(std::string_view reason, Rule rule = Rule::kBounds) {
+  return std::unexpected(Error{.rule = rule, .reason = reason});
 }
 bool Overlap(std::span<const std::byte> a, std::span<const std::byte> b) {
   if (a.empty() || b.empty()) return false;
@@ -122,7 +122,65 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Strided(std::uint64_t rows,
   out.lane_ = lane;
   return out;
 }
+std::expected<PartRoutePlan, Error> PartRoutePlan::Csf(
+    CsfCodec codec, std::uint64_t rows, std::uint64_t cols, bool scale_atoms,
+    std::vector<std::uint32_t> exceptions) {
+  if (rows == 0 || rows % 16 != 0) {
+    return Bad("CSF scale rows must be a multiple of 16");
+  }
+  if (codec == CsfCodec::kNvfp4Csf) {
+    if (cols == 0 || cols % 2 != 0) {
+      return Bad("NVFP4 CSF scale cols must be a multiple of 2");
+    }
+  } else {
+    if (cols == 0 || cols % 8 != 0) {
+      return Bad("MXFP4 CSF scale cols must be a multiple of 8");
+    }
+  }
+  if (rows > std::numeric_limits<std::uint64_t>::max() / cols || rows * cols > 0x00ffffffu) {
+    return Bad("CSF scale elements exceed 24-bit exception indexing");
+  }
+  if (scale_atoms) {
+    if (rows % format::kScaleAtomRows != 0 || cols % format::kScaleAtomBlocks != 0) {
+      return Bad("scale atoms need whole 128-row atoms of a multiple of 4 scales a row");
+    }
+  }
+  const std::uint64_t max_idx = rows * cols;
+  for (std::uint32_t x : exceptions) {
+    const std::uint32_t idx = x & 0x00ffffffu;
+    if (idx >= max_idx) {
+      return Bad("CSF exception index exceeds scale grid", Rule::kBounds);
+    }
+  }
+  PartRoutePlan out;
+  out.is_csf_ = true;
+  out.csf_codec_ = codec;
+  out.csf_scale_atoms_ = scale_atoms;
+  out.csf_rows_ = rows;
+  out.csf_cols_ = cols;
+  std::ranges::sort(exceptions, [](std::uint32_t a, std::uint32_t b) {
+    return (a & 0x00ffffffu) < (b & 0x00ffffffu);
+  });
+  out.csf_exceptions_ =
+      std::make_shared<const std::vector<std::uint32_t>>(std::move(exceptions));
+  out.output_bytes_ = rows * cols;
+  if (codec == CsfCodec::kNvfp4Csf) {
+    out.input_bytes_ = rows + (rows * cols) / 2;
+  } else {
+    out.input_bytes_ = rows + (rows * cols) / 8;
+  }
+  return out;
+}
 std::uint64_t PartRoutePlan::workspace_bytes() const {
+  if (is_csf_) {
+    const std::uint64_t step_rows = csf_scale_atoms_ ? 128 : 16;
+    const std::uint64_t tile_bytes = csf_codec_ == CsfCodec::kNvfp4Csf
+                                         ? 16 + 16 * (csf_cols_ / 2)
+                                         : 16 + 16 * (csf_cols_ / 8);
+    const std::uint64_t step_in = (step_rows / 16) * tile_bytes;
+    const std::uint64_t step_out = step_rows * csf_cols_;
+    return csf_scale_atoms_ ? (step_in + 2 * step_out) : (step_in + step_out);
+  }
   if (atom_blocks_ != 0)
     return (permutation_ ? input_bytes_ : format::kScaleAtomRows * atom_blocks_) +
            format::kScaleAtomRows * atom_blocks_;
@@ -131,6 +189,8 @@ std::uint64_t PartRoutePlan::workspace_bytes() const {
 }
 std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
     std::span<std::byte> workspace) const {
+  if (is_csf_ && workspace.size() < workspace_bytes())
+    return Bad("CSF route workspace was not provided");
   if (fold_ && workspace.size() < 4) return Bad("scalar route workspace was not provided");
   if (fold_ && permutation_ && workspace.size() < input_bytes_ + output_bytes_)
     return Bad("permuted fold workspace was not provided");
@@ -146,11 +206,28 @@ std::expected<PartRouteExecution, Error> PartRoutePlan::Start(
   out.stride_ = stride_;
   out.lane_ = lane_;
   out.source_encoding_ = source_encoding_;
-  if (fold_) out.workspace_ = workspace.first(std::min<std::size_t>(workspace.size(), 65536));
-  if (atom_blocks_ != 0)
+  if (is_csf_) {
+    out.csf_ = std::make_unique<CsfExecution>();
+    out.csf_->exceptions = csf_exceptions_;
+    out.csf_->codec = csf_codec_;
+    out.csf_->scale_atoms = csf_scale_atoms_;
+    out.csf_->rows = csf_rows_;
+    out.csf_->cols = csf_cols_;
+    out.csf_->step_rows = csf_scale_atoms_ ? 128 : 16;
+    const std::uint64_t tile_bytes = csf_codec_ == CsfCodec::kNvfp4Csf
+                                         ? 16 + 16 * (csf_cols_ / 2)
+                                         : 16 + 16 * (csf_cols_ / 8);
+    out.csf_->step_in = (out.csf_->step_rows / 16) * tile_bytes;
+    out.csf_->step_out = out.csf_->step_rows * csf_cols_;
     out.workspace_ = workspace.first(static_cast<std::size_t>(workspace_bytes()));
+  } else {
+    if (fold_) out.workspace_ = workspace.first(std::min<std::size_t>(workspace.size(), 65536));
+    if (atom_blocks_ != 0)
+      out.workspace_ = workspace.first(static_cast<std::size_t>(workspace_bytes()));
+  }
   return out;
 }
+PartRouteExecution::~PartRouteExecution() = default;
 PartRouteExecution::PartRouteExecution(PartRouteExecution&& other) noexcept {
   *this = std::move(other);
 }
@@ -173,6 +250,7 @@ PartRouteExecution& PartRouteExecution::operator=(PartRouteExecution&& other) no
   row_bytes_ = other.row_bytes_;
   stride_ = other.stride_;
   lane_ = other.lane_;
+  csf_ = std::move(other.csf_);
   workspace_ = other.workspace_;
   carry_ = other.carry_;
   carried_ = other.carried_;
@@ -213,6 +291,104 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
     if (failed_) return std::expected<void, Error>(Bad("part route cancelled during its sink"));
     return result;
   };
+  if (csf_) {
+    auto& csf = *csf_;
+    const auto tile_bytes = csf.codec == CsfCodec::kNvfp4Csf
+                                ? 16 + 16 * (csf.cols / 2)
+                                : 16 + 16 * (csf.cols / 8);
+    const auto band_tiles = csf.step_rows / 16;
+    auto in_buf = workspace_.subspan(0, static_cast<std::size_t>(csf.step_in));
+    auto rows_buf = workspace_.subspan(static_cast<std::size_t>(csf.step_in),
+                                       static_cast<std::size_t>(csf.step_out));
+    std::span<std::byte> atoms_buf;
+    if (csf.scale_atoms) {
+      atoms_buf = workspace_.subspan(
+          static_cast<std::size_t>(csf.step_in + csf.step_out),
+          static_cast<std::size_t>(csf.step_out));
+    }
+
+    while (!input.empty()) {
+      const auto need = csf.step_in - csf.buffered_in;
+      const auto take = static_cast<std::size_t>(std::min<std::uint64_t>(input.size(), need));
+      std::memcpy(in_buf.data() + csf.buffered_in, input.data(), take);
+      csf.buffered_in += take;
+      received_ += take;
+      input = input.subspan(take);
+
+      if (csf.buffered_in < csf.step_in) continue;
+
+      const std::uint64_t step_idx = (received_ - csf.step_in) / csf.step_in;
+      const std::uint64_t start_row = step_idx * csf.step_rows;
+      const std::uint64_t start_byte = start_row * csf.cols;
+      const std::uint64_t end_byte = start_byte + csf.step_out;
+
+      for (std::uint64_t t = 0; t < band_tiles; ++t) {
+        const auto* tb = reinterpret_cast<const std::uint8_t*>(in_buf.data() + t * tile_bytes);
+        const std::uint8_t* bases = tb;
+        for (std::uint64_t r_in = 0; r_in < 16; ++r_in) {
+          const auto r_band = t * 16 + r_in;
+          auto* out_row = reinterpret_cast<std::uint8_t*>(rows_buf.data()) + r_band * csf.cols;
+          if (csf.codec == CsfCodec::kNvfp4Csf) {
+            const auto* nib_data = tb + 16 + r_in * (csf.cols / 2);
+            for (std::uint64_t c = 0; c < csf.cols; ++c) {
+              const auto b = nib_data[c >> 1];
+              const auto nib = (c & 1) == 0 ? (b & 0x0f) : (b >> 4);
+              out_row[c] = static_cast<std::uint8_t>((bases[r_in] + nib) & 0xff);
+            }
+          } else {
+            const auto* bit_data = tb + 16 + r_in * (csf.cols / 8);
+            for (std::uint64_t c = 0; c < csf.cols; ++c) {
+              const auto b = bit_data[c >> 3];
+              const auto bit = (b >> (c & 7)) & 1;
+              out_row[c] = static_cast<std::uint8_t>((bases[r_in] + bit) & 0xff);
+            }
+          }
+        }
+      }
+
+      if (csf.exceptions) {
+        const auto& excs = *csf.exceptions;
+        auto it = std::lower_bound(
+            excs.begin(), excs.end(), start_byte,
+            [](std::uint32_t exc, std::uint64_t val) {
+              return (exc & 0x00ffffffu) < val;
+            });
+        for (; it != excs.end(); ++it) {
+          const std::uint32_t idx = (*it) & 0x00ffffffu;
+          if (idx >= end_byte) break;
+          const auto val = static_cast<std::uint8_t>(((*it) >> 24) & 0xffu);
+          reinterpret_cast<std::uint8_t*>(rows_buf.data())[idx - start_byte] = val;
+        }
+      }
+
+      const auto code = (csf.codec == CsfCodec::kNvfp4Csf) ? format::ScaleCode::kUe4m3
+                                                            : format::ScaleCode::kE8m0;
+      for (std::uint64_t i = 0; i < csf.step_out; ++i) {
+        const auto b = static_cast<std::uint8_t>(rows_buf[static_cast<std::size_t>(i)]);
+        if (!format::DefinedScale(code, b)) {
+          return Bad("a block scale is NaN or outside its code (UE4M3 0x00-0x7E, E8M0 0x00-0xFE), which readers decode apart", Rule::kQuantization);
+        }
+      }
+
+      if (csf.scale_atoms) {
+        for (std::uint64_t r = 0; r < format::kScaleAtomRows; ++r) {
+          for (std::uint64_t b = 0; b < csf.cols; ++b) {
+            atoms_buf[static_cast<std::size_t>(format::ScaleAtomOffset(r, b, csf.cols))] =
+                rows_buf[static_cast<std::size_t>(r * csf.cols + b)];
+          }
+        }
+        if (auto ok = emit(start_byte, atoms_buf); !ok) return ok;
+      } else {
+        if (auto ok = emit(start_byte, rows_buf); !ok) return ok;
+      }
+
+      acknowledged_ += csf.step_out;
+      csf.buffered_in = 0;
+    }
+
+    complete = true;
+    return {};
+  }
   if (stride_ != 0) {
     // Each row's received bytes at its lane of its output row.
     while (!input.empty()) {

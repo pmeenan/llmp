@@ -216,7 +216,11 @@ std::expected<std::string, Error> SelectedVariant(const ArchiveInput& archive,
     for (const auto& name : variant.files) {
       if (!name.ends_with(".gguf") && !name.ends_with(".safetensors")) continue;
       intersects |= weights.contains(name);
-      const auto index = indexed.find(Directory(name));
+      const auto dir = Directory(name);
+      auto index = indexed.find(dir);
+      if (index == indexed.end() && dir == "tensors") {
+        index = indexed.find("");
+      }
       if (name.ends_with(".safetensors") && index != indexed.end() && !index->second.contains(name))
         continue;
       members.insert(name);

@@ -1,16 +1,21 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
 #include <limits>
 #include <span>
 #include <utility>
 #include <vector>
 
+#include "base/sha256.h"
 #include "format/layout.h"
 #include "import/route.h"
 
@@ -441,6 +446,262 @@ TEST(ImportRouteTest, SinkFailureCancellationReentryAndAssignmentAreTerminal) {
   EXPECT_EQ(written, 4U);
   EXPECT_EQ(run->received(), 2U);
   EXPECT_FALSE(run->Finish());
+}
+
+TEST(ImportRouteTest, CsfNvfp4DecodesSplitAndScaleAtoms) {
+  constexpr std::uint64_t kRows = 128;
+  constexpr std::uint64_t kCols = 32;
+  constexpr std::uint64_t kTileBytes = 16 + 16 * (kCols / 2);  // 16 + 256 = 272
+  constexpr std::uint64_t kTotalIn = (kRows / 16) * kTileBytes;  // 8 * 272 = 2176
+  constexpr std::uint64_t kTotalOut = kRows * kCols;  // 4096
+
+  std::vector<std::byte> input(kTotalIn);
+  std::vector<std::byte> expected_split(kTotalOut);
+  std::vector<std::byte> expected_atoms(kTotalOut);
+
+  // Fill tiles
+  for (std::uint64_t t = 0; t < kRows / 16; ++t) {
+    auto* tile = reinterpret_cast<std::uint8_t*>(input.data() + t * kTileBytes);
+    for (std::uint64_t r_in = 0; r_in < 16; ++r_in) {
+      tile[r_in] = static_cast<std::uint8_t>(0x10 + ((t * 16 + r_in) % 32));
+    }
+    for (std::uint64_t r_in = 0; r_in < 16; ++r_in) {
+      auto* nib_data = tile + 16 + r_in * (kCols / 2);
+      for (std::uint64_t c = 0; c < kCols; ++c) {
+        const std::uint8_t nib = static_cast<std::uint8_t>((r_in + c) % 15);
+        if ((c & 1) == 0) {
+          nib_data[c >> 1] = nib;
+        } else {
+          nib_data[c >> 1] |= static_cast<std::uint8_t>(nib << 4);
+        }
+        const std::uint64_t r_global = t * 16 + r_in;
+        expected_split[r_global * kCols + c] =
+            static_cast<std::byte>(tile[r_in] + nib);
+      }
+    }
+  }
+
+  // Add 3 exceptions
+  std::vector<std::uint32_t> exceptions = {
+      (0x25u << 24) | 17u,
+      (0x3Au << 24) | 500u,
+      (0x44u << 24) | 4000u,
+  };
+  for (std::uint32_t x : exceptions) {
+    const std::uint32_t idx = x & 0x00ffffffu;
+    const auto val = static_cast<std::uint8_t>((x >> 24) & 0xffu);
+    expected_split[idx] = static_cast<std::byte>(val);
+  }
+
+  // Swizzle for expected atoms (for 128 rows)
+  for (std::uint64_t r = 0; r < kRows; ++r) {
+    for (std::uint64_t c = 0; c < kCols; ++c) {
+      const auto dest = format::ScaleAtomOffset(r, c, kCols);
+      expected_atoms[dest] = expected_split[r * kCols + c];
+    }
+  }
+
+  // Test split output
+  auto plan_split = PartRoutePlan::Csf(CsfCodec::kNvfp4Csf, kRows, kCols, false, exceptions);
+  ASSERT_TRUE(plan_split);
+  EXPECT_EQ(plan_split->input_bytes(), kTotalIn);
+  EXPECT_EQ(plan_split->output_bytes(), kTotalOut);
+  std::vector<std::byte> ws_split(plan_split->workspace_bytes());
+  for (const std::size_t chunk : {1U, 17U, 272U, 1024U, 4096U}) {
+    Check(*plan_split, input, expected_split, chunk, ws_split);
+  }
+
+  // Test scale atoms output
+  auto plan_atoms = PartRoutePlan::Csf(CsfCodec::kNvfp4Csf, kRows, kCols, true, exceptions);
+  ASSERT_TRUE(plan_atoms);
+  EXPECT_EQ(plan_atoms->input_bytes(), kTotalIn);
+  EXPECT_EQ(plan_atoms->output_bytes(), kTotalOut);
+  std::vector<std::byte> ws_atoms(plan_atoms->workspace_bytes());
+  for (const std::size_t chunk : {1U, 31U, 272U, 2176U, 4096U}) {
+    Check(*plan_atoms, input, expected_atoms, chunk, ws_atoms);
+  }
+}
+
+TEST(ImportRouteTest, CsfMxfp4DecodesSplitAndScaleAtoms) {
+  constexpr std::uint64_t kRows = 128;
+  constexpr std::uint64_t kCols = 32;
+  constexpr std::uint64_t kTileBytes = 16 + 16 * (kCols / 8);  // 16 + 64 = 80
+  constexpr std::uint64_t kTotalIn = (kRows / 16) * kTileBytes;  // 8 * 80 = 640
+  constexpr std::uint64_t kTotalOut = kRows * kCols;  // 4096
+
+  std::vector<std::byte> input(kTotalIn);
+  std::vector<std::byte> expected_split(kTotalOut);
+  std::vector<std::byte> expected_atoms(kTotalOut);
+
+  // Fill tiles
+  for (std::uint64_t t = 0; t < kRows / 16; ++t) {
+    auto* tile = reinterpret_cast<std::uint8_t*>(input.data() + t * kTileBytes);
+    for (std::uint64_t r_in = 0; r_in < 16; ++r_in) {
+      tile[r_in] = static_cast<std::uint8_t>(0x20 + ((t * 16 + r_in) % 64));
+    }
+    for (std::uint64_t r_in = 0; r_in < 16; ++r_in) {
+      auto* bit_data = tile + 16 + r_in * (kCols / 8);
+      for (std::uint64_t c = 0; c < kCols; ++c) {
+        const std::uint8_t bit = static_cast<std::uint8_t>((c >> 1) & 1);
+        if (bit) {
+          bit_data[c >> 3] |= static_cast<std::uint8_t>(1U << (c & 7));
+        }
+        const std::uint64_t r_global = t * 16 + r_in;
+        expected_split[r_global * kCols + c] =
+            static_cast<std::byte>(tile[r_in] + bit);
+      }
+    }
+  }
+
+  // Add exceptions
+  std::vector<std::uint32_t> exceptions = {
+      (0x7Eu << 24) | 42u,
+      (0x88u << 24) | 1200u,
+  };
+  for (std::uint32_t x : exceptions) {
+    const std::uint32_t idx = x & 0x00ffffffu;
+    const auto val = static_cast<std::uint8_t>((x >> 24) & 0xffu);
+    expected_split[idx] = static_cast<std::byte>(val);
+  }
+
+  // Swizzle for expected atoms
+  for (std::uint64_t r = 0; r < kRows; ++r) {
+    for (std::uint64_t c = 0; c < kCols; ++c) {
+      const auto dest = format::ScaleAtomOffset(r, c, kCols);
+      expected_atoms[dest] = expected_split[r * kCols + c];
+    }
+  }
+
+  // Test split output
+  auto plan_split = PartRoutePlan::Csf(CsfCodec::kMxfp4Csf, kRows, kCols, false, exceptions);
+  ASSERT_TRUE(plan_split);
+  EXPECT_EQ(plan_split->input_bytes(), kTotalIn);
+  EXPECT_EQ(plan_split->output_bytes(), kTotalOut);
+  std::vector<std::byte> ws_split(plan_split->workspace_bytes());
+  for (const std::size_t chunk : {1U, 9U, 80U, 512U, 2048U}) {
+    Check(*plan_split, input, expected_split, chunk, ws_split);
+  }
+
+  // Test scale atoms output
+  auto plan_atoms = PartRoutePlan::Csf(CsfCodec::kMxfp4Csf, kRows, kCols, true, exceptions);
+  ASSERT_TRUE(plan_atoms);
+  EXPECT_EQ(plan_atoms->input_bytes(), kTotalIn);
+  EXPECT_EQ(plan_atoms->output_bytes(), kTotalOut);
+  std::vector<std::byte> ws_atoms(plan_atoms->workspace_bytes());
+  for (const std::size_t chunk : {1U, 13U, 80U, 640U, 4096U}) {
+    Check(*plan_atoms, input, expected_atoms, chunk, ws_atoms);
+  }
+}
+
+TEST(ImportRouteTest, CsfRefusesInvalidGeometryExceptionsAndUndefinedCodes) {
+  // NVFP4: cols % 2 != 0
+  EXPECT_FALSE(PartRoutePlan::Csf(CsfCodec::kNvfp4Csf, 16, 3, false));
+  // MXFP4: cols % 8 != 0
+  EXPECT_FALSE(PartRoutePlan::Csf(CsfCodec::kMxfp4Csf, 16, 4, false));
+  // Out of range exception
+  EXPECT_FALSE(PartRoutePlan::Csf(CsfCodec::kNvfp4Csf, 16, 16, false, { (0x10u << 24) | 256u }));
+  // Scale atoms requires rows % 128 == 0 and cols % 4 == 0
+  EXPECT_FALSE(PartRoutePlan::Csf(CsfCodec::kNvfp4Csf, 64, 16, true));
+  EXPECT_FALSE(PartRoutePlan::Csf(CsfCodec::kNvfp4Csf, 128, 2, true));
+
+  // Undefined codes refusal during Consume:
+  // For NVFP4 (UE4M3): 0x7F is undefined / NaN.
+  {
+    auto plan = PartRoutePlan::Csf(CsfCodec::kNvfp4Csf, 16, 2, false);
+    ASSERT_TRUE(plan);
+    std::vector<std::byte> ws(plan->workspace_bytes());
+    auto run = plan->Start(ws);
+    ASSERT_TRUE(run);
+    std::vector<std::byte> in(plan->input_bytes(), std::byte{0});
+    in[0] = std::byte{0x7F};
+    const PartSink sink = [](std::uint64_t, std::span<const std::byte>) -> std::expected<void, Error> {
+      return {};
+    };
+    auto res = run->Consume(0, in, sink);
+    EXPECT_FALSE(res);
+  }
+
+  // For MXFP4 (E8M0): 0xFF is undefined / NaN.
+  {
+    auto plan = PartRoutePlan::Csf(CsfCodec::kMxfp4Csf, 16, 8, false);
+    ASSERT_TRUE(plan);
+    std::vector<std::byte> ws(plan->workspace_bytes());
+    auto run = plan->Start(ws);
+    ASSERT_TRUE(run);
+    std::vector<std::byte> in(plan->input_bytes(), std::byte{0});
+    in[0] = std::byte{0xFF};
+    const PartSink sink = [](std::uint64_t, std::span<const std::byte>) -> std::expected<void, Error> {
+      return {};
+    };
+    auto res = run->Consume(0, in, sink);
+    EXPECT_FALSE(res);
+  }
+}
+
+TEST(ImportRouteTest, CsfRealCheckpointBitExact) {
+  namespace fs = std::filesystem;
+  const fs::path dsv4_path =
+      "/mnt/llm/checkpoints/hf/local-inference-lab/DeepSeek-V4-Flash-Vision-Exp-lossless-CSF@"
+      "45fd997626821b131a904b1ae2304bb673c9458d/tensors/model-00002-of-00048.safetensors";
+  if (fs::exists(dsv4_path)) {
+    // layers.0.ffn.experts.0.w1.scale:
+    // Fixed: offset 11748152, bytes 34816, shape [2048, 128]
+    // Exceptions: offset 11782968, bytes 1108 (277 u32s), shape [277]
+    int fd = ::open(dsv4_path.c_str(), O_RDONLY);
+    ASSERT_GE(fd, 0);
+    std::vector<std::byte> fixed_bytes(34816);
+    ASSERT_EQ(::pread(fd, fixed_bytes.data(), fixed_bytes.size(), 11748152), 34816);
+    std::vector<std::uint32_t> exceptions(277);
+    ASSERT_EQ(::pread(fd, exceptions.data(), 1108, 11782968), 1108);
+    ::close(fd);
+
+    auto plan = PartRoutePlan::Csf(CsfCodec::kMxfp4Csf, 2048, 128, false, std::move(exceptions));
+    ASSERT_TRUE(plan);
+    std::vector<std::byte> output(2048 * 128);
+    std::vector<std::byte> ws(plan->workspace_bytes());
+    auto run = plan->Start(ws);
+    ASSERT_TRUE(run);
+    const PartSink sink = [&](std::uint64_t at, std::span<const std::byte> part) -> std::expected<void, Error> {
+      std::memcpy(output.data() + at, part.data(), part.size());
+      return {};
+    };
+    ASSERT_TRUE(run->Consume(0, fixed_bytes, sink));
+    ASSERT_TRUE(run->Finish());
+    const auto hash = base::ToHex(base::Sha256().Update(output).Finish());
+    EXPECT_EQ(hash, "f6d1dded5050229778c779005661fabd9db83ff6b78ea0c1ea488aa41d57ff5c");
+  }
+
+  const fs::path qwen_path =
+      "/mnt/llm/checkpoints/hf/local-inference-lab/Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD@"
+      "dc5b8ab2fa14bc4fecd6886273b7ebc6095662e2/tensors/model-00001-of-00021.safetensors";
+  if (fs::exists(qwen_path)) {
+    // model.language_model.layers.0.mlp.experts.0.down_proj.weight_scale:
+    // Fixed: offset 2864687024, bytes 53760, shape [160, 336]
+    // Exceptions: offset 1150860, bytes 904 (226 u32s), shape [226]
+    // Rows = 2560, cols = 40
+    int fd = ::open(qwen_path.c_str(), O_RDONLY);
+    ASSERT_GE(fd, 0);
+    std::vector<std::byte> fixed_bytes(53760);
+    ASSERT_EQ(::pread(fd, fixed_bytes.data(), fixed_bytes.size(), 2864687024), 53760);
+    std::vector<std::uint32_t> exceptions(226);
+    ASSERT_EQ(::pread(fd, exceptions.data(), 904, 1150860), 904);
+    ::close(fd);
+
+    auto plan = PartRoutePlan::Csf(CsfCodec::kNvfp4Csf, 2560, 40, false, std::move(exceptions));
+    ASSERT_TRUE(plan);
+    std::vector<std::byte> output(2560 * 40);
+    std::vector<std::byte> ws(plan->workspace_bytes());
+    auto run = plan->Start(ws);
+    ASSERT_TRUE(run);
+    const PartSink sink = [&](std::uint64_t at, std::span<const std::byte> part) -> std::expected<void, Error> {
+      std::memcpy(output.data() + at, part.data(), part.size());
+      return {};
+    };
+    ASSERT_TRUE(run->Consume(0, fixed_bytes, sink));
+    ASSERT_TRUE(run->Finish());
+    const auto hash = base::ToHex(base::Sha256().Update(output).Finish());
+    EXPECT_EQ(hash, "e7a16aa0efb0bebaf528eb5053d011875e12ed7b06e183ecebd07ff14ea99220");
+  }
 }
 }  // namespace
 }  // namespace llmp::import

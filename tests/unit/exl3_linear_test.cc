@@ -739,8 +739,10 @@ class FaultingExecution final : public DeviceExecution {
   explicit FaultingExecution(DeviceExecution& inner) : inner_(inner) {}
   bool fault_next = false;
 
-  std::expected<StreamId, llmp::providers::Failure> CreateStream() override {
-    return inner_.CreateStream();
+  std::expected<StreamId, llmp::providers::Failure> CreateStream(
+      llmp::providers::StreamPriority priority =
+          llmp::providers::StreamPriority::kDefault) override {
+    return inner_.CreateStream(priority);
   }
   std::expected<void, llmp::providers::Failure> DestroyStream(StreamId stream) override {
     return inner_.DestroyStream(stream);

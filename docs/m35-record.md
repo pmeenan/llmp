@@ -881,6 +881,27 @@ Implemented M3.5 plan item "Reduce remaining repeated Setup graph construction/s
   Added `measuring_activation_floor` to `kernels::Addresses`, populated with the running activation high-water mark in `ModelRunner::Setup`. Passed as `skip_if_disjoint_at_most` to `planner::PlaceActivations`, assigning consecutive disjoint alignment-aligned offsets in $O(N)$ without running `FitIntervals` when the disjoint sum is $\le$ floor. In `Lowering::PlacePhysical`, reused physical placement directly on the second call when no reads were cleared and step node sequences and regions are unchanged.
 - Verified in unit tests: `tests/unit/ir_test.cc`, `tests/unit/planner_test.cc`, and `tests/unit/model_runner_test.cc`.
 
+## NVFP4 and MXFP4 scale compression (CSF) in the importer (2026-10-31)
+
+Implemented scale compression (CSF) streaming decoding in `src/import/` for NVFP4 and MXFP4 checkpoints
+([details](experiments/m35-nvfp4-csf-decoder/README.md), prospective protocol
+`/tmp/protocol-m35-nvfp4-csf-decoder.md`, SHA-256 `fbd36819470428daec7264231ff8bb4d3f01d8e69ab563aa3158106982093e8b`):
+- Shard and container paths:
+  - Allowed relative `"tensors/<filename>.safetensors"` shard paths in `src/import/readers/safetensors.cc`, `src/import/archive_input.cc`, `src/artifact/artifact.cc`, and `src/import/writer.cc` under `artifact::schema::IsKeptName` and `ShardName`, enabling source provenance for split-directory checkpoints (`Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD`, `GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD`, `DeepSeek-V4-Flash-Vision-Exp-lossless-CSF`).
+- Quantization parsing and pairing:
+  - Recognized `"weight_scale_encoding": "csf"` in `quantization_config` (`src/import/readers/hf_quant.cc`) for NVFP4, MXFP4, and MXFP8 schemes.
+  - Paired `<module>.weight_scale.{nvfp4,mxfp4}_csf_fixed` with companion `<module>.weight_scale.{nvfp4,mxfp4}_csf_exceptions` (handled in shards or `skipped_tensors`).
+  - Refused unknown `weight_scale_encoding` values with `Rule::kUnsupported`.
+- Streaming tile decoders:
+  - Streaming tile decoders in `src/import/route.{h,cc}` for `CsfCodec::kNvfp4Csf` (`byte-window4-fixed-stream-u24-exceptions/1`) and `CsfCodec::kMxfp4Csf` (`row-base-offset1-u24-exceptions/1`) decoding directly to `PartRole::kBlockScales` in either canonical `kSplit` or swizzled `kScaleAtoms` layout across arbitrary read chunks.
+  - Preserved `sizeof(PartRouteExecution) == 184` bytes (`sizeof(Copy) <= 256` bytes) by allocating CSF decoding state in `struct CsfExecution`.
+  - Enforced geometry constraints (`rows % 16 == 0`, `cols % 2 == 0` for NVFP4; `cols % 8 == 0` for MXFP4), rejected out-of-range exception indices (`idx >= rows * cols`), and rejected undefined decoded scale codes (`0x7F` for `UE4M3`, `0xFF` for `E8M0`).
+- Verification:
+  - Verified bit-exact match against real checkpoint tensors:
+    - DeepSeek-V4 `layers.0.ffn.experts.0.w1.scale` (MXFP4 CSF, 2048x128 `E8M0`): decoded SHA-256 `f6d1dded5050229778c779005661fabd9db83ff6b78ea0c1ea488aa41d57ff5c` bit-for-bit matches reference receipt.
+    - Qwen3.8 `down_proj.weight_scale` (NVFP4 CSF, 2560x40 `UE4M3`): decoded SHA-256 `e7a16aa0efb0bebaf528eb5053d011875e12ed7b06e183ecebd07ff14ea99220`.
+  - 6 focused unit tests in `tests/unit/import_route_test.cc` and `tests/unit/import_test.cc`. Full import suite (142 tests) passed on workstation (`native`) and Spark (`spark-native`).
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,
