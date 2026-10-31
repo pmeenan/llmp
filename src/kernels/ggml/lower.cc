@@ -2076,17 +2076,21 @@ std::expected<void, KernelFailure> Lowering::MakeOwners(NodeId id, const ir::Nod
 // the selected rows and the sums are never written and take the ids' and
 // the weights' places.
 std::expected<void, KernelFailure> Lowering::MakeRoute(NodeId id, const ir::Node& n) {
+  const std::string_view selected = Selected(id);
   const auto p = n.Params<ir::RouteParams>();
-  if (p.kind == ir::RouteKind::kHash || p.kind == ir::RouteKind::kSqrtSoftplusBias) {
+  if (selected == kDsv4RouteName) {
+    if (p.kind != ir::RouteKind::kHash && p.kind != ir::RouteKind::kSqrtSoftplusBias) {
+      return Refused("a selected-ID routing of an unsupported route kind");
+    }
     const auto plane = SelectedRoutePlane(p_, n);
     if (plane == 0) return Refused("unsupported selected-ID route layout");
     auto* logits = made_.at(n.src[0].v);
     const bool biased = p.kind == ir::RouteKind::kSqrtSoftplusBias;
-    auto* selected = made_.at(n.src[biased ? 1 : 2].v);
-    if (!logits || !selected) return Refused("selected-ID route operands were not made");
+    auto* selected_op = made_.at(n.src[biased ? 1 : 2].v);
+    if (!logits || !selected_op) return Refused("selected-ID route operands were not made");
     auto* route =
-        biased ? RouteBiasedTopK(c_, logits, selected, p.used, p.normalize, p.scale)
-               : RouteSelectedIds(c_, logits, selected, p.used, p.normalize, 0x1p-14F, p.scale);
+        biased ? RouteBiasedTopK(c_, logits, selected_op, p.used, p.normalize, p.scale)
+               : RouteSelectedIds(c_, logits, selected_op, p.used, p.normalize, 0x1p-14F, p.scale);
     const auto rows = static_cast<std::int64_t>(p_.tensor(n.src[0]).ne(1));
     auto* ids = TypedView(c_, route, GGML_TYPE_I32, p.used, rows, 0);
     auto* weights =
@@ -2097,49 +2101,47 @@ std::expected<void, KernelFailure> Lowering::MakeRoute(NodeId id, const ir::Node
     placed_root_[n.out[0].v] = route;
     return {};
   }
-  // MakeRoute is only reached when a fused Op::kRoute implementation is
-  // selected (`llmp.dsv4.route` above, or `ggml.gemma.route.fused` here,
-  // which requires the exact 10-node GGML sequence for GemmaRoutingFusionAt).
-  // General Op::kRoute (including kSigmoidTopK, !p.normalize, and p.scale != 1)
-  // is decomposed into primitive ops by ir::Decompose (ir/decompose.cc).
-  if (p.kind != ir::RouteKind::kSoftmaxTopK || !p.normalize || p.scale != 1.0F || n.nsrc != 1 ||
-      n.nout != 2) {
-    return Refused("a routing other than a normalized softmax top-k");
+  if (selected == kGemmaRouteName) {
+    if (p.kind != ir::RouteKind::kSoftmaxTopK || !p.normalize || p.scale != 1.0F || n.nsrc != 1 ||
+        n.nout != 2) {
+      return Refused("a routing other than a normalized softmax top-k");
+    }
+    ggml_tensor* logits = made_.at(n.src[0].v);
+    if (logits == nullptr) return Refused("a routing's logits were not made");
+    const auto e = static_cast<std::int64_t>(p.experts);
+    const auto u = static_cast<std::int64_t>(p.used);
+    const std::int64_t t = logits->ne[1];
+    ggml_tensor* probs = ggml_soft_max(c_, logits);
+    ggml_tensor* rows = ggml_reshape_3d(c_, probs, 1, e, t);
+    ggml_tensor* order = ggml_argsort(c_, probs, GGML_SORT_ORDER_DESC);
+    ggml_tensor* ids = ggml_view_4d(c_, order, u, order->ne[1], order->ne[2], order->ne[3],
+                                    order->nb[1], order->nb[2], order->nb[3], 0);
+    ggml_tensor* selected_node = ggml_get_rows(c_, rows, ids);
+    ggml_tensor* flat = ggml_reshape_2d(c_, selected_node, u, t);
+    ggml_tensor* sum = ggml_sum_rows(c_, flat);
+    ggml_tensor* clamped = ggml_clamp(c_, sum, 0x1p-14F, std::numeric_limits<float>::infinity());
+    ggml_tensor* weights = ggml_div(c_, flat, clamped);
+    ggml_tensor* joined = ggml_reshape_3d(c_, weights, 1, u, t);
+    for (ggml_tensor* node :
+         {probs, rows, order, ids, selected_node, flat, sum, clamped, weights, joined}) {
+      Node(node, id, true);
+    }
+    const ir::TensorDesc& want_ids = p_.tensor(n.out[0]);
+    if (ids->type != GGML_TYPE_I32 || static_cast<std::uint64_t>(ids->ne[0]) != want_ids.ne(0) ||
+        static_cast<std::uint64_t>(ids->ne[1]) != want_ids.ne(1)) {
+      return Refused("a routing's ids are not the IR's");
+    }
+    if (auto m = Matches(p_.tensor(n.out[1]), weights, "a routing's weights"); !m) {
+      return std::unexpected(m.error());
+    }
+    made_.at(n.out[0].v) = ids;
+    made_.at(n.out[1].v) = weights;
+    placed_root_[n.out[0].v] = order;
+    elided_.emplace_back(probs, order);
+    for (ggml_tensor* x : {selected_node, sum, clamped}) elided_.emplace_back(x, weights);
+    return {};
   }
-  ggml_tensor* logits = made_.at(n.src[0].v);
-  if (logits == nullptr) return Refused("a routing's logits were not made");
-  const auto e = static_cast<std::int64_t>(p.experts);
-  const auto u = static_cast<std::int64_t>(p.used);
-  const std::int64_t t = logits->ne[1];
-  ggml_tensor* probs = ggml_soft_max(c_, logits);
-  ggml_tensor* rows = ggml_reshape_3d(c_, probs, 1, e, t);
-  ggml_tensor* order = ggml_argsort(c_, probs, GGML_SORT_ORDER_DESC);
-  ggml_tensor* ids = ggml_view_4d(c_, order, u, order->ne[1], order->ne[2], order->ne[3],
-                                  order->nb[1], order->nb[2], order->nb[3], 0);
-  ggml_tensor* selected = ggml_get_rows(c_, rows, ids);
-  ggml_tensor* flat = ggml_reshape_2d(c_, selected, u, t);
-  ggml_tensor* sum = ggml_sum_rows(c_, flat);
-  ggml_tensor* clamped = ggml_clamp(c_, sum, 0x1p-14F, std::numeric_limits<float>::infinity());
-  ggml_tensor* weights = ggml_div(c_, flat, clamped);
-  ggml_tensor* joined = ggml_reshape_3d(c_, weights, 1, u, t);
-  for (ggml_tensor* node :
-       {probs, rows, order, ids, selected, flat, sum, clamped, weights, joined}) {
-    Node(node, id, true);
-  }
-  const ir::TensorDesc& want_ids = p_.tensor(n.out[0]);
-  if (ids->type != GGML_TYPE_I32 || static_cast<std::uint64_t>(ids->ne[0]) != want_ids.ne(0) ||
-      static_cast<std::uint64_t>(ids->ne[1]) != want_ids.ne(1)) {
-    return Refused("a routing's ids are not the IR's");
-  }
-  if (auto m = Matches(p_.tensor(n.out[1]), weights, "a routing's weights"); !m) {
-    return std::unexpected(m.error());
-  }
-  made_.at(n.out[0].v) = ids;
-  made_.at(n.out[1].v) = weights;
-  placed_root_[n.out[0].v] = order;
-  elided_.emplace_back(probs, order);
-  for (ggml_tensor* x : {selected, sum, clamped}) elided_.emplace_back(x, weights);
-  return {};
+  return Refused(std::format("unsupported route implementation {}", selected));
 }
 
 // kExpertReduce (with each slot's scale gathered) as GGML's fused Gemma
@@ -4959,8 +4961,20 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       if (Selected(id) == kDsv4QHeadName) {
         const auto& r = p.rope;
         const bool f16_q =
-            src(0)->ne[0] == 512 && src(0)->ne[1] == 64 && src(0)->ne[2] >= 64 &&
-            src(0)->ne[2] <= 8192 && r.dims == 64 && r.offset == 448 &&
+            src(0)->ne[2] >= 64 &&
+            Dsv4QHeadLegacy(static_cast<std::uint64_t>(src(0)->ne[0]),
+                            static_cast<std::uint64_t>(src(0)->ne[1]),
+                            static_cast<std::uint64_t>(src(0)->ne[2]),
+                            {.eps = p.eps,
+                             .original_context = static_cast<std::int32_t>(r.original_context),
+                             .base = r.base,
+                             .scale = r.scale,
+                             .extension = r.ext_factor,
+                             .attention = r.attn_factor,
+                             .beta_fast = r.beta_fast,
+                             .beta_slow = r.beta_slow,
+                             .dims = r.dims,
+                             .offset = r.offset}) &&
             !readers_.at(n.out[0].v).empty() &&
             std::ranges::all_of(readers_.at(n.out[0].v), [&](NodeId v_id) {
               const ir::Node& v = p_.node(v_id);
@@ -5958,6 +5972,21 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         valid = CheckSsmConv(node);
       } else {
         switch (LlmpOpOf(node)) {
+          case LlmpOp::kMoeRouter:
+            valid = CheckMoeRouter(node);
+            break;
+          case LlmpOp::kMoeGlu:
+            valid = CheckMoeGlu(node);
+            break;
+          case LlmpOp::kMoeCombine:
+            valid = CheckMoeCombine(node);
+            break;
+          case LlmpOp::kDsv4Route:
+            valid = CheckDsv4Route(node);
+            break;
+          case LlmpOp::kDsv4Combine:
+            valid = CheckDsv4Combine(node);
+            break;
           case LlmpOp::kGdnConv:
             valid = CheckGdnConv(node);
             break;

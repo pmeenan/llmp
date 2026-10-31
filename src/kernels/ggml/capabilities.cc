@@ -1621,12 +1621,14 @@ bool KnownAligned(const ex::OperandFormat& operand, std::uint64_t bytes) {
                                                    operand.memory->root_alignment % bytes == 0)));
 }
 bool NativePacked(const ex::OperandFormat& operand, std::uint64_t bytes) {
-  if (!operand.memory) return true;
   for (std::size_t d = 0; d < 4; ++d) {
-    if (operand.memory->nb[d] != bytes || __builtin_mul_overflow(bytes, operand.ne[d], &bytes))
+    if ((operand.memory && operand.memory->nb[d] != bytes) ||
+        __builtin_mul_overflow(bytes, operand.ne[d], &bytes) ||
+        bytes > static_cast<std::uint64_t>(INT64_MAX))
       return false;
   }
-  return true;
+  return !operand.memory ||
+         operand.memory->view_offset <= static_cast<std::uint64_t>(INT64_MAX) - bytes;
 }
 
 bool AcceptsWeightedHcPre(const ex::CapabilityQuery& q) {
@@ -2676,12 +2678,71 @@ bool AcceptsSelectedRoute(const ex::CapabilityQuery& q) {
          packed(*source, biased ? p->experts : p->used, biased ? 1U : rows) &&
          packed(*out_ids, p->used, rows) && packed(*weights, p->used, rows);
 }
+bool ExpertIdsReadable(const ex::OperandFormat& ids, std::uint64_t used, std::uint64_t t) {
+  std::uint64_t min_nb1 = 0, min_bytes = 0;
+  if (used == 0 || used > static_cast<std::uint64_t>(INT32_MAX) || t == 0 ||
+      __builtin_mul_overflow(used, std::uint64_t{4}, &min_nb1) ||
+      __builtin_mul_overflow(min_nb1, t, &min_bytes) ||
+      min_bytes > static_cast<std::uint64_t>(INT64_MAX) || ids.encoding != Encoding::kI32 ||
+      ids.layout != Layout::kDense || ids.ne != std::array<std::uint64_t, 4>{used, t, 1, 1} ||
+      !KnownAligned(ids, 4))
+    return false;
+  if (!ids.memory) return true;
+  std::uint64_t nb2 = 0;
+  if (__builtin_mul_overflow(ids.memory->nb[1], t, &nb2) ||
+      nb2 > static_cast<std::uint64_t>(INT64_MAX))
+    return false;
+  return ids.memory->nb[0] == 4 && ids.memory->nb[1] >= min_nb1 && ids.memory->nb[1] % 4 == 0 &&
+         ids.memory->nb[1] / 4 <= static_cast<std::uint64_t>(INT32_MAX) &&
+         ids.memory->nb[2] == nb2 && ids.memory->nb[3] == nb2 &&
+         ids.memory->view_offset <= static_cast<std::uint64_t>(INT64_MAX) - nb2;
+}
 bool AcceptsMoeRouter(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::RouteParams>(q);
   const ex::OperandFormat* gate = Operand(q, 2);
-  return Built(q) && p && p->kind == ir::RouteKind::kSoftmaxTopK && p->normalize &&
-         p->scale == 1.0F && p->experts % 32 == 0 && p->experts <= 1024 && p->used <= 32 &&
-         gate != nullptr && (gate->encoding == Encoding::kBF16 || gate->encoding == Encoding::kF32);
+  if (!Built(q) || !p || p->kind != ir::RouteKind::kSoftmaxTopK || !p->normalize ||
+      p->scale != 1.0F || p->experts == 0 || p->experts % 32 != 0 || p->experts > 1024 ||
+      p->used == 0 || p->used > 32 || p->used > p->experts || gate == nullptr ||
+      (gate->encoding != Encoding::kBF16 && gate->encoding != Encoding::kF32))
+    return false;
+  if (q.operands.size() != 6) return false;
+  const auto* logits = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  const auto* ids = Operand(q, ex::kOutputOperand);
+  const auto* weights = Operand(q, ex::kOutputOperand + 1);
+  const auto* shared_gate = Operand(q, ex::kOutputOperand + 2);
+  if (!logits || !x || !ids || !weights || !shared_gate) return false;
+  if (logits->encoding != Encoding::kF32 || logits->layout != Layout::kDense ||
+      x->encoding != Encoding::kF32 || x->layout != Layout::kDense ||
+      gate->layout != Layout::kDense || ids->encoding != Encoding::kI32 ||
+      ids->layout != Layout::kDense || weights->encoding != Encoding::kF32 ||
+      weights->layout != Layout::kDense || shared_gate->encoding != Encoding::kF32 ||
+      shared_gate->layout != Layout::kDense)
+    return false;
+  const std::uint64_t t = logits->ne[1];
+  const std::uint64_t width = x->ne[0];
+  if (t == 0 || t > static_cast<std::uint64_t>(INT32_MAX) || width == 0 || width % 4 != 0 ||
+      width > static_cast<std::uint64_t>(INT32_MAX))
+    return false;
+  if (logits->ne != std::array<std::uint64_t, 4>{p->experts, t, 1, 1} ||
+      x->ne != std::array<std::uint64_t, 4>{width, t, 1, 1} ||
+      gate->ne != std::array<std::uint64_t, 4>{width, 1, 1, 1} ||
+      ids->ne != std::array<std::uint64_t, 4>{p->used, t, 1, 1} ||
+      weights->ne != std::array<std::uint64_t, 4>{p->used, t, 1, 1} ||
+      shared_gate->ne != std::array<std::uint64_t, 4>{1, t, 1, 1})
+    return false;
+  if (MoeRouterLayout{.used = static_cast<std::int64_t>(p->used), .t = static_cast<std::int64_t>(t)}
+          .ints() > INT32_MAX)
+    return false;
+  if (!NativePacked(*logits, 4) || !NativePacked(*x, 4) ||
+      !NativePacked(*gate, gate->encoding == Encoding::kBF16 ? 2 : 4) || !NativePacked(*ids, 4) ||
+      !NativePacked(*weights, 4) || !NativePacked(*shared_gate, 4))
+    return false;
+  if (!KnownAligned(*logits, 4) || !KnownAligned(*x, 16) ||
+      !KnownAligned(*gate, gate->encoding == Encoding::kBF16 ? 8 : 16) || !KnownAligned(*ids, 4) ||
+      !KnownAligned(*weights, 4) || !KnownAligned(*shared_gate, 4))
+    return false;
+  return true;
 }
 bool AcceptsMoeExperts(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::MoeExpertsParams>(q);
@@ -2690,7 +2751,45 @@ bool AcceptsMoeExperts(const ex::CapabilityQuery& q) {
 }
 bool AcceptsMoeGlu(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::GluParams>(q);
-  return Built(q) && p && p->kind == ir::GluKind::kSwiGlu && !p->swapped;
+  if (!Built(q) || !p || p->kind != ir::GluKind::kSwiGlu || p->swapped || p->limit != 0.0F)
+    return false;
+  if (q.operands.size() != 6) return false;
+  const auto* gate = Operand(q, 0);
+  const auto* up = Operand(q, 1);
+  const auto* ids = Operand(q, 2);
+  const auto* gate_scale = Operand(q, 3);
+  const auto* up_scale = Operand(q, 4);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!gate || !up || !ids || !gate_scale || !up_scale || !out) return false;
+  if (gate->encoding != Encoding::kF32 || gate->layout != Layout::kDense ||
+      up->encoding != Encoding::kF32 || up->layout != Layout::kDense ||
+      gate_scale->encoding != Encoding::kF32 || gate_scale->layout != Layout::kDense ||
+      up_scale->encoding != Encoding::kF32 || up_scale->layout != Layout::kDense ||
+      out->encoding != Encoding::kF32 || out->layout != Layout::kDense)
+    return false;
+  const std::uint64_t n = gate->ne[0];
+  const std::uint64_t used = gate->ne[1];
+  const std::uint64_t t = gate->ne[2];
+  const std::uint64_t experts = gate_scale->ne[0];
+  if (n == 0 || n % 4 != 0 || used == 0 || t == 0 || experts == 0 ||
+      experts > static_cast<std::uint64_t>(INT32_MAX))
+    return false;
+  std::uint64_t words = 0, elements = 0;
+  if (__builtin_mul_overflow(n / 4, used, &words) || __builtin_mul_overflow(words, t, &elements) ||
+      elements > static_cast<std::uint64_t>(INT32_MAX))
+    return false;
+  if (gate->ne != std::array<std::uint64_t, 4>{n, used, t, 1} || up->ne != gate->ne ||
+      out->ne != gate->ne || gate_scale->ne != std::array<std::uint64_t, 4>{experts, 1, 1, 1} ||
+      up_scale->ne != gate_scale->ne)
+    return false;
+  if (!NativePacked(*gate, 4) || !NativePacked(*up, 4) || !NativePacked(*gate_scale, 4) ||
+      !NativePacked(*up_scale, 4) || !NativePacked(*out, 4))
+    return false;
+  if (!KnownAligned(*gate, 16) || !KnownAligned(*up, 16) || !KnownAligned(*out, 16) ||
+      !KnownAligned(*gate_scale, 4) || !KnownAligned(*up_scale, 4))
+    return false;
+  if (!ExpertIdsReadable(*ids, used, t)) return false;
+  return true;
 }
 std::uint64_t MaxVecQRows(const ex::CapabilityQuery& q) {
   return std::min<std::uint64_t>(static_cast<std::uint64_t>(kVecQMaxTokens), VectorRows(q));
@@ -3110,7 +3209,53 @@ bool AcceptsSelectedCombine(const ex::CapabilityQuery& q) {
   }
   return true;
 }
-bool AcceptsGatedCombine(const ex::CapabilityQuery& q) { return Built(q) && Has(q, 4); }
+bool AcceptsGatedCombine(const ex::CapabilityQuery& q) {
+  if (!Built(q) || !Has(q, 4)) return false;
+  if (q.operands.size() != 6 && q.operands.size() != 7) return false;
+  const auto* down = Operand(q, 0);
+  const auto* ids = Operand(q, 1);
+  const auto* weights = Operand(q, 2);
+  const auto* shared = Operand(q, 3);
+  const auto* shared_gate = Operand(q, 4);
+  const auto* down_scale = q.operands.size() == 7 ? Operand(q, 5) : nullptr;
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (!down || !ids || !weights || !shared || !shared_gate || !out) return false;
+  if (q.operands.size() == 7 && !down_scale) return false;
+  if (down->encoding != Encoding::kF32 || down->layout != Layout::kDense ||
+      weights->encoding != Encoding::kF32 || weights->layout != Layout::kDense ||
+      shared->encoding != Encoding::kF32 || shared->layout != Layout::kDense ||
+      shared_gate->encoding != Encoding::kF32 || shared_gate->layout != Layout::kDense ||
+      out->encoding != Encoding::kF32 || out->layout != Layout::kDense)
+    return false;
+  const std::uint64_t width = down->ne[0];
+  const std::uint64_t used = down->ne[1];
+  const std::uint64_t t = down->ne[2];
+  if (width == 0 || width % 4 != 0 || used == 0 || t == 0) return false;
+  std::uint64_t elements = 0;
+  if (__builtin_mul_overflow(width / 4, t, &elements) ||
+      elements > static_cast<std::uint64_t>(INT32_MAX))
+    return false;
+  if (down->ne != std::array<std::uint64_t, 4>{width, used, t, 1} ||
+      weights->ne != std::array<std::uint64_t, 4>{used, t, 1, 1} ||
+      shared->ne != std::array<std::uint64_t, 4>{width, t, 1, 1} ||
+      shared_gate->ne != std::array<std::uint64_t, 4>{1, t, 1, 1} || out->ne != shared->ne)
+    return false;
+  if (!NativePacked(*down, 4) || !NativePacked(*weights, 4) || !NativePacked(*shared, 4) ||
+      !NativePacked(*shared_gate, 4) || !NativePacked(*out, 4))
+    return false;
+  if (!KnownAligned(*down, 16) || !KnownAligned(*shared, 16) || !KnownAligned(*out, 16) ||
+      !KnownAligned(*weights, 4) || !KnownAligned(*shared_gate, 4))
+    return false;
+  if (!ExpertIdsReadable(*ids, used, t)) return false;
+  if (down_scale != nullptr) {
+    if (down_scale->encoding != Encoding::kF32 || down_scale->layout != Layout::kDense ||
+        down_scale->ne[0] == 0 || down_scale->ne[0] > static_cast<std::uint64_t>(INT32_MAX) ||
+        down_scale->ne != std::array<std::uint64_t, 4>{down_scale->ne[0], 1, 1, 1} ||
+        !NativePacked(*down_scale, 4) || !KnownAligned(*down_scale, 4))
+      return false;
+  }
+  return true;
+}
 bool AcceptsAny(const ex::CapabilityQuery& q) { return Built(q); }
 bool AcceptsPrepared(const ex::CapabilityQuery& q) { return Built(q) && Routed(q); }
 

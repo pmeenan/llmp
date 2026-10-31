@@ -4021,4 +4021,489 @@ TEST(GgmlLowerDsv4Test, MoeCombineOutputAsGraphOutputDoesNotFuseIntoHcPostExpert
             0);
 }
 
+TEST(GgmlLowerDsv4Test, MoeRouterCapabilityStrictValidation) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  const auto* cap = kg::CapabilityOf(kg::kMoeRouterName);
+  ASSERT_NE(cap, nullptr);
+
+  const auto packed_mem = [](std::initializer_list<std::uint64_t> dims, std::uint64_t elem_size = 4,
+                             std::uint64_t offset = 0) {
+    ex::OperandMemory m{};
+    m.view_offset = offset;
+    std::uint64_t stride = elem_size;
+    std::size_t d = 0;
+    for (const auto dim : dims) {
+      m.nb[d++] = stride;
+      stride *= dim;
+    }
+    for (; d < 4; ++d) m.nb[d] = stride;
+    return m;
+  };
+
+  constexpr std::uint32_t experts = 64;
+  constexpr std::uint32_t used = 6;
+  constexpr std::uint64_t width = 256;
+  constexpr std::uint64_t tokens = 2;
+
+  const auto make_operands = [&](std::uint64_t w, std::uint32_t e, std::uint32_t u, std::uint64_t t,
+                                 Encoding gate_enc = Encoding::kBF16) {
+    const std::uint64_t gate_elem = gate_enc == Encoding::kBF16 ? 2 : 4;
+    return std::vector<ex::OperandFormat>{
+        {.operand = 0,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {e, t, 1, 1},
+         .memory = packed_mem({e, t, 1, 1}, 4)},
+        {.operand = 1,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {w, t, 1, 1},
+         .memory = packed_mem({w, t, 1, 1}, 4)},
+        {.operand = 2,
+         .encoding = gate_enc,
+         .layout = Layout::kDense,
+         .ne = {w, 1, 1, 1},
+         .memory = packed_mem({w, 1, 1, 1}, gate_elem)},
+        {.operand = ex::kOutputOperand,
+         .encoding = Encoding::kI32,
+         .layout = Layout::kDense,
+         .ne = {u, t, 1, 1},
+         .memory = packed_mem({u, t, 1, 1}, 4)},
+        {.operand = ex::kOutputOperand + 1,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {u, t, 1, 1},
+         .memory = packed_mem({u, t, 1, 1}, 4)},
+        {.operand = ex::kOutputOperand + 2,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {1, t, 1, 1},
+         .memory = packed_mem({1, t, 1, 1}, 4)},
+    };
+  };
+
+  const auto params = ir::ToBytes(ir::RouteParams{
+      .kind = ir::RouteKind::kSoftmaxTopK,
+      .normalize = true,
+      .experts = experts,
+      .used = used,
+      .scale = 1.0f,
+  });
+
+  const auto valid_ops = make_operands(width, experts, used, tokens);
+  EXPECT_TRUE(cap->accepts(
+      ex::CapabilityQuery{.op = cap->op, .operands = valid_ops, .arch = 121, .params = params}));
+
+  // F32 gate is also supported
+  const auto f32_gate_ops = make_operands(width, experts, used, tokens, Encoding::kF32);
+  EXPECT_TRUE(cap->accepts(
+      ex::CapabilityQuery{.op = cap->op, .operands = f32_gate_ops, .arch = 121, .params = params}));
+
+  // Non-multiple-of-4 width or zero width rejected
+  const auto odd_width_ops = make_operands(width + 1, experts, used, tokens);
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+      .op = cap->op, .operands = odd_width_ops, .arch = 121, .params = params}));
+  const auto zero_width_ops = make_operands(0, experts, used, tokens);
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+      .op = cap->op, .operands = zero_width_ops, .arch = 121, .params = params}));
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{.op = cap->op, .arch = 121, .params = params}));
+
+  // Experts not multiple of 32 rejected
+  const auto bad_e_params = ir::ToBytes(ir::RouteParams{.kind = ir::RouteKind::kSoftmaxTopK,
+                                                        .normalize = true,
+                                                        .experts = 40,
+                                                        .used = 6,
+                                                        .scale = 1.0f});
+  const auto bad_e_ops = make_operands(width, 40, used, tokens);
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+      .op = cap->op, .operands = bad_e_ops, .arch = 121, .params = bad_e_params}));
+
+  // Used > 32 rejected
+  const auto bad_u_params = ir::ToBytes(ir::RouteParams{.kind = ir::RouteKind::kSoftmaxTopK,
+                                                        .normalize = true,
+                                                        .experts = 64,
+                                                        .used = 33,
+                                                        .scale = 1.0f});
+  const auto bad_u_ops = make_operands(width, 64, 33, tokens);
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+      .op = cap->op, .operands = bad_u_ops, .arch = 121, .params = bad_u_params}));
+
+  // Unaligned x operand rejected (requires 16-byte alignment)
+  auto unaligned_x_ops = valid_ops;
+  unaligned_x_ops[1].memory->view_offset = 4;
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+      .op = cap->op, .operands = unaligned_x_ops, .arch = 121, .params = params}));
+
+  // Unaligned gate operand rejected (requires 8-byte alignment for BF16)
+  auto unaligned_gate_ops = valid_ops;
+  unaligned_gate_ops[2].memory->view_offset = 2;
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+      .op = cap->op, .operands = unaligned_gate_ops, .arch = 121, .params = params}));
+
+  // Non-softmax route kind rejected
+  const auto bad_kind_params = ir::ToBytes(ir::RouteParams{.kind = ir::RouteKind::kSigmoidTopK,
+                                                           .normalize = true,
+                                                           .experts = experts,
+                                                           .used = used,
+                                                           .scale = 1.0f});
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+      .op = cap->op, .operands = valid_ops, .arch = 121, .params = bad_kind_params}));
+
+  // Unnormalized route params rejected
+  const auto unnorm_params = ir::ToBytes(ir::RouteParams{.kind = ir::RouteKind::kSoftmaxTopK,
+                                                         .normalize = false,
+                                                         .experts = experts,
+                                                         .used = used,
+                                                         .scale = 1.0f});
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+      .op = cap->op, .operands = valid_ops, .arch = 121, .params = unnorm_params}));
+
+  // Scaled route params (scale != 1.0f) rejected
+  const auto scaled_params = ir::ToBytes(ir::RouteParams{.kind = ir::RouteKind::kSoftmaxTopK,
+                                                         .normalize = true,
+                                                         .experts = experts,
+                                                         .used = used,
+                                                         .scale = 2.0f});
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+      .op = cap->op, .operands = valid_ops, .arch = 121, .params = scaled_params}));
+
+  // Direct CheckMoeRouter launch validator check
+  auto arena = kg::TensorArena::Create(8);
+  ASSERT_TRUE(arena);
+  auto* logits = ggml_new_tensor_2d(arena->context(), GGML_TYPE_F32, experts, tokens);
+  auto* x = ggml_new_tensor_2d(arena->context(), GGML_TYPE_F32, width, tokens);
+  auto* gate = ggml_new_tensor_1d(arena->context(), GGML_TYPE_BF16, width);
+  auto* router = kg::MoeRouter(arena->context(), logits, x, gate, used);
+  kg::TensorArena::Bind(logits, 1ULL << 40);
+  kg::TensorArena::Bind(x, 2ULL << 40);
+  kg::TensorArena::Bind(gate, 3ULL << 40);
+  kg::TensorArena::Bind(router, 4ULL << 40);
+  EXPECT_TRUE(kg::CheckMoeRouter(router).has_value());
+
+  // Misaligning x by 4 bytes causes CheckMoeRouter to reject
+  kg::TensorArena::Bind(x, (2ULL << 40) | 4);
+  EXPECT_FALSE(kg::CheckMoeRouter(router).has_value());
+}
+
+TEST(GgmlLowerDsv4Test, MoeGluCapabilityStrictValidation) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  const auto* cap = kg::CapabilityOf(kg::kMoeGluName);
+  ASSERT_NE(cap, nullptr);
+
+  const auto packed_mem = [](std::initializer_list<std::uint64_t> dims, std::uint64_t elem_size = 4,
+                             std::uint64_t offset = 0) {
+    ex::OperandMemory m{};
+    m.view_offset = offset;
+    std::uint64_t stride = elem_size;
+    std::size_t d = 0;
+    for (const auto dim : dims) {
+      m.nb[d++] = stride;
+      stride *= dim;
+    }
+    for (; d < 4; ++d) m.nb[d] = stride;
+    return m;
+  };
+
+  constexpr std::uint32_t experts = 64;
+  constexpr std::uint64_t used = 6;
+  constexpr std::uint64_t n = 256;
+  constexpr std::uint64_t tokens = 2;
+
+  const auto make_operands = [&](std::uint64_t n_dim, std::uint64_t u_dim, std::uint64_t t_dim) {
+    return std::vector<ex::OperandFormat>{
+        {.operand = 0,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {n_dim, u_dim, t_dim, 1},
+         .memory = packed_mem({n_dim, u_dim, t_dim, 1}, 4)},
+        {.operand = 1,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {n_dim, u_dim, t_dim, 1},
+         .memory = packed_mem({n_dim, u_dim, t_dim, 1}, 4)},
+        {.operand = 2,
+         .encoding = Encoding::kI32,
+         .layout = Layout::kDense,
+         .ne = {u_dim, t_dim, 1, 1},
+         .memory = packed_mem({u_dim, t_dim, 1, 1}, 4)},
+        {.operand = 3,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {experts, 1, 1, 1},
+         .memory = packed_mem({experts, 1, 1, 1}, 4)},
+        {.operand = 4,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {experts, 1, 1, 1},
+         .memory = packed_mem({experts, 1, 1, 1}, 4)},
+        {.operand = ex::kOutputOperand,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {n_dim, u_dim, t_dim, 1},
+         .memory = packed_mem({n_dim, u_dim, t_dim, 1}, 4)},
+    };
+  };
+
+  const auto params = ir::ToBytes(ir::GluParams{
+      .kind = ir::GluKind::kSwiGlu,
+      .swapped = false,
+      .limit = 0.0f,
+  });
+
+  const auto valid_ops = make_operands(n, used, tokens);
+  EXPECT_TRUE(cap->accepts(
+      ex::CapabilityQuery{.op = cap->op, .operands = valid_ops, .arch = 121, .params = params}));
+
+  // Non-zero limit rejected
+  const auto bad_limit_params =
+      ir::ToBytes(ir::GluParams{.kind = ir::GluKind::kSwiGlu, .swapped = false, .limit = 1.0f});
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+      .op = cap->op, .operands = valid_ops, .arch = 121, .params = bad_limit_params}));
+
+  // Swapped rejected
+  const auto swapped_params =
+      ir::ToBytes(ir::GluParams{.kind = ir::GluKind::kSwiGlu, .swapped = true, .limit = 0.0f});
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+      .op = cap->op, .operands = valid_ops, .arch = 121, .params = swapped_params}));
+
+  // Non-multiple-of-4 n or zero n rejected
+  const auto odd_n_ops = make_operands(n + 1, used, tokens);
+  EXPECT_FALSE(cap->accepts(
+      ex::CapabilityQuery{.op = cap->op, .operands = odd_n_ops, .arch = 121, .params = params}));
+  const auto zero_n_ops = make_operands(0, used, tokens);
+  EXPECT_FALSE(cap->accepts(
+      ex::CapabilityQuery{.op = cap->op, .operands = zero_n_ops, .arch = 121, .params = params}));
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{.op = cap->op, .arch = 121, .params = params}));
+
+  // Unaligned gate operand rejected (requires 16-byte alignment)
+  auto unaligned_gate_ops = valid_ops;
+  unaligned_gate_ops[0].memory->view_offset = 4;
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+      .op = cap->op, .operands = unaligned_gate_ops, .arch = 121, .params = params}));
+
+  // Invalid expert ID stride nb[1] < used * 4 rejected
+  auto bad_stride_ops = valid_ops;
+  bad_stride_ops[2].memory->nb[1] = used * 4 - 4;
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+      .op = cap->op, .operands = bad_stride_ops, .arch = 121, .params = params}));
+
+  // Invalid expert ID stride nb[1] % 4 != 0 rejected
+  auto unaligned_stride_ops = valid_ops;
+  unaligned_stride_ops[2].memory->nb[1] = used * 4 + 2;
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{
+      .op = cap->op, .operands = unaligned_stride_ops, .arch = 121, .params = params}));
+
+  // Direct CheckMoeGlu launch validator check
+  auto arena = kg::TensorArena::Create(8);
+  ASSERT_TRUE(arena);
+  auto* glu_gate = ggml_new_tensor_3d(arena->context(), GGML_TYPE_F32, n, used, tokens);
+  auto* glu_up = ggml_new_tensor_3d(arena->context(), GGML_TYPE_F32, n, used, tokens);
+  auto* glu_ids = ggml_new_tensor_2d(arena->context(), GGML_TYPE_I32, used, tokens);
+  auto* glu_gs = ggml_new_tensor_1d(arena->context(), GGML_TYPE_F32, experts);
+  auto* glu_us = ggml_new_tensor_1d(arena->context(), GGML_TYPE_F32, experts);
+  auto* glu = kg::MoeGlu(arena->context(), glu_gate, glu_up, glu_ids, glu_gs, glu_us);
+  kg::TensorArena::Bind(glu_gate, 1ULL << 40);
+  kg::TensorArena::Bind(glu_up, 2ULL << 40);
+  kg::TensorArena::Bind(glu_ids, 3ULL << 40);
+  kg::TensorArena::Bind(glu_gs, 4ULL << 40);
+  kg::TensorArena::Bind(glu_us, 5ULL << 40);
+  kg::TensorArena::Bind(glu, 6ULL << 40);
+  EXPECT_TRUE(kg::CheckMoeGlu(glu).has_value());
+
+  // Misaligning glu_gate by 4 bytes causes CheckMoeGlu to reject
+  kg::TensorArena::Bind(glu_gate, (1ULL << 40) | 4);
+  EXPECT_FALSE(kg::CheckMoeGlu(glu).has_value());
+}
+
+TEST(GgmlLowerDsv4Test, MoeCombineCapabilityStrictValidation) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  const auto* cap = kg::CapabilityOf(kg::kMoeCombineName);
+  ASSERT_NE(cap, nullptr);
+
+  const auto packed_mem = [](std::initializer_list<std::uint64_t> dims, std::uint64_t elem_size = 4,
+                             std::uint64_t offset = 0) {
+    ex::OperandMemory m{};
+    m.view_offset = offset;
+    std::uint64_t stride = elem_size;
+    std::size_t d = 0;
+    for (const auto dim : dims) {
+      m.nb[d++] = stride;
+      stride *= dim;
+    }
+    for (; d < 4; ++d) m.nb[d] = stride;
+    return m;
+  };
+
+  constexpr std::uint64_t width = 256;
+  constexpr std::uint64_t used = 6;
+  constexpr std::uint64_t tokens = 2;
+  constexpr std::uint64_t experts = 64;
+
+  const auto make_operands = [&](std::uint64_t w, std::uint64_t u, std::uint64_t t, bool scaled) {
+    std::vector<ex::OperandFormat> ops{
+        {.operand = 0,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {w, u, t, 1},
+         .memory = packed_mem({w, u, t, 1}, 4)},
+        {.operand = 1,
+         .encoding = Encoding::kI32,
+         .layout = Layout::kDense,
+         .ne = {u, t, 1, 1},
+         .memory = packed_mem({u, t, 1, 1}, 4)},
+        {.operand = 2,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {u, t, 1, 1},
+         .memory = packed_mem({u, t, 1, 1}, 4)},
+        {.operand = 3,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {w, t, 1, 1},
+         .memory = packed_mem({w, t, 1, 1}, 4)},
+        {.operand = 4,
+         .encoding = Encoding::kF32,
+         .layout = Layout::kDense,
+         .ne = {1, t, 1, 1},
+         .memory = packed_mem({1, t, 1, 1}, 4)},
+    };
+    if (scaled) {
+      ops.push_back({
+          .operand = 5,
+          .encoding = Encoding::kF32,
+          .layout = Layout::kDense,
+          .ne = {experts, 1, 1, 1},
+          .memory = packed_mem({experts, 1, 1, 1}, 4),
+      });
+    }
+    ops.push_back({
+        .operand = ex::kOutputOperand,
+        .encoding = Encoding::kF32,
+        .layout = Layout::kDense,
+        .ne = {w, t, 1, 1},
+        .memory = packed_mem({w, t, 1, 1}, 4),
+    });
+    return ops;
+  };
+
+  const auto valid_unscaled = make_operands(width, used, tokens, false);
+  EXPECT_TRUE(
+      cap->accepts(ex::CapabilityQuery{.op = cap->op, .operands = valid_unscaled, .arch = 121}));
+
+  const auto valid_scaled = make_operands(width, used, tokens, true);
+  EXPECT_TRUE(
+      cap->accepts(ex::CapabilityQuery{.op = cap->op, .operands = valid_scaled, .arch = 121}));
+
+  // Non-multiple-of-4 width or zero width rejected
+  const auto odd_width = make_operands(width + 1, used, tokens, false);
+  EXPECT_FALSE(
+      cap->accepts(ex::CapabilityQuery{.op = cap->op, .operands = odd_width, .arch = 121}));
+  const auto zero_width = make_operands(0, used, tokens, false);
+  EXPECT_FALSE(
+      cap->accepts(ex::CapabilityQuery{.op = cap->op, .operands = zero_width, .arch = 121}));
+  EXPECT_FALSE(cap->accepts(ex::CapabilityQuery{.op = cap->op, .arch = 121}));
+
+  // Unaligned down operand rejected (requires 16-byte alignment)
+  auto unaligned_down = valid_unscaled;
+  unaligned_down[0].memory->view_offset = 4;
+  EXPECT_FALSE(
+      cap->accepts(ex::CapabilityQuery{.op = cap->op, .operands = unaligned_down, .arch = 121}));
+
+  // Invalid expert ID stride nb[1] < used * 4 rejected
+  auto bad_stride_ops = valid_unscaled;
+  bad_stride_ops[1].memory->nb[1] = used * 4 - 4;
+  EXPECT_FALSE(
+      cap->accepts(ex::CapabilityQuery{.op = cap->op, .operands = bad_stride_ops, .arch = 121}));
+
+  // Invalid expert ID stride nb[1] % 4 != 0 rejected
+  auto unaligned_stride_ops = valid_unscaled;
+  unaligned_stride_ops[1].memory->nb[1] = used * 4 + 2;
+  EXPECT_FALSE(cap->accepts(
+      ex::CapabilityQuery{.op = cap->op, .operands = unaligned_stride_ops, .arch = 121}));
+
+  // Direct CheckMoeCombine launch validator check
+  auto arena = kg::TensorArena::Create(8);
+  ASSERT_TRUE(arena);
+  auto* cmb_down = ggml_new_tensor_3d(arena->context(), GGML_TYPE_F32, width, used, tokens);
+  auto* cmb_ids = ggml_new_tensor_2d(arena->context(), GGML_TYPE_I32, used, tokens);
+  auto* cmb_weights = ggml_new_tensor_3d(arena->context(), GGML_TYPE_F32, 1, used, tokens);
+  auto* cmb_shared = ggml_new_tensor_2d(arena->context(), GGML_TYPE_F32, width, tokens);
+  auto* cmb_sgate = ggml_new_tensor_2d(arena->context(), GGML_TYPE_F32, 1, tokens);
+  auto* combine = kg::MoeCombine(arena->context(), cmb_down, cmb_ids, nullptr, cmb_weights,
+                                 cmb_shared, cmb_sgate);
+  kg::TensorArena::Bind(cmb_down, 1ULL << 40);
+  kg::TensorArena::Bind(cmb_ids, 2ULL << 40);
+  kg::TensorArena::Bind(cmb_weights, 3ULL << 40);
+  kg::TensorArena::Bind(cmb_shared, 4ULL << 40);
+  kg::TensorArena::Bind(cmb_sgate, 5ULL << 40);
+  kg::TensorArena::Bind(combine, 6ULL << 40);
+  EXPECT_TRUE(kg::CheckMoeCombine(combine).has_value());
+
+  // Misaligning cmb_down by 4 bytes causes CheckMoeCombine to reject
+  kg::TensorArena::Bind(cmb_down, (1ULL << 40) | 4);
+  EXPECT_FALSE(kg::CheckMoeCombine(combine).has_value());
+}
+
+TEST(GgmlLowerDsv4Test, PostBindMalformedMoeNodeRefused) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+
+  constexpr std::uint64_t width = 256;
+  constexpr std::uint32_t used = 6;
+  constexpr std::uint32_t streams = 4;
+  constexpr std::uint64_t tokens = 4;
+
+  ir::Builder b;
+  const auto down = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, used, tokens})));
+  const auto ids = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({used, tokens})));
+  const auto weights = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({used, tokens})));
+  const auto shared = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, tokens})));
+  const auto residual = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({width, streams, tokens})));
+  const auto post = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({streams, tokens})));
+  const auto comb = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({streams, streams, tokens})));
+
+  const auto combined =
+      b.Fused(ir::FusedKind::kMoeCombine, std::array{down, ids, weights, shared}, {});
+  const auto post_norm =
+      b.Fused(ir::FusedKind::kHcNormPost, std::array{combined[0], residual, post, comb},
+              ir::HcNormPostParams{.eps = 1e-5f, .streams = streams});
+  b.Output(combined[0]);
+  b.Output(post_norm[0]);
+  b.Output(post_norm[1]);
+
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph) << graph.error().detail;
+
+  std::vector<co::StepInput> inputs;
+  for (const auto t : {down, ids, weights, shared, residual, post, comb}) {
+    inputs.push_back({.tensor = t, .kind = co::InputKind::kFeatures});
+  }
+  co::StepGraph step{.graph = std::move(*graph), .inputs = inputs, .weights = {}, .state = {}};
+  const pl::StepShape shape{.segments = {{.rows = tokens, .outputs = 0, .want_head = false}}};
+  auto registry = Registry();
+  std::vector<ir::TensorId> staged;
+  for (const auto& in : inputs) staged.push_back(in.tensor);
+  auto plan = pl::Plan(step.graph.Clone(), registry, {.device_class = "sm_121", .arch = 121}, {},
+                       {.staged = staged, .written = kg::WrittenBytes, .shape = &shape});
+  ASSERT_TRUE(plan) << plan.error().detail;
+
+  // Aligned activation buffer succeeds
+  kn::Addresses good_addresses{};
+  good_addresses.activations = 1ULL << 40;
+  good_addresses.activation_bytes = plan->placement.extent;
+  auto good_lowered =
+      kg::LowerStep({*plan, step, shape, good_addresses, 65536}, registry, Device());
+  ASSERT_TRUE(good_lowered) << (good_lowered ? "" : good_lowered.error().detail);
+
+  // Misaligned activation buffer (offset 8, violating 16-byte alignment requirement) is refused
+  // post-Bind()
+  kn::Addresses bad_addresses = good_addresses;
+  bad_addresses.activations = (1ULL << 40) | 8;
+  auto bad_lowered = kg::LowerStep({*plan, step, shape, bad_addresses, 65536}, registry, Device());
+  EXPECT_FALSE(bad_lowered);
+}
+
 }  // namespace

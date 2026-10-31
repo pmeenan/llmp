@@ -666,12 +666,17 @@ D-122).
         all row-addressable decoders in shared selected products (`vector`, `matrix`, `matrix_fma`, `vector_glu`),
         matching the CPU reference executor. All 344 focused unit, planner, IR, decode and GPU tests pass;
         U7a remains open.
+        The capability-selected MoE routing/combine/GLU and lowering shape-literal
+        cleanup slice dispatches `MakeRoute` (`kDsv4RouteName`, `kGemmaRouteName`)
+        by `Selected(id)` rather than re-inspecting `RouteKind` or bias shape,
+        aligns `AcceptsMoeRouter`, `AcceptsMoeGlu` and `AcceptsGatedCombine` with
+        their launch validators (`CheckMoeRouter`, `CheckMoeGlu`,
+        `CheckMoeCombine`), replaces inline `512/64/8192/448` shape literals in
+        `kRmsNormMulRope` lowering with `Dsv4QHeadLegacy`, and adds post-`Bind()`
+        validator enforcement for MoE router/GLU/combine and DSV4 route/combine.
+        All 409 focused CPU and GPU tests pass on `spark`; U7a remains open.
         Remaining kernels: fused output-A encodings,
-        owner-attention dynamic carriers and runtime head sizes; move
-        `lower.cc`'s remaining shape-literal sub-selections into capabilities as
-        separate implementations so plans and plan keys show them; merge or
-        select by capability the ops with one kernel per family (`kRoute`,
-        `kMoeCombine`, `kRmsNormMulRope`, the two HC sets); rename the
+        owner-attention dynamic carriers and runtime head sizes; rename the
         family-named kernel files and implementation IDs.
       - **U7b:** a boundary-style lint rejecting model-dimension literals
         in `capabilities.cc`, `lower.cc` and kernel sources (an allowlist
