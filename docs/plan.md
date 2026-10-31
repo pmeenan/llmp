@@ -474,9 +474,10 @@ family" guide, and its long-context scaling work.
       by total rows with per-request row counts and offsets as device
       inputs, packed by a small dynamic program, so per-request widths
       never multiply captured shapes.
-- [ ] **Sampled speculation** (moved from M9 by the owner, 2026-10-20;
+- [x] **Sampled speculation** (moved from M9 by the owner, 2026-10-20;
       with the calibration screen, which touches the same drafter outputs
-      and verify path): in the shared verify path for every drafter
+      and verify path; [evidence and tests](experiments/m35-sampled-speculation-history-drafts/README.md)):
+      in the shared verify path for every drafter
       (DSpark, Qwen3.8's MTP and later ones), drafts are sampled from the
       drafter's own distribution q at the request's settings and accepted
       by min(1, p/q) with residual resampling, on the device, replacing
@@ -493,8 +494,10 @@ family" guide, and its long-context scaling work.
       Verify and commit state are also tested with acceptance forced by a
       one-token constraint, which removes drafter noise
       ([Flare](flare-assessment.md#3-speculation-details-calibration-screen-sampled-speculation)).
-- [ ] **History-copy drafts, measure first** (owner, 2026-10-20, from
-      [Flare](flare-assessment.md#7-history-copy-drafts)): a proposal source
+- [x] **History-copy drafts, measure first** (owner, 2026-10-20, from
+      [Flare](flare-assessment.md#7-history-copy-drafts);
+      [evidence and tests](experiments/m35-sampled-speculation-history-drafts/README.md)):
+      a proposal source
       in the shared speculation scheduler that suffix-matches the
       request's own history (n-grams within a bounded window) and proposes
       what followed, merged with any learned drafter under one verify

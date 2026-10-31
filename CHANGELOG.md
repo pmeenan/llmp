@@ -24,6 +24,12 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Sampled speculation with drafter distribution `q` (`SampleDraft`,
+  `VerifySampledDraft`), per-source acceptance profile (`AcceptanceProfile`)
+  and causal-prefix confidence admission (`AdmitCausalConfidence`), and
+  history-copy draft proposals and transcript replay
+  ([evidence](docs/experiments/m35-sampled-speculation-history-drafts/README.md)).
+
 - Fast XXH3-128 integrity hashing (`base::Xxh3`) in conversation spill and
   turn-checkpoint paths, computing page digests inline with direct-I/O staging
   transfers in `CheckpointFile::Capture`, verifying before state mutation in

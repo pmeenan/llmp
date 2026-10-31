@@ -401,6 +401,14 @@ std::expected<std::int32_t, SamplingError> Sample(std::span<const float> logits,
   return Draw(scratch, kept, UniformAt(key), -1);
 }
 
+std::expected<std::int32_t, SamplingError> SampleDraft(
+    std::span<const float> draft_logits, const SamplingParams& params,
+    const SamplingKey& key, std::vector<SamplingCandidate>& scratch) {
+  return Sample(draft_logits, params,
+                {.seed = key.seed, .stream = key.stream ^ kDraftStream, .position = key.position},
+                scratch);
+}
+
 std::expected<DraftVerdict, SamplingError> VerifyDraft(std::span<const float> logits,
                                                        std::int32_t draft, const SamplingParams& p,
                                                        const SamplingKey& key,
@@ -442,6 +450,117 @@ std::expected<DraftVerdict, SamplingError> VerifyDraft(std::span<const float> lo
   // holding all the weight is never rejected: its probability is 1.)
   const Kept rest{.keep = kept.keep, .total = kept.total - weight, .dense = kept.dense};
   return DraftVerdict{.accepted = false, .token = Draw(scratch, rest, UniformAt(key), draft)};
+}
+
+std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
+    std::span<const float> target_logits, std::span<const float> draft_logits,
+    std::int32_t draft, const SamplingParams& params, const SamplingKey& key,
+    std::vector<SamplingCandidate>& scratch) {
+  if (!ParamsValid(params)) {
+    return std::unexpected(SamplingError::kInvalidParams);
+  }
+  if (target_logits.size() != draft_logits.size()) {
+    return std::unexpected(SamplingError::kInvalidParams);
+  }
+  if (params.temperature == 0 || params.top_k == 1) {
+    const auto scan_draft = ScanLogits(draft_logits);
+    if (!scan_draft) {
+      return std::unexpected(scan_draft.error());
+    }
+    return VerifyDraft(target_logits, draft, params, key, scratch);
+  }
+  const auto scan_p = ScanLogits(target_logits);
+  if (!scan_p) {
+    return std::unexpected(scan_p.error());
+  }
+  const auto scan_q = ScanLogits(draft_logits);
+  if (!scan_q) {
+    return std::unexpected(scan_q.error());
+  }
+
+  const Kept kept_p = Distribution(target_logits, params, *scan_p, scratch);
+  if (kept_p.total <= 0.0) {
+    return std::unexpected(SamplingError::kNoLogits);
+  }
+
+  std::vector<SamplingCandidate> q_scratch;
+  const Kept kept_q = Distribution(draft_logits, params, *scan_q, q_scratch);
+  if (kept_q.total <= 0.0) {
+    return std::unexpected(SamplingError::kNoLogits);
+  }
+
+  double p_draft = 0.0;
+  if (kept_p.dense) {
+    if (draft >= 0 && std::cmp_less(draft, kept_p.keep)) {
+      p_draft = scratch[static_cast<std::size_t>(draft)].value / kept_p.total;
+    }
+  } else {
+    for (std::size_t i = 0; i < kept_p.keep; ++i) {
+      if (scratch[i].id == draft) {
+        p_draft = scratch[i].value / kept_p.total;
+        break;
+      }
+    }
+  }
+
+  double q_draft = 0.0;
+  if (kept_q.dense) {
+    if (draft >= 0 && std::cmp_less(draft, kept_q.keep)) {
+      q_draft = q_scratch[static_cast<std::size_t>(draft)].value / kept_q.total;
+    }
+  } else {
+    for (std::size_t i = 0; i < kept_q.keep; ++i) {
+      if (q_scratch[i].id == draft) {
+        q_draft = q_scratch[i].value / kept_q.total;
+        break;
+      }
+    }
+  }
+
+  const SamplingKey accept_key{
+      .seed = key.seed, .stream = key.stream ^ kAcceptStream, .position = key.position};
+  const double u_accept = UniformAt(accept_key);
+  if (p_draft > 0.0) {
+    if (q_draft <= 0.0 || p_draft >= q_draft || (u_accept * q_draft < p_draft)) {
+      return DraftVerdict{.accepted = true, .token = draft};
+    }
+  }
+
+  // Rejected: resample from normalized residual distribution max(0, p(x) - q(x)).
+  if (!kept_q.dense) {
+    std::sort(q_scratch.begin(), q_scratch.begin() + static_cast<std::ptrdiff_t>(kept_q.keep),
+              [](const SamplingCandidate& a, const SamplingCandidate& b) { return a.id < b.id; });
+  }
+
+  double residual_total = 0.0;
+  for (std::size_t i = 0; i < kept_p.keep; ++i) {
+    const std::int32_t id = scratch[i].id;
+    const double p_x = scratch[i].value / kept_p.total;
+    double q_x = 0.0;
+    if (kept_q.dense) {
+      if (id >= 0 && std::cmp_less(id, kept_q.keep)) {
+        q_x = q_scratch[static_cast<std::size_t>(id)].value / kept_q.total;
+      }
+    } else {
+      const auto it = std::lower_bound(
+          q_scratch.begin(), q_scratch.begin() + static_cast<std::ptrdiff_t>(kept_q.keep), id,
+          [](const SamplingCandidate& c, std::int32_t target_id) { return c.id < target_id; });
+      if (it != q_scratch.begin() + static_cast<std::ptrdiff_t>(kept_q.keep) && it->id == id) {
+        q_x = it->value / kept_q.total;
+      }
+    }
+    const double r = std::max(0.0, p_x - q_x);
+    scratch[i].value = r;
+    residual_total += r;
+  }
+
+  if (residual_total <= 0.0) {
+    return DraftVerdict{.accepted = true, .token = draft};
+  }
+
+  const Kept rest{.keep = kept_p.keep, .total = residual_total, .dense = false};
+  const std::int32_t replacement = Draw(scratch, rest, UniformAt(key), -1);
+  return DraftVerdict{.accepted = false, .token = replacement};
 }
 
 std::expected<double, SamplingError> RandomizedPit(std::span<const float> logits,

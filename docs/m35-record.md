@@ -774,6 +774,40 @@ Implemented XXH3-128 inline integrity hashing in conversation spill and checkpoi
   `kept::Digest` switched to `base::Xxh3Digest` (16 bytes, 32 hex chars), and `StateKeeper::Hash` reuses inline checkpoint
   digests without disk re-reading.
 
+## Sampled speculation, acceptance profile & history-copy drafts (2026-10-31)
+
+Implemented the shared speculation mechanisms from `docs/plan.md` ("Drafter confidence calibration screen",
+"Sampled speculation", and "History-copy drafts", lines 462–506; `docs/flare-assessment.md` §3, §7;
+[evidence and tests](experiments/m35-sampled-speculation-history-drafts/README.md), prospective protocol
+`/tmp/protocol-m35-sampled-speculation-history-drafts.md`,
+SHA-256 `ffed8fa3dfd360212c41c357203ecd3fb83ac97b8d7d908dd636a60071bb1e3a`):
+- `src/execution/sampling.h`, `src/execution/sampling.cc`:
+  - Added `kDraftStream` (`1ULL << 61`), `SampleDraft(draft_logits, params, key, scratch)`, and
+    `VerifySampledDraft(target_logits, draft_logits, draft, params, key, scratch)`.
+  - Under Leviathan et al. (ICML 2023) / Chen et al. (2023), accepts drafts with probability
+    $\min(1, p(\text{draft}) / q(\text{draft}))$ using uniform draw from `key.stream ^ kAcceptStream`,
+    resampling on rejection from normalized residual distribution $\propto \max(0, p(x) - q(x))$
+    using `key.stream`.
+  - Temperature 0 or top-k 1 validates drafter logits and delegates to greedy `VerifyDraft`.
+- `src/execution/acceptance_profile.h`:
+  - `AcceptanceProfile`: per-request, per-depth, per-source conditional acceptance tracking
+    (`kLearnedDrafter`, `kHistoryCopy`) with prior 0.5 and memory window 128.
+  - `ExpectedTokens(source, width)` computes $1 + \sum_{d=1}^W \prod_{j=1}^d p_j$, `RecommendWidth`
+    finds maximum width whose marginal expected contribution $\ge 0.25$, and `Observe` updates
+    conditional acceptance causally for reached depths.
+  - `Save()` / `Load()` serialization with probability range validation.
+  - `AdmitCausalConfidence`: evaluates draft positions strictly in causal order using only
+    confidences $c_0 \dots c_i$, keeping sampled drafts unbiased.
+- `src/execution/history_drafts.h`, `src/execution/history_drafts.cc`:
+  - `ProposeHistoryCopyDrafts`: suffix-matches history across window up to 4096 tokens (8-gram down to 4-gram)
+    and proposes subsequent tokens tagged with `ProposalSource::kHistoryCopy`.
+  - `MergeDraftProposals`: merges proposals under a single verify budget, prioritizing learned drafter proposals.
+  - `EvaluateHistoryCopyTranscript`: simulates speculation with history copy on code-edit and tool-call transcripts.
+- Verification:
+  - 4,096-draw total variation distance $< 0.025$ and `EvaluatePitUniformity` KS test ($\alpha = 10^{-4}$)
+    pass across peaked, uniform, identical ($q=p$, 100% acceptance), and truncated distributions.
+  - All 34 tests in `sampling_test` pass.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

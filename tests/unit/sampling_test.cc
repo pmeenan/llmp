@@ -3,6 +3,8 @@
 
 // Greedy and seeded sampling (execution/sampling.h).
 
+#include "execution/acceptance_profile.h"
+#include "execution/history_drafts.h"
 #include "execution/sampling.h"
 
 #include <gtest/gtest.h>
@@ -853,6 +855,332 @@ TEST(TripwireMetrics, DeriveThreeWayBoundsFromReferenceSummary) {
   EXPECT_GE(bounds.benign_top1_margin, noise_floor.max_flipped_ref_margin * 2.0);
   EXPECT_LE(bounds.min_mean_top10_overlap, noise_floor.mean_top10_overlap);
   EXPECT_EQ(bounds.max_non_benign_flips, 0U);
+}
+
+TEST(SampledSpeculation, SampledSpeculationMatchesTargetDistribution) {
+  std::vector<ex::SamplingCandidate> scratch;
+  const std::vector<float> target_logits = {2.5F, 1.8F, 0.5F, -0.2F, 1.2F, -1.0F, 0.0F, 0.8F};
+
+  // Case A: Peaked drafter different from target p.
+  const std::vector<float> peaked_logits = {-1.0F, 4.0F, -2.0F, -2.0F, -1.0F, -3.0F, -2.0F, -1.0F};
+  // Case B: Uniform drafter.
+  const std::vector<float> uniform_logits = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+  // Case C: Identical drafter (q = p).
+  const std::vector<float>& identical_logits = target_logits;
+
+  constexpr std::size_t kDraws = 4096;
+
+  // Exact target probabilities for standard temperature 1.0 (Cases A, B, C).
+  std::vector<double> p_exact(target_logits.size(), 0.0);
+  double sum_exp = 0.0;
+  for (std::size_t i = 0; i < target_logits.size(); ++i) {
+    p_exact[i] = std::exp(static_cast<double>(target_logits[i]));
+    sum_exp += p_exact[i];
+  }
+  for (double& v : p_exact) {
+    v /= sum_exp;
+  }
+
+  const struct DrafterCase {
+    const char* name;
+    const std::vector<float>& logits;
+    bool expect_100pct_accepted;
+  } cases[] = {
+      {"peaked", peaked_logits, false},
+      {"uniform", uniform_logits, false},
+      {"identical", identical_logits, true},
+  };
+
+  for (const auto& tc : cases) {
+    std::vector<double> pit_values;
+    pit_values.reserve(kDraws);
+    std::vector<std::size_t> counts(target_logits.size(), 0);
+    std::size_t accepted_count = 0;
+
+    for (std::size_t s = 0; s < kDraws; ++s) {
+      const ex::SamplingKey key{.seed = 2026, .stream = 17, .position = s};
+      const auto draft = ex::SampleDraft(tc.logits, {}, key, scratch);
+      ASSERT_TRUE(draft.has_value());
+      const auto verdict =
+          ex::VerifySampledDraft(target_logits, tc.logits, *draft, {}, key, scratch);
+      ASSERT_TRUE(verdict.has_value());
+      if (verdict->accepted) {
+        ++accepted_count;
+      }
+      ASSERT_GE(verdict->token, 0);
+      ASSERT_LT(static_cast<std::size_t>(verdict->token), target_logits.size());
+      counts[static_cast<std::size_t>(verdict->token)]++;
+
+      const auto pit = ex::RandomizedPit(target_logits, verdict->token, {}, key, scratch);
+      ASSERT_TRUE(pit.has_value());
+      pit_values.push_back(*pit);
+    }
+
+    if (tc.expect_100pct_accepted) {
+      EXPECT_EQ(accepted_count, kDraws) << tc.name;
+    } else {
+      EXPECT_GT(accepted_count, 0U) << tc.name;
+      EXPECT_LT(accepted_count, kDraws) << tc.name;
+    }
+
+    // Total variation distance <= 0.025.
+    double tv_distance = 0.0;
+    for (std::size_t i = 0; i < target_logits.size(); ++i) {
+      const double emp = static_cast<double>(counts[i]) / static_cast<double>(kDraws);
+      tv_distance += 0.5 * std::abs(emp - p_exact[i]);
+    }
+    EXPECT_LT(tv_distance, 0.025) << tc.name << " TV: " << tv_distance;
+
+    const auto pit_report = ex::EvaluatePitUniformity(pit_values, 0, 1e-4);
+    EXPECT_EQ(pit_report.out_of_support, 0U) << tc.name;
+    EXPECT_TRUE(pit_report.passed)
+        << tc.name << " KS: " << pit_report.ks_statistic << " bound: " << pit_report.bound;
+  }
+
+  // Case D: Truncated parameters top_k = 4, top_p = 0.85, min_p = 0.05, temperature = 0.8.
+  const ex::SamplingParams truncated_params{
+      .temperature = 0.8F, .top_k = 4, .top_p = 0.85F, .min_p = 0.05F};
+  {
+    std::vector<double> pit_values;
+    pit_values.reserve(kDraws);
+    std::vector<std::size_t> counts(target_logits.size(), 0);
+
+    for (std::size_t s = 0; s < kDraws; ++s) {
+      const ex::SamplingKey key{.seed = 3044, .stream = 99, .position = s};
+      const auto draft = ex::SampleDraft(peaked_logits, truncated_params, key, scratch);
+      ASSERT_TRUE(draft.has_value());
+      const auto verdict = ex::VerifySampledDraft(
+          target_logits, peaked_logits, *draft, truncated_params, key, scratch);
+      ASSERT_TRUE(verdict.has_value());
+      counts[static_cast<std::size_t>(verdict->token)]++;
+
+      const auto pit =
+          ex::RandomizedPit(target_logits, verdict->token, truncated_params, key, scratch);
+      ASSERT_TRUE(pit.has_value());
+      pit_values.push_back(*pit);
+    }
+
+    // Only tokens 0, 1, 4 are in the kept nucleus of target_logits.
+    EXPECT_EQ(counts[2], 0U);
+    EXPECT_EQ(counts[3], 0U);
+    EXPECT_EQ(counts[5], 0U);
+    EXPECT_EQ(counts[6], 0U);
+    EXPECT_EQ(counts[7], 0U);
+
+    // Exact weights for {0, 1, 4} under temperature 0.8:
+    const double w0 = 1.0;
+    const double w1 = std::exp(static_cast<double>(1.8F - 2.5F) / 0.8);
+    const double w4 = std::exp(static_cast<double>(1.2F - 2.5F) / 0.8);
+    const double w_tot = w0 + w1 + w4;
+    const double p0 = w0 / w_tot;
+    const double p1 = w1 / w_tot;
+    const double p4 = w4 / w_tot;
+
+    double tv = 0.5 * (std::abs(static_cast<double>(counts[0]) / kDraws - p0) +
+                       std::abs(static_cast<double>(counts[1]) / kDraws - p1) +
+                       std::abs(static_cast<double>(counts[4]) / kDraws - p4));
+    EXPECT_LT(tv, 0.025) << "Truncated TV: " << tv;
+
+    const auto pit_report = ex::EvaluatePitUniformity(pit_values, 0, 1e-4);
+    EXPECT_EQ(pit_report.out_of_support, 0U);
+    EXPECT_TRUE(pit_report.passed)
+        << "Truncated KS: " << pit_report.ks_statistic << " bound: " << pit_report.bound;
+  }
+}
+
+TEST(SampledSpeculation, VerifySampledDraftForcedOneTokenConstraint) {
+  std::vector<ex::SamplingCandidate> scratch;
+  const std::vector<float> target_logits = {1.0F, 4.0F, 2.0F, -0.5F};  // argmax is 1
+  const std::vector<float> draft_logits = {0.0F, 0.0F, 3.0F, 0.0F};   // drafter prefers 2
+
+  // 1. top_k = 1 forces token 1.
+  const ex::SamplingParams greedy_params{.top_k = 1};
+  const ex::SamplingKey key{.seed = 42, .stream = 1, .position = 0};
+
+  // If draft is token 1, accepted.
+  auto v_acc = ex::VerifySampledDraft(target_logits, draft_logits, 1, greedy_params, key, scratch);
+  ASSERT_TRUE(v_acc.has_value());
+  EXPECT_TRUE(v_acc->accepted);
+  EXPECT_EQ(v_acc->token, 1);
+
+  // If draft is token 2, rejected and replaced with forced token 1.
+  auto v_rej = ex::VerifySampledDraft(target_logits, draft_logits, 2, greedy_params, key, scratch);
+  ASSERT_TRUE(v_rej.has_value());
+  EXPECT_FALSE(v_rej->accepted);
+  EXPECT_EQ(v_rej->token, 1);
+
+  // 2. Single finite logit in target.
+  const std::vector<float> single_target = {-INFINITY, -INFINITY, 0.0F, -INFINITY};
+  auto s_acc = ex::VerifySampledDraft(single_target, draft_logits, 2, {}, key, scratch);
+  ASSERT_TRUE(s_acc.has_value());
+  EXPECT_TRUE(s_acc->accepted);
+  EXPECT_EQ(s_acc->token, 2);
+
+  auto s_rej = ex::VerifySampledDraft(single_target, draft_logits, 0, {}, key, scratch);
+  ASSERT_TRUE(s_rej.has_value());
+  EXPECT_FALSE(s_rej->accepted);
+  EXPECT_EQ(s_rej->token, 2);
+
+  // 3. Invalid drafter logits caught even in greedy path.
+  const std::vector<float> bad_draft = {1.0F, NAN, 0.0F, 0.0F};
+  EXPECT_EQ(Failed(ex::VerifySampledDraft(target_logits, bad_draft, 1, greedy_params, key, scratch)),
+            ex::SamplingError::kInvalidLogits);
+}
+
+TEST(AcceptanceProfile, ExpectedTokensAndSerialization) {
+  ex::AcceptanceProfile profile;
+  EXPECT_EQ(profile.Steps(ex::ProposalSource::kLearnedDrafter), 0U);
+  EXPECT_EQ(profile.Steps(ex::ProposalSource::kHistoryCopy), 0U);
+
+  // Default conditional is 0.5 for all depths 1..7.
+  for (std::size_t d = 1; d <= ex::AcceptanceProfile::kMaxDepth; ++d) {
+    EXPECT_DOUBLE_EQ(profile.Conditional(ex::ProposalSource::kLearnedDrafter, d), 0.5);
+    EXPECT_DOUBLE_EQ(profile.Conditional(ex::ProposalSource::kHistoryCopy, d), 0.5);
+  }
+
+  // Expected tokens at width W: 1 + sum_{d=1}^W (0.5)^d.
+  EXPECT_DOUBLE_EQ(profile.ExpectedTokens(ex::ProposalSource::kLearnedDrafter, 0), 1.0);
+  EXPECT_DOUBLE_EQ(profile.ExpectedTokens(ex::ProposalSource::kLearnedDrafter, 1), 1.5);
+  EXPECT_DOUBLE_EQ(profile.ExpectedTokens(ex::ProposalSource::kLearnedDrafter, 2), 1.75);
+  EXPECT_DOUBLE_EQ(profile.ExpectedTokens(ex::ProposalSource::kLearnedDrafter, 3), 1.875);
+
+  // RecommendWidth with min_marginal_gain 0.25:
+  // W=1: 0.5 >= 0.25 -> 1
+  // W=2: 0.25 >= 0.25 -> 2
+  // W=3: 0.125 < 0.25 -> stops, returns 2.
+  EXPECT_EQ(profile.RecommendWidth(ex::ProposalSource::kLearnedDrafter, 5, 0.25), 2U);
+  EXPECT_EQ(profile.RecommendWidth(ex::ProposalSource::kLearnedDrafter, 1, 0.25), 1U);
+  EXPECT_EQ(profile.RecommendWidth(ex::ProposalSource::kLearnedDrafter, 0, 0.25), 0U);
+
+  // Observe causal depth updates: proposed=3, accepted=1.
+  // Depth 1 (reached & accepted): outcome = 1.0.
+  // Depth 2 (reached & rejected): outcome = 0.0.
+  // Depth 3 (not reached): untouched!
+  profile.Observe(ex::ProposalSource::kLearnedDrafter, 3, 1);
+  EXPECT_EQ(profile.Steps(ex::ProposalSource::kLearnedDrafter), 1U);
+  EXPECT_EQ(profile.Steps(ex::ProposalSource::kHistoryCopy), 0U);
+
+  const double d1 = profile.Conditional(ex::ProposalSource::kLearnedDrafter, 1);
+  const double d2 = profile.Conditional(ex::ProposalSource::kLearnedDrafter, 2);
+  const double d3 = profile.Conditional(ex::ProposalSource::kLearnedDrafter, 3);
+  EXPECT_NEAR(d1, 0.5 + (1.0 - 0.5) / 128.0, 1e-9);
+  EXPECT_NEAR(d2, 0.5 + (0.0 - 0.5) / 128.0, 1e-9);
+  EXPECT_DOUBLE_EQ(d3, 0.5);
+
+  // HistoryCopy source remains at prior.
+  EXPECT_DOUBLE_EQ(profile.Conditional(ex::ProposalSource::kHistoryCopy, 1), 0.5);
+
+  // Save / Load round trip.
+  const auto saved = profile.Save();
+  ex::AcceptanceProfile loaded;
+  EXPECT_TRUE(loaded.Load(saved));
+  EXPECT_EQ(loaded.Steps(ex::ProposalSource::kLearnedDrafter), 1U);
+  EXPECT_DOUBLE_EQ(loaded.Conditional(ex::ProposalSource::kLearnedDrafter, 1), d1);
+  EXPECT_DOUBLE_EQ(loaded.Conditional(ex::ProposalSource::kLearnedDrafter, 2), d2);
+  EXPECT_DOUBLE_EQ(loaded.Conditional(ex::ProposalSource::kLearnedDrafter, 3), d3);
+
+  // Load rejects corrupted state (out-of-bounds probabilities or NaN).
+  auto bad_state = saved;
+  bad_state.conditional[0][0] = 1.5;
+  EXPECT_FALSE(loaded.Load(bad_state));
+  bad_state.conditional[0][0] = -0.1;
+  EXPECT_FALSE(loaded.Load(bad_state));
+  bad_state.conditional[0][0] = NAN;
+  EXPECT_FALSE(loaded.Load(bad_state));
+}
+
+TEST(AcceptanceProfile, CausalConfidenceAdmissionIsIndependentOfFutureDrafts) {
+  const std::vector<float> conf_a = {0.9F, 0.85F, 0.2F, 0.99F};
+  const std::vector<float> conf_b = {0.9F, 0.85F, 0.2F, 0.01F};
+  const std::vector<float> conf_c = {0.9F, 0.85F, 0.2F, NAN};
+
+  // With min_step_confidence = 0.5, step 2 (0.2) fails.
+  // The admission of positions 0 and 1 must be strictly independent of position 3.
+  EXPECT_EQ(ex::AdmitCausalConfidence(conf_a, 0.5F, 0.3F), 2U);
+  EXPECT_EQ(ex::AdmitCausalConfidence(conf_b, 0.5F, 0.3F), 2U);
+  EXPECT_EQ(ex::AdmitCausalConfidence(conf_c, 0.5F, 0.3F), 2U);
+
+  // Test cumulative confidence threshold:
+  // Step 0: 0.8, cum = 0.8
+  // Step 1: 0.8, cum = 0.64
+  // Step 2: 0.8, cum = 0.512
+  // Step 3: 0.8, cum = 0.4096 (< 0.5)
+  const std::vector<float> conf_geom = {0.8F, 0.8F, 0.8F, 0.8F};
+  EXPECT_EQ(ex::AdmitCausalConfidence(conf_geom, 0.1F, 0.5F), 3U);
+  EXPECT_EQ(ex::AdmitCausalConfidence(conf_geom, 0.1F, 0.7F), 1U);
+}
+
+TEST(HistoryDrafts, HistoryCopyDraftsAndAgentTranscriptReplay) {
+  // 1. ProposeHistoryCopyDrafts with 4-gram repetition.
+  const std::vector<std::int32_t> history = {
+      10, 11, 12, 13, 20, 21, 22, 23,  // earlier occurrence of (10, 11, 12, 13) followed by (20, 21, 22, 23)
+      99, 98,                          // unrelated tokens
+      10, 11, 12, 13,                  // current suffix matches the 4-gram
+  };
+
+  const auto proposals = ex::ProposeHistoryCopyDrafts(history, 4);
+  ASSERT_EQ(proposals.size(), 4U);
+  EXPECT_EQ(proposals[0].token, 20);
+  EXPECT_EQ(proposals[1].token, 21);
+  EXPECT_EQ(proposals[2].token, 22);
+  EXPECT_EQ(proposals[3].token, 23);
+  for (const auto& p : proposals) {
+    EXPECT_EQ(p.source, ex::ProposalSource::kHistoryCopy);
+    EXPECT_FLOAT_EQ(p.confidence, 1.0F);
+  }
+
+  // 2. MergeDraftProposals prioritization:
+  const std::vector<ex::DraftProposal> learned = {
+      {.token = 101, .source = ex::ProposalSource::kLearnedDrafter, .confidence = 0.9F},
+  };
+  const auto merged_b2 = ex::MergeDraftProposals(learned, proposals, 2);
+  ASSERT_EQ(merged_b2.size(), 2U);
+  EXPECT_EQ(merged_b2[0].token, 101);
+  EXPECT_EQ(merged_b2[0].source, ex::ProposalSource::kLearnedDrafter);
+  EXPECT_EQ(merged_b2[1].token, 20);
+  EXPECT_EQ(merged_b2[1].source, ex::ProposalSource::kHistoryCopy);
+
+  const auto merged_b4 = ex::MergeDraftProposals(learned, proposals, 4);
+  ASSERT_EQ(merged_b4.size(), 4U);
+  EXPECT_EQ(merged_b4[0].token, 101);
+  EXPECT_EQ(merged_b4[1].token, 20);
+  EXPECT_EQ(merged_b4[2].token, 21);
+  EXPECT_EQ(merged_b4[3].token, 22);
+
+  // 3. Non-repeating sequence: mean_tokens_per_step == 1.0.
+  std::vector<std::int32_t> non_repeating(100);
+  for (std::size_t i = 0; i < non_repeating.size(); ++i) {
+    non_repeating[i] = static_cast<std::int32_t>(i);
+  }
+  const auto report_non_rep = ex::EvaluateHistoryCopyTranscript(non_repeating, 10, 4);
+  EXPECT_EQ(report_non_rep.steps_with_proposals, 0U);
+  EXPECT_EQ(report_non_rep.total_accepted_tokens, 0U);
+  EXPECT_EQ(report_non_rep.verification_steps, 90U);
+  EXPECT_DOUBLE_EQ(report_non_rep.mean_tokens_per_step, 1.0);
+
+  // 4. Repetitive agent code-edit / tool-call transcript:
+  // Simulate an agent transcript where a structured 16-token tool call header repeats.
+  std::vector<std::int32_t> agent_transcript;
+  const std::vector<std::int32_t> tool_call_block = {
+      500, 501, 502, 503, 504, 505, 506, 507,
+      600, 601, 602, 603, 604, 605, 606, 607,
+  };
+  // Initial prompt prefix:
+  for (std::int32_t tok : tool_call_block) {
+    agent_transcript.push_back(tok);
+  }
+  // Repeat the block 12 times:
+  for (int rep = 0; rep < 12; ++rep) {
+    for (std::int32_t tok : tool_call_block) {
+      agent_transcript.push_back(tok);
+    }
+  }
+
+  const auto report_agent = ex::EvaluateHistoryCopyTranscript(agent_transcript, 16, 4);
+  EXPECT_GT(report_agent.steps_with_proposals, 0U);
+  EXPECT_GT(report_agent.total_accepted_tokens, 0U);
+  EXPECT_GT(report_agent.mean_tokens_per_step, 2.0);
+  EXPECT_GT(report_agent.profile.Steps(ex::ProposalSource::kHistoryCopy), 0U);
 }
 
 }  // namespace

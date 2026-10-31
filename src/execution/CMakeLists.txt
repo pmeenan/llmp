@@ -15,6 +15,6 @@ target_link_libraries(llmp_execution PUBLIC llmp_base llmp_catalog llmp_format l
 
 # Greedy and seeded sampling on the host (sampling.h), for M3's decode
 # loop and speculation checks: base only.
-add_library(llmp_sampling STATIC sampling.cc tripwire_metrics.cc)
+add_library(llmp_sampling STATIC sampling.cc tripwire_metrics.cc history_drafts.cc)
 target_include_directories(llmp_sampling PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_sampling PRIVATE llmp_warnings)

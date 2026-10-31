@@ -137,11 +137,31 @@ struct DraftVerdict {
   std::int32_t token = 0;  // the draft if accepted, else its replacement
 };
 inline constexpr std::uint64_t kAcceptStream = std::uint64_t{1} << 63U;
+inline constexpr std::uint64_t kDraftStream = std::uint64_t{1} << 61U;
+
+// Draws a draft token from the drafter's logits under `params` using `key`
+// with its stream xor kDraftStream so drafter draws are independent of
+// target acceptance and residual draws.
+std::expected<std::int32_t, SamplingError> SampleDraft(
+    std::span<const float> draft_logits, const SamplingParams& params,
+    const SamplingKey& key, std::vector<SamplingCandidate>& scratch);
+
 std::expected<DraftVerdict, SamplingError> VerifyDraft(std::span<const float> logits,
                                                        std::int32_t draft,
                                                        const SamplingParams& params,
                                                        const SamplingKey& key,
                                                        std::vector<SamplingCandidate>& scratch);
+
+// Speculative sampling's verdict on a token drawn from `draft_logits` under
+// `params` (Leviathan et al., ICML 2023; Chen et al., 2023): accepted with
+// probability min(1, p(draft) / q(draft)) using UniformAt(key with stream ^ kAcceptStream);
+// otherwise replaced by a draw from the normalized residual distribution
+// max(0, p(x) - q(x)) over the union of kept supports of p and q using UniformAt(key).
+// Temperature 0 or top-k 1 delegates to VerifyDraft(target_logits, draft, params, key, scratch).
+std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
+    std::span<const float> target_logits, std::span<const float> draft_logits,
+    std::int32_t draft, const SamplingParams& params, const SamplingKey& key,
+    std::vector<SamplingCandidate>& scratch);
 
 // Philox4x32-10's block for a 128-bit counter and 64-bit key.
 std::array<std::uint32_t, 4> Philox4x32(std::array<std::uint32_t, 4> counter,
