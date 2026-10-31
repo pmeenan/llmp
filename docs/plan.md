@@ -2282,7 +2282,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         aspect ratio. The image comes back at the size generated, and
         the adjustment is logged. Only malformed or non-positive values
         are refused. The same rule applies to every image model's
-        routes. Its components run as one composition (D-089), sharing
+        routes ([size adjustment, rectangular 3-axis RoPE, RGBA PNG and header bounds](experiments/m35-image-size-and-media-intake/README.md)). Its components run as one composition (D-089), sharing
         the image phases, VAE and route code with Qwen-Image's rather than
         a second pipeline.
       - `/v1/videos` asynchronous jobs for MiniMax H3 text-to-video and

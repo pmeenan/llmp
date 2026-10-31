@@ -952,6 +952,18 @@ Implemented M3.5 plan item "DSpark `conf_proj` calibration screen and confidence
 - **Verified on Spark (`spark-native`):**
   Tested on `spark` (`spark-c4e2`): `confidence_budget_test` (7/7 passed), `components_dsv4_test` (23/23 passed, including `MarkovConfidenceHeadMatchesItsReference`), `components_dsv4_models_test` (3/3 passed, including `DsparkConfidenceHeadCalibratesOnRealWeights` reading real DSpark v1 `conf_proj.weight` [4352, 1] BF16 weights, achieving ECE $\le 0.35$), `approvals_models_test` (1/1 passed), and `decoding_test` (45/45 passed).
 
+## Image size adjustment, rectangular 3-axis RoPE, RGB/RGBA PNG encoding and pre-decode media header bounds (2026-10-31, Spike 32)
+
+Implemented M3.5 plan items for image size adjustment, Ming-Image 3-axis RoPE / 4-channel RGBA PNG output, and pre-decode media header bounds (`docs/plan.md` lines 2219–2226, 2263–2286; Spike 32; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-image-size-and-media-intake/README.md), prospective protocol `/tmp/protocol-m35-image-size-and-media-intake.md`, SHA-256 `4012fd45d054ecabfd346ca643922afb1d249286302e3690fc2bf454d63dfab5`):
+- **Image Size Adjustment (`src/model/image_pipeline.{h,cc}`):**
+  Added `AdjustImageSize` and `ParseAndAdjustImageSize` scaling both sides down by a single factor $s = \min(\text{max\_side}/\max(w,h), \sqrt{\text{max\_pixels}/(w \cdot h)})$ when either bound is exceeded, rounding down to a multiple of `granule` (at least one granule), recording `adjusted` and `log_message`, and refusing only malformed or non-positive inputs.
+- **Rectangular & Profile-Driven 3-Axis Denoiser RoPE (`src/model/image_pipeline.{h,cc}`):**
+  Added `ImageDenoiserRotaryRect` supporting rectangular `height x width` latent grids and profile-driven `rope_axes` (both Qwen-Image `16/56/56` and Ming-Image-0.1-Design `32/48/48` with $\theta = 256.0$).
+- **RGB/RGBA PNG Encoding & Pre-Decode Header Inspection (`src/model/image_pipeline.{h,cc}`):**
+  Added `EncodePng` supporting 3-channel RGB and 4-channel RGBA (color types 2 and 6) via RFC 1950/1951 stored deflate blocks, Adler-32, and CRC-32; added `InspectImageHeader` inspecting PNG (`IHDR`), JPEG (`SOF0`/`SOF1`/`SOF2`), and WebP (`VP8 `/`VP8L`/`VP8X`) headers and enforcing `max_bytes` and `max_pixels` before any pixel decode.
+- **Verified in unit tests (`tests/unit/image_pipeline_test.cc`):**
+  25/25 unit tests in `image_pipeline_test` and all existing `qwen_image_test` tests passed.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

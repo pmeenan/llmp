@@ -343,6 +343,13 @@ RotaryTables ImageTextRotary(const ImageTextProfile& p, std::uint32_t rows);
 std::array<std::int32_t, 3> ImageDenoiserPosition(std::uint32_t text_rows, std::uint32_t height,
                                                   std::uint32_t width, std::uint32_t row);
 
+// Complex rotary frequencies for a joint sequence of `text_rows` text
+// tokens then a rectangular `height x width` latent grid, using the
+// profile's 3-axis rope_axes (e.g. 16/56/56 for Qwen-Image, 32/48/48 for
+// Ming-Image) and rope_theta: F32 [rows, head_dim / 2, 2] (cos, sin).
+std::vector<float> ImageDenoiserRotaryRect(const ImageDenoiserProfile& p, std::uint32_t text_rows,
+                                           std::uint32_t height, std::uint32_t width);
+
 // The denoiser's complex rotary frequencies for a joint sequence of
 // `text_rows` text tokens then a grid x grid target image, as
 // QwenImage21Rope computes them: F32 [rows, head_dim / 2, 2] (cos, sin),
@@ -361,6 +368,62 @@ float FromBf16(std::uint16_t bits);
 std::vector<std::uint8_t> ImagePixels(std::span<const std::uint16_t> decoded,
                                       std::uint32_t channels, std::uint32_t height,
                                       std::uint32_t width);
+
+// ---------------------------------------------------------------- size adjustment
+
+struct ImageSizeLimits {
+  std::uint32_t granule = 16;
+  std::uint32_t max_side = 8192;
+  std::uint32_t max_pixels = 4194304;
+  std::uint32_t default_width = 1024;
+  std::uint32_t default_height = 1024;
+};
+
+struct AdjustedImageSize {
+  std::uint32_t requested_width = 0;
+  std::uint32_t requested_height = 0;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  bool adjusted = false;
+  std::string log_message;
+};
+
+// Adjusts requested dimensions (or defaults if both are 0) to comply with
+// model granule and maximum bounds (scaling preserving aspect ratio, then
+// rounding down to a granule multiple, at least one granule).
+std::expected<AdjustedImageSize, std::string> AdjustImageSize(
+    std::uint32_t requested_width, std::uint32_t requested_height,
+    const ImageSizeLimits& limits = {});
+
+// Parses "WxH" (case-insensitive 'x') or an empty string (using defaults),
+// refusing malformed, non-positive or non-integral values, and adjusts.
+std::expected<AdjustedImageSize, std::string> ParseAndAdjustImageSize(
+    std::string_view size_str, const ImageSizeLimits& limits = {});
+
+// ---------------------------------------------------------------- media encoding & intake
+
+// Encodes raw interleaved 8-bit pixels into a valid PNG byte stream (RGB
+// channels == 3, color type 2; RGBA channels == 4, color type 6) using RFC
+// 1950/1951 uncompressed deflate blocks, Adler-32, and CRC-32.
+std::expected<std::vector<std::uint8_t>, std::string> EncodePng(
+    std::span<const std::uint8_t> pixels, std::uint32_t channels, std::uint32_t height,
+    std::uint32_t width);
+
+struct ImageHeaderInfo {
+  std::string_view format;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::uint32_t channels = 0;
+  std::uint64_t pixels() const { return std::uint64_t{width} * height; }
+};
+
+// Inspects image header metadata without decoding pixel payloads, supporting
+// PNG (IHDR), JPEG (SOF0/SOF1/SOF2 markers 0xFFC0..0xFFC2), and WebP (RIFF
+// with VP8 /VP8L/VP8X chunks), refusing inputs past max_bytes or max_pixels,
+// zero dimensions, or truncated/corrupt headers before any decode.
+std::expected<ImageHeaderInfo, std::string> InspectImageHeader(
+    std::span<const std::uint8_t> bytes, std::uint64_t max_bytes = 0,
+    std::uint64_t max_pixels = 0);
 
 }  // namespace llmp::model
 

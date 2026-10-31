@@ -24,6 +24,15 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Image size adjustment, rectangular 3-axis denoiser RoPE, RGB/RGBA PNG encoding, and pre-decode media header bounds
+  (`src/model/image_pipeline.{h,cc}`, `tests/unit/image_pipeline_test.cc`, `tests/unit/CMakeLists.txt`):
+  added `AdjustImageSize` and `ParseAndAdjustImageSize` implementing aspect-ratio-preserving scaling when a side or
+  pixel-count limit binds and rounding down to a multiple of the model's granule (16) with logged adjustments;
+  generalized 3-axis denoiser rotary tables to rectangular grids and arbitrary axis splits (`ImageDenoiserRotaryRect`,
+  supporting both Qwen-Image `16/56/56` and Ming-Image `32/48/48`); added native RGB/RGBA PNG encoding (`EncodePng`)
+  and pre-decode PNG/JPEG/WebP header inspection (`InspectImageHeader`) enforcing byte and pixel bounds before pixel
+  decoding, completing Spike 32 ([evidence](docs/experiments/m35-image-size-and-media-intake/README.md)).
+
 - DSpark `conf_proj` confidence head, causal prefix admission, and confidence-budgeted verification
   (`src/components/hc.{h,cc}`, `src/components/step.{h,cc}`, `src/components/blocks.cc`,
   `src/spec/stored.{h,cc}`, `src/execution/confidence_budget.{h,cc}`, `src/execution/CMakeLists.txt`,
