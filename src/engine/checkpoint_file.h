@@ -25,6 +25,26 @@ namespace llmp::engine {
 std::expected<std::vector<LiveState::Range>, std::string> CheckpointPages(
     std::span<const LiveState::Range> used, std::span<const LiveState::Range> writes);
 
+// Intersects each used physical extent with the state contract's writes,
+// sorting and merging overlapping intervals within each extent. Returns only
+// the mutable byte ranges (0 < bytes <= kPagedExtent) rather than whole pages.
+std::expected<std::vector<LiveState::Range>, std::string> CheckpointMutableRanges(
+    std::span<const LiveState::Range> used, std::span<const LiveState::Range> writes);
+
+struct CheckpointByteComparison {
+  std::size_t whole_page_count = 0;
+  std::uint64_t whole_page_logical_bytes = 0;
+  std::uint64_t whole_page_file_bytes = 0;
+  std::size_t mutable_range_count = 0;
+  std::uint64_t mutable_logical_bytes = 0;
+  std::uint64_t mutable_file_bytes = 0;
+};
+
+// Compares captured logical and 4 KiB file-padded bytes between CheckpointPages
+// (whole 2 MiB extents) and CheckpointMutableRanges (contract mutable ranges only).
+std::expected<CheckpointByteComparison, std::string> MeasureMutableVsWholePageBytes(
+    std::span<const LiveState::Range> used, std::span<const LiveState::Range> writes);
+
 // The pinned staging one capture or restore uses at a time: one extent
 // and room to align it for direct I/O. The runtime sets it apart at start
 // (PagedNode::ReserveStaging) so a full budget never starves a checkpoint.
@@ -80,6 +100,18 @@ class CheckpointFile {
                                                                   std::span<const Range> ranges,
                                                                   const Copy& copy,
                                                                   const Continue& go_on = {});
+  // Multi-window write-behind capture: allocates up to 2 staging windows
+  // (falling back cleanly to 1 under low capacity), copying range i into
+  // window i % W, padding to 4 KiB, hashing with Xxh3_128, and writing to
+  // the direct-I/O file.
+  static std::expected<CheckpointFile, CheckpointFailure> CaptureWriteBehind(
+      PagedNode& node, const std::filesystem::path& directory, std::span<const Range> ranges,
+      const Copy& copy, const Continue& go_on = {},
+      std::size_t* active_windows_out = nullptr);
+  static std::expected<CheckpointFile, CheckpointFailure> CaptureWriteBehind(
+      PagedNode& node, const Place& place, std::span<const Range> ranges,
+      const Copy& copy, const Continue& go_on = {},
+      std::size_t* active_windows_out = nullptr);
   // A kept checkpoint adopted from the process before (D-105): its named
   // file beneath `dir`, which its record validated, holding `ranges`. It
   // must still be `expected` (the file the record names): another put in
@@ -96,9 +128,17 @@ class CheckpointFile {
   void Preserve() { preserve_ = true; }
   // Staging allocation happens before prepare mutates the branch. Copy is
   // H2D only: the caller trims/restores the complete footprint once in prepare.
-  std::expected<void, CheckpointFailure> Restore(PagedNode& node, const Prepare& prepare,
-                                                 const Copy& copy,
-                                                 const Continue& go_on = {}) const;
+  // Supports pipelined double-buffered restore across alternating staging
+  // windows (slots[i % 2]) when ranges > 1 and budget permits, falling back
+  // to single-buffer without failing when low capacity allows only one buffer.
+  std::expected<void, CheckpointFailure> Restore(
+      PagedNode& node, const Prepare& prepare, const Copy& copy,
+      const Continue& go_on = {}, std::size_t* active_staging_windows = nullptr) const;
+  std::expected<void, CheckpointFailure> RestorePipelined(
+      PagedNode& node, const Prepare& prepare, const Copy& copy,
+      const Continue& go_on = {}, std::size_t* active_staging_windows = nullptr) const {
+    return Restore(node, prepare, copy, go_on, active_staging_windows);
+  }
   std::uint64_t bytes() const { return bytes_; }
   const std::vector<Range>& ranges() const { return ranges_; }
   std::span<const base::Xxh3Digest> digests() const { return digests_; }

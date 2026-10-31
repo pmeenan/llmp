@@ -1458,4 +1458,36 @@ TEST(StateContractTest, LayoutsRefuseInconsistentBoundsAndEmptyTensors) {
   EXPECT_FALSE(md::ChunkWrites(*layout, 16, 1).has_value());
 }
 
+TEST(StateContractTest, MeasureMutableVsWholePageCheckpointBytesOnQwen38AndDeepSeek) {
+  // 1. Qwen3.8 Flash (8192 context, 512 max_rows)
+  const auto& qwen_p = fam::Qwen38Flash();
+  const auto qwen_contracts = QwenContracts(qwen_p);
+  auto qwen_layout = md::Layout(qwen_contracts, 8192, 512);
+  ASSERT_TRUE(qwen_layout.has_value());
+
+  for (const std::uint32_t pos : {64U, 256U, 1024U, 4096U}) {
+    auto comp = md::MeasureMutableVsWholePageStateBytes(*qwen_layout, pos, kExtent, 4096);
+    ASSERT_TRUE(comp.has_value()) << comp.error();
+    EXPECT_GT(comp->whole_page_logical_bytes, 0U);
+    EXPECT_LT(comp->mutable_logical_bytes, comp->whole_page_logical_bytes);
+    EXPECT_LE(comp->mutable_file_bytes, comp->whole_page_file_bytes);
+  }
+
+  // 2. DeepSeek V4 Flash (kFull and kRing windows, 65536 context, 2048 max_rows)
+  const auto& dsv4_p = fam::Dsv4Flash();
+  for (const auto window : {fam::Dsv4Window::kFull, fam::Dsv4Window::kRing}) {
+    const auto dsv4_contracts = Dsv4Contracts(dsv4_p, window);
+    auto dsv4_layout = md::Layout(dsv4_contracts, 65536, 2048);
+    ASSERT_TRUE(dsv4_layout.has_value());
+
+    for (const std::uint32_t pos : {64U, 256U, 1024U, 4096U}) {
+      auto comp = md::MeasureMutableVsWholePageStateBytes(*dsv4_layout, pos, kExtent, 4096);
+      ASSERT_TRUE(comp.has_value()) << comp.error();
+      EXPECT_GT(comp->whole_page_logical_bytes, 0U);
+      EXPECT_LT(comp->mutable_logical_bytes, comp->whole_page_logical_bytes);
+      EXPECT_LE(comp->mutable_file_bytes, comp->whole_page_file_bytes);
+    }
+  }
+}
+
 }  // namespace

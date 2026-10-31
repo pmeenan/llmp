@@ -379,6 +379,22 @@ std::expected<SaveBound, std::string> VerifySaveBound(const StateLayoutDerived& 
 std::expected<std::vector<StateRange>, std::string> CheckpointWrites(
     const StateLayoutDerived& layout, std::uint32_t positions);
 
+struct CheckpointStateByteComparison {
+  std::size_t whole_page_count = 0;
+  std::uint64_t whole_page_logical_bytes = 0;
+  std::uint64_t whole_page_file_bytes = 0;
+  std::size_t mutable_range_count = 0;
+  std::uint64_t mutable_logical_bytes = 0;
+  std::uint64_t mutable_file_bytes = 0;
+};
+
+// Compares whole-extent (2 MiB page) checkpoint bytes against contract-mutable
+// byte ranges at `positions` for `layout`.
+std::expected<CheckpointStateByteComparison, std::string> MeasureMutableVsWholePageStateBytes(
+    const StateLayoutDerived& layout, std::uint32_t positions,
+    std::uint64_t page_extent = std::uint64_t{2} << 20U,
+    std::uint64_t file_alignment = 4096);
+
 // The layout as D-068 representations: one per kind, in the order kinds
 // first appear, "<prefix>.<kind>", each one fixed block of the bytes its
 // tensors occupy (alignment included). Appends; also truncates when every

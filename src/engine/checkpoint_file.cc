@@ -128,6 +128,90 @@ std::expected<std::vector<Range>, std::string> CheckpointPages(std::span<const R
   return out;
 }
 
+std::expected<std::vector<Range>, std::string> CheckpointMutableRanges(
+    std::span<const Range> used, std::span<const Range> writes) {
+  if (auto valid = Validate(used); !valid) {
+    return std::unexpected(valid.error());
+  }
+  for (const Range& range : writes) {
+    if (range.offset > std::numeric_limits<std::uint64_t>::max() - range.bytes) {
+      return support::Error("checkpoint writes overflow their region");
+    }
+  }
+  std::vector<Range> out;
+  std::uint64_t file_bytes = 0;
+  for (const Range& range : used) {
+    if (range.offset % kPagedExtent != 0) {
+      return support::Error("checkpoint used ranges are not physical pages");
+    }
+    std::vector<Range> intersected;
+    for (const Range& write : writes) {
+      if (write.region == range.region && write.bytes != 0 &&
+          write.offset < range.offset + range.bytes && range.offset < write.offset + write.bytes) {
+        const std::uint64_t start = std::max(range.offset, write.offset);
+        const std::uint64_t end = std::min(range.offset + range.bytes, write.offset + write.bytes);
+        intersected.push_back(Range{
+            .region = range.region,
+            .offset = start,
+            .bytes = end - start,
+        });
+      }
+    }
+    if (intersected.empty()) {
+      continue;
+    }
+    std::ranges::sort(intersected, [](const Range& a, const Range& b) {
+      return a.offset < b.offset;
+    });
+    std::vector<Range> merged;
+    for (const Range& r : intersected) {
+      if (merged.empty()) {
+        merged.push_back(r);
+      } else {
+        Range& prev = merged.back();
+        if (r.offset <= prev.offset + prev.bytes) {
+          prev.bytes = std::max(prev.offset + prev.bytes, r.offset + r.bytes) - prev.offset;
+        } else {
+          merged.push_back(r);
+        }
+      }
+    }
+    for (const Range& m : merged) {
+      const std::uint64_t transfer = support::Round(m.bytes, kAlignment);
+      if (transfer > std::numeric_limits<std::int64_t>::max() - file_bytes) {
+        return support::Error("checkpoint file offsets overflow");
+      }
+      file_bytes += transfer;
+      out.push_back(m);
+    }
+  }
+  return out;
+}
+
+std::expected<CheckpointByteComparison, std::string> MeasureMutableVsWholePageBytes(
+    std::span<const LiveState::Range> used, std::span<const LiveState::Range> writes) {
+  auto whole = CheckpointPages(used, writes);
+  if (!whole) {
+    return std::unexpected(whole.error());
+  }
+  auto mut = CheckpointMutableRanges(used, writes);
+  if (!mut) {
+    return std::unexpected(mut.error());
+  }
+  CheckpointByteComparison comp;
+  comp.whole_page_count = whole->size();
+  for (const auto& r : *whole) {
+    comp.whole_page_logical_bytes += r.bytes;
+    comp.whole_page_file_bytes += support::Round(r.bytes, kAlignment);
+  }
+  comp.mutable_range_count = mut->size();
+  for (const auto& r : *mut) {
+    comp.mutable_logical_bytes += r.bytes;
+    comp.mutable_file_bytes += support::Round(r.bytes, kAlignment);
+  }
+  return comp;
+}
+
 CheckpointFile::CheckpointFile(CheckpointFile&& other) noexcept
     : fd_(std::exchange(other.fd_, -1)),
       bytes_(other.bytes_),
@@ -290,42 +374,148 @@ std::expected<CheckpointFile, CheckpointFailure> CheckpointFile::Capture(
   return checkpoint;
 }
 
-std::expected<void, CheckpointFailure> CheckpointFile::Restore(PagedNode& node,
-                                                               const Prepare& prepare,
-                                                               const Copy& copy,
-                                                               const Continue& go_on) const {
+std::expected<CheckpointFile, CheckpointFailure> CheckpointFile::CaptureWriteBehind(
+    PagedNode& node, const std::filesystem::path& directory, std::span<const Range> ranges,
+    const Copy& copy, const Continue& go_on, std::size_t* active_windows_out) {
+  return CaptureWriteBehind(node, Place{.directory = directory, .dir = -1, .name = {}}, ranges,
+                            copy, go_on, active_windows_out);
+}
+
+std::expected<CheckpointFile, CheckpointFailure> CheckpointFile::CaptureWriteBehind(
+    PagedNode& node, const Place& place, std::span<const Range> ranges, const Copy& copy,
+    const Continue& go_on, std::size_t* active_windows_out) {
+  if (auto valid = Validate(ranges); !valid) {
+    return Failure(valid.error());
+  }
+  if (go_on && !go_on()) {
+    return Failure("checkpoint capture cancelled", false, true);
+  }
+  CheckpointFile checkpoint;
+  if (place.dir >= 0) {
+    auto opened = platform::OpenPrivateFile(
+        place.dir, place.name.c_str(),
+        {.write = true, .create = true, .truncate = true, .direct = true});
+    if (!opened) {
+      return Failure("opening checkpoint file: " + std::system_category().message(opened.error()));
+    }
+    checkpoint.fd_ = opened->fd;
+    checkpoint.dir_ = place.dir;
+    checkpoint.name_ = place.name;
+    checkpoint.identity_ = opened->identity;
+  } else {
+    auto opened = platform::OpenUnnamedDirectFile(place.directory);
+    if (!opened) {
+      return Failure("opening checkpoint file: " + std::system_category().message(opened.error()));
+    }
+    checkpoint.fd_ = *opened;
+  }
+
+  Staging window_0(node);
+  if (auto allocated = window_0.Open(); !allocated) {
+    return Failure(allocated.error());
+  }
+  std::optional<Staging> window_1;
+  bool has_two = false;
+  if (ranges.size() > 1) {
+    window_1.emplace(node);
+    if (auto extra = window_1->Open(); extra.has_value()) {
+      has_two = true;
+    } else {
+      window_1.reset();
+    }
+  }
+  if (active_windows_out != nullptr) {
+    *active_windows_out = has_two ? 2 : 1;
+  }
+  std::array<Staging*, 2> windows = {&window_0, has_two ? &*window_1 : &window_0};
+
+  checkpoint.digests_.reserve(ranges.size());
+  std::uint64_t at = 0;
+  for (std::size_t i = 0; i < ranges.size(); ++i) {
+    const Range& range = ranges[i];
+    if (go_on && !go_on()) {
+      return Failure("checkpoint capture cancelled", false, true);
+    }
+    Staging& cur = *windows[i % (has_two ? 2 : 1)];
+    LiveState::CopyRetirement retirement = LiveState::CopyRetirement::kProven;
+    if (auto copied = copy(cur.memory(), std::span(&range, 1), &retirement); !copied) {
+      if (retirement == LiveState::CopyRetirement::kUnproven) {
+        cur.Unknown();
+      }
+      return Failure(copied.error(), true);
+    }
+    const std::uint64_t transfer = support::Round(range.bytes, kAlignment);
+    std::memset(cur.memory() + range.bytes, 0, transfer - range.bytes);
+    const auto page_bytes = std::span(cur.memory(), static_cast<std::size_t>(transfer));
+    const base::Xxh3Digest page_digest = base::Xxh3_128(std::as_bytes(page_bytes));
+    auto written = platform::TransferDirectFile(checkpoint.fd_, at, page_bytes, true);
+    if (!written) {
+      return Failure("writing checkpoint: " + std::system_category().message(written.error()));
+    }
+    checkpoint.digests_.push_back(page_digest);
+    at += transfer;
+    checkpoint.bytes_ += range.bytes;
+  }
+  if (go_on && !go_on()) {
+    return Failure("checkpoint capture cancelled", false, true);
+  }
+  checkpoint.ranges_.assign(ranges.begin(), ranges.end());
+  return checkpoint;
+}
+
+std::expected<void, CheckpointFailure> CheckpointFile::Restore(
+    PagedNode& node, const Prepare& prepare, const Copy& copy,
+    const Continue& go_on, std::size_t* active_staging_windows) const {
   if (fd_ < 0) {
     return Failure("no completed checkpoint file");
   }
   if (go_on && !go_on()) {
     return Failure("checkpoint restore cancelled", false, true);
   }
-  Staging staging(node);
-  if (auto allocated = staging.Open(); !allocated) {
+  Staging window_0(node);
+  if (auto allocated = window_0.Open(); !allocated) {
     return Failure(allocated.error());
   }
+  std::optional<Staging> window_1;
+  bool has_two = false;
+  if (ranges_.size() > 1) {
+    window_1.emplace(node);
+    if (auto extra = window_1->Open(); extra.has_value()) {
+      has_two = true;
+    } else {
+      window_1.reset();
+    }
+  }
+  if (active_staging_windows != nullptr) {
+    *active_staging_windows = has_two ? 2 : 1;
+  }
+  std::array<Staging*, 2> windows = {&window_0, has_two ? &*window_1 : &window_0};
+
   bool mutated = false;
   if (ranges_.empty()) {
     if (auto prepared = prepare(); !prepared) {
       return Failure(prepared.error(), true);
     }
+    return {};
   }
+
+  // Pre-read and verify integrity of range 0 BEFORE calling prepare().
+  // This ensures that if range 0 is corrupt, prepare() has not mutated the branch.
   std::uint64_t at = 0;
+  const std::uint64_t transfer_0 = support::Round(ranges_[0].bytes, kAlignment);
+  const auto page_0_bytes = std::span(windows[0]->memory(), static_cast<std::size_t>(transfer_0));
+  auto read_0 = platform::TransferDirectFile(fd_, at, page_0_bytes, false);
+  if (!read_0) {
+    return Failure("reading checkpoint: " + std::system_category().message(read_0.error()), false);
+  }
+  if (!digests_.empty() && base::Xxh3_128(std::as_bytes(page_0_bytes)) != digests_[0]) {
+    return Failure("a turn checkpoint page's integrity digest does not match", false);
+  }
+
   for (std::size_t i = 0; i < ranges_.size(); ++i) {
     const Range& range = ranges_[i];
     if (go_on && !go_on()) {
       return Failure("checkpoint restore cancelled", mutated, true);
-    }
-    const std::uint64_t transfer = support::Round(range.bytes, kAlignment);
-    const auto page_bytes = std::span(staging.memory(), static_cast<std::size_t>(transfer));
-    auto read = platform::TransferDirectFile(fd_, at, page_bytes, false);
-    if (!read) {
-      return Failure("reading checkpoint: " + std::system_category().message(read.error()),
-                     mutated);
-    }
-    if (!digests_.empty() &&
-        (i >= digests_.size() || base::Xxh3_128(std::as_bytes(page_bytes)) != digests_[i])) {
-      return Failure("a turn checkpoint page's integrity digest does not match", mutated);
     }
     if (i == 0) {
       if (auto prepared = prepare(); !prepared) {
@@ -333,12 +523,34 @@ std::expected<void, CheckpointFailure> CheckpointFile::Restore(PagedNode& node,
       }
       mutated = true;
     }
+    Staging& cur = *windows[i % (has_two ? 2 : 1)];
+    const std::uint64_t transfer = support::Round(range.bytes, kAlignment);
+
     LiveState::CopyRetirement retirement = LiveState::CopyRetirement::kProven;
-    if (auto copied = copy(staging.memory(), std::span(&range, 1), &retirement); !copied) {
-      if (retirement == LiveState::CopyRetirement::kUnproven) staging.Unknown();
+    if (auto copied = copy(cur.memory(), std::span(&range, 1), &retirement); !copied) {
+      if (retirement == LiveState::CopyRetirement::kUnproven) {
+        cur.Unknown();
+      }
       return Failure(copied.error(), true);
     }
     at += transfer;
+
+    // Prefetch and verify range i + 1 into the next staging window while cur is retiring.
+    if (i + 1 < ranges_.size()) {
+      Staging& next_window = *windows[(i + 1) % (has_two ? 2 : 1)];
+      const Range& next_range = ranges_[i + 1];
+      const std::uint64_t next_transfer = support::Round(next_range.bytes, kAlignment);
+      const auto next_bytes = std::span(next_window.memory(), static_cast<std::size_t>(next_transfer));
+      auto read_next = platform::TransferDirectFile(fd_, at, next_bytes, false);
+      if (!read_next) {
+        return Failure("reading checkpoint: " + std::system_category().message(read_next.error()),
+                       mutated);
+      }
+      if (!digests_.empty() &&
+          (i + 1 >= digests_.size() || base::Xxh3_128(std::as_bytes(next_bytes)) != digests_[i + 1])) {
+        return Failure("a turn checkpoint page's integrity digest does not match", mutated);
+      }
+    }
   }
   if (go_on && !go_on()) {
     return Failure("checkpoint restore cancelled", mutated, true);

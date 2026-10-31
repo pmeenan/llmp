@@ -760,6 +760,79 @@ std::expected<std::vector<StateRange>, std::string> CheckpointWrites(
   return out;
 }
 
+std::expected<CheckpointStateByteComparison, std::string> MeasureMutableVsWholePageStateBytes(
+    const StateLayoutDerived& layout, std::uint32_t positions, std::uint64_t page_extent,
+    std::uint64_t file_alignment) {
+  if (page_extent == 0 || file_alignment == 0) {
+    return Refused("invalid checkpoint extent or file alignment");
+  }
+  auto used_ranges = UsedThrough(layout, positions);
+  if (!used_ranges) {
+    return std::unexpected(used_ranges.error());
+  }
+  auto writes = CheckpointWrites(layout, positions);
+  if (!writes) {
+    return std::unexpected(writes.error());
+  }
+  std::vector<std::size_t> extent_indices;
+  for (const auto& r : *used_ranges) {
+    if (r.bytes == 0) continue;
+    const std::size_t first = static_cast<std::size_t>(r.offset / page_extent);
+    const std::size_t last = static_cast<std::size_t>((r.offset + r.bytes - 1) / page_extent);
+    for (std::size_t ext = first; ext <= last; ++ext) {
+      extent_indices.push_back(ext);
+    }
+  }
+  std::ranges::sort(extent_indices);
+  extent_indices.erase(std::ranges::unique(extent_indices).begin(), extent_indices.end());
+
+  const auto round_up = [file_alignment](std::uint64_t b) {
+    return (b + file_alignment - 1) / file_alignment * file_alignment;
+  };
+
+  CheckpointStateByteComparison comp;
+  for (std::size_t ext : extent_indices) {
+    const std::uint64_t page_offset = static_cast<std::uint64_t>(ext) * page_extent;
+    const std::uint64_t page_bytes = std::min(page_extent, layout.bytes - page_offset);
+    std::vector<StateRange> intersected;
+    for (const auto& w : *writes) {
+      if (w.bytes != 0 && w.offset < page_offset + page_bytes && page_offset < w.offset + w.bytes) {
+        const std::uint64_t start = std::max(page_offset, w.offset);
+        const std::uint64_t end = std::min(page_offset + page_bytes, w.offset + w.bytes);
+        intersected.push_back(StateRange{.offset = start, .bytes = end - start});
+      }
+    }
+    if (intersected.empty()) {
+      continue;
+    }
+    ++comp.whole_page_count;
+    comp.whole_page_logical_bytes += page_bytes;
+    comp.whole_page_file_bytes += round_up(page_bytes);
+
+    std::ranges::sort(intersected,
+                      [](const StateRange& a, const StateRange& b) { return a.offset < b.offset; });
+    std::vector<StateRange> merged;
+    for (const auto& r : intersected) {
+      if (merged.empty()) {
+        merged.push_back(r);
+      } else {
+        StateRange& prev = merged.back();
+        if (r.offset <= prev.offset + prev.bytes) {
+          prev.bytes = std::max(prev.offset + prev.bytes, r.offset + r.bytes) - prev.offset;
+        } else {
+          merged.push_back(r);
+        }
+      }
+    }
+    comp.mutable_range_count += merged.size();
+    for (const auto& m : merged) {
+      comp.mutable_logical_bytes += m.bytes;
+      comp.mutable_file_bytes += round_up(m.bytes);
+    }
+  }
+  return comp;
+}
+
 std::vector<StateRepresentation> Representations(const StateLayoutDerived& layout,
                                                  std::string_view prefix, bool verify) {
   struct Group {

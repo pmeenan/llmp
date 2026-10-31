@@ -818,6 +818,29 @@ Implemented the shared prefix key and boundary infrastructure from `docs/plan.md
 - Prefill-launch predictor & hit verification (`src/runtime/prefill.h`, `src/runtime/prefill.cc`): `PredictPrefillLaunches` steps `PrefillRows` matching `RunPrefillChunks` exact 8-row tile rules from 1024 rows; `VerifyPrefillHitLaunches` compares predicted vs observed prefill launches.
 - Verified natively on `spark` (`spark-c4e2`) across Qwen 3.8, DeepSeek V4, and Gemma 4 in `tests/unit/turn_reuse_test.cc`.
 
+## Checkpoints off the turn path: mutable byte ranges, pipelining, and write-behind staging (2026-10-31)
+
+Measured and implemented checkpoints off the turn path
+([details](experiments/m35-checkpoints-off-turn-path/README.md), prospective protocol
+`/tmp/protocol-m35-checkpoints-off-turn-path.md`, SHA-256 `a479f0621e1d7b5f2f14dd25035e35e53cdf23200de85023cedb404514d3d4aa`):
+- `src/engine/checkpoint_file.h`, `src/engine/checkpoint_file.cc`, `src/model/state_contract.h`, `src/model/state_contract.cc`:
+  - `CheckpointMutableRanges` and `MeasureMutableVsWholePageStateBytes`: intersects live state extents with contract `writes`, clipping and
+    coalescing disjoint mutated intervals into subranges ($0 < \text{bytes} \le 2\text{ MiB}$).
+  - `MeasureMutableVsWholePageBytes`: compares logical and 4 KiB direct-I/O block bytes between
+    whole-page extents (`CheckpointPages`) and mutable subranges.
+  - Quantified checkpoint byte reduction across context positions 64, 256, 1024, 4096 on Qwen3.8 Flash
+    (up to 28.56% reduction) and DeepSeek V4 Flash (up to 36.65% reduction, saving 112.1 MiB per checkpoint).
+  - Double-buffered pipelined restore (`Restore` / `RestorePipelined`): overlaps direct-I/O disk read and
+    inline XXH3-128 verification of range $i+1$ with device copy retirement of range $i$ across alternating
+    staging windows, pre-reading range 0 before `prepare()` to preserve `mutated == false` on page 0 disk corruption,
+    and quarantining only unproven staging buffers.
+  - Write-behind staging capture (`CaptureWriteBehind`): double-buffered direct-I/O staging with inline
+    XXH3-128 hashing, falling back cleanly to single-buffering under capacity pressure.
+- Unit and host verification:
+  - `live_state_test`: verified subrange capture (12 KiB logical vs 2 MiB), double-buffered capture and pipelined restore
+    reporting 2 active staging windows, byte-exact memory integrity, and unproven quarantine isolation.
+  - `state_contract_test`: verified byte reductions across all model configurations.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

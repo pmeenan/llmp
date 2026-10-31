@@ -1035,6 +1035,124 @@ TEST_F(LiveStateTest, DiskCheckpointPadsFileTransfersButRestoresOnlyLogicalBytes
   EXPECT_EQ(Occupancy(), fixed_);
 }
 
+TEST_F(LiveStateTest, CheckpointMutableRangesCapturesOnlyMutableSubrangesAndRestores) {
+  const std::array<en::LiveState::Range, 1> prefix = {
+      en::LiveState::Range{.region = 0, .offset = 0, .bytes = 3 * kExtent}};
+  ASSERT_TRUE(model_.live.Use(node_, prefix));
+  ASSERT_TRUE(model_.Refresh());
+  ASSERT_TRUE(node_.Job(
+      model_.fence_closure(),
+      [&](pr::NativeStream stream) {
+        return pr::FillAsync(stream, en::support::Pointer(model_.live.base(0)), 0x33, 3 * kExtent)
+                       .ok()
+                   ? llmp::scheduler::JobResult::kQueued
+                   : llmp::scheduler::JobResult::kUnknown;
+      },
+      "checkpoint prefix", 0));
+  const auto footprint = model_.live.used_ranges();
+  ASSERT_EQ(footprint.size(), 3U);
+
+  // Writes overlap only 4 KiB and 8 KiB subranges in the 3rd extent (offset 2 * kExtent):
+  const std::array<en::LiveState::Range, 2> writes = {
+      en::LiveState::Range{.region = 0, .offset = (2 * kExtent) + 256, .bytes = 4096},
+      en::LiveState::Range{.region = 0, .offset = (2 * kExtent) + 65536, .bytes = 8192},
+  };
+
+  auto whole_pages = en::CheckpointPages(footprint, writes);
+  ASSERT_TRUE(whole_pages);
+  ASSERT_EQ(whole_pages->size(), 1U);
+  EXPECT_EQ(whole_pages->front().offset, 2 * kExtent);
+  EXPECT_EQ(whole_pages->front().bytes, kExtent);
+
+  auto mutable_ranges = en::CheckpointMutableRanges(footprint, writes);
+  ASSERT_TRUE(mutable_ranges);
+  ASSERT_EQ(mutable_ranges->size(), 2U);
+  EXPECT_EQ((*mutable_ranges)[0].offset, (2 * kExtent) + 256);
+  EXPECT_EQ((*mutable_ranges)[0].bytes, 4096U);
+  EXPECT_EQ((*mutable_ranges)[1].offset, (2 * kExtent) + 65536);
+  EXPECT_EQ((*mutable_ranges)[1].bytes, 8192U);
+
+  auto comparison = en::MeasureMutableVsWholePageBytes(footprint, writes);
+  ASSERT_TRUE(comparison);
+  EXPECT_EQ(comparison->whole_page_count, 1U);
+  EXPECT_EQ(comparison->whole_page_logical_bytes, kExtent);
+  EXPECT_EQ(comparison->whole_page_file_bytes, kExtent);
+  EXPECT_EQ(comparison->mutable_range_count, 2U);
+  EXPECT_EQ(comparison->mutable_logical_bytes, 12288U);
+  EXPECT_EQ(comparison->mutable_file_bytes, 12288U);
+
+  // Write distinct byte patterns into the device subranges
+  ASSERT_TRUE(node_.Job(
+      model_.fence_closure(),
+      [&](pr::NativeStream stream) {
+        if (!pr::FillAsync(stream, en::support::Pointer(model_.live.base(0) + (2 * kExtent) + 256),
+                           0xAA, 4096)
+                 .ok()) {
+          return llmp::scheduler::JobResult::kUnknown;
+        }
+        return pr::FillAsync(stream, en::support::Pointer(model_.live.base(0) + (2 * kExtent) + 65536),
+                             0xBB, 8192)
+                       .ok()
+                   ? llmp::scheduler::JobResult::kQueued
+                   : llmp::scheduler::JobResult::kUnknown;
+      },
+      "fill mutable ranges", 0));
+
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): test environment is immutable
+  const auto directory = std::filesystem::path(std::getenv("LLMP_TEST_SCRATCH"));
+  std::size_t active_capture_windows = 0;
+  auto checkpoint = en::CheckpointFile::CaptureWriteBehind(
+      node_, directory, *mutable_ranges,
+      [&](void* host, std::span<const en::LiveState::Range> ranges,
+          en::LiveState::CopyRetirement* retirement) {
+        return model_.live.Copy(node_, model_.fence_closure(), 0, host, ranges, true, retirement);
+      },
+      {}, &active_capture_windows);
+  ASSERT_TRUE(checkpoint);
+  EXPECT_EQ(active_capture_windows, 2U);
+  EXPECT_EQ(checkpoint->ranges().size(), 2U);
+  EXPECT_EQ(checkpoint->digests().size(), 2U);
+
+  // Overwrite the ranges on device with garbage
+  ASSERT_TRUE(node_.Job(
+      model_.fence_closure(),
+      [&](pr::NativeStream stream) {
+        return pr::FillAsync(stream, en::support::Pointer(model_.live.base(0) + (2 * kExtent)),
+                             0xFF, kExtent)
+                       .ok()
+                   ? llmp::scheduler::JobResult::kQueued
+                   : llmp::scheduler::JobResult::kUnknown;
+      },
+      "corrupt with garbage", 0));
+
+  // Restore using pipelined double-buffered restore
+  std::size_t active_restore_windows = 0;
+  auto restored = checkpoint->RestorePipelined(
+      node_,
+      [&]() -> en::Status {
+        return model_.Refresh();
+      },
+      [&](void* host, std::span<const en::LiveState::Range> ranges,
+          en::LiveState::CopyRetirement* retirement) {
+        return model_.live.Copy(node_, model_.fence_closure(), 0, host, ranges, false, retirement);
+      },
+      {}, &active_restore_windows);
+  ASSERT_TRUE(restored);
+  EXPECT_EQ(active_restore_windows, 2U);
+
+  // Read back the restored device memory to host and verify
+  std::vector<std::byte> readback(kExtent);
+  const std::array<en::LiveState::Range, 1> extent_read = {
+      en::LiveState::Range{.region = 0, .offset = 2 * kExtent, .bytes = kExtent}};
+  ASSERT_TRUE(model_.live.Copy(node_, model_.fence_closure(), 0, readback.data(), extent_read,
+                               true, nullptr));
+  EXPECT_EQ(readback[256], std::byte{0xAA});
+  EXPECT_EQ(readback[256 + 4095], std::byte{0xAA});
+  EXPECT_EQ(readback[65536], std::byte{0xBB});
+  EXPECT_EQ(readback[65536 + 8191], std::byte{0xBB});
+  EXPECT_EQ(readback[0], std::byte{0xFF});
+}
+
 TEST_F(LowCapacityStateTest, OptionalCheckpointAllocationRefusesBeforeStateMutation) {
   const std::array<en::LiveState::Range, 1> range = {
       en::LiveState::Range{.region = 0, .offset = 0, .bytes = 16}};

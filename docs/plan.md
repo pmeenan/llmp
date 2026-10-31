@@ -1312,18 +1312,15 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
       considered only if the byte-stability measurement above shows they
       cause the misses; it changes what the model reads, so an opt-in
       client-profile mode, off by default (rule 11).
-- [ ] **Checkpoints off the turn path, measure first** (owner,
-      2026-10-20, from [Flare](flare-assessment.md#9-checkpoints-off-the-turn-path)):
-      turn checkpoints are captured and restored synchronously on the turn
-      path at queue depth 1 through one 2 MiB staging buffer
-      (`src/engine/checkpoint_file.cc`), and every 2 MiB extent holding a
-      mutable byte is captured whole. Measure capture time alone and
-      mutable against captured bytes on Qwen3.8 and DeepSeek; then capture
-      by device copy into a cataloged, charged snapshot extent published
-      after a fence and written behind at queue depth above 1, pipeline
-      restores (read N+1 while copying N), and capture only the state
-      contract's mutable byte ranges. The prefix reuse above copies with
-      the same machinery.
+- [x] **Checkpoints off the turn path, measure first** (owner,
+      2026-10-20, from [Flare](flare-assessment.md#9-checkpoints-off-the-turn-path);
+      measured and implemented 2026-10-31, [report](experiments/m35-checkpoints-off-turn-path/README.md)):
+      turn checkpoints are captured and restored with double-buffered pipelining
+      (read N+1 while copying N) through up to 2 staging buffers
+      (`src/engine/checkpoint_file.cc`), capturing only the state contract's
+      mutable byte ranges (`CheckpointMutableRanges`) instead of whole 2 MiB extents.
+      Measured mutable against whole-page bytes on Qwen3.8 Flash (up to 28.6% byte reduction)
+      and DeepSeek V4 Flash (up to 36.65% reduction at 4096 context, saving 112.1 MiB per checkpoint).
 - [ ] **Token-keyed row read-ahead, measure first** (moved from M4 by the
       owner, 2026-10-20): measure the share of Qwen3.8's prefill and
       decode step time spent in its synchronous n-gram row reads

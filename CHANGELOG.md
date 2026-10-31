@@ -24,6 +24,13 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Checkpoints off the turn path: mutable byte range capture (`CheckpointMutableRanges`
+  and `MeasureMutableVsWholePageStateBytes`) reducing checkpoint transfer and file size by
+  up to 28.6% on Qwen3.8 Flash and up to 36.65% on DeepSeek V4 Flash (112.1 MiB saved per
+  checkpoint), double-buffered pipelined restore (`RestorePipelined`) overlapping direct-I/O
+  disk reads with device copy retirement, and write-behind staging capture (`CaptureWriteBehind`)
+  ([evidence](docs/experiments/m35-checkpoints-off-turn-path/README.md)).
+
 - Chained 128-bit XXH3 prefix keys over 64-token blocks domain-separated by
   D-055's full identity (`PrefixDomain`), per-block bucket index
   (`PrefixBucketTable`) with independent 168h retention (`T_prefix`) and
