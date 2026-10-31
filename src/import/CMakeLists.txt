@@ -12,7 +12,7 @@
 add_library(llmp_import STATIC
             checkpoint.cc error.cc files.cc reader.cc transforms.cc route.cc indexed_parts.cc expert_relayout.cc parameter_folds.cc image_pipeline.cc image_reuse.cc stream.cc normalize.cc source_mapping.cc sampling_defaults.cc writer.cc archive_input.cc
             stage_recipe.cc readers/diffusers.cc readers/exl3.cc readers/gguf.cc readers/hf_quant.cc
-            readers/mlx.cc readers/safetensors.cc)
+            readers/mlx.cc readers/pytorch_zip.cc readers/safetensors.cc)
 target_include_directories(llmp_import PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_import PUBLIC llmp_format llmp_spec llmp_artifact llmp_json llmp_base
                                   PRIVATE llmp_chat llmp_gguf llmp_components llmp_model llmp_platform llmp_warnings)

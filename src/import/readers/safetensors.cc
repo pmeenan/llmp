@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <filesystem>
 #include <format>
@@ -37,6 +38,7 @@
 #include "import/files.h"
 #include "import/readers/hf_quant.h"
 #include "import/readers/mlx.h"
+#include "import/readers/pytorch_zip.h"
 #include "import/sampling_defaults.h"
 
 namespace llmp::import {
@@ -1006,9 +1008,61 @@ std::expected<HfDirectory, Error> ParseHfShard(std::span<const std::byte> shard,
 
 namespace {
 
+// Validates that all GPTQ g_idx companion tensors follow static group order.
+std::expected<void, Error> ValidateStaticGidx(const Checkpoint& c,
+                                              std::span<const std::byte> memory_shard = {}) {
+  for (std::size_t i = 0; i < c.tensors.size(); ++i) {
+    const auto& tensor = c.tensors[i];
+    if (!tensor.affine_pack || !tensor.affine_pack->g_idx_tensor_index) {
+      continue;
+    }
+    const std::size_t g_idx_ti = *tensor.affine_pack->g_idx_tensor_index;
+    if (g_idx_ti >= c.tensors.size()) {
+      return Fail(Rule::kBounds, "GPTQ g_idx tensor index out of range", kNoItem,
+                  ItemKind::kTensor, i);
+    }
+    const auto& g_tensor = c.tensors[g_idx_ti];
+    const std::uint64_t k = tensor.affine_pack->k;
+    const std::uint32_t group = tensor.affine_pack->group;
+    if (group == 0 || g_tensor.extent.bytes != k * sizeof(std::int32_t)) {
+      return Fail(Rule::kBounds, "GPTQ g_idx extent does not match K elements",
+                  g_tensor.extent.file, ItemKind::kTensor, g_idx_ti);
+    }
+    if (g_tensor.extent.file >= c.files.size()) {
+      return Fail(Rule::kBounds, "GPTQ g_idx file index out of range", g_tensor.extent.file,
+                  ItemKind::kTensor, g_idx_ti);
+    }
+    const auto& file = c.files[g_tensor.extent.file];
+    std::vector<std::int32_t> g_vals(static_cast<std::size_t>(k));
+    if (!file.path.empty()) {
+      auto opened = OpenCheckpointFile(file.path, g_tensor.extent.file);
+      if (!opened) {
+        return std::unexpected(opened.error());
+      }
+      auto ok = ReadExactly(opened->fd.get(), g_tensor.extent.offset,
+                            std::as_writable_bytes(std::span(g_vals)), g_tensor.extent.file);
+      if (!ok) {
+        return std::unexpected(ok.error());
+      }
+    } else if (!memory_shard.empty() &&
+               g_tensor.extent.offset + g_tensor.extent.bytes <= memory_shard.size()) {
+      std::memcpy(g_vals.data(), memory_shard.data() + g_tensor.extent.offset,
+                  g_tensor.extent.bytes);
+    }
+    for (std::uint64_t idx = 0; idx < k; ++idx) {
+      if (g_vals[idx] != static_cast<std::int32_t>(idx / group)) {
+        return Fail(Rule::kUnsupported, "GPTQ g_idx is not static group order",
+                    g_tensor.extent.file, ItemKind::kTensor, g_idx_ti);
+      }
+    }
+  }
+  return {};
+}
+
 // The checkpoint with the quantization config.json and
 // hf_quant_config.json describe applied (hf_quant.h).
-std::expected<Checkpoint, Error> Quantized(HfDirectory dir) {
+std::expected<Checkpoint, Error> Quantized(HfDirectory dir,
+                                           std::span<const std::byte> memory_shard = {}) {
   const std::optional<json::Value> hf =
       dir.hf_quant ? std::optional<json::Value>(dir.hf_quant->root()) : std::nullopt;
   auto quantization = RecognizeQuantization(dir.config.root(), hf ? &*hf : nullptr);
@@ -1017,6 +1071,9 @@ std::expected<Checkpoint, Error> Quantized(HfDirectory dir) {
   }
   Checkpoint& c = dir.checkpoint;
   if (auto ok = ApplyQuantization(*quantization, c.tensors, c.skipped_tensors); !ok) {
+    return std::unexpected(ok.error());
+  }
+  if (auto ok = ValidateStaticGidx(c, memory_shard); !ok) {
     return std::unexpected(ok.error());
   }
   if (*quantization) {
@@ -1028,6 +1085,12 @@ std::expected<Checkpoint, Error> Quantized(HfDirectory dir) {
 }  // namespace
 
 std::expected<Checkpoint, Error> ReadSafetensors(const std::filesystem::path& directory) {
+  std::error_code ec;
+  if (std::filesystem::exists(directory / "kokoro-v1_0.pth", ec) &&
+      !std::filesystem::exists(directory / "model.safetensors", ec) &&
+      !std::filesystem::exists(directory / "model.safetensors.index.json", ec)) {
+    return ReadKokoroDirectory(directory);
+  }
   auto dir = ReadHfDirectory(directory);
   if (!dir) {
     return std::unexpected(dir.error());
@@ -1048,7 +1111,7 @@ std::expected<Checkpoint, Error> ParseSafetensors(std::span<const std::byte> sha
   if (dir->mlx) {
     return MlxCheckpoint(std::move(*dir));
   }
-  return Quantized(std::move(*dir));
+  return Quantized(std::move(*dir), shard);
 }
 
 }  // namespace llmp::import

@@ -1055,6 +1055,16 @@ Implemented M3.5 plan items for GGUF pre-tokenizer presets and regex VM extensio
 - **Verified in unit tests (`tests/unit/tokenizer_test.cc`):**
   4/4 new unit tests (`Regex.HanScriptPropertyMatchesCjkIdeographsAndInverts`, `Regex.DigitGroupingAssertionSplitsRightAlignedThreeDigitGroups`, `PreTokenizer.M35GgufPresetsResolveAndCompile`, `PreTokenize.M35PresetsSplitHanDigitGroupsAndStages`) and all 147/147 tests in `tokenizer_test` passed.
 
+## Symmetric `compressed-tensors` `pack-quantized`, GPTQ static `g_idx` verification and safe PyTorch ZIP/pickle reader (2026-10-31, Spike 37)
+
+Implemented M3.5 plan items for symmetric `compressed-tensors` `pack-quantized` checkpoints, on-disk GPTQ static `g_idx` validation, and a safe non-executing PyTorch `.pth`/`.pt` ZIP and restricted-pickle archive reader (`docs/plan.md` lines 1992–1999, 2269; Spike 37; `docs/decisions.md` D-009, D-108, D-109) ([details](experiments/m35-symmetric-pack-and-safe-pickle-import/README.md), prospective protocol `/tmp/protocol-m35-symmetric-pack-and-safe-pickle-import.md`, SHA-256 `c4e4d3dc26a2a2bf45d462db1e5fdf3f4b79344559bfa492543b23571ac45158`):
+- **Symmetric `pack-quantized` & Companion Tensors (`src/import/readers/hf_quant.{h,cc}`, `src/import/route.cc`, `src/import/transforms.{h,cc}`, `src/import/indexed_parts.cc`, `src/import/normalize.cc`, `src/import/writer.cc`):**
+  Added `AffinePackKind::kSymmetricMidpointZeros` synthesizing midpoint bias rows (`0x88` for 4-bit, `0x80` for 8-bit) without physical zero-point tensors on disk; disambiguated `kCompressedPack` row-packed vs column-packed weights cleanly when $N \le G$; recognized `.weight_shape` (`[2]` `I64`/`I32`) and `.weight_g_idx` companions; and validated GPTQ `.g_idx` / `.weight_g_idx` bytes on disk during `ReadSafetensors` / `ParseSafetensors`, refusing non-static actorder permutations with `Rule::kUnsupported`.
+- **Safe Non-Executing PyTorch ZIP & Restricted Pickle Reader (`src/import/readers/pytorch_zip.{h,cc}`, `src/import/reader.cc`):**
+  Added `ParsePytorchZip`, `ReadPytorchZipFile`, and `ReadKokoroDirectory` adhering to D-009: parses ZIP central directories (uncompressed entries only, rejecting path traversal and out-of-bounds spans) and evaluates a strict non-executing state machine over pickle protocols 2–5 allowlisting only `OrderedDict`, `_rebuild_tensor{_v2}`, and `torch.*Storage` while refusing arbitrary globals or opcodes with `Rule::kUnsupported`.
+- **Verified in unit tests and against live NAS archives (`transforms_test`, `import_route_test`, `import_test`):**
+  14/14 in `transforms_test`, 16/16 in `import_route_test`, and 70/70 in `import_test` passed (including live verification against `google/gemma-4-12B-it-qat-w4a16-ct`, `casperhansen/llama-3.3-70b-instruct-awq`, refusal of non-static `g_idx` in `RedHatAI/Llama-3.3-70B-Instruct-quantized.w4a16` and `shuyuej/Llama-3.3-70B-Instruct-GPTQ`, and `hexgrad/Kokoro-82M`).
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

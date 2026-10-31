@@ -276,6 +276,10 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
           return Refuse(Rule::kUnsupported,
                         "compressed-tensors pack-quantized strategy must be group");
         }
+        bool symmetric = false;
+        if (const auto sym = weights_obj->find("symmetric"); sym && sym->is_bool()) {
+          symmetric = sym->boolean();
+        }
         auto exclude = Patterns(object);
         if (!exclude) return std::unexpected(exclude.error());
         Quantization q{
@@ -285,7 +289,8 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
             .exclude = std::move(*exclude),
             .bits = static_cast<std::uint8_t>(*num_bits->int64()),
             .group_size = static_cast<std::uint32_t>(*grp_size->int64()),
-            .zero_point = true,
+            .zero_point = !symmetric,
+            .symmetric = symmetric,
         };
         return std::optional<Quantization>(std::move(q));
       }
@@ -338,8 +343,9 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
       if (!g || !g->int64() || (*g->int64() != 32 && *g->int64() != 64 && *g->int64() != 128)) {
         return Refuse(Rule::kUnsupported, "GPTQ group_size must be 32, 64, or 128");
       }
-      if (const auto da = object.find("desc_act"); da && da->is_bool() && da->boolean()) {
-        return Refuse(Rule::kUnsupported, "GPTQ desc_act runtime permutation is not supported");
+      bool desc_act = false;
+      if (const auto da = object.find("desc_act"); da && da->is_bool()) {
+        desc_act = da->boolean();
       }
       const bool gptq_v2 = (StringMember(object, "checkpoint_format") == "gptq_v2" ||
                             StringMember(object, "format") == "gptq_v2");
@@ -353,7 +359,7 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
           .bits = static_cast<std::uint8_t>(*b->int64()),
           .group_size = static_cast<std::uint32_t>(*g->int64()),
           .zero_point = true,
-          .desc_act = false,
+          .desc_act = desc_act,
           .gptq_v2 = gptq_v2,
       };
       return std::optional<Quantization>(std::move(q));
@@ -638,7 +644,7 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     return {};
   }
   const Quantization& q = *quantization;
-  std::map<std::string_view, std::size_t> index;
+  std::map<std::string, std::size_t> index;
   for (std::size_t i = 0; i < tensors.size(); ++i) {
     index.emplace(tensors[i].name, i);
   }
@@ -692,7 +698,8 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     const bool awq_gptq_part =
         name.ends_with(".weight_packed") || name.ends_with(".weight_global_scale") ||
         name.ends_with(".qweight") || name.ends_with(".scales") || name.ends_with(".qzeros") ||
-        name.ends_with(".weight_zero_point") || name.ends_with(".g_idx") || name == "g_idx";
+        name.ends_with(".weight_zero_point") || name.ends_with(".g_idx") || name == "g_idx" ||
+        name.ends_with(".weight_g_idx") || name.ends_with(".weight_shape");
     if (scale || weight || awq_gptq_part) {
       return Refuse(Rule::kQuantization, "a quantized weight with an empty part");
     }
@@ -792,6 +799,7 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
   if (q.scheme == QuantScheme::kAwq || q.scheme == QuantScheme::kGptq ||
       q.scheme == QuantScheme::kCompressedPack) {
     std::uint64_t budget = kMatchBudget;
+    std::vector<Tensor> synthesized_zeros;
     for (std::size_t i = 0; i < tensors.size(); ++i) {
       const std::string_view name = tensors[i].name;
       std::string module;
@@ -822,16 +830,34 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
         zero_idx = find(module + ".weight_zero_point");
       }
       if (!zero_idx) {
-        return RefuseTensor(Rule::kQuantization, "quantized weight missing zero companion",
-                            tensors[i], i);
+        if (!(q.scheme == QuantScheme::kCompressedPack && q.symmetric)) {
+          return RefuseTensor(Rule::kQuantization, "quantized weight missing zero companion",
+                              tensors[i], i);
+        }
       }
       std::optional<std::size_t> g_idx = find(module + ".g_idx");
+      if (!g_idx) {
+        g_idx = find(module + ".weight_g_idx");
+      }
+      if (q.desc_act && !g_idx) {
+        return RefuseTensor(Rule::kQuantization, "GPTQ with desc_act requires g_idx companion",
+                            tensors[i], i);
+      }
+      std::optional<std::size_t> shape_idx = find(module + ".weight_shape");
+      if (shape_idx) {
+        const Tensor& st = tensors[*shape_idx];
+        if (st.dims.size() != 1 || st.dims[0] != 2 || (st.dtype != "I64" && st.dtype != "I32")) {
+          return RefuseTensor(Rule::kQuantization,
+                              "weight_shape companion must be 1D with 2 elements and I64 or I32",
+                              st, *shape_idx);
+        }
+      }
 
       Tensor& w = tensors[i];
       Tensor& s = tensors[*scale_idx];
-      Tensor& z = tensors[*zero_idx];
 
-      if (w.dims.size() != 2 || s.dims.size() != 2 || z.dims.size() != 2) {
+      if (w.dims.size() != 2 || s.dims.size() != 2 ||
+          (zero_idx && tensors[*zero_idx].dims.size() != 2)) {
         return RefuseTensor(Rule::kQuantization,
                             "a quantized weight or companions of other than two dimensions", w, i);
       }
@@ -847,7 +873,7 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
       bool gptq_v1_offset = false;
 
       if (q.scheme == QuantScheme::kAwq) {
-        if (w.dtype != "I32" || z.dtype != "I32") {
+        if (w.dtype != "I32" || (zero_idx && tensors[*zero_idx].dtype != "I32")) {
           return RefuseTensor(Rule::kQuantization, "AWQ weights and zeros must be I32", w, i);
         }
         K = w.dims[0];
@@ -857,7 +883,7 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
         s_kind = AffinePackKind::kTransposeScales;
         z_kind = AffinePackKind::kAwqZeros;
       } else if (q.scheme == QuantScheme::kGptq) {
-        if (w.dtype != "I32" || z.dtype != "I32") {
+        if (w.dtype != "I32" || (zero_idx && tensors[*zero_idx].dtype != "I32")) {
           return RefuseTensor(Rule::kQuantization, "GPTQ weights and zeros must be I32", w, i);
         }
         const std::uint64_t pack = 32U / bits;
@@ -874,18 +900,21 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
                               "compressed-tensors pack-quantized weight must be I32", w, i);
         }
         const std::uint64_t pack = 32U / bits;
-        const std::uint64_t G = s.dims[0] < s.dims[1] ? s.dims[0] : s.dims[1];
-        if (s.dims[0] == G && w.dims[0] == G * (group / pack)) {
+        if (group == 0 || group < pack) {
+          return RefuseTensor(Rule::kQuantization, "group size must be >= 32 / bits", w, i);
+        }
+        const std::uint64_t ratio = group / pack;
+        if (w.dims[0] == s.dims[0] && w.dims[1] == s.dims[1] * ratio) {
+          N = w.dims[0];
+          K = w.dims[1] * pack;
+          w_kind = AffinePackKind::kRowPackedCodes;
+          s_needs_transpose = false;
+        } else if (w.dims[1] == s.dims[1] && w.dims[0] == s.dims[0] * ratio) {
           K = w.dims[0] * pack;
           N = w.dims[1];
           w_kind = AffinePackKind::kGptqCodes;
           s_kind = AffinePackKind::kTransposeScales;
           s_needs_transpose = true;
-        } else if (s.dims[1] == G && w.dims[1] == G * (group / pack)) {
-          N = w.dims[0];
-          K = w.dims[1] * pack;
-          w_kind = AffinePackKind::kRowPackedCodes;
-          s_needs_transpose = false;
         } else {
           return RefuseTensor(
               Rule::kQuantization,
@@ -929,16 +958,19 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
         }
       }
 
-      if (q.scheme == QuantScheme::kAwq) {
-        if (z.dims[0] != G || z.dims[1] != N / 8) {
-          return RefuseTensor(Rule::kQuantization, "AWQ zero dimensions disagree with G and N", z,
-                              *zero_idx);
-        }
-      } else {
-        const std::uint64_t pack = 32U / bits;
-        if (z.dims[0] != G || z.dims[1] != N / pack) {
-          return RefuseTensor(Rule::kQuantization,
-                              "quantized zero dimensions disagree with G and N", z, *zero_idx);
+      if (zero_idx) {
+        Tensor& z = tensors[*zero_idx];
+        if (q.scheme == QuantScheme::kAwq) {
+          if (z.dims[0] != G || z.dims[1] != N / 8) {
+            return RefuseTensor(Rule::kQuantization, "AWQ zero dimensions disagree with G and N", z,
+                                *zero_idx);
+          }
+        } else {
+          const std::uint64_t pack = 32U / bits;
+          if (z.dims[0] != G || z.dims[1] != N / pack) {
+            return RefuseTensor(Rule::kQuantization,
+                                "quantized zero dimensions disagree with G and N", z, *zero_idx);
+          }
         }
       }
 
@@ -1002,22 +1034,46 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
         };
       }
 
-      z.name = module + ".weight_zero";
-      z.dims = {N, ((G * bits) + 7) / 8};
-      z.dtype = "U8";
-      z.format = f;
-      z.part = format::PartRole::kZeros;
-      z.experts = false;
-      z.affine_pack = AffinePackInfo{
-          .kind = z_kind,
-          .k = K,
-          .n = N,
-          .group = group,
-          .bits = bits,
-          .scale_bytes = scale_bytes,
-          .gptq_v1_offset = gptq_v1_offset,
-      };
+      if (zero_idx) {
+        Tensor& z = tensors[*zero_idx];
+        z.name = module + ".weight_zero";
+        z.dims = {N, ((G * bits) + 7) / 8};
+        z.dtype = "U8";
+        z.format = f;
+        z.part = format::PartRole::kZeros;
+        z.experts = false;
+        z.affine_pack = AffinePackInfo{
+            .kind = z_kind,
+            .k = K,
+            .n = N,
+            .group = group,
+            .bits = bits,
+            .scale_bytes = scale_bytes,
+            .gptq_v1_offset = gptq_v1_offset,
+        };
+      } else {
+        Tensor z;
+        z.name = module + ".weight_zero";
+        z.extent = s.extent;
+        z.dims = {N, ((G * bits) + 7) / 8};
+        z.dtype = "U8";
+        z.format = f;
+        z.part = format::PartRole::kZeros;
+        z.experts = false;
+        z.affine_pack = AffinePackInfo{
+            .kind = AffinePackKind::kSymmetricMidpointZeros,
+            .k = K,
+            .n = N,
+            .group = group,
+            .bits = bits,
+            .scale_bytes = scale_bytes,
+            .gptq_v1_offset = false,
+        };
+        synthesized_zeros.push_back(std::move(z));
+      }
     }
+    tensors.insert(tensors.end(), std::make_move_iterator(synthesized_zeros.begin()),
+                   std::make_move_iterator(synthesized_zeros.end()));
     return {};
   }
   // An NVFP4 weight without a tensor scale of its own takes its nearest

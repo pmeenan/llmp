@@ -109,7 +109,8 @@ enum class AffinePackKind : std::uint8_t {
   kGptqCodes,
   kGptqZeros,
   kTransposeScales,
-  kRowPackedCodes
+  kRowPackedCodes,
+  kSymmetricMidpointZeros,
 };
 
 struct AffinePackInfo {

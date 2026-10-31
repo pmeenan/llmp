@@ -51,6 +51,7 @@
 #include "import/reader.h"
 #include "import/readers/gguf.h"
 #include "import/readers/hf_quant.h"
+#include "import/readers/pytorch_zip.h"
 #include "import/readers/safetensors.h"
 #include "import_fixtures.h"
 #include "spec/mapping.h"
@@ -1740,7 +1741,6 @@ TEST(ImportQuantizationTest, RecognizesAndRefusesMethods) {
           R"({"quant_method":"awq","bits":4,"group_size":256})",
           R"({"quant_method":"awq","bits":4,"group_size":128,"version":"marlin"})",
           R"({"quant_method":"awq","bits":4,"group_size":128,"zero_point":false})",
-          R"({"quant_method":"gptq","bits":4,"group_size":128,"desc_act":true})",
           R"({"quant_method":"gptq","bits":3,"group_size":128})",
           R"({"quant_method":"gptq","bits":4,"group_size":256})",
           R"({"quant_method":"bitsandbytes"})",
@@ -1931,12 +1931,19 @@ TEST(ImportQuantizationTest, PairsAwqAndGptqAndCompressedTensors) {
     // v1: 4-bit with g_idx
     const std::string gptq_v1_cfg =
         R"({"quant_method":"gptq","bits":4,"group_size":32,"desc_act":false})";
-    const auto shard_v1 = Shard({
+    auto shard_v1 = Shard({
         E("m.qweight", "I32", {8, 16}),  // K / 8 = 8, N = 16 -> 512 bytes
         E("m.scales", "F32", {2, 16}),   // G = 2, N = 16 -> 128 bytes
         E("m.qzeros", "I32", {2, 2}),    // G = 2, N / 8 = 2 -> 16 bytes
         E("m.g_idx", "I32", {64}),       // K = 64 -> 256 bytes
     });
+    std::uint64_t hlen = 0;
+    std::memcpy(&hlen, shard_v1.data(), 8);
+    const std::size_t g_off = 8 + hlen + 656;
+    for (std::uint64_t k = 0; k < 64; ++k) {
+      std::int32_t val = static_cast<std::int32_t>(k / 32);
+      std::memcpy(shard_v1.data() + g_off + k * sizeof(std::int32_t), &val, sizeof(std::int32_t));
+    }
     const auto c_v1 = ParseSafetensors(
         shard_v1, std::format(R"({{"model_type":"t","quantization_config":{}}})", gptq_v1_cfg));
     ASSERT_TRUE(c_v1.has_value()) << c_v1.error().ToString();
@@ -1994,12 +2001,34 @@ TEST(ImportQuantizationTest, PairsAwqAndGptqAndCompressedTensors) {
     EXPECT_EQ(SourcePartBytes(w8), 1024U);
     EXPECT_EQ(SourcePartBytes(z8), 32U);
 
-    // Refusals
+    // Refusals and desc_act: true static validation
     EXPECT_EQ(
         RuleOf(ParseSafetensors(
             shard_v1,
             R"({"model_type":"t","quantization_config":{"quant_method":"gptq","bits":4,"group_size":32,"desc_act":true}})")),
+        std::nullopt);
+
+    // desc_act: true with non-static g_idx refuses with Rule::kUnsupported
+    auto bad_shard = shard_v1;
+    std::int32_t bad_val = 1;
+    std::memcpy(bad_shard.data() + g_off, &bad_val, sizeof(std::int32_t));
+    EXPECT_EQ(
+        RuleOf(ParseSafetensors(
+            bad_shard,
+            R"({"model_type":"t","quantization_config":{"quant_method":"gptq","bits":4,"group_size":32,"desc_act":true}})")),
         Rule::kUnsupported);
+
+    // desc_act: true requires g_idx companion
+    EXPECT_EQ(
+        RuleOf(ParseSafetensors(
+            Shard({
+                E("m.qweight", "I32", {8, 16}),
+                E("m.scales", "F32", {2, 16}),
+                E("m.qzeros", "I32", {2, 2}),
+            }),
+            R"({"model_type":"t","quantization_config":{"quant_method":"gptq","bits":4,"group_size":32,"desc_act":true}})")),
+        Rule::kQuantization);
+
     EXPECT_EQ(RuleOf(ParseSafetensors(
                   Shard({E("m.qweight", "I32", {8, 16})}),
                   std::format(R"({{"model_type":"t","quantization_config":{}}})", gptq_v1_cfg))),
@@ -2062,6 +2091,88 @@ TEST(ImportQuantizationTest, PairsAwqAndGptqAndCompressedTensors) {
     ASSERT_TRUE(pz.affine_pack.has_value());
     EXPECT_EQ(pz.affine_pack->kind, AffinePackKind::kGptqZeros);
     EXPECT_FALSE(pz.affine_pack->gptq_v1_offset);
+  }
+
+  // 4. compressed-tensors: symmetric pack-quantized with companion .weight_shape
+  {
+    const std::string pack_cfg =
+        R"({"quant_method":"compressed-tensors","format":"pack-quantized","config_groups":{"g":{"weights":{"num_bits":4,"group_size":32,"strategy":"group","symmetric":true}}}})";
+
+    // N <= G (e.g. N = 2, G = 2, group_size = 32, num_bits = 4, pack = 8, K = 64)
+    // Row packed codes: weight_packed is [N, K / pack] = [2, 8]
+    // weight_scale is [N, G] = [2, 2]
+    // weight_shape is [2] (holds [N, K] = [2, 64])
+    const auto row_shard = Shard({
+        E("m.weight_packed", "I32", {2, 8}),
+        E("m.weight_scale", "F16", {2, 2}),
+        E("m.weight_shape", "I64", {2}),
+    });
+    const auto c_row = ParseSafetensors(
+        row_shard, std::format(R"({{"model_type":"t","quantization_config":{}}})", pack_cfg));
+    ASSERT_TRUE(c_row.has_value()) << c_row.error().ToString();
+
+    const Tensor& pw = Named(*c_row, "m.weight");
+    EXPECT_EQ(pw.format.encoding, Encoding::kAffine);
+    ASSERT_TRUE(pw.affine_pack.has_value());
+    EXPECT_EQ(pw.affine_pack->kind, AffinePackKind::kRowPackedCodes);
+    EXPECT_EQ(pw.affine_pack->n, 2U);
+    EXPECT_EQ(pw.affine_pack->k, 64U);
+
+    const Tensor& ps = Named(*c_row, "m.weight_scale");
+    EXPECT_EQ(ps.format.encoding, Encoding::kAffine);
+    EXPECT_FALSE(ps.affine_pack.has_value());
+
+    // Synthesized symmetric midpoint zeros
+    const Tensor& pz = Named(*c_row, "m.weight_zero");
+    EXPECT_EQ(pz.format.encoding, Encoding::kAffine);
+    ASSERT_TRUE(pz.affine_pack.has_value());
+    EXPECT_EQ(pz.affine_pack->kind, AffinePackKind::kSymmetricMidpointZeros);
+    EXPECT_EQ(pz.affine_pack->n, 2U);
+    EXPECT_EQ(pz.affine_pack->k, 64U);
+    EXPECT_EQ(pz.extent, ps.extent);
+
+    // Column packed codes (kGptqCodes): weight_packed is [K / pack, N] = [8, 2]
+    // weight_scale is [G, N] = [2, 2]
+    const auto col_shard = Shard({
+        E("m.weight_packed", "I32", {8, 2}),
+        E("m.weight_scale", "F16", {2, 2}),
+        E("m.weight_shape", "I64", {2}),
+    });
+    const auto c_col = ParseSafetensors(
+        col_shard, std::format(R"({{"model_type":"t","quantization_config":{}}})", pack_cfg));
+    ASSERT_TRUE(c_col.has_value()) << c_col.error().ToString();
+
+    const Tensor& cw = Named(*c_col, "m.weight");
+    ASSERT_TRUE(cw.affine_pack.has_value());
+    EXPECT_EQ(cw.affine_pack->kind, AffinePackKind::kGptqCodes);
+    EXPECT_EQ(cw.affine_pack->n, 2U);
+    EXPECT_EQ(cw.affine_pack->k, 64U);
+
+    const Tensor& cs = Named(*c_col, "m.weight_scale");
+    ASSERT_TRUE(cs.affine_pack.has_value());
+    EXPECT_EQ(cs.affine_pack->kind, AffinePackKind::kTransposeScales);
+
+    // N > G (e.g. N = 16, G = 2, group_size = 32, num_bits = 4, pack = 8, K = 64)
+    const auto shard_large = Shard({
+        E("m.weight_packed", "I32", {16, 8}),
+        E("m.weight_scale", "F16", {16, 2}),
+        E("m.weight_shape", "I64", {2}),
+    });
+    const auto c_large = ParseSafetensors(
+        shard_large, std::format(R"({{"model_type":"t","quantization_config":{}}})", pack_cfg));
+    ASSERT_TRUE(c_large.has_value()) << c_large.error().ToString();
+
+    const Tensor& lw = Named(*c_large, "m.weight");
+    ASSERT_TRUE(lw.affine_pack.has_value());
+    EXPECT_EQ(lw.affine_pack->kind, AffinePackKind::kRowPackedCodes);
+    EXPECT_EQ(lw.affine_pack->n, 16U);
+    EXPECT_EQ(lw.affine_pack->k, 64U);
+
+    const Tensor& lz = Named(*c_large, "m.weight_zero");
+    ASSERT_TRUE(lz.affine_pack.has_value());
+    EXPECT_EQ(lz.affine_pack->kind, AffinePackKind::kSymmetricMidpointZeros);
+    EXPECT_EQ(lz.affine_pack->n, 16U);
+    EXPECT_EQ(lz.affine_pack->k, 64U);
   }
 }
 
@@ -2321,24 +2432,18 @@ TEST_F(ImportSafetensorsFilesTest, GptqStaticGidxValidationAndRefusal) {
       E("model.layers.0.mlp.down_proj.weight", "F16", {32, 64}),
   };
 
-  Write(dir_ / "config.json", config);
-  Write(dir_ / "model.safetensors", Shard(entries));
+  auto shard_bytes = Shard(entries);
+  std::uint64_t header_len = 0;
+  std::memcpy(&header_len, shard_bytes.data(), 8);
+  const std::size_t g_offset = 8 + header_len + 2064;
+  std::vector<std::int32_t> static_g(32, 0);
+  std::memcpy(shard_bytes.data() + g_offset, static_g.data(), 32 * sizeof(std::int32_t));
 
-  auto cp_info = ReadSafetensors(dir_);
-  ASSERT_TRUE(cp_info.has_value()) << cp_info.error().ToString();
-  const Tensor& g_tensor = Named(*cp_info, "model.layers.0.self_attn.q_proj.g_idx");
-  const auto g_offset = g_tensor.extent.offset;
+  Write(dir_ / "config.json", config);
+  Write(dir_ / "model.safetensors", shard_bytes);
 
   // 1. Static group order: g_idx[k] = k / 32 = 0
   {
-    int fd = ::open((dir_ / "model.safetensors").c_str(), O_WRONLY);
-    ASSERT_GE(fd, 0);
-    std::vector<std::int32_t> static_g(32, 0);
-    ASSERT_EQ(
-        ::pwrite(fd, static_g.data(), 32 * sizeof(std::int32_t), static_cast<off_t>(g_offset)),
-        static_cast<ssize_t>(32 * sizeof(std::int32_t)));
-    ::close(fd);
-
     auto cp = ReadSafetensors(dir_);
     ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
     auto plan = Normalize(std::move(*cp), kFunded);
@@ -2356,11 +2461,405 @@ TEST_F(ImportSafetensorsFilesTest, GptqStaticGidxValidationAndRefusal) {
     ::close(fd);
 
     auto cp = ReadSafetensors(dir_);
-    ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
-    auto plan = Normalize(std::move(*cp), kFunded);
-    ASSERT_FALSE(plan.has_value());
-    EXPECT_EQ(plan.error().rule, Rule::kUnsupported);
-    EXPECT_TRUE(plan.error().reason.contains("GPTQ g_idx is not static group order"));
+    ASSERT_FALSE(cp.has_value());
+    EXPECT_EQ(cp.error().rule, Rule::kUnsupported);
+    EXPECT_TRUE(cp.error().reason.contains("GPTQ g_idx is not static group order"));
+  }
+}
+
+TEST_F(ImportSafetensorsFilesTest, NormalizesCompressedTensorsSymmetricPackQuantized) {
+  constexpr NormalizationLimits kFunded{std::uint64_t{2} << 30U, std::uint64_t{1} << 45U};
+  const std::string config = R"({
+    "model_type": "llama",
+    "architectures": ["LlamaForCausalLM"],
+    "hidden_size": 32,
+    "intermediate_size": 64,
+    "num_hidden_layers": 1,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 1,
+    "head_dim": 16,
+    "max_position_embeddings": 128,
+    "rms_norm_eps": 0.000001,
+    "rope_theta": 10000,
+    "hidden_act": "silu",
+    "vocab_size": 10,
+    "tie_word_embeddings": false,
+    "quantization_config": {
+      "quant_method": "compressed-tensors",
+      "format": "pack-quantized",
+      "config_groups": {
+        "group_0": {
+          "weights": {
+            "num_bits": 4,
+            "group_size": 32,
+            "strategy": "group",
+            "symmetric": true
+          }
+        }
+      }
+    }
+  })";
+
+  std::vector<Entry> entries{
+      E("model.embed_tokens.weight", "F16", {10, 32}),
+      E("model.norm.weight", "F16", {32}),
+      E("lm_head.weight", "F16", {10, 32}),
+      E("model.layers.0.input_layernorm.weight", "F16", {32}),
+      E("model.layers.0.post_attention_layernorm.weight", "F16", {32}),
+      E("model.layers.0.self_attn.q_proj.weight_packed", "I32", {32, 4}),
+      E("model.layers.0.self_attn.q_proj.weight_scale", "F16", {32, 1}),
+      E("model.layers.0.self_attn.q_proj.weight_shape", "I64", {2}),
+      E("model.layers.0.self_attn.k_proj.weight", "F16", {16, 32}),
+      E("model.layers.0.self_attn.v_proj.weight", "F16", {16, 32}),
+      E("model.layers.0.self_attn.o_proj.weight", "F16", {32, 32}),
+      E("model.layers.0.mlp.gate_proj.weight", "F16", {64, 32}),
+      E("model.layers.0.mlp.up_proj.weight", "F16", {64, 32}),
+      E("model.layers.0.mlp.down_proj.weight", "F16", {32, 64}),
+  };
+
+  Write(dir_ / "config.json", config);
+  Write(dir_ / "model.safetensors", Shard(entries));
+
+  auto cp = ReadSafetensors(dir_);
+  ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+  auto plan = Normalize(std::move(*cp), kFunded);
+  ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
+}
+
+// ---------------------------------------------------------------- pytorch_zip
+
+namespace {
+
+struct ZipEntry {
+  std::string name;
+  std::vector<std::byte> data;
+  std::uint16_t compression_method = 0;
+};
+
+std::vector<std::byte> MakeSyntheticZip(const std::vector<ZipEntry>& entries) {
+  std::vector<std::byte> out;
+  struct CdEntry {
+    std::string name;
+    std::uint16_t comp_method;
+    std::uint32_t size;
+    std::uint32_t offset;
+  };
+  std::vector<CdEntry> cd;
+  for (const auto& e : entries) {
+    const auto offset = static_cast<std::uint32_t>(out.size());
+    // Local header: PK\x03\x04
+    AppendText(out, "\x50\x4b\x03\x04");
+    Append(out, 20, 2);  // version
+    Append(out, 0, 2);   // flags
+    Append(out, e.compression_method, 2);
+    Append(out, 0, 4);   // time, date
+    Append(out, 0, 4);   // crc32
+    Append(out, e.data.size(), 4);  // comp_size
+    Append(out, e.data.size(), 4);  // uncomp_size
+    Append(out, e.name.size(), 2);
+    Append(out, 0, 2);   // extra_len
+    AppendText(out, e.name);
+    out.insert(out.end(), e.data.begin(), e.data.end());
+    cd.push_back({e.name, e.compression_method, static_cast<std::uint32_t>(e.data.size()), offset});
+  }
+
+  const auto cd_offset = static_cast<std::uint32_t>(out.size());
+  for (const auto& c : cd) {
+    // PK\x01\x02
+    AppendText(out, "\x50\x4b\x01\x02");
+    Append(out, 20, 2);  // version made by
+    Append(out, 20, 2);  // version needed
+    Append(out, 0, 2);   // flags
+    Append(out, c.comp_method, 2);
+    Append(out, 0, 4);   // time, date
+    Append(out, 0, 4);   // crc32
+    Append(out, c.size, 4);
+    Append(out, c.size, 4);
+    Append(out, c.name.size(), 2);
+    Append(out, 0, 2);   // extra_len
+    Append(out, 0, 2);   // comment_len
+    Append(out, 0, 2);   // disk
+    Append(out, 0, 2);   // internal attr
+    Append(out, 0, 4);   // external attr
+    Append(out, c.offset, 4);
+    AppendText(out, c.name);
+  }
+  const auto cd_size = static_cast<std::uint32_t>(out.size() - cd_offset);
+
+  // EOCD: PK\x05\x06
+  AppendText(out, "\x50\x4b\x05\x06");
+  Append(out, 0, 2);  // disk
+  Append(out, 0, 2);  // disk start
+  Append(out, cd.size(), 2);  // entries on disk
+  Append(out, cd.size(), 2);  // total entries
+  Append(out, cd_size, 4);
+  Append(out, cd_offset, 4);
+  Append(out, 0, 2);  // comment len
+
+  return out;
+}
+
+std::vector<std::byte> MakeSyntheticPickle(std::string_view name,
+                                           const std::vector<std::uint64_t>& shape,
+                                           std::string_view storage_key,
+                                           std::uint64_t numel) {
+  std::vector<std::byte> p;
+  AppendText(p, "\x80\x02");
+  AppendText(p, "ccollections\nOrderedDict\n");
+  AppendText(p, ")");
+  AppendText(p, "R");
+  AppendText(p, "(");
+  AppendText(p, "X");
+  Append(p, name.size(), 4);
+  AppendText(p, name);
+
+  AppendText(p, "ctorch._utils\n_rebuild_tensor_v2\n");
+  AppendText(p, "(");
+
+  // Storage persistent id: tuple of 5 items, followed by 'Q' (BINPERSID)
+  AppendText(p, "(");
+  AppendText(p, "X");
+  Append(p, 7, 4);
+  AppendText(p, "storage");
+  AppendText(p, "ctorch\nFloatStorage\n");
+  AppendText(p, "X");
+  Append(p, storage_key.size(), 4);
+  AppendText(p, storage_key);
+  AppendText(p, "X");
+  Append(p, 3, 4);
+  AppendText(p, "cpu");
+  AppendText(p, "J");
+  Append(p, numel, 4);
+  AppendText(p, "t");
+  AppendText(p, "Q");
+
+  // offset: K (BININT1) followed by 1-byte value 0
+  AppendText(p, "K");
+  Append(p, 0, 1);
+
+  // size tuple
+  AppendText(p, "(");
+  for (auto s : shape) {
+    AppendText(p, "J");
+    Append(p, s, 4);
+  }
+  AppendText(p, "t");
+
+  // stride tuple
+  AppendText(p, "(");
+  std::uint64_t stride = 1;
+  std::vector<std::uint64_t> strides(shape.size());
+  for (std::size_t d = shape.size(); d-- > 0;) {
+    strides[d] = stride;
+    stride *= shape[d];
+  }
+  for (auto st : strides) {
+    AppendText(p, "J");
+    Append(p, st, 4);
+  }
+  AppendText(p, "t");
+
+  // requires_grad
+  AppendText(p, "\x89");
+  // backward_hooks
+  AppendText(p, "ccollections\nOrderedDict\n)R");
+  AppendText(p, "t");
+  AppendText(p, "R");
+
+  AppendText(p, "u");
+  AppendText(p, ".");
+  return p;
+}
+
+}  // namespace
+
+TEST(PytorchZipTest, ParsesSyntheticTensorAndScalar) {
+  // 1. 2D Tensor
+  {
+    const auto pkl = MakeSyntheticPickle("model.dense.weight", {2, 3}, "0", 6);
+    std::vector<std::byte> data(6 * 4, std::byte{0x42});
+    const auto zip = MakeSyntheticZip({
+        {"archive/data.pkl", pkl},
+        {"archive/data/0", data},
+    });
+
+    const auto ckpt = ParsePytorchZip(zip);
+    ASSERT_TRUE(ckpt.has_value()) << ckpt.error().ToString();
+    EXPECT_EQ(ckpt->container, "pytorch_zip");
+    ASSERT_EQ(ckpt->tensors.size(), 1U);
+    EXPECT_EQ(ckpt->tensors[0].name, "model.dense.weight");
+    EXPECT_EQ(ckpt->tensors[0].dims, (std::vector<std::uint64_t>{2, 3}));
+    EXPECT_EQ(ckpt->tensors[0].dtype, "F32");
+    EXPECT_EQ(ckpt->tensors[0].format.encoding, Encoding::kF32);
+    EXPECT_EQ(ckpt->tensors[0].extent.bytes, 24U);
+  }
+
+  // 2. 0-D Scalar tensor -> mapped to 1-D [1]
+  {
+    const auto pkl = MakeSyntheticPickle("model.num_batches_tracked", {}, "1", 1);
+    std::vector<std::byte> data(4, std::byte{0x01});
+    const auto zip = MakeSyntheticZip({
+        {"archive/data.pkl", pkl},
+        {"archive/data/1", data},
+    });
+
+    const auto ckpt = ParsePytorchZip(zip);
+    ASSERT_TRUE(ckpt.has_value()) << ckpt.error().ToString();
+    ASSERT_EQ(ckpt->tensors.size(), 1U);
+    EXPECT_EQ(ckpt->tensors[0].name, "model.num_batches_tracked");
+    EXPECT_EQ(ckpt->tensors[0].dims, (std::vector<std::uint64_t>{1}));
+    EXPECT_EQ(ckpt->tensors[0].dtype, "F32");
+    EXPECT_EQ(ckpt->tensors[0].extent.bytes, 4U);
+  }
+}
+
+TEST(PytorchZipTest, RefusesMaliciousAndUnsupportedInputs) {
+  // Non-allowlisted global os.system
+  {
+    std::vector<std::byte> pkl;
+    AppendText(pkl, "\x80\x02");
+    AppendText(pkl, "cos\nsystem\n");
+    AppendText(pkl, ".");
+    const auto zip = MakeSyntheticZip({{"archive/data.pkl", pkl}});
+    const auto res = ParsePytorchZip(zip);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kUnsupported);
+    EXPECT_TRUE(res.error().reason.contains("non-allowlisted global"));
+  }
+
+  // Non-allowlisted global builtins.eval
+  {
+    std::vector<std::byte> pkl;
+    AppendText(pkl, "\x80\x02");
+    AppendText(pkl, "cbuiltins\neval\n");
+    AppendText(pkl, ".");
+    const auto zip = MakeSyntheticZip({{"archive/data.pkl", pkl}});
+    const auto res = ParsePytorchZip(zip);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kUnsupported);
+    EXPECT_TRUE(res.error().reason.contains("non-allowlisted global"));
+  }
+
+  // Unknown pickle opcode
+  {
+    std::vector<std::byte> pkl;
+    AppendText(pkl, "\x80\x02");
+    AppendText(pkl, "\xff");
+    const auto zip = MakeSyntheticZip({{"archive/data.pkl", pkl}});
+    const auto res = ParsePytorchZip(zip);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kUnsupported);
+    EXPECT_TRUE(res.error().reason.contains("unsupported pickle opcode"));
+  }
+
+  // Compressed ZIP entry
+  {
+    const auto pkl = MakeSyntheticPickle("weight", {2}, "0", 2);
+    const auto zip = MakeSyntheticZip({
+        ZipEntry{.name = "archive/data.pkl", .data = pkl, .compression_method = 8},
+    });
+    const auto res = ParsePytorchZip(zip);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kUnsupported);
+    EXPECT_TRUE(res.error().reason.contains("compressed ZIP entries are not supported"));
+  }
+
+  // Path traversal with ..
+  {
+    const auto zip = MakeSyntheticZip({
+        ZipEntry{.name = "archive/../data.pkl", .data = {}},
+    });
+    const auto res = ParsePytorchZip(zip);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kContainer);
+    EXPECT_TRUE(res.error().reason.contains("path traversal"));
+  }
+
+  // Path traversal with leading /
+  {
+    const auto zip = MakeSyntheticZip({
+        ZipEntry{.name = "/etc/passwd", .data = {}},
+    });
+    const auto res = ParsePytorchZip(zip);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kContainer);
+    EXPECT_TRUE(res.error().reason.contains("path traversal"));
+  }
+
+  // Truncated ZIP data
+  {
+    const auto pkl = MakeSyntheticPickle("weight", {2}, "0", 2);
+    auto zip = MakeSyntheticZip({
+        ZipEntry{.name = "archive/data.pkl", .data = pkl},
+    });
+    zip.resize(zip.size() / 2);
+    const auto res = ParsePytorchZip(zip);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kContainer);
+  }
+}
+
+TEST(ImportRealArchivesTest, ValidatesRealCheckpointsIfMounted) {
+  // 1. Google Gemma 4 12B QAT W4A16 CT
+  const std::filesystem::path gemma_dir =
+      "/mnt/llm/checkpoints/hf/google/gemma-4-12B-it-qat-w4a16-ct@1d2c2d7f2466070e69d6fb3fd5ce9a7d75f2f6ee";
+  if (std::filesystem::exists(gemma_dir)) {
+    auto c = ReadSafetensors(gemma_dir);
+    ASSERT_TRUE(c.has_value()) << c.error().ToString();
+    EXPECT_EQ(c->container, "safetensors");
+    EXPECT_FALSE(c->tensors.empty());
+  }
+
+  // 2. Casperhansen Llama 3.3 70B Instruct AWQ
+  const std::filesystem::path llama_awq_dir =
+      "/mnt/llm/checkpoints/hf/casperhansen/llama-3.3-70b-instruct-awq@64d255621f40b42adaf6d1f32a47e1d4534c0f14";
+  if (std::filesystem::exists(llama_awq_dir)) {
+    auto c = ReadSafetensors(llama_awq_dir);
+    ASSERT_TRUE(c.has_value()) << c.error().ToString();
+    EXPECT_EQ(c->container, "safetensors");
+    EXPECT_FALSE(c->tensors.empty());
+  }
+
+  // 3. RedHatAI Llama 3.3 70B Instruct quantized w4a16 (non-static weight_g_idx)
+  const std::filesystem::path redhat_dir =
+      "/mnt/llm/checkpoints/hf/RedHatAI/Llama-3.3-70B-Instruct-quantized.w4a16@da23851b92f5ea8023d6c70f790feb8e05269812";
+  if (std::filesystem::exists(redhat_dir)) {
+    auto c = ReadSafetensors(redhat_dir);
+    ASSERT_FALSE(c.has_value());
+    EXPECT_EQ(c.error().rule, Rule::kUnsupported);
+    EXPECT_TRUE(c.error().reason.contains("GPTQ g_idx is not static group order"));
+  }
+
+  // 4. Shuyuej Llama 3.3 70B Instruct GPTQ (non-static g_idx)
+  const std::filesystem::path shuyuej_dir =
+      "/mnt/llm/checkpoints/hf/shuyuej/Llama-3.3-70B-Instruct-GPTQ@3a7f7f7d46e362291821aaefb0a38b632f1190a8";
+  if (std::filesystem::exists(shuyuej_dir)) {
+    auto c = ReadSafetensors(shuyuej_dir);
+    ASSERT_FALSE(c.has_value());
+    EXPECT_EQ(c.error().rule, Rule::kUnsupported);
+    EXPECT_TRUE(c.error().reason.contains("GPTQ g_idx is not static group order"));
+  }
+
+  // 5. Kokoro-82M
+  const std::filesystem::path kokoro_dir =
+      "/mnt/llm/checkpoints/hf/hexgrad/Kokoro-82M@f3ff3571791e39611d31c381e3a41a3af07b4987";
+  if (std::filesystem::exists(kokoro_dir)) {
+    auto voice = ReadPytorchZipFile(kokoro_dir / "voices" / "af_heart.pt");
+    ASSERT_TRUE(voice.has_value()) << voice.error().ToString();
+    EXPECT_EQ(voice->container, "pytorch_zip");
+    EXPECT_EQ(voice->tensors.size(), 1U);
+    EXPECT_EQ(voice->tensors[0].name, "weight");
+
+    auto pth = ReadPytorchZipFile(kokoro_dir / "kokoro-v1_0.pth");
+    ASSERT_TRUE(pth.has_value()) << pth.error().ToString();
+    EXPECT_EQ(pth->container, "pytorch_zip");
+    EXPECT_GE(pth->tensors.size(), 500U);
+
+    auto kdir = ReadCheckpoint(kokoro_dir);
+    ASSERT_TRUE(kdir.has_value()) << kdir.error().ToString();
+    EXPECT_EQ(kdir->container, "pytorch_zip");
+    EXPECT_EQ(kdir->architecture, "kokoro");
+    EXPECT_GE(kdir->tensors.size(), 550U);
   }
 }
 

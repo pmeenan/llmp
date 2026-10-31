@@ -990,9 +990,14 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
                             .item = first + *bad});
               }
               if (!c.route) return Bad("copy route lacks its checked cursor");
-              base::Check(!active_cursor || *active_cursor == i,
-                          "only one publication cursor may borrow the shared workspace");
-              active_cursor = i;
+              const bool uses_workspace =
+                  !(from.affine_pack &&
+                    from.affine_pack->kind == AffinePackKind::kSymmetricMidpointZeros);
+              if (uses_workspace) {
+                base::Check(!active_cursor || *active_cursor == i,
+                            "only one publication cursor may borrow the shared workspace");
+                active_cursor = i;
+              }
               if (auto ok = c.route->Consume(
                       first - c.source, piece,
                       [&](std::uint64_t offset,
@@ -1034,8 +1039,11 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
                 return ok;
             }
             if (c.route && c.route->Finish()) {
-              active_cursor.reset();
-              next_copy = i + 1;
+              if (active_cursor && *active_cursor == i) active_cursor.reset();
+              while (next_copy < layout->copies.size() && layout->copies[next_copy].route &&
+                     layout->copies[next_copy].route->Finish()) {
+                ++next_copy;
+              }
             }
           }
           return {};

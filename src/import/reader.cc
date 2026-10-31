@@ -16,6 +16,7 @@
 #include "import/readers/exl3.h"
 #include "import/readers/gguf.h"
 #include "import/readers/mlx.h"
+#include "import/readers/pytorch_zip.h"
 #include "import/readers/safetensors.h"
 
 namespace llmp::import {
@@ -55,14 +56,27 @@ bool ClaimsMlx(const std::filesystem::path& path) {
   return config && IsMlxConfig(config->root());
 }
 
+// A file named *.pth or *.pt: a PyTorch zip archive.
+bool ClaimsPytorchZipFile(const std::filesystem::path& path) {
+  return !IsDirectory(path) && (path.extension() == ".pth" || path.extension() == ".pt");
+}
+
+// A directory containing kokoro-v1_0.pth: Kokoro checkpoint.
+bool ClaimsKokoroDirectory(const std::filesystem::path& path) {
+  std::error_code error;
+  return IsDirectory(path) && std::filesystem::exists(path / "kokoro-v1_0.pth", error);
+}
+
 // Any other directory: a Hugging Face checkpoint (config.json, safetensors).
 bool ClaimsSafetensors(const std::filesystem::path& path) { return IsDirectory(path); }
 
-constexpr std::array<ContainerReader, 6> kReaders = {{
+constexpr std::array<ContainerReader, 8> kReaders = {{
     {.container = "gguf", .claims = ClaimsGguf, .read = ReadGguf},
     {.container = "gguf",
      .claims = ClaimsConfiguredGgufDirectory,
      .read = ReadConfiguredGgufDirectory},
+    {.container = "pytorch_zip", .claims = ClaimsPytorchZipFile, .read = ReadPytorchZipFile},
+    {.container = "pytorch_zip", .claims = ClaimsKokoroDirectory, .read = ReadKokoroDirectory},
     {.container = "diffusers", .claims = ClaimsDiffusers, .read = ReadDiffusers},
     {.container = "exl3", .claims = ClaimsExl3, .read = ReadExl3},
     {.container = "mlx", .claims = ClaimsMlx, .read = ReadMlx},

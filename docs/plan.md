@@ -1989,7 +1989,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       use:
       - GGUF K-quants, I-quants and dynamic per-tensor mixes;
       - MXFP4, NVFP4, MXFP8 and FP8;
-      - AWQ and GPTQ ([native importer support for AWQ, GPTQ and compressed-tensors](experiments/m35-awq-gptq-compressed-tensors-import/README.md));
+      - AWQ and GPTQ ([native importer support for AWQ, GPTQ and compressed-tensors](experiments/m35-awq-gptq-compressed-tensors-import/README.md), [symmetric pack-quantized, static g_idx verification and safe PyTorch zip/pickle reader](experiments/m35-symmetric-pack-and-safe-pickle-import/README.md));
       - MLX affine;
       - EXL3.
 

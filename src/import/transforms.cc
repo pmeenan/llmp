@@ -19,6 +19,7 @@
 #include "format/encoding.h"
 #include "format/layout.h"
 #include "format/tensor_format.h"
+#include "import/checkpoint.h"
 #include "import/error.h"
 
 namespace llmp::import {
@@ -399,6 +400,31 @@ std::expected<std::optional<CopyRun>, Error> HeadPermutationCursor::Next(
   run.bytes = std::min(run.bytes, maximum_bytes);
   next_ += run.bytes;
   return std::optional(run);
+}
+
+std::expected<void, Error> RepackAffinePart(const AffinePackInfo& spec,
+                                            std::span<const std::byte> src,
+                                            std::span<std::byte> dst) {
+  if (spec.group == 0 || spec.k % spec.group != 0) {
+    return Refuse("invalid affine group geometry");
+  }
+  const std::uint64_t G = spec.k / spec.group;
+  if (spec.kind == AffinePackKind::kSymmetricMidpointZeros) {
+    if (spec.bits != 4 && spec.bits != 8) {
+      return std::unexpected(Error{.rule = Rule::kUnsupported,
+                                   .reason = "symmetric midpoint zeros only supports 4 or 8 bits"});
+    }
+    const std::uint64_t expected_src = spec.n * G * spec.scale_bytes;
+    const std::uint64_t expected_dst = spec.n * (((G * spec.bits) + 7) / 8);
+    if (src.size() != expected_src || dst.size() != expected_dst) {
+      return Refuse("invalid buffer sizes for symmetric midpoint zeros");
+    }
+    const std::byte fill_val = (spec.bits == 4) ? std::byte{0x88} : std::byte{0x80};
+    std::fill(dst.begin(), dst.end(), fill_val);
+    return {};
+  }
+  return std::unexpected(Error{.rule = Rule::kUnsupported,
+                               .reason = "unsupported affine pack kind in RepackAffinePart"});
 }
 
 }  // namespace llmp::import

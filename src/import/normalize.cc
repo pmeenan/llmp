@@ -489,7 +489,8 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
       continue;
     if (SemanticTensor(table, tensor.name) || tensor.name.ends_with(".nvfp4_csf_exceptions") ||
         tensor.name.ends_with(".mxfp4_csf_exceptions") || tensor.name.ends_with(".g_idx") ||
-        tensor.name == "g_idx") {
+        tensor.name == "g_idx" || tensor.name.ends_with(".weight_g_idx") ||
+        tensor.name.ends_with(".weight_shape")) {
       inventory.dispositions[ti] = {SourceDispositionKind::kSemantic, 1};
       continue;
     }
@@ -1281,7 +1282,9 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     const bool is_semantic = SemanticTensor(m, tensor.name) ||
                              tensor.name.ends_with(".nvfp4_csf_exceptions") ||
                              tensor.name.ends_with(".mxfp4_csf_exceptions") ||
-                             tensor.name.ends_with(".g_idx") || tensor.name == "g_idx";
+                             tensor.name.ends_with(".g_idx") || tensor.name == "g_idx" ||
+                             tensor.name.ends_with(".weight_g_idx") ||
+                             tensor.name.ends_with(".weight_shape");
     if ((!name && IgnoredTensor(t, tensor.name, static_cast<std::uint32_t>(layers))) ||
         is_semantic) {
       const auto& extent = tensor.extent;
@@ -1533,10 +1536,16 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
       return physical[a.file] != physical[b.file] ? physical[a.file] < physical[b.file]
                                                   : a.offset < b.offset;
     });
+    const auto is_midpoint_zeros = [](const Tensor& t) {
+      return t.affine_pack && t.affine_pack->kind == AffinePackKind::kSymmetricMidpointZeros;
+    };
     for (std::size_t i = 1; i < plan.order_.size(); ++i) {
       const auto& a = plan.routes_[plan.order_[i - 1]].extent;
       const auto& b = plan.routes_[plan.order_[i]].extent;
-      if (physical[a.file] == physical[b.file] && b.offset < a.offset + a.bytes)
+      const auto& ta = plan.source_.tensors[plan.routes_[plan.order_[i - 1]].source_tensor];
+      const auto& tb = plan.source_.tensors[plan.routes_[plan.order_[i]].source_tensor];
+      if (physical[a.file] == physical[b.file] && b.offset < a.offset + a.bytes &&
+          !(a == b && (is_midpoint_zeros(ta) || is_midpoint_zeros(tb))))
         return Bad("spatial source payloads overlap", Rule::kBounds);
     }
     return plan;
@@ -1825,10 +1834,15 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     return physical[a.file] != physical[b.file] ? physical[a.file] < physical[b.file]
                                                 : a.offset < b.offset;
   });
+  const auto is_midpoint_zeros = [](const Tensor& t) {
+    return t.affine_pack && t.affine_pack->kind == AffinePackKind::kSymmetricMidpointZeros;
+  };
   for (std::size_t i = 1; i < names.size(); ++i) {
     const auto& a = input.tensors[names[i - 1]].extent;
     const auto& b = input.tensors[names[i]].extent;
-    if (physical[a.file] == physical[b.file] && b.offset < a.offset + a.bytes)
+    if (physical[a.file] == physical[b.file] && b.offset < a.offset + a.bytes &&
+        !(a == b && (is_midpoint_zeros(input.tensors[names[i - 1]]) ||
+                     is_midpoint_zeros(input.tensors[names[i]]))))
       return Bad("tensor payloads overlap in their physical source file", ItemKind::kTensor,
                  names[i]);
   }

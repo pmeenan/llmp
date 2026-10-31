@@ -24,6 +24,13 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Symmetric `compressed-tensors` `pack-quantized` import (`"symmetric": true`, synthesized midpoint zeros, `.weight_shape` and `.weight_g_idx` companions), GPTQ on-disk static `g_idx` verification, and safe non-executing PyTorch `.pth`/`.pt` ZIP and restricted-pickle reader
+  (`src/import/readers/pytorch_zip.{h,cc}`, `src/import/readers/hf_quant.{h,cc}`, `src/import/readers/safetensors.cc`,
+  `src/import/reader.cc`, `src/import/checkpoint.{h,cc}`, `src/import/transforms.{h,cc}`, `src/import/route.cc`,
+  `src/import/indexed_parts.cc`, `src/import/normalize.cc`, `src/import/writer.cc`, `tests/unit/import_test.cc`):
+  added `AffinePackKind::kSymmetricMidpointZeros` synthesizing midpoint bias rows (`0x88` for 4-bit, `0x80` for 8-bit) for symmetric `pack-quantized` checkpoints (`google/gemma-4-12B-it-qat-w4a16-ct`), fixed `kCompressedPack` row-packed vs column-packed disambiguation when $N \le G$, validated GPTQ `.g_idx` / `.weight_g_idx` static group order on disk (`RedHatAI` and `shuyuej` non-static actorder checkpoints refused with `Rule::kUnsupported`), and added `ParsePytorchZip` / `ReadPytorchZipFile` / `ReadKokoroDirectory` implementing a safe restricted-pickle state machine for `hexgrad/Kokoro-82M` `.pth` and `voices/*.pt` checkpoints (D-009), completing Spike 37
+  ([evidence](docs/experiments/m35-symmetric-pack-and-safe-pickle-import/README.md)).
+
 - M3.5 GGUF pre-tokenizer presets (`glm4`, `glm5`, `chatglm-bpe`, `bailingmoe`, `bailingmoe2`, `llada-moe`, `seed-coder`,
   `laguna`, `ufakzeka`, `kimi-k2`, `tiny_aya`, `cohere2moe`, `afmoe`, `grok-2`), `\p{Han}` / `\P{Han}` CJK script property,
   `\d` / `\D` digit escapes, and non-recursive `(?=(?:\d{3})*\b)` digit-grouping assertion

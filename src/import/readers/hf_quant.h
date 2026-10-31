@@ -100,6 +100,7 @@ struct Quantization {
   std::uint8_t bits = 0;
   std::uint32_t group_size = 0;
   bool zero_point = true;
+  bool symmetric = false;
   bool desc_act = false;
   bool gptq_v2 = false;
   bool operator==(const Quantization&) const = default;
