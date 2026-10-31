@@ -1109,6 +1109,16 @@ Implemented M3.5 plan items for the declarative `nemotron_h` family mapping acro
 - **Verified on x86_64 and `spark-b` (`tests/unit/spec_test.cc`, `tests/unit/import_mlx_normalize_test.cc`):**
   `MappingTest.SynthesizeNemotronHWithMambaAttentionAndMoeLayers`, `ImportMlxNormalizeModelsTest.RealStagedNemotronLightningNormalizesCleanly` (normalizing all 52 layers — 23 Mamba2, 23 MoE, 6 Attention — and all 729 tensors of `TensorFold/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit`), and all 33/33 `MappingTest`, 8/8 `ImportMlxNormalizeTest`, and 35/35 `ImportNormalizeTest` suites passed on x86_64 and `spark-b`.
 
+## EmbeddingGemma 2 assessment, task prefixes, mean pooling and Matryoshka normalization (2026-10-31, Spike 47)
+
+Implemented M3.5 plan item "EmbeddingGemma 2 research addition" (`docs/plan.md` lines 2012–2018, `docs/m35-families.md` lines 78–106; Spike 47; `docs/decisions.md` D-042, D-044) ([details](experiments/m35-embeddinggemma2-assessment/README.md), prospective protocol `/tmp/protocol-m35-embeddinggemma2-and-pooling.md`, SHA-256 `2c8b2722f397bc54ccfb39a0d2f66db5a6b0414b2f151491a6ec079cef0e31fe`):
+- **Checkpoint Audit & Metadata Verification (`src/model/embedding_pipeline.{h,cc}`):**
+  Inspected and verified `google/embeddinggemma-2@914f7f89142e33e77833254d9c9b90c3cef7303b` (`apache-2.0`), resolving the `sliding_window: 512` 5:1 hybrid schedule (`layers 5, 11, 17, 23` full attention with `head_dim = 512, num_key_value_heads = 1, rope_theta = 1000000.0`; 20 sliding layers with `head_dim = 256, num_attention_heads = 4, num_key_value_heads = 2, rope_theta = 10000.0`), `gemma4_vision` 16-layer ViT (`280` output tokens, `[512, 768]` projection), `gemma4_audio` 12-layer Conformer (`[512, 1536]` projection), and `[12288, 512]` PLE projection.
+- **SentenceTransformers Embedding Pipeline Adapter (`src/model/embedding_pipeline.{h,cc}`, `src/model/CMakeLists.txt`):**
+  Implemented `ResolveEmbeddingTaskPrefix` (all 20 named SentenceTransformers tasks plus custom document title formatting), `MeanPoolHiddenStates`, `ProjectMeanPooledEmbedding` (`[768, 512]`), `TruncateAndNormalizeEmbedding` across Matryoshka dimensions (`768, 512, 256, 128`), and `CosineSimilarity`.
+- **Verified in unit and real checkpoint tests (`tests/unit/embedding_pipeline_test.cc`):**
+  All 7/7 tests in `embedding_pipeline_test` passed, including verification against the archived `config.json` and `model.safetensors` header on `/mnt/llm`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

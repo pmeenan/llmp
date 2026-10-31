@@ -2009,13 +2009,21 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       safetensors and MLX containers, verified on the staged
       `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit` checkpoint
       ([results](experiments/m35-nemotron-h-mapping/README.md)).
-- [ ] **EmbeddingGemma 2 research addition** (owner, 2026-10-06): add
+- [x] **EmbeddingGemma 2 research addition** (owner, 2026-10-06): add
       Google's newly released multimodal embedding checkpoint to the
       [candidate list](m35-families.md#owner-requested-research-addition-embeddinggemma-2).
       Select the actual checkpoint/format and reference, resolve source metadata,
       and assess native embedding outputs, media, batching and API qualification.
       Listing does not adopt a runtime path or change D-042's M10 embedding API
       schedule or D-044's generic-pooling deferral.
+      **Done (2026-10-31, Spike 47):** verified
+      `google/embeddinggemma-2@914f7f89142e33e77833254d9c9b90c3cef7303b`
+      (`apache-2.0`, 5:1 sliding/full schedule with `sliding_window: 512`,
+      `gemma4_vision` 280-token ViT, `gemma4_audio` Conformer, and PLE) and
+      implemented `src/model/embedding_pipeline.{h,cc}` for 20-task SentenceTransformers
+      prefix resolution, masked mean pooling, `[768, 512]` linear projection, and
+      Matryoshka (`128, 256, 512, 768`) L2 normalization
+      ([assessment](experiments/m35-embeddinggemma2-assessment/README.md)).
 - [ ] **Legacy-tier features** (the owner, 2026-09-29): list the older
       generations' features that are not subsets of the covered ones
       (Gemma 2, Phi-3.5, Mistral 7B, Command R7B, Llama 3.2 and others),
