@@ -18,6 +18,7 @@
 #include "base/report.h"
 #include "base/sha256.h"
 #include "base/sha256_internal.h"
+#include "base/xxh3.h"
 
 namespace {
 
@@ -216,6 +217,79 @@ TEST(Sha256, IncrementalCopiesAndPaddingMatchScalarAcrossEverySplit) {
         EXPECT_EQ(prefix.Finish(), expected) << length << " " << offset << " " << split;
         EXPECT_EQ(checkpoint.Finish(), expected) << length << " " << offset << " " << split;
       }
+    }
+  }
+}
+
+TEST(Xxh3, MatchesOfficialTestVectorsAcrossAllLengthTiers) {
+  std::vector<std::uint8_t> data(4096);
+  for (std::size_t i = 0; i < data.size(); ++i) {
+    data[i] = static_cast<std::uint8_t>(i * 2654435761U);
+  }
+
+  struct Vector {
+    std::size_t len;
+    std::uint64_t h64;
+    std::string_view hex128;
+  };
+
+  const std::vector<Vector> test_vectors = {
+      {0, 0x2d06800538d394c2ULL, "99aa06d3014798d86001c324468d497f"},
+      {1, 0xc44bdff4074eecdbULL, "a6cd5e9392000f6ac44bdff4074eecdb"},
+      {2, 0xb857861c985443c3ULL, "885b26d8c1deb1cbb857861c985443c3"},
+      {3, 0xe7a0b893acc4c816ULL, "47e1b9edc67a36c4e7a0b893acc4c816"},
+      {4, 0x6dfdaf466aba9921ULL, "fc2c597f483b5db02c62df96ca425cbf"},
+      {8, 0x2750a284f571fd64ULL, "4302ee0e0d2fa3b236e456cd78ea167c"},
+      {9, 0x0096478f0ea7546cULL, "bc763ae76e553fd5aa8b635adbdf130a"},
+      {16, 0x549372e2d807a4d7ULL, "6f0a46180222d72a9f42eaf00655d70d"},
+      {17, 0x102159dcd91c46edULL, "815a637ae7c9077ff4693a1ce6a2d568"},
+      {64, 0x4850eb2c223669c8ULL, "982015b40cdcc0bd8dcac0a3040ca7cc"},
+      {128, 0x7d7621117bd16302ULL, "728962de1927fe8405303d4ea82a9a8a"},
+      {129, 0xb8c9e51cf6d3cc26ULL, "e20e5119511882ddaf306c5820d7e038"},
+      {240, 0x07049e1af92dea00ULL, "bdc817a2ac5c3aba9312983d19816002"},
+      {241, 0xa1c346f69bc74726ULL, "0ab7c6eca9511744a1c346f69bc74726"},
+      {1024, 0x254cff95981830a8ULL, "4a0c3500bb63da8c254cff95981830a8"},
+      {2048, 0x84edd8304ea758aeULL, "3bdc2bd51a4676d984edd8304ea758ae"},
+      {4096, 0x5667cd2f59106bffULL, "973b17278ca5de915667cd2f59106bff"},
+  };
+
+  for (const auto& tv : test_vectors) {
+    const auto span = std::as_bytes(std::span(data.data(), tv.len));
+    EXPECT_EQ(llmp::base::Xxh3_64(span), tv.h64) << "len=" << tv.len;
+    const auto digest = llmp::base::Xxh3_128(span);
+    EXPECT_EQ(llmp::base::ToHex(digest), tv.hex128) << "len=" << tv.len;
+  }
+}
+
+TEST(Xxh3, StreamingMatchesOneShotAcrossChunkBoundaries) {
+  std::vector<std::uint8_t> data(4096);
+  for (std::size_t i = 0; i < data.size(); ++i) {
+    data[i] = static_cast<std::uint8_t>(i * 2654435761U);
+  }
+
+  const std::vector<std::size_t> chunk_sizes = {1, 7, 16, 63, 64, 65, 240, 241, 1024};
+  const std::vector<std::size_t> test_lengths = {
+      0,   1,   2,   3,   4,   8,   9,   15,  16,  17,  31,  32,   33,   63,   64,   65,
+      127, 128, 129, 239, 240, 241, 255, 256, 257, 511, 512, 1023, 1024, 1025, 2048, 4096};
+
+  for (std::size_t chunk : chunk_sizes) {
+    for (std::size_t len : test_lengths) {
+      const auto full_span = std::as_bytes(std::span(data.data(), len));
+      const auto expected_64 = llmp::base::Xxh3_64(full_span);
+      const auto expected_128 = llmp::base::Xxh3_128(full_span);
+
+      llmp::base::Xxh3 s64;
+      llmp::base::Xxh3 s128;
+      std::size_t offset = 0;
+      while (offset < len) {
+        std::size_t take = std::min(chunk, len - offset);
+        const auto chunk_span = std::as_bytes(std::span(data.data() + offset, take));
+        s64.Update(chunk_span);
+        s128.Update(chunk_span);
+        offset += take;
+      }
+      EXPECT_EQ(s64.Finish64(), expected_64) << "chunk=" << chunk << " len=" << len;
+      EXPECT_EQ(s128.Finish(), expected_128) << "chunk=" << chunk << " len=" << len;
     }
   }
 }

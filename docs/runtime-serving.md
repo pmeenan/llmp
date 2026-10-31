@@ -1157,7 +1157,7 @@ named by its artifact's ID.
 **The record** (`runtime/kept_record.h`, format version 2, D-112) is
 strict JSON, written whole (a temporary file synced and renamed over it,
 only if it is still the file written, the directory synced) and ending
-with the SHA-256 of everything before it. It names a file a stage
+with the XXH3-128 of everything before it. It names a file a stage
 (`stages`), and its extents' and checkpoint ranges' `region` is the stage;
 its layout is `model::KeptLayoutId` (the spec bound to its artifacts and
 every stage's layout). Version 1 (the retired M3 runners' one spill file a
@@ -1171,10 +1171,10 @@ fields:
 | `build` | the version, commit, SDK, target and the executable file's device, inode, inode generation, size and modification time | not this build's (another build, or this one rebuilt or reinstalled) |
 | `artifact`, `drafter`, `layout` | the model's artifact and drafter IDs; `model::KeptLayoutId` | not this model's or layout's (a changed context is another layout) |
 | `slot`, `stages` (each `file`, `device`, `inode`, `generation`, `file_bytes`) | the slot, and each stage's spill file's name, identity and size (its region's bytes) | another slot's or stage's, or not the file it names, or another size |
-| `extents` | each used extent (stage, index) with the SHA-256 of its 2 MiB in its stage's file | outside its region or layout, out of order, none, or a digest the file does not match |
+| `extents` | each used extent (stage, index) with the XXH3-128 of its 2 MiB in its stage's file | outside its region or layout, out of order, none, or a digest the file does not match |
 | `tokens`, `cursor`, `decoding`, `used_unix_ms` | every token the state has seen, the speculation cursor and adaptive draft depth that go with it (its relative cost is the machine's calibration's now, D-103, never a reason to refuse), and the last use (wall clock) | a token outside the vocabulary, more than the context, a draft depth of another maximum, or past `retention_hours` (a last use after now, a clock ahead then or behind now, is read as now: the digests guard the content, and `llmp.service` starts after `time-sync.target`) |
-| `checkpoints` | each turn checkpoint: its file and identity, position, creation, pages, footprint, cursor, draft depth and each page's SHA-256 | (that checkpoint alone is left out) |
-| `digest` | the SHA-256 of the record before it | the record cut short or edited |
+| `checkpoints` | each turn checkpoint: its file and identity, position, creation, pages, footprint, cursor, draft depth and each page's XXH3-128 | (that checkpoint alone is left out) |
+| `digest` | the XXH3-128 of the record before it | the record cut short or edited |
 
 A record exists only while its slot's state is wholly on disk and nothing
 has written the file since: the driver removes it before anything may

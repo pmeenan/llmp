@@ -1696,6 +1696,14 @@ permission check this replaces was the only defence D-105 relied on
 against someone with the runtime user's access (above); that is now the
 machine owner's filesystem access control.
 
+**Amended 2026-10-31 (M3.5, XXH3 integrity digests).** Extent, checkpoint-page,
+and record digests in `llmp-kept-conversation` (`src/runtime/kept_record.h`)
+and turn-checkpoint staging verification (`src/engine/checkpoint_file.cc`) use
+128-bit XXH3 (`base::Xxh3_128`, 32 lowercase hexadecimal characters) instead of
+SHA-256, computed inline with turn-checkpoint writes and verified before branch
+mutation on restore ([evidence](experiments/m35-xxh3-integrity/README.md)).
+Prepared artifacts retain SHA-256 under D-054.
+
 **Reopen if** adoption's hashing costs a start too much on large states
 (then keep per-extent digests incrementally), an upgrade must keep
 conversations (then a cross-version reader), or shared-prefix entries

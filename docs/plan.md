@@ -1079,7 +1079,7 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
       prepared once in shared scratch is lost on re-backing); and
       concurrent lanes (T15) get delay-injection stress. Foundation
       complete 2026-10-31 ([evidence and tests](experiments/m35-quality-tripwires/README.md)).
-- [ ] **Small serving items from Flare** (owner, 2026-10-20,
+- [x] **Small serving items from Flare** (owner, 2026-10-20,
       [assessment](flare-assessment.md#11-smaller-items)):
       - [x] sampling defaults recorded at import from the model card for
         artifacts whose checkpoint carries none. The original Qwen3.8 NVFP4
@@ -1090,11 +1090,11 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
         defaults, since agent clients omit them; temperature 0 stays greedy and
         requests are never clamped
         ([evidence and tests](experiments/m35-model-card-sampling/README.md));
-      - XXH3 (BSD-2, source-locked) instead of SHA-256 for spill and
-        checkpoint integrity, hashed inline with the write (owner-only
-        files, torn or corrupt data, not an adversary; artifacts keep
-        SHA-256 under D-054), amending D-105's record format when it lands;
-      - registered io_uring buffers on the host-VMM landing zone, and
+      - [x] XXH3 (BSD-2) inline in the spill and checkpoint paths for
+        integrity hashing (`src/engine/checkpoint_file.cc`), keeping SHA-256
+        on artifact manifests and shards (D-054), amending D-105's record format
+        ([protocol and tests](experiments/m35-xxh3-integrity/README.md));
+      - [x] registered io_uring buffers on the host-VMM landing zone, and
         bounded batched copies on a low-priority stream for spills
         ([evidence and tests](experiments/m35-uring-fixed-spill-stream/README.md));
 - [x] **Seven-day retention default** (owner, 2026-10-20; D-055 as

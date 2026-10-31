@@ -1050,7 +1050,7 @@ void Llm::KeepBranch(Branch& branch) {
                              .footprint = KeptRanges(c.footprint),
                              .cursor = c.cursor,
                              .decoding = {words.begin(), words.end()},
-                             .digests = {}});
+                             .digests = {c.file.digests().begin(), c.file.digests().end()}});
   }
   kept_.keeper->Keep(kept_.model, std::move(r), std::move(token_charge));
 }
@@ -1148,7 +1148,7 @@ Status Llm::Adopt(Branch& branch, kept::Record& record, MemoryCharge& token_char
       continue;
     }
     auto file = engine::CheckpointFile::Adopt(kept_.directory, c.file, LiveRanges(c.ranges),
-                                              serving_support::FileIdentityOf(c.id));
+                                              serving_support::FileIdentityOf(c.id), c.digests);
     if (!file) {
       Say(std::format("{}: a kept turn checkpoint at {} tokens was left out: {}", name(),
                       c.position, file.error()));

@@ -18,20 +18,20 @@
 // (`conversations/<artifact>/`, created 0700; every file created 0600,
 // D-014; ones found are used, D-105 as amended). It is
 // strict JSON, written whole and atomically (a temporary file renamed over
-// it), and ends with the SHA-256 of everything before it, so a record cut
+// it), and ends with the XXH3-128 of everything before it, so a record cut
 // short or edited is refused:
 //
 //   {"format":"llmp-kept-conversation","version":2,
 //    "build":B,"artifact":A,"drafter":D,"layout":L,"slot":N,
 //    "stages":[{"file":F,"device":N,"inode":N,"generation":N|null,
 //      "file_bytes":N},...],
-//    "extents":[[stage,index,"sha256"],...],
+//    "extents":[[stage,index,"xxh3"],...],
 //    "tokens":[N,...],"cursor":N,"decoding":["hex64",...],"used_unix_ms":N,
 //    "checkpoints":[{"file":F,"device":N,"inode":N,"generation":N|null,
 //      "file_bytes":N,"position":N,"created_unix_ms":N,
 //      "ranges":[[stage,offset,bytes],...],"footprint":[[...],...],
-//      "cursor":N,"decoding":["hex64",...],"digests":["sha256",...]},...],
-//    "digest":"sha256"}
+//      "cursor":N,"decoding":["hex64",...],"digests":["xxh3",...]},...],
+//    "digest":"xxh3"}
 //
 //   (checkpoint ranges and footprints name the stage as their region; each
 //   stage's file holds that stage's region alone, so its region's bytes
@@ -45,7 +45,7 @@
 //   have written itself.
 // - The state: each spill file (its device, inode and inode generation,
 //   and size: the very file the record was made for) and the 2 MiB
-//   extents of its regions the conversation used, each with its SHA-256 as
+//   extents of its regions the conversation used, each with its XXH3-128 as
 //   the file held it.
 // - The conversation: every token the state has seen, the speculation
 //   cursor and adaptive draft depth that go with it, and when it was last
@@ -69,7 +69,7 @@
 #include <string_view>
 #include <vector>
 
-#include "base/sha256.h"
+#include "base/xxh3.h"
 #include "config/storage_roles.h"
 
 namespace llmp::runtime {
@@ -100,7 +100,7 @@ inline constexpr std::size_t kMostRecordBytes = std::size_t{64} << 20U;
 // conversation keeps no more.
 inline constexpr std::size_t kMostCheckpoints = 64;
 
-using Digest = base::Sha256Digest;
+using Digest = base::Xxh3Digest;
 
 struct FileId {
   std::uint64_t device = 0;

@@ -40,7 +40,7 @@
 #include <utility>
 #include <vector>
 
-#include "base/sha256.h"
+#include "base/xxh3.h"
 #include "platform/direct_io.h"
 #include "platform/files.h"
 #include "platform/kept_files.h"
@@ -548,8 +548,8 @@ TEST(KeptRecord, ATamperedOrCutRecordIsRefused) {
       digest_edited[digest_edited.size() - 4] == 'a' ? 'b' : 'a';
   EXPECT_FALSE(kept::Decode(digest_edited).has_value());
   // A field added, with a digest made to match: refused as not the format.
-  std::string body = text.substr(0, text.size() - 77) + R"(,"extra":1})";
-  const std::string digest = llmp::base::ToHex(llmp::base::Sha256().Update(body).Finish());
+  std::string body = text.substr(0, text.size() - 45) + R"(,"extra":1})";
+  const std::string digest = llmp::base::ToHex(llmp::base::Xxh3_128(body));
   body.pop_back();
   body += R"(,"digest":")" + digest + R"("})";
   auto extra = kept::Decode(body);
@@ -855,7 +855,7 @@ TEST(StateKeeper, AdoptionEmptiesWhatTheRecordDoesNotList) {
   ASSERT_EQ(llmp::runtime::EmptyUnlisted(model.fd, r), "");
   const auto after = hash(all);
   const std::vector<std::byte> zeros(kExtent);
-  const auto zero = llmp::base::Sha256().Update(std::span<const std::byte>(zeros)).Finish();
+  const auto zero = llmp::base::Xxh3_128(std::span<const std::byte>(zeros));
   EXPECT_EQ(after[0], before[0]);
   EXPECT_EQ(after[1], std::optional(zero));
   EXPECT_EQ(after[2], before[2]);
@@ -1148,9 +1148,9 @@ kept::Expected ExpectStages(const kept::Record& r) {
 
 // A record's text without its digest, and that text sealed with a digest
 // that matches it (a forger's, so only the format's own checks refuse it).
-std::string Unsealed(const std::string& text) { return text.substr(0, text.size() - 77) + "}"; }
+std::string Unsealed(const std::string& text) { return text.substr(0, text.size() - 45) + "}"; }
 std::string Sealed(std::string body) {
-  const std::string digest = llmp::base::ToHex(llmp::base::Sha256().Update(body).Finish());
+  const std::string digest = llmp::base::ToHex(llmp::base::Xxh3_128(body));
   body.pop_back();
   return body + R"(,"digest":")" + digest + R"("})";
 }
@@ -1356,7 +1356,7 @@ TEST(StateKeeperStages, AStageRecordDescribesEachFileExactly) {
   // Adoption empties each file's unlisted extents: the drafter's first.
   ASSERT_EQ(llmp::runtime::EmptyUnlisted(model.fd, *written), "");
   const std::vector<std::byte> zeros(kExtent);
-  const auto zero = llmp::base::Sha256().Update(std::span<const std::byte>(zeros)).Finish();
+  const auto zero = llmp::base::Xxh3_128(std::span<const std::byte>(zeros));
   EXPECT_EQ(digests_of("slot-1.state", both), target_digests);
   const auto after = digests_of("slot-1.stage-1.state", both);
   EXPECT_EQ(after[0], std::optional(zero));
@@ -1384,9 +1384,9 @@ constexpr std::string_view kVersionOneSample =
     R"("layout":"deepseek4-state/1;context=8704;dspark=1;window=ring;regions=t:1:2","slot":2,)"
     R"("file":"slot-2.state","device":66306,"inode":1234567,"generation":99,)"
     R"("file_bytes":12582912,"regions":[8388608,4194304],)"
-    R"("extents":[[0,0,"0000000000000000000000000000000000000000000000000000000000000000"],)"
-    R"([0,1,"ab00000000000000000000000000000000000000000000000000000000000000"],)"
-    R"([1,0,"0000000000000000000000000000000000000000000000000000000000000000"]],)"
+    R"("extents":[[0,0,"00000000000000000000000000000000"],)"
+    R"([0,1,"ab000000000000000000000000000000"],)"
+    R"([1,0,"00000000000000000000000000000000"]],)"
     R"("tokens":[1,2,3,100,200,7],"cursor":1,)"
     R"("decoding":["0000000000000003","0000000000000002","0000000000000003",)"
     R"("3ff28f5c28f5c28f","0000000000000000","0000000000000000","0000000000000000",)"
@@ -1398,8 +1398,8 @@ constexpr std::string_view kVersionOneSample =
     R"("decoding":["0000000000000003","0000000000000002","0000000000000003",)"
     R"("3ff28f5c28f5c28f","0000000000000000","0000000000000000","0000000000000000",)"
     R"("0000000000000005","4000000000000000","0000000000000009","0000000000000000"],)"
-    R"("digests":["0000000000000000000000000000000000000000000000000000000000000000"]}],)"
-    R"("digest":"170901a370c09a1b9cb691ef8ed0b4cf339c2bda4f88579fa4aabd7246b87ba6"})";
+    R"("digests":["00000000000000000000000000000000"]}],)"
+    R"("digest":"d09899f6c0bb9070441683af1d670a99"})";
 
 // `text` with its first `from` replaced by `to`, sealed again.
 std::string Forged(const std::string& text, std::string_view from, std::string_view to) {
@@ -1661,8 +1661,7 @@ TEST(StateKeeperStages, ARecordWhoseStageFilesAreNotThereIsNeverKeptOrAdopted) {
   EXPECT_NE(llmp::runtime::EmptyUnlisted(model.fd, *written), "");
   EXPECT_EQ(second_extent(), before);
   const std::vector<std::byte> zeros(kExtent);
-  EXPECT_NE(before,
-            std::optional(llmp::base::Sha256().Update(std::span<const std::byte>(zeros)).Finish()));
+  EXPECT_NE(before, std::optional(llmp::base::Xxh3_128(std::span<const std::byte>(zeros))));
   // An extent naming a stage past the record's files: refused before any
   // file is read.
   kept::Record past = *written;

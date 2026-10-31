@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "base/xxh3.h"
 #include "engine/live_state.h"
 #include "platform/kept_files.h"
 
@@ -83,9 +84,9 @@ class CheckpointFile {
   // file beneath `dir`, which its record validated, holding `ranges`. It
   // must still be `expected` (the file the record names): another put in
   // the name's place since is refused.
-  static std::expected<CheckpointFile, std::string> Adopt(int dir, std::string name,
-                                                          std::vector<Range> ranges,
-                                                          const platform::FileIdentity& expected);
+  static std::expected<CheckpointFile, std::string> Adopt(
+      int dir, std::string name, std::vector<Range> ranges, const platform::FileIdentity& expected,
+      std::vector<base::Xxh3Digest> digests = {});
   // The named file's name and identity (none while unnamed), and its size.
   const std::string& name() const { return name_; }
   const std::optional<platform::FileIdentity>& identity() const { return identity_; }
@@ -100,6 +101,7 @@ class CheckpointFile {
                                                  const Continue& go_on = {}) const;
   std::uint64_t bytes() const { return bytes_; }
   const std::vector<Range>& ranges() const { return ranges_; }
+  std::span<const base::Xxh3Digest> digests() const { return digests_; }
 
  private:
   // Closes the file, and removes a named one unless preserved.
@@ -108,6 +110,7 @@ class CheckpointFile {
   int fd_ = -1;
   std::uint64_t bytes_ = 0;  // logical payload, excluding file alignment padding
   std::vector<Range> ranges_;
+  std::vector<base::Xxh3Digest> digests_;
   int dir_ = -1;  // a named file's directory (not owned)
   std::string name_;
   std::optional<platform::FileIdentity> identity_;

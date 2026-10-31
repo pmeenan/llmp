@@ -758,6 +758,22 @@ SHA-256 `296532da8f535e49c5d7102045206ebb611c24ab73d3c7cf23ec4553debc486f`):
   device fence (`coalesced_operations() > coalesced_batches()`).
 - All unit suites pass on the workstation and on `spark-b`.
 
+## Inline XXH3 integrity hashing in spill and checkpoint paths (2026-10-31)
+
+Implemented XXH3-128 inline integrity hashing in conversation spill and checkpoint paths
+([details](experiments/m35-xxh3-integrity/README.md), prospective protocol
+`/tmp/protocol-m35-xxh3-integrity.md`, SHA-256 `a8e2e2aca6aaa158d1a6df3e696bba9bcd0d8c42e26bfb6c2231f6a21382c873`):
+- `base::Xxh3` (`src/base/xxh3.h`, `src/base/xxh3.cc`): pure C++23 implementation of XXH3
+  (64-bit and 128-bit variants, one-shot and streaming `Xxh3`) passing official xxHash test
+  vectors across all length tiers (`0..16`, `17..128`, `129..240`, `>240`) and arbitrary chunk boundaries.
+- Turn checkpoint inline hashing and verification (`src/engine/checkpoint_file.h`, `src/engine/checkpoint_file.cc`):
+  `CheckpointFile::Capture` computes XXH3-128 page digests inline over staging memory before writing each page;
+  `CheckpointFile::Restore` verifies each page's digest before mutation/copy, distinguishing corrupt page 0
+  (`invalid_state == false`) from later corrupt pages (`invalid_state == true`); `Adopt` preserves and verifies digests.
+- Kept records and state keeper (`src/runtime/kept_record.h`, `src/runtime/kept_record.cc`, `src/runtime/state_keeper.cc`):
+  `kept::Digest` switched to `base::Xxh3Digest` (16 bytes, 32 hex chars), and `StateKeeper::Hash` reuses inline checkpoint
+  digests without disk re-reading.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

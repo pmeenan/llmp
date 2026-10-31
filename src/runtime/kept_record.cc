@@ -22,7 +22,7 @@
 #include <vector>
 
 #include "base/json.h"
-#include "base/sha256.h"
+#include "base/xxh3.h"
 #include "platform/files.h"
 #include "runtime/intake_limits.h"
 
@@ -186,7 +186,7 @@ std::expected<std::string, std::string> GetString(json::Value value, std::string
 }
 
 std::optional<Digest> ParseDigest(std::string_view hex) {
-  if (hex.size() != 64) {
+  if (hex.size() != 32) {
     return std::nullopt;
   }
   Digest digest{};
@@ -208,7 +208,7 @@ std::optional<Digest> ParseDigest(std::string_view hex) {
 std::expected<Digest, std::string> GetDigest(json::Value value, std::string_view what) {
   const auto digest = value.is_string() ? ParseDigest(value.string()) : std::nullopt;
   if (!digest) {
-    return Bad(std::format("{} is not a SHA-256 in lower-case hexadecimal", what));
+    return Bad(std::format("{} is not an XXH3-128 in lower-case hexadecimal", what));
   }
   return *digest;
 }
@@ -329,8 +329,8 @@ std::expected<Checkpoint, std::string> GetCheckpoint(json::Value value) {
 }
 
 constexpr std::string_view kDigestKey = R"(,"digest":")";
-// The suffix: the digest's key, 64 digits, its quote and the brace.
-constexpr std::size_t kSuffixBytes = kDigestKey.size() + 64 + 2;
+// The suffix: the digest's key, 32 digits, its quote and the brace.
+constexpr std::size_t kSuffixBytes = kDigestKey.size() + 32 + 2;
 
 bool Overflows(std::uint64_t a, std::uint64_t b) {
   return a > std::numeric_limits<std::uint64_t>::max() - b;
@@ -500,7 +500,7 @@ std::string Encode(const Record& r) {
   }
   out += "]}";
   // The digest of the record without it, then the record with it.
-  const std::string digest = Hex(base::Sha256().Update(out).Finish());
+  const std::string digest = Hex(base::Xxh3_128(out));
   out.pop_back();
   out += kDigestKey;
   out += digest;
@@ -518,13 +518,13 @@ std::expected<Record, std::string> Decode(std::string_view text, RequestMemory* 
       !text.ends_with("\"}")) {
     return Bad("it does not end with its digest");
   }
-  const auto digest = ParseDigest(text.substr(text.size() - 66, 64));
+  const auto digest = ParseDigest(text.substr(text.size() - 34, 32));
   if (!digest) {
-    return Bad("its digest is not a SHA-256");
+    return Bad("its digest is not an XXH3-128");
   }
   std::string body(text.substr(0, text.size() - kSuffixBytes));
   body += '}';
-  if (base::Sha256().Update(body).Finish() != *digest) {
+  if (base::Xxh3_128(body) != *digest) {
     return Bad("its digest does not match its contents (cut short or changed)");
   }
   json::Limits limits;

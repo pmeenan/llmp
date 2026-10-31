@@ -24,6 +24,13 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Fast XXH3-128 integrity hashing (`base::Xxh3`) in conversation spill and
+  turn-checkpoint paths, computing page digests inline with direct-I/O staging
+  transfers in `CheckpointFile::Capture`, verifying before state mutation in
+  `CheckpointFile::Restore`, and storing 32-hex digests in kept conversation
+  records without disk re-reading in `StateKeeper::Hash`
+  ([evidence](docs/experiments/m35-xxh3-integrity/README.md)).
+
 - Registered `io_uring` buffers on the host-VMM landing zone and bounded
   batched copies on a low-priority stream for write-back spills
   ([evidence](docs/experiments/m35-uring-fixed-spill-stream/README.md)).

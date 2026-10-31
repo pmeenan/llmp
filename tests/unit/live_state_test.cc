@@ -3,6 +3,7 @@
 
 #include "engine/live_state.h"
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
 
@@ -24,6 +25,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "base/xxh3.h"
 #include "engine/checkpoint_file.h"
 #include "engine/paged_node.h"
 #include "engine/runner_memory.h"
@@ -1154,6 +1156,98 @@ TEST_F(LiveStateTest, RestoreCancellationReportsWhetherTheBranchNeedsClearing) {
   copied = 0;
   ASSERT_TRUE(checkpoint->Restore(node_, prepare, copy));
   EXPECT_EQ(copied, 2);  // the immutable checkpoint remains usable
+}
+
+TEST_F(LiveStateTest, CheckpointCaptureHashesInlineAndRestoreRefusesCorruptPages) {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): test environment is immutable
+  const auto directory =
+      std::filesystem::path(std::getenv("LLMP_TEST_SCRATCH")) / "checkpoint-corrupt-pages";
+  std::filesystem::create_directories(directory);
+  int dir_fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  ASSERT_GE(dir_fd, 0);
+
+  const std::array<en::LiveState::Range, 2> ranges = {
+      en::LiveState::Range{.region = 0, .offset = 0, .bytes = 4096},
+      en::LiveState::Range{.region = 0, .offset = 2097152, .bytes = 4096},
+  };
+  const std::string name = "slot-1.turn-1.state";
+  en::CheckpointFile::Place place{
+      .directory = directory,
+      .dir = dir_fd,
+      .name = name,
+  };
+
+  std::vector<std::vector<std::byte>> page_contents(2);
+  page_contents[0].resize(4096, std::byte{0x42});
+  page_contents[1].resize(4096, std::byte{0x73});
+
+  auto checkpoint =
+      en::CheckpointFile::Capture(node_, place, ranges,
+                                  [&](void* host, std::span<const en::LiveState::Range> r,
+                                      en::LiveState::CopyRetirement*) -> en::Status {
+                                    const std::size_t idx = (r[0].offset == 0) ? 0 : 1;
+                                    std::memcpy(host, page_contents[idx].data(), 4096);
+                                    return {};
+                                  });
+  ASSERT_TRUE(checkpoint);
+  ASSERT_EQ(checkpoint->digests().size(), 2U);
+  EXPECT_EQ(checkpoint->digests()[0], llmp::base::Xxh3_128(page_contents[0]));
+  EXPECT_EQ(checkpoint->digests()[1], llmp::base::Xxh3_128(page_contents[1]));
+
+  const std::filesystem::path file_path = directory / name;
+  const auto mutate_byte = [&](std::uint64_t offset, std::uint8_t byte) {
+    int fd = ::open(file_path.c_str(), O_WRONLY | O_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(::pwrite(fd, &byte, 1, static_cast<off_t>(offset)), 1);
+    ::close(fd);
+  };
+
+  // 1. Corrupt byte 0 of page 0 on disk.
+  mutate_byte(0, 0x99);
+  bool prepared = false;
+  std::size_t copied = 0;
+  const auto prepare = [&]() -> en::Status {
+    prepared = true;
+    return {};
+  };
+  const auto copy = [&](void*, std::span<const en::LiveState::Range>,
+                        en::LiveState::CopyRetirement*) -> en::Status {
+    ++copied;
+    return {};
+  };
+
+  auto res0 = checkpoint->Restore(node_, prepare, copy);
+  ASSERT_FALSE(res0);
+  EXPECT_FALSE(res0.error().invalid_state);
+  EXPECT_FALSE(prepared);
+  EXPECT_EQ(copied, 0U);
+
+  // Restore page 0 byte.
+  mutate_byte(0, 0x42);
+
+  // 2. Corrupt byte 0 of page 1 on disk (offset 4096).
+  mutate_byte(4096, 0x99);
+  prepared = false;
+  copied = 0;
+
+  auto res1 = checkpoint->Restore(node_, prepare, copy);
+  ASSERT_FALSE(res1);
+  EXPECT_TRUE(res1.error().invalid_state);
+  EXPECT_TRUE(prepared);
+  EXPECT_EQ(copied, 1U);
+
+  // Restore page 1 byte.
+  mutate_byte(4096, 0x73);
+  prepared = false;
+  copied = 0;
+
+  auto res2 = checkpoint->Restore(node_, prepare, copy);
+  ASSERT_TRUE(res2);
+  EXPECT_TRUE(prepared);
+  EXPECT_EQ(copied, 2U);
+
+  ::close(dir_fd);
+  std::filesystem::remove_all(directory);
 }
 
 class CheckpointCapacityStateTest : public LiveStateTest {

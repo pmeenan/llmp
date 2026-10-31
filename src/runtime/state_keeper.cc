@@ -23,7 +23,7 @@
 #include <utility>
 #include <vector>
 
-#include "base/sha256.h"
+#include "base/xxh3.h"
 #include "platform/direct_io.h"
 #include "platform/kept_files.h"
 
@@ -75,7 +75,7 @@ std::vector<std::optional<kept::Digest>> HashPlaces(int fd, std::span<const kept
       if (!platform::TransferDirectFile(fd, place.offset, bytes, false)) {
         continue;
       }
-      digests[i] = base::Sha256().Update(bytes).Finish();
+      digests[i] = base::Xxh3_128(bytes);
       if (hashed != nullptr) {
         hashed->fetch_add(place.bytes, std::memory_order_relaxed);
       }
@@ -417,6 +417,18 @@ bool StateKeeper::Hash(Job& job, std::uint64_t seen, const std::stop_token& stop
       continue;
     }
     const std::vector<kept::Place> places = kept::CheckpointPlaces(c);
+    const bool inline_digests =
+        c.digests.size() == places.size() &&
+        std::ranges::any_of(c.digests, [](const kept::Digest& d) { return d != kept::Digest{}; });
+    if (inline_digests) {
+      (void)::close(fd);
+      {
+        const std::scoped_lock lock(mutex_);
+        checkpoint_digests_[{job.model, c.file}] = {c.id, c.digests};
+      }
+      checkpoints.push_back(std::move(c));
+      continue;
+    }
     const auto digests = HashPlaces(fd, places, threads_, &hashed_, go_on, true);
     (void)::close(fd);
     c.digests.clear();

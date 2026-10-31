@@ -55,7 +55,7 @@
 
 namespace llmp::runtime {
 
-// The SHA-256 of each place in the open file `fd`, read with direct I/O
+// The XXH3-128 of each place in the open file `fd`, read with direct I/O
 // (each place 4 KiB-aligned and at most kept::kExtentBytes), over at most
 // `threads` threads; none for a place that could not be read whole.
 // `hashed`, if given, counts the bytes as they are hashed (progress).
