@@ -495,13 +495,20 @@ primitive ids). It is deterministic. The steps:
   which the component step source applies per step with `ForStep`; the
   planner holds no family's row gates) and measured ranks per
   device class, as canonical text whose digest is a plan key's input. The
-  product choices default off. `compact_expert_min_rows <n>` sets an alias's
+  bit-identical schedule products (`compact_experts`, `dense_pair`,
+  `pair_experts`, `pair_glu`, `pair_glu_q8`) default on in `ProductPolicy`
+  ([U7c screen](experiments/m35-u7c-schedule-products/README.md)); `no_product
+  <choice>` opts out when a mapping or diagnostic needs to disable one, while
+  `d2r_experts` (non-bit-identical reduction order, rule 11) and `vector_floats`
+  (measured slower on 2,560×512 routers) default off and take `product <choice>`.
+  `compact_expert_min_rows <n>` sets an alias's
   compact-expert crossover (1–65,536 rows). Its historical default is 2,048;
   the directive is omitted at that default, preserving existing canonical
   policy bytes and digests. The planner resolves this bound against the step
-  shape before lowering. DeepSeek mappings select their eligible
-  schedules explicitly; Qwen retains its ordinary product choices. A
-  neighboring attention or routing operation does not enable them.
+  shape before lowering. DeepSeek and DSpark mappings select `product
+  d2r_experts` and `product vector_floats` explicitly; Gemma 4 26B-A4B sets
+  `compact_expert_min_rows 1024` on its MoE rules to match its 1,024-row prompt
+  chunk. A neighboring attention or routing operation does not enable them.
   Existing artifact spec identities are unchanged. Each family's default
   policy text lives in its architecture mapping (`spec::Mapping::policies`),
   selected by source values and the serving context/owner envelope unless an

@@ -1121,8 +1121,13 @@ TEST(MappingTest, Gemma4SpecsFromTheirTablesAndProfiles) {
     const auto unknown = DefaultPolicy(mappings::Gemma4Mapping(), *values, {},
                                        {.architecture = "gemma4", .container = "gguf"});
     ASSERT_TRUE(bounded && envelope && outside && unknown);
+    const std::string_view expected_policy = p.experts != 0 ? "max_decode_rows 16\n"
+                                                              "compact_expert_min_rows 1024\n"
+                                                              "disable owner_padded_reads\n"
+                                                            : "max_decode_rows 16\n"
+                                                              "disable owner_padded_reads\n";
     for (const auto& policy : {*bounded, *envelope, *outside, *unknown})
-      EXPECT_EQ(policy, "max_decode_rows 16\ndisable owner_padded_reads\n");
+      EXPECT_EQ(policy, expected_policy);
     // How serving composes them (M3's Gemma 4 serving): prompts alone with
     // one future planned and none captured; outside, every owner alone.
     for (const Envelope e :

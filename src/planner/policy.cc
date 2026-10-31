@@ -54,14 +54,20 @@ std::optional<E> Named(const std::array<std::string_view, N>& names, std::string
   return static_cast<E>(at - names.begin());
 }
 
+struct ProductEntry {
+  std::string_view name;
+  bool ProductPolicy::* member;
+  bool default_on;
+};
+
 constexpr std::array kProducts{
-    std::pair{"compact_experts", &ProductPolicy::compact_experts},
-    std::pair{"d2r_experts", &ProductPolicy::d2r_experts},
-    std::pair{"dense_pair", &ProductPolicy::dense_pair},
-    std::pair{"pair_experts", &ProductPolicy::pair_experts},
-    std::pair{"pair_glu", &ProductPolicy::pair_glu},
-    std::pair{"pair_glu_q8", &ProductPolicy::pair_glu_q8},
-    std::pair{"vector_floats", &ProductPolicy::vector_floats},
+    ProductEntry{"compact_experts", &ProductPolicy::compact_experts, true},
+    ProductEntry{"d2r_experts", &ProductPolicy::d2r_experts, false},
+    ProductEntry{"dense_pair", &ProductPolicy::dense_pair, true},
+    ProductEntry{"pair_experts", &ProductPolicy::pair_experts, true},
+    ProductEntry{"pair_glu", &ProductPolicy::pair_glu, true},
+    ProductEntry{"pair_glu_q8", &ProductPolicy::pair_glu_q8, true},
+    ProductEntry{"vector_floats", &ProductPolicy::vector_floats, false},
 };
 
 bool Bound(std::uint32_t n) { return n != 0 && n <= kMaxDecodeRowsBound; }
@@ -303,8 +309,12 @@ std::string ToText(const Policy& policy) {
   }
   if (policy.products.compact_expert_min_rows != 2048)
     text += std::format("compact_expert_min_rows {}\n", policy.products.compact_expert_min_rows);
-  for (const auto& [name, member] : kProducts)
-    if (policy.products.*member) text += std::format("product {}\n", name);
+  for (const auto& entry : kProducts)
+    if (!entry.default_on && policy.products.*(entry.member))
+      text += std::format("product {}\n", entry.name);
+  for (const auto& entry : kProducts)
+    if (entry.default_on && !(policy.products.*(entry.member)))
+      text += std::format("no_product {}\n", entry.name);
   for (const auto change : policy.numerical_candidates)
     text += std::format("candidate_numerics {}\n", NumericalChangeName(change));
   for (const std::string& name : policy.enabled) {
@@ -385,9 +395,14 @@ std::expected<Policy, std::string> ParsePolicy(std::string_view text) {
       policy.products.compact_expert_min_rows = *n;
     } else if (w.size() == 2 && w[0] == "product") {
       const auto found =
-          std::ranges::find_if(kProducts, [&](const auto& p) { return p.first == w[1]; });
-      if (found == kProducts.end()) return Error("unknown product policy");
-      policy.products.*(found->second) = true;
+          std::ranges::find_if(kProducts, [&](const auto& p) { return p.name == w[1]; });
+      if (found == kProducts.end() || found->default_on) return Error("unknown product policy");
+      policy.products.*(found->member) = true;
+    } else if (w.size() == 2 && w[0] == "no_product") {
+      const auto found =
+          std::ranges::find_if(kProducts, [&](const auto& p) { return p.name == w[1]; });
+      if (found == kProducts.end() || !found->default_on) return Error("unknown product policy");
+      policy.products.*(found->member) = false;
     } else if (w.size() == 2 && w[0] == "candidate_numerics") {
       bool found = false;
       for (std::uint8_t value = 0;

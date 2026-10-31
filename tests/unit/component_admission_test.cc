@@ -37,6 +37,7 @@
 #include "ir/builder.h"
 #include "kernels/common/lower.h"
 #include "planner/pattern.h"
+#include "planner/policy.h"
 #include "qwen2_exl3_normalization_fixture.h"
 #include "qwen2_gguf_normalization_fixture.h"
 #include "qwen38_fixture.h"
@@ -57,6 +58,7 @@ namespace rt = llmp::runtime;
 namespace sp = llmp::spec;
 namespace fm = llmp::format;
 namespace fam = llmp::test_support::families;
+namespace pl = llmp::planner;
 
 std::array<llmp::artifact::Source, 1> Origins(
     std::string_view name = "gemma-2-2b-it-Q8_0.gguf", std::uint64_t bytes = 2784495456ULL,
@@ -1271,8 +1273,13 @@ TEST_P(NativeGemmaAdmissionTest, ChoosesExactProfileAndEnvelopeRecipeWithoutChec
   ASSERT_TRUE(rule) << (rule ? "" : rule.error());
   EXPECT_EQ(rule->prefill_chunk, gemma3 ? 0U : GetParam() == 26 ? 1024U : 256U);
   EXPECT_EQ(rule->prompts_alone, !gemma3);
-  EXPECT_EQ(rule->text,
-            gemma3 ? "max_decode_rows 16\n" : "max_decode_rows 16\ndisable owner_padded_reads\n");
+  const std::string_view expected_text = gemma3             ? "max_decode_rows 16\n"
+                                         : GetParam() == 26 ? "max_decode_rows 16\n"
+                                                              "disable owner_padded_reads\n"
+                                                              "compact_expert_min_rows 1024\n"
+                                                            : "max_decode_rows 16\n"
+                                                              "disable owner_padded_reads\n";
+  EXPECT_EQ(rule->text, expected_text);
   if (gemma3) {
     EXPECT_TRUE(
         rt::ComponentAdmissionPolicy(model, source, origins, {.context = 4096, .slots = 2}));
@@ -1282,7 +1289,7 @@ TEST_P(NativeGemmaAdmissionTest, ChoosesExactProfileAndEnvelopeRecipeWithoutChec
         rt::ComponentAdmissionPolicy(model, source, origins, {.context = 4097, .slots = 2}));
   }
   if (!gemma3) {
-    EXPECT_EQ(rule->text, "max_decode_rows 16\ndisable owner_padded_reads\n");
+    EXPECT_EQ(rule->text, expected_text);
     const auto small =
         rt::ComponentAdmissionPolicy(model, source, origins, {.context = 4096, .slots = 2});
     ASSERT_TRUE(small);
@@ -1513,7 +1520,9 @@ TEST(ComponentAdmissionDenseCanaryTest,
     EXPECT_FALSE(policy->owners_alone);
     EXPECT_TRUE(policy->text.contains("max_decode_rows 16"));
     EXPECT_TRUE(policy->text.contains("vector_rows 16"));
-    EXPECT_TRUE(policy->text.contains("product dense_pair"));
+    const auto parsed = pl::ParsePolicy(policy->text);
+    ASSERT_TRUE(parsed);
+    EXPECT_TRUE(parsed->products.dense_pair);
   }
 }
 

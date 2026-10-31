@@ -38,26 +38,26 @@
 #include "kernels/ggml/attention_f32.h"
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/conv2d_tiled.h"
-#include "kernels/ggml/hc_norm.h"
-#include "kernels/ggml/outa.h"
-#include "kernels/ggml/qhead.h"
-#include "kernels/ggml/weighted_reduce.h"
 #include "kernels/ggml/fattn_owner.h"
 #include "kernels/ggml/fattn_owner_common.h"
-#include "kernels/ggml/topk_moe_fusion.h"
-#include "kernels/ggml/norm_fused.h"
 #include "kernels/ggml/graph_read_index.h"
+#include "kernels/ggml/hc_norm.h"
 #include "kernels/ggml/kv_quant.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/moe_layout.h"
 #include "kernels/ggml/mxfp8_cutlass.h"
+#include "kernels/ggml/norm_fused.h"
+#include "kernels/ggml/outa.h"
 #include "kernels/ggml/plan_step.h"
+#include "kernels/ggml/qhead.h"
 #include "kernels/ggml/set_rows_group.h"
 #include "kernels/ggml/sinkhorn.h"
 #include "kernels/ggml/tensors.h"
+#include "kernels/ggml/topk_moe_fusion.h"
 #include "kernels/ggml/validate.h"
 #include "kernels/ggml/validate_ext.h"
 #include "kernels/ggml/validate_util.h"
+#include "kernels/ggml/weighted_reduce.h"
 #include "planner/placement.h"
 #include "planner/plan.h"
 #include "planner/select.h"
@@ -3347,7 +3347,8 @@ std::expected<void, KernelFailure> Lowering::BindOwnerProducts() {
     // node identity. Only the derived owner override is absent here.
     const bool vector =
         device_.vector_floats || (device_.vector_float_node && device_.vector_float_node(node));
-    if (device_.row_invariant || (vector && owner.columns <= kRowInvariantColumns)) {
+    if (device_.row_invariant ||
+        (vector && owner.columns <= kRowInvariantColumns && CheckMulMatVecFRows(&expected))) {
       if (owner.columns > kRowInvariantColumns)
         return Refused("owner products: explicit row-invariant width unsupported");
       implementation = kMulMatVecFRows;
@@ -3507,7 +3508,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     }
     if ((products.vector_floats || device_.vector_floats ||
          (device_.vector_float_node && device_.vector_float_node(node))) &&
-        node->src[1] && node->src[1]->ne[1] <= kRowInvariantColumns)
+        node->src[1] && node->src[1]->ne[1] <= kRowInvariantColumns && CheckMulMatVecFRows(node))
       return kMulMatVecFRows;
     if (!device_.mul_mat) return Refused("a selected float product group lacks device routing");
     const auto path = device_.mul_mat(node);

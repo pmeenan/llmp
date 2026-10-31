@@ -53,11 +53,11 @@
 #include "kernels/common/lower.h"
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/fattn_owner_common.h"
-#include "kernels/ggml/topk_moe_fusion.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/lower.h"
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/tensors.h"
+#include "kernels/ggml/topk_moe_fusion.h"
 #include "model/state_contract.h"
 #include "planner/pattern.h"
 #include "planner/plan.h"
@@ -517,6 +517,16 @@ TEST_P(GgmlLowerGemma4, ServingRecipesLowerEverySetupShape) {
         const std::ptrdiff_t pairs = size == 26 ? p.layers - (c.state_only ? 1U : 0U) : 0;
         EXPECT_EQ(fused(kg::kGemmaRouteName), pairs);
         EXPECT_EQ(fused(kg::kGemmaReduceName), pairs);
+        if (size == 26) {
+          EXPECT_EQ(ir_.policy.products.compact_expert_min_rows, 1024U);
+          if (c.ir.rows() >= 1024) {
+            // narrow_final narrows the last layer's FFN to c.ir.outputs() rows (or
+            // drops it when state_only), so the 29 preceding layers run at 1,024 rows.
+            const std::ptrdiff_t compact_layers =
+                c.state_only || c.ir.outputs() < 1024 ? p.layers - 1 : p.layers;
+            EXPECT_EQ(fused(kg::kMulMatIdQCompact), 2 * compact_layers);
+          }
+        }
         owner_forms += w.owners != 0 ? 1 : 0;
         routes += w.routes;
         nodes += w.lowered->nodes.size();

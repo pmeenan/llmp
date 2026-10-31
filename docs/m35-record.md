@@ -682,8 +682,11 @@ Final merged F17–F20 checks (2026-10-30):
 
 ## Handed on
 
-Carried by the plan: the remaining U7a work and U7c–d; U9 at M4 entry;
+Carried by the plan: the remaining U7d work and U7 exit checks; U9 at M4 entry;
 the families, formats, media and tool-call qualification work.
+U7a, U7b and U7c are complete as of 2026-10-31
+([owner-attention](experiments/owner-attention-capability/README.md),
+[schedule-products](experiments/m35-u7c-schedule-products/README.md)).
 Candidates noted while writing
 this record: `docs/experiments/fusion-ranks/READY-MATRIX-RESULTS.md` (86 KB) and
 the other U6 reports repeat registration hashes and review wording and could be

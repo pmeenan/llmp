@@ -701,14 +701,21 @@ D-122).
         equality/inequality comparisons against literals `> 512` in `capabilities.cc`
         and `lower.cc`, and adding ", a fast path gated on one model's dimensions"
         to `docs/workflow.md` step 2 review criteria.
-      - **U7c:** screen the schedule products (`compact_experts`,
-        `pair_experts`, `pair_glu`, `pair_glu_q8`, `vector_floats`,
-        `d2r_experts`; only DeepSeek and DSpark enable them, and `dense_pair`
-        also the generic dense decoders) on Gemma 26B-A4B GGUF, Qwen3.8 GGUF
-        and NVFP4 and DeepSeek under D-085, and enable each by capability
-        where it does not lose; per-mapping settings remain only for measured
-        exceptions; `d2r` is not bit-identical and takes the same-quality
-        check (rule 11).
+      - **U7c (complete 2026-10-31):** the [schedule-products screen and capability enablement slice](experiments/m35-u7c-schedule-products/README.md)
+        screens `compact_experts`, `pair_experts`, `pair_glu`, `pair_glu_q8`,
+        `dense_pair`, `vector_floats` and `d2r_experts` across Qwen3.8 GGUF and
+        NVFP4, Gemma 4 26B-A4B GGUF, Gemma 2/3/31B dense projections, and
+        DeepSeek/DSpark (`ScheduleProductsCrossFamilyScreen`, 58 operator rows
+        with `ExpectSameBytes` bit-identity controls, plus 8K C1 `AB/BA/AB`
+        runtime checks on `spark-b`), enables bit-identical `compact_experts`,
+        `dense_pair`, `pair_experts`, `pair_glu` and `pair_glu_q8` by default in
+        `planner::ProductPolicy` with `no_product <choice>` opt-out syntax, sets
+        `compact_expert_min_rows 1024` on Gemma 4 26B-A4B's MoE policy rules
+        (Qwen3.8 GGUF 8K TTFT −12.14%, wall +11.83% tok/s; Gemma 4 26B-A4B 8K
+        TTFT −5.27%, wall +4.38% tok/s; 100% bit-identical greedy tokens), and
+        retains `d2r_experts` (non-bit-identical, rule 11) and `vector_floats`
+        (+3.1% to +16.8% slower on Qwen3.8's `2560x512` router) as explicit
+        per-mapping opt-ins on `deepseek4`/`dflash`.
       - **U7d:** encoding coverage (rule 11): a dequantize-to-F16 plus
         cuBLAS rung for any GGML type without a tile kernel. The
         [packed IQ1_M/Q1_0 spike](experiments/m35-u7d-onebit/README.md)

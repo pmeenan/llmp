@@ -29,11 +29,11 @@
 #include "ir/decompose.h"
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/hc_norm.h"
-#include "kernels/ggml/outa.h"
-#include "kernels/ggml/qhead.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/lower.h"
+#include "kernels/ggml/outa.h"
 #include "kernels/ggml/plan_step.h"
+#include "kernels/ggml/qhead.h"
 #include "kernels/ggml/sinkhorn.h"
 #include "kernels/ggml/tensors.h"
 #include "kernels/ggml/validate.h"
@@ -739,6 +739,11 @@ TEST(GgmlLowerDsv4Test, PrimitiveTargetAndDraftStepsLowerWithTypedInputs) {
                                                                 f.draft_source.tensors};
   const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121};
   pl::Policy policy;
+  policy.products.compact_experts = false;
+  policy.products.dense_pair = false;
+  policy.products.pair_experts = false;
+  policy.products.pair_glu = false;
+  policy.products.pair_glu_q8 = false;
   for (const auto& pattern : pl::Patterns()) policy.disabled.emplace_back(pattern.name);
   pl::Canonicalize(policy);
   for (const auto& shape : std::vector<pl::StepShape>{
@@ -881,6 +886,11 @@ TEST(GgmlLowerDsv4Test, OptInLocalFormsLowerActualTargetAndDraftFragments) {
       if (shape.rows() > 16 && form == "sinkhorn_hc_pre") continue;
       SCOPED_TRACE(form);
       pl::Policy policy;
+      policy.products.compact_experts = false;
+      policy.products.dense_pair = false;
+      policy.products.pair_experts = false;
+      policy.products.pair_glu = false;
+      policy.products.pair_glu_q8 = false;
       policy.enabled = {form};
       for (const auto& pattern : pl::Patterns())
         if (pattern.name != form) policy.disabled.emplace_back(pattern.name);

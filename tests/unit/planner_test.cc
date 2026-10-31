@@ -737,31 +737,48 @@ TEST(PlannerPolicyTest, TextIsCanonicalAndChecked) {
 
 TEST(PlannerPolicyTest, ProductChoicesAreIndependentCanonicalAndKeyed) {
   const Policy base{};
-  Policy p;
-  p.products.dense_pair = true;
-  const auto text = ToText(p);
-  EXPECT_EQ(text, "max_decode_rows 16\nproduct dense_pair\n");
-  EXPECT_EQ(ParsePolicy(text).value(), p);
+  EXPECT_TRUE(base.products.compact_experts);
+  EXPECT_TRUE(base.products.dense_pair);
+  EXPECT_TRUE(base.products.pair_experts);
+  EXPECT_TRUE(base.products.pair_glu);
+  EXPECT_TRUE(base.products.pair_glu_q8);
+  EXPECT_FALSE(base.products.d2r_experts);
+  EXPECT_FALSE(base.products.vector_floats);
+  EXPECT_EQ(ToText(base), "max_decode_rows 16\n");
+
+  Policy p = base;
+  p.products.dense_pair = false;
+  const auto text_no = ToText(p);
+  EXPECT_EQ(text_no, "max_decode_rows 16\nno_product dense_pair\n");
+  EXPECT_EQ(ParsePolicy(text_no).value(), p);
   EXPECT_NE(Digest(base), Digest(p));
-  EXPECT_FALSE(p.products.d2r_experts);
-  EXPECT_FALSE(p.products.vector_floats);
+
+  p = base;
   p.products.d2r_experts = true;
-  EXPECT_NE(Digest(ParsePolicy(text).value()), Digest(p));
-  EXPECT_EQ(ParsePolicy(ToText(p)).value(), p);
+  const auto text_d2r = ToText(p);
+  EXPECT_EQ(text_d2r, "max_decode_rows 16\nproduct d2r_experts\n");
+  EXPECT_EQ(ParsePolicy(text_d2r).value(), p);
+  EXPECT_NE(Digest(base), Digest(p));
+
   EXPECT_FALSE(ParsePolicy("max_decode_rows 16\nproduct unknown\n"));
-  EXPECT_FALSE(ParsePolicy("max_decode_rows 16\nproduct dense_pair\nproduct dense_pair\n"));
+  EXPECT_FALSE(ParsePolicy("max_decode_rows 16\nno_product unknown\n"));
+  EXPECT_FALSE(ParsePolicy("max_decode_rows 16\nproduct dense_pair\n"));
+  EXPECT_FALSE(ParsePolicy("max_decode_rows 16\nno_product d2r_experts\n"));
+  EXPECT_FALSE(ParsePolicy("max_decode_rows 16\nproduct d2r_experts\nproduct d2r_experts\n"));
 }
 
 TEST(PlannerPolicyTest, CompactExpertCrossoverPreservesDefaultTextAndKeysOverrides) {
   Policy policy;
   EXPECT_EQ(ToText(policy), "max_decode_rows 16\n");
-  policy.products.compact_experts = true;
   const auto original = Digest(policy);
   policy.products.compact_expert_min_rows = 512;
-  EXPECT_EQ(ToText(policy),
-            "max_decode_rows 16\ncompact_expert_min_rows 512\nproduct compact_experts\n");
+  EXPECT_EQ(ToText(policy), "max_decode_rows 16\ncompact_expert_min_rows 512\n");
   EXPECT_EQ(ParsePolicy(ToText(policy)).value(), policy);
   EXPECT_NE(Digest(policy), original);
+  policy.products.compact_experts = false;
+  EXPECT_EQ(ToText(policy),
+            "max_decode_rows 16\ncompact_expert_min_rows 512\nno_product compact_experts\n");
+  EXPECT_EQ(ParsePolicy(ToText(policy)).value(), policy);
   for (const auto bound : {0U, 65537U}) {
     policy.products.compact_expert_min_rows = bound;
     EXPECT_FALSE(Validate(policy));
@@ -774,7 +791,6 @@ TEST(PlannerPolicyTest, CompactExpertCrossoverPreservesDefaultTextAndKeysOverrid
 TEST(PlannerPolicyTest, CompactExpertCrossoverResolvesBeforeLowering) {
   const auto registry = Registry();
   Policy policy;
-  policy.products.compact_experts = true;
   policy.products.compact_expert_min_rows = 512;
   for (const auto rows : {511U, 512U, 513U}) {
     NormGraph graph(64, rows);

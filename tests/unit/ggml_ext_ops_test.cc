@@ -170,12 +170,32 @@ void Launched(const std::expected<void, KernelFailure>& result, const std::strin
   EXPECT_TRUE(result.has_value()) << what << ": " << (result ? "" : result.error().detail);
 }
 
+template <typename T>
+void ExpectSameBytes(const std::vector<T>& got, const std::vector<T>& want,
+                     const std::string& what) {
+  ASSERT_EQ(got.size(), want.size()) << what;
+  if (std::ranges::equal(std::as_bytes(std::span(got)), std::as_bytes(std::span(want)))) {
+    return;
+  }
+  using Bits = std::array<std::byte, sizeof(T)>;
+  std::size_t first = got.size();
+  std::size_t differing = 0;
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    if (std::bit_cast<Bits>(got[i]) != std::bit_cast<Bits>(want[i]) && differing++ == 0) {
+      first = i;
+    }
+  }
+  ADD_FAILURE() << what << ": " << differing << " of " << got.size()
+                << " values differ, the first at " << first;
+}
+
 class GgmlExtOpsTest : public ::testing::Test {
  protected:
   void RunCommonOwnerAttention(bool extreme_caps);
   void RunRuntimeOwnerAttention();
   void RunBoundedOwnerAttention();
   void RunMultiCarrierCohortAttention();
+  void RunScheduleProductsCrossFamilyScreen();
   void SmallOwnerControl(std::uint32_t cap, std::uint32_t small_owners = 0);
   void BoundedOwnerControl(std::uint32_t cap);
   void MultirowOwnerControl(std::span<const std::pair<std::int64_t, std::int64_t>> shapes);
@@ -1556,6 +1576,17 @@ TEST_F(GgmlExtOpsTest, PairedExpertPreparationMatchesSeparateProductsExactly) {
       const pl::DeviceFacts facts{
           .device_class = "sm_121", .arch = 121, .features = llmp::execution::kBf16Mma};
       const pl::StepShape shape{.segments = {{.rows = static_cast<std::uint32_t>(kTokens)}}};
+      const auto all_off = []() {
+        pl::ProductPolicy p{};
+        p.compact_experts = false;
+        p.dense_pair = false;
+        p.pair_experts = false;
+        p.pair_glu = false;
+        p.pair_glu_q8 = false;
+        p.d2r_experts = false;
+        p.vector_floats = false;
+        return p;
+      };
       const auto make_plan = [&](pl::ProductPolicy products) {
         pl::Policy policy{};
         products.compact_expert_min_rows = 1;
@@ -1569,7 +1600,7 @@ TEST_F(GgmlExtOpsTest, PairedExpertPreparationMatchesSeparateProductsExactly) {
       const kn::Addresses addresses{};
 
       auto choices = kg::DeviceChoicesOf(launch());
-      auto plan = make_plan({});
+      auto plan = make_plan(all_off());
       ASSERT_TRUE(plan);
       const auto primitive = kg::LowerStep({*plan, io, addresses}, registry, choices);
       ASSERT_TRUE(primitive.has_value()) << what << ": " << primitive.error().detail;
@@ -1577,7 +1608,9 @@ TEST_F(GgmlExtOpsTest, PairedExpertPreparationMatchesSeparateProductsExactly) {
       EXPECT_EQ(primitive->plan.steps[0].implementation, kg::kMulMatIdQ);
       EXPECT_EQ(primitive->plan.steps[1].implementation, kg::kMulMatIdQ);
 
-      plan = make_plan({.pair_experts = true});
+      auto p_pair = all_off();
+      p_pair.pair_experts = true;
+      plan = make_plan(p_pair);
       ASSERT_TRUE(plan);
       const auto paired = kg::LowerStep({*plan, io, addresses}, registry, choices);
       ASSERT_TRUE(paired.has_value()) << what << ": " << paired.error().detail;
@@ -1585,14 +1618,19 @@ TEST_F(GgmlExtOpsTest, PairedExpertPreparationMatchesSeparateProductsExactly) {
       EXPECT_EQ(paired->plan.steps[0].implementation, kg::kMulMatIdQPair);
       EXPECT_EQ(paired->plan.steps[0].nodes.size(), 2U);
 
-      plan = make_plan({.compact_experts = true, .pair_experts = true});
+      auto p_cpair = all_off();
+      p_cpair.compact_experts = true;
+      p_cpair.pair_experts = true;
+      plan = make_plan(p_cpair);
       ASSERT_TRUE(plan);
       const auto compact_pair = kg::LowerStep({*plan, io, addresses}, registry, choices);
       ASSERT_TRUE(compact_pair.has_value()) << what << ": " << compact_pair.error().detail;
       ASSERT_EQ(compact_pair->plan.steps.size(), 1U);
       EXPECT_EQ(compact_pair->plan.steps[0].implementation, kg::kMulMatIdQPairCompact);
 
-      plan = make_plan({.compact_experts = true});
+      auto p_compact = all_off();
+      p_compact.compact_experts = true;
+      plan = make_plan(p_compact);
       ASSERT_TRUE(plan);
       const auto compact = kg::LowerStep({*plan, io, addresses}, registry, choices);
       ASSERT_TRUE(compact.has_value()) << what << ": " << compact.error().detail;
@@ -1722,7 +1760,9 @@ TEST_F(GgmlExtOpsTest, RawQ2D2rPreservesItsOwnCapturedProductAndPlansAllScratch)
   ASSERT_TRUE(selected.has_value()) << (selected ? "" : selected.error().detail);
   EXPECT_EQ(selected->plan.steps[0].implementation, kg::kMulMatIdQ2D2r);
 
-  choices.q2_d2r_fits = [](const ggml_tensor*) { return false; };  // explicit rejection falls back to mmq
+  choices.q2_d2r_fits = [](const ggml_tensor*) {
+    return false;
+  };  // explicit rejection falls back to mmq
   auto fallback = kg::LowerStep({*d2r_plan, step, shape, addresses}, registry, choices);
   ASSERT_TRUE(fallback.has_value()) << (fallback ? "" : fallback.error().detail);
   EXPECT_EQ(fallback->plan.steps[0].implementation, kg::kMulMatIdQ);
@@ -8440,6 +8480,364 @@ TEST_F(GgmlExtOpsTest, CommonOwnerAttentionBoundedRootsValuesAndReplay) {
 
 TEST_F(GgmlExtOpsTest, CommonOwnerAttentionMultiCarrierCohortEndToEndAndReplay) {
   RunMultiCarrierCohortAttention();
+}
+
+void GgmlExtOpsTest::RunScheduleProductsCrossFamilyScreen() {
+  const auto native_stream =
+      static_cast<cudaStream_t>(execution_->Submission(stream_).value().handle);
+  constexpr std::size_t kFlushBytes = 512ULL << 20;
+  void* flush_dev = nullptr;
+  ASSERT_EQ(cudaMalloc(&flush_dev, kFlushBytes), cudaSuccess);
+  cudaEvent_t start_event = nullptr, stop_event = nullptr;
+  ASSERT_EQ(cudaEventCreate(&start_event), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&stop_event), cudaSuccess);
+
+  const auto run_checked = [](const std::expected<void, KernelFailure>& r) {
+    if (!r) ADD_FAILURE() << r.error().detail;
+  };
+
+  std::cout
+      << "\n================ Schedule Products Cross-Family Screen (Part A) ================\n";
+  std::cout << "| Configuration                                        |   Ord Med |   Ord Min |   "
+               "Ord Max |  Cand Med |  Cand Min |  Cand Max |   Ratio |\n";
+  std::cout << "|:-----------------------------------------------------|----------:|----------:|---"
+               "-------:|----------:|----------:|----------:|--------:|\n";
+
+  auto measure = [&](std::string_view name, const std::function<void()>& run_ordinary,
+                     const std::function<void()>& run_candidate) {
+    const std::array<std::function<void()>, 2> arms = {run_ordinary, run_candidate};
+    std::array<std::vector<float>, 2> samples;
+    for (int sample = -2; sample < 9; ++sample) {
+      for (int order = 0; order < 2; ++order) {
+        const auto arm = static_cast<std::size_t>((order + sample + 2) % 2);
+        EXPECT_EQ(cudaMemsetAsync(flush_dev, 0, kFlushBytes, native_stream), cudaSuccess);
+        EXPECT_EQ(cudaEventRecord(start_event, native_stream), cudaSuccess);
+        arms[arm]();
+        EXPECT_EQ(cudaEventRecord(stop_event, native_stream), cudaSuccess);
+        EXPECT_EQ(cudaEventSynchronize(stop_event), cudaSuccess);
+        float ms = 0.0f;
+        EXPECT_EQ(cudaEventElapsedTime(&ms, start_event, stop_event), cudaSuccess);
+        if (sample >= 0) {
+          samples[arm].push_back(ms * 1000.0f);
+        }
+      }
+    }
+    for (auto& s : samples) std::ranges::sort(s);
+    const float ord_med = samples[0][4], ord_min = samples[0][0], ord_max = samples[0][8];
+    const float cand_med = samples[1][4], cand_min = samples[1][0], cand_max = samples[1][8];
+    const float ratio = ord_med > 0.0f ? cand_med / ord_med : 0.0f;
+    std::cout << std::format(
+        "| {:<52} | {:>7.2f} us | {:>7.2f} us | {:>7.2f} us | {:>7.2f} us | {:>7.2f} us | {:>7.2f} "
+        "us | {:>7.4f} |\n",
+        name, ord_med, ord_min, ord_max, cand_med, cand_min, cand_max, ratio);
+  };
+
+  const auto place_expert_weights = [&](ggml_type type, std::int64_t k, std::int64_t out,
+                                        std::int64_t experts, std::uint64_t seed) -> ggml_tensor* {
+    auto* tensor = ggml_new_tensor_3d(c(), type, k, out, experts);
+    const std::size_t total_bytes = ggml_nbytes(tensor);
+    const std::uint64_t addr = Allocate(total_bytes + ggml_row_size(type, 512));
+    TensorArena::Bind(tensor, addr);
+    kg::MarkRowPaddingReadable(tensor);
+    EXPECT_EQ(cudaMemset(reinterpret_cast<void*>(addr + total_bytes), 0, ggml_row_size(type, 512)),
+              cudaSuccess);
+    const auto one_expert = Quantize(type, k, out, seed);
+    const std::size_t expert_bytes = one_expert.bytes.size();
+    EXPECT_EQ(expert_bytes * static_cast<std::size_t>(experts), total_bytes);
+    EXPECT_EQ(cudaMemcpy(reinterpret_cast<void*>(addr), one_expert.bytes.data(), expert_bytes,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    for (std::int64_t e = 1; e < experts; ++e) {
+      EXPECT_EQ(
+          cudaMemcpyAsync(
+              reinterpret_cast<void*>(addr + static_cast<std::size_t>(e) * expert_bytes),
+              reinterpret_cast<void*>(addr), expert_bytes, cudaMemcpyDeviceToDevice, native_stream),
+          cudaSuccess);
+    }
+    EXPECT_EQ(cudaStreamSynchronize(native_stream), cudaSuccess);
+    return tensor;
+  };
+
+  const auto make_routes = [&](std::int64_t used, std::int64_t tokens, std::int64_t experts,
+                               bool popular) -> ggml_tensor* {
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(used * tokens));
+    for (std::int64_t t = 0; t < tokens; ++t) {
+      if (popular) {
+        ids[static_cast<std::size_t>(t * used)] = 0;
+        for (std::int64_t s = 1; s < used; ++s) {
+          ids[static_cast<std::size_t>(t * used + s)] =
+              static_cast<std::int32_t>(1 + ((t * 7 + s * 13) % (experts - 1)));
+        }
+      } else {
+        for (std::int64_t s = 0; s < used; ++s) {
+          ids[static_cast<std::size_t>(t * used + s)] = static_cast<std::int32_t>(s % experts);
+        }
+      }
+    }
+    auto* r = ggml_new_tensor_2d(c(), GGML_TYPE_I32, used, tokens);
+    Place(r, ids);
+    return r;
+  };
+
+  // 1. Qwen3.8 GGUF MoE (E = 512, used = 10)
+  for (const auto type : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S}) {
+    constexpr std::int64_t k = 2560;
+    constexpr std::int64_t m = 640;
+    constexpr std::int64_t experts = 512;
+    constexpr std::int64_t used = 10;
+    auto* wa = place_expert_weights(type, k, m, experts, 301);
+    auto* wb = place_expert_weights(type, k, m, experts, 302);
+    for (const std::int64_t tokens : {std::int64_t{2048}, std::int64_t{4096}}) {
+      auto* x = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, k, 1, tokens),
+                      Normal(303 + static_cast<std::uint64_t>(tokens),
+                             static_cast<std::size_t>(k * tokens), 0.25f));
+      for (const bool popular : {true, false}) {
+        const std::string dist_str = popular ? "pop" : "conc";
+        const std::string prefix =
+            std::format("Qwen3.8 GGUF {} T{} {}", ggml_type_name(type), tokens, dist_str);
+        auto* routes = make_routes(used, tokens, experts, popular);
+
+        auto* first_ord = Place(ggml_mul_mat_id(c(), wa, x, routes));
+        auto* second_ord = Place(ggml_mul_mat_id(c(), wb, x, routes));
+        auto* first_p = Place(ggml_mul_mat_id(c(), wa, x, routes));
+        auto* second_p = Place(ggml_mul_mat_id(c(), wb, x, routes));
+        auto* first_c = Place(ggml_mul_mat_id(c(), wa, x, routes));
+        auto* second_c = Place(ggml_mul_mat_id(c(), wb, x, routes));
+        auto* first_pc = Place(ggml_mul_mat_id(c(), wa, x, routes));
+        auto* second_pc = Place(ggml_mul_mat_id(c(), wb, x, routes));
+
+        Launched(kg::MulMatQ(launch(), first_ord), prefix + " ord1");
+        Launched(kg::MulMatQ(launch(), second_ord), prefix + " ord2");
+        Launched(kg::MulMatIdQPair(launch(), first_p, second_p, false), prefix + " pair");
+        Launched(kg::MulMatIdQCompact(launch(), first_c), prefix + " comp1");
+        Launched(kg::MulMatIdQCompact(launch(), second_c), prefix + " comp2");
+        Launched(kg::MulMatIdQPair(launch(), first_pc, second_pc, true), prefix + " pair_comp");
+
+        ExpectSameBytes(Download(first_p), Download(first_ord), prefix + " pair gate");
+        ExpectSameBytes(Download(second_p), Download(second_ord), prefix + " pair up");
+        ExpectSameBytes(Download(first_c), Download(first_ord), prefix + " compact gate");
+        ExpectSameBytes(Download(second_c), Download(second_ord), prefix + " compact up");
+        ExpectSameBytes(Download(first_pc), Download(first_ord), prefix + " pair_compact gate");
+        ExpectSameBytes(Download(second_pc), Download(second_ord), prefix + " pair_compact up");
+
+        measure(
+            prefix + " pair_experts",
+            [&] {
+              run_checked(kg::MulMatQ(launch(), first_ord));
+              run_checked(kg::MulMatQ(launch(), second_ord));
+            },
+            [&] { run_checked(kg::MulMatIdQPair(launch(), first_p, second_p, false)); });
+        measure(
+            prefix + " compact_experts",
+            [&] {
+              run_checked(kg::MulMatQ(launch(), first_ord));
+              run_checked(kg::MulMatQ(launch(), second_ord));
+            },
+            [&] {
+              run_checked(kg::MulMatIdQCompact(launch(), first_c));
+              run_checked(kg::MulMatIdQCompact(launch(), second_c));
+            });
+        measure(
+            prefix + " pair_compact",
+            [&] {
+              run_checked(kg::MulMatQ(launch(), first_ord));
+              run_checked(kg::MulMatQ(launch(), second_ord));
+            },
+            [&] { run_checked(kg::MulMatIdQPair(launch(), first_pc, second_pc, true)); });
+      }
+    }
+  }
+
+  // Qwen3.8 Down product (K = 640, M = 2560, E = 512, used = 10, per-slot x [640, 10, T], IQ4_NL)
+  {
+    constexpr std::int64_t k = 640;
+    constexpr std::int64_t m = 2560;
+    constexpr std::int64_t experts = 512;
+    constexpr std::int64_t used = 10;
+    auto* w_down = place_expert_weights(GGML_TYPE_IQ4_NL, k, m, experts, 310);
+    for (const std::int64_t tokens : {std::int64_t{2048}, std::int64_t{4096}}) {
+      auto* x_down = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, k, used, tokens),
+                           Normal(311 + static_cast<std::uint64_t>(tokens),
+                                  static_cast<std::size_t>(k * used * tokens), 0.25f));
+      for (const bool popular : {true, false}) {
+        const std::string dist_str = popular ? "pop" : "conc";
+        const std::string prefix = std::format("Qwen3.8 GGUF IQ4_NL down T{} {}", tokens, dist_str);
+        auto* routes = make_routes(used, tokens, experts, popular);
+        auto* down_ord = Place(ggml_mul_mat_id(c(), w_down, x_down, routes));
+        auto* down_c = Place(ggml_mul_mat_id(c(), w_down, x_down, routes));
+
+        Launched(kg::MulMatQ(launch(), down_ord), prefix + " ord");
+        Launched(kg::MulMatIdQCompact(launch(), down_c), prefix + " comp");
+        ExpectSameBytes(Download(down_c), Download(down_ord), prefix + " compact down");
+
+        measure(
+            prefix + " compact_experts", [&] { run_checked(kg::MulMatQ(launch(), down_ord)); },
+            [&] { run_checked(kg::MulMatIdQCompact(launch(), down_c)); });
+      }
+    }
+  }
+
+  // 2. Gemma 4 26B-A4B MoE (E = 128, used = 8)
+  for (const auto type : {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
+    constexpr std::int64_t k_gate = 2816;
+    constexpr std::int64_t m_gate = 1408;
+    constexpr std::int64_t experts = 128;
+    constexpr std::int64_t used = 8;
+    auto* w_gate = place_expert_weights(type, k_gate, m_gate, experts, 320);
+    for (const std::int64_t tokens : {std::int64_t{1024}, std::int64_t{2048}}) {
+      auto* x_gate = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, k_gate, 1, tokens),
+                           Normal(322 + static_cast<std::uint64_t>(tokens),
+                                  static_cast<std::size_t>(k_gate * tokens), 0.25f));
+      for (const bool popular : {true, false}) {
+        const std::string dist_str = popular ? "pop" : "conc";
+        const std::string prefix_gate =
+            std::format("Gemma4 26B {} gate_up T{} {}", ggml_type_name(type), tokens, dist_str);
+        auto* routes = make_routes(used, tokens, experts, popular);
+
+        auto* gate_ord = Place(ggml_mul_mat_id(c(), w_gate, x_gate, routes));
+        auto* gate_c = Place(ggml_mul_mat_id(c(), w_gate, x_gate, routes));
+        Launched(kg::MulMatQ(launch(), gate_ord), prefix_gate + " ord");
+        Launched(kg::MulMatIdQCompact(launch(), gate_c), prefix_gate + " comp");
+        ExpectSameBytes(Download(gate_c), Download(gate_ord), prefix_gate + " compact");
+        measure(
+            prefix_gate + " compact_experts", [&] { run_checked(kg::MulMatQ(launch(), gate_ord)); },
+            [&] { run_checked(kg::MulMatIdQCompact(launch(), gate_c)); });
+      }
+    }
+  }
+
+  {
+    constexpr std::int64_t k_down = 704;
+    constexpr std::int64_t m_down = 2816;
+    constexpr std::int64_t experts = 128;
+    constexpr std::int64_t used = 8;
+    auto* w_down = place_expert_weights(GGML_TYPE_Q8_0, k_down, m_down, experts, 321);
+    for (const std::int64_t tokens : {std::int64_t{1024}, std::int64_t{2048}}) {
+      auto* x_down = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, k_down, used, tokens),
+                           Normal(323 + static_cast<std::uint64_t>(tokens),
+                                  static_cast<std::size_t>(k_down * used * tokens), 0.25f));
+      for (const bool popular : {true, false}) {
+        const std::string dist_str = popular ? "pop" : "conc";
+        const std::string prefix_down =
+            std::format("Gemma4 26B Q8_0 down T{} {}", tokens, dist_str);
+        auto* routes = make_routes(used, tokens, experts, popular);
+        auto* down_ord = Place(ggml_mul_mat_id(c(), w_down, x_down, routes));
+        auto* down_c = Place(ggml_mul_mat_id(c(), w_down, x_down, routes));
+        Launched(kg::MulMatQ(launch(), down_ord), prefix_down + " ord");
+        Launched(kg::MulMatIdQCompact(launch(), down_c), prefix_down + " comp");
+        ExpectSameBytes(Download(down_c), Download(down_ord), prefix_down + " compact");
+        measure(
+            prefix_down + " compact_experts", [&] { run_checked(kg::MulMatQ(launch(), down_ord)); },
+            [&] { run_checked(kg::MulMatIdQCompact(launch(), down_c)); });
+      }
+    }
+  }
+
+  // 3. dense_pair (MulMatQPairDense vs 2x MulMatQ)
+  struct DenseCase {
+    std::string_view label;
+    ggml_type type;
+    std::int64_t k;
+    std::int64_t n1;
+    std::int64_t n2;
+    std::int64_t t;
+  };
+  const std::vector<DenseCase> dense_cases = {
+      {"Qwen3.8 GDN Q8_0 T4096", GGML_TYPE_Q8_0, 2560, 8192, 4096, 4096},
+      {"Qwen3.8 Full-Attn Q8_0 T4096", GGML_TYPE_Q8_0, 2560, 8192, 512, 4096},
+      {"Qwen3.8 Shared-Exp Q8_0 T4096", GGML_TYPE_Q8_0, 2560, 640, 640, 4096},
+      {"Qwen3.8 Shared-Exp Q6_K T4096", GGML_TYPE_Q6_K, 2560, 640, 640, 4096},
+      {"Gemma4 26B Q4_K T1024", GGML_TYPE_Q4_K, 2816, 4096, 2048, 1024},
+      {"Gemma4 26B Q8_0 T1024", GGML_TYPE_Q8_0, 2816, 4096, 2048, 1024},
+      {"Gemma2 Attn Q8_0 T128", GGML_TYPE_Q8_0, 3584, 4096, 2048, 128},
+      {"Gemma2 FFN Q8_0 T128", GGML_TYPE_Q8_0, 3584, 14336, 14336, 128},
+      {"Gemma3 Attn Q4_0 T128", GGML_TYPE_Q4_0, 5376, 4096, 2048, 128},
+      {"Gemma4 31B FFN Q4_K T256", GGML_TYPE_Q4_K, 5376, 21504, 21504, 256},
+  };
+  for (const auto& dc : dense_cases) {
+    auto* w1 = Place(ggml_new_tensor_2d(c(), dc.type, dc.k, dc.n1),
+                     Quantize(dc.type, dc.k, dc.n1, 331).bytes);
+    auto* w2 = Place(ggml_new_tensor_2d(c(), dc.type, dc.k, dc.n2),
+                     Quantize(dc.type, dc.k, dc.n2, 332).bytes);
+    kg::MarkRowPaddingReadable(w1);
+    kg::MarkRowPaddingReadable(w2);
+    auto* x = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, dc.k, dc.t),
+                    Normal(333, static_cast<std::size_t>(dc.k * dc.t), 0.25f));
+    auto* ref1 = Place(ggml_mul_mat(c(), w1, x));
+    auto* ref2 = Place(ggml_mul_mat(c(), w2, x));
+    auto* a = Place(ggml_mul_mat(c(), w1, x));
+    auto* b = Place(ggml_mul_mat(c(), w2, x));
+
+    Launched(kg::MulMatQ(launch(), ref1), std::string(dc.label) + " ord1");
+    Launched(kg::MulMatQ(launch(), ref2), std::string(dc.label) + " ord2");
+    ASSERT_TRUE(kg::MulMatQPairDenseFits(a, b)) << dc.label;
+    Launched(kg::MulMatQPairDense(launch(), a, b), std::string(dc.label) + " pair");
+
+    ExpectSameBytes(Download(a), Download(ref1), std::string(dc.label) + " first");
+    ExpectSameBytes(Download(b), Download(ref2), std::string(dc.label) + " second");
+
+    measure(
+        std::string(dc.label) + " dense_pair",
+        [&] {
+          run_checked(kg::MulMatQ(launch(), ref1));
+          run_checked(kg::MulMatQ(launch(), ref2));
+        },
+        [&] { run_checked(kg::MulMatQPairDense(launch(), a, b)); });
+  }
+
+  // 4. vector_floats (MulMatVecFRows vs MulMatF) at T = 4, 8 rows
+  struct FloatCase {
+    std::string_view label;
+    std::int64_t k;
+    std::int64_t n;
+  };
+  const std::vector<FloatCase> float_cases = {
+      {"Qwen3.8 router", 2560, 512},
+      {"Gemma4 26B router", 2816, 128},
+  };
+  for (const auto& fc : float_cases) {
+    for (const auto type : {GGML_TYPE_BF16, GGML_TYPE_F16}) {
+      const auto source_w = Normal(340, static_cast<std::size_t>(fc.k * fc.n), 0.25f);
+      std::vector<std::uint8_t> w_bytes;
+      if (type == GGML_TYPE_BF16) {
+        w_bytes.resize(source_w.size() * sizeof(ggml_bf16_t));
+        auto* dst = reinterpret_cast<ggml_bf16_t*>(w_bytes.data());
+        for (std::size_t i = 0; i < source_w.size(); ++i) dst[i] = ggml_fp32_to_bf16(source_w[i]);
+      } else {
+        w_bytes.resize(source_w.size() * sizeof(ggml_fp16_t));
+        auto* dst = reinterpret_cast<ggml_fp16_t*>(w_bytes.data());
+        for (std::size_t i = 0; i < source_w.size(); ++i) dst[i] = ggml_fp32_to_fp16(source_w[i]);
+      }
+      auto* w = Place(ggml_new_tensor_2d(c(), type, fc.k, fc.n), w_bytes);
+      for (const std::int64_t rows : {std::int64_t{4}, std::int64_t{8}}) {
+        const std::string prefix =
+            std::format("{} {} {} rows", fc.label, ggml_type_name(type), rows);
+        auto* x = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, fc.k, rows),
+                        Normal(341 + static_cast<std::uint64_t>(rows),
+                               static_cast<std::size_t>(fc.k * rows), 0.25f));
+        auto* out_ord = Place(ggml_mul_mat(c(), w, x));
+        auto* out_vec = Place(ggml_mul_mat(c(), w, x));
+
+        Launched(kg::MulMatF(launch(), out_ord), prefix + " ord");
+        Launched(kg::MulMatVecFRows(launch(), out_vec), prefix + " vec");
+
+        measure(
+            prefix + " vector_floats", [&] { run_checked(kg::MulMatF(launch(), out_ord)); },
+            [&] { run_checked(kg::MulMatVecFRows(launch(), out_vec)); });
+      }
+    }
+  }
+
+  cudaEventDestroy(start_event);
+  cudaEventDestroy(stop_event);
+  cudaFree(flush_dev);
+  std::cout
+      << "================================================================================\n\n";
+  Finish();
+}
+
+TEST_F(GgmlExtOpsTest, ScheduleProductsCrossFamilyScreen) {
+  RunScheduleProductsCrossFamilyScreen();
 }
 
 }  // namespace

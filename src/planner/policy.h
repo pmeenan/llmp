@@ -18,7 +18,8 @@
 //   row_invariant                       when set
 //   allow_lossy                         when set
 //   compact_expert_min_rows <n>         when not 2048 (1 to 65,536)
-//   product <choice>                    independent product policies, names ascending
+//   product <choice>                    default-off product choices enabled, names ascending
+//   no_product <choice>                 default-on product choices disabled, names ascending
 //   candidate_numerics <change>         explicit diagnostic proposals, names ascending
 //   enable <pattern>                    known patterns, names ascending
 //   disable <pattern>                   a pattern of the table (pattern.h), names ascending
@@ -80,20 +81,22 @@ struct StepRule {
   bool operator==(const StepRule&) const = default;
 };
 
-// Independent product policies. Each is default-off and still subject to
-// backend shape/device/liveness checks. D2R changes arithmetic and requires
-// its own explicit choice; pairing never opts into it.
+// Independent product policies, each subject to backend shape/device/liveness
+// checks. The capability-safe, bit-identical schedule products are default-on
+// (disabled explicitly via `no_product <choice>`). D2R and multirow vector floats
+// remain default-off (opted into explicitly via `product <choice>`).
 struct ProductPolicy {
-  bool compact_experts = false;
   // Measured crossover, configurable per alias. Omitted from canonical text
   // at the canonical default.
   std::uint32_t compact_expert_min_rows = 2048;
+  bool compact_experts = true;
   bool d2r_experts = false;
-  bool dense_pair = false;
-  bool pair_experts = false;
-  bool pair_glu = false;
-  bool pair_glu_q8 = false;
+  bool dense_pair = true;
+  bool pair_experts = true;
+  bool pair_glu = true;
+  bool pair_glu_q8 = true;
   bool vector_floats = false;
+
   bool operator==(const ProductPolicy&) const = default;
 };
 
@@ -177,8 +180,9 @@ void Canonicalize(Policy& policy);
 
 // The policy's own rules: names and classes of [a-z0-9_.] (classes
 // without '.'), patterns of the table, each once (not both enabled and
-// disabled), an implementation ranked once a class, the
-// bounds above.
+// disabled), an implementation ranked once a class, the bounds above,
+// 'product <choice>' for default-off choices and 'no_product <choice>'
+// for default-on choices.
 std::expected<void, std::string> Validate(const Policy& policy);
 
 std::string ToText(const Policy& policy);
