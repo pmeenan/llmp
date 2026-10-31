@@ -1137,6 +1137,16 @@ Implemented M3.5 plan items for the `kimi-linear`, `deepseek2` (GLM-4.7-Flash), 
 - **Verified in unit and real checkpoint tests (`tests/unit/components_test.cc`, `tests/unit/spec_test.cc`):**
   All 89/89 tests in `components_test` and 44/44 in `spec_test` passed, including `import::ReadGguf`, `import::Normalize`, and `components::ValidateSpec` on the archived `Kimi-Linear-48B-A3B-Instruct-Q8_0`, `GLM-4.7-Flash-Q8_0`, and `Mistral-Small-4-119B-2603-UD-Q4_K_XL` checkpoints on `/mnt/llm`.
 
+## CLEF decision model prompt encoding, joint schema head and ragged multi-request execution (2026-10-31, Spike 48)
+
+Implemented M3.5 plan item "Decision models over the Jev API" for `Cloudflare/clef`, `Cloudflare/clef-flash`, and `Cloudflare/clef-omni` (`docs/plan.md` lines 2249–2274, `docs/m35-families.md` lines 699–736; Spike 48; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-clef-decision-head-and-execution/README.md), prospective protocol `/tmp/protocol-m35-clef-decision-head-and-execution.md`, SHA-256 `c5bc007504051b1691db95869c1d55fa8dacd6f3b85a2c8a819be7983d05a0f5`):
+- **CLEF Prompt Encoding & Shifted Span Assembly (`src/model/clef_pipeline.{h,cc}`):**
+  Added `BuildClefOptions`, `EncodeClefRecord`, and `ParseClefHeadConfig` matching the reference `encoding.py` (`encode_record`): constructs `State: ...Question: ...Answer: [opt0]...[optN-1]`, honors `max_state_tokens` and `max_length` truncation while preserving the question/answer suffix, and shifts `question_spans` and `option_spans` by `-1` to align with next-token prediction positions.
+- **Joint Schema Head & Ragged Multi-Request Batching (`src/model/clef_pipeline.{h,cc}`):**
+  Added `LoadClefHeadWeights`, `EvaluateClefJointHead`, and `EvaluateClefJointHeadBatch` implementing the 2-layer bidirectional non-causal `ClefTransformerLayer` (`hidden_size = 2048, num_heads = 16, head_dim = 128, intermediate_size = 5632`, QK RMSNorm + SwiGLU MLP) over `[1, question_i, option_{i,j}]` tokens, computing `final_logits = backbone_logits + alpha * schema_logits` (`alpha = softplus(raw_alpha)`), and computing both TypeSafe wire confidence and CLEF top-probability confidence (`top_prob_confidence`).
+- **Verified in unit and real checkpoint tests (`tests/unit/clef_pipeline_test.cc`):**
+  All 7/7 tests in `clef_pipeline_test` passed, including exact solo vs. ragged multi-request batch bit-equivalence and live weight loading and evaluation on the archived `Cloudflare/clef`, `Cloudflare/clef-flash`, and `Cloudflare/clef-omni` checkpoints on `/mnt/llm`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- CLEF decision model prompt/span encoding, `ClefJointSchemaHead` evaluation, and ragged multi-request batching
+  (`src/model/clef_pipeline.{h,cc}`, `src/model/CMakeLists.txt`, `tests/unit/clef_pipeline_test.cc`, `tests/unit/CMakeLists.txt`):
+  added `model::BuildClefOptions`, `model::EncodeClefRecord`, and `model::ParseClefHeadConfig` matching the reference `encoding.py` (`encode_record`) with `-1` shifted spans for next-token prediction; added `model::LoadClefHeadWeights`, `model::EvaluateClefJointHead`, and `model::EvaluateClefJointHeadBatch` implementing the 125M-parameter 2-layer bidirectional non-causal `ClefJointSchemaHead` (`backbone_logits + softplus(raw_alpha) * schema_logits`), TypeSafe wire confidence, and CLEF top-probability confidence (`top_prob_confidence`); and verified solo vs. ragged batch bit-equivalence and real checkpoint weight loading across `Cloudflare/clef`, `Cloudflare/clef-flash`, and `Cloudflare/clef-omni` on `/mnt/llm`, completing Spike 48 ([evidence](docs/experiments/m35-clef-decision-head-and-execution/README.md)).
+
 - Declarative `kimi-linear`, `deepseek2` (GLM-4.7-Flash), and `mistral4` (Mistral-Small-4) architecture mappings and split `k_b`/`v_b` MLA projections
   (`src/components/mla.cc`, `src/components/kda.cc`, `src/components/step.cc`, `src/spec/mappings/mla.{h,cc}`,
   `src/spec/mapping.{h,cc}`, `src/spec/mappings/rules.h`, `tests/unit/components_test.cc`, `tests/unit/spec_test.cc`):

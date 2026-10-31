@@ -2246,7 +2246,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         configurable, permissive by default (D-102). The image, audio and
         video decoders are chosen under D-017 and D-080, and they and the
         intake take the heavy path ([multimodal chat intake, data URI decode and context bounds](experiments/m35-multimodal-chat-intake/README.md)).
-- [ ] **Decision models over the Jev API** (D-101, the owner,
+- [x] **Decision models over the Jev API** (D-101, the owner,
       2026-10-02): `POST /v1/systemone`, wire-compatible with TypeSafe's
       Jev/SystemOne OpenAPI spec, which the TypeSafe SDKs, gateways and
       Workers AI's Clef share.
@@ -2261,7 +2261,8 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         rows of each option's tokens. It answers all of a request's
         questions jointly, with images and videos as Clef accepts them.
         Independent requests to each decision model batch internally,
-        including the joint head, without requiring a batch API route.
+        including the joint head, without requiring a batch API route
+        ([CLEF prompt/span assembly, joint schema head and ragged multi-request execution](experiments/m35-clef-decision-head-and-execution/README.md)).
       - **Wire behavior:** confidence follows TypeSafe's published
         formulas; Clef's reference reports the top probability instead,
         and that difference is recorded ([Jev /v1/systemone route and confidence formulas](experiments/m35-jev-systemone-api/README.md)).
