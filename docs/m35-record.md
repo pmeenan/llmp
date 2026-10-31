@@ -938,6 +938,20 @@ Implemented M3.5 plan item "Mixed prefill and generation waves for every model" 
   Enabled `Llm::supports_causal_waves()` for speculative models, supported adaptive plain fallback with 1-row `kDecode` segments and speculative multi-row verify execution via `speculative_->Step`, partitioned outcomes back to prompts, non-speculative generations, and speculative verify, and updated drafter catch-up (`CatchUpPrompt`) following completed prompts.
 - Verified in unit tests on workstation (`native`) and Spark (`spark-native`): `execution_contract_test` (7/7), `model_runner_test` (15/15), `decoding_test` (45/45), and `engine_llm_test` (56/56).
 
+## DSpark confidence calibration screen and confidence-budgeted verification (2026-10-31, Spike 28)
+
+Implemented M3.5 plan item "DSpark `conf_proj` calibration screen and confidence-budgeted verification width" (`docs/plan.md` lines 1954–1956; Spike 28; `docs/decisions.md` D-102 2026-10-20 amendment; [Flare](docs/flare-assessment.md#owner-decision-aggregate-completion-over-cadence)) ([details](experiments/m35-dspark-confidence-budget/README.md), prospective protocol `/tmp/protocol-m35-dspark-confidence-budget.md`, SHA-256 `71c203aeb8be017f4e4b2ece97c21331b1f66fb3e6a6810e272c0cd42e13a4c9`):
+- **Sinkhorn Pre-Norm Hidden State Carry (`src/components/hc.{h,cc}`, `src/components/step.{h,cc}`):**
+  Emitted pre-norm hidden stream sum `carry = sum` in `hc.mix` at `Site::kFinalNorm` when `f.carry_needed` is asserted; wired carry activation in `step.cc` when the output stage is `head.linear` with `confidence = true`. Admitted 1-column shapes across rank 1 and rank 2 in `CheckRole`.
+- **Markov Confidence Head (`src/components/blocks.cc`):**
+  Added parameter `confidence` and role `conf_proj` to `head.linear`, verified `markov == true` constraint in `HeadShapes`, and computed sigmoid dot products $c_i = \sigma(\text{conf\_proj} \cdot [h_i; w_1[\text{prev}]])$ emitting features $[1, \text{outputs}]$ in `Markov` / `HeadEmit` and `HeadReference`.
+- **Composed Spec Helper (`src/spec/stored.{h,cc}`):**
+  Added `spec::ConfigureComposedConfidenceHead` to bind `conf_proj.weight` to role `conf_proj` and set `confidence = true` on the drafter output stage post-composition, preserving existing frozen v1 spec digests when confidence is disabled.
+- **Confidence Budgeting & Calibration Screen (`src/execution/confidence_budget.{h,cc}`):**
+  Implemented `ExtractDraftConfidences` (payload bounds validation), `AdmitDraftsByConfidence` (causal prefix thresholding $\prod_{j=1}^m c_j \ge \tau$ inspecting $\le m$ only), `ChooseConfidenceVerifyRows` (expected committed tokens per calibrated step cost maximization), `ChooseWaveConfidenceBudgets` (multi-slot wave budget greedy marginal efficiency allocation), and `ConfidenceCalibration` (10-bin decile ECE and per-position metrics).
+- **Verified on Spark (`spark-native`):**
+  Tested on `spark` (`spark-c4e2`): `confidence_budget_test` (7/7 passed), `components_dsv4_test` (23/23 passed, including `MarkovConfidenceHeadMatchesItsReference`), `components_dsv4_models_test` (3/3 passed, including `DsparkConfidenceHeadCalibratesOnRealWeights` reading real DSpark v1 `conf_proj.weight` [4352, 1] BF16 weights, achieving ECE $\le 0.35$), `approvals_models_test` (1/1 passed), and `decoding_test` (45/45 passed).
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

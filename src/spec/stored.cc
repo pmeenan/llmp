@@ -320,6 +320,36 @@ std::expected<void, std::string> ConfigureComposedDraftVocabulary(ModelSpec& mod
   return Validate(model);
 }
 
+std::expected<void, std::string> ConfigureComposedConfidenceHead(ModelSpec& model,
+                                                                 std::string_view tensor) {
+  constexpr std::string_view kWhere = "confidence head";
+  if (model.stages.size() != 2 || model.stages.back().role != StageRole::kDrafter ||
+      !model.stages.back().drafting ||
+      !std::holds_alternative<BlockDraft>(*model.stages.back().drafting)) {
+    return Refuse(kWhere, "requires two stages and a composed Block drafter");
+  }
+  if (tensor.empty()) {
+    return Refuse(kWhere, "tensor name cannot be empty");
+  }
+  auto output = DrafterOutput(model.stages.back());
+  if (!output) return std::unexpected(output.error());
+  auto& c = *model.stages.back().heads.output;
+  const auto it = std::ranges::find(c.params, "confidence", &Param::name);
+  if (it != c.params.end()) {
+    it->value = true;
+  } else {
+    c.params.push_back({.name = "confidence", .value = ParamValue(true)});
+  }
+  const auto wit = std::ranges::find(c.weights, "conf_proj", &WeightBinding::role);
+  if (wit != c.weights.end()) {
+    wit->tensor = std::string(tensor);
+  } else {
+    c.weights.push_back({.role = "conf_proj", .tensor = std::string(tensor)});
+  }
+  Canonicalize(model);
+  return Validate(model);
+}
+
 std::expected<ModelSpec, std::string> ComposeStoredDrafter(
     const ModelSpec& target_spec, const ModelSpec& drafter_spec,
     std::optional<std::uint32_t> draft_vocab) {

@@ -420,8 +420,10 @@ std::expected<void, std::string> CheckRole(
       static_cast<std::uint64_t>(in.params.Int("rows")) > s.ne[1]) {
     return Refused("head.linear rows exceed the weight's vocabulary");
   }
-  bool same = s.rank == r.rank;
-  for (std::size_t d = 0; same && d < r.rank; ++d) {
+  bool same = s.rank == r.rank || (r.rank == 2 && r.ne.at(1) == 1 && s.rank == 1) ||
+              (r.rank == 1 && s.rank == 2 && s.ne.at(1) == 1);
+  const std::size_t check_dims = std::min<std::size_t>(r.rank, s.rank);
+  for (std::size_t d = 0; same && d < check_dims; ++d) {
     same = r.ne.at(d) == 0 || r.ne.at(d) == s.ne.at(d);
   }
   if (!same) {
@@ -2121,7 +2123,10 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       }
     }
   }
-  carry_needed = true;
+  flow.carry = {};
+  flow.carry2 = {};
+  carry_needed = instances->output && instances->output->def->kind == "head.linear" &&
+                 instances->output->params.Flag("confidence");
   ir::TensorId logits{};
   ir::TensorId greedy{};
   ir::TensorId features{};
@@ -2434,7 +2439,8 @@ std::expected<ComponentGraph, std::string> BuildComponent(
              .residual = out.residual_in,
              .carry = out.carry_in,
              .carry2 = out.carry2_in,
-             .side = [&](std::string_view) -> ir::TensorId { return out.side_in; }};
+             .side = [&](std::string_view) -> ir::TensorId { return out.side_in; },
+             .carry_needed = in.site != Site::kFinalNorm};
   if (in.def->emit == nullptr) return Refused("spatial component has no token fragment");
   auto emitted = in.def->emit(f);
   if (!emitted) return std::unexpected(emitted.error());

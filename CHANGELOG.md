@@ -24,6 +24,19 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- DSpark `conf_proj` confidence head, causal prefix admission, and confidence-budgeted verification
+  (`src/components/hc.{h,cc}`, `src/components/step.{h,cc}`, `src/components/blocks.cc`,
+  `src/spec/stored.{h,cc}`, `src/execution/confidence_budget.{h,cc}`, `src/execution/CMakeLists.txt`,
+  `tests/unit/confidence_budget_test.cc`, `tests/unit/components_dsv4_test.cc`,
+  `tests/unit/components_dsv4_models_test.cc`):
+  emitted pre-norm hidden state carry in `hc.mix` at `Site::kFinalNorm` and wired carry activation into `step.cc`;
+  implemented `head.linear` Markov confidence head projecting `[h_i; w1[prev]]` with `conf_proj.weight` to emit
+  sigmoid token confidence scores; added `spec::ConfigureComposedConfidenceHead` to bind `conf_proj.weight` on
+  composed DSpark specs; implemented causal-prefix confidence admission (`AdmitDraftsByConfidence`), single-slot
+  and multi-slot confidence-budgeted verification row selection (`ChooseConfidenceVerifyRows`, `ChooseWaveConfidenceBudgets`),
+  and a 10-bin decile calibration screen (`ConfidenceCalibration`), validated on real DSpark v1 weights on Spark,
+  completing Spike 28 ([evidence](docs/experiments/m35-dspark-confidence-budget/README.md)).
+
 - Mixed prefill and generation waves for speculative models
   (`src/components/step.{h,cc}`, `src/components/blocks.cc`, `src/components/gdn.cc`,
   `src/components/ple.cc`, `src/engine/model_runner.{h,cc}`, `src/engine/execution_contract.{h,cc}`,

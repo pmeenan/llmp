@@ -301,6 +301,9 @@ void Compare(const Instance& in, std::span<const format::TensorFormat> formats,
       check(graph->carry_out, io.carry, "carry");
       check(graph->carry2_out, io.carry2, "carry2");
     }
+    if (graph->step.features.valid()) {
+      check(graph->step.features, io.features_out, "features");
+    }
     for (const StepState& st : graph->step.state) {
       const std::uint8_t slot = step.shape.segments.at(st.ref.segment).slot;
       auto values = exec->Values(st.tensor);
@@ -794,6 +797,44 @@ TEST(ComponentsDsv4Test, AMarkovHeadAndAnInjectedEmbeddingMatchTheirReferences) 
                                              Matrix(Encoding::kF32, 3 * kWidth, kWidth),
                                              Vector(kWidth)};
   Compare(*embedding, ef, {}, blocks, kTolerance, kTolerance);
+}
+
+TEST(ComponentsDsv4Test, MarkovConfidenceHeadMatchesItsReference) {
+  constexpr std::uint64_t kVocab = 40;
+  // A confidence head requires markov = true.
+  EXPECT_FALSE(MakeInstance(
+      C("head.linear", {P("gather", B(false)), P("confidence", B(true)), P("markov", B(false))}),
+      kFacts, Site::kOutput, 0, 5));
+
+  auto head = MakeInstance(
+      C("head.linear", {P("gather", B(false)), P("markov", B(true)), P("confidence", B(true))}),
+      kFacts, Site::kOutput, 0, 5);
+  ASSERT_TRUE(head.has_value()) << head.error();
+
+  // weight, projection, ids (unused), markov_w1, markov_w2, conf_proj.
+  const std::vector<format::TensorFormat> hf{
+      Matrix(Encoding::kF32, kWidth, kVocab),
+      Vector(1),
+      Vector(1),
+      Matrix(Encoding::kF16, 8, kVocab),
+      Matrix(Encoding::kF16, 8, kVocab),
+      Matrix(Encoding::kF32, kWidth + 8, 1),
+  };
+  const std::vector<Step> blocks{
+      {.shape = {.phase = planner::Phase::kDraft,
+                 .segments = {Seg(0, 3, 9, 256, 3, true), Seg(1, 3, 2, 256, 3, true)}},
+       .tokens = {7, 1, 1, 30, 1, 1}},
+      {.shape = {.phase = planner::Phase::kDraft, .segments = {Seg(0, 2, 12, 256, 2)}},
+       .tokens = {3, 1}},
+  };
+
+  // Test 1: Lone head without carry input (conf_inp falls back to input stream rows).
+  Compare(*head, hf, {}, blocks, kTolerance, kTolerance);
+
+  // Test 2: Lone head with carry input (conf_inp reads carry).
+  Lone lone;
+  lone.inputs.carry = kWidth;
+  Compare(*head, hf, {}, blocks, kTolerance, kTolerance, lone);
 }
 
 // ---------------------------------------------------------------- compressor inputs

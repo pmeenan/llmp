@@ -219,6 +219,23 @@ downgrade a heavy-path change to the light loop on their own.
      or manifest provenance for specific families or roles, re-import only the
      affected artifacts (never the entire 350+ GB store) and `rsync` the store
      delta between `spark` and `spark-b`.
+  *Owner direction, 2026-10-31 (rolling pipeline and builder concurrency):*
+  - **Model split:** the orchestrating agent (or a `self` subagent at
+    `Model: "inherit"`) owns all investigations, architectural decisions,
+    prospective protocols, and whole-change reviews/adversarial challenges;
+    implementation builders use `Model: "flash"` in isolated worktrees.
+  - **Decouple CPU-heavy slices from Spark GPU slots (3–4 concurrent builders):**
+    keep 2 GPU/model-heavy slices progressing across `spark` and `spark-b` while
+    1–2 CPU/importer/API/spec slices progress concurrently in additional warm
+    worktrees on the workstation (using `hostlock shared` for local builds/tests
+    and a brief `spark-job` check at verification).
+  - **Rolling pipeline, no barrier waves:** pre-investigate and pre-write the
+    next prospective protocols while active builders are running; review,
+    verify, commit, and re-dispatch each builder as soon as *it* finishes
+    rather than waiting for all builders in a wave.
+  - **Incremental target builds during iteration:** builders compile only the
+    specific test target they are iterating on (`ninja -C build/native <target>_test`)
+    before running the slice's final check set.
 - **Don't hand off broken.** Checks pass before you end your turn; if they
   don't, say so plainly instead of papering over it. Skipped or disabled
   tests are called out by name, and a CTest summary with `Skipped` lines is

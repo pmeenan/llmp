@@ -68,6 +68,10 @@ std::expected<const ComponentRef*, std::string> DrafterOutput(const Stage& stage
 std::expected<void, std::string> ConfigureComposedDraftVocabulary(ModelSpec& model,
                                                                   std::uint32_t rows);
 
+// Enable and bind the Markov confidence head on a composed Block drafter.
+std::expected<void, std::string> ConfigureComposedConfidenceHead(
+    ModelSpec& model, std::string_view tensor = "conf_proj.weight");
+
 // The spec a v1 composition carries, with its components opened in the
 // composition's order (components[i] the artifact components()[i] names,
 // whose ID and architecture must be the recorded ones): every stage's

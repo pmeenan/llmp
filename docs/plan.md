@@ -441,9 +441,10 @@ family" guide, and its long-context scaling work.
         faster), retiring M3.6's DSpark C4 wall exception.
       Its first sub-slice was U1's engine seams (the M3.6 generality
       follow-ups below).
-- [ ] **Drafter confidence calibration screen (owner, 2026-10-20): early
+- [x] **Drafter confidence calibration screen (owner, 2026-10-20): early
       M3.5, beside the memory modes** (independent of them, and light: a
-      diagnostic, no default changes). Bind DSpark's `conf_proj` (imported
+      diagnostic, no default changes; [evidence and screen](experiments/m35-dspark-confidence-budget/README.md)).
+      Bind DSpark's `conf_proj` (imported
       but unbound today, `src/spec/mappings/dsv4.cc`) through the shared
       drafter mapping as a per-row confidence output, and record predicted
       against realised acceptance (cumulative per row, calibration buckets,

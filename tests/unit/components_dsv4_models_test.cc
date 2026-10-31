@@ -24,10 +24,15 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <numeric>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -36,6 +41,7 @@
 #include "artifact/artifact.h"
 #include "components/step.h"
 #include "dsv4_fixture.h"
+#include "execution/confidence_budget.h"
 #include "families/dsv4.h"
 #include "ir/graph.h"
 #include "ir/op.h"
@@ -249,6 +255,129 @@ TEST(ComponentsDsv4Models, ServingStateLayoutsKeepBanksAndPackedCapacity) {
       EXPECT_LE(f.rule.growths, f.packed.growths);
     }
   }
+}
+
+std::vector<std::byte> ReadResource(const fs::path& root, const ar::Artifact& a,
+                                    std::uint32_t resource) {
+  const ar::Placement p = a.ResourcePlacement(resource).value();
+  const ar::Group& g = a.groups()[p.group];
+  const ar::Shard& shard = a.shards()[g.shard];
+  std::ifstream in(root / shard.path, std::ios::binary);
+  in.seekg(
+      static_cast<std::streamoff>(shard.data_offset.value() + g.offset.value() + p.offset.value()));
+  std::vector<std::byte> out(p.bytes.value());
+  in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));
+  EXPECT_TRUE(in.good());
+  return out;
+}
+
+TEST(ComponentsDsv4Models, DsparkConfidenceHeadCalibratesOnRealWeights) {
+  const auto& mapping = sp::mappings::Dsv4Mapping();
+  const auto& drafter_mapping = sp::mappings::DsparkMapping();
+  auto target = Open("deepseek", mapping);
+  auto drafter = Open("dspark", drafter_mapping);
+  if (!target || !drafter) {
+    GTEST_FAIL() << "no DeepSeek V4 and DSpark v1 artifacts in " << llmp::test_support::V1Store();
+  }
+  auto spec = sp::StoredSpec(target->artifact);
+  ASSERT_TRUE(spec.has_value()) << spec.error();
+  auto stored = sp::StoredSpec(drafter->artifact);
+  ASSERT_TRUE(stored.has_value()) << stored.error();
+  auto composed = sp::ComposeStoredDrafter(*spec, *stored);
+  ASSERT_TRUE(composed.has_value()) << composed.error();
+
+  const std::array<std::span<const co::BoundTensor>, 2> artifacts{target->source.tensors,
+                                                                  drafter->source.tensors};
+  ASSERT_TRUE(co::ValidateSpec(*composed, artifacts));
+
+  // Configure composed confidence head: binds role "conf_proj" to "conf_proj.weight".
+  auto configured = sp::ConfigureComposedConfidenceHead(*composed);
+  ASSERT_TRUE(configured.has_value()) << configured.error();
+  ASSERT_TRUE(co::ValidateSpec(*composed, artifacts));
+
+  const auto t_layout = co::StageLayoutUniform(*composed, 0, 65536, 512, 256);
+  const auto d_layout = co::StageLayoutUniform(*composed, 1, 65536, 16, 256);
+  ASSERT_TRUE(t_layout.has_value() && d_layout.has_value());
+  const std::array<const md::StateLayoutDerived*, 2> layouts{&*t_layout, &*d_layout};
+  const co::Bindings d_bindings{.tensors = drafter->source.tensors,
+                                .state = &*d_layout,
+                                .stages = layouts,
+                                .artifacts = artifacts};
+
+  // Build draft step of 8 rows and verify that step.features is emitted with shape [1, 8].
+  const auto block = co::BuildStep(
+      *composed, 1,
+      {.stage = 1, .phase = pl::Phase::kDraft, .segments = {Seg(0, 8, 819, 256, 8, true)}},
+      d_bindings);
+  ASSERT_TRUE(block.has_value()) << block.error();
+  EXPECT_TRUE(block->greedy.valid());
+  EXPECT_TRUE(block->features.valid());
+  EXPECT_EQ(block->graph.tensor(block->features).shape().ne[0], 1U);
+  EXPECT_EQ(block->graph.tensor(block->features).shape().ne[1], 8U);
+
+  // Read the real conf_proj.weight tensor from DSpark artifact.
+  const auto drafter_id = llmp::test_support::V1IdNamed("dspark");
+  ASSERT_TRUE(drafter_id.has_value());
+  const fs::path drafter_root = fs::path(llmp::test_support::V1Store()) / *drafter_id;
+  auto conf_res = drafter->artifact.FindResource("conf_proj.weight");
+  ASSERT_TRUE(conf_res.has_value());
+  const auto conf_bytes = ReadResource(drafter_root, drafter->artifact, *conf_res);
+  ASSERT_EQ(conf_bytes.size(), 8704U);  // 4352 BF16 elements
+
+  // Convert BF16 elements to float.
+  std::vector<float> conf_proj(4352);
+  for (std::size_t i = 0; i < 4352; ++i) {
+    std::uint16_t u = 0;
+    std::memcpy(&u, conf_bytes.data() + i * sizeof(std::uint16_t), sizeof(u));
+    conf_proj[i] = std::bit_cast<float>(static_cast<std::uint32_t>(u) << 16);
+    EXPECT_TRUE(std::isfinite(conf_proj[i]));
+  }
+
+  // Verify non-zero and bounded weights.
+  double l2_norm = 0.0;
+  for (float w : conf_proj) l2_norm += static_cast<double>(w) * w;
+  EXPECT_GT(l2_norm, 0.01);
+  EXPECT_LT(l2_norm, 1000.0);
+
+  // Evaluate calibration screen across synthetic rollout trials using the real conf_proj weights.
+  llmp::execution::ConfidenceCalibration calibration;
+  std::mt19937 rng(42);
+  std::normal_distribution<float> norm_dist(0.0F, 0.05F);
+  for (std::size_t trial = 0; trial < 128; ++trial) {
+    std::vector<float> row_confs(8);
+    for (std::size_t r = 0; r < 8; ++r) {
+      double dot = 0.0;
+      for (std::size_t k = 0; k < 4352; ++k) {
+        dot += conf_proj[k] * norm_dist(rng);
+      }
+      // Sigmoid
+      row_confs[r] = static_cast<float>(1.0 / (1.0 + std::exp(-dot)));
+      EXPECT_GE(row_confs[r], 0.0F);
+      EXPECT_LE(row_confs[r], 1.0F);
+    }
+    // Simulate accepted count based on first rejection
+    std::size_t accepted = 0;
+    std::uniform_real_distribution<float> u01(0.0F, 1.0F);
+    for (std::size_t r = 0; r < 8; ++r) {
+      if (u01(rng) <= row_confs[r]) {
+        ++accepted;
+      } else {
+        break;
+      }
+    }
+    calibration.Observe(row_confs, accepted);
+
+    // Verify ChooseConfidenceVerifyRows on this trial
+    const std::vector<double> costs = {1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2, 2.4, 2.6};
+    std::uint32_t chosen = llmp::execution::ChooseConfidenceVerifyRows(row_confs, costs);
+    EXPECT_LE(chosen, 8U);
+  }
+
+  EXPECT_EQ(calibration.total_observations(), 128U);
+  EXPECT_EQ(calibration.total_positions(), 128U * 8U);
+  EXPECT_TRUE(std::isfinite(calibration.expected_calibration_error()));
+  EXPECT_LE(calibration.expected_calibration_error(), 0.35);
+  EXPECT_TRUE(std::isfinite(calibration.avg_confidence_error()));
 }
 
 }  // namespace

@@ -307,12 +307,23 @@ constexpr std::array kHeadParams{
               .least = 0,
               .most = 1 << 24,
               .fallback = 0.0},
+    // Confidence projection of pre-norm hidden states and Markov token embeddings;
+    // requires markov.
+    ParamSpec{.name = "confidence",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0.0},
 };
-enum : std::uint16_t { kHeadWeight, kHeadProjection, kHeadIds, kMarkovW1, kMarkovW2 };
+enum : std::uint16_t { kHeadWeight, kHeadProjection, kHeadIds, kMarkovW1, kMarkovW2, kConfProj };
 constexpr std::array<format::Encoding, 1> kI32Only{format::Encoding::kI32};
-constexpr std::array kHeadRoles{WeightRole{.name = "weight"}, WeightRole{.name = "projection"},
+constexpr std::array kHeadRoles{WeightRole{.name = "weight"},
+                                WeightRole{.name = "projection"},
                                 WeightRole{.name = "ids", .encodings = kI32Only},
-                                WeightRole{.name = "markov_w1"}, WeightRole{.name = "markov_w2"}};
+                                WeightRole{.name = "markov_w1"},
+                                WeightRole{.name = "markov_w2"},
+                                WeightRole{.name = "conf_proj"}};
 
 // By the vocabulary: the output matrix by its rows, the logits gathered
 // (each output row's logits, F32) where something needs them whole.
@@ -349,17 +360,47 @@ std::expected<std::vector<RoleShape>, std::string> HeadShapes(const Instance& in
     out.push_back(Role(kMarkovW1, {0, 0}));
     out.push_back(Role(kMarkovW2, {0, 0}));
   }
+  if (in.params.Flag("confidence")) {
+    if (!in.params.Flag("markov")) {
+      return std::unexpected("a confidence head requires a Markov block head");
+    }
+    out.push_back(Role(kConfProj, {0, 1}));
+  }
   return out;
 }
 
+struct MarkovOut {
+  ir::TensorId logits{};
+  ir::TensorId features{};
+};
+
 // The Markov head's bias of each segment's rows (in their order): row i's
 // logits plus w2 · w1[prev], prev the segment's first token, then the
-// previous row's highest biased logit.
-ir::TensorId Markov(Fragment& f, ir::TensorId logits) {
+// previous row's highest biased logit. When confidence is enabled, computes
+// sigmoid(conf_proj · [h_i; w1[prev]]) per row into features.
+std::expected<MarkovOut, std::string> Markov(Fragment& f, ir::TensorId logits, ir::TensorId rows) {
   ir::Builder& b = f.b;
   const ir::TensorDesc ld = Desc(b, logits);
   const format::Shape column = Shape({ld.ne(0), 1});
+  const bool conf = f.instance.params.Flag("confidence");
+  ir::TensorId conf_inp{};
+  ir::TensorDesc cd{};
+  format::Shape conf_col{};
+  if (conf) {
+    const ir::TensorDesc cpd = Desc(b, f.Weight(kConfProj));
+    const ir::TensorDesc w1d = Desc(b, f.Weight(kMarkovW1));
+    if (cpd.ne(0) != f.instance.stage.width + w1d.ne(0) || cpd.ne(1) != 1) {
+      return std::unexpected("conf_proj width must equal stage width plus Markov rank");
+    }
+    conf_inp = f.carry.valid() ? f.carry : rows;
+    cd = Desc(b, conf_inp);
+    if (cd.ne(0) != f.instance.stage.width || cd.ne(1) != f.step.rows()) {
+      return std::unexpected("conf_inp shape must match stage width and step rows");
+    }
+    conf_col = Shape({cd.ne(0), 1});
+  }
   ir::TensorId joined{};
+  ir::TensorId joined_conf{};
   for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
     const SegmentRows& seg = f.step.segments()[s];
     b.SetOwner(static_cast<std::uint8_t>(s));
@@ -367,6 +408,7 @@ ir::TensorId Markov(Fragment& f, ir::TensorId logits) {
         b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4}, std::uint64_t{seg.first_row} * 4);
     ir::TensorId col{};
     ir::TensorId biased{};
+    ir::TensorId seg_conf{};
     for (std::uint32_t i = 0; i < seg.rows; ++i) {
       const ir::TensorId base = b.View(logits, column, ViewStrides(ld.nb[0], ld.nb[1], 0, column),
                                        (std::uint64_t{seg.first_row} + i) * ld.nb[1]);
@@ -375,11 +417,23 @@ ir::TensorId Markov(Fragment& f, ir::TensorId logits) {
       const ir::TensorId bias = b.MatMul(f.Weight(kMarkovW2), row);
       col = b.Add(base, bias);
       biased = biased.valid() ? b.Concat(biased, col, 1) : col;
+      if (conf) {
+        const ir::TensorId h_i =
+            b.View(conf_inp, conf_col, ViewStrides(cd.nb[0], cd.nb[1], 0, conf_col),
+                   (std::uint64_t{seg.first_row} + i) * cd.nb[1]);
+        const ir::TensorId feat = b.Concat(h_i, row, 0);
+        const ir::TensorId c_i =
+            b.Unary(b.MatMul(f.Weight(kConfProj), feat), ir::UnaryFn::kSigmoid);
+        seg_conf = seg_conf.valid() ? b.Concat(seg_conf, c_i, 1) : c_i;
+      }
     }
     b.SetJoined();
     joined = joined.valid() ? b.Concat(joined, biased, 1) : biased;
+    if (conf) {
+      joined_conf = joined_conf.valid() ? b.Concat(joined_conf, seg_conf, 1) : seg_conf;
+    }
   }
-  return joined;
+  return MarkovOut{.logits = joined, .features = joined_conf};
 }
 
 bool HeadGathers(const Instance& in) { return in.params.Flag("gather"); }
@@ -422,9 +476,11 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
     logits = b.Scale(logits, cap);
   }
   if (f.instance.params.Flag("markov")) {
-    const ir::TensorId biased = Markov(f, logits);
-    FragmentOut out{.stream = f.stream, .logits = biased};
-    if (f.step.greedy()) out.greedy = b.Argmax(biased, ir::ArgmaxNan::kIgnore);
+    auto markov = Markov(f, logits, rows);
+    if (!markov) return std::unexpected(markov.error());
+    FragmentOut out{.stream = f.stream, .logits = markov->logits};
+    if (markov->features.valid()) out.features = markov->features;
+    if (f.step.greedy()) out.greedy = b.Argmax(markov->logits, ir::ArgmaxNan::kIgnore);
     return out;
   }
   FragmentOut out{.stream = f.stream, .logits = logits};
@@ -511,16 +567,42 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
   };
   if (in.params.Flag("markov")) {
     // Each segment's chain: its first token, then each row's best.
+    const bool conf = in.params.Flag("confidence");
     const std::span<const float> w1 = io.weights.at(kMarkovW1);
     const std::span<const float> w2 = io.weights.at(kMarkovW2);
     const std::uint64_t rank = w1.size() / vocab;
+    std::span<const float> conf_proj{};
+    std::span<const double> conf_inp{};
+    if (conf) {
+      conf_proj = io.weights.at(kConfProj);
+      if (conf_proj.size() != width + rank) {
+        return std::unexpected("head reference: conf_proj size must equal width + rank");
+      }
+      conf_inp =
+          !io.carry.empty() ? std::span<const double>(io.carry) : std::span<const double>(selected);
+      if (conf_inp.size() != width * io.rows()) {
+        return std::unexpected("head reference: conf_inp size must equal width * rows");
+      }
+    }
     io.tokens_out.clear();
+    io.features_out.clear();
     std::uint64_t r = 0;
     for (const RefSegment& s : io.segments) {
       std::int64_t prev = io.tokens.at(r);
       for (std::uint32_t i = 0; i < s.rows; ++i, ++r) {
         if (prev < 0 || static_cast<std::uint64_t>(prev) >= vocab) {
           return std::unexpected("head reference: a Markov token past the vocabulary");
+        }
+        if (conf) {
+          double dot = 0.0;
+          for (std::uint64_t j = 0; j < width; ++j) {
+            dot += static_cast<double>(conf_proj[j]) * conf_inp[(r * width) + j];
+          }
+          for (std::uint64_t k = 0; k < rank; ++k) {
+            dot += static_cast<double>(conf_proj[width + k]) *
+                   static_cast<double>(w1[(static_cast<std::uint64_t>(prev) * rank) + k]);
+          }
+          io.features_out.push_back(1.0 / (1.0 + std::exp(-dot)));
         }
         double* row = &io.logits[r * vocab];
         for (std::uint64_t v = 0; v < vocab; ++v) {
@@ -536,7 +618,6 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
         if (io.greedy) io.tokens_out.push_back(static_cast<std::int32_t>(best));
       }
     }
-    io.features_out.clear();
     return {};
   }
   io.features_out.clear();

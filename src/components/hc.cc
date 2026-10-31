@@ -266,6 +266,7 @@ std::expected<FragmentOut, std::string> SinkhornEmit(Fragment& f) {
       sum = b.Add(sum, b.Mul(xh, wh));
     }
     return FragmentOut{.stream = b.Mul(b.RmsNorm(sum, eps), parameters.Norm(kMixPostNorm)),
+                       .carry = f.carry_needed ? sum : ir::TensorId{},
                        .narrowed = in.params.Flag("gather")};
   }
   const std::uint64_t rows = Desc(b, x).ne(2);

@@ -509,6 +509,10 @@ add_executable(adaptive_depth_test adaptive_depth_test.cc)
 target_link_libraries(adaptive_depth_test PRIVATE llmp_execution)
 llmp_gtest(adaptive_depth_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+add_executable(confidence_budget_test confidence_budget_test.cc)
+target_link_libraries(confidence_budget_test PRIVATE llmp_execution)
+llmp_gtest(confidence_budget_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 add_executable(sampling_test sampling_test.cc)
 target_link_libraries(sampling_test PRIVATE llmp_sampling)
 llmp_gtest(sampling_test TEST_PREFIX unit. PROPERTIES LABELS unit)
@@ -1288,7 +1292,7 @@ llmp_gtest(components_dsv4_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 add_executable(components_dsv4_models_test components_dsv4_models_test.cc)
 target_link_libraries(components_dsv4_models_test PRIVATE llmp_components llmp_spec llmp_model
                                                           llmp_artifact llmp_json llmp_runtime
-                                                          llmp_test_v1_frozen)
+                                                          llmp_execution llmp_test_v1_frozen)
 llmp_gtest(components_dsv4_models_test TEST_PREFIX unit. PROPERTIES LABELS "unit\;models")
 
 # The planner (D-107): policies, patterns, selection, placement, lanes and
