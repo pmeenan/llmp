@@ -24,6 +24,11 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Shared QSA preparation/pooling supports additional widths, rotation spans
+  and pooling ratios through streaming recipes, preserving typed state
+  ownership and qualified kernels
+  ([scope and checks](docs/experiments/qsa-preparation/RESULTS.md)).
+
 - Shared common-MMA owner attention supports additional compiled head sizes,
   actual KV-head geometry and finite positive softcaps. Focused correctness
   and bounded regression checks pass

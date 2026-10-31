@@ -1936,6 +1936,79 @@ bool AcceptsQsaPool(const ex::CapabilityQuery& q) {
   return Built(q) && p && p->ratio >= 1 && p->ratio <= 32 && QsaRope(p->rope) && d >= 64 &&
          d <= 512 && d % 32 == 0 && Has(q, 5);
 }
+// Streaming IMROPE keeps the primitive's forward, non-YaRN scalar domain.
+// The lowerer authenticates replicated text positions; no section is guessed.
+bool QsaStreamingRope(const ir::RopeParams& r, std::uint64_t d, float eps, std::uint64_t step) {
+  std::uint64_t sections = 0;
+  for (const auto section : r.sections) sections += section;
+  if (r.mode != ir::RopeMode::kInterleavedMulti || r.inverse || r.table || r.llama3 ||
+      r.rotated_dims != UINT32_MAX || r.ext_factor != 0.0F || !std::isfinite(r.base) ||
+      !(r.base > 0.0F) || !std::isfinite(r.beta_fast) || !std::isfinite(r.beta_slow) ||
+      sections == 0 || sections > INT32_MAX || r.original_context > INT32_MAX || step == 0 ||
+      step > INT32_MAX || r.dims == 0)
+    return false;
+  return QsaStreamingScalars({.eps = eps,
+                              .theta_scale = std::pow(r.base, -2.0F / static_cast<float>(r.dims)),
+                              .frequency_scale = r.scale,
+                              .attention = r.attn_factor,
+                              .dims = r.dims,
+                              .offset = r.offset,
+                              .step = static_cast<std::uint32_t>(step)},
+                             d);
+}
+
+bool AcceptsQsaPrepStreaming(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::NormRopeParams>(q);
+  const auto* x = Operand(q, 0);
+  if (!Built(q) || !p || !x || !Has(q, 2) || Has(q, 3) || AcceptsQsaPrep(q)) return false;
+  const auto d = x->ne[0], heads = x->ne[1], rows = x->ne[2];
+  if (d == 0 || heads == 0 || heads > INT32_MAX || rows == 0 || rows > INT32_MAX / heads ||
+      x->ne[3] != 1 || d > INT64_MAX / 4ULL / heads / rows ||
+      !QsaStreamingRope(p->rope, d, p->eps, d))
+    return false;
+  const auto* norm = Operand(q, 1);
+  const auto* pos = Operand(q, 2);
+  const auto* out = Operand(q, ex::kOutputOperand);
+  if (x->encoding != Encoding::kF32 || x->layout != Layout::kDense || !KnownAligned(*x, 4))
+    return false;
+  if (x->memory) {
+    const auto& m = *x->memory;
+    const auto& nb = m.nb;
+    if (m.view_offset != 0 || nb[0] != 4 || nb[1] % 4 || nb[1] / 4 < d || nb[1] / 4 > INT32_MAX ||
+        nb[2] % 4 || nb[2] > INT64_MAX / rows || nb[1] > (UINT64_MAX - d * 4) / heads ||
+        (heads - 1) * nb[1] + d * 4 > nb[2] || nb[3] != nb[2] * rows)
+      return false;
+  }
+  return norm && pos && norm->encoding == Encoding::kF32 && pos->encoding == Encoding::kI32 &&
+         HcNativeStorage(norm, 4) && HcNativeStorage(pos, 4) &&
+         norm->ne == std::array<std::uint64_t, 4>{d, 1, 1, 1} &&
+         pos->ne == std::array<std::uint64_t, 4>{4 * rows, 1, 1, 1} &&
+         (!out || (out->encoding == Encoding::kF32 && out->ne == x->ne && HcNativeStorage(out, 4)));
+}
+
+bool AcceptsQsaPoolStreaming(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::BlockPoolParams>(q);
+  const auto* raw = Operand(q, 0);
+  const auto* blocks = Operand(q, 1);
+  const auto* norm = Operand(q, 2);
+  if (!Built(q) || !p || !raw || !blocks || !norm || !Has(q, 5) || AcceptsQsaPool(q) ||
+      !QsaStreamingRope(p->rope, raw->ne[0], p->eps, p->ratio))
+    return false;
+  const auto d = raw->ne[0], cells = raw->ne[1];
+  const auto* positions = Operand(q, 5);
+  if (raw->encoding != Encoding::kF32 || blocks->encoding != Encoding::kBF16 ||
+      norm->encoding != Encoding::kF32 || !HcNativeStorage(raw, 4) || !HcNativeStorage(blocks, 2) ||
+      !HcNativeStorage(norm, 4) || !positions || positions->encoding != Encoding::kI32 ||
+      positions->layout != Layout::kDense || positions->ne[0] == 0 ||
+      positions->ne[0] > 4ULL * INT32_MAX || positions->ne[1] != 1 || positions->ne[2] != 1 ||
+      positions->ne[3] != 1 || !KnownAligned(*positions, 4) ||
+      (positions->memory && positions->memory->nb[0] != 4))
+    return false;
+  return cells > 0 && cells <= INT32_MAX && d <= INT64_MAX / 4ULL / cells && cells >= p->ratio &&
+         cells % p->ratio == 0 && raw->ne[2] == 1 && raw->ne[3] == 1 && blocks->ne[0] == d &&
+         blocks->ne[1] >= cells / p->ratio && blocks->ne[1] <= INT32_MAX && blocks->ne[2] == 1 &&
+         blocks->ne[3] == 1 && norm->ne == std::array<std::uint64_t, 4>{d, 1, 1, 1};
+}
 // llmp.qsa.topk and llmp.qsa.attn: 256-wide heads at most 16 to a KV head,
 // arbitrary positive indexer dimensions/heads, the selection within its tiles.
 bool AcceptsQsaAttention(const ex::CapabilityQuery& q) {
@@ -3120,6 +3193,14 @@ const std::array kEntries = {
           "; selectable for the build's SASS architectures: blocks of 1 to 32 cells, with a "
           "forward unscaled 64-dimension interleaved rotation; lowering requires canonical "
           "typed block positions/cells and stored raw keys"},
+    Entry{kQsaPrepStreamingName,
+          Cap(F(FusedKind::kRmsNormMulRope), kNormMulRope, &AcceptsQsaPrepStreaming, true, {}, 0),
+          "; streaming warp reduction for bounded positive head widths and forward replicated "
+          "IMROPE spans, offsets, frequency and amplitude scales; no temporary allocation"},
+    Entry{kQsaPoolStreamingName,
+          Cap(F(FusedKind::kMeanPoolNormRopeStore), kQsaPoolRules, &AcceptsQsaPoolStreaming, true),
+          "; streaming ordered pooling over bounded positive ratios and widths; completed "
+          "blocks only, authenticated owners and forward replicated IMROPE"},
     Entry{kQsaAttentionName,
           Cap(F(FusedKind::kBlockSparseAttention), kQsaAttnRules, &AcceptsQsaAttention, false, {},
               0, {}, 0, kQsaAttentionSteps),

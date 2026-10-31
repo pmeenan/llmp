@@ -1993,6 +1993,156 @@ TEST(GgmlLowerQwen38Test, QsaIndexerCapabilityChecksShapesStorageAndScratchBound
   }
 }
 
+TEST(GgmlLowerQwen38Test, QsaStreamingRefusesMalformedPhysicalNodesAndAliases) {
+  auto arena = kg::TensorArena::Create(64);
+  ASSERT_TRUE(arena);
+  auto* c = arena->context();
+  std::uint64_t address = 1ULL << 40;
+  const auto bind = [&](ggml_tensor* node) {
+    address += 1ULL << 30;
+    kg::TensorArena::Bind(node, address);
+    return node;
+  };
+  constexpr std::int64_t d = 513, heads = 3, rows = 7, ratio = 37;
+  auto* x = bind(ggml_new_tensor_2d(c, GGML_TYPE_F32, 2 * d * heads, rows));
+  auto* weight = bind(ggml_new_tensor_1d(c, GGML_TYPE_F32, d));
+  auto* positions = bind(ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * rows));
+  kg::QsaStreamingParams params{
+      .eps = 1e-6F, .theta_scale = 0.9F, .dims = 128, .offset = 4, .step = 2 * d};
+  auto* prep = bind(kg::QsaPrepStreaming(c, x, weight, positions, d, heads, params));
+  ASSERT_TRUE(kg::CheckQsaPrepSchedule(prep, true));
+  EXPECT_FALSE(kg::CheckQsaPrepSchedule(prep, false));
+  const auto saved = *prep;
+  prep->data = x->data;
+  EXPECT_FALSE(kg::CheckQsaPrep(prep));
+  *prep = saved;
+  prep->ne[1] = INT64_MAX;
+  EXPECT_FALSE(kg::CheckQsaPrep(prep));
+  *prep = saved;
+  prep->ne[2] = INT32_MAX;
+  EXPECT_FALSE(kg::CheckQsaPrep(prep));
+  *prep = saved;
+  const auto saved_x = *x;
+  x->nb[1] = UINT64_MAX;
+  EXPECT_FALSE(kg::CheckQsaPrep(prep));
+  *x = saved_x;
+  // A current pointer alone does not prove a view is within its parent.
+  auto* parent =
+      bind(ggml_new_tensor_1d(c, GGML_TYPE_I8, static_cast<std::int64_t>(ggml_nbytes(x))));
+  x->view_src = parent;
+  x->view_offs = 0;
+  x->data = parent->data;
+  ASSERT_TRUE(kg::CheckQsaPrep(prep));
+  --parent->ne[0];
+  EXPECT_FALSE(kg::CheckQsaPrep(prep));
+  ++parent->ne[0];
+  x->data = static_cast<char*>(parent->data) + 4;
+  EXPECT_FALSE(kg::CheckQsaPrep(prep));
+  *x = saved_x;
+  auto* raw = bind(ggml_new_tensor_2d(c, GGML_TYPE_F32, d, 5 * ratio));
+  auto* blocks = bind(ggml_new_tensor_2d(c, GGML_TYPE_BF16, d, 5));
+  params.step = ratio;
+  auto* pool = bind(kg::QsaPoolStreaming(c, raw, blocks, weight, positions, params));
+  ASSERT_TRUE(kg::CheckQsaPoolSchedule(pool, true));
+  EXPECT_FALSE(kg::CheckQsaPoolSchedule(pool, false));
+  const auto saved_weight = *weight;
+  // The pool reads weight[i], so a measurable vector is insufficient:
+  // a zero stride declares only one float, while a padded stride skips values.
+  for (const std::size_t stride : {0U, 8U}) {
+    weight->nb[0] = stride;
+    EXPECT_FALSE(kg::CheckQsaPool(pool));
+  }
+  *weight = saved_weight;
+  auto* weight_parent = bind(ggml_new_tensor_1d(c, GGML_TYPE_I8, 4));
+  weight->view_src = weight_parent;
+  weight->view_offs = 0;
+  weight->data = weight_parent->data;
+  weight->nb[0] = 0;
+  EXPECT_FALSE(kg::CheckQsaPool(pool));
+  weight->nb[0] = sizeof(float);
+  weight_parent->ne[0] = d * 4;
+  ASSERT_TRUE(kg::CheckQsaPool(pool));
+  --weight_parent->ne[0];
+  EXPECT_FALSE(kg::CheckQsaPool(pool));
+  *weight = saved_weight;
+  const auto saved_blocks = *blocks;
+  for (const auto* operand : {raw, weight, positions, pool}) {
+    blocks->data = operand->data;
+    EXPECT_FALSE(kg::CheckQsaPool(pool));
+  }
+  *blocks = saved_blocks;
+  raw->ne[1] = INT64_MAX;
+  EXPECT_FALSE(kg::CheckQsaPool(pool));
+  raw->ne[1] = 5 * ratio;
+  auto* block_parent =
+      bind(ggml_new_tensor_1d(c, GGML_TYPE_I8, static_cast<std::int64_t>(ggml_nbytes(blocks))));
+  blocks->view_src = block_parent;
+  blocks->data = block_parent->data;
+  ASSERT_TRUE(kg::CheckQsaPool(pool));
+  --block_parent->ne[0];
+  EXPECT_FALSE(kg::CheckQsaPool(pool));
+  for (const auto step : {0U, std::uint32_t{INT32_MAX} + 1}) {
+    params.step = step;
+    EXPECT_FALSE(kg::QsaStreamingScalars(params, d));
+  }
+  params.step = ratio;
+  params.offset = UINT32_MAX;
+  EXPECT_FALSE(kg::QsaStreamingScalars(params, d));
+}
+
+TEST(GgmlLowerQwen38Test, QsaStreamingCapabilitiesKeepActualRotationAndStorageBounds) {
+  const auto* prep = kg::CapabilityOf(kg::kQsaPrepStreamingName);
+  const auto* pool = kg::CapabilityOf(kg::kQsaPoolStreamingName);
+  ASSERT_NE(prep, nullptr);
+  ASSERT_NE(pool, nullptr);
+  ir::NormRopeParams norm{.eps = 1e-6F};
+  norm.rope.mode = ir::RopeMode::kInterleavedMulti;
+  norm.rope.dims = 128;
+  norm.rope.sections = {3, 5, 7, 11};
+  std::array operands{
+      ex::OperandFormat{.operand = 0, .ne = {513, 3, 7, 1}},
+      ex::OperandFormat{.operand = 1, .ne = {513, 1, 1, 1}},
+      ex::OperandFormat{
+          .operand = 2, .encoding = llmp::format::Encoding::kI32, .ne = {28, 1, 1, 1}}};
+  ex::CapabilityQuery query{
+      .operands = operands, .arch = 121, .params = std::as_bytes(std::span(&norm, 1))};
+  ASSERT_TRUE(prep->accepts(query));
+  const auto original = norm;
+  for (int mutation = 0; mutation < 8; ++mutation) {
+    norm = original;
+    if (mutation == 0) norm.rope.dims = 514;
+    if (mutation == 1) norm.rope.offset = UINT32_MAX;
+    if (mutation == 2) norm.rope.inverse = true;
+    if (mutation == 3) norm.rope.table = true;
+    if (mutation == 4) norm.rope.rotated_dims = 64;
+    if (mutation == 5) norm.rope.ext_factor = 1.0F;
+    if (mutation == 6) norm.rope.base = std::numeric_limits<float>::infinity();
+    if (mutation == 7) norm.eps = -1.0F;
+    EXPECT_FALSE(prep->accepts(query));
+  }
+  norm = original;
+  operands[0].ne[1] = INT64_MAX;
+  EXPECT_FALSE(prep->accepts(query));
+  operands[0].ne = {513, 3, 7, 1};
+  operands[0].memory = ex::OperandMemory{.nb = {4, 2052, 6156, 43092}, .view_offset = 4};
+  EXPECT_FALSE(prep->accepts(query));
+  ir::BlockPoolParams pooled{.eps = 1e-6F, .ratio = 37, .rope = original.rope};
+  const std::array pool_operands{
+      ex::OperandFormat{.operand = 0, .ne = {513, 185, 1, 1}},
+      ex::OperandFormat{
+          .operand = 1, .encoding = llmp::format::Encoding::kBF16, .ne = {513, 5, 1, 1}},
+      ex::OperandFormat{.operand = 2, .ne = {513, 1, 1, 1}},
+      ex::OperandFormat{
+          .operand = 5, .encoding = llmp::format::Encoding::kI32, .ne = {28, 1, 1, 1}}};
+  query.operands = pool_operands;
+  query.params = std::as_bytes(std::span(&pooled, 1));
+  EXPECT_TRUE(pool->accepts(query));
+  for (const auto ratio : {0U, 36U, UINT32_MAX}) {
+    pooled.ratio = ratio;
+    EXPECT_FALSE(pool->accepts(query));
+  }
+}
+
 TEST(GgmlLowerQwen38Test, FastCapabilitiesPreserveTheOperationsParameters) {
   const ex::Capability* lo = kg::CapabilityOf(kg::kHcLoName);
   ASSERT_NE(lo, nullptr);

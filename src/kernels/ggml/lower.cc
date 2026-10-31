@@ -826,7 +826,8 @@ std::expected<void, KernelFailure> Lowering::CheckQsaInputs() {
         return Refused("a compressor requires its owner's typed bounded pool reads");
       }
     }
-    if (n.key == ir::Fused(FusedKind::kRmsNormMulRope) && Selected(id) == kQsaPrepName) {
+    if (n.key == ir::Fused(FusedKind::kRmsNormMulRope) &&
+        (Selected(id) == kQsaPrepName || Selected(id) == kQsaPrepStreamingName)) {
       if (!positions(n.src[2], ir::kJoinedSegment, true) ||
           p_.tensor(n.src[0]).ne(2) != in_.token->shape.rows()) {
         return Refused("QSA prep requires typed replicated position sections for its rows");
@@ -4027,7 +4028,8 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kDupUpAdd:
       return Selected(id) == kDupUpAddName;
     case FusedKind::kRmsNormMulRope:
-      return Selected(id) == kQsaPrepName || Selected(id) == kDsv4QHeadName;
+      return Selected(id) == kQsaPrepName || Selected(id) == kQsaPrepStreamingName ||
+             Selected(id) == kDsv4QHeadName;
     case FusedKind::kMatMulGlu:
       return Selected(id).starts_with("llmp.vecq");
     default:
@@ -4925,7 +4927,20 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
         Node(root, id);
       }
       const float theta = std::pow(p.rope.base, -2.0F / static_cast<float>(p.rope.dims));
-      ggml_tensor* t = QsaPrep(c_, root, src(1), src(2), d, heads, stride, p.eps, theta);
+      ggml_tensor* t = nullptr;
+      if (Selected(id) == kQsaPrepStreamingName) {
+        if (stride <= 0 || stride > INT32_MAX) return Refused("QSA head stride exceeds I32");
+        t = QsaPrepStreaming(c_, root, src(1), src(2), d, heads,
+                             {.eps = p.eps,
+                              .theta_scale = theta,
+                              .frequency_scale = p.rope.scale,
+                              .attention = p.rope.attn_factor,
+                              .dims = p.rope.dims,
+                              .offset = p.rope.offset,
+                              .step = static_cast<std::uint32_t>(stride)});
+      } else {
+        t = QsaPrep(c_, root, src(1), src(2), d, heads, stride, p.eps, theta);
+      }
       Node(t, id);
       set(0, t);
       return {};
@@ -4938,7 +4953,16 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       ggml_tensor* raw = StoredInto(raw_leaf);
       if (raw == nullptr) return Refused("a block pool before its raw keys' store");
       const float theta = std::pow(p.rope.base, -2.0F / static_cast<float>(p.rope.dims));
-      ggml_tensor* t = QsaPool(c_, raw, blocks, src(2), positions, p.ratio, p.eps, theta);
+      ggml_tensor* t = Selected(id) == kQsaPoolStreamingName
+                           ? QsaPoolStreaming(c_, raw, blocks, src(2), positions,
+                                              {.eps = p.eps,
+                                               .theta_scale = theta,
+                                               .frequency_scale = p.rope.scale,
+                                               .attention = p.rope.attn_factor,
+                                               .dims = p.rope.dims,
+                                               .offset = p.rope.offset,
+                                               .step = p.ratio})
+                           : QsaPool(c_, raw, blocks, src(2), positions, p.ratio, p.eps, theta);
       Node(t, id);
       // Its I32 [1] result is an ordering token (llmp.qsa.topk reads it),
       // never written, apart from every operand: past the positions' bytes

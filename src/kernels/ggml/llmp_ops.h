@@ -945,6 +945,32 @@ std::expected<void, KernelFailure> RunMoeRouter(LaunchContext& launch, ggml_tens
 ggml_tensor* QsaPrep(ggml_context* context, ggml_tensor* x, ggml_tensor* weight,
                      ggml_tensor* positions, std::int64_t d, std::int64_t heads,
                      std::int64_t stride, float eps, float theta_scale);
+// Streaming recipes carry every supported scalar explicitly. step is the
+// source head stride for prep and the block ratio for pool; all indices are
+// bounded I32, and byte/row offsets use 64 bits. No temporary allocation.
+struct QsaStreamingParams {
+  float eps = 0.0F;
+  float theta_scale = 1.0F;
+  float frequency_scale = 1.0F;
+  float attention = 1.0F;
+  std::uint32_t dims = 0;
+  std::uint32_t offset = 0;
+  std::uint32_t step = 0;
+  std::uint32_t reserved = 0;
+};
+QsaStreamingParams QsaStreamingParamsOf(const ggml_tensor* node);
+bool QsaStreaming(const ggml_tensor* node);
+bool QsaStreamingScalars(const QsaStreamingParams& p, std::uint64_t d);
+ggml_tensor* QsaPrepStreaming(ggml_context* context, ggml_tensor* x, ggml_tensor* weight,
+                              ggml_tensor* positions, std::int64_t d, std::int64_t heads,
+                              const QsaStreamingParams& params);
+ggml_tensor* QsaPoolStreaming(ggml_context* context, ggml_tensor* raw, ggml_tensor* blocks,
+                              ggml_tensor* weight, ggml_tensor* positions,
+                              const QsaStreamingParams& params);
+std::expected<void, KernelFailure> CheckQsaPrepSchedule(const ggml_tensor* node, bool streaming);
+std::expected<void, KernelFailure> CheckQsaPoolSchedule(const ggml_tensor* node, bool streaming);
+std::expected<void, KernelFailure> RunQsaPrepStreaming(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> RunQsaPoolStreaming(LaunchContext& launch, ggml_tensor* node);
 // `attn` F32 [d · heads, t] (packed), `q_full` F32 [2 · d · heads, t] (each
 // head's query then its gate): I8 [RowsLayout{d · heads, t}.bytes()].
 ggml_tensor* QsaGateQuantize(ggml_context* context, ggml_tensor* attn, ggml_tensor* q_full,

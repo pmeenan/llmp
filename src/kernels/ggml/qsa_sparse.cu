@@ -202,6 +202,92 @@ __global__ void __launch_bounds__(32)
   }
 }
 
+// A streaming reduction uses no head-sized register array or dynamic shared
+// memory. Rereading a mean preserves the primitive's cell addition order and
+// avoids allocating a temporary whose lifetime would cross graph capture.
+struct QsaHeadRead {
+  const float* values;
+  __device__ float operator()(std::int64_t i) const { return values[i]; }
+};
+struct QsaMeanRead {
+  const float* values;
+  std::int64_t row;
+  int ratio;
+  __device__ float operator()(std::int64_t i) const {
+    float sum = values[i];
+    for (int k = 1; k < ratio; ++k) sum += values[static_cast<std::int64_t>(k) * row + i];
+    return sum * (1.0F / static_cast<float>(ratio));
+  }
+};
+
+__device__ void QsaWrite(float* out, std::int64_t i, float x) { out[i] = x; }
+__device__ void QsaWrite(__nv_bfloat16* out, std::int64_t i, float x) {
+  out[i] = __float2bfloat16_rn(x);
+}
+
+template <class Read, class Out>
+__device__ void QsaNormalizeRotate(Read read, const float* weight, Out* out, int d,
+                                   std::int64_t pos, QsaStreamingParams p) {
+  const int lane = static_cast<int>(threadIdx.x);
+  // Every F32 square is exact in F64, and even INT32_MAX maximum finite
+  // F32 squares fit. At most 2^26 additions per lane give gamma < 7.5e-9;
+  // the five warp additions do not materially increase that bound. An
+  // unbroken F32 sum instead loses small tails and eventually saturates.
+  // Pool means retain their ordered F32 arithmetic, including overflow.
+  double sum = 0.0;
+  for (std::int64_t i = lane; i < d; i += 32) {
+    const double x = static_cast<double>(read(i));
+    sum = fma(x, x, sum);
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_xor_sync(kFull, sum, offset, 32);
+  // Round once before the existing F32 weighting/rotation. Finite inputs
+  // no longer overflow merely while forming their RMS; output arithmetic
+  // and nonfinite inputs keep the ordinary floating-point behavior.
+  const float norm =
+      static_cast<float>(1.0 / sqrt(sum / static_cast<double>(d) + static_cast<double>(p.eps)));
+  const std::int64_t half = p.dims / 2;
+  for (std::int64_t i = lane; i < d; i += 32) {
+    const float x = (read(i) * norm) * weight[i];
+    if (i < p.offset || i >= static_cast<std::int64_t>(p.offset) + p.dims) {
+      QsaWrite(out, i, x);
+      continue;
+    }
+    const std::int64_t relative = i - p.offset;
+    const bool upper = relative >= half;
+    const std::int64_t pair = upper ? relative - half : relative;
+    const std::int64_t mate = upper ? i - half : i + half;
+    const float y = (read(mate) * norm) * weight[mate];
+    const float theta = (static_cast<float>(pos) * powf(p.theta_scale, static_cast<float>(pair))) *
+                        p.frequency_scale;
+    const float c = cosf(theta) * p.attention;
+    const float sn = sinf(theta) * p.attention;
+    QsaWrite(out, i, upper ? y * sn + x * c : x * c - y * sn);
+  }
+}
+
+__global__ void __launch_bounds__(32)
+    QsaPrepStreamingKernel(const float* x, const float* weight, const std::int32_t* positions,
+                           float* out, int d, int heads, std::int64_t row, QsaStreamingParams p) {
+  const std::int64_t g = blockIdx.x;
+  const std::int64_t t = g / heads;
+  const std::int64_t h = g % heads;
+  QsaNormalizeRotate(QsaHeadRead{x + t * row + h * p.step}, weight, out + g * d, d, positions[t],
+                     p);
+}
+
+__global__ void __launch_bounds__(32)
+    QsaPoolStreamingKernel(const float* raw, std::int64_t row, int cells, __nv_bfloat16* blocks,
+                           int n_blocks, const float* weight, const std::int32_t* positions, int t,
+                           int d, QsaStreamingParams p) {
+  const std::int64_t first = positions[0], last = positions[t - 1];
+  if (first < 0 || last < first) return;
+  const std::int64_t b = first / p.step + blockIdx.x;
+  if (b >= (last + 1) / p.step || b >= n_blocks || (b + 1) * p.step > cells) return;
+  QsaNormalizeRotate(QsaMeanRead{raw + b * p.step * row, row, static_cast<int>(p.step)}, weight,
+                     blocks + b * d, d, b * p.step, p);
+}
+
 // ---------------------------------------------------------------- scores
 
 constexpr int kQueryValues = static_cast<int>(kQsaIndexDim * kQsaIndexHeads);  // a token's
@@ -1091,8 +1177,38 @@ unsigned Blocks(std::int64_t items, int threads) {
 
 }  // namespace
 
+std::expected<void, KernelFailure> RunQsaPrepStreaming(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckQsaPrepSchedule(node, true); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const auto* x = node->src[0];
+    QsaPrepStreamingKernel<<<static_cast<unsigned>(node->ne[1] * node->ne[2]), 32, 0,
+                             context.stream()>>>(
+        static_cast<const float*>(x->data), static_cast<const float*>(node->src[1]->data),
+        static_cast<const std::int32_t*>(node->src[2]->data), static_cast<float*>(node->data),
+        static_cast<int>(node->ne[0]), static_cast<int>(node->ne[1]),
+        static_cast<std::int64_t>(x->nb[1] / sizeof(float)), QsaStreamingParamsOf(node));
+  });
+}
+
+std::expected<void, KernelFailure> RunQsaPoolStreaming(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckQsaPoolSchedule(node, true); !checked) return checked;
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const auto p = QsaStreamingParamsOf(node);
+    const auto* raw = node->src[0];
+    const auto* blocks = node->src[1];
+    const auto t = node->src[3]->ne[0] / 4;
+    QsaPoolStreamingKernel<<<static_cast<unsigned>((t + p.step - 1) / p.step), 32, 0,
+                             context.stream()>>>(
+        static_cast<const float*>(raw->data), static_cast<std::int64_t>(raw->nb[1] / sizeof(float)),
+        static_cast<int>(raw->ne[1]), static_cast<__nv_bfloat16*>(blocks->data),
+        static_cast<int>(blocks->ne[1]), static_cast<const float*>(node->src[2]->data),
+        static_cast<const std::int32_t*>(node->src[3]->data), static_cast<int>(t),
+        static_cast<int>(raw->ne[0]), p);
+  });
+}
+
 std::expected<void, KernelFailure> RunQsaPool(LaunchContext& launch, ggml_tensor* node) {
-  if (auto checked = CheckQsaPool(node); !checked) {
+  if (auto checked = CheckQsaPoolSchedule(node, false); !checked) {
     return checked;
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {

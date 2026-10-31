@@ -671,11 +671,11 @@ LLMP_GGML_RECIPE("llmp.bf16", llmp::ir::Primitive(llmp::ir::Op::kConvert),
                  ([](ConstNodes n) { return CheckBf16(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunBf16(launch, n[0]); }))
 
-LLMP_GGML_RECIPE(
-    "llmp.gemv.bf16.row_invariant", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
-    "Existing GemvBf16 vector kernels, every column with single-column arithmetic; no cuBLAS fallback",
-    1, ([](ConstNodes n) { return CheckGemvBf16Vector(n[0]); }),
-    ([](LaunchContext& launch, Nodes n) { return RunGemmBf16(launch, n[0]); }))
+LLMP_GGML_RECIPE("llmp.gemv.bf16.row_invariant", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
+                 "Existing GemvBf16 vector kernels, every column with single-column arithmetic; no "
+                 "cuBLAS fallback",
+                 1, ([](ConstNodes n) { return CheckGemvBf16Vector(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunGemmBf16(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.gemm.bf16", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
                  "cublasGemmEx BF16 x BF16 into declared F32 or BF16 storage, CUBLAS_COMPUTE_32F, "
@@ -935,7 +935,7 @@ LLMP_GGML_RECIPE("llmp.gdn.step", llmp::ir::Primitive(llmp::ir::Op::kGatedDeltaN
 LLMP_GGML_RECIPE("llmp.qsa.prep", llmp::ir::Primitive(llmp::ir::Op::kRope),
                  "QsaPrepKernel: a head of a token a warp; rms_norm times the weight, then "
                  "rope_multi's NEOX pairs at the token's position over 64 dimensions",
-                 1, ([](ConstNodes n) { return CheckQsaPrep(n[0]); }),
+                 1, ([](ConstNodes n) { return CheckQsaPrepSchedule(n[0], false); }),
                  ([](LaunchContext& launch, Nodes n) { return RunQsaPrep(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.qsa.gate_quantize", llmp::ir::Primitive(llmp::ir::Op::kPrepare),
@@ -948,8 +948,19 @@ LLMP_GGML_RECIPE("llmp.qsa.pool", llmp::ir::Primitive(llmp::ir::Op::kRope),
                  "QsaPoolKernel: a block the chunk completes a warp; its raw keys summed in cell "
                  "order over the ratio, then qsa.prep's norm and rotation at its first position, "
                  "BF16 into the block keys in place",
-                 1, ([](ConstNodes n) { return CheckQsaPool(n[0]); }),
+                 1, ([](ConstNodes n) { return CheckQsaPoolSchedule(n[0], false); }),
                  ([](LaunchContext& launch, Nodes n) { return RunQsaPool(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("llmp.qsa.prep.streaming", llmp::ir::Primitive(llmp::ir::Op::kRope),
+                 "QsaPrepStreamingKernel: streaming warp RMS reduction and weighted IMROPE", 1,
+                 ([](ConstNodes n) { return CheckQsaPrepSchedule(n[0], true); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunQsaPrepStreaming(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("llmp.qsa.pool.streaming", llmp::ir::Primitive(llmp::ir::Op::kRope),
+                 "QsaPoolStreamingKernel: ordered cell means, streaming RMS and weighted IMROPE "
+                 "into the completed block keys; no scratch",
+                 1, ([](ConstNodes n) { return CheckQsaPoolSchedule(n[0], true); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunQsaPoolStreaming(launch, n[0]); }))
 
 LLMP_GGML_RECIPE("llmp.qsa.topk", llmp::ir::Primitive(llmp::ir::Op::kTopK),
                  "QsaQueryBf16Kernel, then QsaScoreVecKernel (a block a thread, up to 16 tokens) "
@@ -996,13 +1007,12 @@ LLMP_GGML_RECIPE("llmp.dsv4.combine", llmp::ir::Fused(llmp::ir::FusedKind::kMoeC
                  1, ([](ConstNodes n) { return CheckDsv4Combine(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunDsv4Combine(launch, n[0]); }))
 
-LLMP_GGML_RECIPE(kDsv4WeightedReduceName, llmp::ir::Fused(llmp::ir::FusedKind::kMoeCombine),
-                 "WeightedReduceKernel: one column per thread, initial rounded F32 multiply "
-                 "then every remaining slot in ascending rounded multiply/adds; no contraction or scratch",
-                 1, ([](ConstNodes n) { return CheckDsv4OrderedReduce(n[0]); }),
-                 ([](LaunchContext& launch, Nodes n) {
-                   return RunDsv4OrderedReduce(launch, n[0]);
-                 }))
+LLMP_GGML_RECIPE(
+    kDsv4WeightedReduceName, llmp::ir::Fused(llmp::ir::FusedKind::kMoeCombine),
+    "WeightedReduceKernel: one column per thread, initial rounded F32 multiply "
+    "then every remaining slot in ascending rounded multiply/adds; no contraction or scratch",
+    1, ([](ConstNodes n) { return CheckDsv4OrderedReduce(n[0]); }),
+    ([](LaunchContext& launch, Nodes n) { return RunDsv4OrderedReduce(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(
     "llmp.dsv4.hc_mix", llmp::ir::Primitive(llmp::ir::Op::kHcPre),

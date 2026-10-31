@@ -1822,7 +1822,7 @@ std::expected<void, KernelFailure> RunGdnConv(LaunchContext& launch, ggml_tensor
 }
 
 std::expected<void, KernelFailure> RunQsaPrep(LaunchContext& launch, ggml_tensor* node) {
-  if (auto checked = CheckQsaPrep(node); !checked) {
+  if (auto checked = CheckQsaPrepSchedule(node, false); !checked) {
     return checked;
   }
   return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {

@@ -341,11 +341,11 @@ class Qwen38FastTest : public ::testing::Test {
         case kg::LlmpOp::kGdnStep:
           return kg::kGdnStepName;
         case kg::LlmpOp::kQsaPrep:
-          return kg::kQsaPrepName;
+          return kg::QsaStreaming(node) ? kg::kQsaPrepStreamingName : kg::kQsaPrepName;
         case kg::LlmpOp::kQsaGateQuantize:
           return kg::kQsaGateQuantizeName;
         case kg::LlmpOp::kQsaPool:
-          return kg::kQsaPoolName;
+          return kg::QsaStreaming(node) ? kg::kQsaPoolStreamingName : kg::kQsaPoolName;
         case kg::LlmpOp::kQsaTopK:
           return kg::kQsaTopKName;
         case kg::LlmpOp::kQsaAttn:
@@ -2013,6 +2013,347 @@ TEST_F(Qwen38FastTest, OrdinaryWideFlagRetainsItsLargeKBlasFallback) {
     Run({ordinary, wide});
     EXPECT_EQ(Download<std::uint8_t>(ordinary), Download<std::uint8_t>(wide));
   }
+}
+
+// Both recipes are selected by the real planner, lowered with typed positions
+// and owners, bound to the exact measured extent and executed through that
+// unchanged plan. The oracle uses independent scalar arithmetic.
+TEST_F(Qwen38FastTest, QsaStreamingSelectedPlansPreserveMeansRotationAndReplay) {
+  using llmp::format::Encoding;
+  struct Case {
+    std::uint32_t d, dims, offset, ratio;
+  };
+  for (const bool pooled : {false, true}) {
+    for (const Case shape : {Case{18, 16, 2, 1}, Case{66, 34, 2, 33}, Case{513, 128, 4, 37},
+                             Case{1058, 1024, 2, 65}}) {
+      SCOPED_TRACE(std::format("pool={} d={} ratio={}", pooled, shape.d, shape.ratio));
+      const std::uint32_t d = shape.d, heads = pooled ? 1U : 3U;
+      const std::uint32_t rows = pooled ? shape.ratio + 2 : 5;
+      const std::uint32_t past = pooled ? shape.ratio - 1 : 137;
+      const std::uint32_t cells = shape.ratio * 5;
+      ir::Builder b;
+      co::StepContext context(
+          b, {{.rows = rows, .past = past, .read_cells = cells, .outputs = rows}}, false);
+      const auto positions = context.Positions(4);
+      const auto norm = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({d})));
+      const auto input =
+          b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({pooled ? d : 2 * d * heads, rows})));
+      ir::RopeParams rope;
+      rope.mode = ir::RopeMode::kInterleavedMulti;
+      rope.dims = shape.dims;
+      rope.offset = shape.offset;
+      rope.sections = {3, 5, 7, 11};
+      rope.base = 10000.0F;
+      rope.scale = 0.75F;
+      rope.attn_factor = 1.125F;
+      ir::TensorId raw{}, blocks{}, store_cells{};
+      std::vector<co::StepState> states;
+      if (pooled) {
+        b.SetOwner(0);
+        const ir::StateRef raw_ref{.tensor = 0, .segment = 0};
+        const ir::StateRef block_ref{.tensor = 1, .segment = 0};
+        raw = b.State(ir::Dense(Encoding::kF32, ir::ShapeOf({d, cells})), raw_ref);
+        blocks = b.State(ir::Dense(Encoding::kBF16, ir::ShapeOf({d, 5})), block_ref);
+        states = {{.tensor = raw, .ref = raw_ref, .read = true, .written = true},
+                  {.tensor = blocks, .ref = block_ref, .read = true, .written = true}};
+        store_cells = context.StoreCells(0, {.capacity = cells});
+        const auto stored = b.CacheStore(raw, input, store_cells);
+        const co::CellKey block_key{.capacity = 5, .block = shape.ratio};
+        const auto starts = context.BlockPositions(0, block_key, 5, 4);
+        const auto block_cells = context.BlockCells(0, block_key, 5);
+        const auto owner_positions = positions;
+        const std::array sources{stored, blocks, norm, starts, block_cells, owner_positions};
+        b.Output(b.Fused(ir::FusedKind::kMeanPoolNormRopeStore, sources,
+                         ir::BlockPoolParams{.eps = kEps, .ratio = shape.ratio, .rope = rope})[0]);
+      } else {
+        const auto pitch = std::uint64_t{2} * d * heads * sizeof(float);
+        const auto x = b.View(input, ir::ShapeOf({d, heads, rows}),
+                              {sizeof(float), 2ULL * d * sizeof(float), pitch, pitch * rows}, 0);
+        const std::array sources{x, norm, positions};
+        b.Output(b.Fused(ir::FusedKind::kRmsNormMulRope, sources,
+                         ir::NormRopeParams{.eps = kEps, .rope = rope})[0]);
+      }
+      auto graph = std::move(b).Finish();
+      ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+      co::StepGraph step{.graph = std::move(*graph),
+                         .inputs = context.TakeInputs(),
+                         .weights = {},
+                         .state = std::move(states)};
+      step.inputs.push_back({.tensor = norm, .kind = co::InputKind::kFeatures});
+      step.inputs.push_back({.tensor = input, .kind = co::InputKind::kFeatures});
+      std::vector<ir::TensorId> staged;
+      for (const auto& in : step.inputs) staged.push_back(in.tensor);
+      const pl::StepShape token{
+          .segments = {{.rows = rows, .past = past, .read_cells = cells, .outputs = rows}}};
+      const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121};
+      auto plan = pl::Plan(step.graph.Clone(), *registry_, device, {},
+                           {.staged = staged,
+                            .written = &kg::WrittenBytes,
+                            .within = &kg::WithinRoot,
+                            .shape = &token});
+      ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
+      const llmp::kernels::Addresses measuring{};
+      auto measured =
+          kg::LowerStep({*plan, step, token, measuring}, *registry_, kg::DeviceChoicesOf(launch()));
+      ASSERT_TRUE(measured) << (measured ? "" : measured.error().detail);
+      // A recipe cannot manufacture replicated positions or a writable owner.
+      auto position_input = std::ranges::find(step.inputs, positions, &co::StepInput::tensor);
+      ASSERT_NE(position_input, step.inputs.end());
+      position_input->sections = 1;
+      EXPECT_FALSE(kg::LowerStep({*plan, step, token, measuring}, *registry_,
+                                 kg::DeviceChoicesOf(launch())));
+      position_input->sections = 4;
+      if (pooled) {
+        step.state[1].borrowed = true;
+        EXPECT_FALSE(kg::LowerStep({*plan, step, token, measuring}, *registry_,
+                                   kg::DeviceChoicesOf(launch())));
+        step.state[1].borrowed = false;
+      }
+      const auto allocation = Allocate(measured->extent);
+      const auto raw_base = pooled ? Allocate(std::size_t{d} * cells * 4) : 0;
+      const auto block_base = pooled ? Allocate(std::size_t{d} * 5 * 2) : 0;
+      llmp::kernels::Addresses addresses{};
+      addresses.state = [=](const ir::StateRef& ref) {
+        return ref.tensor == 0 ? raw_base : block_base;
+      };
+      addresses.activations = allocation;
+      addresses.activation_bytes = measured->extent;
+      // Construction must reject one byte less than the exact funded span.
+      --addresses.activation_bytes;
+      EXPECT_FALSE(kg::LowerStep({*plan, step, token, addresses}, *registry_,
+                                 kg::DeviceChoicesOf(launch())));
+      ++addresses.activation_bytes;
+      auto lowered =
+          kg::LowerStep({*plan, step, token, addresses}, *registry_, kg::DeviceChoicesOf(launch()));
+      ASSERT_TRUE(lowered) << (lowered ? "" : lowered.error().detail);
+      const auto name = pooled ? kg::kQsaPoolStreamingName : kg::kQsaPrepStreamingName;
+      ggml_tensor* result = nullptr;
+      for (const auto& selected : lowered->plan.steps) {
+        if (selected.implementation == name) {
+          ASSERT_EQ(selected.nodes.size(), 1U);
+          result = selected.nodes[0];
+        }
+      }
+      ASSERT_NE(result, nullptr);
+      auto bound = kg::BoundGraph::Bind(*registry_, lowered->plan);
+      ASSERT_TRUE(bound) << (bound ? "" : bound.error().detail);
+      const auto submission = execution_->Submission(stream_);
+      ASSERT_TRUE(submission);
+      const auto native = reinterpret_cast<cudaStream_t>(submission->handle);
+      auto weights = Normal(51, d, 0.2F);
+      for (auto& value : weights) value += 1.0F;
+      auto raw_values = Normal(52, std::size_t{d} * cells, 0.5F);
+      cudaGraph_t captured = nullptr;
+      cudaGraphExec_t replay = nullptr;
+      std::vector<float> prior;
+      for (std::uint32_t frame = 0; frame < 3; ++frame) {
+        auto values = Normal(53 + frame, std::size_t{pooled ? d : 2 * d * heads} * rows, 0.75F);
+        for (const auto& leaf : lowered->leaves) {
+          const auto found = std::ranges::find(step.inputs, leaf.primitive, &co::StepInput::tensor);
+          if (found == step.inputs.end() || leaf.tensor->data == nullptr) continue;
+          const auto upload = [&](const auto& v) {
+            ASSERT_EQ(cudaMemcpy(leaf.tensor->data, v.data(), v.size() * sizeof(v[0]),
+                                 cudaMemcpyHostToDevice),
+                      cudaSuccess);
+          };
+          if (leaf.primitive == input)
+            upload(values);
+          else if (leaf.primitive == norm)
+            upload(weights);
+          else if (found->kind == co::InputKind::kPositions) {
+            std::vector<std::int32_t> v(static_cast<std::size_t>(ggml_nelements(leaf.tensor)));
+            for (std::size_t i = 0; i < v.size(); ++i)
+              v[i] = static_cast<std::int32_t>(past + i % rows);
+            upload(v);
+          } else if (found->kind == co::InputKind::kStoreCells && found->cells.block == 0) {
+            std::vector<std::int64_t> v(rows);
+            for (std::uint32_t i = 0; i < rows; ++i) v[i] = past + i;
+            upload(v);
+          }
+        }
+        if (pooled) {
+          ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(raw_base), raw_values.data(),
+                               raw_values.size() * 4, cudaMemcpyHostToDevice),
+                    cudaSuccess);
+          const std::vector<std::uint16_t> poison(std::size_t{d} * 5, 0x1234);
+          ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(block_base), poison.data(),
+                               poison.size() * 2, cudaMemcpyHostToDevice),
+                    cudaSuccess);
+        } else {
+          ASSERT_EQ(cudaMemset(result->data, 0xFF, ggml_nbytes(result)), cudaSuccess);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        if (frame == 0) {
+          ASSERT_TRUE(bound->Run(launch()));
+          Finish();
+          ASSERT_EQ(cudaStreamBeginCapture(native, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+          ASSERT_TRUE(bound->Run(launch()));
+          ASSERT_EQ(cudaStreamEndCapture(native, &captured), cudaSuccess);
+          ASSERT_EQ(cudaGraphInstantiate(&replay, captured, nullptr, nullptr, 0), cudaSuccess);
+        } else {
+          ASSERT_EQ(cudaGraphLaunch(replay, native), cudaSuccess);
+        }
+        Finish();
+        std::vector<float> got;
+        if (pooled) {
+          const auto bits = Download<std::uint16_t>(result->src[1]);
+          got.resize(bits.size());
+          std::ranges::transform(bits, got.begin(), FromBf16);
+          for (std::uint32_t r = 0; r < rows; ++r)
+            std::copy_n(values.data() + std::size_t{r} * d, d,
+                        raw_values.data() + std::size_t{past + r} * d);
+        } else
+          got = Download(result);
+        std::vector<double> want(got.size());
+        const std::uint32_t count = pooled ? 5 : rows * heads;
+        for (std::uint32_t group = 0; group < count; ++group) {
+          if (pooled && (group < past / shape.ratio || group >= (past + rows) / shape.ratio)) {
+            for (std::uint32_t i = 0; i < d; ++i) {
+              EXPECT_EQ(got[std::size_t{group} * d + i], FromBf16(0x1234));
+              want[std::size_t{group} * d + i] = FromBf16(0x1234);
+            }
+            continue;
+          }
+          std::vector<double> v(d);
+          double square = 0.0;
+          for (std::uint32_t i = 0; i < d; ++i) {
+            if (pooled) {
+              for (std::uint32_t cell = 0; cell < shape.ratio; ++cell)
+                v[i] += raw_values[(std::size_t{group} * shape.ratio + cell) * d + i];
+              v[i] /= shape.ratio;
+            } else
+              v[i] = values[std::size_t{group} * 2 * d + i];
+            square += v[i] * v[i];
+          }
+          const double scale = 1.0 / std::sqrt(square / d + kEps);
+          for (std::uint32_t i = 0; i < d; ++i) v[i] *= scale * weights[i];
+          const auto position = pooled ? group * shape.ratio : past + group / heads;
+          const float theta_step = std::pow(rope.base, -2.0F / static_cast<float>(rope.dims));
+          for (std::uint32_t i = 0; i < rope.dims / 2; ++i) {
+            const double theta =
+                position * std::pow(static_cast<double>(theta_step), i) * rope.scale;
+            const auto lo = rope.offset + i, hi = lo + rope.dims / 2;
+            const double x = v[lo], y = v[hi];
+            v[lo] = (x * std::cos(theta) - y * std::sin(theta)) * rope.attn_factor;
+            v[hi] = (x * std::sin(theta) + y * std::cos(theta)) * rope.attn_factor;
+          }
+          std::copy(v.begin(), v.end(), want.data() + std::size_t{group} * d);
+        }
+        ExpectNear(got, want, pooled ? 1e-5 : 1e-6, "selected streaming QSA");
+        if (frame != 0) EXPECT_NE(got, prior);
+        prior = std::move(got);
+      }
+      ASSERT_EQ(cudaGraphExecDestroy(replay), cudaSuccess);
+      ASSERT_EQ(cudaGraphDestroy(captured), cudaSuccess);
+    }
+  }
+}
+
+// A closed-form two-level vector exposes the loss of its small tail in an
+// unbroken F32 lane sum. The three device arrays total 24 MiB at d = 2^21.
+TEST_F(Qwen38FastTest, QsaStreamingWideRmsUsesAnalyticOracleAndPoisonedReplay) {
+  using llmp::format::Encoding;
+  constexpr std::uint32_t d = 1U << 21;
+  ir::Builder b;
+  co::StepContext context(b, {{.rows = 1, .past = 0, .read_cells = 1, .outputs = 1}}, false);
+  const auto positions = context.Positions(4);
+  const auto weight = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({d})));
+  const auto input = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({d, 1})));
+  const auto x =
+      b.View(input, ir::ShapeOf({d, 1, 1}), {sizeof(float), 4ULL * d, 4ULL * d, 4ULL * d}, 0);
+  ir::RopeParams rope;
+  rope.mode = ir::RopeMode::kInterleavedMulti;
+  rope.dims = 64;
+  rope.sections = {16, 16, 16, 16};
+  rope.base = 10000.0F;
+  const std::array sources{x, weight, positions};
+  b.Output(b.Fused(ir::FusedKind::kRmsNormMulRope, sources,
+                   ir::NormRopeParams{.eps = 1e-6F, .rope = rope})[0]);
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+  co::StepGraph step{
+      .graph = std::move(*graph), .inputs = context.TakeInputs(), .weights = {}, .state = {}};
+  step.inputs.push_back({.tensor = weight, .kind = co::InputKind::kFeatures});
+  step.inputs.push_back({.tensor = input, .kind = co::InputKind::kFeatures});
+  std::vector<ir::TensorId> staged;
+  for (const auto& in : step.inputs) staged.push_back(in.tensor);
+  const pl::StepShape token{.segments = {{.rows = 1, .past = 0, .read_cells = 1, .outputs = 1}}};
+  const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121};
+  auto plan = pl::Plan(
+      step.graph.Clone(), *registry_, device, {},
+      {.staged = staged, .written = &kg::WrittenBytes, .within = &kg::WithinRoot, .shape = &token});
+  ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
+  llmp::kernels::Addresses addresses{};
+  auto measured =
+      kg::LowerStep({*plan, step, token, addresses}, *registry_, kg::DeviceChoicesOf(launch()));
+  ASSERT_TRUE(measured) << (measured ? "" : measured.error().detail);
+  addresses.activations = Allocate(measured->extent);
+  addresses.activation_bytes = measured->extent;
+  auto lowered =
+      kg::LowerStep({*plan, step, token, addresses}, *registry_, kg::DeviceChoicesOf(launch()));
+  ASSERT_TRUE(lowered) << (lowered ? "" : lowered.error().detail);
+  ggml_tensor* result = nullptr;
+  for (const auto& selected : lowered->plan.steps) {
+    if (selected.implementation == kg::kQsaPrepStreamingName) {
+      ASSERT_EQ(selected.nodes.size(), 1U);
+      result = selected.nodes[0];
+    }
+  }
+  ASSERT_NE(result, nullptr);
+  auto bound = kg::BoundGraph::Bind(*registry_, lowered->plan);
+  ASSERT_TRUE(bound) << (bound ? "" : bound.error().detail);
+  const auto submission = execution_->Submission(stream_);
+  ASSERT_TRUE(submission);
+  const auto native = reinterpret_cast<cudaStream_t>(submission->handle);
+  cudaGraph_t captured = nullptr;
+  cudaGraphExec_t replay = nullptr;
+  std::vector<float> prior;
+  for (std::uint32_t frame = 0; frame < 3; ++frame) {
+    SCOPED_TRACE(frame);
+    // Frame 1 changes the ordinary tail. Frame 2 exercises finite values
+    // whose squares overflow F32, while their normalization factor is normal.
+    const float high = frame == 2 ? 1e20F : 4096.0F;
+    const float low = frame == 2 ? 1e20F : static_cast<float>(frame + 1);
+    std::vector<float> values(d, low), weights(d, 1.0F);
+    std::fill_n(values.begin(), 32, high);
+    for (const auto& leaf : lowered->leaves) {
+      if (leaf.tensor->data == nullptr) continue;
+      if (leaf.primitive == input || leaf.primitive == weight) {
+        const auto& data = leaf.primitive == input ? values : weights;
+        ASSERT_EQ(cudaMemcpy(leaf.tensor->data, data.data(), data.size() * sizeof(float),
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+      } else if (leaf.primitive == positions) {
+        ASSERT_EQ(cudaMemset(leaf.tensor->data, 0, ggml_nbytes(leaf.tensor)), cudaSuccess);
+      }
+    }
+    ASSERT_EQ(cudaMemset(result->data, 0xFF, ggml_nbytes(result)), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    if (frame == 0) {
+      ASSERT_TRUE(bound->Run(launch()));
+      Finish();
+      ASSERT_EQ(cudaStreamBeginCapture(native, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+      ASSERT_TRUE(bound->Run(launch()));
+      ASSERT_EQ(cudaStreamEndCapture(native, &captured), cudaSuccess);
+      ASSERT_EQ(cudaGraphInstantiate(&replay, captured, nullptr, nullptr, 0), cudaSuccess);
+    } else {
+      ASSERT_EQ(cudaGraphLaunch(replay, native), cudaSuccess);
+    }
+    Finish();
+    const auto got = Download(result);
+    // No elementwise or lane reduction in this independent analytic oracle.
+    const double square = 32.0 * static_cast<double>(high) * high +
+                          static_cast<double>(d - 32) * static_cast<double>(low) * low;
+    if (frame == 0) EXPECT_EQ(square, 538968032.0);
+    const double scale = 1.0 / std::sqrt(square / d + static_cast<double>(1e-6F));
+    std::vector<double> want(d, low * scale);
+    std::fill_n(want.begin(), 32, high * scale);
+    ExpectNear(got, want, 1e-6, "wide streaming QSA analytic RMS");
+    if (frame != 0) EXPECT_NE(got, prior);
+    prior = got;
+  }
+  ASSERT_EQ(cudaGraphExecDestroy(replay), cudaSuccess);
+  ASSERT_EQ(cudaGraphDestroy(captured), cudaSuccess);
 }
 
 TEST_F(Qwen38FastTest, QsaPrepNormalizesAndRotates) {
