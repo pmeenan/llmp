@@ -2361,6 +2361,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         Claude Code, OpenCode, Codex, Gemini CLI, and Antigravity where it
         accepts the server. Open WebUI and LibreChat call the routes
         directly, and Codex's own image tool is tried against them too.
+        **Done 2026-10-31** (`llmp mcp-media`, `HandleMcpMediaMessage`, `RunMcpMedia`, and `DefaultHttpTransport` in `src/cli/mcp_media.{h,cc}` and `src/cli/cli.cc` exposing `generate_image`, `edit_image`, `generate_speech`, `transcribe_audio`, `generate_video`, and `get_video_status` over JSON-RPC 2.0 MCP stdio; [report](experiments/m35-mcp-media-server/README.md)).
 - [ ] **Resident only.** Demand-paged experts stay M7's; M7 keeps its
       daily-driver usability work and builds on the families brought up
       here.

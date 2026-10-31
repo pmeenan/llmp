@@ -19,6 +19,10 @@ target_compile_definitions(cli_test PRIVATE "LLMP_TEST_PROJECT_VERSION=\"${PROJE
 llmp_gtest(cli_test TEST_PREFIX unit. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
+add_executable(mcp_media_test mcp_media_test.cc)
+target_link_libraries(mcp_media_test PRIVATE llmp_cli llmp_base llmp_json)
+llmp_gtest(mcp_media_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 add_executable(base_test base_test.cc)
 target_link_libraries(base_test PRIVATE llmp_report llmp_base)
 llmp_gtest(base_test TEST_PREFIX unit. PROPERTIES LABELS unit)

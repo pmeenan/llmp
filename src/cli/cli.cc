@@ -15,6 +15,7 @@
 #include "base/report.h"
 #include "cli/doctor.h"
 #include "cli/import.h"
+#include "cli/mcp_media.h"
 
 namespace llmp::cli {
 namespace {
@@ -22,12 +23,14 @@ namespace {
 constexpr std::string_view kUsage =
     "Usage: llmp doctor [--config FILE]\n"
     "       llmp import SOURCE --store DIRECTORY [--metadata-mib N]\n"
+    "       llmp mcp-media [--endpoint URL] [--api-key KEY]\n"
     "       llmp --version\n"
     "       llmp --help\n";
 
 constexpr std::string_view kHelp =
     "Usage: llmp doctor [--config FILE]\n"
     "       llmp import SOURCE --store DIRECTORY [--metadata-mib N]\n"
+    "       llmp mcp-media [--endpoint URL] [--api-key KEY]\n"
     "       llmp --version\n"
     "       llmp --help\n"
     "\n"
@@ -44,6 +47,9 @@ constexpr std::string_view kHelp =
     "    --target ID        stored target artifact for a drafter import\n"
     "    --component NAME  select a registered component mapping (mtp, transformer, vae)\n"
     "    --draft-head IDS   selected draft head token IDs (requires mtp)\n"
+    "  mcp-media  run an MCP JSON-RPC 2.0 media server over stdio\n"
+    "    --endpoint URL     llmp HTTP endpoint (default http://127.0.0.1:8080)\n"
+    "    --api-key KEY      optional API key for authorization\n"
     "  --version  print the version, commit, license profile, SDK and target\n"
     "  --help     print this help\n";
 
@@ -82,11 +88,12 @@ int Run(std::span<const std::string_view> args, std::FILE* out, std::FILE* err) 
     return UsageError(err, "no command or option given");
   }
   const std::string_view command = args.front();
-  if (command != "import" && command != "doctor" && command != "--version" && command != "--help" &&
-      command != "-h") {
+  if (command != "import" && command != "doctor" && command != "mcp-media" &&
+      command != "--version" && command != "--help" && command != "-h") {
     return UsageError(err, std::format("unknown command or option '{}'", command));
   }
   if (command == "import") return Import(args.subspan(1), out, err);
+  if (command == "mcp-media") return RunMcpMedia(args.subspan(1), stdin, out, err);
   DoctorOptions options;
   std::size_t used = 1;
   if (command == "doctor" && args.size() > 1 && args[1] == "--config") {

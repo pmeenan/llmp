@@ -1119,6 +1119,14 @@ Implemented M3.5 plan item "EmbeddingGemma 2 research addition" (`docs/plan.md` 
 - **Verified in unit and real checkpoint tests (`tests/unit/embedding_pipeline_test.cc`):**
   All 7/7 tests in `embedding_pipeline_test` passed, including verification against the archived `config.json` and `model.safetensors` header on `/mnt/llm`.
 
+## Optional MCP media server over stdio (2026-10-31, Spike 46)
+
+Implemented M3.5 plan item "An optional MCP media server" (`docs/plan.md` lines 2358–2365; Spike 46; `docs/decisions.md` D-005, D-046, D-101, D-102) ([details](experiments/m35-mcp-media-server/README.md), prospective protocol `/tmp/protocol-m35-mcp-media-server.md`, SHA-256 `d1a3cb0cedde66ad97daca93832c4c7c49f13fd5f9ebd6b445924a8a0195c462`):
+- **MCP JSON-RPC 2.0 Stdio Server (`src/cli/mcp_media.{h,cc}`, `src/cli/cli.cc`, `src/cli/CMakeLists.txt`):**
+  Added `llmp mcp-media [--endpoint URL] [--api-key KEY]` running as a separate process outside the runtime hot path (D-005), implementing `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call` across 6 media tools (`generate_image`, `edit_image`, `generate_speech`, `transcribe_audio`, `generate_video`, `get_video_status`) over portable POSIX HTTP sockets (`DefaultHttpTransport`).
+- **Verified in unit and loopback socket tests (`tests/unit/mcp_media_test.cc`):**
+  All 7/7 tests in `mcp_media_test` and 19/19 in `cli_test` passed, including a live loopback TCP server test on `127.0.0.1:0`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

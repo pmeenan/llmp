@@ -24,6 +24,11 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Optional MCP media server (`llmp mcp-media`) and EmbeddingGemma 2 assessment & pooling pipeline
+  (`src/cli/mcp_media.{h,cc}`, `src/cli/cli.cc`, `src/model/embedding_pipeline.{h,cc}`,
+  `tests/unit/mcp_media_test.cc`, `tests/unit/embedding_pipeline_test.cc`):
+  added `llmp mcp-media [--endpoint URL] [--api-key KEY]` speaking JSON-RPC 2.0 MCP over stdio (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) and exposing `generate_image`, `edit_image`, `generate_speech`, `transcribe_audio`, `generate_video`, and `get_video_status` backed by the runtime HTTP media routes ([evidence](docs/experiments/m35-mcp-media-server/README.md)); and added `model::InspectEmbeddingGemma2Config`, `model::ResolveEmbeddingTaskPrefix`, `model::MeanPoolHiddenStates`, `model::ProjectMeanPooledEmbedding`, and `model::TruncateAndNormalizeEmbedding` verified against the archived `google/embeddinggemma-2` checkpoint ([evidence](docs/experiments/m35-embeddinggemma2-assessment/README.md)).
+
 - Declarative `nemotron_h` hybrid Mamba2 + NoPE attention + squared-ReLU MoE mapping
   (`src/spec/mappings/nemotron_h.{h,cc}`, `src/spec/mapping.cc`, `src/components/attention.cc`,
   `tests/unit/spec_test.cc`, `tests/unit/import_mlx_normalize_test.cc`):
