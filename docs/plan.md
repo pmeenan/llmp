@@ -1957,7 +1957,8 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         `cohort_schedule.h`'s unit-count bounds (a generation waits at most
         one prompt unit; a prompt ages in after 12), which stretch with
         chunk length. It reorders work, never refuses or cancels it, and
-        keepalives continue meanwhile;
+        keepalives continue meanwhile. Foundation implemented 2026-10-31
+        ([evidence and tests](experiments/m35-starvation-bound/README.md));
       - **measured** as the total completion time of a multi-request agent
         workload (C2/C4, long prompts arriving while others generate)
         against today's schedule, with the worst wait and worst

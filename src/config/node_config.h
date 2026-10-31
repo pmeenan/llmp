@@ -262,6 +262,7 @@ inline constexpr std::uint16_t kDefaultClientPort = 8114;
 inline constexpr std::uint32_t kDefaultStallSeconds = 120;
 inline constexpr std::uint32_t kDefaultIdleSeconds = 60;
 inline constexpr std::uint32_t kDefaultRequestInactivitySeconds = 60;
+inline constexpr std::uint32_t kDefaultStarvationBoundSeconds = 60;
 // A confirmed hang's least time: under it, a slow but healthy unit (a swap
 // from a slow disk) could pass for one.
 inline constexpr std::uint32_t kMinHangSeconds = 60;
@@ -302,6 +303,9 @@ struct ClientConfig {
   std::optional<std::uint32_t> write_inactivity_seconds;
   std::optional<std::uint32_t> hang_seconds;
   std::uint32_t model_turn_seconds = 30;
+  // Calibrated unit time (seconds) concurrent requests wait on a resident
+  // model before throughput-first batching yields to them (D-102).
+  std::uint32_t starvation_bound_seconds = kDefaultStarvationBoundSeconds;
   std::optional<std::uint64_t> request_memory_bytes;
   std::optional<std::uint64_t> max_body_bytes;
   std::optional<std::uint64_t> stream_buffer_bytes;

@@ -201,11 +201,12 @@ struct ClientInteger {
 constexpr std::int64_t kU32 = 0xFFFF'FFFFLL;
 constexpr std::int64_t kSeconds = kMaxClientSeconds;
 constexpr std::int64_t kBytes = std::numeric_limits<std::int64_t>::max();
-constexpr std::array<ClientInteger, 13> kClientIntegers = {{
+constexpr std::array<ClientInteger, 14> kClientIntegers = {{
     {"max_connections", 1, kU32, ""},
     {"max_queued", 1, kU32, ""},
     {"queue_wait_seconds", 1, kSeconds, " seconds"},
     {"stall_seconds", 1, kSeconds, " seconds"},
+    {"starvation_bound_seconds", 1, kSeconds, " seconds"},
     {"deadline_cap_seconds", 1, kSeconds, " seconds"},
     {"idle_seconds", 1, kSeconds, " seconds"},
     {"request_inactivity_seconds", 1, kSeconds, " seconds"},
@@ -249,6 +250,9 @@ const std::vector<KeySpec>& Schema() {
       {.path = {"client", "max_queued"}, .kind = Kind::kClientInteger, .member = false},
       {.path = {"client", "queue_wait_seconds"}, .kind = Kind::kClientInteger, .member = false},
       {.path = {"client", "stall_seconds"}, .kind = Kind::kClientInteger, .member = false},
+      {.path = {"client", "starvation_bound_seconds"},
+       .kind = Kind::kClientInteger,
+       .member = false},
       {.path = {"client", "stall_action"}, .kind = Kind::kClientStallAction, .member = false},
       {.path = {"client", "deadline_cap_seconds"}, .kind = Kind::kClientInteger, .member = false},
       {.path = {"client", "idle_seconds"}, .kind = Kind::kClientInteger, .member = false},
@@ -1246,6 +1250,8 @@ class Validator {
     client.max_queued = u32("max_queued");
     client.queue_wait_seconds = u32("queue_wait_seconds");
     client.stall_seconds = u32("stall_seconds").value_or(kDefaultStallSeconds);
+    client.starvation_bound_seconds =
+        u32("starvation_bound_seconds").value_or(kDefaultStarvationBoundSeconds);
     client.stall_action = stall_action_;
     client.deadline_cap_seconds = u32("deadline_cap_seconds");
     client.idle_seconds = u32("idle_seconds").value_or(kDefaultIdleSeconds);

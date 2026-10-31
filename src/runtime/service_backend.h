@@ -161,6 +161,7 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
     // units since its last wave.
     std::uint32_t passed = 0;
     std::uint32_t waited = 0;
+    double waited_seconds = 0.0;
     CapacityWait wait = CapacityWait::kNone;
     std::string refusal;
     bool resume = false;
@@ -306,6 +307,7 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
 
   Server& server_;
   const config::NodeConfig& config_;
+  double starvation_bound_seconds_ = scheduler::kDefaultStarvationBoundSeconds;
   std::shared_ptr<RequestMemory> memory_;  // the request memory (intake_limits.h)
   std::FILE* log_;
   HangLadder* ladder_ = nullptr;

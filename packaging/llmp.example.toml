@@ -143,6 +143,10 @@ schema_version = 2
 # Initial swap time is excluded; responses keep their original token limits.
 # 1 to 2592000 seconds; default 30 (policy fallback, not a measured knee).
 # model_turn_seconds = 30
+# Calibrated unit time (seconds) concurrent requests wait on a resident model
+# before throughput-first batching yields to them (D-102).
+# 1 to 2592000 seconds; default 60.
+# starvation_bound_seconds = 60
 #
 # Limits (D-102): every default is permissive, each limit follows a real
 # resource (memory, descriptors, the model's context), and no time limit

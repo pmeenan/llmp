@@ -565,13 +565,15 @@ TEST_F(LlmPromptSessions, PromptWaveReadinessSettlesColdPeerWithoutReplacingDueD
       llmp::scheduler::ScheduledMember{
           .stage = llmp::scheduler::ScheduledMember::Stage::kGeneration,
           .admitted = 3,
-          .waited = 1}};
+          .waited = 1,
+          .waited_seconds = llmp::scheduler::kDefaultStarvationBoundSeconds}};
   const auto choose = [&] {
     const auto choice = llmp::scheduler::NextCohortUnit(members);
     return Session::SelectForWave(choice.decode, choice.prompt, sessions);
   };
   EXPECT_FALSE(choose());
   members[2].waited = 0;
+  members[2].waited_seconds = 0.0;
   ASSERT_EQ(choose(), 0U);
   ASSERT_TRUE((*x)->Advance());
   ASSERT_EQ((*x)->NextUnit()->phase, Phase::kChunk);

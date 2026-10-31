@@ -716,6 +716,23 @@ Implemented the model-card (`README.md`) sampling defaults fallback at import
 - Focused import unit suites (88/88) and `ImportModelsTest` (31/31) pass on
   `spark-b`.
 
+## Throughput-first scheduling: calibrated unit-time starvation bound (2026-10-31)
+
+Implemented the calibrated unit-time starvation bound foundation for concurrent
+requests on a resident model ([details](experiments/m35-starvation-bound/README.md), prospective protocol
+`/tmp/protocol-m35-starvation-bound.md`, SHA-256 `64738ca91f18137e1732321aaa0a417c0d2414a219570fce3d82efc57ce1e35c`):
+- Configuration (`src/config/node_config.h`, `src/config/node_config.cc`, `packaging/llmp.example.toml`, `docs/runtime-serving.md`):
+  `kDefaultStarvationBoundSeconds = 60` and `[client] starvation_bound_seconds` (1 to 2,592,000 s; default 60 s).
+- Cohort scheduler (`src/scheduler/cohort_schedule.h`, `src/scheduler/cohort_schedule.cc`):
+  calibrated unit time `waited_seconds >= starvation_bound_seconds` replaces unit-count aging for both generating
+  and prompt requests, preserving shortest-remaining-first and finishing prompt priority (`finishing`, $\le 256$ rows).
+- Runtime cohort integration (`src/runtime/service_backend.h`, `src/runtime/service_backend.cc`, `src/runtime/service_cohort.cc`):
+  `ChatWork::waited_seconds` accumulates without clock reads from prompt token counts and decode wave durations,
+  resetting on execution or generation start.
+
+Targeted validation on `spark` passes `config_test`, `cohort_schedule_test`, `llm_prompt_sessions_test`,
+`api_test`, and `llm_scores_test` with zero failures.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

@@ -9,7 +9,8 @@
 
 namespace llmp::scheduler {
 
-ScheduleChoice NextCohortUnit(std::span<const ScheduledMember> members) {
+ScheduleChoice NextCohortUnit(std::span<const ScheduledMember> members,
+                              double starvation_bound_seconds) {
   using Stage = ScheduledMember::Stage;
   bool generating = false;
   bool due = false;
@@ -19,7 +20,7 @@ ScheduleChoice NextCohortUnit(std::span<const ScheduledMember> members) {
     const ScheduledMember& m = members[i];
     if (m.stage == Stage::kGeneration) {
       generating = true;
-      due = due || m.waited >= 1;
+      due = due || m.waited_seconds >= starvation_bound_seconds;
       continue;
     }
     const auto older = [&](std::optional<std::size_t> other) {
@@ -29,8 +30,9 @@ ScheduleChoice NextCohortUnit(std::span<const ScheduledMember> members) {
         (m.remaining == members[*shortest].remaining && older(shortest))) {
       shortest = i;
     }
-    if (m.passed >= kPromptAgeUnits && (!aged || m.passed > members[*aged].passed ||
-                                        (m.passed == members[*aged].passed && older(aged)))) {
+    if (m.waited_seconds >= starvation_bound_seconds &&
+        (!aged || m.waited_seconds > members[*aged].waited_seconds ||
+         (m.waited_seconds == members[*aged].waited_seconds && older(aged)))) {
       aged = i;
     }
   }

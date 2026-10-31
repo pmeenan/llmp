@@ -10,16 +10,15 @@
 //   what its conversation can reuse) goes next, the oldest of equals, so a
 //   short prompt is not held behind a long one that arrived first, and
 //   prompts of equal length finish one after another instead of all at the
-//   end. A prompt passed over for kPromptAgeUnits other prompt units that
-//   prefilled rows (a reuse or checkpoint unit prefills none: service_cohort.cc)
-//   goes next (the one passed over most, then the oldest), so a long prompt
-//   is not starved while other members cycle short ones, unless the
-//   shortest is a started prompt about to finish (kPromptFinishRows).
-// - Decode: a generating member waits for at most one prompt unit: once one
-//   has run since its last wave (or since its prompt ended), a wave of every
-//   generating member runs before the next prompt unit. The wait is bounded
-//   by a unit, not a clock: a DeepSeek chunk of 4,096 rows takes about 4.4
-//   s, a Qwen3.8 one under 2 s.
+//   end. A prompt passed over while other units ran goes next once its
+//   calibrated wait time reaches the starvation bound (starvation_bound_seconds,
+//   the one that waited longest, then the oldest), so a long prompt is not
+//   starved while other members cycle short ones, unless the shortest is a
+//   started prompt about to finish (kPromptFinishRows).
+// - Decode: a generating member waits within the same calibrated starvation
+//   bound (default 60 s; D-102); once reached, a wave of every generating
+//   member runs before the next prompt unit, avoiding interruption after
+//   single short prompt units and maximizing aggregate completion.
 
 #ifndef LLMP_SCHEDULER_COHORT_SCHEDULE_H_
 #define LLMP_SCHEDULER_COHORT_SCHEDULE_H_
@@ -31,7 +30,10 @@
 
 namespace llmp::scheduler {
 
-// A prompt waits for at most this many other prompt units.
+// Calibrated unit time (seconds) concurrent requests wait on a resident model
+// before throughput-first batching yields to them (D-102, 2026-10-20).
+inline constexpr double kDefaultStarvationBoundSeconds = 60.0;
+// A prompt waits for at most this many other prompt units (legacy count bound).
 inline constexpr std::uint32_t kPromptAgeUnits = 12;
 // A started prompt with at most this many tokens left goes before an aged
 // one: finishing it costs little and gives its first token.
@@ -45,6 +47,9 @@ struct ScheduledMember {
   std::uint32_t remaining = 0;  // a prompt's tokens left to prefill
   std::uint32_t passed = 0;     // a prompt's: other prompt units since its own last
   std::uint32_t waited = 0;     // a generation's: prompt units since its last wave
+  // Calibrated unit time (seconds) this member's next unit has waited
+  // while other units ran on the resident model (D-102, 2026-10-20).
+  double waited_seconds = 0.0;
   // A prompt's: started (its reuse settled) with at most kPromptFinishRows
   // tokens left.
   bool finishing = false;
@@ -57,7 +62,8 @@ struct ScheduleChoice {
 
 // The next unit for `members` (runnable members only); neither a wave nor a
 // prompt when there is none.
-ScheduleChoice NextCohortUnit(std::span<const ScheduledMember> members);
+ScheduleChoice NextCohortUnit(std::span<const ScheduledMember> members,
+                              double starvation_bound_seconds = kDefaultStarvationBoundSeconds);
 
 // What a cohort member needs before its next unit, as the gate below sees it.
 struct GatedMember {

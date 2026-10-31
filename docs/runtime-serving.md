@@ -1886,12 +1886,13 @@ conversation's reuse would actually keep: a stale history that only shares
 a few tokens counts for nothing) gets the next prompt unit, the oldest of
 equals. So a short prompt is not held behind a long one that arrived
 first, and prompts of equal length finish one after another, each
-streaming its first token in turn. A prompt passed over for 12 other
-prompt units that prefilled rows (a reuse or checkpoint unit prefills
-none) goes next, so a long prompt is not starved, unless the shortest is
-a started prompt with at most 256 tokens left, which finishes first. A
-generating request waits
-for at most one prompt unit between its waves
+streaming its first token in turn. A prompt passed over while other units
+ran goes next once its accumulated wait time reaches the starvation bound
+(`[client] starvation_bound_seconds`, default 60 s; D-102), the one with the
+longest wait time first, so a long prompt is not starved, unless the shortest is
+a started prompt with at most 256 tokens left, which finishes first. Generating
+requests wait within the same calibrated starvation bound before a wave of all
+generating members runs, avoiding interruption after single short prompt units
 (`scheduler/cohort_schedule.h`;
 [prompt order](experiments/deepseek-batching/README.md#prompt-order-adopted)).
 Compatible small-row target/draft products of consecutive requests share
@@ -2091,8 +2092,8 @@ executor, owns request frames and performs the chosen actions after native
 retirement. It is node-local: a conductor places models across nodes and
 leaves each node's turns to it. Before the schedule, `scheduler::GateCohortUnit`
 puts output delivery first and swaps only for device work. Unit selection within a
-model lives in `scheduler/cohort_schedule.h`. Its existing unit-count aging
-is unchanged; the throughput-first calibrated starvation bound remains planned.
+model lives in `scheduler/cohort_schedule.h`, governed by the throughput-first
+calibrated unit-time starvation bound (`[client] starvation_bound_seconds`, default 60 s; D-102).
 
 One substitute cohort runs: compatible requests ready at its first
 admission pass may join, then it accepts no later refill. It yields after the

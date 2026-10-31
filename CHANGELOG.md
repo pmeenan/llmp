@@ -24,6 +24,12 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Throughput-first cohort scheduling bounds concurrent request starvation
+  by calibrated unit time (`[client] starvation_bound_seconds = 60`, D-102),
+  replacing unit-count aging so decode waves are not interrupted after single
+  short prompt chunks while bounding wait times for both prompts and generations
+  without wall-clock reads ([evidence](docs/experiments/m35-starvation-bound/README.md)).
+
 - Native Hugging Face checkpoint import falls back to model-card (`README.md`)
   sampling defaults (`temperature`, `top_p`, `top_k`, `min_p`, `do_sample`)
   when neither `generation_config.json` nor `config.json` carries structured

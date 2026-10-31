@@ -10,7 +10,12 @@ constexpr auto kDrainPoll = std::chrono::milliseconds(20);
 }
 NodeBackend::NodeBackend(Server& server, const config::NodeConfig& config,
                          std::shared_ptr<RequestMemory> memory, std::FILE* log, HangLadder* ladder)
-    : server_(server), config_(config), memory_(std::move(memory)), log_(log), ladder_(ladder) {}
+    : server_(server),
+      config_(config),
+      starvation_bound_seconds_(static_cast<double>(config.client.starvation_bound_seconds)),
+      memory_(std::move(memory)),
+      log_(log),
+      ladder_(ladder) {}
 
 api::CooperativeBackend* NodeBackend::cooperative() { return this; }
 

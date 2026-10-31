@@ -309,6 +309,7 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
                          .remaining = 0,
                          .passed = 0,
                          .waited = frame.waited,
+                         .waited_seconds = frame.waited_seconds,
                          .finishing = false});
       frames.push_back(&frame);
     } else if (frame.stage == ChatWork::Stage::kPrompt) {
@@ -321,12 +322,14 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
                          .remaining = remaining,
                          .passed = frame.passed,
                          .waited = 0,
+                         .waited_seconds = frame.waited_seconds,
                          .finishing = frame.prompt_session->started() &&
                                       remaining <= scheduler::kPromptFinishRows});
       frames.push_back(&frame);
     }
   }
-  const scheduler::ScheduleChoice choice = scheduler::NextCohortUnit(members);
+  const scheduler::ScheduleChoice choice =
+      scheduler::NextCohortUnit(members, starvation_bound_seconds_);
   ChatWork* prompt = choice.prompt ? frames[*choice.prompt] : nullptr;
   if (choice.decode) {
     double expected = 0;
@@ -476,17 +479,24 @@ std::expected<void, std::string> NodeBackend::Advance(
     // unit that prefills no rows (a reuse, a checkpoint) ages no one.
     const auto unit = frame.prompt_session->NextUnit();
     const bool ages = unit && unit->rows > 0;
+    const double unit_seconds =
+        ages ? static_cast<double>(unit->rows) *
+                   (frame.model.settings().recompute_ms_per_token.value / 1000.0)
+             : 0.0;
     for (ChatWork* other : cohort_) {
       if (other == nullptr || other == &frame) {
         continue;
       }
       if (other->stage == ChatWork::Stage::kGeneration) {
         ++other->waited;
+        other->waited_seconds += unit_seconds;
       } else if (other->stage == ChatWork::Stage::kPrompt && ages) {
         ++other->passed;
+        other->waited_seconds += unit_seconds;
       }
     }
     frame.passed = 0;
+    frame.waited_seconds = 0.0;
     const PrefillGoOn go_on = [&frame](std::uint32_t rows) {
       return !frame.cancelled && frame.exchange.Next(Phase::kPrefill, rows);
     };
@@ -545,8 +555,19 @@ std::expected<void, std::string> NodeBackend::Advance(
   if (server_.node().TakeHangCancelled()) {
     return HangCohort("a generation wave");  // a step ended after its request was cancelled
   }
+  const double wave_seconds = ExpectedSeconds(Phase::kDecode, cohort_model_->speculative() ? 4 : 1,
+                                              cohort_model_->floors());
   for (ChatWork* frame : stepped) {
     frame->waited = 0;
+    frame->waited_seconds = 0.0;
+  }
+  for (ChatWork* other : cohort_) {
+    if (other != nullptr && std::ranges::find(stepped, other) == stepped.end()) {
+      if (other->stage == ChatWork::Stage::kPrompt ||
+          other->stage == ChatWork::Stage::kGeneration) {
+        other->waited_seconds += wave_seconds;
+      }
+    }
   }
   std::vector<ChatWork*> refused;
   for (ChatWork* frame : stepped) {
@@ -759,27 +780,35 @@ Status NodeBackend::AdvancePrefillWave() {
   // No session is prepared now: native completion and all peer history
   // publication precede cancellation, retirement or BeginChatGeneration.
   bool ages = false;
+  double wave_seconds = 0.0;
   std::array<bool, Llm::kMaxBranches> processed{};
   for (std::size_t i = 0; i < count; ++i) {
     if (sessions[i]->run().end > before[i]) {
       selected[i]->passed = 0;
+      selected[i]->waited_seconds = 0.0;
       processed[selected[i]->slot] = true;
       ages = true;
+      wave_seconds += static_cast<double>(sessions[i]->run().end - before[i]) *
+                      (cohort_model_->settings().recompute_ms_per_token.value / 1000.0);
     }
   }
   for (std::size_t i = 0; i < gcount; ++i) {
     if (!generations[i]->refused()) {
       decoded[i]->waited = 0;
+      decoded[i]->waited_seconds = 0.0;
       processed[decoded[i]->slot] = true;
     }
   }
   if (ages) {
     for (ChatWork* other : cohort_) {
       if (!other || processed[other->slot]) continue;
-      if (other->stage == ChatWork::Stage::kGeneration)
+      if (other->stage == ChatWork::Stage::kGeneration) {
         ++other->waited;
-      else if (other->stage == ChatWork::Stage::kPrompt)
+        other->waited_seconds += wave_seconds;
+      } else if (other->stage == ChatWork::Stage::kPrompt) {
         ++other->passed;
+        other->waited_seconds += wave_seconds;
+      }
     }
   }
   std::array<ChatWork*, Llm::kMaxBranches> refused{};
@@ -944,6 +973,7 @@ Status NodeBackend::BeginChatGeneration(ChatWork& frame) {
   frame.generation_session = std::move(*generation);
   frame.stage = ChatWork::Stage::kGeneration;
   frame.waited = 0;
+  frame.waited_seconds = 0.0;
   // Last logits are no longer borrowed by generation: Begin already chose
   // the first token. The callback and options remain in this stable frame.
   frame.prompt_session.reset();
