@@ -29,7 +29,11 @@ enum class StorageType : std::uint8_t {
   kQ8_0,
   kNvfp4,
   kQ1_0,
-  kIq1M
+  kIq1M,
+  kTq1_0,
+  kTq2_0,
+  kQ8_1,
+  kQ8_K
 };
 
 // What a backend-owned tensor is when read: extents (ne) and byte strides

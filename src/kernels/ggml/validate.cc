@@ -630,9 +630,11 @@ std::expected<void, KernelFailure> CheckMulMatCublasQOperands(const ggml_tensor*
   const ggml_tensor* weights = node->src[0];
   const ggml_tensor* input = node->src[1];
 
-  if ((weights->type != GGML_TYPE_Q1_0 && weights->type != GGML_TYPE_IQ1_M) || !IsF32(input) ||
-      !IsF32(node)) {
-    return Rejected("Q1_0 or IQ1_M weights with F32 activations and output");
+  if ((weights->type != GGML_TYPE_Q1_0 && weights->type != GGML_TYPE_IQ1_M &&
+       weights->type != GGML_TYPE_TQ1_0 && weights->type != GGML_TYPE_TQ2_0 &&
+       weights->type != GGML_TYPE_Q8_1 && weights->type != GGML_TYPE_Q8_K) ||
+      !IsF32(input) || !IsF32(node)) {
+    return Rejected("supported quantized weights with F32 activations and output");
   }
 
   std::int32_t hint = 0;
@@ -671,7 +673,9 @@ std::expected<void, KernelFailure> CheckMulMatCublasQOperands(const ggml_tensor*
     return Rejected("weights strides must be contiguous GGML block strides");
   }
 
-  if (!AlignedEverywhere(weights, 2) || !AlignedEverywhere(input, 4) ||
+  const std::size_t align =
+      (weights->type == GGML_TYPE_Q8_1 || weights->type == GGML_TYPE_Q8_K) ? 4 : 2;
+  if (!AlignedEverywhere(weights, align) || !AlignedEverywhere(input, 4) ||
       !AlignedEverywhere(node, 4)) {
     return Rejected("mul_mat operands at misaligned addresses or strides");
   }
@@ -721,7 +725,7 @@ std::expected<CublasMulMat, KernelFailure> CheckMulMatCublasQ(const ggml_tensor*
     return std::unexpected(checked.error());
   }
   if (compute != GGML_TYPE_F16 && compute != GGML_TYPE_F32) {
-    return Rejected("cuBLAS computes Q1_0 / IQ1_M in F16 or F32");
+    return Rejected("cuBLAS computes quantized weights in F16 or F32");
   }
   const ggml_tensor* src0 = node->src[0];
   const ggml_tensor* src1 = node->src[1];
@@ -731,9 +735,13 @@ std::expected<CublasMulMat, KernelFailure> CheckMulMatCublasQ(const ggml_tensor*
     if ((static_cast<std::uint64_t>(src0_elements) + 511) / 512 > kInt32Max) {
       return Rejected("Q1_0 dequantization grid exceeds limits");
     }
-  } else if (src0->type == GGML_TYPE_IQ1_M) {
+  } else if (src0->type == GGML_TYPE_Q8_1) {
+    if (static_cast<std::uint64_t>(src0_elements) / 32 > kInt32Max) {
+      return Rejected("Q8_1 dequantization grid exceeds limits");
+    }
+  } else {
     if (static_cast<std::uint64_t>(src0_elements) / 256 > kInt32Max) {
-      return Rejected("IQ1_M dequantization grid exceeds limits");
+      return Rejected("dequantization grid exceeds limits");
     }
   }
 

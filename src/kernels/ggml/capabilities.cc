@@ -27,22 +27,22 @@
 #include "ir/op.h"
 #include "kernels/ggml/attention_f32.h"
 #include "kernels/ggml/conv2d_tiled.h"
-#include "kernels/ggml/hc_norm.h"
-#include "kernels/ggml/outa.h"
-#include "kernels/ggml/qhead.h"
-#include "kernels/ggml/weighted_reduce.h"
 #include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/float_route.h"
-#include "kernels/ggml/topk_moe.h"
-#include "kernels/ggml/topk_moe_fusion.h"
-#include "kernels/ggml/norm_fused.h"
+#include "kernels/ggml/hc_norm.h"
 #include "kernels/ggml/kv_quant.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/measured_ranks.h"
+#include "kernels/ggml/norm_fused.h"
+#include "kernels/ggml/outa.h"
 #include "kernels/ggml/plan_step.h"
+#include "kernels/ggml/qhead.h"
 #include "kernels/ggml/rounded_index_score.h"
 #include "kernels/ggml/set_rows_group.h"
 #include "kernels/ggml/sinkhorn.h"
+#include "kernels/ggml/topk_moe.h"
+#include "kernels/ggml/topk_moe_fusion.h"
+#include "kernels/ggml/weighted_reduce.h"
 
 #ifndef LLMP_GGML_CUDA_ARCHITECTURES
 #error "the build names the GGML module's device architectures"
@@ -257,7 +257,8 @@ constexpr std::array<Rule, 4> kQ4Attention = {
      {.operand = 2, .encodings = kQ4, .layouts = kGgml},
      {.operand = 3, .encodings = kF16, .layouts = kDense}}};
 // Products (w, x).
-constexpr std::array kCublasQWeights = {Encoding::kQ1_0, Encoding::kIQ1_M};
+constexpr std::array kCublasQWeights = {Encoding::kQ1_0,  Encoding::kIQ1_M, Encoding::kTQ1_0,
+                                        Encoding::kTQ2_0, Encoding::kQ8_1,  Encoding::kQ8_K};
 constexpr std::array<Rule, 3> kCublasQProduct = {
     {{.operand = 0, .encodings = kCublasQWeights, .layouts = kGgml},
      {.operand = 1, .encodings = kF32, .layouts = kDense},
@@ -788,8 +789,12 @@ bool AcceptsMulMatCublasQ(const ex::CapabilityQuery& q) {
   const auto* w = Operand(q, 0);
   const auto* x = Operand(q, 1);
   const auto* out = Operand(q, ex::kOutputOperand);
-  if (!w || (w->encoding != Encoding::kQ1_0 && w->encoding != Encoding::kIQ1_M) ||
-      w->layout != Layout::kGgmlBlocks) {
+  if (!w) return false;
+  const auto info = format::Info(w->encoding);
+  if (!info.ggml || w->layout != Layout::kGgmlBlocks) return false;
+  if (w->encoding != Encoding::kQ1_0 && w->encoding != Encoding::kIQ1_M &&
+      w->encoding != Encoding::kTQ1_0 && w->encoding != Encoding::kTQ2_0 &&
+      w->encoding != Encoding::kQ8_1 && w->encoding != Encoding::kQ8_K) {
     return false;
   }
   if (w->ne[0] == 0) return true;  // shape-free probe
@@ -801,7 +806,10 @@ bool AcceptsMulMatCublasQ(const ex::CapabilityQuery& q) {
   if (out->ne != std::array<std::uint64_t, 4>{w->ne[1], x->ne[1], x->ne[2], x->ne[3]}) return false;
   if (x->ne[2] % w->ne[2] != 0 || x->ne[3] % w->ne[3] != 0) return false;
 
-  const std::uint64_t bs = w->encoding == Encoding::kQ1_0 ? 128U : 256U;
+  const std::uint64_t bs = info.ggml->block_elements;
+  const std::uint64_t ts0 = info.ggml->block_bytes;
+  const std::uint64_t align =
+      (w->encoding == Encoding::kQ8_1 || w->encoding == Encoding::kQ8_K) ? 4U : 2U;
   if (w->ne[0] % bs != 0) return false;
   if (w->ne[0] > INT32_MAX || w->ne[1] > INT32_MAX || x->ne[1] > INT32_MAX) return false;
   if (out->ne[2] > 65535ULL * 16 - 15 || out->ne[3] > 65535ULL * 16 - 15) return false;
@@ -811,6 +819,8 @@ bool AcceptsMulMatCublasQ(const ex::CapabilityQuery& q) {
   if (__builtin_mul_overflow(w->ne[0] * w->ne[1], w->ne[2] * w->ne[3], &w_elements)) return false;
   if (w->encoding == Encoding::kQ1_0) {
     if ((w_elements + 511) / 512 > INT32_MAX) return false;
+  } else if (w->encoding == Encoding::kQ8_1) {
+    if (w_elements / 32 > INT32_MAX) return false;
   } else {
     if (w_elements / 256 > INT32_MAX) return false;
   }
@@ -825,14 +835,13 @@ bool AcceptsMulMatCublasQ(const ex::CapabilityQuery& q) {
   if ((out_elements + 255) / 256 > INT32_MAX) return false;
 
   if (w->memory) {
-    const std::uint64_t ts0 = w->encoding == Encoding::kQ1_0 ? 18U : 56U;
     if (w->memory->nb[0] != ts0 || w->memory->nb[1] != (w->ne[0] / bs) * ts0 ||
         w->memory->nb[2] != w->memory->nb[1] * w->ne[1] ||
         w->memory->nb[3] != w->memory->nb[2] * w->ne[2]) {
       return false;
     }
-    if (w->memory->view_offset % 2 != 0) return false;
-    if (w->memory->root_alignment != 0 && w->memory->root_alignment % 2 != 0) return false;
+    if (w->memory->view_offset % align != 0) return false;
+    if (w->memory->root_alignment != 0 && w->memory->root_alignment % align != 0) return false;
   }
 
   if (x->memory) {
@@ -3709,7 +3718,9 @@ constexpr ex::Capability CublasQProduct() {
   cap.priority = 1;
   cap.priority_for = +[](const ex::CapabilityQuery& q) -> std::uint16_t {
     const auto* w = Operand(q, 0);
-    if (w != nullptr && w->encoding == Encoding::kIQ1_M) return 2;
+    if (w != nullptr && (w->encoding == Encoding::kIQ1_M || w->encoding == Encoding::kQ8_K)) {
+      return 2;
+    }
     if (q.arch < 80 || (q.features & ex::kBf16Mma) == 0) return 2;
     return 1;
   };

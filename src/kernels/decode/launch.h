@@ -81,8 +81,8 @@ struct DecoderKernels {
 
 // Each per-encoding unit's decoders (null for another unit's).
 const DecoderKernels* DenseKernels(DecoderId id);   // decode_dense.cu: BF16, F16
-const DecoderKernels* Iq1Kernels(DecoderId id);     // decode_iq1.cu: Q1_0, IQ1_M
-const DecoderKernels* Q8_0Kernels(DecoderId id);    // decode_q8_0.cu
+const DecoderKernels* Iq1Kernels(DecoderId id);     // decode_iq1.cu: Q1_0, IQ1_M, TQ1_0, TQ2_0
+const DecoderKernels* Q8_0Kernels(DecoderId id);    // decode_q8_0.cu: Q8_0, Q8_1, Q8_K
 const DecoderKernels* Nvfp4Kernels(DecoderId id);   // decode_nvfp4.cu
 const DecoderKernels* Mxfp8Kernels(DecoderId id);   // decode_mxfp8.cu
 const DecoderKernels* AffineKernels(DecoderId id);  // decode_affine.cu

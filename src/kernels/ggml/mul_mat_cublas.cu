@@ -227,6 +227,106 @@ bool TryLaunchPinnedLtGemm(cublasHandle_t cublas_h, cudaStream_t stream, int cc,
                         stream) == CUBLAS_STATUS_SUCCESS;
 }
 
+// Local dequantization kernels for types unsupported by upstream GGML's CUDA convert table.
+template <typename dst_t>
+__global__ void DequantizeQ8_1Kernel(const block_q8_1* __restrict__ x, dst_t* __restrict__ y,
+                                     int64_t k) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= k) return;
+  const int64_t b = i / 32;
+  const int lane = static_cast<int>(i % 32);
+  const float d = __half2float(reinterpret_cast<const half*>(&x[b])[0]);
+  y[i] = static_cast<dst_t>(d * static_cast<float>(x[b].qs[lane]));
+}
+
+template <typename dst_t>
+void DequantizeQ8_1Cuda(const void* vx, dst_t* y, int64_t k, cudaStream_t stream) {
+  if (k <= 0) return;
+  constexpr unsigned int kThreads = 256;
+  const unsigned int blocks = static_cast<unsigned int>((k + kThreads - 1) / kThreads);
+  DequantizeQ8_1Kernel<dst_t>
+      <<<blocks, kThreads, 0, stream>>>(static_cast<const block_q8_1*>(vx), y, k);
+}
+
+template <typename dst_t>
+__global__ void DequantizeQ8_KKernel(const block_q8_K* __restrict__ x, dst_t* __restrict__ y,
+                                     int64_t k) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= k) return;
+  const int64_t b = i / 256;
+  const int idx = static_cast<int>(i % 256);
+  const float d = x[b].d;
+  y[i] = static_cast<dst_t>(d * static_cast<float>(x[b].qs[idx]));
+}
+
+template <typename dst_t>
+void DequantizeQ8_KCuda(const void* vx, dst_t* y, int64_t k, cudaStream_t stream) {
+  if (k <= 0) return;
+  constexpr unsigned int kThreads = 256;
+  const unsigned int blocks = static_cast<unsigned int>((k + kThreads - 1) / kThreads);
+  DequantizeQ8_KKernel<dst_t>
+      <<<blocks, kThreads, 0, stream>>>(static_cast<const block_q8_K*>(vx), y, k);
+}
+
+template <typename dst_t>
+__global__ void DequantizeTQ1_0Kernel(const block_tq1_0* __restrict__ x, dst_t* __restrict__ y,
+                                      int64_t k) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= k) return;
+  const int64_t b = i / 256;
+  const int idx = static_cast<int>(i % 256);
+  const float d = __half2float(x[b].d);
+  const std::uint8_t pow3[5] = {1, 3, 9, 27, 27 * 3};
+  std::uint8_t byte = 0;
+  int n = 0;
+  if (idx < 160) {
+    n = idx / 32;
+    byte = x[b].qs[idx % 32];
+  } else if (idx < 240) {
+    n = (idx - 160) / 16;
+    byte = x[b].qs[32 + ((idx - 160) % 16)];
+  } else {
+    n = (idx - 240) / 4;
+    byte = x[b].qh[(idx - 240) % 4];
+  }
+  const std::uint8_t q = static_cast<std::uint8_t>(byte * pow3[n]);
+  const std::int32_t xi = static_cast<std::int32_t>((static_cast<std::uint16_t>(q) * 3U) >> 8U) - 1;
+  y[i] = static_cast<dst_t>(static_cast<float>(xi) * d);
+}
+
+template <typename dst_t>
+void DequantizeTQ1_0Cuda(const void* vx, dst_t* y, int64_t k, cudaStream_t stream) {
+  if (k <= 0) return;
+  constexpr unsigned int kThreads = 256;
+  const unsigned int blocks = static_cast<unsigned int>((k + kThreads - 1) / kThreads);
+  DequantizeTQ1_0Kernel<dst_t>
+      <<<blocks, kThreads, 0, stream>>>(static_cast<const block_tq1_0*>(vx), y, k);
+}
+
+template <typename dst_t>
+__global__ void DequantizeTQ2_0Kernel(const block_tq2_0* __restrict__ x, dst_t* __restrict__ y,
+                                      int64_t k) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= k) return;
+  const int64_t b = i / 256;
+  const int idx = static_cast<int>(i % 256);
+  const float d = __half2float(x[b].d);
+  const int j = (idx / 128) * 32;
+  const int l = (idx % 128) / 32;
+  const int m = idx % 32;
+  const int8_t q = (x[b].qs[j + m] >> (l * 2)) & 3;
+  y[i] = static_cast<dst_t>(static_cast<float>(q - 1) * d);
+}
+
+template <typename dst_t>
+void DequantizeTQ2_0Cuda(const void* vx, dst_t* y, int64_t k, cudaStream_t stream) {
+  if (k <= 0) return;
+  constexpr unsigned int kThreads = 256;
+  const unsigned int blocks = static_cast<unsigned int>((k + kThreads - 1) / kThreads);
+  DequantizeTQ2_0Kernel<dst_t>
+      <<<blocks, kThreads, 0, stream>>>(static_cast<const block_tq2_0*>(vx), y, k);
+}
+
 // Upstream's batched_mul_mat_traits: the CUDA and cuBLAS types of each
 // compute type, its unit scalars and its conversions.
 template <ggml_type T>
@@ -245,7 +345,21 @@ struct Traits<GGML_TYPE_F32> {
     static const float value = 0.0f;
     return &value;
   }
-  static auto convert(ggml_type type) { return ggml_get_to_fp32_cuda(type); }
+  static auto convert(ggml_type type) {
+    if (auto c = ggml_get_to_fp32_cuda(type); c != nullptr) return c;
+    switch (type) {
+      case GGML_TYPE_TQ1_0:
+        return &DequantizeTQ1_0Cuda<float>;
+      case GGML_TYPE_TQ2_0:
+        return &DequantizeTQ2_0Cuda<float>;
+      case GGML_TYPE_Q8_1:
+        return &DequantizeQ8_1Cuda<float>;
+      case GGML_TYPE_Q8_K:
+        return &DequantizeQ8_KCuda<float>;
+      default:
+        return static_cast<to_fp32_cuda_t>(nullptr);
+    }
+  }
   static auto convert_nc(ggml_type type) { return ggml_get_to_fp32_nc_cuda(type); }
 };
 
@@ -279,7 +393,21 @@ struct Traits<GGML_TYPE_F16> {
     static const half value = 0.0;
     return &value;
   }
-  static auto convert(ggml_type type) { return ggml_get_to_fp16_cuda(type); }
+  static auto convert(ggml_type type) {
+    if (auto c = ggml_get_to_fp16_cuda(type); c != nullptr) return c;
+    switch (type) {
+      case GGML_TYPE_TQ1_0:
+        return &DequantizeTQ1_0Cuda<half>;
+      case GGML_TYPE_TQ2_0:
+        return &DequantizeTQ2_0Cuda<half>;
+      case GGML_TYPE_Q8_1:
+        return &DequantizeQ8_1Cuda<half>;
+      case GGML_TYPE_Q8_K:
+        return &DequantizeQ8_KCuda<half>;
+      default:
+        return static_cast<to_fp16_cuda_t>(nullptr);
+    }
+  }
   static auto convert_nc(ggml_type type) { return ggml_get_to_fp16_nc_cuda(type); }
 };
 

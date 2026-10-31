@@ -21,6 +21,8 @@ namespace {
 
 static_assert(QK1_0 == kQ1_0Block && sizeof(block_q1_0) == kQ1_0BlockBytes);
 static_assert(QK_K == kIq1MBlock && sizeof(block_iq1_m) == kIq1MBlockBytes);
+static_assert(QK_K == kTq1_0Block && sizeof(block_tq1_0) == kTq1_0BlockBytes);
+static_assert(QK_K == kTq2_0Block && sizeof(block_tq2_0) == kTq2_0BlockBytes);
 
 struct Q1_0Blocks {
   using Mma = __half;
@@ -66,14 +68,82 @@ struct Iq1MBlocks {
   }
 };
 
+struct Tq1_0Blocks {
+  using Mma = __half;
+  __device__ static void Load(const Operand& p, std::uint32_t row, std::uint32_t seg, Values& v) {
+    const auto* b =
+        p.data + row * p.row_bytes + static_cast<std::uint64_t>(seg / 16U) * kTq1_0BlockBytes;
+    const float d =
+        __half2float(__ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(b + 52))));
+    const std::uint32_t s = seg % 16U;
+    const std::uint8_t pow3[5] = {1, 3, 9, 27, 27 * 3};
+    if (s < 10U) {
+      const std::uint32_t n = s / 2U;
+      const auto* qs_seg = b + (s % 2U) * 16U;
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        const std::uint8_t q = static_cast<std::uint8_t>(Byte(qs_seg + i) * pow3[n]);
+        const std::int32_t xi =
+            static_cast<std::int32_t>((static_cast<std::uint16_t>(q) * 3U) >> 8U) - 1;
+        v[i] = static_cast<float>(xi) * d;
+      }
+    } else if (s < 15U) {
+      const std::uint32_t n = s - 10U;
+      const auto* qs_seg = b + 32U;
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        const std::uint8_t q = static_cast<std::uint8_t>(Byte(qs_seg + i) * pow3[n]);
+        const std::int32_t xi =
+            static_cast<std::int32_t>((static_cast<std::uint16_t>(q) * 3U) >> 8U) - 1;
+        v[i] = static_cast<float>(xi) * d;
+      }
+    } else {
+      const auto* qh = b + 48U;
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        const std::uint32_t n = static_cast<std::uint32_t>(i / 4);
+        const std::uint32_t j = static_cast<std::uint32_t>(i % 4);
+        const std::uint8_t q = static_cast<std::uint8_t>(Byte(qh + j) * pow3[n]);
+        const std::int32_t xi =
+            static_cast<std::int32_t>((static_cast<std::uint16_t>(q) * 3U) >> 8U) - 1;
+        v[i] = static_cast<float>(xi) * d;
+      }
+    }
+  }
+};
+
+struct Tq2_0Blocks {
+  using Mma = __half;
+  __device__ static void Load(const Operand& p, std::uint32_t row, std::uint32_t seg, Values& v) {
+    const auto* b =
+        p.data + row * p.row_bytes + static_cast<std::uint64_t>(seg / 16U) * kTq2_0BlockBytes;
+    const float d =
+        __half2float(__ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(b + 64))));
+    const std::uint32_t s = seg % 16U;
+    const std::uint32_t j = (s / 8U) * 32U;
+    const std::uint32_t shift = ((s / 2U) % 4U) * 2U;
+    const std::uint32_t m_base = (s % 2U) * 16U;
+    const auto* qs_seg = b + j + m_base;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const std::uint32_t q = (Byte(qs_seg + i) >> shift) & 3U;
+      v[i] = static_cast<float>(static_cast<std::int32_t>(q) - 1) * d;
+    }
+  }
+};
+
 constexpr DecoderKernels kQ1 = KernelsOf<Q1_0Blocks>();
 constexpr DecoderKernels kIq1 = KernelsOf<Iq1MBlocks>();
+constexpr DecoderKernels kTq1 = KernelsOf<Tq1_0Blocks>();
+constexpr DecoderKernels kTq2 = KernelsOf<Tq2_0Blocks>();
 
 }  // namespace
 
 const DecoderKernels* Iq1Kernels(DecoderId id) {
   if (id == DecoderId::kQ1_0Blocks) return &kQ1;
   if (id == DecoderId::kIq1MBlocks) return &kIq1;
+  if (id == DecoderId::kTq1_0Blocks) return &kTq1;
+  if (id == DecoderId::kTq2_0Blocks) return &kTq2;
   return nullptr;
 }
 

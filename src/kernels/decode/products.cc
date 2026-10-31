@@ -66,6 +66,14 @@ constexpr std::array<DecoderRow, static_cast<std::size_t>(DecoderId::kCount)> kD
      "f32", 2},
     {DecoderId::kFp8ScaledSplit, Encoding::kFp8Scaled, Layout::kSplit, "fp8_scaled.split", kSegment,
      "bf16", 16},
+    {DecoderId::kTq1_0Blocks, Encoding::kTQ1_0, Layout::kGgmlBlocks, "tq1_0.ggml_blocks",
+     kTq1_0Block, "f16", 2},
+    {DecoderId::kTq2_0Blocks, Encoding::kTQ2_0, Layout::kGgmlBlocks, "tq2_0.ggml_blocks",
+     kTq2_0Block, "f16", 2},
+    {DecoderId::kQ8_1Blocks, Encoding::kQ8_1, Layout::kGgmlBlocks, "q8_1.ggml_blocks", kQ8_1Block,
+     "f16", 4},
+    {DecoderId::kQ8_KBlocks, Encoding::kQ8_K, Layout::kGgmlBlocks, "q8_k.ggml_blocks", kQ8_KBlock,
+     "f32", 4},
 }};
 
 constexpr bool InIdOrder() {

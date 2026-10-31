@@ -734,6 +734,29 @@ TEST_F(GgmlValidateTest, CublasQAcceptsContiguousQ1AndIq1WithExactScratchAndScal
     const std::uint64_t x_bytes = k * rows * sizeof(ggml_fp16_t);
     EXPECT_EQ(plan_f16->scratch, w_bytes + x_bytes);
   }
+
+  // TQ1_0, TQ2_0, Q8_1, Q8_K acceptance
+  for (const auto type : {GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0, GGML_TYPE_Q8_1, GGML_TYPE_Q8_K}) {
+    constexpr std::int64_t k = 256;
+    constexpr std::int64_t n = 64;
+    constexpr std::int64_t rows = 8;
+    ggml_tensor* w = Bound(ggml_new_tensor_2d(context(), type, k, n));
+    ggml_tensor* x = F32(k, rows);
+    ggml_tensor* node = Bound(ggml_mul_mat(context(), w, x));
+
+    auto operands_ok = CheckMulMatCublasQOperands(node);
+    ASSERT_TRUE(operands_ok.has_value()) << operands_ok.error().detail;
+
+    auto plan_f16 = CheckMulMatCublasQ(node, GGML_TYPE_F16, /*f32_output=*/false);
+    ASSERT_TRUE(plan_f16.has_value()) << plan_f16.error().detail;
+    EXPECT_EQ(plan_f16->compute, GGML_TYPE_F16);
+    EXPECT_EQ(plan_f16->weights, CublasOperand::kConverted);
+
+    auto plan_f32 = CheckMulMatCublasQ(node, GGML_TYPE_F32, /*f32_output=*/true);
+    ASSERT_TRUE(plan_f32.has_value()) << plan_f32.error().detail;
+    EXPECT_EQ(plan_f32->compute, GGML_TYPE_F32);
+    EXPECT_TRUE(plan_f32->f32_output);
+  }
 }
 
 TEST_F(GgmlValidateTest, CublasQRejectsNonContiguousUnsupportedTypesAndBf16Compute) {

@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "execution/format_coverage.h"
 #include "execution/rank_data.h"
 #include "execution/registry.h"
 #include "expected_error.h"
@@ -871,6 +872,33 @@ TEST(CapabilityTest, TuningCodebookIdentityRejectsMalformedMetadata) {
   EXPECT_TRUE(ex::Candidates(registry, query).empty());
   query.operands = std::span(qualified).last(2);
   EXPECT_TRUE(ex::Candidates(registry, query).empty());
+}
+
+TEST(FormatCoverageTest, EnumeratesAllAcceptedFormatsAndGeneratesMarkdownTable) {
+  const auto empty_reg = Registry::Create({}).value();
+  const auto rows = llmp::execution::FormatCoverage(empty_reg, 121, 0);
+  EXPECT_EQ(rows.size(), 104U);
+
+  std::size_t weight_count = 0;
+  std::size_t state_count = 0;
+  for (const auto& r : rows) {
+    if (r.role == llmp::execution::CoverageRole::kWeight) {
+      ++weight_count;
+    } else if (r.role == llmp::execution::CoverageRole::kState) {
+      ++state_count;
+    }
+  }
+  EXPECT_EQ(weight_count, 98U);
+  EXPECT_EQ(state_count, 6U);
+
+  const std::string text = llmp::execution::FormatCoverageText(empty_reg, 121, 0);
+  EXPECT_TRUE(text.contains("# Format Coverage Matrix"));
+  EXPECT_TRUE(
+      text.contains("| Role | Format | Layout | Notes | Decode (rows=1) | Prefill (rows=64) |"));
+  EXPECT_TRUE(text.contains("TQ1_0"));
+  EXPECT_TRUE(text.contains("TQ2_0"));
+  EXPECT_TRUE(text.contains("Q8_1"));
+  EXPECT_TRUE(text.contains("Q8_K"));
 }
 
 }  // namespace

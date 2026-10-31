@@ -279,7 +279,12 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   auto source = de::ProductsSelectedSource();
   ASSERT_TRUE(source);
   const auto implementations = (*source)->Implementations();
-  ASSERT_EQ(implementations.size(), static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 7 - 1);
+  std::size_t no_mma = 0;
+  for (std::uint8_t i = 0; i < static_cast<std::uint8_t>(de::DecoderId::kCount); ++i) {
+    if (!de::DecoderHasMma(static_cast<de::DecoderId>(i))) ++no_mma;
+  }
+  ASSERT_EQ(implementations.size(),
+            static_cast<std::size_t>(de::DecoderId::kCount) * 4 + 7 - no_mma);
 
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector.affine.split"));
   EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.affine.split"));
@@ -746,6 +751,10 @@ TEST(DecodeSelectedProducts, WholeWeightRegroupedProductsLowerAcrossRowAddressab
       Case{.decoder = de::DecoderId::kF16Dense, .stacked = 1},
       Case{.decoder = de::DecoderId::kQ1_0Blocks, .stacked = 1},
       Case{.decoder = de::DecoderId::kIq1MBlocks, .stacked = 1},
+      Case{.decoder = de::DecoderId::kTq1_0Blocks, .stacked = 1},
+      Case{.decoder = de::DecoderId::kTq2_0Blocks, .stacked = 1},
+      Case{.decoder = de::DecoderId::kQ8_1Blocks, .stacked = 1},
+      Case{.decoder = de::DecoderId::kQ8_KBlocks, .stacked = 1},
   };
 
   constexpr std::uint64_t k = 256;

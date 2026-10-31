@@ -122,6 +122,45 @@ struct Q8_0Blocks {
   }
 };
 
+// block_q8_1: d (F16), s (F16 sum), then 32 I8; a segment is half a block.
+// Blocks are 36 bytes, so four-byte loads are aligned.
+struct Q8_1Blocks {
+  static constexpr DecoderId kId = DecoderId::kQ8_1Blocks;
+  using Mma = __half;
+  __device__ static void Load(const Operand& p, std::uint32_t row, std::uint32_t seg, Values& v) {
+    const std::uint8_t* block =
+        p.data + (row * p.row_bytes) + (static_cast<std::uint64_t>(seg / 2U) * kQ8_1BlockBytes);
+    const auto* half = reinterpret_cast<const unsigned short*>(block);
+    const float d = __half2float(__ushort_as_half(__ldg(half)));
+    const auto* q = reinterpret_cast<const unsigned short*>(block + 4 + ((seg & 1U) * 16U));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const std::uint32_t pair = __ldg(q + i);
+      v[2 * i] = d * static_cast<float>(static_cast<std::int8_t>(pair & 0xFFU));
+      v[(2 * i) + 1] = d * static_cast<float>(static_cast<std::int8_t>(pair >> 8U));
+    }
+  }
+};
+
+// block_q8_K: d (F32), 256 I8 quants, 16 I16 bsums (292 bytes); a segment is
+// 1/16 of a block. F32 arithmetic trait omits MMA.
+struct Q8_KBlocks {
+  static constexpr DecoderId kId = DecoderId::kQ8_KBlocks;
+  using Mma = float;
+  __device__ static void Load(const Operand& p, std::uint32_t row, std::uint32_t seg, Values& v) {
+    const std::uint8_t* block =
+        p.data + (row * p.row_bytes) + (static_cast<std::uint64_t>(seg / 16U) * kQ8_KBlockBytes);
+    const float d = __ldg(reinterpret_cast<const float*>(block));
+    const auto* q = reinterpret_cast<const unsigned short*>(block + 4 + ((seg % 16U) * 16U));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const std::uint32_t pair = __ldg(q + i);
+      v[2 * i] = d * static_cast<float>(static_cast<std::int8_t>(pair & 0xFFU));
+      v[(2 * i) + 1] = d * static_cast<float>(static_cast<std::int8_t>(pair >> 8U));
+    }
+  }
+};
+
 // NVFP4 codes as rows of K / 2 bytes (kSplit's and the atoms' codes part):
 // segment `seg` is 8 bytes, its scale block `seg`.
 __device__ __forceinline__ void Nvfp4Codes(const Operand& p, std::uint32_t row, std::uint32_t seg,

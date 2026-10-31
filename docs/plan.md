@@ -563,7 +563,7 @@ D-122).
       have synthetic match and refusal controls. Revised by F6: exact-site comparison
       left production and the U6 rank rows are retired
       ([fusion-ranks](experiments/fusion-ranks/README.md)). **Exit met.**
-- [ ] **U7 Fast paths by capability** (after the memory-mode re-gate and
+- [x] **U7 Fast paths by capability** (completed 2026-10-31; after the memory-mode re-gate and
       U4/U6; five sub-slices, each moving its fusions' patterns to matching
       against their decompositions, which three of the sixty use today):
       - **U7a:** the [first shared GDN gate spike](experiments/gdn-gates/RESULTS.md)
@@ -716,7 +716,7 @@ D-122).
         retains `d2r_experts` (non-bit-identical, rule 11) and `vector_floats`
         (+3.1% to +16.8% slower on Qwen3.8's `2560x512` router) as explicit
         per-mapping opt-ins on `deepseek4`/`dflash`.
-      - **U7d:** encoding coverage (rule 11): a dequantize-to-F16 plus
+      - **U7d (complete 2026-10-31):** encoding coverage (rule 11): a dequantize-to-F16 plus
         cuBLAS rung for any GGML type without a tile kernel. The
         [packed IQ1_M/Q1_0 spike](experiments/m35-u7d-onebit/README.md)
         adds shared on-chip decoder coverage (70 focused tests pass on Spark B);
@@ -749,6 +749,14 @@ D-122).
         all 216 operator screen cases pass on Spark (`--gpu`), closing U7d's
         EXL3 rate coverage item; no new checkpoint or model-speed
         qualification follows. The
+        [GGML block weight coverage and Format Coverage Matrix spike](experiments/m35-u7d-format-coverage/README.md)
+        (2026-10-31, Spike 13) adds on-chip decoders (`TQ1_0`, `TQ2_0`, `Q8_1`,
+        `Q8_K` in `src/kernels/decode/`) and prefill dequantize-to-F16/F32
+        cuBLAS support (`ggml.mul_mat.cublas_q`) for all remaining GGML block
+        weight encodings without an upstream MMQ/MMVQ tile kernel, and adds
+        `execution::FormatCoverage` / `execution::FormatCoverageText` verifying
+        eligible device decode and prefill paths across all 104 accepted
+        format rows (98 weight + 6 state), closing U7d and U7. The
         [head-size-128 quantized KV spike](experiments/m35-u7d-kv128/RESULTS.md)
         is complete (2026-10-30): native Q8_0/Q4_0 vector instances and
         checked primitive fallback, including softcap and blocked state.

@@ -203,6 +203,25 @@ HostWeight MakeWeight(DecoderId id, std::uint64_t k, std::uint64_t n, std::uint6
                      B(static_cast<std::uint8_t>(((scale >> (4 * nibble)) & 15U) << 4U));
             }
           }
+        } else if (f.encoding == Encoding::kQ8_1) {
+          for (std::size_t b = 0; b < bytes.size(); b += decode::kQ8_1BlockBytes) {
+            const std::uint16_t d = static_cast<std::uint16_t>(0x3400U + (rng() % 0x0800U));
+            std::memcpy(bytes.data() + b, &d, 2);
+            const std::uint16_t s = 0;
+            std::memcpy(bytes.data() + b + 2, &s, 2);
+            for (std::size_t j = 4; j < decode::kQ8_1BlockBytes; ++j) {
+              bytes[b + j] = B(static_cast<std::uint8_t>(rng()));
+            }
+          }
+        } else if (f.encoding == Encoding::kQ8_K) {
+          for (std::size_t b = 0; b < bytes.size(); b += decode::kQ8_KBlockBytes) {
+            const float d = 0.05f + static_cast<float>(rng() % 100) * 0.001f;
+            std::memcpy(bytes.data() + b, &d, 4);
+            for (std::size_t j = 4; j < 4 + 256; ++j) {
+              bytes[b + j] = B(static_cast<std::uint8_t>(rng()));
+            }
+            std::memset(bytes.data() + b + 260, 0, 32);
+          }
         } else if (f.layout == Layout::kDense || f.layout == Layout::kGgmlBlocks) {
           for (std::uint64_t m = 0; m < matrices; ++m) {
             const std::vector<float> values = Normal(n * k, rng);
@@ -333,7 +352,7 @@ double Tolerance(DecoderId id, bool mma, std::uint64_t k) {
   double t = static_cast<double>(k + 4) * 0x1p-24;
   if (mma && decode::DecoderHasMma(id)) {
     t += decode::DecoderMmaElement(id) == "f16" ? 0x1p-11 : 0x1p-8;
-    if (id == DecoderId::kQ8_0Blocks) {
+    if (id == DecoderId::kQ8_0Blocks || id == DecoderId::kQ8_1Blocks) {
       t += 0x1p-11;
     }
   }
@@ -732,7 +751,8 @@ TEST_F(DecodeGpuTest, ResidentRoutesBuildTheirWorklistOnTheDevice) {
   for (const DecoderId id :
        {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms, DecoderId::kAffineSplit,
         DecoderId::kBf16Dense, DecoderId::kMxfp8Split, DecoderId::kQ1_0Blocks,
-        DecoderId::kIq1MBlocks, DecoderId::kFp8ScaledSplit}) {
+        DecoderId::kIq1MBlocks, DecoderId::kFp8ScaledSplit, DecoderId::kTq1_0Blocks,
+        DecoderId::kTq2_0Blocks, DecoderId::kQ8_1Blocks, DecoderId::kQ8_KBlocks}) {
     const std::uint64_t k = KFor(id);
     const auto w = Upload(MakeWeight(id, k, kN, kExperts, rng_));
     std::vector<decode::Operand> operands;
@@ -966,7 +986,9 @@ TEST_F(DecodeGpuTest, RefusesWhatTheDecodersCannotRead) {
 
 TEST_F(DecodeGpuTest, DeclarationsBindAndSelect) {
   const std::vector<execution::Implementation> declared = decode::Implementations();
-  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 7 - 1);
+  const auto no_mma = static_cast<std::size_t>(
+      std::ranges::count_if(kDecoders, [](DecoderId id) { return !decode::DecoderHasMma(id); }));
+  EXPECT_EQ(declared.size(), (kDecoders.size() * 6) + 7 - no_mma);
   const auto registry = execution::Registry::Create(declared);
   ASSERT_TRUE(registry.has_value()) << registry.error().detail;
   for (const execution::Implementation& impl : declared) {
@@ -1086,7 +1108,9 @@ TEST_F(DecodeGpuTest, MatricesOfOneWeightAndGroupedEdges) {
   for (const DecoderId id :
        {DecoderId::kNvfp4Atoms, DecoderId::kNvfp4Split, DecoderId::kNvfp4GgmlBlocks,
         DecoderId::kNvfp4Interleaved, DecoderId::kMxfp8Atoms, DecoderId::kQ8_0Blocks,
-        DecoderId::kBf16Dense, DecoderId::kQ1_0Blocks, DecoderId::kIq1MBlocks}) {
+        DecoderId::kBf16Dense, DecoderId::kQ1_0Blocks, DecoderId::kIq1MBlocks,
+        DecoderId::kTq1_0Blocks, DecoderId::kTq2_0Blocks, DecoderId::kQ8_1Blocks,
+        DecoderId::kQ8_KBlocks}) {
     SCOPED_TRACE(decode::DecoderName(id));
     const std::uint64_t k = KFor(id);
     const auto w = Upload(MakeWeight(id, k, kN, kMatrices, rng_));
@@ -2226,6 +2250,10 @@ TEST_F(DecodeGpuTest, SharedLoweringExecutesWholeWeightRegroupedProducts) {
       Case{.decoder = DecoderId::kF16Dense, .stacked = 1},
       Case{.decoder = DecoderId::kQ1_0Blocks, .stacked = 1},
       Case{.decoder = DecoderId::kIq1MBlocks, .stacked = 1},
+      Case{.decoder = DecoderId::kTq1_0Blocks, .stacked = 1},
+      Case{.decoder = DecoderId::kTq2_0Blocks, .stacked = 1},
+      Case{.decoder = DecoderId::kQ8_1Blocks, .stacked = 1},
+      Case{.decoder = DecoderId::kQ8_KBlocks, .stacked = 1},
   };
 
   for (const auto& c_info : cases) {
@@ -2355,8 +2383,10 @@ TEST_F(DecodeGpuTest, CombinedRegistryExecutesBatchedNativeFallbacks) {
   for (const bool gather : {false, true}) {
     for (const std::uint64_t weight_batches : {1U, 2U}) {
       if (gather && weight_batches == 1) continue;
-      for (const auto decoder : {gather ? DecoderId::kQ8_0Blocks : DecoderId::kMxfp8Split,
-                                 DecoderId::kQ1_0Blocks, DecoderId::kIq1MBlocks}) {
+      for (const auto decoder :
+           {gather ? DecoderId::kQ8_0Blocks : DecoderId::kMxfp8Split, DecoderId::kQ1_0Blocks,
+            DecoderId::kIq1MBlocks, DecoderId::kTq1_0Blocks, DecoderId::kTq2_0Blocks,
+            DecoderId::kQ8_1Blocks, DecoderId::kQ8_KBlocks}) {
         const std::uint64_t k = decoder == DecoderId::kQ8_0Blocks ? 160 : 256;
         const auto weight = Upload(MakeWeight(decoder, k, kN, weight_batches, rng_));
         const auto x = Normal(k * rows * batches, rng_);

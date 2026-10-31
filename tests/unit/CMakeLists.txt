@@ -952,7 +952,7 @@ if(LLMP_CUDA)
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(ggml_cublas_test PRIVATE llmp_ggml_kernels llmp_cuda_device_memory
                                                  llmp_decode_selected llmp_planner
-                                                 llmp_reference_kernels)
+                                                 llmp_reference_kernels llmp_exl3_kernels)
   llmp_gpu_gtest(ggml_cublas_test)
 endif()
 

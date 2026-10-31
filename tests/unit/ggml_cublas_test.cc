@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "base/bytes.h"
+#include "execution/format_coverage.h"
 #include "execution/registry.h"
 #include "format/encoding.h"
 #include "format/layout.h"
@@ -42,6 +43,7 @@
 #include "ir/op.h"
 #include "kernels/decode/implementations.h"
 #include "kernels/decode/products.h"
+#include "kernels/exl3/implementations.h"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/executor.h"
 #include "kernels/ggml/ggml_support.h"
@@ -51,6 +53,7 @@
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/tensors.h"
 #include "kernels/ggml/validate.h"
+#include "kernels/reference/decode.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/cuda/cuda_device_memory.h"
 #include "providers/device_execution.h"
@@ -856,10 +859,110 @@ void FillIQ1_M(std::span<std::byte> bytes, std::int64_t elements) {
   }
 }
 
+void FillQ8_1(std::span<std::byte> bytes, std::int64_t elements) {
+  const std::size_t n_blocks = static_cast<std::size_t>(elements / 32);
+  for (std::size_t b = 0; b < n_blocks; ++b) {
+    auto blk = bytes.subspan(b * 36, 36);
+    const float scale_val = 0.01f + 0.002f * static_cast<float>((b % 5) + 1);
+    const ggml_fp16_t scale_fp16 = ggml_fp32_to_fp16(scale_val);
+    std::memcpy(blk.data(), &scale_fp16, sizeof(scale_fp16));
+    const ggml_fp16_t s_fp16 = 0;
+    std::memcpy(blk.data() + 2, &s_fp16, sizeof(s_fp16));
+    for (std::size_t i = 4; i < 36; ++i) {
+      blk[i] = static_cast<std::byte>((b * 13 + i * 7) & 0x7F);
+    }
+  }
+}
+
+void FillQ8_K(std::span<std::byte> bytes, std::int64_t elements) {
+  const std::size_t n_blocks = static_cast<std::size_t>(elements / 256);
+  for (std::size_t b = 0; b < n_blocks; ++b) {
+    auto blk = bytes.subspan(b * 292, 292);
+    const float scale_val = 0.005f + 0.001f * static_cast<float>((b % 4) + 1);
+    std::memcpy(blk.data(), &scale_val, sizeof(scale_val));
+    for (std::size_t i = 4; i < 4 + 256; ++i) {
+      blk[i] = static_cast<std::byte>((b * 17 + i * 11) & 0x7F);
+    }
+    std::memset(blk.data() + 260, 0, 32);
+  }
+}
+
+void FillTQ1_0(std::span<std::byte> bytes, std::int64_t elements) {
+  const std::size_t n_blocks = static_cast<std::size_t>(elements / 256);
+  for (std::size_t b = 0; b < n_blocks; ++b) {
+    auto blk = bytes.subspan(b * 54, 54);
+    for (std::size_t i = 0; i < 48; ++i) {
+      blk[i] = static_cast<std::byte>((b * 17 + i * 11) & 0xFF);
+    }
+    for (std::size_t i = 48; i < 52; ++i) {
+      blk[i] = static_cast<std::byte>((b * 7 + i * 13) & 0xFF);
+    }
+    const float scale_val = 0.02f + 0.003f * static_cast<float>((b % 5) + 1);
+    const ggml_fp16_t scale_fp16 = ggml_fp32_to_fp16(scale_val);
+    std::memcpy(blk.data() + 52, &scale_fp16, sizeof(scale_fp16));
+  }
+}
+
+void FillTQ2_0(std::span<std::byte> bytes, std::int64_t elements) {
+  const std::size_t n_blocks = static_cast<std::size_t>(elements / 256);
+  for (std::size_t b = 0; b < n_blocks; ++b) {
+    auto blk = bytes.subspan(b * 66, 66);
+    for (std::size_t i = 0; i < 64; ++i) {
+      blk[i] = static_cast<std::byte>((b * 23 + i * 19) & 0xFF);
+    }
+    const float scale_val = 0.015f + 0.004f * static_cast<float>((b % 5) + 1);
+    const ggml_fp16_t scale_fp16 = ggml_fp32_to_fp16(scale_val);
+    std::memcpy(blk.data() + 64, &scale_fp16, sizeof(scale_fp16));
+  }
+}
+
+void FillWeight(ggml_type type, std::span<std::byte> bytes, std::int64_t elements) {
+  switch (type) {
+    case GGML_TYPE_Q1_0:
+      FillQ1_0(bytes, elements);
+      break;
+    case GGML_TYPE_IQ1_M:
+      FillIQ1_M(bytes, elements);
+      break;
+    case GGML_TYPE_Q8_1:
+      FillQ8_1(bytes, elements);
+      break;
+    case GGML_TYPE_Q8_K:
+      FillQ8_K(bytes, elements);
+      break;
+    case GGML_TYPE_TQ1_0:
+      FillTQ1_0(bytes, elements);
+      break;
+    case GGML_TYPE_TQ2_0:
+      FillTQ2_0(bytes, elements);
+      break;
+    default:
+      break;
+  }
+}
+
 std::vector<float> DequantizeCpu(ggml_type type, const void* data, std::int64_t elements) {
   std::vector<float> out(static_cast<std::size_t>(elements));
   const auto* traits = ggml_get_type_traits(type);
-  traits->to_float(data, out.data(), elements);
+  if (traits != nullptr && traits->to_float != nullptr) {
+    traits->to_float(data, out.data(), elements);
+  } else if (type == GGML_TYPE_Q8_1 || type == GGML_TYPE_Q8_K) {
+    const auto enc = (type == GGML_TYPE_Q8_1) ? Encoding::kQ8_1 : Encoding::kQ8_K;
+    const auto& g = *llmp::format::Info(enc).ggml;
+    const std::uint64_t bytes =
+        (static_cast<std::uint64_t>(elements) / g.block_elements) * g.block_bytes;
+    const llmp::kernels::reference::PartView part{
+        .role = llmp::format::PartRole::kData,
+        .bytes = std::span(static_cast<const std::byte*>(data), bytes)};
+    llmp::format::TensorFormat fmt;
+    fmt.encoding = enc;
+    fmt.layout = Layout::kGgmlBlocks;
+    fmt.shape = *llmp::format::ShapeOf(
+        std::array<std::uint64_t, 3>{static_cast<std::uint64_t>(elements), 1, 1});
+    const auto decoded =
+        llmp::kernels::reference::DecodeRows(fmt, std::span(&part, 1), 0, 0, 1, out);
+    EXPECT_TRUE(decoded.has_value());
+  }
   return out;
 }
 
@@ -901,7 +1004,8 @@ TEST_F(GgmlCublasTest, PlanAndRunMulMatCublasQDirectMatchesCpuReference) {
   auto launch = Launcher(handle.get(), Bytes(64ULL << 20));
   ASSERT_NE(launch, nullptr);
 
-  for (const ggml_type type : {GGML_TYPE_Q1_0, GGML_TYPE_IQ1_M}) {
+  for (const ggml_type type : {GGML_TYPE_Q1_0, GGML_TYPE_IQ1_M, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
+                               GGML_TYPE_Q8_1, GGML_TYPE_Q8_K}) {
     SCOPED_TRACE(ggml_type_name(type));
     const std::int64_t k = 256;
     const std::int64_t n = 128;
@@ -917,11 +1021,7 @@ TEST_F(GgmlCublasTest, PlanAndRunMulMatCublasQDirectMatchesCpuReference) {
       TensorArena::Bind(x, Allocate(Memory::kDeviceVmm, ggml_nbytes(x)));
 
       std::vector<std::byte> w_host(ggml_nbytes(w));
-      if (type == GGML_TYPE_Q1_0) {
-        FillQ1_0(w_host, k * n);
-      } else {
-        FillIQ1_M(w_host, k * n);
-      }
+      FillWeight(type, w_host, k * n);
       Upload(reinterpret_cast<std::uintptr_t>(w->data), w_host.data(), w_host.size());
 
       std::vector<float> x_host(static_cast<std::size_t>(k * rows));
@@ -966,11 +1066,7 @@ TEST_F(GgmlCublasTest, PlanAndRunMulMatCublasQDirectMatchesCpuReference) {
       TensorArena::Bind(x, Allocate(Memory::kDeviceVmm, ggml_nbytes(x)));
 
       std::vector<std::byte> w_host(ggml_nbytes(w));
-      if (type == GGML_TYPE_Q1_0) {
-        FillQ1_0(w_host, k * n);
-      } else {
-        FillIQ1_M(w_host, k * n);
-      }
+      FillWeight(type, w_host, k * n);
       Upload(reinterpret_cast<std::uintptr_t>(w->data), w_host.data(), w_host.size());
 
       std::vector<float> x_host(static_cast<std::size_t>(k * rows * batch));
@@ -1103,14 +1199,63 @@ TEST_F(GgmlCublasTest, MulMatCublasQPlannerSelectsPrefillAndExecutesBoundGraph) 
     EXPECT_EQ(reg->at(*best_no_mma).name, "ggml.mul_mat.cublas_q");
   }
 
-  // 3. BoundGraph execution with ggml.mul_mat.cublas_q for Q1_0 and IQ1_M:
+  // 3. Q8_K candidate selection:
+  {
+    const std::array operands{OperandFormat{.operand = 0,
+                                            .encoding = Encoding::kQ8_K,
+                                            .layout = Layout::kGgmlBlocks,
+                                            .ne = {256, 128, 1, 1}},
+                              OperandFormat{.operand = 1,
+                                            .encoding = Encoding::kF32,
+                                            .layout = Layout::kDense,
+                                            .ne = {256, 8, 1, 1}},
+                              OperandFormat{.operand = llmp::execution::kOutputOperand,
+                                            .encoding = Encoding::kF32,
+                                            .layout = Layout::kDense,
+                                            .ne = {128, 8, 1, 1}}};
+
+    // Decode query (rows = 8 <= max_decode_rows = 8):
+    CapabilityQuery decode_q{.op = Primitive(Op::kMatMul),
+                             .operands = operands,
+                             .rows = 8,
+                             .k = 256,
+                             .n = 128,
+                             .arch = 121,
+                             .features = llmp::execution::kBf16Mma,
+                             .policy = {.max_decode_rows = 8}};
+    auto best_decode = llmp::execution::BestCandidate(*reg, decode_q);
+    ASSERT_TRUE(best_decode.has_value());
+    EXPECT_NE(reg->at(*best_decode).name, "ggml.mul_mat.cublas_q");
+    EXPECT_TRUE(reg->at(*best_decode).name.starts_with("llmp.decode."));
+
+    // Prefill query (rows = 32 > max_decode_rows = 8):
+    // For Q8_K, priority_for returns 2, beating llmp.decode.matrix_fma.q8_k (priority 1).
+    std::array prefill_operands = operands;
+    prefill_operands[1].ne[1] = 32;
+    prefill_operands[2].ne[1] = 32;
+    CapabilityQuery prefill_q{.op = Primitive(Op::kMatMul),
+                              .operands = prefill_operands,
+                              .rows = 32,
+                              .k = 256,
+                              .n = 128,
+                              .arch = 121,
+                              .features = llmp::execution::kBf16Mma,
+                              .policy = {.max_decode_rows = 8}};
+    auto best_prefill = llmp::execution::BestCandidate(*reg, prefill_q);
+    ASSERT_TRUE(best_prefill.has_value());
+    EXPECT_EQ(reg->at(*best_prefill).name, "ggml.mul_mat.cublas_q");
+  }
+
+  // 4. BoundGraph execution with ggml.mul_mat.cublas_q for all 6 types:
   auto handle = Handle();
   ASSERT_NE(handle, nullptr);
   auto launch = Launcher(handle.get(), Bytes(64ULL << 20));
   ASSERT_NE(launch, nullptr);
 
   for (const auto [enc, type] :
-       {std::pair{Encoding::kQ1_0, GGML_TYPE_Q1_0}, std::pair{Encoding::kIQ1_M, GGML_TYPE_IQ1_M}}) {
+       {std::pair{Encoding::kQ1_0, GGML_TYPE_Q1_0}, std::pair{Encoding::kIQ1_M, GGML_TYPE_IQ1_M},
+        std::pair{Encoding::kTQ1_0, GGML_TYPE_TQ1_0}, std::pair{Encoding::kTQ2_0, GGML_TYPE_TQ2_0},
+        std::pair{Encoding::kQ8_1, GGML_TYPE_Q8_1}, std::pair{Encoding::kQ8_K, GGML_TYPE_Q8_K}}) {
     const std::int64_t rows = (enc == Encoding::kQ1_0) ? 32 : 64;
     auto arena = TensorArena::Create(16).value();
     ggml_context* ctx = arena.context();
@@ -1124,11 +1269,7 @@ TEST_F(GgmlCublasTest, MulMatCublasQPlannerSelectsPrefillAndExecutesBoundGraph) 
     TensorArena::Bind(out, Allocate(Memory::kDeviceVmm, ggml_nbytes(out)));
 
     std::vector<std::byte> w_host(ggml_nbytes(w));
-    if (type == GGML_TYPE_Q1_0) {
-      FillQ1_0(w_host, k * n);
-    } else {
-      FillIQ1_M(w_host, k * n);
-    }
+    FillWeight(type, w_host, k * n);
     Upload(reinterpret_cast<std::uintptr_t>(w->data), w_host.data(), w_host.size());
 
     std::vector<float> x_host(static_cast<std::size_t>(k * rows), 0.05f);
@@ -1153,6 +1294,49 @@ TEST_F(GgmlCublasTest, MulMatCublasQPlannerSelectsPrefillAndExecutesBoundGraph) 
         Download(reinterpret_cast<std::uintptr_t>(out->data), static_cast<std::size_t>(n * rows));
     EXPECT_TRUE(std::ranges::all_of(out_vals, [](float v) { return std::isfinite(v); }));
   }
+}
+
+TEST_F(GgmlCublasTest, FormatCoverageAllAcceptedFormatsHaveDevicePaths) {
+  std::vector<llmp::execution::Implementation> impls = llmp::kernels::ggml::Implementations();
+  for (const auto& impl : llmp::kernels::decode::Implementations()) {
+    impls.push_back(impl);
+  }
+  for (const auto& impl : llmp::kernels::exl3::Implementations()) {
+    impls.push_back(impl);
+  }
+  auto reg = llmp::execution::Registry::Create(std::move(impls));
+  ASSERT_TRUE(reg.has_value()) << reg.error().detail;
+
+  const auto rows = llmp::execution::FormatCoverage(*reg, 121, llmp::execution::kBf16Mma);
+  EXPECT_EQ(rows.size(), 104U);
+
+  for (const auto& r : rows) {
+    if (r.role == llmp::execution::CoverageRole::kWeight) {
+      EXPECT_FALSE(r.decode_impl.empty())
+          << "Missing decode path for weight " << llmp::format::Info(r.format.encoding).name << " "
+          << llmp::format::Info(r.format.layout).name;
+      EXPECT_FALSE(r.prefill_impl.empty())
+          << "Missing prefill path for weight " << llmp::format::Info(r.format.encoding).name << " "
+          << llmp::format::Info(r.format.layout).name;
+    } else if (r.role == llmp::execution::CoverageRole::kState) {
+      if (r.format.encoding == Encoding::kBF16 || r.format.encoding == Encoding::kMxfp8) {
+        // Unsupported on GB10 / no attention kernel accepted by importer/runtime
+        EXPECT_TRUE(r.decode_impl.empty());
+      } else {
+        EXPECT_FALSE(r.decode_impl.empty())
+            << "Missing decode path for state " << llmp::format::Info(r.format.encoding).name << " "
+            << llmp::format::Info(r.format.layout).name;
+        EXPECT_FALSE(r.prefill_impl.empty())
+            << "Missing prefill path for state " << llmp::format::Info(r.format.encoding).name
+            << " " << llmp::format::Info(r.format.layout).name;
+      }
+    }
+  }
+
+  const std::string text =
+      llmp::execution::FormatCoverageText(*reg, 121, llmp::execution::kBf16Mma);
+  EXPECT_TRUE(text.contains("# Format Coverage Matrix"));
+  std::cout << "\n" << text << "\n";
 }
 
 TEST_F(GgmlCublasTest, PrefillDequantCublasCrossoverBenchmark) {

@@ -24,6 +24,14 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Shared on-chip decode products (`src/kernels/decode/`) and prefill
+  dequantize-to-F16/F32 cuBLAS support (`ggml.mul_mat.cublas_q`) cover `TQ1_0`,
+  `TQ2_0`, `Q8_1` and `Q8_K`, completing device coverage for all 26 GGML block
+  weight encodings, and `execution::FormatCoverage` /
+  `execution::FormatCoverageText` report decode and prefill device paths across
+  all 104 accepted format rows (98 weight + 6 state), closing U7d and U7
+  ([evidence](docs/experiments/m35-u7d-format-coverage/README.md)).
+
 - Shared EXL3 device kernels provide complete integer rate coverage across
   all three codebooks (`3inst`, `MCG`, and `mul1` at K1..8), instantiating
   384 GEMM and multi-GEMM table entries and 24 reconstruction kernels from

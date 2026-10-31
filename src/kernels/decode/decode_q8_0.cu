@@ -11,11 +11,16 @@ namespace llmp::kernels::decode {
 namespace {
 
 constexpr DecoderKernels kQ8_0 = KernelsOf<Q8_0Blocks>();
+constexpr DecoderKernels kQ8_1 = KernelsOf<Q8_1Blocks>();
+constexpr DecoderKernels kQ8_K = KernelsOf<Q8_KBlocks>();
 
 }  // namespace
 
 const DecoderKernels* Q8_0Kernels(DecoderId id) {
-  return id == DecoderId::kQ8_0Blocks ? &kQ8_0 : nullptr;
+  if (id == DecoderId::kQ8_0Blocks) return &kQ8_0;
+  if (id == DecoderId::kQ8_1Blocks) return &kQ8_1;
+  if (id == DecoderId::kQ8_KBlocks) return &kQ8_K;
+  return nullptr;
 }
 
 }  // namespace llmp::kernels::decode
