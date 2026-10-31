@@ -157,11 +157,14 @@ std::expected<Quantization, Error> ModelOpt(json::Value object) {
                         "weight_scale_encoding is supported only for NVFP4 and MXFP8");
         }
       }
-      auto scheme = LayerScheme(*layer_algorithm, layer.find("group_size"));
-      if (!scheme) {
-        return std::unexpected(scheme.error());
+      if (*layer_algorithm != "FP8" && *layer_algorithm != "Q8_0" &&
+          *layer_algorithm != "IQ2_XXS") {
+        auto scheme = LayerScheme(*layer_algorithm, layer.find("group_size"));
+        if (!scheme) {
+          return std::unexpected(scheme.error());
+        }
+        q.layers.emplace(std::string(layers->key(i)), *scheme);
       }
-      q.layers.emplace(std::string(layers->key(i)), *scheme);
     }
   } else {
     if (const auto val = object.find("weight_scale_encoding"); val && !val->is_string()) {
@@ -204,7 +207,7 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
       return Refuse(Rule::kConfig, "a quant_method that is not a string");
     }
     const std::string_view m = method->string();
-    if (m == "modelopt") {
+    if (m == "modelopt" || m == "modelopt_fp4") {
       auto q = ModelOpt(object);
       if (!q) {
         return std::unexpected(q.error());
@@ -631,8 +634,23 @@ std::expected<std::optional<Quantization>, Error> RecognizeQuantization(json::Va
     return std::unexpected(from_hf.error());
   }
   if (has_config && *from_hf != from_config) {
-    return Refuse(Rule::kConfig,
-                  "config.json and hf_quant_config.json describe different quantizations");
+    const bool compatible_exclusions = (*from_hf).has_value() && from_config.has_value() &&
+                                       (**from_hf).method == from_config->method &&
+                                       (**from_hf).algorithm == from_config->algorithm &&
+                                       (**from_hf).scheme == from_config->scheme &&
+                                       (**from_hf).layers == from_config->layers &&
+                                       (**from_hf).block_rows == from_config->block_rows &&
+                                       (**from_hf).block_cols == from_config->block_cols &&
+                                       (**from_hf).bits == from_config->bits &&
+                                       (**from_hf).group_size == from_config->group_size &&
+                                       (**from_hf).zero_point == from_config->zero_point &&
+                                       (**from_hf).symmetric == from_config->symmetric &&
+                                       (**from_hf).desc_act == from_config->desc_act &&
+                                       (**from_hf).gptq_v2 == from_config->gptq_v2;
+    if (!compatible_exclusions) {
+      return Refuse(Rule::kConfig,
+                    "config.json and hf_quant_config.json describe different quantizations");
+    }
   }
   return from_hf;
 }
@@ -1146,7 +1164,7 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
       }
     }
     const auto weight = find(module + ".weight");
-    if (!weight) {
+    if (!weight || (!is_csf && Elements(tensors[i]) <= 1 && tensors[*weight].dtype == "F8_E4M3")) {
       continue;  // not a weight's block scales: a tensor of its own, dense
     }
     const auto covered = Configured(q, module, budget);

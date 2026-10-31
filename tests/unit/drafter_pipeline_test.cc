@@ -408,6 +408,9 @@ TEST(DrafterPipelineTest, InspectAllArchivedDrafterCheckpointsOnMntLlm) {
       {"/mnt/llm/checkpoints/hf/incoai/"
        "GLM-5.3-Flash-DFlash2@bf582e4eacc1810f76656d1811693ff6c6737d2a",
        DrafterFamilyKind::kDFlash2},
+      {"/mnt/llm/checkpoints/hf/nvidia/"
+       "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr@abd478065678ee83a93821c4b3f512da24e4cecb",
+       DrafterFamilyKind::kDFlashLiLiCorr},
   };
 
   if (!fs::exists("/mnt/llm/checkpoints")) {
@@ -456,6 +459,168 @@ TEST(DrafterPipelineTest, LoadMaskedEmbeddingCentroidsLiveCheckpoint) {
                                              res->token_ordering, 2048);
   ASSERT_TRUE(c_opt.has_value());
   EXPECT_EQ(*c_opt, 0U);  // 100 < 128 (cluster size = 262144 / 2048 = 128)
+}
+
+TEST(DrafterPipelineTest, InspectSyntheticLiLiCorrConfig) {
+  constexpr std::string_view kJson = R"({
+    "architectures": ["LiLiCorrDraftModel"],
+    "model_type": "qwen3",
+    "hidden_size": 4096,
+    "num_hidden_layers": 5,
+    "num_attention_heads": 32,
+    "num_key_value_heads": 2,
+    "head_dim": 128,
+    "intermediate_size": 12288,
+    "vocab_size": 131072,
+    "sliding_window": 1024,
+    "attention_sink_bias": true,
+    "dflash_config": {
+      "mask_token_id": 990,
+      "target_layer_ids": [1, 18, 35, 51, 68, 85],
+      "projector_type": "lilicorr",
+      "lilicorr_enabled": true,
+      "lilicorr_candidate_topk": 8,
+      "lilicorr_hidden_size": 1024,
+      "lilicorr_num_layers": 2,
+      "lilicorr_num_heads": 8,
+      "lilicorr_mlp_ratio": 2.0,
+      "lilicorr_factor_dim": 1024,
+      "lilicorr_vector_eps": 0.0001,
+      "lilicorr_logit_scale": 8.0,
+      "conv_kernel_size": 2,
+      "conv_group_size": 16
+    }
+  })";
+  auto res = InspectDrafterConfig(kJson);
+  ASSERT_TRUE(res.has_value()) << res.error();
+  EXPECT_EQ(res->family, DrafterFamilyKind::kDFlashLiLiCorr);
+  EXPECT_EQ(res->architecture, "LiLiCorrDraftModel");
+  EXPECT_EQ(res->hidden_size, 4096U);
+  EXPECT_EQ(res->num_layers, 5U);
+  EXPECT_EQ(res->num_attention_heads, 32U);
+  EXPECT_EQ(res->num_kv_heads, 2U);
+  EXPECT_EQ(res->head_dim, 128U);
+  EXPECT_EQ(res->intermediate_size, 12288U);
+  EXPECT_EQ(res->vocab_size, 131072U);
+  EXPECT_TRUE(res->attention_sink_bias);
+  EXPECT_TRUE(res->lilicorr_enabled);
+  EXPECT_EQ(res->lilicorr_candidate_topk, 8U);
+  EXPECT_EQ(res->lilicorr_hidden_size, 1024U);
+  EXPECT_EQ(res->lilicorr_num_layers, 2U);
+  EXPECT_EQ(res->lilicorr_num_heads, 8U);
+  EXPECT_FLOAT_EQ(res->lilicorr_mlp_ratio, 2.0f);
+  EXPECT_EQ(res->lilicorr_factor_dim, 1024U);
+  EXPECT_FLOAT_EQ(res->lilicorr_vector_eps, 0.0001f);
+  EXPECT_FLOAT_EQ(res->lilicorr_logit_scale, 8.0f);
+  EXPECT_EQ(res->conv_kernel_size, 2U);
+  EXPECT_EQ(res->conv_group_size, 16U);
+  EXPECT_EQ(res->target_layer_ids.size(), 6U);
+  EXPECT_EQ(res->target_layer_ids[0], 1U);
+  EXPECT_EQ(res->target_layer_ids[5], 85U);
+}
+
+TEST(DrafterPipelineTest, ExecuteLiLiCorrDynamicConv1dExactEvaluation) {
+  // 3 tokens, hidden_size 4, factor_dim 2, kernel_size 2, group_size 2
+  const std::vector<float> input = {
+      1.0f, 2.0f, 3.0f, 4.0f,  // token 0
+      0.5f, 1.0f, 1.5f, 2.0f,  // token 1
+      2.0f, 0.0f, 1.0f, 3.0f,  // token 2
+  };
+  // kernel_projection_weight [2, 4]:
+  // row 0: [0.1, 0.2, 0.0, 0.1]
+  // row 1: [0.0, 0.1, 0.3, 0.0]
+  const std::vector<float> proj = {
+      0.1f, 0.2f, 0.0f, 0.1f, 0.0f, 0.1f, 0.3f, 0.0f,
+  };
+  // base_kernel [2, 2, 4]
+  // tap 0, base: [1.0, 1.0, 1.0, 1.0], scale: [0.5, 0.5, 0.5, 0.5]
+  // tap 1, base: [0.2, 0.2, 0.2, 0.2], scale: [0.1, 0.1, 0.1, 0.1]
+  std::vector<float> base(16, 0.0f);
+  for (std::size_t i = 0; i < 4; ++i) {
+    base[(0 * 2 + 0) * 4 + i] = 1.0f;
+    base[(0 * 2 + 1) * 4 + i] = 0.5f;
+    base[(1 * 2 + 0) * 4 + i] = 0.2f;
+    base[(1 * 2 + 1) * 4 + i] = 0.1f;
+  }
+
+  auto out = ExecuteLiLiCorrDynamicConv1d(input, base, proj, 3, 4, 2, 2, 2);
+  ASSERT_EQ(out.size(), 12U);
+
+  // Manual trace for token 0:
+  // p0[0] = 0.1*1 + 0.2*2 + 0 + 0.1*4 = 0.9
+  // p0[1] = 0 + 0.1*2 + 0.3*3 + 0 = 1.1
+  // For channel 0: p_val = p0[0%2] = 0.9. dyn_w0 = 1.0 + 0.5*0.9 = 1.45.
+  // Tap 0 (t=0): 1.45 * x[0, 0] = 1.45 * 1.0 = 1.45.
+  EXPECT_NEAR(out[0], 1.45f, 1e-4f);
+
+  // Manual trace for token 1:
+  // p1[0] = 0.1*0.5 + 0.2*1.0 + 0.1*2.0 = 0.45
+  // For channel 0: p_val = 0.45. dyn_w0 = 1.0 + 0.5*0.45 = 1.225.
+  // dyn_w1 = 0.2 + 0.1*0.45 = 0.245.
+  // y[1, 0] = dyn_w0 * x[1, 0] + dyn_w1 * x[0, 0] = 1.225 * 0.5 + 0.245 * 1.0 = 0.6125 + 0.245 =
+  // 0.8575.
+  EXPECT_NEAR(out[4], 0.8575f, 1e-4f);
+}
+
+TEST(DrafterPipelineTest, InspectNemotronBoltPuzzleConfig) {
+  constexpr std::string_view kJson = R"({
+    "model_type": "nemotron_h_omni",
+    "llm_config": {
+      "model_type": "nemotron_h_puzzle",
+      "moe_latent_size": 1024,
+      "moe_shared_expert_intermediate_size": 5376,
+      "n_shared_experts": 1,
+      "num_experts": 512,
+      "layers_block_type": ["mamba", "moe", "attention", "moe"],
+      "block_configs": [
+        {"block_type": "mamba"},
+        {"block_type": "moe", "moe_intermediate_size": 2048, "n_routed_experts": 240, "num_experts_per_tok": 9},
+        {"block_type": "attention"},
+        {"block_type": "moe", "moe_intermediate_size": 2560, "n_routed_experts": 496, "num_experts_per_tok": 9}
+      ]
+    }
+  })";
+  auto res = InspectNemotronBoltPuzzleConfig(kJson);
+  ASSERT_TRUE(res.has_value()) << res.error();
+  EXPECT_EQ(res->model_type, "nemotron_h_omni");
+  EXPECT_EQ(res->llm_model_type, "nemotron_h_puzzle");
+  EXPECT_EQ(res->num_layers, 4U);
+  EXPECT_EQ(res->num_mamba_layers, 1U);
+  EXPECT_EQ(res->num_moe_layers, 2U);
+  EXPECT_EQ(res->num_attention_layers, 1U);
+  EXPECT_EQ(res->moe_latent_size, 1024U);
+  EXPECT_EQ(res->moe_shared_expert_intermediate_size, 5376U);
+  EXPECT_EQ(res->n_shared_experts, 1U);
+  EXPECT_EQ(res->num_experts, 512U);
+  ASSERT_EQ(res->block_configs.size(), 4U);
+  EXPECT_EQ(res->block_configs[1].moe_intermediate_size, 2048U);
+  EXPECT_EQ(res->block_configs[1].n_routed_experts, 240U);
+  EXPECT_EQ(res->block_configs[1].num_experts_per_tok, 9U);
+  EXPECT_EQ(res->block_configs[3].moe_intermediate_size, 2560U);
+  EXPECT_EQ(res->block_configs[3].n_routed_experts, 496U);
+}
+
+TEST(DrafterPipelineTest, InspectLiveNemotronBoltCheckpoint) {
+  const std::string kBoltPath =
+      "/mnt/llm/checkpoints/hf/nvidia/"
+      "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@c6cc2e8ffa353403213d6b9b18aaf8eb684d705a";
+  if (!fs::exists(kBoltPath)) {
+    GTEST_SKIP() << "Nemotron-Bolt checkpoint not mounted";
+  }
+
+  auto res = InspectNemotronBoltDirectory(kBoltPath);
+  ASSERT_TRUE(res.has_value()) << res.error();
+  EXPECT_EQ(res->model_type, "nemotron_h_omni");
+  EXPECT_EQ(res->llm_model_type, "nemotron_h_puzzle");
+  EXPECT_EQ(res->num_layers, 88U);
+  EXPECT_EQ(res->num_mamba_layers, 40U);
+  EXPECT_EQ(res->num_moe_layers, 40U);
+  EXPECT_EQ(res->num_attention_layers, 8U);
+  EXPECT_EQ(res->moe_latent_size, 1024U);
+  EXPECT_EQ(res->moe_shared_expert_intermediate_size, 5376U);
+  EXPECT_EQ(res->n_shared_experts, 1U);
+  EXPECT_EQ(res->num_experts, 512U);
+  ASSERT_EQ(res->block_configs.size(), 88U);
 }
 
 }  // namespace

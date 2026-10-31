@@ -278,6 +278,11 @@ std::expected<DrafterConfigInfo, std::string> InspectDrafterConfig(std::string_v
     info.family = DrafterFamilyKind::kDFlash2;
   } else if (info.architecture == "DFlashLagunaForCausalLM" || model_type_str == "laguna") {
     info.family = DrafterFamilyKind::kDFlashLaguna;
+  } else if (info.architecture == "LiLiCorrDraftModel" || info.architecture == "DFlashLiLiCorr" ||
+             (root.find("dflash_config").has_value() && root.find("dflash_config")->is_object() &&
+              (GetString(*root.find("dflash_config"), "projector_type") == "lilicorr" ||
+               GetBool(*root.find("dflash_config"), "lilicorr_enabled") == true))) {
+    info.family = DrafterFamilyKind::kDFlashLiLiCorr;
   } else if (info.architecture == "DFlashDraftModel") {
     info.family = DrafterFamilyKind::kDFlash;
   } else if (info.architecture == "MuseGlimmerAssistantModel" ||
@@ -391,7 +396,26 @@ std::expected<DrafterConfigInfo, std::string> InspectDrafterConfig(std::string_v
     if (auto stk = GetUint32(*dflash_cfg, "selector_top_k")) info.selector_top_k = *stk;
     auto tlayers = GetUint32Array(*dflash_cfg, "target_layer_ids");
     if (!tlayers.empty()) info.target_layer_ids = std::move(tlayers);
+    if (auto le = GetBool(*dflash_cfg, "lilicorr_enabled")) info.lilicorr_enabled = *le;
+    if (auto ctk = GetUint32(*dflash_cfg, "lilicorr_candidate_topk"))
+      info.lilicorr_candidate_topk = *ctk;
+    if (auto lhs = GetUint32(*dflash_cfg, "lilicorr_hidden_size")) info.lilicorr_hidden_size = *lhs;
+    if (auto lnl = GetUint32(*dflash_cfg, "lilicorr_num_layers")) info.lilicorr_num_layers = *lnl;
+    if (auto lnh = GetUint32(*dflash_cfg, "lilicorr_num_heads")) info.lilicorr_num_heads = *lnh;
+    if (auto lfd = GetUint32(*dflash_cfg, "lilicorr_factor_dim")) info.lilicorr_factor_dim = *lfd;
+    if (const auto val = dflash_cfg->find("lilicorr_mlp_ratio")) {
+      if (const auto f = val->float64()) info.lilicorr_mlp_ratio = static_cast<float>(*f);
+    }
+    if (const auto val = dflash_cfg->find("lilicorr_vector_eps")) {
+      if (const auto f = val->float64()) info.lilicorr_vector_eps = static_cast<float>(*f);
+    }
+    if (const auto val = dflash_cfg->find("lilicorr_logit_scale")) {
+      if (const auto f = val->float64()) info.lilicorr_logit_scale = static_cast<float>(*f);
+    }
+    if (auto asb = GetBool(*dflash_cfg, "attention_sink_bias")) info.attention_sink_bias = *asb;
   }
+
+  if (auto asb = GetBool(root, "attention_sink_bias")) info.attention_sink_bias = *asb;
 
   if (info.block_size == 0) {
     if (auto bs = GetUint32(root, "block_size")) info.block_size = *bs;
@@ -565,6 +589,40 @@ std::expected<DrafterInspectionResult, std::string> InspectDrafterSafetensorsHea
       if (!FindTensor("layers.0.attention_conv.base_kernel") ||
           !FindTensor("layers.0.mlp_conv.base_kernel")) {
         return std::unexpected("DFlash2 missing dynamic conv base_kernel weights");
+      }
+      break;
+    }
+
+    case DrafterFamilyKind::kDFlashLiLiCorr: {
+      if (!FindTensor("fc.weight") || !FindTensor("hidden_norm.weight")) {
+        return std::unexpected("LiLiCorr missing fc.weight or hidden_norm.weight");
+      }
+      for (std::uint32_t i = 0; i < info.num_layers; ++i) {
+        const std::string attn_conv = std::format("layers.{}.attention_conv.base_kernel", i);
+        const std::string attn_proj =
+            std::format("layers.{}.attention_conv.kernel_projection.weight", i);
+        const std::string mlp_conv = std::format("layers.{}.mlp_conv.base_kernel", i);
+        const std::string mlp_proj = std::format("layers.{}.mlp_conv.kernel_projection.weight", i);
+        if (!FindTensor(attn_conv) || !FindTensor(attn_proj) || !FindTensor(mlp_conv) ||
+            !FindTensor(mlp_proj)) {
+          return std::unexpected(
+              std::format("LiLiCorr missing conv kernel tensors in layer {}", i));
+        }
+        if (info.attention_sink_bias) {
+          const std::string sink = std::format("layers.{}.self_attn.attention_sink_bias", i);
+          if (!FindTensor(sink)) {
+            return std::unexpected(
+                std::format("LiLiCorr missing attention_sink_bias in layer {}", i));
+          }
+        }
+      }
+      if (info.lilicorr_enabled) {
+        if (!FindTensor("lilicorr.anchor_norm.weight") ||
+            !FindTensor("lilicorr.anchor_out_head.weight") ||
+            !FindTensor("lilicorr.factor_input_proj.weight") ||
+            !FindTensor("lilicorr.in_head.weight") || !FindTensor("lilicorr.out_head.weight")) {
+          return std::unexpected("LiLiCorr missing core lilicorr projection tensors");
+        }
       }
       break;
     }
@@ -991,6 +1049,7 @@ std::expected<void, std::string> VerifyDrafterTargetAlignment(const DrafterConfi
       drafter.family == DrafterFamilyKind::kDFlash ||
       drafter.family == DrafterFamilyKind::kDFlash2 ||
       drafter.family == DrafterFamilyKind::kDFlashLaguna ||
+      drafter.family == DrafterFamilyKind::kDFlashLiLiCorr ||
       drafter.family == DrafterFamilyKind::kMuseGlimmerAssistant) {
     if (drafter.hidden_size != target_hidden_size) {
       return std::unexpected(
@@ -1012,6 +1071,162 @@ std::expected<void, std::string> VerifyDrafterTargetAlignment(const DrafterConfi
   }
 
   return {};
+}
+
+std::vector<float> ExecuteLiLiCorrDynamicConv1d(std::span<const float> input_sequence,
+                                                std::span<const float> base_kernel,
+                                                std::span<const float> kernel_projection_weight,
+                                                std::uint32_t num_tokens, std::uint32_t hidden_size,
+                                                std::uint32_t factor_dim, std::uint32_t kernel_size,
+                                                std::uint32_t group_size) {
+  if (num_tokens == 0 || hidden_size == 0 || factor_dim == 0 || kernel_size == 0 ||
+      group_size == 0) {
+    return {};
+  }
+  if (input_sequence.size() < static_cast<std::size_t>(num_tokens) * hidden_size ||
+      base_kernel.size() < static_cast<std::size_t>(kernel_size) * 2 * hidden_size ||
+      kernel_projection_weight.size() < static_cast<std::size_t>(factor_dim) * hidden_size) {
+    return {};
+  }
+
+  std::vector<float> out(static_cast<std::size_t>(num_tokens) * hidden_size, 0.0f);
+  std::vector<float> p(factor_dim, 0.0f);
+
+  for (std::uint32_t t = 0; t < num_tokens; ++t) {
+    const float* xt = input_sequence.data() + static_cast<std::size_t>(t) * hidden_size;
+    for (std::uint32_t j = 0; j < factor_dim; ++j) {
+      float sum = 0.0f;
+      const float* row =
+          kernel_projection_weight.data() + static_cast<std::size_t>(j) * hidden_size;
+      for (std::uint32_t c = 0; c < hidden_size; ++c) {
+        sum += row[c] * xt[c];
+      }
+      p[j] = sum;
+    }
+
+    float* yt = out.data() + static_cast<std::size_t>(t) * hidden_size;
+    for (std::uint32_t c = 0; c < hidden_size; ++c) {
+      float accum = 0.0f;
+      const float p_val = p[c % factor_dim];
+      for (std::uint32_t k = 0; k < kernel_size; ++k) {
+        if (t >= k) {
+          const std::size_t base_idx0 = (static_cast<std::size_t>(k) * 2 + 0) * hidden_size + c;
+          const std::size_t base_idx1 = (static_cast<std::size_t>(k) * 2 + 1) * hidden_size + c;
+          const float w0 = base_kernel[base_idx0];
+          const float w1 = base_kernel[base_idx1];
+          const float dyn_w = w0 + w1 * p_val;
+          const float prev_x = input_sequence[(static_cast<std::size_t>(t - k) * hidden_size) + c];
+          accum += dyn_w * prev_x;
+        }
+      }
+      yt[c] = accum;
+    }
+  }
+  return out;
+}
+
+std::expected<NemotronBoltConfigInfo, std::string> InspectNemotronBoltPuzzleConfig(
+    std::string_view json_text) {
+  auto doc = base::json::Parse(json_text);
+  if (!doc) {
+    return std::unexpected(std::format("failed to parse JSON: {}", doc.error().ToString()));
+  }
+
+  const auto root = doc->root();
+  if (!root.is_object()) {
+    return std::unexpected("config root is not an object");
+  }
+
+  NemotronBoltConfigInfo info{};
+  info.model_type = GetString(root, "model_type").value_or("");
+
+  const auto llm = root.find("llm_config");
+  if (!llm || !llm->is_object()) {
+    return std::unexpected("missing llm_config in Nemotron-Bolt config");
+  }
+
+  info.llm_model_type = GetString(*llm, "model_type").value_or("");
+  info.moe_latent_size = GetUint32(*llm, "moe_latent_size").value_or(0);
+  info.moe_shared_expert_intermediate_size =
+      GetUint32(*llm, "moe_shared_expert_intermediate_size").value_or(0);
+  info.n_shared_experts = GetUint32(*llm, "n_shared_experts").value_or(0);
+  info.num_experts = GetUint32(*llm, "num_experts").value_or(0);
+
+  const auto lbt = llm->find("layers_block_type");
+  if (lbt && lbt->is_array()) {
+    const std::size_t sz = lbt->size();
+    info.layers_block_type.reserve(sz);
+    for (std::size_t i = 0; i < sz; ++i) {
+      const auto item = lbt->at(i);
+      if (item.is_string()) {
+        const std::string_view s = item.string();
+        info.layers_block_type.emplace_back(s);
+        if (s == "mamba") {
+          info.num_mamba_layers++;
+        } else if (s == "moe") {
+          info.num_moe_layers++;
+        } else if (s == "attention") {
+          info.num_attention_layers++;
+        }
+      }
+    }
+  }
+  info.num_layers = static_cast<std::uint32_t>(info.layers_block_type.size());
+
+  const auto bc = llm->find("block_configs");
+  if (bc && bc->is_array()) {
+    const std::size_t sz = bc->size();
+    info.block_configs.reserve(sz);
+    for (std::size_t i = 0; i < sz; ++i) {
+      const auto item = bc->at(i);
+      if (item.is_object()) {
+        NemotronBoltBlockConfig b{};
+        b.block_type = GetString(item, "block_type").value_or("");
+        b.moe_intermediate_size = GetUint32(item, "moe_intermediate_size").value_or(0);
+        b.n_routed_experts = GetUint32(item, "n_routed_experts").value_or(0);
+        b.num_experts_per_tok = GetUint32(item, "num_experts_per_tok").value_or(0);
+        info.block_configs.push_back(std::move(b));
+      }
+    }
+  }
+
+  return info;
+}
+
+std::expected<NemotronBoltConfigInfo, std::string> InspectNemotronBoltDirectory(
+    std::string_view dir_path) {
+  const fs::path root(dir_path);
+  if (!fs::exists(root) || !fs::is_directory(root)) {
+    return std::unexpected(std::format("directory does not exist: {}", dir_path));
+  }
+
+  const fs::path config_file = root / "config.json";
+  if (!fs::exists(config_file)) {
+    return std::unexpected(std::format("config.json not found in {}", dir_path));
+  }
+
+  bool has_weights =
+      fs::exists(root / "model.safetensors.index.json") || fs::exists(root / "model.safetensors");
+  if (!has_weights) {
+    for (const auto& entry : fs::directory_iterator(root)) {
+      if (entry.path().extension() == ".safetensors") {
+        has_weights = true;
+        break;
+      }
+    }
+  }
+  if (!has_weights) {
+    return std::unexpected(std::format("no safetensors weights found in {}", dir_path));
+  }
+
+  std::ifstream cfg_in(config_file);
+  if (!cfg_in.is_open()) {
+    return std::unexpected(std::format("failed to open {}", config_file.string()));
+  }
+  std::string json_text((std::istreambuf_iterator<char>(cfg_in)), std::istreambuf_iterator<char>());
+  cfg_in.close();
+
+  return InspectNemotronBoltPuzzleConfig(json_text);
 }
 
 }  // namespace llmp::model

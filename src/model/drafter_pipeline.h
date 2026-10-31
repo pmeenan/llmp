@@ -24,6 +24,7 @@ enum class DrafterFamilyKind : std::uint8_t {
   kDFlash,
   kDFlash2,
   kDFlashLaguna,
+  kDFlashLiLiCorr,
   kMuseGlimmerAssistant,
 };
 
@@ -52,6 +53,16 @@ struct DrafterConfigInfo {
   std::uint32_t centroid_top_k = 0;
   std::uint32_t q_lora_rank = 0;
   std::uint32_t kv_lora_rank = 0;
+  bool lilicorr_enabled = false;
+  std::uint32_t lilicorr_candidate_topk = 0;
+  std::uint32_t lilicorr_hidden_size = 0;
+  std::uint32_t lilicorr_num_layers = 0;
+  std::uint32_t lilicorr_num_heads = 0;
+  float lilicorr_mlp_ratio = 0.0f;
+  std::uint32_t lilicorr_factor_dim = 0;
+  float lilicorr_vector_eps = 1e-4f;
+  float lilicorr_logit_scale = 1.0f;
+  bool attention_sink_bias = false;
 };
 
 // Result of inspecting a drafter directory and its safetensors weights.
@@ -148,5 +159,47 @@ std::expected<void, std::string> VerifyDrafterTargetAlignment(const DrafterConfi
                                                               std::uint32_t target_hidden_size,
                                                               std::uint32_t target_num_layers,
                                                               std::uint32_t target_vocab_size);
+
+// Executes LiLiCorr dynamic depthwise 1D temporal convolution (causal kernel size = 2)
+// over an input sequence of tokens [num_tokens, hidden_size].
+std::vector<float> ExecuteLiLiCorrDynamicConv1d(std::span<const float> input_sequence,
+                                                std::span<const float> base_kernel,
+                                                std::span<const float> kernel_projection_weight,
+                                                std::uint32_t num_tokens, std::uint32_t hidden_size,
+                                                std::uint32_t factor_dim = 1024,
+                                                std::uint32_t kernel_size = 2,
+                                                std::uint32_t group_size = 16);
+
+// Per-layer block configuration in Nemotron-Bolt puzzle architectures.
+struct NemotronBoltBlockConfig {
+  std::string block_type;  // "mamba", "moe", "attention"
+  std::uint32_t moe_intermediate_size = 0;
+  std::uint32_t n_routed_experts = 0;
+  std::uint32_t num_experts_per_tok = 0;
+};
+
+// Configuration information for Nemotron-Bolt (nemotron_h_puzzle) hybrid models.
+struct NemotronBoltConfigInfo {
+  std::string model_type;
+  std::string llm_model_type;
+  std::uint32_t num_layers = 0;
+  std::uint32_t num_mamba_layers = 0;
+  std::uint32_t num_moe_layers = 0;
+  std::uint32_t num_attention_layers = 0;
+  std::uint32_t moe_latent_size = 0;
+  std::uint32_t moe_shared_expert_intermediate_size = 0;
+  std::uint32_t n_shared_experts = 0;
+  std::uint32_t num_experts = 0;
+  std::vector<std::string> layers_block_type;
+  std::vector<NemotronBoltBlockConfig> block_configs;
+};
+
+// Inspects and parses config.json of a Nemotron-Bolt puzzle model.
+std::expected<NemotronBoltConfigInfo, std::string> InspectNemotronBoltPuzzleConfig(
+    std::string_view json_text);
+
+// Inspects a Nemotron-Bolt checkpoint directory, validating its puzzle config and shards.
+std::expected<NemotronBoltConfigInfo, std::string> InspectNemotronBoltDirectory(
+    std::string_view dir_path);
 
 }  // namespace llmp::model

@@ -1201,15 +1201,17 @@ Implemented M3.5 plan item "Media generation routes: Ming-Image-0.1-Design, Mini
 - **Verified in unit and real checkpoint tests (`tests/unit/video_pipeline_test.cc`):**
   All 9/9 tests in `video_pipeline_test` passed against both synthetic inputs and the archived `inclusionAI/Ming-Image-0.1-Design` and `MiniMaxAI/MiniMax-H3` checkpoints on `/mnt/llm`.
 
-## Concurrent batching, copy-on-fork branches, and throughput-first C2/C4 agent workload schedule (2026-10-31, Spike 56)
+## Flare pinned checkpoint qualification, ModelOpt fp4 / mixed-precision pairing, Nemotron-Bolt puzzle inspector, and LiLiCorr dynamic convolution drafter pipeline (2026-10-31, Spike 54)
 
-Implemented M3.5 plan items "Concurrent requests with continuous batching" and "Throughput-first scheduling of concurrent work, within a starvation bound" (`docs/plan.md` lines 1912–1972; Spike 56; `docs/decisions.md` D-102) ([details](experiments/m35-concurrent-batching-and-fork-scheduler/README.md), prospective protocol `/tmp/protocol-m35-concurrent-batching-and-fork-scheduler.md`, SHA-256 `46735b91a282d85bfa3c41e6d994869460bd46f1a3179acde27974868cb41e70`):
-- **Compatible Group Batching & Starvation-Bounded Aging (`src/scheduler/cohort_schedule.{h,cc}`):**
-  Added `BatchCandidate`, `CompatibleGroupSelection`, and `SelectCompatibleCohortGroup` grouping compatible requests across LLM, prefill-only decision (`Clef`, `Clef-flash`, `Clef-Omni`), and image/video diffusion workloads within `max_batch_size` and `memory_budget_bytes`, with calibrated starvation-bounded aging (`waited_seconds >= starvation_bound_seconds` triggers `aged_preemption = true`) and copy-on-fork leader election (`fork_leader_index`).
-- **Copy-on-Fork Prefix Row Savings & C2/C4 Agent Workload Simulation (`src/scheduler/cohort_schedule.{h,cc}`):**
-  Added `CopyOnForkPlan` and `ComputeCopyOnForkPrefillRows` ($(k - 1) \times \text{prefix\_tokens}$ savings across $k \ge 2$ parallel agent branches), and `SimulateAgentWorkload` comparing legacy unit-count scheduling (`waited >= 1`, `passed >= 12`) against M3.5 throughput-first scheduling (with and without mixed causal waves) on C2 and C4 workloads.
-- **Verified in unit tests (`tests/unit/cohort_schedule_test.cc`):**
-  All 14/14 tests in `cohort_schedule_test` passed on x86-64 native and AArch64 cross.
+Implemented M3.5 plan item "Qualify Flare e7b8c01 pinned same-checkpoint comparator packages on /mnt/llm" (`docs/plan.md` lines 1376–1402; Spike 54; D-107, D-108, D-109, D-114, D-121) ([details](experiments/m35-flare-pinned-checkpoints-import/README.md), prospective protocol `/tmp/protocol-m35-flare-pinned-checkpoints-import.md`, SHA-256 `801141e7299f5737a974b59e8bdc56710ffc9620f369e59d7f9a60087e98b89f`):
+- **ModelOpt Import & Multi-Part Pairing Enhancements (`src/import/readers/hf_quant.cc`):**
+  Added recognition of `quant_method == "modelopt_fp4"`, filtered layer scheme registration to block-scaled formats in mixed precision (admitting unquantized/dense GGML and scalar layers without aborting), recognized scalar $\le 1$ element scale tensors as dense parameters in `ApplyQuantization`, and admitted compatible wildcard vs. resolved exclusion lists between `config.json` and `hf_quant_config.json`.
+- **LiLiCorr Drafter Pipeline & Dynamic 1D Convolution (`src/model/drafter_pipeline.{h,cc}`):**
+  Added `DrafterFamilyKind::kDFlashLiLiCorr` and LiLiCorr configuration parameters to `DrafterConfigInfo`, implemented `ExecuteLiLiCorrDynamicConv1d` ($K=2$ causal depthwise temporal convolution modulated by low-rank linear projection), and verified `LiLiCorrDraftModel` (179 tensors, dynamic convolution base kernels and projections, attention sink bias, and NVFP4 MLP linears).
+- **Nemotron-Bolt Hybrid Puzzle Architecture Inspector (`src/model/drafter_pipeline.{h,cc}`):**
+  Added `InspectNemotronBoltPuzzleConfig` and `InspectNemotronBoltDirectory`, parsing `nemotron_h_omni` and `nemotron_h_puzzle` configurations and validating 88 hybrid layers (40 Mamba2, 40 LatentMoE, 8 Attention), `moe_latent_size = 1024`, and heterogeneous MoE `block_configs`.
+- **Verified in unit and live checkpoint qualification tests (`tests/unit/drafter_pipeline_test.cc`, `tests/unit/import_models_test.cc`):**
+  All 13/13 tests in `drafter_pipeline_test` passed; `ImportSafetensorsModelsTest.FlareComparatorCheckpointsReadCleanly` in `import_models_test` passed against all four pinned Flare comparator checkpoints (`Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD`, `Qwen3.8-27B-NVFP4`, `NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB`, and `NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr`) and two M4 comparators on `/mnt/llm`.
 
 ## Owner decisions and standing rules so far
 

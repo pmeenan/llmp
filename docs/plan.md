@@ -1373,8 +1373,8 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
       is not CSF, the Flare Qwen3.8 pin of the comparator item below is
       the byte-for-byte test input.
       ([Results and provenance](experiments/m35-nvfp4-csf-decoder/README.md))
-- [ ] **Flare's pinned checkpoints as same-checkpoint comparators**
-      (owner, 2026-10-20): archive the exact revisions Flare `e7b8c01`
+- [x] **Flare's pinned checkpoints as same-checkpoint comparators**
+      (owner, 2026-10-20; [results](experiments/m35-flare-pinned-checkpoints-import/README.md)): archive the exact revisions Flare `e7b8c01`
       pins (D-114; its recipes hash-pin them, so they are the only inputs
       it takes) for every one that fits our hosts, and run each on both
       engines: llmpalooza imports and serves it (every quant runs,

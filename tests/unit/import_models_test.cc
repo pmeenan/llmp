@@ -1232,5 +1232,126 @@ TEST(ImportGenericModelsTest, NativeMathMetadataCannotDisappearIntoAuxiliaryName
   }
 }
 
+TEST(ImportSafetensorsModelsTest, FlareComparatorCheckpointsReadCleanly) {
+  const std::filesystem::path qwen_nvfp4 =
+      "/mnt/llm/checkpoints/hf/nvidia/Qwen3.8-27B-NVFP4@482ca0f3832238542f8f5295dde86b5f22711d80";
+  const std::filesystem::path qwen_csf =
+      "/mnt/llm/checkpoints/hf/local-inference-lab/"
+      "Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD@dc5b8ab2fa14bc4fecd6886273b7ebc6095662e2";
+  const std::filesystem::path bolt =
+      "/mnt/llm/checkpoints/hf/nvidia/"
+      "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@c6cc2e8ffa353403213d6b9b18aaf8eb684d705a";
+  const std::filesystem::path lilicorr =
+      "/mnt/llm/checkpoints/hf/nvidia/"
+      "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr@abd478065678ee83a93821c4b3f512da24e4cecb";
+  const std::filesystem::path glm_m4 =
+      "/mnt/llm/checkpoints/hf/local-inference-lab/"
+      "GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD@dec48abd33efa73c3bb7c95b74eee10cad34f9be";
+  const std::filesystem::path deepseek_m4 =
+      "/mnt/llm/checkpoints/hf/local-inference-lab/"
+      "DeepSeek-V4-Flash-Vision-Exp-lossless-CSF@45fd997626821b131a904b1ae2304bb673c9458d";
+
+  auto ShardCount = [](const Checkpoint& cp) {
+    std::size_t count = 0;
+    for (const auto& f : cp.files) {
+      if (f.name.ends_with(".safetensors")) count++;
+    }
+    return count;
+  };
+
+  if (Exists(qwen_nvfp4)) {
+    auto c = ReadCheckpoint(qwen_nvfp4);
+    ASSERT_TRUE(c.has_value()) << "Qwen3.8-27B-NVFP4: " << c.error().ToString();
+    EXPECT_EQ(c->container, "safetensors");
+    EXPECT_EQ(ShardCount(*c), 3U);
+    EXPECT_EQ(c->tensors.size(), 2194U);
+    EXPECT_EQ(c->architecture, "qwen3_5");
+    std::size_t nvfp4_codes = 0, nvfp4_scales = 0, nvfp4_tensor_scales = 0;
+    for (const auto& t : c->tensors) {
+      if (t.format.encoding == format::Encoding::kNvfp4) {
+        if (t.part == format::PartRole::kCodes)
+          nvfp4_codes++;
+        else if (t.part == format::PartRole::kBlockScales)
+          nvfp4_scales++;
+        else if (t.part == format::PartRole::kTensorScale)
+          nvfp4_tensor_scales++;
+      }
+    }
+    EXPECT_EQ(nvfp4_codes, 193U);
+    EXPECT_EQ(nvfp4_scales, 193U);
+    EXPECT_EQ(nvfp4_tensor_scales, 193U);
+  }
+
+  if (Exists(qwen_csf)) {
+    auto c = ReadCheckpoint(qwen_csf);
+    ASSERT_TRUE(c.has_value()) << "Qwen3.8-CSF: " << c.error().ToString();
+    EXPECT_EQ(c->container, "safetensors");
+    EXPECT_EQ(ShardCount(*c), 21U);
+    EXPECT_EQ(c->tensors.size(), 375487U);
+    EXPECT_EQ(c->architecture, "qwen4_exp");
+    std::size_t csf_scales = 0, mxfp8_count = 0;
+    for (const auto& t : c->tensors) {
+      if (t.csf.has_value() && t.csf->codec == CsfCodec::kNvfp4Csf) csf_scales++;
+      if (t.format.encoding == format::Encoding::kMxfp8) mxfp8_count++;
+    }
+    EXPECT_GT(csf_scales, 0U);
+    EXPECT_GT(mxfp8_count, 0U);
+  }
+
+  if (Exists(bolt)) {
+    auto c = ReadCheckpoint(bolt);
+    ASSERT_TRUE(c.has_value()) << "Bolt-74B: " << c.error().ToString();
+    EXPECT_EQ(c->container, "safetensors");
+    EXPECT_EQ(ShardCount(*c), 90U);
+    EXPECT_EQ(c->tensors.size(), 28885U);
+    EXPECT_EQ(c->architecture, "nemotron_h_omni");
+    std::size_t bolt_nvfp4_codes = 0, bolt_nvfp4_scales = 0;
+    for (const auto& t : c->tensors) {
+      if (t.format.encoding == format::Encoding::kNvfp4) {
+        if (t.part == format::PartRole::kCodes)
+          bolt_nvfp4_codes++;
+        else if (t.part == format::PartRole::kBlockScales)
+          bolt_nvfp4_scales++;
+      }
+    }
+    EXPECT_EQ(bolt_nvfp4_codes, 80U);
+    EXPECT_EQ(bolt_nvfp4_scales, 80U);
+  }
+
+  if (Exists(lilicorr)) {
+    auto c = ReadCheckpoint(lilicorr);
+    ASSERT_TRUE(c.has_value()) << "LiLiCorr: " << c.error().ToString();
+    EXPECT_EQ(c->container, "safetensors");
+    EXPECT_EQ(ShardCount(*c), 1U);
+    EXPECT_EQ(c->tensors.size(), 179U);
+    EXPECT_EQ(c->architecture, "qwen3");
+    std::size_t lili_nvfp4_codes = 0;
+    for (const auto& t : c->tensors) {
+      if (t.format.encoding == format::Encoding::kNvfp4 && t.part == format::PartRole::kCodes) {
+        lili_nvfp4_codes++;
+      }
+    }
+    EXPECT_GT(lili_nvfp4_codes, 0U);
+  }
+
+  if (Exists(glm_m4 / "config.json")) {
+    std::ifstream f(glm_m4 / "config.json");
+    ASSERT_TRUE(f.is_open());
+    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    auto doc = base::json::Parse(text);
+    ASSERT_TRUE(doc.has_value());
+    EXPECT_EQ(doc->root().find("model_type")->string(), "glm5_next");
+  }
+
+  if (Exists(deepseek_m4 / "config.json")) {
+    std::ifstream f(deepseek_m4 / "config.json");
+    ASSERT_TRUE(f.is_open());
+    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    auto doc = base::json::Parse(text);
+    ASSERT_TRUE(doc.has_value());
+    EXPECT_TRUE(doc->root().is_object());
+  }
+}
+
 }  // namespace
 }  // namespace llmp::import

@@ -24,9 +24,9 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
-- Compatible cohort group batching, copy-on-fork shared-prefix branch planning, and C2/C4 multi-request agent workload schedule simulation
-  (`src/scheduler/cohort_schedule.{h,cc}`, `tests/unit/cohort_schedule_test.cc`):
-  added `BatchCandidate`, `CompatibleGroupSelection`, and `SelectCompatibleCohortGroup` for grouping compatible requests across LLM, `Clef` prefill-only decisions, and image/video diffusion workloads within `max_batch_size` and `memory_budget_bytes`, with calibrated starvation-bounded aging (`aged_preemption`) and `fork_leader_index` election; added `ComputeCopyOnForkPrefillRows` for parallel agent branches sharing a common prefix; and added `SimulateAgentWorkload` comparing legacy unit-count scheduling against M3.5 throughput-first scheduling (with and without mixed causal waves) on C2 and C4 agent workloads, completing Spike 56 ([evidence](docs/experiments/m35-concurrent-batching-and-fork-scheduler/README.md)).
+- Flare pinned checkpoint qualification, ModelOpt fp4 / mixed-precision pairing, Nemotron-Bolt puzzle inspector, and LiLiCorr dynamic convolution drafter pipeline
+  (`src/import/readers/hf_quant.cc`, `src/model/drafter_pipeline.{h,cc}`, `tests/unit/drafter_pipeline_test.cc`, `tests/unit/import_models_test.cc`):
+  extended ModelOpt quantization handling for `modelopt_fp4`, selective multi-part pairing in mixed precision, scalar scale isolation, and compatible exclusion matching; added `DrafterFamilyKind::kDFlashLiLiCorr` and LiLiCorr configuration parameters to `DrafterConfigInfo`; implemented `ExecuteLiLiCorrDynamicConv1d` ($K=2$ causal depthwise conv with low-rank projection modulation); and added `InspectNemotronBoltPuzzleConfig` and `InspectNemotronBoltDirectory`, qualifying all four Flare comparators (`Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD`, `Qwen3.8-27B-NVFP4`, `NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB`, `NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr`) and two M4 comparators on `/mnt/llm`, completing Spike 54 ([evidence](docs/experiments/m35-flare-pinned-checkpoints-import/README.md)).
 
 - Ming-Image-0.1-Design composition config, MiniMax-H3 video diffusion spatio-temporal grids, and multi-request diffusion phase cohort batching
   (`src/model/video_pipeline.{h,cc}`, `src/model/CMakeLists.txt`, `tests/unit/video_pipeline_test.cc`, `tests/unit/CMakeLists.txt`):
