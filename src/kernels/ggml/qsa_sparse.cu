@@ -1171,6 +1171,156 @@ __global__ void __launch_bounds__(kHead)
   out[(((static_cast<std::int64_t>(r) * heads) + q) * kHead) + col] = l > 0.0f ? acc / l : 0.0f;
 }
 
+template <bool kQuantized>
+__global__ void __launch_bounds__(32)
+    QsaAttnGenericKernel(const float* __restrict__ q, const char* __restrict__ k,
+                         const char* __restrict__ v, std::int64_t kv_row_bytes, int cells,
+                         const std::int32_t* __restrict__ idx, int row, float* __restrict__ out,
+                         float* __restrict__ partial, int heads, int kv_heads, int shares, int d,
+                         float scale) {
+  const int lane = static_cast<int>(threadIdx.x);
+  const int work = static_cast<int>(blockIdx.x);
+  const int share = work % shares;
+  const int qh = (work / shares) % heads;
+  const int r = work / (shares * heads);
+  const int group = heads / kv_heads;
+  const int kh = qh / group;
+  const int h = qh % group;
+  const int item = ((r * kv_heads) + kh) * shares + share;
+  const int gathers = row / kGather;
+  const int per = (gathers + shares - 1) / shares;
+  const int c0 = share * per;
+  const int c1 = min(gathers, c0 + per);
+  const std::int32_t* list = idx + (static_cast<std::int64_t>(r) * row);
+  const float* qrow = q + (((static_cast<std::int64_t>(r) * heads) + qh) * d);
+
+  float* part = nullptr;
+  float* dst_row = nullptr;
+  if (shares == 1) {
+    dst_row = out + (((static_cast<std::int64_t>(r) * heads) + qh) * d);
+  } else {
+    const std::int64_t stride = static_cast<std::int64_t>(group) * (2 + d);
+    part = partial + (static_cast<std::int64_t>(item) * stride);
+    dst_row = part + (2 * group) + (static_cast<std::int64_t>(h) * d);
+  }
+
+  for (int col = lane; col < d; col += 32) {
+    dst_row[col] = 0.0f;
+  }
+
+  float m = -INFINITY;
+  float l = 0.0f;
+
+  for (int c = c0; c < c1; ++c) {
+    const int mine = lane < kGather ? list[(c * kGather) + lane] : -1;
+    if (__shfl_sync(kFull, mine, 0) < 0) {
+      break;
+    }
+    for (int i = 0; i < kGather; ++i) {
+      const int cell = __shfl_sync(kFull, mine, i);
+      if (cell < 0 || cell >= cells) {
+        continue;
+      }
+      float score_lane = 0.0f;
+      for (int col = lane; col < d; col += 32) {
+        const float qv = __half2float(__float2half(qrow[col] * scale));
+        float k_val = 0.0f;
+        if constexpr (kQuantized) {
+          const auto* b = reinterpret_cast<const block_q8_0*>(
+                              k + (static_cast<std::int64_t>(cell) * kv_row_bytes)) +
+                          (static_cast<std::int64_t>(kh) * (d / 32)) + (col / 32);
+          k_val = static_cast<float>(b->qs[col % 32]) * __half2float(b->d);
+        } else {
+          const auto* k_row =
+              reinterpret_cast<const __half*>(k + (static_cast<std::int64_t>(cell) * kv_row_bytes));
+          k_val = __half2float(k_row[(static_cast<std::int64_t>(kh) * d) + col]);
+        }
+        score_lane += qv * k_val;
+      }
+      float score = score_lane;
+#pragma unroll
+      for (int mask = 16; mask > 0; mask >>= 1) {
+        score += __shfl_xor_sync(kFull, score, mask, 32);
+      }
+      const float n_m = fmaxf(m, score);
+      const float alpha = (n_m == -INFINITY) ? 1.0f : __expf(m - n_m);
+      const float p = (n_m == -INFINITY) ? 0.0f : __expf(score - n_m);
+      l = (l * alpha) + p;
+      m = n_m;
+      for (int col = lane; col < d; col += 32) {
+        float v_val = 0.0f;
+        if constexpr (kQuantized) {
+          const auto* b = reinterpret_cast<const block_q8_0*>(
+                              v + (static_cast<std::int64_t>(cell) * kv_row_bytes)) +
+                          (static_cast<std::int64_t>(kh) * (d / 32)) + (col / 32);
+          v_val = static_cast<float>(b->qs[col % 32]) * __half2float(b->d);
+        } else {
+          const auto* v_row =
+              reinterpret_cast<const __half*>(v + (static_cast<std::int64_t>(cell) * kv_row_bytes));
+          v_val = __half2float(v_row[(static_cast<std::int64_t>(kh) * d) + col]);
+        }
+        dst_row[col] = (dst_row[col] * alpha) + (p * v_val);
+      }
+    }
+  }
+
+  if (shares == 1) {
+    const float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
+    for (int col = lane; col < d; col += 32) {
+      dst_row[col] = l > 0.0f ? (dst_row[col] * inv_l) : 0.0f;
+    }
+  } else {
+    if (lane == 0) {
+      part[h] = m;
+      part[group + h] = l;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    QsaAttnCombineGenericKernel(const float* __restrict__ partial, float* __restrict__ out,
+                                int heads, int kv_heads, int shares, int d) {
+  const int q = static_cast<int>(blockIdx.x) % heads;  // the query head
+  const int r = static_cast<int>(blockIdx.x) / heads;
+  const int group = heads / kv_heads;
+  const int kh = q / group;
+  const int h = q % group;
+  const std::int64_t stride = static_cast<std::int64_t>(group) * (2 + d);
+  const float* first =
+      partial + ((((static_cast<std::int64_t>(r) * kv_heads) + kh) * shares) * stride);
+  float m = -INFINITY;
+  for (int s = 0; s < shares; ++s) {
+    m = fmaxf(m, first[(s * stride) + h]);
+  }
+  float l = 0.0f;
+  if (m != -INFINITY) {
+    for (int s = 0; s < shares; ++s) {
+      const float* part = first + (s * stride);
+      const float ms = part[h];
+      if (ms == -INFINITY) {
+        continue;
+      }
+      l += part[group + h] * __expf(ms - m);
+    }
+  }
+  const float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
+  float* out_row = out + (((static_cast<std::int64_t>(r) * heads) + q) * d);
+  for (int col = static_cast<int>(threadIdx.x); col < d; col += 256) {
+    float acc = 0.0f;
+    if (m != -INFINITY) {
+      for (int s = 0; s < shares; ++s) {
+        const float* part = first + (s * stride);
+        const float ms = part[h];
+        if (ms == -INFINITY) {
+          continue;
+        }
+        acc += part[(2 * group) + (static_cast<std::int64_t>(h) * d) + col] * __expf(ms - m);
+      }
+    }
+    out_row[col] = l > 0.0f ? (acc * inv_l) : 0.0f;
+  }
+}
+
 unsigned Blocks(std::int64_t items, int threads) {
   return static_cast<unsigned>((items + threads - 1) / threads);
 }
@@ -1316,8 +1466,9 @@ std::expected<void, KernelFailure> RunQsaAttn(LaunchContext& launch, ggml_tensor
     const int kv_heads = LlmpOpInt(node, 1);
     const int t = LlmpOpInt(node, 2);
     const int row = LlmpOpInt(node, 3);
+    const int d = static_cast<int>(node->src[0]->ne[0]);
     const auto shares = static_cast<int>(QsaAttnShares(t, kv_heads, row));
-    const std::int64_t items = static_cast<std::int64_t>(t) * kv_heads * shares;
+    const bool legacy_mma = d == kHead && (heads / kv_heads) <= 16;
     ggml_cuda_pool_alloc<float> pool;
     float* partial = nullptr;
     if (scratch > 0) {
@@ -1325,22 +1476,46 @@ std::expected<void, KernelFailure> RunQsaAttn(LaunchContext& launch, ggml_tensor
       partial = pool.get();
     }
     auto* out = static_cast<float*>(node->data);
-    if (k->type == GGML_TYPE_Q8_0) {
-      QsaAttnKernel<true><<<static_cast<unsigned>(items), 32, kAttnShared, context.stream()>>>(
-          static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
-          static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
-          static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data), row,
-          out, partial, heads, kv_heads, shares, LlmpOpFloat(node, 4));
+    if (legacy_mma) {
+      const std::int64_t items = static_cast<std::int64_t>(t) * kv_heads * shares;
+      if (k->type == GGML_TYPE_Q8_0) {
+        QsaAttnKernel<true><<<static_cast<unsigned>(items), 32, kAttnShared, context.stream()>>>(
+            static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
+            static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
+            static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data), row,
+            out, partial, heads, kv_heads, shares, LlmpOpFloat(node, 4));
+      } else {
+        QsaAttnKernel<false><<<static_cast<unsigned>(items), 32, kAttnShared, context.stream()>>>(
+            static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
+            static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
+            static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data), row,
+            out, partial, heads, kv_heads, shares, LlmpOpFloat(node, 4));
+      }
+      if (shares > 1) {
+        QsaAttnCombineKernel<<<static_cast<unsigned>(t * heads), kHead, 0, context.stream()>>>(
+            partial, out, heads, kv_heads, shares);
+      }
     } else {
-      QsaAttnKernel<false><<<static_cast<unsigned>(items), 32, kAttnShared, context.stream()>>>(
-          static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
-          static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
-          static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data), row,
-          out, partial, heads, kv_heads, shares, LlmpOpFloat(node, 4));
-    }
-    if (shares > 1) {
-      QsaAttnCombineKernel<<<static_cast<unsigned>(t * heads), kHead, 0, context.stream()>>>(
-          partial, out, heads, kv_heads, shares);
+      const std::int64_t generic_items = static_cast<std::int64_t>(t) * heads * shares;
+      if (k->type == GGML_TYPE_Q8_0) {
+        QsaAttnGenericKernel<true>
+            <<<static_cast<unsigned>(generic_items), 32, 0, context.stream()>>>(
+                static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
+                static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
+                static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data),
+                row, out, partial, heads, kv_heads, shares, d, LlmpOpFloat(node, 4));
+      } else {
+        QsaAttnGenericKernel<false>
+            <<<static_cast<unsigned>(generic_items), 32, 0, context.stream()>>>(
+                static_cast<const float*>(node->src[0]->data), static_cast<const char*>(k->data),
+                static_cast<const char*>(node->src[2]->data), static_cast<std::int64_t>(k->nb[1]),
+                static_cast<int>(k->ne[1]), static_cast<const std::int32_t*>(node->src[3]->data),
+                row, out, partial, heads, kv_heads, shares, d, LlmpOpFloat(node, 4));
+      }
+      if (shares > 1) {
+        QsaAttnCombineGenericKernel<<<static_cast<unsigned>(t * heads), 256, 0, context.stream()>>>(
+            partial, out, heads, kv_heads, shares, d);
+      }
     }
   });
 }

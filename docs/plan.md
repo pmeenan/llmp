@@ -650,10 +650,18 @@ D-122).
         `AcceptsGatedDelta` against their validator bounds so unsupported shapes
         and strides fall back cleanly to primitive decomposition, and passes all
         168 focused tests across five suites and independent review/repair
-        verification; U7a remains open.
-        Remaining kernels: QSA attention-head sizes, whole-weight output-A
-        regrouping and fused encodings, owner-attention dynamic carriers and
-        runtime head sizes; move
+        verification.
+        The [QSA sparse attention head-size and GQA slice](experiments/qsa-attn-heads/README.md)
+        removes the `d == 256` and `heads / kv_heads <= 16` whitelists from
+        `llmp.qsa.topk_attn` and `llmp.qsa.attn`, preserving the qualified
+        `16x8x16` MMA path for `d == 256 && heads / kv_heads <= 16` and adding
+        a generic warp-per-item online softmax and multi-share combine path for
+        checked positive head widths (`d % 32 == 0` on `Q8_0` KV) and integral
+        GQA ratios. All 235 focused tests across four suites, four legacy A/B/A
+        screens (12 triplets) and independent review/repair verification pass;
+        U7a remains open.
+        Remaining kernels: whole-weight output-A regrouping and fused encodings,
+        owner-attention dynamic carriers and runtime head sizes; move
         `lower.cc`'s remaining shape-literal sub-selections into capabilities as
         separate implementations so plans and plan keys show them; merge or
         select by capability the ops with one kernel per family (`kRoute`,

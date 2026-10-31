@@ -2942,6 +2942,196 @@ TEST_F(Qwen38FastTest, QsaAttnRequiresMatchingCacheRowStrides) {
   }
 }
 
+struct Q8_0Block {
+  uint16_t d;
+  int8_t qs[32];
+};
+static_assert(sizeof(Q8_0Block) == 34);
+
+TEST_F(Qwen38FastTest, QsaAttnGenericAcceptsDiverseHeadSizesAndGqa) {
+  constexpr std::int64_t cells = 128;
+  constexpr std::int64_t width = 32;
+  constexpr std::int64_t row = kg::QsaTopKRow(width);
+
+  struct TestCase {
+    std::int64_t d;
+    std::int64_t heads;
+    std::int64_t kv_heads;
+    std::int64_t t;
+    bool q8;
+  };
+
+  const std::vector<TestCase> cases = {
+      // Non-multiple of 32 for F16
+      {.d = 48, .heads = 32, .kv_heads = 1, .t = 1, .q8 = false},
+      {.d = 48, .heads = 20, .kv_heads = 1, .t = 96, .q8 = false},
+      // d = 64
+      {.d = 64, .heads = 32, .kv_heads = 1, .t = 1, .q8 = false},
+      {.d = 64, .heads = 32, .kv_heads = 1, .t = 1, .q8 = true},
+      {.d = 64, .heads = 20, .kv_heads = 1, .t = 96, .q8 = true},
+      // d = 96
+      {.d = 96, .heads = 20, .kv_heads = 1, .t = 1, .q8 = false},
+      {.d = 96, .heads = 20, .kv_heads = 1, .t = 1, .q8 = true},
+      // d = 128
+      {.d = 128, .heads = 24, .kv_heads = 1, .t = 1, .q8 = false},
+      {.d = 128, .heads = 24, .kv_heads = 1, .t = 1, .q8 = true},
+      {.d = 128, .heads = 24, .kv_heads = 1, .t = 96, .q8 = false},
+      {.d = 128, .heads = 24, .kv_heads = 1, .t = 96, .q8 = true},
+      // d = 192
+      {.d = 192, .heads = 18, .kv_heads = 1, .t = 1, .q8 = false},
+      {.d = 192, .heads = 18, .kv_heads = 1, .t = 1, .q8 = true},
+  };
+
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(std::format("d={}, heads={}, kv_heads={}, t={}, q8={}", tc.d, tc.heads,
+                             tc.kv_heads, tc.t, tc.q8));
+    const float scale = 1.0f / std::sqrt(static_cast<float>(tc.d));
+
+    std::vector<float> q_h(static_cast<std::size_t>(tc.d * tc.heads * tc.t));
+    for (std::size_t i = 0; i < q_h.size(); ++i) {
+      q_h[i] = std::sin(static_cast<float>(i + 1) * 0.05f);
+    }
+
+    std::vector<std::int32_t> idx(static_cast<std::size_t>(row * tc.t), -1);
+    for (std::int64_t r = 0; r < tc.t; ++r) {
+      for (std::int64_t i = 0; i < width; ++i) {
+        idx[static_cast<std::size_t>((r * row) + i)] =
+            static_cast<std::int32_t>((i * 3 + r) % cells);
+      }
+    }
+
+    ggml_tensor* q = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, tc.d, tc.heads, tc.t), q_h);
+    ggml_tensor* cells_t = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_I32, row, tc.t), idx);
+
+    std::vector<uint16_t> k_f16, v_f16;
+    std::vector<char> k_q8, v_q8;
+    ggml_tensor* k = nullptr;
+    ggml_tensor* v = nullptr;
+
+    const auto k_val = [&](std::int64_t cell, std::int64_t kh, std::int64_t col) -> double {
+      if (tc.q8) {
+        const std::size_t row_bytes = ggml_row_size(GGML_TYPE_Q8_0, tc.d * tc.kv_heads);
+        const auto* b = reinterpret_cast<const Q8_0Block*>(
+                            k_q8.data() + (static_cast<std::size_t>(cell) * row_bytes)) +
+                        (kh * (tc.d / 32)) + (col / 32);
+        return static_cast<double>(b->qs[col % 32]) * ggml_fp16_to_fp32(b->d);
+      } else {
+        return ggml_fp16_to_fp32(
+            k_f16[static_cast<std::size_t>((cell * tc.d * tc.kv_heads) + (kh * tc.d) + col)]);
+      }
+    };
+
+    const auto v_val = [&](std::int64_t cell, std::int64_t kh, std::int64_t col) -> double {
+      if (tc.q8) {
+        const std::size_t row_bytes = ggml_row_size(GGML_TYPE_Q8_0, tc.d * tc.kv_heads);
+        const auto* b = reinterpret_cast<const Q8_0Block*>(
+                            v_q8.data() + (static_cast<std::size_t>(cell) * row_bytes)) +
+                        (kh * (tc.d / 32)) + (col / 32);
+        return static_cast<double>(b->qs[col % 32]) * ggml_fp16_to_fp32(b->d);
+      } else {
+        return ggml_fp16_to_fp32(
+            v_f16[static_cast<std::size_t>((cell * tc.d * tc.kv_heads) + (kh * tc.d) + col)]);
+      }
+    };
+
+    if (tc.q8) {
+      const std::size_t row_bytes = ggml_row_size(GGML_TYPE_Q8_0, tc.d * tc.kv_heads);
+      k_q8.resize(static_cast<std::size_t>(cells) * row_bytes);
+      v_q8.resize(static_cast<std::size_t>(cells) * row_bytes);
+      const std::int64_t blocks_per_row = (tc.d * tc.kv_heads) / 32;
+      for (std::int64_t cell = 0; cell < cells; ++cell) {
+        auto* b_k = reinterpret_cast<Q8_0Block*>(k_q8.data() +
+                                                 (static_cast<std::size_t>(cell) * row_bytes));
+        auto* b_v = reinterpret_cast<Q8_0Block*>(v_q8.data() +
+                                                 (static_cast<std::size_t>(cell) * row_bytes));
+        for (std::int64_t blk = 0; blk < blocks_per_row; ++blk) {
+          b_k[blk].d = ggml_fp32_to_fp16(0.0625f);
+          b_v[blk].d = ggml_fp32_to_fp16(0.0625f);
+          for (int j = 0; j < 32; ++j) {
+            b_k[blk].qs[j] = static_cast<int8_t>(((j + blk + cell) % 7) - 3);
+            b_v[blk].qs[j] = static_cast<int8_t>(((j * 2 + cell) % 9) - 4);
+          }
+        }
+      }
+      k = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_Q8_0, tc.d * tc.kv_heads, cells), k_q8);
+      v = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_Q8_0, tc.d * tc.kv_heads, cells), v_q8);
+    } else {
+      k_f16.resize(static_cast<std::size_t>(tc.d * tc.kv_heads * cells));
+      v_f16.resize(static_cast<std::size_t>(tc.d * tc.kv_heads * cells));
+      for (std::size_t i = 0; i < k_f16.size(); ++i) {
+        k_f16[i] = ggml_fp32_to_fp16(std::cos(static_cast<float>(i + 1) * 0.03f) * 0.5f);
+        v_f16[i] = ggml_fp32_to_fp16(std::sin(static_cast<float>(i + 2) * 0.04f) * 0.5f);
+      }
+      k = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F16, tc.d * tc.kv_heads, cells), k_f16);
+      v = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F16, tc.d * tc.kv_heads, cells), v_f16);
+    }
+
+    ggml_tensor* attn = kg::QsaAttn(c(), q, k, v, cells_t, scale);
+    ggml_tensor* attn_again = kg::QsaAttn(c(), q, k, v, cells_t, scale);
+
+    const std::uint64_t scratch = kg::PlanQsaAttn(attn);
+    const std::int64_t shares = kg::QsaAttnShares(tc.t, tc.kv_heads, row);
+    if (shares > 1) {
+      EXPECT_GT(scratch, 0ULL);
+      auto short_launch = LaunchContext::Create(
+          0, *execution_, stream_, {.base = Allocate(scratch), .size = Bytes(scratch - 1)});
+      ASSERT_TRUE(short_launch);
+      EXPECT_FALSE(kg::RunQsaAttn(**short_launch, attn));
+    } else {
+      EXPECT_EQ(scratch, 0ULL);
+    }
+
+    Run({attn, attn_again});
+    const auto got = Download(attn);
+    const auto got_again = Download(attn_again);
+    EXPECT_EQ(std::memcmp(got.data(), got_again.data(), got.size() * sizeof(float)), 0);
+
+    // FP64 Reference Comparison
+    std::vector<double> want(static_cast<std::size_t>(tc.d * tc.heads * tc.t));
+    for (std::int64_t r = 0; r < tc.t; ++r) {
+      for (std::int64_t h = 0; h < tc.heads; ++h) {
+        const std::int64_t kh = h / (tc.heads / tc.kv_heads);
+        std::vector<double> qd(static_cast<std::size_t>(tc.d));
+        for (std::int64_t j = 0; j < tc.d; ++j) {
+          qd[static_cast<std::size_t>(j)] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(
+              q_h[static_cast<std::size_t>((((r * tc.heads) + h) * tc.d) + j)] * scale));
+        }
+        std::vector<double> logits;
+        std::vector<std::int64_t> kept;
+        for (std::int64_t i = 0; i < row; ++i) {
+          const std::int32_t cell = idx[static_cast<std::size_t>((r * row) + i)];
+          if (cell < 0) {
+            break;
+          }
+          double s = 0.0;
+          for (std::int64_t j = 0; j < tc.d; ++j) {
+            s += qd[static_cast<std::size_t>(j)] * k_val(cell, kh, j);
+          }
+          logits.push_back(s);
+          kept.push_back(cell);
+        }
+        if (!logits.empty()) {
+          const double m = *std::ranges::max_element(logits);
+          double l = 0.0;
+          for (double& s : logits) {
+            s = std::exp(s - m);
+            l += s;
+          }
+          for (std::int64_t j = 0; j < tc.d; ++j) {
+            double o = 0.0;
+            for (std::size_t i = 0; i < kept.size(); ++i) {
+              o += logits[i] * v_val(kept[i], kh, j);
+            }
+            want[static_cast<std::size_t>((((r * tc.heads) + h) * tc.d) + j)] =
+                l > 0.0 ? (o / l) : 0.0;
+          }
+        }
+      }
+    }
+    ExpectNear(got, want, 1e-5, std::format("qsa attn diverse, d={}, q8={}", tc.d, tc.q8));
+  }
+}
+
 TEST_F(Qwen38FastTest, TheChecksRefuseWhatTheKernelsCannotRun) {
   auto reason = [](const auto& checked) {
     return checked.has_value() ? std::string("accepted") : checked.error().detail;
@@ -2997,8 +3187,8 @@ TEST_F(Qwen38FastTest, TheChecksRefuseWhatTheKernelsCannotRun) {
   EXPECT_NE(topk_reason(pool, 64, 257), "accepted");
   EXPECT_NE(topk_reason(pool, 65, 255), "accepted");  // more blocks than the keys hold
   EXPECT_NE(topk_reason(pool_other, 64, 255), "accepted");
-  ggml_tensor* aq = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 256, 34, 1),
-                         std::vector<float>(static_cast<std::size_t>(256 * 34), 0.0f));
+  ggml_tensor* aq = Leaf(ggml_new_tensor_3d(c(), GGML_TYPE_F32, 256, 35, 1),
+                         std::vector<float>(static_cast<std::size_t>(256 * 35), 0.0f));
   ggml_tensor* kv = Leaf(ggml_new_tensor_2d(c(), GGML_TYPE_F16, 512, 64),
                          std::vector<std::uint16_t>(static_cast<std::size_t>(512 * 64), 0));
   ggml_tensor* kept =

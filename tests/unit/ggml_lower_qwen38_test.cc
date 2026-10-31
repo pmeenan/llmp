@@ -2007,7 +2007,7 @@ TEST(GgmlLowerQwen38Test, QsaIndexerCapabilityChecksShapesStorageAndScratchBound
         ex::OperandFormat{.operand = 3, .ne = {d, heads, 17, 1}},
         ex::OperandFormat{
             .operand = 4, .encoding = llmp::format::Encoding::kBF16, .ne = {d, 32, 1, 1}},
-        ex::OperandFormat{.operand = 8}};
+        ex::OperandFormat{.operand = 8, .ne = {1024, 17, 1, 1}}};
     const ex::CapabilityQuery query{
         .operands = operands, .arch = 121, .params = std::as_bytes(std::span(&params, 1))};
     ASSERT_TRUE(capability->accepts(query));
@@ -2056,6 +2056,114 @@ TEST(GgmlLowerQwen38Test, QsaIndexerCapabilityChecksShapesStorageAndScratchBound
     layout.d = d;
     layout.heads = heads;
     EXPECT_FALSE(layout.valid());
+  }
+}
+
+TEST(GgmlLowerQwen38Test, QsaAttentionAcceptsGeneralHeadSizesAndRatios) {
+  const auto* capability = kg::CapabilityOf("llmp.qsa.topk_attn");
+  ASSERT_NE(capability, nullptr);
+  ir::BlockSparseAttnParams params{.width = 7, .ratio = 4};
+
+  for (const std::uint64_t d : {64ULL, 128ULL, 192ULL}) {
+    constexpr std::uint64_t heads = 24ULL;
+    constexpr std::uint64_t kv = 1ULL;  // heads / kv = 24 > 16
+    constexpr std::uint64_t t = 17ULL;
+    std::array operands{
+        ex::OperandFormat{.operand = 0, .ne = {d, heads, t, 1}},
+        ex::OperandFormat{
+            .operand = 1, .encoding = llmp::format::Encoding::kF16, .ne = {d, 128, kv, 1}},
+        ex::OperandFormat{
+            .operand = 2, .encoding = llmp::format::Encoding::kF16, .ne = {d, 128, kv, 1}},
+        ex::OperandFormat{.operand = 3, .ne = {128, 4, t, 1}},
+        ex::OperandFormat{
+            .operand = 4, .encoding = llmp::format::Encoding::kBF16, .ne = {128, 32, 1, 1}},
+        ex::OperandFormat{.operand = 8, .ne = {d * heads, t, 1, 1}}};
+    const ex::CapabilityQuery query{
+        .operands = operands, .arch = 121, .params = std::as_bytes(std::span(&params, 1))};
+    EXPECT_TRUE(capability->accepts(query));
+
+    // Q8_0 KV cache
+    operands[1].encoding = llmp::format::Encoding::kQ8_0;
+    operands[1].layout = llmp::format::Layout::kGgmlBlocks;
+    operands[2].encoding = llmp::format::Encoding::kQ8_0;
+    operands[2].layout = llmp::format::Layout::kGgmlBlocks;
+    EXPECT_TRUE(capability->accepts(query));
+  }
+
+  // Q8_0 rejects d % 32 != 0
+  {
+    constexpr std::uint64_t d = 48ULL;
+    constexpr std::uint64_t heads = 2ULL;
+    constexpr std::uint64_t kv = 1ULL;
+    constexpr std::uint64_t t = 17ULL;
+    std::array operands{
+        ex::OperandFormat{.operand = 0, .ne = {d, heads, t, 1}},
+        ex::OperandFormat{.operand = 1,
+                          .encoding = llmp::format::Encoding::kQ8_0,
+                          .layout = llmp::format::Layout::kGgmlBlocks,
+                          .ne = {d, 128, kv, 1}},
+        ex::OperandFormat{.operand = 2,
+                          .encoding = llmp::format::Encoding::kQ8_0,
+                          .layout = llmp::format::Layout::kGgmlBlocks,
+                          .ne = {d, 128, kv, 1}},
+        ex::OperandFormat{.operand = 3, .ne = {128, 4, t, 1}},
+        ex::OperandFormat{
+            .operand = 4, .encoding = llmp::format::Encoding::kBF16, .ne = {128, 32, 1, 1}},
+        ex::OperandFormat{.operand = 8, .ne = {d * heads, t, 1, 1}}};
+    const ex::CapabilityQuery query{
+        .operands = operands, .arch = 121, .params = std::as_bytes(std::span(&params, 1))};
+    EXPECT_FALSE(capability->accepts(query));
+
+    // But F16 accepts d = 48
+    operands[1].encoding = llmp::format::Encoding::kF16;
+    operands[1].layout = llmp::format::Layout::kDense;
+    operands[2].encoding = llmp::format::Encoding::kF16;
+    operands[2].layout = llmp::format::Layout::kDense;
+    EXPECT_TRUE(capability->accepts(query));
+
+    std::vector<ex::OperandFormat> operands_with_out(operands.begin(), operands.end());
+    operands_with_out.push_back(
+        ex::OperandFormat{.operand = ex::kOutputOperand, .ne = {d * heads, t, 1, 1}});
+    const ex::CapabilityQuery query_with_out{
+        .operands = operands_with_out, .arch = 121, .params = std::as_bytes(std::span(&params, 1))};
+    EXPECT_TRUE(capability->accepts(query_with_out));
+
+    operands_with_out.back().ne[0] += 1;
+    const ex::CapabilityQuery query_bad_out{
+        .operands = operands_with_out, .arch = 121, .params = std::as_bytes(std::span(&params, 1))};
+    EXPECT_FALSE(capability->accepts(query_bad_out));
+
+    // Rejects non-finite scale and softcap, accepts sparse_any
+    auto bad_params = params;
+    bad_params.attn.scale = std::numeric_limits<float>::infinity();
+    EXPECT_FALSE(capability->accepts(ex::CapabilityQuery{
+        .operands = operands, .arch = 121, .params = std::as_bytes(std::span(&bad_params, 1))}));
+    bad_params = params;
+    bad_params.attn.softcap = 1.0F;
+    EXPECT_FALSE(capability->accepts(ex::CapabilityQuery{
+        .operands = operands, .arch = 121, .params = std::as_bytes(std::span(&bad_params, 1))}));
+    bad_params = params;
+    bad_params.attn.sparse_any = true;
+    EXPECT_TRUE(capability->accepts(ex::CapabilityQuery{
+        .operands = operands, .arch = 121, .params = std::as_bytes(std::span(&bad_params, 1))}));
+
+    // Rejects cells != n_blocks * ratio
+    operands[1].ne[1] = 124;
+    operands[2].ne[1] = 124;
+    EXPECT_FALSE(capability->accepts(query));
+    operands[1].ne[1] = 128;
+    operands[2].ne[1] = 128;
+
+    // Rejects mismatched K/V cache row strides or unaligned cache rows
+    operands[1].memory =
+        ex::OperandMemory{.nb = {2, d * kv * 2, d * 2, d * kv * 2 * 128}, .root_alignment = 256};
+    operands[2].memory = operands[1].memory;
+    EXPECT_TRUE(capability->accepts(query));
+    operands[2].memory->nb[1] += 2;
+    EXPECT_FALSE(capability->accepts(query));
+    operands[2].memory = operands[1].memory;
+    operands[1].memory->view_offset = 2;
+    EXPECT_FALSE(capability->accepts(query));
   }
 }
 

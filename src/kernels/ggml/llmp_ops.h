@@ -1109,17 +1109,18 @@ constexpr std::int64_t QsaAttnShares(std::int64_t t, std::int64_t kv_heads, std:
 }
 // A share's partial result: each query head's running max and sum, then its
 // unnormalized output (F32).
-constexpr std::uint64_t QsaAttnPartial(std::int64_t group) {
-  return static_cast<std::uint64_t>(group) * (2 + kQsaAttnHead) * 4;
+constexpr std::uint64_t QsaAttnPartial(std::int64_t group, std::int64_t d = kQsaAttnHead) {
+  return static_cast<std::uint64_t>(group) * (2 + static_cast<std::uint64_t>(d)) * 4;
 }
 ggml_tensor* QsaTopK(ggml_context* context, ggml_tensor* q, ggml_tensor* blocks,
                      ggml_tensor* positions, ggml_tensor* pool, std::int64_t n_blocks,
                      std::int64_t width, std::int64_t ratio);
-// `q` F32 [256, heads, t] (llmp.qsa.prep's), `k` and `v` F16 [256 ·
+// `q` F32 [d, heads, t] (llmp.qsa.prep's), `k` and `v` F16 or Q8_0 [d ·
 // kv_heads, cells] (the caches, as their set_rows nodes, with equal
-// 16-byte-aligned row strides), `cells` a
-// llmp.qsa.topk node: F32 [256 · heads, t]. At most 16 query heads per KV
-// head. Draws scratch past one share per token's head (PlanQsaAttn).
+// row strides), `cells` a llmp.qsa.topk node: F32 [d · heads, t].
+// Any checked positive head width d (d % 32 == 0 when K/V are Q8_0) and
+// positive integral GQA ratio (heads % kv_heads == 0). Draws scratch past
+// one share per token's head (PlanQsaAttn).
 ggml_tensor* QsaAttn(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
                      ggml_tensor* cells, float scale);
 std::expected<void, KernelFailure> CheckQsaPool(const ggml_tensor* node);

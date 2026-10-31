@@ -2769,19 +2769,27 @@ std::expected<void, KernelFailure> CheckQsaTopK(const ggml_tensor* node) {
 }
 
 std::uint64_t PlanQsaAttn(const ggml_tensor* node) {
+  const std::int64_t d = (node != nullptr && node->src[0] != nullptr) ? node->src[0]->ne[0] : 0;
   const std::int64_t heads = LlmpOpInt(node, 0);
   const std::int64_t kv_heads = LlmpOpInt(node, 1);
   const std::int64_t t = LlmpOpInt(node, 2);
   const std::int64_t row = LlmpOpInt(node, 3);
-  if (kv_heads < 1 || heads < 1 || t < 1 || row < 16) {
+  if (d < 1 || kv_heads < 1 || heads < 1 || heads % kv_heads != 0 || t < 1 || row < 16) {
     return 0;
   }
   const std::int64_t shares = QsaAttnShares(t, kv_heads, row);
   if (shares <= 1) {
     return 0;
   }
-  return QsaTopKLayout::Align(static_cast<std::uint64_t>(t * kv_heads * shares) *
-                              QsaAttnPartial(heads / kv_heads));
+  std::uint64_t prod = 0;
+  if (__builtin_mul_overflow(static_cast<std::uint64_t>(t), static_cast<std::uint64_t>(kv_heads),
+                             &prod) ||
+      __builtin_mul_overflow(prod, static_cast<std::uint64_t>(shares), &prod) ||
+      __builtin_mul_overflow(prod, QsaAttnPartial(heads / kv_heads, d), &prod) ||
+      prod > std::numeric_limits<std::uint64_t>::max() - 255) {
+    return 0;
+  }
+  return QsaTopKLayout::Align(prod);
 }
 
 std::expected<void, KernelFailure> CheckQsaAttn(const ggml_tensor* node) {
@@ -2797,27 +2805,44 @@ std::expected<void, KernelFailure> CheckQsaAttn(const ggml_tensor* node) {
   const std::int64_t t = LlmpOpInt(node, 2);
   const std::int64_t row = LlmpOpInt(node, 3);
   const float scale = LlmpOpFloat(node, 4);
-  constexpr std::int64_t d = kQsaAttnHead;
-  if (heads < 1 || kv_heads < 1 || heads % kv_heads != 0 || heads / kv_heads > 16 || t < 1 ||
-      row < 16 || row % 16 != 0 || !std::isfinite(scale) ||
-      std::cmp_greater(t * kv_heads * QsaAttnShares(t, kv_heads, row), kInt32Max)) {
-    return Rejected(
-        "whole groups of at most 16 query heads a KV head, rows of whole 16-cell gathers");
+  const std::int64_t d = q->ne[0];
+  if (d < 1 || std::cmp_greater(d, kInt32Max) || heads < 1 || kv_heads < 1 ||
+      heads % kv_heads != 0 || t < 1 || row < 16 || row % 16 != 0 || !std::isfinite(scale)) {
+    return Rejected("invalid QSA attention dimensions or non-finite scale");
   }
-  if (!IsF32(q) || !Shaped(q, d, heads, t) || !Packed(q) || !Aligned(q, 16)) {
-    return Rejected("F32 queries [256, heads, t], packed");
+  if (k->type == GGML_TYPE_Q8_0 && d % 32 != 0) {
+    return Rejected("Q8_0 KV cache head width must be a multiple of 32");
+  }
+  const std::int64_t shares = QsaAttnShares(t, kv_heads, row);
+  std::int64_t check_prod = 0;
+  if (__builtin_mul_overflow(d, heads, &check_prod) || std::cmp_greater(check_prod, kInt32Max) ||
+      __builtin_mul_overflow(d, kv_heads, &check_prod) || std::cmp_greater(check_prod, kInt32Max) ||
+      __builtin_mul_overflow(t, heads, &check_prod) || std::cmp_greater(check_prod, kInt32Max) ||
+      __builtin_mul_overflow(t, kv_heads, &check_prod) ||
+      __builtin_mul_overflow(check_prod, shares, &check_prod) ||
+      std::cmp_greater(check_prod, kInt32Max) || __builtin_mul_overflow(t, heads, &check_prod) ||
+      __builtin_mul_overflow(check_prod, shares, &check_prod) ||
+      std::cmp_greater(check_prod, kInt32Max)) {
+    return Rejected("QSA attention dimensions exceed grid or 32-bit limits");
+  }
+  if (shares > 1 && PlanQsaAttn(node) == 0) {
+    return Rejected("QSA attention partial scratch overflow");
+  }
+  const bool legacy_mma = d == kQsaAttnHead && heads / kv_heads <= 16;
+  if (!IsF32(q) || !Shaped(q, d, heads, t) || !Packed(q) || !Aligned(q, legacy_mma ? 16 : 4)) {
+    return Rejected("F32 queries [d, heads, t], packed and aligned");
   }
   const bool q8 = k->type == GGML_TYPE_Q8_0;
   const std::size_t unit = ggml_type_size(k->type);
   const std::size_t row_bytes = ggml_row_size(k->type, d * kv_heads);
-  const std::size_t align = q8 ? 2 : 16;
+  const std::size_t align = q8 ? 2 : (legacy_mma ? 16 : 2);
   for (const ggml_tensor* cache : {k, v}) {
     if (cache->type != k->type || (cache->type != GGML_TYPE_F16 && cache->type != GGML_TYPE_Q8_0) ||
         cache->ne[0] != d * kv_heads || cache->ne[1] < 1 || cache->ne[2] != 1 ||
         cache->ne[3] != 1 || cache->nb[0] != unit || cache->nb[1] < row_bytes ||
         cache->nb[1] % align != 0 || !Aligned(cache, align) ||
         std::cmp_greater(cache->ne[1], kInt32Max)) {
-      return Rejected("F16 or Q8_0 caches [256 · kv heads, cells], rows aligned");
+      return Rejected("F16 or Q8_0 caches [d · kv heads, cells], rows aligned");
     }
   }
   if (k->nb[1] != v->nb[1]) {
@@ -2825,8 +2850,8 @@ std::expected<void, KernelFailure> CheckQsaAttn(const ggml_tensor* node) {
   }
   if (k->ne[1] != v->ne[1] || cells->type != GGML_TYPE_I32 || !Shaped(cells, row, t, 1) ||
       !Packed(cells) || !Aligned(cells, 16) || !IsF32(node) || !Shaped(node, d * heads, t, 1) ||
-      !Aligned(node, 8)) {
-    return Rejected("I32 cells [row, t] into an F32 output [256 · heads, t]");
+      !Packed(node) || !Aligned(node, legacy_mma ? 8 : 4)) {
+    return Rejected("I32 cells [row, t] into an F32 output [d · heads, t]");
   }
   if (AnyEmpty({node, q, k, v, cells}) || !AllSane({node, q, k, v, cells}) ||
       !AllCurrent({node, q, k, v, cells})) {

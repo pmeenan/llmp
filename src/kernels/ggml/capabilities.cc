@@ -2564,29 +2564,78 @@ bool AcceptsQsaPoolStreaming(const ex::CapabilityQuery& q) {
          blocks->ne[1] >= cells / p->ratio && blocks->ne[1] <= INT32_MAX && blocks->ne[2] == 1 &&
          blocks->ne[3] == 1 && norm->ne == std::array<std::uint64_t, 4>{d, 1, 1, 1};
 }
-// llmp.qsa.topk and llmp.qsa.attn: 256-wide heads at most 16 to a KV head,
-// arbitrary positive indexer dimensions/heads, the selection within its tiles.
+// llmp.qsa.topk and llmp.qsa.attn: checked positive head dimensions and GQA
+// ratios, selection within its tiles.
 bool AcceptsQsaAttention(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::BlockSparseAttnParams>(q);
   const ex::OperandFormat* k_op = Operand(q, 1);
   const ex::OperandFormat* v_op = Operand(q, 2);
-  if (!Built(q) || !p || !Has(q, 8) || p->attn.softcap != 0.0F || p->attn.max_bias != 0.0F ||
-      p->attn.window != 0 || p->attn.sinks || !k_op || !v_op || k_op->encoding != v_op->encoding ||
-      k_op->layout != v_op->layout ||
+  if (!Built(q) || !p || !Has(q, 8) || !std::isfinite(p->attn.scale) || p->attn.softcap != 0.0F ||
+      p->attn.max_bias != 0.0F || p->attn.window != 0 || p->attn.sinks || !k_op || !v_op ||
+      k_op->encoding != v_op->encoding || k_op->layout != v_op->layout ||
       (k_op->encoding == Encoding::kF16 && k_op->layout != Layout::kDense) ||
       (k_op->encoding == Encoding::kQ8_0 && k_op->layout != Layout::kGgmlBlocks))
     return false;
+  const std::uint64_t d = Ne(q, 0, 0);
   const std::uint64_t heads = Ne(q, 0, 1);
+  const std::uint64_t t = Ne(q, 0, 2);
   const std::uint64_t kv = Ne(q, 1, 2);
-  const QsaTopKLayout layout{.t = static_cast<std::int64_t>(Ne(q, 0, 2)),
+  if (d < 1 || d > static_cast<std::uint64_t>(INT32_MAX) || kv < 1 || heads < 1 || heads % kv != 0)
+    return false;
+  if (k_op->encoding == Encoding::kQ8_0 && d % 32 != 0) return false;
+  const bool legacy_mma = d == static_cast<std::uint64_t>(kQsaAttnHead) && heads / kv <= 16;
+  if (d > static_cast<std::uint64_t>(INT32_MAX) / heads ||
+      d > static_cast<std::uint64_t>(INT32_MAX) / kv)
+    return false;
+  const std::uint64_t row = static_cast<std::uint64_t>(QsaTopKRow(p->width));
+  const std::uint64_t shares = static_cast<std::uint64_t>(QsaAttnShares(
+      static_cast<std::int64_t>(t), static_cast<std::int64_t>(kv), static_cast<std::int64_t>(row)));
+  if (t < 1 || heads > static_cast<std::uint64_t>(INT32_MAX) / t ||
+      shares > static_cast<std::uint64_t>(INT32_MAX) / (t * heads))
+    return false;
+  if (shares > 1) {
+    std::uint64_t prod = 0;
+    if (__builtin_mul_overflow(t, kv, &prod) || __builtin_mul_overflow(prod, shares, &prod) ||
+        __builtin_mul_overflow(
+            prod,
+            QsaAttnPartial(static_cast<std::int64_t>(heads / kv), static_cast<std::int64_t>(d)),
+            &prod) ||
+        prod > std::numeric_limits<std::uint64_t>::max() - 255)
+      return false;
+  }
+  const QsaTopKLayout layout{.t = static_cast<std::int64_t>(t),
                              .n_blocks = static_cast<std::int64_t>(Ne(q, 4, 1)),
                              .width = static_cast<std::int64_t>(p->width),
                              .ratio = static_cast<std::int64_t>(p->ratio),
                              .d = static_cast<std::int64_t>(Ne(q, 3, 0)),
                              .heads = static_cast<std::int64_t>(Ne(q, 3, 1))};
-  return Ne(q, 0, 0) == static_cast<std::uint64_t>(kQsaAttnHead) && kv >= 1 && heads % kv == 0 &&
-         heads / kv <= 16 && layout.valid() &&
-         ShapedOperand(q, 3, {Ne(q, 3, 0), Ne(q, 3, 1), Ne(q, 0, 2), 1}) &&
+  if (!layout.valid()) return false;
+  if (!ShapedOperand(q, 0, {d, heads, t, 1}) || !NativePacked(*Operand(q, 0), 4) ||
+      !KnownAligned(*Operand(q, 0), legacy_mma ? 16 : 4))
+    return false;
+  const auto* out = Operand(q, kOut);
+  if (out && (!ShapedOperand(q, kOut, {d * heads, t, 1, 1}) || !NativePacked(*out, 4) ||
+              !KnownAligned(*out, legacy_mma ? 8 : 4)))
+    return false;
+  const std::uint64_t cells = Ne(q, 1, 1);
+  if (Ne(q, 1, 0) != d || Ne(q, 2, 0) != d || cells < 1 || cells != Ne(q, 2, 1) ||
+      cells != Ne(q, 4, 1) * p->ratio || cells > static_cast<std::uint64_t>(INT32_MAX) ||
+      Ne(q, 1, 2) != kv || Ne(q, 2, 2) != kv || Ne(q, 1, 3) != 1 || Ne(q, 2, 3) != 1)
+    return false;
+  const std::uint64_t cache_align = (legacy_mma && k_op->encoding == Encoding::kF16) ? 16 : 2;
+  if (!KnownAligned(*k_op, cache_align) || !KnownAligned(*v_op, cache_align)) return false;
+  const std::uint64_t unit = k_op->encoding == Encoding::kQ8_0 ? 34 : 2;
+  const std::uint64_t head_bytes = k_op->encoding == Encoding::kQ8_0 ? (d / 32) * 34 : d * 2;
+  for (const ex::OperandFormat* cache : {k_op, v_op}) {
+    if (!cache->memory) continue;
+    if (cache->memory->view_offset != 0 || cache->memory->nb[0] != unit ||
+        cache->memory->nb[2] != head_bytes || cache->memory->nb[1] < kv * head_bytes ||
+        cache->memory->nb[1] % cache_align != 0 ||
+        cache->memory->nb[1] > static_cast<std::uint64_t>(INT64_MAX))
+      return false;
+  }
+  if (k_op->memory && v_op->memory && k_op->memory->nb[1] != v_op->memory->nb[1]) return false;
+  return ShapedOperand(q, 3, {Ne(q, 3, 0), Ne(q, 3, 1), t, 1}) &&
          ShapedOperand(q, 4, {Ne(q, 3, 0), Ne(q, 4, 1), 1, 1}) && NativePacked(*Operand(q, 3), 4) &&
          NativePacked(*Operand(q, 4), 2) && KnownAligned(*Operand(q, 3), 16) &&
          KnownAligned(*Operand(q, 4), 16);
@@ -3776,9 +3825,8 @@ const std::array kEntries = {
     Entry{kQsaAttentionName,
           Cap(F(FusedKind::kBlockSparseAttention), kQsaAttnRules, &AcceptsQsaAttention, false, {},
               0, {}, 0, kQsaAttentionSteps),
-          "; selectable for the build's SASS architectures: heads of 256, at most 16 a KV head, "
-          "checked positive indexer dimensions and heads, selection within its tiles; lowering "
-          "requires "
+          "; selectable for the build's SASS architectures: checked positive head dimensions and "
+          "integral GQA ratios, selection within its tiles; lowering requires "
           "canonical typed position tables, stores and causal masks"},
     Entry{kQsaGateQuantizeName,
           Cap(F(FusedKind::kHeadGate), kHeadGateRules, &AcceptsHeadGate, true),
