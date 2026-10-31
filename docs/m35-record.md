@@ -1201,6 +1201,16 @@ Implemented M3.5 plan item "Media generation routes: Ming-Image-0.1-Design, Mini
 - **Verified in unit and real checkpoint tests (`tests/unit/video_pipeline_test.cc`):**
   All 9/9 tests in `video_pipeline_test` passed against both synthetic inputs and the archived `inclusionAI/Ming-Image-0.1-Design` and `MiniMaxAI/MiniMax-H3` checkpoints on `/mnt/llm`.
 
+## Concurrent batching, copy-on-fork branches, and throughput-first C2/C4 agent workload schedule (2026-10-31, Spike 56)
+
+Implemented M3.5 plan items "Concurrent requests with continuous batching" and "Throughput-first scheduling of concurrent work, within a starvation bound" (`docs/plan.md` lines 1912–1972; Spike 56; `docs/decisions.md` D-102) ([details](experiments/m35-concurrent-batching-and-fork-scheduler/README.md), prospective protocol `/tmp/protocol-m35-concurrent-batching-and-fork-scheduler.md`, SHA-256 `46735b91a282d85bfa3c41e6d994869460bd46f1a3179acde27974868cb41e70`):
+- **Compatible Group Batching & Starvation-Bounded Aging (`src/scheduler/cohort_schedule.{h,cc}`):**
+  Added `BatchCandidate`, `CompatibleGroupSelection`, and `SelectCompatibleCohortGroup` grouping compatible requests across LLM, prefill-only decision (`Clef`, `Clef-flash`, `Clef-Omni`), and image/video diffusion workloads within `max_batch_size` and `memory_budget_bytes`, with calibrated starvation-bounded aging (`waited_seconds >= starvation_bound_seconds` triggers `aged_preemption = true`) and copy-on-fork leader election (`fork_leader_index`).
+- **Copy-on-Fork Prefix Row Savings & C2/C4 Agent Workload Simulation (`src/scheduler/cohort_schedule.{h,cc}`):**
+  Added `CopyOnForkPlan` and `ComputeCopyOnForkPrefillRows` ($(k - 1) \times \text{prefix\_tokens}$ savings across $k \ge 2$ parallel agent branches), and `SimulateAgentWorkload` comparing legacy unit-count scheduling (`waited >= 1`, `passed >= 12`) against M3.5 throughput-first scheduling (with and without mixed causal waves) on C2 and C4 workloads.
+- **Verified in unit tests (`tests/unit/cohort_schedule_test.cc`):**
+  All 14/14 tests in `cohort_schedule_test` passed on x86-64 native and AArch64 cross.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

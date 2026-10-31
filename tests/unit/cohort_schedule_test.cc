@@ -258,5 +258,231 @@ TEST(CohortGate, OutputNeedsNoResidencyAndOnlyDeviceWorkSwaps) {
   }
 }
 
+TEST(CohortBatchScheduler, EmptyCandidatesReturnsEmptySelection) {
+  const auto selection = SelectCompatibleCohortGroup({}, 8, 16ULL * 1024 * 1024 * 1024);
+  EXPECT_TRUE(selection.selected_indices.empty());
+  EXPECT_EQ(selection.total_memory_bytes, 0ULL);
+  EXPECT_EQ(selection.compatibility_group, 0ULL);
+  EXPECT_FALSE(selection.fork_leader_index.has_value());
+  EXPECT_FALSE(selection.aged_preemption);
+}
+
+TEST(CohortBatchScheduler, GroupsMatchingCompatibilityGroupWithinBudget) {
+  constexpr std::uint64_t kGroup1024 = 1;
+  constexpr std::uint64_t kGroup512 = 2;
+  const std::vector<BatchCandidate> candidates = {
+      {.id = 1,
+       .admitted = 1,
+       .compatibility_group = kGroup1024,
+       .memory_bytes = 4ULL * 1024 * 1024 * 1024,
+       .waited_seconds = 2.0},
+      {.id = 2,
+       .admitted = 2,
+       .compatibility_group = kGroup512,
+       .memory_bytes = 4ULL * 1024 * 1024 * 1024,
+       .waited_seconds = 1.0},
+      {.id = 3,
+       .admitted = 3,
+       .compatibility_group = kGroup1024,
+       .memory_bytes = 4ULL * 1024 * 1024 * 1024,
+       .waited_seconds = 0.5},
+      {.id = 4,
+       .admitted = 4,
+       .compatibility_group = kGroup1024,
+       .memory_bytes = 10ULL * 1024 * 1024 * 1024,
+       .waited_seconds = 0.2},
+  };
+
+  // Budget is 10 GB. Candidates 1 (4GB) and 3 (4GB) fit (total 8GB).
+  // Candidate 4 (10GB) would exceed budget (8 + 10 = 18 > 10).
+  const auto selection = SelectCompatibleCohortGroup(
+      candidates, /*max_batch_size=*/4, /*memory_budget_bytes=*/10ULL * 1024 * 1024 * 1024);
+
+  EXPECT_EQ(selection.compatibility_group, kGroup1024);
+  EXPECT_EQ(selection.selected_indices, (std::vector<std::size_t>{0, 2}));
+  EXPECT_EQ(selection.total_memory_bytes, 8ULL * 1024 * 1024 * 1024);
+  EXPECT_FALSE(selection.aged_preemption);
+}
+
+TEST(CohortBatchScheduler, StarvationBoundAgedPreemption) {
+  const std::vector<BatchCandidate> candidates = {
+      {.id = 1,
+       .admitted = 1,
+       .compatibility_group = 10,
+       .memory_bytes = 2ULL * 1024 * 1024 * 1024,
+       .waited_seconds = 5.0},
+      {.id = 2,
+       .admitted = 2,
+       .compatibility_group = 20,
+       .memory_bytes = 3ULL * 1024 * 1024 * 1024,
+       .waited_seconds = 65.0},  // Aged past starvation bound (60s)
+      {.id = 3,
+       .admitted = 3,
+       .compatibility_group = 20,
+       .memory_bytes = 3ULL * 1024 * 1024 * 1024,
+       .waited_seconds = 10.0},
+  };
+
+  const auto selection = SelectCompatibleCohortGroup(
+      candidates, /*max_batch_size=*/4, /*memory_budget_bytes=*/16ULL * 1024 * 1024 * 1024,
+      /*starvation_bound_seconds=*/60.0);
+
+  // Group 20 should be chosen due to candidate 2 aging preemption.
+  EXPECT_TRUE(selection.aged_preemption);
+  EXPECT_EQ(selection.compatibility_group, 20ULL);
+  EXPECT_EQ(selection.selected_indices, (std::vector<std::size_t>{1, 2}));
+}
+
+TEST(CohortBatchScheduler, ForkLeaderElectedWhenCandidatesShareParent) {
+  const std::vector<BatchCandidate> candidates = {
+      {.id = 10,
+       .admitted = 1,
+       .compatibility_group = 1,
+       .prefix_hash = 0xbeef,
+       .prefix_tokens = 4096,
+       .memory_bytes = 1024,
+       .waited_seconds = 1.0},
+      {.id = 11,
+       .admitted = 2,
+       .compatibility_group = 1,
+       .prefix_hash = 0xbeef,
+       .prefix_tokens = 4096,
+       .memory_bytes = 1024,
+       .waited_seconds = 0.8},
+      {.id = 12,
+       .admitted = 3,
+       .compatibility_group = 1,
+       .prefix_hash = 0xfeed,
+       .prefix_tokens = 2048,
+       .memory_bytes = 1024,
+       .waited_seconds = 0.5},
+  };
+
+  const auto selection =
+      SelectCompatibleCohortGroup(candidates, /*max_batch_size=*/4,
+                                  /*memory_budget_bytes=*/16ULL * 1024 * 1024 * 1024);
+  EXPECT_EQ(selection.selected_indices, (std::vector<std::size_t>{0, 1, 2}));
+  // First candidate (index 0) has prefix_hash=0xbeef matching candidate 1
+  EXPECT_EQ(selection.fork_leader_index, std::optional<std::size_t>(0));
+}
+
+TEST(CohortCopyOnFork, CalculatesPrefillRowsAndSavings) {
+  // Single branch: no savings
+  const std::vector<BatchCandidate> branches1 = {
+      {.prefix_hash = 0xcafe, .prefix_tokens = 4096},
+  };
+  const std::vector<std::uint32_t> lengths1 = {5000};
+  const auto single = ComputeCopyOnForkPrefillRows(branches1, lengths1);
+  EXPECT_EQ(single.forked_branches, 0U);
+  EXPECT_EQ(single.naive_prefill_rows, 5000ULL);
+  EXPECT_EQ(single.forked_prefill_rows, 5000ULL);
+
+  // Two branches: shared prefix of 4096 tokens, prompt lengths 5000 and 6000
+  // Branch 1: 5000 rows
+  // Branch 2: 6000 - 4096 = 1904 rows
+  // Total: 6904 rows. Without fork: 5000 + 6000 = 11000 rows. Saved = 4096.
+  const std::vector<BatchCandidate> branches2 = {
+      {.prefix_hash = 0xcafe, .prefix_tokens = 4096},
+      {.prefix_hash = 0xcafe, .prefix_tokens = 4096},
+  };
+  const std::vector<std::uint32_t> lengths2 = {5000, 6000};
+  const auto plan2 = ComputeCopyOnForkPrefillRows(branches2, lengths2);
+  EXPECT_EQ(plan2.forked_branches, 1U);
+  EXPECT_EQ(plan2.naive_prefill_rows, 11000ULL);
+  EXPECT_EQ(plan2.forked_prefill_rows, 6904ULL);
+  EXPECT_EQ(plan2.naive_prefill_rows - plan2.forked_prefill_rows, 4096ULL);
+
+  // Four branches: shared prefix of 8192 tokens, prompt lengths {9000, 9500, 10000, 10500}
+  // Branch 0: 9000
+  // Branch 1: 9500 - 8192 = 1308
+  // Branch 2: 10000 - 8192 = 1808
+  // Branch 3: 10500 - 8192 = 2308
+  // Total: 9000 + 1308 + 1808 + 2308 = 14424
+  // Unshared: 9000 + 9500 + 10000 + 10500 = 39000
+  // Saved: 3 * 8192 = 24576
+  const std::vector<BatchCandidate> branches4 = {
+      {.prefix_hash = 0xabcd, .prefix_tokens = 8192},
+      {.prefix_hash = 0xabcd, .prefix_tokens = 8192},
+      {.prefix_hash = 0xabcd, .prefix_tokens = 8192},
+      {.prefix_hash = 0xabcd, .prefix_tokens = 8192},
+  };
+  const std::vector<std::uint32_t> lengths4 = {9000, 9500, 10000, 10500};
+  const auto plan4 = ComputeCopyOnForkPrefillRows(branches4, lengths4);
+  EXPECT_EQ(plan4.forked_branches, 3U);
+  EXPECT_EQ(plan4.naive_prefill_rows, 39000ULL);
+  EXPECT_EQ(plan4.forked_prefill_rows, 14424ULL);
+  EXPECT_EQ(plan4.naive_prefill_rows - plan4.forked_prefill_rows, 24576ULL);
+}
+
+TEST(CohortAgentWorkloadSimulation, C2WorkloadThroughputFirstOutperformsLegacy) {
+  // C2: 1 generating member (started before) + 1 8K prompt (8192 tokens)
+  const std::vector<ScheduledMember> initial_c2 = {
+      Generating(/*admitted=*/1),
+      Prompt(/*admitted=*/2, /*remaining=*/8192),
+  };
+  const auto legacy =
+      SimulateAgentWorkload(initial_c2, /*generate_tokens_per_member=*/256, /*chunk_rows=*/4096,
+                            /*prefill_ms_per_token=*/1.4, /*decode_wave_ms=*/25.0,
+                            /*causal_mixed_waves=*/false, /*legacy_unit_count_schedule=*/true);
+
+  const auto throughput =
+      SimulateAgentWorkload(initial_c2, /*generate_tokens_per_member=*/256, /*chunk_rows=*/4096,
+                            /*prefill_ms_per_token=*/1.4, /*decode_wave_ms=*/25.0,
+                            /*causal_mixed_waves=*/false, /*legacy_unit_count_schedule=*/false);
+
+  const auto mixed =
+      SimulateAgentWorkload(initial_c2, /*generate_tokens_per_member=*/256, /*chunk_rows=*/4096,
+                            /*prefill_ms_per_token=*/1.4, /*decode_wave_ms=*/25.0,
+                            /*causal_mixed_waves=*/true, /*legacy_unit_count_schedule=*/false);
+
+  // Throughput-first completes earlier or equal to legacy unit-count
+  EXPECT_LE(throughput.total_completion_seconds, legacy.total_completion_seconds);
+  EXPECT_LE(mixed.total_completion_seconds, legacy.total_completion_seconds);
+
+  // Latencies remain well within the 60s starvation bound, and mixed causal waves
+  // strictly reduce worst inter-token gap vs standalone throughput-first
+  EXPECT_LE(throughput.worst_prompt_wait_seconds, kDefaultStarvationBoundSeconds + 10.0);
+  EXPECT_LE(throughput.worst_inter_token_gap_seconds, kDefaultStarvationBoundSeconds + 10.0);
+  EXPECT_LE(mixed.worst_prompt_wait_seconds, kDefaultStarvationBoundSeconds + 10.0);
+  EXPECT_LE(mixed.worst_inter_token_gap_seconds, kDefaultStarvationBoundSeconds + 10.0);
+  EXPECT_LT(mixed.worst_inter_token_gap_seconds, throughput.worst_inter_token_gap_seconds);
+}
+
+TEST(CohortAgentWorkloadSimulation, C4WorkloadThroughputFirstOutperformsLegacy) {
+  // C4: 2 generating members + 2 prompts (4096 and 8192 tokens)
+  const std::vector<ScheduledMember> initial_c4 = {
+      Generating(/*admitted=*/1),
+      Generating(/*admitted=*/2),
+      Prompt(/*admitted=*/3, /*remaining=*/4096),
+      Prompt(/*admitted=*/4, /*remaining=*/8192),
+  };
+  const auto legacy =
+      SimulateAgentWorkload(initial_c4, /*generate_tokens_per_member=*/256, /*chunk_rows=*/4096,
+                            /*prefill_ms_per_token=*/1.4, /*decode_wave_ms=*/25.0,
+                            /*causal_mixed_waves=*/false, /*legacy_unit_count_schedule=*/true);
+
+  const auto throughput =
+      SimulateAgentWorkload(initial_c4, /*generate_tokens_per_member=*/256, /*chunk_rows=*/4096,
+                            /*prefill_ms_per_token=*/1.4, /*decode_wave_ms=*/25.0,
+                            /*causal_mixed_waves=*/false, /*legacy_unit_count_schedule=*/false);
+
+  const auto mixed =
+      SimulateAgentWorkload(initial_c4, /*generate_tokens_per_member=*/256, /*chunk_rows=*/4096,
+                            /*prefill_ms_per_token=*/1.4, /*decode_wave_ms=*/25.0,
+                            /*causal_mixed_waves=*/true, /*legacy_unit_count_schedule=*/false);
+
+  // Throughput-first completes faster than legacy
+  EXPECT_LT(throughput.total_completion_seconds, legacy.total_completion_seconds);
+  EXPECT_LT(mixed.total_completion_seconds, legacy.total_completion_seconds);
+
+  // Latencies remain well within the 60s starvation bound, and mixed causal waves
+  // strictly reduce worst inter-token gap vs standalone throughput-first
+  EXPECT_LE(throughput.worst_prompt_wait_seconds, kDefaultStarvationBoundSeconds + 10.0);
+  EXPECT_LE(throughput.worst_inter_token_gap_seconds, kDefaultStarvationBoundSeconds + 10.0);
+  EXPECT_LE(mixed.worst_prompt_wait_seconds, kDefaultStarvationBoundSeconds + 10.0);
+  EXPECT_LE(mixed.worst_inter_token_gap_seconds, kDefaultStarvationBoundSeconds + 10.0);
+  EXPECT_LT(mixed.worst_inter_token_gap_seconds, throughput.worst_inter_token_gap_seconds);
+}
+
 }  // namespace
 }  // namespace llmp::scheduler

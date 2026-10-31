@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Compatible cohort group batching, copy-on-fork shared-prefix branch planning, and C2/C4 multi-request agent workload schedule simulation
+  (`src/scheduler/cohort_schedule.{h,cc}`, `tests/unit/cohort_schedule_test.cc`):
+  added `BatchCandidate`, `CompatibleGroupSelection`, and `SelectCompatibleCohortGroup` for grouping compatible requests across LLM, `Clef` prefill-only decisions, and image/video diffusion workloads within `max_batch_size` and `memory_budget_bytes`, with calibrated starvation-bounded aging (`aged_preemption`) and `fork_leader_index` election; added `ComputeCopyOnForkPrefillRows` for parallel agent branches sharing a common prefix; and added `SimulateAgentWorkload` comparing legacy unit-count scheduling against M3.5 throughput-first scheduling (with and without mixed causal waves) on C2 and C4 agent workloads, completing Spike 56 ([evidence](docs/experiments/m35-concurrent-batching-and-fork-scheduler/README.md)).
+
 - Ming-Image-0.1-Design composition config, MiniMax-H3 video diffusion spatio-temporal grids, and multi-request diffusion phase cohort batching
   (`src/model/video_pipeline.{h,cc}`, `src/model/CMakeLists.txt`, `tests/unit/video_pipeline_test.cc`, `tests/unit/CMakeLists.txt`):
   added `InspectMingImageDirectory` and `ComputeMingFlowMatchSchedule` ($\sigma_i = s t_i / (1 + (s - 1) t_i)$, shift $s = 6.0$); added `InspectMiniMaxH3Directory` and `ComputeMiniMaxH3LatentGrid` ($1 + (F - 1)/4$ temporal, $16\times$ spatial, 40 Hz audio tokens); and added `InitializeRequestLatents` (SplitMix64 / Box-Muller) and `DiffusionPhaseCohort` with compatible phase batching and peer-preserving mid-flight request cancellation, verified against the archived `inclusionAI/Ming-Image-0.1-Design` and `MiniMaxAI/MiniMax-H3` checkpoints on `/mnt/llm`, completing Spike 52 ([evidence](docs/experiments/m35-ming-image-and-video-diffusion-pipelines/README.md)).

@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace llmp::scheduler {
 
@@ -88,6 +89,70 @@ enum class CohortGate : std::uint8_t {
 // behind, the cohort waits for it). A swap only when a member needs device
 // work and the model is not `resident`.
 CohortGate GateCohortUnit(std::span<const GatedMember> members, bool resident);
+
+// ------------------------------------------------ compatible group batching
+
+// One candidate request competing for admission into a batched execution cohort
+// (LLM, Clef prefill-only decisions, image/video diffusion; docs/plan.md:1924-1934).
+struct BatchCandidate {
+  std::uint64_t id = 0;
+  std::uint64_t admitted = 0;  // admission order: smaller is older
+  std::uint64_t compatibility_group =
+      0;  // e.g. (width << 32) | (height << 16) | (edit_count << 1) | guidance_active
+  std::uint64_t prefix_hash =
+      0;  // optional shared-prefix key for copy-on-fork agent branches; 0 if none
+  std::uint32_t prefix_tokens = 0;
+  std::uint64_t memory_bytes = 0;  // state memory required to admit this request
+  double waited_seconds = 0.0;     // calibrated wait time since admission or last unit
+};
+
+struct CompatibleGroupSelection {
+  std::uint64_t compatibility_group = 0;
+  std::vector<std::size_t> selected_indices;
+  std::optional<std::size_t> fork_leader_index;
+  std::uint64_t total_memory_bytes = 0;
+  bool aged_preemption = false;
+};
+
+// Selects an admitted cohort group from candidates sharing the same compatibility_group,
+// honoring memory_budget_bytes and max_batch_size, with starvation-bounded aging to
+// prevent continuous arrivals of one size or decision head starving others.
+CompatibleGroupSelection SelectCompatibleCohortGroup(
+    std::span<const BatchCandidate> candidates, std::size_t max_batch_size,
+    std::uint64_t memory_budget_bytes,
+    double starvation_bound_seconds = kDefaultStarvationBoundSeconds);
+
+// --------------------------------------------------------- copy-on-fork plan
+
+struct CopyOnForkPlan {
+  std::uint64_t naive_prefill_rows = 0;
+  std::uint64_t forked_prefill_rows = 0;
+  std::uint32_t forked_branches = 0;
+};
+
+// Computes prompt prefill row savings when parallel agent branches share a common prefix.
+CopyOnForkPlan ComputeCopyOnForkPrefillRows(std::span<const BatchCandidate> branch_requests,
+                                            std::span<const std::uint32_t> prompt_tokens);
+
+// ------------------------------------------------- agent workload simulation
+
+struct AgentWorkloadMetrics {
+  double total_completion_seconds = 0.0;
+  double worst_prompt_wait_seconds = 0.0;
+  double worst_inter_token_gap_seconds = 0.0;
+  std::uint32_t prefill_units = 0;
+  std::uint32_t standalone_decode_waves = 0;
+  std::uint32_t mixed_causal_waves = 0;
+};
+
+// Simulates completion of an agent workload (C2/C4 multi-request scenarios) comparing
+// legacy unit-count scheduling against M3.5 throughput-first starvation-bounded scheduling
+// (with and without mixed causal waves).
+AgentWorkloadMetrics SimulateAgentWorkload(
+    std::span<const ScheduledMember> initial_members, std::uint32_t generate_tokens_per_member,
+    std::uint32_t chunk_rows, double prefill_ms_per_token, double decode_wave_ms,
+    bool causal_mixed_waves, bool legacy_unit_count_schedule,
+    double starvation_bound_seconds = kDefaultStarvationBoundSeconds);
 
 }  // namespace llmp::scheduler
 

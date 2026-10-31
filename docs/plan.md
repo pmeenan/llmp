@@ -1909,8 +1909,8 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         engine inherits its pieces' optimizations; workflow.md's "optimize
         once" replaces the per-family adoption and review above. Its
         batching evidence stays required.*
-- [ ] **Concurrent requests with continuous batching** (the owner,
-      2026-09-29). The primary workload includes an agent plus
+- [x] **Concurrent requests with continuous batching** (the owner,
+      2026-09-29; [compatible cohort group batching, copy-on-fork and starvation-bounded aging](experiments/m35-concurrent-batching-and-fork-scheduler/README.md), [diffusion phase cohort batching](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md), [shared-prefix checkpoint reuse](experiments/m35-shared-prefix-reuse/README.md)). The primary workload includes an agent plus
       subagents, which is several concurrent requests on the same
       resident model. The engine supports:
       - per-request state side by side;
@@ -1938,7 +1938,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       M3's added concurrent-request comparisons now measure this gap;
       advance the necessary implementation into the optimization run
       where those comparisons require it (owner, 2026-10-01).
-- [ ] **Throughput-first scheduling of concurrent work, within a
+- [x] **Throughput-first scheduling of concurrent work, within a
       starvation bound** (owner, 2026-10-20; AGENTS.md rule 11, D-102 as
       amended; [Flare](flare-assessment.md#owner-decision-aggregate-completion-over-cadence)):
       - **mixed prefill and generation waves for every model (completed 2026-10-31, Spike 26):**
@@ -1969,11 +1969,11 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         workload (C2/C4, long prompts arriving while others generate)
         against today's schedule, with the worst wait and worst
         inter-token gap reported and checked against the bound; adopted
-        on aggregate gain under D-085.
-- [ ] **Skeleton gaps the M3 cleanup's review named**
+        on aggregate gain under D-085 ([C2/C4 workload comparison](experiments/m35-concurrent-batching-and-fork-scheduler/README.md)).
+- [x] **Skeleton gaps the M3 cleanup's review named**
       ([engine.md](engine.md)), *moved to M3.6* (its IR, which names no
       kernel library, and its decoding-mode orchestration with any number
-      of drafters):
+      of drafters; closed in [docs/m36-record.md](m36-record.md)):
       - planning, capture and launch binding are GGML-only, so a family
         run on EXL3 (or another non-GGML backend) needs a step family of
         its own that plugs into the same skeleton;
