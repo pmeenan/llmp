@@ -62,12 +62,13 @@ constexpr std::size_t kDecoderCount = static_cast<std::size_t>(DecoderId::kCount
 constexpr std::array<Encoding, kDecoderCount> kEncodings = {
     Encoding::kBF16,  Encoding::kF16,    Encoding::kQ8_0,  Encoding::kNvfp4, Encoding::kNvfp4,
     Encoding::kNvfp4, Encoding::kNvfp4,  Encoding::kMxfp8, Encoding::kMxfp8, Encoding::kMxfp4,
-    Encoding::kMxfp4, Encoding::kAffine, Encoding::kQ1_0,  Encoding::kIQ1_M};
+    Encoding::kMxfp4, Encoding::kAffine, Encoding::kQ1_0,  Encoding::kIQ1_M, Encoding::kFp8Scaled};
 constexpr std::array<Layout, kDecoderCount> kLayouts = {
-    Layout::kDense,      Layout::kDense,          Layout::kGgmlBlocks,      Layout::kSplit,
-    Layout::kScaleAtoms, Layout::kRowInterleaved, Layout::kGgmlNvfp4Blocks, Layout::kSplit,
-    Layout::kScaleAtoms, Layout::kSplit,          Layout::kScaleAtoms,      Layout::kSplit,
-    Layout::kGgmlBlocks, Layout::kGgmlBlocks};
+    Layout::kDense,           Layout::kDense,      Layout::kGgmlBlocks,
+    Layout::kSplit,           Layout::kScaleAtoms, Layout::kRowInterleaved,
+    Layout::kGgmlNvfp4Blocks, Layout::kSplit,      Layout::kScaleAtoms,
+    Layout::kSplit,           Layout::kScaleAtoms, Layout::kSplit,
+    Layout::kGgmlBlocks,      Layout::kGgmlBlocks, Layout::kSplit};
 constexpr std::array<Encoding, 1> kF32 = {Encoding::kF32};
 constexpr std::array<Encoding, 1> kI32 = {Encoding::kI32};
 constexpr std::array<Layout, 1> kDense = {Layout::kDense};
@@ -140,6 +141,9 @@ bool Accepts(const execution::CapabilityQuery& q) {
            o.params.scale == format::AffineScale::kF16 ||
            o.params.scale == format::AffineScale::kF32) &&
           (q.k == 0 || q.k % o.params.group == 0)))
+      return false;
+    if (o.encoding == Encoding::kFp8Scaled &&
+        (o.params.tensor_scale || (o.params.block_rows == 0) != (o.params.block_cols == 0)))
       return false;
     if (o.operand >= execution::kOutputOperand &&
         (o.encoding != Encoding::kF32 || o.layout != Layout::kDense || !Packed(o, 4)))

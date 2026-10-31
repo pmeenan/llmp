@@ -661,8 +661,12 @@ D-122).
         cuBLAS rung for any GGML type without a tile kernel. The
         [packed IQ1_M/Q1_0 spike](experiments/m35-u7d-onebit/README.md)
         adds shared on-chip decoder coverage (70 focused tests pass on Spark B);
-        transient prefill expansion is a separate follow-up. An FP8 E4M3 block-scaled product for the
-        DeepSeek and Qwen FP8 safetensors U3b imports. The
+        transient prefill expansion is a separate follow-up. The
+        [block-scaled FP8 E4M3 spike](experiments/m35-fp8-scaled/README.md)
+        adds shared on-chip `fp8_scaled.split` decode products (`vector`,
+        `vector_glu`, `matrix`, `matrix_fma`, `grouped`, `rows`) for the
+        DeepSeek and Qwen FP8 safetensors U3b imports (80 focused CPU/GPU
+        tests pass on Spark; no checkpoint quality or model-speed claim). The
         [EXL3 MCG 2/3-bit spike](experiments/m35-exl3-lowbits/README.md)
         is complete (2026-10-30): shared packed GEMM, multi-GEMM, GEMV and
         reconstruction, with actual per-rate occupancy and unchanged frozen

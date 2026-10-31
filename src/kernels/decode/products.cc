@@ -64,6 +64,8 @@ constexpr std::array<DecoderRow, static_cast<std::size_t>(DecoderId::kCount)> kD
      "f16", 2},
     {DecoderId::kIq1MBlocks, Encoding::kIQ1_M, Layout::kGgmlBlocks, "iq1_m.ggml_blocks", kIq1MBlock,
      "f32", 2},
+    {DecoderId::kFp8ScaledSplit, Encoding::kFp8Scaled, Layout::kSplit, "fp8_scaled.split", kSegment,
+     "bf16", 16},
 }};
 
 constexpr bool InIdOrder() {
@@ -125,6 +127,14 @@ Status CheckRows(const float* x, std::uint64_t rows, std::uint64_t x_stride, std
 }  // namespace
 
 std::optional<DecoderId> DecoderOf(const format::TensorFormat& format) {
+  if (format.encoding == Encoding::kFp8Scaled) {
+    if (format.params.tensor_scale || format.params.block_rows == 0 ||
+        format.params.block_cols == 0) {
+      return std::nullopt;
+    }
+    if (format.layout == Layout::kSplit) return DecoderId::kFp8ScaledSplit;
+    return std::nullopt;
+  }
   for (const DecoderRow& row : kDecoders) {
     if (row.encoding == format.encoding && row.layout == format.layout) {
       return row.id;
@@ -234,13 +244,23 @@ std::expected<Operand, std::string> OperandOf(const Weight& weight) {
     const std::uint64_t scale_elem_bytes = f.params.scale == format::AffineScale::kF32 ? 4 : 2;
     op.scale_row_bytes = static_cast<std::uint32_t>(groups * scale_elem_bytes);
   }
+  if (f.encoding == Encoding::kFp8Scaled) {
+    op.rows_per_scale = static_cast<std::uint32_t>(n / f.stacked);
+    op.scale_row_bytes = f.params.block_rows;
+    op.pad = f.params.block_cols;
+  }
   // The decoder's loads: the table's alignment of the codes, but 16 bytes
   // for 8-bit affine codes (AffineSplit loads a segment's 16 codes at once,
   // 4-bit codes 8 bytes); scales (and an affine bias of the scale's type)
   // at their element's size, F32 scales 4 bytes; zero points are bytes.
   const bool affine = f.encoding == Encoding::kAffine;
   const std::uint64_t code_align = affine && f.params.bits == 8 ? 16 : d.align;
-  const std::uint64_t scale_align = affine && f.params.scale == format::AffineScale::kF32 ? 4 : 2;
+  const std::uint64_t scale_align =
+      f.encoding == Encoding::kFp8Scaled
+          ? alignof(float)
+          : (affine && f.params.scale == format::AffineScale::kF32
+                 ? 4
+                 : (affine ? 2 : (f.layout == Layout::kScaleAtoms ? 16 : 1)));
   const std::uint64_t bias_align = affine && f.params.zero_point ? 1 : scale_align;
   if (!Aligned(op.data, code_align) || op.row_bytes % code_align != 0 ||
       (op.scales != nullptr && !Aligned(op.scales, scale_align)) ||

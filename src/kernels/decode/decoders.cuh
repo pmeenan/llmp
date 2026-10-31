@@ -219,6 +219,58 @@ struct Mxfp8Atoms {
   }
 };
 
+__device__ __forceinline__ uint4 Load16(const void* ptr) {
+  return __ldg(reinterpret_cast<const uint4*>(ptr));
+}
+
+__device__ __forceinline__ void UnpackE4m3x4(std::uint32_t w, float s, float* out) {
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    out[i] = E4m3((w >> (8 * i)) & 0xFFU) * s;
+  }
+}
+
+// E4M3 codes [k, n] and F32 block scales [grid_cols, grid_rows, stacked]
+// (Layout::kSplit, Encoding::kFp8Scaled).
+struct Fp8ScaledSplit {
+  static constexpr DecoderId kId = DecoderId::kFp8ScaledSplit;
+  using Mma = __nv_bfloat16;
+
+  __device__ __forceinline__ static void Load(const Operand& p, std::uint32_t row,
+                                              std::uint32_t seg, Values& v) {
+    const uint4 raw = Load16(p.data + static_cast<std::uint64_t>(row) * p.k +
+                             static_cast<std::uint64_t>(seg) * kSegment);
+    const std::uint32_t per_projection = p.rows_per_scale;
+    const std::uint32_t block_rows = p.scale_row_bytes;
+    const std::uint32_t block_cols = p.pad;
+    const std::uint32_t projection = row / per_projection;
+    const std::uint32_t local_row = row % per_projection;
+    const std::uint32_t grid_rows =
+        (per_projection / block_rows) + (per_projection % block_rows != 0U);
+    const std::uint32_t grid_cols = (p.k / block_cols) + (p.k % block_cols != 0U);
+    const std::uint32_t grid_row = projection * grid_rows + (local_row / block_rows);
+    const float* row_scales =
+        reinterpret_cast<const float*>(p.scales) + static_cast<std::uint64_t>(grid_row) * grid_cols;
+    const std::uint32_t col0 = seg * kSegment;
+    if ((block_cols & (kSegment - 1U)) == 0U) {
+      const float s = __ldg(row_scales + (col0 / block_cols));
+      UnpackE4m3x4(raw.x, s, &v[0]);
+      UnpackE4m3x4(raw.y, s, &v[4]);
+      UnpackE4m3x4(raw.z, s, &v[8]);
+      UnpackE4m3x4(raw.w, s, &v[12]);
+    } else {
+      UnpackE4m3x4(raw.x, 1.0f, &v[0]);
+      UnpackE4m3x4(raw.y, 1.0f, &v[4]);
+      UnpackE4m3x4(raw.z, 1.0f, &v[8]);
+      UnpackE4m3x4(raw.w, 1.0f, &v[12]);
+#pragma unroll
+      for (std::uint32_t i = 0; i < kSegment; ++i) {
+        v[i] *= __ldg(row_scales + ((col0 + i) / block_cols));
+      }
+    }
+  }
+};
+
 // MXFP4 uses the same adjacent E2M1 nibbles as NVFP4 and one E8M0
 // scale per 32 values; each 16-value segment uses half of that block.
 struct Mxfp4Split {

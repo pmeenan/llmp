@@ -10,7 +10,8 @@
 // Decoders: BF16 and F16 dense; Q8_0 in GGML's blocks; NVFP4 split, in
 // CUTLASS's scale atoms, row-interleaved and in GGML's blocks (with or
 // without a tensor scale); MXFP8 and MXFP4 split and in scale atoms;
-// affine split with its explicit per-group scales/biases.
+// affine split with its explicit per-group scales/biases; FP8 scaled split
+// with F32 multiplicative block scales; Q1_0 and IQ1_M.
 // Templates:
 //   RunVector     decode-shaped products, 1 to 16 input rows;
 //   RunVectorGlu  the same over a gate and an up weight (each its own

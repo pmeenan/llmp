@@ -81,7 +81,7 @@ std::expected<void, FormatError> CheckParams(const TensorFormat& f, const Encodi
       (!fp8_scaled && (p.block_rows != 0 || p.block_cols != 0))) {
     return std::unexpected(FormatError::kParams);
   }
-  if (fp8_scaled && (f.shape.rank < 2 || f.shape.rank > 4 || f.layout != Layout::kSplit)) {
+  if (fp8_scaled && (f.shape.rank < 1 || f.shape.rank > 4 || f.layout != Layout::kSplit)) {
     return std::unexpected(FormatError::kLayout);
   }
   const bool affine = f.encoding == Encoding::kAffine;

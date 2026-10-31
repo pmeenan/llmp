@@ -14,6 +14,7 @@ constexpr DecoderKernels kSplit = KernelsOf<Mxfp8Split>();
 constexpr DecoderKernels kAtoms = KernelsOf<Mxfp8Atoms>();
 constexpr DecoderKernels kFp4Split = KernelsOf<Mxfp4Split>();
 constexpr DecoderKernels kFp4Atoms = KernelsOf<Mxfp4Atoms>();
+constexpr DecoderKernels kFp8ScaledSplit = KernelsOf<Fp8ScaledSplit>();
 
 }  // namespace
 
@@ -27,6 +28,8 @@ const DecoderKernels* Mxfp8Kernels(DecoderId id) {
       return &kFp4Split;
     case DecoderId::kMxfp4Atoms:
       return &kFp4Atoms;
+    case DecoderId::kFp8ScaledSplit:
+      return &kFp8ScaledSplit;
     default:
       return nullptr;
   }

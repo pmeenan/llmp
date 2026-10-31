@@ -296,6 +296,14 @@ TEST(DecodeSelectedProducts, DeclaresAllAffineImplementations) {
   auto nvfp4_source = de::ProductsSelectedSource(fmt::Encoding::kNvfp4);
   ASSERT_TRUE(nvfp4_source);
   EXPECT_EQ((*nvfp4_source)->Implementations().size(), 4U * 4U + 2U);
+
+  auto fp8_source = de::ProductsSelectedSource(fmt::Encoding::kFp8Scaled);
+  ASSERT_TRUE(fp8_source);
+  EXPECT_EQ((*fp8_source)->Implementations().size(), 4U);
+  EXPECT_TRUE((*source)->Owns("llmp.decode.vector.fp8_scaled.split"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.vector_glu.fp8_scaled.split"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.matrix.fp8_scaled.split"));
+  EXPECT_TRUE((*source)->Owns("llmp.decode.matrix_fma.fp8_scaled.split"));
 }
 
 TEST(DecodeSelectedProducts, VectorAffineLowersSuccessfully) {
@@ -363,12 +371,18 @@ TEST(DecodeSelectedProducts, DecodeSelectedSourceMultiplexesAll) {
 
   EXPECT_TRUE((*decode_source)->Owns("llmp.decode.grouped.affine.split"));
   EXPECT_TRUE((*decode_source)->Owns("llmp.decode.grouped.nvfp4.split"));
+  EXPECT_TRUE((*decode_source)->Owns("llmp.decode.grouped.fp8_scaled.split"));
   EXPECT_TRUE((*decode_source)->Owns("llmp.decode.rows.affine.split"));
   EXPECT_TRUE((*decode_source)->Owns("llmp.decode.rows.nvfp4.split"));
+  EXPECT_TRUE((*decode_source)->Owns("llmp.decode.rows.fp8_scaled.split"));
   EXPECT_TRUE((*decode_source)->Owns("llmp.decode.vector.affine.split"));
+  EXPECT_TRUE((*decode_source)->Owns("llmp.decode.vector.fp8_scaled.split"));
   EXPECT_TRUE((*decode_source)->Owns("llmp.decode.vector_glu.affine.split"));
+  EXPECT_TRUE((*decode_source)->Owns("llmp.decode.vector_glu.fp8_scaled.split"));
   EXPECT_TRUE((*decode_source)->Owns("llmp.decode.matrix.affine.split"));
+  EXPECT_TRUE((*decode_source)->Owns("llmp.decode.matrix.fp8_scaled.split"));
   EXPECT_TRUE((*decode_source)->Owns("llmp.decode.matrix_fma.affine.split"));
+  EXPECT_TRUE((*decode_source)->Owns("llmp.decode.matrix_fma.fp8_scaled.split"));
 
   EXPECT_TRUE((*decode_source)->ExecutionIdentity().has_value());
 }
@@ -387,6 +401,10 @@ fmt::TensorFormat DecoderFormat(de::DecoderId decoder, std::uint64_t matrices = 
     f.params.bits = 4;
     f.params.group = 32;
     f.params.scale = fmt::AffineScale::kBF16;
+  }
+  if (f.encoding == fmt::Encoding::kFp8Scaled) {
+    f.params.block_rows = 128;
+    f.params.block_cols = 128;
   }
   return f;
 }

@@ -38,6 +38,7 @@ enum class DecoderId : std::uint8_t {
   kAffineSplit,       // MLX affine: 4/8-bit codes, BF16/F16 scales and biases per group
   kQ1_0Blocks,        // GGML: F16 scale, 128 sign bits (18 bytes)
   kIq1MBlocks,        // GGML: 256 grid values in 56 bytes; F32 arithmetic
+  kFp8ScaledSplit,    // E4M3 codes, F32 block scales [grid_cols, grid_rows, stacked]
   kCount
 };
 
@@ -77,8 +78,11 @@ LLMP_DECODE_HD constexpr std::uint64_t AtomOffset(std::uint64_t row, std::uint64
 // an array of them, one per expert, from device memory.
 struct Operand {
   // kData, or kCodes for the split arrangements (split, atoms).
+  // kFp8ScaledSplit: PartRole::kCodes (k * n E4M3FN bytes per matrix, 16-byte aligned).
   const std::uint8_t* data = nullptr;
   // kBlockScales for the split arrangements; unused otherwise.
+  // kFp8ScaledSplit: PartRole::kBlockScales (grid_cols * grid_rows * stacked * 4
+  // bytes of F32 multiplicative block scales per matrix, 4-byte aligned).
   const std::uint8_t* scales = nullptr;
   // F32 tensor scales (NVFP4's per matrix), or null: row r takes
   // tensor_scale[r / rows_per_scale].
@@ -87,10 +91,11 @@ struct Operand {
   const std::uint8_t* biases = nullptr;
   std::uint32_t k = 0;               // values a row
   std::uint32_t rows = 0;            // rows of the matrix (ne[1])
-  std::uint32_t rows_per_scale = 0;  // ne[1] / stacked
-  std::uint32_t pad = 0;
-  std::uint64_t row_bytes = 0;        // bytes of a row of `data`
-  std::uint32_t scale_row_bytes = 0;  // bytes of a row of `scales` (and `biases`)
+  std::uint32_t rows_per_scale = 0;  // ne[1] / stacked (kFp8ScaledSplit: per_projection)
+  std::uint32_t pad = 0;        // kFp8ScaledSplit: f.params.block_cols (columns per scale block)
+  std::uint64_t row_bytes = 0;  // bytes of a row of `data`
+  std::uint32_t scale_row_bytes = 0;  // bytes of a row of `scales` (and `biases`); kFp8ScaledSplit:
+                                      // f.params.block_rows (rows per scale block)
   std::uint16_t group = 0;            // values a group (affine: 32, 64, 128)
   std::uint8_t bits = 0;              // 4 or 8 bits a code (affine)
   std::uint8_t scale_type = 0;        // 1: F16, 2: BF16, 3: F32 (affine); | 0x80 if zero_point

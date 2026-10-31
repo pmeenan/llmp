@@ -1107,6 +1107,7 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
     const auto at = weights_.find(prim.v);
     if (at == weights_.end()) return Refused("a weight the step does not list");
     if (at->second->parts.size() != 1 || d.format.encoding == Encoding::kMxfp8 ||
+        d.format.encoding == Encoding::kFp8Scaled ||
         (d.format.encoding == Encoding::kNvfp4 &&
          d.format.layout != format::Layout::kGgmlNvfp4Blocks)) {
       return MakeParts(out, d, *at->second);
@@ -1415,7 +1416,8 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
       part(e.role, t);
     }
   } else if (options_.selected_source != nullptr &&
-             (d.format.encoding == Encoding::kNvfp4 || d.format.encoding == Encoding::kAffine) &&
+             (d.format.encoding == Encoding::kNvfp4 || d.format.encoding == Encoding::kAffine ||
+              (d.format.encoding == Encoding::kFp8Scaled && d.format.params.block_rows == 1)) &&
              d.format.layout == format::Layout::kSplit && matrices == 1 && !w.ref.expert_array &&
              d.format.stacked == 1) {
     const auto extents = format::PartsOf(d.format);
@@ -1486,7 +1488,8 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
     first = at->second;
   } else if (options_.selected_source != nullptr && slots == 0 && !w.ref.expert_array &&
              (d.format.encoding == Encoding::kNvfp4 || d.format.encoding == Encoding::kAffine ||
-              d.format.encoding == Encoding::kMxfp4 || d.format.encoding == Encoding::kMxfp8)) {
+              d.format.encoding == Encoding::kMxfp4 || d.format.encoding == Encoding::kMxfp8 ||
+              d.format.encoding == Encoding::kFp8Scaled)) {
     // Generic resident multipart weights, including stacked and batched
     // matrices. The format owns the byte geometry (atoms include padding).
     const auto extents = format::PartsOf(d.format);
@@ -2559,7 +2562,8 @@ std::expected<void, KernelFailure> Lowering::Bind() {
         const auto binding = addresses.expert_part(w->ref.stage, named->first);
         if (binding &&
             (binding->format.encoding == Encoding::kNvfp4 ||
-             binding->format.encoding == Encoding::kAffine) &&
+             binding->format.encoding == Encoding::kAffine ||
+             binding->format.encoding == Encoding::kFp8Scaled) &&
             binding->format.layout == format::Layout::kSplit) {
           if (address != 0 && address != binding->address)
             return Refused("split source binding differs from the ordinary weight address");

@@ -167,7 +167,8 @@ struct HostWeight {
 // A weight of `matrices` matrices of [k, n] in the decoder's format, NVFP4
 // with a tensor scale per stacked half.
 HostWeight MakeWeight(DecoderId id, std::uint64_t k, std::uint64_t n, std::uint64_t matrices,
-                      std::mt19937& rng, bool tensor_scale = true, std::uint8_t stacked = 2) {
+                      std::mt19937& rng, bool tensor_scale = true, std::uint8_t stacked = 2,
+                      std::uint32_t block_rows = 128, std::uint32_t block_cols = 128) {
   HostWeight w;
   TensorFormat& f = w.format;
   f.encoding = decode::DecoderEncoding(id);
@@ -180,6 +181,10 @@ HostWeight MakeWeight(DecoderId id, std::uint64_t k, std::uint64_t n, std::uint6
     f.params.bits = 4;
     f.params.group = 32;
     f.params.scale = format::AffineScale::kBF16;
+  } else if (f.encoding == Encoding::kFp8Scaled) {
+    f.params.block_rows = block_rows;
+    f.params.block_cols = block_cols;
+    f.stacked = stacked;
   }
   const format::PartList extents = format::PartsOf(f).value();
   for (const format::PartExtent& e : extents.parts()) {
@@ -222,8 +227,9 @@ HostWeight MakeWeight(DecoderId id, std::uint64_t k, std::uint64_t n, std::uint6
         break;
       case PartRole::kCodes:
         for (std::byte& b : bytes) {
-          b = f.encoding == Encoding::kMxfp8 ? B(CodeE4m3(rng))
-                                             : B(static_cast<std::uint8_t>(rng()));
+          b = (f.encoding == Encoding::kMxfp8 || f.encoding == Encoding::kFp8Scaled)
+                  ? B(CodeE4m3(rng))
+                  : B(static_cast<std::uint8_t>(rng()));
         }
         break;
       case PartRole::kBlockScales:
@@ -231,6 +237,12 @@ HostWeight MakeWeight(DecoderId id, std::uint64_t k, std::uint64_t n, std::uint6
           for (std::size_t i = 0; i < bytes.size(); i += 2) {
             const std::uint16_t s = static_cast<std::uint16_t>(0x3c00U + (rng() % 0x0380U));
             std::memcpy(bytes.data() + i, &s, 2);
+          }
+        } else if (f.encoding == Encoding::kFp8Scaled) {
+          std::uniform_real_distribution<float> dist(0.25f, 2.0f);
+          for (std::size_t i = 0; i < bytes.size(); i += 4) {
+            const float s = dist(rng);
+            std::memcpy(bytes.data() + i, &s, 4);
           }
         } else {
           for (std::byte& b : bytes) {
@@ -716,9 +728,10 @@ TEST_F(DecodeGpuTest, ResidentRoutesBuildTheirWorklistOnTheDevice) {
   constexpr std::uint64_t kExperts = 7;
   constexpr std::uint64_t kUsed = 3;
   // The scale-atom tables are the importer's relaid-out experts.
-  for (const DecoderId id : {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms,
-                             DecoderId::kAffineSplit, DecoderId::kBf16Dense, DecoderId::kMxfp8Split,
-                             DecoderId::kQ1_0Blocks, DecoderId::kIq1MBlocks}) {
+  for (const DecoderId id :
+       {DecoderId::kNvfp4Split, DecoderId::kNvfp4Atoms, DecoderId::kAffineSplit,
+        DecoderId::kBf16Dense, DecoderId::kMxfp8Split, DecoderId::kQ1_0Blocks,
+        DecoderId::kIq1MBlocks, DecoderId::kFp8ScaledSplit}) {
     const std::uint64_t k = KFor(id);
     const auto w = Upload(MakeWeight(id, k, kN, kExperts, rng_));
     std::vector<decode::Operand> operands;
@@ -2284,6 +2297,175 @@ TEST_F(DecodeGpuTest, CombinedRegistryExecutesBatchedNativeFallbacks) {
   EXPECT_TRUE(execution->Release(fence));
   launch.reset();
   EXPECT_TRUE(execution->DestroyStream(stream));
+}
+
+TEST_F(DecodeGpuTest, Fp8ScaledStackedAndRaggedGrids) {
+  constexpr std::uint64_t k = 272;
+  constexpr std::uint32_t block_rows = 32, block_cols = 128;
+  for (const std::uint8_t stacked : {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{3}}) {
+    const std::uint64_t n = stacked == 3 ? 138 : 136;
+    SCOPED_TRACE(std::format("stacked {} n {} k {}", stacked, n, k));
+    const auto w = Upload(MakeWeight(DecoderId::kFp8ScaledSplit, k, n, 1, rng_, false, stacked,
+                                     block_rows, block_cols));
+    for (const decode::Template t :
+         {decode::Template::kVector, decode::Template::kMatrix, decode::Template::kMatrixFma}) {
+      for (const std::uint64_t rows : {1ULL, 3ULL, 16ULL, 64ULL}) {
+        if (t == decode::Template::kVector && rows > decode::kMaxVectorRows) continue;
+        SCOPED_TRACE(std::format("{}.fp8_scaled.split rows {}", decode::TemplateName(t), rows));
+        const Inputs x = MakeInputs(rows, k, rng_);
+        const std::uint64_t y_stride = kOutputs + 2;
+        const Buffer y(rows * y_stride * sizeof(float));
+        const auto ran = RunProduct(t, *w, x, y, y_stride);
+        ASSERT_TRUE(ran.has_value()) << ran.error();
+        ExpectProduct(y.Get<float>(), y_stride, x, *w, 0,
+                      Tolerance(DecoderId::kFp8ScaledSplit, t == decode::Template::kMatrix, k),
+                      std::format("{}.fp8_scaled stacked {}", decode::TemplateName(t), stacked));
+      }
+    }
+  }
+}
+
+TEST_F(DecodeGpuTest, Fp8ScaledBlockShapes) {
+  struct ShapeParam {
+    std::uint32_t block_rows;
+    std::uint32_t block_cols;
+    std::uint64_t k;
+  };
+  const std::array<ShapeParam, 5> shapes = {{
+      {.block_rows = 128, .block_cols = 128, .k = 256},
+      {.block_rows = 64, .block_cols = 64, .k = 256},
+      {.block_rows = 32, .block_cols = 16, .k = 256},
+      {.block_rows = 1, .block_cols = 32, .k = 256},
+      {.block_rows = 32, .block_cols = 24, .k = 288},
+  }};
+  for (const auto& sp : shapes) {
+    SCOPED_TRACE(
+        std::format("block_rows {} block_cols {} k {}", sp.block_rows, sp.block_cols, sp.k));
+    const auto w = Upload(MakeWeight(DecoderId::kFp8ScaledSplit, sp.k, kN, 1, rng_, false, 1,
+                                     sp.block_rows, sp.block_cols));
+    for (const decode::Template t :
+         {decode::Template::kVector, decode::Template::kMatrix, decode::Template::kMatrixFma}) {
+      for (const std::uint64_t rows : {1ULL, 16ULL, 64ULL}) {
+        if (t == decode::Template::kVector && rows > decode::kMaxVectorRows) continue;
+        SCOPED_TRACE(std::format("{}.fp8_scaled rows {}", decode::TemplateName(t), rows));
+        const Inputs x = MakeInputs(rows, sp.k, rng_);
+        const std::uint64_t y_stride = kOutputs + 1;
+        const Buffer y(rows * y_stride * sizeof(float));
+        const auto ran = RunProduct(t, *w, x, y, y_stride);
+        ASSERT_TRUE(ran.has_value()) << ran.error();
+        ExpectProduct(y.Get<float>(), y_stride, x, *w, 0,
+                      Tolerance(DecoderId::kFp8ScaledSplit, t == decode::Template::kMatrix, sp.k),
+                      std::format("{}.fp8_scaled shape ({}, {})", decode::TemplateName(t),
+                                  sp.block_rows, sp.block_cols));
+      }
+    }
+    const std::vector<std::int32_t> ids = Iota(static_cast<std::int32_t>(kN));
+    const Buffer d_ids(ids);
+    const Buffer out(kN * sp.k * sizeof(float));
+    ASSERT_TRUE(decode::RunRows({.weight = w->weight(),
+                                 .ids = d_ids.as<std::int32_t>(),
+                                 .count = kN,
+                                 .out = out.as<float>(),
+                                 .out_stride = sp.k},
+                                nullptr)
+                    .has_value());
+    const std::vector<float> rows = out.Get<float>();
+    for (std::uint64_t i = 0; i < kN * sp.k; ++i) {
+      ASSERT_EQ(std::bit_cast<std::uint32_t>(rows[i]), std::bit_cast<std::uint32_t>(w->values[i]))
+          << "value " << i;
+    }
+  }
+}
+
+TEST_F(DecodeGpuTest, Fp8ScaledMixedGroupedRouting) {
+  constexpr std::uint64_t kExperts = 6;
+  constexpr std::uint64_t kUsed = 3;
+  constexpr std::uint64_t tokens = 16;
+  constexpr std::uint64_t pairs = tokens * kUsed;
+  constexpr std::uint64_t groups = std::min(pairs, kExperts);
+  std::vector<std::int32_t> ids(pairs);
+  for (auto& i : ids) i = static_cast<std::int32_t>(rng_() % kExperts);
+
+  for (const DecoderId id :
+       {DecoderId::kFp8ScaledSplit, DecoderId::kMxfp8Split, DecoderId::kNvfp4Split}) {
+    SCOPED_TRACE(decode::DecoderName(id));
+    const std::uint64_t k = KFor(id);
+    const auto w = Upload(MakeWeight(id, k, kN, kExperts, rng_));
+    std::vector<decode::Operand> operands;
+    for (std::uint64_t e = 0; e < kExperts; ++e) {
+      const auto op = decode::OperandOf(w->weight(e));
+      ASSERT_TRUE(op.has_value()) << op.error();
+      operands.push_back(*op);
+    }
+    const auto pitch = [&](auto member) -> std::uint64_t {
+      const auto a = reinterpret_cast<std::uintptr_t>(operands[0].*member);
+      const auto b = reinterpret_cast<std::uintptr_t>(operands[1].*member);
+      return a == 0 ? 0 : b - a;
+    };
+    auto one = w->format;
+    one.shape.rank = 2;
+    one.shape.ne[2] = 1;
+
+    const Inputs x = MakeInputs(tokens, k, rng_);
+    const Buffer d_ids(ids);
+    const Buffer table(groups * sizeof(decode::Operand));
+    const Buffer offsets((groups + 1) * sizeof(std::int32_t));
+    const Buffer rows(pairs * sizeof(std::int32_t));
+    const Buffer out_rows(pairs * sizeof(std::int32_t));
+    const std::uint64_t y_stride = kOutputs + 2;
+    const Buffer y(pairs * y_stride * sizeof(float));
+    y.Fill(0);
+
+    const decode::ResidentRoute route{.first = operands[0],
+                                      .data_pitch = pitch(&decode::Operand::data),
+                                      .scales_pitch = pitch(&decode::Operand::scales),
+                                      .tensor_scale_pitch = pitch(&decode::Operand::tensor_scale),
+                                      .biases_pitch = pitch(&decode::Operand::biases),
+                                      .experts = kExperts,
+                                      .ids = d_ids.as<std::int32_t>(),
+                                      .ids_stride = kUsed,
+                                      .used = kUsed,
+                                      .tokens = static_cast<std::uint32_t>(tokens),
+                                      .per_slot_input = false,
+                                      .groups = static_cast<std::uint32_t>(groups),
+                                      .descriptors = table.as<decode::Operand>(),
+                                      .offsets = offsets.as<std::int32_t>(),
+                                      .pair_rows = rows.as<std::int32_t>(),
+                                      .pair_out = out_rows.as<std::int32_t>(),
+                                      .y = y.as<float>(),
+                                      .y_stride = y_stride,
+                                      .y_outputs = kOutputs};
+    ASSERT_TRUE(decode::PrepareResidentRoute(route, nullptr).has_value());
+    const auto ran = decode::RunGrouped({.format = one,
+                                         .experts = table.as<decode::Operand>(),
+                                         .experts_count = groups,
+                                         .first = kFirst,
+                                         .outputs = kOutputs,
+                                         .offsets = offsets.as<std::int32_t>(),
+                                         .pair_rows = rows.as<std::int32_t>(),
+                                         .pair_out = out_rows.as<std::int32_t>(),
+                                         .pairs = pairs,
+                                         .x = x.device->as<float>(),
+                                         .x_rows = tokens,
+                                         .x_stride = x.stride,
+                                         .y = y.as<float>(),
+                                         .y_rows = pairs,
+                                         .y_stride = y_stride,
+                                         .rows_hint = tokens},
+                                        nullptr);
+    ASSERT_TRUE(ran.has_value()) << ran.error();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto got_y = y.Get<float>();
+    for (std::size_t p = 0; p < pairs; ++p) {
+      const auto e = ids[p];
+      if (e < 0 || static_cast<std::uint64_t>(e) >= kExperts) continue;
+      const auto t = p / kUsed;
+      for (std::uint64_t j = 0; j < kOutputs; ++j) {
+        const auto dot = DotOf(w->row(static_cast<std::uint64_t>(e), kFirst + j), x.row(t), k);
+        EXPECT_LE(std::abs(got_y[p * y_stride + j] - dot.sum), Bound(dot, Tolerance(id, true, k)));
+      }
+    }
+  }
 }
 
 }  // namespace

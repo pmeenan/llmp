@@ -34,6 +34,7 @@ TEST(DecodeGeometryTest, BlocksMatchTheFormatLayer) {
   EXPECT_EQ(decode::kAffineBlock, format::Info(format::Encoding::kAffine).block_elements);
   EXPECT_EQ(format::Info(format::Encoding::kNvfp4).element_bits, 4U);
   EXPECT_EQ(format::Info(format::Encoding::kMxfp8).element_bits, 8U);
+  EXPECT_EQ(format::Info(format::Encoding::kFp8Scaled).element_bits, 8U);
   // Every block a whole number of segments.
   for (const std::uint32_t block :
        {decode::kNvfp4Block, decode::kMxfp8Block, decode::kQ8_0Block, decode::kGgmlNvfp4Block,

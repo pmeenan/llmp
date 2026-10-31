@@ -313,146 +313,161 @@ TEST(DecodeSelectedGrouped, AffineSplitExpertPartBindsLeavesInLowerStep) {
   auto registry = ex::Registry::Create(implementations);
   ASSERT_TRUE(registry) << registry.error().detail;
 
-  for (const bool alias : {false, true}) {
-    SCOPED_TRACE(alias);
-    ir::Builder builder;
-    const fmt::TensorFormat format = {
-        .encoding = fmt::Encoding::kAffine,
-        .params = {.bits = 4, .group = 32, .scale = fmt::AffineScale::kBF16},
-        .layout = fmt::Layout::kSplit,
-        .stacked = 1,
-        .shape = ir::ShapeOf({32, 64, 4})};
-    const auto weight = builder.Weight(format, kWeight);
-    const auto x = builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({32, 1, 3})));
-    const auto logits = builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({4, 3})));
-    const auto route = builder.Route(logits, {}, {}, {},
-                                     ir::RouteParams{.normalize = true, .experts = 4, .used = 2});
-    const auto product_ids = alias ? builder.View(route[0], builder.tensor(route[0]).shape(),
-                                                  builder.tensor(route[0]).nb, 0)
-                                   : route[0];
-    const auto out = builder.MatMulId(weight, x, product_ids);
-    builder.Output(out);
-    // Mixed consumers: direct product keeps the pitched source; byte readers
-    // and the exposed IDs share a separately placed compact materialization.
-    builder.Output(builder.View(route[0], ir::ShapeOf({2, 1}), builder.tensor(route[0]).nb, 8));
-    builder.Output(builder.Reshape(route[0], ir::ShapeOf({6})));
-    builder.Output(route[0]);
-    auto graph = std::move(builder).Finish();
-    ASSERT_TRUE(graph) << graph.error().detail;
+  for (const auto encoding : {fmt::Encoding::kAffine, fmt::Encoding::kFp8Scaled}) {
+    for (const bool alias : {false, true}) {
+      SCOPED_TRACE(alias);
+      ir::Builder builder;
+      const fmt::TensorFormat format =
+          encoding == fmt::Encoding::kAffine
+              ? fmt::TensorFormat{.encoding = fmt::Encoding::kAffine,
+                                  .params = {.bits = 4,
+                                             .group = 32,
+                                             .scale = fmt::AffineScale::kBF16},
+                                  .layout = fmt::Layout::kSplit,
+                                  .stacked = 1,
+                                  .shape = ir::ShapeOf({32, 64, 4})}
+              : fmt::TensorFormat{.encoding = fmt::Encoding::kFp8Scaled,
+                                  .params = {.block_rows = 32, .block_cols = 32},
+                                  .layout = fmt::Layout::kSplit,
+                                  .stacked = 1,
+                                  .shape = ir::ShapeOf({32, 64, 4})};
+      const auto weight = builder.Weight(format, kWeight);
+      const auto x = builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({32, 1, 3})));
+      const auto logits = builder.Input(ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({4, 3})));
+      const auto route = builder.Route(logits, {}, {}, {},
+                                       ir::RouteParams{.normalize = true, .experts = 4, .used = 2});
+      const auto product_ids = alias ? builder.View(route[0], builder.tensor(route[0]).shape(),
+                                                    builder.tensor(route[0]).nb, 0)
+                                     : route[0];
+      const auto out = builder.MatMulId(weight, x, product_ids);
+      builder.Output(out);
+      // Mixed consumers: direct product keeps the pitched source; byte readers
+      // and the exposed IDs share a separately placed compact materialization.
+      builder.Output(builder.View(route[0], ir::ShapeOf({2, 1}), builder.tensor(route[0]).nb, 8));
+      builder.Output(builder.Reshape(route[0], ir::ShapeOf({6})));
+      builder.Output(route[0]);
+      auto graph = std::move(builder).Finish();
+      ASSERT_TRUE(graph) << graph.error().detail;
 
-    co::StepGraph step{
-        .graph = std::move(*graph),
-        .inputs = {{.tensor = x, .kind = co::InputKind::kFeatures, .component = kWeight.component},
-                   {.tensor = logits,
-                    .kind = co::InputKind::kFeatures,
-                    .component = kWeight.component}},
-        .weights = {{.tensor = weight,
-                     .ref = kWeight,
-                     .parts = {{"codes", Role::kCodes},
-                               {"scales", Role::kBlockScales},
-                               {"biases", Role::kBiases}}}},
-        .state = {},
-        .logits = {}};
+      co::StepGraph step{.graph = std::move(*graph),
+                         .inputs = {{.tensor = x,
+                                     .kind = co::InputKind::kFeatures,
+                                     .component = kWeight.component},
+                                    {.tensor = logits,
+                                     .kind = co::InputKind::kFeatures,
+                                     .component = kWeight.component}},
+                         .weights = {{.tensor = weight,
+                                      .ref = kWeight,
+                                      .parts = {{"codes", Role::kCodes},
+                                                {"scales", Role::kBlockScales},
+                                                {"biases", Role::kBiases}}}},
+                         .state = {},
+                         .logits = {}};
+      if (encoding == fmt::Encoding::kFp8Scaled) step.weights[0].parts.pop_back();
 
-    const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121, .features = ex::kBf16Mma};
-    auto plan = pl::Plan(step.graph.Clone(), *registry, device, {},
-                         {.written = kg::WrittenBytes, .within = kg::WithinRoot});
-    ASSERT_TRUE(plan) << plan.error().detail;
-    EXPECT_TRUE(std::ranges::any_of(plan->steps, [&](const auto& s) {
-      return registry->at(s.implementation).name == "llmp.decode.grouped.affine.split";
-    }));
+      const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121, .features = ex::kBf16Mma};
+      auto plan = pl::Plan(step.graph.Clone(), *registry, device, {},
+                           {.written = kg::WrittenBytes, .within = kg::WithinRoot});
+      ASSERT_TRUE(plan) << plan.error().detail;
+      EXPECT_TRUE(std::ranges::any_of(plan->steps, [&](const auto& s) {
+        return registry->at(s.implementation).name ==
+               (encoding == fmt::Encoding::kAffine ? "llmp.decode.grouped.affine.split"
+                                                   : "llmp.decode.grouped.fp8_scaled.split");
+      }));
 
-    auto one = format;
-    one.shape.rank = 2;
-    one.shape.ne[2] = one.shape.ne[3] = 1;
-    const auto extents = fmt::PartsOf(one);
-    ASSERT_TRUE(extents);
-    constexpr std::uint64_t kPitch = 4096;
-    constexpr std::uint64_t kMatrices = 4;
+      auto one = format;
+      one.shape.rank = 2;
+      one.shape.ne[2] = one.shape.ne[3] = 1;
+      const auto extents = fmt::PartsOf(one);
+      ASSERT_TRUE(extents);
+      constexpr std::uint64_t kPitch = 4096;
+      constexpr std::uint64_t kMatrices = 4;
 
-    const pl::StepShape shape{
-        .stage = 0,
-        .phase = pl::Phase::kDecode,
-        .segments = {{.slot = 0,
-                      .rows = 3,
-                      .past = 0,
-                      .read_cells = 2048,
-                      .outputs = 3,
-                      .want_head = false}},
-        .read_align = 256,
-    };
-
-    class TestOwner final : public kn::BackendOwner {
-     public:
-      const kn::StepBackend& backend() const override {
-        static const kn::StepBackend b{};
-        return b;
-      }
-      bool Charge(std::uint64_t) const override { return true; }
-      void Release(std::uint64_t) const override {}
-      std::expected<ex::BackendDeclaration, std::string> Ready() const override {
-        return ex::BackendDeclaration{};
-      }
-    };
-    const auto funder = std::make_shared<TestOwner>();
-
-    for (int mode = 0; mode != 3; ++mode) {
-      SCOPED_TRACE(mode);
-      kn::Addresses addresses{};
-      addresses.activations = 0x800000;
-      addresses.activation_bytes = 1048576;
-      if (mode == 2) {
-        addresses.weight = [](const ir::WeightRef&, Role) -> std::uint64_t { return 0x999999; };
-      }
-      addresses.expert_part = [mode, extents = *extents, one](
-                                  std::uint16_t stage,
-                                  std::string_view name) -> std::optional<kn::ExpertPartBinding> {
-        if (mode == 1 || stage != kWeight.stage) return std::nullopt;
-        for (const auto& e : extents.parts()) {
-          if ((e.role == Role::kCodes && name == "codes") ||
-              (e.role == Role::kBlockScales && name == "scales") ||
-              (e.role == Role::kBiases && name == "biases")) {
-            const std::uint64_t total_bytes = (kMatrices - 1) * kPitch + e.readable;
-            std::uint64_t base_addr = 0x100000;
-            if (e.role == Role::kBlockScales) base_addr = 0x200000;
-            if (e.role == Role::kBiases) base_addr = 0x300000;
-            return kn::ExpertPartBinding{
-                .address = base_addr,
-                .bytes = total_bytes,
-                .pitch = kPitch,
-                .format = one,
-                .role = e.role,
-            };
-          }
-        }
-        return std::nullopt;
+      const pl::StepShape shape{
+          .stage = 0,
+          .phase = pl::Phase::kDecode,
+          .segments = {{.slot = 0,
+                        .rows = 3,
+                        .past = 0,
+                        .read_cells = 2048,
+                        .outputs = 3,
+                        .want_head = false}},
+          .read_align = 256,
       };
 
-      auto lowered = kg::LowerStep({*plan, step, shape, addresses, 2048}, *registry, {},
-                                   {.routed_funder = funder, .selected_source = source->get()});
-      if (mode == 0 && alias) {
-        ASSERT_FALSE(lowered);
-        EXPECT_EQ(lowered.error().detail,
-                  "lowering onto GGML: dynamic experts lack their original router IDs output");
-      } else if (mode == 0) {
-        ASSERT_TRUE(lowered) << lowered.error().detail;
-        ASSERT_EQ(lowered->selected.size(), 1U);
-        const auto* ids = kg::TensorOf(lowered->selected.front().call->route()->ids);
-        EXPECT_EQ(ids->nb[1], 4U * sizeof(std::int32_t));
-        ASSERT_NE(ids->view_src, nullptr);
-        EXPECT_EQ(ggml_nbytes(ids->view_src), 4U * 3U * sizeof(std::int32_t));
-        const auto rt = std::ranges::find_if(plan->graph.nodes(), [](const auto& node) {
-          return node.key == ir::Primitive(ir::Op::kRoute);
-        });
-        ASSERT_NE(rt, plan->graph.nodes().end());
-        EXPECT_EQ(kg::WrittenBytes(plan->graph, rt->out[0]), 4U * 3U * sizeof(std::int32_t));
-        const auto mapped = plan->tensors.at(route[0].v);
-        EXPECT_EQ(plan->graph.node(plan->graph.producer(mapped)).key, ir::Primitive(ir::Op::kCont));
-        EXPECT_EQ(ggml_nbytes(lowered->keep.back()), 2U * 3U * sizeof(std::int32_t));
-        EXPECT_EQ(lowered->keep.back()->nb[1], 2U * sizeof(std::int32_t));
-        EXPECT_NE(lowered->keep.back()->data, ids->data);
-      } else {
-        ASSERT_FALSE(lowered);
+      class TestOwner final : public kn::BackendOwner {
+       public:
+        const kn::StepBackend& backend() const override {
+          static const kn::StepBackend b{};
+          return b;
+        }
+        bool Charge(std::uint64_t) const override { return true; }
+        void Release(std::uint64_t) const override {}
+        std::expected<ex::BackendDeclaration, std::string> Ready() const override {
+          return ex::BackendDeclaration{};
+        }
+      };
+      const auto funder = std::make_shared<TestOwner>();
+
+      for (int mode = 0; mode != 3; ++mode) {
+        SCOPED_TRACE(mode);
+        kn::Addresses addresses{};
+        addresses.activations = 0x800000;
+        addresses.activation_bytes = 1048576;
+        if (mode == 2) {
+          addresses.weight = [](const ir::WeightRef&, Role) -> std::uint64_t { return 0x999999; };
+        }
+        addresses.expert_part = [mode, extents = *extents, one](
+                                    std::uint16_t stage,
+                                    std::string_view name) -> std::optional<kn::ExpertPartBinding> {
+          if (mode == 1 || stage != kWeight.stage) return std::nullopt;
+          for (const auto& e : extents.parts()) {
+            if ((e.role == Role::kCodes && name == "codes") ||
+                (e.role == Role::kBlockScales && name == "scales") ||
+                (e.role == Role::kBiases && name == "biases")) {
+              const std::uint64_t total_bytes = (kMatrices - 1) * kPitch + e.readable;
+              std::uint64_t base_addr = 0x100000;
+              if (e.role == Role::kBlockScales) base_addr = 0x200000;
+              if (e.role == Role::kBiases) base_addr = 0x300000;
+              return kn::ExpertPartBinding{
+                  .address = base_addr,
+                  .bytes = total_bytes,
+                  .pitch = kPitch,
+                  .format = one,
+                  .role = e.role,
+              };
+            }
+          }
+          return std::nullopt;
+        };
+
+        auto lowered = kg::LowerStep({*plan, step, shape, addresses, 2048}, *registry, {},
+                                     {.routed_funder = funder, .selected_source = source->get()});
+        if (mode == 0 && alias) {
+          ASSERT_FALSE(lowered);
+          EXPECT_EQ(lowered.error().detail,
+                    "lowering onto GGML: dynamic experts lack their original router IDs output");
+        } else if (mode == 0) {
+          ASSERT_TRUE(lowered) << lowered.error().detail;
+          ASSERT_EQ(lowered->selected.size(), 1U);
+          const auto* ids = kg::TensorOf(lowered->selected.front().call->route()->ids);
+          EXPECT_EQ(ids->nb[1], 4U * sizeof(std::int32_t));
+          ASSERT_NE(ids->view_src, nullptr);
+          EXPECT_EQ(ggml_nbytes(ids->view_src), 4U * 3U * sizeof(std::int32_t));
+          const auto rt = std::ranges::find_if(plan->graph.nodes(), [](const auto& node) {
+            return node.key == ir::Primitive(ir::Op::kRoute);
+          });
+          ASSERT_NE(rt, plan->graph.nodes().end());
+          EXPECT_EQ(kg::WrittenBytes(plan->graph, rt->out[0]), 4U * 3U * sizeof(std::int32_t));
+          const auto mapped = plan->tensors.at(route[0].v);
+          EXPECT_EQ(plan->graph.node(plan->graph.producer(mapped)).key,
+                    ir::Primitive(ir::Op::kCont));
+          EXPECT_EQ(ggml_nbytes(lowered->keep.back()), 2U * 3U * sizeof(std::int32_t));
+          EXPECT_EQ(lowered->keep.back()->nb[1], 2U * sizeof(std::int32_t));
+          EXPECT_NE(lowered->keep.back()->data, ids->data);
+        } else {
+          ASSERT_FALSE(lowered);
+        }
       }
     }
   }
@@ -487,6 +502,10 @@ TEST(DecodeSelectedGrouped, EveryDecoderRetainsPitchedCompletePhysicalParts) {
     if (weight.desc.format.encoding == fmt::Encoding::kNvfp4) {
       weight.desc.format.params.tensor_scale = true;
       weight.desc.format.stacked = 2;
+    }
+    if (weight.desc.format.encoding == fmt::Encoding::kFp8Scaled) {
+      weight.desc.format.params.block_rows = 128;
+      weight.desc.format.params.block_cols = 128;
     }
     weight.expert_weight = kWeight;
     auto matrix = weight.desc.format;
@@ -568,6 +587,85 @@ TEST(DecodeSelectedGrouped, EveryDecoderRetainsPitchedCompletePhysicalParts) {
     else
       kg::TensorOf(weight.parts[0].tensor)->ne[0] -= 1;
     EXPECT_FALSE((*call)->StageDescriptors(std::as_writable_bytes(std::span(descriptors))));
+  }
+}
+
+TEST(DecodeSelectedGrouped, Fp8ScaledGroupedLowering) {
+  auto routed = de::GroupedSelectedSource();
+  ASSERT_TRUE(routed);
+  auto resident = de::ResidentGroupedSelectedSource();
+  ASSERT_TRUE(resident);
+  const auto implementations = (*routed)->Implementations();
+  const auto at = std::ranges::find(implementations,
+                                    de::ImplementationName({.tmpl = de::Template::kGrouped,
+                                                            .gate = de::DecoderId::kFp8ScaledSplit,
+                                                            .up = de::DecoderId::kFp8ScaledSplit}),
+                                    &ex::Implementation::name);
+  ASSERT_NE(at, implementations.end());
+
+  for (const auto& [br, bc] :
+       std::vector<std::pair<std::uint32_t, std::uint32_t>>{{128, 128}, {1, 32}}) {
+    SCOPED_TRACE(std::format("block_rows {} block_cols {}", br, bc));
+    auto arena = kg::TensorArena::Create(12);
+    ASSERT_TRUE(arena);
+    auto* c = arena->context();
+    std::array<kg::SelectedOperand, 3> inputs{};
+    std::array<kg::SelectedOperand, 1> outputs{};
+    auto& weight = inputs[0];
+    weight.desc.format = {.encoding = fmt::Encoding::kFp8Scaled,
+                          .params = {.block_rows = br, .block_cols = bc},
+                          .layout = fmt::Layout::kSplit,
+                          .shape = ir::ShapeOf({256, 130, 4})};
+    weight.expert_weight = kWeight;
+    auto matrix = weight.desc.format;
+    matrix.shape.rank = 2;
+    matrix.shape.ne[2] = 1;
+    const auto extents = fmt::PartsOf(matrix);
+    ASSERT_TRUE(extents);
+    std::uint64_t base = 0x100000;
+    for (const auto& e : extents->parts()) {
+      auto* t = ggml_new_tensor_2d(c, GGML_TYPE_I8, static_cast<std::int64_t>(e.readable), 4);
+      t->nb[1] = (e.readable + 255) / 256 * 256;
+      t->nb[2] = t->nb[3] = t->nb[1] * 3 + e.readable;
+      kg::TensorArena::Bind(t, base);
+      base += 0x100000;
+      weight.parts.push_back({e.role, kg::Ref(t)});
+    }
+    weight.tensor = weight.parts[0].tensor;
+
+    inputs[1].desc.format = ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({256, 1, 3}));
+    inputs[1].desc.nb = ir::NaturalStrides(inputs[1].desc.format);
+    inputs[1].tensor = kg::Ref(ggml_new_tensor_3d(c, GGML_TYPE_F32, 256, 1, 3));
+    kg::TensorArena::Bind(kg::TensorOf(inputs[1].tensor), 0x1000000);
+
+    inputs[2].desc.format = ir::Dense(fmt::Encoding::kI32, ir::ShapeOf({2, 3}));
+    inputs[2].desc.nb = {4, 16, 48, 48};
+    inputs[2].tensor = kg::Ref(ggml_new_tensor_2d(c, GGML_TYPE_I32, 2, 3));
+    std::ranges::copy(inputs[2].desc.nb, kg::TensorOf(inputs[2].tensor)->nb);
+    kg::TensorArena::Bind(kg::TensorOf(inputs[2].tensor), 0x1100000);
+
+    outputs[0].desc.format = ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({130, 2, 3}));
+    outputs[0].desc.nb = ir::NaturalStrides(outputs[0].desc.format);
+    outputs[0].tensor = kg::Ref(ggml_new_tensor_3d(c, GGML_TYPE_F32, 130, 2, 3));
+    kg::TensorArena::Bind(kg::TensorOf(outputs[0].tensor), 0x1200000);
+
+    ir::Node node;
+    node.key = ir::Primitive(ir::Op::kMatMulId);
+    node.nsrc = 3;
+    node.nout = 1;
+
+    auto call = (*routed)->Lower(*at, node, inputs, outputs);
+    ASSERT_TRUE(call) << call.error().detail;
+    alignas(256) std::array<de::Operand, 4> descriptors{};
+    auto staged = (*call)->StageDescriptors(std::as_writable_bytes(std::span(descriptors)));
+    ASSERT_TRUE(staged) << staged.error().detail;
+    EXPECT_EQ(descriptors[3].k, 256U);
+    EXPECT_EQ(descriptors[3].rows, 130U);
+    EXPECT_EQ(descriptors[3].pad, bc);
+    EXPECT_EQ(descriptors[3].scale_row_bytes, br);
+
+    auto ordinary = (*resident)->Lower(*at, node, inputs, outputs);
+    ASSERT_TRUE(ordinary) << ordinary.error().detail;
   }
 }
 

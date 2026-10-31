@@ -311,6 +311,7 @@ TEST(DecodeSelectedRows, SharedLoweringRetainsFourthDimensionPartsForEveryDecode
     if (f.encoding == fmt::Encoding::kAffine)
       f.params = {.bits = 4, .group = 32, .scale = fmt::AffineScale::kBF16};
     if (f.encoding == fmt::Encoding::kNvfp4) f.params.tensor_scale = true;
+    if (f.encoding == fmt::Encoding::kFp8Scaled) f.params = {.block_rows = 128, .block_cols = 128};
     ir::Builder builder;
     builder.SetOwner(0);
     const auto weight = builder.Weight(f, kWeight);
@@ -411,7 +412,8 @@ TEST(DecodeSelectedRows, SharedLoweringCarriesEveryMultipartExpertLayout) {
   for (const auto decoder :
        {de::DecoderId::kNvfp4Split, de::DecoderId::kNvfp4Atoms, de::DecoderId::kNvfp4Interleaved,
         de::DecoderId::kNvfp4GgmlBlocks, de::DecoderId::kMxfp8Split, de::DecoderId::kMxfp8Atoms,
-        de::DecoderId::kMxfp4Split, de::DecoderId::kMxfp4Atoms, de::DecoderId::kAffineSplit}) {
+        de::DecoderId::kMxfp4Split, de::DecoderId::kMxfp4Atoms, de::DecoderId::kAffineSplit,
+        de::DecoderId::kFp8ScaledSplit}) {
     SCOPED_TRACE(de::DecoderName(decoder));
     fmt::TensorFormat f{.encoding = de::DecoderEncoding(decoder),
                         .layout = de::DecoderLayout(decoder),
@@ -419,6 +421,7 @@ TEST(DecodeSelectedRows, SharedLoweringCarriesEveryMultipartExpertLayout) {
     if (f.encoding == fmt::Encoding::kAffine)
       f.params = {.bits = 4, .group = 32, .scale = fmt::AffineScale::kBF16};
     if (f.encoding == fmt::Encoding::kNvfp4) f.params.tensor_scale = true;
+    if (f.encoding == fmt::Encoding::kFp8Scaled) f.params = {.block_rows = 128, .block_cols = 128};
     // Explicit degenerate fourth dimension is a valid MatMulId expert array.
     f.shape.rank = 4;
     ir::Builder builder;
@@ -889,12 +892,16 @@ TEST(DecodeSelectedRows, LoweringRequiresTheDirectSideInputAndPagedComponent) {
           encoding == fmt::Encoding::kI32 || width == 256);
     }
   }
-  for (const auto encoding : {fmt::Encoding::kNvfp4, fmt::Encoding::kMxfp8}) {
+  for (const auto encoding :
+       {fmt::Encoding::kNvfp4, fmt::Encoding::kMxfp8, fmt::Encoding::kFp8Scaled}) {
     for (int bad = 0; bad != 4; ++bad) {
       SCOPED_TRACE(bad);
       ir::Builder builder;
       auto format = Format(encoding == fmt::Encoding::kNvfp4);
       format.encoding = encoding;
+      if (encoding == fmt::Encoding::kFp8Scaled) {
+        format.params = {.block_rows = 1, .block_cols = 32};
+      }
       const auto weight = builder.Weight(format, kWeight);
       const auto ids = builder.Input(ir::Dense(fmt::Encoding::kI32, ir::ShapeOf({kRows})));
       const auto output = builder.GetRows(weight, ids);
@@ -914,14 +921,16 @@ TEST(DecodeSelectedRows, LoweringRequiresTheDirectSideInputAndPagedComponent) {
                                  {"scale", Role::kTensorScale}}}},
           .state = {},
           .logits = output};
-      if (encoding == fmt::Encoding::kMxfp8) step.weights[0].parts.pop_back();
+      if (encoding != fmt::Encoding::kNvfp4) step.weights[0].parts.pop_back();
       const pl::DeviceFacts device{.device_class = "sm_121", .arch = 121};
       auto plan = pl::Plan(step.graph.Clone(), *registry, device, {});
       ASSERT_TRUE(plan) << plan.error().detail;
       ASSERT_EQ(plan->steps.size(), 1U);
       EXPECT_EQ(registry->at(plan->steps.front().implementation).name,
-                encoding == fmt::Encoding::kNvfp4 ? "llmp.decode.rows.nvfp4.split"
-                                                  : "llmp.decode.rows.mxfp8.split");
+                encoding == fmt::Encoding::kNvfp4
+                    ? "llmp.decode.rows.nvfp4.split"
+                    : (encoding == fmt::Encoding::kMxfp8 ? "llmp.decode.rows.mxfp8.split"
+                                                         : "llmp.decode.rows.fp8_scaled.split"));
       const auto shape = Shape();
       const kn::Addresses addresses{
           .weight = {},
@@ -1613,6 +1622,85 @@ TEST(DecodeSelectedRowsGpu, RetainedExl3ModelsOwnStateAcrossSwitchAndScratchRema
   ASSERT_TRUE(life->node.TearDown(life->entered));
   life->opened = false;
   for (const auto& selected : life->state) EXPECT_EQ(selected.base, 0U);
+}
+
+TEST(DecodeSelectedRows, Fp8ScaledRowsLoweringResidentAndPaged) {
+  auto source = de::RowsSelectedSource();
+  ASSERT_TRUE(source) << source.error();
+  const auto impl = (*source)->Implementations();
+  const auto at = std::ranges::find(impl, "llmp.decode.rows.fp8_scaled.split",
+                                    &llmp::execution::Implementation::name);
+  ASSERT_NE(at, impl.end());
+  const auto& fp8_impl = *at;
+
+  // 1. Paged: block_rows == 1, block_cols == 32
+  {
+    kg::TensorArena arena = std::move(*kg::TensorArena::Create(8));
+    auto* ctx = arena.context();
+    std::array<kg::SelectedOperand, 2> inputs;
+    std::array<kg::SelectedOperand, 1> outputs;
+    auto& w = inputs[0];
+    w.desc.format = fmt::TensorFormat{.encoding = fmt::Encoding::kFp8Scaled,
+                                      .params = {.block_rows = 1, .block_cols = 32},
+                                      .layout = fmt::Layout::kSplit,
+                                      .shape = ir::ShapeOf({kWidth, kTableRows})};
+    w.paged_weight = kWeight;
+    w.parts = {{Role::kCodes, kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_I8, kWidth, kRows))},
+               {Role::kBlockScales,
+                kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_I8, (kWidth / 32) * 4, kRows))}};
+    w.tensor = w.parts.front().tensor;
+    auto& ids = inputs[1];
+    ids.desc.format = ir::Dense(fmt::Encoding::kI32, ir::ShapeOf({kRows}));
+    ids.desc.nb = ir::NaturalStrides(ids.desc.format);
+    ids.tensor = kg::Ref(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kRows));
+    ids.side_rows_component = kWeight.component;
+    auto& out = outputs[0];
+    out.desc.format = ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({kWidth, kRows}));
+    out.desc.nb = ir::NaturalStrides(out.desc.format);
+    out.tensor = kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kWidth, kRows));
+    ir::Node node;
+    node.key = ir::Primitive(ir::Op::kGetRows);
+    node.nsrc = 2;
+    node.nout = 1;
+    auto call = (*source)->Lower(fp8_impl, node, inputs, outputs);
+    ASSERT_TRUE(call) << call.error().detail;
+    EXPECT_EQ((*call)->launches(), 1U);
+  }
+
+  // 2. Resident general: block_rows == 128, block_cols == 128
+  {
+    kg::TensorArena arena = std::move(*kg::TensorArena::Create(8));
+    auto* ctx = arena.context();
+    std::array<kg::SelectedOperand, 2> inputs;
+    std::array<kg::SelectedOperand, 1> outputs;
+    auto& w = inputs[0];
+    w.desc.format = fmt::TensorFormat{.encoding = fmt::Encoding::kFp8Scaled,
+                                      .params = {.block_rows = 128, .block_cols = 128},
+                                      .layout = fmt::Layout::kSplit,
+                                      .shape = ir::ShapeOf({kWidth, kTableRows})};
+    const auto extents = fmt::PartsOf(w.desc.format).value();
+    w.parts = {
+        {Role::kCodes, kg::Ref(ggml_new_tensor_1d(ctx, GGML_TYPE_I8,
+                                                  static_cast<std::int64_t>(extents[0].bytes)))},
+        {Role::kBlockScales, kg::Ref(ggml_new_tensor_1d(
+                                 ctx, GGML_TYPE_I8, static_cast<std::int64_t>(extents[1].bytes)))}};
+    w.tensor = w.parts.front().tensor;
+    auto& ids = inputs[1];
+    ids.desc.format = ir::Dense(fmt::Encoding::kI32, ir::ShapeOf({kRows}));
+    ids.desc.nb = ir::NaturalStrides(ids.desc.format);
+    ids.tensor = kg::Ref(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kRows));
+    auto& out = outputs[0];
+    out.desc.format = ir::Dense(fmt::Encoding::kF32, ir::ShapeOf({kWidth, kRows}));
+    out.desc.nb = ir::NaturalStrides(out.desc.format);
+    out.tensor = kg::Ref(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kWidth, kRows));
+    ir::Node node;
+    node.key = ir::Primitive(ir::Op::kGetRows);
+    node.nsrc = 2;
+    node.nout = 1;
+    auto call = (*source)->Lower(fp8_impl, node, inputs, outputs);
+    ASSERT_TRUE(call) << call.error().detail;
+    EXPECT_EQ((*call)->launches(), 1U);
+  }
 }
 
 }  // namespace

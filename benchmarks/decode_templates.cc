@@ -967,13 +967,75 @@ int Flag(int argc, char** argv, std::string_view name, int fallback) {
   return fallback;
 }
 
+void Fp8Scaled(Bench& b) {
+  constexpr std::array<std::pair<std::int64_t, std::int64_t>, 2> shapes = {
+      {{4096, 4096}, {4096, 12288}}};
+  for (const auto& [k, n] : shapes) {
+    format::TensorFormat f{
+        .encoding = Encoding::kFp8Scaled,
+        .params = {.block_rows = 128, .block_cols = 128},
+        .layout = Layout::kSplit,
+        .shape = ir::ShapeOf({static_cast<std::uint64_t>(k), static_cast<std::uint64_t>(n)})};
+    const auto extents = format::PartsOf(f).value();
+    const auto code_bytes = extents[0].bytes;
+    const auto scale_bytes = extents[1].bytes;
+    std::vector<std::byte> codes(code_bytes, std::byte{0x38});  // 1.0f in E4M3
+    std::vector<float> scales(scale_bytes / 4, 1.0f);
+    std::vector<std::array<decode::DevicePart, 2>> weights(8);
+    for (std::size_t copy = 0; copy < 8; ++copy) {
+      weights[copy] = {decode::DevicePart{PartRole::kCodes, b.Upload(codes), code_bytes},
+                       decode::DevicePart{PartRole::kBlockScales, b.Upload(scales), scale_bytes}};
+    }
+    std::println(
+        R"({{"kind":"fp8_scaled","k":{},"n":{},"code_bytes":{},"scale_bytes":{},"copies":8}})", k,
+        n, code_bytes, scale_bytes);
+    for (const std::int64_t rows : {1, 128}) {
+      if (!b.RowsEnabled(rows)) continue;
+      const auto inputs = Normal(static_cast<std::size_t>(k * rows), 17);
+      auto* x = b.Upload(inputs);
+      auto* y = Pointer<float>(b.Allocate(static_cast<std::uint64_t>(n * rows * 4)));
+      const auto product = [&](std::size_t r) {
+        return decode::Product{.weight = {.format = f, .parts = weights[r % 8]},
+                               .outputs = static_cast<std::uint64_t>(n),
+                               .x = x,
+                               .rows = static_cast<std::uint64_t>(rows),
+                               .x_stride = static_cast<std::uint64_t>(k),
+                               .y = y,
+                               .y_stride = static_cast<std::uint64_t>(n)};
+      };
+      std::vector<std::string> names;
+      std::vector<Bench::Replay> arms;
+      for (const auto t :
+           {decode::Template::kVector, decode::Template::kMatrixFma, decode::Template::kMatrix}) {
+        if ((t == decode::Template::kVector && rows > 16) ||
+            (t == decode::Template::kMatrix &&
+             !decode::DecoderHasMma(decode::DecoderId::kFp8ScaledSplit)))
+          continue;
+        auto replay = b.Ours([&](void* stream, std::size_t r) {
+          return t == decode::Template::kVector
+                     ? decode::RunVector(product(r), stream)
+                     : decode::RunMatrix(product(r),
+                                         t == decode::Template::kMatrix ? decode::MatrixPath::kMma
+                                                                        : decode::MatrixPath::kFma,
+                                         stream);
+        });
+        names.push_back(decode::ImplementationName({.tmpl = t,
+                                                    .gate = decode::DecoderId::kFp8ScaledSplit,
+                                                    .up = decode::DecoderId::kFp8ScaledSplit}));
+        arms.push_back(std::move(replay));
+      }
+      b.Report("fp8_scaled", std::format("fp8_scaled.split K{} N{}", k, n), rows, names, arms);
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   const auto selected = Case(argc, argv);
   if (selected != "all" && selected != "mxfp8" && selected != "glu" && selected != "grouped" &&
       selected != "rows" && selected != "dense" && selected != "onebit" &&
-      selected != "onebit_rect")
+      selected != "onebit_rect" && selected != "fp8_scaled")
     Die("unknown --case");
   const int reps = Flag(argc, argv, "--reps", 64), batches = Flag(argc, argv, "--batches", 7);
   const int rows = Flag(argc, argv, "--rows", 0);
@@ -993,5 +1055,6 @@ int main(int argc, char** argv) {
   if (selected == "all" || selected == "rows") Rows(b);
   if (selected == "all" || selected == "dense") Dense(b);
   if (selected == "onebit" || selected == "onebit_rect") OneBit(b, selected == "onebit_rect");
+  if (selected == "all" || selected == "fp8_scaled") Fp8Scaled(b);
   std::_Exit(0);  // the process ends; its GPU resources go with it
 }
