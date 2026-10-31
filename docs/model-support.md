@@ -121,6 +121,10 @@ are recorded separately as they complete.
 | [Gemma 4 26B-A4B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_M and [31B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_XL | target, with its assistant as drafter | Served (M3.5, bounded; on the shared engine since M3.6, with the assistant): optimized recipe at context 8,192 and four slots; scalar route beyond | not verified; bounded controls only (below) |
 | [Gemma 4 assistants](#gemma-4-26b-a4b-and-31b) for 26B-A4B and 31B (Q8_0) | drafter | Served (M3.6, on the shared engine), with its target | not verified; the 31B screen's transactions byte-exact (below) |
 | [Llama 3.2 1B Instruct](#llama-32-1b-instruct) Q8_0 and Q4_K_M | target | Served (M3.5, on the shared engine) | paged-correct; decode faster than llama.cpp v0.6.0 (below) |
+| [Phi-3.5-mini-instruct](#phi-35-mini-instruct) Q8_0 | target | Served (M3.5, on the shared engine) | paged-correct (LongRoPE, fused QKV, gate-up SwiGLU) |
+| [Command-R 7B](#command-r-7b) Q8_0 | target | Served (M3.5, on the shared engine) | paged-correct (LayerNorm, parallel attention+FFN, logit scale, NoPE globals) |
+| [Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q1_0 | target | Served (M3.5, on the shared engine) | paged-correct (1-bit Q1_0 on Qwen3.5, with Q4_1 DSpark drafter) |
+| [Ternary-Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q2_0 | target | Served (M3.5, on the shared engine) | paged-correct (2-bit Q2_0 on Qwen3.5, with Q4_1 DSpark drafter; rotated Hadamard variants PQ2_0/PTQ1_0 refused) |
 | [Qwen2.5-0.5B-Instruct FP16](#m2-fixtures) | target | Served (M3.5, on the shared engine) | paged-correct |
 | [Qwen2.5-0.5B-Instruct EXL3](#m2-fixtures) 4.0 and 4.5 bpw | target | Served (M3.5, on the shared engine) | paged-correct |
 
@@ -1261,6 +1265,52 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   - **Serving controls (`dense_decoder_serving_gpu_test`):** two-slot prompt
     prefill, multi-row prompt scoring, joined decode waves, idle state spill,
     zero-step restore with bit-identical state image, and continuation pass.
+
+## Phi-3.5-mini-instruct
+
+- **Architecture:** `phi3` (`spec/mappings/dense.*`: fused QKV projection,
+  LongRoPE with separate short and long factor tables and dynamic scaling factor,
+  and fused gate-up SwiGLU).
+- **Checkpoint:** `bartowski/Phi-3.5-mini-instruct-GGUF@6d70da17`,
+  `Phi-3.5-mini-instruct-Q8_0.gguf` (4,061,643,840 bytes).
+- **Tokenizer:** Llama 2 32K SentencePiece from GGUF.
+- **Verified:** Qualified through `import::ReadGguf` -> `import::Normalize` ->
+  `components::ValidateSpec` -> `components::StageLayout` -> `components::BuildStep`
+  ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)). Real
+  checkpoints omit `rope.scaling.type = "longrope"` and are recognized via
+  `rope_factors_short.weight` with `original_context_length` and `attn_factor`.
+
+## Command-R 7B
+
+- **Architecture:** `cohere2` / `command-r` (`spec/mappings/dense.*`: centered
+  LayerNorm without bias, parallel attention + FFN block structure, output logit
+  scale, and sliding-window RoPE with global NoPE layers).
+- **Checkpoint:** `bartowski/c4ai-command-r7b-12-2024-GGUF@bfc7a934`,
+  `c4ai-command-r7b-12-2024-Q8_0.gguf` (8,007,178,816 bytes).
+- **Tokenizer:** Cohere2 BPE (256,000 vocab).
+- **Verified:** Qualified through `import::ReadGguf` -> `import::Normalize` ->
+  `components::ValidateSpec` -> `components::StageLayout` -> `components::BuildStep`
+  ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)).
+
+## Bonsai-27B and Ternary-Bonsai-27B
+
+- **Architecture:** `qwen35` (`spec/mappings/qwen35.*`: hybrid linear attention
+  and full attention with `full_attention_interval: 4` (`"lllf"` schedule),
+  `rope.dimension_sections` over 64 dims, and `blk.{layer}.post_attention_norm.weight`).
+- **Checkpoints:**
+  - `prism-ml/Bonsai-27B-gguf@f10afb35`, `Bonsai-27B-Q1_0.gguf` (1-bit `Q1_0`,
+    128 values per 18-byte block) and drafter `Bonsai-27B-dspark-Q4_1.gguf` (`dspark`).
+  - `prism-ml/Ternary-Bonsai-27B-gguf@86e89f34`, `Ternary-Bonsai-27B-Q2_0.gguf`
+    (2-bit `Q2_0`, 128 values per 34-byte block: 32 bytes 2-bit codes + 2 bytes FP16
+    scale) and drafter `Ternary-Bonsai-27B-dspark-Q4_1.gguf` (`dspark`).
+- **Verified:** Both 1-bit `Q1_0` and 2-bit `Q2_0` targets pass `ReadGguf`, `Normalize`,
+  `ValidateSpec`, `StageLayout`, and `BuildStep`; both DSpark drafters pass `ReadGguf`
+  ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)).
+- **Refused Rotated Variants:** Rotated Hadamard checkpoints
+  (`Ternary-Bonsai-2-27B-PQ2_0.gguf`, `Ternary-Bonsai-2-27B-PTQ1_0.gguf`,
+  `Ternary-Bonsai-27B-PQ2_0.gguf`) require PrismML's specialized Hadamard transform and
+  produce silent garbage when loaded as unrotated weights; they are explicitly refused
+  with `Rule::kUnsupported` ("rotated Hadamard Bonsai weights are unsupported").
 
 ## M2 fixtures (served on the shared engine)
 

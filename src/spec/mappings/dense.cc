@@ -389,19 +389,14 @@ constexpr std::array kPhi3Params{
     Flag("attention", "qkv_fused", true),
     Flag("ffn", "gated", false),
     KeyEquals("attention", "longrope", "rope.scaling.type", "longrope"),
+    FromTensor("attention", "longrope", "rope_factors_short.weight"),
     Flag("attention", "longrope", false),
-    When(FromKey("attention", "rope_factor", "rope.scaling.factor", kReal, Transform::kNone, {},
-                 true),
-         "rope.scaling.type", "longrope"),
-    When(FromKey("attention", "yarn_context", "rope.scaling.original_context_length", kInt,
-                 Transform::kNone, {}, true),
-         "rope.scaling.type", "longrope"),
-    When(FromKey("attention", "attn_factor", "rope.scaling.attn_factor", kReal, Transform::kNone,
-                 {}, true),
-         "rope.scaling.type", "longrope"),
-    When(FromKey("attention", "attn_factor", "rope.scaling.mscale", kReal, Transform::kNone, {},
-                 true),
-         "rope.scaling.type", "longrope"),
+    FromKey("attention", "rope_factor", "rope.scaling.factor", kReal, Transform::kNone, {}, true),
+    FromKey("attention", "yarn_context", "rope.scaling.original_context_length", kInt,
+            Transform::kNone, {}, true),
+    FromKey("attention", "attn_factor", "rope.scaling.attn_factor", kReal, Transform::kNone, {},
+            true),
+    FromKey("attention", "attn_factor", "rope.scaling.mscale", kReal, Transform::kNone, {}, true),
     Real("attention", "rope_scale", 1.0),
     Flag("attention", "qkv_bias", false),
 };
@@ -430,26 +425,16 @@ constexpr std::array kParallelGgufTensors = {
     TensorRule{.pattern = names::kAttnQ.gguf, .slot = "attention", .role = "q"},
     TensorRule{.pattern = names::kAttnK.gguf, .slot = "attention", .role = "k"},
     TensorRule{.pattern = names::kAttnV.gguf, .slot = "attention", .role = "v"},
-    TensorRule{.pattern = names::kAttnQBias.gguf,
-               .slot = "attention",
-               .role = "q_bias",
-               .optional = true},
-    TensorRule{.pattern = names::kAttnKBias.gguf,
-               .slot = "attention",
-               .role = "k_bias",
-               .optional = true},
-    TensorRule{.pattern = names::kAttnVBias.gguf,
-               .slot = "attention",
-               .role = "v_bias",
-               .optional = true},
-    TensorRule{.pattern = names::kAttnQNorm.gguf,
-               .slot = "attention",
-               .role = "q_norm",
-               .optional = true},
-    TensorRule{.pattern = names::kAttnKNorm.gguf,
-               .slot = "attention",
-               .role = "k_norm",
-               .optional = true},
+    TensorRule{
+        .pattern = names::kAttnQBias.gguf, .slot = "attention", .role = "q_bias", .optional = true},
+    TensorRule{
+        .pattern = names::kAttnKBias.gguf, .slot = "attention", .role = "k_bias", .optional = true},
+    TensorRule{
+        .pattern = names::kAttnVBias.gguf, .slot = "attention", .role = "v_bias", .optional = true},
+    TensorRule{
+        .pattern = names::kAttnQNorm.gguf, .slot = "attention", .role = "q_norm", .optional = true},
+    TensorRule{
+        .pattern = names::kAttnKNorm.gguf, .slot = "attention", .role = "k_norm", .optional = true},
     TensorRule{.pattern = names::kRopeFreqs.gguf,
                .slot = "attention",
                .role = "rope_freqs",
@@ -511,8 +496,18 @@ constexpr std::array kCommandRParams{
     Real("output", "scale", 1.0),
 };
 
+constexpr std::array kCohere2Auxiliary{
+    kGgufAuxiliary[0],
+    kGgufAuxiliary[1],
+    kGgufAuxiliary[2],
+    AuxiliaryNamespace{"cohere2.vocab_size", "the vocabulary the token table states",
+                       names::kTokenEmbd.gguf, 1},
+    AuxiliaryNamespace{"command-r.vocab_size", "the vocabulary the token table states",
+                       names::kTokenEmbd.gguf, 1},
+};
+
 constexpr std::array kCommandRDialects{
-    SourceDialect{.architecture = "command-r", .container = "gguf", .auxiliary = kGgufAuxiliary},
+    SourceDialect{.architecture = "command-r", .container = "gguf", .auxiliary = kCohere2Auxiliary},
 };
 
 constexpr Mapping kCommandRMapping{
@@ -578,7 +573,7 @@ constexpr std::array kCohere2Params{
 };
 
 constexpr std::array kCohere2Dialects{
-    SourceDialect{.architecture = "cohere2", .container = "gguf", .auxiliary = kGgufAuxiliary},
+    SourceDialect{.architecture = "cohere2", .container = "gguf", .auxiliary = kCohere2Auxiliary},
 };
 
 constexpr Mapping kCohere2Mapping{

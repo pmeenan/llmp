@@ -243,6 +243,18 @@ std::expected<File, Error> Interpret(const gg::Header& header, std::uint64_t siz
   std::optional<std::uint64_t> split_tensors;
   for (std::size_t k = 0; k < header.metadata.size(); ++k) {
     const gg::KeyValue& kv = header.metadata[k];
+    if (kv.key.starts_with("prism.hadamard.") || kv.key == "prism.hadamard.transform") {
+      return Fail(Rule::kUnsupported, "rotated Hadamard Bonsai weights are unsupported", file,
+                  ItemKind::kKey, k);
+    }
+    if (kv.key == "general.file_type") {
+      const auto a = gg::IsInteger(kv.type) ? gg::SignedValue(kv.type, gg::ScalarBits(kv))
+                                            : std::optional<std::int64_t>();
+      if (a && (*a == 141 || *a == 143)) {
+        return Fail(Rule::kUnsupported, "rotated Hadamard Bonsai weights are unsupported", file,
+                    ItemKind::kKey, k);
+      }
+    }
     if (kv.key == kAlignmentKey) {
       // gguf.cpp writes a u32; any integer type names the same alignment.
       const auto a = gg::IsInteger(kv.type) ? gg::SignedValue(kv.type, gg::ScalarBits(kv))
@@ -308,6 +320,10 @@ std::expected<File, Error> Interpret(const gg::Header& header, std::uint64_t siz
   out.tensors.reserve(header.tensors.size());
   for (std::size_t i = 0; i < header.tensors.size(); ++i) {
     const gg::TensorInfo& info = header.tensors[i];
+    if (info.type == 142 || info.type == 143) {
+      return Fail(Rule::kUnsupported, "rotated Hadamard Bonsai weights are unsupported", file,
+                  ItemKind::kTensor, i);
+    }
     const auto encoding = EncodingOfGgmlType(info.type);
     if (!encoding) {
       return Fail(Rule::kUnsupported, "a GGML type the format layer does not name", file,

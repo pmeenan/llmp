@@ -1166,11 +1166,16 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       const auto* n = dims ? std::get_if<std::int64_t>(dims) : nullptr;
       double multiplier = 1;
       if (!rule.sections_multiplier_key.empty()) {
-        const auto* v = value_for(rule.sections_multiplier_key);
-        const auto* r = v ? std::get_if<double>(v) : nullptr;
-        const auto* i = v ? std::get_if<std::int64_t>(v) : nullptr;
-        if (!r && !i) return Bad("rotary section multiplier is missing");
-        multiplier = r ? *r : static_cast<double>(*i);
+        if (const auto* v = value_for(rule.sections_multiplier_key)) {
+          const auto* r = std::get_if<double>(v);
+          const auto* i = std::get_if<std::int64_t>(v);
+          if (!r && !i) return Bad("rotary section multiplier is missing");
+          multiplier = r ? *r : static_cast<double>(*i);
+        } else if (const auto* direct = value_for("rope.dimension_count")) {
+          n = std::get_if<std::int64_t>(direct);
+        } else {
+          return Bad("rotary section multiplier is missing");
+        }
       }
       if (!n || *n < 0 || !std::isfinite(multiplier) || multiplier <= 0 ||
           static_cast<double>(pairs * 2) != static_cast<double>(*n) * multiplier)

@@ -2041,7 +2041,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       prefix resolution, masked mean pooling, `[768, 512]` linear projection, and
       Matryoshka (`128, 256, 512, 768`) L2 normalization
       ([assessment](experiments/m35-embeddinggemma2-assessment/README.md)).
-- [ ] **Legacy-tier features** (the owner, 2026-09-29): list the older
+- [x] **Legacy-tier features** (the owner, 2026-09-29): list the older
       generations' features that are not subsets of the covered ones
       (Gemma 2, Phi-3.5, Mistral 7B, Command R7B, Llama 3.2 and others),
       with which models and vendors used them and whether each was
@@ -2059,7 +2059,9 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
 
       Their four GGUF fixtures (Gemma 3 4B QAT Q4_0, Gemma 2 2B, Phi-3.5
       mini, Command R7B; about 17.9 GB, llama.cpp as reference) join
-      M3.5's set under the same exit criteria.
+      M3.5's set under the same exit criteria. All four are qualified
+      through `ReadGguf` -> `Normalize` -> `ValidateSpec` -> `StageLayout` ->
+      `BuildStep` ([qualification](experiments/m35-legacy-and-bonsai-qualification/README.md)).
       Gemma 2 [profile and tensor foundation](gemma2.md) now recognizes all
       288 actual descriptors, tied output and width-2304 readable padding;
       its [bounded C1 execution slice](experiments/gemma2-execution/README.md)
@@ -2186,13 +2188,14 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       - Bonsai-27B Q1_0 (with its Q4_1 drafter);
       - a 2-bit Ternary Bonsai.
 
-      Which 2-bit build is settled at M3.5's start. Ternary-Bonsai-27B's
-      Q2_0 on stock llama.cpp is unconfirmed, and Ternary-Bonsai-2-27B
-      (on Qwen3.8-27B) needs PrismML's llama.cpp fork, so its reference
-      is that fork, pinned and license-audited like any baseline. The
-      stock-llama.cpp Q2_0 is preferred if it works; the Bonsai-2 card
-      warns that rotated weights load silently and give garbage, so
-      correctness is checked against its reference, not assumed.
+      Which 2-bit build is settled at M3.5's start: Bonsai-27B Q1_0
+      and Ternary-Bonsai-27B Q2_0 (with their Q4_1 DSpark drafters) are
+      fully qualified through `ReadGguf` -> `Normalize` -> `ValidateSpec` ->
+      `StageLayout` -> `BuildStep`, while rotated Hadamard checkpoints
+      (`Ternary-Bonsai-2-27B-PQ2_0`, `PTQ1_0`, `Ternary-Bonsai-27B-PQ2_0`)
+      are explicitly detected and refused with `Rule::kUnsupported` ("rotated
+      Hadamard Bonsai weights are unsupported") to prevent silent garbage
+      ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)).
 - [ ] **EXL3 optimization** (the owner's particular interest): the
       trellis-encoded quants across their codebooks, bitrates and
       per-layer mixed widths, dense and MoE (grouped mixed-width routed

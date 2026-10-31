@@ -1213,6 +1213,18 @@ Implemented M3.5 plan item "Qualify Flare e7b8c01 pinned same-checkpoint compara
 - **Verified in unit and live checkpoint qualification tests (`tests/unit/drafter_pipeline_test.cc`, `tests/unit/import_models_test.cc`):**
   All 13/13 tests in `drafter_pipeline_test` passed; `ImportSafetensorsModelsTest.FlareComparatorCheckpointsReadCleanly` in `import_models_test` passed against all four pinned Flare comparator checkpoints (`Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD`, `Qwen3.8-27B-NVFP4`, `NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB`, and `NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr`) and two M4 comparators on `/mnt/llm`.
 
+## M3.5 legacy-tier fixtures and PrismML 1-bit / 2-bit Bonsai qualification (2026-10-31, Spike 53)
+
+Qualified the four approved legacy GGUF fixtures (~17.9 GB) and PrismML 1-bit / 2-bit Bonsai models through the complete pipeline, and established an explicit refusal guard against rotated Hadamard weights (`docs/plan.md` lines 2044–2195; Spike 53; `docs/decisions.md` D-107, D-121) ([details](experiments/m35-legacy-and-bonsai-qualification/README.md), prospective protocol `/tmp/protocol-m35-legacy-and-bonsai-model-qualification.md`, SHA-256 `71142624b297f6c827ff298cd39e0a80c807fe48c71b8bce02b7dc5ca6becb28`):
+- **GGUF Encoding Definition for Q2_0 (`src/format/encoding.cc`):**
+  Corrected `Encoding::kQ2_0` (GGML type 42) block element count to 128 elements and 34 bytes (32 bytes 2-bit codes + 2 bytes FP16 scale), aligning with upstream GGML definition in `ggml-common.h` and matching `Ternary-Bonsai-27B-Q2_0.gguf` exact tensor offsets and sizes.
+- **Rotated Hadamard Bonsai Guard (`src/import/readers/gguf.cc`):**
+  Added explicit refusal in `import::ReadGguf` on `prism.hadamard.*` metadata keys, file types 141 (`PQ2_0`) / 143 (`PTQ1_0`), or tensor types 142 / 143, returning `Rule::kUnsupported` with diagnostic `"rotated Hadamard Bonsai weights are unsupported"`.
+- **Declarative Mappings (`src/spec/mappings/dense.cc`, `src/spec/mappings/qwen35.cc`, `src/import/normalize.cc`):**
+  Enabled Phi-3.5 LongRoPE via `rope_factors_short.weight` with `original_context_length` and `attn_factor`; added `cohere2.vocab_size` and `command-r.vocab_size` auxiliary mappings; added `full_attention_interval`, `qwen35.ssm.inner_size`, `blk.{layer}.post_attention_norm.weight` fallback, and direct `rope.dimension_count` fallback for rotary sections on Qwen3.5.
+- **Verified in unit and real checkpoint qualification tests (`tests/unit/legacy_bonsai_qualification_test.cc`):**
+  All 6/6 tests in `legacy_bonsai_qualification_test` passed across all four legacy fixtures (`gemma-3-4b-it-qat-Q4_0`, `gemma-2-2b-it-Q8_0`, `Phi-3.5-mini-instruct-Q8_0`, `c4ai-command-r7b-12-2024-Q8_0`), both Bonsai fixtures (`Bonsai-27B-Q1_0`, `Ternary-Bonsai-27B-Q2_0`) and their DSpark drafters, and all three rotated Hadamard checkpoints (`Ternary-Bonsai-2-27B-PQ2_0`, `PTQ1_0`, `Ternary-Bonsai-27B-PQ2_0`).
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

@@ -103,7 +103,7 @@ constexpr std::array kEncodings = {
     Dense(Encoding::kF8E5M2, "f8_e5m2", 8, true),
     Dense(Encoding::kE8M0, "e8m0", 8, true),
     Ggml(Encoding::kQ1_0, "q1_0", 41, 128, 18),
-    Ggml(Encoding::kQ2_0, "q2_0", 42, 64, 18),
+    Ggml(Encoding::kQ2_0, "q2_0", 42, 128, 34),
     Ggml(Encoding::kQ4_0, "q4_0", 2, 32, 18),
     Ggml(Encoding::kQ4_1, "q4_1", 3, 32, 20),
     Ggml(Encoding::kQ5_0, "q5_0", 6, 32, 22),

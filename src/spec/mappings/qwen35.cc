@@ -115,7 +115,10 @@ constexpr std::array kQwen35Tensors = {
                .role = "output",
                .layer_types = "f",
                .any_part = true},
-    TensorRule{.pattern = names::kFfnNorm.gguf, .slot = "moe", .role = "norm"},
+    TensorRule{.pattern = names::kFfnNorm.gguf,
+               .slot = "moe",
+               .role = "norm",
+               .fallback = "blk.{layer}.post_attention_norm.weight"},
     TensorRule{
         .pattern = names::kFfnGateInp.gguf, .slot = "moe", .role = "router", .any_part = true},
     TensorRule{.pattern = names::kFfnGateInpShexp.gguf,
@@ -174,7 +177,10 @@ constexpr std::array kQwen35Tensors = {
                .slot = "moe",
                .role = "down_scale",
                .optional = true},
-    TensorRule{.pattern = names::kFfnNorm.gguf, .slot = "ffn", .role = "norm"},
+    TensorRule{.pattern = names::kFfnNorm.gguf,
+               .slot = "ffn",
+               .role = "norm",
+               .fallback = "blk.{layer}.post_attention_norm.weight"},
     TensorRule{.pattern = names::kFfnGate.gguf, .slot = "ffn", .role = "gate", .any_part = true},
     TensorRule{.pattern = names::kFfnUp.gguf, .slot = "ffn", .role = "up", .any_part = true},
     TensorRule{.pattern = names::kFfnDown.gguf, .slot = "ffn", .role = "down", .any_part = true},
@@ -301,6 +307,7 @@ constexpr std::array kQwen35KeyAliases = {
 };
 constexpr auto kQwen35TensorAliases = Aliases(
     names::kTokenEmbd, names::kOutputNorm, names::kOutput, names::kAttnNorm, names::kFfnNorm,
+    TensorAlias{"blk.{layer}.post_attention_norm.weight", "blk.{layer}.ffn_norm.weight"},
     names::kAttnQkv, names::kAttnGate, names::kSsmBeta, names::kSsmAlpha, names::kSsmDt,
     names::kSsmA, names::kSsmConv1d, names::kSsmNorm, names::kSsmOut, names::kAttnQ, names::kAttnK,
     names::kAttnV, names::kAttnQNorm, names::kAttnKNorm, names::kAttnOutput, names::kFfnGate,
@@ -310,8 +317,8 @@ constexpr auto kQwen35TensorAliases = Aliases(
     names::kFfnGateExps, names::kFfnUpExps, names::kFfnDownExps, names::kFfnGateExpsSwitch,
     names::kFfnUpExpsSwitch, names::kFfnDownExpsSwitch);
 constexpr std::array<std::string_view, 7> kQwen35IgnoredPrefixes{
-    "model.vision_tower.", "model.visual.", "vision_tower.", "visual.", "multi_modal_projector.",
-    "mtp.", "language_model.mtp."};
+    "model.vision_tower.",    "model.visual.", "vision_tower.",      "visual.",
+    "multi_modal_projector.", "mtp.",          "language_model.mtp."};
 constexpr std::array kQwen35Requirements = {
     ScalarRequirement{.key = "rope.mrope_interleaved", .optional = true, .boolean = true},
     ScalarRequirement{
@@ -324,6 +331,17 @@ constexpr auto kQwen35Semantic = [] {
   out[kHfSemantic.size() + 1] = "mamba_*";
   out[kHfSemantic.size() + 2] = "output_gate_type";
   out[kHfSemantic.size() + 3] = "indexer_*";
+  return out;
+}();
+constexpr auto kQwen35Auxiliary = [] {
+  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 2> out{};
+  std::ranges::copy(kNativeAuxiliary, out.begin());
+  out[kNativeAuxiliary.size()] = AuxiliaryNamespace{
+      "qwen35.ssm.inner_size", "linear value width stated by its output projection",
+      "blk.0.ssm_out.weight", 0};
+  out[kNativeAuxiliary.size() + 1] =
+      AuxiliaryNamespace{"ssm.inner_size", "linear value width stated by its output projection",
+                         "blk.0.ssm_out.weight", 0};
   return out;
 }();
 constexpr std::array kQwen35Lists = {
@@ -344,6 +362,7 @@ constexpr Mapping kQwen35Mapping{
     .context_key = "context_length",
     .layer_types = "lllf",
     .layer_type_key = "layer_types",
+    .layer_type_interval_key = "full_attention_interval",
     .layer_type_codes = kQwen35LayerTypeCodes,
     .slots = kQwen35Slots,
     .tensors = kQwen35Tensors,
@@ -353,7 +372,7 @@ constexpr Mapping kQwen35Mapping{
     .containers = kQwen35Containers,
     .tensor_aliases = kQwen35TensorAliases,
     .key_aliases = kQwen35KeyAliases,
-    .auxiliary = kNativeAuxiliary,
+    .auxiliary = kQwen35Auxiliary,
     .requirements = kQwen35Requirements,
     .lists = kQwen35Lists,
     .extended_components = true,

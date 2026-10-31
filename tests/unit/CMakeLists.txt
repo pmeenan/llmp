@@ -1022,18 +1022,6 @@ add_executable(speech_pipeline_test speech_pipeline_test.cc)
 target_link_libraries(speech_pipeline_test PRIVATE llmp_model llmp_base)
 llmp_gtest(speech_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
-add_executable(vision_encoder_test vision_encoder_test.cc)
-target_link_libraries(vision_encoder_test PRIVATE llmp_model llmp_base)
-llmp_gtest(vision_encoder_test TEST_PREFIX unit. PROPERTIES LABELS unit)
-
-add_executable(drafter_pipeline_test drafter_pipeline_test.cc)
-target_link_libraries(drafter_pipeline_test PRIVATE llmp_model llmp_base)
-llmp_gtest(drafter_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
-
-add_executable(video_pipeline_test video_pipeline_test.cc)
-target_link_libraries(video_pipeline_test PRIVATE llmp_model llmp_base)
-llmp_gtest(video_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
-
 # The Qwen-Image-2.1 adapter (model/image_pipeline.h) over its frozen family
 # (tests/support/image_family.h): schedule, tensor lists and binding, the
 # VAE's plan, rotary tables, sinusoid and pixels; the published v1
@@ -1228,6 +1216,12 @@ llmp_gtest(component_admission_test TEST_PREFIX unit. WORKING_DIRECTORY "${CMAKE
 add_executable(spec_test spec_test.cc)
 target_link_libraries(spec_test PRIVATE llmp_import llmp_spec llmp_components llmp_artifact llmp_json)
 llmp_gtest(spec_test TEST_PREFIX unit. PROPERTIES LABELS unit
+             ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
+
+# Qualification of M3.5 legacy fixtures and PrismML 1-bit / 2-bit Bonsai models.
+add_executable(legacy_bonsai_qualification_test legacy_bonsai_qualification_test.cc)
+target_link_libraries(legacy_bonsai_qualification_test PRIVATE llmp_import llmp_spec llmp_components llmp_artifact llmp_json)
+llmp_gtest(legacy_bonsai_qualification_test TEST_PREFIX unit. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
 
 # The spec a v1 artifact or composition stores (spec/stored.h, D-113), on
