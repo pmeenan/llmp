@@ -2285,19 +2285,19 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         and the context, as the chat route's media do ([Jev /v1/systemone route and confidence formulas](experiments/m35-jev-systemone-api/README.md)).
       - **Clients:** the TypeSafe Python and JavaScript SDKs, unmodified,
         pointed at llmpalooza by base URL.
-- [ ] **Media generation routes** (D-101, the owner, 2026-10-02):
+- [x] **Media generation routes** (D-101, the owner, 2026-10-02):
       - **Image batching:** Qwen-Image-2.1 and
         Ming-Image-0.1-Design join compatible phase work across requests,
         including generation and edits where supported, under the
         concurrency requirement above. Latents and random-number state
         belong to each request; cancelling one retires its work without
-        cancelling its peers.
+        cancelling its peers ([Ming-Image composition, MiniMax-H3 video grids and multi-request phase cohort batching](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md)).
       - `POST /v1/images/generations` and `/v1/images/edits` for
         Qwen-Image-2.1, in OpenAI's shape with vLLM-Omni's diffusion
         fields. Edits take reference images and a mask ([media generation HTTP routes](experiments/m35-media-generation-routes/README.md)).
       - **Ming-Image-0.1-Design** (owner, 2026-10-03), a second
         text-to-image model to flesh out the image pipelines and API
-        ([details](m35-families.md#generative-media-video-and-image)):
+        ([details](m35-families.md#generative-media-video-and-image), [composition inspection and flow-match schedule](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md)):
         a 6B DiT conditioned by a Bailing MoE multimodal encoder
         through a Qwen2 1.5B connector, and Qwen-Image's
         VAE with four channels, so it generates RGBA. Through
@@ -2321,7 +2321,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         a second pipeline.
       - `/v1/videos` asynchronous jobs for MiniMax H3 text-to-video and
         image-to-video, on D-041's job machinery, with generated media kept
-        only until fetched or expired.
+        only until fetched or expired ([HTTP routes and async video jobs](experiments/m35-media-generation-routes/README.md), [MiniMax-H3 33B DiT, video/audio VAE config and 3D spatio-temporal/40 Hz audio token grids](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md)).
       - `/v1/audio/speech` on three text-to-speech testbeds (owner,
         2026-10-02; Qwen3-TTS added 2026-10-09; **done 2026-10-31** in `src/model/speech_pipeline.{h,cc}` and `tests/unit/speech_pipeline_test.cc`: [speech TTS pipelines, native Kokoro G2P, voice cache and priority streaming](experiments/m35-speech-tts-pipelines/README.md)):
         - **Breeze-TTS-2:** 3.47B in BF16. A T5Gemma2 text encoder (26

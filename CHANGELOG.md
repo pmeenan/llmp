@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Ming-Image-0.1-Design composition config, MiniMax-H3 video diffusion spatio-temporal grids, and multi-request diffusion phase cohort batching
+  (`src/model/video_pipeline.{h,cc}`, `src/model/CMakeLists.txt`, `tests/unit/video_pipeline_test.cc`, `tests/unit/CMakeLists.txt`):
+  added `InspectMingImageDirectory` and `ComputeMingFlowMatchSchedule` ($\sigma_i = s t_i / (1 + (s - 1) t_i)$, shift $s = 6.0$); added `InspectMiniMaxH3Directory` and `ComputeMiniMaxH3LatentGrid` ($1 + (F - 1)/4$ temporal, $16\times$ spatial, 40 Hz audio tokens); and added `InitializeRequestLatents` (SplitMix64 / Box-Muller) and `DiffusionPhaseCohort` with compatible phase batching and peer-preserving mid-flight request cancellation, verified against the archived `inclusionAI/Ming-Image-0.1-Design` and `MiniMaxAI/MiniMax-H3` checkpoints on `/mnt/llm`, completing Spike 52 ([evidence](docs/experiments/m35-ming-image-and-video-diffusion-pipelines/README.md)).
+
 - EAGLE-3, DFlash/DFlash2, Gemma 4 assistant masked embedding centroids, and Muse-Glimmer drafter pipelines
   (`src/model/drafter_pipeline.{h,cc}`, `src/model/CMakeLists.txt`, `tests/unit/drafter_pipeline_test.cc`, `tests/unit/CMakeLists.txt`):
   added `InspectDrafterConfig`, `InspectDrafterSafetensorsHeader`, `InspectDrafterDirectory`, `ExecuteEagle3ConcatFc`, `EvaluateEagle3FeatureFusion`, `ExecuteDFlashHiddenContextFc`, `EvaluateDFlash2CandidateSelector`, `LoadMaskedEmbeddingCentroids`, `LookupMaskedEmbeddingCentroid`, `EvaluateGemma4CentroidShortlist`, `MapDrafterToTargetVocab`, `ComputeMtpStageLogits`, and `VerifyDrafterTargetAlignment` covering all 8 drafter family variants and verified across all 15 archived drafter checkpoints on `/mnt/llm`, completing Spike 50 ([evidence](docs/experiments/m35-drafters-eagle3-dflash2-and-mtp/README.md)).

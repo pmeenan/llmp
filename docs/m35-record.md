@@ -1189,6 +1189,18 @@ Implemented M3.5 drafter family inspection, tensor verification, and mathematica
 - **Verified in unit and real checkpoint tests (`tests/unit/drafter_pipeline_test.cc`):**
   All 9/9 tests in `drafter_pipeline_test` passed, including inspection of all 15 archived drafter checkpoints and live centroid loading on `google/gemma-4-E2B-it-assistant`.
 
+## Ming-Image-0.1-Design composition, MiniMax-H3 video grids and multi-request diffusion phase batching (2026-10-31, Spike 52)
+
+Implemented M3.5 plan item "Media generation routes: Ming-Image-0.1-Design, MiniMax-H3 video diffusion and multi-request phase cohort batching" (`docs/plan.md` lines 2288–2325; Spike 52; `docs/decisions.md` D-089, D-101, D-102, D-122) ([details](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md), prospective protocol `/tmp/protocol-m35-ming-image-and-video-diffusion-pipelines.md`, SHA-256 `d795c19db32f491d50d96445b032daf1434e0f359fb24240ce6fe9efc5b4a4a5`):
+- **Ming-Image-0.1-Design Composition & Flow-Matching Schedule (`src/model/video_pipeline.{h,cc}`):**
+  Added `MingImageCompositionInfo`, `InspectMingImageDirectory`, and `ComputeMingFlowMatchSchedule` ($\sigma_i = s t_i / (1 + (s - 1) t_i)$, shift $s = 6.0$) inspecting the 5-component `transformer`, `mllm` (`bailingmm_moe_v2_lite`, selected hidden state layers `[5, 12, 20]`), `connector`, `mlp`, `vae` (4-channel RGBA), and `scheduler` directories on `inclusionAI/Ming-Image-0.1-Design`.
+- **MiniMax-H3 Video & Audio VAE Config & Spatio-Temporal Grids (`src/model/video_pipeline.{h,cc}`):**
+  Added `MiniMaxH3ConfigInfo`, `InspectMiniMaxH3Directory`, and `ComputeMiniMaxH3LatentGrid` ($1 + (F - 1) / 4$ temporal, $16\times$ spatial, 40 Hz audio tokens, verifying 5s $512^2 \to 30,720$ and 15s $512^2 \to 92,160$ video tokens on `MiniMaxAI/MiniMax-H3`).
+- **Multi-Request Phase Cohort Batching & Non-Disruptive Cancellation (`src/model/video_pipeline.{h,cc}`):**
+  Added `InitializeRequestLatents` (per-request SplitMix64 / Box-Muller Gaussian latents) and `DiffusionPhaseCohort` (`GroupCompatiblePhaseRequests`, `CancelRequest`, `StepEuler`), verifying that cancelling request $A$ mid-flight leaves peer request $B$ producing bit-for-bit identical final latents to a solo run.
+- **Verified in unit and real checkpoint tests (`tests/unit/video_pipeline_test.cc`):**
+  All 9/9 tests in `video_pipeline_test` passed against both synthetic inputs and the archived `inclusionAI/Ming-Image-0.1-Design` and `MiniMaxAI/MiniMax-H3` checkpoints on `/mnt/llm`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

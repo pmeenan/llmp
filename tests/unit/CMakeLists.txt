@@ -1030,6 +1030,10 @@ add_executable(drafter_pipeline_test drafter_pipeline_test.cc)
 target_link_libraries(drafter_pipeline_test PRIVATE llmp_model llmp_base)
 llmp_gtest(drafter_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+add_executable(video_pipeline_test video_pipeline_test.cc)
+target_link_libraries(video_pipeline_test PRIVATE llmp_model llmp_base)
+llmp_gtest(video_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 # The Qwen-Image-2.1 adapter (model/image_pipeline.h) over its frozen family
 # (tests/support/image_family.h): schedule, tensor lists and binding, the
 # VAE's plan, rotary tables, sinusoid and pixels; the published v1
