@@ -2336,12 +2336,12 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
             synthesis) and are documented for client authors.
       - Stable Diffusion WebUI's `/sdapi/v1/txt2img`, `/img2img`,
         `/sd-models` and `/options` over the same pipeline, for Open
-        WebUI, SillyTavern and LibreChat.
+        WebUI, SillyTavern and LibreChat. **Done 2026-10-31** (`ParseSdWebUiRequest`, `FormatSdWebUiResponse`, `FormatSdModelsJson` and `FormatSdOptionsJson` in `src/runtime/api.{h,cc}`, `src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`, `src/runtime/api_server.{h,cc}`; [report](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md)).
       - Images in chat responses (OpenRouter's `message.images` and
         `delta.images`, D-046), so a chat request to an image model
-        returns its image.
+        returns its image. **Done 2026-10-31** (`CompletionJson` `images` parameter and `ImageChunkJson` in `src/runtime/api.{h,cc}` and `chat_image_route` in `src/runtime/api_connection.cc` / `src/runtime/api_dispatch.cc`; [report](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md)).
       - `POST /v1/audio/transcriptions` on the audio carrier, in OpenAI's
-        shape, for voice input in Open WebUI and LibreChat.
+        shape, for voice input in Open WebUI and LibreChat. **Done 2026-10-31** (`ParseAudioTranscriptionRequest`, `FormatAudioTranscriptionResponse` and `Backend::TranscribeAudio` in `src/runtime/api.{h,cc}`, `src/runtime/api_server.h`, `src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`; [report](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md)).
       - An optional **MCP media server**, a separate process calling these
         routes. It is how coding agents whose built-in image generation
         cannot point at a local server mix generated images into chat:

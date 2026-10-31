@@ -507,6 +507,32 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
     }
     return std::nullopt;
   }
+  if (request.path == "/sdapi/v1/sd-models") {
+    if (request.method != "GET") {
+      return method_not_allowed("GET");
+    }
+    return std::nullopt;
+  }
+  if (request.path == "/sdapi/v1/options") {
+    if (request.method != "GET" && request.method != "POST") {
+      return method_not_allowed("GET, POST");
+    }
+    if (request.method == "POST") {
+      const std::string* type = request.Find("content-type");
+      std::string media;
+      if (type != nullptr) {
+        for (const char ch : std::string_view(*type).substr(0, type->find(';'))) {
+          if (ch != ' ' && ch != '\t') {
+            media += ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : ch;
+          }
+        }
+      }
+      if (media != kJson) {
+        return refuse(Refusal(415, "the body must be Content-Type: application/json"));
+      }
+    }
+    return std::nullopt;
+  }
   if (request.path.starts_with("/v1/videos/")) {
     std::string_view rest = std::string_view(request.path).substr(11);
     if (rest.ends_with("/content")) {
@@ -530,11 +556,13 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
       request.path != "/v1/messages" && request.path != "/v1/messages/count_tokens" &&
       request.path != "/v1/systemone" && request.path != "/v1/images/generations" &&
       request.path != "/v1/images/edits" && request.path != "/v1/audio/speech" &&
-      request.path != "/v1/videos") {
+      request.path != "/v1/audio/transcriptions" && request.path != "/sdapi/v1/txt2img" &&
+      request.path != "/sdapi/v1/img2img" && request.path != "/v1/videos") {
     return refuse(Refusal(404,
                           "no such route; this runtime serves /v1/chat/completions, "
                           "/v1/completions, /v1/messages, /v1/systemone, /v1/images/generations, "
-                          "/v1/images/edits, /v1/audio/speech, /v1/videos and /v1/models"));
+                          "/v1/images/edits, /v1/audio/speech, /v1/audio/transcriptions, "
+                          "/sdapi/v1/txt2img, /sdapi/v1/img2img, /v1/videos and /v1/models"));
   }
   if (request.method != "POST") {
     return method_not_allowed("POST");
@@ -548,7 +576,12 @@ std::optional<Server::HeadRefusal> Server::Screen(const Connection& c,
       }
     }
   }
-  if (media != kJson) {
+  if (request.path == "/v1/audio/transcriptions") {
+    if (media != kJson && media != "multipart/form-data") {
+      return refuse(
+          Refusal(415, "the body must be Content-Type: application/json or multipart/form-data"));
+    }
+  } else if (media != kJson) {
     return refuse(Refusal(415, "the body must be Content-Type: application/json"));
   }
   return std::nullopt;
@@ -599,6 +632,31 @@ void Server::OnRequest(Connection& c, http::Request request) {
   }
   const bool anthropic_client =
       request.Find("anthropic-version") != nullptr || request.Find("x-api-key") != nullptr;
+  if (request.path == "/sdapi/v1/sd-models") {
+    answer(FormatSdModelsJson(models_));
+    return;
+  }
+  if (request.path == "/sdapi/v1/options") {
+    if (request.method == "GET") {
+      answer(FormatSdOptionsJson(DefaultSdModel()));
+      return;
+    }
+    if (request.method == "POST") {
+      auto doc = base::json::Parse(request.body);
+      if (doc && doc->root().is_object()) {
+        for (std::size_t j = 0; j < doc->root().size(); ++j) {
+          if (doc->root().key(j) == "sd_model_checkpoint") {
+            const auto val = doc->root().member(j);
+            if (val.is_string() && !val.string().empty()) {
+              SetSdModelCheckpoint(std::string(val.string()));
+            }
+          }
+        }
+      }
+      answer("{}");
+      return;
+    }
+  }
   if (request.path == "/v1/models") {
     answer(anthropic_client ? AnthropicModelsJson(models_, created_)
                             : ModelsJson(models_, created_));
@@ -701,6 +759,10 @@ void Server::OnRequest(Connection& c, http::Request request) {
       request.path == "/v1/images/generations" || request.path == "/v1/images/edits";
   const bool is_edit = request.path == "/v1/images/edits";
   const bool audio_speech_route = request.path == "/v1/audio/speech";
+  const bool sd_webui_route =
+      request.path == "/sdapi/v1/txt2img" || request.path == "/sdapi/v1/img2img";
+  const bool is_sd_img2img = request.path == "/sdapi/v1/img2img";
+  const bool audio_transcription_route = request.path == "/v1/audio/transcriptions";
   if (messages_route || count_tokens_route) {
     channel->encoder = StreamEncoder(StreamRoute::kMessages);
     if (messages_route) {
@@ -716,6 +778,10 @@ void Server::OnRequest(Connection& c, http::Request request) {
       channel->id.replace(0, 9, "img-");
     } else if (audio_speech_route) {
       channel->id.replace(0, 9, "aud-");
+    } else if (sd_webui_route) {
+      channel->id.replace(0, 9, "sd-");
+    } else if (audio_transcription_route) {
+      channel->id.replace(0, 9, "trsc-");
     }
   }
   auto parse = std::make_unique<Parse>();
@@ -728,6 +794,13 @@ void Server::OnRequest(Connection& c, http::Request request) {
   parse->image_gen_route = image_gen_route;
   parse->is_edit = is_edit;
   parse->audio_speech_route = audio_speech_route;
+  parse->sd_webui_route = sd_webui_route;
+  parse->is_sd_img2img = is_sd_img2img;
+  parse->default_model = DefaultSdModel();
+  parse->audio_transcription_route = audio_transcription_route;
+  if (const std::string* ct = request.Find("content-type")) {
+    parse->content_type = *ct;
+  }
   parse->body = std::move(request.body);
   parse->body_charge = std::move(body_charge);
   // A large body is parsed on the parse thread, so this thread goes on
@@ -929,19 +1002,24 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   const bool systemone_route = parse.systemone_route;
   const bool image_gen_route = parse.image_gen_route;
   const bool audio_speech_route = parse.audio_speech_route;
+  const bool sd_webui_route = parse.sd_webui_route;
+  const bool is_sd_img2img = parse.is_sd_img2img;
+  const bool audio_transcription_route = parse.audio_transcription_route;
   std::expected<ChatRequest, Error>& parsed = parse.parsed;
   std::optional<CompletionRequest>& literal = parse.literal;
   std::optional<SystemOneRequest>& systemone = parse.systemone;
   std::optional<ImageGenerationRequest>& image_gen = parse.image_gen;
   std::optional<AudioSpeechRequest>& audio_speech = parse.audio_speech;
+  std::optional<AudioTranscriptionRequest>& audio_transcription = parse.audio_transcription;
   if (!parsed) {
     Refuse(c, parsed.error());
     return;
   }
-  const auto& ignored_names = image_gen      ? image_gen->ignored
-                              : audio_speech ? audio_speech->ignored
-                              : systemone    ? systemone->ignored
-                                             : parsed->ignored;
+  const auto& ignored_names = audio_transcription ? audio_transcription->ignored
+                              : image_gen         ? image_gen->ignored
+                              : audio_speech      ? audio_speech->ignored
+                              : systemone         ? systemone->ignored
+                                                  : parsed->ignored;
   for (const std::string& name :
        ignored_.Record(ignored_names, static_cast<std::int64_t>(std::time(nullptr)))) {
     Log(
@@ -957,7 +1035,14 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     Refuse(c, error);
     return;
   }
-  if (!model->chat && !image_gen_route && !audio_speech_route) {
+  const bool chat_completions_route =
+      !literal_route && !messages_route && !count_tokens_route && !systemone_route &&
+      !image_gen_route && !audio_speech_route && !sd_webui_route && !audio_transcription_route;
+  const bool chat_image_route =
+      chat_completions_route && (model->image || (!model->chat && model->name != "whisper"));
+
+  if (!model->chat && !image_gen_route && !audio_speech_route && !sd_webui_route &&
+      !audio_transcription_route && !chat_image_route) {
     Error error =
         Refusal(400, "This is not a text model and thus not supported by a completions endpoint",
                 "model_not_supported");
@@ -980,7 +1065,8 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   if (systemone) {
     text += RenderSystemOnePrompt(*systemone).text.size();
   }
-  if (!image_gen_route && !audio_speech_route &&
+  if (!image_gen_route && !audio_speech_route && !sd_webui_route && !audio_transcription_route &&
+      !chat_image_route &&
       ((model->render_bytes != 0 && text > model->render_bytes) ||
        (literal && model->context != 0 && literal->token_ids.size() > model->context))) {
     Error error = Refusal(
@@ -1004,8 +1090,10 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   if (literal_route) {
     channel->id.replace(0, 9, "cmpl-");
   }
-  channel->stream =
-      (systemone_route || image_gen_route || audio_speech_route) ? false : parsed->stream;
+  channel->stream = (systemone_route || image_gen_route || audio_speech_route ||
+                     sd_webui_route || audio_transcription_route)
+                        ? false
+                        : parsed->stream;
   channel->queued_at = Clock::now();
   bool stopping = false;
   bool unhealthy = false;
@@ -1039,11 +1127,16 @@ void Server::OnParsed(Connection& c, Parse& parse) {
       pending.systemone = std::move(systemone);
       pending.image_gen = std::move(image_gen);
       pending.audio_speech = std::move(audio_speech);
+      pending.audio_transcription = std::move(audio_transcription);
       pending.messages_route = messages_route;
       pending.count_tokens_route = count_tokens_route;
       pending.systemone_route = systemone_route;
       pending.image_gen_route = image_gen_route;
       pending.audio_speech_route = audio_speech_route;
+      pending.sd_webui_route = sd_webui_route;
+      pending.is_sd_img2img = is_sd_img2img;
+      pending.chat_image_route = chat_image_route;
+      pending.audio_transcription_route = audio_transcription_route;
       pending.charge = std::move(parse.request_charge);
       queue_.push_back(std::move(pending));
       ++enqueued_;

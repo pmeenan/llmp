@@ -240,6 +240,11 @@ struct Server::Parse {
   bool image_gen_route = false;
   bool is_edit = false;
   bool audio_speech_route = false;
+  bool sd_webui_route = false;
+  bool is_sd_img2img = false;
+  std::string default_model;
+  bool audio_transcription_route = false;
+  std::string content_type;
   std::string body;
   MemoryCharge body_charge;  // the body's buffer
   std::expected<ChatRequest, Error> parsed;
@@ -247,6 +252,7 @@ struct Server::Parse {
   std::optional<SystemOneRequest> systemone;
   std::optional<ImageGenerationRequest> image_gen;
   std::optional<AudioSpeechRequest> audio_speech;
+  std::optional<AudioTranscriptionRequest> audio_transcription;
   MemoryCharge request_charge;  // the parsed request's bytes
   std::uint64_t denials = 0;    // the request memory's when it began to wait
   bool large = false;           // its body was large (the heap is trimmed after it)
@@ -256,7 +262,27 @@ struct Server::Parse {
   // cannot take the charges now but its driver may grow it (`may_wait`):
   // the caller waits for it and runs the parse again.
   bool Run(RequestMemory& memory, bool may_wait) {
-    if (image_gen_route) {
+    if (sd_webui_route) {
+      auto raw = ParseSdWebUiRequest(body, is_sd_img2img, default_model);
+      if (raw) {
+        image_gen = std::move(*raw);
+        ChatRequest req;
+        req.model = image_gen->model;
+        parsed = std::move(req);
+      } else {
+        parsed = std::unexpected(raw.error());
+      }
+    } else if (audio_transcription_route) {
+      auto raw = ParseAudioTranscriptionRequest(body, content_type);
+      if (raw) {
+        audio_transcription = std::move(*raw);
+        ChatRequest req;
+        req.model = audio_transcription->model;
+        parsed = std::move(req);
+      } else {
+        parsed = std::unexpected(raw.error());
+      }
+    } else if (image_gen_route) {
       auto raw = ParseImageGenerationRequest(body, is_edit);
       if (raw) {
         image_gen = std::move(*raw);
@@ -306,17 +332,19 @@ struct Server::Parse {
       return !parsed && parsed.error().code == "request_memory_busy" && may_wait && memory.grows();
     };
     if (parsed) {
-      const std::uint64_t bytes = image_gen      ? RequestBytes(*image_gen)
-                                  : audio_speech ? RequestBytes(*audio_speech)
-                                  : systemone    ? RequestBytes(*systemone)
-                                  : literal      ? RequestBytes(*literal)
-                                                 : RequestBytes(*parsed);
+      const std::uint64_t bytes = audio_transcription ? RequestBytes(*audio_transcription)
+                                  : image_gen         ? RequestBytes(*image_gen)
+                                  : audio_speech      ? RequestBytes(*audio_speech)
+                                  : systemone         ? RequestBytes(*systemone)
+                                  : literal           ? RequestBytes(*literal)
+                                                      : RequestBytes(*parsed);
       if (!request_charge.Add(memory, bytes)) {
         parsed = std::unexpected(MemoryRefusal(memory, bytes, "the parsed request"));
         literal.reset();
         systemone.reset();
         image_gen.reset();
         audio_speech.reset();
+        audio_transcription.reset();
       }
     }
     if (busy()) {
@@ -324,6 +352,7 @@ struct Server::Parse {
       systemone.reset();
       image_gen.reset();
       audio_speech.reset();
+      audio_transcription.reset();
       return false;
     }
     large = body.size() >= server_detail::kTrimAfterBytes;

@@ -407,6 +407,16 @@ class Backend {
                                  .param = {},
                                  .code = {}});
   }
+  virtual std::expected<AudioTranscriptionResult, Error> TranscribeAudio(
+      const AudioTranscriptionRequest& request, Exchange& exchange) {
+    (void)request;
+    (void)exchange;
+    return std::unexpected(Error{.status = 501,
+                                 .type = "not_implemented_error",
+                                 .message = "audio transcription models are unavailable",
+                                 .param = {},
+                                 .code = {}});
+  }
   // Absent, every request retains the existing serial Complete path.
   virtual CooperativeBackend* cooperative() { return nullptr; }
   // After the response is handed to the I/O thread: work off the
@@ -533,6 +543,9 @@ class Server {
   VideoJobStore& video_jobs() { return video_jobs_; }
   const VideoJobStore& video_jobs() const { return video_jobs_; }
 
+  std::string DefaultSdModel() const;
+  void SetSdModelCheckpoint(std::string checkpoint);
+
   struct Channel;
   struct Connection;
 
@@ -544,11 +557,16 @@ class Server {
     std::optional<SystemOneRequest> systemone;
     std::optional<ImageGenerationRequest> image_gen;
     std::optional<AudioSpeechRequest> audio_speech;
+    std::optional<AudioTranscriptionRequest> audio_transcription;
     bool messages_route = false;
     bool count_tokens_route = false;
     bool systemone_route = false;
     bool image_gen_route = false;
     bool audio_speech_route = false;
+    bool sd_webui_route = false;
+    bool is_sd_img2img = false;
+    bool chat_image_route = false;
+    bool audio_transcription_route = false;
     MemoryCharge charge;  // the parsed request's bytes
     // A request that yielded its place: what its backend continues it from
     // and its response's progress (Stream).
@@ -750,6 +768,8 @@ class Server {
   std::jthread parser_;
 
   VideoJobStore video_jobs_;
+  mutable std::mutex sd_mutex_;
+  std::string sd_model_checkpoint_;
 };
 
 }  // namespace llmp::runtime::api

@@ -2456,7 +2456,15 @@ class FakeBackend final : public api::Backend {
              .context = 0,
              .render_bytes = 0,
              .display_name = {},
-             .description = {}},
+             .description = {},
+             .image = true},
+            {.name = "whisper",
+             .chat = false,
+             .context = 0,
+             .render_bytes = 0,
+             .display_name = {},
+             .description = {},
+             .image = false},
             {.name = "tiny",
              .chat = true,
              .context = 16,
@@ -2719,6 +2727,11 @@ class FakeBackend final : public api::Backend {
       const api::ImageGenerationRequest& request, api::Exchange& exchange) override {
     (void)exchange;
     ++generate_images_calls;
+    last_image_prompt = request.prompt;
+    last_image_steps = request.num_inference_steps;
+    last_image_guidance = request.guidance_scale;
+    last_image_seed = request.seed;
+    last_image_denoising = request.denoising_strength;
     if (request.model == "fail") {
       return std::unexpected(api::Error{.status = 500,
                                         .type = "server_error",
@@ -2734,6 +2747,43 @@ class FakeBackend final : public api::Backend {
     res.size_adjustment_log = request.size_adjustment_log;
     for (std::uint32_t i = 0; i < request.n; ++i) {
       res.b64_images.push_back("fake_b64_image_data");
+    }
+    return res;
+  }
+
+  std::expected<api::AudioTranscriptionResult, api::Error> TranscribeAudio(
+      const api::AudioTranscriptionRequest& request, api::Exchange& exchange) override {
+    (void)exchange;
+    ++transcribe_audio_calls;
+    last_transcription_windows = request.windows.size();
+    last_transcription_duration = request.duration_seconds;
+    if (request.model == "fail") {
+      return std::unexpected(api::Error{.status = 500,
+                                        .type = "server_error",
+                                        .message = "transcription failed",
+                                        .param = {},
+                                        .code = {}});
+    }
+    api::AudioTranscriptionResult res;
+    res.text = "Hello world transcribing audio";
+    res.language = request.language.value_or("english");
+    res.duration = request.duration_seconds;
+    if (request.windows.empty()) {
+      api::AudioSegment seg;
+      seg.id = 0;
+      seg.start = 0.0;
+      seg.end = request.duration_seconds > 0.0 ? request.duration_seconds : 1.0;
+      seg.text = "Hello world transcribing audio";
+      res.segments.push_back(seg);
+    } else {
+      for (const auto& win : request.windows) {
+        api::AudioSegment seg;
+        seg.id = static_cast<std::uint32_t>(win.window_index);
+        seg.start = win.start_seconds;
+        seg.end = win.start_seconds + win.duration_seconds;
+        seg.text = "Hello world transcribing audio";
+        res.segments.push_back(seg);
+      }
     }
     return res;
   }
@@ -2767,6 +2817,14 @@ class FakeBackend final : public api::Backend {
   std::atomic<unsigned> decide_calls{0};
   std::atomic<unsigned> generate_images_calls{0};
   std::atomic<unsigned> synthesize_speech_calls{0};
+  std::atomic<unsigned> transcribe_audio_calls{0};
+  std::size_t last_transcription_windows{0};
+  double last_transcription_duration{0.0};
+  std::string last_image_prompt;
+  std::uint32_t last_image_steps{0};
+  float last_image_guidance{0.0f};
+  std::optional<std::uint64_t> last_image_seed;
+  float last_image_denoising{0.0f};
   std::atomic<unsigned> yields{0};
   std::atomic<unsigned> resumes{0};
   std::atomic<bool> fail_release_working_set{false};
@@ -3295,6 +3353,14 @@ class ServerTest : public ::testing::Test {
         path, extra, body.size(), body);
   }
 
+  static std::string PostMultipart(std::string_view path, std::string_view boundary,
+                                   std::string_view body, std::string_view extra = "") {
+    return std::format(
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: "
+        "multipart/form-data; boundary={}\r\n{}Content-Length: {}\r\n\r\n{}",
+        path, boundary, extra, body.size(), body);
+  }
+
   static std::string Chat(std::string_view text, std::string_view fields = "",
                           std::string_view model = "alpha") {
     return std::format(R"({{"model":"{}","messages":[{{"role":"user","content":"{}"}}]{}}})", model,
@@ -3571,7 +3637,7 @@ TEST_F(ServerTest, RefusesBeforeAnyWork) {
   // refusal before admission.
   EXPECT_THAT(Exchange(Post(Chat("x", "", "beta"))),
               AllOf(StartsWith("HTTP/1.1 404 "), HasSubstr(R"("code":"model_not_found")")));
-  EXPECT_THAT(Exchange(Post(Chat("x", "", "image"))),
+  EXPECT_THAT(Exchange(Post(Chat("x", "", "whisper"))),
               AllOf(StartsWith("HTTP/1.1 400 "), HasSubstr(R"("code":"model_not_supported")")));
   EXPECT_THAT(Exchange(Post(Chat("fail"))),
               AllOf(StartsWith("HTTP/1.1 400 "), HasSubstr("context_length_exceeded")));
@@ -6422,6 +6488,224 @@ TEST_F(ServerTest, VideoJobLifecycleRoutes) {
   const std::string get_deleted_raw =
       Exchange(std::format("GET /v1/videos/{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", job_id));
   EXPECT_THAT(get_deleted_raw, StartsWith("HTTP/1.1 404 "));
+}
+
+TEST_F(ServerTest, StableDiffusionWebUiRoutes) {
+  // GET /sdapi/v1/sd-models
+  const std::string models_raw =
+      Exchange("GET /sdapi/v1/sd-models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+  EXPECT_THAT(models_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(models_raw, HasSubstr("Content-Type: application/json\r\n"));
+  auto models_doc = json::Parse(BodyOf(models_raw));
+  ASSERT_TRUE(models_doc.has_value());
+  ASSERT_GE(models_doc->root().size(), 1U);
+  EXPECT_EQ(In(models_doc->root().at(0), {"title"}).string(), "image");
+  EXPECT_EQ(In(models_doc->root().at(0), {"model_name"}).string(), "image");
+
+  // GET /sdapi/v1/options (initial checkpoint defaults to first non-chat model: "image")
+  const std::string opts_raw =
+      Exchange("GET /sdapi/v1/options HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+  EXPECT_THAT(opts_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  auto opts_doc = json::Parse(BodyOf(opts_raw));
+  ASSERT_TRUE(opts_doc.has_value());
+  EXPECT_EQ(In(opts_doc->root(), {"sd_model_checkpoint"}).string(), "image");
+
+  // POST /sdapi/v1/options (set checkpoint to "whisper")
+  const std::string set_opts_raw =
+      Exchange(PostPath("/sdapi/v1/options", R"({"sd_model_checkpoint":"whisper"})"));
+  EXPECT_THAT(set_opts_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(BodyOf(set_opts_raw), "{}");
+
+  const std::string opts2_raw =
+      Exchange("GET /sdapi/v1/options HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+  auto opts2_doc = json::Parse(BodyOf(opts2_raw));
+  ASSERT_TRUE(opts2_doc.has_value());
+  EXPECT_EQ(In(opts2_doc->root(), {"sd_model_checkpoint"}).string(), "whisper");
+
+  // Reset checkpoint back to "image" for subsequent requests
+  Exchange(PostPath("/sdapi/v1/options", R"({"sd_model_checkpoint":"image"})"));
+
+  // POST /sdapi/v1/txt2img
+  const std::string txt2img_body =
+      R"({"prompt":"a sunset over mountains","negative_prompt":"clouds","width":512,"height":512,"steps":25,"cfg_scale":7.5,"seed":42,"batch_size":2,"n_iter":1})";
+  const std::string txt2img_raw = Exchange(PostPath("/sdapi/v1/txt2img", txt2img_body));
+  EXPECT_THAT(txt2img_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(txt2img_raw, HasSubstr("Content-Type: application/json\r\n"));
+  auto txt2img_doc = json::Parse(BodyOf(txt2img_raw));
+  ASSERT_TRUE(txt2img_doc.has_value());
+  EXPECT_EQ(In(txt2img_doc->root(), {"images"}).size(), 2U);
+  EXPECT_EQ(In(txt2img_doc->root(), {"images"}).at(0).string(), "fake_b64_image_data");
+  EXPECT_EQ(In(txt2img_doc->root(), {"parameters", "prompt"}).string(), "a sunset over mountains");
+  EXPECT_EQ(In(txt2img_doc->root(), {"parameters", "negative_prompt"}).string(), "clouds");
+  EXPECT_EQ(In(txt2img_doc->root(), {"parameters", "width"}).int64(), 512);
+  EXPECT_EQ(In(txt2img_doc->root(), {"parameters", "height"}).int64(), 512);
+  EXPECT_EQ(In(txt2img_doc->root(), {"parameters", "steps"}).int64(), 25);
+  EXPECT_NEAR(In(txt2img_doc->root(), {"parameters", "cfg_scale"}).float64().value(), 7.5, 0.01);
+  EXPECT_EQ(In(txt2img_doc->root(), {"parameters", "seed"}).int64(), 42);
+  EXPECT_FALSE(In(txt2img_doc->root(), {"info"}).string().empty());
+  EXPECT_EQ(backend_.generate_images_calls.load(), 1U);
+  EXPECT_EQ(backend_.last_image_prompt, "a sunset over mountains");
+  EXPECT_EQ(backend_.last_image_steps, 25U);
+  EXPECT_NEAR(backend_.last_image_guidance, 7.5f, 0.01f);
+  EXPECT_EQ(backend_.last_image_seed, 42U);
+
+  // POST /sdapi/v1/img2img (valid)
+  std::vector<std::uint8_t> rgb_pixels(16 * 16 * 3, 128);
+  auto png = llmp::model::EncodePng(rgb_pixels, 3, 16, 16);
+  ASSERT_TRUE(png.has_value());
+  std::string b64_png = api::Base64Encode(*png);
+  const std::string img2img_body = std::format(
+      R"({{"init_images":["{}"],"prompt":"watercolor style","denoising_strength":0.65,"width":512,"height":512}})",
+      b64_png);
+  const std::string img2img_raw = Exchange(PostPath("/sdapi/v1/img2img", img2img_body));
+  EXPECT_THAT(img2img_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  auto img2img_doc = json::Parse(BodyOf(img2img_raw));
+  ASSERT_TRUE(img2img_doc.has_value());
+  EXPECT_EQ(In(img2img_doc->root(), {"images"}).size(), 1U);
+  EXPECT_NEAR(backend_.last_image_denoising, 0.65f, 0.01f);
+
+  // POST /sdapi/v1/img2img (missing init_images -> 400 Bad Request)
+  const std::string bad_img2img_raw =
+      Exchange(PostPath("/sdapi/v1/img2img", R"({"prompt":"watercolor style"})"));
+  EXPECT_THAT(bad_img2img_raw, StartsWith("HTTP/1.1 400 "));
+
+  // POST /sdapi/v1/img2img (invalid/corrupted init_image -> 400 Bad Request)
+  const std::string corrupt_img2img_raw = Exchange(
+      PostPath("/sdapi/v1/img2img", R"({"init_images":["dGhpcyBpcyBub3QgYW4gaW1hZ2U="],"prompt":"test"})"));
+  EXPECT_THAT(corrupt_img2img_raw, StartsWith("HTTP/1.1 400 "));
+}
+
+TEST_F(ServerTest, ChatCompletionsImageModelNonStreamingAndStreaming) {
+  // Non-streaming chat completions targeting image model ("image")
+  const std::string chat_body =
+      R"({"model":"image","messages":[{"role":"user","content":"paint a cyberpunk city"}]})";
+  const std::string chat_raw = Exchange(PostPath("/v1/chat/completions", chat_body));
+  EXPECT_THAT(chat_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(chat_raw, HasSubstr("Content-Type: application/json\r\n"));
+  auto chat_doc = json::Parse(BodyOf(chat_raw));
+  ASSERT_TRUE(chat_doc.has_value());
+  EXPECT_EQ(In(chat_doc->root(), {"choices"}).size(), 1U);
+  EXPECT_EQ(In(In(chat_doc->root(), {"choices"}).at(0), {"finish_reason"}).string(), "stop");
+  auto images = In(In(chat_doc->root(), {"choices"}).at(0), {"message", "images"});
+  ASSERT_TRUE(images.is_array());
+  ASSERT_EQ(images.size(), 1U);
+  EXPECT_EQ(In(images.at(0), {"type"}).string(), "image_url");
+  EXPECT_EQ(In(images.at(0), {"image_url", "url"}).string(),
+            "data:image/png;base64,fake_b64_image_data");
+  EXPECT_EQ(backend_.last_image_prompt, "paint a cyberpunk city");
+
+  // Streaming chat completions targeting image model
+  const std::string stream_body =
+      R"({"model":"image","stream":true,"messages":[{"role":"user","content":"paint an aurora"}]})";
+  const std::string stream_raw = Exchange(PostPath("/v1/chat/completions", stream_body));
+  EXPECT_THAT(stream_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(stream_raw, HasSubstr("Content-Type: text/event-stream\r\n"));
+  EXPECT_THAT(stream_raw, HasSubstr(R"("role":"assistant")"));
+  EXPECT_THAT(stream_raw, HasSubstr(R"("url":"data:image/png;base64,fake_b64_image_data")"));
+  EXPECT_THAT(stream_raw, HasSubstr(R"("finish_reason":"stop")"));
+  EXPECT_THAT(stream_raw, HasSubstr("data: [DONE]\n\n"));
+  EXPECT_EQ(backend_.last_image_prompt, "paint an aurora");
+
+  // Empty prompt error -> 400 Bad Request
+  const std::string empty_body =
+      R"({"model":"image","messages":[{"role":"user","content":""}]})";
+  const std::string empty_raw = Exchange(PostPath("/v1/chat/completions", empty_body));
+  EXPECT_THAT(empty_raw, StartsWith("HTTP/1.1 400 "));
+}
+
+TEST_F(ServerTest, AudioTranscriptionsRoutesAndWindowing) {
+  // Generate 1-second 16kHz mono audio
+  std::vector<float> samples_1s(16000, 0.05f);
+  auto wav_1s = llmp::model::EncodeWavPcm16(samples_1s, 16000, 1);
+  ASSERT_TRUE(wav_1s.has_value());
+  std::string b64_wav_1s = api::Base64Encode(*wav_1s);
+  std::string data_uri_1s = "data:audio/wav;base64," + b64_wav_1s;
+
+  // JSON request with default response_format ("json")
+  const std::string json_body = std::format(
+      R"({{"model":"whisper","file":"{}","response_format":"json"}})", data_uri_1s);
+  const std::string json_raw = Exchange(PostPath("/v1/audio/transcriptions", json_body));
+  EXPECT_THAT(json_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(json_raw, HasSubstr("Content-Type: application/json\r\n"));
+  auto json_doc = json::Parse(BodyOf(json_raw));
+  ASSERT_TRUE(json_doc.has_value());
+  EXPECT_EQ(In(json_doc->root(), {"text"}).string(), "Hello world transcribing audio");
+  EXPECT_EQ(backend_.transcribe_audio_calls.load(), 1U);
+  EXPECT_EQ(backend_.last_transcription_windows, 1U);
+  EXPECT_NEAR(backend_.last_transcription_duration, 1.0, 0.05);
+
+  // Multipart/form-data request with response_format "verbose_json"
+  const std::string boundary = "----WebKitFormBoundaryAudioTest12345";
+  std::string multipart_body;
+  multipart_body.append(std::format("--{}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper\r\n", boundary));
+  multipart_body.append(std::format("--{}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n", boundary));
+  multipart_body.append(std::format("--{}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n", boundary));
+  multipart_body.append(std::format("--{}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n", boundary));
+  multipart_body.append(reinterpret_cast<const char*>(wav_1s->data()), wav_1s->size());
+  multipart_body.append(std::format("\r\n--{}--\r\n", boundary));
+
+  const std::string mp_raw = Exchange(PostMultipart("/v1/audio/transcriptions", boundary, multipart_body));
+  EXPECT_THAT(mp_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(mp_raw, HasSubstr("Content-Type: application/json\r\n"));
+  auto mp_doc = json::Parse(BodyOf(mp_raw));
+  ASSERT_TRUE(mp_doc.has_value());
+  EXPECT_EQ(In(mp_doc->root(), {"task"}).string(), "transcribe");
+  EXPECT_EQ(In(mp_doc->root(), {"language"}).string(), "en");
+  EXPECT_EQ(In(mp_doc->root(), {"text"}).string(), "Hello world transcribing audio");
+  EXPECT_NEAR(In(mp_doc->root(), {"duration"}).float64().value(), 1.0, 0.05);
+  ASSERT_GE(In(mp_doc->root(), {"segments"}).size(), 1U);
+  EXPECT_EQ(backend_.transcribe_audio_calls.load(), 2U);
+
+  // Text response format
+  const std::string text_body = std::format(
+      R"({{"model":"whisper","file":"{}","response_format":"text"}})", data_uri_1s);
+  const std::string text_raw = Exchange(PostPath("/v1/audio/transcriptions", text_body));
+  EXPECT_THAT(text_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(text_raw, HasSubstr("Content-Type: text/plain\r\n"));
+  EXPECT_EQ(BodyOf(text_raw), "Hello world transcribing audio\n");
+
+  // SRT response format
+  const std::string srt_body = std::format(
+      R"({{"model":"whisper","file":"{}","response_format":"srt"}})", data_uri_1s);
+  const std::string srt_raw = Exchange(PostPath("/v1/audio/transcriptions", srt_body));
+  EXPECT_THAT(srt_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(srt_raw, HasSubstr("Content-Type: text/plain\r\n"));
+  EXPECT_THAT(BodyOf(srt_raw), HasSubstr("00:00:00,000 --> 00:00:01,000\nHello world transcribing audio\n"));
+
+  // VTT response format
+  const std::string vtt_body = std::format(
+      R"({{"model":"whisper","file":"{}","response_format":"vtt"}})", data_uri_1s);
+  const std::string vtt_raw = Exchange(PostPath("/v1/audio/transcriptions", vtt_body));
+  EXPECT_THAT(vtt_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_THAT(vtt_raw, HasSubstr("Content-Type: text/vtt\r\n"));
+  EXPECT_THAT(BodyOf(vtt_raw), StartsWith("WEBVTT\n\n"));
+  EXPECT_THAT(BodyOf(vtt_raw), HasSubstr("00:00:00.000 --> 00:00:01.000\nHello world transcribing audio\n"));
+
+  // Invalid WAV header -> 400 Bad Request (invalid_wav_header)
+  const std::string bad_wav_body =
+      R"({"model":"whisper","file":"data:audio/wav;base64,bm90IGEgd2F2IGZpbGU="})";
+  const std::string bad_wav_raw = Exchange(PostPath("/v1/audio/transcriptions", bad_wav_body));
+  EXPECT_THAT(bad_wav_raw, StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(bad_wav_raw, HasSubstr("invalid_wav_header"));
+
+  // > 30-second audio: verify 30s windowing split into 2 windows (30s and 5s)
+  std::vector<float> samples_35s(16000 * 35, 0.02f);
+  auto wav_35s = llmp::model::EncodeWavPcm16(samples_35s, 16000, 1);
+  ASSERT_TRUE(wav_35s.has_value());
+  std::string data_uri_35s = "data:audio/wav;base64," + api::Base64Encode(*wav_35s);
+  const std::string win_body = std::format(
+      R"({{"model":"whisper","file":"{}","response_format":"verbose_json"}})", data_uri_35s);
+  const std::string win_raw = Exchange(PostPath("/v1/audio/transcriptions", win_body));
+  EXPECT_THAT(win_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(backend_.last_transcription_windows, 2U);
+  EXPECT_NEAR(backend_.last_transcription_duration, 35.0, 0.05);
+  auto win_doc = json::Parse(BodyOf(win_raw));
+  ASSERT_TRUE(win_doc.has_value());
+  EXPECT_EQ(In(win_doc->root(), {"segments"}).size(), 2U);
+  EXPECT_NEAR(In(In(win_doc->root(), {"segments"}).at(0), {"start"}).float64().value(), 0.0, 0.01);
+  EXPECT_NEAR(In(In(win_doc->root(), {"segments"}).at(0), {"end"}).float64().value(), 30.0, 0.01);
+  EXPECT_NEAR(In(In(win_doc->root(), {"segments"}).at(1), {"start"}).float64().value(), 30.0, 0.01);
+  EXPECT_NEAR(In(In(win_doc->root(), {"segments"}).at(1), {"end"}).float64().value(), 35.0, 0.01);
 }
 
 }  // namespace

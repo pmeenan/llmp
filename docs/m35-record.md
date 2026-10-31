@@ -1087,6 +1087,18 @@ Implemented M3.5 plan item "MLX affine import" for Qwen3.5 dense and MoE archite
 - **Verified in unit and staged checkpoint tests (`tests/unit/import_mlx_normalize_test.cc`, `tests/unit/spec_test.cc`):**
   Added `ImportMlxNormalizeTest.Qwen35DenseAndMoeMlxSynthesizeAndValidateSplitParts` verifying synthetic dense and MoE MLX sources with `Encoding::kAffine` split parts, spec synthesis, validation, and binding of all 3 affine parts (`kCodes`, `kBlockScales`, `kBiases`); added `ImportMlxNormalizeTest.RealStagedQwen35DenseAndMoeMlxCheckpointsNormalizeAndValidate` verifying `TensorFold/Qwen3.8-27B-MLX-4bit` and `TensorFold/Qwen3.6-35B-A3B-MLX-4bit-MTP` through `ReadCheckpoint`, `NormalizationBound`, `Normalize`, `ValidateSpec`, and `StageLayout`; all 42/42 tests in `spec_test` pass.
 
+## Stable Diffusion WebUI routes, images in chat responses and audio transcriptions (2026-10-31, Spike 41)
+
+Implemented M3.5 plan items for Stable Diffusion WebUI compatibility routes, OpenRouter-style images in chat responses (`message.images` and `delta.images`), and OpenAI `POST /v1/audio/transcriptions` (`docs/plan.md` lines 2337–2344; Spike 41; `docs/decisions.md` D-046, D-101, D-102) ([details](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md), prospective protocol `/tmp/protocol-m35-sd-webui-transcriptions-and-chat-images.md`, SHA-256 `63f10ce87687d0111ff3d2f59f5db706ad6ecb5b287ea22704c77270d05803b2`):
+- **Stable Diffusion WebUI Routes (`src/runtime/api.{h,cc}`, `src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`, `src/runtime/api_server.{h,cc}`):**
+  Added `POST /sdapi/v1/txt2img`, `POST /sdapi/v1/img2img`, `GET /sdapi/v1/sd-models`, and `GET`/`POST /sdapi/v1/options` (`ParseSdWebUiRequest`, `FormatSdWebUiResponse`, `FormatSdModelsJson`, `FormatSdOptionsJson`) over the shared image generation pipeline with `model::ParseAndAdjustImageSize` dimension adjustment and pre-decode `model::InspectImageHeader` validation on `init_images` and `mask`.
+- **Images in Chat Responses (`src/runtime/api.{h,cc}`, `src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`):**
+  Extended `CompletionJson` and `CompletionJsonBytes` with `choices[0].message.images` and added `ImageChunkJson` (`choices[0].delta.images`) using OpenRouter's `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}` structure (D-046) so `/v1/chat/completions` targeting an image model (`model->image`) executes `Backend::GenerateImages` in both non-streaming and SSE streaming modes while non-image non-chat models (such as `whisper`) remain refused with 400 `model_not_supported`.
+- **OpenAI Audio Transcriptions Route (`src/runtime/api.{h,cc}`, `src/runtime/api_server.h`, `src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`):**
+  Added `POST /v1/audio/transcriptions` (`ParseAudioTranscriptionRequest`, `FormatAudioTranscriptionResponse`, `Backend::TranscribeAudio`) supporting both `multipart/form-data` and `application/json`, pre-decode WAV header inspection (`model::InspectWavHeader`), 30-second windowing at 16 kHz mono (`model::DecodeAndWindowWav`), and `"json"`, `"text"`, `"verbose_json"`, `"srt"`, and `"vtt"` output formats.
+- **Verified in unit tests (`tests/unit/api_test.cc`):**
+  All 195/195 tests in `api_test` passed (`ServerTest.StableDiffusionWebUiRoutes`, `ServerTest.ChatCompletionsImageModelNonStreamingAndStreaming`, `ServerTest.AudioTranscriptionsRoutesAndWindowing`, `ServerTest.RefusesBeforeAnyWork`).
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

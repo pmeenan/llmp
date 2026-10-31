@@ -340,4 +340,22 @@ void Server::FailStalledLocked(Clock::duration idle, std::vector<std::uint64_t>&
   drained_.notify_all();  // a paused request ends too
 }
 
+std::string Server::DefaultSdModel() const {
+  const std::scoped_lock lock(sd_mutex_);
+  if (!sd_model_checkpoint_.empty()) {
+    return sd_model_checkpoint_;
+  }
+  for (const auto& m : models_) {
+    if (m.image || (!m.chat && m.name != "whisper")) {
+      return m.name;
+    }
+  }
+  return models_.empty() ? "" : models_.front().name;
+}
+
+void Server::SetSdModelCheckpoint(std::string checkpoint) {
+  const std::scoped_lock lock(sd_mutex_);
+  sd_model_checkpoint_ = std::move(checkpoint);
+}
+
 }  // namespace llmp::runtime::api

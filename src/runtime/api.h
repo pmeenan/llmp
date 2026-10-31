@@ -45,6 +45,7 @@
 #include "chat/chat.h"
 #include "chat/tool_calls.h"
 #include "config/node_config.h"
+#include "model/audio_pipeline.h"
 #include "runtime/intake_limits.h"
 
 namespace llmp::runtime::api {
@@ -316,6 +317,7 @@ struct ImageGenerationRequest {
   std::uint32_t n = 1;
   std::uint32_t num_inference_steps = 20;
   float guidance_scale = 4.0f;
+  float denoising_strength = 0.75f;
   std::optional<std::uint64_t> seed;
   std::string response_format = "b64_json";
   std::string background = "auto";
@@ -411,10 +413,61 @@ std::optional<std::vector<std::uint8_t>> Base64Decode(std::string_view input);
 std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(
     std::string_view body, bool is_edit = false, std::uint32_t granule = 16,
     std::uint32_t max_side = 2048, std::uint32_t max_pixels = 2048U * 2048U);
+std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
+    std::string_view body, bool is_img2img, std::string_view default_model = {},
+    std::uint32_t granule = 16, std::uint32_t max_side = 2048,
+    std::uint32_t max_pixels = 2048U * 2048U);
 std::expected<std::string, Error> EncodeImageAsBase64Png(std::span<const std::uint8_t> pixels,
                                                          std::uint32_t width, std::uint32_t height,
                                                          std::uint32_t channels = 3);
 std::string FormatImageGenerationResponse(const ImageGenerationResult& result);
+std::string FormatSdWebUiResponse(const ImageGenerationRequest& req,
+                                  const ImageGenerationResult& res);
+
+struct AudioSegment {
+  std::uint32_t id = 0;
+  std::uint32_t seek = 0;
+  double start = 0.0;
+  double end = 0.0;
+  std::string text;
+  std::vector<std::int64_t> tokens;
+  double temperature = 0.0;
+  double avg_logprob = 0.0;
+  double compression_ratio = 1.0;
+  double no_speech_prob = 0.0;
+};
+
+struct AudioWord {
+  std::string word;
+  double start = 0.0;
+  double end = 0.0;
+};
+
+struct AudioTranscriptionRequest {
+  std::string model;
+  std::vector<std::uint8_t> audio_bytes;
+  std::optional<std::string> language;
+  std::optional<std::string> prompt;
+  std::string response_format = "json";
+  double temperature = 0.0;
+  bool stream = false;
+  double duration_seconds = 0.0;
+  std::vector<model::AudioWindow> windows;
+  std::vector<std::string> ignored;
+};
+
+struct AudioTranscriptionResult {
+  std::string text;
+  std::string language;
+  double duration = 0.0;
+  std::vector<AudioSegment> segments;
+  std::vector<AudioWord> words;
+};
+
+std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
+    std::string_view body, std::string_view content_type = "application/json");
+std::pair<std::string, std::string> FormatAudioTranscriptionResponse(
+    const AudioTranscriptionRequest& req, const AudioTranscriptionResult& res);
 
 std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_view body);
 std::expected<std::vector<std::uint8_t>, Error> EncodeAudioSpeechWav(
@@ -424,6 +477,7 @@ std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body
 std::string FormatVideoJobStatus(const VideoJobStatus& status);
 
 std::uint64_t RequestBytes(const ImageGenerationRequest& request);
+std::uint64_t RequestBytes(const AudioTranscriptionRequest& request);
 std::uint64_t RequestBytes(const AudioSpeechRequest& request);
 std::uint64_t RequestBytes(const VideoJobRequest& request);
 
@@ -510,12 +564,14 @@ std::string ErrorJson(const Error& error);
 std::optional<std::size_t> CompletionJsonBytes(std::string_view id, std::string_view model,
                                                std::string_view content,
                                                std::optional<std::string_view> reasoning,
-                                               std::span<const chat::ToolUsePart> calls = {});
+                                               std::span<const chat::ToolUsePart> calls = {},
+                                               std::span<const std::string> images = {});
 // A non-streaming response (object "chat.completion").
 std::string CompletionJson(std::string_view id, std::int64_t created, std::string_view model,
                            std::string_view content, std::optional<std::string_view> reasoning,
                            Finish finish, const Usage& usage,
-                           std::span<const chat::ToolUsePart> calls = {});
+                           std::span<const chat::ToolUsePart> calls = {},
+                           std::span<const std::string> images = {});
 // Anthropic Messages non-streaming envelope.
 std::optional<std::size_t> MessageJsonBytes(std::string_view id, std::string_view model,
                                             std::string_view content,
@@ -536,6 +592,9 @@ std::expected<std::string, Error> LiteralCompletionJson(std::string_view id, std
 enum class Delta : std::uint8_t { kRole, kReasoning, kContent, kFinish };
 std::string ChunkJson(std::string_view id, std::int64_t created, std::string_view model,
                       Delta delta, std::string_view text, Finish finish = Finish::kStop);
+// OpenRouter format delta.images chunk.
+std::string ImageChunkJson(std::string_view id, std::int64_t created, std::string_view model,
+                           std::span<const std::string> images);
 // The usage chunk (stream_options.include_usage): empty choices.
 std::string UsageChunkJson(std::string_view id, std::int64_t created, std::string_view model,
                            const Usage& usage);
@@ -543,7 +602,7 @@ std::string UsageChunkJson(std::string_view id, std::int64_t created, std::strin
 // A model on the route's list (GET /v1/models).
 struct ModelInfo {
   std::string name;
-  bool chat = true;  // false: an image pipeline, which this route does not serve
+  bool chat = true;  // false: a pipeline that is not a chat model
   std::uint32_t context = 0;
   // The most text a prompt that fits the context could render to
   // (runtime/intake_limits.h RenderBytes; 0: unknown): a request whose text
@@ -551,11 +610,14 @@ struct ModelInfo {
   std::uint64_t render_bytes = 0;
   std::string display_name = {};
   std::string description = {};
+  bool image = false;  // true: an image generation pipeline
 };
 std::string ModelJson(const ModelInfo& model, std::int64_t created);
 std::string ModelsJson(const std::vector<ModelInfo>& models, std::int64_t created);
 std::string AnthropicModelJson(const ModelInfo& model, std::int64_t created);
 std::string AnthropicModelsJson(const std::vector<ModelInfo>& models, std::int64_t created);
+std::string FormatSdModelsJson(std::span<const ModelInfo> models);
+std::string FormatSdOptionsJson(std::string_view current_checkpoint);
 
 // The generated text on its way out: the reasoning (before the template's
 // end-of-reasoning marker) and the answer, with the request's stop strings
