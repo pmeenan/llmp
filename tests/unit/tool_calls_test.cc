@@ -1476,4 +1476,345 @@ TEST(ToolCalls, ObjectNotationAllowsValidPrefixesAndRejectsMalformedArgumentsDur
   EXPECT_FALSE(std::isfinite(at_val[rbrace]));
   EXPECT_FALSE(std::isfinite(at_val[colon]));
 }
+
+TEST(ToolCalls, M35TemplateHashLookupAndBindings) {
+  // Llama-3.3 / Llama-3.2
+  EXPECT_EQ(
+      c::ToolCallsForTemplate("e10ca381b1ccc5cf9db52e371f3b6651576caee0a630b452e2816b2d404d4b65"),
+      &c::JsonToolCalls());
+  EXPECT_EQ(
+      c::ToolCallsForTemplate("5816fce10444e03c2e9ee1ef8a4a1ea61ae7e69e438613f3b17b69d0426223a4"),
+      &c::JsonToolCalls());
+
+  // Qwen / Nemotron / MiMo / Ornith
+  const std::array qwen_hashes{
+      "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715",
+      "575fb74f54ed264df9047d0ecce3c98938aae953fb4f50356675706264cbb68a",
+      "58933db77d3099b4f78c55a38347a72e1ea05b97d6bd8f38775303dc0194e0a9",
+      "6521afc75afb0661e3558e7e6dee5f2d15de8be1c4dece8171935e778ea283f4",
+      "853650bee57bf95020373e4c928bd5a4b41b9915adf964a77711d2b49a291887",
+      "11ea52e156de38a458e6b7720ad45915d65b97d4ec979a09f55e3c9bd1b4d059",
+      "182e77dd83bd8e9ca818b240b82e28f243762cd5dda32e6eef327df7b1cd107e",
+      "e84f32a23fdda27689f868aa4a1a5621f41133e51a48d7f3efcbea2839574259",
+      "f55f52930aa8bf44ab5cb85f99370fcc3c56e9a85640b812086d5330bce5d86b",
+  };
+  for (const auto h : qwen_hashes) {
+    EXPECT_EQ(c::ToolCallsForTemplate(h), &c::QwenToolCalls()) << h;
+  }
+
+  // Qwen JSON
+  const std::array qwen_json_hashes{
+      "45777d2e798aae1d1ce6844e69edcb23fc0c710009554711c78efab9044da2c8",
+      "cd8e9439f0570856fd70470bf8889ebd8b5d1107207f67a5efb46e342330527f",
+      "d5495a1e5db0611132a97e46a65dbb64a642a499421228b9c8b93229097fa9a4",
+  };
+  for (const auto h : qwen_json_hashes) {
+    EXPECT_EQ(c::ToolCallsForTemplate(h), &c::QwenJsonToolCalls()) << h;
+  }
+
+  // DSML
+  EXPECT_EQ(
+      c::ToolCallsForTemplate("7d1356675e429ec4a55cbcc1a6fbeb40615dbeb257aca25b8c3705a42087f33e"),
+      &c::DsmlToolCalls());
+  EXPECT_EQ(
+      c::ToolCallsForTemplate("b6f8261e0d132011f6420590294c9811f715fc9a51fb376d939d1f1d7150e967"),
+      &c::DsmlToolCalls());
+
+  // Gemma
+  const std::array gemma_hashes{
+      "94899c0f917d93f6fe81c95744d1e8ddab2d21d39228d2e4aec1fb2a25bff413",
+      "2dfbfc7d538912f4ea11d29d85b4e25d7bc26386e53f57529f1d707c28b5828c",
+      "845f1ee48e39fc942fe190da9df6a1c5db229e17a96ea08966ad1c9274e73d1b",
+      "241c50d86bdfe5e43307da87f559cd2416aacd67a8de46c15acc0105ef2200b7",
+  };
+  for (const auto h : gemma_hashes) {
+    EXPECT_EQ(c::ToolCallsForTemplate(h), &c::GemmaToolCalls()) << h;
+  }
+
+  // GLM
+  const std::array glm_hashes{
+      "34d5ee66b12fa6446cdae131c352b8f68cd85369e0e6fda115583805fada3891",
+      "41cff9af7b3a86c96751b107a8444f245fbda0bd5320b636a5bb1f7f4ba1a5c3",
+      "0c4099f3382d6c92700dfb99725025360966fd73032f0ecf32377c0d9e6309c5",
+      "d63ad536c3c81880043e22ec7fd08db42b4d8fb7c89c7138bc562bfa25281375",
+  };
+  for (const auto h : glm_hashes) {
+    EXPECT_EQ(c::ToolCallsForTemplate(h), &c::GlmToolCalls()) << h;
+  }
+
+  // Mistral
+  EXPECT_EQ(
+      c::ToolCallsForTemplate("de56319deee1deb2b88cf576cf20bdc57a8789723f7ff75f9c54acd740d15ecb"),
+      &c::MistralToolCalls());
+  EXPECT_EQ(
+      c::ToolCallsForTemplate("6480e9efbdf1ab1018c5c974549d63307faacd2a0420191758cfeee3e6d6c092"),
+      &c::MistralToolCalls());
+
+  // Harmony
+  EXPECT_EQ(
+      c::ToolCallsForTemplate("a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146"),
+      &c::HarmonyToolCalls());
+
+  // ATEM
+  EXPECT_EQ(
+      c::ToolCallsForTemplate("114f55ebdc1804c1af371197b9fdf2d6bb925966c9dfe46b73782a71bc07965e"),
+      &c::AtemToolCalls());
+  EXPECT_EQ(
+      c::ToolCallsForTemplate("cfc67e5f349f37690dfd31ed1f18bc4442a9dd32fe39a648f993cb4eb3cae678"),
+      &c::AtemToolCalls());
+
+  // Unknown
+  EXPECT_EQ(c::ToolCallsForTemplate("unknown_hash"), nullptr);
+  EXPECT_EQ(c::ToolCallsForTemplate(""), nullptr);
+}
+
+TEST(ToolCalls, M35ActiveNamesValidateAcrossAllNewFormats) {
+  const auto make_request = [](std::string_view name) {
+    const std::array<c::ToolDefinition, 2> definitions{
+        {{.name = std::string(name), .description = {}}, {.name = "valid", .description = {}}}};
+    return c::ToolRequest::Create(definitions, {}, true, Limits());
+  };
+
+  // GlmToolCalls: empty name_end, boundaries are parameter_begin, call_end, aliases
+  {
+    const auto& format = c::GlmToolCalls();
+    EXPECT_TRUE(make_request("lookup")->ValidateNames(format));
+    EXPECT_FALSE(make_request("lookup<arg_key>x")->ValidateNames(format));
+    EXPECT_FALSE(make_request("lookup</tool_call>x")->ValidateNames(format));
+    EXPECT_FALSE(make_request(" lookup")->ValidateNames(format));
+    EXPECT_FALSE(make_request("lookup ")->ValidateNames(format));
+    EXPECT_FALSE(make_request("look up")->ValidateNames(format));
+  }
+
+  // MistralToolCalls: empty call_end, name_end = "[ARGS]{"
+  {
+    const auto& format = c::MistralToolCalls();
+    EXPECT_TRUE(make_request("lookup")->ValidateNames(format));
+    EXPECT_FALSE(make_request("lookup[ARGS]{x")->ValidateNames(format));
+    EXPECT_FALSE(make_request(" lookup")->ValidateNames(format));
+  }
+
+  // HarmonyToolCalls: call_end = "<|call|>", name_end = "<|channel|>commentary json<|message|>{"
+  {
+    const auto& format = c::HarmonyToolCalls();
+    EXPECT_TRUE(make_request("lookup")->ValidateNames(format));
+    EXPECT_FALSE(make_request("lookup<|call|>x")->ValidateNames(format));
+    EXPECT_FALSE(make_request("lookup<|channel|>commentary json<|message|>{")->ValidateNames(format));
+  }
+
+  // AtemToolCalls: call_end = "</atem:invoke>", name_end = "\">"
+  {
+    const auto& format = c::AtemToolCalls();
+    EXPECT_TRUE(make_request("lookup")->ValidateNames(format));
+    EXPECT_FALSE(make_request("lookup\">x")->ValidateNames(format));
+  }
+
+  // KimiToolCalls: call_end = "<|tool_call_end|>", name_end = "<|tool_call_argument_begin|>{"
+  {
+    const auto& format = c::KimiToolCalls();
+    EXPECT_TRUE(make_request("lookup")->ValidateNames(format));
+    EXPECT_FALSE(make_request("lookup<|tool_call_end|>x")->ValidateNames(format));
+    EXPECT_FALSE(make_request("lookup<|tool_call_argument_begin|>{")->ValidateNames(format));
+  }
+
+  // QwenJsonToolCalls: json envelope is always valid for names
+  {
+    const auto& format = c::QwenJsonToolCalls();
+    EXPECT_TRUE(make_request("lookup")->ValidateNames(format));
+    EXPECT_TRUE(make_request("any:name:with:colons")->ValidateNames(format));
+  }
+}
+
+TEST(ToolCalls, M35StreamingPushAndEverySplit) {
+  struct Case {
+    std::string name;
+    c::ToolCallFormat format;
+    std::string text;
+    std::vector<std::pair<std::string, std::string>> expected_calls;  // {name, json_substr}
+    std::string expected_text;
+  };
+
+  const std::vector<Case> cases{
+      {.name = "GlmToolCalls",
+       .format = c::GlmToolCalls(),
+       .text = "<think>pondering</think><tool_call>lookup<arg_key>s</arg_key><arg_value>paris</"
+               "arg_value><arg_key>n</arg_key><arg_value>42</arg_value><arg_key>b</"
+               "arg_key><arg_value>true</arg_value></tool_call><tool_call>other</tool_call>final answer",
+       .expected_calls = {{"lookup", R"("s":"paris")"}, {"other", "{}"}},
+       .expected_text = "ponderingfinal answer"},
+      {.name = "MistralToolCalls",
+       .format = c::MistralToolCalls(),
+       .text = "[THINK]plan[/THINK][TOOL_CALLS]lookup[ARGS]{\"s\":\"paris\",\"n\":42,\"b\":true}"
+               "[TOOL_CALLS]other[ARGS]{}final answer",
+       .expected_calls = {{"lookup", R"("s":"paris")"}, {"other", "{}"}},
+       .expected_text = "planfinal answer"},
+      {.name = "HarmonyToolCalls",
+       .format = c::HarmonyToolCalls(),
+       .text = "<|channel|>analysis<|message|>plan<|end|>to=functions.lookup<|channel|>commentary "
+               "json<|message|>{\"s\":\"paris\",\"n\":42,\"b\":true}<|call|>to=functions.other<|"
+               "channel|>commentary json<|message|>{}<|call|>final answer",
+       .expected_calls = {{"lookup", R"("s":"paris")"}, {"other", "{}"}},
+       .expected_text = "planfinal answer"},
+      {.name = "AtemToolCalls",
+       .format = c::AtemToolCalls(),
+       .text = " to=self<|message|>plan<|eom|><atem:function_calls><atem:invoke "
+               "name=\"lookup\"><atem:parameter name=\"s\">paris</atem:parameter><atem:parameter "
+               "name=\"n\">42</atem:parameter><atem:parameter "
+               "name=\"b\">true</atem:parameter></atem:invoke><atem:invoke "
+               "name=\"other\"></atem:invoke></atem:function_calls>final answer",
+       .expected_calls = {{"lookup", R"("s":"paris")"}, {"other", "{}"}},
+       .expected_text = "planfinal answer"},
+      {.name = "KimiToolCalls",
+       .format = c::KimiToolCalls(),
+       .text = "<think>plan</think><|tool_calls_section_begin|><|tool_call_begin|>functions."
+               "lookup:0<|tool_call_argument_begin|>{\"s\":\"paris\",\"n\":42,\"b\":true}<|"
+               "tool_call_end|><|tool_call_begin|>functions.other:1<|tool_call_argument_begin|>{}"
+               "<|tool_call_end|><|tool_calls_section_end|>final answer",
+       .expected_calls = {{"lookup", R"("s":"paris")"}, {"other", "{}"}},
+       .expected_text = "planfinal answer"},
+      {.name = "QwenJsonToolCalls",
+       .format = c::QwenJsonToolCalls(),
+       .text = "<think>plan</think><tool_call>{\"name\":\"lookup\",\"arguments\":{\"s\":\"paris\","
+               "\"n\":42,\"b\":true}}</tool_call><tool_call>{\"name\":\"other\",\"arguments\":{}}"
+               "</tool_call>final answer",
+       .expected_calls = {{"lookup", R"("s":"paris")"}, {"other", "{}"}},
+       .expected_text = "planfinal answer"},
+  };
+
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(tc.name);
+
+    // 1. Single chunk Push
+    {
+      c::ToolInterpreter parser(tc.format, Request(), Limits());
+      Output out;
+      ASSERT_TRUE(parser.Push(tc.text, out.Sink()));
+      ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+      EXPECT_EQ(out.text, tc.expected_text);
+      ASSERT_EQ(out.calls.size(), tc.expected_calls.size());
+      for (std::size_t i = 0; i < tc.expected_calls.size(); ++i) {
+        EXPECT_EQ(out.calls[i].name, tc.expected_calls[i].first);
+        EXPECT_TRUE(out.calls[i].input_json.find(tc.expected_calls[i].second) != std::string::npos)
+            << "call " << i << " json: " << out.calls[i].input_json;
+      }
+    }
+
+    // 2. Byte-by-byte Push
+    {
+      c::ToolInterpreter parser(tc.format, Request(), Limits());
+      Output out;
+      for (const char ch : tc.text) {
+        ASSERT_TRUE(parser.Push(std::string_view(&ch, 1), out.Sink()));
+      }
+      ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+      EXPECT_EQ(out.text, tc.expected_text);
+      ASSERT_EQ(out.calls.size(), tc.expected_calls.size());
+      for (std::size_t i = 0; i < tc.expected_calls.size(); ++i) {
+        EXPECT_EQ(out.calls[i].name, tc.expected_calls[i].first);
+        EXPECT_TRUE(out.calls[i].input_json.find(tc.expected_calls[i].second) != std::string::npos);
+      }
+    }
+
+    // 3. Every 2-split
+    for (std::size_t split = 0; split <= tc.text.size(); ++split) {
+      c::ToolInterpreter parser(tc.format, Request(), Limits());
+      Output out;
+      ASSERT_TRUE(parser.Push(std::string_view(tc.text).substr(0, split), out.Sink()));
+      ASSERT_TRUE(parser.Push(std::string_view(tc.text).substr(split), out.Sink()));
+      ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+      EXPECT_EQ(out.text, tc.expected_text);
+      ASSERT_EQ(out.calls.size(), tc.expected_calls.size());
+    }
+  }
+}
+
+TEST(ToolCalls, M35AllowsAgreementAndConstrainedChoices) {
+  // 1. GLM constrained choice
+  {
+    const auto& format = c::GlmToolCalls();
+    c::ToolInterpreter req_parser(format, Request({c::ToolChoiceKind::kRequired, {}}), Limits());
+    EXPECT_TRUE(req_parser.Allows("<tool_call>lookup"));
+    EXPECT_TRUE(req_parser.Allows("<tool_call>other"));
+    EXPECT_FALSE(req_parser.Allows("<tool_call>missing"));
+    EXPECT_TRUE(req_parser.Allows("<tool_call>lookup<arg_key>s</arg_key><arg_value>x</arg_value>"));
+    EXPECT_TRUE(req_parser.Allows("<tool_call>lookup</tool_call>"));
+    EXPECT_FALSE(req_parser.Allows("<tool_call>lookup bad"));
+
+    c::ToolInterpreter named_parser(format, Request({c::ToolChoiceKind::kNamed, "lookup"}), Limits());
+    EXPECT_TRUE(named_parser.Allows("<tool_call>lookup"));
+    EXPECT_FALSE(named_parser.Allows("<tool_call>other"));
+  }
+
+  // 2. Kimi constrained choice and call index stripping
+  {
+    const auto& format = c::KimiToolCalls();
+    c::ToolInterpreter req_parser(format, Request({c::ToolChoiceKind::kRequired, {}}), Limits());
+    EXPECT_TRUE(req_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup"));
+    EXPECT_TRUE(req_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup:0"));
+    EXPECT_TRUE(req_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup:42"));
+    EXPECT_FALSE(req_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup:abc"));
+    EXPECT_FALSE(req_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.missing"));
+
+    c::ToolInterpreter named_parser(format, Request({c::ToolChoiceKind::kNamed, "lookup"}), Limits());
+    EXPECT_TRUE(named_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup:0"));
+    EXPECT_FALSE(named_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.other:0"));
+  }
+
+  // 3. Mistral constrained choice
+  {
+    const auto& format = c::MistralToolCalls();
+    c::ToolInterpreter req_parser(format, Request({c::ToolChoiceKind::kRequired, {}}), Limits());
+    EXPECT_TRUE(req_parser.Allows("[TOOL_CALLS]lookup"));
+    EXPECT_TRUE(req_parser.Allows("[TOOL_CALLS]other"));
+    EXPECT_FALSE(req_parser.Allows("[TOOL_CALLS]missing"));
+
+    c::ToolInterpreter named_parser(format, Request({c::ToolChoiceKind::kNamed, "lookup"}), Limits());
+    EXPECT_TRUE(named_parser.Allows("[TOOL_CALLS]lookup[ARGS]{"));
+    EXPECT_FALSE(named_parser.Allows("[TOOL_CALLS]other[ARGS]{"));
+  }
+
+  // 4. Harmony constrained choice
+  {
+    const auto& format = c::HarmonyToolCalls();
+    c::ToolInterpreter req_parser(format, Request({c::ToolChoiceKind::kRequired, {}}), Limits());
+    EXPECT_TRUE(req_parser.Allows("to=functions.lookup"));
+    EXPECT_TRUE(req_parser.Allows("to=functions.other"));
+    EXPECT_FALSE(req_parser.Allows("to=functions.missing"));
+
+    c::ToolInterpreter named_parser(format, Request({c::ToolChoiceKind::kNamed, "lookup"}), Limits());
+    EXPECT_TRUE(named_parser.Allows("to=functions.lookup"));
+    EXPECT_FALSE(named_parser.Allows("to=functions.other"));
+  }
+
+  // 5. Atem constrained choice
+  {
+    const auto& format = c::AtemToolCalls();
+    c::ToolInterpreter req_parser(format, Request({c::ToolChoiceKind::kRequired, {}}), Limits());
+    EXPECT_TRUE(req_parser.Allows("<atem:function_calls><atem:invoke name=\"lookup\">"));
+    EXPECT_TRUE(req_parser.Allows("<atem:function_calls><atem:invoke name=\"other\">"));
+    EXPECT_FALSE(req_parser.Allows("<atem:function_calls><atem:invoke name=\"missing\">"));
+
+    c::ToolInterpreter named_parser(format, Request({c::ToolChoiceKind::kNamed, "lookup"}), Limits());
+    EXPECT_TRUE(named_parser.Allows("<atem:function_calls><atem:invoke name=\"lookup\">"));
+    EXPECT_FALSE(named_parser.Allows("<atem:function_calls><atem:invoke name=\"other\">"));
+  }
+
+  // 6. QwenJson constrained choice
+  {
+    const auto& format = c::QwenJsonToolCalls();
+    c::ToolInterpreter req_parser(format, Request({c::ToolChoiceKind::kRequired, {}}), Limits());
+    EXPECT_TRUE(req_parser.Allows("<tool_call>{\"name\":\"lookup\""));
+    EXPECT_TRUE(req_parser.Allows("<tool_call>{\"name\":\"other\""));
+    EXPECT_FALSE(req_parser.Allows("<tool_call>{\"name\":\"missing\""));
+    EXPECT_TRUE(req_parser.Allows("<tool_call>{\"arguments\":{},\"name\":\"lookup\"}</tool_call>"));
+    EXPECT_FALSE(
+        req_parser.Allows("<tool_call>{\"arguments\":{},\"name\":\"missing\"}</tool_call>"));
+
+    c::ToolInterpreter named_parser(format, Request({c::ToolChoiceKind::kNamed, "lookup"}), Limits());
+    EXPECT_TRUE(named_parser.Allows("<tool_call>{\"name\":\"lookup\""));
+    EXPECT_FALSE(named_parser.Allows("<tool_call>{\"name\":\"other\""));
+    EXPECT_TRUE(
+        named_parser.Allows("<tool_call>{\"arguments\":{},\"name\":\"lookup\"}</tool_call>"));
+  }
+}
 }  // namespace

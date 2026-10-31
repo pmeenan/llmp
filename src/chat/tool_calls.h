@@ -147,14 +147,21 @@ struct ToolCallFormat {
   // Exact route-only stop spellings consumed by this tool protocol. Actual
   // model/EOS stops still end generation; arbitrary substrings do not qualify.
   std::vector<std::string> continued_route_stops = {};
+  bool strip_call_index = false;
 };
 
 // Declarations from the checked-in renderers and pinned templates, shared by
 // their hash/probe registrations. No family selection in the interpreter.
 const ToolCallFormat& QwenToolCalls();
+const ToolCallFormat& QwenJsonToolCalls();
 const ToolCallFormat& DsmlToolCalls();
 const ToolCallFormat& GemmaToolCalls();
 const ToolCallFormat& JsonToolCalls();
+const ToolCallFormat& GlmToolCalls();
+const ToolCallFormat& MistralToolCalls();
+const ToolCallFormat& HarmonyToolCalls();
+const ToolCallFormat& AtemToolCalls();
+const ToolCallFormat& KimiToolCalls();
 const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256);
 
 // The sampler binds these texts to tokenizer IDs. End-of-reasoning is the

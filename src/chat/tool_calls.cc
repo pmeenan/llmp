@@ -309,7 +309,7 @@ EnvelopeInfo Envelope(Text text, const ToolCallFormat& format, const ToolRequest
     const char ch = text[scan.at];
     switch (scan.phase) {
       case Phase::kBetween:
-        if (Space(ch) || ch == ',') {
+        if (Space(ch) || ch == ',' || ch == '{' || ch == '}') {
           ++scan.at;
         } else if (ch == '"') {
           scan.key_start = scan.at++;
@@ -359,7 +359,8 @@ EnvelopeInfo Envelope(Text text, const ToolCallFormat& format, const ToolRequest
         }
         break;
       case Phase::kValue:
-        if (!scan.quoted && scan.depth == 0 && ch == ',') {
+        if (!scan.quoted && scan.depth == 0 &&
+            (ch == ',' || (!format.bare_envelope && ch == '}'))) {
           scan.committed = scan.projected = project(true);
           ++scan.at;
           scan.phase = Phase::kBetween;
@@ -497,14 +498,42 @@ TaggedFound TaggedEnd(Text body, const ToolCallFormat& format, const ToolRequest
                       ToolScan& scan, unsigned& phase, int& json, std::size_t& call_name_end,
                       std::size_t& header_search) {
   if (phase == 0) {
-    call_name_end = body.find(format.name_end, scan.at);
-    if (call_name_end == std::string_view::npos) {
-      scan.at =
-          body.size() >= format.name_end.size() ? body.size() - format.name_end.size() + 1 : 0;
-      return std::nullopt;
+    if (format.name_end.empty()) {
+      std::size_t best = std::string_view::npos;
+      std::size_t longest = 0;
+      const auto consider = [&](std::string_view boundary) {
+        if (boundary.empty()) return;
+        longest = std::max(longest, boundary.size());
+        const auto pos = body.find(boundary, scan.at);
+        if (pos != std::string_view::npos && (best == std::string_view::npos || pos < best)) {
+          best = pos;
+        }
+      };
+      consider(format.parameter_begin);
+      consider(format.call_end);
+      for (const auto& alias : format.parameter_aliases) {
+        consider(alias.begin);
+      }
+      for (const auto& alias : format.call_end_aliases) {
+        consider(alias);
+      }
+      if (best == std::string_view::npos) {
+        scan.at = body.size() >= longest ? std::max(scan.at, body.size() - longest + 1) : scan.at;
+        return std::nullopt;
+      }
+      call_name_end = best;
+      scan.at = best;
+      phase = 1;
+    } else {
+      call_name_end = body.find(format.name_end, scan.at);
+      if (call_name_end == std::string_view::npos) {
+        scan.at =
+            body.size() >= format.name_end.size() ? body.size() - format.name_end.size() + 1 : 0;
+        return std::nullopt;
+      }
+      scan.at = call_name_end + format.name_end.size();
+      phase = 1;
     }
-    scan.at = call_name_end + format.name_end.size();
-    phase = 1;
   }
   const auto call_name = Strip(body.substr(0, call_name_end));
   for (;;) {
@@ -934,16 +963,51 @@ std::expected<ParsedCall, std::string> ParseCall(std::string_view body,
       return Bad("tool call needs a name and argument object");
     }
   } else {
-    const auto end = body.find(format.name_end);
-    if (end == std::string_view::npos) return Bad("tool call has no name boundary");
-    call.name = Strip(body.substr(0, end));
+    std::size_t end = std::string_view::npos;
+    if (format.arguments == ToolArguments::kTaggedParameters && format.name_end.empty()) {
+      end = body.size();
+      const auto consider = [&](std::string_view boundary) {
+        if (boundary.empty()) return;
+        const auto pos = body.find(boundary);
+        if (pos != std::string_view::npos && pos < end) {
+          end = pos;
+        }
+      };
+      consider(format.parameter_begin);
+      for (const auto& alias : format.parameter_aliases) {
+        consider(alias.begin);
+      }
+      call.name = Strip(body.substr(0, end));
+      body.remove_prefix(end);
+    } else {
+      end = body.find(format.name_end);
+      if (end == std::string_view::npos) return Bad("tool call has no name boundary");
+      call.name = Strip(body.substr(0, end));
+      if (format.arguments != ToolArguments::kObjectNotation) {
+        body.remove_prefix(end + format.name_end.size());
+      }
+    }
+    if (format.strip_call_index) {
+      const auto colon = call.name.rfind(':');
+      if (colon != std::string::npos && colon > 0 && colon + 1 < call.name.size()) {
+        bool all_digits = true;
+        for (std::size_t i = colon + 1; i < call.name.size(); ++i) {
+          if (call.name[i] < '0' || call.name[i] > '9') {
+            all_digits = false;
+            break;
+          }
+        }
+        if (all_digits) {
+          call.name.erase(colon);
+        }
+      }
+    }
     if (format.arguments == ToolArguments::kObjectNotation) {
-      // name_end is the opening brace, consumed with the name.
-      auto args = ObjectArguments(body.substr(end), format, limits);
+      // name_end is the opening brace or ends with it, consumed with the name.
+      auto args = ObjectArguments(body.substr(end + format.name_end.size() - 1), format, limits);
       if (!args) return std::unexpected(args.error());
       call.arguments = std::move(*args);
     } else {
-      body.remove_prefix(end + format.name_end.size());
       call.arguments = "{";
       bool first = true;
       std::unordered_set<std::string_view> keys;
@@ -1135,10 +1199,59 @@ class Grammar {
                                : s.tag_name_end == std::string::npos;
     if (Constrained(request_) && !format_.bare_envelope &&
         format_.arguments != ToolArguments::kJsonEnvelope && name_open) {
-      const auto header = static_cast<std::string>(
-          body.substr(0, std::min(body.size(), request_.NameBytes() + format_.name_end.size())));
-      if (!request_.NamePrefix(header, format_.name_end))
-        return Bad("generated tool name violates tool choice");
+      if (format_.arguments == ToolArguments::kTaggedParameters && format_.name_end.empty()) {
+        const auto allowed = [&](std::string_view name) {
+          const auto first = body.substr(0, std::min(body.size(), name.size()));
+          if (!PrefixOf(first, name)) return false;
+          if (body.size() <= name.size()) return true;
+          auto rest = body.substr(name.size());
+          while (!rest.empty() && Space(rest.front())) {
+            rest.remove_prefix(1);
+          }
+          if (rest.empty()) return true;
+          const auto matches = [&](std::string_view boundary) {
+            return !boundary.empty() &&
+                   (rest.starts_with(boundary) || PrefixOf(rest, boundary));
+          };
+          if (matches(format_.parameter_begin) || matches(format_.call_end)) return true;
+          for (const auto& a : format_.parameter_aliases) {
+            if (matches(a.begin)) return true;
+          }
+          for (const auto& a : format_.call_end_aliases) {
+            if (matches(a)) return true;
+          }
+          return false;
+        };
+        const bool ok = request_.choice().kind == ToolChoiceKind::kNamed
+                            ? allowed(request_.choice().name)
+                            : std::ranges::any_of(request_.ExposedNames(), allowed);
+        if (!ok) return Bad("generated tool name violates tool choice");
+      } else if (format_.strip_call_index) {
+        const auto allowed = [&](std::string_view name) {
+          const auto first = body.substr(0, std::min(body.size(), name.size()));
+          if (!PrefixOf(first, name)) return false;
+          if (body.size() <= name.size()) return true;
+          auto rest = body.substr(name.size());
+          if (rest.front() == ':') {
+            std::size_t d = 1;
+            while (d < rest.size() && rest[d] >= '0' && rest[d] <= '9') {
+              ++d;
+            }
+            if (d == rest.size()) return true;
+            rest.remove_prefix(d);
+          }
+          return rest.starts_with(format_.name_end) || PrefixOf(rest, format_.name_end);
+        };
+        const bool ok = request_.choice().kind == ToolChoiceKind::kNamed
+                            ? allowed(request_.choice().name)
+                            : std::ranges::any_of(request_.ExposedNames(), allowed);
+        if (!ok) return Bad("generated tool name violates tool choice");
+      } else {
+        const auto header = static_cast<std::string>(
+            body.substr(0, std::min(body.size(), request_.NameBytes() + format_.name_end.size())));
+        if (!request_.NamePrefix(header, format_.name_end))
+          return Bad("generated tool name violates tool choice");
+      }
     }
     std::optional<TaggedBoundary> end;
     switch (format_.arguments) {
@@ -1164,7 +1277,7 @@ class Grammar {
         Envelope(body.substr(0, end ? end->at : s.scan.at), format_, request_, s.envelope);
         if (bare_auto && s.envelope.phase == ToolEnvelopeCursor::Phase::kStopped)
           return Demote(s, out);  // not a JSON object with string keys
-        if (format_.bare_envelope && (!end || final)) {
+        if (!end || final) {
           auto whole = s.envelope;
           const auto info = Envelope(body, format_, request_, whole);
           if (Constrained(request_)) {
@@ -1172,7 +1285,8 @@ class Grammar {
             if (auto partial = OpenName(body, whole, s.envelope); !partial)
               return Bad("generated tool name violates tool choice");
           }
-          if (!end && final && bare_auto && !(info.name && info.arguments) && !info.allowed)
+          if (format_.bare_envelope && !end && final && bare_auto &&
+              !(info.name && info.arguments) && !info.allowed)
             return Demote(s, out);
         }
         break;
@@ -1260,15 +1374,17 @@ class Grammar {
                                                                       ToolCursor& s) const {
     if (s.tag_name_end == std::string::npos) {
       const auto name_at = body.find(format_.name_end, s.scan.at);
-      const auto end_at = body.find(format_.call_end, s.scan.at);
-      if (end_at != std::string_view::npos && end_at < name_at)
-        return TaggedBoundary{end_at, format_.call_end.size()};
+      if (!format_.call_end.empty()) {
+        const auto end_at = body.find(format_.call_end, s.scan.at);
+        if (end_at != std::string_view::npos && end_at < name_at)
+          return TaggedBoundary{end_at, format_.call_end.size()};
+      }
       if (name_at == std::string_view::npos) {
         const auto longest = std::max(format_.name_end.size(), format_.call_end.size());
         if (body.size() >= longest) s.scan.at = std::max(s.scan.at, body.size() - longest + 1);
         return std::nullopt;
       }
-      s.tag_name_end = name_at;
+      s.tag_name_end = name_at + format_.name_end.size() - 1;
       s.object = {};
     }
     const ObjectGrammar grammar(format_, limits_.max_depth);
@@ -1276,7 +1392,7 @@ class Grammar {
     const auto object = body.substr(s.tag_name_end);
     while (s.object.at < object.size()) {
       const auto rest = object.substr(s.object.at);
-      if (!ObjectGrammar::InString(s.object)) {
+      if (!format_.call_end.empty() && !ObjectGrammar::InString(s.object)) {
         if (rest.starts_with(format_.call_end))
           return TaggedBoundary{s.tag_name_end + s.object.at, format_.call_end.size()};
         if (rest.size() < format_.call_end.size() && PrefixOf(rest, format_.call_end))
@@ -1285,6 +1401,9 @@ class Grammar {
       if (!grammar.Step(s.object, rest.front(), nullptr, unused))
         return Bad("invalid tool object notation");
       ++s.object.at;
+      if (format_.call_end.empty() && s.object.state == ToolObjectCursor::State::kDone) {
+        return TaggedBoundary{s.tag_name_end + s.object.at, 0};
+      }
     }
     return std::nullopt;
   }
@@ -1582,17 +1701,42 @@ ToolStatus ToolRequest::ValidateNames(const ToolCallFormat& format) const {
   if (choice().kind == ToolChoiceKind::kNone || format.arguments == ToolArguments::kJsonEnvelope)
     return {};
   for (const auto name : ExposedNames()) {
-    const JoinedText header(name, format.name_end);
-    if (Strip(name) != name || format.name_end.empty() ||
-        header.find(format.name_end) != name.size())
-      return Bad("tool name cannot round-trip through this template's name boundary");
-    if (format.arguments == ToolArguments::kObjectNotation) {
-      // Object notation scans its raw name as part of the call: a call end
-      // inside the name would close the call early.
-      ToolScan scan;
-      const auto end = Outside(header, format.name_end, format.quote, scan, format.call_end);
-      if (!end || *end != name.size())
-        return Bad("tool name cannot round-trip through this template's call boundary");
+    if (format.arguments == ToolArguments::kTaggedParameters && format.name_end.empty()) {
+      if (Strip(name) != name)
+        return Bad("tool name cannot round-trip through this template's name boundary");
+      for (const char ch : name) {
+        if (Space(ch))
+          return Bad("tool name cannot round-trip through this template's name boundary");
+      }
+      const auto check = [&](std::string_view b) -> ToolStatus {
+        if (b.empty()) return {};
+        const JoinedText joined(name, b);
+        if (joined.find(b) != name.size())
+          return Bad("tool name cannot round-trip through this template's name boundary");
+        return {};
+      };
+      if (auto st = check(format.parameter_begin); !st) return st;
+      if (auto st = check(format.call_end); !st) return st;
+      for (const auto& a : format.parameter_aliases) {
+        if (auto st = check(a.begin); !st) return st;
+      }
+      for (const auto& a : format.call_end_aliases) {
+        if (auto st = check(a); !st) return st;
+      }
+    } else {
+      const JoinedText header(name, format.name_end);
+      if (Strip(name) != name || format.name_end.empty() ||
+          header.find(format.name_end) != name.size())
+        return Bad("tool name cannot round-trip through this template's name boundary");
+      if (format.arguments == ToolArguments::kObjectNotation) {
+        // Object notation scans its raw name as part of the call: a call end
+        // inside the name would close the call early.
+        ToolScan scan;
+        const auto end = Outside(header, format.name_end, format.quote, scan,
+                                 format.call_end.empty() ? std::string_view{} : std::string_view(format.call_end));
+        if (!end || *end != name.size())
+          return Bad("tool name cannot round-trip through this template's call boundary");
+      }
     }
   }
   return {};
@@ -1671,6 +1815,15 @@ const ToolCallFormat& GemmaToolCalls() {
                                      .continued_route_stops = {"<|tool_call>"}};
   return format;
 }
+const ToolCallFormat& QwenJsonToolCalls() {
+  static const ToolCallFormat format{.call_begin = "<tool_call>",
+                                     .call_end = "</tool_call>",
+                                     .arguments = ToolArguments::kJsonEnvelope,
+                                     .opener_ends_reasoning = true,
+                                     .reasoning_end = "</think>",
+                                     .reasoning_begin = "<think>"};
+  return format;
+}
 const ToolCallFormat& JsonToolCalls() {
   static const ToolCallFormat format{.call_begin = "{",
                                      .call_end = "}",
@@ -1679,12 +1832,131 @@ const ToolCallFormat& JsonToolCalls() {
                                      .bare_envelope = true};
   return format;
 }
+const ToolCallFormat& GlmToolCalls() {
+  static const ToolCallFormat format{.call_begin = "<tool_call>",
+                                     .call_end = "</tool_call>",
+                                     .name_end = {},
+                                     .arguments = ToolArguments::kTaggedParameters,
+                                     .parameter_begin = "<arg_key>",
+                                     .parameter_name_end = "</arg_key><arg_value>",
+                                     .parameter_end = "</arg_value>",
+                                     .trim_wrapping_newline = true,
+                                     .opener_ends_reasoning = true,
+                                     .reasoning_end = "</think>",
+                                     .reasoning_begin = "<think>"};
+  return format;
+}
+const ToolCallFormat& MistralToolCalls() {
+  static const ToolCallFormat format{.call_begin = "[TOOL_CALLS]",
+                                     .call_end = {},
+                                     .name_end = "[ARGS]{",
+                                     .arguments = ToolArguments::kObjectNotation,
+                                     .opener_ends_reasoning = true,
+                                     .reasoning_end = "[/THINK]",
+                                     .reasoning_begin = "[THINK]",
+                                     .quote = "\""};
+  return format;
+}
+const ToolCallFormat& HarmonyToolCalls() {
+  static const ToolCallFormat format{
+      .call_begin = "to=functions.",
+      .call_end = "<|call|>",
+      .name_end = "<|channel|>commentary json<|message|>{",
+      .arguments = ToolArguments::kObjectNotation,
+      .opener_ends_reasoning = true,
+      .reasoning_end = "<|end|>",
+      .reasoning_begin = "<|channel|>analysis<|message|>",
+      .quote = "\"",
+      .continued_route_stops = {"<|call|>", "<|end|>"}};
+  return format;
+}
+const ToolCallFormat& AtemToolCalls() {
+  static const ToolCallFormat format{.block_begin = "<atem:function_calls>",
+                                     .block_end = "</atem:function_calls>",
+                                     .call_begin = "<atem:invoke name=\"",
+                                     .call_end = "</atem:invoke>",
+                                     .name_end = "\">",
+                                     .arguments = ToolArguments::kTaggedParameters,
+                                     .parameter_begin = "<atem:parameter name=\"",
+                                     .parameter_name_end = "\">",
+                                     .parameter_end = "</atem:parameter>",
+                                     .trim_wrapping_newline = true,
+                                     .opener_ends_reasoning = true,
+                                     .reasoning_end = "<|eom|>",
+                                     .reasoning_begin = " to=self<|message|>"};
+  return format;
+}
+const ToolCallFormat& KimiToolCalls() {
+  static const ToolCallFormat format{.block_begin = "<|tool_calls_section_begin|>",
+                                     .block_end = "<|tool_calls_section_end|>",
+                                     .call_begin = "<|tool_call_begin|>functions.",
+                                     .call_end = "<|tool_call_end|>",
+                                     .name_end = "<|tool_call_argument_begin|>{",
+                                     .arguments = ToolArguments::kObjectNotation,
+                                     .opener_ends_reasoning = true,
+                                     .reasoning_end = "</think>",
+                                     .reasoning_begin = "<think>",
+                                     .quote = "\"",
+                                     .strip_call_index = true};
+  return format;
+}
 const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
-  // nvidia/Llama-3.3-70B-Instruct-NVFP4@f792b707002f2c613e0729c6b37bbcedc4efa94e,
-  // tokenizer_config's actual template. Grammar binding is independent of the
-  // renderer implementation; modified/unverified templates do not inherit it.
-  if (sha256 == "e10ca381b1ccc5cf9db52e371f3b6651576caee0a630b452e2816b2d404d4b65")
+  // Llama-3.3-70B-Instruct, Llama-3.2-1B-Instruct
+  if (sha256 == "e10ca381b1ccc5cf9db52e371f3b6651576caee0a630b452e2816b2d404d4b65" ||
+      sha256 == "5816fce10444e03c2e9ee1ef8a4a1ea61ae7e69e438613f3b17b69d0426223a4")
     return &JsonToolCalls();
+
+  // Qwen / Nemotron / MiMo / Ornith
+  if (sha256 == "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715" ||
+      sha256 == "575fb74f54ed264df9047d0ecce3c98938aae953fb4f50356675706264cbb68a" ||
+      sha256 == "58933db77d3099b4f78c55a38347a72e1ea05b97d6bd8f38775303dc0194e0a9" ||
+      sha256 == "6521afc75afb0661e3558e7e6dee5f2d15de8be1c4dece8171935e778ea283f4" ||
+      sha256 == "853650bee57bf95020373e4c928bd5a4b41b9915adf964a77711d2b49a291887" ||
+      sha256 == "11ea52e156de38a458e6b7720ad45915d65b97d4ec979a09f55e3c9bd1b4d059" ||
+      sha256 == "182e77dd83bd8e9ca818b240b82e28f243762cd5dda32e6eef327df7b1cd107e" ||
+      sha256 == "e84f32a23fdda27689f868aa4a1a5621f41133e51a48d7f3efcbea2839574259" ||
+      sha256 == "f55f52930aa8bf44ab5cb85f99370fcc3c56e9a85640b812086d5330bce5d86b")
+    return &QwenToolCalls();
+
+  // Qwen JSON envelope
+  if (sha256 == "45777d2e798aae1d1ce6844e69edcb23fc0c710009554711c78efab9044da2c8" ||
+      sha256 == "cd8e9439f0570856fd70470bf8889ebd8b5d1107207f67a5efb46e342330527f" ||
+      sha256 == "d5495a1e5db0611132a97e46a65dbb64a642a499421228b9c8b93229097fa9a4")
+    return &QwenJsonToolCalls();
+
+  // DeepSeek DSML
+  if (sha256 == "7d1356675e429ec4a55cbcc1a6fbeb40615dbeb257aca25b8c3705a42087f33e" ||
+      sha256 == "b6f8261e0d132011f6420590294c9811f715fc9a51fb376d939d1f1d7150e967")
+    return &DsmlToolCalls();
+
+  // Gemma
+  if (sha256 == "94899c0f917d93f6fe81c95744d1e8ddab2d21d39228d2e4aec1fb2a25bff413" ||
+      sha256 == "2dfbfc7d538912f4ea11d29d85b4e25d7bc26386e53f57529f1d707c28b5828c" ||
+      sha256 == "845f1ee48e39fc942fe190da9df6a1c5db229e17a96ea08966ad1c9274e73d1b" ||
+      sha256 == "241c50d86bdfe5e43307da87f559cd2416aacd67a8de46c15acc0105ef2200b7")
+    return &GemmaToolCalls();
+
+  // GLM
+  if (sha256 == "34d5ee66b12fa6446cdae131c352b8f68cd85369e0e6fda115583805fada3891" ||
+      sha256 == "41cff9af7b3a86c96751b107a8444f245fbda0bd5320b636a5bb1f7f4ba1a5c3" ||
+      sha256 == "0c4099f3382d6c92700dfb99725025360966fd73032f0ecf32377c0d9e6309c5" ||
+      sha256 == "d63ad536c3c81880043e22ec7fd08db42b4d8fb7c89c7138bc562bfa25281375")
+    return &GlmToolCalls();
+
+  // Mistral
+  if (sha256 == "de56319deee1deb2b88cf576cf20bdc57a8789723f7ff75f9c54acd740d15ecb" ||
+      sha256 == "6480e9efbdf1ab1018c5c974549d63307faacd2a0420191758cfeee3e6d6c092")
+    return &MistralToolCalls();
+
+  // Harmony
+  if (sha256 == "a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146")
+    return &HarmonyToolCalls();
+
+  // ATEM
+  if (sha256 == "114f55ebdc1804c1af371197b9fdf2d6bb925966c9dfe46b73782a71bc07965e" ||
+      sha256 == "cfc67e5f349f37690dfd31ed1f18bc4442a9dd32fe39a648f993cb4eb3cae678")
+    return &AtemToolCalls();
+
   return nullptr;
 }
 ToolTrigger ToolTriggerFor(const ToolCallFormat& format, const ToolRequest& request) {
@@ -1745,13 +2017,23 @@ ToolOpenerSpelling ToolSpellingFor(const ChatTemplate& chat_template,
       out.inner = rest.substr(0, call);
       rest.remove_prefix(call + format.call_begin.size());
     }
-    if (format.bare_envelope || !rest.starts_with(kName) ||
-        !rest.substr(kName.size()).starts_with(format.name_end))
-      continue;
-    rest.remove_prefix(kName.size() + format.name_end.size());
-    std::size_t blank = 0;
-    while (blank < rest.size() && Space(rest[blank])) ++blank;
-    out.after_name = rest.substr(0, blank);
+    if (format.bare_envelope || !rest.starts_with(kName)) continue;
+    if (format.name_end.empty()) {
+      std::size_t blank = 0;
+      while (kName.size() + blank < rest.size() && Space(rest[kName.size() + blank])) ++blank;
+      const auto after = rest.substr(kName.size() + blank);
+      if (after.starts_with(format.call_end) || after.starts_with(format.parameter_begin)) {
+        out.after_name = rest.substr(kName.size(), blank);
+      } else {
+        continue;
+      }
+    } else {
+      if (!rest.substr(kName.size()).starts_with(format.name_end)) continue;
+      rest.remove_prefix(kName.size() + format.name_end.size());
+      std::size_t blank = 0;
+      while (blank < rest.size() && Space(rest[blank])) ++blank;
+      out.after_name = rest.substr(0, blank);
+    }
   }
   return out;
 }
@@ -1760,11 +2042,13 @@ ToolInterpreter::ToolInterpreter(ToolCallFormat format, ToolRequest request, j::
     : format_(std::move(format)), request_(std::move(request)), limits_(limits) {
   if (!ToolOutputBytes(format_, limits_.max_bytes))
     error_ = "tool output budget exceeds addressable bytes";
-  if (format_.call_begin.empty() || format_.call_end.empty() || format_.quote.empty() ||
-      format_.quote.size() > 64 || format_.null_word.size() > 64 ||
+  if (format_.call_begin.empty() ||
+      (format_.call_end.empty() && format_.arguments != ToolArguments::kObjectNotation) ||
+      format_.quote.empty() || format_.quote.size() > 64 || format_.null_word.size() > 64 ||
       format_.string_suffix.empty() != format_.json_suffix.empty() ||
-      (format_.arguments == ToolArguments::kObjectNotation && format_.name_end != "{") ||
-      (format_.arguments != ToolArguments::kJsonEnvelope && format_.name_end.empty()) ||
+      (format_.arguments == ToolArguments::kObjectNotation && !format_.name_end.ends_with("{")) ||
+      (format_.arguments != ToolArguments::kJsonEnvelope &&
+       format_.arguments != ToolArguments::kTaggedParameters && format_.name_end.empty()) ||
       (format_.arguments == ToolArguments::kTaggedParameters &&
        (format_.parameter_begin.empty() || format_.parameter_name_end.empty() ||
         format_.parameter_end.empty())))
@@ -1777,7 +2061,7 @@ ToolInterpreter::ToolInterpreter(ToolCallFormat format, ToolRequest request, j::
     error_ = "tagged aliases require tagged parameters";
   for (std::size_t i = 0; i < format_.call_end_aliases.size(); ++i) {
     const auto& alias = format_.call_end_aliases[i];
-    if (alias.empty() || overlaps(alias, format_.call_end) ||
+    if (alias.empty() || (!format_.call_end.empty() && overlaps(alias, format_.call_end)) ||
         overlaps(alias, format_.parameter_begin) || overlaps(alias, format_.parameter_end))
       error_ = "ambiguous tagged boundary alias";
     for (std::size_t previous = 0; previous < i; ++previous)
@@ -1789,7 +2073,8 @@ ToolInterpreter::ToolInterpreter(ToolCallFormat format, ToolRequest request, j::
   for (std::size_t i = 0; i < format_.parameter_aliases.size(); ++i) {
     const auto& alias = format_.parameter_aliases[i];
     if (alias.begin.empty() || alias.name_end.empty() ||
-        overlaps(alias.begin, format_.parameter_begin) || overlaps(alias.begin, format_.call_end))
+        overlaps(alias.begin, format_.parameter_begin) ||
+        (!format_.call_end.empty() && overlaps(alias.begin, format_.call_end)))
       error_ = "ambiguous tagged boundary alias";
     for (std::size_t previous = 0; previous < i; ++previous)
       if (overlaps(alias.begin, format_.parameter_aliases[previous].begin))

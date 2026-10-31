@@ -57,7 +57,7 @@ ToolSampling::ToolSampling(const tokenizer::Tokenizer& tokenizer, ToolCallFormat
         marker(key + ":");
         base::json::AppendQuoted(*trigger.name, context->prefix);
         marker(",");
-      } else {
+      } else if (f.arguments != ToolArguments::kJsonEnvelope) {
         context->prefix += *trigger.name;
         marker(f.name_end);
         context->prefix += spelling.after_name;
