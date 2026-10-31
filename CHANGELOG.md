@@ -24,6 +24,21 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Mixed prefill and generation waves for speculative models
+  (`src/components/step.{h,cc}`, `src/components/blocks.cc`, `src/components/gdn.cc`,
+  `src/components/ple.cc`, `src/engine/model_runner.{h,cc}`, `src/engine/execution_contract.{h,cc}`,
+  `src/engine/step_transaction.cc`, `src/engine/wave_composer.{h,cc}`, `src/engine/batch_inventory.cc`,
+  `src/engine/prompt_wave.{h,cc}`, `src/engine/decoding.{h,cc}`, `src/runtime/serving.h`,
+  `src/runtime/llm_mixed.cc`, `src/runtime/llm_execution.cc`):
+  admitted `origin_phase == Phase::kVerify` on stage 0 prefill steps with multi-row verify shapes
+  ($1 + D$ rows, `outputs == rows`, `want_head == true`) and per-segment `Save` snapshots rather than
+  cache commits; extended `WaveComposer` to join prefill with decode and verify segments and maintain
+  ascending slot order; added `VerifyWaveRunner` callback in `DecodingOrchestrator::Step` and
+  `Speculate` to execute target verify waves composed inside mixed prompt waves; enabled `Llm::supports_causal_waves()`
+  for speculative models, supported adaptive plain fallback with 1-row `kDecode` segments and speculative
+  multi-row verify execution with `speculative_->Step`, and updated drafter catch-up following
+  completed prompts, completing Spike 26 ([evidence](docs/experiments/m35-mixed-speculative-waves/README.md)).
+
 - Minimal shared-prefix reuse across conversations
   (`src/runtime/serving.h`, `src/runtime/serving.cc`, `src/runtime/llm.cc`,
   `src/runtime/llm_prompt.cc`, `src/runtime/service_request.h`, `src/runtime/service_request.cc`,

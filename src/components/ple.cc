@@ -308,12 +308,13 @@ std::expected<FragmentOut, std::string> PleEmit(Fragment& f) {
       mine = b.View(x, Shape({hw, n, 1}), {xt.nb[0], xt.nb[1], xt.nb[1] * n, xt.nb[1] * n},
                     std::uint64_t{segments[si].first_row} * xt.nb[1]);
     }
-    if (verify) {
+    const bool seg_verify = verify || segments[si].origin_phase == planner::Phase::kVerify;
+    if (seg_verify) {
       f.step.Save(in, "ple", b.Reshape(mine, Shape({hw, n})), static_cast<std::uint8_t>(si));
     }
     const ir::TensorId padded = b.Concat(history[si], b.Cont(b.Transpose(mine)), 0);
     const ir::TensorDesc pt = Desc(b, padded);
-    if (!verify) {
+    if (!seg_verify) {
       const ir::TensorId tail =
           b.View(padded, Shape({hist, hw, 1}), {pt.nb[0], pt.nb[1], pt.nb[2], pt.nb[2]},
                  (pt.ne(0) - hist) * pt.nb[0]);

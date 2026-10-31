@@ -435,7 +435,10 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
     // NaN row's first column).
     const bool native =
         f.instance.params.Flag("native_argmax") &&
-        (f.step.phase() == planner::Phase::kVerify || f.step.phase() == planner::Phase::kDraft);
+        (f.step.phase() == planner::Phase::kVerify || f.step.phase() == planner::Phase::kDraft ||
+         std::ranges::any_of(f.step.segments(), [](const SegmentRows& s) {
+           return s.origin_phase == planner::Phase::kVerify;
+         }));
     // A bounded head's choices read each row's first `bound` logits in
     // place: a view of the head's rows at their own stride, which the argmax
     // reads row-strided (no copy, however many rows). The product and its

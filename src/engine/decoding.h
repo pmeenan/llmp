@@ -315,8 +315,11 @@ class DecodingOrchestrator {
                                                                DecodingPolicy policy);
 
   const DecodingMode& mode() const { return mode_; }
+  using VerifyWaveRunner = std::function<WaveReport(std::span<const PendingWork> pending,
+                                                    std::span<const SegmentWork> segments,
+                                                    const WaveReadback& readback)>;
   // One unit for each work's slot.
-  DecodeReport Step(std::span<const DecodeWork> work);
+  DecodeReport Step(std::span<const DecodeWork> work, VerifyWaveRunner verify_runner = {});
 
   // A slot's drafters' state now matches its committed positions (after a
   // prefill, a clear, a restore): each catch-up starts there.
@@ -344,7 +347,7 @@ class DecodingOrchestrator {
                        DecodingPolicy policy);
   // One plain (or sampled, or scored: `scored`) step a slot.
   DecodeReport Single(std::span<const DecodeWork> work, bool scored, bool greedy);
-  DecodeReport Speculate(std::span<const DecodeWork> work);
+  DecodeReport Speculate(std::span<const DecodeWork> work, VerifyWaveRunner verify_runner = {});
   DecodeReport Certain(std::span<const DecodeWork> work);
   // The policy's head-row readbacks for `pending`, by its slots.
   WaveReadback Readback(std::span<const PendingWork> pending) const;

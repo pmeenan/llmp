@@ -19,9 +19,9 @@ Status Llm::RunCausalWave(std::span<PromptSession* const> prompts,
                           std::span<const PrefillGoOn> go_on,
                           std::span<GenerationSession* const> generations, bool defer_capacity) {
   const auto count = prompts.size() + generations.size();
-  if (!supports_causal_waves() || speculate_ || prompts.empty() || generations.empty() ||
-      count > kMaxBranches || count > generation_wave_capacity() ||
-      count > prefill_wave_capacity() || go_on.size() != prompts.size())
+  if (!supports_causal_waves() || prompts.empty() || generations.empty() || count > kMaxBranches ||
+      count > generation_wave_capacity() || count > prefill_wave_capacity() ||
+      go_on.size() != prompts.size())
     return Error("mixed causal dispatch needs compatible plain prompt and decode sessions");
   std::array<bool, kMaxBranches> seen{};
   std::array<PromptSession::Unit, kMaxBranches> next{};
@@ -122,7 +122,6 @@ Status Llm::RunCausalWave(std::span<PromptSession* const> prompts,
       }
       continue;
     }
-    base::Check(!step->speculative, "plain mixed session prepared speculation");
     generation_storage[gcount++] = {.session = session,
                                     .branch = &session->branch_,
                                     .step = *step,
@@ -158,7 +157,9 @@ Status Llm::RunCausalWave(std::span<PromptSession* const> prompts,
     std::size_t tokens = 0;
     std::uint32_t at = std::numeric_limits<std::uint32_t>::max();
     for (const PreparedGeneration& unit : prepared_generations) {
-      if (unit.result) ++tokens;
+      if (unit.result) {
+        tokens += unit.step.speculative ? static_cast<std::uint32_t>(unit.kept.size()) : 1U;
+      }
       at = std::min(at, unit.step.position);
     }
     calibration_samples_.DecodeStep(
@@ -182,6 +183,9 @@ Status Llm::RunCausalWave(std::span<PromptSession* const> prompts,
                  : unit.session->FailStep(unit.result.error(), unit.failed_prefix_valid));
     else if (unit.step.forced)
       (void)unit.session->ApplyCertain(std::move(unit.row), std::move(unit.logits));
+    else if (unit.step.speculative)
+      (void)unit.session->ApplySpeculative(std::move(unit.kept), std::move(unit.logits),
+                                           unit.drafted);
     else if (unit.chosen)
       (void)unit.session->ApplyChosen(*unit.chosen);
     else

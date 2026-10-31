@@ -527,7 +527,8 @@ std::expected<std::unique_ptr<kn::StepProgram>, std::string> FakeStepSource::Bui
                         .kind = kn::InputKind::kPositions});
     }
     first += seg.rows;
-    if (options_.commits && (verify || shape.phase == pl::Phase::kCommit)) {
+    const bool seg_verify = verify || seg.origin_phase == pl::Phase::kVerify;
+    if (options_.commits && (seg_verify || shape.phase == pl::Phase::kCommit)) {
       s.save = addresses.save(0, 0, "hash", segment);
       s.commit_only = shape.phase == pl::Phase::kCommit;
       if (!addresses.measuring() && s.save == 0) return Refuse("the commit save has no address");
@@ -547,7 +548,7 @@ std::expected<std::unique_ptr<kn::StepProgram>, std::string> FakeStepSource::Bui
           addresses.state({.stage = shape.stage, .tensor = 1, .layer = 0, .segment = segment});
       if (s.fixed == 0) return Refuse("the fixed state has no address");
       // A verify only reads state its commit rebuilds.
-      s.fixed_writes = !(verify && fixed->contract.rollback == model::Rollback::kCommit);
+      s.fixed_writes = !(seg_verify && fixed->contract.rollback == model::Rollback::kCommit);
       uses.push_back({.address = s.fixed, .bytes = fixed->bytes, .role = ir::Role::kState});
     }
     if (shape.stage == 0) {

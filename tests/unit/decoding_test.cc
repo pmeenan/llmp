@@ -50,6 +50,7 @@
 #include "base/bytes.h"
 #include "engine/paged_node.h"
 #include "engine/prefill.h"
+#include "engine/prompt_wave.h"
 #include "engine/wave_composer.h"
 #include "expected_error.h"
 #include "fake_step_source.h"
@@ -2295,6 +2296,100 @@ TEST_F(DecodingTest, DuplicateSlotsRefusedInSingleCertainAndMixedWaves) {
   EXPECT_EQ(ok.steps, 1U);
   EXPECT_FALSE(ok.outcomes[0].refusal);
   EXPECT_EQ(slots().positions(0), 16U);
+}
+
+TEST_F(DecodingTest, MixedWaveVerifyRunnerJudgesAndAdvancesAcrossPrefillAndVerify) {
+  md::Batching caps = Caps();
+  caps.join_prefill = true;
+  caps.mixed_causal = true;
+  auto composer = en::WaveComposer::For(caps, slots());
+  ASSERT_TRUE(composer.has_value());
+  auto o = en::DecodingOrchestrator::Make(*runner_, *composer, Cascade(), Policy());
+  ASSERT_TRUE(o.has_value());
+
+  const std::array<std::uint32_t, 2> prompts{40, 20};
+  Prefill(prompts, &*o);
+
+  const std::vector<en::DecodeWork> work{{.slot = 0, .history = history_[0], .left = kAll}};
+
+  bool runner_invoked = false;
+  auto verify_runner = [&](std::span<const en::PendingWork> verify_pending,
+                           std::span<const en::SegmentWork> verify_segments,
+                           const en::WaveReadback& verify_readback) -> en::WaveReport {
+    runner_invoked = true;
+    EXPECT_EQ(verify_pending.size(), 1U);
+    EXPECT_EQ(verify_pending[0].slot, 0U);
+    EXPECT_EQ(verify_pending[0].phase, pl::Phase::kVerify);
+
+    std::vector<en::PendingWork> combined_pending;
+    std::vector<en::SegmentWork> combined_segments;
+    std::vector<std::span<const std::int32_t>> combined_histories;
+
+    const std::vector<std::int32_t> slot1_tokens{Truth(20), Truth(21), Truth(22)};
+    history_[1].insert(history_[1].end(), slot1_tokens.begin(), slot1_tokens.end());
+    combined_pending.push_back({
+        .slot = 1,
+        .stage = 0,
+        .phase = pl::Phase::kPrefill,
+        .past = 20,
+        .rows = 3,
+        .outputs = 1,
+        .want_head = true,
+    });
+    combined_segments.push_back({
+        .tokens = slot1_tokens,
+        .history = history_[1],
+    });
+    combined_histories.push_back(history_[1]);
+
+    combined_pending.push_back(verify_pending[0]);
+    combined_segments.push_back(verify_segments[0]);
+    combined_histories.push_back(verify_segments[0].history);
+
+    en::WaveReadback combined_readback;
+    if (verify_readback.want && verify_readback.take) {
+      combined_readback.want =
+          [verify_readback](std::size_t j, std::span<const std::int32_t> tokens,
+                            std::span<const std::byte> outputs) -> std::optional<std::uint32_t> {
+        if (j == 1) return verify_readback.want(0, tokens, outputs);
+        return std::nullopt;
+      };
+      combined_readback.take = [verify_readback](
+                                   std::size_t j, std::uint32_t row,
+                                   std::expected<std::span<const std::byte>, std::string> logits) {
+        if (j == 1) verify_readback.take(0, row, std::move(logits));
+      };
+    }
+
+    auto wave = en::RunPromptWave(*runner_, *composer, combined_pending, combined_segments,
+                                  combined_histories, {}, combined_readback);
+    EXPECT_EQ(wave.steps, 1U);
+    EXPECT_EQ(wave.outcomes.size(), 2U);
+    EXPECT_FALSE(wave.outcomes[0].refusal)
+        << (wave.outcomes[0].refusal ? wave.outcomes[0].refusal->what : "");
+    EXPECT_FALSE(wave.outcomes[1].refusal)
+        << (wave.outcomes[1].refusal ? wave.outcomes[1].refusal->what : "");
+
+    EXPECT_EQ(slots().positions(1), 23U);
+    EXPECT_EQ(slots().positions(0), 40U);
+
+    en::WaveReport verify_report;
+    verify_report.steps = wave.steps;
+    verify_report.recomposed = wave.recomposed;
+    verify_report.outcomes.push_back(wave.outcomes[1]);
+    return verify_report;
+  };
+
+  const auto report = o->Step(work, verify_runner);
+  EXPECT_TRUE(runner_invoked);
+  EXPECT_EQ(report.steps, 4U);
+  ASSERT_EQ(report.outcomes.size(), 1U);
+  EXPECT_FALSE(report.outcomes[0].refusal)
+      << (report.outcomes[0].refusal ? report.outcomes[0].refusal->what : "");
+  EXPECT_GT(report.outcomes[0].kept, 1U);
+
+  EXPECT_EQ(slots().positions(0), 40U + report.outcomes[0].kept);
+  EXPECT_EQ(slots().positions(1), 23U);
 }
 
 }  // namespace

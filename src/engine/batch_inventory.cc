@@ -43,7 +43,7 @@ std::expected<PromptBatchInventory, kn::ResourceFailure> PromptBatchInventory::P
     const auto& p = target[i];
     if (p.slot >= runner.slots().slots() || p.stage != 0 || p.rows == 0 ||
         (p.phase != pl::Phase::kPrefill && p.phase != pl::Phase::kDecode &&
-         p.phase != pl::Phase::kScore) ||
+         p.phase != pl::Phase::kScore && p.phase != pl::Phase::kVerify) ||
         p.past != runner.slots().positions(p.slot) || !runner.slots().CheckActive(p.slot) ||
         std::ranges::any_of(target.first(i),
                             [&](const auto& prior) { return prior.slot == p.slot; }))

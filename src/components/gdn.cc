@@ -282,13 +282,14 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   std::vector<ir::TensorId> inputs(segments.size());
   for (std::size_t s = 0; s < segments.size(); ++s) {
     b.SetOwner(static_cast<std::uint8_t>(s));
-    if (verify) {
+    const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
+    if (seg_verify) {
       f.step.Save(in, "qkv", b.Reshape(rows_of(qkv, s, 1), Shape({ch, segments[s].rows})),
                   static_cast<std::uint8_t>(s));
     }
     const ir::TensorId cols = b.Cont(b.Transpose(rows_of(qkv, s, 1)));
     inputs[s] = b.Concat(history[s], cols, 0);
-    if (!verify) {
+    if (!seg_verify) {
       const ir::TensorDesc it = Desc(b, inputs[s]);
       const ir::TensorId tail =
           b.View(inputs[s], Shape({hist, ch, 1}), {it.nb[0], it.nb[1], it.nb[2], it.nb[2]},
@@ -319,7 +320,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::TensorId q = l2(head(d.hk, 0));
     const ir::TensorId k = l2(head(d.hk, d.hk * d.d));
     const ir::TensorId v = head(d.hv, 2 * d.hk * d.d);
-    if (verify) {
+    const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
+    if (seg_verify) {
       // The recurrence's inputs, q and k normed, as one row a token [ch, n]
       // (the convolution's channels): what the commit replays.
       const std::uint64_t qk = d.hk * d.d;
@@ -341,7 +343,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                      ir::UnaryFn::kSigmoid);
     }
     b.SetOwner(static_cast<std::uint8_t>(s));
-    if (verify) {
+    if (seg_verify) {
       const std::uint64_t kept = segments[s].rows;
       f.step.Save(in, "gate", b.Reshape(rows_of(gate, s, 2), Shape({d.hv, kept})),
                   static_cast<std::uint8_t>(s));
@@ -351,7 +353,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::TensorId state = b.Reshape(f.State(s, 1), Shape({d.d, d.d, d.hv, 1}));
     const ir::Outputs ran =
         b.GatedDeltaNet(q, k, v, rows_of(gate, s, 2), rows_of(beta, s, 2), state);
-    if (!verify) {
+    if (!seg_verify) {
       const ir::TensorId recurrent = b.Reshape(ran[1], Shape({d.d * d.d * d.hv, 1}));
       b.CacheStore(f.State(s, 1), recurrent, f.step.StateRow());
     }

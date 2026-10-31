@@ -278,21 +278,40 @@ std::expected<void, std::string> NumericalDomain::CheckShape(
   std::uint64_t rows = 0;
   std::uint32_t decode_owners = 0;
   std::uint64_t decode_rows = 0;
+  std::uint32_t verify_owners = 0;
+  std::uint64_t verify_rows = 0;
   std::uint32_t primary_owners = 0;
   for (std::size_t i = 0; i < shape.segments.size(); ++i) {
     const auto& segment = shape.segments[i];
     if (segment.origin_phase) {
+      const bool is_decode =
+          (*segment.origin_phase == planner::Phase::kDecode && segment.rows == 1);
+      const bool is_verify = (*segment.origin_phase == planner::Phase::kVerify &&
+                              segment.outputs == segment.rows && segment.want_head);
       if (shape.stage != 0 || shape.phase != planner::Phase::kPrefill || shape.row_invariant ||
-          *segment.origin_phase != planner::Phase::kDecode || segment.rows != 1)
-        return std::unexpected("mixed causal origin is not an ordinary target decode");
-      ++decode_owners;
-      decode_rows += segment.rows;
+          (!is_decode && !is_verify)) {
+        return std::unexpected("mixed causal origin is not an ordinary target decode or verify");
+      }
       const auto original =
           std::ranges::find(stage.phases, *segment.origin_phase, &NumericalPhase::phase);
-      if (original == stage.phases.end() || shape.segments.size() > original->max_owners ||
-          decode_owners > original->max_owners || segment.rows > original->max_owner_rows ||
-          decode_rows > original->max_total_rows)
-        return std::unexpected("mixed owner exceeds its original admitted phase");
+      if (original == stage.phases.end()) {
+        return std::unexpected("mixed causal origin phase exceeds its declared phase bounds");
+      }
+      if (is_decode) {
+        ++decode_owners;
+        decode_rows += segment.rows;
+        if (shape.segments.size() > original->max_owners || decode_owners > original->max_owners ||
+            segment.rows > original->max_owner_rows || decode_rows > original->max_total_rows) {
+          return std::unexpected("mixed owner exceeds its original admitted phase");
+        }
+      } else {
+        ++verify_owners;
+        verify_rows += segment.rows;
+        if (shape.segments.size() > original->max_owners || verify_owners > original->max_owners ||
+            segment.rows > original->max_owner_rows || verify_rows > original->max_total_rows) {
+          return std::unexpected("mixed owner exceeds its original admitted phase");
+        }
+      }
     } else {
       ++primary_owners;
     }
@@ -304,7 +323,7 @@ std::expected<void, std::string> NumericalDomain::CheckShape(
     // At most 256 owners of uint32 rows, so this addition cannot overflow.
     rows += segment.rows;
   }
-  if (decode_owners != 0 && primary_owners == 0) {
+  if ((decode_owners != 0 || verify_owners != 0) && primary_owners == 0) {
     return std::unexpected("a mixed-origin prefill step has no prefill segment");
   }
   if (rows > phase->max_total_rows) {

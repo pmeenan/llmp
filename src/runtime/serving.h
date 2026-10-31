@@ -1144,7 +1144,7 @@ class Llm final : public Served {
   // Measured-policy candidate; every participant still completes through its
   // ordinary session Apply/CompleteChunk contract after the common native unit.
   bool supports_causal_waves() const {
-    return !speculate_ && caps_.mixed_causal && caps_.join_prefill && caps_.max_segments > 1;
+    return caps_.mixed_causal && caps_.join_prefill && caps_.max_segments > 1;
   }
   Status RunCausalWave(std::span<PromptSession* const> prompts, std::span<const PrefillGoOn> go_on,
                        std::span<GenerationSession* const> generations,

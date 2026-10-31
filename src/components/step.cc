@@ -139,7 +139,8 @@ class StepBuilder {
                      .rows = s.rows,
                      .past = s.past,
                      .read_cells = s.read_cells,
-                     .outputs = s.outputs});
+                     .outputs = s.outputs,
+                     .origin_phase = s.origin_phase});
       first += s.rows;
     }
     return out;
@@ -268,8 +269,9 @@ std::expected<void, std::string> CheckShape(const planner::StepShape& shape) {
   for (const planner::Segment& s : shape.segments) {
     if (s.origin_phase &&
         (shape.stage != 0 || shape.phase != planner::Phase::kPrefill || shape.row_invariant ||
-         *s.origin_phase != planner::Phase::kDecode || s.rows != 1))
-      return Refused("mixed causal origin requires an ordinary one-row target decode");
+         !((*s.origin_phase == planner::Phase::kDecode && s.rows == 1) ||
+           (*s.origin_phase == planner::Phase::kVerify && s.outputs == s.rows && s.want_head))))
+      return Refused("mixed causal origin requires an ordinary target decode or verify segment");
     any_origin = any_origin || s.origin_phase.has_value();
     any_primary = any_primary || !s.origin_phase.has_value();
     if (s.rows == 0 || s.outputs > s.rows || !slots.insert(s.slot).second) {
@@ -283,7 +285,11 @@ std::expected<void, std::string> CheckShape(const planner::StepShape& shape) {
     }
   }
   if (any_origin && !any_primary) {
-    return Refused("a step with only decode segments must use the decode phase");
+    const bool any_verify = std::ranges::any_of(shape.segments, [](const planner::Segment& s) {
+      return s.origin_phase == planner::Phase::kVerify;
+    });
+    return Refused(any_verify ? "a step with only origin-phase segments must use its own phase"
+                              : "a step with only decode segments must use the decode phase");
   }
   return {};
 }
@@ -2250,17 +2256,20 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   if (!step) return step;
   // A verify writes none of its stage's state that rolls back by commit:
   // a rejected row must leave no trace in it (its commit writes it).
-  if (shape.phase == planner::Phase::kVerify) {
-    for (const StepState& st : step->state) {
-      if (!st.written || st.ref.stage != stage || st.borrowed || bindings.state == nullptr ||
-          st.item >= bindings.state->items.size()) {
-        continue;
-      }
-      const model::StateTensorContract& c = bindings.state->items[st.item].contract;
-      if (c.rollback == model::Rollback::kCommit) {
-        return Refused(std::format("a verify writes layer {} state {}, which its commit writes",
-                                   st.ref.layer, c.name));
-      }
+  for (const StepState& st : step->state) {
+    if (!st.written || st.ref.stage != stage || st.borrowed || bindings.state == nullptr ||
+        st.item >= bindings.state->items.size()) {
+      continue;
+    }
+    const bool seg_verify =
+        shape.phase == planner::Phase::kVerify ||
+        (st.ref.segment < shape.segments.size() &&
+         shape.segments[st.ref.segment].origin_phase == planner::Phase::kVerify);
+    if (!seg_verify) continue;
+    const model::StateTensorContract& c = bindings.state->items[st.item].contract;
+    if (c.rollback == model::Rollback::kCommit) {
+      return Refused(std::format("a verify writes layer {} state {}, which its commit writes",
+                                 st.ref.layer, c.name));
     }
   }
   return step;

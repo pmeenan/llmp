@@ -16,7 +16,7 @@ namespace pl = llmp::planner;
 WaveReport RunPromptWave(ModelRunner& runner, const WaveComposer& composer,
                          std::span<const PendingWork> pending, std::span<const SegmentWork> work,
                          std::span<const std::span<const std::int32_t>> histories,
-                         const AheadFor& ahead) {
+                         const AheadFor& ahead, const WaveReadback& readback) {
   // Qualify every actual request phase before any state effect.
   for (const auto& request : pending) {
     NumericalUse use;
@@ -29,6 +29,9 @@ WaveReport RunPromptWave(ModelRunner& runner, const WaveComposer& composer,
         break;
       case pl::Phase::kScore:
         use = NumericalUse::kScore;
+        break;
+      case pl::Phase::kVerify:
+        use = NumericalUse::kSpeculative;
         break;
       default: {
         WaveReport report;
@@ -73,7 +76,7 @@ WaveReport RunPromptWave(ModelRunner& runner, const WaveComposer& composer,
   }
 
   const auto execute = [&](const PromptBatch& batch) -> WaveReport {
-    return RunWave(runner, composer, pending, inputs, true, ahead, {}, batch);
+    return RunWave(runner, composer, pending, inputs, true, ahead, {}, batch, readback);
   };
 
   if (!private_batch) return execute({});

@@ -377,6 +377,7 @@ struct SegmentRows {
   std::uint32_t past = 0;
   std::uint32_t read_cells = 0;
   std::uint32_t outputs = 0;
+  std::optional<planner::Phase> origin_phase{};
 };
 
 // A verify's save for its commit (components whose state rolls back by

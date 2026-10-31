@@ -115,6 +115,81 @@ TEST_F(EngineLlmTest, MixedCausalUnitKeepsEachRoleResultHistoryAndNextStep) {
   Close();
 }
 
+TEST_F(EngineLlmTest, MixedCausalWaveRunsSpeculativeVerificationWithPrefill) {
+  mixed_causal_ = mixed_outputs_ = true;
+  Start(/*drafters=*/true, /*speculate=*/true);
+  EXPECT_TRUE(llm_->supports_causal_waves());
+  Open({&BranchAt(0), &BranchAt(1)});
+  auto ready = ReadyCausal();
+  ASSERT_TRUE(ready) << Failed(ready).value_or("");
+  auto& sessions = **ready;
+  const auto before_steps = llm_->counts().joined_causal_steps;
+  const auto before_spec = llm_->counts().speculative_units;
+  const std::array prompts{sessions.prompt.get()};
+  const std::array generations{sessions.generation.get()};
+  const std::array<rt::PrefillGoOn, 1> callbacks{};
+  ASSERT_TRUE(llm_->RunCausalWave(prompts, callbacks, generations));
+
+  EXPECT_EQ(llm_->counts().joined_causal_steps, before_steps + 1);
+  EXPECT_GT(llm_->counts().speculative_units, before_spec);
+  EXPECT_GT(llm_->counts().drafted, 0U);
+  EXPECT_FALSE(sessions.out.tokens.empty());
+  EXPECT_EQ(BranchAt(1).history(), sessions.incoming);
+
+  EXPECT_TRUE(std::ranges::any_of(source_->built(), [](const auto& built) {
+    return !built.measuring && built.shape.phase == pl::Phase::kPrefill &&
+           built.shape.segments.size() >= 2 &&
+           std::ranges::any_of(built.shape.segments,
+                               [](const auto& s) { return s.origin_phase == pl::Phase::kVerify; });
+  }));
+
+  ASSERT_TRUE(sessions.prompt->done());
+  ASSERT_TRUE(sessions.prompt->Finish()) << Why(sessions.prompt->Finish());
+  while (!sessions.generation->done()) ASSERT_TRUE(llm_->RunGenerationWave(generations));
+  ASSERT_TRUE(sessions.generation->Finish()) << Why(sessions.generation->Finish());
+  EXPECT_EQ(sessions.out.tokens, Chain(sessions.original, sessions.options.max_tokens));
+  Close();
+}
+
+TEST_F(EngineLlmTest, MixedCausalWaveFallsBackToPlainDecodeWhenAdaptiveModeSelectsPlain) {
+  using Wave = llmp::execution::AdaptiveWaveMode;
+  wave_mode_.emplace(Wave::Costs{}, Wave::Force::kPlain);
+  mixed_causal_ = mixed_outputs_ = true;
+  Start(/*drafters=*/true, /*speculate=*/true);
+  EXPECT_TRUE(llm_->supports_causal_waves());
+  Open({&BranchAt(0), &BranchAt(1)});
+  auto ready = ReadyCausal();
+  ASSERT_TRUE(ready) << Failed(ready).value_or("");
+  auto& sessions = **ready;
+  const auto before_steps = llm_->counts().joined_causal_steps;
+  const auto before_spec = llm_->counts().speculative_units;
+  const auto before_drafted = llm_->counts().drafted;
+  const std::array prompts{sessions.prompt.get()};
+  const std::array generations{sessions.generation.get()};
+  const std::array<rt::PrefillGoOn, 1> callbacks{};
+  ASSERT_TRUE(llm_->RunCausalWave(prompts, callbacks, generations));
+
+  EXPECT_EQ(llm_->counts().joined_causal_steps, before_steps + 1);
+  EXPECT_EQ(llm_->counts().speculative_units, before_spec + 1);
+  EXPECT_EQ(llm_->counts().drafted, before_drafted);
+  EXPECT_EQ(sessions.out.tokens, Chain(sessions.original, 2));
+  EXPECT_EQ(BranchAt(1).history(), sessions.incoming);
+
+  EXPECT_TRUE(std::ranges::any_of(source_->built(), [](const auto& built) {
+    return !built.measuring && built.shape.phase == pl::Phase::kPrefill &&
+           built.shape.segments.size() >= 2 &&
+           std::ranges::any_of(built.shape.segments,
+                               [](const auto& s) { return s.origin_phase == pl::Phase::kDecode; });
+  }));
+
+  ASSERT_TRUE(sessions.prompt->done());
+  ASSERT_TRUE(sessions.prompt->Finish()) << Why(sessions.prompt->Finish());
+  while (!sessions.generation->done()) ASSERT_TRUE(llm_->RunGenerationWave(generations));
+  ASSERT_TRUE(sessions.generation->Finish()) << Why(sessions.generation->Finish());
+  EXPECT_EQ(sessions.out.tokens, Chain(sessions.original, sessions.options.max_tokens));
+  Close();
+}
+
 TEST_F(EngineLlmTest, MixedCausalPromptTokenHandoffKeepsBothOwnersAndPendingAnchor) {
   mixed_causal_ = mixed_outputs_ = true;
   Start(false, false);

@@ -87,10 +87,12 @@ std::expected<void, StepRefusal> StepTransaction::Validate(const StepRequest& re
   if (verify && (shape.stage != 0 || request.advance)) {
     return Refused("a verify runs on the target and leaves its rows to their Accept");
   }
-  if (verify && (runner_.config_.max_verify_rows == 0 ||
-                 std::ranges::any_of(shape.segments, [&](const pl::Segment& s) {
-                   return s.rows > runner_.config_.max_verify_rows;
-                 }))) {
+  const auto check_verify_rows = [&](const pl::Segment& s) {
+    const bool seg_verify = verify || s.origin_phase == pl::Phase::kVerify;
+    return seg_verify &&
+           (runner_.config_.max_verify_rows == 0 || s.rows > runner_.config_.max_verify_rows);
+  };
+  if (std::ranges::any_of(shape.segments, check_verify_rows)) {
     return Refused(
         std::format("the runner verifies at most {} rows", runner_.config_.max_verify_rows));
   }
@@ -1241,46 +1243,46 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
     }
   } reset_saving{saving};
 
-  if (verify) {
-    for (const pl::Segment& s : shape.segments) {
-      for (std::size_t stage = 0; stage < runner_.slots_.stages(); ++stage) {
-        if (!runner_.Verifies(s.slot, stage)) continue;
-        const bool commits =
-            runner_.commits_.at((std::size_t{s.slot} * runner_.slots_.stages()) + stage);
-        auto writes = model::WritesFor(runner_.slots_.layout(stage), s.past, s.rows,
-                                       {.commits = commits, .drafter = stage != 0});
-        if (!writes) {
-          const bool drained = transaction.FinishPreparations().has_value();
-          return Refused(std::format("a verify's saves: {}", writes.error()), drained);
-        }
-        LiveState& live = runner_.slots_.live(s.slot, stage);
-        live.BeginSaves();
-        const std::uint64_t base = live.base(0);
-        Status saved;
-        bool any = false;
-        for (std::uint32_t r = 0; r < s.rows && saved; ++r) {
-          for (const model::StateRange& range : writes->rows[r]) {
-            saved = live.Save(base + range.offset, range.bytes, r);
-            if (!saved) break;
-            any = true;
-          }
-        }
-        for (const model::StateRange& range : writes->scratch) {
+  for (const pl::Segment& s : shape.segments) {
+    const bool seg_verify = verify || s.origin_phase == pl::Phase::kVerify;
+    if (!seg_verify) continue;
+    for (std::size_t stage = 0; stage < runner_.slots_.stages(); ++stage) {
+      if (!runner_.Verifies(s.slot, stage)) continue;
+      const bool commits =
+          runner_.commits_.at((std::size_t{s.slot} * runner_.slots_.stages()) + stage);
+      auto writes = model::WritesFor(runner_.slots_.layout(stage), s.past, s.rows,
+                                     {.commits = commits, .drafter = stage != 0});
+      if (!writes) {
+        const bool drained = transaction.FinishPreparations().has_value();
+        return Refused(std::format("a verify's saves: {}", writes.error()), drained);
+      }
+      LiveState& live = runner_.slots_.live(s.slot, stage);
+      live.BeginSaves();
+      const std::uint64_t base = live.base(0);
+      Status saved;
+      bool any = false;
+      for (std::uint32_t r = 0; r < s.rows && saved; ++r) {
+        for (const model::StateRange& range : writes->rows[r]) {
+          saved = live.Save(base + range.offset, range.bytes, r);
           if (!saved) break;
-          saved = live.Save(base + range.offset, range.bytes, -1);
           any = true;
         }
-        if (!saved) {
-          live.BeginSaves();
-          if (!transaction.FinishPreparations()) return Refused(saved.error(), false);
-          return Refused(saved.error(), true, s.slot);
-        }
-        // Every stage it writes or commits, even one that saves nothing
-        // (every tensor it writes there truncates): its rows await their
-        // Accept, and a failure undoes it whole (by nothing), never
-        // quarantines it.
-        saving.push_back({.live = &live, .rows = s.rows, .any = any});
       }
+      for (const model::StateRange& range : writes->scratch) {
+        if (!saved) break;
+        saved = live.Save(base + range.offset, range.bytes, -1);
+        any = true;
+      }
+      if (!saved) {
+        live.BeginSaves();
+        if (!transaction.FinishPreparations()) return Refused(saved.error(), false);
+        return Refused(saved.error(), true, s.slot);
+      }
+      // Every stage it writes or commits, even one that saves nothing
+      // (every tensor it writes there truncates): its rows await their
+      // Accept, and a failure undoes it whole (by nothing), never
+      // quarantines it.
+      saving.push_back({.live = &live, .rows = s.rows, .any = any});
     }
   }
 
@@ -1716,7 +1718,8 @@ std::expected<StepReport, StepRefusal> StepTransaction::Publish(Frame& frame) {
         if (tap == nullptr || tap->contract.cells != model::CellRule::kPerRow) continue;
         const std::size_t at = (std::size_t{seg.slot} * runner_.slots_.stages()) + stage;
         const TapRows held = runner_.HeldTapRows(seg.slot, stage);
-        runner_.previous_tap_rows_[at] = verify ? held : TapRows{};
+        const bool seg_verify = verify || seg.origin_phase == pl::Phase::kVerify;
+        runner_.previous_tap_rows_[at] = seg_verify ? held : TapRows{};
         runner_.tap_rows_[at] = {.first = seg.past,
                                  .count = seg.rows,
                                  .preceding = std::uint64_t{held.first} + held.count == seg.past
@@ -1731,10 +1734,13 @@ std::expected<StepReport, StepRefusal> StepTransaction::Publish(Frame& frame) {
 
   std::array<std::uint32_t, Frame::kOwners> publication_owners{};
   std::array<std::pair<std::uint32_t, std::uint32_t>, Frame::kOwners> positions{};
+  std::size_t advancing = 0;
   for (std::size_t i = 0; i < shape.segments.size(); ++i) {
     const auto& segment = shape.segments[i];
     publication_owners[i] = segment.slot;
-    positions[i] = {segment.slot, segment.past + segment.rows};
+    if (segment.origin_phase != pl::Phase::kVerify) {
+      positions[advancing++] = {segment.slot, segment.past + segment.rows};
+    }
   }
   const auto owners = std::span(publication_owners).first(shape.segments.size());
   const auto refuse_publication = [&](std::string what) -> std::unexpected<StepRefusal> {
@@ -1742,10 +1748,12 @@ std::expected<StepReport, StepRefusal> StepTransaction::Publish(Frame& frame) {
     return Refused(std::move(what), false);
   };
   if (request.advance)
-    for (const auto& segment : shape.segments)
+    for (const auto& segment : shape.segments) {
+      if (segment.origin_phase == pl::Phase::kVerify) continue;
       if (auto checked = runner_.slots_.CheckPositions(segment.slot, segment.past + segment.rows);
           !checked)
         return refuse_publication(checked.error());
+    }
   // Copy only into the prepaid exact views; no allocation or capacity growth
   // occurs after completion or after any owner publication.
   std::array<std::size_t, Frame::kOwners> copied{};
@@ -1763,8 +1771,8 @@ std::expected<StepReport, StepRefusal> StepTransaction::Publish(Frame& frame) {
     std::memcpy(to.data() + offset, from, slot.bytes);
     offset += static_cast<std::size_t>(slot.bytes);
   }
-  if (request.advance) {
-    if (auto published = runner_.slots_.SetPositions(std::span(positions).first(owners.size()));
+  if (request.advance && advancing > 0) {
+    if (auto published = runner_.slots_.SetPositions(std::span(positions).first(advancing));
         !published)
       return refuse_publication(published.error());
   }

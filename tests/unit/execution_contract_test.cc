@@ -113,6 +113,60 @@ TEST(ExecutionContractTest, MixedCausalRoleCannotBroadenTheOriginalPhaseAuthorit
   EXPECT_FALSE(no_decode->CheckShape(mixed));
 }
 
+TEST(ExecutionContractTest, MixedCausalAdmitsVerifyWhenDeclared) {
+  auto declaration = Stage(0, "target");
+  declaration.phases.push_back({
+      .phase = pl::Phase::kVerify,
+      .max_owners = 2,
+      .max_owner_rows = 8,
+      .max_total_rows = 16,
+      .row_invariant = false,
+  });
+  std::ranges::sort(declaration.phases, {}, &en::NumericalPhase::phase);
+  auto domain = en::NumericalDomain::Create(std::vector{declaration});
+  ASSERT_TRUE(domain) << Failed(domain).value_or("");
+  auto mixed = Shape();
+  mixed.segments[1].rows = 4;
+  mixed.segments[1].outputs = 4;
+  mixed.segments[1].want_head = true;
+  mixed.segments[1].origin_phase = pl::Phase::kVerify;
+  EXPECT_TRUE(domain->CheckShape(mixed));
+
+  // Exceeds max_owner_rows
+  auto invalid = mixed;
+  invalid.segments[1].rows = 9;
+  invalid.segments[1].outputs = 9;
+  EXPECT_FALSE(domain->CheckShape(invalid));
+
+  // Verify requires outputs == rows and want_head == true
+  invalid = mixed;
+  invalid.segments[1].outputs = 1;
+  EXPECT_FALSE(domain->CheckShape(invalid));
+
+  invalid = mixed;
+  invalid.segments[1].want_head = false;
+  invalid.segments[1].outputs = 0;
+  EXPECT_FALSE(domain->CheckShape(invalid));
+
+  // Exceeds max_owners
+  auto three_owners = mixed;
+  three_owners.segments.push_back({.slot = 2,
+                                   .rows = 4,
+                                   .past = 0,
+                                   .read_cells = 256,
+                                   .outputs = 4,
+                                   .want_head = true,
+                                   .origin_phase = pl::Phase::kVerify});
+  three_owners.segments.push_back({.slot = 3,
+                                   .rows = 4,
+                                   .past = 0,
+                                   .read_cells = 256,
+                                   .outputs = 4,
+                                   .want_head = true,
+                                   .origin_phase = pl::Phase::kVerify});
+  EXPECT_FALSE(domain->CheckShape(three_owners));
+}
+
 TEST(ExecutionContractTest, DomainOwnsDeclarationsAndRefusesUnknownAndUnqualifiedUses) {
   auto declarations = std::vector{Stage(0, "target"), Stage(1, "companion")};
   auto domain = en::NumericalDomain::Create(declarations);

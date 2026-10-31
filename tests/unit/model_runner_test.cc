@@ -3816,6 +3816,75 @@ TEST(WaveComposerTest, MixedCausalCompositionRetainsRolesAndNormalDecodeKeys) {
   EXPECT_EQ(into[0], shape);
 }
 
+TEST(WaveComposerTest, MixedCausalCompositionAdmitsVerifyAndDemotesPureVerify) {
+  auto caps = Caps();
+  caps.join_prefill = true;
+  caps.equal_prefill = true;
+  caps.mixed_greedy = true;
+  caps.mixed_causal = true;
+  auto composer = en::WaveComposer::Make(caps, kContext, 256);
+  ASSERT_TRUE(composer);
+
+  // 1. Join Prefill + Verify
+  en::PendingWork verify{.slot = 1,
+                         .stage = 0,
+                         .phase = pl::Phase::kVerify,
+                         .past = 40,
+                         .rows = 4,
+                         .outputs = 4,
+                         .want_head = true};
+  const std::array pending_pv{::Prefill(0, 90, 7), verify};
+  const auto joined_pv = composer->Compose(pending_pv);
+  ASSERT_TRUE(joined_pv.refused.empty());
+  ASSERT_EQ(joined_pv.steps.size(), 1U);
+  const auto& shape_pv = joined_pv.steps.front().shape;
+  EXPECT_EQ(shape_pv.phase, pl::Phase::kPrefill);
+  ASSERT_EQ(shape_pv.segments.size(), 2U);
+  EXPECT_FALSE(shape_pv.segments[0].origin_phase);
+  EXPECT_EQ(shape_pv.segments[1].origin_phase, pl::Phase::kVerify);
+
+  // 2. Join Prefill + Decode + Verify
+  const std::array pending_pdv{::Prefill(0, 90, 7), Decode(1, 40),
+                               en::PendingWork{.slot = 2,
+                                               .stage = 0,
+                                               .phase = pl::Phase::kVerify,
+                                               .past = 60,
+                                               .rows = 4,
+                                               .outputs = 4,
+                                               .want_head = true}};
+  const auto joined_pdv = composer->Compose(pending_pdv);
+  ASSERT_TRUE(joined_pdv.refused.empty());
+  ASSERT_EQ(joined_pdv.steps.size(), 1U);
+  const auto& shape_pdv = joined_pdv.steps.front().shape;
+  EXPECT_EQ(shape_pdv.phase, pl::Phase::kPrefill);
+  ASSERT_EQ(shape_pdv.segments.size(), 3U);
+  EXPECT_FALSE(shape_pdv.segments[0].origin_phase);
+  EXPECT_EQ(shape_pdv.segments[1].origin_phase, pl::Phase::kDecode);
+  EXPECT_EQ(shape_pdv.segments[2].origin_phase, pl::Phase::kVerify);
+
+  // 3. Pure Verify wave is demoted back to kVerify
+  const std::array pure_verify{en::PendingWork{.slot = 0,
+                                               .stage = 0,
+                                               .phase = pl::Phase::kVerify,
+                                               .past = 20,
+                                               .rows = 3,
+                                               .outputs = 3,
+                                               .want_head = true},
+                               en::PendingWork{.slot = 1,
+                                               .stage = 0,
+                                               .phase = pl::Phase::kVerify,
+                                               .past = 40,
+                                               .rows = 3,
+                                               .outputs = 3,
+                                               .want_head = true}};
+  const auto joined_pure_v = composer->Compose(pure_verify);
+  ASSERT_TRUE(joined_pure_v.refused.empty());
+  ASSERT_EQ(joined_pure_v.steps.size(), 1U);
+  EXPECT_EQ(joined_pure_v.steps.front().shape.phase, pl::Phase::kVerify);
+  EXPECT_FALSE(joined_pure_v.steps.front().shape.segments[0].origin_phase);
+  EXPECT_FALSE(joined_pure_v.steps.front().shape.segments[1].origin_phase);
+}
+
 TEST(WaveComposerTest, PaidPredictionCompositionMatchesAuthoritativeSplits) {
   auto caps = Caps();
   caps.join_prefill = caps.equal_prefill = true;

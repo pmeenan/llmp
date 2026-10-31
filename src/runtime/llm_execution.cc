@@ -1316,56 +1316,364 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
     for (std::size_t i = 0; i < no; ++i) generations[oi[i]] = std::move(ordinary[i]);
     return result;
   }
-  std::array<PreparedPrefill, kMaxBranches> storage{};
-  std::array<std::size_t, kMaxBranches> source{};
-  std::size_t count = 0;
-  for (std::size_t i = 0; i < prompts.size(); ++i) {
-    storage[count] = std::move(prompts[i]);
-    source[count++] = i;
+  const bool any_speculative =
+      std::ranges::any_of(generations, [](const auto& unit) { return unit.step.speculative; });
+  const auto width = static_cast<std::uint32_t>(prompts.size() + generations.size());
+  const bool sampled =
+      std::ranges::any_of(generations, [this](const auto& unit) { return sampling(*unit.branch); });
+  const bool plain =
+      any_speculative && ((wave_mode_ && wave_mode_->Choose(width, sampled) ==
+                                             execution::AdaptiveWaveMode::Mode::kPlain) ||
+                          (generations.size() == 1 && generations[0].step.left == 1));
+
+  if (!any_speculative || plain) {
+    std::array<PreparedPrefill, kMaxBranches> storage{};
+    std::array<std::size_t, kMaxBranches> source{};
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < prompts.size(); ++i) {
+      storage[count] = std::move(prompts[i]);
+      source[count++] = i;
+    }
+    for (std::size_t i = 0; i < generations.size(); ++i) {
+      auto& unit = generations[i];
+      unit.chosen.reset();
+      storage[count] = {.session = nullptr,
+                        .branch = unit.branch,
+                        .all = unit.step.all,
+                        .past = unit.step.position,
+                        .rows = 1,
+                        .want_head = true,
+                        .next = {},
+                        .logits = &unit.row,
+                        .result = {},
+                        .generation = unit.session,
+                        // An unbounded padded head's joined decode returns its row:
+                        // no head row is read back here to choose again from
+                        // (RE-050; a served head is bounded, so this is defensive).
+                        .chosen = device_greedy_ && !PaddedHead() && GreedyWithoutRows(unit)
+                                      ? &unit.chosen
+                                      : nullptr};
+      source[count++] = prompts.size() + i;
+    }
+    // Both maps are caller-bounded by the existing slot representation; all
+    // dynamic native dispatch metadata is paid by RunPrefill before construction.
+    auto prepared = std::span(storage).first(count);
+    // Keep the source map in the same order as each moved descriptor.
+    for (std::size_t i = 1; i < count; ++i)
+      for (std::size_t j = i; j && Slot(*prepared[j].branch) < Slot(*prepared[j - 1].branch); --j) {
+        std::swap(prepared[j], prepared[j - 1]);
+        std::swap(source[j], source[j - 1]);
+      }
+    const auto result = RunPrefill(prepared);
+    for (std::size_t i = 0; i < count; ++i) {
+      if (source[i] < prompts.size())
+        prompts[source[i]] = std::move(prepared[i]);
+      else {
+        auto& unit = generations[source[i] - prompts.size()];
+        unit.result = std::move(prepared[i].result);
+        unit.anchor_processed = !unit.result && prepared[i].retired;
+        if (!unit.result) {
+          unit.failed_prefix_valid = StateUsableFor(*unit.branch);
+        } else if (unit.step.speculative) {
+          auto token = unit.chosen
+                           ? std::expected<std::int32_t, std::string>(*unit.chosen)
+                           : Choose(*unit.branch, unit.row, std::uint64_t{unit.step.position} + 1);
+          if (!token) {
+            unit.result = Error(token.error());
+            unit.anchor_processed = true;
+            continue;
+          }
+          unit.kept = {*token};
+          unit.drafted = 0;
+          if (unit.step.need_logits) unit.logits.push_back(std::move(unit.row));
+          ++counts_.speculative_units;
+        }
+      }
+    }
+    if (plain && wave_mode_ && !sampled &&
+        std::ranges::all_of(generations, [](const auto& unit) { return unit.result.has_value(); }))
+      wave_mode_->Observe(width, execution::AdaptiveWaveMode::Mode::kPlain);
+    return result;
   }
+
+  if (!speculative_) return Error(std::format("{} has no drafter to speculate with", name_));
+
+  std::vector<en::DecodeWork> spec_work;
+  std::vector<std::size_t> spec_indices;
+  spec_work.reserve(generations.size());
+  spec_indices.reserve(generations.size());
+  const auto device_for = [this](const PreparedGeneration& unit) {
+    return device_verify_ && unit.branch != nullptr && &unit.branch->model() == this &&
+           !unit.step.need_logits && !sampling(*unit.branch) && DeviceChooses(*unit.branch);
+  };
   for (std::size_t i = 0; i < generations.size(); ++i) {
     auto& unit = generations[i];
-    if (unit.step.speculative) return Error("mixed causal dispatch cannot replace verification");
-    unit.chosen.reset();
-    storage[count] = {.session = nullptr,
-                      .branch = unit.branch,
-                      .all = unit.step.all,
-                      .past = unit.step.position,
-                      .rows = 1,
-                      .want_head = true,
-                      .next = {},
-                      .logits = &unit.row,
-                      .result = {},
-                      .generation = unit.session,
-                      // An unbounded padded head's joined decode returns its row:
-                      // no head row is read back here to choose again from
-                      // (RE-050; a served head is bounded, so this is defensive).
-                      .chosen = device_greedy_ && !PaddedHead() && GreedyWithoutRows(unit)
-                                    ? &unit.chosen
-                                    : nullptr};
-    source[count++] = prompts.size() + i;
-  }
-  // Both maps are caller-bounded by the existing slot representation; all
-  // dynamic native dispatch metadata is paid by RunPrefill before construction.
-  auto prepared = std::span(storage).first(count);
-  // Keep the source map in the same order as each moved descriptor.
-  for (std::size_t i = 1; i < count; ++i)
-    for (std::size_t j = i; j && Slot(*prepared[j].branch) < Slot(*prepared[j - 1].branch); --j) {
-      std::swap(prepared[j], prepared[j - 1]);
-      std::swap(source[j], source[j - 1]);
-    }
-  const auto result = RunPrefill(prepared);
-  for (std::size_t i = 0; i < count; ++i) {
-    if (source[i] < prompts.size())
-      prompts[source[i]] = std::move(prepared[i]);
-    else {
-      auto& unit = generations[source[i] - prompts.size()];
-      unit.result = std::move(prepared[i].result);
-      unit.anchor_processed = !unit.result && prepared[i].retired;
-      if (!unit.result) unit.failed_prefix_valid = StateUsableFor(*unit.branch);
+    if (unit.step.speculative) {
+      const bool owner_device = device_for(unit);
+      const auto slot = Slot(*unit.branch);
+      read_rows_.at(slot).reset();
+      verify_tokens_.at(slot) = owner_device;
+      want_rows_.at(slot) = unit.step.need_logits;
+      verified_rows_.at(slot).clear();
+      spec_work.push_back({.slot = slot,
+                           .history = unit.step.all,
+                           .left = std::max<std::uint32_t>(unit.step.left, 1),
+                           .greedy = owner_device,
+                           .score = {},
+                           .certain = {},
+                           .certain_scores = false});
+      spec_indices.push_back(i);
     }
   }
-  return result;
+  SyncDrafters(spec_work);
+
+  std::uint32_t mixed_wave_steps = 0;
+  bool verify_ran = false;
+  auto verify_runner = [&](std::span<const en::PendingWork> verify_pending,
+                           std::span<const en::SegmentWork> verify_segments,
+                           const en::WaveReadback& verify_readback) -> en::WaveReport {
+    verify_ran = true;
+    std::vector<en::PendingWork> combined_pending;
+    std::vector<en::SegmentWork> combined_segments;
+    std::vector<std::span<const std::int32_t>> combined_histories;
+    const std::size_t total_count =
+        prompts.size() + (generations.size() - spec_indices.size()) + verify_pending.size();
+    combined_pending.reserve(total_count);
+    combined_segments.reserve(total_count);
+    combined_histories.reserve(total_count);
+
+    // 1. Prompts
+    for (std::size_t i = 0; i < prompts.size(); ++i) {
+      auto& p = prompts[i];
+      const bool scoring = p.session && p.session->scoring();
+      combined_pending.push_back({
+          .slot = Slot(*p.branch),
+          .stage = 0,
+          .phase = pl::Phase::kPrefill,
+          .past = p.past,
+          .rows = p.rows,
+          .outputs = scoring ? p.rows : (p.want_head ? 1U : 0U),
+          .want_head = p.want_head,
+          .greedy = false,
+          .row_invariant = false,
+          .alone = false,
+      });
+      combined_segments.push_back({
+          .tokens = p.all.subspan(p.past, p.rows),
+          .bytes = {},
+          .feature = {},
+          .history = p.all,
+      });
+      combined_histories.push_back(p.all);
+    }
+
+    // 2. Non-speculative generations
+    std::vector<std::size_t> non_spec_indices;
+    for (std::size_t i = 0; i < generations.size(); ++i) {
+      if (!generations[i].step.speculative) {
+        auto& g = generations[i];
+        g.chosen.reset();
+        const bool greedy = device_greedy_ && !PaddedHead() && GreedyWithoutRows(g);
+        combined_pending.push_back({
+            .slot = Slot(*g.branch),
+            .stage = 0,
+            .phase = pl::Phase::kDecode,
+            .past = g.step.position,
+            .rows = 1,
+            .outputs = 1,
+            .want_head = true,
+            .greedy = greedy,
+            .row_invariant = false,
+            .alone = false,
+        });
+        combined_segments.push_back({
+            .tokens = g.step.all.subspan(g.step.position, 1),
+            .bytes = {},
+            .feature = {},
+            .history = g.step.all,
+        });
+        combined_histories.push_back(g.step.all);
+        non_spec_indices.push_back(i);
+      }
+    }
+
+    // 3. Speculative verify
+    const std::size_t v_start = combined_pending.size();
+    for (std::size_t i = 0; i < verify_pending.size(); ++i) {
+      combined_pending.push_back(verify_pending[i]);
+      combined_segments.push_back(verify_segments[i]);
+      combined_histories.push_back(verify_segments[i].history);
+    }
+
+    en::WaveReadback combined_readback;
+    if (verify_readback.want && verify_readback.take) {
+      combined_readback.want =
+          [verify_readback, v_start, v_count = verify_pending.size()](
+              std::size_t j, std::span<const std::int32_t> tokens,
+              std::span<const std::byte> outputs) -> std::optional<std::uint32_t> {
+        if (j >= v_start && j < v_start + v_count) {
+          return verify_readback.want(j - v_start, tokens, outputs);
+        }
+        return std::nullopt;
+      };
+      combined_readback.take = [verify_readback, v_start, v_count = verify_pending.size()](
+                                   std::size_t j, std::uint32_t row,
+                                   std::expected<std::span<const std::byte>, std::string> logits) {
+        if (j >= v_start && j < v_start + v_count) {
+          verify_readback.take(j - v_start, row, std::move(logits));
+        }
+      };
+    }
+
+    auto wave = en::RunPromptWave(*runner_, *composer_, combined_pending, combined_segments,
+                                  combined_histories, {}, combined_readback);
+    mixed_wave_steps = wave.steps;
+
+    // Partition outcomes back to prompts
+    for (std::size_t i = 0; i < prompts.size(); ++i) {
+      auto& p = prompts[i];
+      const auto& outcome = wave.outcomes[i];
+      if (outcome.refusal) {
+        p.result = Error(outcome.refusal->what);
+        p.capacity_refused = outcome.refusal->capacity_refused;
+        MarkCapacityRefused(*p.branch, p.capacity_refused);
+        continue;
+      }
+      p.retired = true;
+      if (p.want_head) {
+        const bool scoring = p.session && p.session->scoring();
+        const auto expected_rows = scoring ? p.rows : 1U;
+        auto actual_rows = HeadRows(outcome.outputs);
+        if (!actual_rows || *actual_rows != expected_rows) {
+          p.result = Error(actual_rows ? "scoring result row count differs from retired work"
+                                       : actual_rows.error());
+          continue;
+        }
+        if (scoring)
+          p.scored = {.bytes = outcome.outputs,
+                      .first = p.past,
+                      .rows = p.rows,
+                      .width = static_cast<std::uint32_t>(logit_width_)};
+        auto row = LogitsRow(outcome.outputs, expected_rows - 1);
+        if (!row) {
+          p.result = Error(row.error());
+          continue;
+        }
+        if (p.logits) p.logits->assign(row->begin(), row->end());
+      } else if (p.logits) {
+        p.logits->clear();
+      }
+      p.result = {};
+    }
+
+    // Partition outcomes back to non-speculative generations
+    for (std::size_t k = 0; k < non_spec_indices.size(); ++k) {
+      auto& g = generations[non_spec_indices[k]];
+      const auto& outcome = wave.outcomes[prompts.size() + k];
+      if (outcome.refusal) {
+        g.result = Error(outcome.refusal->what);
+        g.failed_prefix_valid = StateUsableFor(*g.branch);
+        continue;
+      }
+      if (g.chosen) {
+        std::int32_t token = 0;
+        if (outcome.outputs.size() != sizeof(token)) {
+          g.result = Error("causal step returned no complete device token");
+          continue;
+        }
+        std::memcpy(&token, outcome.outputs.data(), sizeof(token));
+        *g.chosen = token;
+        ++counts_.greedy_tokens;
+      } else {
+        auto row = LogitsRow(outcome.outputs, 0);
+        if (!row) {
+          g.result = Error(row.error());
+          continue;
+        }
+        g.row.assign(row->begin(), row->end());
+      }
+      g.result = {};
+    }
+
+    en::WaveReport verify_report;
+    verify_report.steps = wave.steps;
+    verify_report.recomposed = wave.recomposed;
+    verify_report.outcomes.assign(
+        wave.outcomes.begin() + static_cast<std::ptrdiff_t>(v_start),
+        wave.outcomes.begin() + static_cast<std::ptrdiff_t>(v_start + verify_pending.size()));
+    return verify_report;
+  };
+
+  const en::DecodeReport report = speculative_->Step(spec_work, verify_runner);
+  if (!verify_ran && (!prompts.empty() || spec_indices.size() < generations.size())) {
+    (void)verify_runner({}, {}, {});
+  }
+  std::uint32_t complete = 0, committed = 0;
+  for (std::size_t k = 0; k < spec_work.size(); ++k) {
+    PreparedGeneration& unit = generations[spec_indices[k]];
+    const en::DecodeOutcome& out = report.outcomes[k];
+    const std::uint32_t slot = spec_work[k].slot;
+    unit.drafted += out.proposed.size();
+    counts_.drafted += out.proposed.size();
+    ++counts_.speculative_units;
+    if (out.refusal) {
+      counts_.discarded += out.discarded ? 1 : 0;
+      unit.result = Error(out.refusal->what);
+      unit.failed_prefix_valid = StateUsableFor(*unit.branch);
+      verified_rows_.at(slot).clear();
+      continue;
+    }
+    if (wave_mode_ && unit.step.left >= verify_rows_ && out.proposed.size() + 1 == verify_rows_ &&
+        out.joined.size() > out.outputs.size()) {
+      ++complete;
+      committed += out.kept;
+    }
+    counts_.accepted += out.kept > 0 ? out.kept - 1 : 0;
+    unit.kept = out.tokens;
+    if (unit.step.need_logits) {
+      unit.logits = std::move(verified_rows_.at(slot));
+      if (unit.logits.size() > unit.kept.size()) unit.logits.resize(unit.kept.size());
+    }
+    verified_rows_.at(slot).clear();
+    unit.result = {};
+  }
+  if (wave_mode_ && !sampled)
+    wave_mode_->Observe(width, execution::AdaptiveWaveMode::Mode::kSpeculative, committed,
+                        complete);
+
+  std::vector<en::PromptCatchUp> drafted_prompts;
+  drafted_prompts.reserve(prompts.size());
+  for (auto& p : prompts) {
+    if (p.result) {
+      const auto slot = Slot(*p.branch);
+      const bool generates = !p.session || !p.session->scoring() || p.session->has_continuation();
+      if (speculative_ && generates) {
+        const bool restart = p.past == 0 || (slot < reset_.size() && reset_[slot]);
+        if (slot < reset_.size()) reset_[slot] = false;
+        drafted_prompts.push_back(
+            {.slot = slot, .first = p.past, .history = p.all, .restart = restart});
+      } else {
+        ResetDrafters(slot);
+      }
+    }
+  }
+  if (!drafted_prompts.empty()) speculative_->CatchUpPrompt(drafted_prompts);
+
+  if (mixed_wave_steps > 0) {
+    ++counts_.joined_causal_steps;
+    for (const auto& p : prompts) {
+      if (p.result) counts_.joined_causal_rows += p.rows;
+    }
+    for (const auto& g : generations) {
+      if (g.result) counts_.joined_causal_rows += g.step.speculative ? g.kept.size() : 1;
+    }
+    if (generations.size() > 1) {
+      ++counts_.joined_waves;
+      counts_.joined_units += generations.size();
+    }
+  }
+  return GenerationCohortUsable() ? Status{}
+                                  : Error(std::format("{}'s request cohort faulted", name_));
 }
 
 std::uint32_t Llm::ScoreChunkRowsFor(const Branch& /*branch*/) const {

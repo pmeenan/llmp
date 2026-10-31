@@ -21,7 +21,7 @@ namespace llmp::engine {
 WaveReport RunPromptWave(ModelRunner& runner, const WaveComposer& composer,
                          std::span<const PendingWork> pending, std::span<const SegmentWork> work,
                          std::span<const std::span<const std::int32_t>> histories,
-                         const AheadFor& ahead = {});
+                         const AheadFor& ahead = {}, const WaveReadback& readback = {});
 
 }  // namespace llmp::engine
 

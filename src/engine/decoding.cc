@@ -285,7 +285,8 @@ void DecodingOrchestrator::SetDepth(std::uint32_t slot, std::size_t drafter,
   adaptive_.at(At(slot, drafter)) = depth;
 }
 
-DecodeReport DecodingOrchestrator::Step(std::span<const DecodeWork> work) {
+DecodeReport DecodingOrchestrator::Step(std::span<const DecodeWork> work,
+                                        VerifyWaveRunner verify_runner) {
   const auto use = mode_.kind == Kind::kSpeculative ? NumericalUse::kSpeculative
                    : mode_.kind == Kind::kScored    ? NumericalUse::kScore
                                                     : NumericalUse::kDecode;
@@ -335,7 +336,7 @@ DecodeReport DecodingOrchestrator::Step(std::span<const DecodeWork> work) {
         result.outcomes[indexes[i]] = std::move(report.outcomes[i]);
     };
     if (!known.empty()) merge(Certain(known), ki);
-    if (!ordinary.empty()) merge(Step(ordinary), oi);
+    if (!ordinary.empty()) merge(Step(ordinary, verify_runner), oi);
     return result;
   }
   if (mode_.kind != Kind::kSpeculative) {
@@ -346,7 +347,7 @@ DecodeReport DecodingOrchestrator::Step(std::span<const DecodeWork> work) {
   if (policy_.speculate && !policy_.speculate(static_cast<std::uint32_t>(work.size()))) {
     return Single(work, false, true);
   }
-  return Speculate(work);
+  return Speculate(work, std::move(verify_runner));
 }
 
 WaveReadback DecodingOrchestrator::Readback(std::span<const PendingWork> pending) const {
@@ -543,7 +544,8 @@ DecodeReport DecodingOrchestrator::Certain(std::span<const DecodeWork> work) {
   return report;
 }
 
-DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work) {
+DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
+                                             VerifyWaveRunner verify_runner) {
   SlotLifecycle& slots = runner_->slots();
   const std::size_t drafters = mode_.drafters.size();
   const bool cascade = mode_.combine == DecodingMode::Drafters::kCascade;
@@ -882,8 +884,9 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work) {
   std::vector<SegmentWork> segments;
   for (std::size_t i = 0; i < verified.size(); ++i)
     segments.push_back({.tokens = verified[i], .bytes = {}, .history = histories[i]});
-  WaveReport wave = RunWave(*runner_, *composer_, pending, segments, /*advance=*/false, {}, {}, {},
-                            Readback(pending));
+  WaveReport wave = verify_runner ? verify_runner(pending, segments, Readback(pending))
+                                  : RunWave(*runner_, *composer_, pending, segments,
+                                            /*advance=*/false, {}, {}, {}, Readback(pending));
   report.steps += wave.steps;
   for (std::size_t j = 0; j < pending.size(); ++j) {
     const std::size_t i = of[j];

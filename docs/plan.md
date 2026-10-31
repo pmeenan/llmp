@@ -1940,13 +1940,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
 - [ ] **Throughput-first scheduling of concurrent work, within a
       starvation bound** (owner, 2026-10-20; AGENTS.md rule 11, D-102 as
       amended; [Flare](flare-assessment.md#owner-decision-aggregate-completion-over-cadence)):
-      - **mixed prefill and generation waves for every model:** generating
-        streams' decode or verify rows ride inside each prefill chunk,
+      - **mixed prefill and generation waves for every model (completed 2026-10-31, Spike 26):**
+        generating streams' decode or verify rows ride inside each prefill chunk,
         extending `RunCausalWave` (plain waves only today; a speculating
         model refuses it, `src/runtime/llm_mixed.cc`) to speculative ones,
         within each state contract's rules and on the verify shapes of the
         speculation items above (total-rows-keyed graphs, per-request row
-        counts);
+        counts; [evidence](experiments/m35-mixed-speculative-waves/README.md));
       - **chunk size for aggregate completion:** the fastest measured chunk
         stays the default; a smaller chunk is chosen only where a
         measurement shows it shortens total completion, never for decode

@@ -23,7 +23,9 @@ bool AlignValid(std::uint32_t align) { return align != 0 && align % 256 == 0; }
 pl::Phase DispatchPhase(const model::Batching& caps, const PendingWork& p) {
   return caps.mixed_causal && caps.join_prefill && caps.max_segments > 1 && p.stage == 0 &&
                  !p.row_invariant &&
-                 (p.phase == pl::Phase::kPrefill || (p.phase == pl::Phase::kDecode && p.rows == 1))
+                 (p.phase == pl::Phase::kPrefill ||
+                  (p.phase == pl::Phase::kDecode && p.rows == 1) ||
+                  (p.phase == pl::Phase::kVerify && p.outputs == p.rows && p.want_head))
              ? pl::Phase::kPrefill
              : p.phase;
 }
@@ -41,7 +43,8 @@ bool Join(const model::Batching& caps, const PendingWork& first, const PendingWo
          (caps.max_step_rows == 0 || std::uint64_t{rows} + next.rows <= caps.max_step_rows) &&
          (DispatchPhase(caps, next) != pl::Phase::kPrefill || !caps.equal_prefill ||
           (caps.mixed_causal && first.phase != next.phase) ||
-          (next.rows == first.rows && next_read == first_read));
+          (next.rows == first.rows && next_read == first_read)) &&
+         (first.phase == pl::Phase::kPrefill || first.phase == next.phase);
 }
 
 }  // namespace
@@ -84,10 +87,11 @@ std::uint32_t WaveComposer::LoneRead(std::size_t stage, std::uint32_t past,
 
 void WaveComposer::Finish(pl::StepShape& shape) const {
   if (shape.phase == pl::Phase::kPrefill && !shape.segments.empty() &&
-      std::ranges::all_of(shape.segments, [](const auto& segment) {
-        return segment.origin_phase == pl::Phase::kDecode;
+      shape.segments.front().origin_phase.has_value() &&
+      std::ranges::all_of(shape.segments, [&](const auto& s) {
+        return s.origin_phase == shape.segments.front().origin_phase;
       })) {
-    shape.phase = pl::Phase::kDecode;
+    shape.phase = *shape.segments.front().origin_phase;
     for (auto& segment : shape.segments) segment.origin_phase.reset();
   }
   Finish(shape.stage, shape.row_invariant, shape.segments, shape.read_align);
@@ -187,14 +191,23 @@ Composition WaveComposer::Compose(std::span<const PendingWork> pending) const {
   // joined step in two).
   const auto kind = [&](const PendingWork& p) { return Kind(caps_, p); };
   std::ranges::stable_sort(order, [&](std::size_t a, std::size_t b) {
-    return std::tuple_cat(kind(pending[a]), std::make_tuple(pending[a].alone, pending[a].slot)) <
-           std::tuple_cat(kind(pending[b]), std::make_tuple(pending[b].alone, pending[b].slot));
+    return std::tuple_cat(kind(pending[a]), std::make_tuple(pending[a].phase != pl::Phase::kPrefill,
+                                                            pending[a].alone, pending[a].slot)) <
+           std::tuple_cat(kind(pending[b]), std::make_tuple(pending[b].phase != pl::Phase::kPrefill,
+                                                            pending[b].alone, pending[b].slot));
   });
   const auto lone_read = [&](const PendingWork& p) { return LoneRead(p.stage, p.past, p.rows); };
   ComposedStep step;
   std::uint32_t step_rows = 0;
   const auto close = [&] {
     if (step.work.empty()) return;
+    for (std::size_t i = 1; i < step.shape.segments.size(); ++i) {
+      for (std::size_t j = i; j && step.shape.segments[j].slot < step.shape.segments[j - 1].slot;
+           --j) {
+        std::swap(step.shape.segments[j], step.shape.segments[j - 1]);
+        std::swap(step.work[j], step.work[j - 1]);
+      }
+    }
     Finish(step.shape);
     out.steps.push_back(std::move(step));
     step = {};
@@ -256,9 +269,11 @@ std::expected<std::size_t, WaveComposer::PredictionError> WaveComposer::ComposeP
   order = order.first(pending.size());
   std::ranges::sort(order, [&](std::size_t a, std::size_t b) {
     return std::tuple_cat(Kind(caps_, pending[a]),
-                          std::make_tuple(pending[a].alone, pending[a].slot, a)) <
+                          std::make_tuple(pending[a].phase != pl::Phase::kPrefill, pending[a].alone,
+                                          pending[a].slot, a)) <
            std::tuple_cat(Kind(caps_, pending[b]),
-                          std::make_tuple(pending[b].alone, pending[b].slot, b));
+                          std::make_tuple(pending[b].phase != pl::Phase::kPrefill, pending[b].alone,
+                                          pending[b].slot, b));
   });
   std::size_t count = 0, first = 0;
   std::uint32_t rows = 0;
@@ -268,6 +283,7 @@ std::expected<std::size_t, WaveComposer::PredictionError> WaveComposer::ComposeP
         !Join(caps_, pending[first], p, into[count - 1].segments.size(), rows,
               LoneRead(pending[first].stage, pending[first].past, pending[first].rows),
               LoneRead(p.stage, p.past, p.rows))) {
+      std::ranges::sort(into[count - 1].segments, {}, &pl::Segment::slot);
       Finish(into[count - 1]);
       rows = 0;
       ++count;
@@ -293,7 +309,10 @@ std::expected<std::size_t, WaveComposer::PredictionError> WaveComposer::ComposeP
                                                   : std::nullopt});
     rows += p.rows;
   }
-  if (count) Finish(into[count - 1]);
+  if (count) {
+    std::ranges::sort(into[count - 1].segments, {}, &pl::Segment::slot);
+    Finish(into[count - 1]);
+  }
   return count;
 }
 

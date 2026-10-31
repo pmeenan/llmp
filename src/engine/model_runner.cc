@@ -168,8 +168,9 @@ std::expected<void, std::string> ModelRunner::CheckShape(const pl::StepShape& sh
     const pl::Segment& s = shape.segments[i];
     if (s.origin_phase &&
         (shape.stage != 0 || shape.phase != planner::Phase::kPrefill || shape.row_invariant ||
-         *s.origin_phase != planner::Phase::kDecode || s.rows != 1))
-      return Error("mixed causal origin requires an ordinary one-row target decode");
+         !((*s.origin_phase == planner::Phase::kDecode && s.rows == 1) ||
+           (*s.origin_phase == planner::Phase::kVerify && s.outputs == s.rows && s.want_head))))
+      return Error("mixed causal origin requires an ordinary target decode or verify segment");
     any_origin = any_origin || s.origin_phase.has_value();
     any_primary = any_primary || !s.origin_phase.has_value();
     if (s.slot >= slots_.slots()) return Error(std::format("a step names slot {}", s.slot));
@@ -210,7 +211,11 @@ std::expected<void, std::string> ModelRunner::CheckShape(const pl::StepShape& sh
     }
   }
   if (any_origin && !any_primary) {
-    return Error("a step with only decode segments must use the decode phase");
+    const bool any_verify = std::ranges::any_of(shape.segments, [](const planner::Segment& s) {
+      return s.origin_phase == planner::Phase::kVerify;
+    });
+    return Error(any_verify ? "a step with only origin-phase segments must use its own phase"
+                            : "a step with only decode segments must use the decode phase");
   }
   return {};
 }
@@ -1450,11 +1455,18 @@ std::expected<void, StepRefusal> ModelRunner::CheckAdmission(
       authorization->rows_ == segment.rows && authorization->outputs_ == segment.outputs &&
       authorization->want_head_ == segment.want_head && authorization->greedy_ == segment.greedy;
   if (segment.origin_phase) {
-    if (*segment.origin_phase != pl::Phase::kDecode || stage != 0 || !advance ||
-        segment.rows != 1 || !segment.want_head || segment.outputs != 1 || !exact ||
+    const bool valid_decode = *segment.origin_phase == pl::Phase::kDecode && segment.rows == 1 &&
+                              segment.want_head && segment.outputs == 1;
+    const bool valid_verify = *segment.origin_phase == pl::Phase::kVerify &&
+                              segment.rows <= config_.max_verify_rows && segment.want_head &&
+                              segment.outputs == segment.rows;
+    if (stage != 0 || !advance || (!valid_decode && !valid_verify) || !exact ||
         authorization->part_ == StepAuthorization::Part::kNone ||
         authorization->phase_ != *segment.origin_phase) {
-      return Refused("mixed causal origin requires its exact decode execution permit", true, slot);
+      return Refused(*segment.origin_phase == pl::Phase::kVerify
+                         ? "mixed causal origin requires its exact verify execution permit"
+                         : "mixed causal origin requires its exact decode execution permit",
+                     true, slot);
     }
   }
   if (auto active = slots_.CheckActive(slot); !active) {
