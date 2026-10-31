@@ -220,26 +220,55 @@ ir::TensorId EmitExperts(ir::Builder& b, ir::TensorId h, const Routed& routed, i
   const auto scaled = [&](ir::TensorId t, ir::TensorId s) {
     return s.valid() ? b.Mul(t, gathered(s)) : t;
   };
-  const ir::TensorId in = b.Reshape(h, defs::Shape({p.width, 1, rows}));
-  ir::TensorId g{};
-  ir::TensorId u{};
-  if (p.stacked) {
-    // The pair's halves: the gate's rows, then the up's.
-    const ir::TensorId pair = b.MatMulId(gate, in, routed.ids);
-    const auto nb = b.tensor(pair).nb;
-    const format::Shape half = defs::Shape({p.hidden, used, rows});
-    const auto strides = defs::ViewStrides(nb[0], nb[1], nb[2], half);
-    g = scaled(b.View(pair, half, strides, 0), gate_scale);
-    u = scaled(b.View(pair, half, strides, p.hidden * nb[0]), up_scale);
-  } else {
-    g = scaled(b.MatMulId(gate, in, routed.ids), gate_scale);
-    u = scaled(b.MatMulId(up, in, routed.ids), up_scale);
+  ir::TensorId in = b.Reshape(h, defs::Shape({p.width, 1, rows}));
+  if (p.scale_expert_input) {
+    const ir::TensorId rep = b.Repeat(in, defs::Shape({p.width, used, rows}));
+    in = b.Mul(rep, b.Reshape(routed.weights, defs::Shape({1, used, rows})));
   }
-  const ir::TensorId act = b.Glu(g, u, {.kind = p.kind, .limit = p.limit});
+  ir::TensorId act{};
+  if (p.relu2) {
+    if (p.ungated) {
+      const ir::TensorId u = scaled(b.MatMulId(up, in, routed.ids), up_scale);
+      const ir::TensorId r = b.Unary(u, ir::UnaryFn::kRelu);
+      act = b.Mul(r, r);
+    } else {
+      ir::TensorId g{};
+      ir::TensorId u{};
+      if (p.stacked) {
+        const ir::TensorId pair = b.MatMulId(gate, in, routed.ids);
+        const auto nb = b.tensor(pair).nb;
+        const format::Shape half = defs::Shape({p.hidden, used, rows});
+        const auto strides = defs::ViewStrides(nb[0], nb[1], nb[2], half);
+        g = scaled(b.View(pair, half, strides, 0), gate_scale);
+        u = scaled(b.View(pair, half, strides, p.hidden * nb[0]), up_scale);
+      } else {
+        g = scaled(b.MatMulId(gate, in, routed.ids), gate_scale);
+        u = scaled(b.MatMulId(up, in, routed.ids), up_scale);
+      }
+      const ir::TensorId r = b.Unary(g, ir::UnaryFn::kRelu);
+      act = b.Mul(b.Mul(r, r), u);
+    }
+  } else {
+    ir::TensorId g{};
+    ir::TensorId u{};
+    if (p.stacked) {
+      const ir::TensorId pair = b.MatMulId(gate, in, routed.ids);
+      const auto nb = b.tensor(pair).nb;
+      const format::Shape half = defs::Shape({p.hidden, used, rows});
+      const auto strides = defs::ViewStrides(nb[0], nb[1], nb[2], half);
+      g = scaled(b.View(pair, half, strides, 0), gate_scale);
+      u = scaled(b.View(pair, half, strides, p.hidden * nb[0]), up_scale);
+    } else {
+      g = scaled(b.MatMulId(gate, in, routed.ids), gate_scale);
+      u = scaled(b.MatMulId(up, in, routed.ids), up_scale);
+    }
+    act = b.Glu(g, u, {.kind = p.kind, .limit = p.limit});
+  }
   const ir::TensorId out = b.MatMulId(down, act, routed.ids);
-  if (!scale.valid()) return b.ExpertReduce(out, routed.weights, routed.ids, {});
-  // The reduce reads each slot's scale.
-  return b.ExpertReduce(out, routed.weights, routed.ids, gathered(scale));
+  const ir::TensorId reduce_weights =
+      p.scale_expert_input ? b.Fill(defs::Shape({used, rows}), 1.0F) : routed.weights;
+  if (!scale.valid()) return b.ExpertReduce(out, reduce_weights, routed.ids, {});
+  return b.ExpertReduce(out, reduce_weights, routed.ids, gathered(scale));
 }
 
 std::vector<double> ExpertsReference(std::span<const double> h, const RoutedRef& routed,
@@ -256,26 +285,43 @@ std::vector<double> ExpertsReference(std::span<const double> h, const RoutedRef&
     const auto x = h.subspan(t * w, w);
     for (std::size_t s = 0; s < used; ++s) {
       const std::uint32_t e = routed.ids[(t * used) + s];
-      std::vector<double> gv(f);
+      const double weight = p.scale_expert_input ? 1.0 : routed.weights[(t * used) + s];
+      const double in_weight = p.scale_expert_input ? routed.weights[(t * used) + s] : 1.0;
       std::vector<double> uv(f);
-      for (std::uint64_t j = 0; j < f; ++j) {
-        // Stacked: expert e's matrix has 2f rows, the gate's first.
-        const std::size_t grow = p.stacked ? (e * 2 * f) + j : (e * f) + j;
-        const std::size_t urow = p.stacked ? (e * 2 * f) + f + j : (e * f) + j;
-        const std::span<const float> ug = p.stacked ? gate : up;
-        double sg = 0.0;
-        double su = 0.0;
-        for (std::uint64_t k = 0; k < w; ++k) {
-          sg += static_cast<double>(gate[(grow * w) + k]) * x[k];
-          su += static_cast<double>(ug[(urow * w) + k]) * x[k];
+      if (p.relu2 && p.ungated) {
+        for (std::uint64_t j = 0; j < f; ++j) {
+          const std::size_t urow = (e * f) + j;
+          double su = 0.0;
+          for (std::uint64_t k = 0; k < w; ++k) {
+            su += static_cast<double>(up[(urow * w) + k]) * (x[k] * in_weight);
+          }
+          if (!up_scale.empty()) su *= static_cast<double>(up_scale[e]);
+          const double r = std::max(0.0, su);
+          uv[j] = r * r;
         }
-        if (!gate_scale.empty()) sg *= static_cast<double>(gate_scale[e]);
-        if (!up_scale.empty()) su *= static_cast<double>(up_scale[e]);
-        gv[j] = sg;
-        uv[j] = GluOf(p.kind, sg, su, p.limit);
+      } else {
+        for (std::uint64_t j = 0; j < f; ++j) {
+          const std::size_t grow = p.stacked ? (e * 2 * f) + j : (e * f) + j;
+          const std::size_t urow = p.stacked ? (e * 2 * f) + f + j : (e * f) + j;
+          const std::span<const float> ug = p.stacked ? gate : up;
+          double sg = 0.0;
+          double su = 0.0;
+          for (std::uint64_t k = 0; k < w; ++k) {
+            const double val = x[k] * in_weight;
+            sg += static_cast<double>(gate[(grow * w) + k]) * val;
+            su += static_cast<double>(ug[(urow * w) + k]) * val;
+          }
+          if (!gate_scale.empty()) sg *= static_cast<double>(gate_scale[e]);
+          if (!up_scale.empty()) su *= static_cast<double>(up_scale[e]);
+          if (p.relu2) {
+            const double r = std::max(0.0, sg);
+            uv[j] = (r * r) * su;
+          } else {
+            uv[j] = GluOf(p.kind, sg, su, p.limit);
+          }
+        }
       }
       const double factor = scale.empty() ? 1.0 : static_cast<double>(scale[e]);
-      const double weight = routed.weights[(t * used) + s];
       for (std::uint64_t i = 0; i < w; ++i) {
         double d = 0.0;
         for (std::uint64_t j = 0; j < f; ++j) {
@@ -297,7 +343,7 @@ constexpr std::array<std::string_view, 3> kPlacements{"parallel", "none", "pre"}
 // "silu_clamp": SwiGLU with the gate clamped above and up both ways
 // (DeepSeek V4's, at `limit` for the routed experts and `shared_limit` for
 // the dense GLU).
-constexpr std::array<std::string_view, 3> kActivations{"gelu_tanh", "silu", "silu_clamp"};
+constexpr std::array<std::string_view, 4> kActivations{"gelu_tanh", "silu", "silu_clamp", "relu2"};
 // "sqrt_softplus": sqrt(softplus) probabilities, the highest plus a bias
 // per expert chosen (role router_bias); "hash": each row's experts a
 // token-hash side input names (`hash`); both DeepSeek V4's.
@@ -365,6 +411,15 @@ constexpr std::array kParams{
     Real("shared_limit", 0.0),
     // A hash router's side input (spec.h SideInput: its ids).
     ParamSpec{.name = "hash", .type = ParamType::kName, .required = false},
+    Flag("ungated"),
+    ParamSpec{.name = "latent_dim",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 1 << 20,
+              .fallback = 0},
+    Flag("router_bias"),
+    Flag("scale_expert_input"),
 };
 
 enum : std::uint16_t {
@@ -388,6 +443,8 @@ enum : std::uint16_t {
   kDownScale,
   kSharedGate,
   kRouterBias,
+  kLatentIn,
+  kLatentOut,
 };
 constexpr std::array kRoles{
     WeightRole{
@@ -422,12 +479,14 @@ constexpr std::array kRoles{
     WeightRole{.name = "shared_gate",
                .import_transform = {.squeeze_rank = 2, .squeeze_axes = 0b010}},
     WeightRole{.name = "router_bias", .encodings = defs::kNormEncodings},
+    WeightRole{.name = "latent_in"},
+    WeightRole{.name = "latent_out"},
 };
 
 struct Dims {
-  std::uint64_t width, hidden, experts, used, expert_hidden;
+  std::uint64_t width, hidden, experts, used, expert_hidden, latent_dim;
   bool parallel, pre, rms_router, normalize, expert_scales, stacked, gate_scale, up_scale,
-      down_scale, shared_gate;
+      down_scale, shared_gate, ungated, relu2, router_bias, scale_expert_input;
   ir::GluKind kind;
   float eps;
   ir::RouteKind route;
@@ -448,11 +507,13 @@ ir::RouteKind RouteKindOf(std::string_view name) {
 Dims DimsOf(const Instance& in) {
   const Params& p = in.params;
   const std::string_view placement = p.Name("placement");
+  const std::string_view act = p.Name("activation");
   return {.width = in.stage.width,
           .hidden = static_cast<std::uint64_t>(p.Int("hidden")),
           .experts = static_cast<std::uint64_t>(p.Int("experts")),
           .used = static_cast<std::uint64_t>(p.Int("used")),
           .expert_hidden = static_cast<std::uint64_t>(p.Int("expert_hidden")),
+          .latent_dim = static_cast<std::uint64_t>(p.Int("latent_dim")),
           .parallel = placement == "parallel",
           .pre = placement == "pre",
           .rms_router = p.Name("router_input") == "rms_scaled",
@@ -463,7 +524,11 @@ Dims DimsOf(const Instance& in) {
           .up_scale = p.Flag("projection_scales") || p.Flag("up_scale"),
           .down_scale = p.Flag("projection_scales") || p.Flag("down_scale"),
           .shared_gate = p.Flag("shared_gate"),
-          .kind = GluKindOf(p.Name("activation")),
+          .ungated = p.Flag("ungated"),
+          .relu2 = act == "relu2",
+          .router_bias = p.Flag("router_bias"),
+          .scale_expert_input = p.Flag("scale_expert_input"),
+          .kind = GluKindOf(act),
           .eps = F32(p.Real("eps")),
           .route = RouteKindOf(p.Name("router")),
           .route_scale = F32(p.Real("route_scale")),
@@ -502,13 +567,27 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
       d.rms_router) {
     return std::unexpected("a DeepSeek router reads the stream itself");
   }
+  if (d.ungated && (!d.relu2 || d.stacked || d.gate_scale)) {
+    return std::unexpected("ungated MoE requires relu2 without stacked or gate_scale");
+  }
+  if (d.router_bias && d.route == ir::RouteKind::kHash) {
+    return std::unexpected("a hash router does not admit router_bias");
+  }
+  if (d.relu2 && (in.params.Given("limit") || in.params.Given("shared_limit"))) {
+    return std::unexpected("relu2 activation does not admit clamp limits");
+  }
   if (!(d.route_scale > 0.0F)) return std::unexpected("a route scale above zero");
   const std::uint64_t w = d.width;
+  const std::uint64_t ew = d.latent_dim > 0 ? d.latent_dim : w;
   const std::uint64_t e = d.experts;
   const std::uint64_t f = d.expert_hidden;
-  std::vector<RoleShape> out{Role(kRouter, {w, e}), Role(kDownExperts, {f, w, e})};
+  std::vector<RoleShape> out{Role(kRouter, {w, e}), Role(kDownExperts, {f, ew, e})};
+  if (d.latent_dim > 0) {
+    out.push_back(Role(kLatentIn, {w, d.latent_dim}));
+    out.push_back(Role(kLatentOut, {d.latent_dim, w}));
+  }
   if (d.hidden > 0) {
-    out.push_back(Role(kGate, {w, d.hidden}));
+    if (!d.ungated) out.push_back(Role(kGate, {w, d.hidden}));
     out.push_back(Role(kUp, {w, d.hidden}));
     out.push_back(Role(kDown, {d.hidden, w}));
   }
@@ -522,17 +601,19 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   }
   if (d.rms_router) out.push_back(Role(kRouterScale, {w}));
   if (d.stacked) {
-    out.push_back(Role(kGateUpExperts, {w, 2 * f, e}));
+    out.push_back(Role(kGateUpExperts, {ew, 2 * f, e}));
   } else {
-    out.push_back(Role(kGateExperts, {w, f, e}));
-    out.push_back(Role(kUpExperts, {w, f, e}));
+    if (!d.ungated) out.push_back(Role(kGateExperts, {ew, f, e}));
+    out.push_back(Role(kUpExperts, {ew, f, e}));
   }
   if (d.expert_scales) out.push_back(Role(kExpertScale, {e}));
   if (d.gate_scale) out.push_back(Role(kGateScale, {e}));
   if (d.up_scale) out.push_back(Role(kUpScale, {e}));
   if (d.down_scale) out.push_back(Role(kDownScale, {e}));
   if (d.shared_gate) out.push_back(Role(kSharedGate, {w}));
-  if (d.route == ir::RouteKind::kSqrtSoftplusBias) out.push_back(Role(kRouterBias, {e}));
+  if (d.route == ir::RouteKind::kSqrtSoftplusBias || d.router_bias) {
+    out.push_back(Role(kRouterBias, {e}));
+  }
   return out;
 }
 
@@ -598,27 +679,52 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
        .kind = d.route,
        .route_scale = d.route_scale,
        .f32 = d.router_f32},
-      d.route == ir::RouteKind::kSqrtSoftplusBias ? w(kRouterBias) : ir::TensorId{}, hashed);
-  const ir::TensorId reduced = moe::EmitExperts(
-      b, d.parallel ? norm(x, kRoutedNorm) : in, routed,
-      w(d.stacked ? kGateUpExperts : kGateExperts), d.stacked ? ir::TensorId{} : w(kUpExperts),
+      (d.route == ir::RouteKind::kSqrtSoftplusBias || d.router_bias) ? w(kRouterBias) : ir::TensorId{},
+      hashed);
+  const ir::TensorId routed_in = d.parallel ? norm(x, kRoutedNorm) : in;
+  const ir::TensorId expert_in = d.latent_dim > 0 ? b.MatMul(w(kLatentIn), routed_in) : routed_in;
+  const ir::TensorId expert_gate =
+      d.stacked ? w(kGateUpExperts) : (d.ungated ? ir::TensorId{} : w(kGateExperts));
+  const ir::TensorId expert_up = d.stacked ? ir::TensorId{} : w(kUpExperts);
+  const ir::TensorId reduced_raw = moe::EmitExperts(
+      b, expert_in, routed,
+      expert_gate, expert_up,
       w(kDownExperts),
       d.expert_scales && d.down_scale ? b.Mul(w(kExpertScale), w(kDownScale))
       : d.expert_scales               ? w(kExpertScale)
       : d.down_scale                  ? w(kDownScale)
                                       : ir::TensorId{},
-      {.width = d.width,
+      {.width = d.latent_dim > 0 ? d.latent_dim : d.width,
        .hidden = d.expert_hidden,
        .stacked = d.stacked,
        .kind = d.kind,
-       .limit = d.limit},
+       .limit = d.limit,
+       .ungated = d.ungated,
+       .relu2 = d.relu2,
+       .scale_expert_input = d.scale_expert_input},
       d.gate_scale ? w(kGateScale) : ir::TensorId{}, d.up_scale ? w(kUpScale) : ir::TensorId{});
+  const ir::TensorId reduced =
+      d.latent_dim > 0 ? b.MatMul(w(kLatentOut), reduced_raw) : reduced_raw;
   if (!d.parallel) {
     // Inside hyper-connections (Qwen3.8's, DeepSeek V4's) or pre-norm:
     // the experts' sum and optional shared expert.
     ir::TensorId out = reduced;
     if (d.hidden > 0) {
-      ir::TensorId shared = moe::EmitGlu(b, in, w(kGate), w(kUp), w(kDown), d.kind, d.shared_limit);
+      ir::TensorId shared{};
+      if (d.relu2) {
+        if (d.ungated) {
+          const ir::TensorId u = b.MatMul(w(kUp), in);
+          const ir::TensorId r = b.Unary(u, ir::UnaryFn::kRelu);
+          shared = b.MatMul(w(kDown), b.Mul(r, r));
+        } else {
+          const ir::TensorId g = b.MatMul(w(kGate), in);
+          const ir::TensorId u = b.MatMul(w(kUp), in);
+          const ir::TensorId r = b.Unary(g, ir::UnaryFn::kRelu);
+          shared = b.MatMul(w(kDown), b.Mul(b.Mul(r, r), u));
+        }
+      } else {
+        shared = moe::EmitGlu(b, in, w(kGate), w(kUp), w(kDown), d.kind, d.shared_limit);
+      }
       if (d.shared_gate) {
         const ir::TensorId logit = b.SumRows(b.Mul(in, shared_gate));
         shared = b.Mul(shared, b.Unary(logit, ir::UnaryFn::kSigmoid));
@@ -630,9 +736,23 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     }
     return FragmentOut{.stream = out};
   }
-  const ir::TensorId dense =
-      norm(moe::EmitGlu(b, norm(x, kNorm), w(kGate), w(kUp), w(kDown), d.kind, d.shared_limit),
-           kDensePostNorm);
+  ir::TensorId dense{};
+  if (d.relu2) {
+    const ir::TensorId din = norm(x, kNorm);
+    if (d.ungated) {
+      const ir::TensorId u = b.MatMul(w(kUp), din);
+      const ir::TensorId r = b.Unary(u, ir::UnaryFn::kRelu);
+      dense = norm(b.MatMul(w(kDown), b.Mul(r, r)), kDensePostNorm);
+    } else {
+      const ir::TensorId g = b.MatMul(w(kGate), din);
+      const ir::TensorId u = b.MatMul(w(kUp), din);
+      const ir::TensorId r = b.Unary(g, ir::UnaryFn::kRelu);
+      dense = norm(b.MatMul(w(kDown), b.Mul(b.Mul(r, r), u)), kDensePostNorm);
+    }
+  } else {
+    dense = norm(moe::EmitGlu(b, norm(x, kNorm), w(kGate), w(kUp), w(kDown), d.kind, d.shared_limit),
+                 kDensePostNorm);
+  }
   ir::TensorId shared = dense;
   if (d.shared_gate) {
     const ir::TensorId logit = b.SumRows(b.Mul(x, shared_gate));
@@ -686,7 +806,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
        .kind = d.route,
        .route_scale = d.route_scale,
        .f32 = d.router_f32},
-      d.route == ir::RouteKind::kSqrtSoftplusBias ? w(kRouterBias) : std::span<const float>{},
+      (d.route == ir::RouteKind::kSqrtSoftplusBias || d.router_bias) ? w(kRouterBias)
+                                                                     : std::span<const float>{},
       io.side_ids);
   std::vector<float> combined_scale;
   if (d.expert_scales && d.down_scale) {
@@ -695,25 +816,69 @@ std::expected<void, std::string> Reference(RefIO& io) {
     combined_scale.resize(std::min(es.size(), ds.size()));
     for (std::size_t i = 0; i < combined_scale.size(); ++i) combined_scale[i] = es[i] * ds[i];
   }
-  std::vector<double> reduced =
-      moe::ExpertsReference(d.parallel ? normed(io.stream, kRoutedNorm) : in_ref, routed,
-                            w(d.stacked ? kGateUpExperts : kGateExperts),
-                            d.stacked ? std::span<const float>{} : w(kUpExperts), w(kDownExperts),
-                            d.expert_scales && d.down_scale ? std::span<const float>(combined_scale)
-                            : d.expert_scales               ? w(kExpertScale)
-                            : d.down_scale                  ? w(kDownScale)
-                                                            : std::span<const float>{},
-                            {.width = d.width,
-                             .hidden = d.expert_hidden,
-                             .stacked = d.stacked,
-                             .kind = d.kind,
-                             .limit = d.limit},
-                            d.gate_scale ? w(kGateScale) : std::span<const float>{},
-                            d.up_scale ? w(kUpScale) : std::span<const float>{});
+  const std::vector<double> routed_normed =
+      d.parallel ? normed(io.stream, kRoutedNorm) : std::vector<double>{};
+  const std::span<const double> routed_in =
+      d.parallel ? std::span<const double>(routed_normed) : in_ref;
+  std::vector<double> latent_in_buf;
+  std::span<const double> expert_in = routed_in;
+  if (d.latent_dim > 0) {
+    latent_in_buf = defs::Product(w(kLatentIn), d.width, d.latent_dim, routed_in);
+    expert_in = latent_in_buf;
+  }
+  const std::span<const float> expert_gate =
+      d.stacked ? w(kGateUpExperts) : (d.ungated ? std::span<const float>{} : w(kGateExperts));
+  const std::span<const float> expert_up = d.stacked ? std::span<const float>{} : w(kUpExperts);
+  std::vector<double> reduced_raw = moe::ExpertsReference(
+      expert_in, routed,
+      expert_gate, expert_up,
+      w(kDownExperts),
+      d.expert_scales && d.down_scale ? std::span<const float>(combined_scale)
+      : d.expert_scales               ? w(kExpertScale)
+      : d.down_scale                  ? w(kDownScale)
+                                      : std::span<const float>{},
+      {.width = d.latent_dim > 0 ? d.latent_dim : d.width,
+       .hidden = d.expert_hidden,
+       .stacked = d.stacked,
+       .kind = d.kind,
+       .limit = d.limit,
+       .ungated = d.ungated,
+       .relu2 = d.relu2,
+       .scale_expert_input = d.scale_expert_input},
+      d.gate_scale ? w(kGateScale) : std::span<const float>{},
+      d.up_scale ? w(kUpScale) : std::span<const float>{});
+  std::vector<double> reduced = d.latent_dim > 0
+      ? defs::Product(w(kLatentOut), d.latent_dim, d.width, reduced_raw)
+      : std::move(reduced_raw);
   std::vector<double> shared{};
   if (d.hidden > 0) {
-    shared = moe::GluReference(d.parallel ? normed(io.stream, kNorm) : in_ref, w(kGate), w(kUp),
-                               w(kDown), d.width, d.hidden, d.kind, d.shared_limit);
+    const std::vector<double> shared_normed =
+        d.parallel ? normed(io.stream, kNorm) : std::vector<double>{};
+    const std::span<const double> sin =
+        d.parallel ? std::span<const double>(shared_normed) : in_ref;
+    if (d.relu2) {
+      if (d.ungated) {
+        const std::vector<double> u = defs::Product(w(kUp), d.width, d.hidden, sin);
+        std::vector<double> sq(u.size());
+        for (std::size_t i = 0; i < u.size(); ++i) {
+          const double r = std::max(0.0, u[i]);
+          sq[i] = r * r;
+        }
+        shared = defs::Product(w(kDown), d.hidden, d.width, sq);
+      } else {
+        const std::vector<double> g = defs::Product(w(kGate), d.width, d.hidden, sin);
+        const std::vector<double> u = defs::Product(w(kUp), d.width, d.hidden, sin);
+        std::vector<double> act_val(u.size());
+        for (std::size_t i = 0; i < u.size(); ++i) {
+          const double r = std::max(0.0, g[i]);
+          act_val[i] = (r * r) * u[i];
+        }
+        shared = defs::Product(w(kDown), d.hidden, d.width, act_val);
+      }
+    } else {
+      shared = moe::GluReference(sin, w(kGate), w(kUp), w(kDown), d.width, d.hidden, d.kind,
+                                 d.shared_limit);
+    }
     if (d.parallel) shared = normed(shared, kDensePostNorm);
     if (d.shared_gate) {
       const std::span<const float> g = w(kSharedGate);

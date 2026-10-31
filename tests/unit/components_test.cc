@@ -2311,8 +2311,9 @@ std::vector<format::TensorFormat> MoeFormats(Encoding e, bool stacked) {
           Matrix3(e, kExpertHidden, kWidth, kExperts), Vector(kExperts), Vector(kWidth),
           Vector(kWidth),
           // Qwen3.8's roles, unused here: each product's expert scales,
-          // the shared expert's gate.
-          Vector(kExperts), Vector(kExperts), Vector(kExperts), Vector(kWidth)};
+          // the shared expert's gate, router_bias, latent_in, latent_out.
+          Vector(kExperts), Vector(kExperts), Vector(kExperts), Vector(kWidth),
+          Vector(kExperts), Matrix(e, kWidth, kWidth), Matrix(e, kWidth, kWidth)};
 }
 
 ComponentRef Moe(bool stacked, bool scales, bool normalize) {
@@ -3718,6 +3719,166 @@ TEST(ComponentsTest, LinearHeadScaleMatchesReference) {
     const std::vector<format::TensorFormat> hf{Matrix(Encoding::kF32, kWidth, 40)};
     Compare(*head, hf, {}, rows, 1e-5);
   }
+}
+
+TEST(ComponentsTest, DenseAttentionNoPeAndUnweightedQkNormMatchesReference) {
+  const std::vector<std::uint64_t> cells{32, 32};
+  auto in = MakeInstance(
+      C("attention.dense",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("kv_heads", I(2)),
+         P("key_dim", I(32)), P("value_dim", I(32)), P("scale", R(0.125)), P("window", I(0)),
+         P("rotation", N("normal")), P("rope_dims", I(0)), P("rope_base", R(10000.0)),
+         P("rope_scale", R(1.0)), P("qk_norm_unweighted", ParamValue(true))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value());
+  EXPECT_EQ(shapes->size(), 5U);
+  std::vector<format::TensorFormat> formats(5);
+  formats[0] = Vector(kWidth);
+  formats[1] = Matrix(Encoding::kF32, kWidth, 128);
+  formats[2] = Matrix(Encoding::kF32, kWidth, 64);
+  formats[3] = Matrix(Encoding::kF32, kWidth, 64);
+  formats[4] = Matrix(Encoding::kF32, 128, kWidth);
+  Compare(*in, formats, cells, AttentionSteps(32), kOutputTolerance, kF16StateTolerance);
+  auto g = BuildComponent(*in, AttentionSteps(32)[0].shape, formats, cells);
+  ASSERT_TRUE(g.has_value()) << g.error();
+  EXPECT_EQ(CountIn(g->step.graph, ir::Op::kRope), 0U);
+  EXPECT_GE(CountIn(g->step.graph, ir::Op::kRmsNorm), 3U);
+}
+
+TEST(ComponentsTest, DenseAttentionValueScaleAndOutputBiasMatchesReference) {
+  const std::vector<std::uint64_t> cells{32, 32};
+  auto in = MakeInstance(
+      C("attention.dense",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("kv_heads", I(2)),
+         P("key_dim", I(32)), P("value_dim", I(32)), P("scale", R(0.125)), P("window", I(0)),
+         P("rotation", N("normal")), P("rope_dims", I(32)), P("rope_base", R(10000.0)),
+         P("rope_scale", R(1.0)), P("value_scale", R(0.707)), P("output_bias", ParamValue(true))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value());
+  EXPECT_EQ(shapes->size(), 6U);
+  // Roles: kNorm (0), kQ (1), kK (2), kV (3), kOutput (4), kOutputBias (16)
+  std::vector<format::TensorFormat> formats(17);
+  formats[0] = Vector(kWidth);
+  formats[1] = Matrix(Encoding::kF32, kWidth, 128);
+  formats[2] = Matrix(Encoding::kF32, kWidth, 64);
+  formats[3] = Matrix(Encoding::kF32, kWidth, 64);
+  formats[4] = Matrix(Encoding::kF32, 128, kWidth);
+  formats[16] = Vector(kWidth);
+  Compare(*in, formats, cells, AttentionSteps(32), kOutputTolerance, kF16StateTolerance);
+  auto g = BuildComponent(*in, AttentionSteps(32)[0].shape, formats, cells);
+  ASSERT_TRUE(g.has_value()) << g.error();
+  EXPECT_GE(CountIn(g->step.graph, ir::Op::kScale), 1U);
+}
+
+TEST(ComponentsTest, FfnUngatedSquaredReluMatchesReference) {
+  auto in = MakeInstance(
+      C("ffn.glu", {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("relu2")),
+                    P("ungated", ParamValue(true)), P("hidden", I(64))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value());
+  EXPECT_EQ(shapes->size(), 3U);
+  // Roles: kNorm (0), kUp (2), kDown (3)
+  std::vector<format::TensorFormat> formats(4);
+  formats[0] = Vector(kWidth);
+  formats[2] = Matrix(Encoding::kF32, kWidth, 64);
+  formats[3] = Matrix(Encoding::kF32, 64, kWidth);
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 3, 0, 0, 1), Seg(1, 2, 7, 0, 2)}}},
+      {.shape = {.segments = {Seg(0, 1, 3, 0, 1)}}},
+  };
+  Compare(*in, formats, {}, steps, 1e-4);
+  auto g = BuildComponent(*in, steps[0].shape, formats, {});
+  ASSERT_TRUE(g.has_value()) << g.error();
+  EXPECT_EQ(CountIn(g->step.graph, ir::Op::kGlu), 0U);
+  EXPECT_EQ(CountIn(g->step.graph, ir::Op::kMatMul), 2U);
+}
+
+TEST(ComponentsTest, MoeLatentAndUngatedSquaredReluWithSigmoidBiasMatchesReference) {
+  constexpr std::uint64_t kLatentDim = 32;
+  constexpr std::uint64_t kExperts = 8;
+  constexpr std::uint64_t kExpertHidden = 16;
+  auto in = MakeInstance(
+      C("ffn.moe",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("relu2")),
+         P("ungated", ParamValue(true)), P("latent_dim", I(kLatentDim)), P("hidden", I(0)),
+         P("experts", I(kExperts)), P("used", I(2)), P("expert_hidden", I(kExpertHidden)),
+         P("router", N("sigmoid_topk")), P("router_bias", ParamValue(true)),
+         P("router_input", N("stream"))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value());
+  // Roles:
+  // kNorm (0): {kWidth}
+  // kRouter (5): {kWidth, kExperts}
+  // kDownExperts (11): {kExpertHidden, kLatentDim, kExperts}
+  // kLatentIn (20): {kWidth, kLatentDim}
+  // kLatentOut (21): {kLatentDim, kWidth}
+  // kUpExperts (10): {kLatentDim, kExpertHidden, kExperts}
+  // kRouterBias (19): {kExperts}
+  std::vector<format::TensorFormat> formats(22);
+  formats[0] = Vector(kWidth);
+  formats[5] = Matrix(Encoding::kF32, kWidth, kExperts);
+  formats[10] = Matrix3(Encoding::kF32, kLatentDim, kExpertHidden, kExperts);
+  formats[11] = Matrix3(Encoding::kF32, kExpertHidden, kLatentDim, kExperts);
+  formats[19] = Vector(kExperts);
+  formats[20] = Matrix(Encoding::kF32, kWidth, kLatentDim);
+  formats[21] = Matrix(Encoding::kF32, kLatentDim, kWidth);
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 3, 0, 0, 1), Seg(1, 2, 7, 0, 2)}}},
+      {.shape = {.segments = {Seg(0, 1, 3, 0, 1)}}},
+  };
+  Compare(*in, formats, {}, steps, 1e-4);
+  auto g = BuildComponent(*in, steps[0].shape, formats, {});
+  ASSERT_TRUE(g.has_value()) << g.error();
+  EXPECT_EQ(CountIn(g->step.graph, ir::Op::kRoute), 1U);
+  EXPECT_EQ(CountIn(g->step.graph, ir::Op::kExpertReduce), 1U);
+  EXPECT_EQ(CountIn(g->step.graph, ir::Op::kMatMulId), 2U);
+  EXPECT_EQ(CountIn(g->step.graph, ir::Op::kGlu), 0U);
+}
+
+TEST(ComponentsTest, MoeScaleExpertInputMatchesReference) {
+  constexpr std::uint64_t kExperts = 8;
+  constexpr std::uint64_t kExpertHidden = 32;
+  auto in = MakeInstance(
+      C("ffn.moe",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("silu")),
+         P("hidden", I(0)), P("experts", I(kExperts)), P("used", I(2)),
+         P("expert_hidden", I(kExpertHidden)), P("router", N("softmax_topk")),
+         P("router_input", N("stream")), P("scale_expert_input", ParamValue(true))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value());
+  // Roles:
+  // kNorm (0): {kWidth}
+  // kRouter (5): {kWidth, kExperts}
+  // kDownExperts (11): {kExpertHidden, kWidth, kExperts}
+  // kGateExperts (9): {kWidth, kExpertHidden, kExperts}
+  // kUpExperts (10): {kWidth, kExpertHidden, kExperts}
+  std::vector<format::TensorFormat> formats(12);
+  formats[0] = Vector(kWidth);
+  formats[5] = Matrix(Encoding::kF32, kWidth, kExperts);
+  formats[9] = Matrix3(Encoding::kF32, kWidth, kExpertHidden, kExperts);
+  formats[10] = Matrix3(Encoding::kF32, kWidth, kExpertHidden, kExperts);
+  formats[11] = Matrix3(Encoding::kF32, kExpertHidden, kWidth, kExperts);
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 3, 0, 0, 1), Seg(1, 2, 7, 0, 2)}}},
+      {.shape = {.segments = {Seg(0, 1, 3, 0, 1)}}},
+  };
+  Compare(*in, formats, {}, steps, 1e-4);
+  auto g = BuildComponent(*in, steps[0].shape, formats, {});
+  ASSERT_TRUE(g.has_value()) << g.error();
+  EXPECT_EQ(CountIn(g->step.graph, ir::Op::kRoute), 1U);
+  EXPECT_EQ(CountIn(g->step.graph, ir::Op::kExpertReduce), 1U);
+  EXPECT_EQ(CountIn(g->step.graph, ir::Op::kMatMulId), 3U);
+  EXPECT_EQ(CountIn(g->step.graph, ir::Op::kGlu), 1U);
 }
 
 }  // namespace

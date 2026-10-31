@@ -103,6 +103,9 @@ struct ExpertParams {
   bool stacked = false;      // one gate-up array: gate's rows, then up's
   ir::GluKind kind = ir::GluKind::kGeGluTanh;
   float limit = 0.0F;  // a clamped SwiGLU's
+  bool ungated = false;
+  bool relu2 = false;
+  bool scale_expert_input = false;
 };
 // h [width, rows]; gate_up [width, 2 · hidden, experts] when stacked, else
 // gate and up [width, hidden, experts]; down [hidden, width, experts];

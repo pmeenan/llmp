@@ -1023,6 +1023,16 @@ Implemented M3.5 plan items for multimodal chat content intake (`AudioPart`, `Vi
 - **Verified in unit tests (`tests/unit/chat_test.cc`):**
   7/7 new `MediaIntake*` and `ChatContent*` unit tests and all 49/49 tests in `chat_test` passed.
 
+## NoPE, unweighted QK-Norm, value scaling, squared-ReLU, LatentMoE and expert-input scaling (2026-10-31, Spike 34)
+
+Implemented M3.5 plan items for frontier/modern open-model attention, FFN, and MoE architectural variations (`docs/m35-families.md` lines 191–228; Spike 34) ([details](experiments/m35-nope-chunked-attn-and-moe-variants/README.md), prospective protocol `/tmp/protocol-m35-nope-chunked-attn-and-moe-variants.md`, SHA-256 `59b501155b5504cf44673a70b1a7574bcfd1a26e6cde00cddff6fb170f9a2b2b`):
+- **Attention Capabilities (`src/components/attention.cc`):**
+  Added `qk_norm_unweighted` (per-head RMS/Layer normalization without scale weights, for Llama 4 Scout), `value_scale` (scaling V before cache store and in stateless attention when `kd != vd`, for MiMo V2), and `output_bias` (`kOutputBias`, for `gpt-oss`).
+- **FFN & MoE Capabilities (`src/components/ffn.cc`, `src/components/moe.{h,cc}`):**
+  Added `activation = "relu2"` and `ungated` (`relu(x)^2 -> down` 2-matrix FFN and MoE for Nemotron 3 Super), `latent_dim` (`kLatentIn` / `kLatentOut` bottleneck around routed experts for Nemotron 3 Super's LatentMoE), `router_bias` on `sigmoid_topk` and `softmax_topk` (for Kimi Linear, Nemotron 3 Super, GLM-4.7, MiniMax M2), and `scale_expert_input` (multiplying expert slot input by routing weight before projection and reducing with unit weight, for Llama 4 Scout).
+- **Verified on x86_64 and `spark-b` (`tests/unit/components_test.cc`):**
+  5/5 new unit tests and all 72/72 tests in `unit.ComponentsTest` passed on both x86_64 and `spark-b`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

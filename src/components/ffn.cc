@@ -26,7 +26,7 @@ namespace llmp::components::defs {
 namespace {
 
 constexpr std::array<std::string_view, 3> kPlacements{"sandwich", "pre", "bare"};
-constexpr std::array<std::string_view, 2> kActivations{"gelu_tanh", "silu"};
+constexpr std::array<std::string_view, 3> kActivations{"gelu_tanh", "silu", "relu2"};
 
 constexpr ParamSpec Flag(std::string_view name, double fallback = 0.0) {
   return {.name = name,
@@ -46,6 +46,7 @@ constexpr std::array kParams{
     ParamSpec{.name = "hidden", .type = ParamType::kInt, .least = 1, .most = 1 << 20},
     Flag("parallel"),
     Flag("gated", 1.0),
+    Flag("ungated"),
 };
 
 enum : std::uint16_t { kNorm, kGate, kUp, kDown, kPostNorm };
@@ -61,6 +62,7 @@ bool Sandwich(const Instance& in) { return in.params.Name("placement") == "sandw
 bool Bare(const Instance& in) { return in.params.Name("placement") == "bare"; }
 bool Parallel(const Instance& in) { return in.params.Flag("parallel"); }
 bool Gated(const Instance& in) { return in.params.Flag("gated"); }
+bool Ungated(const Instance& in) { return in.params.Flag("ungated"); }
 bool LayerNormKind(const Instance& in) { return in.params.Name("norm") == "layer"; }
 std::uint64_t Hidden(const Instance& in) {
   return static_cast<std::uint64_t>(in.params.Int("hidden"));
@@ -72,12 +74,19 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   const bool parallel = Parallel(in);
   if (parallel && (Bare(in) || Sandwich(in)))
     return std::unexpected("parallel FFN requires pre placement");
+  const bool ungated = Ungated(in);
+  const std::string_view act = in.params.Name("activation");
+  if (ungated && act != "relu2") {
+    return std::unexpected("ungated FFN requires relu2 activation");
+  }
   const std::uint64_t w = in.stage.width;
   const std::uint64_t h = Hidden(in);
   const bool gated = Gated(in);
   std::vector<RoleShape> out;
   if (!Bare(in) && !parallel) out.push_back(Role(kNorm, {w}));
-  if (gated) {
+  if (ungated) {
+    out.push_back(Role(kUp, {w, h}));
+  } else if (gated) {
     out.push_back(Role(kGate, {w, h}));
     out.push_back(Role(kUp, {w, h}));
   } else {
@@ -129,8 +138,37 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     h = b.Mul(normed, NormScale(b, w(kNorm)));
   }
   const bool gated = Gated(f.instance);
-  const ir::TensorId gate = gated ? w(kGate) : ir::TensorId{};
-  const ir::TensorId down = moe::EmitGlu(b, h, gate, w(kUp), w(kDown), Kind(f.instance));
+  const std::string_view act = f.instance.params.Name("activation");
+  const bool ungated = Ungated(f.instance);
+  ir::TensorId down{};
+  if (act == "relu2") {
+    if (ungated) {
+      const ir::TensorId u = b.MatMul(w(kUp), h);
+      const ir::TensorId r = b.Unary(u, ir::UnaryFn::kRelu);
+      down = b.MatMul(w(kDown), b.Mul(r, r));
+    } else {
+      ir::TensorId g{};
+      ir::TensorId u{};
+      if (gated) {
+        g = b.MatMul(w(kGate), h);
+        u = b.MatMul(w(kUp), h);
+      } else {
+        const ir::TensorId pair = b.MatMul(w(kUp), h);
+        const ir::TensorDesc pd = Desc(b, pair);
+        const std::uint64_t hidden = pd.ne(0) / 2;
+        const std::uint64_t rows = pd.ne(1);
+        const format::Shape half = Shape({hidden, rows});
+        g = b.Cont(b.View(pair, half, ViewStrides(pd.nb[0], pd.nb[1], 0, half), 0));
+        u = b.Cont(b.View(pair, half, ViewStrides(pd.nb[0], pd.nb[1], 0, half),
+                          hidden * pd.nb[0]));
+      }
+      const ir::TensorId r = b.Unary(g, ir::UnaryFn::kRelu);
+      down = b.MatMul(w(kDown), b.Mul(b.Mul(r, r), u));
+    }
+  } else {
+    const ir::TensorId gate = gated ? w(kGate) : ir::TensorId{};
+    down = moe::EmitGlu(b, h, gate, w(kUp), w(kDown), Kind(f.instance));
+  }
   if (Bare(f.instance)) return FragmentOut{.stream = down};
   if (parallel) return FragmentOut{.stream = b.Add(down, x)};
   if (!Sandwich(f.instance)) return FragmentOut{.stream = b.Add(down, x)};
@@ -179,9 +217,48 @@ std::expected<void, std::string> Reference(RefIO& io) {
       }
     }
   }
-  std::span<const float> gate_w = gated ? io.weights.at(kGate) : std::span<const float>{};
-  std::vector<double> down = moe::GluReference(h, gate_w, io.weights.at(kUp),
-                                               io.weights.at(kDown), width, hidden, Kind(in));
+  std::vector<double> down;
+  const std::string_view act = in.params.Name("activation");
+  const bool ungated = Ungated(in);
+  if (act == "relu2") {
+    if (ungated) {
+      const std::vector<double> u = defs::Product(io.weights.at(kUp), width, hidden, h);
+      std::vector<double> sq(u.size());
+      for (std::size_t i = 0; i < u.size(); ++i) {
+        const double r = std::max(0.0, u[i]);
+        sq[i] = r * r;
+      }
+      down = defs::Product(io.weights.at(kDown), hidden, width, sq);
+    } else {
+      std::vector<double> g;
+      std::vector<double> u;
+      if (gated) {
+        g = defs::Product(io.weights.at(kGate), width, hidden, h);
+        u = defs::Product(io.weights.at(kUp), width, hidden, h);
+      } else {
+        const std::vector<double> pair = defs::Product(io.weights.at(kUp), width, 2 * hidden, h);
+        const std::size_t rows = h.size() / width;
+        g.resize(rows * hidden);
+        u.resize(rows * hidden);
+        for (std::size_t r = 0; r < rows; ++r) {
+          for (std::size_t i = 0; i < hidden; ++i) {
+            g[(r * hidden) + i] = pair[(r * 2 * hidden) + i];
+            u[(r * hidden) + i] = pair[(r * 2 * hidden) + hidden + i];
+          }
+        }
+      }
+      std::vector<double> act_val(u.size());
+      for (std::size_t i = 0; i < u.size(); ++i) {
+        const double r = std::max(0.0, g[i]);
+        act_val[i] = (r * r) * u[i];
+      }
+      down = defs::Product(io.weights.at(kDown), hidden, width, act_val);
+    }
+  } else {
+    std::span<const float> gate_w = gated ? io.weights.at(kGate) : std::span<const float>{};
+    down = moe::GluReference(h, gate_w, io.weights.at(kUp), io.weights.at(kDown), width, hidden,
+                              Kind(in));
+  }
   if (bare) {
     io.stream = std::move(down);
     return {};

@@ -24,6 +24,15 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Unweighted QK-Norm (`qk_norm_unweighted`), attention value scaling (`value_scale`), output projection bias (`output_bias`),
+  ungated and gated squared-ReLU (`activation = "relu2"`, `ungated`), LatentMoE (`latent_dim`, `latent_in`, `latent_out`),
+  `router_bias` on `sigmoid_topk`/`softmax_topk`, and expert-input scaling (`scale_expert_input`)
+  (`src/components/attention.cc`, `src/components/ffn.cc`, `src/components/moe.{h,cc}`, `tests/unit/components_test.cc`):
+  extended `attention.dense`, `attention.borrowed`, `ffn.glu`, and `ffn.moe` with the attention, FFN, and MoE architectural
+  variations required by Llama 4 Scout, MiMo V2, Nemotron 3 Super, `gpt-oss`, Kimi Linear, and GLM-4.7, verified on x86_64
+  and `spark-b`, completing Spike 34
+  ([evidence](docs/experiments/m35-nope-chunked-attn-and-moe-variants/README.md)).
+
 - Multimodal chat content intake (`AudioPart`, `VideoPart`), inline data URI decoding, and context-derived media bounds
   (`src/chat/chat.{h,cc}`, `src/chat/media_intake.{h,cc}`, `src/chat/CMakeLists.txt`, `tests/unit/chat_test.cc`):
   extended `MessagePart` with `AudioPart` and `VideoPart`; added `ParseMediaSource` decoding RFC 2397 `data:...;base64,...`
