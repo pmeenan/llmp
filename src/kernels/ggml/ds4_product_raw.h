@@ -5,8 +5,8 @@
 // original ds4 fused own output-A core (dsv4_ds4_product_raw.cu). No
 // original host runtime, device catalog, pool, handle or context is
 // constructed.
-#ifndef LLMP_KERNELS_GGML_DSV4_DS4_PRODUCT_RAW_H_
-#define LLMP_KERNELS_GGML_DSV4_DS4_PRODUCT_RAW_H_
+#ifndef LLMP_KERNELS_GGML_DS4_PRODUCT_RAW_H_
+#define LLMP_KERNELS_GGML_DS4_PRODUCT_RAW_H_
 
 #include <cuda_runtime_api.h>
 
@@ -33,4 +33,4 @@ cudaError_t OutA(const void* scales, const void* codes, const float* heads, floa
                  void* quantized, std::uint32_t rows, Rope rope, cudaStream_t stream);
 
 }  // namespace llmp::kernels::ggml::ds4_product
-#endif  // LLMP_KERNELS_GGML_DSV4_DS4_PRODUCT_RAW_H_
+#endif  // LLMP_KERNELS_GGML_DS4_PRODUCT_RAW_H_

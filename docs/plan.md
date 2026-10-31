@@ -682,15 +682,20 @@ D-122).
         `IQ4_NL`), enables direct reshaping of 2D row-addressable multipart
         weights in `DecomposeInverseRopeGroupedMatMul`, preserves the qualified
         `ds4_product::OutA` launch for legacy DeepSeek shapes on GB10, and adds
-        a zero-scratch generic CUDA kernel. All 294 focused tests pass; U7a
-        remains open.
-        Remaining kernels: owner-attention dynamic carriers and runtime head
-        sizes; rename the
-        family-named kernel files and implementation IDs.
-      - **U7b:** a boundary-style lint rejecting model-dimension literals
-        in `capabilities.cc`, `lower.cc` and kernel sources (an allowlist
-        for hardware and algorithm constants), and "a fast path gated on one
-        model's dimensions" added to workflow.md's review criteria.
+        a zero-scratch generic CUDA kernel. Spike 10 renames all 33
+        family-named kernel files, renames all 23 family-named implementation IDs
+        (`ggml.dsv4_*`, `ggml.gemma.*`, `llmp.dsv4.*` to neutral `ggml.hc_*`,
+        `ggml.topk_moe.*`, `llmp.moe.*`, `llmp.hc.*`, `llmp.mqa.*`), and removes
+        remaining model-dimension literals from `capabilities.cc`, `mul_mat_q.cu`,
+        `mul_mat_q2_d2r.cu`, `mul_mat_q_glu.cu`, and `validate_ext.cc`; U7a remains
+        open. Remaining kernels: owner-attention dynamic carriers and runtime head sizes.
+      - **U7b:** complete: implemented `family` and `dimension` rules in
+        `tools/llmp_boundaries.py` with unit tests in `tools/tests/test_boundaries.py`,
+        enforcing the `HARDWARE_AND_ALGORITHM_CONSTANTS` allowlist, rejecting
+        basenames and implementation IDs matching family names, rejecting
+        equality/inequality comparisons against literals `> 512` in `capabilities.cc`
+        and `lower.cc`, and adding ", a fast path gated on one model's dimensions"
+        to `docs/workflow.md` step 2 review criteria.
       - **U7c:** screen the schedule products (`compact_experts`,
         `pair_experts`, `pair_glu`, `pair_glu_q8`, `vector_floats`,
         `d2r_experts`; only DeepSeek and DSpark enable them, and `dense_pair`

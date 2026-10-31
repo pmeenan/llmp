@@ -14,12 +14,12 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "kernels/ggml/dsv4_ds4_attention.h"
+#include "kernels/ggml/ds4_attention.h"
 
 namespace llmp::kernels::ggml {
 namespace {
 
-#include "kernels/ggml/dsv4_ds4_attention_core.cuh"
+#include "kernels/ggml/ds4_attention_core.cuh"
 
 constexpr std::uint64_t kTokentileSmem = tt_TokentileSmemBudget<kTTStageRows, kTTG>::total;
 

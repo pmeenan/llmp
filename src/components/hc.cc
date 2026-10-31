@@ -48,7 +48,7 @@
 // GGML's graph order but for the carry's: the post weights and the
 // combination right after the mixing product (the order its FFN mix
 // records; its attention mix's are recorded before their combine, which
-// reads them). Their fusions (llmp.dsv4.hc_mix, hc_pre, hc_post and their
+// reads them). Their fusions (llmp.hc.sinkhorn_mix, hc_pre, hc_post and their
 // norms) are the planner's patterns (G4b).
 //
 // The fragments emit what qwen38_graph.cc's unfused form records, in GGML's

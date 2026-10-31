@@ -69,7 +69,7 @@
 // the row-local products over every owner's rows and the stores,
 // pooling, selection and attention per owner. The pooling is ir::kPool
 // (whose primitive decomposition is the reference form's permutes,
-// softmax, product and sum). The fast plan's fusions (llmp.dsv4.qhead,
+// softmax, product and sum). The fast plan's fusions (llmp.mqa.qhead,
 // compress, lid_topk, sparse_mask and the sparse gather, output-A) are
 // the planner's patterns (G4b). It splits no way: one KV head, and its
 // compressors' and indexer's state, whole on every device.

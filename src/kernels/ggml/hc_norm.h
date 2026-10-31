@@ -15,8 +15,8 @@
 // product reads as it read rms_norm's; the post's fusion and the expert
 // sum's (below) then apply as for F16 rows. The names keep "F16".
 
-#ifndef LLMP_KERNELS_GGML_DSV4_HC_NORM_H_
-#define LLMP_KERNELS_GGML_DSV4_HC_NORM_H_
+#ifndef LLMP_KERNELS_GGML_HC_NORM_H_
+#define LLMP_KERNELS_GGML_HC_NORM_H_
 
 #include <cstddef>
 #include <expected>
@@ -29,8 +29,8 @@
 namespace llmp::kernels::ggml {
 
 class LaunchContext;
-inline constexpr const char* kDsv4HcNormF16Name = "llmp.dsv4.hc_norm_f16";
-inline constexpr const char* kDsv4HcPostNormF16Name = "llmp.dsv4.hc_post_norm_f16";
+inline constexpr const char* kDsv4HcNormF16Name = "llmp.hc.norm_f16";
+inline constexpr const char* kDsv4HcPostNormF16Name = "llmp.hc.post_norm_f16";
 
 // The flat streams this takes: canonical F32 [flat, rows] and a finite positive epsilon.
 bool Dsv4HcNormF16Fits(const ggml_tensor* flat, float eps);
@@ -56,7 +56,7 @@ std::expected<void, KernelFailure> CheckDsv4HcPostNormF16(const ggml_tensor* pos
 // the same kernel forms that sum itself (the reduction's and the add's
 // arithmetic), so neither sum is written. At the reduction's graph index;
 // `add_index` receives the add's, after which the post, reshape and norm follow.
-inline constexpr const char* kDsv4HcPostExpertsNormF16Name = "llmp.dsv4.hc_post_experts_norm_f16";
+inline constexpr const char* kDsv4HcPostExpertsNormF16Name = "llmp.hc.post_experts_norm_f16";
 struct Dsv4HcPostExpertsNodes {
   ggml_tensor* reduce = nullptr;
   ggml_tensor* add = nullptr;
@@ -77,7 +77,7 @@ std::expected<void, KernelFailure> CheckDsv4HcPostExpertsNormF16(const ggml_tens
 
 // Experimental: one F16 copy (RN, as cuBLAS's launcher converts) of an F32
 // [k, rows] activation that several F16-weight products read directly.
-inline constexpr const char* kDsv4F16CopyName = "llmp.dsv4.f16_copy";
+inline constexpr const char* kDsv4F16CopyName = "llmp.convert.f16_copy";
 bool Dsv4F16CopyFits(const ggml_tensor* x);
 ggml_tensor* Dsv4F16Copy(ggml_context* context, ggml_tensor* x);
 std::expected<void, KernelFailure> CheckDsv4F16Copy(const ggml_tensor* copy);
@@ -94,4 +94,4 @@ std::expected<void, KernelFailure> RunDsv4HcPostExpertsNormF16(LaunchContext& la
 
 }  // namespace llmp::kernels::ggml
 
-#endif  // LLMP_KERNELS_GGML_DSV4_HC_NORM_H_
+#endif  // LLMP_KERNELS_GGML_HC_NORM_H_

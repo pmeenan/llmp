@@ -3,6 +3,7 @@
 #ifndef LLMP_KERNELS_GGML_MEASURED_RANKS_H_
 #define LLMP_KERNELS_GGML_MEASURED_RANKS_H_
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -12,6 +13,35 @@
 #include "execution/rank_data.h"
 
 namespace llmp::kernels::ggml {
+
+// Measured sm_121 F32 qualification (image-tiled-conv quality/cost01):
+// group repeated operations by exact W,H,Cin,Cout with batch=1. These are
+// evidence entries, not model geometry limits. In particular, rows=W*H*N
+// alone must not admit a differently shaped image or batch. Other shapes
+// retain direct convolution unless the caller supplies explicit tuning.
+constexpr bool IsQualifiedSpatialTiledShape(std::uint64_t w, std::uint64_t h,
+                                           std::uint64_t cin, std::uint64_t cout) {
+  constexpr std::array<std::array<std::uint64_t, 4>, 13> qualified{{
+      {64, 64, 64, 1152},
+      {64, 64, 1152, 1152},
+      {128, 128, 1152, 1152},
+      {256, 256, 576, 576},
+      {256, 256, 1152, 576},
+      {256, 256, 1152, 1152},
+      {512, 512, 288, 288},
+      {512, 512, 576, 288},
+      {512, 512, 576, 576},
+      {1024, 1024, 144, 4},
+      {1024, 1024, 144, 144},
+      {1024, 1024, 288, 144},
+      {1024, 1024, 288, 288},
+  }};
+  const std::array<std::uint64_t, 4> shape{w, h, cin, cout};
+  for (const auto& entry : qualified) {
+    if (entry == shape) return true;
+  }
+  return false;
+}
 
 // Coarse fusion rows (execution/rank_data.h FusionRank), each naming the
 // report of its measurement (docs/experiments/fusion-ranks/README.md, the

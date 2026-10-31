@@ -29,7 +29,8 @@ the main agent to).
    uncommitted diff against the handoff note. It hunts real defects — data
    loss or corruption, invariant violations, security, broken behaviour,
    claims in docs the code doesn't back, an optimization written into one
-   model's code instead of the shared piece it belongs to (below) — not
+   model's code instead of the shared piece it belongs to (below), a fast path
+   gated on one model's dimensions — not
    style or ceremony. Review the requested behavior and better architecture,
    not only the current implementation. Existing code, dependencies and pins,
    patch sets, interfaces and APIs, tooling, design choices, and artifact

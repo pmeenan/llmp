@@ -65,6 +65,8 @@ LINUX = "linux"
 CUDA = "cuda"
 KERNEL = "kernel"
 SOURCE = "source"
+FAMILY = "family"
+DIMENSION = "dimension"
 LINUX_HOMES = ("src/platform/", "src/providers/uring_storage.")
 # CUDA (below): its provider, the kernel sources, the device code they share
 # (src/kernels/device/) and the composition root; never the common interface.
@@ -131,6 +133,37 @@ FORMAT_WORDS = frozenset({"kGgmlBlocks", "kGgmlNvfp4Blocks", "kNvfp4GgmlBlocks",
 # encoding name, the format layer's layout names, and GGUF's tokenizer keys.
 FORMAT_STRINGS = re.compile(r"^(exl3|ggml_blocks|ggml_nvfp4_blocks|exl3_tiles|exl3_trellis)$", re.IGNORECASE)
 GGUF_KEY = re.compile(r"\btokenizer\.ggml\.\w+")
+
+FAMILY_PATTERN = re.compile(r"(dsv4|gemma|qwen|deepseek|llama|mistral|dspark|(?<![a-z])ming)", re.IGNORECASE)
+IMPL_ID_PATTERN = re.compile(r'"((?:ggml|llmp|exl3|decode|reference)\.[^"]*)"')
+
+DIMENSION_TABLE_FILES = frozenset({
+    "src/kernels/exl3/packed_tuning.cc",
+    "src/kernels/exl3/reconstruction_tuning.cc",
+    "src/kernels/exl3/selected_source.cc",
+    "src/kernels/exl3/upstream_gemv.cc",
+    "src/kernels/ggml/measured_ranks.h",
+    "src/kernels/ggml/mul_mat_cublas.cu",
+    "src/kernels/ggml/ds4_attention_core.cuh",
+    "src/kernels/ggml/ds4_product_original.cuh",
+    "src/kernels/ggml/outa.cc",
+    "src/kernels/ggml/qhead.cc",
+    "src/kernels/ggml/hc_norm.cc",
+    "src/kernels/ggml/llmp_ops.h",
+    "src/kernels/ggml/validate_ext.cc",
+    "src/kernels/reference/decode.cc",
+})
+
+HARDWARE_AND_ALGORITHM_CONSTANTS = frozenset(range(65)) | frozenset({
+    72, 75, 80, 90, 95, 96, 100, 112, 120, 121, 126, 127, 128, 136, 144, 160, 167, 192, 240,
+    253, 254, 255, 256, 288, 320, 448, 511, 512, 576, 700, 800, 870, 890, 900, 1023, 1024,
+    1200, 1210, 2047, 2048, 3840, 4095, 4096, 7918, 8191, 8192, 10000, 16383, 16384,
+    21520, 25600, 30258, 31744, 32256, 32767, 32768, 51505, 61440, 64512, 65535, 65536,
+    88576, 101376, 130800, 131072, 262144, 524288, 1048576, 4202760, 16777216,
+    0x08040201, 0x48434131, 0x7f800000, 0x7fffffff, 0x80000000, 0x80402010, 0xffffffff,
+    0xffffffffffffffff,
+})
+NUMBER_LITERAL_PATTERN = re.compile(r"\b(?<![.\w])(0[xX][0-9a-fA-F']+|0[bB][01']+|\d[\d'.eEpP+-]*)\b")
 
 INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*(?:([<"])([^>"]+)[>"]|([A-Za-z_]\w*))', re.MULTILINE)
 DEFINE = re.compile(r'^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+[<"]([^>"]+)[>"]', re.MULTILINE)
@@ -315,10 +348,44 @@ def findings(name: str, text: str) -> list[tuple[str, str]]:
                 add(CUDA, m.start(), f"names {m.group(0)}, which is vendor-specific")
     if name.endswith(CUDA_SUFFIXES):
         found.append((CUDA, f"{name}: a CUDA source file"))
+    if name.startswith("src/kernels/"):
+        basename = posixpath.basename(name)
+        if FAMILY_PATTERN.search(basename):
+            found.append((FAMILY, f"{name}: a kernel file named for a model family"))
+        for m in IMPL_ID_PATTERN.finditer(plain):
+            impl_id = m.group(1)
+            if FAMILY_PATTERN.search(impl_id):
+                add(FAMILY, m.start(1), f"names {impl_id}, an implementation ID named for a model family")
+
+        is_cap_or_lower = name in ("src/kernels/ggml/capabilities.cc", "src/kernels/ggml/lower.cc")
+        if is_cap_or_lower or name not in DIMENSION_TABLE_FILES:
+            for m in NUMBER_LITERAL_PATTERN.finditer(code):
+                tok = m.group(1)
+                if "." in tok or ("e" in tok.lower() and not tok.lower().startswith("0x")) or "p" in tok.lower():
+                    continue
+                clean = tok.replace("'", "")
+                clean = re.sub(r"[uUlLzZ]+$", "", clean)
+                try:
+                    val = int(clean, 0)
+                except ValueError:
+                    continue
+                if val not in HARDWARE_AND_ALGORITHM_CONSTANTS:
+                    add(DIMENSION, m.start(1), f"uses integer literal {tok}, which is not an allowed constant")
+                if is_cap_or_lower and val > 512:
+                    before = code[:m.start(1)].rstrip()
+                    after = code[m.end(1):].lstrip()
+                    if before.endswith("==") or before.endswith("!="):
+                        op = before[-2:]
+                        add(DIMENSION, m.start(1), f"compares {op} against integer literal {tok} > 512")
+                    elif after.startswith("==") or after.startswith("!="):
+                        op = after[:2]
+                        add(DIMENSION, m.start(1), f"compares {op} against integer literal {tok} > 512")
     return found
 
 
 def home(rule: str, name: str) -> bool:
+    if rule in (FAMILY, DIMENSION):
+        return False
     if rule == KERNEL:
         return name.startswith(KERNEL_HOMES)
     if rule == SOURCE:

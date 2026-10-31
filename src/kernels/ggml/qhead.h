@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef LLMP_KERNELS_GGML_DSV4_QHEAD_H_
-#define LLMP_KERNELS_GGML_DSV4_QHEAD_H_
+#ifndef LLMP_KERNELS_GGML_QHEAD_H_
+#define LLMP_KERNELS_GGML_QHEAD_H_
 
 #include <cstdint>
 #include <expected>
@@ -13,7 +13,7 @@
 namespace llmp::kernels::ggml {
 
 class LaunchContext;
-inline constexpr const char* kDsv4QHeadName = "llmp.dsv4.qhead";
+inline constexpr const char* kDsv4QHeadName = "llmp.mqa.qhead";
 
 // Normal RoPE on an even suffix at an even offset, after unweighted F32
 // RMSNorm. Parameters are graph-owned values, never device pointers.
@@ -55,4 +55,4 @@ std::expected<void, KernelFailure> RunDsv4QHead(LaunchContext& launch, ggml_tens
 
 }  // namespace llmp::kernels::ggml
 
-#endif  // LLMP_KERNELS_GGML_DSV4_QHEAD_H_
+#endif  // LLMP_KERNELS_GGML_QHEAD_H_

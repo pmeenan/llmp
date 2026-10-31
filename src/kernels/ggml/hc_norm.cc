@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "kernels/ggml/dsv4_hc_norm.h"
+#include "kernels/ggml/hc_norm.h"
 
 #include <cmath>
 #include <cstddef>

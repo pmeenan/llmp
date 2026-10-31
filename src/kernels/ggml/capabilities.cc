@@ -27,17 +27,18 @@
 #include "ir/op.h"
 #include "kernels/ggml/attention_f32.h"
 #include "kernels/ggml/conv2d_tiled.h"
-#include "kernels/ggml/dsv4_hc_norm.h"
-#include "kernels/ggml/dsv4_outa.h"
-#include "kernels/ggml/dsv4_qhead.h"
-#include "kernels/ggml/dsv4_weighted_reduce.h"
+#include "kernels/ggml/hc_norm.h"
+#include "kernels/ggml/outa.h"
+#include "kernels/ggml/qhead.h"
+#include "kernels/ggml/weighted_reduce.h"
 #include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/float_route.h"
-#include "kernels/ggml/gemma_moe.h"
-#include "kernels/ggml/gemma_moe_fusion.h"
-#include "kernels/ggml/gemma_norm.h"
+#include "kernels/ggml/topk_moe.h"
+#include "kernels/ggml/topk_moe_fusion.h"
+#include "kernels/ggml/norm_fused.h"
 #include "kernels/ggml/kv_quant.h"
 #include "kernels/ggml/llmp_ops.h"
+#include "kernels/ggml/measured_ranks.h"
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/rounded_index_score.h"
 #include "kernels/ggml/set_rows_group.h"
@@ -3100,29 +3101,8 @@ bool AcceptsSpatialTiled(const ex::CapabilityQuery& q) {
   if (k > static_cast<std::uint64_t>(INT32_MAX) ||
       round(4 * x->ne[0] * k) + 2 * round(4 * x->ne[0] * w->ne[3]) > kConv2dTileBudget)
     return false;
-  // Measured sm_121 F32 qualification (image-tiled-conv quality/cost01):
-  // group repeated operations by exact W,H,Cin,Cout with batch=1. These are
-  // evidence entries, not model geometry limits. In particular, rows=W*H*N
-  // alone must not admit a differently shaped image or batch. Other shapes
-  // retain direct convolution unless the caller supplies explicit tuning.
-  constexpr std::array<std::array<std::uint64_t, 4>, 13> qualified{{
-      {64, 64, 64, 1152},
-      {64, 64, 1152, 1152},
-      {128, 128, 1152, 1152},
-      {256, 256, 576, 576},
-      {256, 256, 1152, 576},
-      {256, 256, 1152, 1152},
-      {512, 512, 288, 288},
-      {512, 512, 576, 288},
-      {512, 512, 576, 576},
-      {1024, 1024, 144, 4},
-      {1024, 1024, 144, 144},
-      {1024, 1024, 288, 144},
-      {1024, 1024, 288, 288},
-  }};
   if (q.arch == 121 && x->ne[3] == 1 &&
-      std::ranges::find(qualified, std::array{x->ne[0], x->ne[1], w->ne[2], w->ne[3]}) !=
-          qualified.end())
+      IsQualifiedSpatialTiledShape(x->ne[0], x->ne[1], w->ne[2], w->ne[3]))
     return true;
   // Preserve the existing explicit owned-tuning path for diagnostic or later
   // qualification shapes; it still passes every physical check above.
@@ -3908,7 +3888,7 @@ const std::array kEntries = {
     Entry{kCausalMaskName, Cap(P(Op::kMaskBuild), kMaskPositions, &AcceptsMask, true),
           "; selectable for the build's SASS architectures: causal, window and ahead masks"},
     Entry{"llmp.argmax", Cap(P(Op::kArgmax), kF32In, &AcceptsArgmax, true), kBuilt},
-    Entry{"llmp.dsv4.lid_mask",
+    Entry{"llmp.mqa.lid_mask",
           Cap(F(FusedKind::kRoundedIndexMask), kDsv4LidMaskRules, &AcceptsDsv4LidMask, false, {}, 0,
               {}, 0, kDsv4LidMaskSteps),
           "; closed rounded-query score, visible selection and complete sparse mask"},

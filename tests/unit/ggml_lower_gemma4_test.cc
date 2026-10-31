@@ -53,7 +53,7 @@
 #include "kernels/common/lower.h"
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/fattn_owner_common.h"
-#include "kernels/ggml/gemma_moe_fusion.h"
+#include "kernels/ggml/topk_moe_fusion.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/lower.h"
 #include "kernels/ggml/plan_step.h"

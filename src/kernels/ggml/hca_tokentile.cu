@@ -12,7 +12,7 @@
 #include "base/bytes.h"
 #include "common.cuh"
 #include "ds4_attn_tokentile.cuh"
-#include "kernels/ggml/dsv4_ds4_attention.h"
+#include "kernels/ggml/ds4_attention.h"
 #include "kernels/ggml/ggml_support.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/ops_ext.h"

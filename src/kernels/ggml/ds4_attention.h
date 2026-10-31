@@ -4,8 +4,8 @@
 // Llmpalooza's copy of the original ds4 token-tile HCA core that reads F16 Q
 // rows (dsv4_ds4_attention.cu), for the DeepSeek V4 prefill HCA adapter
 // (dsv4_hca_tokentile.cu, docs/experiments/ds4-prefill-stages).
-#ifndef LLMP_KERNELS_GGML_DSV4_DS4_ATTENTION_H_
-#define LLMP_KERNELS_GGML_DSV4_DS4_ATTENTION_H_
+#ifndef LLMP_KERNELS_GGML_DS4_ATTENTION_H_
+#define LLMP_KERNELS_GGML_DS4_ATTENTION_H_
 
 #include <cstdint>
 
@@ -22,4 +22,4 @@ int Ds4HcaCoreQ16Launch(float* out, const float* sinks, const void* q, const voi
 
 }  // namespace llmp::kernels::ggml
 
-#endif  // LLMP_KERNELS_GGML_DSV4_DS4_ATTENTION_H_
+#endif  // LLMP_KERNELS_GGML_DS4_ATTENTION_H_

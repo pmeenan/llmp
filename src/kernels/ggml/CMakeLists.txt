@@ -41,12 +41,12 @@ add_library(llmp_ggml_tensors STATIC float_route.cc fusion.cc llmp_ops.cc
                                        tensors.cc validate.cc
                                        validate_ext.cc)
 target_include_directories(llmp_ggml_tensors PUBLIC "${PROJECT_SOURCE_DIR}/src")
-target_sources(llmp_ggml_tensors PRIVATE dsv4_weighted_reduce.cc gemma_moe.cc)
-target_sources(llmp_ggml_tensors PRIVATE gemma_moe_fusion.cc graph_read_index.cc)
-target_sources(llmp_ggml_tensors PRIVATE dsv4_qhead.cc conv2d_tiled.cc attention_f32.cc)
-target_sources(llmp_ggml_tensors PRIVATE dsv4_hc_norm.cc)
-target_sources(llmp_ggml_tensors PRIVATE dsv4_outa.cc)
-target_sources(llmp_ggml_tensors PRIVATE gemma_norm.cc set_rows_group.cc)
+target_sources(llmp_ggml_tensors PRIVATE weighted_reduce.cc topk_moe.cc)
+target_sources(llmp_ggml_tensors PRIVATE topk_moe_fusion.cc graph_read_index.cc)
+target_sources(llmp_ggml_tensors PRIVATE qhead.cc conv2d_tiled.cc attention_f32.cc)
+target_sources(llmp_ggml_tensors PRIVATE hc_norm.cc)
+target_sources(llmp_ggml_tensors PRIVATE outa.cc)
+target_sources(llmp_ggml_tensors PRIVATE norm_fused.cc set_rows_group.cc)
 target_sources(llmp_ggml_tensors PRIVATE fattn_owner.cc fattn_owner_common.cc)
 target_sources(llmp_ggml_tensors PRIVATE kv_quant.cc)
 # The module's capabilities (capabilities.h) and the lowering of planned IR
@@ -109,20 +109,20 @@ if(LLMP_CUDA)
   set_target_properties(llmp_ggml_support PROPERTIES CUDA_ARCHITECTURES "${architectures}")
 
   add_library(llmp_ggml_objects OBJECT conv2d_tiled.cu attention_f32.cu launch.cu ops.cu mul_mat_cublas.cu
-                                         fattn.cu ops_ext.cu mul_mat_q.cu mul_mat_q2_d2r.cu dsv4_hca_tokentile.cu mmvq_rows.cu fattn_mma.cu
+                                         fattn.cu ops_ext.cu mul_mat_q.cu mul_mat_q2_d2r.cu hca_tokentile.cu mmvq_rows.cu fattn_mma.cu
                                          fattn_mma_common.cu fattn_mma_d128.cu fattn_mma_d256_gqa2.cu fattn_mma_d256.cu fattn_mma_d512.cu fattn_mma_d512_q16.cu
-                                         llmp_ops.cu llmp_fused.cu llmp_moe.cu vecq.cu dsv4_fast.cu dsv4_sparse.cu
+                                         llmp_ops.cu llmp_fused.cu llmp_moe.cu vecq.cu mqa_fast.cu mqa_sparse.cu
                                          qsa_sparse.cu
                                          cublas.cc executor.cc implementations.cc
                                          step_program.cc)
   target_include_directories(llmp_ggml_objects PUBLIC "${PROJECT_SOURCE_DIR}/src")
-  target_sources(llmp_ggml_objects PRIVATE dsv4_ds4_product_raw.cu dsv4_ds4_attention.cu)
-  target_sources(llmp_ggml_objects PRIVATE dsv4_weighted_reduce.cu gemma_moe.cu)
-  target_sources(llmp_ggml_objects PRIVATE dsv4_qhead.cu)
-  target_sources(llmp_ggml_objects PRIVATE dsv4_hc_norm.cu sinkhorn.cu)
+  target_sources(llmp_ggml_objects PRIVATE ds4_product_raw.cu ds4_attention.cu)
+  target_sources(llmp_ggml_objects PRIVATE weighted_reduce.cu topk_moe.cu)
+  target_sources(llmp_ggml_objects PRIVATE qhead.cu)
+  target_sources(llmp_ggml_objects PRIVATE hc_norm.cu sinkhorn.cu)
   target_sources(llmp_ggml_objects PRIVATE mul_mat_q_glu.cu)
-  target_sources(llmp_ggml_objects PRIVATE dsv4_outa.cu)
-  target_sources(llmp_ggml_objects PRIVATE gemma_norm.cu fattn_owner.cu fattn_owner_common.cu set_rows_group.cu)
+  target_sources(llmp_ggml_objects PRIVATE outa.cu)
+  target_sources(llmp_ggml_objects PRIVATE norm_fused.cu fattn_owner.cu fattn_owner_common.cu set_rows_group.cu)
   # Block-quantized KV caches (kv_quant.h): the quantized vector attention
   # and the quantizing cache stores.
   target_sources(llmp_ggml_objects PRIVATE fattn_vec_quant.cu kv_quant_store.cu kv_quant_rope.cu)
@@ -192,25 +192,25 @@ if(LLMP_CUDA)
   # editors' hidden, backup and autosave files (.x, x~, #x#, x.orig, x.rej)
   # are not sources and are skipped (as in ggml_module_digest_test.cmake).
   set(module_files measured_ranks.h ../device/float_formats.cuh float_route.cc float_route.h CMakeLists.txt capabilities.cc capabilities.h recipe_entries.inc lower.cc lower.h history_bounds.cc step_program.cc
-                   step_program.h cublas.cc cublas.h vecq.cu vecq.h rope_scaled.cuh binary_shift.h dsv4_fast.cu dsv4_sparse.cu
-                   dsv4_weighted_reduce.h dsv4_weighted_reduce.cc dsv4_weighted_reduce.cu
-                   gemma_moe.h gemma_moe.cc gemma_moe.cu
-                   graph_read_index.h graph_read_index.cc gemma_moe_fusion.h gemma_moe_fusion.cc
-                   dsv4_qhead.h dsv4_qhead.cc dsv4_qhead.cu
-                   dsv4_hc_norm.h dsv4_hc_norm.cc dsv4_hc_norm.cu sinkhorn.h sinkhorn.cu
+                   step_program.h cublas.cc cublas.h vecq.cu vecq.h rope_scaled.cuh binary_shift.h mqa_fast.cu mqa_sparse.cu
+                   weighted_reduce.h weighted_reduce.cc weighted_reduce.cu
+                   topk_moe.h topk_moe.cc topk_moe.cu
+                   graph_read_index.h graph_read_index.cc topk_moe_fusion.h topk_moe_fusion.cc
+                   qhead.h qhead.cc qhead.cu
+                   hc_norm.h hc_norm.cc hc_norm.cu sinkhorn.h sinkhorn.cu
                    mul_mat_q_glu.cuh mul_mat_q_glu.cu
-                   dsv4_outa.h dsv4_outa.cc dsv4_outa.cu
-                   gemma_norm.h gemma_norm.cc gemma_norm.cu
+                   outa.h outa.cc outa.cu
+                   norm_fused.h norm_fused.cc norm_fused.cu
                    set_rows_group.h set_rows_group.cc set_rows_group.cu
                    kv_quant.h kv_quant.cc kv_quant.cuh kv_quant_store.cu kv_quant_rope.cu
                    fattn_vec_plan.h fattn_vec_quant.cu
-                   dsv4_ds4_attention.h dsv4_ds4_attention.cu
-                   dsv4_ds4_attention_core.cuh dsv4_ds4_attention_core.json
-                   dsv4_ds4_attention_core.json.license
-                   dsv4_ds4_product_raw.h dsv4_ds4_product_raw.cu
-                   dsv4_ds4_product_original.cuh
-                   dsv4_ds4_product_source.json dsv4_ds4_product_source.json.license
-                   dsv4_hca_tokentile.cu
+                   ds4_attention.h ds4_attention.cu
+                   ds4_attention_core.cuh ds4_attention_core.json
+                   ds4_attention_core.json.license
+                   ds4_product_raw.h ds4_product_raw.cu
+                   ds4_product_original.cuh
+                   ds4_product_source.json ds4_product_source.json.license
+                   hca_tokentile.cu
                    executor.cc
                    executor.h fattn.cu fattn_mma.cu
                    fattn_mma.h fattn_mma_common.cu fattn_mma_d128.cu fattn_mma_d256_gqa2.cu fattn_mma_d256.cu fattn_mma_d512.cu fattn_mma_d512_q16.cu fattn_mma_q16.cuh
@@ -266,9 +266,9 @@ if(LLMP_CUDA)
   # The units holding original ds4 numerical code (the output-A core and the
   # F16-Q copy of the token-tile HCA core) keep the pinned original CUDA
   # flags, as the locked ds4 targets do.
-  set_source_files_properties(dsv4_ds4_product_raw.cu PROPERTIES COMPILE_OPTIONS
+  set_source_files_properties(ds4_product_raw.cu PROPERTIES COMPILE_OPTIONS
                               "-O3;--use_fast_math;-lineinfo;-extended-lambda")
-  set_source_files_properties(dsv4_ds4_attention.cu PROPERTIES COMPILE_OPTIONS
+  set_source_files_properties(ds4_attention.cu PROPERTIES COMPILE_OPTIONS
                               "-O3;--use_fast_math;-lineinfo")
   # The M3 units that compile or launch GGML's kernels take GGML's device
   # flags too, as GGML's own files and instance units build
@@ -279,7 +279,7 @@ if(LLMP_CUDA)
   # compiles as the nodes' does.
   set_source_files_properties(fattn_owner.cu fattn_owner_common.cu fattn_mma.cu fattn_mma_common.cu fattn_mma_d128.cu fattn_mma_d256_gqa2.cu fattn_mma_d256.cu fattn_mma_d512.cu fattn_mma_d512_q16.cu
                               mul_mat_q.cu mul_mat_q_glu.cu mul_mat_q2_d2r.cu mmvq_rows.cu ops_ext.cu llmp_fused.cu llmp_moe.cu
-                              vecq.cu dsv4_fast.cu dsv4_sparse.cu dsv4_weighted_reduce.cu gemma_moe.cu dsv4_qhead.cu dsv4_outa.cu dsv4_hc_norm.cu sinkhorn.cu PROPERTIES COMPILE_OPTIONS
+                              vecq.cu mqa_fast.cu mqa_sparse.cu weighted_reduce.cu topk_moe.cu qhead.cu outa.cu hc_norm.cu sinkhorn.cu PROPERTIES COMPILE_OPTIONS
                               "-use_fast_math;-extended-lambda")
 
   add_library(llmp_ggml_kernels STATIC)

@@ -3,8 +3,8 @@
 
 // Post-down route weighting followed by all selected contributions' ascending sum. No graph
 // selection, shared expert addition, router, allocation or stream ownership.
-#ifndef LLMP_KERNELS_GGML_DSV4_WEIGHTED_REDUCE_H_
-#define LLMP_KERNELS_GGML_DSV4_WEIGHTED_REDUCE_H_
+#ifndef LLMP_KERNELS_GGML_WEIGHTED_REDUCE_H_
+#define LLMP_KERNELS_GGML_WEIGHTED_REDUCE_H_
 
 #include <cstdint>
 #include <expected>
@@ -17,7 +17,7 @@ namespace llmp::kernels::ggml {
 
 class LaunchContext;
 
-inline constexpr const char* kDsv4WeightedReduceName = "llmp.dsv4.weighted_reduce";
+inline constexpr const char* kDsv4WeightedReduceName = "llmp.moe.weighted_reduce";
 
 // Metadata-only selection: exact canonical F32 inputs, without requiring
 // bound addresses. Unsupported consumers keep their ordinary MUL/ADD graph.
@@ -64,4 +64,4 @@ std::expected<void, KernelFailure> RunDsv4WeightedReduce(LaunchContext& launch,
 
 }  // namespace llmp::kernels::ggml
 
-#endif  // LLMP_KERNELS_GGML_DSV4_WEIGHTED_REDUCE_H_
+#endif  // LLMP_KERNELS_GGML_WEIGHTED_REDUCE_H_

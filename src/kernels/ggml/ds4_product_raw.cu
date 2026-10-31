@@ -16,11 +16,11 @@
 #include <cmath>
 #include <cstdint>
 
-#include "kernels/ggml/dsv4_ds4_product_raw.h"
+#include "kernels/ggml/ds4_product_raw.h"
 
 namespace llmp::kernels::ggml::ds4_product::original {
 // Pre-included standard/vendor dependencies stay outside this namespace.
-#include "kernels/ggml/dsv4_ds4_product_original.cuh"
+#include "kernels/ggml/ds4_product_original.cuh"
 }  // namespace llmp::kernels::ggml::ds4_product::original
 
 namespace llmp::kernels::ggml::ds4_product {

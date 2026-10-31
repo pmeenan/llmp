@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef LLMP_KERNELS_GGML_GEMMA_MOE_FUSION_H_
-#define LLMP_KERNELS_GGML_GEMMA_MOE_FUSION_H_
+#ifndef LLMP_KERNELS_GGML_TOPK_MOE_FUSION_H_
+#define LLMP_KERNELS_GGML_TOPK_MOE_FUSION_H_
 
 #include <array>
 #include <cstddef>
@@ -12,14 +12,14 @@
 #include <vector>
 
 #include "kernels/ggml/fusion.h"
-#include "kernels/ggml/gemma_moe.h"
+#include "kernels/ggml/topk_moe.h"
 
 namespace llmp::kernels::ggml {
 namespace detail {
 class GraphReadIndex;
 }
-inline constexpr std::string_view kGemmaRouteName = "ggml.gemma.route.fused";
-inline constexpr std::string_view kGemmaReduceName = "ggml.gemma.scaled_reduce.fused";
+inline constexpr std::string_view kGemmaRouteName = "ggml.topk_moe.route.fused";
+inline constexpr std::string_view kGemmaReduceName = "ggml.topk_moe.scaled_reduce.fused";
 
 // All descriptors remain in the eventual step for conservative placement.
 // The reduction descriptor list is bounded by the input graph window.
@@ -45,4 +45,4 @@ std::optional<GemmaReductionFusionNodes> GemmaReductionFusionAt(
     GraphNodes graph, std::size_t index, std::span<ggml_tensor* const> keep = {},
     const detail::GraphReadIndex* reads = nullptr);
 }  // namespace llmp::kernels::ggml
-#endif  // LLMP_KERNELS_GGML_GEMMA_MOE_FUSION_H_
+#endif  // LLMP_KERNELS_GGML_TOPK_MOE_FUSION_H_

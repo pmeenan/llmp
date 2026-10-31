@@ -76,12 +76,12 @@ bytes with caller-owned mirror/record scratch; its original numerical source
 is copied verbatim. The raw Q2_K D2R down product is now the fast DeepSeek
 plan's default on its measured GB10 shape; the HCA core, also reached with
 F16 queries through llmpalooza's own loader, remains opt-in and default off.
-That loader's kernel (`src/kernels/ggml/dsv4_ds4_attention.cu`, MIT AND
+That loader's kernel (`src/kernels/ggml/ds4_attention.cu`, MIT AND
 Apache-2.0) is a copy of the original token-tile core that reads F16 Q
 rows, otherwise unchanged, over the original helpers and stages it calls
-(`dsv4_ds4_attention_core.cuh`, MIT); the files' headers name the ds4
+(`ds4_attention_core.cuh`, MIT); the files' headers name the ds4
 authors and Entrpi. The DeepSeek output-A stage runs the original fused
-own output-A core (`dsv4_ds4_product_original.cuh`, MIT AND Apache-2.0,
+own output-A core (`ds4_product_original.cuh`, MIT AND Apache-2.0,
 verbatim). Each copy's ranges are in its companion provenance. The
 complete-plan study's other original stages were removed after it.
 The whole archive audit and
@@ -124,7 +124,7 @@ into a quantizing store) and `kv_quant_store.cu` (set-rows.cu's
 MMA flash attention and `launch_fattn`, `fattn_mma_q16.cuh` with
 `fattn_mma_d512_q16.cu`, their copy of the compact MMQ kernel,
 `mul_mat_q_glu.cu`, and the HC post and RMS arithmetic in
-`dsv4_hc_norm.cu`), and the ports of llama.cpp's DeepSeek V4
+`hc_norm.cu`), and the ports of llama.cpp's DeepSeek V4
 graph and compressor plan (`src/kernels/ggml/dsv4_graph.cc`, deleted in
 M3.6 slice G4d with the legacy runner, and `src/model/dsv4.cc`, deleted in
 slice 4b; llama.cpp is MIT like GGML, under the same copyright) and of its

@@ -234,14 +234,17 @@ cudaError_t Launch(ggml_backend_cuda_context& ctx, const mmq_args& args, const f
   constexpr int kJ = kJOf<kType>;
   const int device = ggml_cuda_get_device();
   const int cc = ggml_cuda_info().devices[device].cc;
-  // DeepSeek V4's IQ2 gate/up experts over a prefill chunk of
-  // kDsv4StagePairMinRows to kDsv4StageMaxRows tokens, six experts a token.
-  if (cc != 1210 || args.type_x != kType || args.ncols_x != 4096 || args.nrows_x != 2048 ||
-      args.ncols_max < kDsv4StagePairMinRows || args.ncols_max > kDsv4StageMaxRows ||
-      args.ncols_dst != 6 * args.ncols_max || args.ncols_y != args.ncols_dst ||
-      args.nrows_dst != 2048 || args.nchannels_x != 256 || args.nchannels_y != 256 ||
-      args.nsamples_x != 1 || args.nsamples_y != 1 || args.ids_dst == nullptr ||
-      args.expert_bounds == nullptr || !mmq_use_compact_experts(args, kJ)) {
+  // IQ2 gate/up experts over a prefill chunk of
+  // kDsv4StagePairMinRows to kDsv4StageMaxRows tokens.
+  if (cc != 1210 || args.type_x != kType || args.ncols_x < 256 || args.ncols_x % 256 != 0 ||
+      args.nrows_x <= 0 || args.nrows_x % 128 != 0 || args.ncols_max < kDsv4StagePairMinRows ||
+      args.ncols_max > kDsv4StageMaxRows || args.ncols_dst <= 0 ||
+      args.ncols_dst % args.ncols_max != 0 ||
+      (args.ncols_dst / args.ncols_max) > args.nchannels_x || args.ncols_y != args.ncols_dst ||
+      args.nrows_dst != args.nrows_x || args.nchannels_x < 64 || args.nchannels_x > 256 ||
+      args.nchannels_y != args.nchannels_x || args.nsamples_x != 1 || args.nsamples_y != 1 ||
+      args.ids_dst == nullptr || args.expert_bounds == nullptr ||
+      !mmq_use_compact_experts(args, kJ)) {
     return cudaErrorInvalidValue;
   }
   const int warp_size = ggml_cuda_info().devices[device].warp_size;

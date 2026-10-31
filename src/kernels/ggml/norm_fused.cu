@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "base/bytes.h"
-#include "kernels/ggml/gemma_norm.h"
+#include "kernels/ggml/norm_fused.h"
 #include "kernels/ggml/launch.h"
 #include "norm.cuh"
 #include "rope.cuh"

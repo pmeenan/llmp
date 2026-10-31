@@ -2188,7 +2188,7 @@ TEST(PlannerPlanTest, PitchedRouteIdsGetACompactCopyByTheirCapability) {
     SCOPED_TRACE(pitched);
     auto implementations = Everything();
     implementations.push_back(
-        Fake("ggml.gemma.route.fused",
+        Fake("ggml.topk_moe.route.fused",
              ex::Capability{.op = ir::Primitive(Op::kRoute), .pitched_output = pitched},
              ir::Primitive(Op::kRoute)));
     implementations.push_back(
@@ -2201,7 +2201,7 @@ TEST(PlannerPlanTest, PitchedRouteIdsGetACompactCopyByTheirCapability) {
     b.Output(route[1]);
     const auto plan = PlanOf(Finish(b), registry);
     const auto names = Names(plan, registry);
-    EXPECT_EQ(std::ranges::count(names, "ggml.gemma.route.fused"), 1);
+    EXPECT_EQ(std::ranges::count(names, "ggml.topk_moe.route.fused"), 1);
     EXPECT_EQ(std::ranges::count(names, "t.cont"), pitched ? 1 : 0);
   }
 }

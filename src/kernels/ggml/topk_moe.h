@@ -3,8 +3,8 @@
 
 // Standalone checked calls to the original pinned GGML Gemma MoE launchers.
 // No graph rewrite, dispatch policy, allocation or completion ownership.
-#ifndef LLMP_KERNELS_GGML_GEMMA_MOE_H_
-#define LLMP_KERNELS_GGML_GEMMA_MOE_H_
+#ifndef LLMP_KERNELS_GGML_TOPK_MOE_H_
+#define LLMP_KERNELS_GGML_TOPK_MOE_H_
 
 #include <cstdint>
 #include <expected>
@@ -77,4 +77,4 @@ std::expected<void, KernelFailure> RunGemmaRouting(LaunchContext& launch, const 
 std::expected<void, KernelFailure> RunGemmaScaledReduction(LaunchContext& launch,
                                                            const GemmaScaledReduction& desc);
 }  // namespace llmp::kernels::ggml
-#endif  // LLMP_KERNELS_GGML_GEMMA_MOE_H_
+#endif  // LLMP_KERNELS_GGML_TOPK_MOE_H_

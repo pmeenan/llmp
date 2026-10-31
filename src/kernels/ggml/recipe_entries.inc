@@ -519,7 +519,7 @@ LLMP_GGML_RECIPE(
     1, ([](ConstNodes n) { return CheckLightningIndexer(n[0]); }),
     ([](LaunchContext& launch, Nodes n) { return LightningIndexer(launch, n[0]); }))
 
-LLMP_GGML_RECIPE("ggml.dsv4_hc_comb", llmp::ir::Primitive(llmp::ir::Op::kHcMix),
+LLMP_GGML_RECIPE("ggml.hc_comb", llmp::ir::Primitive(llmp::ir::Op::kHcMix),
                  "ggml_cuda_op_dsv4_hc_comb: dsv4_hc_comb_f32; upstream launch configuration", 1,
                  ([](ConstNodes n) { return CheckHcComb(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return HcComb(launch, n[0]); }))
@@ -529,12 +529,12 @@ LLMP_GGML_RECIPE(kSinkhornName, llmp::ir::Primitive(llmp::ir::Op::kHcMix),
                  ([](ConstNodes n) { return CheckSinkhorn(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunSinkhorn(launch, n[0]); }))
 
-LLMP_GGML_RECIPE("ggml.dsv4_hc_pre", llmp::ir::Primitive(llmp::ir::Op::kHcPre),
+LLMP_GGML_RECIPE("ggml.hc_pre", llmp::ir::Primitive(llmp::ir::Op::kHcPre),
                  "ggml_cuda_op_dsv4_hc_pre: dsv4_hc_pre_f32; upstream launch configuration", 1,
                  ([](ConstNodes n) { return CheckHcPre(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return HcPre(launch, n[0]); }))
 
-LLMP_GGML_RECIPE("ggml.dsv4_hc_post", llmp::ir::Primitive(llmp::ir::Op::kHcPost),
+LLMP_GGML_RECIPE("ggml.hc_post", llmp::ir::Primitive(llmp::ir::Op::kHcPost),
                  "ggml_cuda_op_dsv4_hc_post: dsv4_hc_post_f32; upstream launch configuration", 1,
                  ([](ConstNodes n) { return CheckHcPost(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return HcPost(launch, n[0]); }))
@@ -557,7 +557,7 @@ LLMP_GGML_RECIPE(
     1, ([](ConstNodes n) { return CheckFlashAttnMma(n[0]); }),
     ([](LaunchContext& launch, Nodes n) { return FlashAttnMma(launch, n[0]); }))
 
-LLMP_GGML_RECIPE("llmp.dsv4.hca_tokentile", llmp::ir::Primitive(llmp::ir::Op::kAttention),
+LLMP_GGML_RECIPE("llmp.mqa.hca_tokentile", llmp::ir::Primitive(llmp::ir::Op::kAttention),
                  "ds4 attention_tokentile_hmma_kernel: four tokens/G8, M32/R32, 16 warps; "
                  "F32 Q rounded to F16, original F32 QK/softmax/PV accumulation and F16 "
                  "probabilities; native F16 ring mirror and original dense causal records",
@@ -1002,12 +1002,12 @@ LLMP_GGML_RECIPE("llmp.vecq", llmp::ir::Primitive(llmp::ir::Op::kMatMul),
                  1, ([](ConstNodes n) { return CheckVecQ(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunVecQ(launch, n[0]); }))
 
-LLMP_GGML_RECIPE("llmp.dsv4.route", llmp::ir::Primitive(llmp::ir::Op::kExpertSort),
+LLMP_GGML_RECIPE(kDsv4RouteName, llmp::ir::Primitive(llmp::ir::Op::kExpertSort),
                  "RouteKernel: a warp a token, sqrt(softplus), top-k by argmax rounds, normalized",
                  1, ([](ConstNodes n) { return CheckDsv4Route(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunDsv4Route(launch, n[0]); }))
 
-LLMP_GGML_RECIPE("llmp.dsv4.combine", llmp::ir::Fused(llmp::ir::FusedKind::kMoeCombine),
+LLMP_GGML_RECIPE(kDsv4CombineName, llmp::ir::Fused(llmp::ir::FusedKind::kMoeCombine),
                  "CombineKernel: four columns a thread, experts in order, then the shared expert",
                  1, ([](ConstNodes n) { return CheckDsv4Combine(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunDsv4Combine(launch, n[0]); }))
@@ -1020,18 +1020,18 @@ LLMP_GGML_RECIPE(
     ([](LaunchContext& launch, Nodes n) { return RunDsv4OrderedReduce(launch, n[0]); }))
 
 LLMP_GGML_RECIPE(
-    "llmp.dsv4.hc_mix", llmp::ir::Primitive(llmp::ir::Op::kHcPre),
+    kDsv4HcMixName, llmp::ir::Primitive(llmp::ir::Op::kHcPre),
     "HC mixing: legacy 64-chunk schedule or generic grid-stride products and sum of squares", 1,
     ([](ConstNodes n) { return CheckDsv4HcMix(n[0]); }),
     ([](LaunchContext& launch, Nodes n) { return RunDsv4HcMix(launch, n[0]); }))
 
-LLMP_GGML_RECIPE("llmp.dsv4.hc_pre", llmp::ir::Primitive(llmp::ir::Op::kHcPre),
+LLMP_GGML_RECIPE(kDsv4HcPreName, llmp::ir::Primitive(llmp::ir::Op::kHcPre),
                  "HC preparation: legacy 1,024-thread schedule or generic output-funded Sinkhorn, "
                  "weighted sum and RMSNorm times the weight",
                  1, ([](ConstNodes n) { return CheckDsv4HcPre(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunDsv4HcPre(launch, n[0]); }))
 
-LLMP_GGML_RECIPE("llmp.dsv4.compress", llmp::ir::Primitive(llmp::ir::Op::kSoftMax),
+LLMP_GGML_RECIPE(kDsv4CompressName, llmp::ir::Primitive(llmp::ir::Op::kSoftMax),
                  "CompressKernel: a block a compressed block, a thread a channel; the rows' "
                  "online softmax and weighted sum",
                  1, ([](ConstNodes n) { return CheckDsv4Compress(n[0]); }),
@@ -1061,7 +1061,7 @@ LLMP_GGML_RECIPE("llmp.selected_mask", llmp::ir::Primitive(llmp::ir::Op::kFill),
                  ([](ConstNodes n) { return CheckSelectedMask(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunSelectedMask(launch, n[0]); }))
 
-LLMP_GGML_RECIPE("llmp.dsv4.lid_topk", llmp::ir::Primitive(llmp::ir::Op::kIndexScore),
+LLMP_GGML_RECIPE(kDsv4LidTopKName, llmp::ir::Primitive(llmp::ir::Op::kIndexScore),
                  "LidScoreKernel<R>: R rows' 64 heads a block on mma.sync F16 (F32 sums), 64 keys "
                  "a step; TopKKernel: a block a row, a radix select, ties to the lower row",
                  1, ([](ConstNodes n) { return CheckDsv4LidTopK(n[0]); }),
@@ -1096,7 +1096,7 @@ LLMP_GGML_RECIPE(
     ([](ConstNodes n) { return CheckCausalMask(n[0]); }),
     ([](LaunchContext& launch, Nodes n) { return RunCausalMask(launch, n[0]); }))
 
-LLMP_GGML_RECIPE("llmp.dsv4.sparse_mask", llmp::ir::Primitive(llmp::ir::Op::kFill),
+LLMP_GGML_RECIPE(kDsv4SparseMaskName, llmp::ir::Primitive(llmp::ir::Op::kFill),
                  "SparseMaskKernel: a block a row, the window's mask copied, -inf, then the "
                  "selected rows 0",
                  1, ([](ConstNodes n) { return CheckDsv4SparseMask(n[0]); }),

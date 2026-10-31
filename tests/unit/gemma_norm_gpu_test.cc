@@ -18,7 +18,7 @@
 #include "base/bytes.h"
 #include "execution/registry.h"
 #include "kernels/ggml/executor.h"
-#include "kernels/ggml/gemma_norm.h"
+#include "kernels/ggml/norm_fused.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/ops.h"

@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef LLMP_KERNELS_GGML_DSV4_OUTA_H_
-#define LLMP_KERNELS_GGML_DSV4_OUTA_H_
+#ifndef LLMP_KERNELS_GGML_OUTA_H_
+#define LLMP_KERNELS_GGML_OUTA_H_
 
 #include <cstdint>
 #include <expected>
@@ -13,9 +13,9 @@
 namespace llmp::kernels::ggml {
 
 class LaunchContext;
-inline constexpr const char* kDsv4OutAName = "llmp.dsv4.outa_prefill";
+inline constexpr const char* kDsv4OutAName = "llmp.mqa.outa_prefill";
 // Experimental: the same, with a coalesced weight repack (identical bytes).
-inline constexpr const char* kDsv4OutAFastPackName = "llmp.dsv4.outa_prefill_fastpack";
+inline constexpr const char* kDsv4OutAFastPackName = "llmp.mqa.outa_prefill_fastpack";
 
 struct Dsv4OutAParams {
   std::int32_t original_context = 0;
@@ -63,4 +63,4 @@ std::expected<void, KernelFailure> RunDsv4OutA(LaunchContext& launch, ggml_tenso
 
 }  // namespace llmp::kernels::ggml
 
-#endif  // LLMP_KERNELS_GGML_DSV4_OUTA_H_
+#endif  // LLMP_KERNELS_GGML_OUTA_H_

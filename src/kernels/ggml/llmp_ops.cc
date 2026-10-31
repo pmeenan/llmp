@@ -17,10 +17,10 @@
 
 #include "cutlass/version.h"
 #include "ggml.h"
-#include "kernels/ggml/dsv4_hc_norm.h"
-#include "kernels/ggml/dsv4_outa.h"
-#include "kernels/ggml/dsv4_qhead.h"
-#include "kernels/ggml/dsv4_weighted_reduce.h"
+#include "kernels/ggml/hc_norm.h"
+#include "kernels/ggml/outa.h"
+#include "kernels/ggml/qhead.h"
+#include "kernels/ggml/weighted_reduce.h"
 #include "kernels/ggml/moe_layout.h"
 #include "kernels/ggml/mxfp8_cutlass.h"
 #include "kernels/ggml/rounded_index_score.h"
@@ -117,16 +117,16 @@ constinit std::array kTagGatedResidualSplit = std::to_array("llmp.image.gated_re
 constinit std::array kTagDupUpAdd = std::to_array("llmp.image.dup_up_add");
 constinit std::array kTagConv1x1 = std::to_array("llmp.image.conv1x1");
 constinit std::array kTagConv2dStrided = std::to_array("llmp.image.conv2d.strided");
-constinit std::array kTagDsv4Route = std::to_array("llmp.dsv4.route");
-constinit std::array kTagDsv4Combine = std::to_array("llmp.dsv4.combine");
-constinit std::array kTagDsv4WeightedReduce = std::to_array("llmp.dsv4.weighted_reduce");
-constinit std::array kTagDsv4QHead = std::to_array("llmp.dsv4.qhead");
-constinit std::array kTagDsv4OutA = std::to_array("llmp.dsv4.outa_prefill");
-constinit std::array kTagDsv4HcNormF16 = std::to_array("llmp.dsv4.hc_norm_f16");
-constinit std::array kTagDsv4F16Copy = std::to_array("llmp.dsv4.f16_copy");
-constinit std::array kTagDsv4HcMix = std::to_array("llmp.dsv4.hc_mix");
-constinit std::array kTagDsv4HcPre = std::to_array("llmp.dsv4.hc_pre");
-constinit std::array kTagDsv4Compress = std::to_array("llmp.dsv4.compress");
+constinit std::array kTagDsv4Route = std::to_array("llmp.moe.sigmoid_route");
+constinit std::array kTagDsv4Combine = std::to_array("llmp.moe.ordered_combine");
+constinit std::array kTagDsv4WeightedReduce = std::to_array("llmp.moe.weighted_reduce");
+constinit std::array kTagDsv4QHead = std::to_array("llmp.mqa.qhead");
+constinit std::array kTagDsv4OutA = std::to_array("llmp.mqa.outa_prefill");
+constinit std::array kTagDsv4HcNormF16 = std::to_array("llmp.hc.norm_f16");
+constinit std::array kTagDsv4F16Copy = std::to_array("llmp.convert.f16_copy");
+constinit std::array kTagDsv4HcMix = std::to_array("llmp.hc.sinkhorn_mix");
+constinit std::array kTagDsv4HcPre = std::to_array("llmp.hc.weighted_pre");
+constinit std::array kTagDsv4Compress = std::to_array("llmp.mqa.compress");
 constinit std::array kTagGdnStep = std::to_array("llmp.gdn.step");
 constinit std::array kTagSinkhorn = std::to_array("llmp.hc.sinkhorn");
 constinit std::array kTagGdnGates = std::to_array("llmp.gdn.gates");
@@ -135,10 +135,10 @@ constinit std::array kTagSelectedMask = std::to_array("llmp.selected_mask");
 constinit std::array kTagSelect = std::to_array("llmp.select");
 constinit std::array kTagPrefixOverwrite = std::to_array("llmp.prefix_overwrite");
 constinit std::array kTagRoundedIndexScore = std::to_array("llmp.rounded_index_score");
-constinit std::array kTagDsv4LidTopK = std::to_array("llmp.dsv4.lid_topk");
+constinit std::array kTagDsv4LidTopK = std::to_array("llmp.mqa.lid_topk");
 constinit std::array kTagCausalMask = std::to_array("llmp.causal.mask");
 constinit std::array kTagFlashAttnOwners = std::to_array("llmp.flash_attn.owner_roots");
-constinit std::array kTagDsv4SparseMask = std::to_array("llmp.dsv4.sparse_mask");
+constinit std::array kTagDsv4SparseMask = std::to_array("llmp.mqa.sparse_mask");
 
 // Where a norm's epsilon sits in op_params: after GGML's custom parameters.
 constexpr std::size_t kEpsOffset = 32;
@@ -3401,7 +3401,7 @@ std::expected<void, KernelFailure> CheckVecQ(const ggml_tensor* node) {
 
 std::expected<void, KernelFailure> CheckDsv4Route(const ggml_tensor* node) {
   if (node == nullptr || LlmpOpOf(node) != LlmpOp::kDsv4Route || !Bound(node)) {
-    return Rejected("not a bound llmp.dsv4.route node");
+    return Rejected("not a bound llmp.moe.sigmoid_route node");
   }
   const ggml_tensor* logits = node->src[0];
   const auto experts = logits == nullptr ? 0 : logits->ne[0];
@@ -3728,7 +3728,7 @@ std::expected<void, KernelFailure> CheckDsv4SparseMask(const ggml_tensor* node) 
       std::cmp_greater(static_cast<std::uint64_t>(node->ne[0]) * static_cast<std::uint64_t>(rows),
                        kInt32Max)) {
     return Rejected(
-        "a window mask F16 [w, rows] and a llmp.dsv4.lid_topk selection or visible counts I32 "
+        "a window mask F16 [w, rows] and a llmp.mqa.lid_topk selection or visible counts I32 "
         "[rows], into F16 [cells + n_kv, rows], cells at least w");
   }
   for (const ggml_tensor* t : {window, rows_of}) {

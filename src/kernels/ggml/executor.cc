@@ -22,7 +22,7 @@
 #include "ggml.h"
 #include "kernels/ggml/attention_f32.h"
 #include "kernels/ggml/conv2d_tiled.h"
-#include "kernels/ggml/dsv4_outa.h"
+#include "kernels/ggml/outa.h"
 #include "kernels/ggml/fattn_owner.h"
 #include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/implementations.h"

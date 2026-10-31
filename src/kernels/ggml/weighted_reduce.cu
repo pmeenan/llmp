@@ -9,7 +9,7 @@
 
 #include "base/bytes.h"
 #include "common.cuh"
-#include "kernels/ggml/dsv4_weighted_reduce.h"
+#include "kernels/ggml/weighted_reduce.h"
 #include "kernels/ggml/launch.h"
 
 namespace llmp::kernels::ggml {

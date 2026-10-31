@@ -1,6 +1,6 @@
 {
   "schema": "llmp-private-numerical-extraction-v1",
-  "status": "the fused own output-A core behind the DeepSeek V4 output-A adapter (dsv4_outa.cu); the complete-plan benchmark's other original products were removed on 2026-10-04 (commit ec8af04 holds them)",
+  "status": "the fused own output-A core behind the DeepSeek V4 output-A adapter (outa.cu); the complete-plan benchmark's other original products were removed on 2026-10-04 (commit ec8af04 holds them)",
   "upstream": {
     "project": "Entrpi/ds4",
     "commit": "76d51ef82a81b70b78e51a3a6ea11946286de976",
@@ -21,7 +21,7 @@
   },
   "verbatim_definitions": [
     {
-      "destination": "dsv4_ds4_product_original.cuh",
+      "destination": "ds4_product_original.cuh",
       "source": "ds4_cuda.cu",
       "sha256": "8d5de76a7aaaf9131ba8f9cf35412863fef88299b39676ea4bcfb07aef7386e3",
       "inclusive_lines": [

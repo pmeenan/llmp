@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "kernels/ggml/dsv4_qhead.h"
+#include "kernels/ggml/qhead.h"
 
 #include <cmath>
 #include <cstddef>

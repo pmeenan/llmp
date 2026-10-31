@@ -48,7 +48,7 @@
 #include "ir/graph.h"
 #include "ir/op.h"
 #include "kernels/ggml/fusion.h"
-#include "kernels/ggml/gemma_norm.h"
+#include "kernels/ggml/norm_fused.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/set_rows_group.h"

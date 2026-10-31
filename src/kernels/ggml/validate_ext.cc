@@ -322,7 +322,7 @@ std::expected<void, KernelFailure> CheckMulMatIdQPair(const ggml_tensor* first,
 
 namespace {
 
-// DeepSeek V4's gate/up expert pair of `type` over a prefill chunk of
+// Gate/up expert pair of `type` over a prefill chunk of
 // kDsv4StagePairMinRows to kDsv4StageMaxRows tokens, packed.
 bool Dsv4ExpertPairOf(const ggml_tensor* first, const ggml_tensor* second, ggml_type type) {
   if (!CheckMulMatIdQPair(first, second)) {
@@ -348,7 +348,20 @@ bool IsMulMatIdQPairIq2Occ2(const ggml_tensor* first, const ggml_tensor* second)
 }
 
 bool IsMulMatIdQPairGluPair(const ggml_tensor* first, const ggml_tensor* second) {
-  return IsMulMatIdQPairIq2Occ2(first, second) || Dsv4ExpertPairOf(first, second, GGML_TYPE_IQ2_XS);
+  if (!CheckMulMatIdQPair(first, second)) {
+    return false;
+  }
+  const auto* weights = first->src[0];
+  const auto* source = first->src[1];
+  const auto* ids = first->src[2];
+  const std::int64_t tokens = source->ne[2];
+  return (weights->type == GGML_TYPE_IQ2_XXS || weights->type == GGML_TYPE_IQ2_XS) &&
+         weights->ne[0] >= 256 && weights->ne[0] % 256 == 0 && weights->ne[1] >= 128 &&
+         weights->ne[1] % 128 == 0 && weights->ne[2] >= 64 && weights->ne[2] <= 256 &&
+         weights->ne[3] == 1 && source->ne[0] == weights->ne[0] && source->ne[1] == 1 &&
+         tokens >= kDsv4StagePairMinRows && tokens <= kDsv4StageMaxRows && source->ne[3] == 1 &&
+         ids->ne[0] >= 1 && ids->ne[0] <= weights->ne[2] && ids->ne[1] == tokens &&
+         ids->ne[2] == 1 && ids->ne[3] == 1 && AllPacked({source, first, second});
 }
 
 float MulMatIdQPairGluLimit(const ggml_tensor* glu) {
@@ -362,16 +375,18 @@ bool MulMatIdQCompactPrequantFits(const ggml_tensor* down, const ggml_tensor* gl
   if (down == nullptr || glu == nullptr || down->op != GGML_OP_MUL_MAT_ID || down->src[1] != glu ||
       down->src[0] == nullptr || down->src[2] == nullptr || glu->src[1] == nullptr ||
       down->src[2] != glu->src[1]->src[2] || down->src[0]->type != GGML_TYPE_Q2_K ||
-      glu->src[1]->src[0] == nullptr || glu->src[1]->src[0]->type != GGML_TYPE_IQ2_XXS) {
+      glu->src[1]->src[0] == nullptr || glu->src[1]->src[0]->type != GGML_TYPE_IQ2_XXS ||
+      !MulMatIdQPairGluFits(glu->src[1], glu->src[0], glu)) {
     // The quantizing write-back is the IQ2_XXS pair's (mul_mat_q_glu.cuh).
     return false;
   }
   const std::int64_t tokens = glu->ne[2];
-  constexpr std::array<std::int64_t, 4> weight_shape{2048, 4096, 256, 1};
-  const std::array<std::int64_t, 4> input_shape{2048, 6, tokens, 1};
   return tokens >= kDsv4StagePairMinRows && tokens <= kDsv4StageMaxRows &&
-         std::ranges::equal(down->src[0]->ne, weight_shape) &&
-         std::ranges::equal(glu->ne, input_shape) && IsF32(glu) && AllPacked({glu, down});
+         down->src[0]->ne[0] >= 256 && down->src[0]->ne[0] % 256 == 0 &&
+         down->src[0]->ne[0] == glu->ne[0] && down->src[0]->ne[1] >= 128 &&
+         down->src[0]->ne[1] % 128 == 0 && down->src[0]->ne[2] == glu->src[1]->src[0]->ne[2] &&
+         down->src[0]->ne[3] == 1 && glu->ne[1] == down->src[2]->ne[0] && glu->ne[2] == tokens &&
+         glu->ne[3] == 1 && IsF32(glu) && AllPacked({glu, down});
 }
 
 bool MulMatQPairDenseFits(const ggml_tensor* a, const ggml_tensor* b) {

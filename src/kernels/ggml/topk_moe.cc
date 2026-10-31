@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "kernels/ggml/gemma_moe.h"
+#include "kernels/ggml/topk_moe.h"
 
 #include <array>
 #include <limits>

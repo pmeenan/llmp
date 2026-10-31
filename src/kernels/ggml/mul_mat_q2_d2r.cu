@@ -30,15 +30,6 @@ struct Draws {
 };
 }  // namespace
 
-bool MulMatIdQ2D2rFits(const LaunchContext& launch, const ggml_tensor* node) {
-  if (!CheckMulMatIdQ2D2r(node)) return false;
-  const auto* w = node->src[0];
-  const auto* x = node->src[1];
-  return ggml_cuda_info().devices[launch.device()].cc == 1210 && w->ne[0] == 2048 &&
-         w->ne[1] == 4096 && w->ne[2] == 256 && x->ne[2] >= kDsv4StageMinRows &&
-         x->ne[2] <= kDsv4StageMaxRows && node->src[2]->ne[0] == 6;
-}
-
 std::expected<std::uint64_t, KernelFailure> PlanMulMatIdQ2D2r(const LaunchContext& launch,
                                                               const ggml_tensor* node) {
   if (auto check = CheckMulMatIdQ2D2r(node); !check) return std::unexpected(check.error());
@@ -63,6 +54,13 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatIdQ2D2r(const LaunchContex
             static_cast<std::uint64_t>(j) * sizeof(block_q8_1_mmq));
   draws.Add(ds4_mmq_q2_K_moe_d2r_scratch_bytes(rows, static_cast<int>(w->ne[2])));
   return draws.bytes;
+}
+
+bool MulMatIdQ2D2rFits(const LaunchContext& launch, const ggml_tensor* node) {
+  if (!PlanMulMatIdQ2D2r(launch, node)) return false;
+  const auto* x = node->src[1];
+  return ggml_cuda_info().devices[launch.device()].cc == 1210 &&
+         x->ne[2] >= kDsv4StageMinRows && x->ne[2] <= kDsv4StageMaxRows;
 }
 
 std::expected<void, KernelFailure> MulMatIdQ2D2r(LaunchContext& launch, ggml_tensor* node) {

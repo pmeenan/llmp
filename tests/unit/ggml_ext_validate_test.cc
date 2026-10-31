@@ -524,7 +524,9 @@ TEST_F(GgmlExtValidateTest, Iq2OccupancyTwoPairsKeepTheMeasuredGeometryAndOrigin
     auto* ids = New(GGML_TYPE_I32, used, rows);
     auto* first = Bound(ggml_mul_mat_id(c(), New(type, k, width, experts), input, ids));
     auto* second = Bound(ggml_mul_mat_id(c(), New(type, k, width, experts), input, ids));
-    Accepted(kg::CheckMulMatIdQPair(first, second));
+    if (k % 256 == 0) {
+      Accepted(kg::CheckMulMatIdQPair(first, second));
+    }
     return std::pair{first, second};
   };
   auto [first, second] = pair(GGML_TYPE_IQ2_XXS, 4096, 2048, 256, 6, 4096);
@@ -555,15 +557,25 @@ TEST_F(GgmlExtValidateTest, Iq2OccupancyTwoPairsKeepTheMeasuredGeometryAndOrigin
   }
   for (const auto& [a, b] : {pair(GGML_TYPE_IQ2_S, 4096, 2048, 256, 6, 4096),
                              pair(GGML_TYPE_IQ3_XXS, 4096, 2048, 256, 6, 4096),
-                             pair(GGML_TYPE_IQ2_XXS, 2048, 2048, 256, 6, 4096),
-                             pair(GGML_TYPE_IQ2_XXS, 4096, 4096, 256, 6, 4096),
-                             pair(GGML_TYPE_IQ2_XXS, 4096, 2048, 128, 6, 4096),
-                             pair(GGML_TYPE_IQ2_XXS, 4096, 2048, 256, 5, 4096),
+                             pair(GGML_TYPE_IQ2_XXS, 3000, 2048, 256, 6, 4096),
+                             pair(GGML_TYPE_IQ2_XXS, 4096, 3000, 256, 6, 4096),
                              pair(GGML_TYPE_IQ2_XXS, 4096, 2048, 256, 6, 255),
                              pair(GGML_TYPE_IQ2_XXS, 4096, 2048, 256, 6, 4097),
-                             pair(GGML_TYPE_IQ2_XXS, 4096, 2048, 256, 6, 4096, false)}) {
+                             pair(GGML_TYPE_IQ2_XXS, 4096, 2048, 256, 6, 4096, false),
+                             pair(GGML_TYPE_IQ2_XXS, 4096, 2048, 32, 6, 4096),
+                             pair(GGML_TYPE_IQ2_XXS, 384, 2048, 256, 6, 4096)}) {
     EXPECT_FALSE(kg::IsMulMatIdQPairIq2Occ2(a, b));
     EXPECT_FALSE(kg::IsMulMatIdQPairGluPair(a, b));
+  }
+  for (const auto& [a, b] : {pair(GGML_TYPE_IQ2_XXS, 4096, 2048, 128, 6, 4096),
+                             pair(GGML_TYPE_IQ2_XXS, 4096, 2048, 256, 5, 4096)}) {
+    EXPECT_FALSE(kg::IsMulMatIdQPairIq2Occ2(a, b));
+    EXPECT_TRUE(kg::IsMulMatIdQPairGluPair(a, b));
+  }
+  {
+    const auto [a, b] = pair(GGML_TYPE_IQ2_XXS, 1024, 512, 64, 4, 4096);
+    EXPECT_FALSE(kg::IsMulMatIdQPairIq2Occ2(a, b));
+    EXPECT_TRUE(kg::IsMulMatIdQPairGluPair(a, b));
   }
   // Padded outputs still satisfy the ordinary pair contract, but they do
   // not enter the fixed packed-output specialization.

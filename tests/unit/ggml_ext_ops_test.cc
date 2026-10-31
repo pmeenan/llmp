@@ -1715,15 +1715,16 @@ TEST_F(GgmlExtOpsTest, RawQ2D2rPreservesItsOwnCapturedProductAndPlansAllScratch)
   d2r_policy.products.d2r_experts = true;
   auto d2r_plan = pl::Plan(step.graph.Clone(), registry, facts, d2r_policy);
   ASSERT_TRUE(d2r_plan);
-  auto fallback = kg::LowerStep({*d2r_plan, step, shape, addresses}, registry, choices);
-  ASSERT_TRUE(fallback.has_value()) << (fallback ? "" : fallback.error().detail);
-  EXPECT_EQ(fallback->plan.steps[0].implementation, kg::kMulMatIdQ);  // unmeasured small shape
-
-  choices.q2_d2r_fits = [](const ggml_tensor*) { return true; };  // explicit generic control
   auto selected = kg::LowerStep({*d2r_plan, step, shape, addresses}, registry, choices);
   ASSERT_TRUE(selected.has_value()) << (selected ? "" : selected.error().detail);
   EXPECT_EQ(selected->plan.steps[0].implementation, kg::kMulMatIdQ2D2r);
 
+  choices.q2_d2r_fits = [](const ggml_tensor*) { return false; };  // explicit rejection falls back to mmq
+  auto fallback = kg::LowerStep({*d2r_plan, step, shape, addresses}, registry, choices);
+  ASSERT_TRUE(fallback.has_value()) << (fallback ? "" : fallback.error().detail);
+  EXPECT_EQ(fallback->plan.steps[0].implementation, kg::kMulMatIdQ);
+
+  choices = kg::DeviceChoicesOf(launch());
   choices.row_invariant = true;
   EXPECT_FALSE(kg::LowerStep({*d2r_plan, step, shape, addresses}, registry, choices)
                    .has_value());  // original verify bound wins
@@ -4314,7 +4315,7 @@ TEST_F(GgmlExtOpsTest, FusedRouteIdsMaterializeBeforeLogicalLayoutReaders) {
   EXPECT_EQ(std::ranges::count_if(plan->steps,
                                   [&](const auto& step) {
                                     return registry->at(step.implementation).name ==
-                                           "ggml.gemma.route.fused";
+                                           "ggml.topk_moe.route.fused";
                                   }),
             1);
   // One shared compact ID root, plus the explicit transposed output's Cont.
@@ -4815,11 +4816,11 @@ TEST_F(GgmlExtOpsTest, TheRegistryDeclaresAndBindsEveryNewImplementation) {
       {"ggml.ssm_conv", llmp::ir::Primitive(llmp::ir::Op::kSsmConv)},
       {"ggml.gated_delta_net", llmp::ir::Primitive(llmp::ir::Op::kGatedDeltaNet)},
       {"ggml.lightning_indexer.wmma", llmp::ir::Primitive(llmp::ir::Op::kIndexScore)},
-      {"ggml.dsv4_hc_comb", llmp::ir::Primitive(llmp::ir::Op::kHcMix)},
-      {"ggml.dsv4_hc_pre", llmp::ir::Primitive(llmp::ir::Op::kHcPre)},
-      {"ggml.dsv4_hc_post", llmp::ir::Primitive(llmp::ir::Op::kHcPost)},
+      {"ggml.hc_comb", llmp::ir::Primitive(llmp::ir::Op::kHcMix)},
+      {"ggml.hc_pre", llmp::ir::Primitive(llmp::ir::Op::kHcPre)},
+      {"ggml.hc_post", llmp::ir::Primitive(llmp::ir::Op::kHcPost)},
       {"ggml.flash_attn_ext.mma", llmp::ir::Primitive(llmp::ir::Op::kAttention)},
-      {"llmp.dsv4.hca_tokentile", llmp::ir::Primitive(llmp::ir::Op::kAttention)},
+      {"llmp.mqa.hca_tokentile", llmp::ir::Primitive(llmp::ir::Op::kAttention)},
       {"ggml.flash_attn_ext.mma_d128", llmp::ir::Primitive(llmp::ir::Op::kAttention)},
   }};
   for (const auto& [name, operation] : expected) {

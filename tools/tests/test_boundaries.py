@@ -255,6 +255,49 @@ class Check(unittest.TestCase):
         self.assertEqual(self.check({f"src/{home}/tuning.cc": sample
                                      for home in ("engine", "execution", "planner")}), [])
 
+    def test_family_names_are_rejected_in_kernel_basenames_and_impl_ids(self):
+        # File basename named for a model family
+        self.assertEqual(self.check({"src/kernels/ggml/dsv4_fast.cu": "int a = 0;\n"}), [
+            "src/kernels/ggml/dsv4_fast.cu: a kernel file named for a model family",
+        ])
+        self.assertEqual(self.check({"src/kernels/ggml/gemma_moe.cc": "int a = 0;\n"}), [
+            "src/kernels/ggml/gemma_moe.cc: a kernel file named for a model family",
+        ])
+        # Implementation ID literal named for a model family
+        self.assertEqual(self.check({"src/kernels/ggml/a.cc": 'const char* s = "ggml.dsv4_hc_comb";\n'}), [
+            'src/kernels/ggml/a.cc:1: names ggml.dsv4_hc_comb, an implementation ID named for a model family',
+        ])
+        self.assertEqual(self.check({"src/kernels/ggml/a.cc": 'const char* s = "llmp.dsv4.route";\n'}), [
+            'src/kernels/ggml/a.cc:1: names llmp.dsv4.route, an implementation ID named for a model family',
+        ])
+        # Generic names pass
+        self.assertEqual(self.check({
+            "src/kernels/ggml/mqa_fast.cu": 'int a = 0;\n',
+            "src/kernels/ggml/a.cc": 'const char* s = "ggml.hc_comb";\n',
+        }), [])
+
+    def test_dimension_literals_and_comparison_rules(self):
+        # Non-allowlist dimension integer literal in generic kernel file
+        self.assertEqual(self.check({"src/kernels/ggml/custom.cc": "int dim = 3072;\n"}), [
+            "src/kernels/ggml/custom.cc:1: uses integer literal 3072, which is not an allowed constant",
+        ])
+        # Allowlist integer literal passes
+        self.assertEqual(self.check({"src/kernels/ggml/custom.cc": "int dim = 256;\n"}), [])
+
+        # Equality comparison against integer literal > 512 in capabilities.cc
+        self.assertEqual(self.check({"src/kernels/ggml/capabilities.cc": "bool f(int w) { return w == 2048; }\n"}), [
+            "src/kernels/ggml/capabilities.cc:1: compares == against integer literal 2048 > 512",
+        ])
+        # Inequality comparison against integer literal > 512 in lower.cc
+        self.assertEqual(self.check({"src/kernels/ggml/lower.cc": "bool f(int w) { return w != 4096; }\n"}), [
+            "src/kernels/ggml/lower.cc:1: compares != against integer literal 4096 > 512",
+        ])
+        # Equality comparison against integer literal <= 512 passes
+        self.assertEqual(self.check({"src/kernels/ggml/capabilities.cc": "bool f(int w) { return w == 256; }\n"}), [])
+
+        # Files in DIMENSION_TABLE_FILES are exempt from literal checking
+        self.assertEqual(self.check({"src/kernels/ggml/measured_ranks.h": "int dim = 3072;\n"}), [])
+
     def test_only_sources_under_src_are_checked(self):
         checked, problems = boundaries.check(self.root, [])
         self.assertEqual((checked, problems), (0, []))

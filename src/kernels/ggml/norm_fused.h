@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef LLMP_KERNELS_GGML_GEMMA_NORM_H_
-#define LLMP_KERNELS_GGML_GEMMA_NORM_H_
+#ifndef LLMP_KERNELS_GGML_NORM_FUSED_H_
+#define LLMP_KERNELS_GGML_NORM_FUSED_H_
 
 #include <expected>
 #include <string_view>
@@ -39,4 +39,4 @@ std::expected<void, KernelFailure> RunGemmaNormRope(LaunchContext& launch, ggml_
 std::expected<void, KernelFailure> RunGemmaNormAdd(LaunchContext& launch, ggml_tensor* norm,
                                                    ggml_tensor* mul, ggml_tensor* add);
 }  // namespace llmp::kernels::ggml
-#endif  // LLMP_KERNELS_GGML_GEMMA_NORM_H_
+#endif  // LLMP_KERNELS_GGML_NORM_FUSED_H_

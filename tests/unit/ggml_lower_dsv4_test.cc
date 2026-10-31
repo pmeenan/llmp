@@ -28,9 +28,9 @@
 #include "ggml.h"
 #include "ir/decompose.h"
 #include "kernels/ggml/capabilities.h"
-#include "kernels/ggml/dsv4_hc_norm.h"
-#include "kernels/ggml/dsv4_outa.h"
-#include "kernels/ggml/dsv4_qhead.h"
+#include "kernels/ggml/hc_norm.h"
+#include "kernels/ggml/outa.h"
+#include "kernels/ggml/qhead.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/lower.h"
 #include "kernels/ggml/plan_step.h"
@@ -2820,7 +2820,7 @@ TEST(GgmlLowerDsv4Test, ClosedLidMaskLowersExactlyTwoNativeHelpersAndFundedIds) 
                       .activation_alignment = 256});
         ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
         ASSERT_EQ(plan->steps.size(), 1U);
-        EXPECT_EQ(registry.at(plan->steps[0].implementation).name, "llmp.dsv4.lid_mask");
+        EXPECT_EQ(registry.at(plan->steps[0].implementation).name, "llmp.mqa.lid_mask");
         ASSERT_EQ(plan->graph.node(plan->steps[0].nodes[0]).key,
                   ir::Fused(ir::FusedKind::kRoundedIndexMask));
         auto lowered = kg::LowerStep({*plan, step, shape, {}, 3072}, registry, Device());

@@ -4,7 +4,7 @@
 #include <cstring>
 #include <limits>
 
-#include "kernels/ggml/gemma_moe.h"
+#include "kernels/ggml/topk_moe.h"
 #include "kernels/ggml/launch.h"
 #include "moe-weighted-reduction.cuh"
 #include "topk-moe.cuh"

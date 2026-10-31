@@ -838,7 +838,7 @@ if(LLMP_CUDA)
                                                llmp_paging_kernels)
   llmp_gpu_gtest(spec_rows_test)
 
-  # DeepSeek V4's fast plan (kernels/ggml/llmp_ops.h, dsv4_fast.cu; D-085's
+  # DeepSeek V4's fast plan (kernels/ggml/llmp_ops.h, mqa_fast.cu; D-085's
   # note): the vector products against GGML's MMVQ, every launch
   # configuration, the routing, combination, hyper-connection pre-mix and
   # compressor against FP64, and what their checks refuse.

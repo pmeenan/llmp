@@ -23,7 +23,7 @@
 #include "base/sha256.h"
 #include "execution/registry.h"
 #include "ggml.h"
-#include "kernels/ggml/dsv4_qhead.h"
+#include "kernels/ggml/qhead.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/tensors.h"

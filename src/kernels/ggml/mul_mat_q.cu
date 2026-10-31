@@ -541,8 +541,10 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatIdQPair(const LaunchContex
   const auto tokens = first->src[1]->ne[2];
   const auto rows = tokens * first->src[2]->ne[0];
   const ggml_type type = first->src[0]->type;
-  const auto before = mmq_compact_expert_capacity(type, 2048, tokens, rows, 256, 128);
-  const auto after = mmq_compact_expert_capacity(type, 2048, tokens, rows, 256, 64);
+  const auto before = mmq_compact_expert_capacity(type, first->src[0]->ne[1], tokens, rows,
+                                                  first->src[0]->ne[2], 128);
+  const auto after = mmq_compact_expert_capacity(type, first->src[0]->ne[1], tokens, rows,
+                                                 first->src[0]->ne[2], 64);
   return ordinary +
          (static_cast<std::uint64_t>(std::max<std::int64_t>(after - before, 0)) * sizeof(int2));
 }

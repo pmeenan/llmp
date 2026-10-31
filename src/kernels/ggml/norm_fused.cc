@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "kernels/ggml/gemma_norm.h"
+#include "kernels/ggml/norm_fused.h"
 
 #include <cmath>
 #include <limits>

@@ -18,7 +18,7 @@
 
 #include "base/bytes.h"
 #include "common.cuh"
-#include "kernels/ggml/dsv4_hc_norm.h"
+#include "kernels/ggml/hc_norm.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/validate_util.h"

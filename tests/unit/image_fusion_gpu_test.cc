@@ -51,7 +51,7 @@
 #include "kernels/ggml/conv2d_tiled.h"
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/executor.h"
-#include "kernels/ggml/gemma_norm.h"
+#include "kernels/ggml/norm_fused.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/step_program.h"
