@@ -5,17 +5,28 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
+#include <numeric>
 #include <string>
+#include <vector>
 
 #include "chat/chat.h"
+#include "chat/jinja.h"
+#include "runtime/prefill.h"
+#include "runtime/prefix_key.h"
+#include "tokenizer/tokenizer.h"
+#include "tokenizer/unicode.h"
+#include "tokenizer_fixtures.h"
 
 namespace {
 namespace rt = llmp::runtime;
 namespace ch = llmp::chat;
+namespace tok = llmp::tokenizer;
 using Clock = std::chrono::steady_clock;
 
 TEST(TurnReuseTest, CheckpointBudgetCountsHeldFilesAndCannotWrap) {
@@ -143,6 +154,561 @@ TEST(TurnReuseTest, StableRendererBoundarySurvivesRemovalOfAssistantReasoning) {
     // adjacent newlines may also merge into another token at this opening.
     EXPECT_EQ(before->text.substr(stable).find("</think>"), std::string::npos);
     EXPECT_NE(after->text.substr(stable).find("</think>"), std::string::npos);
+  }
+}
+
+ch::TokenFacts DeepSeekFacts() {
+  ch::TokenFacts f;
+  f.bos = "<｜begin▁of▁sentence｜>";
+  f.eos = "<｜end▁of▁sentence｜>";
+  f.control = {"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>"};
+  return f;
+}
+
+ch::TokenFacts QwenFacts() {
+  ch::TokenFacts f;
+  f.eos = "<|im_end|>";
+  f.control = {"<|im_start|>", "<|im_end|>", "<|endoftext|>"};
+  return f;
+}
+
+ch::TokenFacts GemmaFacts() {
+  ch::TokenFacts f;
+  f.bos = "<bos>";
+  f.eos = "<eos>";
+  f.control = {"<pad>",
+               "<eos>",
+               "<bos>",
+               "<|tool>",
+               "<tool|>",
+               "<|tool_call>",
+               "<tool_call|>",
+               "<|tool_response>",
+               "<tool_response|>",
+               R"(<|"|>)",
+               "<|think|>",
+               "<|channel>",
+               "<channel|>",
+               "<|turn>",
+               "<turn|>",
+               "<|image|>",
+               "<start_of_turn>",
+               "<end_of_turn>"};
+  return f;
+}
+
+std::string TemplateText(std::string_view name) {
+  std::string dir = llmp::test_support::DataDir();
+  if (dir.empty()) {
+    for (const auto& d : {"tests/unit/data", "../tests/unit/data", "../../tests/unit/data"}) {
+      if (std::filesystem::exists(d)) {
+        dir = d;
+        break;
+      }
+    }
+  }
+  auto text = llmp::test_support::ReadFile(dir + "/chat/templates/" + std::string(name) + ".jinja");
+  if (!text) {
+    llmp::test_support::BadFixture(name);
+  }
+  return *text;
+}
+
+tok::Tokenizer BuildTestTokenizer() {
+  tok::TokenizerSpec spec;
+  char32_t next = 256;
+  for (unsigned b = 0; b < 256; ++b) {
+    const bool printable = (b >= 0x21 && b <= 0x7e) || (b >= 0xa1 && b <= 0xac) || b >= 0xae;
+    std::string text;
+    tok::unicode::AppendUtf8(printable ? static_cast<char32_t>(b) : next++, text);
+    spec.tokens.push_back(text);
+    spec.kinds.push_back(tok::TokenKind::kNormal);
+  }
+  const std::vector<std::string> control_tokens = {"<|im_start|>",
+                                                   "<|im_end|>",
+                                                   "<|endoftext|>",
+                                                   "<think>",
+                                                   "</think>",
+                                                   "<tool_call>",
+                                                   "</tool_call>",
+                                                   "<tool_response>",
+                                                   "</tool_response>",
+                                                   "｜DSML｜",
+                                                   "<｜begin▁of▁sentence｜>",
+                                                   "<｜end▁of▁sentence｜>",
+                                                   "<｜User｜>",
+                                                   "<｜Assistant｜>",
+                                                   "<pad>",
+                                                   "<eos>",
+                                                   "<bos>",
+                                                   "<start_of_turn>",
+                                                   "<end_of_turn>",
+                                                   "<|turn>",
+                                                   "<turn|>",
+                                                   "<|think|>",
+                                                   "<|channel>",
+                                                   "<channel|>",
+                                                   "<|tool>",
+                                                   "<tool|>",
+                                                   "<|tool_call>",
+                                                   "<tool_call|>",
+                                                   "<|tool_response>",
+                                                   "<tool_response|>",
+                                                   R"(<|"|>)"};
+  for (const auto& ct : control_tokens) {
+    spec.tokens.push_back(ct);
+    spec.kinds.push_back(tok::TokenKind::kControl);
+  }
+  spec.split_expressions = {R"([\p{L}\P{L}]+)"};
+  auto t = tok::Tokenizer::Create(std::move(spec));
+  EXPECT_TRUE(t.has_value());
+  return std::move(*t);
+}
+
+TEST(TurnReuseTest, PrefixKeysDomainSeparationAndChainedBlocks) {
+  rt::PrefixDomain domain_a{
+      .artifact_id = "art-1",
+      .plan_id = "plan-1",
+      .caller_scope = "user-1",
+      .conditioning = {{.position = 10, .digest = "cond-1"}},
+  };
+
+  rt::PrefixDomain domain_art = domain_a;
+  domain_art.artifact_id = "art-2";
+
+  rt::PrefixDomain domain_plan = domain_a;
+  domain_plan.plan_id = "plan-2";
+
+  rt::PrefixDomain domain_scope = domain_a;
+  domain_scope.caller_scope = "user-2";
+
+  rt::PrefixDomain domain_cond_pos = domain_a;
+  domain_cond_pos.conditioning[0].position = 20;
+
+  rt::PrefixDomain domain_cond_dig = domain_a;
+  domain_cond_dig.conditioning[0].digest = "cond-2";
+
+  const auto da = rt::ComputePrefixDomainDigest(domain_a);
+  EXPECT_NE(da, rt::ComputePrefixDomainDigest(domain_art));
+  EXPECT_NE(da, rt::ComputePrefixDomainDigest(domain_plan));
+  EXPECT_NE(da, rt::ComputePrefixDomainDigest(domain_scope));
+  EXPECT_EQ(da, rt::ComputePrefixDomainDigest(domain_cond_pos));
+  EXPECT_EQ(da, rt::ComputePrefixDomainDigest(domain_cond_dig));
+
+  std::vector<std::int32_t> tokens(150);
+  for (std::size_t i = 0; i < tokens.size(); ++i) {
+    tokens[i] = static_cast<std::int32_t>(1000 + i);
+  }
+
+  const auto chain_a = rt::ComputePrefixBlockChain(domain_a, tokens);
+  ASSERT_EQ(chain_a.size(), 2U);
+
+  const auto chain_art = rt::ComputePrefixBlockChain(domain_art, tokens);
+  EXPECT_NE(chain_a[0], chain_art[0]);
+  EXPECT_NE(chain_a[1], chain_art[1]);
+
+  const auto chain_plan = rt::ComputePrefixBlockChain(domain_plan, tokens);
+  EXPECT_NE(chain_a[0], chain_plan[0]);
+  EXPECT_NE(chain_a[1], chain_plan[1]);
+
+  const auto chain_scope = rt::ComputePrefixBlockChain(domain_scope, tokens);
+  EXPECT_NE(chain_a[0], chain_scope[0]);
+  EXPECT_NE(chain_a[1], chain_scope[1]);
+
+  const auto chain_cond_pos = rt::ComputePrefixBlockChain(domain_cond_pos, tokens);
+  EXPECT_NE(chain_a[0], chain_cond_pos[0]);
+  EXPECT_NE(chain_a[1], chain_cond_pos[1]);
+
+  const auto chain_cond_dig = rt::ComputePrefixBlockChain(domain_cond_dig, tokens);
+  EXPECT_NE(chain_a[0], chain_cond_dig[0]);
+  EXPECT_NE(chain_a[1], chain_cond_dig[1]);
+
+  rt::PrefixDomain domain_cond_b1 = domain_a;
+  domain_cond_b1.conditioning[0].position = 70;
+  const auto chain_cond_b1 = rt::ComputePrefixBlockChain(domain_cond_b1, tokens);
+  EXPECT_NE(chain_a[0], chain_cond_b1[0]);
+
+  rt::PrefixDomain domain_none = domain_a;
+  domain_none.conditioning.clear();
+  const auto chain_none = rt::ComputePrefixBlockChain(domain_none, tokens);
+  EXPECT_EQ(chain_none[0], chain_cond_b1[0]);
+  EXPECT_NE(chain_none[1], chain_cond_b1[1]);
+
+  const auto k64 = rt::ComputePrefixEndpointKey(domain_a, tokens, 64);
+  EXPECT_EQ(k64.token_count, 64U);
+  EXPECT_EQ(k64.block_index, 0U);
+  EXPECT_EQ(k64.tail_count, 0U);
+  EXPECT_EQ(k64.domain_digest, da);
+  EXPECT_EQ(k64.parent_digest, da);
+  EXPECT_EQ(k64.endpoint_digest, chain_a[0]);
+
+  const auto k128 = rt::ComputePrefixEndpointKey(domain_a, tokens, 128);
+  EXPECT_EQ(k128.token_count, 128U);
+  EXPECT_EQ(k128.block_index, 1U);
+  EXPECT_EQ(k128.tail_count, 0U);
+  EXPECT_EQ(k128.domain_digest, da);
+  EXPECT_EQ(k128.parent_digest, chain_a[0]);
+  EXPECT_EQ(k128.endpoint_digest, chain_a[1]);
+
+  const auto k95 = rt::ComputePrefixEndpointKey(domain_a, tokens, 95);
+  EXPECT_EQ(k95.token_count, 95U);
+  EXPECT_EQ(k95.block_index, 1U);
+  EXPECT_EQ(k95.tail_count, 31U);
+  EXPECT_EQ(k95.domain_digest, da);
+  EXPECT_EQ(k95.parent_digest, chain_a[0]);
+  EXPECT_TRUE(std::equal(tokens.begin() + 64, tokens.begin() + 95, k95.tail_tokens.begin()));
+  for (std::size_t i = 31; i < rt::kPrefixBlockTokens; ++i) {
+    EXPECT_EQ(k95.tail_tokens[i], 0);
+  }
+  EXPECT_NE(k95.endpoint_digest, chain_a[0]);
+  EXPECT_NE(k95.endpoint_digest, chain_a[1]);
+
+  const auto k25 = rt::ComputePrefixEndpointKey(domain_a, tokens, 25);
+  EXPECT_EQ(k25.token_count, 25U);
+  EXPECT_EQ(k25.block_index, 0U);
+  EXPECT_EQ(k25.tail_count, 25U);
+  EXPECT_EQ(k25.domain_digest, da);
+  EXPECT_EQ(k25.parent_digest, da);
+  EXPECT_TRUE(std::equal(tokens.begin(), tokens.begin() + 25, k25.tail_tokens.begin()));
+
+  auto tokens_tail_mod = tokens;
+  tokens_tail_mod[70] += 1;
+  const auto k95_tail_mod = rt::ComputePrefixEndpointKey(domain_a, tokens_tail_mod, 95);
+  EXPECT_NE(k95.endpoint_digest, k95_tail_mod.endpoint_digest);
+
+  auto tokens_after_mod = tokens;
+  tokens_after_mod[110] += 1;
+  const auto k95_after_mod = rt::ComputePrefixEndpointKey(domain_a, tokens_after_mod, 95);
+  EXPECT_EQ(k95, k95_after_mod);
+}
+
+TEST(TurnReuseTest, PrefixBucketTableOneProbePerBlockAndIndependentRetention) {
+  rt::PrefixDomain domain{
+      .artifact_id = "art-table",
+      .plan_id = "plan-table",
+      .caller_scope = "scope-1",
+      .conditioning = {},
+  };
+
+  std::vector<std::int32_t> tokens(256);
+  for (std::size_t i = 0; i < tokens.size(); ++i) {
+    tokens[i] = static_cast<std::int32_t>(500 + i);
+  }
+
+  const auto k64 = rt::ComputePrefixEndpointKey(domain, tokens, 64);
+  const auto k95 = rt::ComputePrefixEndpointKey(domain, tokens, 95);
+  const auto k128 = rt::ComputePrefixEndpointKey(domain, tokens, 128);
+  const auto k150 = rt::ComputePrefixEndpointKey(domain, tokens, 150);
+  const auto k192 = rt::ComputePrefixEndpointKey(domain, tokens, 192);
+
+  rt::PrefixBucketTable table;
+  const auto now = Clock::now();
+  table.Insert(k64, 1001, now);
+  table.Insert(k95, 1002, now);
+  table.Insert(k128, 1003, now);
+  table.Insert(k150, 1004, now);
+  table.Insert(k192, 1005, now);
+  EXPECT_EQ(table.Size(), 5U);
+
+  // Lookup with prompt of length 160: max tokens = 159. Longest match is k150 (mid-block)
+  {
+    auto prompt = std::span(tokens).first(160);
+    auto hit = table.LookupLongest(domain, prompt, now);
+    ASSERT_TRUE(hit.has_value());
+    EXPECT_EQ(hit->key.token_count, 150U);
+    EXPECT_EQ(hit->handle, 1004U);
+    EXPECT_EQ(hit->reuses, 1U);
+    const std::size_t max_probes = (prompt.size() + 63) / 64 + 1;
+    EXPECT_LE(hit->bucket_probes, max_probes);
+    EXPECT_EQ(hit->bucket_probes, 1U);
+  }
+
+  // Lookup again with prompt of length 160 at now + 10s: hit refreshes reuses and last_used
+  const auto hit_time = now + std::chrono::seconds(10);
+  {
+    auto prompt = std::span(tokens).first(160);
+    auto hit = table.LookupLongest(domain, prompt, hit_time);
+    ASSERT_TRUE(hit.has_value());
+    EXPECT_EQ(hit->handle, 1004U);
+    EXPECT_EQ(hit->reuses, 2U);
+  }
+
+  // Lookup with prompt of length 130: max tokens = 129. Longest match is k128 (full block)
+  {
+    auto prompt = std::span(tokens).first(130);
+    auto hit = table.LookupLongest(domain, prompt, now);
+    ASSERT_TRUE(hit.has_value());
+    EXPECT_EQ(hit->key.token_count, 128U);
+    EXPECT_EQ(hit->handle, 1003U);
+    EXPECT_LE(hit->bucket_probes, (prompt.size() + 63) / 64 + 1);
+  }
+
+  // Lookup with prompt of length 70: max tokens = 69. Longest match is k64
+  {
+    auto prompt = std::span(tokens).first(70);
+    auto hit = table.LookupLongest(domain, prompt, now);
+    ASSERT_TRUE(hit.has_value());
+    EXPECT_EQ(hit->key.token_count, 64U);
+    EXPECT_EQ(hit->handle, 1001U);
+  }
+
+  // Lookup with prompt of length 200: max tokens = 199. Longest match is k192
+  {
+    auto prompt = std::span(tokens).first(200);
+    auto hit = table.LookupLongest(domain, prompt, now);
+    ASSERT_TRUE(hit.has_value());
+    EXPECT_EQ(hit->key.token_count, 192U);
+    EXPECT_EQ(hit->handle, 1005U);
+  }
+
+  // Test independent retention:
+  // k128 is still valid right before the 168h retention window ends
+  const auto before_expire = now + rt::kTurnCheckpointRetention - std::chrono::seconds(1);
+  {
+    auto hit = table.LookupLongest(domain, std::span(tokens).first(130), before_expire);
+    ASSERT_TRUE(hit.has_value());
+    EXPECT_EQ(hit->key.token_count, 128U);
+  }
+
+  // At now + 168h + 1s:
+  // k64 has expired (last used at now).
+  // But k150 was refreshed at now + 10s, so it is STILL valid!
+  const auto after_k64_expire = now + rt::kTurnCheckpointRetention + std::chrono::seconds(1);
+  {
+    auto hit_k64 = table.LookupLongest(domain, std::span(tokens).first(70), after_k64_expire);
+    EXPECT_FALSE(hit_k64.has_value());
+
+    auto hit_k150 = table.LookupLongest(domain, std::span(tokens).first(160), after_k64_expire);
+    ASSERT_TRUE(hit_k150.has_value());
+    EXPECT_EQ(hit_k150->key.token_count, 150U);
+  }
+
+  // At after_k64_expire + 168h + 1s: k150 has expired too
+  const auto after_k150_expire =
+      after_k64_expire + rt::kTurnCheckpointRetention + std::chrono::seconds(1);
+  {
+    auto hit_k150 = table.LookupLongest(domain, std::span(tokens).first(160), after_k150_expire);
+    EXPECT_FALSE(hit_k150.has_value());
+  }
+}
+
+TEST(TurnReuseTest, SharedPrefixTransfersDeduplicatesConcurrentWaiters) {
+  rt::SharedPrefixTransfers transfers;
+  EXPECT_EQ(transfers.ActiveTransfers(), 0U);
+
+  const llmp::base::Xxh3Digest d1 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+  const llmp::base::Xxh3Digest d2 = {9, 9, 9, 9, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+
+  auto a1 = transfers.Acquire(d1);
+  EXPECT_TRUE(a1.is_leader);
+  EXPECT_GT(a1.ticket_id, 0U);
+  EXPECT_EQ(transfers.ActiveTransfers(), 1U);
+  EXPECT_EQ(transfers.WaitersOn(a1.ticket_id), 0U);
+
+  auto a2 = transfers.Acquire(d1);
+  EXPECT_FALSE(a2.is_leader);
+  EXPECT_EQ(a2.ticket_id, a1.ticket_id);
+  EXPECT_EQ(transfers.ActiveTransfers(), 1U);
+  EXPECT_EQ(transfers.WaitersOn(a1.ticket_id), 1U);
+
+  auto a3 = transfers.Acquire(d1);
+  EXPECT_FALSE(a3.is_leader);
+  EXPECT_EQ(a3.ticket_id, a1.ticket_id);
+  EXPECT_EQ(transfers.ActiveTransfers(), 1U);
+  EXPECT_EQ(transfers.WaitersOn(a1.ticket_id), 2U);
+
+  auto b1 = transfers.Acquire(d2);
+  EXPECT_TRUE(b1.is_leader);
+  EXPECT_NE(b1.ticket_id, a1.ticket_id);
+  EXPECT_EQ(transfers.ActiveTransfers(), 2U);
+
+  EXPECT_TRUE(transfers.Complete(a1.ticket_id, true));
+  EXPECT_EQ(transfers.ActiveTransfers(), 1U);
+
+  auto a4 = transfers.Acquire(d1);
+  EXPECT_TRUE(a4.is_leader);
+  EXPECT_NE(a4.ticket_id, a1.ticket_id);
+  EXPECT_EQ(transfers.ActiveTransfers(), 2U);
+
+  EXPECT_TRUE(transfers.Complete(b1.ticket_id, true));
+  EXPECT_TRUE(transfers.Complete(a4.ticket_id, false));
+  EXPECT_EQ(transfers.ActiveTransfers(), 0U);
+
+  EXPECT_FALSE(transfers.Complete(99999, false));
+}
+
+TEST(TurnReuseTest, DiscoverMessagePrefixAndReplyDivergenceBoundaries) {
+  const tok::Tokenizer tokenizer = BuildTestTokenizer();
+
+  const struct TemplateCase {
+    std::string name;
+    ch::TokenFacts facts;
+  } cases[] = {
+      {"qwen3.8", QwenFacts()},
+      {"deepseek-v4-0731", DeepSeekFacts()},
+      {"gemma-4", GemmaFacts()},
+  };
+
+  const rt::PrefixDomain domain{
+      .artifact_id = "test-art-boundary",
+      .plan_id = "test-plan-boundary",
+      .caller_scope = "user-boundary",
+      .conditioning = {},
+  };
+
+  for (const auto& c : cases) {
+    auto chat_template = ch::ChatTemplate::ForText(TemplateText(c.name), c.facts);
+    ASSERT_TRUE(chat_template.has_value()) << chat_template.error();
+    ASSERT_EQ(chat_template->how(), ch::ChatTemplate::How::kNativeByHash) << c.name;
+
+    ch::Conversation conv;
+    conv.messages.push_back({.role = ch::Role::kUser, .content = "Hello there!"});
+    conv.messages.push_back(
+        {.role = ch::Role::kAssistant, .content = "Greetings! How may I help?"});
+    conv.messages.push_back({.role = ch::Role::kUser, .content = "What is 2 + 2?"});
+    conv.messages.push_back({.role = ch::Role::kAssistant, .content = "2 + 2 is 4."});
+    conv.messages.push_back({.role = ch::Role::kUser, .content = "Thank you!"});
+
+    conv.add_generation_prompt = true;
+    auto full_rendered = chat_template->Render(conv);
+    ASSERT_TRUE(full_rendered.has_value()) << full_rendered.error().ToString();
+
+    std::vector<tok::TokenId> full_tokens;
+    auto enc =
+        tokenizer.EncodeMarked(full_rendered->text, full_rendered->specials, {}, full_tokens);
+    ASSERT_TRUE(enc.has_value()) << enc.error().ToString();
+    ASSERT_GT(full_tokens.size(), 10U);
+
+    auto boundaries =
+        rt::DiscoverMessagePrefixBoundaries(domain, conv, *chat_template, tokenizer, full_tokens);
+    ASSERT_TRUE(boundaries.has_value()) << boundaries.error();
+    EXPECT_FALSE(boundaries->empty()) << c.name;
+
+    for (const auto& b : *boundaries) {
+      EXPECT_GT(b.token_count, 0U);
+      EXPECT_LT(b.token_count, full_tokens.size());
+      EXPECT_LE(b.message_count, conv.messages.size());
+      EXPECT_EQ(rt::CommonPrefix(std::span(full_tokens).first(b.token_count), full_tokens),
+                b.token_count);
+      EXPECT_EQ(b.key.token_count, b.token_count);
+    }
+
+    ch::Conversation turn1;
+    turn1.messages.push_back({.role = ch::Role::kUser, .content = "Hello there!"});
+    turn1.messages.push_back(
+        {.role = ch::Role::kAssistant, .content = "Greetings! How may I help?"});
+    turn1.add_generation_prompt = false;
+
+    auto turn1_rendered = chat_template->Render(turn1);
+    ASSERT_TRUE(turn1_rendered.has_value()) << turn1_rendered.error().ToString();
+    std::vector<tok::TokenId> turn1_tokens;
+    ASSERT_TRUE(
+        tokenizer.EncodeMarked(turn1_rendered->text, turn1_rendered->specials, {}, turn1_tokens)
+            .has_value());
+
+    auto div_exact =
+        rt::DiscoverReplyDivergenceBoundary(turn1, *chat_template, tokenizer, turn1_tokens);
+    ASSERT_TRUE(div_exact.has_value()) << div_exact.error();
+    EXPECT_EQ(div_exact->open_turn_tokens, turn1_tokens.size());
+    EXPECT_FALSE(div_exact->diverges_from_open_turn) << c.name;
+    EXPECT_EQ(div_exact->next_turn_stable_tokens, turn1_tokens.size());
+
+    std::vector<tok::TokenId> divergent_tokens = turn1_tokens;
+    divergent_tokens.push_back(99999);
+    auto div_mismatch =
+        rt::DiscoverReplyDivergenceBoundary(turn1, *chat_template, tokenizer, divergent_tokens);
+    ASSERT_TRUE(div_mismatch.has_value()) << div_mismatch.error();
+    EXPECT_EQ(div_mismatch->open_turn_tokens, divergent_tokens.size());
+    EXPECT_TRUE(div_mismatch->diverges_from_open_turn) << c.name;
+    EXPECT_EQ(div_mismatch->next_turn_stable_tokens, turn1_tokens.size());
+  }
+}
+
+TEST(TurnReuseTest, PredictAndVerifyPrefillHitLaunchesMatchesRunPrefillChunks) {
+  const auto run_chunks = [](std::uint32_t from, std::uint32_t end, std::uint32_t rows) {
+    std::uint32_t count = 0;
+    const auto chunk = [&](std::uint32_t, std::uint32_t) -> std::expected<void, std::string> {
+      ++count;
+      return {};
+    };
+    auto r = rt::RunPrefillChunks(from, end, rows, chunk, {});
+    EXPECT_TRUE(r.has_value());
+    return count;
+  };
+
+  {
+    const std::uint32_t chunk_rows = 512;
+    const std::uint32_t from = 0;
+    const std::uint32_t end = 1300;
+    const std::uint32_t actual = run_chunks(from, end, chunk_rows);
+    const std::uint32_t predicted = rt::PredictPrefillLaunches(from, end, chunk_rows);
+    EXPECT_EQ(predicted, actual);
+    EXPECT_EQ(predicted, 3U);
+
+    auto check = rt::VerifyPrefillHitLaunches(end, from, chunk_rows, actual);
+    EXPECT_TRUE(check.matched);
+    EXPECT_EQ(check.predicted_launches, actual);
+    EXPECT_EQ(check.observed_launches, actual);
+  }
+
+  {
+    const std::uint32_t chunk_rows = 2048;
+    const std::uint32_t from = 0;
+    const std::uint32_t end = 1500;
+    const std::uint32_t actual = run_chunks(from, end, chunk_rows);
+    const std::uint32_t predicted = rt::PredictPrefillLaunches(from, end, chunk_rows);
+    EXPECT_EQ(predicted, actual);
+    EXPECT_EQ(predicted, 2U);
+
+    auto check = rt::VerifyPrefillHitLaunches(end, from, chunk_rows, actual);
+    EXPECT_TRUE(check.matched);
+  }
+
+  {
+    const std::uint32_t chunk_rows = 2048;
+    const std::uint32_t from = 3;
+    const std::uint32_t end = 4100;
+    const std::uint32_t actual = run_chunks(from, end, chunk_rows);
+    const std::uint32_t predicted = rt::PredictPrefillLaunches(from, end, chunk_rows);
+    EXPECT_EQ(predicted, actual);
+    EXPECT_EQ(predicted, 3U);
+
+    auto check = rt::VerifyPrefillHitLaunches(end, from, chunk_rows, actual);
+    EXPECT_TRUE(check.matched);
+  }
+
+  {
+    const std::uint32_t prompt_tokens = 2500;
+    const std::uint32_t reused_tokens = 1000;
+    const std::uint32_t chunk_rows = 1024;
+    const std::uint32_t actual = run_chunks(reused_tokens, prompt_tokens, chunk_rows);
+    const std::uint32_t predicted =
+        rt::PredictPrefillLaunches(reused_tokens, prompt_tokens, chunk_rows);
+    EXPECT_EQ(predicted, actual);
+
+    auto check = rt::VerifyPrefillHitLaunches(prompt_tokens, reused_tokens, chunk_rows, actual);
+    EXPECT_TRUE(check.matched);
+    EXPECT_EQ(check.predicted_launches, actual);
+  }
+
+  {
+    const std::uint32_t prompt_tokens = 1000;
+    const std::uint32_t reused_tokens = 1000;
+    const std::uint32_t chunk_rows = 512;
+    const std::uint32_t predicted =
+        rt::PredictPrefillLaunches(reused_tokens, prompt_tokens, chunk_rows);
+    EXPECT_EQ(predicted, 0U);
+
+    auto check = rt::VerifyPrefillHitLaunches(prompt_tokens, reused_tokens, chunk_rows, 0);
+    EXPECT_TRUE(check.matched);
+    EXPECT_EQ(check.predicted_launches, 0U);
+  }
+
+  {
+    auto check = rt::VerifyPrefillHitLaunches(1300, 0, 512, 99);
+    EXPECT_FALSE(check.matched);
+    EXPECT_EQ(check.predicted_launches, 3U);
+    EXPECT_EQ(check.observed_launches, 99U);
   }
 }
 

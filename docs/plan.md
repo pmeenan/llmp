@@ -1268,7 +1268,8 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
       ([assessment](deepinfer-assessment.md#7-shared-prefix-cache-generic-over-state-contracts)).
       Keys and boundaries follow
       [Flare](flare-assessment.md#4-prefix-keys-and-boundaries-minimal-prefix-reuse)
-      (owner, 2026-10-20): chained 128-bit hashes over 64-token blocks,
+      (owner, 2026-10-20; implemented 2026-10-31, [protocol and tests](experiments/m35-prefix-keys-boundaries/README.md)):
+      chained 128-bit hashes over 64-token blocks,
       independent of any contract's block grain and domain-separated by
       D-055's whole identity above, not model identity alone as in Flare;
       mid-block endpoints keyed exactly (parent digest,
@@ -1305,7 +1306,8 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
       with different marker strings, first differing position; no
       per-template rule), the state there is checkpointed (recurrent and
       window state only, with views of the KV), and the tokens of the
-      model's own reply are retained with the continuation. Moving volatile
+      model's own reply are retained with the continuation
+      ([protocol and tests](experiments/m35-prefix-keys-boundaries/README.md)). Moving volatile
       per-session blocks (date, folder) to the end of a system prompt is
       considered only if the byte-stability measurement above shows they
       cause the misses; it changes what the model reads, so an opt-in

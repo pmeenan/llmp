@@ -51,4 +51,33 @@ std::expected<PrefillRun, std::string> RunPrefillChunks(std::uint32_t from, std:
   return run;
 }
 
+std::uint32_t PredictPrefillLaunches(std::uint32_t from, std::uint32_t end, std::uint32_t rows) {
+  if (rows == 0 || from >= end) {
+    return 0;
+  }
+  std::uint32_t at = from;
+  std::uint32_t count = 0;
+  while (at < end) {
+    const std::uint32_t n = PrefillRows(end - at, rows);
+    if (n == 0) {
+      break;
+    }
+    at += n;
+    ++count;
+  }
+  return count;
+}
+
+PrefillHitCheck VerifyPrefillHitLaunches(std::uint32_t prompt_tokens, std::uint32_t reused_tokens,
+                                         std::uint32_t chunk_rows,
+                                         std::uint32_t observed_launches) {
+  const std::uint32_t from = std::min(reused_tokens, prompt_tokens);
+  const std::uint32_t predicted = PredictPrefillLaunches(from, prompt_tokens, chunk_rows);
+  return PrefillHitCheck{
+      .predicted_launches = predicted,
+      .observed_launches = observed_launches,
+      .matched = (predicted == observed_launches),
+  };
+}
+
 }  // namespace llmp::runtime

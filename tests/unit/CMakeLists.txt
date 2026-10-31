@@ -455,8 +455,9 @@ llmp_gtest(tool_grammar_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(chat_test chat_test.cc)
 add_executable(turn_reuse_test turn_reuse_test.cc)
-target_link_libraries(turn_reuse_test PRIVATE llmp_runtime llmp_chat)
-llmp_gtest(turn_reuse_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+target_link_libraries(turn_reuse_test PRIVATE llmp_runtime llmp_chat llmp_tokenizer llmp_base)
+llmp_gtest(turn_reuse_test TEST_PREFIX unit. PROPERTIES LABELS unit
+           ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
 target_link_libraries(chat_test PRIVATE llmp_chat llmp_json llmp_base)
 llmp_gtest(chat_test TEST_PREFIX unit. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")

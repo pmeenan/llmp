@@ -20,12 +20,12 @@ add_library(llmp_runtime STATIC runtime.cc commands.cc http.cc api.cc api_server
                                   calibration.cc cohort_capacity.cc
                                   completion_tokens.cc component_admission.cc numerical_evidence.cc hang_ladder.cc intake_limits.cc
                                   kept_record.cc memory_guard.cc model_settings.cc stored_binding_bound.cc image_stage.cc
-                                  memory_policy.cc prefill.cc pressure_trim.cc state_keeper.cc swap_room.cc
+                                  memory_policy.cc prefix_key.cc prefill.cc pressure_trim.cc state_keeper.cc swap_room.cc
                                   watchdog.cc)
 target_include_directories(llmp_runtime PUBLIC "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(llmp_runtime PUBLIC llmp_artifact llmp_chat llmp_config llmp_platform
+target_link_libraries(llmp_runtime PUBLIC llmp_artifact llmp_base llmp_chat llmp_config llmp_platform
                                             llmp_tokenizer
-                      PRIVATE llmp_base llmp_build_info llmp_report llmp_device_probe llmp_model
+                      PRIVATE llmp_build_info llmp_report llmp_device_probe llmp_model
                               llmp_json llmp_sampling llmp_spec llmp_components llmp_planner llmp_scheduler llmp_warnings)
 
 # An LLM's conversations over the engine core (serving.h's Llm, llm.cc) and

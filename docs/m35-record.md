@@ -808,6 +808,16 @@ SHA-256 `ffed8fa3dfd360212c41c357203ecd3fb83ac97b8d7d908dd636a60071bb1e3a`):
     pass across peaked, uniform, identical ($q=p$, 100% acceptance), and truncated distributions.
   - All 34 tests in `sampling_test` pass.
 
+## Prefix keys, message-prefix and differential reply boundaries, and prefill hit verification (2026-10-31)
+
+Implemented the shared prefix key and boundary infrastructure from `docs/plan.md` ("Shared prefix cache, generic over state contracts, if prompts share prefixes", lines 1266–1305), `docs/flare-assessment.md` §4 & §11, and `docs/locals-assessment.md` §3 ([details](experiments/m35-prefix-keys-boundaries/README.md), prospective protocol `/tmp/protocol-m35-prefix-keys-boundaries.md`, SHA-256 `167152658f9459fdc0dd38568147cde24a812a98d90957fc358293b5092eb723`):
+- `PrefixDomain` (`src/runtime/prefix_key.h`, `src/runtime/prefix_key.cc`): domain-separated by D-055's full identity (`artifact_id`, `plan_id`, `caller_scope`, and sorted positional `ConditioningInput` entries), hashing into 64-token chained XXH3 blocks (`kPrefixBlockTokens = 64`) and exact full-block (`tail_count = 0`) and mid-block (`tail_count = r`) `PrefixEndpointKey` representations.
+- `PrefixBucketTable`: indexes endpoints into per-block buckets keyed by `endpoint_digest` (full blocks) or `parent_digest` (mid-block tails), providing longest matching prefix resolution in $\le \lceil L / 64 \rceil + 1$ bucket probes with hit-only `last_used` and `reuses` refresh under independent 168h retention ($T_{\text{prefix}}$).
+- `SharedPrefixTransfers`: coordinates concurrent restoration of identical prefix endpoints with leader/follower deduplication (`TransferAcquire{.ticket_id, .is_leader}`).
+- Boundary discovery: `DiscoverMessagePrefixBoundaries` identifies valid message boundaries by testing strict token prefix inclusion against full prompt tokenization; `DiscoverReplyDivergenceBoundary` detects reply divergence without per-template rules via differential rendering using synthetic user markers (`__llmp_diff_marker_alpha__` vs `__llmp_diff_marker_beta__`).
+- Prefill-launch predictor & hit verification (`src/runtime/prefill.h`, `src/runtime/prefill.cc`): `PredictPrefillLaunches` steps `PrefillRows` matching `RunPrefillChunks` exact 8-row tile rules from 1024 rows; `VerifyPrefillHitLaunches` compares predicted vs observed prefill launches.
+- Verified natively on `spark` (`spark-c4e2`) across Qwen 3.8, DeepSeek V4, and Gemma 4 in `tests/unit/turn_reuse_test.cc`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

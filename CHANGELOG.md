@@ -24,6 +24,16 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Chained 128-bit XXH3 prefix keys over 64-token blocks domain-separated by
+  D-055's full identity (`PrefixDomain`), per-block bucket index
+  (`PrefixBucketTable`) with independent 168h retention (`T_prefix`) and
+  `ceil(L / 64) + 1` probe bound, concurrent transfer deduplication
+  (`SharedPrefixTransfers`), renderer-agnostic message-prefix and differential
+  reply divergence discovery (`DiscoverMessagePrefixBoundaries`,
+  `DiscoverReplyDivergenceBoundary`), and prefill launch prediction and hit
+  verification (`PredictPrefillLaunches`, `VerifyPrefillHitLaunches`)
+  ([evidence](docs/experiments/m35-prefix-keys-boundaries/README.md)).
+
 - Sampled speculation with drafter distribution `q` (`SampleDraft`,
   `VerifySampledDraft`), per-source acceptance profile (`AcceptanceProfile`)
   and causal-prefix confidence admission (`AdmitCausalConfidence`), and

@@ -93,6 +93,19 @@ std::expected<PrefillRun, std::string> RunPrefillChunks(std::uint32_t from, std:
                                                         const PrefillChunk& chunk,
                                                         const PrefillGoOn& go_on);
 
+// Predicts the exact number of prefill chunk launches RunPrefillChunks will
+// execute for positions [from, end) with max chunk `rows`.
+std::uint32_t PredictPrefillLaunches(std::uint32_t from, std::uint32_t end, std::uint32_t rows);
+
+struct PrefillHitCheck {
+  std::uint32_t predicted_launches = 0;
+  std::uint32_t observed_launches = 0;
+  bool matched = false;
+};
+
+PrefillHitCheck VerifyPrefillHitLaunches(std::uint32_t prompt_tokens, std::uint32_t reused_tokens,
+                                         std::uint32_t chunk_rows, std::uint32_t observed_launches);
+
 }  // namespace llmp::runtime
 
 #endif  // LLMP_RUNTIME_PREFILL_H_
