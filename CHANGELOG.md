@@ -24,6 +24,18 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Repeated Setup graph construction and selection cost reduction
+  (`src/runtime/component_build.cc`, `src/ir/infer.{h,cc}`, `src/engine/component_source.{h,cc}`,
+  `src/planner/placement.{h,cc}`, `src/planner/plan.{h,cc}`, `src/kernels/common/step_program.h`,
+  `src/engine/graph_plan.cc`, `src/kernels/ggml/lower.cc`, `src/engine/model_runner.{h,cc}`):
+  replaced drafter setup graph construction loop in `PrepareComponentPlacement` with a single
+  `VisitWeightBindings` traversal, reused `ir::InferenceCache` across consecutive setup probe
+  builds via `SharedCompilerAllowance` with $O(1)$ generation-counter resets, assigned disjoint
+  activation offsets in $O(N)$ without `FitIntervals` when bounded by the running activation
+  floor (`skip_if_disjoint_at_most`), and reused physical placement across second-call unmodified
+  schedules in `Lowering::PlacePhysical`, completing T96 transfer on the component engine
+  ([evidence](docs/experiments/m35-setup-graph-reuse/README.md)).
+
 - Anthropic Messages API surface and Claude Code client profile on the runtime
   front door: `POST /v1/messages` with non-streaming and SSE streaming, system
   string/blocks handling, standalone attribution block stripping, `tool_use` and

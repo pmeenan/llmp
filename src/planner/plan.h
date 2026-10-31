@@ -118,6 +118,9 @@ struct PlanOptions {
   // Report-only identities supplied by the actual component source, never
   // inspected by selection/qualification or parsed as policy permission.
   base::Sha256Digest observed_bound_model{}, observed_model_spec{};
+  // An optional floor when measuring, allowing fast disjoint placement if
+  // disjoint extent <= floor without increasing the running high-water mark.
+  std::uint64_t measuring_activation_floor = 0;
 };
 
 struct StepPlan {

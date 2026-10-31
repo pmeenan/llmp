@@ -92,11 +92,14 @@ std::expected<Fit, std::string> FitIntervals(std::span<const Interval> intervals
 // prologue results the rest reads, its invariant inputs): each lives the
 // whole step, from before its first step to after its last, shared with
 // nothing.
+// If `skip_if_disjoint_at_most > 0` and the sum of all placed root extents
+// does not exceed it, consecutive disjoint offsets are assigned in O(N).
 std::expected<Placement, std::string> PlaceActivations(
     const ir::Graph& graph, std::span<const Selected> steps, std::span<const Region> regions,
     std::span<const ir::TensorId> staged, std::uint64_t alignment = 256,
     const RootBytesOf& written = {}, const RootWithin& within = {},
-    std::span<const ir::TensorId> preserved = {}, const PhysicalStorage* physical = nullptr);
+    std::span<const ir::TensorId> preserved = {}, const PhysicalStorage* physical = nullptr,
+    std::uint64_t skip_if_disjoint_at_most = 0);
 
 }  // namespace llmp::planner
 

@@ -5378,6 +5378,54 @@ TEST(PlannerPlacementTest, PhysicalContractOmitsProofStorageAndRejectsUnfundedRe
   EXPECT_EQ(invalid.error(), "a physical read names an absent materialization");
 }
 
+TEST(PlannerPlacementTest, SkipIfDisjointAtMostAssignsDisjointOffsetsWhenWithinFloor) {
+  ir::Builder b;
+  const auto x = b.Input(F32({64, 4}));
+  const auto y = b.Input(F32({32, 4}));
+  const auto z = b.Add(x, b.Repeat(y, ir::ShapeOf({64, 4})));
+  b.Output(z);
+  const auto graph = Finish(b);
+
+  std::vector<Selected> steps;
+  for (std::uint32_t i = 0; i < graph.nodes().size(); ++i)
+    if (!LaunchesNothing(graph.nodes()[i].key)) steps.push_back({.nodes = {ir::NodeId{i}}});
+  const std::array staged{x, y};
+
+  auto base = PlaceActivations(graph, steps, {}, staged);
+  ASSERT_TRUE(base) << base.error();
+
+  std::uint64_t disjoint_sum = 0;
+  for (const auto& [tid, _] : base->offsets) {
+    auto bytes = RootBytes(graph.tensor(tid));
+    ASSERT_TRUE(bytes);
+    disjoint_sum += (*bytes + 255) / 256 * 256;
+  }
+  EXPECT_GT(disjoint_sum, 0U);
+
+  // When skip_if_disjoint_at_most >= disjoint_sum: fast-path disjoint placement
+  auto fast = PlaceActivations(graph, steps, {}, staged, 256, {}, {}, {}, nullptr, disjoint_sum);
+  ASSERT_TRUE(fast) << fast.error();
+  EXPECT_EQ(fast->extent, disjoint_sum);
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> intervals;
+  for (const auto& [tid, off] : fast->offsets) {
+    EXPECT_EQ(off % 256, 0U);
+    auto bytes = RootBytes(graph.tensor(tid));
+    ASSERT_TRUE(bytes);
+    intervals.push_back({off, off + (*bytes + 255) / 256 * 256});
+  }
+  std::ranges::sort(intervals);
+  for (std::size_t i = 1; i < intervals.size(); ++i) {
+    EXPECT_GE(intervals[i].first, intervals[i - 1].second);
+  }
+
+  // When skip_if_disjoint_at_most < disjoint_sum: runs FitIntervals and matches base
+  auto fitted =
+      PlaceActivations(graph, steps, {}, staged, 256, {}, {}, {}, nullptr, disjoint_sum - 1);
+  ASSERT_TRUE(fitted) << fitted.error();
+  EXPECT_EQ(fitted->extent, base->extent);
+  EXPECT_EQ(fitted->offsets, base->offsets);
+}
+
 TEST(PlannerPatternCoverageTest, SplitGatedResidualRequiresTanhAndPrivateIntermediates) {
   const auto registry =
       Registry({Fake("test.split", Any(ir::Fused(FusedKind::kGatedResidualSplit)))});

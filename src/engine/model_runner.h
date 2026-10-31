@@ -594,7 +594,8 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   void NormalizeKeyShape(const planner::StepShape& shape, planner::StepShape& into) const;
   Status FillKey(const planner::StepShape& shape, planner::PlanKey& key,
                  bool fixed_capacity = false) const;
-  kernels::Addresses AddressesFor(const planner::StepShape& shape, bool measuring) const;
+  kernels::Addresses AddressesFor(const planner::StepShape& shape, bool measuring,
+                                  std::uint64_t measuring_activation_floor = 0) const;
   std::expected<void, std::string> CheckShape(const planner::StepShape& shape) const;
   // A plan found, or built, bound, checked and cached.
   std::expected<Plans::Entry*, std::string> Planned(const planner::StepShape& shape);

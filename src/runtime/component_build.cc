@@ -270,45 +270,35 @@ std::expected<PreparedPlacement, std::string> PrepareComponentPlacement(
     }
   }
   // The stored target's maps came from its validated component roles
-  // above; only a speculating model builds the setup graphs, to place its
+  // above; only a speculating model traverses weight bindings to place its
   // drafter's weights.
   if (draft_artifact != nullptr) {
-    for (const planner::StepShape& s : setup) {
-      auto step = components::BuildStep(hold.spec, s.stage, s,
-                                        {.tensors = hold.tables.at(s.stage),
-                                         .state = &hold.layouts.at(s.stage),
-                                         .stages = hold.stages,
-                                         .artifacts = hold.tables},
-                                        {.narrow = true, .rounded_index_mask = indexed_masks});
-      if (!step) return Error(step.error());
-      for (const components::StepWeight& weight : step->weights) {
-        // A stored target's weights are placed above from its validated
-        // roles. A target-stage step also binds the drafter's weights (the
-        // feature projection a prompt chunk runs when the model speculates),
-        // and those have no other source of places.
-        if (weight.ref.stage == 0) continue;
-        const auto art_idx = hold.spec.stages.at(weight.ref.stage).artifact;
-        const ja::Artifact& a = *draft_artifact;
-        for (const auto& [name, role] : weight.parts) {
-          const auto found =
-              weight.ref.expert_array ? a.FindExpertArray(name) : a.FindResource(name);
-          if (!found) return Error(std::format("no weight part holds {}", name));
-          hold.place[{weight.ref, role}] = {.artifact = static_cast<std::uint16_t>(art_idx),
-                                            .array = weight.ref.expert_array,
-                                            .index = *found};
-          if (weight.ref.expert_array)
-            hold.pitch[weight.ref] = placements.at(art_idx).pitch.at(*found);
-        }
-      }
-      if (s.stage == 0 && step->logits.valid() && logit_width == 0) {
-        const std::uint64_t width = step->graph.tensor(step->logits).shape().ne[0];
-        if (width == 0 ||
-            width > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
-          return Error(std::format("the head's {} logits a row", width));
-        }
-        logit_width = static_cast<std::uint32_t>(width);
-      }
-    }
+    auto visited = components::VisitWeightBindings(
+        hold.spec, hold.tables,
+        [&](const components::WeightBindingView& weight) -> std::expected<void, std::string> {
+          if (logit_width == 0 && weight.head_rows > 0) {
+            if (weight.head_rows >
+                static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+              return Error(std::format("the head's {} logits a row", weight.head_rows));
+            }
+            logit_width = static_cast<std::uint32_t>(weight.head_rows);
+          }
+          if (weight.ref.stage == 0) return {};
+          const auto art_idx = hold.spec.stages.at(weight.ref.stage).artifact;
+          const ja::Artifact& a = *draft_artifact;
+          for (const auto& [name, role] : weight.parts) {
+            const auto found =
+                weight.ref.expert_array ? a.FindExpertArray(name) : a.FindResource(name);
+            if (!found) return Error(std::format("no weight part holds {}", name));
+            hold.place[{weight.ref, role}] = {.artifact = static_cast<std::uint16_t>(art_idx),
+                                              .array = weight.ref.expert_array,
+                                              .index = *found};
+            if (weight.ref.expert_array)
+              hold.pitch[weight.ref] = placements.at(art_idx).pitch.at(*found);
+          }
+          return {};
+        });
+    if (!visited) return Error(visited.error());
   }
   if (logit_width == 0) return Error("the spec's target stage has no head");
   return PreparedPlacement{.slabs = std::move(placements), .logit_width = logit_width};

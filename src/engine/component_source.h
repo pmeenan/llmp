@@ -39,6 +39,10 @@
 #include "spec/mapping.h"
 #include "spec/spec.h"
 
+namespace llmp::ir {
+class InferenceCache;
+}
+
 namespace llmp::engine {
 
 // One catalog-backed transient compiler ceiling shared by sources on the
@@ -46,7 +50,8 @@ namespace llmp::engine {
 // Foreign-thread/reentrant builds cannot borrow uncharged construction room.
 class SharedCompilerAllowance {
  public:
-  SharedCompilerAllowance() = default;
+  SharedCompilerAllowance();
+  ~SharedCompilerAllowance();
   SharedCompilerAllowance(const SharedCompilerAllowance&) = delete;
   SharedCompilerAllowance& operator=(const SharedCompilerAllowance&) = delete;
   class Use {
@@ -73,10 +78,12 @@ class SharedCompilerAllowance {
   std::uint64_t paid_bytes() const {
     return owner_ ? owner_->capacity() + ExecutionMetadataAllowance::OverheadBytes() : 0;
   }
+  ir::InferenceCache* inference_cache() noexcept { return inference_cache_.get(); }
 
  private:
   const std::thread::id thread_ = std::this_thread::get_id();
   std::shared_ptr<ExecutionMetadataAllowance> owner_;
+  std::unique_ptr<ir::InferenceCache> inference_cache_;
 };
 
 struct ComponentSourceOptions {

@@ -51,6 +51,9 @@ class OptionalInferencePayment {
 };
 }  // namespace
 
+SharedCompilerAllowance::SharedCompilerAllowance() = default;
+SharedCompilerAllowance::~SharedCompilerAllowance() = default;
+
 SharedCompilerAllowance::Use::Use(Use&& other) noexcept
     : owner_(std::move(other.owner_)), bytes_(other.bytes_), thread_(other.thread_) {}
 SharedCompilerAllowance::Use::~Use() {
@@ -72,13 +75,25 @@ Status SharedCompilerAllowance::Reserve(catalog::Catalog& catalog, catalog::Doma
     return std::unexpected("compiler admission omits its owner overhead");
   const auto occupied = catalog.OccupancyOf(domain).Total().value();
   if (occupied > cap) return std::unexpected("compiler admission exceeds the node cap");
-  if (owner_)
-    return owner_->Grow(catalog, domain, total - ExecutionMetadataAllowance::OverheadBytes(), cap,
-                        available, margin);
-  if (total > cap - occupied) return std::unexpected("compiler admission exceeds the node cap");
-  auto owner = ExecutionMetadataAllowance::Admit(catalog, domain, total, available, margin);
-  if (!owner) return std::unexpected(owner.error());
-  owner_ = std::move(*owner);
+  if (owner_) {
+    auto status = owner_->Grow(catalog, domain, total - ExecutionMetadataAllowance::OverheadBytes(),
+                               cap, available, margin);
+    if (!status) return status;
+  } else {
+    if (total > cap - occupied) return std::unexpected("compiler admission exceeds the node cap");
+    auto owner = ExecutionMetadataAllowance::Admit(catalog, domain, total, available, margin);
+    if (!owner) return std::unexpected(owner.error());
+    owner_ = std::move(*owner);
+  }
+  if (total >= ir::InferenceScope::MinimumBytes()) {
+    if (!inference_cache_) {
+      inference_cache_ = std::make_unique<ir::InferenceCache>(total);
+    } else {
+      inference_cache_->SetBudget(total);
+    }
+  } else {
+    inference_cache_.reset();
+  }
   return {};
 }
 std::expected<SharedCompilerAllowance::Use, std::string> SharedCompilerAllowance::Acquire(
@@ -530,7 +545,8 @@ std::expected<std::vector<CommitBuffer>, std::string> ComponentStepSource::Commi
     compiler.emplace(std::move(*paid));
   }
   OptionalInferencePayment memo_payment(o_);
-  ir::InferenceScope inference(o_.compiler ? o_.compiler_memo_bytes : memo_payment.bytes());
+  const std::uint64_t memo_bytes = o_.compiler ? o_.compiler_memo_bytes : memo_payment.bytes();
+  ir::InferenceScope inference(o_.compiler ? o_.compiler->inference_cache() : nullptr, memo_bytes);
   planner::StepShape shape{
       .stage = stage,
       .phase = planner::Phase::kVerify,
@@ -578,7 +594,8 @@ std::expected<std::unique_ptr<kernels::StepProgram>, std::string> ComponentStepS
     compiler.emplace(std::move(*paid));
   }
   OptionalInferencePayment memo_payment(o_);
-  ir::InferenceScope inference(o_.compiler ? o_.compiler_memo_bytes : memo_payment.bytes());
+  const std::uint64_t memo_bytes = o_.compiler ? o_.compiler_memo_bytes : memo_payment.bytes();
+  ir::InferenceScope inference(o_.compiler ? o_.compiler->inference_cache() : nullptr, memo_bytes);
   // The narrowed final layer is the policy's (planner/pattern.h
   // narrow_final).
   auto step = shape.phase == planner::Phase::kCommit

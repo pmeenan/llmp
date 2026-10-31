@@ -1133,6 +1133,52 @@ TEST(IrTest, CompilerMemoScopesOwnTheirStorageAndRestoreTheirEnclosingCompiler) 
   EXPECT_EQ(outer.stats().misses, 1U);
 }
 
+TEST(IrTest, BorrowedInferenceCacheReusesMemoizedInferencesAcrossConsecutiveScopes) {
+  const auto budget = InferenceScope::WorkingSetBytes(16);
+  ASSERT_TRUE(budget);
+  InferenceCache cache(*budget);
+  EXPECT_EQ(cache.generation(), 1U);
+  EXPECT_EQ(cache.stats().entries, 0U);
+
+  // First scope borrows cache: executes and memoizes query.
+  {
+    InferenceScope scope(&cache, *budget);
+    auto g1 = MemoGraph(1e-6F);
+    ASSERT_TRUE(g1);
+    EXPECT_EQ(cache.stats().misses, 1U);
+    EXPECT_EQ(cache.stats().hits, 0U);
+    EXPECT_EQ(cache.stats().entries, 1U);
+    EXPECT_EQ(scope.stats().hits, 0U);
+  }
+
+  // Second scope borrows the same cache: executes the same query, results in a hit!
+  {
+    InferenceScope scope(&cache, *budget);
+    auto g2 = MemoGraph(1e-6F);
+    ASSERT_TRUE(g2);
+    EXPECT_EQ(cache.stats().misses, 1U);
+    EXPECT_EQ(cache.stats().hits, 1U);
+    EXPECT_EQ(scope.stats().hits, 1U);
+  }
+
+  // Reset clears entries and advances generation.
+  cache.Reset();
+  EXPECT_EQ(cache.generation(), 2U);
+  EXPECT_EQ(cache.stats().entries, 0U);
+  EXPECT_EQ(cache.stats().hits, 0U);
+  EXPECT_EQ(cache.stats().misses, 0U);
+
+  // Subsequent scope after reset misses again.
+  {
+    InferenceScope scope(&cache, *budget);
+    auto g3 = MemoGraph(1e-6F);
+    ASSERT_TRUE(g3);
+    EXPECT_EQ(cache.stats().misses, 1U);
+    EXPECT_EQ(cache.stats().hits, 0U);
+    EXPECT_EQ(cache.stats().entries, 1U);
+  }
+}
+
 TEST(IrTest, CompilerMemoMatchesUncachedResultsAndDoesNotCacheFailureStrings) {
   const auto budget = InferenceScope::WorkingSetBytes(32);
   ASSERT_TRUE(budget);

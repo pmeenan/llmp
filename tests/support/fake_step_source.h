@@ -234,6 +234,7 @@ class FakeStepSource final : public engine::StepSource {
     planner::StepShape shape;
     bool measuring = false;
     std::uint64_t activation_alignment = 0;
+    std::uint64_t measuring_activation_floor = 0;
     std::vector<std::uint64_t> state_alignments{};
     bool bound_alignments_hold = true;
     std::vector<std::uint64_t> borrowed_alignments{};

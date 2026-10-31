@@ -242,6 +242,9 @@ struct Addresses {
   // A single-part weight's actual reserved address, by its complete binding.
   // This promise is available before measurement; zero means unknown.
   std::function<std::uint64_t(const ir::WeightRef&, format::PartRole)> weight_alignment{};
+  // An optional floor when measuring, allowing fast disjoint placement if
+  // disjoint extent <= floor without increasing the running high-water mark.
+  std::uint64_t measuring_activation_floor = 0;
   bool measuring() const { return activations == 0; }
 };
 

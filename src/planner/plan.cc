@@ -803,7 +803,8 @@ std::expected<StepPlan, PlanFailure> Plan(ir::Graph primitive, const execution::
       if (prologue.kept[k]) invariant.push_back(options.invariant[k]);
   }
   auto placement = PlaceActivations(graph, steps, regions, staged, options.alignment,
-                                    options.written, options.within, prologue.preserved);
+                                    options.written, options.within, prologue.preserved, nullptr,
+                                    options.measuring_activation_floor);
   if (!placement) {
     return Failed(PlanError::kPlacement, placement.error());
   }

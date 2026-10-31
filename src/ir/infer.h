@@ -25,7 +25,7 @@
 namespace llmp::ir {
 
 namespace detail {
-class InferenceCache;
+struct FusedQuery;
 }
 
 struct InferenceMemoStats {
@@ -33,21 +33,66 @@ struct InferenceMemoStats {
   std::uint64_t entries = 0, hits = 0, misses = 0, evictions = 0;
 };
 
+struct Inferred;
+
+class InferenceCache {
+ public:
+  static constexpr std::uint64_t kAllocation = 64;
+  static constexpr std::uint64_t kMaxEntries = 65536;
+
+  explicit InferenceCache(std::uint64_t limit);
+  ~InferenceCache();
+  InferenceCache(const InferenceCache&) = delete;
+  InferenceCache& operator=(const InferenceCache&) = delete;
+  InferenceCache(InferenceCache&&) = delete;
+  InferenceCache& operator=(InferenceCache&&) = delete;
+
+  void SetBudget(std::uint64_t limit);
+  void Reset();
+  std::uint32_t generation() const noexcept { return generation_; }
+  const InferenceMemoStats& stats() const noexcept { return stats_; }
+
+  static std::uint64_t ControlBytes();
+  static std::uint64_t EntryBytes();
+  static std::uint64_t BucketBytes();
+
+ private:
+  friend class InferenceScope;
+  friend std::expected<Inferred, VerifyError> CachedDecomposition(const detail::FusedQuery& query);
+
+  struct Entry;
+  std::expected<Inferred, VerifyError> Infer(const detail::FusedQuery& query);
+  Entry* Find(const detail::FusedQuery& query, std::size_t hash) const;
+  void AddBytes(std::uint64_t bytes);
+  void Touch(Entry& entry);
+  void EraseOldest(bool eviction);
+  void Rehash(std::size_t count);
+
+  std::uint64_t limit_ = 0;
+  std::uint32_t generation_ = 1;
+  InferenceMemoStats stats_{};
+  std::unique_ptr<Entry*[]> buckets_;
+  std::size_t bucket_count_ = 0;
+  Entry* oldest_ = nullptr;
+  Entry* newest_ = nullptr;
+};
+
 // A synchronous compiler's memoization over all its builders, rewrites and
 // verifications. The caller prepays byte_limit separately from its other
 // construction inventories. Storage is lazy, byte bounded and LRU; zero
-// disables memoization. No cache survives the scope. A nested compiler owns
-// its own budget and restores the outer scope, while fused decompositions
-// share this scope. Concurrent scopes share no storage.
+// disables memoization. No cache survives the scope unless borrowed. A nested
+// compiler owns its own budget and restores the outer scope, while fused
+// decompositions share this scope. Concurrent scopes share no storage.
 class InferenceScope {
  public:
   explicit InferenceScope(std::uint64_t byte_limit);
+  InferenceScope(InferenceCache* borrowed, std::uint64_t byte_limit);
   ~InferenceScope();
   InferenceScope(const InferenceScope&) = delete;
   InferenceScope& operator=(const InferenceScope&) = delete;
   InferenceScope(InferenceScope&&) = delete;
   InferenceScope& operator=(InferenceScope&&) = delete;
-  const InferenceMemoStats& stats() const { return stats_; }
+  const InferenceMemoStats& stats() const;
   // Destroy every memo allocation, leaving inference uncached until this scope
   // ends. An optional compiler loan may be returned only after this call.
   void Release();
@@ -60,8 +105,9 @@ class InferenceScope {
 
  private:
   InferenceMemoStats stats_;
-  std::unique_ptr<detail::InferenceCache> cache_;
-  detail::InferenceCache* previous_ = nullptr;
+  std::unique_ptr<InferenceCache> owned_;
+  InferenceCache* borrowed_ = nullptr;
+  InferenceCache* previous_ = nullptr;
 };
 
 struct Inferred {

@@ -4251,6 +4251,7 @@ std::expected<void, KernelFailure> Lowering::PlacePhysical() {
   // schedule), so the first makes the contract and the second only drops
   // the reads of what the schedule does not launch.
   auto& physical = physical_;
+  bool reads_cleared = false;
   if (physical.materialized.empty()) {
     physical.materialized.resize(p_.tensor_count(), false);
     physical.reads.resize(p_.nodes().size());
@@ -4301,8 +4302,22 @@ std::expected<void, KernelFailure> Lowering::PlacePhysical() {
       }
     }
   } else if (scheduled_) {
-    for (std::uint32_t i = 0; i < p_.nodes().size(); ++i)
-      if (physical_no_launch_[i]) physical.reads[i].clear();
+    for (std::uint32_t i = 0; i < p_.nodes().size(); ++i) {
+      if (physical_no_launch_[i] && !physical.reads[i].empty()) {
+        physical.reads[i].clear();
+        reads_cleared = true;
+      }
+    }
+  }
+  const auto steps_equal = [&]() {
+    if (physical_steps_.size() != plan_.steps.size()) return false;
+    for (std::size_t k = 0; k < physical_steps_.size(); ++k) {
+      if (physical_steps_[k].nodes != plan_.steps[k].nodes) return false;
+    }
+    return true;
+  };
+  if (scheduled_ && !reads_cleared && steps_equal() && physical_regions_ == plan_.regions) {
+    return {};
   }
   std::vector<TensorId> staged, preserved;
   for (const auto& [t, offset] : plan_.placement.offsets) {
@@ -4342,6 +4357,10 @@ std::expected<void, KernelFailure> Lowering::PlacePhysical() {
                                 : std::span<const planner::Selected>(plan_.steps);
   const auto regions = scheduled_ ? std::span<const planner::Region>(physical_regions_)
                                   : std::span<const planner::Region>(plan_.regions);
+  const std::uint64_t skip_if_disjoint_at_most =
+      (!in_.token || in_.token->step.saves.empty()) && in_.addresses.measuring()
+          ? in_.addresses.measuring_activation_floor
+          : 0;
   // The memos answer for the planned graph, the only one placed here.
   auto placed = planner::PlaceActivations(
       p_, steps, regions, staged, alignment,
@@ -4351,7 +4370,7 @@ std::expected<void, KernelFailure> Lowering::PlacePhysical() {
       [this](const ir::Graph& graph, TensorId root) {
         return &graph == &p_ ? Within(root) : WithinRoot(graph, root);
       },
-      preserved, &physical);
+      preserved, &physical, skip_if_disjoint_at_most);
   if (!placed) return Refused(std::format("physical storage: {}", placed.error()));
   placement_ = std::move(*placed);
   out_.logical_extent = plan_.placement.extent;

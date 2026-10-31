@@ -870,6 +870,17 @@ Implemented the Anthropic Messages route and Claude Code client profile on the r
 - Verification:
   - 14 focused unit and server integration tests in `tests/unit/api_test.cc` covering request parsing, attribution stripping, tool conversion, default field handling, truthful usage calculation, Anthropic model discovery shapes, and live HTTP `POST /v1/messages`, `POST /v1/messages/count_tokens`, SSE streaming, and error envelopes.
 
+## Reduce remaining repeated Setup graph construction/selection cost (2026-10-31)
+
+Implemented M3.5 plan item "Reduce remaining repeated Setup graph construction/selection cost" (`docs/plan.md` lines 1060–1063; `docs/optimization-inventory.md` T96) ([details](experiments/m35-setup-graph-reuse/README.md), prospective protocol `/tmp/protocol-m35-setup-graph-reuse.md`, SHA-256 `6f079fc948a8bb1d2f8018046fab894c1681a1eb66fcae7259d6b2fd08ee9f39`):
+- **Eliminate redundant `BuildStep` loop in `PrepareComponentPlacement` (`src/runtime/component_build.cc`):**
+  Replaced the redundant `for (const planner::StepShape& s : setup)` loop calling `components::BuildStep` for speculating drafters with a single `components::VisitWeightBindings` traversal. This eliminates $N_{\text{setup}}$ full `ir::Graph` constructions before `ModelRunner::Setup` begins.
+- **Reuse `ir::InferenceCache` across consecutive `Setup` builds via `SharedCompilerAllowance` (`src/ir/infer.{h,cc}`, `src/engine/component_source.{h,cc}`):**
+  Added generation-counter $O(1)$ resets (`generation_` and `Entry::generation`) to `ir::InferenceCache`. Allowed `SharedCompilerAllowance` to own a reusable `ir::InferenceCache` across scopes, and added `ir::InferenceScope(ir::InferenceCache* borrowed, std::uint64_t budget_bytes)` so `ComponentStepSource::BuildWith` and `CommitBuffers` reuse memoized operator inferences across all consecutive `Setup` probe builds on the driver thread while bounded by the working-set budget.
+- **Checked disjoint-storage bound in `PlaceActivations` and physical placement reuse (`src/planner/placement.{h,cc}`, `src/planner/plan.{h,cc}`, `src/kernels/common/step_program.h`, `src/engine/graph_plan.cc`, `src/kernels/ggml/lower.cc`, `src/engine/model_runner.cc`):**
+  Added `measuring_activation_floor` to `kernels::Addresses`, populated with the running activation high-water mark in `ModelRunner::Setup`. Passed as `skip_if_disjoint_at_most` to `planner::PlaceActivations`, assigning consecutive disjoint alignment-aligned offsets in $O(N)$ without running `FitIntervals` when the disjoint sum is $\le$ floor. In `Lowering::PlacePhysical`, reused physical placement directly on the second call when no reads were cleared and step node sequences and regions are unchanged.
+- Verified in unit tests: `tests/unit/ir_test.cc`, `tests/unit/planner_test.cc`, and `tests/unit/model_runner_test.cc`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

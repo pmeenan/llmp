@@ -164,7 +164,7 @@ std::expected<Placement, std::string> PlaceActivations(
     const ir::Graph& graph, std::span<const Selected> steps, std::span<const Region> regions,
     std::span<const ir::TensorId> staged, std::uint64_t alignment, const RootBytesOf& written,
     const RootWithin& within, std::span<const ir::TensorId> preserved,
-    const PhysicalStorage* physical) {
+    const PhysicalStorage* physical, std::uint64_t skip_if_disjoint_at_most) {
   if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
     return Error("the alignment is not a power of two");
   }
@@ -327,6 +327,25 @@ std::expected<Placement, std::string> PlaceActivations(
   for (const ir::TensorId t : preserved) {
     to_end(t);
     if (const std::size_t at = index.at(holder(t).v); at != ~std::size_t{0}) lives[at].first = -1;
+  }
+  std::uint64_t disjoint_extent = 0;
+  bool overflow = false;
+  for (const auto& life : lives) {
+    if (__builtin_add_overflow(disjoint_extent, life.bytes, &disjoint_extent)) {
+      overflow = true;
+      break;
+    }
+  }
+  if (!overflow && skip_if_disjoint_at_most > 0 && disjoint_extent <= skip_if_disjoint_at_most) {
+    Placement placement{.alignment = alignment};
+    placement.offsets.reserve(lives.size());
+    std::uint64_t at = 0;
+    for (const auto& life : lives) {
+      placement.offsets.emplace_back(life.tensor, at);
+      at += life.bytes;
+    }
+    placement.extent = at;
+    return placement;
   }
   std::vector<std::size_t> order(lives.size());
   std::iota(order.begin(), order.end(), std::size_t{0});

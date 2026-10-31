@@ -3890,7 +3890,7 @@ that piece:
 | State contracts: fresh backing prepared ahead | T67 |
 | Decoding-mode orchestration: device verify verdicts, learned heads and adaptive depth, incremental stopping | T39, T45, T81 |
 | Components: mask descriptors on the shared producer, liveness pruning of unneeded outputs, drafters through the same planner, shared MoE route worklists, wider owner-root attention variants | T22, T69, T54, T71, T72, and the adoption half of T61 |
-| Planner Setup: one placement policy | T96 |
+| Planner Setup: one placement policy (transferred, `experiments/m35-setup-graph-reuse`) | T96 |
 | Node pager (already shared): partial-weight adoption, one cold-switch gate instead of eight cells | T68 |
 
 **Kernel-level work may continue** independently of the refactor, because it

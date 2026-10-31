@@ -1057,10 +1057,16 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
       recovery controls pass; the two paid factors do not establish a broad
       speed gain. This extends T27's decode publication without a public
       setting ([results and scope](experiments/prompt-gpu-tokens/README.md)).
-- [ ] **Reduce remaining repeated Setup graph construction/selection cost.**
-      Preserve exact configured funding and shape/selector distinctions; the
-      selected T96 placement shortcut does not remove graph sizing/building.
-      Qualify equivalent descriptor/template reuse before dropping any probes.
+- [x] **Reduce remaining repeated Setup graph construction/selection cost** (2026-10-31).
+      Eliminated redundant `BuildStep` loop in `PrepareComponentPlacement` via
+      single `VisitWeightBindings` traversal for speculating drafters. Shared
+      transient `ir::InferenceCache` across consecutive setup probe shapes via
+      `SharedCompilerAllowance` with generation-counter $O(1)$ resets within
+      the working-set allowance. Threaded running activation floor as
+      `skip_if_disjoint_at_most` in `planner::PlaceActivations` to assign
+      disjoint offsets in $O(N)$ without running `FitIntervals`, and reused
+      physical placement in `Lowering::PlacePhysical` across second-call
+      unmodified schedules. Transferred T96 to component engine ([protocol](experiments/m35-setup-graph-reuse/README.md)).
 - [x] **Reference-free quality tripwires** (owner, 2026-10-20, from
       [DeepInfer](deepinfer-assessment.md#9-reference-free-quality-tripwires)),
       shared tooling that every served family runs unchanged: a

@@ -191,6 +191,8 @@ std::expected<void, std::string> PrepareInPlace(const GraphBuildIO& io,
   }
   options.root_alignment = std::move(root_alignment);
   options.activation_alignment = addresses.activation_alignment;
+  options.measuring_activation_floor =
+      addresses.measuring() ? addresses.measuring_activation_floor : 0;
   return {};
 }
 

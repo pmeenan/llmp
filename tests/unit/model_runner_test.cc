@@ -928,6 +928,26 @@ TEST_F(ModelRunnerTest, MeasuresTheWidestShapesAtSetup) {
   EXPECT_NE(runner_->report_json().find(R"("plan_floor":4096)"), std::string::npos);
 }
 
+TEST_F(ModelRunnerTest, MeasuresWithRunningActivationFloorAndRefusesToBindMeasurement) {
+  ASSERT_EQ(source_->built().size(), 3U);
+  EXPECT_EQ(source_->built()[0].measuring_activation_floor, 0U);
+  EXPECT_GT(source_->built()[1].measuring_activation_floor, 0U);
+  EXPECT_GT(source_->built()[2].measuring_activation_floor, 0U);
+
+  kn::Addresses measuring_addr;
+  measuring_addr.measuring_activation_floor = 4096;
+  measuring_addr.state = [](const ir::StateRef&) { return 0x1000ULL; };
+  measuring_addr.save = [](std::uint16_t, std::uint16_t, std::string_view, std::uint8_t) {
+    return 0x2000ULL;
+  };
+  auto measuring_prog = source_->Build(source_->built()[0].shape, measuring_addr);
+  ASSERT_TRUE(measuring_prog);
+  auto launch = std::make_unique<LoggedLaunch>(&log_);
+  auto bound = (**measuring_prog).Bind(*launch);
+  EXPECT_FALSE(bound);
+  EXPECT_NE(bound.error().detail.find("measurement"), std::string::npos);
+}
+
 // On a node whose workspace another model sized larger, the runner names
 // only its own prefix of each region (at least one extent): its closures,
 // its steps' activation bound and its launch's pool; and its steps still run.

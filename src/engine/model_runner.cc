@@ -316,7 +316,8 @@ Status ModelRunner::CheckRoutedWeightBindings(std::span<const kn::RoutedWeight> 
   return {};
 }
 
-kn::Addresses ModelRunner::AddressesFor(const pl::StepShape& shape, bool measuring) const {
+kn::Addresses ModelRunner::AddressesFor(const pl::StepShape& shape, bool measuring,
+                                        std::uint64_t measuring_activation_floor) const {
   std::vector<std::uint8_t> owners;
   owners.reserve(shape.segments.size());
   for (const pl::Segment& s : shape.segments) owners.push_back(s.slot);
@@ -492,6 +493,8 @@ kn::Addresses ModelRunner::AddressesFor(const pl::StepShape& shape, bool measuri
   if (!measuring) {
     a.activations = node_.activations().base;
     a.activation_bytes = activation_bytes();
+  } else {
+    a.measuring_activation_floor = measuring_activation_floor;
   }
   return a;
 }
@@ -561,7 +564,7 @@ Status ModelRunner::Setup() {
     if (auto checked = CheckShape(shape); !checked) {
       return Error(std::format("a setup shape: {}", checked.error()));
     }
-    auto program = source_->Build(shape, AddressesFor(shape, true));
+    auto program = source_->Build(shape, AddressesFor(shape, true, activations));
     if (!program) return Error(std::format("measuring a step: {}", program.error()));
     const kn::StepProgram& p = **program;
     ObservePlanCoverage(p);
@@ -604,7 +607,7 @@ Status ModelRunner::Setup() {
           .stage = stage,
           .phase = pl::Phase::kCommit,
           .segments = {{.rows = keep, .read_cells = slots_.context(stage), .want_head = false}}};
-      auto p = source_->Build(shape, AddressesFor(shape, true));
+      auto p = source_->Build(shape, AddressesFor(shape, true, activations));
       if (!p) return Error(std::format("measuring a commit: {}", p.error()));
       ObservePlanCoverage(**p);
       if (auto routed = MeasureRouting(**p); !routed) return routed;

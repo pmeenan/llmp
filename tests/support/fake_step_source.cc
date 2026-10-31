@@ -392,7 +392,8 @@ std::expected<std::unique_ptr<kn::StepProgram>, std::string> FakeStepSource::Bui
     const pl::StepShape& shape, const kn::Addresses& addresses) {
   Built observed{.shape = shape,
                  .measuring = addresses.measuring(),
-                 .activation_alignment = addresses.activation_alignment};
+                 .activation_alignment = addresses.activation_alignment,
+                 .measuring_activation_floor = addresses.measuring_activation_floor};
   if (!addresses.measuring() && addresses.activation_alignment != 0)
     observed.bound_alignments_hold = addresses.activations % addresses.activation_alignment == 0;
   if (shape.stage < options_.layouts.size() && addresses.state_alignment) {
