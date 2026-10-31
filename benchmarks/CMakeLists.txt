@@ -318,6 +318,19 @@ if(LLMP_CUDA)
   target_link_libraries(llmp_gemma_attention_global_owner_replay PRIVATE llmp_ggml_kernels llmp_engine llmp_warnings)
   target_link_options(llmp_gemma_attention_global_owner_replay PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
   # Explicit owner-root MMA operand proof only; no production selector.
+  add_executable(llmp_owner_attention_corridor_bench owner_attention_corridor_bench.cc)
+  target_include_directories(llmp_owner_attention_corridor_bench SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(llmp_owner_attention_corridor_bench PRIVATE llmp_ggml_kernels llmp_warnings)
+  target_link_options(llmp_owner_attention_corridor_bench PRIVATE
+                      "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
+  add_executable(llmp_owner_attention_bench owner_attention_bench.cc)
+  target_include_directories(llmp_owner_attention_bench SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(llmp_owner_attention_bench PRIVATE llmp_ggml_kernels llmp_warnings)
+  target_link_options(llmp_owner_attention_bench PRIVATE
+                      "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
+
   add_executable(llmp_gemma_attention_owner_replay gemma_attention_owner_replay.cc)
   target_link_libraries(llmp_gemma_attention_owner_replay PRIVATE llmp_ggml_kernels llmp_engine llmp_warnings)
   target_link_options(llmp_gemma_attention_owner_replay PRIVATE

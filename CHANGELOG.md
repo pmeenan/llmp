@@ -24,6 +24,11 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- Shared common-MMA owner attention supports additional compiled head sizes,
+  actual KV-head geometry and finite positive softcaps. Focused correctness
+  and bounded regression checks pass
+  ([scope and results](docs/experiments/owner-attention-capability/README.md)).
+
 - Shared format-decoder products accept disjoint interleaved activation rows
   through checked physical strides; output-A matching leaves weight encoding
   acceptance to implementation capabilities. The specialized Q8 fused kernel

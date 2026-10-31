@@ -113,7 +113,9 @@ GGML's notice in their headers, as do the M3 units that instantiate or
 copy from GGML (`fattn_mma.cu` with `fattn.cu`'s sparse-mask kernel,
 `fattn_mma_d256.cu`, `fattn_mma_d512.cu`, `fattn_mma_shape.cuh` with its
 body `fattn_mma_shape_body.cuh`, `fattn_mma_common.cu`'s instances of GGML's
-group-one MMA cases, `fattn_vec_plan.h`'s recorded copy of `launch_fattn`'s
+group-one MMA cases, patch 0013's opt-in post-MMA softcap policy,
+`fattn_owner_common.cu`'s owner-root launch and resource
+arithmetic using those shared tiles, `fattn_vec_plan.h`'s recorded copy of `launch_fattn`'s
 host arithmetic, `fattn_vec_quant.cu`'s instances of GGML's quantized vector
 case, the lossy-KV units `kv_quant.cuh` (GGML's reference quantizers'
 arithmetic as intrinsics), `kv_quant_rope.cu` (rope.cu's NEOX RoPE copied

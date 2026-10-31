@@ -60,6 +60,7 @@
 #include "kernels/ggml/executor.h"
 #include "kernels/ggml/fattn_mma.h"
 #include "kernels/ggml/fattn_owner.h"
+#include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/float_route.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/launch.h"
@@ -171,6 +172,7 @@ void Launched(const std::expected<void, KernelFailure>& result, const std::strin
 
 class GgmlExtOpsTest : public ::testing::Test {
  protected:
+  void RunCommonOwnerAttention(bool extreme_caps);
   void SmallOwnerControl(std::uint32_t cap, std::uint32_t small_owners = 0);
   void BoundedOwnerControl(std::uint32_t cap);
   void MultirowOwnerControl(std::span<const std::pair<std::int64_t, std::int64_t>> shapes);
@@ -4892,8 +4894,8 @@ TEST_F(GgmlExtOpsTest, OwnerAttentionIgnoresOnlySingletonStrides) {
         TensorArena::Bind(view, reinterpret_cast<std::uintptr_t>(root->data) + view->view_offs);
         (value ? values : keys)[n(owner)] = permute(view);
       }
-    auto* output = Place(kg::FlashAttnOwnersNode(ctx, q, mask, keys, values, 2, 2, 0,
-                                                 static_cast<std::uint32_t>(cap)));
+    auto* output = Place(
+        kg::FlashAttnOwnersNode(ctx, q, mask, keys, values, 2, 2, 0, static_cast<float>(cap)));
     auto original = d == 256 ? kg::PlanFlashAttnMmaGqa2(launch(), reference)
                              : kg::PlanFlashAttnMma(launch(), reference);
     ASSERT_TRUE(original) << original.error().detail;
@@ -5006,8 +5008,8 @@ void GgmlExtOpsTest::MultirowOwnerControl(
       auto* packed = Place(ggml_flash_attn_ext(ctx, q, permute(raw_k), permute(raw_v), mask, 1, 0,
                                                static_cast<float>(cap)));
       ggml_prec_set_acc(packed, GGML_PREC_F32);
-      auto* node = Place(kg::FlashAttnOwnersNode(ctx, q, mask, keys, values, 2, 2, 0,
-                                                 static_cast<std::uint32_t>(cap)));
+      auto* node = Place(
+          kg::FlashAttnOwnersNode(ctx, q, mask, keys, values, 2, 2, 0, static_cast<float>(cap)));
       auto inputs = kg::FlashAttnOwnersFromNode(node);
       ASSERT_TRUE(inputs) << inputs.error().detail;
       auto original = kg::PlanFlashAttnMmaGqa2(launch(), packed);
@@ -5390,7 +5392,7 @@ void GgmlExtOpsTest::UnequalOwnerPaddingControl(std::int64_t heads, std::int64_t
   in.mask = owner_mask;
   in.output = Place(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, heads, 1, 2));
   in.owner_count = in.logical_cohort = 2;
-  in.logit_softcap = softcap;
+  in.logit_softcap = static_cast<float>(softcap);
   for (std::size_t owner = 0; owner < 2; ++owner) {
     auto* key = owner == 0 ? padded_k : raw_k[1];
     auto* value = owner == 0 ? padded_v : raw_v[1];
@@ -5956,7 +5958,7 @@ void GgmlExtOpsTest::SmallOwnerControl(std::uint32_t cap, std::uint32_t small_ow
             in.q = view(q, {d, 1, heads, owners});
             in.mask = view(mask, {cells, 32, 1, owners});
             in.output = Place(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, heads, 1, owners));
-            in.logit_softcap = cap;
+            in.logit_softcap = static_cast<float>(cap);
             in.logical_cohort = static_cast<std::uint32_t>(owners);
             in.owner_count = static_cast<std::uint32_t>(owners);
             for (std::size_t owner = 0; owner < n(owners); ++owner) {
@@ -6025,7 +6027,7 @@ void GgmlExtOpsTest::SmallOwnerControl(std::uint32_t cap, std::uint32_t small_ow
             if (cap != 0 || small_owners != 0) {
               for (const auto bad : {1U, 25U, 51U, UINT32_MAX}) {
                 invalid = in;
-                invalid.logit_softcap = bad;
+                invalid.logit_softcap = static_cast<float>(bad);
                 EXPECT_FALSE(kg::PlanFlashAttnOwners(launch(), invalid));
               }
               std::array<ggml_tensor*, 4> roots_k{}, roots_v{};
@@ -6036,7 +6038,7 @@ void GgmlExtOpsTest::SmallOwnerControl(std::uint32_t cap, std::uint32_t small_ow
               auto* encoded = Place(kg::FlashAttnOwnersNode(
                   ctx, const_cast<ggml_tensor*>(in.q), const_cast<ggml_tensor*>(in.mask), roots_k,
                   roots_v, static_cast<std::uint32_t>(owners), static_cast<std::uint32_t>(owners),
-                  0, cap));
+                  0, static_cast<float>(cap)));
               auto decoded = kg::FlashAttnOwnersFromNode(encoded);
               ASSERT_TRUE(decoded);
               EXPECT_EQ(decoded->logit_softcap, cap);
@@ -6435,7 +6437,7 @@ void GgmlExtOpsTest::BoundedOwnerControl(std::uint32_t cap) {
       in.mask = owner_mask;
       in.output = Place(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, heads, 1, 2));
       in.owner_count = in.logical_cohort = 2;
-      in.logit_softcap = cap;
+      in.logit_softcap = static_cast<float>(cap);
       in.bounded_roots = true;
       for (std::size_t owner = 0; owner < 2; ++owner) {
         auto* key = raw_k[owner];
@@ -7583,6 +7585,272 @@ TEST_F(GgmlExtOpsTest, FloatExpansionPredicateMatchesPinnedPhysicalRoute) {
       }
     }
   }
+}
+
+// The selected IR recipe executes non-reference dimensions with actual owned
+// cache parents. All values are checked independently; a second launch through
+// the same captured graph reads changed Q/K/V/masks after workspace poisoning.
+void GgmlExtOpsTest::RunCommonOwnerAttention(bool extreme_caps) {
+  const auto registry = llmp::execution::Registry::Create(kg::Implementations()).value();
+  const auto arch = static_cast<std::uint32_t>(ComputeCapability() / 10);
+  struct Case {
+    std::uint64_t d, rows, heads, kv, owners;
+    float cap;
+  };
+  std::vector<Case> cases;
+  for (const std::uint64_t d : {64U, 80U, 96U, 112U, 128U, 192U, 256U, 512U})
+    for (const std::uint64_t rows : {1U, 9U}) cases.push_back({d, rows, 15, 5, 3, 0});
+  for (const std::uint64_t d : {128U, 256U, 512U})
+    for (const std::uint64_t rows : {1U, 9U}) cases.push_back({d, rows, 10, 2, 2, 2.75F});
+  // More than 64 prepass integers: the aligned mask allocation exceeds the
+  // legacy fixed 256-byte prefix. Also exercise MHA and one-root carriers.
+  cases.push_back({80, 513, 1, 1, 4, 0});
+  cases.push_back({192, 1, 1, 1, 1, 0});
+  // Both variants can compute these: automatic planning must retain the
+  // qualified recipe and its existing execution, not the common fallback.
+  cases.push_back({256, 1, 8, 4, 2, 50});
+  cases.push_back({512, 1, 32, 4, 4, 0});
+  if (extreme_caps) {
+    cases.clear();
+    for (const auto d : {128U, 256U, 512U})
+      for (const auto rows : {1U, 9U})
+        for (const float cap :
+             {1e-6F, 1e7F, 1e8F, 1e38F, std::numeric_limits<float>::max(),
+              std::numeric_limits<float>::min(), std::numeric_limits<float>::denorm_min()})
+          cases.push_back({d, rows, 10, 2, 2, cap});
+  }
+  for (const auto test : cases) {
+    const auto [d, rows, heads, kv, owners, cap] = test;
+    SCOPED_TRACE(std::format("D{} R{} H{} KV{} C{} cap{}", d, rows, heads, kv, owners, cap));
+    const bool qualified =
+        (d == 256 && heads == 8 && kv == 4) || (d == 512 && heads == 32 && kv == 4);
+    const std::string_view recipe =
+        qualified ? kg::kFlashAttnOwnersName : kg::kFlashAttnOwnersCommonName;
+    constexpr std::uint64_t cells = 512;
+    const auto mask_rows = (rows + 31) / 32 * 32;
+    ir::Builder b;
+    // The explicit-port graph owns these allocations; logical attention
+    // owners are the independent root operands, not token segment metadata.
+    b.SetOwner(0);
+    const auto q_input = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({d, heads, rows, owners})));
+    const auto query = b.Permute(q_input, {0, 2, 1, 3});
+    const auto mask =
+        b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({cells, mask_rows, 1, owners})));
+    std::vector<ir::TensorId> sources{query, mask}, parents;
+    for (std::uint64_t n = 0; n < 2 * owners; ++n) {
+      const auto parent = b.Input(ir::Dense(Encoding::kF16, ir::ShapeOf({d, kv, cells + 1, 1})));
+      parents.push_back(parent);
+      const auto view = b.View(parent, ir::ShapeOf({d, kv, cells, 1}), b.tensor(parent).nb,
+                               d * kv * sizeof(ggml_fp16_t));
+      sources.push_back(b.Permute(view, {0, 2, 1, 3}));
+    }
+    const auto output =
+        b.Fused(ir::FusedKind::kOwnerAttention, sources,
+                ir::OwnerAttnParams{.attn = {.scale = 1, .softcap = cap},
+                                    .owners = static_cast<std::uint32_t>(owners),
+                                    .cohort = static_cast<std::uint32_t>(owners)})[0];
+    b.Output(output);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+    const std::vector<ir::TensorId> staged(graph->inputs().begin(), graph->inputs().end());
+    auto plan = pl::Plan(graph->Clone(), registry, {.device_class = "owner-test", .arch = arch}, {},
+                         {.staged = staged,
+                          .written = kg::WrittenBytes,
+                          .within = kg::WithinRoot,
+                          .activation_alignment = 256,
+                          .alignment_staged = staged});
+    ASSERT_TRUE(plan) << plan.error().detail;
+    ASSERT_EQ(plan->steps.size(), 1U);
+    ASSERT_EQ(registry.at(plan->steps[0].implementation).name, recipe);
+    const co::GraphBuildIO io{
+        .graph = *graph, .inputs = graph->inputs(), .outputs = graph->outputs(), .weights = {}};
+    kn::Addresses addresses{};
+    addresses.activation_alignment = 256;
+    const auto choices = kg::DeviceChoicesOf(launch());
+    auto measured = kg::LowerStep({*plan, io, addresses}, registry, choices);
+    ASSERT_TRUE(measured) << measured.error().detail;
+    addresses.activation_bytes = std::max(plan->placement.extent, measured->extent);
+    addresses.activations = Allocate(addresses.activation_bytes);
+    auto lowered = kg::LowerStep({*plan, io, addresses}, registry, choices);
+    ASSERT_TRUE(lowered) << lowered.error().detail;
+    ASSERT_EQ(lowered->plan.steps.size(), 1U);
+    ASSERT_EQ(lowered->plan.steps[0].implementation, recipe);
+    auto* node = lowered->plan.steps[0].nodes[0];
+    auto inputs = kg::FlashAttnOwnersCommonFromNode(node);
+    ASSERT_TRUE(inputs) << inputs.error().detail;
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(inputs->logit_softcap),
+              std::bit_cast<std::uint32_t>(cap));
+    ASSERT_NE(inputs->k[0]->view_src, nullptr);
+    ASSERT_NE(inputs->v[0]->view_src, nullptr);
+    auto geometry = kg::PlanFlashAttnOwnersCommon(launch(), *inputs);
+    ASSERT_TRUE(geometry) << geometry.error().detail;
+    EXPECT_EQ(geometry->gqa, heads / kv);
+    auto scratch = kg::PlanScratch(launch(), lowered->plan);
+    ASSERT_TRUE(scratch) << scratch.error().detail;
+    if (!qualified) EXPECT_EQ(*scratch, geometry->scratch);
+    if (rows == 513) EXPECT_GT(*scratch, 256U);
+    const auto workspace = Allocate(*scratch);
+    auto paid = LaunchContext::Create(0, *execution_, stream_,
+                                      {.base = workspace, .size = Bytes(*scratch)});
+    auto short_paid = LaunchContext::Create(0, *execution_, stream_,
+                                            {.base = workspace, .size = Bytes(*scratch - 1)});
+    ASSERT_TRUE(paid && short_paid);
+    auto bound = kg::BoundGraph::Bind(registry, lowered->plan);
+    ASSERT_TRUE(bound) << bound.error().detail;
+    EXPECT_EQ(FailedCode(bound->Run(**short_paid)), KernelError::kRejected);
+    EXPECT_FALSE((*short_paid)->faulted());
+    const auto run = [&](LaunchContext& context) { return bound->Run(context); };
+    auto captured = (*paid)->Capture(run);
+    ASSERT_TRUE(captured) << captured.error().detail;
+    std::cout << std::format(
+        "owner geometry D{} R{} H{} KV{} C{} cap{} blocks{} tiles{} kv_tiles{} scratch{}\n", d,
+        rows, heads, kv, owners, cap, geometry->blocks, geometry->tiles, geometry->kv_tiles,
+        *scratch);
+    const auto visible_cells = [&](std::uint64_t o, std::uint64_t r, int pass) {
+      if (extreme_caps && pass == 0) return std::uint64_t{2};
+      if (pass >= 2) return cells - static_cast<std::uint64_t>(pass - 2) * 17 - o - r % 7;
+      return 9 + o + r % 7 + static_cast<std::uint64_t>(pass) * 4;
+    };
+    std::vector<float> previous;
+    const int passes = extreme_caps || cap == 2.75F ? 4 : 2;
+    for (int pass = 0; pass < passes; ++pass) {
+      auto qdata =
+          Normal(7310 + static_cast<std::uint64_t>(pass), d * heads * rows * owners, 0.25F);
+      std::vector<std::vector<ggml_fp16_t>> cache;
+      for (std::size_t n = 0; n < parents.size(); ++n)
+        cache.push_back(Halves(
+            Normal(7320 + n + static_cast<std::uint64_t>(pass) * 31, d * kv * (cells + 1), 0.25F)));
+      if (extreme_caps && pass == 0) {
+        std::ranges::fill(qdata, 0.0F);
+        for (std::size_t i = 0; i < qdata.size(); i += d) qdata[i] = 1.0F;
+        for (std::size_t n = 0; n < cache.size(); ++n) {
+          std::ranges::fill(cache[n], ggml_fp16_t{0});
+          for (std::uint64_t h = 0; h < kv; ++h) {
+            if (n < owners)
+              cache[n][(kv + h) * d] = ggml_fp32_to_fp16(1.0F);
+            else
+              for (std::uint64_t i = 0; i < d; ++i) {
+                cache[n][(kv + h) * d + i] = ggml_fp32_to_fp16(2.0F);
+                cache[n][(2 * kv + h) * d + i] = ggml_fp16_t{0};
+              }
+          }
+        }
+      }
+      std::vector<ggml_fp16_t> masks(cells * mask_rows * owners, ggml_fp32_to_fp16(-INFINITY));
+      for (std::uint64_t o = 0; o < owners; ++o)
+        for (std::uint64_t r = 0; r < rows; ++r)
+          std::fill_n(masks.begin() + static_cast<std::ptrdiff_t>((o * mask_rows + r) * cells),
+                      visible_cells(o, r, pass), ggml_fp16_t{0});
+      const auto upload = [&](ir::TensorId tensor, auto& data) {
+        const auto at = std::ranges::find(lowered->inputs, tensor, &kn::InputSlot::tensor);
+        ASSERT_NE(at, lowered->inputs.end());
+        ASSERT_EQ(at->bytes, data.size() * sizeof(data[0]));
+        ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(at->device_address), data.data(), at->bytes,
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+      };
+      upload(q_input, qdata);
+      upload(mask, masks);
+      for (std::size_t n = 0; n < parents.size(); ++n) upload(parents[n], cache[n]);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      ASSERT_TRUE(run(**paid));
+      const auto eager = Download(node);
+      std::vector<double> want(eager.size(), 0);
+      for (std::uint64_t o = 0; o < owners; ++o)
+        for (std::uint64_t r = 0; r < rows; ++r)
+          for (std::uint64_t h = 0; h < heads; ++h) {
+            const auto visible = visible_cells(o, r, pass);
+            std::vector<double> logits(visible);
+            const auto qoff = ((o * rows + r) * heads + h) * d;
+            for (std::uint64_t cell = 0; cell < visible; ++cell) {
+              const auto off = ((cell + 1) * kv + h / (heads / kv)) * d;
+              double dot = 0;
+              for (std::uint64_t i = 0; i < d; ++i)
+                dot += static_cast<double>(qdata[qoff + i]) * ggml_fp16_to_fp32(cache[o][off + i]);
+              logits[cell] = cap == 0 ? dot : cap * std::tanh(dot / cap);
+            }
+            const double maximum = *std::ranges::max_element(logits);
+            double sum = 0;
+            for (auto& value : logits) {
+              value = std::exp(value - maximum);
+              sum += value;
+            }
+            for (std::uint64_t cell = 0; cell < visible; ++cell) {
+              const auto off = ((cell + 1) * kv + h / (heads / kv)) * d;
+              for (std::uint64_t i = 0; i < d; ++i)
+                want[qoff + i] +=
+                    logits[cell] / sum * ggml_fp16_to_fp32(cache[owners + o][off + i]);
+            }
+          }
+      ExpectNmse(eager, want, kFlashAttnNmse, "selected owner common MMA FP64 oracle");
+      ASSERT_TRUE(std::ranges::all_of(eager, [](float x) { return std::isfinite(x); }));
+      ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(workspace), 0xFF, *scratch), cudaSuccess);
+      ASSERT_EQ(cudaMemset(node->data, 0xFF, ggml_nbytes(node)), cudaSuccess);
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      ASSERT_TRUE((*paid)->Launch(*captured));
+      const auto replay = Download(node);
+      EXPECT_EQ(replay, eager);
+      ExpectNmse(replay, want, kFlashAttnNmse, "poisoned changed-input owner capture FP64 oracle");
+      if (pass) EXPECT_NE(previous, replay);
+      previous = replay;
+      EXPECT_LE((*paid)->scratch_peak().value(), *scratch);
+    }
+    // Metadata refusals must not execute and must leave the paid context usable.
+    auto bad = *inputs;
+    ggml_tensor fake = *inputs->q;
+    fake.ne[1] = std::numeric_limits<std::int64_t>::max();
+    bad.q = &fake;
+    EXPECT_FALSE(kg::CheckFlashAttnOwnersCommon(bad));
+    fake = *inputs->q;
+    fake.data = static_cast<std::byte*>(fake.data) + 16;
+    EXPECT_FALSE(kg::CheckFlashAttnOwnersCommon(bad));
+    fake = *inputs->q;
+    fake.nb[0] += 16;  // D is observable even for singleton head/row cases.
+    EXPECT_FALSE(kg::CheckFlashAttnOwnersCommon(bad));
+    if (heads == 1) {
+      fake = *inputs->q;
+      fake.nb[2] += 16;
+      EXPECT_TRUE(kg::CheckFlashAttnOwnersCommon(bad));  // singleton stride is unobserved
+    }
+    fake = *inputs->q;
+    fake.view_src = &fake;
+    EXPECT_FALSE(kg::CheckFlashAttnOwnersCommon(bad));
+    bad = *inputs;
+    fake = *inputs->k[0];
+    ggml_tensor short_parent = *fake.view_src;
+    std::fill(std::begin(short_parent.ne), std::end(short_parent.ne), 1);
+    fake.view_src = &short_parent;
+    bad.k[0] = &fake;
+    EXPECT_FALSE(kg::CheckFlashAttnOwnersCommon(bad));
+    fake = *inputs->k[0];
+    fake.data = reinterpret_cast<void*>(std::numeric_limits<std::uintptr_t>::max() - 15);
+    bad.k[0] = &fake;
+    EXPECT_FALSE(kg::CheckFlashAttnOwnersCommon(bad));
+    bad = *inputs;
+    if (owners > 1) {
+      bad.k[1] = bad.k[0];
+      EXPECT_FALSE(kg::CheckFlashAttnOwnersCommon(bad));
+    }
+    bad = *inputs;
+    fake = *inputs->output;
+    fake.data = inputs->q->data;
+    bad.output = &fake;
+    EXPECT_FALSE(kg::CheckFlashAttnOwnersCommon(bad));
+    for (const float cap_bad : {-1.0F, INFINITY, NAN}) {
+      bad = *inputs;
+      bad.logit_softcap = cap_bad;
+      EXPECT_FALSE(kg::CheckFlashAttnOwnersCommon(bad));
+    }
+    ASSERT_TRUE(run(**paid));
+    Finish();
+  }
+}
+
+TEST_F(GgmlExtOpsTest, CommonOwnerAttentionSelectedValuesViewsAndReplay) {
+  RunCommonOwnerAttention(false);
+}
+TEST_F(GgmlExtOpsTest, CommonOwnerAttentionExtremeSoftcapValuesAndReplay) {
+  RunCommonOwnerAttention(true);
 }
 
 }  // namespace

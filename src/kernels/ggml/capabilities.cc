@@ -31,6 +31,7 @@
 #include "kernels/ggml/dsv4_outa.h"
 #include "kernels/ggml/dsv4_qhead.h"
 #include "kernels/ggml/dsv4_weighted_reduce.h"
+#include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/float_route.h"
 #include "kernels/ggml/gemma_moe.h"
 #include "kernels/ggml/gemma_moe_fusion.h"
@@ -1060,6 +1061,42 @@ bool AcceptsOwnerAttention(const ex::CapabilityQuery& q) {
     widest = std::max(widest, kv->ne[1]);
   }
   return !bounded || (rows == 1 && lone_pair && widest == cells);
+}
+
+// Group-one compiled owner MMA. The qualified owner implementation has
+// priority; this accepts the same shared operation over additional shapes.
+bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::OwnerAttnParams>(q);
+  if (!Built(q) || !p || p->owners < 1 || p->owners > 4 || p->offset != 0 ||
+      (p->cohort != 0 && p->cohort != p->owners))
+    return false;
+  const auto& a = p->attn;
+  if (a.scale != 1.0F || a.max_bias != 0 || a.sinks || a.sparse_any || a.n_kv_max != 0)
+    return false;
+  const auto* query = Operand(q, 0);
+  const auto* mask = Operand(q, 1);
+  const auto* key = Operand(q, 2);
+  if (!query || !mask || !key) return false;
+  const OwnerCommonShape shape{.head = query->ne[0],
+                               .rows = query->ne[1],
+                               .heads = query->ne[2],
+                               .kv_heads = key->ne[2],
+                               .cells = mask->ne[0],
+                               .owners = p->owners,
+                               .softcap = a.softcap};
+  if (!CheckOwnerCommonShape(shape) || query->ne[3] != p->owners ||
+      mask->ne[1] != (shape.rows + 31) / 32 * 32 || mask->ne[2] != 1 || mask->ne[3] != p->owners)
+    return false;
+  const auto sources = std::ranges::count_if(
+      q.operands, [](const ex::OperandFormat& o) { return o.operand < ex::kOutputOperand; });
+  if (sources != 2 + 2 * static_cast<std::ptrdiff_t>(p->owners)) return false;
+  for (std::uint32_t o = 0; o < 2 * p->owners; ++o) {
+    const auto* kv = Operand(q, static_cast<std::uint8_t>(2 + o));
+    if (!kv || kv->encoding != Encoding::kF16 || kv->layout != Layout::kDense ||
+        kv->ne != std::array<std::uint64_t, 4>{shape.head, shape.cells, shape.kv_heads, 1})
+      return false;
+  }
+  return true;
 }
 
 // GemmaRoutingFusionAt's (gemma_moe_fusion.cc) over kRoute: F32 logits of
@@ -2951,10 +2988,14 @@ const std::array kEntries = {
           Cap(P(Op::kAttention), kF16Attention, &AcceptsWideAttention, false, kAttentionGroup, 1),
           "; a declared D512 sparse-any recipe over bounded F16 K/V and masks"},
     Entry{kFlashAttnOwnersName,
-          Cap(F(FusedKind::kOwnerAttention), kOwnerAttention, &AcceptsOwnerAttention, false),
+          Cap(F(FusedKind::kOwnerAttention), kOwnerAttention, &AcceptsOwnerAttention, false, {}, 1),
           "; selectable for the build's SASS architectures: CheckFlashAttnOwners' Gemma "
           "cohorts, head sizes, cells and rows over independent F16 caches, a softcap of 0 or "
           "50, and bounded roots for two owners alone; requires a 32-lane warp"},
+    Entry{kFlashAttnOwnersCommonName,
+          Cap(F(FusedKind::kOwnerAttention), kOwnerAttention, &AcceptsOwnerAttentionCommon, false),
+          "; compiled common-head group-one MMA; integral GQA from actual KV heads; "
+          "equal-width physical carriers, finite supported F32 softcap and checked byte bounds"},
     Entry{kCausalMaskName, Cap(P(Op::kMaskBuild), kMaskPositions, &AcceptsMask, true),
           "; selectable for the build's SASS architectures: causal, window and ahead masks"},
     Entry{"llmp.argmax", Cap(P(Op::kArgmax), kF32In, &AcceptsArgmax, true), kBuilt},

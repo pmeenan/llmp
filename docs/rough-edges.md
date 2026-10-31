@@ -28,6 +28,20 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-065: NVCC deduced dispatcher returns instantiate host wrappers too early  (2026-10-30, status: worked-around)
+
+On spark-b, SDK `aarch64-8486b6bf58a61039`, NVCC 13.4.92 with Clang
+22.1.8, the common owner-attention CUDA dispatcher's deduced `auto` returns
+triggered `explicit specialization of
+'__wrapper__device_stub_flash_attn_mask_to_KV_max<8>' after instantiation`
+in NVCC's generated host stub, with the same diagnostic for stream-K fixups.
+The templates were valid before generated host-stub rewriting. Explicit
+`std::expected<void, KernelFailure>` return types on the dispatcher and its
+callbacks avoid early host return deduction; the same kernel bodies and
+launches then compile. No upstream source patch was required. Original failure:
+spark-b job `owner-common-build-01`; corrected CUDA compilation in
+`owner-common-build-02`, complete targets in `owner-common-build-04`.
+
 ## RE-064: Pageable CUDA uploads can race a nonblocking consumer stream  (2026-10-30, status: worked-around)
 
 On spark-b (GB10, driver 580.178.04, SDK `8486b6bf58a61039`, CUDA

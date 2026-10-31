@@ -234,7 +234,7 @@ std::expected<FlashAttnOwners, KernelFailure> FlashAttnOwnersFromNode(ggml_tenso
   const auto bounded = LlmpOpInt(node, 4);
   if (bounded != 0 && bounded != 1)
     return Rejected("owner attention has an unsupported root bound");
-  const auto cap = LlmpOpInt(node, 3);
+  const auto cap = LlmpOpFloat(node, 3);
   if (cap != 0 && cap != 50) return Rejected("owner attention has an unsupported softcap");
   FlashAttnOwners in{
       .q = node->src[0],
@@ -243,7 +243,7 @@ std::expected<FlashAttnOwners, KernelFailure> FlashAttnOwnersFromNode(ggml_tenso
       .logical_cohort = static_cast<std::uint32_t>(cohort),
       .owner_count = encoded_count == 0 ? 4U : static_cast<std::uint32_t>(encoded_count),
       .owner_offset = static_cast<std::uint32_t>(offset),
-      .logit_softcap = static_cast<std::uint32_t>(cap),
+      .logit_softcap = cap,
       .bounded_roots = bounded != 0};
   for (std::size_t owner = 0; owner < 4; ++owner) {
     in.k[owner] = node->src[2 + owner];

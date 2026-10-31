@@ -26,6 +26,7 @@
 #include "kernels/ggml/dsv4_qhead.h"
 #include "kernels/ggml/dsv4_weighted_reduce.h"
 #include "kernels/ggml/fattn_owner.h"
+#include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/gemma_moe_fusion.h"
 #include "kernels/ggml/gemma_norm.h"
 #include "kernels/ggml/kv_quant.h"
@@ -114,7 +115,7 @@ std::unexpected<KernelFailure> InvalidGemmaChain() {
 #define LLMP_GGML_NORM_RECIPE(NAME, VARIANT, CHECK, RUN)
 #define LLMP_GGML_RECIPE(NAME, KEY, VARIANT, ARITY, CHECK, RUN) \
   {.name = NAME, .operation = KEY, .variant = VARIANT, .arity = ARITY, .check = CHECK, .run = RUN},
-constexpr std::array<Kernel::Entry, 163> kKernels = {{
+constexpr std::array<Kernel::Entry, 164> kKernels = {{
 #include "kernels/ggml/recipe_entries.inc"
 }};
 #undef LLMP_GGML_RECIPE

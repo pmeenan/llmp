@@ -178,9 +178,13 @@
         {
           "path": "patches/ggml/0012-llmp-f32-f16-binbcast.patch",
           "sha256": "2c2bde65dbccdd4c9558a03acd8b4fae69183e13f67755d22c2eea3ab918ddc8"
+        },
+        {
+          "path": "patches/ggml/0013-llmp-fattn-post-mma-softcap.patch",
+          "sha256": "1013e43f6c941bf3be723a27076b2ed967cdf1976b46a87fc69f76dded692159"
         }
       ],
-      "tree_sha256": "77e2273cefc7338244f3d30e519dd340b09ac999f3e758cecd8309c7e9838ada",
+      "tree_sha256": "3f8f575fd0afbe46d8389b17cacb27de7cbc7d900f43b2eae49e69c70079e516",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

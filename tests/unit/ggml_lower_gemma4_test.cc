@@ -15,9 +15,10 @@
 // that envelope and lowered has leaves that each bind a weight resource, a
 // layer's, owner's or tensor's cache or a step input; its plan's steps cover
 // its nodes; its owners' outputs and staged inputs are the shape's; and the
-// policy's patterns apply (owner attention within the envelope and nowhere
-// outside it, the 26B-A4B's routing and reduce as the fused launches, every
-// other form on its primitives). The assistant's draft steps lower with host
+// policy's patterns apply (qualified decode owner attention retains priority;
+// the common recipe also admits synthetic equal-row two-owner prefill, which
+// the default prompts-alone scheduler does not emit). The 26B-A4B's routing
+// and reduce use fused launches. The assistant's draft steps lower with host
 // masks (its frozen reads' masks) and device masks (the frozen producer).
 // (These graphs were once compared node for node with the M3 graph
 // builders, retired with their runners after the migration's gate.)
@@ -51,6 +52,7 @@
 #include "ir/op.h"
 #include "kernels/common/lower.h"
 #include "kernels/ggml/capabilities.h"
+#include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/gemma_moe_fusion.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/lower.h"
@@ -60,6 +62,7 @@
 #include "planner/pattern.h"
 #include "planner/plan.h"
 #include "planner/policy.h"
+#include "planner/select.h"
 #include "planner/step_shape.h"
 #include "spec/mapping.h"
 #include "spec/mappings/gemma4.h"
@@ -412,6 +415,16 @@ TEST_P(GgmlLowerGemma4, ServingRecipesLowerEverySetupShape) {
   for (const Recipe& r : Recipes(size)) {
     Ir ir_ = TargetIr(size, r);
     ASSERT_EQ(ir_.layouts[0].context, r.context);
+    const auto values = fam::Gemma4Values(p);
+    ASSERT_TRUE(values.has_value());
+    const auto rule = llmp::spec::DefaultRule(
+        llmp::spec::mappings::Gemma4Mapping(), *values, {.context = r.context, .slots = r.slots},
+        {.architecture = ir_.sources[0].architecture, .container = ir_.sources[0].container});
+    ASSERT_TRUE(rule.has_value());
+    ASSERT_NE(*rule, nullptr);
+    EXPECT_TRUE((*rule)->prompts_alone);
+    // SetupCases deliberately measures joined prompts too; the default
+    // scheduler's prompts-alone policy is independent of planner capability.
     // Structural eligibility is common to all serving envelopes; concrete
     // owner/row geometry determines the implementations below.
     EXPECT_FALSE(pl::Disabled(ir_.policy, "narrow_final")) << r.name;
@@ -426,12 +439,65 @@ TEST_P(GgmlLowerGemma4, ServingRecipesLowerEverySetupShape) {
         if (::testing::Test::HasFatalFailure()) return;
         ExpectInputs(w, device_masks);
         if (::testing::Test::HasFatalFailure()) return;
-        // Gemma 4's native owner-attention domain is one returned row
-        // per owner, independent of the mapping's scheduling envelope.
         const bool decode = std::ranges::all_of(c.ir.segments, [](const auto& segment) {
           return segment.rows == 1 && segment.outputs == 1;
         });
-        EXPECT_EQ(w.owners, c.ir.segments.size() > 1 && decode ? 1U : 0U);
+        // The shared pattern additionally admits two equal multirow owners
+        // reading equal cells. Single owners, unequal rows/reads, larger
+        // prefill cohorts and one-row state-only steps remain negative cases.
+        const bool prefill = c.ir.segments.size() == 2 && c.ir.segments[0].rows > 1 &&
+                             c.ir.segments[0].rows == c.ir.segments[1].rows &&
+                             c.ir.segments[0].read_cells == c.ir.segments[1].read_cells;
+        const bool owner_form = (c.ir.segments.size() > 1 && decode) || prefill;
+        EXPECT_EQ(w.owners, owner_form ? 1U : 0U);
+        const auto expected_recipe =
+            prefill ? kg::kFlashAttnOwnersCommonName : kg::kFlashAttnOwnersName;
+        const pl::SelectionView selection(ir_.registry, Gb10(), ir_.policy, false, true);
+        std::size_t owner_nodes = 0;
+        for (const ir::Node& node : w.plan->graph.nodes()) {
+          if (node.key != ir::Fused(ir::FusedKind::kOwnerAttention)) continue;
+          ++owner_nodes;
+          const auto candidates = selection.Candidates(w.plan->graph, node);
+          ASSERT_FALSE(candidates.empty());
+          EXPECT_EQ(ir_.registry.at(candidates.front()).name, expected_recipe);
+          if (!prefill) continue;  // qualified bounded/partial decode retains its checks
+          const auto params = node.Params<ir::OwnerAttnParams>();
+          EXPECT_EQ(params.owners, 2U);
+          EXPECT_EQ(params.cohort, 2U);
+          EXPECT_EQ(params.offset, 0U);
+          EXPECT_EQ(params.attn.scale, 1.0F);
+          EXPECT_EQ(params.attn.softcap, 0.0F);
+          const auto& q = w.plan->graph.tensor(node.src[0]);
+          const auto& mask = w.plan->graph.tensor(node.src[1]);
+          EXPECT_EQ(q.format.encoding, llmp::format::Encoding::kF32);
+          EXPECT_EQ(mask.format.encoding, llmp::format::Encoding::kF16);
+          EXPECT_GT(mask.ne(0), 0U);
+          EXPECT_EQ(mask.ne(0) % 256, 0U);
+          EXPECT_LE(mask.ne(0), c.ir.segments[0].read_cells);
+          EXPECT_EQ(q.ne(1), c.ir.segments[0].rows);
+          EXPECT_EQ(q.ne(2), p.heads);
+          EXPECT_EQ(q.ne(3), 2U);
+          EXPECT_TRUE(q.ne(0) == p.local_head_dim || q.ne(0) == p.global_head_dim);
+          const auto kv_heads = q.ne(0) == p.local_head_dim ? p.local_kv_heads : p.global_kv_heads;
+          EXPECT_EQ(mask.ne(1), PadUp(q.ne(1), 32));
+          EXPECT_EQ(mask.ne(2), 1U);
+          EXPECT_EQ(mask.ne(3), 2U);
+          ASSERT_EQ(node.nsrc, 6U);
+          for (std::uint8_t i = 2; i < node.nsrc; ++i) {
+            const auto& kv = w.plan->graph.tensor(node.src[i]);
+            EXPECT_EQ(kv.format.encoding, llmp::format::Encoding::kF16);
+            EXPECT_EQ(kv.ne(0), q.ne(0));
+            EXPECT_EQ(kv.ne(1), mask.ne(0));
+            EXPECT_EQ(kv.ne(2), kv_heads);
+            EXPECT_EQ(kv.ne(3), 1U);
+          }
+        }
+        EXPECT_EQ(owner_nodes != 0, owner_form);
+        for (const kg::PlanStep& step : w.lowered->plan.steps) {
+          if (step.implementation == kg::kFlashAttnOwnersName ||
+              step.implementation == kg::kFlashAttnOwnersCommonName)
+            EXPECT_EQ(step.implementation, expected_recipe);
+        }
         // Each owner's own outputs.
         std::uint32_t outputs = 0;
         for (const kn::OutputSlot& o : w.lowered->outputs) {

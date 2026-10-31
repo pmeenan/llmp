@@ -1,0 +1,108 @@
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -576,9 +576,37 @@
+     }
+ }
+ 
++// Optional post-MMA softcap for callers whose Q is not divided by cap in half.
++// Existing instantiations retain the original query-scaled arithmetic.
++static __device__ __forceinline__ float ggml_cuda_fattn_softcap_f32(float x, float cap) {
++    const unsigned ax = __float_as_uint(x) & 0x7fffffffu;
++    if (ax == 0) {
++        return x;
++    }
++    const unsigned ac = __float_as_uint(cap) & 0x7fffffffu;
++    // Normal operands may overflow/underflow the ratio: saturation/identity
++    // below handles both. Only subnormal operands need an IEEE double divide
++    // to avoid --use_fast_math's FTZ changing an operand before division.
++    const double ratio = ax < 0x00800000u || ac < 0x00800000u
++        ? __ddiv_rn(double(x), double(cap)) : double(__fdiv_rn(x, cap));
++    // |tanh(r)/r - 1| <= r*r/3 < 5e-9 here, below half an F32 ulp
++    // even at a binade edge. Returning x also avoids tiny-ratio FTZ.
++    if (fabs(ratio) <= 0x1p-13) {
++        return x;
++    }
++    // 1 - tanh(10) < 4.2e-9: cap rounds unchanged in F32. Form its
++    // sign by bits so a subnormal cap is not flushed by multiplication.
++    if (fabs(ratio) >= 10.0) {
++        return __uint_as_float(ac | (__float_as_uint(x) & 0x80000000u));
++    }
++    // The remaining tanh argument is finite and normal. The final explicit
++    // conversion preserves subnormal results, unlike an FTZ F32 multiply.
++    return __double2float_rn(double(cap) * double(tanhf(float(ratio))));
++}
++
+ template<int DKQ, int DV, int ncols1, int ncols2, int nwarps,
+     bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, bool last_iter, bool oob_check,
+-    typename T_A_KQ, typename T_B_KQ, typename T_C_KQ, typename T_A_VKQ, typename T_B_VKQ, typename T_C_VKQ>
++    typename T_A_KQ, typename T_B_KQ, typename T_C_KQ, typename T_A_VKQ, typename T_B_VKQ, typename T_C_VKQ, bool post_mma_softcap = false>
+ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+         const float2 * const __restrict__ Q_f2,
+         const half2  * const __restrict__ K_h2,
+@@ -730,7 +758,11 @@
+         for (int i = 0; i < nbatch_fa/stride; ++i) {
+ #pragma unroll
+             for (int l = 0; l < T_C_KQ::ne; ++l) {
+-                KQ_C[i].x[l] = logit_softcap*tanhf(KQ_C[i].x[l]);
++                if constexpr (post_mma_softcap) {
++                    KQ_C[i].x[l] = ggml_cuda_fattn_softcap_f32(KQ_C[i].x[l], logit_softcap);
++                } else {
++                    KQ_C[i].x[l] = logit_softcap*tanhf(KQ_C[i].x[l]);
++                }
+             }
+         }
+     }
+@@ -1191,7 +1223,7 @@
+ };
+ #endif // defined(TURING_MMA_AVAILABLE)
+ 
+-template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup>
++template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, bool post_mma_softcap = false>
+ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         const float2 * const __restrict__ Q_f2,
+         const half2  * const __restrict__ K_h2,
+@@ -1280,7 +1312,7 @@
+     // Load Q data into tile_Q, either temporarily or permanently.
+     // Q in registers is faster, but register pressure is the biggest bottleneck.
+     // The loading is done with decreasing granularity for D for better memory bandwidth.
+-    const half2 scale_h2 = make_half2(scale, scale);
++    const half2 scale_h2 = post_mma_softcap ? make_half2(1.0f, 1.0f) : make_half2(scale, scale);
+ #pragma unroll
+     for (int stride_k : {warp_size, warp_size/2, warp_size/4, warp_size/8}) {
+         const int k0_start  = stride_k == warp_size ? 0 : DKQ/2 - (DKQ/2) % (2*stride_k);
+@@ -1359,7 +1391,7 @@
+             constexpr int  k_VKQ_sup = nbatch_fa;
+             flash_attn_ext_f16_iter
+                 <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
+-                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
++                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, post_mma_softcap>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                  KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
+@@ -1368,7 +1400,7 @@
+         const     int  k_VKQ_sup = ne11 - kb0*nbatch_fa;
+         flash_attn_ext_f16_iter
+             <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
+-              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
++              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, post_mma_softcap>
+             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+              KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
+@@ -1379,7 +1411,7 @@
+             constexpr int  k_VKQ_sup = nbatch_fa;
+             flash_attn_ext_f16_iter
+                 <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
+-                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
++                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, post_mma_softcap>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                  KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
+@@ -1388,7 +1420,7 @@
+         constexpr int  k_VKQ_sup = nbatch_fa;
+         flash_attn_ext_f16_iter
+             <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
+-             T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
++             T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, post_mma_softcap>
+             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+              KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);

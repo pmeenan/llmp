@@ -1052,6 +1052,19 @@ LLMP_GGML_RECIPE("llmp.dsv4.lid_topk", llmp::ir::Primitive(llmp::ir::Op::kIndexS
                  1, ([](ConstNodes n) { return CheckDsv4LidTopK(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunDsv4LidTopK(launch, n[0]); }))
 
+LLMP_GGML_RECIPE(kFlashAttnOwnersCommonName, llmp::ir::Fused(llmp::ir::FusedKind::kOwnerAttention),
+                 "compiled group-one MMA tiles over explicit owner roots and actual GQA", 1,
+                 ([](ConstNodes n) -> std::expected<void, KernelFailure> {
+                   auto inputs = FlashAttnOwnersCommonFromNode(const_cast<ggml_tensor*>(n[0]));
+                   if (!inputs) return std::unexpected(inputs.error());
+                   return {};
+                 }),
+                 ([](LaunchContext& launch, Nodes n) -> std::expected<void, KernelFailure> {
+                   auto inputs = FlashAttnOwnersCommonFromNode(n[0]);
+                   if (!inputs) return std::unexpected(inputs.error());
+                   return FlashAttnOwnerRootsCommon(launch, *inputs);
+                 }))
+
 LLMP_GGML_RECIPE(kFlashAttnOwnersName, llmp::ir::Primitive(llmp::ir::Op::kAttention),
                  "one to four active F16 independent K/V roots; whole-two/three, "
                  "split-four/eight/twelve or offset-filtered equal-width partial MMA partitions",

@@ -764,12 +764,18 @@ graph) and a `GgmlStepLaunch` over the launch context, whose captures are
 the context's CUDA graphs; the engine reaches it as a `StepBackend`
 (`kernels/common/lower.h`) through `engine/component_source.h`.
 
+The U7a [common owner MMA spike](experiments/owner-attention-capability/README.md)
+adds a separate compiled group-one owner recipe with actual KV-head/GQA geometry
+and F32 softcap. The qualified owner recipe retains ordinary priority. Native
+validation is pending; arbitrary runtime head widths and broader common carriers
+remain open.
+
 Slice G1b added: `fused.owner_attention` lowers to GGML's owner-root node
 (`FlashAttnOwnersNode`, `llmp.flash_attn.owner_roots`, whose capability
 carries `CheckFlashAttnOwners`' contract over the node's extents), with its
 cohort, its offset for a partial cohort's groups only (the builders give
 whole eight- and twelve-owner carriers offset 0), its softcap as the
-kernel's integer and bounded roots where an owner's cache is narrower
+original F32 parameter and bounded roots where an owner's cache is narrower
 than the mask. A fused node GGML runs over its primitive nodes makes each
 of them at its own place in the primitive graph where its sources are
 made, else at the fused node's: the builders' order, with the narrowed

@@ -999,3 +999,33 @@ while historical comparisons retain their original source and image.
   `b1c096f614feada4bea2e21423e8c83eb05fde9e97da56ae15c876a0254603a6`.
   The upstream MIT and llmpalooza Apache-2.0 notices remain recorded in its
   license sidecar. The archive and upstream pin are unchanged.
+
+## Shared common-MMA owner-root variant
+
+The pending [U7a owner capability spike](../experiments/owner-attention-capability/README.md)
+instantiates the pinned shared group-one MMA tile algorithm over independent
+roots, deriving actual GQA and fixup geometry from the operands. Its new
+`fattn_owner_common.cu` retains GGML copyright and `MIT AND Apache-2.0` for
+adapted launch/resource arithmetic. The owner outer loop's D192/group-one
+exemption matches the existing pinned common-head patch, gated to the new
+common template variant; qualified owner specializations retain their path.
+No upstream submission, new source pin or measured speed claim is made.
+
+### Common owner post-MMA softcap arithmetic
+
+Local patch `0013-llmp-fattn-post-mma-softcap.patch` adds a default-false policy
+to the pinned tile and iterator. The common owner variant enables it: Q converts
+at scale1 and the F32 MMA score gets the cap transform afterward. Existing
+instantiations retain the original code branch and query-scaled cap0/50 paths.
+This fixes the shared tile's half-rounded reciprocal assumption for a broader
+F32 cap domain: cap1e7 rounds its inverse19.2% high; cap1e8 rounds to zero;
+cap1e-6 overflows it. Finite/nonzero half classification cannot ensure temperature.
+The opt-in transform uses stable identity/saturation limits and explicit IEEE
+operations for subnormal inputs/results. See the owner-capability report for
+bounds and executable controls. Patch and prepared-tree hashes are in the source
+lock; original GGML MIT attribution and Apache-2.0 changes are retained in its
+license sidecar. Spark B passed16 focused CTest identities and464 independent
+eager/replay comparisons (maximum NMSE2.64133e-7, bound5e-4), followed by the
+unchanged eight-case legacy gate and default-active Gemma2 C4 operation screen.
+See the linked report for exact source identities, retained failures and results;
+integrated shared/model gates remain pending.

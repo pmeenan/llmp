@@ -619,8 +619,13 @@ D-122).
         output-A encoding acceptance. Native build, 21 focused controls and
         all six registered legacy triplets pass; whole-weight multipart
         regrouping and generalized fused output-A remain open.
+        The [common-MMA owner-attention slice](experiments/owner-attention-capability/README.md)
+        admits additional compiled head sizes, actual KV-head geometry and finite
+        positive softcaps. Focused correctness, eight legacy case medians and
+        the registered Gemma2 C4 operation comparison pass. Independent review
+        and merged checks pass; dynamic carriers and runtime head sizes remain open.
         Remaining kernels: QSA's attention-head sizes and prep/pool limits,
-        output-A shapes and encodings (Q8_0 only), owner attention's head counts, sizes and softcap; move
+        output-A shapes and encodings (Q8_0 only), owner-attention dynamic carriers and runtime head sizes; move
         `lower.cc`'s shape-literal sub-selections into capabilities as
         separate implementations so plans and plan keys show them; merge or
         select by capability the ops with one kernel per family (`kRoute`,

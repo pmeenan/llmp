@@ -31,8 +31,9 @@ struct FlashAttnOwners {
   std::uint32_t owner_count = 4;
   // Global sequence origin for an equal-width partial cohort. Legacy paths use zero.
   std::uint32_t owner_offset = 0;
-  // Closed Gemma2 H8/C2 specialization; zero preserves every earlier path.
-  std::uint32_t logit_softcap = 0;
+  // F32 cap payload. The qualified recipe accepts 0/50; the common recipe
+  // applies finite positive caps after MMA, without a half reciprocal scale.
+  float logit_softcap = 0;
   // Opt-in Gemma2 cap50/H8 or no-cap Gemma3 H8/Gemma4 H16/H32 C2.
   // Also opt-in no-cap D256/H8 whole-C12 four-root carriers.
   // Mask width is logical; each aligned K/V

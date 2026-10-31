@@ -2026,7 +2026,7 @@ std::expected<void, KernelFailure> Lowering::MakeFused(NodeId id, const ir::Node
 // fused.owner_attention as GGML's owner-root node (fattn_owner.h): its
 // queries, mask and each owner's K and V views as the node's sources, the
 // cohort's partition (an offset for a partial cohort's groups only, as
-// the builders give it), the softcap the kernel takes as an integer, and
+// the builders give it), the original F32 softcap, and
 // bounded roots where a cache is narrower than the mask.
 std::expected<void, KernelFailure> Lowering::MakeOwners(NodeId id, const ir::Node& n) {
   const auto p = n.Params<ir::OwnerAttnParams>();
@@ -2036,7 +2036,7 @@ std::expected<void, KernelFailure> Lowering::MakeOwners(NodeId id, const ir::Nod
     return Refused("an owner attention of other than one to four owners");
   }
   if (p.attn.scale != 1.0F || p.attn.max_bias != 0.0F || p.attn.sinks || p.attn.sparse_any ||
-      p.attn.n_kv_max != 0 || (p.attn.softcap != 0.0F && p.attn.softcap != 50.0F)) {
+      p.attn.n_kv_max != 0 || !std::isfinite(p.attn.softcap) || p.attn.softcap < 0.0F) {
     return Refused("an owner attention the owner-root kernel does not take");
   }
   const auto source = [&](std::size_t i) { return made_.at(n.src.at(i).v); };
@@ -2053,7 +2053,7 @@ std::expected<void, KernelFailure> Lowering::MakeOwners(NodeId id, const ir::Nod
   for (std::uint32_t o = 0; o < owners; ++o) bounded = bounded || k.at(o)->ne[1] != mask->ne[0];
   ggml_tensor* t = FlashAttnOwnersNode(c_, q, mask, k, v, cohort, owners,
                                        detail::PartialOwnerCohort(cohort) ? p.offset : 0U,
-                                       static_cast<std::uint32_t>(p.attn.softcap), bounded);
+                                       p.attn.softcap, bounded);
   if (auto m = Matches(p_.tensor(n.out[0]), t, "owner attention"); !m) {
     return std::unexpected(m.error());
   }
@@ -5612,12 +5612,17 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       // norm and rotation, and the image's attention with its packed mask
       // and rotation table. Each uses the same validated primitive operands;
       // none consults token metadata, state, side-input builders or saves.
+      // Owner attention likewise consumes explicit Q/mask/K/V sources through
+      // MakeOwners; it neither resolves a segment to state nor synthesizes a
+      // cache pointer. Index/placement retain every root dependency, and the
+      // selected recipe still validates the complete physical carrier.
       if (n.key == ir::Fused(FusedKind::kDupUpAdd) || n.key == ir::Fused(FusedKind::kRmsNormMul) ||
           n.key == ir::Fused(FusedKind::kSpatialChannelNorm) ||
           n.key == ir::Fused(FusedKind::kRmsNormMulRopeSections) ||
           n.key == ir::Fused(FusedKind::kAttentionMaskPack) ||
           n.key == ir::Fused(FusedKind::kRopeTable) ||
           n.key == ir::Fused(FusedKind::kQkAttention) ||
+          n.key == ir::Fused(FusedKind::kOwnerAttention) ||
           n.key == ir::Fused(FusedKind::kLayerNormModulateSplit) ||
           n.key == ir::Fused(FusedKind::kGatedResidualSplit) ||
           n.key == ir::Fused(FusedKind::kGatedResidualModulateSplit))

@@ -5,7 +5,8 @@
 // GGML's outer stream-K controller selects independent owner roots. The
 // optional bounded variant clamps aligned nonempty ranges and emits original
 // neutral fixup data for absent partitions. Tile processing, query conversion,
-// MMA/softmax/reduction and fixup helpers remain unchanged pinned inclusions.
+// MMA/softmax/reduction and fixups use pinned helpers. Common capped instances
+// opt into the shared post-MMA policy; qualified instances keep its default false.
 #pragma once
 
 #include <type_traits>
@@ -55,7 +56,7 @@ static __device__ __forceinline__ void empty_owner_tile(
 
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps,
          bool use_logit_softcap, bool V_is_K_view, bool use_sparse,
-         bool needs_fixup, bool is_fixup, bool Bounded>
+         bool needs_fixup, bool is_fixup, bool Bounded, bool Common = false>
 static __device__ __forceinline__ void process_owner_tile(
         const float2 * Q, const half2 * K, const half2 * V, const half * mask,
         const int32_t * indices, const float * sinks, float2 * dst, float2 * meta,
@@ -76,14 +77,14 @@ static __device__ __forceinline__ void process_owner_tile(
         kb0_stop = min(kb0_stop, actual_tiles);
     }
     flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps,
-        use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup>
+        use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, Common && use_logit_softcap>
         (Q, K, V, mask, indices, sinks, dst, meta, scale, slope, softcap,
          ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V,
          stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
 }
 // clang-format on
 // clang-format off
-template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool Bounded = false>
+template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool Bounded = false, bool Common = false>
 __launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
 static __global__ void flash_attn_owner_f16(
         const char * Q_ptr,
@@ -122,7 +123,9 @@ static __global__ void flash_attn_owner_f16(
         NO_DEVICE_CODE;
         return;
     }
-    if (DKQ == 192 && ncols2 != 8 && ncols2 != 16) {
+    constexpr bool common192 = Common && ncols2 == 1 && (DV == 128 || DV == 192) &&
+        (ncols1 == 8 || ncols1 == 32);
+    if (DKQ == 192 && ncols2 != 8 && ncols2 != 16 && !common192) {
         NO_DEVICE_CODE;
         return;
     }
@@ -225,12 +228,12 @@ static __global__ void flash_attn_owner_f16(
         constexpr bool is_fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         if (kb0_start == 0) {
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
-            process_owner_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, Bounded>
+            process_owner_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, Bounded, Common>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, actual_tiles);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
-            process_owner_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, Bounded>
+            process_owner_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, Bounded, Common>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, actual_tiles);
         }
@@ -276,7 +279,7 @@ static __global__ void flash_attn_owner_f16(
 
     constexpr bool is_fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     constexpr bool needs_fixup = false;
-    process_owner_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, Bounded>
+    process_owner_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, Bounded, Common>
         (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
          ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, actual_tiles);
 #else
