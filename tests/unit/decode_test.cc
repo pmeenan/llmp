@@ -5,20 +5,34 @@
 // of the format layer's for device code, against the format layer itself:
 // block sizes and bytes from format::Info(), the scale atoms' constants and
 // every offset of a range of rows and blocks from format::ScaleAtomOffset.
-// Every profile: the header is vendor-free.
+// Also covers row-invariant dense EXL3 linear, coalesced word scheduling,
+// and grouped mixed-width routed EXL3 MoE execution.
+
+#include "kernels/reference/decode.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <random>
+#include <span>
+#include <vector>
 
 #include "format/encoding.h"
 #include "format/layout.h"
+#include "format/tensor_format.h"
 #include "kernels/decode/operand.h"
+#include "kernels/reference/decode_exl3.h"
 
 namespace {
 
 namespace format = llmp::format;
 namespace decode = llmp::kernels::decode;
+namespace ref = llmp::kernels::reference;
+namespace exl3 = llmp::kernels::reference::exl3;
 
 TEST(DecodeGeometryTest, BlocksMatchTheFormatLayer) {
   EXPECT_EQ(decode::kNvfp4Block, format::Info(format::Encoding::kNvfp4).block_elements);
@@ -68,6 +82,366 @@ TEST(DecodeGeometryTest, ScaleAtomsMatchTheFormatLayer) {
       }
     }
   }
+}
+
+struct TrellisFixture {
+  format::TensorFormat format{};
+  std::vector<std::byte> codes{};
+  std::vector<std::byte> suh{};
+  std::vector<std::byte> svh{};
+
+  exl3::Matrix matrix() const { return exl3::Matrix{.codes = codes, .suh = suh, .svh = svh}; }
+};
+
+TrellisFixture CreateRandomTrellis(std::uint64_t seed, std::uint64_t k, std::uint64_t n,
+                                   std::uint8_t bits, format::Codebook codebook) {
+  TrellisFixture fix;
+  fix.format.encoding = format::Encoding::kExl3Trellis;
+  fix.format.layout = format::Layout::kExl3Tiles;
+  fix.format.shape = {.ne = {k, n, 1, 1}, .rank = 2};
+  fix.format.params.k_bits = bits;
+  fix.format.params.codebook = codebook;
+
+  const std::size_t codes_bytes = (k / 16) * (n / 16) * 32 * bits;
+  fix.codes.resize(codes_bytes);
+  std::mt19937_64 rng(seed);
+  for (std::size_t i = 0; i < codes_bytes; i += 8) {
+    const std::uint64_t val = rng();
+    const std::size_t count = std::min<std::size_t>(8, codes_bytes - i);
+    std::memcpy(fix.codes.data() + i, &val, count);
+  }
+
+  std::uniform_real_distribution<float> dist(0.5f, 2.0f);
+  fix.suh.resize(k * 2);
+  for (std::size_t i = 0; i < k; ++i) {
+    const float val = ((rng() & 1U) != 0 ? 1.0f : -1.0f) * dist(rng);
+    const std::uint16_t h = ref::F32ToF16(val);
+    std::memcpy(fix.suh.data() + (2 * i), &h, 2);
+  }
+
+  fix.svh.resize(n * 2);
+  for (std::size_t i = 0; i < n; ++i) {
+    const float val = ((rng() & 1U) != 0 ? 1.0f : -1.0f) * dist(rng);
+    const std::uint16_t h = ref::F32ToF16(val);
+    std::memcpy(fix.svh.data() + (2 * i), &h, 2);
+  }
+
+  return fix;
+}
+
+TEST(DecodeExl3Test, CoalescedTileLoadCoversEveryBitrateAndWarpLane) {
+  for (std::uint32_t bits = 1; bits <= 8; ++bits) {
+    const std::uint32_t total_words = (256U * bits) / 32U;
+    std::vector<bool> word_covered(total_words, false);
+    std::uint32_t total_active_words = 0;
+
+    for (std::uint32_t lane = 0; lane < 32; ++lane) {
+      const auto load = exl3::ComputeCoalescedTileLoad(bits, lane);
+      EXPECT_EQ(load.next_tile_prefetch_words, load.active_words);
+      EXPECT_LE(load.active_words, 8U);
+
+      for (std::uint32_t i = 0; i < load.active_words; ++i) {
+        const std::uint32_t w = load.word_indices[i];
+        EXPECT_LT(w, total_words);
+        EXPECT_EQ(w % 32, lane);
+        EXPECT_FALSE(word_covered[w]);
+        word_covered[w] = true;
+      }
+      total_active_words += load.active_words;
+    }
+    EXPECT_EQ(total_active_words, total_words);
+    for (std::uint32_t w = 0; w < total_words; ++w) {
+      EXPECT_TRUE(word_covered[w]) << "word " << w << " unvisited for bits=" << bits;
+    }
+  }
+
+  // Bounds checks: out-of-range bits or lane.
+  EXPECT_EQ(exl3::ComputeCoalescedTileLoad(0, 0).active_words, 0U);
+  EXPECT_EQ(exl3::ComputeCoalescedTileLoad(9, 0).active_words, 0U);
+  EXPECT_EQ(exl3::ComputeCoalescedTileLoad(4, 32).active_words, 0U);
+  EXPECT_EQ(exl3::ComputeCoalescedTileLoad(4, 33).active_words, 0U);
+}
+
+TEST(DecodeExl3Test, RowInvariantSplitKProperties) {
+  EXPECT_EQ(exl3::RowInvariantSplitK(0, 128), 1U);
+  EXPECT_EQ(exl3::RowInvariantSplitK(100, 128), 1U);
+  EXPECT_EQ(exl3::RowInvariantSplitK(128, 128), 1U);
+  EXPECT_EQ(exl3::RowInvariantSplitK(256, 128), 2U);
+  EXPECT_EQ(exl3::RowInvariantSplitK(384, 128), 1U);
+  EXPECT_EQ(exl3::RowInvariantSplitK(512, 128), 4U);
+  EXPECT_EQ(exl3::RowInvariantSplitK(768, 128), 2U);
+  EXPECT_EQ(exl3::RowInvariantSplitK(1024, 128), 8U);
+  EXPECT_EQ(exl3::RowInvariantSplitK(2048, 128), 8U);
+  EXPECT_EQ(exl3::RowInvariantSplitK(4096, 4096), 8U);
+
+  // Split-K never depends on rows or other transient state.
+  for (const std::uint64_t k : {128ULL, 256ULL, 512ULL, 1024ULL}) {
+    const std::uint32_t s = exl3::RowInvariantSplitK(k, 128);
+    EXPECT_GE(s, 1U);
+    EXPECT_LE(s, 8U);
+    EXPECT_EQ((k / 128) % s, 0U);
+  }
+}
+
+TEST(DecodeExl3Test, RowInvariantExl3LinearBitExactAcrossBatchSizesAndCodebooks) {
+  constexpr std::array<format::Codebook, 3> kCodebooks = {
+      format::Codebook::k3Inst, format::Codebook::kMcg, format::Codebook::kMul1};
+  constexpr std::array<std::uint64_t, 6> kBatchSizes = {1, 2, 7, 16, 64, 128};
+  constexpr std::uint64_t kK = 128;
+  constexpr std::uint64_t kN = 128;
+
+  // Prepare input test batch (128 rows).
+  std::vector<std::uint16_t> x_f16(128 * kK);
+  std::mt19937_64 rng(42);
+  std::uniform_real_distribution<float> x_dist(-1.5f, 1.5f);
+  for (std::size_t i = 0; i < x_f16.size(); ++i) {
+    x_f16[i] = ref::F32ToF16(x_dist(rng));
+  }
+
+  // Iterate across all 24 (codebook, k_bits) combinations.
+  for (const auto codebook : kCodebooks) {
+    for (std::uint8_t bits = 1; bits <= 8; ++bits) {
+      SCOPED_TRACE(std::format("codebook {} bits {}", static_cast<int>(codebook), bits));
+      const auto fix = CreateRandomTrellis(1000ULL + (static_cast<std::uint64_t>(bits) * 17ULL) +
+                                               static_cast<std::uint64_t>(codebook),
+                                           kK, kN, bits, codebook);
+
+      // Decode weights using Rows to compute ground truth.
+      std::vector<float> w_rows(kN * kK);
+      exl3::Rows(fix.format, fix.matrix(), 0, kN, w_rows);
+
+      // Compute and cache solo outputs for each of the 128 rows.
+      std::vector<std::vector<float>> solo_outputs(128, std::vector<float>(kN));
+      for (std::uint64_t r = 0; r < 128; ++r) {
+        std::span<const std::uint16_t> x_row(x_f16.data() + (r * kK), kK);
+        ASSERT_TRUE(exl3::EvaluateRowInvariantExl3Linear(fix.format, fix.matrix(), x_row, 1,
+                                                         solo_outputs[r]));
+
+        // Check agreement with Rows for row 0.
+        if (r == 0) {
+          for (std::uint64_t col = 0; col < kN; ++col) {
+            float expected = 0.0f;
+            for (std::uint64_t i = 0; i < kK; ++i) {
+              expected += ref::F16ToF32(x_row[i]) * w_rows[(col * kK) + i];
+            }
+            EXPECT_EQ(solo_outputs[0][col], expected) << "col " << col;
+          }
+        }
+      }
+
+      // Verify bit-for-bit row-invariance across every batch size in {1, 2, 7, 16, 64, 128}.
+      for (const std::uint64_t rows : kBatchSizes) {
+        std::vector<float> batch_y(rows * kN);
+        std::span<const std::uint16_t> x_batch(x_f16.data(), rows * kK);
+        ASSERT_TRUE(
+            exl3::EvaluateRowInvariantExl3Linear(fix.format, fix.matrix(), x_batch, rows, batch_y));
+
+        for (std::uint64_t r = 0; r < rows; ++r) {
+          for (std::uint64_t col = 0; col < kN; ++col) {
+            ASSERT_EQ(batch_y[(r * kN) + col], solo_outputs[r][col])
+                << "Mismatch at row " << r << " col " << col << " batch_rows " << rows;
+          }
+        }
+      }
+    }
+  }
+
+  // Also test multi-split K (K=256, splits=2) with kMul1, bits=4.
+  {
+    constexpr std::uint64_t kK256 = 256;
+    const auto fix256 = CreateRandomTrellis(9999, kK256, kN, 4, format::Codebook::kMul1);
+    std::vector<std::uint16_t> x256(128 * kK256);
+    for (std::size_t i = 0; i < x256.size(); ++i) {
+      x256[i] = ref::F32ToF16(x_dist(rng));
+    }
+
+    std::vector<float> solo0(kN);
+    ASSERT_TRUE(exl3::EvaluateRowInvariantExl3Linear(fix256.format, fix256.matrix(),
+                                                     std::span(x256.data(), kK256), 1, solo0));
+
+    for (const std::uint64_t rows : kBatchSizes) {
+      std::vector<float> batch(rows * kN);
+      ASSERT_TRUE(exl3::EvaluateRowInvariantExl3Linear(
+          fix256.format, fix256.matrix(), std::span(x256.data(), rows * kK256), rows, batch));
+      for (std::uint64_t col = 0; col < kN; ++col) {
+        EXPECT_EQ(batch[col], solo0[col]) << "K=256 batch_rows " << rows << " col " << col;
+      }
+    }
+  }
+}
+
+TEST(DecodeExl3Test, GroupedMixedWidthExl3MoeBitExactAndRowInvariant) {
+  constexpr std::uint64_t kHIn = 128;
+  constexpr std::uint64_t kInter = 128;
+  constexpr std::uint64_t kHOut = 128;
+  constexpr std::uint64_t kNumExperts = 5;
+  constexpr std::uint64_t kTopK = 2;
+  constexpr std::uint64_t kMaxRows = 16;
+
+  // Build heterogeneous mixed-width experts covering bitrates {2, 3, 4, 6, 8} and all 3 codebooks.
+  struct ExpertSpec {
+    std::uint8_t gate_bits;
+    format::Codebook gate_cb;
+    std::uint8_t up_bits;
+    format::Codebook up_cb;
+    std::uint8_t down_bits;
+    format::Codebook down_cb;
+  };
+  constexpr std::array<ExpertSpec, 5> kSpecs = {{
+      {.gate_bits = 2,
+       .gate_cb = format::Codebook::kMcg,
+       .up_bits = 2,
+       .up_cb = format::Codebook::k3Inst,
+       .down_bits = 3,
+       .down_cb = format::Codebook::kMul1},
+      {.gate_bits = 3,
+       .gate_cb = format::Codebook::k3Inst,
+       .up_bits = 4,
+       .up_cb = format::Codebook::kMul1,
+       .down_bits = 2,
+       .down_cb = format::Codebook::kMcg},
+      {.gate_bits = 4,
+       .gate_cb = format::Codebook::kMul1,
+       .up_bits = 6,
+       .up_cb = format::Codebook::kMcg,
+       .down_bits = 4,
+       .down_cb = format::Codebook::k3Inst},
+      {.gate_bits = 6,
+       .gate_cb = format::Codebook::kMcg,
+       .up_bits = 8,
+       .up_cb = format::Codebook::k3Inst,
+       .down_bits = 6,
+       .down_cb = format::Codebook::kMul1},
+      {.gate_bits = 8,
+       .gate_cb = format::Codebook::k3Inst,
+       .up_bits = 3,
+       .up_cb = format::Codebook::kMcg,
+       .down_bits = 8,
+       .down_cb = format::Codebook::kMul1},
+  }};
+
+  std::vector<TrellisFixture> gate_fixtures;
+  std::vector<TrellisFixture> up_fixtures;
+  std::vector<TrellisFixture> down_fixtures;
+  std::vector<exl3::Exl3ExpertWeights> experts(kNumExperts);
+
+  for (std::size_t e = 0; e < kNumExperts; ++e) {
+    const auto& spec = kSpecs[e];
+    gate_fixtures.push_back(
+        CreateRandomTrellis(100ULL + e, kHIn, kInter, spec.gate_bits, spec.gate_cb));
+    up_fixtures.push_back(CreateRandomTrellis(200ULL + e, kHIn, kInter, spec.up_bits, spec.up_cb));
+    down_fixtures.push_back(
+        CreateRandomTrellis(300ULL + e, kInter, kHOut, spec.down_bits, spec.down_cb));
+
+    experts[e].gate = {.format = gate_fixtures.back().format,
+                       .matrix = gate_fixtures.back().matrix()};
+    experts[e].up = {.format = up_fixtures.back().format, .matrix = up_fixtures.back().matrix()};
+    experts[e].down = {.format = down_fixtures.back().format,
+                       .matrix = down_fixtures.back().matrix()};
+  }
+
+  // Inputs for 16 rows.
+  std::vector<std::uint16_t> x_f16(kMaxRows * kHIn);
+  std::mt19937_64 rng(777);
+  std::uniform_real_distribution<float> x_dist(-1.0f, 1.0f);
+  for (std::size_t i = 0; i < x_f16.size(); ++i) {
+    x_f16[i] = ref::F32ToF16(x_dist(rng));
+  }
+
+  std::vector<std::int32_t> expert_ids(kMaxRows * kTopK);
+  std::vector<float> routing_weights(kMaxRows * kTopK);
+  for (std::uint64_t r = 0; r < kMaxRows; ++r) {
+    expert_ids[(r * kTopK) + 0] = static_cast<std::int32_t>(r % kNumExperts);
+    expert_ids[(r * kTopK) + 1] = static_cast<std::int32_t>((r + 2) % kNumExperts);
+    routing_weights[(r * kTopK) + 0] = 0.65f;
+    routing_weights[(r * kTopK) + 1] = 0.35f;
+  }
+
+  // Precompute solo outputs for all rows.
+  std::vector<std::vector<float>> solo_outputs(kMaxRows, std::vector<float>(kHOut));
+  for (std::uint64_t r = 0; r < kMaxRows; ++r) {
+    std::span<const std::uint16_t> x_row(x_f16.data() + (r * kHIn), kHIn);
+    std::span<const std::int32_t> ids_row(expert_ids.data() + (r * kTopK), kTopK);
+    std::span<const float> weights_row(routing_weights.data() + (r * kTopK), kTopK);
+    ASSERT_TRUE(exl3::EvaluateGroupedMixedWidthExl3Moe(experts, x_row, 1, kTopK, ids_row,
+                                                       weights_row, solo_outputs[r]));
+  }
+
+  // Verify bit-for-bit exact across batch sizes {1, 4, 16}.
+  for (const std::uint64_t rows : {1ULL, 4ULL, 16ULL}) {
+    std::vector<float> batch_out(rows * kHOut);
+    std::span<const std::uint16_t> x_batch(x_f16.data(), rows * kHIn);
+    std::span<const std::int32_t> ids_batch(expert_ids.data(), rows * kTopK);
+    std::span<const float> weights_batch(routing_weights.data(), rows * kTopK);
+
+    ASSERT_TRUE(exl3::EvaluateGroupedMixedWidthExl3Moe(experts, x_batch, rows, kTopK, ids_batch,
+                                                       weights_batch, batch_out));
+
+    for (std::uint64_t r = 0; r < rows; ++r) {
+      for (std::uint64_t c = 0; c < kHOut; ++c) {
+        ASSERT_EQ(batch_out[(r * kHOut) + c], solo_outputs[r][c])
+            << "MoE mismatch at row " << r << " col " << c << " batch_rows " << rows;
+      }
+    }
+  }
+}
+
+TEST(DecodeExl3Test, RowInvariantLinearAndMoeRejectInvalidInputs) {
+  constexpr std::uint64_t kK = 128;
+  constexpr std::uint64_t kN = 128;
+  auto fix = CreateRandomTrellis(1234, kK, kN, 4, format::Codebook::kMcg);
+  std::vector<std::uint16_t> x(kK, 0x3C00);  // 1.0 in F16
+  std::vector<float> y(kN, 0.0f);
+
+  // Linear: rows bounds
+  EXPECT_FALSE(exl3::EvaluateRowInvariantExl3Linear(fix.format, fix.matrix(), x, 0, y));
+  EXPECT_FALSE(exl3::EvaluateRowInvariantExl3Linear(fix.format, fix.matrix(), x, 129, y));
+
+  // Linear: size mismatch
+  std::vector<std::uint16_t> x_short(kK - 1);
+  EXPECT_FALSE(exl3::EvaluateRowInvariantExl3Linear(fix.format, fix.matrix(), x_short, 1, y));
+  std::vector<float> y_short(kN - 1);
+  EXPECT_FALSE(exl3::EvaluateRowInvariantExl3Linear(fix.format, fix.matrix(), x, 1, y_short));
+
+  // Linear: non-transformable
+  auto unaligned = fix.format;
+  unaligned.shape.ne[0] = 100;
+  EXPECT_FALSE(exl3::EvaluateRowInvariantExl3Linear(unaligned, fix.matrix(), x, 1, y));
+
+  // Linear: invalid codebook or bits
+  auto bad_cb = fix.format;
+  bad_cb.params.codebook = format::Codebook::kNone;
+  EXPECT_FALSE(exl3::EvaluateRowInvariantExl3Linear(bad_cb, fix.matrix(), x, 1, y));
+  auto bad_bits = fix.format;
+  bad_bits.params.k_bits = 0;
+  EXPECT_FALSE(exl3::EvaluateRowInvariantExl3Linear(bad_bits, fix.matrix(), x, 1, y));
+
+  // Linear: truncated matrix parts
+  exl3::Matrix trunc = fix.matrix();
+  trunc.codes = trunc.codes.subspan(0, trunc.codes.size() - 1);
+  EXPECT_FALSE(exl3::EvaluateRowInvariantExl3Linear(fix.format, trunc, x, 1, y));
+
+  // MoE error checks
+  exl3::Exl3ExpertWeights exp{.gate = {.format = fix.format, .matrix = fix.matrix()},
+                              .up = {.format = fix.format, .matrix = fix.matrix()},
+                              .down = {.format = fix.format, .matrix = fix.matrix()}};
+  std::array<exl3::Exl3ExpertWeights, 1> experts = {exp};
+  std::array<std::int32_t, 1> ids = {0};
+  std::array<float, 1> weights = {1.0f};
+
+  // MoE: rows bounds
+  EXPECT_FALSE(exl3::EvaluateGroupedMixedWidthExl3Moe(experts, x, 0, 1, ids, weights, y));
+  EXPECT_FALSE(exl3::EvaluateGroupedMixedWidthExl3Moe(experts, x, 129, 1, ids, weights, y));
+
+  // MoE: top_k bounds
+  EXPECT_FALSE(exl3::EvaluateGroupedMixedWidthExl3Moe(experts, x, 1, 0, ids, weights, y));
+  EXPECT_FALSE(exl3::EvaluateGroupedMixedWidthExl3Moe(experts, x, 1, 2, ids, weights, y));
+
+  // MoE: expert_ids out of bounds
+  std::array<std::int32_t, 1> bad_ids = {1};
+  EXPECT_FALSE(exl3::EvaluateGroupedMixedWidthExl3Moe(experts, x, 1, 1, bad_ids, weights, y));
+  std::array<std::int32_t, 1> neg_ids = {-1};
+  EXPECT_FALSE(exl3::EvaluateGroupedMixedWidthExl3Moe(experts, x, 1, 1, neg_ids, weights, y));
 }
 
 }  // namespace

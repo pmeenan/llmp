@@ -264,5 +264,178 @@ void Rows(const format::TensorFormat& f, const Matrix& m, std::uint64_t first, s
   }
 }
 
+std::uint32_t RowInvariantSplitK(std::uint64_t k, std::uint64_t n) {
+  (void)n;
+  if (k == 0 || k % kHadamardBlock != 0) {
+    return 1;
+  }
+  const std::uint64_t blocks = k / kHadamardBlock;
+  for (std::uint32_t s : {8U, 4U, 2U}) {
+    if (blocks % s == 0) {
+      return s;
+    }
+  }
+  return 1;
+}
+
+CoalescedTileLoad ComputeCoalescedTileLoad(std::uint32_t bits, std::uint32_t lane) {
+  CoalescedTileLoad result{};
+  if (bits < 1 || bits > 8 || lane >= 32) {
+    return result;
+  }
+  const std::uint32_t total_words = (256U * bits) / 32U;
+  for (std::uint32_t w = lane; w < total_words; w += 32U) {
+    if (result.active_words < result.word_indices.size()) {
+      result.word_indices[result.active_words++] = w;
+    }
+  }
+  result.next_tile_prefetch_words = result.active_words;
+  return result;
+}
+
+bool EvaluateRowInvariantExl3Linear(const format::TensorFormat& format, const Matrix& matrix,
+                                    std::span<const std::uint16_t> x_f16, std::uint64_t rows,
+                                    std::span<float> y_f32) {
+  if (rows < 1 || rows > 128) {
+    return false;
+  }
+  if (!Transformable(format)) {
+    return false;
+  }
+  const std::uint64_t k = format.shape.ne[0];
+  const std::uint64_t n = format.shape.ne[1];
+  if (x_f16.size() != rows * k || y_f32.size() != rows * n) {
+    return false;
+  }
+  if (format.params.k_bits < 1 || format.params.k_bits > 8) {
+    return false;
+  }
+  if (format.params.codebook != format::Codebook::k3Inst &&
+      format.params.codebook != format::Codebook::kMcg &&
+      format.params.codebook != format::Codebook::kMul1) {
+    return false;
+  }
+  const std::uint64_t required_codes_bytes =
+      (k / kTile) * (n / kTile) * 32ULL * format.params.k_bits;
+  const std::uint64_t required_suh_bytes = k * sizeof(std::uint16_t);
+  const std::uint64_t required_svh_bytes = n * sizeof(std::uint16_t);
+  if (matrix.codes.size() < required_codes_bytes || matrix.suh.size() < required_suh_bytes ||
+      matrix.svh.size() < required_svh_bytes) {
+    return false;
+  }
+
+  std::vector<float> w(n * k);
+  Rows(format, matrix, 0, n, w);
+
+  const std::uint32_t splits = RowInvariantSplitK(k, n);
+  const std::uint64_t slice_len = k / splits;
+
+  for (std::uint64_t r = 0; r < rows; ++r) {
+    const std::uint16_t* xr = x_f16.data() + (r * k);
+    float* yr = y_f32.data() + (r * n);
+    for (std::uint64_t col = 0; col < n; ++col) {
+      const float* wn = w.data() + (col * k);
+      float total = 0.0f;
+      for (std::uint32_t s = 0; s < splits; ++s) {
+        const std::uint64_t k_start = s * slice_len;
+        const std::uint64_t k_end = k_start + slice_len;
+        float slice_sum = 0.0f;
+        for (std::uint64_t i = k_start; i < k_end; ++i) {
+          slice_sum += F16ToF32(xr[i]) * wn[i];
+        }
+        total += slice_sum;
+      }
+      yr[col] = total;
+    }
+  }
+  return true;
+}
+
+bool EvaluateGroupedMixedWidthExl3Moe(std::span<const Exl3ExpertWeights> experts,
+                                      std::span<const std::uint16_t> x_f16, std::uint64_t rows,
+                                      std::uint64_t top_k, std::span<const std::int32_t> expert_ids,
+                                      std::span<const float> routing_weights,
+                                      std::span<float> out_f32) {
+  if (rows < 1 || rows > 128 || top_k < 1 || experts.empty() || top_k > experts.size()) {
+    return false;
+  }
+  const std::uint64_t h_in = experts[0].gate.format.shape.ne[0];
+  const std::uint64_t h_out = experts[0].down.format.shape.ne[1];
+  if (x_f16.size() != rows * h_in || out_f32.size() != rows * h_out) {
+    return false;
+  }
+  if (expert_ids.size() != rows * top_k || routing_weights.size() != rows * top_k) {
+    return false;
+  }
+
+  for (std::size_t e = 0; e < experts.size(); ++e) {
+    const auto& exp = experts[e];
+    const std::uint64_t inter = exp.gate.format.shape.ne[1];
+    if (exp.gate.format.shape.ne[0] != h_in || exp.up.format.shape.ne[0] != h_in ||
+        exp.up.format.shape.ne[1] != inter || exp.down.format.shape.ne[0] != inter ||
+        exp.down.format.shape.ne[1] != h_out) {
+      return false;
+    }
+    if (!Transformable(exp.gate.format) || !Transformable(exp.up.format) ||
+        !Transformable(exp.down.format)) {
+      return false;
+    }
+  }
+
+  for (const std::int32_t id : expert_ids) {
+    if (id < 0 || static_cast<std::size_t>(id) >= experts.size()) {
+      return false;
+    }
+  }
+
+  std::fill(out_f32.begin(), out_f32.end(), 0.0f);
+
+  auto Silu = [](float x) -> float { return x / (1.0f + std::exp(-x)); };
+
+  std::vector<float> gate_out;
+  std::vector<float> up_out;
+  std::vector<std::uint16_t> swiglu_f16;
+  std::vector<float> down_out(h_out);
+
+  for (std::uint64_t r = 0; r < rows; ++r) {
+    const std::span<const std::uint16_t> x_row = x_f16.subspan(r * h_in, h_in);
+    float* out_row = out_f32.data() + (r * h_out);
+
+    for (std::uint64_t slot = 0; slot < top_k; ++slot) {
+      const std::size_t slot_idx = (r * top_k) + slot;
+      const std::size_t e_idx = static_cast<std::size_t>(expert_ids[slot_idx]);
+      const float weight = routing_weights[slot_idx];
+      const auto& exp = experts[e_idx];
+      const std::uint64_t inter = exp.gate.format.shape.ne[1];
+
+      gate_out.resize(inter);
+      up_out.resize(inter);
+      swiglu_f16.resize(inter);
+
+      if (!EvaluateRowInvariantExl3Linear(exp.gate.format, exp.gate.matrix, x_row, 1, gate_out)) {
+        return false;
+      }
+      if (!EvaluateRowInvariantExl3Linear(exp.up.format, exp.up.matrix, x_row, 1, up_out)) {
+        return false;
+      }
+
+      for (std::uint64_t i = 0; i < inter; ++i) {
+        swiglu_f16[i] = F32ToF16(Silu(gate_out[i]) * up_out[i]);
+      }
+
+      if (!EvaluateRowInvariantExl3Linear(exp.down.format, exp.down.matrix, swiglu_f16, 1,
+                                          down_out)) {
+        return false;
+      }
+
+      for (std::uint64_t c = 0; c < h_out; ++c) {
+        out_row[c] += weight * down_out[c];
+      }
+    }
+  }
+
+  return true;
+}
+
 }  // namespace exl3
 }  // namespace llmp::kernels::reference

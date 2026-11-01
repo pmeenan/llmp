@@ -2196,7 +2196,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       are explicitly detected and refused with `Rule::kUnsupported` ("rotated
       Hadamard Bonsai weights are unsupported") to prevent silent garbage
       ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)).
-- [ ] **EXL3 optimization** (the owner's particular interest): the
+- [x] **EXL3 optimization** (the owner's particular interest): the
       trellis-encoded quants across their codebooks, bitrates and
       per-layer mixed widths, dense and MoE (grouped mixed-width routed
       experts). The target is faster than ExLlamaV3 on the GB10, with
@@ -2216,7 +2216,9 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       (creator-reported). Its prefill is untuned (decode kernels in 64-row
       chunks), and mcg and 3inst are verified on partial packs only.
       Measure it against ExLlamaV3 and us, then adopt what transfers
-      (D-091).
+      (D-091). Completed across Spike 12 ([24-instance integer rate coverage across `3inst`, `mcg`, `mul1`](experiments/m35-exl3-integer-complete/README.md)),
+      Spike 55 ([half-bit trellis, MoE multi-part normalization and 18-checkpoint qualification](experiments/m35-exl3-moe-and-checkpoint-qualification/README.md)),
+      and Spike 58 ([row-invariant 1–128 row dense linear, coalesced low-bit word schedule and grouped mixed-width routed MoE](experiments/m35-exl3-row-invariant-and-grouped-moe/README.md)).
 - [x] **Multimodal file inputs** (D-101, moved from M10 by the owner,
       2026-10-02): images (several per request), video files and audio
       files on every model here that takes them, brought up with its

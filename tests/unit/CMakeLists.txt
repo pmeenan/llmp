@@ -555,7 +555,7 @@ target_link_libraries(q8_state_test PRIVATE llmp_components llmp_reference_kerne
 llmp_gtest(q8_state_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(decode_test decode_test.cc)
-target_link_libraries(decode_test PRIVATE llmp_format)
+target_link_libraries(decode_test PRIVATE llmp_format llmp_reference_kernels)
 llmp_gtest(decode_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 # The graph IR (D-107): the builder's shape rules, the verifier, the

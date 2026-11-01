@@ -1235,6 +1235,16 @@ Implemented M3.5 EXL3 fractional-bit trellis, multi-part matrix normalization, a
 - **Verified in unit and live checkpoint qualification tests (`tests/unit/import_test.cc`, `tests/unit/import_normalize_test.cc`, `tests/unit/import_readers_test.cc`):**
   `ImportNormalizeTest.*` (69/69 passed), `ImportExl3Test.*` (3/3 passed), `ImportRealArchivesTest.ReadAllArchivedM35Exl3Checkpoints` (18/18 archived EXL3 checkpoints across dense and MoE families passed), and `ImportRealArchivesTest.NormalizeGemma4DenseAndMoeExl3Checkpoints` (dense `mul1`/`mcg` and 128-expert MoE `gemma-4-26B-A4B-it-exl3` passed).
 
+## Row-invariant EXL3 linear, coalesced low-bit word schedule and grouped mixed-width MoE (2026-10-31, Spike 58)
+
+Implemented M3.5 EXL3 optimization primitives for row-invariant 1–128 row dense linear evaluation, coalesced warp word-load schedules, and grouped mixed-width routed MoE experts (`docs/plan.md` lines 2199–2219; Spike 58; `docs/decisions.md` D-053, D-080, D-091, D-092, D-107, D-108) ([details](experiments/m35-exl3-row-invariant-and-grouped-moe/README.md), prospective protocol `/tmp/protocol-m35-exl3-row-invariant-and-grouped-moe.md`, SHA-256 `597c466c7beb0127e3723dace6e908fbeb38aa131881f25dd6aa606ad6ddbf80`):
+- **Deterministic K-Split & Coalesced Word Schedule (`src/kernels/reference/decode_exl3.{h,cc}`):**
+  Added `RowInvariantSplitK(k, n)` selecting deterministic K-splits in `[1, 8]` from `(k, n)` independent of batch size `rows`, and `ComputeCoalescedTileLoad(bits, lane)` computing coalesced 32-bit word loads across warp lanes `0..31` for `bits = 1..8` with next-tile prefetch counts.
+- **Row-Invariant Dense EXL3 Linear & Grouped Mixed-Width Routed MoE (`src/kernels/reference/decode_exl3.{h,cc}`):**
+  Added `EvaluateRowInvariantExl3Linear` (`1..128` rows across all 24 `(codebook, k_bits)` combinations, bit-exact across solo and batched runs and matching `Rows`), and `EvaluateGroupedMixedWidthExl3Moe` (grouped mixed-width routed EXL3 MoE experts with fused SwiGLU and deterministic slot-ordered top-k combine without cross-expert atomics).
+- **Verified across `native`, `cpu`, `cross`, and `spark` (`tests/unit/decode_test.cc`):**
+  All 7/7 tests in `decode_test` passed.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,
