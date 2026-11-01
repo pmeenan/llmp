@@ -217,7 +217,7 @@ the commit gate.
 | [docs/m1-record.md](docs/m1-record.md) | Where an M1 result came from: each bootstrap item's outcome, verification hosts and hand-offs. Frozen history |
 | [docs/m2-record.md](docs/m2-record.md) | Where an M2 result came from: each resource-core and backend-proof item's outcome, commits, reports and caveats, and the gate. Frozen history |
 | [docs/m3-record.md](docs/m3-record.md) | Frozen M3 task history, accepted speed exceptions, final profile/quality and swap evidence, build/package checks and work handed on |
-| [docs/m35-record.md](docs/m35-record.md) | Frozen M3.5 record: memory modes, U1–U10, F1–F20, model families, formats, drafters, multimodal encoders, Clef decision models, speech and diffusion generation routes, Qwen3.8 diagnostics, exit-criteria evidence and work handed on |
+| [docs/m35-record.md](docs/m35-record.md) | The in-progress M3.5 record: the memory modes, U1–U10 and the foundation review's F-series fixes with their commits, results and evidence links (frozen when M3.5 closes) |
 | [docs/m36-record.md](docs/m36-record.md) | Frozen M3.6 record: exit-criteria evidence, final speed table, owner decisions, accepted exceptions, the classified review follow-ups and work handed on to M3.5, M4 and M9 |
 | [docs/vision.md](docs/vision.md) | Why the project exists, who it's for, success criteria, non-goals |
 | [docs/features.md](docs/features.md) | The feature matrix: confirmed scope, proposed additions, open questions |
