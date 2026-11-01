@@ -2615,4 +2615,41 @@ TEST_F(EngineLlmTest, CertainSpanTruncatesBeforeStopTokenAndPreservesBranchState
   EXPECT_EQ(next.out.tokens, Chain(continued, 4));
 }
 
+TEST_F(EngineLlmTest, SampledSpeculativeVerificationTracksAcceptanceProfileAndHistoryDrafts) {
+  Start(/*drafters=*/true, /*speculate=*/true);
+  llm_->set_history_copy_fallback(true);
+  llm_->set_min_draft_confidence(0.25f);
+  EXPECT_TRUE(llm_->history_copy_fallback());
+  EXPECT_FLOAT_EQ(llm_->min_draft_confidence(), 0.25f);
+
+  const auto prompt = std::vector<std::int32_t>{4, 5, 6, 7, 8, 9, 4, 5, 6, 7};
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused));
+
+  // Verify history-copy fallback merges with learned drafts when budget remains.
+  const std::array<llmp::execution::DraftProposal, 1> learned{llmp::execution::DraftProposal{
+      .token = 8, .source = llmp::execution::ProposalSource::kLearnedDrafter, .confidence = 1.0f}};
+  const auto merged = llm_->ProposeDraftsWithHistory(BranchAt(0), learned, 3);
+  ASSERT_GE(merged.size(), 2U);
+  EXPECT_EQ(merged[0].token, 8);
+  EXPECT_EQ(merged[1].source, llmp::execution::ProposalSource::kHistoryCopy);
+
+  // Run speculative generation with non-greedy sampling (temperature > 0, top_k > 1)
+  // exercising SampleDraft, VerifySampledDraft, and AcceptanceProfile observation.
+  rt::GenerateOptions options;
+  options.max_tokens = 8;
+  options.stop = false;
+  options.seed = 42;
+  options.sampling = llmp::execution::SamplingParams{
+      .temperature = 0.8f, .top_k = 4, .top_p = 0.95f, .min_p = 0.0f};
+  rt::Generation out;
+  ASSERT_TRUE(BranchAt(0).Generate(head, options, out));
+  EXPECT_EQ(out.tokens.size(), 8U);
+  EXPECT_GT(llm_->acceptance_profile(0).Steps(llmp::execution::ProposalSource::kLearnedDrafter),
+            0U);
+  Close();
+}
+
 }  // namespace

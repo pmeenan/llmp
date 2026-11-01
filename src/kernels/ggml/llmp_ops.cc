@@ -138,6 +138,8 @@ constinit std::array kTagRoundedIndexScore = std::to_array("llmp.rounded_index_s
 constinit std::array kTagDsv4LidTopK = std::to_array("llmp.mqa.lid_topk");
 constinit std::array kTagCausalMask = std::to_array("llmp.causal.mask");
 constinit std::array kTagFlashAttnOwners = std::to_array("llmp.flash_attn.owner_roots");
+constinit std::array kTagSsmScan = std::to_array("llmp.ssm.scan");
+constinit std::array kTagGdnRect = std::to_array("llmp.gdn.rect");
 constinit std::array kTagDsv4SparseMask = std::to_array("llmp.mqa.sparse_mask");
 
 // Where a norm's epsilon sits in op_params: after GGML's custom parameters.
@@ -249,6 +251,8 @@ LlmpOp LlmpOpOf(const ggml_tensor* node) {
       {kTagDsv4QHead.data(), LlmpOp::kDsv4QHead},
       {kTagDsv4OutA.data(), LlmpOp::kDsv4OutA},
       {kTagGdnStep.data(), LlmpOp::kGdnStep},
+      {kTagSsmScan.data(), LlmpOp::kSsmScan},
+      {kTagGdnRect.data(), LlmpOp::kGatedDeltaNetRect},
       {kTagGdnGates.data(), LlmpOp::kGdnGates},
       {kTagSinkhorn.data(), LlmpOp::kSinkhorn},
       {kTagVisibleTopK.data(), LlmpOp::kVisibleTopK},
@@ -656,6 +660,31 @@ ggml_tensor* GdnStep(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml
   return WithInts(Custom(context, GGML_TYPE_F32, {v->ne[0], v->ne[1], v->ne[2], 1},
                          {q, k, v, g, beta, state}, kTagGdnStep.data()),
                   {write_state ? 0 : 1});
+}
+
+ggml_tensor* SsmScan(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
+                     ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state) {
+  const std::int64_t sk = q->ne[0];
+  const std::int64_t sv = v->ne[0];
+  const std::int64_t hv = v->ne[1];
+  const std::int64_t nt = v->ne[2];
+  const std::int64_t b = v->ne[3];
+  const std::int64_t total = (sv * hv * nt * b) + (sk * sv * hv * b);
+  return Custom(context, GGML_TYPE_F32, {total, 1, 1, 1}, {q, k, v, g, beta, state},
+                kTagSsmScan.data());
+}
+
+ggml_tensor* GatedDeltaNetRect(ggml_context* context, ggml_tensor* q, ggml_tensor* k,
+                               ggml_tensor* v, ggml_tensor* g, ggml_tensor* beta,
+                               ggml_tensor* state) {
+  const std::int64_t sk = q->ne[0];
+  const std::int64_t sv = v->ne[0];
+  const std::int64_t hv = v->ne[1];
+  const std::int64_t nt = v->ne[2];
+  const std::int64_t b = v->ne[3];
+  const std::int64_t total = (sv * hv * nt * b) + (sk * sv * hv * b);
+  return Custom(context, GGML_TYPE_F32, {total, 1, 1, 1}, {q, k, v, g, beta, state},
+                kTagGdnRect.data());
 }
 
 namespace {
@@ -2033,6 +2062,90 @@ std::expected<void, KernelFailure> CheckGdnStep(const ggml_tensor* node) {
     }
   }
   return CheckDense(node, {g, beta, state});
+}
+
+std::expected<void, KernelFailure> CheckSsmScan(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kSsmScan, 6); !checked) {
+    return checked;
+  }
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* g = node->src[3];
+  const ggml_tensor* beta = node->src[4];
+  const ggml_tensor* state = node->src[5];
+  for (const ggml_tensor* tensor : {q, k, v, g, beta, state}) {
+    if (!IsF32(tensor)) {
+      return Rejected("llmp.ssm.scan takes F32 operands");
+    }
+  }
+  if (!IsF32(node) || AnyEmpty({node, q, k, v, g, beta, state}) ||
+      !AllSane({node, q, k, v, g, beta, state}) || !AllCurrent({q, k, v})) {
+    return Rejected("llmp.ssm.scan on an empty, unmeasurable or stale tensor");
+  }
+  const std::int64_t sk = q->ne[0];
+  const std::int64_t sv = v->ne[0];
+  const std::int64_t heads = v->ne[1];
+  const std::int64_t tokens = v->ne[2];
+  const std::int64_t b = v->ne[3];
+  if (!ggml_are_same_shape(q, k) || q->ne[2] != tokens || q->ne[1] <= 0 || heads % q->ne[1] != 0 ||
+      b % q->ne[3] != 0 || (g->ne[0] != 1 && g->ne[0] != sk) || g->ne[1] != heads ||
+      g->ne[2] != tokens || g->ne[3] != b || beta->ne[0] != 1 || beta->ne[1] != heads ||
+      beta->ne[2] != tokens || beta->ne[3] != b || state->ne[0] != sk || state->ne[1] != sv ||
+      state->ne[2] != heads || state->ne[3] != b) {
+    return Rejected("llmp.ssm.scan shape mismatch");
+  }
+  const std::int64_t total = (sv * heads * tokens * b) + (sk * sv * heads * b);
+  if (node->ne[0] != total || node->ne[1] != 1 || node->ne[2] != 1 || node->ne[3] != 1) {
+    return Rejected("llmp.ssm.scan output buffer size mismatch");
+  }
+  if (!ggml_is_contiguous_rows(q) || !ggml_is_contiguous_rows(v) || !ggml_are_same_stride(q, k) ||
+      !detail::ElementStrides(q) || !detail::ElementStrides(v)) {
+    return Rejected("llmp.ssm.scan strides mismatch");
+  }
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckGatedDeltaNetRect(const ggml_tensor* node) {
+  if (auto checked = CheckCustom(node, LlmpOp::kGatedDeltaNetRect, 6); !checked) {
+    return checked;
+  }
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* g = node->src[3];
+  const ggml_tensor* beta = node->src[4];
+  const ggml_tensor* state = node->src[5];
+  for (const ggml_tensor* tensor : {q, k, v, g, beta, state}) {
+    if (!IsF32(tensor)) {
+      return Rejected("llmp.gdn.rect takes F32 operands");
+    }
+  }
+  if (!IsF32(node) || AnyEmpty({node, q, k, v, g, beta, state}) ||
+      !AllSane({node, q, k, v, g, beta, state}) || !AllCurrent({q, k, v})) {
+    return Rejected("llmp.gdn.rect on an empty, unmeasurable or stale tensor");
+  }
+  const std::int64_t sk = q->ne[0];
+  const std::int64_t sv = v->ne[0];
+  const std::int64_t heads = v->ne[1];
+  const std::int64_t tokens = v->ne[2];
+  const std::int64_t b = v->ne[3];
+  if (!ggml_are_same_shape(q, k) || q->ne[2] != tokens || q->ne[1] <= 0 || heads % q->ne[1] != 0 ||
+      b % q->ne[3] != 0 || (g->ne[0] != 1 && g->ne[0] != sk) || g->ne[1] != heads ||
+      g->ne[2] != tokens || g->ne[3] != b || beta->ne[0] != 1 || beta->ne[1] != heads ||
+      beta->ne[2] != tokens || beta->ne[3] != b || state->ne[0] != sk || state->ne[1] != sv ||
+      state->ne[2] != heads || state->ne[3] != b) {
+    return Rejected("llmp.gdn.rect shape mismatch");
+  }
+  const std::int64_t total = (sv * heads * tokens * b) + (sk * sv * heads * b);
+  if (node->ne[0] != total || node->ne[1] != 1 || node->ne[2] != 1 || node->ne[3] != 1) {
+    return Rejected("llmp.gdn.rect output buffer size mismatch");
+  }
+  if (!ggml_is_contiguous_rows(q) || !ggml_is_contiguous_rows(v) || !ggml_are_same_stride(q, k) ||
+      !detail::ElementStrides(q) || !detail::ElementStrides(v)) {
+    return Rejected("llmp.gdn.rect strides mismatch");
+  }
+  return {};
 }
 
 bool GatedDeltaNetColumnsFits(const ggml_tensor* node) {

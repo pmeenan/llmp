@@ -417,6 +417,14 @@ class Backend {
                                  .param = {},
                                  .code = {}});
   }
+  virtual std::expected<std::vector<std::byte>, Error> GenerateVideo(
+      const VideoJobRequest& /*request*/, Exchange& /*exchange*/) {
+    return std::unexpected(Error{.status = 501,
+                                 .type = "not_implemented_error",
+                                 .message = "video generation is not supported by this backend",
+                                 .param = {},
+                                 .code = "video_unsupported"});
+  }
   // Absent, every request retains the existing serial Complete path.
   virtual CooperativeBackend* cooperative() { return nullptr; }
   // After the response is handed to the I/O thread: work off the
@@ -558,6 +566,8 @@ class Server {
     std::optional<ImageGenerationRequest> image_gen;
     std::optional<AudioSpeechRequest> audio_speech;
     std::optional<AudioTranscriptionRequest> audio_transcription;
+    std::optional<VideoJobRequest> video_job;
+    std::string video_job_id;
     bool messages_route = false;
     bool count_tokens_route = false;
     bool systemone_route = false;

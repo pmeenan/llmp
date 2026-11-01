@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -115,21 +116,29 @@ struct CachedVoiceEntry {
   std::uint32_t sample_rate = 24000;
 };
 
+using SpeakerEncoderFn = std::function<std::expected<std::vector<float>, std::string>(
+    std::span<const float> reference_pcm, std::uint32_t sample_rate, std::uint32_t embedding_dim)>;
+using CodecEncoderFn = std::function<std::expected<std::vector<std::int32_t>, std::string>(
+    std::span<const float> reference_pcm, std::uint32_t sample_rate, std::uint32_t num_codebooks)>;
+
 class SpeechVoiceCache {
  public:
   SpeechVoiceCache() = default;
 
+  void SetEncoders(SpeakerEncoderFn speaker_encoder, CodecEncoderFn codec_encoder = {});
   void UpsertVoice(CachedVoiceEntry entry);
+  void PutVoice(CachedVoiceEntry entry);
   std::optional<CachedVoiceEntry> FindVoice(std::string_view voice_id) const;
   std::vector<std::string> ListVoiceNames() const;
 
-  CachedVoiceEntry GetOrComputeClonedVoice(std::span<const float> reference_pcm,
-                                           std::uint32_t sample_rate,
-                                           std::string_view reference_text = "",
-                                           std::uint32_t embedding_dim = 1024);
+  std::expected<CachedVoiceEntry, std::string> GetOrComputeClonedVoice(
+      std::span<const float> reference_pcm, std::uint32_t sample_rate,
+      std::string_view reference_text = "", std::uint32_t embedding_dim = 1024);
 
  private:
   mutable std::mutex mutex_;
+  SpeakerEncoderFn speaker_encoder_;
+  CodecEncoderFn codec_encoder_;
   std::unordered_map<std::string, CachedVoiceEntry> entries_;
 };
 

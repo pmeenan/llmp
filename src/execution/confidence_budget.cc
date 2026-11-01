@@ -162,7 +162,9 @@ void ConfidenceCalibration::Observe(std::span<const float> row_confidences, std:
     const double single_c = std::clamp(static_cast<double>(raw_c), 0.0, 1.0);
     cum *= single_c;
     const double y = (accepted > d) ? 1.0 : 0.0;
-    sum_abs_error_ += std::abs(cum - y);
+    const double err = std::abs(cum - y);
+    sum_abs_error_ += err;
+    sum_squared_error_ += err * err;
     ++total_positions_;
 
     const auto bin_idx = std::min(static_cast<std::size_t>(cum * 10.0), kNumBins - 1);
@@ -195,6 +197,24 @@ double ConfidenceCalibration::expected_calibration_error() const {
 double ConfidenceCalibration::avg_confidence_error() const {
   if (total_positions_ == 0) return 0.0;
   return sum_abs_error_ / static_cast<double>(total_positions_);
+}
+
+double ConfidenceCalibration::brier_score() const {
+  if (total_positions_ == 0) return 0.0;
+  return sum_squared_error_ / static_cast<double>(total_positions_);
+}
+
+bool ConfidenceCalibration::monotonic_non_decreasing() const {
+  double prev_acc = 0.0;
+  bool first = true;
+  for (const auto& b : bins_) {
+    if (b.count == 0) continue;
+    const double acc = b.sum_accepted / static_cast<double>(b.count);
+    if (!first && acc < prev_acc - 0.05) return false;
+    prev_acc = acc;
+    first = false;
+  }
+  return true;
 }
 
 double ConfidenceCalibration::position_mean_confidence(std::size_t pos) const {

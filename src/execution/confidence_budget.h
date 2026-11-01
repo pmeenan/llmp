@@ -50,6 +50,8 @@ class ConfidenceCalibration {
 
   double expected_calibration_error() const;
   double avg_confidence_error() const;
+  double brier_score() const;
+  bool monotonic_non_decreasing() const;
 
   std::size_t total_observations() const { return total_observations_; }
   std::size_t total_positions() const { return total_positions_; }
@@ -77,6 +79,7 @@ class ConfidenceCalibration {
   std::size_t total_observations_ = 0;
   std::size_t total_positions_ = 0;
   double sum_abs_error_ = 0.0;
+  double sum_squared_error_ = 0.0;
 };
 
 }  // namespace llmp::execution

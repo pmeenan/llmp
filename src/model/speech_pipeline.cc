@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <format>
 #include <span>
 #include <string>
 #include <string_view>
@@ -766,6 +767,14 @@ std::string KokoroEnglishToIpa(std::string_view english_text) {
 
 // --------------------------------------------------------------- voice cache
 
+void SpeechVoiceCache::SetEncoders(SpeakerEncoderFn speaker_encoder, CodecEncoderFn codec_encoder) {
+  std::lock_guard lock(mutex_);
+  speaker_encoder_ = std::move(speaker_encoder);
+  codec_encoder_ = std::move(codec_encoder);
+}
+
+void SpeechVoiceCache::PutVoice(CachedVoiceEntry entry) { UpsertVoice(std::move(entry)); }
+
 void SpeechVoiceCache::UpsertVoice(CachedVoiceEntry entry) {
   std::lock_guard lock(mutex_);
   entries_[entry.voice_id] = std::move(entry);
@@ -791,67 +800,66 @@ std::vector<std::string> SpeechVoiceCache::ListVoiceNames() const {
   return names;
 }
 
-CachedVoiceEntry SpeechVoiceCache::GetOrComputeClonedVoice(std::span<const float> reference_pcm,
-                                                           std::uint32_t sample_rate,
-                                                           std::string_view reference_text,
-                                                           std::uint32_t embedding_dim) {
+std::expected<CachedVoiceEntry, std::string> SpeechVoiceCache::GetOrComputeClonedVoice(
+    std::span<const float> reference_pcm, std::uint32_t sample_rate,
+    std::string_view reference_text, std::uint32_t embedding_dim) {
   base::Xxh3 hasher;
   if (!reference_pcm.empty()) {
     hasher.Update(std::as_bytes(std::span(reference_pcm.data(), reference_pcm.size())));
   }
+  hasher.Update(std::as_bytes(std::span(&sample_rate, 1)));
+  hasher.Update(std::as_bytes(std::span(&embedding_dim, 1)));
   if (!reference_text.empty()) {
     hasher.Update(reference_text);
   }
   std::string voice_id = "cloned_" + base::ToHex(hasher.Finish());
 
+  SpeakerEncoderFn speaker_encoder;
+  CodecEncoderFn codec_encoder;
   {
     std::lock_guard lock(mutex_);
     auto it = entries_.find(voice_id);
     if (it != entries_.end()) {
       return it->second;
     }
+    speaker_encoder = speaker_encoder_;
+    codec_encoder = codec_encoder_;
   }
 
-  // Compute normalized speaker embedding
-  std::vector<float> embedding(embedding_dim, 0.0f);
-  if (embedding_dim > 0) {
-    if (reference_pcm.empty()) {
-      embedding[0] = 1.0f;
-    } else {
-      for (std::size_t i = 0; i < reference_pcm.size(); ++i) {
-        embedding[i % embedding_dim] += reference_pcm[i];
-      }
-      float sum_sq = 0.0f;
-      for (float v : embedding) {
-        sum_sq += v * v;
-      }
-      if (sum_sq > 1e-12f) {
-        float inv = 1.0f / std::sqrt(sum_sq);
-        for (float& v : embedding) {
-          v *= inv;
-        }
-      } else {
-        embedding[0] = 1.0f;
-      }
+  if (!speaker_encoder) {
+    return std::unexpected(
+        "voice cloning requires a configured speaker encoder model; raw PCM cannot be hashed or "
+        "summed into speaker embeddings");
+  }
+
+  auto emb_res = speaker_encoder(reference_pcm, sample_rate, embedding_dim);
+  if (!emb_res) {
+    return std::unexpected(emb_res.error());
+  }
+  if (emb_res->size() != embedding_dim) {
+    return std::unexpected(
+        std::format("speaker encoder produced {} floats, expected embedding_dim {}",
+                    emb_res->size(), embedding_dim));
+  }
+  for (float v : *emb_res) {
+    if (!std::isfinite(v)) {
+      return std::unexpected("speaker encoder produced non-finite embedding value");
     }
   }
 
-  // Compute reference codec frames
-  const std::size_t frame_samples = 1920;
-  std::size_t num_frames =
-      reference_pcm.empty() ? 1 : std::max<std::size_t>(1, reference_pcm.size() / frame_samples);
-  std::vector<std::int32_t> frames;
-  frames.reserve(num_frames * 16);
-  for (std::size_t f = 0; f < num_frames; ++f) {
-    for (std::uint32_t cb = 0; cb < 16; ++cb) {
-      frames.push_back(static_cast<std::int32_t>((f * 31 + cb * 17) % 2048));
+  std::vector<std::int32_t> codec_frames;
+  if (codec_encoder) {
+    auto codec_res = codec_encoder(reference_pcm, sample_rate, 8);
+    if (!codec_res) {
+      return std::unexpected(codec_res.error());
     }
+    codec_frames = std::move(*codec_res);
   }
 
   CachedVoiceEntry entry;
   entry.voice_id = voice_id;
-  entry.speaker_embedding = std::move(embedding);
-  entry.reference_codec_frames = std::move(frames);
+  entry.speaker_embedding = std::move(*emb_res);
+  entry.reference_codec_frames = std::move(codec_frames);
   entry.reference_text = std::string(reference_text);
   entry.sample_rate = (sample_rate > 0) ? sample_rate : 24000;
 

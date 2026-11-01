@@ -80,8 +80,11 @@
 #include "engine/paged_node.h"
 #include "engine/runner_owner.h"
 #include "engine/wave_composer.h"
+#include "execution/acceptance_profile.h"
 #include "execution/adaptive_depth.h"
 #include "execution/adaptive_wave_mode.h"
+#include "execution/confidence_budget.h"
+#include "execution/history_drafts.h"
 #include "execution/sampling.h"
 #include "kernels/common/step_program.h"
 #include "memory/reclaim.h"
@@ -1312,6 +1315,19 @@ class Llm final : public Served {
     std::uint64_t head_rows = 0;  // refused device choices' rows read back
   };
   const Counts& counts() const { return counts_; }
+  const execution::AcceptanceProfile& acceptance_profile(std::uint32_t slot) const noexcept {
+    return acceptance_profiles_.at(slot);
+  }
+  execution::AcceptanceProfile& acceptance_profile(std::uint32_t slot) noexcept {
+    return acceptance_profiles_.at(slot);
+  }
+  void set_min_draft_confidence(float threshold) noexcept { min_draft_confidence_ = threshold; }
+  float min_draft_confidence() const noexcept { return min_draft_confidence_; }
+  void set_history_copy_fallback(bool enabled) noexcept { history_copy_fallback_ = enabled; }
+  bool history_copy_fallback() const noexcept { return history_copy_fallback_; }
+  std::vector<execution::DraftProposal> ProposeDraftsWithHistory(
+      const Branch& branch, std::span<const execution::DraftProposal> learned,
+      std::size_t max_budget) const;
 
  private:
   struct PreparedGeneration {
@@ -1500,10 +1516,13 @@ class Llm final : public Served {
 
   std::expected<std::vector<engine::LiveState::Range>, std::string> CheckpointRangesFor(
       const Branch& branch, std::uint32_t positions) const;
+  std::expected<std::vector<engine::LiveState::Range>, std::string> FullCheckpointRangesFor(
+      const Branch& branch, std::uint32_t positions) const;
 
   Status CopyCheckpointStateFor(Branch& branch, void* host,
                                 std::span<const engine::LiveState::Range> ranges, bool to_host,
-                                engine::LiveState::CopyRetirement* retirement = nullptr);
+                                engine::LiveState::CopyRetirement* retirement = nullptr,
+                                const std::function<void()>& meanwhile = {});
   // Position-aware restoration: the slot lifecycle authenticates completed
   // positions before the host history can be restored.
   // `layout` is the kept layout ID (D-105) of the state being restored or
@@ -1512,7 +1531,7 @@ class Llm final : public Served {
   // its own.
   Status PreparePositionRestoreFor(Branch& branch, std::uint32_t position, std::uint32_t cursor,
                                    std::span<const engine::LiveState::Range> footprint,
-                                   std::string_view layout);
+                                   std::string_view layout, bool full_footprint = false);
   Status CheckCheckpointMetadataFor(const Branch& branch, std::uint32_t position,
                                     std::uint32_t cursor,
                                     std::span<const engine::LiveState::Range> footprint) const;
@@ -1573,7 +1592,8 @@ class Llm final : public Served {
   std::expected<bool, std::string> Keep(Branch& branch, std::span<const float> row,
                                         std::int32_t draft, std::uint64_t position,
                                         std::int32_t& next,
-                                        chat::ToolSampling* constraint = nullptr);
+                                        chat::ToolSampling* constraint = nullptr,
+                                        std::span<const float> draft_logits = {});
   // The model's tokenizer, reasoning markers (its settings') and chat
   // template, from its artifact or the files `entry` names
   // (model_settings.h ReadChatAssets); then UseTemplate.
@@ -1766,6 +1786,11 @@ class Llm final : public Served {
   std::array<bool, kMaxBranches> want_rows_{};
   std::array<bool, kMaxBranches> verify_tokens_{};
   std::array<std::vector<std::vector<float>>, kMaxBranches> verified_rows_{};
+  std::array<std::vector<std::vector<float>>, kMaxBranches> draft_logits_{};
+  std::array<std::vector<float>, kMaxBranches> draft_confidences_{};
+  std::array<execution::AcceptanceProfile, kMaxBranches> acceptance_profiles_{};
+  float min_draft_confidence_ = 0.0f;
+  bool history_copy_fallback_ = false;
   // The runner reads back refused device choices' head rows (Setup's
   // ModelRunner::retains_head_rows), and each slot's from its last step.
   bool head_rows_ = false;
@@ -1889,6 +1914,8 @@ bool RoomFor(std::uint64_t needed, std::optional<std::uint64_t> free,
 
 // The node with the configured models on it.
 class Server {
+  friend struct ServerTestAccess;
+
  public:
   Server(const config::NodeConfig& config, const config::RuntimeRoles& roles,
          const ServingOptions& options, std::FILE* log);

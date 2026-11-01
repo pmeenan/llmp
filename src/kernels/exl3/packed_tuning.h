@@ -28,17 +28,20 @@ std::expected<PackedCapacity, std::string> QueryPackedCapacity(int device);
 std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
                                                      const PackedCapacity& capacity, int rows,
                                                      int k, int n, int bits, Output output,
-                                                     bool multi = false);
+                                                     bool multi = false, bool half_bit = false);
 std::expected<MultiGemmPlan, std::string> DefaultMultiGemmPlan(format::Codebook codebook,
                                                                const PackedCapacity& capacity,
                                                                int rows, int k, int n, int bits,
-                                                               Output output);
+                                                               Output output,
+                                                               bool half_bit = false);
 std::expected<GemmPlan, std::string> FrozenGemmPlan(format::Codebook codebook, FrozenCache cache,
                                                     std::uint32_t arch, int sms, int rows, int k,
-                                                    int n, int bits, Output output);
+                                                    int n, int bits, Output output,
+                                                    bool half_bit = false);
 std::expected<MultiGemmPlan, std::string> FrozenMultiGemmPlan(format::Codebook codebook,
                                                               FrozenCache cache, std::uint32_t arch,
                                                               int sms, int rows, int k, int n,
-                                                              int bits, Output output);
+                                                              int bits, Output output,
+                                                              bool half_bit = false);
 }  // namespace llmp::kernels::exl3
 #endif  // LLMP_KERNELS_EXL3_PACKED_TUNING_H_

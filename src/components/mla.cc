@@ -36,6 +36,7 @@ constexpr std::array<std::string_view, 3> kPlacements{"none", "pre", "sandwich"}
 constexpr std::array<std::string_view, 2> kRopeStyles{"norm", "neox"};
 constexpr std::array<std::string_view, 2> kKvEncodings{"f16", "q8_0"};
 constexpr std::array<std::string_view, 2> kRollbacks{"truncate", "snapshot"};
+constexpr std::array<std::string_view, 3> kCacheStrategies{"auto", "latent", "expanded"};
 
 constexpr ParamSpec Flag(std::string_view name) {
   return {.name = name,
@@ -81,6 +82,8 @@ constexpr std::array kParams{
               .choices = kKvEncodings},
     ParamSpec{
         .name = "rollback", .type = ParamType::kName, .required = false, .choices = kRollbacks},
+    ParamSpec{
+        .name = "cache", .type = ParamType::kName, .required = false, .choices = kCacheStrategies},
     Flag("replayable"),
     Flag("split_kv_b"),
     Flag("nope"),
@@ -165,6 +168,7 @@ struct Dims {
   std::string_view rope_style;
   std::string_view kv_encoding;
   std::string_view rollback;
+  std::string_view cache;
   bool replayable = false;
   bool split_kv_b = false;
   bool nope = false;
@@ -194,10 +198,37 @@ Dims DimsOf(const Instance& in) {
       .rope_style = p.Name("rope_style"),
       .kv_encoding = p.Name("kv_encoding"),
       .rollback = p.Name("rollback"),
+      .cache = p.Name("cache"),
       .replayable = p.Flag("replayable"),
       .split_kv_b = p.Flag("split_kv_b"),
       .nope = p.Flag("nope"),
   };
+}
+
+bool IsLatentCache(const Dims& d) {
+  if (d.cache == "latent") return true;
+  if (d.cache == "expanded") return false;
+  return d.split_kv_b;
+}
+
+float AttentionScale(const Dims& d) {
+  float scale = 1.0F / std::sqrt(static_cast<float>(d.qk_dim()));
+  if (d.yarn_log_multiplier > 0.0F && d.rope_factor > 1.0F) {
+    const float mscale = 0.1F * d.yarn_log_multiplier * std::log(d.rope_factor) + 1.0F;
+    scale *= (mscale * mscale);
+  }
+  return scale;
+}
+
+double AttentionScoreScale(const Dims& d) {
+  double scale = 1.0 / std::sqrt(static_cast<double>(d.qk_dim()));
+  if (d.yarn_log_multiplier > 0.0F && d.rope_factor > 1.0F) {
+    const double mscale = 0.1 * static_cast<double>(d.yarn_log_multiplier) *
+                              std::log(static_cast<double>(d.rope_factor)) +
+                          1.0;
+    scale *= (mscale * mscale);
+  }
+  return scale;
 }
 
 ir::RopeParams MakeRopeParams(const Dims& d) {
@@ -220,6 +251,25 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   }
   if (d.eps <= 0.0F) {
     return std::unexpected("attention.mla requires eps > 0");
+  }
+  if (d.cache == "latent" && !d.split_kv_b) {
+    return std::unexpected("attention.mla requires split_kv_b for latent cache strategy");
+  }
+  if (d.cache == "expanded" && d.split_kv_b) {
+    return std::unexpected("attention.mla requires !split_kv_b for expanded cache strategy");
+  }
+  const auto enc = d.kv_encoding == "q8_0" ? format::Encoding::kQ8_0 : format::Encoding::kF16;
+  if (IsLatentCache(d)) {
+    const auto k_cells = model::CellBytes(enc, d.kv_lora_rank + d.qk_rope_dim);
+    if (!k_cells) {
+      return std::unexpected("attention.mla: invalid KV cache geometry for latent cache");
+    }
+  } else {
+    const auto k_cells = model::CellBytes(enc, d.heads * d.qk_dim());
+    const auto v_cells = model::CellBytes(enc, d.heads * d.v_dim);
+    if (!k_cells || !v_cells) {
+      return std::unexpected("attention.mla: invalid KV cache geometry for expanded cache");
+    }
   }
   const std::uint64_t w = d.width;
   const std::uint64_t qk_dim = d.qk_dim();
@@ -254,11 +304,27 @@ model::StateContract State(const Instance& in) {
   const auto enc = d.kv_encoding == "q8_0" ? format::Encoding::kQ8_0 : format::Encoding::kF16;
   const auto rollback =
       d.rollback == "snapshot" ? model::Rollback::kSnapshot : model::Rollback::kTruncate;
-  const auto k_cells = d.split_kv_b ? model::CellBytes(enc, d.kv_lora_rank + d.qk_rope_dim)
-                                    : model::CellBytes(enc, d.heads * d.qk_dim());
-  const auto v_cells = d.split_kv_b ? model::CellBytes(enc, d.kv_lora_rank)
-                                    : model::CellBytes(enc, d.heads * d.v_dim);
-  base::Check(k_cells.has_value() && v_cells.has_value(), "validated mla cell geometry");
+  if (IsLatentCache(d)) {
+    const auto k_cells = model::CellBytes(enc, d.kv_lora_rank + d.qk_rope_dim);
+    base::Check(k_cells.has_value(), "validated mla latent cell geometry");
+    return {
+        .tensors =
+            {
+                model::StateTensorContract{
+                    .name = "k",
+                    .kind = model::StateKind::kKv,
+                    .encoding = enc,
+                    .cell_bytes = *k_cells,
+                    .cells = model::CellRule::kPerPosition,
+                    .rollback = rollback,
+                    .replayable = d.replayable,
+                },
+            },
+    };
+  }
+  const auto k_cells = model::CellBytes(enc, d.heads * d.qk_dim());
+  const auto v_cells = model::CellBytes(enc, d.heads * d.v_dim);
+  base::Check(k_cells.has_value() && v_cells.has_value(), "validated mla expanded cell geometry");
   return {
       .tensors =
           {
@@ -311,7 +377,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                                      : x;
   const std::uint64_t qk_dim = d.qk_dim();
 
-  if (d.split_kv_b) {
+  if (IsLatentCache(d)) {
     // 1. Query projection
     ir::TensorId q_lat{};
     if (f.stream_needed) {
@@ -374,7 +440,6 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     } else {
       k_rows = c_norm;
     }
-    const ir::TensorId v_rows = c_norm;
 
     // 3. KV Cache Store and Attention per segment
     const std::uint64_t kd = d.kv_lora_rank + d.qk_rope_dim;
@@ -393,10 +458,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       };
       const ir::TensorId store = f.step.StoreCells(s, cells);
       EmitKvCacheStore(b, f.State(s, 0), slice(k_rows, kd), store, kv_enc);
-      EmitKvCacheStore(b, f.State(s, 1), slice(v_rows, vd), store, kv_enc);
       if (!f.stream_needed) continue;
 
-      const float scale = 1.0F / std::sqrt(static_cast<float>(qk_dim));
+      const float scale = AttentionScale(d);
       const ir::AttnParams attn_params{.scale = scale, .accumulate = ir::Accumulate::kF32};
       const std::uint64_t read = f.step.ReadCells(s, cells);
       auto mask = f.step.Mask(s, cells, 0);
@@ -405,7 +469,21 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       b.SetOwner(static_cast<std::uint8_t>(s));
       const ir::TensorId queries = EmitSegmentQueries(b, q_lat, kd, d.heads, seg, false, true);
       const ir::TensorId keys = EmitKvCacheView(b, f.State(s, 0), kd, 1, read);
-      const ir::TensorId values = EmitKvCacheView(b, f.State(s, 1), vd, 1, read);
+      const auto cache_desc = b.tensor(f.State(s, 0));
+      const auto cell_bytes_opt = model::CellBytes(kv_enc, kd);
+      base::Check(cell_bytes_opt.has_value(), "cell bytes validated in Shapes");
+      const std::uint64_t cell_stride = *cell_bytes_opt;
+      const std::uint64_t unit = ir::UnitBytes(cache_desc.format);
+      const std::uint64_t per = ir::UnitElements(cache_desc.format);
+      const std::uint64_t head_stride = unit * (vd / per);
+      const std::array<std::uint64_t, format::kMaxDims> v_nb{
+          unit,
+          head_stride,
+          cell_stride,
+          cell_stride * read,
+      };
+      const format::Shape v_shape = Shape({vd, 1, read, 1});
+      const ir::TensorId values = b.Permute(b.View(f.State(s, 0), v_shape, v_nb, 0), {0, 2, 1, 3});
       outputs.push_back(EmitSegmentAttention(b, queries, keys, values, *mask, {}, attn_params, vd,
                                              d.heads, seg.rows));
       b.SetJoined();
@@ -515,7 +593,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     EmitKvCacheStore(b, f.State(s, 1), slice(v_rows, v_width), store, kv_enc);
     if (!f.stream_needed) continue;
 
-    const float scale = 1.0F / std::sqrt(static_cast<float>(qk_dim));
+    const float scale = AttentionScale(d);
     const ir::AttnParams attn_params{.scale = scale, .accumulate = ir::Accumulate::kF32};
     const std::uint64_t read = f.step.ReadCells(s, cells);
     auto mask = f.step.Mask(s, cells, 0);
@@ -600,7 +678,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
 
   const ir::RopeParams rope_params = MakeRopeParams(d);
 
-  if (d.split_kv_b) {
+  if (IsLatentCache(d)) {
     const std::uint64_t kd = d.kv_lora_rank + d.qk_rope_dim;
     const std::uint64_t vd = d.kv_lora_rank;
     const std::span<const float> w_kb = weight(kKB);
@@ -608,7 +686,6 @@ std::expected<void, std::string> Reference(RefIO& io) {
 
     std::vector<double> q_lat(rows * d.heads * kd, 0.0);
     std::vector<double> k_lat(rows * kd, 0.0);
-    std::vector<double> v_lat(rows * vd, 0.0);
 
     std::uint64_t cur_row = 0;
     for (std::size_t si = 0; si < io.segments.size(); ++si) {
@@ -629,7 +706,6 @@ std::expected<void, std::string> Reference(RefIO& io) {
         if (d.qk_rope_dim > 0) {
           std::copy_n(k_r_token.begin(), d.qk_rope_dim, &k_lat[r * kd + d.kv_lora_rank]);
         }
-        std::copy_n(&c_kv[r * d.kv_lora_rank], d.kv_lora_rank, &v_lat[r * vd]);
 
         for (std::uint64_t h = 0; h < d.heads; ++h) {
           const double* q_nope_src = &q_raw[r * d.heads * qk_dim + h * qk_dim];
@@ -662,24 +738,25 @@ std::expected<void, std::string> Reference(RefIO& io) {
     for (std::size_t si = 0; si < io.segments.size(); ++si) {
       const RefSegment& seg = io.segments[si];
       auto& k_cache = io.state[si].at(0);
-      auto& v_cache = io.state[si].at(1);
       for (std::uint64_t t = 0; t < seg.rows; ++t) {
         const std::uint64_t r = cur_row + t;
         const std::uint64_t cell = seg.past + t;
         auto sk = StoreKvCacheRow(k_cache, cell, k_lat, r, 1, kd, kv_enc, io.store_row);
         if (!sk) return std::unexpected(sk.error());
-        auto sv = StoreKvCacheRow(v_cache, cell, v_lat, r, 1, vd, kv_enc, io.store_row);
-        if (!sv) return std::unexpected(sv.error());
       }
 
-      const double score_scale = 1.0 / std::sqrt(static_cast<double>(qk_dim));
+      const double score_scale = AttentionScoreScale(d);
       for (std::uint64_t t = 0; t < seg.rows; ++t) {
         const std::uint64_t r = cur_row + t;
         const std::uint64_t read_cells = seg.past + t + 1;
         std::vector<std::uint8_t> visible(read_cells, 1);
         std::span<const double> q_row(q_lat.data() + r * d.heads * kd, d.heads * kd);
         std::span<double> out_row(attended.data() + r * d.heads * vd, d.heads * vd);
-        AttendCacheRow(q_row, k_cache, v_cache, read_cells, visible, d.heads, 1, kd, vd, 1.0,
+        std::vector<double> v_cache_view(read_cells * vd);
+        for (std::uint64_t c = 0; c < read_cells; ++c) {
+          std::copy_n(&k_cache[c * kd], vd, &v_cache_view[c * vd]);
+        }
+        AttendCacheRow(q_row, k_cache, v_cache_view, read_cells, visible, d.heads, 1, kd, vd, 1.0,
                        score_scale, 0.0, {}, out_row);
       }
       cur_row += seg.rows;
@@ -780,7 +857,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
       if (!sv) return std::unexpected(sv.error());
     }
 
-    const double score_scale = 1.0 / std::sqrt(static_cast<double>(qk_dim));
+    const double score_scale = AttentionScoreScale(d);
     for (std::uint64_t t = 0; t < seg.rows; ++t) {
       const std::uint64_t r = cur_row + t;
       const std::uint64_t read_cells = seg.past + t + 1;

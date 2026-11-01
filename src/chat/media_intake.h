@@ -22,8 +22,6 @@
 
 namespace llmp::chat {
 
-enum class MediaKind : std::uint8_t { kImage, kAudio, kVideo };
-
 struct MediaIntakeBounds {
   bool allow_remote_urls = false;
   std::uint64_t max_image_bytes = 64ULL << 20;
@@ -58,18 +56,6 @@ std::expected<ParsedMediaSource, std::string> ParseMediaSource(std::string_view 
                                                                std::string_view fallback_media_type,
                                                                std::uint64_t max_bytes,
                                                                bool allow_remote_urls = false);
-
-struct ValidatedMediaItem {
-  MediaKind kind = MediaKind::kImage;
-  std::string media_type;
-  std::vector<std::uint8_t> bytes;
-  std::uint32_t width = 0;
-  std::uint32_t height = 0;
-  double duration_seconds = 0.0;
-  std::uint32_t audio_windows = 0;
-  std::uint32_t video_frames = 0;
-  std::uint32_t estimated_tokens = 0;
-};
 
 // Walks all messages and content parts in conversation, decoding inline sources,
 // validating media headers (PNG, JPEG, WebP, WAV, MP4) and geometry bounds,

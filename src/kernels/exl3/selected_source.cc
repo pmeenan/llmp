@@ -230,7 +230,8 @@ class Call final : public SelectedCall {
                     .k = k,
                     .n = n,
                     .bits = bits,
-                    .codebook = codebook};
+                    .codebook = codebook,
+                    .half_bit = half_bit};
     if (auto checked = CheckWeights(weights); !checked)
       return std::unexpected(Convert(checked.error()));
     if (kind == Kind::kMulti) {
@@ -240,7 +241,8 @@ class Call final : public SelectedCall {
                      .k = k,
                      .n = n,
                      .bits = bits,
-                     .codebook = codebook};
+                     .codebook = codebook,
+                     .half_bit = half_bit};
       const auto one_output = static_cast<std::uint64_t>(rows) * static_cast<unsigned>(n) *
                               static_cast<std::uint64_t>(OutputBytes(output));
       if (Address(y) + one_output < Address(y) || Address(second_y) != Address(y) + one_output)
@@ -333,6 +335,7 @@ class Call final : public SelectedCall {
   GemvPlan gemv{};
   int rows = 0, k = 0, n = 0, bits = 0;
   format::Codebook codebook = format::Codebook::kNone;
+  bool half_bit = false;
   Output output = Output::kF16;
   std::vector<TensorRef> parts{};
   TensorRef x{};
@@ -683,7 +686,8 @@ class Source final : public kernels::SelectedSource {
         w.desc.format.encoding != format::Encoding::kExl3Trellis ||
         w.desc.format.layout != format::Layout::kExl3Tiles || w.desc.ne(2) != 1 ||
         w.desc.ne(3) != 1 ||
-        !RateCompiled(w.desc.format.params.codebook, w.desc.format.params.k_bits) ||
+        !RateCompiled(w.desc.format.params.codebook, w.desc.format.params.k_bits,
+                      w.desc.format.params.half_bit) ||
         w.desc.ne(0) != x.desc.ne(0) || w.desc.ne(1) != out.desc.ne(0) ||
         x.desc.ne(1) != out.desc.ne(1) || x.desc.ne(1) > kMaxRows || w.desc.ne(0) > kMaxDimension ||
         w.desc.ne(1) > kMaxDimension)
@@ -705,6 +709,7 @@ class Source final : public kernels::SelectedSource {
     call->n = static_cast<int>(w.desc.ne(1));
     call->bits = w.desc.format.params.k_bits;
     call->codebook = w.desc.format.params.codebook;
+    call->half_bit = w.desc.format.params.half_bit;
     call->output = out.desc.format.encoding == format::Encoding::kF32 ? Output::kF32 : Output::kF16;
     call->x = x.tensor;
     call->y = out.tensor;
@@ -719,13 +724,14 @@ class Source final : public kernels::SelectedSource {
     } else if (kind == Kind::kGemm) {
       const auto arch = defaults_ ? defaults_->arch : capacity_ ? capacity_->arch : 121U;
       const auto sms = defaults_ ? defaults_->sms : capacity_ ? capacity_->sms : 48;
-      auto plan = generic_ ? DefaultGemmPlan(call->codebook, *defaults_, call->rows, call->k,
-                                             call->n, call->bits, call->output)
-                           : FrozenGemmPlan(call->codebook, cache_, arch, sms, call->rows, call->k,
-                                            call->n, call->bits, call->output);
+      auto plan = generic_
+                      ? DefaultGemmPlan(call->codebook, *defaults_, call->rows, call->k, call->n,
+                                        call->bits, call->output, false, call->half_bit)
+                      : FrozenGemmPlan(call->codebook, cache_, arch, sms, call->rows, call->k,
+                                       call->n, call->bits, call->output, call->half_bit);
       if (!plan && defaults_)
         plan = DefaultGemmPlan(call->codebook, *defaults_, call->rows, call->k, call->n, call->bits,
-                               call->output);
+                               call->output, false, call->half_bit);
       if (!defaults_ && UpstreamPath(call->rows) != LinearPath::kPacked)
         return Reject("EXL3 packed product is outside the approved reference routing");
       if (!plan) return Reject(plan.error());
@@ -789,7 +795,8 @@ class Source final : public kernels::SelectedSource {
         w.desc.format.encoding != format::Encoding::kExl3Trellis ||
         w.desc.format.layout != format::Layout::kExl3Tiles || !format::Validate(w.desc.format) ||
         w.desc.ne(2) != 1 || w.desc.ne(3) != 1 ||
-        !RateCompiled(w.desc.format.params.codebook, w.desc.format.params.k_bits) ||
+        !RateCompiled(w.desc.format.params.codebook, w.desc.format.params.k_bits,
+                      w.desc.format.params.half_bit) ||
         w.desc.ne(0) != x.desc.ne(0) || w.desc.ne(1) != first.desc.ne(0) ||
         x.desc.ne(1) != first.desc.ne(1) || x.desc.ne(1) < 1 ||
         x.desc.ne(1) > static_cast<std::uint64_t>(defaults_ ? kMaxRows : 32) ||
@@ -809,16 +816,17 @@ class Source final : public kernels::SelectedSource {
     call->n = static_cast<int>(w.desc.ne(1));
     call->bits = w.desc.format.params.k_bits;
     call->codebook = w.desc.format.params.codebook;
+    call->half_bit = w.desc.format.params.half_bit;
     call->output = Output::kF32;
     const auto arch = defaults_ ? defaults_->arch : capacity_ ? capacity_->arch : 121U;
     const auto sms = defaults_ ? defaults_->sms : capacity_ ? capacity_->sms : 48;
     std::expected<MultiGemmPlan, std::string> plan = std::unexpected("no measured multi-GEMM pin");
     if (!generic_)
       plan = FrozenMultiGemmPlan(call->codebook, cache_, arch, sms, call->rows, call->k, call->n,
-                                 call->bits, call->output);
+                                 call->bits, call->output, call->half_bit);
     if (!plan && defaults_) {
       plan = DefaultMultiGemmPlan(call->codebook, *defaults_, call->rows, call->k, call->n,
-                                  call->bits, call->output);
+                                  call->bits, call->output, call->half_bit);
     }
     if (!plan) return Reject(plan.error());
     call->multi_plan = *plan;

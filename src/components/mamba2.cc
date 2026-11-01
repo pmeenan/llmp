@@ -49,6 +49,18 @@ constexpr std::array kParams{
     ParamSpec{.name = "state_size", .type = ParamType::kInt, .least = 1, .most = 1024},
     ParamSpec{.name = "groups", .type = ParamType::kInt, .least = 1, .most = 1024},
     ParamSpec{.name = "conv", .type = ParamType::kInt, .least = 2, .most = 64},
+    ParamSpec{.name = "dt_min",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1e6,
+              .fallback = 0.0},
+    ParamSpec{.name = "dt_max",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1e6,
+              .fallback = 0.0},
     Flag("a_log"),
     Flag("conv_bias"),
 };
@@ -89,6 +101,8 @@ struct Dims {
   std::uint64_t groups = 0;
   std::uint64_t conv = 0;
   float eps = 1e-6F;
+  float dt_min = 0.0F;
+  float dt_max = 0.0F;
   std::string_view placement;
   bool a_log = false;
   bool conv_bias = false;
@@ -107,6 +121,8 @@ Dims DimsOf(const Instance& in) {
       .groups = static_cast<std::uint64_t>(p.Int("groups")),
       .conv = static_cast<std::uint64_t>(p.Int("conv")),
       .eps = F32(p.Real("eps")),
+      .dt_min = F32(p.Real("dt_min")),
+      .dt_max = F32(p.Real("dt_max")),
       .placement = p.Name("placement"),
       .a_log = p.Flag("a_log"),
       .conv_bias = p.Flag("conv_bias"),
@@ -232,11 +248,13 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       b.View(proj, Shape({d.heads, rows, 1}), {el, tot * el, tot * rows * el, tot * rows * el},
              (d_inner + conv_ch) * el);
 
-  const ir::TensorId dt = b.Unary(b.Add(dt_raw, w(kDtBias)), ir::UnaryFn::kSoftplus);
+  ir::TensorId dt = b.Unary(b.Add(dt_raw, w(kDtBias)), ir::UnaryFn::kSoftplus);
+  if (d.dt_max > d.dt_min && d.dt_max > 0.0F) {
+    dt = b.Clamp(dt, d.dt_min, d.dt_max);
+  }
   const ir::TensorId dt_heads = b.Reshape(dt, Shape({1, d.heads, rows, 1}));
   const ir::TensorId a_head = b.Reshape(w(kA), Shape({1, d.heads, 1, 1}));
   const ir::TensorId gate = b.Mul(dt_heads, a_head);
-  const ir::TensorId beta = b.Unary(dt_heads, ir::UnaryFn::kSigmoid);
 
   std::vector<ir::TensorId> inputs(segments.size());
   for (std::size_t s = 0; s < segments.size(); ++s) {
@@ -289,8 +307,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
 
     const ir::TensorId state =
         b.Reshape(f.State(s, 1), Shape({d.state_size, d.head_dim, d.heads, 1}));
-    const ir::Outputs ran = b.GatedDeltaNet(b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm),
-                                            rows_of(gate, s, 2), rows_of(beta, s, 2), state);
+    const ir::Outputs ran = b.Fused(
+        ir::FusedKind::kSsmScan, std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm),
+                                            rows_of(gate, s, 2), rows_of(dt_heads, s, 2), state});
     if (!seg_verify) {
       const ir::TensorId recurrent =
           b.Reshape(ran[1], Shape({d.state_size * d.head_dim * d.heads, 1}));
@@ -367,12 +386,12 @@ std::expected<void, std::string> Commit(Fragment& f) {
     const ir::TensorId dt_heads = b.Reshape(dt_saved, Shape({1, d.heads, n, 1}));
     const ir::TensorId a_head = b.Reshape(w(kA), Shape({1, d.heads, 1, 1}));
     const ir::TensorId gate = b.Mul(dt_heads, a_head);
-    const ir::TensorId beta = b.Unary(dt_heads, ir::UnaryFn::kSigmoid);
 
     const ir::TensorId state =
         b.Reshape(f.State(s, 1), Shape({d.state_size, d.head_dim, d.heads, 1}));
     const ir::Outputs ran =
-        b.GatedDeltaNet(b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate, beta, state);
+        b.Fused(ir::FusedKind::kSsmScan,
+                std::array{b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), gate, dt_heads, state});
     const ir::TensorId recurrent =
         b.Reshape(ran[1], Shape({d.state_size * d.head_dim * d.heads, 1}));
     b.CacheStore(f.State(s, 1), recurrent, f.step.StateRow());
@@ -382,7 +401,6 @@ std::expected<void, std::string> Commit(Fragment& f) {
 }
 
 double Softplus(double x) { return x > 20.0 ? x : std::log1p(std::exp(x)); }
-double Sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 
 std::expected<void, std::string> Reference(RefIO& io) {
   const Instance& in = *io.instance;
@@ -478,32 +496,31 @@ std::expected<void, std::string> Reference(RefIO& io) {
         const double* k = &b_ssm[gh * d.state_size];
         const double* v = &x_ssm[h * d.head_dim];
 
-        const double dt_val =
+        double dt_val =
             Softplus(dt_raw[(r * d.heads) + h] + static_cast<double>(weight(kDtBias)[h]));
+        if (d.dt_max > d.dt_min && d.dt_max > 0.0) {
+          dt_val = std::clamp(dt_val, static_cast<double>(d.dt_min), static_cast<double>(d.dt_max));
+        }
         const double a_val = d.a_log ? -static_cast<double>(std::exp(weight(kA)[h]))
                                      : static_cast<double>(weight(kA)[h]);
         const double decay = std::exp(dt_val * a_val);
-        const double beta = Sigmoid(dt_val);
 
         double* s = &recurrent[h * d.state_size * d.head_dim];
         for (std::uint64_t i = 0; i < d.state_size * d.head_dim; ++i) s[i] *= decay;
 
         for (std::uint64_t c = 0; c < d.head_dim; ++c) {
-          double kv = 0.0;
-          for (std::uint64_t i = 0; i < d.state_size; ++i) kv += s[i + (d.state_size * c)] * k[i];
-          const double delta = beta * (v[c] - kv);
+          const double delta = dt_val * v[c];
           for (std::uint64_t i = 0; i < d.state_size; ++i)
             s[i + (d.state_size * c)] += k[i] * delta;
         }
 
         double* o = &out[(r * d_inner) + (h * d.head_dim)];
-        const double scale = 1.0 / std::sqrt(static_cast<double>(d.state_size));
         const double d_mult = static_cast<double>(weight(kD)[h]);
         for (std::uint64_t c = 0; c < d.head_dim; ++c) {
           double a_out = 0.0;
           for (std::uint64_t i = 0; i < d.state_size; ++i)
             a_out += s[i + (d.state_size * c)] * q[i];
-          o[c] = a_out * scale + v[c] * d_mult;
+          o[c] = a_out + v[c] * d_mult;
         }
       }
     }

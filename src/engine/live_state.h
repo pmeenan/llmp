@@ -150,7 +150,8 @@ class LiveState {
   // fence of that stream proves the copy ended; the caller must stop further
   // shared-stream work, retain its owners and never touch the buffer again.
   Status Copy(PagedNode& node, const catalog::Closure& fence, std::uint32_t stream, void* host,
-              std::span<const Range> ranges, bool to_host, CopyRetirement* retirement = nullptr);
+              std::span<const Range> ranges, bool to_host, CopyRetirement* retirement = nullptr,
+              const std::function<void()>& meanwhile = {});
   std::size_t regions() const { return regions_.size(); }
   // A region's address and its layout's bytes; 0 for a region not added.
   std::uint64_t base(std::size_t region) const;

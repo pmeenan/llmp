@@ -2799,6 +2799,80 @@ TEST(PytorchZipTest, RefusesMaliciousAndUnsupportedInputs) {
   }
 }
 
+TEST(PytorchZipTest, RefusesTensorSizeAndStrideRankMismatch) {
+  std::vector<std::byte> p;
+  AppendText(p, "\x80\x02");
+  AppendText(p, "ccollections\nOrderedDict\n)R(");
+  AppendText(p, "X");
+  Append(p, 6, 4);
+  AppendText(p, "weight");
+  AppendText(p, "ctorch._utils\n_rebuild_tensor_v2\n(");
+  // storage persistent id: tuple of 5 items, Q (BINPERSID)
+  AppendText(p, "(");
+  AppendText(p, "X");
+  Append(p, 7, 4);
+  AppendText(p, "storage");
+  AppendText(p, "ctorch\nFloatStorage\n");
+  AppendText(p, "X");
+  Append(p, 1, 4);
+  AppendText(p, "0");
+  AppendText(p, "X");
+  Append(p, 3, 4);
+  AppendText(p, "cpu");
+  AppendText(p, "J");
+  Append(p, 6, 4);
+  AppendText(p, "tQ");
+  // offset
+  AppendText(p, "K");
+  Append(p, 0, 1);
+  // size tuple: length 2 (2, 3)
+  AppendText(p, "(");
+  AppendText(p, "J");
+  Append(p, 2, 4);
+  AppendText(p, "J");
+  Append(p, 3, 4);
+  AppendText(p, "t");
+  // stride tuple: length 1 (1) -> mismatch!
+  AppendText(p, "(");
+  AppendText(p, "J");
+  Append(p, 1, 4);
+  AppendText(p, "t");
+  // requires_grad
+  AppendText(p, "\x89");
+  // backward_hooks
+  AppendText(p, "ccollections\nOrderedDict\n)RtRu.");
+  std::vector<std::byte> data(6 * 4, std::byte{0x42});
+  const auto zip = MakeSyntheticZip({
+      {"archive/data.pkl", p},
+      {"archive/data/0", data},
+  });
+  const auto res = ParsePytorchZip(zip);
+  ASSERT_FALSE(res.has_value());
+  EXPECT_EQ(res.error().rule, Rule::kContainer);
+  EXPECT_TRUE(res.error().reason.contains("size and stride rank mismatch")) << res.error().reason;
+}
+
+TEST(PytorchZipTest, RefusesCyclicDictionaryInPickle) {
+  std::vector<std::byte> p;
+  AppendText(p, "\x80\x02");
+  AppendText(p, "}");  // EMPTY_DICT
+  AppendText(p, "q");  // BINPUT
+  Append(p, 1, 1);
+  AppendText(p, "(");  // MARK
+  AppendText(p, "X");  // BINUNICODE
+  Append(p, 4, 4);
+  AppendText(p, "self");
+  AppendText(p, "h");  // BINGET
+  Append(p, 1, 1);
+  AppendText(p, "u");  // SETITEMS
+  AppendText(p, ".");  // STOP
+  const auto zip = MakeSyntheticZip({{"archive/data.pkl", p}});
+  const auto res = ParsePytorchZip(zip);
+  ASSERT_FALSE(res.has_value());
+  EXPECT_EQ(res.error().rule, Rule::kContainer);
+  EXPECT_TRUE(res.error().reason.contains("cyclic dictionary in pickle")) << res.error().reason;
+}
+
 TEST(ImportRealArchivesTest, ValidatesRealCheckpointsIfMounted) {
   // 1. Google Gemma 4 12B QAT W4A16 CT
   const std::filesystem::path gemma_dir =

@@ -31,6 +31,7 @@
 #include "families/dsv4.h"
 #include "families/gemma.h"
 #include "import/normalize.h"
+#include "import/reader.h"
 #include "import/readers/gguf.h"
 #include "spec/expr.h"
 #include "spec/mapping.h"
@@ -3215,6 +3216,125 @@ TEST(MappingTest, RealStagedFrontierGgufCheckpointsInspectHeaders) {
 
   if (!inspected_any) {
     GTEST_SKIP() << "No frontier GGUF checkpoints found on /mnt/llm";
+  }
+}
+
+TEST(SpecTest, Mimo2RealConfigSynthesis) {
+  const auto add_tensor = [](spec::Source& s, std::string name,
+                             std::initializer_list<std::uint64_t> ne, bool expert = false) {
+    s.tensors.push_back({.name = std::move(name),
+                         .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf(ne)),
+                         .experts = expert});
+  };
+
+  spec::Source source{.architecture = "mimo2", .container = "safetensors"};
+  add_tensor(source, "token_embd.weight", {256, 1024});
+  // Layer 0: dense
+  add_tensor(source, "blk.0.attn_norm.weight", {256});
+  add_tensor(source, "blk.0.attn_q.weight", {256, 256});
+  add_tensor(source, "blk.0.attn_k.weight", {256, 128});
+  add_tensor(source, "blk.0.attn_v.weight", {256, 128});
+  add_tensor(source, "blk.0.attn_output.weight", {256, 256});
+  add_tensor(source, "blk.0.ffn_norm.weight", {256});
+  add_tensor(source, "blk.0.ffn_gate.weight", {256, 128});
+  add_tensor(source, "blk.0.ffn_up.weight", {256, 128});
+  add_tensor(source, "blk.0.ffn_down.weight", {128, 256});
+  // Layer 1: MoE
+  add_tensor(source, "blk.1.attn_norm.weight", {256});
+  add_tensor(source, "blk.1.attn_q.weight", {256, 256});
+  add_tensor(source, "blk.1.attn_k.weight", {256, 128});
+  add_tensor(source, "blk.1.attn_v.weight", {256, 128});
+  add_tensor(source, "blk.1.attn_output.weight", {256, 256});
+  add_tensor(source, "blk.1.attn_sinks.weight", {4});
+  add_tensor(source, "blk.1.ffn_norm.weight", {256});
+  add_tensor(source, "blk.1.ffn_gate_inp.weight", {256, 256});
+  add_tensor(source, "blk.1.ffn_gate_inp.bias", {256});
+  add_tensor(source, "blk.1.ffn_gate_exps.weight", {256, 128, 256}, true);
+  add_tensor(source, "blk.1.ffn_up_exps.weight", {256, 128, 256}, true);
+  add_tensor(source, "blk.1.ffn_down_exps.weight", {128, 256, 256}, true);
+  add_tensor(source, "output_norm.weight", {256});
+  add_tensor(source, "output.weight", {256, 1024});
+
+  const std::vector<SourceValue> values{
+      {.key = "max_position_embeddings", .value = std::int64_t{4096}},
+      {.key = "hidden_size", .value = std::int64_t{256}},
+      {.key = "num_hidden_layers", .value = std::int64_t{2}},
+      {.key = "hybrid_layer_pattern", .value = std::vector<std::int64_t>{0, 1}},
+      {.key = "moe_layer_freq", .value = std::vector<std::int64_t>{0, 1}},
+      {.key = "num_attention_heads", .value = std::int64_t{4}},
+      {.key = "num_key_value_heads", .value = std::int64_t{2}},
+      {.key = "swa_num_key_value_heads", .value = std::int64_t{4}},
+      {.key = "head_dim", .value = std::int64_t{192}},
+      {.key = "v_head_dim", .value = std::int64_t{128}},
+      {.key = "layernorm_epsilon", .value = 1e-06},
+      {.key = "rope_theta", .value = 10000000.0},
+      {.key = "sliding_window", .value = std::int64_t{128}},
+      {.key = "intermediate_size", .value = std::int64_t{128}},
+      {.key = "n_routed_experts", .value = std::int64_t{256}},
+      {.key = "num_experts_per_tok", .value = std::int64_t{8}},
+      {.key = "moe_intermediate_size", .value = std::int64_t{128}},
+  };
+
+  const auto spec = Synthesize(mappings::Mimo2Mapping(), source, values);
+  ASSERT_TRUE(spec.has_value()) << spec.error();
+  ASSERT_EQ(spec->stages[0].layers.size(), 2U);
+
+  // Layer 0 is full attention with dense FFN
+  EXPECT_EQ(spec->stages[0].layers[0].components[0].kind, "attention.dense");
+  EXPECT_EQ(spec->stages[0].layers[0].components[1].kind, "ffn.glu");
+  const Param* p_val0 = spec->stages[0].layers[0].components[0].Find("value_dim");
+  ASSERT_NE(p_val0, nullptr);
+  EXPECT_EQ(std::get<std::int64_t>(p_val0->value), 128);
+  const Param* p_eps0 = spec->stages[0].layers[0].components[0].Find("eps");
+  ASSERT_NE(p_eps0, nullptr);
+  EXPECT_NEAR(std::get<double>(p_eps0->value), 1e-06, 1e-9);
+
+  // Layer 1 is SWA attention with MoE FFN
+  EXPECT_EQ(spec->stages[0].layers[1].components[0].kind, "attention.dense");
+  EXPECT_EQ(spec->stages[0].layers[1].components[1].kind, "ffn.moe");
+  const Param* p_exp1 = spec->stages[0].layers[1].components[1].Find("experts");
+  ASSERT_NE(p_exp1, nullptr);
+  EXPECT_EQ(std::get<std::int64_t>(p_exp1->value), 256);
+  const Param* p_used1 = spec->stages[0].layers[1].components[1].Find("used");
+  ASSERT_NE(p_used1, nullptr);
+  EXPECT_EQ(std::get<std::int64_t>(p_used1->value), 8);
+}
+
+TEST(SpecTest, Mimo2RealCheckpointArchiveWhenPresent) {
+  const std::filesystem::path path =
+      "/mnt/llm/checkpoints/hf/benthecarman/"
+      "MiMo-V2.6-Flash-RL-exl3@5ae87b830eb950c705967aea6130601a8e1f74a5";
+  if (!std::filesystem::exists(path)) {
+    GTEST_SKIP() << "MiMo-V2.6-Flash-RL-exl3 checkpoint not found on /mnt/llm";
+  }
+  auto cp = import::ReadCheckpoint(path);
+  ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+  EXPECT_EQ(cp->architecture, "mimo_v2");
+
+  // Verify real config contracts parsed from config.json
+  const auto* vhd = cp->FindValue("v_head_dim");
+  ASSERT_NE(vhd, nullptr);
+  EXPECT_EQ(std::get<std::int64_t>(*vhd), 128);
+
+  const auto* eps = cp->FindValue("layernorm_epsilon");
+  ASSERT_NE(eps, nullptr);
+  EXPECT_NEAR(std::get<double>(*eps), 1e-06, 1e-9);
+
+  const auto* n_exp = cp->FindValue("n_routed_experts");
+  ASSERT_NE(n_exp, nullptr);
+  EXPECT_EQ(std::get<std::int64_t>(*n_exp), 256);
+
+  const auto* n_used = cp->FindValue("num_experts_per_tok");
+  ASSERT_NE(n_used, nullptr);
+  EXPECT_EQ(std::get<std::int64_t>(*n_used), 8);
+
+  const auto* moe_freq = cp->FindValue("moe_layer_freq");
+  ASSERT_NE(moe_freq, nullptr);
+  const auto& freq = std::get<std::vector<std::int64_t>>(*moe_freq);
+  ASSERT_EQ(freq.size(), 48U);
+  EXPECT_EQ(freq[0], 0);  // dense layer 0
+  for (std::size_t i = 1; i < 48; ++i) {
+    EXPECT_EQ(freq[i], 1);  // MoE layers 1..47
   }
 }
 

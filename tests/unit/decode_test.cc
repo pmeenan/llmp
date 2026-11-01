@@ -94,15 +94,17 @@ struct TrellisFixture {
 };
 
 TrellisFixture CreateRandomTrellis(std::uint64_t seed, std::uint64_t k, std::uint64_t n,
-                                   std::uint8_t bits, format::Codebook codebook) {
+                                   std::uint8_t bits, format::Codebook codebook,
+                                   bool half_bit = false) {
   TrellisFixture fix;
   fix.format.encoding = format::Encoding::kExl3Trellis;
   fix.format.layout = format::Layout::kExl3Tiles;
   fix.format.shape = {.ne = {k, n, 1, 1}, .rank = 2};
   fix.format.params.k_bits = bits;
   fix.format.params.codebook = codebook;
+  fix.format.params.half_bit = half_bit;
 
-  const std::size_t codes_bytes = (k / 16) * (n / 16) * 32 * bits;
+  const std::size_t codes_bytes = (k / 16) * (n / 16) * (32 * bits + (half_bit ? 16 : 0));
   fix.codes.resize(codes_bytes);
   std::mt19937_64 rng(seed);
   for (std::size_t i = 0; i < codes_bytes; i += 8) {
@@ -442,6 +444,73 @@ TEST(DecodeExl3Test, RowInvariantLinearAndMoeRejectInvalidInputs) {
   EXPECT_FALSE(exl3::EvaluateGroupedMixedWidthExl3Moe(experts, x, 1, 1, bad_ids, weights, y));
   std::array<std::int32_t, 1> neg_ids = {-1};
   EXPECT_FALSE(exl3::EvaluateGroupedMixedWidthExl3Moe(experts, x, 1, 1, neg_ids, weights, y));
+}
+
+TEST(DecodeExl3Test, HalfBitLinearEvaluationAndCodesValidation) {
+  constexpr std::uint64_t kK = 128;
+  constexpr std::uint64_t kN = 128;
+  constexpr std::array<std::uint64_t, 4> kBatchSizes{1, 2, 7, 16};
+
+  std::mt19937_64 rng(42);
+  std::uniform_real_distribution<float> x_dist(-1.0f, 1.0f);
+  std::vector<std::uint16_t> x_f16(16 * kK);
+  for (std::size_t i = 0; i < x_f16.size(); ++i) {
+    x_f16[i] = ref::F32ToF16(x_dist(rng));
+  }
+
+  for (const std::uint8_t bits : std::array<std::uint8_t, 3>{2, 3, 4}) {
+    SCOPED_TRACE(std::format("bits {}.5", bits));
+    const auto fix =
+        CreateRandomTrellis(5000ULL + bits, kK, kN, bits, format::Codebook::kMul1, true);
+
+    // If codes only holds the integer-rate size (missing 16 bytes per tile), evaluation must fail.
+    const std::size_t integer_codes_bytes = (kK / 16) * (kN / 16) * 32 * bits;
+    auto truncated_matrix = fix.matrix();
+    truncated_matrix.codes = truncated_matrix.codes.subspan(0, integer_codes_bytes);
+    std::vector<float> y(kN);
+    EXPECT_FALSE(exl3::EvaluateRowInvariantExl3Linear(fix.format, truncated_matrix,
+                                                      std::span(x_f16.data(), kK), 1, y));
+
+    // With the complete half-bit size, evaluation succeeds and matches Rows.
+    std::vector<float> w_rows(kN * kK);
+    exl3::Rows(fix.format, fix.matrix(), 0, kN, w_rows);
+
+    std::vector<std::vector<float>> solo_outputs(16, std::vector<float>(kN));
+    for (std::uint64_t r = 0; r < 16; ++r) {
+      std::span<const std::uint16_t> x_row(x_f16.data() + (r * kK), kK);
+      ASSERT_TRUE(exl3::EvaluateRowInvariantExl3Linear(fix.format, fix.matrix(), x_row, 1,
+                                                       solo_outputs[r]));
+      if (r == 0) {
+        for (std::uint64_t col = 0; col < kN; ++col) {
+          float expected = 0.0f;
+          for (std::uint64_t i = 0; i < kK; ++i) {
+            expected += ref::F16ToF32(x_row[i]) * w_rows[(col * kK) + i];
+          }
+          EXPECT_EQ(solo_outputs[0][col], expected) << "col " << col;
+        }
+      }
+    }
+
+    // Row-invariance across batch sizes.
+    for (const std::uint64_t rows : kBatchSizes) {
+      std::vector<float> batch_y(rows * kN);
+      std::span<const std::uint16_t> x_batch(x_f16.data(), rows * kK);
+      ASSERT_TRUE(
+          exl3::EvaluateRowInvariantExl3Linear(fix.format, fix.matrix(), x_batch, rows, batch_y));
+      for (std::uint64_t r = 0; r < rows; ++r) {
+        for (std::uint64_t col = 0; col < kN; ++col) {
+          ASSERT_EQ(batch_y[(r * kN) + col], solo_outputs[r][col])
+              << "Mismatch at row " << r << " col " << col << " batch_rows " << rows;
+        }
+      }
+    }
+  }
+
+  // Reject half_bit with bits > 7
+  auto bad_half = CreateRandomTrellis(5000ULL, kK, kN, 8, format::Codebook::kMul1, true);
+  std::vector<float> y(kN);
+  EXPECT_FALSE(exl3::EvaluateRowInvariantExl3Linear(bad_half.format, bad_half.matrix(),
+                                                    std::span(x_f16.data(), kK), 1, y));
 }
 
 }  // namespace

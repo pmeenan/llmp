@@ -11,6 +11,7 @@
 
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -130,6 +131,7 @@ class SharedPrefixTransfers {
 
   TransferAcquire Acquire(const base::Xxh3Digest& endpoint_digest);
   bool Complete(std::uint64_t ticket_id, bool succeeded);
+  bool Join(std::uint64_t ticket_id);
   std::size_t ActiveTransfers() const noexcept;
   std::size_t WaitersOn(std::uint64_t ticket_id) const noexcept;
 
@@ -150,6 +152,7 @@ class SharedPrefixTransfers {
   };
 
   mutable std::mutex mutex_;
+  std::condition_variable cv_;
   std::uint64_t next_ticket_id_ = 0;
   std::unordered_map<base::Xxh3Digest, std::uint64_t, Xxh3DigestHash> in_flight_;
   std::unordered_map<std::uint64_t, TicketState> tickets_;

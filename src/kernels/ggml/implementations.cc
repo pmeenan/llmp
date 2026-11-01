@@ -115,9 +115,9 @@ std::unexpected<KernelFailure> InvalidGemmaChain() {
 #define LLMP_GGML_NORM_RECIPE(NAME, VARIANT, CHECK, RUN)
 #define LLMP_GGML_RECIPE(NAME, KEY, VARIANT, ARITY, CHECK, RUN) \
   {.name = NAME, .operation = KEY, .variant = VARIANT, .arity = ARITY, .check = CHECK, .run = RUN},
-constexpr std::array<Kernel::Entry, 167> kKernels = {{
+constexpr Kernel::Entry kKernels[] = {
 #include "kernels/ggml/recipe_entries.inc"
-}};
+};
 #undef LLMP_GGML_RECIPE
 #undef LLMP_GGML_NORM_RECIPE
 
@@ -167,7 +167,7 @@ execution::Implementation Declare(const Kernel::Entry& entry) {
 
 std::vector<execution::Implementation> Implementations() {
   std::vector<execution::Implementation> declared;
-  declared.reserve(kRmsNormMul.size() + kKernels.size());
+  declared.reserve(kRmsNormMul.size() + std::size(kKernels));
   for (const RmsNormMulKernel::Entry& entry : kRmsNormMul) {
     declared.push_back(Declare(entry));
   }

@@ -397,4 +397,36 @@ TEST_F(PromptWaveTest, DraftingResumesAfterACertainSpan) {
   ASSERT_FALSE(drafts_[0].empty());
 }
 
+// When a mixed speculative wave (prefill + verify) falls back or composition
+// separates verification from prefill, the separated verify step must not be
+// forced to advance state, succeeding cleanly without corrupting positions.
+TEST_F(JoinedPromptPromptWaveTest, MixedSpeculativeWaveSeparatedFallbackSucceeds) {
+  History(0, 2);
+  History(1, 2);
+  const std::vector<en::PendingWork> pending{
+      {.slot = 0, .stage = 0, .phase = pl::Phase::kPrefill, .past = 0, .rows = 1, .outputs = 1},
+      {.slot = 1,
+       .stage = 0,
+       .phase = pl::Phase::kVerify,
+       .past = 0,
+       .rows = 2,
+       .outputs = 2,
+       .want_head = true},
+  };
+  const std::vector<en::SegmentWork> work{
+      {.tokens = std::span(history_[0]).subspan(0, 1)},
+      {.tokens = std::span(history_[1]).subspan(0, 2)},
+  };
+  const std::vector<std::span<const std::int32_t>> histories{history_[0], history_[1]};
+
+  auto report = en::RunPromptWave(*runner_, *composer_, pending, work, histories);
+  ASSERT_EQ(report.steps, 2U);
+  ASSERT_FALSE(report.outcomes[0].refusal) << report.outcomes[0].refusal->what;
+  ASSERT_FALSE(report.outcomes[1].refusal) << report.outcomes[1].refusal->what;
+  EXPECT_EQ(report.outcomes[0].phase, pl::Phase::kPrefill);
+  EXPECT_EQ(report.outcomes[1].phase, pl::Phase::kVerify);
+  EXPECT_EQ(slots().positions(0), 1U);
+  EXPECT_EQ(slots().positions(1), 0U);
+}
+
 }  // namespace

@@ -4065,6 +4065,42 @@ TEST(ComponentsTest, Mamba2PrefillDecodeMultiSegmentAndVerifyCommitMatchReferenc
   EXPECT_NE(in->def->commit, nullptr);
 }
 
+TEST(ComponentsTest, Mamba2SSDRectangularMatchesReference) {
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kHeadDim = 64;
+  constexpr std::uint64_t kStateSize = 128;
+  constexpr std::uint64_t kGroups = 2;
+  constexpr std::uint64_t kConv = 4;
+  constexpr std::uint64_t kDInner = kHeads * kHeadDim;
+  constexpr std::uint64_t kConvCh = kDInner + 2 * kGroups * kStateSize;
+  constexpr std::uint64_t kTot = kDInner + kConvCh + kHeads;
+  auto in = MakeInstance(
+      C("attention.mamba2",
+        {P("conv", I(kConv)), P("eps", R(1e-6)), P("head_dim", I(kHeadDim)), P("heads", I(kHeads)),
+         P("state_size", I(kStateSize)), P("groups", I(kGroups)), P("conv_bias", ParamValue(true)),
+         P("dt_min", R(0.001)), P("dt_max", R(0.1))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value());
+  std::vector<format::TensorFormat> formats(10);
+  formats[0] = Matrix(Encoding::kF32, kWidth, kTot);
+  formats[1] = Matrix(Encoding::kF32, kConv, kConvCh);
+  formats[2] = Vector(kConvCh);
+  formats[3] = Vector(kHeads);
+  formats[4] = Vector(kHeads);
+  formats[5] = Vector(kHeads);
+  formats[6] = Vector(kDInner);
+  formats[7] = Matrix(Encoding::kF32, kDInner, kWidth);
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 3, 0, 0, 3)}}},
+      {.shape = {.segments = {Seg(0, 1, 3, 0, 1)}}},
+      {.shape = {.segments = {Seg(0, 2, 4, 0, 2), Seg(1, 3, 0, 0, 3)}}},
+  };
+  const std::array<std::uint64_t, 2> fixed_cells{1, 1};
+  Compare(*in, formats, fixed_cells, steps, 1e-4);
+}
+
 TEST(ComponentsTest, MlaSplitKvBMatchesReference) {
   constexpr std::uint64_t kHeads = 4;
   constexpr std::uint64_t kQLoraRank = 16;
@@ -4097,7 +4133,7 @@ TEST(ComponentsTest, MlaSplitKvBMatchesReference) {
       {.shape = {.segments = {Seg(0, 3, 0, 256, 3)}}},
       {.shape = {.segments = {Seg(0, 1, 3, 256, 1)}}},
   };
-  const std::array<std::uint64_t, 2> cells{256, 256};
+  const std::array<std::uint64_t, 1> cells{256};
   Compare(*in, formats, cells, steps, 1e-4);
 }
 
@@ -4133,7 +4169,7 @@ TEST(ComponentsTest, MlaSplitKvBNoPeMatchesReference) {
       {.shape = {.segments = {Seg(0, 3, 0, 256, 3)}}},
       {.shape = {.segments = {Seg(0, 1, 3, 256, 1)}}},
   };
-  const std::array<std::uint64_t, 2> cells{256, 256};
+  const std::array<std::uint64_t, 1> cells{256};
   Compare(*in, formats, cells, steps, 1e-4);
 }
 
@@ -4238,8 +4274,7 @@ TEST(ComponentsTest, MlaAbsorbedSplitKvBMatchesUnabsorbed) {
 
   io_unsplit.state = {{{std::vector<double>(kRows * kHeads * kQkDim, 0.0),
                         std::vector<double>(kRows * kHeads * kVDim, 0.0)}}};
-  io_split.state = {{{std::vector<double>(kRows * (kKvLoraRank + kQkRopeDim), 0.0),
-                      std::vector<double>(kRows * kKvLoraRank, 0.0)}}};
+  io_split.state = {{{std::vector<double>(kRows * (kKvLoraRank + kQkRopeDim), 0.0)}}};
 
   ASSERT_TRUE(unsplit->def->reference(io_unsplit).has_value());
   ASSERT_TRUE(split->def->reference(io_split).has_value());
@@ -4330,6 +4365,210 @@ TEST(ComponentsTest, LinearHeadScaleAndSoftcapMatchesReference) {
   ASSERT_TRUE(head.has_value()) << head.error();
   const std::vector<format::TensorFormat> hf{Matrix(Encoding::kF32, kWidth, 40)};
   Compare(*head, hf, {}, rows, 1e-5);
+}
+
+TEST(ComponentsTest, MoeExpertBiasGatherBeforeBroadcastNoRepeat) {
+  constexpr std::uint64_t kExperts = 8;
+  constexpr std::uint64_t kExpertHidden = 16;
+  auto in = MakeInstance(
+      C("ffn.moe",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("swiglu_oai")),
+         P("limit", R(7.0)), P("hidden", I(0)), P("experts", I(kExperts)), P("used", I(2)),
+         P("expert_hidden", I(kExpertHidden)), P("router", N("softmax_topk")),
+         P("router_bias", ParamValue(true)), P("normalize", ParamValue(true)),
+         P("expert_bias", ParamValue(true)), P("router_input", N("stream"))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value());
+  std::vector<format::TensorFormat> formats(25);
+  formats[0] = Vector(kWidth);
+  formats[5] = Matrix(Encoding::kF32, kWidth, kExperts);
+  formats[9] = Matrix3(Encoding::kF32, kWidth, kExpertHidden, kExperts);
+  formats[10] = Matrix3(Encoding::kF32, kWidth, kExpertHidden, kExperts);
+  formats[11] = Matrix3(Encoding::kF32, kExpertHidden, kWidth, kExperts);
+  formats[19] = Vector(kExperts);
+  formats[22] = Matrix(Encoding::kF32, kExpertHidden, kExperts);
+  formats[23] = Matrix(Encoding::kF32, kExpertHidden, kExperts);
+  formats[24] = Matrix(Encoding::kF32, kWidth, kExperts);
+
+  // Single row (rows = 1)
+  const std::vector<Step> step1{
+      {.shape = {.segments = {Seg(0, 1, 0, 0, 1)}}},
+  };
+  auto g1 = BuildComponent(*in, step1[0].shape, formats, {});
+  ASSERT_TRUE(g1.has_value()) << g1.error();
+  EXPECT_EQ(CountIn(g1->step.graph, ir::Op::kRepeat), 0U);
+  Compare(*in, formats, {}, step1, 1e-5);
+
+  // Multi-row (rows = 4)
+  const std::vector<Step> step4{
+      {.shape = {.segments = {Seg(0, 4, 0, 0, 4)}}},
+  };
+  auto g4 = BuildComponent(*in, step4[0].shape, formats, {});
+  ASSERT_TRUE(g4.has_value()) << g4.error();
+  EXPECT_EQ(CountIn(g4->step.graph, ir::Op::kRepeat), 0U);
+  Compare(*in, formats, {}, step4, 1e-5);
+}
+
+TEST(ComponentsTest, MlaYarnLogMultiplierScaling) {
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kQLoraRank = 16;
+  constexpr std::uint64_t kKvLoraRank = 16;
+  constexpr std::uint64_t kQkNopeDim = 16;
+  constexpr std::uint64_t kQkRopeDim = 16;
+  constexpr std::uint64_t kVDim = 16;
+  constexpr std::uint64_t kQkDim = kQkNopeDim + kQkRopeDim;
+  constexpr double kRopeFactor = 2.0;
+  constexpr double kYarnLogMultiplier = 0.5;
+
+  auto in = MakeInstance(
+      C("attention.mla",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+         P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+         P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)), P("v_dim", I(kVDim)),
+         P("rope_base", R(10000.0)), P("rope_factor", R(kRopeFactor)), P("yarn_context", I(4096)),
+         P("yarn_log_multiplier", R(kYarnLogMultiplier)), P("split_kv_b", ParamValue(true))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+
+  const double mscale = 0.1 * kYarnLogMultiplier * std::log(kRopeFactor) + 1.0;
+  const double expected_scale = (1.0 / std::sqrt(static_cast<double>(kQkDim))) * (mscale * mscale);
+
+  std::vector<format::TensorFormat> formats(12);
+  formats[1] = Matrix(Encoding::kF32, kWidth, kQLoraRank);
+  formats[2] = Vector(kQLoraRank);
+  formats[3] = Matrix(Encoding::kF32, kQLoraRank, kHeads * kQkDim);
+  formats[4] = Matrix(Encoding::kF32, kWidth, kKvLoraRank + kQkRopeDim);
+  formats[5] = Vector(kKvLoraRank);
+  formats[7] = Matrix(Encoding::kF32, kHeads * kVDim, kWidth);
+  formats[8] = Vector(kWidth);
+  formats[10] = Matrix3(Encoding::kF32, kQkNopeDim, kKvLoraRank, kHeads);
+  formats[11] = Matrix3(Encoding::kF32, kKvLoraRank, kVDim, kHeads);
+
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 2, 0, 256, 2)}}},
+  };
+  const std::array<std::uint64_t, 1> cells{256};
+  auto g = BuildComponent(*in, steps[0].shape, formats, cells);
+  ASSERT_TRUE(g.has_value()) << g.error();
+
+  bool found_attn = false;
+  for (const ir::Node& n : g->step.graph.nodes()) {
+    if (n.key.op == ir::Op::kAttention) {
+      const auto p = n.Params<ir::AttnParams>();
+      EXPECT_NEAR(p.scale, static_cast<float>(expected_scale), 1e-6F);
+      found_attn = true;
+    }
+  }
+  EXPECT_TRUE(found_attn);
+  Compare(*in, formats, cells, steps, 1e-4);
+}
+
+TEST(ComponentsTest, MlaQ80InvalidGeometryRejected) {
+  // Expanded mode: heads * qk_dim is not a multiple of 32
+  {
+    auto in = MakeInstance(
+        C("attention.mla",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(1)), P("q_lora_rank", I(16)),
+           P("kv_lora_rank", I(16)), P("qk_nope_dim", I(15)),
+           P("qk_rope_dim", I(16)),  // qk_dim = 31 (not mult of 32)
+           P("v_dim", I(32)), P("kv_encoding", N("q8_0")), P("split_kv_b", ParamValue(false))}),
+        kFacts, Site::kLayer, 0, 1);
+    EXPECT_FALSE(in.has_value());
+    EXPECT_NE(in.error().find("invalid KV cache geometry"), std::string::npos);
+  }
+
+  // Latent mode: kv_lora_rank + qk_rope_dim is not a multiple of 32
+  {
+    auto in = MakeInstance(
+        C("attention.mla",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("q_lora_rank", I(16)),
+           P("kv_lora_rank", I(15)),  // 15 + 16 = 31 (not mult of 32)
+           P("qk_nope_dim", I(16)), P("qk_rope_dim", I(16)), P("v_dim", I(16)),
+           P("kv_encoding", N("q8_0")), P("split_kv_b", ParamValue(true))}),
+        kFacts, Site::kLayer, 0, 1);
+    EXPECT_FALSE(in.has_value());
+    EXPECT_NE(in.error().find("invalid KV cache geometry"), std::string::npos);
+  }
+}
+
+TEST(ComponentsTest, MlaCacheStrategySelection) {
+  // 1. "latent" with split_kv_b = true -> 1 state tensor "k"
+  {
+    auto in = MakeInstance(
+        C("attention.mla",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("q_lora_rank", I(16)),
+           P("kv_lora_rank", I(16)), P("qk_nope_dim", I(16)), P("qk_rope_dim", I(16)),
+           P("v_dim", I(16)), P("cache", N("latent")), P("split_kv_b", ParamValue(true))}),
+        kFacts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    EXPECT_TRUE(in->def->shapes(*in).has_value());
+    const auto state = in->def->state(*in);
+    ASSERT_EQ(state.tensors.size(), 1U);
+    EXPECT_EQ(state.tensors[0].name, "k");
+  }
+
+  // 2. "expanded" with split_kv_b = false -> 2 state tensors "k" and "v"
+  {
+    auto in = MakeInstance(
+        C("attention.mla",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("q_lora_rank", I(16)),
+           P("kv_lora_rank", I(16)), P("qk_nope_dim", I(16)), P("qk_rope_dim", I(16)),
+           P("v_dim", I(16)), P("cache", N("expanded")), P("split_kv_b", ParamValue(false))}),
+        kFacts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    EXPECT_TRUE(in->def->shapes(*in).has_value());
+    const auto state = in->def->state(*in);
+    ASSERT_EQ(state.tensors.size(), 2U);
+    EXPECT_EQ(state.tensors[0].name, "k");
+    EXPECT_EQ(state.tensors[1].name, "v");
+  }
+
+  // 3. "auto" defaults to split_kv_b
+  {
+    auto in_split = MakeInstance(
+        C("attention.mla",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("q_lora_rank", I(16)),
+           P("kv_lora_rank", I(16)), P("qk_nope_dim", I(16)), P("qk_rope_dim", I(16)),
+           P("v_dim", I(16)), P("cache", N("auto")), P("split_kv_b", ParamValue(true))}),
+        kFacts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(in_split.has_value());
+    EXPECT_EQ(in_split->def->state(*in_split).tensors.size(), 1U);
+
+    auto in_unsplit = MakeInstance(
+        C("attention.mla",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("q_lora_rank", I(16)),
+           P("kv_lora_rank", I(16)), P("qk_nope_dim", I(16)), P("qk_rope_dim", I(16)),
+           P("v_dim", I(16)), P("cache", N("auto")), P("split_kv_b", ParamValue(false))}),
+        kFacts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(in_unsplit.has_value());
+    EXPECT_EQ(in_unsplit->def->state(*in_unsplit).tensors.size(), 2U);
+  }
+
+  // 4. "latent" requires split_kv_b
+  {
+    auto in = MakeInstance(
+        C("attention.mla",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("q_lora_rank", I(16)),
+           P("kv_lora_rank", I(16)), P("qk_nope_dim", I(16)), P("qk_rope_dim", I(16)),
+           P("v_dim", I(16)), P("cache", N("latent")), P("split_kv_b", ParamValue(false))}),
+        kFacts, Site::kLayer, 0, 1);
+    EXPECT_FALSE(in.has_value());
+    EXPECT_NE(in.error().find("requires split_kv_b"), std::string::npos);
+  }
+
+  // 5. "expanded" requires !split_kv_b
+  {
+    auto in = MakeInstance(
+        C("attention.mla",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("q_lora_rank", I(16)),
+           P("kv_lora_rank", I(16)), P("qk_nope_dim", I(16)), P("qk_rope_dim", I(16)),
+           P("v_dim", I(16)), P("cache", N("expanded")), P("split_kv_b", ParamValue(true))}),
+        kFacts, Site::kLayer, 0, 1);
+    EXPECT_FALSE(in.has_value());
+    EXPECT_NE(in.error().find("requires !split_kv_b"), std::string::npos);
+  }
 }
 
 }  // namespace

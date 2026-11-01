@@ -1355,6 +1355,35 @@ Concluded the M3.5 milestone by closing all per-family, format, multimodal, deci
 - **Exit Criteria Closure:**
   Every exit criterion bullet in `docs/plan.md` lines 2429–2512 (`Correctness`, `Speed and memory`, `Long context`, `Swap`, `Concurrency`, `Host token memory`, `Formats`, `Media inputs`, `Decision models`, `Speech`, `Generation routes`, and `Support matrix`) has met its requirements and is linked to concrete experimental evidence.
 
+## M3.5 Closeout Review Remediation (`C1`–`C9`, 2026-11-01)
+
+Following an independent cross-review of the M3.5 changes that identified 11 P1 defects, 6 P2 defects, and 3 design improvements (`docs/plan.md` `C1`–`C9`), M3.5 was reopened and every finding was resolved and verified across CPU and Spark (`spark-native`):
+
+- **`C1` (`[P1-1]`, `[P2-4]`, `[P2-5]` — Shared-prefix snapshot contract, prefix transfer lifetime, and checkpoint pipelining):**
+  - Separated full-prefix snapshot capture (`Llm::FullCheckpointRangesFor`) and cross-branch restore (`SlotLifecycle::PrepareRestore(..., /*full_footprint=*/true)` / `Llm::PreparePositionRestoreFor(..., /*full_footprint=*/true)`) from in-place same-branch rollback deltas (`CheckpointRangesFor`), ensuring earlier immutable KV pages are preserved across physical 2 MiB page boundaries (`SharedPrefixCrossBranchRestorePreservesEarlierImmutablePagesAcrossPageBoundary` with a 640-token prefix).
+  - Fixed `SharedPrefixTransfers` ticket cleanup and waiter `Join` (`src/runtime/prefix_key.{h,cc}`), honored leader/follower status in `Llm::ReusePrompt`, removed the arbitrary 64-checkpoint eviction cap in `Llm::CaptureSharedPrefixCheckpoint`, and enabled `meanwhile` prefetch overlap and `CaptureWriteBehind` in `src/engine/checkpoint_file.cc`.
+- **`C2` (`[P1-2]` — EXL3 half-bit dispatch and binding):**
+  - Carried `bool half_bit` through `exl3::Variant`, `exl3::Weights`, `TrellisBytes`, `RateCompiled`, `GemvRateCompiled`, `Accepts`, `SelectedSource::Lower` / `Pair` / `Call` / `Bind`, `packed_tuning.cc`, `upstream_gemv.cc`, and `EvaluateRowInvariantExl3Linear` so fractional (`2.5`, `3.5`, `4.5` bpw) EXL3 tiles are refused by integer-only packed GEMV/GEMM kernels and validated against exact `(32 * bits + (half_bit ? 16 : 0))` bytes per tile.
+- **`C3` (`[P1-3]` — Mamba2 true SSD recurrence and rectangular `state_size != head_dim`):**
+  - Added `FusedKind::kSsmScan` (`"ssm_scan"`, `DecomposeSsmScan`) and CUDA kernels `"llmp.ssm.scan"` (`LlmpOp::kSsmScan`) and `"llmp.gdn.rect"` (`LlmpOp::kGatedDeltaNetRect`), replacing `attention.mamba2`'s `GatedDeltaNet` lowering with true Mamba2 SSD (`state = exp(dt * A) * state + dt * B * x`, `y = state^T C`, optional `[dt_min, dt_max]` clamping) and supporting rectangular state geometry (`state_size = 128, head_dim = 64`).
+- **`C4` (`[P1-4]`, `[P1-5]`, `[P2-3]` — Mixed speculative wave fallback, PyTorch ZIP/pickle parser safety, and `InferenceCache` accounting):**
+  - Updated `WaveComposer::RunWave` and `StepTransaction::PrepareBatch` / `Publish` so standalone `Phase::kVerify` steps separated from mixed prompt waves execute with `.advance = false`.
+  - Validated `stride_tup->tuple_items.size() == size_tup->tuple_items.size()` and detected memoized dictionary cycles in `src/import/readers/pytorch_zip.cc` (`Flatten`), returning ordinary import `Error`s instead of aborting or segfaulting.
+  - Retained `bucket_count_ * BucketBytes() + sizeof(InferenceCache)` on `InferenceCache::Reset()` and guarded `SetBudget` / `Infer` / `Rehash` against unsigned underflow when shrinking budgets.
+- **`C5` (`[P1-10]`, `[P2-1]`, `[P2-2]`, `[Design-1]`, `[Design-2]` — MiMo mapping, MoE bias gather before broadcast, and MLA numerics/validation/cache separation):**
+  - Mapped real MiMo-V2.6-Flash `config.json` keys (`layernorm_epsilon`, `v_head_dim`, `moe_layer_freq` list gating layer 0 dense FFN and layers 1..47 MoE FFN, `n_routed_experts`, `attention_sink_bias`, auxiliary/null/ignored prefixes) in `src/spec/mappings/frontier.cc` and `src/spec/mapping.cc`.
+  - Replaced the 3D `[dim, experts, rows]` `Op::kRepeat` in `src/components/moe.cc` (`add_bias`) with a 1D `GetRows` gather (`b.Cont(routed.ids)`) followed by reshape to `[dim, used, rows]`.
+  - Applied `yarn_log_multiplier` (`mscale`) in `src/components/mla.cc`, validated Q8_0 cache cell geometry (`model::CellBytes`) in `Shapes()` before `State()`, and decoupled MLA `cache` strategy (`"auto"`, `"latent"`, `"expanded"`) from `split_kv_b` while eliminating duplicate latent `"v"` state storage.
+- **`C6` (`[P1-11]`, `[P2-6]` — Funded media/decision HTTP parsing and `mcp_media` fixes):**
+  - Routed image, SD WebUI, speech, transcription, and video HTTP request parsers through pre-allocation `PayParser` / `RequestMemory` admission before allocating JSON ASTs, decoded base64 payloads, or resampled WAV buffers; updated `mcp_media` default port to `8114`, added configurable `--timeout` (default 300 s), and mapped video `duration_seconds` / `seconds`.
+- **`C7` (`[P1-9]` — Honest voice cloning and speech cache key completeness):**
+  - Removed fabricated PCM-modulo speaker embeddings and index-derived codec codes from `src/model/speech_pipeline.{h,cc}`, included `sample_rate` and `embedding_dim` in `SpeechVoiceCache` keys, and required real encoder callbacks or pre-extracted embeddings.
+- **`C8` (`[P1-6]`, `[P1-7]` — Production `NodeBackend` route execution and speculative/scheduler/multimodal wiring):**
+  - Wired `execution::SampleDraft` / `VerifySampledDraft`, `ExtractDraftConfidences` / `AdmitDraftsByConfidence`, `AcceptanceProfile`, and `ProposeHistoryCopyDrafts` into `Llm::Policy()` (`src/runtime/llm_execution.cc`), wired `scheduler::SelectCompatibleCohortGroup` into `NodeBackend::NextUnit` (`src/runtime/service_cohort.cc`), and bridged `InspectAndValidateChatMedia` into `chat::ProjectContent` and `PrepareChat`.
+  - Implemented `NodeBackend::Decide`, `NodeBackend::GenerateImages`, `NodeBackend::SynthesizeSpeech`, `NodeBackend::TranscribeAudio`, and `NodeBackend::GenerateVideo` (`src/runtime/service_backend.{h,cc}`), retained `VideoJobRequest` in `VideoJobStore::Entry`, and scheduled background video job execution in `HandleVideoJobSubmit` / `Server::Serve`.
+- **`C9` (`[P1-8]`, `[Design-3]` — Strict qualification assertions, target-verified calibration, and support matrix alignment):**
+  - Replaced silent skips and finiteness-only checks in `tests/unit/m35_format_and_kernel_qualification_test.cc` with `ASSERT_TRUE` and numerical reference verification (`20/20` passed), updated `DsparkConfidenceHeadCalibratesOnRealWeights` in `tests/unit/components_dsv4_models_test.cc` to calibrate against `execution::VerifyDraft` target verification (`brier_score` and decile monotonicity), and updated [docs/model-support.md](model-support.md) to distinguish end-to-end served Spark models from component/pipeline-qualified M3.5 breadth families.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

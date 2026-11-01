@@ -478,8 +478,10 @@ Status StepTransaction::PrepareBatch(
       if (over_budget) *over_budget = true;
       return Error(scratch.error());
     }
-    StepRequest request{
-        .shape = shape, .step_bytes = step_bytes, .advance = shape.stage == 0, .ahead = {}};
+    StepRequest request{.shape = shape,
+                        .step_bytes = step_bytes,
+                        .advance = (shape.stage == 0) && (shape.phase != pl::Phase::kVerify),
+                        .ahead = {}};
     std::vector<SegmentWork> inputs;
     inputs.reserve(owners);
     for (const auto& segment : shape.segments) {
@@ -1738,7 +1740,7 @@ std::expected<StepReport, StepRefusal> StepTransaction::Publish(Frame& frame) {
   for (std::size_t i = 0; i < shape.segments.size(); ++i) {
     const auto& segment = shape.segments[i];
     publication_owners[i] = segment.slot;
-    if (segment.origin_phase != pl::Phase::kVerify) {
+    if (shape.phase != pl::Phase::kVerify && segment.origin_phase != pl::Phase::kVerify) {
       positions[advancing++] = {segment.slot, segment.past + segment.rows};
     }
   }
@@ -1749,7 +1751,7 @@ std::expected<StepReport, StepRefusal> StepTransaction::Publish(Frame& frame) {
   };
   if (request.advance)
     for (const auto& segment : shape.segments) {
-      if (segment.origin_phase == pl::Phase::kVerify) continue;
+      if (shape.phase == pl::Phase::kVerify || segment.origin_phase == pl::Phase::kVerify) continue;
       if (auto checked = runner_.slots_.CheckPositions(segment.slot, segment.past + segment.rows);
           !checked)
         return refuse_publication(checked.error());

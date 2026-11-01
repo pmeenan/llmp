@@ -355,7 +355,8 @@ bool EvaluateRowInvariantExl3Linear(const format::TensorFormat& format, const Ma
   if (x_f16.size() != rows * k || y_f32.size() != rows * n) {
     return false;
   }
-  if (format.params.k_bits < 1 || format.params.k_bits > 8) {
+  if (format.params.k_bits < 1 || format.params.k_bits > 8 ||
+      (format.params.half_bit && format.params.k_bits > 7)) {
     return false;
   }
   if (format.params.codebook != format::Codebook::k3Inst &&
@@ -364,7 +365,8 @@ bool EvaluateRowInvariantExl3Linear(const format::TensorFormat& format, const Ma
     return false;
   }
   const std::uint64_t required_codes_bytes =
-      (k / kTile) * (n / kTile) * 32ULL * format.params.k_bits;
+      (k / kTile) * (n / kTile) *
+      (32ULL * format.params.k_bits + (format.params.half_bit ? 16ULL : 0ULL));
   const std::uint64_t required_suh_bytes = k * sizeof(std::uint16_t);
   const std::uint64_t required_svh_bytes = n * sizeof(std::uint16_t);
   if (matrix.codes.size() < required_codes_bytes || matrix.suh.size() < required_suh_bytes ||

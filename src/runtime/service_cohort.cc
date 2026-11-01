@@ -336,6 +336,34 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
   const scheduler::ScheduleChoice choice =
       scheduler::NextCohortUnit(members, starvation_bound_seconds_);
   ChatWork* prompt = choice.prompt ? frames[*choice.prompt] : nullptr;
+  if (selected_decode_.size() > 1 &&
+      (choice.decode || (prompt != nullptr && cohort_model_->supports_causal_waves()))) {
+    std::vector<scheduler::BatchCandidate> candidates;
+    candidates.reserve(selected_decode_.size());
+    for (std::size_t i = 0; i < selected_decode_.size(); ++i) {
+      const ChatWork* frame = selected_decode_[i];
+      candidates.push_back(scheduler::BatchCandidate{
+          .id = static_cast<std::uint64_t>(i),
+          .admitted = frame->admitted,
+          .compatibility_group = frame->model.speculative() ? 1ULL : 0ULL,
+          .prefix_hash = 0,
+          .prefix_tokens = 0,
+          .memory_bytes = 1,
+          .waited_seconds = frame->waited_seconds,
+      });
+    }
+    const auto group = scheduler::SelectCompatibleCohortGroup(
+        candidates, cohort_model_->generation_wave_capacity(),
+        std::numeric_limits<std::uint64_t>::max(), starvation_bound_seconds_);
+    if (!group.selected_indices.empty()) {
+      std::vector<ChatWork*> filtered;
+      filtered.reserve(group.selected_indices.size());
+      for (const std::size_t idx : group.selected_indices) {
+        if (idx < selected_decode_.size()) filtered.push_back(selected_decode_[idx]);
+      }
+      selected_decode_ = std::move(filtered);
+    }
+  }
   if (choice.decode) {
     double expected = 0;
     for (const ChatWork* frame : selected_decode_) {

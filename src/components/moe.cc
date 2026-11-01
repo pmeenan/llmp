@@ -239,9 +239,11 @@ ir::TensorId EmitExperts(ir::Builder& b, ir::TensorId h, const Routed& routed, i
     }
     const std::uint64_t dim = b.tensor(bias_2d).ne(0);
     const std::uint64_t experts = b.tensor(bias_2d).ne(1);
-    const ir::TensorId table = b.Repeat(b.Reshape(bias_2d, defs::Shape({dim, experts, 1})),
-                                        defs::Shape({dim, experts, rows}));
-    return b.Add(t, b.GetRows(table, routed.ids));
+    const ir::TensorId bias_flat = b.Reshape(bias_2d, defs::Shape({dim, experts}));
+    const ir::TensorId ids_1d = b.Reshape(b.Cont(routed.ids), defs::Shape({used * rows}));
+    const ir::TensorId gathered_bias = b.GetRows(bias_flat, ids_1d);
+    const ir::TensorId bias_3d = b.Reshape(gathered_bias, defs::Shape({dim, used, rows}));
+    return b.Add(t, bias_3d);
   };
   ir::TensorId in = b.Reshape(h, defs::Shape({p.width, 1, rows}));
   if (p.scale_expert_input) {

@@ -23,14 +23,14 @@ namespace {
 constexpr std::string_view kUsage =
     "Usage: llmp doctor [--config FILE]\n"
     "       llmp import SOURCE --store DIRECTORY [--metadata-mib N]\n"
-    "       llmp mcp-media [--endpoint URL] [--api-key KEY]\n"
+    "       llmp mcp-media [--endpoint URL] [--api-key KEY] [--timeout SECONDS]\n"
     "       llmp --version\n"
     "       llmp --help\n";
 
 constexpr std::string_view kHelp =
     "Usage: llmp doctor [--config FILE]\n"
     "       llmp import SOURCE --store DIRECTORY [--metadata-mib N]\n"
-    "       llmp mcp-media [--endpoint URL] [--api-key KEY]\n"
+    "       llmp mcp-media [--endpoint URL] [--api-key KEY] [--timeout SECONDS]\n"
     "       llmp --version\n"
     "       llmp --help\n"
     "\n"
@@ -48,8 +48,9 @@ constexpr std::string_view kHelp =
     "    --component NAME  select a registered component mapping (mtp, transformer, vae)\n"
     "    --draft-head IDS   selected draft head token IDs (requires mtp)\n"
     "  mcp-media  run an MCP JSON-RPC 2.0 media server over stdio\n"
-    "    --endpoint URL     llmp HTTP endpoint (default http://127.0.0.1:8080)\n"
+    "    --endpoint URL     llmp HTTP endpoint (default http://127.0.0.1:8114)\n"
     "    --api-key KEY      optional API key for authorization\n"
+    "    --timeout SECONDS  request timeout in seconds (default 300)\n"
     "  --version  print the version, commit, license profile, SDK and target\n"
     "  --help     print this help\n";
 

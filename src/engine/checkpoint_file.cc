@@ -350,7 +350,7 @@ std::expected<CheckpointFile, CheckpointFailure> CheckpointFile::Capture(
       return Failure("checkpoint capture cancelled", false, true);
     }
     LiveState::CopyRetirement retirement = LiveState::CopyRetirement::kProven;
-    if (auto copied = copy(staging.memory(), std::span(&range, 1), &retirement); !copied) {
+    if (auto copied = copy(staging.memory(), std::span(&range, 1), &retirement, {}); !copied) {
       if (retirement == LiveState::CopyRetirement::kUnproven) staging.Unknown();
       return Failure(copied.error(), true);
     }
@@ -437,7 +437,7 @@ std::expected<CheckpointFile, CheckpointFailure> CheckpointFile::CaptureWriteBeh
     }
     Staging& cur = *windows[i % (has_two ? 2 : 1)];
     LiveState::CopyRetirement retirement = LiveState::CopyRetirement::kProven;
-    if (auto copied = copy(cur.memory(), std::span(&range, 1), &retirement); !copied) {
+    if (auto copied = copy(cur.memory(), std::span(&range, 1), &retirement, {}); !copied) {
       if (retirement == LiveState::CopyRetirement::kUnproven) {
         cur.Unknown();
       }
@@ -525,32 +525,51 @@ std::expected<void, CheckpointFailure> CheckpointFile::Restore(
     Staging& cur = *windows[i % (has_two ? 2 : 1)];
     const std::uint64_t transfer = support::Round(range.bytes, kAlignment);
 
-    LiveState::CopyRetirement retirement = LiveState::CopyRetirement::kProven;
-    if (auto copied = copy(cur.memory(), std::span(&range, 1), &retirement); !copied) {
-      if (retirement == LiveState::CopyRetirement::kUnproven) {
-        cur.Unknown();
-      }
-      return Failure(copied.error(), true);
-    }
-    at += transfer;
-
-    // Prefetch and verify range i + 1 into the next staging window while cur is retiring.
-    if (i + 1 < ranges_.size()) {
+    bool next_read_done = false;
+    std::expected<void, CheckpointFailure> prefetch_error = {};
+    auto prefetch_next = [&]() {
+      if (next_read_done || i + 1 >= ranges_.size()) return;
+      next_read_done = true;
       Staging& next_window = *windows[(i + 1) % (has_two ? 2 : 1)];
       const Range& next_range = ranges_[i + 1];
       const std::uint64_t next_transfer = support::Round(next_range.bytes, kAlignment);
       const auto next_bytes =
           std::span(next_window.memory(), static_cast<std::size_t>(next_transfer));
-      auto read_next = platform::TransferDirectFile(fd_, at, next_bytes, false);
+      auto read_next = platform::TransferDirectFile(fd_, at + transfer, next_bytes, false);
       if (!read_next) {
-        return Failure("reading checkpoint: " + std::system_category().message(read_next.error()),
-                       mutated);
+        prefetch_error = Failure(
+            "reading checkpoint: " + std::system_category().message(read_next.error()), mutated);
+        return;
       }
       if (!digests_.empty() && (i + 1 >= digests_.size() ||
                                 base::Xxh3_128(std::as_bytes(next_bytes)) != digests_[i + 1])) {
-        return Failure("a turn checkpoint page's integrity digest does not match", mutated);
+        prefetch_error =
+            Failure("a turn checkpoint page's integrity digest does not match", mutated);
+        return;
+      }
+    };
+
+    LiveState::CopyRetirement retirement = LiveState::CopyRetirement::kProven;
+    const std::function<void()> meanwhile =
+        has_two ? std::function<void()>(prefetch_next) : std::function<void()>{};
+
+    if (auto copied = copy(cur.memory(), std::span(&range, 1), &retirement, meanwhile); !copied) {
+      if (retirement == LiveState::CopyRetirement::kUnproven) {
+        cur.Unknown();
+      }
+      return Failure(copied.error(), true);
+    }
+
+    if (i + 1 < ranges_.size()) {
+      if (!next_read_done) {
+        prefetch_next();
+      }
+      if (!prefetch_error) {
+        return prefetch_error;
       }
     }
+
+    at += transfer;
   }
   if (go_on && !go_on()) {
     return Failure("checkpoint restore cancelled", mutated, true);

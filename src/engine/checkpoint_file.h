@@ -73,7 +73,17 @@ class CheckpointFile {
   // staging to the node's quarantine on its stream): the staging is then
   // never reused or freed here. Any other failure leaves it the file's.
   using Copy =
+      std::function<Status(void*, std::span<const Range>, LiveState::CopyRetirement* retirement,
+                           const std::function<void()>& meanwhile)>;
+  using SimpleCopy =
       std::function<Status(void*, std::span<const Range>, LiveState::CopyRetirement* retirement)>;
+
+  static Copy AdaptCopy(SimpleCopy simple) {
+    if (!simple) return {};
+    return [s = std::move(simple)](
+               void* ptr, std::span<const Range> ranges, LiveState::CopyRetirement* retirement,
+               const std::function<void()>&) { return s(ptr, ranges, retirement); };
+  }
   using Prepare = std::function<Status()>;
   using Continue = std::function<bool()>;
 
@@ -100,6 +110,18 @@ class CheckpointFile {
                                                                   std::span<const Range> ranges,
                                                                   const Copy& copy,
                                                                   const Continue& go_on = {});
+  static std::expected<CheckpointFile, CheckpointFailure> Capture(
+      PagedNode& node, const std::filesystem::path& directory, std::span<const Range> ranges,
+      const SimpleCopy& copy, const Continue& go_on = {}) {
+    return Capture(node, directory, ranges, AdaptCopy(copy), go_on);
+  }
+  static std::expected<CheckpointFile, CheckpointFailure> Capture(PagedNode& node,
+                                                                  const Place& place,
+                                                                  std::span<const Range> ranges,
+                                                                  const SimpleCopy& copy,
+                                                                  const Continue& go_on = {}) {
+    return Capture(node, place, ranges, AdaptCopy(copy), go_on);
+  }
   // Multi-window write-behind capture: allocates up to 2 staging windows
   // (falling back cleanly to 1 under low capacity), copying range i into
   // window i % W, padding to 4 KiB, hashing with Xxh3_128, and writing to
@@ -110,6 +132,17 @@ class CheckpointFile {
   static std::expected<CheckpointFile, CheckpointFailure> CaptureWriteBehind(
       PagedNode& node, const Place& place, std::span<const Range> ranges, const Copy& copy,
       const Continue& go_on = {}, std::size_t* active_windows_out = nullptr);
+  static std::expected<CheckpointFile, CheckpointFailure> CaptureWriteBehind(
+      PagedNode& node, const std::filesystem::path& directory, std::span<const Range> ranges,
+      const SimpleCopy& copy, const Continue& go_on = {},
+      std::size_t* active_windows_out = nullptr) {
+    return CaptureWriteBehind(node, directory, ranges, AdaptCopy(copy), go_on, active_windows_out);
+  }
+  static std::expected<CheckpointFile, CheckpointFailure> CaptureWriteBehind(
+      PagedNode& node, const Place& place, std::span<const Range> ranges, const SimpleCopy& copy,
+      const Continue& go_on = {}, std::size_t* active_windows_out = nullptr) {
+    return CaptureWriteBehind(node, place, ranges, AdaptCopy(copy), go_on, active_windows_out);
+  }
   // A kept checkpoint adopted from the process before (D-105): its named
   // file beneath `dir`, which its record validated, holding `ranges`. It
   // must still be `expected` (the file the record names): another put in
@@ -132,10 +165,20 @@ class CheckpointFile {
   std::expected<void, CheckpointFailure> Restore(
       PagedNode& node, const Prepare& prepare, const Copy& copy, const Continue& go_on = {},
       std::size_t* active_staging_windows = nullptr) const;
+  std::expected<void, CheckpointFailure> Restore(
+      PagedNode& node, const Prepare& prepare, const SimpleCopy& copy, const Continue& go_on = {},
+      std::size_t* active_staging_windows = nullptr) const {
+    return Restore(node, prepare, AdaptCopy(copy), go_on, active_staging_windows);
+  }
   std::expected<void, CheckpointFailure> RestorePipelined(
       PagedNode& node, const Prepare& prepare, const Copy& copy, const Continue& go_on = {},
       std::size_t* active_staging_windows = nullptr) const {
     return Restore(node, prepare, copy, go_on, active_staging_windows);
+  }
+  std::expected<void, CheckpointFailure> RestorePipelined(
+      PagedNode& node, const Prepare& prepare, const SimpleCopy& copy, const Continue& go_on = {},
+      std::size_t* active_staging_windows = nullptr) const {
+    return Restore(node, prepare, AdaptCopy(copy), go_on, active_staging_windows);
   }
   std::uint64_t bytes() const { return bytes_; }
   const std::vector<Range>& ranges() const { return ranges_; }

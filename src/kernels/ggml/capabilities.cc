@@ -2647,6 +2647,90 @@ bool AcceptsGatedDeltaLanes(const ex::CapabilityQuery& q) {
   }
   return true;
 }
+
+bool AcceptsGatedDeltaRect(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto* q_op = Operand(q, 0);
+  const auto* k_op = Operand(q, 1);
+  const auto* v_op = Operand(q, 2);
+  const auto* g_op = Operand(q, 3);
+  const auto* b_op = Operand(q, 4);
+  const auto* s_op = Operand(q, 5);
+  const auto* out0 = Operand(q, kOut);
+  const auto* out1 = Operand(q, kOut + 1);
+  if (!q_op || !k_op || !v_op || !g_op || !b_op || !s_op || !out0 || !out1 || Has(q, 6) ||
+      Has(q, kOut + 2)) {
+    return false;
+  }
+  for (const auto* op : {q_op, k_op, v_op, g_op, b_op, s_op, out0, out1}) {
+    if (op->encoding != Encoding::kF32 || op->layout != Layout::kDense) return false;
+  }
+  const std::uint64_t sk = q_op->ne[0], sv = v_op->ne[0], hk = q_op->ne[1], tokens = q_op->ne[2],
+                      seqs = q_op->ne[3], heads = v_op->ne[1];
+  if (hk == 0 || heads == 0 || tokens == 0 || seqs != 1) {
+    return false;
+  }
+  if (v_op->ne[2] != tokens || v_op->ne[3] != seqs || k_op->ne != q_op->ne || heads % hk != 0) {
+    return false;
+  }
+  if ((g_op->ne[0] != 1 && g_op->ne[0] != sk) || g_op->ne[1] != heads || g_op->ne[2] != tokens ||
+      g_op->ne[3] != seqs) {
+    return false;
+  }
+  if (!ShapedOperand(q, 4, {1, heads, tokens, seqs})) {
+    return false;
+  }
+  if (!ShapedOperand(q, 5, {sk, sv, heads, seqs}) ||
+      !ShapedOperand(q, kOut, {sv, heads, tokens, seqs}) ||
+      !ShapedOperand(q, kOut + 1, {sk, sv, heads, seqs})) {
+    return false;
+  }
+  if (heads > static_cast<std::uint64_t>(INT32_MAX) ||
+      tokens > static_cast<std::uint64_t>(UINT32_MAX)) {
+    return false;
+  }
+  return true;
+}
+
+bool AcceptsSsmScan(const ex::CapabilityQuery& q) {
+  if (!Built(q)) return false;
+  const auto* q_op = Operand(q, 0);
+  const auto* k_op = Operand(q, 1);
+  const auto* v_op = Operand(q, 2);
+  const auto* g_op = Operand(q, 3);
+  const auto* b_op = Operand(q, 4);
+  const auto* s_op = Operand(q, 5);
+  const auto* out0 = Operand(q, kOut);
+  const auto* out1 = Operand(q, kOut + 1);
+  if (!q_op || !k_op || !v_op || !g_op || !b_op || !s_op || !out0 || !out1 || Has(q, 6) ||
+      Has(q, kOut + 2)) {
+    return false;
+  }
+  for (const auto* op : {q_op, k_op, v_op, g_op, b_op, s_op, out0, out1}) {
+    if (op->encoding != Encoding::kF32 || op->layout != Layout::kDense) return false;
+  }
+  const std::uint64_t sk = q_op->ne[0], sv = v_op->ne[0], hk = q_op->ne[1], tokens = q_op->ne[2],
+                      seqs = q_op->ne[3], heads = v_op->ne[1];
+  if (hk == 0 || heads == 0 || tokens == 0 || seqs != 1) {
+    return false;
+  }
+  if (v_op->ne[2] != tokens || v_op->ne[3] != seqs || k_op->ne != q_op->ne || heads % hk != 0) {
+    return false;
+  }
+  if ((g_op->ne[0] != 1 && g_op->ne[0] != sk) || g_op->ne[1] != heads || g_op->ne[2] != tokens ||
+      g_op->ne[3] != seqs) {
+    return false;
+  }
+  if (!ShapedOperand(q, 4, {1, heads, tokens, seqs})) {
+    return false;
+  }
+  if (!ShapedOperand(q, 5, {sk, sv, heads, seqs}) ||
+      !ShapedOperand(q, kOut, {sv, heads, tokens, seqs}) ||
+      !ShapedOperand(q, kOut + 1, {sk, sv, heads, seqs})) {
+    return false;
+  }
+  return true;
+}
 // llmp.qsa.prep: the interleaved multi-section rotation of 64 dimensions,
 // heads of whole warps from 64 to 512 values.
 bool QsaRope(const ir::RopeParams& r) {
@@ -4106,6 +4190,12 @@ const std::array kEntries = {
           Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsGatedDeltaLanes, false, {}, 2),
           "; selectable for the build's SASS architectures: one sequence of 128-wide heads, a "
           "scalar gate, past 16 tokens with 16-byte aligned operands and strides"},
+    Entry{
+        kGdnRectName, Cap(P(Op::kGatedDeltaNet), kGatedDeltaRules, &AcceptsGatedDeltaRect, false),
+        "; selectable for the build's SASS architectures: rectangular state, heads within bounds"},
+    Entry{kSsmScanName, Cap(F(FusedKind::kSsmScan), kGatedDeltaRules, &AcceptsSsmScan, false),
+          "; selectable for the build's SASS architectures: Mamba2 SSD recurrence over [sk, sv] "
+          "state"},
     Entry{kQsaPrepName,
           Cap(F(FusedKind::kRmsNormMulRope), kNormMulRope, &AcceptsQsaPrep, true, {}, 1),
           "; selectable for the build's SASS architectures: the interleaved multi-section "

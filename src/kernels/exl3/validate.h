@@ -84,7 +84,10 @@ inline constexpr std::array kGemvRates{2, 3, 4};
 struct Variant {
   int bits;
   format::Codebook codebook;
-  bool operator==(const Variant&) const = default;
+  bool half_bit = false;
+  bool operator==(const Variant& other) const {
+    return bits == other.bits && codebook == other.codebook && half_bit == other.half_bit;
+  }
 };
 inline constexpr std::array kCompiledVariants{
     Variant{1, format::Codebook::kMcg},   Variant{2, format::Codebook::kMcg},
@@ -104,8 +107,8 @@ inline constexpr std::array kGemvVariants{
     Variant{4, format::Codebook::kMcg},  Variant{4, format::Codebook::k3Inst},
     Variant{2, format::Codebook::kMul1}, Variant{3, format::Codebook::kMul1},
     Variant{4, format::Codebook::kMul1}};
-bool RateCompiled(format::Codebook codebook, int bits);
-bool GemvRateCompiled(format::Codebook codebook, int bits);
+bool RateCompiled(format::Codebook codebook, int bits, bool half_bit = false);
+bool GemvRateCompiled(format::Codebook codebook, int bits, bool half_bit = false);
 // The format enum deliberately has no numeric relationship to upstream's cb.
 int UpstreamCodebook(format::Codebook codebook);
 
@@ -122,6 +125,7 @@ struct Weights {
   int n = 0;
   int bits = 0;
   format::Codebook codebook = format::Codebook::kNone;
+  bool half_bit = false;
 };
 std::uint64_t TrellisBytes(const Weights& weights);
 // The shape, rate and alignment of the tensors (trellis 16 bytes, side

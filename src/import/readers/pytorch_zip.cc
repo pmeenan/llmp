@@ -21,6 +21,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -298,17 +299,27 @@ std::expected<std::string, Error> ReadLine(std::span<const std::byte> bytes, std
   return s;
 }
 
-void Flatten(const PickleValuePtr& val, std::string prefix, std::vector<Tensor>& out) {
+std::expected<void, Error> Flatten(const PickleValuePtr& val, std::string prefix,
+                                   std::vector<Tensor>& out, std::uint32_t file_index,
+                                   std::unordered_set<const PickleValue*>& active) {
+  if (!val) return {};
   if (val->kind == PickleValue::Kind::kDict) {
+    if (active.contains(val.get())) {
+      return Fail(Rule::kContainer, "pytorch_zip: cyclic dictionary in pickle", file_index);
+    }
+    active.insert(val.get());
     for (const auto& [key, subval] : val->dict_items) {
       std::string name = prefix.empty() ? key : prefix + "." + key;
-      Flatten(subval, std::move(name), out);
+      auto res = Flatten(subval, std::move(name), out, file_index, active);
+      if (!res) return res;
     }
+    active.erase(val.get());
   } else if (val->kind == PickleValue::Kind::kTensor) {
     Tensor t = val->tensor;
     t.name = prefix;
     out.push_back(std::move(t));
   }
+  return {};
 }
 
 // Parses data.pkl using a bounded, non-executing pickle protocol state machine.
@@ -781,6 +792,10 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           }
 
           // Verify row-major contiguous strides on original dimensions
+          if (stride_tup->tuple_items.size() != size_tup->tuple_items.size()) {
+            return Fail(Rule::kContainer, "pytorch_zip: tensor size and stride rank mismatch",
+                        file_index);
+          }
           std::uint64_t stride_mult = 1;
           for (std::size_t d = size_tup->tuple_items.size(); d-- > 0;) {
             const std::uint64_t s_dim =
@@ -875,7 +890,9 @@ parse_complete:
     root->tensor.name = "weight";
     tensors.push_back(std::move(root->tensor));
   } else if (root->kind == PickleValue::Kind::kDict) {
-    Flatten(root, "", tensors);
+    std::unordered_set<const PickleValue*> active;
+    auto res = Flatten(root, "", tensors, file_index, active);
+    if (!res) return std::unexpected(res.error());
   } else {
     return Fail(Rule::kContainer, "root pickle object is neither tensor nor dictionary",
                 file_index);

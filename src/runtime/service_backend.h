@@ -216,6 +216,21 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
 
   std::expected<std::uint32_t, api::Error> CountTokens(const api::ChatRequest& request) override;
 
+  std::expected<api::SystemOneResult, api::Error> Decide(const api::SystemOneRequest& request,
+                                                         api::Exchange& exchange) override;
+
+  std::expected<api::ImageGenerationResult, api::Error> GenerateImages(
+      const api::ImageGenerationRequest& request, api::Exchange& exchange) override;
+
+  std::expected<std::vector<std::uint8_t>, api::Error> SynthesizeSpeech(
+      const api::AudioSpeechRequest& request, api::Exchange& exchange) override;
+
+  std::expected<api::AudioTranscriptionResult, api::Error> TranscribeAudio(
+      const api::AudioTranscriptionRequest& request, api::Exchange& exchange) override;
+
+  std::expected<std::vector<std::byte>, api::Error> GenerateVideo(
+      const api::VideoJobRequest& request, api::Exchange& exchange) override;
+
   void AfterResponse() override;
 
   // Between units and while idle: idle conversations past their retention

@@ -290,6 +290,29 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     Progress(Phase::kIdle, 0);
     return;
   }
+  if (pending.video_job) {
+    const std::int64_t now_s = static_cast<std::int64_t>(std::time(nullptr));
+    video_jobs_.StartJob(pending.video_job_id, now_s);
+    Stream stream(*this, pending, wake_fd, on_wake, started);
+    auto result = backend_.GenerateVideo(*pending.video_job, stream);
+    const std::int64_t end_s = static_cast<std::int64_t>(std::time(nullptr));
+    {
+      const std::scoped_lock lock(mutex_);
+      blocked_ = false;
+      std::erase(running_, pending.channel);
+    }
+    if (result.has_value()) {
+      video_jobs_.CompleteJob(pending.video_job_id, std::move(*result), end_s);
+    } else {
+      video_jobs_.FailJob(pending.video_job_id, result.error().message, end_s);
+    }
+    Log(std::format("request {}: {} {} (video), {} bytes, {:.3f} s", pending.video_job_id,
+                    pending.video_job->model, result ? "200" : "error", result ? result->size() : 0,
+                    Seconds(Clock::now() - started)));
+    backend_.AfterResponse();
+    Progress(Phase::kIdle, 0);
+    return;
+  }
   if (pending.chat_image_route) {
     Stream stream(*this, pending, wake_fd, on_wake, started);
     std::string prompt;
@@ -611,11 +634,15 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
   // The queue as this cohort sees it (CohortPolicy::Look), under mutex_.
   const auto look = [&](std::string_view model) {
     return Policy::Look(
-        queue_, model, [](const Pending& p) -> std::string_view { return p.request.model; },
+        queue_, model,
+        [](const Pending& p) -> std::string_view {
+          if (p.video_job) return p.video_job->model;
+          return p.request.model;
+        },
         [&](const Pending& head) {
           if (head.count_tokens_route || head.systemone_route || head.image_gen_route ||
               head.audio_speech_route || head.sd_webui_route || head.audio_transcription_route ||
-              head.chat_image_route) {
+              head.chat_image_route || head.video_job) {
             return false;
           }
           return cooperative.Supports({.options = head.request,
@@ -969,7 +996,7 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
       if (!replacement->count_tokens_route && !replacement->systemone_route &&
           !replacement->image_gen_route && !replacement->audio_speech_route &&
           !replacement->sd_webui_route && !replacement->audio_transcription_route &&
-          !replacement->chat_image_route &&
+          !replacement->chat_image_route && !replacement->video_job &&
           cooperative.Supports({.options = replacement->request,
                                 .literal = replacement->literal ? &*replacement->literal : nullptr,
                                 .resume = replacement->resume.get()})) {
@@ -1058,7 +1085,7 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
       }
       if (cooperative != nullptr && !next->count_tokens_route && !next->systemone_route &&
           !next->image_gen_route && !next->audio_speech_route && !next->sd_webui_route &&
-          !next->audio_transcription_route && !next->chat_image_route &&
+          !next->audio_transcription_route && !next->chat_image_route && !next->video_job &&
           cooperative->Supports({.options = next->request,
                                  .literal = next->literal ? &*next->literal : nullptr,
                                  .resume = next->resume.get()})) {

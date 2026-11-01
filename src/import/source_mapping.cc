@@ -155,7 +155,8 @@ std::uint8_t KeyTypes(const spec::Mapping& m, std::string_view key, bool allow_u
   for (const auto& read : m.reads)
     if (matches(read.layers_key)) add(kIntegers);
   for (const auto& rule : m.slots)
-    if (matches(rule.gate) || matches(rule.count_key)) add(kInteger);
+    if (matches(rule.gate) || matches(rule.count_key)) add(kInteger | kIntegers);
+  if (matches("moe_layer_freq")) add(kIntegers);
   for (const auto& rule : m.policies)
     if (matches(rule.gate)) add(kInteger);
   for (const auto& requirement : m.requirements)

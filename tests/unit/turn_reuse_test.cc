@@ -524,6 +524,14 @@ TEST(TurnReuseTest, SharedPrefixTransfersDeduplicatesConcurrentWaiters) {
 
   EXPECT_TRUE(transfers.Complete(a1.ticket_id, true));
   EXPECT_EQ(transfers.ActiveTransfers(), 1U);
+  EXPECT_EQ(transfers.WaitersOn(a1.ticket_id), 2U);
+
+  // Waiters join and receive completion result, cleaning up the ticket
+  EXPECT_TRUE(transfers.Join(a2.ticket_id));
+  EXPECT_EQ(transfers.WaitersOn(a1.ticket_id), 1U);
+  EXPECT_TRUE(transfers.Join(a3.ticket_id));
+  EXPECT_EQ(transfers.WaitersOn(a1.ticket_id), 0U);
+  EXPECT_FALSE(transfers.Join(a1.ticket_id));
 
   auto a4 = transfers.Acquire(d1);
   EXPECT_TRUE(a4.is_leader);
@@ -535,6 +543,7 @@ TEST(TurnReuseTest, SharedPrefixTransfersDeduplicatesConcurrentWaiters) {
   EXPECT_EQ(transfers.ActiveTransfers(), 0U);
 
   EXPECT_FALSE(transfers.Complete(99999, false));
+  EXPECT_FALSE(transfers.Join(99999));
 }
 
 TEST(TurnReuseTest, DiscoverMessagePrefixAndReplyDivergenceBoundaries) {

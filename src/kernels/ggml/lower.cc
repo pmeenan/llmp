@@ -4119,6 +4119,7 @@ bool Lowering::Direct(NodeId id) const {
     case FusedKind::kLayerNormModulateSplit:
     case FusedKind::kGatedResidualSplit:
     case FusedKind::kGatedResidualModulateSplit:
+    case FusedKind::kSsmScan:
       return true;
     case FusedKind::kDupUpAdd:
       return Selected(id) == kDupUpAddName;
@@ -4586,22 +4587,26 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
       return {};
     }
     case Op::kGatedDeltaNet: {
-      // GGML's one result: the attention, then the state; views of it.
-      ggml_tensor* result =
-          ggml_gated_delta_net(c_, src(0), src(1), src(2), src(3), src(4), src(5), 1);
-      Node(result, id);
       const ir::TensorDesc& v = p_.tensor(n.src[2]);
       const std::int64_t d = static_cast<std::int64_t>(v.ne(0));
       const std::int64_t hv = static_cast<std::int64_t>(v.ne(1));
       const std::int64_t nt = static_cast<std::int64_t>(v.ne(2));
+      const std::int64_t b = static_cast<std::int64_t>(v.ne(3));
       const std::int64_t dk = static_cast<std::int64_t>(p_.tensor(n.src[0]).ne(0));
-      ggml_tensor* attn = ggml_view_4d(c_, result, d, hv, nt, 1, ggml_row_size(result->type, d),
+      ggml_tensor* result = nullptr;
+      if (dk != d) {
+        result = GatedDeltaNetRect(c_, src(0), src(1), src(2), src(3), src(4), src(5));
+      } else {
+        result = ggml_gated_delta_net(c_, src(0), src(1), src(2), src(3), src(4), src(5), 1);
+      }
+      Node(result, id);
+      ggml_tensor* attn = ggml_view_4d(c_, result, d, hv, nt, b, ggml_row_size(result->type, d),
                                        ggml_row_size(result->type, d * hv),
                                        ggml_row_size(result->type, d * hv * nt), 0);
-      ggml_tensor* state = ggml_view_4d(c_, result, dk, d, hv, 1, ggml_row_size(result->type, dk),
+      ggml_tensor* state = ggml_view_4d(c_, result, dk, d, hv, b, ggml_row_size(result->type, dk),
                                         ggml_row_size(result->type, dk * d),
                                         ggml_row_size(result->type, dk * d * hv),
-                                        ggml_row_size(result->type, d * hv * nt));
+                                        ggml_row_size(result->type, d * hv * nt * b));
       Node(attn, id);
       Node(state, id);
       if (auto m = Matches(p_.tensor(n.out[0]), attn, ir::OpKeyName(n.key)); !m)
@@ -4949,6 +4954,33 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, gate);
       set(1, beta);
       placed_root_[n.out[0].v] = gates;
+      return {};
+    }
+    case FusedKind::kSsmScan: {
+      ggml_tensor* result = SsmScan(c_, src(0), src(1), src(2), src(3), src(4), src(5));
+      Node(result, id);
+      const ir::TensorDesc& v = desc(2);
+      const std::int64_t sv = static_cast<std::int64_t>(v.ne(0));
+      const std::int64_t hv = static_cast<std::int64_t>(v.ne(1));
+      const std::int64_t nt = static_cast<std::int64_t>(v.ne(2));
+      const std::int64_t b = static_cast<std::int64_t>(v.ne(3));
+      const std::int64_t sk = static_cast<std::int64_t>(desc(0).ne(0));
+      ggml_tensor* attn = ggml_view_4d(c_, result, sv, hv, nt, b, ggml_row_size(result->type, sv),
+                                       ggml_row_size(result->type, sv * hv),
+                                       ggml_row_size(result->type, sv * hv * nt), 0);
+      ggml_tensor* state = ggml_view_4d(c_, result, sk, sv, hv, b, ggml_row_size(result->type, sk),
+                                        ggml_row_size(result->type, sk * sv),
+                                        ggml_row_size(result->type, sk * sv * hv),
+                                        ggml_row_size(result->type, sv * hv * nt * b));
+      Node(attn, id);
+      Node(state, id);
+      if (auto m = Matches(p_.tensor(n.out[0]), attn, ir::OpKeyName(n.key)); !m)
+        return std::unexpected(m.error());
+      if (auto m = Matches(p_.tensor(n.out[1]), state, ir::OpKeyName(n.key)); !m)
+        return std::unexpected(m.error());
+      made_.at(n.out[0].v) = attn;
+      made_.at(n.out[1].v) = state;
+      placed_root_[n.out[0].v] = result;
       return {};
     }
     case FusedKind::kNormGate: {
@@ -5815,7 +5847,8 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kOwnerAttention) ||
           n.key == ir::Fused(FusedKind::kLayerNormModulateSplit) ||
           n.key == ir::Fused(FusedKind::kGatedResidualSplit) ||
-          n.key == ir::Fused(FusedKind::kGatedResidualModulateSplit))
+          n.key == ir::Fused(FusedKind::kGatedResidualModulateSplit) ||
+          n.key == ir::Fused(FusedKind::kSsmScan))
         return true;
       if (n.key == ir::Fused(FusedKind::kHcCombine))
         return planned_implementation(graph, n) == kHcCombineName;
@@ -5838,7 +5871,7 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         if (&graph == &g_) return true;
         const auto selected = planned_implementation(graph, n);
         return selected == kGatedDeltaNetLanesName || selected == kGatedDeltaNetColumnsName ||
-               selected == kGatedDeltaNetName;
+               selected == kGatedDeltaNetName || selected == kGdnRectName;
       }
       if (n.key == ir::Fused(FusedKind::kHcNormPost))
         return planned_implementation(graph, n) == kDsv4HcPostNormF16Name;
@@ -6001,6 +6034,8 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         valid = CheckGatedDeltaNetColumns(node);
       } else if (!in_.addresses.measuring() && step.implementation == kGatedDeltaNetName) {
         valid = CheckGatedDeltaNet(node);
+      } else if (!in_.addresses.measuring() && step.implementation == kGdnRectName) {
+        valid = CheckGatedDeltaNetRect(node);
       } else if (!in_.addresses.measuring() && step.implementation == kSsmConvName) {
         valid = CheckSsmConv(node);
       } else {
@@ -6028,6 +6063,12 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
             break;
           case LlmpOp::kGdnStep:
             valid = CheckGdnStep(node);
+            break;
+          case LlmpOp::kSsmScan:
+            valid = CheckSsmScan(node);
+            break;
+          case LlmpOp::kGatedDeltaNetRect:
+            valid = CheckGatedDeltaNetRect(node);
             break;
           case LlmpOp::kGdnGates:
             valid = CheckGdnGates(node);
@@ -6353,11 +6394,31 @@ std::uint64_t KernelBytes(const ir::Graph& graph, const ir::Node& n) {
                  ? 0
                  : Round(mxfp8::SwizzledScaleBytes(w.ne(1), w.ne(0)), 256));
   } else if (n.key == ir::Primitive(Op::kGatedDeltaNet)) {
-    ggml_tensor* r =
-        ggml_gated_delta_net(c, leaf(n.src[0], GGML_TYPE_F32), leaf(n.src[1], GGML_TYPE_F32),
-                             leaf(n.src[2], GGML_TYPE_F32), leaf(n.src[3], GGML_TYPE_F32),
-                             leaf(n.src[4], GGML_TYPE_F32), leaf(n.src[5], GGML_TYPE_F32), 1);
-    total = ggml_nbytes(r);
+    const ir::TensorDesc& q = graph.tensor(n.src[0]);
+    const ir::TensorDesc& v = graph.tensor(n.src[2]);
+    if (q.ne(0) != v.ne(0)) {
+      const std::uint64_t sv = v.ne(0);
+      const std::uint64_t hv = v.ne(1);
+      const std::uint64_t nt = v.ne(2);
+      const std::uint64_t b = v.ne(3);
+      const std::uint64_t sk = q.ne(0);
+      total = ((sv * hv * nt * b) + (sk * sv * hv * b)) * sizeof(float);
+    } else {
+      ggml_tensor* r =
+          ggml_gated_delta_net(c, leaf(n.src[0], GGML_TYPE_F32), leaf(n.src[1], GGML_TYPE_F32),
+                               leaf(n.src[2], GGML_TYPE_F32), leaf(n.src[3], GGML_TYPE_F32),
+                               leaf(n.src[4], GGML_TYPE_F32), leaf(n.src[5], GGML_TYPE_F32), 1);
+      total = ggml_nbytes(r);
+    }
+  } else if (n.key == ir::Fused(FusedKind::kSsmScan)) {
+    const ir::TensorDesc& q = graph.tensor(n.src[0]);
+    const ir::TensorDesc& v = graph.tensor(n.src[2]);
+    const std::uint64_t sv = v.ne(0);
+    const std::uint64_t hv = v.ne(1);
+    const std::uint64_t nt = v.ne(2);
+    const std::uint64_t b = v.ne(3);
+    const std::uint64_t sk = q.ne(0);
+    total = ((sv * hv * nt * b) + (sk * sv * hv * b)) * sizeof(float);
   }
   ggml_free(c);
   return total;
@@ -6372,8 +6433,8 @@ ir::TensorId WithinRoot(const ir::Graph& graph, ir::TensorId root) {
   const bool blob =
       n.key == ir::Fused(FusedKind::kHcPrep) || n.key == ir::Fused(FusedKind::kHcFold) ||
       n.key == ir::Fused(FusedKind::kMoeRouter) || n.key == ir::Fused(FusedKind::kGdnGates) ||
-      n.key == ir::Primitive(Op::kGatedDeltaNet) || SelectedRoutePlane(graph, n) != 0 ||
-      DirectHcPreCarries(graph, n);
+      n.key == ir::Primitive(Op::kGatedDeltaNet) || n.key == ir::Fused(FusedKind::kSsmScan) ||
+      SelectedRoutePlane(graph, n) != 0 || DirectHcPreCarries(graph, n);
   if (blob && n.nout > 1 && root != n.out[0]) return n.out[0];
   // A preparation into MXFP8 rows of a gated norm's result alone (through
   // its reshape): llmp.gdn.norm_gate writes the rows in the norm's place.
@@ -6488,6 +6549,7 @@ std::uint64_t WrittenBytes(const ir::Graph& graph, ir::TensorId root) {
         made.key == ir::Fused(FusedKind::kMoeExperts) ||
         made.key == ir::Fused(FusedKind::kBlockSparseAttention) ||
         made.key == ir::Primitive(Op::kGatedDeltaNet) ||
+        made.key == ir::Fused(FusedKind::kSsmScan) ||
         (made.key == ir::Primitive(Op::kMatMul) &&
          graph.tensor(made.src[0]).format.encoding == Encoding::kMxfp8 &&
          ir::PreparedRows(graph.tensor(made.src[1]).format))) {

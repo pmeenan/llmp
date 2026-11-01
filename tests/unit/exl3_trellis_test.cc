@@ -826,7 +826,7 @@ class Exl3TrellisTest : public ::testing::Test {
 // Random trellises at every compiled rate: the reconstruction kernels
 // against the reference (no pinned GEMM, so on a discrete GPU too).
 TEST_F(Exl3TrellisTest, ReconstructionIsTheReferenceDecode) {
-  for (const auto [bits, codebook] : exl3::kCompiledVariants) {
+  for (const auto [bits, codebook, half_bit] : exl3::kCompiledVariants) {
     const auto l =
         RandomLinear(static_cast<std::uint64_t>(bits) * 1000003U, 256, 384, bits, codebook);
     CheckRotated(*l, 0, 384);

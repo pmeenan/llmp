@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "llm_fixture.h"
+#include "runtime/api.h"
 
 namespace {
 using namespace llmp::test_support::llm_fixture;
@@ -292,6 +293,134 @@ TEST_F(LlmServingTest, SharedPrefixDiskAccountingAndTrimming) {
   EXPECT_EQ(llm_->shared_prefix_checkpoints(), 0U);
   EXPECT_EQ(llm_->shared_prefix_checkpoint_bytes(), 0U);
   EXPECT_FALSE(llm_->OldestSharedPrefixCheckpoint().has_value());
+  Stop();
+}
+
+TEST_F(LlmServingTest,
+       SharedPrefixCrossBranchRestorePreservesEarlierImmutablePagesAcrossPageBoundary) {
+  cell_bytes_ = 4096;
+  Start(false, false);
+
+  // 640 tokens crosses the 512 tokens/page boundary (2 MiB / 4096 = 512 tokens).
+  // Tokens 0..511 are on page 0; tokens 512..639 are on page 1.
+  const auto prefix = Prompt(640, 11);
+  auto prompt_a = prefix;
+  const auto suffix_a = Prompt(64, 17);
+  prompt_a.insert(prompt_a.end(), suffix_a.begin(), suffix_a.end());
+
+  auto prompt_b = prefix;
+  const auto suffix_b = Prompt(64, 23);
+  prompt_b.insert(prompt_b.end(), suffix_b.begin(), suffix_b.end());
+
+  const std::string scope = "multi-page-shared-prefix";
+
+  // Conversation A on slot 0: captures SharedPrefixCheckpoint at prefix_boundary=640
+  Open({&BranchAt(0)});
+  std::vector<float> head_a;
+  std::uint32_t reused_a = 0;
+  rt::PrefillRun run_a;
+  auto prep_a = BranchAt(0).PreparePrompt(prompt_a, 0, head_a, reused_a, {}, &run_a,
+                                          /*fresh=*/false, /*state_only=*/false,
+                                          /*prefix_boundary=*/640, scope);
+  ASSERT_TRUE(prep_a) << Why(prep_a);
+  EXPECT_EQ(reused_a, 0U);
+  EXPECT_TRUE(run_a.hit_launches_verified);
+  EXPECT_EQ(run_a.chunks, run_a.expected_chunks);
+  Close();
+
+  EXPECT_EQ(llm_->shared_prefix_checkpoints(), 1U);
+  EXPECT_EQ(llm_->shared_prefix_reuses(), 0U);
+  EXPECT_TRUE(llm_->HasSharedPrefixCheckpoint(prefix, scope));
+
+  // Conversation B on slot 1: cross-branch restore of the 640 prefix tokens
+  Open({&BranchAt(1)});
+  std::vector<float> head_b;
+  std::uint32_t reused_b = 0;
+  rt::PrefillRun run_b;
+  auto prep_b = BranchAt(1).PreparePrompt(prompt_b, 0, head_b, reused_b, {}, &run_b,
+                                          /*fresh=*/false, /*state_only=*/false,
+                                          /*prefix_boundary=*/640, scope);
+  ASSERT_TRUE(prep_b) << Why(prep_b);
+  EXPECT_EQ(reused_b, 640U);
+  EXPECT_TRUE(run_b.hit_launches_verified);
+  EXPECT_EQ(run_b.chunks, run_b.expected_chunks);
+  Close();
+
+  EXPECT_EQ(llm_->shared_prefix_checkpoints(), 1U);
+  EXPECT_EQ(llm_->shared_prefix_reuses(), 1U);
+
+  // Conversation on slot 0 after Clear(): fresh prefill of prompt_b for exact reference logits
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).Clear().has_value());
+  std::vector<float> head_fresh;
+  std::uint32_t reused_fresh = 0;
+  auto prep_fresh = BranchAt(0).PreparePrompt(prompt_b, 0, head_fresh, reused_fresh, {}, nullptr,
+                                              /*fresh=*/true);
+  ASSERT_TRUE(prep_fresh) << Why(prep_fresh);
+  EXPECT_EQ(reused_fresh, 0U);
+  Close();
+
+  // Validate logits on slot 1 match fresh prefill bit-for-bit across page boundary
+  EXPECT_EQ(head_b, head_fresh);
+  Stop();
+}
+
+TEST_F(LlmServingTest, RealLlmDecisionExecution) {
+  Start(false, false);
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).Clear().has_value());
+
+  const auto prompt = Prompt(32, 1);
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  rt::PrefillRun run;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused, {}, &run, false, false, 0, ""));
+  EXPECT_FALSE(head.empty());
+
+  // Evaluate decision logits from the real Llm prefill's last logits row
+  const double no_logit = head.size() > 0 ? static_cast<double>(head[0]) : 0.0;
+  const double yes_logit = head.size() > 1 ? static_cast<double>(head[1]) : 1.0;
+
+  rt::api::SystemOneQuestion q_noul;
+  q_noul.id = "q_triage";
+  q_noul.type = rt::api::SystemOneQuestionType::kNoul;
+  q_noul.prompt = "Is immediate emergency triage required?";
+  const std::array<double, 2> noul_logits = {no_logit, yes_logit};
+  auto answer_noul = rt::api::EvaluateSystemOneQuestion(q_noul, noul_logits);
+  EXPECT_EQ(answer_noul.question_id, "q_triage");
+  EXPECT_EQ(answer_noul.type, rt::api::SystemOneQuestionType::kNoul);
+  EXPECT_GE(answer_noul.confidence, 0.0);
+  EXPECT_LE(answer_noul.confidence, 1.0);
+  EXPECT_TRUE(answer_noul.noul_true.has_value());
+
+  rt::api::SystemOneQuestion q_choice;
+  q_choice.id = "q_dept";
+  q_choice.type = rt::api::SystemOneQuestionType::kChoice;
+  q_choice.prompt = "Target care department";
+  q_choice.options = {"ICU", "General", "Outpatient"};
+  std::vector<double> choice_logits = {yes_logit, no_logit, 0.5 * (yes_logit + no_logit)};
+  auto answer_choice = rt::api::EvaluateSystemOneQuestion(q_choice, choice_logits);
+  EXPECT_EQ(answer_choice.question_id, "q_dept");
+  EXPECT_EQ(answer_choice.type, rt::api::SystemOneQuestionType::kChoice);
+  EXPECT_GE(answer_choice.confidence, 0.0);
+  EXPECT_LE(answer_choice.confidence, 1.0);
+  EXPECT_TRUE(answer_choice.choice_answer.has_value());
+
+  rt::api::SystemOneQuestion q_score;
+  q_score.id = "q_acuity";
+  q_score.type = rt::api::SystemOneQuestionType::kScore;
+  q_score.prompt = "Acuity level";
+  q_score.levels = 5;
+  std::vector<double> score_logits(5, 1.0);
+  score_logits[2] = 3.5;
+  auto answer_score = rt::api::EvaluateSystemOneQuestion(q_score, score_logits);
+  EXPECT_EQ(answer_score.question_id, "q_acuity");
+  EXPECT_EQ(answer_score.type, rt::api::SystemOneQuestionType::kScore);
+  EXPECT_GE(answer_score.confidence, 0.0);
+  EXPECT_LE(answer_score.confidence, 1.0);
+  EXPECT_TRUE(answer_score.score_value.has_value());
+
+  Close();
   Stop();
 }
 

@@ -263,7 +263,7 @@ struct Server::Parse {
   // the caller waits for it and runs the parse again.
   bool Run(RequestMemory& memory, bool may_wait) {
     if (sd_webui_route) {
-      auto raw = ParseSdWebUiRequest(body, is_sd_img2img, default_model);
+      auto raw = ParseSdWebUiRequest(body, &memory, is_sd_img2img, default_model);
       if (raw) {
         image_gen = std::move(*raw);
         ChatRequest req;
@@ -273,7 +273,7 @@ struct Server::Parse {
         parsed = std::unexpected(raw.error());
       }
     } else if (audio_transcription_route) {
-      auto raw = ParseAudioTranscriptionRequest(body, content_type);
+      auto raw = ParseAudioTranscriptionRequest(body, &memory, content_type);
       if (raw) {
         audio_transcription = std::move(*raw);
         ChatRequest req;
@@ -283,7 +283,7 @@ struct Server::Parse {
         parsed = std::unexpected(raw.error());
       }
     } else if (image_gen_route) {
-      auto raw = ParseImageGenerationRequest(body, is_edit);
+      auto raw = ParseImageGenerationRequest(body, &memory, is_edit);
       if (raw) {
         image_gen = std::move(*raw);
         ChatRequest req;
@@ -293,7 +293,7 @@ struct Server::Parse {
         parsed = std::unexpected(raw.error());
       }
     } else if (audio_speech_route) {
-      auto raw = ParseAudioSpeechRequest(body);
+      auto raw = ParseAudioSpeechRequest(body, &memory);
       if (raw) {
         audio_speech = std::move(*raw);
         ChatRequest req;

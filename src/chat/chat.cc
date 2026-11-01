@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "base/sha256.h"
+#include "chat/media_intake.h"
 #include "chat/tool_calls.h"
 #include "tokenizer/tokenizer.h"
 
@@ -179,6 +180,32 @@ std::expected<Conversation, Error> ProjectContent(const Conversation& conversati
                                  .bound = true});
   }
   Conversation out = conversation;
+  if (conversation.supports_multimodal && out.validated_media.empty()) {
+    bool has_media_parts = false;
+    for (const Message& msg : conversation.messages) {
+      if (const auto* msg_parts = msg.content.parts()) {
+        for (const MessagePart& p : *msg_parts) {
+          if (std::holds_alternative<ImagePart>(p) || std::holds_alternative<AudioPart>(p) ||
+              std::holds_alternative<VideoPart>(p)) {
+            has_media_parts = true;
+            break;
+          }
+        }
+      }
+      if (has_media_parts) break;
+    }
+    if (has_media_parts) {
+      const std::uint64_t avail = conversation.max_projection_bytes != 0
+                                      ? conversation.max_projection_bytes
+                                      : conversation.max_render_bytes;
+      auto validated =
+          InspectAndValidateChatMedia(conversation, DeriveMediaIntakeBounds(avail, 32768, 0));
+      if (!validated) {
+        return std::unexpected(Error{.rule = Rule::kUnsupported, .reason = validated.error()});
+      }
+      out.validated_media = std::move(*validated);
+    }
+  }
   std::unordered_set<std::string_view> ids;  // one message's tool-use IDs, viewing its parts
   for (std::size_t i = 0; i < out.messages.size(); ++i) {
     Message& m = out.messages[i];
@@ -241,11 +268,32 @@ std::expected<Conversation, Error> ProjectContent(const Conversation& conversati
         m.tool_result_normalized = false;
         text = result->text;
       } else if (std::holds_alternative<ImagePart>(part)) {
-        return fail("image content requires a multimodal renderer");
+        if (!conversation.supports_multimodal) {
+          return fail("image content requires a multimodal renderer");
+        }
+        if (calls) {
+          return fail("text after tool use cannot be represented by this template boundary");
+        }
+        has_text = true;
+        text += "<|image_pad|>";
       } else if (std::holds_alternative<AudioPart>(part)) {
-        return fail("audio content requires a multimodal renderer");
+        if (!conversation.supports_multimodal) {
+          return fail("audio content requires a multimodal renderer");
+        }
+        if (calls) {
+          return fail("text after tool use cannot be represented by this template boundary");
+        }
+        has_text = true;
+        text += "<|audio_pad|>";
       } else if (std::holds_alternative<VideoPart>(part)) {
-        return fail("video content requires a multimodal renderer");
+        if (!conversation.supports_multimodal) {
+          return fail("video content requires a multimodal renderer");
+        }
+        if (calls) {
+          return fail("text after tool use cannot be represented by this template boundary");
+        }
+        has_text = true;
+        text += "<|video_pad|>";
       }
     }
     m.content = calls && !has_text ? Content(std::nullopt) : Content(std::move(text));

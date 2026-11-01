@@ -2117,6 +2117,84 @@ TEST(ApiMediaRoutes, AudioSpeechRequestParsing) {
   EXPECT_EQ(bad_speed_high.error().param, "speed");
 }
 
+TEST(ApiMediaRoutes, MediaParserMemoryRefusals) {
+  // 1. Working bytes refusal (413) when RequestMemory cannot hold JSON parse working set
+  llmp::runtime::RequestMemory tiny_memory(100, 100);
+  auto res_img = api::ParseImageGenerationRequest(
+      R"({"model":"image","prompt":"a large prompt text to exceed the tiny memory limit"})",
+      &tiny_memory);
+  EXPECT_FALSE(res_img.has_value());
+  EXPECT_EQ(res_img.error().status, 413);
+  EXPECT_EQ(res_img.error().code, "request_too_large");
+
+  auto res_sd = api::ParseSdWebUiRequest(
+      R"({"prompt":"a large prompt text to exceed the tiny memory limit"})", &tiny_memory);
+  EXPECT_FALSE(res_sd.has_value());
+  EXPECT_EQ(res_sd.error().status, 413);
+
+  auto res_speech = api::ParseAudioSpeechRequest(
+      R"({"model":"alpha","input":"speech input text exceeding tiny memory limit"})", &tiny_memory);
+  EXPECT_FALSE(res_speech.has_value());
+  EXPECT_EQ(res_speech.error().status, 413);
+
+  auto res_video = api::ParseVideoJobRequest(
+      R"({"model":"video","prompt":"video prompt text exceeding tiny memory limit"})",
+      &tiny_memory);
+  EXPECT_FALSE(res_video.has_value());
+  EXPECT_EQ(res_video.error().status, 413);
+
+  // 2. Base64 decoded bytes refusal before allocating vector
+  llmp::runtime::RequestMemory b64_limit_memory(10000, 10000);
+  std::string large_b64(20000, 'A');
+  std::string img_body = std::format(R"({{"model":"m","prompt":"p","image":"{}"}})", large_b64);
+  auto res_b64 = api::ParseImageGenerationRequest(img_body, &b64_limit_memory, /*is_edit=*/true);
+  EXPECT_FALSE(res_b64.has_value());
+  EXPECT_EQ(res_b64.error().status, 413);
+
+  // 3. Audio transcription WAV sample footprint refusal
+  // 1 sec of audio at 16 kHz = 16000 frames. Window buffer footprint requires ~192 KB.
+  std::vector<float> pcm16(16000, 0.0f);
+  auto wav_encoded = llmp::model::EncodeWavPcm16(pcm16, 16000, 1);
+  ASSERT_TRUE(wav_encoded.has_value());
+  std::string b64_wav = api::Base64Encode(*wav_encoded);
+
+  // Enough memory for JSON working bytes + base64 payload, but not for decoded float PCM windows
+  llmp::runtime::RequestMemory wav_limit_memory(40000, 40000);
+  std::string trsc_body = std::format(R"({{"model":"whisper","file":"{}"}})", b64_wav);
+  auto res_trsc = api::ParseAudioTranscriptionRequest(trsc_body, &wav_limit_memory);
+  EXPECT_FALSE(res_trsc.has_value());
+  EXPECT_EQ(res_trsc.error().status, 413);
+  EXPECT_EQ(res_trsc.error().code, "request_too_large");
+}
+
+TEST(ApiMediaRoutes, VideoJobRequestDurationAndSecondsParsing) {
+  // seconds and fps calculates num_frames = round(seconds * fps) + 1
+  auto v1 = api::ParseVideoJobRequest(R"({"model":"wan2.1","prompt":"p","seconds":3.0,"fps":16})");
+  ASSERT_TRUE(v1.has_value()) << v1.error().message;
+  EXPECT_EQ(v1->fps, 16U);
+  EXPECT_EQ(v1->num_frames, 49U);  // llround(3.0 * 16) + 1 = 49
+
+  // duration_seconds alias
+  auto v2 = api::ParseVideoJobRequest(
+      R"({"model":"wan2.1","prompt":"p","duration_seconds":2.5,"fps":24})");
+  ASSERT_TRUE(v2.has_value()) << v2.error().message;
+  EXPECT_EQ(v2->fps, 24U);
+  EXPECT_EQ(v2->num_frames, 61U);  // llround(2.5 * 24) + 1 = 61
+
+  // Explicit num_frames overrides seconds
+  auto v3 = api::ParseVideoJobRequest(
+      R"({"model":"wan2.1","prompt":"p","num_frames":25,"seconds":5.0,"fps":16})");
+  ASSERT_TRUE(v3.has_value()) << v3.error().message;
+  EXPECT_EQ(v3->num_frames, 25U);
+
+  // Invalid seconds ranges
+  EXPECT_FALSE(api::ParseVideoJobRequest(R"({"model":"m","prompt":"p","seconds":0})").has_value());
+  EXPECT_FALSE(
+      api::ParseVideoJobRequest(R"({"model":"m","prompt":"p","seconds":-2.5})").has_value());
+  EXPECT_FALSE(
+      api::ParseVideoJobRequest(R"({"model":"m","prompt":"p","seconds":65.0})").has_value());
+}
+
 TEST(ApiMediaRoutes, VideoJobStoreLifecycle) {
   api::VideoJobStore store;
   api::VideoJobRequest req;
@@ -2802,6 +2880,35 @@ class FakeBackend final : public api::Backend {
     std::vector<std::uint8_t> dummy(64, 0x42);
     return dummy;
   }
+
+  std::expected<std::vector<std::byte>, api::Error> GenerateVideo(
+      const api::VideoJobRequest& request, api::Exchange& exchange) override {
+    (void)exchange;
+    ++generate_video_calls;
+    last_video_prompt = request.prompt;
+    last_video_seed = request.seed;
+    last_video_width = request.adjusted_width;
+    last_video_height = request.adjusted_height;
+    last_video_frames = request.num_frames;
+    last_video_fps = request.fps;
+    if (video_should_fail || request.model == "fail") {
+      return std::unexpected(api::Error{.status = 500,
+                                        .type = "server_error",
+                                        .message = "video generation failed",
+                                        .param = {},
+                                        .code = "video_failed"});
+    }
+    return std::vector<std::byte>{std::byte{'M'}, std::byte{'P'}, std::byte{'4'}, std::byte{0}};
+  }
+
+  std::atomic<std::uint32_t> generate_video_calls{0};
+  std::optional<std::string> last_video_prompt;
+  std::optional<std::uint64_t> last_video_seed;
+  std::uint32_t last_video_width = 0;
+  std::uint32_t last_video_height = 0;
+  std::uint32_t last_video_frames = 0;
+  std::uint32_t last_video_fps = 0;
+  bool video_should_fail = false;
 
   // Set before the server starts.
   api::Exchange::Admission admission{
@@ -6431,7 +6538,8 @@ TEST_F(ServerTest, ServesAudioSpeechSynthesis) {
 
 TEST_F(ServerTest, VideoJobLifecycleRoutes) {
   // POST /v1/videos
-  const std::string create_body = R"({"model":"image","prompt":"flowing river","size":"832x480"})";
+  const std::string create_body =
+      R"({"model":"image","prompt":"flowing river","size":"832x480","num_frames":81,"fps":24,"seed":42})";
   const std::string create_raw = Exchange(PostPath("/v1/videos", create_body));
   EXPECT_THAT(create_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
   const std::string create_json = BodyOf(create_raw);
@@ -6442,20 +6550,30 @@ TEST_F(ServerTest, VideoJobLifecycleRoutes) {
   EXPECT_EQ(In(create_doc->root(), {"status"}).string(), "queued");
   EXPECT_EQ(In(create_doc->root(), {"content_available"}).boolean(), false);
 
-  // GET /v1/videos/{id} (queued)
-  const std::string get_queued_raw =
-      Exchange(std::format("GET /v1/videos/{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", job_id));
-  EXPECT_THAT(get_queued_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
-  auto queued_doc = json::Parse(BodyOf(get_queued_raw));
-  ASSERT_TRUE(queued_doc.has_value());
-  EXPECT_EQ(In(queued_doc->root(), {"status"}).string(), "queued");
+  // VideoJobStore retains request parameters
+  auto stored_req = server_->video_jobs().GetJobRequest(job_id);
+  ASSERT_TRUE(stored_req.has_value());
+  EXPECT_EQ(stored_req->prompt, "flowing river");
+  EXPECT_EQ(stored_req->adjusted_width, 832U);
+  EXPECT_EQ(stored_req->adjusted_height, 480U);
+  EXPECT_EQ(stored_req->num_frames, 81U);
+  EXPECT_EQ(stored_req->fps, 24U);
+  ASSERT_TRUE(stored_req->seed.has_value());
+  EXPECT_EQ(*stored_req->seed, 42U);
 
-  // Complete job in store
-  std::vector<std::byte> mp4_data = {std::byte{'M'}, std::byte{'P'}, std::byte{'4'}, std::byte{0}};
-  ASSERT_TRUE(server_->video_jobs().CompleteJob(job_id, mp4_data,
-                                                static_cast<std::int64_t>(std::time(nullptr))));
+  // Wait for background execution to complete GenerateVideo
+  for (int i = 0; i < 200 && backend_.generate_video_calls.load() == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_EQ(backend_.generate_video_calls.load(), 1U);
+  EXPECT_EQ(backend_.last_video_prompt.value_or(""), "flowing river");
+  EXPECT_EQ(backend_.last_video_seed.value_or(0), 42U);
+  EXPECT_EQ(backend_.last_video_width, 832U);
+  EXPECT_EQ(backend_.last_video_height, 480U);
+  EXPECT_EQ(backend_.last_video_frames, 81U);
+  EXPECT_EQ(backend_.last_video_fps, 24U);
 
-  // GET /v1/videos/{id} (completed)
+  // GET /v1/videos/{id} (completed by backend execution)
   const std::string get_completed_raw =
       Exchange(std::format("GET /v1/videos/{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", job_id));
   EXPECT_THAT(get_completed_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
@@ -6488,6 +6606,25 @@ TEST_F(ServerTest, VideoJobLifecycleRoutes) {
   const std::string get_deleted_raw =
       Exchange(std::format("GET /v1/videos/{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", job_id));
   EXPECT_THAT(get_deleted_raw, StartsWith("HTTP/1.1 404 "));
+
+  // Failure path: backend GenerateVideo returns error
+  backend_.video_should_fail = true;
+  const std::string fail_body = R"({"model":"image","prompt":"stormy sea"})";
+  const std::string fail_raw = Exchange(PostPath("/v1/videos", fail_body));
+  EXPECT_THAT(fail_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  auto fail_doc = json::Parse(BodyOf(fail_raw));
+  ASSERT_TRUE(fail_doc.has_value());
+  std::string fail_job_id = std::string(In(fail_doc->root(), {"id"}).string());
+
+  for (int i = 0; i < 200; ++i) {
+    auto st = server_->video_jobs().GetJob(fail_job_id, std::time(nullptr));
+    if (st && st->state == api::VideoJobState::kFailed) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  auto fail_status = server_->video_jobs().GetJob(fail_job_id, std::time(nullptr));
+  ASSERT_TRUE(fail_status.has_value());
+  EXPECT_EQ(fail_status->state, api::VideoJobState::kFailed);
+  EXPECT_EQ(fail_status->error_message, "video generation failed");
 }
 
 TEST_F(ServerTest, StableDiffusionWebUiRoutes) {

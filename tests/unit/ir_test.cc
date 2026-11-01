@@ -1179,6 +1179,52 @@ TEST(IrTest, BorrowedInferenceCacheReusesMemoizedInferencesAcrossConsecutiveScop
   }
 }
 
+TEST(IrTest, InferenceCacheResetAndBudgetShrinkAccountingNeverUnderflows) {
+  const auto budget = InferenceScope::WorkingSetBytes(8);
+  ASSERT_TRUE(budget);
+  InferenceCache cache(*budget);
+
+  // Populate cache with multiple entries to force table allocation and entries
+  {
+    InferenceScope scope(&cache, *budget);
+    for (std::size_t i = 0; i < 8; ++i) {
+      ASSERT_TRUE(MemoGraph(static_cast<float>(i + 1) * 1e-6F));
+    }
+    EXPECT_GT(cache.stats().entries, 0U);
+    EXPECT_GT(cache.stats().bytes, InferenceCache::ControlBytes());
+  }
+
+  const auto bytes_before_reset = cache.stats().bytes;
+  cache.Reset();
+  EXPECT_EQ(cache.stats().entries, 0U);
+  // Retained table allocation is accounted in bytes
+  EXPECT_GT(cache.stats().bytes, InferenceCache::ControlBytes());
+  EXPECT_LE(cache.stats().bytes, bytes_before_reset);
+
+  // Populate again
+  {
+    InferenceScope scope(&cache, *budget);
+    for (std::size_t i = 0; i < 4; ++i) {
+      ASSERT_TRUE(MemoGraph(static_cast<float>(i + 1) * 1e-6F));
+    }
+  }
+
+  // Shrink budget below control bytes and table bytes: evicts entries and frees buckets
+  cache.SetBudget(InferenceCache::ControlBytes() / 2);
+  EXPECT_EQ(cache.stats().entries, 0U);
+  EXPECT_LE(cache.stats().bytes, InferenceCache::ControlBytes());
+
+  // Further queries under the shrunk budget do not underflow or crash
+  {
+    InferenceScope scope(&cache, InferenceCache::ControlBytes() / 2);
+    for (std::size_t i = 0; i < 4; ++i) {
+      auto g = MemoGraph(static_cast<float>(i + 10) * 1e-6F);
+      ASSERT_TRUE(g);
+    }
+  }
+  EXPECT_LE(cache.stats().bytes, InferenceCache::ControlBytes());
+}
+
 TEST(IrTest, CompilerMemoMatchesUncachedResultsAndDoesNotCacheFailureStrings) {
   const auto budget = InferenceScope::WorkingSetBytes(32);
   ASSERT_TRUE(budget);

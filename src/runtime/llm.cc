@@ -669,7 +669,8 @@ std::expected<std::int32_t, std::string> Llm::Choose(Branch& branch, std::span<c
 
 std::expected<bool, std::string> Llm::Keep(Branch& branch, std::span<const float> row,
                                            std::int32_t draft, std::uint64_t position,
-                                           std::int32_t& next, chat::ToolSampling* constraint) {
+                                           std::int32_t& next, chat::ToolSampling* constraint,
+                                           std::span<const float> draft_logits) {
   CheckBranch(branch);
   // As Choose: the tokenizer's tokens alone (a draft past them has no
   // probability, so it is refused and replaced).
@@ -719,9 +720,16 @@ std::expected<bool, std::string> Llm::Keep(Branch& branch, std::span<const float
     next = *chosen;
     return next == draft;
   }
-  auto verdict = execution::VerifyDraft(row, draft, *branch.sampling_,
-                                        {.seed = branch.seed_, .stream = 0, .position = position},
-                                        branch.scratch_);
+  const auto draft_vocab =
+      execution::VocabularyRow(draft_logits, tokenizer_ ? tokenizer_->size() : 0);
+  auto verdict =
+      !draft_vocab.empty() && draft_vocab.size() == row.size()
+          ? execution::VerifySampledDraft(row, draft_vocab, draft, *branch.sampling_,
+                                          {.seed = branch.seed_, .stream = 0, .position = position},
+                                          branch.scratch_)
+          : execution::VerifyDraft(row, draft, *branch.sampling_,
+                                   {.seed = branch.seed_, .stream = 0, .position = position},
+                                   branch.scratch_);
   if (!verdict) {
     return Error(std::format("sampling: {}", execution::SamplingErrorName(verdict.error())));
   }
@@ -1744,20 +1752,29 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
         if (position < tokens.size() && c.caller_scope == caller_scope &&
             c.layout == KeptLayout() && CommonPrefix(c.tokens, tokens) == position) {
           auto ticket = prefix_transfers_.Acquire(c.key.endpoint_digest);
+          if (!ticket.is_leader) {
+            const bool joined_ok = prefix_transfers_.Join(ticket.ticket_id);
+            if (!joined_ok) {
+              return Clear(branch, prompt);
+            }
+          }
           bool transfer_ok = false;
           Llm& self = *this;
           struct TransferGuard {
             Llm& model;
             SharedPrefixTransfers& transfers;
             std::uint64_t ticket_id;
+            bool is_leader;
             bool& ok;
             ~TransferGuard() {
-              transfers.Complete(ticket_id, ok);
-              if (!ok) {
-                model.RebuildPrefixIndex();
+              if (is_leader) {
+                transfers.Complete(ticket_id, ok);
+                if (!ok) {
+                  model.RebuildPrefixIndex();
+                }
               }
             }
-          } guard{self, prefix_transfers_, ticket.ticket_id, transfer_ok};
+          } guard{self, prefix_transfers_, ticket.ticket_id, ticket.is_leader, transfer_ok};
 
           if (auto r = Clear(branch, prompt); !r) {
             return r;
@@ -1782,11 +1799,12 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
               *node_,
               [&]() {
                 return PreparePositionRestoreFor(branch, position, restored_cursor, c.footprint,
-                                                 c.layout);
+                                                 c.layout, /*full_footprint=*/true);
               },
               [&](void* host, std::span<const engine::LiveState::Range> page,
-                  engine::LiveState::CopyRetirement* retirement) {
-                return CopyCheckpointStateFor(branch, host, page, false, retirement);
+                  engine::LiveState::CopyRetirement* retirement,
+                  const std::function<void()>& meanwhile) {
+                return CopyCheckpointStateFor(branch, host, page, false, retirement, meanwhile);
               },
               progress);
           if (!restored) {
@@ -1840,7 +1858,7 @@ Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, std::string_view calle
   if (auto settled = SettleFor(branch); !settled) {
     return settled;
   }
-  auto ranges = CheckpointRangesFor(branch, static_cast<std::uint32_t>(position));
+  auto ranges = FullCheckpointRangesFor(branch, static_cast<std::uint32_t>(position));
   if (!ranges) {
     return std::unexpected(ranges.error());
   }
@@ -1879,7 +1897,7 @@ Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, std::string_view calle
             : engine::CheckpointFile::Continue{};
   const engine::CheckpointFile::Place place{
       .directory = checkpoint_directory_, .dir = -1, .name = {}};
-  auto file = engine::CheckpointFile::Capture(
+  auto file = engine::CheckpointFile::CaptureWriteBehind(
       *node_, place, *ranges,
       [&](void* host, std::span<const engine::LiveState::Range> page,
           engine::LiveState::CopyRetirement* retirement) {
@@ -1922,9 +1940,6 @@ Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, std::string_view calle
   shared_prefix_checkpoints_.push_back(std::move(cp));
   prefix_index_.Insert(key, handle, now, now, 0);
   capacity.bytes = 0;
-  if (shared_prefix_checkpoints_.size() > kept::kMostCheckpoints) {
-    (void)DropOldestSharedPrefixCheckpoint();
-  }
   return {};
 }
 

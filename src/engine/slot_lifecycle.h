@@ -320,7 +320,8 @@ class SlotLifecycle {
   // (CopyState to the device), then Complete (refused until every page the
   // checkpoint holds was copied in, in order).
   Status PrepareRestore(std::uint32_t slot, std::uint32_t positions,
-                        std::span<const Range> footprint, std::string_view source_layout);
+                        std::span<const Range> footprint, std::string_view source_layout,
+                        bool full_footprint = false);
   Status CompleteRestore(std::uint32_t slot, std::uint32_t positions);
   // Packed copies between the slot's state and pinned host memory: to the
   // host outside a restore, to the device only within one; refused while a
@@ -328,7 +329,8 @@ class SlotLifecycle {
   // to the device quarantines the slot; one of unproven completion faults
   // the cohort (the caller keeps `pinned` then).
   Status CopyState(std::uint32_t slot, void* pinned, std::span<const Range> ranges, bool to_host,
-                   CopyRetirement* retirement = nullptr);
+                   CopyRetirement* retirement = nullptr,
+                   const std::function<void()>& meanwhile = {});
   // A kept conversation (D-105) into an empty, idle slot: its layout ID
   // and footprint checked; spilled until Restore reads it.
   Status Adopt(std::uint32_t slot, std::uint32_t positions, std::span<const Range> footprint,

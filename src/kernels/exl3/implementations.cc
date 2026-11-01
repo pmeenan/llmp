@@ -212,8 +212,8 @@ bool Accepts(const execution::CapabilityQuery& q, std::span<const std::uint8_t> 
   for (const std::uint8_t operand : weights) {
     const execution::OperandFormat* w = OperandOf(q, operand);
     if (w == nullptr || (w->memory && (w->memory->is_view || w->memory->view_offset != 0)) ||
-        !(gemv ? GemvRateCompiled(w->params.codebook, w->params.k_bits)
-               : RateCompiled(w->params.codebook, w->params.k_bits)) ||
+        !(gemv ? GemvRateCompiled(w->params.codebook, w->params.k_bits, w->params.half_bit)
+               : RateCompiled(w->params.codebook, w->params.k_bits, w->params.half_bit)) ||
         (first != nullptr && w->params != first->params)) {
       return false;
     }

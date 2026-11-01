@@ -418,7 +418,7 @@ WaveReport RunWave(ModelRunner& runner, const WaveComposer& composer,
       const StepRequest request{.shape = composed.shape,
                                 .work = segments,
                                 .step_bytes = {},
-                                .advance = advance,
+                                .advance = advance && (composed.shape.phase != pl::Phase::kVerify),
                                 .ahead = batch ? batch.Ahead(composed.shape)
                                                : (ahead ? ahead(composed, indices) : StepAhead{}),
                                 .authorization = permits,

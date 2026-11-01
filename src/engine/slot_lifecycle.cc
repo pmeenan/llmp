@@ -1024,7 +1024,7 @@ Status SlotLifecycle::ValidateFootprint(std::uint32_t positions,
 
 Status SlotLifecycle::PrepareRestore(std::uint32_t index, std::uint32_t positions,
                                      std::span<const Range> footprint,
-                                     std::string_view source_layout) {
+                                     std::string_view source_layout, bool full_footprint) {
   if (source_layout.empty() || source_layout != kept_layout_id_) {
     return Refuse("checkpoint source layout differs");
   }
@@ -1077,16 +1077,21 @@ Status SlotLifecycle::PrepareRestore(std::uint32_t index, std::uint32_t position
   if (auto refreshed = RefreshClosures(); !refreshed) return refreshed;
   if (!prepared) return prepared;
   // What the checkpoint holds: the footprint's pages later positions could
-  // have written (CheckpointRanges at its capture).
+  // have written (CheckpointRanges at its capture), or the complete footprint
+  // for a full cross-branch restore.
   std::vector<Range> needed;
-  for (std::size_t s = 0; s < slot.stages.size(); ++s) {
-    auto writes = model::CheckpointWrites(options_.stages[s].layout, positions);
-    if (!writes) return std::unexpected(writes.error());
-    auto pages = CheckpointPages(OfStage(footprint, s), AsRanges(*writes));
-    if (!pages) return std::unexpected(pages.error());
-    for (Range& page : *pages) {
-      page.region = s;
-      needed.push_back(page);
+  if (full_footprint) {
+    needed.assign(footprint.begin(), footprint.end());
+  } else {
+    for (std::size_t s = 0; s < slot.stages.size(); ++s) {
+      auto writes = model::CheckpointWrites(options_.stages[s].layout, positions);
+      if (!writes) return std::unexpected(writes.error());
+      auto pages = CheckpointPages(OfStage(footprint, s), AsRanges(*writes));
+      if (!pages) return std::unexpected(pages.error());
+      for (Range& page : *pages) {
+        page.region = s;
+        needed.push_back(page);
+      }
     }
   }
   slot.restore_needed = std::move(needed);
@@ -1121,7 +1126,8 @@ Status SlotLifecycle::CompleteRestore(std::uint32_t index, std::uint32_t positio
 }
 
 Status SlotLifecycle::CopyState(std::uint32_t index, void* pinned, std::span<const Range> ranges,
-                                bool to_host, CopyRetirement* retirement) {
+                                bool to_host, CopyRetirement* retirement,
+                                const std::function<void()>& meanwhile) {
   if (retirement != nullptr) *retirement = CopyRetirement::kProven;
   auto found = Find(index);
   if (!found) return std::unexpected(found.error());
@@ -1148,6 +1154,13 @@ Status SlotLifecycle::CopyState(std::uint32_t index, void* pinned, std::span<con
   auto* host = static_cast<std::byte*>(pinned);
   Status copied;
   CopyRetirement completed = CopyRetirement::kProven;
+  bool ran_meanwhile = false;
+  auto once_meanwhile = [&]() {
+    if (!ran_meanwhile && meanwhile) {
+      ran_meanwhile = true;
+      meanwhile();
+    }
+  };
   for (std::size_t at = 0; at < ranges.size() && copied;) {
     std::size_t end = at;
     std::uint64_t bytes = 0;
@@ -1157,8 +1170,9 @@ Status SlotLifecycle::CopyState(std::uint32_t index, void* pinned, std::span<con
       bytes += ranges[end].bytes;
       ++end;
     }
-    copied = slot.stages[ranges[at].region].live->Copy(node_, slot.fence, stream_, host, run,
-                                                       to_host, &completed);
+    copied = slot.stages[ranges[at].region].live->Copy(
+        node_, slot.fence, stream_, host, run, to_host, &completed,
+        meanwhile ? std::function<void()>(once_meanwhile) : std::function<void()>{});
     host += bytes;
     at = end;
   }

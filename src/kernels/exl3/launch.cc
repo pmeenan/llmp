@@ -115,7 +115,7 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
   }
   // Every GEMM kernel takes kGemmSharedMemory of dynamic shared memory, which
   // needs the opt-in limit raised first (exl3_gemm.cu does it on first use).
-  for (const auto [bits, codebook] : kCompiledVariants) {
+  for (const auto [bits, codebook, half_bit] : kCompiledVariants) {
     for (int shape = 1; shape <= kShapes; ++shape) {
       for (const bool fp32 : {false, true}) {
         for (const void* kernel :
@@ -286,7 +286,8 @@ std::expected<int, KernelFailure> LaunchContext::GemvCoresident(format::Codebook
 
 std::expected<std::optional<GemvPlan>, KernelFailure> LaunchContext::UpstreamGemv(
     const Weights& weights, Output output, int m) {
-  if (!GemvRateCompiled(weights.codebook, weights.bits) || m < 1 || m > kGemvMaxRows) {
+  if (!GemvRateCompiled(weights.codebook, weights.bits, weights.half_bit) || m < 1 ||
+      m > kGemvMaxRows) {
     return std::optional<GemvPlan>();  // no GEMV instance: upstream keeps the GEMM
   }
   auto narrow = GemvCoresident(weights.codebook, weights.bits, output, m, 0);
@@ -298,7 +299,7 @@ std::expected<std::optional<GemvPlan>, KernelFailure> LaunchContext::UpstreamGem
     return std::unexpected(wide.error());
   }
   return UpstreamGemvPlan(cc_class_, m, weights.k, weights.n, weights.bits,
-                          UpstreamCodebook(weights.codebook), *narrow, *wide);
+                          UpstreamCodebook(weights.codebook), *narrow, *wide, weights.half_bit);
 }
 
 std::expected<void, KernelFailure> LaunchContext::Gemm(const LinearOperands& o,

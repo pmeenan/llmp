@@ -78,7 +78,7 @@ TEST(Exl3KernelTablesTest, TheLookupsFindTheTablesAndTheInstances) {
   }
   // The GEMV: K = 2, 3 and 4, both outputs, both row modes, both configurations.
   std::set<const void*> gemv;
-  for (const auto [bits, codebook] : llmp::kernels::exl3::kGemvVariants) {
+  for (const auto [bits, codebook, half_bit] : llmp::kernels::exl3::kGemvVariants) {
     for (const bool fp32 : {false, true}) {
       for (int mmode = 0; mmode < 2; ++mmode) {
         for (int cfg = 0; cfg < 2; ++cfg) {

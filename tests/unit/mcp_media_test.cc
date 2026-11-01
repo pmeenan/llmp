@@ -54,6 +54,36 @@ class Capture {
   std::FILE* stream_ = nullptr;
 };
 
+TEST(McpMedia, OptionsDefaults) {
+  llmp::cli::McpMediaOptions options;
+  EXPECT_EQ(options.endpoint, "http://127.0.0.1:8114");
+  EXPECT_EQ(options.timeout_seconds, 300);
+}
+
+TEST(McpMedia, VideoDurationSecondsArgumentEmitsSeconds) {
+  llmp::cli::McpMediaOptions options;
+  bool video_called = false;
+  std::string received_body;
+  llmp::cli::HttpPostFn transport =
+      [&](std::string_view method, std::string_view path, std::string_view content_type,
+          std::string_view body) -> std::expected<std::pair<int, std::string>, std::string> {
+    (void)content_type;
+    video_called = true;
+    EXPECT_EQ(method, "POST");
+    EXPECT_EQ(path, "/v1/videos");
+    received_body = std::string(body);
+    return std::pair<int, std::string>{
+        200, R"({"id":"video_dur_test","status":"queued","content_available":false})"};
+  };
+
+  const std::string video_req =
+      R"({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"generate_video","arguments":{"prompt":"timelapse nebula","duration_seconds":4.5}}})";
+  auto res = llmp::cli::HandleMcpMediaMessage(video_req, options, transport);
+  ASSERT_TRUE(res.has_value());
+  EXPECT_TRUE(video_called);
+  EXPECT_THAT(received_body, HasSubstr(R"("seconds":4.500)"));
+}
+
 TEST(McpMedia, InitializeAndPing) {
   llmp::cli::McpMediaOptions options;
 
@@ -423,7 +453,9 @@ TEST(Cli, McpMediaArgumentHandling) {
   // --help
   const Result help_res = RunWith({"mcp-media", "--help"});
   EXPECT_EQ(help_res.status, llmp::cli::kExitOk);
-  EXPECT_THAT(help_res.out, HasSubstr("llmp mcp-media [--endpoint URL] [--api-key KEY]"));
+  EXPECT_THAT(help_res.out,
+              HasSubstr("llmp mcp-media [--endpoint URL] [--api-key KEY] [--timeout SECONDS]"));
+  EXPECT_THAT(help_res.out, HasSubstr("8114"));
 
   // Missing argument to --endpoint
   const Result ep_res = RunWith({"mcp-media", "--endpoint"});
@@ -434,6 +466,19 @@ TEST(Cli, McpMediaArgumentHandling) {
   const Result key_res = RunWith({"mcp-media", "--api-key"});
   EXPECT_EQ(key_res.status, llmp::cli::kExitUsage);
   EXPECT_THAT(key_res.err, HasSubstr("--api-key needs a KEY"));
+
+  // Missing or invalid argument to --timeout
+  const Result timeout_miss = RunWith({"mcp-media", "--timeout"});
+  EXPECT_EQ(timeout_miss.status, llmp::cli::kExitUsage);
+  EXPECT_THAT(timeout_miss.err, HasSubstr("--timeout needs a positive integer"));
+
+  const Result timeout_neg = RunWith({"mcp-media", "--timeout", "-10"});
+  EXPECT_EQ(timeout_neg.status, llmp::cli::kExitUsage);
+  EXPECT_THAT(timeout_neg.err, HasSubstr("--timeout needs a positive integer"));
+
+  const Result timeout_nan = RunWith({"mcp-media", "--timeout", "xyz"});
+  EXPECT_EQ(timeout_nan.status, llmp::cli::kExitUsage);
+  EXPECT_THAT(timeout_nan.err, HasSubstr("--timeout needs a positive integer"));
 
   // Unexpected argument
   const Result bogus_res = RunWith({"mcp-media", "--bogus"});

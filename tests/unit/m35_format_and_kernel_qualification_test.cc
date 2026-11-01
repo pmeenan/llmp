@@ -612,6 +612,7 @@ ParamValue N(std::string v) { return ParamValue(std::move(v)); }
 
 struct Step {
   planner::StepShape shape;
+  std::vector<std::int32_t> tokens{};
 };
 
 planner::Segment Seg(std::uint8_t slot, std::uint32_t rows, std::uint32_t past,
@@ -634,20 +635,40 @@ TensorFormat Vector(std::uint64_t elements) {
 }
 
 TensorFormat Matrix(Encoding e, std::uint64_t k, std::uint64_t n) {
-  TensorFormat f{.encoding = e, .layout = Layout::kDense};
+  TensorFormat f{.encoding = e,
+                 .layout = format::Info(e).quantized ? Layout::kGgmlBlocks : Layout::kDense};
   f.shape = {.ne = {k, n, 1, 1}, .rank = 2};
   return f;
 }
 
 TensorFormat Matrix3(Encoding e, std::uint64_t k, std::uint64_t n, std::uint64_t m) {
-  TensorFormat f{.encoding = e, .layout = Layout::kDense};
+  TensorFormat f{.encoding = e,
+                 .layout = format::Info(e).quantized ? Layout::kGgmlBlocks : Layout::kDense};
   f.shape = {.ne = {k, n, m, 1}, .rank = 3};
   return f;
 }
 
+std::optional<format::Encoding> EncodingOf(ggml_type type) {
+  for (const auto& info : format::Encodings()) {
+    if (info.ggml && info.ggml->type == static_cast<std::uint32_t>(type)) return info.id;
+  }
+  return std::nullopt;
+}
+
+double Gap(std::span<const float> got, std::span<const double> want) {
+  EXPECT_EQ(got.size(), want.size());
+  double worst = 0.0;
+  double scale = 1.0;
+  for (std::size_t i = 0; i < std::min(got.size(), want.size()); ++i) {
+    worst = std::max(worst, std::fabs(static_cast<double>(got[i]) - want[i]));
+    scale = std::max(scale, std::fabs(want[i]));
+  }
+  return worst / scale;
+}
+
 void QualifyComponentExecution(const cp::Instance& in, std::span<const TensorFormat> formats,
                                std::span<const std::uint64_t> cells, std::span<const Step> steps,
-                               [[maybe_unused]] double tolerance = 1e-4) {
+                               double tolerance = 1e-4) {
   const auto shapes = in.def->shapes(in);
   ASSERT_TRUE(shapes.has_value());
 
@@ -681,6 +702,12 @@ void QualifyComponentExecution(const cp::Instance& in, std::span<const TensorFor
     io.weight_shapes[r.role] = f.shape;
   }
 
+  const model::StateContract contract =
+      in.def->state != nullptr ? in.def->state(in) : model::StateContract{};
+  io.state_cells.assign(cells.begin(), cells.end());
+  std::map<std::pair<std::uint8_t, std::uint16_t>, std::vector<std::byte>> carried;
+  std::map<std::uint8_t, std::vector<std::vector<double>>> ref_state;
+
   for (const Step& step : steps) {
     auto graph_res = cp::BuildComponent(in, step.shape, formats, cells);
     ASSERT_TRUE(graph_res.has_value()) << graph_res.error();
@@ -707,22 +734,53 @@ void QualifyComponentExecution(const cp::Instance& in, std::span<const TensorFor
     }
 
     // State tensors (KV cache / recurrent states)
+    io.state.clear();
+    io.segments.clear();
     for (const cp::StepState& st : graph_res->step.state) {
-      std::vector<float> values(ir::Elements(graph_res->step.graph.tensor(st.tensor).shape()),
-                                0.0f);
-      ASSERT_TRUE(exec->BindValues(st.tensor, values));
+      const std::uint8_t slot = step.shape.segments.at(st.ref.segment).slot;
+      const auto at = carried.find({slot, st.ref.tensor});
+      auto& start = ref_state[slot];
+      if (start.empty()) start.resize(contract.tensors.size());
+      if (at == carried.end()) {
+        std::vector<float> values(ir::Elements(graph_res->step.graph.tensor(st.tensor).shape()),
+                                  0.0f);
+        ASSERT_TRUE(exec->BindValues(st.tensor, values));
+        auto held = exec->Values(st.tensor);
+        ASSERT_TRUE(held.has_value());
+        start[st.ref.tensor].assign(held->begin(), held->end());
+      } else {
+        const ref::PartView part{.role = PartRole::kData, .bytes = at->second};
+        ASSERT_TRUE(exec->Bind(st.tensor, std::span(&part, 1)));
+      }
+    }
+    for (const planner::Segment& s : step.shape.segments) {
+      io.segments.push_back(
+          {.rows = s.rows, .past = s.past, .read_cells = s.read_cells, .outputs = s.outputs});
+      auto& st = ref_state[s.slot];
+      if (st.empty()) st.resize(contract.tensors.size());
+      io.state.push_back(st);
     }
 
     // Input tensors
     std::uint64_t total_rows = 0;
     for (const auto& s : step.shape.segments) total_rows += s.rows;
-    std::vector<float> input_stream(kWidth * total_rows, 0.2f);
+    std::vector<double> stream(in.stage.width * total_rows, 0.2);
+    io.features.clear();
     for (const auto& input : graph_res->step.inputs) {
-      if (input.kind == cp::InputKind::kStream || input.kind == cp::InputKind::kFeatures) {
-        ASSERT_TRUE(exec->BindValues(input.tensor, input_stream));
+      if (input.kind == cp::InputKind::kStream) {
+        std::vector<float> f(stream.begin(), stream.end());
+        ASSERT_TRUE(exec->BindValues(input.tensor, f));
+        for (std::size_t i = 0; i < stream.size(); ++i) stream[i] = f[i];
         continue;
       }
-      auto values = cp::InputValues(input, step.shape, {});
+      if (input.kind == cp::InputKind::kFeatures) {
+        std::vector<float> f(ir::Elements(graph_res->step.graph.tensor(input.tensor).shape()),
+                             0.2f);
+        ASSERT_TRUE(exec->BindValues(input.tensor, f));
+        io.features.assign(f.begin(), f.end());
+        continue;
+      }
+      auto values = cp::InputValues(input, step.shape, step.tokens);
       ASSERT_TRUE(values.has_value()) << values.error();
       ASSERT_TRUE(exec->BindInts(input.tensor, *values));
     }
@@ -730,38 +788,129 @@ void QualifyComponentExecution(const cp::Instance& in, std::span<const TensorFor
     auto ran = exec->Run();
     ASSERT_TRUE(ran.has_value()) << ran.error().detail;
 
-    if (graph_res->stream_out.valid()) {
+    // Component reference execution
+    io.stream = stream;
+    io.tokens = step.tokens;
+    io.greedy = graph_res->step.greedy.valid();
+    io.greedy_nan = in.def->kind == "head.linear" && in.params.Flag("native_argmax") &&
+                            (step.shape.phase == planner::Phase::kVerify ||
+                             step.shape.phase == planner::Phase::kDraft)
+                        ? ir::ArgmaxNan::kIgnore
+                        : ir::ArgmaxNan::kFirstColumn;
+    auto r = in.def->reference(io);
+    ASSERT_TRUE(r.has_value()) << r.error();
+
+    if (graph_res->step.logits.valid()) {
+      auto logits = exec->Values(graph_res->step.logits);
+      ASSERT_TRUE(logits.has_value());
+      for (float val : *logits) {
+        ASSERT_TRUE(std::isfinite(val)) << "Non-finite logit in CPU reference execution";
+      }
+      for (std::size_t i = 0; i < logits->size(); ++i) {
+        EXPECT_NEAR((*logits)[i], static_cast<float>(io.logits[i]), 1e-4f);
+      }
+      EXPECT_LE(Gap(*logits, io.logits), tolerance);
+    } else if (graph_res->stream_out.valid()) {
       auto out_vals = exec->Values(graph_res->stream_out);
       ASSERT_TRUE(out_vals.has_value());
       for (float val : *out_vals) {
         ASSERT_TRUE(std::isfinite(val)) << "Non-finite output in CPU reference execution";
       }
+      for (std::size_t i = 0; i < out_vals->size(); ++i) {
+        EXPECT_NEAR((*out_vals)[i], static_cast<float>(io.stream[i]), 1e-4f);
+      }
+      EXPECT_LE(Gap(*out_vals, io.stream), tolerance);
+    }
+
+    for (const cp::StepState& st : graph_res->step.state) {
+      const std::uint8_t slot = step.shape.segments.at(st.ref.segment).slot;
+      auto values = exec->Values(st.tensor);
+      ASSERT_TRUE(values.has_value());
+      for (float val : *values) {
+        ASSERT_TRUE(std::isfinite(val)) << "Non-finite state in CPU reference execution";
+      }
+      for (std::size_t i = 0; i < values->size(); ++i) {
+        EXPECT_NEAR((*values)[i], static_cast<float>(io.state[st.ref.segment][st.ref.tensor][i]),
+                    1e-4f);
+      }
+      EXPECT_LE(Gap(*values, io.state[st.ref.segment][st.ref.tensor]), tolerance)
+          << "state " << st.ref.tensor << " of slot " << int{slot};
+      const auto bytes = exec->Bytes(st.tensor);
+      carried[{slot, st.ref.tensor}] = std::vector<std::byte>(bytes.begin(), bytes.end());
+    }
+    for (std::size_t s = 0; s < step.shape.segments.size(); ++s) {
+      ref_state[step.shape.segments[s].slot] = io.state[s];
     }
 
     // 4. GGML Lowering / Primitive Fallback verification (D-053)
+    cp::StepGraph& step_graph = graph_res->step;
+    std::vector<ir::TensorId> staged;
+    for (cp::StepInput& input : step_graph.inputs) {
+      if (input.kind == cp::InputKind::kStream || input.kind == cp::InputKind::kResidual ||
+          input.kind == cp::InputKind::kCarry || input.kind == cp::InputKind::kSide) {
+        input.kind = cp::InputKind::kFeatures;
+      }
+      if (input.kind != cp::InputKind::kCellPositions) {
+        staged.push_back(input.tensor);
+      }
+    }
+
     ex::Registry registry = ex::Registry::Create(kg::PlanningImplementations()).value();
     pl::DeviceFacts facts{.device_class = "sm_121", .arch = 121};
-    auto plan = pl::Plan(decomposed->Clone(), registry, facts, pl::Policy{});
-    if (plan.has_value()) {
-      kn::Addresses addrs;
-      addrs.weight = [](const ir::WeightRef&, format::PartRole) { return 0ULL; };
-      addrs.weight_rows = [](const ir::WeightRef&) { return 0ULL; };
-      addrs.state = [](const ir::StateRef&) { return 0ULL; };
-      addrs.save = [](std::uint32_t, std::uint16_t, std::string_view, std::uint8_t) {
-        return 0ULL;
-      };
-      addrs.save_rows = 0;
-      addrs.activations = 0;
-      addrs.activation_bytes = 0;
-      addrs.activation_alignment = 256;
-      addrs.state_alignment = [](const ir::StateRef&) { return 256ULL; };
-      addrs.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256ULL; };
+    auto plan = pl::Plan(step_graph.graph.Clone(), registry, facts, pl::Policy{},
+                         {.staged = staged,
+                          .written = kg::WrittenBytes,
+                          .within = kg::WithinRoot,
+                          .shape = &step.shape,
+                          .activation_alignment = 256,
+                          .alignment_staged = staged});
+    ASSERT_TRUE(plan.has_value()) << "Planning failed for " << in.def->kind << ": "
+                                  << plan.error().detail;
 
-      auto lowered = kg::LowerStep(kn::LowerInput{*plan, graph_res->step, step.shape, addrs},
-                                   registry, kg::DeviceChoices{});
-      // LowerStep succeeds or correctly measures execution requirements
-      (void)lowered;
-    }
+    kn::Addresses addrs;
+    addrs.weight = [](const ir::WeightRef& w, format::PartRole) {
+      return (static_cast<std::uint64_t>(w.stage + 1) * 0x10000ULL) +
+             (static_cast<std::uint64_t>(w.role + 1) * 0x100ULL);
+    };
+    addrs.weight_rows = [](const ir::WeightRef&) { return 0ULL; };
+    addrs.state = [](const ir::StateRef& s) {
+      return (static_cast<std::uint64_t>(s.segment + 1) * 0x20000ULL) +
+             (static_cast<std::uint64_t>(s.tensor + 1) * 0x100ULL);
+    };
+    addrs.save = [](std::uint32_t, std::uint16_t, std::string_view, std::uint8_t) { return 0ULL; };
+    addrs.save_rows = 0;
+    addrs.activations = 0;
+    addrs.activation_bytes = 0;
+    addrs.activation_alignment = 256;
+    addrs.state_alignment = [](const ir::StateRef&) { return 256ULL; };
+    addrs.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256ULL; };
+
+    kg::DeviceChoices choices;
+    choices.mul_mat = [](const ggml_tensor*) -> std::expected<kg::MulMatPath, kg::KernelFailure> {
+      return kg::MulMatPath::kCublas;
+    };
+    choices.quant =
+        [](const ggml_tensor* n) -> std::expected<kg::QuantMulMatPath, kg::KernelFailure> {
+      const auto e = EncodingOf(n->src[0]->type);
+      return e && kg::MmvqRouted(*e, 121, static_cast<std::uint64_t>(n->src[1]->ne[1]))
+                 ? kg::QuantMulMatPath::kVector
+                 : kg::QuantMulMatPath::kTile;
+    };
+    choices.quant_glu_fusible = [](const ggml_tensor*, const ggml_tensor* up,
+                                   const ggml_tensor*) -> bool {
+      const auto e = EncodingOf(up->src[0]->type);
+      return up->ne[1] == 1 && e.has_value() && kg::MmvqRouted(*e, 121, 1);
+    };
+    choices.dense_mmvq_shape = [](ggml_type type, std::int64_t columns) -> bool {
+      const auto e = EncodingOf(type);
+      return columns >= 1 && columns <= 8 && e.has_value() &&
+             kg::MmvqRouted(*e, 121, static_cast<std::uint64_t>(columns));
+    };
+
+    auto lowered =
+        kg::LowerStep(kn::LowerInput{*plan, step_graph, step.shape, addrs}, registry, choices);
+    ASSERT_TRUE(lowered.has_value())
+        << "Lowering failed for " << in.def->kind << ": " << lowered.error().detail;
   }
 }
 
@@ -818,39 +967,83 @@ TEST(M35KernelQualificationTest, Operation1AttentionMla) {
 }
 
 TEST(M35KernelQualificationTest, Operation2AttentionKda) {
+  constexpr std::uint64_t kHeads = 2;
+  constexpr std::uint64_t kHeadDim = 16;
+  constexpr std::uint64_t kConv = 4;
+  constexpr std::uint64_t kFRank = 8;
+  constexpr std::uint64_t kGRank = 8;
+  constexpr std::uint64_t kHd = kHeads * kHeadDim;
+
   auto in = cp::MakeInstance(
-      C("attention.kda", {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)),
-                          P("key_dim", I(16)), P("value_dim", I(16))}),
+      C("attention.kda", {P("placement", N("pre")), P("output_gate", N("sigmoid")),
+                          P("eps", R(1e-5)), P("heads", I(kHeads)), P("head_dim", I(kHeadDim)),
+                          P("conv", I(kConv)), P("f_rank", I(kFRank)), P("g_rank", I(kGRank))}),
       kFacts, Site::kLayer, 0, 1);
-  if (in.has_value()) {
-    std::vector<TensorFormat> formats(8);
-    for (std::size_t i = 0; i < formats.size(); ++i) formats[i] = Vector(kWidth);
-    const std::vector<Step> steps{
-        {.shape = {.segments = {Seg(0, 2, 0, 128, 2)}}},
-    };
-    QualifyComponentExecution(*in, formats, {}, steps);
-  }
+  ASSERT_TRUE(in.has_value()) << in.error();
+
+  std::vector<TensorFormat> formats(16);
+  formats[0] = Matrix(Encoding::kF32, kWidth, kHd);
+  formats[1] = Matrix(Encoding::kF32, kWidth, kHd);
+  formats[2] = Matrix(Encoding::kF32, kWidth, kHd);
+  formats[3] = Matrix(Encoding::kF32, kConv, kHd);
+  formats[4] = Matrix(Encoding::kF32, kConv, kHd);
+  formats[5] = Matrix(Encoding::kF32, kConv, kHd);
+  formats[6] = Matrix(Encoding::kF32, kWidth, kFRank);
+  formats[7] = Matrix(Encoding::kF32, kFRank, kHd);
+  formats[8] = Vector(kHd);
+  formats[9] = Vector(kHeads);
+  formats[10] = Matrix(Encoding::kF32, kWidth, kHeads);
+  formats[11] = Matrix(Encoding::kF32, kWidth, kGRank);
+  formats[12] = Matrix(Encoding::kF32, kGRank, kHd);
+  formats[13] = Vector(kHeadDim);
+  formats[14] = Matrix(Encoding::kF32, kHd, kWidth);
+  formats[15] = Vector(kWidth);
+
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 2, 0, 0, 2)}}},
+  };
+  const std::array<std::uint64_t, 2> fixed_cells{1, 1};
+  QualifyComponentExecution(*in, formats, fixed_cells, steps);
 }
 
 TEST(M35KernelQualificationTest, Operation3AttentionMamba2) {
+  constexpr std::uint64_t kHeads = 2;
+  constexpr std::uint64_t kHeadDim = 16;
+  constexpr std::uint64_t kStateSize = 16;
+  constexpr std::uint64_t kGroups = 1;
+  constexpr std::uint64_t kConv = 4;
+  constexpr std::uint64_t kDInner = kHeads * kHeadDim;
+  constexpr std::uint64_t kConvCh = kDInner + 2 * kGroups * kStateSize;
+  constexpr std::uint64_t kTot = kDInner + kConvCh + kHeads;
+
   auto in = cp::MakeInstance(
-      C("attention.mamba2", {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)),
-                             P("state_dim", I(16)), P("conv_kernel", I(4))}),
+      C("attention.mamba2", {P("placement", N("pre")), P("eps", R(1e-5)), P("heads", I(kHeads)),
+                             P("head_dim", I(kHeadDim)), P("state_size", I(kStateSize)),
+                             P("groups", I(kGroups)), P("conv", I(kConv))}),
       kFacts, Site::kLayer, 0, 1);
-  if (in.has_value()) {
-    std::vector<TensorFormat> formats(8);
-    for (std::size_t i = 0; i < formats.size(); ++i) formats[i] = Vector(kWidth);
-    const std::vector<Step> steps{
-        {.shape = {.segments = {Seg(0, 2, 0, 128, 2)}}},
-    };
-    QualifyComponentExecution(*in, formats, {}, steps);
-  }
+  ASSERT_TRUE(in.has_value()) << in.error();
+
+  std::vector<TensorFormat> formats(9);
+  formats[0] = Matrix(Encoding::kF32, kWidth, kTot);
+  formats[1] = Matrix(Encoding::kF32, kConv, kConvCh);
+  formats[3] = Vector(kHeads);
+  formats[4] = Vector(kHeads);
+  formats[5] = Vector(kHeads);
+  formats[6] = Vector(kDInner);
+  formats[7] = Matrix(Encoding::kF32, kDInner, kWidth);
+  formats[8] = Vector(kWidth);
+
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 2, 0, 0, 2)}}},
+  };
+  const std::array<std::uint64_t, 2> fixed_cells{1, 1};
+  QualifyComponentExecution(*in, formats, fixed_cells, steps);
 }
 
 TEST(M35KernelQualificationTest, Operation4LatentMoE) {
   constexpr std::uint64_t kLatentDim = 32;
   constexpr std::uint64_t kExperts = 8;
-  constexpr std::uint64_t kExpertHidden = 16;
+  constexpr std::uint64_t kExpertHidden = 32;
   auto in = cp::MakeInstance(
       C("ffn.moe", {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("relu2")),
                     P("ungated", ParamValue(true)), P("latent_dim", I(kLatentDim)),
@@ -863,8 +1056,8 @@ TEST(M35KernelQualificationTest, Operation4LatentMoE) {
   std::vector<TensorFormat> formats(22);
   formats[0] = Vector(kWidth);
   formats[5] = Matrix(Encoding::kF32, kWidth, kExperts);
-  formats[10] = Matrix3(Encoding::kF32, kLatentDim, kExpertHidden, kExperts);
-  formats[11] = Matrix3(Encoding::kF32, kExpertHidden, kLatentDim, kExperts);
+  formats[10] = Matrix3(Encoding::kQ8_0, kLatentDim, kExpertHidden, kExperts);
+  formats[11] = Matrix3(Encoding::kQ8_0, kExpertHidden, kLatentDim, kExperts);
   formats[19] = Vector(kExperts);
   formats[20] = Matrix(Encoding::kF32, kWidth, kLatentDim);
   formats[21] = Matrix(Encoding::kF32, kLatentDim, kWidth);
@@ -877,7 +1070,7 @@ TEST(M35KernelQualificationTest, Operation4LatentMoE) {
 
 TEST(M35KernelQualificationTest, Operation5ExpertBias) {
   constexpr std::uint64_t kExperts = 8;
-  constexpr std::uint64_t kExpertHidden = 16;
+  constexpr std::uint64_t kExpertHidden = 32;
   auto in = cp::MakeInstance(
       C("ffn.moe",
         {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("silu")), P("hidden", I(0)),
@@ -890,9 +1083,9 @@ TEST(M35KernelQualificationTest, Operation5ExpertBias) {
   std::vector<TensorFormat> formats(25);
   formats[0] = Vector(kWidth);
   formats[5] = Matrix(Encoding::kF32, kWidth, kExperts);
-  formats[9] = Matrix3(Encoding::kF32, kWidth, kExpertHidden, kExperts);
-  formats[10] = Matrix3(Encoding::kF32, kWidth, kExpertHidden, kExperts);
-  formats[11] = Matrix3(Encoding::kF32, kExpertHidden, kWidth, kExperts);
+  formats[9] = Matrix3(Encoding::kQ8_0, kWidth, kExpertHidden, kExperts);
+  formats[10] = Matrix3(Encoding::kQ8_0, kWidth, kExpertHidden, kExperts);
+  formats[11] = Matrix3(Encoding::kQ8_0, kExpertHidden, kWidth, kExperts);
   formats[19] = Vector(kExperts);
   formats[22] = Matrix(Encoding::kF32, kExpertHidden, kExperts);
   formats[23] = Matrix(Encoding::kF32, kExpertHidden, kExperts);
@@ -925,7 +1118,7 @@ TEST(M35KernelQualificationTest, Operation6Relu2Activation) {
 
 TEST(M35KernelQualificationTest, Operation7SwigluOaiActivation) {
   constexpr std::uint64_t kExperts = 8;
-  constexpr std::uint64_t kExpertHidden = 16;
+  constexpr std::uint64_t kExpertHidden = 32;
   auto in = cp::MakeInstance(
       C("ffn.moe", {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("swiglu_oai")),
                     P("limit", R(7.0)), P("hidden", I(0)), P("experts", I(kExperts)),
@@ -937,9 +1130,9 @@ TEST(M35KernelQualificationTest, Operation7SwigluOaiActivation) {
   std::vector<TensorFormat> formats(12);
   formats[0] = Vector(kWidth);
   formats[5] = Matrix(Encoding::kF32, kWidth, kExperts);
-  formats[9] = Matrix3(Encoding::kF32, kWidth, kExpertHidden, kExperts);
-  formats[10] = Matrix3(Encoding::kF32, kWidth, kExpertHidden, kExperts);
-  formats[11] = Matrix3(Encoding::kF32, kExpertHidden, kWidth, kExperts);
+  formats[9] = Matrix3(Encoding::kQ8_0, kWidth, kExpertHidden, kExperts);
+  formats[10] = Matrix3(Encoding::kQ8_0, kWidth, kExpertHidden, kExperts);
+  formats[11] = Matrix3(Encoding::kQ8_0, kExpertHidden, kWidth, kExperts);
 
   const std::vector<Step> steps{
       {.shape = {.segments = {Seg(0, 2, 0, 0, 1)}}},

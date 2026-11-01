@@ -180,6 +180,21 @@ const ParamValue* FindValue(const Mapping& m, const Values& values, std::string_
   if (const auto found = values.find(key); found != values.end()) return found->second;
   const std::string canonical = CanonicalKey(m, key);
   if (const auto found = values.find(canonical); found != values.end()) return found->second;
+  for (const auto& alias : m.key_aliases) {
+    if (MatchesCanonicalKey(m, alias.canonical, key) || alias.canonical == key) {
+      if (const auto found = values.find(alias.source); found != values.end()) return found->second;
+      const std::string alias_canonical = CanonicalKey(m, alias.source);
+      if (const auto found = values.find(alias_canonical); found != values.end())
+        return found->second;
+    }
+    if (MatchesCanonicalKey(m, alias.source, key) || alias.source == key) {
+      if (const auto found = values.find(alias.canonical); found != values.end())
+        return found->second;
+      const std::string alias_canonical = CanonicalKey(m, alias.canonical);
+      if (const auto found = values.find(alias_canonical); found != values.end())
+        return found->second;
+    }
+  }
   return nullptr;
 }
 
@@ -666,15 +681,38 @@ class Synthesis {
         at_.emplace(slot.slot, std::move(*at));
       }
       if (!slot.count_key.empty()) {
-        std::uint64_t n = 0;
-        if (const ParamValue* found = FindValue(m_, values_, slot.count_key); found != nullptr) {
-          auto count = Count(found, slot.count_key, 0, layers_);
-          if (!count) return std::unexpected(count.error());
-          n = *count;
-        }
         std::set<std::uint32_t> at;
-        for (std::uint32_t il = 0; il < layers_; ++il) {
-          if ((il < n) != slot.count_above) at.insert(il);
+        const ParamValue* found = FindValue(m_, values_, slot.count_key);
+        const ParamValue* freq_val = nullptr;
+        if (found == nullptr) {
+          freq_val = FindValue(m_, values_, "moe_layer_freq");
+        } else if (std::holds_alternative<std::vector<std::int64_t>>(*found)) {
+          freq_val = found;
+          found = nullptr;
+        }
+        if (freq_val != nullptr) {
+          if (const auto* is = std::get_if<std::vector<std::int64_t>>(freq_val)) {
+            if (is->size() != layers_) {
+              return Refuse("moe_layer_freq", std::format("table size {} does not match {} layers",
+                                                          is->size(), layers_));
+            }
+            for (std::uint32_t il = 0; il < layers_; ++il) {
+              const bool is_moe = (*is)[il] != 0;
+              if (is_moe == slot.count_above) at.insert(il);
+            }
+          } else {
+            return Refuse("moe_layer_freq", "not a list of layer frequencies");
+          }
+        } else {
+          std::uint64_t n = 0;
+          if (found != nullptr) {
+            auto count = Count(found, slot.count_key, 0, layers_);
+            if (!count) return std::unexpected(count.error());
+            n = *count;
+          }
+          for (std::uint32_t il = 0; il < layers_; ++il) {
+            if ((il < n) != slot.count_above) at.insert(il);
+          }
         }
         at_.emplace(slot.slot, std::move(at));
       }

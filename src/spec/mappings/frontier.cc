@@ -202,12 +202,16 @@ constexpr std::array kMimo2Slots = {
 };
 
 constexpr std::array kMimo2Tensors = {
-    TensorRule{.pattern = names::kTokenEmbd.gguf, .slot = "embedding", .role = "table"},
+    TensorRule{
+        .pattern = names::kTokenEmbd.gguf, .slot = "embedding", .role = "table", .any_part = true},
     TensorRule{.pattern = names::kAttnNorm.gguf, .slot = "attention", .role = "norm"},
-    TensorRule{.pattern = names::kAttnQ.gguf, .slot = "attention", .role = "q"},
-    TensorRule{.pattern = names::kAttnK.gguf, .slot = "attention", .role = "k"},
-    TensorRule{.pattern = names::kAttnV.gguf, .slot = "attention", .role = "v"},
-    TensorRule{.pattern = names::kAttnOutput.gguf, .slot = "attention", .role = "output"},
+    TensorRule{.pattern = names::kAttnQ.gguf, .slot = "attention", .role = "q", .any_part = true},
+    TensorRule{.pattern = names::kAttnK.gguf, .slot = "attention", .role = "k", .any_part = true},
+    TensorRule{.pattern = names::kAttnV.gguf, .slot = "attention", .role = "v", .any_part = true},
+    TensorRule{.pattern = names::kAttnOutput.gguf,
+               .slot = "attention",
+               .role = "output",
+               .any_part = true},
     TensorRule{.pattern = "blk.{layer}.attn_sinks.weight",
                .slot = "attention",
                .role = "sinks",
@@ -215,14 +219,17 @@ constexpr std::array kMimo2Tensors = {
                .fallback = "blk.{layer}.attn_sinks",
                .layer_types = "s"},
     TensorRule{.pattern = names::kFfnNorm.gguf, .slot = "ffn_dense", .role = "norm"},
-    TensorRule{.pattern = names::kFfnGate.gguf, .slot = "ffn_dense", .role = "gate"},
-    TensorRule{.pattern = names::kFfnUp.gguf, .slot = "ffn_dense", .role = "up"},
-    TensorRule{.pattern = names::kFfnDown.gguf, .slot = "ffn_dense", .role = "down"},
+    TensorRule{
+        .pattern = names::kFfnGate.gguf, .slot = "ffn_dense", .role = "gate", .any_part = true},
+    TensorRule{.pattern = names::kFfnUp.gguf, .slot = "ffn_dense", .role = "up", .any_part = true},
+    TensorRule{
+        .pattern = names::kFfnDown.gguf, .slot = "ffn_dense", .role = "down", .any_part = true},
     TensorRule{.pattern = names::kFfnNorm.gguf,
                .slot = "moe",
                .role = "norm",
                .fallback = "blk.{layer}.post_attention_norm.weight"},
-    TensorRule{.pattern = names::kFfnGateInp.gguf, .slot = "moe", .role = "router"},
+    TensorRule{
+        .pattern = names::kFfnGateInp.gguf, .slot = "moe", .role = "router", .any_part = true},
     TensorRule{.pattern = "blk.{layer}.ffn_gate_inp.bias",
                .slot = "moe",
                .role = "router_bias",
@@ -230,24 +237,32 @@ constexpr std::array kMimo2Tensors = {
     TensorRule{.pattern = names::kFfnGateExps.gguf,
                .slot = "moe",
                .role = "gate_experts",
-               .experts = true},
-    TensorRule{
-        .pattern = names::kFfnUpExps.gguf, .slot = "moe", .role = "up_experts", .experts = true},
+               .experts = true,
+               .any_part = true},
+    TensorRule{.pattern = names::kFfnUpExps.gguf,
+               .slot = "moe",
+               .role = "up_experts",
+               .experts = true,
+               .any_part = true},
     TensorRule{.pattern = names::kFfnDownExps.gguf,
                .slot = "moe",
                .role = "down_experts",
-               .experts = true},
+               .experts = true,
+               .any_part = true},
     TensorRule{.pattern = names::kOutputNorm.gguf, .slot = "final_norm", .role = "weight"},
     TensorRule{.pattern = names::kOutput.gguf,
                .slot = "output",
                .role = "weight",
-               .fallback = names::kTokenEmbd.gguf},
+               .fallback = names::kTokenEmbd.gguf,
+               .any_part = true},
 };
 
 constexpr auto kMimo2TensorAliases =
     Aliases(names::kTokenEmbd, names::kOutputNorm, names::kOutput, names::kAttnNorm, names::kAttnQ,
             names::kAttnK, names::kAttnV, names::kAttnOutput,
             TensorAlias{"model.layers.{layer}.self_attn.sinks", "blk.{layer}.attn_sinks.weight"},
+            TensorAlias{"model.layers.{layer}.self_attn.attention_sink_bias",
+                        "blk.{layer}.attn_sinks.weight"},
             TensorAlias{"blk.{layer}.post_attention_norm.weight", "blk.{layer}.ffn_norm.weight"},
             names::kFfnNorm, names::kFfnGate, names::kFfnUp, names::kFfnDown, names::kFfnGateInp,
             TensorAlias{"model.layers.{layer}.mlp.gate.bias", "blk.{layer}.ffn_gate_inp.bias"},
@@ -274,6 +289,10 @@ constexpr std::array kMimo2KeyAliases{
     KeyAlias{"swa_rope_theta", "rope.freq_base_swa"},
     KeyAlias{"leading_dense_block_count", "leading_dense_block_count"},
     KeyAlias{"first_k_dense_replace", "leading_dense_block_count"},
+    KeyAlias{"layernorm_epsilon", "attention.layer_norm_rms_epsilon"},
+    KeyAlias{"v_head_dim", "attention.value_length"},
+    KeyAlias{"moe_layer_freq", "moe_layer_freq"},
+    KeyAlias{"hybrid_layer_pattern", "hybrid_layer_pattern"},
 };
 
 constexpr std::array kMimo2Params = {
@@ -286,7 +305,8 @@ constexpr std::array kMimo2Params = {
     FromKey("attention", "kv_heads", "attention.head_count_kv_swa", kInt, Transform::kNone, "s"),
     Int("attention", "kv_heads", 8, "s"),
     FromKey("attention", "key_dim", "attention.key_length", kInt),
-    FromKey("attention", "value_dim", "attention.value_length", kInt),
+    FromKey("attention", "value_dim", "attention.value_length", kInt, Transform::kNone, {}, true),
+    FromKey("attention", "value_dim", "attention.key_length", kInt),
     Real("attention", "value_scale", 0.707),
     FromKey("attention", "scale", "attention.key_length", kReal, Transform::kRsqrt),
     FromKey("attention", "window", "attention.sliding_window", kInt, Transform::kNone, "s"),
@@ -296,8 +316,7 @@ constexpr std::array kMimo2Params = {
     Flag("attention", "sinks", false, "f"),
     Name("attention", "rotation", "neox"),
     Real("attention", "rope_partial_factor", 0.334),
-    FromProduct("attention", "rope_dims", "attention.key_length", "rope.partial_rotary_factor",
-                kInt),
+    FromKey("attention", "rope_dims", "rope.dimension_count", kInt, Transform::kNone, {}, true),
     Int("attention", "rope_dims", 64),
     FromKey("attention", "rope_base", "rope.freq_base", kReal, Transform::kNone, "f"),
     Real("attention", "rope_base", 10000000.0, "f"),
@@ -324,6 +343,54 @@ constexpr std::array kMimo2Params = {
     Flag("moe", "normalize", true),
     Name("moe", "router_input", "stream"),
     FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
+};
+
+constexpr auto kMimo2Auxiliary = [] {
+  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 28> out{};
+  std::ranges::copy(kNativeAuxiliary, out.begin());
+  std::size_t next = kNativeAuxiliary.size();
+  out[next++] = AuxiliaryNamespace{"add_full_attention_sink_bias", "sink bias presence"};
+  out[next++] = AuxiliaryNamespace{"add_swa_attention_sink_bias", "sink bias presence"};
+  out[next++] = AuxiliaryNamespace{"attention_bias", "attention bias configuration"};
+  out[next++] = AuxiliaryNamespace{"attention_chunk_size", "chunked attention size"};
+  out[next++] = AuxiliaryNamespace{"attention_projection_layout", "attention projection layout"};
+  out[next++] = AuxiliaryNamespace{"attention_value_scale", "attention value scale"};
+  out[next++] = AuxiliaryNamespace{"audio_end_token_id", "tokenizer audio token"};
+  out[next++] = AuxiliaryNamespace{"audio_start_token_id", "tokenizer audio token"};
+  out[next++] = AuxiliaryNamespace{"auto_map.", "transformers auto class mapping"};
+  out[next++] = AuxiliaryNamespace{"hidden_act", "activation function"};
+  out[next++] = AuxiliaryNamespace{"hybrid_block_size", "hybrid block size"};
+  out[next++] = AuxiliaryNamespace{"moe_router_dtype", "router computation dtype"};
+  out[next++] = AuxiliaryNamespace{"n_group", "expert routing group count"};
+  out[next++] = AuxiliaryNamespace{"n_shared_experts", "shared expert count"};
+  out[next++] = AuxiliaryNamespace{"norm_topk_prob", "router top-k normalization"};
+  out[next++] = AuxiliaryNamespace{"num_nextn_predict_layers", "MTP next-n prediction layer count"};
+  out[next++] = AuxiliaryNamespace{"partial_rotary_factor", "rotary factor for nope attention"};
+  out[next++] = AuxiliaryNamespace{"processor_config.", "multimodal processor configuration"};
+  out[next++] = AuxiliaryNamespace{"rope_parameters.", "rope parameter block"};
+  out[next++] = AuxiliaryNamespace{"routed_scaling_factor", "expert routed scaling factor"};
+  out[next++] = AuxiliaryNamespace{"scoring_func", "router scoring function"};
+  out[next++] = AuxiliaryNamespace{"sliding_window_size", "sliding window size"};
+  out[next++] = AuxiliaryNamespace{"swa_head_dim", "swa head dimension"};
+  out[next++] = AuxiliaryNamespace{"swa_num_attention_heads", "swa attention head count"};
+  out[next++] = AuxiliaryNamespace{"swa_v_head_dim", "swa value head dimension"};
+  out[next++] = AuxiliaryNamespace{"topk_group", "expert routing top-k group"};
+  out[next++] = AuxiliaryNamespace{"topk_method", "expert routing top-k method"};
+  out[next++] = AuxiliaryNamespace{"vision_model_type", "vision model type"};
+  return out;
+}();
+
+constexpr std::array<std::string_view, 4> kMimo2NullSemantics{
+    "bos_token_id",
+    "hybrid_block_size",
+    "n_shared_experts",
+    "routed_scaling_factor",
+};
+
+constexpr std::array<std::string_view, 3> kMimo2IgnoredPrefixes{
+    "visual.",
+    "model.mtp.",
+    "mtp.",
 };
 
 // ============================================================================
@@ -554,6 +621,8 @@ const Mapping& GptOssMapping() {
   static const Mapping mapping{
       .architecture = "gpt-oss",
       .source_architectures = kGptOssSourceArchitectures,
+      .version = 1,
+      .pipeline = PipelineKind::kLlm,
       .layer_count_key = "block_count",
       .layer_types = "sf",
       .layer_type_key = "layer_types",
@@ -575,6 +644,8 @@ const Mapping& Mimo2Mapping() {
   static const Mapping mapping{
       .architecture = "mimo2",
       .source_architectures = kMimo2SourceArchitectures,
+      .version = 1,
+      .pipeline = PipelineKind::kLlm,
       .layer_count_key = "block_count",
       .layer_types = "fs",
       .layer_type_key = "hybrid_layer_pattern",
@@ -586,8 +657,10 @@ const Mapping& Mimo2Mapping() {
       .containers = kFrontierContainers,
       .tensor_aliases = kMimo2TensorAliases,
       .key_aliases = kMimo2KeyAliases,
-      .auxiliary = kNativeAuxiliary,
+      .auxiliary = kMimo2Auxiliary,
       .extended_components = true,
+      .null_semantics = kMimo2NullSemantics,
+      .ignored_tensor_prefixes = kMimo2IgnoredPrefixes,
   };
   return mapping;
 }
@@ -596,6 +669,8 @@ const Mapping& Llama4Mapping() {
   static const Mapping mapping{
       .architecture = "llama4",
       .source_architectures = kLlama4SourceArchitectures,
+      .version = 1,
+      .pipeline = PipelineKind::kLlm,
       .layer_count_key = "block_count",
       .layer_types = "sssg",
       .layer_type_key = "layer_types",
@@ -617,6 +692,8 @@ const Mapping& MuseGlimmerMapping() {
   static const Mapping mapping{
       .architecture = "muse-glimmer",
       .source_architectures = kMuseGlimmerSourceArchitectures,
+      .version = 1,
+      .pipeline = PipelineKind::kLlm,
       .layer_count_key = "block_count",
       .layer_types = "sssg",
       .layer_type_key = "attention.sliding_window_pattern",

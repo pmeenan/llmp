@@ -618,7 +618,7 @@ std::expected<Vec, ExecFailure> Executor::Load(TensorId id,
   if (unit == 0) {
     if (t.is_view()) {
       const TensorDesc& root_desc = graph().tensor(graph().root(id));
-      if (t.view_offset != 0 || t.ne(0) != root_desc.ne(0) ||
+      if (t.view_offset != 0 || t.ne(0) > root_desc.ne(0) ||
           !ir::RowAddressable(root_desc.format) ||
           t.ne(1) * format::Matrices(t.format) != root_desc.ne(1)) {
         return Fail(ExecError::kUnsupported, "an unsupported multipart view");
@@ -632,7 +632,8 @@ std::expected<Vec, ExecFailure> Executor::Load(TensorId id,
         views.push_back({.role = (*list)[i].role, .bytes = r.parts.at(i)});
       }
       const std::uint64_t rows = ne[1];
-      std::vector<float> f(static_cast<std::size_t>(ne[0] * rows));
+      const std::uint64_t root_k = root_desc.ne(0);
+      std::vector<float> f(static_cast<std::size_t>(root_k * rows));
       const std::uint64_t end = matrix ? m0 + 1 : format::Matrices(t.format);
       for (std::uint64_t m = m0; m < end; ++m) {
         if (auto d = DecodeRows(root_desc.format, views, 0, m * rows, rows, f); !d) {
@@ -640,7 +641,14 @@ std::expected<Vec, ExecFailure> Executor::Load(TensorId id,
                       std::format("decoding {}: {}", format::Info(root_desc.format.encoding).name,
                                   DecodeErrorName(d.error())));
         }
-        out.insert(out.end(), f.begin(), f.end());
+        if (ne[0] == root_k) {
+          out.insert(out.end(), f.begin(), f.end());
+        } else {
+          for (std::uint64_t r_idx = 0; r_idx < rows; ++r_idx) {
+            const auto* src_row = f.data() + (r_idx * root_k);
+            out.insert(out.end(), src_row, src_row + ne[0]);
+          }
+        }
       }
       return out;
     }

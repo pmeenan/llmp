@@ -56,6 +56,21 @@ std::string Quoted(std::string_view text) {
 
 }  // namespace
 
+bool PayParser(RequestMemory* memory, MemoryCharge& charge, std::uint64_t bytes) {
+  if (memory == nullptr || bytes == 0) {
+    return true;
+  }
+  return charge.Add(*memory, bytes);
+}
+
+Error MemoryLimitError(std::string message) {
+  return Error{.status = 413,
+               .type = "invalid_request_error",
+               .message = std::move(message),
+               .param = {},
+               .code = "request_too_large"};
+}
+
 constexpr std::string_view kBase64Alphabet =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -1258,6 +1273,7 @@ std::uint64_t RequestBytes(const ImageGenerationRequest& request) {
   if (request.negative_prompt) {
     bytes += request.negative_prompt->capacity();
   }
+  bytes += request.reference_images.capacity() * sizeof(std::vector<std::byte>);
   for (const auto& img : request.reference_images) {
     bytes += img.capacity() * sizeof(std::byte);
   }
@@ -2188,11 +2204,14 @@ std::string SystemOneJson(std::string_view id, std::string_view model,
 
 // ---------------------------------------------------------------- Media Generation (D-101, D-102)
 
-std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(std::string_view body,
-                                                                         bool is_edit,
-                                                                         std::uint32_t granule,
-                                                                         std::uint32_t max_side,
-                                                                         std::uint32_t max_pixels) {
+std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(
+    std::string_view body, RequestMemory* memory, bool is_edit, std::uint32_t granule,
+    std::uint32_t max_side, std::uint32_t max_pixels) {
+  MemoryCharge parse_charge;
+  if (!PayParser(memory, parse_charge, json::ParseWorkingBytes(body))) {
+    return std::unexpected(MemoryLimitError());
+  }
+
   const std::size_t bytes = std::min<std::size_t>(body.size(), config::kMaxBodyCeiling);
   const json::Limits limits{.max_bytes = static_cast<std::size_t>(config::kMaxBodyCeiling),
                             .max_depth = kMaxJsonDepth,
@@ -2325,6 +2344,10 @@ std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(std::st
     }
     const auto process_image =
         [&](std::string_view b64_str) -> std::expected<std::vector<std::byte>, Error> {
+      const std::uint64_t b64_upper_bound = (b64_str.size() * 3) / 4 + 64;
+      if (!PayParser(memory, parse_charge, b64_upper_bound)) {
+        return std::unexpected(MemoryLimitError());
+      }
       auto decoded = Base64Decode(b64_str);
       if (!decoded || decoded->empty()) {
         return Bad("image must be valid non-empty base64 or data-URI", "image");
@@ -2363,6 +2386,10 @@ std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(std::st
       if (!mask_node->is_string()) {
         return Bad("mask must be a string", "mask");
       }
+      const std::uint64_t b64_upper_bound = (mask_node->string().size() * 3) / 4 + 64;
+      if (!PayParser(memory, parse_charge, b64_upper_bound)) {
+        return std::unexpected(MemoryLimitError());
+      }
       auto decoded = Base64Decode(mask_node->string());
       if (!decoded || decoded->empty()) {
         return Bad("mask must be valid non-empty base64 or data-URI", "mask");
@@ -2377,6 +2404,9 @@ std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(std::st
     }
   }
 
+  if (!PayParser(memory, parse_charge, RequestBytes(request))) {
+    return std::unexpected(MemoryLimitError());
+  }
   return request;
 }
 
@@ -2412,8 +2442,13 @@ std::string FormatImageGenerationResponse(const ImageGenerationResult& result) {
 }
 
 std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
-    std::string_view body, bool is_img2img, std::string_view default_model, std::uint32_t granule,
-    std::uint32_t max_side, std::uint32_t max_pixels) {
+    std::string_view body, RequestMemory* memory, bool is_img2img, std::string_view default_model,
+    std::uint32_t granule, std::uint32_t max_side, std::uint32_t max_pixels) {
+  MemoryCharge parse_charge;
+  if (!PayParser(memory, parse_charge, json::ParseWorkingBytes(body))) {
+    return std::unexpected(MemoryLimitError());
+  }
+
   const std::size_t bytes = std::min<std::size_t>(body.size(), config::kMaxBodyCeiling);
   const json::Limits limits{.max_bytes = static_cast<std::size_t>(config::kMaxBodyCeiling),
                             .max_depth = kMaxJsonDepth,
@@ -2573,6 +2608,10 @@ std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
     }
     const auto process_image =
         [&](std::string_view b64_str) -> std::expected<std::vector<std::byte>, Error> {
+      const std::uint64_t b64_upper_bound = (b64_str.size() * 3) / 4 + 64;
+      if (!PayParser(memory, parse_charge, b64_upper_bound)) {
+        return std::unexpected(MemoryLimitError());
+      }
       auto parsed_media = chat::ParseMediaSource(b64_str, "image/png", 64ULL * 1024 * 1024, false);
       if (!parsed_media) {
         return Bad(std::format("invalid image media source: {}", parsed_media.error()),
@@ -2602,6 +2641,10 @@ std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
       if (!mask_node->is_string() || mask_node->string().empty()) {
         return Bad("mask must be a non-empty string", "mask");
       }
+      const std::uint64_t b64_upper_bound = (mask_node->string().size() * 3) / 4 + 64;
+      if (!PayParser(memory, parse_charge, b64_upper_bound)) {
+        return std::unexpected(MemoryLimitError());
+      }
       auto parsed_media =
           chat::ParseMediaSource(mask_node->string(), "image/png", 64ULL * 1024 * 1024, false);
       if (!parsed_media) {
@@ -2618,6 +2661,9 @@ std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
     }
   }
 
+  if (!PayParser(memory, parse_charge, RequestBytes(request))) {
+    return std::unexpected(MemoryLimitError());
+  }
   return request;
 }
 
@@ -2651,7 +2697,13 @@ std::string FormatSdWebUiResponse(const ImageGenerationRequest& req,
   return out;
 }
 
-std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_view body) {
+std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_view body,
+                                                                 RequestMemory* memory) {
+  MemoryCharge parse_charge;
+  if (!PayParser(memory, parse_charge, json::ParseWorkingBytes(body))) {
+    return std::unexpected(MemoryLimitError());
+  }
+
   const std::size_t bytes = std::min<std::size_t>(body.size(), config::kMaxBodyCeiling);
   const json::Limits limits{.max_bytes = static_cast<std::size_t>(config::kMaxBodyCeiling),
                             .max_depth = kMaxJsonDepth,
@@ -2697,6 +2749,10 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
       }
     } else if (key == "reference_audio") {
       if (v.is_string() && !v.string().empty()) {
+        const std::uint64_t b64_upper_bound = (v.string().size() * 3) / 4 + 64;
+        if (!PayParser(memory, parse_charge, b64_upper_bound)) {
+          return std::unexpected(MemoryLimitError());
+        }
         auto decoded = Base64Decode(v.string());
         if (!decoded || decoded->empty()) {
           return Bad("reference_audio must be valid base64 or data-URI", "reference_audio");
@@ -2737,6 +2793,9 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
   }
   if (!has_input) {
     return Bad("input is required", "input");
+  }
+  if (!PayParser(memory, parse_charge, RequestBytes(request))) {
+    return std::unexpected(MemoryLimitError());
   }
   return request;
 }
@@ -2849,7 +2908,8 @@ std::pair<std::string, std::string> FormatAudioTranscriptionResponse(
 }
 
 std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
-    std::string_view body, std::string_view content_type) {
+    std::string_view body, RequestMemory* memory, std::string_view content_type) {
+  MemoryCharge parse_charge;
   std::string model;
   std::vector<std::uint8_t> audio_bytes;
   std::optional<std::string> language;
@@ -2930,6 +2990,9 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
       }
 
       if (name == "file") {
+        if (!PayParser(memory, parse_charge, payload_part.size() + 64)) {
+          return std::unexpected(MemoryLimitError());
+        }
         audio_bytes.assign(
             reinterpret_cast<const std::uint8_t*>(payload_part.data()),
             reinterpret_cast<const std::uint8_t*>(payload_part.data() + payload_part.size()));
@@ -2959,6 +3022,9 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
     }
   } else {
     // application/json
+    if (!PayParser(memory, parse_charge, json::ParseWorkingBytes(body))) {
+      return std::unexpected(MemoryLimitError());
+    }
     const std::size_t bytes = std::min<std::size_t>(body.size(), config::kMaxBodyCeiling);
     const json::Limits limits{.max_bytes = static_cast<std::size_t>(config::kMaxBodyCeiling),
                               .max_depth = kMaxJsonDepth,
@@ -3012,6 +3078,10 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
     }
 
     if (file_node.has_value() && file_node->is_string()) {
+      const std::uint64_t b64_upper_bound = (file_node->string().size() * 3) / 4 + 64;
+      if (!PayParser(memory, parse_charge, b64_upper_bound)) {
+        return std::unexpected(MemoryLimitError());
+      }
       auto parsed_media =
           chat::ParseMediaSource(file_node->string(), "audio/wav", 128ULL * 1024 * 1024, false);
       if (parsed_media && !parsed_media->bytes.empty()) {
@@ -3045,6 +3115,12 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
               .code = "invalid_wav_header"});
   }
 
+  const std::size_t wav_mem =
+      static_cast<std::size_t>(inspect_res->num_frames) * sizeof(float) * 2 + 64 * 1024;
+  if (!PayParser(memory, parse_charge, wav_mem)) {
+    return std::unexpected(MemoryLimitError());
+  }
+
   auto window_res = model::DecodeAndWindowWav(audio_bytes, {.window_seconds = 30.0});
   if (!window_res) {
     return std::unexpected(
@@ -3067,10 +3143,19 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
   req.windows = std::move(*window_res);
   req.ignored = std::move(ignored_fields);
 
+  if (!PayParser(memory, parse_charge, RequestBytes(req))) {
+    return std::unexpected(MemoryLimitError());
+  }
   return req;
 }
 
-std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body) {
+std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body,
+                                                           RequestMemory* memory) {
+  MemoryCharge parse_charge;
+  if (!PayParser(memory, parse_charge, json::ParseWorkingBytes(body))) {
+    return std::unexpected(MemoryLimitError());
+  }
+
   const std::size_t bytes = std::min<std::size_t>(body.size(), config::kMaxBodyCeiling);
   const json::Limits limits{.max_bytes = static_cast<std::size_t>(config::kMaxBodyCeiling),
                             .max_depth = kMaxJsonDepth,
@@ -3089,6 +3174,8 @@ std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body
   Ignored ignored(request.ignored);
   bool has_model = false;
   bool has_prompt = false;
+  bool has_explicit_num_frames = false;
+  std::optional<double> seconds_val;
 
   for (std::size_t k = 0; k < root.size(); ++k) {
     const std::string_view key = root.key(k);
@@ -3107,6 +3194,10 @@ std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body
       has_prompt = true;
     } else if (key == "image") {
       if (v.is_string() && !v.string().empty()) {
+        const std::uint64_t b64_upper_bound = (v.string().size() * 3) / 4 + 64;
+        if (!PayParser(memory, parse_charge, b64_upper_bound)) {
+          return std::unexpected(MemoryLimitError());
+        }
         auto decoded = Base64Decode(v.string());
         if (!decoded || decoded->empty()) {
           return Bad("image must be valid base64 or data-URI", "image");
@@ -3133,6 +3224,13 @@ std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body
         return Bad("num_frames must be between 1 and 241", "num_frames");
       }
       request.num_frames = static_cast<std::uint32_t>(*val);
+      has_explicit_num_frames = true;
+    } else if (key == "seconds" || key == "duration_seconds") {
+      auto val = v.float64();
+      if (!val || *val <= 0.0 || *val > 60.0) {
+        return Bad("seconds must be a positive number up to 60.0", "seconds");
+      }
+      seconds_val = *val;
     } else if (key == "fps") {
       if (!v.is_integer()) {
         return Bad("fps must be an integer", "fps");
@@ -3176,6 +3274,11 @@ std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body
     return Bad("prompt is required", "prompt");
   }
 
+  if (!has_explicit_num_frames && seconds_val.has_value()) {
+    request.num_frames = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
+        std::llround(*seconds_val * static_cast<double>(request.fps)) + 1, 1, 241));
+  }
+
   model::ImageSizeLimits size_limits{.granule = 16,
                                      .max_side = 2048,
                                      .max_pixels = 2048ULL * 2048ULL,
@@ -3189,6 +3292,9 @@ std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body
   request.adjusted_height = adjusted->height;
   request.size_adjusted = adjusted->adjusted;
 
+  if (!PayParser(memory, parse_charge, RequestBytes(request))) {
+    return std::unexpected(MemoryLimitError());
+  }
   return request;
 }
 
@@ -3260,8 +3366,28 @@ std::expected<VideoJobStatus, Error> VideoJobStore::CreateJob(const VideoJobRequ
       .error_message = {},
       .content_available = false,
   };
-  jobs_[id] = Entry{.status = status, .content = std::nullopt};
+  jobs_[id] = Entry{.status = status, .request = req, .content = std::nullopt};
   return status;
+}
+
+bool VideoJobStore::StartJob(std::string_view job_id, std::int64_t now_epoch_s) {
+  const std::scoped_lock lock(mutex_);
+  ExpireBeforeLocked(now_epoch_s);
+  auto it = jobs_.find(std::string(job_id));
+  if (it == jobs_.end() || it->second.status.state != VideoJobState::kQueued) {
+    return false;
+  }
+  it->second.status.state = VideoJobState::kRunning;
+  return true;
+}
+
+std::optional<VideoJobRequest> VideoJobStore::GetJobRequest(std::string_view job_id) const {
+  const std::scoped_lock lock(mutex_);
+  auto it = jobs_.find(std::string(job_id));
+  if (it == jobs_.end()) {
+    return std::nullopt;
+  }
+  return it->second.request;
 }
 
 bool VideoJobStore::CompleteJob(std::string_view job_id, std::vector<std::byte> mp4_bytes,

@@ -293,7 +293,35 @@ bool SharedPrefixTransfers::Complete(std::uint64_t ticket_id, bool succeeded) {
   it->second.completed = true;
   it->second.succeeded = succeeded;
   in_flight_.erase(it->second.endpoint_digest);
+  cv_.notify_all();
+  if (it->second.waiters == 0) {
+    tickets_.erase(it);
+  }
   return true;
+}
+
+bool SharedPrefixTransfers::Join(std::uint64_t ticket_id) {
+  std::unique_lock lock(mutex_);
+  auto it = tickets_.find(ticket_id);
+  if (it == tickets_.end()) {
+    return false;
+  }
+  cv_.wait(lock, [&]() {
+    auto cur = tickets_.find(ticket_id);
+    return cur != tickets_.end() && cur->second.completed;
+  });
+  it = tickets_.find(ticket_id);
+  if (it == tickets_.end()) {
+    return false;
+  }
+  const bool succeeded = it->second.succeeded;
+  if (it->second.waiters > 0) {
+    --it->second.waiters;
+  }
+  if (it->second.waiters == 0) {
+    tickets_.erase(it);
+  }
+  return succeeded;
 }
 
 std::size_t SharedPrefixTransfers::ActiveTransfers() const noexcept {

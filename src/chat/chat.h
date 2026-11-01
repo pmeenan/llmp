@@ -188,6 +188,20 @@ struct Message {
   bool tool_result_normalized = false;
 };
 
+enum class MediaKind : std::uint8_t { kImage, kAudio, kVideo };
+
+struct ValidatedMediaItem {
+  MediaKind kind = MediaKind::kImage;
+  std::string media_type;
+  std::vector<std::uint8_t> bytes;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  double duration_seconds = 0.0;
+  std::uint32_t audio_windows = 0;
+  std::uint32_t video_frames = 0;
+  std::uint32_t estimated_tokens = 0;
+};
+
 struct Conversation {
   std::vector<Message> messages;
   std::vector<base::json::Value> tools;  // each as the client sent it
@@ -205,6 +219,8 @@ struct Conversation {
   // ProjectContent's most storage (ProjectionStorageBytes; 0: unchecked):
   // serving sets it to the projection it charged.
   std::size_t max_projection_bytes = 0;
+  bool supports_multimodal = false;
+  std::vector<ValidatedMediaItem> validated_media = {};
 };
 
 // The shared template boundary. Text parts concatenate exactly; tools project

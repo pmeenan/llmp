@@ -937,6 +937,18 @@ LLMP_GGML_RECIPE("llmp.gdn.step", llmp::ir::Primitive(llmp::ir::Op::kGatedDeltaN
                  1, ([](ConstNodes n) { return CheckGdnStep(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return RunGdnStep(launch, n[0]); }))
 
+LLMP_GGML_RECIPE("llmp.ssm.scan", llmp::ir::Fused(llmp::ir::FusedKind::kSsmScan),
+                 "SsmScan recurrence over [sk, sv] state per head", 1,
+                 ([](ConstNodes n) { return CheckSsmScan(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunSsmScan(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("llmp.gdn.rect", llmp::ir::Primitive(llmp::ir::Op::kGatedDeltaNet),
+                 "rectangular gated delta net recurrence over [sk, sv] state per head", 1,
+                 ([](ConstNodes n) { return CheckGatedDeltaNetRect(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) {
+                   return RunGatedDeltaNetRect(launch, n[0]);
+                 }))
+
 LLMP_GGML_RECIPE("llmp.qsa.prep", llmp::ir::Primitive(llmp::ir::Op::kRope),
                  "QsaPrepKernel: a head of a token a warp; rms_norm times the weight, then "
                  "rope_multi's NEOX pairs at the token's position over 64 dimensions",

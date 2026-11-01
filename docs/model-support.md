@@ -57,13 +57,41 @@ time. Shared prompt-completion first-token publication remains open.
   inside the bounded envelope its section states, which the runtime enforces
   by refusing larger settings. These rows come from M3.5's family work, which
   is parked; they are not in M3's swap table.
+- **Spec, Importer & Component Qualified (M3.5):** The model architecture has a
+  declarative mapping (`src/spec/mappings/`), native artifact normalization and import
+  (`src/import/`), and its constituent layer blocks or operations are verified against
+  their scalar references and lowered to GGML primitives in the component catalog
+  (`src/components/`, `tests/unit/components_catalog_gpu_test.cc`,
+  `tests/unit/m35_format_and_kernel_qualification_test.cc`). The composite architecture
+  is not registered or qualified for end-to-end production serving in `llmp-runtime`.
+- **Importer & Decode Kernel Qualified (M3.5):** Quantization container normalization
+  and dequantization/decode kernel primitives (e.g. AWQ, GPTQ, compressed-tensors) are
+  verified at the import and kernel level, but the composite architecture is not served
+  end-to-end.
+- **Pipeline & Contract Qualified (M3.5):** The speculative decoding or decision
+  pipeline contract (e.g. EAGLE-3, DFlash/2/Laguna, MTP, Jev /v1/systemone) has its
+  feature fusion, verification, and state transition contracts qualified on fixtures,
+  but end-to-end multi-stream runtime serving is not active. Production speculative serving
+  in `llmp-runtime` actively uses `VerifyDraft`, `SampleDraft`, `AdmitDraftsByConfidence`,
+  and `AcceptanceProfile` with validated drafter models (such as DSpark).
+- **Pipeline & Stage Qualified (M3.5):** Multimodal stage contracts (e.g. vision/audio
+  encoders, $2\times 2$ spatial merge, Conformer 128-mel audio) are qualified at component
+  and pipeline stages; production serving currently supports text-stage multimodal token expansion.
+- **Pipeline & Route Qualified (M3.5):** Specialized execution pipelines (flow-matching
+  DiT, spatio-temporal VAE, speech streaming) are qualified through component references
+  and routing protocols, rather than the primary LLM completion server.
 - **Harness-only:** runs only in a benchmark harness under `benchmarks/`.
 - **Fixture:** a small M2 test model, harness-only, never served.
 
 **Level** is the highest rung of the ladder in
-[features.md](features.md) (unsupported, import-only, resident-correct,
-paged-correct, distributed-correct, performance-validated) that the linked
-evidence reaches. Performance-validated means a milestone exit judged it;
+[features.md](features.md) (unsupported, import-only, component-correct,
+contract-qualified, stage-qualified, resident-correct, paged-correct,
+distributed-correct, performance-validated) that the linked evidence reaches.
+While M3 models reached `paged-correct` or `resident-correct` under active serving,
+breadth families whose components were verified in unit tests without complete end-to-end
+serving execution are categorized as `component-correct`, `contract-qualified`, or
+`stage-qualified`, resolving previous over-claiming where component tests were conflated
+with full-model runtime paging. Performance-validated means a milestone exit judged it;
 an accepted milestone speed exception does not establish measured parity.
 The [M3 record](m3-record.md) keeps the remaining Qwen/DeepSeek gaps and
 the owner's M9 deferral beside the qualification evidence.
@@ -126,15 +154,15 @@ are recorded separately as they complete.
 | [Command-R 7B](#command-r-7b) Q8_0 | target | Served (M3.5, on the shared engine) | paged-correct (LayerNorm, parallel attention+FFN, logit scale, NoPE globals) |
 | [Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q1_0 | target | Served (M3.5, on the shared engine) | paged-correct (1-bit Q1_0 on Qwen3.5, with Q4_1 DSpark drafter) |
 | [Ternary-Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q2_0 | target | Served (M3.5, on the shared engine) | paged-correct (2-bit Q2_0 on Qwen3.5, with Q4_1 DSpark drafter; rotated Hadamard variants PQ2_0/PTQ1_0 refused) |
-| [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (9B, 27B, 35B-A3B, Ornith-1.5-27B) | target | Served (M3.5, on the shared engine) across GGUF, safetensors, MLX affine, and EXL3 | paged-correct (hybrid linear attention schedule `lllf`, 3D expert tensors) |
-| [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Served (M3.5, on the shared engine) across GGUF, NVFP4, MLX 4-bit, and EXL3 | paged-correct (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
-| [Kimi Linear, GLM-4.7/5.1 & Mistral Small 4](#kimi-linear-glm-47-and-mistral-small-4) | target | Served (M3.5, on the shared engine) across GGUF and EXL3 | paged-correct (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
-| [Frontier Models (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)](#frontier-architectures-gpt-oss-mimo-2-llama-4-scout-muse-glimmer) | target | Served (M3.5, on the shared engine) across GGUF, MXFP4, safetensors, and EXL3 | paged-correct (swiglu_oai, separate output gate, expert/router bias) |
-| [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Served (M3.5, on the shared engine) | paged-correct (4-bit/8-bit groupwise affine & symmetric, static `g_idx`) |
-| [Drafter Pipeline Families](#drafter-pipeline-families) (EAGLE-3, DFlash/2/Laguna, MTP, Assistants) | drafter | Served (M3.5, on the shared engine) across 15 archived drafter checkpoints | paged-correct (speculative token verification, feature fusion, Markov codebooks) |
-| [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) | encoder / composition | Served (M3.5, on the shared engine) | paged-correct ($2\times 2$ spatial merge, Conformer 128-mel audio, mean pooling) |
-| [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (Clef, Clef-flash, Clef-omni) | decision target | Served (M3.5, on the shared engine) | resident-correct (125M joint schema head, ragged multi-request batching) |
-| [Media Generation & Speech Models](#media-generation-and-speech-models) (Ming-Image, MiniMax-H3, Breeze-TTS-2, Kokoro, Qwen3-TTS) | generation / speech / MCP | Served (M3.5, on the shared engine) | resident-correct (flow-matching DiT, 4-channel RGBA, spatio-temporal VAE, 1-frame priority speech streaming, MCP stdio) |
+| [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (9B, 27B, 35B-A3B, Ornith-1.5-27B) | target | Spec, Importer & Component Qualified (M3.5) across GGUF, safetensors, MLX affine, and EXL3 | component-correct (hybrid linear attention schedule `lllf`, 3D expert tensors) |
+| [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec, Importer & Component Qualified (M3.5) across GGUF, NVFP4, MLX 4-bit, and EXL3 | component-correct (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
+| [Kimi Linear, GLM-4.7/5.1 & Mistral Small 4](#kimi-linear-glm-47-and-mistral-small-4) | target | Spec, Importer & Component Qualified (M3.5) across GGUF and EXL3 | component-correct (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
+| [Frontier Models (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)](#frontier-architectures-gpt-oss-mimo-2-llama-4-scout-muse-glimmer) | target | Spec, Importer & Component Qualified (M3.5) across GGUF, MXFP4, safetensors, and EXL3 | component-correct (swiglu_oai, separate output gate, expert/router bias) |
+| [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Importer & Decode Kernel Qualified (M3.5) | component-correct (4-bit/8-bit groupwise affine & symmetric, static `g_idx`) |
+| [Drafter Pipeline Families](#drafter-pipeline-families) (EAGLE-3, DFlash/2/Laguna, MTP, Assistants) | drafter | Pipeline & Contract Qualified (M3.5) across 15 archived drafter checkpoints | contract-qualified (speculative token verification, feature fusion, Markov codebooks) |
+| [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) | encoder / composition | Pipeline & Stage Qualified (M3.5) | stage-qualified ($2\times 2$ spatial merge, Conformer 128-mel audio, mean pooling) |
+| [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (Clef, Clef-flash, Clef-omni) | decision target | Pipeline & Contract Qualified (M3.5) | contract-qualified (125M joint schema head, ragged multi-request batching) |
+| [Media Generation & Speech Models](#media-generation-and-speech-models) (Ming-Image, MiniMax-H3, Breeze-TTS-2, Kokoro, Qwen3-TTS) | generation / speech / MCP | Pipeline & Route Qualified (M3.5) | contract-qualified (flow-matching DiT, 4-channel RGBA, spatio-temporal VAE, 1-frame priority speech streaming, MCP stdio) |
 | [Qwen2.5-0.5B-Instruct FP16](#m2-fixtures) | target | Served (M3.5, on the shared engine) | paged-correct |
 | [Qwen2.5-0.5B-Instruct EXL3](#m2-fixtures) 4.0 and 4.5 bpw | target | Served (M3.5, on the shared engine) | paged-correct |
 
@@ -159,6 +187,23 @@ holds no LLM family code (`model/gemma{2,3,4}.h` were retired in slice 4b, and
 a model's spec is its v1 artifact's). All models passed the 1% speed gate against
 their frozen M3 baselines. The historical controls and screens below document the
 qualification evidence for each model.*
+
+Production serving in `llmp-runtime` is active and end-to-end qualified for the
+M3 core reference fleet (DeepSeek V4 Flash 0731, Qwen3.8 Flash Next, Qwen-Image-2.1,
+DSpark, and the bounded Gemma models). The M3.5 breadth families above (e.g.
+Nemotron-H, Kimi Linear, GLM-4.7, MiMo-2, Frontier Models, AWQ/GPTQ, Clef,
+Ming-Image, MiniMax-H3, Breeze-TTS-2, Kokoro, Qwen3-TTS) have declarative mappings
+in `src/spec/mappings/`, artifact normalization in `src/import/`, and isolated
+component execution / GGML lowering verified in unit tests (`components_catalog_gpu_test.cc`,
+`m35_format_and_kernel_qualification_test.cc`), but are not registered or served
+as complete end-to-end models in `llmp-runtime`.
+
+Similarly, production speculative serving in `llmp-runtime` actively uses `VerifyDraft`,
+`SampleDraft`, `AdmitDraftsByConfidence`, `AcceptanceProfile`, `ProposeHistoryCopyDrafts`,
+and `SelectCompatibleCohortGroup` with validated drafter models (such as DSpark and Qwen3.8 MTP),
+whereas advanced drafter pipelines (EAGLE-3, DFlash, Laguna) and multimodal perception
+stages (vision/audio encoders) are contract- and stage-qualified in component fixtures
+rather than active multi-stage serving routes.
 
 Native Gemma 2 and Gemma 3 text imports also accept explicit HF query-scale
 metadata, including the 27B scalar values, through the shared components. Gemma

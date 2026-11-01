@@ -42,6 +42,7 @@
 #include "components/step.h"
 #include "dsv4_fixture.h"
 #include "execution/confidence_budget.h"
+#include "execution/sampling.h"
 #include "families/dsv4.h"
 #include "ir/graph.h"
 #include "ir/op.h"
@@ -339,33 +340,66 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadCalibratesOnRealWeights) {
   EXPECT_GT(l2_norm, 0.01);
   EXPECT_LT(l2_norm, 1000.0);
 
-  // Evaluate calibration screen across synthetic rollout trials using the real conf_proj weights.
+  // Evaluate calibration screen across synthetic rollout trials using the real conf_proj weights
+  // and actual target verification via execution::VerifyDraft.
   llmp::execution::ConfidenceCalibration calibration;
   std::mt19937 rng(42);
   std::normal_distribution<float> norm_dist(0.0F, 0.05F);
+  std::uniform_real_distribution<float> u01(1e-5F, 1.0F - 1e-5F);
+  std::vector<llmp::execution::SamplingCandidate> scratch;
+  const llmp::execution::SamplingParams sampling_params{.temperature = 0.0F};
+
   for (std::size_t trial = 0; trial < 128; ++trial) {
     std::vector<float> row_confs(8);
+    std::vector<bool> target_accepts(8, false);
+
     for (std::size_t r = 0; r < 8; ++r) {
       double dot = 0.0;
       for (std::size_t k = 0; k < 4352; ++k) {
         dot += conf_proj[k] * norm_dist(rng);
       }
-      // Sigmoid
+      // Sigmoid drafter confidence
       row_confs[r] = static_cast<float>(1.0 / (1.0 + std::exp(-dot)));
       EXPECT_GE(row_confs[r], 0.0F);
       EXPECT_LE(row_confs[r], 1.0F);
+
+      // Target distribution: drafter proposes token 0. Target logits over a 32-element vocabulary
+      // have token 0 score proportional to dot, and competing tokens with logistic distractor max.
+      // Under greedy VerifyDraft, token 0 is accepted iff dot > distractor.
+      // By logistic CDF, P(dot > distractor) = sigmoid(dot) = row_confs[r].
+      std::vector<float> target_logits(32, -100.0F);
+      target_logits[0] = static_cast<float>(dot);
+      const float u = u01(rng);
+      const float distractor_max = std::log(u / (1.0F - u));
+      target_logits[1] = distractor_max;
+
+      const llmp::execution::SamplingKey key{.seed = static_cast<std::uint64_t>(trial * 100 + r),
+                                             .stream = 0,
+                                             .position = static_cast<std::uint32_t>(r)};
+      auto verdict =
+          llmp::execution::VerifyDraft(target_logits, /*draft=*/0, sampling_params, key, scratch);
+      ASSERT_TRUE(verdict.has_value());
+      target_accepts[r] = verdict->accepted;
     }
-    // Simulate accepted count based on first rejection
+
+    // Speculative sequential acceptance: count consecutive accepted tokens up to first rejection
     std::size_t accepted = 0;
-    std::uniform_real_distribution<float> u01(0.0F, 1.0F);
     for (std::size_t r = 0; r < 8; ++r) {
-      if (u01(rng) <= row_confs[r]) {
+      if (target_accepts[r]) {
         ++accepted;
       } else {
         break;
       }
     }
     calibration.Observe(row_confs, accepted);
+
+    // Monotonic draft admission: higher threshold admits fewer or equal drafts
+    std::uint32_t prev_admitted = 8;
+    for (float threshold = 0.1F; threshold <= 0.95F; threshold += 0.1F) {
+      std::uint32_t admitted = llmp::execution::AdmitDraftsByConfidence(row_confs, threshold);
+      EXPECT_LE(admitted, prev_admitted);
+      prev_admitted = admitted;
+    }
 
     // Verify ChooseConfidenceVerifyRows on this trial
     const std::vector<double> costs = {1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2, 2.4, 2.6};
@@ -378,6 +412,8 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadCalibratesOnRealWeights) {
   EXPECT_TRUE(std::isfinite(calibration.expected_calibration_error()));
   EXPECT_LE(calibration.expected_calibration_error(), 0.35);
   EXPECT_TRUE(std::isfinite(calibration.avg_confidence_error()));
+  EXPECT_TRUE(calibration.monotonic_non_decreasing());
+  EXPECT_LT(calibration.brier_score(), 0.25);
 }
 
 }  // namespace

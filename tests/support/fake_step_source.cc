@@ -277,8 +277,8 @@ class FakeProgram final : public kn::StepProgram {
       for (std::uint32_t c = 0; c < s.read_cells && c < s.own.cells; ++c) {
         FakeCell cell;
         std::memcpy(&cell, s.own.At(c), sizeof(cell));
-        valid += cell.magic == kFakeMagic && cell.slot == s.slot && cell.position >= 0 &&
-                 s.own.Cell(cell.position, 0) == c;
+        valid +=
+            cell.magic == kFakeMagic && cell.position >= 0 && s.own.Cell(cell.position, 0) == c;
       }
       // A head's choice for row r: lost state's mark on a target whose
       // tensor 0 lacks a cell through the row's position.

@@ -197,6 +197,8 @@ constexpr std::array kNemotronHParams = {
     FromKey("mamba", "state_size", "ssm.state_size", kInt),
     FromKey("mamba", "groups", "ssm.group_count", kInt),
     FromKey("mamba", "conv", "ssm.conv_kernel", kInt),
+    FromKey("mamba", "dt_min", "ssm.time_step_min", kReal, Transform::kNone, {}, true),
+    FromKey("mamba", "dt_max", "ssm.time_step_max", kReal, Transform::kNone, {}, true),
     ParamRule{.slot = "mamba",
               .param = "a_log",
               .type = kBool,
@@ -306,6 +308,8 @@ constexpr std::array kNemotronHKeyAliases = {
     KeyAlias{"layers_block_type", "layer_types"},
     keys::kLayerTypes,
     KeyAlias{"conv_kernel", "ssm.conv_kernel"},
+    KeyAlias{"time_step_min", "ssm.time_step_min"},
+    KeyAlias{"time_step_max", "ssm.time_step_max"},
     KeyAlias{"n_groups", "ssm.group_count"},
     KeyAlias{"mamba_head_dim", "ssm.head_dim"},
     KeyAlias{"mamba_num_heads", "ssm.time_step_rank"},
@@ -366,7 +370,7 @@ constexpr auto kNemotronHTensorAliases = Aliases(
     TensorAlias{"backbone.layers.{layer}.mixer.down_proj.weight", names::kFfnDown.gguf});
 
 constexpr auto kNemotronHAuxiliary = [] {
-  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 16> out{};
+  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 14> out{};
   std::ranges::copy(kNativeAuxiliary, out.begin());
   std::size_t next = kNativeAuxiliary.size();
   out[next++] = AuxiliaryNamespace{"chunk_size", "chunked linear attention configuration"};
@@ -382,8 +386,6 @@ constexpr auto kNemotronHAuxiliary = [] {
   out[next++] = AuxiliaryNamespace{"residual_in_fp32", "residual accumulation dtype"};
   out[next++] = AuxiliaryNamespace{"rope_theta", "rotary base for nope attention"};
   out[next++] = AuxiliaryNamespace{"time_step_floor", "mamba timestep clamp"};
-  out[next++] = AuxiliaryNamespace{"time_step_max", "mamba timestep clamp"};
-  out[next++] = AuxiliaryNamespace{"time_step_min", "mamba timestep clamp"};
   out[next++] = AuxiliaryNamespace{"use_mamba_kernels", "execution runtime kernel selection"};
   return out;
 }();

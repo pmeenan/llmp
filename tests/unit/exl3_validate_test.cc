@@ -578,4 +578,54 @@ TEST(Exl3ReconstructionTuning, PlannerFactsAreCompleteTypedAndOnTheApprovedPath)
                                                               : exl3::Output::kF32));
   }
 }
+
+TEST(Exl3ValidateTest, HalfBitWeightsAreRejectedFromIntegerRatePackedKernels) {
+  // 1. Variant equality includes half_bit
+  const exl3::Variant v_false{4, llmp::format::Codebook::kMcg, false};
+  const exl3::Variant v_true{4, llmp::format::Codebook::kMcg, true};
+  EXPECT_NE(v_false, v_true);
+  EXPECT_EQ(v_true, v_true);
+
+  // 2. RateCompiled & GemvRateCompiled return false for half_bit == true
+  for (const auto cb : {llmp::format::Codebook::kMcg, llmp::format::Codebook::k3Inst,
+                        llmp::format::Codebook::kMul1}) {
+    for (const int bits : exl3::kCompiledRates) {
+      EXPECT_FALSE(exl3::RateCompiled(cb, bits, true));
+      EXPECT_FALSE(exl3::GemvRateCompiled(cb, bits, true));
+    }
+  }
+
+  // 3. TrellisBytes includes 16 bytes per tile when half_bit == true
+  exl3::Weights w = Q();
+  EXPECT_EQ(exl3::TrellisBytes(w),
+            (896ULL / 16) * (896ULL / 16) * (32ULL * static_cast<std::uint64_t>(w.bits)));
+  w.half_bit = true;
+  EXPECT_EQ(exl3::TrellisBytes(w),
+            (896ULL / 16) * (896ULL / 16) * (32ULL * static_cast<std::uint64_t>(w.bits) + 16ULL));
+
+  // 4. CheckWeights rejects half_bit weights
+  EXPECT_FALSE(exl3::CheckWeights(w).has_value());
+  w.bits = 8;
+  EXPECT_FALSE(exl3::CheckWeights(w).has_value());
+
+  // 5. Gemv rejects half_bit weights
+  exl3::LinearOperands o_gemv = Packed(1);
+  o_gemv.weights.half_bit = true;
+  const exl3::GemvPlan gemv_plan{.config = 0, .blocks = 28};
+  EXPECT_FALSE(exl3::CheckGemv(o_gemv, gemv_plan, 96, kLocks).has_value());
+
+  // 6. Gemm rejects half_bit weights
+  exl3::LinearOperands o_gemm = Packed(16);
+  o_gemm.weights.half_bit = true;
+  const exl3::GemmPlan gemm_plan{.shape = 2, .blocks = 14};
+  EXPECT_FALSE(exl3::CheckGemm(o_gemm, gemm_plan, kCoresident, kLocks).has_value());
+
+  // 7. MultiGemm rejects half_bit weights and half_bit mismatches
+  const exl3::MultiGemmPlan multi_plan{.shape = 3, .blocks = 24, .concurrency = 2};
+  exl3::MultiLinearOperands o_multi = GateUp(1);
+  o_multi.first.half_bit = true;
+  EXPECT_FALSE(exl3::CheckMultiGemm(o_multi, multi_plan, kCoresident, kLocks).has_value());
+  o_multi.second.half_bit = true;
+  EXPECT_FALSE(exl3::CheckMultiGemm(o_multi, multi_plan, kCoresident, kLocks).has_value());
+}
 }  // namespace

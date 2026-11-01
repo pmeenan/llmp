@@ -30,7 +30,10 @@ CcClass UpstreamCcClass(int major, int minor) {
 // exl3_gemv_cfg(cc, size_m, size_k, size_n, K, cb, mode = 1,
 // narrow_coresident), line for line.
 int UpstreamGemvConfig(CcClass cc, int m, int k, int n, int bits, int codebook,
-                       int narrow_coresident) {
+                       int narrow_coresident, bool half_bit) {
+  if (half_bit) {
+    return -1;
+  }
   if (bits < 2 || bits > 4) {
     return -1;
   }
@@ -68,13 +71,14 @@ int UpstreamGemvConfig(CcClass cc, int m, int k, int n, int bits, int codebook,
 }
 
 std::optional<GemvPlan> UpstreamGemvPlan(CcClass cc, int m, int k, int n, int bits, int codebook,
-                                         int narrow_coresident, int wide_coresident) {
+                                         int narrow_coresident, int wide_coresident,
+                                         bool half_bit) {
   // exl3_gemv_try_launch's integer-rate checks, before the heuristic.
-  if (bits < 2 || bits > 4 || (bits != 4 && codebook == 0) || m > kGemvMaxRows || k % 128 != 0 ||
-      n % 128 != 0) {
+  if (half_bit || bits < 2 || bits > 4 || (bits != 4 && codebook == 0) || m > kGemvMaxRows ||
+      k % 128 != 0 || n % 128 != 0) {
     return std::nullopt;
   }
-  const int config = UpstreamGemvConfig(cc, m, k, n, bits, codebook, narrow_coresident);
+  const int config = UpstreamGemvConfig(cc, m, k, n, bits, codebook, narrow_coresident, half_bit);
   if (config < 0) {
     return std::nullopt;
   }

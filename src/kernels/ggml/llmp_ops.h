@@ -162,6 +162,8 @@ enum class LlmpOp : std::uint8_t {
   kDupUpAdd,
   kConv1x1,
   kConv2dStrided,
+  kSsmScan,
+  kGatedDeltaNetRect,
 };
 
 class LaunchContext;
@@ -532,6 +534,17 @@ std::expected<void, KernelFailure> CheckGdnStep(const ggml_tensor* node);
 class LaunchContext;
 std::expected<void, KernelFailure> RunGdnGates(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RunGdnStep(LaunchContext& launch, ggml_tensor* node);
+
+ggml_tensor* SsmScan(ggml_context* context, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
+                     ggml_tensor* g, ggml_tensor* beta, ggml_tensor* state);
+std::expected<void, KernelFailure> CheckSsmScan(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunSsmScan(LaunchContext& launch, ggml_tensor* node);
+
+ggml_tensor* GatedDeltaNetRect(ggml_context* context, ggml_tensor* q, ggml_tensor* k,
+                               ggml_tensor* v, ggml_tensor* g, ggml_tensor* beta,
+                               ggml_tensor* state);
+std::expected<void, KernelFailure> CheckGatedDeltaNetRect(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunGatedDeltaNetRect(LaunchContext& launch, ggml_tensor* node);
 
 // The routed experts over the CUTLASS layout (moe_layout.h), for
 // Qwen3.8's prefill and decode (llmp_moe.cu; the grouped GEMM is

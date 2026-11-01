@@ -832,7 +832,8 @@ LiveState::Status LiveState::Retain(PagedNode& node, std::span<const Range> rang
 
 LiveState::Status LiveState::Copy(PagedNode& node, const catalog::Closure& fence,
                                   std::uint32_t stream, void* host, std::span<const Range> ranges,
-                                  bool to_host, CopyRetirement* retirement) {
+                                  bool to_host, CopyRetirement* retirement,
+                                  const std::function<void()>& meanwhile) {
   if (retirement != nullptr) *retirement = CopyRetirement::kProven;
   if (auto finished = FinishPreparation(); !finished) return finished;
   if (!to_host) {
@@ -889,8 +890,8 @@ LiveState::Status LiveState::Copy(PagedNode& node, const catalog::Closure& fence
         }
         return sc::JobResult::kQueued;
       },
-      to_host ? "saving used conversation state" : "restoring used conversation state", stream, {},
-      &report);
+      to_host ? "saving used conversation state" : "restoring used conversation state", stream,
+      meanwhile, &report);
   // Refused before anything was submitted, or a failure whose fence was
   // seen: nothing can reach the buffer any more, which stays the caller's.
   // Otherwise the node quarantines it until a fence of this stream.

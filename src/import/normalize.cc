@@ -1266,6 +1266,13 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     const auto count = list ? list->size() : reals->size();
     const bool per_layer =
         spec::MatchesCanonicalKey(m, m.layer_flags_key, key->canonical) ||
+        spec::MatchesCanonicalKey(m, m.layer_type_key, key->canonical) ||
+        spec::MatchesCanonicalKey(m, "moe_layer_freq", key->canonical) ||
+        std::ranges::any_of(m.slots,
+                            [&](const auto& slot) {
+                              return !slot.count_key.empty() &&
+                                     spec::MatchesCanonicalKey(m, slot.count_key, key->canonical);
+                            }) ||
         std::ranges::any_of(m.params, [&](const auto& p) {
           return spec::MatchesCanonicalKey(m, p.key, key->canonical) && p.per_layer;
         });
@@ -1431,9 +1438,17 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
   for (const auto& slot : m.slots) {
     if (!slot.count_key.empty()) {
       const auto* v = value_for(slot.count_key);
-      const auto* count = v ? std::get_if<std::int64_t>(v) : nullptr;
-      if (!count || *count < 0 || static_cast<std::uint64_t>(*count) > layers)
-        return Bad("source component count exceeds its layer domain");
+      if (!v) v = value_for("moe_layer_freq");
+      if (v) {
+        if (const auto* is = std::get_if<std::vector<std::int64_t>>(v)) {
+          if (is->size() != layers)
+            return Bad("source component count table does not match layers");
+        } else {
+          const auto* count = std::get_if<std::int64_t>(v);
+          if (!count || *count < 0 || static_cast<std::uint64_t>(*count) > layers)
+            return Bad("source component count exceeds its layer domain");
+        }
+      }
     }
     C = a.Add(C, slot.site == spec::Site::kLayer || slot.per_layer ? layers : 1);
   }
@@ -2102,6 +2117,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
                 : components::ValidateSpec(model, plan.canonical_.tensors,
                                            components::ValidationPurpose::kImport);
     if (!valid) {
+      std::puts(valid.error().c_str());
       return Bad("normalized tensors do not satisfy their components");
     }
     return {};

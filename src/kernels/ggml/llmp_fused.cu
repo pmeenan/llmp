@@ -328,34 +328,40 @@ __global__ void MoeCombineKernel(const float4* __restrict__ down,
 // __restrict__: llmp.gdn.step passes the same state for both (each warp
 // reads its columns into registers before any is written, and writes only
 // its own).
-template <int kColumns>
+template <int kColumns, int kSk = 128, bool kSsd = false>
 __global__ void __launch_bounds__(128)
     GdnColumnsKernel(const float* __restrict__ q, const float* __restrict__ k,
                      const float* __restrict__ v, const float* __restrict__ g,
                      const float* __restrict__ beta, const float* state_in, float* __restrict__ dst,
-                     float* state_out, int heads, int qk_heads, int tokens, std::int64_t sq1,
-                     std::int64_t sq2, std::int64_t sv1, std::int64_t sv2, std::int64_t sb1,
-                     std::int64_t sb2, float scale) {
+                     float* state_out, int heads, int qk_heads, int tokens, int sv,
+                     std::int64_t sq1, std::int64_t sq2, std::int64_t sv1, std::int64_t sv2,
+                     std::int64_t sb1, std::int64_t sb2, float scale) {
   // A programmatic dependent after it (the next product) may launch now and
   // fetch its weights; it waits for this kernel before reading its output.
   ggml_cuda_pdl_lc();
-  constexpr int kS = 128;
-  constexpr int kRows = kS / 32;
+  constexpr int kRows = kSk / 32;
   const int lane = static_cast<int>(threadIdx.x);
   const int h = static_cast<int>(blockIdx.x);
   const int col0 =
       ((static_cast<int>(blockIdx.y) * blockDim.y) + static_cast<int>(threadIdx.y)) * kColumns;
   const int hq = h % qk_heads;
   float s[kColumns][kRows];
-  const float* s0 = state_in + (static_cast<std::int64_t>(h) * kS * kS);
+  const float* s0 = state_in + (static_cast<std::int64_t>(h) * kSk * sv);
 #pragma unroll
   for (int c = 0; c < kColumns; ++c) {
+    if (col0 + c < sv) {
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-      s[c][r] = s0[(static_cast<std::int64_t>(col0 + c) * kS) + (r * 32) + lane];
+      for (int r = 0; r < kRows; ++r) {
+        s[c][r] = s0[(static_cast<std::int64_t>(col0 + c) * kSk) + (r * 32) + lane];
+      }
+    } else {
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        s[c][r] = 0.0f;
+      }
     }
   }
-  float* attn = dst + (static_cast<std::int64_t>(h) * kS);
+  float* attn = dst + (static_cast<std::int64_t>(h) * sv);
   // Each token's inputs are loaded a token ahead, so that the loads' latency
   // overlaps the previous token's arithmetic.
   float kn[kRows];
@@ -377,7 +383,7 @@ __global__ void __launch_bounds__(128)
     }
 #pragma unroll
     for (int c = 0; c < kColumns; ++c) {
-      vn[c] = vt[col0 + c];
+      vn[c] = (col0 + c < sv) ? vt[col0 + c] : 0.0f;
     }
   };
   if (tokens > 0) {
@@ -401,34 +407,50 @@ __global__ void __launch_bounds__(128)
     if (t + 1 < tokens) {
       load(t + 1);
     }
-    float kv[kColumns];
-#pragma unroll
-    for (int c = 0; c < kColumns; ++c) {
-      kv[c] = fmaf(kr[0], s[c][0], 0.0f);
-#pragma unroll
-      for (int r = 1; r < kRows; ++r) {
-        kv[c] = fmaf(kr[r], s[c][r], kv[c]);
-      }
-    }
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
+    float at[kColumns];
+    if constexpr (kSsd) {
 #pragma unroll
       for (int c = 0; c < kColumns; ++c) {
-        kv[c] = __fadd_rn(kv[c], __shfl_xor_sync(0xffffffffu, kv[c], offset, 32));
+        const float delta = __fmul_rn(beta_t, vr[c]);
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+          s[c][r] = fmaf(g_t, s[c][r], __fmul_rn(kr[r], delta));
+        }
+        at[c] = fmaf(qr[0], s[c][0], 0.0f);
+#pragma unroll
+        for (int r = 1; r < kRows; ++r) {
+          at[c] = fmaf(qr[r], s[c][r], at[c]);
+        }
       }
-    }
-    float at[kColumns];
+    } else {
+      float kv[kColumns];
 #pragma unroll
-    for (int c = 0; c < kColumns; ++c) {
-      const float delta = __fmul_rn(beta_t, fmaf(-g_t, kv[c], vr[c]));
+      for (int c = 0; c < kColumns; ++c) {
+        kv[c] = fmaf(kr[0], s[c][0], 0.0f);
 #pragma unroll
-      for (int r = 0; r < kRows; ++r) {
-        s[c][r] = fmaf(g_t, s[c][r], __fmul_rn(kr[r], delta));
+        for (int r = 1; r < kRows; ++r) {
+          kv[c] = fmaf(kr[r], s[c][r], kv[c]);
+        }
       }
-      at[c] = fmaf(qr[0], s[c][0], 0.0f);
 #pragma unroll
-      for (int r = 1; r < kRows; ++r) {
-        at[c] = fmaf(qr[r], s[c][r], at[c]);
+      for (int offset = 16; offset > 0; offset >>= 1) {
+#pragma unroll
+        for (int c = 0; c < kColumns; ++c) {
+          kv[c] = __fadd_rn(kv[c], __shfl_xor_sync(0xffffffffu, kv[c], offset, 32));
+        }
+      }
+#pragma unroll
+      for (int c = 0; c < kColumns; ++c) {
+        const float delta = __fmul_rn(beta_t, fmaf(-g_t, kv[c], vr[c]));
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+          s[c][r] = fmaf(g_t, s[c][r], __fmul_rn(kr[r], delta));
+        }
+        at[c] = fmaf(qr[0], s[c][0], 0.0f);
+#pragma unroll
+        for (int r = 1; r < kRows; ++r) {
+          at[c] = fmaf(qr[r], s[c][r], at[c]);
+        }
       }
     }
 #pragma unroll
@@ -441,21 +463,127 @@ __global__ void __launch_bounds__(128)
     if (lane == 0) {
 #pragma unroll
       for (int c = 0; c < kColumns; ++c) {
-        attn[col0 + c] = __fmul_rn(at[c], scale);
+        if (col0 + c < sv) {
+          attn[col0 + c] = __fmul_rn(at[c], scale);
+        }
       }
     }
-    attn += static_cast<std::int64_t>(kS) * heads;
+    attn += static_cast<std::int64_t>(sv) * heads;
   }
   if (state_out == nullptr) {
     return;  // a verify's step: its state is the commit's to write
   }
-  float* s1 = state_out + (static_cast<std::int64_t>(h) * kS * kS);
+  float* s1 = state_out + (static_cast<std::int64_t>(h) * kSk * sv);
 #pragma unroll
   for (int c = 0; c < kColumns; ++c) {
+    if (col0 + c < sv) {
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-      s1[(static_cast<std::int64_t>(col0 + c) * kS) + (r * 32) + lane] = s[c][r];
+      for (int r = 0; r < kRows; ++r) {
+        s1[(static_cast<std::int64_t>(col0 + c) * kSk) + (r * 32) + lane] = s[c][r];
+      }
     }
+  }
+}
+
+template <bool kSsd>
+__global__ void SsmScanFallbackKernel(const float* __restrict__ q, const float* __restrict__ k,
+                                      const float* __restrict__ v, const float* __restrict__ g,
+                                      const float* __restrict__ beta, const float* state_in,
+                                      float* __restrict__ dst, float* state_out, int heads,
+                                      int qk_heads, int tokens, int sk, int sv, std::int64_t sq1,
+                                      std::int64_t sq2, std::int64_t sv1, std::int64_t sv2,
+                                      std::int64_t sb1, std::int64_t sb2, float scale) {
+  const int h = static_cast<int>(blockIdx.x);
+  if (h >= heads) return;
+  const int c = static_cast<int>(threadIdx.x);
+  const int hq = h % qk_heads;
+  float s[32];
+  if (c < sv) {
+    const float* s0 = state_in + (static_cast<std::int64_t>(h) * sk * sv);
+    for (int i = 0; i < sk && i < 32; ++i) {
+      s[i] = s0[(static_cast<std::int64_t>(c) * sk) + i];
+    }
+  }
+  for (int t = 0; t < tokens; ++t) {
+    const float* qt = q + (t * sq2) + (hq * sq1);
+    const float* kt = k + (t * sq2) + (hq * sq1);
+    const float* vt = v + (t * sv2) + (h * sv1);
+    const std::int64_t gb = (t * sb2) + (h * sb1);
+    const float beta_t = beta[gb];
+    const float g_t = expf(g[gb]);
+    if (c < sv) {
+      if constexpr (kSsd) {
+        const float delta = beta_t * vt[c];
+        float at = 0.0f;
+        for (int i = 0; i < sk && i < 32; ++i) {
+          s[i] = g_t * s[i] + kt[i] * delta;
+          at += qt[i] * s[i];
+        }
+        dst[(static_cast<std::int64_t>(t) * heads * sv) + (static_cast<std::int64_t>(h) * sv) + c] =
+            at * scale;
+      } else {
+        float kv = 0.0f;
+        for (int i = 0; i < sk && i < 32; ++i) {
+          kv += s[i] * kt[i];
+        }
+        const float delta = beta_t * (vt[c] - g_t * kv);
+        float at = 0.0f;
+        for (int i = 0; i < sk && i < 32; ++i) {
+          s[i] = g_t * s[i] + kt[i] * delta;
+          at += qt[i] * s[i];
+        }
+        dst[(static_cast<std::int64_t>(t) * heads * sv) + (static_cast<std::int64_t>(h) * sv) + c] =
+            at * scale;
+      }
+    }
+  }
+  if (state_out != nullptr && c < sv) {
+    float* s1 = state_out + (static_cast<std::int64_t>(h) * sk * sv);
+    for (int i = 0; i < sk && i < 32; ++i) {
+      s1[(static_cast<std::int64_t>(c) * sk) + i] = s[i];
+    }
+  }
+}
+
+template <bool kSsd>
+void LaunchScanKernel(cudaStream_t stream, const float* q, const float* k, const float* v,
+                      const float* g, const float* beta, const float* state_in, float* dst,
+                      float* state_out, int heads, int qk_heads, int tokens, int sk, int sv,
+                      std::int64_t sq1, std::int64_t sq2, std::int64_t sv1, std::int64_t sv2,
+                      std::int64_t sb1, std::int64_t sb2, float scale) {
+  if (sk == 32) {
+    const dim3 block(32, 4);
+    const dim3 grid(static_cast<unsigned>(heads),
+                    static_cast<unsigned>((sv + 4 * kGdnColumns - 1) / (4 * kGdnColumns)));
+    GdnColumnsKernel<kGdnColumns, 32, kSsd>
+        <<<grid, block, 0, stream>>>(q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads,
+                                     tokens, sv, sq1, sq2, sv1, sv2, sb1, sb2, scale);
+  } else if (sk == 64) {
+    const dim3 block(32, 4);
+    const dim3 grid(static_cast<unsigned>(heads),
+                    static_cast<unsigned>((sv + 4 * kGdnColumns - 1) / (4 * kGdnColumns)));
+    GdnColumnsKernel<kGdnColumns, 64, kSsd>
+        <<<grid, block, 0, stream>>>(q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads,
+                                     tokens, sv, sq1, sq2, sv1, sv2, sb1, sb2, scale);
+  } else if (sk == 128) {
+    const dim3 block(32, 4);
+    const dim3 grid(static_cast<unsigned>(heads),
+                    static_cast<unsigned>((sv + 4 * kGdnColumns - 1) / (4 * kGdnColumns)));
+    GdnColumnsKernel<kGdnColumns, 128, kSsd>
+        <<<grid, block, 0, stream>>>(q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads,
+                                     tokens, sv, sq1, sq2, sv1, sv2, sb1, sb2, scale);
+  } else if (sk == 256) {
+    const dim3 block(32, 4);
+    const dim3 grid(static_cast<unsigned>(heads),
+                    static_cast<unsigned>((sv + 4 * kGdnColumns - 1) / (4 * kGdnColumns)));
+    GdnColumnsKernel<kGdnColumns, 256, kSsd>
+        <<<grid, block, 0, stream>>>(q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads,
+                                     tokens, sv, sq1, sq2, sv1, sv2, sb1, sb2, scale);
+  } else if (sk <= 32) {
+    const unsigned threads = static_cast<unsigned>(std::max(32, sv));
+    SsmScanFallbackKernel<kSsd><<<static_cast<unsigned>(heads), threads, 0, stream>>>(
+        q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads, tokens, sk, sv, sq1, sq2, sv1,
+        sv2, sb1, sb2, scale);
   }
 }
 
@@ -1731,13 +1859,13 @@ std::expected<void, KernelFailure> RunGatedDeltaNetColumns(LaunchContext& launch
     auto* dst = static_cast<float*>(node->data);
     const dim3 block(32, 4);
     const dim3 grid(static_cast<unsigned>(heads), kS / (4 * kGdnColumns));
-    GdnColumnsKernel<kGdnColumns><<<grid, block, 0, context.stream()>>>(
+    GdnColumnsKernel<kGdnColumns, 128, false><<<grid, block, 0, context.stream()>>>(
         static_cast<const float*>(q->data), static_cast<const float*>(node->src[1]->data),
         static_cast<const float*>(v->data), static_cast<const float*>(node->src[3]->data),
         static_cast<const float*>(beta->data), static_cast<const float*>(node->src[5]->data), dst,
         dst + (static_cast<std::int64_t>(kS) * heads * tokens), heads, static_cast<int>(q->ne[1]),
-        tokens, f(q->nb[1]), f(q->nb[2]), f(v->nb[1]), f(v->nb[2]), f(beta->nb[1]), f(beta->nb[2]),
-        1.0f / sqrtf(static_cast<float>(kS)));
+        tokens, kS, f(q->nb[1]), f(q->nb[2]), f(v->nb[1]), f(v->nb[2]), f(beta->nb[1]),
+        f(beta->nb[2]), 1.0f / sqrtf(static_cast<float>(kS)));
   });
 }
 
@@ -1779,12 +1907,66 @@ std::expected<void, KernelFailure> RunGdnStep(LaunchContext& launch, ggml_tensor
     float* state_out = LlmpOpInt(node, 0) == 1 ? nullptr : state;
     const dim3 block(32, 4);
     const dim3 grid(static_cast<unsigned>(heads), kS / (4 * kGdnColumns));
-    GdnColumnsKernel<kGdnColumns><<<grid, block, 0, context.stream()>>>(
+    GdnColumnsKernel<kGdnColumns, 128, false><<<grid, block, 0, context.stream()>>>(
         static_cast<const float*>(q->data), static_cast<const float*>(node->src[1]->data),
         static_cast<const float*>(v->data), static_cast<const float*>(node->src[3]->data),
         static_cast<const float*>(beta->data), state, static_cast<float*>(node->data), state_out,
-        heads, static_cast<int>(q->ne[1]), tokens, f(q->nb[1]), f(q->nb[2]), f(v->nb[1]),
+        heads, static_cast<int>(q->ne[1]), tokens, kS, f(q->nb[1]), f(q->nb[2]), f(v->nb[1]),
         f(v->nb[2]), f(beta->nb[1]), f(beta->nb[2]), 1.0f / sqrtf(static_cast<float>(kS)));
+  });
+}
+
+std::expected<void, KernelFailure> RunSsmScan(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckSsmScan(node); !checked) {
+    return checked;
+  }
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* q = node->src[0];
+    const ggml_tensor* v = node->src[2];
+    const ggml_tensor* beta = node->src[4];
+    const int sk = static_cast<int>(q->ne[0]);
+    const int sv = static_cast<int>(v->ne[0]);
+    const int heads = static_cast<int>(v->ne[1]);
+    const int tokens = static_cast<int>(v->ne[2]);
+    const auto f = [](std::size_t bytes) {
+      return static_cast<std::int64_t>(bytes / sizeof(float));
+    };
+    auto* dst = static_cast<float*>(node->data);
+    float* state_out = dst + (static_cast<std::int64_t>(sv) * heads * tokens);
+    LaunchScanKernel<true>(
+        context.stream(), static_cast<const float*>(q->data),
+        static_cast<const float*>(node->src[1]->data), static_cast<const float*>(v->data),
+        static_cast<const float*>(node->src[3]->data), static_cast<const float*>(beta->data),
+        static_cast<const float*>(node->src[5]->data), dst, state_out, heads,
+        static_cast<int>(q->ne[1]), tokens, sk, sv, f(q->nb[1]), f(q->nb[2]), f(v->nb[1]),
+        f(v->nb[2]), f(beta->nb[1]), f(beta->nb[2]), 1.0f);
+  });
+}
+
+std::expected<void, KernelFailure> RunGatedDeltaNetRect(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckGatedDeltaNetRect(node); !checked) {
+    return checked;
+  }
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    const ggml_tensor* q = node->src[0];
+    const ggml_tensor* v = node->src[2];
+    const ggml_tensor* beta = node->src[4];
+    const int sk = static_cast<int>(q->ne[0]);
+    const int sv = static_cast<int>(v->ne[0]);
+    const int heads = static_cast<int>(v->ne[1]);
+    const int tokens = static_cast<int>(v->ne[2]);
+    const auto f = [](std::size_t bytes) {
+      return static_cast<std::int64_t>(bytes / sizeof(float));
+    };
+    auto* dst = static_cast<float*>(node->data);
+    float* state_out = dst + (static_cast<std::int64_t>(sv) * heads * tokens);
+    LaunchScanKernel<false>(
+        context.stream(), static_cast<const float*>(q->data),
+        static_cast<const float*>(node->src[1]->data), static_cast<const float*>(v->data),
+        static_cast<const float*>(node->src[3]->data), static_cast<const float*>(beta->data),
+        static_cast<const float*>(node->src[5]->data), dst, state_out, heads,
+        static_cast<int>(q->ne[1]), tokens, sk, sv, f(q->nb[1]), f(q->nb[2]), f(v->nb[1]),
+        f(v->nb[2]), f(beta->nb[1]), f(beta->nb[2]), 1.0f / sqrtf(static_cast<float>(sk)));
   });
 }
 

@@ -1605,7 +1605,8 @@ void InferenceCache::Reset() {
     generation_ = 1;
   }
   while (oldest_) EraseOldest(false);
-  stats_.bytes = ControlBytes();
+  const auto bucket_bytes = buckets_ ? (bucket_count_ * sizeof(Entry*) + kAllocation) : 0;
+  stats_.bytes = ControlBytes() + bucket_bytes;
   stats_.entries = 0;
   stats_.hits = 0;
   stats_.misses = 0;
@@ -1617,6 +1618,13 @@ void InferenceCache::SetBudget(std::uint64_t limit) {
   stats_.byte_limit = limit;
   while ((stats_.entries >= kMaxEntries || (stats_.bytes > limit_ && oldest_))) {
     EraseOldest(true);
+  }
+  if (stats_.bytes > limit_) {
+    buckets_.reset();
+    bucket_count_ = 0;
+    oldest_ = nullptr;
+    newest_ = nullptr;
+    stats_.bytes = limit_ < ControlBytes() ? 0 : ControlBytes();
   }
 }
 
@@ -1636,10 +1644,12 @@ std::expected<Inferred, VerifyError> InferenceCache::Infer(const detail::FusedQu
     Rehash(2 * bucket_count_);
   }
   const auto entry_bytes = EntryBytes();
-  while ((stats_.entries >= kMaxEntries || limit_ - stats_.bytes < entry_bytes) && oldest_) {
+  while ((stats_.entries >= kMaxEntries || stats_.bytes >= limit_ ||
+          limit_ - stats_.bytes < entry_bytes) &&
+         oldest_) {
     EraseOldest(true);
   }
-  if (limit_ - stats_.bytes < entry_bytes) return result;
+  if (stats_.bytes >= limit_ || limit_ - stats_.bytes < entry_bytes) return result;
   auto* entry = new (std::nothrow) Entry{query, *result, hash, generation_};
   if (!entry) return result;
   const auto bucket = hash % bucket_count_;
@@ -1698,7 +1708,9 @@ void InferenceCache::EraseOldest(bool eviction) {
 void InferenceCache::Rehash(std::size_t count) {
   if (count > (UINT64_MAX - kAllocation) / sizeof(Entry*)) return;
   const auto bytes = count * sizeof(Entry*) + kAllocation;
-  if (bytes > limit_ - stats_.bytes || EntryBytes() > limit_ - stats_.bytes - bytes) return;
+  if (stats_.bytes >= limit_ || bytes > limit_ - stats_.bytes ||
+      EntryBytes() > limit_ - stats_.bytes - bytes)
+    return;
   std::unique_ptr<Entry*[]> next(new (std::nothrow) Entry* [count] {});
   if (!next) return;
   AddBytes(bytes);

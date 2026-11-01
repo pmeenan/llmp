@@ -39,14 +39,15 @@ inline constexpr int kCodebookMcg = 1;
 // the configuration (0 narrow, 1 wide). `narrow_coresident` is how many
 // blocks of the narrow kernel fit at once.
 int UpstreamGemvConfig(CcClass cc, int m, int k, int n, int bits, int codebook,
-                       int narrow_coresident);
+                       int narrow_coresident, bool half_bit = false);
 
 // The GEMV launch upstream's exl3_gemm makes for an unforced call
 // (force_shape_idx and force_num_sms both unset) with suh, a_had and svh,
 // or nothing where it launches the GEMM kernel instead: the configuration,
 // and the grid min(n / columns, co-resident blocks of that kernel).
 std::optional<GemvPlan> UpstreamGemvPlan(CcClass cc, int m, int k, int n, int bits, int codebook,
-                                         int narrow_coresident, int wide_coresident);
+                                         int narrow_coresident, int wide_coresident,
+                                         bool half_bit = false);
 
 }  // namespace llmp::kernels::exl3
 

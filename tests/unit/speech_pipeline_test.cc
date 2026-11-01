@@ -324,26 +324,64 @@ TEST(SpeechPipelineTest, VoiceCacheClonedDeterministicAndCached) {
     pcm[i] = static_cast<float>(std::sin(static_cast<double>(i) * 0.05));
   }
 
+  // Refuses without configured speaker encoder
+  auto unconfigured = cache.GetOrComputeClonedVoice(pcm, 24000, "Reference prompt", 1024);
+  EXPECT_FALSE(unconfigured.has_value());
+  EXPECT_NE(unconfigured.error().find("voice cloning requires a configured speaker encoder"),
+            std::string::npos);
+
+  // Configure deterministic test encoders
+  cache.SetEncoders(
+      [](std::span<const float> ref_pcm, std::uint32_t srate,
+         std::uint32_t dim) -> std::expected<std::vector<float>, std::string> {
+        std::vector<float> emb(dim, 0.0f);
+        float sum = 0.0f;
+        for (float x : ref_pcm) sum += std::abs(x);
+        for (std::size_t i = 0; i < dim; ++i) {
+          emb[i] = (sum + static_cast<float>(srate)) / static_cast<float>(dim);
+        }
+        return emb;
+      },
+      [](std::span<const float>, std::uint32_t,
+         std::uint32_t) -> std::expected<std::vector<std::int32_t>, std::string> {
+        return std::vector<std::int32_t>{1, 2, 3, 4};
+      });
+
   // First call computes and caches
   const auto c1 = cache.GetOrComputeClonedVoice(pcm, 24000, "Reference prompt", 1024);
-  EXPECT_TRUE(c1.voice_id.starts_with("cloned_"));
-  EXPECT_EQ(c1.speaker_embedding.size(), 1024U);
-  EXPECT_FALSE(c1.reference_codec_frames.empty());
-  EXPECT_EQ(c1.reference_text, "Reference prompt");
-
-  // Check embedding L2 norm is ~1.0
-  float norm_sq = 0.0f;
-  for (float v : c1.speaker_embedding) norm_sq += v * v;
-  EXPECT_NEAR(norm_sq, 1.0f, 1e-4f);
+  ASSERT_TRUE(c1.has_value());
+  EXPECT_TRUE(c1->voice_id.starts_with("cloned_"));
+  EXPECT_EQ(c1->speaker_embedding.size(), 1024U);
+  EXPECT_EQ(c1->reference_codec_frames.size(), 4U);
+  EXPECT_EQ(c1->reference_text, "Reference prompt");
 
   // Second call with same parameters hits cache
   const auto c2 = cache.GetOrComputeClonedVoice(pcm, 24000, "Reference prompt", 1024);
-  EXPECT_EQ(c1.voice_id, c2.voice_id);
-  EXPECT_EQ(c1.speaker_embedding, c2.speaker_embedding);
+  ASSERT_TRUE(c2.has_value());
+  EXPECT_EQ(c1->voice_id, c2->voice_id);
+  EXPECT_EQ(c1->speaker_embedding, c2->speaker_embedding);
 
-  // Different text yields different voice
+  // Different sample rate yields distinct cache key
+  const auto c_srate = cache.GetOrComputeClonedVoice(pcm, 16000, "Reference prompt", 1024);
+  ASSERT_TRUE(c_srate.has_value());
+  EXPECT_NE(c1->voice_id, c_srate->voice_id);
+
+  // Different embedding dimension yields distinct cache key
+  const auto c_dim = cache.GetOrComputeClonedVoice(pcm, 24000, "Reference prompt", 512);
+  ASSERT_TRUE(c_dim.has_value());
+  EXPECT_NE(c1->voice_id, c_dim->voice_id);
+  EXPECT_EQ(c_dim->speaker_embedding.size(), 512U);
+
+  // Different text yields distinct cache key
   const auto c3 = cache.GetOrComputeClonedVoice(pcm, 24000, "Different text", 1024);
-  EXPECT_NE(c1.voice_id, c3.voice_id);
+  ASSERT_TRUE(c3.has_value());
+  EXPECT_NE(c1->voice_id, c3->voice_id);
+
+  // PutVoice registers voice
+  CachedVoiceEntry custom;
+  custom.voice_id = "custom_voice";
+  cache.PutVoice(custom);
+  EXPECT_TRUE(cache.FindVoice("custom_voice").has_value());
 }
 
 // ============================================================================

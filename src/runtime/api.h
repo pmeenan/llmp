@@ -387,10 +387,12 @@ class VideoJobStore {
   std::expected<VideoJobStatus, Error> CreateJob(const VideoJobRequest& req,
                                                  std::int64_t now_epoch_s,
                                                  std::int64_t ttl_s = 3600);
+  bool StartJob(std::string_view job_id, std::int64_t now_epoch_s);
   bool CompleteJob(std::string_view job_id, std::vector<std::byte> mp4_bytes,
                    std::int64_t now_epoch_s);
   bool FailJob(std::string_view job_id, std::string_view error_message, std::int64_t now_epoch_s);
   std::optional<VideoJobStatus> GetJob(std::string_view job_id, std::int64_t now_epoch_s);
+  std::optional<VideoJobRequest> GetJobRequest(std::string_view job_id) const;
   std::optional<std::vector<std::byte>> TakeJobContent(std::string_view job_id,
                                                        std::int64_t now_epoch_s);
   bool DeleteJob(std::string_view job_id);
@@ -398,6 +400,7 @@ class VideoJobStore {
  private:
   struct Entry {
     VideoJobStatus status;
+    VideoJobRequest request;
     std::optional<std::vector<std::byte>> content;
   };
   void ExpireBeforeLocked(std::int64_t now_epoch_s);
@@ -411,12 +414,26 @@ std::string Base64Encode(std::span<const std::uint8_t> data);
 std::optional<std::vector<std::uint8_t>> Base64Decode(std::string_view input);
 
 std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(
-    std::string_view body, bool is_edit = false, std::uint32_t granule = 16,
-    std::uint32_t max_side = 2048, std::uint32_t max_pixels = 2048U * 2048U);
-std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
-    std::string_view body, bool is_img2img, std::string_view default_model = {},
+    std::string_view body, RequestMemory* memory = nullptr, bool is_edit = false,
     std::uint32_t granule = 16, std::uint32_t max_side = 2048,
     std::uint32_t max_pixels = 2048U * 2048U);
+inline std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(
+    std::string_view body, bool is_edit, std::uint32_t granule = 16, std::uint32_t max_side = 2048,
+    std::uint32_t max_pixels = 2048U * 2048U) {
+  return ParseImageGenerationRequest(body, nullptr, is_edit, granule, max_side, max_pixels);
+}
+
+std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
+    std::string_view body, RequestMemory* memory = nullptr, bool is_img2img = false,
+    std::string_view default_model = {}, std::uint32_t granule = 16, std::uint32_t max_side = 2048,
+    std::uint32_t max_pixels = 2048U * 2048U);
+inline std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
+    std::string_view body, bool is_img2img, std::string_view default_model = {},
+    std::uint32_t granule = 16, std::uint32_t max_side = 2048,
+    std::uint32_t max_pixels = 2048U * 2048U) {
+  return ParseSdWebUiRequest(body, nullptr, is_img2img, default_model, granule, max_side,
+                             max_pixels);
+}
 std::expected<std::string, Error> EncodeImageAsBase64Png(std::span<const std::uint8_t> pixels,
                                                          std::uint32_t width, std::uint32_t height,
                                                          std::uint32_t channels = 3);
@@ -465,21 +482,32 @@ struct AudioTranscriptionResult {
 };
 
 std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
-    std::string_view body, std::string_view content_type = "application/json");
+    std::string_view body, RequestMemory* memory = nullptr,
+    std::string_view content_type = "application/json");
+inline std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
+    std::string_view body, std::string_view content_type) {
+  return ParseAudioTranscriptionRequest(body, nullptr, content_type);
+}
 std::pair<std::string, std::string> FormatAudioTranscriptionResponse(
     const AudioTranscriptionRequest& req, const AudioTranscriptionResult& res);
 
-std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_view body);
+std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_view body,
+                                                                 RequestMemory* memory = nullptr);
 std::expected<std::vector<std::uint8_t>, Error> EncodeAudioSpeechWav(
     std::span<const float> samples_24khz, std::uint32_t sample_rate = 24000);
 
-std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body);
+std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body,
+                                                           RequestMemory* memory = nullptr);
 std::string FormatVideoJobStatus(const VideoJobStatus& status);
 
 std::uint64_t RequestBytes(const ImageGenerationRequest& request);
 std::uint64_t RequestBytes(const AudioTranscriptionRequest& request);
 std::uint64_t RequestBytes(const AudioSpeechRequest& request);
 std::uint64_t RequestBytes(const VideoJobRequest& request);
+
+bool PayParser(RequestMemory* memory, MemoryCharge& charge, std::uint64_t bytes);
+Error MemoryLimitError(
+    std::string message = "request exceeds the server's parsed-request memory limit");
 
 // The refusal for a charge of `bytes` that `memory` could not take: a 413
 // when it is more than the whole pool, a 503 (retry) otherwise; `what`

@@ -170,11 +170,14 @@ std::expected<void, KernelFailure> CheckSliceBounds(int slices, int blocks) {
 
 }  // namespace
 
-bool RateCompiled(format::Codebook codebook, int bits) {
-  return std::ranges::contains(kCompiledVariants, Variant{bits, codebook});
+bool RateCompiled(format::Codebook codebook, int bits, bool half_bit) {
+  return std::ranges::contains(kCompiledVariants, Variant{bits, codebook, half_bit});
 }
-bool GemvRateCompiled(format::Codebook codebook, int bits) {
-  return std::ranges::contains(kGemvVariants, Variant{bits, codebook});
+bool GemvRateCompiled(format::Codebook codebook, int bits, bool half_bit) {
+  if (half_bit) {
+    return false;
+  }
+  return std::ranges::contains(kGemvVariants, Variant{bits, codebook, false});
 }
 int UpstreamCodebook(format::Codebook codebook) {
   switch (codebook) {
@@ -196,14 +199,17 @@ std::uint64_t TrellisBytes(const Weights& w) {
   if (w.k < 0 || w.n < 0 || w.bits < 0) {
     return 0;
   }
-  return static_cast<std::uint64_t>(w.k / 16) * static_cast<std::uint64_t>(w.n / 16) * 16 *
-         static_cast<std::uint64_t>(w.bits) * 2;
+  return static_cast<std::uint64_t>(w.k / 16) * static_cast<std::uint64_t>(w.n / 16) *
+         (32ULL * static_cast<std::uint64_t>(w.bits) + (w.half_bit ? 16ULL : 0ULL));
 }
 
 std::expected<void, KernelFailure> CheckWeights(const Weights& w) {
-  if (!RateCompiled(w.codebook, w.bits)) {
-    return Rejected(std::format("codebook {} K = {}: no compiled EXL3 kernel",
-                                UpstreamCodebook(w.codebook), w.bits));
+  if (w.half_bit && (w.bits < 1 || w.bits > 7)) {
+    return Rejected(std::format("half-bit EXL3 requires K = 1..7 (got {})", w.bits));
+  }
+  if (!RateCompiled(w.codebook, w.bits, w.half_bit)) {
+    return Rejected(std::format("codebook {} K = {}{}: no compiled EXL3 kernel",
+                                UpstreamCodebook(w.codebook), w.bits, w.half_bit ? ".5" : ""));
   }
   for (const auto& [name, value] : {std::pair{"k", w.k}, std::pair{"n", w.n}}) {
     if (value < kHadamardBlock || value > kMaxDimension || value % kHadamardBlock != 0) {
@@ -255,9 +261,10 @@ std::expected<void, KernelFailure> CheckGemv(const LinearOperands& o, const Gemv
   if (auto linear = CheckLinear(o, locks); !linear) {
     return linear;
   }
-  if (!GemvRateCompiled(o.weights.codebook, o.weights.bits)) {
-    return Rejected(std::format("no GEMV for codebook {} K = {}",
-                                UpstreamCodebook(o.weights.codebook), o.weights.bits));
+  if (!GemvRateCompiled(o.weights.codebook, o.weights.bits, o.weights.half_bit)) {
+    return Rejected(std::format("no GEMV for codebook {} K = {}{}",
+                                UpstreamCodebook(o.weights.codebook), o.weights.bits,
+                                o.weights.half_bit ? ".5" : ""));
   }
   if (o.m > kGemvMaxRows) {
     return Rejected(std::format("{} rows; the GEMV takes at most {}", o.m, kGemvMaxRows));
@@ -297,7 +304,7 @@ std::expected<void, KernelFailure> CheckMultiGemm(const MultiLinearOperands& o,
         "after a move (BP-P5)");
   }
   if (o.first.k != o.second.k || o.first.n != o.second.n || o.first.bits != o.second.bits ||
-      o.first.codebook != o.second.codebook) {
+      o.first.codebook != o.second.codebook || o.first.half_bit != o.second.half_bit) {
     return Rejected("the two linears of a multi-GEMM share k, n and K");
   }
   if (auto rows = CheckRows(o.m); !rows) {

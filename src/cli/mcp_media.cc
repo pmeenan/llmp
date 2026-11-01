@@ -31,14 +31,15 @@ namespace llmp::cli {
 namespace {
 
 constexpr std::string_view kMcpMediaHelp =
-    "Usage: llmp mcp-media [--endpoint URL] [--api-key KEY]\n"
+    "Usage: llmp mcp-media [--endpoint URL] [--api-key KEY] [--timeout SECONDS]\n"
     "\n"
     "Run an MCP (Model Context Protocol) JSON-RPC 2.0 media server over stdio.\n"
     "\n"
     "Options:\n"
-    "  --endpoint URL  llmp HTTP endpoint (default $LLMP_ENDPOINT or http://127.0.0.1:8080)\n"
-    "  --api-key KEY   optional API key for bearer authorization (default $LLMP_API_KEY)\n"
-    "  --help, -h      print this help\n";
+    "  --endpoint URL       llmp HTTP endpoint (default $LLMP_ENDPOINT or http://127.0.0.1:8114)\n"
+    "  --api-key KEY        optional API key for bearer authorization (default $LLMP_API_KEY)\n"
+    "  --timeout SECONDS    request timeout in seconds (default 300)\n"
+    "  --help, -h           print this help\n";
 
 constexpr std::string_view kBase64Alphabet =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -119,7 +120,7 @@ constexpr std::string_view kToolsListJson =
     R"({"name":"edit_image","description":"Edit an existing image using prompt guidance and an optional mask.","inputSchema":{"type":"object","properties":{"image":{"type":"string","description":"Base64 or data-URI encoded input image."},"prompt":{"type":"string","description":"Description of the desired modification."},"model":{"type":"string","description":"Image model name (default: 'image')."},"mask":{"type":"string","description":"Optional base64 or data-URI encoded mask image."},"negative_prompt":{"type":"string","description":"Negative prompt."},"size":{"type":"string","description":"Target dimensions WxH."},"num_inference_steps":{"type":"integer","description":"Denoising steps."},"guidance_scale":{"type":"number","description":"CFG guidance scale."},"seed":{"type":"integer","description":"RNG seed."}},"required":["image","prompt"]}},)"
     R"({"name":"generate_speech","description":"Synthesize speech audio from text using the speech pipeline.","inputSchema":{"type":"object","properties":{"input":{"type":"string","description":"Text to speak."},"model":{"type":"string","description":"Speech model name (default: 'alpha')."},"voice":{"type":"string","description":"Voice identifier (e.g. 'alloy')."},"speed":{"type":"number","description":"Speaking speed rate (default: 1.0)."},"reference_audio":{"type":"string","description":"Optional base64 or data-URI reference audio for voice cloning."},"reference_text":{"type":"string","description":"Optional transcript of reference audio."}},"required":["input"]}},)"
     R"({"name":"transcribe_audio","description":"Transcribe speech audio into text.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"Base64 or data-URI encoded WAV audio."},"model":{"type":"string","description":"Audio model name (default: 'whisper')."},"language":{"type":"string","description":"Language code (e.g. 'en')."},"prompt":{"type":"string","description":"Optional guide text for transcription."},"response_format":{"type":"string","description":"Format: 'json', 'verbose_json', 'text', 'srt', 'vtt' (default: 'json')."}},"required":["file"]}},)"
-    R"({"name":"generate_video","description":"Submit an asynchronous video generation job.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"Text description of the desired video."},"model":{"type":"string","description":"Video model name (default: 'image')."},"size":{"type":"string","description":"Video resolution WxH (e.g. '832x480')."},"seconds":{"type":"number","description":"Video duration in seconds."},"fps":{"type":"integer","description":"Frames per second."},"num_inference_steps":{"type":"integer","description":"Denoising steps."},"guidance_scale":{"type":"number","description":"CFG scale."},"seed":{"type":"integer","description":"RNG seed."},"image":{"type":"string","description":"Optional base64 or data-URI initial frame for image-to-video."}},"required":["prompt"]}},)"
+    R"({"name":"generate_video","description":"Submit an asynchronous video generation job.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"Text description of the desired video."},"model":{"type":"string","description":"Video model name (default: 'image')."},"size":{"type":"string","description":"Video resolution WxH (e.g. '832x480')."},"seconds":{"type":"number","description":"Video duration in seconds."},"duration_seconds":{"type":"number","description":"Video duration in seconds."},"fps":{"type":"integer","description":"Frames per second."},"num_inference_steps":{"type":"integer","description":"Denoising steps."},"guidance_scale":{"type":"number","description":"CFG scale."},"seed":{"type":"integer","description":"RNG seed."},"image":{"type":"string","description":"Optional base64 or data-URI initial frame for image-to-video."}},"required":["prompt"]}},)"
     R"({"name":"get_video_status","description":"Check the status of a video generation job and optionally retrieve video content.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"Video job identifier (e.g. 'video_...')."},"include_content":{"type":"boolean","description":"Fetch video MP4 content if completed (default: true)."}},"required":["id"]}})"
     R"(]})";
 
@@ -418,6 +419,8 @@ std::string HandleGenerateVideo(std::string_view id_raw, const base::json::Value
   }
   if (auto sec = args.find("seconds"); sec && sec->is_number()) {
     body += std::format(",\"seconds\":{:.3f}", sec->float64().value_or(2.0));
+  } else if (auto dur = args.find("duration_seconds"); dur && dur->is_number()) {
+    body += std::format(",\"seconds\":{:.3f}", dur->float64().value_or(2.0));
   }
   if (auto fps = args.find("fps"); fps && fps->is_integer()) {
     body += ",\"fps\":" + std::to_string(fps->int64().value_or(16));
@@ -580,7 +583,7 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
     if (fd < 0) continue;
 
     struct timeval tv{};
-    tv.tv_sec = 30;
+    tv.tv_sec = options.timeout_seconds > 0 ? options.timeout_seconds : 300;
     tv.tv_usec = 0;
     (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -826,6 +829,19 @@ int RunMcpMedia(std::span<const std::string_view> args, std::FILE* in, std::FILE
         return kExitUsage;
       }
       options.api_key = std::string(args[++i]);
+    } else if (args[i] == "--timeout") {
+      if (i + 1 >= args.size() || args[i + 1].empty()) {
+        std::fwrite("llmp: --timeout needs a positive integer in seconds\n", 1, 54, err);
+        return kExitUsage;
+      }
+      int timeout = 0;
+      auto sv = args[++i];
+      auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), timeout);
+      if (ec != std::errc() || timeout <= 0) {
+        std::fwrite("llmp: --timeout needs a positive integer in seconds\n", 1, 54, err);
+        return kExitUsage;
+      }
+      options.timeout_seconds = timeout;
     } else {
       std::string msg = std::format("llmp: unexpected argument '{}' after mcp-media\n", args[i]);
       std::fwrite(msg.data(), 1, msg.size(), err);

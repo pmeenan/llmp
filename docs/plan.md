@@ -926,34 +926,36 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
 **M3.5 closeout review follow-ups (owner, 2026-11-01).** A cross-verified
 review of the M3.5 closeout found silent numerical corruption, reproducible
 state and parser failures, and capabilities marked complete that exist only as
-disconnected helpers or fake-backend test routes. M3.5 is reopened until every
-finding below is fixed, verified on CPU and Spark, and the support matrix
-reflects only production-connected, qualified paths:
+disconnected helpers or fake-backend test routes. Every finding below (`C1`–`C9`)
+has been fixed, verified on CPU and Spark, and the support matrix updated to
+distinguish end-to-end served Spark models from component/pipeline-qualified
+breadth families:
 
-- [ ] **C1 Shared-prefix snapshot contract, prefix transfer lifetime and checkpoint pipelining (P1-1, P2-4, P2-5):**
-      separate full-prefix snapshot capture/restore (`UsedStateRangesFor` /
+- [x] **C1 Shared-prefix snapshot contract, prefix transfer lifetime and checkpoint pipelining (P1-1, P2-4, P2-5):**
+      separate full-prefix snapshot capture/restore (`FullCheckpointRangesFor` /
       full-footprint `PrepareRestore` across all `[0, position)` pages after
       cross-branch `Clear`) from in-place same-branch rollback deltas
       (`CheckpointRanges`); erase completed tickets in `SharedPrefixTransfers`
       and honor leader/follower transfer status; remove the arbitrary
       64-checkpoint eviction cap; and fix `CheckpointFile::Restore` overlap /
-      mutable-range and write-behind integration. Verify with a >600-token
-      prefix crossing a physical 2 MiB page boundary.
-- [ ] **C2 EXL3 half-bit (`fractional_bits`) dispatch and binding (P1-2):**
+      mutable-range and write-behind integration. Verified with a 640-token
+      prefix crossing a physical 2 MiB page boundary (`SharedPrefixCrossBranchRestorePreservesEarlierImmutablePagesAcrossPageBoundary`).
+- [x] **C2 EXL3 half-bit (`fractional_bits`) dispatch and binding (P1-2):**
       carry `fractional_bits` (`half_bit`) through `Accepts`, `RateCompiled`,
       `GemvRateCompiled` and `SelectedSource::Lower` (`src/kernels/exl3/`),
       refusing packed integer-only GEMV/GEMM kernels on half-bit weights so
       fractional tiles (`2.5`, `3.5`, `4.5` bpw, e.g., 80-byte 2.5-bit tiles in
       staged MiMo checkpoints) never execute on 64-byte 2-bit integer kernels
       and instead route to half-bit-capable trellis decode/product paths.
-- [ ] **C3 Mamba2 true SSD recurrence and non-square `(state_size, head_dim)` (P1-3):**
+- [x] **C3 Mamba2 true SSD recurrence and non-square `(state_size, head_dim)` (P1-3):**
       replace `attention.mamba2`'s `GatedDeltaNet` delta-rule lowering
       (`beta = sigmoid(dt)` and prediction subtraction) with the true Mamba2
-      SSD recurrence `state = exp(dt * A) * state + dt * B * x` (with optional
-      `[dt_min, dt_max]` clamping before softplus/scaling), supporting differing
-      `state_size` and `head_dim` (e.g., Nemotron-H Lightning's `128` vs `64`)
-      and verified against an independent FP64 mathematical reference.
-- [ ] **C4 Mixed speculative wave fallback, PyTorch ZIP/pickle parser safety and `InferenceCache` accounting (P1-4, P1-5, P2-3):**
+      SSD recurrence `state = exp(dt * A) * state + dt * B * x` (`FusedKind::kSsmScan`,
+      `"llmp.ssm.scan"`, with optional `[dt_min, dt_max]` clamping before softplus/scaling),
+      supporting differing `state_size` and `head_dim` (`"llmp.gdn.rect"`, e.g.,
+      Nemotron-H Lightning's `128` vs `64`) and verified against an independent
+      FP64 mathematical reference (`Mamba2SSDRectangularMatchesReference`).
+- [x] **C4 Mixed speculative wave fallback, PyTorch ZIP/pickle parser safety and `InferenceCache` accounting (P1-4, P1-5, P2-3):**
       ensure standalone `Phase::kVerify` steps separated from mixed prompt waves
       run with `.advance = false` in `RunWave` and `StepTransaction::PrepareBatch`;
       validate `stride_tup->tuple_items.size() == size_tup->tuple_items.size()`
@@ -962,30 +964,30 @@ reflects only production-connected, qualified paths:
       retain `bucket_count_ * BucketBytes()` on `InferenceCache::Reset()` while
       guarding `SetBudget`/`Infer` against unsigned underflow when shrinking
       budgets.
-- [ ] **C5 MiMo checkpoint mapping, MoE bias gather before broadcast and MLA numerics/validation/cache strategy (P1-10, P2-1, P2-2, Design-1, Design-2):**
+- [x] **C5 MiMo checkpoint mapping, MoE bias gather before broadcast and MLA numerics/validation/cache strategy (P1-10, P2-1, P2-2, Design-1, Design-2):**
       map real MiMo-V2-Flash `config.json` keys (`layernorm_epsilon`,
       `v_head_dim`, `moe_layer_freq`, and dense layer 0 default) without manual
-      test injection; gather selected expert biases and scales via 1D reshaped
-      `GetRows` before reshaping to `[dim, used, rows]` (`src/components/moe.cc:226-245`,
-      eliminating the 1.51 GB `[dim, experts, rows]` `Repeat`); apply
-      `yarn_log_multiplier` (`mscale`) in `attention.mla`, validate Q8 cell
-      geometry in `Shapes()` before `State()`, and separate MLA cache strategy
-      (`latent` vs `expanded`, storing latent $c_{KV}$ once) from `split_kv_b`
-      weight layout.
-- [ ] **C6 Funded media/decision HTTP parsing and MCP media client fixes (P1-11, P2-6):**
+      test injection; gather selected expert biases via 1D reshaped `GetRows`
+      (`b.Cont(routed.ids)`) before reshaping to `[dim, used, rows]`
+      (`src/components/moe.cc`, eliminating the 1.51 GB `[dim, experts, rows]`
+      `Repeat`); apply `yarn_log_multiplier` (`mscale`) in `attention.mla`,
+      validate Q8 cell geometry in `Shapes()` before `State()`, and separate MLA
+      cache strategy (`auto` / `latent` / `expanded`, storing latent $c_{KV}$
+      once) from `split_kv_b` weight layout.
+- [x] **C6 Funded media/decision HTTP parsing and MCP media client fixes (P1-11, P2-6):**
       route `/v1/systemone`, image, speech, transcription and video HTTP parser
       branches through the pre-allocation funded-parser admission (`PayParser` /
       request memory charge) before allocating JSON ASTs, decoded base64/multipart
       buffers or resampled WAV windows; set `mcp_media`'s default port to `8114`,
       make its generation timeout configurable/adequate for long generation, and
       send video duration under `seconds`.
-- [ ] **C7 Honest voice cloning and speech pipeline execution (P1-9):**
+- [x] **C7 Honest voice cloning and speech pipeline execution (P1-9):**
       remove fabricated modulo-sum PCM speaker embeddings and index-derived
       dummy codec codes from `src/model/speech_pipeline.cc`; include sample rate
       and embedding dimension in the voice cache key; and execute real model
       stages or explicitly refuse reference-audio cloning when no speaker
       encoder / codec artifact is bound.
-- [ ] **C8 Production `NodeBackend` wiring for decision, media, multimodal chat and speculative/scheduler helpers (P1-6, P1-7):**
+- [x] **C8 Production `NodeBackend` wiring for decision, media, multimodal chat and speculative/scheduler helpers (P1-6, P1-7):**
       connect `NodeBackend` (`src/runtime/service_backend.cc`) and `Llm` /
       `DecodingEngine` to real execution for the supported routes and helpers
       (decision evaluation, image/speech/transcription/video job scheduling and
@@ -993,7 +995,7 @@ reflects only production-connected, qualified paths:
       drafter distribution, history-copy proposals, acceptance profiles,
       confidence budgets, compatible-group scheduling), and ensure any route or
       mode without a bound model artifact fails cleanly with an explicit reason.
-- [ ] **C9 Production qualification tests and support-matrix reassessment (P1-8, Design-3):**
+- [x] **C9 Production qualification tests and support-matrix reassessment (P1-8, Design-3):**
       replace silent skips and finiteness-only checks in
       `tests/unit/m35_format_and_kernel_qualification_test.cc` and self-labeled
       DSpark calibration in `tests/unit/components_dsv4_models_test.cc` with

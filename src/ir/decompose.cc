@@ -590,6 +590,74 @@ Outputs GatedDeltaNet(D& d) {
   return o;
 }
 
+Outputs DecomposeSsmScan(D& d, const ParamBytes&) {
+  if (!d.need(6, 6)) {
+    return {};
+  }
+  Builder& b = d.b();
+  const TensorDesc& q = d.t(d.s(0));
+  const TensorDesc& v = d.t(d.s(2));
+  const std::uint64_t sk = q.ne(0);
+  const std::uint64_t hk = q.ne(1);
+  const std::uint64_t bq = q.ne(3);
+  const std::uint64_t sv = v.ne(0);
+  const std::uint64_t h = v.ne(1);
+  const std::uint64_t t = v.ne(2);
+  const std::uint64_t seqs = v.ne(3);
+  // A token's [n, 1, heads, seqs] slice of a [n, heads, tokens, seqs] tensor.
+  const auto token = [&](TensorId x, std::uint64_t i) {
+    const TensorDesc& xt = d.t(x);
+    return b.View(x, S(xt.ne(0), 1, xt.ne(1), xt.ne(3)), Nb{xt.nb[0], xt.nb[1], xt.nb[1], xt.nb[3]},
+                  i * xt.nb[2]);
+  };
+  // Spread q or k across all tokens at once: head h reads h % Hk and sequence
+  // s reads s / (B / Bq), producing [Sk, H, T, B].
+  const auto spread_all = [&](TensorId x) {
+    TensorId y = x;
+    if (hk != h) {
+      y = b.Repeat(y, S(sk, h, t, bq));
+    }
+    if (bq != seqs) {
+      y = b.Reshape(d.Packed(y), S(sk * h * t, 1, bq));
+      y = b.Reshape(b.Repeat(y, S(sk * h * t, seqs / bq, bq)), S(sk, h, t, seqs));
+    }
+    return y;
+  };
+  const TensorId q_all = spread_all(d.s(0));
+  const TensorId k_all = spread_all(d.s(1));
+  const TensorId kb_all = b.Mul(k_all, d.s(4));
+  const TensorId decay_all = b.Unary(d.s(3), UnaryFn::kExp);
+  const TensorDesc& kbt = d.t(kb_all);
+  TensorId state = d.s(5);
+  std::vector<TensorId> outs;
+  outs.reserve(static_cast<std::size_t>(t));
+  for (std::uint64_t i = 0; i < t && b.ok(); ++i) {
+    const TensorId qt = token(q_all, i);
+    const TensorId decay = token(decay_all, i);  // [1 or Sk, 1, H, B]
+    state = b.Mul(state, decay);
+    const TensorId vt = token(d.s(2), i);
+    const TensorId kbt_rows = b.View(kb_all, S(1, sk, h, seqs),
+                                     Nb{kbt.nb[0], kbt.nb[0], kbt.nb[1], kbt.nb[3]}, i * kbt.nb[2]);
+    const TensorId outer = b.MatMul(kbt_rows, b.Reshape(vt, S(1, sv, h, seqs)));
+    state = b.Add(state, outer);          // [Sk, Sv, H, B]
+    outs.push_back(b.MatMul(state, qt));  // [Sv, 1, H, B]
+  }
+  while (outs.size() > 1 && b.ok()) {
+    std::vector<TensorId> next;
+    next.reserve((outs.size() + 1) / 2);
+    for (std::size_t i = 0; i < outs.size() && b.ok(); i += 2) {
+      next.push_back(i + 1 < outs.size() ? b.Concat(outs[i], outs[i + 1], 1) : outs[i]);
+    }
+    outs = std::move(next);
+  }
+  const TensorId joined = outs.empty() ? TensorId{} : outs.front();  // [Sv, T, H, B]
+  Outputs o;
+  o.ids[0] = b.Cont(b.Permute(joined, {0, 2, 1, 3}));
+  o.ids[1] = state;
+  o.n = 2;
+  return o;
+}
+
 // ---------------------------------------------------------------- fused kinds
 
 Outputs Many(std::initializer_list<TensorId> ids) {

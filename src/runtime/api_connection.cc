@@ -722,7 +722,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
     return;
   }
   if (request.path == "/v1/videos") {
-    auto parsed_req = ParseVideoJobRequest(request.body);
+    auto parsed_req = ParseVideoJobRequest(request.body, memory_.get());
     if (!parsed_req) {
       Refuse(c, parsed_req.error());
       return;
@@ -749,6 +749,23 @@ void Server::OnRequest(Connection& c, http::Request request) {
       return;
     }
     answer(FormatVideoJobStatus(*created));
+
+    auto job_channel = std::make_shared<Channel>();
+    job_channel->id = created->id;
+    job_channel->ended = true;
+    job_channel->head_sent = true;
+    job_channel->queued = true;
+    Pending pending;
+    pending.channel = job_channel;
+    pending.video_job = std::move(*parsed_req);
+    pending.video_job_id = created->id;
+    {
+      const std::scoped_lock lock(mutex_);
+      queue_.push_back(std::move(pending));
+      ++enqueued_;
+      drained_.notify_all();
+    }
+    ready_.Signal();
     return;
   }
   const bool literal_route = request.path == "/v1/completions";
