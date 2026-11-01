@@ -1255,6 +1255,19 @@ Implemented M3.5 MLX affine 4-bit checkpoint qualification and complete 10-gramm
 - **Verified across `native`, `cpu`, `cross`, and `spark-b` (`tests/unit/tool_calls_test.cc`, `tests/unit/import_models_test.cc`):**
   `ToolSampling.M35AllTenGrammarsAndSpeculativeDraftVerification` (all 10 grammars across `kAuto`, `kNone`, `kRequired`, `kNamed` and multi-token speculative draft verification) and `ImportSafetensorsModelsTest.TensorFoldMlxAffineCheckpointsQualifyEndToEnd` (all 4 single-Spark TensorFold MLX 4-bit checkpoints on `/mnt/llm/checkpoints/hf/TensorFold/` through `ReadSafetensors`, `Normalize`, `SynthesizeSpec`, `ValidateSpec`, `NormalizeSpec`, `BuildStepGraph`, and `VerifyGraph`) passed.
 
+## Kernels and Quantization Format Matrix Qualification (2026-11-01, Spike 60)
+
+Implemented and qualified the complete 5-group M3.5 format coverage matrix and new-family operation suite (`docs/plan.md` lines 1987–2003; Spike 60; `docs/decisions.md` D-053, D-085, D-107, D-108, D-121) ([details](experiments/m35-kernels-and-format-matrix-qualification/README.md), prospective protocol `/tmp/protocol-m35-kernels-and-format-matrix-qualification.md`, SHA-256 `9e9b151682e2aa74705b320ffb31f7513e29af0f34cf98f7d6d999b188e931fb`):
+- **Whole-Engine Format Qualification (`tests/unit/m35_format_and_kernel_qualification_test.cc`):**
+  - Added `ref::CanDecodeOnCpu` and `ref::DecodeLinearToF32` in `src/kernels/reference/decode.{h,cc}`.
+  - Added fractional half-bit bitrate decoding (`KA + 0.5`, `mul1`) in `src/kernels/reference/decode_exl3.cc` matching upstream ExLlamaV3 `dq8_half`.
+  - Qualified Group 1 (all 21 GGUF block quants + dynamic multi-layer mix `Q6_K -> Q4_K -> IQ3_XXS -> IQ2_XXS`), Group 2 (microfloats MXFP4, NVFP4 including CSF scales and atoms, MXFP8, FP8_E4M3 per-tensor and block-scaled), Group 3 (AWQ/GPTQ U4/U8 affine and symmetric with static `g_idx`), Group 4 (MLX U4/U8 affine across group sizes 32, 64, 128), and Group 5 (EXL3 integer rates 1..8, half-bit rates 2.5, 3.5, 4.5, and mixed-width MoE) with zero NaNs/Infs and exact CPU reference agreement.
+- **New-Family Operations & Primitive Fallback Qualification (`tests/unit/m35_format_and_kernel_qualification_test.cc`):**
+  - Qualified all 14 M3.5 operations: `MlaComponent` (latent KV, direct query), `KdaComponent` (delta rule linear attention), `Mamba2Component` (SSD state space mixer), `LatentMoE` (Nemotron-H latent projection), `expert_bias`, `relu2`, `swiglu_oai` (clamped SwiGLU), `NoPE` (unembedded attention), `unweighted QK-norm`, `value_scale`, `separate_output_gate`, `LongRoPE`, centered `LayerNorm` (weight + bias), and `parallel_block` (parallel attention + FFN).
+  - Each operation validated through `ir::VerifyGraph`, `ir::Decompose`, CPU reference execution (`ref::Executor::Run`) matching component reference, and GGML lowering (`kg::LowerStep`) confirming valid primitive fallback (`D-053`).
+- **Verified across `native` and `spark-b`:**
+  - `m35_qualification_test` passed all 20 tests.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

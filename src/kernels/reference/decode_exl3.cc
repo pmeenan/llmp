@@ -155,18 +155,65 @@ const Table& TableOf(Codebook codebook) {
 }
 
 // One tile's 256 values, F16 bits, row-major.
-void Tile(std::span<const std::byte> tile, std::uint32_t bits, Codebook codebook,
+void Tile(std::span<const std::byte> tile, std::uint32_t bits, bool half_bit, Codebook codebook,
           std::array<std::uint16_t, kPositions>& out) {
   const Table& values = TableOf(codebook);
-  for (std::uint32_t t = 0; t < kPositions; ++t) {
-    out[kPlacement[t]] = values[State(tile, bits, t)];
+  if (!half_bit) {
+    for (std::uint32_t t = 0; t < kPositions; ++t) {
+      out[kPlacement[t]] = values[State(tile, bits, t)];
+    }
+    return;
+  }
+  const int ka = static_cast<int>(bits);
+  const int bits2 = 2 * ka + 1;
+  const int words = 4 * bits2;
+  const int gspan = 18 + 3 * ka;
+  auto fshift = [](std::uint32_t b, std::uint32_t a, int s) -> std::uint32_t {
+    const std::uint64_t merged = (std::uint64_t{a} << 32U) | std::uint64_t{b};
+    return static_cast<std::uint32_t>(merged >> s);
+  };
+  for (int lane = 0; lane < 32; ++lane) {
+    const int t_offset = 8 * lane;
+    const int e7 = ((t_offset >> 1) + 4) * bits2 + 128 * bits2;
+    const int e3 = e7 - 2 * bits2;
+    std::uint32_t w[8];
+    {
+      const int hi = (e7 - 1) / 32;
+      const int lo = (e7 - gspan) / 32;
+      const int s = (hi + 1) * 32 - e7;
+      const std::uint32_t a =
+          Word(tile, static_cast<std::uint32_t>(lo) % static_cast<std::uint32_t>(words));
+      const std::uint32_t b =
+          Word(tile, static_cast<std::uint32_t>(hi) % static_cast<std::uint32_t>(words));
+      w[7] = fshift(b, a, s);
+      w[6] = w[7] >> (ka + 1);
+      w[5] = w[6] >> ka;
+      w[4] = w[5] >> (ka + 1);
+    }
+    {
+      const int hi = (e3 - 1) / 32;
+      const int lo = (e3 - gspan) / 32;
+      const int s = (hi + 1) * 32 - e3;
+      const std::uint32_t a =
+          Word(tile, static_cast<std::uint32_t>(lo) % static_cast<std::uint32_t>(words));
+      const std::uint32_t b =
+          Word(tile, static_cast<std::uint32_t>(hi) % static_cast<std::uint32_t>(words));
+      w[3] = fshift(b, a, s);
+      w[2] = w[3] >> (ka + 1);
+      w[1] = w[2] >> ka;
+      w[0] = w[1] >> (ka + 1);
+    }
+    for (int i = 0; i < 8; ++i) {
+      out[kPlacement[static_cast<std::size_t>(t_offset + i)]] =
+          values[static_cast<std::uint16_t>(w[i] & 0xFFFFU)];
+    }
   }
 }
 
-// The tile at (kt, nt): [K / 16][N / 16][16 · k_bits] I16.
+// The tile at (kt, nt): [K / 16][N / 16][16 · k_bits + (half_bit ? 8 : 0)] I16.
 std::span<const std::byte> TileAt(const format::TensorFormat& f, const Matrix& m, std::uint64_t kt,
                                   std::uint64_t nt) {
-  const std::uint64_t bytes = std::uint64_t{32} * f.params.k_bits;
+  const std::uint64_t bytes = std::uint64_t{32} * f.params.k_bits + (f.params.half_bit ? 16U : 0U);
   return m.codes.subspan(((kt * (f.shape.ne[1] / kTile)) + nt) * bytes, bytes);
 }
 
@@ -205,7 +252,7 @@ void Rotated(const format::TensorFormat& f, const Matrix& m, std::uint64_t first
   std::array<std::uint16_t, kPositions> tile{};
   for (std::uint64_t kt = 0; kt < k / kTile; ++kt) {
     for (std::uint64_t nt = first / kTile; nt < (first + count) / kTile; ++nt) {
-      Tile(TileAt(f, m, kt, nt), f.params.k_bits, f.params.codebook, tile);
+      Tile(TileAt(f, m, kt, nt), f.params.k_bits, f.params.half_bit, f.params.codebook, tile);
       for (std::uint64_t r = 0; r < kTile; ++r) {
         std::memcpy(&out[((kt * kTile + r) * count) + (nt * kTile) - first], &tile.at(r * kTile),
                     kTile * sizeof(std::uint16_t));
@@ -233,7 +280,8 @@ void Rows(const format::TensorFormat& f, const Matrix& m, std::uint64_t first, s
   for (std::uint64_t b = first / kHadamardBlock; b * kHadamardBlock < end; ++b) {
     for (std::uint64_t kt = 0; kt < k / kTile; ++kt) {
       for (std::uint64_t j = 0; j < kTilesPerBlock; ++j) {
-        Tile(TileAt(f, m, kt, (b * kTilesPerBlock) + j), f.params.k_bits, f.params.codebook, tile);
+        Tile(TileAt(f, m, kt, (b * kTilesPerBlock) + j), f.params.k_bits, f.params.half_bit,
+             f.params.codebook, tile);
         for (std::uint64_t r = 0; r < kTile; ++r) {
           for (std::uint64_t c = 0; c < kTile; ++c) {
             block[((kt * kTile + r) * kHadamardBlock) + (j * kTile) + c] =

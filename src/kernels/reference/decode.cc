@@ -472,6 +472,85 @@ std::expected<void, DecodeError> DecodeRows(const format::TensorFormat& format,
   return {};
 }
 
+bool CanDecodeOnCpu(const format::TensorFormat& format) {
+  if (auto ok = format::Validate(format); !ok) {
+    return false;
+  }
+  const auto extents = format::PartsOf(format);
+  if (!extents) {
+    return false;
+  }
+  switch (format.layout) {
+    case Layout::kDense: {
+      switch (format.encoding) {
+        case Encoding::kF32:
+        case Encoding::kF16:
+        case Encoding::kBF16:
+        case Encoding::kF64:
+        case Encoding::kI8:
+        case Encoding::kI16:
+        case Encoding::kI32:
+        case Encoding::kI64:
+        case Encoding::kU8:
+        case Encoding::kU16:
+        case Encoding::kU32:
+        case Encoding::kU64:
+        case Encoding::kBool:
+        case Encoding::kF8E4M3:
+        case Encoding::kF8E5M2:
+        case Encoding::kE8M0:
+          return true;
+        default:
+          return false;
+      }
+    }
+    case Layout::kGgmlBlocks: {
+      if (format.encoding == Encoding::kMxfp4 || format.encoding == Encoding::kQ8_1 ||
+          format.encoding == Encoding::kQ8_K) {
+        return true;
+      }
+      const format::EncodingInfo& info = format::Info(format.encoding);
+      if (!info.ggml) {
+        return false;
+      }
+      const ggml_type_traits* traits =
+          ggml_get_type_traits(static_cast<ggml_type>(info.ggml->type));
+      return traits != nullptr && traits->to_float != nullptr;
+    }
+    case Layout::kGgmlNvfp4Blocks:
+      return format.encoding == Encoding::kNvfp4;
+    case Layout::kSplit:
+    case Layout::kRowInterleaved:
+    case Layout::kScaleAtoms:
+      if (format.encoding == Encoding::kAffine || format.encoding == Encoding::kFp8Scaled) {
+        return true;
+      }
+      return format.encoding == Encoding::kNvfp4 || format.encoding == Encoding::kMxfp4 ||
+             format.encoding == Encoding::kMxfp8;
+    case Layout::kExl3Tiles:
+      return exl3::Transformable(format);
+  }
+  return false;
+}
+
+std::expected<std::vector<float>, DecodeError> DecodeLinearToF32(
+    const format::TensorFormat& format, std::span<const PartView> parts) {
+  if (!CanDecodeOnCpu(format)) {
+    return std::unexpected(DecodeError::kUnsupported);
+  }
+  const std::uint64_t k = format.shape.ne[0];
+  const std::uint64_t n = format.shape.ne[1];
+  std::uint64_t total = 0;
+  if (__builtin_mul_overflow(k, n, &total)) {
+    return std::unexpected(DecodeError::kRange);
+  }
+  std::vector<float> out(total);
+  if (auto ok = DecodeRows(format, parts, 0, 0, n, out); !ok) {
+    return std::unexpected(ok.error());
+  }
+  return out;
+}
+
 std::expected<void, DecodeError> DecodeExl3Rotated(const format::TensorFormat& format,
                                                    std::span<const PartView> parts,
                                                    std::uint64_t matrix, std::uint64_t first,

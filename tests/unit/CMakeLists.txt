@@ -1681,3 +1681,16 @@ llmp_gtest(corpus_score_test TEST_PREFIX unit. PROPERTIES LABELS unit
 add_executable(fusion_ranks_test fusion_ranks_test.cc)
 target_link_libraries(fusion_ranks_test PRIVATE llmp_execution llmp_planner llmp_ggml_tensors)
 llmp_gtest(fusion_ranks_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
+add_executable(m35_qualification_test m35_format_and_kernel_qualification_test.cc)
+target_link_libraries(m35_qualification_test PRIVATE
+  llmp_ggml_tensors
+  llmp_components
+  llmp_planner
+  llmp_reference_kernels
+  llmp_format
+  llmp_import
+  llmp_spec
+  llmp_ir
+  llmp_base)
+llmp_gtest(m35_qualification_test TEST_PREFIX unit. PROPERTIES LABELS unit)

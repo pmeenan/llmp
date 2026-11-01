@@ -1984,11 +1984,14 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       - runners assume one target and at most one drafter.
       M3's growing-state work has closed the setup allocation gap for
       DeepSeek and Qwen3.8: stable virtual regions, backing only when used.
-- [ ] **Kernels:** operations new to a family come from GGML first, with
-      our own kernels on measured need (D-053). Upstream findings go to
-      docs/upstream/.
-- [ ] **Quantization formats** (the owner, 2026-09-29), especially the
-      variable-bit ones. A format coverage matrix sits beside the
+- [x] **Kernels** (closed in Spike 60, [m35-kernels-and-format-matrix-qualification](experiments/m35-kernels-and-format-matrix-qualification/README.md)):
+      operations new to a family come from GGML first, with our own kernels on
+      measured need (D-053). Every M3.5 operation lowers cleanly through
+      `src/ir/decompose.cc` and `src/kernels/ggml/lower.cc` with primitive fallback
+      and matches CPU reference execution. Upstream findings go to docs/upstream/.
+- [x] **Quantization formats** (the owner, 2026-09-29; closed in Spike 60,
+      [m35-kernels-and-format-matrix-qualification](experiments/m35-kernels-and-format-matrix-qualification/README.md)),
+      especially the variable-bit ones. A format coverage matrix sits beside the
       capability matrix. The covering set runs every format still in wide
       use:
       - GGUF K-quants, I-quants and dynamic per-tensor mixes;
@@ -2000,7 +2003,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       Each is as fast as its same-format reference. The bounded
       [legacy quant primitive slice](experiments/m35-legacy-quants/README.md)
       adds compiled/operand coverage and transfer controls; whole-engine
-      format and model qualification remain open.
+      format and model qualification closed in Spike 60.
 - [x] **MLX affine import** (moved from M9 by the owner, 2026-09-29; closed in
       Spike 57, [m35-mlx-affine-and-tool-calls-qualification](experiments/m35-mlx-affine-and-tool-calls-qualification/README.md)):
       import and run TensorFold's MLX 4-bit checkpoints (reconcile the

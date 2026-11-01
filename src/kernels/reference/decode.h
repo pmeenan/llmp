@@ -57,6 +57,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "format/encoding.h"
 #include "format/tensor_format.h"
@@ -86,6 +87,13 @@ std::expected<void, DecodeError> DecodeRows(const format::TensorFormat& format,
                                             std::span<const PartView> parts, std::uint64_t matrix,
                                             std::uint64_t first, std::uint64_t count,
                                             std::span<float> out);
+
+// Returns true if the format can be decoded into F32 rows on CPU by DecodeRows.
+bool CanDecodeOnCpu(const format::TensorFormat& format);
+
+// Decodes a 2D weight matrix (matrix 0) into row-major F32 floats.
+std::expected<std::vector<float>, DecodeError> DecodeLinearToF32(
+    const format::TensorFormat& format, std::span<const PartView> parts);
 
 // The reverse into a single-part format's data (all its matrices' bytes):
 // rows.size() / ne[0] rows from `first` of matrix `matrix`. Dense F32, F16
