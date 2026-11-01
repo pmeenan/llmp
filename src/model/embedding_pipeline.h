@@ -51,7 +51,8 @@ struct EmbeddingGemma2ConfigInfo {
   std::uint32_t video_token_id = 0;
 };
 
-// Check if a target dimension is a supported Matryoshka dimension for EmbeddingGemma2 (128, 256, 512, 768).
+// Check if a target dimension is a supported Matryoshka dimension for EmbeddingGemma2 (128, 256,
+// 512, 768).
 inline constexpr bool IsSupportedMatryoshkaDim(std::uint32_t dim) {
   return dim == 128 || dim == 256 || dim == 512 || dim == 768;
 }
@@ -64,12 +65,14 @@ std::expected<EmbeddingGemma2ConfigInfo, std::string> InspectEmbeddingGemma2Conf
 std::expected<std::string, std::string> ResolveEmbeddingTaskPrefix(
     std::string_view task_name, std::string_view document_title = "");
 
-// Mean-pools unmasked token hidden states: out[i] = (1 / N) * sum_{t, mask[t] != 0} hidden_states[t, i].
+// Mean-pools unmasked token hidden states: out[i] = (1 / N) * sum_{t, mask[t] != 0}
+// hidden_states[t, i].
 std::expected<std::vector<float>, std::string> MeanPoolHiddenStates(
     std::span<const float> hidden_states, std::span<const std::uint8_t> attention_mask,
     std::uint32_t seq_len, std::uint32_t hidden_dim);
 
-// Applies linear projection: out[o] = sum_i projection_weight[o * hidden_dim + i] * pooled_hidden[i].
+// Applies linear projection: out[o] = sum_i projection_weight[o * hidden_dim + i] *
+// pooled_hidden[i].
 std::expected<std::vector<float>, std::string> ProjectMeanPooledEmbedding(
     std::span<const float> pooled_hidden, std::span<const float> projection_weight,
     std::uint32_t hidden_dim, std::uint32_t embedding_dim);
@@ -79,7 +82,7 @@ std::expected<std::vector<float>, std::string> TruncateAndNormalizeEmbedding(
     std::span<const float> embedding, std::uint32_t target_dim, float eps = 1e-12F);
 
 // Computes cosine similarity between two vectors: dot(a, b) / (max(||a||, eps) * max(||b||, eps)).
-std::expected<float, std::string> CosineSimilarity(
-    std::span<const float> a, std::span<const float> b, float eps = 1e-12F);
+std::expected<float, std::string> CosineSimilarity(std::span<const float> a,
+                                                   std::span<const float> b, float eps = 1e-12F);
 
 }  // namespace llmp::model

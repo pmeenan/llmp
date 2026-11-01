@@ -1018,8 +1018,8 @@ std::expected<void, Error> ValidateStaticGidx(const Checkpoint& c,
     }
     const std::size_t g_idx_ti = *tensor.affine_pack->g_idx_tensor_index;
     if (g_idx_ti >= c.tensors.size()) {
-      return Fail(Rule::kBounds, "GPTQ g_idx tensor index out of range", kNoItem,
-                  ItemKind::kTensor, i);
+      return Fail(Rule::kBounds, "GPTQ g_idx tensor index out of range", kNoItem, ItemKind::kTensor,
+                  i);
     }
     const auto& g_tensor = c.tensors[g_idx_ti];
     const std::uint64_t k = tensor.affine_pack->k;

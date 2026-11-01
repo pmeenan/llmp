@@ -94,7 +94,8 @@ std::string MakeJsonRpcResult(std::string_view id_raw, std::string_view result_j
   return out;
 }
 
-std::string MakeMcpToolResult(std::string_view id_raw, std::string_view content_json, bool is_error) {
+std::string MakeMcpToolResult(std::string_view id_raw, std::string_view content_json,
+                              bool is_error) {
   std::string out = "{\"jsonrpc\":\"2.0\",\"id\":";
   out.append(id_raw.empty() ? "null" : id_raw);
   out.append(",\"result\":{\"content\":");
@@ -163,7 +164,8 @@ std::string HandleGenerateImage(std::string_view id_raw, const base::json::Value
   body += "}";
 
   auto resp = http ? http("POST", "/v1/images/generations", "application/json", body)
-                   : DefaultHttpTransport(options, "POST", "/v1/images/generations", "application/json", body);
+                   : DefaultHttpTransport(options, "POST", "/v1/images/generations",
+                                          "application/json", body);
   if (!resp) {
     return MakeMcpTextError(id_raw, "HTTP request failed: " + resp.error());
   }
@@ -182,7 +184,8 @@ std::string HandleGenerateImage(std::string_view id_raw, const base::json::Value
   }
 
   std::string summary = "Generated " + std::to_string(data_val->size()) + " image(s).";
-  if (auto adj = doc->root().find("size_adjustment_log"); adj && adj->is_string() && !adj->string().empty()) {
+  if (auto adj = doc->root().find("size_adjustment_log");
+      adj && adj->is_string() && !adj->string().empty()) {
     summary += " Note: " + std::string(adj->string());
   }
 
@@ -250,8 +253,9 @@ std::string HandleEditImage(std::string_view id_raw, const base::json::Value& ar
   }
   body += "}";
 
-  auto resp = http ? http("POST", "/v1/images/edits", "application/json", body)
-                   : DefaultHttpTransport(options, "POST", "/v1/images/edits", "application/json", body);
+  auto resp =
+      http ? http("POST", "/v1/images/edits", "application/json", body)
+           : DefaultHttpTransport(options, "POST", "/v1/images/edits", "application/json", body);
   if (!resp) {
     return MakeMcpTextError(id_raw, "HTTP request failed: " + resp.error());
   }
@@ -322,8 +326,9 @@ std::string HandleGenerateSpeech(std::string_view id_raw, const base::json::Valu
   }
   body += "}";
 
-  auto resp = http ? http("POST", "/v1/audio/speech", "application/json", body)
-                   : DefaultHttpTransport(options, "POST", "/v1/audio/speech", "application/json", body);
+  auto resp =
+      http ? http("POST", "/v1/audio/speech", "application/json", body)
+           : DefaultHttpTransport(options, "POST", "/v1/audio/speech", "application/json", body);
   if (!resp) {
     return MakeMcpTextError(id_raw, "HTTP request failed: " + resp.error());
   }
@@ -375,7 +380,8 @@ std::string HandleTranscribeAudio(std::string_view id_raw, const base::json::Val
   body += "}";
 
   auto resp = http ? http("POST", "/v1/audio/transcriptions", "application/json", body)
-                   : DefaultHttpTransport(options, "POST", "/v1/audio/transcriptions", "application/json", body);
+                   : DefaultHttpTransport(options, "POST", "/v1/audio/transcriptions",
+                                          "application/json", body);
   if (!resp) {
     return MakeMcpTextError(id_raw, "HTTP request failed: " + resp.error());
   }
@@ -460,8 +466,7 @@ std::string HandleGetVideoStatus(std::string_view id_raw, const base::json::Valu
   }
 
   std::string path = "/v1/videos/" + job_id;
-  auto resp = http ? http("GET", path, "", "")
-                   : DefaultHttpTransport(options, "GET", path, "", "");
+  auto resp = http ? http("GET", path, "", "") : DefaultHttpTransport(options, "GET", path, "", "");
   if (!resp) {
     return MakeMcpTextError(id_raw, "HTTP request failed: " + resp.error());
   }
@@ -473,7 +478,8 @@ std::string HandleGetVideoStatus(std::string_view id_raw, const base::json::Valu
   bool is_completed = false;
   bool content_available = false;
   if (doc) {
-    if (auto st = doc->root().find("status"); st && st->is_string() && st->string() == "completed") {
+    if (auto st = doc->root().find("status");
+        st && st->is_string() && st->string() == "completed") {
       is_completed = true;
     }
     if (auto ca = doc->root().find("content_available"); ca && ca->is_bool()) {
@@ -556,7 +562,7 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
   }
   req_path.append(path);
 
-  struct addrinfo hints {};
+  struct addrinfo hints{};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
   hints.ai_protocol = IPPROTO_TCP;
@@ -564,7 +570,8 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
   struct addrinfo* res = nullptr;
   int gai = ::getaddrinfo(host.c_str(), port.c_str(), &hints, &res);
   if (gai != 0 || res == nullptr) {
-    return std::unexpected(std::format("failed to resolve endpoint host {}: {}", host, ::gai_strerror(gai)));
+    return std::unexpected(
+        std::format("failed to resolve endpoint host {}: {}", host, ::gai_strerror(gai)));
   }
 
   int fd = -1;
@@ -572,7 +579,7 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
     fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
     if (fd < 0) continue;
 
-    struct timeval tv {};
+    struct timeval tv{};
     tv.tv_sec = 30;
     tv.tv_usec = 0;
     (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -590,8 +597,9 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
     return std::unexpected(std::format("failed to connect to {}:{}", host, port));
   }
 
-  std::string req = std::format("{} {} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: llmp-mcp-media\r\nConnection: close\r\n",
-                                method, req_path, host, port);
+  std::string req = std::format(
+      "{} {} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: llmp-mcp-media\r\nConnection: close\r\n",
+      method, req_path, host, port);
   if (!content_type.empty()) {
     req.append(std::format("Content-Type: {}\r\n", content_type));
   }
@@ -649,7 +657,8 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
   }
   std::string_view status_part = first_line.substr(space1 + 1);
   int status_code = 0;
-  auto [p, ec] = std::from_chars(status_part.data(), status_part.data() + status_part.size(), status_code);
+  auto [p, ec] =
+      std::from_chars(status_part.data(), status_part.data() + status_part.size(), status_code);
   if (ec != std::errc() || status_code < 100 || status_code > 599) {
     return std::unexpected("invalid status code in HTTP response");
   }
@@ -658,11 +667,13 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
     if (::strncasecmp(headers.data() + i, "\ncontent-length:", 16) == 0 ||
         (i == 0 && ::strncasecmp(headers.data(), "content-length:", 15) == 0)) {
       std::size_t val_start = i + (headers[i] == '\n' ? 16 : 15);
-      while (val_start < headers.size() && (headers[val_start] == ' ' || headers[val_start] == '\t')) {
+      while (val_start < headers.size() &&
+             (headers[val_start] == ' ' || headers[val_start] == '\t')) {
         ++val_start;
       }
       std::size_t length = 0;
-      auto [ptr, err] = std::from_chars(headers.data() + val_start, headers.data() + headers.size(), length);
+      auto [ptr, err] =
+          std::from_chars(headers.data() + val_start, headers.data() + headers.size(), length);
       if (err == std::errc()) {
         if (resp_body.size() > length) {
           resp_body = resp_body.substr(0, length);
@@ -675,9 +686,9 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
   return std::pair<int, std::string>{status_code, std::string(resp_body)};
 }
 
-std::optional<std::string> HandleMcpMediaMessage(
-    std::string_view line, const McpMediaOptions& options,
-    const HttpPostFn& transport) {
+std::optional<std::string> HandleMcpMediaMessage(std::string_view line,
+                                                 const McpMediaOptions& options,
+                                                 const HttpPostFn& transport) {
   auto doc = base::json::Parse(line);
   if (!doc || !doc->root().is_object()) {
     return MakeJsonRpcError("", -32700, "Parse error");
@@ -707,7 +718,8 @@ std::optional<std::string> HandleMcpMediaMessage(
   std::string_view method = method_val->string();
 
   // Notification: notifications/initialized
-  if (method == "notifications/initialized" || (is_notification && method.starts_with("notifications/"))) {
+  if (method == "notifications/initialized" ||
+      (is_notification && method.starts_with("notifications/"))) {
     return std::nullopt;
   }
 
@@ -715,7 +727,8 @@ std::optional<std::string> HandleMcpMediaMessage(
   if (method == "initialize") {
     std::string proto = "2024-11-05";
     if (auto params = root.find("params"); params && params->is_object()) {
-      if (auto pv = params->find("protocolVersion"); pv && pv->is_string() && !pv->string().empty()) {
+      if (auto pv = params->find("protocolVersion");
+          pv && pv->is_string() && !pv->string().empty()) {
         proto = std::string(pv->string());
       }
     }
@@ -749,11 +762,11 @@ std::optional<std::string> HandleMcpMediaMessage(
     }
     std::string_view name = name_val->string();
 
-    base::json::Value args = params->member(0); // placeholder
+    base::json::Value args = params->member(0);  // placeholder
     if (auto a = params->find("arguments"); a && a->is_object()) {
       args = *a;
     } else {
-      args = *params; // empty fallback
+      args = *params;  // empty fallback
     }
 
     if (name == "generate_image") {
@@ -785,8 +798,8 @@ std::optional<std::string> HandleMcpMediaMessage(
   return MakeJsonRpcError(id_raw, -32601, std::format("Method not found: {}", method));
 }
 
-int RunMcpMedia(std::span<const std::string_view> args, std::FILE* in,
-                std::FILE* out, std::FILE* err) {
+int RunMcpMedia(std::span<const std::string_view> args, std::FILE* in, std::FILE* out,
+                std::FILE* err) {
   McpMediaOptions options;
   if (const char* env_ep = std::getenv("LLMP_ENDPOINT"); env_ep && *env_ep) {
     options.endpoint = env_ep;

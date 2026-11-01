@@ -59,8 +59,8 @@ std::expected<std::uint64_t, KernelFailure> PlanMulMatIdQ2D2r(const LaunchContex
 bool MulMatIdQ2D2rFits(const LaunchContext& launch, const ggml_tensor* node) {
   if (!PlanMulMatIdQ2D2r(launch, node)) return false;
   const auto* x = node->src[1];
-  return ggml_cuda_info().devices[launch.device()].cc == 1210 &&
-         x->ne[2] >= kDsv4StageMinRows && x->ne[2] <= kDsv4StageMaxRows;
+  return ggml_cuda_info().devices[launch.device()].cc == 1210 && x->ne[2] >= kDsv4StageMinRows &&
+         x->ne[2] <= kDsv4StageMaxRows;
 }
 
 std::expected<void, KernelFailure> MulMatIdQ2D2r(LaunchContext& launch, ggml_tensor* node) {

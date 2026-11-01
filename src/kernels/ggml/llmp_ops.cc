@@ -18,15 +18,15 @@
 #include "cutlass/version.h"
 #include "ggml.h"
 #include "kernels/ggml/hc_norm.h"
-#include "kernels/ggml/outa.h"
-#include "kernels/ggml/qhead.h"
-#include "kernels/ggml/weighted_reduce.h"
 #include "kernels/ggml/moe_layout.h"
 #include "kernels/ggml/mxfp8_cutlass.h"
+#include "kernels/ggml/outa.h"
+#include "kernels/ggml/qhead.h"
 #include "kernels/ggml/rounded_index_score.h"
 #include "kernels/ggml/sinkhorn.h"
 #include "kernels/ggml/validate_ext.h"
 #include "kernels/ggml/validate_util.h"
+#include "kernels/ggml/weighted_reduce.h"
 
 namespace llmp::kernels::ggml {
 

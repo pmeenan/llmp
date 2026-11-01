@@ -40,11 +40,11 @@
 #include <vector>
 
 #include "base/gguf.h"
+#include "components/step.h"
 #include "expected_error.h"
 #include "format/encoding.h"
 #include "format/layout.h"
 #include "format/tensor_format.h"
-#include "components/step.h"
 #include "import/checkpoint.h"
 #include "import/error.h"
 #include "import/files.h"
@@ -2553,12 +2553,12 @@ std::vector<std::byte> MakeSyntheticZip(const std::vector<ZipEntry>& entries) {
     Append(out, 20, 2);  // version
     Append(out, 0, 2);   // flags
     Append(out, e.compression_method, 2);
-    Append(out, 0, 4);   // time, date
-    Append(out, 0, 4);   // crc32
+    Append(out, 0, 4);              // time, date
+    Append(out, 0, 4);              // crc32
     Append(out, e.data.size(), 4);  // comp_size
     Append(out, e.data.size(), 4);  // uncomp_size
     Append(out, e.name.size(), 2);
-    Append(out, 0, 2);   // extra_len
+    Append(out, 0, 2);  // extra_len
     AppendText(out, e.name);
     out.insert(out.end(), e.data.begin(), e.data.end());
     cd.push_back({e.name, e.compression_method, static_cast<std::uint32_t>(e.data.size()), offset});
@@ -2572,16 +2572,16 @@ std::vector<std::byte> MakeSyntheticZip(const std::vector<ZipEntry>& entries) {
     Append(out, 20, 2);  // version needed
     Append(out, 0, 2);   // flags
     Append(out, c.comp_method, 2);
-    Append(out, 0, 4);   // time, date
-    Append(out, 0, 4);   // crc32
+    Append(out, 0, 4);  // time, date
+    Append(out, 0, 4);  // crc32
     Append(out, c.size, 4);
     Append(out, c.size, 4);
     Append(out, c.name.size(), 2);
-    Append(out, 0, 2);   // extra_len
-    Append(out, 0, 2);   // comment_len
-    Append(out, 0, 2);   // disk
-    Append(out, 0, 2);   // internal attr
-    Append(out, 0, 4);   // external attr
+    Append(out, 0, 2);  // extra_len
+    Append(out, 0, 2);  // comment_len
+    Append(out, 0, 2);  // disk
+    Append(out, 0, 2);  // internal attr
+    Append(out, 0, 4);  // external attr
     Append(out, c.offset, 4);
     AppendText(out, c.name);
   }
@@ -2589,8 +2589,8 @@ std::vector<std::byte> MakeSyntheticZip(const std::vector<ZipEntry>& entries) {
 
   // EOCD: PK\x05\x06
   AppendText(out, "\x50\x4b\x05\x06");
-  Append(out, 0, 2);  // disk
-  Append(out, 0, 2);  // disk start
+  Append(out, 0, 2);          // disk
+  Append(out, 0, 2);          // disk start
   Append(out, cd.size(), 2);  // entries on disk
   Append(out, cd.size(), 2);  // total entries
   Append(out, cd_size, 4);
@@ -2602,8 +2602,7 @@ std::vector<std::byte> MakeSyntheticZip(const std::vector<ZipEntry>& entries) {
 
 std::vector<std::byte> MakeSyntheticPickle(std::string_view name,
                                            const std::vector<std::uint64_t>& shape,
-                                           std::string_view storage_key,
-                                           std::uint64_t numel) {
+                                           std::string_view storage_key, std::uint64_t numel) {
   std::vector<std::byte> p;
   AppendText(p, "\x80\x02");
   AppendText(p, "ccollections\nOrderedDict\n");
@@ -2803,7 +2802,8 @@ TEST(PytorchZipTest, RefusesMaliciousAndUnsupportedInputs) {
 TEST(ImportRealArchivesTest, ValidatesRealCheckpointsIfMounted) {
   // 1. Google Gemma 4 12B QAT W4A16 CT
   const std::filesystem::path gemma_dir =
-      "/mnt/llm/checkpoints/hf/google/gemma-4-12B-it-qat-w4a16-ct@1d2c2d7f2466070e69d6fb3fd5ce9a7d75f2f6ee";
+      "/mnt/llm/checkpoints/hf/google/"
+      "gemma-4-12B-it-qat-w4a16-ct@1d2c2d7f2466070e69d6fb3fd5ce9a7d75f2f6ee";
   if (std::filesystem::exists(gemma_dir)) {
     auto c = ReadSafetensors(gemma_dir);
     ASSERT_TRUE(c.has_value()) << c.error().ToString();
@@ -2813,7 +2813,8 @@ TEST(ImportRealArchivesTest, ValidatesRealCheckpointsIfMounted) {
 
   // 2. Casperhansen Llama 3.3 70B Instruct AWQ
   const std::filesystem::path llama_awq_dir =
-      "/mnt/llm/checkpoints/hf/casperhansen/llama-3.3-70b-instruct-awq@64d255621f40b42adaf6d1f32a47e1d4534c0f14";
+      "/mnt/llm/checkpoints/hf/casperhansen/"
+      "llama-3.3-70b-instruct-awq@64d255621f40b42adaf6d1f32a47e1d4534c0f14";
   if (std::filesystem::exists(llama_awq_dir)) {
     auto c = ReadSafetensors(llama_awq_dir);
     ASSERT_TRUE(c.has_value()) << c.error().ToString();
@@ -2823,7 +2824,8 @@ TEST(ImportRealArchivesTest, ValidatesRealCheckpointsIfMounted) {
 
   // 3. RedHatAI Llama 3.3 70B Instruct quantized w4a16 (non-static weight_g_idx)
   const std::filesystem::path redhat_dir =
-      "/mnt/llm/checkpoints/hf/RedHatAI/Llama-3.3-70B-Instruct-quantized.w4a16@da23851b92f5ea8023d6c70f790feb8e05269812";
+      "/mnt/llm/checkpoints/hf/RedHatAI/"
+      "Llama-3.3-70B-Instruct-quantized.w4a16@da23851b92f5ea8023d6c70f790feb8e05269812";
   if (std::filesystem::exists(redhat_dir)) {
     auto c = ReadSafetensors(redhat_dir);
     ASSERT_FALSE(c.has_value());
@@ -2833,7 +2835,8 @@ TEST(ImportRealArchivesTest, ValidatesRealCheckpointsIfMounted) {
 
   // 4. Shuyuej Llama 3.3 70B Instruct GPTQ (non-static g_idx)
   const std::filesystem::path shuyuej_dir =
-      "/mnt/llm/checkpoints/hf/shuyuej/Llama-3.3-70B-Instruct-GPTQ@3a7f7f7d46e362291821aaefb0a38b632f1190a8";
+      "/mnt/llm/checkpoints/hf/shuyuej/"
+      "Llama-3.3-70B-Instruct-GPTQ@3a7f7f7d46e362291821aaefb0a38b632f1190a8";
   if (std::filesystem::exists(shuyuej_dir)) {
     auto c = ReadSafetensors(shuyuej_dir);
     ASSERT_FALSE(c.has_value());
@@ -2871,41 +2874,59 @@ TEST(ImportRealArchivesTest, ReadAllArchivedM35Exl3Checkpoints) {
     format::Codebook expected_codebook;
   };
   const std::array<Case, 18> kCases = {{
-      {"/mnt/llm/checkpoints/hf/benthecarman/MiMo-V2.6-Flash-RL-exl3@5ae87b830eb950c705967aea6130601a8e1f74a5",
+      {"/mnt/llm/checkpoints/hf/benthecarman/"
+       "MiMo-V2.6-Flash-RL-exl3@5ae87b830eb950c705967aea6130601a8e1f74a5",
        "mimo_v2", format::Codebook::kMul1},
-      {"/mnt/llm/checkpoints/hf/turboderp/Mistral-Small-4-119B-2603-exl3@0c2fc726b6be9359236c75eed71eda97ddc2a156",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "Mistral-Small-4-119B-2603-exl3@0c2fc726b6be9359236c75eed71eda97ddc2a156",
        "mistral3", format::Codebook::kMul1},
-      {"/mnt/llm/checkpoints/hf/turboderp/Mistral-Small-4-119B-2603-exl3@1aabb209e7961258acea420e9e62b45c5bb80351",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "Mistral-Small-4-119B-2603-exl3@1aabb209e7961258acea420e9e62b45c5bb80351",
        "mistral3", format::Codebook::kMul1},
-      {"/mnt/llm/checkpoints/hf/turboderp/Mistral-Small-4-119B-2603-exl3@2a11afcd95023bbe7e840cfe9978e85d6526c6d1",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "Mistral-Small-4-119B-2603-exl3@2a11afcd95023bbe7e840cfe9978e85d6526c6d1",
        "mistral3", format::Codebook::kMul1},
-      {"/mnt/llm/checkpoints/hf/turboderp/Muse-Glimmer-30B-exl3@cbe266d6c3be4476bf7f47ae7cf8402d990a2bdc",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "Muse-Glimmer-30B-exl3@cbe266d6c3be4476bf7f47ae7cf8402d990a2bdc",
        "muse_glimmer", format::Codebook::kMul1},
-      {"/mnt/llm/checkpoints/hf/turboderp/Qwen3.8-27B-exl3@113cf7ab958054860e43fb7f3063b1af19171095",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "Qwen3.8-27B-exl3@113cf7ab958054860e43fb7f3063b1af19171095",
        "qwen3_5", format::Codebook::kMul1},
-      {"/mnt/llm/checkpoints/hf/turboderp/Qwen3.8-27B-exl3@86b95530f9d365d90dd24d01a997a8de0cdf6c55",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "Qwen3.8-27B-exl3@86b95530f9d365d90dd24d01a997a8de0cdf6c55",
        "qwen3_5", format::Codebook::kMul1},
-      {"/mnt/llm/checkpoints/hf/turboderp/Qwen3.8-Flash-Next-exl3@69e33439ae950f17bcbe95c98f117d80f759ab6d",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "Qwen3.8-Flash-Next-exl3@69e33439ae950f17bcbe95c98f117d80f759ab6d",
        "qwen4_exp", format::Codebook::kMul1},
-      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-26B-A4B-it-exl3@5b468457d26d607826eade1abd086dc9119000f2",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "gemma-4-26B-A4B-it-exl3@5b468457d26d607826eade1abd086dc9119000f2",
        "gemma4", format::Codebook::kMcg},
-      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-26B-A4B-it-exl3@7102602329b793263e5490c7a575d5364e6052cb",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "gemma-4-26B-A4B-it-exl3@7102602329b793263e5490c7a575d5364e6052cb",
        "gemma4", format::Codebook::kMcg},
-      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-26B-A4B-it-exl3@d20a0b4062b632525d9e2263a170e9b0de1cbde4",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "gemma-4-26B-A4B-it-exl3@d20a0b4062b632525d9e2263a170e9b0de1cbde4",
        "gemma4", format::Codebook::kMcg},
-      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-26B-A4B-it-exl3@fcd233b05c0b89563035be29e26d681fbf2bcc1d",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "gemma-4-26B-A4B-it-exl3@fcd233b05c0b89563035be29e26d681fbf2bcc1d",
        "gemma4", format::Codebook::kMcg},
-      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-31b-it-exl3@13e18523c7f3114b020544e4e5639e56c71d0c3a",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "gemma-4-31b-it-exl3@13e18523c7f3114b020544e4e5639e56c71d0c3a",
        "gemma4", format::Codebook::kMul1},
-      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-31b-it-exl3@37c1d76c7d1a43592f97078478948447e1f98cea",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "gemma-4-31b-it-exl3@37c1d76c7d1a43592f97078478948447e1f98cea",
        "gemma4", format::Codebook::kMul1},
-      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-31b-it-exl3@5b4652179c3b1ffc88d108e9181151f94f0bbb46",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "gemma-4-31b-it-exl3@5b4652179c3b1ffc88d108e9181151f94f0bbb46",
        "gemma4", format::Codebook::kMul1},
-      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-31b-it-exl3@d27c062bce9ded8a4468524d987826a048c98a91",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "gemma-4-31b-it-exl3@d27c062bce9ded8a4468524d987826a048c98a91",
        "gemma4", format::Codebook::kMcg},
-      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-31b-it-exl3@d72250d4ee4c0f348a788287dbba332be43931b7",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "gemma-4-31b-it-exl3@d72250d4ee4c0f348a788287dbba332be43931b7",
        "gemma4", format::Codebook::kMul1},
-      {"/mnt/llm/checkpoints/hf/turboderp/gpt-oss-120b-exl3@2afc5709f5cd74889dbf1ce0932b03f33edec515",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "gpt-oss-120b-exl3@2afc5709f5cd74889dbf1ce0932b03f33edec515",
        "gpt_oss", format::Codebook::kMul1},
   }};
 
@@ -2948,11 +2969,14 @@ TEST(ImportRealArchivesTest, NormalizeGemma4DenseAndMoeExl3Checkpoints) {
     std::uint32_t expected_experts;
   };
   const std::array<Case, 3> kCases = {{
-      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-31b-it-exl3@13e18523c7f3114b020544e4e5639e56c71d0c3a",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "gemma-4-31b-it-exl3@13e18523c7f3114b020544e4e5639e56c71d0c3a",
        false, format::Codebook::kMul1, 0},
-      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-31b-it-exl3@d27c062bce9ded8a4468524d987826a048c98a91",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "gemma-4-31b-it-exl3@d27c062bce9ded8a4468524d987826a048c98a91",
        false, format::Codebook::kMcg, 0},
-      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-26B-A4B-it-exl3@5b468457d26d607826eade1abd086dc9119000f2",
+      {"/mnt/llm/checkpoints/hf/turboderp/"
+       "gemma-4-26B-A4B-it-exl3@5b468457d26d607826eade1abd086dc9119000f2",
        true, format::Codebook::kMcg, 128},
   }};
 
@@ -2984,8 +3008,7 @@ TEST(ImportRealArchivesTest, NormalizeGemma4DenseAndMoeExl3Checkpoints) {
           }
         }
       }
-      EXPECT_TRUE(found_expert_tensor)
-          << "Expected assembled expert tensors in " << c_info.path;
+      EXPECT_TRUE(found_expert_tensor) << "Expected assembled expert tensors in " << c_info.path;
     }
   }
 }

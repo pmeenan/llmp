@@ -16,9 +16,9 @@
 #include <vector>
 
 #include "ggml.h"
-#include "kernels/ggml/norm_fused.h"
 #include "kernels/ggml/graph_read_index.h"
 #include "kernels/ggml/kv_quant.h"
+#include "kernels/ggml/norm_fused.h"
 
 namespace llmp::kernels::ggml {
 namespace {

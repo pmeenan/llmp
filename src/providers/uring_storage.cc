@@ -195,10 +195,10 @@ Submission UringStorage::Submit(const IoRequest& request) {
     }
   } else {
     prepared = request.kind == IoKind::kRead
-                   ? ring_.PrepareRead(request.fd, request.memory, request.length,
-                                       request.offset, request.token)
-                   : ring_.PrepareWrite(request.fd, request.memory, request.length,
-                                        request.offset, request.token);
+                   ? ring_.PrepareRead(request.fd, request.memory, request.length, request.offset,
+                                       request.token)
+                   : ring_.PrepareWrite(request.fd, request.memory, request.length, request.offset,
+                                        request.token);
   }
   if (!prepared) {
     return Submission::kNotStarted;
@@ -227,8 +227,8 @@ std::expected<void, std::error_code> UringStorage::RegisterBuffers(
   }
   for (const IoSegment& segment : buffers) {
     const auto addr = reinterpret_cast<std::uintptr_t>(segment.memory);
-    if (segment.memory == nullptr || segment.length == 0 ||
-        (addr % kRequiredAlignment != 0) || (segment.length % kRequiredAlignment != 0)) {
+    if (segment.memory == nullptr || segment.length == 0 || (addr % kRequiredAlignment != 0) ||
+        (segment.length % kRequiredAlignment != 0)) {
       return std::unexpected(std::make_error_code(std::errc::invalid_argument));
     }
   }

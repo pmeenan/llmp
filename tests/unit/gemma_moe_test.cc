@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "kernels/ggml/topk_moe.h"
-
 #include <gtest/gtest.h>
 
 #include <array>
 #include <cstdint>
 #include <limits>
 #include <memory>
+
+#include "kernels/ggml/topk_moe.h"
 
 namespace {
 namespace kg = llmp::kernels::ggml;

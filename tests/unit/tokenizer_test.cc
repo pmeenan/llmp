@@ -3709,16 +3709,12 @@ TEST(PreTokenizer, M35GgufPresetsResolveAndCompile) {
 }
 
 TEST(PreTokenize, M35PresetsSplitHanDigitGroupsAndStages) {
-  EXPECT_EQ(Pieces("kimi-k2", "你好世界Hello1234"),
-            (Strings{"你好世界", "Hello", "123", "4"}));
+  EXPECT_EQ(Pieces("kimi-k2", "你好世界Hello1234"), (Strings{"你好世界", "Hello", "123", "4"}));
   EXPECT_EQ(Pieces("tiny_aya", "count 1234567 items"),
             (Strings{"count", " ", "1", "234", "567", " items"}));
   EXPECT_EQ(Pieces("laguna", "line1\n\nline2's 42"),
             (Strings{"line", "1", "\n\n", "line", "2", "'s", " ", "4", "2"}));
-  EXPECT_EQ(Pieces("ufakzeka", "日本語1234#tag"),
-            (Strings{"日本語", "123", "4", "#tag"}));
-  EXPECT_EQ(Pieces("bailingmoe", "Hello's 42!"),
-            (Strings{"Hello", "'s", " ", "4", "2", "!"}));
-  EXPECT_EQ(Pieces("seed-coder", "fn's 123"),
-            (Strings{"fn", "'s", " ", "1", "2", "3"}));
+  EXPECT_EQ(Pieces("ufakzeka", "日本語1234#tag"), (Strings{"日本語", "123", "4", "#tag"}));
+  EXPECT_EQ(Pieces("bailingmoe", "Hello's 42!"), (Strings{"Hello", "'s", " ", "4", "2", "!"}));
+  EXPECT_EQ(Pieces("seed-coder", "fn's 123"), (Strings{"fn", "'s", " ", "1", "2", "3"}));
 }

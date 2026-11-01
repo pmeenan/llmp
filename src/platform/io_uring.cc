@@ -157,8 +157,7 @@ std::expected<void, std::error_code> IoUring::UnregisterBuffers() {
   if (fd_ < 0) {
     return std::unexpected(std::make_error_code(std::errc::bad_file_descriptor));
   }
-  const long result =
-      ::syscall(__NR_io_uring_register, fd_, IORING_UNREGISTER_BUFFERS, nullptr, 0);
+  const long result = ::syscall(__NR_io_uring_register, fd_, IORING_UNREGISTER_BUFFERS, nullptr, 0);
   if (result < 0) {
     return std::unexpected(LastError());
   }

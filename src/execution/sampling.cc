@@ -401,9 +401,10 @@ std::expected<std::int32_t, SamplingError> Sample(std::span<const float> logits,
   return Draw(scratch, kept, UniformAt(key), -1);
 }
 
-std::expected<std::int32_t, SamplingError> SampleDraft(
-    std::span<const float> draft_logits, const SamplingParams& params,
-    const SamplingKey& key, std::vector<SamplingCandidate>& scratch) {
+std::expected<std::int32_t, SamplingError> SampleDraft(std::span<const float> draft_logits,
+                                                       const SamplingParams& params,
+                                                       const SamplingKey& key,
+                                                       std::vector<SamplingCandidate>& scratch) {
   return Sample(draft_logits, params,
                 {.seed = key.seed, .stream = key.stream ^ kDraftStream, .position = key.position},
                 scratch);
@@ -453,9 +454,8 @@ std::expected<DraftVerdict, SamplingError> VerifyDraft(std::span<const float> lo
 }
 
 std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
-    std::span<const float> target_logits, std::span<const float> draft_logits,
-    std::int32_t draft, const SamplingParams& params, const SamplingKey& key,
-    std::vector<SamplingCandidate>& scratch) {
+    std::span<const float> target_logits, std::span<const float> draft_logits, std::int32_t draft,
+    const SamplingParams& params, const SamplingKey& key, std::vector<SamplingCandidate>& scratch) {
   if (!ParamsValid(params)) {
     return std::unexpected(SamplingError::kInvalidParams);
   }

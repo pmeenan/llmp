@@ -165,11 +165,12 @@ model::StateTensorContract Fixed(std::string name, model::StateKind kind, std::u
 model::StateContract State(const Instance& in) {
   const Dims d = DimsOf(in);
   return {
-      .tensors = {
-          Fixed("conv", model::StateKind::kConvolution, (d.conv - 1) * d.conv_ch() * 4),
-          Fixed("recurrent", model::StateKind::kRecurrent,
-                d.state_size * d.head_dim * d.heads * 4),
-      },
+      .tensors =
+          {
+              Fixed("conv", model::StateKind::kConvolution, (d.conv - 1) * d.conv_ch() * 4),
+              Fixed("recurrent", model::StateKind::kRecurrent,
+                    d.state_size * d.head_dim * d.heads * 4),
+          },
   };
 }
 
@@ -242,7 +243,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     b.SetOwner(static_cast<std::uint8_t>(s));
     const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
     if (seg_verify) {
-      f.step.Save(in, "xbc", b.Reshape(b.Cont(rows_of(xbc, s, 1)), Shape({conv_ch, segments[s].rows})),
+      f.step.Save(in, "xbc",
+                  b.Reshape(b.Cont(rows_of(xbc, s, 1)), Shape({conv_ch, segments[s].rows})),
                   static_cast<std::uint8_t>(s));
     }
     const ir::TensorId cols = b.Cont(b.Transpose(rows_of(xbc, s, 1)));
@@ -270,13 +272,12 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
 
     const ir::TensorId x_ssm = b.View(conv, Shape({d.head_dim, d.heads, n, 1}),
                                       {el, d.head_dim * el, conv_ch * el, conv_ch * n * el}, 0);
-    const ir::TensorId b_ssm = b.View(conv, Shape({d.state_size, d.groups, n, 1}),
-                                      {el, d.state_size * el, conv_ch * el, conv_ch * n * el},
-                                      d_inner * el);
-    const ir::TensorId c_ssm =
+    const ir::TensorId b_ssm =
         b.View(conv, Shape({d.state_size, d.groups, n, 1}),
-               {el, d.state_size * el, conv_ch * el, conv_ch * n * el},
-               (d_inner + d.groups * d.state_size) * el);
+               {el, d.state_size * el, conv_ch * el, conv_ch * n * el}, d_inner * el);
+    const ir::TensorId c_ssm = b.View(conv, Shape({d.state_size, d.groups, n, 1}),
+                                      {el, d.state_size * el, conv_ch * el, conv_ch * n * el},
+                                      (d_inner + d.groups * d.state_size) * el);
 
     const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
     if (seg_verify) {
@@ -288,9 +289,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
 
     const ir::TensorId state =
         b.Reshape(f.State(s, 1), Shape({d.state_size, d.head_dim, d.heads, 1}));
-    const ir::Outputs ran =
-        b.GatedDeltaNet(b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm), rows_of(gate, s, 2),
-                        rows_of(beta, s, 2), state);
+    const ir::Outputs ran = b.GatedDeltaNet(b.Cont(c_ssm), b.Cont(b_ssm), b.Cont(x_ssm),
+                                            rows_of(gate, s, 2), rows_of(beta, s, 2), state);
     if (!seg_verify) {
       const ir::TensorId recurrent =
           b.Reshape(ran[1], Shape({d.state_size * d.head_dim * d.heads, 1}));
@@ -356,13 +356,12 @@ std::expected<void, std::string> Commit(Fragment& f) {
     const std::uint64_t el = 4;
     const ir::TensorId x_ssm = b.View(conv, Shape({d.head_dim, d.heads, n, 1}),
                                       {el, d.head_dim * el, conv_ch * el, conv_ch * n * el}, 0);
-    const ir::TensorId b_ssm = b.View(conv, Shape({d.state_size, d.groups, n, 1}),
-                                      {el, d.state_size * el, conv_ch * el, conv_ch * n * el},
-                                      d_inner * el);
-    const ir::TensorId c_ssm =
+    const ir::TensorId b_ssm =
         b.View(conv, Shape({d.state_size, d.groups, n, 1}),
-               {el, d.state_size * el, conv_ch * el, conv_ch * n * el},
-               (d_inner + d.groups * d.state_size) * el);
+               {el, d.state_size * el, conv_ch * el, conv_ch * n * el}, d_inner * el);
+    const ir::TensorId c_ssm = b.View(conv, Shape({d.state_size, d.groups, n, 1}),
+                                      {el, d.state_size * el, conv_ch * el, conv_ch * n * el},
+                                      (d_inner + d.groups * d.state_size) * el);
 
     const ir::TensorId dt_saved = f.step.Saved(in, "dt", s, d.heads);
     const ir::TensorId dt_heads = b.Reshape(dt_saved, Shape({1, d.heads, n, 1}));
@@ -467,7 +466,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
         conv[c] = Silu(s);
       }
 
-      // Slices from conv: x_ssm [head_dim, heads], b_ssm [state_size, groups], c_ssm [state_size, groups]
+      // Slices from conv: x_ssm [head_dim, heads], b_ssm [state_size, groups], c_ssm [state_size,
+      // groups]
       const double* x_ssm = &conv[0];
       const double* b_ssm = &conv[d_inner];
       const double* c_ssm = &conv[d_inner + d.groups * d.state_size];
@@ -478,7 +478,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
         const double* k = &b_ssm[gh * d.state_size];
         const double* v = &x_ssm[h * d.head_dim];
 
-        const double dt_val = Softplus(dt_raw[(r * d.heads) + h] + static_cast<double>(weight(kDtBias)[h]));
+        const double dt_val =
+            Softplus(dt_raw[(r * d.heads) + h] + static_cast<double>(weight(kDtBias)[h]));
         const double a_val = d.a_log ? -static_cast<double>(std::exp(weight(kA)[h]))
                                      : static_cast<double>(weight(kA)[h]);
         const double decay = std::exp(dt_val * a_val);
@@ -491,7 +492,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
           double kv = 0.0;
           for (std::uint64_t i = 0; i < d.state_size; ++i) kv += s[i + (d.state_size * c)] * k[i];
           const double delta = beta * (v[c] - kv);
-          for (std::uint64_t i = 0; i < d.state_size; ++i) s[i + (d.state_size * c)] += k[i] * delta;
+          for (std::uint64_t i = 0; i < d.state_size; ++i)
+            s[i + (d.state_size * c)] += k[i] * delta;
         }
 
         double* o = &out[(r * d_inner) + (h * d.head_dim)];
@@ -499,7 +501,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
         const double d_mult = static_cast<double>(weight(kD)[h]);
         for (std::uint64_t c = 0; c < d.head_dim; ++c) {
           double a_out = 0.0;
-          for (std::uint64_t i = 0; i < d.state_size; ++i) a_out += s[i + (d.state_size * c)] * q[i];
+          for (std::uint64_t i = 0; i < d.state_size; ++i)
+            a_out += s[i + (d.state_size * c)] * q[i];
           o[c] = a_out * scale + v[c] * d_mult;
         }
       }

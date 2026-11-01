@@ -4,8 +4,8 @@
 #include <cstring>
 #include <limits>
 
-#include "kernels/ggml/topk_moe.h"
 #include "kernels/ggml/launch.h"
+#include "kernels/ggml/topk_moe.h"
 #include "moe-weighted-reduction.cuh"
 #include "topk-moe.cuh"
 

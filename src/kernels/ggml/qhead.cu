@@ -13,8 +13,8 @@
 
 #include "base/bytes.h"
 #include "common.cuh"
-#include "kernels/ggml/qhead.h"
 #include "kernels/ggml/launch.h"
+#include "kernels/ggml/qhead.h"
 
 namespace llmp::kernels::ggml {
 namespace {

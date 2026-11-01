@@ -280,16 +280,16 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
     if (rule.target) continue;
     if (const auto match = nd::Match(rule.pattern, name, layers)) {
       if (found && found->pattern != rule.pattern) return std::nullopt;
-      found = ResolvedName{rule.pattern,
-                           match->digits,
-                           (rule.any_part || container == "safetensors" || container == "mlx" ||
-                            container == "exl3")
-                               ? source_part
-                               : rule.part,
-                           rule.experts,
-                           match->index,
-                           match->is_expert,
-                           match->is_shard};
+      found = ResolvedName{
+          rule.pattern,
+          match->digits,
+          (rule.any_part || container == "safetensors" || container == "mlx" || container == "exl3")
+              ? source_part
+              : rule.part,
+          rule.experts,
+          match->index,
+          match->is_expert,
+          match->is_shard};
     }
   }
   for (const auto& alias : t.tensor_aliases)
@@ -300,7 +300,7 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
           found = ResolvedName{alias.canonical,
                                match->digits,
                                (rule.any_part || container == "safetensors" || container == "mlx" ||
-                             container == "exl3")
+                                container == "exl3")
                                    ? source_part
                                    : rule.part,
                                rule.experts,
@@ -316,35 +316,36 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
             std::string(name.substr(0, name.size() - suffix.size())) + ".weight";
         if (auto weight = TensorName(t, container, base, layers, source_part, false)) {
           if (!weight->digits.empty())
-            weight->digits = name.substr(
-                static_cast<std::size_t>(weight->digits.data() - base.data()),
-                weight->digits.size());
+            weight->digits =
+                name.substr(static_cast<std::size_t>(weight->digits.data() - base.data()),
+                            weight->digits.size());
           weight->part = source_part;
           return weight;
         }
       }
     }
     if (source_part != format::PartRole::kData && source_part != format::PartRole::kCodes) {
-    std::string_view stripped_name = name;
-    if (stripped_name.ends_with(".nvfp4_csf_fixed") ||
-        stripped_name.ends_with(".mxfp4_csf_fixed")) {
-      stripped_name.remove_suffix(16);
-    }
-    for (std::string_view suffix :
-         {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".weight_bias", ".weight_zero",
-          ".scales", ".scale", ".biases", ".zeros"}) {
-      if (!stripped_name.ends_with(suffix)) continue;
-      const std::string base =
-          std::string(stripped_name.substr(0, stripped_name.size() - suffix.size())) + ".weight";
-      if (auto weight = TensorName(t, container, base, layers, format::PartRole::kCodes, false)) {
-        if (!weight->digits.empty())
-          weight->digits = name.substr(
-              static_cast<std::size_t>(weight->digits.data() - base.data()), weight->digits.size());
-        weight->part = source_part;
-        return weight;
+      std::string_view stripped_name = name;
+      if (stripped_name.ends_with(".nvfp4_csf_fixed") ||
+          stripped_name.ends_with(".mxfp4_csf_fixed")) {
+        stripped_name.remove_suffix(16);
+      }
+      for (std::string_view suffix :
+           {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".weight_bias", ".weight_zero",
+            ".scales", ".scale", ".biases", ".zeros"}) {
+        if (!stripped_name.ends_with(suffix)) continue;
+        const std::string base =
+            std::string(stripped_name.substr(0, stripped_name.size() - suffix.size())) + ".weight";
+        if (auto weight = TensorName(t, container, base, layers, format::PartRole::kCodes, false)) {
+          if (!weight->digits.empty())
+            weight->digits =
+                name.substr(static_cast<std::size_t>(weight->digits.data() - base.data()),
+                            weight->digits.size());
+          weight->part = source_part;
+          return weight;
+        }
       }
     }
-  }
   }
   return found;
 }
@@ -1325,12 +1326,11 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       return Bad("invalid source tensor name", ItemKind::kTensor, i);
     const auto name =
         TensorName(t, s.container, tensor.name, static_cast<std::uint32_t>(layers), tensor.part);
-    const bool is_semantic = SemanticTensor(m, tensor.name) ||
-                             tensor.name.ends_with(".nvfp4_csf_exceptions") ||
-                             tensor.name.ends_with(".mxfp4_csf_exceptions") ||
-                             tensor.name.ends_with(".g_idx") || tensor.name == "g_idx" ||
-                             tensor.name.ends_with(".weight_g_idx") ||
-                             tensor.name.ends_with(".weight_shape");
+    const bool is_semantic =
+        SemanticTensor(m, tensor.name) || tensor.name.ends_with(".nvfp4_csf_exceptions") ||
+        tensor.name.ends_with(".mxfp4_csf_exceptions") || tensor.name.ends_with(".g_idx") ||
+        tensor.name == "g_idx" || tensor.name.ends_with(".weight_g_idx") ||
+        tensor.name.ends_with(".weight_shape");
     if ((!name && IgnoredTensor(t, tensor.name, static_cast<std::uint32_t>(layers))) ||
         is_semantic) {
       const auto& extent = tensor.extent;

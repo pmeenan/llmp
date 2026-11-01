@@ -97,8 +97,7 @@ class PrefixBucketTable {
               std::chrono::steady_clock::time_point now);
   void Insert(const PrefixEndpointKey& key, std::uint64_t handle,
               std::chrono::steady_clock::time_point created,
-              std::chrono::steady_clock::time_point last_used,
-              std::uint64_t reuses);
+              std::chrono::steady_clock::time_point last_used, std::uint64_t reuses);
 
   std::optional<PrefixLookupHit> LookupLongest(
       const PrefixDomain& domain, std::span<const std::int32_t> prompt_tokens,

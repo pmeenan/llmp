@@ -6,10 +6,12 @@
 //
 // Part A: Whole-engine 5-group format coverage matrix qualification:
 //   1. GGUF K-quants, I-quants, legacy and dynamic mixes (all 21 encodings + multi-layer mix);
-//   2. Block-scaled micro-floating formats (MXFP4, NVFP4 [including CSF scales and atoms], MXFP8, FP8_E4M3);
+//   2. Block-scaled micro-floating formats (MXFP4, NVFP4 [including CSF scales and atoms], MXFP8,
+//   FP8_E4M3);
 //   3. AWQ, GPTQ and compressed-tensors (U4, U8 affine packed, symmetric with static g_idx);
 //   4. MLX affine (U4, U8 with group sizes 32, 64, 128);
-//   5. EXL3 trellis (3inst, mcg, mul1 across integer rates K=1..8, half-bit rates 2.5, 3.5, 4.5, and mixed-width MoE).
+//   5. EXL3 trellis (3inst, mcg, mul1 across integer rates K=1..8, half-bit rates 2.5, 3.5, 4.5,
+//   and mixed-width MoE).
 //
 // Part B: New-family kernel & primitive fallback qualification for M3.5 ops:
 //   MLA, KDA, Mamba2, LatentMoE, NoPE, unweighted QK-norm, value_scale, relu2,
@@ -45,6 +47,10 @@
 #include "ir/decompose.h"
 #include "ir/graph.h"
 #include "ir/verify.h"
+#include "kernels/common/lower.h"
+#include "kernels/ggml/capabilities.h"
+#include "kernels/ggml/lower.h"
+#include "kernels/ggml/plan_step.h"
 #include "kernels/reference/decode.h"
 #include "kernels/reference/decode_exl3.h"
 #include "kernels/reference/exec.h"
@@ -53,10 +59,6 @@
 #include "planner/select.h"
 #include "planner/step_shape.h"
 #include "spec/spec.h"
-#include "kernels/common/lower.h"
-#include "kernels/ggml/capabilities.h"
-#include "kernels/ggml/lower.h"
-#include "kernels/ggml/plan_step.h"
 
 namespace llmp {
 namespace {
@@ -102,11 +104,10 @@ std::vector<float> MatVecProduct(const std::vector<float>& w, std::span<const fl
 TEST(M35FormatQualificationTest, Group1GgufQuantFormatsCoveringSet) {
   // All 21 GGUF block quantization encodings in the covering set
   constexpr std::array<Encoding, 21> kGgufEncodings = {
-      Encoding::kQ1_0,   Encoding::kQ2_0,   Encoding::kQ4_0,   Encoding::kQ4_1,
-      Encoding::kQ5_0,   Encoding::kQ5_1,   Encoding::kQ8_0,   Encoding::kQ2_K,
-      Encoding::kQ3_K,   Encoding::kQ4_K,   Encoding::kQ5_K,   Encoding::kQ6_K,
-      Encoding::kIQ1_S,  Encoding::kIQ1_M,  Encoding::kIQ2_XXS, Encoding::kIQ2_XS,
-      Encoding::kIQ2_S,  Encoding::kIQ3_XXS, Encoding::kIQ3_S,  Encoding::kIQ4_NL,
+      Encoding::kQ1_0,   Encoding::kQ2_0,  Encoding::kQ4_0,    Encoding::kQ4_1,  Encoding::kQ5_0,
+      Encoding::kQ5_1,   Encoding::kQ8_0,  Encoding::kQ2_K,    Encoding::kQ3_K,  Encoding::kQ4_K,
+      Encoding::kQ5_K,   Encoding::kQ6_K,  Encoding::kIQ1_S,   Encoding::kIQ1_M, Encoding::kIQ2_XXS,
+      Encoding::kIQ2_XS, Encoding::kIQ2_S, Encoding::kIQ3_XXS, Encoding::kIQ3_S, Encoding::kIQ4_NL,
       Encoding::kIQ4_XS,
   };
 
@@ -514,7 +515,8 @@ TEST(M35FormatQualificationTest, Group5Exl3TrellisFormats) {
   constexpr std::uint64_t kN = 256;
 
   // Integer bitrates K=1..8 across codebooks 3inst, mcg, mul1
-  for (const auto cb : {format::Codebook::k3Inst, format::Codebook::kMcg, format::Codebook::kMul1}) {
+  for (const auto cb :
+       {format::Codebook::k3Inst, format::Codebook::kMcg, format::Codebook::kMul1}) {
     for (std::uint8_t bits = 1; bits <= 8; ++bits) {
       SCOPED_TRACE(std::format("EXL3 integer bits {} cb {}", bits, static_cast<int>(cb)));
       TensorFormat f{.encoding = Encoding::kExl3Trellis, .layout = Layout::kExl3Tiles};
@@ -601,8 +603,10 @@ ComponentRef C(std::string kind, std::vector<Param> params = {}) {
 }
 Param P(std::string name, ParamValue v) { return {.name = std::move(name), .value = std::move(v)}; }
 template <typename T>
-requires std::integral<T>
-ParamValue I(T v) { return ParamValue(static_cast<std::int64_t>(v)); }
+  requires std::integral<T>
+ParamValue I(T v) {
+  return ParamValue(static_cast<std::int64_t>(v));
+}
 ParamValue R(double v) { return ParamValue(v); }
 ParamValue N(std::string v) { return ParamValue(std::move(v)); }
 
@@ -641,10 +645,8 @@ TensorFormat Matrix3(Encoding e, std::uint64_t k, std::uint64_t n, std::uint64_t
   return f;
 }
 
-void QualifyComponentExecution(const cp::Instance& in,
-                               std::span<const TensorFormat> formats,
-                               std::span<const std::uint64_t> cells,
-                               std::span<const Step> steps,
+void QualifyComponentExecution(const cp::Instance& in, std::span<const TensorFormat> formats,
+                               std::span<const std::uint64_t> cells, std::span<const Step> steps,
                                [[maybe_unused]] double tolerance = 1e-4) {
   const auto shapes = in.def->shapes(in);
   ASSERT_TRUE(shapes.has_value());
@@ -706,7 +708,8 @@ void QualifyComponentExecution(const cp::Instance& in,
 
     // State tensors (KV cache / recurrent states)
     for (const cp::StepState& st : graph_res->step.state) {
-      std::vector<float> values(ir::Elements(graph_res->step.graph.tensor(st.tensor).shape()), 0.0f);
+      std::vector<float> values(ir::Elements(graph_res->step.graph.tensor(st.tensor).shape()),
+                                0.0f);
       ASSERT_TRUE(exec->BindValues(st.tensor, values));
     }
 
@@ -744,7 +747,9 @@ void QualifyComponentExecution(const cp::Instance& in,
       addrs.weight = [](const ir::WeightRef&, format::PartRole) { return 0ULL; };
       addrs.weight_rows = [](const ir::WeightRef&) { return 0ULL; };
       addrs.state = [](const ir::StateRef&) { return 0ULL; };
-      addrs.save = [](std::uint32_t, std::uint16_t, std::string_view, std::uint8_t) { return 0ULL; };
+      addrs.save = [](std::uint32_t, std::uint16_t, std::string_view, std::uint8_t) {
+        return 0ULL;
+      };
       addrs.save_rows = 0;
       addrs.activations = 0;
       addrs.activation_bytes = 0;
@@ -752,9 +757,8 @@ void QualifyComponentExecution(const cp::Instance& in,
       addrs.state_alignment = [](const ir::StateRef&) { return 256ULL; };
       addrs.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256ULL; };
 
-      auto lowered = kg::LowerStep(
-          kn::LowerInput{*plan, graph_res->step, step.shape, addrs},
-          registry, kg::DeviceChoices{});
+      auto lowered = kg::LowerStep(kn::LowerInput{*plan, graph_res->step, step.shape, addrs},
+                                   registry, kg::DeviceChoices{});
       // LowerStep succeeds or correctly measures execution requirements
       (void)lowered;
     }
@@ -797,10 +801,10 @@ TEST(M35KernelQualificationTest, Operation1AttentionMla) {
 
   // Direct query (q_lora_rank = 0)
   auto direct = cp::MakeInstance(
-      C("attention.mla", {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
-                          P("q_lora_rank", I(0)), P("kv_lora_rank", I(kKvLoraRank)),
-                          P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)),
-                          P("v_dim", I(kVDim)), P("rope_base", R(10000.0))}),
+      C("attention.mla",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)), P("q_lora_rank", I(0)),
+         P("kv_lora_rank", I(kKvLoraRank)), P("qk_nope_dim", I(kQkNopeDim)),
+         P("qk_rope_dim", I(kQkRopeDim)), P("v_dim", I(kVDim)), P("rope_base", R(10000.0))}),
       kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(direct.has_value()) << direct.error();
   std::vector<TensorFormat> dir_formats(10);
@@ -875,11 +879,11 @@ TEST(M35KernelQualificationTest, Operation5ExpertBias) {
   constexpr std::uint64_t kExperts = 8;
   constexpr std::uint64_t kExpertHidden = 16;
   auto in = cp::MakeInstance(
-      C("ffn.moe", {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("silu")),
-                    P("hidden", I(0)), P("experts", I(kExperts)), P("used", I(2)),
-                    P("expert_hidden", I(kExpertHidden)), P("router", N("softmax_topk")),
-                    P("router_bias", ParamValue(true)), P("expert_bias", ParamValue(true)),
-                    P("router_input", N("stream"))}),
+      C("ffn.moe",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("silu")), P("hidden", I(0)),
+         P("experts", I(kExperts)), P("used", I(2)), P("expert_hidden", I(kExpertHidden)),
+         P("router", N("softmax_topk")), P("router_bias", ParamValue(true)),
+         P("expert_bias", ParamValue(true)), P("router_input", N("stream"))}),
       kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value()) << in.error();
 
@@ -923,11 +927,10 @@ TEST(M35KernelQualificationTest, Operation7SwigluOaiActivation) {
   constexpr std::uint64_t kExperts = 8;
   constexpr std::uint64_t kExpertHidden = 16;
   auto in = cp::MakeInstance(
-      C("ffn.moe",
-        {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("swiglu_oai")),
-         P("limit", R(7.0)), P("hidden", I(0)), P("experts", I(kExperts)), P("used", I(2)),
-         P("expert_hidden", I(kExpertHidden)), P("router", N("softmax_topk")),
-         P("router_input", N("stream"))}),
+      C("ffn.moe", {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("swiglu_oai")),
+                    P("limit", R(7.0)), P("hidden", I(0)), P("experts", I(kExperts)),
+                    P("used", I(2)), P("expert_hidden", I(kExpertHidden)),
+                    P("router", N("softmax_topk")), P("router_input", N("stream"))}),
       kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value()) << in.error();
 
@@ -1068,9 +1071,8 @@ TEST(M35KernelQualificationTest, Operation12LongRoPE) {
 
 TEST(M35KernelQualificationTest, Operation13LayerNormCentered) {
   // norm.rms with norm = "layer"
-  auto in = cp::MakeInstance(
-      C("norm.rms", {P("norm", N("layer")), P("eps", R(1e-5))}),
-      kFacts, Site::kFinalNorm, 0, 3);
+  auto in = cp::MakeInstance(C("norm.rms", {P("norm", N("layer")), P("eps", R(1e-5))}), kFacts,
+                             Site::kFinalNorm, 0, 3);
   ASSERT_TRUE(in.has_value()) << in.error();
 
   std::vector<TensorFormat> formats{Vector(kWidth)};

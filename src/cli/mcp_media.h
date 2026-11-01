@@ -33,13 +33,13 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
 
 // Processes a single JSON-RPC 2.0 line and returns the response JSON string
 // (or std::nullopt for notifications such as "notifications/initialized").
-std::optional<std::string> HandleMcpMediaMessage(
-    std::string_view line, const McpMediaOptions& options,
-    const HttpPostFn& transport = nullptr);
+std::optional<std::string> HandleMcpMediaMessage(std::string_view line,
+                                                 const McpMediaOptions& options,
+                                                 const HttpPostFn& transport = nullptr);
 
 // Runs the stdio JSON-RPC 2.0 loop reading lines from `in` and writing responses to `out`.
-int RunMcpMedia(std::span<const std::string_view> args, std::FILE* in,
-                std::FILE* out, std::FILE* err);
+int RunMcpMedia(std::span<const std::string_view> args, std::FILE* in, std::FILE* out,
+                std::FILE* err);
 
 }  // namespace llmp::cli
 

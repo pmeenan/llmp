@@ -201,9 +201,9 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     // (serving.h Llm::Prefill).
     if (max_tokens == 0 || generation.stopped) return {};
     std::vector<float> last;
-    if (auto r = l.PreparePrompt(tokens, rendered.stable_boundary, last, reused, go_on, &prefill,
-                                 false, resume != nullptr, rendered.prefix_boundary,
-                                 rendered.caller_scope);
+    if (auto r =
+            l.PreparePrompt(tokens, rendered.stable_boundary, last, reused, go_on, &prefill, false,
+                            resume != nullptr, rendered.prefix_boundary, rendered.caller_scope);
         !r) {
       return capacity(r, "the prompt could not be processed: ");
     }
@@ -489,8 +489,7 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
   return result;
 }
 
-std::expected<std::uint32_t, api::Error> NodeBackend::CountTokens(
-    const api::ChatRequest& request) {
+std::expected<std::uint32_t, api::Error> NodeBackend::CountTokens(const api::ChatRequest& request) {
   Served* m = server_.Find(request.model);
   if (m == nullptr || !m->llm()) {
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));

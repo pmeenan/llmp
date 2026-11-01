@@ -92,8 +92,8 @@ std::expected<void, DecodeError> DecodeRows(const format::TensorFormat& format,
 bool CanDecodeOnCpu(const format::TensorFormat& format);
 
 // Decodes a 2D weight matrix (matrix 0) into row-major F32 floats.
-std::expected<std::vector<float>, DecodeError> DecodeLinearToF32(
-    const format::TensorFormat& format, std::span<const PartView> parts);
+std::expected<std::vector<float>, DecodeError> DecodeLinearToF32(const format::TensorFormat& format,
+                                                                 std::span<const PartView> parts);
 
 // The reverse into a single-part format's data (all its matrices' bytes):
 // rows.size() / ne[0] rows from `first` of matrix `matrix`. Dense F32, F16

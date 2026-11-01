@@ -159,8 +159,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         const std::uint64_t rows = pd.ne(1);
         const format::Shape half = Shape({hidden, rows});
         g = b.Cont(b.View(pair, half, ViewStrides(pd.nb[0], pd.nb[1], 0, half), 0));
-        u = b.Cont(b.View(pair, half, ViewStrides(pd.nb[0], pd.nb[1], 0, half),
-                          hidden * pd.nb[0]));
+        u = b.Cont(b.View(pair, half, ViewStrides(pd.nb[0], pd.nb[1], 0, half), hidden * pd.nb[0]));
       }
       const ir::TensorId r = b.Unary(g, ir::UnaryFn::kRelu);
       down = b.MatMul(w(kDown), b.Mul(b.Mul(r, r), u));
@@ -257,7 +256,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
   } else {
     std::span<const float> gate_w = gated ? io.weights.at(kGate) : std::span<const float>{};
     down = moe::GluReference(h, gate_w, io.weights.at(kUp), io.weights.at(kDown), width, hidden,
-                              Kind(in));
+                             Kind(in));
   }
   if (bare) {
     io.stream = std::move(down);

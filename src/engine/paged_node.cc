@@ -541,7 +541,8 @@ Status PagedNode::Start(Bytes budget, std::optional<NodePool> pool) {
       .slots = {},
       .slot_bytes = Bytes(settings_.slot_bytes),
       .stream = copy_lane_ != nullptr ? 0 : static_cast<std::uint32_t>(settings_.compute_streams),
-      .spill_stream = copy_lane_ != nullptr ? 1 : static_cast<std::uint32_t>(settings_.compute_streams + 1)};
+      .spill_stream =
+          copy_lane_ != nullptr ? 1 : static_cast<std::uint32_t>(settings_.compute_streams + 1)};
   for (std::size_t i = 0; i < settings_.slots; ++i) {
     landing.slots.push_back(zone_.base + (i * settings_.slot_bytes));
   }

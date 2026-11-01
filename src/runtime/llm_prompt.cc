@@ -209,13 +209,14 @@ void Llm::PromptSession::NextPhase() {
     phase_ = Phase::kChunk;
   } else {
     complete_ = true;
-    run_.expected_chunks = PredictPrefillLaunches(
-        reused_, static_cast<std::uint32_t>(tokens_.size()),
-        scoring_ ? model_.ScoreChunkRowsFor(branch_) : model_.max_rows_);
+    run_.expected_chunks =
+        PredictPrefillLaunches(reused_, static_cast<std::uint32_t>(tokens_.size()),
+                               scoring_ ? model_.ScoreChunkRowsFor(branch_) : model_.max_rows_);
     run_.hit_launches_verified =
         !scoring_ && !run_.stopped &&
         VerifyPrefillHitLaunches(static_cast<std::uint32_t>(tokens_.size()), reused_,
-                                 model_.max_rows_, run_.chunks).matched;
+                                 model_.max_rows_, run_.chunks)
+            .matched;
   }
 }
 
@@ -528,14 +529,15 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
       Stop();
       return {};
     }
-    prefix_checkpoint_pending_ =
-        !scoring_ && prefix_boundary_ != 0 && prefix_boundary_ >= branch_.history_.size() &&
-        !model_.HasSharedPrefixCheckpoint(std::span(tokens_).first(prefix_boundary_), caller_scope_);
+    prefix_checkpoint_pending_ = !scoring_ && prefix_boundary_ != 0 &&
+                                 prefix_boundary_ >= branch_.history_.size() &&
+                                 !model_.HasSharedPrefixCheckpoint(
+                                     std::span(tokens_).first(prefix_boundary_), caller_scope_);
     checkpoint_pending_ = stable_boundary_ != 0 && stable_boundary_ >= branch_.history_.size();
   } else if (next->phase == Phase::kCheckpoint) {
     if (prefix_checkpoint_pending_ && branch_.history_.size() == prefix_boundary_) {
-      auto captured = model_.CaptureSharedPrefixCheckpoint(branch_, caller_scope_, go_on,
-                                                           run_.stopped, this);
+      auto captured =
+          model_.CaptureSharedPrefixCheckpoint(branch_, caller_scope_, go_on, run_.stopped, this);
       prefix_checkpoint_pending_ = false;
       if (!captured) {
         return Fail(captured.error());

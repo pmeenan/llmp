@@ -24,18 +24,18 @@ inline constexpr std::size_t kDefaultHistoryWindow = 4096;
 // Suffix-matches the current request history against earlier positions within
 // `window` tokens, trying n-grams from max_ngram down to min_ngram, and proposes
 // up to `max_drafts` tokens that followed the most recent earlier match.
-std::vector<DraftProposal> ProposeHistoryCopyDrafts(
-    std::span<const std::int32_t> history, std::size_t max_drafts,
-    std::size_t window = kDefaultHistoryWindow, std::size_t max_ngram = 8,
-    std::size_t min_ngram = 4);
+std::vector<DraftProposal> ProposeHistoryCopyDrafts(std::span<const std::int32_t> history,
+                                                    std::size_t max_drafts,
+                                                    std::size_t window = kDefaultHistoryWindow,
+                                                    std::size_t max_ngram = 8,
+                                                    std::size_t min_ngram = 4);
 
 // Merges learned drafter proposals with history-copy proposals under a total
 // budget `max_budget`, prioritizing learned proposals and filling remaining
 // capacity with history-copy proposals.
-std::vector<DraftProposal> MergeDraftProposals(
-    std::span<const DraftProposal> learned,
-    std::span<const DraftProposal> history_copy,
-    std::size_t max_budget);
+std::vector<DraftProposal> MergeDraftProposals(std::span<const DraftProposal> learned,
+                                               std::span<const DraftProposal> history_copy,
+                                               std::size_t max_budget);
 
 struct HistoryCopyReplayReport {
   std::size_t total_positions = 0;
@@ -49,9 +49,10 @@ struct HistoryCopyReplayReport {
 
 // Simulates speculative decoding with history-copy proposals over a known
 // transcript starting after `prompt_prefix_len`.
-HistoryCopyReplayReport EvaluateHistoryCopyTranscript(
-    std::span<const std::int32_t> transcript, std::size_t prompt_prefix_len,
-    std::size_t draft_width = 4, std::size_t window = kDefaultHistoryWindow);
+HistoryCopyReplayReport EvaluateHistoryCopyTranscript(std::span<const std::int32_t> transcript,
+                                                      std::size_t prompt_prefix_len,
+                                                      std::size_t draft_width = 4,
+                                                      std::size_t window = kDefaultHistoryWindow);
 
 }  // namespace llmp::execution
 

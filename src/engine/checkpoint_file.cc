@@ -160,9 +160,8 @@ std::expected<std::vector<Range>, std::string> CheckpointMutableRanges(
     if (intersected.empty()) {
       continue;
     }
-    std::ranges::sort(intersected, [](const Range& a, const Range& b) {
-      return a.offset < b.offset;
-    });
+    std::ranges::sort(intersected,
+                      [](const Range& a, const Range& b) { return a.offset < b.offset; });
     std::vector<Range> merged;
     for (const Range& r : intersected) {
       if (merged.empty()) {
@@ -464,8 +463,8 @@ std::expected<CheckpointFile, CheckpointFailure> CheckpointFile::CaptureWriteBeh
 }
 
 std::expected<void, CheckpointFailure> CheckpointFile::Restore(
-    PagedNode& node, const Prepare& prepare, const Copy& copy,
-    const Continue& go_on, std::size_t* active_staging_windows) const {
+    PagedNode& node, const Prepare& prepare, const Copy& copy, const Continue& go_on,
+    std::size_t* active_staging_windows) const {
   if (fd_ < 0) {
     return Failure("no completed checkpoint file");
   }
@@ -540,14 +539,15 @@ std::expected<void, CheckpointFailure> CheckpointFile::Restore(
       Staging& next_window = *windows[(i + 1) % (has_two ? 2 : 1)];
       const Range& next_range = ranges_[i + 1];
       const std::uint64_t next_transfer = support::Round(next_range.bytes, kAlignment);
-      const auto next_bytes = std::span(next_window.memory(), static_cast<std::size_t>(next_transfer));
+      const auto next_bytes =
+          std::span(next_window.memory(), static_cast<std::size_t>(next_transfer));
       auto read_next = platform::TransferDirectFile(fd_, at, next_bytes, false);
       if (!read_next) {
         return Failure("reading checkpoint: " + std::system_category().message(read_next.error()),
                        mutated);
       }
-      if (!digests_.empty() &&
-          (i + 1 >= digests_.size() || base::Xxh3_128(std::as_bytes(next_bytes)) != digests_[i + 1])) {
+      if (!digests_.empty() && (i + 1 >= digests_.size() ||
+                                base::Xxh3_128(std::as_bytes(next_bytes)) != digests_[i + 1])) {
         return Failure("a turn checkpoint page's integrity digest does not match", mutated);
       }
     }

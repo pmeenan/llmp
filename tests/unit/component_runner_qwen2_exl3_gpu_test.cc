@@ -719,12 +719,11 @@ en::Status PublishKept(Lifetime& life) {
         range.offset > record.regions[0] || range.bytes > record.regions[0] - range.offset ||
         range.bytes > kStateCopyLimit - packed)
       return std::unexpected("kept state is not the admitted whole-extent footprint");
-    record.extents.push_back(
-        {.region = 0,
-         .index = static_cast<std::uint32_t>(range.offset / en::kPagedExtent),
-         .digest = llmp::base::Xxh3_128(
-             std::span(static_cast<const std::byte*>(life.saved_state) + packed,
-                       static_cast<std::size_t>(range.bytes)))});
+    record.extents.push_back({.region = 0,
+                              .index = static_cast<std::uint32_t>(range.offset / en::kPagedExtent),
+                              .digest = llmp::base::Xxh3_128(std::span(
+                                  static_cast<const std::byte*>(life.saved_state) + packed,
+                                  static_cast<std::size_t>(range.bytes)))});
     packed += range.bytes;
   }
   if (packed != receipt.saved_bytes) return std::unexpected("kept footprint byte count differs");

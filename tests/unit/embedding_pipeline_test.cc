@@ -113,8 +113,8 @@ TEST(EmbeddingPipelineTest, ResolveEmbeddingTaskPrefixCoversAll20Tasks) {
 TEST(EmbeddingPipelineTest, MeanPoolHiddenStatesComputesUnmaskedAverage) {
   // 3 tokens, hidden_dim = 4
   const std::vector<float> hidden_states = {
-      1.0F, 2.0F, 3.0F, 4.0F,  // t = 0
-      5.0F, 6.0F, 7.0F, 8.0F,  // t = 1
+      1.0F, 2.0F,  3.0F,  4.0F,  // t = 0
+      5.0F, 6.0F,  7.0F,  8.0F,  // t = 1
       9.0F, 10.0F, 11.0F, 12.0F  // t = 2
   };
 
@@ -142,9 +142,11 @@ TEST(EmbeddingPipelineTest, MeanPoolHiddenStatesComputesUnmaskedAverage) {
   EXPECT_FALSE(MeanPoolHiddenStates(hidden_states, mask, 3, 0).has_value());
   EXPECT_FALSE(MeanPoolHiddenStates(hidden_states, mask, 2, 4).has_value());  // size mismatch
   const std::vector<std::uint8_t> bad_mask = {1, 1};
-  EXPECT_FALSE(MeanPoolHiddenStates(hidden_states, bad_mask, 3, 4).has_value());  // mask length mismatch
+  EXPECT_FALSE(
+      MeanPoolHiddenStates(hidden_states, bad_mask, 3, 4).has_value());  // mask length mismatch
   const std::vector<std::uint8_t> all_masked = {0, 0, 0};
-  EXPECT_FALSE(MeanPoolHiddenStates(hidden_states, all_masked, 3, 4).has_value());  // active count is 0
+  EXPECT_FALSE(
+      MeanPoolHiddenStates(hidden_states, all_masked, 3, 4).has_value());  // active count is 0
 }
 
 TEST(EmbeddingPipelineTest, ProjectMeanPooledEmbeddingAppliesLinearProjection) {

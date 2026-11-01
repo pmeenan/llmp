@@ -219,7 +219,8 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
     const std::uint64_t most = server_.memory_->capacity();
     bool funded = true;
     if (pending_.messages_route) {
-      const auto bound = MessageJsonBytes(channel_.id, pending_.request.model, content_, tool_calls_);
+      const auto bound =
+          MessageJsonBytes(channel_.id, pending_.request.model, content_, tool_calls_);
       std::uint64_t peak = 0;
       funded = bound && !__builtin_add_overflow(std::uint64_t{*bound}, std::uint64_t{512}, &peak) &&
                body_charge.Add(*server_.memory_, peak);
@@ -245,13 +246,12 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
       } else if (pending_.literal) {
         body =
             LiteralCompletionJson(channel_.id, channel_.created, *pending_.literal, content_,
-                                  result->literal, finish, usage_,
-                                  static_cast<std::size_t>(most));
+                                  result->literal, finish, usage_, static_cast<std::size_t>(most));
       } else {
         body = std::expected<std::string, Error>(CompletionJson(
             channel_.id, channel_.created, pending_.request.model, content_,
-            reasoning_.empty() ? std::nullopt : std::optional<std::string_view>(reasoning_),
-            finish, usage_, tool_calls_));
+            reasoning_.empty() ? std::nullopt : std::optional<std::string_view>(reasoning_), finish,
+            usage_, tool_calls_));
       }
     }
     std::string().swap(content_);

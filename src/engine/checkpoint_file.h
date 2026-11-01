@@ -106,12 +106,10 @@ class CheckpointFile {
   // the direct-I/O file.
   static std::expected<CheckpointFile, CheckpointFailure> CaptureWriteBehind(
       PagedNode& node, const std::filesystem::path& directory, std::span<const Range> ranges,
-      const Copy& copy, const Continue& go_on = {},
-      std::size_t* active_windows_out = nullptr);
+      const Copy& copy, const Continue& go_on = {}, std::size_t* active_windows_out = nullptr);
   static std::expected<CheckpointFile, CheckpointFailure> CaptureWriteBehind(
-      PagedNode& node, const Place& place, std::span<const Range> ranges,
-      const Copy& copy, const Continue& go_on = {},
-      std::size_t* active_windows_out = nullptr);
+      PagedNode& node, const Place& place, std::span<const Range> ranges, const Copy& copy,
+      const Continue& go_on = {}, std::size_t* active_windows_out = nullptr);
   // A kept checkpoint adopted from the process before (D-105): its named
   // file beneath `dir`, which its record validated, holding `ranges`. It
   // must still be `expected` (the file the record names): another put in
@@ -132,11 +130,11 @@ class CheckpointFile {
   // windows (slots[i % 2]) when ranges > 1 and budget permits, falling back
   // to single-buffer without failing when low capacity allows only one buffer.
   std::expected<void, CheckpointFailure> Restore(
-      PagedNode& node, const Prepare& prepare, const Copy& copy,
-      const Continue& go_on = {}, std::size_t* active_staging_windows = nullptr) const;
+      PagedNode& node, const Prepare& prepare, const Copy& copy, const Continue& go_on = {},
+      std::size_t* active_staging_windows = nullptr) const;
   std::expected<void, CheckpointFailure> RestorePipelined(
-      PagedNode& node, const Prepare& prepare, const Copy& copy,
-      const Continue& go_on = {}, std::size_t* active_staging_windows = nullptr) const {
+      PagedNode& node, const Prepare& prepare, const Copy& copy, const Continue& go_on = {},
+      std::size_t* active_staging_windows = nullptr) const {
     return Restore(node, prepare, copy, go_on, active_staging_windows);
   }
   std::uint64_t bytes() const { return bytes_; }

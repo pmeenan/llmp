@@ -291,8 +291,7 @@ class PageInTest : public ::testing::TestWithParam<bool> {
       copy_stream_ = execution_.CreateStream().value();
       copy_streams_.push_back(copy_stream_);
       if (spill_stream) {
-        spill_copy_stream_ =
-            execution_.CreateStream(llmp::providers::StreamPriority::kLow).value();
+        spill_copy_stream_ = execution_.CreateStream(llmp::providers::StreamPriority::kLow).value();
         copy_streams_.push_back(spill_copy_stream_);
       }
       copy_lane_ = std::make_unique<DeviceService>(

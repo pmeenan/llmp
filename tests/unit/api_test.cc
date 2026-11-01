@@ -6570,8 +6570,8 @@ TEST_F(ServerTest, StableDiffusionWebUiRoutes) {
   EXPECT_THAT(bad_img2img_raw, StartsWith("HTTP/1.1 400 "));
 
   // POST /sdapi/v1/img2img (invalid/corrupted init_image -> 400 Bad Request)
-  const std::string corrupt_img2img_raw = Exchange(
-      PostPath("/sdapi/v1/img2img", R"({"init_images":["dGhpcyBpcyBub3QgYW4gaW1hZ2U="],"prompt":"test"})"));
+  const std::string corrupt_img2img_raw = Exchange(PostPath(
+      "/sdapi/v1/img2img", R"({"init_images":["dGhpcyBpcyBub3QgYW4gaW1hZ2U="],"prompt":"test"})"));
   EXPECT_THAT(corrupt_img2img_raw, StartsWith("HTTP/1.1 400 "));
 }
 
@@ -6607,8 +6607,7 @@ TEST_F(ServerTest, ChatCompletionsImageModelNonStreamingAndStreaming) {
   EXPECT_EQ(backend_.last_image_prompt, "paint an aurora");
 
   // Empty prompt error -> 400 Bad Request
-  const std::string empty_body =
-      R"({"model":"image","messages":[{"role":"user","content":""}]})";
+  const std::string empty_body = R"({"model":"image","messages":[{"role":"user","content":""}]})";
   const std::string empty_raw = Exchange(PostPath("/v1/chat/completions", empty_body));
   EXPECT_THAT(empty_raw, StartsWith("HTTP/1.1 400 "));
 }
@@ -6622,8 +6621,8 @@ TEST_F(ServerTest, AudioTranscriptionsRoutesAndWindowing) {
   std::string data_uri_1s = "data:audio/wav;base64," + b64_wav_1s;
 
   // JSON request with default response_format ("json")
-  const std::string json_body = std::format(
-      R"({{"model":"whisper","file":"{}","response_format":"json"}})", data_uri_1s);
+  const std::string json_body =
+      std::format(R"({{"model":"whisper","file":"{}","response_format":"json"}})", data_uri_1s);
   const std::string json_raw = Exchange(PostPath("/v1/audio/transcriptions", json_body));
   EXPECT_THAT(json_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
   EXPECT_THAT(json_raw, HasSubstr("Content-Type: application/json\r\n"));
@@ -6637,14 +6636,22 @@ TEST_F(ServerTest, AudioTranscriptionsRoutesAndWindowing) {
   // Multipart/form-data request with response_format "verbose_json"
   const std::string boundary = "----WebKitFormBoundaryAudioTest12345";
   std::string multipart_body;
-  multipart_body.append(std::format("--{}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper\r\n", boundary));
-  multipart_body.append(std::format("--{}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n", boundary));
-  multipart_body.append(std::format("--{}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n", boundary));
-  multipart_body.append(std::format("--{}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n", boundary));
+  multipart_body.append(std::format(
+      "--{}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper\r\n", boundary));
+  multipart_body.append(std::format(
+      "--{}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n",
+      boundary));
+  multipart_body.append(std::format(
+      "--{}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n", boundary));
+  multipart_body.append(
+      std::format("--{}\r\nContent-Disposition: form-data; name=\"file\"; "
+                  "filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+                  boundary));
   multipart_body.append(reinterpret_cast<const char*>(wav_1s->data()), wav_1s->size());
   multipart_body.append(std::format("\r\n--{}--\r\n", boundary));
 
-  const std::string mp_raw = Exchange(PostMultipart("/v1/audio/transcriptions", boundary, multipart_body));
+  const std::string mp_raw =
+      Exchange(PostMultipart("/v1/audio/transcriptions", boundary, multipart_body));
   EXPECT_THAT(mp_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
   EXPECT_THAT(mp_raw, HasSubstr("Content-Type: application/json\r\n"));
   auto mp_doc = json::Parse(BodyOf(mp_raw));
@@ -6657,29 +6664,31 @@ TEST_F(ServerTest, AudioTranscriptionsRoutesAndWindowing) {
   EXPECT_EQ(backend_.transcribe_audio_calls.load(), 2U);
 
   // Text response format
-  const std::string text_body = std::format(
-      R"({{"model":"whisper","file":"{}","response_format":"text"}})", data_uri_1s);
+  const std::string text_body =
+      std::format(R"({{"model":"whisper","file":"{}","response_format":"text"}})", data_uri_1s);
   const std::string text_raw = Exchange(PostPath("/v1/audio/transcriptions", text_body));
   EXPECT_THAT(text_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
   EXPECT_THAT(text_raw, HasSubstr("Content-Type: text/plain\r\n"));
   EXPECT_EQ(BodyOf(text_raw), "Hello world transcribing audio\n");
 
   // SRT response format
-  const std::string srt_body = std::format(
-      R"({{"model":"whisper","file":"{}","response_format":"srt"}})", data_uri_1s);
+  const std::string srt_body =
+      std::format(R"({{"model":"whisper","file":"{}","response_format":"srt"}})", data_uri_1s);
   const std::string srt_raw = Exchange(PostPath("/v1/audio/transcriptions", srt_body));
   EXPECT_THAT(srt_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
   EXPECT_THAT(srt_raw, HasSubstr("Content-Type: text/plain\r\n"));
-  EXPECT_THAT(BodyOf(srt_raw), HasSubstr("00:00:00,000 --> 00:00:01,000\nHello world transcribing audio\n"));
+  EXPECT_THAT(BodyOf(srt_raw),
+              HasSubstr("00:00:00,000 --> 00:00:01,000\nHello world transcribing audio\n"));
 
   // VTT response format
-  const std::string vtt_body = std::format(
-      R"({{"model":"whisper","file":"{}","response_format":"vtt"}})", data_uri_1s);
+  const std::string vtt_body =
+      std::format(R"({{"model":"whisper","file":"{}","response_format":"vtt"}})", data_uri_1s);
   const std::string vtt_raw = Exchange(PostPath("/v1/audio/transcriptions", vtt_body));
   EXPECT_THAT(vtt_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
   EXPECT_THAT(vtt_raw, HasSubstr("Content-Type: text/vtt\r\n"));
   EXPECT_THAT(BodyOf(vtt_raw), StartsWith("WEBVTT\n\n"));
-  EXPECT_THAT(BodyOf(vtt_raw), HasSubstr("00:00:00.000 --> 00:00:01.000\nHello world transcribing audio\n"));
+  EXPECT_THAT(BodyOf(vtt_raw),
+              HasSubstr("00:00:00.000 --> 00:00:01.000\nHello world transcribing audio\n"));
 
   // Invalid WAV header -> 400 Bad Request (invalid_wav_header)
   const std::string bad_wav_body =

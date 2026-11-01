@@ -287,7 +287,8 @@ std::expected<std::vector<float>, std::string> TruncateAndNormalizeEmbedding(
     return std::unexpected("target_dim must be positive and <= embedding.size()");
   }
   if (!IsSupportedMatryoshkaDim(target_dim) && target_dim != embedding.size()) {
-    return std::unexpected("unsupported Matryoshka target dimension: " + std::to_string(target_dim));
+    return std::unexpected("unsupported Matryoshka target dimension: " +
+                           std::to_string(target_dim));
   }
 
   double sum_sq = 0.0;
@@ -307,8 +308,8 @@ std::expected<std::vector<float>, std::string> TruncateAndNormalizeEmbedding(
   return out;
 }
 
-std::expected<float, std::string> CosineSimilarity(
-    std::span<const float> a, std::span<const float> b, float eps) {
+std::expected<float, std::string> CosineSimilarity(std::span<const float> a,
+                                                   std::span<const float> b, float eps) {
   if (a.empty() || a.size() != b.size()) {
     return std::unexpected("vectors must be non-empty and of equal size");
   }

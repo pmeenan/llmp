@@ -19,8 +19,8 @@ namespace llmp::kernels::ggml {
 // evidence entries, not model geometry limits. In particular, rows=W*H*N
 // alone must not admit a differently shaped image or batch. Other shapes
 // retain direct convolution unless the caller supplies explicit tuning.
-constexpr bool IsQualifiedSpatialTiledShape(std::uint64_t w, std::uint64_t h,
-                                           std::uint64_t cin, std::uint64_t cout) {
+constexpr bool IsQualifiedSpatialTiledShape(std::uint64_t w, std::uint64_t h, std::uint64_t cin,
+                                            std::uint64_t cout) {
   constexpr std::array<std::array<std::uint64_t, 4>, 13> qualified{{
       {64, 64, 64, 1152},
       {64, 64, 1152, 1152},

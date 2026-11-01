@@ -130,15 +130,13 @@ TEST(AudioPipelineTest, RefusesCorruptOrTruncatedHeaders) {
   EXPECT_FALSE(InspectWavHeader(short_bytes).has_value());
 
   // Not a WAVE RIFF
-  std::vector<std::uint8_t> not_wave = {
-      'R', 'I', 'F', 'F', 0x20, 0, 0, 0, 'A', 'V', 'I', ' '
-  };
+  std::vector<std::uint8_t> not_wave = {'R', 'I', 'F', 'F', 0x20, 0, 0, 0, 'A', 'V', 'I', ' '};
   EXPECT_FALSE(InspectWavHeader(not_wave).has_value());
 
   // Truncated chunk payload
   std::vector<std::uint8_t> trunc_chunk = {
-      'R', 'I', 'F', 'F', 0x20, 0, 0, 0, 'W', 'A', 'V', 'E',
-      'f', 'm', 't', ' ', 0x10, 0, 0, 0  // says 16 bytes payload, but ends here
+      'R', 'I', 'F', 'F', 0x20, 0,   0,    0, 'W', 'A',
+      'V', 'E', 'f', 'm', 't',  ' ', 0x10, 0, 0,   0  // says 16 bytes payload, but ends here
   };
   EXPECT_FALSE(InspectWavHeader(trunc_chunk).has_value());
 }

@@ -16,9 +16,9 @@
 #include "common.cuh"
 #include "dequantize.cuh"
 #include "kernels/ggml/ds4_product_raw.h"
-#include "kernels/ggml/outa.h"
 #include "kernels/ggml/ggml_support.h"
 #include "kernels/ggml/launch.h"
+#include "kernels/ggml/outa.h"
 #include "kernels/ggml/validate_util.h"
 
 namespace llmp::kernels::ggml {

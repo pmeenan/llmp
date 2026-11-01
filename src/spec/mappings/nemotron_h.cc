@@ -14,8 +14,8 @@ namespace llmp::spec::mappings {
 namespace {
 using enum ValueType;
 
-constexpr std::array<std::string_view, 2> kNemotronHSourceArchitectures{
-    "nemotron_h_moe", "nemotron_h_text"};
+constexpr std::array<std::string_view, 2> kNemotronHSourceArchitectures{"nemotron_h_moe",
+                                                                        "nemotron_h_text"};
 constexpr std::array<std::string_view, 3> kNemotronHContainers{"gguf", "safetensors", "mlx"};
 
 constexpr std::array kNemotronHLayerTypeCodes{
@@ -30,8 +30,11 @@ constexpr std::array kNemotronHSlots = {
     SlotRule{.slot = "mamba", .site = Site::kLayer, .kind = "attention.mamba2", .layer_types = "m"},
     SlotRule{
         .slot = "attention", .site = Site::kLayer, .kind = "attention.dense", .layer_types = "a"},
-    SlotRule{
-        .slot = "moe", .site = Site::kLayer, .kind = "ffn.moe", .layer_types = "e", .gate = "expert_count"},
+    SlotRule{.slot = "moe",
+             .site = Site::kLayer,
+             .kind = "ffn.moe",
+             .layer_types = "e",
+             .gate = "expert_count"},
     SlotRule{.slot = "ffn", .site = Site::kLayer, .kind = "ffn.glu", .layer_types = "d"},
     SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
     SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
@@ -44,10 +47,8 @@ constexpr std::array kNemotronHFolds = {
 };
 
 constexpr std::array kNemotronHTensors = {
-    TensorRule{.pattern = names::kTokenEmbd.gguf,
-               .slot = "embedding",
-               .role = "table",
-               .any_part = true},
+    TensorRule{
+        .pattern = names::kTokenEmbd.gguf, .slot = "embedding", .role = "table", .any_part = true},
 
     // mamba (layer_types = "m")
     TensorRule{.pattern = names::kAttnNorm.gguf,
@@ -59,31 +60,19 @@ constexpr std::array kNemotronHTensors = {
                .role = "in_proj",
                .layer_types = "m",
                .any_part = true},
-    TensorRule{.pattern = names::kSsmConv1d.gguf,
-               .slot = "mamba",
-               .role = "conv",
-               .layer_types = "m"},
+    TensorRule{
+        .pattern = names::kSsmConv1d.gguf, .slot = "mamba", .role = "conv", .layer_types = "m"},
     TensorRule{.pattern = "blk.{layer}.ssm_conv1d.bias",
                .slot = "mamba",
                .role = "conv_bias",
                .optional = true,
                .layer_types = "m"},
-    TensorRule{.pattern = names::kSsmDt.gguf,
-               .slot = "mamba",
-               .role = "dt_bias",
-               .layer_types = "m"},
-    TensorRule{.pattern = names::kSsmA.gguf,
-               .slot = "mamba",
-               .role = "a",
-               .layer_types = "m"},
-    TensorRule{.pattern = "blk.{layer}.ssm_d",
-               .slot = "mamba",
-               .role = "d",
-               .layer_types = "m"},
-    TensorRule{.pattern = names::kSsmNorm.gguf,
-               .slot = "mamba",
-               .role = "norm",
-               .layer_types = "m"},
+    TensorRule{
+        .pattern = names::kSsmDt.gguf, .slot = "mamba", .role = "dt_bias", .layer_types = "m"},
+    TensorRule{.pattern = names::kSsmA.gguf, .slot = "mamba", .role = "a", .layer_types = "m"},
+    TensorRule{.pattern = "blk.{layer}.ssm_d", .slot = "mamba", .role = "d", .layer_types = "m"},
+    TensorRule{
+        .pattern = names::kSsmNorm.gguf, .slot = "mamba", .role = "norm", .layer_types = "m"},
     TensorRule{.pattern = names::kSsmOut.gguf,
                .slot = "mamba",
                .role = "output",
@@ -91,10 +80,8 @@ constexpr std::array kNemotronHTensors = {
                .any_part = true},
 
     // attention (layer_types = "a")
-    TensorRule{.pattern = names::kAttnNorm.gguf,
-               .slot = "attention",
-               .role = "norm",
-               .layer_types = "a"},
+    TensorRule{
+        .pattern = names::kAttnNorm.gguf, .slot = "attention", .role = "norm", .layer_types = "a"},
     TensorRule{.pattern = names::kAttnQ.gguf,
                .slot = "attention",
                .role = "q",
@@ -117,10 +104,7 @@ constexpr std::array kNemotronHTensors = {
                .any_part = true},
 
     // moe (layer_types = "e")
-    TensorRule{.pattern = names::kAttnNorm.gguf,
-               .slot = "moe",
-               .role = "norm",
-               .layer_types = "e"},
+    TensorRule{.pattern = names::kAttnNorm.gguf, .slot = "moe", .role = "norm", .layer_types = "e"},
     TensorRule{.pattern = names::kFfnGateInp.gguf,
                .slot = "moe",
                .role = "router",
@@ -179,10 +163,7 @@ constexpr std::array kNemotronHTensors = {
                .layer_types = "e"},
 
     // ffn (layer_types = "d")
-    TensorRule{.pattern = names::kAttnNorm.gguf,
-               .slot = "ffn",
-               .role = "norm",
-               .layer_types = "d"},
+    TensorRule{.pattern = names::kAttnNorm.gguf, .slot = "ffn", .role = "norm", .layer_types = "d"},
     TensorRule{.pattern = names::kFfnUp.gguf,
                .slot = "ffn",
                .role = "up",
@@ -195,9 +176,7 @@ constexpr std::array kNemotronHTensors = {
                .any_part = true},
 
     // final norm & output
-    TensorRule{.pattern = names::kOutputNorm.gguf,
-               .slot = "final_norm",
-               .role = "weight"},
+    TensorRule{.pattern = names::kOutputNorm.gguf, .slot = "final_norm", .role = "weight"},
     TensorRule{.pattern = names::kOutput.gguf,
                .slot = "output",
                .role = "weight",
@@ -297,7 +276,8 @@ constexpr std::array kNemotronHParams = {
     ParamRule{.key = "use_bias", .type = kBool, .value = {.flag = false}, .optional = true},
     ParamRule{.key = "ssm.proj_bias", .type = kBool, .value = {.flag = false}, .optional = true},
     ParamRule{.key = "ssm.conv_bias", .type = kBool, .value = {.flag = true}, .optional = true},
-    ParamRule{.key = "is_encoder_decoder", .type = kBool, .value = {.flag = false}, .optional = true},
+    ParamRule{
+        .key = "is_encoder_decoder", .type = kBool, .value = {.flag = false}, .optional = true},
 };
 
 constexpr std::array kNemotronHKeyAliases = {
@@ -343,32 +323,22 @@ constexpr std::array kNemotronHKeyAliases = {
 };
 
 constexpr auto kNemotronHTensorAliases = Aliases(
-    names::kTokenEmbd,
-    TensorAlias{"backbone.embeddings.weight", names::kTokenEmbd.gguf},
-    names::kOutputNorm,
-    TensorAlias{"backbone.norm_f.weight", names::kOutputNorm.gguf},
-    names::kOutput,
-    names::kAttnNorm,
+    names::kTokenEmbd, TensorAlias{"backbone.embeddings.weight", names::kTokenEmbd.gguf},
+    names::kOutputNorm, TensorAlias{"backbone.norm_f.weight", names::kOutputNorm.gguf},
+    names::kOutput, names::kAttnNorm,
     TensorAlias{"backbone.layers.{layer}.norm.weight", names::kAttnNorm.gguf},
     TensorAlias{"backbone.layers.{layer}.mixer.in_proj.weight", "blk.{layer}.ssm_in.weight"},
     names::kSsmConv1d,
     TensorAlias{"backbone.layers.{layer}.mixer.conv1d.weight", names::kSsmConv1d.gguf},
     TensorAlias{"backbone.layers.{layer}.mixer.conv1d.bias", "blk.{layer}.ssm_conv1d.bias"},
-    names::kSsmDt,
-    TensorAlias{"backbone.layers.{layer}.mixer.dt_bias", names::kSsmDt.gguf},
-    names::kSsmA,
-    TensorAlias{"backbone.layers.{layer}.mixer.A_log", names::kSsmA.gguf},
-    TensorAlias{"backbone.layers.{layer}.mixer.D", "blk.{layer}.ssm_d"},
-    names::kSsmNorm,
-    TensorAlias{"backbone.layers.{layer}.mixer.norm.weight", names::kSsmNorm.gguf},
-    names::kSsmOut,
+    names::kSsmDt, TensorAlias{"backbone.layers.{layer}.mixer.dt_bias", names::kSsmDt.gguf},
+    names::kSsmA, TensorAlias{"backbone.layers.{layer}.mixer.A_log", names::kSsmA.gguf},
+    TensorAlias{"backbone.layers.{layer}.mixer.D", "blk.{layer}.ssm_d"}, names::kSsmNorm,
+    TensorAlias{"backbone.layers.{layer}.mixer.norm.weight", names::kSsmNorm.gguf}, names::kSsmOut,
     TensorAlias{"backbone.layers.{layer}.mixer.out_proj.weight", names::kSsmOut.gguf},
-    names::kAttnQ,
-    TensorAlias{"backbone.layers.{layer}.mixer.q_proj.weight", names::kAttnQ.gguf},
-    names::kAttnK,
-    TensorAlias{"backbone.layers.{layer}.mixer.k_proj.weight", names::kAttnK.gguf},
-    names::kAttnV,
-    TensorAlias{"backbone.layers.{layer}.mixer.v_proj.weight", names::kAttnV.gguf},
+    names::kAttnQ, TensorAlias{"backbone.layers.{layer}.mixer.q_proj.weight", names::kAttnQ.gguf},
+    names::kAttnK, TensorAlias{"backbone.layers.{layer}.mixer.k_proj.weight", names::kAttnK.gguf},
+    names::kAttnV, TensorAlias{"backbone.layers.{layer}.mixer.v_proj.weight", names::kAttnV.gguf},
     names::kAttnOutput,
     TensorAlias{"backbone.layers.{layer}.mixer.o_proj.weight", names::kAttnOutput.gguf},
     names::kFfnGateInp,
@@ -385,13 +355,13 @@ constexpr auto kNemotronHTensorAliases = Aliases(
     TensorAlias{"backbone.layers.{layer}.mixer.switch_mlp.fc1.weight", names::kFfnUpExps.gguf},
     names::kFfnDownExps,
     TensorAlias{"backbone.layers.{layer}.mixer.switch_mlp.fc2.weight", names::kFfnDownExps.gguf},
-    TensorAlias{"backbone.layers.{layer}.mixer.latent_in.weight", "blk.{layer}.ffn_latent_in.weight"},
+    TensorAlias{"backbone.layers.{layer}.mixer.latent_in.weight",
+                "blk.{layer}.ffn_latent_in.weight"},
     TensorAlias{"model.layers.{layer}.mlp.latent_in.weight", "blk.{layer}.ffn_latent_in.weight"},
     TensorAlias{"backbone.layers.{layer}.mixer.latent_out.weight",
                 "blk.{layer}.ffn_latent_out.weight"},
     TensorAlias{"model.layers.{layer}.mlp.latent_out.weight", "blk.{layer}.ffn_latent_out.weight"},
-    names::kFfnUp,
-    TensorAlias{"backbone.layers.{layer}.mixer.up_proj.weight", names::kFfnUp.gguf},
+    names::kFfnUp, TensorAlias{"backbone.layers.{layer}.mixer.up_proj.weight", names::kFfnUp.gguf},
     names::kFfnDown,
     TensorAlias{"backbone.layers.{layer}.mixer.down_proj.weight", names::kFfnDown.gguf});
 
@@ -434,8 +404,8 @@ constexpr auto kNemotronHSemantic = [] {
   return out;
 }();
 
-constexpr std::array<std::string_view, 3> kNemotronHIgnoredPrefixes{
-    "mtp.", "model.mtp.", "backbone.mtp."};
+constexpr std::array<std::string_view, 3> kNemotronHIgnoredPrefixes{"mtp.", "model.mtp.",
+                                                                    "backbone.mtp."};
 
 constexpr Mapping kNemotronHMapping{
     .architecture = "nemotron_h",

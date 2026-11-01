@@ -1017,8 +1017,8 @@ void DeviceService::Copy(OperationId operation, const DeviceWork& work) {
       }
       if (std::holds_alternative<DeviceWork>(next->work)) {
         auto& next_work = std::get<DeviceWork>(next->work);
-        if (next_work.coalesce && next_work.stream == work.stream &&
-            next_work.count > 0 && total_copies + next_work.count <= kMaxDeviceCopies) {
+        if (next_work.coalesce && next_work.stream == work.stream && next_work.count > 0 &&
+            total_copies + next_work.count <= kMaxDeviceCopies) {
           total_copies += next_work.count;
           batch[batch_count++] = BatchItem{.operation = next->operation, .work = next_work};
           continue;
@@ -1048,9 +1048,8 @@ void DeviceService::Copy(OperationId operation, const DeviceWork& work) {
     const DeviceWork& w = batch[b].work;
     for (std::size_t i = 0; i < w.count; ++i) {
       const DeviceCopy& c = w.copies.at(i);
-      const auto copied = c.zero
-                              ? execution_.Zero(stream_id, c.destination, c.size)
-                              : execution_.Copy(stream_id, c.destination, c.source, c.size);
+      const auto copied = c.zero ? execution_.Zero(stream_id, c.destination, c.size)
+                                 : execution_.Copy(stream_id, c.destination, c.source, c.size);
       if (copied) {
         op.queued = true;
         op.bytes += c.size.value();

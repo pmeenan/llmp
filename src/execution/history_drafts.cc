@@ -11,9 +11,9 @@
 
 namespace llmp::execution {
 
-std::vector<DraftProposal> ProposeHistoryCopyDrafts(
-    std::span<const std::int32_t> history, std::size_t max_drafts,
-    std::size_t window, std::size_t max_ngram, std::size_t min_ngram) {
+std::vector<DraftProposal> ProposeHistoryCopyDrafts(std::span<const std::int32_t> history,
+                                                    std::size_t max_drafts, std::size_t window,
+                                                    std::size_t max_ngram, std::size_t min_ngram) {
   if (history.size() <= min_ngram || max_drafts == 0 || min_ngram == 0) {
     return {};
   }
@@ -29,7 +29,8 @@ std::vector<DraftProposal> ProposeHistoryCopyDrafts(
     const auto j_start = static_cast<std::ptrdiff_t>(total - 2);
     const auto j_min = static_cast<std::ptrdiff_t>(search_start + n - 1);
     for (std::ptrdiff_t j = j_start; j >= j_min; --j) {
-      const auto candidate = history.subspan(static_cast<std::size_t>(j - static_cast<std::ptrdiff_t>(n) + 1), n);
+      const auto candidate =
+          history.subspan(static_cast<std::size_t>(j - static_cast<std::ptrdiff_t>(n) + 1), n);
       if (std::equal(suffix.begin(), suffix.end(), candidate.begin())) {
         const std::size_t match_end = static_cast<std::size_t>(j);
         const std::size_t available = total - (match_end + 1);
@@ -53,10 +54,9 @@ std::vector<DraftProposal> ProposeHistoryCopyDrafts(
   return {};
 }
 
-std::vector<DraftProposal> MergeDraftProposals(
-    std::span<const DraftProposal> learned,
-    std::span<const DraftProposal> history_copy,
-    std::size_t max_budget) {
+std::vector<DraftProposal> MergeDraftProposals(std::span<const DraftProposal> learned,
+                                               std::span<const DraftProposal> history_copy,
+                                               std::size_t max_budget) {
   std::vector<DraftProposal> merged;
   merged.reserve(max_budget);
   for (const auto& p : learned) {
@@ -74,9 +74,9 @@ std::vector<DraftProposal> MergeDraftProposals(
   return merged;
 }
 
-HistoryCopyReplayReport EvaluateHistoryCopyTranscript(
-    std::span<const std::int32_t> transcript, std::size_t prompt_prefix_len,
-    std::size_t draft_width, std::size_t window) {
+HistoryCopyReplayReport EvaluateHistoryCopyTranscript(std::span<const std::int32_t> transcript,
+                                                      std::size_t prompt_prefix_len,
+                                                      std::size_t draft_width, std::size_t window) {
   HistoryCopyReplayReport report;
   if (transcript.size() <= prompt_prefix_len) {
     return report;
@@ -86,8 +86,8 @@ HistoryCopyReplayReport EvaluateHistoryCopyTranscript(
   std::size_t pos = prompt_prefix_len;
   while (pos < transcript.size()) {
     ++report.verification_steps;
-    const auto proposals = ProposeHistoryCopyDrafts(
-        transcript.subspan(0, pos), draft_width, window);
+    const auto proposals =
+        ProposeHistoryCopyDrafts(transcript.subspan(0, pos), draft_width, window);
     if (!proposals.empty()) {
       ++report.steps_with_proposals;
       report.total_proposed_tokens += proposals.size();
@@ -109,8 +109,8 @@ HistoryCopyReplayReport EvaluateHistoryCopyTranscript(
   }
 
   if (report.verification_steps > 0) {
-    report.mean_tokens_per_step =
-        static_cast<double>(report.total_positions) / static_cast<double>(report.verification_steps);
+    report.mean_tokens_per_step = static_cast<double>(report.total_positions) /
+                                  static_cast<double>(report.verification_steps);
   }
   return report;
 }

@@ -111,9 +111,7 @@ class AcceptanceProfile {
     std::array<std::uint64_t, kSourceCount> steps{};
   };
 
-  State Save() const noexcept {
-    return State{.conditional = conditional_, .steps = steps_};
-  }
+  State Save() const noexcept { return State{.conditional = conditional_, .steps = steps_}; }
 
   bool Load(const State& state) noexcept {
     for (std::size_t s = 0; s < kSourceCount; ++s) {

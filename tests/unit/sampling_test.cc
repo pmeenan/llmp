@@ -3,8 +3,6 @@
 
 // Greedy and seeded sampling (execution/sampling.h).
 
-#include "execution/acceptance_profile.h"
-#include "execution/history_drafts.h"
 #include "execution/sampling.h"
 
 #include <gtest/gtest.h>
@@ -20,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "execution/acceptance_profile.h"
+#include "execution/history_drafts.h"
 #include "execution/tripwire_metrics.h"
 #include "expected_error.h"
 
@@ -949,8 +949,8 @@ TEST(SampledSpeculation, SampledSpeculationMatchesTargetDistribution) {
       const ex::SamplingKey key{.seed = 3044, .stream = 99, .position = s};
       const auto draft = ex::SampleDraft(peaked_logits, truncated_params, key, scratch);
       ASSERT_TRUE(draft.has_value());
-      const auto verdict = ex::VerifySampledDraft(
-          target_logits, peaked_logits, *draft, truncated_params, key, scratch);
+      const auto verdict = ex::VerifySampledDraft(target_logits, peaked_logits, *draft,
+                                                  truncated_params, key, scratch);
       ASSERT_TRUE(verdict.has_value());
       counts[static_cast<std::size_t>(verdict->token)]++;
 
@@ -991,7 +991,7 @@ TEST(SampledSpeculation, SampledSpeculationMatchesTargetDistribution) {
 TEST(SampledSpeculation, VerifySampledDraftForcedOneTokenConstraint) {
   std::vector<ex::SamplingCandidate> scratch;
   const std::vector<float> target_logits = {1.0F, 4.0F, 2.0F, -0.5F};  // argmax is 1
-  const std::vector<float> draft_logits = {0.0F, 0.0F, 3.0F, 0.0F};   // drafter prefers 2
+  const std::vector<float> draft_logits = {0.0F, 0.0F, 3.0F, 0.0F};    // drafter prefers 2
 
   // 1. top_k = 1 forces token 1.
   const ex::SamplingParams greedy_params{.top_k = 1};
@@ -1023,8 +1023,9 @@ TEST(SampledSpeculation, VerifySampledDraftForcedOneTokenConstraint) {
 
   // 3. Invalid drafter logits caught even in greedy path.
   const std::vector<float> bad_draft = {1.0F, NAN, 0.0F, 0.0F};
-  EXPECT_EQ(Failed(ex::VerifySampledDraft(target_logits, bad_draft, 1, greedy_params, key, scratch)),
-            ex::SamplingError::kInvalidLogits);
+  EXPECT_EQ(
+      Failed(ex::VerifySampledDraft(target_logits, bad_draft, 1, greedy_params, key, scratch)),
+      ex::SamplingError::kInvalidLogits);
 }
 
 TEST(AcceptanceProfile, ExpectedTokensAndSerialization) {
@@ -1113,9 +1114,10 @@ TEST(AcceptanceProfile, CausalConfidenceAdmissionIsIndependentOfFutureDrafts) {
 TEST(HistoryDrafts, HistoryCopyDraftsAndAgentTranscriptReplay) {
   // 1. ProposeHistoryCopyDrafts with 4-gram repetition.
   const std::vector<std::int32_t> history = {
-      10, 11, 12, 13, 20, 21, 22, 23,  // earlier occurrence of (10, 11, 12, 13) followed by (20, 21, 22, 23)
-      99, 98,                          // unrelated tokens
-      10, 11, 12, 13,                  // current suffix matches the 4-gram
+      10, 11, 12, 13,
+      20, 21, 22, 23,  // earlier occurrence of (10, 11, 12, 13) followed by (20, 21, 22, 23)
+      99, 98,          // unrelated tokens
+      10, 11, 12, 13,  // current suffix matches the 4-gram
   };
 
   const auto proposals = ex::ProposeHistoryCopyDrafts(history, 4);
@@ -1162,8 +1164,7 @@ TEST(HistoryDrafts, HistoryCopyDraftsAndAgentTranscriptReplay) {
   // Simulate an agent transcript where a structured 16-token tool call header repeats.
   std::vector<std::int32_t> agent_transcript;
   const std::vector<std::int32_t> tool_call_block = {
-      500, 501, 502, 503, 504, 505, 506, 507,
-      600, 601, 602, 603, 604, 605, 606, 607,
+      500, 501, 502, 503, 504, 505, 506, 507, 600, 601, 602, 603, 604, 605, 606, 607,
   };
   // Initial prompt prefix:
   for (std::int32_t tok : tool_call_block) {

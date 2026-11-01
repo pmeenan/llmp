@@ -57,18 +57,18 @@ double MelToHz(double mel) {
 
 }  // namespace
 
-std::expected<AudioHeaderInfo, std::string> InspectWavHeader(
-    std::span<const std::uint8_t> bytes, std::uint64_t max_bytes,
-    double max_duration_seconds) {
+std::expected<AudioHeaderInfo, std::string> InspectWavHeader(std::span<const std::uint8_t> bytes,
+                                                             std::uint64_t max_bytes,
+                                                             double max_duration_seconds) {
   if (max_bytes > 0 && bytes.size() > max_bytes) {
-    return Refused(std::format("audio size {} bytes exceeds max_bytes bound {}",
-                               bytes.size(), max_bytes));
+    return Refused(
+        std::format("audio size {} bytes exceeds max_bytes bound {}", bytes.size(), max_bytes));
   }
   if (bytes.size() < 12) {
     return Refused("audio data too short for WAV header (less than 12 bytes)");
   }
-  if (bytes[0] != 'R' || bytes[1] != 'I' || bytes[2] != 'F' || bytes[3] != 'F' ||
-      bytes[8] != 'W' || bytes[9] != 'A' || bytes[10] != 'V' || bytes[11] != 'E') {
+  if (bytes[0] != 'R' || bytes[1] != 'I' || bytes[2] != 'F' || bytes[3] != 'F' || bytes[8] != 'W' ||
+      bytes[9] != 'A' || bytes[10] != 'V' || bytes[11] != 'E') {
     return Refused("unrecognized audio format: missing RIFF/WAVE header");
   }
 
@@ -80,11 +80,10 @@ std::expected<AudioHeaderInfo, std::string> InspectWavHeader(
   std::size_t offset = 12;
   while (offset + 8 <= bytes.size()) {
     const std::string_view chunk_id(reinterpret_cast<const char*>(&bytes[offset]), 4);
-    const std::uint32_t chunk_len =
-        static_cast<std::uint32_t>(bytes[offset + 4]) |
-        (static_cast<std::uint32_t>(bytes[offset + 5]) << 8) |
-        (static_cast<std::uint32_t>(bytes[offset + 6]) << 16) |
-        (static_cast<std::uint32_t>(bytes[offset + 7]) << 24);
+    const std::uint32_t chunk_len = static_cast<std::uint32_t>(bytes[offset + 4]) |
+                                    (static_cast<std::uint32_t>(bytes[offset + 5]) << 8) |
+                                    (static_cast<std::uint32_t>(bytes[offset + 6]) << 16) |
+                                    (static_cast<std::uint32_t>(bytes[offset + 7]) << 24);
     const std::size_t payload = offset + 8;
     if (std::size_t{chunk_len} > bytes.size() - payload) {
       return Refused("truncated WAV chunk payload");
@@ -98,11 +97,10 @@ std::expected<AudioHeaderInfo, std::string> InspectWavHeader(
           bytes[payload] | (static_cast<std::uint16_t>(bytes[payload + 1]) << 8));
       info.channels = static_cast<std::uint32_t>(
           bytes[payload + 2] | (static_cast<std::uint32_t>(bytes[payload + 3]) << 8));
-      info.sample_rate =
-          static_cast<std::uint32_t>(bytes[payload + 4]) |
-          (static_cast<std::uint32_t>(bytes[payload + 5]) << 8) |
-          (static_cast<std::uint32_t>(bytes[payload + 6]) << 16) |
-          (static_cast<std::uint32_t>(bytes[payload + 7]) << 24);
+      info.sample_rate = static_cast<std::uint32_t>(bytes[payload + 4]) |
+                         (static_cast<std::uint32_t>(bytes[payload + 5]) << 8) |
+                         (static_cast<std::uint32_t>(bytes[payload + 6]) << 16) |
+                         (static_cast<std::uint32_t>(bytes[payload + 7]) << 24);
       info.bits_per_sample = static_cast<std::uint32_t>(
           bytes[payload + 14] | (static_cast<std::uint32_t>(bytes[payload + 15]) << 8));
 
@@ -119,13 +117,13 @@ std::expected<AudioHeaderInfo, std::string> InspectWavHeader(
       if (info.audio_format == 1) {
         if (info.bits_per_sample != 16 && info.bits_per_sample != 24 &&
             info.bits_per_sample != 32) {
-          return Refused(std::format(
-              "unsupported PCM bit depth {} (expected 16, 24, or 32)", info.bits_per_sample));
+          return Refused(std::format("unsupported PCM bit depth {} (expected 16, 24, or 32)",
+                                     info.bits_per_sample));
         }
       } else if (info.audio_format == 3) {
         if (info.bits_per_sample != 32) {
-          return Refused(std::format(
-              "unsupported IEEE float bit depth {} (expected 32)", info.bits_per_sample));
+          return Refused(std::format("unsupported IEEE float bit depth {} (expected 32)",
+                                     info.bits_per_sample));
         }
       }
       found_fmt = true;
@@ -168,9 +166,8 @@ std::expected<AudioHeaderInfo, std::string> InspectWavHeader(
 
   const double duration = info.duration_seconds();
   if (max_duration_seconds > 0.0 && duration > max_duration_seconds) {
-    return Refused(std::format(
-        "audio duration {:.2f}s exceeds max_duration_seconds bound {:.2f}s",
-        duration, max_duration_seconds));
+    return Refused(std::format("audio duration {:.2f}s exceeds max_duration_seconds bound {:.2f}s",
+                               duration, max_duration_seconds));
   }
 
   return info;
@@ -180,7 +177,8 @@ std::expected<std::vector<AudioWindow>, std::string> DecodeAndWindowWav(
     std::span<const std::uint8_t> bytes, const AudioWindowConfig& config) {
   if (config.target_sample_rate == 0 || !std::isfinite(config.window_seconds) ||
       config.window_seconds <= 0.0) {
-    return Refused("invalid AudioWindowConfig: target_sample_rate and window_seconds must be positive");
+    return Refused(
+        "invalid AudioWindowConfig: target_sample_rate and window_seconds must be positive");
   }
   auto header_res = InspectWavHeader(bytes, config.max_bytes, config.max_duration_seconds);
   if (!header_res.has_value()) {
@@ -239,8 +237,8 @@ std::expected<std::vector<AudioWindow>, std::string> DecodeAndWindowWav(
   if (info.sample_rate == config.target_sample_rate) {
     resampled = std::move(mono);
   } else {
-    const double ratio = static_cast<double>(config.target_sample_rate) /
-                         static_cast<double>(info.sample_rate);
+    const double ratio =
+        static_cast<double>(config.target_sample_rate) / static_cast<double>(info.sample_rate);
     const auto out_frames = static_cast<std::size_t>(
         std::max<std::int64_t>(1, std::llround(static_cast<double>(mono.size()) * ratio)));
     resampled.resize(out_frames);
@@ -249,9 +247,8 @@ std::expected<std::vector<AudioWindow>, std::string> DecodeAndWindowWav(
       const auto idx = static_cast<std::size_t>(std::floor(src_pos));
       const double frac = src_pos - static_cast<double>(idx);
       if (idx + 1 < mono.size()) {
-        resampled[i] = static_cast<float>(
-            ((1.0 - frac) * static_cast<double>(mono[idx])) +
-            (frac * static_cast<double>(mono[idx + 1])));
+        resampled[i] = static_cast<float>(((1.0 - frac) * static_cast<double>(mono[idx])) +
+                                          (frac * static_cast<double>(mono[idx + 1])));
       } else {
         resampled[i] = mono[std::min(idx, mono.size() - 1)];
       }
@@ -259,8 +256,8 @@ std::expected<std::vector<AudioWindow>, std::string> DecodeAndWindowWav(
   }
 
   // Split into windows
-  const auto window_samples = static_cast<std::size_t>(
-      std::max<std::int64_t>(1, std::llround(static_cast<double>(config.target_sample_rate) * config.window_seconds)));
+  const auto window_samples = static_cast<std::size_t>(std::max<std::int64_t>(
+      1, std::llround(static_cast<double>(config.target_sample_rate) * config.window_seconds)));
 
   std::vector<AudioWindow> windows;
   std::size_t offset = 0;
@@ -269,8 +266,10 @@ std::expected<std::vector<AudioWindow>, std::string> DecodeAndWindowWav(
     const std::size_t count = std::min(resampled.size() - offset, window_samples);
     AudioWindow win;
     win.window_index = win_index++;
-    win.start_seconds = static_cast<double>(offset) / static_cast<double>(config.target_sample_rate);
-    win.duration_seconds = static_cast<double>(count) / static_cast<double>(config.target_sample_rate);
+    win.start_seconds =
+        static_cast<double>(offset) / static_cast<double>(config.target_sample_rate);
+    win.duration_seconds =
+        static_cast<double>(count) / static_cast<double>(config.target_sample_rate);
     win.samples.assign(resampled.begin() + static_cast<std::ptrdiff_t>(offset),
                        resampled.begin() + static_cast<std::ptrdiff_t>(offset + count));
     windows.push_back(std::move(win));
@@ -317,10 +316,10 @@ std::vector<float> BuildMelFilterbank(const MelConfig& config) {
 
 std::expected<std::vector<float>, std::string> ComputeLogMelSpectrogram(
     std::span<const float> samples, const MelConfig& config) {
-  if (config.win_length == 0 || config.hop_length == 0 || config.n_fft == 0 ||
-      config.n_mels == 0 || config.sample_rate == 0 || !std::isfinite(config.f_min) ||
-      !std::isfinite(config.f_max) || config.f_min < 0.0f || config.f_max <= config.f_min ||
-      !std::isfinite(config.log_floor) || config.log_floor <= 0.0f) {
+  if (config.win_length == 0 || config.hop_length == 0 || config.n_fft == 0 || config.n_mels == 0 ||
+      config.sample_rate == 0 || !std::isfinite(config.f_min) || !std::isfinite(config.f_max) ||
+      config.f_min < 0.0f || config.f_max <= config.f_min || !std::isfinite(config.log_floor) ||
+      config.log_floor <= 0.0f) {
     return Refused("invalid MelConfig parameters");
   }
 
@@ -335,8 +334,8 @@ std::expected<std::vector<float>, std::string> ComputeLogMelSpectrogram(
   // Periodic Hann window
   std::vector<float> hann(config.win_length);
   for (std::size_t n = 0; n < config.win_length; ++n) {
-    const double angle = 2.0 * std::numbers::pi * static_cast<double>(n) /
-                         static_cast<double>(config.win_length);
+    const double angle =
+        2.0 * std::numbers::pi * static_cast<double>(n) / static_cast<double>(config.win_length);
     hann[n] = static_cast<float>(0.5 * (1.0 - std::cos(angle)));
   }
 
@@ -345,8 +344,8 @@ std::expected<std::vector<float>, std::string> ComputeLogMelSpectrogram(
   std::vector<float> sin_table(n_fft_bins * config.win_length);
   for (std::size_t k = 0; k < n_fft_bins; ++k) {
     for (std::size_t n = 0; n < config.win_length; ++n) {
-      const double angle = 2.0 * std::numbers::pi * static_cast<double>(k * n) /
-                           static_cast<double>(config.n_fft);
+      const double angle =
+          2.0 * std::numbers::pi * static_cast<double>(k * n) / static_cast<double>(config.n_fft);
       cos_table[(k * config.win_length) + n] = static_cast<float>(std::cos(angle));
       sin_table[(k * config.win_length) + n] = static_cast<float>(std::sin(angle));
     }
@@ -390,8 +389,9 @@ std::expected<std::vector<float>, std::string> ComputeLogMelSpectrogram(
   return out;
 }
 
-std::expected<std::vector<std::uint8_t>, std::string> EncodeWavPcm16(
-    std::span<const float> samples, std::uint32_t sample_rate, std::uint32_t channels) {
+std::expected<std::vector<std::uint8_t>, std::string> EncodeWavPcm16(std::span<const float> samples,
+                                                                     std::uint32_t sample_rate,
+                                                                     std::uint32_t channels) {
   if (sample_rate == 0 || channels == 0) {
     return Refused("sample_rate and channels must be positive");
   }
@@ -445,8 +445,8 @@ std::expected<std::vector<std::uint8_t>, std::string> EncodeWavPcm16(
   // PCM samples
   for (const float s : samples) {
     const float clamped = std::clamp(s, -1.0f, 1.0f);
-    const auto pcm = static_cast<std::int16_t>(
-        std::clamp(std::lrint(clamped * 32767.0f), -32768L, 32767L));
+    const auto pcm =
+        static_cast<std::int16_t>(std::clamp(std::lrint(clamped * 32767.0f), -32768L, 32767L));
     WriteUint16Le(out, static_cast<std::uint16_t>(pcm));
   }
 

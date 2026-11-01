@@ -602,8 +602,8 @@ TEST(ImportMlxNormalizeTest, Qwen35DenseAndMoeMlxSynthesizeAndValidateSplitParts
       values.push_back({"expert_shared_feed_forward_length", std::int64_t{512}});
     }
 
-    auto resolved = spec::ResolveSourceMapping(spec::mappings::Qwen35Mapping(),
-                                               source.architecture, source.container);
+    auto resolved = spec::ResolveSourceMapping(spec::mappings::Qwen35Mapping(), source.architecture,
+                                               source.container);
     ASSERT_TRUE(resolved) << (is_moe ? "moe: " : "dense: ") << resolved.error();
     const auto& mapping = resolved->mapping;
 
@@ -626,12 +626,11 @@ TEST(ImportMlxNormalizeTest, Qwen35DenseAndMoeMlxSynthesizeAndValidateSplitParts
         if (c.kind == "ffn.moe") {
           for (const auto role : {"gate_experts", "up_experts", "down_experts"}) {
             EXPECT_EQ(
-                std::ranges::count_if(c.weights, [&](const auto& w) { return w.role == role; }),
-                3);
+                std::ranges::count_if(c.weights, [&](const auto& w) { return w.role == role; }), 3);
             EXPECT_EQ(std::ranges::count_if(c.weights,
                                             [&](const auto& w) {
-                                              return w.role == role && w.part == PartRole::kBiases &&
-                                                     w.experts;
+                                              return w.role == role &&
+                                                     w.part == PartRole::kBiases && w.experts;
                                             }),
                       1);
             EXPECT_EQ(std::ranges::count_if(c.weights,
@@ -655,8 +654,10 @@ TEST(ImportMlxNormalizeTest, Qwen35DenseAndMoeMlxSynthesizeAndValidateSplitParts
 
 TEST(ImportMlxNormalizeTest, RealStagedQwen35DenseAndMoeMlxCheckpointsNormalizeAndValidate) {
   const std::array<std::filesystem::path, 2> paths = {
-      "/mnt/llm/checkpoints/hf/TensorFold/Qwen3.8-27B-MLX-4bit@70ae7fac63274ff2eac54152031433374cb80f2f",
-      "/mnt/llm/checkpoints/hf/TensorFold/Qwen3.6-35B-A3B-MLX-4bit-MTP@81169a9bc511a27c1b4eedb77a2cd98ced431847",
+      "/mnt/llm/checkpoints/hf/TensorFold/"
+      "Qwen3.8-27B-MLX-4bit@70ae7fac63274ff2eac54152031433374cb80f2f",
+      "/mnt/llm/checkpoints/hf/TensorFold/"
+      "Qwen3.6-35B-A3B-MLX-4bit-MTP@81169a9bc511a27c1b4eedb77a2cd98ced431847",
   };
 
   for (const auto& path : paths) {
@@ -708,11 +709,12 @@ TEST(ImportMlxNormalizeTest, RealStagedQwen35DenseAndMoeMlxCheckpointsNormalizeA
 
 TEST(ImportMlxNormalizeTest, RealStagedNemotronLightningNormalizesCleanly) {
   const char* env_path = std::getenv("LLMP_MLX_NEMOTRON_SOURCE");
-  const std::filesystem::path path =
-      env_path != nullptr ? std::filesystem::path(env_path)
-                          : std::filesystem::path(
-                                "/mnt/llm/checkpoints/hf/TensorFold/"
-                                "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit@8bbcb5b6a46a4409d47832b6fdc2fcc9183c83e8");
+  const std::filesystem::path path = env_path != nullptr
+                                         ? std::filesystem::path(env_path)
+                                         : std::filesystem::path(
+                                               "/mnt/llm/checkpoints/hf/TensorFold/"
+                                               "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit@"
+                                               "8bbcb5b6a46a4409d47832b6fdc2fcc9183c83e8");
   std::error_code ec;
   if (!std::filesystem::exists(path, ec)) {
     GTEST_SKIP() << "no staged MLX Nemotron source: " << path;

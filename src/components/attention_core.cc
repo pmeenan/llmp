@@ -70,8 +70,7 @@ ir::TensorId EmitHeadNorm(ir::Builder& b, ir::TensorId heads, float eps, ir::Ten
 ir::TensorId EmitHeadNormRope(ir::Builder& b, ir::TensorId heads, float eps,
                               ir::TensorId norm_weight, ir::TensorId positions, ir::TensorId freqs,
                               const ir::RopeParams& rope, bool apply_norm, bool layer_norm) {
-  const ir::TensorId in =
-      apply_norm ? EmitHeadNorm(b, heads, eps, norm_weight, layer_norm) : heads;
+  const ir::TensorId in = apply_norm ? EmitHeadNorm(b, heads, eps, norm_weight, layer_norm) : heads;
   if (rope.dims == 0) return in;
   return b.Rope(in, positions, freqs, rope);
 }

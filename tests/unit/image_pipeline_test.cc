@@ -317,14 +317,12 @@ TEST(InspectImageHeaderTest, InspectsJpegHeader) {
       0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01,
       0x00, 0x00,
       // SOF0 marker: length 17, precision 8, height 480, width 640, components 3
-      0xFF, 0xC0, 0x00, 0x11, 0x08,
-      0x01, 0xE0,  // height = 480
-      0x02, 0x80,  // width = 640
-      0x03,        // components = 3
+      0xFF, 0xC0, 0x00, 0x11, 0x08, 0x01, 0xE0,  // height = 480
+      0x02, 0x80,                                // width = 640
+      0x03,                                      // components = 3
       0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
       // SOS marker
-      0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
-      0xFF, 0xD9  // EOI
+      0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0xFF, 0xD9  // EOI
   };
 
   const auto info = InspectImageHeader(jpeg);
@@ -339,14 +337,14 @@ TEST(InspectImageHeaderTest, InspectsJpegHeader) {
 TEST(InspectImageHeaderTest, InspectsJpegWithFillBytesAndSof2) {
   // JPEG with SOF2 (Progressive) and multiple 0xFF fill bytes
   std::vector<std::uint8_t> jpeg = {
-      0xFF, 0xD8,                    // SOI
-      0xFF, 0xFF, 0xFF, 0xC2,        // Fill bytes before SOF2
-      0x00, 0x0B,                    // Length 11
-      0x08,                          // Precision 8
-      0x03, 0x00,                    // Height 768
-      0x04, 0x00,                    // Width 1024
-      0x01,                          // Components 1 (Grayscale)
-      0x01, 0x11, 0x00               // Component 1
+      0xFF, 0xD8,              // SOI
+      0xFF, 0xFF, 0xFF, 0xC2,  // Fill bytes before SOF2
+      0x00, 0x0B,              // Length 11
+      0x08,                    // Precision 8
+      0x03, 0x00,              // Height 768
+      0x04, 0x00,              // Width 1024
+      0x01,                    // Components 1 (Grayscale)
+      0x01, 0x11, 0x00         // Component 1
   };
 
   const auto info = InspectImageHeader(jpeg);
@@ -360,17 +358,13 @@ TEST(InspectImageHeaderTest, InspectsJpegWithFillBytesAndSof2) {
 TEST(InspectImageHeaderTest, InspectsWebpVp8Lossy) {
   // RIFF header with "VP8 " chunk
   std::vector<std::uint8_t> webp = {
-      'R', 'I', 'F', 'F',
-      0x20, 0x00, 0x00, 0x00,  // file size - 8
-      'W', 'E', 'B', 'P',
-      'V', 'P', '8', ' ',
-      0x10, 0x00, 0x00, 0x00,  // chunk size 16
+      'R', 'I', 'F', 'F', 0x20, 0x00, 0x00, 0x00,                      // file size - 8
+      'W', 'E', 'B', 'P', 'V', 'P', '8', ' ', 0x10, 0x00, 0x00, 0x00,  // chunk size 16
       // VP8 frame tag: keyframe, version 0, show_frame 1, first_part_size 0
-      0x00, 0x00, 0x00,
-      0x9D, 0x01, 0x2A,        // start code
-      0x20, 0x03,              // width: 800 (0x0320)
-      0x58, 0x02,              // height: 600 (0x0258)
-      0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // remaining bytes
+      0x00, 0x00, 0x00, 0x9D, 0x01, 0x2A,  // start code
+      0x20, 0x03,                          // width: 800 (0x0320)
+      0x58, 0x02,                          // height: 600 (0x0258)
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00   // remaining bytes
   };
 
   const auto info = InspectImageHeader(webp);
@@ -387,17 +381,32 @@ TEST(InspectImageHeaderTest, InspectsWebpVp8lLossless) {
   // val = 0x1FF | (0x17F << 14) | (1 << 28) = 0x1FF | 0x005FC000 | 0x10000000 = 0x105FC1FF
   const std::uint32_t val = 511 | (383 << 14) | (1 << 28);
   std::vector<std::uint8_t> webp = {
-      'R', 'I', 'F', 'F',
-      0x18, 0x00, 0x00, 0x00,  // file size - 8
-      'W', 'E', 'B', 'P',
-      'V', 'P', '8', 'L',
-      0x05, 0x00, 0x00, 0x00,  // chunk size 5
-      0x2F,                    // VP8L signature
+      'R',
+      'I',
+      'F',
+      'F',
+      0x18,
+      0x00,
+      0x00,
+      0x00,  // file size - 8
+      'W',
+      'E',
+      'B',
+      'P',
+      'V',
+      'P',
+      '8',
+      'L',
+      0x05,
+      0x00,
+      0x00,
+      0x00,  // chunk size 5
+      0x2F,  // VP8L signature
       static_cast<std::uint8_t>(val & 0xFF),
       static_cast<std::uint8_t>((val >> 8) & 0xFF),
       static_cast<std::uint8_t>((val >> 16) & 0xFF),
       static_cast<std::uint8_t>((val >> 24) & 0xFF),
-      0x00                     // padding byte for odd chunk size
+      0x00  // padding byte for odd chunk size
   };
 
   const auto info = InspectImageHeader(webp);
@@ -412,15 +421,12 @@ TEST(InspectImageHeaderTest, InspectsWebpVp8xExtended) {
   // RIFF header with "VP8X" chunk: canvas width 1920, height 1080, alpha flag 0x10
   // width-1 = 1919 (0x00077F), height-1 = 1079 (0x000437)
   std::vector<std::uint8_t> webp = {
-      'R', 'I', 'F', 'F',
-      0x1A, 0x00, 0x00, 0x00,
-      'W', 'E', 'B', 'P',
-      'V', 'P', '8', 'X',
-      0x0A, 0x00, 0x00, 0x00,  // chunk size 10
-      0x10,                    // flags: alpha
-      0x00, 0x00, 0x00,        // reserved
-      0x7F, 0x07, 0x00,        // width-1 (1919)
-      0x37, 0x04, 0x00         // height-1 (1079)
+      'R',  'I',  'F',  'F', 0x1A, 0x00, 0x00, 0x00, 'W',  'E',
+      'B',  'P',  'V',  'P', '8',  'X',  0x0A, 0x00, 0x00, 0x00,  // chunk size 10
+      0x10,                                                       // flags: alpha
+      0x00, 0x00, 0x00,                                           // reserved
+      0x7F, 0x07, 0x00,                                           // width-1 (1919)
+      0x37, 0x04, 0x00                                            // height-1 (1079)
   };
 
   const auto info = InspectImageHeader(webp);
@@ -440,17 +446,9 @@ TEST(InspectImageHeaderTest, RefusesPastMaxBytesBoundBeforeDecode) {
 
 TEST(InspectImageHeaderTest, RefusesPastMaxPixelsBoundBeforeDecode) {
   // 1920 x 1080 = 2073600 pixels
-  std::vector<std::uint8_t> webp = {
-      'R', 'I', 'F', 'F',
-      0x1A, 0x00, 0x00, 0x00,
-      'W', 'E', 'B', 'P',
-      'V', 'P', '8', 'X',
-      0x0A, 0x00, 0x00, 0x00,
-      0x10,
-      0x00, 0x00, 0x00,
-      0x7F, 0x07, 0x00,
-      0x37, 0x04, 0x00
-  };
+  std::vector<std::uint8_t> webp = {'R',  'I',  'F',  'F',  0x1A, 0x00, 0x00, 0x00, 'W',  'E',
+                                    'B',  'P',  'V',  'P',  '8',  'X',  0x0A, 0x00, 0x00, 0x00,
+                                    0x10, 0x00, 0x00, 0x00, 0x7F, 0x07, 0x00, 0x37, 0x04, 0x00};
 
   // Bound at 1000000 pixels
   const auto res = InspectImageHeader(webp, /*max_bytes=*/0, /*max_pixels=*/1000000);

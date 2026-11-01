@@ -1035,9 +1035,9 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     Refuse(c, error);
     return;
   }
-  const bool chat_completions_route =
-      !literal_route && !messages_route && !count_tokens_route && !systemone_route &&
-      !image_gen_route && !audio_speech_route && !sd_webui_route && !audio_transcription_route;
+  const bool chat_completions_route = !literal_route && !messages_route && !count_tokens_route &&
+                                      !systemone_route && !image_gen_route && !audio_speech_route &&
+                                      !sd_webui_route && !audio_transcription_route;
   const bool chat_image_route =
       chat_completions_route && (model->image || (!model->chat && model->name != "whisper"));
 
@@ -1090,8 +1090,8 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   if (literal_route) {
     channel->id.replace(0, 9, "cmpl-");
   }
-  channel->stream = (systemone_route || image_gen_route || audio_speech_route ||
-                     sd_webui_route || audio_transcription_route)
+  channel->stream = (systemone_route || image_gen_route || audio_speech_route || sd_webui_route ||
+                     audio_transcription_route)
                         ? false
                         : parsed->stream;
   channel->queued_at = Clock::now();

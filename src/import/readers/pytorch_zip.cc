@@ -38,10 +38,8 @@ namespace {
 
 namespace json = base::json;
 
-inline std::unexpected<Error> Fail(Rule rule, std::string_view reason,
-                                   std::uint64_t file = kNoItem,
-                                   ItemKind kind = ItemKind::kNone,
-                                   std::uint64_t item = kNoItem) {
+inline std::unexpected<Error> Fail(Rule rule, std::string_view reason, std::uint64_t file = kNoItem,
+                                   ItemKind kind = ItemKind::kNone, std::uint64_t item = kNoItem) {
   return std::unexpected(
       Error{.rule = rule, .reason = reason, .file = file, .kind = kind, .item = item});
 }
@@ -284,7 +282,7 @@ struct PickleValue {
 };
 
 std::expected<std::string, Error> ReadLine(std::span<const std::byte> bytes, std::size_t& pos,
-                                          std::uint32_t file) {
+                                           std::uint32_t file) {
   const std::size_t start = pos;
   while (pos < bytes.size() && static_cast<char>(bytes[pos]) != '\n') {
     ++pos;
@@ -347,15 +345,18 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         goto parse_complete;
       }
       case '(': {  // MARK
-        stack.push_back(std::make_shared<PickleValue>(PickleValue{.kind = PickleValue::Kind::kMark}));
+        stack.push_back(
+            std::make_shared<PickleValue>(PickleValue{.kind = PickleValue::Kind::kMark}));
         break;
       }
       case '}': {  // EMPTY_DICT
-        stack.push_back(std::make_shared<PickleValue>(PickleValue{.kind = PickleValue::Kind::kDict}));
+        stack.push_back(
+            std::make_shared<PickleValue>(PickleValue{.kind = PickleValue::Kind::kDict}));
         break;
       }
       case ')': {  // EMPTY_TUPLE
-        stack.push_back(std::make_shared<PickleValue>(PickleValue{.kind = PickleValue::Kind::kTuple}));
+        stack.push_back(
+            std::make_shared<PickleValue>(PickleValue{.kind = PickleValue::Kind::kTuple}));
         break;
       }
       case 'd': {  // DICT
@@ -528,7 +529,8 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         break;
       }
       case 'N': {  // NONE
-        stack.push_back(std::make_shared<PickleValue>(PickleValue{.kind = PickleValue::Kind::kNone}));
+        stack.push_back(
+            std::make_shared<PickleValue>(PickleValue{.kind = PickleValue::Kind::kNone}));
         break;
       }
       case 0x8c: {  // SHORT_BINUNICODE
@@ -703,7 +705,8 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         const std::string entry_name = prefix + "data/" + key;
         auto it = entries.find(entry_name);
         if (it == entries.end()) {
-          return Fail(Rule::kContainer, "storage payload entry not found in zip archive", file_index);
+          return Fail(Rule::kContainer, "storage payload entry not found in zip archive",
+                      file_index);
         }
         if (it->second.size != numel * sinfo->elem_bytes) {
           return Fail(Rule::kContainer, "storage entry size mismatch with numel", file_index);
@@ -841,8 +844,8 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         if ((*obj)->kind == PickleValue::Kind::kDict) {
           if ((*state)->kind == PickleValue::Kind::kDict) {
             (*obj)->dict_items.insert((*obj)->dict_items.end(),
-                                     std::make_move_iterator((*state)->dict_items.begin()),
-                                     std::make_move_iterator((*state)->dict_items.end()));
+                                      std::make_move_iterator((*state)->dict_items.begin()),
+                                      std::make_move_iterator((*state)->dict_items.end()));
           } else if ((*state)->kind == PickleValue::Kind::kTuple &&
                      !(*state)->tuple_items.empty() &&
                      (*state)->tuple_items[0]->kind == PickleValue::Kind::kDict) {
@@ -1002,12 +1005,10 @@ std::expected<Checkpoint, Error> ReadKokoroDirectory(const std::filesystem::path
   auto cfg_file = OpenCheckpointFileIfPresent(directory / "config.json", kNoItem);
   if (cfg_file && *cfg_file) {
     std::string text(static_cast<std::size_t>((*cfg_file)->bytes), '\0');
-    if (auto ok = ReadExactly((*cfg_file)->fd.get(), 0,
-                              std::as_writable_bytes(std::span(text)), 0);
+    if (auto ok = ReadExactly((*cfg_file)->fd.get(), 0, std::as_writable_bytes(std::span(text)), 0);
         ok) {
-      if (auto doc = json::Parse(text, json::Limits{.max_bytes = 1024 * 1024,
-                                                    .max_depth = 16,
-                                                    .max_values = 1024});
+      if (auto doc = json::Parse(
+              text, json::Limits{.max_bytes = 1024 * 1024, .max_depth = 16, .max_values = 1024});
           doc) {
         for (std::size_t i = 0; i < doc->root().size(); ++i) {
           const auto key = doc->root().key(i);

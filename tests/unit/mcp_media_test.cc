@@ -144,9 +144,9 @@ TEST(McpMedia, ToolsListCompleteness) {
     EXPECT_TRUE(schema->find("properties")->is_object());
   }
 
-  EXPECT_THAT(names, ::testing::UnorderedElementsAre(
-                         "generate_image", "edit_image", "generate_speech", "transcribe_audio",
-                         "generate_video", "get_video_status"));
+  EXPECT_THAT(names, ::testing::UnorderedElementsAre("generate_image", "edit_image",
+                                                     "generate_speech", "transcribe_audio",
+                                                     "generate_video", "get_video_status"));
 }
 
 TEST(McpMedia, ToolsCallWithCustomTransport) {
@@ -276,7 +276,9 @@ TEST(McpMedia, ToolsCallWithCustomTransport) {
           200, R"({"id":"video_12345","status":"completed","content_available":true})"};
     }
     if (path == "/v1/videos/video_12345/content") {
-      return std::pair<int, std::string>{200, std::string("\x00\x00\x00\x18" "ftypmp42", 12)};
+      return std::pair<int, std::string>{200, std::string("\x00\x00\x00\x18"
+                                                          "ftypmp42",
+                                                          12)};
     }
     return std::unexpected(std::string("not found"));
   };
@@ -309,7 +311,7 @@ TEST(McpMedia, LiveLoopbackSocketTransport) {
   int server_fd = ::socket(AF_INET, SOCK_STREAM, 0);
   ASSERT_GE(server_fd, 0);
 
-  struct sockaddr_in sin {};
+  struct sockaddr_in sin{};
   sin.sin_family = AF_INET;
   sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   sin.sin_port = 0;

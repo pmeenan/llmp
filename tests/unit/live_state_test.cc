@@ -1090,7 +1090,8 @@ TEST_F(LiveStateTest, CheckpointMutableRangesCapturesOnlyMutableSubrangesAndRest
                  .ok()) {
           return llmp::scheduler::JobResult::kUnknown;
         }
-        return pr::FillAsync(stream, en::support::Pointer(model_.live.base(0) + (2 * kExtent) + 65536),
+        return pr::FillAsync(stream,
+                             en::support::Pointer(model_.live.base(0) + (2 * kExtent) + 65536),
                              0xBB, 8192)
                        .ok()
                    ? llmp::scheduler::JobResult::kQueued
@@ -1128,10 +1129,7 @@ TEST_F(LiveStateTest, CheckpointMutableRangesCapturesOnlyMutableSubrangesAndRest
   // Restore using pipelined double-buffered restore
   std::size_t active_restore_windows = 0;
   auto restored = checkpoint->RestorePipelined(
-      node_,
-      [&]() -> en::Status {
-        return model_.Refresh();
-      },
+      node_, [&]() -> en::Status { return model_.Refresh(); },
       [&](void* host, std::span<const en::LiveState::Range> ranges,
           en::LiveState::CopyRetirement* retirement) {
         return model_.live.Copy(node_, model_.fence_closure(), 0, host, ranges, false, retirement);
@@ -1144,8 +1142,8 @@ TEST_F(LiveStateTest, CheckpointMutableRangesCapturesOnlyMutableSubrangesAndRest
   std::vector<std::byte> readback(kExtent);
   const std::array<en::LiveState::Range, 1> extent_read = {
       en::LiveState::Range{.region = 0, .offset = 2 * kExtent, .bytes = kExtent}};
-  ASSERT_TRUE(model_.live.Copy(node_, model_.fence_closure(), 0, readback.data(), extent_read,
-                               true, nullptr));
+  ASSERT_TRUE(model_.live.Copy(node_, model_.fence_closure(), 0, readback.data(), extent_read, true,
+                               nullptr));
   EXPECT_EQ(readback[256], std::byte{0xAA});
   EXPECT_EQ(readback[256 + 4095], std::byte{0xAA});
   EXPECT_EQ(readback[65536], std::byte{0xBB});

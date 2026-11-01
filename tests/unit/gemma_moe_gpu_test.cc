@@ -22,10 +22,10 @@
 
 #include "ir/op.h"
 #include "kernels/ggml/executor.h"
-#include "kernels/ggml/topk_moe.h"
-#include "kernels/ggml/topk_moe_fusion.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
+#include "kernels/ggml/topk_moe.h"
+#include "kernels/ggml/topk_moe_fusion.h"
 #include "providers/cuda/cuda_device_execution.h"
 
 namespace {

@@ -214,10 +214,8 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     }
     WakeIo();
     Log(std::format("request {}: {} {} ({}), {} images, {:.3f} s", channel.id,
-                    pending.image_gen->model, status,
-                    pending.sd_webui_route ? "sdapi" : "images",
-                    result ? result->b64_images.size() : 0,
-                    Seconds(Clock::now() - started)));
+                    pending.image_gen->model, status, pending.sd_webui_route ? "sdapi" : "images",
+                    result ? result->b64_images.size() : 0, Seconds(Clock::now() - started)));
     backend_.AfterResponse();
     Progress(Phase::kIdle, 0);
     return;
@@ -376,13 +374,11 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
         channel.PutBody(std::format(
             "data: {}\n\n",
             ChunkJson(channel.id, channel.created, pending.request.model, Delta::kRole, "")));
-        channel.PutBody(std::format(
-            "data: {}\n\n",
-            ImageChunkJson(channel.id, channel.created, pending.request.model, images)));
-        channel.PutBody(std::format(
-            "data: {}\n\n",
-            ChunkJson(channel.id, channel.created, pending.request.model, Delta::kFinish, "",
-                      Finish::kStop)));
+        channel.PutBody(std::format("data: {}\n\n", ImageChunkJson(channel.id, channel.created,
+                                                                   pending.request.model, images)));
+        channel.PutBody(std::format("data: {}\n\n",
+                                    ChunkJson(channel.id, channel.created, pending.request.model,
+                                              Delta::kFinish, "", Finish::kStop)));
         channel.PutBody("data: [DONE]\n\n");
         channel.PutEnd();
         if (!channel.dirty) {
@@ -1061,9 +1057,8 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
         ++dispatching_;
       }
       if (cooperative != nullptr && !next->count_tokens_route && !next->systemone_route &&
-          !next->image_gen_route && !next->audio_speech_route &&
-          !next->sd_webui_route && !next->audio_transcription_route &&
-          !next->chat_image_route &&
+          !next->image_gen_route && !next->audio_speech_route && !next->sd_webui_route &&
+          !next->audio_transcription_route && !next->chat_image_route &&
           cooperative->Supports({.options = next->request,
                                  .literal = next->literal ? &*next->literal : nullptr,
                                  .resume = next->resume.get()})) {

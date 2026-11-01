@@ -391,9 +391,9 @@ struct AdjustedImageSize {
 // Adjusts requested dimensions (or defaults if both are 0) to comply with
 // model granule and maximum bounds (scaling preserving aspect ratio, then
 // rounding down to a granule multiple, at least one granule).
-std::expected<AdjustedImageSize, std::string> AdjustImageSize(
-    std::uint32_t requested_width, std::uint32_t requested_height,
-    const ImageSizeLimits& limits = {});
+std::expected<AdjustedImageSize, std::string> AdjustImageSize(std::uint32_t requested_width,
+                                                              std::uint32_t requested_height,
+                                                              const ImageSizeLimits& limits = {});
 
 // Parses "WxH" (case-insensitive 'x') or an empty string (using defaults),
 // refusing malformed, non-positive or non-integral values, and adjusts.
@@ -421,9 +421,9 @@ struct ImageHeaderInfo {
 // PNG (IHDR), JPEG (SOF0/SOF1/SOF2 markers 0xFFC0..0xFFC2), and WebP (RIFF
 // with VP8 /VP8L/VP8X chunks), refusing inputs past max_bytes or max_pixels,
 // zero dimensions, or truncated/corrupt headers before any decode.
-std::expected<ImageHeaderInfo, std::string> InspectImageHeader(
-    std::span<const std::uint8_t> bytes, std::uint64_t max_bytes = 0,
-    std::uint64_t max_pixels = 0);
+std::expected<ImageHeaderInfo, std::string> InspectImageHeader(std::span<const std::uint8_t> bytes,
+                                                               std::uint64_t max_bytes = 0,
+                                                               std::uint64_t max_pixels = 0);
 
 }  // namespace llmp::model
 

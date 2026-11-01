@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "kernels/ggml/topk_moe_fusion.h"
-
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -21,6 +19,7 @@
 #include "kernels/ggml/graph_read_index.h"
 #include "kernels/ggml/lower.h"
 #include "kernels/ggml/plan_step.h"
+#include "kernels/ggml/topk_moe_fusion.h"
 #include "planner/plan.h"
 
 namespace {

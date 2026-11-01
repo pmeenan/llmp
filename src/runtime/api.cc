@@ -2412,8 +2412,8 @@ std::string FormatImageGenerationResponse(const ImageGenerationResult& result) {
 }
 
 std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
-    std::string_view body, bool is_img2img, std::string_view default_model,
-    std::uint32_t granule, std::uint32_t max_side, std::uint32_t max_pixels) {
+    std::string_view body, bool is_img2img, std::string_view default_model, std::uint32_t granule,
+    std::uint32_t max_side, std::uint32_t max_pixels) {
   const std::size_t bytes = std::min<std::size_t>(body.size(), config::kMaxBodyCeiling);
   const json::Limits limits{.max_bytes = static_cast<std::size_t>(config::kMaxBodyCeiling),
                             .max_depth = kMaxJsonDepth,
@@ -2567,16 +2567,19 @@ std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
   request.size_adjustment_log = adjusted->log_message;
 
   if (is_img2img) {
-    if (!init_images_node.has_value() || !init_images_node->is_array() || init_images_node->size() == 0) {
+    if (!init_images_node.has_value() || !init_images_node->is_array() ||
+        init_images_node->size() == 0) {
       return Bad("init_images must be a non-empty array", "init_images");
     }
     const auto process_image =
         [&](std::string_view b64_str) -> std::expected<std::vector<std::byte>, Error> {
       auto parsed_media = chat::ParseMediaSource(b64_str, "image/png", 64ULL * 1024 * 1024, false);
       if (!parsed_media) {
-        return Bad(std::format("invalid image media source: {}", parsed_media.error()), "init_images");
+        return Bad(std::format("invalid image media source: {}", parsed_media.error()),
+                   "init_images");
       }
-      auto info = model::InspectImageHeader(parsed_media->bytes, 32ULL * 1024 * 1024, 4096ULL * 4096ULL);
+      auto info =
+          model::InspectImageHeader(parsed_media->bytes, 32ULL * 1024 * 1024, 4096ULL * 4096ULL);
       if (!info) {
         return Bad(std::format("invalid image header: {}", info.error()), "init_images");
       }
@@ -2599,11 +2602,13 @@ std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
       if (!mask_node->is_string() || mask_node->string().empty()) {
         return Bad("mask must be a non-empty string", "mask");
       }
-      auto parsed_media = chat::ParseMediaSource(mask_node->string(), "image/png", 64ULL * 1024 * 1024, false);
+      auto parsed_media =
+          chat::ParseMediaSource(mask_node->string(), "image/png", 64ULL * 1024 * 1024, false);
       if (!parsed_media) {
         return Bad(std::format("invalid mask media source: {}", parsed_media.error()), "mask");
       }
-      auto info = model::InspectImageHeader(parsed_media->bytes, 32ULL * 1024 * 1024, 4096ULL * 4096ULL);
+      auto info =
+          model::InspectImageHeader(parsed_media->bytes, 32ULL * 1024 * 1024, 4096ULL * 4096ULL);
       if (!info) {
         return Bad(std::format("invalid mask header: {}", info.error()), "mask");
       }
@@ -2627,13 +2632,11 @@ std::string FormatSdWebUiResponse(const ImageGenerationRequest& req,
     params += "\"\"";
   }
   params += std::format(
-      ",\"width\":{},\"height\":{},\"steps\":{},\"cfg_scale\":{:.1f},\"seed\":{},\"batch_size\":{}}}",
+      ",\"width\":{},\"height\":{},\"steps\":{},\"cfg_scale\":{:.1f},\"seed\":{},\"batch_size\":{}}"
+      "}",
       res.width != 0 ? res.width : req.adjusted_width,
-      res.height != 0 ? res.height : req.adjusted_height,
-      req.num_inference_steps,
-      req.guidance_scale,
-      req.seed ? static_cast<std::int64_t>(*req.seed) : -1,
-      req.n);
+      res.height != 0 ? res.height : req.adjusted_height, req.num_inference_steps,
+      req.guidance_scale, req.seed ? static_cast<std::int64_t>(*req.seed) : -1, req.n);
 
   std::string out = "{\"images\":[";
   for (std::size_t i = 0; i < res.b64_images.size(); ++i) {
@@ -2794,17 +2797,12 @@ std::pair<std::string, std::string> FormatAudioTranscriptionResponse(
     if (!res.segments.empty()) {
       for (std::size_t i = 0; i < res.segments.size(); ++i) {
         const auto& seg = res.segments[i];
-        srt += std::format("{}\n{} --> {}\n{}\n\n",
-                           i + 1,
-                           FormatSrtTimestamp(seg.start),
-                           FormatSrtTimestamp(seg.end),
-                           seg.text);
+        srt += std::format("{}\n{} --> {}\n{}\n\n", i + 1, FormatSrtTimestamp(seg.start),
+                           FormatSrtTimestamp(seg.end), seg.text);
       }
     } else if (!res.text.empty()) {
       const double duration = res.duration > 0.0 ? res.duration : req.duration_seconds;
-      srt = std::format("1\n00:00:00,000 --> {}\n{}\n\n",
-                        FormatSrtTimestamp(duration),
-                        res.text);
+      srt = std::format("1\n00:00:00,000 --> {}\n{}\n\n", FormatSrtTimestamp(duration), res.text);
     }
     return {"text/plain", srt};
   }
@@ -2812,16 +2810,12 @@ std::pair<std::string, std::string> FormatAudioTranscriptionResponse(
     std::string vtt = "WEBVTT\n\n";
     if (!res.segments.empty()) {
       for (const auto& seg : res.segments) {
-        vtt += std::format("{} --> {}\n{}\n\n",
-                           FormatVttTimestamp(seg.start),
-                           FormatVttTimestamp(seg.end),
-                           seg.text);
+        vtt += std::format("{} --> {}\n{}\n\n", FormatVttTimestamp(seg.start),
+                           FormatVttTimestamp(seg.end), seg.text);
       }
     } else if (!res.text.empty()) {
       const double duration = res.duration > 0.0 ? res.duration : req.duration_seconds;
-      vtt += std::format("00:00:00.000 --> {}\n{}\n\n",
-                         FormatVttTimestamp(duration),
-                         res.text);
+      vtt += std::format("00:00:00.000 --> {}\n{}\n\n", FormatVttTimestamp(duration), res.text);
     }
     return {"text/vtt", vtt};
   }
@@ -2835,12 +2829,13 @@ std::pair<std::string, std::string> FormatAudioTranscriptionResponse(
     for (std::size_t i = 0; i < res.segments.size(); ++i) {
       if (i != 0) body += ',';
       const auto& seg = res.segments[i];
-      body += std::format(
-          "{{\"id\":{},\"seek\":{},\"start\":{:.2f},\"end\":{:.2f},\"text\":",
-          seg.id, seg.seek, seg.start, seg.end);
+      body +=
+          std::format("{{\"id\":{},\"seek\":{},\"start\":{:.2f},\"end\":{:.2f},\"text\":", seg.id,
+                      seg.seek, seg.start, seg.end);
       json::AppendQuoted(seg.text, body);
       body += std::format(
-          ",\"tokens\":[],\"temperature\":{:.1f},\"avg_logprob\":{:.4f},\"compression_ratio\":{:.2f},\"no_speech_prob\":{:.4f}}}",
+          ",\"tokens\":[],\"temperature\":{:.1f},\"avg_logprob\":{:.4f},\"compression_ratio\":{:."
+          "2f},\"no_speech_prob\":{:.4f}}}",
           seg.temperature, seg.avg_logprob, seg.compression_ratio, seg.no_speech_prob);
     }
     body += "]}";
@@ -2865,10 +2860,12 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
   std::vector<std::string> ignored_fields;
 
   const auto trim = [](std::string_view s) -> std::string_view {
-    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+    while (!s.empty() &&
+           (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
       s.remove_prefix(1);
     }
-    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+    while (!s.empty() &&
+           (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
       s.remove_suffix(1);
     }
     return s;
@@ -2897,15 +2894,19 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
       pos += delim.size();
       if (pos >= body.size()) break;
       if (body.substr(pos, 2) == "--") break;  // end boundary
-      if (body.substr(pos, 2) == "\r\n") pos += 2;
-      else if (body[pos] == '\n') pos += 1;
+      if (body.substr(pos, 2) == "\r\n")
+        pos += 2;
+      else if (body[pos] == '\n')
+        pos += 1;
 
       auto next_delim = body.find(delim, pos);
       if (next_delim == std::string_view::npos) break;
 
       std::string_view part = body.substr(pos, next_delim - pos);
-      if (part.ends_with("\r\n")) part.remove_suffix(2);
-      else if (part.ends_with("\n")) part.remove_suffix(1);
+      if (part.ends_with("\r\n"))
+        part.remove_suffix(2);
+      else if (part.ends_with("\n"))
+        part.remove_suffix(1);
 
       std::string_view headers_part;
       std::string_view payload_part;
@@ -3011,7 +3012,8 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
     }
 
     if (file_node.has_value() && file_node->is_string()) {
-      auto parsed_media = chat::ParseMediaSource(file_node->string(), "audio/wav", 128ULL * 1024 * 1024, false);
+      auto parsed_media =
+          chat::ParseMediaSource(file_node->string(), "audio/wav", 128ULL * 1024 * 1024, false);
       if (parsed_media && !parsed_media->bytes.empty()) {
         audio_bytes = std::move(parsed_media->bytes);
       } else if (auto decoded = Base64Decode(file_node->string()); decoded && !decoded->empty()) {
@@ -3027,30 +3029,30 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
     return Bad("audio file payload is missing or empty", "file");
   }
 
-  if (response_format != "json" && response_format != "text" &&
-      response_format != "srt" && response_format != "verbose_json" &&
-      response_format != "vtt") {
-    return Bad("response_format must be one of: json, text, srt, verbose_json, vtt", "response_format");
+  if (response_format != "json" && response_format != "text" && response_format != "srt" &&
+      response_format != "verbose_json" && response_format != "vtt") {
+    return Bad("response_format must be one of: json, text, srt, verbose_json, vtt",
+               "response_format");
   }
 
   auto inspect_res = model::InspectWavHeader(audio_bytes, 128ULL * 1024 * 1024, 7200.0);
   if (!inspect_res) {
-    return std::unexpected(Error{
-        .status = 400,
-        .type = "invalid_request_error",
-        .message = std::format("invalid WAV audio header: {}", inspect_res.error()),
-        .param = "file",
-        .code = "invalid_wav_header"});
+    return std::unexpected(
+        Error{.status = 400,
+              .type = "invalid_request_error",
+              .message = std::format("invalid WAV audio header: {}", inspect_res.error()),
+              .param = "file",
+              .code = "invalid_wav_header"});
   }
 
   auto window_res = model::DecodeAndWindowWav(audio_bytes, {.window_seconds = 30.0});
   if (!window_res) {
-    return std::unexpected(Error{
-        .status = 400,
-        .type = "invalid_request_error",
-        .message = std::format("audio decode and windowing failed: {}", window_res.error()),
-        .param = "file",
-        .code = "audio_decode_failed"});
+    return std::unexpected(
+        Error{.status = 400,
+              .type = "invalid_request_error",
+              .message = std::format("audio decode and windowing failed: {}", window_res.error()),
+              .param = "file",
+              .code = "audio_decode_failed"});
   }
 
   AudioTranscriptionRequest req;

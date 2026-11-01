@@ -928,8 +928,8 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> NodeBackend::Wor
   const bool started = frame.literal != nullptr && frame.literal->prompt_started();
   return budgeted(frame.branch.BeginPrompt(
       frame.resume ? frame.resume_tokens : frame.rendered.tokens(), frame.rendered.stable_boundary,
-      frame.literal != nullptr && !started, frame.resume || started,
-      frame.rendered.prefix_boundary, frame.rendered.caller_scope));
+      frame.literal != nullptr && !started, frame.resume || started, frame.rendered.prefix_boundary,
+      frame.rendered.caller_scope));
 }
 
 Status NodeBackend::BeginChatGeneration(ChatWork& frame) {

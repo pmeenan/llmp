@@ -392,8 +392,7 @@ struct CheckpointStateByteComparison {
 // byte ranges at `positions` for `layout`.
 std::expected<CheckpointStateByteComparison, std::string> MeasureMutableVsWholePageStateBytes(
     const StateLayoutDerived& layout, std::uint32_t positions,
-    std::uint64_t page_extent = std::uint64_t{2} << 20U,
-    std::uint64_t file_alignment = 4096);
+    std::uint64_t page_extent = std::uint64_t{2} << 20U, std::uint64_t file_alignment = 4096);
 
 // The layout as D-068 representations: one per kind, in the order kinds
 // first appear, "<prefix>.<kind>", each one fixed block of the bytes its

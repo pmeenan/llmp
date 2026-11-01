@@ -374,9 +374,10 @@ int main(int argc, char** argv) {
   }
   if (argc != 9 || (width != 1 && width != 2 && width != 4) ||
       (std::string_view(argv[8]) != "paid" && std::string_view(argv[8]) != "control")) {
-    std::println(stderr,
-                 "usage: {} STORE TARGET DRAFTER|- NEW_SCRATCH ASSETS C[1|2|4] PROMPT_FILE paid|control",
-                 argv[0]);
+    std::println(
+        stderr,
+        "usage: {} STORE TARGET DRAFTER|- NEW_SCRATCH ASSETS C[1|2|4] PROMPT_FILE paid|control",
+        argv[0]);
     return 2;
   }
   const bool control = std::string_view(argv[8]) == "control";
@@ -460,11 +461,13 @@ int main(int argc, char** argv) {
     for (int s = 0; s < 4; ++s) {
       const bool warm = (s == 0);
       std::println("begin sample={} warm={} control={} device={}", s, warm, control, kDevice);
-      auto sample = Run(*life->server, *model, width, *loaded_prompts, speculative, control, kDevice);
+      auto sample =
+          Run(*life->server, *model, width, *loaded_prompts, speculative, control, kDevice);
       if (!sample) return std::unexpected(sample.error());
       const double total_s = sample->prefill + sample->decode;
       std::println(
-          "sample={} warm={} owners={} prefill_seconds={:.9f} decode_seconds={:.9f} total_seconds={:.9f}",
+          "sample={} warm={} owners={} prefill_seconds={:.9f} decode_seconds={:.9f} "
+          "total_seconds={:.9f}",
           s, warm, width, sample->prefill, sample->decode, total_s);
       if (!warm) {
         samples.push_back(*sample);
@@ -477,8 +480,9 @@ int main(int argc, char** argv) {
     std::ranges::sort(decode_samples);
     std::ranges::sort(total_samples);
     const auto mid = prefill_samples.size() / 2;
-    std::println("median owners={} prefill_seconds={:.9f} decode_seconds={:.9f} total_seconds={:.9f}",
-                 width, prefill_samples[mid], decode_samples[mid], total_samples[mid]);
+    std::println(
+        "median owners={} prefill_seconds={:.9f} decode_seconds={:.9f} total_seconds={:.9f}", width,
+        prefill_samples[mid], decode_samples[mid], total_samples[mid]);
     std::println("engine={}", model->extra());
     return life->server->EndRequestBranches(*model);
   }();

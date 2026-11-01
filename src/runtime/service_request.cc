@@ -195,9 +195,9 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
     auto baseline = model.RenderChat(baseline_conv);
     auto trial = model.RenderChat(conversation);
     if (!trial || !baseline || *trial == *baseline) {
-      return std::unexpected(Failure(400,
-          "output_config.effort is not supported by this model's template",
-          "unsupported_parameter", "output_config"));
+      return std::unexpected(
+          Failure(400, "output_config.effort is not supported by this model's template",
+                  "unsupported_parameter", "output_config"));
     }
   }
   bool has_later_system = false;

@@ -533,8 +533,8 @@ bool CanDecodeOnCpu(const format::TensorFormat& format) {
   return false;
 }
 
-std::expected<std::vector<float>, DecodeError> DecodeLinearToF32(
-    const format::TensorFormat& format, std::span<const PartView> parts) {
+std::expected<std::vector<float>, DecodeError> DecodeLinearToF32(const format::TensorFormat& format,
+                                                                 std::span<const PartView> parts) {
   if (!CanDecodeOnCpu(format)) {
     return std::unexpected(DecodeError::kUnsupported);
   }

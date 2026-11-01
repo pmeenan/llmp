@@ -41,9 +41,9 @@ struct AudioHeaderInfo {
 // Inspects WAV audio header metadata without decoding samples, validating
 // RIFF/WAVE container, fmt and data chunks, and enforcing max_bytes and
 // max_duration_seconds bounds before any sample decoding.
-std::expected<AudioHeaderInfo, std::string> InspectWavHeader(
-    std::span<const std::uint8_t> bytes, std::uint64_t max_bytes = 0,
-    double max_duration_seconds = 0.0);
+std::expected<AudioHeaderInfo, std::string> InspectWavHeader(std::span<const std::uint8_t> bytes,
+                                                             std::uint64_t max_bytes = 0,
+                                                             double max_duration_seconds = 0.0);
 
 // ---------------------------------------------------------------- windowing
 
@@ -91,8 +91,7 @@ std::expected<std::vector<float>, std::string> ComputeLogMelSpectrogram(
 
 // Encodes normalized float samples in [-1.0, 1.0] to a standard 16-bit PCM WAV.
 std::expected<std::vector<std::uint8_t>, std::string> EncodeWavPcm16(
-    std::span<const float> samples, std::uint32_t sample_rate = 24000,
-    std::uint32_t channels = 1);
+    std::span<const float> samples, std::uint32_t sample_rate = 24000, std::uint32_t channels = 1);
 
 }  // namespace llmp::model
 
