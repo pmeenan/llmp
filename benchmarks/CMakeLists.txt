@@ -442,4 +442,10 @@ if(LLMP_CUDA)
   add_executable(llmp_gemma_engine_greedy gemma_engine_greedy.cc)
   target_link_libraries(llmp_gemma_engine_greedy PRIVATE llmp_runtime_serving llmp_warnings)
   target_link_options(llmp_gemma_engine_greedy PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../lib/llmp")
+
+  add_executable(llmp_qwen38_quality_diag qwen38_quality_diag.cc)
+  target_include_directories(llmp_qwen38_quality_diag SYSTEM PRIVATE
+    "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(llmp_qwen38_quality_diag PRIVATE llmp_runtime_serving llmp_cuda_device_memory llmp_base llmp_warnings)
+  target_link_options(llmp_qwen38_quality_diag PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../lib/llmp")
 endif()

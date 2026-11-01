@@ -472,6 +472,7 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // (a serving adapter's view of the weights, D-107).
   std::vector<catalog::ExtentId> weights() const { return weight_extents(); }
   std::vector<catalog::ExtentId> base_weights() const { return base_weight_extents(); }
+  const std::vector<StageWeights>& stage_weights() const { return config_.weights; }
   std::uint64_t weight_read_bytes() const;
   // The most rows a verify takes (RunnerConfig::max_verify_rows).
   std::uint32_t max_verify_rows() const { return config_.max_verify_rows; }

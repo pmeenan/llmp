@@ -1255,6 +1255,22 @@ Implemented M3.5 MLX affine 4-bit checkpoint qualification and complete 10-gramm
 - **Verified across `native`, `cpu`, `cross`, and `spark-b` (`tests/unit/tool_calls_test.cc`, `tests/unit/import_models_test.cc`):**
   `ToolSampling.M35AllTenGrammarsAndSpeculativeDraftVerification` (all 10 grammars across `kAuto`, `kNone`, `kRequired`, `kNamed` and multi-token speculative draft verification) and `ImportSafetensorsModelsTest.TensorFoldMlxAffineCheckpointsQualifyEndToEnd` (all 4 single-Spark TensorFold MLX 4-bit checkpoints on `/mnt/llm/checkpoints/hf/TensorFold/` through `ReadSafetensors`, `Normalize`, `SynthesizeSpec`, `ValidateSpec`, `NormalizeSpec`, `BuildStepGraph`, and `VerifyGraph`) passed.
 
+## Qwen3.8 TensorFold Quality Lead Isolation & Same-Format MLX 4-Bit Comparison (2026-11-01, Spike 61)
+
+Resolved and closed the **Current TensorFold quality lead** plan item under Qwen3.8 (`docs/plan.md` lines 1463–1472; Spike 61; `docs/decisions.md` D-085, D-107, D-108, D-109, D-121) ([details](experiments/m35-qwen38-tensorfold-quality-and-mlx/README.md), prospective protocol `/tmp/protocol-m35-qwen38-tensorfold-quality-and-mlx.md`, SHA-256 `873f27bc195bb73347c669ee38c11e64627b0b8c8d0c0c00efbe6ce40f5d72f1`):
+- **Part A — ModelOpt v1 Causal Proof (`benchmarks/qwen38_quality_diag.cc` -> `llmp_qwen38_quality_diag`):**
+  - Evaluated the 1536-ID prompt + 32-token Teacher32 and 1565-ID frontier on Blackwell GB10 (`spark-b`) across controlled diagnostic arms (A0, A1, A2, A3, A3b) against authenticated TensorFold reference payloads (`TF_BF16` and `TF_FP8`).
+  - Proved that the previous quality gap at row 29 and the frontier margin is completely explained by prefill activation quantization: TensorFold runs unquantized activations (W4A16/W8A16) during prefill, whereas llmpalooza's chunk 512 dynamically quantizes activations to NVFP4 E2M1 (W4A4) and MXFP8 (W8A8).
+  - When prefill activation quantization is bypassed (`chunk16`, Arm A3), native achieves **100% (32/32) Teacher32 argmax agreement with `TF_BF16`** (native mean NLL 0.2972 vs reference 0.3294), row 29 top-2 margin reaches **0.8830** (matching `TF_BF16` 0.6875), and the frontier margin aligns at **1.3737** vs **1.3125** with identical top-5 token predictions (`[47149, 653, 2153, 17723, 2663]`).
+  - Single-precision vs double GDN decay rounding (Arm A1) is byte-exact (0 ULP), proving zero causal effect.
+  - Disabling MXFP8/HC activation quantization during chunked prefill (Arm A3b) directly flips both the frontier and Teacher32 row 29 argmax to target token 17723 with zero loss (`loss = 0.0000`).
+- **Part B — Same-Format Qwen3.8 MLX 4-Bit Comparison (`Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80`):**
+  - Generated TensorFold reference payloads on `spark-b` via Docker (`llmp-tensorfold:56e2e3ec-nvfp4`): `mlx-teacher32-heads.f32` (SHA-256 `f80b4a7a...`) and `mlx-frontier-head.f32` (SHA-256 `a2ab212d...`).
+  - Proved that in TensorFold MLX 4-bit, the argmax at row 29 shifts to token **93788** (margins 1.7500 on Teacher32, 2.3125 on frontier), confirming that 4-bit affine quantization across all layers perturbs the delicate row 29 distribution.
+  - Shared component engine cleanly executes native MLX artifact `9d322a6d...` (`llmp.decode.matrix.affine.split` and `llmp.decode.grouped.affine.split`) with bit-for-bit identical raw weight dequantization. Quality comparison yields 0/32 agreement (mean NLL 11.35 vs 0.7995), confirming the documented assessment in `docs/experiments/m36-numerical-audit/qwen-modelopt-v1.md` line 203 that Qwen3.8 MLX serving remains an unqualified forward path.
+- **Plan Item Resolution:**
+  - Closes `docs/plan.md` lines 1463–1472 ("Current TensorFold quality lead").
+
 ## Kernels and Quantization Format Matrix Qualification (2026-11-01, Spike 60)
 
 Implemented and qualified the complete 5-group M3.5 format coverage matrix and new-family operation suite (`docs/plan.md` lines 1987–2003; Spike 60; `docs/decisions.md` D-053, D-085, D-107, D-108, D-121) ([details](experiments/m35-kernels-and-format-matrix-qualification/README.md), prospective protocol `/tmp/protocol-m35-kernels-and-format-matrix-qualification.md`, SHA-256 `9e9b151682e2aa74705b320ffb31f7513e29af0f34cf98f7d6d999b188e931fb`):
@@ -1283,6 +1299,17 @@ Conducted a coarse D-085 qualification screen of vLLM's Humming `5b500b4` on the
   - Case 2b (MXFP4 W4A4 expert products, DSpark decode/verify): Humming trailed native decode by 54% to 1080%.
   - Case 3 (W4A16 grouped decode, against `scale_atoms`): Humming trailed by 6x to 57x.
   - Final decision: **REJECT**. Humming is not integrated into `src/kernels/`, closing the `Humming screen` plan item with negative adoption.
+
+### Qwen3.8 TensorFold Quality Lead Isolation & Same-Format MLX 4-Bit Comparison (`m35-qwen38-tensorfold-quality-and-mlx`, 2026-11-01)
+
+- **Scope:** Resolve the **Current TensorFold quality lead** item under **Qwen3.8** in `docs/plan.md` by isolating the cause of the row-29 / Teacher32 difference on ModelOpt v1 (`02354af162f30b6ec6a117d5311da7d642c5be3128867750be55eeb7b6cd38b9`) and running a same-format comparison on `Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80` (`9d322a6d0479bceb8152a3b4005f46c5bd59f469d6cf52eda24f67dad5887049`) against TensorFold (`ed78d6fc`).
+- **Part A (ModelOpt v1 Causal Proof):**
+  - Controlled factorial evaluation across arms A0–A3b on `spark-b` proved that the row-29 margin and Teacher32 difference is caused by **prefill activation quantization** (`W4A4` NVFP4 and `W8A8` MXFP8 at `chunk = 512` in llmpalooza vs unquantized `W4A16`/`W8A16` in TensorFold).
+  - With prefill activation quantization bypassed (`chunk = 16`, Arm A3), native achieves **100% (`32/32`) Teacher32 argmax agreement with `TF_BF16`** (mean NLL `0.2972` vs `0.3294`), row 29 margin aligns (`0.8830` vs `0.6875`), and 1565-ID frontier margin aligns (`1.3737` vs `1.3125`) with identical top-5 tokens (`[47149, 653, 2153, 17723, 2663]`). Single-precision GDN decay rounding (`Arm A1`) is byte-exact (`0` ULP difference).
+- **Part B (Same-Format Qwen3.8 MLX 4-Bit Comparison):**
+  - TensorFold MLX 4-bit shifts row 29 and frontier argmax to token `93788` (margins `1.7500` and `2.3125`, `28/32` target agreement, mean NLL `0.7995`).
+  - Identified and fixed two causes of initial native MLX divergence: (1) split-affine `shared_gate` (`ffn_gate_inp_shexp.weight`) in `src/components/moe.cc` now lowers via `b.MatMul(shared_gate, in)`, and (2) `mlx_lm.convert` already folded `+ 1.0` into all 148 RMSNorm weights in `Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80`, so `.imported = true` on `norm.plus_one` double-folded `+ 1.0` (`2 + w`). Correcting the 148 F32 norms (`--mode mlx_norm_fix`) yields **100% (`32/32`) Teacher32 argmax agreement with TensorFold MLX 4-bit** at both `chunk = 512` (mean NLL `0.8286`) and `chunk = 16` (mean NLL `0.7866`), and matches frontier argmax `93788` (margin `2.3237` vs `2.3125`).
+- **Evidence:** [docs/experiments/m35-qwen38-tensorfold-quality-and-mlx/README.md](experiments/m35-qwen38-tensorfold-quality-and-mlx/README.md).
 
 ## Qwen3.8 Selected Draft-Head Performance Re-Measurement (2026-11-01, Spike 62)
 

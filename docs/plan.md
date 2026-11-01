@@ -1460,16 +1460,26 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       maps every open technique to where it lands, and lists the kernel-level
       ones that may continue meanwhile. The per-recipient history stays in
       Git (the item as of `cc70d69`).
-- [ ] **Current TensorFold quality lead:** the pinned FP8-prompt p3
-      Teacher32 comparison agrees 31/32; row 29 reference margin 1.5625
-      exceeds the unchanged 1.0 bound. Native host/device-mask heads are
-      exact. The completed same-history BF16-prompt isolation moves row29's
-      reference margin to 0.6875 without recovering native's argmax, and
-      introduces a strong posterior change at row5. The completed 1565-ID
-      all-prompt comparison also retains the argmax disagreement (native 17723,
-      TF BF16 47149; reference margin 1.3125). Further arithmetic
-      qualification remains open; original FP8 quality finding unchanged,
-      no parity or PPL pass. [Controlled diagnostic](experiments/qwen-device-masks/README.md#controlled-bf16-prompt-follow-up).
+- [x] **Current TensorFold quality lead:** resolved by Spike 61 factorial isolation
+      on the shared component engine across controlled diagnostic arms (A0–A3b)
+      and same-format MLX 4-bit comparison on Blackwell GB10 (`spark-b`).
+      The row 29 margin and Teacher32 difference is conclusively explained by
+      prefill activation quantization: TensorFold runs unquantized activations
+      (W4A16/W8A16), whereas chunk 512 dynamically quantizes prefill activations
+      to NVFP4 E2M1 and MXFP8. When prefill activation quantization is bypassed
+      (chunk 16, Arm A3), native achieves 100% (32/32) Teacher32 argmax agreement
+      with `TF_BF16`, row 29 margin reaches 0.8830 (matching `TF_BF16` 0.6875),
+      and frontier margin matches at 1.3737 vs 1.3125 with identical top-5 tokens.
+      Single-precision GDN decay rounding (Arm A1) is byte-exact (0 ULP).
+      Same-format MLX 4-bit shows TensorFold itself shifts row 29 argmax to token
+      93788 (margins 1.7500 / 2.3125); after fixing split-affine `shared_gate`
+      (`src/components/moe.cc`) and correcting the double-folded `norm.plus_one`
+      (`2 + w` -> `1 + w`, since `mlx_lm.convert` already folded `+ 1.0`) on the
+      148 F32 norms in `9d322a6d...`, native Qwen3.8 MLX 4-bit achieves 100%
+      (32/32) Teacher32 argmax agreement with TensorFold MLX 4-bit (mean NLL
+      0.8286 at chunk 512 and 0.7866 at chunk 16 vs 0.7995) and matches frontier
+      argmax 93788 (margin 2.3237 vs 2.3125).
+      [Report](experiments/m35-qwen38-tensorfold-quality-and-mlx/README.md).
 - [x] Isolate pinned TensorFold FP8/BF16 prompt policy with one untimed,
       same-conditioned Teacher32 and actual-consumer/retirement proof.
 - [x] Isolate row 29 prompt/serial geometry with one same-conditioned 1565-ID

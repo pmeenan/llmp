@@ -798,7 +798,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         shared = moe::EmitGlu(b, in, w(kGate), w(kUp), w(kDown), d.kind, d.shared_limit);
       }
       if (d.shared_gate) {
-        const ir::TensorId logit = b.SumRows(b.Mul(in, shared_gate));
+        const ir::TensorId logit = f.b.tensor(shared_gate).format.layout == format::Layout::kDense
+                                       ? b.SumRows(b.Mul(in, shared_gate))
+                                       : b.MatMul(shared_gate, in);
         shared = b.Mul(shared, b.Unary(logit, ir::UnaryFn::kSigmoid));
       }
       out = b.Add(reduced, shared);
@@ -828,7 +830,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   }
   ir::TensorId shared = dense;
   if (d.shared_gate) {
-    const ir::TensorId logit = b.SumRows(b.Mul(x, shared_gate));
+    const ir::TensorId logit = f.b.tensor(shared_gate).format.layout == format::Layout::kDense
+                                   ? b.SumRows(b.Mul(x, shared_gate))
+                                   : b.MatMul(shared_gate, x);
     shared = b.Mul(shared, b.Unary(logit, ir::UnaryFn::kSigmoid));
   }
   const ir::TensorId sum = b.Add(shared, norm(reduced, kRoutedPostNorm));
