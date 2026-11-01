@@ -142,9 +142,11 @@ constexpr std::array kParams = {
     Name("moe", "placement", "parallel"),
     FromKey("moe", "eps", kEps, kReal),
     Name("moe", "activation", "gelu_tanh"),
+    FromTensorDim("moe", "hidden", names::kFfnGate.gguf, 0),
     PerLayer("moe", "hidden", kFfn, kInt),
     FromKey("moe", "experts", kExperts, kInt),
     FromKey("moe", "used", "expert_used_count", kInt),
+    FromTensorDim("moe", "expert_hidden", names::kFfnDownExps.gguf, -1),
     PerLayer("moe", "expert_hidden", "expert_feed_forward_length", kInt),
     Name("moe", "router", "softmax_topk"),
     Name("moe", "router_input", "rms_scaled"),
@@ -154,6 +156,7 @@ constexpr std::array kParams = {
     Name("ffn", "placement", "sandwich"),
     FromKey("ffn", "eps", kEps, kReal),
     Name("ffn", "activation", "gelu_tanh"),
+    FromTensorDim("ffn", "hidden", names::kFfnGate.gguf, 0),
     PerLayer("ffn", "hidden", kFfn, kInt),
     FromKey("final_norm", "eps", kEps, kReal),
     FromKey(kHeadsSlot, "softcap", "final_logit_softcapping", kReal, Transform::kNone, {}, true),
@@ -371,9 +374,11 @@ constexpr std::array kGemma4NativeParams = {
     Name("moe", "placement", "parallel"),
     FromKey("moe", "eps", kEps, kReal),
     Name("moe", "activation", "gelu_tanh"),
+    FromTensorDim("moe", "hidden", names::kFfnGate.gguf, 0),
     PerLayer("moe", "hidden", kFfn, kInt),
     FromKey("moe", "experts", kExperts, kInt),
     FromKey("moe", "used", "expert_used_count", kInt),
+    FromTensorDim("moe", "expert_hidden", names::kFfnDownExps.gguf, -1),
     PerLayer("moe", "expert_hidden", "expert_feed_forward_length", kInt),
     Name("moe", "router", "softmax_topk"),
     Name("moe", "router_input", "rms_scaled"),
@@ -391,6 +396,7 @@ constexpr std::array kGemma4NativeParams = {
     Name("ffn", "placement", "sandwich"),
     FromKey("ffn", "eps", kEps, kReal),
     Name("ffn", "activation", "gelu_tanh"),
+    FromTensorDim("ffn", "hidden", names::kFfnGate.gguf, 0),
     PerLayer("ffn", "hidden", kFfn, kInt),
     FromKey("final_norm", "eps", kEps, kReal),
     FromKey(kHeadsSlot, "softcap", "final_logit_softcapping", kReal, Transform::kNone, {}, true),
@@ -509,15 +515,15 @@ constexpr std::array kGemma4NativeSemantic{std::string_view("rope_*"),
 // (`expert_intermediate_size`; its `num_experts` and `top_k_experts` are
 // read): a width given is not read, and refuses (D-125 as amended).
 constexpr std::array kGemma4NativeNulls{
-    std::string_view("rope_scaling"), std::string_view("rope_parameters"),
+    std::string_view("rope_scaling"),          std::string_view("rope_parameters"),
     std::string_view("final_logit_softcapping"), std::string_view("use_bidirectional_attention"),
-    std::string_view("expert_intermediate_size")};
+    std::string_view("expert_intermediate_size"), std::string_view("moe_intermediate_size")};
 constexpr std::array kGemma4NativeRequirements{
     ScalarRequirement{.key = "enable_moe_block",
                       .optional = true,
                       .boolean = true,
                       .flag_of_positive = "expert_count"}};
-constexpr std::array<std::string_view, 3> kGemma4Containers{"gguf", "safetensors", "mlx"};
+constexpr std::array<std::string_view, 4> kGemma4Containers{"gguf", "safetensors", "mlx", "exl3"};
 constexpr std::array<std::string_view, 1> kGemma4NativeSourceAliases{"gemma4_text"};
 constexpr auto kGemma4AllTensors = WithNewIdentities<kTensors, kGemma4NativeTensors>();
 constexpr auto kGemma4AllParams = WithNewIdentities<kParams, kGemma4NativeParams>();
@@ -553,7 +559,7 @@ constexpr SourceDialect Gemma4NativeDialect(std::string_view architecture,
           .extended_components = true,
           .explicit_source_semantics = true};
 }
-constexpr std::array<SourceDialect, 5> kGemma4Dialects = {
+constexpr std::array<SourceDialect, 7> kGemma4Dialects = {
     SourceDialect{.architecture = "gemma4",
                   .container = "gguf",
                   .execution_architecture = "gemma4",
@@ -576,8 +582,10 @@ constexpr std::array<SourceDialect, 5> kGemma4Dialects = {
                   .explicit_source_semantics = true},
     Gemma4NativeDialect("gemma4_text", "safetensors"),
     Gemma4NativeDialect("gemma4_text", "mlx"),
+    Gemma4NativeDialect("gemma4_text", "exl3"),
     Gemma4NativeDialect("gemma4", "safetensors"),
     Gemma4NativeDialect("gemma4", "mlx"),
+    Gemma4NativeDialect("gemma4", "exl3"),
 };
 constexpr Mapping kCanonicalMapping = [] {
   auto m = kMapping;

@@ -318,9 +318,10 @@ TEST(ImportExl3Test, RefusesWhatItCannotDescribe) {
   };
   const auto good = Linear("w", 32, 16, 4);
   EXPECT_EQ(rule(good), std::nullopt);
-  // Rates with no format: above 8 bits, half-integer.
+  // Rates with no format: above 8 bits, non-half-integer; half-integer (e.g. 2.5 bits = 40) is supported.
   EXPECT_EQ(rule(Linear("w", 32, 16, 9)), Rule::kUnsupported);
-  EXPECT_EQ(rule({E("w.trellis", "I16", {2, 1, 40}), good[1], good[2]}), Rule::kUnsupported);
+  EXPECT_EQ(rule({E("w.trellis", "I16", {2, 1, 40}), good[1], good[2], good[3]}), std::nullopt);
+  EXPECT_EQ(rule({E("w.trellis", "I16", {2, 1, 36}), good[1], good[2]}), Rule::kUnsupported);
   // A trellis of another dtype or rank; its signs missing, packed, or not
   // F16 of its sides; both markers; a marker of other than 4 bytes.
   EXPECT_EQ(rule({E("w.trellis", "U16", {2, 1, 64}), good[1], good[2]}), Rule::kQuantization);

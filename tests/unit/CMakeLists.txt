@@ -1576,7 +1576,7 @@ endif()
 # diffusers pipelines on files built in the test, every refusal, the
 # quantizations, which reader claims what, and the mapping sources.
 add_executable(import_test import_test.cc import_readers_test.cc)
-target_link_libraries(import_test PRIVATE llmp_import llmp_gguf llmp_spec llmp_json)
+target_link_libraries(import_test PRIVATE llmp_import llmp_components llmp_gguf llmp_spec llmp_json)
 llmp_gtest(import_test TEST_PREFIX unit. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 

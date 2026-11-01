@@ -117,9 +117,10 @@ std::expected<void, Error> Apply(std::vector<Tensor>& tensors,
       return refuse(Rule::kQuantization, "an EXL3 trellis that is not I16 of three dimensions");
     }
     const std::uint64_t last = trellis.dims[2];
-    if (last % 16 != 0 || last / 16 < 1 || last / 16 > 8) {
+    const bool half_bit = (last % 16 == 8);
+    if ((last % 16 != 0 && !half_bit) || last < 16 || last > 128) {
       return refuse(Rule::kUnsupported,
-                    "an EXL3 trellis rate other than a whole 1 to 8 bits a weight");
+                    "an EXL3 trellis rate other than a whole or half 1 to 8 bits a weight");
     }
     // The dimensions multiply to below 2^63 (the file holds their I16s), so
     // 16 times either cannot wrap.
@@ -147,6 +148,7 @@ std::expected<void, Error> Apply(std::vector<Tensor>& tensors,
     format::TensorFormat f{.encoding = Encoding::kExl3Trellis,
                            .params = {.k_bits = static_cast<std::uint8_t>(last / 16),
                                       .codebook = codebook,
+                                      .half_bit = half_bit,
                                       .tensor_scale = false},
                            .layout = format::Layout::kExl3Tiles,
                            .shape = {.ne = {k, n, 1, 1}, .rank = 2}};

@@ -247,7 +247,8 @@ std::expected<PartList, FormatError> MatrixParts(const TensorFormat& f, const En
       }
       // [K / 16, N / 16, 16 · k_bits] I16: K · N · k_bits / 8 bytes.
       const Size tiles = Mul(k / 16, n / 16);
-      ok = add(PartRole::kCodes, tiles ? Mul(*tiles, 32U * f.params.k_bits) : tiles);
+      const std::uint32_t tile_bytes = 32U * f.params.k_bits + (f.params.half_bit ? 16U : 0U);
+      ok = add(PartRole::kCodes, tiles ? Mul(*tiles, tile_bytes) : tiles);
       if (ok) {
         ok = add(PartRole::kInputSigns, Mul(k, 2));
       }

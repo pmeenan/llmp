@@ -105,12 +105,16 @@ std::expected<void, Error> ReadParams(json::Value v, format::EncodingParams& p) 
       auto n = Positive(value, std::numeric_limits<std::uint32_t>::max());
       if (!n) return std::unexpected(n.error());
       (key == "block_rows" ? p.block_rows : p.block_cols) = static_cast<std::uint32_t>(*n);
-    } else if (key == "tensor_scale" || key == "zero_point") {
+    } else if (key == "tensor_scale" || key == "zero_point" || key == "half_bit") {
       auto flag = Flag(value);
       if (!flag) {
         return std::unexpected(flag.error());
       }
-      (key == "tensor_scale" ? p.tensor_scale : p.zero_point) = true;
+      if (key == "half_bit") {
+        p.half_bit = true;
+      } else {
+        (key == "tensor_scale" ? p.tensor_scale : p.zero_point) = true;
+      }
     } else if (key == "codebook") {
       if (!value.is_string()) {
         return Fail(Rule::kSchema, "format.params value");
@@ -236,6 +240,10 @@ void AppendFormatJson(const format::TensorFormat& f, std::string& out) {
   if (p.k_bits != 0) {
     key("k_bits");
     out += std::to_string(p.k_bits);
+  }
+  if (p.half_bit) {
+    key("half_bit");
+    out += "true";
   }
   if (p.scale != AffineScale::kNone) {
     key("scale");

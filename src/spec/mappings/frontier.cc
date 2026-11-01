@@ -14,8 +14,7 @@ namespace {
 
 using enum ValueType;
 
-constexpr std::array<std::string_view, 5> kFrontierContainers{"gguf", "safetensors", "exl3", "mlx",
-                                                              "modelopt"};
+constexpr std::array<std::string_view, 4> kFrontierContainers{"gguf", "safetensors", "exl3", "mlx"};
 
 // ============================================================================
 // 1. gpt-oss
@@ -250,7 +249,7 @@ constexpr auto kMimo2TensorAliases =
             names::kAttnK, names::kAttnV, names::kAttnOutput,
             TensorAlias{"model.layers.{layer}.self_attn.sinks", "blk.{layer}.attn_sinks.weight"},
             TensorAlias{"blk.{layer}.post_attention_norm.weight", "blk.{layer}.ffn_norm.weight"},
-            names::kFfnNorm, names::kFfnGate, names::kFfnUp, names::kFfnDown, names::kAttnPostNorm,
+            names::kFfnNorm, names::kFfnGate, names::kFfnUp, names::kFfnDown,
             names::kFfnGateInp,
             TensorAlias{"model.layers.{layer}.mlp.gate.bias", "blk.{layer}.ffn_gate_inp.bias"},
             TensorAlias{"model.layers.{layer}.mlp.gate.e_score_correction_bias",
@@ -272,8 +271,6 @@ constexpr std::array kMimo2KeyAliases{
     keys::kExpertsUsed,
     keys::kExpertWidth,
     KeyAlias{"n_routed_experts", "expert_count"},
-    KeyAlias{"num_experts_per_tok", "expert_used_count"},
-    KeyAlias{"moe_intermediate_size", "expert_feed_forward_length"},
     KeyAlias{"swa_num_key_value_heads", "attention.head_count_kv_swa"},
     KeyAlias{"swa_rope_theta", "rope.freq_base_swa"},
     KeyAlias{"leading_dense_block_count", "leading_dense_block_count"},
@@ -500,7 +497,7 @@ constexpr auto kMuseGlimmerTensorAliases = Aliases(
     TensorAlias{"model.layers.{layer}.self_attn.gate_proj.weight", "blk.{layer}.attn_gate.weight"},
     TensorAlias{"model.language_model.layers.{layer}.self_attn.gate_proj.weight",
                 "blk.{layer}.attn_gate.weight"},
-    names::kAttnQNorm, names::kAttnKNorm, names::kAttnPostNorm, names::kFfnNorm, names::kFfnGate,
+    names::kAttnQNorm, names::kAttnKNorm, names::kAttnPostNorm, names::kFfnPreNorm, names::kFfnGate,
     names::kFfnUp, names::kFfnDown, names::kFfnPostNorm);
 
 constexpr std::array kMuseGlimmerKeyAliases{

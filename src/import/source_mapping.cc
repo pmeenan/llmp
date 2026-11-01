@@ -430,7 +430,7 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
         (!table.extended_components && p.type == spec::ValueType::kInts))
       return Invalid();
   for (const auto& r : m.tensors)
-    if (!nd::Pattern(r.pattern) || (!drafter && r.target) || (container == "exl3" && r.any_part) ||
+    if (!nd::Pattern(r.pattern) || (!drafter && r.target) ||
         (!drafter && !table.extended_components && r.unbound) || (r.target && r.unbound) ||
         (container == "gguf" && r.part != format::PartRole::kData) ||
         ((container == "safetensors" || container == "mlx") && r.part != format::PartRole::kData &&

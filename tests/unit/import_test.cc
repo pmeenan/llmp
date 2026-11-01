@@ -44,6 +44,7 @@
 #include "format/encoding.h"
 #include "format/layout.h"
 #include "format/tensor_format.h"
+#include "components/step.h"
 #include "import/checkpoint.h"
 #include "import/error.h"
 #include "import/files.h"
@@ -2860,6 +2861,132 @@ TEST(ImportRealArchivesTest, ValidatesRealCheckpointsIfMounted) {
     EXPECT_EQ(kdir->container, "pytorch_zip");
     EXPECT_EQ(kdir->architecture, "kokoro");
     EXPECT_GE(kdir->tensors.size(), 550U);
+  }
+}
+
+TEST(ImportRealArchivesTest, ReadAllArchivedM35Exl3Checkpoints) {
+  struct Case {
+    std::string_view path;
+    std::string_view expected_arch;
+    format::Codebook expected_codebook;
+  };
+  const std::array<Case, 18> kCases = {{
+      {"/mnt/llm/checkpoints/hf/benthecarman/MiMo-V2.6-Flash-RL-exl3@5ae87b830eb950c705967aea6130601a8e1f74a5",
+       "mimo_v2", format::Codebook::kMul1},
+      {"/mnt/llm/checkpoints/hf/turboderp/Mistral-Small-4-119B-2603-exl3@0c2fc726b6be9359236c75eed71eda97ddc2a156",
+       "mistral3", format::Codebook::kMul1},
+      {"/mnt/llm/checkpoints/hf/turboderp/Mistral-Small-4-119B-2603-exl3@1aabb209e7961258acea420e9e62b45c5bb80351",
+       "mistral3", format::Codebook::kMul1},
+      {"/mnt/llm/checkpoints/hf/turboderp/Mistral-Small-4-119B-2603-exl3@2a11afcd95023bbe7e840cfe9978e85d6526c6d1",
+       "mistral3", format::Codebook::kMul1},
+      {"/mnt/llm/checkpoints/hf/turboderp/Muse-Glimmer-30B-exl3@cbe266d6c3be4476bf7f47ae7cf8402d990a2bdc",
+       "muse_glimmer", format::Codebook::kMul1},
+      {"/mnt/llm/checkpoints/hf/turboderp/Qwen3.8-27B-exl3@113cf7ab958054860e43fb7f3063b1af19171095",
+       "qwen3_5", format::Codebook::kMul1},
+      {"/mnt/llm/checkpoints/hf/turboderp/Qwen3.8-27B-exl3@86b95530f9d365d90dd24d01a997a8de0cdf6c55",
+       "qwen3_5", format::Codebook::kMul1},
+      {"/mnt/llm/checkpoints/hf/turboderp/Qwen3.8-Flash-Next-exl3@69e33439ae950f17bcbe95c98f117d80f759ab6d",
+       "qwen4_exp", format::Codebook::kMul1},
+      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-26B-A4B-it-exl3@5b468457d26d607826eade1abd086dc9119000f2",
+       "gemma4", format::Codebook::kMcg},
+      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-26B-A4B-it-exl3@7102602329b793263e5490c7a575d5364e6052cb",
+       "gemma4", format::Codebook::kMcg},
+      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-26B-A4B-it-exl3@d20a0b4062b632525d9e2263a170e9b0de1cbde4",
+       "gemma4", format::Codebook::kMcg},
+      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-26B-A4B-it-exl3@fcd233b05c0b89563035be29e26d681fbf2bcc1d",
+       "gemma4", format::Codebook::kMcg},
+      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-31b-it-exl3@13e18523c7f3114b020544e4e5639e56c71d0c3a",
+       "gemma4", format::Codebook::kMul1},
+      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-31b-it-exl3@37c1d76c7d1a43592f97078478948447e1f98cea",
+       "gemma4", format::Codebook::kMul1},
+      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-31b-it-exl3@5b4652179c3b1ffc88d108e9181151f94f0bbb46",
+       "gemma4", format::Codebook::kMul1},
+      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-31b-it-exl3@d27c062bce9ded8a4468524d987826a048c98a91",
+       "gemma4", format::Codebook::kMcg},
+      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-31b-it-exl3@d72250d4ee4c0f348a788287dbba332be43931b7",
+       "gemma4", format::Codebook::kMul1},
+      {"/mnt/llm/checkpoints/hf/turboderp/gpt-oss-120b-exl3@2afc5709f5cd74889dbf1ce0932b03f33edec515",
+       "gpt_oss", format::Codebook::kMul1},
+  }};
+
+  for (const auto& c_info : kCases) {
+    if (!std::filesystem::exists(c_info.path)) {
+      continue;
+    }
+    auto cp = ReadCheckpoint(c_info.path);
+    if (!cp.has_value()) {
+      ADD_FAILURE() << "Failed to read EXL3 checkpoint " << c_info.path << ": "
+                    << cp.error().ToString();
+      continue;
+    }
+    EXPECT_EQ(cp->container, "exl3");
+    EXPECT_EQ(cp->quantization, "exl3");
+
+    std::uint32_t trellis_count = 0;
+    std::array<std::uint32_t, 9> bit_histogram{};
+    for (const auto& tensor : cp->tensors) {
+      if (tensor.format.encoding == format::Encoding::kExl3Trellis) {
+        if (tensor.part == format::PartRole::kCodes) {
+          ++trellis_count;
+          const auto bits = tensor.format.params.k_bits;
+          if (bits >= 1 && bits <= 8) {
+            ++bit_histogram[bits];
+          }
+        }
+        EXPECT_EQ(tensor.format.params.codebook, c_info.expected_codebook);
+      }
+    }
+    EXPECT_GT(trellis_count, 0U) << "No EXL3 trellis tensors found in " << c_info.path;
+  }
+}
+
+TEST(ImportRealArchivesTest, NormalizeGemma4DenseAndMoeExl3Checkpoints) {
+  struct Case {
+    std::string_view path;
+    bool is_moe;
+    format::Codebook expected_codebook;
+    std::uint32_t expected_experts;
+  };
+  const std::array<Case, 3> kCases = {{
+      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-31b-it-exl3@13e18523c7f3114b020544e4e5639e56c71d0c3a",
+       false, format::Codebook::kMul1, 0},
+      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-31b-it-exl3@d27c062bce9ded8a4468524d987826a048c98a91",
+       false, format::Codebook::kMcg, 0},
+      {"/mnt/llm/checkpoints/hf/turboderp/gemma-4-26B-A4B-it-exl3@5b468457d26d607826eade1abd086dc9119000f2",
+       true, format::Codebook::kMcg, 128},
+  }};
+
+  for (const auto& c_info : kCases) {
+    if (!std::filesystem::exists(c_info.path)) {
+      continue;
+    }
+    auto cp = ReadCheckpoint(c_info.path);
+    ASSERT_TRUE(cp.has_value()) << "Failed to read " << c_info.path << ": "
+                                << cp.error().ToString();
+
+    auto plan = Normalize(std::move(*cp), {4ULL << 30U, 1ULL << 48U});
+    ASSERT_TRUE(plan.has_value()) << "Failed to normalize " << c_info.path << ": "
+                                  << plan.error().ToString();
+
+    auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
+    EXPECT_TRUE(valid.has_value())
+        << "Failed to validate spec for " << c_info.path << ": " << valid.error();
+
+    if (c_info.is_moe) {
+      bool found_expert_tensor = false;
+      for (const auto& tensor : plan->canonical().tensors) {
+        if (tensor.experts) {
+          found_expert_tensor = true;
+          EXPECT_EQ(tensor.format.shape.rank, 3U);
+          EXPECT_EQ(tensor.format.shape.ne[2], c_info.expected_experts);
+          if (tensor.format.encoding == format::Encoding::kExl3Trellis) {
+            EXPECT_EQ(tensor.format.params.codebook, c_info.expected_codebook);
+          }
+        }
+      }
+      EXPECT_TRUE(found_expert_tensor)
+          << "Expected assembled expert tensors in " << c_info.path;
+    }
   }
 }
 

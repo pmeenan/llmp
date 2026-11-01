@@ -525,11 +525,14 @@ bool MatchesArchitecture(const Mapping& m, std::string_view arch) {
 
 std::optional<std::string> CompanionStem(std::string_view name, format::PartRole part) {
   if (part != format::PartRole::kBlockScales && part != format::PartRole::kTensorScale &&
-      part != format::PartRole::kBiases && part != format::PartRole::kZeros) {
+      part != format::PartRole::kBiases && part != format::PartRole::kZeros &&
+      part != format::PartRole::kInputSigns && part != format::PartRole::kOutputSigns &&
+      part != format::PartRole::kCodebookMarker) {
     return std::nullopt;
   }
-  for (std::string_view suffix : {".weight_scale_2", ".weight_scale_inv", ".weight_scale",
-                                  ".weight_bias", ".weight_zero", ".scales", ".biases", ".zeros"}) {
+  for (std::string_view suffix :
+       {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".weight_bias", ".weight_zero",
+        ".scales", ".biases", ".zeros", ".trellis", ".suh", ".svh", ".mcg", ".mul1"}) {
     if (name.size() > suffix.size() && name.ends_with(suffix)) {
       return std::format("{}.weight", name.substr(0, name.size() - suffix.size()));
     }

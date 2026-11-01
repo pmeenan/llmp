@@ -135,6 +135,7 @@ Encoding AffineScaleEncoding(AffineScale scale);
 struct EncodingParams {
   std::uint8_t k_bits = 0;              // EXL3: bits per weight, 1 to 8
   Codebook codebook = Codebook::kNone;  // EXL3
+  bool half_bit = false;                // EXL3: fractional +0.5 bit per weight
   bool tensor_scale = false;            // NVFP4: an F32 scale per matrix
   // Affine: bits a code (1 to 8), values a group (a multiple of 8, which
   // ne[0] is a multiple of), the scales' (and biases') element type, and

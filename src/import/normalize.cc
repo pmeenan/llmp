@@ -282,7 +282,8 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
       if (found && found->pattern != rule.pattern) return std::nullopt;
       found = ResolvedName{rule.pattern,
                            match->digits,
-                           (rule.any_part || container == "safetensors" || container == "mlx")
+                           (rule.any_part || container == "safetensors" || container == "mlx" ||
+                            container == "exl3")
                                ? source_part
                                : rule.part,
                            rule.experts,
@@ -298,7 +299,8 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
         if (!rule.target && rule.pattern == alias.canonical)
           found = ResolvedName{alias.canonical,
                                match->digits,
-                               (rule.any_part || container == "safetensors" || container == "mlx")
+                               (rule.any_part || container == "safetensors" || container == "mlx" ||
+                             container == "exl3")
                                    ? source_part
                                    : rule.part,
                                rule.experts,
@@ -306,7 +308,23 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
                                match->is_expert,
                                match->is_shard};
     }
-  if (!found && source_part != format::PartRole::kData && source_part != format::PartRole::kCodes) {
+  if (!found) {
+    if (container == "exl3") {
+      for (std::string_view suffix : {".trellis", ".suh", ".svh", ".mcg", ".mul1"}) {
+        if (!name.ends_with(suffix)) continue;
+        const std::string base =
+            std::string(name.substr(0, name.size() - suffix.size())) + ".weight";
+        if (auto weight = TensorName(t, container, base, layers, source_part, false)) {
+          if (!weight->digits.empty())
+            weight->digits = name.substr(
+                static_cast<std::size_t>(weight->digits.data() - base.data()),
+                weight->digits.size());
+          weight->part = source_part;
+          return weight;
+        }
+      }
+    }
+    if (source_part != format::PartRole::kData && source_part != format::PartRole::kCodes) {
     std::string_view stripped_name = name;
     if (stripped_name.ends_with(".nvfp4_csf_fixed") ||
         stripped_name.ends_with(".mxfp4_csf_fixed")) {
@@ -326,6 +344,7 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
         return weight;
       }
     }
+  }
   }
   return found;
 }
@@ -352,6 +371,20 @@ std::string Expand(ResolvedName n) {
 // architecture's tensor dialect. The weight's mapping authorizes its parts.
 std::string_view PartSuffix(format::PartRole part, format::Encoding encoding) {
   using enum format::PartRole;
+  if (encoding == format::Encoding::kExl3Trellis) {
+    switch (part) {
+      case kCodes:
+        return ".trellis";
+      case kInputSigns:
+        return ".suh";
+      case kOutputSigns:
+        return ".svh";
+      case kCodebookMarker:
+        return ".mcg";
+      default:
+        break;
+    }
+  }
   switch (part) {
     case kBlockScales:
       return encoding == format::Encoding::kFp8Scaled ? ".weight_scale_inv" : ".weight_scale";
@@ -366,26 +399,34 @@ std::string_view PartSuffix(format::PartRole part, format::Encoding encoding) {
   }
 }
 std::string PartName(std::string_view name, format::PartRole part, format::Encoding encoding) {
-  if (part == format::PartRole::kData || part == format::PartRole::kCodes) return std::string(name);
+  if (part == format::PartRole::kData) return std::string(name);
+  if (part == format::PartRole::kCodes) return std::string(name);
   if (name.ends_with(".weight"))
     return std::string(name.substr(0, name.size() - 7)) + std::string(PartSuffix(part, encoding));
   return std::string(name) + std::string(PartSuffix(part, encoding));
 }
 std::string WeightName(std::string_view name, format::PartRole part) {
-  if (part == format::PartRole::kData || part == format::PartRole::kCodes) return std::string(name);
+  if (part == format::PartRole::kData) return std::string(name);
+  if (part == format::PartRole::kCodes && !name.ends_with(".trellis")) return std::string(name);
   std::string_view stripped = name;
   if (stripped.ends_with(".nvfp4_csf_fixed") || stripped.ends_with(".mxfp4_csf_fixed")) {
     stripped.remove_suffix(16);
   }
   for (std::string_view suffix :
        {".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".weight_bias", ".weight_zero",
-        ".scales", ".scale", ".biases", ".zeros"})
+        ".scales", ".scale", ".biases", ".zeros", ".trellis", ".suh", ".svh", ".mcg", ".mul1"})
     if (stripped.ends_with(suffix))
       return std::string(stripped.substr(0, stripped.size() - suffix.size())) + ".weight";
   return std::string(name);
 }
 bool IndexedSource(const Checkpoint& source) {
-  return source.container == "safetensors" || source.container == "mlx";
+  if (source.container == "safetensors" || source.container == "mlx") return true;
+  if (source.container == "exl3") {
+    return source.architecture != "qwen2" && source.architecture != "llama" &&
+           source.architecture != "mistral" && source.architecture != "gemma" &&
+           source.architecture != "gemma2" && source.architecture != "starcoder2";
+  }
+  return false;
 }
 bool SourceDescriptor(const Tensor& tensor) {
   const auto bytes = SourcePartBytes(tensor);
@@ -1310,11 +1351,7 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
         (tensor.experts != name->experts && !IndexedSource(s)) || tensor.format.stacked != 1 ||
         tensor.dims.size() > format::kMaxDims)
       return Bad("tensor is not a complete source part", ItemKind::kTensor, i);
-    if (IndexedSource(s)) {
-      if (!SourceDescriptor(tensor))
-        return Bad("source physical descriptor disagrees with logical format", ItemKind::kTensor,
-                   i);
-    } else if (s.container == "exl3") {
+    if (s.container == "exl3") {
       if (tensor.part == format::PartRole::kData) {
         if (parts->size() != 1 || tensor.format.layout != format::Layout::kDense ||
             tensor.format.params != format::EncodingParams{} ||
@@ -1330,10 +1367,11 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
             tensor.format.layout != format::Layout::kExl3Tiles || tensor.format.shape.rank != 2 ||
             tensor.format.params.tensor_scale)
           return Bad("EXL3 trellis tensor disagrees with its role format", ItemKind::kTensor, i);
+        const auto expected_last = 16ULL * bits + (tensor.format.params.half_bit ? 8ULL : 0ULL);
         const bool dims_ok =
             tensor.part == format::PartRole::kCodes
                 ? ((tensor.dtype == "I16" || tensor.dtype == "exl3_trellis") &&
-                   tensor.dims == std::vector<std::uint64_t>{k / 16, n / 16, 16ULL * bits})
+                   tensor.dims == std::vector<std::uint64_t>{k / 16, n / 16, expected_last})
             : tensor.part == format::PartRole::kInputSigns
                 ? ((tensor.dtype == "F16" || tensor.dtype == "exl3_trellis") &&
                    tensor.dims == std::vector<std::uint64_t>{k})
@@ -1346,6 +1384,10 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
         if (!dims_ok)
           return Bad("EXL3 trellis part dtype or dimensions disagree", ItemKind::kTensor, i);
       }
+    } else if (IndexedSource(s)) {
+      if (!SourceDescriptor(tensor))
+        return Bad("source physical descriptor disagrees with logical format", ItemKind::kTensor,
+                   i);
     } else {
       if (parts->size() != 1 || (*parts)[0].role != format::PartRole::kData ||
           tensor.dims.size() != tensor.format.shape.rank ||

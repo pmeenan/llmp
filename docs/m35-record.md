@@ -1225,6 +1225,16 @@ Qualified the four approved legacy GGUF fixtures (~17.9 GB) and PrismML 1-bit / 
 - **Verified in unit and real checkpoint qualification tests (`tests/unit/legacy_bonsai_qualification_test.cc`):**
   All 6/6 tests in `legacy_bonsai_qualification_test` passed across all four legacy fixtures (`gemma-3-4b-it-qat-Q4_0`, `gemma-2-2b-it-Q8_0`, `Phi-3.5-mini-instruct-Q8_0`, `c4ai-command-r7b-12-2024-Q8_0`), both Bonsai fixtures (`Bonsai-27B-Q1_0`, `Ternary-Bonsai-27B-Q2_0`) and their DSpark drafters, and all three rotated Hadamard checkpoints (`Ternary-Bonsai-2-27B-PQ2_0`, `PTQ1_0`, `Ternary-Bonsai-27B-PQ2_0`).
 
+## EXL3 half-bit trellis, MoE multi-part normalization and 18-checkpoint qualification (2026-10-31, Spike 55)
+
+Implemented M3.5 EXL3 fractional-bit trellis, multi-part matrix normalization, and qualification of all 18 archived EXL3 checkpoints (`docs/plan.md` lines 2199–2212; Spike 55; `docs/decisions.md` D-085, D-107, D-108, D-109, D-121) ([details](experiments/m35-exl3-moe-and-checkpoint-qualification/README.md), prospective protocol `/tmp/protocol-m35-exl3-moe-and-checkpoint-qualification.md`, SHA-256 `117b1f0ad0293193d0f26858e7604ffb952a68a805ff0976dbf02c37015d7bb`):
+- **Fractional Bitrate & Half-Bit EXL3 Trellis Support (`src/format/encoding.{h,cc}`, `src/format/tensor_format.cc`, `src/artifact/format_json.cc`, `src/import/readers/exl3.cc`, `src/ir/graph.cc`):**
+  Added `bool half_bit = false` to `format::EncodingParams`, supporting fractional bitrates where `last % 16 == 8` (`tile_bytes = 32U * f.params.k_bits + (f.params.half_bit ? 16U : 0U)`) such as 2.5 bpw `MiMo-V2.6-Flash-RL-exl3` (tile depth 40).
+- **Native Mapping & Normalization for EXL3 Multi-Part Matrices (`src/import/source_mapping.cc`, `src/import/normalize.cc`, `src/spec/mapping.cc`, `src/spec/mappings/gemma4.cc`, `src/spec/mappings/qwen35.cc`, `src/spec/mappings/frontier.cc`):**
+  Normalized `.trellis`, `.suh`, `.svh`, `.mcg`, and `.mul1` suffixes into `.weight` with `kCodes`, `kInputSigns`, `kOutputSigns`, and `kCodebookMarker` companion parts; enabled `IndexedSource()` for modern non-dense EXL3 architectures; registered `gemma4` / `gemma4_text` EXL3 dialects with `FromTensorDim` dimension fallbacks for EXL3 128-padded expert intermediate dimensions (`704 -> 768`); and cleaned up `frontier.cc` container and alias rules to pass `ValidateImportMapping`.
+- **Verified in unit and live checkpoint qualification tests (`tests/unit/import_test.cc`, `tests/unit/import_normalize_test.cc`, `tests/unit/import_readers_test.cc`):**
+  `ImportNormalizeTest.*` (69/69 passed), `ImportExl3Test.*` (3/3 passed), `ImportRealArchivesTest.ReadAllArchivedM35Exl3Checkpoints` (18/18 archived EXL3 checkpoints across dense and MoE families passed), and `ImportRealArchivesTest.NormalizeGemma4DenseAndMoeExl3Checkpoints` (dense `mul1`/`mcg` and 128-expert MoE `gemma-4-26B-A4B-it-exl3` passed).
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

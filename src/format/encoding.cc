@@ -319,7 +319,8 @@ std::optional<Codebook> CodebookOf(Encoding encoding, const EncodingParams& para
       return std::nullopt;
     return params.codebook;
   }
-  if (params.codebook != Codebook::kNone || params.k_bits != 0) return std::nullopt;
+  if (params.codebook != Codebook::kNone || params.k_bits != 0 || params.half_bit)
+    return std::nullopt;
   return Codebook::kNone;
 }
 

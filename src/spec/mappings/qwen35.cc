@@ -15,7 +15,7 @@ namespace {
 using enum ValueType;
 constexpr std::array<std::string_view, 5> kQwen35SourceArchitectures{
     "qwen35moe", "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"};
-constexpr std::array<std::string_view, 3> kQwen35Containers{"gguf", "safetensors", "mlx"};
+constexpr std::array<std::string_view, 4> kQwen35Containers{"gguf", "safetensors", "mlx", "exl3"};
 constexpr std::array kQwen35LayerTypeCodes{
     LayerTypeCode{.value = 0, .type = 'l', .label = "linear_attention"},
     LayerTypeCode{.value = 1, .type = 'f', .label = "full_attention"},
@@ -45,6 +45,9 @@ constexpr std::array kQwen35Folds = {
     FoldRule{.fold = "norm.plus_one", .container = "mlx"},
     FoldRule{.fold = "ssm.a_neg_exp", .container = "mlx", .imported = true},
     FoldRule{.fold = "gdn.value_heads_tiled", .container = "mlx", .imported = true},
+    FoldRule{.fold = "norm.plus_one", .container = "exl3", .imported = true},
+    FoldRule{.fold = "ssm.a_neg_exp", .container = "exl3", .imported = true},
+    FoldRule{.fold = "gdn.value_heads_tiled", .container = "exl3", .imported = true},
 };
 constexpr std::array kQwen35Tensors = {
     TensorRule{
