@@ -1550,3 +1550,12 @@ bookends, +0.549% against their mean. All per-slot tokens, full verify rows
 and initialized final state hashes match. Keep the production cap eight;
 this is no measured register/occupancy result. See the
 [screen](experiments/qwen38-four-request-waves/README.md#smaller-expert-sharing-groups--2026-10-04).
+
+### Humming qualification screen — 2026-10-31
+
+A coarse D-085 qualification screen of vLLM's Humming `5b500b4` on GB10 (`sm_121a`, 48 SMs) screened three operator classes under cold-L2 working set rotation ([report](experiments/m35-humming-screen/README.md)):
+- NVFP4 W4A4 grouped GEMM (Qwen3.8 prefill shapes): won by +6.2% to +8.3% over CUTLASS 79d, below the pre-registered $\ge 10.0\%$ threshold;
+- MXFP4 expert products (DSpark decode/verify shapes): lost by 1.5x to 288x compared to native decode;
+- W4A16 grouped decode: lost by 6x to 57x compared to `llmp.decode.grouped.nvfp4.scale_atoms`.
+
+All passed CPU FP32 reference verification (0.0000e+00 error, 1.00000 cosine similarity on unit-scale normalized operands). Under D-085 and `docs/plan.md` line 1424, Humming is rejected and not integrated into `src/kernels/`.

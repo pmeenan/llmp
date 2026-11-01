@@ -94,9 +94,11 @@ locked SDK artifact, host prerequisite and mise tool with its D-017
 category, license, what of it reaches a binary and the notices that follow;
 a test fails when any of them lacks a record. Third-party source code is
 recorded in the [source lock](../third_party/README.md) instead: GoogleTest
-links into tests alone, and toml++ (MIT, D-073) into the shipped binaries,
+and Humming link into tests or benchmarks alone (`use: test`), and toml++ (MIT, D-073) into the shipped binaries,
 whose notices then carry its MIT text and Bjoern Hoehrmann's copyright line
-from its UTF-8 decoder. GGML (MIT, D-077) links into the runtime's engine
+from its UTF-8 decoder. Humming (Apache-2.0, commit `5b500b4`) headers are compiled into
+the `llmp_humming_screen` benchmark only; neither `llmp` nor `llmp-runtime` links it.
+GGML (MIT, D-077) links into the runtime's engine
 as well as tests and benchmarks (D-096); the package carries its MIT text
 and the YaRN attribution from its RoPE kernel.
 `src/tokenizer/presets.cc` incorporates expression/alias data from the same
@@ -1006,6 +1008,7 @@ Marlin's license is not recorded here yet. No reuse decision is made here.
 | FlashInfer `flashinfer/gemm/kernels/` CuTe-DSL kernels, `dense_blockscaled_gemm_sm120_b12x.py` among them | Block-scaled FP4 and FP8 GEMMs written in CUTLASS's Python DSL | BSD-3-Clause SPDX headers (NVIDIA); three cuTile files MIT. They compile through `nvidia-cutlass-dsl` 4.7.1, whose wheel is under NVIDIA's proprietary CUTLASS Python DSL license (PyPI "Other/Proprietary License"; [terms](https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/license.html)). Those terms are proprietary, not permissive, so reusing a CuTe-DSL kernel would need a decision (D-091) |
 | CUTLASS C++ (vLLM fetches v4.7.1; FlashInfer's submodule `b46b16d0`) | Templates under both | BSD-3-Clause. Llmpalooza's source lock pins v4.7.1's headers for its own grouped GEMM ([above](#what-builds-llmpalooza)) |
 | `humming-kernels` 0.1.12, the `b12x` extra | Other vLLM candidates | PyPI declares no license for `humming-kernels`; `b12x` not checked. Unknown until needed |
+| Humming `5b500b4` (`vllm-project/humming@5b500b407a716e9dfcede04a5eba97a6eece0508`) | Pinned in `third_party/sources.lock.json` for M3.5 sm_121a screening harness (`benchmarks/humming_screen_kernels.cu`, D-085). Kept tree is Apache-2.0 (`LICENSE` and 63 headers under `humming/include/humming`), compiled only into `llmp_humming_screen` (`use: test`) | Apache-2.0 ("Copyright (c) 2026, The vLLM team") |
 
 ### Still owed
 

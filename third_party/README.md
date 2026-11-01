@@ -9,13 +9,14 @@ they came from, how its license was classified and how it builds. Nothing
 else enters the build. [source-dependencies.md](../docs/source-dependencies.md)
 explains the mechanism and why it was chosen.
 
-It holds six core components: GoogleTest, toml++, GGML (D-077),
+It holds seven core components: GoogleTest, toml++, GGML (D-077),
 ExLlamaV3's kernels for the native EXL3 linear, CUTLASS's headers for
-Qwen3.8's NVFP4 grouped GEMM, and ds4's MIT D2R and token-tile HCA units. toml++, GGML,
+Qwen3.8's NVFP4 grouped GEMM, ds4's MIT D2R and token-tile HCA units, and
+Humming's headers for the M3.5 sm_121a kernel screen. toml++, GGML,
 CUTLASS, ds4 and the same D-080-audited ExLlamaV3 kept kernels ship
 (`use: product`: the runtime links the engine's kernels and selected sources);
-GoogleTest links only into tests (`use: test`). The last
-four are adapted sources: each is its upstream archive narrowed by
+GoogleTest and Humming link only into tests or benchmarks (`use: test`). The last
+five are adapted sources: each is its upstream archive narrowed by
 `archive.keep`, with the reviewed
 patches in [patches/](patches/)`<id>/` that add llmpalooza's build of the files
 it compiles (and, for GGML, link only the quantized kernels of the types it
@@ -23,7 +24,8 @@ compiles and build without CUB; for ExLlamaV3, reduce three of them to
 their kernels; for CUTLASS, name its header trees as one interface
 target, compiling nothing; for ds4, add a raw-Q2 loader to the D2R unit and
 extract only the original token-tile HCA numerical helpers/core with narrow
-launchers). GGML's build compiles the operations of the
+launchers; for Humming, define interface target `llmp_humming_headers` over
+its kept headers). GGML's build compiles the operations of the
 backend proof's models and of M3's DeepSeek V4 Flash and Qwen3.8 Flash,
 plus checked standalone Gemma routing and scaled expert reduction from the
 unchanged pinned `topk-moe.cu` and `moe-weighted-reduction.cu` units. These
@@ -88,9 +90,9 @@ Configure excludes a component marked `requires_cuda: true` when
 condition or `false` selects it in either build. The receipt records the
 actual CUDA setting, selected components and the full source-lock digest;
 the receipt and compile/link inventory checks must both agree with that
-selection. Dependencies on excluded components fail. DS4 is CUDA-only:
-all six core components are prepared, while CPU builds select five and
-CUDA builds select six. The component's pins and license tier are unchanged.
+selection. Dependencies on excluded components fail. DS4 and Humming are CUDA-only:
+all seven core components are prepared, while CPU builds select five and
+CUDA builds select seven. The components' pins and license tier are unchanged.
 
 ## What the checks cannot see
 

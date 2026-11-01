@@ -1,0 +1,32 @@
+Llmpalooza's screening build of Humming's headers (D-053, D-057, D-085):
+adds llmp/CMakeLists.txt (interface target llmp_humming_headers over
+humming/include) and fixes the truncated `#pragma` line in
+humming/include/humming/utils/all.cuh so NVCC compiles without warning #161-D.
+
+diff --git a/humming/include/humming/utils/all.cuh b/humming/include/humming/utils/all.cuh
+index 4b64463..c3e8076 100644
+--- a/humming/include/humming/utils/all.cuh
++++ b/humming/include/humming/utils/all.cuh
+@@ -1,4 +1,4 @@
+-#pragma
++#pragma once
+ 
+ #include <humming/utils/base.cuh>
+ #include <humming/utils/enum.cuh>
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+new file mode 100644
+index 0000000..f12a8e4
+--- /dev/null
++++ b/llmp/CMakeLists.txt
+@@ -0,0 +1,11 @@
++# SPDX-FileCopyrightText: 2026 llmpalooza contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# Llmpalooza's screening build of Humming's headers (D-053, D-057, D-085).
++# Defines interface target llmp_humming_headers over humming/include for
++# benchmarks/humming_screen_kernels.cu; never linked into production binaries.
++cmake_minimum_required(VERSION 4.4.3)
++project(llmp_humming LANGUAGES CXX)
++add_library(llmp_humming_headers INTERFACE)
++target_include_directories(llmp_humming_headers SYSTEM INTERFACE
++  "${CMAKE_CURRENT_SOURCE_DIR}/../humming/include")

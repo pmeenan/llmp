@@ -1404,7 +1404,7 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
       Sparks and are not archived for this. Where a pin is also the
       FP4-Local weights, it doubles as that import's same-checkpoint
       reference.
-- [ ] **Humming screen** (owner, 2026-10-21; vLLM's Humming `5b500b4`,
+- [x] **Humming screen** ([evidence](experiments/m35-humming-screen/README.md); owner, 2026-10-21; vLLM's Humming `5b500b4`,
       Apache-2.0, as a build-time kernel source under D-053,
       [assessment](humming-assessment.md)): a coarse D-085 screen before any
       integration, with its thresholds written down before the run (rule 3).
@@ -1431,6 +1431,9 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
       E0M3/E3M4 formats (cubin patching) and FP8 MoE activations are leads,
       not part of this screen
       ([assessment](humming-assessment.md#hidden-tensor-core-formats-a-research-lead)).
+      Screened on GB10 (`sm_121a`): all 4 operators passed CPU FP32 reference
+      verification; won by +6.2% to +8.3% on NVFP4 grouped GEMM (below the 10%
+      threshold) and trailed on decode/verify products; rejected under D-085.
 - [x] **Scalar DS/Qwen nonfinal state-only dependency cuts**
       ([evidence](experiments/ds-qwen-state-only/README.md)): ordinary plain DS and
       native/GGUF Qwen select checked cuts; DSpark/MTP head-only opt-ins remain

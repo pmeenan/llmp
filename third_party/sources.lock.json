@@ -502,6 +502,60 @@
         "obligations": "Linked into the shipped llmp binaries (the node configuration). Binary redistribution must include toml++'s MIT notice (copyright and permission notice) and Bjoern Hoehrmann's copyright line from impl/unicode.hpp in the package's third-party notices. Its Unicode-derived tables fall under the Unicode notice question in licensing.md (open decision 4). No source offer is owed."
       },
       "verification": "Pinned to master commit 1e8829b793b66ad17011732a146b8077d379b011 (2026-07-21), 50 commits after v3.4.0 (2023-10-13), the last tagged release, because those commits fix input-reachable defects: a stack overflow from deeply dotted keys (#242), a stack overflow from deeply nested arrays and inline tables (1c8b7466), a precondition violation on '[[[' table headers (#301) and undefined behaviour formatting fractional doubles (#276). GitHub's archive of that commit was downloaded twice on 2026-09-24 with identical SHA-256 and size. tree_sha256 is the FetchContent-unpacked tree, computed by the shared tools/llmp_sources.py validator during preparation, configure and build. Its parser was checked on 2026-09-24 to reject duplicate keys, redefined tables, integers outside 64 bits, leading zeros, unescaped control characters and invalid UTF-8, with -fno-exceptions (tests/unit/config_test.cc keeps the cases llmpalooza relies on)."
+    },
+    "humming": {
+      "requires_cuda": true,
+      "version": "0.1.0+git20261021.5b500b4",
+      "kind": "archive",
+      "category": "implementation",
+      "tier": "core",
+      "use": "test",
+      "machine": "target",
+      "upstream": {
+        "repository": "https://github.com/vllm-project/humming",
+        "release": "https://github.com/vllm-project/humming/commit/5b500b407a716e9dfcede04a5eba97a6eece0508",
+        "tag": "none: commit 5b500b407a716e9dfcede04a5eba97a6eece0508",
+        "commit": "5b500b407a716e9dfcede04a5eba97a6eece0508"
+      },
+      "archive": {
+        "file": "humming-5b500b407a716e9dfcede04a5eba97a6eece0508.tar.gz",
+        "urls": [
+          "https://codeload.github.com/vllm-project/humming/tar.gz/5b500b407a716e9dfcede04a5eba97a6eece0508"
+        ],
+        "sha256": "6ab8afd3ed5ffcdfe1e86cb325834696320950ce6193d048cb38034e423bf473",
+        "size": 419277,
+        "keep": [
+          "LICENSE",
+          "humming/include/humming"
+        ]
+      },
+      "patches": [
+        {
+          "path": "patches/humming/0001-llmp-build.patch",
+          "sha256": "b724196681f8748797f87839bf0e3fa536feed389d570f0c162bb7199533c809"
+        }
+      ],
+      "tree_sha256": "4a7685f4d65d9fbcbe4ad122c489aab8a772c78b1c57cae9c70c981883bf8d62",
+      "depends": [],
+      "cmake": {
+        "subdirectory": "llmp",
+        "options": {},
+        "platform_packages": [],
+        "targets": [
+          "llmp_humming_headers"
+        ]
+      },
+      "license": {
+        "expression": "Apache-2.0",
+        "files": [
+          "LICENSE"
+        ],
+        "notices": [],
+        "scope": "Header-only screening target (use: test): llmp/CMakeLists.txt (added by patches/humming/0001-llmp-build.patch) defines interface target llmp_humming_headers over humming/include. Compiled only into the benchmark harness llmp_humming_screen (benchmarks/humming_screen_kernels.cu, sm_121a only); never linked into llmp or llmp-runtime.",
+        "evidence": "Root LICENSE (SHA-256 c95bae1d1ce0235ecccd3560b772ec1efb97f0fbe0a634f0c2ccefe2c) is standard Apache-2.0. None of the 63 kept headers under humming/include/humming carries a conflicting copyright or license line (checked 2026-10-31).",
+        "obligations": "Linked into benchmark executable llmp_humming_screen only (use: test), which is never shipped."
+      },
+      "verification": "Pinned to commit 5b500b407a716e9dfcede04a5eba97a6eece0508 (docs/humming-assessment.md). Archive SHA-256 and size verified against codeload.github.com; tree_sha256 computed by tools/llmp_sources.py over the kept LICENSE and humming/include/humming tree with patch 0001 applied."
     }
   }
 }

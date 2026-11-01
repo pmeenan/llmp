@@ -276,23 +276,27 @@ So nobody repeats it:
 
 ## What the plan takes
 
-| Item | Shared home | Plan placement |
-| --- | --- | --- |
-| Humming as a build-time kernel source: coarse screen of NVFP4 W4A4 grouped GEMM against CUTLASS 79d, MXFP4 expert products for DSpark, one W4A16 grouped decode comparison | Kernel registry (D-053), importer relayouts | M3.5 (screen; the owed MXFP4/MXFP8 products and the split-scale items take the winner) |
-| `sm_86` encoding coverage through Humming instances | Format-coverage rung | U7d, only after the screen shows Humming builds with our toolchain |
-| Hidden E0M3/E3M4 formats | Kernel registry, per-alias modes | Research lead; separate screen only if the first screen finds a pattern worth chasing |
-| FP8 MoE activations and quantized all-to-all | MoE component, collective provider | M4 leads (DeepSeek-V4.1-Flash), after the MXFP4 screen |
+| Item | Shared home | Plan placement | Outcome |
+| --- | --- | --- | --- |
+| Humming as a build-time kernel source: coarse screen of NVFP4 W4A4 grouped GEMM against CUTLASS 79d, MXFP4 expert products for DSpark, one W4A16 grouped decode comparison | Kernel registry (D-053), importer relayouts | M3.5 (`docs/plan.md` line 1407) | **Screened & rejected** ([evidence](experiments/m35-humming-screen/README.md); D-085). Case 1 (+6.2% to +8.3%) missed the 10% threshold; Cases 2 and 3 had severe performance deficits. |
+| `sm_86` encoding coverage through Humming instances | Format-coverage rung | U7d | Not pursued; Humming rejected at M3.5 screen |
+| Hidden E0M3/E3M4 formats | Kernel registry, per-alias modes | Research lead | Deferred |
+| FP8 MoE activations and quantized all-to-all | MoE component, collective provider | M4 leads (DeepSeek-V4.1-Flash) | Retained as architectural lead |
 
-## Open questions
+## Screening outcome (M3.5, 2026-10-31)
 
-- Do `LayerConfig` structs and the kernel template compile under our NVCC
-  (version, C++ standard, fast-math scope, `-fno-exceptions`) and fit our
-  fatbin flow, and what is the instance count per winner?
-- Does the Humming weight and scale layout accept the NVFP4 split tensors
-  (`weight`, `weight_scale`, per-expert `weight_scale_2`) without the importer
-  changing their values, or does it force a relayout the 79d kernel
-  does not?
-- Are any headers adapted from third-party code (file-level provenance)?
-- Is the SM121 sentence in the post measured with `sm_121a` kernels on a
-  GB10 or on SM120 hardware, and at which shapes? The repository's own
-  benchmarks do not say.
+The coarse screen ran on NVIDIA GB10 (`sm_121a`, 48 SMs) under `--gpu` on `spark` ([report](experiments/m35-humming-screen/README.md)):
+- **Compilation:** `LayerConfig`, `ComputeConfig`, and `TuningConfig` compile cleanly with NVCC under `-std=c++23` using our SDK toolchain (`third_party/patches/humming/0001-llmp-build.patch`).
+- **Numerical Verification:** All 4 operators passed CPU FP32 reference verification with 0.0000e+00 max error and 1.00000 cosine similarity on unit-scale normalized operands.
+- **Performance & D-085 Decision:**
+  - **NVFP4 W4A4 grouped GEMM (Qwen3.8 prefill):** Humming won by +6.2% ($M=1280$), +8.3% ($M=5120$), and +7.5% ($M=20480$) over CUTLASS 79d. Because the win was strictly $< 10.0\%$ and does not account for auxiliary activation quantization / sorting overhead, it failed the pre-registered threshold.
+  - **MXFP4 expert products (DSpark decode/verify):** Humming trailed the native decode baseline by 72x–288x for W4A8 and 1.5x–11.8x for W4A4 on small row counts ($M \in [1, 16]$).
+  - **W4A16 grouped decode:** Humming trailed `llmp.decode.grouped.nvfp4.scale_atoms` by 6x–57x.
+- **Conclusion:** Humming is **rejected** under D-085 and `docs/plan.md` line 1424. The pin in `third_party/sources.lock.json` remains test-only (`"use": "test"`).
+
+## Open questions (resolved)
+
+- **Compilation under our NVCC:** Yes, compiles cleanly with `-std=c++23` and `121a-real`.
+- **Weight and scale layout:** Humming requires a transposed and chunked layout for weights and scales, requiring an import-time relayout that CUTLASS 79d does not need.
+- **Provenance:** All headers under `humming/include/humming` are Apache-2.0 authored by vLLM project contributors.
+- **Blackwell GB10 performance:** Benchmarked on GB10 `sm_121a`. The vendor's reported gains reflect large-batch prefill on H20/H200; on Blackwell GB10 for single-user switching and decode/verify, Humming offers no qualified win over CUTLASS 79d and native decode.

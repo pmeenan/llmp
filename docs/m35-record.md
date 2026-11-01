@@ -1265,8 +1265,24 @@ Implemented and qualified the complete 5-group M3.5 format coverage matrix and n
 - **New-Family Operations & Primitive Fallback Qualification (`tests/unit/m35_format_and_kernel_qualification_test.cc`):**
   - Qualified all 14 M3.5 operations: `MlaComponent` (latent KV, direct query), `KdaComponent` (delta rule linear attention), `Mamba2Component` (SSD state space mixer), `LatentMoE` (Nemotron-H latent projection), `expert_bias`, `relu2`, `swiglu_oai` (clamped SwiGLU), `NoPE` (unembedded attention), `unweighted QK-norm`, `value_scale`, `separate_output_gate`, `LongRoPE`, centered `LayerNorm` (weight + bias), and `parallel_block` (parallel attention + FFN).
   - Each operation validated through `ir::VerifyGraph`, `ir::Decompose`, CPU reference execution (`ref::Executor::Run`) matching component reference, and GGML lowering (`kg::LowerStep`) confirming valid primitive fallback (`D-053`).
-- **Verified across `native` and `spark-b`:**
+- **Verified across `native`, `cpu`, `cross`, and `spark-b`:**
   - `m35_qualification_test` passed all 20 tests.
+
+## Humming qualification screen on Blackwell GB10 (2026-10-31, Spike 59)
+
+Conducted a coarse D-085 qualification screen of vLLM's Humming `5b500b4` on the NVIDIA Blackwell GB10 (`sm_121a`, 48 SMs) under `--gpu` on `spark` (`docs/plan.md` lines 1407–1433; Spike 59; `docs/decisions.md` D-053, D-085) ([details](experiments/m35-humming-screen/README.md), prospective protocol `/tmp/protocol-m35-humming-screen.md`, SHA-256 `efa8ee39d9246fbdca19f1b4b3b10d170017f15d09de73ccebe5ad40c17b872a`):
+- **Source Pin & Build Integration (`third_party/sources.lock.json`, `toolchains/`, `third_party/patches/humming/`):**
+  Pinned Humming commit `5b500b407a716e9dfcede04a5eba97a6eece0508` as a screening/test-only entry (`"use": "test"`, `"requires_cuda": true`, `"tier": "core"`, Apache-2.0); patched `#pragma` header guard in `all.cuh` (`0001-llmp-build.patch`); updated `tools/tests/test_sources.py` (686/686 tests passed), `third_party/README.md`, and `docs/licensing.md`.
+- **Harness & Benchmark Implementations (`benchmarks/humming_screen.{h,cc}`, `benchmarks/humming_screen_kernels.cu`):**
+  Built dedicated harness `llmp_humming_screen` compiled with NVCC (`CUDA_ARCHITECTURES 121a-real`) under `-std=c++23`, instantiating Humming C++ templates directly without Python JIT or NVRTC. Enforced cold-L2 working set rotation across 128 MiB (Case 1) and 64 MiB (Cases 2 & 3) ring buffers.
+- **Numerical Verification:**
+  Verified all 4 operator configurations against independent CPU FP32 references on unit-scale normalized operands: `max_abs_err: 0.0000e+00`, cosine similarity `1.00000`, 0 NaNs, 0 Infs across NVFP4 grouped GEMM, MXFP4 W4A8, MXFP4 W4A4, and W4A16 grouped decode.
+- **Performance Benchmarks & D-085 Decision:**
+  - Case 1 (NVFP4 W4A4 grouped GEMM, Qwen3.8 prefill shapes): Humming took 3985.5 $\mu\text{s}$ vs CUTLASS 79d 4250.5 $\mu\text{s}$ (+6.2%) at batch 128, 4000.9 $\mu\text{s}$ vs 4363.0 $\mu\text{s}$ (+8.3%) at batch 512, and 4321.5 $\mu\text{s}$ vs 4674.1 $\mu\text{s}$ (+7.5%) at batch 2048. Because the speedup was strictly $< 10.0\%$ (failing the pre-registered D-085 threshold) and excluded auxiliary input reformatting, Humming does not displace CUTLASS 79d.
+  - Case 2a (MXFP4 W4A8 expert products, DSpark decode/verify): Humming trailed native decode by 72x to 288x for $M \in [1, 16]$.
+  - Case 2b (MXFP4 W4A4 expert products, DSpark decode/verify): Humming trailed native decode by 54% to 1080%.
+  - Case 3 (W4A16 grouped decode, against `scale_atoms`): Humming trailed by 6x to 57x.
+  - Final decision: **REJECT**. Humming is not integrated into `src/kernels/`, closing the `Humming screen` plan item with negative adoption.
 
 ## Owner decisions and standing rules so far
 

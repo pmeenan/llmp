@@ -398,6 +398,33 @@ if(LLMP_CUDA)
   target_link_libraries(llmp_wake_bench PRIVATE llmp_paged_node llmp_warnings)
   set_target_properties(llmp_wake_bench PROPERTIES CUDA_ARCHITECTURES 121a-real)
   target_link_options(llmp_wake_bench PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
+
+  # Dedicated benchmark and qualification harness for Humming (docs/experiments/m35-humming-screen/):
+  # Evaluates Humming vs llmpalooza's native baselines (CUTLASS 79d, decode, GGML MXFP4).
+  # GB10 only (sm_121a in all profiles, D-082).
+  add_executable(llmp_humming_screen humming_screen.cc humming_screen_kernels.cu)
+  target_include_directories(llmp_humming_screen PRIVATE
+                             "${CMAKE_CURRENT_SOURCE_DIR}"
+                             "${PROJECT_SOURCE_DIR}")
+  target_include_directories(llmp_humming_screen SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(llmp_humming_screen PRIVATE
+                        llmp_humming_headers
+                        llmp_ggml_cutlass
+                        llmp_ggml_kernels
+                        llmp_decode_kernels
+                        llmp_decode_selected
+                        llmp_reference_kernels
+                        llmp_cuda_device_memory
+                        llmp_cuda_device_runtime
+                        llmp_format
+                        llmp_base
+                        llmp_warnings)
+  set_target_properties(llmp_humming_screen PROPERTIES CUDA_ARCHITECTURES 121a-real)
+  target_compile_options(llmp_humming_screen PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -diag-suppress=177,550>)
+  target_link_options(llmp_humming_screen PRIVATE
+                      "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
 endif()
 
 if(LLMP_CUDA)

@@ -76,7 +76,7 @@ class CheckedInLock(unittest.TestCase):
 
     def test_core_selection(self):
         self.assertEqual(srclib.select(srclib.load_lock(), []),
-                         ["cutlass", "ggml", "ds4", "exllamav3", "googletest", "tomlplusplus"])
+                         ["cutlass", "ggml", "ds4", "exllamav3", "googletest", "humming", "tomlplusplus"])
         self.assertEqual(srclib.select(srclib.load_lock(), [], cuda=True),
                          srclib.select(srclib.load_lock(), []))
         self.assertEqual(srclib.select(srclib.load_lock(), [], cuda=False),
