@@ -1210,8 +1210,7 @@ class Grammar {
           }
           if (rest.empty()) return true;
           const auto matches = [&](std::string_view boundary) {
-            return !boundary.empty() &&
-                   (rest.starts_with(boundary) || PrefixOf(rest, boundary));
+            return !boundary.empty() && (rest.starts_with(boundary) || PrefixOf(rest, boundary));
           };
           if (matches(format_.parameter_begin) || matches(format_.call_end)) return true;
           for (const auto& a : format_.parameter_aliases) {
@@ -1732,8 +1731,9 @@ ToolStatus ToolRequest::ValidateNames(const ToolCallFormat& format) const {
         // Object notation scans its raw name as part of the call: a call end
         // inside the name would close the call early.
         ToolScan scan;
-        const auto end = Outside(header, format.name_end, format.quote, scan,
-                                 format.call_end.empty() ? std::string_view{} : std::string_view(format.call_end));
+        const auto end = Outside(
+            header, format.name_end, format.quote, scan,
+            format.call_end.empty() ? std::string_view{} : std::string_view(format.call_end));
         if (!end || *end != name.size())
           return Bad("tool name cannot round-trip through this template's call boundary");
       }
@@ -1858,16 +1858,15 @@ const ToolCallFormat& MistralToolCalls() {
   return format;
 }
 const ToolCallFormat& HarmonyToolCalls() {
-  static const ToolCallFormat format{
-      .call_begin = "to=functions.",
-      .call_end = "<|call|>",
-      .name_end = "<|channel|>commentary json<|message|>{",
-      .arguments = ToolArguments::kObjectNotation,
-      .opener_ends_reasoning = true,
-      .reasoning_end = "<|end|>",
-      .reasoning_begin = "<|channel|>analysis<|message|>",
-      .quote = "\"",
-      .continued_route_stops = {"<|call|>", "<|end|>"}};
+  static const ToolCallFormat format{.call_begin = "to=functions.",
+                                     .call_end = "<|call|>",
+                                     .name_end = "<|channel|>commentary json<|message|>{",
+                                     .arguments = ToolArguments::kObjectNotation,
+                                     .opener_ends_reasoning = true,
+                                     .reasoning_end = "<|end|>",
+                                     .reasoning_begin = "<|channel|>analysis<|message|>",
+                                     .quote = "\"",
+                                     .continued_route_stops = {"<|call|>", "<|end|>"}};
   return format;
 }
 const ToolCallFormat& AtemToolCalls() {
@@ -1915,25 +1914,35 @@ const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
       sha256 == "11ea52e156de38a458e6b7720ad45915d65b97d4ec979a09f55e3c9bd1b4d059" ||
       sha256 == "182e77dd83bd8e9ca818b240b82e28f243762cd5dda32e6eef327df7b1cd107e" ||
       sha256 == "e84f32a23fdda27689f868aa4a1a5621f41133e51a48d7f3efcbea2839574259" ||
-      sha256 == "f55f52930aa8bf44ab5cb85f99370fcc3c56e9a85640b812086d5330bce5d86b")
+      sha256 == "f55f52930aa8bf44ab5cb85f99370fcc3c56e9a85640b812086d5330bce5d86b" ||
+      sha256 == "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041" ||
+      sha256 == "12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce" ||
+      sha256 == "5a38bfa05833266240066aedc497decc9b00cc0d3e3b8cceea98cf530196ab06")
     return &QwenToolCalls();
 
   // Qwen JSON envelope
   if (sha256 == "45777d2e798aae1d1ce6844e69edcb23fc0c710009554711c78efab9044da2c8" ||
       sha256 == "cd8e9439f0570856fd70470bf8889ebd8b5d1107207f67a5efb46e342330527f" ||
-      sha256 == "d5495a1e5db0611132a97e46a65dbb64a642a499421228b9c8b93229097fa9a4")
+      sha256 == "d5495a1e5db0611132a97e46a65dbb64a642a499421228b9c8b93229097fa9a4" ||
+      sha256 == "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8")
     return &QwenJsonToolCalls();
 
   // DeepSeek DSML
   if (sha256 == "7d1356675e429ec4a55cbcc1a6fbeb40615dbeb257aca25b8c3705a42087f33e" ||
-      sha256 == "b6f8261e0d132011f6420590294c9811f715fc9a51fb376d939d1f1d7150e967")
+      sha256 == "b6f8261e0d132011f6420590294c9811f715fc9a51fb376d939d1f1d7150e967" ||
+      sha256 == "e643c31fcec17f342f72296e02c46d35846bf4c70f6a0271f23bad73fd4eb645" ||
+      sha256 == "872492071c22c8d2025238120309ffbddddb666b49f4433f55c19b69bf51af27")
     return &DsmlToolCalls();
 
   // Gemma
   if (sha256 == "94899c0f917d93f6fe81c95744d1e8ddab2d21d39228d2e4aec1fb2a25bff413" ||
       sha256 == "2dfbfc7d538912f4ea11d29d85b4e25d7bc26386e53f57529f1d707c28b5828c" ||
       sha256 == "845f1ee48e39fc942fe190da9df6a1c5db229e17a96ea08966ad1c9274e73d1b" ||
-      sha256 == "241c50d86bdfe5e43307da87f559cd2416aacd67a8de46c15acc0105ef2200b7")
+      sha256 == "241c50d86bdfe5e43307da87f559cd2416aacd67a8de46c15acc0105ef2200b7" ||
+      sha256 == "ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4" ||
+      sha256 == "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5" ||
+      sha256 == "6a1015c47ccfcfa67c3b772385bccee357a4d37c3cda37bd202e9047f391ab82" ||
+      sha256 == "603a42db292c25278e9b23d94c7abbe77453f13e26a053c43c5c2f900b4136f7")
     return &GemmaToolCalls();
 
   // GLM
@@ -1945,7 +1954,8 @@ const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
 
   // Mistral
   if (sha256 == "de56319deee1deb2b88cf576cf20bdc57a8789723f7ff75f9c54acd740d15ecb" ||
-      sha256 == "6480e9efbdf1ab1018c5c974549d63307faacd2a0420191758cfeee3e6d6c092")
+      sha256 == "6480e9efbdf1ab1018c5c974549d63307faacd2a0420191758cfeee3e6d6c092" ||
+      sha256 == "a126eea7996a0ac9540b2fc7fb4af1dad975d3b388c194c713921f2b4205aa19")
     return &MistralToolCalls();
 
   // Harmony
@@ -1956,6 +1966,11 @@ const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
   if (sha256 == "114f55ebdc1804c1af371197b9fdf2d6bb925966c9dfe46b73782a71bc07965e" ||
       sha256 == "cfc67e5f349f37690dfd31ed1f18bc4442a9dd32fe39a648f993cb4eb3cae678")
     return &AtemToolCalls();
+
+  // Kimi
+  if (sha256 == "75e3cd76bd26b77c02507eb35073b66c8ffd0c88eab185ebc6f8c6e425161809" ||
+      sha256 == "39e8c195b474c1a4148046f41fedd177b2ff8f420fa376e52fcdddb829e8f0c5")
+    return &KimiToolCalls();
 
   return nullptr;
 }

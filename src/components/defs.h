@@ -83,7 +83,8 @@ inline constexpr std::array kBiasEncodings{format::Encoding::kF32, format::Encod
 // Norm scales keep their source encoding resident. Widen a low-precision
 // scale in transient graph storage before the F32 normalization product.
 inline ir::TensorId NormScale(ir::Builder& b, ir::TensorId weight) {
-  return b.tensor(weight).format.encoding == format::Encoding::kF32
+  const auto& format = b.tensor(weight).format;
+  return format.encoding == format::Encoding::kF32 || format.layout != format::Layout::kDense
              ? weight
              : b.Convert(weight, format::Encoding::kF32);
 }
@@ -91,10 +92,8 @@ inline ir::TensorId NormScale(ir::Builder& b, ir::TensorId weight) {
 // Explicit source convention for the norm roles a component declares. A
 // recorded fold already changed those bytes; applying the offset again is invalid.
 inline constexpr std::array<std::string_view, 2> kNormKinds{"rms", "layer"};
-inline constexpr ParamSpec kNormKind{.name = "norm",
-                                     .type = ParamType::kName,
-                                     .required = false,
-                                     .choices = kNormKinds};
+inline constexpr ParamSpec kNormKind{
+    .name = "norm", .type = ParamType::kName, .required = false, .choices = kNormKinds};
 inline constexpr ParamSpec kNormZeroCentered{.name = "norm_zero_centered",
                                              .type = ParamType::kBool,
                                              .required = false,

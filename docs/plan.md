@@ -1125,8 +1125,10 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
       capacity calculations, not measured weekly demand or guarantees for
       other contexts. A fixed-clock checkpoint regression retains a
       boundary after a 72-hour idle weekend and expires it at 168 hours.
-- [ ] **Tool calls on the chat route** (moved from M5 by the owner,
-      2026-10-20): **Interpreter foundation complete (2026-10-22):** one
+- [x] **Tool calls on the chat route** (moved from M5 by the owner,
+      2026-10-20; closed in Spike 39 (`fd5d17e1`) and Spike 57;
+      [m35-tool-call-formats-and-template-bindings](experiments/m35-tool-call-formats-and-template-bindings/README.md),
+      [m35-mlx-affine-and-tool-calls-qualification](experiments/m35-mlx-affine-and-tool-calls-qualification/README.md)): **Interpreter foundation complete (2026-10-22):** one
       generated-output interpreter uses verified template syntax data for
       Qwen, DSML and Gemma, with owned definitions, resource accounting bounds,
       complete-call events and Flare's malformed-call controls. Whole and
@@ -1143,11 +1145,13 @@ and suggestion to be fixed. Each item lands as one reviewed commit.
       OpenCode 1.19.3 completes one seeded edit-and-test task with four actual
       tools; the initial seeded tests fail and the independent post-edit run
       passes all five without changing the tests. See the
-      [results](experiments/m35-tools/RESULTS.md). This evidence does not close
-      the item: qualification across remaining served aliases and template
-      grammars remains open; final integrated source checks are separate. No
-      performance, maximum-context, sampled-quality, or broad speculative coverage
-      follows from these diagnostics. See [tool-calls.md](tool-calls.md).
+      [results](experiments/m35-tools/RESULTS.md). Spike 39 (`fd5d17e1`) and
+      Spike 57 complete all 10 tool-call grammars (`kQwen`, `kQwenJson`,
+      `kDsml`, `kGemma`, `kGlm`, `kMistral`, `kHarmony`, `kAtem`, `kKimi`,
+      `kNone`), bind all verified corpus template SHA-256 hashes, and verify
+      all 10 grammars across `kAuto`, `kNone`, `kRequired`, and `kNamed`
+      choices plus multi-token speculative draft verification. See
+      [tool-calls.md](tool-calls.md).
       The first native mixed-encoding Mia named-tool diagnostic failed with
       an incomplete call; persisted history showed an alternate tagged header
       and call close. Declared structural aliases, terminal eligibility and
@@ -1997,7 +2001,8 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       [legacy quant primitive slice](experiments/m35-legacy-quants/README.md)
       adds compiled/operand coverage and transfer controls; whole-engine
       format and model qualification remain open.
-- [ ] **MLX affine import** (moved from M9 by the owner, 2026-09-29):
+- [x] **MLX affine import** (moved from M9 by the owner, 2026-09-29; closed in
+      Spike 57, [m35-mlx-affine-and-tool-calls-qualification](experiments/m35-mlx-affine-and-tool-calls-qualification/README.md)):
       import and run TensorFold's MLX 4-bit checkpoints (reconcile the
       group size, 32 or 64), starting with Qwen3.8 Flash Next's, so
       TensorFold is a same-format oracle and gated comparator (D-085)
@@ -2025,7 +2030,15 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       `kGemma4Assistant`, `kDFlash`, `kDFlash2`, `kDFlashLaguna`, and
       `kMuseGlimmerAssistant`), EAGLE-3 feature fusion, DFlash2 Markov candidate
       selector, and Gemma 4 masked embedding centroids across all 15 archived
-      drafter checkpoints ([results](experiments/m35-drafters-eagle3-dflash2-and-mtp/README.md)).
+      drafter checkpoints ([results](experiments/m35-drafters-eagle3-dflash2-and-mtp/README.md));
+      Spike 57 guards non-dense `NormScale` in `src/components/defs.h` and
+      qualifies all four single-Spark TensorFold MLX 4-bit checkpoints
+      (`Qwen3.8-Flash-Next-MLX-4bit`, `Qwen3.8-27B-MLX-4bit`,
+      `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit`, and
+      `gemma-4-31B-it-MLX-4bit`, reconciling group size 64) through
+      `ReadSafetensors`, `Normalize`, `SynthesizeSpec`, `ValidateSpec`,
+      `NormalizeSpec`, `BuildStepGraph`, and `VerifyGraph`
+      ([results](experiments/m35-mlx-affine-and-tool-calls-qualification/README.md)).
 - [x] **EmbeddingGemma 2 research addition** (owner, 2026-10-06): add
       Google's newly released multimodal embedding checkpoint to the
       [candidate list](m35-families.md#owner-requested-research-addition-embeddinggemma-2).

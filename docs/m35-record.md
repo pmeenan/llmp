@@ -1245,6 +1245,16 @@ Implemented M3.5 EXL3 optimization primitives for row-invariant 1–128 row dens
 - **Verified across `native`, `cpu`, `cross`, and `spark` (`tests/unit/decode_test.cc`):**
   All 7/7 tests in `decode_test` passed.
 
+## TensorFold MLX 4-bit checkpoint qualification and 10-grammar tool-call matrix (2026-10-31, Spike 57)
+
+Implemented M3.5 MLX affine 4-bit checkpoint qualification and complete 10-grammar tool-call verification (`docs/plan.md` lines 1128–1154, 2000–2042; Spike 57; `docs/decisions.md` D-085, D-107, D-108, D-109, D-121) ([details](experiments/m35-mlx-affine-and-tool-calls-qualification/README.md), prospective protocol `/tmp/protocol-m35-mlx-affine-and-tool-calls-qualification.md`, SHA-256 `0a01f56f84a9fd6f54c7508515859db25f070657912f88ebd1ffe90a18b32f52`):
+- **All 10 Tool-Call Grammars & Template Bindings (`src/chat/tool_calls.cc`):**
+  Bound Kimi (`75e3cd76...`, `39e8c195...`) and the remaining 11 verified corpus template SHA-256 hashes in `ToolCallsFromTemplateHash` and `GrammarForFormat`, covering all 10 `ToolCallFormat` variants (`kQwen`, `kQwenJson`, `kDsml`, `kGemma`, `kGlm`, `kMistral`, `kHarmony`, `kAtem`, `kKimi`, `kNone`).
+- **Non-Dense `NormScale` Guard (`src/components/defs.h`):**
+  Guarded `NormScale` against non-dense weight formats (`format.layout != format::Layout::kDense`) so quantized split affine `shared_gate` weights in MoE architectures do not poison `b.Convert`.
+- **Verified across `native`, `cpu`, `cross`, and `spark-b` (`tests/unit/tool_calls_test.cc`, `tests/unit/import_models_test.cc`):**
+  `ToolSampling.M35AllTenGrammarsAndSpeculativeDraftVerification` (all 10 grammars across `kAuto`, `kNone`, `kRequired`, `kNamed` and multi-token speculative draft verification) and `ImportSafetensorsModelsTest.TensorFoldMlxAffineCheckpointsQualifyEndToEnd` (all 4 single-Spark TensorFold MLX 4-bit checkpoints on `/mnt/llm/checkpoints/hf/TensorFold/` through `ReadSafetensors`, `Normalize`, `SynthesizeSpec`, `ValidateSpec`, `NormalizeSpec`, `BuildStepGraph`, and `VerifyGraph`) passed.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

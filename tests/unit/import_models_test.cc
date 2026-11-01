@@ -583,7 +583,9 @@ INSTANTIATE_TEST_SUITE_P(
 constexpr std::string_view kQwen38 = "models/Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6";
 constexpr std::string_view kMlx = "models/Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80";
 
-TEST(ImportSafetensorsModelsTest, Qwen38ModelOptPairsEveryWeight) {
+class ImportSafetensorsModelsTest : public testing::Test {};
+
+TEST_F(ImportSafetensorsModelsTest, Qwen38ModelOptPairsEveryWeight) {
   const std::filesystem::path path = Models() / kQwen38;
   if (!Exists(path)) {
     GTEST_FAIL() << "no " << path;
@@ -635,7 +637,7 @@ TEST(ImportSafetensorsModelsTest, Qwen38ModelOptPairsEveryWeight) {
   RecordProperty("metadata_keys", static_cast<int>(checkpoint->metadata.size()));
 }
 
-TEST(ImportSafetensorsModelsTest, ReadsQwenImagesTextEncoder) {
+TEST_F(ImportSafetensorsModelsTest, ReadsQwenImagesTextEncoder) {
   const std::filesystem::path path = Models() / "models/Qwen/Qwen-Image-2.1@790c9263/text_encoder";
   if (!Exists(path)) {
     GTEST_FAIL() << "no " << path;
@@ -648,7 +650,7 @@ TEST(ImportSafetensorsModelsTest, ReadsQwenImagesTextEncoder) {
   RecordProperty("tensors", static_cast<int>(checkpoint->tensors.size()));
 }
 
-TEST(ImportSafetensorsModelsTest, LeavesOtherReadersCheckpointsToThem) {
+TEST_F(ImportSafetensorsModelsTest, LeavesOtherReadersCheckpointsToThem) {
   // A diffusers component alone reads by its _class_name; an MLX
   // checkpoint (its shards in MLX's format) is the MLX reader's, which
   // the safetensors reader hands it to.
@@ -1173,6 +1175,180 @@ TEST(ImportGgufModelsTest, NormalizesClosedQwen38TargetHeadersWithoutPayloadRead
   RecordProperty("normalization_metadata_bound", std::to_string(cost->metadata_bytes));
   RecordProperty("source_payload_bytes", std::to_string(cost->payload_bytes));
   RecordProperty("scope", "actual headers only; no payload hash, publication or execution");
+}
+
+TEST_F(ImportSafetensorsModelsTest, TensorFoldMlxAffineCheckpointsQualifyEndToEnd) {
+  const std::filesystem::path tensorfold_dir = "/mnt/llm/checkpoints/hf/TensorFold";
+  if (!Exists(tensorfold_dir)) {
+    GTEST_SKIP() << "TensorFold directory absent: " << tensorfold_dir;
+  }
+
+  struct MlxCase {
+    const char* relative_path;
+    const char* expected_source_arch;
+    std::uint32_t expected_group;
+    std::uint32_t expected_bits;
+    const char* test_tensor_prefix;
+    const char* gate_weight_name;
+  };
+
+  const std::array<MlxCase, 4> cases = {{
+      {
+          .relative_path =
+              "Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa8066e3be900a0d148d0f5a2f4eb1cf6534",
+          .expected_source_arch = "qwen4_exp",
+          .expected_group = 32,
+          .expected_bits = 4,
+          .test_tensor_prefix = "language_model.model.embed_tokens",
+          .gate_weight_name = nullptr,
+      },
+      {
+          .relative_path = "Qwen3.8-27B-MLX-4bit@70ae7fac63274ff2eac54152031433374cb80f2f",
+          .expected_source_arch = "qwen3_5",
+          .expected_group = 64,
+          .expected_bits = 4,
+          .test_tensor_prefix = "language_model.model.embed_tokens",
+          .gate_weight_name = nullptr,
+      },
+      {
+          .relative_path = "Qwen3.6-35B-A3B-MLX-4bit-MTP@81169a9bc511a27c1b4eedb77a2cd98ced431847",
+          .expected_source_arch = "qwen3_5_moe",
+          .expected_group = 64,
+          .expected_bits = 4,
+          .test_tensor_prefix = "language_model.model.embed_tokens",
+          .gate_weight_name = "language_model.model.layers.0.mlp.gate",
+      },
+      {
+          .relative_path = "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit@"
+                           "8bbcb5b6a46a4409d47832b6fdc2fcc9183c83e8",
+          .expected_source_arch = "nemotron_h",
+          .expected_group = 64,
+          .expected_bits = 4,
+          .test_tensor_prefix = "backbone.embeddings",
+          .gate_weight_name = nullptr,
+      },
+  }};
+
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.relative_path);
+    const auto checkpoint_dir = tensorfold_dir / c.relative_path;
+    if (!Exists(checkpoint_dir / "config.json")) {
+      GTEST_SKIP() << "Checkpoint missing: " << checkpoint_dir;
+    }
+
+    auto checkpoint = ReadCheckpoint(checkpoint_dir);
+    ASSERT_TRUE(checkpoint.has_value()) << checkpoint.error().ToString();
+    EXPECT_EQ(checkpoint->container, "mlx");
+    EXPECT_EQ(checkpoint->architecture, c.expected_source_arch);
+
+    // Verify format of test tensor
+    const std::string w_name = std::string(c.test_tensor_prefix) + ".weight";
+    const std::string s_name = std::string(c.test_tensor_prefix) + ".scales";
+    const std::string b_name = std::string(c.test_tensor_prefix) + ".biases";
+    const Tensor* w_tensor = checkpoint->FindTensor(w_name);
+    const Tensor* s_tensor = checkpoint->FindTensor(s_name);
+    const Tensor* b_tensor = checkpoint->FindTensor(b_name);
+    ASSERT_NE(w_tensor, nullptr) << w_name;
+    ASSERT_NE(s_tensor, nullptr) << s_name;
+    ASSERT_NE(b_tensor, nullptr) << b_name;
+    EXPECT_EQ(w_tensor->format.encoding, format::Encoding::kAffine);
+    EXPECT_EQ(w_tensor->format.params.bits, c.expected_bits);
+    EXPECT_EQ(w_tensor->format.params.group, c.expected_group);
+
+    // Decode row 0 of test tensor and verify finite + affine formula w = q * s + b on column 0
+    const std::vector<float> decoded = DecodeSlice(*checkpoint, {w_name, s_name, b_name}, 0, 0, 1);
+    ASSERT_FALSE(decoded.empty());
+    for (float val : decoded) {
+      EXPECT_TRUE(std::isfinite(val));
+    }
+
+    const std::uint64_t w_row =
+        format::RowBytes(w_tensor->format, format::PartRole::kCodes).value();
+    const std::uint64_t s_row =
+        format::RowBytes(s_tensor->format, format::PartRole::kBlockScales).value();
+    const std::uint64_t b_row =
+        format::RowBytes(b_tensor->format, format::PartRole::kBiases).value();
+    std::vector<std::byte> wb(w_row);
+    std::vector<std::byte> sb(s_row);
+    std::vector<std::byte> bb(b_row);
+    ASSERT_TRUE(checkpoint->Read(w_tensor->extent, 0, wb).has_value());
+    ASSERT_TRUE(checkpoint->Read(s_tensor->extent, 0, sb).has_value());
+    ASSERT_TRUE(checkpoint->Read(b_tensor->extent, 0, bb).has_value());
+
+    std::uint16_t s_bits = 0;
+    std::uint16_t b_bits = 0;
+    std::memcpy(&s_bits, sb.data(), 2);
+    std::memcpy(&b_bits, bb.data(), 2);
+    const float s_val = kernels::reference::Bf16ToF32(s_bits);
+    const float b_val = kernels::reference::Bf16ToF32(b_bits);
+    const std::uint8_t q_val = static_cast<std::uint8_t>(wb[0]) & 0x0F;
+    const float expected_w0 = std::fma(s_val, static_cast<float>(q_val), b_val);
+    EXPECT_FLOAT_EQ(decoded[0], expected_w0);
+
+    // If gate override is present, verify 8-bit affine group 64 format and decoding
+    if (c.gate_weight_name != nullptr) {
+      const std::string gw_name = std::string(c.gate_weight_name) + ".weight";
+      const std::string gs_name = std::string(c.gate_weight_name) + ".scales";
+      const std::string gb_name = std::string(c.gate_weight_name) + ".biases";
+      const Tensor* gw = checkpoint->FindTensor(gw_name);
+      const Tensor* gs = checkpoint->FindTensor(gs_name);
+      const Tensor* gb = checkpoint->FindTensor(gb_name);
+      ASSERT_NE(gw, nullptr) << gw_name;
+      ASSERT_NE(gs, nullptr) << gs_name;
+      ASSERT_NE(gb, nullptr) << gb_name;
+      EXPECT_EQ(gw->format.encoding, format::Encoding::kAffine);
+      EXPECT_EQ(gw->format.params.bits, 8);
+      EXPECT_EQ(gw->format.params.group, 64);
+
+      const std::vector<float> gate_decoded =
+          DecodeSlice(*checkpoint, {gw_name, gs_name, gb_name}, 0, 0, 1);
+      ASSERT_FALSE(gate_decoded.empty());
+      for (float val : gate_decoded) {
+        EXPECT_TRUE(std::isfinite(val));
+      }
+
+      const std::uint64_t gw_row = format::RowBytes(gw->format, format::PartRole::kCodes).value();
+      const std::uint64_t gs_row =
+          format::RowBytes(gs->format, format::PartRole::kBlockScales).value();
+      const std::uint64_t gb_row = format::RowBytes(gb->format, format::PartRole::kBiases).value();
+      std::vector<std::byte> gwb(gw_row);
+      std::vector<std::byte> gsb(gs_row);
+      std::vector<std::byte> gbb(gb_row);
+      ASSERT_TRUE(checkpoint->Read(gw->extent, 0, gwb).has_value());
+      ASSERT_TRUE(checkpoint->Read(gs->extent, 0, gsb).has_value());
+      ASSERT_TRUE(checkpoint->Read(gb->extent, 0, gbb).has_value());
+
+      std::uint16_t gs_bits = 0;
+      std::uint16_t gb_bits = 0;
+      std::memcpy(&gs_bits, gsb.data(), 2);
+      std::memcpy(&gb_bits, gbb.data(), 2);
+      const float gs_val = kernels::reference::Bf16ToF32(gs_bits);
+      const float gb_val = kernels::reference::Bf16ToF32(gb_bits);
+      const std::uint8_t gq_val = static_cast<std::uint8_t>(gwb[0]);  // 8-bit affine
+      const float expected_gw0 = std::fma(gs_val, static_cast<float>(gq_val), gb_val);
+      EXPECT_FLOAT_EQ(gate_decoded[0], expected_gw0);
+    }
+
+    // Normalization and execution qualification
+    auto bound = NormalizationBound(*checkpoint);
+    ASSERT_TRUE(bound) << bound.error().ToString();
+    auto plan = Normalize(std::move(*checkpoint), {bound->metadata_bytes, bound->work_units});
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    ASSERT_FALSE(plan->spec().stages.empty());
+
+    auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
+    ASSERT_TRUE(valid) << valid.error();
+
+    const auto layout = components::StageLayout(plan->spec(), 0, 4096, 64);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+
+    const components::Bindings bindings{.tensors = plan->canonical().tensors, .state = &*layout};
+    const planner::StepShape shape{
+        .segments = {
+            planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 64, .outputs = 1}}};
+    auto step = components::BuildStep(plan->spec(), 0, shape, bindings);
+    ASSERT_TRUE(step.has_value()) << step.error();
+  }
 }
 
 // These cases exercise the one generic planner on the owner-approved proof

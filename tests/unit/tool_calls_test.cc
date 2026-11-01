@@ -1497,6 +1497,9 @@ TEST(ToolCalls, M35TemplateHashLookupAndBindings) {
       "182e77dd83bd8e9ca818b240b82e28f243762cd5dda32e6eef327df7b1cd107e",
       "e84f32a23fdda27689f868aa4a1a5621f41133e51a48d7f3efcbea2839574259",
       "f55f52930aa8bf44ab5cb85f99370fcc3c56e9a85640b812086d5330bce5d86b",
+      "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+      "12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce",
+      "5a38bfa05833266240066aedc497decc9b00cc0d3e3b8cceea98cf530196ab06",
   };
   for (const auto h : qwen_hashes) {
     EXPECT_EQ(c::ToolCallsForTemplate(h), &c::QwenToolCalls()) << h;
@@ -1507,18 +1510,22 @@ TEST(ToolCalls, M35TemplateHashLookupAndBindings) {
       "45777d2e798aae1d1ce6844e69edcb23fc0c710009554711c78efab9044da2c8",
       "cd8e9439f0570856fd70470bf8889ebd8b5d1107207f67a5efb46e342330527f",
       "d5495a1e5db0611132a97e46a65dbb64a642a499421228b9c8b93229097fa9a4",
+      "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8",
   };
   for (const auto h : qwen_json_hashes) {
     EXPECT_EQ(c::ToolCallsForTemplate(h), &c::QwenJsonToolCalls()) << h;
   }
 
   // DSML
-  EXPECT_EQ(
-      c::ToolCallsForTemplate("7d1356675e429ec4a55cbcc1a6fbeb40615dbeb257aca25b8c3705a42087f33e"),
-      &c::DsmlToolCalls());
-  EXPECT_EQ(
-      c::ToolCallsForTemplate("b6f8261e0d132011f6420590294c9811f715fc9a51fb376d939d1f1d7150e967"),
-      &c::DsmlToolCalls());
+  const std::array dsml_hashes{
+      "7d1356675e429ec4a55cbcc1a6fbeb40615dbeb257aca25b8c3705a42087f33e",
+      "b6f8261e0d132011f6420590294c9811f715fc9a51fb376d939d1f1d7150e967",
+      "e643c31fcec17f342f72296e02c46d35846bf4c70f6a0271f23bad73fd4eb645",
+      "872492071c22c8d2025238120309ffbddddb666b49f4433f55c19b69bf51af27",
+  };
+  for (const auto h : dsml_hashes) {
+    EXPECT_EQ(c::ToolCallsForTemplate(h), &c::DsmlToolCalls()) << h;
+  }
 
   // Gemma
   const std::array gemma_hashes{
@@ -1526,6 +1533,10 @@ TEST(ToolCalls, M35TemplateHashLookupAndBindings) {
       "2dfbfc7d538912f4ea11d29d85b4e25d7bc26386e53f57529f1d707c28b5828c",
       "845f1ee48e39fc942fe190da9df6a1c5db229e17a96ea08966ad1c9274e73d1b",
       "241c50d86bdfe5e43307da87f559cd2416aacd67a8de46c15acc0105ef2200b7",
+      "ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4",
+      "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5",
+      "6a1015c47ccfcfa67c3b772385bccee357a4d37c3cda37bd202e9047f391ab82",
+      "603a42db292c25278e9b23d94c7abbe77453f13e26a053c43c5c2f900b4136f7",
   };
   for (const auto h : gemma_hashes) {
     EXPECT_EQ(c::ToolCallsForTemplate(h), &c::GemmaToolCalls()) << h;
@@ -1543,12 +1554,14 @@ TEST(ToolCalls, M35TemplateHashLookupAndBindings) {
   }
 
   // Mistral
-  EXPECT_EQ(
-      c::ToolCallsForTemplate("de56319deee1deb2b88cf576cf20bdc57a8789723f7ff75f9c54acd740d15ecb"),
-      &c::MistralToolCalls());
-  EXPECT_EQ(
-      c::ToolCallsForTemplate("6480e9efbdf1ab1018c5c974549d63307faacd2a0420191758cfeee3e6d6c092"),
-      &c::MistralToolCalls());
+  const std::array mistral_hashes{
+      "de56319deee1deb2b88cf576cf20bdc57a8789723f7ff75f9c54acd740d15ecb",
+      "6480e9efbdf1ab1018c5c974549d63307faacd2a0420191758cfeee3e6d6c092",
+      "a126eea7996a0ac9540b2fc7fb4af1dad975d3b388c194c713921f2b4205aa19",
+  };
+  for (const auto h : mistral_hashes) {
+    EXPECT_EQ(c::ToolCallsForTemplate(h), &c::MistralToolCalls()) << h;
+  }
 
   // Harmony
   EXPECT_EQ(
@@ -1562,6 +1575,15 @@ TEST(ToolCalls, M35TemplateHashLookupAndBindings) {
   EXPECT_EQ(
       c::ToolCallsForTemplate("cfc67e5f349f37690dfd31ed1f18bc4442a9dd32fe39a648f993cb4eb3cae678"),
       &c::AtemToolCalls());
+
+  // Kimi
+  const std::array kimi_hashes{
+      "75e3cd76bd26b77c02507eb35073b66c8ffd0c88eab185ebc6f8c6e425161809",
+      "39e8c195b474c1a4148046f41fedd177b2ff8f420fa376e52fcdddb829e8f0c5",
+  };
+  for (const auto h : kimi_hashes) {
+    EXPECT_EQ(c::ToolCallsForTemplate(h), &c::KimiToolCalls()) << h;
+  }
 
   // Unknown
   EXPECT_EQ(c::ToolCallsForTemplate("unknown_hash"), nullptr);
@@ -1599,7 +1621,8 @@ TEST(ToolCalls, M35ActiveNamesValidateAcrossAllNewFormats) {
     const auto& format = c::HarmonyToolCalls();
     EXPECT_TRUE(make_request("lookup")->ValidateNames(format));
     EXPECT_FALSE(make_request("lookup<|call|>x")->ValidateNames(format));
-    EXPECT_FALSE(make_request("lookup<|channel|>commentary json<|message|>{")->ValidateNames(format));
+    EXPECT_FALSE(
+        make_request("lookup<|channel|>commentary json<|message|>{")->ValidateNames(format));
   }
 
   // AtemToolCalls: call_end = "</atem:invoke>", name_end = "\">"
@@ -1639,7 +1662,8 @@ TEST(ToolCalls, M35StreamingPushAndEverySplit) {
        .format = c::GlmToolCalls(),
        .text = "<think>pondering</think><tool_call>lookup<arg_key>s</arg_key><arg_value>paris</"
                "arg_value><arg_key>n</arg_key><arg_value>42</arg_value><arg_key>b</"
-               "arg_key><arg_value>true</arg_value></tool_call><tool_call>other</tool_call>final answer",
+               "arg_key><arg_value>true</arg_value></tool_call><tool_call>other</tool_call>final "
+               "answer",
        .expected_calls = {{"lookup", R"("s":"paris")"}, {"other", "{}"}},
        .expected_text = "ponderingfinal answer"},
       {.name = "MistralToolCalls",
@@ -1740,7 +1764,8 @@ TEST(ToolCalls, M35AllowsAgreementAndConstrainedChoices) {
     EXPECT_TRUE(req_parser.Allows("<tool_call>lookup</tool_call>"));
     EXPECT_FALSE(req_parser.Allows("<tool_call>lookup bad"));
 
-    c::ToolInterpreter named_parser(format, Request({c::ToolChoiceKind::kNamed, "lookup"}), Limits());
+    c::ToolInterpreter named_parser(format, Request({c::ToolChoiceKind::kNamed, "lookup"}),
+                                    Limits());
     EXPECT_TRUE(named_parser.Allows("<tool_call>lookup"));
     EXPECT_FALSE(named_parser.Allows("<tool_call>other"));
   }
@@ -1749,15 +1774,23 @@ TEST(ToolCalls, M35AllowsAgreementAndConstrainedChoices) {
   {
     const auto& format = c::KimiToolCalls();
     c::ToolInterpreter req_parser(format, Request({c::ToolChoiceKind::kRequired, {}}), Limits());
-    EXPECT_TRUE(req_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup"));
-    EXPECT_TRUE(req_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup:0"));
-    EXPECT_TRUE(req_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup:42"));
-    EXPECT_FALSE(req_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup:abc"));
-    EXPECT_FALSE(req_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.missing"));
+    EXPECT_TRUE(
+        req_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup"));
+    EXPECT_TRUE(
+        req_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup:0"));
+    EXPECT_TRUE(
+        req_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup:42"));
+    EXPECT_FALSE(
+        req_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup:abc"));
+    EXPECT_FALSE(
+        req_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.missing"));
 
-    c::ToolInterpreter named_parser(format, Request({c::ToolChoiceKind::kNamed, "lookup"}), Limits());
-    EXPECT_TRUE(named_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup:0"));
-    EXPECT_FALSE(named_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.other:0"));
+    c::ToolInterpreter named_parser(format, Request({c::ToolChoiceKind::kNamed, "lookup"}),
+                                    Limits());
+    EXPECT_TRUE(
+        named_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup:0"));
+    EXPECT_FALSE(
+        named_parser.Allows("<|tool_calls_section_begin|><|tool_call_begin|>functions.other:0"));
   }
 
   // 3. Mistral constrained choice
@@ -1768,7 +1801,8 @@ TEST(ToolCalls, M35AllowsAgreementAndConstrainedChoices) {
     EXPECT_TRUE(req_parser.Allows("[TOOL_CALLS]other"));
     EXPECT_FALSE(req_parser.Allows("[TOOL_CALLS]missing"));
 
-    c::ToolInterpreter named_parser(format, Request({c::ToolChoiceKind::kNamed, "lookup"}), Limits());
+    c::ToolInterpreter named_parser(format, Request({c::ToolChoiceKind::kNamed, "lookup"}),
+                                    Limits());
     EXPECT_TRUE(named_parser.Allows("[TOOL_CALLS]lookup[ARGS]{"));
     EXPECT_FALSE(named_parser.Allows("[TOOL_CALLS]other[ARGS]{"));
   }
@@ -1781,7 +1815,8 @@ TEST(ToolCalls, M35AllowsAgreementAndConstrainedChoices) {
     EXPECT_TRUE(req_parser.Allows("to=functions.other"));
     EXPECT_FALSE(req_parser.Allows("to=functions.missing"));
 
-    c::ToolInterpreter named_parser(format, Request({c::ToolChoiceKind::kNamed, "lookup"}), Limits());
+    c::ToolInterpreter named_parser(format, Request({c::ToolChoiceKind::kNamed, "lookup"}),
+                                    Limits());
     EXPECT_TRUE(named_parser.Allows("to=functions.lookup"));
     EXPECT_FALSE(named_parser.Allows("to=functions.other"));
   }
@@ -1794,7 +1829,8 @@ TEST(ToolCalls, M35AllowsAgreementAndConstrainedChoices) {
     EXPECT_TRUE(req_parser.Allows("<atem:function_calls><atem:invoke name=\"other\">"));
     EXPECT_FALSE(req_parser.Allows("<atem:function_calls><atem:invoke name=\"missing\">"));
 
-    c::ToolInterpreter named_parser(format, Request({c::ToolChoiceKind::kNamed, "lookup"}), Limits());
+    c::ToolInterpreter named_parser(format, Request({c::ToolChoiceKind::kNamed, "lookup"}),
+                                    Limits());
     EXPECT_TRUE(named_parser.Allows("<atem:function_calls><atem:invoke name=\"lookup\">"));
     EXPECT_FALSE(named_parser.Allows("<atem:function_calls><atem:invoke name=\"other\">"));
   }
@@ -1810,11 +1846,279 @@ TEST(ToolCalls, M35AllowsAgreementAndConstrainedChoices) {
     EXPECT_FALSE(
         req_parser.Allows("<tool_call>{\"arguments\":{},\"name\":\"missing\"}</tool_call>"));
 
-    c::ToolInterpreter named_parser(format, Request({c::ToolChoiceKind::kNamed, "lookup"}), Limits());
+    c::ToolInterpreter named_parser(format, Request({c::ToolChoiceKind::kNamed, "lookup"}),
+                                    Limits());
     EXPECT_TRUE(named_parser.Allows("<tool_call>{\"name\":\"lookup\""));
     EXPECT_FALSE(named_parser.Allows("<tool_call>{\"name\":\"other\""));
     EXPECT_TRUE(
         named_parser.Allows("<tool_call>{\"arguments\":{},\"name\":\"lookup\"}</tool_call>"));
+  }
+}
+
+TEST(ToolSampling, M35AllTenGrammarsAndSpeculativeDraftVerification) {
+  RawTools raw;
+  const auto eos = raw.Add("<eos>", tok::TokenKind::kControl);
+
+  // Control tokens for all 10 formats
+  raw.Add("<tool_call>", tok::TokenKind::kControl);
+  raw.Add("</tool_call>", tok::TokenKind::kControl);
+  raw.Add("<｜DSML｜tool_calls>", tok::TokenKind::kControl);
+  raw.Add("</｜DSML｜tool_calls>", tok::TokenKind::kControl);
+  raw.Add("<|tool_call>call:", tok::TokenKind::kControl);
+  raw.Add("<tool_call|>", tok::TokenKind::kControl);
+  raw.Add("<|\"|>", tok::TokenKind::kControl);
+  raw.Add("[TOOL_CALLS]", tok::TokenKind::kControl);
+  raw.Add("to=functions.", tok::TokenKind::kControl);
+  raw.Add("<|call|>", tok::TokenKind::kControl);
+  raw.Add("<atem:function_calls>", tok::TokenKind::kControl);
+  raw.Add("</atem:function_calls>", tok::TokenKind::kControl);
+  raw.Add("<|tool_calls_section_begin|>", tok::TokenKind::kControl);
+  raw.Add("<|tool_calls_section_end|>", tok::TokenKind::kControl);
+  raw.Add("<|tool_call_begin|>functions.", tok::TokenKind::kControl);
+  raw.Add("<|tool_call_end|>", tok::TokenKind::kControl);
+
+  auto tokenizer = tok::Tokenizer::Create(std::move(raw.spec));
+  ASSERT_TRUE(tokenizer);
+  const std::array terminals{eos};
+
+  struct GrammarTest {
+    std::string name;
+    c::ToolCallFormat format;
+    std::string opener;
+    std::string valid_call;
+    std::string disallowed_named;
+    std::string disallowed_req;
+  };
+
+  const std::vector<GrammarTest> grammars = {
+      {.name = "QwenToolCalls",
+       .format = c::QwenToolCalls(),
+       .opener = "<tool_call>",
+       .valid_call =
+           "<tool_call><function=lookup><parameter=s>paris</parameter></function></tool_call>",
+       .disallowed_named =
+           "<tool_call><function=other><parameter=s>paris</parameter></function></tool_call>",
+       .disallowed_req =
+           "<tool_call><function=missing><parameter=s>paris</parameter></function></tool_call>"},
+      {.name = "QwenJsonToolCalls",
+       .format = c::QwenJsonToolCalls(),
+       .opener = "<tool_call>",
+       .valid_call = "<tool_call>{\"name\":\"lookup\",\"arguments\":{\"s\":\"paris\"}}</tool_call>",
+       .disallowed_named =
+           "<tool_call>{\"name\":\"other\",\"arguments\":{\"s\":\"paris\"}}</tool_call>",
+       .disallowed_req =
+           "<tool_call>{\"name\":\"missing\",\"arguments\":{\"s\":\"paris\"}}</tool_call>"},
+      {.name = "DsmlToolCalls",
+       .format = c::DsmlToolCalls(),
+       .opener = "<｜DSML｜tool_calls>",
+       .valid_call =
+           "<｜DSML｜tool_calls><｜DSML｜invoke name=\"lookup\"><｜DSML｜parameter name=\"s\" "
+           "string=\"true\">paris</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>",
+       .disallowed_named =
+           "<｜DSML｜tool_calls><｜DSML｜invoke name=\"other\"><｜DSML｜parameter name=\"s\" "
+           "string=\"true\">paris</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>",
+       .disallowed_req =
+           "<｜DSML｜tool_calls><｜DSML｜invoke name=\"missing\"><｜DSML｜parameter name=\"s\" "
+           "string=\"true\">paris</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"},
+      {.name = "GemmaToolCalls",
+       .format = c::GemmaToolCalls(),
+       .opener = "<|tool_call>call:",
+       .valid_call = "<|tool_call>call:lookup{s:<|\"|>paris<|\"|>}<tool_call|>",
+       .disallowed_named = "<|tool_call>call:other{s:<|\"|>paris<|\"|>}<tool_call|>",
+       .disallowed_req = "<|tool_call>call:missing{s:<|\"|>paris<|\"|>}<tool_call|>"},
+      {.name = "JsonToolCalls",
+       .format = c::JsonToolCalls(),
+       .opener = "{",
+       .valid_call = "{\"name\":\"lookup\",\"parameters\":{\"s\":\"paris\"}}",
+       .disallowed_named = "{\"name\":\"other\",\"parameters\":{\"s\":\"paris\"}}",
+       .disallowed_req = "{\"name\":\"missing\",\"parameters\":{\"s\":\"paris\"}}"},
+      {.name = "GlmToolCalls",
+       .format = c::GlmToolCalls(),
+       .opener = "<tool_call>",
+       .valid_call =
+           "<tool_call>lookup<arg_key>s</arg_key><arg_value>paris</arg_value></tool_call>",
+       .disallowed_named =
+           "<tool_call>other<arg_key>s</arg_key><arg_value>paris</arg_value></tool_call>",
+       .disallowed_req =
+           "<tool_call>missing<arg_key>s</arg_key><arg_value>paris</arg_value></tool_call>"},
+      {.name = "MistralToolCalls",
+       .format = c::MistralToolCalls(),
+       .opener = "[TOOL_CALLS]",
+       .valid_call = "[TOOL_CALLS]lookup[ARGS]{\"s\":\"paris\"}",
+       .disallowed_named = "[TOOL_CALLS]other[ARGS]{\"s\":\"paris\"}",
+       .disallowed_req = "[TOOL_CALLS]missing[ARGS]{\"s\":\"paris\"}"},
+      {.name = "HarmonyToolCalls",
+       .format = c::HarmonyToolCalls(),
+       .opener = "to=functions.",
+       .valid_call =
+           "to=functions.lookup<|channel|>commentary json<|message|>{\"s\":\"paris\"}<|call|>",
+       .disallowed_named =
+           "to=functions.other<|channel|>commentary json<|message|>{\"s\":\"paris\"}<|call|>",
+       .disallowed_req =
+           "to=functions.missing<|channel|>commentary json<|message|>{\"s\":\"paris\"}<|call|>"},
+      {.name = "AtemToolCalls",
+       .format = c::AtemToolCalls(),
+       .opener = "<atem:function_calls>",
+       .valid_call = "<atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter "
+                     "name=\"s\">paris</atem:parameter></atem:invoke></atem:function_calls>",
+       .disallowed_named = "<atem:function_calls><atem:invoke name=\"other\"><atem:parameter "
+                           "name=\"s\">paris</atem:parameter></atem:invoke></atem:function_calls>",
+       .disallowed_req = "<atem:function_calls><atem:invoke name=\"missing\"><atem:parameter "
+                         "name=\"s\">paris</atem:parameter></atem:invoke></atem:function_calls>"},
+      {.name = "KimiToolCalls",
+       .format = c::KimiToolCalls(),
+       .opener = "<|tool_calls_section_begin|>",
+       .valid_call =
+           "<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup<|tool_call_argument_"
+           "begin|>{\"s\":\"paris\"}<|tool_call_end|><|tool_calls_section_end|>",
+       .disallowed_named =
+           "<|tool_calls_section_begin|><|tool_call_begin|>functions.other<|tool_call_argument_"
+           "begin|>{\"s\":\"paris\"}<|tool_call_end|><|tool_calls_section_end|>",
+       .disallowed_req =
+           "<|tool_calls_section_begin|><|tool_call_begin|>functions.missing<|tool_call_argument_"
+           "begin|>{\"s\":\"paris\"}<|tool_call_end|><|tool_calls_section_end|>"},
+  };
+
+  for (const auto& gt : grammars) {
+    SCOPED_TRACE(gt.name);
+
+    // 1. ToolChoiceKind::kNone
+    {
+      c::ToolSampling sampling_none(*tokenizer, gt.format, Request({c::ToolChoiceKind::kNone, {}}),
+                                    Limits(), false, terminals);
+      EXPECT_FALSE(sampling_none.Identity());
+      EXPECT_TRUE(sampling_none.Allowed(eos));
+      const auto text_tok = static_cast<std::int32_t>('h');
+      EXPECT_TRUE(sampling_none.Allowed(text_tok));
+      std::vector<float> row(tokenizer->size(), 0.0f), scratch;
+      const auto masked = sampling_none.Mask(row, scratch);
+      EXPECT_TRUE(std::isfinite(masked[static_cast<std::size_t>(eos)]));
+      EXPECT_TRUE(std::isfinite(masked[static_cast<std::size_t>(text_tok)]));
+
+      const auto op_token = tokenizer->Find(gt.opener);
+      if (op_token.has_value() && !gt.format.bare_envelope) {
+        EXPECT_FALSE(sampling_none.Allowed(*op_token));
+        EXPECT_FALSE(std::isfinite(masked[static_cast<std::size_t>(*op_token)]));
+      }
+    }
+
+    // 2. ToolChoiceKind::kAuto
+    {
+      c::ToolSampling sampling_auto(*tokenizer, gt.format, Request({c::ToolChoiceKind::kAuto, {}}),
+                                    Limits(), false, terminals);
+      sampling_auto.Budget(512, 512);
+      EXPECT_TRUE(sampling_auto.Identity());
+      EXPECT_TRUE(sampling_auto.Allowed(eos));
+      EXPECT_TRUE(sampling_auto.Allowed(static_cast<std::int32_t>('h')));
+
+      std::vector<tok::TokenId> valid_tokens;
+      ASSERT_TRUE(
+          tokenizer->Encode(gt.valid_call, {.special = tok::SpecialTokens::kParse}, valid_tokens));
+      ASSERT_FALSE(valid_tokens.empty());
+
+      // Advance tokens to open the call
+      std::size_t open_idx = 0;
+      while (open_idx < valid_tokens.size()) {
+        const auto tok = valid_tokens[open_idx++];
+        EXPECT_TRUE(sampling_auto.Allowed(tok));
+        ASSERT_TRUE(sampling_auto.Accept(tok));
+        if (!sampling_auto.Allowed(eos)) {
+          break;
+        }
+      }
+      EXPECT_FALSE(sampling_auto.Allowed(eos));
+      std::vector<float> row(tokenizer->size(), 0.0f), scratch;
+      EXPECT_FALSE(std::isfinite(sampling_auto.Mask(row, scratch)[static_cast<std::size_t>(eos)]));
+
+      // Advance through remainder of valid call until it completes
+      while (open_idx < valid_tokens.size()) {
+        const auto tok = valid_tokens[open_idx++];
+        EXPECT_TRUE(sampling_auto.Allowed(tok));
+        ASSERT_TRUE(sampling_auto.Accept(tok));
+      }
+      EXPECT_TRUE(sampling_auto.Allowed(eos));
+    }
+
+    // 3. ToolChoiceKind::kRequired and ToolChoiceKind::kNamed
+    for (const auto& choice : {c::ToolChoice{c::ToolChoiceKind::kRequired, {}},
+                               c::ToolChoice{c::ToolChoiceKind::kNamed, "lookup"}}) {
+      SCOPED_TRACE(choice.kind == c::ToolChoiceKind::kRequired ? "kRequired" : "kNamed");
+
+      c::ToolSampling sampling(*tokenizer, gt.format, Request(choice), Limits(), false, terminals);
+      sampling.Budget(512, 512);
+
+      // Verify <eos> is masked initially
+      EXPECT_FALSE(sampling.Allowed(eos));
+
+      std::vector<tok::TokenId> valid_tokens;
+      ASSERT_TRUE(
+          tokenizer->Encode(gt.valid_call, {.special = tok::SpecialTokens::kParse}, valid_tokens));
+      ASSERT_FALSE(valid_tokens.empty());
+
+      c::ToolInterpreter interpreter(gt.format, Request(choice), Limits());
+      Output out;
+
+      for (const auto tok : valid_tokens) {
+        EXPECT_TRUE(sampling.Allowed(tok));
+        ASSERT_TRUE(sampling.Accept(tok));
+        const auto piece = tokenizer->Piece(tok, {.control_tokens = true});
+        ASSERT_TRUE(interpreter.Push(piece, out.Sink()));
+      }
+
+      // Once call closes, eos becomes allowed
+      EXPECT_TRUE(sampling.Allowed(eos));
+      ASSERT_TRUE(interpreter.Finish(c::ToolFinish::kStop, out.Sink()));
+      ASSERT_EQ(out.calls.size(), 1U);
+      EXPECT_EQ(out.calls[0].name, "lookup");
+      EXPECT_TRUE(out.calls[0].input_json.find("\"s\":\"paris\"") != std::string::npos);
+
+      // Speculative multi-token draft verification (copy-and-advance)
+      {
+        c::ToolSampling spec_cursor(*tokenizer, gt.format, Request(choice), Limits(), false,
+                                    terminals);
+        spec_cursor.Budget(512, 512);
+
+        std::vector<std::int32_t> draft(valid_tokens.begin(), valid_tokens.end());
+        draft.push_back(eos);
+        const auto trailing_token = static_cast<std::int32_t>('z');
+        draft.push_back(trailing_token);
+
+        std::vector<std::int32_t> accepted;
+        for (const auto draft_tok : draft) {
+          if (!spec_cursor.Allowed(draft_tok)) break;
+          auto status = spec_cursor.Accept(draft_tok);
+          if (!status.has_value()) break;
+          accepted.push_back(draft_tok);
+          if (draft_tok == eos) break;  // Natural terminator stop!
+        }
+        EXPECT_EQ(accepted.size(), valid_tokens.size() + 1);
+        EXPECT_EQ(accepted.back(), eos);
+      }
+
+      // Verify disallowed function name token in draft
+      {
+        const std::string& disallowed_call =
+            (choice.kind == c::ToolChoiceKind::kRequired) ? gt.disallowed_req : gt.disallowed_named;
+        std::vector<tok::TokenId> bad_tokens;
+        ASSERT_TRUE(tokenizer->Encode(disallowed_call, {.special = tok::SpecialTokens::kParse},
+                                      bad_tokens));
+
+        c::ToolSampling bad_cursor(*tokenizer, gt.format, Request(choice), Limits(), false,
+                                   terminals);
+        bad_cursor.Budget(512, 512);
+
+        std::size_t accepted_count = 0;
+        for (const auto tok : bad_tokens) {
+          if (!bad_cursor.Allowed(tok)) {
+            break;
+          }
+          ASSERT_TRUE(bad_cursor.Accept(tok));
+          accepted_count++;
+        }
+        EXPECT_LT(accepted_count, bad_tokens.size());
+        EXPECT_GT(accepted_count, 0U);
+      }
+    }
   }
 }
 }  // namespace
