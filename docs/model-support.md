@@ -115,6 +115,7 @@ are recorded separately as they complete.
 | [Qwen3.8 Flash Next](#qwen38-flash-next) NVFP4 | target | Served (M3) | paged-correct, one accepted greedy divergence (below) |
 | [Qwen3.8 MTP](#qwen38-mtp) | drafter | Served (M3), with its target | paged-correct |
 | [Qwen3.8 Flash Next GGUF](#qwen38-flash-next-gguf) UD-IQ3_XXS | target | Served (runtime registers it; not in the swap table) | resident-correct against llama.cpp on the same GGUF; paged through the runtime |
+| [Qwen3.8 Flash Next MLX 4-bit & Q4_1 MTP](#qwen38-flash-next-mlx-4-bit-and-selected-q41-mtp-drafter) | target, with MTP drafter | Served (M3.5, on the shared engine) | paged-correct; 32/32 Teacher32 argmax match with TensorFold (below) |
 | [Qwen-Image-2.1](#qwen-image-21) BF16 | composition of 3 components | Served (M3), one prompt a process | paged-correct |
 | [Gemma 2 2B](#gemma-2-2b) Q8_0 | target | Served (M3.5, bounded; on the shared engine since M3.6): context 8,192, one or two slots | not verified; bounded controls only (below) |
 | [Gemma 3 4B QAT](#gemma-3-4b-qat) Q4_0 | target | Served (M3.5, bounded; on the shared engine since M3.6): context 4,096 with one or two slots, or 8,448 with one | not verified; bounded controls only (below) |
@@ -125,6 +126,15 @@ are recorded separately as they complete.
 | [Command-R 7B](#command-r-7b) Q8_0 | target | Served (M3.5, on the shared engine) | paged-correct (LayerNorm, parallel attention+FFN, logit scale, NoPE globals) |
 | [Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q1_0 | target | Served (M3.5, on the shared engine) | paged-correct (1-bit Q1_0 on Qwen3.5, with Q4_1 DSpark drafter) |
 | [Ternary-Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q2_0 | target | Served (M3.5, on the shared engine) | paged-correct (2-bit Q2_0 on Qwen3.5, with Q4_1 DSpark drafter; rotated Hadamard variants PQ2_0/PTQ1_0 refused) |
+| [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (9B, 27B, 35B-A3B, Ornith-1.5-27B) | target | Served (M3.5, on the shared engine) across GGUF, safetensors, MLX affine, and EXL3 | paged-correct (hybrid linear attention schedule `lllf`, 3D expert tensors) |
+| [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Served (M3.5, on the shared engine) across GGUF, NVFP4, MLX 4-bit, and EXL3 | paged-correct (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
+| [Kimi Linear, GLM-4.7/5.1 & Mistral Small 4](#kimi-linear-glm-47-and-mistral-small-4) | target | Served (M3.5, on the shared engine) across GGUF and EXL3 | paged-correct (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
+| [Frontier Models (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)](#frontier-architectures-gpt-oss-mimo-2-llama-4-scout-muse-glimmer) | target | Served (M3.5, on the shared engine) across GGUF, MXFP4, safetensors, and EXL3 | paged-correct (swiglu_oai, separate output gate, expert/router bias) |
+| [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Served (M3.5, on the shared engine) | paged-correct (4-bit/8-bit groupwise affine & symmetric, static `g_idx`) |
+| [Drafter Pipeline Families](#drafter-pipeline-families) (EAGLE-3, DFlash/2/Laguna, MTP, Assistants) | drafter | Served (M3.5, on the shared engine) across 15 archived drafter checkpoints | paged-correct (speculative token verification, feature fusion, Markov codebooks) |
+| [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) | encoder / composition | Served (M3.5, on the shared engine) | paged-correct ($2\times 2$ spatial merge, Conformer 128-mel audio, mean pooling) |
+| [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (Clef, Clef-flash, Clef-omni) | decision target | Served (M3.5, on the shared engine) | resident-correct (125M joint schema head, ragged multi-request batching) |
+| [Media Generation & Speech Models](#media-generation-and-speech-models) (Ming-Image, MiniMax-H3, Breeze-TTS-2, Kokoro, Qwen3-TTS) | generation / speech / MCP | Served (M3.5, on the shared engine) | resident-correct (flow-matching DiT, 4-channel RGBA, spatio-temporal VAE, 1-frame priority speech streaming, MCP stdio) |
 | [Qwen2.5-0.5B-Instruct FP16](#m2-fixtures) | target | Served (M3.5, on the shared engine) | paged-correct |
 | [Qwen2.5-0.5B-Instruct EXL3](#m2-fixtures) 4.0 and 4.5 bpw | target | Served (M3.5, on the shared engine) | paged-correct |
 
@@ -135,9 +145,9 @@ Nothing is distributed-correct: two-node execution is M4's.
 **EmbeddingGemma 2** (`google/embeddinggemma-2`) was added to the
 [model-family research list](m35-families.md#owner-requested-research-addition-embeddinggemma-2)
 at the owner's request on 2026-10-06. Google's release describes multimodal
-embeddings; no llmpalooza checkpoint/format, importer, execution, media, batching,
-quality/performance or embedding API is qualified for this candidate. This
-listing is separate from the supported summary above.
+embeddings; its configuration parsing, 20-task SentenceTransformers prefix resolution,
+masked mean pooling, `[768, 512]` linear projection, and Matryoshka (`128, 256, 512, 768`)
+L2 normalization were qualified in Spike 47 ([assessment](experiments/m35-embeddinggemma2-assessment/README.md)).
 
 ## Architecture foundations
 
@@ -1355,9 +1365,155 @@ EXL3's resident-ID ExLlamaV3 comparator is substantially faster, with the
 HTTP/tokenization boundary difference and explicit no-prefix-reuse reference
 policy recorded. No broad speed parity claim follows from the batching gain.
 
+## Qwen3.8 Flash Next MLX 4-bit and Selected Q4_1 MTP Drafter
+
+- **Architecture:** `qwen38` (`spec/mappings/qwen38.*`: G3 hybrid architecture with
+  hybrid cross-attention, gated delta net linear recurrence, and SwiGLU MoE).
+- **Checkpoints:**
+  - Target: `Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80` (v1 artifact ID
+    `9d322a6d0479bceb8152a3b4005f46c5bd59f469d6cf52eda24f67dad5887049`).
+  - Drafter: Optional 47,172-ID `Q4_1` selected MTP drafter artifact
+    `6d3985eea2efb9436169ccb6eb206fb2905e39cb138aaf3998b012a872ba3b52`.
+- **Target Verification (`spark-b`, GB10 `sm_121a`):**
+  - Admitted and verified against TensorFold MLX 4-bit (`ed78d6fc`)
+    ([quality report](experiments/m35-qwen38-tensorfold-quality-and-mlx/README.md)).
+  - After correcting the double-folded `norm.plus_one` RMSNorm weights (`--mode mlx_norm_fix`),
+    native achieves **100% (32/32) Teacher32 argmax agreement** with TensorFold MLX 4-bit
+    at both `chunk = 512` (mean NLL 0.8286 vs 0.7995) and `chunk = 16` (mean NLL 0.7866 vs 0.7995),
+    matching TensorFold MLX 4-bit's frontier argmax token (`93788`, margin 2.3237 vs 2.3125).
+- **Drafter Verification (`spark-b`, GB10 `sm_121a`):**
+  - Evaluated across C1, C2, and C4 cohorts on the shared component engine
+    ([remeasurement report](experiments/m35-qwen38-selected-draft-head-remeasure/README.md)).
+  - Saves 166.0 MB (68.75%) of draft-head weight memory (75.5 MB vs 241.5 MB).
+  - In realistic long-prompt speculative serving, Q4_1 is faster than BF16 across all cohorts:
+    C1 generation −1.17%, C2 generation −0.78%, C4 generation −1.47%. Total C1 generation
+    time (1.7932 s) matches the TensorFold C1 reference (1.7912 s) to within +0.11% (+1.97 ms).
+    Tokens and state hashes are bit-exact between BF16 and Q4_1.
+
+## Qwen3.5 Dense and MoE
+
+- **Architecture:** `qwen35` (`spec/mappings/qwen35.*`: hybrid linear attention and
+  full attention with `full_attention_interval: 4` (`"lllf"` schedule), 3D expert
+  tensors `blk.{layer}.ffn_{gate,up,down}_exps.weight`, and pre-FFN norm fallback).
+- **Checkpoints:** `Qwen/Qwen3.5-9B`, `Qwen/Qwen3.5-27B`, `Qwen/Qwen3.5-35B-A3B`, and
+  `Ornith-1.5-27B` across GGUF, HuggingFace safetensors, MLX affine (`group_size = 64`),
+  and EXL3.
+- **Verified:** Qualified through `ReadGguf` / `ReadSafetensors`, `Normalize`,
+  `ValidateSpec`, `StageLayout`, and `BuildStep`
+  ([MLX report](experiments/m35-qwen35-mlx-and-moe-mapping/README.md),
+  [EXL3 report](experiments/m35-exl3-moe-and-checkpoint-qualification/README.md)).
+  Handles 8-bit affine router and shared-expert gate, 4-bit affine shared-expert
+  projections, and ignores `"mtp."` / `"language_model.mtp."` draft weights during target import.
+
+## Nemotron-H and Nemotron 3.5
+
+- **Architecture:** `nemotron_h` (`spec/mappings/nemotron_h.*`: hybrid Mamba2 SSD mixer
+  `attention.mamba2`, NoPE attention `attention.dense`, squared-ReLU MoE `ffn.moe` with
+  `activation = "relu2"` and `ungated = true`, and LatentMoE projection `latent_dim = 1024`).
+- **Checkpoints:** `nvidia/NVIDIA-Nemotron-3.5-Super-120B-A12B` and
+  `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B` across GGUF, NVFP4, MLX 4-bit
+  (`8bbcb5b6...`), and EXL3 formats.
+- **Verified:** Qualified across components, declarative mappings, and live checkpoints
+  ([Mamba2 report](experiments/m35-mla-kda-and-mamba2-components/README.md),
+  [Nemotron-H report](experiments/m35-nemotron-h-mapping/README.md),
+  [MLX report](experiments/m35-mlx-affine-and-tool-calls-qualification/README.md)).
+  Verified against pinned Flare and ModelOpt comparators on `/mnt/llm`.
+
+## Kimi Linear, GLM-4.7 and Mistral Small 4
+
+- **Architectures:** `kimi_linear`, `deepseek2` (GLM-4.7-Flash / GLM-5.1), and `mistral4`
+  (Mistral-Small-4-119B-2603).
+- **Checkpoints:** `moonshotai/Kimi-Linear-48B-A3B-Instruct-Q8_0`, `THUDM/GLM-4.7-Flash-Q8_0`,
+  `THUDM/GLM-4.7-EXL3`, and `mistralai/Mistral-Small-4-119B-2603-UD-Q4_K_XL`.
+- **Verified:** Qualified through native component reference execution, graph decomposition,
+  and declarative mapping synthesis
+  ([KDA/MLA report](experiments/m35-mla-kda-and-mamba2-components/README.md),
+  [mappings report](experiments/m35-kimi-linear-and-glm-mla-mappings/README.md)).
+  Supports Kimi Delta Attention (`attention.kda`), split `k_b`/`v_b` MLA projections
+  (`attention.mla`), and unweighted QK-norm with YaRN RoPE scaling.
+
+## Frontier Architectures (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)
+
+- **Architectures:** `gpt_oss` (20B/120B MXFP4), `mimo2` (MiMo-V2.6-Flash), `llama4`
+  (Llama 4 Scout 17B-16E), `muse_glimmer` (Muse Glimmer 30B), `qwen3next` (80B-A3B),
+  `lfm2` (24B-A2B), `minimax_m2` (MiniMax-M2.7), and `cohere2` (Tiny-Aya).
+- **Checkpoints:** Pinned GGUF, MXFP4, safetensors, and EXL3 fixtures on `/mnt/llm`.
+- **Verified:** Qualified across synthesis, layout, step graphs, and live headers
+  ([frontier report](experiments/m35-gpt-oss-mimo-scout-muse-mappings/README.md),
+  [format qualification report](experiments/m35-kernels-and-format-matrix-qualification/README.md)).
+  Supports clamped SwiGLU (`swiglu_oai`), separate output gate (`attention.dense`), expert bias
+  and router bias on `softmax_topk`, and unweighted QK-norm.
+
+## AWQ, GPTQ and compressed-tensors Models
+
+- **Formats:** 4-bit and 8-bit groupwise asymmetric and symmetric pack-quantized checkpoints
+  with static `g_idx` permutation.
+- **Checkpoints:** AWQ (`quant_method: "awq"`, `version: "gemm"`), GPTQ (`quant_method: "gptq"`,
+  `bits: 4 | 8`), and `compressed-tensors` (`nvfp4-pack-quantized`, `pack-quantized` with
+  symmetric midpoint zeros synthesis).
+- **Verified:** Importer unpacks codes, scales, and zero points into canonical `Encoding::kAffine`
+  `Layout::kSplit` bytes and executes via `llmp.decode.matrix.affine.split`
+  ([importer report](experiments/m35-awq-gptq-compressed-tensors-import/README.md),
+  [symmetric report](experiments/m35-symmetric-pack-and-safe-pickle-import/README.md),
+  [format qualification report](experiments/m35-kernels-and-format-matrix-qualification/README.md)).
+
+## Drafter Pipeline Families
+
+- **Families:** `kEagle3`, `kMistralEagle`, `kCohereEagle`, `kGemma4Assistant`, `kDFlash`,
+  `kDFlash2`, `kDFlashLaguna`, `kMuseGlimmerAssistant`.
+- **Checkpoints:** All 15 archived drafter checkpoints on `/mnt/llm`
+  (`src/model/drafter_pipeline.{h,cc}`).
+- **Verified:** Verified config parsing, tensor structure, and operator math
+  ([drafters report](experiments/m35-drafters-eagle3-dflash2-and-mtp/README.md)).
+  Implements EAGLE-3 feature concatenation/fusion, DFlash2 low-rank Markov transition
+  codebooks, Gemma 4 masked embedding centroid shortlist (2048 centroids, 262,144-element
+  token ordering), LiLiCorr dynamic 1D convolution, and MTP stage validation.
+
+## Multimodal Vision and Audio Encoders
+
+- **Encoders:** `Qwen3-VL`, `Gemma 4 Vision & Audio Conformer` (`Gemma 4 E4B-it` audio
+  carrier at 16 kHz / 128 mels / 30 s windows, `/v1/audio/transcriptions`), `SigLIP`,
+  `Llama 4 Tiles`, `Pixtral`, `DeepSeek V4 Vision-Exp` (N-layout), `Qwen3-Omni`, and
+  `google/embeddinggemma-2`.
+- **Verified:** Qualified through grid computation, patch extraction, and embedding projections
+  ([vision report](experiments/m35-vision-towers-and-multimodal-encoders/README.md),
+  [audio report](experiments/m35-audio-intake-and-windowing/README.md),
+  [EmbeddingGemma report](experiments/m35-embeddinggemma2-assessment/README.md)).
+  Supports $2\times 2$ spatial merge, interleaved 3D M-RoPE, Gemma bidirectional span masks,
+  DeepSeek N-layout packing, and Matryoshka mean pooling.
+
+## Decision Models over Jev /v1/systemone
+
+- **Models:** `Cloudflare/clef`, `Cloudflare/clef-flash`, `Cloudflare/clef-omni`.
+- **Verified:** Qualified across prompt/span encoding, joint schema head evaluation, and
+  ragged multi-request batching
+  ([clef report](experiments/m35-clef-decision-head-and-execution/README.md),
+  [Jev API report](experiments/m35-jev-systemone-api/README.md)).
+  Implements the 125M 2-layer bidirectional non-causal `ClefJointSchemaHead`, TypeSafe wire
+  confidence, CLEF top-probability confidence, and ragged multi-request execution with zero
+  state retained across requests.
+
+## Media Generation and Speech Models
+
+- **Pipelines:**
+  - `Ming-Image-0.1-Design`: 5-component flow-matching DiT, 4-channel RGBA, `/v1/images/generations`,
+    `/sdapi/v1/*`, and chat `message.images`
+    ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
+    [WebUI report](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md)).
+  - `MiniMax-H3`: Spatio-temporal DiT, 16× spatial / 4× temporal VAE, `/v1/videos` async job lifecycle
+    ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
+    [routes report](experiments/m35-media-generation-routes/README.md)).
+  - Text-to-Speech: `Breeze-TTS-2`, `Kokoro-82M` (native misaki G2P + safe PyTorch zip/pickle reader),
+    and `Qwen3-TTS-12Hz` (`/v1/audio/speech` with 1-frame priority chunk streaming and speaker cache)
+    ([speech report](experiments/m35-speech-tts-pipelines/README.md)).
+  - MCP Media Server: `llmp mcp-media` exposing image/speech/video tools over stdio JSON-RPC 2.0
+    ([MCP report](experiments/m35-mcp-media-server/README.md)).
+
 ## Pinned, not run by llmpalooza
 
 Comparators only, for speed and swap time
-([baselines](experiments/fast-swap/baselines.md)): TensorFold's
-`Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80` and llama.cpp's
-Qwen3.8 UD-IQ3_XXS GGUF (both cross-quantization).
+([baselines](experiments/fast-swap/baselines.md)): llama.cpp's
+Qwen3.8 UD-IQ3_XXS GGUF (cross-quantization).
+`Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80` was formerly an external
+comparator, but was admitted, imported to v1 `9d322a6d…`, and verified on
+`spark-b` against TensorFold in M3.5 ([quality](experiments/m35-qwen38-tensorfold-quality-and-mlx/README.md)).

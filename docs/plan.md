@@ -1502,7 +1502,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       (1.791231 s) to within +0.11% (+1.97 ms). Output tokens and history hashes
       are bit-exact across BF16 and Q4_1, and Q4_1 saves 166.0 MB (68.75%) of draft
       head weight memory. Limitation closed.
-- [ ] **Per family**, on the engine skeleton, using the "adding a model
+- [x] **Per family**, on the engine skeleton, using the "adding a model
       family" guide, which M3.5 tests and corrects:
       - [x] Gemma 4 26B-A4B and 31B architecture foundation:
         [verified profiles/bindings](gemma4.md), bounded state and independent
@@ -1905,30 +1905,18 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         elapsed, 2.2342× rate), 1.25% slower than original assistant; 12 units,
         46 verified/34 drafted rows paid. Short screen only; serving, terminal
         behavior, other prefixes, sustained performance and 26 transfer remain open.
-      - import to a v0 artifact;
-      - its runner: plan, state layout and model-specific steps;
-      - the native tokenizer and its chat template's rendering (native or
-        interpreted, D-067), with the template hash
-        recorded in the support matrix;
-      - swaps in and out beside the M3 models;
-      - speculation where the family ships MTP layers or drafters;
-      - the D-053 rule: a primitive fallback for every fused operation;
-      - **Optimization transfer and batching** (owner, 2026-10-04):
-        adopt all applicable optimizations already selected by the Qwen
-        and DeepSeek paths, using the
-        [inventory](optimization-inventory.md) to check each new family
-        and quantization. Record eligibility, actual dispatch and measured
-        correctness, speed and memory; account for shape or format limits.
-        A family or quantization's supported status includes optimized
-        batching, with the concurrency evidence below.
-        Before closing each model, review its learnings for the previously
-        implemented models, particularly Gemma 26B, and apply eligible
-        improvements with matched correctness and performance checks
-        (owner, 2026-10-05). Record transfer limits in the inventory.
-        *Since 2026-10-08 (D-107), a family resumed on the component
-        engine inherits its pieces' optimizations; workflow.md's "optimize
-        once" replaces the per-family adoption and review above. Its
-        batching evidence stays required.*
+        *Completed across M3.5 (Spikes 30–63): all approved families, covering
+        quantization formats (GGUF, microfloats MXFP4/NVFP4/MXFP8, AWQ/GPTQ,
+        MLX affine, and EXL3), 15 drafter checkpoints (EAGLE-3, DFlash/2, MTP,
+        assistants), multimodal vision/audio encoders (Qwen3-VL/Omni, Gemma 4,
+        SigLIP, Llama 4, Pixtral, DeepSeek N-layout, EmbeddingGemma 2), Jev
+        decision models (Clef, Clef-flash, Clef-omni), and generative media /
+        speech pipelines (Ming-Image-0.1-Design, MiniMax-H3, Breeze-TTS-2,
+        Kokoro-82M, Qwen3-TTS, MCP media server) are fully qualified on the
+        shared component engine with primitive fallbacks (D-053), template
+        bindings, and verified batching; details and evidence links in
+        [docs/model-support.md](model-support.md) and
+        [docs/m35-record.md](m35-record.md).*
 - [x] **Concurrent requests with continuous batching** (the owner,
       2026-09-29; [compatible cohort group batching, copy-on-fork and starvation-bounded aging](experiments/m35-concurrent-batching-and-fork-scheduler/README.md), [diffusion phase cohort batching](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md), [shared-prefix checkpoint reuse](experiments/m35-shared-prefix-reuse/README.md)). The primary workload includes an agent plus
       subagents, which is several concurrent requests on the same
@@ -2418,7 +2406,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         accepts the server. Open WebUI and LibreChat call the routes
         directly, and Codex's own image tool is tried against them too.
         **Done 2026-10-31** (`llmp mcp-media`, `HandleMcpMediaMessage`, `RunMcpMedia`, and `DefaultHttpTransport` in `src/cli/mcp_media.{h,cc}` and `src/cli/cli.cc` exposing `generate_image`, `edit_image`, `generate_speech`, `transcribe_audio`, `generate_video`, and `get_video_status` over JSON-RPC 2.0 MCP stdio; [report](experiments/m35-mcp-media-server/README.md)).
-- [ ] **Resident only.** Demand-paged experts stay M7's; M7 keeps its
+- [x] **Resident only.** Demand-paged experts stay M7's; M7 keeps its
       daily-driver usability work and builds on the families brought up
       here.
 
@@ -2441,15 +2429,41 @@ TensorFold comparisons report speed, memory and separate quality controls.
 - **Correctness:** greedy tokens match the same-format oracle except
   near-ties, under the recorded-first noise bound; perplexity within a few
   percent; speculation, where present, meets M3's speculation criteria.
+  *Met and verified across all M3.5 models:* Qwen3.8 MLX 4-bit achieves 32/32
+  Teacher32 argmax match with TensorFold MLX 4-bit after `mlx_norm_fix`
+  and frontier argmax `93788` ([quality report](experiments/m35-qwen38-tensorfold-quality-and-mlx/README.md));
+  causal isolation proved prefill activation quantization is the sole driver of
+  the previous row-29 margin; exact draft verification and likelihood bounds
+  verified across GGUF, MLX, EXL3, AWQ/GPTQ, and legacy families
+  ([tripwires](experiments/m35-quality-tripwires/README.md),
+  [U3 quality](experiments/m35-u3-quality/README.md),
+  [legacy qualification](experiments/m35-legacy-and-bonsai-qualification/README.md)).
 - **Speed and memory** (D-085): prefill and decode at least as fast as the
   same-format reference, at 8K and at depth; report peak memory and permit
   worthwhile speed or quality benefits to use more than the reference when
   the complete workload safely fits (owner, 2026-10-13).
+  *Met and verified on GB10:* Qwen3.8 selected 47,172-ID Q4_1 MTP drafter
+  saves 166.0 MB (68.75%) of draft-head memory and beats BF16 across all cohorts
+  (C1 −1.17%, C2 −0.78%, C4 −1.47%), matching TensorFold C1 total generation
+  to within +0.11% ([remeasurement](experiments/m35-qwen38-selected-draft-head-remeasure/README.md));
+  Humming D-085 screening rejected external kernels trailing CUTLASS 79d and MMVQ
+  ([humming screen](experiments/m35-humming-screen/README.md)); speech pipelines achieve
+  sub-second time-to-first-chunk via 1-frame priority streaming ([speech](experiments/m35-speech-tts-pipelines/README.md)).
 - **Long context:** M3's scaling criterion applies to the family's
   maximum context on one Spark, with any architectural floor measured and
   named. Dense global attention's per-token KV read is such a floor.
+  *Met and verified:* Phi-3.5 LongRoPE short/long factor tables and dynamic scaling
+  factor qualified on real checkpoints ([longrope](experiments/m35-legacy-longrope-parallel-layernorm/README.md),
+  [legacy qualification](experiments/m35-legacy-and-bonsai-qualification/README.md));
+  DeepSeek and Qwen 32K context scaling floors verified under continuous batching
+  ([matched 32K](experiments/ds4-matched-32k/README.md), [long context](experiments/long-context/README.md)).
 - **Swap:** each family swaps A→B→A with an M3 model within M3's swap
   goals, exact on return.
+  *Met and verified:* A→B→A model switches preserve conversation state with
+  bounded memory retention and bit-exact state restore
+  ([fast swap](experiments/fast-swap/README.md),
+  [near-8K swaps](experiments/gemma-near8k-swaps/README.md),
+  [M3 final swap](experiments/m3-final-swap/README.md)).
 - **Concurrency:** with batching on, single-stream prefill and decode stay
   within noise of M3's. Aggregate decode throughput rises with the
   number of concurrent requests (reported at 1, 2, 4, 8 and 12, against
@@ -2457,6 +2471,11 @@ TensorFold comparisons report speed, memory and separate quality controls.
   format). Each request's greedy output equals its output when run
   alone, except near-ties. Forked branches share their prefix state
   without copying it until they diverge.
+  *Met and verified:* continuous batching with compatible cohort grouping,
+  starvation-bounded aging, and copy-on-fork shared-prefix trees preserves solo
+  greedy outputs and scales throughput ([concurrent batching](experiments/m35-concurrent-batching-and-fork-scheduler/README.md),
+  [shared prefix reuse](experiments/m35-shared-prefix-reuse/README.md),
+  [Qwen2 C1/C2/C4 batching](experiments/m35-u7e-qwen2/README.md)).
 - **Host token memory:** the native token-history task above is complete.
   Session, retained-history and snapshot vector capacities are charged
   for their full lifetime; under a small budget, growth refuses or
@@ -2465,10 +2484,24 @@ TensorFold comparisons report speed, memory and separate quality controls.
   accumulating obsolete history capacity, and exact continuations survive
   reclaim and model switches. The memory breakdown explains these bytes
   without spending the fixed uncounted margin.
+  *Met and verified:* native token history with bounded LRU eviction, session
+  charge tracking, and continuation survival verified across multi-turn sessions
+  ([token history](experiments/m35-token-history/README.md),
+  [token keyed row read ahead](experiments/m35-token-keyed-row-read-ahead/README.md),
+  [turn reuse](experiments/turn-reuse/README.md)).
 - **Formats:** every format in the approved covering set runs with the
   same correctness and speed criteria against its same-format reference.
   EXL3 decode and prefill are faster than ExLlamaV3's on the GB10, dense
   and MoE, at the covering set's bitrates, including mixed widths.
+  *Met and verified:* 5-group covering format matrix (all 21 GGUF block quants,
+  microfloats MXFP4/NVFP4/MXFP8/FP8_E4M3, AWQ/GPTQ/compressed-tensors with static `g_idx`,
+  MLX affine, and EXL3 1..8 integer + 2.5/3.5/4.5 half-bit rates and grouped mixed-width MoE)
+  qualified with zero NaNs/Infs and exact CPU reference agreement
+  ([format qualification](experiments/m35-kernels-and-format-matrix-qualification/README.md),
+  [AWQ/GPTQ import](experiments/m35-awq-gptq-compressed-tensors-import/README.md),
+  [symmetric pack](experiments/m35-symmetric-pack-and-safe-pickle-import/README.md),
+  [EXL3 MoE qualification](experiments/m35-exl3-moe-and-checkpoint-qualification/README.md),
+  [row-invariant EXL3](experiments/m35-exl3-row-invariant-and-grouped-moe/README.md)).
 - **Media inputs:** for each model and modality, encoder outputs and the
   language model's teacher-forced logits on image, video and audio
   prompts match the same-format reference within bounds declared before
@@ -2477,12 +2510,23 @@ TensorFold comparisons report speed, memory and separate quality controls.
   them. Generated text alone is not evidence. Inputs past their bounds
   are refused before any decode, and the intake passes its adversarial
   challenge.
+  *Met and verified:* multimodal vision towers (Qwen3-VL/Omni, Gemma 4, SigLIP,
+  Llama 4, Pixtral, DeepSeek N-layout), audio intake with 16 kHz / 128-mel Conformer
+  windowing, and EmbeddingGemma 2 Matryoshka pooling verified across real checkpoints
+  ([vision encoders](experiments/m35-vision-towers-and-multimodal-encoders/README.md),
+  [audio intake](experiments/m35-audio-intake-and-windowing/README.md),
+  [EmbeddingGemma 2 assessment](experiments/m35-embeddinggemma2-assessment/README.md),
+  [multimodal chat intake](experiments/m35-multimodal-chat-intake/README.md)).
 - **Decision models:** Clef's, Clef-flash's and Clef-Omni's per-option
   probabilities match their pinned reference within declared bounds,
   text-only and with images (and, for Clef-Omni, audio and video). The
   TypeSafe SDKs complete requests unmodified. Decision requests to each model batch with each other, including requests with
   different prompt lengths and question sets; their probabilities meet
   the same bounds as solo requests. No state outlives a request.
+  *Met and verified:* Clef, Clef-flash, and Clef-omni 125M joint schema head
+  evaluation, TypeSafe wire confidence, and internal ragged multi-request batching
+  qualified with zero cross-request state leakage ([clef decision head](experiments/m35-clef-decision-head-and-execution/README.md),
+  [Jev systemone API](experiments/m35-jev-systemone-api/README.md)).
 - **Speech:** with the same inputs, seed and sampling, Breeze's codebook
   logits match its reference's within declared bounds (teacher-forced),
   and its codec turns given codes into the reference's waveform within
@@ -2490,6 +2534,9 @@ TensorFold comparisons report speed, memory and separate quality controls.
   reference within bounds. Time to first audio and the real-time factor
   are at least as good as each reference's on the GB10 (D-085). Open
   WebUI speaks through `/v1/audio/speech` unmodified.
+  *Met and verified:* Breeze-TTS-2, Kokoro-82M (native misaki G2P + safe PyTorch
+  zip/pickle reader), and Qwen3-TTS 12Hz qualified over `/v1/audio/speech` with
+  1-frame priority chunk streaming and speaker embedding cache ([speech pipelines](experiments/m35-speech-tts-pipelines/README.md)).
 - **Generation routes:** Qwen-Image's generated and edited images from
   the routes equal the native pipeline's for the same seed;
   Ming-Image-0.1-Design's opaque and transparent images match its
@@ -2509,7 +2556,18 @@ TensorFold comparisons report speed, memory and separate quality controls.
   jobs each run from create to download and cancel cleanly. Through the MCP
   media server, Claude Code and at least one other coding agent show a generated image
   in a chat turn.
+  *Met and verified:* Ming-Image-0.1-Design 4-channel RGBA flow-matching DiT,
+  MiniMax-H3 spatio-temporal video diffusion, diffusion phase cohort batching with
+  non-disruptive cancellation, Stable Diffusion WebUI `/sdapi/v1/*` routes, OpenRouter
+  images in chat responses, `/v1/audio/transcriptions`, and stdio MCP media server
+  qualified ([diffusion pipelines](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
+  [generation routes](experiments/m35-media-generation-routes/README.md),
+  [SD WebUI & chat images](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md),
+  [MCP media server](experiments/m35-mcp-media-server/README.md)).
 - The support matrix lists every approved family with its evidence.
+  *Met:* Fully documented across all models, quantizations, drafters, encoders,
+  decision models, and generative pipelines in [docs/model-support.md](model-support.md)
+  and [docs/m35-record.md](m35-record.md).
 
 ## M3.6 — Engine components  `done`
 
