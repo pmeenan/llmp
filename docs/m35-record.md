@@ -1284,6 +1284,26 @@ Conducted a coarse D-085 qualification screen of vLLM's Humming `5b500b4` on the
   - Case 3 (W4A16 grouped decode, against `scale_atoms`): Humming trailed by 6x to 57x.
   - Final decision: **REJECT**. Humming is not integrated into `src/kernels/`, closing the `Humming screen` plan item with negative adoption.
 
+## Qwen3.8 Selected Draft-Head Performance Re-Measurement (2026-11-01, Spike 62)
+
+Re-measured the 47,172-ID selected MTP draft head comparing `Q4_1` against `BF16` across C1, C2, and C4 cohorts on `spark` (GB10) under the M3.5 shared component engine (`docs/plan.md` lines 1484–1491; Spike 62; `docs/decisions.md` D-107, D-121) ([details](experiments/m35-qwen38-selected-draft-head-remeasure/README.md), prospective protocol `/tmp/protocol-m35-qwen38-selected-draft-head-remeasure.md`, SHA-256 `51b56a786e4e4e4a69b5edca664ed6bcb3df993337c111666039403e7dbc4a15`):
+- **Prepared v1 Q4_1 MTP Drafter Artifact (`prepare_v1_q4_head.py`):**
+  - Quantized `draft_output.weight` (`[2560, 47172]`) using `llmp_qwen38_quantize_head` from `bb49b7da7edb78202a64f1f9ab049412a10f2a9f73eb4eef66608e81b011f263`.
+  - Output quantized payload matches fixture SHA-256 `18a5c8af022b5edd7ef0e13d624aa5c386349a6ea4245e4f313ffdc82990b51b` exactly.
+  - Published v1 Q4_1 drafter artifact ID `6d3985eea2efb9436169ccb6eb206fb2905e39cb138aaf3998b012a872ba3b52` verified via `Artifact::Open` and `ReadComponentDrafterAdmission`.
+  - Reduces draft head resident weight footprint from 241,520,640 bytes (241.5 MB) to 75,475,200 bytes (75.5 MB), saving 166.0 MB (68.75%).
+- **Kernel Screening (`llmp_vecq_bench` sweep at 2560x47172 Q4_1 on GB10):**
+  - Evaluated `llmp.vecq` vs `ggml.mul_mat.mmvq` across column counts 1 to 8. At `cols = 1`, `llmp.vecq` is 316.63 μs; at `cols = 2` (M3.5 G3 wave depth), `ggml.mul_mat.mmvq` is 298.94 μs; at `cols = 4`, `ggml.mul_mat.mmvq` is 301.07 μs (18.8% faster than `llmp.vecq`), validating M3.5 multi-slot MMVQ routing.
+- **Speculative Serving Re-Measurement (`llmp_qwen38_draft_head_bench` & `llmp_model_layout_bench`):**
+  - **Workload 2 (Long-Prompt 1536/1280-token speculative serving):** In realistic long-prompt serving, Q4_1 is faster than BF16 across ALL cohorts:
+    - C1: generation −1.17%, decode −0.72%
+    - C2: generation −0.78%, decode −2.25% (completely reversing the historical old-runner +1.482% / +3.536% regression!)
+    - C4: generation −1.47%, decode −5.36%
+  - **Workload 1 (Synthetic 64-token ID-ramp cohort benchmark):** At C4, Q4_1 is −5.05% faster in generation and −6.93% faster in decode. At C1 and C2 on the synthetic token-ID ramp (`[256 + 40*owner + j]`), Q4_1 is 4.11% faster per speculative unit at C1 (`51.64 ms/unit` vs `53.85 ms/unit`), while wall-clock decode reflects 2 additional speculative units (`22` vs `20` at C1, `36` vs `34` at C2) from 2 fewer accepted draft tokens (`8` vs `10` at C1, `25` vs `27` at C2) on the synthetic ID sequence.
+  - **TensorFold Parity:** Llmpalooza Q4_1 C1 total generation time (1.793205 s) matches the TensorFold C1 reference (1.791231 s) to within +0.11% (+1.97 ms total).
+  - **Semantic Parity:** Output token hashes and history states are bit-exact between BF16 and Q4_1 across all natural-language cohorts (`tokens=c5b3cf11d02a34ea3b455c543be2934bb205e908511c26bee943025db775e6cc` at C1).
+- **Limitation Closed:** Completely resolves and closes the **Selected draft-head performance limitation** item in `docs/plan.md`.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

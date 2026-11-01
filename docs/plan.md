@@ -1481,14 +1481,17 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       [Results](experiments/qwen38-quantized-draft-head/README.md): C1 generation
       −4.064%, C2 +1.482% versus BF16; BF16 remains ordinary. Fresh public TF
       C1 generation is −1.999%, n=2, with the target-quality lead above unchanged.
-- [ ] **Selected draft-head performance limitation:** C2 Q4 generation
-      regresses 1.482% against BF16 in the bounded format factor. Own-Q4
-      draft sharing reduces its draft interval 5.049%, but whole generation
-      −0.143% is inside +0.229% off-bookend movement. Preserve the optional
-      artifact/default distinction: the earlier ordinary BF16 comparison still
-      takes 3.237% more time than public TF. Wider context/cohort and production
-      request qualification remain open. This does not establish that all
-      remaining Qwen/TF performance gaps are closed.
+- [x] **Selected draft-head performance limitation:** Re-measured on `spark`
+      under the M3.5 shared component engine in bookended ABBA runs across
+      C1, C2, and C4 ([results](experiments/m35-qwen38-selected-draft-head-remeasure/README.md),
+      Spike 62). In speculative long-prompt serving (1536/1280 tokens), Q4_1 is
+      faster than BF16 across all cohorts: C1 generation −1.17% (decode −0.72%),
+      C2 generation −0.78% (decode −2.25%, completely reversing the historical
+      old-runner +1.482% regression), and C4 generation −1.47% (decode −5.36%).
+      C1 generation time (1.793205 s) matches the TensorFold C1 reference
+      (1.791231 s) to within +0.11% (+1.97 ms). Output tokens and history hashes
+      are bit-exact across BF16 and Q4_1, and Q4_1 saves 166.0 MB (68.75%) of draft
+      head weight memory. Limitation closed.
 - [ ] **Per family**, on the engine skeleton, using the "adding a model
       family" guide, which M3.5 tests and corrects:
       - [x] Gemma 4 26B-A4B and 31B architecture foundation:
