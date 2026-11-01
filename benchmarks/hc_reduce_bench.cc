@@ -26,12 +26,12 @@
 #include "execution/registry.h"
 #include "ggml.h"
 #include "kernels/ggml/hc_norm.h"
-#include "kernels/ggml/weighted_reduce.h"
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/tensors.h"
+#include "kernels/ggml/weighted_reduce.h"
 #include "providers/cuda/cuda_device_execution.h"
 
 namespace {

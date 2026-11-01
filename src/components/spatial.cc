@@ -345,7 +345,7 @@ std::expected<std::uint64_t, std::string> MetadataBound(
         return std::unexpected("spatial component metadata exceeds its bound");
       const auto* def = Find(ref.kind, ref.version);
       const auto max_nodes = def != nullptr ? MaxSpatialNodes(*def) : 0U;
-      if (def == nullptr || !StatelessRef(*def, ref) || def->roles.size() > 16 || max_nodes == 0 ||
+      if (def == nullptr || !StatelessRef(*def, ref) || def->roles.size() > 32 || max_nodes == 0 ||
           max_nodes > 64)
         return std::unexpected("a component has no bounded stateless spatial fragment");
       primitive_count += max_nodes;
@@ -796,7 +796,7 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
       const auto link =
           options.links.empty() ? SpatialLink{static_cast<std::uint16_t>(j), {}} : options.links[j];
       builder.SetComponent(instance->index);
-      std::array<ir::TensorId, 16> selected{};
+      std::array<ir::TensorId, 32> selected{};
       for (const auto& role : roles)
         if (role.component == instance->index) selected.at(role.role) = role.tensor;
       const auto& source = link.input_port ? ports[*link.input_port] : produced[link.input];

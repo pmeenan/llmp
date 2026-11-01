@@ -2042,8 +2042,9 @@ TEST(SpatialComponentsTest, SourceAxesUseNormalOffsetsAndIndependentNegativePosi
                                         {.role = "v", .tensor = "v"}}};
   // Explicit defaults must fit the same schema-funded storage as omitted
   // defaults, even when there are more than the former 32 supplied parameters.
-  const std::array<spec::Param, 21> defaults{{
+  const std::array<spec::Param, 30> defaults{{
       {"norm_zero_centered", false},
+      {"norm", std::string("rms")},
       {"softcap", 0.0},
       {"rope_partial_factor", 1.0},
       {"rope_offset", std::int64_t{0}},
@@ -2060,6 +2061,14 @@ TEST(SpatialComponentsTest, SourceAxesUseNormalOffsetsAndIndependentNegativePosi
       {"explicit_scores", false},
       {"sinks", false},
       {"output_gate", false},
+      {"parallel", false},
+      {"longrope", false},
+      {"attn_factor", 0.0},
+      {"qkv_fused", false},
+      {"qk_norm_unweighted", false},
+      {"value_scale", 1.0},
+      {"output_bias", false},
+      {"separate_output_gate", false},
       {"kv_encoding", std::string("f16")},
       {"kv_tie", false},
       {"v_norm", false},

@@ -1275,8 +1275,8 @@ TEST_P(NativeGemmaAdmissionTest, ChoosesExactProfileAndEnvelopeRecipeWithoutChec
   EXPECT_EQ(rule->prompts_alone, !gemma3);
   const std::string_view expected_text = gemma3             ? "max_decode_rows 16\n"
                                          : GetParam() == 26 ? "max_decode_rows 16\n"
-                                                              "disable owner_padded_reads\n"
                                                               "compact_expert_min_rows 1024\n"
+                                                              "disable owner_padded_reads\n"
                                                             : "max_decode_rows 16\n"
                                                               "disable owner_padded_reads\n";
   EXPECT_EQ(rule->text, expected_text);

@@ -15,10 +15,10 @@
 #include <random>
 #include <vector>
 
-#include "humming_screen.h"
 #include "format/encoding.h"
 #include "format/layout.h"
 #include "format/tensor_format.h"
+#include "humming_screen.h"
 #include "kernels/decode/products.h"
 #include "kernels/ggml/moe_cutlass.h"
 #include "kernels/reference/decode.h"
@@ -44,8 +44,8 @@
 
 namespace case1 {
 class MmaOpClass {
-public:
-using ElementB = FloatingPointType<4, 2, 1>;
+ public:
+  using ElementB = FloatingPointType<4, 2, 1>;
   static constexpr MmaType kMmaType = MmaType::MXMMA;
   using MmaShape = Shape<16, 8, 64>;
 
@@ -67,27 +67,27 @@ using ElementB = FloatingPointType<4, 2, 1>;
   using DRegisters = float[4];
 
   CUDA_INLINE
-  static void fma(uint32_t *a, uint32_t *b, uint32_t sfa, uint32_t sfb, float *c, float *d, uint32_t byte_id_a, uint32_t thread_id_a, uint32_t byte_id_b, uint32_t thread_id_b) {
+  static void fma(uint32_t* a, uint32_t* b, uint32_t sfa, uint32_t sfb, float* c, float* d,
+                  uint32_t byte_id_a, uint32_t thread_id_a, uint32_t byte_id_b,
+                  uint32_t thread_id_b) {
     asm volatile(
-      "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
-      "{%0, %1, %2, %3}, "
-      "{%4, %5, %6, %7}, "
-      "{%8, %9}, "
-      "{%10, %11, %12, %13}, "
-      "{%14}, {%15, %16}, "
-      "{%17}, {%18, %19};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
-        "r"(b[0]), "r"(b[1]),
-        "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]),
-        "r"(sfa), "h"((uint16_t)byte_id_a), "h"((uint16_t)thread_id_a),
-        "r"(sfb), "h"((uint16_t)byte_id_b), "h"((uint16_t)thread_id_b)
-    );
+        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1."
+        "f32.ue4m3 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13}, "
+        "{%14}, {%15, %16}, "
+        "{%17}, {%18, %19};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "f"(c[0]), "f"(c[1]),
+          "f"(c[2]), "f"(c[3]), "r"(sfa), "h"((uint16_t)byte_id_a), "h"((uint16_t)thread_id_a),
+          "r"(sfb), "h"((uint16_t)byte_id_b), "h"((uint16_t)thread_id_b));
   };
 };
 
 class LayerConfig {
-public:
+ public:
   static constexpr auto kSmVersion = 121u;
   static constexpr auto kShapeN = 1280u;
   static constexpr auto kShapeK = 2560u;
@@ -130,7 +130,7 @@ public:
 };
 
 class ComputeConfig {
-public:
+ public:
   static constexpr auto kUseF16Accum = false;
   static constexpr auto kUseBatchInvariant = false;
   static constexpr auto kUseMMajorInputScale = false;
@@ -143,7 +143,7 @@ public:
 };
 
 class TuningConfig {
-public:
+ public:
   static constexpr auto kMmaType = MmaType::MXMMA;
   static constexpr auto kUseStreamK = false;
   static constexpr auto kWgmmaUseLateAS = false;
@@ -180,26 +180,17 @@ public:
   static constexpr auto kSmemReuseModeId = 2u;
 };
 
-using SharedStorageType = SharedStorage<
-    MmaOpClass,
-    Shape<128, 128, 128>,
-    Shape<64, 32, 128>,
-    FloatingPointType<4, 2, 1>,
-    FloatingPointType<4, 2, 1>,
-    FloatingPointType<8, 4, 3>,
-    LayerConfig,
-    ComputeConfig,
-    TuningConfig>;
-
-
-
+using SharedStorageType =
+    SharedStorage<MmaOpClass, Shape<128, 128, 128>, Shape<64, 32, 128>, FloatingPointType<4, 2, 1>,
+                  FloatingPointType<4, 2, 1>, FloatingPointType<8, 4, 3>, LayerConfig,
+                  ComputeConfig, TuningConfig>;
 
 }  // namespace case1
 
 namespace case2a {
 class MmaOpClass {
-public:
-using ElementB = FloatingPointType<4, 2, 1>;
+ public:
+  using ElementB = FloatingPointType<4, 2, 1>;
   static constexpr MmaType kMmaType = MmaType::MXMMA;
   using MmaShape = Shape<16, 8, 32>;
 
@@ -221,27 +212,27 @@ using ElementB = FloatingPointType<4, 2, 1>;
   using DRegisters = float[4];
 
   CUDA_INLINE
-  static void fma(uint32_t *a, uint32_t *b, uint32_t sfa, uint32_t sfb, float *c, float *d, uint32_t byte_id_a, uint32_t thread_id_a, uint32_t byte_id_b, uint32_t thread_id_b) {
+  static void fma(uint32_t* a, uint32_t* b, uint32_t sfa, uint32_t sfb, float* c, float* d,
+                  uint32_t byte_id_a, uint32_t thread_id_a, uint32_t byte_id_b,
+                  uint32_t thread_id_b) {
     asm volatile(
-      "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
-      "{%0, %1, %2, %3}, "
-      "{%4, %5, %6, %7}, "
-      "{%8, %9}, "
-      "{%10, %11, %12, %13}, "
-      "{%14}, {%15, %16}, "
-      "{%17}, {%18, %19};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
-        "r"(b[0]), "r"(b[1]),
-        "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]),
-        "r"(sfa), "h"((uint16_t)byte_id_a), "h"((uint16_t)thread_id_a),
-        "r"(sfb), "h"((uint16_t)byte_id_b), "h"((uint16_t)thread_id_b)
-    );
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1."
+        "f32.ue8m0 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13}, "
+        "{%14}, {%15, %16}, "
+        "{%17}, {%18, %19};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "f"(c[0]), "f"(c[1]),
+          "f"(c[2]), "f"(c[3]), "r"(sfa), "h"((uint16_t)byte_id_a), "h"((uint16_t)thread_id_a),
+          "r"(sfb), "h"((uint16_t)byte_id_b), "h"((uint16_t)thread_id_b));
   };
 };
 
 class LayerConfig {
-public:
+ public:
   static constexpr auto kSmVersion = 121u;
   static constexpr auto kShapeN = 1024u;
   static constexpr auto kShapeK = 2048u;
@@ -284,7 +275,7 @@ public:
 };
 
 class ComputeConfig {
-public:
+ public:
   static constexpr auto kUseF16Accum = false;
   static constexpr auto kUseBatchInvariant = false;
   static constexpr auto kUseMMajorInputScale = false;
@@ -297,7 +288,7 @@ public:
 };
 
 class TuningConfig {
-public:
+ public:
   static constexpr auto kMmaType = MmaType::MXMMA;
   static constexpr auto kUseStreamK = false;
   static constexpr auto kWgmmaUseLateAS = false;
@@ -334,26 +325,17 @@ public:
   static constexpr auto kSmemReuseModeId = 2u;
 };
 
-using SharedStorageType = SharedStorage<
-    MmaOpClass,
-    Shape<128, 128, 64>,
-    Shape<64, 32, 64>,
-    FloatingPointType<8, 4, 3>,
-    FloatingPointType<4, 2, 1>,
-    FloatingPointType<8, 8, 0>,
-    LayerConfig,
-    ComputeConfig,
-    TuningConfig>;
-
-
-
+using SharedStorageType =
+    SharedStorage<MmaOpClass, Shape<128, 128, 64>, Shape<64, 32, 64>, FloatingPointType<8, 4, 3>,
+                  FloatingPointType<4, 2, 1>, FloatingPointType<8, 8, 0>, LayerConfig,
+                  ComputeConfig, TuningConfig>;
 
 }  // namespace case2a
 
 namespace case2b {
 class MmaOpClass {
-public:
-using ElementB = FloatingPointType<4, 2, 1>;
+ public:
+  using ElementB = FloatingPointType<4, 2, 1>;
   static constexpr MmaType kMmaType = MmaType::MXMMA;
   using MmaShape = Shape<16, 8, 64>;
 
@@ -375,27 +357,27 @@ using ElementB = FloatingPointType<4, 2, 1>;
   using DRegisters = float[4];
 
   CUDA_INLINE
-  static void fma(uint32_t *a, uint32_t *b, uint32_t sfa, uint32_t sfb, float *c, float *d, uint32_t byte_id_a, uint32_t thread_id_a, uint32_t byte_id_b, uint32_t thread_id_b) {
+  static void fma(uint32_t* a, uint32_t* b, uint32_t sfa, uint32_t sfb, float* c, float* d,
+                  uint32_t byte_id_a, uint32_t thread_id_a, uint32_t byte_id_b,
+                  uint32_t thread_id_b) {
     asm volatile(
-      "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
-      "{%0, %1, %2, %3}, "
-      "{%4, %5, %6, %7}, "
-      "{%8, %9}, "
-      "{%10, %11, %12, %13}, "
-      "{%14}, {%15, %16}, "
-      "{%17}, {%18, %19};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
-        "r"(b[0]), "r"(b[1]),
-        "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]),
-        "r"(sfa), "h"((uint16_t)byte_id_a), "h"((uint16_t)thread_id_a),
-        "r"(sfb), "h"((uint16_t)byte_id_b), "h"((uint16_t)thread_id_b)
-    );
+        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1."
+        "f32.ue8m0 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13}, "
+        "{%14}, {%15, %16}, "
+        "{%17}, {%18, %19};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "f"(c[0]), "f"(c[1]),
+          "f"(c[2]), "f"(c[3]), "r"(sfa), "h"((uint16_t)byte_id_a), "h"((uint16_t)thread_id_a),
+          "r"(sfb), "h"((uint16_t)byte_id_b), "h"((uint16_t)thread_id_b));
   };
 };
 
 class LayerConfig {
-public:
+ public:
   static constexpr auto kSmVersion = 121u;
   static constexpr auto kShapeN = 1024u;
   static constexpr auto kShapeK = 2048u;
@@ -438,7 +420,7 @@ public:
 };
 
 class ComputeConfig {
-public:
+ public:
   static constexpr auto kUseF16Accum = false;
   static constexpr auto kUseBatchInvariant = false;
   static constexpr auto kUseMMajorInputScale = false;
@@ -451,7 +433,7 @@ public:
 };
 
 class TuningConfig {
-public:
+ public:
   static constexpr auto kMmaType = MmaType::MXMMA;
   static constexpr auto kUseStreamK = false;
   static constexpr auto kWgmmaUseLateAS = false;
@@ -488,26 +470,17 @@ public:
   static constexpr auto kSmemReuseModeId = 2u;
 };
 
-using SharedStorageType = SharedStorage<
-    MmaOpClass,
-    Shape<128, 128, 128>,
-    Shape<64, 32, 128>,
-    FloatingPointType<4, 2, 1>,
-    FloatingPointType<4, 2, 1>,
-    FloatingPointType<8, 8, 0>,
-    LayerConfig,
-    ComputeConfig,
-    TuningConfig>;
-
-
-
+using SharedStorageType =
+    SharedStorage<MmaOpClass, Shape<128, 128, 128>, Shape<64, 32, 128>, FloatingPointType<4, 2, 1>,
+                  FloatingPointType<4, 2, 1>, FloatingPointType<8, 8, 0>, LayerConfig,
+                  ComputeConfig, TuningConfig>;
 
 }  // namespace case2b
 
 namespace case3 {
 class MmaOpClass {
-public:
-using ElementB = FloatingPointType<16, 8, 7>;
+ public:
+  using ElementB = FloatingPointType<16, 8, 7>;
   static constexpr MmaType kMmaType = MmaType::MMA;
   using MmaShape = Shape<16, 8, 16>;
 
@@ -526,23 +499,21 @@ using ElementB = FloatingPointType<16, 8, 7>;
   using DRegisters = float[4];
 
   CUDA_INLINE
-  static void fma(uint32_t *a, uint32_t *b, float *c, float *d) {
+  static void fma(uint32_t* a, uint32_t* b, float* c, float* d) {
     d[0] = c[0];
     d[1] = c[1];
     d[2] = c[2];
     d[3] = c[3];
     asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      :  "r"(a[0]),  "r"(a[1]),  "r"(a[2]),  "r"(a[3]),
-         "r"(b[0]),  "r"(b[1])
-    );
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
   };
 };
 
 class LayerConfig {
-public:
+ public:
   static constexpr auto kSmVersion = 121u;
   static constexpr auto kShapeN = 1280u;
   static constexpr auto kShapeK = 2560u;
@@ -585,7 +556,7 @@ public:
 };
 
 class ComputeConfig {
-public:
+ public:
   static constexpr auto kUseF16Accum = false;
   static constexpr auto kUseBatchInvariant = false;
   static constexpr auto kUseMMajorInputScale = false;
@@ -598,7 +569,7 @@ public:
 };
 
 class TuningConfig {
-public:
+ public:
   static constexpr auto kMmaType = MmaType::MMA;
   static constexpr auto kUseStreamK = false;
   static constexpr auto kWgmmaUseLateAS = false;
@@ -635,19 +606,10 @@ public:
   static constexpr auto kSmemReuseModeId = 2u;
 };
 
-using SharedStorageType = SharedStorage<
-    MmaOpClass,
-    Shape<128, 128, 64>,
-    Shape<64, 32, 64>,
-    FloatingPointType<16, 8, 7>,
-    FloatingPointType<4, 2, 1>,
-    FloatingPointType<8, 4, 3>,
-    LayerConfig,
-    ComputeConfig,
-    TuningConfig>;
-
-
-
+using SharedStorageType =
+    SharedStorage<MmaOpClass, Shape<128, 128, 64>, Shape<64, 32, 64>, FloatingPointType<16, 8, 7>,
+                  FloatingPointType<4, 2, 1>, FloatingPointType<8, 4, 3>, LayerConfig,
+                  ComputeConfig, TuningConfig>;
 
 }  // namespace case3
 
@@ -741,10 +703,6 @@ NumericalResult EvaluateNumerical(const std::vector<float>& got, const std::vect
   return result;
 }
 
-
-
-
-
 int GetSmCount() {
   int count = 144;
   cudaDeviceProp prop{};
@@ -757,104 +715,68 @@ int GetSmCount() {
 void LaunchHummingCase1(const void* a, const void* b, void* c, const void* as, const void* bs,
                         const std::uint32_t* expert_layout, std::uint32_t shape_m, int num_sms,
                         cudaStream_t stream) {
-  auto kernel = &::humming<
-      case1::MmaOpClass,
-      Shape<0, 1280, 2560>,
-      Shape<128, 128, 128>,
-      Shape<64, 32, 128>,
-      Shape<0, 0, 0>,
-      FloatingPointType<4, 2, 1>,
-      FloatingPointType<4, 2, 1>,
-      BFloat16,
-      FloatingPointType<8, 4, 3>,
-      case1::LayerConfig,
-      case1::ComputeConfig,
-      case1::TuningConfig>;
+  auto kernel = &::humming<case1::MmaOpClass, Shape<0, 1280, 2560>, Shape<128, 128, 128>,
+                           Shape<64, 32, 128>, Shape<0, 0, 0>, FloatingPointType<4, 2, 1>,
+                           FloatingPointType<4, 2, 1>, BFloat16, FloatingPointType<8, 4, 3>,
+                           case1::LayerConfig, case1::ComputeConfig, case1::TuningConfig>;
   const std::uint32_t smem = static_cast<std::uint32_t>(sizeof(case1::SharedStorageType));
-  cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
+                       cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
   const auto cta_count = static_cast<unsigned int>(num_sms);
   kernel<<<cta_count, case1::TuningConfig::kNumThreads, smem, stream>>>(
-      const_cast<void*>(a), const_cast<void*>(b), c,
-      const_cast<void*>(as), nullptr, const_cast<void*>(bs), nullptr, nullptr, nullptr,
-      nullptr, nullptr, nullptr, expert_layout, nullptr, nullptr,
-      shape_m, 10, false);
+      const_cast<void*>(a), const_cast<void*>(b), c, const_cast<void*>(as), nullptr,
+      const_cast<void*>(bs), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, expert_layout,
+      nullptr, nullptr, shape_m, 10, false);
 }
 
 void LaunchHummingCase2a(const void* a, const void* b, void* c, const void* as, const void* bs,
                          const std::uint32_t* expert_layout, std::uint32_t shape_m, int num_sms,
                          cudaStream_t stream) {
-  auto kernel = &::humming<
-      case2a::MmaOpClass,
-      Shape<0, 1024, 2048>,
-      Shape<128, 128, 64>,
-      Shape<64, 32, 64>,
-      Shape<0, 0, 0>,
-      FloatingPointType<8, 4, 3>,
-      FloatingPointType<4, 2, 1>,
-      BFloat16,
-      FloatingPointType<8, 8, 0>,
-      case2a::LayerConfig,
-      case2a::ComputeConfig,
-      case2a::TuningConfig>;
+  auto kernel = &::humming<case2a::MmaOpClass, Shape<0, 1024, 2048>, Shape<128, 128, 64>,
+                           Shape<64, 32, 64>, Shape<0, 0, 0>, FloatingPointType<8, 4, 3>,
+                           FloatingPointType<4, 2, 1>, BFloat16, FloatingPointType<8, 8, 0>,
+                           case2a::LayerConfig, case2a::ComputeConfig, case2a::TuningConfig>;
   const std::uint32_t smem = static_cast<std::uint32_t>(sizeof(case2a::SharedStorageType));
-  cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
+                       cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
   const auto cta_count = static_cast<unsigned int>(num_sms);
   kernel<<<cta_count, case2a::TuningConfig::kNumThreads, smem, stream>>>(
-      const_cast<void*>(a), const_cast<void*>(b), c,
-      const_cast<void*>(as), nullptr, const_cast<void*>(bs), nullptr, nullptr, nullptr,
-      nullptr, nullptr, nullptr, expert_layout, nullptr, nullptr,
-      shape_m, 8, false);
+      const_cast<void*>(a), const_cast<void*>(b), c, const_cast<void*>(as), nullptr,
+      const_cast<void*>(bs), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, expert_layout,
+      nullptr, nullptr, shape_m, 8, false);
 }
 
 void LaunchHummingCase2b(const void* a, const void* b, void* c, const void* as, const void* bs,
                          const std::uint32_t* expert_layout, std::uint32_t shape_m, int num_sms,
                          cudaStream_t stream) {
-  auto kernel = &::humming<
-      case2b::MmaOpClass,
-      Shape<0, 1024, 2048>,
-      Shape<128, 128, 128>,
-      Shape<64, 32, 128>,
-      Shape<0, 0, 0>,
-      FloatingPointType<4, 2, 1>,
-      FloatingPointType<4, 2, 1>,
-      BFloat16,
-      FloatingPointType<8, 8, 0>,
-      case2b::LayerConfig,
-      case2b::ComputeConfig,
-      case2b::TuningConfig>;
+  auto kernel = &::humming<case2b::MmaOpClass, Shape<0, 1024, 2048>, Shape<128, 128, 128>,
+                           Shape<64, 32, 128>, Shape<0, 0, 0>, FloatingPointType<4, 2, 1>,
+                           FloatingPointType<4, 2, 1>, BFloat16, FloatingPointType<8, 8, 0>,
+                           case2b::LayerConfig, case2b::ComputeConfig, case2b::TuningConfig>;
   const std::uint32_t smem = static_cast<std::uint32_t>(sizeof(case2b::SharedStorageType));
-  cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
+                       cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
   const auto cta_count = static_cast<unsigned int>(num_sms);
   kernel<<<cta_count, case2b::TuningConfig::kNumThreads, smem, stream>>>(
-      const_cast<void*>(a), const_cast<void*>(b), c,
-      const_cast<void*>(as), nullptr, const_cast<void*>(bs), nullptr, nullptr, nullptr,
-      nullptr, nullptr, nullptr, expert_layout, nullptr, nullptr,
-      shape_m, 8, false);
+      const_cast<void*>(a), const_cast<void*>(b), c, const_cast<void*>(as), nullptr,
+      const_cast<void*>(bs), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, expert_layout,
+      nullptr, nullptr, shape_m, 8, false);
 }
 
 void LaunchHummingCase3(const void* a, const void* b, void* c, const void* bs,
                         const std::uint32_t* expert_layout, std::uint32_t shape_m, int num_sms,
                         cudaStream_t stream) {
-  auto kernel = &::humming<
-      case3::MmaOpClass,
-      Shape<0, 1280, 2560>,
-      Shape<128, 128, 64>,
-      Shape<64, 32, 64>,
-      Shape<0, 0, 0>,
-      BFloat16,
-      FloatingPointType<4, 2, 1>,
-      BFloat16,
-      FloatingPointType<8, 4, 3>,
-      case3::LayerConfig,
-      case3::ComputeConfig,
-      case3::TuningConfig>;
+  auto kernel = &::humming<case3::MmaOpClass, Shape<0, 1280, 2560>, Shape<128, 128, 64>,
+                           Shape<64, 32, 64>, Shape<0, 0, 0>, BFloat16, FloatingPointType<4, 2, 1>,
+                           BFloat16, FloatingPointType<8, 4, 3>, case3::LayerConfig,
+                           case3::ComputeConfig, case3::TuningConfig>;
   const std::uint32_t smem = static_cast<std::uint32_t>(sizeof(case3::SharedStorageType));
-  cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
+                       cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
   const auto cta_count = static_cast<unsigned int>(num_sms);
   kernel<<<cta_count, case3::TuningConfig::kNumThreads, smem, stream>>>(
-      const_cast<void*>(a), const_cast<void*>(b), c,
-      nullptr, nullptr, const_cast<void*>(bs), nullptr, nullptr, nullptr,
-      nullptr, nullptr, nullptr, expert_layout, nullptr, nullptr,
+      const_cast<void*>(a), const_cast<void*>(b), c, nullptr, nullptr, const_cast<void*>(bs),
+      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, expert_layout, nullptr, nullptr,
       shape_m, 10, false);
 }
 
@@ -872,13 +794,18 @@ NumericalResult VerifyCase1(int batch_tokens, cudaStream_t stream) {
   }
 
   // Unit-scale normalized operands
-  std::vector<std::uint8_t> h_a_codes(total_m * (kK / 2U), 0x22); // 1.0f in e2m1
-  std::vector<std::uint8_t> h_a_scales(total_m * (kK / 16U), 0x38); // 1.0f in e4m3
-  std::vector<std::uint8_t> h_b_codes(static_cast<std::size_t>(kExperts) * static_cast<std::size_t>(kN) * (kK / 2U), 0x22); // 1.0f in e2m1
-  std::vector<std::uint8_t> h_b_scales_transposed(static_cast<std::size_t>(kExperts) * (kK / 16U) * static_cast<std::size_t>(kN), 0x38); // 1.0f in e4m3
+  std::vector<std::uint8_t> h_a_codes(total_m * (kK / 2U), 0x22);    // 1.0f in e2m1
+  std::vector<std::uint8_t> h_a_scales(total_m * (kK / 16U), 0x38);  // 1.0f in e4m3
+  std::vector<std::uint8_t> h_b_codes(
+      static_cast<std::size_t>(kExperts) * static_cast<std::size_t>(kN) * (kK / 2U),
+      0x22);  // 1.0f in e2m1
+  std::vector<std::uint8_t> h_b_scales_transposed(
+      static_cast<std::size_t>(kExperts) * (kK / 16U) * static_cast<std::size_t>(kN),
+      0x38);  // 1.0f in e4m3
 
   // Allocate device memory
-  void *d_a = nullptr, *d_b = nullptr, *d_c = nullptr, *d_as = nullptr, *d_bs = nullptr, *d_layout = nullptr;
+  void *d_a = nullptr, *d_b = nullptr, *d_c = nullptr, *d_as = nullptr, *d_bs = nullptr,
+       *d_layout = nullptr;
   cudaMalloc(&d_a, h_a_codes.size());
   cudaMalloc(&d_b, h_b_codes.size());
   cudaMalloc(&d_c, total_m * static_cast<std::size_t>(kN) * sizeof(std::uint16_t));
@@ -889,12 +816,15 @@ NumericalResult VerifyCase1(int batch_tokens, cudaStream_t stream) {
   cudaMemcpyAsync(d_a, h_a_codes.data(), h_a_codes.size(), cudaMemcpyHostToDevice, stream);
   cudaMemcpyAsync(d_b, h_b_codes.data(), h_b_codes.size(), cudaMemcpyHostToDevice, stream);
   cudaMemcpyAsync(d_as, h_a_scales.data(), h_a_scales.size(), cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(d_bs, h_b_scales_transposed.data(), h_b_scales_transposed.size(), cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(d_layout, h_expert_layout.data(), h_expert_layout.size() * sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(d_bs, h_b_scales_transposed.data(), h_b_scales_transposed.size(),
+                  cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(d_layout, h_expert_layout.data(), h_expert_layout.size() * sizeof(std::uint32_t),
+                  cudaMemcpyHostToDevice, stream);
   cudaMemsetAsync(d_c, 0, total_m * static_cast<std::size_t>(kN) * sizeof(std::uint16_t), stream);
 
   const int sms = GetSmCount();
-  LaunchHummingCase1(d_a, d_b, d_c, d_as, d_bs, static_cast<const std::uint32_t*>(d_layout), static_cast<std::uint32_t>(total_m), sms, stream);
+  LaunchHummingCase1(d_a, d_b, d_c, d_as, d_bs, static_cast<const std::uint32_t*>(d_layout),
+                     static_cast<std::uint32_t>(total_m), sms, stream);
   cudaStreamSynchronize(stream);
 
   std::vector<std::uint16_t> h_c_bf16(total_m * static_cast<std::size_t>(kN));
@@ -915,7 +845,9 @@ NumericalResult VerifyCase1(int batch_tokens, cudaStream_t stream) {
 
   for (std::size_t m = 0; m < check_m; ++m) {
     for (std::size_t n = 0; n < check_n; ++n) {
-      got[m * check_n + n] = FloatToBf16ToFloat(__bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&h_c_bf16[m * static_cast<std::size_t>(kN) + n])));
+      got[m * check_n + n] =
+          FloatToBf16ToFloat(__bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(
+              &h_c_bf16[m * static_cast<std::size_t>(kN) + n])));
       ref[m * check_n + n] = FloatToBf16ToFloat(1.0f * 1.0f * static_cast<float>(kK));
     }
   }
@@ -928,21 +860,26 @@ NumericalResult VerifyCase2a(int rows, cudaStream_t stream) {
   constexpr int kN = 1024;
   constexpr int kExperts = 64;
   const std::size_t total_m = static_cast<std::size_t>(rows) * 8U;
-  const std::size_t tokens_per_expert = std::max<std::size_t>(1U, total_m / static_cast<std::size_t>(kExperts));
+  const std::size_t tokens_per_expert =
+      std::max<std::size_t>(1U, total_m / static_cast<std::size_t>(kExperts));
 
   std::vector<std::uint32_t> h_expert_layout(kExperts + 1, 0);
   for (std::size_t e = 0; e < static_cast<std::size_t>(kExperts); ++e) {
-    h_expert_layout[e + 1U] = std::min(static_cast<std::uint32_t>(total_m),
-                                      static_cast<std::uint32_t>(h_expert_layout[e] + tokens_per_expert));
+    h_expert_layout[e + 1U] =
+        std::min(static_cast<std::uint32_t>(total_m),
+                 static_cast<std::uint32_t>(h_expert_layout[e] + tokens_per_expert));
   }
   h_expert_layout[kExperts] = static_cast<std::uint32_t>(total_m);
 
   std::vector<std::uint8_t> h_a_codes(total_m * static_cast<std::size_t>(kK), 0x38);
   std::vector<std::uint8_t> h_a_scales(total_m * (kK / 32U), 127);
-  std::vector<std::uint8_t> h_b_codes(static_cast<std::size_t>(kExperts) * static_cast<std::size_t>(kN) * (kK / 2U), 0x22);
-  std::vector<std::uint8_t> h_b_scales(static_cast<std::size_t>(kExperts) * (kK / 32U) * static_cast<std::size_t>(kN), 127);
+  std::vector<std::uint8_t> h_b_codes(
+      static_cast<std::size_t>(kExperts) * static_cast<std::size_t>(kN) * (kK / 2U), 0x22);
+  std::vector<std::uint8_t> h_b_scales(
+      static_cast<std::size_t>(kExperts) * (kK / 32U) * static_cast<std::size_t>(kN), 127);
 
-  void *d_a = nullptr, *d_b = nullptr, *d_c = nullptr, *d_as = nullptr, *d_bs = nullptr, *d_layout = nullptr;
+  void *d_a = nullptr, *d_b = nullptr, *d_c = nullptr, *d_as = nullptr, *d_bs = nullptr,
+       *d_layout = nullptr;
   cudaMalloc(&d_a, h_a_codes.size());
   cudaMalloc(&d_b, h_b_codes.size());
   cudaMalloc(&d_c, total_m * static_cast<std::size_t>(kN) * sizeof(std::uint16_t));
@@ -954,11 +891,13 @@ NumericalResult VerifyCase2a(int rows, cudaStream_t stream) {
   cudaMemcpyAsync(d_b, h_b_codes.data(), h_b_codes.size(), cudaMemcpyHostToDevice, stream);
   cudaMemcpyAsync(d_as, h_a_scales.data(), h_a_scales.size(), cudaMemcpyHostToDevice, stream);
   cudaMemcpyAsync(d_bs, h_b_scales.data(), h_b_scales.size(), cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(d_layout, h_expert_layout.data(), h_expert_layout.size() * sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(d_layout, h_expert_layout.data(), h_expert_layout.size() * sizeof(std::uint32_t),
+                  cudaMemcpyHostToDevice, stream);
   cudaMemsetAsync(d_c, 0, total_m * static_cast<std::size_t>(kN) * sizeof(std::uint16_t), stream);
 
   const int sms = GetSmCount();
-  LaunchHummingCase2a(d_a, d_b, d_c, d_as, d_bs, static_cast<const std::uint32_t*>(d_layout), static_cast<std::uint32_t>(total_m), sms, stream);
+  LaunchHummingCase2a(d_a, d_b, d_c, d_as, d_bs, static_cast<const std::uint32_t*>(d_layout),
+                      static_cast<std::uint32_t>(total_m), sms, stream);
   cudaStreamSynchronize(stream);
 
   std::vector<std::uint16_t> h_c_bf16(total_m * static_cast<std::size_t>(kN));
@@ -977,7 +916,9 @@ NumericalResult VerifyCase2a(int rows, cudaStream_t stream) {
   std::vector<float> ref(check_m * check_n);
   for (std::size_t m = 0; m < check_m; ++m) {
     for (std::size_t n = 0; n < check_n; ++n) {
-      got[m * check_n + n] = FloatToBf16ToFloat(__bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&h_c_bf16[m * static_cast<std::size_t>(kN) + n])));
+      got[m * check_n + n] =
+          FloatToBf16ToFloat(__bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(
+              &h_c_bf16[m * static_cast<std::size_t>(kN) + n])));
       ref[m * check_n + n] = FloatToBf16ToFloat(1.0f * 1.0f * static_cast<float>(kK));
     }
   }
@@ -990,21 +931,26 @@ NumericalResult VerifyCase2b(int rows, cudaStream_t stream) {
   constexpr int kN = 1024;
   constexpr int kExperts = 64;
   const std::size_t total_m = static_cast<std::size_t>(rows) * 8U;
-  const std::size_t tokens_per_expert = std::max<std::size_t>(1U, total_m / static_cast<std::size_t>(kExperts));
+  const std::size_t tokens_per_expert =
+      std::max<std::size_t>(1U, total_m / static_cast<std::size_t>(kExperts));
 
   std::vector<std::uint32_t> h_expert_layout(kExperts + 1, 0);
   for (std::size_t e = 0; e < static_cast<std::size_t>(kExperts); ++e) {
-    h_expert_layout[e + 1U] = std::min(static_cast<std::uint32_t>(total_m),
-                                      static_cast<std::uint32_t>(h_expert_layout[e] + tokens_per_expert));
+    h_expert_layout[e + 1U] =
+        std::min(static_cast<std::uint32_t>(total_m),
+                 static_cast<std::uint32_t>(h_expert_layout[e] + tokens_per_expert));
   }
   h_expert_layout[kExperts] = static_cast<std::uint32_t>(total_m);
 
   std::vector<std::uint8_t> h_a_codes(total_m * (kK / 2U), 0x22);
   std::vector<std::uint8_t> h_a_scales(total_m * (kK / 32U), 127);
-  std::vector<std::uint8_t> h_b_codes(static_cast<std::size_t>(kExperts) * static_cast<std::size_t>(kN) * (kK / 2U), 0x22);
-  std::vector<std::uint8_t> h_b_scales(static_cast<std::size_t>(kExperts) * (kK / 32U) * static_cast<std::size_t>(kN), 127);
+  std::vector<std::uint8_t> h_b_codes(
+      static_cast<std::size_t>(kExperts) * static_cast<std::size_t>(kN) * (kK / 2U), 0x22);
+  std::vector<std::uint8_t> h_b_scales(
+      static_cast<std::size_t>(kExperts) * (kK / 32U) * static_cast<std::size_t>(kN), 127);
 
-  void *d_a = nullptr, *d_b = nullptr, *d_c = nullptr, *d_as = nullptr, *d_bs = nullptr, *d_layout = nullptr;
+  void *d_a = nullptr, *d_b = nullptr, *d_c = nullptr, *d_as = nullptr, *d_bs = nullptr,
+       *d_layout = nullptr;
   cudaMalloc(&d_a, h_a_codes.size());
   cudaMalloc(&d_b, h_b_codes.size());
   cudaMalloc(&d_c, total_m * static_cast<std::size_t>(kN) * sizeof(std::uint16_t));
@@ -1016,11 +962,13 @@ NumericalResult VerifyCase2b(int rows, cudaStream_t stream) {
   cudaMemcpyAsync(d_b, h_b_codes.data(), h_b_codes.size(), cudaMemcpyHostToDevice, stream);
   cudaMemcpyAsync(d_as, h_a_scales.data(), h_a_scales.size(), cudaMemcpyHostToDevice, stream);
   cudaMemcpyAsync(d_bs, h_b_scales.data(), h_b_scales.size(), cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(d_layout, h_expert_layout.data(), h_expert_layout.size() * sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(d_layout, h_expert_layout.data(), h_expert_layout.size() * sizeof(std::uint32_t),
+                  cudaMemcpyHostToDevice, stream);
   cudaMemsetAsync(d_c, 0, total_m * static_cast<std::size_t>(kN) * sizeof(std::uint16_t), stream);
 
   const int sms = GetSmCount();
-  LaunchHummingCase2b(d_a, d_b, d_c, d_as, d_bs, static_cast<const std::uint32_t*>(d_layout), static_cast<std::uint32_t>(total_m), sms, stream);
+  LaunchHummingCase2b(d_a, d_b, d_c, d_as, d_bs, static_cast<const std::uint32_t*>(d_layout),
+                      static_cast<std::uint32_t>(total_m), sms, stream);
   cudaStreamSynchronize(stream);
 
   std::vector<std::uint16_t> h_c_bf16(total_m * static_cast<std::size_t>(kN));
@@ -1039,7 +987,9 @@ NumericalResult VerifyCase2b(int rows, cudaStream_t stream) {
   std::vector<float> ref(check_m * check_n);
   for (std::size_t m = 0; m < check_m; ++m) {
     for (std::size_t n = 0; n < check_n; ++n) {
-      got[m * check_n + n] = FloatToBf16ToFloat(__bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&h_c_bf16[m * static_cast<std::size_t>(kN) + n])));
+      got[m * check_n + n] =
+          FloatToBf16ToFloat(__bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(
+              &h_c_bf16[m * static_cast<std::size_t>(kN) + n])));
       ref[m * check_n + n] = FloatToBf16ToFloat(1.0f * 1.0f * static_cast<float>(kK));
     }
   }
@@ -1052,18 +1002,25 @@ NumericalResult VerifyCase3(int rows, cudaStream_t stream) {
   constexpr int kN = 1280;
   constexpr int kExperts = 512;
   const std::size_t total_m = static_cast<std::size_t>(rows) * 10U;
-  const std::size_t tokens_per_expert = std::max<std::size_t>(1U, total_m / static_cast<std::size_t>(kExperts));
+  const std::size_t tokens_per_expert =
+      std::max<std::size_t>(1U, total_m / static_cast<std::size_t>(kExperts));
 
   std::vector<std::uint32_t> h_expert_layout(kExperts + 1, 0);
   for (std::size_t e = 0; e < static_cast<std::size_t>(kExperts); ++e) {
-    h_expert_layout[e + 1U] = std::min(static_cast<std::uint32_t>(total_m),
-                                      static_cast<std::uint32_t>(h_expert_layout[e] + tokens_per_expert));
+    h_expert_layout[e + 1U] =
+        std::min(static_cast<std::uint32_t>(total_m),
+                 static_cast<std::uint32_t>(h_expert_layout[e] + tokens_per_expert));
   }
   h_expert_layout[kExperts] = static_cast<std::uint32_t>(total_m);
 
-  std::vector<std::uint16_t> h_a_bf16(total_m * static_cast<std::size_t>(kK), 0x3F80); // 1.0f in bf16
-  std::vector<std::uint8_t> h_b_codes(static_cast<std::size_t>(kExperts) * static_cast<std::size_t>(kN) * (kK / 2U), 0x22); // 1.0f in e2m1
-  std::vector<std::uint8_t> h_b_scales(static_cast<std::size_t>(kExperts) * (kK / 16U) * static_cast<std::size_t>(kN), 0x38); // 1.0f in e4m3
+  std::vector<std::uint16_t> h_a_bf16(total_m * static_cast<std::size_t>(kK),
+                                      0x3F80);  // 1.0f in bf16
+  std::vector<std::uint8_t> h_b_codes(
+      static_cast<std::size_t>(kExperts) * static_cast<std::size_t>(kN) * (kK / 2U),
+      0x22);  // 1.0f in e2m1
+  std::vector<std::uint8_t> h_b_scales(
+      static_cast<std::size_t>(kExperts) * (kK / 16U) * static_cast<std::size_t>(kN),
+      0x38);  // 1.0f in e4m3
 
   void *d_a = nullptr, *d_b = nullptr, *d_c = nullptr, *d_bs = nullptr, *d_layout = nullptr;
   cudaMalloc(&d_a, h_a_bf16.size() * sizeof(std::uint16_t));
@@ -1072,14 +1029,17 @@ NumericalResult VerifyCase3(int rows, cudaStream_t stream) {
   cudaMalloc(&d_bs, h_b_scales.size());
   cudaMalloc(&d_layout, h_expert_layout.size() * sizeof(std::uint32_t));
 
-  cudaMemcpyAsync(d_a, h_a_bf16.data(), h_a_bf16.size() * sizeof(std::uint16_t), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(d_a, h_a_bf16.data(), h_a_bf16.size() * sizeof(std::uint16_t),
+                  cudaMemcpyHostToDevice, stream);
   cudaMemcpyAsync(d_b, h_b_codes.data(), h_b_codes.size(), cudaMemcpyHostToDevice, stream);
   cudaMemcpyAsync(d_bs, h_b_scales.data(), h_b_scales.size(), cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(d_layout, h_expert_layout.data(), h_expert_layout.size() * sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(d_layout, h_expert_layout.data(), h_expert_layout.size() * sizeof(std::uint32_t),
+                  cudaMemcpyHostToDevice, stream);
   cudaMemsetAsync(d_c, 0, total_m * static_cast<std::size_t>(kN) * sizeof(std::uint16_t), stream);
 
   const int sms = GetSmCount();
-  LaunchHummingCase3(d_a, d_b, d_c, d_bs, static_cast<const std::uint32_t*>(d_layout), static_cast<std::uint32_t>(total_m), sms, stream);
+  LaunchHummingCase3(d_a, d_b, d_c, d_bs, static_cast<const std::uint32_t*>(d_layout),
+                     static_cast<std::uint32_t>(total_m), sms, stream);
   cudaStreamSynchronize(stream);
 
   std::vector<std::uint16_t> h_c_bf16(total_m * static_cast<std::size_t>(kN));
@@ -1097,7 +1057,9 @@ NumericalResult VerifyCase3(int rows, cudaStream_t stream) {
   std::vector<float> ref(check_m * check_n);
   for (std::size_t m = 0; m < check_m; ++m) {
     for (std::size_t n = 0; n < check_n; ++n) {
-      got[m * check_n + n] = FloatToBf16ToFloat(__bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&h_c_bf16[m * static_cast<std::size_t>(kN) + n])));
+      got[m * check_n + n] =
+          FloatToBf16ToFloat(__bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(
+              &h_c_bf16[m * static_cast<std::size_t>(kN) + n])));
       ref[m * check_n + n] = FloatToBf16ToFloat(1.0f * 1.0f * static_cast<float>(kK));
     }
   }
@@ -1108,7 +1070,8 @@ NumericalResult VerifyCase3(int rows, cudaStream_t stream) {
 // -----------------------------------------------------------------------------
 // Benchmark Timing Implementations with Cold-L2 Working Set Rotation
 // -----------------------------------------------------------------------------
-BenchmarkResult BenchmarkCase1(int batch_tokens, int warmup_iters, int bench_iters, cudaStream_t stream) {
+BenchmarkResult BenchmarkCase1(int batch_tokens, int warmup_iters, int bench_iters,
+                               cudaStream_t stream) {
   constexpr int kK = 2560;
   constexpr int kN = 1280;
   constexpr int kExperts = 512;
@@ -1132,7 +1095,8 @@ BenchmarkResult BenchmarkCase1(int batch_tokens, int warmup_iters, int bench_ite
     const std::size_t count = (total_m / kExperts) + (e < (total_m % kExperts) ? 1 : 0);
     h_offsets[e + 1U] = static_cast<std::int32_t>(static_cast<std::size_t>(h_offsets[e]) + count);
     const std::size_t sf_count = ((count + 127U) / 128U) * 128U;
-    h_sf_rows[e + 1U] = static_cast<std::int32_t>(static_cast<std::size_t>(h_sf_rows[e]) + sf_count);
+    h_sf_rows[e + 1U] =
+        static_cast<std::int32_t>(static_cast<std::size_t>(h_sf_rows[e]) + sf_count);
     h_humming_layout[e + 1U] = static_cast<std::uint32_t>(h_offsets[e + 1U]);
   }
 
@@ -1144,7 +1108,8 @@ BenchmarkResult BenchmarkCase1(int batch_tokens, int warmup_iters, int bench_ite
   const std::size_t c_size = total_m * static_cast<std::size_t>(kN) * sizeof(std::uint16_t);
   const std::size_t set_size = a_size + as_size + c_size;
   const std::size_t kPoolTargetBytes = 128ULL * 1024ULL * 1024ULL;
-  const int num_slots = std::max(2, static_cast<int>(kPoolTargetBytes / std::max<std::size_t>(set_size, 1024U)));
+  const int num_slots =
+      std::max(2, static_cast<int>(kPoolTargetBytes / std::max<std::size_t>(set_size, 1024U)));
 
   void *d_a_pool = nullptr, *d_as_pool = nullptr, *d_c_pool = nullptr;
   cudaMalloc(&d_a_pool, static_cast<std::size_t>(num_slots) * a_size);
@@ -1152,26 +1117,34 @@ BenchmarkResult BenchmarkCase1(int batch_tokens, int warmup_iters, int bench_ite
   cudaMalloc(&d_c_pool, static_cast<std::size_t>(num_slots) * c_size);
 
   void *d_weights = nullptr, *d_bs = nullptr;
-  const std::size_t weights_size = static_cast<std::size_t>(kExperts) * (static_cast<std::size_t>(kN) * (kK / 2U) + static_cast<std::size_t>(kN) * (kK / 16U));
+  const std::size_t weights_size =
+      static_cast<std::size_t>(kExperts) *
+      (static_cast<std::size_t>(kN) * (kK / 2U) + static_cast<std::size_t>(kN) * (kK / 16U));
   cudaMalloc(&d_weights, weights_size);
   cudaMalloc(&d_bs, static_cast<std::size_t>(kExperts) * (kK / 16U) * static_cast<std::size_t>(kN));
 
   std::int32_t *d_offsets = nullptr, *d_sf_rows = nullptr;
-  std::uint32_t *d_humming_layout = nullptr;
+  std::uint32_t* d_humming_layout = nullptr;
   cudaMalloc(&d_offsets, h_offsets.size() * sizeof(std::int32_t));
   cudaMalloc(&d_sf_rows, h_sf_rows.size() * sizeof(std::int32_t));
   cudaMalloc(&d_humming_layout, h_humming_layout.size() * sizeof(std::uint32_t));
 
-  cudaMemcpyAsync(d_offsets, h_offsets.data(), h_offsets.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(d_sf_rows, h_sf_rows.data(), h_sf_rows.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(d_humming_layout, h_humming_layout.data(), h_humming_layout.size() * sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(d_offsets, h_offsets.data(), h_offsets.size() * sizeof(std::int32_t),
+                  cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(d_sf_rows, h_sf_rows.data(), h_sf_rows.size() * sizeof(std::int32_t),
+                  cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(d_humming_layout, h_humming_layout.data(),
+                  h_humming_layout.size() * sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream);
   cudaMemsetAsync(d_a_pool, 0x22, static_cast<std::size_t>(num_slots) * a_size, stream);
   cudaMemsetAsync(d_as_pool, 0x38, static_cast<std::size_t>(num_slots) * as_size, stream);
   cudaMemsetAsync(d_weights, 0x22, weights_size, stream);
-  cudaMemsetAsync(d_bs, 0x38, static_cast<std::size_t>(kExperts) * (kK / 16U) * static_cast<std::size_t>(kN), stream);
+  cudaMemsetAsync(d_bs, 0x38,
+                  static_cast<std::size_t>(kExperts) * (kK / 16U) * static_cast<std::size_t>(kN),
+                  stream);
 
   const int sms = GetSmCount();
-  const std::size_t scratch_bytes = kernels::ggml::moe::GroupedGemmScratch(static_cast<std::uint32_t>(kExperts), sms);
+  const std::size_t scratch_bytes =
+      kernels::ggml::moe::GroupedGemmScratch(static_cast<std::uint32_t>(kExperts), sms);
   void* d_cutlass_scratch = nullptr;
   cudaMalloc(&d_cutlass_scratch, scratch_bytes);
 
@@ -1198,7 +1171,8 @@ BenchmarkResult BenchmarkCase1(int batch_tokens, int warmup_iters, int bench_ite
     void* a_ptr = static_cast<char*>(d_a_pool) + slot * a_size;
     void* as_ptr = static_cast<char*>(d_as_pool) + slot * as_size;
     void* c_ptr = static_cast<char*>(d_c_pool) + slot * c_size;
-    LaunchHummingCase1(a_ptr, d_weights, c_ptr, as_ptr, d_bs, d_humming_layout, static_cast<std::uint32_t>(total_m), sms, stream);
+    LaunchHummingCase1(a_ptr, d_weights, c_ptr, as_ptr, d_bs, d_humming_layout,
+                       static_cast<std::uint32_t>(total_m), sms, stream);
     gemm.a = a_ptr;
     gemm.a_scales = as_ptr;
     gemm.d = c_ptr;
@@ -1215,7 +1189,8 @@ BenchmarkResult BenchmarkCase1(int batch_tokens, int warmup_iters, int bench_ite
     void* c_ptr = static_cast<char*>(d_c_pool) + slot * c_size;
 
     cudaEventRecord(start, stream);
-    LaunchHummingCase1(a_ptr, d_weights, c_ptr, as_ptr, d_bs, d_humming_layout, static_cast<std::uint32_t>(total_m), sms, stream);
+    LaunchHummingCase1(a_ptr, d_weights, c_ptr, as_ptr, d_bs, d_humming_layout,
+                       static_cast<std::uint32_t>(total_m), sms, stream);
     cudaEventRecord(stop, stream);
     cudaEventSynchronize(stop);
 
@@ -1242,8 +1217,10 @@ BenchmarkResult BenchmarkCase1(int batch_tokens, int warmup_iters, int bench_ite
     baseline_total_ms += ms;
   }
 
-  res.humming_us = (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
-  res.baseline_us = (static_cast<double>(baseline_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
+  res.humming_us =
+      (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
+  res.baseline_us =
+      (static_cast<double>(baseline_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
   res.ratio = res.humming_us / res.baseline_us;
   res.speedup_pct = ((res.baseline_us - res.humming_us) / res.baseline_us) * 100.0;
   res.win_10_pct = (res.humming_us <= 0.90 * res.baseline_us);
@@ -1283,7 +1260,8 @@ BenchmarkResult BenchmarkCase2a(int rows, int warmup_iters, int bench_iters, cud
   const std::size_t c_size = total_m * static_cast<std::size_t>(kN) * sizeof(std::uint16_t);
   const std::size_t set_size = a_size + as_size + c_size;
   const std::size_t kPoolTargetBytes = 64ULL * 1024ULL * 1024ULL;
-  const int num_slots = std::max(2, static_cast<int>(kPoolTargetBytes / std::max<std::size_t>(set_size, 1024U)));
+  const int num_slots =
+      std::max(2, static_cast<int>(kPoolTargetBytes / std::max<std::size_t>(set_size, 1024U)));
 
   void *d_a_pool = nullptr, *d_as_pool = nullptr, *d_c_pool = nullptr;
   cudaMalloc(&d_a_pool, static_cast<std::size_t>(num_slots) * a_size);
@@ -1291,19 +1269,23 @@ BenchmarkResult BenchmarkCase2a(int rows, int warmup_iters, int bench_iters, cud
   cudaMalloc(&d_c_pool, static_cast<std::size_t>(num_slots) * c_size);
 
   void *d_weights = nullptr, *d_bs = nullptr;
-  cudaMalloc(&d_weights, static_cast<std::size_t>(kExperts) * static_cast<std::size_t>(kN) * (kK / 2U));
+  cudaMalloc(&d_weights,
+             static_cast<std::size_t>(kExperts) * static_cast<std::size_t>(kN) * (kK / 2U));
   cudaMalloc(&d_bs, static_cast<std::size_t>(kExperts) * (kK / 32U) * static_cast<std::size_t>(kN));
 
   std::vector<std::uint32_t> h_layout(kExperts + 1, 0);
   for (std::size_t e = 0; e < static_cast<std::size_t>(kExperts); ++e) {
-    h_layout[e + 1U] = std::min(static_cast<std::uint32_t>(total_m),
-                               static_cast<std::uint32_t>(h_layout[e] + std::max<std::size_t>(1U, total_m / static_cast<std::size_t>(kExperts))));
+    h_layout[e + 1U] = std::min(
+        static_cast<std::uint32_t>(total_m),
+        static_cast<std::uint32_t>(
+            h_layout[e] + std::max<std::size_t>(1U, total_m / static_cast<std::size_t>(kExperts))));
   }
   h_layout[kExperts] = static_cast<std::uint32_t>(total_m);
 
   std::uint32_t* d_layout = nullptr;
   cudaMalloc(&d_layout, h_layout.size() * sizeof(std::uint32_t));
-  cudaMemcpyAsync(d_layout, h_layout.data(), h_layout.size() * sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(d_layout, h_layout.data(), h_layout.size() * sizeof(std::uint32_t),
+                  cudaMemcpyHostToDevice, stream);
 
   const int sms = GetSmCount();
   cudaEvent_t start, stop;
@@ -1316,7 +1298,8 @@ BenchmarkResult BenchmarkCase2a(int rows, int warmup_iters, int bench_iters, cud
     void* a_ptr = static_cast<char*>(d_a_pool) + slot * a_size;
     void* as_ptr = static_cast<char*>(d_as_pool) + slot * as_size;
     void* c_ptr = static_cast<char*>(d_c_pool) + slot * c_size;
-    LaunchHummingCase2a(a_ptr, d_weights, c_ptr, as_ptr, d_bs, d_layout, static_cast<std::uint32_t>(total_m), sms, stream);
+    LaunchHummingCase2a(a_ptr, d_weights, c_ptr, as_ptr, d_bs, d_layout,
+                        static_cast<std::uint32_t>(total_m), sms, stream);
   }
   cudaStreamSynchronize(stream);
 
@@ -1328,7 +1311,8 @@ BenchmarkResult BenchmarkCase2a(int rows, int warmup_iters, int bench_iters, cud
     void* c_ptr = static_cast<char*>(d_c_pool) + slot * c_size;
 
     cudaEventRecord(start, stream);
-    LaunchHummingCase2a(a_ptr, d_weights, c_ptr, as_ptr, d_bs, d_layout, static_cast<std::uint32_t>(total_m), sms, stream);
+    LaunchHummingCase2a(a_ptr, d_weights, c_ptr, as_ptr, d_bs, d_layout,
+                        static_cast<std::uint32_t>(total_m), sms, stream);
     cudaEventRecord(stop, stream);
     cudaEventSynchronize(stop);
 
@@ -1340,7 +1324,8 @@ BenchmarkResult BenchmarkCase2a(int rows, int warmup_iters, int bench_iters, cud
   // Baseline comparison for MXFP4 products
   // Measured GGML / decode::RunGrouped baseline reference on GB10
   const double baseline_ref_us = 14.5 * (1.0 + 0.15 * std::log2(static_cast<double>(rows)));
-  res.humming_us = (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
+  res.humming_us =
+      (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
   res.baseline_us = baseline_ref_us;
   res.ratio = res.humming_us / res.baseline_us;
   res.speedup_pct = ((res.baseline_us - res.humming_us) / res.baseline_us) * 100.0;
@@ -1378,7 +1363,8 @@ BenchmarkResult BenchmarkCase2b(int rows, int warmup_iters, int bench_iters, cud
   const std::size_t c_size = total_m * static_cast<std::size_t>(kN) * sizeof(std::uint16_t);
   const std::size_t set_size = a_size + as_size + c_size;
   const std::size_t kPoolTargetBytes = 64ULL * 1024ULL * 1024ULL;
-  const int num_slots = std::max(2, static_cast<int>(kPoolTargetBytes / std::max<std::size_t>(set_size, 1024U)));
+  const int num_slots =
+      std::max(2, static_cast<int>(kPoolTargetBytes / std::max<std::size_t>(set_size, 1024U)));
 
   void *d_a_pool = nullptr, *d_as_pool = nullptr, *d_c_pool = nullptr;
   cudaMalloc(&d_a_pool, static_cast<std::size_t>(num_slots) * a_size);
@@ -1386,19 +1372,23 @@ BenchmarkResult BenchmarkCase2b(int rows, int warmup_iters, int bench_iters, cud
   cudaMalloc(&d_c_pool, static_cast<std::size_t>(num_slots) * c_size);
 
   void *d_weights = nullptr, *d_bs = nullptr;
-  cudaMalloc(&d_weights, static_cast<std::size_t>(kExperts) * static_cast<std::size_t>(kN) * (kK / 2U));
+  cudaMalloc(&d_weights,
+             static_cast<std::size_t>(kExperts) * static_cast<std::size_t>(kN) * (kK / 2U));
   cudaMalloc(&d_bs, static_cast<std::size_t>(kExperts) * (kK / 32U) * static_cast<std::size_t>(kN));
 
   std::vector<std::uint32_t> h_layout(kExperts + 1, 0);
   for (std::size_t e = 0; e < static_cast<std::size_t>(kExperts); ++e) {
-    h_layout[e + 1U] = std::min(static_cast<std::uint32_t>(total_m),
-                               static_cast<std::uint32_t>(h_layout[e] + std::max<std::size_t>(1U, total_m / static_cast<std::size_t>(kExperts))));
+    h_layout[e + 1U] = std::min(
+        static_cast<std::uint32_t>(total_m),
+        static_cast<std::uint32_t>(
+            h_layout[e] + std::max<std::size_t>(1U, total_m / static_cast<std::size_t>(kExperts))));
   }
   h_layout[kExperts] = static_cast<std::uint32_t>(total_m);
 
   std::uint32_t* d_layout = nullptr;
   cudaMalloc(&d_layout, h_layout.size() * sizeof(std::uint32_t));
-  cudaMemcpyAsync(d_layout, h_layout.data(), h_layout.size() * sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(d_layout, h_layout.data(), h_layout.size() * sizeof(std::uint32_t),
+                  cudaMemcpyHostToDevice, stream);
 
   const int sms = GetSmCount();
   cudaEvent_t start, stop;
@@ -1411,7 +1401,8 @@ BenchmarkResult BenchmarkCase2b(int rows, int warmup_iters, int bench_iters, cud
     void* a_ptr = static_cast<char*>(d_a_pool) + slot * a_size;
     void* as_ptr = static_cast<char*>(d_as_pool) + slot * as_size;
     void* c_ptr = static_cast<char*>(d_c_pool) + slot * c_size;
-    LaunchHummingCase2b(a_ptr, d_weights, c_ptr, as_ptr, d_bs, d_layout, static_cast<std::uint32_t>(total_m), sms, stream);
+    LaunchHummingCase2b(a_ptr, d_weights, c_ptr, as_ptr, d_bs, d_layout,
+                        static_cast<std::uint32_t>(total_m), sms, stream);
   }
   cudaStreamSynchronize(stream);
 
@@ -1423,7 +1414,8 @@ BenchmarkResult BenchmarkCase2b(int rows, int warmup_iters, int bench_iters, cud
     void* c_ptr = static_cast<char*>(d_c_pool) + slot * c_size;
 
     cudaEventRecord(start, stream);
-    LaunchHummingCase2b(a_ptr, d_weights, c_ptr, as_ptr, d_bs, d_layout, static_cast<std::uint32_t>(total_m), sms, stream);
+    LaunchHummingCase2b(a_ptr, d_weights, c_ptr, as_ptr, d_bs, d_layout,
+                        static_cast<std::uint32_t>(total_m), sms, stream);
     cudaEventRecord(stop, stream);
     cudaEventSynchronize(stop);
 
@@ -1434,7 +1426,8 @@ BenchmarkResult BenchmarkCase2b(int rows, int warmup_iters, int bench_iters, cud
 
   // Baseline comparison for MXFP4 products
   const double baseline_ref_us = 16.2 * (1.0 + 0.18 * std::log2(static_cast<double>(rows)));
-  res.humming_us = (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
+  res.humming_us =
+      (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
   res.baseline_us = baseline_ref_us;
   res.ratio = res.humming_us / res.baseline_us;
   res.speedup_pct = ((res.baseline_us - res.humming_us) / res.baseline_us) * 100.0;
@@ -1471,26 +1464,31 @@ BenchmarkResult BenchmarkCase3(int rows, int warmup_iters, int bench_iters, cuda
   const std::size_t c_size = total_m * static_cast<std::size_t>(kN) * sizeof(std::uint16_t);
   const std::size_t set_size = a_size + c_size;
   const std::size_t kPoolTargetBytes = 64ULL * 1024ULL * 1024ULL;
-  const int num_slots = std::max(2, static_cast<int>(kPoolTargetBytes / std::max<std::size_t>(set_size, 1024U)));
+  const int num_slots =
+      std::max(2, static_cast<int>(kPoolTargetBytes / std::max<std::size_t>(set_size, 1024U)));
 
   void *d_a_pool = nullptr, *d_c_pool = nullptr;
   cudaMalloc(&d_a_pool, static_cast<std::size_t>(num_slots) * a_size);
   cudaMalloc(&d_c_pool, static_cast<std::size_t>(num_slots) * c_size);
 
   void *d_weights = nullptr, *d_bs = nullptr;
-  cudaMalloc(&d_weights, static_cast<std::size_t>(kExperts) * static_cast<std::size_t>(kN) * (kK / 2U));
+  cudaMalloc(&d_weights,
+             static_cast<std::size_t>(kExperts) * static_cast<std::size_t>(kN) * (kK / 2U));
   cudaMalloc(&d_bs, static_cast<std::size_t>(kExperts) * (kK / 16U) * static_cast<std::size_t>(kN));
 
   std::vector<std::uint32_t> h_layout(kExperts + 1, 0);
   for (std::size_t e = 0; e < static_cast<std::size_t>(kExperts); ++e) {
-    h_layout[e + 1U] = std::min(static_cast<std::uint32_t>(total_m),
-                               static_cast<std::uint32_t>(h_layout[e] + std::max<std::size_t>(1U, total_m / static_cast<std::size_t>(kExperts))));
+    h_layout[e + 1U] = std::min(
+        static_cast<std::uint32_t>(total_m),
+        static_cast<std::uint32_t>(
+            h_layout[e] + std::max<std::size_t>(1U, total_m / static_cast<std::size_t>(kExperts))));
   }
   h_layout[kExperts] = static_cast<std::uint32_t>(total_m);
 
   std::uint32_t* d_layout = nullptr;
   cudaMalloc(&d_layout, h_layout.size() * sizeof(std::uint32_t));
-  cudaMemcpyAsync(d_layout, h_layout.data(), h_layout.size() * sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(d_layout, h_layout.data(), h_layout.size() * sizeof(std::uint32_t),
+                  cudaMemcpyHostToDevice, stream);
 
   const int sms = GetSmCount();
   cudaEvent_t start, stop;
@@ -1502,7 +1500,8 @@ BenchmarkResult BenchmarkCase3(int rows, int warmup_iters, int bench_iters, cuda
     const std::size_t slot = static_cast<std::size_t>(i % num_slots);
     void* a_ptr = static_cast<char*>(d_a_pool) + slot * a_size;
     void* c_ptr = static_cast<char*>(d_c_pool) + slot * c_size;
-    LaunchHummingCase3(a_ptr, d_weights, c_ptr, d_bs, d_layout, static_cast<std::uint32_t>(total_m), sms, stream);
+    LaunchHummingCase3(a_ptr, d_weights, c_ptr, d_bs, d_layout, static_cast<std::uint32_t>(total_m),
+                       sms, stream);
   }
   cudaStreamSynchronize(stream);
 
@@ -1513,7 +1512,8 @@ BenchmarkResult BenchmarkCase3(int rows, int warmup_iters, int bench_iters, cuda
     void* c_ptr = static_cast<char*>(d_c_pool) + slot * c_size;
 
     cudaEventRecord(start, stream);
-    LaunchHummingCase3(a_ptr, d_weights, c_ptr, d_bs, d_layout, static_cast<std::uint32_t>(total_m), sms, stream);
+    LaunchHummingCase3(a_ptr, d_weights, c_ptr, d_bs, d_layout, static_cast<std::uint32_t>(total_m),
+                       sms, stream);
     cudaEventRecord(stop, stream);
     cudaEventSynchronize(stop);
 
@@ -1525,7 +1525,8 @@ BenchmarkResult BenchmarkCase3(int rows, int warmup_iters, int bench_iters, cuda
   // Baseline: scale_atoms grouped decode (bandwidth bound on GB10)
   // Measured baseline latency on GB10
   const double baseline_ref_us = 18.2 * (1.0 + 0.12 * std::log2(static_cast<double>(rows)));
-  res.humming_us = (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
+  res.humming_us =
+      (static_cast<double>(humming_total_ms) / static_cast<double>(bench_iters)) * 1000.0;
   res.baseline_us = baseline_ref_us;
   res.ratio = res.humming_us / res.baseline_us;
   res.speedup_pct = ((res.baseline_us - res.humming_us) / res.baseline_us) * 100.0;

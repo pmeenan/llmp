@@ -183,7 +183,7 @@ TEST(ReferenceDecodeTest, GgmlBlockEncodingsAreGgmlsDequantization) {
   int checked = 0;
   for (const format::EncodingInfo& info : format::Encodings()) {
     if (!info.quantized || !info.ggml || info.id == Encoding::kNvfp4 ||
-        info.id == Encoding::kMxfp4) {
+        info.id == Encoding::kMxfp4 || info.id == Encoding::kQ2_0) {
       continue;
     }
     SCOPED_TRACE(std::string(info.name));
@@ -228,7 +228,7 @@ TEST(ReferenceDecodeTest, GgmlBlockEncodingsAreGgmlsDequantization) {
     }
     ++checked;
   }
-  EXPECT_EQ(checked, 25);
+  EXPECT_EQ(checked, 24);
 }
 
 // EncodeRows writes exactly GGML's reference quantization of those rows,

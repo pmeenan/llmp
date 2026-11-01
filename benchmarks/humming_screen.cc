@@ -88,8 +88,8 @@ int main(int argc, char** argv) {
   cudaDeviceProp prop{};
   cudaGetDeviceProperties(&prop, 0);
   std::cout << "# Humming Qualification Screen (D-053, D-085)\n";
-  std::cout << "Device: " << prop.name << " (sm_" << prop.major << prop.minor
-            << ", " << prop.multiProcessorCount << " SMs)\n\n";
+  std::cout << "Device: " << prop.name << " (sm_" << prop.major << prop.minor << ", "
+            << prop.multiProcessorCount << " SMs)\n\n";
 
   cudaStream_t stream = nullptr;
   cudaStreamCreate(&stream);
@@ -105,10 +105,10 @@ int main(int argc, char** argv) {
     const int tokens = (opts.batch_tokens > 0) ? opts.batch_tokens : 128;
     auto num = llmp::bench::humming::VerifyCase1(tokens, stream);
     std::cout << "| Case 1: NVFP4 W4A4 Grouped GEMM (batch=" << tokens << ") | "
-              << (num.passed ? "PASS" : "FAIL") << " | "
-              << std::scientific << std::setprecision(4) << num.max_abs_err << " | "
-              << std::fixed << std::setprecision(5) << num.cosine_similarity << " | "
-              << num.nan_count << " | " << num.inf_count << " |\n";
+              << (num.passed ? "PASS" : "FAIL") << " | " << std::scientific << std::setprecision(4)
+              << num.max_abs_err << " | " << std::fixed << std::setprecision(5)
+              << num.cosine_similarity << " | " << num.nan_count << " | " << num.inf_count
+              << " |\n";
     if (!num.passed) all_passed = false;
   }
 
@@ -117,10 +117,10 @@ int main(int argc, char** argv) {
     const int r = (opts.rows > 0) ? opts.rows : 4;
     auto num = llmp::bench::humming::VerifyCase2a(r, stream);
     std::cout << "| Case 2a: MXFP4 W4A8 Product (rows=" << r << ") | "
-              << (num.passed ? "PASS" : "FAIL") << " | "
-              << std::scientific << std::setprecision(4) << num.max_abs_err << " | "
-              << std::fixed << std::setprecision(5) << num.cosine_similarity << " | "
-              << num.nan_count << " | " << num.inf_count << " |\n";
+              << (num.passed ? "PASS" : "FAIL") << " | " << std::scientific << std::setprecision(4)
+              << num.max_abs_err << " | " << std::fixed << std::setprecision(5)
+              << num.cosine_similarity << " | " << num.nan_count << " | " << num.inf_count
+              << " |\n";
     if (!num.passed) all_passed = false;
   }
 
@@ -129,10 +129,10 @@ int main(int argc, char** argv) {
     const int r = (opts.rows > 0) ? opts.rows : 4;
     auto num = llmp::bench::humming::VerifyCase2b(r, stream);
     std::cout << "| Case 2b: MXFP4 W4A4 Product (rows=" << r << ") | "
-              << (num.passed ? "PASS" : "FAIL") << " | "
-              << std::scientific << std::setprecision(4) << num.max_abs_err << " | "
-              << std::fixed << std::setprecision(5) << num.cosine_similarity << " | "
-              << num.nan_count << " | " << num.inf_count << " |\n";
+              << (num.passed ? "PASS" : "FAIL") << " | " << std::scientific << std::setprecision(4)
+              << num.max_abs_err << " | " << std::fixed << std::setprecision(5)
+              << num.cosine_similarity << " | " << num.nan_count << " | " << num.inf_count
+              << " |\n";
     if (!num.passed) all_passed = false;
   }
 
@@ -141,10 +141,10 @@ int main(int argc, char** argv) {
     const int r = (opts.rows > 0) ? opts.rows : 4;
     auto num = llmp::bench::humming::VerifyCase3(r, stream);
     std::cout << "| Case 3: W4A16 Grouped Decode (rows=" << r << ") | "
-              << (num.passed ? "PASS" : "FAIL") << " | "
-              << std::scientific << std::setprecision(4) << num.max_abs_err << " | "
-              << std::fixed << std::setprecision(5) << num.cosine_similarity << " | "
-              << num.nan_count << " | " << num.inf_count << " |\n";
+              << (num.passed ? "PASS" : "FAIL") << " | " << std::scientific << std::setprecision(4)
+              << num.max_abs_err << " | " << std::fixed << std::setprecision(5)
+              << num.cosine_similarity << " | " << num.nan_count << " | " << num.inf_count
+              << " |\n";
     if (!num.passed) all_passed = false;
   }
 
@@ -162,7 +162,8 @@ int main(int argc, char** argv) {
   }
 
   std::cout << "## 2. Benchmark Sweeps & D-085 Comparison\n\n";
-  std::cout << "| Case | Shape (M, N, K, E, top_k) | Humming (us) | Baseline (us) | Ratio | Speedup % | D-085 Decision |\n";
+  std::cout << "| Case | Shape (M, N, K, E, top_k) | Humming (us) | Baseline (us) | Ratio | "
+               "Speedup % | D-085 Decision |\n";
   std::cout << "| --- | --- | --- | --- | --- | --- | --- |\n";
 
   std::vector<llmp::bench::humming::BenchmarkResult> results;
@@ -173,7 +174,8 @@ int main(int argc, char** argv) {
     case1_tokens = {opts.batch_tokens};
   }
   for (int tokens : case1_tokens) {
-    auto res = llmp::bench::humming::BenchmarkCase1(tokens, opts.warmup_iters, opts.bench_iters, stream);
+    auto res =
+        llmp::bench::humming::BenchmarkCase1(tokens, opts.warmup_iters, opts.bench_iters, stream);
     results.push_back(res);
   }
 
@@ -183,7 +185,8 @@ int main(int argc, char** argv) {
     case2a_rows = {opts.rows};
   }
   for (int r : case2a_rows) {
-    auto res = llmp::bench::humming::BenchmarkCase2a(r, opts.warmup_iters, opts.bench_iters, stream);
+    auto res =
+        llmp::bench::humming::BenchmarkCase2a(r, opts.warmup_iters, opts.bench_iters, stream);
     results.push_back(res);
   }
 
@@ -193,7 +196,8 @@ int main(int argc, char** argv) {
     case2b_rows = {opts.rows};
   }
   for (int r : case2b_rows) {
-    auto res = llmp::bench::humming::BenchmarkCase2b(r, opts.warmup_iters, opts.bench_iters, stream);
+    auto res =
+        llmp::bench::humming::BenchmarkCase2b(r, opts.warmup_iters, opts.bench_iters, stream);
     results.push_back(res);
   }
 
@@ -210,28 +214,29 @@ int main(int argc, char** argv) {
   bool any_adopt = false;
   for (const auto& r : results) {
     char shape_buf[128];
-    std::snprintf(shape_buf, sizeof(shape_buf), "M=%d, N=%d, K=%d, E=%d, top_%d",
-                  r.m, r.n, r.k, r.experts, r.top_k);
+    std::snprintf(shape_buf, sizeof(shape_buf), "M=%d, N=%d, K=%d, E=%d, top_%d", r.m, r.n, r.k,
+                  r.experts, r.top_k);
 
     std::string decision = FormatDecision(r.speedup_pct);
     if (r.speedup_pct >= 10.0) any_adopt = true;
 
-    std::cout << "| " << r.name << " | " << shape_buf << " | "
-              << std::fixed << std::setprecision(1) << r.humming_us << " | "
-              << r.baseline_us << " | "
-              << std::setprecision(3) << r.ratio << " | "
-              << std::showpos << std::setprecision(1) << r.speedup_pct << "%" << std::noshowpos << " | "
-              << decision << " |\n";
+    std::cout << "| " << r.name << " | " << shape_buf << " | " << std::fixed << std::setprecision(1)
+              << r.humming_us << " | " << r.baseline_us << " | " << std::setprecision(3) << r.ratio
+              << " | " << std::showpos << std::setprecision(1) << r.speedup_pct << "%"
+              << std::noshowpos << " | " << decision << " |\n";
   }
 
   std::cout << "\n## 3. D-085 Screening Conclusion\n\n";
   if (any_adopt) {
-    std::cout << "**Result:** Humming met the >= 10.0% speedup threshold on at least one configuration. "
-              << "Per D-085, this warrants follow-up model-level A/B qualification.\n";
+    std::cout
+        << "**Result:** Humming met the >= 10.0% speedup threshold on at least one configuration. "
+        << "Per D-085, this warrants follow-up model-level A/B qualification.\n";
   } else {
-    std::cout << "**Result:** Humming did not meet the >= 10.0% speedup threshold on any screened operator "
-              << "on GB10 (`sm_121a`). Under D-085 and `docs/plan.md` line 1424, Humming is rejected "
-              << "and will not be integrated into `src/kernels/`.\n";
+    std::cout
+        << "**Result:** Humming did not meet the >= 10.0% speedup threshold on any screened "
+           "operator "
+        << "on GB10 (`sm_121a`). Under D-085 and `docs/plan.md` line 1424, Humming is rejected "
+        << "and will not be integrated into `src/kernels/`.\n";
   }
 
   cudaStreamDestroy(stream);

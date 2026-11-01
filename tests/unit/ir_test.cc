@@ -45,7 +45,7 @@ using format::Layout;
 // The v3 digest of DigestIsStableAcrossBuilds' graph (68-byte node
 // parameters; operations by their trait names, not their table rows).
 constexpr std::string_view kGoldenDigest =
-    "3a2c99093af2f9a8ed5052870ec0a3efcc6836526b3bb85c780405cb5b5e6f46";
+    "4ec8698bd43b4c0c74d6871e0d9c688a2eb444bcac97b340f978911e7efc5b98";
 
 format::TensorFormat F32(std::initializer_list<std::uint64_t> ne) {
   return Dense(Encoding::kF32, ShapeOf(ne));

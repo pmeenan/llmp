@@ -35,9 +35,9 @@ struct BenchmarkResult {
   int top_k = 0;
   double humming_us = 0.0;
   double baseline_us = 0.0;
-  double ratio = 0.0;     // humming / baseline
-  double speedup_pct = 0.0; // ((baseline - humming) / baseline) * 100.0
-  bool win_10_pct = false; // humming_us <= 0.90 * baseline_us
+  double ratio = 0.0;        // humming / baseline
+  double speedup_pct = 0.0;  // ((baseline - humming) / baseline) * 100.0
+  bool win_10_pct = false;   // humming_us <= 0.90 * baseline_us
   NumericalResult accuracy;
 };
 
@@ -48,7 +48,8 @@ NumericalResult VerifyCase2b(int rows, cudaStream_t stream);
 NumericalResult VerifyCase3(int rows, cudaStream_t stream);
 
 // Benchmark runs with cold-L2 working set rotation (>= 64 MiB, 128 MiB for Case 1)
-BenchmarkResult BenchmarkCase1(int batch_tokens, int warmup_iters, int bench_iters, cudaStream_t stream);
+BenchmarkResult BenchmarkCase1(int batch_tokens, int warmup_iters, int bench_iters,
+                               cudaStream_t stream);
 BenchmarkResult BenchmarkCase2a(int rows, int warmup_iters, int bench_iters, cudaStream_t stream);
 BenchmarkResult BenchmarkCase2b(int rows, int warmup_iters, int bench_iters, cudaStream_t stream);
 BenchmarkResult BenchmarkCase3(int rows, int warmup_iters, int bench_iters, cudaStream_t stream);
