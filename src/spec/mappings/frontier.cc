@@ -37,28 +37,15 @@ constexpr std::array kGptOssSlots = {
 };
 
 constexpr std::array kGptOssTensors = {
-    TensorRule{.pattern = names::kTokenEmbd.gguf,
-               .slot = "embedding",
-               .role = "table",
-               .any_part = true},
-    TensorRule{.pattern = names::kAttnNorm.gguf,
-               .slot = "attention",
-               .role = "norm",
-               .any_part = true},
-    TensorRule{.pattern = names::kAttnQ.gguf,
-               .slot = "attention",
-               .role = "q",
-               .any_part = true},
+    TensorRule{
+        .pattern = names::kTokenEmbd.gguf, .slot = "embedding", .role = "table", .any_part = true},
+    TensorRule{
+        .pattern = names::kAttnNorm.gguf, .slot = "attention", .role = "norm", .any_part = true},
+    TensorRule{.pattern = names::kAttnQ.gguf, .slot = "attention", .role = "q", .any_part = true},
     TensorRule{.pattern = names::kAttnQBias.gguf, .slot = "attention", .role = "q_bias"},
-    TensorRule{.pattern = names::kAttnK.gguf,
-               .slot = "attention",
-               .role = "k",
-               .any_part = true},
+    TensorRule{.pattern = names::kAttnK.gguf, .slot = "attention", .role = "k", .any_part = true},
     TensorRule{.pattern = names::kAttnKBias.gguf, .slot = "attention", .role = "k_bias"},
-    TensorRule{.pattern = names::kAttnV.gguf,
-               .slot = "attention",
-               .role = "v",
-               .any_part = true},
+    TensorRule{.pattern = names::kAttnV.gguf, .slot = "attention", .role = "v", .any_part = true},
     TensorRule{.pattern = names::kAttnVBias.gguf, .slot = "attention", .role = "v_bias"},
     TensorRule{.pattern = names::kAttnOutput.gguf,
                .slot = "attention",
@@ -77,35 +64,29 @@ constexpr std::array kGptOssTensors = {
                .role = "norm",
                .fallback = "blk.{layer}.post_attention_norm.weight",
                .any_part = true},
-    TensorRule{.pattern = names::kFfnGateInp.gguf,
-               .slot = "moe",
-               .role = "router",
-               .any_part = true},
+    TensorRule{
+        .pattern = names::kFfnGateInp.gguf, .slot = "moe", .role = "router", .any_part = true},
     TensorRule{.pattern = "blk.{layer}.ffn_gate_inp.bias", .slot = "moe", .role = "router_bias"},
     TensorRule{.pattern = names::kFfnGateExps.gguf,
                .slot = "moe",
                .role = "gate_experts",
                .experts = true,
                .any_part = true},
-    TensorRule{.pattern = "blk.{layer}.ffn_gate_exps.bias",
-               .slot = "moe",
-               .role = "gate_experts_bias"},
+    TensorRule{
+        .pattern = "blk.{layer}.ffn_gate_exps.bias", .slot = "moe", .role = "gate_experts_bias"},
     TensorRule{.pattern = names::kFfnUpExps.gguf,
                .slot = "moe",
                .role = "up_experts",
                .experts = true,
                .any_part = true},
-    TensorRule{.pattern = "blk.{layer}.ffn_up_exps.bias",
-               .slot = "moe",
-               .role = "up_experts_bias"},
+    TensorRule{.pattern = "blk.{layer}.ffn_up_exps.bias", .slot = "moe", .role = "up_experts_bias"},
     TensorRule{.pattern = names::kFfnDownExps.gguf,
                .slot = "moe",
                .role = "down_experts",
                .experts = true,
                .any_part = true},
-    TensorRule{.pattern = "blk.{layer}.ffn_down_exps.bias",
-               .slot = "moe",
-               .role = "down_experts_bias"},
+    TensorRule{
+        .pattern = "blk.{layer}.ffn_down_exps.bias", .slot = "moe", .role = "down_experts_bias"},
     TensorRule{.pattern = names::kOutputNorm.gguf,
                .slot = "final_norm",
                .role = "weight",
@@ -224,19 +205,19 @@ constexpr std::array kGptOssParams = {
     FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
 };
 
-constexpr auto kGptOssAuxiliary = Concat(
-    kNativeAuxiliary,
-    std::array{
-        AuxiliaryNamespace{"attention_bias", "attention projection bias configuration"},
-        AuxiliaryNamespace{"hidden_act", "activation function configuration"},
-        AuxiliaryNamespace{"initial_context_length", "initial pre-YaRN context length"},
-        AuxiliaryNamespace{"rope_scaling.rope_type", "YaRN rope_type selector"},
-        AuxiliaryNamespace{"rope_scaling.type", "YaRN type selector"},
-        AuxiliaryNamespace{"rope_scaling.truncate", "YaRN truncation flag"},
-        AuxiliaryNamespace{"output_router_logits", "router logits diagnostic flag"},
-        AuxiliaryNamespace{"router_aux_loss_coef", "training router aux loss coefficient"},
-        AuxiliaryNamespace{"pad_token_id", "tokenizer pad token id"},
-    });
+constexpr auto kGptOssAuxiliary =
+    Concat(kNativeAuxiliary,
+           std::array{
+               AuxiliaryNamespace{"attention_bias", "attention projection bias configuration"},
+               AuxiliaryNamespace{"hidden_act", "activation function configuration"},
+               AuxiliaryNamespace{"initial_context_length", "initial pre-YaRN context length"},
+               AuxiliaryNamespace{"rope_scaling.rope_type", "YaRN rope_type selector"},
+               AuxiliaryNamespace{"rope_scaling.type", "YaRN type selector"},
+               AuxiliaryNamespace{"rope_scaling.truncate", "YaRN truncation flag"},
+               AuxiliaryNamespace{"output_router_logits", "router logits diagnostic flag"},
+               AuxiliaryNamespace{"router_aux_loss_coef", "training router aux loss coefficient"},
+               AuxiliaryNamespace{"pad_token_id", "tokenizer pad token id"},
+           });
 
 // ============================================================================
 // 2. MiMo-V2.6-Flash
@@ -497,7 +478,8 @@ constexpr std::array kLlama4Tensors = {
     TensorRule{.pattern = names::kFfnNorm.gguf, .slot = "moe", .role = "norm", .any_part = true},
     TensorRule{
         .pattern = names::kFfnGateInp.gguf, .slot = "moe", .role = "router", .any_part = true},
-    TensorRule{.pattern = names::kFfnGateShexp.gguf, .slot = "moe", .role = "gate", .any_part = true},
+    TensorRule{
+        .pattern = names::kFfnGateShexp.gguf, .slot = "moe", .role = "gate", .any_part = true},
     TensorRule{.pattern = names::kFfnUpShexp.gguf, .slot = "moe", .role = "up", .any_part = true},
     TensorRule{
         .pattern = names::kFfnDownShexp.gguf, .slot = "moe", .role = "down", .any_part = true},
@@ -529,9 +511,9 @@ constexpr std::array kLlama4Tensors = {
 
 constexpr auto kLlama4TensorAliases =
     Aliases(names::kTokenEmbd, names::kOutputNorm, names::kOutput, names::kAttnNorm, names::kAttnQ,
-            names::kAttnK, names::kAttnV, names::kAttnOutput, names::kFfnNorm,
-            names::kFfnGateInp, names::kFfnGateShexp, names::kFfnUpShexp, names::kFfnDownShexp,
-            names::kFfnGateExps, names::kFfnUpExps, names::kFfnDownExps);
+            names::kAttnK, names::kAttnV, names::kAttnOutput, names::kFfnNorm, names::kFfnGateInp,
+            names::kFfnGateShexp, names::kFfnUpShexp, names::kFfnDownShexp, names::kFfnGateExps,
+            names::kFfnUpExps, names::kFfnDownExps);
 
 constexpr std::array kLlama4KeyAliases{
     keys::kLayerCount,
@@ -704,10 +686,8 @@ constexpr std::array kMuseGlimmerTensors = {
     TensorRule{.pattern = names::kFfnGate.gguf, .slot = "ffn", .role = "gate", .any_part = true},
     TensorRule{.pattern = names::kFfnUp.gguf, .slot = "ffn", .role = "up", .any_part = true},
     TensorRule{.pattern = names::kFfnDown.gguf, .slot = "ffn", .role = "down", .any_part = true},
-    TensorRule{.pattern = names::kFfnPostNorm.gguf,
-               .slot = "ffn",
-               .role = "post_norm",
-               .any_part = true},
+    TensorRule{
+        .pattern = names::kFfnPostNorm.gguf, .slot = "ffn", .role = "post_norm", .any_part = true},
     TensorRule{.pattern = names::kOutputNorm.gguf,
                .slot = "final_norm",
                .role = "weight",

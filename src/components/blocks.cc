@@ -322,14 +322,6 @@ constexpr std::array kHeadParams{
               .least = 0,
               .most = 1,
               .fallback = 0.0},
-    // Centroid vocabulary shortlist projection (Gemma 4 centroid drafter;
-    // role centroids, [width, centroids]); 0: none.
-    ParamSpec{.name = "centroids",
-              .type = ParamType::kInt,
-              .required = false,
-              .least = 0,
-              .most = 1 << 16,
-              .fallback = 0},
     ParamSpec{.name = "scale",
               .type = ParamType::kReal,
               .required = false,
@@ -337,29 +329,19 @@ constexpr std::array kHeadParams{
               .most = 1e6,
               .fallback = 1.0},
 };
-enum : std::uint16_t {
-  kHeadWeight,
-  kHeadProjection,
-  kHeadIds,
-  kMarkovW1,
-  kMarkovW2,
-  kConfProj,
-  kHeadCentroids
-};
+enum : std::uint16_t { kHeadWeight, kHeadProjection, kHeadIds, kMarkovW1, kMarkovW2, kConfProj };
 constexpr std::array<format::Encoding, 1> kI32Only{format::Encoding::kI32};
 constexpr std::array kHeadRoles{WeightRole{.name = "weight"},
                                 WeightRole{.name = "projection"},
                                 WeightRole{.name = "ids", .encodings = kI32Only},
                                 WeightRole{.name = "markov_w1"},
                                 WeightRole{.name = "markov_w2"},
-                                WeightRole{.name = "conf_proj"},
-                                WeightRole{.name = "centroids"}};
+                                WeightRole{.name = "conf_proj"}};
 
 // By the vocabulary: the output matrix by its rows, the logits gathered
 // (each output row's logits, F32) where something needs them whole.
 constexpr std::array kVocabRoles{RoleSplit{.role = kHeadWeight, .dim = 1},
-                                 RoleSplit{.role = kHeadProjection, .dim = 0xFF},
-                                 RoleSplit{.role = kHeadCentroids, .dim = 0xFF}};
+                                 RoleSplit{.role = kHeadProjection, .dim = 0xFF}};
 constexpr std::array kHeadSplits{
     SplitOption{.kind = SplitKind::kColumns,
                 .collective = ir::Op::kAllGather,
@@ -381,13 +363,6 @@ std::expected<std::vector<RoleShape>, std::string> HeadShapes(const Instance& in
   std::vector<RoleShape> out{Role(kHeadWeight, {in.stage.width, 0})};
   if (HeadFeatures(in) != 0) {
     out.push_back(Role(kHeadProjection, {in.stage.width, HeadFeatures(in)}));
-  }
-  const auto centroids = static_cast<std::uint64_t>(in.params.Int("centroids"));
-  if (centroids != 0) {
-    if (HeadFeatures(in) != 0 || in.params.Flag("markov")) {
-      return std::unexpected("centroid shortlist cannot combine with features or Markov head");
-    }
-    out.push_back(Role(kHeadCentroids, {in.stage.width, centroids}));
   }
   if (in.params.Flag("selected")) out.push_back(Role(kHeadIds, {1, 0}));
   if (in.params.Flag("markov")) {
@@ -526,9 +501,6 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
   }
   FragmentOut out{.stream = f.stream, .logits = logits};
   if (HeadFeatures(f.instance) != 0) out.features = b.MatMul(f.Weight(kHeadProjection), rows);
-  if (f.instance.params.Int("centroids") != 0) {
-    out.features = b.MatMul(f.Weight(kHeadCentroids), rows);
-  }
   if (f.step.greedy()) {
     // A verify's or a draft's tokens as GGML's argmax computes them where
     // the head says so (native_argmax); else as the host's greedy pick (a
@@ -671,9 +643,6 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
   io.features_out.clear();
   if (HeadFeatures(in) != 0) {
     io.features_out = Product(io.weights.at(kHeadProjection), width, HeadFeatures(in), selected);
-  } else if (in.params.Int("centroids") != 0) {
-    const auto centroids = static_cast<std::uint64_t>(in.params.Int("centroids"));
-    io.features_out = Product(io.weights.at(kHeadCentroids), width, centroids, selected);
   }
   io.tokens_out.clear();
   if (io.greedy) {

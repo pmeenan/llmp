@@ -30,8 +30,8 @@ class StepTransaction {
                              std::span<const std::byte> step_bytes, const BatchAhead& ahead,
                              bool* over_budget);
   static void PrefetchUpcomingPleRows(ModelRunner& runner, std::uint16_t stage,
-                                      std::span<const std::int32_t> tokens,
-                                      std::size_t current_end, std::size_t upcoming_rows);
+                                      std::span<const std::int32_t> tokens, std::size_t current_end,
+                                      std::size_t upcoming_rows);
   StepTransaction(const StepTransaction&) = delete;
   StepTransaction& operator=(const StepTransaction&) = delete;
   ~StepTransaction();

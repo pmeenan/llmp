@@ -2652,12 +2652,13 @@ TEST_F(EngineLlmTest, SampledSpeculativeVerificationTracksAcceptanceProfileAndHi
   Close();
 }
 
-TEST_F(EngineLlmTest, MixedDrafterCascadePreservesTargetDistributionAcrossDeterministicAndSampledProposals) {
+TEST_F(EngineLlmTest,
+       MixedDrafterCascadePreservesTargetDistributionAcrossDeterministicAndSampledProposals) {
   // First drafter (kMtp): deterministic selected-head proposal of token 60.
   // Second drafter (kBlock): sampled identity-head proposal concentrated on token 0.
   // Target verify probabilities: P(0) = P(60) = 0.5.
-  auto custom_build = [this](const rt::ModelSettings& settings)
-      -> std::expected<rt::LlmBuildParts, std::string> {
+  auto custom_build =
+      [this](const rt::ModelSettings& settings) -> std::expected<rt::LlmBuildParts, std::string> {
     auto parts = Build(/*drafters=*/true)(settings);
     if (!parts) return parts;
     auto head_ids = std::make_shared<std::vector<std::int32_t>>(score_width_, 60);
@@ -2733,7 +2734,8 @@ TEST_F(EngineLlmTest, MixedDrafterCascadePreservesTargetDistributionAcrossDeterm
 }
 
 TEST_F(EngineLlmTest, PaddedHeadModelSupportsNonGreedySamplingAndPreallocatesDraftLogitsScratch) {
-  // Simulate a padded-head model (RE-050): score_width_ (logit_width) = 320 > choice_vocabulary_ = 283.
+  // Simulate a padded-head model (RE-050): score_width_ (logit_width) = 320 > choice_vocabulary_ =
+  // 283.
   llmp::tokenizer::TokenizerSpec tok_spec;
   tok_spec.pre_tokenizer = llmp::tokenizer::PreTokenizer::kRawBpe;
   constexpr std::string_view hex = "0123456789ABCDEF";

@@ -429,8 +429,8 @@ class StubImage final : public rt::Image {
     sha = "finish-output-sha";
     std::error_code ec;
     fs::create_directories(last_output, ec);
-    const std::size_t bytes =
-        static_cast<std::size_t>(last_width ? last_width : 16) * (last_height ? last_height : 16) * 4;
+    const std::size_t bytes = static_cast<std::size_t>(last_width ? last_width : 16) *
+                              (last_height ? last_height : 16) * 4;
     std::vector<char> rgba(bytes, '\x7f');
     std::ofstream out(last_output / "image.rgba8", std::ios::binary);
     out.write(rgba.data(), static_cast<std::streamsize>(rgba.size()));
@@ -568,7 +568,8 @@ TEST_F(ComponentStartupGpu, NodeBackendGenerateImagesValidatesControlsSeedsAndEx
     EXPECT_EQ(res.error().code, "unsupported_guidance_scale");
   }
 
-  // 3. Valid seeded request forwards seed and reports per-step prefill + decode progress to Exchange
+  // 3. Valid seeded request forwards seed and reports per-step prefill + decode progress to
+  // Exchange
   {
     rt::api::ImageGenerationRequest req;
     req.model = "test-image";
@@ -596,7 +597,8 @@ TEST_F(ComponentStartupGpu, NodeBackendGenerateImagesValidatesControlsSeedsAndEx
     EXPECT_FALSE(res->b64_images[0].empty());
   }
 
-  // 4. Cancellation after a later denoising step inside Finish() aborts remaining steps and VAE decode
+  // 4. Cancellation after a later denoising step inside Finish() aborts remaining steps and VAE
+  // decode
   {
     rt::api::ImageGenerationRequest req;
     req.model = "test-image";
@@ -736,8 +738,8 @@ TEST_F(ComponentStartupGpu, NodeBackendDecideChargesClefEvaluationWorkspaceBytes
 
   const auto fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
   node.SetHostFloor(0);
-  ASSERT_TRUE(
-      node.MapWorkspace(model->activations_needed(), std::max(model->pool_needed(), en::kPagedExtent)));
+  ASSERT_TRUE(node.MapWorkspace(model->activations_needed(),
+                                std::max(model->pool_needed(), en::kPagedExtent)));
   ASSERT_TRUE(node.Start(llmp::base::Bytes(fixed + 32 * en::kPagedExtent)));
   ASSERT_TRUE(model->Register());
   ASSERT_TRUE(model->Bind());

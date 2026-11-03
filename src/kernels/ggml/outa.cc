@@ -72,7 +72,8 @@ bool Dsv4OutALegacyShape(std::uint64_t per, std::uint64_t o_rank, std::uint64_t 
   return per % kLegacyBlockElements == 0 && per == kLegacyPer && o_rank == kLegacyRank &&
          groups == kLegacyGroups && head_dim == kLegacyHeadDim &&
          heads * head_dim == groups * per && p.dims == kLegacyRotary &&
-         p.offset + p.dims == head_dim && Dsv4OutAShape(per, o_rank, groups, head_dim, heads, rows, p);
+         p.offset + p.dims == head_dim &&
+         Dsv4OutAShape(per, o_rank, groups, head_dim, heads, rows, p);
 }
 
 bool Dsv4OutALegacy(const ggml_tensor* w, const ggml_tensor* x, const ggml_tensor* pos,
@@ -80,12 +81,10 @@ bool Dsv4OutALegacy(const ggml_tensor* w, const ggml_tensor* x, const ggml_tenso
   return w != nullptr && x != nullptr && pos != nullptr && w->type == GGML_TYPE_Q8_0 &&
          w->ne[0] > 0 && w->ne[1] > 0 && w->ne[2] > 0 && w->ne[3] == 1 && x->ne[0] > 0 &&
          x->ne[1] > 0 && x->ne[2] > 0 && detail::Aligned(x, 16) && Dsv4OutAFits(w, x, pos, p) &&
-         Dsv4OutALegacyShape(static_cast<std::uint64_t>(w->ne[0]),
-                             static_cast<std::uint64_t>(w->ne[1]),
-                             static_cast<std::uint64_t>(w->ne[2]),
-                             static_cast<std::uint64_t>(x->ne[0]),
-                             static_cast<std::uint64_t>(x->ne[1]),
-                             static_cast<std::uint64_t>(x->ne[2]), p);
+         Dsv4OutALegacyShape(
+             static_cast<std::uint64_t>(w->ne[0]), static_cast<std::uint64_t>(w->ne[1]),
+             static_cast<std::uint64_t>(w->ne[2]), static_cast<std::uint64_t>(x->ne[0]),
+             static_cast<std::uint64_t>(x->ne[1]), static_cast<std::uint64_t>(x->ne[2]), p);
 }
 
 bool Dsv4OutAFits(const ggml_tensor* w, const ggml_tensor* x, const ggml_tensor* pos,

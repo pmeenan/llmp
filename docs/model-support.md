@@ -70,13 +70,13 @@ time. Shared prompt-completion first-token publication remains open.
   end-to-end.
 - **Pipeline & Contract Qualified (M3.5):** The speculative decoding or decision
   pipeline contract (e.g. EAGLE-3, DFlash/2/Laguna, MTP, Jev /v1/systemone) has its
-  feature fusion, verification, and state transition contracts qualified on fixtures,
-  but end-to-end multi-stream runtime serving is not active. Production speculative serving
-  in `llmp-runtime` actively uses `VerifyDraft`, `SampleDraft`, `AdmitDraftsByConfidence`,
-  and `AcceptanceProfile` with validated drafter models (such as DSpark).
-- **Pipeline & Stage Qualified (M3.5):** Multimodal stage contracts (e.g. vision/audio
-  encoders, $2\times 2$ spatial merge, Conformer 128-mel audio) are qualified at component
-  and pipeline stages; production serving currently supports text-stage multimodal token expansion.
+  feature fusion, verification, and state transition contracts tested in helper fixtures,
+  but end-to-end multi-stream runtime serving and real-weight reference comparisons are
+  still open.
+- **Pipeline & Stage Qualified (M3.5):** Multimodal stage helper contracts (e.g. vision/audio
+  encoders, $2\times 2$ spatial merge, Conformer 128-mel audio) are tested in isolated
+  fixtures; production serving currently refuses multimodal chat parts (`400`) until
+  real encoder components and embedding injection are wired.
 - **Pipeline & Route Qualified (M3.5):** Specialized execution pipelines (flow-matching
   DiT, spatio-temporal VAE, speech streaming) are qualified through component references
   and routing protocols, rather than the primary LLM completion server.
@@ -150,19 +150,19 @@ are recorded separately as they complete.
 | [Gemma 4 26B-A4B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_M and [31B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_XL | target, with its assistant as drafter | Served (M3.5, bounded; on the shared engine since M3.6, with the assistant): optimized recipe at context 8,192 and four slots; scalar route beyond | not verified; bounded controls only (below) |
 | [Gemma 4 assistants](#gemma-4-26b-a4b-and-31b) for 26B-A4B and 31B (Q8_0) | drafter | Served (M3.6, on the shared engine), with its target | not verified; the 31B screen's transactions byte-exact (below) |
 | [Llama 3.2 1B Instruct](#llama-32-1b-instruct) Q8_0 and Q4_K_M | target | Served (M3.5, on the shared engine) | paged-correct; decode faster than llama.cpp v0.6.0 (below) |
-| [Phi-3.5-mini-instruct](#phi-35-mini-instruct) Q8_0 | target | Served (M3.5, on the shared engine) | paged-correct (LongRoPE, fused QKV, gate-up SwiGLU) |
-| [Command-R 7B](#command-r-7b) Q8_0 | target | Served (M3.5, on the shared engine) | paged-correct (LayerNorm, parallel attention+FFN, logit scale, NoPE globals) |
-| [Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q1_0 | target | Served (M3.5, on the shared engine) | paged-correct (1-bit Q1_0 on Qwen3.5, with Q4_1 DSpark drafter) |
-| [Ternary-Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q2_0 | target | Served (M3.5, on the shared engine) | paged-correct (2-bit Q2_0 on Qwen3.5, with Q4_1 DSpark drafter; rotated Hadamard variants PQ2_0/PTQ1_0 refused) |
-| [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (9B, 27B, 35B-A3B, Ornith-1.5-27B) | target | Spec, Importer & Component Qualified (M3.5) across GGUF, safetensors, MLX affine, and EXL3 | component-correct (hybrid linear attention schedule `lllf`, 3D expert tensors) |
-| [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec, Importer & Component Qualified (M3.5) across GGUF, NVFP4, MLX 4-bit, and EXL3 | component-correct (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
-| [Kimi Linear, GLM-4.7/5.1 & Mistral Small 4](#kimi-linear-glm-47-and-mistral-small-4) | target | Spec, Importer & Component Qualified (M3.5) across GGUF and EXL3 | component-correct (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
-| [Frontier Models (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)](#frontier-architectures-gpt-oss-mimo-2-llama-4-scout-muse-glimmer) | target | Spec, Importer & Component Qualified (M3.5) across GGUF, MXFP4, safetensors, and EXL3 | component-correct (swiglu_oai, separate output gate, expert/router bias) |
-| [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Importer & Decode Kernel Qualified (M3.5) | component-correct (4-bit/8-bit groupwise affine & symmetric, static `g_idx`) |
-| [Drafter Pipeline Families](#drafter-pipeline-families) (EAGLE-3, DFlash/2/Laguna, MTP, Assistants) | drafter | Pipeline & Contract Qualified (M3.5) across 15 archived drafter checkpoints | contract-qualified (speculative token verification, feature fusion, Markov codebooks) |
-| [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) | encoder / composition | Pipeline & Stage Qualified (M3.5) | stage-qualified ($2\times 2$ spatial merge, Conformer 128-mel audio, mean pooling) |
-| [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (Clef, Clef-flash, Clef-omni) | decision target | Pipeline & Contract Qualified (M3.5) | contract-qualified (125M joint schema head, ragged multi-request batching) |
-| [Media Generation & Speech Models](#media-generation-and-speech-models) (Ming-Image, MiniMax-H3, Breeze-TTS-2, Kokoro, Qwen3-TTS) | generation / speech / MCP | Pipeline & Route Qualified (M3.5) | contract-qualified (flow-matching DiT, 4-channel RGBA, spatio-temporal VAE, 1-frame priority speech streaming, MCP stdio) |
+| [Phi-3.5-mini-instruct](#phi-35-mini-instruct) Q8_0 | target | Spec & Importer Only (M3.5; serving and reference comparison open) | not verified (LongRoPE, fused QKV, gate-up SwiGLU) |
+| [Command-R 7B](#command-r-7b) Q8_0 | target | Spec & Importer Only (M3.5; serving and reference comparison open) | not verified (LayerNorm, parallel attention+FFN, logit scale, NoPE globals) |
+| [Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q1_0 | target | Spec & Importer Only (M3.5; serving and reference comparison open) | not verified (1-bit Q1_0 on Qwen3.5, with Q4_1 DSpark drafter) |
+| [Ternary-Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q2_0 | target | Spec & Importer Only (M3.5; `Normalize` and reference comparison open) | not verified (2-bit `kPq2_0` on Qwen3.5, with Q4_1 DSpark drafter; rotated Hadamard variants `prism.hadamard.*` refused) |
+| [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (9B, 27B, 35B-A3B, Ornith-1.5-27B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, safetensors, MLX affine, and EXL3 | import-only (hybrid linear attention schedule `lllf`, 3D expert tensors) |
+| [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, NVFP4, MLX 4-bit, and EXL3 | import-only (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
+| [Kimi Linear, GLM-4.7/5.1 & Mistral Small 4](#kimi-linear-glm-47-and-mistral-small-4) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF and EXL3 | import-only (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
+| [Frontier Models (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)](#frontier-architectures-gpt-oss-mimo-2-llama-4-scout-muse-glimmer) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, MXFP4, safetensors, and EXL3 | import-only (swiglu_oai, separate output gate, expert/router bias) |
+| [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Importer & Decode Kernel Only (M3.5; reference comparison open) | import-only (4-bit/8-bit groupwise affine & symmetric, static `g_idx`) |
+| [Drafter Pipeline Families](#drafter-pipeline-families) (EAGLE-3, DFlash/2/Laguna, MTP, Assistants) | drafter | Helper & Header Inspection Only (M3.5; declarative components and serving open) | unsupported (speculative token verification, feature fusion, Markov codebooks) |
+| [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) | encoder / composition | Helper & Header Inspection Only (M3.5; declarative components and serving open) | unsupported ($2\times 2$ spatial merge, Conformer 128-mel audio, mean pooling) |
+| [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (Clef, Clef-flash, Clef-omni) | decision target | Helper & Route Only (M3.5; declarative components and `Server::Start` loading open) | unsupported (125M joint schema head, ragged multi-request batching) |
+| [Media Generation & Speech Models](#media-generation-and-speech-models) (Ming-Image, MiniMax-H3, Breeze-TTS-2, Kokoro, Qwen3-TTS) | generation / speech / MCP | Helper & Route Only (M3.5; declarative components and `Server::Start` runners open) | unsupported (flow-matching DiT, 4-channel RGBA, spatio-temporal VAE, 1-frame priority speech streaming, MCP stdio) |
 | [Qwen2.5-0.5B-Instruct FP16](#m2-fixtures) | target | Served (M3.5, on the shared engine) | paged-correct |
 | [Qwen2.5-0.5B-Instruct EXL3](#m2-fixtures) 4.0 and 4.5 bpw | target | Served (M3.5, on the shared engine) | paged-correct |
 
@@ -190,39 +190,43 @@ qualification evidence for each model.*
 
 Production serving in `llmp-runtime` is active and end-to-end qualified for the
 M3 core reference fleet (DeepSeek V4 Flash 0731, Qwen3.8 Flash Next, Qwen-Image-2.1,
-DSpark, and the bounded Gemma models). The M3.5 breadth families above (e.g.
-Nemotron-H, Kimi Linear, GLM-4.7, MiMo-2, Frontier Models, AWQ/GPTQ, Clef,
-Ming-Image, MiniMax-H3, Breeze-TTS-2, Kokoro, Qwen3-TTS) have declarative mappings
-in `src/spec/mappings/`, artifact normalization in `src/import/`, and isolated
-component execution / GGML lowering verified in unit tests (`components_catalog_gpu_test.cc`,
-`m35_format_and_kernel_qualification_test.cc`), but are not registered or served
-as complete end-to-end models in `llmp-runtime`:
+DSpark, and the bounded Gemma models). The M3.5 LLM breadth families above (e.g.
+Nemotron-H, Kimi Linear, GLM-4.7, MiMo-2, Frontier Models, AWQ/GPTQ) and
+Ming-Image have declarative mappings in `src/spec/mappings/`, artifact
+normalization in `src/import/`, and isolated component execution / GGML lowering
+verified in unit tests (`components_catalog_gpu_test.cc`,
+`m35_format_and_kernel_qualification_test.cc`), while the media/decision/drafter
+breadth families (`Clef`, `MiniMax-H3`, `Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`,
+`EmbeddingGemma 2`) currently have standalone helper/inspection code in `src/model/`
+with declarative component mappings open (`C8`); none of these breadth families
+are yet served or verified against real-weight reference outputs in `llmp-runtime`:
 
 - **Image generation (`/v1/images/*`, `/sdapi/v1/*`, chat image routes):** `NodeBackend::GenerateImages`
-  executes `ImageModel::Run` (`Qwen-Image-2.1`) end-to-end via `temp_output_dir` and
-  encodes the generated `width * height * 4` RGBA8 image buffer to PNG.
+  executes `ImageModel::Run` (`Qwen-Image-2.1`) end-to-end (`n = 1`, non-edit) via `temp_output_dir` and
+  encodes the generated `width * height * 4` RGBA8 image buffer to PNG; `/v1/images/edits`, `/sdapi/v1/img2img`, and `n > 1` are explicitly refused (`400`) until edit/batch diffusion execution is wired.
 - **Decision models (`/v1/systemone`):** `NodeBackend::Decide` executes
-  `model::EncodeClefRecord` and `Llm::PreparePrompt` over declarative `PipelineKind::kDecision`
-  models (or a bound `Llm::ClefDecisionHead` hook) and refuses ordinary LLMs without a
-  decision head (`400 / invalid_model_type`).
+  `model::EncodeClefRecord`, `Llm::ScorePrompt`, and `model::EvaluateClefJointHead` when a
+  `Llm::ClefDecisionHead` is explicitly bound, and refuses ordinary LLMs or models without a
+  bound decision head (`400 / invalid_model_type`); automatic `Server::Start` loading of
+  decision models from `[models]` remains open (`C8`).
 - **Speech, transcription, and video routes (`/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/videos`):**
-  `Server::Make` registers declarative `PipelineKind::kSpeech` (`speech_synthesizer`,
-  `audio_transcriber`) and `PipelineKind::kVideo` (`video_generator`) runners over
-  `ModelRunner`, and `NodeBackend` executes bound `Served` pipeline callbacks while
-  refusing models without a bound pipeline (`400 / invalid_model_type`), with no
-  synthetic audio or video fallbacks.
+  `NodeBackend` executes bound `Served` pipeline callbacks (`speech_synthesizer`,
+  `audio_transcriber`, `video_generator`) and refuses models without a bound pipeline
+  (`400 / invalid_model_type`); `Server::Make` currently registers only `PipelineKind::kLlm`
+  and `PipelineKind::kImage`, refusing `kSpeech`, `kVideo`, `kDecision`, and `kEmbedding` until
+  real component-engine runners exist (`C8`).
 - **Multimodal chat intake (`/v1/chat/completions`):** `InspectAndValidateChatMedia`
   validates inline image, audio, and video headers, dimensions, and context token
-  budgets, and `PrepareChat` retains `validated_media`, `media_conditioning`, and
-  SHA-256 `caller_scope` isolation across shared prefixes.
+  budgets, and `chat::ProjectContent` refuses multimodal content parts on text-only
+  models (`400`) until multimodal encoder components and embedding injection are wired (`C8`).
 
-Similarly, production speculative serving in `llmp-runtime` actively uses `VerifyDraft`,
-`VerifySampledDraft` (over aligned per-proposal `DraftProposalMeta`), `SampleDraft`,
-`AdmitDraftsByConfidence`, `AcceptanceProfile`, `ProposeHistoryCopyDrafts`,
-and `SelectCompatibleCohortGroup` with validated drafter models (such as DSpark and Qwen3.8 MTP),
-whereas advanced drafter pipelines (EAGLE-3, DFlash, Laguna) and multimodal perception
-stages (vision/audio encoders) are contract- and stage-qualified in component fixtures
-rather than active multi-stage serving routes.
+Similarly, production speculative serving in `llmp-runtime` uses `VerifyDraft` and
+`SampleDraft` with validated drafter models (such as DSpark and Qwen3.8 MTP), while
+sampled draft verification (`VerifySampledDraft`), confidence-budgeted verification
+(`AdmitDraftsByConfidence`, `min_draft_confidence`), history-copy drafting
+(`ProposeHistoryCopyDrafts`), advanced drafter families (EAGLE-3, DFlash, Laguna), and
+multimodal perception stages (vision/audio encoders) remain under active bring-up and
+benchmark qualification (`C8`).
 
 Native Gemma 2 and Gemma 3 text imports also accept explicit HF query-scale
 metadata, including the 27B scalar values, through the shared components. Gemma
@@ -1348,8 +1352,9 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
 - **Checkpoint:** `bartowski/Phi-3.5-mini-instruct-GGUF@6d70da17`,
   `Phi-3.5-mini-instruct-Q8_0.gguf` (4,061,643,840 bytes).
 - **Tokenizer:** Llama 2 32K SentencePiece from GGUF.
-- **Verified:** Qualified through `import::ReadGguf` -> `import::Normalize` ->
-  `components::ValidateSpec` -> `components::StageLayout` -> `components::BuildStep`
+- **Status (`Spec & Importer Only`):** Tested through `import::ReadGguf` -> `import::Normalize` ->
+  `components::ValidateSpec` -> `components::StageLayout` -> `components::BuildStep`; real-weight
+  reference output comparisons remain open
   ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)). Real
   checkpoints omit `rope.scaling.type = "longrope"` and are recognized via
   `rope_factors_short.weight` with `original_context_length` and `attn_factor`.
@@ -1362,8 +1367,9 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
 - **Checkpoint:** `bartowski/c4ai-command-r7b-12-2024-GGUF@bfc7a934`,
   `c4ai-command-r7b-12-2024-Q8_0.gguf` (8,007,178,816 bytes).
 - **Tokenizer:** Cohere2 BPE (256,000 vocab).
-- **Verified:** Qualified through `import::ReadGguf` -> `import::Normalize` ->
-  `components::ValidateSpec` -> `components::StageLayout` -> `components::BuildStep`
+- **Status (`Spec & Importer Only`):** Tested through `import::ReadGguf` -> `import::Normalize` ->
+  `components::ValidateSpec` -> `components::StageLayout` -> `components::BuildStep`; real-weight
+  reference output comparisons remain open
   ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)).
 
 ## Bonsai-27B and Ternary-Bonsai-27B
@@ -1375,10 +1381,11 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   - `prism-ml/Bonsai-27B-gguf@f10afb35`, `Bonsai-27B-Q1_0.gguf` (1-bit `Q1_0`,
     128 values per 18-byte block) and drafter `Bonsai-27B-dspark-Q4_1.gguf` (`dspark`).
   - `prism-ml/Ternary-Bonsai-27B-gguf@86e89f34`, `Ternary-Bonsai-27B-Q2_0.gguf`
-    (2-bit `Q2_0`, 128 values per 34-byte block: 32 bytes 2-bit codes + 2 bytes FP16
-    scale) and drafter `Ternary-Bonsai-27B-dspark-Q4_1.gguf` (`dspark`).
-- **Verified:** Both 1-bit `Q1_0` and 2-bit `Q2_0` targets pass `ReadGguf`, `Normalize`,
-  `ValidateSpec`, `StageLayout`, and `BuildStep`; both DSpark drafters pass `ReadGguf`
+    (2-bit `kPq2_0`, 128 values per 34-byte block: 2 bytes leading FP16 scale + 32 bytes
+    sequential 2-bit codes `(q - 1) * d`) and drafter `Ternary-Bonsai-27B-dspark-Q4_1.gguf` (`dspark`).
+- **Status:** `Bonsai-27B-Q1_0` passes `ReadGguf`, `Normalize`, `ValidateSpec`, `StageLayout`,
+  and `BuildStep`; `Ternary-Bonsai-27B-Q2_0` passes `ReadGguf` (with `Normalize` and real-weight
+  reference output comparisons open)
   ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)).
 - **Refused Rotated Variants:** Rotated Hadamard checkpoints
   (`Ternary-Bonsai-2-27B-PQ2_0.gguf`, `Ternary-Bonsai-2-27B-PTQ1_0.gguf`,
@@ -1462,8 +1469,8 @@ policy recorded. No broad speed parity claim follows from the batching gain.
 - **Checkpoints:** `Qwen/Qwen3.5-9B`, `Qwen/Qwen3.5-27B`, `Qwen/Qwen3.5-35B-A3B`, and
   `Ornith-1.5-27B` across GGUF, HuggingFace safetensors, MLX affine (`group_size = 64`),
   and EXL3.
-- **Verified:** Qualified through `ReadGguf` / `ReadSafetensors`, `Normalize`,
-  `ValidateSpec`, `StageLayout`, and `BuildStep`
+- **Status (`Spec & Importer Only`):** Tested through `ReadGguf` / `ReadSafetensors`, `Normalize`,
+  `ValidateSpec`, `StageLayout`, and `BuildStep`; real-weight reference output comparisons remain open
   ([MLX report](experiments/m35-qwen35-mlx-and-moe-mapping/README.md),
   [EXL3 report](experiments/m35-exl3-moe-and-checkpoint-qualification/README.md)).
   Handles 8-bit affine router and shared-expert gate, 4-bit affine shared-expert
@@ -1477,11 +1484,11 @@ policy recorded. No broad speed parity claim follows from the batching gain.
 - **Checkpoints:** `nvidia/NVIDIA-Nemotron-3.5-Super-120B-A12B` and
   `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B` across GGUF, NVFP4, MLX 4-bit
   (`8bbcb5b6...`), and EXL3 formats.
-- **Verified:** Qualified across components, declarative mappings, and live checkpoints
+- **Status (`Spec & Importer Only`):** Tested across components, declarative mappings, and checkpoint headers;
+  real-weight reference output comparisons remain open
   ([Mamba2 report](experiments/m35-mla-kda-and-mamba2-components/README.md),
   [Nemotron-H report](experiments/m35-nemotron-h-mapping/README.md),
   [MLX report](experiments/m35-mlx-affine-and-tool-calls-qualification/README.md)).
-  Verified against pinned Flare and ModelOpt comparators on `/mnt/llm`.
 
 ## Kimi Linear, GLM-4.7 and Mistral Small 4
 
@@ -1489,8 +1496,8 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   (Mistral-Small-4-119B-2603).
 - **Checkpoints:** `moonshotai/Kimi-Linear-48B-A3B-Instruct-Q8_0`, `THUDM/GLM-4.7-Flash-Q8_0`,
   `THUDM/GLM-4.7-EXL3`, and `mistralai/Mistral-Small-4-119B-2603-UD-Q4_K_XL`.
-- **Verified:** Qualified through native component reference execution, graph decomposition,
-  and declarative mapping synthesis
+- **Status (`Spec & Importer Only`):** Tested through native component reference execution, graph decomposition,
+  and declarative mapping synthesis; real-weight reference output comparisons remain open
   ([KDA/MLA report](experiments/m35-mla-kda-and-mamba2-components/README.md),
   [mappings report](experiments/m35-kimi-linear-and-glm-mla-mappings/README.md)).
   Supports Kimi Delta Attention (`attention.kda`), split `k_b`/`v_b` MLA projections
@@ -1502,7 +1509,8 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   (Llama 4 Scout 17B-16E), `muse_glimmer` (Muse Glimmer 30B), `qwen3next` (80B-A3B),
   `lfm2` (24B-A2B), `minimax_m2` (MiniMax-M2.7), and `cohere2` (Tiny-Aya).
 - **Checkpoints:** Pinned GGUF, MXFP4, safetensors, and EXL3 fixtures on `/mnt/llm`.
-- **Verified:** Qualified across synthesis, layout, step graphs, and live headers
+- **Status (`Spec & Importer Only`):** Tested across synthesis, layout, step graphs, and checkpoint headers;
+  real-weight reference output comparisons remain open
   ([frontier report](experiments/m35-gpt-oss-mimo-scout-muse-mappings/README.md),
   [format qualification report](experiments/m35-kernels-and-format-matrix-qualification/README.md)).
   Supports clamped SwiGLU (`swiglu_oai`), separate output gate (`attention.dense`), expert bias
@@ -1515,7 +1523,7 @@ policy recorded. No broad speed parity claim follows from the batching gain.
 - **Checkpoints:** AWQ (`quant_method: "awq"`, `version: "gemm"`), GPTQ (`quant_method: "gptq"`,
   `bits: 4 | 8`), and `compressed-tensors` (`nvfp4-pack-quantized`, `pack-quantized` with
   symmetric midpoint zeros synthesis).
-- **Verified:** Importer unpacks codes, scales, and zero points into canonical `Encoding::kAffine`
+- **Status (`Spec & Importer Only`):** Importer unpacks codes, scales, and zero points into canonical `Encoding::kAffine`
   `Layout::kSplit` bytes and executes via `llmp.decode.matrix.affine.split`
   ([importer report](experiments/m35-awq-gptq-compressed-tensors-import/README.md),
   [symmetric report](experiments/m35-symmetric-pack-and-safe-pickle-import/README.md),
@@ -1527,10 +1535,11 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   `kDFlash2`, `kDFlashLaguna`, `kMuseGlimmerAssistant`.
 - **Checkpoints:** All 15 archived drafter checkpoints on `/mnt/llm`
   (`src/model/drafter_pipeline.{h,cc}`).
-- **Status:** Component- and stage-verified config parsing, tensor structure, and operator math
+- **Status (`Helper & Header Inspection Only`):** Standalone config parsing, tensor header inspection, and
+  synthetic operator helpers (`src/model/drafter_pipeline.{h,cc}`; component conversion open under `C8`)
   ([drafters report](experiments/m35-drafters-eagle3-dflash2-and-mtp/README.md));
   MTP and DSpark/block drafters run in production `Llm` cascades (`src/runtime/llm_execution.cc`).
-  Implements EAGLE-3 feature concatenation/fusion, DFlash2 low-rank Markov transition
+  Includes helper math for EAGLE-3 feature concatenation/fusion, DFlash2 low-rank Markov transition
   codebooks, Gemma 4 masked embedding centroid shortlist (2048 centroids, 262,144-element
   token ordering), LiLiCorr dynamic 1D convolution, and MTP stage validation.
 
@@ -1540,30 +1549,24 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   carrier at 16 kHz / 128 mels / 30 s windows, `/v1/audio/transcriptions`), `SigLIP`,
   `Llama 4 Tiles`, `Pixtral`, `DeepSeek V4 Vision-Exp` (N-layout), `Qwen3-Omni`, and
   `google/embeddinggemma-2`.
-- **Status (`C8` open for live `Llm` prefill injection):** Component-qualified through grid
-  computation, patch extraction, and embedding projections, with chat media header/budget
-  intake wired on `/v1/chat/completions`; live encoder-embedding injection into `Llm` prefill
-  steps remains open under `C8`
+- **Status (`Helper & Header Inspection Only`, `C8` open):** Standalone grid calculators, patch extraction,
+  and embedding projection helpers in `src/model/vision_encoder.{h,cc}` and `src/model/embedding_pipeline.{h,cc}`,
+  with chat media header/budget intake wired on `/v1/chat/completions`; declarative IR components and live
+  encoder-embedding injection into `Llm` prefill steps remain open under `C8`
   ([vision report](experiments/m35-vision-towers-and-multimodal-encoders/README.md),
   [audio report](experiments/m35-audio-intake-and-windowing/README.md),
   [EmbeddingGemma report](experiments/m35-embeddinggemma2-assessment/README.md)).
-  Supports $2\times 2$ spatial merge, interleaved 3D M-RoPE, Gemma bidirectional span masks,
-  DeepSeek N-layout packing, and Matryoshka mean pooling.
 
 ## Decision Models over Jev /v1/systemone
 
 - **Models:** `Cloudflare/clef`, `Cloudflare/clef-flash`, `Cloudflare/clef-omni`.
-- **Status (`C8` open for `Server::Start` artifact loading):** Component-qualified across
-  prompt/span encoding, joint schema head evaluation (`EvaluateClefJointHead`), and ragged
-  multi-request batching; `NodeBackend::Decide` executes bound `Llm::ClefDecisionHead` models
-  (with explicit `extract_hidden_states` and `RequestMemory` charging) and refuses ordinary
-  LLMs without a decision head (`400 / invalid_model_type`), while `Server::Start` loading of
-  `joint_head.safetensors` from `[models]` remains open under `C8`
+- **Status (`Helper & Route Only`, `C8` open):** Standalone prompt/span encoding, joint schema head
+  evaluation (`EvaluateClefJointHead`), and ragged multi-request batching helpers in `src/model/clef_pipeline.{h,cc}`;
+  `NodeBackend::Decide` executes bound `Llm::ClefDecisionHead` models (with explicit `extract_hidden_states`
+  and `RequestMemory` charging) and refuses ordinary LLMs without a decision head (`400 / invalid_model_type`),
+  while declarative decision components and `Server::Start` loading from `[models]` remain open under `C8`
   ([clef report](experiments/m35-clef-decision-head-and-execution/README.md),
   [Jev API report](experiments/m35-jev-systemone-api/README.md)).
-  Implements the 125M 2-layer bidirectional non-causal `ClefJointSchemaHead`, TypeSafe wire
-  confidence, CLEF top-probability confidence, and ragged multi-request execution with zero
-  state retained across requests.
 
 ## Media Generation and Speech Models
 
@@ -1573,22 +1576,22 @@ policy recorded. No broad speed parity claim follows from the batching gain.
     `/sdapi/v1/txt2img`, and chat `message.images` (while `/v1/images/edits`, `/sdapi/v1/img2img`,
     and `n > 1` batching are parsed at the HTTP layer and explicitly refused by
     `NodeBackend::GenerateImages` until edit/batch diffusion execution is wired under `C8`);
-    `Ming-Image-0.1-Design` 5-component flow-matching DiT and 4-channel RGBA pipeline are
-    component-qualified
+    `Ming-Image-0.1-Design` 5-component flow-matching DiT and 4-channel RGBA components are
+    tested on synthetic fixtures while real-weight reference image comparisons remain open
     ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
     [WebUI report](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md)).
-  - `MiniMax-H3`: Spatio-temporal DiT, 16× spatial / 4× temporal VAE, and `/v1/videos` async job
-    lifecycle (`VideoJobStore` with `RequestMemory` MP4 accounting and cancellation on `DELETE`);
+  - `MiniMax-H3`: Standalone spatio-temporal grid calculator (`src/model/video_pipeline.{h,cc}`) and `/v1/videos`
+    async job lifecycle (`VideoJobStore` with `RequestMemory` MP4 accounting and cancellation on `DELETE`);
     `NodeBackend::GenerateVideo` executes bound `Served::video_generator()` callbacks and refuses
-    unbound models (`Server::Start` video runner registration open under `C8`)
+    unbound models (declarative video components and `Server::Start` video runner registration open under `C8`)
     ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
     [routes report](experiments/m35-media-generation-routes/README.md)).
-  - Text-to-Speech & Transcriptions: `Breeze-TTS-2`, `Kokoro-82M` (native misaki G2P + safe PyTorch
-    zip/pickle reader), `Qwen3-TTS-12Hz` (`/v1/audio/speech` with 1-frame priority chunk streaming
-    and speaker cache), and `/v1/audio/transcriptions` are component- and route-qualified;
-    `NodeBackend::SynthesizeSpeech` and `TranscribeAudio` execute bound `Served::speech_synthesizer()`
-    and `Served::audio_transcriber()` callbacks and refuse unbound models (`Server::Start`
-    speech/transcription runner registration open under `C8`)
+  - Text-to-Speech & Transcriptions: `Breeze-TTS-2`, `Kokoro-82M` (rule-based English G2P + safe PyTorch
+    zip/pickle reader), `Qwen3-TTS-12Hz` (`/v1/audio/speech` with 1-frame priority chunk schedule
+    and speaker cache), and `/v1/audio/transcriptions` have standalone helpers (`src/model/speech_pipeline.{h,cc}`)
+    and HTTP routes; `NodeBackend::SynthesizeSpeech` and `TranscribeAudio` execute bound
+    `Served::speech_synthesizer()` and `Served::audio_transcriber()` callbacks and refuse unbound
+    models (declarative speech/transcription components and `Server::Start` runner registration open under `C8`)
     ([speech report](experiments/m35-speech-tts-pipelines/README.md)).
   - MCP Media Server: `llmp mcp-media` exposing image/speech/video tools over stdio JSON-RPC 2.0
     ([MCP report](experiments/m35-mcp-media-server/README.md)).

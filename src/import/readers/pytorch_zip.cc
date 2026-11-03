@@ -228,8 +228,8 @@ std::expected<std::map<std::string, ZipEntry, std::less<>>, Error> ParseZipDirec
 
     const std::uint16_t loc_name_len = ReadU16Le(loc + 26);
     const std::uint16_t loc_extra_len = ReadU16Le(loc + 28);
-    const std::uint64_t loc_header_len =
-        30ULL + static_cast<std::uint64_t>(loc_name_len) + static_cast<std::uint64_t>(loc_extra_len);
+    const std::uint64_t loc_header_len = 30ULL + static_cast<std::uint64_t>(loc_name_len) +
+                                         static_cast<std::uint64_t>(loc_extra_len);
     if (bytes.size() - local_offset < loc_header_len) {
       return Fail(Rule::kContainer, "ZIP local file header exceeds archive bounds", file_index);
     }
@@ -365,15 +365,13 @@ std::expected<void, Error> Flatten(const PickleValuePtr& root, std::vector<Tenso
       continue;
     }
     if (++visited_items > kMaxFlattenedItems) {
-      return Fail(Rule::kBounds,
-                  "pytorch_zip: dictionary traversal exceeds maximum item bound",
+      return Fail(Rule::kBounds, "pytorch_zip: dictionary traversal exceeds maximum item bound",
                   file_index);
     }
     const auto& [key, subval] = cur.dict->dict_items[cur.next_idx++];
     if (!subval) continue;
     if (cur.prefix.size() + 1 + key.size() > kMaxTensorNameBytes) {
-      return Fail(Rule::kBounds,
-                  "pytorch_zip: flattened tensor name exceeds maximum length",
+      return Fail(Rule::kBounds, "pytorch_zip: flattened tensor name exceeds maximum length",
                   file_index);
     }
     std::string name = cur.prefix.empty() ? key : cur.prefix + "." + key;
@@ -389,8 +387,7 @@ std::expected<void, Error> Flatten(const PickleValuePtr& root, std::vector<Tenso
       frames.push_back(Frame{.dict = subval.get(), .prefix = std::move(name), .next_idx = 0});
     } else if (subval->kind == PickleValue::Kind::kTensor) {
       if (out.size() >= kMaxFlattenedTensors) {
-        return Fail(Rule::kBounds,
-                    "pytorch_zip: flattened tensor count exceeds maximum bound",
+        return Fail(Rule::kBounds, "pytorch_zip: flattened tensor count exceeds maximum bound",
                     file_index);
       }
       if (!seen_names.insert(name).second) {
@@ -1039,8 +1036,8 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           t.extent.offset = storage->storage_offset + storage_offset * storage->elem_bytes;
           t.extent.bytes = numel * storage->elem_bytes;
 
-          auto val = MakeNode(
-              PickleValue{.kind = PickleValue::Kind::kTensor, .tensor = std::move(t)});
+          auto val =
+              MakeNode(PickleValue{.kind = PickleValue::Kind::kTensor, .tensor = std::move(t)});
           if (!val) return std::unexpected(val.error());
           if (auto ok = Push(std::move(*val)); !ok) return std::unexpected(ok.error());
         } else if ((*callable)->global_module == "collections" &&

@@ -179,8 +179,8 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Csf(CsfCodec codec, std::uint
 std::expected<PartRoutePlan, Error> PartRoutePlan::AffineUnpack(
     const AffinePackInfo& info, std::optional<HeadPermutationPlan> permutation) {
   if (info.kind == AffinePackKind::kSymmetricMidpointZeros && info.bits == 0) {
-    if (info.k == 0 || info.k % 2 != 0 || info.n == 0 || info.group != 1 ||
-        info.scale_bytes == 0 || permutation.has_value()) {
+    if (info.k == 0 || info.k % 2 != 0 || info.n == 0 || info.group != 1 || info.scale_bytes == 0 ||
+        permutation.has_value()) {
       return Bad("invalid interleaved row unpack parameters");
     }
     PartRoutePlan out;
@@ -435,16 +435,14 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
             const std::uint64_t dst = (row_idx / 2U) * row_bytes_ + in_row;
             std::uint64_t copied = 0;
             while (copied < step) {
-              if (buf_used > 0 &&
-                  (buf_dst + buf_used != dst + copied || buf_used == buf.size())) {
+              if (buf_used > 0 && (buf_dst + buf_used != dst + copied || buf_used == buf.size())) {
                 if (auto ok = emit(buf_dst, std::span(buf).first(buf_used)); !ok) return ok;
                 acknowledged_ += buf_used;
                 buf_used = 0;
               }
               if (buf_used == 0) buf_dst = dst + copied;
-              const std::size_t chunk =
-                  std::min<std::size_t>(static_cast<std::size_t>(step - copied),
-                                        buf.size() - buf_used);
+              const std::size_t chunk = std::min<std::size_t>(
+                  static_cast<std::size_t>(step - copied), buf.size() - buf_used);
               std::memcpy(buf.data() + buf_used,
                           input.data() + static_cast<std::size_t>((pos - received_) + copied),
                           chunk);

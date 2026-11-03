@@ -947,9 +947,8 @@ TEST(ComponentsCatalogGpuTest, EveryCatalogComponentAndFormatMatchesCpuReference
   }
 }
 
-void RunScanGpuCase(std::uint64_t sk, std::uint64_t sv, std::uint64_t qk_heads,
-                    std::uint64_t heads, std::uint64_t rows, bool ssd, bool channelwise_g,
-                    bool expect_fused = true) {
+void RunScanGpuCase(std::uint64_t sk, std::uint64_t sv, std::uint64_t qk_heads, std::uint64_t heads,
+                    std::uint64_t rows, bool ssd, bool channelwise_g, bool expect_fused = true) {
   auto& env = CatalogGpuEnvironment::Instance();
   DeviceBufferScope mem{env.execution(), env.stream(), {}};
 
@@ -1001,8 +1000,10 @@ void RunScanGpuCase(std::uint64_t sk, std::uint64_t sv, std::uint64_t qk_heads,
     for (std::uint64_t gh = 0; gh < qk_heads; ++gh) {
       const float group_bias = static_cast<float>(gh + 1) * 0.25F;
       for (std::uint64_t j = 0; j < sk; ++j) {
-        q_val[(r * qk_heads + gh) * sk + j] = dist(rng) + group_bias * ((j % 2 == 0) ? 1.0F : -0.7F);
-        k_val[(r * qk_heads + gh) * sk + j] = dist(rng) + group_bias * ((j % 2 == 0) ? 0.8F : -1.1F);
+        q_val[(r * qk_heads + gh) * sk + j] =
+            dist(rng) + group_bias * ((j % 2 == 0) ? 1.0F : -0.7F);
+        k_val[(r * qk_heads + gh) * sk + j] =
+            dist(rng) + group_bias * ((j % 2 == 0) ? 0.8F : -1.1F);
       }
     }
   }
@@ -1011,13 +1012,14 @@ void RunScanGpuCase(std::uint64_t sk, std::uint64_t sv, std::uint64_t qk_heads,
   for (std::uint64_t r = 0; r < rows; ++r) {
     for (std::uint64_t h = 0; h < heads; ++h) {
       for (std::uint64_t j = 0; j < g_ch; ++j) {
-        const float ch_slope = channelwise_g ? (-0.05F - 1.6F * static_cast<float>(j) /
-                                                             static_cast<float>(std::max<std::uint64_t>(1, g_ch - 1)))
-                                             : -0.35F;
+        const float ch_slope =
+            channelwise_g ? (-0.05F - 1.6F * static_cast<float>(j) /
+                                          static_cast<float>(std::max<std::uint64_t>(1, g_ch - 1)))
+                          : -0.35F;
         g_val[(r * heads + h) * g_ch + j] = ch_slope + 0.05F * dist(rng);
       }
-      beta_val[r * heads + h] = ssd ? (0.4F + 0.2F * std::abs(dist(rng)))
-                                    : (0.25F + 0.5F * std::abs(dist(rng)));
+      beta_val[r * heads + h] =
+          ssd ? (0.4F + 0.2F * std::abs(dist(rng))) : (0.25F + 0.5F * std::abs(dist(rng)));
     }
   }
   for (float& x : state_val) x = 0.4F * dist(rng);
@@ -1073,13 +1075,13 @@ void RunScanGpuCase(std::uint64_t sk, std::uint64_t sv, std::uint64_t qk_heads,
   const auto [want_out, want_state] = run_oracle(false, false);
 
   const std::vector<ir::TensorId> staged(g.inputs().begin(), g.inputs().end());
-  auto plan = pl::Plan(g.Clone(), env.registry(), {.device_class = "sm_121", .arch = 121},
-                       pl::Policy{},
-                       {.staged = staged,
-                        .written = kg::WrittenBytes,
-                        .within = kg::WithinRoot,
-                        .activation_alignment = 256,
-                        .alignment_staged = staged});
+  auto plan =
+      pl::Plan(g.Clone(), env.registry(), {.device_class = "sm_121", .arch = 121}, pl::Policy{},
+               {.staged = staged,
+                .written = kg::WrittenBytes,
+                .within = kg::WithinRoot,
+                .activation_alignment = 256,
+                .alignment_staged = staged});
   ASSERT_TRUE(plan.has_value()) << plan.error().detail;
 
   kn::Addresses measure_addrs;

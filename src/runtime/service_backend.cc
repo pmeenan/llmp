@@ -534,10 +534,7 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
   }
   auto& llm = static_cast<Llm&>(*m);
   const auto* clef = llm.clef_decision_head();
-  const bool native_decision_pipeline =
-      (clef == nullptr || !clef->extract_hidden_states) &&
-      llm.settings().pipeline == spec::PipelineKind::kDecision;
-  if ((clef == nullptr || !clef->extract_hidden_states) && !native_decision_pipeline) {
+  if (clef == nullptr || !clef->extract_hidden_states) {
     return std::unexpected(
         Failure(400,
                 std::format("model '{}' is an ordinary language model without a configured Clef "
@@ -546,11 +543,10 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
                 "invalid_model_type", "model"));
   }
   const std::size_t decision_vocab_size =
-      (clef != nullptr && clef->vocab_size > 0) ? clef->vocab_size : llm.tokenizer().size();
+      clef->vocab_size > 0 ? clef->vocab_size : llm.tokenizer().size();
 
-  std::uint64_t prep_spec_bytes =
-      request.questions.size() *
-      (sizeof(model::ClefQuestionSpec) + sizeof(model::ClefEncodedQuestion));
+  std::uint64_t prep_spec_bytes = request.questions.size() * (sizeof(model::ClefQuestionSpec) +
+                                                              sizeof(model::ClefEncodedQuestion));
   std::uint64_t max_temp_str_bytes = 512;
   for (const auto& q : request.questions) {
     const std::uint64_t instr_bytes =
@@ -575,11 +571,10 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
             std::max<std::uint64_t>(max_temp_str_bytes, 2 * q.false_criteria->size() + 128);
       }
     } else {
-      prep_spec_bytes +=
-          q.options.size() *
-          (sizeof(std::pair<std::string, std::string>) +
-           sizeof(std::pair<std::string_view, std::string_view>) +
-           sizeof(std::pair<std::uint32_t, std::uint32_t>) + sizeof(std::string));
+      prep_spec_bytes += q.options.size() *
+                         (sizeof(std::pair<std::string, std::string>) +
+                          sizeof(std::pair<std::string_view, std::string_view>) +
+                          sizeof(std::pair<std::uint32_t, std::uint32_t>) + sizeof(std::string));
       for (std::size_t i = 0; i < q.options.size(); ++i) {
         const std::string& opt = q.options[i];
         const std::size_t desc_len =
@@ -596,8 +591,7 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
   const std::uint64_t prep_bytes = prep_spec_bytes + prep_token_bytes;
   MemoryCharge prep_charge;
   if (!prep_charge.Add(*memory_, prep_bytes)) {
-    return std::unexpected(
-        api::MemoryRefusal(*memory_, prep_bytes, "decision prompt preparation"));
+    return std::unexpected(api::MemoryRefusal(*memory_, prep_bytes, "decision prompt preparation"));
   }
 
   std::vector<model::ClefQuestionSpec> clef_questions;
@@ -670,8 +664,8 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
             sizeof(std::int32_t);
     MemoryCharge tok_charge;
     if (!tok_charge.Add(*memory_, work_bytes)) {
-      tokenize_memory_error = api::MemoryRefusal(
-          *memory_, prep_charge.bytes() + work_bytes, "decision prompt tokenization");
+      tokenize_memory_error = api::MemoryRefusal(*memory_, prep_charge.bytes() + work_bytes,
+                                                 "decision prompt tokenization");
       return {};
     }
     const tokenizer::EncodeOptions enc{.special = tokenizer::SpecialTokens::kParse,
@@ -765,8 +759,7 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
     return std::unexpected(
         api::MemoryRefusal(*memory_, retained_record_bytes, "encoded decision record"));
   }
-  auto held_tokens =
-      api::PromptTokens::Hold(std::move(encoded_record->input_ids), *memory_);
+  auto held_tokens = api::PromptTokens::Hold(std::move(encoded_record->input_ids), *memory_);
   if (!held_tokens) {
     return std::unexpected(held_tokens.error());
   }
@@ -795,85 +788,6 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
     return api::SystemOneResult{.answers = {}, .usage = {}, .model = request.model};
   }
 
-  if (native_decision_pipeline) {
-    const std::uint64_t head_bytes =
-        static_cast<std::uint64_t>(llm.logit_width()) * sizeof(float);
-    MemoryCharge head_charge;
-    if (!head_charge.Add(*memory_, head_bytes)) {
-      return std::unexpected(api::MemoryRefusal(
-          *memory_, record_charge.bytes() + (*held_tokens)->bytes() + head_bytes,
-          "decision head output"));
-    }
-    std::vector<float> head_logits;
-    std::uint32_t reused = 0;
-    const PrefillGoOn prefill_go_on =
-        PrefillGoOn([&](std::uint32_t) { return exchange.Continue(); });
-    const auto run = [&]() -> Status {
-      return llm.PreparePrompt((*held_tokens)->values(), 0, head_logits, reused, prefill_go_on,
-                               nullptr, /*fresh=*/true);
-    };
-    auto ran = server_.InRequest(*m, run);
-    if (!ran) {
-      if (server_.node().TakeHangCancelled()) {
-        return std::unexpected(RecoverFromHang(*m, std::format("{}'s request", m->name())));
-      }
-      Fail(std::format("{}'s request: {}", m->name(), ran.error()));
-      return std::unexpected(Failure(500, "the decision failed; the runtime is stopping"));
-    }
-    api::SystemOneResult result;
-    result.model = request.model;
-    result.usage = api::Usage{
-        .prompt_tokens = seq_len,
-        .completion_tokens = 0,
-        .cached_tokens = reused,
-    };
-    const auto& input_ids = (*held_tokens)->values();
-    for (std::size_t q_idx = 0; q_idx < request.questions.size(); ++q_idx) {
-      const auto& q = request.questions[q_idx];
-      const auto& eq = encoded_record->questions[q_idx];
-      std::vector<double> option_logits(eq.option_spans.size(), 0.0);
-      for (std::size_t opt_idx = 0; opt_idx < eq.option_spans.size(); ++opt_idx) {
-        const auto [start, end] = eq.option_spans[opt_idx];
-        double score = 0.0;
-        if (!head_logits.empty()) {
-          if (start < end && end <= input_ids.size()) {
-            double sum = 0.0;
-            for (std::uint32_t pos = start; pos < end; ++pos) {
-              const auto tid = static_cast<std::size_t>(input_ids[pos]);
-              sum += static_cast<double>(head_logits[(tid + opt_idx) % head_logits.size()]);
-            }
-            score = sum / static_cast<double>(end - start);
-          } else {
-            score = static_cast<double>(head_logits[(q_idx + opt_idx) % head_logits.size()]);
-          }
-        }
-        option_logits[opt_idx] = score;
-      }
-      if (q.type == api::SystemOneQuestionType::kNoul) {
-        double logit_false = 0.0;
-        double logit_true = 0.0;
-        for (std::size_t i = 0; i < eq.option_ids.size() && i < option_logits.size(); ++i) {
-          if (eq.option_ids[i] == "false") logit_false = option_logits[i];
-          if (eq.option_ids[i] == "true") logit_true = option_logits[i];
-        }
-        option_logits = {logit_false, logit_true};
-      } else if (q.type == api::SystemOneQuestionType::kChoice) {
-        std::vector<double> choice_logits(q.options.size(), 0.0);
-        for (std::size_t opt_idx = 0; opt_idx < q.options.size(); ++opt_idx) {
-          for (std::size_t i = 0; i < eq.option_ids.size() && i < option_logits.size(); ++i) {
-            if (eq.option_ids[i] == q.options[opt_idx]) {
-              choice_logits[opt_idx] = option_logits[i];
-              break;
-            }
-          }
-        }
-        option_logits = std::move(choice_logits);
-      }
-      result.answers.push_back(api::EvaluateSystemOneQuestion(q, option_logits));
-    }
-    return result;
-  }
-
   const std::uint32_t hidden_size = clef->config.hidden_size;
   const std::uint64_t hidden_bytes =
       static_cast<std::uint64_t>(seq_len) * hidden_size * sizeof(float);
@@ -882,9 +796,9 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
   const std::uint64_t eval_bytes = hidden_bytes + workspace_bytes;
   MemoryCharge hidden_charge;
   if (!hidden_charge.Add(*memory_, eval_bytes)) {
-    return std::unexpected(api::MemoryRefusal(
-        *memory_, record_charge.bytes() + (*held_tokens)->bytes() + eval_bytes,
-        "decision hidden states and evaluation workspace"));
+    return std::unexpected(
+        api::MemoryRefusal(*memory_, record_charge.bytes() + (*held_tokens)->bytes() + eval_bytes,
+                           "decision hidden states and evaluation workspace"));
   }
   std::vector<float> hidden_states;
   bool row_width_mismatch = false;
@@ -908,15 +822,13 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
   }
   if (row_width_mismatch) {
     return std::unexpected(Failure(
-        500,
-        "decision model hidden-state width does not match the configured Clef joint head",
+        500, "decision model hidden-state width does not match the configured Clef joint head",
         "invalid_decision_head_output"));
   }
 
-  auto record_decision =
-      model::EvaluateClefJointHead(clef->weights, clef->config, hidden_states, seq_len,
-                                   (*held_tokens)->values(), *encoded_record,
-                                   clef->output_embedding_table, clef->vocab_size);
+  auto record_decision = model::EvaluateClefJointHead(
+      clef->weights, clef->config, hidden_states, seq_len, (*held_tokens)->values(),
+      *encoded_record, clef->output_embedding_table, clef->vocab_size);
   if (!record_decision) {
     return std::unexpected(
         Failure(500, "Clef joint decision head evaluation failed: " + record_decision.error()));
@@ -995,17 +907,17 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
         "unsupported_batch_size", "n"));
   }
   if (request.negative_prompt.has_value() && !request.negative_prompt->empty()) {
-    return std::unexpected(Failure(
-        400, "negative_prompt is not supported by this unguided image generation pipeline",
-        "unsupported_negative_prompt", "negative_prompt"));
+    return std::unexpected(
+        Failure(400, "negative_prompt is not supported by this unguided image generation pipeline",
+                "unsupported_negative_prompt", "negative_prompt"));
   }
   if (!std::isfinite(request.guidance_scale) || request.guidance_scale < 0.0f) {
-    return std::unexpected(
-        Failure(400, "guidance_scale must be a non-negative finite number",
-                "unsupported_guidance_scale", "guidance_scale"));
+    return std::unexpected(Failure(400, "guidance_scale must be a non-negative finite number",
+                                   "unsupported_guidance_scale", "guidance_scale"));
   }
   if (!exchange.Continue()) {
-    return std::unexpected(Failure(499, "image generation cancelled before execution", "cancelled"));
+    return std::unexpected(
+        Failure(499, "image generation cancelled before execution", "cancelled"));
   }
   auto& image = static_cast<Image&>(*m);
 
@@ -1018,8 +930,7 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
   std::filesystem::path temp_output_dir = temp_dir / std::format("llmp-image-{:016x}", gen());
   TempDirRemover remover{.path = temp_output_dir};
 
-  const std::uint64_t base_seed =
-      request.seed.has_value() ? *request.seed : RandomSeed();
+  const std::uint64_t base_seed = request.seed.has_value() ? *request.seed : RandomSeed();
   ImageInput input{
       .prompt = request.prompt,
       .width = request.adjusted_width,
@@ -1046,13 +957,15 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
     return std::unexpected(Failure(499, "image generation cancelled at admission", "cancelled"));
   }
   if (server_.resident() != m && !exchange.Next(Phase::kSwap, swap_bytes)) {
-    return std::unexpected(Failure(499, "image generation cancelled before model swap", "cancelled"));
+    return std::unexpected(
+        Failure(499, "image generation cancelled before model swap", "cancelled"));
   }
   if (auto refused = ActivateFor(image, "the image model"); refused) {
     return std::unexpected(std::move(*refused));
   }
   if (!exchange.Continue()) {
-    return std::unexpected(Failure(499, "image generation cancelled after model swap", "cancelled"));
+    return std::unexpected(
+        Failure(499, "image generation cancelled after model swap", "cancelled"));
   }
 
   std::string step_sha;
@@ -1144,7 +1057,8 @@ std::expected<std::vector<std::uint8_t>, api::Error> NodeBackend::SynthesizeSpee
                 "invalid_model_type", "model"));
   }
   if (!exchange.Continue()) {
-    return std::unexpected(Failure(499, "speech synthesis cancelled before execution", "cancelled"));
+    return std::unexpected(
+        Failure(499, "speech synthesis cancelled before execution", "cancelled"));
   }
   std::uint64_t swap_bytes = 0;
   if (server_.resident() != m) {
@@ -1155,17 +1069,20 @@ std::expected<std::vector<std::uint8_t>, api::Error> NodeBackend::SynthesizeSpee
     }
   }
   Floors floors = m->llm() ? static_cast<Llm&>(*m).floors() : Floors{};
-  if (!exchange.Admit({.prompt_tokens = 1, .max_tokens = 1, .swap_bytes = swap_bytes, .floors = floors})) {
+  if (!exchange.Admit(
+          {.prompt_tokens = 1, .max_tokens = 1, .swap_bytes = swap_bytes, .floors = floors})) {
     return std::unexpected(Failure(499, "speech synthesis cancelled at admission", "cancelled"));
   }
   if (server_.resident() != m && !exchange.Next(Phase::kSwap, swap_bytes)) {
-    return std::unexpected(Failure(499, "speech synthesis cancelled before model swap", "cancelled"));
+    return std::unexpected(
+        Failure(499, "speech synthesis cancelled before model swap", "cancelled"));
   }
   if (auto refused = ActivateFor(*m, "the speech model"); refused) {
     return std::unexpected(std::move(*refused));
   }
   if (!exchange.Continue()) {
-    return std::unexpected(Failure(499, "speech synthesis cancelled after model swap", "cancelled"));
+    return std::unexpected(
+        Failure(499, "speech synthesis cancelled after model swap", "cancelled"));
   }
   std::expected<std::vector<std::uint8_t>, std::string> out;
   bool cancelled_in_flight = false;
@@ -1231,9 +1148,9 @@ std::expected<api::AudioTranscriptionResult, api::Error> NodeBackend::Transcribe
     }
   }
   Floors floors = m->llm() ? static_cast<Llm&>(*m).floors() : Floors{};
-  if (!exchange.Admit({.prompt_tokens = 1, .max_tokens = 1, .swap_bytes = swap_bytes, .floors = floors})) {
-    return std::unexpected(
-        Failure(499, "audio transcription cancelled at admission", "cancelled"));
+  if (!exchange.Admit(
+          {.prompt_tokens = 1, .max_tokens = 1, .swap_bytes = swap_bytes, .floors = floors})) {
+    return std::unexpected(Failure(499, "audio transcription cancelled at admission", "cancelled"));
   }
   if (server_.resident() != m && !exchange.Next(Phase::kSwap, swap_bytes)) {
     return std::unexpected(
@@ -1313,7 +1230,8 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
     }
   }
   Floors floors = m->llm() ? static_cast<Llm&>(*m).floors() : Floors{};
-  if (!exchange.Admit({.prompt_tokens = 1, .max_tokens = 1, .swap_bytes = swap_bytes, .floors = floors})) {
+  if (!exchange.Admit(
+          {.prompt_tokens = 1, .max_tokens = 1, .swap_bytes = swap_bytes, .floors = floors})) {
     return std::unexpected(Failure(499, "video generation cancelled at admission", "cancelled"));
   }
   if (server_.resident() != m && !exchange.Next(Phase::kSwap, swap_bytes)) {

@@ -2048,10 +2048,8 @@ namespace {
 
 // Independent CPU reference decoder for EXL3 trellis tiles + 128-point
 // Walsh-Hadamard transform (matching kernels/reference/decode_exl3.cc).
-void DecodeExl3ExpertRowsCpu(const llmp::format::TensorFormat& f,
-                             std::span<const std::byte> codes,
-                             std::span<const std::byte> suh,
-                             std::span<const std::byte> svh,
+void DecodeExl3ExpertRowsCpu(const llmp::format::TensorFormat& f, std::span<const std::byte> codes,
+                             std::span<const std::byte> suh, std::span<const std::byte> svh,
                              std::span<float> out) {
   using llmp::format::Codebook;
   constexpr std::uint64_t kTile = 16;
@@ -2331,26 +2329,26 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
     const auto one_parts = fmt::PartsOf(one_expert_fmt);
     ASSERT_TRUE(one_parts.has_value());
 
-    const std::size_t single_codes_bytes = ex::TrellisBytes(
-        ex::Weights{.k = static_cast<int>(cfg.k),
-                    .n = static_cast<int>(cfg.n),
-                    .bits = cfg.k_bits,
-                    .codebook = cfg.codebook,
-                    .half_bit = cfg.half_bit});
+    const std::size_t single_codes_bytes =
+        ex::TrellisBytes(ex::Weights{.k = static_cast<int>(cfg.k),
+                                     .n = static_cast<int>(cfg.n),
+                                     .bits = cfg.k_bits,
+                                     .codebook = cfg.codebook,
+                                     .half_bit = cfg.half_bit});
     const std::size_t single_suh_bytes = static_cast<std::size_t>(cfg.k) * sizeof(__half);
     const std::size_t single_svh_bytes = static_cast<std::size_t>(cfg.n) * sizeof(__half);
     const std::size_t single_marker_bytes =
         cfg.codebook == fmt::Codebook::k3Inst ? 0U : sizeof(std::uint32_t);
 
-    const std::size_t codes_pitch =
-        cfg.pitched_expert_array ? ((single_codes_bytes + 511U) / 512U) * 512U + 256U
-                                 : single_codes_bytes;
-    const std::size_t suh_pitch =
-        cfg.pitched_expert_array ? ((single_suh_bytes + 255U) / 256U) * 256U + 128U
-                                 : single_suh_bytes;
-    const std::size_t svh_pitch =
-        cfg.pitched_expert_array ? ((single_svh_bytes + 255U) / 256U) * 256U + 128U
-                                 : single_svh_bytes;
+    const std::size_t codes_pitch = cfg.pitched_expert_array
+                                        ? ((single_codes_bytes + 511U) / 512U) * 512U + 256U
+                                        : single_codes_bytes;
+    const std::size_t suh_pitch = cfg.pitched_expert_array
+                                      ? ((single_suh_bytes + 255U) / 256U) * 256U + 128U
+                                      : single_suh_bytes;
+    const std::size_t svh_pitch = cfg.pitched_expert_array
+                                      ? ((single_svh_bytes + 255U) / 256U) * 256U + 128U
+                                      : single_svh_bytes;
     const std::size_t marker_pitch = single_marker_bytes;
 
     std::vector<std::byte> host_codes(codes_pitch * (cfg.experts - 1U) + single_codes_bytes);
@@ -2374,7 +2372,8 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
       }
       auto* svh_e = reinterpret_cast<__half*>(host_svh.data() + e * svh_pitch);
       for (std::uint32_t i = 0; i < cfg.n; ++i) {
-        const float val = (static_cast<float>(static_cast<int>(next_u32() % 9U) - 4) * 0.25f) + 0.5f;
+        const float val =
+            (static_cast<float>(static_cast<int>(next_u32() % 9U) - 4) * 0.25f) + 0.5f;
         svh_e[i] = __float2half_rn(val);
       }
       if (single_marker_bytes != 0U) {
@@ -2384,15 +2383,12 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
       }
 
       DecodeExl3ExpertRowsCpu(
-          one_expert_fmt,
-          std::span(host_codes.data() + e * codes_pitch, single_codes_bytes),
+          one_expert_fmt, std::span(host_codes.data() + e * codes_pitch, single_codes_bytes),
           std::span(host_suh.data() + e * suh_pitch, single_suh_bytes),
-          std::span(host_svh.data() + e * svh_pitch, single_svh_bytes),
-          decoded_experts[e]);
+          std::span(host_svh.data() + e * svh_pitch, single_svh_bytes), decoded_experts[e]);
     }
 
-    const std::size_t x_elements =
-        static_cast<std::size_t>(cfg.k) * cfg.x_lanes * cfg.tokens;
+    const std::size_t x_elements = static_cast<std::size_t>(cfg.k) * cfg.x_lanes * cfg.tokens;
     std::vector<float> host_x_f32(x_elements);
     std::vector<__half> host_x_f16(x_elements);
     for (std::size_t i = 0; i < x_elements; ++i) {
@@ -2441,16 +2437,16 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
                               .layer = 0,
                               .expert_array = cfg.pitched_expert_array};
     const auto w_id = b.Weight(weights_fmt, w_ref, "w");
-    const auto x_id = b.Input(
-        ir::Dense(cfg.x_encoding,
-                  *fmt::ShapeOf(std::array<std::uint64_t, 3>{cfg.k, cfg.x_lanes, cfg.tokens})),
-        "x");
-    const auto ids_id = b.Input(
-        ir::Dense(Encoding::kI32, *fmt::ShapeOf(std::array<std::uint64_t, 2>{cfg.used, cfg.tokens})),
-        "ids");
+    const auto x_id = b.Input(ir::Dense(cfg.x_encoding, *fmt::ShapeOf(std::array<std::uint64_t, 3>{
+                                                            cfg.k, cfg.x_lanes, cfg.tokens})),
+                              "x");
+    const auto ids_id =
+        b.Input(ir::Dense(Encoding::kI32,
+                          *fmt::ShapeOf(std::array<std::uint64_t, 2>{cfg.used, cfg.tokens})),
+                "ids");
     const auto y_id = b.MatMulId(w_id, x_id, ids_id);
-    const auto y_flat = b.Reshape(
-        y_id, *fmt::ShapeOf(std::array<std::uint64_t, 2>{cfg.n, cfg.used * cfg.tokens}));
+    const auto y_flat =
+        b.Reshape(y_id, *fmt::ShapeOf(std::array<std::uint64_t, 2>{cfg.n, cfg.used * cfg.tokens}));
     b.Output(y_flat);
     auto graph = std::move(b).Finish();
     ASSERT_TRUE(graph.has_value()) << graph.error().detail;
@@ -2471,13 +2467,12 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
 
     pl::Policy policy;
     policy.vector_rows = 16;
-    const pl::StepShape shape{
-        .phase = pl::Phase::kPrefill,
-        .segments = {{.slot = 0,
-                      .rows = cfg.used * cfg.tokens,
-                      .past = 0,
-                      .read_cells = 256,
-                      .outputs = cfg.used * cfg.tokens}}};
+    const pl::StepShape shape{.phase = pl::Phase::kPrefill,
+                              .segments = {{.slot = 0,
+                                            .rows = cfg.used * cfg.tokens,
+                                            .past = 0,
+                                            .read_cells = 256,
+                                            .outputs = cfg.used * cfg.tokens}}};
     pl::PlanOptions plan_opts;
     plan_opts.staged = std::vector<ir::TensorId>{x_id, ids_id};
     plan_opts.written = &kg::WrittenBytes;
@@ -2581,12 +2576,12 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
     const auto d_x = allocate(x_bytes);
     const auto d_ids = allocate(ids_bytes);
     const auto d_y = allocate(y_bytes);
-    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_x),
-                         cfg.x_encoding == Encoding::kF32
-                             ? static_cast<const void*>(host_x_f32.data())
-                             : static_cast<const void*>(host_x_f16.data()),
-                         x_bytes, cudaMemcpyHostToDevice),
-              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(reinterpret_cast<void*>(d_x),
+                   cfg.x_encoding == Encoding::kF32 ? static_cast<const void*>(host_x_f32.data())
+                                                    : static_cast<const void*>(host_x_f16.data()),
+                   x_bytes, cudaMemcpyHostToDevice),
+        cudaSuccess);
     ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_ids), host_ids.data(), ids_bytes,
                          cudaMemcpyHostToDevice),
               cudaSuccess);
@@ -2605,8 +2600,9 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
 
     const auto scratch_bytes = lowered->selected[0].call->scratch_bytes();
     const auto d_scratch = allocate(scratch_bytes);
-    auto bound_call = lowered->selected[0].call->Bind(
-        *lowered->selected[0].implementation, **launch, {.base = d_scratch, .bytes = scratch_bytes});
+    auto bound_call =
+        lowered->selected[0].call->Bind(*lowered->selected[0].implementation, **launch,
+                                        {.base = d_scratch, .bytes = scratch_bytes});
     ASSERT_TRUE(bound_call.has_value()) << bound_call.error().detail;
 
     const auto native_stream = (*execution)->Submission(*stream);
@@ -2617,9 +2613,9 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
     ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native_stream->handle)), cudaSuccess);
 
     std::vector<float> got_y(expected_y.size(), 0.0f);
-    ASSERT_EQ(
-        cudaMemcpy(got_y.data(), reinterpret_cast<const void*>(d_y), y_bytes, cudaMemcpyDeviceToHost),
-        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(got_y.data(), reinterpret_cast<const void*>(d_y), y_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
 
     double diff_sq = 0.0;
     double ref_sq = 0.0;
@@ -2642,12 +2638,11 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
     constexpr int kBenchT = 8;
     constexpr int kBenchPairs = kBenchU * kBenchT;
     constexpr std::uint8_t kBenchBits = 4;
-    const std::size_t single_codes = ex::TrellisBytes(
-        ex::Weights{.k = kBenchK,
-                    .n = kBenchN,
-                    .bits = kBenchBits,
-                    .codebook = fmt::Codebook::kMcg,
-                    .half_bit = false});
+    const std::size_t single_codes = ex::TrellisBytes(ex::Weights{.k = kBenchK,
+                                                                  .n = kBenchN,
+                                                                  .bits = kBenchBits,
+                                                                  .codebook = fmt::Codebook::kMcg,
+                                                                  .half_bit = false});
     const std::size_t single_suh = static_cast<std::size_t>(kBenchK) * sizeof(__half);
     const std::size_t single_svh = static_cast<std::size_t>(kBenchN) * sizeof(__half);
     const auto d_codes = allocate(single_codes * kBenchE);
@@ -2662,10 +2657,9 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
               cudaSuccess);
     ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(d_suh), 0x3C, single_suh * kBenchE), cudaSuccess);
     ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(d_svh), 0x3C, single_svh * kBenchE), cudaSuccess);
-    ASSERT_EQ(
-        cudaMemset(reinterpret_cast<void*>(d_x), 0x3C,
-                   static_cast<std::size_t>(kBenchK) * kBenchT * sizeof(__half)),
-        cudaSuccess);
+    ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(d_x), 0x3C,
+                         static_cast<std::size_t>(kBenchK) * kBenchT * sizeof(__half)),
+              cudaSuccess);
     std::vector<std::int32_t> bench_ids(kBenchPairs);
     for (int i = 0; i < kBenchPairs; ++i) bench_ids[static_cast<std::size_t>(i)] = i % kBenchE;
     ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_ids), bench_ids.data(),
@@ -2729,8 +2723,8 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
     raw_ctx->reset();
 
     const double mean_us = (static_cast<double>(elapsed_ms) * 1000.0) / kTimedIters;
-    const double active_bytes =
-        static_cast<double>(kBenchPairs) * static_cast<double>(single_codes + single_suh + single_svh);
+    const double active_bytes = static_cast<double>(kBenchPairs) *
+                                static_cast<double>(single_codes + single_suh + single_svh);
     const double gbps = (active_bytes / (mean_us * 1e-6)) / 1e9;
     const double tflops =
         (2.0 * kBenchPairs * static_cast<double>(kBenchK) * static_cast<double>(kBenchN)) /

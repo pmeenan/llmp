@@ -103,10 +103,8 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
 // (gated == false && ungated == false, e.g. Phi-3) packs [gate; up] along
 // dim 1 of `up`, so slicing `up` along dim 1 is invalid and refused via units.
 constexpr std::array kColumnRoles{
-    RoleSplit{.role = kGate, .dim = 1},
-    RoleSplit{.role = kUp, .dim = 1},
-    RoleSplit{.role = kDown, .dim = 0},
-    RoleSplit{.role = kNorm, .dim = 0xFF},
+    RoleSplit{.role = kGate, .dim = 1},        RoleSplit{.role = kUp, .dim = 1},
+    RoleSplit{.role = kDown, .dim = 0},        RoleSplit{.role = kNorm, .dim = 0xFF},
     RoleSplit{.role = kPostNorm, .dim = 0xFF},
 };
 std::uint32_t ColumnUnits(const Instance& in) {

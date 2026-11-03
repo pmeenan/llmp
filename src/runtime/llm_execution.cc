@@ -595,12 +595,11 @@ en::DecodingPolicy Llm::Policy() {
       }
       const std::uint64_t base_pos = std::uint64_t{runner_->slots().positions(slot)} + 1;
       for (const auto tok : tokens) {
-        slot_proposals.push_back(DraftProposalMeta{
-            .kind = DraftProposalKind::kPointMass,
-            .token = tok,
-            .position = base_pos + slot_proposals.size(),
-            .logits_offset = 0,
-            .logits_size = 0});
+        slot_proposals.push_back(DraftProposalMeta{.kind = DraftProposalKind::kPointMass,
+                                                   .token = tok,
+                                                   .position = base_pos + slot_proposals.size(),
+                                                   .logits_offset = 0,
+                                                   .logits_size = 0});
       }
       return tokens;
     }
@@ -636,9 +635,8 @@ en::DecodingPolicy Llm::Policy() {
     // tokenizer's, as a bounded device argmax proposes (RE-050). A padding
     // row's proposal would only be refused by every verdict.
     const bool identity = !drafter_spec.head_ids || drafter_spec.head_ids->empty();
-    const bool injective_shortlist =
-        !identity && drafter_spec.head_ids->size() > 1 &&
-        (*drafter_spec.head_ids)[0] != (*drafter_spec.head_ids)[1];
+    const bool injective_shortlist = !identity && drafter_spec.head_ids->size() > 1 &&
+                                     (*drafter_spec.head_ids)[0] != (*drafter_spec.head_ids)[1];
     const std::size_t vocabulary = tokenizer_ ? tokenizer_->size() : 0;
     const std::size_t full_vocab =
         vocabulary != 0 && vocabulary < logit_width_ ? vocabulary : logit_width_;
@@ -698,19 +696,17 @@ en::DecodingPolicy Llm::Policy() {
       }
       proposed.push_back(selected_token);
       if (sampled_distribution) {
-        slot_proposals.push_back(DraftProposalMeta{
-            .kind = DraftProposalKind::kSampledDistribution,
-            .token = selected_token,
-            .position = position,
-            .logits_offset = sampled_offset,
-            .logits_size = sampled_size});
+        slot_proposals.push_back(DraftProposalMeta{.kind = DraftProposalKind::kSampledDistribution,
+                                                   .token = selected_token,
+                                                   .position = position,
+                                                   .logits_offset = sampled_offset,
+                                                   .logits_size = sampled_size});
       } else {
-        slot_proposals.push_back(DraftProposalMeta{
-            .kind = DraftProposalKind::kPointMass,
-            .token = selected_token,
-            .position = position,
-            .logits_offset = 0,
-            .logits_size = 0});
+        slot_proposals.push_back(DraftProposalMeta{.kind = DraftProposalKind::kPointMass,
+                                                   .token = selected_token,
+                                                   .position = position,
+                                                   .logits_offset = 0,
+                                                   .logits_size = 0});
       }
     }
     if (history_copy_fallback_ && b && proposed.size() < want) {
@@ -728,12 +724,11 @@ en::DecodingPolicy Llm::Policy() {
       for (std::size_t k = slot_proposals.size(); k < merged.size(); ++k) {
         if (merged[k].token >= 0 && std::cmp_less(merged[k].token, logit_width_)) {
           proposed.push_back(merged[k].token);
-          slot_proposals.push_back(DraftProposalMeta{
-              .kind = DraftProposalKind::kPointMass,
-              .token = merged[k].token,
-              .position = base_pos + slot_proposals.size(),
-              .logits_offset = 0,
-              .logits_size = 0});
+          slot_proposals.push_back(DraftProposalMeta{.kind = DraftProposalKind::kPointMass,
+                                                     .token = merged[k].token,
+                                                     .position = base_pos + slot_proposals.size(),
+                                                     .logits_offset = 0,
+                                                     .logits_size = 0});
         }
       }
     }
@@ -799,8 +794,8 @@ en::DecodingPolicy Llm::Policy() {
           if (meta.kind == DraftProposalKind::kSampledDistribution &&
               meta.token == verified[m + 1] && meta.position == position &&
               meta.logits_offset + meta.logits_size <= scratch_logits.size()) {
-            draft_row =
-                std::span<const float>(scratch_logits).subspan(meta.logits_offset, meta.logits_size);
+            draft_row = std::span<const float>(scratch_logits)
+                            .subspan(meta.logits_offset, meta.logits_size);
           }
         }
         auto keep = Keep(**branch, *row, verified[m + 1], position, token,

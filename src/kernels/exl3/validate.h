@@ -90,19 +90,19 @@ struct Variant {
   }
 };
 inline constexpr std::array kCompiledVariants{
-    Variant{1, format::Codebook::kMcg},         Variant{2, format::Codebook::kMcg},
-    Variant{3, format::Codebook::kMcg},         Variant{4, format::Codebook::kMcg},
-    Variant{5, format::Codebook::kMcg},         Variant{6, format::Codebook::kMcg},
-    Variant{7, format::Codebook::kMcg},         Variant{8, format::Codebook::kMcg},
-    Variant{1, format::Codebook::k3Inst},       Variant{2, format::Codebook::k3Inst},
-    Variant{3, format::Codebook::k3Inst},       Variant{4, format::Codebook::k3Inst},
-    Variant{5, format::Codebook::k3Inst},       Variant{6, format::Codebook::k3Inst},
-    Variant{7, format::Codebook::k3Inst},       Variant{8, format::Codebook::k3Inst},
-    Variant{1, format::Codebook::kMul1},        Variant{2, format::Codebook::kMul1},
-    Variant{3, format::Codebook::kMul1},        Variant{4, format::Codebook::kMul1},
-    Variant{5, format::Codebook::kMul1},        Variant{6, format::Codebook::kMul1},
-    Variant{7, format::Codebook::kMul1},        Variant{8, format::Codebook::kMul1},
-    Variant{1, format::Codebook::kMul1, true},  Variant{2, format::Codebook::kMul1, true},
+    Variant{1, format::Codebook::kMcg},        Variant{2, format::Codebook::kMcg},
+    Variant{3, format::Codebook::kMcg},        Variant{4, format::Codebook::kMcg},
+    Variant{5, format::Codebook::kMcg},        Variant{6, format::Codebook::kMcg},
+    Variant{7, format::Codebook::kMcg},        Variant{8, format::Codebook::kMcg},
+    Variant{1, format::Codebook::k3Inst},      Variant{2, format::Codebook::k3Inst},
+    Variant{3, format::Codebook::k3Inst},      Variant{4, format::Codebook::k3Inst},
+    Variant{5, format::Codebook::k3Inst},      Variant{6, format::Codebook::k3Inst},
+    Variant{7, format::Codebook::k3Inst},      Variant{8, format::Codebook::k3Inst},
+    Variant{1, format::Codebook::kMul1},       Variant{2, format::Codebook::kMul1},
+    Variant{3, format::Codebook::kMul1},       Variant{4, format::Codebook::kMul1},
+    Variant{5, format::Codebook::kMul1},       Variant{6, format::Codebook::kMul1},
+    Variant{7, format::Codebook::kMul1},       Variant{8, format::Codebook::kMul1},
+    Variant{1, format::Codebook::kMul1, true}, Variant{2, format::Codebook::kMul1, true},
     Variant{3, format::Codebook::kMul1, true}};
 inline constexpr std::array kGemvVariants{
     Variant{2, format::Codebook::kMcg},  Variant{3, format::Codebook::kMcg},

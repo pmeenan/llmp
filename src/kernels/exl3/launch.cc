@@ -270,8 +270,7 @@ std::expected<int, KernelFailure> LaunchContext::GemmCoresident(format::Codebook
 
 std::expected<int, KernelFailure> LaunchContext::MultiGemmCoresident(format::Codebook codebook,
                                                                      int bits, int shape,
-                                                                     Output output,
-                                                                     bool half_bit) {
+                                                                     Output output, bool half_bit) {
   if (shape < 1 || shape > kShapes) {
     return Rejected(std::format("tile shape {}", shape));
   }
@@ -494,11 +493,11 @@ std::expected<void, KernelFailure> LaunchContext::Reconstruct(const ReconstructO
   if (auto checked = CheckReconstruct(o); !checked) {
     return checked;
   }
-  const void* kernel =
-      o.fused ? llmp_exl3::ReconstructHadKernel(UpstreamCodebook(o.weights.codebook),
-                                                o.weights.bits, o.weights.half_bit)
-              : llmp_exl3::ReconstructKernel(UpstreamCodebook(o.weights.codebook), o.weights.bits,
-                                             o.weights.half_bit);
+  const void* kernel = o.fused
+                           ? llmp_exl3::ReconstructHadKernel(UpstreamCodebook(o.weights.codebook),
+                                                             o.weights.bits, o.weights.half_bit)
+                           : llmp_exl3::ReconstructKernel(UpstreamCodebook(o.weights.codebook),
+                                                          o.weights.bits, o.weights.half_bit);
   if (kernel == nullptr) {
     return Rejected(std::format("no reconstruction kernel for K = {}{}", o.weights.bits,
                                 o.weights.half_bit ? ".5" : ""));
@@ -600,13 +599,12 @@ std::expected<PackedCapacity, std::string> QueryPackedCapacity(int device) {
     for (std::size_t rate = 0; rate < rates.size(); ++rate)
       for (int shape = 1; shape <= kShapes; ++shape)
         for (const bool multi : {false, true}) {
-          const void* kernel =
-              multi ? llmp_exl3::MultiGemmKernel(UpstreamCodebook(rates[rate].codebook),
-                                                 rates[rate].bits, shape, output != 0,
-                                                 rates[rate].half_bit)
-                    : llmp_exl3::GemmKernel(UpstreamCodebook(rates[rate].codebook),
-                                            rates[rate].bits, shape, output != 0,
-                                            rates[rate].half_bit);
+          const void* kernel = multi ? llmp_exl3::MultiGemmKernel(
+                                           UpstreamCodebook(rates[rate].codebook), rates[rate].bits,
+                                           shape, output != 0, rates[rate].half_bit)
+                                     : llmp_exl3::GemmKernel(UpstreamCodebook(rates[rate].codebook),
+                                                             rates[rate].bits, shape, output != 0,
+                                                             rates[rate].half_bit);
           int per_sm = 0;
           if (kernel != nullptr &&
               cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,

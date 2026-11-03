@@ -577,9 +577,8 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     if (ir::UnitBytes(kb_desc.format) == 0 || ir::UnitElements(kb_desc.format) != 1) {
       return std::unexpected("attention.mla expanded cache with split_kv_b requires dense k_b");
     }
-    const ir::TensorId kb_2d =
-        b.Reshape(b.Cont(b.Permute(w(kKB), {1, 0, 2, 3})),
-                  Shape({d.kv_lora_rank, d.qk_nope_dim * d.heads}));
+    const ir::TensorId kb_2d = b.Reshape(b.Cont(b.Permute(w(kKB), {1, 0, 2, 3})),
+                                         Shape({d.kv_lora_rank, d.qk_nope_dim * d.heads}));
     const ir::TensorId vb_2d = b.Reshape(w(kVB), Shape({d.kv_lora_rank, d.v_dim * d.heads}));
     k_nope = b.Reshape(b.MatMul(kb_2d, c_norm), Shape({d.qk_nope_dim, d.heads, rows, 1}));
     v = b.Reshape(b.MatMul(vb_2d, c_norm), Shape({d.v_dim, d.heads, rows, 1}));
@@ -737,8 +736,10 @@ std::expected<void, std::string> Reference(RefIO& io) {
                     &synth_vb[h * d.v_dim * d.kv_lora_rank]);
       }
     }
-    const std::span<const float> w_kb = d.split_kv_b ? weight(kKB) : std::span<const float>(synth_kb);
-    const std::span<const float> w_vb = d.split_kv_b ? weight(kVB) : std::span<const float>(synth_vb);
+    const std::span<const float> w_kb =
+        d.split_kv_b ? weight(kKB) : std::span<const float>(synth_kb);
+    const std::span<const float> w_vb =
+        d.split_kv_b ? weight(kVB) : std::span<const float>(synth_vb);
 
     std::vector<double> q_lat(rows * d.heads * kd, 0.0);
     std::vector<double> k_lat(rows * kd, 0.0);

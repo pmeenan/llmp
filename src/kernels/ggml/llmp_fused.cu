@@ -489,11 +489,11 @@ template <int kColumns, int kMaxSk, bool kSsd>
 __global__ void __launch_bounds__(128)
     ScanColumnsKernel(const float* __restrict__ q, const float* __restrict__ k,
                       const float* __restrict__ v, const float* __restrict__ g,
-                      const float* __restrict__ beta, const float* state_in, float* __restrict__ dst,
-                      float* state_out, int heads, int qk_heads, int tokens, int sk, int sv,
-                      int g_channels, std::int64_t sq1, std::int64_t sq2, std::int64_t sv1,
-                      std::int64_t sv2, std::int64_t sg1, std::int64_t sg2, std::int64_t sb1,
-                      std::int64_t sb2, float scale) {
+                      const float* __restrict__ beta, const float* state_in,
+                      float* __restrict__ dst, float* state_out, int heads, int qk_heads,
+                      int tokens, int sk, int sv, int g_channels, std::int64_t sq1,
+                      std::int64_t sq2, std::int64_t sv1, std::int64_t sv2, std::int64_t sg1,
+                      std::int64_t sg2, std::int64_t sb1, std::int64_t sb2, float scale) {
   ggml_cuda_pdl_lc();
   constexpr int kRows = kMaxSk / 32;
   const int lane = static_cast<int>(threadIdx.x);
@@ -663,30 +663,25 @@ void LaunchScanKernel(cudaStream_t stream, const float* q, const float* k, const
   const dim3 grid(static_cast<unsigned>(heads),
                   static_cast<unsigned>((sv + 4 * kGdnColumns - 1) / (4 * kGdnColumns)));
   if (sk <= 32) {
-    ScanColumnsKernel<kGdnColumns, 32, kSsd>
-        <<<grid, block, 0, stream>>>(q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads,
-                                     tokens, sk, sv, g_channels, sq1, sq2, sv1, sv2, sg1, sg2, sb1,
-                                     sb2, scale);
+    ScanColumnsKernel<kGdnColumns, 32, kSsd><<<grid, block, 0, stream>>>(
+        q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads, tokens, sk, sv, g_channels,
+        sq1, sq2, sv1, sv2, sg1, sg2, sb1, sb2, scale);
   } else if (sk <= 64) {
-    ScanColumnsKernel<kGdnColumns, 64, kSsd>
-        <<<grid, block, 0, stream>>>(q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads,
-                                     tokens, sk, sv, g_channels, sq1, sq2, sv1, sv2, sg1, sg2, sb1,
-                                     sb2, scale);
+    ScanColumnsKernel<kGdnColumns, 64, kSsd><<<grid, block, 0, stream>>>(
+        q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads, tokens, sk, sv, g_channels,
+        sq1, sq2, sv1, sv2, sg1, sg2, sb1, sb2, scale);
   } else if (sk <= 128) {
-    ScanColumnsKernel<kGdnColumns, 128, kSsd>
-        <<<grid, block, 0, stream>>>(q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads,
-                                     tokens, sk, sv, g_channels, sq1, sq2, sv1, sv2, sg1, sg2, sb1,
-                                     sb2, scale);
+    ScanColumnsKernel<kGdnColumns, 128, kSsd><<<grid, block, 0, stream>>>(
+        q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads, tokens, sk, sv, g_channels,
+        sq1, sq2, sv1, sv2, sg1, sg2, sb1, sb2, scale);
   } else if (sk <= 256) {
-    ScanColumnsKernel<kGdnColumns, 256, kSsd>
-        <<<grid, block, 0, stream>>>(q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads,
-                                     tokens, sk, sv, g_channels, sq1, sq2, sv1, sv2, sg1, sg2, sb1,
-                                     sb2, scale);
+    ScanColumnsKernel<kGdnColumns, 256, kSsd><<<grid, block, 0, stream>>>(
+        q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads, tokens, sk, sv, g_channels,
+        sq1, sq2, sv1, sv2, sg1, sg2, sb1, sb2, scale);
   } else if (sk <= 512) {
-    ScanColumnsKernel<kGdnColumns, 512, kSsd>
-        <<<grid, block, 0, stream>>>(q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads,
-                                     tokens, sk, sv, g_channels, sq1, sq2, sv1, sv2, sg1, sg2, sb1,
-                                     sb2, scale);
+    ScanColumnsKernel<kGdnColumns, 512, kSsd><<<grid, block, 0, stream>>>(
+        q, k, v, g, beta, state_in, dst, state_out, heads, qk_heads, tokens, sk, sv, g_channels,
+        sq1, sq2, sv1, sv2, sg1, sg2, sb1, sb2, scale);
   }
 }
 
@@ -2067,14 +2062,14 @@ std::expected<void, KernelFailure> RunGatedDeltaNetRect(LaunchContext& launch, g
     };
     auto* dst = static_cast<float*>(node->data);
     float* state_out = dst + (static_cast<std::int64_t>(sv) * heads * tokens);
-    LaunchScanKernel<false>(
-        context.stream(), static_cast<const float*>(q->data),
-        static_cast<const float*>(node->src[1]->data), static_cast<const float*>(v->data),
-        static_cast<const float*>(g->data), static_cast<const float*>(beta->data),
-        static_cast<const float*>(node->src[5]->data), dst, state_out, heads,
-        static_cast<int>(q->ne[1]), tokens, sk, sv, g_channels, f(q->nb[1]), f(q->nb[2]),
-        f(v->nb[1]), f(v->nb[2]), f(g->nb[1]), f(g->nb[2]), f(beta->nb[1]), f(beta->nb[2]),
-        1.0f / sqrtf(static_cast<float>(sk)));
+    LaunchScanKernel<false>(context.stream(), static_cast<const float*>(q->data),
+                            static_cast<const float*>(node->src[1]->data),
+                            static_cast<const float*>(v->data), static_cast<const float*>(g->data),
+                            static_cast<const float*>(beta->data),
+                            static_cast<const float*>(node->src[5]->data), dst, state_out, heads,
+                            static_cast<int>(q->ne[1]), tokens, sk, sv, g_channels, f(q->nb[1]),
+                            f(q->nb[2]), f(v->nb[1]), f(v->nb[2]), f(g->nb[1]), f(g->nb[2]),
+                            f(beta->nb[1]), f(beta->nb[2]), 1.0f / sqrtf(static_cast<float>(sk)));
   });
 }
 

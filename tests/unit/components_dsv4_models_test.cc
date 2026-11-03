@@ -347,8 +347,8 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadCalibratesOnRealWeights) {
     const llmp::kernels::reference::PartView pv{.role = llmp::format::PartRole::kData,
                                                 .bytes = raw};
     std::vector<float> decoded(static_cast<std::size_t>(ne0 * row_count), 0.0F);
-    const auto st = llmp::kernels::reference::DecodeRows(sub_fmt, std::span(&pv, 1), 0, 0,
-                                                         row_count, decoded);
+    const auto st =
+        llmp::kernels::reference::DecodeRows(sub_fmt, std::span(&pv, 1), 0, 0, row_count, decoded);
     EXPECT_TRUE(st.has_value()) << name;
     return decoded;
   };
@@ -358,9 +358,8 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadCalibratesOnRealWeights) {
   constexpr std::size_t kWidth = 4096;
   constexpr std::size_t kMarkovRank = 256;
   constexpr std::size_t kVocabSlice = 32;
-  const std::vector<float> conf_proj =
-      decode_prefix_rows(drafter_root, drafter->artifact, drafter->source.tensors,
-                         "conf_proj.weight", 1);
+  const std::vector<float> conf_proj = decode_prefix_rows(
+      drafter_root, drafter->artifact, drafter->source.tensors, "conf_proj.weight", 1);
   ASSERT_EQ(conf_proj.size(), kWidth + kMarkovRank);
   for (float w : conf_proj) EXPECT_TRUE(std::isfinite(w));
 
@@ -369,15 +368,12 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadCalibratesOnRealWeights) {
   EXPECT_GT(l2_norm, 0.01);
   EXPECT_LT(l2_norm, 1000.0);
 
-  const std::vector<float> markov_w1 =
-      decode_prefix_rows(drafter_root, drafter->artifact, drafter->source.tensors,
-                         "markov_w1.weight", kVocabSlice);
-  const std::vector<float> markov_w2 =
-      decode_prefix_rows(drafter_root, drafter->artifact, drafter->source.tensors,
-                         "markov_w2.weight", kVocabSlice);
-  const std::vector<float> target_output_w =
-      decode_prefix_rows(target_root, target->artifact, target->source.tensors,
-                         "output.weight", kVocabSlice);
+  const std::vector<float> markov_w1 = decode_prefix_rows(
+      drafter_root, drafter->artifact, drafter->source.tensors, "markov_w1.weight", kVocabSlice);
+  const std::vector<float> markov_w2 = decode_prefix_rows(
+      drafter_root, drafter->artifact, drafter->source.tensors, "markov_w2.weight", kVocabSlice);
+  const std::vector<float> target_output_w = decode_prefix_rows(
+      target_root, target->artifact, target->source.tensors, "output.weight", kVocabSlice);
   ASSERT_EQ(markov_w1.size(), kMarkovRank * kVocabSlice);
   ASSERT_EQ(markov_w2.size(), kMarkovRank * kVocabSlice);
   ASSERT_EQ(target_output_w.size(), kWidth * kVocabSlice);
@@ -413,19 +409,18 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadCalibratesOnRealWeights) {
       llmp::ir::Dense(llmp::format::Encoding::kF32, llmp::ir::ShapeOf({1})),
       llmp::ir::Dense(llmp::format::Encoding::kF32, llmp::ir::ShapeOf({kMarkovRank, kVocabSlice})),
       llmp::ir::Dense(llmp::format::Encoding::kF32, llmp::ir::ShapeOf({kMarkovRank, kVocabSlice})),
-      llmp::ir::Dense(llmp::format::Encoding::kF32,
-                      llmp::ir::ShapeOf({kWidth + kMarkovRank, 1})),
+      llmp::ir::Dense(llmp::format::Encoding::kF32, llmp::ir::ShapeOf({kWidth + kMarkovRank, 1})),
   };
-  const pl::StepShape head_step_shape{
-      .phase = pl::Phase::kDraft, .segments = {Seg(0, 8, 819, 256, 8, true)}};
+  const pl::StepShape head_step_shape{.phase = pl::Phase::kDraft,
+                                      .segments = {Seg(0, 8, 819, 256, 8, true)}};
   auto head_graph = co::BuildComponent(*head_inst, head_step_shape, head_formats, {}, {});
   ASSERT_TRUE(head_graph.has_value()) << head_graph.error();
   auto head_exec = llmp::kernels::reference::Executor::Create(head_graph->step.graph);
   ASSERT_TRUE(head_exec.has_value()) << head_exec.error().detail;
 
   const std::vector<float> dummy_one{0.0F};
-  const std::array<std::span<const float>, 6> role_weights{
-      target_output_w, dummy_one, dummy_one, markov_w1, markov_w2, conf_proj};
+  const std::array<std::span<const float>, 6> role_weights{target_output_w, dummy_one, dummy_one,
+                                                           markov_w1,       markov_w2, conf_proj};
   for (std::size_t role_idx = 0; role_idx < role_weights.size(); ++role_idx) {
     if (role_idx < head_graph->weights.size() && head_graph->weights[role_idx].valid()) {
       ASSERT_TRUE(head_exec->BindValues(head_graph->weights[role_idx], role_weights[role_idx]));
@@ -509,8 +504,8 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadCalibratesOnRealWeights) {
       const llmp::execution::SamplingKey key{.seed = static_cast<std::uint64_t>(trial * 100 + r),
                                              .stream = 0,
                                              .position = static_cast<std::uint32_t>(r)};
-      auto verdict = llmp::execution::VerifyDraft(target_logits, draft_token, sampling_params, key,
-                                                  scratch);
+      auto verdict =
+          llmp::execution::VerifyDraft(target_logits, draft_token, sampling_params, key, scratch);
       ASSERT_TRUE(verdict.has_value());
       target_accepts[r] = verdict->accepted;
       prev_tok = static_cast<std::size_t>(draft_token);

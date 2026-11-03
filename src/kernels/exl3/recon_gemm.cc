@@ -172,8 +172,8 @@ std::expected<std::unique_ptr<ReconGemm::Prepared>, KernelFailure> ReconGemm::Pr
       return Rejected("cublasLtMatmulPreferenceCreate failed: " + Status(status));
     }
     const std::uint64_t max_workspace = 0;
-    status = cublasLtMatmulPreferenceSetAttribute(
-        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_workspace, sizeof(max_workspace));
+    status = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                  &max_workspace, sizeof(max_workspace));
     cublasLtMatmulHeuristicResult_t heuristic{};
     int returned = 0;
     if (status == CUBLAS_STATUS_SUCCESS) {

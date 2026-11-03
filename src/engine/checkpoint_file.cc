@@ -430,8 +430,9 @@ std::expected<CheckpointFile, CheckpointFailure> CheckpointFile::CaptureWriteBeh
 
   checkpoint.digests_.reserve(ranges.size());
   std::uint64_t at = 0;
-  auto flush_window = [&](std::size_t idx, std::uint64_t file_offset)
-      -> std::expected<std::uint64_t, CheckpointFailure> {
+  auto flush_window =
+      [&](std::size_t idx,
+          std::uint64_t file_offset) -> std::expected<std::uint64_t, CheckpointFailure> {
     const Range& r = ranges[idx];
     Staging& win = *windows[idx % (has_two ? 2 : 1)];
     const std::uint64_t transfer = support::Round(r.bytes, kAlignment);

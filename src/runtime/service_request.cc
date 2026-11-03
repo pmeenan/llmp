@@ -292,7 +292,6 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
       if (has_media) break;
     }
     if (has_media) {
-      conversation.supports_multimodal = true;
       const std::uint64_t avail =
           memory.capacity() > memory.used() ? memory.capacity() - memory.used() : 0;
       const auto media_bounds = chat::DeriveMediaIntakeBounds(avail, usable, 0);
@@ -379,29 +378,6 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
         Failure(400, "the conversation cannot be rendered: " + rendered.error(), {}, "messages"));
   }
   if (!conversation.validated_media.empty()) {
-    std::uint64_t extra_tokens = 0;
-    for (const auto& item : conversation.validated_media) {
-      extra_tokens += item.token_count != 0 ? item.token_count : item.estimated_tokens;
-    }
-    const std::uint64_t expanded_bytes =
-        (static_cast<std::uint64_t>(rendered->size()) + extra_tokens) * sizeof(tokenizer::TokenId);
-    MemoryCharge expand_charge;
-    if (!expand_charge.Add(memory, expanded_bytes)) {
-      return std::unexpected(
-          api::MemoryRefusal(memory, expanded_bytes, "expanding multimodal prompt tokens"));
-    }
-    const tokenizer::TokenId pad_token =
-        model.tokenizer().eos().value_or(model.tokenizer().bos().value_or(0));
-    auto expanded = chat::ExpandMediaTokens(*rendered, conversation.validated_media, usable,
-                                            &result.stable_boundary, pad_token);
-    if (!expanded) {
-      if (expanded.error().bound) {
-        return std::unexpected(ContextExceeded(usable));
-      }
-      return std::unexpected(
-          Failure(400, std::string(expanded.error().reason), "invalid_media", "messages"));
-    }
-    *rendered = std::move(*expanded);
     result.validated_media = std::move(conversation.validated_media);
   }
   {
@@ -429,9 +405,8 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
             base::Sha256 media_hasher;
             media_hasher.Update(media_ref);
             const std::string digest = base::ToHex(media_hasher.Finish());
-            result.media_conditioning.push_back(
-                ConditioningInput{.position = static_cast<std::uint32_t>(i * 1024 + part_idx),
-                                  .digest = digest});
+            result.media_conditioning.push_back(ConditioningInput{
+                .position = static_cast<std::uint32_t>(i * 1024 + part_idx), .digest = digest});
             scope_hasher.Update(std::format(":media[{},{}]={}", i, part_idx, digest));
           }
           ++part_idx;

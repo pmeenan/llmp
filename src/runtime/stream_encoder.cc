@@ -260,10 +260,10 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
     sink("data: [DONE]\n\n");
   } else {
     const std::string_view reason =
-        stop == StreamStop::kToolUse                                    ? "tool_use"
-        : stop == StreamStop::kLength                                   ? "max_tokens"
+        stop == StreamStop::kToolUse                                       ? "tool_use"
+        : stop == StreamStop::kLength                                      ? "max_tokens"
         : (stop == StreamStop::kStopSequence || stop_sequence.has_value()) ? "stop_sequence"
-                                                                        : "end_turn";
+                                                                           : "end_turn";
     const std::string stop_seq_json = stop_sequence.has_value() ? Quote(*stop_sequence) : "null";
     Event("message_delta",
           std::format(

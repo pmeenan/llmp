@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
-#include "runtime/service_backend.h"
-
 #include "base/xxh3.h"
+#include "runtime/service_backend.h"
 
 namespace llmp::runtime::service_detail {
 namespace {
@@ -386,10 +385,11 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
       candidates.push_back(
           MakeCohortCandidate(*frame, static_cast<std::uint64_t>(i), 0x10U, mem_bytes));
     }
-    const std::uint64_t raw_budget = server_.dynamic_budget() > 0
-                                         ? server_.dynamic_budget()
-                                         : (memory_ != nullptr ? memory_->capacity()
-                                                               : std::numeric_limits<std::uint64_t>::max());
+    const std::uint64_t raw_budget =
+        server_.dynamic_budget() > 0
+            ? server_.dynamic_budget()
+            : (memory_ != nullptr ? memory_->capacity()
+                                  : std::numeric_limits<std::uint64_t>::max());
     const std::uint64_t mem_budget = std::max(raw_budget, max_single_bytes);
     const auto group = scheduler::SelectCompatibleCohortGroup(
         candidates, cohort_model_->generation_wave_capacity(), mem_budget,
@@ -465,18 +465,19 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
     const std::uint64_t peer_mem =
         PromptStateToCome(peer->model, peer->branch, peer->rendered.tokens().size())
             .value_or(peer->branch.state_snapshot_bytes());
-    auto cand =
-        MakeCohortCandidate(*peer, static_cast<std::uint64_t>(joinable_peers.size()), peer_tag, peer_mem);
+    auto cand = MakeCohortCandidate(*peer, static_cast<std::uint64_t>(joinable_peers.size()),
+                                    peer_tag, peer_mem);
     max_prefill_mem = std::max(max_prefill_mem, cand.memory_bytes);
     prefill_candidates.push_back(cand);
     joinable_peers.push_back(peer);
     joinable_rows.push_back(other->rows);
   }
   if (prefill_candidates.size() > 1) {
-    const std::uint64_t raw_budget = server_.dynamic_budget() > 0
-                                         ? server_.dynamic_budget()
-                                         : (memory_ != nullptr ? memory_->capacity()
-                                                               : std::numeric_limits<std::uint64_t>::max());
+    const std::uint64_t raw_budget =
+        server_.dynamic_budget() > 0
+            ? server_.dynamic_budget()
+            : (memory_ != nullptr ? memory_->capacity()
+                                  : std::numeric_limits<std::uint64_t>::max());
     const std::uint64_t mem_budget = std::max(raw_budget, max_prefill_mem);
     const auto p_group = scheduler::SelectCompatibleCohortGroup(
         prefill_candidates, cohort_model_->prefill_wave_capacity(), mem_budget,

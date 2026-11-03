@@ -3453,72 +3453,8 @@ TEST(ComponentsTest, ConvSpatialGeneralStridePaddingKernel) {
   test_catalog::RunCatalogSpatialCpuCase(sc);
 }
 
-std::vector<test_catalog::CatalogTokenRecipe> AllCatalogTokenRecipes() {
-  auto recipes = test_catalog::CatalogTokenRecipes();
-  const StageFacts facts{.width = 8, .context = 64, .streams = 1};
-  const planner::StepShape decode{.segments = {Seg(0, 1, 0, 1, 1, true)}};
-  recipes.push_back({.kind = "codec.speech",
-                     .version = 1,
-                     .cases = {{.label = "speech_rvq_bottleneck",
-                                .ref = C("codec.speech", {P("eps", R(1e-5)), P("codebooks", I(2)),
-                                                          P("codebook_dim", I(4))}),
-                                .stage = facts,
-                                .site = Site::kLayer,
-                                .shape = decode,
-                                .formats = {Vector(8), Matrix(Encoding::kF32, 8, 8),
-                                            Matrix(Encoding::kF32, 8, 8)}}}});
-  recipes.push_back({.kind = "diffusion.video",
-                     .version = 1,
-                     .cases = {{.label = "video_swiglu_block",
-                                .ref = C("diffusion.video", {P("eps", R(1e-5)), P("hidden", I(16))}),
-                                .stage = facts,
-                                .site = Site::kLayer,
-                                .shape = decode,
-                                .formats = {Vector(8), Matrix(Encoding::kF32, 8, 16),
-                                            Matrix(Encoding::kF32, 8, 16),
-                                            Matrix(Encoding::kF32, 16, 8)}}}});
-  recipes.push_back({.kind = "encoder.audio",
-                     .version = 1,
-                     .cases = {{.label = "audio_conformer_adapter",
-                                .ref = C("encoder.audio", {P("eps", R(1e-5)), P("hidden", I(16))}),
-                                .stage = facts,
-                                .site = Site::kLayer,
-                                .shape = decode,
-                                .formats = {Vector(8), Matrix(Encoding::kF32, 8, 16),
-                                            Matrix(Encoding::kF32, 16, 8)}}}});
-  recipes.push_back({.kind = "encoder.vision",
-                     .version = 1,
-                     .cases = {{.label = "vision_gelu_adapter",
-                                .ref = C("encoder.vision", {P("eps", R(1e-5)), P("hidden", I(16))}),
-                                .stage = facts,
-                                .site = Site::kLayer,
-                                .shape = decode,
-                                .formats = {Vector(8), Matrix(Encoding::kF32, 8, 16),
-                                            Matrix(Encoding::kF32, 16, 8)}}}});
-  recipes.push_back({.kind = "head.decision",
-                     .version = 1,
-                     .cases = {{.label = "decision_criteria_options",
-                                .ref = C("head.decision", {P("criteria", I(6)), P("options", I(4))}),
-                                .stage = facts,
-                                .site = Site::kOutput,
-                                .shape = decode,
-                                .formats = {Matrix(Encoding::kF32, 6, 4),
-                                            Matrix(Encoding::kF32, 8, 6)}}}});
-  recipes.push_back({.kind = "head.embedding",
-                     .version = 1,
-                     .cases = {{.label = "embedding_matryoshka_l2",
-                                .ref = C("head.embedding",
-                                         {P("dimensions", I(4)), P("eps", R(1e-6)),
-                                          P("normalize", ParamValue(true))}),
-                                .stage = facts,
-                                .site = Site::kOutput,
-                                .shape = decode,
-                                .formats = {}}}});
-  return recipes;
-}
-
 TEST(ComponentsTest, EveryCatalogComponentHasAReferenceAndIsTested) {
-  const auto token_recipes = AllCatalogTokenRecipes();
+  const auto token_recipes = test_catalog::CatalogTokenRecipes();
   const auto spatial_recipes = test_catalog::CatalogSpatialRecipes();
   for (const ComponentDef* def : Catalog()) {
     SCOPED_TRACE(std::format("{} v{}", def->kind, def->version));
@@ -3562,7 +3498,7 @@ TEST(ComponentsTest, EveryCatalogComponentHasAReferenceAndIsTested) {
 // graph and step inputs wherever its words are the same.
 TEST(ComponentsTest, EmissionDependsOnPastOnlyThroughShapeParameters) {
   std::size_t compared = 0;
-  for (const auto& recipe : AllCatalogTokenRecipes()) {
+  for (const auto& recipe : test_catalog::CatalogTokenRecipes()) {
     for (const auto& tc : recipe.cases) {
       SCOPED_TRACE(std::format("{} v{} ({})", tc.ref.kind, recipe.version, tc.label));
       auto in = MakeInstance(tc.ref, tc.stage, tc.site, 0, 1);
@@ -4652,8 +4588,8 @@ TEST(ComponentsTest, MlaCacheStrategySelection) {
         C("attention.mla",
           {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
            P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
-           P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)),
-           P("v_dim", I(kVDim)), P("cache", N("latent")), P("split_kv_b", ParamValue(false))}),
+           P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)), P("v_dim", I(kVDim)),
+           P("cache", N("latent")), P("split_kv_b", ParamValue(false))}),
         kFacts, Site::kLayer, 0, 1);
     ASSERT_TRUE(in.has_value()) << in.error();
     EXPECT_TRUE(in->def->shapes(*in).has_value());
@@ -4687,8 +4623,8 @@ TEST(ComponentsTest, MlaCacheStrategySelection) {
         C("attention.mla",
           {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
            P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
-           P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)),
-           P("v_dim", I(kVDim)), P("cache", N("expanded")), P("split_kv_b", ParamValue(true))}),
+           P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)), P("v_dim", I(kVDim)),
+           P("cache", N("expanded")), P("split_kv_b", ParamValue(true))}),
         kFacts, Site::kLayer, 0, 1);
     ASSERT_TRUE(in.has_value()) << in.error();
     EXPECT_TRUE(in->def->shapes(*in).has_value());
@@ -4724,20 +4660,17 @@ TEST(ComponentsTest, MlaCacheStrategySelection) {
         C("attention.mla",
           {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
            P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
-           P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)),
-           P("v_dim", I(kVDim)), P("cache", N("expanded")),
-           P("kv_encoding", N("q8_0"))}),
+           P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)), P("v_dim", I(kVDim)),
+           P("cache", N("expanded")), P("kv_encoding", N("q8_0"))}),
         kFacts, Site::kLayer, 0, 1);
     ASSERT_FALSE(in_bad_k.has_value());
     EXPECT_NE(in_bad_k.error().find("invalid KV cache geometry"), std::string::npos);
 
     auto in_bad_v = MakeInstance(
-        C("attention.mla",
-          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
-           P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
-           P("qk_nope_dim", I(16)), P("qk_rope_dim", I(16)),
-           P("v_dim", I(20)), P("cache", N("expanded")),
-           P("kv_encoding", N("q8_0"))}),
+        C("attention.mla", {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+                            P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+                            P("qk_nope_dim", I(16)), P("qk_rope_dim", I(16)), P("v_dim", I(20)),
+                            P("cache", N("expanded")), P("kv_encoding", N("q8_0"))}),
         kFacts, Site::kLayer, 0, 1);
     ASSERT_FALSE(in_bad_v.has_value());
     EXPECT_NE(in_bad_v.error().find("invalid KV cache geometry"), std::string::npos);
@@ -4780,40 +4713,6 @@ TEST(ComponentsTest, Mamba2MultiGroupUsesContiguousHeadGroupAssignment) {
       {.shape = {.segments = {Seg(0, 1, 2, 0, 1)}}},
   };
   Compare(*in, formats, cells, steps, 1e-5);
-}
-
-TEST(ComponentsTest, PipelineAndDrafterComponentsEmitAndMatchReferences) {
-  const StageFacts facts{.width = 16, .context = 64, .streams = 1};
-  const std::vector<Step> steps{
-      {.shape = {.segments = {Seg(0, 3, 0, 3, 1, true), Seg(1, 2, 0, 2, 1, true)}}},
-  };
-  {
-    auto emb = MakeInstance(
-        C("head.embedding",
-          {P("dimensions", I(8)), P("eps", R(1e-6)), P("normalize", ParamValue(true)),
-           P("project", ParamValue(true))}),
-        facts, Site::kOutput, 0, 0);
-    ASSERT_TRUE(emb.has_value()) << emb.error();
-    const std::array emb_formats{Matrix(Encoding::kF32, 16, 12)};
-    Compare(*emb, emb_formats, {}, steps, 1e-5);
-  }
-  {
-    auto dec = MakeInstance(
-        C("head.decision", {P("criteria", I(8)), P("options", I(5)), P("scale", R(0.5))}), facts,
-        Site::kOutput, 0, 0);
-    ASSERT_TRUE(dec.has_value()) << dec.error();
-    const std::array dec_formats{Matrix(Encoding::kF32, 8, 5), Matrix(Encoding::kF32, 16, 8)};
-    Compare(*dec, dec_formats, {}, steps, 1e-5);
-  }
-  {
-    auto centroids =
-        MakeInstance(C("head.linear", {P("centroids", I(6))}), facts, Site::kOutput, 0, 0);
-    ASSERT_TRUE(centroids.has_value()) << centroids.error();
-    std::vector<format::TensorFormat> formats(centroids->def->roles.size(), Vector(1));
-    formats[0] = Matrix(Encoding::kF32, 16, 20);
-    formats[6] = Matrix(Encoding::kF32, 16, 6);
-    Compare(*centroids, formats, {}, steps, 1e-5);
-  }
 }
 
 }  // namespace

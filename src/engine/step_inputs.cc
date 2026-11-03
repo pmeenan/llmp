@@ -106,10 +106,9 @@ std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl
           const auto at = std::int64_t{m.segment.past} + row;
           const bool in_win =
               m.slot.window == 0 ||
-              (m.slot.chunked
-                   ? (static_cast<std::uint64_t>(at) / m.slot.window) ==
-                         (static_cast<std::uint64_t>(position) / m.slot.window)
-                   : (at - position < std::int64_t{m.slot.window}));
+              (m.slot.chunked ? (static_cast<std::uint64_t>(at) / m.slot.window) ==
+                                    (static_cast<std::uint64_t>(position) / m.slot.window)
+                              : (at - position < std::int64_t{m.slot.window}));
           const bool seen = position >= 0 && (m.slot.ahead || position <= at) && in_win;
           if (seen) {
             const std::uint32_t value = 0;

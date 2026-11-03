@@ -34,7 +34,6 @@
 #include "spec/mappings/ming_transformer.h"
 #include "spec/mappings/mla.h"
 #include "spec/mappings/nemotron_h.h"
-#include "spec/mappings/pipelines.h"
 #include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
 #include "spec/mappings/qwen_image_vae.h"
@@ -291,9 +290,8 @@ class LoweredRule {
         x = Unary(ExprKind::kFloat32, x);
         break;
       case Transform::kDivideTenth:
-        x = Unary(
-            ExprKind::kFloat32,
-            Binary(ExprKind::kRealDivide, x, Add({.literal = static_cast<double>(0.1F)})));
+        x = Unary(ExprKind::kFloat32,
+                  Binary(ExprKind::kRealDivide, x, Add({.literal = static_cast<double>(0.1F)})));
         break;
       case Transform::kNone:
       case Transform::kProduct:
@@ -1459,10 +1457,7 @@ std::span<const Mapping* const> Mappings() {
       &mappings::QwenImageVaeMapping(), &mappings::MingTransformerMapping(),
       &mappings::NemotronHMapping(),    &mappings::GptOssMapping(),
       &mappings::Mimo2Mapping(),        &mappings::Llama4Mapping(),
-      &mappings::MuseGlimmerMapping(),  &mappings::Qwen3EmbeddingMapping(),
-      &mappings::ClefMapping(),         &mappings::Qwen3TtsMapping(),
-      &mappings::Ltx2VideoMapping(),    &mappings::Eagle3DrafterMapping(),
-      &mappings::Dflash2DrafterMapping(), &mappings::LiliCorrDrafterMapping()};
+      &mappings::MuseGlimmerMapping()};
   return all;
 }
 

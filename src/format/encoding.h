@@ -145,7 +145,7 @@ struct EncodingParams {
   std::uint32_t group = 0;
   AffineScale scale = AffineScale::kNone;
   bool zero_point = false;
-  bool half_bit = false;                // EXL3: fractional +0.5 bit per weight
+  bool half_bit = false;  // EXL3: fractional +0.5 bit per weight
   // fp8_scaled: positive block dimensions in logical [rows, columns] order.
   std::uint32_t block_rows = 0;
   std::uint32_t block_cols = 0;

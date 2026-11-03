@@ -190,8 +190,8 @@ __global__ void OutAGenericKernel(const void* __restrict__ w_data, std::uint64_t
           const float f1 = head_ptr[pair_base + 1];
           const float theta_extrap = static_cast<float>(pos_t[r]) * freq;
           const float theta_interp = p_scale * theta_extrap;
-          const float theta =
-              p_extension != 0.0f ? (theta_interp * (1.0f - ramp) + theta_extrap * ramp)
+          const float theta = p_extension != 0.0f
+                                  ? (theta_interp * (1.0f - ramp) + theta_extrap * ramp)
                                   : theta_interp;
           const float c = cosf(theta) * mscale_ext;
           const float s = -sinf(theta) * mscale_ext;

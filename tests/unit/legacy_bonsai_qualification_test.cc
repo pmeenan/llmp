@@ -382,8 +382,7 @@ TEST(LegacyBonsaiQualificationModelsTest, BonsaiGgufFixtures) {
       std::vector<float> decoded(k, 0.0f);
       const kernels::reference::PartView pv{.role = format::PartRole::kData, .bytes = raw};
       ASSERT_TRUE(
-          kernels::reference::DecodeRows(row_fmt, std::span(&pv, 1), 0, 0, 1, decoded)
-              .has_value());
+          kernels::reference::DecodeRows(row_fmt, std::span(&pv, 1), 0, 0, 1, decoded).has_value());
       for (std::uint64_t b = 0; b < k / 128U; ++b) {
         std::uint16_t d_bits = 0;
         std::memcpy(&d_bits, raw.data() + b * 18U, 2);
@@ -402,8 +401,7 @@ TEST(LegacyBonsaiQualificationModelsTest, BonsaiGgufFixtures) {
       std::vector<float> decoded(k, 0.0f);
       const kernels::reference::PartView pv{.role = format::PartRole::kData, .bytes = raw};
       ASSERT_TRUE(
-          kernels::reference::DecodeRows(row_fmt, std::span(&pv, 1), 0, 0, 1, decoded)
-              .has_value());
+          kernels::reference::DecodeRows(row_fmt, std::span(&pv, 1), 0, 0, 1, decoded).has_value());
       for (std::uint64_t b = 0; b < k / 128U; ++b) {
         std::uint16_t d_bits = 0;
         std::memcpy(&d_bits, raw.data() + b * 34U, 2);

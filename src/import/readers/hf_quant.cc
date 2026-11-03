@@ -310,8 +310,7 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
           }
           const auto grp_size = weights_obj->find("group_size");
           if (!grp_size || !grp_size->int64() ||
-              (*grp_size->int64() != 32 && *grp_size->int64() != 64 &&
-               *grp_size->int64() != 128)) {
+              (*grp_size->int64() != 32 && *grp_size->int64() != 64 && *grp_size->int64() != 128)) {
             return Refuse(Rule::kConfig,
                           "compressed-tensors pack-quantized group_size must be 32, 64, or 128");
           }
@@ -1110,8 +1109,7 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
 
       const std::string scale_name =
           module + (is_down ? ".down_proj_scales" : ".gate_up_proj_scales");
-      const std::string bias_name =
-          module + (is_down ? ".down_proj_bias" : ".gate_up_proj_bias");
+      const std::string bias_name = module + (is_down ? ".down_proj_bias" : ".gate_up_proj_bias");
       const auto scale_idx = find(scale_name);
       if (!scale_idx) {
         return RefuseTensor(Rule::kQuantization, "MXFP4 blocks missing scales companion",

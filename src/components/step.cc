@@ -1189,7 +1189,8 @@ std::expected<ir::TensorId, std::string> StepContext::Mask(std::size_t segment,
                                                            bool exact, bool chunked) const {
   const auto at = masks_.find(
       {segment,
-       MaskKey{.cells = cells, .window = window, .ahead = ahead, .exact = exact, .chunked = chunked}});
+       MaskKey{
+           .cells = cells, .window = window, .ahead = ahead, .exact = exact, .chunked = chunked}});
   if (at == masks_.end()) return Refused("a mask its component did not declare");
   return at->second;
 }

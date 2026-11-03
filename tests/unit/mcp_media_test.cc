@@ -472,7 +472,8 @@ TEST(Cli, McpMediaArgumentHandling) {
   EXPECT_EQ(timeout_miss.status, llmp::cli::kExitUsage);
   EXPECT_THAT(timeout_miss.err, HasSubstr("--timeout needs a non-negative integer"));
 
-  // --timeout 0 is accepted as unlimited timeout (--help exits after parsing --timeout 0 without reading std::cin)
+  // --timeout 0 is accepted as unlimited timeout (--help exits after parsing --timeout 0 without
+  // reading std::cin)
   const Result timeout_zero = RunWith({"mcp-media", "--timeout", "0", "--help"});
   EXPECT_EQ(timeout_zero.status, llmp::cli::kExitOk);
 

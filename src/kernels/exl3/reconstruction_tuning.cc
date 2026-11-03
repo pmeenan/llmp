@@ -173,8 +173,7 @@ std::vector<execution::TunedShape> ReconstructionTuning(std::uint32_t arch) {
     if (!ReconstructionAlgorithms(format::Codebook::kMcg, arch, p.m, p.k, p.ldc, p.output))
       continue;
     const execution::TunedShape shape{
-        .implementation =
-            p.m >= 1024 ? "exl3.linear.reconstruct_fused" : "exl3.linear.reconstruct",
+        .implementation = p.m >= 1024 ? "exl3.linear.reconstruct_fused" : "exl3.linear.reconstruct",
         .rows = static_cast<std::uint64_t>(p.m),
         .k = static_cast<std::uint64_t>(p.k),
         .n = static_cast<std::uint64_t>(p.ldc),

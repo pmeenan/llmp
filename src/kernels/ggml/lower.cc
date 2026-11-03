@@ -2628,8 +2628,7 @@ std::expected<void, KernelFailure> Lowering::Bind() {
     } else {
       const std::uint64_t experts = static_cast<std::uint64_t>(t->ne[2]);
       const std::uint64_t one_bytes = experts != 0 ? (*extents)[0].bytes / experts : 0;
-      const std::uint64_t expected_nbytes =
-          experts != 0 ? (experts - 1) * stride + one_bytes : 0;
+      const std::uint64_t expected_nbytes = experts != 0 ? (experts - 1) * stride + one_bytes : 0;
       if (one_bytes > stride || ggml_nbytes(t) != expected_nbytes)
         return Refused("an expert weight leaf's bound GGML byte size disagrees with its pitch");
     }
@@ -2692,13 +2691,12 @@ std::expected<void, KernelFailure> Lowering::Bind() {
       const auto named = std::ranges::find(w->parts, role, [](const auto& p) { return p.second; });
       if (named != w->parts.end()) {
         const auto binding = addresses.expert_part(w->ref.stage, named->first);
-        if (binding &&
-            (((binding->format.encoding == Encoding::kNvfp4 ||
-               binding->format.encoding == Encoding::kAffine ||
-               binding->format.encoding == Encoding::kFp8Scaled) &&
-              binding->format.layout == format::Layout::kSplit) ||
-             (binding->format.encoding == Encoding::kExl3Trellis &&
-              binding->format.layout == format::Layout::kExl3Tiles))) {
+        if (binding && (((binding->format.encoding == Encoding::kNvfp4 ||
+                          binding->format.encoding == Encoding::kAffine ||
+                          binding->format.encoding == Encoding::kFp8Scaled) &&
+                         binding->format.layout == format::Layout::kSplit) ||
+                        (binding->format.encoding == Encoding::kExl3Trellis &&
+                         binding->format.layout == format::Layout::kExl3Tiles))) {
           if (address != 0 && address != binding->address)
             return Refused("split source binding differs from the ordinary weight address");
           address = binding->address;

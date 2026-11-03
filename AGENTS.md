@@ -341,6 +341,25 @@ the commit gate.
     docs/workflow.md ("Check cadence", "Focused optimization checks").
 11. **Product behaviour agents must not undo.** Each is an owner direction;
     detail is in the cited place.
+    - *Correctness over expedience; never fabricate or substitute surrogate
+      behaviour (owner, 2026-11-02).* A route, component, mapping, or feature
+      that cannot perform the real model computation must refuse honestly
+      (`400` / `Rule::kUnsupported`), never return synthetic or surrogate
+      output (e.g. `tanh` of language-model logits as PCM audio or MP4 `mdat`
+      bytes, modulo-indexed logits as decision scores, EOS tokens in place of
+      media encoder embeddings, or generic MLP stand-in components and
+      invented tensor names in place of real checkpoint architectures). Never
+      mark a plan item `[x]` or a `docs/model-support.md` entry served or
+      qualified without an executed comparison against an independent
+      reference (`llama.cpp`, HF, upstream decoder) on real weights, or a
+      recorded speed measurement against the named comparator, as the claim
+      requires; same-author FP64 formulas on synthetic one-layer fixtures do
+      not count. Never loosen test bounds or rewrite constants as arithmetic
+      expressions to evade `tools/llmp_boundaries.py` or a failing test; fix
+      the code or report the failure. Reviewers must verify claims directly
+      against the code, archived checkpoint headers/configs on
+      `/mnt/llm/checkpoints`, upstream sources, and actual Spark job logs,
+      never from a builder's summary.
     - *Every quant of every supported model runs and is competitively fast;
       there is no "served checkpoint".* A win on one format is generalized
       across the formats and shapes the architecture uses and measured on

@@ -216,8 +216,7 @@ class Call final : public SelectedCall {
       const auto xf = x ? x.facts() : TensorFacts{};
       const auto idsf = ids ? ids.facts() : TensorFacts{};
       const auto yf = y ? y.facts() : TensorFacts{};
-      if (!x || !ids || !y ||
-          xf.type != (convert_input ? StorageType::kF32 : StorageType::kF16) ||
+      if (!x || !ids || !y || xf.type != (convert_input ? StorageType::kF32 : StorageType::kF16) ||
           xf.ne[0] != k || xf.ne[1] != x_lanes || xf.ne[2] != tokens || xf.ne[3] != 1 ||
           !xf.contiguous || idsf.type != StorageType::kI32 || idsf.ne[0] != used ||
           idsf.ne[1] != tokens || idsf.ne[2] != 1 || idsf.ne[3] != 1 ||
@@ -263,8 +262,7 @@ class Call final : public SelectedCall {
       auto resident =
           runtime.launch->MultiGemmCoresident(codebook, bits, multi_plan.shape, output, half_bit);
       if (!resident) return std::unexpected(Convert(resident.error()));
-      auto checked =
-          CheckRoutedGemm(bound->routed, multi_plan, *resident, runtime.launch->locks());
+      auto checked = CheckRoutedGemm(bound->routed, multi_plan, *resident, runtime.launch->locks());
       if (!checked) return std::unexpected(Convert(checked.error()));
       return bound;
     }
@@ -519,11 +517,10 @@ bool AcceptsRouted(const execution::CapabilityQuery& query) {
         !packed(*x, x->encoding == format::Encoding::kF32 ? 4 : 2)) {
       return false;
     }
-    if (ids->memory &&
-        (ids->memory->nb[0] != sizeof(std::int32_t) ||
-         (tokens > 1 && (ids->memory->nb[1] % sizeof(std::int32_t) != 0 ||
-                         ids->memory->nb[1] / sizeof(std::int32_t) < used ||
-                         ids->memory->nb[1] / sizeof(std::int32_t) > kIntMax)))) {
+    if (ids->memory && (ids->memory->nb[0] != sizeof(std::int32_t) ||
+                        (tokens > 1 && (ids->memory->nb[1] % sizeof(std::int32_t) != 0 ||
+                                        ids->memory->nb[1] / sizeof(std::int32_t) < used ||
+                                        ids->memory->nb[1] / sizeof(std::int32_t) > kIntMax)))) {
       return false;
     }
     if (y && y->ne[0] != 0 &&
@@ -635,10 +632,10 @@ std::expected<RoutedParts, Failure> RoutedPhysicalParts(const SelectedOperand& o
     const bool two_dim = facts.ne[0] == static_cast<std::int64_t>(single) &&
                          facts.ne[1] == static_cast<std::int64_t>(experts) && facts.ne[2] == 1 &&
                          facts.ne[3] == 1 && facts.nb[0] == 1 && facts.nb[1] >= single;
-    const bool one_dim =
-        !__builtin_mul_overflow(single, experts, &expected_bytes) &&
-        facts.ne[0] == static_cast<std::int64_t>(expected_bytes) && facts.ne[1] == 1 &&
-        facts.ne[2] == 1 && facts.ne[3] == 1 && facts.nb[0] == 1 && facts.bytes == expected_bytes;
+    const bool one_dim = !__builtin_mul_overflow(single, experts, &expected_bytes) &&
+                         facts.ne[0] == static_cast<std::int64_t>(expected_bytes) &&
+                         facts.ne[1] == 1 && facts.ne[2] == 1 && facts.ne[3] == 1 &&
+                         facts.nb[0] == 1 && facts.bytes == expected_bytes;
     if (two_dim) {
       pitch = experts > 1 ? facts.nb[1] : single;
       if (__builtin_mul_overflow(experts - 1, facts.nb[1], &expected_bytes) ||
@@ -752,7 +749,9 @@ class Source final : public kernels::SelectedSource {
         canonical_.erase(canonical_.begin() + static_cast<std::ptrdiff_t>(i));
         declarations_.erase(declarations_.begin() + static_cast<std::ptrdiff_t>(i));
       }
-      const std::uint32_t dev_arch = defaults_ ? defaults_->arch : capacity_ ? capacity_->arch : 121U;
+      const std::uint32_t dev_arch = defaults_   ? defaults_->arch
+                                     : capacity_ ? capacity_->arch
+                                                 : 121U;
       for (auto& declaration : declarations_) {
         if (declaration.name.ends_with(".linear.reconstruct")) {
           declaration.capability->device = {.min_arch = dev_arch, .max_arch = dev_arch};
@@ -775,8 +774,8 @@ class Source final : public kernels::SelectedSource {
         }
       }
       if (defaults_) {
-        const auto mgemm =
-            std::ranges::find(canonical_, "exl3.multi_linear.mgemm", &execution::Implementation::name);
+        const auto mgemm = std::ranges::find(canonical_, "exl3.multi_linear.mgemm",
+                                             &execution::Implementation::name);
         if (mgemm != canonical_.end()) {
           execution::Implementation routed_canonical = *mgemm;
           execution::Implementation routed_decl =
@@ -820,9 +819,9 @@ class Source final : public kernels::SelectedSource {
       companion.variant += std::format(
           "; original packed F32 input; mandatory RN F16 scratch conversion; converter {}",
           InputConversionSourceIdentity());
-      companion.capability->operands = is_routed
-                                           ? std::span<const execution::OperandRule>(kF32RoutedRules)
-                                           : std::span<const execution::OperandRule>(kF32LinearRules);
+      companion.capability->operands =
+          is_routed ? std::span<const execution::OperandRule>(kF32RoutedRules)
+                    : std::span<const execution::OperandRule>(kF32LinearRules);
       companion.capability->capturable = false;
       canonical_.push_back(canonical_[i]);
       declarations_.push_back(std::move(companion));
@@ -1021,13 +1020,14 @@ class Source final : public kernels::SelectedSource {
         if ((defaults_ && (defaults_->arch != 121 || defaults_->sms != 48)) ||
             (capacity_ && (capacity_->arch != 121 || capacity_->sms != 48)))
           return Reject("reconstruction requires the measured device; use the packed default");
-        auto algorithms =
-            ReconstructionAlgorithms(call->codebook, 121, call->rows, call->k, call->n, call->output);
+        auto algorithms = ReconstructionAlgorithms(call->codebook, 121, call->rows, call->k,
+                                                   call->n, call->output);
         if (!algorithms) return Reject(algorithms.error());
         call->algorithms = std::move(*algorithms);
       } else {
-        const std::uint32_t dev_arch =
-            defaults_ ? defaults_->arch : capacity_ ? capacity_->arch : 121U;
+        const std::uint32_t dev_arch = defaults_   ? defaults_->arch
+                                       : capacity_ ? capacity_->arch
+                                                   : 121U;
         if (auto pinned = ReconstructionAlgorithms(call->codebook, dev_arch, call->rows, call->k,
                                                    call->n, call->output)) {
           call->algorithms = std::move(*pinned);
@@ -1119,10 +1119,10 @@ class Source final : public kernels::SelectedSource {
     const auto idsf = ids.tensor.facts();
     if (ids.desc.nb[0] != sizeof(std::int32_t) || idsf.nb[0] != sizeof(std::int32_t) ||
         ids.desc.view_offset % sizeof(std::int32_t) != 0 ||
-        (tokens > 1 && (ids.desc.nb[1] < used * sizeof(std::int32_t) ||
-                        ids.desc.nb[1] % sizeof(std::int32_t) != 0 ||
-                        ids.desc.nb[1] / sizeof(std::int32_t) > INT32_MAX ||
-                        idsf.nb[1] != ids.desc.nb[1])))
+        (tokens > 1 &&
+         (ids.desc.nb[1] < used * sizeof(std::int32_t) ||
+          ids.desc.nb[1] % sizeof(std::int32_t) != 0 ||
+          ids.desc.nb[1] / sizeof(std::int32_t) > INT32_MAX || idsf.nb[1] != ids.desc.nb[1])))
       return Reject("routed EXL3 IDs have an invalid pitch");
     const auto parts = RoutedPhysicalParts(w);
     if (!parts) return std::unexpected(parts.error());

@@ -55,6 +55,7 @@
 #include "kernels/common/lower.h"
 #if defined(LLMP_HAS_CUDA_KERNEL_MODULES)
 #include <cuda_runtime.h>
+
 #include "kernels/decode/implementations.h"
 #include "kernels/decode/products.h"
 #include "kernels/exl3/implementations.h"
@@ -135,9 +136,8 @@ void ExpectMatMulCandidates(const ex::Registry& registry, const TensorFormat& f,
     }
 #endif
     auto candidates = ex::Candidates(registry, q);
-    EXPECT_FALSE(candidates.empty())
-        << "No kMatMul implementation candidate for " << format::Info(f.encoding).name
-        << " at rows=" << rows;
+    EXPECT_FALSE(candidates.empty()) << "No kMatMul implementation candidate for "
+                                     << format::Info(f.encoding).name << " at rows=" << rows;
   }
 }
 
@@ -171,11 +171,11 @@ std::vector<float> MatVecProduct(const std::vector<float>& w, std::span<const fl
 TEST(M35FormatQualificationTest, Group1GgufQuantFormatsCoveringSet) {
   // All 21 GGUF block quantization encodings in the covering set plus PrismML PQ2_0
   constexpr std::array<Encoding, 22> kGgufEncodings = {
-      Encoding::kQ1_0,    Encoding::kQ2_0,    Encoding::kPq2_0,  Encoding::kQ4_0,  Encoding::kQ4_1,
-      Encoding::kQ5_0,    Encoding::kQ5_1,    Encoding::kQ8_0,   Encoding::kQ2_K,  Encoding::kQ3_K,
-      Encoding::kQ4_K,    Encoding::kQ5_K,    Encoding::kQ6_K,   Encoding::kIQ1_S, Encoding::kIQ1_M,
-      Encoding::kIQ2_XXS, Encoding::kIQ2_XS,  Encoding::kIQ2_S,  Encoding::kIQ3_XXS,
-      Encoding::kIQ3_S,   Encoding::kIQ4_NL,  Encoding::kIQ4_XS,
+      Encoding::kQ1_0,    Encoding::kQ2_0,   Encoding::kPq2_0, Encoding::kQ4_0,    Encoding::kQ4_1,
+      Encoding::kQ5_0,    Encoding::kQ5_1,   Encoding::kQ8_0,  Encoding::kQ2_K,    Encoding::kQ3_K,
+      Encoding::kQ4_K,    Encoding::kQ5_K,   Encoding::kQ6_K,  Encoding::kIQ1_S,   Encoding::kIQ1_M,
+      Encoding::kIQ2_XXS, Encoding::kIQ2_XS, Encoding::kIQ2_S, Encoding::kIQ3_XXS, Encoding::kIQ3_S,
+      Encoding::kIQ4_NL,  Encoding::kIQ4_XS,
   };
 
   constexpr std::uint64_t kK = 256;
@@ -424,8 +424,8 @@ TEST(M35FormatQualificationTest, Group2BlockScaledMicrofloatingFormats) {
       for (std::uint64_t j = 0; j < kK; ++j) {
         const std::uint8_t cb = static_cast<std::uint8_t>(codes3[r * (kK / 2U) + (j / 2U)]);
         const std::uint8_t nib = (j % 2U != 0U) ? (cb >> 4U) : (cb & 0x0FU);
-        const std::uint8_t sb = static_cast<std::uint8_t>(
-            scales3[format::ScaleAtomOffset(r, j / 32U, kK / 32U)]);
+        const std::uint8_t sb =
+            static_cast<std::uint8_t>(scales3[format::ScaleAtomOffset(r, j / 32U, kK / 32U)]);
         EXPECT_FLOAT_EQ((*dec3)[r * kK + j], RefE2m1(nib) * RefE8m0(sb));
       }
     }
@@ -503,8 +503,8 @@ TEST(M35FormatQualificationTest, Group2BlockScaledMicrofloatingFormats) {
       for (std::uint64_t j = 0; j < kK; ++j) {
         const std::uint8_t cb = static_cast<std::uint8_t>(codes3[r * (kK / 2U) + (j / 2U)]);
         const std::uint8_t nib = (j % 2U != 0U) ? (cb >> 4U) : (cb & 0x0FU);
-        const std::uint8_t sb = static_cast<std::uint8_t>(
-            scales3[format::ScaleAtomOffset(r, j / 16U, kK / 16U)]);
+        const std::uint8_t sb =
+            static_cast<std::uint8_t>(scales3[format::ScaleAtomOffset(r, j / 16U, kK / 16U)]);
         EXPECT_FLOAT_EQ((*dec3)[r * kK + j], RefE2m1(nib) * RefUe4m3(sb));
       }
     }
@@ -840,7 +840,8 @@ TEST(M35FormatQualificationTest, Group5Exl3TrellisFormats) {
     }
   }
 
-  // Half-bit rates (1.5, 2.5, 3.5 compiled on GPU; 4.5 CPU reference decode only) with mul1 codebook
+  // Half-bit rates (1.5, 2.5, 3.5 compiled on GPU; 4.5 CPU reference decode only) with mul1
+  // codebook
   for (const std::uint8_t int_bits :
        {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{3}, std::uint8_t{4}}) {
     SCOPED_TRACE(std::format("EXL3 half-bit {}.5", int_bits));
@@ -1339,7 +1340,8 @@ TEST(M35KernelQualificationTest, Operation3AttentionMamba2) {
   QualifyComponentExecution(*in, formats, fixed_cells, steps);
 
   // Also verify multi-group Mamba2 (8 heads, 2 groups) with contiguous head-to-group assignment
-  // h / (heads / groups) against an independent FP64 SSD scan oracle (and prove h % groups differs).
+  // h / (heads / groups) against an independent FP64 SSD scan oracle (and prove h % groups
+  // differs).
   constexpr std::uint64_t kMultiHeads = 8;
   constexpr std::uint64_t kMultiGroups = 2;
   constexpr std::uint64_t kMultiSk = 8;
@@ -1398,7 +1400,8 @@ TEST(M35KernelQualificationTest, Operation3AttentionMamba2) {
     std::vector<double> y(kMultiSv * kMultiHeads * kMultiRows, 0.0);
     for (std::uint64_t r = 0; r < kMultiRows; ++r) {
       for (std::uint64_t h = 0; h < kMultiHeads; ++h) {
-        const std::uint64_t gh = use_modulo ? (h % kMultiGroups) : (h / (kMultiHeads / kMultiGroups));
+        const std::uint64_t gh =
+            use_modulo ? (h % kMultiGroups) : (h / (kMultiHeads / kMultiGroups));
         double* s_h = s.data() + h * kMultiSk * kMultiSv;
         const float* q_hr = q_v.data() + (r * kMultiGroups + gh) * kMultiSk;
         const float* k_hr = k_v.data() + (r * kMultiGroups + gh) * kMultiSk;
@@ -1717,8 +1720,8 @@ std::vector<float> RefLayerNormCentered(std::span<const float> x, std::span<cons
   const double inv = 1.0 / std::sqrt(var + eps);
   std::vector<float> out(d);
   for (std::size_t i = 0; i < d; ++i) {
-    out[i] = static_cast<float>((static_cast<double>(x[i]) - mean) * inv *
-                                static_cast<double>(w[i]));
+    out[i] =
+        static_cast<float>((static_cast<double>(x[i]) - mean) * inv * static_cast<double>(w[i]));
   }
   return out;
 }
@@ -1797,8 +1800,7 @@ ExecutedModelStep SynthesizeAndRunStep(
   return ExecutedModelStep{.model = std::move(*model), .logits = std::move(*logits)};
 }
 
-std::vector<float> RunSingleComponent(const cp::Instance& in,
-                                      std::span<const TensorFormat> formats,
+std::vector<float> RunSingleComponent(const cp::Instance& in, std::span<const TensorFormat> formats,
                                       std::span<const std::uint64_t> cells,
                                       const planner::StepShape& shape,
                                       std::span<const float> stream_in,
@@ -1879,8 +1881,8 @@ TEST(M35ReferenceOutputComparisonTest, Phi35ExecutedOutputMatchesIndependentRefe
   std::map<std::string, std::vector<std::byte>> raw_weights;
   for (std::size_t ti = 0; ti < tensors.size(); ++ti) {
     const auto& td = tensors[ti];
-    const std::size_t count =
-        td.format.shape.rank == 1 ? td.format.shape.ne[0]
+    const std::size_t count = td.format.shape.rank == 1
+                                  ? td.format.shape.ne[0]
                                   : (td.format.shape.ne[0] * td.format.shape.ne[1]);
     std::vector<float> vals(count);
     for (std::size_t i = 0; i < count; ++i) {
@@ -1902,7 +1904,8 @@ TEST(M35ReferenceOutputComparisonTest, Phi35ExecutedOutputMatchesIndependentRefe
 
   // Run 2 tokens so token 1 is at non-zero position (pos=1) where NEOX RoPE + LongRoPE are active
   const planner::StepShape shape{
-      .segments = {planner::Segment{.slot = 0, .rows = 2, .past = 0, .read_cells = 16, .outputs = 1}}};
+      .segments = {
+          planner::Segment{.slot = 0, .rows = 2, .past = 0, .read_cells = 16, .outputs = 1}}};
   const std::array<std::int32_t, 2> toks = {2, 3};
   auto res = SynthesizeAndRunStep("phi3", "gguf", values, tensors, shape, toks, raw_weights);
   const auto& st = res.model.stages[0];
@@ -1915,13 +1918,14 @@ TEST(M35ReferenceOutputComparisonTest, Phi35ExecutedOutputMatchesIndependentRefe
   EXPECT_EQ(st.layers[0].components[1].Find("gated")->value, spec::ParamValue{false});
 
   // Independent FP64 reference calculation for Phi-3.5 across 2 tokens at pos=[0, 1]
-  // (max_seq_len = 2 > original_context_length = 1 -> selects rope_factors_long and attn_factor = 1.15):
+  // (max_seq_len = 2 > original_context_length = 1 -> selects rope_factors_long and attn_factor
+  // = 1.15):
   const double mscale = 1.15;
   std::array<std::vector<float>, 2> h, q_rows, k_rows, v_rows;
   for (std::size_t r = 0; r < 2U; ++r) {
     h[r].resize(kD);
-    std::copy_n(
-        w_map["token_embd.weight"].data() + static_cast<std::size_t>(toks[r]) * kD, kD, h[r].begin());
+    std::copy_n(w_map["token_embd.weight"].data() + static_cast<std::size_t>(toks[r]) * kD, kD,
+                h[r].begin());
     auto an = RefRmsNorm(h[r], w_map["blk.0.attn_norm.weight"], 1e-5);
     auto qkv = MatVecProduct(w_map["blk.0.attn_qkv.weight"], an, kD, 3 * kD);
     q_rows[r].assign(qkv.begin(), qkv.begin() + kD);
@@ -1984,7 +1988,8 @@ TEST(M35ReferenceOutputComparisonTest, Phi35ExecutedOutputMatchesIndependentRefe
 }
 
 TEST(M35ReferenceOutputComparisonTest, CommandR7BExecutedOutputMatchesIndependentReference) {
-  // Synthesize Cohere2 / Command-R 7B: centered LayerNorm, parallel attention+FFN block, logit_scale
+  // Synthesize Cohere2 / Command-R 7B: centered LayerNorm, parallel attention+FFN block,
+  // logit_scale
   constexpr std::uint64_t kD = 64;
   constexpr std::uint64_t kHeads = 2;
   constexpr std::uint64_t kKvHeads = 2;
@@ -2020,14 +2025,15 @@ TEST(M35ReferenceOutputComparisonTest, CommandR7BExecutedOutputMatchesIndependen
   std::map<std::string, std::vector<std::byte>> raw_weights;
   for (std::size_t ti = 0; ti < tensors.size(); ++ti) {
     const auto& td = tensors[ti];
-    const std::size_t count =
-        td.format.shape.rank == 1 ? td.format.shape.ne[0]
+    const std::size_t count = td.format.shape.rank == 1
+                                  ? td.format.shape.ne[0]
                                   : (td.format.shape.ne[0] * td.format.shape.ne[1]);
     std::vector<float> vals(count);
     for (std::size_t i = 0; i < count; ++i) {
-      vals[i] = (td.name.find("norm") != std::string::npos)
-                    ? (0.9f + 0.02f * static_cast<float>(i % 13U))
-                    : (0.03f * std::cos(0.13f * static_cast<float>(i + 1U) + static_cast<float>(ti)));
+      vals[i] =
+          (td.name.find("norm") != std::string::npos)
+              ? (0.9f + 0.02f * static_cast<float>(i % 13U))
+              : (0.03f * std::cos(0.13f * static_cast<float>(i + 1U) + static_cast<float>(ti)));
     }
     std::vector<std::byte> bytes(vals.size() * sizeof(float));
     std::memcpy(bytes.data(), vals.data(), bytes.size());
@@ -2036,14 +2042,14 @@ TEST(M35ReferenceOutputComparisonTest, CommandR7BExecutedOutputMatchesIndependen
   }
 
   const planner::StepShape shape{
-      .segments = {planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 16, .outputs = 1}}};
+      .segments = {
+          planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 16, .outputs = 1}}};
   const std::int32_t tok = 2;
   auto res = SynthesizeAndRunStep("cohere2", "gguf", values, tensors, shape, std::span(&tok, 1),
                                   raw_weights);
   const auto& st = res.model.stages[0];
   ASSERT_EQ(st.layers.size(), 1U);
-  EXPECT_EQ(st.layers[0].components[0].Find("norm")->value,
-            spec::ParamValue{std::string("layer")});
+  EXPECT_EQ(st.layers[0].components[0].Find("norm")->value, spec::ParamValue{std::string("layer")});
   EXPECT_EQ(st.layers[0].components[0].Find("parallel")->value, spec::ParamValue{true});
   ASSERT_TRUE(st.heads.output.has_value());
   EXPECT_EQ(st.heads.output->Find("scale")->value, spec::ParamValue{0.0625});
@@ -2084,14 +2090,10 @@ TEST(M35ReferenceOutputComparisonTest, BonsaiQ1AndTernaryBonsaiPq2ExecutedOutput
   constexpr std::uint64_t kVocab = 16;
 
   const std::vector<spec::SourceValue> values = {
-      {"context_length", std::int64_t{64}},
-      {"embedding_length", std::int64_t{kD}},
-      {"block_count", std::int64_t{1}},
-      {"feed_forward_length", std::int64_t{kFfn}},
-      {"attention.head_count", std::int64_t{4}},
-      {"attention.head_count_kv", std::int64_t{4}},
-      {"attention.layer_norm_rms_epsilon", 1e-5},
-      {"rope.freq_base", 10000.0},
+      {"context_length", std::int64_t{64}},       {"embedding_length", std::int64_t{kD}},
+      {"block_count", std::int64_t{1}},           {"feed_forward_length", std::int64_t{kFfn}},
+      {"attention.head_count", std::int64_t{4}},  {"attention.head_count_kv", std::int64_t{4}},
+      {"attention.layer_norm_rms_epsilon", 1e-5}, {"rope.freq_base", 10000.0},
   };
 
   for (const Encoding weight_enc : {Encoding::kQ1_0, Encoding::kPq2_0}) {
@@ -2213,7 +2215,8 @@ TEST(M35ReferenceOutputComparisonTest, Llama4G2AllFourDefectsExecutedOutputMatch
   constexpr std::uint64_t kHeads = 2;
   constexpr std::uint64_t kHeadDim = 32;
 
-  // Case A: Chunked RoPE layer (chunked_attention = true, window = 4, rotation = "normal", rope_freqs bound)
+  // Case A: Chunked RoPE layer (chunked_attention = true, window = 4, rotation = "normal",
+  // rope_freqs bound)
   {
     auto in = cp::MakeInstance(
         C("attention.dense",
@@ -2238,8 +2241,8 @@ TEST(M35ReferenceOutputComparisonTest, Llama4G2AllFourDefectsExecutedOutputMatch
     std::vector<float> w_id(kD * kD, 0.0f);
     for (std::size_t i = 0; i < kD; ++i) w_id[i * kD + i] = 1.0f;
     std::vector<float> rope_freqs(kHeadDim / 2, 2.0f);
-    std::map<std::size_t, std::vector<float>> weights = {
-        {0, w_norm}, {1, w_id}, {2, w_id}, {3, w_id}, {4, w_id}, {8, rope_freqs}};
+    std::map<std::size_t, std::vector<float>> weights = {{0, w_norm}, {1, w_id}, {2, w_id},
+                                                         {3, w_id},   {4, w_id}, {8, rope_freqs}};
 
     std::vector<float> x_vals(2 * kD);
     for (std::size_t i = 0; i < kD; ++i) {
@@ -2248,7 +2251,8 @@ TEST(M35ReferenceOutputComparisonTest, Llama4G2AllFourDefectsExecutedOutputMatch
     }
     const std::array<std::uint64_t, 2> cells{16, 16};
     const planner::StepShape shape0{
-        .segments = {planner::Segment{.slot = 0, .rows = 2, .past = 0, .read_cells = 16, .outputs = 2}}};
+        .segments = {
+            planner::Segment{.slot = 0, .rows = 2, .past = 0, .read_cells = 16, .outputs = 2}}};
     auto y0 = RunSingleComponent(*in, formats, cells, shape0, x_vals, weights);
 
     // Independent FP64 calculation for normal RoPE with rope_freqs = 2.0 and qk_norm_unweighted
@@ -2311,13 +2315,13 @@ TEST(M35ReferenceOutputComparisonTest, Llama4G2AllFourDefectsExecutedOutputMatch
     }
   }
 
-  // Case B: Global NoPE layer with temperature tuning (`attn_temp_tuning = true`, `attn_temp_scale = 0.5`, `attn_temp_floor_scale = 1.0`)
+  // Case B: Global NoPE layer with temperature tuning (`attn_temp_tuning = true`, `attn_temp_scale
+  // = 0.5`, `attn_temp_floor_scale = 1.0`)
   {
     auto in = cp::MakeInstance(
         C("attention.dense",
-          {P("placement", N("pre")), P("eps", R(1e-5)), P("heads", I(1)),
-           P("kv_heads", I(1)), P("key_dim", I(kD)), P("value_dim", I(kD)),
-           P("scale", R(1.0)), P("window", I(0)),
+          {P("placement", N("pre")), P("eps", R(1e-5)), P("heads", I(1)), P("kv_heads", I(1)),
+           P("key_dim", I(kD)), P("value_dim", I(kD)), P("scale", R(1.0)), P("window", I(0)),
            P("rotation", N("none")), P("rope_dims", I(0)), P("rope_base", R(500000.0)),
            P("rope_scale", R(1.0)), P("attn_temp_tuning", ParamValue(true)),
            P("attn_temp_scale", R(0.5)), P("attn_temp_floor_scale", R(1.0))}),
@@ -2336,7 +2340,8 @@ TEST(M35ReferenceOutputComparisonTest, Llama4G2AllFourDefectsExecutedOutputMatch
     std::map<std::size_t, std::vector<float>> weights = {
         {0, w_norm}, {1, w_id}, {2, w_id}, {3, w_id}, {4, w_id}};
 
-    // Orthogonal inputs on row 0 (pos 0) and row 1 (pos 1) so Q1.K0 = 0 and Q1.K1 = kD * temp_scale(pos=1)
+    // Orthogonal inputs on row 0 (pos 0) and row 1 (pos 1) so Q1.K0 = 0 and Q1.K1 = kD *
+    // temp_scale(pos=1)
     std::vector<float> x_vals(2 * kD, 0.0f);
     for (std::size_t i = 0; i < kD; ++i) {
       x_vals[i] = (i % 2U == 0U) ? 1.0f : -1.0f;
@@ -2344,7 +2349,8 @@ TEST(M35ReferenceOutputComparisonTest, Llama4G2AllFourDefectsExecutedOutputMatch
     }
     const std::array<std::uint64_t, 2> cells{16, 16};
     const planner::StepShape shape{
-        .segments = {planner::Segment{.slot = 0, .rows = 2, .past = 0, .read_cells = 16, .outputs = 2}}};
+        .segments = {
+            planner::Segment{.slot = 0, .rows = 2, .past = 0, .read_cells = 16, .outputs = 2}}};
     auto y = RunSingleComponent(*in, formats, cells, shape, x_vals, weights);
 
     // Independent reference for row 1 at pos = 1:
@@ -2368,12 +2374,11 @@ TEST(M35ReferenceOutputComparisonTest, GptOssClampedSwiGluAndSinksMatchIndepende
   constexpr std::uint64_t kFfn = 64;
 
   auto in = cp::MakeInstance(
-      C("ffn.moe",
-        {P("placement", N("pre")), P("eps", R(1e-5)), P("activation", N("swiglu_oai")),
-         P("experts", I(2)), P("used", I(2)), P("expert_hidden", I(kFfn)),
-         P("router", N("softmax_topk")), P("router_input", N("stream")),
-         P("normalize", ParamValue(true)), P("limit", R(7.0)),
-         P("router_bias", ParamValue(true)), P("expert_bias", ParamValue(true))}),
+      C("ffn.moe", {P("placement", N("pre")), P("eps", R(1e-5)), P("activation", N("swiglu_oai")),
+                    P("experts", I(2)), P("used", I(2)), P("expert_hidden", I(kFfn)),
+                    P("router", N("softmax_topk")), P("router_input", N("stream")),
+                    P("normalize", ParamValue(true)), P("limit", R(7.0)),
+                    P("router_bias", ParamValue(true)), P("expert_bias", ParamValue(true))}),
       kFacts, Site::kLayer, 0, 2);
   ASSERT_TRUE(in.has_value()) << in.error();
 
@@ -2388,15 +2393,15 @@ TEST(M35ReferenceOutputComparisonTest, GptOssClampedSwiGluAndSinksMatchIndepende
   down_bias.shape.rank = 2;
 
   std::vector<TensorFormat> formats(25);
-  formats[0] = Vector(kD);                      // kNorm = 0
-  formats[5] = Matrix(Encoding::kF32, kD, 2);   // kRouter = 5
-  formats[9] = exp_mat;                         // kGateExperts = 9
-  formats[10] = exp_mat;                        // kUpExperts = 10
-  formats[11] = exp_mat;                        // kDownExperts = 11
-  formats[19] = Vector(2);                      // kRouterBias = 19
-  formats[22] = exp_bias;                       // kGateExpertsBias = 22
-  formats[23] = exp_bias;                       // kUpExpertsBias = 23
-  formats[24] = down_bias;                      // kDownExpertsBias = 24
+  formats[0] = Vector(kD);                     // kNorm = 0
+  formats[5] = Matrix(Encoding::kF32, kD, 2);  // kRouter = 5
+  formats[9] = exp_mat;                        // kGateExperts = 9
+  formats[10] = exp_mat;                       // kUpExperts = 10
+  formats[11] = exp_mat;                       // kDownExperts = 11
+  formats[19] = Vector(2);                     // kRouterBias = 19
+  formats[22] = exp_bias;                      // kGateExpertsBias = 22
+  formats[23] = exp_bias;                      // kUpExpertsBias = 23
+  formats[24] = down_bias;                     // kDownExpertsBias = 24
 
   std::vector<float> w_norm(kD, 1.0f);
   std::vector<float> w_router(2 * kD, 0.0f);
@@ -2418,11 +2423,12 @@ TEST(M35ReferenceOutputComparisonTest, GptOssClampedSwiGluAndSinksMatchIndepende
   }
   std::vector<float> b_down(2 * kD, 0.25f);
 
-  std::map<std::size_t, std::vector<float>> weights = {
-      {0, w_norm},   {5, w_router}, {9, w_zero},  {10, w_zero}, {11, w_down},
-      {19, b_router}, {22, b_gate}, {23, b_up},   {24, b_down}};
+  std::map<std::size_t, std::vector<float>> weights = {{0, w_norm},  {5, w_router}, {9, w_zero},
+                                                       {10, w_zero}, {11, w_down},  {19, b_router},
+                                                       {22, b_gate}, {23, b_up},    {24, b_down}};
   const planner::StepShape shape{
-      .segments = {planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 0, .outputs = 1}}};
+      .segments = {
+          planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 0, .outputs = 1}}};
   std::vector<float> x_vals(kD, 1.0f);
   auto y = RunSingleComponent(*in, formats, {}, shape, x_vals, weights);
 
@@ -2449,9 +2455,8 @@ TEST(M35ReferenceOutputComparisonTest, GptOssClampedSwiGluAndSinksMatchIndepende
   {
     auto attn_in = cp::MakeInstance(
         C("attention.dense",
-          {P("placement", N("pre")), P("eps", R(1e-5)), P("heads", I(2)),
-           P("kv_heads", I(2)), P("key_dim", I(32)), P("value_dim", I(32)),
-           P("scale", R(0.125)), P("window", I(0)),
+          {P("placement", N("pre")), P("eps", R(1e-5)), P("heads", I(2)), P("kv_heads", I(2)),
+           P("key_dim", I(32)), P("value_dim", I(32)), P("scale", R(0.125)), P("window", I(0)),
            P("rotation", N("none")), P("rope_dims", I(0)), P("rope_base", R(10000.0)),
            P("rope_scale", R(1.0)), P("sinks", ParamValue(true))}),
         kFacts, Site::kLayer, 0, 1);
@@ -2467,11 +2472,12 @@ TEST(M35ReferenceOutputComparisonTest, GptOssClampedSwiGluAndSinksMatchIndepende
     std::vector<float> w_id(kD * kD, 0.0f);
     for (std::size_t i = 0; i < kD; ++i) w_id[i * kD + i] = 1.0f;
     std::vector<float> w_sinks = {1.5f, -0.5f};
-    std::map<std::size_t, std::vector<float>> attn_w = {
-        {0, w_norm}, {1, w_id}, {2, w_id}, {3, w_id}, {4, w_id}, {12, w_sinks}};
+    std::map<std::size_t, std::vector<float>> attn_w = {{0, w_norm}, {1, w_id}, {2, w_id},
+                                                        {3, w_id},   {4, w_id}, {12, w_sinks}};
     const std::array<std::uint64_t, 2> cells{16, 16};
     const planner::StepShape attn_shape{
-        .segments = {planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 16, .outputs = 1}}};
+        .segments = {
+            planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 16, .outputs = 1}}};
     auto y_attn = RunSingleComponent(*attn_in, attn_fmts, cells, attn_shape, x_vals, attn_w);
     for (std::size_t hd = 0; hd < 2U; ++hd) {
       // Q_h = 1.0, K_h = 1.0 -> Q_h . K_h * scale = 32.0 * 0.125 = 4.0
@@ -2487,7 +2493,8 @@ TEST(M35ReferenceOutputComparisonTest, GptOssClampedSwiGluAndSinksMatchIndepende
 
 TEST(M35ReferenceOutputComparisonTest, NemotronHF1GroupedRmsNormAndF2UnclampedDtMatchReference) {
   // Verify Nemotron-H (F1 & F2):
-  // - F1: Gated norm is `RMSNorm_grouped(y * silu(z), groups=8) * w` (NOT `RMSNorm(y) * w * silu(z)`!)
+  // - F1: Gated norm is `RMSNorm_grouped(y * silu(z), groups=8) * w` (NOT `RMSNorm(y) * w *
+  // silu(z)`!)
   // - F2: `time_step_limit` null maps to `dt_min = 0.0, dt_max = 0.0` (unclamped `[0, inf)`),
   //   so a large `dt` (> 0.1) is NOT erroneously clamped to 0.1!
   constexpr std::uint64_t kD = 64;
@@ -2497,15 +2504,14 @@ TEST(M35ReferenceOutputComparisonTest, NemotronHF1GroupedRmsNormAndF2UnclampedDt
   constexpr std::uint64_t kGroups = 8;
   constexpr std::uint64_t kState = 4;
   constexpr std::uint64_t kConvK = 2;
-  constexpr std::uint64_t kConvCh = kInner + 2 * kGroups * kState;  // 64 + 64 = 128
+  constexpr std::uint64_t kConvCh = kInner + 2 * kGroups * kState;                // 64 + 64 = 128
   constexpr std::uint64_t kProjOut = 2 * kInner + 2 * kGroups * kState + kHeads;  // 200
 
   auto in = cp::MakeInstance(
-      C("attention.mamba2",
-        {P("placement", N("pre")), P("eps", R(1e-5)), P("heads", I(kHeads)),
-         P("head_dim", I(kHeadDim)), P("state_size", I(kState)), P("groups", I(kGroups)),
-         P("conv", I(kConvK)), P("dt_min", R(0.0)), P("dt_max", R(0.0)),
-         P("conv_bias", ParamValue(true))}),
+      C("attention.mamba2", {P("placement", N("pre")), P("eps", R(1e-5)), P("heads", I(kHeads)),
+                             P("head_dim", I(kHeadDim)), P("state_size", I(kState)),
+                             P("groups", I(kGroups)), P("conv", I(kConvK)), P("dt_min", R(0.0)),
+                             P("dt_max", R(0.0)), P("conv_bias", ParamValue(true))}),
       kFacts, Site::kLayer, 0, 1);
   ASSERT_TRUE(in.has_value()) << in.error();
 
@@ -2542,7 +2548,8 @@ TEST(M35ReferenceOutputComparisonTest, NemotronHF1GroupedRmsNormAndF2UnclampedDt
     w_conv[c * kConvK + (kConvK - 1U)] = 1.0f;
   }
   std::vector<float> b_conv(kConvCh, 0.0f);
-  std::vector<float> b_dt(kHeads, 0.5f);  // dt_raw + dt_bias = 2.5 -> softplus(2.5) = 2.578889 > 0.1!
+  std::vector<float> b_dt(kHeads,
+                          0.5f);  // dt_raw + dt_bias = 2.5 -> softplus(2.5) = 2.578889 > 0.1!
   std::vector<float> w_a(kHeads, -0.5f);
   std::vector<float> w_d(kHeads, 0.25f);
   std::vector<float> w_gnorm(kInner);
@@ -2550,17 +2557,19 @@ TEST(M35ReferenceOutputComparisonTest, NemotronHF1GroupedRmsNormAndF2UnclampedDt
   std::vector<float> w_out(kD * kInner, 0.0f);
   for (std::size_t i = 0; i < kD; ++i) w_out[i * kInner + i] = 1.0f;
 
-  std::map<std::size_t, std::vector<float>> weights = {
-      {0, w_in}, {1, w_conv}, {2, b_conv}, {3, b_dt}, {4, w_a},
-      {5, w_d},  {6, w_gnorm}, {7, w_out}, {8, w_norm}};
+  std::map<std::size_t, std::vector<float>> weights = {{0, w_in},    {1, w_conv}, {2, b_conv},
+                                                       {3, b_dt},    {4, w_a},    {5, w_d},
+                                                       {6, w_gnorm}, {7, w_out},  {8, w_norm}};
   const std::array<std::uint64_t, 2> cells{1, 1};
   const planner::StepShape shape{
-      .segments = {planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 1, .outputs = 1}}};
+      .segments = {
+          planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 1, .outputs = 1}}};
   std::vector<float> x_vals(kD, 0.0f);
   x_vals[0] = std::sqrt(static_cast<float>(kD));  // RMSNorm(x)[0] == 1.0, others 0.0!
   auto y_exec = RunSingleComponent(*in, formats, cells, shape, x_vals, weights);
 
-  // Independent FP64 reference calculation for Mamba2 with grouped RMSNorm (F1) and unclamped dt (F2)
+  // Independent FP64 reference calculation for Mamba2 with grouped RMSNorm (F1) and unclamped dt
+  // (F2)
   auto silu = [](double v) { return v / (1.0 + std::exp(-v)); };
   const double norm_x0 = static_cast<double>(RefRmsNorm(x_vals, w_norm, 1e-5)[0]);
   const double dt = std::log(1.0 + std::exp(2.0 * norm_x0 + 0.5));  // unclamped (~2.578889)
@@ -2584,9 +2593,8 @@ TEST(M35ReferenceOutputComparisonTest, NemotronHF1GroupedRmsNormAndF2UnclampedDt
     const double inv = 1.0 / std::sqrt(ss / static_cast<double>(group_dim) + 1e-5);
     for (std::size_t i = 0; i < group_dim; ++i) {
       const std::size_t c = g_idx * group_dim + i;
-      const float expected =
-          static_cast<float>(static_cast<double>(x_vals[c]) +
-                             gated[c] * inv * static_cast<double>(w_gnorm[c]));
+      const float expected = static_cast<float>(static_cast<double>(x_vals[c]) +
+                                                gated[c] * inv * static_cast<double>(w_gnorm[c]));
       EXPECT_NEAR(y_exec[c], expected, 1e-4f) << "c=" << c;
     }
   }
@@ -2639,8 +2647,8 @@ TEST(M35ReferenceOutputComparisonTest, MuseGlimmerGgufNormalRopeVsSafetensorsNeo
   std::map<std::string, std::vector<std::byte>> gguf_raw;
   for (std::size_t ti = 0; ti < gguf_tensors.size(); ++ti) {
     const auto& td = gguf_tensors[ti];
-    const std::size_t count =
-        td.format.shape.rank == 1 ? td.format.shape.ne[0]
+    const std::size_t count = td.format.shape.rank == 1
+                                  ? td.format.shape.ne[0]
                                   : (td.format.shape.ne[0] * td.format.shape.ne[1]);
     std::vector<float> vals(count);
     for (std::size_t i = 0; i < count; ++i) {
@@ -2656,10 +2664,11 @@ TEST(M35ReferenceOutputComparisonTest, MuseGlimmerGgufNormalRopeVsSafetensorsNeo
   }
 
   const planner::StepShape shape{
-      .segments = {planner::Segment{.slot = 0, .rows = 2, .past = 0, .read_cells = 16, .outputs = 1}}};
+      .segments = {
+          planner::Segment{.slot = 0, .rows = 2, .past = 0, .read_cells = 16, .outputs = 1}}};
   const std::array<std::int32_t, 2> toks = {1, 2};
-  auto gguf_res =
-      SynthesizeAndRunStep("muse-glimmer", "gguf", gguf_values, gguf_tensors, shape, toks, gguf_raw);
+  auto gguf_res = SynthesizeAndRunStep("muse-glimmer", "gguf", gguf_values, gguf_tensors, shape,
+                                       toks, gguf_raw);
   auto hf_res = SynthesizeAndRunStep("muse-glimmer", "safetensors", gguf_values, gguf_tensors,
                                      shape, toks, gguf_raw);
 
@@ -2690,8 +2699,7 @@ TEST(M35ReferenceOutputComparisonTest, MuseGlimmerGgufNormalRopeVsSafetensorsNeo
                   q_rows[r].begin() + static_cast<std::ptrdiff_t>(hd * kHeadDim));
         for (std::size_t i = 0; i < kHeadDim; ++i) {
           k_rows[r][hd * kHeadDim + i] = ref::F16ToF32(ref::F32ToF16(kh[i]));
-          v_rows[r][hd * kHeadDim + i] =
-              ref::F16ToF32(ref::F32ToF16(v_rows[r][hd * kHeadDim + i]));
+          v_rows[r][hd * kHeadDim + i] = ref::F16ToF32(ref::F32ToF16(v_rows[r][hd * kHeadDim + i]));
         }
       }
     }
@@ -2771,7 +2779,7 @@ TEST(M35GpuTest, BonsaiPq2GpuDecodeAndMatMulSpeedAndAccuracy) {
   TensorFormat f{.encoding = Encoding::kPq2_0, .layout = Layout::kGgmlBlocks};
   f.shape = {.ne = {kK, kN, 1, 1}, .rank = 2};
   ASSERT_TRUE(format::Validate(f).has_value());
-  ASSERT_EQ( kernels::decode::DecoderOf(f), kernels::decode::DecoderId::kPq2_0Blocks);
+  ASSERT_EQ(kernels::decode::DecoderOf(f), kernels::decode::DecoderId::kPq2_0Blocks);
 
   // If real Ternary-Bonsai-27B-PQ2_0.gguf is available on /mnt/llm, read blk.0.attn_qkv.weight;
   // otherwise generate deterministic Ternary-Bonsai {-1, 0, +1}*d blocks.
@@ -2852,9 +2860,14 @@ TEST(M35GpuTest, BonsaiPq2GpuDecodeAndMatMulSpeedAndAccuracy) {
   }
 
   // 2. Accuracy & Speed of RunVector (rows = 1 decode) and RunMatrix (rows = 64 prefill)
-  const kernels::decode::Product prod1{
-      .weight = weight, .first = 0, .outputs = kN, .x = d_x, .rows = 1, .x_stride = kK,
-      .y = d_y, .y_stride = kN};
+  const kernels::decode::Product prod1{.weight = weight,
+                                       .first = 0,
+                                       .outputs = kN,
+                                       .x = d_x,
+                                       .rows = 1,
+                                       .x_stride = kK,
+                                       .y = d_y,
+                                       .y_stride = kN};
   ASSERT_TRUE(kernels::decode::RunVector(prod1, kernels::decode::Stream{}).has_value());
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
@@ -2890,9 +2903,14 @@ TEST(M35GpuTest, BonsaiPq2GpuDecodeAndMatMulSpeedAndAccuracy) {
   const double vec_gbps =
       (static_cast<double>(kTotalBytes + kK * 4U + kN * 4U) / 1e9) / (vec_us * 1e-6);
 
-  const kernels::decode::Product prod64{
-      .weight = weight, .first = 0, .outputs = kN, .x = d_x, .rows = 64, .x_stride = kK,
-      .y = d_y, .y_stride = kN};
+  const kernels::decode::Product prod64{.weight = weight,
+                                        .first = 0,
+                                        .outputs = kN,
+                                        .x = d_x,
+                                        .rows = 64,
+                                        .x_stride = kK,
+                                        .y = d_y,
+                                        .y_stride = kN};
   for (int i = 0; i < kWarmup; ++i) {
     ASSERT_TRUE(kernels::decode::RunMatrix(prod64, kernels::decode::MatrixPath::kMma,
                                            kernels::decode::Stream{})
@@ -2917,9 +2935,10 @@ TEST(M35GpuTest, BonsaiPq2GpuDecodeAndMatMulSpeedAndAccuracy) {
   RecordProperty("pq2_0_vector_rows1_gbps", std::format("{:.2f}", vec_gbps));
   RecordProperty("pq2_0_matrix_rows64_us", std::format("{:.2f}", mat_us));
   RecordProperty("pq2_0_matrix_rows64_tflops", std::format("{:.2f}", mat_tflops));
-  std::printf("[PQ2_0 GPU Speed 5120x10240] RunVector(rows=1): %.2f us (%.2f GB/s) | "
-              "RunMatrix(rows=64, MMA): %.2f us (%.2f TFLOPS)\n",
-              vec_us, vec_gbps, mat_us, mat_tflops);
+  std::printf(
+      "[PQ2_0 GPU Speed 5120x10240] RunVector(rows=1): %.2f us (%.2f GB/s) | "
+      "RunMatrix(rows=64, MMA): %.2f us (%.2f TFLOPS)\n",
+      vec_us, vec_gbps, mat_us, mat_tflops);
 
   cudaEventDestroy(ev_start);
   cudaEventDestroy(ev_stop);

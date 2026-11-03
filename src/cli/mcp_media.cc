@@ -467,8 +467,8 @@ std::string HandleGetVideoStatus(std::string_view id_raw, const base::json::Valu
   }
   for (const char ch : raw_job_id) {
     const auto c = static_cast<unsigned char>(ch);
-    const bool valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                       (c >= '0' && c <= '9') || c == '_' || c == '-';
+    const bool valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                       c == '_' || c == '-';
     if (!valid) {
       return MakeMcpTextError(id_raw, "invalid video job id");
     }

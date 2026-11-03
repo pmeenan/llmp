@@ -1913,7 +1913,8 @@ const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
   //   ggml-org/Clef-Flash-GGUF@4a192915)
   // - 575fb74f...: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f54 (chat_template.jinja)
   // - 58933db7...: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@bee75962
-  //   (chat_template.jinja; also TensorFold/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit@8bbcb5b6)
+  //   (chat_template.jinja; also
+  //   TensorFold/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit@8bbcb5b6)
   // - 6521afc7...: nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@c6cc2e8f (chat_template.jinja)
   // - 853650be...: benthecarman/MiMo-V2.6-Flash-RL-exl3@5ae87b83 (chat_template.jinja; also
   //   XiaomiMiMo/MiMo-V2.6-Flash-RL@5711b268)
@@ -2021,7 +2022,8 @@ const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
       sha256 == "a126eea7996a0ac9540b2fc7fb4af1dad975d3b388c194c713921f2b4205aa19")
     return &MistralToolCalls();
 
-  // Harmony (`<|start|>assistant<|channel|>commentary to=functions.NAME<|constrain|>json<|message|>`):
+  // Harmony (`<|start|>assistant<|channel|>commentary
+  // to=functions.NAME<|constrain|>json<|message|>`):
   // - a4c9919c...: openai/gpt-oss-120b@b5c939de, turboderp/gpt-oss-120b-exl3@2afc5709,
   //   ggml-org/gpt-oss-120b-GGUF@238abdd2, ggml-org/gpt-oss-20b-GGUF@ef9b12f2
   if (sha256 == "a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146")
@@ -2035,7 +2037,8 @@ const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
       sha256 == "cfc67e5f349f37690dfd31ed1f18bc4442a9dd32fe39a648f993cb4eb3cae678")
     return &AtemToolCalls();
 
-  // Kimi (`<|tool_calls_section_begin|><|tool_call_begin|>functions.NAME:0<|tool_call_argument_begin|>`):
+  // Kimi
+  // (`<|tool_calls_section_begin|><|tool_call_begin|>functions.NAME:0<|tool_call_argument_begin|>`):
   // - 75e3cd76...: moonshotai/Kimi-Linear-48B-A3B-Instruct@e1df551a (chat-template corpus)
   // - 39e8c195...: moonshotai/Kimi-K2-Instruct@fd1984e2 (chat-template corpus)
   if (sha256 == "75e3cd76bd26b77c02507eb35073b66c8ffd0c88eab185ebc6f8c6e425161809" ||

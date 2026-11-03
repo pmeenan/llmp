@@ -765,7 +765,7 @@ constexpr std::string_view StripSourceTensorPrefix(const Mapping& mapping, std::
 // when set, or `kDefaultServingRecipe` for any target component-engine mapping.
 constexpr const ServingRecipe* ServingRecipeOf(const Mapping& mapping) {
   if (mapping.serving != nullptr) return mapping.serving;
-  if (mapping.role == StageRole::kTarget && mapping.pipeline != PipelineKind::kImage) {
+  if (mapping.role == StageRole::kTarget && mapping.pipeline == PipelineKind::kLlm) {
     return &kDefaultServingRecipe;
   }
   return nullptr;

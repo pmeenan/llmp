@@ -332,8 +332,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const ir::TensorId gated = b.Mul(out_flat, gate_z);
   ir::TensorId normed_unscaled{};
   if (d.groups > 1 && d_inner % d.groups == 0) {
-    const ir::TensorId gated_3d =
-        b.Reshape(gated, Shape({d_inner / d.groups, d.groups, rows}));
+    const ir::TensorId gated_3d = b.Reshape(gated, Shape({d_inner / d.groups, d.groups, rows}));
     normed_unscaled = b.Reshape(b.RmsNorm(gated_3d, d.eps), Shape({d_inner, rows}));
   } else {
     normed_unscaled = b.RmsNorm(gated, d.eps);

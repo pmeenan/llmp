@@ -3339,8 +3339,8 @@ TEST(SpecTest, Mimo2RealCheckpointArchiveWhenPresent) {
 
   auto cost = import::NormalizationBound(*cp);
   ASSERT_TRUE(cost.has_value()) << cost.error().ToString();
-  auto plan = import::Normalize(*cp, {.metadata_bytes = cost->metadata_bytes,
-                                      .work_units = cost->work_units});
+  auto plan = import::Normalize(
+      *cp, {.metadata_bytes = cost->metadata_bytes, .work_units = cost->work_units});
   ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
   EXPECT_EQ(plan->mapping_architecture(), "mimo2");
   ASSERT_EQ(plan->spec().stages.size(), 1U);
@@ -3412,10 +3412,8 @@ TEST(SpecTest, Mistral4GgufAndHfNormalizeYarnLogMultiplierToDimensionlessMscale)
   auto spec_hf = Synthesize(mappings::Mistral4Mapping(), source, hf_values);
   ASSERT_TRUE(spec_hf.has_value()) << spec_hf.error();
 
-  const Param* p_gguf =
-      spec_gguf->stages[0].layers[0].components[0].Find("yarn_log_multiplier");
-  const Param* p_hf =
-      spec_hf->stages[0].layers[0].components[0].Find("yarn_log_multiplier");
+  const Param* p_gguf = spec_gguf->stages[0].layers[0].components[0].Find("yarn_log_multiplier");
+  const Param* p_hf = spec_hf->stages[0].layers[0].components[0].Find("yarn_log_multiplier");
   ASSERT_NE(p_gguf, nullptr);
   ASSERT_NE(p_hf, nullptr);
   EXPECT_NEAR(std::get<double>(p_gguf->value), 1.0, 1e-6);

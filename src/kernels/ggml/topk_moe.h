@@ -24,12 +24,10 @@ constexpr bool CompiledTopkMoeExperts(std::int64_t experts) {
   constexpr std::int64_t kWarpLanes = 32;
   return experts > 0 &&
          (((experts & (experts - 1)) == 0 && experts <= 16 * kWarpLanes) ||
-          (experts % kWarpLanes == 0 &&
-           (experts / kWarpLanes == 9 || experts / kWarpLanes == 18)));
+          (experts % kWarpLanes == 0 && (experts / kWarpLanes == 9 || experts / kWarpLanes == 18)));
 }
 constexpr bool GemmaRoutingShapeFits(std::int64_t experts, std::int64_t used, std::int64_t rows) {
-  return CompiledTopkMoeExperts(experts) &&
-         used > 0 && used <= experts && rows > 0 &&
+  return CompiledTopkMoeExperts(experts) && used > 0 && used <= experts && rows > 0 &&
          rows <= std::numeric_limits<int>::max() / experts &&
          rows <= std::numeric_limits<int>::max() - 7;  // upstream ceil(rows/8)
 }

@@ -1111,8 +1111,9 @@ Status SlotLifecycle::PrepareRestore(std::uint32_t index, std::uint32_t position
       const std::uint32_t stage_positions = std::min(positions, options_.stages[s].layout.context);
       auto writes = model::CheckpointWrites(options_.stages[s].layout, stage_positions);
       if (!writes) return std::unexpected(writes.error());
-      auto pages = mutable_ranges ? CheckpointMutableRanges(OfStage(footprint, s), AsRanges(*writes))
-                                  : CheckpointPages(OfStage(footprint, s), AsRanges(*writes));
+      auto pages = mutable_ranges
+                       ? CheckpointMutableRanges(OfStage(footprint, s), AsRanges(*writes))
+                       : CheckpointPages(OfStage(footprint, s), AsRanges(*writes));
       if (!pages) return std::unexpected(pages.error());
       for (Range& page : *pages) {
         page.region = s;

@@ -307,7 +307,8 @@ TEST(Exl3SelectedTest, Mul1UsesExactPartsCapacityAndSourceIdentityWithoutFrozenP
         Make(arena.context(), 2, 384, 512, Encoding::kF32, bits, fmt::Codebook::kMul1, true);
     ASSERT_EQ(product.inputs[0].parts.size(), 4U);
     const auto call = source->Lower(gemm, product.node, product.inputs, product.output);
-    ASSERT_TRUE(call) << llmp::test_support::Failed(call).value_or(llmp::kernels::KernelFailure{}).detail;
+    ASSERT_TRUE(call)
+        << llmp::test_support::Failed(call).value_or(llmp::kernels::KernelFailure{}).detail;
     EXPECT_FALSE(source->Lower(vector, product.node, product.inputs, product.output));
   }
   EXPECT_TRUE(source->Tuning(121).empty());

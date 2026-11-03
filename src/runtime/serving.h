@@ -405,15 +405,13 @@ class Served {
   const memory::ReclaimStamp& weight_use() const { return weight_use_; }
   std::uint64_t weight_tick() const { return weight_tick_; }
 
-  using SpeechSynthesizerFn =
-      std::function<std::expected<std::vector<std::uint8_t>, std::string>(
-          const api::AudioSpeechRequest&, const std::function<bool()>&)>;
+  using SpeechSynthesizerFn = std::function<std::expected<std::vector<std::uint8_t>, std::string>(
+      const api::AudioSpeechRequest&, const std::function<bool()>&)>;
   using AudioTranscriberFn =
       std::function<std::expected<api::AudioTranscriptionResult, std::string>(
           const api::AudioTranscriptionRequest&, const std::function<bool()>&)>;
-  using VideoGeneratorFn =
-      std::function<std::expected<std::vector<std::byte>, std::string>(
-          const api::VideoJobRequest&, const std::function<bool()>&)>;
+  using VideoGeneratorFn = std::function<std::expected<std::vector<std::byte>, std::string>(
+      const api::VideoJobRequest&, const std::function<bool()>&)>;
 
   void SetSpeechSynthesizer(SpeechSynthesizerFn fn) { speech_synthesizer_ = std::move(fn); }
   void SetAudioTranscriber(AudioTranscriberFn fn) { audio_transcriber_ = std::move(fn); }
@@ -1204,10 +1202,9 @@ class Llm final : public Served {
   std::uint64_t shared_prefix_capture_bytes() const { return shared_prefix_capture_bytes_; }
   bool shared_prefix_transfers_active() const {
     return prefix_transfers_.ActiveTransfers() != 0 || prefix_transfers_.HasPendingWaiters() ||
-           std::ranges::any_of(shared_prefix_checkpoints_,
-                               [](const SharedPrefixCheckpoint& c) {
-                                 return c.active_transfers != 0;
-                               });
+           std::ranges::any_of(shared_prefix_checkpoints_, [](const SharedPrefixCheckpoint& c) {
+             return c.active_transfers != 0;
+           });
   }
   std::size_t ReusableSharedPrefix(std::span<const std::int32_t> tokens,
                                    std::string_view caller_scope = {}) const;

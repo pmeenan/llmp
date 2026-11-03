@@ -493,8 +493,8 @@ TEST_F(LlmServingTest, RealLlmDecisionExecution) {
   clef_head.weights.joint_logit_scale = 0.0f;
   clef_head.weights.residual_gate = 0.5f;
   clef_head.extract_hidden_states =
-      [&head](std::span<const std::int32_t> tokens)
-      -> std::expected<std::vector<float>, std::string> {
+      [&head](
+          std::span<const std::int32_t> tokens) -> std::expected<std::vector<float>, std::string> {
     std::vector<float> hidden(tokens.size() * 8, 0.25f);
     for (std::size_t t = 0; t < tokens.size(); ++t) {
       hidden[t * 8 + (t % 8)] += 0.1f * static_cast<float>((tokens[t] % 5) + 1);

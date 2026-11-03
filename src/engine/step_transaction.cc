@@ -1393,9 +1393,8 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
     if (auto prepared = runner_.slots_.PrepareOwed(s.slot); !prepared) {
       const bool reads_ok = drain_read_aheads();
       const bool drained = transaction.FinishPreparations().has_value();
-      return Refused(prepared.error(),
-                     drained && reads_ok && !runner_.slots_.faulted() &&
-                         runner_.slots_.usable(s.slot));
+      return Refused(prepared.error(), drained && reads_ok && !runner_.slots_.faulted() &&
+                                           runner_.slots_.usable(s.slot));
     }
   }
   for (RowRead& read : row_reads) {

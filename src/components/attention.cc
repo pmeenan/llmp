@@ -713,9 +713,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
                       : q_product;
     ir::TensorId q = rotate(q_in, d.heads, kQNorm);
     if (!d.scale_scores && d.scale != 1.0F) q = b.Scale(q, d.scale);
-    ir::TensorId v =
-        d.padded_v ? EmitInterleavedHeadSlice(b, v_product, d.vd, d.kd, d.kv_heads, rows, 0)
-                   : b.Reshape(v_product, Shape({d.vd, d.kv_heads, rows}));
+    ir::TensorId v = d.padded_v
+                         ? EmitInterleavedHeadSlice(b, v_product, d.vd, d.kd, d.kv_heads, rows, 0)
+                         : b.Reshape(v_product, Shape({d.vd, d.kv_heads, rows}));
     if (d.value_scale != 1.0F) v = b.Scale(v, d.value_scale);
     if (d.v_norm) v = b.RmsNorm(v, d.eps);
     ir::TensorId k = rotate(k_product, d.kv_heads, kKNorm);
@@ -756,8 +756,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     for (const SegmentRows& seg : f.step.segments()) {
       max_seq_len = std::max<std::uint64_t>(max_seq_len, std::uint64_t{seg.past} + seg.rows);
     }
-    const std::uint16_t freq_role =
-        max_seq_len > d.yarn.context ? kRopeFreqsLong : kRopeFreqsShort;
+    const std::uint16_t freq_role = max_seq_len > d.yarn.context ? kRopeFreqsLong : kRopeFreqsShort;
     freqs = w(freq_role);
   } else if (d.freqs) {
     freqs = w(kRopeFreqs);
@@ -811,8 +810,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
           while (run_end < rows && row_scales[run_end] == row_scales[run_start]) ++run_end;
           const std::uint64_t run_len = run_end - run_start;
           const format::Shape run_shape = Shape({d.kd, d.heads, run_len});
-          ir::TensorId piece = b.View(q, run_shape, ViewStrides(qd.nb[0], qd.nb[1], qd.nb[2], run_shape),
-                                      run_start * qd.nb[2]);
+          ir::TensorId piece =
+              b.View(q, run_shape, ViewStrides(qd.nb[0], qd.nb[1], qd.nb[2], run_shape),
+                     run_start * qd.nb[2]);
           if (row_scales[run_start] != 1.0F) piece = b.Scale(piece, row_scales[run_start]);
           acc = acc.valid() ? b.Concat(acc, piece, 2) : piece;
           run_start = run_end;
@@ -967,8 +967,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
     for (const RefSegment& seg : io.segments) {
       max_seq_len = std::max<std::uint64_t>(max_seq_len, std::uint64_t{seg.past} + seg.rows);
     }
-    const std::uint16_t freq_role =
-        max_seq_len > d.yarn.context ? kRopeFreqsLong : kRopeFreqsShort;
+    const std::uint16_t freq_role = max_seq_len > d.yarn.context ? kRopeFreqsLong : kRopeFreqsShort;
     freqs = weight(freq_role);
   } else if (d.freqs) {
     freqs = weight(kRopeFreqs);
@@ -1188,9 +1187,9 @@ std::expected<void, std::string> Reference(RefIO& io) {
         const auto p_pos = static_cast<std::uint64_t>(seg.past + i);
         for (std::uint64_t c = 0; c < seg.rows; ++c) {
           const auto c_pos = static_cast<std::uint64_t>(seg.past + c);
-          const bool in_win = d.window == 0 ||
-                              (d.chunked_attention ? (p_pos / d.window) == (c_pos / d.window)
-                                                   : (i - c) < d.window);
+          const bool in_win =
+              d.window == 0 ||
+              (d.chunked_attention ? (p_pos / d.window) == (c_pos / d.window) : (i - c) < d.window);
           visible[c] = c <= i && in_win ? 1U : 0U;
         }
         AttendCacheRow(std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd), seg_k, seg_v,
@@ -1257,10 +1256,9 @@ std::expected<void, std::string> Reference(RefIO& io) {
         }
         const bool in_win =
             d.window == 0 ||
-            (d.chunked_attention
-                 ? (held >= 0 && (static_cast<std::uint64_t>(p) / d.window) ==
-                                     (static_cast<std::uint64_t>(held) / d.window))
-                 : (p - held < d.window));
+            (d.chunked_attention ? (held >= 0 && (static_cast<std::uint64_t>(p) / d.window) ==
+                                                     (static_cast<std::uint64_t>(held) / d.window))
+                                 : (p - held < d.window));
         visible[c] = held >= 0 && held <= p && in_win ? 1U : 0U;
       }
       AttendCacheRow(

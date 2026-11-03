@@ -131,9 +131,7 @@ Error MemoryLimitError(std::string message) {
                .code = "request_too_large"};
 }
 
-std::string Base64Encode(std::span<const std::uint8_t> data) {
-  return base::Base64Encode(data);
-}
+std::string Base64Encode(std::span<const std::uint8_t> data) { return base::Base64Encode(data); }
 
 std::optional<std::vector<std::uint8_t>> Base64Decode(std::string_view input) {
   if (input.starts_with("data:")) {

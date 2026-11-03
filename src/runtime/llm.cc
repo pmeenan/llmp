@@ -899,12 +899,10 @@ Status Llm::AdoptChatAssets(std::expected<ChatAssets, std::string> assets,
   candidate.think_start = find(candidate.reasoning.start.value);
   candidate.think_end = find(candidate.reasoning.end.value);
   if (!assets->chat_template) {
-    if (settings_.pipeline == spec::PipelineKind::kLlm) {
-      return Error(
-          std::format("{} keeps no chat template and models.{}.chat_template is not set, "
-                      "so it has no chat turns",
-                      assets->from, entry.name));
-    }
+    return Error(
+        std::format("{} keeps no chat template and models.{}.chat_template is not set, "
+                    "so it has no chat turns",
+                    assets->from, entry.name));
   } else {
     auto chosen = MakeChatTemplate(*candidate.tokenizer, context_, *assets->chat_template);
     if (!chosen) return Error(chosen.error());
@@ -1569,8 +1567,7 @@ Status Llm::CaptureTurnCheckpoint(Branch& branch, const PrefillGoOn& go_on, bool
   auto file = engine::CheckpointFile::CaptureWriteBehind(
       *node_, place, *ranges,
       [&](void* host, std::span<const engine::LiveState::Range> page,
-          engine::LiveState::CopyRetirement* retirement,
-          const std::function<void()>& meanwhile) {
+          engine::LiveState::CopyRetirement* retirement, const std::function<void()>& meanwhile) {
         return CopyCheckpointStateFor(branch, host, page, true, retirement, meanwhile);
       },
       progress);
@@ -1674,9 +1671,9 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
   const auto now = Clock::now();
   const bool branch_expired =
       !branch.HeldByContinuation() && now - branch.history_used_.at >= retention_;
-  const bool branch_usable =
-      !fresh && !branch.needs_clear_ && StateUsableFor(branch) && !branch_expired &&
-      (branch.history_.empty() || branch.caller_scope_ == caller_scope);
+  const bool branch_usable = !fresh && !branch.needs_clear_ && StateUsableFor(branch) &&
+                             !branch_expired &&
+                             (branch.history_.empty() || branch.caller_scope_ == caller_scope);
   bool live = false;
   std::optional<std::size_t> match;
   std::size_t common = 0;
@@ -1748,8 +1745,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
                                            /*mutable_ranges=*/true);
         },
         [&](void* host, std::span<const engine::LiveState::Range> page,
-            engine::LiveState::CopyRetirement* retirement,
-            const std::function<void()>& meanwhile) {
+            engine::LiveState::CopyRetirement* retirement, const std::function<void()>& meanwhile) {
           return CopyCheckpointStateFor(branch, host, page, false, retirement, meanwhile);
         },
         progress);
@@ -1827,8 +1823,8 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
             bool& ok;
             ~TransferGuard() {
               if (is_leader) {
-                transfers.Complete(
-                    ticket_id, ok, ok ? std::optional<std::uint32_t>(slot) : std::nullopt);
+                transfers.Complete(ticket_id, ok,
+                                   ok ? std::optional<std::uint32_t>(slot) : std::nullopt);
                 if (!ok) {
                   model.RebuildPrefixIndex();
                 }
@@ -1842,14 +1838,8 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
                 --cur->active_transfers;
               }
             }
-          } guard{self,
-                  prefix_transfers_,
-                  ticket.ticket_id,
-                  target_handle,
-                  my_slot,
-                  ticket.is_leader,
-                  joined_follower,
-                  transfer_ok};
+          } guard{self,    prefix_transfers_, ticket.ticket_id, target_handle,
+                  my_slot, ticket.is_leader,  joined_follower,  transfer_ok};
 
           auto cur_it = std::ranges::find_if(
               shared_prefix_checkpoints_,
@@ -1903,9 +1893,8 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
               if (s == my_slot) continue;
               Branch& candidate = s == 0 ? default_branch_ : *extra_branches_[s - 1];
               if (BranchIdle(candidate) && !candidate.HeldByContinuation() &&
-                  !candidate.needs_clear_ && StateUsableFor(candidate) &&
-                  !SpilledFor(candidate) && candidate.caller_scope_ == caller_scope &&
-                  CursorFor(candidate) == position &&
+                  !candidate.needs_clear_ && StateUsableFor(candidate) && !SpilledFor(candidate) &&
+                  candidate.caller_scope_ == caller_scope && CursorFor(candidate) == position &&
                   candidate.history_.size() == position &&
                   CommonPrefix(candidate.history_, c.tokens) == position) {
                 source_slot = s;
@@ -1913,15 +1902,13 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
               }
             }
           }
-          if (source_slot.has_value() && *source_slot != my_slot &&
-              *source_slot < branch_count_) {
+          if (source_slot.has_value() && *source_slot != my_slot && *source_slot < branch_count_) {
             Branch& leader_branch =
                 *source_slot == 0 ? default_branch_ : *extra_branches_[*source_slot - 1];
             if (BranchIdle(leader_branch) && !leader_branch.HeldByContinuation() &&
                 !leader_branch.needs_clear_ && StateUsableFor(leader_branch) &&
                 !SpilledFor(leader_branch) && leader_branch.caller_scope_ == caller_scope &&
-                SettleFor(leader_branch) &&
-                CursorFor(leader_branch) == position &&
+                SettleFor(leader_branch) && CursorFor(leader_branch) == position &&
                 leader_branch.history_.size() == position &&
                 CommonPrefix(leader_branch.history_, c.tokens) == position) {
               const std::uint64_t kStagingBytes = engine::CheckpointStagingBytes();
@@ -2038,8 +2025,8 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
           !candidate.HeldByContinuation() && now - candidate.history_used_.at >= retention_;
       if (BranchIdle(candidate) && !candidate.needs_clear_ && StateUsableFor(candidate) &&
           !SpilledFor(candidate) && !peer_expired && !candidate.history_.empty() &&
-          candidate.caller_scope_ == caller_scope &&
-          candidate.history_.size() < tokens.size() && candidate.history_.size() > best_len &&
+          candidate.caller_scope_ == caller_scope && candidate.history_.size() < tokens.size() &&
+          candidate.history_.size() > best_len &&
           CursorFor(candidate) == candidate.history_.size() &&
           CommonPrefix(candidate.history_, tokens) == candidate.history_.size()) {
         best_slot = s;
@@ -2198,8 +2185,7 @@ Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, std::string_view calle
   auto file = engine::CheckpointFile::CaptureWriteBehind(
       *node_, place, *ranges,
       [&](void* host, std::span<const engine::LiveState::Range> page,
-          engine::LiveState::CopyRetirement* retirement,
-          const std::function<void()>& meanwhile) {
+          engine::LiveState::CopyRetirement* retirement, const std::function<void()>& meanwhile) {
         return CopyCheckpointStateFor(branch, host, page, true, retirement, meanwhile);
       },
       progress);

@@ -938,9 +938,9 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   s.wave_read_buckets = Pick<std::uint32_t>(
       U32(entry.Integer("wave_read_buckets")), basis("wave_read_buckets"), {}, {}, {}, {},
       recipe.default_wave_read_buckets, "decode attention reads a wider class's masked cells");
-  s.min_draft_confidence = Pick<double>(entry.Real("min_draft_confidence"),
-                                        basis("min_draft_confidence"), {}, {}, {}, {}, 0.0,
-                                        "disabled by default");
+  s.min_draft_confidence =
+      Pick<double>(entry.Real("min_draft_confidence"), basis("min_draft_confidence"), {}, {}, {},
+                   {}, 0.0, "disabled by default");
   return s;
 }
 

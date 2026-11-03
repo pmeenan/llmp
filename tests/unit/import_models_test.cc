@@ -1230,8 +1230,7 @@ TEST_F(ImportSafetensorsModelsTest, TensorFoldMlxAffineCheckpointsQualifyEndToEn
   for (const auto& c : cases) {
     SCOPED_TRACE(c.relative_path);
     const auto checkpoint_dir = tensorfold_dir / c.relative_path;
-    ASSERT_TRUE(Exists(checkpoint_dir / "config.json"))
-        << "Checkpoint missing: " << checkpoint_dir;
+    ASSERT_TRUE(Exists(checkpoint_dir / "config.json")) << "Checkpoint missing: " << checkpoint_dir;
 
     auto checkpoint = ReadCheckpoint(checkpoint_dir);
     ASSERT_TRUE(checkpoint.has_value()) << checkpoint.error().ToString();
@@ -1278,8 +1277,7 @@ TEST_F(ImportSafetensorsModelsTest, TensorFoldMlxAffineCheckpointsQualifyEndToEn
       const float s_val = kernels::reference::Bf16ToF32(s_bits);
       const float b_val = kernels::reference::Bf16ToF32(b_bits);
       const std::uint8_t byte_val = static_cast<std::uint8_t>(wb[col / 2U]);
-      const std::uint8_t q_val =
-          (col % 2U == 0U) ? (byte_val & 0x0FU) : ((byte_val >> 4U) & 0x0FU);
+      const std::uint8_t q_val = (col % 2U == 0U) ? (byte_val & 0x0FU) : ((byte_val >> 4U) & 0x0FU);
       const float expected_w = std::fma(s_val, static_cast<float>(q_val), b_val);
       EXPECT_FLOAT_EQ(decoded[col], expected_w) << "col=" << col;
     }

@@ -614,10 +614,9 @@ class Exl3TrellisTest : public ::testing::Test {
                      Output output = Output::kF32) {
     const int k = l.k();
     const int n = l.n();
-    const std::array operands = {
-        Trellis(0, static_cast<std::uint8_t>(l.bits()), l.format.params.codebook,
-                l.format.params.half_bit),
-        Dense(1, Encoding::kF16)};
+    const std::array operands = {Trellis(0, static_cast<std::uint8_t>(l.bits()),
+                                         l.format.params.codebook, l.format.params.half_bit),
+                                 Dense(1, Encoding::kF16)};
     ex::CapabilityQuery q =
         Product(operands, static_cast<std::uint64_t>(rows), static_cast<std::uint64_t>(k),
                 static_cast<std::uint64_t>(n), arch_);
@@ -769,12 +768,11 @@ class Exl3TrellisTest : public ::testing::Test {
                   std::span<const float> up_w, int rows, Output output = Output::kF32) {
     const int k = gate.k();
     const int n = gate.n();
-    const std::array operands = {
-        Trellis(0, static_cast<std::uint8_t>(gate.bits()), gate.format.params.codebook,
-                gate.format.params.half_bit),
-        Trellis(1, static_cast<std::uint8_t>(up.bits()), up.format.params.codebook,
-                up.format.params.half_bit),
-        Dense(2, Encoding::kF16)};
+    const std::array operands = {Trellis(0, static_cast<std::uint8_t>(gate.bits()),
+                                         gate.format.params.codebook, gate.format.params.half_bit),
+                                 Trellis(1, static_cast<std::uint8_t>(up.bits()),
+                                         up.format.params.codebook, up.format.params.half_bit),
+                                 Dense(2, Encoding::kF16)};
     ex::CapabilityQuery q =
         Product(operands, static_cast<std::uint64_t>(rows), static_cast<std::uint64_t>(k),
                 static_cast<std::uint64_t>(n), arch_);
@@ -812,8 +810,8 @@ class Exl3TrellisTest : public ::testing::Test {
       if (gate.bits() >= 4 && gate.format.params.codebook == Codebook::kMcg && shape != 2) continue;
       const auto at = static_cast<std::size_t>(shape);
       if (k % exl3::kTileK[at] || n % exl3::kTileN[at]) continue;
-      const auto coresident = launch_->MultiGemmCoresident(gate.format.params.codebook, gate.bits(),
-                                                           shape, output, gate.format.params.half_bit);
+      const auto coresident = launch_->MultiGemmCoresident(
+          gate.format.params.codebook, gate.bits(), shape, output, gate.format.params.half_bit);
       ASSERT_TRUE(coresident.has_value()) << coresident.error().detail;
       const int slices = (k / exl3::kTileK[at]) * (n / exl3::kTileN[at]);
       Check(kernel->Run(

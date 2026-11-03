@@ -236,7 +236,30 @@ downgrade a heavy-path change to the light loop on their own.
   - **Incremental target builds during iteration:** builders compile only the
     specific test target they are iterating on (`ninja -C build/native <target>_test`)
     before running the slice's final check set.
-- **Don't hand off broken.** Checks pass before you end your turn; if they
+- **Don't hand off broken, and never fabricate (owner, 2026-11-02).**
+  Correctness is the key, not expedience, no matter how long the work takes.
+  - A route, component, mapping, or feature that cannot run the real model
+    computation must refuse honestly (`400` / `Rule::kUnsupported`), never
+    imitate or return synthetic/surrogate output (such as `tanh` of LLM
+    logits packaged as WAV/MP4, modulo-indexed token logits as decision
+    scores, EOS tokens in place of multimodal encoder embeddings, or generic
+    MLP stand-ins and invented tensor names for unimplemented architectures).
+  - Do not mark a plan item `[x]` or a `docs/model-support.md` row
+    "served/qualified" without an executed comparison against an independent
+    reference (`llama.cpp`, HF, upstream decoder) on real weights, or a
+    recorded speed measurement against the named comparator, as the claim
+    requires. Same-author FP64 formulas on synthetic one-layer fixtures test
+    internal consistency only and do not qualify a model family.
+  - Never loosen a test's numerical bounds or rewrite constants as arithmetic
+    products (e.g. `128 * 32` for `4096`) to satisfy a lint or a failing
+    test; fix the underlying code, or report the failure plainly.
+  - Reviewers and adversarial verifiers must check every claim directly
+    against the committed/working code, the actual checkpoint configs and
+    headers on `/mnt/llm/checkpoints`, the upstream reference sources, and the
+    actual Spark job logs (`~/.local/share/llmp/jobs/` on `spark` and
+    `spark-b`), never accepting an implementing agent's summary checklist on
+    trust.
+  - Checks pass before you end your turn; if they
   don't, say so plainly instead of papering over it. Skipped or disabled
   tests are called out by name, and a CTest summary with `Skipped` lines is
   read with `-V` or `--output-on-failure` before it is believed: a

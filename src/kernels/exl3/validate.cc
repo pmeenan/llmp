@@ -398,14 +398,14 @@ std::expected<void, KernelFailure> CheckRoutedGemm(const RoutedLinearOperands& o
     return weights;
   }
   if (o.experts < 1 || o.experts > kMaxRoutedExperts) {
-    return Rejected(std::format("{} experts; a routed launch takes 1 to {}", o.experts,
-                                kMaxRoutedExperts));
+    return Rejected(
+        std::format("{} experts; a routed launch takes 1 to {}", o.experts, kMaxRoutedExperts));
   }
   if (o.used < 1 || o.tokens < 1 ||
       static_cast<std::uint64_t>(o.used) * static_cast<std::uint64_t>(o.tokens) >
           static_cast<std::uint64_t>(kMaxRoutedPairs)) {
-    return Rejected(std::format("{} × {} routed pairs; at most {}", o.used, o.tokens,
-                                kMaxRoutedPairs));
+    return Rejected(
+        std::format("{} × {} routed pairs; at most {}", o.used, o.tokens, kMaxRoutedPairs));
   }
   if (o.x_lanes != 1 && o.x_lanes != o.used) {
     return Rejected(std::format("x_lanes {} must be 1 or used ({})", o.x_lanes, o.used));
@@ -497,8 +497,8 @@ std::expected<void, KernelFailure> CheckRoutedGemm(const RoutedLinearOperands& o
   }
   for (const Range& written : {x_prep, a_had, y, tables[0], tables[1], tables[2]}) {
     if (written.bytes == 0) continue;
-    if (auto disjoint = Disjoint(written, {x_range, ids_range, trellis_all, suh_all, svh_all,
-                                           lock_area});
+    if (auto disjoint =
+            Disjoint(written, {x_range, ids_range, trellis_all, suh_all, svh_all, lock_area});
         !disjoint) {
       return disjoint;
     }
@@ -526,8 +526,8 @@ std::expected<void, KernelFailure> CheckRoutedGemm(const RoutedLinearOperands& o
     return Rejected(std::format("concurrency {} for {} routed pairs", plan.concurrency, pairs));
   }
   if (plan.blocks > Slices(plan.shape, o.weights)) {
-    return Rejected(std::format("{} blocks for {} split-K slices", plan.blocks,
-                                Slices(plan.shape, o.weights)));
+    return Rejected(
+        std::format("{} blocks for {} split-K slices", plan.blocks, Slices(plan.shape, o.weights)));
   }
   if (plan.blocks < 1) {
     return Rejected(std::format("a grid of {} blocks", plan.blocks));

@@ -515,16 +515,15 @@ TEST(SpeechPipelineTest, VoiceCacheSkipsStaleInsertionWhenSetEncodersRunsConcurr
   const std::vector<float> pcm(480, 0.25f);
 
   // Speaker encoder simulates a concurrent SetEncoders call mid-flight (while unlocked).
-  cache.SetEncoders(
-      [&cache](std::span<const float>, std::uint32_t, std::uint32_t dim)
-          -> std::expected<std::vector<float>, std::string> {
-        // Reconfigure encoders while the outer GetOrComputeClonedVoice is in flight.
-        cache.SetEncoders([](std::span<const float>, std::uint32_t, std::uint32_t d)
-                              -> std::expected<std::vector<float>, std::string> {
-          return std::vector<float>(d, 0.9f);
-        });
-        return std::vector<float>(dim, 0.1f);
-      });
+  cache.SetEncoders([&cache](std::span<const float>, std::uint32_t,
+                             std::uint32_t dim) -> std::expected<std::vector<float>, std::string> {
+    // Reconfigure encoders while the outer GetOrComputeClonedVoice is in flight.
+    cache.SetEncoders([](std::span<const float>, std::uint32_t,
+                         std::uint32_t d) -> std::expected<std::vector<float>, std::string> {
+      return std::vector<float>(d, 0.9f);
+    });
+    return std::vector<float>(dim, 0.1f);
+  });
 
   auto first = cache.GetOrComputeClonedVoice(pcm, 24000, "hello", 8, 4);
   ASSERT_TRUE(first.has_value()) << first.error();
@@ -532,7 +531,8 @@ TEST(SpeechPipelineTest, VoiceCacheSkipsStaleInsertionWhenSetEncodersRunsConcurr
   EXPECT_FLOAT_EQ(first->speaker_embedding[0], 0.1f);
 
   // Because SetEncoders incremented encoder_generation_ while `first` was computing,
-  // `first` must NOT have been inserted into the cache; the next lookup must invoke the new encoder.
+  // `first` must NOT have been inserted into the cache; the next lookup must invoke the new
+  // encoder.
   EXPECT_FALSE(cache.FindVoice(first->voice_id).has_value());
   auto second = cache.GetOrComputeClonedVoice(pcm, 24000, "hello", 8, 4);
   ASSERT_TRUE(second.has_value()) << second.error();

@@ -221,7 +221,6 @@ struct Conversation {
   // ProjectContent's most storage (ProjectionStorageBytes; 0: unchecked):
   // serving sets it to the projection it charged.
   std::size_t max_projection_bytes = 0;
-  bool supports_multimodal = false;
   std::vector<ValidatedMediaItem> validated_media = {};
 };
 
@@ -234,13 +233,6 @@ struct Conversation {
 bool HasStructuredContent(const Conversation& conversation);
 std::expected<Conversation, Error> ProjectContent(const Conversation& conversation,
                                                   bool supports_tools = true);
-// Expands validated multimodal media items into their text-stage placeholder
-// token sequence (item.token_count tokens per item), checking max_tokens when
-// positive and advancing *stable_boundary when non-null.
-std::expected<std::vector<tokenizer::TokenId>, Error> ExpandMediaTokens(
-    std::span<const tokenizer::TokenId> prompt_tokens,
-    std::span<const ValidatedMediaItem> media_items, std::uint32_t max_tokens = 0,
-    std::uint32_t* stable_boundary = nullptr, tokenizer::TokenId placeholder_token = 0);
 // At most what ProjectContent's copy of a conversation and its working
 // tables (parsed tool arguments, association indexes) hold: what a caller
 // funds before projecting, and the bound max_projection_bytes checks.

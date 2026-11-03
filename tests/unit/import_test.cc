@@ -3252,7 +3252,8 @@ TEST_F(ImportSafetensorsFilesTest, CompressedTensorsAsymmetricZeroPointsMultiGro
 
   // q_proj: N=64, K=64, group=32 -> G=2, N/pack=8 (non-square [N/pack, G] = [8, 2]).
   // k_proj: N=16 (Wait: kv_heads=2 * head_dim=32 = 64; let's test [N/pack, G] = [8, 2] on q_proj
-  // and [G, N/pack] = [2, 8] on k_proj, plus direct PartRoutePlan::AffineUnpack on square G == N/pack).
+  // and [G, N/pack] = [2, 8] on k_proj, plus direct PartRoutePlan::AffineUnpack on square G ==
+  // N/pack).
   std::vector<Entry> entries{
       E("model.embed_tokens.weight", "F16", {16, 64}),
       E("model.norm.weight", "F16", {64}),
@@ -3267,7 +3268,8 @@ TEST_F(ImportSafetensorsFilesTest, CompressedTensorsAsymmetricZeroPointsMultiGro
       E("model.layers.0.self_attn.k_proj.weight_packed", "I32", {64, 8}),
       E("model.layers.0.self_attn.k_proj.weight_scale", "F16", {64, 2}),
       E("model.layers.0.self_attn.k_proj.weight_zero_point", "I32", {2, 8}),
-      // v_proj and o_proj excluded via group_1 ignore regex; mlp excluded via top-level ignore regex
+      // v_proj and o_proj excluded via group_1 ignore regex; mlp excluded via top-level ignore
+      // regex
       E("model.layers.0.self_attn.v_proj.weight", "F16", {64, 64}),
       E("model.layers.0.self_attn.o_proj.weight", "F16", {64, 64}),
       E("model.layers.0.mlp.gate_proj.weight", "F16", {128, 64}),
@@ -3324,8 +3326,8 @@ TEST_F(ImportSafetensorsFilesTest, CompressedTensorsAsymmetricZeroPointsMultiGro
     ASSERT_TRUE(exec.has_value()) << exec.error().ToString();
     std::vector<std::byte> out(static_cast<std::size_t>(rp_plan->output_bytes()));
     ASSERT_TRUE(exec->Consume(0, std::as_bytes(std::span(in_words)),
-                              [&](std::uint64_t at, std::span<const std::byte> bytes)
-                                  -> std::expected<void, Error> {
+                              [&](std::uint64_t at,
+                                  std::span<const std::byte> bytes) -> std::expected<void, Error> {
                                 std::memcpy(out.data() + at, bytes.data(), bytes.size());
                                 return {};
                               })
@@ -3453,16 +3455,16 @@ TEST_F(ImportSafetensorsFilesTest, NormalizesGptOssMxfp4AndDeinterleavesGateUp) 
       const std::size_t n = std::min<std::size_t>(17, src.size() - pos);
       ASSERT_TRUE(g_exec
                       ->Consume(pos, std::span(src).subspan(pos, n),
-                                [&](std::uint64_t at, std::span<const std::byte> b)
-                                    -> std::expected<void, Error> {
+                                [&](std::uint64_t at,
+                                    std::span<const std::byte> b) -> std::expected<void, Error> {
                                   std::memcpy(gate_out.data() + at, b.data(), b.size());
                                   return {};
                                 })
                       .has_value());
       ASSERT_TRUE(u_exec
                       ->Consume(pos, std::span(src).subspan(pos, n),
-                                [&](std::uint64_t at, std::span<const std::byte> b)
-                                    -> std::expected<void, Error> {
+                                [&](std::uint64_t at,
+                                    std::span<const std::byte> b) -> std::expected<void, Error> {
                                   std::memcpy(up_out.data() + at, b.data(), b.size());
                                   return {};
                                 })
@@ -3537,19 +3539,19 @@ TEST(PytorchZipTest, Zip64PartialExtraFieldPickleNodeCapAndSelfBuildSafety) {
     Append(zip, 0, 2);
     Append(zip, 0, 4);
     Append(zip, 0, 4);
-    Append(zip, data.size(), 4);   // comp_size (32-bit)
-    Append(zip, 0xFFFFFFFFULL, 4); // uncomp_size sentinel -> triggers 8-byte ZIP64 field
-    Append(zip, 14, 2);            // name_len ("archive/data/0")
-    Append(zip, 12, 2);            // extra_len (4-byte header + 8-byte uncomp_size)
+    Append(zip, data.size(), 4);    // comp_size (32-bit)
+    Append(zip, 0xFFFFFFFFULL, 4);  // uncomp_size sentinel -> triggers 8-byte ZIP64 field
+    Append(zip, 14, 2);             // name_len ("archive/data/0")
+    Append(zip, 12, 2);             // extra_len (4-byte header + 8-byte uncomp_size)
     Append(zip, 0, 2);
     Append(zip, 0, 2);
     Append(zip, 0, 2);
     Append(zip, 0, 4);
-    Append(zip, data_off, 4);      // 32-bit local_offset (must NOT be overwritten!)
+    Append(zip, data_off, 4);  // 32-bit local_offset (must NOT be overwritten!)
     AppendText(zip, "archive/data/0");
-    Append(zip, 0x0001, 2);        // ZIP64 tag
-    Append(zip, 8, 2);             // 8 bytes: only uncomp_size
-    Append(zip, data.size(), 8);   // 64-bit uncomp_size = 8
+    Append(zip, 0x0001, 2);       // ZIP64 tag
+    Append(zip, 8, 2);            // 8 bytes: only uncomp_size
+    Append(zip, data.size(), 8);  // 64-bit uncomp_size = 8
 
     const auto cd_size = static_cast<std::uint32_t>(zip.size() - cd_offset);
     AppendText(zip, "\x50\x4b\x05\x06");
@@ -3592,7 +3594,9 @@ TEST(PytorchZipTest, Zip64PartialExtraFieldPickleNodeCapAndSelfBuildSafety) {
     std::vector<std::byte> p;
     AppendText(p, "\x80\x02}q\x01(U\x01kK\x01u");
     for (int i = 0; i < 22; ++i) {
-      AppendText(p, "h\x01" "b");  // doubles dict_items each iteration: 2^22 > kMaxPickleStackItems
+      AppendText(p,
+                 "h\x01"
+                 "b");  // doubles dict_items each iteration: 2^22 > kMaxPickleStackItems
     }
     AppendText(p, ".");
     const auto zip = MakeSyntheticZip({{"archive/data.pkl", p}});
@@ -3607,9 +3611,8 @@ TEST(PytorchZipTest, Zip64PartialExtraFieldPickleNodeCapAndSelfBuildSafety) {
 TEST_F(ImportSafetensorsFilesTest, RefusesDuplicateTensorNamesAcrossReadersAndNormalize) {
   // 1. Safetensors single-shard header with duplicate tensor key
   {
-    const std::string header =
-        R"({"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},)"
-        R"("a":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}})";
+    const std::string header = R"({"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},)"
+                               R"("a":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}})";
     std::vector<std::byte> raw;
     Append(raw, header.size(), 8);
     AppendText(raw, header);
@@ -3679,8 +3682,7 @@ TEST_F(ImportSafetensorsFilesTest, RefusesDuplicateTensorNamesAcrossReadersAndNo
     const auto pre = Normalize(std::move(*cp), {4ULL << 30U, 1ULL << 48U});
     ASSERT_FALSE(pre.has_value());
     EXPECT_EQ(pre.error().rule, Rule::kContainer);
-    EXPECT_TRUE(pre.error().reason.contains("duplicate source tensor name"))
-        << pre.error().reason;
+    EXPECT_TRUE(pre.error().reason.contains("duplicate source tensor name")) << pre.error().reason;
   }
 }
 
