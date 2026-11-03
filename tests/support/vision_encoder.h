@@ -61,6 +61,8 @@ struct ImagePatchGrid {
   std::uint32_t raw_patches = 0;
   std::uint32_t merged_width = 0;
   std::uint32_t merged_height = 0;
+  std::uint32_t row_break_tokens = 0;
+  std::uint32_t image_end_tokens = 0;
   std::uint32_t token_count = 0;
 };
 
@@ -96,14 +98,23 @@ std::vector<float> ExtractImagePatches2x2(std::span<const float> image_chw, std:
 std::vector<float> SpatialMerge2x2(std::span<const float> raw_patch_tokens, std::uint32_t patch_w,
                                    std::uint32_t patch_h, std::uint32_t hidden_size);
 
-// Interleaved 3D M-RoPE position IDs across (temporal, height, width) sections.
+// Interleaved 3D M-RoPE position IDs across (temporal, height, width) frequencies
+// (d % 3 == 0 -> t, 1 -> h, 2 -> w, matching ggml rope.cu is_imrope).
 std::vector<std::uint32_t> BuildInterleavedMRoPE3D(const ImagePatchGrid& grid,
                                                    std::span<const std::uint32_t> mrope_sections,
-                                                   std::uint32_t temporal_id = 0);
+                                                   std::uint32_t temporal_id = 0,
+                                                   std::uint32_t start_position = 0);
+
+// Contiguous 3D M-RoPE position IDs across [t_sec, h_sec, w_sec] sections.
+std::vector<std::uint32_t> BuildSectionedMRoPE3D(const ImagePatchGrid& grid,
+                                                 std::span<const std::uint32_t> mrope_sections,
+                                                 std::uint32_t temporal_id = 0,
+                                                 std::uint32_t start_position = 0);
 
 // Standard 3-track (t, h, w) position tables for Qwen-VL architecture.
 std::vector<std::uint32_t> BuildQwenMRopePositions(const ImagePatchGrid& grid,
-                                                   std::uint32_t temporal_id = 0);
+                                                   std::uint32_t temporal_id = 0,
+                                                   std::uint32_t start_position = 0);
 
 // Generates bidirectional image token span mask for Gemma 4 sliding/full attention.
 std::vector<std::uint8_t> BuildGemmaBidirectionalSpanMask(

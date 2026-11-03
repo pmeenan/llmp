@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "model/vision_encoder.h"
+#include "support/vision_encoder.h"
 
 #include <algorithm>
 #include <array>
@@ -263,6 +263,11 @@ ImagePatchGrid ComputeVisionPatchGrid(const VisionEncoderConfig& cfg, std::uint3
           static_cast<std::uint32_t>(std::ceil(static_cast<float>(ph) * cfg.pixel_shuffle_ratio));
       grid.token_count = grid.merged_width * grid.merged_height;
     }
+  } else if (cfg.family == VisionFamily::kPixtral) {
+    grid.row_break_tokens = grid.merged_height > 0 ? (grid.merged_height - 1U) : 0U;
+    grid.image_end_tokens = 1U;
+    grid.token_count =
+        grid.merged_width * grid.merged_height + grid.row_break_tokens + grid.image_end_tokens;
   }
 
   return grid;
@@ -362,7 +367,8 @@ std::vector<float> SpatialMerge2x2(std::span<const float> raw_patch_tokens, std:
 
 std::vector<std::uint32_t> BuildInterleavedMRoPE3D(const ImagePatchGrid& grid,
                                                    std::span<const std::uint32_t> mrope_sections,
-                                                   std::uint32_t temporal_id) {
+                                                   std::uint32_t temporal_id,
+                                                   std::uint32_t start_position) {
   std::array<std::uint32_t, 3> secs = {24, 20, 20};
   if (mrope_sections.size() >= 3) {
     secs[0] = mrope_sections[0];
@@ -376,28 +382,65 @@ std::vector<std::uint32_t> BuildInterleavedMRoPE3D(const ImagePatchGrid& grid,
   const std::uint32_t mw = grid.merged_width > 0 ? grid.merged_width : 1U;
 
   for (std::size_t i = 0; i < token_count; ++i) {
-    const auto h = static_cast<std::uint32_t>(i / mw);
-    const auto w = static_cast<std::uint32_t>(i % mw);
+    const auto t_pos = start_position + temporal_id;
+    const auto h_pos = start_position + static_cast<std::uint32_t>(i / mw);
+    const auto w_pos = start_position + static_cast<std::uint32_t>(i % mw);
+    std::uint32_t* dst = out.data() + i * rot_dim;
+
+    for (std::uint32_t d = 0; d < rot_dim; ++d) {
+      if ((d % 3U) == 1U && d < 3U * secs[1]) {
+        dst[d] = h_pos;
+      } else if ((d % 3U) == 2U && d < 3U * secs[2]) {
+        dst[d] = w_pos;
+      } else {
+        dst[d] = t_pos;
+      }
+    }
+  }
+  return out;
+}
+
+std::vector<std::uint32_t> BuildSectionedMRoPE3D(const ImagePatchGrid& grid,
+                                                 std::span<const std::uint32_t> mrope_sections,
+                                                 std::uint32_t temporal_id,
+                                                 std::uint32_t start_position) {
+  std::array<std::uint32_t, 3> secs = {24, 20, 20};
+  if (mrope_sections.size() >= 3) {
+    secs[0] = mrope_sections[0];
+    secs[1] = mrope_sections[1];
+    secs[2] = mrope_sections[2];
+  }
+  const std::size_t rot_dim = secs[0] + secs[1] + secs[2];
+  const std::size_t token_count = grid.token_count;
+  std::vector<std::uint32_t> out(token_count * rot_dim);
+
+  const std::uint32_t mw = grid.merged_width > 0 ? grid.merged_width : 1U;
+
+  for (std::size_t i = 0; i < token_count; ++i) {
+    const auto t_pos = start_position + temporal_id;
+    const auto h_pos = start_position + static_cast<std::uint32_t>(i / mw);
+    const auto w_pos = start_position + static_cast<std::uint32_t>(i % mw);
     std::uint32_t* dst = out.data() + i * rot_dim;
 
     std::size_t offset = 0;
-    for (std::uint32_t d = 0; d < secs[0]; ++d) dst[offset++] = temporal_id;
-    for (std::uint32_t d = 0; d < secs[1]; ++d) dst[offset++] = h;
-    for (std::uint32_t d = 0; d < secs[2]; ++d) dst[offset++] = w;
+    for (std::uint32_t d = 0; d < secs[0]; ++d) dst[offset++] = t_pos;
+    for (std::uint32_t d = 0; d < secs[1]; ++d) dst[offset++] = h_pos;
+    for (std::uint32_t d = 0; d < secs[2]; ++d) dst[offset++] = w_pos;
   }
   return out;
 }
 
 std::vector<std::uint32_t> BuildQwenMRopePositions(const ImagePatchGrid& grid,
-                                                   std::uint32_t temporal_id) {
+                                                   std::uint32_t temporal_id,
+                                                   std::uint32_t start_position) {
   const std::size_t token_count = grid.token_count;
   std::vector<std::uint32_t> out(3 * token_count);
   const std::uint32_t mw = grid.merged_width > 0 ? grid.merged_width : 1U;
 
   for (std::size_t i = 0; i < token_count; ++i) {
-    out[0 * token_count + i] = temporal_id;
-    out[1 * token_count + i] = static_cast<std::uint32_t>(i / mw);
-    out[2 * token_count + i] = static_cast<std::uint32_t>(i % mw);
+    out[0 * token_count + i] = start_position + temporal_id;
+    out[1 * token_count + i] = start_position + static_cast<std::uint32_t>(i / mw);
+    out[2 * token_count + i] = start_position + static_cast<std::uint32_t>(i % mw);
   }
   return out;
 }
@@ -407,29 +450,29 @@ std::vector<std::uint8_t> BuildGemmaBidirectionalSpanMask(
     std::size_t sliding_window) {
   std::vector<std::uint8_t> mask(total_seq_len * total_seq_len, 0);
 
-  auto find_span = [&](std::size_t idx) -> std::optional<std::size_t> {
-    for (std::size_t s = 0; s < image_spans.size(); ++s) {
-      if (idx >= image_spans[s].first && idx < image_spans[s].second) {
-        return s;
-      }
+  constexpr std::size_t kNoSpan = static_cast<std::size_t>(-1);
+  std::vector<std::size_t> token_span(total_seq_len, kNoSpan);
+  for (std::size_t s = 0; s < image_spans.size(); ++s) {
+    const std::size_t begin = std::min(image_spans[s].first, total_seq_len);
+    const std::size_t end = std::min(image_spans[s].second, total_seq_len);
+    for (std::size_t idx = begin; idx < end; ++idx) {
+      token_span[idx] = s;
     }
-    return std::nullopt;
-  };
+  }
 
   for (std::size_t i = 0; i < total_seq_len; ++i) {
-    const auto span_i = find_span(i);
+    const std::size_t span_i = token_span[i];
     for (std::size_t j = 0; j < total_seq_len; ++j) {
-      const auto span_j = find_span(j);
+      const std::size_t span_j = token_span[j];
 
-      if (span_i.has_value() && span_i == span_j) {
-        if (sliding_window == 0 || (i >= j ? (i - j) : (j - i)) <= sliding_window) {
+      if (span_i != kNoSpan && span_i == span_j) {
+        const std::size_t dist = (i >= j) ? (i - j) : (j - i);
+        if (sliding_window == 0 || dist < sliding_window) {
           mask[i * total_seq_len + j] = 1;
         }
-      } else {
-        if (j <= i) {
-          if (sliding_window == 0 || (i - j) <= sliding_window) {
-            mask[i * total_seq_len + j] = 1;
-          }
+      } else if (j <= i) {
+        if (sliding_window == 0 || (i - j) < sliding_window) {
+          mask[i * total_seq_len + j] = 1;
         }
       }
     }

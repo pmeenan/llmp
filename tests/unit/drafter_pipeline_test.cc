@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "model/drafter_pipeline.h"
+#include "support/drafter_pipeline.h"
 
 #include <gtest/gtest.h>
 
@@ -196,6 +196,17 @@ TEST(DrafterPipelineTest, InspectSyntheticConfigsAllEightFamilies) {
     EXPECT_EQ(res->mask_token_id, 201818U);
     EXPECT_EQ(res->target_layer_ids.size(), 5U);
   }
+
+  // 9. Unknown architecture must be refused (C-14)
+  {
+    constexpr std::string_view kUnknownArch = R"({
+      "architectures": ["UnknownExperimentalForCausalLM"],
+      "hidden_size": 2048,
+      "num_hidden_layers": 2
+    })";
+    EXPECT_FALSE(InspectDrafterConfig(kUnknownArch).has_value());
+    EXPECT_FALSE(ClassifyDrafterArchitecture("UnknownExperimentalForCausalLM", "").has_value());
+  }
 }
 
 TEST(DrafterPipelineTest, ExecuteEagle3ConcatFcAndFeatureFusion) {
@@ -305,6 +316,28 @@ TEST(DrafterPipelineTest, EvaluateGemma4CentroidsAndShortlist) {
   auto c_opt = LookupMaskedEmbeddingCentroid(31, token_ordering, kCentroids);
   ASSERT_TRUE(c_opt.has_value());
   EXPECT_EQ(*c_opt, 2U);
+
+  // Check O(1) permutation validation and table lookup (C-5)
+  const std::vector<std::int64_t> perm_ordering = {3, 1, 7, 0, 5, 2, 6, 4};
+  auto lookup_res = BuildMaskedEmbeddingCentroidLookup(perm_ordering, kCentroids, kVocab);
+  ASSERT_TRUE(lookup_res.has_value()) << lookup_res.error();
+  MaskedEmbeddingCentroidData table{};
+  table.token_ordering = perm_ordering;
+  table.token_to_centroid = *lookup_res;
+  table.num_centroids = kCentroids;
+  table.hidden_size = kHidden;
+  table.vocab_size = kVocab;
+  EXPECT_EQ(LookupMaskedEmbeddingCentroid(3, table), 0U);
+  EXPECT_EQ(LookupMaskedEmbeddingCentroid(0, table), 1U);
+  EXPECT_EQ(LookupMaskedEmbeddingCentroid(2, table), 2U);
+  EXPECT_EQ(LookupMaskedEmbeddingCentroid(4, table), 3U);
+  EXPECT_FALSE(LookupMaskedEmbeddingCentroid(8, table).has_value());
+
+  // Duplicate or out-of-bounds token IDs in token_ordering must be rejected (C-5)
+  const std::vector<std::int64_t> dup_ordering = {0, 1, 2, 2, 4, 5, 6, 7};
+  EXPECT_FALSE(BuildMaskedEmbeddingCentroidLookup(dup_ordering, kCentroids, kVocab).has_value());
+  const std::vector<std::int64_t> oob_ordering = {0, 1, 2, 8, 4, 5, 6, 7};
+  EXPECT_FALSE(BuildMaskedEmbeddingCentroidLookup(oob_ordering, kCentroids, kVocab).has_value());
 
   // Shortlist should pick cluster 0 then cluster 2
   auto shortlist = EvaluateGemma4CentroidShortlist(query, centroids, token_ordering, kCentroids,
@@ -418,9 +451,7 @@ TEST(DrafterPipelineTest, InspectAllArchivedDrafterCheckpointsOnMntLlm) {
   }
 
   for (const auto& [dir_path, expected_family] : kCheckpoints) {
-    if (!fs::exists(dir_path)) {
-      continue;
-    }
+    ASSERT_TRUE(fs::exists(dir_path)) << dir_path;
     auto inspection = InspectDrafterDirectory(dir_path);
     ASSERT_TRUE(inspection.has_value())
         << "Inspection failed for " << dir_path << ": " << inspection.error();
@@ -549,17 +580,21 @@ TEST(DrafterPipelineTest, ExecuteLiLiCorrDynamicConv1dExactEvaluation) {
   // Manual trace for token 0:
   // p0[0] = 0.1*1 + 0.2*2 + 0 + 0.1*4 = 0.9
   // p0[1] = 0 + 0.1*2 + 0.3*3 + 0 = 1.1
-  // For channel 0: p_val = p0[0%2] = 0.9. dyn_w0 = 1.0 + 0.5*0.9 = 1.45.
-  // Tap 0 (t=0): 1.45 * x[0, 0] = 1.45 * 1.0 = 1.45.
+  // For channel 0 (group g=0, tap k=0): factor idx = (0*2+0)%2 = 0 -> p_val = 0.9.
+  // dyn_w0 = 1.0 + 0.5*0.9 = 1.45. Tap 0 (t=0): 1.45 * x[0, 0] = 1.45.
   EXPECT_NEAR(out[0], 1.45f, 1e-4f);
 
   // Manual trace for token 1:
   // p1[0] = 0.1*0.5 + 0.2*1.0 + 0.1*2.0 = 0.45
-  // For channel 0: p_val = 0.45. dyn_w0 = 1.0 + 0.5*0.45 = 1.225.
-  // dyn_w1 = 0.2 + 0.1*0.45 = 0.245.
-  // y[1, 0] = dyn_w0 * x[1, 0] + dyn_w1 * x[0, 0] = 1.225 * 0.5 + 0.245 * 1.0 = 0.6125 + 0.245 =
-  // 0.8575.
-  EXPECT_NEAR(out[4], 0.8575f, 1e-4f);
+  // p1[1] = 0.0*0.5 + 0.1*1.0 + 0.3*1.5 + 0.0*2.0 = 0.55
+  // For channel 0 (g=0):
+  //   tap k=0 uses factor (0*2+0)%2 = 0 -> p1[0] = 0.45 -> dyn_w0 = 1.0 + 0.5*0.45 = 1.225
+  //   tap k=1 uses factor (0*2+1)%2 = 1 -> p1[1] = 0.55 -> dyn_w1 = 0.2 + 0.1*0.55 = 0.255
+  // y[1, 0] = 1.225 * 0.5 + 0.255 * 1.0 = 0.6125 + 0.255 = 0.8675.
+  EXPECT_NEAR(out[4], 0.8675f, 1e-4f);
+
+  // Non-divisible hidden_size % group_size != 0 must be refused (C-10)
+  EXPECT_TRUE(ExecuteLiLiCorrDynamicConv1d(input, base, proj, 3, 4, 2, 2, 3).empty());
 }
 
 TEST(DrafterPipelineTest, InspectNemotronBoltPuzzleConfig) {

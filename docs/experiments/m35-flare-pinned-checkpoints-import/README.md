@@ -6,7 +6,6 @@
 **Author:** llmpalooza contributors  
 **Date:** 2026-10-31  
 **Status:** Complete  
-**Protocol SHA-256:** `801141e7299f5737a974b59e8bdc56710ffc9620f369e59d7f9a60087e98b89f`  
 **Governing Decisions:** D-107, D-108, D-109, D-114, D-121  
 
 ---
@@ -44,7 +43,7 @@ This spike qualifies Flare `e7b8c01`'s pinned same-checkpoint comparator package
 4. **Compatible Pattern vs. Expanded Exclusion Matching:**
    In `RecognizeQuantization`, when `config.json` specifies wildcard patterns (`*attention_conv*`) while `hf_quant_config.json` provides the resolved per-module list, the configurations are recognized as compatible, resolving to `from_hf`'s explicit exclusion list.
 
-### 2.2 LiLiCorr Drafter Support & Dynamic 1D Convolution (`src/model/drafter_pipeline.{h,cc}`)
+### 2.2 LiLiCorr Drafter Support & Dynamic 1D Convolution (`tests/support/`)
 
 1. **`DrafterFamilyKind::kDFlashLiLiCorr`:**
    Added `kDFlashLiLiCorr` and extended `DrafterConfigInfo` with `lilicorr_enabled`, `lilicorr_candidate_topk`, `lilicorr_hidden_size`, `lilicorr_num_layers`, `lilicorr_num_heads`, `lilicorr_mlp_ratio`, `lilicorr_factor_dim`, `lilicorr_vector_eps`, `lilicorr_logit_scale`, and `attention_sink_bias`.

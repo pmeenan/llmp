@@ -6,7 +6,6 @@
 - **Date:** 2026-10-30
 - **Spike:** M3.5 U7d item 2 — Prefill dequantize-to-F16 + cuBLAS transient-workspace rung for `Encoding::kQ1_0` and `Encoding::kIQ1_M` (`Layout::kGgmlBlocks`)
 - **Host:** `spark` (GB10 `sm_121`, Ubuntu 24.04.5, driver 580.178.04, CUDA 12.8)
-- **Protocol SHA-256:** `4ab88de8b97a23442e6d56eaf7d9fe6121c1f6e777fda9bc559ab3615e5abe1b`
 
 ## Summary & Architecture
 

@@ -130,8 +130,9 @@ class DiffusionPhaseCohort {
 
   using VelocityFn =
       std::function<std::vector<float>(const DiffusionPhaseRequest& req, double sigma)>;
-  void StepEuler(const std::vector<std::uint64_t>& group_request_ids, double sigma_curr,
-                 double sigma_next, VelocityFn velocity_fn = nullptr);
+  std::expected<std::size_t, std::string> StepEuler(
+      const std::vector<std::uint64_t>& group_request_ids, double sigma_curr, double sigma_next,
+      VelocityFn velocity_fn);
 
   std::size_t Size() const;
   std::size_t ActiveCount() const;
@@ -139,6 +140,7 @@ class DiffusionPhaseCohort {
 
  private:
   std::vector<DiffusionPhaseRequest> requests_;
+  std::size_t cancelled_count_ = 0;
 };
 
 }  // namespace llmp::model

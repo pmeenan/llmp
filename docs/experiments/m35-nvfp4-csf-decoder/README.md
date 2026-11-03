@@ -18,11 +18,6 @@ This experiment implements scale compression (CSF) streaming decoding in `src/im
    - Validates decoded scale codes against undefined values (`0x7F` for `UE4M3`, `0xFF` for `E8M0`) and rejects out-of-range exception indices (`idx >= rows * cols`).
    - Keeps runtime state allocated in `struct CsfExecution` behind a pointer in `PartRouteExecution`, preserving `sizeof(PartRouteExecution) == 184` and `sizeof(Copy) <= 256` bytes.
 
-## Prospective Protocol
-
-Prospective protocol (SHA-256 `fbd36819470428daec7264231ff8bb4d3f01d8e69ab563aa3158106982093e8b`)
-governed the implementation and verification criteria.
-
 ## Bit-Exact Real Checkpoint Verification
 
 Decoded scales were verified bit-for-bit against real checkpoint tensors:

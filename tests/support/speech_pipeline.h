@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// The speech TTS pipeline adapter (M3.5; docs/plan.md lines 2306–2349;
+// The speech TTS test support pipeline (M3.5; docs/plan.md lines 2306–2349;
 // D-010, D-080, D-101): Breeze-TTS-2, Qwen3-TTS 12Hz variants, Kokoro-82M,
-// native C++ Kokoro English G2P and IPA tokenizer, dynamic voice cache with
-// XXH3-keyed cloned speaker embeddings, priority first-frame streaming schedule,
+// fallback rule-based English phoneme table for tests and IPA tokenizer,
+// bounded LRU voice cache keyed by (voice_id, codebook_hz, hidden_size, sha256_hex),
+// priority first-frame streaming schedule with left-context overlap-trim,
 // classifier-free guidance, and speech latency telemetry.
 
 #ifndef LLMP_MODEL_SPEECH_PIPELINE_H_
@@ -103,17 +104,55 @@ std::expected<KokoroConfigInfo, std::string> InspectKokoroConfig(std::string_vie
 std::expected<std::vector<std::int32_t>, std::string> KokoroTokenizeIpa(
     std::string_view ipa_utf8, const std::unordered_map<std::string, std::int32_t>& vocab);
 
-// Native C++ rule-based grapheme-to-IPA converter (D-010, no Python interpreter).
+// Fallback rule-based English phoneme converter for tests (not a full G2P engine).
 std::string KokoroEnglishToIpa(std::string_view english_text);
 
 // --------------------------------------------------------------- voice cache
 
+struct SpeechVoiceCacheKey {
+  std::string voice_id;
+  std::uint32_t codebook_hz = 12;
+  std::uint32_t hidden_size = 0;
+  std::string sha256_hex;
+
+  bool operator==(const SpeechVoiceCacheKey&) const = default;
+};
+
+struct SpeechVoiceCacheKeyHash {
+  std::size_t operator()(const SpeechVoiceCacheKey& k) const noexcept {
+    std::size_t h = std::hash<std::string>{}(k.voice_id);
+    h ^= std::hash<std::uint32_t>{}(k.codebook_hz) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    h ^= std::hash<std::uint32_t>{}(k.hidden_size) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    h ^= std::hash<std::string>{}(k.sha256_hex) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    return h;
+  }
+};
+
 struct CachedVoiceEntry {
   std::string voice_id;
+  std::uint32_t codebook_hz = 12;
+  std::uint32_t hidden_size = 0;
+  std::string sha256_hex;
   std::vector<float> speaker_embedding;
   std::vector<std::int32_t> reference_codec_frames;
   std::string reference_text;
   std::uint32_t sample_rate = 24000;
+
+  std::size_t ByteSize() const noexcept {
+    return voice_id.size() + sha256_hex.size() + reference_text.size() +
+           speaker_embedding.size() * sizeof(float) +
+           reference_codec_frames.size() * sizeof(std::int32_t);
+  }
+
+  SpeechVoiceCacheKey Key() const {
+    return SpeechVoiceCacheKey{
+        .voice_id = voice_id,
+        .codebook_hz = codebook_hz,
+        .hidden_size =
+            hidden_size != 0 ? hidden_size : static_cast<std::uint32_t>(speaker_embedding.size()),
+        .sha256_hex = sha256_hex,
+    };
+  }
 };
 
 using SpeakerEncoderFn = std::function<std::expected<std::vector<float>, std::string>(
@@ -123,18 +162,24 @@ using CodecEncoderFn = std::function<std::expected<std::vector<std::int32_t>, st
 
 class SpeechVoiceCache {
  public:
-  static constexpr std::size_t kDefaultMaxEntries = 256;
+  static constexpr std::size_t kDefaultMaxEntries = 64;
+  static constexpr std::size_t kDefaultMaxBytes = 16ULL * 1024ULL * 1024ULL;
 
-  explicit SpeechVoiceCache(std::size_t max_entries = kDefaultMaxEntries);
+  explicit SpeechVoiceCache(std::size_t max_entries = kDefaultMaxEntries,
+                            std::size_t max_bytes = kDefaultMaxBytes);
 
   void set_max_entries(std::size_t max_entries);
   std::size_t max_entries() const;
+  void set_max_bytes(std::size_t max_bytes);
+  std::size_t max_bytes() const;
+  std::size_t used_bytes() const;
   std::size_t size() const;
 
   void SetEncoders(SpeakerEncoderFn speaker_encoder, CodecEncoderFn codec_encoder = {});
   void UpsertVoice(CachedVoiceEntry entry);
   void PutVoice(CachedVoiceEntry entry);
   std::optional<CachedVoiceEntry> FindVoice(std::string_view voice_id) const;
+  std::optional<CachedVoiceEntry> FindVoiceByKey(const SpeechVoiceCacheKey& key) const;
   std::vector<std::string> ListVoiceNames() const;
 
   std::expected<CachedVoiceEntry, std::string> GetOrComputeClonedVoice(
@@ -144,14 +189,18 @@ class SpeechVoiceCache {
 
  private:
   void InsertOrAssignLocked(CachedVoiceEntry entry);
+  void EvictOverflowLocked();
+  void TouchLruLocked(const SpeechVoiceCacheKey& key) const;
 
   mutable std::mutex mutex_;
   std::size_t max_entries_ = kDefaultMaxEntries;
+  std::size_t max_bytes_ = kDefaultMaxBytes;
+  std::size_t used_bytes_ = 0;
   std::uint64_t encoder_generation_ = 0;
   SpeakerEncoderFn speaker_encoder_;
   CodecEncoderFn codec_encoder_;
-  std::vector<std::string> insertion_order_;
-  std::unordered_map<std::string, CachedVoiceEntry> entries_;
+  mutable std::vector<SpeechVoiceCacheKey> lru_order_;
+  std::unordered_map<SpeechVoiceCacheKey, CachedVoiceEntry, SpeechVoiceCacheKeyHash> entries_;
 };
 
 // ------------------------------------------------ priority streaming chunking
@@ -160,13 +209,21 @@ struct SpeechChunkSpec {
   std::uint32_t chunk_index = 0;
   std::uint32_t start_frame = 0;
   std::uint32_t num_frames = 0;
+  std::uint32_t left_context_frames = 0;
   std::uint32_t pcm_samples = 0;
+  std::uint32_t trim_pcm_samples = 0;
   bool high_priority_first_chunk = false;
 };
 
 std::expected<std::vector<SpeechChunkSpec>, std::string> PlanQwen3TtsChunkSchedule(
     std::uint32_t total_codec_frames, std::uint32_t max_chunk_frames = 8,
-    std::uint32_t upsample_rate = 1920);
+    std::uint32_t upsample_rate = 1920, std::uint32_t max_left_context_frames = 4);
+inline std::expected<std::vector<SpeechChunkSpec>, std::string> BuildQwen3TtsChunkSchedule(
+    std::uint32_t total_codec_frames, std::uint32_t max_chunk_frames = 8,
+    std::uint32_t upsample_rate = 1920, std::uint32_t max_left_context_frames = 4) {
+  return PlanQwen3TtsChunkSchedule(total_codec_frames, max_chunk_frames, upsample_rate,
+                                   max_left_context_frames);
+}
 
 // ------------------------------------------------ classifier-free guidance
 

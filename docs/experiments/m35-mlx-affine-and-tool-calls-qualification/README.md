@@ -3,8 +3,6 @@
 
 # M3.5 MLX Affine Checkpoint Qualification and Tool-Call Grammar / Sampling Qualification Report
 
-- **Protocol SHA-256:** `0a01f56f84a9fd6f54c7508515859db25f070657912f88ebd1ffe90a18b32f52`
-
 ## 1. Summary of Changes
 
 This spike completes the qualification and verification required to close two M3.5 plan items:

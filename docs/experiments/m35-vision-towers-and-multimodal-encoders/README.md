@@ -3,7 +3,6 @@
 
 # M3.5 Vision Towers and Multimodal Encoders Report
 
-- **Protocol SHA-256:** `4f7207c5449c7c82b0544379dc917eb73705eefbe130630a6fe5158c9e6faf52`
 - **Verified Multimodal Families:**
   - Qwen3-VL / Clef / Clef-Flash (`qwen3_5_vision`)
   - Qwen3-Omni / Clef-Omni (`qwen3_omni_moe_vision_encoder` with DeepStack tap layers `[8, 16, 24]`)

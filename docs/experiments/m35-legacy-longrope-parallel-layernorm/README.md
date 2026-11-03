@@ -3,7 +3,6 @@
 
 # M3.5 Legacy LongRoPE, Parallel Attention+FFN, and Centered LayerNorm Report
 
-- **Protocol SHA-256:** `b3869352c44495433679faf24072d4580ed57f66ab89b2d8a47e4afd9d0b69c8`
 - **Remote Host:** `spark-b` (NVIDIA DGX Spark, GB10, aarch64)
 
 ## 1. Summary of Changes

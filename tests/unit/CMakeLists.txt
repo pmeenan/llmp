@@ -1015,8 +1015,9 @@ add_executable(image_pipeline_test image_pipeline_test.cc)
 target_link_libraries(image_pipeline_test PRIVATE llmp_model)
 llmp_gtest(image_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
-add_executable(embedding_pipeline_test embedding_pipeline_test.cc)
-target_link_libraries(embedding_pipeline_test PRIVATE llmp_model llmp_base)
+add_executable(embedding_pipeline_test embedding_pipeline_test.cc ../support/embedding_pipeline.cc)
+target_include_directories(embedding_pipeline_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+target_link_libraries(embedding_pipeline_test PRIVATE llmp_model llmp_base llmp_json llmp_artifact)
 llmp_gtest(embedding_pipeline_test TEST_PREFIX unit.
              TEST_FILTER "-EmbeddingPipelineTest.InspectEmbeddingGemma2ConfigParsesRealArchivedCheckpoint:EmbeddingPipelineTest.InspectSafetensorsHeaderAssertsExactKeyShapes"
              PROPERTIES LABELS unit)
@@ -1031,15 +1032,17 @@ llmp_gtest(clef_pipeline_test TEST_PREFIX unit. TEST_FILTER "-*RealCheckpoint*"
 gtest_discover_tests(clef_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
                      TEST_FILTER "*RealCheckpoint*" PROPERTIES LABELS "unit\;models")
 
-add_executable(speech_pipeline_test speech_pipeline_test.cc)
-target_link_libraries(speech_pipeline_test PRIVATE llmp_model llmp_base)
+add_executable(speech_pipeline_test speech_pipeline_test.cc ../support/speech_pipeline.cc)
+target_include_directories(speech_pipeline_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+target_link_libraries(speech_pipeline_test PRIVATE llmp_model llmp_base llmp_json llmp_artifact)
 llmp_gtest(speech_pipeline_test TEST_PREFIX unit. TEST_FILTER "-*Real*"
              PROPERTIES LABELS unit)
 gtest_discover_tests(speech_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
                      TEST_FILTER "*Real*" PROPERTIES LABELS "unit\;models")
 
-add_executable(vision_encoder_test vision_encoder_test.cc)
-target_link_libraries(vision_encoder_test PRIVATE llmp_model llmp_base)
+add_executable(vision_encoder_test vision_encoder_test.cc ../support/vision_encoder.cc)
+target_include_directories(vision_encoder_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+target_link_libraries(vision_encoder_test PRIVATE llmp_model llmp_base llmp_json llmp_artifact)
 llmp_gtest(vision_encoder_test TEST_PREFIX unit.
              TEST_FILTER "-VisionEncoderTest.InspectVisionCheckpointRecognizesRealArchivedCheckpoints"
              PROPERTIES LABELS unit)
@@ -1047,15 +1050,17 @@ gtest_discover_tests(vision_encoder_test DISCOVERY_MODE PRE_TEST TEST_PREFIX uni
                      TEST_FILTER "VisionEncoderTest.InspectVisionCheckpointRecognizesRealArchivedCheckpoints"
                      PROPERTIES LABELS "unit\;models")
 
-add_executable(drafter_pipeline_test drafter_pipeline_test.cc)
-target_link_libraries(drafter_pipeline_test PRIVATE llmp_model llmp_base)
+add_executable(drafter_pipeline_test drafter_pipeline_test.cc ../support/drafter_pipeline.cc)
+target_include_directories(drafter_pipeline_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+target_link_libraries(drafter_pipeline_test PRIVATE llmp_model llmp_base llmp_json llmp_artifact)
 llmp_gtest(drafter_pipeline_test TEST_PREFIX unit. TEST_FILTER "-*Archived*:*Live*"
              PROPERTIES LABELS unit)
 gtest_discover_tests(drafter_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
                      TEST_FILTER "*Archived*:*Live*" PROPERTIES LABELS "unit\;models")
 
-add_executable(video_pipeline_test video_pipeline_test.cc)
-target_link_libraries(video_pipeline_test PRIVATE llmp_model llmp_base)
+add_executable(video_pipeline_test video_pipeline_test.cc ../support/video_pipeline.cc)
+target_include_directories(video_pipeline_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+target_link_libraries(video_pipeline_test PRIVATE llmp_model llmp_base llmp_json llmp_artifact)
 llmp_gtest(video_pipeline_test TEST_PREFIX unit. TEST_FILTER "-*RealCheckpoint*"
              PROPERTIES LABELS unit)
 gtest_discover_tests(video_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.

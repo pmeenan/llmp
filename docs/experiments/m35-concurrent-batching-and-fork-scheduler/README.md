@@ -5,10 +5,6 @@
 
 This spike implements the concurrent batching, copy-on-fork branch scheduling, and multi-request agent workload simulation from `docs/plan.md` ("Throughput-first scheduling of concurrent work, within a starvation bound", owner 2026-10-20; `docs/decisions.md` D-102; `docs/flare-assessment.md`).
 
-## Prospective Protocol
-
-- **Protocol SHA-256:** `46735b91a282d85bfa3c41e6d994869460bd46f1a3179acde27974868cb41e70`
-
 ## Components Implemented
 
 1. **Compatible Group Batching & Starvation-Bounded Aging (`SelectCompatibleCohortGroup` in `src/scheduler/cohort_schedule.{h,cc}`)**:

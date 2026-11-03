@@ -154,6 +154,133 @@ TEST(ClefPipelineTest, EncodeClefRecordConstructsExactPromptAndShiftedSpans) {
   }
 }
 
+TEST(ClefPipelineTest, EncodeClefRecordMatchesJointSchemaModelSystemOneWirePromptAndSpans) {
+  // Byte-identity tokenizer: 1 byte = 1 token ID, so token spans equal exact byte spans in the
+  // wire prompt produced by joint_schema_model.py's systemone() / encode_record().
+  auto byte_tokenize = [](std::string_view text) -> std::vector<std::int32_t> {
+    std::vector<std::int32_t> ids;
+    ids.reserve(text.size());
+    for (char ch : text) {
+      ids.push_back(static_cast<std::int32_t>(static_cast<unsigned char>(ch)));
+    }
+    return ids;
+  };
+
+  // Multi-question record matching joint_schema_model.py's systemone() input:
+  // 1. choice with criteria dict (unsorted input order -> sorted by option_id)
+  const std::array<std::pair<std::string_view, std::string_view>, 3> choice_criteria = {{
+      {"sec", "Security & Abuse"},
+      {"infra", "Core Infrastructure"},
+      {"billing", "Payments & Billing"},
+  }};
+  // 2. score with criteria list
+  const std::array<std::string_view, 3> score_criteria = {
+      "Low impact",
+      "Moderate impact",
+      "Critical outage",
+  };
+  // 3. noul with criteria dict override and empty instructions (falls back to question_id)
+  std::vector<ClefQuestionSpec> questions = {
+      {
+          .question_id = "route_team",
+          .type = ClefQuestionType::kChoice,
+          .instructions = "Pick the owning team.",
+          .options = BuildClefChoiceOptions(choice_criteria),
+      },
+      {
+          .question_id = "severity",
+          .type = ClefQuestionType::kScore,
+          .instructions = "Rate impact severity.",
+          .options = BuildClefScoreOptions(score_criteria),
+      },
+      {
+          .question_id = "page_oncall",
+          .type = ClefQuestionType::kNoul,
+          .instructions = "",
+          .options = BuildClefNoulOptions("Page on-call immediately.", "Defer to business hours."),
+      },
+  };
+
+  const std::string_view state = R"({"priority_hint":"high","ticket":"T-42"})";
+  auto res = EncodeClefRecord(byte_tokenize, "req_parity", state, questions,
+                              /*num_images=*/0, /*num_videos=*/0, /*max_length=*/16384);
+  ASSERT_TRUE(res.has_value()) << res.error();
+
+  std::string actual_prompt;
+  actual_prompt.reserve(res->input_ids.size());
+  for (std::int32_t id : res->input_ids) {
+    actual_prompt.push_back(static_cast<char>(id));
+  }
+
+  const std::string expected_prompt =
+      "<|im_start|>system\n"
+      "Read the complete state and schema. Decide every field jointly. Each answer "
+      "must be exactly one of that field's allowed options."
+      "<|im_end|>\n<|im_start|>user\nSTATE:\n"
+      "{\"priority_hint\":\"high\",\"ticket\":\"T-42\"}"
+      "\n\nSCHEMA FIELDS:\n"
+      "\nFIELD 1\nID: route_team\nTYPE: choice\nINSTRUCTION: Pick the owning team."
+      "\nALLOWED OPTIONS:\n"
+      "OPTION 1: {\"description\":\"Payments & Billing\",\"option_id\":\"billing\"}\n"
+      "OPTION 2: {\"description\":\"Core Infrastructure\",\"option_id\":\"infra\"}\n"
+      "OPTION 3: {\"description\":\"Security & Abuse\",\"option_id\":\"sec\"}\n"
+      "END FIELD\n"
+      "\nFIELD 2\nID: severity\nTYPE: score\nINSTRUCTION: Rate impact severity."
+      "\nALLOWED OPTIONS:\n"
+      "OPTION 1: {\"description\":\"Low impact\",\"option_id\":\"0\"}\n"
+      "OPTION 2: {\"description\":\"Moderate impact\",\"option_id\":\"1\"}\n"
+      "OPTION 3: {\"description\":\"Critical outage\",\"option_id\":\"2\"}\n"
+      "END FIELD\n"
+      "\nFIELD 3\nID: page_oncall\nTYPE: noul\nINSTRUCTION: page_oncall"
+      "\nALLOWED OPTIONS:\n"
+      "OPTION 1: {\"description\":\"Page on-call immediately.\",\"option_id\":\"true\"}\n"
+      "OPTION 2: {\"description\":\"Defer to business hours.\",\"option_id\":\"false\"}\n"
+      "END FIELD\n"
+      "\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nJOINT SCHEMA DECISIONS:";
+
+  EXPECT_EQ(actual_prompt, expected_prompt);
+
+  auto slice_of = [&](std::pair<std::uint32_t, std::uint32_t> span) -> std::string_view {
+    return std::string_view(actual_prompt).substr(span.first, span.second - span.first);
+  };
+
+  ASSERT_EQ(res->questions.size(), 3U);
+
+  // Question 1: choice
+  EXPECT_EQ(res->questions[0].question_id, "route_team");
+  EXPECT_EQ(slice_of(res->questions[0].question_span), "Pick the owning team.");
+  ASSERT_EQ(res->questions[0].option_ids, (std::vector<std::string>{"billing", "infra", "sec"}));
+  ASSERT_EQ(res->questions[0].option_spans.size(), 3U);
+  EXPECT_EQ(slice_of(res->questions[0].option_spans[0]),
+            R"({"description":"Payments & Billing","option_id":"billing"})");
+  EXPECT_EQ(slice_of(res->questions[0].option_spans[1]),
+            R"({"description":"Core Infrastructure","option_id":"infra"})");
+  EXPECT_EQ(slice_of(res->questions[0].option_spans[2]),
+            R"({"description":"Security & Abuse","option_id":"sec"})");
+
+  // Question 2: score
+  EXPECT_EQ(res->questions[1].question_id, "severity");
+  EXPECT_EQ(slice_of(res->questions[1].question_span), "Rate impact severity.");
+  ASSERT_EQ(res->questions[1].option_ids, (std::vector<std::string>{"0", "1", "2"}));
+  ASSERT_EQ(res->questions[1].option_spans.size(), 3U);
+  EXPECT_EQ(slice_of(res->questions[1].option_spans[0]),
+            R"({"description":"Low impact","option_id":"0"})");
+  EXPECT_EQ(slice_of(res->questions[1].option_spans[1]),
+            R"({"description":"Moderate impact","option_id":"1"})");
+  EXPECT_EQ(slice_of(res->questions[1].option_spans[2]),
+            R"({"description":"Critical outage","option_id":"2"})");
+
+  // Question 3: noul (with criteria override and empty instructions -> question_id fallback)
+  EXPECT_EQ(res->questions[2].question_id, "page_oncall");
+  EXPECT_EQ(slice_of(res->questions[2].question_span), "page_oncall");
+  ASSERT_EQ(res->questions[2].option_ids, (std::vector<std::string>{"true", "false"}));
+  ASSERT_EQ(res->questions[2].option_spans.size(), 2U);
+  EXPECT_EQ(slice_of(res->questions[2].option_spans[0]),
+            R"({"description":"Page on-call immediately.","option_id":"true"})");
+  EXPECT_EQ(slice_of(res->questions[2].option_spans[1]),
+            R"({"description":"Defer to business hours.","option_id":"false"})");
+}
+
 TEST(ClefPipelineTest, EncodeClefRecordHonorsMaxStateTokensAndMaxLength) {
   auto tokenize = [](std::string_view text) -> std::vector<std::int32_t> {
     std::vector<std::int32_t> ids(text.size(), 42);

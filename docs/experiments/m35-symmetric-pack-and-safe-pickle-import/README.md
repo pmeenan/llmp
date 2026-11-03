@@ -5,11 +5,6 @@
 
 This experiment implements native import normalization for symmetric `compressed-tensors` `pack-quantized` checkpoints, companion tensor handling (`.weight_g_idx`, `.weight_shape`), GPTQ disk-level static `g_idx` verification, and a safe, non-executing PyTorch `.pth`/`.pt` ZIP and restricted-pickle archive reader adhering to D-009.
 
-## Prospective Protocol
-
-Prospective protocol (SHA-256 `c4e4d3dc26a2a2bf45d462db1e5fdf3f4b79344559bfa492543b23571ac45158`)
-governed the implementation and verification criteria.
-
 ## Implementation Details
 
 1. **Symmetric Midpoint Zeros & Transforms (`src/import/checkpoint.h`, `src/import/checkpoint.cc`, `src/import/transforms.h`, `src/import/transforms.cc`, `src/import/route.cc`)**:

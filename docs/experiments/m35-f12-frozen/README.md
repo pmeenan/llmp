@@ -5,8 +5,8 @@
 
 Slice F12 of the M3.5 review fixes (2026-10-26) set out to leave a model
 suite with no known failures and no silent skips. Each failure was bisected
-to a commit on `spark`. The bisection used full builds of exported trees in
-`~/src/llmp-bisect` (about 4 minutes each), with the frozen tests or one
+to a commit on `spark`. The bisection used full builds of exported trees on
+`spark` (about 4 minutes each), with the frozen tests or one
 swap-table pair run at each step. Each failure was then classified as one of:
 
 - **(a)** an accepted numerics change: re-recorded with evidence;

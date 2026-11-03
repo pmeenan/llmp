@@ -2839,7 +2839,6 @@ class FakeBackend final : public api::Backend {
       const api::AudioTranscriptionRequest& request, api::Exchange& exchange) override {
     (void)exchange;
     ++transcribe_audio_calls;
-    last_transcription_windows = request.windows.size();
     last_transcription_duration = request.duration_seconds;
     if (request.model == "fail") {
       return std::unexpected(api::Error{.status = 500,
@@ -2848,11 +2847,26 @@ class FakeBackend final : public api::Backend {
                                         .param = {},
                                         .code = {}});
     }
+    std::vector<llmp::model::AudioWindow> decoded_windows;
+    const std::vector<llmp::model::AudioWindow>* windows = &request.windows;
+    if (request.windows.empty() && !request.audio_bytes.empty()) {
+      auto win_res = llmp::model::DecodeAndWindowWav(request.audio_bytes, {.window_seconds = 30.0});
+      if (!win_res) {
+        return std::unexpected(api::Error{.status = 400,
+                                          .type = "invalid_request_error",
+                                          .message = win_res.error(),
+                                          .param = "file",
+                                          .code = "audio_decode_failed"});
+      }
+      decoded_windows = std::move(*win_res);
+      windows = &decoded_windows;
+    }
+    last_transcription_windows = windows->size();
     api::AudioTranscriptionResult res;
     res.text = "Hello world transcribing audio";
     res.language = request.language.value_or("english");
     res.duration = request.duration_seconds;
-    if (request.windows.empty()) {
+    if (windows->empty()) {
       api::AudioSegment seg;
       seg.id = 0;
       seg.start = 0.0;
@@ -2860,7 +2874,7 @@ class FakeBackend final : public api::Backend {
       seg.text = "Hello world transcribing audio";
       res.segments.push_back(seg);
     } else {
-      for (const auto& win : request.windows) {
+      for (const auto& win : *windows) {
         api::AudioSegment seg;
         seg.id = static_cast<std::uint32_t>(win.window_index);
         seg.start = win.start_seconds;
@@ -6881,11 +6895,14 @@ TEST_F(ServerTest, MediaParserRefusalsPeakPrechargeAndVideoCancellation) {
   EXPECT_EQ(mp_refused.error().code, "request_memory_busy");
   EXPECT_EQ(tight_budget.used(), 0U);
 
-  // Sufficient budget succeeds
+  // Sufficient budget succeeds, and ParseAudioTranscriptionRequest leaves windows empty (V2-M2:
+  // DecodeAndWindowWav is deferred to NodeBackend::TranscribeAudio after model lookup).
   llmp::runtime::RequestMemory ample_budget(/*floor=*/16ULL << 20U, /*capacity=*/64ULL << 20U);
   auto mp_ok = api::ParseAudioTranscriptionRequest(
       mp_body, &ample_budget, std::format("multipart/form-data; boundary={}", boundary));
   ASSERT_TRUE(mp_ok.has_value());
+  EXPECT_TRUE(mp_ok->windows.empty());
+  EXPECT_NEAR(mp_ok->duration_seconds, 1.0, 0.05);
   EXPECT_EQ(ample_budget.used(), 0U);
 
   // 2. Per-request capacity exceeded returns 413, whereas node budget temporarily busy returns 503

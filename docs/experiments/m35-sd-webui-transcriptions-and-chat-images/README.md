@@ -4,7 +4,6 @@
 # Spike 41: Stable Diffusion WebUI Routes, Images in Chat Responses & Audio Transcriptions (`m35-sd-webui-transcriptions-and-chat-images`)
 
 ## Protocol & Provenance
-- **Prospective Protocol Hash (SHA-256):** `63f10ce87687d0111ff3d2f59f5db706ad6ecb5b287ea22704c77270d05803b2`
 - **Governing Decisions & Plan Requirements:**
   - `docs/plan.md` lines 2335–2342: Stable Diffusion WebUI API routes (`/sdapi/v1/txt2img`, `/sdapi/v1/img2img`, `/sdapi/v1/sd-models`, `/sdapi/v1/options`) over the shared image generation pipeline for Open WebUI, SillyTavern, and LibreChat; images in chat responses (`message.images` and `delta.images` in OpenRouter's D-046 vocabulary); OpenAI audio transcriptions route (`POST /v1/audio/transcriptions`) with multipart and JSON support, pre-decode WAV header checks, and 30-second windowing.
   - `docs/decisions.md`: D-046 (front-door and client vocabulary parity), D-101 (media pipelines), D-102 (bounded request memory and pre-decode verification).

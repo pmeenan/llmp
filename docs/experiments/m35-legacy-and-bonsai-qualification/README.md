@@ -3,8 +3,6 @@
 
 # M3.5 Legacy-Tier & 1-Bit / 2-Bit Bonsai Model Qualification Report
 
-- **Protocol SHA-256:** `71142624b297f6c827ff298cd39e0a80c807fe48c71b8bce02b7dc5ca6becb28`
-
 ## 1. Summary of Changes
 
 This spike qualifies the four approved legacy GGUF fixtures (~17.9 GB) and the PrismML 1-bit / 2-bit Bonsai models across `import::ReadGguf` -> `import::Normalize` -> `components::ValidateSpec` -> `components::StageLayout` -> `components::BuildStep`, and establishes an explicit refusal guard against rotated Hadamard weights:

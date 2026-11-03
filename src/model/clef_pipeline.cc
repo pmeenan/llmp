@@ -38,28 +38,41 @@ constexpr std::string_view kVideoPlaceholder = "<|vision_start|><|video_pad|><|v
 
 std::size_t EscapedJsonSize(std::string_view s) noexcept {
   std::size_t len = s.size();
-  for (char c : s) {
-    if (c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t') {
+  for (char ch : s) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t') {
       ++len;
+    } else if (c < 0x20U) {
+      len += 5;
     }
   }
   return len;
 }
 
 void AppendEscapedJson(std::string& out, std::string_view s) {
-  for (char c : s) {
+  constexpr char kHex[] = "0123456789abcdef";
+  for (char ch : s) {
+    const auto c = static_cast<unsigned char>(ch);
     if (c == '"') {
       out += "\\\"";
     } else if (c == '\\') {
       out += "\\\\";
+    } else if (c == '\b') {
+      out += "\\b";
+    } else if (c == '\f') {
+      out += "\\f";
     } else if (c == '\n') {
       out += "\\n";
     } else if (c == '\r') {
       out += "\\r";
     } else if (c == '\t') {
       out += "\\t";
+    } else if (c < 0x20U) {
+      out += "\\u00";
+      out += kHex[(c >> 4U) & 0x0FU];
+      out += kHex[c & 0x0FU];
     } else {
-      out += c;
+      out += ch;
     }
   }
 }

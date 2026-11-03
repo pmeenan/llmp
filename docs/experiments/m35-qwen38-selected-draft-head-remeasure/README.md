@@ -5,7 +5,6 @@
 
 **Executed:** 2026-10-31 / 2026-11-01
 **Target Host:** `spark` (NVIDIA DGX Spark, GB10, aarch64, 128 GB unified memory)
-**Prospective Protocol SHA-256:** `51b56a786e4e4e4a69b5edca664ed6bcb3df993337c111666039403e7dbc4a15`
 **Authenticated Head Fixture SHA-256:** `18a5c8af022b5edd7ef0e13d624aa5c386349a6ea4245e4f313ffdc82990b51b`
 **Target Model Artifact ID:** `02354af162f30b6ec6a117d5311da7d642c5be3128867750be55eeb7b6cd38b9` (Qwen3.8-27B-Instruct-v1-mxfp4-block8)
 **BF16 Drafter Artifact ID:** `bb49b7da7edb78202a64f1f9ab049412a10f2a9f73eb4eef66608e81b011f263`

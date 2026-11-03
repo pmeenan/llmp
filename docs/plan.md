@@ -479,9 +479,10 @@ family" guide, and its long-context scaling work.
       never multiply captured shapes.
 - [ ] **Sampled speculation** (moved from M9 by the owner, 2026-10-20;
       with the calibration screen, which touches the same drafter outputs
-      and verify path; *in progress: host `VerifySampledDraft` and `DraftProposalMeta`
-      wiring landed; device verify/resample and measured C1/C2/C4 sampled decode
-      runs on GB10 remain open*; [evidence and tests](experiments/m35-sampled-speculation-history-drafts/README.md)):
+      and verify path; *in progress: host-mediated readback (`VerifySampledDraft`)
+      and `DraftProposalMeta` wiring are implemented for correctness, while
+      device-native sampled verification without per-pass D2H readback and
+      measured C1/C2/C4 sampled decode runs on GB10 remain open*; [evidence and tests](experiments/m35-sampled-speculation-history-drafts/README.md)):
       in the shared verify path for every drafter
       (DSpark, Qwen3.8's MTP and later ones), drafts are sampled from the
       drafter's own distribution q at the request's settings and accepted
@@ -1013,7 +1014,7 @@ live LLM step graph) and the remaining open M3.5 items close:
       configurable (`--timeout 0` for unlimited), and send video duration under `seconds`.
 - [x] **C7 Honest voice cloning and speech pipeline execution (P1-9):**
       remove fabricated modulo-sum PCM speaker embeddings and index-derived
-      dummy codec codes from `src/model/speech_pipeline.cc`; include sample rate
+      dummy codec codes from the speech reference helper (`tests/support/`); include sample rate
       and embedding dimension in the voice cache key; clear cached voices on
       `SetEncoders` and default reference codec extraction to 16 codebooks; and
       execute real model stages or explicitly refuse reference-audio cloning when
@@ -1023,22 +1024,20 @@ live LLM step graph) and the remaining open M3.5 items close:
         `kSampledDistribution`) across all drafters in a cascade with pre-reserved,
         host-accounted `draft_logits_scratch_` (`sampling_scratch_bytes()` /
         `host_input_bytes()`) and padded-head sampling scratch support (`PrepareSamplingScratchFor`);
-        `NodeBackend::GenerateImages` charges output RGBA/PNG bytes to `RequestMemory`,
-        executes `ImageModel::Run` (`Qwen-Image-2.1`, `n = 1`, non-edit) via `temp_output_dir`, and
-        encodes the generated `width * height * 4` RGBA8 image to PNG while refusing
-        edit and `n > 1` requests (`400`); `NodeBackend::Decide` charges hidden-state
-        scratch to `RequestMemory`, executes `model::EncodeClefRecord` + `Llm::ScorePrompt` +
-        `model::EvaluateClefJointHead` when a `Llm::ClefDecisionHead` is bound, and
-        refuses ordinary LLMs without a bound decision head (`400 / invalid_model_type`);
-        `NodeBackend::SynthesizeSpeech`, `TranscribeAudio`, and `GenerateVideo`
-        execute bound `Served` pipeline callbacks and refuse unbound models with
-        `400 / invalid_model_type` (all synthetic sine-wave, duration-string, solid-color
-        MP4, and LLM-logit-to-WAV/MP4/decision surrogates removed); `chat::ProjectContent`
-        refuses multimodal parts on text-only models (`400`).
-      - *Open:* rebuild media, decision, and drafter pipelines as real declarative
-        components and mappings from the archived checkpoints (`Server::Make` / `Server::Start`
-        loading and runner registration for decision, speech, transcription, and video
-        models; image edits and `n > 1` batching; real multimodal encoder embedding injection).
+        `Qwen-Image-2.1` (`n = 1`, non-edit) is served end-to-end on the engine via
+        `NodeBackend::GenerateImages`, which charges output RGBA/PNG bytes to `RequestMemory`,
+        executes `ImageModel::Run` via `temp_output_dir`, and encodes the generated
+        `width * height * 4` RGBA8 image to PNG while refusing edit and `n > 1` requests (`400`);
+        standalone CPU reference/config helpers for drafters, speech, video, vision, and
+        embeddings live in `tests/support/`; in production, `/v1/audio/speech`,
+        `/v1/audio/transcriptions`, `/v1/videos`, `/v1/systemone` (when no `ClefDecisionHead`
+        is bound), and multimodal chat parts (`image_url`, `input_audio`, `video_url`)
+        return `400` with no synthetic or stand-in output.
+      - *Open:* build real declarative mappings, IR components, and generic pipeline-kind
+        runners (`Server::Make` / `Server::Start` loading and runner registration for
+        decision, speech, transcription, and video models; image edits and `n > 1`
+        batching; real multimodal encoder-embedding injection into the live LLM step graph)
+        and verify them against reference outputs on real weights.
 - [ ] **C9 Production qualification tests and support-matrix reassessment (P1-8, Design-3, re-review P1-13):**
       replace silent skips and finiteness-only checks in
       `tests/unit/m35_format_and_kernel_qualification_test.cc` and circular/self-labeled
@@ -2117,7 +2116,10 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       measured need (D-053). Every M3.5 operation lowers cleanly through
       `src/ir/decompose.cc` and `src/kernels/ggml/lower.cc` with primitive fallback
       and matches CPU reference execution. Upstream findings go to docs/upstream/.
-- [x] **Quantization formats** (the owner, 2026-09-29; closed in Spike 60,
+- [ ] **Quantization formats** (the owner, 2026-09-29; *in progress: CPU/GPU
+      decode correctness is tested across the covering format matrix, while
+      end-to-end speed parity against same-format references has not yet been
+      measured*;
       [m35-kernels-and-format-matrix-qualification](experiments/m35-kernels-and-format-matrix-qualification/README.md)),
       especially the variable-bit ones. A format coverage matrix sits beside the
       capability matrix. The covering set runs every format still in wide
@@ -2128,10 +2130,11 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       - MLX affine ([Qwen3.5 dense and MoE MLX mapping](experiments/m35-qwen35-mlx-and-moe-mapping/README.md));
       - EXL3.
 
-      Each is as fast as its same-format reference. The bounded
+      Each must run at least as fast as its same-format reference (end-to-end
+      speed parity measurements remain open). The bounded
       [legacy quant primitive slice](experiments/m35-legacy-quants/README.md)
-      adds compiled/operand coverage and transfer controls; whole-engine
-      format and model qualification closed in Spike 60.
+      adds compiled/operand coverage and transfer controls; CPU/GPU decode
+      correctness across the format matrix is tested in Spike 60.
 - [x] **MLX affine import** (moved from M9 by the owner, 2026-09-29; closed in
       Spike 57, [m35-mlx-affine-and-tool-calls-qualification](experiments/m35-mlx-affine-and-tool-calls-qualification/README.md)):
       import and run TensorFold's MLX 4-bit checkpoints (reconcile the
@@ -2156,7 +2159,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       per-expert biases (`expert_bias`), and `head.linear` scale-before-softcap,
       completing the declarative architecture mappings across the M3.5
       covering set ([results](experiments/m35-gpt-oss-mimo-scout-muse-mappings/README.md));
-      Spike 50 adds `src/model/drafter_pipeline.{h,cc}`
+      Spike 50 adds standalone CPU reference/config helpers in `tests/support/`
       covering all 8 drafter
       family variants (`kEagle3`, `kMistralEagle`, `kCohereEagle`,
       `kGemma4Assistant`, `kDFlash`, `kDFlash2`, `kDFlashLaguna`, and
@@ -2182,7 +2185,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       `google/embeddinggemma-2@914f7f89142e33e77833254d9c9b90c3cef7303b`
       (`apache-2.0`, 5:1 sliding/full schedule with `sliding_window: 512`,
       `gemma4_vision` 280-token ViT, `gemma4_audio` Conformer, and PLE) and
-      implemented `src/model/embedding_pipeline.{h,cc}` for 20-task SentenceTransformers
+      implemented test-support reference helpers in `tests/support/` for 20-task SentenceTransformers
       prefix resolution, masked mean pooling, `[768, 512]` linear projection, and
       Matryoshka (`128, 256, 512, 768`) L2 normalization
       ([assessment](experiments/m35-embeddinggemma2-assessment/README.md)).
@@ -2493,7 +2496,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         image-to-video, on D-041's job machinery, with generated media kept
         only until fetched or expired ([HTTP routes and async video jobs](experiments/m35-media-generation-routes/README.md), [MiniMax-H3 33B DiT, video/audio VAE config and 3D spatio-temporal/40 Hz audio token grids](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md)).
       - `/v1/audio/speech` on three text-to-speech testbeds (owner,
-        2026-10-02; Qwen3-TTS added 2026-10-09; *HTTP route, funded parser, and helper contracts implemented in `src/model/speech_pipeline.{h,cc}` and `tests/unit/speech_pipeline_test.cc`; declarative speech components and `Server::Start` runner registration remain open under `C8`*: [speech TTS pipelines, native Kokoro G2P, voice cache and priority streaming](experiments/m35-speech-tts-pipelines/README.md)):
+        2026-10-02; Qwen3-TTS added 2026-10-09; *HTTP route, funded parser, and standalone CPU reference/config helpers in `tests/support/` (including a test-support English phoneme rule table, not misaki) are implemented; production `/v1/audio/speech` returns `400` until declarative speech components and `Server::Start` runner registration land under `C8`*: [speech TTS pipelines, English phoneme rule table, voice cache and priority streaming](experiments/m35-speech-tts-pipelines/README.md)):
         - **Breeze-TTS-2:** 3.47B in BF16. A T5Gemma2 text encoder (26
           layers), a Qwen3 backbone (28 layers, 2048 wide), a depth
           decoder over 16 codebooks and a Mimi-style codec at 24 kHz.
@@ -2598,8 +2601,7 @@ TensorFold comparisons report speed, memory and separate quality controls.
   (C1 −1.17%, C2 −0.78%, C4 −1.47%), matching TensorFold C1 total generation
   to within +0.11% ([remeasurement](experiments/m35-qwen38-selected-draft-head-remeasure/README.md));
   Humming D-085 screening rejected external kernels trailing CUTLASS 79d and MMVQ
-  ([humming screen](experiments/m35-humming-screen/README.md)); speech pipelines achieve
-  sub-second time-to-first-chunk via 1-frame priority streaming ([speech](experiments/m35-speech-tts-pipelines/README.md)).
+  ([humming screen](experiments/m35-humming-screen/README.md)).
 - **Long context:** M3's scaling criterion applies to the family's
   maximum context on one Spark, with any architectural floor measured and
   named. Dense global attention's per-token KV read is such a floor.
@@ -2661,10 +2663,10 @@ TensorFold comparisons report speed, memory and separate quality controls.
   them. Generated text alone is not evidence. Inputs past their bounds
   are refused before any decode, and the intake passes its adversarial
   challenge.
-  *In progress (M3.5 open):* multimodal vision/audio helpers (`src/model/vision_encoder.{h,cc}`,
-  `src/model/embedding_pipeline.{h,cc}`) and chat media header/budget intake (`src/chat/media_intake.{h,cc}`)
-  are implemented, while `chat::ProjectContent` refuses multimodal content parts on text-only
-  models (`400`) until declarative encoder components, embedding injection, and GB10
+  *In progress (M3.5 open):* standalone multimodal vision/audio reference helpers (`tests/support/`)
+  and chat media header/budget intake (`src/chat/media_intake.{h,cc}`)
+  are implemented, while production serving refuses multimodal content parts (`image_url`, `input_audio`, `video_url`)
+  with `400` until declarative encoder components, embedding injection, and GB10
   teacher-forced multimodal logit verification are completed (`C8`)
   ([vision encoders](experiments/m35-vision-towers-and-multimodal-encoders/README.md),
   [audio intake](experiments/m35-audio-intake-and-windowing/README.md),
@@ -2678,10 +2680,9 @@ TensorFold comparisons report speed, memory and separate quality controls.
   the same bounds as solo requests. No state outlives a request.
   *In progress (M3.5 open):* Clef, Clef-flash, and Clef-omni 125M joint schema head
   evaluation (`EvaluateClefJointHead`), TypeSafe wire confidence, and internal ragged
-  multi-request batching are implemented in `src/model/clef_pipeline.{h,cc}`,
-  and `NodeBackend::Decide` executes `EncodeClefRecord` + `Llm::ScorePrompt` + `EvaluateClefJointHead`
-  when a `Llm::ClefDecisionHead` is bound while refusing unbound LLMs (`400 / invalid_model_type`);
-  declarative decision components, `Server::Start` loading, and GB10 reference probability parity remain open (`C8`)
+  multi-request batching reference helpers live in `src/model/clef_pipeline.{h,cc}` (invoked only when `SetClefDecisionHead` is bound in tests),
+  and `/v1/systemone` (`NodeBackend::Decide`) returns `400 / invalid_model_type` in production
+  until declarative decision components, `Server::Start` loading, and GB10 reference probability parity land (`C8`)
   ([clef decision head](experiments/m35-clef-decision-head-and-execution/README.md),
   [Jev systemone API](experiments/m35-jev-systemone-api/README.md)).
 - **Speech:** with the same inputs, seed and sampling, Breeze's codebook
@@ -2691,10 +2692,10 @@ TensorFold comparisons report speed, memory and separate quality controls.
   reference within bounds. Time to first audio and the real-time factor
   are at least as good as each reference's on the GB10 (D-085). Open
   WebUI speaks through `/v1/audio/speech` unmodified.
-  *In progress (M3.5 open):* Breeze-TTS-2, Kokoro-82M (rule-based English G2P + safe PyTorch
-  zip/pickle reader), and Qwen3-TTS 12Hz helpers (`src/model/speech_pipeline.{h,cc}`) are implemented with 1-frame
-  priority chunk scheduling and speaker embedding cache, and `NodeBackend::SynthesizeSpeech` / `TranscribeAudio`
-  execute bound `Served` pipeline callbacks while refusing unbound models (`400 / invalid_model_type`);
+  *In progress (M3.5 open):* standalone Breeze-TTS-2, Kokoro-82M (test-support English phoneme rule table, not misaki, + safe PyTorch
+  zip/pickle reader), and Qwen3-TTS 12Hz reference/config helpers (`tests/support/`) are implemented with 1-frame
+  priority chunk scheduling and speaker embedding cache, while production `/v1/audio/speech` and `/v1/audio/transcriptions`
+  refuse unbound models (`400 / invalid_model_type`);
   declarative speech components, `Server::Start` runner registration, and GB10 reference
   waveform/latency comparisons remain open (`C8`) ([speech pipelines](experiments/m35-speech-tts-pipelines/README.md)).
 - **Generation routes:** Qwen-Image's generated and edited images from

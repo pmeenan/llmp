@@ -4,7 +4,6 @@
 # Spike 33: M3.5 Audio Intake Header Bounds, 30-Second Window Splitting, Log-Mel Filterbank & 24 kHz WAV Encoding (`m35-audio-intake-and-windowing`)
 
 ## Protocol & Provenance
-- **Prospective Protocol Hash (SHA-256):** `66e9880301f026e1a21678ae3bf79c68a1081aa7b8b7203b7c879e8f5d1be77f`
 - **Governing Decisions & Plan Requirements:**
   - `docs/plan.md` lines 2213–2218: Audio intake for Gemma 4 / multimodal carrier: 16 kHz, 128 mels, 30 s per encoder window. Longer audio is split into windows, not refused (D-102).
   - `docs/plan.md` lines 2219–2226 & 2404–2406: Pre-decode bounds checking for media intake; inputs past byte or duration bounds are refused before any decode.

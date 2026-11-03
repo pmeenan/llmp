@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "model/drafter_pipeline.h"
+#include "support/drafter_pipeline.h"
 
 #include <algorithm>
 #include <bit>
@@ -116,6 +116,48 @@ std::vector<float> ComputeRmsNorm(std::span<const float> x, std::span<const floa
 
 }  // namespace
 
+std::expected<DrafterFamilyKind, std::string> ClassifyDrafterArchitecture(
+    std::string_view architecture, std::string_view model_type) {
+  if (architecture == "LlamaForCausalLMEagle3" || architecture == "EagleForCausalLM" ||
+      architecture == "MiniMaxText01ForCausalLMEagle3" ||
+      architecture == "MiniMaxM1ForCausalLMEagle3") {
+    return DrafterFamilyKind::kEagle3;
+  }
+  if (architecture == "MistralEagleForCausalLM") {
+    return DrafterFamilyKind::kMistralEagle;
+  }
+  if (architecture == "EagleCohereForCausalLM" ||
+      (architecture.empty() && model_type == "cohere2")) {
+    return DrafterFamilyKind::kCohereEagle;
+  }
+  if (architecture == "Gemma4AssistantForCausalLM" ||
+      architecture == "Gemma4UnifiedAssistantForCausalLM" ||
+      (architecture.empty() &&
+       (model_type == "gemma4_assistant" || model_type == "gemma4_unified_assistant"))) {
+    return DrafterFamilyKind::kGemma4Assistant;
+  }
+  if (architecture == "DFlash2DraftModel") {
+    return DrafterFamilyKind::kDFlash2;
+  }
+  if (architecture == "DFlashLagunaForCausalLM" ||
+      (architecture.empty() && model_type == "laguna")) {
+    return DrafterFamilyKind::kDFlashLaguna;
+  }
+  if (architecture == "LiLiCorrDraftModel" || architecture == "DFlashLiLiCorr") {
+    return DrafterFamilyKind::kDFlashLiLiCorr;
+  }
+  if (architecture == "DFlashDraftModel") {
+    return DrafterFamilyKind::kDFlash;
+  }
+  if (architecture == "MuseGlimmerAssistantModel" ||
+      (architecture.empty() && model_type == "muse_glimmer_assistant")) {
+    return DrafterFamilyKind::kMuseGlimmerAssistant;
+  }
+  return std::unexpected(
+      std::format("unknown or unsupported drafter architecture: '{}' (model_type '{}')",
+                  architecture, model_type));
+}
+
 std::expected<DrafterConfigInfo, std::string> InspectDrafterConfig(std::string_view json_text) {
   auto doc = base::json::Parse(json_text);
   if (!doc) {
@@ -153,36 +195,23 @@ std::expected<DrafterConfigInfo, std::string> InspectDrafterConfig(std::string_v
   const bool has_params_structure =
       has_dim && (has_llama4_scaling || has_q_lora || root.find("n_heads").has_value());
 
-  if (has_params_structure && model_type_str.empty()) {
+  if (has_params_structure && model_type_str.empty() && info.architecture.empty()) {
     info.family = DrafterFamilyKind::kMistralEagle;
     info.architecture = "MistralEagleForCausalLM";
-  } else if (info.architecture == "LlamaForCausalLMEagle3") {
-    info.family = DrafterFamilyKind::kEagle3;
-  } else if (info.architecture == "EagleCohereForCausalLM" || model_type_str == "cohere2") {
-    info.family = DrafterFamilyKind::kCohereEagle;
-  } else if (info.architecture == "Gemma4AssistantForCausalLM" ||
-             info.architecture == "Gemma4UnifiedAssistantForCausalLM" ||
-             model_type_str == "gemma4_assistant" || model_type_str == "gemma4_unified_assistant") {
-    info.family = DrafterFamilyKind::kGemma4Assistant;
-  } else if (info.architecture == "DFlash2DraftModel") {
-    info.family = DrafterFamilyKind::kDFlash2;
-  } else if (info.architecture == "DFlashLagunaForCausalLM" || model_type_str == "laguna") {
-    info.family = DrafterFamilyKind::kDFlashLaguna;
-  } else if (info.architecture == "LiLiCorrDraftModel" || info.architecture == "DFlashLiLiCorr" ||
-             (root.find("dflash_config").has_value() && root.find("dflash_config")->is_object() &&
-              (GetString(*root.find("dflash_config"), "projector_type") == "lilicorr" ||
-               GetBool(*root.find("dflash_config"), "lilicorr_enabled") == true))) {
+  } else if (root.find("dflash_config").has_value() && root.find("dflash_config")->is_object() &&
+             (GetString(*root.find("dflash_config"), "projector_type") == "lilicorr" ||
+              GetBool(*root.find("dflash_config"), "lilicorr_enabled") == true) &&
+             (info.architecture.empty() || info.architecture == "LiLiCorrDraftModel" ||
+              info.architecture == "DFlashLiLiCorr" || info.architecture == "DFlashDraftModel")) {
     info.family = DrafterFamilyKind::kDFlashLiLiCorr;
-  } else if (info.architecture == "DFlashDraftModel") {
-    info.family = DrafterFamilyKind::kDFlash;
-  } else if (info.architecture == "MuseGlimmerAssistantModel" ||
-             model_type_str == "muse_glimmer_assistant") {
-    info.family = DrafterFamilyKind::kMuseGlimmerAssistant;
-  } else if (root.find("eagle_config").has_value() ||
-             root.find("eagle_aux_hidden_state_layer_ids").has_value()) {
+  } else if (auto classified = ClassifyDrafterArchitecture(info.architecture, model_type_str)) {
+    info.family = *classified;
+  } else if (info.architecture.empty() &&
+             (root.find("eagle_config").has_value() ||
+              root.find("eagle_aux_hidden_state_layer_ids").has_value())) {
     info.family = DrafterFamilyKind::kEagle3;
   } else {
-    info.family = DrafterFamilyKind::kEagle3;
+    return std::unexpected(classified.error());
   }
 
   // Nested text_config if present (e.g. Gemma 4 assistant)
@@ -723,20 +752,57 @@ std::expected<MaskedEmbeddingCentroidData, std::string> LoadMaskedEmbeddingCentr
     }
   }
 
-  for (std::size_t i = 0; i < vocab_size; ++i) {
-    if (data.token_ordering[i] < 0 ||
-        data.token_ordering[i] >= static_cast<std::int64_t>(vocab_size)) {
-      return std::unexpected("token_ordering entry out of vocab bounds");
-    }
+  auto lookup = BuildMaskedEmbeddingCentroidLookup(data.token_ordering, num_centroids, vocab_size);
+  if (!lookup) {
+    return std::unexpected(lookup.error());
   }
+  data.token_to_centroid = std::move(*lookup);
 
   return data;
+}
+
+std::expected<std::vector<std::uint32_t>, std::string> BuildMaskedEmbeddingCentroidLookup(
+    std::span<const std::int64_t> token_ordering, std::uint32_t num_centroids,
+    std::uint32_t vocab_size) {
+  if (num_centroids == 0 || vocab_size == 0 || (vocab_size % num_centroids) != 0) {
+    return std::unexpected("invalid centroid or vocabulary dimensions");
+  }
+  if (token_ordering.size() != vocab_size) {
+    return std::unexpected("token_ordering size does not match vocab_size");
+  }
+  const std::size_t cluster_size = vocab_size / num_centroids;
+  std::vector<std::uint8_t> seen(vocab_size, 0);
+  std::vector<std::uint32_t> token_to_centroid(vocab_size, 0);
+  for (std::size_t idx = 0; idx < vocab_size; ++idx) {
+    const std::int64_t val = token_ordering[idx];
+    if (val < 0 || val >= static_cast<std::int64_t>(vocab_size)) {
+      return std::unexpected("token_ordering entry out of vocab bounds");
+    }
+    const auto uval = static_cast<std::size_t>(val);
+    if (seen[uval] != 0) {
+      return std::unexpected("token_ordering contains duplicate token ID (not a permutation)");
+    }
+    seen[uval] = 1;
+    token_to_centroid[uval] = static_cast<std::uint32_t>(idx / cluster_size);
+  }
+  return token_to_centroid;
+}
+
+std::optional<std::uint32_t> LookupMaskedEmbeddingCentroid(
+    std::uint32_t token_id, const MaskedEmbeddingCentroidData& table) {
+  if (token_id >= table.token_to_centroid.size()) {
+    return std::nullopt;
+  }
+  return table.token_to_centroid[token_id];
 }
 
 std::optional<std::uint32_t> LookupMaskedEmbeddingCentroid(
     std::uint32_t token_id, std::span<const std::int64_t> token_ordering,
     std::uint32_t num_centroids) {
-  if (num_centroids == 0 || token_ordering.empty()) return std::nullopt;
+  if (num_centroids == 0 || token_ordering.empty() ||
+      (token_ordering.size() % num_centroids) != 0) {
+    return std::nullopt;
+  }
   const std::size_t cluster_size = token_ordering.size() / num_centroids;
   if (cluster_size == 0) return std::nullopt;
 
@@ -1037,7 +1103,7 @@ std::vector<float> ExecuteLiLiCorrDynamicConv1d(std::span<const float> input_seq
                                                 std::uint32_t factor_dim, std::uint32_t kernel_size,
                                                 std::uint32_t group_size) {
   if (num_tokens == 0 || hidden_size == 0 || factor_dim == 0 || kernel_size == 0 ||
-      group_size == 0) {
+      group_size == 0 || (hidden_size % group_size) != 0) {
     return {};
   }
   if (input_sequence.size() < static_cast<std::size_t>(num_tokens) * hidden_size ||
@@ -1063,10 +1129,11 @@ std::vector<float> ExecuteLiLiCorrDynamicConv1d(std::span<const float> input_seq
 
     float* yt = out.data() + static_cast<std::size_t>(t) * hidden_size;
     for (std::uint32_t c = 0; c < hidden_size; ++c) {
+      const std::uint32_t g = c / group_size;
       float accum = 0.0f;
-      const float p_val = p[c % factor_dim];
       for (std::uint32_t k = 0; k < kernel_size; ++k) {
         if (t >= k) {
+          const float p_val = p[(static_cast<std::size_t>(g) * kernel_size + k) % factor_dim];
           const std::size_t base_idx0 = (static_cast<std::size_t>(k) * 2 + 0) * hidden_size + c;
           const std::size_t base_idx1 = (static_cast<std::size_t>(k) * 2 + 1) * hidden_size + c;
           const float w0 = base_kernel[base_idx0];

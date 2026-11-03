@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "model/video_pipeline.h"
+#include "support/video_pipeline.h"
 
 #include <algorithm>
 #include <array>
@@ -394,8 +394,8 @@ std::expected<VideoLatentGrid, std::string> ComputeMiniMaxH3LatentGrid(std::uint
   if (width == 0 || height == 0) {
     return std::unexpected("width and height must be > 0");
   }
-  if (width % 16 != 0 || height % 16 != 0) {
-    return std::unexpected("width and height must be divisible by 16");
+  if (width % 32 != 0 || height % 32 != 0) {
+    return std::unexpected("width and height must be divisible by 32");
   }
   if (include_audio && fps == 0) {
     return std::unexpected("fps must be > 0 when audio is included");
@@ -409,11 +409,12 @@ std::expected<VideoLatentGrid, std::string> ComputeMiniMaxH3LatentGrid(std::uint
   // Temporal downsampling: 1 + (num_frames - 1) / 4
   grid.latent_t = 1 + (num_frames - 1) / 4;
 
-  // Spatial downsampling: 16x (8x VAE * 2x patch)
+  // Spatial VAE downsampling: 16x (H3-VisualVAE f16t4d24)
   grid.latent_h = height / 16;
   grid.latent_w = width / 16;
 
-  grid.video_tokens = grid.latent_t * grid.latent_h * grid.latent_w;
+  // Effective token spatial downsampling: 32x (16x VAE * 1x2x2 patchify)
+  grid.video_tokens = grid.latent_t * (height / 32) * (width / 32);
 
   if (include_audio) {
     const double duration_seconds = static_cast<double>(num_frames) / static_cast<double>(fps);
@@ -477,12 +478,10 @@ DiffusionPhaseRequest* DiffusionPhaseCohort::FindRequest(std::uint64_t request_i
 }
 
 bool DiffusionPhaseCohort::CancelRequest(std::uint64_t request_id) {
-  for (auto& req : requests_) {
-    if (req.request_id == request_id) {
-      if (req.cancelled) return false;
-      req.cancelled = true;
-      req.latents.clear();
-      req.latents.shrink_to_fit();
+  for (auto it = requests_.begin(); it != requests_.end(); ++it) {
+    if (it->request_id == request_id) {
+      requests_.erase(it);
+      ++cancelled_count_;
       return true;
     }
   }
@@ -532,31 +531,32 @@ std::vector<std::vector<std::uint64_t>> DiffusionPhaseCohort::GroupCompatiblePha
   return result;
 }
 
-void DiffusionPhaseCohort::StepEuler(const std::vector<std::uint64_t>& group_request_ids,
-                                     double sigma_curr, double sigma_next, VelocityFn velocity_fn) {
+std::expected<std::size_t, std::string> DiffusionPhaseCohort::StepEuler(
+    const std::vector<std::uint64_t>& group_request_ids, double sigma_curr, double sigma_next,
+    VelocityFn velocity_fn) {
+  if (!velocity_fn) {
+    return std::unexpected("StepEuler requires a non-null velocity_fn");
+  }
   const double d_sigma = sigma_next - sigma_curr;
+  std::size_t stepped = 0;
   for (std::uint64_t id : group_request_ids) {
     auto* req = FindRequest(id);
     if (!req || req->cancelled || req->latents.empty()) {
       continue;
     }
 
-    std::vector<float> v;
-    if (velocity_fn) {
-      v = velocity_fn(*req, sigma_curr);
-    } else {
-      v.resize(req->latents.size());
-      for (std::size_t i = 0; i < req->latents.size(); ++i) {
-        v[i] = -req->latents[i];
-      }
+    std::vector<float> v = velocity_fn(*req, sigma_curr);
+    if (v.size() != req->latents.size()) {
+      return std::unexpected("velocity_fn output size (" + std::to_string(v.size()) +
+                             ") does not match request latents size (" +
+                             std::to_string(req->latents.size()) + ")");
     }
-
-    if (v.size() == req->latents.size()) {
-      for (std::size_t i = 0; i < req->latents.size(); ++i) {
-        req->latents[i] += static_cast<float>(d_sigma * static_cast<double>(v[i]));
-      }
+    for (std::size_t i = 0; i < req->latents.size(); ++i) {
+      req->latents[i] += static_cast<float>(d_sigma * static_cast<double>(v[i]));
     }
+    ++stepped;
   }
+  return stepped;
 }
 
 std::size_t DiffusionPhaseCohort::Size() const { return requests_.size(); }
@@ -569,12 +569,6 @@ std::size_t DiffusionPhaseCohort::ActiveCount() const {
   return count;
 }
 
-std::size_t DiffusionPhaseCohort::CancelledCount() const {
-  std::size_t count = 0;
-  for (const auto& req : requests_) {
-    if (req.cancelled) ++count;
-  }
-  return count;
-}
+std::size_t DiffusionPhaseCohort::CancelledCount() const { return cancelled_count_; }
 
 }  // namespace llmp::model

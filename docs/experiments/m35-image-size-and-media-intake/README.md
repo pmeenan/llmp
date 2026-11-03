@@ -4,7 +4,6 @@
 # Spike 32: M3.5 Image Size Adjustment, Rectangular 3-Axis RoPE, RGBA PNG Encoding & Pre-Decode Media Header Bounds (`m35-image-size-and-media-intake`)
 
 ## Protocol & Provenance
-- **Prospective Protocol Hash (SHA-256):** `4012fd45d054ecabfd346ca643922afb1d249286302e3690fc2bf454d63dfab5`
 - **Governing Decisions & Plan Requirements:**
   - `docs/plan.md` lines 2263–2286: Ming-Image-0.1-Design image dimension adjustments rather than refusal: non-multiples of granule (16) rounded down to a multiple (at least one granule); sizes past maximum side or pixel-count limits scaled down by a single factor keeping aspect ratio, logged, and only non-positive/malformed dimensions refused.
   - `docs/plan.md` lines 2219–2226 & 2404–2406: Pre-decode bounds checking for media intake; inputs exceeding byte or pixel bounds refused before any decode.

@@ -6,7 +6,6 @@
 **Author:** llmpalooza contributors  
 **Date:** 2026-10-31  
 **Status:** Complete  
-**Protocol SHA-256:** `597c466c7beb0127e3723dace6e908fbeb38aa131881f25dd6aa606ad6ddbf80`  
 **Governing Decisions:** D-053, D-080, D-091, D-092, D-107, D-108, D-121  
 
 ---
@@ -24,7 +23,7 @@ This spike delivers the reference and execution primitives for M3.5's **EXL3 opt
    - Verified in unit tests across all integer bitrates: every 32-bit word of each 16x16 trellis tile is covered once without duplication or omission (a custom coalesced-load CUDA kernel replacing upstream ExLlamaV3's `dq8` remains open).
 
 3. **Routed EXL3 MoE Experts (`exl3.device.moe.matmul_id` on GPU and `EvaluateGroupedMixedWidthExl3Moe` in `tests/unit/decode_test.cc`):**
-   - **GPU (`src/kernels/exl3/pointer_table.cu`, `src/kernels/exl3/launch.cc`, `src/kernels/exl3/selected_source.cc`):** `LaunchPrepareRoutedLinear` builds per-(token, slot) trellis/suh/svh pointer tables on device, gathers/converts `x` into F16, and zeroes out-of-range expert slots; `LaunchContext::RoutedGemm` runs cooperative `exl3_mgemm_kernel` across `used * tokens` pairs without host syncs (CUDA-graph capturable).
+   - **GPU (`src/kernels/exl3/pointer_table.cu`, `src/kernels/exl3/launch.cc`, `src/kernels/exl3/selected_source.cc`):** `LaunchPrepareRoutedLinear` builds per-(token, slot) trellis/suh/svh pointer tables on device, gathers/converts `x` into F16, and zeroes out-of-range expert slots; `LaunchContext::RoutedGemm` runs cooperative `exl3_mgemm_kernel` across `used * tokens` pairs without host syncs (non-capturable; capability declares `capturable = false`).
    - **CPU Reference Test Model (`tests/unit/decode_test.cc`):** Evaluates a routed MoE layer where each expert `e` has its own bitrate and codebook across `gate`, `up`, and `down` projections, with deterministic slot-ordered top-k weighted combine (`slot = 0 .. top_k - 1`, no cross-expert atomics).
 
 ---

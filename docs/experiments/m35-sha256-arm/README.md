@@ -71,5 +71,4 @@ checks. Existing kernel performance evidence is not re-pinned: any compiler
 identity change makes its historical evidence stale under normal validation.
 
 Raw logs, supervisor outcomes, source guards, XML, disassembly and the scratch
-driver remain outside Git under `/tmp/llmp-sha256-arm-evidence` and
-`/tmp/llmp-source-fold-hash-feasibility` through milestone closeout.
+driver remain outside Git through milestone closeout.

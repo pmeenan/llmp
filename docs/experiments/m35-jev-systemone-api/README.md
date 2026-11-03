@@ -5,10 +5,6 @@
 
 This experiment report documents the design, implementation, and empirical verification of the M3.5 plan item **"Decision models over the Jev API"** (`docs/plan.md` lines 2227–2252; Spike 31; `docs/m35-families.md` lines 1111–1186; `docs/decisions.md` D-101 and D-102 2026-10-03 intake bounds revision).
 
-## Prospective Protocol Reference
-
-- **Protocol SHA-256:** `b1a17772d8d9431d287641b31ebed0661175a2eedad74a02a2399a4637e5f074`
-
 ## Governing Architecture & Decisions
 
 1. **D-101 (`POST /v1/systemone`):**

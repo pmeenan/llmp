@@ -57,6 +57,22 @@ the main agent to).
 The human may explicitly waive step 2 for a specific trivial change (a typo, a
 doc-only status update). Agents never waive it themselves.
 
+### Review, verification, and commit gate (non-negotiable)
+
+- **Correctness over expedience; never fabricate or imitate:** A route,
+  component, or feature that cannot perform the real computation must refuse
+  with an honest error, never return synthetic or stand-in output.
+- **Evidence gate for `[x]` and support claims:** Never mark a plan item `[x]`
+  or a model-support row `"Served"` / `"Qualified"` without an executed
+  comparison against an independent reference (`llama.cpp`, HF, upstream
+  decoder) on real weights, or a recorded speed measurement against the named
+  comparator, as the claim requires. Same-author FP64 formulas on synthetic
+  fixtures or header/config parsing do not count.
+- **Never game lints or loosen test bounds:** Never loosen a test's
+  numerical/calibration bounds or rewrite magic constants as arithmetic
+  expressions to satisfy a lint or a failing test; fix the underlying code or
+  report the failure honestly.
+
 ## Agent coordination and escalation
 
 Keep one builder responsible for its complete isolated worktree; the orchestrator

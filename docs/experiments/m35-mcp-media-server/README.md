@@ -4,7 +4,6 @@
 # Spike 46: Optional MCP Media Server (`m35-mcp-media-server`)
 
 ## Protocol & Provenance
-- **Prospective Protocol Hash (SHA-256):** `d1a3cb0cedde66ad97daca93832c4c7c49f13fd5f9ebd6b445924a8a0195c462`
 - **Governing Decisions & Plan Requirements:**
   - `docs/plan.md` lines 2345–2350: An optional MCP media server as a separate process calling the media routes, enabling coding agents whose built-in image generation cannot point at a local server to mix generated images into chat (Claude Code, OpenCode, Codex, Gemini CLI, Antigravity).
   - `docs/decisions.md`: D-005 (separate process outside hot path), D-046 (front-door and client vocabulary parity), D-101 (media pipelines), D-102 (bounded request memory and input validation).

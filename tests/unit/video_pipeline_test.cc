@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "model/video_pipeline.h"
+#include "support/video_pipeline.h"
 
 #include <gtest/gtest.h>
 
@@ -140,50 +140,52 @@ TEST(VideoPipelineTest, InspectMiniMaxH3RealCheckpoint) {
 // ============================================================================
 
 TEST(VideoPipelineTest, ComputeMiniMaxH3LatentGrid5sAnd15s) {
-  // 5s at 24 fps (120 frames), 512x512 -> ~31K tokens (docs/m35-families.md line 998)
+  // 5s at 24 fps (120 frames), 512x512 -> 30 * (512/32) * (512/32) = 7,680 tokens
   const auto grid_5s = ComputeMiniMaxH3LatentGrid(512, 512, 120, 24, true);
   ASSERT_TRUE(grid_5s.has_value()) << grid_5s.error();
   EXPECT_EQ(grid_5s->frames, 120U);
-  EXPECT_EQ(grid_5s->latent_t, 30U);         // 1 + 119 / 4 = 30
-  EXPECT_EQ(grid_5s->latent_h, 32U);         // 512 / 16 = 32
-  EXPECT_EQ(grid_5s->latent_w, 32U);         // 512 / 16 = 32
-  EXPECT_EQ(grid_5s->video_tokens, 30720U);  // ~31K tokens
-  EXPECT_EQ(grid_5s->audio_tokens, 200U);    // 120 / 24 * 40 = 200
-  EXPECT_EQ(grid_5s->total_stream_tokens, 30920U);
+  EXPECT_EQ(grid_5s->latent_t, 30U);        // 1 + 119 / 4 = 30
+  EXPECT_EQ(grid_5s->latent_h, 32U);        // 512 / 16 = 32
+  EXPECT_EQ(grid_5s->latent_w, 32U);        // 512 / 16 = 32
+  EXPECT_EQ(grid_5s->video_tokens, 7680U);  // 30 * 16 * 16 = 7,680 tokens (16x VAE + 2x patch)
+  EXPECT_EQ(grid_5s->audio_tokens, 200U);   // 120 / 24 * 40 = 200
+  EXPECT_EQ(grid_5s->total_stream_tokens, 7880U);
 
-  // 15s at 24 fps (360 frames), 512x512 -> ~92K tokens (docs/m35-families.md line 998)
+  // 15s at 24 fps (360 frames), 512x512 -> 90 * 16 * 16 = 23,040 tokens
   const auto grid_15s = ComputeMiniMaxH3LatentGrid(512, 512, 360, 24, true);
   ASSERT_TRUE(grid_15s.has_value()) << grid_15s.error();
   EXPECT_EQ(grid_15s->frames, 360U);
   EXPECT_EQ(grid_15s->latent_t, 90U);  // 1 + 359 / 4 = 90
   EXPECT_EQ(grid_15s->latent_h, 32U);
   EXPECT_EQ(grid_15s->latent_w, 32U);
-  EXPECT_EQ(grid_15s->video_tokens, 92160U);  // ~92K tokens
+  EXPECT_EQ(grid_15s->video_tokens, 23040U);  // 90 * 16 * 16 = 23,040 tokens
   EXPECT_EQ(grid_15s->audio_tokens, 600U);    // 360 / 24 * 40 = 600
-  EXPECT_EQ(grid_15s->total_stream_tokens, 92760U);
+  EXPECT_EQ(grid_15s->total_stream_tokens, 23640U);
 
   // 5s at 24 fps (120 frames), 768x448
   const auto grid_768 = ComputeMiniMaxH3LatentGrid(768, 448, 120, 24, true);
   ASSERT_TRUE(grid_768.has_value()) << grid_768.error();
   EXPECT_EQ(grid_768->latent_t, 30U);
-  EXPECT_EQ(grid_768->latent_h, 28U);  // 448 / 16 = 28
-  EXPECT_EQ(grid_768->latent_w, 48U);  // 768 / 16 = 48
-  EXPECT_EQ(grid_768->video_tokens, 40320U);
+  EXPECT_EQ(grid_768->latent_h, 28U);         // 448 / 16 = 28
+  EXPECT_EQ(grid_768->latent_w, 48U);         // 768 / 16 = 48
+  EXPECT_EQ(grid_768->video_tokens, 10080U);  // 30 * (448/32) * (768/32) = 30 * 14 * 24 = 10,080
   EXPECT_EQ(grid_768->audio_tokens, 200U);
-  EXPECT_EQ(grid_768->total_stream_tokens, 40520U);
+  EXPECT_EQ(grid_768->total_stream_tokens, 10280U);
 
   // Video only without audio
   const auto grid_no_audio = ComputeMiniMaxH3LatentGrid(512, 512, 120, 24, false);
   ASSERT_TRUE(grid_no_audio.has_value());
   EXPECT_EQ(grid_no_audio->audio_tokens, 0U);
-  EXPECT_EQ(grid_no_audio->total_stream_tokens, 30720U);
+  EXPECT_EQ(grid_no_audio->total_stream_tokens, 7680U);
 }
 
 TEST(VideoPipelineTest, ComputeMiniMaxH3LatentGridValidation) {
   EXPECT_FALSE(ComputeMiniMaxH3LatentGrid(512, 512, 0, 24, true).has_value());
   EXPECT_FALSE(ComputeMiniMaxH3LatentGrid(0, 512, 120, 24, true).has_value());
-  EXPECT_FALSE(ComputeMiniMaxH3LatentGrid(500, 512, 120, 24, true).has_value());  // not % 16
-  EXPECT_FALSE(ComputeMiniMaxH3LatentGrid(512, 512, 120, 0, true).has_value());   // fps=0
+  EXPECT_FALSE(ComputeMiniMaxH3LatentGrid(500, 512, 120, 24, true).has_value());  // not % 32
+  EXPECT_FALSE(
+      ComputeMiniMaxH3LatentGrid(528, 512, 120, 24, true).has_value());  // % 16 but not % 32
+  EXPECT_FALSE(ComputeMiniMaxH3LatentGrid(512, 512, 120, 0, true).has_value());  // fps=0
 }
 
 // ============================================================================
@@ -265,13 +267,34 @@ TEST(VideoPipelineTest, MultiRequestBatchingAndNonDisruptiveCancellation) {
   reqC.is_edit = false;
   reqC.latents = InitializeRequestLatents(reqC.seed, 64);
 
+  const auto velocity_fn = [](const DiffusionPhaseRequest& req, double sigma) {
+    std::vector<float> v(req.latents.size());
+    for (std::size_t i = 0; i < req.latents.size(); ++i) {
+      v[i] = static_cast<float>(-0.5 * sigma) * req.latents[i];
+    }
+    return v;
+  };
+
   // 1. First run reqB completely solo to establish reference ground truth
   DiffusionPhaseCohort solo_cohort;
   solo_cohort.AddRequest(reqB);
   const auto solo_group = solo_cohort.GroupCompatiblePhaseRequests();
   ASSERT_EQ(solo_group.size(), 1U);
+
+  // Null velocity_fn and mismatched velocity size must be refused (C-7)
+  EXPECT_FALSE(
+      solo_cohort.StepEuler(solo_group[0], (*schedule)[0], (*schedule)[1], nullptr).has_value());
+  EXPECT_FALSE(
+      solo_cohort
+          .StepEuler(solo_group[0], (*schedule)[0], (*schedule)[1],
+                     [](const DiffusionPhaseRequest&, double) { return std::vector<float>{1.0F}; })
+          .has_value());
+
   for (std::uint32_t step = 0; step < kSteps; ++step) {
-    solo_cohort.StepEuler(solo_group[0], (*schedule)[step], (*schedule)[step + 1]);
+    auto step_res =
+        solo_cohort.StepEuler(solo_group[0], (*schedule)[step], (*schedule)[step + 1], velocity_fn);
+    ASSERT_TRUE(step_res.has_value()) << step_res.error();
+    EXPECT_EQ(*step_res, 1U);
   }
   const auto* solo_final_b = solo_cohort.FindRequest(reqB.request_id);
   ASSERT_NE(solo_final_b, nullptr);
@@ -294,19 +317,20 @@ TEST(VideoPipelineTest, MultiRequestBatchingAndNonDisruptiveCancellation) {
 
   // 3. Step Euler for 4 steps across both groups
   for (std::uint32_t step = 0; step < 4; ++step) {
-    batched_cohort.StepEuler(groups[0], (*schedule)[step], (*schedule)[step + 1]);
-    batched_cohort.StepEuler(groups[1], (*schedule)[step], (*schedule)[step + 1]);
+    ASSERT_TRUE(
+        batched_cohort.StepEuler(groups[0], (*schedule)[step], (*schedule)[step + 1], velocity_fn)
+            .has_value());
+    ASSERT_TRUE(
+        batched_cohort.StepEuler(groups[1], (*schedule)[step], (*schedule)[step + 1], velocity_fn)
+            .has_value());
   }
 
-  // 4. Cancel reqA mid-flight at step 4
+  // 4. Cancel reqA mid-flight at step 4: erases reqA from requests_ (C-7)
   EXPECT_TRUE(batched_cohort.CancelRequest(reqA.request_id));
-  EXPECT_FALSE(batched_cohort.CancelRequest(reqA.request_id));  // already cancelled
+  EXPECT_FALSE(batched_cohort.CancelRequest(reqA.request_id));  // already erased
 
-  const auto* cancelled_a = batched_cohort.FindRequest(reqA.request_id);
-  ASSERT_NE(cancelled_a, nullptr);
-  EXPECT_TRUE(cancelled_a->cancelled);
-  EXPECT_TRUE(cancelled_a->latents.empty());
-
+  EXPECT_EQ(batched_cohort.FindRequest(reqA.request_id), nullptr);
+  EXPECT_EQ(batched_cohort.Size(), 2U);
   EXPECT_EQ(batched_cohort.ActiveCount(), 2U);
   EXPECT_EQ(batched_cohort.CancelledCount(), 1U);
 
@@ -320,8 +344,12 @@ TEST(VideoPipelineTest, MultiRequestBatchingAndNonDisruptiveCancellation) {
 
   // 5. Complete remaining Euler steps 4..12 for reqB and reqC
   for (std::uint32_t step = 4; step < kSteps; ++step) {
-    batched_cohort.StepEuler(groups[0], (*schedule)[step], (*schedule)[step + 1]);
-    batched_cohort.StepEuler(groups[1], (*schedule)[step], (*schedule)[step + 1]);
+    ASSERT_TRUE(
+        batched_cohort.StepEuler(groups[0], (*schedule)[step], (*schedule)[step + 1], velocity_fn)
+            .has_value());
+    ASSERT_TRUE(
+        batched_cohort.StepEuler(groups[1], (*schedule)[step], (*schedule)[step + 1], velocity_fn)
+            .has_value());
   }
 
   // 6. Verify reqB produced BIT-FOR-BIT IDENTICAL latents to the solo run!

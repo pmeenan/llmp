@@ -5,10 +5,6 @@
 
 This experiment report documents the design, implementation, and empirical verification of the M3.5 plan item **"DSpark `conf_proj` calibration screen and confidence-budgeted verification width"** (`docs/plan.md` lines 1954–1956; Spike 28; `docs/decisions.md` D-102 2026-10-20 amendment; [Flare](docs/flare-assessment.md#owner-decision-aggregate-completion-over-cadence)).
 
-## Prospective Protocol Reference
-
-- **Protocol SHA-256:** `71c203aeb8be017f4e4b2ece97c21331b1f66fb3e6a6810e272c0cd42e13a4c9`
-
 ## Problem Statement & Architecture
 
 In speculative decoding with DSpark (DeepSeek V4's Markov block drafter), draft verification efficiency depends on selecting an appropriate verification row budget $k \in [0, D]$. Rather than relying exclusively on fixed or heuristically decaying acceptance rate models, DSpark checkpoints train an explicit confidence projection head (`conf_proj.weight`) that predicts token acceptance probability given the drafter's pre-norm collapsed hidden state and the Markov embedding of the previous proposal token.

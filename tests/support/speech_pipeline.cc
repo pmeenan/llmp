@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "model/speech_pipeline.h"
+#include "support/speech_pipeline.h"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +16,7 @@
 #include <vector>
 
 #include "base/json.h"
-#include "base/xxh3.h"
+#include "base/sha256.h"
 
 namespace llmp::model {
 
@@ -421,20 +421,20 @@ std::expected<std::vector<std::int32_t>, std::string> KokoroTokenizeIpa(
 
 namespace {
 
-// Lookup table of common English words to Kokoro-compatible IPA pronunciations.
+// Fallback English phoneme rule table for tests (not a full G2P engine).
 // Note: Kokoro uses script g "ɡ" (U+0261) rather than ASCII 'g' (0x67).
 const std::unordered_map<std::string_view, std::string_view> kEnglishToIpaWords = {
-    {"a", "eɪ"},         {"about", "əbaʊt"},    {"after", "ɑːftə"},
+    {"a", "ə"},          {"about", "əbaʊt"},    {"after", "ˈæftɚ"},
     {"all", "ɔːl"},      {"an", "æn"},          {"and", "ænd"},
-    {"are", "ɑː"},       {"as", "æz"},          {"at", "æt"},
+    {"are", "ɑɹ"},       {"as", "æz"},          {"at", "æt"},
     {"audio", "ɔːdioʊ"}, {"be", "biː"},         {"been", "biːn"},
     {"breeze", "briːz"}, {"but", "bʌt"},        {"by", "baɪ"},
     {"call", "kɔːl"},    {"can", "kæn"},        {"come", "kʌm"},
     {"could", "kʊd"},    {"day", "deɪ"},        {"did", "dɪd"},
     {"do", "duː"},       {"down", "daʊn"},      {"each", "iːʧ"},
-    {"eight", "eɪt"},    {"fast", "fɑːst"},     {"find", "faɪnd"},
-    {"first", "fɜːst"},  {"five", "faɪv"},      {"for", "fɔː"},
-    {"four", "fɔː"},     {"from", "frɒm"},      {"get", "ɡɛt"},
+    {"eight", "eɪt"},    {"fast", "fɑst"},      {"find", "faɪnd"},
+    {"first", "fɜːst"},  {"five", "faɪv"},      {"for", "fɔɹ"},
+    {"four", "fɔɹ"},     {"from", "frɒm"},      {"get", "ɡɛt"},
     {"go", "ɡoʊ"},       {"good", "ɡʊd"},       {"had", "hæd"},
     {"has", "hæz"},      {"have", "hæv"},       {"he", "hiː"},
     {"hello", "hɛloʊ"},  {"her", "hɜː"},        {"him", "hɪm"},
@@ -449,7 +449,7 @@ const std::unordered_map<std::string_view, std::string_view> kEnglishToIpaWords 
     {"now", "naʊ"},      {"number", "nʌmbə"},   {"of", "ʌv"},
     {"oil", "ɔɪl"},      {"on", "ɒn"},          {"one", "wʌn"},
     {"or", "ɔː"},        {"other", "ʌðə"},      {"out", "aʊt"},
-    {"part", "pɑːt"},    {"people", "piːpəl"},  {"pipeline", "paɪplaɪn"},
+    {"part", "pɑɹt"},    {"people", "piːpəl"},  {"pipeline", "paɪplaɪn"},
     {"qwen", "kwɛn"},    {"said", "sɛd"},       {"see", "siː"},
     {"seven", "sɛvən"},  {"she", "ʃiː"},        {"six", "sɪks"},
     {"so", "soʊ"},       {"some", "sʌm"},       {"speech", "spiːʧ"},
@@ -459,11 +459,11 @@ const std::unordered_map<std::string_view, std::string_view> kEnglishToIpaWords 
     {"they", "ðeɪ"},     {"this", "ðɪs"},       {"three", "θriː"},
     {"time", "taɪm"},    {"to", "tuː"},         {"two", "tuː"},
     {"up", "ʌp"},        {"use", "juːz"},       {"voice", "vɔɪs"},
-    {"was", "wɒz"},      {"water", "wɔːtə"},    {"way", "weɪ"},
+    {"was", "wɒz"},      {"water", "wɔtɚ"},     {"way", "weɪ"},
     {"we", "wiː"},       {"were", "wɜː"},       {"what", "wɒt"},
     {"when", "wɛn"},     {"which", "wɪʧ"},      {"who", "huː"},
     {"will", "wɪl"},     {"with", "wɪð"},       {"word", "wɜːd"},
-    {"world", "wɜːld"},  {"would", "wʊd"},      {"write", "raɪt"},
+    {"world", "wɜɹld"},  {"would", "wʊd"},      {"write", "raɪt"},
     {"you", "juː"},      {"your", "jɔː"},       {"zero", "zɪəroʊ"},
 };
 
@@ -767,22 +767,56 @@ std::string KokoroEnglishToIpa(std::string_view english_text) {
 
 // --------------------------------------------------------------- voice cache
 
-SpeechVoiceCache::SpeechVoiceCache(std::size_t max_entries)
-    : max_entries_(max_entries > 0 ? max_entries : 1) {}
+SpeechVoiceCache::SpeechVoiceCache(std::size_t max_entries, std::size_t max_bytes)
+    : max_entries_(max_entries > 0 ? max_entries : 1), max_bytes_(max_bytes > 0 ? max_bytes : 1) {}
+
+void SpeechVoiceCache::TouchLruLocked(const SpeechVoiceCacheKey& key) const {
+  auto ord_it = std::find(lru_order_.begin(), lru_order_.end(), key);
+  if (ord_it != lru_order_.end()) {
+    lru_order_.erase(ord_it);
+  }
+  lru_order_.push_back(key);
+}
+
+void SpeechVoiceCache::EvictOverflowLocked() {
+  while (!lru_order_.empty() &&
+         (entries_.size() > max_entries_ || (used_bytes_ > max_bytes_ && entries_.size() > 1))) {
+    const SpeechVoiceCacheKey oldest = std::move(lru_order_.front());
+    lru_order_.erase(lru_order_.begin());
+    auto it = entries_.find(oldest);
+    if (it != entries_.end()) {
+      const std::size_t entry_bytes = it->second.ByteSize();
+      used_bytes_ = (used_bytes_ >= entry_bytes) ? (used_bytes_ - entry_bytes) : 0;
+      entries_.erase(it);
+    }
+  }
+}
 
 void SpeechVoiceCache::set_max_entries(std::size_t max_entries) {
   std::lock_guard lock(mutex_);
   max_entries_ = max_entries > 0 ? max_entries : 1;
-  while (entries_.size() > max_entries_ && !insertion_order_.empty()) {
-    const std::string oldest = std::move(insertion_order_.front());
-    insertion_order_.erase(insertion_order_.begin());
-    entries_.erase(oldest);
-  }
+  EvictOverflowLocked();
 }
 
 std::size_t SpeechVoiceCache::max_entries() const {
   std::lock_guard lock(mutex_);
   return max_entries_;
+}
+
+void SpeechVoiceCache::set_max_bytes(std::size_t max_bytes) {
+  std::lock_guard lock(mutex_);
+  max_bytes_ = max_bytes > 0 ? max_bytes : 1;
+  EvictOverflowLocked();
+}
+
+std::size_t SpeechVoiceCache::max_bytes() const {
+  std::lock_guard lock(mutex_);
+  return max_bytes_;
+}
+
+std::size_t SpeechVoiceCache::used_bytes() const {
+  std::lock_guard lock(mutex_);
+  return used_bytes_;
 }
 
 std::size_t SpeechVoiceCache::size() const {
@@ -795,30 +829,33 @@ void SpeechVoiceCache::SetEncoders(SpeakerEncoderFn speaker_encoder, CodecEncode
   ++encoder_generation_;
   speaker_encoder_ = std::move(speaker_encoder);
   codec_encoder_ = std::move(codec_encoder);
-  insertion_order_.clear();
+  lru_order_.clear();
   entries_.clear();
+  used_bytes_ = 0;
 }
 
 void SpeechVoiceCache::PutVoice(CachedVoiceEntry entry) { UpsertVoice(std::move(entry)); }
 
 void SpeechVoiceCache::InsertOrAssignLocked(CachedVoiceEntry entry) {
-  auto existing = entries_.find(entry.voice_id);
+  if (entry.hidden_size == 0) {
+    entry.hidden_size = static_cast<std::uint32_t>(entry.speaker_embedding.size());
+  }
+  const SpeechVoiceCacheKey key = entry.Key();
+  const std::size_t new_bytes = entry.ByteSize();
+  auto existing = entries_.find(key);
   if (existing != entries_.end()) {
-    auto ord_it = std::find(insertion_order_.begin(), insertion_order_.end(), entry.voice_id);
-    if (ord_it != insertion_order_.end()) {
-      insertion_order_.erase(ord_it);
-    }
-    insertion_order_.push_back(entry.voice_id);
+    const std::size_t old_bytes = existing->second.ByteSize();
+    used_bytes_ = (used_bytes_ >= old_bytes) ? (used_bytes_ - old_bytes) : 0;
+    used_bytes_ += new_bytes;
+    TouchLruLocked(key);
     existing->second = std::move(entry);
+    EvictOverflowLocked();
     return;
   }
-  while (entries_.size() >= max_entries_ && !insertion_order_.empty()) {
-    const std::string oldest = std::move(insertion_order_.front());
-    insertion_order_.erase(insertion_order_.begin());
-    entries_.erase(oldest);
-  }
-  insertion_order_.push_back(entry.voice_id);
-  entries_.emplace(entry.voice_id, std::move(entry));
+  used_bytes_ += new_bytes;
+  lru_order_.push_back(key);
+  entries_.emplace(key, std::move(entry));
+  EvictOverflowLocked();
 }
 
 void SpeechVoiceCache::UpsertVoice(CachedVoiceEntry entry) {
@@ -826,11 +863,24 @@ void SpeechVoiceCache::UpsertVoice(CachedVoiceEntry entry) {
   InsertOrAssignLocked(std::move(entry));
 }
 
+std::optional<CachedVoiceEntry> SpeechVoiceCache::FindVoiceByKey(
+    const SpeechVoiceCacheKey& key) const {
+  std::lock_guard lock(mutex_);
+  auto it = entries_.find(key);
+  if (it != entries_.end()) {
+    TouchLruLocked(key);
+    return it->second;
+  }
+  return std::nullopt;
+}
+
 std::optional<CachedVoiceEntry> SpeechVoiceCache::FindVoice(std::string_view voice_id) const {
   std::lock_guard lock(mutex_);
-  auto it = entries_.find(std::string(voice_id));
-  if (it != entries_.end()) {
-    return it->second;
+  for (auto& [key, entry] : entries_) {
+    if (entry.voice_id == voice_id) {
+      TouchLruLocked(key);
+      return entry;
+    }
   }
   return std::nullopt;
 }
@@ -839,8 +889,8 @@ std::vector<std::string> SpeechVoiceCache::ListVoiceNames() const {
   std::lock_guard lock(mutex_);
   std::vector<std::string> names;
   names.reserve(entries_.size());
-  for (const auto& [name, _] : entries_) {
-    names.push_back(name);
+  for (const auto& [_, entry] : entries_) {
+    names.push_back(entry.voice_id);
   }
   std::sort(names.begin(), names.end());
   return names;
@@ -852,25 +902,34 @@ std::expected<CachedVoiceEntry, std::string> SpeechVoiceCache::GetOrComputeClone
   if (num_codebooks == 0) {
     return std::unexpected("voice cloning requires num_codebooks >= 1");
   }
-  base::Xxh3 hasher;
+  base::Sha256 sha;
   if (!reference_pcm.empty()) {
-    hasher.Update(std::as_bytes(std::span(reference_pcm.data(), reference_pcm.size())));
+    sha.Update(std::as_bytes(std::span(reference_pcm.data(), reference_pcm.size())));
   }
-  hasher.Update(std::as_bytes(std::span(&sample_rate, 1)));
-  hasher.Update(std::as_bytes(std::span(&embedding_dim, 1)));
-  hasher.Update(std::as_bytes(std::span(&num_codebooks, 1)));
+  sha.Update(std::as_bytes(std::span(&sample_rate, 1)));
+  sha.Update(std::as_bytes(std::span(&embedding_dim, 1)));
+  sha.Update(std::as_bytes(std::span(&num_codebooks, 1)));
   if (!reference_text.empty()) {
-    hasher.Update(reference_text);
+    sha.Update(reference_text);
   }
-  std::string voice_id = "cloned_" + base::ToHex(hasher.Finish());
+  const std::string sha256_hex = base::ToHex(sha.Finish());
+  const std::string voice_id =
+      std::format("cloned_{}_{}cb_{}d_{}", sample_rate, num_codebooks, embedding_dim, sha256_hex);
+  const SpeechVoiceCacheKey cache_key{
+      .voice_id = voice_id,
+      .codebook_hz = num_codebooks,
+      .hidden_size = embedding_dim,
+      .sha256_hex = sha256_hex,
+  };
 
   SpeakerEncoderFn speaker_encoder;
   CodecEncoderFn codec_encoder;
   std::uint64_t captured_gen = 0;
   {
     std::lock_guard lock(mutex_);
-    auto it = entries_.find(voice_id);
+    auto it = entries_.find(cache_key);
     if (it != entries_.end()) {
+      TouchLruLocked(cache_key);
       return it->second;
     }
     captured_gen = encoder_generation_;
@@ -910,6 +969,9 @@ std::expected<CachedVoiceEntry, std::string> SpeechVoiceCache::GetOrComputeClone
 
   CachedVoiceEntry entry;
   entry.voice_id = voice_id;
+  entry.codebook_hz = num_codebooks;
+  entry.hidden_size = embedding_dim;
+  entry.sha256_hex = sha256_hex;
   entry.speaker_embedding = std::move(*emb_res);
   entry.reference_codec_frames = std::move(codec_frames);
   entry.reference_text = std::string(reference_text);
@@ -927,7 +989,8 @@ std::expected<CachedVoiceEntry, std::string> SpeechVoiceCache::GetOrComputeClone
 // ------------------------------------------------ priority streaming chunking
 
 std::expected<std::vector<SpeechChunkSpec>, std::string> PlanQwen3TtsChunkSchedule(
-    std::uint32_t total_codec_frames, std::uint32_t max_chunk_frames, std::uint32_t upsample_rate) {
+    std::uint32_t total_codec_frames, std::uint32_t max_chunk_frames, std::uint32_t upsample_rate,
+    std::uint32_t max_left_context_frames) {
   if (max_chunk_frames == 0) {
     return std::unexpected("max_chunk_frames must be > 0");
   }
@@ -944,7 +1007,9 @@ std::expected<std::vector<SpeechChunkSpec>, std::string> PlanQwen3TtsChunkSchedu
   first_chunk.chunk_index = 0;
   first_chunk.start_frame = 0;
   first_chunk.num_frames = 1;
+  first_chunk.left_context_frames = 0;
   first_chunk.pcm_samples = upsample_rate;
+  first_chunk.trim_pcm_samples = 0;
   first_chunk.high_priority_first_chunk = true;
   chunks.push_back(first_chunk);
 
@@ -956,7 +1021,9 @@ std::expected<std::vector<SpeechChunkSpec>, std::string> PlanQwen3TtsChunkSchedu
     chunk.chunk_index = static_cast<std::uint32_t>(chunks.size());
     chunk.start_frame = current_frame;
     chunk.num_frames = chunk_frames;
+    chunk.left_context_frames = std::min(current_frame, max_left_context_frames);
     chunk.pcm_samples = chunk_frames * upsample_rate;
+    chunk.trim_pcm_samples = chunk.left_context_frames * upsample_rate;
     chunk.high_priority_first_chunk = false;
     chunks.push_back(chunk);
 

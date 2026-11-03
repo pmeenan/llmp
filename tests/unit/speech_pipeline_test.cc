@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "model/speech_pipeline.h"
+#include "support/speech_pipeline.h"
 
 #include <gtest/gtest.h>
 
@@ -269,6 +269,11 @@ TEST(SpeechPipelineTest, KokoroTokenizeUnmappedSymbol) {
   const auto res = KokoroTokenizeIpa("abc", vocab);
   EXPECT_FALSE(res.has_value());
   EXPECT_TRUE(res.error().find("unmapped symbol") != std::string::npos);
+
+  // Fallback English phoneme table word checks (C-8)
+  EXPECT_EQ(KokoroEnglishToIpa("a"), "ə");
+  EXPECT_EQ(KokoroEnglishToIpa("after"), "ˈæftɚ");
+  EXPECT_EQ(KokoroEnglishToIpa("are"), "ɑɹ");
 }
 
 // ============================================================================
@@ -426,17 +431,25 @@ TEST(SpeechPipelineTest, PlanQwen3TtsChunkScheduleMultiFrameProgression) {
 
   EXPECT_EQ((*schedule)[0].start_frame, 0U);
   EXPECT_EQ((*schedule)[0].num_frames, 1U);
+  EXPECT_EQ((*schedule)[0].left_context_frames, 0U);
+  EXPECT_EQ((*schedule)[0].trim_pcm_samples, 0U);
   EXPECT_TRUE((*schedule)[0].high_priority_first_chunk);
 
   EXPECT_EQ((*schedule)[1].start_frame, 1U);
   EXPECT_EQ((*schedule)[1].num_frames, 2U);
+  EXPECT_EQ((*schedule)[1].left_context_frames, 1U);
+  EXPECT_EQ((*schedule)[1].trim_pcm_samples, 1920U);
   EXPECT_FALSE((*schedule)[1].high_priority_first_chunk);
 
   EXPECT_EQ((*schedule)[2].start_frame, 3U);
   EXPECT_EQ((*schedule)[2].num_frames, 4U);
+  EXPECT_EQ((*schedule)[2].left_context_frames, 3U);
+  EXPECT_EQ((*schedule)[2].trim_pcm_samples, 3U * 1920U);
 
   EXPECT_EQ((*schedule)[3].start_frame, 7U);
   EXPECT_EQ((*schedule)[3].num_frames, 8U);
+  EXPECT_EQ((*schedule)[3].left_context_frames, 4U);
+  EXPECT_EQ((*schedule)[3].trim_pcm_samples, 4U * 1920U);
 
   EXPECT_EQ((*schedule)[4].start_frame, 15U);
   EXPECT_EQ((*schedule)[4].num_frames, 8U);
@@ -553,6 +566,21 @@ TEST(SpeechPipelineTest, VoiceCacheEnforcesMaxEntriesCap) {
   EXPECT_FALSE(cache.FindVoice("voice_2").has_value());
   EXPECT_TRUE(cache.FindVoice("voice_3").has_value());
   EXPECT_TRUE(cache.FindVoice("voice_4").has_value());
+
+  // Accessing voice_3 makes it MRU, so inserting voice_5 evicts voice_4 (LRU, C-14).
+  EXPECT_TRUE(cache.FindVoice("voice_3").has_value());
+  CachedVoiceEntry v5;
+  v5.voice_id = "voice_5";
+  v5.speaker_embedding.assign(64, 1.0f);
+  cache.UpsertVoice(v5);
+  EXPECT_EQ(cache.size(), 2U);
+  EXPECT_TRUE(cache.FindVoice("voice_3").has_value());
+  EXPECT_FALSE(cache.FindVoice("voice_4").has_value());
+  EXPECT_TRUE(cache.FindVoice("voice_5").has_value());
+
+  // Byte capacity cap evicts LRU entries (C-14).
+  cache.set_max_bytes(v5.ByteSize());
+  EXPECT_EQ(cache.size(), 1U);
 }
 
 }  // namespace

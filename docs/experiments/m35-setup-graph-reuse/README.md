@@ -5,10 +5,6 @@
 
 This experiment report documents the design, implementation, and verification of the M3.5 plan item **"Reduce remaining repeated Setup graph construction/selection cost"** (`docs/plan.md` lines 1060–1063; `docs/optimization-inventory.md` T96).
 
-## Prospective Protocol Reference
-
-- **Protocol SHA-256:** `6f079fc948a8bb1d2f8018046fab894c1681a1eb66fcae7259d6b2fd08ee9f39`
-
 ## Problem Statement & Architecture
 
 In the unified M3.6 component engine, model setup probes multiple shapes (`setup_shapes`) to determine activation, scratch, pool, and staging high-water marks before allocating workspaces. Profiling identified three sources of redundant setup graph construction and planning cost:

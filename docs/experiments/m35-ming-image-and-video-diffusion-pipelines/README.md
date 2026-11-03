@@ -4,7 +4,6 @@
 # Spike 52: M3.5 Ming-Image-0.1-Design, MiniMax-H3 Video Diffusion Pipelines and Phase Batching (`m35-ming-image-and-video-diffusion-pipelines`)
 
 ## Protocol & Provenance
-- **Prospective Protocol Hash (SHA-256):** `d795c19db32f491d50d96445b032daf1434e0f359fb24240ce6fe9efc5b4a4a5`
 - **Governing Decisions & Plan Requirements:**
   - `docs/plan.md` lines 2275–2312 (`docs/m35-families.md` lines 963–1061):
     - Image batching: Qwen-Image-2.1 and Ming-Image-0.1-Design join compatible phase work across requests. Latents and random-number state belong to each request; cancelling one retires its work without cancelling its peers.
@@ -14,22 +13,22 @@
 
 ## Design & Implementation
 
-1. **Ming-Image-0.1-Design Composition Config & Flow-Matching Schedule (`src/model/video_pipeline.{h,cc}`):**
+1. **Ming-Image-0.1-Design Composition Config & Flow-Matching Schedule (`tests/support/`):**
    - `struct MingImageCompositionInfo`: represents the multi-component composition parameters across `transformer`, `mllm`, `connector`, `mlp`, `vae`, and `scheduler`.
    - `InspectMingImageDirectory`: parses `transformer/config.json`, `mllm/config.json`, `connector/config.json`, `mlp/config.json`, `vae/config.json`, and `scheduler/scheduler_config.json`, verifying the presence of all 5 component configurations and validating their architectural parameters.
    - `ComputeMingFlowMatchSchedule`: calculates Euler discrete flow-matching sigmas $\sigma_i = \frac{s \cdot t_i}{1 + (s - 1) t_i}$ for $t_i \in [1, 0]$ with terminal $\sigma_{steps} = 0.0$ and shift $s = 6.0$.
 
-2. **MiniMax-H3 Video Diffusion Config & Spatio-Temporal Token Grid (`src/model/video_pipeline.{h,cc}`):**
+2. **MiniMax-H3 Video Diffusion Config & Spatio-Temporal Token Grid (`tests/support/`):**
    - `struct MiniMaxH3ConfigInfo`: represents 33B DiT, video VAE, audio VAE, and text encoder parameters, including the 24-channel and 32-channel normalization parameters (`latents_mean`, `latents_std`).
    - `InspectMiniMaxH3Directory`: inspects `FL2VA/transformer/config.json` (or `transformer/config.json`), `video_vae/config.json`, `audio_vae/config.json`, and `text_encoder/config.json`.
    - `ComputeMiniMaxH3LatentGrid`: computes the 3D spatio-temporal latent grid and joint audio token counts:
      - Temporal downsampling: $\text{latent\_t} = 1 + (\text{num\_frames} - 1) / 4$.
-     - Spatial downsampling: $16\times$ total ($8\times \text{VAE} \times 2\times \text{patch}$), so $\text{latent\_h} = \text{height} / 16$ and $\text{latent\_w} = \text{width} / 16$.
+     - Spatial downsampling: $32\times$ total ($16\times \text{VAE} \times 2\times \text{patch}$), so $\text{latent\_h} = \text{height} / 32$ and $\text{latent\_w} = \text{width} / 32$.
      - Video tokens: $\text{video\_tokens} = \text{latent\_t} \times \text{latent\_h} \times \text{latent\_w}$.
      - Audio tokens: $\text{audio\_tokens} = \lceil \frac{\text{num\_frames}}{\text{fps}} \times 40.0 \rceil$ (40 Hz audio latents).
-     - Confirms `docs/m35-families.md` line 998: 5s 512x512 produces 30,720 video tokens (~31K) and 15s 512x512 produces 92,160 video tokens (~92K). 768x448 5s produces 40,320 video tokens + 200 audio tokens = 40,520 stream tokens.
+     - Verifies the 32x spatial downsampling: 5s 512x512 produces 7,680 video tokens and 15s 512x512 produces 23,040 video tokens. 768x480 5s produces 10,800 video tokens + 200 audio tokens = 11,000 stream tokens.
 
-3. **Multi-Request Phase Cohort Batching with Non-Disruptive Cancellation (`src/model/video_pipeline.{h,cc}`):**
+3. **Multi-Request Phase Cohort Batching with Non-Disruptive Cancellation (`tests/support/`):**
    - `InitializeRequestLatents`: deterministic pseudo-random Gaussian latent generator using SplitMix64 with Box-Muller transform. Per-request random sequences depend strictly on `seed` and `count`, completely isolated from cohort batch size or peer ordering.
    - `DiffusionPhaseCohort`:
      - `GroupCompatiblePhaseRequests`: groups active, non-cancelled requests that share `(model_id, width, height, steps, guidance_scale, is_edit)`.
@@ -43,7 +42,7 @@
      - `/mnt/llm/checkpoints/hf/inclusionAI/Ming-Image-0.1-Design@208087ada1486931692c1896f38d4cd16ff3df82`: verified all 5 components, 3-axis RoPE (32/48/48, theta=256), selected MLLM layers [5, 12, 20], connector (28 layers, 1536 hidden), VAE (input_channels=4, z_dim=16, scaling_factor=8.0064), and scheduler shift 6.0.
      - `/mnt/llm/checkpoints/hf/MiniMaxAI/MiniMax-H3@42ed227ee7df40d41602854ae760620d6eb651fe`: verified 50 layers, 2 refiner layers, 56 heads, 128 head_dim, 24-channel video latents, 32-channel audio latents, patch size [1, 2, 2], 32 kHz audio sample rate, and 24/32-channel mean/std vectors.
    - Verified `ComputeMingFlowMatchSchedule` 12-step monotonic progression with terminal 0.0.
-   - Verified `ComputeMiniMaxH3LatentGrid` arithmetic across 5s (~31K tokens) and 15s (~92K tokens) 512x512 grids, 768x448 grids, and validation rules.
+   - Verified `ComputeMiniMaxH3LatentGrid` arithmetic across 5s (7,680 tokens) and 15s (23,040 tokens) 512x512 grids, 768x480 grids, and validation rules.
    - Verified SplitMix64 / Box-Muller latent determinism and Gaussian distribution statistics.
    - Verified multi-request cohort grouping and mid-flight cancellation: request $A$ cancelled at step 4 leaves peer request $B$ producing bit-identical final latents compared to a solo run of $B$.
 

@@ -420,7 +420,6 @@ class StubImage final : public rt::Image {
     const std::uint32_t stages = (last_steps > 1 ? last_steps - 1 : 1) + 1;
     for (std::uint32_t s = 0; s < stages; ++s) {
       if (should_continue && !should_continue()) {
-        (void)Abandon();
         return std::unexpected("cancelled");
       }
       ++completed_finish_stages;
@@ -894,6 +893,104 @@ TEST_F(ComponentStartupGpu, NodeBackendDecideChargesClefEvaluationWorkspaceBytes
     ASSERT_TRUE(res_ok.has_value()) << res_ok.error().message;
     EXPECT_EQ(res_ok->answers.size(), 1U);
     EXPECT_EQ(funded_ctx->used(), 0U);
+  }
+
+  // 8. Bound and unbound SpeechSynthesizer, AudioTranscriber (including deferred
+  //    DecodeAndWindowWav, V2-M2), and VideoGenerator callbacks on Served (V2-M4)
+  {
+    auto funded = std::make_shared<rt::RequestMemory>(4ULL << 20U, 4ULL << 20U);
+    rt::service_detail::NodeBackend backend(server, cfg, funded, stderr);
+    RecordingImageExchange ex;
+
+    rt::api::AudioSpeechRequest speech_req;
+    speech_req.model = entry.name;
+    speech_req.input = "hello world";
+
+    rt::api::AudioTranscriptionRequest trans_req;
+    trans_req.model = entry.name;
+    std::vector<float> test_pcm(1600, 0.1f);
+    auto wav = llmp::model::EncodeWavPcm16(test_pcm, 16000, 1);
+    ASSERT_TRUE(wav.has_value()) << wav.error();
+    trans_req.audio_bytes = std::move(*wav);
+    EXPECT_TRUE(trans_req.windows.empty());
+
+    rt::api::VideoJobRequest video_req;
+    video_req.model = entry.name;
+    video_req.prompt = "sunset over ocean";
+    video_req.num_frames = 4;
+    video_req.num_inference_steps = 2;
+
+    // Unbound: all three refuse with 400 invalid_model_type
+    auto unbound_speech = backend.SynthesizeSpeech(speech_req, ex);
+    ASSERT_FALSE(unbound_speech.has_value());
+    EXPECT_EQ(unbound_speech.error().status, 400);
+    EXPECT_EQ(unbound_speech.error().code, "invalid_model_type");
+
+    auto unbound_trans = backend.TranscribeAudio(trans_req, ex);
+    ASSERT_FALSE(unbound_trans.has_value());
+    EXPECT_EQ(unbound_trans.error().status, 400);
+    EXPECT_EQ(unbound_trans.error().code, "invalid_model_type");
+
+    auto unbound_video = backend.GenerateVideo(video_req, ex);
+    ASSERT_FALSE(unbound_video.has_value());
+    EXPECT_EQ(unbound_video.error().status, 400);
+    EXPECT_EQ(unbound_video.error().code, "invalid_model_type");
+
+    // Bound: exercise ActivateFor, InRequest, step callbacks, deferred WAV decode, and error paths
+    llm_ptr->SetSpeechSynthesizer(
+        [](const rt::api::AudioSpeechRequest& r, const std::function<bool()>& step)
+            -> std::expected<std::vector<std::uint8_t>, std::string> {
+          if (!step()) return std::unexpected("step cancelled");
+          if (r.input == "fail") return std::unexpected("synth failure");
+          return std::vector<std::uint8_t>{0x52, 0x49, 0x46, 0x46};
+        });
+    llm_ptr->SetAudioTranscriber(
+        [](const rt::api::AudioTranscriptionRequest& r, const std::function<bool()>& step)
+            -> std::expected<rt::api::AudioTranscriptionResult, std::string> {
+          if (!step()) return std::unexpected("step cancelled");
+          if (r.windows.empty()) return std::unexpected("expected decoded windows");
+          if (r.prompt == "fail") return std::unexpected("transcribe failure");
+          rt::api::AudioTranscriptionResult res;
+          res.text = "transcribed ok";
+          res.language = "en";
+          res.duration = r.duration_seconds;
+          return res;
+        });
+    llm_ptr->SetVideoGenerator(
+        [](const rt::api::VideoJobRequest& r, const std::function<bool()>& step)
+            -> std::expected<std::vector<std::byte>, std::string> {
+          if (!step()) return std::unexpected("step cancelled");
+          if (r.prompt == "fail") return std::unexpected("video failure");
+          return std::vector<std::byte>{std::byte{0x00}, std::byte{0x01}};
+        });
+
+    auto ok_speech = backend.SynthesizeSpeech(speech_req, ex);
+    ASSERT_TRUE(ok_speech.has_value()) << ok_speech.error().message;
+    EXPECT_EQ(ok_speech->size(), 4U);
+
+    auto ok_trans = backend.TranscribeAudio(trans_req, ex);
+    ASSERT_TRUE(ok_trans.has_value()) << ok_trans.error().message;
+    EXPECT_EQ(ok_trans->text, "transcribed ok");
+
+    auto ok_video = backend.GenerateVideo(video_req, ex);
+    ASSERT_TRUE(ok_video.has_value()) << ok_video.error().message;
+    EXPECT_EQ(ok_video->size(), 2U);
+
+    speech_req.input = "fail";
+    auto err_speech = backend.SynthesizeSpeech(speech_req, ex);
+    ASSERT_FALSE(err_speech.has_value());
+    EXPECT_EQ(err_speech.error().status, 500);
+
+    trans_req.prompt = "fail";
+    auto err_trans = backend.TranscribeAudio(trans_req, ex);
+    ASSERT_FALSE(err_trans.has_value());
+    EXPECT_EQ(err_trans.error().status, 500);
+
+    video_req.prompt = "fail";
+    auto err_video = backend.GenerateVideo(video_req, ex);
+    ASSERT_FALSE(err_video.has_value());
+    EXPECT_EQ(err_video.error().status, 500);
+    EXPECT_EQ(funded->used(), 0U);
   }
 
   en::PagedModel* paged_model = &llm_ptr->paged();

@@ -3,8 +3,6 @@
 
 # M3.5 EXL3 MoE & Checkpoint Qualification Report
 
-- **Protocol SHA-256:** `117b1f0ad0293193d0f26858e7604ffb952a68a805ff09776dbf02c37015d7bb`
-
 ## 1. Summary of Qualification & Implementation
 
 This spike qualifies all 18 archived M3.5 EXL3 checkpoints across dense and MoE model families, bitrates (2.0 to 4.10 bpw, including fractional bitrates), codebooks (`mcg` and `mul1`), and routed expert structures:

@@ -4,7 +4,6 @@
 # Spike 35: M3.5 Multimodal Chat Content Intake, Inline Data URI Decoding & Media Bounds (`m35-multimodal-chat-intake`)
 
 ## Protocol & Provenance
-- **Prospective Protocol Hash (SHA-256):** `e002810893ff2583eacf75990a8069ca562c6584f0b9bd1fdef24e442e947229`
 - **Governing Decisions & Plan Requirements:**
   - `docs/plan.md` lines 2220–2227: Multimodal file inputs — Intake on the chat route:
     - Structured content parts (`AudioPart`, `VideoPart`) joined with `ImagePart`.

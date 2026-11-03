@@ -39,11 +39,6 @@ runtime front door (`docs/plan.md` lines 1198–1248; `docs/client-api-baseline.
    - Protocol-shaped error responses (`{"type":"error","error":{"type":...,"message":...}}`) on `/v1/messages`
      and `/v1/messages/count_tokens`, including `Retry-After: 10` and `x-should-retry: true` on 429/503.
 
-## Prospective Protocol
-
-Prospective protocol (SHA-256 `ea4e6615332ceab62d7181dd93f329855179d4954f9534797107fd1b807a00a9`)
-governed the implementation and verification criteria.
-
 ## Verification
 
 Unit tests in `tests/unit/api_test.cc`:

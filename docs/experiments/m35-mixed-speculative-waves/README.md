@@ -5,10 +5,6 @@
 
 This experiment report documents the design, implementation, and verification of the M3.5 plan item **"Mixed prefill and generation waves for every model"** (`docs/plan.md` lines 1942–1948; Spike 26; `docs/decisions.md` D-102 2026-10-20 amendment; [Flare](docs/flare-assessment.md#owner-decision-aggregate-completion-over-cadence)).
 
-## Prospective Protocol Reference
-
-- **Protocol SHA-256:** `1ffeed5ce011d4dc7f9066325cdaf0fe382f88c33b23ae75a4f1ac491dd7a0b4`
-
 ## Problem Statement & Architecture
 
 In earlier milestone versions, mixed causal waves (`Llm::RunCausalWave`) were restricted to plain (non-speculative) models (`!speculate_`). Speculating models (`speculate_ == true`) refused mixed causal waves in `supports_causal_waves()` and `src/runtime/llm_mixed.cc`, forcing prompt chunks and speculative generation to be scheduled in separate, disjoint waves.

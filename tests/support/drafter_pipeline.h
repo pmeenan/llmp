@@ -76,12 +76,18 @@ struct DrafterInspectionResult {
 
 // Gemma 4 Masked Embedding Centroid weights and token permutation table.
 struct MaskedEmbeddingCentroidData {
-  std::vector<float> centroids;              // [num_centroids * hidden_size]
-  std::vector<std::int64_t> token_ordering;  // [vocab_size]
+  std::vector<float> centroids;                  // [num_centroids * hidden_size]
+  std::vector<std::int64_t> token_ordering;      // [vocab_size]
+  std::vector<std::uint32_t> token_to_centroid;  // [vocab_size] O(1) lookup table
   std::uint32_t num_centroids = 0;
   std::uint32_t hidden_size = 0;
   std::uint32_t vocab_size = 0;
 };
+using MaskedEmbeddingCentroidTable = MaskedEmbeddingCentroidData;
+
+// Classifies a drafter architecture / model_type pair, refusing unknown architectures.
+std::expected<DrafterFamilyKind, std::string> ClassifyDrafterArchitecture(
+    std::string_view architecture, std::string_view model_type = "");
 
 // Inspects and parses config.json or Mistral params.json text across all 8 drafter families.
 std::expected<DrafterConfigInfo, std::string> InspectDrafterConfig(std::string_view json_text);
@@ -95,12 +101,20 @@ std::expected<DrafterInspectionResult, std::string> InspectDrafterSafetensorsHea
 std::expected<DrafterInspectionResult, std::string> InspectDrafterDirectory(
     std::string_view dir_path);
 
+// Validates a token_ordering permutation and builds an O(1) token_to_centroid lookup vector.
+std::expected<std::vector<std::uint32_t>, std::string> BuildMaskedEmbeddingCentroidLookup(
+    std::span<const std::int64_t> token_ordering, std::uint32_t num_centroids,
+    std::uint32_t vocab_size);
+
 // Loads masked embedding centroids and token ordering permutation from a Gemma 4 safetensors file.
 std::expected<MaskedEmbeddingCentroidData, std::string> LoadMaskedEmbeddingCentroids(
     std::string_view safetensors_path, std::uint32_t num_centroids, std::uint32_t hidden_size,
     std::uint32_t vocab_size);
 
-// Finds which centroid cluster (0 .. num_centroids - 1) contains a given token_id.
+// Finds which centroid cluster (0 .. num_centroids - 1) contains a given token_id in O(1) via
+// precomputed table, or validates and maps from token_ordering.
+std::optional<std::uint32_t> LookupMaskedEmbeddingCentroid(
+    std::uint32_t token_id, const MaskedEmbeddingCentroidData& table);
 std::optional<std::uint32_t> LookupMaskedEmbeddingCentroid(
     std::uint32_t token_id, std::span<const std::int64_t> token_ordering,
     std::uint32_t num_centroids);
@@ -169,6 +183,14 @@ std::vector<float> ExecuteLiLiCorrDynamicConv1d(std::span<const float> input_seq
                                                 std::uint32_t factor_dim = 1024,
                                                 std::uint32_t kernel_size = 2,
                                                 std::uint32_t group_size = 16);
+inline std::vector<float> ExecuteLiLiCorrDynamicConv(
+    std::span<const float> input_sequence, std::span<const float> base_kernel,
+    std::span<const float> kernel_projection_weight, std::uint32_t num_tokens,
+    std::uint32_t hidden_size, std::uint32_t factor_dim = 1024, std::uint32_t kernel_size = 2,
+    std::uint32_t group_size = 16) {
+  return ExecuteLiLiCorrDynamicConv1d(input_sequence, base_kernel, kernel_projection_weight,
+                                      num_tokens, hidden_size, factor_dim, kernel_size, group_size);
+}
 
 // Per-layer block configuration in Nemotron-Bolt puzzle architectures.
 struct NemotronBoltBlockConfig {

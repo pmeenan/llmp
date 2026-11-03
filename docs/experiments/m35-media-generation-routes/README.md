@@ -5,10 +5,6 @@
 
 This experiment report documents the design, implementation, and empirical verification of the M3.5 plan item **"Media Generation HTTP Routes (`/v1/images/generations`, `/v1/images/edits`, `/v1/audio/speech`, `/v1/videos`)"** (`docs/plan.md` lines 2254–2305; Spike 36; `docs/decisions.md` D-101 and D-102).
 
-## Prospective Protocol Reference
-
-- **Protocol SHA-256:** `91d4751b87f4694dda194d61f6f74eb5b0418a43d53c2051face9d0ad101799a`
-
 ## Governing Architecture & Design Choices
 
 1. **`POST /v1/images/generations` and `POST /v1/images/edits` (D-101, D-102):**

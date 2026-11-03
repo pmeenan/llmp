@@ -5,11 +5,6 @@
 
 This experiment implements native import normalization and route-streaming unpacking for AWQ, GPTQ, and `compressed-tensors` (`nvfp4-pack-quantized` and `pack-quantized`) checkpoints in `src/import/`.
 
-## Prospective Protocol
-
-Prospective protocol (SHA-256 `3621f6e9995c54c1f712f202bb8a1bed7b50d413f1014256252413062eecaca8`)
-governed the implementation and verification criteria.
-
 ## Implementation Details
 
 1. **Transforms (`src/import/transforms.h`, `src/import/transforms.cc`)**:

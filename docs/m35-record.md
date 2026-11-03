@@ -540,8 +540,8 @@ against a copy of the old scan on 200,000 fuzzed sets.
 
 Checked on the tree merged with F10c (2026-10-30): `spark`, the shared set
 3,977 of 3,977 and `-L models -R Qwen38` 32 of 32; `spark-b`, `Dsv4` 21 of
-21; no skips. The builder's gate trees and records on both Sparks
-(`~/.local/share/llmp/f16-gate`, `~/src/llmp-f16base`) are deleted.
+21; no skips. The builder's temporary gate trees and records on both Sparks
+are deleted.
 
 ## F17: parser ownership and output funding (2026-10-30)
 
@@ -1098,10 +1098,10 @@ Implemented M3.5 plan items for the declarative `nemotron_h` family mapping acro
 ## EmbeddingGemma 2 assessment, task prefixes, mean pooling and Matryoshka normalization (2026-10-31, Spike 47)
 
 Implemented M3.5 plan item "EmbeddingGemma 2 research addition" (`docs/plan.md` lines 2012–2018, `docs/m35-families.md` lines 78–106; Spike 47; `docs/decisions.md` D-042, D-044) ([details](experiments/m35-embeddinggemma2-assessment/README.md)):
-- **Checkpoint Audit & Metadata Verification (`src/model/embedding_pipeline.{h,cc}`):**
+- **Checkpoint Audit & Metadata Verification (`tests/support/`):**
   Inspected and verified `google/embeddinggemma-2@914f7f89142e33e77833254d9c9b90c3cef7303b` (`apache-2.0`), resolving the `sliding_window: 512` 5:1 hybrid schedule (`layers 5, 11, 17, 23` full attention with `head_dim = 512, num_key_value_heads = 1, rope_theta = 1000000.0`; 20 sliding layers with `head_dim = 256, num_attention_heads = 4, num_key_value_heads = 2, rope_theta = 10000.0`), `gemma4_vision` 16-layer ViT (`280` output tokens, `[512, 768]` projection), `gemma4_audio` 12-layer Conformer (`[512, 1536]` projection), and `[12288, 512]` PLE projection.
-- **SentenceTransformers Embedding Pipeline Reference (`src/model/embedding_pipeline.{h,cc}`, `src/model/CMakeLists.txt`):**
-  Implemented `ResolveEmbeddingTaskPrefix` (all 20 named SentenceTransformers tasks plus custom document title formatting), `MeanPoolHiddenStates`, `ProjectMeanPooledEmbedding` (`[768, 512]`), `TruncateAndNormalizeEmbedding` across Matryoshka dimensions (`768, 512, 256, 128`), and `CosineSimilarity`. Moving this reference implementation to `tests/support/` and building declarative IR components is tracked under Direction 1 (`C8`).
+- **SentenceTransformers Embedding Pipeline Reference (`tests/support/`):**
+  Implemented `ResolveEmbeddingTaskPrefix` (all 20 named SentenceTransformers tasks plus custom document title formatting), `MeanPoolHiddenStates`, `ProjectMeanPooledEmbedding` (`[768, 512]`), `TruncateAndNormalizeEmbedding` across Matryoshka dimensions (`768, 512, 256, 128`), and `CosineSimilarity`. Building declarative IR components and production embedding runners is tracked under Direction 1 (`C8`).
 - **Verified in unit and real checkpoint tests (`tests/unit/embedding_pipeline_test.cc`):**
   All 7/7 tests in `embedding_pipeline_test` passed, including verification against the archived `config.json` and `model.safetensors` header on `/mnt/llm`.
 
@@ -1126,22 +1126,22 @@ Implemented M3.5 plan items for the `kimi-linear`, `deepseek2` (GLM-4.7-Flash), 
 ## CLEF decision model prompt encoding, joint schema head and ragged multi-request execution (2026-10-31, Spike 48)
 
 Implemented M3.5 plan item "Decision models over the Jev API" for `Cloudflare/clef`, `Cloudflare/clef-flash`, and `Cloudflare/clef-omni` (`docs/plan.md` lines 2249–2274, `docs/m35-families.md` lines 699–736; Spike 48; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-clef-decision-head-and-execution/README.md)):
-- **CLEF Prompt Encoding & Shifted Span Assembly (`src/model/clef_pipeline.{h,cc}`):**
+- **CLEF Prompt Encoding & Shifted Span Assembly (`src/model/clef_pipeline.{h,cc}`, test-bound only):**
   Added `BuildClefOptions`, `EncodeClefRecord`, and `ParseClefHeadConfig` matching the reference `encoding.py` (`encode_record`): constructs `State: ...Question: ...Answer: [opt0]...[optN-1]`, honors `max_state_tokens` and `max_length` truncation while preserving the question/answer suffix, and shifts `question_spans` and `option_spans` by `-1` to align with next-token prediction positions.
-- **Joint Schema Head & Ragged Multi-Request Batching (`src/model/clef_pipeline.{h,cc}`):**
-  Added `LoadClefHeadWeights`, `EvaluateClefJointHead`, and `EvaluateClefJointHeadBatch` implementing the 2-layer bidirectional non-causal `ClefTransformerLayer` (`hidden_size = 2048, num_heads = 16, head_dim = 128, intermediate_size = 5632`, QK RMSNorm + SwiGLU MLP) over `[1, question_i, option_{i,j}]` tokens, computing `final_logits = backbone_logits + alpha * schema_logits` (`alpha = softplus(raw_alpha)`), and computing both TypeSafe wire confidence and CLEF top-probability confidence (`top_prob_confidence`).
+- **Joint Schema Head & Ragged Multi-Request Batching (`src/model/clef_pipeline.{h,cc}`, test-bound only):**
+  Added `LoadClefHeadWeights`, `EvaluateClefJointHead`, and `EvaluateClefJointHeadBatch` implementing the 2-layer bidirectional non-causal `ClefTransformerLayer` (`hidden_size = 2048, num_heads = 16, head_dim = 128, intermediate_size = 5632`, QK RMSNorm + SwiGLU MLP) over `[1, question_i, option_{i,j}]` tokens, computing `final_logits = backbone_logits + alpha * schema_logits` (`alpha = softplus(raw_alpha)`), and computing both TypeSafe wire confidence and CLEF top-probability confidence (`top_prob_confidence`). Building declarative decision components and production runners is tracked under `C8`.
 - **Verified in unit and real checkpoint tests (`tests/unit/clef_pipeline_test.cc`):**
   All 7/7 tests in `clef_pipeline_test` passed, including exact solo vs. ragged multi-request batch bit-equivalence and live weight loading and evaluation on the archived `Cloudflare/clef`, `Cloudflare/clef-flash`, and `Cloudflare/clef-omni` checkpoints on `/mnt/llm`.
 
-## Speech TTS pipelines: Breeze-TTS-2, Qwen3-TTS 12Hz, Kokoro-82M native G2P and voice cache (2026-10-31, Spike 49)
+## Speech TTS pipelines: Breeze-TTS-2, Qwen3-TTS 12Hz, Kokoro-82M test-support English phoneme rule table (not misaki) and voice cache (2026-10-31, Spike 49)
 
 Implemented M3.5 plan item "`/v1/audio/speech` on three text-to-speech testbeds" (`docs/plan.md` lines 2313–2356; Spike 49; `docs/decisions.md` D-005, D-010, D-080, D-101, D-102) ([details](experiments/m35-speech-tts-pipelines/README.md)):
-- **TTS Checkpoint Inspection (`src/model/speech_pipeline.{h,cc}`):**
+- **TTS Checkpoint Inspection (`tests/support/`):**
   Added `InspectBreezeTtsConfig`, `InspectQwen3TtsConfig`, `InspectQwen3TtsTokenizerConfig`, and `InspectKokoroConfig` verifying all 8 archived TTS checkpoints (`Breeze-TTS-2`, 5 `Qwen3-TTS-12Hz` variants, `Qwen3-TTS-Tokenizer-12Hz`, and `Kokoro-82M`).
-- **Native C++ Kokoro English G2P & IPA Tokenizer (`src/model/speech_pipeline.{h,cc}`):**
-  Added `KokoroEnglishToIpa` and `KokoroTokenizeIpa` providing a zero-Python rule-based English grapheme-to-IPA converter and longest-match UTF-8 symbol tokenizer framed by pad token `0` (D-010).
-- **Dynamic Voice Cache, Priority First-Frame Schedule, CFG & Telemetry (`src/model/speech_pipeline.{h,cc}`):**
-  Added `SpeechVoiceCache` with `base::Xxh3_128`-keyed cloned speaker embeddings and reference codec frames without process restarts; `PlanQwen3TtsChunkSchedule` scheduling frame 0 as a 1-frame high-priority chunk (`1920` samples = `80` ms at 24 kHz) followed by growing chunks (`2, 4, 8, ...` frames); `ApplyClassifierFreeGuidanceLogits`; and `ComputeSpeechLatencyMetrics` (TTFA and RTF). Moving this reference implementation to `tests/support/` and building declarative IR components is tracked under Direction 1 (`C8`).
+- **Test-Support C++ Kokoro English Phoneme Rule Table (not misaki) & IPA Tokenizer (`tests/support/`):**
+  Added `KokoroEnglishToIpa` and `KokoroTokenizeIpa` providing a test-support English phoneme rule table (not misaki) and longest-match UTF-8 symbol tokenizer framed by pad token `0` (D-010).
+- **Dynamic Voice Cache, Priority First-Frame Schedule, CFG & Telemetry (`tests/support/`):**
+  Added `SpeechVoiceCache` with `base::Xxh3_128`-keyed cloned speaker embeddings and reference codec frames without process restarts; `PlanQwen3TtsChunkSchedule` scheduling frame 0 as a 1-frame high-priority chunk (`1920` samples = `80` ms at 24 kHz) followed by growing chunks (`2, 4, 8, ...` frames); `ApplyClassifierFreeGuidanceLogits`; and `ComputeSpeechLatencyMetrics` (TTFA and RTF). Building declarative IR components and production speech runners is tracked under `C8`.
 - **Verified in unit and real checkpoint tests (`tests/unit/speech_pipeline_test.cc`):**
   All 15/15 tests in `speech_pipeline_test` passed against the 8 archived TTS checkpoints on `/mnt/llm`.
 
@@ -1158,32 +1158,32 @@ Implemented M3.5 plan items for the `gpt-oss`, `mimo2` (MiMo-V2.6-Flash), `llama
 ## Vision towers and multimodal encoders: Qwen3-VL, Qwen3-Omni, Gemma 4, SigLIP, Llama 4, Pixtral, GLM-Vision and DeepSeek N-layout (2026-10-31, Spike 51)
 
 Implemented M3.5 plan item "Multimodal file inputs" (`docs/plan.md` lines 2211–2253; Spike 51; `docs/decisions.md` D-089, D-101, D-102) ([details](experiments/m35-vision-towers-and-multimodal-encoders/README.md)):
-- **Unified Vision Config & Grid Calculators (`src/model/vision_encoder.{h,cc}`):**
+- **Unified Vision Config & Grid Calculators (`tests/support/`):**
   Added `VisionFamily`, `VisionEncoderConfig`, `ParseVisionEncoderConfig`, `ComputeVisionPatchGrid`, and `ComputeVideoTimestampedGrid` covering Qwen3-VL / Clef, Qwen3-Omni (`deepstack_visual_indexes`), Gemma 4 (`gemma4_vision` 280-token pooling), Gemma 3 (`siglip_vision_model`), Llama 4 Scout (`pixel_shuffle_ratio = 0.5`), Mistral Small 4 (`pixtral`), GLM Vision (`glm5_next_vision`), and DeepSeek V4/V4.1 (`deepseek_v41_vision`), plus 2 fps video frame timestamp sampling.
-- **Patch Extraction, $2\times 2$ Spatial Merge, Interleaved M-RoPE, Bidirectional Span Masks & DeepSeek N-Layout (`src/model/vision_encoder.{h,cc}`):**
-  Added `ExtractImagePatches2x2`, `SpatialMerge2x2`, `BuildInterleavedMRoPE3D`, `BuildQwenMRopePositions`, `BuildGemmaBidirectionalSpanMask`, `PackDeepSeekNLayoutRowPairs`, and `InspectVisionCheckpoint`. Moving this reference implementation to `tests/support/` and building declarative IR components is tracked under Direction 1 (`C8`).
+- **Patch Extraction, $2\times 2$ Spatial Merge, Interleaved M-RoPE, Bidirectional Span Masks & DeepSeek N-Layout (`tests/support/`):**
+  Added `ExtractImagePatches2x2`, `SpatialMerge2x2`, `BuildInterleavedMRoPE3D`, `BuildQwenMRopePositions`, `BuildGemmaBidirectionalSpanMask`, `PackDeepSeekNLayoutRowPairs`, and `InspectVisionCheckpoint`. Building declarative IR components and production multimodal encoders is tracked under Direction 1 (`C8`).
 - **Verified in unit and real checkpoint tests (`tests/unit/vision_encoder_test.cc`):**
   All 9/9 tests in `vision_encoder_test` passed against both synthetic inputs and the archived multimodal checkpoints on `/mnt/llm`.
 
 ## EAGLE-3, DFlash/DFlash2, Gemma 4 assistant centroids and Muse-Glimmer drafter pipelines (2026-10-31, Spike 50)
 
 Implemented M3.5 drafter family inspection, tensor verification, and mathematical operator pipelines (`docs/m35-families.md` lines 241–306; Spike 50; `docs/decisions.md` D-089, D-107) ([details](experiments/m35-drafters-eagle3-dflash2-and-mtp/README.md)):
-- **Drafter Family Inspection & Tensor Verification (`src/model/drafter_pipeline.{h,cc}`):**
+- **Drafter Family Inspection & Tensor Verification (`tests/support/`):**
   Added `DrafterFamilyKind` (`kEagle3`, `kMistralEagle`, `kCohereEagle`, `kGemma4Assistant`, `kDFlash`, `kDFlash2`, `kDFlashLaguna`, `kMuseGlimmerAssistant`), `InspectDrafterConfig`, `InspectDrafterSafetensorsHeader`, and `InspectDrafterDirectory` verifying all 15 archived drafter checkpoints on `/mnt/llm`.
-- **EAGLE-3 Fusion, DFlash2 Markov Selector & Gemma 4 Masked Embedding Centroids (`src/model/drafter_pipeline.{h,cc}`):**
-  Added `ExecuteEagle3ConcatFc` and `EvaluateEagle3FeatureFusion` ($2 \times \text{hidden\_size}$ layer-0 attention input); `ExecuteDFlashHiddenContextFc` and `EvaluateDFlash2CandidateSelector` (low-rank Markov transition codebooks); `LoadMaskedEmbeddingCentroids`, `LookupMaskedEmbeddingCentroid`, and `EvaluateGemma4CentroidShortlist` (2048 centroids and 262,144-element `token_ordering` permutation); `MapDrafterToTargetVocab`; `ComputeMtpStageLogits`; and `VerifyDrafterTargetAlignment`. Moving this reference implementation to `tests/support/` and building declarative IR components is tracked under Direction 1 (`C8`).
+- **EAGLE-3 Fusion, DFlash2 Markov Selector & Gemma 4 Masked Embedding Centroids (`tests/support/`):**
+  Added `ExecuteEagle3ConcatFc` and `EvaluateEagle3FeatureFusion` ($2 \times \text{hidden\_size}$ layer-0 attention input); `ExecuteDFlashHiddenContextFc` and `EvaluateDFlash2CandidateSelector` (low-rank Markov transition codebooks); `LoadMaskedEmbeddingCentroids`, `LookupMaskedEmbeddingCentroid`, and `EvaluateGemma4CentroidShortlist` (2048 centroids and 262,144-element `token_ordering` permutation); `MapDrafterToTargetVocab`; `ComputeMtpStageLogits`; and `VerifyDrafterTargetAlignment`. Building declarative IR components and production drafter runners is tracked under Direction 1 (`C8`).
 - **Verified in unit and real checkpoint tests (`tests/unit/drafter_pipeline_test.cc`):**
   All 9/9 tests in `drafter_pipeline_test` passed, including inspection of all 15 archived drafter checkpoints and live centroid loading on `google/gemma-4-E2B-it-assistant`.
 
 ## Ming-Image-0.1-Design composition, MiniMax-H3 video grids and multi-request diffusion phase batching (2026-10-31, Spike 52)
 
 Implemented M3.5 plan item "Media generation routes: Ming-Image-0.1-Design, MiniMax-H3 video diffusion and multi-request phase cohort batching" (`docs/plan.md` lines 2288–2325; Spike 52; `docs/decisions.md` D-089, D-101, D-102, D-122) ([details](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md)):
-- **Ming-Image-0.1-Design Composition & Flow-Matching Schedule (`src/model/video_pipeline.{h,cc}`):**
+- **Ming-Image-0.1-Design Composition & Flow-Matching Schedule (`tests/support/`):**
   Added `MingImageCompositionInfo`, `InspectMingImageDirectory`, and `ComputeMingFlowMatchSchedule` ($\sigma_i = s t_i / (1 + (s - 1) t_i)$, shift $s = 6.0$) inspecting the 5-component `transformer`, `mllm` (`bailingmm_moe_v2_lite`, selected hidden state layers `[5, 12, 20]`), `connector`, `mlp`, `vae` (4-channel RGBA), and `scheduler` directories on `inclusionAI/Ming-Image-0.1-Design`.
-- **MiniMax-H3 Video & Audio VAE Config & Spatio-Temporal Grids (`src/model/video_pipeline.{h,cc}`):**
-  Added `MiniMaxH3ConfigInfo`, `InspectMiniMaxH3Directory`, and `ComputeMiniMaxH3LatentGrid` ($1 + (F - 1) / 4$ temporal, $16\times$ spatial, 40 Hz audio tokens, verifying 5s $512^2 \to 30,720$ and 15s $512^2 \to 92,160$ video tokens on `MiniMaxAI/MiniMax-H3`).
-- **Multi-Request Phase Cohort Batching & Non-Disruptive Cancellation (`src/model/video_pipeline.{h,cc}`):**
-  Added `InitializeRequestLatents` (per-request SplitMix64 / Box-Muller Gaussian latents) and `DiffusionPhaseCohort` (`GroupCompatiblePhaseRequests`, `CancelRequest`, `StepEuler`), verifying that cancelling request $A$ mid-flight leaves peer request $B$ producing bit-for-bit identical final latents to a solo run. Moving this reference implementation to `tests/support/` and building declarative IR components is tracked under Direction 1 (`C8`).
+- **MiniMax-H3 Video & Audio VAE Config & Spatio-Temporal Grids (`tests/support/`):**
+  Added `MiniMaxH3ConfigInfo`, `InspectMiniMaxH3Directory`, and `ComputeMiniMaxH3LatentGrid` ($1 + (F - 1) / 4$ temporal, $32\times$ spatial ($16\times$ VAE $\times 2\times$ patch), 40 Hz audio tokens, verifying 5s $512^2 \to 7,680$ and 15s $512^2 \to 23,040$ video tokens on `MiniMaxAI/MiniMax-H3`).
+- **Multi-Request Phase Cohort Batching & Non-Disruptive Cancellation (`tests/support/`):**
+  Added `InitializeRequestLatents` (per-request SplitMix64 / Box-Muller Gaussian latents) and `DiffusionPhaseCohort` (`GroupCompatiblePhaseRequests`, `CancelRequest`, `StepEuler`), verifying that cancelling request $A$ mid-flight leaves peer request $B$ producing bit-for-bit identical final latents to a solo run. Building declarative IR components and production video diffusion runners is tracked under Direction 1 (`C8`).
 - **Verified in unit and real checkpoint tests (`tests/unit/video_pipeline_test.cc`):**
   All 9/9 tests in `video_pipeline_test` passed against both synthetic inputs and the archived `inclusionAI/Ming-Image-0.1-Design` and `MiniMaxAI/MiniMax-H3` checkpoints on `/mnt/llm`.
 
@@ -1192,9 +1192,9 @@ Implemented M3.5 plan item "Media generation routes: Ming-Image-0.1-Design, Mini
 Implemented M3.5 plan item "Qualify Flare e7b8c01 pinned same-checkpoint comparator packages on /mnt/llm" (`docs/plan.md` lines 1376–1402; Spike 54; D-107, D-108, D-109, D-114, D-121) ([details](experiments/m35-flare-pinned-checkpoints-import/README.md)):
 - **ModelOpt Import & Multi-Part Pairing Enhancements (`src/import/readers/hf_quant.cc`):**
   Added recognition of `quant_method == "modelopt_fp4"`, filtered layer scheme registration to block-scaled formats in mixed precision (admitting unquantized/dense GGML and scalar layers without aborting), recognized scalar $\le 1$ element scale tensors as dense parameters in `ApplyQuantization`, and admitted compatible wildcard vs. resolved exclusion lists between `config.json` and `hf_quant_config.json`.
-- **LiLiCorr Drafter Pipeline & Dynamic 1D Convolution (`src/model/drafter_pipeline.{h,cc}`):**
+- **LiLiCorr Drafter Pipeline & Dynamic 1D Convolution (`tests/support/`):**
   Added `DrafterFamilyKind::kDFlashLiLiCorr` and LiLiCorr configuration parameters to `DrafterConfigInfo`, implemented `ExecuteLiLiCorrDynamicConv1d` ($K=2$ causal depthwise temporal convolution modulated by low-rank linear projection), and verified `LiLiCorrDraftModel` (179 tensors, dynamic convolution base kernels and projections, attention sink bias, and NVFP4 MLP linears).
-- **Nemotron-Bolt Hybrid Puzzle Architecture Inspector (`src/model/drafter_pipeline.{h,cc}`):**
+- **Nemotron-Bolt Hybrid Puzzle Architecture Inspector (`tests/support/`):**
   Added `InspectNemotronBoltPuzzleConfig` and `InspectNemotronBoltDirectory`, parsing `nemotron_h_omni` and `nemotron_h_puzzle` configurations and validating 88 hybrid layers (40 Mamba2, 40 LatentMoE, 8 Attention), `moe_latent_size = 1024`, and heterogeneous MoE `block_configs`.
 - **Verified in unit and live checkpoint qualification tests (`tests/unit/drafter_pipeline_test.cc`, `tests/unit/import_models_test.cc`):**
   All 13/13 tests in `drafter_pipeline_test` passed; `ImportSafetensorsModelsTest.FlareComparatorCheckpointsReadCleanly` in `import_models_test` passed against all four pinned Flare comparator checkpoints (`Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD`, `Qwen3.8-27B-NVFP4`, `NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB`, and `NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr`) and two M4 comparators on `/mnt/llm`.
@@ -1366,10 +1366,10 @@ Following independent cross-reviews of the M3.5 changes and the `fa0acbda` / `5b
   - Released `request.image` in `VideoJobStore::CompleteJob` / `FailJob` while charging `mp4_bytes` (`Force`) to `RequestMemory` until `DeleteJob` or `PruneExpiredLocked` (and any in-flight `GetContent` download completes), wired `DeleteJob` (`ch->gone = true`) into `DELETE /v1/videos/{id}` and `HandleVideoJobSubmit` to abort in-flight background video jobs, and set `ended = false` in `api_dispatch.cc` when a background video job holds the cohort request (`MediaParserRefusalsPeakPrechargeAndVideoCancellation`).
   - Updated `mcp_media` default port to `8114`, added configurable `--timeout` (`0` = unlimited, default `0`), and mapped video `duration_seconds` / `seconds`.
 - **`C7` (`[P1-9]` — Honest voice cloning and speech cache key completeness):**
-  - Removed fabricated PCM-modulo speaker embeddings and index-derived codec codes from `src/model/speech_pipeline.{h,cc}`, included `sample_rate` and `embedding_dim` in `SpeechVoiceCache` keys, cleared cached entries on `SetEncoders`, and defaulted reference codec extraction to 16 codebooks (`VoiceCacheClonedDeterministicAndCached`).
+  - Removed fabricated PCM-modulo speaker embeddings and index-derived codec codes from the speech reference helper (`tests/support/`), included `sample_rate` and `embedding_dim` in `SpeechVoiceCache` keys, cleared cached entries on `SetEncoders`, and defaulted reference codec extraction to 16 codebooks (`VoiceCacheClonedDeterministicAndCached`).
 - **`C8` (`[P1-6]`, `[P1-7]` — In Progress: Production `NodeBackend` route execution and speculative/scheduler/multimodal component wiring):**
   - Replaced compact `draft_logits_` with aligned, typed per-proposal `DraftProposalMeta` (`kPointMass` vs `kSampledDistribution`, `.token`, `.position`, `.logits_offset`, `.logits_count`) across all drafters in `Llm::Policy()` (`src/runtime/llm_execution.cc`) with pre-reserved, host-accounted `draft_logits_scratch_` (`sampling_scratch_bytes()`) and padded-head sampling scratch support (`MixedDrafterCascadePreservesTargetDistributionAcrossDeterministicAndSampledProposals`, `PaddedHeadModelSupportsNonGreedySamplingAndPreallocatesDraftLogitsScratch`).
-  - Wired `NodeBackend::GenerateImages` (`src/runtime/service_backend.cc`) to charge RGBA/PNG bytes to `RequestMemory`, pass `temp_output_dir` to `ImageModel::Run`, clean up temporary files, and encode the generated `width * height * 4` RGBA8 image buffer to PNG; removed the fabricated speech, transcription, video, and decision runners and stand-in components (`R1-N1`..`N4`, `R2-N1`..`N3`); building real declarative components and moving the reference pipelines in `src/model/` to `tests/support/` remains open.
+  - Wired `NodeBackend::GenerateImages` (`src/runtime/service_backend.cc`) to charge RGBA/PNG bytes to `RequestMemory`, pass `temp_output_dir` to `ImageModel::Run`, clean up temporary files, and encode the generated `width * height * 4` RGBA8 image buffer to PNG; removed the fabricated speech, transcription, video, and decision runners and stand-in components (`R1-N1`..`N4`, `R2-N1`..`N4`) and relocated the standalone CPU reference/config helpers for drafters, speech, video, vision, and embeddings to `tests/support/`; building real declarative mappings, IR components, and generic pipeline-kind runners verified against reference outputs on real weights remains open.
 - **`C9` (`[P1-8]`, `[Design-3]` — In Progress: Strict qualification assertions, confidence calibration, and support matrix alignment):**
   - Replaced silent skips and finiteness-only checks in `tests/unit/m35_format_and_kernel_qualification_test.cc` with `ASSERT_TRUE` and independent FP64 numerical reference verification (`20/20` passed), aligned [docs/model-support.md](model-support.md) and [docs/plan.md](plan.md) with actual verification status, and kept real-weight confidence calibration (`F4`/`H2`) and real-weight reference serving comparisons open.
 

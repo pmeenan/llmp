@@ -3,7 +3,6 @@
 
 # M3.5 Multi-Latent Attention, KDA, and Mamba2 Components Report
 
-- **Protocol SHA-256:** `c6b831c5a4e0451eec38a5f91c3fd2a826e678b8c5a4a5033797bd3dc5bba63e`
 - **Remote Host:** `spark-b` (NVIDIA DGX Spark, GB10, aarch64)
 
 ## 1. Summary of Changes

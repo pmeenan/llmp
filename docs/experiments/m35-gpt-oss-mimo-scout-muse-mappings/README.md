@@ -5,7 +5,6 @@
 
 ## Protocol Provenance
 - **Milestone:** M3.5 covering set architecture mapping completion
-- **Prospective Protocol SHA-256:** `87af6d7c2a84d4745edc3d908350aa27954b559f88195d1820175bbbb1d32a54`
 
 ## Summary & Objectives
 

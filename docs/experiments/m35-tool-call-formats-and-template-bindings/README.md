@@ -5,10 +5,6 @@
 
 This experiment report documents the design, implementation, and empirical verification of the M3.5 plan item **"M3.5 Tool-Call Formats and Template Hash Bindings"** (`m35-tool-call-formats-and-template-bindings`; Spike 39; `docs/plan.md` lines 1128–1204; `docs/flare-assessment.md` §5 & §11).
 
-## Prospective Protocol Reference
-
-- **Protocol SHA-256:** `f37dafff7c6f90ef7ceef6ed9c8cae5a590c3c7de3ee059685d8087ac4f5ebc2`
-
 ## Objective & Requirements
 
 Add declarative `ToolCallFormat` definitions and `ToolInterpreter` support for the M3.5 model families' tool-calling protocols (`GlmToolCalls`, `MistralToolCalls`, `HarmonyToolCalls`, `AtemToolCalls`, `KimiToolCalls`, and `QwenJsonToolCalls`), and register the verified chat-template SHA-256 digests in `ToolCallsForTemplate(std::string_view sha256)` (`src/chat/tool_calls.{h,cc}`) so interpreted and native chat templates bind to their exact tool-call grammars and opener spellings.

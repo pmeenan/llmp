@@ -3,7 +3,6 @@
 
 # M3.5 Nemotron-H Hybrid Mamba2 + Attention + MoE Mapping Report
 
-- **Protocol SHA-256:** `7934e60bdb241992433fa091274a804409742705cd4dafd7447c55935f33d7e9`
 - **Remote Host:** `spark-b` (NVIDIA DGX Spark, GB10, aarch64)
 
 ## 1. Summary of Changes

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "model/vision_encoder.h"
+#include "support/vision_encoder.h"
 
 #include <gtest/gtest.h>
 
@@ -236,6 +236,20 @@ TEST(VisionEncoderTest, ComputeVisionPatchGridCalculatesExactGrids) {
   EXPECT_EQ(grid_ds.merged_width, 20U);
   EXPECT_EQ(grid_ds.merged_height, 20U);
   EXPECT_EQ(grid_ds.token_count, 400U);
+
+  // Pixtral: row-break token at the end of each row except the last, plus 1 image-end token
+  VisionEncoderConfig pixtral_cfg;
+  pixtral_cfg.family = VisionFamily::kPixtral;
+  pixtral_cfg.patch_size = 14;
+  pixtral_cfg.spatial_merge_size = 1;
+
+  auto grid_pix = ComputeVisionPatchGrid(pixtral_cfg, 140, 70);
+  // 10 cols x 5 rows -> 50 patch tokens + 4 row-break tokens + 1 image-end token = 55 tokens
+  EXPECT_EQ(grid_pix.patch_width, 10U);
+  EXPECT_EQ(grid_pix.patch_height, 5U);
+  EXPECT_EQ(grid_pix.row_break_tokens, 4U);
+  EXPECT_EQ(grid_pix.image_end_tokens, 1U);
+  EXPECT_EQ(grid_pix.token_count, 55U);
 }
 
 TEST(VisionEncoderTest, ComputeVideoTimestampedGridCalculatesVideoTokensAndTimestamps) {
@@ -339,36 +353,60 @@ TEST(VisionEncoderTest, BuildInterleavedMRoPE3DAndPositionsProduceExactTracks) {
   const std::vector<std::uint32_t> sections = {24, 20, 20};
   const std::uint32_t temporal_id = 7;
 
-  auto interleaved = BuildInterleavedMRoPE3D(grid, sections, temporal_id);
+  // 1. Interleaved MRoPE3D: d % 3 == 0 -> t, d % 3 == 1 -> h, d % 3 == 2 -> w
+  auto interleaved = BuildInterleavedMRoPE3D(grid, sections, temporal_id, /*start_position=*/10);
   ASSERT_EQ(interleaved.size(), 4U * 64U);
 
-  // Check token 0 (row 0, col 0)
-  for (std::size_t d = 0; d < 24; ++d) EXPECT_EQ(interleaved[d], 7U);
-  for (std::size_t d = 24; d < 44; ++d) EXPECT_EQ(interleaved[d], 0U);
-  for (std::size_t d = 44; d < 64; ++d) EXPECT_EQ(interleaved[d], 0U);
+  // Check token 0 (row 0, col 0): t=17, h=10, w=10
+  for (std::size_t d = 0; d < 60; ++d) {
+    const std::uint32_t expected = (d % 3 == 0) ? 17U : 10U;
+    EXPECT_EQ(interleaved[d], expected) << "d=" << d;
+  }
+  // Remaining 4 temporal slots after h/w sections (20 each) are exhausted:
+  for (std::size_t d = 60; d < 64; ++d) {
+    EXPECT_EQ(interleaved[d], 17U) << "d=" << d;
+  }
 
-  // Check token 3 (row 1, col 1) -> offset 3 * 64 = 192
+  // Check token 1 (row 0, col 1) -> offset 1 * 64 = 64: t=17, h=10, w=11
+  const std::size_t t1_offset = 1 * 64;
+  for (std::size_t d = 0; d < 60; ++d) {
+    const std::uint32_t expected = (d % 3 == 0) ? 17U : ((d % 3 == 1) ? 10U : 11U);
+    EXPECT_EQ(interleaved[t1_offset + d], expected) << "d=" << d;
+  }
+
+  // Check token 3 (row 1, col 1) -> offset 3 * 64 = 192: t=17, h=11, w=11
   const std::size_t t3_offset = 3 * 64;
-  for (std::size_t d = 0; d < 24; ++d) EXPECT_EQ(interleaved[t3_offset + d], 7U);
-  for (std::size_t d = 24; d < 44; ++d) EXPECT_EQ(interleaved[t3_offset + d], 1U);
-  for (std::size_t d = 44; d < 64; ++d) EXPECT_EQ(interleaved[t3_offset + d], 1U);
+  for (std::size_t d = 0; d < 60; ++d) {
+    const std::uint32_t expected = (d % 3 == 0) ? 17U : 11U;
+    EXPECT_EQ(interleaved[t3_offset + d], expected) << "d=" << d;
+  }
 
-  // Check standard 3-track output
-  auto positions = BuildQwenMRopePositions(grid, temporal_id);
+  // 2. Sectioned MRoPE3D: contiguous [t_sec, h_sec, w_sec]
+  auto sectioned = BuildSectionedMRoPE3D(grid, sections, temporal_id, /*start_position=*/0);
+  ASSERT_EQ(sectioned.size(), 4U * 64U);
+  for (std::size_t d = 0; d < 24; ++d) EXPECT_EQ(sectioned[d], 7U);
+  for (std::size_t d = 24; d < 44; ++d) EXPECT_EQ(sectioned[d], 0U);
+  for (std::size_t d = 44; d < 64; ++d) EXPECT_EQ(sectioned[d], 0U);
+  for (std::size_t d = 0; d < 24; ++d) EXPECT_EQ(sectioned[t3_offset + d], 7U);
+  for (std::size_t d = 24; d < 44; ++d) EXPECT_EQ(sectioned[t3_offset + d], 1U);
+  for (std::size_t d = 44; d < 64; ++d) EXPECT_EQ(sectioned[t3_offset + d], 1U);
+
+  // 3. Check standard 3-track output with start_position offset
+  auto positions = BuildQwenMRopePositions(grid, temporal_id, /*start_position=*/5);
   ASSERT_EQ(positions.size(), 3U * 4U);
 
-  // Track 0 (temporal): all 7
-  for (std::size_t i = 0; i < 4; ++i) EXPECT_EQ(positions[0 * 4 + i], 7U);
-  // Track 1 (height): {0, 0, 1, 1}
-  EXPECT_EQ(positions[1 * 4 + 0], 0U);
-  EXPECT_EQ(positions[1 * 4 + 1], 0U);
-  EXPECT_EQ(positions[1 * 4 + 2], 1U);
-  EXPECT_EQ(positions[1 * 4 + 3], 1U);
-  // Track 2 (width): {0, 1, 0, 1}
-  EXPECT_EQ(positions[2 * 4 + 0], 0U);
-  EXPECT_EQ(positions[2 * 4 + 1], 1U);
-  EXPECT_EQ(positions[2 * 4 + 2], 0U);
-  EXPECT_EQ(positions[2 * 4 + 3], 1U);
+  // Track 0 (temporal): all 5 + 7 = 12
+  for (std::size_t i = 0; i < 4; ++i) EXPECT_EQ(positions[0 * 4 + i], 12U);
+  // Track 1 (height): {5, 5, 6, 6}
+  EXPECT_EQ(positions[1 * 4 + 0], 5U);
+  EXPECT_EQ(positions[1 * 4 + 1], 5U);
+  EXPECT_EQ(positions[1 * 4 + 2], 6U);
+  EXPECT_EQ(positions[1 * 4 + 3], 6U);
+  // Track 2 (width): {5, 6, 5, 6}
+  EXPECT_EQ(positions[2 * 4 + 0], 5U);
+  EXPECT_EQ(positions[2 * 4 + 1], 6U);
+  EXPECT_EQ(positions[2 * 4 + 2], 5U);
+  EXPECT_EQ(positions[2 * 4 + 3], 6U);
 }
 
 TEST(VisionEncoderTest, BuildGemmaBidirectionalSpanMaskCreatesSpanBidirectionalMask) {
@@ -393,6 +431,17 @@ TEST(VisionEncoderTest, BuildGemmaBidirectionalSpanMaskCreatesSpanBidirectionalM
   for (std::size_t j = 0; j <= 6; ++j) {
     EXPECT_EQ(mask[6 * total_seq_len + j], 1U);
   }
+
+  // Strict sliding window: i - j < sliding_window allows sliding_window tokens [i - W + 1, i]
+  auto sw_mask = BuildGemmaBidirectionalSpanMask(total_seq_len, image_spans, /*sliding_window=*/3);
+  // For i = 6, dist = 6 - j < 3 -> j in {4, 5, 6} allowed, j <= 3 masked (0)
+  EXPECT_EQ(sw_mask[6 * total_seq_len + 3], 0U);
+  EXPECT_EQ(sw_mask[6 * total_seq_len + 4], 1U);
+  EXPECT_EQ(sw_mask[6 * total_seq_len + 5], 1U);
+  EXPECT_EQ(sw_mask[6 * total_seq_len + 6], 1U);
+  // Within the same image span [2, 5), bidirectional attention overrides sliding window
+  EXPECT_EQ(sw_mask[2 * total_seq_len + 4], 1U);
+  EXPECT_EQ(sw_mask[4 * total_seq_len + 2], 1U);
 }
 
 TEST(VisionEncoderTest, PackDeepSeekNLayoutRowPairsProducesBijectivePermutation) {

@@ -8,10 +8,6 @@ This experiment report documents the design, implementation, and empirical verif
 2. **GLM-4.7-Flash** (`deepseek2`, `unsloth/GLM-4.7-Flash-GGUF@0d32489ecb9db6d2a4fc93bd27ef01519f95474d`)
 3. **Mistral Small 4 119B-2603** (`mistral4`, `unsloth/Mistral-Small-4-119B-2603-GGUF@bd93c721735aa32c035c0f19e738cb3371fd56ff` and `turboderp/Mistral-Small-4-119B-2603-exl3@0c2fc726b6be9359236c75eed71eda97ddc2a156`)
 
-## Prospective Protocol Reference
-
-- **Protocol SHA-256:** `8554f06329bc6787b4b9f1e8da99743322c3885906aec63c5a46efac41f19929`
-
 ## Component Extensions
 
 ### 1. `attention.kda` (`src/components/kda.cc`)

@@ -150,19 +150,19 @@ are recorded separately as they complete.
 | [Gemma 4 26B-A4B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_M and [31B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_XL | target, with its assistant as drafter | Served (M3.5, bounded; on the shared engine since M3.6, with the assistant): optimized recipe at context 8,192 and four slots; scalar route beyond | not verified; bounded controls only (below) |
 | [Gemma 4 assistants](#gemma-4-26b-a4b-and-31b) for 26B-A4B and 31B (Q8_0) | drafter | Served (M3.6, on the shared engine), with its target | not verified; the 31B screen's transactions byte-exact (below) |
 | [Llama 3.2 1B Instruct](#llama-32-1b-instruct) Q8_0 and Q4_K_M | target | Served (M3.5, on the shared engine) | paged-correct; decode faster than llama.cpp v0.6.0 (below) |
-| [Phi-3.5-mini-instruct](#phi-35-mini-instruct) Q8_0 | target | Spec & Importer Only (M3.5; serving and reference comparison open) | not verified (LongRoPE, fused QKV, gate-up SwiGLU) |
-| [Command-R 7B](#command-r-7b) Q8_0 | target | Spec & Importer Only (M3.5; serving and reference comparison open) | not verified (LayerNorm, parallel attention+FFN, logit scale, NoPE globals) |
-| [Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q1_0 | target | Spec & Importer Only (M3.5; serving and reference comparison open) | not verified (1-bit Q1_0 on Qwen3.5, with Q4_1 DSpark drafter) |
-| [Ternary-Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q2_0 & PQ2_0 | target | Spec & Importer Only (M3.5; reference comparison open) | not verified (2-bit `kPq2_0` on Qwen3.5, with Q4_1 DSpark drafter; rotated Hadamard Bonsai-2 variants `prism.hadamard.*` refused) |
+| [Phi-3.5-mini-instruct](#phi-35-mini-instruct) Q8_0 | target | Spec & Importer qualified (graph builds; not yet reference-qualified or approved in approvals.cc) | not verified (LongRoPE, fused QKV, gate-up SwiGLU) |
+| [Command-R 7B](#command-r-7b) (`c4ai-command-r-v01` / `Command-R-7B`) Q8_0 | target | Spec & Importer qualified (graph builds; not yet reference-qualified or approved in approvals.cc) | not verified (LayerNorm, parallel attention+FFN, logit scale, NoPE globals) |
+| [Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q1_0 | target | Spec & Importer qualified (graph builds; not yet reference-qualified or approved in approvals.cc) | not verified (1-bit Q1_0 on Qwen3.5, with Q4_1 DSpark drafter) |
+| [Ternary-Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q2_0 & PQ2_0 | target | Spec & Importer qualified (graph builds; not yet reference-qualified or approved in approvals.cc) | not verified (2-bit `kPq2_0` on Qwen3.5, with Q4_1 DSpark drafter; rotated Hadamard Bonsai-2 variants `prism.hadamard.*` refused) |
 | [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (9B, 27B, 35B-A3B, Ornith-1.5-27B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, safetensors, MLX affine, and EXL3 | import-only (hybrid linear attention schedule `lllf`, 3D expert tensors) |
 | [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, NVFP4, MLX 4-bit, and EXL3 | import-only (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
 | [Kimi Linear, GLM-4.7/5.1 & Mistral Small 4](#kimi-linear-glm-47-and-mistral-small-4) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF and EXL3 | import-only (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
 | [Frontier Models (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)](#frontier-architectures-gpt-oss-mimo-2-llama-4-scout-muse-glimmer) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, MXFP4, safetensors, and EXL3 | import-only (swiglu_oai, separate output gate, expert/router bias) |
 | [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Importer & Decode Kernel Only (M3.5; reference comparison open) | import-only (4-bit/8-bit groupwise affine & symmetric, static `g_idx`) |
-| [Drafter Pipeline Families](#drafter-pipeline-families) (EAGLE-3, DFlash/2/Laguna, MTP, Assistants) | drafter | Helper & Header Inspection Only (M3.5; declarative components and serving open) | unsupported (speculative token verification, feature fusion, Markov codebooks) |
-| [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) | encoder / composition | Helper & Header Inspection Only (M3.5; declarative components and serving open) | unsupported ($2\times 2$ spatial merge, Conformer 128-mel audio, mean pooling) |
-| [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (Clef, Clef-flash, Clef-omni) | decision target | Helper & Route Only (M3.5; declarative components and `Server::Start` loading open) | unsupported (125M joint schema head, ragged multi-request batching) |
-| [Media Generation & Speech Models](#media-generation-and-speech-models) (Ming-Image, MiniMax-H3, Breeze-TTS-2, Kokoro, Qwen3-TTS) | generation / speech / MCP | Helper & Route Only (M3.5; declarative components and `Server::Start` runners open) | unsupported (flow-matching DiT, 4-channel RGBA, spatio-temporal VAE, 1-frame priority speech streaming, MCP stdio) |
+| [Drafter Pipeline Families](#drafter-pipeline-families) (`EAGLE-3`, `DFlash2`, `LiLiCorr`, MTP, Assistants) | drafter | Test-support config/reference helpers only (tests/support/); not reachable from production serving (C8 open) | unsupported (speculative token verification, feature fusion, Markov codebooks) |
+| [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) (`EmbeddingGemma-2`) | encoder / composition | Test-support config/reference helpers only (tests/support/); not reachable from production serving (C8 open) | unsupported ($2\times 2$ spatial merge, Conformer 128-mel audio, mean pooling) |
+| [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (`Clef`, `Clef-flash`, `Clef-omni`) | decision target | Test-bound reference helpers only (src/model/clef_pipeline.{h,cc}); not reachable from production serving (C8 open) | unsupported (125M joint schema head, ragged multi-request batching) |
+| [Media Generation & Speech Models](#media-generation-and-speech-models) (`Ming-Image`, `MiniMax-H3`, `LTX-2.5`, `Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`) | generation / speech / MCP | Test-support config/reference helpers only (tests/support/); not reachable from production serving (C8 open) | unsupported (flow-matching DiT, 4-channel RGBA, spatio-temporal VAE, 1-frame priority speech streaming, MCP stdio) |
 | [Qwen2.5-0.5B-Instruct FP16](#m2-fixtures) | target | Served (M3.5, on the shared engine) | paged-correct |
 | [Qwen2.5-0.5B-Instruct EXL3](#m2-fixtures) 4.0 and 4.5 bpw | target | Served (M3.5, on the shared engine) | paged-correct |
 
@@ -195,38 +195,41 @@ Nemotron-H, Kimi Linear, GLM-4.7, MiMo-2, Frontier Models, AWQ/GPTQ) and
 Ming-Image have declarative mappings in `src/spec/mappings/`, artifact
 normalization in `src/import/`, and isolated component execution / GGML lowering
 verified in unit tests (`components_catalog_gpu_test.cc`,
-`m35_format_and_kernel_qualification_test.cc`), while the media/decision/drafter
-breadth families (`Clef`, `MiniMax-H3`, `Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`,
-`EmbeddingGemma 2`) currently have standalone helper/inspection code in `src/model/`
-with declarative component mappings open (`C8`); none of these breadth families
-are yet served or verified against real-weight reference outputs in `llmp-runtime`:
+`m35_format_and_kernel_qualification_test.cc`), while the media/decision/drafter/embedding
+breadth families (`EAGLE-3`, `DFlash2`, `LiLiCorr`, `Clef`, `MiniMax-H3`, `LTX-2.5`,
+`Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`, `EmbeddingGemma-2`) have test-support config/reference
+helpers in `tests/support/` (and `src/model/clef_pipeline.{h,cc}` for test-bound `SetClefDecisionHead`) that are not reachable from production serving (`C8` open);
+none of these breadth families are yet served or verified against real-weight reference
+outputs in `llmp-runtime`:
 
 - **Image generation (`/v1/images/*`, `/sdapi/v1/*`, chat image routes):** `NodeBackend::GenerateImages`
   executes `ImageModel::Run` (`Qwen-Image-2.1`) end-to-end (`n = 1`, non-edit) via `temp_output_dir` and
   encodes the generated `width * height * 4` RGBA8 image buffer to PNG; `/v1/images/edits`, `/sdapi/v1/img2img`, and `n > 1` are explicitly refused (`400`) until edit/batch diffusion execution is wired.
 - **Decision models (`/v1/systemone`):** `NodeBackend::Decide` executes
-  `model::EncodeClefRecord`, `Llm::ScorePrompt`, and `model::EvaluateClefJointHead` when a
-  `Llm::ClefDecisionHead` is explicitly bound, and refuses ordinary LLMs or models without a
-  bound decision head (`400 / invalid_model_type`); automatic `Server::Start` loading of
-  decision models from `[models]` remains open (`C8`).
+  `model::EncodeClefRecord`, `Llm::ScorePrompt`, and `model::EvaluateClefJointHead` only when a
+  `Llm::ClefDecisionHead` is explicitly bound in tests, and refuses ordinary LLMs or models without a
+  bound decision head (`400 / invalid_model_type`) in production; `Server::Make` does not register
+  `kDecision` runners (`C8` open).
 - **Speech, transcription, and video routes (`/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/videos`):**
-  `NodeBackend` executes bound `Served` pipeline callbacks (`speech_synthesizer`,
-  `audio_transcriber`, `video_generator`) and refuses models without a bound pipeline
-  (`400 / invalid_model_type`); `Server::Make` currently registers only `PipelineKind::kLlm`
-  and `PipelineKind::kImage`, refusing `kSpeech`, `kVideo`, `kDecision`, and `kEmbedding` until
-  real component-engine runners exist (`C8`).
+  `NodeBackend` executes bound `Served` pipeline callbacks (`Served::speech_synthesizer()`,
+  `Served::audio_transcriber()`, `Served::video_generator()`) and refuses models without a bound pipeline
+  (`400 / invalid_model_type`); `Server::Make` registers only `PipelineKind::kLlm`
+  and `PipelineKind::kImage`, never `kSpeech`, `kVideo`, `kDecision`, or `kEmbedding` (`C8` open).
 - **Multimodal chat intake (`/v1/chat/completions`):** `InspectAndValidateChatMedia`
   validates inline image, audio, and video headers, dimensions, and context token
-  budgets, and `chat::ProjectContent` refuses multimodal content parts on text-only
-  models (`400`) until multimodal encoder components and embedding injection are wired (`C8`).
+  budgets, and chat media parts (`image_url`, `input_audio`, `video_url`) are refused
+  with `400` until vision/audio encoder components and embedding injection are wired (`C8` open).
 
 Similarly, production speculative serving in `llmp-runtime` uses `VerifyDraft` and
-`SampleDraft` with validated drafter models (such as DSpark and Qwen3.8 MTP), while
-sampled draft verification (`VerifySampledDraft`), confidence-budgeted verification
-(`AdmitDraftsByConfidence`, `min_draft_confidence`), history-copy drafting
-(`ProposeHistoryCopyDrafts`), advanced drafter families (EAGLE-3, DFlash, Laguna), and
-multimodal perception stages (vision/audio encoders) remain under active bring-up and
-benchmark qualification (`C8`).
+`SampleDraft` with validated drafter models (such as DSpark and Qwen3.8 MTP);
+host-mediated sampled draft verification (`VerifySampledDraft`), confidence-budgeted
+verification (`AdmitDraftsByConfidence`, `ChooseConfidenceVerifyRows`, `min_draft_confidence`),
+and history-copy drafting (`ProposeHistoryCopyDrafts`) are wired in `Llm::Policy()` for
+correctness (while device-native sampled verification without per-pass D2H readback and
+GB10 calibration/speed benchmarks remain open), and EXL3 half-bit support compiles the 3
+upstream ExLlamaV3 `mul1` K=1..3 half-bit rates (`1.5, 2.5, 3.5` bpw) on GPU with CPU
+reference fallback (`ReconstructionTuning` uses tuned facts for `kMcg` while preserving
+packed GEMM priority on unmeasured shapes).
 
 Native Gemma 2 and Gemma 3 text imports also accept explicit HF query-scale
 metadata, including the 27B scalar values, through the shared components. Gemma
@@ -1352,9 +1355,9 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
 - **Checkpoint:** `bartowski/Phi-3.5-mini-instruct-GGUF@6d70da17`,
   `Phi-3.5-mini-instruct-Q8_0.gguf` (4,061,643,840 bytes).
 - **Tokenizer:** Llama 2 32K SentencePiece from GGUF.
-- **Status (`Spec & Importer Only`):** Tested through `import::ReadGguf` -> `import::Normalize` ->
+- **Status (`Spec & Importer qualified (graph builds; not yet reference-qualified or approved in approvals.cc)`):** Tested through `import::ReadGguf` -> `import::Normalize` ->
   `components::ValidateSpec` -> `components::StageLayout` -> `components::BuildStep`; real-weight
-  reference output comparisons remain open
+  reference output comparisons and `approvals.cc` admission remain open
   ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)). Real
   checkpoints omit `rope.scaling.type = "longrope"` and are recognized via
   `rope_factors_short.weight` with `original_context_length` and `attn_factor`.
@@ -1367,9 +1370,9 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
 - **Checkpoint:** `bartowski/c4ai-command-r7b-12-2024-GGUF@bfc7a934`,
   `c4ai-command-r7b-12-2024-Q8_0.gguf` (8,007,178,816 bytes).
 - **Tokenizer:** Cohere2 BPE (256,000 vocab).
-- **Status (`Spec & Importer Only`):** Tested through `import::ReadGguf` -> `import::Normalize` ->
+- **Status (`Spec & Importer qualified (graph builds; not yet reference-qualified or approved in approvals.cc)`):** Tested through `import::ReadGguf` -> `import::Normalize` ->
   `components::ValidateSpec` -> `components::StageLayout` -> `components::BuildStep`; real-weight
-  reference output comparisons remain open
+  reference output comparisons and `approvals.cc` admission remain open
   ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)).
 
 ## Bonsai-27B and Ternary-Bonsai-27B
@@ -1383,9 +1386,8 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   - `prism-ml/Ternary-Bonsai-27B-gguf@86e89f34`, `Ternary-Bonsai-27B-Q2_0.gguf` (type 42 disambiguated to `kPq2_0`) and `Ternary-Bonsai-27B-PQ2_0.gguf` (type 142 `kPq2_0`, unrotated, no `prism.hadamard.*` metadata)
     (2-bit `kPq2_0`, 128 values per 34-byte block: 2 bytes leading FP16 scale + 32 bytes
     sequential 2-bit codes `(q - 1) * d`) and drafter `Ternary-Bonsai-27B-dspark-Q4_1.gguf` (`dspark`).
-- **Status:** `Bonsai-27B-Q1_0`, `Ternary-Bonsai-27B-Q2_0`, and `Ternary-Bonsai-27B-PQ2_0` pass
-  `ReadGguf`, `Normalize`, `ValidateSpec`, `StageLayout`, and `BuildStep` (with real-weight
-  reference output comparisons open)
+- **Status (`Spec & Importer qualified (graph builds; not yet reference-qualified or approved in approvals.cc)`):** `Bonsai-27B-Q1_0`, `Ternary-Bonsai-27B-Q2_0`, and `Ternary-Bonsai-27B-PQ2_0` pass
+  `ReadGguf`, `Normalize`, `ValidateSpec`, `StageLayout`, and `BuildStep` (not yet reference-qualified or approved in `approvals.cc`)
   ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)).
 - **Refused Rotated Variants:** Rotated Hadamard Bonsai-2 checkpoints carrying `prism.hadamard.*`
   metadata (`Ternary-Bonsai-2-27B-PQ2_0.gguf`, `Ternary-Bonsai-2-27B-PTQ1_0.gguf`) require
@@ -1531,15 +1533,14 @@ policy recorded. No broad speed parity claim follows from the batching gain.
 
 ## Drafter Pipeline Families
 
-- **Families:** `kEagle3`, `kMistralEagle`, `kCohereEagle`, `kGemma4Assistant`, `kDFlash`,
-  `kDFlash2`, `kDFlashLaguna`, `kMuseGlimmerAssistant`.
-- **Checkpoints:** All 15 archived drafter checkpoints on `/mnt/llm`
-  (`src/model/drafter_pipeline.{h,cc}`).
-- **Status (`Helper & Header Inspection Only`):** Standalone config parsing, tensor header inspection, and
-  synthetic operator helpers (`src/model/drafter_pipeline.{h,cc}`; component conversion open under `C8`)
+- **Families:** `EAGLE-3` (`kEagle3`, `kMistralEagle`, `kCohereEagle`), `kGemma4Assistant`,
+  `DFlash` / `DFlash2` (`kDFlash`, `kDFlash2`, `kDFlashLaguna`), `LiLiCorr`, `kMuseGlimmerAssistant`.
+- **Checkpoints:** All 15 archived drafter checkpoints on `/mnt/llm`.
+- **Status (`Test-support config/reference helpers only (tests/support/); not reachable from production serving (C8 open)`):**
+  Standalone config parsing, tensor header inspection, and CPU reference helpers in `tests/support/`
   ([drafters report](experiments/m35-drafters-eagle3-dflash2-and-mtp/README.md));
   MTP and DSpark/block drafters run in production `Llm` cascades (`src/runtime/llm_execution.cc`).
-  Includes helper math for EAGLE-3 feature concatenation/fusion, DFlash2 low-rank Markov transition
+  Includes test-support helper math for EAGLE-3 feature concatenation/fusion, DFlash2 low-rank Markov transition
   codebooks, Gemma 4 masked embedding centroid shortlist (2048 centroids, 262,144-element
   token ordering), LiLiCorr dynamic 1D convolution, and MTP stage validation.
 
@@ -1548,11 +1549,12 @@ policy recorded. No broad speed parity claim follows from the batching gain.
 - **Encoders:** `Qwen3-VL`, `Gemma 4 Vision & Audio Conformer` (`Gemma 4 E4B-it` audio
   carrier at 16 kHz / 128 mels / 30 s windows, `/v1/audio/transcriptions`), `SigLIP`,
   `Llama 4 Tiles`, `Pixtral`, `DeepSeek V4 Vision-Exp` (N-layout), `Qwen3-Omni`, and
-  `google/embeddinggemma-2`.
-- **Status (`Helper & Header Inspection Only`, `C8` open):** Standalone grid calculators, patch extraction,
-  and embedding projection helpers in `src/model/vision_encoder.{h,cc}` and `src/model/embedding_pipeline.{h,cc}`,
-  with chat media header/budget intake wired on `/v1/chat/completions`; declarative IR components and live
-  encoder-embedding injection into `Llm` prefill steps remain open under `C8`
+  `EmbeddingGemma-2` (`google/embeddinggemma-2`).
+- **Status (`Test-support config/reference helpers only (tests/support/); not reachable from production serving (C8 open)`):**
+  Standalone grid calculators, patch extraction, and embedding projection helpers in `tests/support/`,
+  with chat media header/budget intake wired on `/v1/chat/completions` while chat media parts
+  (`image_url`, `input_audio`, `video_url`) are refused with `400` until vision/audio encoder
+  components and live embedding injection are wired under `C8`
   ([vision report](experiments/m35-vision-towers-and-multimodal-encoders/README.md),
   [audio report](experiments/m35-audio-intake-and-windowing/README.md),
   [EmbeddingGemma report](experiments/m35-embeddinggemma2-assessment/README.md)).
@@ -1560,11 +1562,11 @@ policy recorded. No broad speed parity claim follows from the batching gain.
 ## Decision Models over Jev /v1/systemone
 
 - **Models:** `Cloudflare/clef`, `Cloudflare/clef-flash`, `Cloudflare/clef-omni`.
-- **Status (`Helper & Route Only`, `C8` open):** Standalone prompt/span encoding, joint schema head
-  evaluation (`EvaluateClefJointHead`), and ragged multi-request batching helpers in `src/model/clef_pipeline.{h,cc}`;
-  `NodeBackend::Decide` executes bound `Llm::ClefDecisionHead` models (with explicit `extract_hidden_states`
-  and `RequestMemory` charging) and refuses ordinary LLMs without a decision head (`400 / invalid_model_type`),
-  while declarative decision components and `Server::Start` loading from `[models]` remain open under `C8`
+- **Status (`Test-bound reference helpers only (src/model/clef_pipeline.{h,cc}); not reachable from production serving (C8 open)`):**
+  Prompt/span encoding, joint schema head evaluation (`EvaluateClefJointHead`), and ragged multi-request
+  batching reference helpers live in `src/model/clef_pipeline.{h,cc}` (invoked only when `SetClefDecisionHead` is bound in tests); `/v1/systemone` (`NodeBackend::Decide`) refuses
+  requests with `400 / invalid_model_type` in production (`Server::Make` does not register `kDecision`
+  runners; `C8` open)
   ([clef report](experiments/m35-clef-decision-head-and-execution/README.md),
   [Jev API report](experiments/m35-jev-systemone-api/README.md)).
 
@@ -1580,18 +1582,20 @@ policy recorded. No broad speed parity claim follows from the batching gain.
     tested on synthetic fixtures while real-weight reference image comparisons remain open
     ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
     [WebUI report](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md)).
-  - `MiniMax-H3`: Standalone spatio-temporal grid calculator (`src/model/video_pipeline.{h,cc}`) and `/v1/videos`
+  - `MiniMax-H3` & `LTX-2.5` (`Test-support config/reference helpers only (tests/support/); not reachable from production serving (C8 open)`):
+    Standalone spatio-temporal grid calculator (`tests/support/`) and `/v1/videos`
     async job lifecycle (`VideoJobStore` with `RequestMemory` MP4 accounting and cancellation on `DELETE`);
     `NodeBackend::GenerateVideo` executes bound `Served::video_generator()` callbacks and refuses
-    unbound models (declarative video components and `Server::Start` video runner registration open under `C8`)
+    unbound models with `400` (`Server::Make` does not register `kVideo` runners; `C8` open)
     ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
     [routes report](experiments/m35-media-generation-routes/README.md)).
-  - Text-to-Speech & Transcriptions: `Breeze-TTS-2`, `Kokoro-82M` (rule-based English G2P + safe PyTorch
+  - Text-to-Speech & Transcriptions (`Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`: `Test-support config/reference helpers only (tests/support/); not reachable from production serving (C8 open)`):
+    `Breeze-TTS-2`, `Kokoro-82M` (test-support English phoneme rule table (not misaki) + safe PyTorch
     zip/pickle reader), `Qwen3-TTS-12Hz` (`/v1/audio/speech` with 1-frame priority chunk schedule
-    and speaker cache), and `/v1/audio/transcriptions` have standalone helpers (`src/model/speech_pipeline.{h,cc}`)
+    and speaker cache), and `/v1/audio/transcriptions` have standalone helpers in `tests/support/`
     and HTTP routes; `NodeBackend::SynthesizeSpeech` and `TranscribeAudio` execute bound
     `Served::speech_synthesizer()` and `Served::audio_transcriber()` callbacks and refuse unbound
-    models (declarative speech/transcription components and `Server::Start` runner registration open under `C8`)
+    models with `400` (`Server::Make` does not register `kSpeech` runners; `C8` open)
     ([speech report](experiments/m35-speech-tts-pipelines/README.md)).
   - MCP Media Server: `llmp mcp-media` exposing image/speech/video tools over stdio JSON-RPC 2.0
     ([MCP report](experiments/m35-mcp-media-server/README.md)).

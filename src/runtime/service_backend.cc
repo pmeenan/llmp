@@ -7,6 +7,9 @@
 #include <random>
 #include <thread>
 
+#include "base/json.h"
+#include "base/media.h"
+
 namespace llmp::runtime::service_detail {
 namespace {
 constexpr auto kDrainPoll = std::chrono::milliseconds(20);
@@ -580,6 +583,11 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
                          (sizeof(std::pair<std::string, std::string>) +
                           sizeof(std::pair<std::string_view, std::string_view>) +
                           sizeof(std::pair<std::uint32_t, std::uint32_t>) + sizeof(std::string));
+      if (q.criteria) {
+        prep_spec_bytes += base::json::ParseWorkingBytes(*q.criteria) + 2 * q.criteria->size() + 64;
+        max_temp_str_bytes =
+            std::max<std::uint64_t>(max_temp_str_bytes, 2 * q.criteria->size() + 128);
+      }
       for (std::size_t i = 0; i < q.options.size(); ++i) {
         const std::string& opt = q.options[i];
         const std::size_t desc_len =
@@ -620,25 +628,75 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
 
     if (q.type == api::SystemOneQuestionType::kNoul) {
       spec.type = model::ClefQuestionType::kNoul;
-      const std::optional<std::string_view> true_crit =
-          (q.criteria && !q.criteria->empty()) ? std::optional<std::string_view>(*q.criteria)
-                                               : std::nullopt;
-      const std::optional<std::string_view> false_crit =
+      std::optional<base::json::Document> criteria_doc;
+      std::optional<std::string_view> true_crit = (q.criteria && !q.criteria->empty())
+                                                      ? std::optional<std::string_view>(*q.criteria)
+                                                      : std::nullopt;
+      std::optional<std::string_view> false_crit =
           (q.false_criteria && !q.false_criteria->empty())
               ? std::optional<std::string_view>(*q.false_criteria)
               : std::nullopt;
+      if (q.criteria && !q.criteria->empty() && q.criteria->front() == '{') {
+        if (auto parsed = base::json::Parse(*q.criteria); parsed && parsed->root().is_object()) {
+          criteria_doc = std::move(*parsed);
+          const auto obj = criteria_doc->root();
+          true_crit = std::nullopt;
+          if (auto t_val = obj.find("true");
+              t_val && t_val->is_string() && !t_val->string().empty()) {
+            true_crit = t_val->string();
+          }
+          if (!false_crit) {
+            if (auto f_val = obj.find("false");
+                f_val && f_val->is_string() && !f_val->string().empty()) {
+              false_crit = f_val->string();
+            }
+          }
+        }
+      }
       spec.options = model::BuildClefNoulOptions(true_crit, false_crit);
     } else if (q.type == api::SystemOneQuestionType::kChoice) {
       spec.type = model::ClefQuestionType::kChoice;
+      std::optional<base::json::Document> criteria_doc;
+      if (q.criteria && !q.criteria->empty() && q.criteria->front() == '{') {
+        if (auto parsed = base::json::Parse(*q.criteria); parsed && parsed->root().is_object()) {
+          criteria_doc = std::move(*parsed);
+        }
+      }
       std::vector<std::pair<std::string_view, std::string_view>> pairs;
-      pairs.reserve(q.options.size());
-      for (std::size_t i = 0; i < q.options.size(); ++i) {
-        const std::string_view opt_id = q.options[i];
-        const std::string_view opt_desc =
-            (i < q.option_descriptions.size() && !q.option_descriptions[i].empty())
-                ? std::string_view(q.option_descriptions[i])
-                : opt_id;
-        pairs.emplace_back(opt_id, opt_desc);
+      if (!q.options.empty()) {
+        pairs.reserve(q.options.size());
+        for (std::size_t i = 0; i < q.options.size(); ++i) {
+          const std::string_view opt_id = q.options[i];
+          std::string_view opt_desc = opt_id;
+          bool found_desc = false;
+          if (i < q.option_descriptions.size() && !q.option_descriptions[i].empty() &&
+              q.option_descriptions[i] != opt_id) {
+            opt_desc = q.option_descriptions[i];
+            found_desc = true;
+          }
+          if (!found_desc && criteria_doc) {
+            if (auto desc_val = criteria_doc->root().find(opt_id);
+                desc_val && desc_val->is_string() && !desc_val->string().empty()) {
+              opt_desc = desc_val->string();
+              found_desc = true;
+            }
+          }
+          if (!found_desc && i < q.option_descriptions.size() &&
+              !q.option_descriptions[i].empty()) {
+            opt_desc = q.option_descriptions[i];
+          }
+          pairs.emplace_back(opt_id, opt_desc);
+        }
+      } else if (criteria_doc) {
+        const auto obj = criteria_doc->root();
+        pairs.reserve(obj.size());
+        for (std::size_t i = 0; i < obj.size(); ++i) {
+          const std::string_view opt_id = obj.key(i);
+          const auto val = obj.member(i);
+          const std::string_view opt_desc =
+              (val.is_string() && !val.string().empty()) ? val.string() : opt_id;
+          pairs.emplace_back(opt_id, opt_desc);
+        }
       }
       spec.options = model::BuildClefChoiceOptions(pairs);
     } else {
@@ -931,9 +989,12 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
         Failure(400, "negative_prompt is not supported by this unguided image generation pipeline",
                 "unsupported_negative_prompt", "negative_prompt"));
   }
-  if (!std::isfinite(request.guidance_scale) || request.guidance_scale < 0.0f) {
-    return std::unexpected(Failure(400, "guidance_scale must be a non-negative finite number",
-                                   "unsupported_guidance_scale", "guidance_scale"));
+  if (!std::isfinite(request.guidance_scale) || request.guidance_scale < 0.0f ||
+      (request.has_guidance_scale && request.guidance_scale != 0.0f &&
+       request.guidance_scale != 1.0f && request.guidance_scale != 4.0f)) {
+    return std::unexpected(
+        Failure(400, "guidance_scale is not supported by this unguided image generation pipeline",
+                "unsupported_guidance_scale", "guidance_scale"));
   }
   if (!exchange.Continue()) {
     return std::unexpected(
@@ -1180,6 +1241,43 @@ std::expected<api::AudioTranscriptionResult, api::Error> NodeBackend::Transcribe
     return std::unexpected(
         Failure(499, "audio transcription cancelled before execution", "cancelled"));
   }
+  MemoryCharge window_charge;
+  std::optional<api::AudioTranscriptionRequest> decoded_request;
+  const api::AudioTranscriptionRequest* active_request = &request;
+  if (request.windows.empty() && !request.audio_bytes.empty()) {
+    auto inspect_res =
+        model::InspectWavHeader(request.audio_bytes, std::numeric_limits<std::size_t>::max(), 0.0);
+    if (!inspect_res) {
+      return std::unexpected(
+          Failure(400, std::format("invalid WAV audio header: {}", inspect_res.error()),
+                  "invalid_wav_header", "file"));
+    }
+    auto wav_peak_bytes = base::EstimateWavDecodePeakBytes(*inspect_res);
+    if (!wav_peak_bytes) {
+      return std::unexpected(Failure(400, "audio WAV decode peak memory overflows", {}, "file"));
+    }
+    MemoryCharge decode_charge;
+    if (memory_ != nullptr && !decode_charge.Add(*memory_, *wav_peak_bytes)) {
+      return std::unexpected(
+          api::MemoryRefusal(*memory_, *wav_peak_bytes, "decoded audio workspace"));
+    }
+    auto window_res = model::DecodeAndWindowWav(request.audio_bytes, {.window_seconds = 30.0});
+    if (!window_res) {
+      return std::unexpected(
+          Failure(400, std::format("audio decode and windowing failed: {}", window_res.error()),
+                  "audio_decode_failed", "file"));
+    }
+    std::uint64_t retained_bytes = window_res->capacity() * sizeof(model::AudioWindow);
+    for (const auto& w : *window_res) {
+      retained_bytes += w.samples.capacity() * sizeof(float);
+    }
+    if (memory_ != nullptr && !window_charge.Add(*memory_, retained_bytes)) {
+      return std::unexpected(api::MemoryRefusal(*memory_, retained_bytes, "decoded audio windows"));
+    }
+    decoded_request.emplace(request);
+    decoded_request->windows = std::move(*window_res);
+    active_request = &*decoded_request;
+  }
   std::uint64_t swap_bytes = 0;
   if (server_.resident() != m) {
     swap_bytes = m->weight_read_bytes();
@@ -1190,7 +1288,7 @@ std::expected<api::AudioTranscriptionResult, api::Error> NodeBackend::Transcribe
   }
   Floors floors = m->llm() ? static_cast<Llm&>(*m).floors() : Floors{};
   const auto audio_prompt_tokens = std::max<std::uint32_t>(
-      1U, static_cast<std::uint32_t>((request.audio_bytes.size() / 1024U) + 1U));
+      1U, static_cast<std::uint32_t>((active_request->audio_bytes.size() / 1024U) + 1U));
   const auto audio_max_tokens = std::max<std::uint32_t>(16U, (audio_prompt_tokens / 2U) + 1U);
   if (!exchange.Admit({.prompt_tokens = audio_prompt_tokens,
                        .max_tokens = audio_max_tokens,
@@ -1216,7 +1314,7 @@ std::expected<api::AudioTranscriptionResult, api::Error> NodeBackend::Transcribe
       cancelled_in_flight = true;
       return std::unexpected("cancelled");
     }
-    out = m->audio_transcriber()(request, [&]() {
+    out = m->audio_transcriber()(*active_request, [&]() {
       if (!exchange.Next(Phase::kDecode, 1) || !exchange.Continue()) {
         cancelled_in_flight = true;
         return false;

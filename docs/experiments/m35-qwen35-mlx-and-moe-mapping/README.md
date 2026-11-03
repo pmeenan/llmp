@@ -3,9 +3,7 @@
 
 # Spike 42: M3.5 Qwen3.5 Dense & MoE MLX Mapping (`m35-qwen35-mlx-and-moe-mapping`)
 
-## 1. Prospective Protocol & Context
-
-- **Protocol SHA-256:** `c684a3cb5c7c07aad43bdba1bdd215b48412cb083452b84e612476017b6582fe`
+## 1. Context
 
 This spike implements the M3.5 plan item for MLX affine and `SwitchGLU` MoE import mapping for Qwen3.5 dense and MoE models (`docs/plan.md` lines 2003–2007; Spike 42; `docs/decisions.md` D-085, D-107).
 

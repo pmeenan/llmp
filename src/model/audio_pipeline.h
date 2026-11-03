@@ -61,6 +61,14 @@ struct AudioWindowConfig {
   double max_duration_seconds = 0.0;
 };
 
+// Resamples mono float32 audio from src_rate to target_rate. When downsampling
+// (target_rate < src_rate), applies a low-pass windowed-sinc anti-aliasing filter
+// at cutoff 0.5 * target_rate / src_rate.
+std::vector<float> ResampleLinear(std::span<const float> samples, std::uint32_t src_rate,
+                                  std::uint32_t target_rate);
+std::vector<float> ResampleAudio(std::span<const float> samples, std::uint32_t src_rate,
+                                 std::uint32_t target_rate);
+
 // Inspects header bounds, decodes PCM16/24/32 or Float32 samples, downmixes to
 // mono, resamples to target_sample_rate (16 kHz default), and splits into
 // contiguous windows (30s default), keeping the final partial window.
@@ -78,6 +86,50 @@ struct MelConfig {
   float f_min = 0.0f;
   float f_max = 8000.0f;
   float log_floor = 1e-10f;
+  float mel_floor = 0.0f;
+  bool use_natural_log = false;
+  bool htk_mel = false;
+  bool slaney_norm = true;
+  bool center_pad = false;
+  bool whisper_dynamic_range_norm = false;
+
+  static constexpr MelConfig Gemma4Audio() noexcept {
+    return MelConfig{
+        .sample_rate = 16000,
+        .n_fft = 512,
+        .hop_length = 160,
+        .win_length = 320,
+        .n_mels = 128,
+        .f_min = 0.0f,
+        .f_max = 8000.0f,
+        .log_floor = 0.001f,
+        .mel_floor = 0.001f,
+        .use_natural_log = true,
+        .htk_mel = true,
+        .slaney_norm = false,
+        .center_pad = false,
+        .whisper_dynamic_range_norm = false,
+    };
+  }
+
+  static constexpr MelConfig Whisper(std::uint32_t n_mels = 128) noexcept {
+    return MelConfig{
+        .sample_rate = 16000,
+        .n_fft = 400,
+        .hop_length = 160,
+        .win_length = 400,
+        .n_mels = n_mels,
+        .f_min = 0.0f,
+        .f_max = 8000.0f,
+        .log_floor = 1e-10f,
+        .mel_floor = 1e-10f,
+        .use_natural_log = false,
+        .htk_mel = false,
+        .slaney_norm = true,
+        .center_pad = true,
+        .whisper_dynamic_range_norm = true,
+    };
+  }
 };
 
 // Constructs an [n_mels * (n_fft / 2 + 1)] Slaney-normalized triangular mel filterbank.

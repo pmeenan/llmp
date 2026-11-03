@@ -292,5 +292,135 @@ TEST(AudioPipelineTest, LogMelSpectrogramCaptures440HzPeak) {
   EXPECT_GT(peak_val, frame_mel[100] + 2.0f);
 }
 
+TEST(AudioPipelineTest, Gemma4AudioMelConfigUsesHtkNaturalLogFloorAnd512Fft320Win) {
+  const MelConfig gemma_cfg = MelConfig::Gemma4Audio();
+  EXPECT_EQ(gemma_cfg.sample_rate, 16000U);
+  EXPECT_EQ(gemma_cfg.n_fft, 512U);
+  EXPECT_EQ(gemma_cfg.win_length, 320U);
+  EXPECT_EQ(gemma_cfg.hop_length, 160U);
+  EXPECT_EQ(gemma_cfg.n_mels, 128U);
+  EXPECT_FLOAT_EQ(gemma_cfg.mel_floor, 0.001f);
+  EXPECT_TRUE(gemma_cfg.use_natural_log);
+  EXPECT_TRUE(gemma_cfg.htk_mel);
+  EXPECT_FALSE(gemma_cfg.slaney_norm);
+  EXPECT_FALSE(gemma_cfg.center_pad);
+  EXPECT_FALSE(gemma_cfg.whisper_dynamic_range_norm);
+
+  const auto fb = BuildMelFilterbank(gemma_cfg);
+  ASSERT_EQ(fb.size(), 128U * 257U);
+  // Without slaney_norm, filter peak weight is <= 1.0
+  for (float w : fb) {
+    EXPECT_GE(w, 0.0f);
+    EXPECT_LE(w, 1.0f);
+  }
+
+  // Silence should clamp to natural log of mel_floor = std::log(0.001f)
+  std::vector<float> silence(16000, 0.0f);
+  const auto spec = ComputeLogMelSpectrogram(silence, gemma_cfg);
+  ASSERT_TRUE(spec.has_value()) << spec.error();
+  const std::size_t expected_frames = 1 + ((16000 - 320) / 160);
+  ASSERT_EQ(spec->size(), expected_frames * 128U);
+  for (float v : *spec) {
+    EXPECT_NEAR(v, std::log(0.001f), 1e-5f);
+  }
+}
+
+TEST(AudioPipelineTest, WhisperMelConfigAppliesCenterPadAndDynamicRangeNormalization) {
+  const MelConfig whisper_cfg = MelConfig::Whisper();
+  EXPECT_EQ(whisper_cfg.n_fft, 400U);
+  EXPECT_EQ(whisper_cfg.win_length, 400U);
+  EXPECT_EQ(whisper_cfg.hop_length, 160U);
+  EXPECT_EQ(whisper_cfg.n_mels, 128U);
+  EXPECT_TRUE(whisper_cfg.center_pad);
+  EXPECT_TRUE(whisper_cfg.whisper_dynamic_range_norm);
+
+  constexpr std::size_t kNumSamples = 16000;
+  std::vector<float> sine(kNumSamples);
+  for (std::size_t i = 0; i < kNumSamples; ++i) {
+    const double t = static_cast<double>(i) / 16000.0;
+    sine[i] = static_cast<float>(0.7 * std::sin(2.0 * std::numbers::pi * 440.0 * t));
+  }
+
+  const auto spec = ComputeLogMelSpectrogram(sine, whisper_cfg);
+  ASSERT_TRUE(spec.has_value()) << spec.error();
+  // With center_pad=true (pad=200 on each side -> 16400 samples), frames = 1 + (16400 - 400)/160 =
+  // 101
+  ASSERT_EQ(spec->size(), 101U * 128U);
+
+  float min_val = (*spec)[0];
+  float max_val = (*spec)[0];
+  for (float v : *spec) {
+    min_val = std::min(min_val, v);
+    max_val = std::max(max_val, v);
+  }
+  // Dynamic range clamp max(x, max - 8.0) followed by (x + 4.0) / 4.0 means max - min <= 2.0
+  EXPECT_LE(max_val - min_val, 2.0f + 1e-4f);
+}
+
+TEST(AudioPipelineTest, ResampleLinearAppliesLowPassAntiAliasingWhenDownsampling) {
+  // 48 kHz -> 16 kHz (Nyquist = 8 kHz): a 12 kHz tone is above Nyquist and would alias to 4 kHz
+  // under naive point sampling, whereas the low-pass sinc filter attenuates it strongly.
+  constexpr std::uint32_t kInRate = 48000;
+  constexpr std::uint32_t kOutRate = 16000;
+  constexpr std::size_t kInSamples = 48000;  // 1.0s
+  std::vector<float> high_tone(kInSamples);
+  std::vector<float> pass_tone(kInSamples);
+  for (std::size_t i = 0; i < kInSamples; ++i) {
+    const double t = static_cast<double>(i) / kInRate;
+    high_tone[i] = static_cast<float>(std::sin(2.0 * std::numbers::pi * 12000.0 * t));
+    pass_tone[i] = static_cast<float>(std::sin(2.0 * std::numbers::pi * 440.0 * t));
+  }
+
+  const auto out_high = ResampleLinear(high_tone, kInRate, kOutRate);
+  const auto out_pass = ResampleLinear(pass_tone, kInRate, kOutRate);
+  ASSERT_EQ(out_high.size(), 16000U);
+  ASSERT_EQ(out_pass.size(), 16000U);
+
+  double rms_high = 0.0;
+  double rms_pass = 0.0;
+  for (std::size_t i = 1000; i + 1000 < out_high.size(); ++i) {
+    rms_high += static_cast<double>(out_high[i]) * static_cast<double>(out_high[i]);
+    rms_pass += static_cast<double>(out_pass[i]) * static_cast<double>(out_pass[i]);
+  }
+  rms_high = std::sqrt(rms_high / 14000.0);
+  rms_pass = std::sqrt(rms_pass / 14000.0);
+
+  // Passband 440 Hz tone retains ~0.707 RMS, while stopband 12 kHz tone is heavily attenuated
+  EXPECT_GT(rms_pass, 0.65);
+  EXPECT_LT(rms_high, 0.05);
+}
+
+TEST(AudioPipelineTest, InspectWavHeaderValidatesBlockAlignAndClampsStreamingDataSize) {
+  std::vector<float> input(1600, 0.25f);
+  auto encoded = EncodeWavPcm16(input, 16000, 1);
+  ASSERT_TRUE(encoded.has_value());
+
+  // Corrupt block_align (bytes 32..33 in standard 44-byte WAV header) to 0
+  auto bad_align_zero = *encoded;
+  bad_align_zero[32] = 0;
+  bad_align_zero[33] = 0;
+  const auto res_zero = InspectWavHeader(bad_align_zero);
+  ASSERT_FALSE(res_zero.has_value());
+  EXPECT_NE(res_zero.error().find("block_align"), std::string::npos);
+
+  // Corrupt block_align to 4 (mismatch for 1ch * 16-bit = 2)
+  auto bad_align_mismatch = *encoded;
+  bad_align_mismatch[32] = 4;
+  bad_align_mismatch[33] = 0;
+  const auto res_mismatch = InspectWavHeader(bad_align_mismatch);
+  ASSERT_FALSE(res_mismatch.has_value());
+  EXPECT_NE(res_mismatch.error().find("block_align"), std::string::npos);
+
+  // Streaming WAV with data chunk size = 0xFFFFFFFFU clamps to remaining payload bytes
+  auto streaming_wav = *encoded;
+  streaming_wav[40] = 0xFF;
+  streaming_wav[41] = 0xFF;
+  streaming_wav[42] = 0xFF;
+  streaming_wav[43] = 0xFF;
+  const auto res_stream = InspectWavHeader(streaming_wav);
+  ASSERT_TRUE(res_stream.has_value()) << res_stream.error();
+  EXPECT_EQ(res_stream->num_frames, 1600U);
+}
+
 }  // namespace
 }  // namespace llmp::model

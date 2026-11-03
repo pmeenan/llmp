@@ -4,7 +4,6 @@
 # Spike 38: M3.5 GGUF Pre-Tokenizers, Kimi-K2 Han Property & Tiny-Aya Digit-Grouping Assertion (`m35-tokenizers-and-pretokenizers`)
 
 ## Protocol & Provenance
-- **Prospective Protocol Hash (SHA-256):** `122ea82efe7cd371c25299055a5f5e1b10ffc76607d13d6f54ad09b4cba2913c`
 - **Governing Plan & Sources:**
   - `docs/plan.md` lines 2228–2235 & `docs/m35-families.md` lines 244–253: M3.5 tokenizer and pre-tokenizer additions transcribed from `llama.cpp` v0.6.0 (`d81235049384534c167caea52b85a694f6103d14`, `src/llama-vocab.cpp` and `src/unicode.cpp`).
 

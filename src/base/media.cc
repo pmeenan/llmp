@@ -757,7 +757,10 @@ std::expected<WavHeaderInfo, std::string> InspectWavHeader(std::span<const std::
                                     (static_cast<std::uint32_t>(bytes[offset + 6]) << 16U) |
                                     (static_cast<std::uint32_t>(bytes[offset + 7]) << 24U);
     const std::size_t payload = offset + 8;
-    if (std::size_t{chunk_len} > bytes.size() - payload) {
+    std::size_t effective_chunk_len = chunk_len;
+    if (chunk_id == "data" && chunk_len == 0xFFFFFFFFU) {
+      effective_chunk_len = bytes.size() - payload;
+    } else if (std::size_t{chunk_len} > bytes.size() - payload) {
       return Refused("truncated WAV chunk payload");
     }
 
@@ -813,22 +816,22 @@ std::expected<WavHeaderInfo, std::string> InspectWavHeader(std::span<const std::
       if (info.channels == 0 || info.channels > 64) {
         return Refused(std::format("invalid WAV channel count {}", info.channels));
       }
-      const std::uint32_t expected_align = info.channels * (info.bits_per_sample / 8U);
-      if (block_align != 0 && block_align != expected_align) {
+      const std::uint32_t expected_align = info.channels * ((info.bits_per_sample + 7U) / 8U);
+      if (block_align != expected_align) {
         return Refused(
             std::format("invalid WAV block_align {} (expected {})", block_align, expected_align));
       }
       found_fmt = true;
     } else if (chunk_id == "data") {
       info.data_offset = payload;
-      info.data_bytes = chunk_len;
+      info.data_bytes = effective_chunk_len;
       found_data = true;
       if (found_fmt) {
         break;
       }
     }
 
-    const std::size_t padded_len = std::size_t{chunk_len} + (std::size_t{chunk_len} & 1U);
+    const std::size_t padded_len = effective_chunk_len + (effective_chunk_len & 1U);
     if (padded_len > bytes.size() - payload) {
       offset = bytes.size();
     } else {

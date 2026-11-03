@@ -447,7 +447,7 @@ std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
         return Bad("cfg_scale must be a finite non-negative number", "cfg_scale");
       }
       request.guidance_scale = static_cast<float>(*val);
-      request.has_guidance_scale = true;
+      request.has_guidance_scale = (*val == 1.0);
       if (*val != 1.0) {
         if (auto err =
                 ChargeParser(memory, req_charge, sizeof(std::string) + key.size(), "ignored")) {
@@ -1389,16 +1389,6 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
     return std::unexpected(*err);
   }
 
-  auto window_res = model::DecodeAndWindowWav(audio_bytes, {.window_seconds = 30.0});
-  if (!window_res) {
-    return std::unexpected(
-        Error{.status = 400,
-              .type = "invalid_request_error",
-              .message = std::format("audio decode and windowing failed: {}", window_res.error()),
-              .param = "file",
-              .code = "audio_decode_failed"});
-  }
-
   AudioTranscriptionRequest req;
   req.model = std::move(model);
   req.audio_bytes = std::move(audio_bytes);
@@ -1408,7 +1398,6 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
   req.temperature = temperature;
   req.stream = stream;
   req.duration_seconds = inspect_res->duration_seconds();
-  req.windows = std::move(*window_res);
   req.ignored = std::move(ignored_fields);
 
   const std::uint64_t json_parse_bytes =
