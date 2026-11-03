@@ -131,13 +131,15 @@ void MmqCase(ggml_type type, ggml_backend_cuda_context& context, const mmq_args&
 
 bool Iq2Occ2Pair(const LaunchContext& launch, const ggml_tensor* first, const ggml_tensor* second,
                  bool compact_experts) {
-  return compact_experts && Device(launch).cc == 1210 && IsMulMatIdQPairIq2Occ2(first, second);
+  return compact_experts && Device(launch).cc == GGML_CUDA_CC_DGX_SPARK &&
+         IsMulMatIdQPairIq2Occ2(first, second);
 }
 
 // The pairs whose up product writes the activation (mul_mat_q_glu.cuh).
 bool GluPair(const LaunchContext& launch, const ggml_tensor* first, const ggml_tensor* second,
              bool compact_experts) {
-  return compact_experts && Device(launch).cc == 1210 && IsMulMatIdQPairGluPair(first, second);
+  return compact_experts && Device(launch).cc == GGML_CUDA_CC_DGX_SPARK &&
+         IsMulMatIdQPairGluPair(first, second);
 }
 
 constexpr std::uint64_t kBlock = 256;  // the pool's block boundary (launch.h)

@@ -2769,31 +2769,19 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
     testing::Test::RecordProperty("routed_moe_tflops", std::format("{:.3f}", tflops));
   }
 
-  // GPU row-invariance check on PackedGemmLinear with DefaultGemmPlan across batch sizes 1..16.
+  // GPU row-invariance check across multi-tile shapes (split-K > 1), batch sizes 1..128,
+  // all codebooks (kMcg, k3Inst, kMul1), half-bit, MultiGemm, and RoutedGemm.
   {
-    constexpr int kRowInvK = 128;
-    constexpr int kRowInvN = 128;
-    constexpr int kMaxRows = 16;
-    constexpr std::uint8_t kRowInvBits = 4;
-    const ex::Weights weights_desc{.k = kRowInvK,
-                                   .n = kRowInvN,
-                                   .bits = kRowInvBits,
-                                   .codebook = fmt::Codebook::kMul1,
-                                   .half_bit = false};
-    const std::size_t codes_bytes = ex::TrellisBytes(weights_desc);
-    const std::size_t suh_bytes = static_cast<std::size_t>(kRowInvK) * sizeof(__half);
-    const std::size_t svh_bytes = static_cast<std::size_t>(kRowInvN) * sizeof(__half);
-    const auto d_codes = allocate(codes_bytes);
-    const auto d_suh = allocate(suh_bytes);
-    const auto d_svh = allocate(svh_bytes);
+    constexpr int kRowInvK = 512;
+    constexpr int kRowInvN = 256;
+    constexpr int kMaxRows = 128;
     const auto d_x = allocate(static_cast<std::size_t>(kMaxRows) * kRowInvK * sizeof(__half));
-    const auto d_a_had = allocate(static_cast<std::size_t>(kMaxRows) * kRowInvK * sizeof(__half));
-    const auto d_y = allocate(static_cast<std::size_t>(kMaxRows) * kRowInvN * sizeof(float));
+    const auto d_a_had =
+        allocate(2ULL * static_cast<std::size_t>(kMaxRows) * kRowInvK * sizeof(__half));
+    const auto d_y = allocate(2ULL * static_cast<std::size_t>(kMaxRows) * kRowInvN * sizeof(float));
+    const auto d_suh = allocate(static_cast<std::size_t>(kRowInvK) * sizeof(__half));
+    const auto d_svh = allocate(static_cast<std::size_t>(kRowInvN) * sizeof(__half));
 
-    std::vector<std::uint8_t> h_codes(codes_bytes);
-    for (std::size_t i = 0; i < h_codes.size(); ++i) {
-      h_codes[i] = static_cast<std::uint8_t>((i * 131U + 17U) & 0xFFU);
-    }
     std::vector<__half> h_suh(kRowInvK, __float2half(1.0f));
     std::vector<__half> h_svh(kRowInvN, __float2half(1.0f));
     std::vector<__half> h_x(static_cast<std::size_t>(kMaxRows) * kRowInvK);
@@ -2802,15 +2790,12 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
           (static_cast<float>(static_cast<int>((i * 73U + 19U) % 200U) - 100)) * 0.01f;
       h_x[i] = __float2half(val);
     }
-    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_codes), h_codes.data(), codes_bytes,
-                         cudaMemcpyHostToDevice),
+    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_suh), h_suh.data(),
+                         h_suh.size() * sizeof(__half), cudaMemcpyHostToDevice),
               cudaSuccess);
-    ASSERT_EQ(
-        cudaMemcpy(reinterpret_cast<void*>(d_suh), h_suh.data(), suh_bytes, cudaMemcpyHostToDevice),
-        cudaSuccess);
-    ASSERT_EQ(
-        cudaMemcpy(reinterpret_cast<void*>(d_svh), h_svh.data(), svh_bytes, cudaMemcpyHostToDevice),
-        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_svh), h_svh.data(),
+                         h_svh.size() * sizeof(__half), cudaMemcpyHostToDevice),
+              cudaSuccess);
     ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_x), h_x.data(), h_x.size() * sizeof(__half),
                          cudaMemcpyHostToDevice),
               cudaSuccess);
@@ -2819,70 +2804,292 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
     ASSERT_TRUE(raw_ctx.has_value()) << raw_ctx.error().detail;
     const auto cuda_stream = static_cast<cudaStream_t>((*execution)->Submission(*stream)->handle);
 
-    std::vector<std::vector<float>> solo_y(kMaxRows, std::vector<float>(kRowInvN, 0.0f));
-    const auto solo_plan = ex::DefaultGemmPlan(fmt::Codebook::kMul1, *packed_cap, 1, kRowInvK,
-                                               kRowInvN, kRowInvBits, ex::Output::kF32, false);
-    ASSERT_TRUE(solo_plan.has_value());
-    for (int r = 0; r < kMaxRows; ++r) {
-      const ex::LinearOperands solo_ops{
-          .weights = {.trellis = d_codes,
-                      .suh = d_suh,
-                      .svh = d_svh,
-                      .k = kRowInvK,
-                      .n = kRowInvN,
-                      .bits = kRowInvBits,
-                      .codebook = fmt::Codebook::kMul1,
-                      .half_bit = false},
-          .x = d_x + static_cast<std::uint64_t>(r) * kRowInvK * sizeof(__half),
-          .a_had = d_a_had,
-          .y = d_y,
-          .output = ex::Output::kF32,
-          .m = 1};
-      auto st = (*raw_ctx)->Gemm(solo_ops, *solo_plan);
-      ASSERT_TRUE(st.has_value()) << st.error().detail;
-      ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
-      ASSERT_EQ(
-          cudaMemcpy(solo_y[static_cast<std::size_t>(r)].data(), reinterpret_cast<const void*>(d_y),
-                     kRowInvN * sizeof(float), cudaMemcpyDeviceToHost),
-          cudaSuccess);
-    }
+    struct VariantSpec {
+      fmt::Codebook codebook;
+      std::uint8_t bits;
+      bool half_bit;
+    };
+    constexpr std::array<VariantSpec, 4> kVariants{{
+        {fmt::Codebook::kMcg, 4, false},
+        {fmt::Codebook::k3Inst, 4, false},
+        {fmt::Codebook::kMul1, 4, false},
+        {fmt::Codebook::kMul1, 2, true},
+    }};
 
-    for (const int batch_rows : {1, 2, 4, 8, 16}) {
-      const auto batch_plan =
-          ex::DefaultGemmPlan(fmt::Codebook::kMul1, *packed_cap, batch_rows, kRowInvK, kRowInvN,
-                              kRowInvBits, ex::Output::kF32, false);
-      ASSERT_TRUE(batch_plan.has_value());
-      EXPECT_EQ(batch_plan->shape, solo_plan->shape);
-      EXPECT_EQ(batch_plan->blocks, solo_plan->blocks);
-      const ex::LinearOperands batch_ops{.weights = {.trellis = d_codes,
-                                                     .suh = d_suh,
-                                                     .svh = d_svh,
-                                                     .k = kRowInvK,
-                                                     .n = kRowInvN,
-                                                     .bits = kRowInvBits,
-                                                     .codebook = fmt::Codebook::kMul1,
-                                                     .half_bit = false},
-                                         .x = d_x,
-                                         .a_had = d_a_had,
-                                         .y = d_y,
-                                         .output = ex::Output::kF32,
-                                         .m = batch_rows};
-      auto st = (*raw_ctx)->Gemm(batch_ops, *batch_plan);
-      ASSERT_TRUE(st.has_value()) << st.error().detail;
-      ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
-      std::vector<float> batch_y(static_cast<std::size_t>(batch_rows) * kRowInvN, 0.0f);
-      ASSERT_EQ(cudaMemcpy(batch_y.data(), reinterpret_cast<const void*>(d_y),
-                           batch_y.size() * sizeof(float), cudaMemcpyDeviceToHost),
+    for (const auto& var : kVariants) {
+      const ex::Weights weights_desc{.k = kRowInvK,
+                                     .n = kRowInvN,
+                                     .bits = var.bits,
+                                     .codebook = var.codebook,
+                                     .half_bit = var.half_bit};
+      const std::size_t codes_bytes = ex::TrellisBytes(weights_desc);
+      const auto d_codes = allocate(codes_bytes);
+      std::vector<std::uint8_t> h_codes(codes_bytes);
+      for (std::size_t i = 0; i < h_codes.size(); ++i) {
+        h_codes[i] = static_cast<std::uint8_t>((i * 131U + 17U) & 0xFFU);
+      }
+      ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_codes), h_codes.data(), codes_bytes,
+                           cudaMemcpyHostToDevice),
                 cudaSuccess);
-      for (int r = 0; r < batch_rows; ++r) {
-        for (int col = 0; col < kRowInvN; ++col) {
-          ASSERT_EQ(batch_y[static_cast<std::size_t>(r * kRowInvN + col)],
-                    solo_y[static_cast<std::size_t>(r)][static_cast<std::size_t>(col)])
-              << "GPU row-invariance mismatch at row=" << r << " col=" << col
-              << " batch_rows=" << batch_rows;
+
+      std::vector<std::vector<float>> solo_y(kMaxRows, std::vector<float>(kRowInvN, 0.0f));
+      const auto solo_plan = ex::DefaultGemmPlan(var.codebook, *packed_cap, 1, kRowInvK, kRowInvN,
+                                                 var.bits, ex::Output::kF32, var.half_bit);
+      ASSERT_TRUE(solo_plan.has_value());
+      for (int r = 0; r < kMaxRows; ++r) {
+        const ex::LinearOperands solo_ops{
+            .weights = {.trellis = d_codes,
+                        .suh = d_suh,
+                        .svh = d_svh,
+                        .k = kRowInvK,
+                        .n = kRowInvN,
+                        .bits = var.bits,
+                        .codebook = var.codebook,
+                        .half_bit = var.half_bit},
+            .x = d_x + static_cast<std::uint64_t>(r) * kRowInvK * sizeof(__half),
+            .a_had = d_a_had,
+            .y = d_y,
+            .output = ex::Output::kF32,
+            .m = 1};
+        auto st = (*raw_ctx)->Gemm(solo_ops, *solo_plan);
+        ASSERT_TRUE(st.has_value()) << st.error().detail;
+        ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(solo_y[static_cast<std::size_t>(r)].data(),
+                             reinterpret_cast<const void*>(d_y), kRowInvN * sizeof(float),
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+      }
+
+      for (const int batch_rows : {1, 2, 16, 64, 128}) {
+        const auto batch_plan =
+            ex::DefaultGemmPlan(var.codebook, *packed_cap, batch_rows, kRowInvK, kRowInvN, var.bits,
+                                ex::Output::kF32, var.half_bit);
+        ASSERT_TRUE(batch_plan.has_value());
+        EXPECT_EQ(batch_plan->shape, solo_plan->shape);
+        EXPECT_EQ(batch_plan->blocks, solo_plan->blocks);
+        const ex::LinearOperands batch_ops{.weights = {.trellis = d_codes,
+                                                       .suh = d_suh,
+                                                       .svh = d_svh,
+                                                       .k = kRowInvK,
+                                                       .n = kRowInvN,
+                                                       .bits = var.bits,
+                                                       .codebook = var.codebook,
+                                                       .half_bit = var.half_bit},
+                                           .x = d_x,
+                                           .a_had = d_a_had,
+                                           .y = d_y,
+                                           .output = ex::Output::kF32,
+                                           .m = batch_rows};
+        auto st = (*raw_ctx)->Gemm(batch_ops, *batch_plan);
+        ASSERT_TRUE(st.has_value()) << st.error().detail;
+        ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+        std::vector<float> batch_y(static_cast<std::size_t>(batch_rows) * kRowInvN, 0.0f);
+        ASSERT_EQ(cudaMemcpy(batch_y.data(), reinterpret_cast<const void*>(d_y),
+                             batch_y.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        for (int r = 0; r < batch_rows; ++r) {
+          for (int col = 0; col < kRowInvN; ++col) {
+            ASSERT_EQ(batch_y[static_cast<std::size_t>(r * kRowInvN + col)],
+                      solo_y[static_cast<std::size_t>(r)][static_cast<std::size_t>(col)])
+                << "GPU Gemm row-invariance mismatch at row=" << r << " col=" << col
+                << " batch_rows=" << batch_rows << " bits=" << static_cast<int>(var.bits)
+                << " half_bit=" << var.half_bit;
+          }
+        }
+      }
+
+      // Check MultiGemm row-invariance at batch_rows in {1, 16, 128}.
+      const ex::Weights w_pair{.trellis = d_codes,
+                               .suh = d_suh,
+                               .svh = d_svh,
+                               .k = kRowInvK,
+                               .n = kRowInvN,
+                               .bits = var.bits,
+                               .codebook = var.codebook,
+                               .half_bit = var.half_bit};
+      const auto mgemm_tables = ex::MultiGemmTables(w_pair, w_pair);
+      const auto d_mgemm_tables = allocate(48U);
+      ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_mgemm_tables), mgemm_tables.data(),
+                           mgemm_tables.size() * sizeof(std::uint64_t), cudaMemcpyHostToDevice),
+                cudaSuccess);
+      for (const int batch_rows : {1, 16, 128}) {
+        const auto mplan =
+            ex::DefaultMultiGemmPlan(var.codebook, *packed_cap, batch_rows, kRowInvK, kRowInvN,
+                                     var.bits, ex::Output::kF32, var.half_bit);
+        ASSERT_TRUE(mplan.has_value());
+        const ex::MultiLinearOperands mops{.first = w_pair,
+                                           .second = w_pair,
+                                           .trellis_table = d_mgemm_tables,
+                                           .suh_table = d_mgemm_tables + 16U,
+                                           .svh_table = d_mgemm_tables + 32U,
+                                           .written = mgemm_tables,
+                                           .x = d_x,
+                                           .a_had = d_a_had,
+                                           .y = d_y,
+                                           .output = ex::Output::kF32,
+                                           .m = batch_rows};
+        auto st = (*raw_ctx)->MultiGemm(mops, *mplan);
+        ASSERT_TRUE(st.has_value()) << st.error().detail;
+        ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+        std::vector<float> mgemm_y(2ULL * static_cast<std::size_t>(batch_rows) * kRowInvN, 0.0f);
+        ASSERT_EQ(cudaMemcpy(mgemm_y.data(), reinterpret_cast<const void*>(d_y),
+                             mgemm_y.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        for (int leg = 0; leg < 2; ++leg) {
+          for (int r = 0; r < batch_rows; ++r) {
+            for (int col = 0; col < kRowInvN; ++col) {
+              const std::size_t idx =
+                  static_cast<std::size_t>((leg * batch_rows + r) * kRowInvN + col);
+              ASSERT_EQ(mgemm_y[idx],
+                        solo_y[static_cast<std::size_t>(r)][static_cast<std::size_t>(col)])
+                  << "GPU MultiGemm row-invariance mismatch at leg=" << leg << " row=" << r
+                  << " col=" << col << " batch_rows=" << batch_rows;
+            }
+          }
         }
       }
     }
+
+    // Check RoutedGemm row-invariance across tokens in {1, 8, 32} with used = 4 (up to 128 pairs).
+    {
+      constexpr int kRoutedE = 4;
+      constexpr int kRoutedU = 4;
+      constexpr int kMaxTokens = 32;
+      constexpr int kMaxPairs = kRoutedU * kMaxTokens;
+      const ex::Weights r_desc{.k = kRowInvK,
+                               .n = kRowInvN,
+                               .bits = 4,
+                               .codebook = fmt::Codebook::kMcg,
+                               .half_bit = false};
+      const std::size_t single_codes = ex::TrellisBytes(r_desc);
+      const std::size_t single_suh = static_cast<std::size_t>(kRowInvK) * sizeof(__half);
+      const std::size_t single_svh = static_cast<std::size_t>(kRowInvN) * sizeof(__half);
+      const auto d_rcodes = allocate(single_codes * kRoutedE);
+      const auto d_rsuh = allocate(single_suh * kRoutedE);
+      const auto d_rsvh = allocate(single_svh * kRoutedE);
+      const auto d_rids = allocate(static_cast<std::size_t>(kMaxPairs) * sizeof(std::int32_t));
+      const auto d_rtables = allocate(3ULL * static_cast<std::size_t>(kMaxPairs) * 8U);
+      const auto d_rx_prep =
+          allocate(static_cast<std::size_t>(kMaxPairs) * kRowInvK * sizeof(__half));
+
+      std::vector<std::uint8_t> h_rcodes(single_codes * kRoutedE);
+      for (std::size_t i = 0; i < h_rcodes.size(); ++i) {
+        h_rcodes[i] = static_cast<std::uint8_t>((i * 97U + 31U) & 0xFFU);
+      }
+      ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_rcodes), h_rcodes.data(), h_rcodes.size(),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      for (int e = 0; e < kRoutedE; ++e) {
+        ASSERT_EQ(
+            cudaMemcpy(reinterpret_cast<void*>(d_rsuh + static_cast<std::size_t>(e) * single_suh),
+                       h_suh.data(), single_suh, cudaMemcpyHostToDevice),
+            cudaSuccess);
+        ASSERT_EQ(
+            cudaMemcpy(reinterpret_cast<void*>(d_rsvh + static_cast<std::size_t>(e) * single_svh),
+                       h_svh.data(), single_svh, cudaMemcpyHostToDevice),
+            cudaSuccess);
+      }
+      std::vector<std::int32_t> h_ids(kMaxPairs);
+      for (int p = 0; p < kMaxPairs; ++p) h_ids[static_cast<std::size_t>(p)] = p % kRoutedE;
+      ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_rids), h_ids.data(),
+                           h_ids.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice),
+                cudaSuccess);
+
+      std::vector<std::vector<float>> solo_routed(kMaxTokens,
+                                                  std::vector<float>(kRoutedU * kRowInvN, 0.0f));
+      for (int t = 0; t < kMaxTokens; ++t) {
+        auto plan1 = ex::DefaultMultiGemmPlan(fmt::Codebook::kMcg, *packed_cap, 1, kRowInvK,
+                                              kRowInvN, 4, ex::Output::kF32, false);
+        ASSERT_TRUE(plan1.has_value());
+        plan1->concurrency = std::min(plan1->concurrency, kRoutedU);
+        const ex::RoutedLinearOperands ops1{
+            .weights = {.trellis = d_rcodes,
+                        .suh = d_rsuh,
+                        .svh = d_rsvh,
+                        .k = kRowInvK,
+                        .n = kRowInvN,
+                        .bits = 4,
+                        .codebook = fmt::Codebook::kMcg,
+                        .half_bit = false},
+            .trellis_pitch = single_codes,
+            .suh_pitch = single_suh,
+            .svh_pitch = single_svh,
+            .experts = kRoutedE,
+            .ids = d_rids + static_cast<std::uint64_t>(t * kRoutedU) * sizeof(std::int32_t),
+            .ids_stride = static_cast<std::uint64_t>(kRoutedU) * sizeof(std::int32_t),
+            .used = kRoutedU,
+            .tokens = 1,
+            .x = d_x + static_cast<std::uint64_t>(t) * kRowInvK * sizeof(__half),
+            .x_lanes = 1,
+            .x_is_f32 = false,
+            .x_prepared = 0,
+            .trellis_table = d_rtables,
+            .suh_table = d_rtables + static_cast<std::uint64_t>(kMaxPairs) * 8U,
+            .svh_table = d_rtables + static_cast<std::uint64_t>(kMaxPairs) * 16U,
+            .a_had = d_a_had,
+            .y = d_y,
+            .output = ex::Output::kF32};
+        auto st = (*raw_ctx)->RoutedGemm(ops1, *plan1);
+        ASSERT_TRUE(st.has_value()) << st.error().detail;
+        ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(solo_routed[static_cast<std::size_t>(t)].data(),
+                             reinterpret_cast<const void*>(d_y),
+                             solo_routed[static_cast<std::size_t>(t)].size() * sizeof(float),
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+      }
+
+      for (const int batch_tokens : {1, 8, 32}) {
+        const int pairs = batch_tokens * kRoutedU;
+        auto plan_b = ex::DefaultMultiGemmPlan(fmt::Codebook::kMcg, *packed_cap, 1, kRowInvK,
+                                               kRowInvN, 4, ex::Output::kF32, false);
+        ASSERT_TRUE(plan_b.has_value());
+        plan_b->concurrency = std::min(plan_b->concurrency, pairs);
+        const ex::RoutedLinearOperands ops_b{
+            .weights = {.trellis = d_rcodes,
+                        .suh = d_rsuh,
+                        .svh = d_rsvh,
+                        .k = kRowInvK,
+                        .n = kRowInvN,
+                        .bits = 4,
+                        .codebook = fmt::Codebook::kMcg,
+                        .half_bit = false},
+            .trellis_pitch = single_codes,
+            .suh_pitch = single_suh,
+            .svh_pitch = single_svh,
+            .experts = kRoutedE,
+            .ids = d_rids,
+            .ids_stride = static_cast<std::uint64_t>(kRoutedU) * sizeof(std::int32_t),
+            .used = kRoutedU,
+            .tokens = batch_tokens,
+            .x = d_x,
+            .x_lanes = 1,
+            .x_is_f32 = false,
+            .x_prepared = (batch_tokens > 1) ? d_rx_prep : 0,
+            .trellis_table = d_rtables,
+            .suh_table = d_rtables + static_cast<std::uint64_t>(kMaxPairs) * 8U,
+            .svh_table = d_rtables + static_cast<std::uint64_t>(kMaxPairs) * 16U,
+            .a_had = d_a_had,
+            .y = d_y,
+            .output = ex::Output::kF32};
+        auto st = (*raw_ctx)->RoutedGemm(ops_b, *plan_b);
+        ASSERT_TRUE(st.has_value()) << st.error().detail;
+        ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+        std::vector<float> batch_routed(static_cast<std::size_t>(pairs) * kRowInvN, 0.0f);
+        ASSERT_EQ(cudaMemcpy(batch_routed.data(), reinterpret_cast<const void*>(d_y),
+                             batch_routed.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        for (int t = 0; t < batch_tokens; ++t) {
+          for (int i = 0; i < kRoutedU * kRowInvN; ++i) {
+            ASSERT_EQ(batch_routed[static_cast<std::size_t>(t * kRoutedU * kRowInvN + i)],
+                      solo_routed[static_cast<std::size_t>(t)][static_cast<std::size_t>(i)])
+                << "GPU RoutedGemm row-invariance mismatch at token=" << t << " elem=" << i
+                << " batch_tokens=" << batch_tokens;
+          }
+        }
+      }
+    }
+
     raw_ctx->reset();
   }
 

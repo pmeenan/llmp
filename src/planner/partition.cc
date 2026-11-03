@@ -1885,13 +1885,15 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
     const std::uint64_t h = shape(2).ne[1];
     if (h == 0 || h % g != 0) return std::nullopt;
     const bool is_ssm = node.key == ir::Fused(ir::FusedKind::kSsmScan);
-    const bool keep_qk_full = !is_ssm && hk != h && (h / g) % hk == 0 &&
+    const bool keep_qk_full = !is_ssm && hk != h && (h % hk == 0) &&
                               cur[0].kind == LayKind::kFull && cur[1].kind == LayKind::kFull;
     for (std::size_t i = 0; i < 2; ++i) {
       if (keep_qk_full) {
         r.want.at(i) = kFull;
-      } else if (split(cur.at(i), 1) ||
-                 (cur.at(i).kind == LayKind::kFull && hk % g == 0 && (h / g) % (hk / g) == 0)) {
+      } else if ((!is_ssm && hk != h) ? false
+                                      : (split(cur.at(i), 1) ||
+                                         (cur.at(i).kind == LayKind::kFull && hk % g == 0 &&
+                                          (h / g) % (hk / g) == 0))) {
         r.want.at(i) = SplitAt(1);
       } else {
         return std::nullopt;
@@ -2487,6 +2489,24 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
     }
     ir::Builder& b = b_[slot];
     Context(b, node);
+    if (rule && node.key.op == Op::kGatedDeltaNet) {
+      const auto& vd = b.tensor(sources[2]);
+      const std::uint64_t h_local = vd.ne(1);
+      for (std::size_t idx : {0U, 1U}) {
+        const auto& sd = b.tensor(sources[idx]);
+        const std::uint64_t hk = sd.ne(1);
+        if (hk != h_local && h_local % hk != 0) {
+          format::Shape full_shape = sd.shape();
+          full_shape.ne[1] = h_local * g;
+          const TensorId tiled = b.Repeat(sources[idx], full_shape);
+          const auto& td = b.tensor(tiled);
+          format::Shape local_shape = sd.shape();
+          local_shape.ne[1] = h_local;
+          const std::uint64_t byte_off = static_cast<std::uint64_t>(rank) * h_local * td.nb[1];
+          sources[idx] = b.Cont(b.View(tiled, local_shape, td.nb, byte_off));
+        }
+      }
+    }
     const ir::Outputs outs = b.Emit(node.key, node.params, std::span(sources).first(nsrc),
                                     requested, node.nout > 0 ? g_.name(node.out[0]) : "");
     if (auto ok = Ok(slot, node); !ok) return std::unexpected(ok.error());

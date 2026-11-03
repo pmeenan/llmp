@@ -13,7 +13,9 @@
 #include <cstdint>
 #include <expected>
 #include <format>
+#include <mutex>
 #include <utility>
+#include <vector>
 
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/cuda/cuda_device_memory.h"
@@ -25,6 +27,50 @@ namespace llmp::providers {
 namespace {
 
 static_assert(cudaSuccess == 0, "DeviceStatus takes 0 as success");
+
+struct PinnedHostRange {
+  std::uintptr_t base = 0;
+  std::size_t bytes = 0;
+};
+
+struct PinnedHostRegistry {
+  std::mutex mutex;
+  std::vector<PinnedHostRange> ranges;
+};
+
+PinnedHostRegistry& PinnedRegistry() {
+  static auto* registry = new PinnedHostRegistry();
+  return *registry;
+}
+
+void RegisterPinnedRange(void* ptr, std::size_t bytes) {
+  if (ptr == nullptr || bytes == 0) return;
+  auto& reg = PinnedRegistry();
+  const std::lock_guard lock(reg.mutex);
+  reg.ranges.push_back(
+      PinnedHostRange{.base = reinterpret_cast<std::uintptr_t>(ptr), .bytes = bytes});
+}
+
+void UnregisterPinnedRange(void* ptr) {
+  if (ptr == nullptr) return;
+  auto& reg = PinnedRegistry();
+  const std::lock_guard lock(reg.mutex);
+  const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+  std::erase_if(reg.ranges, [addr](const PinnedHostRange& r) { return r.base == addr; });
+}
+
+bool IsPinnedRange(const void* ptr, std::size_t bytes) {
+  if (ptr == nullptr || bytes == 0) return false;
+  const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+  std::uintptr_t end = 0;
+  if (__builtin_add_overflow(addr, bytes, &end)) return false;
+  auto& reg = PinnedRegistry();
+  const std::lock_guard lock(reg.mutex);
+  for (const auto& r : reg.ranges) {
+    if (addr >= r.base && end <= r.base + r.bytes) return true;
+  }
+  return false;
+}
 
 cudaStream_t Native(NativeStream stream) { return static_cast<cudaStream_t>(stream.handle); }
 
@@ -126,13 +172,15 @@ DeviceStatus CopyAsync(NativeStream stream, void* to, const void* from, std::siz
   if (InSubmitRegion() && bytes > 0 &&
       (kind == CopyKind::kHostToDevice || kind == CopyKind::kDeviceToHost)) {
     const void* host_ptr = kind == CopyKind::kHostToDevice ? from : to;
-    cudaPointerAttributes attr{};
-    const cudaError_t attr_res = cudaPointerGetAttributes(&attr, host_ptr);
-    if (attr_res != cudaSuccess) {
-      (void)cudaGetLastError();
-    }
-    if (attr_res != cudaSuccess || attr.type == cudaMemoryTypeUnregistered) {
-      return GuardBlockingDriverCall();
+    if (!IsPinnedRange(host_ptr, bytes)) {
+      cudaPointerAttributes attr{};
+      const cudaError_t attr_res = cudaPointerGetAttributes(&attr, host_ptr);
+      if (attr_res != cudaSuccess) {
+        (void)cudaGetLastError();
+      }
+      if (attr_res != cudaSuccess || attr.type == cudaMemoryTypeUnregistered) {
+        return GuardBlockingDriverCall();
+      }
     }
   }
   return Status(cudaMemcpyAsync(to, from, bytes, Kind(kind), Native(stream)));
@@ -223,11 +271,13 @@ std::expected<void*, DeviceStatus> AllocatePinned(std::size_t bytes) {
   if (const cudaError_t r = cudaMallocHost(&pointer, bytes); r != cudaSuccess) {
     return Failed(r);
   }
+  RegisterPinnedRange(pointer, bytes);
   return pointer;
 }
 
 void FreePinned(void* pointer) {
   if (pointer != nullptr) {
+    UnregisterPinnedRange(pointer);
     (void)GuardBlockingDriverCall();
     (void)cudaFreeHost(pointer);
   }

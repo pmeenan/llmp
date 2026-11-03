@@ -70,7 +70,7 @@ __global__ void RawMirror(std::uint16_t* dst, const std::uint16_t* kv, std::uint
 
 bool Supported(const LaunchContext& launch) {
   const auto& device = ggml_cuda_info().devices[launch.device()];
-  return device.cc == 1210 && device.smpbo >= 88576;
+  return device.cc == GGML_CUDA_CC_DGX_SPARK && device.smpbo >= 88576;
 }
 
 bool WorkspaceOverlaps(const LaunchContext& launch, const ggml_tensor* node, std::uint64_t bytes) {
@@ -104,7 +104,7 @@ bool Dsv4HcaTokentileFits(const LaunchContext& launch, const ggml_tensor* node) 
   const auto raw = LlmpOpInt(node->src[3], 0);
   const auto compressed = node->src[1]->ne[1] - raw;
   return tokens >= kDsv4HcaMinRows && tokens <= kDsv4HcaMaxRows && raw >= tokens + 256 &&
-         (compressed == 256 || (compressed == 1024 && tokens <= 2048));
+         (compressed == 256 || (compressed % 512 == 0 && compressed / 512 == 2 && tokens <= 2048));
 }
 
 std::expected<std::uint64_t, KernelFailure> PlanDsv4HcaTokentile(const LaunchContext& launch,

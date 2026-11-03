@@ -1051,6 +1051,37 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     Refuse(c, error);
     return;
   }
+  if (route == Route::kVideoJob && !model->video) {
+    Error error = Refusal(400, "The requested model is not a video generation pipeline",
+                          "invalid_model_type");
+    error.param = "model";
+    Refuse(c, error);
+    return;
+  }
+  if (desc.requires_text_model && !model->vision) {
+    for (const Message& m : parsed->messages) {
+      if (const auto* parts = m.content.parts()) {
+        for (const auto& p : *parts) {
+          if (std::holds_alternative<chat::ImagePart>(p) ||
+              std::holds_alternative<chat::AudioPart>(p) ||
+              std::holds_alternative<chat::VideoPart>(p)) {
+            const std::string_view kind = std::holds_alternative<chat::ImagePart>(p)   ? "image"
+                                          : std::holds_alternative<chat::AudioPart>(p) ? "audio"
+                                                                                       : "video";
+            Error error = Refusal(
+                400,
+                std::format("the conversation cannot be rendered: {} content requires a multimodal "
+                            "renderer",
+                            kind),
+                "unsupported_content_type");
+            error.param = "messages";
+            Refuse(c, error);
+            return;
+          }
+        }
+      }
+    }
+  }
   // A prompt that cannot fit the model's context is refused before it is
   // queued (D-102): text longer than any prompt that fits could render to
   // (the model checks the same before rendering), or more token IDs than

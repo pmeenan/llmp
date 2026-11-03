@@ -33,7 +33,7 @@
 ## Verification & Test Results
 
 1. **Unit & Checkpoint Tests (`tests/unit/speech_pipeline_test.cc`):**
-   - Verified inspection of all 8 real archived TTS checkpoints on `/mnt/llm`:
+   - Verified `config.json` inspection of all 8 real archived TTS checkpoints on `/mnt/llm`:
      - `/mnt/llm/checkpoints/hf/BreezeBlue/Breeze-TTS-2@3e28c5151381a722f1d8661b4118c298caa77aa4/config.json`
      - `/mnt/llm/checkpoints/hf/Qwen/Qwen3-TTS-12Hz-0.6B-Base@5d83992436eae1d760afd27aff78a71d676296fc/config.json`
      - `/mnt/llm/checkpoints/hf/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice@85e237c12c027371202489a0ec509ded67b5e4b5/config.json`

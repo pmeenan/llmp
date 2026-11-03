@@ -497,5 +497,57 @@ TEST(VisionEncoderTest, InspectVisionCheckpointRecognizesRealArchivedCheckpoints
   EXPECT_FALSE(*res) << "Expected false for text-only checkpoint: " << text_only;
 }
 
+TEST(VisionEncoderTest, RealCheckpointGemma4VisionLayerAndAdapterGraphMatchesPyTorchReference) {
+  const std::string safetensors_path =
+      "/mnt/llm/checkpoints/hf/google/"
+      "gemma-4-E2B-it@3e22461f65e89153144f8adb70e3b8c2cc9845a7/model.safetensors";
+  ASSERT_TRUE(std::filesystem::exists(safetensors_path))
+      << "Missing checkpoint: " << safetensors_path;
+
+  auto weights = LoadGemma4VisionSafetensors(safetensors_path, /*layer_index=*/0);
+  ASSERT_TRUE(weights.has_value()) << weights.error();
+
+  constexpr std::uint32_t kNumPatches = 4;
+  constexpr std::uint32_t kPatchDim = 768;
+  std::vector<float> patches(kNumPatches * kPatchDim, 0.0f);
+  for (std::uint32_t p = 0; p < kNumPatches; ++p) {
+    for (std::uint32_t d = 0; d < kPatchDim; ++d) {
+      patches[p * kPatchDim + d] =
+          static_cast<float>(0.05 * std::sin(0.01 * static_cast<double>(p * kPatchDim + d) + 0.3));
+    }
+  }
+  const std::vector<float> pos_y = {0.0f, 0.0f, 1.0f, 1.0f};
+  const std::vector<float> pos_x = {0.0f, 1.0f, 0.0f, 1.0f};
+
+  auto exec_res =
+      ExecuteGemma4VisionLayerAndAdapterGraph(*weights, patches, pos_y, pos_x, kNumPatches);
+  ASSERT_TRUE(exec_res.has_value()) << exec_res.error();
+  ASSERT_EQ(exec_res->layer_output.size(), kNumPatches * 768U);
+  ASSERT_EQ(exec_res->projected_output.size(), kNumPatches * 1536U);
+
+  // Golden reference values computed from the real Gemma-4-E2B-it BF16 safetensors weights.
+  constexpr float kExpectedLayerOut0[8] = {
+      1.5485339f,  -0.4014010f, 0.9098554f, 0.0488741f,
+      -0.4125856f, -0.0453094f, 0.0840583f, 0.0242585f,
+  };
+  constexpr float kExpectedProjOut0[8] = {
+      1.8414950f,  0.9314242f, 0.8486619f, 3.1558980f,
+      -1.3608240f, 0.1337377f, 0.7079813f, -1.2881111f,
+  };
+  constexpr float kExpectedProjOut3[8] = {
+      1.5405706f,  1.6444181f,  1.0608292f, 4.0593307f,
+      -1.6885607f, -0.1216388f, 0.9013434f, -0.8752666f,
+  };
+
+  for (std::size_t i = 0; i < 8; ++i) {
+    EXPECT_NEAR(exec_res->layer_output[i], kExpectedLayerOut0[i], 1e-4f)
+        << "layer_output[0][" << i << "]";
+    EXPECT_NEAR(exec_res->projected_output[i], kExpectedProjOut0[i], 1e-4f)
+        << "projected_output[0][" << i << "]";
+    EXPECT_NEAR(exec_res->projected_output[3 * 1536 + i], kExpectedProjOut3[i], 1e-4f)
+        << "projected_output[3][" << i << "]";
+  }
+}
+
 }  // namespace
 }  // namespace llmp::model

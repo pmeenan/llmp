@@ -1256,7 +1256,6 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
 
   bool bounded = false;
   bool all_aligned = true;
-  std::int64_t widest = 0;
   for (std::uint32_t o = 0; o < p->owners; ++o) {
     const auto* k = Operand(q, static_cast<std::uint8_t>(2 + o));
     const auto* v = Operand(q, static_cast<std::uint8_t>(2 + p->owners + o));
@@ -1268,11 +1267,9 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
         k->ne[1] != v->ne[1] || k->ne[1] <= 0 || static_cast<std::int64_t>(k->ne[1]) > cells)
       return false;
     shape.kv_cells[o] = static_cast<std::int64_t>(k->ne[1]);
-    widest = std::max(widest, shape.kv_cells[o]);
     if (static_cast<std::int64_t>(k->ne[1]) != cells) bounded = true;
     if (k->ne[1] % 256 != 0) all_aligned = false;
   }
-  if (widest != cells) return false;
   shape.bounded_roots = bounded;
   shape.mma_compiled =
       OwnerCommonMmaCompiled(kd, vd, cells, a.softcap) && (!bounded || all_aligned);

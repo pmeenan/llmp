@@ -766,7 +766,10 @@ class Source final : public kernels::SelectedSource {
           declaration.capability->needs_tuning = false;
           declaration.capability->priority = 0;
         } else {
-          declaration.capability->priority = declaration.name.ends_with(".linear.gemv") ? 1 : 0;
+          declaration.capability->priority =
+              declaration.name.ends_with(".linear.gemv")
+                  ? 2
+                  : (declaration.name.ends_with(".linear.gemm") ? 1 : 0);
           if (declaration.name.ends_with(".linear.gemm") ||
               declaration.name.ends_with(".linear.gemv")) {
             declaration.capability->needs_tuning = false;

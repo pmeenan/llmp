@@ -68,7 +68,7 @@ All 12 newly implemented unit tests passed across 5 test suites (alongside all 1
 - `SystemOneEvaluation.ScoreConfidenceAndExpectedValue`: Uniform logits for 3 levels yield $\mu = 2.0$ and confidence $1/3$; bimodal extremes yield confidence $0.0$; point mass yields confidence $1.0$.
 - `SystemOnePrompt.RendersSpansAndCanonicalText`: Confirms exact byte offsets for state, questions, and options.
 - `SystemOneJson.SerializesAnswersAndUsage`: Verifies OpenAPI 0.2.0 JSON structure.
-- `ServerTest.AnswersASystemOneDecision`: Tests end-to-end HTTP exchange over `POST /v1/systemone` returning HTTP 200, ID starting with `sys1-`, and valid answers.
+- `ServerTest.AnswersASystemOneDecision`: Tests HTTP exchange against the test mock `FakeBackend` over `POST /v1/systemone` returning HTTP 200, ID starting with `sys1-`, and valid answers (production `NodeBackend::Decide` returns `400` unless a `ClefDecisionHead` is bound, until `C8` lands).
 - `ServerTest.SystemOneRefusesContextLengthExceeded`: Verifies 400 refusal with param `"state"` when rendered prompt exceeds model's `render_bytes`.
 
 ### 2. Static Quality Checks

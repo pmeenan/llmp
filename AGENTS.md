@@ -342,7 +342,8 @@ the commit gate.
 11. **Product behaviour agents must not undo.** Each is an owner direction;
     detail is in the cited place.
     - *Correctness over expedience; never fabricate or substitute surrogate
-      behaviour (owner, 2026-11-02).* A route, component, mapping, or feature
+      behaviour (D-128).* Make the code meet the claims rather than downgrading
+      the claims. A route, component, mapping, or feature
       that cannot perform the real model computation must refuse honestly
       (`400` / `Rule::kUnsupported`), never return synthetic or surrogate
       output (e.g. `tanh` of language-model logits as PCM audio or MP4 `mdat`

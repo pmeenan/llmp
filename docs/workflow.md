@@ -57,22 +57,6 @@ the main agent to).
 The human may explicitly waive step 2 for a specific trivial change (a typo, a
 doc-only status update). Agents never waive it themselves.
 
-### Review, verification, and commit gate (non-negotiable)
-
-- **Correctness over expedience; never fabricate or imitate:** A route,
-  component, or feature that cannot perform the real computation must refuse
-  with an honest error, never return synthetic or stand-in output.
-- **Evidence gate for `[x]` and support claims:** Never mark a plan item `[x]`
-  or a model-support row `"Served"` / `"Qualified"` without an executed
-  comparison against an independent reference (`llama.cpp`, HF, upstream
-  decoder) on real weights, or a recorded speed measurement against the named
-  comparator, as the claim requires. Same-author FP64 formulas on synthetic
-  fixtures or header/config parsing do not count.
-- **Never game lints or loosen test bounds:** Never loosen a test's
-  numerical/calibration bounds or rewrite magic constants as arithmetic
-  expressions to satisfy a lint or a failing test; fix the underlying code or
-  report the failure honestly.
-
 ## Agent coordination and escalation
 
 Keep one builder responsible for its complete isolated worktree; the orchestrator
@@ -252,8 +236,9 @@ downgrade a heavy-path change to the light loop on their own.
   - **Incremental target builds during iteration:** builders compile only the
     specific test target they are iterating on (`ninja -C build/native <target>_test`)
     before running the slice's final check set.
-- **Don't hand off broken, and never fabricate (owner, 2026-11-02).**
-  Correctness is the key, not expedience, no matter how long the work takes.
+- **Don't hand off broken, and never fabricate (D-128).**
+  Correctness is the key, not expedience, no matter how long the work takes;
+  make the code meet the claims rather than downgrading the claims.
   - A route, component, mapping, or feature that cannot run the real model
     computation must refuse honestly (`400` / `Rule::kUnsupported`), never
     imitate or return synthetic/surrogate output (such as `tanh` of LLM
@@ -275,6 +260,14 @@ downgrade a heavy-path change to the light loop on their own.
     actual Spark job logs (`~/.local/share/llmp/jobs/` on `spark` and
     `spark-b`), never accepting an implementing agent's summary checklist on
     trust.
+  - **Compaction-proof task ledger and grep-verified reporting:** For multi-slice
+    work or review remediation that spans context compactions, maintain a
+    persistent on-disk ledger (outside the context window) recording every
+    finding/requirement, subagent slice, `git diff`/`grep`-verified file path,
+    symbol name, line number, and verbatim `spark-job` log count. Re-read the
+    ledger immediately after any compaction, and never report a file path,
+    symbol, line number, or test count from memory or a compaction summary
+    without grep-checking `HEAD` and reading the actual job log first.
   - Checks pass before you end your turn; if they
   don't, say so plainly instead of papering over it. Skipped or disabled
   tests are called out by name, and a CTest summary with `Skipped` lines is

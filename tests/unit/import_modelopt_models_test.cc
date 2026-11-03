@@ -644,22 +644,40 @@ TEST(ImportModelOptModelsTest, PublishesPinnedNativeTargetWithCompleteSourceAuth
 }
 
 TEST(ImportModelOptModelsTest, NormalizesGptOssMxfp4AndExl3Checkpoints) {
-  const std::array<std::string_view, 2> kPaths = {{
+  constexpr std::string_view kMxfp4Path =
       "/mnt/llm/checkpoints/hf/openai/"
-      "gpt-oss-120b@b5c939de8f754692c1647ca79fbf85e8c1e70f8a",
-      "/mnt/llm/checkpoints/hf/turboderp/"
-      "gpt-oss-120b-exl3@2afc5709f5cd74889dbf1ce0932b03f33edec515",
-  }};
-  for (const auto path : kPaths) {
-    ASSERT_TRUE(std::filesystem::exists(path)) << "Missing required checkpoint: " << path;
-    auto cp = ReadCheckpoint(path);
-    ASSERT_TRUE(cp.has_value()) << "Failed to read " << path << ": " << cp.error().ToString();
+      "gpt-oss-120b@b5c939de8f754692c1647ca79fbf85e8c1e70f8a";
+  ASSERT_TRUE(std::filesystem::exists(kMxfp4Path)) << "Missing required checkpoint: " << kMxfp4Path;
+  {
+    auto cp = ReadCheckpoint(kMxfp4Path);
+    ASSERT_TRUE(cp.has_value()) << "Failed to read " << kMxfp4Path << ": " << cp.error().ToString();
     auto plan = Normalize(std::move(*cp), {4ULL << 30U, 1ULL << 48U});
-    ASSERT_TRUE(plan.has_value()) << "Failed to normalize " << path << ": "
+    ASSERT_TRUE(plan.has_value()) << "Failed to normalize " << kMxfp4Path << ": "
                                   << plan.error().ToString();
     auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
     EXPECT_TRUE(valid.has_value())
-        << "Failed to validate spec for " << path << ": " << valid.error();
+        << "Failed to validate spec for " << kMxfp4Path << ": " << valid.error();
+  }
+
+  // In turboderp/gpt-oss-120b-exl3, hidden_size=2880 is not a multiple of
+  // EXL3's 128-element Hadamard tile, so ExLlamaV3 pads trellis linears to
+  // 2944 while leaving dense norms/embeddings/router at 2880. ReadCheckpoint
+  // pairs all EXL3 trellis parts, and Normalize refuses the mixed 2880/2944
+  // residual width because component execution does not pad/slice activations
+  // across EXL3 linears.
+  constexpr std::string_view kExl3Path =
+      "/mnt/llm/checkpoints/hf/turboderp/"
+      "gpt-oss-120b-exl3@2afc5709f5cd74889dbf1ce0932b03f33edec515";
+  ASSERT_TRUE(std::filesystem::exists(kExl3Path)) << "Missing required checkpoint: " << kExl3Path;
+  {
+    auto cp = ReadCheckpoint(kExl3Path);
+    ASSERT_TRUE(cp.has_value()) << "Failed to read " << kExl3Path << ": " << cp.error().ToString();
+    EXPECT_EQ(cp->container, "exl3");
+    EXPECT_EQ(cp->architecture, "gpt_oss");
+    EXPECT_EQ(cp->quantization, "exl3");
+    auto plan = Normalize(std::move(*cp), {4ULL << 30U, 1ULL << 48U});
+    ASSERT_FALSE(plan.has_value());
+    EXPECT_EQ(plan.error().rule, Rule::kContainer);
   }
 }
 

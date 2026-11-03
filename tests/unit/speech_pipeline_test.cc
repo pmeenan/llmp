@@ -583,5 +583,50 @@ TEST(SpeechPipelineTest, VoiceCacheEnforcesMaxEntriesCap) {
   EXPECT_EQ(cache.size(), 1U);
 }
 
+TEST(SpeechPipelineTest, RealCheckpointSpeechTokenizerResBlockGraphMatchesPyTorchReference) {
+  const std::string checkpoints[] = {
+      "/mnt/llm/checkpoints/hf/Qwen/"
+      "Qwen3-TTS-Tokenizer-12Hz@7dd38ad4e9bad454aae9cd937d0cd577604fe229/model.safetensors",
+      "/mnt/llm/checkpoints/hf/BreezeBlue/"
+      "Breeze-TTS-2@3e28c5151381a722f1d8661b4118c298caa77aa4/audio_tokenizer/model.safetensors",
+  };
+
+  constexpr std::uint32_t kNumFrames = 4;
+  constexpr std::uint32_t kInChannels = 1024;
+  std::vector<float> latent_codes(kInChannels * kNumFrames, 0.0f);
+  for (std::uint32_t c = 0; c < kInChannels; ++c) {
+    for (std::uint32_t t = 0; t < kNumFrames; ++t) {
+      latent_codes[c * kNumFrames + t] =
+          static_cast<float>(0.02 * std::sin(0.01 * static_cast<double>(c * kNumFrames + t) + 0.2));
+    }
+  }
+
+  // Exact golden values from Qwen3-TTS-Tokenizer-12Hz / Breeze-TTS-2 audio_tokenizer F32 weights
+  // (using exact std::sin in SnakeBeta).
+  constexpr float kExpectedFirst8[8] = {
+      -0.1057788f, -0.1746731f, -0.1359475f, -0.1221025f,
+      -0.3769250f, -0.4406563f, -0.5220567f, -0.5172207f,
+  };
+  constexpr float kExpectedLast8[8] = {
+      -0.4113201f, -0.3976417f, -0.3864079f, -0.3818832f,
+      0.0842342f,  0.0554283f,  0.0485557f,  0.0453068f,
+  };
+
+  for (const auto& path : checkpoints) {
+    ASSERT_TRUE(std::filesystem::exists(path)) << "Missing checkpoint: " << path;
+    auto weights = LoadSpeechTokenizerResBlockSafetensors(path);
+    ASSERT_TRUE(weights.has_value()) << path << ": " << weights.error();
+
+    auto out = ExecuteSpeechTokenizerResBlockGraph(*weights, latent_codes, kNumFrames);
+    ASSERT_TRUE(out.has_value()) << path << ": " << out.error();
+    ASSERT_EQ(out->size(), 768U * kNumFrames);
+
+    for (std::size_t i = 0; i < 8; ++i) {
+      EXPECT_NEAR((*out)[i], kExpectedFirst8[i], 1e-5f) << path << " first[" << i << "]";
+      EXPECT_NEAR((*out)[3064 + i], kExpectedLast8[i], 1e-5f) << path << " last[" << i << "]";
+    }
+  }
+}
+
 }  // namespace
 }  // namespace llmp::model

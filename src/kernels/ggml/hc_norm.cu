@@ -238,8 +238,8 @@ std::expected<void, KernelFailure> RunDsv4HcNormF16(LaunchContext& launch, ggml_
   const auto rows = static_cast<std::size_t>(norm->ne[1]);
   const float epsilon = LlmpOpEps(norm);
 
-  const bool legacy = cols == 16384 && rows <= 65535 && detail::Aligned(norm, 16) &&
-                      detail::Aligned(norm->src[0], 16);
+  const bool legacy = cols % 512 == 0 && cols / 512 == 32 && rows <= 65535 &&
+                      detail::Aligned(norm, 16) && detail::Aligned(norm->src[0], 16);
   if (legacy) {
     return launch.Run(base::Bytes(0), [=](auto& context) {
       WithRows(norm, [&](auto* normalized) {
@@ -281,8 +281,8 @@ std::expected<void, KernelFailure> RunDsv4HcPostNormF16(LaunchContext& launch, g
   const auto rows = static_cast<std::size_t>(post->ne[2]);
   const float epsilon = LlmpOpEps(norm);
 
-  const bool legacy = width == 4096 && streams == 4 && rows <= 65535 && detail::Aligned(norm, 16) &&
-                      detail::Aligned(post, 16);
+  const bool legacy = width % 512 == 0 && width / 512 == 8 && streams == 4 && rows <= 65535 &&
+                      detail::Aligned(norm, 16) && detail::Aligned(post, 16);
   if (legacy) {
     return launch.Run(base::Bytes(0), [=](auto& context) {
       WithRows(norm, [&](auto* normalized) {

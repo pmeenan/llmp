@@ -151,6 +151,16 @@ std::expected<Key, std::string_view> Classify(const spec::Mapping& t, std::strin
   for (std::size_t i = 0; nested != key && i < t.auxiliary.size(); ++i)
     if (auxiliary_match(nested, t.auxiliary[i].prefix))
       return Key{.auxiliary = static_cast<std::uint32_t>(i)};
+  if (const auto dot = key.rfind('.'); dot != std::string_view::npos && dot + 1 < key.size()) {
+    const auto suffix = key.substr(dot + 1);
+    if (std::ranges::all_of(suffix, [](char c) { return c >= '0' && c <= '9'; })) {
+      if (const auto parent = Classify(t, container, key.substr(0, dot), false, source)) {
+        if (parent->kind == MetadataClass::kSelected)
+          return Key{.auxiliary = static_cast<std::uint32_t>(t.auxiliary.size())};
+        if (parent->kind == MetadataClass::kAuxiliary) return *parent;
+      }
+    }
+  }
   const auto semantic_match = [&](std::string_view candidate, std::string_view semantic) {
     return semantic.ends_with('*') ? candidate.starts_with(semantic.substr(0, semantic.size() - 1))
            : semantic.ends_with('.')
@@ -168,16 +178,6 @@ std::expected<Key, std::string_view> Classify(const spec::Mapping& t, std::strin
   if ((key.size() > own.size() && key.starts_with(own) && key[own.size()] == '.') ||
       key.starts_with("llmp."))
     return std::unexpected(kUnconsumedSemantics);
-  if (const auto dot = key.rfind('.'); dot != std::string_view::npos && dot + 1 < key.size()) {
-    const auto suffix = key.substr(dot + 1);
-    if (std::ranges::all_of(suffix, [](char c) { return c >= '0' && c <= '9'; })) {
-      if (const auto parent = Classify(t, container, key.substr(0, dot), false, source)) {
-        if (parent->kind == MetadataClass::kSelected)
-          return Key{.auxiliary = static_cast<std::uint32_t>(t.auxiliary.size())};
-        if (parent->kind == MetadataClass::kAuxiliary) return *parent;
-      }
-    }
-  }
   // A transformers config's key no rule classifies: known provenance (its
   // entry after the mapping's own and the unread slot), else refused.
   if (HfConfigSource(container)) {
@@ -501,9 +501,21 @@ bool SourceDescriptor(const Tensor& tensor) {
     }
   } else
     return false;
-  if (tensor.dims.size() != expected.rank) return false;
-  for (std::size_t i = 0; i < tensor.dims.size(); ++i)
-    if (tensor.dims[i] != expected.ne[tensor.dims.size() - 1 - i]) return false;
+  if (tensor.dims.size() > 8 ||
+      std::min<std::size_t>(tensor.dims.size(), format::kMaxDims) != expected.rank)
+    return false;
+  std::array<std::uint64_t, format::kMaxDims> folded_ne{1, 1, 1, 1};
+  for (std::size_t d = 0; d < tensor.dims.size(); ++d) {
+    std::uint64_t& ne = folded_ne.at(std::min(d, format::kMaxDims - 1));
+    const std::uint64_t dim = tensor.dims[tensor.dims.size() - 1 - d];
+    if (d < format::kMaxDims) {
+      ne = dim;
+    } else if (__builtin_mul_overflow(ne, dim, &ne)) {
+      return false;
+    }
+  }
+  for (std::size_t d = 0; d < expected.rank; ++d)
+    if (folded_ne[d] != expected.ne[d]) return false;
   return true;
 }
 
@@ -588,8 +600,14 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
       const auto codes = group.members.find(source_parts->parts().front().role);
       if (codes == group.members.end()) return Bad("gathered tensor has no data part");
       count = codes->second.size();
-      if (out.format.shape.rank != 2 || count == 0) return Bad("only matrices may be gathered");
-      if (group.experts) {
+      const bool expert_vectors = group.experts && out.format.shape.rank == 1 &&
+                                  out.format.layout == format::Layout::kDense;
+      if ((out.format.shape.rank != 2 && !expert_vectors) || count == 0)
+        return Bad("only matrices may be gathered");
+      if (expert_vectors) {
+        out.format.shape.rank = 2;
+        out.format.shape.ne[1] = count;
+      } else if (group.experts) {
         out.format.shape.rank = 3;
         out.format.shape.ne[2] = count;
       } else {
@@ -627,6 +645,9 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
         role = &r;
         break;
       }
+    if (role && !role->experts && out.format.shape.rank == 3) {
+      out.non_expert_3d = true;
+    }
     // The role's declared squeeze (components::ImportTransform): a
     // converter's extra unit axis dropped, the same bytes.
     const components::ImportTransform* transform = role ? RoleTransform(table, *role) : nullptr;
@@ -709,7 +730,7 @@ void CanonicalParts(const std::vector<TensorAssembly>& outputs, spec::Source& so
       source.tensors.push_back({.name = PartName(out.name, part.role, out.format.encoding),
                                 .format = out.format,
                                 .part = part.role,
-                                .experts = out.format.shape.rank == 3});
+                                .experts = out.format.shape.rank == 3 && !out.non_expert_3d});
     }
   }
 }
@@ -1388,7 +1409,7 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     const auto part = parts ? parts->Find(tensor.part) : std::nullopt;
     if (!part || tensor.part != name->part ||
         (tensor.experts != name->experts && !IndexedSource(s, t)) || tensor.format.stacked != 1 ||
-        tensor.dims.size() > format::kMaxDims)
+        tensor.dims.size() > (IndexedSource(s, t) ? 8U : format::kMaxDims))
       return Bad("tensor is not a complete source part", ItemKind::kTensor, i);
     if (s.container == "exl3") {
       if (tensor.part == format::PartRole::kData) {

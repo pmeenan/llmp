@@ -553,7 +553,7 @@ TEST_F(LlmServingTest, RealLlmDecisionExecution) {
     EXPECT_TRUE(charge_funded.Add(funded, hidden_bytes + workspace_bytes));
   }
 
-  auto eval_res = llmp::model::EvaluateClefJointHead(
+  auto eval_res = llmp::model::ExecuteClefJointHeadGraph(
       bound_clef->weights, bound_clef->config, *extracted, seq_len, encoded_rec->input_ids,
       *encoded_rec, bound_clef->output_embedding_table, bound_clef->vocab_size);
   ASSERT_TRUE(eval_res.has_value()) << eval_res.error();

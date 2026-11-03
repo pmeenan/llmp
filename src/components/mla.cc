@@ -429,7 +429,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         const ir::TensorId vb_view =
             b.View(kvb, Shape({d.kv_lora_rank, d.v_dim, d.heads, 1}),
                    {unit, row_bytes, head_bytes, total_bytes}, d.qk_nope_dim * row_bytes);
-        w_vb = b.Cont(vb_view);
+        w_vb = vb_view;
       }
     }
 

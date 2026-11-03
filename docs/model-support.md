@@ -68,18 +68,6 @@ time. Shared prompt-completion first-token publication remains open.
   and dequantization/decode kernel primitives (e.g. AWQ, GPTQ, compressed-tensors) are
   verified at the import and kernel level, but the composite architecture is not served
   end-to-end.
-- **Pipeline & Contract Qualified (M3.5):** The speculative decoding or decision
-  pipeline contract (e.g. EAGLE-3, DFlash/2/Laguna, MTP, Jev /v1/systemone) has its
-  feature fusion, verification, and state transition contracts tested in helper fixtures,
-  but end-to-end multi-stream runtime serving and real-weight reference comparisons are
-  still open.
-- **Pipeline & Stage Qualified (M3.5):** Multimodal stage helper contracts (e.g. vision/audio
-  encoders, $2\times 2$ spatial merge, Conformer 128-mel audio) are tested in isolated
-  fixtures; production serving currently refuses multimodal chat parts (`400`) until
-  real encoder components and embedding injection are wired.
-- **Pipeline & Route Qualified (M3.5):** Specialized execution pipelines (flow-matching
-  DiT, spatio-temporal VAE, speech streaming) are qualified through component references
-  and routing protocols, rather than the primary LLM completion server.
 - **Harness-only:** runs only in a benchmark harness under `benchmarks/`.
 - **Fixture:** a small M2 test model, harness-only, never served.
 
@@ -159,10 +147,10 @@ are recorded separately as they complete.
 | [Kimi Linear, GLM-4.7/5.1 & Mistral Small 4](#kimi-linear-glm-47-and-mistral-small-4) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF and EXL3 | import-only (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
 | [Frontier Models (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)](#frontier-architectures-gpt-oss-mimo-2-llama-4-scout-muse-glimmer) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, MXFP4, safetensors, and EXL3 | import-only (swiglu_oai, separate output gate, expert/router bias) |
 | [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Importer & Decode Kernel Only (M3.5; reference comparison open) | import-only (4-bit/8-bit groupwise affine & symmetric, static `g_idx`) |
-| [Drafter Pipeline Families](#drafter-pipeline-families) (`EAGLE-3`, `DFlash2`, `LiLiCorr`, MTP, Assistants) | drafter | Test-support config/reference helpers only (tests/support/); not reachable from production serving (C8 open) | unsupported (speculative token verification, feature fusion, Markov codebooks) |
-| [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) (`EmbeddingGemma-2`) | encoder / composition | Test-support config/reference helpers only (tests/support/); not reachable from production serving (C8 open) | unsupported ($2\times 2$ spatial merge, Conformer 128-mel audio, mean pooling) |
-| [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (`Clef`, `Clef-flash`, `Clef-omni`) | decision target | Test-bound reference helpers only (src/model/clef_pipeline.{h,cc}); not reachable from production serving (C8 open) | unsupported (125M joint schema head, ragged multi-request batching) |
-| [Media Generation & Speech Models](#media-generation-and-speech-models) (`Ming-Image`, `MiniMax-H3`, `LTX-2.5`, `Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`) | generation / speech / MCP | Test-support config/reference helpers only (tests/support/); not reachable from production serving (C8 open) | unsupported (flow-matching DiT, 4-channel RGBA, spatio-temporal VAE, 1-frame priority speech streaming, MCP stdio) |
+| [Drafter Pipeline Families](#drafter-pipeline-families) (`EAGLE-3`, `DFlash2`, `LiLiCorr`, MTP, Assistants) | drafter | Declarative mappings (`src/spec/mappings/drafters.{h,cc}`) & IR graphs (`src/model/drafter_pipeline.{h,cc}`) + test-support helpers (`tests/support/`); standalone drafters not yet served end-to-end (`C8` open) | component-correct (feature fusion, dynamic conv, Markov codebooks, centroid shortlist; end-to-end serving open) |
+| [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) (`EmbeddingGemma-2`) | encoder / composition | IR stage graphs (`src/model/vision_encoder.{h,cc}`, `src/model/embedding_pipeline.{h,cc}`) + test-support helpers (`tests/support/`); not reachable from production serving (`C8` open) | component-correct ($2\times 2$ spatial merge, Gemma 4 vision layer+adapter IR, EmbeddingGemma-2 pooling+projection IR; serving open) |
+| [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (`Clef`, `Clef-flash`, `Clef-omni`) | decision target | IR `JointSchemaHead` graph (`src/model/clef_pipeline.{h,cc}`) bound in tests via `SetClefDecisionHead`; `Server::Make` registration open (`C8` open) | component-correct (125M joint schema head IR graph, ragged multi-request batching; production runner registration open) |
+| [Media Generation & Speech Models](#media-generation-and-speech-models) (`Ming-Image`, `MiniMax-H3`, `LTX-2.5`, `Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`) | generation / speech / MCP | IR stage graphs (`src/model/speech_pipeline.{h,cc}`, `src/model/video_pipeline.{h,cc}`) + test-support helpers (`tests/support/`); not reachable from production serving (`C8` open) | component-correct (SnakeBeta ResBlock IR, LTX-2.5 VAE stage IR, MCP stdio; end-to-end serving open) |
 | [Qwen2.5-0.5B-Instruct FP16](#m2-fixtures) | target | Served (M3.5, on the shared engine) | paged-correct |
 | [Qwen2.5-0.5B-Instruct EXL3](#m2-fixtures) 4.0 and 4.5 bpw | target | Served (M3.5, on the shared engine) | paged-correct |
 
@@ -197,16 +185,13 @@ normalization in `src/import/`, and isolated component execution / GGML lowering
 verified in unit tests (`components_catalog_gpu_test.cc`,
 `m35_format_and_kernel_qualification_test.cc`), while the media/decision/drafter/embedding
 breadth families (`EAGLE-3`, `DFlash2`, `LiLiCorr`, `Clef`, `MiniMax-H3`, `LTX-2.5`,
-`Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`, `EmbeddingGemma-2`) have test-support config/reference
-helpers in `tests/support/` (and `src/model/clef_pipeline.{h,cc}` for test-bound `SetClefDecisionHead`) that are not reachable from production serving (`C8` open);
-none of these breadth families are yet served or verified against real-weight reference
-outputs in `llmp-runtime`:
+`Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`, `EmbeddingGemma-2`) have IR stage/head graph builders in `src/model/` (`clef_pipeline`, `embedding_pipeline`, `drafter_pipeline`, `vision_encoder`, `speech_pipeline`, `video_pipeline`), standalone drafter mappings in `src/spec/mappings/drafters.{h,cc}`, and test-support config/reference helpers in `tests/support/` that are verified against PyTorch golden outputs on the real checkpoints in unit tests, but are not yet registered as end-to-end production runners in `Server::Make` (`C8` open):
 
 - **Image generation (`/v1/images/*`, `/sdapi/v1/*`, chat image routes):** `NodeBackend::GenerateImages`
   executes `ImageModel::Run` (`Qwen-Image-2.1`) end-to-end (`n = 1`, non-edit) via `temp_output_dir` and
   encodes the generated `width * height * 4` RGBA8 image buffer to PNG; `/v1/images/edits`, `/sdapi/v1/img2img`, and `n > 1` are explicitly refused (`400`) until edit/batch diffusion execution is wired.
 - **Decision models (`/v1/systemone`):** `NodeBackend::Decide` executes
-  `model::EncodeClefRecord`, `Llm::ScorePrompt`, and `model::EvaluateClefJointHead` only when a
+  `model::EncodeClefRecord`, `extract_hidden_states`, and `model::ExecuteClefJointHeadGraph` only when a
   `Llm::ClefDecisionHead` is explicitly bound in tests, and refuses ordinary LLMs or models without a
   bound decision head (`400 / invalid_model_type`) in production; `Server::Make` does not register
   `kDecision` runners (`C8` open).
@@ -224,7 +209,8 @@ Similarly, production speculative serving in `llmp-runtime` uses `VerifyDraft` a
 `SampleDraft` with validated drafter models (such as DSpark and Qwen3.8 MTP);
 host-mediated sampled draft verification (`VerifySampledDraft`), confidence-budgeted
 verification (`AdmitDraftsByConfidence`, `ChooseConfidenceVerifyRows`, `min_draft_confidence`),
-and history-copy drafting (`ProposeHistoryCopyDrafts`) are wired in `Llm::Policy()` for
+and history-copy drafting (`ProposeHistoryCopyDrafts`, with `set_history_copy_fallback`
+currently exercised in unit tests via `engine_llm_test`) are wired in `Llm::Policy()` for
 correctness (while device-native sampled verification without per-pass D2H readback and
 GB10 calibration/speed benchmarks remain open), and EXL3 half-bit support compiles the 3
 upstream ExLlamaV3 `mul1` K=1..3 half-bit rates (`1.5, 2.5, 3.5` bpw) on GPU with CPU
@@ -1510,7 +1496,7 @@ policy recorded. No broad speed parity claim follows from the batching gain.
 - **Architectures:** `gpt_oss` (20B/120B MXFP4), `mimo2` (MiMo-V2.6-Flash), `llama4`
   (Llama 4 Scout 17B-16E), `muse_glimmer` (Muse Glimmer 30B), `qwen3next` (80B-A3B),
   `lfm2` (24B-A2B), `minimax_m2` (MiniMax-M2.7), and `cohere2` (Tiny-Aya).
-- **Checkpoints:** Pinned GGUF, MXFP4, safetensors, and EXL3 fixtures on `/mnt/llm`.
+- **Checkpoints:** Pinned GGUF, MXFP4, safetensors, and EXL3 fixtures on `/mnt/llm` (`turboderp/gpt-oss-120b-exl3` is reader-qualified via `ReadCheckpoint` only and refused at `Normalize` because its `2880` residual width is 128-padded to `2944` in EXL3 trellis tiles while dense norms/embeddings/router remain `2880`).
 - **Status (`Spec & Importer Only`):** Tested across synthesis, layout, step graphs, and checkpoint headers;
   real-weight reference output comparisons remain open
   ([frontier report](experiments/m35-gpt-oss-mimo-scout-muse-mappings/README.md),
@@ -1536,11 +1522,11 @@ policy recorded. No broad speed parity claim follows from the batching gain.
 - **Families:** `EAGLE-3` (`kEagle3`, `kMistralEagle`, `kCohereEagle`), `kGemma4Assistant`,
   `DFlash` / `DFlash2` (`kDFlash`, `kDFlash2`, `kDFlashLaguna`), `LiLiCorr`, `kMuseGlimmerAssistant`.
 - **Checkpoints:** All 15 archived drafter checkpoints on `/mnt/llm`.
-- **Status (`Test-support config/reference helpers only (tests/support/); not reachable from production serving (C8 open)`):**
-  Standalone config parsing, tensor header inspection, and CPU reference helpers in `tests/support/`
+- **Status (`Declarative mappings & IR graphs + test-support helpers; standalone drafters not yet served end-to-end (C8 open)`):**
+  Declarative mappings (`Eagle3Mapping`, `DFlash2DraftMapping`, `LiLiCorrDraftMapping` in `src/spec/mappings/drafters.{h,cc}`), IR graph builders (`ExecuteEagle3FeatureFusionGraph`, `ExecuteDFlash2DynamicConvGraph`, `ExecuteDFlash2CandidateSelectorGraph`, `ExecuteLiLiCorrScorerGraph`, `ExecuteGemma4CentroidShortlistGraph` in `src/model/drafter_pipeline.{h,cc}`), and test-support config/reference helpers in `tests/support/`
   ([drafters report](experiments/m35-drafters-eagle3-dflash2-and-mtp/README.md));
   MTP and DSpark/block drafters run in production `Llm` cascades (`src/runtime/llm_execution.cc`).
-  Includes test-support helper math for EAGLE-3 feature concatenation/fusion, DFlash2 low-rank Markov transition
+  Includes IR graph builders and reference helpers for EAGLE-3 feature concatenation/fusion, DFlash2 low-rank Markov transition
   codebooks, Gemma 4 masked embedding centroid shortlist (2048 centroids, 262,144-element
   token ordering), LiLiCorr dynamic 1D convolution, and MTP stage validation.
 
@@ -1550,11 +1536,11 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   carrier at 16 kHz / 128 mels / 30 s windows, `/v1/audio/transcriptions`), `SigLIP`,
   `Llama 4 Tiles`, `Pixtral`, `DeepSeek V4 Vision-Exp` (N-layout), `Qwen3-Omni`, and
   `EmbeddingGemma-2` (`google/embeddinggemma-2`).
-- **Status (`Test-support config/reference helpers only (tests/support/); not reachable from production serving (C8 open)`):**
-  Standalone grid calculators, patch extraction, and embedding projection helpers in `tests/support/`,
+- **Status (`IR stage graphs + test-support helpers; not reachable from production serving (C8 open)`):**
+  IR stage/head graph builders (`ExecuteGemma4VisionLayerAndAdapterGraph` in `src/model/vision_encoder.{h,cc}` and `ExecuteEmbeddingGemma2HeadGraph` in `src/model/embedding_pipeline.{h,cc}`) verified against PyTorch golden outputs on the real checkpoints alongside standalone grid calculators, patch extraction, and reference helpers in `tests/support/`,
   with chat media header/budget intake wired on `/v1/chat/completions` while chat media parts
-  (`image_url`, `input_audio`, `video_url`) are refused with `400` until vision/audio encoder
-  components and live embedding injection are wired under `C8`
+  (`image_url`, `input_audio`, `video_url`) are refused with `400` until full vision/audio encoder
+  stages and live embedding injection are wired under `C8`
   ([vision report](experiments/m35-vision-towers-and-multimodal-encoders/README.md),
   [audio report](experiments/m35-audio-intake-and-windowing/README.md),
   [EmbeddingGemma report](experiments/m35-embeddinggemma2-assessment/README.md)).
@@ -1562,9 +1548,9 @@ policy recorded. No broad speed parity claim follows from the batching gain.
 ## Decision Models over Jev /v1/systemone
 
 - **Models:** `Cloudflare/clef`, `Cloudflare/clef-flash`, `Cloudflare/clef-omni`.
-- **Status (`Test-bound reference helpers only (src/model/clef_pipeline.{h,cc}); not reachable from production serving (C8 open)`):**
-  Prompt/span encoding, joint schema head evaluation (`EvaluateClefJointHead`), and ragged multi-request
-  batching reference helpers live in `src/model/clef_pipeline.{h,cc}` (invoked only when `SetClefDecisionHead` is bound in tests); `/v1/systemone` (`NodeBackend::Decide`) refuses
+- **Status (`IR JointSchemaHead graph (src/model/clef_pipeline.{h,cc}) bound in tests via SetClefDecisionHead; Server::Make registration open (C8 open)`):**
+  Prompt/span encoding (`EncodeClefRecord`), IR `JointSchemaHead` graph evaluation (`BuildClefJointHeadGraph`, `ExecuteClefJointHeadGraph`, `ExecuteClefJointHeadGraphBatch`), and ragged multi-request
+  batching live in `src/model/clef_pipeline.{h,cc}` (verified against PyTorch `joint_schema_model.py` golden outputs on all three real checkpoints and invoked when `SetClefDecisionHead` is bound in tests); `/v1/systemone` (`NodeBackend::Decide`) refuses
   requests with `400 / invalid_model_type` in production (`Server::Make` does not register `kDecision`
   runners; `C8` open)
   ([clef report](experiments/m35-clef-decision-head-and-execution/README.md),
@@ -1582,15 +1568,15 @@ policy recorded. No broad speed parity claim follows from the batching gain.
     tested on synthetic fixtures while real-weight reference image comparisons remain open
     ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
     [WebUI report](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md)).
-  - `MiniMax-H3` & `LTX-2.5` (`Test-support config/reference helpers only (tests/support/); not reachable from production serving (C8 open)`):
-    Standalone spatio-temporal grid calculator (`tests/support/`) and `/v1/videos`
+  - `MiniMax-H3` & `LTX-2.5` (`IR stage graph + test-support helpers; not reachable from production serving (C8 open)`):
+    IR video VAE stage graph (`BuildLtx25VideoVaeStageGraph`, `ExecuteLtx25VideoVaeStageGraph` in `src/model/video_pipeline.{h,cc}` verified against PyTorch golden outputs on `Lightricks/LTX-2.5`), standalone spatio-temporal grid calculator (`tests/support/`), and `/v1/videos`
     async job lifecycle (`VideoJobStore` with `RequestMemory` MP4 accounting and cancellation on `DELETE`);
     `NodeBackend::GenerateVideo` executes bound `Served::video_generator()` callbacks and refuses
     unbound models with `400` (`Server::Make` does not register `kVideo` runners; `C8` open)
     ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
     [routes report](experiments/m35-media-generation-routes/README.md)).
-  - Text-to-Speech & Transcriptions (`Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`: `Test-support config/reference helpers only (tests/support/); not reachable from production serving (C8 open)`):
-    `Breeze-TTS-2`, `Kokoro-82M` (test-support English phoneme rule table (not misaki) + safe PyTorch
+  - Text-to-Speech & Transcriptions (`Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`: `IR stage graph + test-support helpers; not reachable from production serving (C8 open)`):
+    IR SnakeBeta residual block graph (`BuildSpeechTokenizerResBlockGraph`, `ExecuteSpeechTokenizerResBlockGraph` in `src/model/speech_pipeline.{h,cc}` verified against PyTorch golden outputs on `Qwen3-TTS-Tokenizer-12Hz` and `Breeze-TTS-2`), `Kokoro-82M` (test-support English phoneme rule table (not misaki) + safe PyTorch
     zip/pickle reader), `Qwen3-TTS-12Hz` (`/v1/audio/speech` with 1-frame priority chunk schedule
     and speaker cache), and `/v1/audio/transcriptions` have standalone helpers in `tests/support/`
     and HTTP routes; `NodeBackend::SynthesizeSpeech` and `TranscribeAudio` execute bound

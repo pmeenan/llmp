@@ -137,40 +137,13 @@ std::expected<VideoJobStatus, Error> VideoJobStore::CreateJob(VideoJobRequest re
                                                               MemoryCharge charge) {
   const std::scoped_lock lock(mutex_);
   PruneExpiredLocked(now_epoch_s);
-  if (max_stored_jobs_ == 0) {
-    return std::unexpected(Error{.status = 429,
-                                 .type = "rate_limit_error",
-                                 .message = "video job storage is full (max_stored_jobs=0)",
-                                 .param = {},
-                                 .code = "video_job_store_full"});
-  }
-  while (jobs_.size() >= max_stored_jobs_) {
-    auto oldest = jobs_.end();
-    std::int64_t oldest_ts = std::numeric_limits<std::int64_t>::max();
-    for (auto it = jobs_.begin(); it != jobs_.end(); ++it) {
-      if (!IsTerminalVideoJobState(it->second.status.state)) {
-        continue;
-      }
-      const std::int64_t ts = it->second.status.completed_at > 0 ? it->second.status.completed_at
-                                                                 : it->second.status.created_at;
-      if (oldest == jobs_.end() || ts < oldest_ts ||
-          (ts == oldest_ts && it->first < oldest->first)) {
-        oldest = it;
-        oldest_ts = ts;
-      }
-    }
-    if (oldest == jobs_.end()) {
-      break;
-    }
-    jobs_.erase(oldest);
-  }
-  if (jobs_.size() >= max_stored_jobs_) {
-    return std::unexpected(Error{
-        .status = 429,
-        .type = "rate_limit_error",
-        .message = "too many active video generation jobs; retry after existing jobs complete",
-        .param = {},
-        .code = "video_job_store_full"});
+  if (max_stored_jobs_ > 0 && jobs_.size() >= max_stored_jobs_) {
+    return std::unexpected(
+        Error{.status = 429,
+              .type = "rate_limit_error",
+              .message = "too many stored video generation jobs; retry after existing jobs expire",
+              .param = {},
+              .code = "video_job_store_full"});
   }
   const std::int64_t effective_ttl = ttl_s > 0 ? ttl_s : retention_seconds_;
   std::string id = std::format("video_{:016x}", next_id_++);

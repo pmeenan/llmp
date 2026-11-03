@@ -236,7 +236,8 @@ cudaError_t Launch(ggml_backend_cuda_context& ctx, const mmq_args& args, const f
   const int cc = ggml_cuda_info().devices[device].cc;
   // IQ2 gate/up experts over a prefill chunk of
   // kDsv4StagePairMinRows to kDsv4StageMaxRows tokens.
-  if (cc != 1210 || args.type_x != kType || args.ncols_x < 256 || args.ncols_x % 256 != 0 ||
+  if (cc != GGML_CUDA_CC_DGX_SPARK || args.type_x != kType || args.ncols_x < 256 ||
+      args.ncols_x % 256 != 0 ||
       args.nrows_x <= 0 || args.nrows_x % 128 != 0 || args.ncols_max < kDsv4StagePairMinRows ||
       args.ncols_max > kDsv4StageMaxRows || args.ncols_dst <= 0 ||
       args.ncols_dst % args.ncols_max != 0 ||

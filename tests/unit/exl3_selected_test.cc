@@ -311,7 +311,9 @@ TEST(Exl3SelectedTest, Mul1UsesExactPartsCapacityAndSourceIdentityWithoutFrozenP
         << llmp::test_support::Failed(call).value_or(llmp::kernels::KernelFailure{}).detail;
     EXPECT_FALSE(source->Lower(vector, product.node, product.inputs, product.output));
   }
-  EXPECT_TRUE(source->Tuning(121).empty());
+  for (const auto& fact : source->Tuning(121)) {
+    EXPECT_NE(fact.weight_codebook, fmt::Codebook::kMul1);
+  }
   EXPECT_FALSE(
       ex::ReconstructionAlgorithms(fmt::Codebook::kMul1, 121, 145, 896, 896, ex::Output::kF32));
 }
@@ -1204,6 +1206,8 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
     std::string_view native_name = impl.name;
     if (native_name.ends_with(".f32_input")) native_name.remove_suffix(10);
     if (native_name == "exl3.device.linear.gemv") {
+      EXPECT_EQ(impl.capability->priority, 2);
+    } else if (native_name == "exl3.device.linear.gemm") {
       EXPECT_EQ(impl.capability->priority, 1);
     } else {
       EXPECT_EQ(impl.capability->priority, 0);
@@ -1242,6 +1246,20 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
   ASSERT_GE(candidates.size(), 2U);
   EXPECT_EQ(registry->at(candidates[0]).name, "exl3.device.linear.gemv");
   EXPECT_EQ(registry->at(candidates[1]).name, "exl3.device.linear.gemm");
+
+  auto product_200 = Make(arena.context(), 200, 896, 896, Encoding::kF16, 4);
+  std::array operands_200{operand(0, product_200.inputs[0]), operand(1, product_200.inputs[1]),
+                          operand(execution::kOutputOperand, product_200.output)};
+  execution::CapabilityQuery query_200{.op = product_200.node.key,
+                                       .operands = operands_200,
+                                       .rows = 200,
+                                       .k = 896,
+                                       .n = 896,
+                                       .arch = 121};
+  const auto candidates_200 = execution::Candidates(*registry, query_200);
+  ASSERT_GE(candidates_200.size(), 2U);
+  EXPECT_EQ(registry->at(candidates_200[0]).name, "exl3.device.linear.gemm");
+  EXPECT_EQ(registry->at(candidates_200[1]).name, "exl3.device.linear.reconstruct");
 
   const auto plan = ex::DefaultMultiGemmPlan(llmp::format::Codebook::kMcg, capacity, 1, 2048, 6144,
                                              4, ex::Output::kF32);

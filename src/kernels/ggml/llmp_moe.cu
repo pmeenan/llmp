@@ -803,7 +803,7 @@ std::expected<std::uint64_t, KernelFailure> PlanMoeGemm(const LaunchContext& lau
     return std::unexpected(checked.error());
   }
   const auto& device = ggml_cuda_info().devices[launch.device()];
-  if (device.cc != 1210 || !moe::GroupedGemmAvailable()) {
+  if (device.cc != GGML_CUDA_CC_DGX_SPARK || !moe::GroupedGemmAvailable()) {
     return Refused("the NVFP4 grouped GEMM runs on a compute capability 12.1 device only");
   }
   return static_cast<std::uint64_t>(moe::GroupedGemmScratch(LlmpOpInt(node, 0), device.nsm));

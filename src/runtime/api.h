@@ -407,7 +407,7 @@ class VideoJobStore {
  public:
   using ApiError = Error;
   static constexpr std::int64_t kRetentionSeconds = 3600;
-  static constexpr std::size_t kDefaultMaxStoredJobs = 256;
+  static constexpr std::size_t kDefaultMaxStoredJobs = 0;
   struct FundedContent {
     std::vector<std::byte> body;
     MemoryCharge charge;

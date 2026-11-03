@@ -2539,7 +2539,8 @@ class FakeBackend final : public api::Backend {
              .render_bytes = 0,
              .display_name = {},
              .description = {},
-             .image = true},
+             .image = true,
+             .video = true},
             {.name = "whisper",
              .chat = false,
              .context = 0,
@@ -6562,6 +6563,23 @@ TEST_F(ServerTest, ServesAudioSpeechSynthesis) {
 }
 
 TEST_F(ServerTest, VideoJobLifecycleRoutes) {
+  // POST /v1/videos targeting a non-video chat model is refused immediately in OnParsed with 400.
+  const std::string non_video_body =
+      R"({"model":"alpha","prompt":"flowing river","size":"832x480","num_frames":81,"fps":24})";
+  const std::string non_video_raw = Exchange(PostPath("/v1/videos", non_video_body));
+  EXPECT_THAT(non_video_raw, StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(non_video_raw, HasSubstr("invalid_model_type"));
+  EXPECT_EQ(backend_.generate_video_calls.load(), 0U);
+
+  // POST /v1/chat/completions with an image_url part targeting a non-multimodal model is refused
+  // immediately with 400 before queuing or running backend completion.
+  const std::string chat_media_body =
+      R"({"model":"alpha","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]})";
+  const std::string chat_media_raw = Exchange(Post(chat_media_body));
+  EXPECT_THAT(chat_media_raw, StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(chat_media_raw, HasSubstr("image content requires a multimodal renderer"));
+  EXPECT_EQ(backend_.chat_calls.load(), 0U);
+
   // POST /v1/videos
   const std::string create_body =
       R"({"model":"image","prompt":"flowing river","size":"832x480","num_frames":81,"fps":24,"seed":42})";
@@ -7174,20 +7192,39 @@ TEST(ApiFixes, ToolChoiceEffortClefAndVideoJobs) {
   ASSERT_FALSE(bad_sys1.has_value());
   EXPECT_EQ(bad_sys1.error().status, 400);
 
-  // 3. B-11: VideoJobStore enforces max_stored_jobs cap.
+  // 3. B-11 / S1 P2-2: VideoJobStore defaults to max_stored_jobs=0 (unlimited count, bounded by
+  //    RequestMemory and retention TTL, D-102) and never evicts unexpired terminal jobs before
+  //    expires_at.
   {
-    api::VideoJobStore store;
-    store.set_max_stored_jobs(2);
+    api::VideoJobStore default_store;
+    EXPECT_EQ(default_store.max_stored_jobs(), 0U);
     api::VideoJobRequest vreq{};
     vreq.model = "image";
     vreq.prompt = "p";
-    // Fill active jobs up to max_stored_jobs (2) and verify 3rd active job is refused.
+    std::string first_id;
+    for (int i = 0; i < 260; ++i) {
+      auto created = default_store.CreateJob(vreq, 100 + i, 3600);
+      ASSERT_TRUE(created.has_value());
+      if (i == 0) first_id = created->id;
+      ASSERT_TRUE(default_store.CompleteJob(created->id, {std::byte{0x01}}, 100 + i));
+    }
+    // Unexpired completed jobs past 256 are never evicted before expires_at.
+    EXPECT_TRUE(default_store.GetJob(first_id, 500).has_value());
+
+    api::VideoJobStore store;
+    store.set_max_stored_jobs(2);
     auto a1 = store.CreateJob(vreq, 100, 60);
     auto a2 = store.CreateJob(vreq, 101, 60);
     ASSERT_TRUE(a1.has_value());
     ASSERT_TRUE(a2.has_value());
+    ASSERT_TRUE(store.CompleteJob(a1->id, {std::byte{0x01}}, 100));
+    // Unexpired completed job a1 is not evicted at t=102 (before expires_at=160).
     auto a3 = store.CreateJob(vreq, 102, 60);
     EXPECT_FALSE(a3.has_value());
+    EXPECT_TRUE(store.GetJob(a1->id, 102).has_value());
+    // Once a1 expires at t=161, a new job succeeds.
+    auto a4 = store.CreateJob(vreq, 161, 60);
+    EXPECT_TRUE(a4.has_value());
   }
 
   // 4. R1 A3: VideoJobStore expires_at == 0 while queued/running, starts countdown only

@@ -659,6 +659,21 @@ TEST_F(Dsv4EngineDspark, JoinedDraftVerifyWavesAgreeWithRowsAndWithTokens) {
   ASSERT_TRUE(funding.funded());
   constexpr std::array<std::uint32_t, 2> kPrompt{257, 258};
   std::array<Observed, 2> by_rows, by_tokens;
+  std::array<std::array<std::vector<float>, 2>, 48> recorded_step_confs{};
+  const auto row_top1_probability = [](std::span<const float> row) -> float {
+    if (row.empty()) return 0.5F;
+    float max_logit = -INFINITY;
+    for (const float v : row) {
+      if (std::isfinite(v) && v > max_logit) max_logit = v;
+    }
+    if (!std::isfinite(max_logit)) return 0.5F;
+    double sum_exp = 0.0;
+    for (const float v : row) {
+      if (std::isfinite(v)) sum_exp += std::exp(static_cast<double>(v - max_logit));
+    }
+    if (sum_exp <= 0.0 || !std::isfinite(sum_exp)) return 0.5F;
+    return static_cast<float>(std::clamp(1.0 / sum_exp, 0.0, 1.0));
+  };
   for (const bool device : {false, true}) {
     auto& seen = device ? by_tokens : by_rows;
     std::array<std::vector<float>, 2> last;
@@ -683,6 +698,7 @@ TEST_F(Dsv4EngineDspark, JoinedDraftVerifyWavesAgreeWithRowsAndWithTokens) {
          ++wave) {
       std::array<std::uint64_t, 2> drafted_before{out[0].drafted, out[1].drafted};
       std::array<std::uint64_t, 2> accepted_before{out[0].accepted, out[1].accepted};
+      std::array<std::size_t, 2> logits_before{out[0].logits.size(), out[1].logits.size()};
       std::array<rt::Llm::GenerationSession*, 2> active{};
       std::size_t count = 0;
       for (auto& s : sessions.owned)
@@ -693,13 +709,22 @@ TEST_F(Dsv4EngineDspark, JoinedDraftVerifyWavesAgreeWithRowsAndWithTokens) {
         const std::uint64_t step_drafted = out[i].drafted - drafted_before[i];
         const std::uint64_t step_accepted = out[i].accepted - accepted_before[i];
         if (step_drafted > 0) {
-          const auto& profile = Engine().acceptance_profile(i);
-          std::vector<float> step_confs(static_cast<std::size_t>(step_drafted));
-          for (std::size_t d = 0; d < step_confs.size(); ++d) {
-            step_confs[d] = static_cast<float>(
-                profile.Conditional(llmp::execution::ProposalSource::kLearnedDrafter, d + 1));
+          if (!device) {
+            std::vector<float> step_confs(static_cast<std::size_t>(step_drafted));
+            const std::size_t new_rows = out[i].logits.size() - logits_before[i];
+            const float fallback_conf =
+                new_rows > 0 ? row_top1_probability(out[i].logits.back())
+                             : row_top1_probability(last[i]);
+            for (std::size_t d = 0; d < step_confs.size(); ++d) {
+              const std::size_t row_idx = logits_before[i] + d;
+              step_confs[d] = row_idx < out[i].logits.size()
+                                  ? row_top1_probability(out[i].logits[row_idx])
+                                  : fallback_conf;
+            }
+            recorded_step_confs[wave][i] = std::move(step_confs);
           }
-          wave_calibration.Observe(step_confs, static_cast<std::size_t>(step_accepted));
+          wave_calibration.Observe(recorded_step_confs[wave][i],
+                                   static_cast<std::size_t>(step_accepted));
         }
       }
     }

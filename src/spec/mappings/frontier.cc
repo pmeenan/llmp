@@ -509,17 +509,24 @@ constexpr std::array kLlama4Tensors = {
     TensorRule{
         .pattern = names::kFfnGateShexp.gguf, .slot = "moe", .role = "gate", .any_part = true},
     TensorRule{.pattern = names::kFfnUpShexp.gguf, .slot = "moe", .role = "up", .any_part = true},
-    TensorRule{
-        .pattern = names::kFfnDownShexp.gguf, .slot = "moe", .role = "down", .any_part = true},
+    TensorRule{.pattern = names::kFfnDownShexp.gguf, .slot = "moe", .role = "down", .any_part = true},
+    TensorRule{.pattern = names::kFfnGateUpExpsFused.gguf,
+               .slot = "moe",
+               .role = "gate_up_experts",
+               .experts = true,
+               .optional = true,
+               .any_part = true},
     TensorRule{.pattern = names::kFfnGateExps.gguf,
                .slot = "moe",
                .role = "gate_experts",
                .experts = true,
+               .optional = true,
                .any_part = true},
     TensorRule{.pattern = names::kFfnUpExps.gguf,
                .slot = "moe",
                .role = "up_experts",
                .experts = true,
+               .optional = true,
                .any_part = true},
     TensorRule{.pattern = names::kFfnDownExps.gguf,
                .slot = "moe",
@@ -541,7 +548,48 @@ constexpr auto kLlama4TensorAliases = Aliases(
     names::kTokenEmbd, names::kOutputNorm, names::kOutput, names::kAttnNorm, names::kAttnQ,
     names::kAttnK, names::kAttnV, names::kAttnOutput, names::kFfnNorm, names::kFfnGate,
     names::kFfnUp, names::kFfnDown, names::kFfnGateInp, names::kFfnGateShexp, names::kFfnUpShexp,
-    names::kFfnDownShexp, names::kFfnGateExps, names::kFfnUpExps, names::kFfnDownExps);
+    names::kFfnDownShexp, names::kFfnGateUpExpsFused, names::kFfnGateUpExpsFusedWeight,
+    names::kFfnDownExpsFused, names::kFfnDownExpsFusedWeight, names::kFfnGateExps,
+    names::kFfnUpExps, names::kFfnDownExps,
+    TensorAlias{"language_model.model.layers.{layer}.feed_forward.router.weight",
+                names::kFfnGateInp.gguf},
+    TensorAlias{"model.layers.{layer}.feed_forward.router.weight", names::kFfnGateInp.gguf},
+    TensorAlias{"language_model.model.layers.{layer}.feed_forward.experts.gate_up_proj",
+                names::kFfnGateUpExpsFused.gguf},
+    TensorAlias{"model.layers.{layer}.feed_forward.experts.gate_up_proj",
+                names::kFfnGateUpExpsFused.gguf},
+    TensorAlias{"language_model.model.layers.{layer}.feed_forward.experts.gate_up_proj.weight",
+                names::kFfnGateUpExpsFused.gguf},
+    TensorAlias{"model.layers.{layer}.feed_forward.experts.gate_up_proj.weight",
+                names::kFfnGateUpExpsFused.gguf},
+    TensorAlias{"language_model.model.layers.{layer}.feed_forward.experts.down_proj",
+                names::kFfnDownExps.gguf},
+    TensorAlias{"model.layers.{layer}.feed_forward.experts.down_proj", names::kFfnDownExps.gguf},
+    TensorAlias{"language_model.model.layers.{layer}.feed_forward.experts.down_proj.weight",
+                names::kFfnDownExps.gguf},
+    TensorAlias{"model.layers.{layer}.feed_forward.experts.down_proj.weight",
+                names::kFfnDownExps.gguf},
+    TensorAlias{"language_model.model.layers.{layer}.feed_forward.shared_expert.gate_proj.weight",
+                names::kFfnGateShexp.gguf},
+    TensorAlias{"model.layers.{layer}.feed_forward.shared_expert.gate_proj.weight",
+                names::kFfnGateShexp.gguf},
+    TensorAlias{"language_model.model.layers.{layer}.feed_forward.shared_expert.up_proj.weight",
+                names::kFfnUpShexp.gguf},
+    TensorAlias{"model.layers.{layer}.feed_forward.shared_expert.up_proj.weight",
+                names::kFfnUpShexp.gguf},
+    TensorAlias{"language_model.model.layers.{layer}.feed_forward.shared_expert.down_proj.weight",
+                names::kFfnDownShexp.gguf},
+    TensorAlias{"model.layers.{layer}.feed_forward.shared_expert.down_proj.weight",
+                names::kFfnDownShexp.gguf},
+    TensorAlias{"language_model.model.layers.{layer}.feed_forward.gate_proj.weight",
+                names::kFfnGate.gguf},
+    TensorAlias{"model.layers.{layer}.feed_forward.gate_proj.weight", names::kFfnGate.gguf},
+    TensorAlias{"language_model.model.layers.{layer}.feed_forward.up_proj.weight",
+                names::kFfnUp.gguf},
+    TensorAlias{"model.layers.{layer}.feed_forward.up_proj.weight", names::kFfnUp.gguf},
+    TensorAlias{"language_model.model.layers.{layer}.feed_forward.down_proj.weight",
+                names::kFfnDown.gguf},
+    TensorAlias{"model.layers.{layer}.feed_forward.down_proj.weight", names::kFfnDown.gguf});
 
 constexpr std::array kLlama4KeyAliases{
     keys::kLayerCount,
@@ -604,6 +652,7 @@ constexpr std::array kLlama4Params = {
     Flag("attention", "qk_norm", false),
     FromKey("attention", "qk_norm_unweighted", "attention.use_qk_norm", kBool, Transform::kNone,
             "s"),
+    WhenInt(Flag("attention", "qk_norm_unweighted", false, "s"), "expert_count", 128),
     Flag("attention", "qk_norm_unweighted", true, "s"),
     Flag("attention", "qk_norm_unweighted", false, "g"),
     Name("attention", "rotation", "normal"),
@@ -662,6 +711,8 @@ constexpr std::array kLlama4Params = {
     Name("moe", "router", "sigmoid_topk"),
     Name("moe", "router_input", "stream"),
     Flag("moe", "scale_expert_input", true),
+    FromTensor("moe", "stacked", names::kFfnGateUpExpsFused.gguf),
+    Flag("moe", "stacked", false),
     FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
 };
 
@@ -675,10 +726,13 @@ constexpr std::array<std::string_view, 2> kLlama4NullSemantics{
 };
 
 constexpr auto kLlama4Auxiliary = Concat(
-    kNativeAuxiliary, std::array{
-                          AuxiliaryNamespace{"for_llm_compressor", "LLM Compressor export flag"},
-                          AuxiliaryNamespace{"attention_bias", "attention projection bias flag"},
-                      });
+    kNativeAuxiliary,
+    std::array{
+        AuxiliaryNamespace{"llama4.vocab_size", "matches token_embd.weight rows",
+                           "token_embd.weight", 1},
+        AuxiliaryNamespace{"for_llm_compressor", "LLM Compressor export flag"},
+        AuxiliaryNamespace{"attention_bias", "attention projection bias flag"},
+    });
 
 constexpr std::array<std::string_view, 4> kLlama4IgnoredPrefixes{
     "vision_model.", "multi_modal_projector.", "model.vision_tower.", "vision_tower."};
@@ -890,6 +944,7 @@ const Mapping& Llama4Mapping() {
       .source_architectures = kLlama4SourceArchitectures,
       .version = 1,
       .pipeline = PipelineKind::kLlm,
+      .source_key_prefix = "text_config.",
       .layer_count_key = "block_count",
       .layer_types = "sssg",
       .layer_type_key = "layer_types",

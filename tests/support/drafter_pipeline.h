@@ -13,9 +13,10 @@
 #include <utility>
 #include <vector>
 
+#include "model/drafter_pipeline.h"
+
 namespace llmp::model {
 
-// Drafter family kinds supported in M3.5 speculative decoding pipelines.
 enum class DrafterFamilyKind : std::uint8_t {
   kEagle3,
   kMistralEagle,
@@ -174,6 +175,15 @@ std::expected<void, std::string> VerifyDrafterTargetAlignment(const DrafterConfi
                                                               std::uint32_t target_num_layers,
                                                               std::uint32_t target_vocab_size);
 
+// Validates and executes DFlash2 / LiLiCorr dynamic grouped causal 1D convolution.
+// Rejects mismatched factor_dim (must be num_groups * kernel_size or 2 * num_groups * kernel_size
+// where num_groups = hidden_size / group_size).
+std::expected<std::vector<float>, std::string> EvaluateLiLiCorrDynamicConv(
+    std::span<const float> input_sequence, std::span<const float> base_kernel,
+    std::span<const float> kernel_projection_weight, std::uint32_t num_tokens,
+    std::uint32_t hidden_size, std::uint32_t factor_dim, std::uint32_t kernel_size = 2,
+    std::uint32_t group_size = 16);
+
 // Executes LiLiCorr dynamic depthwise 1D temporal convolution (causal kernel size = 2)
 // over an input sequence of tokens [num_tokens, hidden_size].
 std::vector<float> ExecuteLiLiCorrDynamicConv1d(std::span<const float> input_sequence,
@@ -223,5 +233,54 @@ std::expected<NemotronBoltConfigInfo, std::string> InspectNemotronBoltPuzzleConf
 // Inspects a Nemotron-Bolt checkpoint directory, validating its puzzle config and shards.
 std::expected<NemotronBoltConfigInfo, std::string> InspectNemotronBoltDirectory(
     std::string_view dir_path);
+
+// -----------------------------------------------------------------------------
+// Production IR Graph Builders, Reference Executor Runners & Safetensors Loaders
+// -----------------------------------------------------------------------------
+
+struct Eagle3FeatureFusionWeights {
+  std::uint32_t hidden_size = 0;
+  std::uint32_t num_aux_layers = 0;
+  bool norm_before_fc = false;
+  std::vector<float> input_norm_weight;
+  std::vector<float> fc_weight;
+  std::vector<float> token_embedding;
+  std::vector<float> input_layernorm_weight;
+  std::vector<float> hidden_norm_weight;
+};
+
+std::expected<Eagle3FeatureFusionWeights, std::string> LoadEagle3FeatureFusionSafetensors(
+    std::string_view safetensors_path, std::uint32_t token_id = 1);
+
+
+struct DFlash2DynamicConvWeights {
+  std::uint32_t hidden_size = 0;
+  std::uint32_t kernel_size = 0;
+  std::uint32_t group_size = 0;
+  std::uint32_t factor_dim = 0;
+  std::vector<float> base_kernel;
+  std::vector<float> kernel_projection_weight;
+};
+
+std::expected<DFlash2DynamicConvWeights, std::string> LoadDFlash2DynamicConvSafetensors(
+    std::string_view safetensors_path, std::uint32_t layer_index = 0, bool mlp_branch = false,
+    std::uint32_t group_size = 16);
+
+
+struct DFlash2CandidateSelectorWeights {
+  std::uint32_t hidden_size = 0;
+  std::uint32_t rank = 0;
+  std::uint32_t vocab_size = 0;
+  std::vector<float> hidden_projection;
+  std::vector<float> predecessor_codebook;
+  std::vector<float> successor_codebook;
+};
+
+std::expected<DFlash2CandidateSelectorWeights, std::string> LoadDFlash2CandidateSelectorSafetensors(
+    std::string_view safetensors_path, std::uint32_t max_vocab_rows = 2048);
+
+
+std::expected<LiLiCorrScorerWeights, std::string> LoadLiLiCorrScorerSafetensors(
+    std::string_view safetensors_path);
 
 }  // namespace llmp::model

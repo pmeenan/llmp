@@ -9,24 +9,24 @@ llmp_build_info_library(llmp_build_info)
 add_library(llmp_surface_versions INTERFACE)
 target_include_directories(llmp_surface_versions INTERFACE "${PROJECT_SOURCE_DIR}/src")
 
-# Invariant checks (check.h), typed identities (ids.h), byte counts
-# (bytes.h), process-lifetime retention (process_retention.h), SHA-256
-# (sha256.h) and XXH3 (xxh3.h).
-add_library(llmp_base STATIC check.cc media.cc process_retention.cc sha256.cc sha256_aarch64.cc xxh3.cc)
-target_include_directories(llmp_base PUBLIC "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(llmp_base PRIVATE llmp_warnings)
-
-# Diagnostic reports (report.h), such as `llmp doctor` prints.
-add_library(llmp_report STATIC report.cc)
-target_include_directories(llmp_report PUBLIC "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(llmp_report PRIVATE llmp_warnings)
-
 # General JSON (json.h): tokenizer.json, chat fixtures and later request
 # bodies, parsed as untrusted input. Its own library, so that only what
 # reads JSON links it (and floating-point from_chars).
 add_library(llmp_json STATIC json.cc)
 target_include_directories(llmp_json PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_json PRIVATE llmp_warnings)
+
+# Invariant checks (check.h), typed identities (ids.h), byte counts
+# (bytes.h), process-lifetime retention (process_retention.h), SHA-256
+# (sha256.h) and XXH3 (xxh3.h).
+add_library(llmp_base STATIC check.cc media.cc process_retention.cc sha256.cc sha256_aarch64.cc xxh3.cc)
+target_include_directories(llmp_base PUBLIC "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(llmp_base PRIVATE llmp_json llmp_warnings)
+
+# Diagnostic reports (report.h), such as `llmp doctor` prints.
+add_library(llmp_report STATIC report.cc)
+target_include_directories(llmp_report PUBLIC "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(llmp_report PRIVATE llmp_warnings)
 
 # General GGUF (gguf.h): a file's header, metadata and tensor infos, parsed
 # as untrusted input for the importer, the artifact's kept metadata and the

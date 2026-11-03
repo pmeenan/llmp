@@ -958,8 +958,8 @@ live LLM step graph) and the remaining open M3.5 items close:
       carry `half_bit` through `Accepts`, `RateCompiled`,
       `GemvRateCompiled`, `RankDataDigest`, and `SelectedSource::Lower` (`src/kernels/exl3/`),
       refusing packed integer-only GEMV kernels on half-bit weights and
-      rejecting `k_bits == 0 || k_bits >= 8` when `half_bit == true` across
-      `validate.cc` and `implementations.cc` (`E4`) so
+      rejecting `codebook != Codebook::kMul1 || k_bits == 0 || k_bits > 3` when `half_bit == true` across
+      `validate.cc`, `encoding.cc`, `exl3.cc`, `implementations.cc`, and `selected_source.cc` (`E4`) so
       fractional tiles (e.g., 80-byte 2.5-bit tiles in staged MiMo checkpoints)
       never execute on 64-byte 2-bit integer kernels; `RateCompiled` compiles and
       accepts the 3 `mul1` K=1..3 half-bit GEMM variants (`1.5, 2.5, 3.5` bpw)
@@ -1012,7 +1012,7 @@ live LLM step graph) and the remaining open M3.5 items close:
       and set `ended = false` while a background video job holds the cohort request;
       set `mcp_media`'s default port to `8114`, make its generation timeout
       configurable (`--timeout 0` for unlimited), and send video duration under `seconds`.
-- [x] **C7 Honest voice cloning and speech pipeline execution (P1-9):**
+- [ ] **C7 Honest voice cloning and speech pipeline execution (P1-9):**
       remove fabricated modulo-sum PCM speaker embeddings and index-derived
       dummy codec codes from the speech reference helper (`tests/support/`); include sample rate
       and embedding dimension in the voice cache key; clear cached voices on
@@ -1627,7 +1627,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       (1.791231 s) to within +0.11% (+1.97 ms). Output tokens and history hashes
       are bit-exact across BF16 and Q4_1, and Q4_1 saves 166.0 MB (68.75%) of draft
       head weight memory. Limitation closed.
-- [x] **Per family**, on the engine skeleton, using the "adding a model
+- [ ] **Per family**, on the engine skeleton, using the "adding a model
       family" guide, which M3.5 tests and corrects:
       - [x] Gemma 4 26B-A4B and 31B architecture foundation:
         [verified profiles/bindings](gemma4.md), bounded state and independent
@@ -2135,8 +2135,10 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       [legacy quant primitive slice](experiments/m35-legacy-quants/README.md)
       adds compiled/operand coverage and transfer controls; CPU/GPU decode
       correctness across the format matrix is tested in Spike 60.
-- [x] **MLX affine import** (moved from M9 by the owner, 2026-09-29; closed in
-      Spike 57, [m35-mlx-affine-and-tool-calls-qualification](experiments/m35-mlx-affine-and-tool-calls-qualification/README.md)):
+- [ ] **MLX affine import** (moved from M9 by the owner, 2026-09-29; import and
+      graph construction verified in Spike 57,
+      [m35-mlx-affine-and-tool-calls-qualification](experiments/m35-mlx-affine-and-tool-calls-qualification/README.md),
+      while TensorFold execution and same-format reference comparison remain open):
       import and run TensorFold's MLX 4-bit checkpoints (reconcile the
       group size, 32 or 64), starting with Qwen3.8 Flash Next's, so
       TensorFold is a same-format oracle and gated comparator (D-085)
@@ -2159,13 +2161,6 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       per-expert biases (`expert_bias`), and `head.linear` scale-before-softcap,
       completing the declarative architecture mappings across the M3.5
       covering set ([results](experiments/m35-gpt-oss-mimo-scout-muse-mappings/README.md));
-      Spike 50 adds standalone CPU reference/config helpers in `tests/support/`
-      covering all 8 drafter
-      family variants (`kEagle3`, `kMistralEagle`, `kCohereEagle`,
-      `kGemma4Assistant`, `kDFlash`, `kDFlash2`, `kDFlashLaguna`, and
-      `kMuseGlimmerAssistant`), EAGLE-3 feature fusion, DFlash2 Markov candidate
-      selector, and Gemma 4 masked embedding centroids across all 15 archived
-      drafter checkpoints ([results](experiments/m35-drafters-eagle3-dflash2-and-mtp/README.md));
       Spike 57 guards non-dense `NormScale` in `src/components/defs.h` and
       qualifies all four single-Spark TensorFold MLX 4-bit checkpoints
       (`Qwen3.8-Flash-Next-MLX-4bit`, `Qwen3.8-27B-MLX-4bit`,
@@ -2190,9 +2185,9 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       Matryoshka (`128, 256, 512, 768`) L2 normalization
       ([assessment](experiments/m35-embeddinggemma2-assessment/README.md)).
 - [ ] **Legacy-tier features** (the owner, 2026-09-29; *in progress: Gemma 2 and Gemma 3
-      bounded serving qualified; Phi-3.5, Command R7B, and Bonsai-27B Q1_0 pass
-      `ReadGguf -> Normalize -> ValidateSpec -> StageLayout -> BuildStep`, while
-      Ternary-Bonsai-27B Q2_0 `Normalize` and real-weight reference comparisons remain open*): list the older
+      bounded serving qualified; Phi-3.5, Command R7B, Bonsai-27B Q1_0, and
+      Ternary-Bonsai-27B Q2_0 pass `ReadGguf -> Normalize -> ValidateSpec -> StageLayout -> BuildStep`,
+      while real-weight reference comparisons remain open*): list the older
       generations' features that are not subsets of the covered ones
       (Gemma 2, Phi-3.5, Mistral 7B, Command R7B, Llama 3.2 and others),
       with which models and vendors used them and whether each was
@@ -2424,8 +2419,8 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         video decoders are chosen under D-017 and D-080, and they and the
         intake take the heavy path ([multimodal chat intake, data URI decode and context bounds](experiments/m35-multimodal-chat-intake/README.md)).
 - [ ] **Decision models over the Jev API** (D-101, the owner,
-      2026-10-02; *`NodeBackend::Decide` executes `EncodeClefRecord` + `ScorePrompt` +
-      `EvaluateClefJointHead` when a `ClefDecisionHead` is bound and refuses unbound
+      2026-10-02; *`NodeBackend::Decide` executes `EncodeClefRecord` + `extract_hidden_states` +
+      `ExecuteClefJointHeadGraph` when a `ClefDecisionHead` is bound and refuses unbound
       LLMs with `400 / invalid_model_type`; automatic `Server::Start` loading of
       `joint_head.safetensors` from `[models]` remains open under `C8`*): `POST /v1/systemone`, wire-compatible with TypeSafe's
       Jev/SystemOne OpenAPI spec, which the TypeSafe SDKs, gateways and
@@ -2679,8 +2674,8 @@ TensorFold comparisons report speed, memory and separate quality controls.
   different prompt lengths and question sets; their probabilities meet
   the same bounds as solo requests. No state outlives a request.
   *In progress (M3.5 open):* Clef, Clef-flash, and Clef-omni 125M joint schema head
-  evaluation (`EvaluateClefJointHead`), TypeSafe wire confidence, and internal ragged
-  multi-request batching reference helpers live in `src/model/clef_pipeline.{h,cc}` (invoked only when `SetClefDecisionHead` is bound in tests),
+  IR graph evaluation (`BuildClefJointHeadGraph`, `ExecuteClefJointHeadGraph`, `ExecuteClefJointHeadGraphBatch`), TypeSafe wire confidence, and internal ragged
+  multi-request batching live in `src/model/clef_pipeline.{h,cc}` (with `LoadClefJointHeadSafetensors` and `EvaluateClefJointHead` in `tests/support/clef_reference.{h,cc}`, invoked when `SetClefDecisionHead` is bound in tests),
   and `/v1/systemone` (`NodeBackend::Decide`) returns `400 / invalid_model_type` in production
   until declarative decision components, `Server::Start` loading, and GB10 reference probability parity land (`C8`)
   ([clef decision head](experiments/m35-clef-decision-head-and-execution/README.md),

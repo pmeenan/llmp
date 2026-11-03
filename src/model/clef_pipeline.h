@@ -13,6 +13,9 @@
 #include <utility>
 #include <vector>
 
+#include "ir/graph.h"
+#include "ir/op.h"
+
 namespace llmp::model {
 
 // Question types supported by Clef / SystemOne schema decisions.
@@ -69,7 +72,7 @@ std::expected<ClefEncodedRecord, std::string> EncodeClefRecord(
     std::uint32_t num_videos = 0, std::uint32_t max_length = 16384,
     std::optional<std::uint32_t> max_state_tokens = std::nullopt);
 
-// Configuration parsed from joint_head_config.json.
+// Configuration for Clef's JointSchemaHead.
 struct ClefHeadConfig {
   std::uint32_t hidden_size = 4096;
   std::uint32_t width = 1024;
@@ -79,8 +82,6 @@ struct ClefHeadConfig {
   std::uint32_t feedforward = 4096;
   float dropout = 0.0f;
 };
-
-std::expected<ClefHeadConfig, std::string> ParseClefHeadConfig(std::string_view json_text);
 
 // Evidence routing layer weights (width=1024, heads=16, feedforward=4096).
 struct ClefEvidenceLayerWeights {
@@ -150,15 +151,6 @@ struct ClefJointHeadWeights {
   float residual_gate = 0.0f;
 };
 
-// Inspects joint_head.safetensors header and verifies that all 122 tensors exist with expected
-// shapes for cfg.
-std::expected<void, std::string> InspectClefJointHeadSafetensors(std::string_view path,
-                                                                 const ClefHeadConfig& cfg);
-
-// Loads all 122 tensors from joint_head.safetensors into memory.
-std::expected<ClefJointHeadWeights, std::string> LoadClefJointHeadSafetensors(
-    std::string_view path, const ClefHeadConfig& cfg);
-
 // Decision output for one question.
 struct ClefQuestionDecision {
   std::string question_id;
@@ -181,19 +173,112 @@ struct ClefBatchItem {
   const ClefEncodedRecord* record = nullptr;
 };
 
-// Upper bound on host workspace bytes allocated during EvaluateClefJointHead.
+// Upper bound on host workspace bytes allocated during ExecuteClefJointHeadGraph.
 std::uint64_t ClefEvaluationWorkspaceBytes(const ClefHeadConfig& config, std::uint32_t seq_len,
                                            const ClefEncodedRecord& record);
 
-// Evaluate single record joint schema head.
-std::expected<ClefRecordDecision, std::string> EvaluateClefJointHead(
+// IR tensor bindings for one EvidenceRoutingLayer in JointSchemaHead.
+struct ClefEvidenceLayerTensorIds {
+  ir::TensorId query_norm_weight;
+  ir::TensorId query_norm_bias;
+  ir::TensorId memory_norm_weight;
+  ir::TensorId memory_norm_bias;
+  ir::TensorId attention_in_proj_weight;
+  ir::TensorId attention_in_proj_bias;
+  ir::TensorId attention_out_proj_weight;
+  ir::TensorId attention_out_proj_bias;
+  ir::TensorId feedforward_norm_weight;
+  ir::TensorId feedforward_norm_bias;
+  ir::TensorId feedforward_0_weight;
+  ir::TensorId feedforward_0_bias;
+  ir::TensorId feedforward_3_weight;
+  ir::TensorId feedforward_3_bias;
+};
+
+// IR tensor bindings for one TransformerDecoderLayer in JointSchemaHead.
+struct ClefDecoderLayerTensorIds {
+  ir::TensorId norm1_weight;
+  ir::TensorId norm1_bias;
+  ir::TensorId self_attn_in_proj_weight;
+  ir::TensorId self_attn_in_proj_bias;
+  ir::TensorId self_attn_out_proj_weight;
+  ir::TensorId self_attn_out_proj_bias;
+  ir::TensorId norm2_weight;
+  ir::TensorId norm2_bias;
+  ir::TensorId multihead_attn_in_proj_weight;
+  ir::TensorId multihead_attn_in_proj_bias;
+  ir::TensorId multihead_attn_out_proj_weight;
+  ir::TensorId multihead_attn_out_proj_bias;
+  ir::TensorId norm3_weight;
+  ir::TensorId norm3_bias;
+  ir::TensorId linear1_weight;
+  ir::TensorId linear1_bias;
+  ir::TensorId linear2_weight;
+  ir::TensorId linear2_bias;
+};
+
+// IR output tensor IDs for one question's decision logits and probabilities.
+struct ClefQuestionOutputTensorIds {
+  ir::TensorId logits;
+  ir::TensorId probabilities;
+};
+
+// Complete IR graph plan for Clef's JointSchemaHead component over llmp::ir::Graph.
+struct ClefJointHeadGraphPlan {
+  ir::Graph graph;
+
+  // Step inputs:
+  ir::TensorId hidden_states;      // F32 [hidden_size, seq_len]
+  ir::TensorId input_ids;          // I32 [seq_len]
+  ir::TensorId question_type_ids;  // I32 [num_questions]
+
+  // Backbone lexical embedding table weight:
+  ir::TensorId output_embedding_table;  // F32 [hidden_size, vocab_size]
+
+  // JointSchemaHead weights (122 tensors):
+  ir::TensorId hidden_norm_weight;
+  ir::TensorId hidden_norm_bias;
+  ir::TensorId memory_projection_weight;
+  ir::TensorId question_projection_weight;
+  ir::TensorId option_question_projection_weight;
+  ir::TensorId global_projection_weight;
+  ir::TensorId option_context_projection_weight;
+  ir::TensorId option_lexical_projection_weight;
+  ir::TensorId type_embedding_weight;
+  std::vector<ClefEvidenceLayerTensorIds> evidence_layers;
+  ir::TensorId option_summary_norm_weight;
+  ir::TensorId option_summary_norm_bias;
+  std::vector<ClefDecoderLayerTensorIds> layers;
+  ir::TensorId field_norm_weight;
+  ir::TensorId field_norm_bias;
+  ir::TensorId option_norm_weight;
+  ir::TensorId option_norm_bias;
+  ir::TensorId residual_scorer_0_weight;
+  ir::TensorId residual_scorer_0_bias;
+  ir::TensorId residual_scorer_3_weight;
+  ir::TensorId residual_scorer_3_bias;
+  ir::TensorId prior_logit_scale;
+  ir::TensorId joint_logit_scale;
+  ir::TensorId residual_gate;
+
+  // Per-question outputs:
+  std::vector<ClefQuestionOutputTensorIds> question_outputs;
+};
+
+// Builds the JointSchemaHead component graph over llmp::ir::Builder for a given record's spans.
+std::expected<ClefJointHeadGraphPlan, std::string> BuildClefJointHeadGraph(
+    const ClefHeadConfig& config, std::uint32_t seq_len, const ClefEncodedRecord& record,
+    std::size_t vocab_size);
+
+// Builds, verifies, and executes the JointSchemaHead IR graph for a single record.
+std::expected<ClefRecordDecision, std::string> ExecuteClefJointHeadGraph(
     const ClefJointHeadWeights& weights, const ClefHeadConfig& config,
     std::span<const float> hidden_states, std::uint32_t seq_len,
     std::span<const std::int32_t> input_ids, const ClefEncodedRecord& record,
     std::span<const float> output_embedding_table, std::size_t vocab_size);
 
-// Evaluate batched records (ragged batches).
-std::expected<std::vector<ClefRecordDecision>, std::string> EvaluateClefJointHeadBatch(
+// Builds, verifies, and executes the JointSchemaHead IR graph for a batch of records.
+std::expected<std::vector<ClefRecordDecision>, std::string> ExecuteClefJointHeadGraphBatch(
     const ClefJointHeadWeights& weights, const ClefHeadConfig& config,
     std::span<const ClefBatchItem> batch, std::span<const float> output_embedding_table,
     std::size_t vocab_size);

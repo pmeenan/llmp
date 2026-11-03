@@ -72,6 +72,9 @@ const ComponentDef& EmbeddingMtp();
 const ComponentDef& AttentionMqa();
 const ComponentDef& SideHash();
 const ComponentDef& EmbeddingInject();
+const ComponentDef& EmbeddingEagle3();
+const ComponentDef& ConvDynamic();
+const ComponentDef& HeadLiLiCorr();
 
 // Source encodings admitted by the individual parameter-role contracts.
 inline constexpr std::array<format::Encoding, 1> kF32Only{format::Encoding::kF32};

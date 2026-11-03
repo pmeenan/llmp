@@ -551,18 +551,18 @@ TEST_F(ComponentStartupGpu, NodeBackendGenerateImagesValidatesControlsSeedsAndEx
   }
 
   // 2. Explicit non-unit guidance_scale is refused with 400 unsupported_guidance_scale
-  {
+  for (const float bad_scale : {0.0f, 4.0f, 7.5f}) {
     rt::api::ImageGenerationRequest req;
     req.model = "test-image";
     req.prompt = "a mountain";
-    req.guidance_scale = 7.5f;
+    req.guidance_scale = bad_scale;
     req.has_guidance_scale = true;
     req.adjusted_width = 16;
     req.adjusted_height = 16;
     req.num_inference_steps = 4;
     RecordingImageExchange ex;
     auto res = backend.GenerateImages(req, ex);
-    ASSERT_FALSE(res.has_value());
+    ASSERT_FALSE(res.has_value()) << bad_scale;
     EXPECT_EQ(res.error().status, 400);
     EXPECT_EQ(res.error().code, "unsupported_guidance_scale");
   }

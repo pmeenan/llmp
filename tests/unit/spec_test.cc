@@ -3185,6 +3185,12 @@ TEST(MappingTest, RealStagedFrontierGgufCheckpointsInspectHeaders) {
       "/mnt/llm/checkpoints/hf/unsloth/"
       "Mistral-Small-4-119B-2603-GGUF@bd93c721735aa32c035c0f19e738cb3371fd56ff/UD-Q4_K_XL/"
       "Mistral-Small-4-119B-2603-UD-Q4_K_XL-00001-of-00003.gguf",
+      "/mnt/llm/checkpoints/hf/unsloth/"
+      "Llama-4-Scout-17B-16E-Instruct-GGUF@72a6853f56a66dc13a3a4b6bdc9cf7ee4c364b47/UD-Q4_K_XL/"
+      "Llama-4-Scout-17B-16E-Instruct-UD-Q4_K_XL-00001-of-00002.gguf",
+      "/mnt/llm/checkpoints/hf/meta-models/"
+      "Muse-Glimmer-30B-GGUF@70bf1b61ac09f91b24d39038091b41c582bc5d7a/"
+      "Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
   };
   for (const auto* p : real_paths) {
     ASSERT_TRUE(std::filesystem::exists(p)) << "Missing checkpoint: " << p;
@@ -3462,78 +3468,126 @@ TEST(SpecTest, Llama4SupportsGgufTempTuningAndMaverickInterleavedMoeAndNoRopeLay
   }
 
   // 2. R4-N8: Maverick-style HF config with interleave_moe_layer_step = 2, use_qk_norm = false,
-  // and explicit no_rope_layers = [1, 0].
+  // and explicit no_rope_layers = [1, 0], using real language_model.model.layers.* tensor names.
   {
-    spec::Source source{.architecture = "llama4", .container = "safetensors"};
-    add_tensor(source, "token_embd.weight", {64, 256});
-    add_tensor(source, "output_norm.weight", {64});
-    add_tensor(source, "output.weight", {64, 256});
+    import::Checkpoint cp{.container = "safetensors",
+                          .architecture = "Llama4ForConditionalGeneration",
+                          .files = {{.name = "model.safetensors", .bytes = 0}}};
+    const auto add_cp_tensor = [&](std::string name, std::initializer_list<std::uint64_t> ne,
+                                   bool experts = false) {
+      const auto f = ir::Dense(format::Encoding::kF32, ir::ShapeOf(ne));
+      const auto parts = format::PartsOf(f);
+      ASSERT_TRUE(parts.has_value());
+      const std::uint64_t offset = (cp.files[0].bytes + 31) / 32 * 32;
+      const std::uint64_t bytes = (*parts)[0].bytes;
+      std::vector<std::uint64_t> dims(ne.begin(), ne.end());
+      std::ranges::reverse(dims);
+      cp.tensors.push_back({.name = std::move(name),
+                            .format = f,
+                            .experts = experts,
+                            .extent = {.file = 0, .offset = offset, .bytes = bytes},
+                            .dtype = "F32",
+                            .dims = std::move(dims)});
+      cp.files[0].bytes = offset + bytes;
+    };
+    add_cp_tensor("language_model.model.embed_tokens.weight", {64, 256});
+    add_cp_tensor("language_model.model.norm.weight", {64});
+    add_cp_tensor("language_model.lm_head.weight", {64, 256});
     // Layer 0: dense FFN (step 2 -> odd index 1 is MoE, index 0 is dense), RoPE enabled
-    // (no_rope_layers[0]=1)
     {
-      const std::string p = "blk.0.";
-      add_tensor(source, p + "attn_norm.weight", {64});
-      add_tensor(source, p + "attn_q.weight", {64, 64});
-      add_tensor(source, p + "attn_k.weight", {64, 32});
-      add_tensor(source, p + "attn_v.weight", {64, 32});
-      add_tensor(source, p + "attn_output.weight", {64, 64});
-      add_tensor(source, p + "ffn_norm.weight", {64});
-      add_tensor(source, p + "ffn_gate.weight", {64, 128});
-      add_tensor(source, p + "ffn_up.weight", {64, 128});
-      add_tensor(source, p + "ffn_down.weight", {128, 64});
+      const std::string p = "language_model.model.layers.0.";
+      add_cp_tensor(p + "input_layernorm.weight", {64});
+      add_cp_tensor(p + "self_attn.q_proj.weight", {64, 64});
+      add_cp_tensor(p + "self_attn.k_proj.weight", {64, 32});
+      add_cp_tensor(p + "self_attn.v_proj.weight", {64, 32});
+      add_cp_tensor(p + "self_attn.o_proj.weight", {64, 64});
+      add_cp_tensor(p + "post_attention_layernorm.weight", {64});
+      add_cp_tensor(p + "feed_forward.gate_proj.weight", {64, 128});
+      add_cp_tensor(p + "feed_forward.up_proj.weight", {64, 128});
+      add_cp_tensor(p + "feed_forward.down_proj.weight", {128, 64});
     }
     // Layer 1: MoE FFN, NoPE (no_rope_layers[1]=0)
     {
-      const std::string p = "blk.1.";
-      add_tensor(source, p + "attn_norm.weight", {64});
-      add_tensor(source, p + "attn_q.weight", {64, 64});
-      add_tensor(source, p + "attn_k.weight", {64, 32});
-      add_tensor(source, p + "attn_v.weight", {64, 32});
-      add_tensor(source, p + "attn_output.weight", {64, 64});
-      add_tensor(source, p + "ffn_norm.weight", {64});
-      add_tensor(source, p + "ffn_gate_inp.weight", {64, 4});
-      add_tensor(source, p + "ffn_gate_exps.weight", {64, 64, 4}, true);
-      add_tensor(source, p + "ffn_up_exps.weight", {64, 64, 4}, true);
-      add_tensor(source, p + "ffn_down_exps.weight", {64, 64, 4}, true);
-      add_tensor(source, p + "ffn_gate_shexp.weight", {64, 64});
-      add_tensor(source, p + "ffn_up_shexp.weight", {64, 64});
-      add_tensor(source, p + "ffn_down_shexp.weight", {64, 64});
+      const std::string p = "language_model.model.layers.1.";
+      add_cp_tensor(p + "input_layernorm.weight", {64});
+      add_cp_tensor(p + "self_attn.q_proj.weight", {64, 64});
+      add_cp_tensor(p + "self_attn.k_proj.weight", {64, 32});
+      add_cp_tensor(p + "self_attn.v_proj.weight", {64, 32});
+      add_cp_tensor(p + "self_attn.o_proj.weight", {64, 64});
+      add_cp_tensor(p + "post_attention_layernorm.weight", {64});
+      add_cp_tensor(p + "feed_forward.router.weight", {64, 128});
+      add_cp_tensor(p + "feed_forward.experts.gate_up_proj", {64, 128, 128}, true);
+      add_cp_tensor(p + "feed_forward.experts.down_proj", {64, 64, 128}, true);
+      add_cp_tensor(p + "feed_forward.shared_expert.gate_proj.weight", {64, 64});
+      add_cp_tensor(p + "feed_forward.shared_expert.up_proj.weight", {64, 64});
+      add_cp_tensor(p + "feed_forward.shared_expert.down_proj.weight", {64, 64});
     }
-    const std::vector<SourceValue> values{
-        {.key = "max_position_embeddings", .value = std::int64_t{8192}},
-        {.key = "hidden_size", .value = std::int64_t{64}},
-        {.key = "num_hidden_layers", .value = std::int64_t{2}},
-        {.key = "intermediate_size", .value = std::int64_t{64}},
-        {.key = "intermediate_size_mlp", .value = std::int64_t{128}},
-        {.key = "num_local_experts", .value = std::int64_t{4}},
-        {.key = "num_experts_per_tok", .value = std::int64_t{1}},
-        {.key = "interleave_moe_layer_step", .value = std::int64_t{2}},
-        {.key = "no_rope_layers", .value = std::vector<std::int64_t>{1, 0}},
-        {.key = "use_qk_norm", .value = false},
-        {.key = "num_attention_heads", .value = std::int64_t{4}},
-        {.key = "num_key_value_heads", .value = std::int64_t{2}},
-        {.key = "head_dim", .value = std::int64_t{16}},
-        {.key = "rms_norm_eps", .value = 1e-5},
-        {.key = "rope_theta", .value = 500000.0},
-        {.key = "attention_chunk_size", .value = std::int64_t{1024}},
+    cp.metadata = {
+        {.key = "model_type", .value = std::string{"Llama4ForConditionalGeneration"}},
+        {.key = "text_config.attention_chunk_size", .value = std::int64_t{1024}},
+        {.key = "text_config.head_dim", .value = std::int64_t{16}},
+        {.key = "text_config.hidden_size", .value = std::int64_t{64}},
+        {.key = "text_config.interleave_moe_layer_step", .value = std::int64_t{2}},
+        {.key = "text_config.intermediate_size", .value = std::int64_t{64}},
+        {.key = "text_config.intermediate_size_mlp", .value = std::int64_t{128}},
+        {.key = "text_config.max_position_embeddings", .value = std::int64_t{8192}},
+        {.key = "text_config.no_rope_layers", .value = std::vector<std::int64_t>{1, 0}},
+        {.key = "text_config.num_attention_heads", .value = std::int64_t{4}},
+        {.key = "text_config.num_experts_per_tok", .value = std::int64_t{1}},
+        {.key = "text_config.num_hidden_layers", .value = std::int64_t{2}},
+        {.key = "text_config.num_key_value_heads", .value = std::int64_t{2}},
+        {.key = "text_config.num_local_experts", .value = std::int64_t{128}},
+        {.key = "text_config.rms_norm_eps", .value = 1e-5},
+        {.key = "text_config.rope_theta", .value = 500000.0},
+        {.key = "text_config.use_qk_norm", .value = false},
     };
-    auto spec = Synthesize(mappings::Llama4Mapping(), source, values);
-    ASSERT_TRUE(spec.has_value()) << spec.error();
-    ASSERT_EQ(spec->stages[0].layers.size(), 2U);
-    EXPECT_EQ(spec->stages[0].layers[0].components[1].kind, "ffn.glu");
-    EXPECT_EQ(std::get<std::int64_t>(spec->stages[0].layers[0].components[1].Find("hidden")->value),
+    std::ranges::sort(cp.metadata, {}, &import::MetaEntry::key);
+    const auto bound = import::NormalizationBound(cp);
+    ASSERT_TRUE(bound.has_value()) << bound.error().ToString();
+    auto plan = import::Normalize(
+        cp, {.metadata_bytes = bound->metadata_bytes, .work_units = bound->work_units});
+    ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
+    const auto& spec = plan->spec();
+    ASSERT_EQ(spec.stages[0].layers.size(), 2U);
+    EXPECT_EQ(spec.stages[0].layers[0].components[1].kind, "ffn.glu");
+    EXPECT_EQ(std::get<std::int64_t>(spec.stages[0].layers[0].components[1].Find("hidden")->value),
               128);
-    EXPECT_EQ(spec->stages[0].layers[1].components[1].kind, "ffn.moe");
+    EXPECT_EQ(spec.stages[0].layers[1].components[1].kind, "ffn.moe");
+    EXPECT_TRUE(
+        std::get<bool>(spec.stages[0].layers[1].components[1].Find("stacked")->value));
     EXPECT_EQ(
-        std::get<std::int64_t>(spec->stages[0].layers[0].components[0].Find("rope_dims")->value),
+        std::get<std::int64_t>(spec.stages[0].layers[0].components[0].Find("rope_dims")->value),
         16);
     EXPECT_EQ(
-        std::get<std::int64_t>(spec->stages[0].layers[1].components[0].Find("rope_dims")->value),
+        std::get<std::int64_t>(spec.stages[0].layers[1].components[0].Find("rope_dims")->value),
         0);
     EXPECT_FALSE(
-        std::get<bool>(spec->stages[0].layers[0].components[0].Find("qk_norm_unweighted")->value));
-    const auto valid = components::ValidateSpec(*spec, source.tensors);
+        std::get<bool>(spec.stages[0].layers[0].components[0].Find("qk_norm_unweighted")->value));
+    const auto valid = components::ValidateSpec(spec, plan->canonical().tensors);
     EXPECT_TRUE(valid.has_value()) << (valid ? "" : valid.error());
+
+    // Also verify Maverick GGUF without explicit attention.use_qk_norm sets qk_norm_unweighted=false
+    auto gguf_source = plan->canonical();
+    gguf_source.container = "gguf";
+    const std::vector<SourceValue> gguf_values{
+        {.key = "llama4.context_length", .value = std::int64_t{8192}},
+        {.key = "llama4.embedding_length", .value = std::int64_t{64}},
+        {.key = "llama4.block_count", .value = std::int64_t{2}},
+        {.key = "llama4.feed_forward_length", .value = std::int64_t{128}},
+        {.key = "llama4.expert_feed_forward_length", .value = std::int64_t{64}},
+        {.key = "llama4.expert_count", .value = std::int64_t{128}},
+        {.key = "llama4.expert_used_count", .value = std::int64_t{1}},
+        {.key = "llama4.interleave_moe_layer_step", .value = std::int64_t{2}},
+        {.key = "llama4.attention.head_count", .value = std::int64_t{4}},
+        {.key = "llama4.attention.head_count_kv", .value = std::int64_t{2}},
+        {.key = "llama4.attention.key_length", .value = std::int64_t{16}},
+        {.key = "llama4.attention.value_length", .value = std::int64_t{16}},
+        {.key = "llama4.attention.layer_norm_rms_epsilon", .value = 1e-5},
+    };
+    auto gguf_spec = Synthesize(mappings::Llama4Mapping(), gguf_source, gguf_values);
+    ASSERT_TRUE(gguf_spec.has_value()) << gguf_spec.error();
+    EXPECT_FALSE(std::get<bool>(
+        gguf_spec->stages[0].layers[0].components[0].Find("qk_norm_unweighted")->value));
   }
 
   // 3. G13: DeepSeek2 with three leading dense blocks (leading_dense_block_count = 3)

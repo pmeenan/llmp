@@ -66,13 +66,11 @@ Total: $9 + 28 + 2 + 72 + 11 = 122$ tensors.
 
 ## 3. Implementation Details
 
-- **Reference & Test-Bound Helpers (`src/model/clef_pipeline.{h,cc}`):**
+- **IR Joint Schema Head Graph & Prompt Encoding (`src/model/clef_pipeline.{h,cc}`) and Test-Support Reference (`tests/support/clef_reference.{h,cc}`):**
   - `BuildClefNoulOptions`, `BuildClefChoiceOptions`, `BuildClefScoreOptions`: exact criteria formatting matching `question_options` in `joint_schema_model.py`.
   - `EncodeClefRecord`: tokenizes and formats prompt structure (`<|im_start|>system...`, `STATE:`, `SCHEMA FIELDS:`, `FIELD k`, `INSTRUCTION:`, `ALLOWED OPTIONS:`, `OPTION j: {"description":"...","option_id":"..."}`, `END FIELD`, `JOINT SCHEMA DECISIONS:`), tracks precise token spans for questions and options, shifts spans by `prefix + state` offset, and respects `max_state_tokens` and `max_length`.
   - `ParseClefHeadConfig`: parses `joint_head_config.json`.
-  - `InspectClefJointHeadSafetensors`: parses the 8-byte length safetensors header and verifies all 122 tensors and tensor dimensions.
-  - `LoadClefJointHeadSafetensors`: decodes `BF16` / `F16` / `F32` tensors directly into `ClefJointHeadWeights`.
-  - `EvaluateClefJointHead`: executes the full forward computation:
+  - `BuildClefJointHeadGraph`, `ExecuteClefJointHeadGraph`, `ExecuteClefJointHeadGraphBatch` (`src/model/clef_pipeline.{h,cc}`): builds and executes the full 122-tensor `JointSchemaHead` forward graph over `llmp::ir::Builder` + `kernels::reference::Executor` (`EvaluateClefJointHead` / `EvaluateClefJointHeadBatch` in `tests/support/clef_reference.{h,cc}` provide the independent scalar reference):
     - LayerNorm on hidden states, memory projection, global vector extraction.
     - Question mean pooling and option context/lexical pooling.
     - Multihead cross-attention evidence routing over memory.
@@ -81,7 +79,7 @@ Total: $9 + 28 + 2 + 72 + 11 = 122$ tensors.
     - Cosine similarity + 4x feature residual scoring gated by `sigmoid(residual_gate)`.
     - Logit scale clamping to $\ln(100.0) \approx 4.60517$.
     - Softmax per-question probabilities.
-  - `EvaluateClefJointHeadBatch`: executes ragged batches, producing bit-identical results to solo evaluations.
+  - `InspectClefJointHeadSafetensors`, `LoadClefJointHeadSafetensors` (`tests/support/clef_reference.{h,cc}`): test-only safetensors header validator and loader.
 
 ## 4. Verification
 

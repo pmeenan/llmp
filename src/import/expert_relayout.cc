@@ -65,7 +65,8 @@ std::expected<TensorAssembly, Error> Relaid(const TensorAssembly& gate, const Te
   if (!format::PartsOf(out.format)) return Bad("relaid expert table format has invalid parts");
   for (const PartRole role : {PartRole::kCodes, PartRole::kBlockScales}) {
     const PartAssembly* g = PartOf(gate, role);
-    PartAssembly part{.part = role, .kind = PartAssemblyKind::kMatrices, .sources = {}};
+    PartAssembly part{
+        .part = role, .kind = up == nullptr ? g->kind : PartAssemblyKind::kMatrices, .sources = {}};
     if (up == nullptr) {
       part.sources = g->sources;
     } else {
@@ -220,21 +221,35 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
     // MLX drafter's pre-stacked affine experts); only one relaid out must be
     // gathered expert by expert.
     if (!RelaysOut(a.format)) continue;
+    const bool gathered = std::ranges::all_of(a.parts, [&](const PartAssembly& p) {
+      return p.kind == PartAssemblyKind::kMatrices && p.sources.size() == a.format.shape.ne[2];
+    });
+    const bool prestacked =
+        (a.format.encoding == Encoding::kNvfp4 || a.format.encoding == Encoding::kMxfp8) &&
+        !a.format.params.tensor_scale && std::ranges::all_of(a.parts, [](const PartAssembly& p) {
+          return p.kind == PartAssemblyKind::kCopy && p.sources.size() == 1;
+        });
     if (a.permutation || a.relayout_from || a.format.shape.rank != 3 ||
         PartOf(a, PartRole::kCodes) == nullptr || PartOf(a, PartRole::kBlockScales) == nullptr ||
-        std::ranges::any_of(a.parts, [&](const PartAssembly& p) {
-          return p.kind != PartAssemblyKind::kMatrices || p.sources.size() != a.format.shape.ne[2];
-        }))
+        (!gathered && !prestacked))
       return Bad("an expert table that is not a whole gathered table");
   }
   // Each relaid gate's up, by output.
+  const auto is_gathered = [](const TensorAssembly& a) {
+    return !a.parts.empty() && std::ranges::all_of(a.parts, [&](const PartAssembly& p) {
+      return p.kind == PartAssemblyKind::kMatrices && p.sources.size() == a.format.shape.ne[2];
+    });
+  };
   std::vector<std::optional<std::uint32_t>> partner(outputs.size());
   std::vector<bool> absorbed(outputs.size(), false);
   for (const ExpertTable& g : tables) {
-    if (g.projection != ExpertProjection::kGate || !RelaysOut(outputs[g.output].format)) continue;
+    if (g.projection != ExpertProjection::kGate || !RelaysOut(outputs[g.output].format) ||
+        !is_gathered(outputs[g.output]))
+      continue;
     for (const ExpertTable& u : tables) {
       if (u.projection == ExpertProjection::kUp && u.moe == g.moe &&
-          outputs[u.output].format == outputs[g.output].format && !absorbed[u.output]) {
+          outputs[u.output].format == outputs[g.output].format && is_gathered(outputs[u.output]) &&
+          !absorbed[u.output]) {
         partner[g.output] = u.output;
         absorbed[u.output] = true;
         break;
@@ -295,9 +310,13 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
   std::vector<ExpertTable> tables;
   for (std::size_t i = 0; i < outputs.size(); ++i) {
     if (!outputs[i].parts.empty() &&
-        std::ranges::all_of(outputs[i].parts, [](const PartAssembly& p) {
-          return p.kind == PartAssemblyKind::kCopy && p.sources.size() == 1;
-        })) {
+        std::ranges::all_of(outputs[i].parts,
+                            [](const PartAssembly& p) {
+                              return p.kind == PartAssemblyKind::kCopy && p.sources.size() == 1;
+                            }) &&
+        ((outputs[i].format.encoding != Encoding::kNvfp4 &&
+          outputs[i].format.encoding != Encoding::kMxfp8) ||
+         outputs[i].permutation || outputs[i].format.params.tensor_scale)) {
       continue;
     }
     auto table = ExpertTableOf(outputs[i], static_cast<std::uint32_t>(i), mapping);

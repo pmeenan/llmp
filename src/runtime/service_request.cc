@@ -311,33 +311,6 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
     if (bound > std::numeric_limits<std::size_t>::max() || !projected.Add(memory, bound))
       return std::unexpected(api::MemoryRefusal(memory, bound, "projecting the conversation"));
     conversation.max_projection_bytes = static_cast<std::size_t>(bound);
-    bool has_media = false;
-    for (const auto& msg : conversation.messages) {
-      if (const auto* parts = msg.content.parts()) {
-        for (const auto& p : *parts) {
-          if (std::holds_alternative<chat::ImagePart>(p) ||
-              std::holds_alternative<chat::AudioPart>(p) ||
-              std::holds_alternative<chat::VideoPart>(p)) {
-            has_media = true;
-            break;
-          }
-        }
-      }
-      if (has_media) break;
-    }
-    if (has_media) {
-      const std::uint64_t avail =
-          memory.capacity() > memory.used() ? memory.capacity() - memory.used() : 0;
-      const auto media_bounds = chat::DeriveMediaIntakeBounds(avail, usable, 0);
-      auto validated = chat::InspectAndValidateChatMedia(conversation, media_bounds);
-      if (!validated) {
-        return std::unexpected(Failure(400, validated.error(), "invalid_media", "messages"));
-      }
-      conversation.validated_media = std::move(*validated);
-      for (auto& item : conversation.validated_media) {
-        if (item.token_count == 0) item.token_count = item.estimated_tokens;
-      }
-    }
   }
   if (request.reasoning_effort) {
     conversation.reasoning_effort = *request.reasoning_effort;
@@ -427,6 +400,35 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   if (!rendered) {
     return std::unexpected(
         Failure(400, "the conversation cannot be rendered: " + rendered.error(), {}, "messages"));
+  }
+  {
+    bool has_media = false;
+    for (const auto& msg : conversation.messages) {
+      if (const auto* parts = msg.content.parts()) {
+        for (const auto& p : *parts) {
+          if (std::holds_alternative<chat::ImagePart>(p) ||
+              std::holds_alternative<chat::AudioPart>(p) ||
+              std::holds_alternative<chat::VideoPart>(p)) {
+            has_media = true;
+            break;
+          }
+        }
+      }
+      if (has_media) break;
+    }
+    if (has_media) {
+      const std::uint64_t avail =
+          memory.capacity() > memory.used() ? memory.capacity() - memory.used() : 0;
+      const auto media_bounds = chat::DeriveMediaIntakeBounds(avail, usable, 0);
+      auto validated = chat::InspectAndValidateChatMedia(conversation, media_bounds);
+      if (!validated) {
+        return std::unexpected(Failure(400, validated.error(), "invalid_media", "messages"));
+      }
+      conversation.validated_media = std::move(*validated);
+      for (auto& item : conversation.validated_media) {
+        if (item.token_count == 0) item.token_count = item.estimated_tokens;
+      }
+    }
   }
   if (!conversation.validated_media.empty()) {
     result.validated_media = std::move(conversation.validated_media);

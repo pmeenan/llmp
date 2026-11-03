@@ -100,6 +100,8 @@ struct TensorAssembly {
   // A routed expert table may keep its packed layout while moving each
   // matrix's scalar into a separately bound F32 projection-scale vector.
   bool separate_tensor_scale = false;
+  // Set when a 3D tensor binds a non-expert role (e.g. a 3D convolution kernel).
+  bool non_expert_3d = false;
 };
 struct IndexedPartCost {
   std::uint64_t metadata_bytes = 0;

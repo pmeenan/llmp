@@ -5,11 +5,15 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <functional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -18,6 +22,10 @@
 #include <vector>
 
 #include "base/json.h"
+#include "format/encoding.h"
+#include "ir/builder.h"
+#include "ir/verify.h"
+#include "kernels/reference/exec.h"
 
 namespace llmp::model {
 
@@ -38,6 +46,104 @@ inline std::uint64_t SplitMix64(std::uint64_t& state) {
   z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
   z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
   return z ^ (z >> 31);
+}
+
+float Bf16ToF32(std::uint16_t u) noexcept {
+  const std::uint32_t bits = static_cast<std::uint32_t>(u) << 16U;
+  float f = 0.0F;
+  std::memcpy(&f, &bits, sizeof(float));
+  return f;
+}
+
+float F16ToF32(std::uint16_t bits) noexcept {
+  const std::uint32_t sign = static_cast<std::uint32_t>(bits & 0x8000U) << 16U;
+  const std::uint32_t exponent = (bits >> 10U) & 0x1FU;
+  const std::uint32_t fraction = bits & 0x03FFU;
+  std::uint32_t encoded = sign;
+  if (exponent == 31) {
+    encoded |= 0x7F800000U;
+    if (fraction != 0) {
+      encoded |= (fraction << 13U) | (1U << 22U);
+    }
+  } else if (exponent != 0) {
+    encoded |= ((exponent + 112U) << 23U) | (fraction << 13U);
+  } else if (fraction != 0) {
+    const auto high = static_cast<unsigned>(31 - std::countl_zero(fraction));
+    encoded |= (static_cast<std::uint32_t>(high + 103U) << 23U) |
+               ((fraction ^ (1U << high)) << (23U - high));
+  }
+  float f = 0.0F;
+  std::memcpy(&f, &encoded, sizeof(float));
+  return f;
+}
+
+std::expected<void, std::string> ReadSafetensorsTensorF32(
+    std::ifstream& ifs, std::uint64_t data_base, const base::json::Value& root,
+    std::string_view name, std::span<const std::uint64_t> expected_shape, std::vector<float>& out) {
+  const auto t_val = root.find(name);
+  if (!t_val || !t_val->is_object()) {
+    return std::unexpected(std::format("missing tensor '{}' in safetensors header", name));
+  }
+  const auto dtype_val = t_val->find("dtype");
+  if (!dtype_val || !dtype_val->is_string()) {
+    return std::unexpected(std::format("missing dtype for tensor '{}'", name));
+  }
+  const std::string_view dtype = dtype_val->string();
+
+  const auto shape_val = t_val->find("shape");
+  if (!shape_val || !shape_val->is_array() || shape_val->size() != expected_shape.size()) {
+    return std::unexpected(std::format("unexpected rank for tensor '{}'", name));
+  }
+  std::size_t elem_count = 1;
+  for (std::size_t d = 0; d < expected_shape.size(); ++d) {
+    const auto dim_i = shape_val->at(d).int64();
+    if (!dim_i || static_cast<std::uint64_t>(*dim_i) != expected_shape[d]) {
+      return std::unexpected(std::format("shape mismatch on dim {} for tensor '{}'", d, name));
+    }
+    elem_count *= static_cast<std::size_t>(*dim_i);
+  }
+
+  const auto offsets_val = t_val->find("data_offsets");
+  if (!offsets_val || !offsets_val->is_array() || offsets_val->size() != 2) {
+    return std::unexpected(std::format("missing data_offsets for tensor '{}'", name));
+  }
+  const auto start_opt = offsets_val->at(0).int64();
+  const auto end_opt = offsets_val->at(1).int64();
+  if (!start_opt || !end_opt || *start_opt < 0 || *end_opt < *start_opt) {
+    return std::unexpected(std::format("invalid data_offsets for tensor '{}'", name));
+  }
+  const auto byte_len = static_cast<std::size_t>(*end_opt - *start_opt);
+  const std::size_t elem_bytes = (dtype == "F32") ? 4 : (dtype == "BF16" || dtype == "F16") ? 2 : 0;
+  if (elem_bytes == 0 || byte_len != elem_count * elem_bytes) {
+    return std::unexpected(
+        std::format("unsupported dtype '{}' or byte length mismatch for '{}'", dtype, name));
+  }
+
+  ifs.seekg(static_cast<std::streamoff>(data_base + static_cast<std::uint64_t>(*start_opt)),
+            std::ios::beg);
+  out.resize(elem_count);
+  if (dtype == "F32") {
+    ifs.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(byte_len));
+    if (!ifs) {
+      return std::unexpected(std::format("failed reading data for tensor '{}'", name));
+    }
+  } else {
+    std::vector<std::uint16_t> raw(elem_count);
+    ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(byte_len));
+    if (!ifs) {
+      return std::unexpected(std::format("failed reading data for tensor '{}'", name));
+    }
+    if (dtype == "BF16") {
+      for (std::size_t i = 0; i < elem_count; ++i) {
+        out[i] = Bf16ToF32(raw[i]);
+      }
+    } else {
+      for (std::size_t i = 0; i < elem_count; ++i) {
+        out[i] = F16ToF32(raw[i]);
+      }
+    }
+  }
+  return {};
 }
 
 }  // namespace
@@ -570,5 +676,120 @@ std::size_t DiffusionPhaseCohort::ActiveCount() const {
 }
 
 std::size_t DiffusionPhaseCohort::CancelledCount() const { return cancelled_count_; }
+
+// ------------------------------------------------ ltx-2.5 video vae stage IR
+
+std::expected<Ltx25VideoVaeStageWeights, std::string> LoadLtx25VideoVaeStageSafetensors(
+    std::string_view path) {
+  std::ifstream ifs{std::string(path), std::ios::binary};
+  if (!ifs.is_open()) {
+    return std::unexpected(std::format("failed to open safetensors file: {}", path));
+  }
+
+  std::uint64_t header_len = 0;
+  ifs.read(reinterpret_cast<char*>(&header_len), sizeof(header_len));
+  if (!ifs || header_len == 0 || header_len > 64ULL * 1024ULL * 1024ULL) {
+    return std::unexpected("invalid safetensors header length");
+  }
+
+  std::string header_json(header_len, '\0');
+  ifs.read(header_json.data(), static_cast<std::streamsize>(header_len));
+  if (!ifs) {
+    return std::unexpected("failed to read safetensors header JSON");
+  }
+
+  auto doc = base::json::Parse(header_json);
+  if (!doc || !doc->root().is_object()) {
+    return std::unexpected("failed to parse safetensors header JSON");
+  }
+
+  const std::uint64_t data_base = sizeof(header_len) + header_len;
+  const auto root = doc->root();
+
+  Ltx25VideoVaeStageWeights w;
+  const std::uint64_t conv_in_w_shape[2] = {w.hidden_size, w.latent_channels};
+  const std::uint64_t hidden_1d[1] = {w.hidden_size};
+  const std::uint64_t qkv_w_shape[2] = {3ULL * w.hidden_size, w.hidden_size};
+  const std::uint64_t qkv_b_shape[1] = {3ULL * w.hidden_size};
+  const std::uint64_t head_1d[1] = {w.head_dim};
+  const std::uint64_t proj_w_shape[2] = {w.hidden_size, w.hidden_size};
+  const std::uint64_t mlp_up_shape[2] = {w.intermediate_size, w.hidden_size};
+  const std::uint64_t mlp_down_shape[2] = {w.hidden_size, w.intermediate_size};
+
+  if (auto r = ReadSafetensorsTensorF32(ifs, data_base, root, "decoder.conv_in.weight",
+                                        conv_in_w_shape, w.conv_in_weight);
+      !r) {
+    return std::unexpected(r.error());
+  }
+  if (auto r = ReadSafetensorsTensorF32(ifs, data_base, root, "decoder.conv_in.bias", hidden_1d,
+                                        w.conv_in_bias);
+      !r) {
+    return std::unexpected(r.error());
+  }
+  if (auto r = ReadSafetensorsTensorF32(ifs, data_base, root, "decoder.det_stages.0.0.norm1.weight",
+                                        hidden_1d, w.norm1_weight);
+      !r) {
+    return std::unexpected(r.error());
+  }
+  if (auto r =
+          ReadSafetensorsTensorF32(ifs, data_base, root, "decoder.det_stages.0.0.attn.qkv.weight",
+                                   qkv_w_shape, w.qkv_weight);
+      !r) {
+    return std::unexpected(r.error());
+  }
+  if (auto r = ReadSafetensorsTensorF32(
+          ifs, data_base, root, "decoder.det_stages.0.0.attn.qkv.bias", qkv_b_shape, w.qkv_bias);
+      !r) {
+    return std::unexpected(r.error());
+  }
+  if (auto r = ReadSafetensorsTensorF32(ifs, data_base, root,
+                                        "decoder.det_stages.0.0.attn.q_norm.weight", head_1d,
+                                        w.q_norm_weight);
+      !r) {
+    return std::unexpected(r.error());
+  }
+  if (auto r = ReadSafetensorsTensorF32(ifs, data_base, root,
+                                        "decoder.det_stages.0.0.attn.k_norm.weight", head_1d,
+                                        w.k_norm_weight);
+      !r) {
+    return std::unexpected(r.error());
+  }
+  if (auto r =
+          ReadSafetensorsTensorF32(ifs, data_base, root, "decoder.det_stages.0.0.attn.proj.weight",
+                                   proj_w_shape, w.proj_weight);
+      !r) {
+    return std::unexpected(r.error());
+  }
+  if (auto r = ReadSafetensorsTensorF32(
+          ifs, data_base, root, "decoder.det_stages.0.0.attn.proj.bias", hidden_1d, w.proj_bias);
+      !r) {
+    return std::unexpected(r.error());
+  }
+  if (auto r = ReadSafetensorsTensorF32(ifs, data_base, root, "decoder.det_stages.0.0.norm2.weight",
+                                        hidden_1d, w.norm2_weight);
+      !r) {
+    return std::unexpected(r.error());
+  }
+  if (auto r =
+          ReadSafetensorsTensorF32(ifs, data_base, root, "decoder.det_stages.0.0.mlp.w_gate.weight",
+                                   mlp_up_shape, w.w_gate_weight);
+      !r) {
+    return std::unexpected(r.error());
+  }
+  if (auto r =
+          ReadSafetensorsTensorF32(ifs, data_base, root, "decoder.det_stages.0.0.mlp.w_up.weight",
+                                   mlp_up_shape, w.w_up_weight);
+      !r) {
+    return std::unexpected(r.error());
+  }
+  if (auto r =
+          ReadSafetensorsTensorF32(ifs, data_base, root, "decoder.det_stages.0.0.mlp.w_down.weight",
+                                   mlp_down_shape, w.w_down_weight);
+      !r) {
+    return std::unexpected(r.error());
+  }
+
+  return w;
+}
 
 }  // namespace llmp::model

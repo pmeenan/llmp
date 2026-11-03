@@ -359,5 +359,54 @@ TEST(VideoPipelineTest, MultiRequestBatchingAndNonDisruptiveCancellation) {
   EXPECT_EQ(batched_final_b->latents, reference_latents_b);
 }
 
+TEST(VideoPipelineTest, RealCheckpointLtx25VideoVaeStageGraphMatchesPyTorchReference) {
+  const std::string safetensors_path =
+      "/mnt/llm/checkpoints/hf/Lightricks/"
+      "LTX-2.5@5e6e71018ee1756ed329b697a7b4aedc934dfce9/vae/ltx-2.5-video-vae-bf16.safetensors";
+  ASSERT_TRUE(std::filesystem::exists(safetensors_path))
+      << "Missing checkpoint: " << safetensors_path;
+
+  auto weights = LoadLtx25VideoVaeStageSafetensors(safetensors_path);
+  ASSERT_TRUE(weights.has_value()) << weights.error();
+
+  constexpr std::uint32_t kNumTokens = 4;
+  constexpr std::uint32_t kLatentChannels = 128;
+  std::vector<float> latents(kNumTokens * kLatentChannels, 0.0f);
+  for (std::uint32_t t = 0; t < kNumTokens; ++t) {
+    for (std::uint32_t d = 0; d < kLatentChannels; ++d) {
+      latents[t * kLatentChannels + d] = static_cast<float>(
+          0.05 * std::sin(0.02 * static_cast<double>(t * kLatentChannels + d) + 0.1));
+    }
+  }
+
+  auto exec_res = ExecuteLtx25VideoVaeStageGraph(*weights, latents, kNumTokens);
+  ASSERT_TRUE(exec_res.has_value()) << exec_res.error();
+  ASSERT_EQ(exec_res->conv_in_output.size(), kNumTokens * 2048U);
+  ASSERT_EQ(exec_res->stage_output.size(), kNumTokens * 2048U);
+
+  // Golden reference values computed from the real LTX-2.5 video VAE BF16 safetensors weights.
+  constexpr float kExpectedConvIn0[8] = {
+      -0.0458241f, 0.0013738f,  0.0146651f,  0.0054251f,
+      0.0011991f,  -0.0117991f, -0.0138715f, 0.0146367f,
+  };
+  constexpr float kExpectedStageOut0[8] = {
+      0.0069139f, -0.0343858f, 0.0018565f,  -0.0185275f,
+      0.0098245f, -0.0358623f, -0.0029992f, -0.0401252f,
+  };
+  constexpr float kExpectedStageOut3[8] = {
+      0.0498656f,  0.0146032f, -0.0281410f, -0.0780354f,
+      -0.0050558f, 0.0292603f, 0.0055379f,  -0.0479296f,
+  };
+
+  for (std::size_t i = 0; i < 8; ++i) {
+    EXPECT_NEAR(exec_res->conv_in_output[i], kExpectedConvIn0[i], 1e-4f)
+        << "conv_in_output[0][" << i << "]";
+    EXPECT_NEAR(exec_res->stage_output[i], kExpectedStageOut0[i], 1e-4f)
+        << "stage_output[0][" << i << "]";
+    EXPECT_NEAR(exec_res->stage_output[3 * 2048 + i], kExpectedStageOut3[i], 1e-4f)
+        << "stage_output[3][" << i << "]";
+  }
+}
+
 }  // namespace
 }  // namespace llmp::model

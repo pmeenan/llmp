@@ -702,5 +702,61 @@ TEST(ImportExpertRelayoutTest, RejectsMissingOrMismatchedTensorScaleSources) {
   EXPECT_FALSE(RelayoutExpertTables(wrong_count, down));
 }
 
+TEST(ImportExpertRelayoutTest, PrestackedCopyExpertTablesRelayOutToScaleAtoms) {
+  for (const auto encoding : {Encoding::kNvfp4, Encoding::kMxfp8}) {
+    const TensorFormat f{.encoding = encoding,
+                         .layout = Layout::kSplit,
+                         .shape = {.ne = {128, 128, 2, 1}, .rank = 3}};
+    Source source;
+    source.Add("codes", f, PartRole::kCodes, 1);
+    source.Add("scales", f, PartRole::kBlockScales, 2);
+    source.checkpoint.container = "safetensors";
+    source.checkpoint.files.push_back({.name = "model.safetensors", .bytes = source.file.size()});
+
+    const TensorAssembly original{
+        .name = "blk.0.ffn_down_exps.weight",
+        .format = f,
+        .parts = {{.part = PartRole::kCodes, .kind = PartAssemblyKind::kCopy, .sources = {0}},
+                  {.part = PartRole::kBlockScales,
+                   .kind = PartAssemblyKind::kCopy,
+                   .sources = {1}}}};
+    std::vector<TensorAssembly> outputs{original};
+    auto summary = RelayoutExpertTables(outputs, kMoe);
+    ASSERT_TRUE(summary) << summary.error().reason;
+    EXPECT_EQ(summary->tables, 1U);
+    EXPECT_EQ(summary->stacked, 0U);
+    ASSERT_EQ(outputs.size(), 1U);
+    EXPECT_EQ(outputs[0].format.layout, Layout::kScaleAtoms);
+    EXPECT_EQ(outputs[0].relayout_from, Layout::kSplit);
+
+    std::vector<SourceDisposition> dispositions(source.checkpoint.tensors.size());
+    auto cost = IndexedPartPlan::Bound(source.checkpoint, outputs);
+    ASSERT_TRUE(cost);
+    auto plan = IndexedPartPlan::Make(Checkpoint(source.checkpoint), outputs, dispositions, *cost);
+    ASSERT_TRUE(plan) << (plan ? "" : plan.error().reason);
+    const auto published = Publish(*plan, source.file);
+
+    std::vector<TensorAssembly> controls{original};
+    auto control_cost = IndexedPartPlan::Bound(source.checkpoint, controls);
+    ASSERT_TRUE(control_cost);
+    auto control =
+        IndexedPartPlan::Make(Checkpoint(source.checkpoint), controls, dispositions, *control_cost);
+    ASSERT_TRUE(control);
+    const auto split = Publish(*control, source.file);
+
+    std::array<kernels::reference::PartView, 2> atoms_view{}, split_view{};
+    std::size_t idx = 0;
+    for (const auto role : {PartRole::kCodes, PartRole::kBlockScales}) {
+      atoms_view[idx] = {role, published.at({0, role})};
+      split_view[idx] = {role, split.at({0, role})};
+      ++idx;
+    }
+    const auto actual = Decode(outputs[0].format, atoms_view);
+    const auto expected = Decode(f, split_view);
+    ASSERT_EQ(actual.size(), expected.size());
+    EXPECT_EQ(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)), 0);
+  }
+}
+
 }  // namespace
 }  // namespace llmp::import

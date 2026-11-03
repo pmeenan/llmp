@@ -160,7 +160,7 @@ inline bool RoleAcceptsEncoding(const ComponentDef& def, const RoleShape& r, Enc
   if (format::Info(enc).quantized && (r.rank < 2 || ne0 % 32 != 0)) {
     return false;
   }
-  if (r.rank == 3 && !format::Info(enc).quantized) {
+  if (r.rank == 3 && role.encodings.empty() && !format::Info(enc).quantized) {
     return false;
   }
   if (role.encodings.empty()) {
@@ -179,9 +179,9 @@ inline void AppendFormatCases(CatalogTokenCase proto, std::vector<CatalogTokenCa
   proto.formats.assign(in->def->roles.size(), dummy);
   for (const RoleShape& r : *shapes) {
     const auto& role = in->def->roles[r.role];
-    const Encoding base_enc = r.rank == 3              ? Encoding::kQ8_0
-                              : role.encodings.empty() ? Encoding::kF32
-                                                       : role.encodings.front();
+    const Encoding base_enc = !role.encodings.empty() ? role.encodings.front()
+                              : r.rank == 3           ? Encoding::kQ8_0
+                                                      : Encoding::kF32;
     proto.formats[r.role] = MakeRoleFormat(r, base_enc, proto.table_rows);
   }
   if (shapes->empty()) {
@@ -317,6 +317,14 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
       {P("prefix_rows", I(1)), P("quarter", I(0)), P("quarters", I(2))}, {.side = 128}, {},
       Seg(0, 2, 0, 256, 2));
 
+  // 7a. conv.dynamic v1
+  add("conv.dynamic", 1, Site::kLayer, {.width = 64, .context = 4096},
+      {P("group_size", I(16)), P("kernel", I(2))}, {}, {}, Seg(0, 3, 0, 256, 3));
+
+  // 7b. embedding.eagle3 v1
+  add("embedding.eagle3", 1, Site::kEmbedding, {.width = 64, .context = 4096},
+      {P("eps", R(1e-6)), P("taps", I(3))}, {}, {}, Seg(0, 3, 0, 256, 3), {7, 1, 3});
+
   // 8. embedding.inject v1
   add("embedding.inject", 1, Site::kEmbedding, {.width = 64, .context = 4096},
       {P("cells", I(32)), P("eps", R(1e-6)), P("tap", N("features")), P("taps", I(3))}, {}, {},
@@ -358,6 +366,31 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
   // 16. hc.mix v1
   add("hc.mix", 1, Site::kLayer, {.width = 32, .context = 4096, .streams = 4, .folds = GdnFolds()},
       {P("eps", R(1e-6)), P("rank", I(8))}, {.residual = true}, {}, Seg(0, 3, 0, 256, 3));
+
+  // 16a. head.lilicorr v1
+  add("head.lilicorr", 1, Site::kOutput, {.width = 64, .context = 4096},
+      {P("eps", R(1e-5)), P("factor_dim", I(32)), P("hidden", I(32))}, {}, {},
+      Seg(0, 3, 0, 256, 1));
+  AppendFormatCases(
+      CatalogTokenCase{
+          .ref = MakeRef("head.lilicorr", 1,
+                         {P("eps", R(1e-5)), P("heads", I(4)), P("hidden", I(32)),
+                          P("layer_mode", B(true))}),
+          .stage = {.width = 64, .context = 4096},
+          .site = Site::kLayer,
+          .shape = {.phase = planner::Phase::kPrefill, .segments = {Seg(0, 3, 0, 256, 3)}},
+      },
+      &recipes.back().cases);
+  AppendFormatCases(
+      CatalogTokenCase{
+          .ref = MakeRef("head.lilicorr", 1,
+                         {P("eps", R(1e-5)), P("factor_dim", I(32)), P("has_features", B(true)),
+                          P("hidden", I(32))}),
+          .stage = {.width = 64, .context = 4096},
+          .site = Site::kOutput,
+          .shape = {.phase = planner::Phase::kPrefill, .segments = {Seg(0, 3, 0, 256, 1)}},
+      },
+      &recipes.back().cases);
 
   // 17. head.linear v1
   add("head.linear", 1, Site::kOutput, {.width = 64, .context = 4096}, {}, {}, {},

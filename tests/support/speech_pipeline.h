@@ -1,15 +1,11 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// The speech TTS test support pipeline (M3.5; docs/plan.md lines 2306–2349;
-// D-010, D-080, D-101): Breeze-TTS-2, Qwen3-TTS 12Hz variants, Kokoro-82M,
-// fallback rule-based English phoneme table for tests and IPA tokenizer,
-// bounded LRU voice cache keyed by (voice_id, codebook_hz, hidden_size, sha256_hex),
-// priority first-frame streaming schedule with left-context overlap-trim,
-// classifier-free guidance, and speech latency telemetry.
+// Test-only speech TTS config inspectors, IPA/voice/chunk reference helpers,
+// and raw safetensors loader for unit tests (D-009, D-107, D-128).
 
-#ifndef LLMP_MODEL_SPEECH_PIPELINE_H_
-#define LLMP_MODEL_SPEECH_PIPELINE_H_
+#ifndef LLMP_TESTS_SUPPORT_SPEECH_PIPELINE_H_
+#define LLMP_TESTS_SUPPORT_SPEECH_PIPELINE_H_
 
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +18,8 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+
+#include "model/speech_pipeline.h"
 
 namespace llmp::model {
 
@@ -100,11 +98,9 @@ struct KokoroConfigInfo {
 
 std::expected<KokoroConfigInfo, std::string> InspectKokoroConfig(std::string_view json_text);
 
-// Longest-match UTF-8 symbol tokenizer over Kokoro's vocab map, framed by pad token 0.
 std::expected<std::vector<std::int32_t>, std::string> KokoroTokenizeIpa(
     std::string_view ipa_utf8, const std::unordered_map<std::string, std::int32_t>& vocab);
 
-// Fallback rule-based English phoneme converter for tests (not a full G2P engine).
 std::string KokoroEnglishToIpa(std::string_view english_text);
 
 // --------------------------------------------------------------- voice cache
@@ -243,6 +239,11 @@ std::expected<SpeechLatencyMetrics, std::string> ComputeSpeechLatencyMetrics(
     double first_chunk_ms, double total_synthesis_ms, std::uint64_t total_samples,
     std::uint32_t sample_rate = 24000);
 
+// ----------------------------------- audio tokenizer safetensors loader
+
+std::expected<SpeechTokenizerResBlockWeights, std::string> LoadSpeechTokenizerResBlockSafetensors(
+    std::string_view path);
+
 }  // namespace llmp::model
 
-#endif  // LLMP_MODEL_SPEECH_PIPELINE_H_
+#endif  // LLMP_TESTS_SUPPORT_SPEECH_PIPELINE_H_

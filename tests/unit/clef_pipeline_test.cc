@@ -15,6 +15,10 @@
 #include <string_view>
 #include <vector>
 
+#include "ir/verify.h"
+#include "kernels/reference/exec.h"
+#include "support/clef_reference.h"
+
 namespace llmp::model {
 namespace {
 
@@ -246,11 +250,18 @@ TEST(ClefPipelineTest, EncodeClefRecordMatchesJointSchemaModelSystemOneWirePromp
 
   ASSERT_EQ(res->questions.size(), 3U);
 
-  // Question 1: choice
+  // Question 1: choice (exact spans verified against joint_schema_model.encode_record)
   EXPECT_EQ(res->questions[0].question_id, "route_team");
+  EXPECT_EQ(res->questions[0].question_span, (std::pair<std::uint32_t, std::uint32_t>{289U, 310U}));
   EXPECT_EQ(slice_of(res->questions[0].question_span), "Pick the owning team.");
   ASSERT_EQ(res->questions[0].option_ids, (std::vector<std::string>{"billing", "infra", "sec"}));
   ASSERT_EQ(res->questions[0].option_spans.size(), 3U);
+  EXPECT_EQ(res->questions[0].option_spans[0],
+            (std::pair<std::uint32_t, std::uint32_t>{338U, 396U}));
+  EXPECT_EQ(res->questions[0].option_spans[1],
+            (std::pair<std::uint32_t, std::uint32_t>{407U, 464U}));
+  EXPECT_EQ(res->questions[0].option_spans[2],
+            (std::pair<std::uint32_t, std::uint32_t>{475U, 527U}));
   EXPECT_EQ(slice_of(res->questions[0].option_spans[0]),
             R"({"description":"Payments & Billing","option_id":"billing"})");
   EXPECT_EQ(slice_of(res->questions[0].option_spans[1]),
@@ -258,11 +269,18 @@ TEST(ClefPipelineTest, EncodeClefRecordMatchesJointSchemaModelSystemOneWirePromp
   EXPECT_EQ(slice_of(res->questions[0].option_spans[2]),
             R"({"description":"Security & Abuse","option_id":"sec"})");
 
-  // Question 2: score
+  // Question 2: score (exact spans verified against joint_schema_model.encode_record)
   EXPECT_EQ(res->questions[1].question_id, "severity");
+  EXPECT_EQ(res->questions[1].question_span, (std::pair<std::uint32_t, std::uint32_t>{585U, 606U}));
   EXPECT_EQ(slice_of(res->questions[1].question_span), "Rate impact severity.");
   ASSERT_EQ(res->questions[1].option_ids, (std::vector<std::string>{"0", "1", "2"}));
   ASSERT_EQ(res->questions[1].option_spans.size(), 3U);
+  EXPECT_EQ(res->questions[1].option_spans[0],
+            (std::pair<std::uint32_t, std::uint32_t>{634U, 678U}));
+  EXPECT_EQ(res->questions[1].option_spans[1],
+            (std::pair<std::uint32_t, std::uint32_t>{689U, 738U}));
+  EXPECT_EQ(res->questions[1].option_spans[2],
+            (std::pair<std::uint32_t, std::uint32_t>{749U, 798U}));
   EXPECT_EQ(slice_of(res->questions[1].option_spans[0]),
             R"({"description":"Low impact","option_id":"0"})");
   EXPECT_EQ(slice_of(res->questions[1].option_spans[1]),
@@ -272,9 +290,14 @@ TEST(ClefPipelineTest, EncodeClefRecordMatchesJointSchemaModelSystemOneWirePromp
 
   // Question 3: noul (with criteria override and empty instructions -> question_id fallback)
   EXPECT_EQ(res->questions[2].question_id, "page_oncall");
+  EXPECT_EQ(res->questions[2].question_span, (std::pair<std::uint32_t, std::uint32_t>{858U, 869U}));
   EXPECT_EQ(slice_of(res->questions[2].question_span), "page_oncall");
   ASSERT_EQ(res->questions[2].option_ids, (std::vector<std::string>{"true", "false"}));
   ASSERT_EQ(res->questions[2].option_spans.size(), 2U);
+  EXPECT_EQ(res->questions[2].option_spans[0],
+            (std::pair<std::uint32_t, std::uint32_t>{897U, 959U}));
+  EXPECT_EQ(res->questions[2].option_spans[1],
+            (std::pair<std::uint32_t, std::uint32_t>{970U, 1032U}));
   EXPECT_EQ(slice_of(res->questions[2].option_spans[0]),
             R"({"description":"Page on-call immediately.","option_id":"true"})");
   EXPECT_EQ(slice_of(res->questions[2].option_spans[1]),
@@ -438,16 +461,27 @@ TEST(ClefPipelineTest, EvaluateClefJointHeadSoloVsRaggedBatchBitEquivalence) {
       .feedforward = 64,
   };
 
+  auto fill_synthetic = [](std::vector<float>& v, std::size_t n, float scale, float phase) {
+    v.resize(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      v[i] = scale * std::sin(static_cast<float>(i) * 0.17f + phase);
+    }
+  };
+
   ClefJointHeadWeights weights;
   weights.hidden_norm_weight.assign(config.hidden_size, 1.0f);
   weights.hidden_norm_bias.assign(config.hidden_size, 0.0f);
-  weights.memory_projection_weight.assign(config.width * config.hidden_size, 0.02f);
-  weights.question_projection_weight.assign(config.width * config.hidden_size, 0.03f);
-  weights.option_question_projection_weight.assign(config.width * config.hidden_size, 0.01f);
-  weights.global_projection_weight.assign(config.width * config.hidden_size, 0.015f);
-  weights.option_context_projection_weight.assign(config.width * config.hidden_size, 0.025f);
-  weights.option_lexical_projection_weight.assign(config.width * config.hidden_size, 0.035f);
-  weights.type_embedding_weight.assign(3 * config.width, 0.05f);
+  fill_synthetic(weights.memory_projection_weight, config.width * config.hidden_size, 0.04f, 0.1f);
+  fill_synthetic(weights.question_projection_weight, config.width * config.hidden_size, 0.05f,
+                 0.3f);
+  fill_synthetic(weights.option_question_projection_weight, config.width * config.hidden_size,
+                 0.03f, 0.5f);
+  fill_synthetic(weights.global_projection_weight, config.width * config.hidden_size, 0.035f, 0.7f);
+  fill_synthetic(weights.option_context_projection_weight, config.width * config.hidden_size,
+                 0.045f, 0.9f);
+  fill_synthetic(weights.option_lexical_projection_weight, config.width * config.hidden_size,
+                 0.055f, 1.1f);
+  fill_synthetic(weights.type_embedding_weight, 3 * config.width, 0.08f, 1.3f);
 
   weights.evidence_layers.resize(config.routing_layers);
   for (auto& el : weights.evidence_layers) {
@@ -455,15 +489,15 @@ TEST(ClefPipelineTest, EvaluateClefJointHeadSoloVsRaggedBatchBitEquivalence) {
     el.query_norm_bias.assign(config.width, 0.0f);
     el.memory_norm_weight.assign(config.width, 1.0f);
     el.memory_norm_bias.assign(config.width, 0.0f);
-    el.attention_in_proj_weight.assign(3 * config.width * config.width, 0.01f);
+    fill_synthetic(el.attention_in_proj_weight, 3 * config.width * config.width, 0.03f, 0.2f);
     el.attention_in_proj_bias.assign(3 * config.width, 0.0f);
-    el.attention_out_proj_weight.assign(config.width * config.width, 0.01f);
+    fill_synthetic(el.attention_out_proj_weight, config.width * config.width, 0.03f, 0.4f);
     el.attention_out_proj_bias.assign(config.width, 0.0f);
     el.feedforward_norm_weight.assign(config.width, 1.0f);
     el.feedforward_norm_bias.assign(config.width, 0.0f);
-    el.feedforward_0_weight.assign(config.feedforward * config.width, 0.02f);
+    fill_synthetic(el.feedforward_0_weight, config.feedforward * config.width, 0.04f, 0.6f);
     el.feedforward_0_bias.assign(config.feedforward, 0.0f);
-    el.feedforward_3_weight.assign(config.width * config.feedforward, 0.02f);
+    fill_synthetic(el.feedforward_3_weight, config.width * config.feedforward, 0.04f, 0.8f);
     el.feedforward_3_bias.assign(config.width, 0.0f);
   }
 
@@ -474,21 +508,21 @@ TEST(ClefPipelineTest, EvaluateClefJointHeadSoloVsRaggedBatchBitEquivalence) {
   for (auto& dl : weights.layers) {
     dl.norm1_weight.assign(config.width, 1.0f);
     dl.norm1_bias.assign(config.width, 0.0f);
-    dl.self_attn_in_proj_weight.assign(3 * config.width * config.width, 0.01f);
+    fill_synthetic(dl.self_attn_in_proj_weight, 3 * config.width * config.width, 0.03f, 1.0f);
     dl.self_attn_in_proj_bias.assign(3 * config.width, 0.0f);
-    dl.self_attn_out_proj_weight.assign(config.width * config.width, 0.01f);
+    fill_synthetic(dl.self_attn_out_proj_weight, config.width * config.width, 0.03f, 1.2f);
     dl.self_attn_out_proj_bias.assign(config.width, 0.0f);
     dl.norm2_weight.assign(config.width, 1.0f);
     dl.norm2_bias.assign(config.width, 0.0f);
-    dl.multihead_attn_in_proj_weight.assign(3 * config.width * config.width, 0.01f);
+    fill_synthetic(dl.multihead_attn_in_proj_weight, 3 * config.width * config.width, 0.03f, 1.4f);
     dl.multihead_attn_in_proj_bias.assign(3 * config.width, 0.0f);
-    dl.multihead_attn_out_proj_weight.assign(config.width * config.width, 0.01f);
+    fill_synthetic(dl.multihead_attn_out_proj_weight, config.width * config.width, 0.03f, 1.6f);
     dl.multihead_attn_out_proj_bias.assign(config.width, 0.0f);
     dl.norm3_weight.assign(config.width, 1.0f);
     dl.norm3_bias.assign(config.width, 0.0f);
-    dl.linear1_weight.assign(config.feedforward * config.width, 0.02f);
+    fill_synthetic(dl.linear1_weight, config.feedforward * config.width, 0.04f, 1.8f);
     dl.linear1_bias.assign(config.feedforward, 0.0f);
-    dl.linear2_weight.assign(config.width * config.feedforward, 0.02f);
+    fill_synthetic(dl.linear2_weight, config.width * config.feedforward, 0.04f, 2.0f);
     dl.linear2_bias.assign(config.width, 0.0f);
   }
 
@@ -496,9 +530,9 @@ TEST(ClefPipelineTest, EvaluateClefJointHeadSoloVsRaggedBatchBitEquivalence) {
   weights.field_norm_bias.assign(config.width, 0.0f);
   weights.option_norm_weight.assign(config.width, 1.0f);
   weights.option_norm_bias.assign(config.width, 0.0f);
-  weights.residual_scorer_0_weight.assign(config.width * 4 * config.width, 0.01f);
+  fill_synthetic(weights.residual_scorer_0_weight, config.width * 4 * config.width, 0.03f, 2.2f);
   weights.residual_scorer_0_bias.assign(config.width, 0.0f);
-  weights.residual_scorer_3_weight.assign(1 * config.width, 0.02f);
+  fill_synthetic(weights.residual_scorer_3_weight, 1 * config.width, 0.04f, 2.4f);
   weights.residual_scorer_3_bias.assign(1, 0.0f);
   weights.prior_logit_scale = 1.5f;
   weights.joint_logit_scale = 2.0f;
@@ -632,63 +666,190 @@ TEST(ClefPipelineTest, EvaluateClefJointHeadSoloVsRaggedBatchBitEquivalence) {
           << "Prob mismatch at q=" << q << " opt=" << opt;
     }
   }
+
+  // Verify IR graph execution (BuildClefJointHeadGraph + kernels::reference::Executor) matches
+  // EvaluateClefJointHead on both Record A and Record B
+  auto ir_res_a = ExecuteClefJointHeadGraph(weights, config, hidden_a, seq_len_a, input_ids_a,
+                                            rec_a, output_embedding_table, vocab_size);
+  ASSERT_TRUE(ir_res_a.has_value()) << ir_res_a.error();
+  ASSERT_EQ(ir_res_a->questions.size(), res_solo_a->questions.size());
+  for (std::size_t q = 0; q < ir_res_a->questions.size(); ++q) {
+    for (std::size_t opt = 0; opt < ir_res_a->questions[q].logits.size(); ++opt) {
+      EXPECT_NEAR(ir_res_a->questions[q].logits[opt], res_solo_a->questions[q].logits[opt], 1e-5f);
+      EXPECT_NEAR(ir_res_a->questions[q].probabilities[opt],
+                  res_solo_a->questions[q].probabilities[opt], 1e-5f);
+    }
+  }
+
+  auto ir_res_b = ExecuteClefJointHeadGraph(weights, config, hidden_b, seq_len_b, input_ids_b,
+                                            rec_b, output_embedding_table, vocab_size);
+  ASSERT_TRUE(ir_res_b.has_value()) << ir_res_b.error();
+  ASSERT_EQ(ir_res_b->questions.size(), res_solo_b->questions.size());
+  for (std::size_t q = 0; q < ir_res_b->questions.size(); ++q) {
+    for (std::size_t opt = 0; opt < ir_res_b->questions[q].logits.size(); ++opt) {
+      EXPECT_NEAR(ir_res_b->questions[q].logits[opt], res_solo_b->questions[q].logits[opt], 1e-5f);
+      EXPECT_NEAR(ir_res_b->questions[q].probabilities[opt],
+                  res_solo_b->questions[q].probabilities[opt], 1e-5f);
+    }
+  }
 }
 
 TEST(ClefPipelineTest, RealCheckpointLoadAndEvaluationIfAvailable) {
-  const std::string flash_dir =
-      "/mnt/llm/checkpoints/hf/Cloudflare/clef-flash@17f0b0ad64efb65d273590632833508766b2aae6";
-  const std::string config_path = flash_dir + "/joint_head_config.json";
-  const std::string safetensors_path = flash_dir + "/joint_head.safetensors";
+  struct GoldenQuestionRef {
+    std::vector<float> logits;
+    std::vector<float> probs;
+  };
+  struct CheckpointGoldenCase {
+    std::string_view dir;
+    std::uint32_t expected_hidden_size;
+    std::vector<GoldenQuestionRef> expected_questions;
+  };
 
-  ASSERT_TRUE(std::filesystem::exists(config_path)) << "Missing: " << config_path;
-  ASSERT_TRUE(std::filesystem::exists(safetensors_path)) << "Missing: " << safetensors_path;
+  // Golden reference outputs produced by running upstream joint_schema_model.py (JointSchemaHead)
+  // in PyTorch on the real joint_head.safetensors weights with the deterministic non-constant
+  // hidden states and lexical embedding table constructed below.
+  const std::array<CheckpointGoldenCase, 3> cases = {{
+      {
+          .dir = "/mnt/llm/checkpoints/hf/Cloudflare/"
+                 "clef-flash@17f0b0ad64efb65d273590632833508766b2aae6",
+          .expected_hidden_size = 4096,
+          .expected_questions =
+              {
+                  {.logits = {-1.0172905f, -0.8777987f}, .probs = {0.4651835f, 0.5348165f}},
+                  {.logits = {-4.0977936f, -2.2348843f, -0.2829941f},
+                   .probs = {0.0189358f, 0.1219928f, 0.8590715f}},
+                  {.logits = {1.0001464f, -0.4110954f}, .probs = {0.8039617f, 0.1960383f}},
+              },
+      },
+      {
+          .dir = "/mnt/llm/checkpoints/hf/Cloudflare/clef@2f3de3dd85f379784083b0814d997ab627200f0c",
+          .expected_hidden_size = 5120,
+          .expected_questions =
+              {
+                  {.logits = {-0.2392945f, 0.0309109f}, .probs = {0.4328566f, 0.5671433f}},
+                  {.logits = {-2.0051973f, -1.7003547f, 0.1332017f},
+                   .probs = {0.0922318f, 0.1251042f, 0.7826641f}},
+                  {.logits = {0.5269535f, -0.7363254f}, .probs = {0.7795901f, 0.2204100f}},
+              },
+      },
+      {
+          .dir = "/mnt/llm/checkpoints/hf/Cloudflare/"
+                 "clef-omni@0db1cd2607d76a7bdb2a382f659e7b313079f84b",
+          .expected_hidden_size = 2048,
+          .expected_questions =
+              {
+                  {.logits = {-0.0530058f, 0.9194834f}, .probs = {0.2743846f, 0.7256154f}},
+                  {.logits = {-3.7993388f, -0.1775716f, 0.9834501f},
+                   .probs = {0.0063355f, 0.2369708f, 0.7566937f}},
+                  {.logits = {-2.9871831f, -0.1308110f}, .probs = {0.0543529f, 0.9456472f}},
+              },
+      },
+  }};
 
-  std::ifstream cfg_file(config_path);
-  std::string cfg_str((std::istreambuf_iterator<char>(cfg_file)), std::istreambuf_iterator<char>());
-  auto cfg = ParseClefHeadConfig(cfg_str);
-  ASSERT_TRUE(cfg.has_value());
-
-  auto weights = LoadClefJointHeadSafetensors(safetensors_path, *cfg);
-  ASSERT_TRUE(weights.has_value()) << weights.error();
-
-  EXPECT_EQ(weights->hidden_norm_weight.size(), cfg->hidden_size);
-  EXPECT_EQ(weights->evidence_layers.size(), cfg->routing_layers);
-  EXPECT_EQ(weights->layers.size(), cfg->layers);
-
-  // Evaluate on a short synthetic sequence
   const std::uint32_t seq_len = 16;
-  std::vector<float> hidden(seq_len * cfg->hidden_size, 0.01f);
-  std::vector<std::int32_t> input_ids(seq_len, 100);
+  const std::size_t vocab_size = 32;
+  const std::vector<std::int32_t> input_ids = {1, 2, 3, 4, 5, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
 
-  ClefEncodedRecord record{
+  const ClefEncodedRecord record{
       .record_id = "real_eval_test",
       .input_ids = input_ids,
       .questions =
           {
               {
-                  .question_id = "test_noul",
+                  .question_id = "safe",
                   .type = ClefQuestionType::kNoul,
-                  .question_span = {2, 6},
-                  .option_spans = {{6, 10}, {10, 14}},
+                  .question_span = {5, 8},
+                  .option_spans = {{5, 7}, {7, 8}},
                   .option_ids = {"true", "false"},
+              },
+              {
+                  .question_id = "topic",
+                  .type = ClefQuestionType::kChoice,
+                  .question_span = {8, 12},
+                  .option_spans = {{8, 9}, {9, 11}, {11, 12}},
+                  .option_ids = {"a", "b", "c"},
+              },
+              {
+                  .question_id = "quality",
+                  .type = ClefQuestionType::kScore,
+                  .question_span = {12, 16},
+                  .option_spans = {{12, 14}, {14, 16}},
+                  .option_ids = {"0", "1"},
               },
           },
   };
 
-  const std::size_t vocab_size = 200;
-  std::vector<float> output_embedding_table(vocab_size * cfg->hidden_size, 0.005f);
+  for (const auto& tc : cases) {
+    const std::string config_path = std::string(tc.dir) + "/joint_head_config.json";
+    const std::string safetensors_path = std::string(tc.dir) + "/joint_head.safetensors";
 
-  auto res = EvaluateClefJointHead(*weights, *cfg, hidden, seq_len, input_ids, record,
-                                   output_embedding_table, vocab_size);
-  ASSERT_TRUE(res.has_value()) << res.error();
+    ASSERT_TRUE(std::filesystem::exists(config_path)) << "Missing: " << config_path;
+    ASSERT_TRUE(std::filesystem::exists(safetensors_path)) << "Missing: " << safetensors_path;
 
-  ASSERT_EQ(res->questions.size(), 1U);
-  const auto& q_dec = res->questions[0];
-  ASSERT_EQ(q_dec.logits.size(), 2U);
-  ASSERT_EQ(q_dec.probabilities.size(), 2U);
-  EXPECT_TRUE(std::isfinite(q_dec.logits[0]));
-  EXPECT_TRUE(std::isfinite(q_dec.logits[1]));
-  EXPECT_NEAR(q_dec.probabilities[0] + q_dec.probabilities[1], 1.0f, 1e-5f);
+    std::ifstream cfg_file(config_path);
+    std::string cfg_str((std::istreambuf_iterator<char>(cfg_file)),
+                        std::istreambuf_iterator<char>());
+    auto cfg = ParseClefHeadConfig(cfg_str);
+    ASSERT_TRUE(cfg.has_value()) << tc.dir;
+    ASSERT_EQ(cfg->hidden_size, tc.expected_hidden_size);
+
+    auto weights = LoadClefJointHeadSafetensors(safetensors_path, *cfg);
+    ASSERT_TRUE(weights.has_value()) << weights.error();
+
+    const std::uint32_t H = cfg->hidden_size;
+    std::vector<float> hidden(seq_len * H);
+    for (std::uint32_t t = 0; t < seq_len; ++t) {
+      for (std::uint32_t c = 0; c < H; ++c) {
+        const float idx = static_cast<float>(t * H + c);
+        const float r = static_cast<float>(t + 1);
+        const float col = static_cast<float>(c + 1);
+        hidden[t * H + c] =
+            0.05f * std::sin(idx * 0.013f + 0.1f) + 0.03f * std::cos(r * col * 0.007f);
+      }
+    }
+
+    std::vector<float> output_embedding_table(vocab_size * H);
+    for (std::size_t v = 0; v < vocab_size; ++v) {
+      for (std::uint32_t c = 0; c < H; ++c) {
+        const float idx = static_cast<float>(v * H + c);
+        const float r = static_cast<float>(v + 3);
+        const float col = static_cast<float>(c + 2);
+        output_embedding_table[v * H + c] =
+            0.04f * std::cos(idx * 0.017f - 0.2f) + 0.02f * std::sin(r * col * 0.005f);
+      }
+    }
+
+    auto res = EvaluateClefJointHead(*weights, *cfg, hidden, seq_len, input_ids, record,
+                                     output_embedding_table, vocab_size);
+    ASSERT_TRUE(res.has_value()) << res.error();
+
+    auto ir_res = ExecuteClefJointHeadGraph(*weights, *cfg, hidden, seq_len, input_ids, record,
+                                            output_embedding_table, vocab_size);
+    ASSERT_TRUE(ir_res.has_value()) << ir_res.error();
+
+    ASSERT_EQ(res->questions.size(), tc.expected_questions.size());
+    ASSERT_EQ(ir_res->questions.size(), tc.expected_questions.size());
+    for (std::size_t q = 0; q < tc.expected_questions.size(); ++q) {
+      const auto& expected_q = tc.expected_questions[q];
+      const auto& actual_q = res->questions[q];
+      const auto& ir_q = ir_res->questions[q];
+      ASSERT_EQ(actual_q.logits.size(), expected_q.logits.size());
+      ASSERT_EQ(ir_q.logits.size(), expected_q.logits.size());
+      for (std::size_t opt = 0; opt < expected_q.logits.size(); ++opt) {
+        EXPECT_NEAR(actual_q.logits[opt], expected_q.logits[opt], 1e-4f)
+            << "EvaluateClefJointHead logit mismatch for " << tc.dir << " q=" << q
+            << " opt=" << opt;
+        EXPECT_NEAR(actual_q.probabilities[opt], expected_q.probs[opt], 1e-4f)
+            << "EvaluateClefJointHead prob mismatch for " << tc.dir << " q=" << q << " opt=" << opt;
+        EXPECT_NEAR(ir_q.logits[opt], expected_q.logits[opt], 1e-4f)
+            << "IR Graph logit mismatch for " << tc.dir << " q=" << q << " opt=" << opt;
+        EXPECT_NEAR(ir_q.probabilities[opt], expected_q.probs[opt], 1e-4f)
+            << "IR Graph prob mismatch for " << tc.dir << " q=" << q << " opt=" << opt;
+        EXPECT_NEAR(ir_q.logits[opt], actual_q.logits[opt], 1e-5f);
+        EXPECT_NEAR(ir_q.probabilities[opt], actual_q.probabilities[opt], 1e-5f);
+      }
+    }
+  }
 }
 
 }  // namespace

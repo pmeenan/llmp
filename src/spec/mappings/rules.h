@@ -442,6 +442,12 @@ constexpr ParamRule When(ParamRule rule, std::string_view key, std::string_view 
   return rule;
 }
 
+constexpr ParamRule WhenInt(ParamRule rule, std::string_view key, std::int64_t value) {
+  rule.when_key = key;
+  rule.when_int = value;
+  return rule;
+}
+
 // A boolean parameter set true when `tensor` is present in the source;
 // absent when the tensor is absent, so a subsequent rule or optional omission
 // applies.

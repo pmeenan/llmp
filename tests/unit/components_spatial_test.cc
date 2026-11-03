@@ -2042,7 +2042,7 @@ TEST(SpatialComponentsTest, SourceAxesUseNormalOffsetsAndIndependentNegativePosi
                                         {.role = "v", .tensor = "v"}}};
   // Explicit defaults must fit the same schema-funded storage as omitted
   // defaults, even when there are more than the former 32 supplied parameters.
-  const std::array<spec::Param, 35> defaults{{
+  const std::array<spec::Param, 36> defaults{{
       {"norm_zero_centered", false},
       {"norm", std::string("rms")},
       {"softcap", 0.0},
@@ -2078,6 +2078,7 @@ TEST(SpatialComponentsTest, SourceAxesUseNormalOffsetsAndIndependentNegativePosi
       {"attn_temp_floor_scale", 8192.0},
       {"attn_temp_scale", 0.1},
       {"padded_v", false},
+      {"hidden_norm", false},
   }};
   rotate.params.insert(rotate.params.end(), defaults.begin(), defaults.end());
   const auto* definition = Find(rotate.kind, rotate.version);

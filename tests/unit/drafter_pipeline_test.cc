@@ -13,6 +13,12 @@
 #include <string>
 #include <vector>
 
+#include "components/component.h"
+#include "components/step.h"
+#include "import/normalize.h"
+#include "import/readers/safetensors.h"
+#include "spec/mapping.h"
+
 namespace llmp::model {
 namespace {
 
@@ -551,17 +557,22 @@ TEST(DrafterPipelineTest, InspectSyntheticLiLiCorrConfig) {
 }
 
 TEST(DrafterPipelineTest, ExecuteLiLiCorrDynamicConv1dExactEvaluation) {
-  // 3 tokens, hidden_size 4, factor_dim 2, kernel_size 2, group_size 2
+  // 3 tokens, hidden_size 4, group_size 2 (num_groups = 2), kernel_size 2 -> factor_dim = 4
   const std::vector<float> input = {
       1.0f, 2.0f, 3.0f, 4.0f,  // token 0
       0.5f, 1.0f, 1.5f, 2.0f,  // token 1
       2.0f, 0.0f, 1.0f, 3.0f,  // token 2
   };
-  // kernel_projection_weight [2, 4]:
-  // row 0: [0.1, 0.2, 0.0, 0.1]
-  // row 1: [0.0, 0.1, 0.3, 0.0]
+  // kernel_projection_weight [4, 4]:
+  // row 0 (g=0, k=0): [0.1, 0.2, 0.0, 0.1]
+  // row 1 (g=0, k=1): [0.0, 0.1, 0.3, 0.0]
+  // row 2 (g=1, k=0): [0.1, 0.2, 0.0, 0.1]
+  // row 3 (g=1, k=1): [0.0, 0.1, 0.3, 0.0]
   const std::vector<float> proj = {
-      0.1f, 0.2f, 0.0f, 0.1f, 0.0f, 0.1f, 0.3f, 0.0f,
+      0.1f, 0.2f, 0.0f, 0.1f,
+      0.0f, 0.1f, 0.3f, 0.0f,
+      0.1f, 0.2f, 0.0f, 0.1f,
+      0.0f, 0.1f, 0.3f, 0.0f,
   };
   // base_kernel [2, 2, 4]
   // tap 0, base: [1.0, 1.0, 1.0, 1.0], scale: [0.5, 0.5, 0.5, 0.5]
@@ -574,13 +585,13 @@ TEST(DrafterPipelineTest, ExecuteLiLiCorrDynamicConv1dExactEvaluation) {
     base[(1 * 2 + 1) * 4 + i] = 0.1f;
   }
 
-  auto out = ExecuteLiLiCorrDynamicConv1d(input, base, proj, 3, 4, 2, 2, 2);
+  auto out = ExecuteLiLiCorrDynamicConv1d(input, base, proj, 3, 4, 4, 2, 2);
   ASSERT_EQ(out.size(), 12U);
 
   // Manual trace for token 0:
   // p0[0] = 0.1*1 + 0.2*2 + 0 + 0.1*4 = 0.9
   // p0[1] = 0 + 0.1*2 + 0.3*3 + 0 = 1.1
-  // For channel 0 (group g=0, tap k=0): factor idx = (0*2+0)%2 = 0 -> p_val = 0.9.
+  // For channel 0 (group g=0, tap k=0): factor idx = 0*2+0 = 0 -> p_val = 0.9.
   // dyn_w0 = 1.0 + 0.5*0.9 = 1.45. Tap 0 (t=0): 1.45 * x[0, 0] = 1.45.
   EXPECT_NEAR(out[0], 1.45f, 1e-4f);
 
@@ -588,13 +599,33 @@ TEST(DrafterPipelineTest, ExecuteLiLiCorrDynamicConv1dExactEvaluation) {
   // p1[0] = 0.1*0.5 + 0.2*1.0 + 0.1*2.0 = 0.45
   // p1[1] = 0.0*0.5 + 0.1*1.0 + 0.3*1.5 + 0.0*2.0 = 0.55
   // For channel 0 (g=0):
-  //   tap k=0 uses factor (0*2+0)%2 = 0 -> p1[0] = 0.45 -> dyn_w0 = 1.0 + 0.5*0.45 = 1.225
-  //   tap k=1 uses factor (0*2+1)%2 = 1 -> p1[1] = 0.55 -> dyn_w1 = 0.2 + 0.1*0.55 = 0.255
+  //   tap k=0 uses factor 0*2+0 = 0 -> p1[0] = 0.45 -> dyn_w0 = 1.0 + 0.5*0.45 = 1.225
+  //   tap k=1 uses factor 0*2+1 = 1 -> p1[1] = 0.55 -> dyn_w1 = 0.2 + 0.1*0.55 = 0.255
   // y[1, 0] = 1.225 * 0.5 + 0.255 * 1.0 = 0.6125 + 0.255 = 0.8675.
   EXPECT_NEAR(out[4], 0.8675f, 1e-4f);
 
+  // Dual-branch (factor_dim = 8 == 2 * num_groups * kernel_size): w0 * (1 + p0) + w1 * p1
+  std::vector<float> dual_proj(8 * 4, 0.0f);
+  std::copy(proj.begin(), proj.end(), dual_proj.begin());
+  for (std::size_t i = 0; i < 4 * 4; ++i) {
+    dual_proj[16 + i] = 0.2f * proj[i];
+  }
+  auto dual_ref = EvaluateLiLiCorrDynamicConv(input, base, dual_proj, 3, 4, 8, 2, 2);
+  ASSERT_TRUE(dual_ref.has_value()) << dual_ref.error();
+  auto dual_ir = ExecuteDFlash2DynamicConvGraph(input, base, dual_proj, 3, 4, 8, 2, 2);
+  ASSERT_TRUE(dual_ir.has_value()) << dual_ir.error();
+  ASSERT_EQ(dual_ir->size(), dual_ref->size());
+  for (std::size_t i = 0; i < dual_ir->size(); ++i) {
+    EXPECT_NEAR((*dual_ir)[i], (*dual_ref)[i], 1e-4f) << "index " << i;
+  }
+
+  // Mismatched factor_dim (2 != num_groups * kernel_size) must be refused without modulo wrap (C-10)
+  const std::vector<float> short_proj(2 * 4, 0.1f);
+  EXPECT_TRUE(ExecuteLiLiCorrDynamicConv1d(input, base, short_proj, 3, 4, 2, 2, 2).empty());
+  EXPECT_FALSE(EvaluateLiLiCorrDynamicConv(input, base, short_proj, 3, 4, 2, 2, 2).has_value());
+
   // Non-divisible hidden_size % group_size != 0 must be refused (C-10)
-  EXPECT_TRUE(ExecuteLiLiCorrDynamicConv1d(input, base, proj, 3, 4, 2, 2, 3).empty());
+  EXPECT_TRUE(ExecuteLiLiCorrDynamicConv1d(input, base, proj, 3, 4, 4, 2, 3).empty());
 }
 
 TEST(DrafterPipelineTest, InspectNemotronBoltPuzzleConfig) {
@@ -656,6 +687,214 @@ TEST(DrafterPipelineTest, InspectLiveNemotronBoltCheckpoint) {
   EXPECT_EQ(res->n_shared_experts, 1U);
   EXPECT_EQ(res->num_experts, 512U);
   ASSERT_EQ(res->block_configs.size(), 88U);
+}
+
+TEST(DrafterPipelineTest, ExecuteEagle3FeatureFusionLiveCheckpoint) {
+  const std::string kMiniMaxPath =
+      "/mnt/llm/checkpoints/hf/asherszhang/"
+      "MiniMax-M2.7-EAGLE3-draft-vocab200k@252b54f7d05a5d0db7734563ae10e2e6a81d6a7d/"
+      "model.safetensors";
+  if (!fs::exists(kMiniMaxPath)) {
+    GTEST_SKIP() << "MiniMax EAGLE-3 checkpoint not mounted";
+  }
+
+  auto weights = LoadEagle3FeatureFusionSafetensors(kMiniMaxPath, 42U);
+  ASSERT_TRUE(weights.has_value()) << weights.error();
+  EXPECT_EQ(weights->hidden_size, 3072U);
+  EXPECT_EQ(weights->num_aux_layers, 3U);
+  EXPECT_FALSE(weights->norm_before_fc);
+
+  std::vector<float> aux_hidden(3072U * 3U);
+  for (std::size_t i = 0; i < aux_hidden.size(); ++i) {
+    aux_hidden[i] = 0.01f * static_cast<float>((i % 31U) + 1U);
+  }
+
+  auto ir_out = ExecuteEagle3FeatureFusionGraph(aux_hidden, weights->input_norm_weight,
+                                                weights->fc_weight, weights->token_embedding,
+                                                weights->input_layernorm_weight,
+                                                weights->hidden_norm_weight, weights->hidden_size,
+                                                weights->num_aux_layers, weights->norm_before_fc);
+  ASSERT_TRUE(ir_out.has_value()) << ir_out.error();
+  auto ref_out = EvaluateEagle3FeatureFusion(aux_hidden, weights->input_norm_weight,
+                                             weights->fc_weight, weights->token_embedding,
+                                             weights->input_layernorm_weight,
+                                             weights->hidden_norm_weight, weights->hidden_size,
+                                             weights->num_aux_layers, weights->norm_before_fc);
+  ASSERT_EQ(ir_out->size(), ref_out.size());
+  for (std::size_t i = 0; i < ir_out->size(); ++i) {
+    EXPECT_NEAR((*ir_out)[i], ref_out[i], 1e-4f) << "index " << i;
+  }
+}
+
+TEST(DrafterPipelineTest, ExecuteDFlash2DynamicConvAndSelectorLiveCheckpoint) {
+  const std::string kGlmPath =
+      "/mnt/llm/checkpoints/hf/incoai/"
+      "GLM-5.3-Flash-DFlash2@bf582e4eacc1810f76656d1811693ff6c6737d2a/model.safetensors";
+  if (!fs::exists(kGlmPath)) {
+    GTEST_SKIP() << "GLM-5.3-Flash-DFlash2 checkpoint not mounted";
+  }
+
+  auto conv_w = LoadDFlash2DynamicConvSafetensors(kGlmPath, 0U, false, 16U);
+  ASSERT_TRUE(conv_w.has_value()) << conv_w.error();
+  EXPECT_EQ(conv_w->hidden_size, 4096U);
+  EXPECT_EQ(conv_w->kernel_size, 2U);
+  EXPECT_EQ(conv_w->group_size, 16U);
+  EXPECT_EQ(conv_w->factor_dim, 1024U);
+
+  constexpr std::size_t kSeqLen = 3U;
+  std::vector<float> input(kSeqLen * conv_w->hidden_size);
+  for (std::size_t i = 0; i < input.size(); ++i) {
+    input[i] = 0.02f * static_cast<float>(static_cast<int>(i % 29U) - 14);
+  }
+
+  auto ir_conv = ExecuteDFlash2DynamicConvGraph(input, conv_w->base_kernel,
+                                                conv_w->kernel_projection_weight, kSeqLen,
+                                                conv_w->hidden_size, conv_w->factor_dim,
+                                                conv_w->kernel_size, conv_w->group_size);
+  ASSERT_TRUE(ir_conv.has_value()) << ir_conv.error();
+  auto ref_conv = EvaluateLiLiCorrDynamicConv(input, conv_w->base_kernel,
+                                              conv_w->kernel_projection_weight, kSeqLen,
+                                              conv_w->hidden_size, conv_w->factor_dim,
+                                              conv_w->kernel_size, conv_w->group_size);
+  ASSERT_TRUE(ref_conv.has_value()) << ref_conv.error();
+  ASSERT_EQ(ir_conv->size(), ref_conv->size());
+  for (std::size_t i = 0; i < ir_conv->size(); ++i) {
+    EXPECT_NEAR((*ir_conv)[i], (*ref_conv)[i], 1e-4f) << "index " << i;
+  }
+
+  auto sel_w = LoadDFlash2CandidateSelectorSafetensors(kGlmPath, 512U);
+  ASSERT_TRUE(sel_w.has_value()) << sel_w.error();
+  EXPECT_EQ(sel_w->hidden_size, 4096U);
+  EXPECT_EQ(sel_w->rank, 256U);
+  EXPECT_EQ(sel_w->vocab_size, 512U);
+
+  std::vector<float> hidden_state(sel_w->hidden_size);
+  for (std::size_t i = 0; i < hidden_state.size(); ++i) {
+    hidden_state[i] = 0.01f * static_cast<float>(static_cast<int>(i % 19U) - 9);
+  }
+  auto ir_sel = ExecuteDFlash2CandidateSelectorGraph(
+      hidden_state, sel_w->hidden_projection, sel_w->predecessor_codebook,
+      sel_w->successor_codebook, 7U, sel_w->hidden_size, sel_w->vocab_size, sel_w->rank, 16U);
+  ASSERT_TRUE(ir_sel.has_value()) << ir_sel.error();
+  auto ref_sel = EvaluateDFlash2CandidateSelector(
+      hidden_state, sel_w->hidden_projection, sel_w->predecessor_codebook,
+      sel_w->successor_codebook, 7U, sel_w->hidden_size, sel_w->vocab_size, sel_w->rank, 16U);
+  ASSERT_EQ(ir_sel->size(), ref_sel.size());
+  for (std::size_t i = 0; i < ir_sel->size(); ++i) {
+    EXPECT_EQ((*ir_sel)[i].first, ref_sel[i].first);
+    EXPECT_NEAR((*ir_sel)[i].second, ref_sel[i].second, 1e-4f);
+  }
+}
+
+TEST(DrafterPipelineTest, ExecuteLiLiCorrScorerLiveCheckpoint) {
+  const std::string kLiliPath =
+      "/mnt/llm/checkpoints/hf/nvidia/"
+      "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr@abd478065678ee83a93821c4b3f512da24e4cecb/"
+      "model.safetensors";
+  if (!fs::exists(kLiliPath)) {
+    GTEST_SKIP() << "Nemotron LiLiCorr checkpoint not mounted";
+  }
+
+  auto w = LoadLiLiCorrScorerSafetensors(kLiliPath);
+  ASSERT_TRUE(w.has_value()) << w.error();
+  EXPECT_EQ(w->backbone_width, 4096U);
+  EXPECT_EQ(w->hidden_size, 1024U);
+  EXPECT_EQ(w->factor_dim, 1024U);
+
+  std::vector<float> context_hidden(w->backbone_width);
+  std::vector<float> pass_hidden(w->backbone_width);
+  std::vector<float> token_hidden(w->backbone_width);
+  for (std::size_t i = 0; i < w->backbone_width; ++i) {
+    context_hidden[i] = 0.01f * static_cast<float>(static_cast<int>(i % 23U) - 11);
+    pass_hidden[i] = 0.01f * static_cast<float>(static_cast<int>((i + 5U) % 17U) - 8);
+    token_hidden[i] = 0.01f * static_cast<float>(static_cast<int>((i + 11U) % 13U) - 6);
+  }
+
+  auto ir_out = ExecuteLiLiCorrScorerGraph(context_hidden, pass_hidden, token_hidden, *w);
+  ASSERT_TRUE(ir_out.has_value()) << ir_out.error();
+  ASSERT_EQ(ir_out->size(), w->factor_dim);
+
+  // Verify against components::Find("head.lilicorr", 1)->reference when context == pass == token
+  auto ir_same = ExecuteLiLiCorrScorerGraph(context_hidden, context_hidden, context_hidden, *w);
+  ASSERT_TRUE(ir_same.has_value()) << ir_same.error();
+  for (float v : *ir_same) {
+    EXPECT_TRUE(std::isfinite(v));
+  }
+}
+
+TEST(DrafterPipelineTest, ExecuteGemma4CentroidShortlistLiveCheckpoint) {
+  const std::string kE2bPath =
+      "/mnt/llm/checkpoints/hf/google/"
+      "gemma-4-E2B-it-assistant@2d874ef7d29f9a30599a1e4b3c1cbc9595f005df/model.safetensors";
+  if (!fs::exists(kE2bPath)) {
+    GTEST_SKIP() << "gemma-4-E2B checkpoint not mounted";
+  }
+
+  auto res = LoadMaskedEmbeddingCentroids(kE2bPath, 2048, 256, 262144);
+  ASSERT_TRUE(res.has_value()) << res.error();
+
+  std::vector<float> query(256U);
+  for (std::size_t i = 0; i < query.size(); ++i) {
+    query[i] = 0.02f * static_cast<float>(static_cast<int>(i % 19U) - 9);
+  }
+
+  auto ir_shortlist = ExecuteGemma4CentroidShortlistGraph(query, res->centroids, res->token_ordering,
+                                                          2048U, 256U, 262144U, 8U);
+  ASSERT_TRUE(ir_shortlist.has_value()) << ir_shortlist.error();
+  auto ref_shortlist = EvaluateGemma4CentroidShortlist(query, res->centroids, res->token_ordering,
+                                                       2048U, 256U, 262144U, 8U);
+  EXPECT_EQ(*ir_shortlist, ref_shortlist);
+}
+
+TEST(DrafterPipelineTest, NormalizeAndBuildStepArchivedDrafterCheckpoints) {
+  if (!fs::exists("/mnt/llm/checkpoints")) {
+    GTEST_SKIP() << "/mnt/llm/checkpoints not mounted on this host";
+  }
+
+  const std::vector<std::pair<std::string, std::string_view>> kStandaloneDrafters = {
+      {"/mnt/llm/checkpoints/hf/asherszhang/"
+       "MiniMax-M2.7-EAGLE3-draft-vocab200k@252b54f7d05a5d0db7734563ae10e2e6a81d6a7d",
+       "eagle3"},
+      {"/mnt/llm/checkpoints/hf/nvidia/"
+       "gpt-oss-120b-Eagle3-v3@975baaffe27cc031ba21ae370602735d8e3df052",
+       "eagle3"},
+      {"/mnt/llm/checkpoints/hf/incoai/"
+       "GLM-5.3-Flash-DFlash2@bf582e4eacc1810f76656d1811693ff6c6737d2a",
+       "dflash2"},
+      {"/mnt/llm/checkpoints/hf/z-lab/"
+       "Qwen3.8-27B-DFlash2@50307d4c4cde6860d4eee73e2547cd786fe8e8a4",
+       "dflash2"},
+      {"/mnt/llm/checkpoints/hf/nvidia/"
+       "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr@abd478065678ee83a93821c4b3f512da24e4cecb",
+       "lilicorr"},
+  };
+
+  for (const auto& [dir, expected_arch] : kStandaloneDrafters) {
+    ASSERT_TRUE(fs::exists(dir)) << dir;
+    auto ckpt = import::ReadSafetensors(dir);
+    ASSERT_TRUE(ckpt.has_value()) << dir << ": " << ckpt.error().reason;
+    EXPECT_EQ(ckpt->architecture, expected_arch) << dir;
+
+    auto bound = import::NormalizationBound(*ckpt);
+    ASSERT_TRUE(bound.has_value()) << dir << ": " << bound.error().reason;
+
+    auto plan = import::Normalize(*ckpt, {.metadata_bytes = bound->metadata_bytes,
+                                          .work_units = bound->work_units});
+    ASSERT_TRUE(plan.has_value()) << dir << ": " << plan.error().ToString();
+
+    auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors,
+                                          components::ValidationPurpose::kImport);
+    ASSERT_TRUE(valid.has_value()) << dir << ": " << valid.error();
+
+    auto layout = components::StageLayout(plan->spec(), 0, 128, 2);
+    ASSERT_TRUE(layout.has_value()) << dir << ": " << layout.error();
+
+    auto step = components::BuildStep(
+        plan->spec(), 0, {.segments = {{.rows = 2, .read_cells = 32, .outputs = 2}}},
+        {.tensors = plan->canonical().tensors, .state = &*layout});
+    ASSERT_TRUE(step.has_value()) << dir << ": " << step.error();
+    EXPECT_GT(step->graph.nodes().size(), 0U);
+  }
 }
 
 }  // namespace

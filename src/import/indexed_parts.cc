@@ -226,9 +226,12 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
       }
       const bool interleaved = kind == PartAssemblyKind::kInterleavedRows;
       const bool atom_table = relaid && out.format.layout == format::Layout::kScaleAtoms;
-      const bool atom_matrix = atom_table && out.format.encoding == format::Encoding::kMxfp8 &&
-                               out.format.shape.rank == 2 && out.format.stacked == 1 &&
-                               kind == PartAssemblyKind::kCopy;
+      const bool atom_matrix =
+          atom_table && out.format.stacked == 1 && kind == PartAssemblyKind::kCopy &&
+          ((out.format.encoding == format::Encoding::kMxfp8 && out.format.shape.rank == 2) ||
+           ((out.format.encoding == format::Encoding::kNvfp4 ||
+             out.format.encoding == format::Encoding::kMxfp8) &&
+            out.format.shape.rank == 3 && !out.permutation));
       const bool row_table = relaid && out.format.layout == format::Layout::kRowInterleaved;
       if (relaid && ((out.permutation && !atom_matrix) || out.fold ||
                      *out.relayout_from != format::Layout::kSplit ||
@@ -330,10 +333,13 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
                        t.format.shape.ne[1] * out.format.stacked == out.format.shape.ne[1] &&
                        out.format.shape.ne[2] * out.format.stacked == assembly.sources.size())
                     : (GatherEncoding(out.format) && out.format.stacked == 1 &&
-                       out.format.shape.rank == 3 && t.format.shape.rank == 2 &&
                        t.format.shape.ne[0] == out.format.shape.ne[0] &&
-                       t.format.shape.ne[1] == out.format.shape.ne[1] &&
-                       out.format.shape.ne[2] == assembly.sources.size());
+                       ((out.format.shape.rank == 3 && t.format.shape.rank == 2 &&
+                         t.format.shape.ne[1] == out.format.shape.ne[1] &&
+                         out.format.shape.ne[2] == assembly.sources.size()) ||
+                        (out.format.layout == format::Layout::kDense &&
+                         out.format.shape.rank == 2 && t.format.shape.rank == 1 &&
+                         out.format.shape.ne[1] == assembly.sources.size())));
             break;
           case PartAssemblyKind::kScalars:
             valid = true;  // checked above: a 4-byte tensor scale each
@@ -361,7 +367,9 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
         if (interleaved && !row_bytes)
           return std::unexpected(Bad("invalid indexed row interleave"));
         const std::uint64_t elem_size = (t.format.encoding == format::Encoding::kF32) ? 4U : 2U;
-        const std::uint64_t matrix_rows = t.format.shape.ne[1];
+        const std::uint64_t matrix_rows = t.format.shape.rank == 3
+                                              ? t.format.shape.ne[1] * t.format.shape.ne[2]
+                                              : t.format.shape.ne[1];
         const std::uint64_t cols = block == 0 ? 0 : t.format.shape.ne[0] / block;
         auto route =
             t.affine_pack ? PartRoutePlan::AffineUnpack(*t.affine_pack, out.permutation)
@@ -376,8 +384,7 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
             : out.permutation          ? PartRoutePlan::Permute(*out.permutation, assembly.part)
             : out.fold
                 ? PartRoutePlan::Fold(*out.fold, t.extent.bytes / elem_size, t.format.encoding)
-            : atoms ? PartRoutePlan::ScaleAtoms(t.format.shape.ne[1],
-                                                block == 0 ? 0 : t.format.shape.ne[0] / block)
+            : atoms ? PartRoutePlan::ScaleAtoms(matrix_rows, cols)
                     : PartRoutePlan::Copy(t.extent.bytes);
         const auto t_part = t.affine_pack ? ([&]() -> std::optional<format::PartExtent> {
           const auto p = format::PartsOf(t.format);

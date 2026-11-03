@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "support/embedding_pipeline.h"
+#include "model/embedding_pipeline.h"
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -15,6 +16,9 @@
 #include <vector>
 
 #include "base/json.h"
+#include "ir/verify.h"
+#include "kernels/reference/exec.h"
+#include "support/embedding_reference.h"
 
 namespace llmp::model {
 namespace {
@@ -342,6 +346,152 @@ TEST(EmbeddingPipelineTest, InspectSafetensorsHeaderAssertsExactKeyShapes) {
   // embed_audio.embedding_projection.weight [512, 1536]
   const std::vector<std::uint64_t> expected_audio_proj = {512, 1536};
   EXPECT_EQ(get_shape("embed_audio.embedding_projection.weight"), expected_audio_proj);
+}
+
+TEST(EmbeddingPipelineTest, BuildAndExecuteEmbeddingGemma2HeadGraphMatchesReferencePipeline) {
+  const std::uint32_t seq_len = 5;
+  const std::uint32_t hidden_dim = 512;
+  const std::uint32_t embedding_dim = 768;
+
+  std::vector<float> hidden(seq_len * hidden_dim);
+  for (std::size_t i = 0; i < hidden.size(); ++i) {
+    hidden[i] = 0.08F * std::sin(static_cast<float>(i) * 0.023F + 0.1F);
+  }
+  const std::vector<std::uint8_t> mask = {1, 1, 1, 0, 0};
+
+  std::vector<float> proj_weight(embedding_dim * hidden_dim);
+  for (std::size_t i = 0; i < proj_weight.size(); ++i) {
+    proj_weight[i] = 0.03F * std::cos(static_cast<float>(i) * 0.017F - 0.3F);
+  }
+
+  auto pool_weights = BuildEmbeddingPoolWeights(mask, seq_len);
+  ASSERT_TRUE(pool_weights.has_value()) << pool_weights.error();
+
+  auto ref_pooled = MeanPoolHiddenStates(hidden, mask, seq_len, hidden_dim);
+  ASSERT_TRUE(ref_pooled.has_value()) << ref_pooled.error();
+  auto ref_proj = ProjectMeanPooledEmbedding(*ref_pooled, proj_weight, hidden_dim, embedding_dim);
+  ASSERT_TRUE(ref_proj.has_value()) << ref_proj.error();
+
+  for (std::uint32_t target_dim : {768U, 512U, 256U, 128U}) {
+    auto plan =
+        BuildEmbeddingGemma2HeadGraph(seq_len, hidden_dim, embedding_dim, target_dim, false);
+    ASSERT_TRUE(plan.has_value()) << plan.error();
+    ASSERT_TRUE(ir::Verify(plan->graph).has_value());
+
+    auto exec = kernels::reference::Executor::Create(plan->graph);
+    ASSERT_TRUE(exec.has_value()) << exec.error().detail;
+    ASSERT_TRUE(exec->BindValues(plan->hidden_states, hidden).has_value());
+    ASSERT_TRUE(exec->BindValues(plan->pool_weights, *pool_weights).has_value());
+    ASSERT_TRUE(exec->BindValues(plan->projection_weight, proj_weight).has_value());
+    ASSERT_TRUE(exec->Run().has_value());
+
+    auto ir_pooled = exec->Values(plan->pooled_output);
+    ASSERT_TRUE(ir_pooled.has_value());
+    auto ir_proj = exec->Values(plan->projected_output);
+    ASSERT_TRUE(ir_proj.has_value());
+    auto ir_norm = exec->Values(plan->normalized_output);
+    ASSERT_TRUE(ir_norm.has_value());
+
+    auto ref_norm = TruncateAndNormalizeEmbedding(*ref_proj, target_dim);
+    ASSERT_TRUE(ref_norm.has_value());
+
+    ASSERT_EQ(ir_pooled->size(), ref_pooled->size());
+    for (std::size_t i = 0; i < ir_pooled->size(); ++i) {
+      EXPECT_NEAR((*ir_pooled)[i], (*ref_pooled)[i], 1e-6F);
+    }
+    ASSERT_EQ(ir_proj->size(), ref_proj->size());
+    for (std::size_t i = 0; i < ir_proj->size(); ++i) {
+      EXPECT_NEAR((*ir_proj)[i], (*ref_proj)[i], 1e-5F);
+    }
+    ASSERT_EQ(ir_norm->size(), ref_norm->size());
+    for (std::size_t i = 0; i < ir_norm->size(); ++i) {
+      EXPECT_NEAR((*ir_norm)[i], (*ref_norm)[i], 1e-6F);
+    }
+  }
+}
+
+TEST(EmbeddingPipelineTest, RealCheckpointHeadGraphMatchesPyTorchReference) {
+  const std::string safetensors_path =
+      "/mnt/llm/checkpoints/hf/google/"
+      "embeddinggemma-2@914f7f89142e33e77833254d9c9b90c3cef7303b/model.safetensors";
+  ASSERT_TRUE(std::filesystem::exists(safetensors_path)) << "Missing: " << safetensors_path;
+
+  auto weights = LoadEmbeddingGemma2HeadSafetensors(safetensors_path, 512, 768);
+  ASSERT_TRUE(weights.has_value()) << weights.error();
+  ASSERT_EQ(weights->norm_weight.size(), 512U);
+  ASSERT_EQ(weights->embedding_projection_weight.size(), 768U * 512U);
+
+  // Verify exact checkpoint weight values against PyTorch
+  EXPECT_NEAR(weights->norm_weight[0], 10.25F, 1e-6F);
+  EXPECT_NEAR(weights->norm_weight[1], 7.03125F, 1e-6F);
+  EXPECT_NEAR(weights->norm_weight[2], 8.25F, 1e-6F);
+  EXPECT_NEAR(weights->norm_weight[3], 6.8125F, 1e-6F);
+  EXPECT_NEAR(weights->embedding_projection_weight[0], 2.25F, 1e-6F);
+  EXPECT_NEAR(weights->embedding_projection_weight[1], -1.4453125F, 1e-6F);
+  EXPECT_NEAR(weights->embedding_projection_weight[2], -0.1455078F, 1e-6F);
+  EXPECT_NEAR(weights->embedding_projection_weight[3], -1.515625F, 1e-6F);
+
+  const std::uint32_t seq_len = 6;
+  const std::uint32_t hidden_dim = 512;
+  const std::uint32_t embedding_dim = 768;
+  std::vector<float> hidden(seq_len * hidden_dim);
+  for (std::uint32_t t = 0; t < seq_len; ++t) {
+    for (std::uint32_t c = 0; c < hidden_dim; ++c) {
+      const float idx = static_cast<float>(t * hidden_dim + c);
+      const float r = static_cast<float>(t + 1);
+      const float col = static_cast<float>(c + 1);
+      hidden[t * hidden_dim + c] =
+          0.1F * std::sin(idx * 0.019F + 0.2F) + 0.05F * std::cos(r * col * 0.011F);
+    }
+  }
+  const std::vector<std::uint8_t> mask = {1, 1, 1, 1, 0, 0};
+  auto pool_weights = BuildEmbeddingPoolWeights(mask, seq_len);
+  ASSERT_TRUE(pool_weights.has_value()) << pool_weights.error();
+
+  struct GoldenDimRef {
+    std::uint32_t dim;
+    std::array<float, 6> first6;
+  };
+  const std::array<GoldenDimRef, 4> golden_refs = {{
+      {.dim = 768,
+       .first6 = {-0.0501368F, -0.1021053F, 0.0225450F, -0.0220408F, -0.0359481F, -0.0149740F}},
+      {.dim = 512,
+       .first6 = {-0.0573776F, -0.1168516F, 0.0258010F, -0.0252240F, -0.0411398F, -0.0171365F}},
+      {.dim = 256,
+       .first6 = {-0.0793655F, -0.1616308F, 0.0356883F, -0.0348901F, -0.0569051F, -0.0237035F}},
+      {.dim = 128,
+       .first6 = {-0.1084428F, -0.2208477F, 0.0487634F, -0.0476729F, -0.0777535F, -0.0323878F}},
+  }};
+  const std::array<float, 6> expected_proj_first6 = {-0.4959300F, -1.0099795F, 0.2230047F,
+                                                     -0.2180175F, -0.3555818F, -0.1481156F};
+
+  for (const auto& ref : golden_refs) {
+    auto plan = BuildEmbeddingGemma2HeadGraph(seq_len, hidden_dim, embedding_dim, ref.dim, false);
+    ASSERT_TRUE(plan.has_value()) << plan.error();
+    ASSERT_TRUE(ir::Verify(plan->graph).has_value());
+
+    auto exec = kernels::reference::Executor::Create(plan->graph);
+    ASSERT_TRUE(exec.has_value()) << exec.error().detail;
+    ASSERT_TRUE(exec->BindValues(plan->hidden_states, hidden).has_value());
+    ASSERT_TRUE(exec->BindValues(plan->pool_weights, *pool_weights).has_value());
+    ASSERT_TRUE(exec->BindValues(plan->projection_weight, weights->embedding_projection_weight)
+                    .has_value());
+    ASSERT_TRUE(exec->Run().has_value());
+
+    auto proj = exec->Values(plan->projected_output);
+    ASSERT_TRUE(proj.has_value());
+    ASSERT_EQ(proj->size(), 768U);
+    for (std::size_t i = 0; i < 6; ++i) {
+      EXPECT_NEAR((*proj)[i], expected_proj_first6[i], 1e-5F);
+    }
+
+    auto norm_out = exec->Values(plan->normalized_output);
+    ASSERT_TRUE(norm_out.has_value());
+    ASSERT_EQ(norm_out->size(), ref.dim);
+    for (std::size_t i = 0; i < 6; ++i) {
+      EXPECT_NEAR((*norm_out)[i], ref.first6[i], 1e-5F) << "dim=" << ref.dim << " i=" << i;
+    }
+  }
 }
 
 }  // namespace

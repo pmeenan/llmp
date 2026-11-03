@@ -1,14 +1,11 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// The video and image diffusion pipeline adapter (M3.5; docs/plan.md lines 2275–2312;
-// D-089, D-101, D-102, D-122): Ming-Image-0.1-Design composition, MiniMax-H3
-// and LTX-2.5 video diffusion configurations, spatio-temporal and 40 Hz audio
-// latent grids, and multi-request phase cohort batching with isolated RNG latents
-// and non-disruptive cancellation.
+// Test-only video and image diffusion config inspectors, latent/schedule/cohort
+// reference helpers, and raw safetensors loader for unit tests (D-009, D-107, D-128).
 
-#ifndef LLMP_MODEL_VIDEO_PIPELINE_H_
-#define LLMP_MODEL_VIDEO_PIPELINE_H_
+#ifndef LLMP_TESTS_SUPPORT_VIDEO_PIPELINE_H_
+#define LLMP_TESTS_SUPPORT_VIDEO_PIPELINE_H_
 
 #include <array>
 #include <cstddef>
@@ -16,9 +13,12 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "model/video_pipeline.h"
 
 namespace llmp::model {
 
@@ -112,7 +112,6 @@ struct DiffusionPhaseRequest {
   std::vector<float> latents;
 };
 
-// Deterministic SplitMix64 / Box-Muller standard Gaussian latent generation.
 std::vector<float> InitializeRequestLatents(std::uint64_t seed, std::size_t count);
 
 class DiffusionPhaseCohort {
@@ -143,6 +142,11 @@ class DiffusionPhaseCohort {
   std::size_t cancelled_count_ = 0;
 };
 
+// ------------------------------------------------ ltx-2.5 safetensors loader
+
+std::expected<Ltx25VideoVaeStageWeights, std::string> LoadLtx25VideoVaeStageSafetensors(
+    std::string_view path);
+
 }  // namespace llmp::model
 
-#endif  // LLMP_MODEL_VIDEO_PIPELINE_H_
+#endif  // LLMP_TESTS_SUPPORT_VIDEO_PIPELINE_H_

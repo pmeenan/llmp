@@ -39,7 +39,7 @@ This experiment report documents the design, implementation, and empirical verif
    - Routes:
      - `POST /v1/videos`: Creates job, returns status JSON with `id` (`video_...`) and state `queued`.
      - `GET /v1/videos/{id}`: Returns status JSON including state, dimensions, frame count, fps, and `content_available` flag.
-     - `GET /v1/videos/{id}/content`: Returns `Content-Type: video/mp4` binary stream on first fetch; subsequent fetches return 404.
+     - `GET /v1/videos/{id}/content`: Returns `Content-Type: video/mp4` binary stream while the completed job remains within its retention window (`DeleteJob` or TTL expiry reclaims the stored payload).
      - `DELETE /v1/videos/{id}`: Cancels and removes the job from the store.
 
 4. **Engine & Server Integration:**
@@ -80,10 +80,10 @@ All media routes unit and integration tests passed:
 - `ApiMediaRoutes.ImageGenerationRequestParsingAndAdjustment`: Verified dimensions rounding down to multiples of 16 (`1000x500` $\to 992 \times 496$), oversized scaling (`4096x2048` $\to 2048 \times 1024$), vLLM-Omni parameters, Ming-Image 4-channel transparent PNG base64 encoding and header validation, refusal of malformed sizes and refusal of `response_format: "url"`.
 - `ApiMediaRoutes.ImageEditRequestParsing`: Verified base64/data-URI reference image parsing, mask parsing, multi-image array input, and refusal of missing or invalid image headers.
 - `ApiMediaRoutes.AudioSpeechRequestParsing`: Verified Breeze-TTS-2 / Qwen3-TTS `instructions` and `reference_audio` WAV header intake, 24 kHz WAV response encoding (`EncodeAudioSpeechWav`), and refusal of invalid WAV headers or out-of-range speed.
-- `ApiMediaRoutes.VideoJobStoreLifecycle`: Verified job creation, status querying, completion, single-fetch content reclamation (first fetch succeeds, subsequent fetch returns `nullopt`), and TTL expiry reclamation.
-- `ServerTest.ServesImageGenerationsAndEdits`: Verified end-to-end HTTP exchange for `POST /v1/images/generations` and `POST /v1/images/edits`.
-- `ServerTest.ServesAudioSpeechSynthesis`: Verified end-to-end HTTP exchange for `POST /v1/audio/speech`.
-- `ServerTest.VideoJobLifecycleRoutes`: Verified end-to-end HTTP flow for `POST /v1/videos`, `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content` (single-fetch reclamation returning 200 then 404), and `DELETE /v1/videos/{id}`.
+- `ApiMediaRoutes.VideoJobStoreLifecycle`: Verified job creation, status querying, completion, repeated content downloads during the retention window, and explicit delete / TTL expiry reclamation.
+- `ServerTest.ServesImageGenerationsAndEdits`: Verified HTTP exchange against the test mock `FakeBackend` for `POST /v1/images/generations` and `POST /v1/images/edits` (in production `NodeBackend`, `Qwen-Image-2.1` serves `n = 1` non-edit `/v1/images/generations`, while edits and `n > 1` return `400` until `C8` lands).
+- `ServerTest.ServesAudioSpeechSynthesis`: Verified HTTP exchange against the test mock `FakeBackend` for `POST /v1/audio/speech` (production `NodeBackend` returns `400` until speech component pipelines land under `C8`).
+- `ServerTest.VideoJobLifecycleRoutes`: Verified HTTP flow against the test mock `FakeBackend` for `POST /v1/videos` (including immediate `400` refusal when targeting a non-video model), `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content` (repeated fetch within retention window), and `DELETE /v1/videos/{id}` (production `NodeBackend` returns `400` until video component pipelines land under `C8`).
 
 ### 2. Static Audits
 

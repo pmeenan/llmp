@@ -39,6 +39,46 @@ one Spark and on two.
 
 ---
 
+## D-128: Real model execution, reference qualification, and no claim downgrading (2026-11-02, status: accepted; reinforces D-028, D-085, D-107 and D-121)
+
+**Decision.**
+1. **Shared IR and component execution across all pipelines.** Every pipeline
+   (LLM, drafter, embedding, decision, multimodal encoder, speech,
+   transcription, image, video) executes over llmpalooza's shared IR and
+   components from declarative mappings (D-107), never per-family scalar CPU
+   loops in production (`llmp_model`) and never synthetic or surrogate output
+   (such as `tanh` of language-model logits as PCM audio or MP4 `mdat` bytes,
+   modulo-indexed logits as decision scores, EOS tokens in place of media
+   encoder embeddings, or generic MLP stand-ins and invented tensor names in
+   place of real checkpoint architectures).
+2. **Make the code meet the claims rather than downgrading the claims.** When an
+   implemented path falls short of the architecture or specification, build the
+   real model execution and verification rather than weakening the requirement
+   or test bounds. Any route, component, mapping, or feature not yet wired to
+   real model execution refuses honestly (`400` / `Rule::kUnsupported`).
+3. **Reference qualification gate.** Every `[x]` plan item and every
+   "served/qualified" row in `docs/model-support.md` requires an executed
+   numerical comparison against an independent reference (`llama.cpp`, HF /
+   PyTorch, upstream decoder) on real weights, or a recorded speed measurement
+   against the named comparator (D-085), as the claim requires. Same-author
+   FP64 formulas on synthetic fixtures or header/config parsing test internal
+   consistency only and do not qualify a model family.
+
+**Context.** M3.5 breadth reviews (`M35-REREVIEW3.md`, `S2-pipelines-docs.md`)
+identified standalone scalar CPU reference loops in `src/model/` that were not
+wired to `llmp::ir::Graph` or declarative components, alongside test suites that
+verified self-referential formulas or config headers without executing IR graphs
+against real checkpoint weights and independent reference outputs.
+
+**Consequences.** Pipeline adapters in `src/model/` build and verify
+`llmp::ir::Graph` execution over real checkpoint tensors and compare outputs
+against independent reference values. `AGENTS.md` and `docs/workflow.md` cite
+D-128 as the single authoritative reference for these rules.
+
+**Reopen if.** Never for surrogate/fabricated outputs or unverified support
+claims; if a new modality requires a primitive op not yet in `ir::Op`, extend
+the shared IR and component layer (D-107, D-121).
+
 ## D-127: Explicit block geometry for scaled FP8 artifacts (2026-10-23, status: accepted; extends D-113)
 
 **Decision.** `fp8_scaled` is a distinct split tensor encoding: E4M3FN codes

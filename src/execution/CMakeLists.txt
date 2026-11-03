@@ -11,11 +11,11 @@ add_library(llmp_execution STATIC program.cc registry.cc fusion_ranks.cc format_
                                   confidence_budget.cc)
 target_include_directories(llmp_execution PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_execution PUBLIC llmp_base llmp_catalog llmp_format llmp_ir llmp_memory
-                                              llmp_model
+                                              llmp_model llmp_sampling
                                        PRIVATE llmp_warnings)
 
 # Greedy and seeded sampling on the host (sampling.h), for M3's decode
 # loop and speculation checks: base only.
-add_library(llmp_sampling STATIC sampling.cc history_drafts.cc)
+add_library(llmp_sampling STATIC sampling.cc history_drafts.cc tripwire_metrics.cc)
 target_include_directories(llmp_sampling PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_sampling PRIVATE llmp_warnings)

@@ -18,8 +18,8 @@ This spike implements the end-to-end confidence pipeline:
    Enables `confidence = true` and binds role `conf_proj` to `conf_proj.weight` on composed DSpark specs without modifying `DsparkMapping()`, ensuring existing frozen v1 spec digests (e.g. `ac3d1a4d...`) remain preserved.
 4. **Causal-Prefix Confidence Admission (`AdmitDraftsByConfidence`):**
    Evaluates cumulative prefix confidence $C_i = \prod_{j=1}^i c_j \ge \tau$. Guarantees that token $i$ is admitted strictly using confidences $c_1, \dots, c_i$ from positions $\le i$, never reading future positions $j > i$, preserving exact target distribution invariance under speculative sampling.
-5. **Calibrated Verification Width Selection (`ChooseConfidenceVerifyRows` & `ChooseWaveConfidenceBudgets`):**
-   Selects verification width $k \in [0, D]$ maximizing expected committed tokens per calibrated step cost $(1 + \sum_{j=1}^k C_j) / \text{cost}(k)$. For multi-slot waves, greedily allocates verify rows across concurrent slots in descending order of cumulative prefix confidence while marginal wave efficiency improves.
+5. **Verification Width Selection (`ChooseConfidenceVerifyRows` & `ChooseWaveConfidenceBudgets`):**
+   Selects verification width $k \in [0, D]$ maximizing expected committed tokens per step cost $(1 + \sum_{j=1}^k C_j) / \text{cost}(k)$. For multi-slot waves, greedily allocates verify rows across concurrent slots in descending order of cumulative prefix confidence while marginal wave efficiency improves.
 6. **Calibration Screen (`ConfidenceCalibration`):**
    Accumulates $(c, \text{accepted})$ rollout trials across 10 decile confidence bins in $[0, 1]$, calculating Expected Calibration Error (ECE), mean absolute confidence error (`avg_confidence_error`), and per-position empirical acceptance statistics.
 
@@ -54,7 +54,7 @@ This spike implements the end-to-end confidence pipeline:
 - **Unit Tests:**
   - `tests/unit/confidence_budget_test.cc`: 7 comprehensive tests covering extraction, causal admission invariance, single-slot utility maximization, multi-slot wave allocation, and calibration metrics.
   - `tests/unit/components_dsv4_test.cc`: Added `MarkovConfidenceHeadMatchesItsReference` verifying graph execution vs reference with and without pre-norm carry.
-  - `tests/unit/components_dsv4_models_test.cc`: Added `DsparkConfidenceHeadCalibratesOnRealWeights`, which loads the published DSpark v1 artifact (`e14bf29f...`) on `spark`, builds a 8-row draft step emitting $[1, 8]$ features, reads the real $[4352, 1]$ BF16 `conf_proj.weight` tensor from the shard, decodes it to F32, runs 128 calibration rollout trials, and verifies that ECE $\le 0.35$ and all metrics are finite and well-calibrated.
+  - `tests/unit/components_dsv4_models_test.cc`: Added `DsparkConfidenceHeadExecutesOnRealWeightsAndMatchesReference`, which loads the published DSpark v1 artifact (`e14bf29f...`) on `spark`, builds an 8-row draft step emitting $[1, 8]$ features, reads the real $[4352, 1]$ BF16 `conf_proj.weight` tensor from the shard, decodes it to F32, executes the step on GPU, and verifies that emitted confidence probabilities match `components::HeadReference` within `1e-5f` and drive `AdmitDraftsByConfidence` and `ChooseConfidenceVerifyRows`.
 
 ## Test Results
 

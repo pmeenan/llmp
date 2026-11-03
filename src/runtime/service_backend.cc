@@ -904,7 +904,7 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
         "invalid_decision_head_output"));
   }
 
-  auto record_decision = model::EvaluateClefJointHead(
+  auto record_decision = model::ExecuteClefJointHeadGraph(
       clef->weights, clef->config, hidden_states, seq_len, (*held_tokens)->values(),
       *encoded_record, clef->output_embedding_table, clef->vocab_size);
   if (!record_decision) {
@@ -990,8 +990,7 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
                 "unsupported_negative_prompt", "negative_prompt"));
   }
   if (!std::isfinite(request.guidance_scale) || request.guidance_scale < 0.0f ||
-      (request.has_guidance_scale && request.guidance_scale != 0.0f &&
-       request.guidance_scale != 1.0f && request.guidance_scale != 4.0f)) {
+      (request.has_guidance_scale && request.guidance_scale != 1.0f)) {
     return std::unexpected(
         Failure(400, "guidance_scale is not supported by this unguided image generation pipeline",
                 "unsupported_guidance_scale", "guidance_scale"));

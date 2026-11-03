@@ -219,6 +219,7 @@ struct ParamRule {
   // respell `key`, and the importer selects it as text.
   std::string_view when_key{};
   std::string_view when_value{};
+  std::optional<std::int64_t> when_int{};
 };
 
 struct FoldRule {

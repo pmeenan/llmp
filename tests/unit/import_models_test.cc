@@ -1405,7 +1405,7 @@ TEST(ImportGenericModelsTest, NativeMathMetadataCannotDisappearIntoAuxiliaryName
   }
 }
 
-TEST(ImportSafetensorsModelsTest, FlareComparatorCheckpointsReadCleanly) {
+TEST_F(ImportSafetensorsModelsTest, FlareComparatorCheckpointsReadCleanly) {
   const std::filesystem::path qwen_nvfp4 =
       "/mnt/llm/checkpoints/hf/nvidia/Qwen3.8-27B-NVFP4@482ca0f3832238542f8f5295dde86b5f22711d80";
   const std::filesystem::path qwen_csf =
@@ -1501,7 +1501,7 @@ TEST(ImportSafetensorsModelsTest, FlareComparatorCheckpointsReadCleanly) {
     EXPECT_EQ(c->container, "safetensors");
     EXPECT_EQ(ShardCount(*c), 1U);
     EXPECT_EQ(c->tensors.size(), 179U);
-    EXPECT_EQ(c->architecture, "qwen3");
+    EXPECT_EQ(c->architecture, "lilicorr");
     std::size_t lili_nvfp4_codes = 0;
     for (const auto& t : c->tensors) {
       if (t.format.encoding == format::Encoding::kNvfp4 && t.part == format::PartRole::kCodes) {
@@ -1521,9 +1521,10 @@ TEST(ImportSafetensorsModelsTest, FlareComparatorCheckpointsReadCleanly) {
     EXPECT_EQ(doc->root().find("model_type")->string(), "glm5_next");
   }
 
-  ASSERT_TRUE(Exists(deepseek_m4 / "config.json")) << (deepseek_m4 / "config.json");
+  const auto deepseek_config = deepseek_m4 / "metadata" / "config.json";
+  ASSERT_TRUE(Exists(deepseek_config)) << deepseek_config;
   {
-    std::ifstream f(deepseek_m4 / "config.json");
+    std::ifstream f(deepseek_config);
     ASSERT_TRUE(f.is_open());
     std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     auto doc = base::json::Parse(text);

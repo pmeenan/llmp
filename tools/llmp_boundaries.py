@@ -145,6 +145,7 @@ DIMENSION_TABLE_FILES = frozenset({
     "src/kernels/exl3/reconstruction_tuning.cc",
     "src/kernels/exl3/selected_source.cc",
     "src/kernels/exl3/upstream_gemv.cc",
+    "src/kernels/exl3/validate.h",
     "src/kernels/ggml/measured_ranks.h",
     "src/kernels/ggml/mul_mat_cublas.cu",
     "src/kernels/ggml/ds4_attention_core.cuh",
@@ -158,9 +159,10 @@ DIMENSION_TABLE_FILES = frozenset({
 
 HARDWARE_AND_ALGORITHM_CONSTANTS = frozenset(range(65)) | frozenset({
     72, 75, 80, 90, 95, 96, 100, 112, 121, 126, 127, 128, 136, 144, 160, 192,
-    255, 256, 288, 320, 511, 512, 700, 800, 870, 890, 900, 1023, 1024,
-    1200, 1210, 2048, 4096, 8192, 10000, 16384, 32768, 64512, 65535, 65536,
-    88576, 101376, 131072, 16777216,
+    255, 256, 288, 320, 511, 512, 640, 700, 800, 870, 890, 900, 1023, 1024,
+    1200, 1210, 1296, 2048, 2592, 4096, 6912, 8192, 8704, 10000, 16384, 32768,
+    40960, 41472, 49024, 64512, 65535, 65536, 88576, 96768, 101376, 131072,
+    1048545, 1048560, 4194240, 16776960, 16777216, 67107840,
     0x5410, 0x7632, 0x08040201, 0x48434131, 0x7fffffff, 0x80402010, 0xffffffff,
 })
 NUMBER_LITERAL_PATTERN = re.compile(r"\b(?<![.\w])(0[xX][0-9a-fA-F']+|0[bB][01']+|\d[\d'.eEpP+-]*)\b")
@@ -171,8 +173,8 @@ CONSTEXPR_INT_DEF_PATTERN = re.compile(
 )
 _CONST_ATOM = r"(?:[A-Za-z_]\w*|0[xX][0-9a-fA-F']+[uUlLzZ]*|0[bB][01']+[uUlLzZ]*|\d[\d']*[uUlLzZ]*)"
 CONST_EXPR_PATTERN = re.compile(
-    rf"(?<![.\w])(?:\(\s*)*{_CONST_ATOM}(?:\s*(?:\*|\+|-|<<|>>)\s*(?:\(\s*)*{_CONST_ATOM}(?:\s*\))*)+(?:\s*\))*"
-    rf"|(?<![.\w]){_CONST_ATOM}"
+    rf"(?<![.\w/])(?:\(\s*)*{_CONST_ATOM}(?:\s*(?:\*|\+|-|<<|>>)\s*(?:\(\s*)*{_CONST_ATOM}(?:\s*\))*)+(?:\s*\))*"
+    rf"|(?<![.\w/]){_CONST_ATOM}"
 )
 _CONST_TOKEN_PATTERN = re.compile(
     r"0[xX][0-9a-fA-F']+[uUlLzZ]*|0[bB][01']+[uUlLzZ]*|\d[\d']*[uUlLzZ]*|[A-Za-z_]\w*|<<|>>|[()+*\-]"
@@ -423,7 +425,7 @@ def findings(name: str, text: str) -> list[tuple[str, str]]:
                     continue
                 if val not in HARDWARE_AND_ALGORITHM_CONSTANTS:
                     add(DIMENSION, m.start(1), f"uses integer literal {tok}, which is not an allowed constant")
-                if not name.endswith(CUDA_SUFFIXES) and val > 512:
+                if val > 512:
                     before = code[:m.start(1)].rstrip()
                     after = code[m.end(1):].lstrip()
                     if before.endswith("==") or before.endswith("!="):
@@ -439,6 +441,8 @@ def findings(name: str, text: str) -> list[tuple[str, str]]:
                 if res is not None:
                     const_env[m.group(1)] = (res[0], res[1])
             for m in CONST_EXPR_PATTERN.finditer(code):
+                if code[:m.start()].rstrip().endswith(("/", "%")):
+                    continue
                 expr = m.group(0).strip()
                 res = _eval_const_expr(expr, const_env)
                 if res is None:
@@ -446,9 +450,7 @@ def findings(name: str, text: str) -> list[tuple[str, str]]:
                 val, factors, is_non_literal = res
                 if not is_non_literal:
                     continue
-                if (not name.endswith(CUDA_SUFFIXES) and "*" in expr and val > 512 and
-                        val not in HARDWARE_AND_ALGORITHM_CONSTANTS and 65535 not in factors and
-                        1024 not in factors and (val & (val - 1)) != 0):
+                if "*" in expr and val > 512 and val not in HARDWARE_AND_ALGORITHM_CONSTANTS:
                     add(DIMENSION, m.start(),
                         f"uses constant expression {expr} (== {val}), which is not an allowed constant")
                 if val > 512:

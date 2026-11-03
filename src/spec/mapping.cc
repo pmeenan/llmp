@@ -26,6 +26,7 @@
 #include "format/encoding.h"
 #include "format/tensor_format.h"
 #include "spec/mappings/dense.h"
+#include "spec/mappings/drafters.h"
 #include "spec/mappings/dsv4.h"
 #include "spec/mappings/frontier.h"
 #include "spec/mappings/gemma2.h"
@@ -305,9 +306,11 @@ class LoweredRule {
     const Expr* gate = nullptr;
     if (!r.when_key.empty()) {
       const Expr* key = Add({.kind = ExprKind::kValue, .name = r.when_key});
-      gate = r.when_value.empty() ? Unary(ExprKind::kNot, Unary(ExprKind::kPresent, key))
-                                  : Binary(ExprKind::kEqual, key,
-                                           Add({.kind = ExprKind::kText, .name = r.when_value}));
+      gate = r.when_int ? Binary(ExprKind::kEqual, key, Add({.literal = *r.when_int}))
+             : r.when_value.empty()
+                 ? Unary(ExprKind::kNot, Unary(ExprKind::kPresent, key))
+                 : Binary(ExprKind::kEqual, key,
+                          Add({.kind = ExprKind::kText, .name = r.when_value}));
     }
     if (!r.unless_fold.empty()) {
       const Expr* fold =
@@ -1478,7 +1481,8 @@ std::span<const Mapping* const> Mappings() {
       &mappings::QwenImageVaeMapping(), &mappings::MingTransformerMapping(),
       &mappings::NemotronHMapping(),    &mappings::GptOssMapping(),
       &mappings::Mimo2Mapping(),        &mappings::Llama4Mapping(),
-      &mappings::MuseGlimmerMapping()};
+      &mappings::MuseGlimmerMapping(),  &mappings::Eagle3Mapping(),
+      &mappings::DFlash2DraftMapping(), &mappings::LiLiCorrDraftMapping()};
   return all;
 }
 
@@ -2294,7 +2298,8 @@ Status ValidateMapping(const Mapping& m) {
       return Refuse(at, "unless a fold the catalog does not have");
     }
     if ((!r.when_key.empty() && !IsText(r.when_key)) ||
-        (!r.when_value.empty() && (r.when_key.empty() || !IsName(r.when_value))) ||
+        (!r.when_value.empty() && (r.when_key.empty() || !IsName(r.when_value) || r.when_int)) ||
+        (r.when_int && r.when_key.empty()) ||
         (!r.when_key.empty() && (r.when_key == r.key || !r.tensor.empty()))) {
       return Refuse(at, "an invalid source-key gate");
     }

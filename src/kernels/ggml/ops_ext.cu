@@ -1106,7 +1106,7 @@ std::expected<void, KernelFailure> RunLayerNormModulateSplit(LaunchContext& laun
     float* dst_f32 = bf16 ? nullptr : static_cast<float*>(node->data);
     auto* dst_bf16 = bf16 ? static_cast<nv_bfloat16*>(node->data) : nullptr;
     // The 4096-wide kernel's vector loads and stores where aligned.
-    if (cols == 4096 && Aligned16({x->data, a, b}) &&
+    if (cols % 512 == 0 && cols / 512 == 8 && Aligned16({x->data, a, b}) &&
         reinterpret_cast<std::uintptr_t>(node->data) % (bf16 ? 8 : 16) == 0) {
       LayerNormModulateRows4096Kernel<false>
           <<<static_cast<unsigned>(rows), 256, 0, context.stream()>>>(x->data, nullptr, a, b, split,
@@ -1177,7 +1177,7 @@ std::expected<void, KernelFailure> RunGatedResidualModulateSplit(LaunchContext& 
     const auto aligned = [](const void* p, bool half) {
       return reinterpret_cast<std::uintptr_t>(p) % (half ? 8 : 16) == 0;
     };
-    const bool wide = cols == 4096 && Aligned16({ga, gb, ma, mb}) &&
+    const bool wide = cols % 512 == 0 && cols / 512 == 8 && Aligned16({ga, gb, ma, mb}) &&
                       aligned(carry->data, carry_bf16) && aligned(branch->data, branch_bf16) &&
                       aligned(residual->data, out_bf16) && aligned(modulated->data, bf16);
     const std::size_t smem = cols <= 8192 ? static_cast<std::size_t>(cols) * sizeof(float) : 0U;

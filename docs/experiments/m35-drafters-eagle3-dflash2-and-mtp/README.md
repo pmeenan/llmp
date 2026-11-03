@@ -65,5 +65,5 @@ This spike implements the M3.5 drafter family inspection, tensor verification, a
 - `DrafterPipelineTest.EvaluateGemma4CentroidsAndShortlist`: PASSED
 - `DrafterPipelineTest.MapDrafterToTargetVocabAndMtpLogits`: PASSED
 - `DrafterPipelineTest.VerifyDrafterTargetAlignment`: PASSED
-- `DrafterPipelineTest.InspectAllArchivedDrafterCheckpointsOnMntLlm`: PASSED (verified all 15 checkpoints on `/mnt/llm`)
+- `DrafterPipelineTest.InspectAllArchivedDrafterCheckpointsOnMntLlm`: PASSED (verified `config.json` and safetensors headers across all 15 checkpoints on `/mnt/llm`)
 - `DrafterPipelineTest.LoadMaskedEmbeddingCentroidsLiveCheckpoint`: PASSED (verified 2048 centroids and 262,144 permutation table on `gemma-4-E2B-it-assistant`)

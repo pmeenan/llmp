@@ -2164,9 +2164,9 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
     }
   }
 
-  const auto verify_tp2 = [](std::string_view label, const spec::ComponentRef& comp,
-                             std::vector<BoundTensor> layer_tensors,
-                             std::vector<std::string> folds = {}) {
+  const auto verify_tp = [](std::string_view label, std::uint32_t tp,
+                            const spec::ComponentRef& comp, std::vector<BoundTensor> layer_tensors,
+                            std::vector<std::string> folds = {}) {
     SCOPED_TRACE(label);
     spec::ModelSpec s;
     s.pipeline = spec::PipelineKind::kLlm;
@@ -2194,8 +2194,10 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
     ASSERT_TRUE(valid.has_value()) << valid.error();
     auto model = ModelOf(s, 0, tensors);
     ASSERT_TRUE(model.has_value()) << model.error();
-    auto a =
-        AssignPipeline(*model, Uniform(2, kAmple), Mix(), {.stages = {{0, 1}}, .first_layer = {0}});
+    std::vector<std::uint32_t> stage_devs(tp);
+    for (std::uint32_t d = 0; d < tp; ++d) stage_devs[d] = d;
+    auto a = AssignPipeline(*model, Uniform(tp, kAmple), Mix(),
+                            {.stages = {stage_devs}, .first_layer = {0}});
     ASSERT_TRUE(a.has_value()) << a.error();
     ASSERT_EQ(a->per_layer.size(), 1U);
     ASSERT_EQ(a->per_layer[0].size(), 1U);
@@ -2208,7 +2210,7 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
     ASSERT_TRUE(step.has_value()) << step.error();
     auto part = Partition(step->graph, *a);
     ASSERT_TRUE(part.has_value()) << part.error();
-    ASSERT_EQ(part->devices.size(), 2U);
+    ASSERT_EQ(part->devices.size(), tp);
 
     const auto* def = components::Find(comp.kind, comp.version);
     ASSERT_NE(def, nullptr);
@@ -2223,7 +2225,7 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
         for (const LeafBinding& lb : dg.leaves) {
           if (lb.source == sw.tensor) {
             found = true;
-            EXPECT_EQ(lb.slice.parts, 2U)
+            EXPECT_EQ(lb.slice.parts, tp)
                 << "role " << def->roles[sw.ref.role].name << " on device " << dg.device;
           }
         }
@@ -2239,7 +2241,7 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
         for (const LeafBinding& lb : dg.leaves) {
           if (lb.source == ss.tensor) {
             found = true;
-            EXPECT_EQ(lb.slice.parts, 2U)
+            EXPECT_EQ(lb.slice.parts, tp)
                 << "state " << ss.ref.tensor << " on device " << dg.device;
           }
         }
@@ -2257,6 +2259,11 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
 
     Tiny tiny{.spec = std::move(s), .tensors = std::move(tensors)};
     TinySteps(tiny, *a, 5e-3);
+  };
+  const auto verify_tp2 = [&](std::string_view label, const spec::ComponentRef& comp,
+                              std::vector<BoundTensor> layer_tensors,
+                              std::vector<std::string> folds = {}) {
+    verify_tp(label, 2, comp, std::move(layer_tensors), std::move(folds));
   };
 
   // 1. attention.mla (expanded)
@@ -2410,6 +2417,44 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
                  {.name = "blk.0.ssm_out.weight", .format = Format(Encoding::kF32, {64, 64})},
              },
              {"gdn.value_heads_tiled", "ssm.a_neg_exp"});
+
+  for (const auto [k_heads, v_heads] : {std::pair{16U, 48U}, std::pair{16U, 32U}}) {
+    for (const std::uint32_t tp : {2U, 4U}) {
+      const std::uint32_t hd = 4;
+      const std::uint32_t qk_dim = k_heads * hd;
+      const std::uint32_t v_dim = v_heads * hd;
+      const std::uint32_t qkv_dim = (2 * qk_dim) + v_dim;
+      verify_tp(
+          std::format("attention.gdn (k_heads={}, v_heads={}, tp={})", k_heads, v_heads, tp), tp,
+          C("attention.gdn",
+            {P("placement", N("pre")), P("output_gate", N("silu")), P("eps", R(1e-6)),
+             P("k_heads", I(k_heads)), P("v_heads", I(v_heads)), P("head_dim", I(hd)),
+             P("conv", I(4)), P("a_log", ParamValue(false))},
+            {{"input_norm", "blk.0.attn_norm.weight"},
+             {"qkv", "blk.0.attn_qkv.weight"},
+             {"gate", "blk.0.attn_gate.weight"},
+             {"beta", "blk.0.ssm_beta.weight"},
+             {"alpha", "blk.0.ssm_alpha.weight"},
+             {"dt_bias", "blk.0.ssm_dt.bias"},
+             {"a", "blk.0.ssm_a"},
+             {"conv", "blk.0.ssm_conv1d.weight"},
+             {"norm", "blk.0.ssm_norm.weight"},
+             {"output", "blk.0.ssm_out.weight"}}),
+          {
+              {.name = "blk.0.attn_norm.weight", .format = Format(Encoding::kF32, {64})},
+              {.name = "blk.0.attn_qkv.weight", .format = Format(Encoding::kF32, {64, qkv_dim})},
+              {.name = "blk.0.attn_gate.weight", .format = Format(Encoding::kF32, {64, v_dim})},
+              {.name = "blk.0.ssm_beta.weight", .format = Format(Encoding::kF32, {64, v_heads})},
+              {.name = "blk.0.ssm_alpha.weight", .format = Format(Encoding::kF32, {64, v_heads})},
+              {.name = "blk.0.ssm_dt.bias", .format = Format(Encoding::kF32, {v_heads})},
+              {.name = "blk.0.ssm_a", .format = Format(Encoding::kF32, {v_heads})},
+              {.name = "blk.0.ssm_conv1d.weight", .format = Format(Encoding::kF32, {4, qkv_dim})},
+              {.name = "blk.0.ssm_norm.weight", .format = Format(Encoding::kF32, {hd})},
+              {.name = "blk.0.ssm_out.weight", .format = Format(Encoding::kF32, {v_dim, 64})},
+          },
+          {"gdn.value_heads_tiled", "ssm.a_neg_exp"});
+    }
+  }
 
   // F3: Verify that attention.dense with output_bias = true (gpt-oss) and ffn.glu with
   // gated = false / ungated = false (Phi-3 fused gate_up) are refused by multi-device TP Fits

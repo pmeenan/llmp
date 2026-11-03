@@ -312,8 +312,8 @@ std::expected<std::vector<float>, std::string> ComputeLogMelSpectrogram(
       for (std::size_t k = 0; k < n_fft_bins; ++k) {
         energy += fb_row[k] * power[k];
       }
-      const float clamped = std::max(energy, floor_val);
-      const float val = config.use_natural_log ? std::log(clamped) : std::log10(clamped);
+      const float val = config.use_natural_log ? std::log(std::max(energy, 0.0f) + floor_val)
+                                               : std::log10(std::max(energy, floor_val));
       out[(t * config.n_mels) + m] = val;
       max_val = std::max(max_val, val);
     }
