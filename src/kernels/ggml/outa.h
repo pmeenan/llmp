@@ -26,7 +26,7 @@ struct Dsv4OutAParams {
   float beta_fast = 0;
   float beta_slow = 0;
   std::uint32_t dims = 64;
-  std::uint32_t offset = 448;
+  std::uint32_t offset = UINT32_MAX;
 };
 
 // A prefill chunk of T rows, kDsv4OutAMinRows <= T <= kDsv4OutAMaxRows:
@@ -37,11 +37,6 @@ inline constexpr std::int64_t kDsv4OutAMinRows = 64;
 inline constexpr std::int64_t kDsv4OutAMaxRows = 4096;
 constexpr std::int64_t Dsv4OutARows(std::int64_t rows) { return (rows + 15) / 16 * 16; }
 bool Dsv4OutAWeightType(ggml_type type);
-bool Dsv4OutALegacy(const ggml_tensor* w, const ggml_tensor* x, const ggml_tensor* pos,
-                    const Dsv4OutAParams& params);
-bool Dsv4OutALegacyShape(std::uint64_t per, std::uint64_t o_rank, std::uint64_t groups,
-                         std::uint64_t head_dim, std::uint64_t heads, std::uint64_t rows,
-                         const Dsv4OutAParams& params);
 bool Dsv4OutAShape(std::uint64_t per, std::uint64_t o_rank, std::uint64_t groups,
                    std::uint64_t head_dim, std::uint64_t heads, std::uint64_t rows,
                    const Dsv4OutAParams& params);

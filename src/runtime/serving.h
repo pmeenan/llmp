@@ -56,6 +56,7 @@
 #include <functional>
 #include <iosfwd>
 #include <limits>
+#include <list>
 #include <memory>
 #include <optional>
 #include <set>
@@ -502,6 +503,17 @@ struct RenderCharge {
 
 // The concrete LLM pipeline: conversation sessions and their shared runner.
 // Served is the LLM/image boundary; branch work and state use direct calls.
+//
+// Thread-safety contract:
+// - Post-`Setup()` read-only metadata and rendering helpers (`tokenizer()`,
+//   `usable_context()`, `render_bytes()`, `RenderChat()`, `RenderChargeFor()`,
+//   `Defaults()`, `tool_format()`, `name()`) read only immutable post-setup
+//   members (`tokenizer_`, `template_`, `usable_context_`, `render_bytes_`,
+//   `defaults_`, `name_`) and may be called concurrently from the HTTP/parse
+//   worker thread (`NodeBackend::CountTokens`, `PrepareChat`) while the driver
+//   thread mutates branch, slot, or execution state.
+// - All branch, slot, checkpoint, prefix-table, and runner execution methods
+//   are owned exclusively by the serialized driver thread.
 class Llm final : public Served {
   friend struct LlmTestAccess;
 
@@ -1197,7 +1209,7 @@ class Llm final : public Served {
   std::size_t turn_checkpoints() const { return default_branch_.turn_checkpoints(); }
   std::uint64_t turn_checkpoint_bytes() const;
   std::size_t shared_prefix_checkpoints() const { return shared_prefix_checkpoints_.size(); }
-  std::uint64_t shared_prefix_checkpoint_bytes() const;
+  std::uint64_t shared_prefix_checkpoint_bytes(bool held_only = false) const;
   std::uint64_t shared_prefix_reuses() const;
   std::uint64_t shared_prefix_capture_bytes() const { return shared_prefix_capture_bytes_; }
   bool shared_prefix_transfers_active() const {
@@ -1755,7 +1767,7 @@ class Llm final : public Served {
   Clock::duration retention_ = kTurnCheckpointRetention;
   bool turn_checkpoints_ = true;  // set_turn_checkpoints
   std::function<bool(std::uint64_t)> checkpoint_admission_;
-  std::vector<SharedPrefixCheckpoint> shared_prefix_checkpoints_;
+  std::list<SharedPrefixCheckpoint> shared_prefix_checkpoints_;
   std::uint64_t next_shared_prefix_handle_ = 1;
   std::uint64_t shared_prefix_capture_bytes_ = 0;
   mutable PrefixBucketTable prefix_index_;

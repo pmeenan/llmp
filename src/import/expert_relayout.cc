@@ -294,6 +294,12 @@ std::expected<ExpertRelayoutSummary, Error> RelayoutExpertTables(
     std::vector<TensorAssembly>& outputs, const spec::Mapping& mapping) {
   std::vector<ExpertTable> tables;
   for (std::size_t i = 0; i < outputs.size(); ++i) {
+    if (!outputs[i].parts.empty() &&
+        std::ranges::all_of(outputs[i].parts, [](const PartAssembly& p) {
+          return p.kind == PartAssemblyKind::kCopy && p.sources.size() == 1;
+        })) {
+      continue;
+    }
     auto table = ExpertTableOf(outputs[i], static_cast<std::uint32_t>(i), mapping);
     if (!table) return std::unexpected(table.error());
     if (*table) tables.push_back(std::move(**table));

@@ -432,10 +432,8 @@ TEST(VisionEncoderTest, InspectVisionCheckpointRecognizesRealArchivedCheckpoints
       "Llama-4-Scout-17B-16E-Instruct-NVFP4@9417590c9bc99b359f3ac66d1346ecd54249888e",
   };
 
-  bool tested_any = false;
   for (const auto& cp : vision_checkpoints) {
-    if (!std::filesystem::exists(cp)) continue;
-    tested_any = true;
+    ASSERT_TRUE(std::filesystem::exists(cp)) << "Missing checkpoint: " << cp;
     auto res = InspectVisionCheckpoint(cp);
     ASSERT_TRUE(res.has_value()) << "Inspect failed for: " << cp << " error: " << res.error();
     EXPECT_TRUE(*res) << "Expected vision checkpoint for: " << cp;
@@ -444,16 +442,10 @@ TEST(VisionEncoderTest, InspectVisionCheckpointRecognizesRealArchivedCheckpoints
   // Non-vision checkpoint check
   const std::string text_only =
       "/mnt/llm/checkpoints/hf/google/gemma-2-27b-it@aaf20e6b9f4c0fcf043f6fb2a2068419086d77b0";
-  if (std::filesystem::exists(text_only)) {
-    tested_any = true;
-    auto res = InspectVisionCheckpoint(text_only);
-    ASSERT_TRUE(res.has_value());
-    EXPECT_FALSE(*res) << "Expected false for text-only checkpoint: " << text_only;
-  }
-
-  if (!tested_any) {
-    GTEST_SKIP() << "No real checkpoints available on /mnt/llm";
-  }
+  ASSERT_TRUE(std::filesystem::exists(text_only)) << "Missing checkpoint: " << text_only;
+  auto res = InspectVisionCheckpoint(text_only);
+  ASSERT_TRUE(res.has_value());
+  EXPECT_FALSE(*res) << "Expected false for text-only checkpoint: " << text_only;
 }
 
 }  // namespace

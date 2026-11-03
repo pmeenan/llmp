@@ -27,15 +27,16 @@ __device__ __forceinline__ void Store(float* dst, int i, float v) { dst[i] = v; 
 __device__ __forceinline__ void Store(half* dst, int i, float v) { dst[i] = __float2half_rn(v); }
 
 template <typename T>
-__global__ void QHeadKernel(const float* x, T* dst, const std::int32_t* pos, float eps,
-                            float theta_scale, float freq_scale, float ext_factor,
+__global__ void QHeadKernel(const float* x, T* dst, const std::int32_t* pos,
+                            unsigned long long width, unsigned long long heads, unsigned int offset,
+                            float eps, float theta_scale, float freq_scale, float ext_factor,
                             float attn_factor, float corr0, float corr1) {
   const int tid = static_cast<int>(threadIdx.x);
   const auto row = static_cast<unsigned long long>(blockIdx.x);
-  x += row * 512;
-  dst += row * 512;
+  x += row * width;
+  dst += row * width;
   float tmp = 0.0f;
-  for (int col = tid; col < 512; col += 256) {
+  for (unsigned long long col = static_cast<unsigned long long>(tid); col < width; col += 256) {
     const float xi = x[col];
     tmp += xi * xi;
   }
@@ -43,18 +44,18 @@ __global__ void QHeadKernel(const float* x, T* dst, const std::int32_t* pos, flo
   // NOLINTNEXTLINE(modernize-avoid-c-arrays)
   extern __shared__ float sums[];
   tmp = block_reduce<block_reduce_method::SUM, 256>(tmp, sums);
-  const float scale = rsqrtf((tmp / 512) + eps);
+  const float scale = rsqrtf((tmp / static_cast<float>(width)) + eps);
   const int i0 = 2 * tid;
   // The separate norm's F32 store rounds before either rotated product.
   const float x0 = __fmul_rn(scale, x[i0]);
   const float x1 = __fmul_rn(scale, x[i0 + 1]);
-  if (i0 < 448) {
+  if (static_cast<unsigned int>(i0) < offset) {
     Store(dst, i0, x0);
     Store(dst, i0 + 1, x1);
     return;
   }
-  const int iw = i0 - 448;
-  const auto position = pos[row / 64];
+  const int iw = i0 - static_cast<int>(offset);
+  const auto position = pos[row / heads];
   const float theta_base =
       static_cast<float>(position) * powf(theta_scale, static_cast<float>(iw) / 2.0f);
   const float theta_interp = freq_scale * theta_base;
@@ -159,12 +160,12 @@ std::expected<void, KernelFailure> RunDsv4QHead(LaunchContext& launch, ggml_tens
           p.scale, p.extension, p.attention, corr0, corr1);
     } else if (half_out) {
       QHeadKernel<half><<<blocks, 256, 32 * sizeof(float), context.stream()>>>(
-          x, static_cast<half*>(dst), positions, p.eps, theta_scale, p.scale, p.extension,
-          p.attention, corr0, corr1);
+          x, static_cast<half*>(dst), positions, width, heads, p.offset, p.eps, theta_scale,
+          p.scale, p.extension, p.attention, corr0, corr1);
     } else {
       QHeadKernel<float><<<blocks, 256, 32 * sizeof(float), context.stream()>>>(
-          x, static_cast<float*>(dst), positions, p.eps, theta_scale, p.scale, p.extension,
-          p.attention, corr0, corr1);
+          x, static_cast<float*>(dst), positions, width, heads, p.offset, p.eps, theta_scale,
+          p.scale, p.extension, p.attention, corr0, corr1);
     }
     CUDA_CHECK(cudaGetLastError());
   });

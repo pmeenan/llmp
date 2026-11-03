@@ -144,6 +144,8 @@ struct ToolCallFormat {
   // the first call-end alias in that value. They never change the rendered form.
   std::vector<std::string> call_end_aliases = {};
   std::vector<ToolParameterHeader> parameter_aliases = {};
+  std::vector<std::string> call_begin_aliases = {};
+  std::vector<std::string> name_end_aliases = {};
   // Exact route-only stop spellings consumed by this tool protocol. Actual
   // model/EOS stops still end generation; arbitrary substrings do not qualify.
   std::vector<std::string> continued_route_stops = {};

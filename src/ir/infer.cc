@@ -1618,7 +1618,7 @@ void InferenceCache::Reset() {
 void InferenceCache::SetBudget(std::uint64_t limit) {
   limit_ = limit;
   stats_.byte_limit = limit;
-  while ((stats_.entries >= kMaxEntries || (stats_.bytes > limit_ && oldest_))) {
+  while (stats_.bytes > limit_ && oldest_) {
     EraseOldest(true);
   }
   if (stats_.bytes > limit_) {
@@ -1642,18 +1642,14 @@ std::expected<Inferred, VerifyError> InferenceCache::Infer(const detail::FusedQu
   if (!result) return result;
   if (!buckets_) Rehash(1);
   if (!buckets_) return result;
-  if (stats_.entries >= bucket_count_ && bucket_count_ < kMaxEntries &&
-      bucket_count_ <= SIZE_MAX / 2) {
+  if (stats_.entries >= bucket_count_ && bucket_count_ <= SIZE_MAX / 2) {
     Rehash(2 * bucket_count_);
   }
   const auto entry_bytes = EntryBytes();
-  while ((stats_.entries >= kMaxEntries || stats_.bytes >= limit_ ||
-          limit_ - stats_.bytes < entry_bytes) &&
-         oldest_) {
+  while ((stats_.bytes >= limit_ || limit_ - stats_.bytes < entry_bytes) && oldest_) {
     EraseOldest(true);
   }
-  if (stats_.entries >= kMaxEntries || stats_.bytes >= limit_ ||
-      limit_ - stats_.bytes < entry_bytes) {
+  if (stats_.bytes >= limit_ || limit_ - stats_.bytes < entry_bytes) {
     return result;
   }
   auto* entry = new (std::nothrow) Entry{query, *result, hash, generation_};
@@ -1789,7 +1785,6 @@ std::uint64_t InferenceScope::MinimumBytes() {
 
 std::optional<std::uint64_t> InferenceScope::WorkingSetBytes(std::uint64_t components) {
   if (components == 0) return std::uint64_t{0};
-  if (components > InferenceCache::kMaxEntries) return {};
   // One fixed-size result per component plus old/new bucket growth overlap.
   // Several components often share one query; misses never affect correctness.
   const auto unit = InferenceCache::EntryBytes() + 3 * sizeof(void*);

@@ -37,9 +37,9 @@ This experiment report documents the design, implementation, and empirical verif
 3. **Asynchronous Video Jobs (`/v1/videos`):**
    - Ingests `POST /v1/videos` with `model`, `prompt`, optional conditioning `image` (validated via `model::InspectImageHeader`), `size` adjusted via `model::ParseAndAdjustImageSize` (default $832 \times 480$), `num_frames`, `fps`, `num_inference_steps`, `guidance_scale`, and `seed`.
    - Async job lifecycle tracked in `VideoJobStore` across states `kQueued`, `kRunning`, `kCompleted`, `kFailed`, `kExpired`.
-   - **Retention Policy:** Enforces D-101 / plan line 2289 requirement ("generated media kept only until fetched or expired"):
-     - `TakeJobContent` returns the stored MP4 bytes and immediately reclaims internal memory buffers; a subsequent call returns `nullopt`.
-     - `ExpireBefore(now_epoch_s)` lazily reclaims media bytes and marks jobs expired past their TTL.
+   - **Retention Policy:** Enforces D-101 / plan line 2289 requirement (explicit delete or configurable retention window starting on terminal completion):
+     - `GetContent` shares funded ownership of the stored MP4 bytes across downloads while the job remains in `VideoJobStore`.
+     - `DeleteJob` and `PruneExpired(now_epoch_s)` erase expired or deleted terminal jobs and release their funded memory once all in-flight responses finish.
    - Routes:
      - `POST /v1/videos`: Creates job, returns status JSON with `id` (`video_...`) and state `queued`.
      - `GET /v1/videos/{id}`: Returns status JSON including state, dimensions, frame count, fps, and `content_available` flag.

@@ -88,8 +88,6 @@ std::expected<Scan, SamplingError> ScanLogits(std::span<const float> logits) {
   return scan;
 }
 
-namespace {}  // namespace
-
 std::expected<void, SamplingError> ValidateLogits(std::span<const float> logits) {
   const auto scan = ScanLogits(logits);
   if (!scan) return std::unexpected(scan.error());
@@ -563,7 +561,9 @@ std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
   }
 
   if (residual_total <= 0.0) {
-    return DraftVerdict{.accepted = true, .token = draft};
+    const Kept fallback_p = Distribution(target_logits, params, *scan_p, scratch);
+    const std::int32_t replacement = Draw(scratch, fallback_p, UniformAt(key), -1);
+    return DraftVerdict{.accepted = false, .token = replacement};
   }
 
   const Kept rest{.keep = kept_p.keep, .total = residual_total, .dense = false};
@@ -597,6 +597,9 @@ std::expected<double, SamplingError> RandomizedPit(std::span<const float> logits
   const Kept kept = Distribution(logits, params, *scan, scratch);
   if (kept.total <= 0.0) {
     return std::unexpected(SamplingError::kInvalidParams);
+  }
+  if (!kept.dense && kept.keep > 1) {
+    std::ranges::sort(std::span(scratch).first(kept.keep), Before);
   }
   double before = 0.0;
   double token_weight = 0.0;

@@ -220,7 +220,7 @@ bool KeyAppliesTo(std::string_view key, const ArtifactFacts& facts) {
   if (key == "image_size" || key == "image_steps") {
     return false;
   }
-  if (key == "draft_rows") {
+  if (key == "draft_rows" || key == "min_draft_confidence") {
     return SupportsSpeculativeDrafting(facts);
   }
   if (key == "wave_form") {
@@ -243,7 +243,7 @@ bool KeyAppliesTo(std::string_view key, const ModelSettings& settings) {
   if (key == "image_size" || key == "image_steps") {
     return false;
   }
-  if (key == "draft_rows") {
+  if (key == "draft_rows" || key == "min_draft_confidence") {
     return SupportsSpeculativeDrafting(settings);
   }
   if (key == "wave_form") {
@@ -1039,6 +1039,8 @@ std::vector<ModelSettings::Line> ModelSettings::Lines() const {
       add(k, shared_wave_depth);
     } else if (k == "draft_wave_max") {
       add(k, draft_wave_max);
+    } else if (k == "min_draft_confidence") {
+      add(k, min_draft_confidence);
     } else if (k == "wave_lanes") {
       add(k, wave_lanes);
     } else if (k == "wave_read_align") {

@@ -124,6 +124,23 @@ TEST(ImageSizeTest, RefusesInvalidParameters) {
   // Non-positive dimensions (when not both 0)
   EXPECT_FALSE(AdjustImageSize(0, 1024).has_value());
   EXPECT_FALSE(AdjustImageSize(1024, 0).has_value());
+
+  // 32-bit overflowing w * h (0xFFFF0000 * 0xFFFF0000 == 0 in uint32_t) must not bypass
+  // max_pixels scaling, and impossible granule > max_pixels is refused (V2-M2).
+  const auto scaled_huge = AdjustImageSize(0xFFFF0000U, 0xFFFF0000U);
+  ASSERT_TRUE(scaled_huge.has_value()) << scaled_huge.error();
+  EXPECT_EQ(scaled_huge->width, 2048U);
+  EXPECT_EQ(scaled_huge->height, 2048U);
+
+  ImageSizeLimits impossible_limits;
+  impossible_limits.granule = 64;
+  impossible_limits.max_pixels = 1024;
+  EXPECT_FALSE(AdjustImageSize(128, 128, impossible_limits).has_value());
+
+  ImageHeaderInfo huge_hdr;
+  huge_hdr.width = 0xFFFFFFFFU;
+  huge_hdr.height = 0xFFFFFFFFU;
+  EXPECT_EQ(huge_hdr.pixels(), std::uint64_t{0xFFFFFFFFU} * std::uint64_t{0xFFFFFFFFU});
 }
 
 TEST(ParseAndAdjustImageSizeTest, EmptyStringUsesDefaults) {

@@ -149,15 +149,16 @@ std::expected<IndexedPartPlan, Error> IndexedPartPlan::Make(
     return std::tie(tensors[a].extent.file, tensors[a].extent.offset) <
            std::tie(tensors[b].extent.file, tensors[b].extent.offset);
   });
-  const auto is_midpoint_zeros = [](const Tensor& t) {
-    return t.affine_pack && t.affine_pack->kind == AffinePackKind::kSymmetricMidpointZeros;
+  const auto is_shared_source = [](const Tensor& t) {
+    return t.affine_pack && (t.affine_pack->kind == AffinePackKind::kSymmetricMidpointZeros ||
+                             t.affine_pack->kind == AffinePackKind::kDeinterleaveRows);
   };
   for (std::size_t i = 1; i < extents.size(); ++i) {
     const auto& a = tensors[extents[i - 1]].extent;
     const auto& b = tensors[extents[i]].extent;
     if (a.file == b.file && a.offset + a.bytes > b.offset &&
         !(a == b &&
-          (is_midpoint_zeros(tensors[extents[i - 1]]) || is_midpoint_zeros(tensors[extents[i]]))))
+          (is_shared_source(tensors[extents[i - 1]]) || is_shared_source(tensors[extents[i]]))))
       return std::unexpected(Bad("overlapping indexed source extents"));
   }
   std::vector<std::uint32_t> output_names(outputs.size());

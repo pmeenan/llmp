@@ -3182,9 +3182,13 @@ ggml_tensor* Dsv4QHead(ggml_context* context, ggml_tensor* x, ggml_tensor* posit
         !Dsv4QHeadLegacy(static_cast<std::uint64_t>(x->ne[0]), static_cast<std::uint64_t>(x->ne[1]),
                          static_cast<std::uint64_t>(x->ne[2]), params))))
     return nullptr;
+  Dsv4QHeadParams resolved = params;
+  if (resolved.offset == UINT32_MAX) {
+    resolved.offset = static_cast<std::uint32_t>(x->ne[0]) - resolved.dims;
+  }
   ggml_tensor* node = Custom(context, type, {x->ne[0], x->ne[1], x->ne[2], x->ne[3]},
                              {x, positions}, kTagDsv4QHead.data());
-  std::memcpy(reinterpret_cast<char*>(node->op_params) + offset, &params, sizeof(params));
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + offset, &resolved, sizeof(resolved));
   return node;
 }
 
@@ -3211,10 +3215,14 @@ ggml_tensor* Dsv4OutA(ggml_context* context, ggml_tensor* weights, ggml_tensor* 
   constexpr auto offset = GGML_MAX_OP_PARAMS - sizeof(Dsv4OutAParams);
   static_assert(sizeof(Dsv4OutAParams) == 36 && sizeof(LlmpCustomParams) <= offset);
   if (!Dsv4OutAFits(weights, heads, positions, params)) return nullptr;
+  Dsv4OutAParams resolved = params;
+  if (resolved.offset == UINT32_MAX) {
+    resolved.offset = static_cast<std::uint32_t>(heads->ne[0]) - resolved.dims;
+  }
   const std::int64_t out_cols = weights->ne[1] * weights->ne[2];
   ggml_tensor* node = Custom(context, GGML_TYPE_F32, {out_cols, Dsv4OutARows(heads->ne[2]), 1, 1},
                              {weights, heads, positions}, kTagDsv4OutA.data());
-  std::memcpy(reinterpret_cast<char*>(node->op_params) + offset, &params, sizeof(params));
+  std::memcpy(reinterpret_cast<char*>(node->op_params) + offset, &resolved, sizeof(resolved));
   return node;
 }
 

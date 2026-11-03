@@ -324,8 +324,8 @@ bool Fits(const Info& info, const SplitOption& o, std::uint32_t g) {
     if (!format::Validate(local) || !format::PartsOf(local)) return false;
   }
   for (const components::StateSplit& ss : o.state) {
-    if (ss.tensor >= info.values.size() || ss.dim != 0 || info.values[ss.tensor] == 0 ||
-        info.values[ss.tensor] % g != 0) {
+    if (ss.tensor >= info.values.size() || (ss.dim != 0 && ss.dim != 2) ||
+        info.values[ss.tensor] == 0 || info.values[ss.tensor] % g != 0) {
       return false;
     }
   }
@@ -1608,8 +1608,10 @@ std::optional<std::uint8_t> ReshapedDim(const format::Shape& from, std::uint8_t 
 // lay as it reads it, and a view's local description.
 struct Rule {
   Lay out{};
+  std::optional<Lay> out1{};
   std::array<Lay, ir::kMaxSources> want{};
   std::optional<ir::TensorDesc> desc{};
+  Lay Out(std::size_t i) const { return i == 1 && out1 ? *out1 : out; }
 };
 
 class Partitioner {
@@ -1761,7 +1763,10 @@ Lay Partitioner::Current(TensorId src, const ir::Node& node, const Place& place)
     const auto& ref = std::get<ir::StateRef>(t.binding);
     if (ref.tensor >= place.p->state_first) {
       for (const components::StateSplit& ss : place.option->state) {
-        if (ss.tensor == ref.tensor - place.p->state_first) return SplitAt(ss.dim);
+        if (ss.tensor == ref.tensor - place.p->state_first) {
+          const std::uint8_t dim = t.format.shape.ne.at(ss.dim) > 1 ? ss.dim : std::uint8_t{0};
+          return SplitAt(dim);
+        }
       }
     }
     return kFull;
@@ -1854,6 +1859,60 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
     r.out = SplitAt(b.dim);
     return r;
   };
+  if (node.key.op == Op::kRepeat) {
+    if (x.kind == LayKind::kSplit &&
+        g_.tensor(node.out[0]).shape().ne.at(x.dim) == shape(0).ne.at(x.dim)) {
+      r.out = x;
+      return r;
+    }
+    return std::nullopt;
+  }
+  if (node.key.op == Op::kSsmConv) {
+    const bool sx_ok =
+        split(cur[0], 1) || (cur[0].kind == LayKind::kFull && shape(0).ne[1] % g == 0);
+    const bool w_ok =
+        split(cur[1], 1) || (cur[1].kind == LayKind::kFull && shape(1).ne[1] % g == 0);
+    if (sx_ok && w_ok && (split(cur[0], 1) || split(cur[1], 1))) {
+      r.want[0] = SplitAt(1);
+      r.want[1] = SplitAt(1);
+      r.out = SplitAt(0);
+      return r;
+    }
+    return std::nullopt;
+  }
+  if (node.key.op == Op::kGatedDeltaNet || node.key == ir::Fused(ir::FusedKind::kSsmScan)) {
+    const std::uint64_t hk = shape(0).ne[1];
+    const std::uint64_t h = shape(2).ne[1];
+    if (h == 0 || h % g != 0) return std::nullopt;
+    const bool is_ssm = node.key == ir::Fused(ir::FusedKind::kSsmScan);
+    const bool keep_qk_full = !is_ssm && hk != h && (h / g) % hk == 0 &&
+                              cur[0].kind == LayKind::kFull && cur[1].kind == LayKind::kFull;
+    for (std::size_t i = 0; i < 2; ++i) {
+      if (keep_qk_full) {
+        r.want.at(i) = kFull;
+      } else if (split(cur.at(i), 1) ||
+                 (cur.at(i).kind == LayKind::kFull && hk % g == 0 && (h / g) % (hk / g) == 0)) {
+        r.want.at(i) = SplitAt(1);
+      } else {
+        return std::nullopt;
+      }
+    }
+    for (std::size_t i = 2; i < 5; ++i) {
+      if (split(cur.at(i), 1) || (cur.at(i).kind == LayKind::kFull && shape(i).ne[1] == h)) {
+        r.want.at(i) = SplitAt(1);
+      } else {
+        return std::nullopt;
+      }
+    }
+    if (split(cur[5], 2) || (cur[5].kind == LayKind::kFull && shape(5).ne[2] == h)) {
+      r.want[5] = SplitAt(2);
+    } else {
+      return std::nullopt;
+    }
+    r.out = SplitAt(1);
+    r.out1 = SplitAt(2);
+    return r;
+  }
   switch (rule) {
     case PartitionRule::kGlu:
       if (present(1)) return binary();
@@ -2024,8 +2083,11 @@ std::optional<Rule> Partitioner::RuleOf(const ir::Node& node,
       // By heads: a query head's KV head is on its device (whole KV heads).
       // ALiBi's slopes follow the global head index: not split.
       if (node.Params<ir::AttnParams>().max_bias > 0.0F) return std::nullopt;
-      for (std::size_t i = 0; i < 3; ++i) {
-        if (!split(cur.at(i), 2)) return std::nullopt;
+      if (!split(cur.at(0), 2)) return std::nullopt;
+      for (std::size_t i = 1; i < 3; ++i) {
+        if (!split(cur.at(i), 2) && !(cur.at(i).kind == LayKind::kFull && shape(i).ne[2] == 1)) {
+          return std::nullopt;
+        }
       }
       if (present(3)) {
         if (cur[3].kind != LayKind::kFull) return std::nullopt;
@@ -2383,12 +2445,13 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
       sources.at(i) = *s;
     }
     std::vector<ir::TensorDesc> requested;
-    for (const TensorId o : node.outputs()) {
+    for (std::size_t i = 0; i < node.nout; ++i) {
+      const TensorId o = node.out.at(i);
       ir::TensorDesc d = g_.tensor(o);
       if (rule && rule->desc) {
         d = *rule->desc;
       } else if (rule) {
-        d.format.shape = LocalShape(d.format.shape, rule->out, g);
+        d.format.shape = LocalShape(d.format.shape, rule->Out(i), g);
       }
       requested.push_back(d);
     }
@@ -2429,8 +2492,8 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
     if (auto ok = Ok(slot, node); !ok) return std::unexpected(ok.error());
     for (std::size_t i = 0; i < node.nout; ++i) locals[i].push_back(outs[i]);
   }
-  const Lay out = rule ? rule->out : kFull;
   for (std::size_t i = 0; i < node.nout; ++i) {
+    const Lay out = rule ? rule->Out(i) : kFull;
     placed_[node.out.at(i).v] = Where{.slots = place.slots, .lay = out, .local = locals[i]};
   }
   return {};
@@ -2439,7 +2502,7 @@ std::expected<void, std::string> Partitioner::Emit(const ir::Node& node, const P
 std::expected<Partitioned, std::string> Partitioner::Run() {
   for (const ir::Node& node : g_.nodes()) {
     const Op op = node.key.op;
-    if (op == Op::kFused) {
+    if (op == Op::kFused && node.key.fused != ir::FusedKind::kSsmScan) {
       return Refused("a fused node: partition the primitive graph, before patterns");
     }
     if (IsCollective(op)) return Refused("a collective in the graph to partition");

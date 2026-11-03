@@ -45,6 +45,7 @@
 #include "runtime/llm_internal.h"
 #include "runtime/model_settings.h"
 #include "runtime/prefill.h"
+#include "runtime/prefix_key.h"
 #include "runtime/serving.h"
 #include "runtime/serving_support.h"
 #include "runtime/state_keeper.h"
@@ -445,6 +446,13 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
         }
       }
     }
+    if (*stable_boundary == 0 && options.memory == nullptr && !conversation.messages.empty() &&
+        conversation.messages.back().role == chat::Role::kAssistant) {
+      if (auto div = DiscoverReplyDivergenceBoundary(conversation, *template_, *tokenizer_, ids);
+          div && 0 < div->next_turn_stable_tokens && div->next_turn_stable_tokens < ids.size()) {
+        *stable_boundary = static_cast<std::uint32_t>(div->next_turn_stable_tokens);
+      }
+    }
   }
   if (options.prefix_boundary != nullptr) {
     for (const chat::Boundary& boundary : rendered->boundaries) {
@@ -510,6 +518,25 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
           *options.prefix_boundary = *stable_boundary;
         }
         break;
+      }
+    }
+    if (*options.prefix_boundary == 0 && options.memory == nullptr &&
+        conversation.messages.size() >= 2) {
+      const PrefixDomain domain{
+          .artifact_id = std::string(name()),
+          .plan_id = KeptLayout(),
+          .caller_scope = {},
+          .conditioning = {},
+      };
+      if (auto discovered =
+              DiscoverMessagePrefixBoundaries(domain, conversation, *template_, *tokenizer_, ids);
+          discovered && !discovered->empty() && 0 < discovered->back().token_count &&
+          discovered->back().token_count < ids.size()) {
+        *options.prefix_boundary = static_cast<std::uint32_t>(discovered->back().token_count);
+        if (stable_boundary != nullptr && *stable_boundary != 0 &&
+            *options.prefix_boundary > *stable_boundary) {
+          *options.prefix_boundary = *stable_boundary;
+        }
       }
     }
   }
@@ -1823,9 +1850,10 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
             bool& ok;
             ~TransferGuard() {
               if (is_leader) {
-                transfers.Complete(ticket_id, ok,
-                                   ok ? std::optional<std::uint32_t>(slot) : std::nullopt);
-                if (!ok) {
+                if (ok) {
+                  transfers.Complete(ticket_id, true, slot);
+                } else {
+                  transfers.Fail(ticket_id);
                   model.RebuildPrefixIndex();
                 }
               } else if (joined_follower) {
@@ -1905,47 +1933,117 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
           if (source_slot.has_value() && *source_slot != my_slot && *source_slot < branch_count_) {
             Branch& leader_branch =
                 *source_slot == 0 ? default_branch_ : *extra_branches_[*source_slot - 1];
-            if (BranchIdle(leader_branch) && !leader_branch.HeldByContinuation() &&
-                !leader_branch.needs_clear_ && StateUsableFor(leader_branch) &&
-                !SpilledFor(leader_branch) && leader_branch.caller_scope_ == caller_scope &&
-                SettleFor(leader_branch) && CursorFor(leader_branch) == position &&
-                leader_branch.history_.size() == position &&
+            struct PeerSelectionGuard {
+              engine::ModelRunner* runner = nullptr;
+              std::vector<std::uint32_t> original_slots;
+              bool changed = false;
+              bool ok = false;
+              PeerSelectionGuard(engine::ModelRunner* r, std::uint32_t count,
+                                 std::uint32_t peer_slot)
+                  : runner(r) {
+                if (runner == nullptr) return;
+                const engine::SlotMask active_mask = runner->slots().active();
+                if ((active_mask & (engine::SlotMask{1} << peer_slot)) != 0) {
+                  ok = true;
+                  return;
+                }
+                std::vector<std::uint32_t> with_peer;
+                for (std::uint32_t s = 0; s < count; ++s) {
+                  if ((active_mask & (engine::SlotMask{1} << s)) != 0) {
+                    original_slots.push_back(s);
+                    with_peer.push_back(s);
+                  }
+                }
+                with_peer.push_back(peer_slot);
+                if (runner->slots().SelectSlots(with_peer)) {
+                  changed = true;
+                  ok = true;
+                }
+              }
+              ~PeerSelectionGuard() {
+                if (changed && runner != nullptr) {
+                  std::ignore = runner->slots().SelectSlots(original_slots);
+                }
+              }
+            } peer_selection{runner_ ? &*runner_ : nullptr, branch_count_, *source_slot};
+            if (peer_selection.ok && BranchIdle(leader_branch) &&
+                !leader_branch.HeldByContinuation() && !leader_branch.needs_clear_ &&
+                StateUsableFor(leader_branch) && !SpilledFor(leader_branch) &&
+                leader_branch.caller_scope_ == caller_scope && SettleFor(leader_branch) &&
+                CursorFor(leader_branch) == position && leader_branch.history_.size() == position &&
                 CommonPrefix(leader_branch.history_, c.tokens) == position) {
               const std::uint64_t kStagingBytes = engine::CheckpointStagingBytes();
-              void* staging_base = node_->TakeStaging(kStagingBytes);
+              struct SlotCopyStaging {
+                engine::PagedNode& node;
+                void* base = nullptr;
+                bool reserved = false;
+                bool proven = true;
+                explicit SlotCopyStaging(engine::PagedNode& n, std::uint64_t bytes) : node(n) {
+                  if (void* taken = node.TakeStaging(bytes); taken != nullptr) {
+                    base = taken;
+                    reserved = true;
+                  } else {
+                    std::vector<catalog::ExtentId> extents;
+                    if (auto pinned = node.Pinned(bytes, engine::kShared, extents); pinned) {
+                      base = *pinned;
+                    }
+                  }
+                }
+                ~SlotCopyStaging() {
+                  if (base == nullptr) return;
+                  if (reserved) {
+                    node.ReturnStaging(base, proven);
+                  } else if (!proven) {
+                    node.KeepPinned(base);
+                  } else if (!node.FreePinned(base)) {
+                    node.KeepPinned(base);
+                  }
+                }
+              } staging_guard{*node_, kStagingBytes};
+              void* staging_base = staging_guard.base;
               if (staging_base != nullptr) {
-                struct StagingReturn {
-                  engine::PagedNode& node;
-                  void* base;
-                  bool proven = true;
-                  ~StagingReturn() { node.ReturnStaging(base, proven); }
-                } staging_guard{*node_, staging_base};
                 if (auto prep = PreparePositionRestoreFor(branch, position, restored_cursor,
                                                           c.footprint, c.layout,
                                                           /*full_footprint=*/true);
                     prep) {
                   bool copy_ok = true;
                   for (const auto& page : c.footprint) {
-                    if ((go_on && !go_on(0)) || page.bytes == 0 || page.bytes > kStagingBytes) {
+                    if (page.bytes == 0) {
                       copy_ok = false;
                       break;
                     }
-                    auto ret = engine::LiveState::CopyRetirement::kProven;
-                    if (!CopyCheckpointStateFor(leader_branch, staging_base, std::span(&page, 1),
-                                                /*to_host=*/true, &ret)) {
-                      if (ret == engine::LiveState::CopyRetirement::kUnproven)
-                        staging_guard.proven = false;
-                      copy_ok = false;
-                      break;
+                    std::uint64_t sub_off = 0;
+                    while (sub_off < page.bytes) {
+                      if (go_on && !go_on(0)) {
+                        copy_ok = false;
+                        break;
+                      }
+                      const std::uint64_t chunk_bytes =
+                          std::min<std::uint64_t>(kStagingBytes, page.bytes - sub_off);
+                      const engine::LiveState::Range chunk{
+                          .region = page.region,
+                          .offset = page.offset + sub_off,
+                          .bytes = chunk_bytes,
+                      };
+                      auto ret = engine::LiveState::CopyRetirement::kProven;
+                      if (!CopyCheckpointStateFor(leader_branch, staging_base, std::span(&chunk, 1),
+                                                  /*to_host=*/true, &ret)) {
+                        if (ret == engine::LiveState::CopyRetirement::kUnproven)
+                          staging_guard.proven = false;
+                        copy_ok = false;
+                        break;
+                      }
+                      ret = engine::LiveState::CopyRetirement::kProven;
+                      if (!CopyCheckpointStateFor(branch, staging_base, std::span(&chunk, 1),
+                                                  /*to_host=*/false, &ret)) {
+                        if (ret == engine::LiveState::CopyRetirement::kUnproven)
+                          staging_guard.proven = false;
+                        copy_ok = false;
+                        break;
+                      }
+                      sub_off += chunk_bytes;
                     }
-                    ret = engine::LiveState::CopyRetirement::kProven;
-                    if (!CopyCheckpointStateFor(branch, staging_base, std::span(&page, 1),
-                                                /*to_host=*/false, &ret)) {
-                      if (ret == engine::LiveState::CopyRetirement::kUnproven)
-                        staging_guard.proven = false;
-                      copy_ok = false;
-                      break;
-                    }
+                    if (!copy_ok) break;
                   }
                   if (copy_ok && CompletePositionRestoreFor(branch, position)) {
                     shared_from_leader = true;
@@ -2036,22 +2134,75 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
     if (best_slot.has_value()) {
       Branch& peer = *best_slot == 0 ? default_branch_ : *extra_branches_[*best_slot - 1];
       const auto position = static_cast<std::uint32_t>(best_len);
-      if (SettleFor(peer) && CursorFor(peer) == position && peer.history_.size() == position &&
-          peer.caller_scope_ == caller_scope) {
+      struct PeerSelectionGuard {
+        engine::ModelRunner* runner = nullptr;
+        std::vector<std::uint32_t> original_slots;
+        bool changed = false;
+        bool ok = false;
+        PeerSelectionGuard(engine::ModelRunner* r, std::uint32_t count, std::uint32_t peer_slot)
+            : runner(r) {
+          if (runner == nullptr) return;
+          const engine::SlotMask active_mask = runner->slots().active();
+          if ((active_mask & (engine::SlotMask{1} << peer_slot)) != 0) {
+            ok = true;
+            return;
+          }
+          std::vector<std::uint32_t> with_peer;
+          for (std::uint32_t s = 0; s < count; ++s) {
+            if ((active_mask & (engine::SlotMask{1} << s)) != 0) {
+              original_slots.push_back(s);
+              with_peer.push_back(s);
+            }
+          }
+          with_peer.push_back(peer_slot);
+          if (runner->slots().SelectSlots(with_peer)) {
+            changed = true;
+            ok = true;
+          }
+        }
+        ~PeerSelectionGuard() {
+          if (changed && runner != nullptr) {
+            std::ignore = runner->slots().SelectSlots(original_slots);
+          }
+        }
+      } peer_selection{runner_ ? &*runner_ : nullptr, branch_count_, *best_slot};
+      if (peer_selection.ok && SettleFor(peer) && CursorFor(peer) == position &&
+          peer.history_.size() == position && peer.caller_scope_ == caller_scope) {
         if (auto r = Clear(branch, prompt); !r) {
           return r;
         }
         if (ReserveTokens(branch, branch.history_, branch.history_charge_, position) &&
             SettleFor(branch)) {
           const std::uint64_t kStagingBytes = engine::CheckpointStagingBytes();
-          void* staging_base = node_->TakeStaging(kStagingBytes);
+          struct SlotCopyStaging {
+            engine::PagedNode& node;
+            void* base = nullptr;
+            bool reserved = false;
+            bool proven = true;
+            explicit SlotCopyStaging(engine::PagedNode& n, std::uint64_t bytes) : node(n) {
+              if (void* taken = node.TakeStaging(bytes); taken != nullptr) {
+                base = taken;
+                reserved = true;
+              } else {
+                std::vector<catalog::ExtentId> extents;
+                if (auto pinned = node.Pinned(bytes, engine::kShared, extents); pinned) {
+                  base = *pinned;
+                }
+              }
+            }
+            ~SlotCopyStaging() {
+              if (base == nullptr) return;
+              if (reserved) {
+                node.ReturnStaging(base, proven);
+              } else if (!proven) {
+                node.KeepPinned(base);
+              } else if (!node.FreePinned(base)) {
+                node.KeepPinned(base);
+              }
+            }
+          } staging_guard{*node_, kStagingBytes};
+          void* staging_base = staging_guard.base;
           if (staging_base != nullptr) {
-            struct StagingReturn {
-              engine::PagedNode& node;
-              void* base;
-              bool proven = true;
-              ~StagingReturn() { node.ReturnStaging(base, proven); }
-            } staging_guard{*node_, staging_base};
             const auto peer_footprint = UsedStateRangesFor(peer);
             const auto restored_cursor = CursorFor(peer);
             const auto restored_decoding = TurnDecodingStateFor(peer);
@@ -2159,8 +2310,13 @@ Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, std::string_view calle
     if (padded > most - file_bytes) return {};
     file_bytes += padded;
   }
-  if (checkpoint_admission_ && !checkpoint_admission_(file_bytes)) {
-    return {};
+  if (checkpoint_admission_) {
+    (void)ExpireSharedPrefixCheckpoints(Clock::now());
+    while (!checkpoint_admission_(file_bytes)) {
+      if (DropOldestSharedPrefixCheckpoint() == 0) {
+        return {};
+      }
+    }
   }
   base::Check(shared_prefix_capture_bytes_ == 0,
               "a shared prefix checkpoint capture is already under way");
@@ -2228,9 +2384,10 @@ Status Llm::CaptureSharedPrefixCheckpoint(Branch& branch, std::string_view calle
   return {};
 }
 
-std::uint64_t Llm::shared_prefix_checkpoint_bytes() const {
+std::uint64_t Llm::shared_prefix_checkpoint_bytes(bool held_only) const {
   std::uint64_t bytes = shared_prefix_capture_bytes_;
   for (const auto& cp : shared_prefix_checkpoints_) {
+    if (held_only && cp.active_transfers == 0) continue;
     const auto file_bytes = cp.file.file_bytes();
     if (file_bytes > std::numeric_limits<std::uint64_t>::max() - bytes)
       return std::numeric_limits<std::uint64_t>::max();
@@ -2251,25 +2408,35 @@ std::size_t Llm::ReusableSharedPrefix(std::span<const std::int32_t> tokens,
                                       std::string_view caller_scope) const {
   if (tokens.size() <= 1 || shared_prefix_checkpoints_.empty()) return 0;
   const auto now = Clock::now();
-  std::size_t best = 0;
-  for (const auto& cp : shared_prefix_checkpoints_) {
-    if (now >= cp.last_used && now - cp.last_used < retention_ && cp.caller_scope == caller_scope &&
-        cp.layout == KeptLayout() && cp.tokens.size() < tokens.size() && cp.tokens.size() > best &&
-        CommonPrefix(cp.tokens, tokens) == cp.tokens.size()) {
-      best = cp.tokens.size();
+  if (const auto hit =
+          prefix_index_.FindLongest(PrefixDomainFor(caller_scope), tokens, now, retention_)) {
+    const auto it = std::ranges::find_if(
+        shared_prefix_checkpoints_,
+        [&](const SharedPrefixCheckpoint& cp) { return cp.handle == hit->handle; });
+    if (it != shared_prefix_checkpoints_.end() && now >= it->last_used &&
+        now - it->last_used < retention_ && it->caller_scope == caller_scope &&
+        it->layout == KeptLayout() && it->tokens.size() < tokens.size() &&
+        CommonPrefix(it->tokens, tokens) == it->tokens.size()) {
+      return it->tokens.size();
     }
   }
-  return best;
+  return 0;
 }
 
 bool Llm::HasSharedPrefixCheckpoint(std::span<const std::int32_t> prefix,
                                     std::string_view caller_scope) const {
   if (prefix.empty() || shared_prefix_checkpoints_.empty()) return false;
   const auto now = Clock::now();
-  for (const auto& cp : shared_prefix_checkpoints_) {
-    if (now >= cp.last_used && now - cp.last_used < retention_ && cp.caller_scope == caller_scope &&
-        cp.layout == KeptLayout() && cp.tokens.size() == prefix.size() &&
-        CommonPrefix(cp.tokens, prefix) == prefix.size()) {
+  const PrefixEndpointKey key =
+      ComputePrefixEndpointKey(PrefixDomainFor(caller_scope), prefix, prefix.size());
+  if (const auto handle = prefix_index_.FindExact(key, now, retention_)) {
+    const auto it = std::ranges::find_if(
+        shared_prefix_checkpoints_,
+        [&](const SharedPrefixCheckpoint& cp) { return cp.handle == *handle; });
+    if (it != shared_prefix_checkpoints_.end() && now >= it->last_used &&
+        now - it->last_used < retention_ && it->caller_scope == caller_scope &&
+        it->layout == KeptLayout() && it->tokens.size() == prefix.size() &&
+        CommonPrefix(it->tokens, prefix) == prefix.size()) {
       return true;
     }
   }
@@ -2293,9 +2460,6 @@ void Llm::RebuildPrefixIndex() const {
 }
 
 std::size_t Llm::ExpireSharedPrefixCheckpoints(Clock::time_point now) {
-  if (shared_prefix_capture_bytes_ != 0) {
-    return 0;
-  }
   std::size_t expired = 0;
   for (auto it = shared_prefix_checkpoints_.begin(); it != shared_prefix_checkpoints_.end();) {
     if (it->active_transfers == 0 && (now < it->last_used || now - it->last_used >= retention_)) {
@@ -2313,7 +2477,7 @@ std::size_t Llm::ExpireSharedPrefixCheckpoints(Clock::time_point now) {
 }
 
 std::optional<Clock::time_point> Llm::OldestSharedPrefixCheckpoint() const {
-  if (shared_prefix_checkpoints_.empty() || shared_prefix_capture_bytes_ != 0) {
+  if (shared_prefix_checkpoints_.empty()) {
     return std::nullopt;
   }
   std::optional<Clock::time_point> oldest{};
@@ -2326,7 +2490,7 @@ std::optional<Clock::time_point> Llm::OldestSharedPrefixCheckpoint() const {
 }
 
 std::uint64_t Llm::DropOldestSharedPrefixCheckpoint() {
-  if (shared_prefix_checkpoints_.empty() || shared_prefix_capture_bytes_ != 0) {
+  if (shared_prefix_checkpoints_.empty()) {
     return 0;
   }
   auto oldest = shared_prefix_checkpoints_.end();

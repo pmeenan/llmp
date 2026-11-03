@@ -11,7 +11,6 @@
 
 #include <array>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -105,6 +104,15 @@ class PrefixBucketTable {
       std::chrono::steady_clock::time_point now,
       std::chrono::steady_clock::duration retention = kTurnCheckpointRetention);
 
+  std::optional<PrefixLookupHit> FindLongest(
+      const PrefixDomain& domain, std::span<const std::int32_t> prompt_tokens,
+      std::chrono::steady_clock::time_point now,
+      std::chrono::steady_clock::duration retention = kTurnCheckpointRetention) const;
+
+  std::optional<std::uint64_t> FindExact(
+      const PrefixEndpointKey& key, std::chrono::steady_clock::time_point now,
+      std::chrono::steady_clock::duration retention = kTurnCheckpointRetention) const;
+
   std::size_t Size() const noexcept;
   void Clear() noexcept;
 
@@ -132,6 +140,8 @@ class SharedPrefixTransfers {
   TransferAcquire Acquire(const base::Xxh3Digest& endpoint_digest);
   bool Complete(std::uint64_t ticket_id, bool succeeded,
                 std::optional<std::uint32_t> source_slot = std::nullopt);
+  bool Fail(std::uint64_t ticket_id) noexcept { return Complete(ticket_id, false, std::nullopt); }
+  bool Cancel(std::uint64_t ticket_id) noexcept { return Fail(ticket_id); }
   bool Join(std::uint64_t ticket_id, std::optional<std::uint32_t>* source_slot_out = nullptr);
   void ReleaseFollower(std::uint64_t ticket_id) noexcept;
   std::size_t ActiveTransfers() const noexcept;
@@ -145,6 +155,7 @@ class SharedPrefixTransfers {
     std::size_t active_followers = 0;
     bool completed = false;
     bool succeeded = false;
+    bool failed = false;
     std::optional<std::uint32_t> source_slot{};
   };
 
@@ -157,7 +168,6 @@ class SharedPrefixTransfers {
   };
 
   mutable std::mutex mutex_;
-  std::condition_variable cv_;
   std::uint64_t next_ticket_id_ = 0;
   std::unordered_map<base::Xxh3Digest, std::uint64_t, Xxh3DigestHash> in_flight_;
   std::unordered_map<std::uint64_t, TicketState> tickets_;

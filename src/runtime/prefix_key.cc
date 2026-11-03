@@ -255,6 +255,90 @@ std::optional<PrefixLookupHit> PrefixBucketTable::LookupLongest(
   return std::nullopt;
 }
 
+std::optional<PrefixLookupHit> PrefixBucketTable::FindLongest(
+    const PrefixDomain& domain, std::span<const std::int32_t> prompt_tokens,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::duration retention) const {
+  if (prompt_tokens.size() <= 1 || buckets_.empty()) {
+    return std::nullopt;
+  }
+  const std::size_t max_tokens = prompt_tokens.size() - 1;
+  const std::size_t num_blocks = max_tokens / kPrefixBlockTokens;
+
+  const base::Xxh3Digest domain_digest = ComputePrefixDomainDigest(domain);
+  const std::vector<base::Xxh3Digest> block_digests =
+      ComputePrefixBlockChain(domain, prompt_tokens);
+
+  std::size_t bucket_probes = 0;
+  for (std::size_t step = 0; step <= num_blocks; ++step) {
+    const std::size_t b = num_blocks - step;
+    const base::Xxh3Digest& probe_key = (b == 0) ? domain_digest : block_digests[b - 1];
+    ++bucket_probes;
+    const auto it = buckets_.find(probe_key);
+    if (it == buckets_.end()) {
+      continue;
+    }
+    const PrefixEntry* best_entry = nullptr;
+    for (const auto& entry : it->second) {
+      if (entry.key.domain_digest != domain_digest || entry.key.token_count > max_tokens ||
+          entry.created > now || now - entry.last_used >= retention) {
+        continue;
+      }
+      if (entry.key.tail_count == 0) {
+        if (b > 0 && entry.key.block_index == b - 1 &&
+            entry.key.endpoint_digest == block_digests[b - 1]) {
+          if (best_entry == nullptr || entry.key.token_count > best_entry->key.token_count) {
+            best_entry = &entry;
+          }
+        }
+      } else if (entry.key.block_index == b) {
+        const std::size_t tail_count = entry.key.tail_count;
+        if (b * kPrefixBlockTokens + tail_count <= prompt_tokens.size()) {
+          const auto prompt_tail = prompt_tokens.subspan(b * kPrefixBlockTokens, tail_count);
+          if (std::equal(prompt_tail.begin(), prompt_tail.end(), entry.key.tail_tokens.begin())) {
+            const auto prompt_tail_cond =
+                ComputeConditioningDigest(domain.conditioning, b * kPrefixBlockTokens, tail_count);
+            if (prompt_tail_cond == entry.key.tail_conditioning_digest) {
+              if (best_entry == nullptr || entry.key.token_count > best_entry->key.token_count) {
+                best_entry = &entry;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (best_entry != nullptr) {
+      return PrefixLookupHit{
+          .key = best_entry->key,
+          .handle = best_entry->handle,
+          .reuses = best_entry->reuses,
+          .bucket_probes = bucket_probes,
+      };
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint64_t> PrefixBucketTable::FindExact(
+    const PrefixEndpointKey& key, std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::duration retention) const {
+  if (key.token_count == 0 || buckets_.empty()) {
+    return std::nullopt;
+  }
+  const base::Xxh3Digest& bucket_digest =
+      (key.tail_count == 0) ? key.endpoint_digest : key.parent_digest;
+  const auto it = buckets_.find(bucket_digest);
+  if (it == buckets_.end()) {
+    return std::nullopt;
+  }
+  for (const auto& entry : it->second) {
+    if (entry.key == key && entry.created <= now && now - entry.last_used < retention) {
+      return entry.handle;
+    }
+  }
+  return std::nullopt;
+}
+
 std::size_t PrefixBucketTable::Size() const noexcept {
   std::size_t count = 0;
   for (const auto& [_, entries] : buckets_) {
@@ -296,9 +380,9 @@ bool SharedPrefixTransfers::Complete(std::uint64_t ticket_id, bool succeeded,
   }
   it->second.completed = true;
   it->second.succeeded = succeeded;
-  it->second.source_slot = source_slot;
+  it->second.failed = !succeeded;
+  it->second.source_slot = succeeded ? source_slot : std::nullopt;
   in_flight_.erase(it->second.endpoint_digest);
-  cv_.notify_all();
   if (it->second.waiters == 0 && it->second.active_followers == 0) {
     tickets_.erase(it);
   }
@@ -307,25 +391,27 @@ bool SharedPrefixTransfers::Complete(std::uint64_t ticket_id, bool succeeded,
 
 bool SharedPrefixTransfers::Join(std::uint64_t ticket_id,
                                  std::optional<std::uint32_t>* source_slot_out) {
-  std::unique_lock lock(mutex_);
+  std::lock_guard lock(mutex_);
   auto it = tickets_.find(ticket_id);
   if (it == tickets_.end() || it->second.waiters == 0) {
     return false;
   }
-  cv_.wait(lock, [&]() {
-    auto cur = tickets_.find(ticket_id);
-    return cur != tickets_.end() && cur->second.completed;
-  });
-  it = tickets_.find(ticket_id);
-  if (it == tickets_.end() || it->second.waiters == 0) {
+  if (!it->second.completed && !it->second.failed) {
+    --it->second.waiters;
+    if (it->second.active_followers > 0) {
+      --it->second.active_followers;
+    }
+    if (source_slot_out != nullptr) {
+      *source_slot_out = std::nullopt;
+    }
     return false;
   }
-  const bool succeeded = it->second.succeeded;
+  const bool succeeded = it->second.succeeded && !it->second.failed;
   if (source_slot_out != nullptr) {
-    *source_slot_out = it->second.source_slot;
+    *source_slot_out = succeeded ? it->second.source_slot : std::nullopt;
   }
   --it->second.waiters;
-  if (source_slot_out == nullptr) {
+  if (!succeeded || source_slot_out == nullptr) {
     if (it->second.active_followers > 0) {
       --it->second.active_followers;
     }

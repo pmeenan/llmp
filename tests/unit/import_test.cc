@@ -3283,15 +3283,15 @@ TEST_F(ImportSafetensorsFilesTest, CompressedTensorsAsymmetricZeroPointsMultiGro
   auto cp = ReadSafetensors(dir_);
   ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
 
-  // Verify q_proj zero point has row-packed flag (0x80) set, while k_proj does not.
+  // Verify q_proj zero point has row_packed_zeros set, while k_proj does not.
   const Tensor* q_zp = cp->FindTensor("model.layers.0.self_attn.q_proj.weight_zero");
   const Tensor* k_zp = cp->FindTensor("model.layers.0.self_attn.k_proj.weight_zero");
   ASSERT_NE(q_zp, nullptr);
   ASSERT_NE(k_zp, nullptr);
   ASSERT_TRUE(q_zp->affine_pack.has_value());
   ASSERT_TRUE(k_zp->affine_pack.has_value());
-  EXPECT_NE(q_zp->affine_pack->scale_bytes & 0x80U, 0U);
-  EXPECT_EQ(k_zp->affine_pack->scale_bytes & 0x80U, 0U);
+  EXPECT_TRUE(q_zp->affine_pack->row_packed_zeros);
+  EXPECT_FALSE(k_zp->affine_pack->row_packed_zeros);
 
   auto plan = Normalize(std::move(*cp), kFunded);
   ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
@@ -3305,8 +3305,9 @@ TEST_F(ImportSafetensorsFilesTest, CompressedTensorsAsymmetricZeroPointsMultiGro
         .n = 16,
         .group = 32,
         .bits = 4,
-        .scale_bytes = static_cast<std::uint8_t>(2U | 0x80U),
+        .scale_bytes = 2,
         .gptq_v1_offset = false,
+        .row_packed_zeros = true,
     };
     auto rp_plan = PartRoutePlan::AffineUnpack(row_packed_info);
     ASSERT_TRUE(rp_plan.has_value()) << rp_plan.error().ToString();
@@ -3429,8 +3430,10 @@ TEST_F(ImportSafetensorsFilesTest, NormalizesGptOssMxfp4AndDeinterleavesGateUp) 
   ASSERT_NE(up_w, nullptr);
   ASSERT_TRUE(gate_w->affine_pack.has_value());
   ASSERT_TRUE(up_w->affine_pack.has_value());
-  EXPECT_FALSE(gate_w->affine_pack->gptq_v1_offset);
-  EXPECT_TRUE(up_w->affine_pack->gptq_v1_offset);
+  EXPECT_EQ(gate_w->affine_pack->kind, AffinePackKind::kDeinterleaveRows);
+  EXPECT_EQ(up_w->affine_pack->kind, AffinePackKind::kDeinterleaveRows);
+  EXPECT_FALSE(gate_w->affine_pack->odd_rows);
+  EXPECT_TRUE(up_w->affine_pack->odd_rows);
 
   // Verify deinterleaving route execution extracts even rows for gate and odd rows for up.
   {
@@ -3683,6 +3686,161 @@ TEST_F(ImportSafetensorsFilesTest, RefusesDuplicateTensorNamesAcrossReadersAndNo
     ASSERT_FALSE(pre.has_value());
     EXPECT_EQ(pre.error().rule, Rule::kContainer);
     EXPECT_TRUE(pre.error().reason.contains("duplicate source tensor name")) << pre.error().reason;
+  }
+}
+
+TEST_F(ImportSafetensorsFilesTest, AnchoredRegexGroupSuffixArrayFlatteningAndKokoroVoiceNaming) {
+  // 1. G9 & R4-N5: Compressed-tensors ignore regex is anchored at index 0 (re.match) and matches
+  // suffix after parenthesized group `(a|b)suffix`.
+  {
+    const std::string config = R"({
+      "model_type": "llama",
+      "quantization_config": {
+        "quant_method": "compressed-tensors",
+        "format": "pack-quantized",
+        "ignore": ["re:lm_head", "re:model\\.layers\\.0\\.mlp\\.(gate|up)_proj"],
+        "config_groups": {
+          "group_0": {
+            "weights": {
+              "num_bits": 4,
+              "group_size": 32,
+              "strategy": "group",
+              "symmetric": true
+            }
+          }
+        }
+      }
+    })";
+    // "my_lm_head.weight" does NOT start with "lm_head", so if it had packed weights it wouldn't
+    // match "re:lm_head". Meanwhile "model.layers.0.mlp.gate_proj.weight" matches `(gate|up)_proj`,
+    // whereas "model.layers.0.mlp.gate_other.weight_packed" does NOT match `_proj` suffix!
+    std::vector<Entry> entries{
+        E("model.layers.0.mlp.gate_proj.weight", "F16", {64, 32}),
+        E("model.layers.0.mlp.up_proj.weight", "F16", {64, 32}),
+        E("model.layers.0.mlp.gate_other.weight_packed", "I32", {64, 4}),
+        E("model.layers.0.mlp.gate_other.weight_scale", "F16", {64, 1}),
+        E("model.layers.0.mlp.gate_other.weight_shape", "I64", {2}),
+    };
+    const auto cp = ParseSafetensors(Shard(entries), config);
+    ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+    const Tensor* go = cp->FindTensor("model.layers.0.mlp.gate_other.weight");
+    ASSERT_NE(go, nullptr);
+    EXPECT_EQ(go->format.encoding, Encoding::kAffine);
+  }
+
+  // 2. F2 & R4-N6: General scalar JSON array flattening in config.json (`key.0`, `key.1`, ...)
+  {
+    const std::string config = R"({
+      "model_type": "nemotron_h",
+      "time_step_limit": [0.0001, "Infinity"],
+      "small_pair": [10, 20]
+    })";
+    const auto cp = ParseSafetensors(Shard({E("w", "F32", {2})}), config);
+    ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+    const MetaValue* t0 = cp->FindValue("time_step_limit.0");
+    ASSERT_NE(t0, nullptr);
+    EXPECT_NEAR(std::get<double>(*t0), 0.0001, 1e-9);
+    const MetaValue* s0 = cp->FindValue("small_pair.0");
+    const MetaValue* s1 = cp->FindValue("small_pair.1");
+    ASSERT_NE(s0, nullptr);
+    ASSERT_NE(s1, nullptr);
+    EXPECT_EQ(std::get<std::int64_t>(*s0), 10);
+    EXPECT_EQ(std::get<std::int64_t>(*s1), 20);
+  }
+
+  // 3. G10: Duplicate data.pkl in PyTorch zip is refused
+  {
+    const auto pkl = MakeSyntheticPickle("weight", {2}, "0", 2);
+    std::vector<std::byte> data(8, std::byte{0});
+    const auto zip = MakeSyntheticZip({
+        {"a/data.pkl", pkl},
+        {"b/data.pkl", pkl},
+        {"a/data/0", data},
+    });
+    const auto res = ParsePytorchZip(zip);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kContainer);
+    EXPECT_TRUE(res.error().reason.contains("multiple data.pkl")) << res.error().reason;
+  }
+
+  // 4. G16: Kokoro directory refuses multiple .pth files and preserves voice tensor names
+  {
+    const auto kokoro_dir = dir_ / "kokoro_test";
+    const auto pkl = MakeSyntheticPickle("bert.weight", {2, 2}, "0", 4);
+    std::vector<std::byte> data(16, std::byte{0});
+    const auto model_zip = MakeSyntheticZip({
+        {"archive/data.pkl", pkl},
+        {"archive/data/0", data},
+    });
+    const auto voice_pkl = MakeSyntheticPickle("pack", {2, 2}, "0", 4);
+    const auto voice_zip = MakeSyntheticZip({
+        {"archive/data.pkl", voice_pkl},
+        {"archive/data/0", data},
+    });
+    Write(kokoro_dir / "kokoro-v1_0.pth", model_zip);
+    Write(kokoro_dir / "config.json", R"({"istftnet":{},"plbert":{},"dim_in":64})");
+    Write(kokoro_dir / "voices" / "af_heart.pt", voice_zip);
+
+    const auto ckpt = ReadSafetensors(kokoro_dir);
+    ASSERT_TRUE(ckpt.has_value()) << ckpt.error().ToString();
+    EXPECT_EQ(ckpt->architecture, "kokoro");
+    EXPECT_NE(ckpt->FindTensor("voices.af_heart.pack"), nullptr);
+
+    // Adding a second .pth file causes refusal
+    Write(kokoro_dir / "extra.pth", model_zip);
+    const auto multi = ReadSafetensors(kokoro_dir);
+    ASSERT_FALSE(multi.has_value());
+    EXPECT_EQ(multi.error().rule, Rule::kShards);
+  }
+
+  // 5. G9: Heterogeneous config_groups in compressed-tensors pack-quantized (different num_bits
+  // and group_size routed by targets)
+  {
+    const std::string config = R"({
+      "model_type": "llama",
+      "quantization_config": {
+        "quant_method": "compressed-tensors",
+        "format": "pack-quantized",
+        "config_groups": {
+          "group_attn": {
+            "targets": ["re:.*\\.self_attn\\..*"],
+            "weights": {
+              "num_bits": 8,
+              "group_size": 32,
+              "strategy": "group",
+              "symmetric": true
+            }
+          },
+          "group_mlp": {
+            "targets": ["Linear"],
+            "weights": {
+              "num_bits": 4,
+              "group_size": 64,
+              "strategy": "group",
+              "symmetric": true
+            }
+          }
+        }
+      }
+    })";
+    // q_proj: 8-bit, group_size=32, K=64, N=32 -> pack=4, w=[32, 16], s=[32, 2]
+    // gate_proj: 4-bit, group_size=64, K=64, N=32 -> pack=8, w=[32, 8], s=[32, 1]
+    std::vector<Entry> entries{
+        E("model.layers.0.self_attn.q_proj.weight_packed", "I32", {32, 16}),
+        E("model.layers.0.self_attn.q_proj.weight_scale", "F16", {32, 2}),
+        E("model.layers.0.mlp.gate_proj.weight_packed", "I32", {32, 8}),
+        E("model.layers.0.mlp.gate_proj.weight_scale", "F16", {32, 1}),
+    };
+    const auto cp = ParseSafetensors(Shard(entries), config);
+    ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+    const Tensor* q = cp->FindTensor("model.layers.0.self_attn.q_proj.weight");
+    const Tensor* g = cp->FindTensor("model.layers.0.mlp.gate_proj.weight");
+    ASSERT_NE(q, nullptr);
+    ASSERT_NE(g, nullptr);
+    EXPECT_EQ(q->format.params.bits, 8U);
+    EXPECT_EQ(q->format.params.group, 32U);
+    EXPECT_EQ(g->format.params.bits, 4U);
+    EXPECT_EQ(g->format.params.group, 64U);
   }
 }
 

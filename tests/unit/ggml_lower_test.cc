@@ -3763,4 +3763,70 @@ TEST(GgmlLowerTest, ForwardInterleavedRopeLowersToExistingNativeMultiConstructor
   EXPECT_EQ(native->op_params[15], 0);
 }
 
+TEST(GgmlLowerTest, WeightLeafByteSizeMismatchRefusedAtBind) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  const auto registry = PlanningRegistry();
+
+  auto make_graph = [](Encoding weight_enc) {
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto w = b.Weight(
+        {.encoding = weight_enc, .layout = Layout::kGgmlBlocks, .shape = ir::ShapeOf({128, 64})},
+        {.component = 1, .role = 0});
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({128, 1})));
+    b.Output(b.MatMul(w, x));
+    return std::pair{w, std::move(b).Finish()};
+  };
+
+  auto [w_id, planned_graph] = make_graph(Encoding::kQ4_0);
+  ASSERT_TRUE(planned_graph) << planned_graph.error().detail;
+  auto plan = pl::Plan(planned_graph->Clone(), registry, Gb10(), pl::Policy{});
+  ASSERT_TRUE(plan) << plan.error().detail;
+
+  // Baseline succeeds when primitive graph and planned graph agree on weight extent.
+  const std::array weights{co::StepWeight{.tensor = w_id,
+                                          .ref = {.component = 1, .role = 0},
+                                          .parts = {{"w", llmp::format::PartRole::kData}}}};
+  const co::GraphBuildIO ok_io{*planned_graph, planned_graph->inputs(), planned_graph->outputs(),
+                               weights};
+  auto ok_lowered = kg::LowerStep(kn::LowerInput(*plan, ok_io, {}), registry, Device());
+  ASSERT_TRUE(ok_lowered) << ok_lowered.error().detail;
+
+  // 1. Mismatched primitive weight format extent (kPq2_0 34B/128 vs kQ4_0 36B/128) is refused at
+  // Bind.
+  auto [bad_w_id, mismatched_graph] = make_graph(Encoding::kPq2_0);
+  ASSERT_TRUE(mismatched_graph) << mismatched_graph.error().detail;
+  ASSERT_EQ(bad_w_id, w_id);
+  const co::GraphBuildIO bad_io{*mismatched_graph, mismatched_graph->inputs(),
+                                mismatched_graph->outputs(), weights};
+  auto bad_lowered = kg::LowerStep(kn::LowerInput(*plan, bad_io, {}), registry, Device());
+  ASSERT_FALSE(bad_lowered.has_value());
+  EXPECT_NE(bad_lowered.error().detail.find(
+                "a weight leaf's bound GGML byte size disagrees with its readable extent"),
+            std::string::npos)
+      << bad_lowered.error().detail;
+
+  // 2. Expert-array weight whose bound expert_part bytes are smaller than ggml_nbytes(t) is
+  // refused.
+  const std::array expert_weights{
+      co::StepWeight{.tensor = w_id,
+                     .ref = {.component = 1, .role = 0, .expert_array = true},
+                     .parts = {{"w", llmp::format::PartRole::kData}}}};
+  const co::GraphBuildIO expert_io{*planned_graph, planned_graph->inputs(),
+                                   planned_graph->outputs(), expert_weights};
+  kn::Addresses short_expert_addresses{};
+  short_expert_addresses.expert_part =
+      [](std::uint16_t, std::string_view) -> std::optional<kn::ExpertPartBinding> {
+    return kn::ExpertPartBinding{.address = 0x10000, .bytes = 16, .pitch = 0, .format = {}};
+  };
+  auto short_expert =
+      kg::LowerStep(kn::LowerInput(*plan, expert_io, short_expert_addresses), registry, Device());
+  ASSERT_FALSE(short_expert.has_value());
+  EXPECT_NE(short_expert.error().detail.find(
+                "an expert weight's bound bytes are smaller than ggml_nbytes"),
+            std::string::npos)
+      << short_expert.error().detail;
+}
+
 }  // namespace

@@ -20,6 +20,7 @@
 
 #include "base/bytes.h"
 #include "base/check.h"
+#include "providers/device_runtime.h"
 
 namespace llmp::kernels::ggml {
 namespace {
@@ -114,6 +115,9 @@ std::expected<std::unique_ptr<CublasHandle>, KernelFailure> CublasHandle::Create
   CUcontext owner = nullptr;
   if (cuCtxGetCurrent(&owner) != CUDA_SUCCESS || owner == nullptr) {
     return Rejected("no CUDA context is current after taking the stream");
+  }
+  if (!providers::GuardBlockingDriverCall().ok()) {
+    return Rejected("cublasCreate in submit region");
   }
   cublasHandle_t handle = nullptr;
   if (const cublasStatus_t status = cublasCreate(&handle); status != CUBLAS_STATUS_SUCCESS) {

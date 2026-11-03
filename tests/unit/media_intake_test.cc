@@ -151,5 +151,149 @@ TEST(MediaBaseTest, ReadSafetensorsFileHeaderValidatesOffsetsAndBounds) {
   EXPECT_EQ(w->expected_bytes, 24U);
 }
 
+TEST(MediaBaseTest, InspectAudioHeaderAcceptsSmallWavFlacOggMp3AndEnforcesMaxDuration) {
+  // 1. 44-byte WAV header (< 64 bytes) with 0 samples must be accepted (A1).
+  const std::vector<float> empty_pcm;
+  const auto wav_44 = base::EncodeWavPcm16(empty_pcm, 16000, 1);
+  ASSERT_TRUE(wav_44.has_value());
+  ASSERT_EQ(wav_44->size(), 44U);
+  const auto wav_hdr =
+      base::InspectAudioHeader(*wav_44, /*max_bytes=*/0, /*max_duration_seconds=*/10.0);
+  ASSERT_TRUE(wav_hdr.has_value()) << ErrorOrEmpty(wav_hdr);
+  EXPECT_EQ(wav_hdr->format, "wav");
+  EXPECT_EQ(wav_hdr->sample_rate, 16000U);
+  EXPECT_DOUBLE_EQ(wav_hdr->duration_seconds(), 0.0);
+
+  // WAV exceeding max_duration_seconds is rejected (A1).
+  const std::vector<float> pcm_2s(32000, 0.0f);
+  const auto wav_2s = base::EncodeWavPcm16(pcm_2s, 16000, 1);
+  ASSERT_TRUE(wav_2s.has_value());
+  EXPECT_FALSE(base::InspectAudioHeader(*wav_2s, 0, /*max_duration_seconds=*/1.0).has_value());
+  EXPECT_TRUE(base::InspectAudioHeader(*wav_2s, 0, /*max_duration_seconds=*/3.0).has_value());
+
+  // 2. FLAC STREAMINFO header (42 bytes < 64 bytes): 48kHz, 2 channels, 16 bps, 96000 samples
+  // (2.0s)
+  std::vector<std::uint8_t> flac(42, 0);
+  flac[0] = 'f';
+  flac[1] = 'L';
+  flac[2] = 'a';
+  flac[3] = 'C';
+  flac[4] = 0x80;  // last-metadata-block + STREAMINFO (0)
+  flac[7] = 34;    // length = 34
+  // 20-bit sample_rate = 48000 (0x0BB80), 3-bit channels-1 = 1, 5-bit bps-1 = 15 (0x0F),
+  // 36-bit total_samples = 96000 (0x000017700)
+  // packed64 = (48000ULL << 44) | (1ULL << 41) | (15ULL << 36) | 96000ULL
+  const std::uint64_t packed = (48000ULL << 44U) | (1ULL << 41U) | (15ULL << 36U) | 96000ULL;
+  for (std::size_t i = 0; i < 8; ++i) {
+    flac[18 + i] = static_cast<std::uint8_t>((packed >> ((7U - i) * 8U)) & 0xFFU);
+  }
+  const auto flac_hdr = base::InspectAudioHeader(flac, 0, 5.0);
+  ASSERT_TRUE(flac_hdr.has_value()) << ErrorOrEmpty(flac_hdr);
+  EXPECT_EQ(flac_hdr->format, "flac");
+  EXPECT_EQ(flac_hdr->sample_rate, 48000U);
+  EXPECT_EQ(flac_hdr->channels, 2U);
+  EXPECT_NEAR(flac_hdr->duration_seconds(), 2.0, 1e-4);
+  EXPECT_FALSE(base::InspectAudioHeader(flac, 0, 1.0).has_value());
+
+  // 3. OGG Opus header (< 64 bytes: 47 bytes) with granule_pos = 48000 (1.0s at 48kHz)
+  std::vector<std::uint8_t> ogg(47, 0);
+  ogg[0] = 'O';
+  ogg[1] = 'g';
+  ogg[2] = 'g';
+  ogg[3] = 'S';
+  // granule_pos at bytes 6..13 = 48000
+  ogg[6] = 0x80;
+  ogg[7] = 0xBB;
+  ogg[26] = 1;   // 1 segment
+  ogg[27] = 19;  // 19-byte OpusHead packet
+  const std::string opus_id = "OpusHead";
+  std::copy(opus_id.begin(), opus_id.end(), ogg.begin() + 28);
+  ogg[36] = 1;  // version 1
+  ogg[37] = 2;  // 2 channels
+  const auto ogg_hdr = base::InspectAudioHeader(ogg, 0, 2.0);
+  ASSERT_TRUE(ogg_hdr.has_value()) << ErrorOrEmpty(ogg_hdr);
+  EXPECT_EQ(ogg_hdr->format, "ogg");
+  EXPECT_EQ(ogg_hdr->sample_rate, 48000U);
+  EXPECT_EQ(ogg_hdr->channels, 2U);
+  EXPECT_NEAR(ogg_hdr->duration_seconds(), 1.0, 1e-4);
+  EXPECT_FALSE(base::InspectAudioHeader(ogg, 0, 0.5).has_value());
+
+  // 4. MP3 frame header (< 64 bytes: 32 bytes): MPEG1 Layer 3, 128 kbps (index 9), 44100 Hz (index
+  // 0)
+  std::vector<std::uint8_t> mp3(32, 0);
+  mp3[0] = 0xFF;
+  mp3[1] = 0xFB;  // sync + MPEG1 + Layer3 + no CRC
+  mp3[2] = 0x90;  // bitrate_idx = 9 (128 kbps), sr_idx = 0 (44100 Hz)
+  mp3[3] = 0x00;  // stereo
+  const auto mp3_hdr = base::InspectAudioHeader(mp3, 0, 1.0);
+  ASSERT_TRUE(mp3_hdr.has_value()) << ErrorOrEmpty(mp3_hdr);
+  EXPECT_EQ(mp3_hdr->format, "mp3");
+  EXPECT_EQ(mp3_hdr->sample_rate, 44100U);
+  EXPECT_EQ(mp3_hdr->channels, 2U);
+}
+
+TEST(MediaBaseTest, WavAndMp4ParsersRejectNonPcmDeepRecursionAndCorruptTables) {
+  // 1. Non-PCM WAV (audio_format = 6, A-law) is rejected by ParseWavSummary / InspectWavHeader
+  // (A3).
+  const std::vector<float> samples(160, 0.0f);
+  auto wav = base::EncodeWavPcm16(samples, 16000, 1);
+  ASSERT_TRUE(wav.has_value());
+  (*wav)[20] = 6;  // audio_format = 6 (ALAW)
+  (*wav)[21] = 0;
+  EXPECT_FALSE(base::ParseWavSummary(*wav).has_value());
+
+  // 2. MP4 box recursion depth > 16 is rejected cleanly without stack overflow (A3).
+  std::vector<std::uint8_t> deep_mp4(8, 0);
+  deep_mp4[3] = 8;
+  deep_mp4[4] = 'f';
+  deep_mp4[5] = 'r';
+  deep_mp4[6] = 'e';
+  deep_mp4[7] = 'e';
+  for (int depth = 0; depth < 18; ++depth) {
+    const std::uint32_t box_size = static_cast<std::uint32_t>(8 + deep_mp4.size());
+    std::vector<std::uint8_t> outer(8);
+    outer[0] = static_cast<std::uint8_t>((box_size >> 24) & 0xFFU);
+    outer[1] = static_cast<std::uint8_t>((box_size >> 16) & 0xFFU);
+    outer[2] = static_cast<std::uint8_t>((box_size >> 8) & 0xFFU);
+    outer[3] = static_cast<std::uint8_t>(box_size & 0xFFU);
+    outer[4] = 'm';
+    outer[5] = 'o';
+    outer[6] = 'o';
+    outer[7] = 'v';
+    outer.insert(outer.end(), deep_mp4.begin(), deep_mp4.end());
+    deep_mp4 = std::move(outer);
+  }
+  const auto deep_res = base::ParseMp4Summary(deep_mp4);
+  ASSERT_FALSE(deep_res.has_value());
+  EXPECT_NE(deep_res.error().find("nesting depth"), std::string::npos);
+
+  // 3. MP4 with negative sample_delta in stts is rejected (A3).
+  std::vector<std::uint8_t> bad_stts = {
+      0x00, 0x00, 0x00, 0x20, 'm', 'o', 'o',  'v',  0x00, 0x00,
+      0x00, 0x18, 's',  't',  't', 's', 0x00, 0x00, 0x00, 0x00,  // version/flags
+      0x00, 0x00, 0x00, 0x01,                                    // entry_count = 1
+      0x00, 0x00, 0x00, 0x05,                                    // sample_count = 5
+      0xFF, 0xFF, 0xFF, 0xFF,                                    // sample_delta = -1 (0xFFFFFFFF)
+  };
+  const auto stts_res = base::ParseMp4Summary(bad_stts);
+  ASSERT_FALSE(stts_res.has_value());
+  EXPECT_NE(stts_res.error().find("stts"), std::string::npos);
+
+  // 4. Peak decode byte estimators guard against integer overflow (V2-M3).
+  base::PngHeaderInfo huge_png{
+      .format = "png", .width = 0xFFFFFFFFU, .height = 0xFFFFFFFFU, .channels = 4};
+  EXPECT_FALSE(base::EstimatePngDecodePeakBytes(huge_png).has_value());
+  base::PngHeaderInfo valid_png{.format = "png", .width = 100, .height = 200, .channels = 3};
+  EXPECT_TRUE(base::EstimatePngDecodePeakBytes(valid_png).has_value());
+
+  base::WavHeaderInfo huge_wav{
+      .sample_rate = 48000,
+      .channels = 2,
+      .bits_per_sample = 16,
+      .data_bytes = std::numeric_limits<std::uint64_t>::max(),
+  };
+  EXPECT_FALSE(base::EstimateWavDecodePeakBytes(huge_wav).has_value());
+}
+
 }  // namespace
 }  // namespace llmp::chat

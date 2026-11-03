@@ -140,13 +140,10 @@ std::uint64_t Server::TurnCheckpointBytes(bool held_only) {
           checkpoints += bytes;
         }
       }
-      if (!held_only || l.shared_prefix_capture_bytes() != 0 ||
-          l.shared_prefix_transfers_active()) {
-        const auto sp_bytes = l.shared_prefix_checkpoint_bytes();
-        if (sp_bytes > std::numeric_limits<std::uint64_t>::max() - checkpoints)
-          return std::numeric_limits<std::uint64_t>::max();
-        checkpoints += sp_bytes;
-      }
+      const auto sp_bytes = l.shared_prefix_checkpoint_bytes(held_only);
+      if (sp_bytes > std::numeric_limits<std::uint64_t>::max() - checkpoints)
+        return std::numeric_limits<std::uint64_t>::max();
+      checkpoints += sp_bytes;
     }
   }
   return checkpoints;

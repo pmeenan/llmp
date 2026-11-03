@@ -34,20 +34,20 @@ bool Backed(const ggml_tensor* t) {
 
 bool Dsv4QHeadLegacy(std::uint64_t width, std::uint64_t heads, std::uint64_t rows,
                      const Dsv4QHeadParams& p) {
-  constexpr std::uint64_t kLegacyBlockThreads = 256;
-  constexpr std::uint64_t kLegacyElementsPerThread = 2;
-  constexpr std::uint64_t kLegacyWidth = kLegacyBlockThreads * kLegacyElementsPerThread;
-  constexpr std::uint32_t kLegacyRotary = 64;
-  return width % kLegacyBlockThreads == 0 && width == kLegacyWidth && heads == 64 && rows >= 16 &&
-         rows <= 8192 && p.dims == kLegacyRotary && std::uint64_t{p.offset} + p.dims == width;
+  const std::uint64_t offset =
+      p.offset == UINT32_MAX && width >= p.dims ? width - p.dims : std::uint64_t{p.offset};
+  return width == 512 && heads > 0 && rows > 0 && p.dims > 0 && (p.dims % 2) == 0 &&
+         offset <= width - p.dims;
 }
 
 bool Dsv4QHeadShape(std::uint64_t width, std::uint64_t heads, std::uint64_t rows,
                     const Dsv4QHeadParams& p) {
   constexpr std::uint64_t max = INT64_MAX / sizeof(float);
+  const std::uint64_t offset =
+      p.offset == UINT32_MAX && width >= p.dims ? width - p.dims : std::uint64_t{p.offset};
   if (width == 0 || heads == 0 || rows == 0 || width > max / heads || width * heads > max / rows ||
-      p.dims == 0 || p.dims > INT32_MAX || p.dims % 2 != 0 || p.offset % 2 != 0 ||
-      std::uint64_t{p.offset} + p.dims != width)
+      p.dims == 0 || p.dims > INT32_MAX || p.dims % 2 != 0 || offset % 2 != 0 ||
+      offset + p.dims != width)
     return false;
   if (!std::isfinite(p.eps) || p.eps < 0 || p.original_context < 0 || !std::isfinite(p.base) ||
       p.base <= 0 || !std::isfinite(p.scale) || p.scale <= 0 || !std::isfinite(p.extension) ||

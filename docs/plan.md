@@ -2337,18 +2337,21 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       - a 2-bit Ternary Bonsai.
 
       Which 2-bit build is settled at M3.5's start: Bonsai-27B Q1_0
-      (with its Q4_1 DSpark drafter) passes `ReadGguf` -> `Normalize` ->
-      `ValidateSpec` -> `StageLayout` -> `BuildStep`, and Ternary-Bonsai-27B Q2_0
-      passes `ReadGguf` (with `Normalize` and real-weight reference comparisons
-      open), while rotated Hadamard checkpoints
-      (`Ternary-Bonsai-2-27B-PQ2_0`, `PTQ1_0`, `Ternary-Bonsai-27B-PQ2_0`)
+      (with its Q4_1 DSpark drafter), Ternary-Bonsai-27B Q2_0 (type 42
+      disambiguated to `kPq2_0`), and Ternary-Bonsai-27B PQ2_0 (type 142
+      `kPq2_0`, unrotated, no `prism.hadamard.*` metadata) pass
+      `ReadGguf` -> `Normalize` -> `ValidateSpec` -> `StageLayout` ->
+      `BuildStep` (with real-weight reference comparisons open), while the two
+      rotated Hadamard Bonsai-2 checkpoints carrying `prism.hadamard.*` metadata
+      (`Ternary-Bonsai-2-27B-PQ2_0`, `Ternary-Bonsai-2-27B-PTQ1_0`)
       are explicitly detected and refused with `Rule::kUnsupported` ("rotated
       Hadamard Bonsai weights are unsupported") to prevent silent garbage
       ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)).
 - [ ] **EXL3 optimization** (the owner's particular interest; *in progress:
       24-instance integer rate coverage, `mul1` K=1..3 half-bit rates, 18-checkpoint
-      normalization, and initial `kMatMulId` routed MoE landed; GPU row-invariant
-      linear and grouped MoE speed comparisons against ExLlamaV3 and TensorFold on GB10
+      normalization, row-invariant `1..128` row `DefaultGemmPlan` packed GEMM, and
+      initial `kMatMulId` routed MoE landed; grouped MoE and row-invariant linear
+      speed comparisons against ExLlamaV3 and TensorFold on GB10
       remain open*): the
       trellis-encoded quants across their codebooks, bitrates and
       per-layer mixed widths, dense and MoE (grouped mixed-width routed
@@ -2369,9 +2372,9 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       (creator-reported). Its prefill is untuned (decode kernels in 64-row
       chunks), and mcg and 3inst are verified on partial packs only.
       Measure it against ExLlamaV3 and us, then adopt what transfers
-      (D-091). Completed across Spike 12 ([24-instance integer rate coverage across `3inst`, `mcg`, `mul1`](experiments/m35-exl3-integer-complete/README.md)),
+      (D-091). In progress across Spike 12 ([24-instance integer rate coverage across `3inst`, `mcg`, `mul1`](experiments/m35-exl3-integer-complete/README.md)),
       Spike 55 ([half-bit trellis, MoE multi-part normalization and 18-checkpoint qualification](experiments/m35-exl3-moe-and-checkpoint-qualification/README.md)),
-      and Spike 58 ([row-invariant 1–128 row dense linear, coalesced low-bit word schedule, general `exl3.reconstruct_cublas` tuning across codebooks/rates (`E5`), and GPU `ir::Op::kMatMulId` grouped routed MoE (`exl3.device.moe.matmul_id`, `LaunchContext::RoutedGemm`, `LaunchPrepareRoutedLinear`, measured at `349.78 us` / `48.34 GB/s` / `0.192 TFLOPS` on `spark` GB10 `sm_121` at `K=1024, N=1024, E=16, U=4, T=8`, 4-bit MCG)](experiments/m35-exl3-row-invariant-and-grouped-moe/README.md)).
+      and Spike 58 ([row-invariant 1–128 row dense linear, coalesced low-bit word schedule, `ReconstructionTuning` on `kMcg` with packed GEMM priority preserved on unmeasured shapes (`E5`), and GPU `ir::Op::kMatMulId` routed MoE (`exl3.device.moe.matmul_id`, `LaunchContext::RoutedGemm`, `LaunchPrepareRoutedLinear`, measured at `349.78 us` / `48.34 GB/s` / `0.192 TFLOPS` on `spark` GB10 `sm_121` at `K=1024, N=1024, E=16, U=4, T=8`, 4-bit MCG)](experiments/m35-exl3-row-invariant-and-grouped-moe/README.md)).
 - [ ] **Multimodal file inputs** (D-101, moved from M10 by the owner,
       2026-10-02; *component encoders and chat media header/budget intake complete;
       live encoder-embedding injection into `Llm` prefill steps remains open under `C8`*): images (several per request), video files and audio

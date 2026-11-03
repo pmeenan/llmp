@@ -39,6 +39,7 @@
 
 #include "components/component.h"
 #include "components/step.h"
+#include "execution/format_coverage.h"
 #include "execution/registry.h"
 #include "format/encoding.h"
 #include "format/layout.h"
@@ -61,8 +62,11 @@
 #include "kernels/exl3/implementations.h"
 #endif
 #include "kernels/ggml/capabilities.h"
+#include "kernels/ggml/fattn_owner_common.h"
+#include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/lower.h"
 #include "kernels/ggml/plan_step.h"
+#include "kernels/ggml/qhead.h"
 #include "kernels/reference/decode.h"
 #include "kernels/reference/decode_exl3.h"
 #include "kernels/reference/exec.h"
@@ -212,15 +216,18 @@ TEST(M35FormatQualificationTest, Group1GgufQuantFormatsCoveringSet) {
       traits->to_float(data.data(), expected.data(), static_cast<std::int64_t>(kK * kN));
     } else {
       ASSERT_EQ(enc, Encoding::kPq2_0);
-      const std::size_t num_blocks = (kK * kN) / 128U;
+      ASSERT_EQ(info.block_elements, 128U);
+      ASSERT_EQ(info.block_bytes, 34U);
+      const std::size_t num_blocks = (kK * kN) / info.block_elements;
       for (std::size_t b = 0; b < num_blocks; ++b) {
         std::uint16_t d_bits = 0;
-        std::memcpy(&d_bits, data.data() + b * 34U, 2);
+        std::memcpy(&d_bits, data.data() + b * info.block_bytes, 2);
         const float d = ref::F16ToF32(d_bits);
-        for (std::size_t j = 0; j < 128U; ++j) {
-          const std::uint8_t byte_val = static_cast<std::uint8_t>(data[b * 34U + 2U + (j / 4U)]);
+        for (std::size_t j = 0; j < info.block_elements; ++j) {
+          const std::uint8_t byte_val =
+              static_cast<std::uint8_t>(data[b * info.block_bytes + 2U + (j / 4U)]);
           const std::uint8_t q = (byte_val >> ((j % 4U) * 2U)) & 0x03U;
-          expected[b * 128U + j] = (static_cast<float>(q) - 1.0f) * d;
+          expected[b * info.block_elements + j] = (static_cast<float>(q) - 1.0f) * d;
         }
       }
     }
@@ -241,7 +248,7 @@ TEST(M35FormatQualificationTest, Group1GgufQuantFormatsCoveringSet) {
 
     // Verify Registry::Candidates capability query across rows = 1 and rows = 64
     static const ex::Registry registry = QualificationRegistry();
-    ExpectMatMulCandidates(registry, f);
+    ExpectMatMulCandidates(registry, f, /*require_cuda_module=*/enc == Encoding::kPq2_0);
   }
 }
 
@@ -840,10 +847,8 @@ TEST(M35FormatQualificationTest, Group5Exl3TrellisFormats) {
     }
   }
 
-  // Half-bit rates (1.5, 2.5, 3.5 compiled on GPU; 4.5 CPU reference decode only) with mul1
-  // codebook
-  for (const std::uint8_t int_bits :
-       {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{3}, std::uint8_t{4}}) {
+  // Half-bit rates (1.5, 2.5, 3.5 compiled on GPU) with mul1 codebook
+  for (const std::uint8_t int_bits : {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{3}}) {
     SCOPED_TRACE(std::format("EXL3 half-bit {}.5", int_bits));
     TensorFormat f{.encoding = Encoding::kExl3Trellis, .layout = Layout::kExl3Tiles};
     f.shape = {.ne = {kK, kN, 1, 1}, .rank = 2};
@@ -853,38 +858,34 @@ TEST(M35FormatQualificationTest, Group5Exl3TrellisFormats) {
 
     ASSERT_TRUE(format::Validate(f).has_value());
     EXPECT_TRUE(ref::CanDecodeOnCpu(f));
-    if (int_bits <= 3) {
-      ExpectMatMulCandidates(registry, f, true);
-    } else {
-      ex::OperandFormat op_weight{.operand = 0,
-                                  .encoding = f.encoding,
-                                  .layout = f.layout,
-                                  .params = f.params,
-                                  .ne = {kK, kN, 1, 1}};
-      ex::OperandFormat op_act{
-          .operand = 1, .encoding = Encoding::kF16, .layout = Layout::kDense, .ne = {kK, 1, 1, 1}};
-      ex::OperandFormat op_out{.operand = ex::kOutputOperand,
-                               .encoding = Encoding::kF32,
-                               .layout = Layout::kDense,
-                               .ne = {kN, 1, 1, 1}};
-      std::array<ex::OperandFormat, 3> operands = {op_weight, op_act, op_out};
-      ex::CapabilityQuery q{
-          .op = ir::OpKey{.op = ir::Op::kMatMul},
-          .operands = operands,
-          .rows = 1,
-          .k = kK,
-          .n = kN,
-          .arch = 121,
-          .features = ex::kBf16Mma,
-      };
-      EXPECT_TRUE(ex::Candidates(registry, q).empty());
-    }
+    ExpectMatMulCandidates(registry, f, true);
 
     auto extents = format::PartsOf(f);
     ASSERT_TRUE(extents.has_value());
 
     auto codes = SafeBytes((*extents)[0].bytes, 80 + int_bits);
     VerifyExl3AgainstSignFlipAndMatMul(f, codes, 4U);
+  }
+
+  // Uncompiled half-bit rates (e.g., 4.5 bpw) and non-mul1 codebooks are rejected by
+  // format::Validate
+  {
+    TensorFormat bad_rate{.encoding = Encoding::kExl3Trellis, .layout = Layout::kExl3Tiles};
+    bad_rate.shape = {.ne = {kK, kN, 1, 1}, .rank = 2};
+    bad_rate.params.k_bits = 4;
+    bad_rate.params.half_bit = true;
+    bad_rate.params.codebook = format::Codebook::kMul1;
+    EXPECT_FALSE(format::Validate(bad_rate).has_value());
+    EXPECT_FALSE(ref::CanDecodeOnCpu(bad_rate));
+  }
+  for (const auto bad_cb : {format::Codebook::k3Inst, format::Codebook::kMcg}) {
+    TensorFormat bad_codebook{.encoding = Encoding::kExl3Trellis, .layout = Layout::kExl3Tiles};
+    bad_codebook.shape = {.ne = {kK, kN, 1, 1}, .rank = 2};
+    bad_codebook.params.k_bits = 2;
+    bad_codebook.params.half_bit = true;
+    bad_codebook.params.codebook = bad_cb;
+    EXPECT_FALSE(format::Validate(bad_codebook).has_value());
+    EXPECT_FALSE(ref::CanDecodeOnCpu(bad_codebook));
   }
 }
 
@@ -2763,6 +2764,137 @@ TEST(M35ReferenceOutputComparisonTest, MuseGlimmerGgufNormalRopeVsSafetensorsNeo
   EXPECT_TRUE(differs) << "Normal vs NEOX RoPE should produce distinct attention scores";
 }
 
+TEST(M35FormatQualificationTest, FormatTableGgmlBlockTraitsMatchUpstreamGgml) {
+  std::size_t checked = 0;
+  for (const auto& info : format::Encodings()) {
+    if (!info.ggml.has_value()) continue;
+    SCOPED_TRACE(info.name);
+    const auto gtype = static_cast<ggml_type>(info.ggml->type);
+    EXPECT_EQ(info.ggml->block_elements, static_cast<std::uint32_t>(ggml_blck_size(gtype)));
+    EXPECT_EQ(info.ggml->block_bytes, static_cast<std::uint32_t>(ggml_type_size(gtype)));
+    ++checked;
+  }
+  EXPECT_GT(checked, 0U);
+}
+
+TEST(M35KernelQualificationTest, FlashAttnOwnerCommonRefusesUncompiledCellsOver512) {
+  kg::OwnerCommonShape s{
+      .head = 128,
+      .kd = 128,
+      .vd = 128,
+      .cells = 512,
+      .rows = 1,
+      .q_heads = 8,
+      .heads = 8,
+      .kv_heads = 4,
+      .owners = 2,
+      .cohort = 2,
+      .offset = 0,
+      .scale = 1.0F,
+      .softcap = 0.0F,
+      .bounded_roots = false,
+      .mma_compiled = false,
+  };
+  EXPECT_TRUE(kg::CheckOwnerCommonShape(s).has_value());
+
+  s.cells = 513;
+  auto refused_513 = kg::CheckOwnerCommonShape(s);
+  ASSERT_FALSE(refused_513.has_value());
+  EXPECT_EQ(refused_513.error().error, kg::KernelError::kRejected);
+
+  s.cells = 768;
+  auto refused_768 = kg::CheckOwnerCommonShape(s);
+  ASSERT_FALSE(refused_768.has_value());
+  EXPECT_EQ(refused_768.error().error, kg::KernelError::kRejected);
+}
+
+TEST(M35KernelQualificationTest,
+     QHeadShapeChecksAlgorithmicConstraintsWithoutHardcodedModelGeometry) {
+  const kg::Dsv4QHeadParams params{
+      .eps = 1e-6F,
+      .original_context = 4096,
+      .base = 10000.0F,
+      .scale = 1.0F,
+      .extension = 0.0F,
+      .attention = 1.0F,
+      .beta_fast = 32.0F,
+      .beta_slow = 1.0F,
+      .dims = 32,
+      .offset = 480,
+  };
+  // Non-DSv4 head count (16), single row (1), dims = 32:
+  EXPECT_TRUE(kg::Dsv4QHeadShape(512, 16, 1, params));
+  EXPECT_TRUE(kg::Dsv4QHeadLegacy(512, 16, 1, params));
+  EXPECT_TRUE(kg::Dsv4QHeadShape(512, 32, 16384, params));
+  EXPECT_TRUE(kg::Dsv4QHeadLegacy(512, 32, 16384, params));
+  // Algorithmic constraint violations:
+  EXPECT_FALSE(kg::Dsv4QHeadLegacy(256, 16, 1, params));
+  EXPECT_FALSE(kg::Dsv4QHeadShape(512, 0, 1, params));
+  EXPECT_FALSE(kg::Dsv4QHeadLegacy(512, 0, 1, params));
+  EXPECT_FALSE(kg::Dsv4QHeadShape(512, 16, 0, params));
+  EXPECT_FALSE(kg::Dsv4QHeadLegacy(512, 16, 0, params));
+}
+
+TEST(M35FormatQualificationTest,
+     FormatCoverageReportsOnlyRegisteredCapabilitiesWithoutSyntheticSpecialCases) {
+  // Register a custom BF16 and MXFP8 attention & cache-store implementation and verify
+  // FormatCoverage queries the registry rather than hardcoding empty strings for BF16/MXFP8.
+  static constexpr std::array<Encoding, 1> kF32Enc = {Encoding::kF32};
+  static constexpr std::array<Encoding, 1> kF16Enc = {Encoding::kF16};
+  static constexpr std::array<Encoding, 1> kI32Enc = {Encoding::kI32};
+  static constexpr std::array<Encoding, 2> kBf16Mxfp8Enc = {Encoding::kBF16, Encoding::kMxfp8};
+  static constexpr std::array<Layout, 1> kDenseLay = {Layout::kDense};
+  static constexpr std::array<Layout, 2> kStateLay = {Layout::kDense, Layout::kSplit};
+
+  static constexpr std::array<ex::OperandRule, 5> kCustomAttnRules = {{
+      {.operand = 0, .encodings = kF32Enc, .layouts = kDenseLay},
+      {.operand = 1, .encodings = kBf16Mxfp8Enc, .layouts = kStateLay},
+      {.operand = 2, .encodings = kBf16Mxfp8Enc, .layouts = kStateLay},
+      {.operand = 3, .encodings = kF16Enc, .layouts = kDenseLay},
+      {.operand = ex::kOutputOperand, .encodings = kF32Enc, .layouts = kDenseLay},
+  }};
+  static constexpr std::array<ex::OperandRule, 3> kCustomStoreRules = {{
+      {.operand = 0, .encodings = kBf16Mxfp8Enc, .layouts = kStateLay},
+      {.operand = 1, .encodings = kF32Enc, .layouts = kDenseLay},
+      {.operand = 2, .encodings = kI32Enc, .layouts = kDenseLay},
+  }};
+  const ex::Capability custom_attn_cap{
+      .op = ir::Primitive(ir::Op::kAttention),
+      .operands = kCustomAttnRules,
+      .rung = ex::Rung::kNative,
+  };
+  const ex::Capability custom_store_cap{
+      .op = ir::Primitive(ir::Op::kCacheStore),
+      .operands = kCustomStoreRules,
+      .rung = ex::Rung::kNative,
+      .row_invariant = true,
+  };
+  const auto reg =
+      ex::Registry::Create({ex::Implementation{.name = "test.attn.custom",
+                                               .operation = ir::Primitive(ir::Op::kAttention),
+                                               .source = "test",
+                                               .revision = "1",
+                                               .build = "test",
+                                               .variant = "custom",
+                                               .capability = custom_attn_cap},
+                            ex::Implementation{.name = "test.store.custom",
+                                               .operation = ir::Primitive(ir::Op::kCacheStore),
+                                               .source = "test",
+                                               .revision = "1",
+                                               .build = "test",
+                                               .variant = "custom",
+                                               .capability = custom_store_cap}})
+          .value();
+  const auto rows = ex::FormatCoverage(reg, 121, 0);
+  for (const auto& r : rows) {
+    if (r.role != ex::CoverageRole::kState) continue;
+    if (r.format.encoding == Encoding::kBF16 || r.format.encoding == Encoding::kMxfp8) {
+      EXPECT_EQ(r.decode_impl, "test.attn.custom");
+      EXPECT_EQ(r.prefill_impl, "test.store.custom");
+    }
+  }
+}
+
 #if defined(LLMP_HAS_CUDA_KERNEL_MODULES)
 TEST(M35GpuTest, BonsaiPq2GpuDecodeAndMatMulSpeedAndAccuracy) {
   int device_count = 0;
@@ -2781,36 +2913,21 @@ TEST(M35GpuTest, BonsaiPq2GpuDecodeAndMatMulSpeedAndAccuracy) {
   ASSERT_TRUE(format::Validate(f).has_value());
   ASSERT_EQ(kernels::decode::DecoderOf(f), kernels::decode::DecoderId::kPq2_0Blocks);
 
-  // If real Ternary-Bonsai-27B-PQ2_0.gguf is available on /mnt/llm, read blk.0.attn_qkv.weight;
-  // otherwise generate deterministic Ternary-Bonsai {-1, 0, +1}*d blocks.
+  // Read real Ternary-Bonsai-27B-PQ2_0.gguf blk.0.attn_qkv.weight from /mnt/llm.
   std::vector<std::byte> host_w(kTotalBytes);
   const std::filesystem::path real_path =
       "/mnt/llm/checkpoints/hf/prism-ml/"
       "Ternary-Bonsai-27B-gguf@86e89f34c93201c3dfd5e5880fedb0022fc7e34d/"
       "Ternary-Bonsai-27B-PQ2_0.gguf";
-  if (std::filesystem::exists(real_path)) {
-    auto cp = import::ReadGguf(real_path);
-    ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
-    const import::Tensor* qkv = cp->FindTensor("blk.0.attn_qkv.weight");
-    ASSERT_NE(qkv, nullptr);
-    ASSERT_EQ(qkv->format.encoding, Encoding::kPq2_0);
-    ASSERT_EQ(qkv->format.shape.ne[0], kK);
-    ASSERT_EQ(qkv->format.shape.ne[1], kN);
-    ASSERT_TRUE(cp->Read(qkv->extent, 0, host_w).has_value());
-  } else {
-    host_w = SafeBytes(kTotalBytes, 91);
-    const std::size_t n_blocks = kTotalBytes / 34U;
-    for (std::size_t b = 0; b < n_blocks; ++b) {
-      for (std::size_t j = 0; j < 32U; ++j) {
-        const std::uint8_t v = static_cast<std::uint8_t>(host_w[b * 34U + 2U + j]);
-        std::uint8_t masked = 0;
-        for (unsigned s = 0; s < 4U; ++s) {
-          masked |= static_cast<std::uint8_t>((((v >> (s * 2U)) & 0x03U) % 3U) << (s * 2U));
-        }
-        host_w[b * 34U + 2U + j] = static_cast<std::byte>(masked);
-      }
-    }
-  }
+  ASSERT_TRUE(std::filesystem::exists(real_path)) << "Missing real Bonsai GGUF: " << real_path;
+  auto cp = import::ReadGguf(real_path);
+  ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+  const import::Tensor* qkv = cp->FindTensor("blk.0.attn_qkv.weight");
+  ASSERT_NE(qkv, nullptr);
+  ASSERT_EQ(qkv->format.encoding, Encoding::kPq2_0);
+  ASSERT_EQ(qkv->format.shape.ne[0], kK);
+  ASSERT_EQ(qkv->format.shape.ne[1], kN);
+  ASSERT_TRUE(cp->Read(qkv->extent, 0, host_w).has_value());
 
   std::vector<float> host_x(64U * kK);
   for (std::size_t i = 0; i < host_x.size(); ++i) {
@@ -2929,6 +3046,19 @@ TEST(M35GpuTest, BonsaiPq2GpuDecodeAndMatMulSpeedAndAccuracy) {
   const double mat_us = (static_cast<double>(mat_ms) * 1000.0) / kIters;
   const double mat_tflops =
       (2.0 * static_cast<double>(kK) * static_cast<double>(kN) * 64.0 / 1e12) / (mat_us * 1e-6);
+
+  // Verify RunMatrix (rows = 64 MMA) output accuracy against CPU reference across all 64 rows
+  std::vector<float> gpu_y64(64U * kN);
+  ASSERT_EQ(cudaMemcpy(gpu_y64.data(), d_y, gpu_y64.size() * sizeof(float), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  for (std::size_t row = 0; row < 64U; ++row) {
+    const auto x_row = std::span(host_x).subspan(row * kK, kK);
+    const auto cpu_row_y = MatVecProduct(cpu_w64, x_row, kK, 64);
+    for (std::size_t col = 0; col < 64U; ++col) {
+      EXPECT_NEAR(gpu_y64[row * kN + col], cpu_row_y[col], 5e-2f)
+          << "row=" << row << " col=" << col;
+    }
+  }
 
   RecordProperty("pq2_0_shape", "5120x10240");
   RecordProperty("pq2_0_vector_rows1_us", std::format("{:.2f}", vec_us));

@@ -22,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace llmp::base {
@@ -50,6 +51,7 @@ struct ImageHeaderInfo {
   std::uint32_t channels = 0;
   std::uint64_t pixels() const noexcept { return std::uint64_t{width} * height; }
 };
+using PngHeaderInfo = ImageHeaderInfo;
 
 // Inspects image header metadata without decoding pixel payloads, supporting
 // PNG (IHDR), JPEG (SOF markers), and WebP (RIFF with VP8 /VP8L/VP8X chunks).
@@ -80,6 +82,21 @@ std::expected<DecodedPngImage, std::string> DecodePngRgb8(std::span<const std::u
                                                           std::uint64_t max_bytes = 0,
                                                           std::uint64_t max_pixels = 0);
 
+// Estimates peak memory bytes required during PNG decompression/unfiltering +
+// float RGB expansion, returning std::nullopt on integer overflow.
+std::optional<std::uint64_t> EstimatePngDecodePeakBytes(const PngHeaderInfo& info) noexcept;
+
+template <typename HeaderT>
+  requires(!std::is_same_v<std::remove_cvref_t<HeaderT>, PngHeaderInfo>)
+inline std::optional<std::uint64_t> EstimatePngDecodePeakBytes(const HeaderT& info) noexcept {
+  return EstimatePngDecodePeakBytes(PngHeaderInfo{
+      .format = info.format,
+      .width = info.width,
+      .height = info.height,
+      .channels = info.channels,
+  });
+}
+
 // ----------------------------------------------------------------------- audio
 
 struct WavHeaderInfo {
@@ -98,11 +115,41 @@ struct WavHeaderInfo {
   }
 };
 
+// Estimates peak memory bytes required to decode a WAV header's frames into
+// mono float32 plus raw channel buffers, returning std::nullopt on overflow.
+std::optional<std::uint64_t> EstimateWavDecodePeakBytes(const WavHeaderInfo& info) noexcept;
+
+template <typename HeaderT>
+  requires(!std::is_same_v<std::remove_cvref_t<HeaderT>, WavHeaderInfo>)
+inline std::optional<std::uint64_t> EstimateWavDecodePeakBytes(const HeaderT& info) noexcept {
+  return EstimateWavDecodePeakBytes(WavHeaderInfo{
+      .sample_rate = info.sample_rate,
+      .channels = info.channels,
+      .bits_per_sample = info.bits_per_sample,
+      .audio_format = info.audio_format,
+      .num_frames = info.num_frames,
+      .data_offset = info.data_offset,
+      .data_bytes = info.data_bytes,
+  });
+}
+
 // Inspects RIFF/WAVE audio headers without decoding sample payloads, enforcing
 // `max_bytes` and `max_duration_seconds` bounds before any sample allocation.
 std::expected<WavHeaderInfo, std::string> InspectWavHeader(std::span<const std::uint8_t> bytes,
                                                            std::uint64_t max_bytes = 0,
                                                            double max_duration_seconds = 0.0);
+
+inline std::expected<WavHeaderInfo, std::string> ParseWavSummary(
+    std::span<const std::uint8_t> bytes, std::uint64_t max_bytes = 0,
+    double max_duration_seconds = 0.0) {
+  return InspectWavHeader(bytes, max_bytes, max_duration_seconds);
+}
+
+// Inspects WAV, FLAC, OGG, or MP3 audio headers without arbitrary minimum-size
+// rejection (< 64 bytes), enforcing `max_bytes` and `max_duration_seconds`.
+std::expected<WavHeaderInfo, std::string> InspectAudioHeader(std::span<const std::uint8_t> bytes,
+                                                             std::uint64_t max_bytes = 0,
+                                                             double max_duration_seconds = 0.0);
 
 // Validates the WAV header against `max_bytes` and `max_duration_seconds` and
 // decodes PCM16/24/32 or IEEE Float32 frames into mono float samples in
@@ -128,6 +175,11 @@ struct Mp4HeaderInfo {
 // frames, enforcing `max_bytes` if positive.
 std::expected<Mp4HeaderInfo, std::string> InspectMp4Header(std::span<const std::uint8_t> bytes,
                                                            std::uint64_t max_bytes = 0);
+
+inline std::expected<Mp4HeaderInfo, std::string> ParseMp4Summary(
+    std::span<const std::uint8_t> bytes, std::uint64_t max_bytes = 0) {
+  return InspectMp4Header(bytes, max_bytes);
+}
 
 // ----------------------------------------------------------------- safetensors
 

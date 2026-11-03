@@ -192,6 +192,17 @@ inline constexpr std::array<RouteDescriptor, 13> kRouteDescriptors = {{
      .is_image_edit = false},
 }};
 
+static_assert(
+    [] {
+      for (std::size_t i = 0; i < kRouteDescriptors.size(); ++i) {
+        if (static_cast<std::size_t>(kRouteDescriptors[i].route) != i) {
+          return false;
+        }
+      }
+      return true;
+    }(),
+    "kRouteDescriptors order must match Route enum values");
+
 constexpr const RouteDescriptor& DescribeRoute(Route route) {
   return kRouteDescriptors[static_cast<std::size_t>(route)];
 }
@@ -417,6 +428,8 @@ struct Server::Parse {
   std::optional<AudioSpeechRequest> audio_speech;
   std::optional<AudioTranscriptionRequest> audio_transcription;
   std::optional<VideoJobRequest> video_job;
+  std::optional<std::expected<std::uint32_t, Error>> count_tokens_result;
+  Clock::time_point count_tokens_started;
   MemoryCharge request_charge;  // the parsed request's bytes
   std::uint64_t denials = 0;    // the request memory's when it began to wait
   bool large = false;           // its body was large (the heap is trimmed after it)

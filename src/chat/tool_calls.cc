@@ -309,7 +309,34 @@ EnvelopeInfo Envelope(Text text, const ToolCallFormat& format, const ToolRequest
     const char ch = text[scan.at];
     switch (scan.phase) {
       case Phase::kBetween:
-        if (Space(ch) || ch == ',' || ch == '{' || ch == '}') {
+        if (format.bare_envelope) {
+          if (Space(ch) || ch == ',') {
+            ++scan.at;
+          } else if (ch == '"') {
+            scan.key_start = scan.at++;
+            scan.escaped = false;
+            scan.phase = Phase::kKey;
+          } else {
+            scan.phase = Phase::kStopped;
+          }
+        } else if (scan.key_start == std::string::npos) {
+          if (Space(ch)) {
+            ++scan.at;
+          } else {
+            scan.phase = Phase::kStopped;
+          }
+        } else if (scan.key_start == 0) {
+          if (Space(ch)) {
+            ++scan.at;
+          } else if (ch == '{') {
+            scan.key_start = ++scan.at;
+          } else {
+            scan.phase = Phase::kStopped;
+          }
+        } else if (Space(ch)) {
+          ++scan.at;
+        } else if (scan.trim_end == 0 && ch == '}') {
+          scan.key_start = std::string::npos;
           ++scan.at;
         } else if (ch == '"') {
           scan.key_start = scan.at++;
@@ -363,6 +390,9 @@ EnvelopeInfo Envelope(Text text, const ToolCallFormat& format, const ToolRequest
             (ch == ',' || (!format.bare_envelope && ch == '}'))) {
           scan.committed = scan.projected = project(true);
           ++scan.at;
+          if (!format.bare_envelope && ch == '}') {
+            scan.key_start = std::string::npos;
+          }
           scan.phase = Phase::kBetween;
           break;
         }
@@ -812,8 +842,18 @@ class ObjectGrammar {
       *out += scratch;  // already validated JSON string text
       return true;
     }
-    if (c.key && !NewKey(scratch)) return false;
-    j::AppendQuoted(scratch, *out);
+    std::string unescaped;
+    unescaped.reserve(scratch.size());
+    for (std::size_t i = 0; i < scratch.size(); ++i) {
+      if (scratch[i] == '\\' && i + 1 < scratch.size() &&
+          (scratch[i + 1] == '"' || scratch[i + 1] == '\\')) {
+        unescaped.push_back(scratch[++i]);
+      } else {
+        unescaped.push_back(scratch[i]);
+      }
+    }
+    if (c.key && !NewKey(unescaped)) return false;
+    j::AppendQuoted(unescaped, *out);
     return true;
   }
   bool QuotedByte(ToolObjectCursor& c, char ch, std::string* out, std::string& scratch) const {
@@ -932,8 +972,34 @@ std::expected<std::string, std::string> ObjectArguments(std::string_view text,
 }
 
 struct ParsedCall {
-  std::string name, arguments;
+  std::string id, name, arguments;
 };
+
+struct NameBoundaryMatch {
+  std::size_t at = std::string_view::npos;
+  std::size_t size = 0;
+};
+
+template <typename Text>
+NameBoundaryMatch FindNameBoundary(const Text& body, const ToolCallFormat& format,
+                                   std::size_t from = 0) {
+  NameBoundaryMatch best{};
+  const auto check = [&](std::string_view marker) {
+    if (marker.empty()) return;
+    const auto pos = body.find(marker, from);
+    if (pos != std::string_view::npos &&
+        (pos < best.at || (pos == best.at && marker.size() > best.size))) {
+      best.at = pos;
+      best.size = marker.size();
+    }
+  };
+  check(format.name_end);
+  for (const auto& alias : format.name_end_aliases) {
+    check(alias);
+  }
+  return best;
+}
+
 std::expected<ParsedCall, std::string> ParseCall(std::string_view body,
                                                  const ToolCallFormat& format,
                                                  const ToolRequest& request,
@@ -964,6 +1030,7 @@ std::expected<ParsedCall, std::string> ParseCall(std::string_view body,
     }
   } else {
     std::size_t end = std::string_view::npos;
+    std::size_t name_end_size = format.name_end.size();
     if (format.arguments == ToolArguments::kTaggedParameters && format.name_end.empty()) {
       end = body.size();
       const auto consider = [&](std::string_view boundary) {
@@ -980,11 +1047,13 @@ std::expected<ParsedCall, std::string> ParseCall(std::string_view body,
       call.name = Strip(body.substr(0, end));
       body.remove_prefix(end);
     } else {
-      end = body.find(format.name_end);
+      const auto found_name = FindNameBoundary(body, format, 0);
+      end = found_name.at;
+      name_end_size = found_name.size;
       if (end == std::string_view::npos) return Bad("tool call has no name boundary");
       call.name = Strip(body.substr(0, end));
       if (format.arguments != ToolArguments::kObjectNotation) {
-        body.remove_prefix(end + format.name_end.size());
+        body.remove_prefix(end + name_end_size);
       }
     }
     if (format.strip_call_index) {
@@ -998,13 +1067,18 @@ std::expected<ParsedCall, std::string> ParseCall(std::string_view body,
           }
         }
         if (all_digits) {
+          if (format.call_begin.ends_with("functions.")) {
+            call.id = "functions." + call.name;
+          } else {
+            call.id = call.name;
+          }
           call.name.erase(colon);
         }
       }
     }
     if (format.arguments == ToolArguments::kObjectNotation) {
       // name_end is the opening brace or ends with it, consumed with the name.
-      auto args = ObjectArguments(body.substr(end + format.name_end.size() - 1), format, limits);
+      auto args = ObjectArguments(body.substr(end + name_end_size - 1), format, limits);
       if (!args) return std::unexpected(args.error());
       call.arguments = std::move(*args);
     } else {
@@ -1101,8 +1175,9 @@ struct EmitOut {
   }
   Result Text(JoinedText text) { return Emit(TextPart{static_cast<std::string>(text)}); }
   Result Call(ParsedCall&& call) {
-    return Emit(ToolUsePart{
-        .id = {}, .name = std::move(call.name), .input_json = std::move(call.arguments)});
+    return Emit(ToolUsePart{.id = std::move(call.id),
+                            .name = std::move(call.name),
+                            .input_json = std::move(call.arguments)});
   }
   Result ReasoningEnd() { return Emit(ToolReasoningEnd{}); }
   Result ReasoningBegin() { return Emit(ToolReasoningBegin{}); }
@@ -1246,10 +1321,18 @@ class Grammar {
                             : std::ranges::any_of(request_.ExposedNames(), allowed);
         if (!ok) return Bad("generated tool name violates tool choice");
       } else {
+        std::size_t max_name_end = format_.name_end.size();
+        for (const auto& alias : format_.name_end_aliases) {
+          max_name_end = std::max(max_name_end, alias.size());
+        }
         const auto header = static_cast<std::string>(
-            body.substr(0, std::min(body.size(), request_.NameBytes() + format_.name_end.size())));
-        if (!request_.NamePrefix(header, format_.name_end))
-          return Bad("generated tool name violates tool choice");
+            body.substr(0, std::min(body.size(), request_.NameBytes() + max_name_end)));
+        bool ok = request_.NamePrefix(header, format_.name_end);
+        for (const auto& alias : format_.name_end_aliases) {
+          if (ok) break;
+          ok = request_.NamePrefix(header, alias);
+        }
+        if (!ok) return Bad("generated tool name violates tool choice");
       }
     }
     std::optional<TaggedBoundary> end;
@@ -1276,9 +1359,13 @@ class Grammar {
         Envelope(body.substr(0, end ? end->at : s.scan.at), format_, request_, s.envelope);
         if (bare_auto && s.envelope.phase == ToolEnvelopeCursor::Phase::kStopped)
           return Demote(s, out);  // not a JSON object with string keys
+        if (!format_.bare_envelope && s.envelope.phase == ToolEnvelopeCursor::Phase::kStopped)
+          return Bad("invalid tool call JSON envelope");
         if (!end || final) {
           auto whole = s.envelope;
           const auto info = Envelope(body, format_, request_, whole);
+          if (!format_.bare_envelope && final && whole.phase == ToolEnvelopeCursor::Phase::kStopped)
+            return Bad("invalid tool call JSON envelope");
           if (Constrained(request_)) {
             if (info.name && !info.allowed) return Bad("generated tool name violates tool choice");
             if (auto partial = OpenName(body, whole, s.envelope); !partial)
@@ -1372,18 +1459,28 @@ class Grammar {
   std::expected<std::optional<TaggedBoundary>, std::string> ObjectEnd(JoinedText body,
                                                                       ToolCursor& s) const {
     if (s.tag_name_end == std::string::npos) {
-      const auto name_at = body.find(format_.name_end, s.scan.at);
+      std::size_t name_at = body.find(format_.name_end, s.scan.at);
+      std::size_t name_end_len = format_.name_end.size();
+      std::size_t longest = std::max(format_.name_end.size(), format_.call_end.size());
+      for (const auto& alias : format_.name_end_aliases) {
+        if (alias.empty()) continue;
+        longest = std::max(longest, alias.size());
+        const auto alias_at = body.find(alias, s.scan.at);
+        if (alias_at != std::string_view::npos && alias_at < name_at) {
+          name_at = alias_at;
+          name_end_len = alias.size();
+        }
+      }
       if (!format_.call_end.empty()) {
         const auto end_at = body.find(format_.call_end, s.scan.at);
         if (end_at != std::string_view::npos && end_at < name_at)
           return TaggedBoundary{end_at, format_.call_end.size()};
       }
       if (name_at == std::string_view::npos) {
-        const auto longest = std::max(format_.name_end.size(), format_.call_end.size());
         if (body.size() >= longest) s.scan.at = std::max(s.scan.at, body.size() - longest + 1);
         return std::nullopt;
       }
-      s.tag_name_end = name_at + format_.name_end.size() - 1;
+      s.tag_name_end = name_at + name_end_len - 1;
       s.object = {};
     }
     const ObjectGrammar grammar(format_, limits_.max_depth);
@@ -1417,16 +1514,15 @@ class Grammar {
     const bool none = request_.choice().kind == ToolChoiceKind::kNone;
     const bool opens_reasoning =
         !s.started && !s.reasoning_active && !s.reasoning_ended && !format_.reasoning_begin.empty();
+    const bool allow_call_opener = allow_openers && !(format_.bare_envelope && (s.content || none));
     // Markers: 0 call, 1 block, 2 block end, 3 reasoning end, 4 reasoning begin.
     const std::array<std::string_view, 5> markers{
-        allow_openers && !(format_.bare_envelope && (s.content || none))
-            ? std::string_view(format_.call_begin)
-            : std::string_view{},
+        allow_call_opener ? std::string_view(format_.call_begin) : std::string_view{},
         allow_openers ? std::string_view(format_.block_begin) : std::string_view{},
         allow_openers && s.in_block ? std::string_view(format_.block_end) : std::string_view{},
         s.reasoning_active ? std::string_view(format_.reasoning_end) : std::string_view{},
         opens_reasoning ? std::string_view(format_.reasoning_begin) : std::string_view{}};
-    std::size_t found = std::string::npos, marker = 0;
+    std::size_t found = std::string::npos, marker = 0, found_len = 0;
     for (std::size_t i = 0; i < markers.size(); ++i) {
       if (markers[i].empty()) continue;
       std::size_t at = std::string::npos;
@@ -1444,22 +1540,45 @@ class Grammar {
             HasText(rest.substr(0, at)))
           at = std::string::npos;
       }
-      if (at < found) {
+      if (at < found || (at != std::string::npos && at == found && markers[i].size() > found_len)) {
         found = at;
         marker = i;
+        found_len = markers[i].size();
+      }
+    }
+    if (allow_call_opener) {
+      for (const auto& alias : format_.call_begin_aliases) {
+        if (alias.empty()) continue;
+        std::size_t at = rest.find(alias);
+        if (format_.bare_envelope && at != std::string::npos && HasText(rest.substr(0, at)))
+          at = std::string::npos;
+        if (at < found || (at != std::string::npos && at == found && alias.size() > found_len)) {
+          found = at;
+          marker = 0;
+          found_len = alias.size();
+        }
       }
     }
     if (found == std::string::npos) {
       std::size_t held = 0;
       // The reasoning opener counts only at the output's start, which waited
       // above: holding its prefix later would make text depend on chunking.
-      if (!final)
+      if (!final) {
         for (std::size_t i = 0; i < 4; ++i) {
           const auto token = markers[i];
           for (std::size_t n = 1; n < token.size() && n <= rest.size(); ++n)
             if (rest.substr(rest.size() - n).starts_with(token.substr(0, n)))
               held = std::max(held, n);
         }
+        if (allow_call_opener) {
+          for (const auto& alias : format_.call_begin_aliases) {
+            const std::string_view token = alias;
+            for (std::size_t n = 1; n < token.size() && n <= rest.size(); ++n)
+              if (rest.substr(rest.size() - n).starts_with(token.substr(0, n)))
+                held = std::max(held, n);
+          }
+        }
+      }
       auto size = rest.size() - held;
       if (!s.in_block) {
         const auto bytes = TextBytes(rest.substr(0, size), final);
@@ -1484,7 +1603,7 @@ class Grammar {
       Answered(s, prefix);
       return Emitted(out.Text(prefix));
     }
-    s.start += found + markers[marker].size();
+    s.start += found + found_len;
     switch (marker) {
       case 3:
         s.reasoning_active = false;
@@ -1570,12 +1689,18 @@ std::optional<std::size_t> ToolOutputBytes(const ToolCallFormat& format, std::si
   std::size_t entries = 0;
   if (__builtin_add_overflow(format.call_end_aliases.size(), format.continued_route_stops.size(),
                              &entries) ||
+      __builtin_add_overflow(entries, format.call_begin_aliases.size(), &entries) ||
+      __builtin_add_overflow(entries, format.name_end_aliases.size(), &entries) ||
       __builtin_mul_overflow(entries, 2 * sizeof(std::string), &entries) ||
       __builtin_add_overflow(total, entries, &total) ||
       __builtin_mul_overflow(format.parameter_aliases.size(), 2 * sizeof(ToolParameterHeader),
                              &entries) ||
       __builtin_add_overflow(total, entries, &total))
     return {};
+  for (const auto& alias : format.call_begin_aliases)
+    if (!add_string(alias)) return {};
+  for (const auto& alias : format.name_end_aliases)
+    if (!add_string(alias)) return {};
   for (const auto& alias : format.call_end_aliases)
     if (!add_string(alias)) return {};
   for (const auto& alias : format.parameter_aliases)
@@ -1727,6 +1852,10 @@ ToolStatus ToolRequest::ValidateNames(const ToolCallFormat& format) const {
       if (Strip(name) != name || format.name_end.empty() ||
           header.find(format.name_end) != name.size())
         return Bad("tool name cannot round-trip through this template's name boundary");
+      for (const auto& alias : format.name_end_aliases) {
+        if (alias.empty() || JoinedText(name, alias).find(alias) != name.size())
+          return Bad("tool name cannot round-trip through this template's name boundary");
+      }
       if (format.arguments == ToolArguments::kObjectNotation) {
         // Object notation scans its raw name as part of the call: a call end
         // inside the name would close the call early.
@@ -1858,15 +1987,22 @@ const ToolCallFormat& MistralToolCalls() {
   return format;
 }
 const ToolCallFormat& HarmonyToolCalls() {
-  static const ToolCallFormat format{.call_begin = "to=functions.",
-                                     .call_end = "<|call|>",
-                                     .name_end = "<|channel|>commentary json<|message|>{",
-                                     .arguments = ToolArguments::kObjectNotation,
-                                     .opener_ends_reasoning = true,
-                                     .reasoning_end = "<|end|>",
-                                     .reasoning_begin = "<|channel|>analysis<|message|>",
-                                     .quote = "\"",
-                                     .continued_route_stops = {"<|call|>", "<|end|>"}};
+  static const ToolCallFormat format{
+      .call_begin = "to=functions.",
+      .call_end = "<|call|>",
+      .name_end = "<|channel|>commentary json<|message|>{",
+      .arguments = ToolArguments::kObjectNotation,
+      .opener_ends_reasoning = true,
+      .reasoning_end = "<|end|>",
+      .reasoning_begin = "<|channel|>analysis<|message|>",
+      .quote = "\"",
+      .call_begin_aliases = {"<|channel|>commentary to=functions."},
+      .name_end_aliases = {"<|channel|>commentary<|message|>{",
+                           "<|channel|>commentary <|constrain|>json<|message|>{",
+                           "<|channel|>commentary<|constrain|>json<|message|>{",
+                           "<|constrain|>json<|message|>{", " <|constrain|>json<|message|>{",
+                           " json<|message|>{", "<|message|>{"},
+      .continued_route_stops = {"<|call|>", "<|end|>"}};
   return format;
 }
 const ToolCallFormat& AtemToolCalls() {
@@ -2022,14 +2158,14 @@ const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
       sha256 == "a126eea7996a0ac9540b2fc7fb4af1dad975d3b388c194c713921f2b4205aa19")
     return &MistralToolCalls();
 
-  // Harmony (`<|start|>assistant<|channel|>commentary
-  // to=functions.NAME<|constrain|>json<|message|>`):
+  // Harmony (`assistant to=functions.NAME<|channel|>commentary json<|message|>` and
+  // `<|start|>assistant<|channel|>commentary to=functions.NAME<|constrain|>json<|message|>`):
   // - a4c9919c...: openai/gpt-oss-120b@b5c939de, turboderp/gpt-oss-120b-exl3@2afc5709,
   //   ggml-org/gpt-oss-120b-GGUF@238abdd2, ggml-org/gpt-oss-20b-GGUF@ef9b12f2
   if (sha256 == "a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146")
     return &HarmonyToolCalls();
 
-  // ATEM (`<|tool_call_start|>call:NAME{...}<|tool_call_end|>`):
+  // ATEM (`<atem:function_calls><atem:invoke name="NAME"><atem:parameter name="KEY">`):
   // - 114f55eb...: nvidia/Muse-Glimmer-30B-NVFP4@47818374,
   //   turboderp/Muse-Glimmer-30B-exl3@cbe266d6 (chat_template.jinja)
   // - cfc67e5f...: meta-models/Muse-Glimmer-30B-GGUF@70bf1b61 (GGUF tokenizer.chat_template)
@@ -2168,6 +2304,15 @@ ToolInterpreter::ToolInterpreter(ToolCallFormat format, ToolRequest request, j::
       if (overlaps(alias.begin, format_.parameter_aliases[previous].begin))
         error_ = "ambiguous tagged boundary alias";
   }
+  for (const auto& alias : format_.call_begin_aliases) {
+    if (alias.empty()) error_ = "incomplete tool format declaration";
+  }
+  for (const auto& alias : format_.name_end_aliases) {
+    if (alias.empty() ||
+        (format_.arguments == ToolArguments::kObjectNotation && !alias.ends_with("{"))) {
+      error_ = "incomplete tool format declaration";
+    }
+  }
   for (const auto& marker : format_.continued_route_stops)
     if (marker.empty()) error_ = "empty continued route stop";
   // A marker can only begin at its first byte (one already begun is held,
@@ -2181,6 +2326,8 @@ ToolInterpreter::ToolInterpreter(ToolCallFormat format, ToolRequest request, j::
         &format_.parameter_end, &format_.string_suffix, &format_.json_suffix,
         &format_.reasoning_end, &format_.reasoning_begin, &format_.quote})
     attend(*text);
+  for (const auto& alias : format_.call_begin_aliases) attend(alias);
+  for (const auto& alias : format_.name_end_aliases) attend(alias);
   for (const auto& alias : format_.call_end_aliases) attend(alias);
   for (const auto& header : format_.parameter_aliases) {
     attend(header.begin);

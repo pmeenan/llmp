@@ -1573,4 +1573,42 @@ TEST(MediaIntake, RefusesWhenAggregateMediaTokensExceedContextBudget) {
   EXPECT_NE(res.error().find("media intake context budget exceeded"), std::string::npos);
 }
 
+TEST(ChatFixes, GemmaNativeToolCallTextAndReasoningEffortMax) {
+  // 1. A16: Reasoning effort "max" is valid and ordered above "xhigh".
+  EXPECT_TRUE(chat::IsValidReasoningEffort("none"));
+  EXPECT_TRUE(chat::IsValidReasoningEffort("minimal"));
+  EXPECT_TRUE(chat::IsValidReasoningEffort("low"));
+  EXPECT_TRUE(chat::IsValidReasoningEffort("medium"));
+  EXPECT_TRUE(chat::IsValidReasoningEffort("high"));
+  EXPECT_TRUE(chat::IsValidReasoningEffort("xhigh"));
+  EXPECT_TRUE(chat::IsValidReasoningEffort("max"));
+  EXPECT_FALSE(chat::IsValidReasoningEffort("ultra"));
+  EXPECT_GT(chat::ReasoningEffortRank("max"), chat::ReasoningEffortRank("xhigh"));
+  EXPECT_GT(chat::ReasoningEffortRank("xhigh"), chat::ReasoningEffortRank("high"));
+
+  // 2. A8: Assistant message containing native <|tool_call>call:NAME{...}<tool_call|> text
+  //    projects tool calls and renders typed tool responses in Gemma 4.
+  chat::Conversation conv;
+  conv.messages.push_back({.role = chat::Role::kUser, .content = "What is the weather?"});
+  conv.messages.push_back({
+      .role = chat::Role::kAssistant,
+      .content = "Let me check.<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>",
+  });
+  conv.messages.push_back({
+      .role = chat::Role::kTool,
+      .content = std::vector<chat::MessagePart>{chat::ToolResultPart{
+          .tool_use_id = "", .text = "Sunny, 22C", .is_error = false, .name = "get_weather"}},
+  });
+  EXPECT_TRUE(chat::HasStructuredContent(conv));
+  EXPECT_TRUE(chat::GemmaToolCallsHaveTypedResponses(conv));
+  auto rendered = chat::RenderGemma4(conv);
+  ASSERT_TRUE(rendered.has_value()) << rendered.error().ToString();
+  EXPECT_NE(rendered->text.find("<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>"),
+            std::string::npos);
+  EXPECT_NE(
+      rendered->text.find(
+          "<|tool_response>response:get_weather{value:<|\"|>Sunny, 22C<|\"|>}<tool_response|>"),
+      std::string::npos);
+}
+
 }  // namespace

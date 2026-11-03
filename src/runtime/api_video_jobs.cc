@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <expected>
 #include <format>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -22,7 +23,42 @@ namespace {
 
 namespace json = base::json;
 
+bool IsTerminalVideoJobState(VideoJobState state) noexcept {
+  return state == VideoJobState::kCompleted || state == VideoJobState::kFailed ||
+         state == VideoJobState::kCancelled || state == VideoJobState::kExpired;
+}
+
 }  // namespace
+
+VideoJobStore::~VideoJobStore() {
+  const std::scoped_lock lock(mutex_);
+  jobs_.clear();
+}
+
+void VideoJobStore::set_max_stored_jobs(std::size_t max_jobs) {
+  const std::scoped_lock lock(mutex_);
+  max_stored_jobs_ = max_jobs;
+}
+
+std::size_t VideoJobStore::max_stored_jobs() const noexcept {
+  const std::scoped_lock lock(mutex_);
+  return max_stored_jobs_;
+}
+
+void VideoJobStore::set_retention_seconds(std::int64_t retention_seconds) noexcept {
+  const std::scoped_lock lock(mutex_);
+  retention_seconds_ = retention_seconds > 0 ? retention_seconds : kRetentionSeconds;
+}
+
+std::int64_t VideoJobStore::retention_seconds() const noexcept {
+  const std::scoped_lock lock(mutex_);
+  return retention_seconds_;
+}
+
+std::size_t VideoJobStore::size() const noexcept {
+  const std::scoped_lock lock(mutex_);
+  return jobs_.size();
+}
 
 bool IsValidVideoJobId(std::string_view id) {
   if (id.empty() || id.size() > 128) {
@@ -101,7 +137,42 @@ std::expected<VideoJobStatus, Error> VideoJobStore::CreateJob(VideoJobRequest re
                                                               MemoryCharge charge) {
   const std::scoped_lock lock(mutex_);
   PruneExpiredLocked(now_epoch_s);
-  const std::int64_t effective_ttl = ttl_s > 0 ? ttl_s : kRetentionSeconds;
+  if (max_stored_jobs_ == 0) {
+    return std::unexpected(Error{.status = 429,
+                                 .type = "rate_limit_error",
+                                 .message = "video job storage is full (max_stored_jobs=0)",
+                                 .param = {},
+                                 .code = "video_job_store_full"});
+  }
+  while (jobs_.size() >= max_stored_jobs_) {
+    auto oldest = jobs_.end();
+    std::int64_t oldest_ts = std::numeric_limits<std::int64_t>::max();
+    for (auto it = jobs_.begin(); it != jobs_.end(); ++it) {
+      if (!IsTerminalVideoJobState(it->second.status.state)) {
+        continue;
+      }
+      const std::int64_t ts = it->second.status.completed_at > 0 ? it->second.status.completed_at
+                                                                 : it->second.status.created_at;
+      if (oldest == jobs_.end() || ts < oldest_ts ||
+          (ts == oldest_ts && it->first < oldest->first)) {
+        oldest = it;
+        oldest_ts = ts;
+      }
+    }
+    if (oldest == jobs_.end()) {
+      break;
+    }
+    jobs_.erase(oldest);
+  }
+  if (jobs_.size() >= max_stored_jobs_) {
+    return std::unexpected(Error{
+        .status = 429,
+        .type = "rate_limit_error",
+        .message = "too many active video generation jobs; retry after existing jobs complete",
+        .param = {},
+        .code = "video_job_store_full"});
+  }
+  const std::int64_t effective_ttl = ttl_s > 0 ? ttl_s : retention_seconds_;
   std::string id = std::format("video_{:016x}", next_id_++);
   VideoJobStatus status{
       .id = id,
@@ -184,17 +255,7 @@ bool VideoJobStore::CompleteJob(std::string_view job_id, std::vector<std::byte> 
     auto content_charge = std::make_shared<MemoryCharge>();
     const std::uint64_t held_bytes =
         std::max<std::uint64_t>(mp4_bytes.size(), mp4_bytes.capacity());
-    if (!content_charge->Add(*memory, held_bytes)) {
-      std::vector<std::byte>().swap(mp4_bytes);
-      it->second.status.state = VideoJobState::kFailed;
-      it->second.status.completed_at = now_epoch_s;
-      it->second.status.expires_at = now_epoch_s + ttl;
-      it->second.status.error_message =
-          "generated video output exceeds the server's request-memory capacity";
-      it->second.status.content_available = false;
-      it->second.content.reset();
-      return false;
-    }
+    content_charge->Force(*memory, held_bytes);
     it->second.content_charge = std::move(content_charge);
   }
   it->second.status.state = VideoJobState::kCompleted;
@@ -283,35 +344,17 @@ std::optional<VideoJobStore::FundedContent> VideoJobStore::GetContent(std::strin
   };
 }
 
-std::optional<VideoJobStore::FundedContent> VideoJobStore::TakeJobContent(
-    std::string_view job_id, std::int64_t now_epoch_s) {
-  if (!IsValidVideoJobId(job_id)) {
-    return std::nullopt;
-  }
-  const std::scoped_lock lock(mutex_);
-  PruneExpiredLocked(now_epoch_s);
-  auto it = jobs_.find(std::string(job_id));
-  if (it == jobs_.end() || it->second.status.state != VideoJobState::kCompleted ||
-      !it->second.content) {
-    return std::nullopt;
-  }
-  it->second.status.content_available = false;
-  auto shared_body = std::move(it->second.content);
-  auto shared_charge = std::move(it->second.content_charge);
-  return FundedContent{
-      .body = {},
-      .charge = {},
-      .shared_body = std::move(shared_body),
-      .shared_charge = std::move(shared_charge),
-  };
-}
-
 bool VideoJobStore::DeleteJob(std::string_view job_id) {
   if (!IsValidVideoJobId(job_id)) {
     return false;
   }
   const std::scoped_lock lock(mutex_);
-  return jobs_.erase(std::string(job_id)) > 0;
+  auto it = jobs_.find(std::string(job_id));
+  if (it == jobs_.end()) {
+    return false;
+  }
+  jobs_.erase(it);
+  return true;
 }
 
 std::size_t VideoJobStore::PruneExpired(std::int64_t now_epoch_s) {
@@ -323,8 +366,7 @@ std::size_t VideoJobStore::PruneExpiredLocked(std::int64_t now_epoch_s) {
   std::size_t pruned = 0;
   for (auto it = jobs_.begin(); it != jobs_.end();) {
     const auto state = it->second.status.state;
-    const bool terminal = state == VideoJobState::kCompleted || state == VideoJobState::kFailed ||
-                          state == VideoJobState::kCancelled || state == VideoJobState::kExpired;
+    const bool terminal = IsTerminalVideoJobState(state);
     if (terminal && it->second.status.expires_at > 0 &&
         it->second.status.expires_at <= now_epoch_s) {
       it = jobs_.erase(it);

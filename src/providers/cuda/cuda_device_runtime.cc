@@ -123,6 +123,18 @@ std::expected<DeviceMemoryInfo, DeviceStatus> QueryDeviceMemory() {
 
 DeviceStatus CopyAsync(NativeStream stream, void* to, const void* from, std::size_t bytes,
                        CopyKind kind) {
+  if (InSubmitRegion() && bytes > 0 &&
+      (kind == CopyKind::kHostToDevice || kind == CopyKind::kDeviceToHost)) {
+    const void* host_ptr = kind == CopyKind::kHostToDevice ? from : to;
+    cudaPointerAttributes attr{};
+    const cudaError_t attr_res = cudaPointerGetAttributes(&attr, host_ptr);
+    if (attr_res != cudaSuccess) {
+      (void)cudaGetLastError();
+    }
+    if (attr_res != cudaSuccess || attr.type == cudaMemoryTypeUnregistered) {
+      return GuardBlockingDriverCall();
+    }
+  }
   return Status(cudaMemcpyAsync(to, from, bytes, Kind(kind), Native(stream)));
 }
 

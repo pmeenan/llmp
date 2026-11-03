@@ -123,7 +123,13 @@ using CodecEncoderFn = std::function<std::expected<std::vector<std::int32_t>, st
 
 class SpeechVoiceCache {
  public:
-  SpeechVoiceCache() = default;
+  static constexpr std::size_t kDefaultMaxEntries = 256;
+
+  explicit SpeechVoiceCache(std::size_t max_entries = kDefaultMaxEntries);
+
+  void set_max_entries(std::size_t max_entries);
+  std::size_t max_entries() const;
+  std::size_t size() const;
 
   void SetEncoders(SpeakerEncoderFn speaker_encoder, CodecEncoderFn codec_encoder = {});
   void UpsertVoice(CachedVoiceEntry entry);
@@ -137,10 +143,14 @@ class SpeechVoiceCache {
       std::uint32_t num_codebooks = 16);
 
  private:
+  void InsertOrAssignLocked(CachedVoiceEntry entry);
+
   mutable std::mutex mutex_;
+  std::size_t max_entries_ = kDefaultMaxEntries;
   std::uint64_t encoder_generation_ = 0;
   SpeakerEncoderFn speaker_encoder_;
   CodecEncoderFn codec_encoder_;
+  std::vector<std::string> insertion_order_;
   std::unordered_map<std::string, CachedVoiceEntry> entries_;
 };
 

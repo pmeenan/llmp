@@ -1074,7 +1074,6 @@ void DeviceService::Run(OperationId operation, LaunchWork& work) {
   const auto native = execution_.Submission(stream);
   JobResult result = JobResult::kNotStarted;
   if (native) {
-    const providers::ScopedSubmitRegion submit_guard;
     result = work.job(*native);
   } else if (native.error().error == providers::ProviderError::kUnknown) {
     result = JobResult::kUnknown;

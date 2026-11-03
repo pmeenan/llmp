@@ -1183,7 +1183,18 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
       funded = true;
     }
   }
-  meanwhile = funded ? std::function<void()>([this, &frame] {
+  const bool any_row_prefetch = std::ranges::any_of(runner_.row_tables_, [](const auto& t) {
+    return t && (t->pending_prefetch_plan.has_value() || t->prefetch_ahead.active());
+  });
+  meanwhile = (funded || any_row_prefetch) ? std::function<void()>([this, &frame, funded] {
+    for (auto& table : runner_.row_tables_) {
+      if (table && table->prefetch_ahead.active()) {
+        if (table->prefetch_ahead.Pump()) {
+          table->prefetch_ready = true;
+        }
+      }
+    }
+    if (!funded) return;
     for (std::size_t k = 0; k < lookahead_->count; ++k) {
       auto& slot = lookahead_->slots[k];
       if (!slot.build) continue;
@@ -1204,7 +1215,7 @@ std::expected<void, StepRefusal> StepTransaction::PrepareLookahead(Frame& frame)
       runner_.lookahead_.build_seconds += slot.future->seconds();
     }
   })
-                     : std::function<void()>{};
+                                           : std::function<void()>{};
 
   return {};
 }
@@ -1324,6 +1335,17 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
     if (fd < 0)
       return Refused("a row table's shard is not open",
                      transaction.FinishPreparations().has_value());
+    if (table.prefetch_ahead.active()) {
+      if (auto loaded = table.prefetch_ahead.Wait(runner_.config_.row_read_stall); loaded) {
+        table.prefetch_ready = true;
+      } else {
+        table.prefetch_ready = false;
+        table.prefetch_age = 0;
+        if (table.storage->in_flight() != 0) {
+          table.reads_unproven = true;
+        }
+      }
+    }
     // A prepared batch step planned its rows at preparation: an earlier
     // step's reads that stalled since must be harvested before this ring
     // takes new ones (their tokens restart at 0, as these would).
@@ -1331,7 +1353,23 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
       (void)transaction.FinishPreparations();
       return Refused("row-table reads have unproven completion", false);
     }
-    table.read_ahead.Begin(*table.storage, fd, read.plan, table.landing);
+    if (table.prefetch_ready && table.prefetch_landing != nullptr &&
+        table.prefetched_plan.reads == read.plan.reads) {
+      std::swap(table.landing, table.prefetch_landing);
+      std::swap(table.landing_allocation, table.prefetch_landing_allocation);
+      table.prefetch_ready = false;
+      table.prefetch_age = 0;
+    } else {
+      if (table.prefetch_ready) {
+        if (table.pending_prefetch_plan.has_value() || table.prefetch_age >= 1) {
+          table.prefetch_ready = false;
+          table.prefetch_age = 0;
+        } else {
+          ++table.prefetch_age;
+        }
+      }
+      table.read_ahead.Begin(*table.storage, fd, read.plan, table.landing);
+    }
   }
   const auto drain_read_aheads = [&]() -> bool {
     bool all_proven = true;
@@ -1341,6 +1379,14 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
         table.read_ahead.Cancel();
         if (table.storage->in_flight() != 0) {
           (void)table.read_ahead.Wait(runner_.config_.row_read_stall);
+        }
+      }
+      if (table.prefetch_ahead.active()) {
+        table.prefetch_ahead.Cancel();
+        table.prefetch_ready = false;
+        table.prefetch_age = 0;
+        if (table.storage->in_flight() != 0) {
+          (void)table.prefetch_ahead.Wait(runner_.config_.row_read_stall);
         }
       }
       if (table.storage->in_flight() != 0) {
@@ -1409,6 +1455,24 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
     }
     std::ranges::copy(read.plan.sources, table.sources);
     *table.count = static_cast<std::uint32_t>(read.plan.sources.size());
+    if (!table.prefetch_ready && table.pending_prefetch_plan.has_value() &&
+        table.prefetch_landing != nullptr && !table.reads_unproven &&
+        table.storage->in_flight() == 0) {
+      const int fd =
+          runner_.config_.weights[table.config.weight.stage].weights->shard_fd(table.shard);
+      if (fd >= 0) {
+        table.prefetched_plan = std::move(*table.pending_prefetch_plan);
+        table.pending_prefetch_plan.reset();
+        table.prefetch_age = 0;
+        table.prefetch_ahead.Begin(*table.storage, fd, table.prefetched_plan,
+                                   table.prefetch_landing);
+        if (table.prefetch_ahead.Pump()) {
+          table.prefetch_ready = true;
+        }
+      } else {
+        table.pending_prefetch_plan.reset();
+      }
+    }
   }
   reset_read_ahead.committed = true;
   reset_saving.committed = true;
@@ -1551,6 +1615,7 @@ void StepTransaction::Queue(Frame& frame) {
               return sc::JobResult::kUnknown;
             }
           }
+        submit_guard.reset();
         if (upcoming != nullptr) {
           auto captured = runner_.programs_.runs().CaptureAhead(
               upcoming->runs[0], upcoming_copies, *upcoming->planned->program, upcoming_outputs,
@@ -1933,9 +1998,14 @@ void StepTransaction::PrefetchUpcomingPleRows(ModelRunner& runner, std::uint16_t
     return;
   }
   const std::size_t next_end = std::min(tokens.size(), current_end + upcoming_rows);
-  const auto upcoming_tokens = tokens.subspan(current_end, next_end - current_end);
+  const std::size_t chunk_len = next_end - current_end;
+  const auto upcoming_tokens = tokens.subspan(current_end, chunk_len);
+  const bool uses_side_rows =
+      runner.source_ != nullptr &&
+      (stage < runner.stage_facts_.size() ? runner.stage_facts_[stage].uses_side_rows
+                                          : runner.source_->UsesSideRows(stage));
   for (auto& table : runner.row_tables_) {
-    if (!table || table->config.weight.stage != stage || table->config.rows_per_token != 1 ||
+    if (!table || table->config.weight.stage != stage || table->config.rows_per_token == 0 ||
         table->config.weight.stage >= runner.config_.weights.size() ||
         runner.config_.weights[table->config.weight.stage].weights == nullptr) {
       continue;
@@ -1943,27 +2013,56 @@ void StepTransaction::PrefetchUpcomingPleRows(ModelRunner& runner, std::uint16_t
     const int fd =
         runner.config_.weights[table->config.weight.stage].weights->shard_fd(table->shard);
     if (fd < 0) continue;
+    const auto heads = static_cast<std::size_t>(table->config.rows_per_token);
     std::vector<std::int32_t> ids;
-    ids.reserve(upcoming_tokens.size());
     const auto table_rows = static_cast<std::int64_t>(table->table.rows);
-    for (const std::int32_t tok : upcoming_tokens) {
-      if (tok >= 0 && tok < table_rows) {
-        ids.push_back(tok);
+    if (uses_side_rows) {
+      ids.resize(chunk_len * heads, -1);
+      bool derived_ok = true;
+      for (std::size_t row = 0; row < chunk_len; ++row) {
+        if (!runner.source_->SideRows(stage, table->config.weight.component, tokens,
+                                      static_cast<std::uint32_t>(current_end + row),
+                                      std::span(ids).subspan(row * heads, heads))) {
+          derived_ok = false;
+          break;
+        }
+      }
+      if (!derived_ok || std::ranges::any_of(ids, [table_rows](const std::int32_t id) {
+            return id < 0 || id >= table_rows;
+          })) {
+        continue;
+      }
+    } else {
+      if (heads != 1) continue;
+      ids.reserve(upcoming_tokens.size());
+      for (const std::int32_t tok : upcoming_tokens) {
+        if (tok >= 0 && tok < table_rows) {
+          ids.push_back(tok);
+        }
       }
     }
     if (ids.empty() || !ModelRunner::SettleRowReads(*table)) {
       continue;
     }
     auto plan = PlanPleRows(table->table, ids, PleLandingBound(table->capacity), table->capacity);
-    if (!plan || plan->reads.empty()) {
+    if (!plan || plan->reads.empty() || table->prefetch_landing == nullptr ||
+        plan->landing_bytes > PleLandingBound(table->capacity)) {
       continue;
     }
-    if (auto loaded =
-            ReadPleRows(*table->storage, fd, *plan, table->landing, runner.config_.row_read_stall);
-        !loaded) {
-      if (table->storage->in_flight() != 0) {
-        table->reads_unproven = true;
+    if (table->prefetch_ahead.active() || table->prefetch_ready || table->read_ahead.active()) {
+      if (!table->prefetch_ready || table->prefetched_plan.reads != plan->reads) {
+        table->pending_prefetch_plan = std::move(*plan);
       }
+      continue;
+    }
+    table->pending_prefetch_plan.reset();
+    table->prefetched_plan = std::move(*plan);
+    table->prefetch_ready = false;
+    table->prefetch_age = 0;
+    table->prefetch_ahead.Begin(*table->storage, fd, table->prefetched_plan,
+                                table->prefetch_landing);
+    if (table->prefetch_ahead.Pump()) {
+      table->prefetch_ready = true;
     }
   }
 }

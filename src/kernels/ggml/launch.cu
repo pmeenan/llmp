@@ -24,6 +24,7 @@
 #include "kernels/ggml/ggml_support.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/scratch_stack.h"
+#include "providers/device_runtime.h"
 
 namespace llmp::kernels::ggml {
 
@@ -302,6 +303,9 @@ void LaunchContext::ReleaseLanes() {
 
 std::expected<void, KernelFailure> LaunchContext::ConfigureLanes(std::uint32_t count,
                                                                  base::Bytes lane_scratch) {
+  if (!providers::GuardBlockingDriverCall().ok()) {
+    return Rejected("ConfigureLanes in submit region");
+  }
   if (lane_source_ || !lanes_.empty() || capturing_ || faulted_) {
     return Rejected("lanes are made once, outside a capture, on a usable context");
   }

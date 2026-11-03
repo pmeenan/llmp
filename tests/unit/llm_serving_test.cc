@@ -12,9 +12,12 @@
 #include <string>
 #include <vector>
 
+#include "chat/chat.h"
 #include "llm_fixture.h"
 #include "runtime/api.h"
 #include "runtime/prefix_key.h"
+#include "tokenizer/tokenizer.h"
+#include "tokenizer/unicode.h"
 
 namespace {
 using namespace llmp::test_support::llm_fixture;
@@ -590,11 +593,29 @@ TEST_F(LlmServingTest, PrefixKeyActiveTransferBlocksExpiryAndFollowerSharesLeade
     EXPECT_TRUE(transfers.HasPendingWaiters());
     transfers.ReleaseFollower(follow.ticket_id);
     EXPECT_FALSE(transfers.HasPendingWaiters());
+
+    const auto fail_lead = transfers.Acquire(key.endpoint_digest);
+    EXPECT_TRUE(fail_lead.is_leader);
+    const auto fail_follow = transfers.Acquire(key.endpoint_digest);
+    EXPECT_FALSE(fail_follow.is_leader);
+    // Non-blocking Join while leader is still in-flight must return false immediately without
+    // deadlocking on the single driver thread (B-3).
+    std::optional<std::uint32_t> inflight_slot = 9U;
+    EXPECT_FALSE(transfers.Join(fail_follow.ticket_id, &inflight_slot));
+    EXPECT_FALSE(inflight_slot.has_value());
+    EXPECT_TRUE(transfers.Fail(fail_lead.ticket_id));
+    EXPECT_FALSE(transfers.HasPendingWaiters());
   }
 
-  // 2. Verify full shared-prefix state capture on leader branch and restore onto follower branch
+  // 2. Verify full shared-prefix state capture on leader branch, per-checkpoint active-transfer
+  // trimming protection (V2-M5), and restore onto follower branch.
   cell_bytes_ = 4096;
   Start(false, false);
+  const auto prefix_inactive = Prompt(128, 41);
+  auto prompt_inactive = prefix_inactive;
+  const auto suffix_inactive = Prompt(32, 43);
+  prompt_inactive.insert(prompt_inactive.end(), suffix_inactive.begin(), suffix_inactive.end());
+
   const auto prefix = Prompt(640, 19);
   auto prompt_leader = prefix;
   const auto suffix_leader = Prompt(64, 29);
@@ -605,20 +626,47 @@ TEST_F(LlmServingTest, PrefixKeyActiveTransferBlocksExpiryAndFollowerSharesLeade
   prompt_follower.insert(prompt_follower.end(), suffix_follower.begin(), suffix_follower.end());
 
   Open({&BranchAt(0), &BranchAt(1)});
+  std::vector<float> head_inactive;
+  std::uint32_t reused_inactive = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt_inactive, 0, head_inactive, reused_inactive, {},
+                                        nullptr, /*fresh=*/false, /*state_only=*/false,
+                                        /*prefix_boundary=*/128, "follower-share-scope"));
+  ASSERT_TRUE(BranchAt(0).Clear().has_value());
+
   std::vector<float> head_leader;
   std::uint32_t reused_leader = 0;
   ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt_leader, 0, head_leader, reused_leader, {}, nullptr,
                                         /*fresh=*/false, /*state_only=*/false,
                                         /*prefix_boundary=*/640, "follower-share-scope"));
   EXPECT_EQ(reused_leader, 0U);
+  EXPECT_EQ(llm_->shared_prefix_checkpoints(), 2U);
 
-  // Follower on Branch 1 restores the shared prefix captured by Leader on Branch 0
+  // Follower on Branch 1 restores the 640-token shared prefix while the 128-token checkpoint is
+  // inactive. During the restore's go_on callback, verify that held_only bytes count only the
+  // active checkpoint and DropOldestSharedPrefixCheckpoint drops only the inactive checkpoint.
+  bool trimmed_during_transfer = false;
+  const rt::PrefillGoOn go_on = [&](std::uint32_t) {
+    if (!trimmed_during_transfer && llm_->shared_prefix_transfers_active()) {
+      trimmed_during_transfer = true;
+      const auto held_bytes = llm_->shared_prefix_checkpoint_bytes(/*held_only=*/true);
+      const auto total_bytes = llm_->shared_prefix_checkpoint_bytes(/*held_only=*/false);
+      EXPECT_GT(held_bytes, 0U);
+      EXPECT_LT(held_bytes, total_bytes);
+      EXPECT_GT(llm_->DropOldestSharedPrefixCheckpoint(), 0U);
+      EXPECT_EQ(llm_->shared_prefix_checkpoints(), 1U);
+      EXPECT_EQ(llm_->DropOldestSharedPrefixCheckpoint(), 0U);
+    }
+    return true;
+  };
   std::vector<float> head_follower;
   std::uint32_t reused_follower = 0;
-  ASSERT_TRUE(BranchAt(1).PreparePrompt(prompt_follower, 0, head_follower, reused_follower, {},
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(prompt_follower, 0, head_follower, reused_follower, go_on,
                                         nullptr, /*fresh=*/false, /*state_only=*/false,
                                         /*prefix_boundary=*/640, "follower-share-scope"));
+  EXPECT_TRUE(trimmed_during_transfer);
   EXPECT_EQ(reused_follower, 640U);
+  EXPECT_TRUE(llm_->HasSharedPrefixCheckpoint(prefix, "follower-share-scope"));
+  EXPECT_FALSE(llm_->HasSharedPrefixCheckpoint(prefix_inactive, "follower-share-scope"));
   Close();
 
   // Compare with fresh prefill of prompt_follower
@@ -632,6 +680,193 @@ TEST_F(LlmServingTest, PrefixKeyActiveTransferBlocksExpiryAndFollowerSharesLeade
 
   EXPECT_EQ(head_follower, head_fresh);
   Stop();
+}
+
+TEST_F(LlmServingTest, IdlePeerCopyOnForkAndShortContextStageCheckpointRestore) {
+  // Configure stage 1 (kMtp) with a shorter context (256 < context_rows_ = 1024) to exercise
+  // PrepareRestore / ValidateFootprint clamping on a short-context stage (B-13), and exercise the
+  // real Llm idle-peer copy-on-fork path across two conversations in the same caller_scope (B-2).
+  cell_bytes_ = 4096;
+  auto custom_build =
+      [this](const rt::ModelSettings& settings) -> std::expected<rt::LlmBuildParts, std::string> {
+    auto parts = Build(/*drafters=*/true)(settings);
+    if (!parts) return parts;
+    const Layers short_mtp = {
+        {0,
+         {.tensors = {C{.name = "kv", .kind = md::StateKind::kKv, .cell_bytes = 256},
+                      C{.name = "streams",
+                        .kind = md::StateKind::kFeatures,
+                        .encoding = md::Encoding::kF32,
+                        .cell_bytes = 256,
+                        .cells = md::CellRule::kPositionRing,
+                        .fixed_cells = 64,
+                        .rollback = md::Rollback::kSnapshot,
+                        .target_writes = true}}}}};
+    const auto short_layout = md::Layout(short_mtp, /*context=*/256, chunk_rows_).value();
+    parts->config.slots.stages[kMtp].layout = short_layout;
+    source_->options().layouts[kMtp] = short_layout;
+    for (auto& shape : parts->config.setup_shapes) {
+      if (shape.stage == kMtp) {
+        for (auto& seg : shape.segments) {
+          seg.past = 256 - seg.rows;
+          seg.read_cells = 256;
+        }
+      }
+    }
+    return parts;
+  };
+
+  node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+      .compute_streams = compute_streams_, .slots = 2, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node_->Open());
+  const std::uint64_t fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+  llm_ = std::make_unique<rt::Llm>(*node_, entry_, Settings(/*speculate=*/false), roles_, 0,
+                                   custom_build);
+  llm_->set_turn_checkpoints(true);
+  ASSERT_TRUE(llm_->Setup());
+  ASSERT_TRUE(
+      node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
+  ASSERT_TRUE(node_->Start(Bytes(fixed + (128 * kExtent))));
+  ASSERT_TRUE(llm_->Register());
+  node_->Run();
+  ASSERT_TRUE(llm_->Bind());
+
+  // 1. Prefill 384 tokens (> short stage context 256) on Branch 0 with a turn checkpoint at 320
+  // tokens (> 256), with prefix_boundary = 0 so shared_prefix_checkpoints_ stays empty.
+  const auto shared_prefix = Prompt(384, 11);
+  Open({&BranchAt(0)});
+  std::vector<float> head_peer;
+  std::uint32_t reused_peer = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(shared_prefix, /*checkpoint=*/320, head_peer, reused_peer,
+                                        {}, nullptr, /*fresh=*/false, /*state_only=*/false,
+                                        /*prefix_boundary=*/0, "fork-scope"));
+  EXPECT_EQ(reused_peer, 0U);
+  EXPECT_EQ(llm_->shared_prefix_checkpoints(), 0U);
+  Close();
+
+  // 2. Branch 1 does not fork across different caller_scopes ("other-scope"), then forks from idle
+  // Branch 0's live 384-token prefix in the same caller_scope ("fork-scope", B-2).
+  auto forked_prompt = shared_prefix;
+  const auto suffix = Prompt(64, 23);
+  forked_prompt.insert(forked_prompt.end(), suffix.begin(), suffix.end());
+  Open({&BranchAt(1)});
+  std::vector<float> head_other_scope;
+  std::uint32_t reused_other_scope = 0;
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(forked_prompt, /*checkpoint=*/0, head_other_scope,
+                                        reused_other_scope, {}, nullptr, /*fresh=*/false,
+                                        /*state_only=*/false, /*prefix_boundary=*/0,
+                                        "other-scope"));
+  EXPECT_EQ(reused_other_scope, 0U);
+  ASSERT_TRUE(BranchAt(1).Clear().has_value());
+
+  std::vector<float> head_forked;
+  std::uint32_t reused_forked = 0;
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(forked_prompt, /*checkpoint=*/0, head_forked, reused_forked,
+                                        {}, nullptr, /*fresh=*/false, /*state_only=*/false,
+                                        /*prefix_boundary=*/0, "fork-scope"));
+  EXPECT_EQ(reused_forked, 384U);
+  Close();
+
+  // 3. Branch 0 rewinds to its 320-token turn checkpoint (> short stage context 256), exercising
+  // PrepareRestore / ValidateFootprint clamping on the 256-token stage (B-13).
+  auto rewind_prompt =
+      std::vector<std::int32_t>(shared_prefix.begin(), shared_prefix.begin() + 320);
+  const auto rewind_suffix = Prompt(64, 53);
+  rewind_prompt.insert(rewind_prompt.end(), rewind_suffix.begin(), rewind_suffix.end());
+  Open({&BranchAt(0)});
+  std::vector<float> head_rewound;
+  std::uint32_t reused_rewound = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(rewind_prompt, /*checkpoint=*/0, head_rewound,
+                                        reused_rewound, {}, nullptr, /*fresh=*/false,
+                                        /*state_only=*/false, /*prefix_boundary=*/0, "fork-scope"));
+  EXPECT_EQ(reused_rewound, 320U);
+  Close();
+
+  // Verify both forked and rewound heads match fresh prefills.
+  Open({&BranchAt(0), &BranchAt(1)});
+  ASSERT_TRUE(BranchAt(0).Clear().has_value());
+  ASSERT_TRUE(BranchAt(1).Clear().has_value());
+  std::vector<float> head_forked_fresh;
+  std::uint32_t reused_fresh_1 = 0;
+  ASSERT_TRUE(BranchAt(1).PreparePrompt(forked_prompt, 0, head_forked_fresh, reused_fresh_1, {},
+                                        nullptr, /*fresh=*/true));
+  std::vector<float> head_rewound_fresh;
+  std::uint32_t reused_fresh_0 = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(rewind_prompt, 0, head_rewound_fresh, reused_fresh_0, {},
+                                        nullptr, /*fresh=*/true));
+  Close();
+
+  EXPECT_EQ(head_forked, head_forked_fresh);
+  EXPECT_EQ(head_rewound, head_rewound_fresh);
+  Stop();
+}
+
+TEST_F(LlmServingTest, MessagePrefixAndReplyDivergenceBoundariesRoundTrip) {
+  llmp::tokenizer::TokenizerSpec spec;
+  char32_t next = 256;
+  for (unsigned b = 0; b < 256; ++b) {
+    const bool printable = (b >= 0x21 && b <= 0x7e) || (b >= 0xa1 && b <= 0xac) || b >= 0xae;
+    std::string text;
+    llmp::tokenizer::unicode::AppendUtf8(printable ? static_cast<char32_t>(b) : next++, text);
+    spec.tokens.push_back(text);
+    spec.kinds.push_back(llmp::tokenizer::TokenKind::kNormal);
+  }
+  for (const auto* ct : {"<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>"}) {
+    spec.tokens.emplace_back(ct);
+    spec.kinds.push_back(llmp::tokenizer::TokenKind::kControl);
+  }
+  spec.split_expressions = {R"([\p{L}\P{L}]+)"};
+  auto tok = llmp::tokenizer::Tokenizer::Create(std::move(spec));
+  ASSERT_TRUE(tok.has_value());
+
+  llmp::chat::TokenFacts facts;
+  facts.eos = "<|im_end|>";
+  facts.control = {"<|im_start|>", "<|im_end|>", "<|endoftext|>"};
+  const auto chat_template = llmp::chat::ChatTemplate::ForText(
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n"
+      "{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+      facts);
+  ASSERT_TRUE(chat_template.has_value()) << chat_template.error();
+  llmp::chat::Conversation conv;
+  conv.enable_thinking = false;
+  conv.messages = {
+      {.role = llmp::chat::Role::kSystem, .content = "system prompt"},
+      {.role = llmp::chat::Role::kUser, .content = "first question"},
+      {.role = llmp::chat::Role::kAssistant, .content = "first answer"},
+      {.role = llmp::chat::Role::kUser, .content = "second question"},
+  };
+  conv.add_generation_prompt = true;
+  const auto full_rendered = chat_template->Render(conv);
+  ASSERT_TRUE(full_rendered.has_value()) << full_rendered.error().ToString();
+  std::vector<llmp::tokenizer::TokenId> full_ids;
+  ASSERT_TRUE(tok->EncodeMarked(full_rendered->text, full_rendered->specials, {}, full_ids));
+
+  const llmp::runtime::PrefixDomain domain{
+      .artifact_id = "test-artifact",
+      .plan_id = "test-plan",
+      .caller_scope = {},
+      .conditioning = {},
+  };
+  const auto boundaries =
+      llmp::runtime::DiscoverMessagePrefixBoundaries(domain, conv, *chat_template, *tok, full_ids);
+  ASSERT_TRUE(boundaries.has_value()) << boundaries.error();
+  EXPECT_FALSE(boundaries->empty());
+
+  llmp::chat::Conversation open_turn = conv;
+  open_turn.messages.resize(2);
+  open_turn.add_generation_prompt = true;
+  const auto open_rendered = chat_template->Render(open_turn);
+  ASSERT_TRUE(open_rendered.has_value()) << open_rendered.error().ToString();
+  std::vector<llmp::tokenizer::TokenId> open_ids;
+  ASSERT_TRUE(tok->EncodeMarked(open_rendered->text, open_rendered->specials, {}, open_ids));
+
+  llmp::chat::Conversation completed_turn = conv;
+  completed_turn.messages.resize(3);
+  const auto div = llmp::runtime::DiscoverReplyDivergenceBoundary(completed_turn, *chat_template,
+                                                                  *tok, open_ids);
+  ASSERT_TRUE(div.has_value()) << div.error();
+  EXPECT_EQ(div->open_turn_tokens, open_ids.size());
 }
 
 }  // namespace

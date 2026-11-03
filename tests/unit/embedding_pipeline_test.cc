@@ -235,9 +235,8 @@ TEST(EmbeddingPipelineTest, InspectEmbeddingGemma2ConfigParsesRealArchivedCheckp
   const std::filesystem::path config_path = checkpoint_dir / "config.json";
 
   std::error_code ec;
-  if (!std::filesystem::exists(config_path, ec)) {
-    GTEST_SKIP() << "real archived checkpoint not accessible at " << config_path;
-  }
+  ASSERT_TRUE(std::filesystem::exists(config_path, ec))
+      << "real archived checkpoint not accessible at " << config_path;
 
   std::ifstream f(config_path);
   ASSERT_TRUE(f.is_open());
@@ -294,9 +293,8 @@ TEST(EmbeddingPipelineTest, InspectSafetensorsHeaderAssertsExactKeyShapes) {
   const std::filesystem::path safetensors_path = checkpoint_dir / "model.safetensors";
 
   std::error_code ec;
-  if (!std::filesystem::exists(safetensors_path, ec)) {
-    GTEST_SKIP() << "real archived checkpoint not accessible at " << safetensors_path;
-  }
+  ASSERT_TRUE(std::filesystem::exists(safetensors_path, ec))
+      << "real archived checkpoint not accessible at " << safetensors_path;
 
   std::ifstream f(safetensors_path, std::ios::binary);
   ASSERT_TRUE(f.is_open());

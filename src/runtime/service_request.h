@@ -90,17 +90,19 @@ struct ChatPrompt {
 // rendered or tokenized.
 api::Error ContextExceeded(std::uint32_t usable);
 
-// Renders and counts a chat request on the driver. Its bounds are the
-// model's (D-102): a conversation whose text alone is longer than a prompt
-// that fits the usable context could render to (Llm::render_bytes) is
-// refused before it is copied or rendered; the rendering is bounded by its
-// messages' bytes (Llm::RenderChargeFor) and its tokens by the usable
-// context. Each step is charged to the request memory (`memory`) before
-// it runs: the conversation's copy of the messages, the rendering, the
-// tokenization. The exchange is asked as it goes, so a client that leaves,
-// the runtime stopping or a configured deadline (set before rendering) end
-// a long rendering (it is not moved off the driver: other requests wait
-// for it, as for any unit).
+// Renders and counts a chat request on the driver or on the parse worker
+// thread (for /v1/messages/count_tokens). Thread-safe with respect to `model`:
+// `PrepareChat` reads only immutable model metadata (`Llm::tokenizer()`,
+// `Llm::usable_context()`, `Llm::render_bytes()`, and `Llm::RenderChat` const).
+// Its bounds are the model's (D-102): a conversation whose text alone is
+// longer than a prompt that fits the usable context could render to
+// (Llm::render_bytes) is refused before it is copied or rendered; the
+// rendering is bounded by its messages' bytes (Llm::RenderChargeFor) and its
+// tokens by the usable context. Each step is charged to the request memory
+// (`memory`) before it runs: the conversation's copy of the messages, the
+// rendering, the tokenization. The exchange is asked as it goes, so a client
+// that leaves, the runtime stopping or a configured deadline (set before
+// rendering) end a long rendering.
 std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatRequest& request,
                                                   api::Exchange& exchange, RequestMemory& memory);
 

@@ -47,6 +47,8 @@ TEST(LegacyBonsaiQualificationTest, EncodingRegistration) {
   const auto& pq2 = format::Info(format::Encoding::kPq2_0);
   EXPECT_TRUE(pq2.quantized);
   EXPECT_FALSE(pq2.ggml.has_value());
+  EXPECT_EQ(pq2.block_elements, 128U);
+  EXPECT_EQ(pq2.block_bytes, 34U);
   EXPECT_EQ(pq2.name, "pq2_0");
 }
 
@@ -260,6 +262,29 @@ TEST(LegacyBonsaiQualificationTest, SyntheticRotatedHadamardGuardRefusals) {
     auto res = import::ReadGguf(file);
     ASSERT_FALSE(res.has_value());
     EXPECT_EQ(res.error().rule, import::Rule::kUnsupported);
+  }
+
+  // 7. File-wide type-42 disambiguation when a 128-element tensor's 32-byte padded delta (64 bytes)
+  // fits both Q2_0 (36 bytes) and PQ2_0 (34 bytes) or when the final tensor is type-42.
+  for (const bool is_q2_0 : {false, true}) {
+    const std::uint64_t block_bytes = is_q2_0 ? 36U : 34U;
+    SyntheticGgufBuilder b;
+    b.AddTensorWithBytes("small_type42.weight", 42, 128, block_bytes);
+    b.AddTensorWithBytes("large_type42.weight", 42, 2048, 16U * block_bytes);
+    b.AddTensorWithBytes("final_type42.weight", 42, 2048, 16U * block_bytes);
+    const auto bytes = b.Build();
+    const auto file = temp_dir / (is_q2_0 ? "disambiguated_q2_0.gguf" : "disambiguated_pq2_0.gguf");
+    std::ofstream(file, std::ios::binary)
+        .write(reinterpret_cast<const char*>(bytes.data()),
+               static_cast<std::streamsize>(bytes.size()));
+
+    auto res = import::ReadGguf(file);
+    ASSERT_TRUE(res.has_value()) << res.error().ToString();
+    ASSERT_EQ(res->tensors.size(), 3U);
+    const auto expected_enc = is_q2_0 ? format::Encoding::kQ2_0 : format::Encoding::kPq2_0;
+    for (const auto& t : res->tensors) {
+      EXPECT_EQ(t.format.encoding, expected_enc) << t.name;
+    }
   }
 
   std::error_code ec;

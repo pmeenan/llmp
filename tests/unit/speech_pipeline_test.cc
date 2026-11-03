@@ -76,9 +76,7 @@ TEST(SpeechPipelineTest, InspectBreezeTtsConfigRealCheckpoint) {
   const std::string path =
       "/mnt/llm/checkpoints/hf/BreezeBlue/Breeze-TTS-2@3e28c5151381a722f1d8661b4118c298caa77aa4/"
       "config.json";
-  if (!std::filesystem::exists(path)) {
-    GTEST_SKIP() << "Checkpoint not found on /mnt/llm: " << path;
-  }
+  ASSERT_TRUE(std::filesystem::exists(path)) << "Checkpoint not found on /mnt/llm: " << path;
   const std::string json = ReadFileToString(path);
   ASSERT_FALSE(json.empty());
 
@@ -130,9 +128,7 @@ TEST(SpeechPipelineTest, InspectQwen3TtsConfigRealCheckpoints) {
   };
 
   for (const auto& c : cases) {
-    if (!std::filesystem::exists(c.path)) {
-      GTEST_SKIP() << "Checkpoint not found on /mnt/llm: " << c.path;
-    }
+    ASSERT_TRUE(std::filesystem::exists(c.path)) << "Checkpoint not found on /mnt/llm: " << c.path;
     const std::string json = ReadFileToString(c.path);
     ASSERT_FALSE(json.empty()) << "Failed to read " << c.path;
 
@@ -160,9 +156,7 @@ TEST(SpeechPipelineTest, InspectQwen3TtsTokenizerConfigRealCheckpoint) {
   const std::string path =
       "/mnt/llm/checkpoints/hf/Qwen/"
       "Qwen3-TTS-Tokenizer-12Hz@7dd38ad4e9bad454aae9cd937d0cd577604fe229/config.json";
-  if (!std::filesystem::exists(path)) {
-    GTEST_SKIP() << "Checkpoint not found on /mnt/llm: " << path;
-  }
+  ASSERT_TRUE(std::filesystem::exists(path)) << "Checkpoint not found on /mnt/llm: " << path;
   const std::string json = ReadFileToString(path);
   ASSERT_FALSE(json.empty());
 
@@ -211,9 +205,7 @@ TEST(SpeechPipelineTest, InspectKokoroConfigRealCheckpoint) {
   const std::string path =
       "/mnt/llm/checkpoints/hf/hexgrad/Kokoro-82M@f3ff3571791e39611d31c381e3a41a3af07b4987/"
       "config.json";
-  if (!std::filesystem::exists(path)) {
-    GTEST_SKIP() << "Checkpoint not found on /mnt/llm: " << path;
-  }
+  ASSERT_TRUE(std::filesystem::exists(path)) << "Checkpoint not found on /mnt/llm: " << path;
   const std::string json = ReadFileToString(path);
   ASSERT_FALSE(json.empty());
 
@@ -245,9 +237,7 @@ TEST(SpeechPipelineTest, KokoroEnglishToIpaAndTokenizeWithRealVocab) {
   const std::string path =
       "/mnt/llm/checkpoints/hf/hexgrad/Kokoro-82M@f3ff3571791e39611d31c381e3a41a3af07b4987/"
       "config.json";
-  if (!std::filesystem::exists(path)) {
-    GTEST_SKIP() << "Checkpoint not found on /mnt/llm: " << path;
-  }
+  ASSERT_TRUE(std::filesystem::exists(path)) << "Checkpoint not found on /mnt/llm: " << path;
   const std::string json = ReadFileToString(path);
   const auto kokoro_cfg = InspectKokoroConfig(json);
   ASSERT_TRUE(kokoro_cfg.has_value());
@@ -538,6 +528,31 @@ TEST(SpeechPipelineTest, VoiceCacheSkipsStaleInsertionWhenSetEncodersRunsConcurr
   ASSERT_TRUE(second.has_value()) << second.error();
   EXPECT_FLOAT_EQ(second->speaker_embedding[0], 0.9f);
   EXPECT_TRUE(cache.FindVoice(second->voice_id).has_value());
+}
+
+TEST(SpeechPipelineTest, VoiceCacheEnforcesMaxEntriesCap) {
+  SpeechVoiceCache cache(/*max_entries=*/3);
+  EXPECT_EQ(cache.max_entries(), 3U);
+
+  for (int i = 0; i < 5; ++i) {
+    CachedVoiceEntry v;
+    v.voice_id = "voice_" + std::to_string(i);
+    v.speaker_embedding = {static_cast<float>(i)};
+    cache.UpsertVoice(v);
+  }
+  EXPECT_EQ(cache.size(), 3U);
+  EXPECT_FALSE(cache.FindVoice("voice_0").has_value());
+  EXPECT_FALSE(cache.FindVoice("voice_1").has_value());
+  EXPECT_TRUE(cache.FindVoice("voice_2").has_value());
+  EXPECT_TRUE(cache.FindVoice("voice_3").has_value());
+  EXPECT_TRUE(cache.FindVoice("voice_4").has_value());
+
+  // Shrinking max_entries evicts oldest entries immediately (V2-M1).
+  cache.set_max_entries(2);
+  EXPECT_EQ(cache.size(), 2U);
+  EXPECT_FALSE(cache.FindVoice("voice_2").has_value());
+  EXPECT_TRUE(cache.FindVoice("voice_3").has_value());
+  EXPECT_TRUE(cache.FindVoice("voice_4").has_value());
 }
 
 }  // namespace

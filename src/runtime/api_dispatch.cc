@@ -203,8 +203,12 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     std::string content_type =
         pending.audio_speech->response_format == "pcm" ? "audio/pcm" : "audio/wav";
     std::string body;
+    std::size_t speech_bytes = 0;
     if (result) {
-      body = std::string(reinterpret_cast<const char*>(result->data()), result->size());
+      speech_bytes = result->size();
+      body.assign(reinterpret_cast<const char*>(result->data()), speech_bytes);
+      result->clear();
+      result->shrink_to_fit();
     } else {
       status = result.error().status;
       content_type = server_detail::kJson;
@@ -212,7 +216,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     }
     Respond(pending, status, content_type, std::move(body));
     Log(std::format("request {}: {} {} (audio), {} bytes, {:.3f} s", channel.id,
-                    pending.audio_speech->model, status, result ? result->size() : 0,
+                    pending.audio_speech->model, status, speech_bytes,
                     Seconds(Clock::now() - started)));
     backend_.AfterResponse();
     Progress(Phase::kIdle, 0);
@@ -330,11 +334,10 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
       return;
     }
 
-    std::vector<std::string> images;
-    images.reserve(result->b64_images.size());
-    for (const auto& b64 : result->b64_images) {
-      images.push_back("data:image/png;base64," + b64);
+    for (auto& b64 : result->b64_images) {
+      b64.insert(0, "data:image/png;base64,");
     }
+    const std::size_t image_count = result->b64_images.size();
 
     if (pending.request.stream) {
       {
@@ -345,13 +348,17 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
         channel.PutBody(std::format(
             "data: {}\n\n",
             ChunkJson(channel.id, channel.created, pending.request.model, Delta::kRole, "")));
-        channel.PutBody(std::format("data: {}\n\n", ImageChunkJson(channel.id, channel.created,
-                                                                   pending.request.model, images)));
+        channel.PutBody(
+            std::format("data: {}\n\n", ImageChunkJson(channel.id, channel.created,
+                                                       pending.request.model, result->b64_images)));
+        result->b64_images.clear();
+        result->b64_images.shrink_to_fit();
         channel.PutBody(std::format("data: {}\n\n",
                                     ChunkJson(channel.id, channel.created, pending.request.model,
                                               Delta::kFinish, "", Finish::kStop)));
         channel.PutBody("data: [DONE]\n\n");
         channel.PutEnd();
+        channel.unread.Force(*memory_, channel.out.capacity());
         if (!channel.dirty) {
           channel.dirty = true;
           dirty_.push_back(channel.connection);
@@ -361,11 +368,13 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     } else {
       Usage usage{};
       std::string body = CompletionJson(channel.id, channel.created, pending.request.model, "",
-                                        std::nullopt, Finish::kStop, usage, {}, images);
+                                        std::nullopt, Finish::kStop, usage, {}, result->b64_images);
+      result->b64_images.clear();
+      result->b64_images.shrink_to_fit();
       Respond(pending, 200, server_detail::kJson, std::move(body));
     }
     Log(std::format("request {}: {} 200 (chat_images), {} images, {:.3f} s", channel.id,
-                    pending.request.model, images.size(), Seconds(Clock::now() - started)));
+                    pending.request.model, image_count, Seconds(Clock::now() - started)));
     backend_.AfterResponse();
     Progress(Phase::kIdle, 0);
     return;

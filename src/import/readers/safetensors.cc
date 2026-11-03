@@ -214,20 +214,33 @@ std::expected<void, Error> Flatten(json::Value v, const std::string& key, bool a
       }
       return {};
     case json::Kind::kArray:
-      if ((key == "time_step_limit" || key.ends_with(".time_step_limit")) && v.size() == 2) {
-        for (std::size_t i = 0; i < 2; ++i) {
+      if (v.size() <= 16) {
+        for (std::size_t i = 0; i < v.size(); ++i) {
           const json::Value elem = v.at(i);
-          double val = 0.0;
-          if (elem.is_number()) {
+          std::optional<MetaValue> elem_val;
+          if (elem.is_integer()) {
+            if (const auto iv = elem.int64()) {
+              elem_val = *iv;
+            }
+          } else if (elem.is_number()) {
             if (const auto d = elem.float64(); d && std::isfinite(*d)) {
-              val = *d;
+              elem_val = *d;
+            }
+          } else if (elem.is_string()) {
+            elem_val = std::string(elem.string());
+          } else if (elem.is_bool()) {
+            elem_val = elem.boolean();
+          }
+          if (elem_val) {
+            const std::string elem_key = key + "." + std::to_string(i);
+            if (elem_key.size() > kMaxKeyBytes) {
+              return Fail(Rule::kBounds, "a config.json key longer than the reader's cap");
+            }
+            if (auto ok = Insert(elem_key, std::move(*elem_val), out); !ok) {
+              return ok;
             }
           }
-          if (auto ok = Insert(key + "." + std::to_string(i), val, out); !ok) {
-            return ok;
-          }
         }
-        return {};
       }
       return Insert(key, ListOf(v), out);
     case json::Kind::kNumber: {
@@ -1031,10 +1044,15 @@ std::expected<HfDirectory, Error> ParseHfShard(std::span<const std::byte> shard,
 namespace {
 
 // Validates that all GPTQ g_idx companion tensors follow static group order.
-std::expected<void, Error> ValidateStaticGidx(const Checkpoint& c,
+std::expected<void, Error> ValidateStaticGidx(Checkpoint& c,
                                               std::span<const std::byte> memory_shard = {}) {
+  std::optional<std::uint32_t> cached_file_idx;
+  std::optional<OpenFile> cached_file;
+  std::optional<std::size_t> cached_g_idx_ti;
+  std::vector<std::byte> cached_g_bytes;
+  std::optional<base::Sha256Digest> cached_sha256;
   for (std::size_t i = 0; i < c.tensors.size(); ++i) {
-    const auto& tensor = c.tensors[i];
+    auto& tensor = c.tensors[i];
     if (!tensor.affine_pack || !tensor.affine_pack->g_idx_tensor_index) {
       continue;
     }
@@ -1054,29 +1072,36 @@ std::expected<void, Error> ValidateStaticGidx(const Checkpoint& c,
       return Fail(Rule::kBounds, "GPTQ g_idx file index out of range", g_tensor.extent.file,
                   ItemKind::kTensor, g_idx_ti);
     }
-    const auto& file = c.files[g_tensor.extent.file];
-    std::vector<std::int32_t> g_vals(static_cast<std::size_t>(k));
-    if (!file.path.empty()) {
-      auto opened = OpenCheckpointFile(file.path, g_tensor.extent.file);
-      if (!opened) {
-        return std::unexpected(opened.error());
+    if (cached_g_idx_ti != g_idx_ti) {
+      const auto& file = c.files[g_tensor.extent.file];
+      cached_g_bytes.resize(static_cast<std::size_t>(g_tensor.extent.bytes));
+      if (!file.path.empty()) {
+        if (cached_file_idx != g_tensor.extent.file) {
+          auto opened = OpenCheckpointFile(file.path, g_tensor.extent.file);
+          if (!opened) {
+            return std::unexpected(opened.error());
+          }
+          cached_file = std::move(*opened);
+          cached_file_idx = g_tensor.extent.file;
+        }
+        auto ok = ReadExactly(cached_file->fd.get(), g_tensor.extent.offset, cached_g_bytes,
+                              g_tensor.extent.file);
+        if (!ok) {
+          return std::unexpected(ok.error());
+        }
+      } else if (!memory_shard.empty() &&
+                 g_tensor.extent.offset + g_tensor.extent.bytes <= memory_shard.size()) {
+        std::memcpy(cached_g_bytes.data(), memory_shard.data() + g_tensor.extent.offset,
+                    g_tensor.extent.bytes);
       }
-      auto ok = ReadExactly(opened->fd.get(), g_tensor.extent.offset,
-                            std::as_writable_bytes(std::span(g_vals)), g_tensor.extent.file);
-      if (!ok) {
-        return std::unexpected(ok.error());
-      }
-    } else if (!memory_shard.empty() &&
-               g_tensor.extent.offset + g_tensor.extent.bytes <= memory_shard.size()) {
-      std::memcpy(g_vals.data(), memory_shard.data() + g_tensor.extent.offset,
-                  g_tensor.extent.bytes);
+      cached_sha256 = base::Sha256{}.Update(cached_g_bytes).Finish();
+      cached_g_idx_ti = g_idx_ti;
     }
-    for (std::uint64_t idx = 0; idx < k; ++idx) {
-      if (g_vals[idx] != static_cast<std::int32_t>(idx / group)) {
-        return Fail(Rule::kUnsupported, "GPTQ g_idx is not static group order",
-                    g_tensor.extent.file, ItemKind::kTensor, g_idx_ti);
-      }
+    if (!HasStaticGidxOrder(cached_g_bytes, k, group)) {
+      return Fail(Rule::kUnsupported, "GPTQ g_idx is not static group order", g_tensor.extent.file,
+                  ItemKind::kTensor, g_idx_ti);
     }
+    tensor.affine_pack->g_idx_sha256 = cached_sha256;
   }
   return {};
 }

@@ -502,6 +502,8 @@ struct ServerOptions {
   // noticed (the I/O thread, the driver), one call at a time, with the
   // health as it is then (not under the server's lock).
   std::function<void(const Health&)> on_health;
+  // Terminal video job retention duration before automatic pruning.
+  std::chrono::seconds video_job_retention{VideoJobStore::kRetentionSeconds};
 };
 
 // The hang's default ([client] hang_seconds absent): ten minutes, or this

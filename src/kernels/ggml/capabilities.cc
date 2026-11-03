@@ -1702,10 +1702,6 @@ bool AcceptsDsv4OutA(const ex::CapabilityQuery& q) {
       !ShapedOperand(q, kOut, {o_rank * groups, tokens, 1, 1}))
     return false;
 
-  const bool legacy =
-      w->encoding == Encoding::kQ8_0 && q.arch == 121 &&
-      Dsv4OutALegacyShape(per, o_rank, groups, head_dim, heads, tokens, outa_params);
-
   if (is_float) {
     const std::uint64_t elem_bytes = w->encoding == Encoding::kF32 ? 4 : 2;
     if (!NativePacked(*w, elem_bytes) || !KnownAligned(*w, elem_bytes)) return false;
@@ -1726,9 +1722,9 @@ bool AcceptsDsv4OutA(const ex::CapabilityQuery& q) {
     }
   }
 
-  if (!NativePacked(*x, 4) || !KnownAligned(*x, legacy ? 16 : 4)) return false;
+  if (!NativePacked(*x, 4) || !KnownAligned(*x, 4)) return false;
   if (!NativePacked(*pos, 4) || !KnownAligned(*pos, 4)) return false;
-  if (!NativePacked(*out, 4) || !KnownAligned(*out, legacy ? 16 : 4)) return false;
+  if (!NativePacked(*out, 4) || !KnownAligned(*out, 4)) return false;
 
   return true;
 }

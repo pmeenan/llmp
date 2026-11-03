@@ -59,10 +59,17 @@ std::string Error::ToString() const {
     }
     where += std::format("{}{} {}", where.empty() ? "" : ", ", noun, item);
   }
+  const std::string_view extra = detail.view();
   if (where.empty()) {
-    return std::format("{}: {}", RuleName(rule), reason);
+    if (extra.empty()) {
+      return std::format("{}: {}", RuleName(rule), reason);
+    }
+    return std::format("{}: {}: {}", RuleName(rule), reason, extra);
   }
-  return std::format("{}: {} ({})", RuleName(rule), reason, where);
+  if (extra.empty()) {
+    return std::format("{}: {} ({})", RuleName(rule), reason, where);
+  }
+  return std::format("{}: {}: {} ({})", RuleName(rule), reason, extra, where);
 }
 
 }  // namespace llmp::import

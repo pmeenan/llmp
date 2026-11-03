@@ -39,7 +39,7 @@ LLMP_PRIMITIVE(kCont, "cont", 0, 1, 1, InferCont, ValidateNone, kFixed, kCont, f
 LLMP_PRIMITIVE(kConcat, "concat", sizeof(ConcatParams), 2, 2, InferConcat, ValidateNone, kConcat,
                kConcat, false, NoDecomposition, kDirect, 0, -1, -1)
 
-LLMP_PRIMITIVE(kRepeat, "repeat", 0, 1, 1, InferRepeat, ValidateNone, kElementwise, kWhole, false,
+LLMP_PRIMITIVE(kRepeat, "repeat", 0, 1, 1, InferRepeat, ValidateNone, kElementwise, kUnary, false,
                NoDecomposition, kDirect, 0, -1, -1)
 
 // a dense tensor into another encoding (a cast)
@@ -157,11 +157,11 @@ LLMP_PRIMITIVE(kRoute, "route", sizeof(RouteParams), 1, 4, InferRoute, ValidateN
 LLMP_PRIMITIVE(kExpertReduce, "expert_reduce", 0, 2, 4, InferExpertReduce, ValidateNone, kFixed,
                kExpertReduce, true, DecomposePrimitiveExpertReduce, kDirect, 0, -1, -1)
 // Recurrences and convolutions.
-LLMP_PRIMITIVE(kSsmConv, "ssm_conv", 0, 2, 2, InferSsmConv, ValidateNone, kFixed, kWhole, true,
-               DecomposePrimitiveSsmConv, kDirect, 0, -1, -1)
+LLMP_PRIMITIVE(kSsmConv, "ssm_conv", 0, 2, 2, InferSsmConv, ValidateNone, kFixed, kChannelNorm,
+               true, DecomposePrimitiveSsmConv, kDirect, 0, -1, -1)
 
 LLMP_PRIMITIVE(kGatedDeltaNet, "gated_delta_net", 0, 6, 6, InferGatedDeltaNet, ValidateNone, kFixed,
-               kWhole, true, DecomposePrimitiveGatedDeltaNet, kDirect, 0, -1, -1)
+               kAttention, true, DecomposePrimitiveGatedDeltaNet, kDirect, 0, -1, -1)
 
 LLMP_PRIMITIVE(kConv2d, "conv_2d", sizeof(Conv2dParams), 2, 3, InferConv2d, ValidateNone, kFixed,
                kWhole, false, NoDecomposition, kDirect, 0, -1, -1)
@@ -499,5 +499,5 @@ LLMP_FUSED(kGatedResidualModulateSplit, "gated_residual_modulate_split",
 // dt [1, H, T, B], state [Sk, Sv, H, B]): Mamba2 SSD recurrence:
 // state = state · exp(g) + outer(b · dt, x), out = state^T · c: [Sv, H, T, B],
 // and the updated state [Sk, Sv, H, B].
-LLMP_FUSED(kSsmScan, "ssm_scan", 0, 6, 6, InferGatedDeltaNet, ValidateNone, kFixed, kWhole, true,
-           DecomposeSsmScan, kDecomposition, 0, -1, -1)
+LLMP_FUSED(kSsmScan, "ssm_scan", 0, 6, 6, InferGatedDeltaNet, ValidateNone, kFixed, kAttention,
+           true, DecomposeSsmScan, kDecomposition, 0, -1, -1)

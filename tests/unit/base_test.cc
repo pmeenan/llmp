@@ -261,6 +261,53 @@ TEST(Xxh3, MatchesOfficialTestVectorsAcrossAllLengthTiers) {
   }
 }
 
+TEST(Xxh3, MatchesOfficialSanityBufferVectors) {
+  // xxHash sanity buffer generator (XSUM_fillTestBuffer: byteGen = PRIME32,
+  // buf[i] = byteGen >> 56, byteGen *= PRIME64), verified against upstream libxxhash 0.8.3.
+  constexpr std::uint64_t kSanityPrime32 = 2654435761ULL;
+  constexpr std::uint64_t kSanityPrime64 = 11400714785074694797ULL;
+  std::vector<std::uint8_t> sanity(2243);
+  std::uint64_t byte_gen = kSanityPrime32;
+  for (std::size_t i = 0; i < sanity.size(); ++i) {
+    sanity[i] = static_cast<std::uint8_t>(byte_gen >> 56U);
+    byte_gen *= kSanityPrime64;
+  }
+
+  struct SanityVector {
+    std::size_t len;
+    std::uint64_t h64;
+    std::string_view hex128;
+  };
+
+  const std::vector<SanityVector> sanity_vectors = {
+      {0, 0x2d06800538d394c2ULL, "99aa06d3014798d86001c324468d497f"},
+      {1, 0xc44bdff4074eecdbULL, "a6cd5e9392000f6ac44bdff4074eecdb"},
+      {4, 0xe5dc74bc51848a51ULL, "970d585ac632bf8e2e7d8d6876a39fe9"},
+      {6, 0x27b56a84cd2d7325ULL, "082afe0b8162d12a3e7039bdda43cfc6"},
+      {9, 0x14d5001c15dd3f2bULL, "564ef6078950d457ed7ccbc501eb7501"},
+      {14, 0x1ac0bbda2b9fcf03ULL, "b2623398aa0bda1e352b80797cda6247"},
+      {16, 0x981b17d36c7498c9ULL, "c68c368ecf8a9c05562980258a998629"},
+      {17, 0x796f5acd3a60f862ULL, "955fa78643ed3669abbc12d11973d7db"},
+      {64, 0x9cb48487720ec49dULL, "6d90e81a9b0fd622efdb6a44690721a9"},
+      {65, 0xfd81aac4bebc3883ULL, "6c074d65e54db85afe2f650fa500ec6e"},
+      {128, 0xfcff24126754d861ULL, "39992220e045260aebb15e34a7fb5ab1"},
+      {129, 0x98f1b0a679a2ca29ULL, "03815fc91f1b30b686c9e3bc8f0a3b5c"},
+      {222, 0xb9163b558664d356ULL, "337e09641b948717f1aebd597cec6b3a"},
+      {240, 0x81c3c2b67f568ccfULL, "aa4202daa2769dc85c9aae94c8ebe5a0"},
+      {241, 0xc5a639ecd2030e5eULL, "99a80ecf0ecfc647c5a639ecd2030e5e"},
+      {512, 0x617e49599013cb6bULL, "18d2d110dcc9bca1617e49599013cb6b"},
+      {1024, 0xdd85c9b5c1109c5cULL, "0d30d24071c64c57dd85c9b5c1109c5c"},
+      {2048, 0xdd59e2c3a5f038e0ULL, "f736557fd47073a5dd59e2c3a5f038e0"},
+      {2243, 0xfdd97ddf7a83e7a9ULL, "13530813b1eec8c4fdd97ddf7a83e7a9"},
+  };
+
+  for (const auto& sv : sanity_vectors) {
+    const auto span = std::as_bytes(std::span(sanity.data(), sv.len));
+    EXPECT_EQ(llmp::base::Xxh3_64(span), sv.h64) << "sanity len=" << sv.len;
+    EXPECT_EQ(llmp::base::ToHex(llmp::base::Xxh3_128(span)), sv.hex128) << "sanity len=" << sv.len;
+  }
+}
+
 TEST(Xxh3, StreamingMatchesOneShotAcrossChunkBoundaries) {
   std::vector<std::uint8_t> data(4096);
   for (std::size_t i = 0; i < data.size(); ++i) {

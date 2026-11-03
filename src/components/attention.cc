@@ -447,10 +447,10 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   }
   if (d.llama3_rope && (d.rope_axes[1] != 0 || d.rope_axes[2] != 0 || !(d.yarn.factor > 1.0F) ||
                         d.yarn.context == 0 || !(d.low_freq_factor > 0.0F) ||
-                        !(d.high_freq_factor > d.low_freq_factor))) {
+                        !(d.high_freq_factor >= d.low_freq_factor))) {
     return std::unexpected(
         "Llama 3 RoPE requires 1D rotation, rope_factor > 1, a positive original context, and "
-        "0 < low_freq_factor < high_freq_factor");
+        "0 < low_freq_factor <= high_freq_factor");
   }
   if (d.yarn_enabled && (!(d.yarn.factor > 1.0F) || d.yarn.context == 0)) {
     return std::unexpected("YaRN requires rope_factor > 1 and a positive original context");
@@ -750,17 +750,61 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   };
   const ir::RopeParams rope = Rotation(f.instance, d);
   const ir::TensorId positions = f.step.Positions();
-  ir::TensorId freqs{};
-  if (d.longrope) {
-    std::uint64_t max_seq_len = rows;
-    for (const SegmentRows& seg : f.step.segments()) {
-      max_seq_len = std::max<std::uint64_t>(max_seq_len, std::uint64_t{seg.past} + seg.rows);
+  const auto seg_uses_long = [&](const SegmentRows& seg) {
+    return std::uint64_t{seg.past} + seg.rows > d.yarn.context;
+  };
+  bool longrope_uniform = true;
+  bool longrope_first = rows > d.yarn.context;
+  if (d.longrope && !f.step.segments().empty()) {
+    longrope_first = seg_uses_long(f.step.segments().front());
+    for (std::size_t s = 1; s < f.step.segments().size(); ++s) {
+      if (seg_uses_long(f.step.segments()[s]) != longrope_first) {
+        longrope_uniform = false;
+        break;
+      }
     }
-    const std::uint16_t freq_role = max_seq_len > d.yarn.context ? kRopeFreqsLong : kRopeFreqsShort;
-    freqs = w(freq_role);
+  }
+  ir::TensorId freqs{};
+  if (d.longrope && longrope_uniform) {
+    freqs = w(longrope_first ? kRopeFreqsLong : kRopeFreqsShort);
   } else if (d.freqs) {
     freqs = w(kRopeFreqs);
   }
+  const auto emit_norm_rope = [&](ir::TensorId t, std::uint64_t head_count,
+                                  ir::TensorId norm_weight) {
+    if (!d.longrope || longrope_uniform || f.step.segments().empty() || rope.dims == 0) {
+      return EmitHeadNormRope(b, t, d.eps, norm_weight, positions, freqs, rope,
+                              d.qk_norm || d.qk_norm_unweighted, d.layer_norm);
+    }
+    if (d.qk_norm || d.qk_norm_unweighted) {
+      t = EmitHeadNorm(b, t, d.eps, norm_weight, d.layer_norm);
+    }
+    const auto td = Desc(b, t);
+    ir::TensorId acc{};
+    std::size_t s = 0;
+    while (s < f.step.segments().size()) {
+      const bool use_long = seg_uses_long(f.step.segments()[s]);
+      const std::uint64_t run_first_row = f.step.segments()[s].first_row;
+      std::uint64_t run_rows = f.step.segments()[s].rows;
+      ++s;
+      while (s < f.step.segments().size() && seg_uses_long(f.step.segments()[s]) == use_long) {
+        run_rows += f.step.segments()[s].rows;
+        ++s;
+      }
+      if (run_rows == 0) continue;
+      const format::Shape run_shape = Shape({d.kd, head_count, run_rows});
+      const ir::TensorId piece_t =
+          b.Cont(b.View(t, run_shape, ViewStrides(td.nb[0], td.nb[1], td.nb[2], run_shape),
+                        run_first_row * td.nb[2]));
+      const ir::TensorId piece_pos =
+          b.Cont(b.View(positions, Shape({run_rows}), {4, run_rows * 4, run_rows * 4, run_rows * 4},
+                        run_first_row * 4));
+      const ir::TensorId piece_freqs = w(use_long ? kRopeFreqsLong : kRopeFreqsShort);
+      const ir::TensorId rotated = b.Rope(piece_t, piece_pos, piece_freqs, rope);
+      acc = acc.valid() ? b.Concat(acc, rotated, 2) : rotated;
+    }
+    return acc.valid() ? acc : t;
+  };
   const std::uint64_t q_stride = d.output_gate ? (d.kd + d.vd) : d.kd;
   ir::TensorId q_full{};
   ir::TensorId q{};
@@ -782,8 +826,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     if (!d.qkv_fused) q_full = projection(kQ, kQBias);
     q = d.output_gate ? EmitInterleavedHeadSlice(b, q_full, d.kd, d.kd + d.vd, d.heads, rows, 0)
                       : b.Reshape(q_full, Shape({d.kd, d.heads, rows}));
-    q = EmitHeadNormRope(b, q, d.eps, d.qk_norm ? w(kQNorm) : ir::TensorId{}, positions, freqs,
-                         rope, d.qk_norm || d.qk_norm_unweighted, d.layer_norm);
+    q = emit_norm_rope(q, d.heads, d.qk_norm ? w(kQNorm) : ir::TensorId{});
     if (!d.scale_scores && d.scale != 1.0F) q = b.Scale(q, d.scale);
     if (d.attn_temp_tuning && d.rope_dims == 0 && d.attn_temp_floor_scale > 0.0F &&
         d.attn_temp_scale > 0.0F && rows > 0) {
@@ -833,8 +876,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     if (d.value_scale != 1.0F) v = b.Scale(v, d.value_scale);
     if (d.v_norm) v = EmitHeadNorm(b, v, d.eps, {}, d.layer_norm);
     k = b.Reshape(k_product, Shape({d.kd, d.kv_heads, rows}));
-    k = EmitHeadNormRope(b, k, d.eps, d.qk_norm ? w(kKNorm) : ir::TensorId{}, positions, freqs,
-                         rope, d.qk_norm || d.qk_norm_unweighted, d.layer_norm);
+    k = emit_norm_rope(k, d.kv_heads, d.qk_norm ? w(kKNorm) : ir::TensorId{});
   }
 
   const std::uint64_t k_width = d.kd * d.kv_heads;
@@ -1165,15 +1207,20 @@ std::expected<void, std::string> Reference(RefIO& io) {
   std::uint64_t first = 0;
   for (std::size_t s = 0; s < io.segments.size(); ++s) {
     const RefSegment& seg = io.segments[s];
+    std::span<const float> seg_freqs = freqs;
+    if (d.longrope) {
+      const bool use_long = (std::uint64_t{seg.past} + seg.rows > d.yarn.context);
+      seg_freqs = weight(use_long ? kRopeFreqsLong : kRopeFreqsShort);
+    }
     if (d.stateless) {
       for (std::uint64_t i = 0; i < seg.rows; ++i) {
         const std::uint64_t r = first + i;
         const auto pos = static_cast<std::int64_t>(seg.past + i);
         if (d.rope_dims > 0) {
           RotateHeads(std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd), d.heads, d.kd, rope,
-                      pos, freqs);
+                      pos, seg_freqs);
           RotateHeads(std::span(k).subspan(r * d.kv_heads * d.kd, d.kv_heads * d.kd), d.kv_heads,
-                      d.kd, rope, pos, freqs);
+                      d.kd, rope, pos, seg_freqs);
         }
         apply_temp_tuning_row(r, pos);
       }
@@ -1222,13 +1269,13 @@ std::expected<void, std::string> Reference(RefIO& io) {
       const auto pos = static_cast<std::int64_t>(seg.past + i);
       if (d.rope_dims > 0) {
         RotateHeads(std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd), d.heads, d.kd, rope,
-                    pos, freqs);
+                    pos, seg_freqs);
       }
       apply_temp_tuning_row(r, pos);
       if (d.borrowed) continue;
       if (d.rope_dims > 0) {
         RotateHeads(std::span(k).subspan(r * d.kv_heads * d.kd, d.kv_heads * d.kd), d.kv_heads,
-                    d.kd, rope, pos, freqs);
+                    d.kd, rope, pos, seg_freqs);
       }
       const std::uint64_t cell = ring ? (seg.past + i) % capacity : seg.past + i;
       if (cell >= capacity) return std::unexpected("attention reference: a row past the cache");
@@ -1329,6 +1376,56 @@ const SpatialOps kAttentionDenseSpatial{
     .carry_shape = DenseSpatialCarry,
     .stateless_ref = DenseSpatialStateless};
 
+void ShapeParameters(const Instance& instance, std::uint32_t rows, std::uint32_t past,
+                     std::uint32_t /*read_align*/, model::ShapeParameterSink& out) {
+  const Dims d = DimsOf(instance);
+  if (d.longrope) {
+    const bool use_long = (std::uint64_t{past} + rows > d.yarn.context);
+    std::optional<std::uint64_t> next;
+    if (!use_long) {
+      if (rows == 0) {
+        next = std::uint64_t{d.yarn.context} + 1ULL;
+      } else if (d.yarn.context >= rows - 1) {
+        next = std::uint64_t{d.yarn.context} - rows + 1ULL;
+      }
+    }
+    out.push_back(model::ShapeParameterFact{.value = use_long ? 1ULL : 0ULL, .next = next});
+  }
+  if (d.attn_temp_tuning && d.rope_dims == 0 && d.attn_temp_floor_scale > 0.0F &&
+      d.attn_temp_scale > 0.0F) {
+    if (rows == 0) {
+      out.push_back(model::ShapeParameterFact{.value = 0});
+    } else {
+      const double s = static_cast<double>(d.attn_temp_floor_scale);
+      const auto bucket_at = [&](std::uint64_t p) -> std::uint64_t {
+        return static_cast<std::uint64_t>(
+            std::max(0.0, std::floor((static_cast<double>(p) + 1.0) / s)));
+      };
+      const std::uint64_t b_first = bucket_at(past);
+      const std::uint64_t b_last = bucket_at(std::uint64_t{past} + rows - 1);
+      if (b_first == b_last) {
+        std::optional<std::uint64_t> next;
+        const double raw_p = std::ceil(static_cast<double>(b_first + 1) * s) - 1.0;
+        if (raw_p < static_cast<double>(std::numeric_limits<std::uint32_t>::max())) {
+          std::uint64_t p_change = std::max<std::uint64_t>(
+              std::uint64_t{past} + rows, static_cast<std::uint64_t>(std::max(0.0, raw_p)));
+          while (p_change > std::uint64_t{past} + rows && bucket_at(p_change - 1) > b_first) {
+            --p_change;
+          }
+          while (bucket_at(p_change) <= b_first) {
+            ++p_change;
+          }
+          next = p_change - (rows - 1);
+        }
+        out.push_back(model::ShapeParameterFact{.value = b_first << 1U, .next = next});
+      } else {
+        out.push_back(model::ShapeParameterFact{.value = (std::uint64_t{past} << 1U) | 1ULL,
+                                                .next = std::uint64_t{past} + 1ULL});
+      }
+    }
+  }
+}
+
 }  // namespace
 
 const ComponentDef& AttentionDense() {
@@ -1378,6 +1475,8 @@ const ComponentDef& AttentionDense() {
       .spatial = &kAttentionDenseSpatial,
       .emit = Emit,
       .reference = Reference,
+      .shape_parameters = ShapeParameters,
+      .shape_parameter_intervals = true,
   };
   return def;
 }
@@ -1415,6 +1514,8 @@ const ComponentDef& AttentionBorrowed() {
       .masks = Masks,
       .emit = Emit,
       .reference = Reference,
+      .shape_parameters = ShapeParameters,
+      .shape_parameter_intervals = true,
   };
   return def;
 }

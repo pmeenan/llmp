@@ -199,7 +199,31 @@ model::StateContract State(const Instance& in) {
   };
 }
 
-constexpr std::array<SplitOption, 0> kSplits{};
+constexpr std::array kHeadRoles{
+    RoleSplit{.role = kQ, .dim = 1},           RoleSplit{.role = kK, .dim = 1},
+    RoleSplit{.role = kV, .dim = 1},           RoleSplit{.role = kQConv, .dim = 1},
+    RoleSplit{.role = kKConv, .dim = 1},       RoleSplit{.role = kVConv, .dim = 1},
+    RoleSplit{.role = kFa, .dim = 0xFF},       RoleSplit{.role = kFb, .dim = 1},
+    RoleSplit{.role = kDtBias, .dim = 0},      RoleSplit{.role = kA, .dim = 0},
+    RoleSplit{.role = kBeta, .dim = 1},        RoleSplit{.role = kGa, .dim = 0xFF},
+    RoleSplit{.role = kGb, .dim = 1},          RoleSplit{.role = kNorm, .dim = 0xFF},
+    RoleSplit{.role = kOutput, .dim = 0},      RoleSplit{.role = kInputNorm, .dim = 0xFF},
+    RoleSplit{.role = kPostNorm, .dim = 0xFF},
+};
+constexpr std::uint32_t kConvState = 0;
+constexpr std::uint32_t kState = 1;
+constexpr std::array kHeadState{StateSplit{.tensor = kConvState, .dim = 0},
+                                StateSplit{.tensor = kState, .dim = 2}};
+std::uint32_t HeadUnits(const Instance& in) {
+  return static_cast<std::uint32_t>(in.params.Int("heads"));
+}
+std::uint64_t StreamBytes(const SplitStep& s) { return s.instance->stage.width * s.rows * 4; }
+constexpr std::array kSplits{SplitOption{.kind = SplitKind::kHeads,
+                                         .collective = ir::Op::kAllReduce,
+                                         .units = HeadUnits,
+                                         .bytes_per_step = StreamBytes,
+                                         .weights = kHeadRoles,
+                                         .state = kHeadState}};
 
 std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   ir::Builder& b = f.b;
@@ -242,37 +266,51 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   std::vector<ir::TensorId> history(segments.size());
   for (std::size_t s = 0; s < segments.size(); ++s) {
     b.SetOwner(static_cast<std::uint8_t>(s));
-    history[s] = b.Reshape(f.State(s, 0), Shape({hist, ch, 1}));
+    history[s] = b.Reshape(f.State(s, 0), Shape({hist, 3, hd, 1}));
     b.SetJoined();
   }
 
-  // Q, K, V projections concatenated into qkv: [3 * hd, rows, 1]
-  const ir::TensorId q_proj = b.MatMul(w(kQ), in_stream);
-  const ir::TensorId k_proj = b.MatMul(w(kK), in_stream);
-  const ir::TensorId v_proj = b.MatMul(w(kV), in_stream);
-  const ir::TensorId qk_cat = b.Concat(q_proj, k_proj, 0);
-  const ir::TensorId qkv_cat = b.Concat(qk_cat, v_proj, 0);
-  const ir::TensorId qkv = b.Reshape(qkv_cat, Shape({ch, rows, 1}));
+  const ir::TensorId q_proj = b.Reshape(b.MatMul(w(kQ), in_stream), Shape({hd, rows, 1}));
+  const ir::TensorId k_proj = b.Reshape(b.MatMul(w(kK), in_stream), Shape({hd, rows, 1}));
+  const ir::TensorId v_proj = b.Reshape(b.MatMul(w(kV), in_stream), Shape({hd, rows, 1}));
 
-  // Convolution weight: q_conv, k_conv, v_conv concatenated along dim 1: [conv, 3 * hd]
-  const ir::TensorId conv_w = b.Concat(b.Concat(w(kQConv), w(kKConv), 1), w(kVConv), 1);
+  const std::uint64_t el = 4;
+  const auto hist_part = [&](std::size_t s, std::uint64_t idx) {
+    return b.Reshape(
+        b.Cont(b.View(history[s], Shape({hist, 1, hd, 1}),
+                      {el, hist * el, hist * 3 * el, hist * ch * el}, idx * hist * el)),
+        Shape({hist, hd, 1}));
+  };
+  const auto tail_part = [&](ir::TensorId in_part) {
+    const ir::TensorDesc it = Desc(b, in_part);
+    const ir::TensorId tail =
+        b.View(in_part, Shape({hist, hd, 1}), {it.nb[0], it.nb[1], it.nb[2], it.nb[2]},
+               (it.ne(0) - hist) * it.nb[0]);
+    return b.Reshape(b.Cont(tail), Shape({hist, 1, hd, 1}));
+  };
 
-  std::vector<ir::TensorId> inputs(segments.size());
+  std::vector<ir::TensorId> in_q(segments.size());
+  std::vector<ir::TensorId> in_k(segments.size());
+  std::vector<ir::TensorId> in_v(segments.size());
   for (std::size_t s = 0; s < segments.size(); ++s) {
     b.SetOwner(static_cast<std::uint8_t>(s));
+    const std::uint64_t n = segments[s].rows;
     const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
     if (seg_verify) {
-      f.step.Save(in, "qkv", b.Reshape(rows_of(qkv, s, 1), Shape({ch, segments[s].rows})),
-                  static_cast<std::uint8_t>(s));
+      const ir::TensorId q_seg = b.Reshape(b.Cont(rows_of(q_proj, s, 1)), Shape({1, hd, n, 1}));
+      const ir::TensorId k_seg = b.Reshape(b.Cont(rows_of(k_proj, s, 1)), Shape({1, hd, n, 1}));
+      const ir::TensorId v_seg = b.Reshape(b.Cont(rows_of(v_proj, s, 1)), Shape({1, hd, n, 1}));
+      const ir::TensorId qkv_seg =
+          b.Reshape(b.Concat(b.Concat(q_seg, k_seg, 0), v_seg, 0), Shape({ch, n}));
+      f.step.Save(in, "qkv", qkv_seg, static_cast<std::uint8_t>(s));
     }
-    const ir::TensorId cols = b.Cont(b.Transpose(rows_of(qkv, s, 1)));
-    inputs[s] = b.Concat(history[s], cols, 0);
+    in_q[s] = b.Concat(hist_part(s, 0), b.Cont(b.Transpose(rows_of(q_proj, s, 1))), 0);
+    in_k[s] = b.Concat(hist_part(s, 1), b.Cont(b.Transpose(rows_of(k_proj, s, 1))), 0);
+    in_v[s] = b.Concat(hist_part(s, 2), b.Cont(b.Transpose(rows_of(v_proj, s, 1))), 0);
     if (!seg_verify) {
-      const ir::TensorDesc it = Desc(b, inputs[s]);
-      const ir::TensorId tail =
-          b.View(inputs[s], Shape({hist, ch, 1}), {it.nb[0], it.nb[1], it.nb[2], it.nb[2]},
-                 (it.ne(0) - hist) * it.nb[0]);
-      const ir::TensorId kept = b.Reshape(b.Cont(tail), Shape({hist * ch, 1}));
+      const ir::TensorId tail_qkv =
+          b.Concat(b.Concat(tail_part(in_q[s]), tail_part(in_k[s]), 1), tail_part(in_v[s]), 1);
+      const ir::TensorId kept = b.Reshape(tail_qkv, Shape({hist * ch, 1}));
       b.CacheStore(f.State(s, 0), kept, f.step.StateRow());
     }
     b.SetJoined();
@@ -284,9 +322,13 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const ir::TensorId alpha = b.Reshape(alpha_raw, Shape({d.head_dim, d.heads, rows, 1}));
   const ir::TensorId dt_b = b.Reshape(w(kDtBias), Shape({d.head_dim, d.heads, 1, 1}));
   const ir::TensorId a_h = b.Reshape(w(kA), Shape({1, d.heads, 1, 1}));
-  ir::TensorId gate = b.Mul(b.Unary(b.Add(alpha, dt_b), ir::UnaryFn::kSoftplus), a_h);
+  const ir::TensorId g_raw = b.Add(alpha, dt_b);
+  ir::TensorId gate{};
   if (d.gate_lower_bound < 0.0F) {
-    gate = b.Clamp(gate, d.gate_lower_bound, 0.0F);
+    const ir::TensorId exp_a = b.Scale(a_h, -1.0F);
+    gate = b.Scale(b.Unary(b.Mul(g_raw, exp_a), ir::UnaryFn::kSigmoid), d.gate_lower_bound);
+  } else {
+    gate = b.Mul(b.Unary(g_raw, ir::UnaryFn::kSoftplus), a_h);
   }
   const ir::TensorId beta_raw = b.MatMul(w(kBeta), in_stream);
   const ir::TensorId beta =
@@ -295,30 +337,24 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   std::vector<ir::TensorId> outputs;
   for (std::size_t s = 0; s < segments.size(); ++s) {
     b.SetOwner(static_cast<std::uint8_t>(s));
-    const ir::TensorId conv = b.Unary(b.SsmConv(inputs[s], conv_w), ir::UnaryFn::kSilu);
+    const ir::TensorId conv_q = b.Unary(b.SsmConv(in_q[s], w(kQConv)), ir::UnaryFn::kSilu);
+    const ir::TensorId conv_k = b.Unary(b.SsmConv(in_k[s], w(kKConv)), ir::UnaryFn::kSilu);
+    const ir::TensorId conv_v = b.Unary(b.SsmConv(in_v[s], w(kVConv)), ir::UnaryFn::kSilu);
     const std::uint64_t n = segments[s].rows;
-    const std::uint64_t el = 4;
-    const auto head = [&](std::uint64_t heads, std::uint64_t first) {
-      const format::Shape shape = Shape({d.head_dim, heads, n, 1});
-      return b.View(conv, shape, {el, d.head_dim * el, ch * el, ch * n * el}, first * el);
-    };
     const auto l2 = [&](ir::TensorId t) {
       const auto dims = static_cast<float>(d.head_dim);
-      return b.Scale(b.RmsNorm(b.Cont(t), d.eps / dims), 1.0F / std::sqrt(dims));
+      return b.Scale(b.RmsNorm(t, d.eps / dims), 1.0F / std::sqrt(dims));
     };
-    const ir::TensorId q = l2(head(d.heads, 0));
-    const ir::TensorId k = l2(head(d.heads, hd));
-    const ir::TensorId v = head(d.heads, 2 * hd);
+    const ir::TensorId q = l2(b.Reshape(conv_q, Shape({d.head_dim, d.heads, n, 1})));
+    const ir::TensorId k = l2(b.Reshape(conv_k, Shape({d.head_dim, d.heads, n, 1})));
+    const ir::TensorId v = b.Reshape(conv_v, Shape({d.head_dim, d.heads, n, 1}));
 
     const bool seg_verify = verify || segments[s].origin_phase == planner::Phase::kVerify;
     if (seg_verify) {
       const ir::TensorId q_rows = b.Reshape(q, Shape({hd, n}));
       const ir::TensorId k_rows = b.Reshape(k, Shape({hd, n}));
       const ir::TensorId both = b.Concat(q_rows, k_rows, 0);
-      const format::Shape v_shape = Shape({hd, n});
-      const ir::TensorId v_view =
-          b.View(conv, v_shape, ViewStrides(el, ch * el, 0, v_shape), 2 * hd * el);
-      const ir::TensorId v_rows = b.Cont(v_view);
+      const ir::TensorId v_rows = b.Reshape(v, Shape({hd, n}));
       f.step.Save(in, "conv", b.Concat(both, v_rows, 0), static_cast<std::uint8_t>(s));
       f.step.Save(in, "gate", b.Reshape(rows_of(gate, s, 2), Shape({hd, n})),
                   static_cast<std::uint8_t>(s));
@@ -372,14 +408,30 @@ std::expected<void, std::string> Commit(Fragment& f) {
   for (std::size_t s = 0; s < segments.size(); ++s) {
     const std::uint64_t n = segments[s].rows;
     b.SetOwner(static_cast<std::uint8_t>(s));
-    const ir::TensorId history = b.Reshape(f.State(s, 0), Shape({hist, ch, 1}));
-    const ir::TensorId qkv = b.Reshape(f.step.Saved(in, "qkv", s, ch), Shape({ch, n, 1}));
-    const ir::TensorId input = b.Concat(history, b.Cont(b.Transpose(qkv)), 0);
-    const ir::TensorDesc it = Desc(b, input);
-    const ir::TensorId tail =
-        b.View(input, Shape({hist, ch, 1}), {it.nb[0], it.nb[1], it.nb[2], it.nb[2]},
-               (it.ne(0) - hist) * it.nb[0]);
-    const ir::TensorId kept = b.Reshape(b.Cont(tail), Shape({hist * ch, 1}));
+    const ir::TensorId history = b.Reshape(f.State(s, 0), Shape({hist, 3, hd, 1}));
+    const ir::TensorId qkv = f.step.Saved(in, "qkv", s, ch);
+    const std::uint64_t el = 4;
+    const auto hist_part = [&](std::uint64_t idx) {
+      return b.Reshape(
+          b.Cont(b.View(history, Shape({hist, 1, hd, 1}),
+                        {el, hist * el, hist * 3 * el, hist * ch * el}, idx * hist * el)),
+          Shape({hist, hd, 1}));
+    };
+    const auto qkv_part = [&](std::uint64_t idx) {
+      return b.Cont(
+          b.View(qkv, Shape({hd, n, 1}), {el, ch * el, ch * n * el, ch * n * el}, idx * hd * el));
+    };
+    const auto tail_part = [&](std::uint64_t idx) {
+      const ir::TensorId in_part = b.Concat(hist_part(idx), b.Cont(b.Transpose(qkv_part(idx))), 0);
+      const ir::TensorDesc it = Desc(b, in_part);
+      const ir::TensorId tail =
+          b.View(in_part, Shape({hist, hd, 1}), {it.nb[0], it.nb[1], it.nb[2], it.nb[2]},
+                 (it.ne(0) - hist) * it.nb[0]);
+      return b.Reshape(b.Cont(tail), Shape({hist, 1, hd, 1}));
+    };
+    const ir::TensorId tail_qkv =
+        b.Concat(b.Concat(tail_part(0), tail_part(1), 1), tail_part(2), 1);
+    const ir::TensorId kept = b.Reshape(tail_qkv, Shape({hist * ch, 1}));
     b.CacheStore(f.State(s, 0), kept, f.step.StateRow());
 
     const ir::TensorId conv = f.step.Saved(in, "conv", s, ch);
@@ -477,16 +529,18 @@ std::expected<void, std::string> Reference(RefIO& io) {
 
     std::vector<double> sx((hist + seg.rows) * ch);
     for (std::uint64_t c = 0; c < ch; ++c) {
+      const std::uint64_t hist_ch = ((c % hd) * 3) + (c / hd);
       for (std::uint64_t j = 0; j < hist; ++j) {
-        sx[(c * (hist + seg.rows)) + j] = history[(c * hist) + j];
+        sx[(c * (hist + seg.rows)) + j] = history[(hist_ch * hist) + j];
       }
       for (std::uint64_t t = 0; t < seg.rows; ++t) {
         sx[(c * (hist + seg.rows)) + hist + t] = qkv[((first + t) * ch) + c];
       }
     }
     for (std::uint64_t c = 0; c < ch; ++c) {
+      const std::uint64_t hist_ch = ((c % hd) * 3) + (c / hd);
       for (std::uint64_t j = 0; j < hist; ++j) {
-        history[(c * hist) + j] =
+        history[(hist_ch * hist) + j] =
             Stored(format::Encoding::kF32, sx[(c * (hist + seg.rows)) + seg.rows + j]);
       }
     }
@@ -520,12 +574,11 @@ std::expected<void, std::string> Reference(RefIO& io) {
 
         double* s = &recurrent[h * d.head_dim * d.head_dim];
         for (std::uint64_t i = 0; i < d.head_dim; ++i) {
-          double g = Softplus(alpha[(r * hd) + (h * d.head_dim + i)] +
-                              static_cast<double>(weight(kDtBias)[h * d.head_dim + i])) *
-                     a_val;
-          if (d.gate_lower_bound < 0.0F) {
-            g = std::clamp(g, static_cast<double>(d.gate_lower_bound), 0.0);
-          }
+          const double g_raw = alpha[(r * hd) + (h * d.head_dim + i)] +
+                               static_cast<double>(weight(kDtBias)[h * d.head_dim + i]);
+          const double g = d.gate_lower_bound < 0.0F
+                               ? static_cast<double>(d.gate_lower_bound) * Sigmoid((-a_val) * g_raw)
+                               : Softplus(g_raw) * a_val;
           const double decay = std::exp(g);
           for (std::uint64_t c = 0; c < d.head_dim; ++c) {
             s[i + (d.head_dim * c)] *= decay;

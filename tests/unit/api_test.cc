@@ -35,7 +35,9 @@
 #include <cstdio>
 #include <cstring>
 #include <expected>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <initializer_list>
 #include <limits>
@@ -2245,20 +2247,15 @@ TEST(ApiMediaRoutes, VideoJobStoreLifecycle) {
   EXPECT_EQ(In(doc->root(), {"status"}).string(), "completed");
   EXPECT_EQ(In(doc->root(), {"content_available"}).boolean(), true);
 
-  // Single-fetch reclamation via TakeJobContent
-  auto fetched = store.TakeJobContent(job_id, t0 + 30);
+  // Multiple downloads work via GetContent until DeleteJob or TTL expiry
+  auto fetched = store.GetContent(job_id, t0 + 30);
   ASSERT_TRUE(fetched.has_value());
   EXPECT_EQ(fetched->size(), 1024U);
   EXPECT_EQ((*fetched)[0], std::byte{0x55});
 
-  // Verify status now shows content_available = false
-  auto get_after_fetch = store.GetJob(job_id, t0 + 31);
-  ASSERT_TRUE(get_after_fetch.has_value());
-  EXPECT_FALSE(get_after_fetch->content_available);
-
-  // Second TakeJobContent returns nullopt (reclaimed!)
-  auto second_fetch = store.TakeJobContent(job_id, t0 + 32);
-  EXPECT_FALSE(second_fetch.has_value());
+  auto second_fetch = store.GetContent(job_id, t0 + 32);
+  ASSERT_TRUE(second_fetch.has_value());
+  EXPECT_EQ(second_fetch->size(), 1024U);
 
   // Expiration test: expires_at is completed_at (t0 + 10) + ttl (50) = t0 + 60, and PruneExpired
   // erases expired terminal jobs (A3)
@@ -2268,7 +2265,7 @@ TEST(ApiMediaRoutes, VideoJobStoreLifecycle) {
   // Advance to expiration (t0 + 60 >= t0 + 10 + 50): entry is pruned and erased
   auto get_expired = store.GetJob(exp_job->id, t0 + 60);
   EXPECT_FALSE(get_expired.has_value());
-  EXPECT_FALSE(store.TakeJobContent(exp_job->id, t0 + 60).has_value());
+  EXPECT_FALSE(store.GetContent(exp_job->id, t0 + 60).has_value());
 
   // DeleteJob
   EXPECT_TRUE(store.DeleteJob(job_id));
@@ -2559,6 +2556,8 @@ class FakeBackend final : public api::Backend {
   }
   std::expected<std::uint32_t, api::Error> CountTokens(const api::ChatRequest& request) override {
     ++count_tokens_calls;
+    count_tokens_thread.store(std::this_thread::get_id());
+    count_tokens_had_pulse.store(llmp::base::ThreadPulse() != nullptr);
     if (request.model == "fail") {
       return std::unexpected(api::Error{.status = 400,
                                         .type = "invalid_request_error",
@@ -2928,6 +2927,8 @@ class FakeBackend final : public api::Backend {
   std::atomic<unsigned> literal_calls{0};
   std::atomic<unsigned> chat_calls{0};
   std::atomic<unsigned> count_tokens_calls{0};
+  std::atomic<std::thread::id> count_tokens_thread{};
+  std::atomic<bool> count_tokens_had_pulse{false};
   std::atomic<unsigned> decide_calls{0};
   std::atomic<unsigned> generate_images_calls{0};
   std::atomic<unsigned> synthesize_speech_calls{0};
@@ -6677,7 +6678,8 @@ TEST_F(ServerTest, StableDiffusionWebUiRoutes) {
   EXPECT_EQ(In(txt2img_doc->root(), {"parameters", "width"}).int64(), 512);
   EXPECT_EQ(In(txt2img_doc->root(), {"parameters", "height"}).int64(), 512);
   EXPECT_EQ(In(txt2img_doc->root(), {"parameters", "steps"}).int64(), 25);
-  EXPECT_NEAR(In(txt2img_doc->root(), {"parameters", "cfg_scale"}).float64().value(), 7.5, 0.01);
+  EXPECT_NEAR(In(txt2img_doc->root(), {"parameters", "cfg_scale"}).float64().value(), 1.0, 0.01);
+  EXPECT_EQ(In(txt2img_doc->root(), {"parameters", "ignored"}).at(0).string(), "cfg_scale");
   EXPECT_EQ(In(txt2img_doc->root(), {"parameters", "seed"}).int64(), 42);
   EXPECT_FALSE(In(txt2img_doc->root(), {"info"}).string().empty());
   EXPECT_EQ(backend_.generate_images_calls.load(), 1U);
@@ -6945,12 +6947,14 @@ TEST_F(ServerTest, MediaParserRefusalsPeakPrechargeAndVideoCancellation) {
     exec_req.reset();
     EXPECT_EQ(job_pool.used(), mp4_size);
 
-    // TakeJobContent transfers funded ownership of the MP4 payload with zero copy so the charge
-    // stays live until the HTTP response body is sent or discarded
-    auto taken = store.TakeJobContent(created->id, now + 1);
+    // GetContent shares funded ownership of the MP4 payload with zero copy so the charge
+    // stays live until both the job entry and any in-flight HTTP response release it
+    auto taken = store.GetContent(created->id, now + 1);
     ASSERT_TRUE(taken.has_value());
     EXPECT_EQ(taken->size(), mp4_size);
     EXPECT_EQ(taken->data(), original_mp4_ptr);
+    EXPECT_EQ(job_pool.used(), mp4_size);
+    EXPECT_TRUE(store.DeleteJob(created->id));
     EXPECT_EQ(job_pool.used(), mp4_size);
     taken.reset();
     EXPECT_EQ(job_pool.used(), 0U);
@@ -7000,7 +7004,7 @@ TEST_F(ServerTest, MediaParserRefusalsPeakPrechargeAndVideoCancellation) {
     ASSERT_TRUE(failed_empty.has_value());
     EXPECT_EQ(failed_empty->state, api::VideoJobState::kFailed);
     EXPECT_FALSE(failed_empty->content_available);
-    EXPECT_FALSE(store.TakeJobContent(created4->id, now + 111).has_value());
+    EXPECT_FALSE(store.GetContent(created4->id, now + 111).has_value());
     EXPECT_EQ(job_pool.used(), 0U);
   }
 
@@ -7113,17 +7117,123 @@ TEST_F(ServerTest, CountTokensExecutesWithoutDispatcherSlotWhileDriverIsOccupied
   ASSERT_TRUE(WaitFor([this] { return backend_.started.load(); }));
 
   // While the dispatcher slot is held, /v1/messages/count_tokens must still
-  // succeed immediately without queuing for a dispatcher cohort slot.
+  // succeed immediately without queuing for a dispatcher cohort slot, and must
+  // run on the parse worker thread with a ThreadPulse rather than the I/O thread (R1-N7).
   const std::string count_resp = Exchange(
       PostCountTokens(R"({"model":"alpha","messages":[{"role":"user","content":"hello world"}]})"));
   EXPECT_THAT(count_resp, HasSubstr("HTTP/1.1 200 OK"));
   EXPECT_THAT(count_resp, HasSubstr(R"({"input_tokens":11})"));
   EXPECT_EQ(backend_.count_tokens_calls.load(), 1U);
+  EXPECT_TRUE(backend_.count_tokens_had_pulse.load());
 
   backend_.release.store(true);
   std::string pending;
   (void)ReadResponse(blocked_fd, pending);
   (void)::close(blocked_fd);
+}
+
+TEST(ApiFixes, ToolChoiceEffortClefAndVideoJobs) {
+  // 1. A14 & A16: Anthropic /v1/messages rejects tool_choice=any/tool without tools,
+  //    and accepts output_config.effort="max".
+  auto bad_tc = api::ParseMessagesRequest(
+      R"({"model":"alpha","max_tokens":16,"tool_choice":{"type":"any"},"messages":[{"role":"user","content":"hi"}]})");
+  ASSERT_FALSE(bad_tc.has_value());
+  EXPECT_EQ(bad_tc.error().status, 400);
+
+  auto max_effort = api::ParseMessagesRequest(
+      R"({"model":"alpha","max_tokens":16,"output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]})");
+  ASSERT_TRUE(max_effort.has_value()) << max_effort.error().message;
+  EXPECT_EQ(max_effort->reasoning_effort, "max");
+
+  // 2. B-10: ParseSystemOneRequest rejects > 128 options.
+  std::string many_opts =
+      R"({"model":"alpha","state":"s","questions":{"q1":{"type":"choice","prompt":"p","options":{)";
+  for (int i = 0; i < 129; ++i) {
+    if (i > 0) many_opts += ",";
+    many_opts += std::format(R"("o{}":"desc")", i);
+  }
+  many_opts += "}}}}";
+  auto bad_sys1 = api::ParseSystemOneRequest(many_opts);
+  ASSERT_FALSE(bad_sys1.has_value());
+  EXPECT_EQ(bad_sys1.error().status, 400);
+
+  // 3. B-11: VideoJobStore enforces max_stored_jobs cap.
+  {
+    api::VideoJobStore store;
+    store.set_max_stored_jobs(2);
+    api::VideoJobRequest vreq{};
+    vreq.model = "image";
+    vreq.prompt = "p";
+    // Fill active jobs up to max_stored_jobs (2) and verify 3rd active job is refused.
+    auto a1 = store.CreateJob(vreq, 100, 60);
+    auto a2 = store.CreateJob(vreq, 101, 60);
+    ASSERT_TRUE(a1.has_value());
+    ASSERT_TRUE(a2.has_value());
+    auto a3 = store.CreateJob(vreq, 102, 60);
+    EXPECT_FALSE(a3.has_value());
+  }
+
+  // 4. R1 A3: VideoJobStore expires_at == 0 while queued/running, starts countdown only
+  //    upon transition to terminal state, and respects configurable retention.
+  {
+    api::VideoJobStore store;
+    store.set_retention_seconds(120);
+    EXPECT_EQ(store.retention_seconds(), 120);
+    api::VideoJobRequest vreq{};
+    vreq.model = "image";
+    vreq.prompt = "p";
+    auto queued = store.CreateJob(vreq, 1000);
+    ASSERT_TRUE(queued.has_value());
+    EXPECT_EQ(queued->expires_at, 0);
+    EXPECT_TRUE(store.StartJob(queued->id, 1500));
+    auto running_status = store.GetJob(queued->id, 5000);
+    ASSERT_TRUE(running_status.has_value());
+    EXPECT_EQ(running_status->expires_at, 0);
+    EXPECT_TRUE(store.CompleteJob(queued->id, {std::byte{0x00}, std::byte{0x01}}, 6000));
+    auto completed_status = store.GetJob(queued->id, 6010);
+    ASSERT_TRUE(completed_status.has_value());
+    EXPECT_EQ(completed_status->expires_at, 6120);
+    EXPECT_FALSE(store.GetJob(queued->id, 6121).has_value());
+  }
+
+  // 5. R1 A7, A12, V1-M1: SD-WebUI parameter validation and effective cfg_scale reporting;
+  //    Multipart missing header terminator and JSON audio ParseMediaSource error surfacing.
+  {
+    auto bad_sd_steps =
+        api::ParseSdWebUiRequest(R"({"prompt":"p","steps":500})", nullptr, false, "image");
+    EXPECT_FALSE(bad_sd_steps.has_value());
+    auto bad_sd_batch =
+        api::ParseSdWebUiRequest(R"({"prompt":"p","batch_size":32})", nullptr, false, "image");
+    EXPECT_FALSE(bad_sd_batch.has_value());
+    auto sd_cfg =
+        api::ParseSdWebUiRequest(R"({"prompt":"p","cfg_scale":7.0})", nullptr, false, "image");
+    ASSERT_TRUE(sd_cfg.has_value()) << sd_cfg.error().message;
+    EXPECT_THAT(sd_cfg->ignored, ::testing::Contains("cfg_scale"));
+    api::ImageGenerationResult sd_res{};
+    sd_res.b64_images = {"AAAA"};
+    const std::string sd_json = api::FormatSdWebUiResponse(*sd_cfg, sd_res);
+    EXPECT_THAT(sd_json, HasSubstr(R"("cfg_scale":1.0)"));
+    EXPECT_THAT(sd_json, HasSubstr(R"("ignored":["cfg_scale"])"));
+
+    auto bad_mp = api::ParseAudioTranscriptionRequest(
+        "--b\r\nContent-Disposition: form-data; name=\"model\"\r\nno-double-crlf\r\n--b--\r\n",
+        nullptr, "multipart/form-data; boundary=b");
+    ASSERT_FALSE(bad_mp.has_value());
+    EXPECT_EQ(bad_mp.error().status, 400);
+
+    auto bad_json_audio = api::ParseAudioTranscriptionRequest(
+        R"({"model":"whisper","file":"https://example.com/remote.wav"})", nullptr,
+        "application/json");
+    ASSERT_FALSE(bad_json_audio.has_value());
+    EXPECT_EQ(bad_json_audio.error().status, 400);
+    EXPECT_THAT(bad_json_audio.error().message, HasSubstr("remote media URLs are not permitted"));
+
+    auto bad_video_seconds = api::ParseVideoJobRequest(
+        R"({"model":"video","prompt":"p","fps":24,"seconds":20})", nullptr);
+    ASSERT_FALSE(bad_video_seconds.has_value());
+    EXPECT_EQ(bad_video_seconds.error().status, 400);
+    EXPECT_EQ(bad_video_seconds.error().param, std::optional<std::string>{"seconds"});
+  }
 }
 
 }  // namespace

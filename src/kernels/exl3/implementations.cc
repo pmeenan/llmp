@@ -212,7 +212,8 @@ bool Accepts(const execution::CapabilityQuery& q, std::span<const std::uint8_t> 
   for (const std::uint8_t operand : weights) {
     const execution::OperandFormat* w = OperandOf(q, operand);
     if (w == nullptr || (w->memory && (w->memory->is_view || w->memory->view_offset != 0)) ||
-        (w->params.half_bit && (w->params.k_bits < 1 || w->params.k_bits > 7)) ||
+        (w->params.half_bit && (w->params.codebook != format::Codebook::kMul1 ||
+                                w->params.k_bits < 1 || w->params.k_bits > 3)) ||
         !(gemv ? GemvRateCompiled(w->params.codebook, w->params.k_bits, w->params.half_bit)
                : RateCompiled(w->params.codebook, w->params.k_bits, w->params.half_bit)) ||
         (first != nullptr && w->params != first->params)) {
@@ -251,7 +252,7 @@ bool Accepts(const execution::CapabilityQuery& q, std::span<const std::uint8_t> 
   constexpr auto kSideMax = static_cast<std::uint64_t>(kMaxDimension);
   // Within these bounds no product below overflows 64 bits.
   return q.k >= kSideMin && q.n >= kSideMin && q.k <= kSideMax && q.n <= kSideMax && q.rows >= 1 &&
-         q.rows <= static_cast<std::uint64_t>(kMaxRows) &&
+         q.rows <= static_cast<std::uint64_t>(q.row_invariant ? 128 : kMaxRows) &&
          (q.k / 16) * (q.n / 16) *
                  (16ULL * first->params.k_bits + (first->params.half_bit ? 8ULL : 0ULL)) <=
              kIntMax &&
@@ -305,6 +306,7 @@ std::optional<execution::Capability> CapabilityOf(Path path) {
   c.accepts = &AcceptsLinear;
   switch (path) {
     case Path::kGemm:
+      c.row_invariant = true;
       c.priority = 2;
       return c;
     case Path::kGemv:
@@ -325,6 +327,7 @@ std::optional<execution::Capability> CapabilityOf(Path path) {
     case Path::kMultiGemm:
       c.op = ir::Fused(ir::FusedKind::kPreparedProducts);
       c.operands = kMultiRules;
+      c.row_invariant = true;
       c.accepts = &AcceptsMulti;
       return c;
     case Path::kBias:

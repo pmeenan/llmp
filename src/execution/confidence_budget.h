@@ -32,13 +32,6 @@ std::uint32_t ChooseConfidenceVerifyRows(std::span<const float> row_confidences,
                                          double empirical_weight = 0.0,
                                          float min_cumulative_confidence = 0.0F);
 
-// Multi-request wave verification budget allocation: greedily advances the slot
-// with the highest cumulative prefix confidence >= min_cumulative_confidence as
-// long as marginal wave efficiency improves.
-std::vector<std::uint32_t> ChooseWaveConfidenceBudgets(
-    std::span<const std::vector<float>> slot_confidences, std::span<const double> wave_row_costs,
-    float min_cumulative_confidence = 0.0F);
-
 // Calibration screen tracking 10 decile confidence bins in [0, 1], expected
 // calibration error (ECE), mean pointwise error, and per-position statistics.
 class ConfidenceCalibration {

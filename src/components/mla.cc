@@ -354,7 +354,37 @@ CellKey CellsOf(const Fragment& f, std::size_t tensor) {
   return {.capacity = f.b.tensor(f.State(0, tensor)).ne(1), .ring = false, .frozen = false};
 }
 
-constexpr std::array<SplitOption, 0> kSplits{};
+constexpr std::array kHeadRoles{
+    RoleSplit{.role = kQ, .dim = 1},         RoleSplit{.role = kQa, .dim = 0xFF},
+    RoleSplit{.role = kQaNorm, .dim = 0xFF}, RoleSplit{.role = kQb, .dim = 1},
+    RoleSplit{.role = kKvA, .dim = 0xFF},    RoleSplit{.role = kKvANorm, .dim = 0xFF},
+    RoleSplit{.role = kKvB, .dim = 1},       RoleSplit{.role = kOutput, .dim = 0},
+    RoleSplit{.role = kNorm, .dim = 0xFF},   RoleSplit{.role = kPostNorm, .dim = 0xFF},
+    RoleSplit{.role = kKB, .dim = 2},        RoleSplit{.role = kVB, .dim = 2},
+};
+constexpr std::array kExpandedHeadState{StateSplit{.tensor = 0, .dim = 0},
+                                        StateSplit{.tensor = 1, .dim = 0}};
+std::uint32_t ExpandedHeadUnits(const Instance& in) {
+  const Dims d = DimsOf(in);
+  return IsLatentCache(d) ? 0U : static_cast<std::uint32_t>(d.heads);
+}
+std::uint32_t LatentHeadUnits(const Instance& in) {
+  const Dims d = DimsOf(in);
+  return IsLatentCache(d) ? static_cast<std::uint32_t>(d.heads) : 0U;
+}
+std::uint64_t StreamBytes(const SplitStep& s) { return s.instance->stage.width * s.rows * 4; }
+constexpr std::array kSplits{SplitOption{.kind = SplitKind::kHeads,
+                                         .collective = ir::Op::kAllReduce,
+                                         .units = ExpandedHeadUnits,
+                                         .bytes_per_step = StreamBytes,
+                                         .weights = kHeadRoles,
+                                         .state = kExpandedHeadState},
+                             SplitOption{.kind = SplitKind::kHeads,
+                                         .collective = ir::Op::kAllReduce,
+                                         .units = LatentHeadUnits,
+                                         .bytes_per_step = StreamBytes,
+                                         .weights = kHeadRoles,
+                                         .state = {}}};
 
 std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   ir::Builder& b = f.b;
@@ -399,7 +429,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
         const ir::TensorId vb_view =
             b.View(kvb, Shape({d.kv_lora_rank, d.v_dim, d.heads, 1}),
                    {unit, row_bytes, head_bytes, total_bytes}, d.qk_nope_dim * row_bytes);
-        w_vb = vb_view;
+        w_vb = b.Cont(vb_view);
       }
     }
 

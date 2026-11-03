@@ -119,7 +119,7 @@ namespace {
 
 struct TemplateProbeCache {
   std::mutex mu;
-  std::unordered_map<const tokenizer::Tokenizer*, bool> rewrite_later_system;
+  std::unordered_map<std::string, bool> rewrite_later_system;
   std::unordered_map<std::string, bool> effort_supported;
 };
 
@@ -129,6 +129,9 @@ TemplateProbeCache& ProbeCache() {
 }
 
 bool SupportsReasoningEffortCached(const Llm& model, std::string_view effort) {
+  if (!chat::IsValidReasoningEffort(effort)) {
+    return false;
+  }
   auto& cache = ProbeCache();
   const std::string key =
       std::format("{:p}:{}:{}", static_cast<const void*>(&model.tokenizer()), model.name(), effort);
@@ -138,22 +141,37 @@ bool SupportsReasoningEffortCached(const Llm& model, std::string_view effort) {
       return it->second;
     }
   }
+  const std::string alt_effort = (effort == "low") ? "high" : "low";
+  auto probe_once = [&](chat::Conversation base_probe) {
+    chat::Conversation effort_probe = base_probe;
+    effort_probe.reasoning_effort = std::string(effort);
+    auto baseline = model.RenderChat(base_probe);
+    auto trial = model.RenderChat(effort_probe);
+    if (trial && baseline && (*trial != *baseline)) {
+      return true;
+    }
+    chat::Conversation alt_probe = base_probe;
+    alt_probe.reasoning_effort = alt_effort;
+    auto alt_trial = model.RenderChat(alt_probe);
+    return trial && alt_trial && (*trial != *alt_trial);
+  };
   chat::Conversation base_probe;
   model.Defaults(base_probe);
   base_probe.messages.push_back({.role = chat::Role::kUser, .content = chat::Content("hi")});
-  chat::Conversation effort_probe = base_probe;
-  effort_probe.reasoning_effort = std::string(effort);
-  auto baseline = model.RenderChat(base_probe);
-  auto trial = model.RenderChat(effort_probe);
-  bool supported = trial && baseline && (*trial != *baseline);
+  bool supported = probe_once(base_probe);
+  if (!supported) {
+    chat::Conversation think_probe = base_probe;
+    think_probe.enable_thinking = true;
+    supported = probe_once(think_probe);
+  }
   if (!supported) {
     base_probe.messages.insert(base_probe.messages.begin(),
                                {.role = chat::Role::kSystem, .content = chat::Content("sys")});
-    effort_probe = base_probe;
-    effort_probe.reasoning_effort = std::string(effort);
-    baseline = model.RenderChat(base_probe);
-    trial = model.RenderChat(effort_probe);
-    supported = trial && baseline && (*trial != *baseline);
+    supported = probe_once(base_probe);
+    if (!supported) {
+      base_probe.enable_thinking = true;
+      supported = probe_once(base_probe);
+    }
   }
   {
     const std::scoped_lock lock(cache.mu);
@@ -165,12 +183,21 @@ bool SupportsReasoningEffortCached(const Llm& model, std::string_view effort) {
   return supported;
 }
 
+// Probes whether `model`'s chat template rejects or silently drops a
+// mid-conversation `Role::kSystem` message (e.g. templates that only inspect
+// `messages[0].role == 'system'` or raise an exception on a later system turn).
+// When the template natively renders a mid-conversation `Role::kSystem`
+// message distinctly from the conversation without it, `PrepareChat` preserves
+// the `Role::kSystem` turn as-is; only when the template refuses or drops it
+// does `PrepareChat` rewrite mid-conversation `Role::kSystem` turns to
+// `<system>\n...\n</system>` `Role::kUser` messages.
 bool RewritesLaterSystemCached(const Llm& model) {
   auto& cache = ProbeCache();
-  const tokenizer::Tokenizer* tok = &model.tokenizer();
+  const std::string key =
+      std::format("{:p}:{}", static_cast<const void*>(&model.tokenizer()), model.name());
   {
     const std::scoped_lock lock(cache.mu);
-    if (auto it = cache.rewrite_later_system.find(tok); it != cache.rewrite_later_system.end()) {
+    if (auto it = cache.rewrite_later_system.find(key); it != cache.rewrite_later_system.end()) {
       return it->second;
     }
   }
@@ -182,7 +209,7 @@ bool RewritesLaterSystemCached(const Llm& model) {
       {.role = chat::Role::kSystem, .content = chat::Content("__llmp_sys_probe__")});
   with_sys_probe.messages.push_back({.role = chat::Role::kUser, .content = chat::Content("u2")});
   chat::Conversation stripped_probe = with_sys_probe;
-  stripped_probe.messages[2].content = chat::Content(std::string{});
+  stripped_probe.messages.erase(stripped_probe.messages.begin() + 2);
   auto with_sys = model.RenderChat(with_sys_probe);
   auto without_sys = model.RenderChat(stripped_probe);
   const bool rewrite = !with_sys || (without_sys && *with_sys == *without_sys);
@@ -191,7 +218,7 @@ bool RewritesLaterSystemCached(const Llm& model) {
     if (cache.rewrite_later_system.size() >= 256) {
       cache.rewrite_later_system.clear();
     }
-    cache.rewrite_later_system[tok] = rewrite;
+    cache.rewrite_later_system[key] = rewrite;
   }
   return rewrite;
 }
@@ -214,6 +241,13 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   // prefix stays the same when a later turn changes it; sampling enforces
   // the choice (none refuses calls). None needs no tool format: without one
   // nothing renders and nothing is enforced.
+  if (request.tools && request.tools->request.size() == 0 &&
+      (request.tools->request.choice().kind == chat::ToolChoiceKind::kRequired ||
+       request.tools->request.choice().kind == chat::ToolChoiceKind::kNamed)) {
+    return std::unexpected(
+        Failure(400, "required or named tool_choice requires at least one declared tool",
+                "invalid_tool_choice", "tool_choice"));
+  }
   const bool tools =
       request.tools && request.tools->request.size() != 0 &&
       (request.tools->request.choice().kind != chat::ToolChoiceKind::kNone || model.tool_format());
@@ -312,6 +346,14 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
           Failure(400, "output_config.effort is not supported by this model's template",
                   "unsupported_parameter", "output_config"));
     }
+  } else if (request.thinking_budget_tokens) {
+    const std::string_view derived = *request.thinking_budget_tokens <= 2048    ? "low"
+                                     : *request.thinking_budget_tokens <= 8192  ? "medium"
+                                     : *request.thinking_budget_tokens <= 32768 ? "high"
+                                                                                : "xhigh";
+    if (SupportsReasoningEffortCached(model, derived)) {
+      conversation.reasoning_effort = std::string(derived);
+    }
   }
   bool has_later_system = false;
   for (std::size_t i = 1; i < conversation.messages.size(); ++i) {
@@ -323,7 +365,16 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   if (has_later_system && RewritesLaterSystemCached(model)) {
     for (std::size_t i = 1; i < conversation.messages.size(); ++i) {
       if (conversation.messages[i].role == chat::Role::kSystem) {
-        const std::string text_val = conversation.messages[i].content.text().value_or("");
+        std::string text_val;
+        if (const auto txt = conversation.messages[i].content.text()) {
+          text_val = std::string(*txt);
+        } else if (const auto* parts = conversation.messages[i].content.parts()) {
+          for (const auto& part : *parts) {
+            if (const auto* tp = std::get_if<chat::TextPart>(&part)) {
+              text_val.append(tp->text);
+            }
+          }
+        }
         conversation.messages[i].role = chat::Role::kUser;
         conversation.messages[i].content =
             chat::Content(std::format("<system>\n{}\n</system>", text_val));
@@ -381,15 +432,17 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
     result.validated_media = std::move(conversation.validated_media);
   }
   {
+    std::size_t last_user_idx = request.messages.size();
+    for (std::size_t i = request.messages.size(); i > 0; --i) {
+      if (request.messages[i - 1].role == api::Role::kUser) {
+        last_user_idx = i - 1;
+        break;
+      }
+    }
+    bool has_prefix_media = false;
     base::Sha256 scope_hasher;
     scope_hasher.Update("llmp.prefix.conditioning.v1");
     for (std::size_t i = 0; i < request.messages.size(); ++i) {
-      if (request.messages[i].role == api::Role::kSystem) {
-        scope_hasher.Update(std::format(":sys[{}]=", i));
-        if (const auto txt = request.messages[i].content.text()) {
-          scope_hasher.Update(*txt);
-        }
-      }
       if (const auto* parts = request.messages[i].content.parts()) {
         std::uint32_t part_idx = 0;
         for (const auto& p : *parts) {
@@ -407,38 +460,24 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
             const std::string digest = base::ToHex(media_hasher.Finish());
             result.media_conditioning.push_back(ConditioningInput{
                 .position = static_cast<std::uint32_t>(i * 1024 + part_idx), .digest = digest});
-            scope_hasher.Update(std::format(":media[{},{}]={}", i, part_idx, digest));
+            // Only media conditioning belonging to the reused prefix turns
+            // (before the final user turn) scopes prefix KV reuse; prompt text,
+            // tools, enable_thinking, effort, and system messages are already
+            // compared via rendered prompt tokens (N8).
+            if (i < last_user_idx) {
+              has_prefix_media = true;
+              scope_hasher.Update(std::format(":media[{},{}]={}", i, part_idx, digest));
+            }
           }
           ++part_idx;
         }
       }
     }
-    if (request.tools) {
-      for (const auto& name : request.tools->request.ExposedNames()) {
-        scope_hasher.Update(":tool=");
-        scope_hasher.Update(name);
-      }
+    if (has_prefix_media) {
+      result.caller_scope = base::ToHex(scope_hasher.Finish());
+    } else {
+      result.caller_scope.clear();
     }
-    for (const auto& tool : conversation.tools) {
-      if (const auto fn = tool.find("function")) {
-        if (const auto n = fn->find("name")) {
-          scope_hasher.Update(":tname=");
-          scope_hasher.Update(n->string());
-        }
-        if (const auto d = fn->find("description")) {
-          scope_hasher.Update(":tdesc=");
-          scope_hasher.Update(d->string());
-        }
-      }
-    }
-    if (conversation.enable_thinking.has_value()) {
-      scope_hasher.Update(*conversation.enable_thinking ? ":think=1" : ":think=0");
-    }
-    if (conversation.reasoning_effort.has_value() && !conversation.reasoning_effort->empty()) {
-      scope_hasher.Update(":effort=");
-      scope_hasher.Update(*conversation.reasoning_effort);
-    }
-    result.caller_scope = base::ToHex(scope_hasher.Finish());
   }
   auto held = api::PromptTokens::Hold(std::move(*rendered), memory);
   if (!held) {
@@ -446,24 +485,38 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   }
   result.token_storage = std::move(*held);
   const auto prompt = static_cast<std::uint32_t>(result.tokens().size());
-  if (prompt >= usable) {
+  std::uint64_t total_media_tokens = 0;
+  for (const auto& item : result.validated_media) {
+    const std::uint64_t item_tokens =
+        std::max<std::uint64_t>(item.token_count, item.estimated_tokens);
+    if (__builtin_add_overflow(total_media_tokens, item_tokens, &total_media_tokens)) {
+      return std::unexpected(ContextExceeded(usable));
+    }
+  }
+  std::uint64_t total_prompt_tokens = prompt;
+  if (__builtin_add_overflow(total_prompt_tokens, total_media_tokens, &total_prompt_tokens)) {
+    return std::unexpected(ContextExceeded(usable));
+  }
+  if (total_prompt_tokens >= usable) {
     return std::unexpected(
         Failure(400,
                 std::format("This model's maximum context length is {} tokens. However, your "
                             "messages resulted in {} tokens. Please reduce the length of the "
                             "messages.",
-                            usable, prompt),
+                            usable, total_prompt_tokens),
                 "context_length_exceeded", "messages"));
   }
-  result.max_tokens = request.max_tokens.value_or(usable - prompt);
-  if (std::uint64_t{prompt} + result.max_tokens > usable) {
-    return std::unexpected(Failure(
-        400,
-        std::format("This model's maximum context length is {} tokens. However, you requested "
-                    "{} tokens ({} in the messages, {} in the completion). Please reduce the "
-                    "length of the messages or completion.",
-                    usable, std::uint64_t{prompt} + result.max_tokens, prompt, result.max_tokens),
-        "context_length_exceeded", "messages"));
+  result.max_tokens =
+      request.max_tokens.value_or(static_cast<std::uint32_t>(usable - total_prompt_tokens));
+  if (total_prompt_tokens + result.max_tokens > usable) {
+    return std::unexpected(
+        Failure(400,
+                std::format("This model's maximum context length is {} tokens. However, you "
+                            "requested {} tokens ({} in the messages, {} in the completion). "
+                            "Please reduce the length of the messages or completion.",
+                            usable, total_prompt_tokens + result.max_tokens, total_prompt_tokens,
+                            result.max_tokens),
+                "context_length_exceeded", "messages"));
   }
   if (!tools && model.think_start() && model.think_end()) {
     const auto marker = std::ranges::find_if(

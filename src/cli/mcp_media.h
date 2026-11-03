@@ -18,7 +18,7 @@ namespace llmp::cli {
 struct McpMediaOptions {
   std::string endpoint = "http://127.0.0.1:8114";
   std::string api_key;
-  int timeout_seconds = 300;
+  int timeout_seconds = 0;
 };
 
 // Transport function for HTTP calls:

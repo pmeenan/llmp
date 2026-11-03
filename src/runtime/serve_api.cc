@@ -252,6 +252,7 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
       options.request_inactivity = std::chrono::seconds(client.request_inactivity_seconds);
       options.write_inactivity = seconds(client.write_inactivity_seconds);
       options.model_turn = std::chrono::seconds(client.model_turn_seconds);
+      options.video_job_retention = std::chrono::hours(config.memory.retention_hours);
       // A genuine hang is recovered (D-102): the I/O thread feeds the ladder
       // the node's progress (any lane's completion, any wait of the
       // driver's ending) and escalates it; the node's waits cancel at its

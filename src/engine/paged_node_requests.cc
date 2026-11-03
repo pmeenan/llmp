@@ -956,7 +956,6 @@ Status PagedNode::DirectStep(std::uint32_t stream, OpenRequest& open, sc::Device
   sc::JobResult result = sc::JobResult::kNotStarted;
   if (report) report->retirement = JobReport::Retirement::kUnproven;
   {
-    const providers::ScopedSubmitRegion submit_guard;
     auto timed = Timed(std::move(job), stream, timing);
     const auto native = execution_->Submission(id);
     if (native) {

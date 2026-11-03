@@ -829,6 +829,7 @@ std::expected<StageInstances, std::string> InstancesOf(const spec::ModelSpec& sp
     out.side.push_back(std::move(*in));
   }
   if (s.stream.mixing) {
+    if (index >= spec::kMaxComponents) return Refused("too many components");
     auto in = make(*s.stream.mixing, Site::kMixing, 0, static_cast<std::uint16_t>(index++));
     if (!in) return std::unexpected(in.error());
     if (!in->def->mixing) {
@@ -847,11 +848,13 @@ std::expected<StageInstances, std::string> InstancesOf(const spec::ModelSpec& sp
     }
   }
   if (s.heads.final_norm) {
+    if (index >= spec::kMaxComponents) return Refused("too many components");
     auto in = make(*s.heads.final_norm, Site::kFinalNorm, 0, static_cast<std::uint16_t>(index++));
     if (!in) return std::unexpected(in.error());
     out.final_norm = std::move(*in);
   }
   if (s.heads.output) {
+    if (index >= spec::kMaxComponents) return Refused("too many components");
     auto in = make(*s.heads.output, Site::kOutput, 0, static_cast<std::uint16_t>(index++));
     if (!in) return std::unexpected(in.error());
     out.output = std::move(*in);

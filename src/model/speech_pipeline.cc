@@ -767,19 +767,63 @@ std::string KokoroEnglishToIpa(std::string_view english_text) {
 
 // --------------------------------------------------------------- voice cache
 
+SpeechVoiceCache::SpeechVoiceCache(std::size_t max_entries)
+    : max_entries_(max_entries > 0 ? max_entries : 1) {}
+
+void SpeechVoiceCache::set_max_entries(std::size_t max_entries) {
+  std::lock_guard lock(mutex_);
+  max_entries_ = max_entries > 0 ? max_entries : 1;
+  while (entries_.size() > max_entries_ && !insertion_order_.empty()) {
+    const std::string oldest = std::move(insertion_order_.front());
+    insertion_order_.erase(insertion_order_.begin());
+    entries_.erase(oldest);
+  }
+}
+
+std::size_t SpeechVoiceCache::max_entries() const {
+  std::lock_guard lock(mutex_);
+  return max_entries_;
+}
+
+std::size_t SpeechVoiceCache::size() const {
+  std::lock_guard lock(mutex_);
+  return entries_.size();
+}
+
 void SpeechVoiceCache::SetEncoders(SpeakerEncoderFn speaker_encoder, CodecEncoderFn codec_encoder) {
   std::lock_guard lock(mutex_);
   ++encoder_generation_;
   speaker_encoder_ = std::move(speaker_encoder);
   codec_encoder_ = std::move(codec_encoder);
+  insertion_order_.clear();
   entries_.clear();
 }
 
 void SpeechVoiceCache::PutVoice(CachedVoiceEntry entry) { UpsertVoice(std::move(entry)); }
 
+void SpeechVoiceCache::InsertOrAssignLocked(CachedVoiceEntry entry) {
+  auto existing = entries_.find(entry.voice_id);
+  if (existing != entries_.end()) {
+    auto ord_it = std::find(insertion_order_.begin(), insertion_order_.end(), entry.voice_id);
+    if (ord_it != insertion_order_.end()) {
+      insertion_order_.erase(ord_it);
+    }
+    insertion_order_.push_back(entry.voice_id);
+    existing->second = std::move(entry);
+    return;
+  }
+  while (entries_.size() >= max_entries_ && !insertion_order_.empty()) {
+    const std::string oldest = std::move(insertion_order_.front());
+    insertion_order_.erase(insertion_order_.begin());
+    entries_.erase(oldest);
+  }
+  insertion_order_.push_back(entry.voice_id);
+  entries_.emplace(entry.voice_id, std::move(entry));
+}
+
 void SpeechVoiceCache::UpsertVoice(CachedVoiceEntry entry) {
   std::lock_guard lock(mutex_);
-  entries_[entry.voice_id] = std::move(entry);
+  InsertOrAssignLocked(std::move(entry));
 }
 
 std::optional<CachedVoiceEntry> SpeechVoiceCache::FindVoice(std::string_view voice_id) const {
@@ -874,7 +918,7 @@ std::expected<CachedVoiceEntry, std::string> SpeechVoiceCache::GetOrComputeClone
   {
     std::lock_guard lock(mutex_);
     if (encoder_generation_ == captured_gen) {
-      entries_[voice_id] = entry;
+      InsertOrAssignLocked(entry);
     }
   }
   return entry;

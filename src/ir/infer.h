@@ -38,7 +38,6 @@ struct Inferred;
 class InferenceCache {
  public:
   static constexpr std::uint64_t kAllocation = 64;
-  static constexpr std::uint64_t kMaxEntries = 65536;
 
   explicit InferenceCache(std::uint64_t limit);
   ~InferenceCache();

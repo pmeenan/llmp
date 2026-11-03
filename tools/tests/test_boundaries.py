@@ -278,7 +278,7 @@ class Check(unittest.TestCase):
 
     def test_dimension_literals_and_comparison_rules(self):
         # Non-allowlist dimension integer literal in generic kernel file
-        for dim in (3072, 3840, 7918, 25600, 51505, 130800):
+        for dim in (448, 576, 3072, 3840, 7918, 25600, 51505, 130800, 4202760):
             with self.subTest(dim=dim):
                 self.assertEqual(self.check({"src/kernels/ggml/custom.cc": f"int dim = {dim};\n"}), [
                     f"src/kernels/ggml/custom.cc:1: uses integer literal {dim}, which is not an allowed constant",
@@ -293,6 +293,23 @@ class Check(unittest.TestCase):
         # Inequality comparison against integer literal > 512 in lower.cc
         self.assertEqual(self.check({"src/kernels/ggml/lower.cc": "bool f(int w) { return w != 4096; }\n"}), [
             "src/kernels/ggml/lower.cc:1: compares != against integer literal 4096 > 512",
+        ])
+        # Constant-expression evasions (inline or via constexpr factors) are caught
+        self.assertEqual(self.check({"src/kernels/ggml/outa.cc": "bool f(int w) { return w == 128 * 32; }\n"}), [
+            "src/kernels/ggml/outa.cc:1: compares == against constant expression 128 * 32 (== 4096) > 512",
+        ])
+        self.assertEqual(self.check({"src/kernels/ggml/outa.cc": "bool f(int k) { return k == 512 * 5; }\n"}), [
+            "src/kernels/ggml/outa.cc:1: uses constant expression 512 * 5 (== 2560), which is not an allowed constant",
+            "src/kernels/ggml/outa.cc:1: compares == against constant expression 512 * 5 (== 2560) > 512",
+        ])
+        self.assertEqual(self.check({
+            "src/kernels/ggml/qhead.cc": (
+                "constexpr int kThreads = 128;\n"
+                "constexpr int kPerThread = 32;\n"
+                "bool f(int w) { return w == (kThreads * kPerThread); }\n"
+            ),
+        }), [
+            "src/kernels/ggml/qhead.cc:3: compares == against constant expression (kThreads * kPerThread) (== 4096) > 512",
         ])
         # Equality comparison against integer literal <= 512 passes
         self.assertEqual(self.check({"src/kernels/ggml/capabilities.cc": "bool f(int w) { return w == 256; }\n"}), [])

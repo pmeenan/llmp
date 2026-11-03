@@ -718,10 +718,17 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
     Mapped slots;
     void* landing_allocation = nullptr;  // raw owner retained if a read stalls
     std::byte* landing = nullptr;
+    void* prefetch_landing_allocation = nullptr;
+    std::byte* prefetch_landing = nullptr;
     std::uint64_t* sources = nullptr;
     std::uint32_t* count = nullptr;
     std::unique_ptr<providers::Storage> storage;
     PleRowReadAhead read_ahead{};
+    PleRowReadAhead prefetch_ahead{};
+    PleRowPlan prefetched_plan{};
+    std::optional<PleRowPlan> pending_prefetch_plan{};
+    bool prefetch_ready = false;
+    std::uint8_t prefetch_age = 0;
     // A read gave up with reads still in flight (ReadPleRows): nothing may
     // reuse the ring or the landing until their completions are harvested.
     // Only that harvest proves them (SettleRowReads), never a stream fence.

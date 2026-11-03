@@ -141,6 +141,11 @@ std::expected<void, Error> Apply(std::vector<Tensor>& tensors,
     }
     const std::optional<std::size_t> marker = mcg ? mcg : mul1;
     const Codebook codebook = mcg ? Codebook::kMcg : mul1 ? Codebook::kMul1 : Codebook::k3Inst;
+    if (half_bit && (codebook != Codebook::kMul1 || last / 16 < 1 || last / 16 > 3)) {
+      return refuse(
+          Rule::kUnsupported,
+          "an EXL3 half-bit trellis rate other than mul1 at 1.5, 2.5 or 3.5 bits a weight");
+    }
     if (stated && *stated != codebook) {
       return refuse(Rule::kQuantization,
                     "an EXL3 linear whose codebook marker is not the config's codebook");

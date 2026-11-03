@@ -911,6 +911,9 @@ class PagedNode {
   }
   // Requests and pieces the storage lane has handed io_uring so far.
   std::uint64_t requests() const { return counting_->requests.load(); }
+  const std::string& zone_buffer_registration_error() const noexcept {
+    return zone_buffer_registration_error_;
+  }
   // One job on `stream` over `closure`: a step of the request open there
   // (refused unless every entry of its closure, extent and contents, is
   // the request's), or else a program of its own that materializes and
@@ -1266,6 +1269,7 @@ class PagedNode {
   std::uint64_t request_ = 0;
   bool torn_down_ = false;
   bool zone_buffers_registered_ = false;
+  std::string zone_buffer_registration_error_;
   bool hang_cancelled_ = false;   // TakeHangCancelled
   std::vector<StepTimes> times_;  // by compute stream
   std::uint64_t direct_steps_ = 0;

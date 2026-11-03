@@ -89,6 +89,15 @@ enum class QuantScheme : std::uint8_t {
   kCompressedPack
 };
 
+struct CompressedPackGroup {
+  std::uint8_t bits = 0;
+  std::uint32_t group_size = 0;
+  bool symmetric = false;
+  std::vector<std::string> targets{};
+  std::vector<std::string> exclude{};
+  bool operator==(const CompressedPackGroup&) const = default;
+};
+
 struct Quantization {
   std::string method{};                          // "modelopt"
   std::string algorithm{};                       // NVFP4, W4A16_NVFP4, MXFP8, MXFP4, W4A16_MXFP4,
@@ -103,6 +112,7 @@ struct Quantization {
   bool symmetric = false;
   bool desc_act = false;
   bool gptq_v2 = false;
+  std::vector<CompressedPackGroup> pack_groups{};
   bool operator==(const Quantization&) const = default;
 };
 

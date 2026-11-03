@@ -29,6 +29,8 @@ struct Rope {
   float beta_slow = 0;
   bool inverse = false;
 };
+bool OutAFits(std::uint64_t per, std::uint64_t o_rank, std::uint64_t groups, std::uint64_t head_dim,
+              std::uint64_t heads, std::uint32_t dims, std::uint32_t offset);
 cudaError_t OutA(const void* scales, const void* codes, const float* heads, float* low, void* table,
                  void* quantized, std::uint32_t rows, Rope rope, cudaStream_t stream);
 

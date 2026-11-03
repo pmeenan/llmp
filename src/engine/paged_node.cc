@@ -278,15 +278,35 @@ Status PagedNode::Open() {
   if (!mapped) {
     return mapped;
   }
-  std::vector<providers::IoSegment> segments;
-  segments.reserve(settings_.slots);
-  for (std::size_t i = 0; i < settings_.slots; ++i) {
-    segments.push_back(providers::IoSegment{
-        .memory = reinterpret_cast<std::byte*>(zone_.base + (i * settings_.slot_bytes)),
-        .length = static_cast<std::uint32_t>(settings_.slot_bytes),
-    });
+  const std::uint64_t zone_bytes = settings_.slots * settings_.slot_bytes;
+  if (zone_bytes > 0 && zone_bytes <= (1ULL << 30)) {
+    const std::array<providers::IoSegment, 1> whole{providers::IoSegment{
+        .memory = reinterpret_cast<std::byte*>(zone_.base),
+        .length = static_cast<std::uint32_t>(zone_bytes),
+    }};
+    if (auto reg = storage_->RegisterBuffers(whole); reg.has_value()) {
+      zone_buffers_registered_ = true;
+      zone_buffer_registration_error_.clear();
+    } else {
+      zone_buffer_registration_error_ = reg.error().message();
+    }
   }
-  zone_buffers_registered_ = storage_->RegisterBuffers(segments).has_value();
+  if (!zone_buffers_registered_) {
+    std::vector<providers::IoSegment> segments;
+    segments.reserve(settings_.slots);
+    for (std::size_t i = 0; i < settings_.slots; ++i) {
+      segments.push_back(providers::IoSegment{
+          .memory = reinterpret_cast<std::byte*>(zone_.base + (i * settings_.slot_bytes)),
+          .length = static_cast<std::uint32_t>(settings_.slot_bytes),
+      });
+    }
+    if (auto reg = storage_->RegisterBuffers(segments); reg.has_value()) {
+      zone_buffers_registered_ = true;
+      zone_buffer_registration_error_.clear();
+    } else {
+      zone_buffer_registration_error_ = reg.error().message();
+    }
+  }
   return {};
 }
 

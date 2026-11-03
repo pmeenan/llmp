@@ -512,6 +512,10 @@ Status Server::Start(bool snapshot) {
   if (!prepaid) {
     if (auto r = node_.Open(); !r) return r;
   }
+  if (!node_.zone_buffers_registered() && !node_.zone_buffer_registration_error().empty()) {
+    Log(std::format("storage: zone buffer registration fell back to unregistered I/O: {}",
+                    node_.zone_buffer_registration_error()));
+  }
   // The physical memory policy (D-124 as amended): `[memory] mode`, or the
   // device's default, dedicated where its memory is the host's (the
   // GB10's) and shared on a discrete GPU, whose budget is its own.

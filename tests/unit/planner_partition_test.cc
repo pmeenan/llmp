@@ -2149,5 +2149,330 @@ TEST(PartitionTest, CapacityInventoryCannotWrapOrAliasConflictingFormats) {
   EXPECT_NE(conflict.error().find("conflicting formats"), std::string::npos);
 }
 
+TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAssignment) {
+  for (const std::string_view kind :
+       {"attention.mla", "attention.kda", "attention.mamba2", "attention.gdn"}) {
+    SCOPED_TRACE(kind);
+    const auto* def = components::Find(kind, 1);
+    ASSERT_NE(def, nullptr);
+    EXPECT_FALSE(def->splits.empty());
+    for (const auto& split : def->splits) {
+      EXPECT_EQ(split.kind, SplitKind::kHeads);
+      EXPECT_EQ(split.collective, ir::Op::kAllReduce);
+      EXPECT_NE(split.units, nullptr);
+      EXPECT_EQ(split.weights.size(), def->roles.size());
+    }
+  }
+
+  const auto verify_tp2 = [](std::string_view label, const spec::ComponentRef& comp,
+                             std::vector<BoundTensor> layer_tensors,
+                             std::vector<std::string> folds = {}) {
+    SCOPED_TRACE(label);
+    spec::ModelSpec s;
+    s.pipeline = spec::PipelineKind::kLlm;
+    spec::Stage stage{
+        .name = "target", .role = spec::StageRole::kTarget, .artifact = 0, .context = kContext};
+    stage.folds = std::move(folds);
+    stage.embedding = C("embedding.token", {P("scale", R(1.0))}, {{"table", "token_embd.weight"}});
+    stage.stream = {.streams = 1, .width = 64, .mixing = std::nullopt};
+    stage.heads.final_norm = C("norm.rms", {P("eps", R(1e-6))}, {{"weight", "output_norm.weight"}});
+    stage.heads.output = C("head.linear", {}, {{"weight", "output.weight"}});
+    spec::Layer l;
+    l.components.push_back(comp);
+    stage.layers.push_back(std::move(l));
+    s.stages.push_back(std::move(stage));
+    spec::Canonicalize(s);
+
+    std::vector<BoundTensor> tensors{
+        {.name = "token_embd.weight", .format = Format(Encoding::kF32, {64, kVocab})},
+        {.name = "output_norm.weight", .format = Format(Encoding::kF32, {64})},
+        {.name = "output.weight", .format = Format(Encoding::kF32, {64, kVocab})},
+    };
+    for (auto& bt : layer_tensors) tensors.push_back(std::move(bt));
+
+    const auto valid = components::ValidateSpec(s, tensors);
+    ASSERT_TRUE(valid.has_value()) << valid.error();
+    auto model = ModelOf(s, 0, tensors);
+    ASSERT_TRUE(model.has_value()) << model.error();
+    auto a =
+        AssignPipeline(*model, Uniform(2, kAmple), Mix(), {.stages = {{0, 1}}, .first_layer = {0}});
+    ASSERT_TRUE(a.has_value()) << a.error();
+    ASSERT_EQ(a->per_layer.size(), 1U);
+    ASSERT_EQ(a->per_layer[0].size(), 1U);
+    EXPECT_EQ(a->per_layer[0][0].split, SplitKind::kHeads);
+
+    const auto layout = components::StageLayout(s, 0, kContext, kMaxRows);
+    ASSERT_TRUE(layout.has_value()) << layout.error();
+    const StepShape shape{.segments = {Seg(0, 4, 0, 1)}};
+    auto step = components::BuildStep(s, 0, shape, {.tensors = tensors, .state = &*layout});
+    ASSERT_TRUE(step.has_value()) << step.error();
+    auto part = Partition(step->graph, *a);
+    ASSERT_TRUE(part.has_value()) << part.error();
+    ASSERT_EQ(part->devices.size(), 2U);
+
+    const auto* def = components::Find(comp.kind, comp.version);
+    ASSERT_NE(def, nullptr);
+    const auto& split_opt = def->splits[a->per_layer[0][0].option];
+
+    for (const DeviceGraph& dg : part->devices) {
+      for (const components::StepWeight& sw : step->weights) {
+        if (sw.ref.component != 1) continue;
+        const auto& rs = split_opt.weights[sw.ref.role];
+        if (rs.dim == 0xFF) continue;
+        bool found = false;
+        for (const LeafBinding& lb : dg.leaves) {
+          if (lb.source == sw.tensor) {
+            found = true;
+            EXPECT_EQ(lb.slice.parts, 2U)
+                << "role " << def->roles[sw.ref.role].name << " on device " << dg.device;
+          }
+        }
+        EXPECT_TRUE(found) << "role " << def->roles[sw.ref.role].name;
+      }
+      for (const components::StepState& ss : step->state) {
+        bool should_split = false;
+        for (const auto& st_split : split_opt.state) {
+          if (st_split.tensor == ss.ref.tensor && st_split.dim != 0xFF) should_split = true;
+        }
+        if (!should_split) continue;
+        bool found = false;
+        for (const LeafBinding& lb : dg.leaves) {
+          if (lb.source == ss.tensor) {
+            found = true;
+            EXPECT_EQ(lb.slice.parts, 2U)
+                << "state " << ss.ref.tensor << " on device " << dg.device;
+          }
+        }
+        EXPECT_TRUE(found) << "state " << ss.ref.tensor;
+      }
+      std::size_t all_reduce = 0;
+      std::size_t all_gather = 0;
+      for (const ir::Node& n : dg.graph.nodes()) {
+        if (n.key.op == ir::Op::kAllReduce) ++all_reduce;
+        if (n.key.op == ir::Op::kAllGather) ++all_gather;
+      }
+      EXPECT_EQ(all_reduce, 1U) << "device " << dg.device;
+      EXPECT_EQ(all_gather, 0U) << "device " << dg.device;
+    }
+
+    Tiny tiny{.spec = std::move(s), .tensors = std::move(tensors)};
+    TinySteps(tiny, *a, 5e-3);
+  };
+
+  // 1. attention.mla (expanded)
+  verify_tp2(
+      "attention.mla (expanded)",
+      C("attention.mla",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("q_lora_rank", I(16)),
+         P("kv_lora_rank", I(16)), P("qk_nope_dim", I(16)), P("qk_rope_dim", I(16)),
+         P("v_dim", I(16)), P("cache", N("expanded")), P("split_kv_b", ParamValue(true))},
+        {{"norm", "blk.0.attn_norm.weight"},
+         {"q_a", "blk.0.attn_q_a.weight"},
+         {"q_a_norm", "blk.0.attn_q_a_norm.weight"},
+         {"q_b", "blk.0.attn_q_b.weight"},
+         {"kv_a", "blk.0.attn_kv_a_mqa.weight"},
+         {"kv_a_norm", "blk.0.attn_kv_a_norm.weight"},
+         {"k_b", "blk.0.attn_k_b.weight"},
+         {"v_b", "blk.0.attn_v_b.weight"},
+         {"output", "blk.0.attn_output.weight"}}),
+      {
+          {.name = "blk.0.attn_norm.weight", .format = Format(Encoding::kF32, {64})},
+          {.name = "blk.0.attn_q_a.weight", .format = Format(Encoding::kF32, {64, 16})},
+          {.name = "blk.0.attn_q_a_norm.weight", .format = Format(Encoding::kF32, {16})},
+          {.name = "blk.0.attn_q_b.weight", .format = Format(Encoding::kF32, {16, 128})},
+          {.name = "blk.0.attn_kv_a_mqa.weight", .format = Format(Encoding::kF32, {64, 32})},
+          {.name = "blk.0.attn_kv_a_norm.weight", .format = Format(Encoding::kF32, {16})},
+          {.name = "blk.0.attn_k_b.weight", .format = Format(Encoding::kF32, {16, 16, 4})},
+          {.name = "blk.0.attn_v_b.weight", .format = Format(Encoding::kF32, {16, 16, 4})},
+          {.name = "blk.0.attn_output.weight", .format = Format(Encoding::kF32, {64, 64})},
+      });
+
+  // 2. attention.mla (latent)
+  verify_tp2(
+      "attention.mla (latent)",
+      C("attention.mla",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("q_lora_rank", I(16)),
+         P("kv_lora_rank", I(16)), P("qk_nope_dim", I(16)), P("qk_rope_dim", I(16)),
+         P("v_dim", I(16)), P("cache", N("latent")), P("split_kv_b", ParamValue(true))},
+        {{"norm", "blk.0.attn_norm.weight"},
+         {"q_a", "blk.0.attn_q_a.weight"},
+         {"q_a_norm", "blk.0.attn_q_a_norm.weight"},
+         {"q_b", "blk.0.attn_q_b.weight"},
+         {"kv_a", "blk.0.attn_kv_a_mqa.weight"},
+         {"kv_a_norm", "blk.0.attn_kv_a_norm.weight"},
+         {"k_b", "blk.0.attn_k_b.weight"},
+         {"v_b", "blk.0.attn_v_b.weight"},
+         {"output", "blk.0.attn_output.weight"}}),
+      {
+          {.name = "blk.0.attn_norm.weight", .format = Format(Encoding::kF32, {64})},
+          {.name = "blk.0.attn_q_a.weight", .format = Format(Encoding::kF32, {64, 16})},
+          {.name = "blk.0.attn_q_a_norm.weight", .format = Format(Encoding::kF32, {16})},
+          {.name = "blk.0.attn_q_b.weight", .format = Format(Encoding::kF32, {16, 128})},
+          {.name = "blk.0.attn_kv_a_mqa.weight", .format = Format(Encoding::kF32, {64, 32})},
+          {.name = "blk.0.attn_kv_a_norm.weight", .format = Format(Encoding::kF32, {16})},
+          {.name = "blk.0.attn_k_b.weight", .format = Format(Encoding::kF32, {16, 16, 4})},
+          {.name = "blk.0.attn_v_b.weight", .format = Format(Encoding::kF32, {16, 16, 4})},
+          {.name = "blk.0.attn_output.weight", .format = Format(Encoding::kF32, {64, 64})},
+      });
+
+  // 3. attention.kda
+  verify_tp2("attention.kda",
+             C("attention.kda",
+               {P("placement", N("pre")), P("output_gate", N("sigmoid")), P("eps", R(1e-6)),
+                P("heads", I(4)), P("head_dim", I(16)), P("conv", I(4)), P("f_rank", I(16)),
+                P("g_rank", I(16)), P("a_log", ParamValue(false))},
+               {{"input_norm", "blk.0.attn_norm.weight"},
+                {"q", "blk.0.attn_q.weight"},
+                {"k", "blk.0.attn_k.weight"},
+                {"v", "blk.0.attn_v.weight"},
+                {"q_conv", "blk.0.ssm_q_conv.weight"},
+                {"k_conv", "blk.0.ssm_k_conv.weight"},
+                {"v_conv", "blk.0.ssm_v_conv.weight"},
+                {"f_a", "blk.0.ssm_f_a.weight"},
+                {"f_b", "blk.0.ssm_f_b.weight"},
+                {"dt_bias", "blk.0.ssm_dt.bias"},
+                {"a", "blk.0.ssm_a"},
+                {"beta", "blk.0.ssm_beta.weight"},
+                {"g_a", "blk.0.ssm_g_a.weight"},
+                {"g_b", "blk.0.ssm_g_b.weight"},
+                {"norm", "blk.0.ssm_norm.weight"},
+                {"output", "blk.0.attn_output.weight"}}),
+             {
+                 {.name = "blk.0.attn_norm.weight", .format = Format(Encoding::kF32, {64})},
+                 {.name = "blk.0.attn_q.weight", .format = Format(Encoding::kF32, {64, 64})},
+                 {.name = "blk.0.attn_k.weight", .format = Format(Encoding::kF32, {64, 64})},
+                 {.name = "blk.0.attn_v.weight", .format = Format(Encoding::kF32, {64, 64})},
+                 {.name = "blk.0.ssm_q_conv.weight", .format = Format(Encoding::kF32, {4, 64})},
+                 {.name = "blk.0.ssm_k_conv.weight", .format = Format(Encoding::kF32, {4, 64})},
+                 {.name = "blk.0.ssm_v_conv.weight", .format = Format(Encoding::kF32, {4, 64})},
+                 {.name = "blk.0.ssm_f_a.weight", .format = Format(Encoding::kF32, {64, 16})},
+                 {.name = "blk.0.ssm_f_b.weight", .format = Format(Encoding::kF32, {16, 64})},
+                 {.name = "blk.0.ssm_dt.bias", .format = Format(Encoding::kF32, {64})},
+                 {.name = "blk.0.ssm_a", .format = Format(Encoding::kF32, {4})},
+                 {.name = "blk.0.ssm_beta.weight", .format = Format(Encoding::kF32, {64, 4})},
+                 {.name = "blk.0.ssm_g_a.weight", .format = Format(Encoding::kF32, {64, 16})},
+                 {.name = "blk.0.ssm_g_b.weight", .format = Format(Encoding::kF32, {16, 64})},
+                 {.name = "blk.0.ssm_norm.weight", .format = Format(Encoding::kF32, {16})},
+                 {.name = "blk.0.attn_output.weight", .format = Format(Encoding::kF32, {64, 64})},
+             });
+
+  // 4. attention.mamba2
+  verify_tp2("attention.mamba2",
+             C("attention.mamba2",
+               {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("head_dim", I(16)),
+                P("state_size", I(16)), P("groups", I(2)), P("conv", I(4)),
+                P("a_log", ParamValue(false)), P("conv_bias", ParamValue(false))},
+               {{"input_norm", "blk.0.attn_norm.weight"},
+                {"in_proj", "blk.0.ssm_in.weight"},
+                {"conv", "blk.0.ssm_conv1d.weight"},
+                {"dt_bias", "blk.0.ssm_dt.bias"},
+                {"a", "blk.0.ssm_a"},
+                {"d", "blk.0.ssm_d"},
+                {"norm", "blk.0.ssm_norm.weight"},
+                {"output", "blk.0.ssm_out.weight"}}),
+             {
+                 {.name = "blk.0.attn_norm.weight", .format = Format(Encoding::kF32, {64})},
+                 {.name = "blk.0.ssm_in.weight", .format = Format(Encoding::kF32, {64, 196})},
+                 {.name = "blk.0.ssm_conv1d.weight", .format = Format(Encoding::kF32, {4, 128})},
+                 {.name = "blk.0.ssm_dt.bias", .format = Format(Encoding::kF32, {4})},
+                 {.name = "blk.0.ssm_a", .format = Format(Encoding::kF32, {4})},
+                 {.name = "blk.0.ssm_d", .format = Format(Encoding::kF32, {4})},
+                 {.name = "blk.0.ssm_norm.weight", .format = Format(Encoding::kF32, {64})},
+                 {.name = "blk.0.ssm_out.weight", .format = Format(Encoding::kF32, {64, 64})},
+             });
+
+  // 5. attention.gdn
+  verify_tp2("attention.gdn",
+             C("attention.gdn",
+               {P("placement", N("pre")), P("output_gate", N("silu")), P("eps", R(1e-6)),
+                P("k_heads", I(2)), P("v_heads", I(4)), P("head_dim", I(16)), P("conv", I(4)),
+                P("a_log", ParamValue(false))},
+               {{"input_norm", "blk.0.attn_norm.weight"},
+                {"qkv", "blk.0.attn_qkv.weight"},
+                {"gate", "blk.0.attn_gate.weight"},
+                {"beta", "blk.0.ssm_beta.weight"},
+                {"alpha", "blk.0.ssm_alpha.weight"},
+                {"dt_bias", "blk.0.ssm_dt.bias"},
+                {"a", "blk.0.ssm_a"},
+                {"conv", "blk.0.ssm_conv1d.weight"},
+                {"norm", "blk.0.ssm_norm.weight"},
+                {"output", "blk.0.ssm_out.weight"}}),
+             {
+                 {.name = "blk.0.attn_norm.weight", .format = Format(Encoding::kF32, {64})},
+                 {.name = "blk.0.attn_qkv.weight", .format = Format(Encoding::kF32, {64, 128})},
+                 {.name = "blk.0.attn_gate.weight", .format = Format(Encoding::kF32, {64, 64})},
+                 {.name = "blk.0.ssm_beta.weight", .format = Format(Encoding::kF32, {64, 4})},
+                 {.name = "blk.0.ssm_alpha.weight", .format = Format(Encoding::kF32, {64, 4})},
+                 {.name = "blk.0.ssm_dt.bias", .format = Format(Encoding::kF32, {4})},
+                 {.name = "blk.0.ssm_a", .format = Format(Encoding::kF32, {4})},
+                 {.name = "blk.0.ssm_conv1d.weight", .format = Format(Encoding::kF32, {4, 128})},
+                 {.name = "blk.0.ssm_norm.weight", .format = Format(Encoding::kF32, {16})},
+                 {.name = "blk.0.ssm_out.weight", .format = Format(Encoding::kF32, {64, 64})},
+             },
+             {"gdn.value_heads_tiled", "ssm.a_neg_exp"});
+
+  // F3: Verify that attention.dense with output_bias = true (gpt-oss) and ffn.glu with
+  // gated = false / ungated = false (Phi-3 fused gate_up) are refused by multi-device TP Fits
+  // and remain unsplit (SplitKind::kNone).
+  {
+    spec::ModelSpec s;
+    s.pipeline = spec::PipelineKind::kLlm;
+    spec::Stage stage{
+        .name = "target", .role = spec::StageRole::kTarget, .artifact = 0, .context = 256};
+    stage.embedding = C("embedding.token", {P("scale", R(1.0))}, {{"table", "token_embd.weight"}});
+    stage.stream = {.streams = 1, .width = 64, .mixing = std::nullopt};
+    stage.heads.final_norm = C("norm.rms", {P("eps", R(1e-6))}, {{"weight", "output_norm.weight"}});
+    stage.heads.output = C("head.linear", {}, {{"weight", "output.weight"}});
+    spec::Layer l;
+    l.components.push_back(
+        C("attention.dense",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("kv_heads", I(2)),
+           P("key_dim", I(16)), P("value_dim", I(16)), P("scale", R(0.25)), P("window", I(0)),
+           P("rotation", N("normal")), P("rope_dims", I(16)), P("rope_base", R(10000.0)),
+           P("rope_scale", R(1.0)), P("output_bias", ParamValue(true))},
+          {{"norm", "blk.0.attn_norm.weight"},
+           {"q", "blk.0.attn_q.weight"},
+           {"k", "blk.0.attn_k.weight"},
+           {"v", "blk.0.attn_v.weight"},
+           {"output", "blk.0.attn_output.weight"},
+           {"output_bias", "blk.0.attn_output.bias"}}));
+    l.components.push_back(
+        C("ffn.glu",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("silu")),
+           P("hidden", I(128)), P("gated", ParamValue(false))},
+          {{"norm", "blk.0.ffn_norm.weight"},
+           {"up", "blk.0.ffn_up.weight"},
+           {"down", "blk.0.ffn_down.weight"}}));
+    stage.layers.push_back(std::move(l));
+    s.stages.push_back(std::move(stage));
+    spec::Canonicalize(s);
+
+    std::vector<BoundTensor> tensors{
+        {.name = "token_embd.weight", .format = Format(Encoding::kF32, {64, 128})},
+        {.name = "output_norm.weight", .format = Format(Encoding::kF32, {64})},
+        {.name = "output.weight", .format = Format(Encoding::kF32, {64, 128})},
+        {.name = "blk.0.attn_norm.weight", .format = Format(Encoding::kF32, {64})},
+        {.name = "blk.0.attn_q.weight", .format = Format(Encoding::kF32, {64, 64})},
+        {.name = "blk.0.attn_k.weight", .format = Format(Encoding::kF32, {64, 32})},
+        {.name = "blk.0.attn_v.weight", .format = Format(Encoding::kF32, {64, 32})},
+        {.name = "blk.0.attn_output.weight", .format = Format(Encoding::kF32, {64, 64})},
+        {.name = "blk.0.attn_output.bias", .format = Format(Encoding::kF32, {64})},
+        {.name = "blk.0.ffn_norm.weight", .format = Format(Encoding::kF32, {64})},
+        {.name = "blk.0.ffn_up.weight", .format = Format(Encoding::kF32, {64, 256})},
+        {.name = "blk.0.ffn_down.weight", .format = Format(Encoding::kF32, {128, 64})},
+    };
+    ASSERT_TRUE(components::ValidateSpec(s, tensors).has_value());
+    auto model = ModelOf(s, 0, tensors);
+    ASSERT_TRUE(model.has_value()) << model.error();
+    auto a =
+        AssignPipeline(*model, Uniform(2, kAmple), Mix(), {.stages = {{0, 1}}, .first_layer = {0}});
+    ASSERT_TRUE(a.has_value()) << a.error();
+    ASSERT_EQ(a->per_layer.size(), 1U);
+    ASSERT_EQ(a->per_layer[0].size(), 2U);
+    EXPECT_EQ(a->per_layer[0][0].split, SplitKind::kNone);
+    EXPECT_EQ(a->per_layer[0][1].split, SplitKind::kNone);
+  }
+}
+
 }  // namespace
 }  // namespace llmp::planner

@@ -966,4 +966,35 @@ std::expected<Rendered, Error> RenderGemma4April(const Conversation& c) {
   return RenderGemma4Variant(c, {.july = false});
 }
 
+bool GemmaToolCallsHaveTypedResponses(const Conversation& c) {
+  auto projected = ProjectContent(c);
+  if (!projected) {
+    return false;
+  }
+  const auto& messages = projected->messages;
+  for (std::size_t i = 0; i < messages.size(); ++i) {
+    if (messages[i].role != Role::kAssistant || messages[i].tool_calls.empty()) {
+      continue;
+    }
+    std::size_t count = 0;
+    for (std::size_t k = i + 1; k < messages.size() && messages[k].role == Role::kTool; ++k) {
+      ++count;
+      const auto assoc = messages[k].resolved_tool_call;
+      const auto implied = messages[k].implied_name_call;
+      const bool has_name = (assoc && *assoc < messages[i].tool_calls.size() &&
+                             !messages[i].tool_calls[*assoc].name.empty()) ||
+                            !messages[k].tool_result_name.empty() ||
+                            (implied && *implied < messages[i].tool_calls.size() &&
+                             !messages[i].tool_calls[*implied].name.empty());
+      if (!has_name) {
+        return false;
+      }
+    }
+    if (count != messages[i].tool_calls.size()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace llmp::chat

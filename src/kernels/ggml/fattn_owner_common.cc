@@ -84,12 +84,24 @@ std::expected<void, KernelFailure> CheckOwnerCommonShape(const OwnerCommonShape&
         if (s.kv_cells[o] <= 0 || s.kv_cells[o] > s.cells || s.kv_cells[o] % 256 != 0)
           return Rejected("owner common MMA bounded roots require 256-aligned actual widths");
       }
+    } else {
+      for (std::size_t o = 0; o < static_cast<std::size_t>(s.owners); ++o) {
+        if (s.kv_cells[o] != 0 && s.kv_cells[o] != s.cells)
+          return Rejected("owner common MMA unbounded roots require full padded KV width");
+      }
     }
   } else {
+    if (s.cells > 512)
+      return Rejected("owner common runtime fallback is bounded to at most 512 KV cells");
     if (s.bounded_roots) {
       for (std::size_t o = 0; o < static_cast<std::size_t>(s.owners); ++o) {
         if (s.kv_cells[o] <= 0 || s.kv_cells[o] > s.cells)
           return Rejected("owner common runtime bounded roots require valid actual widths");
+      }
+    } else {
+      for (std::size_t o = 0; o < static_cast<std::size_t>(s.owners); ++o) {
+        if (s.kv_cells[o] != 0 && s.kv_cells[o] != s.cells)
+          return Rejected("owner common runtime unbounded roots require full padded KV width");
       }
     }
   }

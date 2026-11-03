@@ -328,7 +328,7 @@ __global__ void MoeCombineKernel(const float4* __restrict__ down,
 // __restrict__: llmp.gdn.step passes the same state for both (each warp
 // reads its columns into registers before any is written, and writes only
 // its own).
-template <int kColumns, int kSk = 128, bool kSsd = false>
+template <int kColumns, int kSk = 128>
 __global__ void __launch_bounds__(128)
     GdnColumnsKernel(const float* __restrict__ q, const float* __restrict__ k,
                      const float* __restrict__ v, const float* __restrict__ g,
@@ -408,49 +408,33 @@ __global__ void __launch_bounds__(128)
       load(t + 1);
     }
     float at[kColumns];
-    if constexpr (kSsd) {
+    float kv[kColumns];
+#pragma unroll
+    for (int c = 0; c < kColumns; ++c) {
+      kv[c] = fmaf(kr[0], s[c][0], 0.0f);
+#pragma unroll
+      for (int r = 1; r < kRows; ++r) {
+        kv[c] = fmaf(kr[r], s[c][r], kv[c]);
+      }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
 #pragma unroll
       for (int c = 0; c < kColumns; ++c) {
-        const float delta = __fmul_rn(beta_t, vr[c]);
-#pragma unroll
-        for (int r = 0; r < kRows; ++r) {
-          s[c][r] = fmaf(g_t, s[c][r], __fmul_rn(kr[r], delta));
-        }
-        at[c] = fmaf(qr[0], s[c][0], 0.0f);
-#pragma unroll
-        for (int r = 1; r < kRows; ++r) {
-          at[c] = fmaf(qr[r], s[c][r], at[c]);
-        }
+        kv[c] = __fadd_rn(kv[c], __shfl_xor_sync(0xffffffffu, kv[c], offset, 32));
       }
-    } else {
-      float kv[kColumns];
+    }
 #pragma unroll
-      for (int c = 0; c < kColumns; ++c) {
-        kv[c] = fmaf(kr[0], s[c][0], 0.0f);
+    for (int c = 0; c < kColumns; ++c) {
+      const float delta = __fmul_rn(beta_t, fmaf(-g_t, kv[c], vr[c]));
 #pragma unroll
-        for (int r = 1; r < kRows; ++r) {
-          kv[c] = fmaf(kr[r], s[c][r], kv[c]);
-        }
+      for (int r = 0; r < kRows; ++r) {
+        s[c][r] = fmaf(g_t, s[c][r], __fmul_rn(kr[r], delta));
       }
+      at[c] = fmaf(qr[0], s[c][0], 0.0f);
 #pragma unroll
-      for (int offset = 16; offset > 0; offset >>= 1) {
-#pragma unroll
-        for (int c = 0; c < kColumns; ++c) {
-          kv[c] = __fadd_rn(kv[c], __shfl_xor_sync(0xffffffffu, kv[c], offset, 32));
-        }
-      }
-#pragma unroll
-      for (int c = 0; c < kColumns; ++c) {
-        const float delta = __fmul_rn(beta_t, fmaf(-g_t, kv[c], vr[c]));
-#pragma unroll
-        for (int r = 0; r < kRows; ++r) {
-          s[c][r] = fmaf(g_t, s[c][r], __fmul_rn(kr[r], delta));
-        }
-        at[c] = fmaf(qr[0], s[c][0], 0.0f);
-#pragma unroll
-        for (int r = 1; r < kRows; ++r) {
-          at[c] = fmaf(qr[r], s[c][r], at[c]);
-        }
+      for (int r = 1; r < kRows; ++r) {
+        at[c] = fmaf(qr[r], s[c][r], at[c]);
       }
     }
 #pragma unroll
@@ -550,11 +534,13 @@ __global__ void __launch_bounds__(128)
     float qr[kRows];
     float gr[kRows];
     float vr[kColumns];
+    const float g_scalar = (g_channels == 1) ? expf(gn[0]) : 0.0f;
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
+      const int row = (r * 32) + lane;
       kr[r] = kn[r];
       qr[r] = qn[r];
-      gr[r] = expf(gn[r]);
+      gr[r] = (row < sk) ? ((g_channels == 1) ? g_scalar : expf(gn[r])) : 0.0f;
     }
 #pragma unroll
     for (int c = 0; c < kColumns; ++c) {
@@ -1957,7 +1943,7 @@ std::expected<void, KernelFailure> RunGatedDeltaNetColumns(LaunchContext& launch
     auto* dst = static_cast<float*>(node->data);
     const dim3 block(32, 4);
     const dim3 grid(static_cast<unsigned>(heads), kS / (4 * kGdnColumns));
-    GdnColumnsKernel<kGdnColumns, 128, false><<<grid, block, 0, context.stream()>>>(
+    GdnColumnsKernel<kGdnColumns, 128><<<grid, block, 0, context.stream()>>>(
         static_cast<const float*>(q->data), static_cast<const float*>(node->src[1]->data),
         static_cast<const float*>(v->data), static_cast<const float*>(node->src[3]->data),
         static_cast<const float*>(beta->data), static_cast<const float*>(node->src[5]->data), dst,
@@ -2005,7 +1991,7 @@ std::expected<void, KernelFailure> RunGdnStep(LaunchContext& launch, ggml_tensor
     float* state_out = LlmpOpInt(node, 0) == 1 ? nullptr : state;
     const dim3 block(32, 4);
     const dim3 grid(static_cast<unsigned>(heads), kS / (4 * kGdnColumns));
-    GdnColumnsKernel<kGdnColumns, 128, false><<<grid, block, 0, context.stream()>>>(
+    GdnColumnsKernel<kGdnColumns, 128><<<grid, block, 0, context.stream()>>>(
         static_cast<const float*>(q->data), static_cast<const float*>(node->src[1]->data),
         static_cast<const float*>(v->data), static_cast<const float*>(node->src[3]->data),
         static_cast<const float*>(beta->data), state, static_cast<float*>(node->data), state_out,

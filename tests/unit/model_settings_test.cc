@@ -1385,6 +1385,7 @@ TEST(ModelSettings, CapabilityPredicatesAndKeyApplicability) {
   EXPECT_FALSE(SupportsWaveCosts(gemma_facts));
   EXPECT_FALSE(SupportsMtpDrafting(gemma_facts));
   EXPECT_FALSE(KeyAppliesTo("draft_rows", gemma_facts));
+  EXPECT_FALSE(KeyAppliesTo("min_draft_confidence", gemma_facts));
   EXPECT_FALSE(KeyAppliesTo("wave_form", gemma_facts));
   EXPECT_FALSE(KeyAppliesTo("draft_vocab", gemma_facts));
   EXPECT_TRUE(KeyAppliesTo("context", gemma_facts));
@@ -1392,6 +1393,15 @@ TEST(ModelSettings, CapabilityPredicatesAndKeyApplicability) {
   ArtifactFacts gemma_drafted = Facts("gemma4", "gemma4-assistant");
   EXPECT_TRUE(SupportsSpeculativeDrafting(gemma_drafted));
   EXPECT_TRUE(KeyAppliesTo("draft_rows", gemma_drafted));
+  EXPECT_TRUE(KeyAppliesTo("min_draft_confidence", gemma_drafted));
+  ModelEntry drafted_entry = Model("g-draft", true);
+  drafted_entry.overrides["min_draft_confidence"] = 0.65;
+  const ModelSettings drafted_settings = Resolved(drafted_entry, gemma_drafted);
+  EXPECT_TRUE(KeyAppliesTo("min_draft_confidence", drafted_settings));
+  EXPECT_THAT(drafted_settings.Summary(), HasSubstr("min_draft_confidence=0.65 (override)"));
+  const ModelSettings plain_gemma_settings = Resolved(Model("g"), gemma_facts);
+  EXPECT_FALSE(KeyAppliesTo("min_draft_confidence", plain_gemma_settings));
+  EXPECT_THAT(plain_gemma_settings.Summary(), Not(HasSubstr("min_draft_confidence=")));
 
   ArtifactFacts image_facts;
   image_facts.composition = true;

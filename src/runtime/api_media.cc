@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "base/json.h"
+#include "base/media.h"
 #include "chat/media_intake.h"
 #include "model/audio_pipeline.h"
 #include "model/image_pipeline.h"
@@ -238,6 +239,14 @@ std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(
       if (!info) {
         return Bad(std::format("invalid image: {}", info.error()), "image");
       }
+      auto peak_bytes = base::EstimatePngDecodePeakBytes(*info);
+      if (!peak_bytes) {
+        return Bad("image decode peak memory overflows", "image");
+      }
+      if (auto err = ChargeParser(memory, decode_charge, *peak_bytes, "reference image decode",
+                                  req_charge.bytes())) {
+        return std::unexpected(*err);
+      }
       if (auto err =
               ChargeParser(memory, req_charge, sizeof(std::vector<std::byte>) + decoded->size(),
                            "reference image", decode_charge.bytes())) {
@@ -286,6 +295,14 @@ std::expected<ImageGenerationRequest, Error> ParseImageGenerationRequest(
       auto info = model::InspectImageHeader(*decoded, 32ULL * 1024 * 1024, 4096ULL * 4096ULL);
       if (!info) {
         return Bad(std::format("invalid mask: {}", info.error()), "mask");
+      }
+      auto peak_bytes = base::EstimatePngDecodePeakBytes(*info);
+      if (!peak_bytes) {
+        return Bad("mask decode peak memory overflows", "mask");
+      }
+      if (auto err = ChargeParser(memory, decode_charge, *peak_bytes, "mask image decode",
+                                  req_charge.bytes())) {
+        return std::unexpected(*err);
       }
       if (auto err = ChargeParser(memory, req_charge, decoded->size(), "mask image",
                                   decode_charge.bytes())) {
@@ -398,31 +415,45 @@ std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
         request.negative_prompt = std::string(v.string());
       }
     } else if (key == "width") {
-      if (v.is_integer()) {
-        auto val = v.int64();
-        if (val && *val > 0) {
-          width = static_cast<std::uint32_t>(std::min<std::int64_t>(*val, 65536));
-        }
+      if (!v.is_integer()) {
+        return Bad("width must be an integer", "width");
       }
+      auto val = v.int64();
+      if (!val || *val <= 0 || *val > static_cast<std::int64_t>(UINT32_MAX)) {
+        return Bad("width must be a positive integer", "width");
+      }
+      width = static_cast<std::uint32_t>(*val);
     } else if (key == "height") {
-      if (v.is_integer()) {
-        auto val = v.int64();
-        if (val && *val > 0) {
-          height = static_cast<std::uint32_t>(std::min<std::int64_t>(*val, 65536));
-        }
+      if (!v.is_integer()) {
+        return Bad("height must be an integer", "height");
       }
+      auto val = v.int64();
+      if (!val || *val <= 0 || *val > static_cast<std::int64_t>(UINT32_MAX)) {
+        return Bad("height must be a positive integer", "height");
+      }
+      height = static_cast<std::uint32_t>(*val);
     } else if (key == "steps") {
-      if (v.is_integer()) {
-        auto val = v.int64();
-        if (val && *val >= 1 && *val <= 200) {
-          request.num_inference_steps = static_cast<std::uint32_t>(*val);
-        }
+      if (!v.is_integer()) {
+        return Bad("steps must be an integer", "steps");
       }
+      auto val = v.int64();
+      if (!val || *val < 1 || *val > 200) {
+        return Bad("steps must be between 1 and 200", "steps");
+      }
+      request.num_inference_steps = static_cast<std::uint32_t>(*val);
     } else if (key == "cfg_scale") {
-      auto val = v.float64();
-      if (val && *val >= 0.0) {
-        request.guidance_scale = static_cast<float>(*val);
-        request.has_guidance_scale = true;
+      const auto val = v.is_number() ? v.float64() : std::nullopt;
+      if (!val || !std::isfinite(*val) || *val < 0.0) {
+        return Bad("cfg_scale must be a finite non-negative number", "cfg_scale");
+      }
+      request.guidance_scale = static_cast<float>(*val);
+      request.has_guidance_scale = true;
+      if (*val != 1.0) {
+        if (auto err =
+                ChargeParser(memory, req_charge, sizeof(std::string) + key.size(), "ignored")) {
+          return std::unexpected(*err);
+        }
+        ignored.Add("", "cfg_scale");
       }
     } else if (key == "seed") {
       if (v.is_integer()) {
@@ -436,15 +467,23 @@ std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
         }
       }
     } else if (key == "batch_size") {
-      if (v.is_integer()) {
-        auto val = v.int64();
-        if (val && *val >= 1) batch_size = std::min<std::int64_t>(*val, 16);
+      if (!v.is_integer()) {
+        return Bad("batch_size must be an integer", "batch_size");
       }
+      auto val = v.int64();
+      if (!val || *val < 1 || *val > 16) {
+        return Bad("batch_size must be between 1 and 16", "batch_size");
+      }
+      batch_size = *val;
     } else if (key == "n_iter") {
-      if (v.is_integer()) {
-        auto val = v.int64();
-        if (val && *val >= 1) n_iter = std::min<std::int64_t>(*val, 16);
+      if (!v.is_integer()) {
+        return Bad("n_iter must be an integer", "n_iter");
       }
+      auto val = v.int64();
+      if (!val || *val < 1 || *val > 16) {
+        return Bad("n_iter must be between 1 and 16", "n_iter");
+      }
+      n_iter = *val;
     } else if (key == "model") {
       if (v.is_string() && !v.string().empty()) {
         if (auto err = ChargeParser(memory, req_charge, v.string().size(), "model")) {
@@ -506,7 +545,10 @@ std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
     return Bad("model is required", "model");
   }
 
-  request.n = static_cast<std::uint32_t>(std::clamp<std::int64_t>(batch_size * n_iter, 1, 16));
+  if (batch_size * n_iter > 16) {
+    return Bad("batch_size * n_iter must be at most 16", "batch_size");
+  }
+  request.n = static_cast<std::uint32_t>(batch_size * n_iter);
 
   const std::string size_str = std::format("{}x{}", width, height);
   model::ImageSizeLimits size_limits{.granule = granule,
@@ -546,6 +588,14 @@ std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
           model::InspectImageHeader(parsed_media->bytes, 32ULL * 1024 * 1024, 4096ULL * 4096ULL);
       if (!info) {
         return Bad(std::format("invalid image header: {}", info.error()), "init_images");
+      }
+      auto peak_bytes = base::EstimatePngDecodePeakBytes(*info);
+      if (!peak_bytes) {
+        return Bad("init_images decode peak memory overflows", "init_images");
+      }
+      if (auto err = ChargeParser(memory, decode_charge, *peak_bytes, "init_images decode",
+                                  req_charge.bytes())) {
+        return std::unexpected(*err);
       }
       if (auto err = ChargeParser(memory, req_charge,
                                   sizeof(std::vector<std::byte>) + parsed_media->bytes.size(),
@@ -587,6 +637,14 @@ std::expected<ImageGenerationRequest, Error> ParseSdWebUiRequest(
       if (!info) {
         return Bad(std::format("invalid mask header: {}", info.error()), "mask");
       }
+      auto peak_bytes = base::EstimatePngDecodePeakBytes(*info);
+      if (!peak_bytes) {
+        return Bad("mask decode peak memory overflows", "mask");
+      }
+      if (auto err = ChargeParser(memory, decode_charge, *peak_bytes, "mask image decode",
+                                  req_charge.bytes())) {
+        return std::unexpected(*err);
+      }
       if (auto err = ChargeParser(memory, req_charge, parsed_media->bytes.size(), "mask image",
                                   decode_charge.bytes())) {
         return std::unexpected(*err);
@@ -618,12 +676,23 @@ std::string FormatSdWebUiResponse(const ImageGenerationRequest& req,
     params += "\"\"";
   }
   const auto actual_seed = res.seed ? *res.seed : req.seed;
+  // Z-Image / FLUX pipelines run at fixed guidance scale 1.0; report the
+  // effective scale rather than echoing an unapplied cfg_scale.
+  constexpr float kEffectiveCfgScale = 1.0f;
   params += std::format(
-      ",\"width\":{},\"height\":{},\"steps\":{},\"cfg_scale\":{:.1f},\"seed\":{},\"batch_size\":{}}"
-      "}",
+      ",\"width\":{},\"height\":{},\"steps\":{},\"cfg_scale\":{:.1f},\"seed\":{},\"batch_size\":{}",
       res.width != 0 ? res.width : req.adjusted_width,
       res.height != 0 ? res.height : req.adjusted_height, req.num_inference_steps,
-      req.guidance_scale, actual_seed ? static_cast<std::int64_t>(*actual_seed) : -1, req.n);
+      kEffectiveCfgScale, actual_seed ? static_cast<std::int64_t>(*actual_seed) : -1, req.n);
+  if (!req.ignored.empty()) {
+    params += ",\"ignored\":[";
+    for (std::size_t i = 0; i < req.ignored.size(); ++i) {
+      if (i > 0) params += ",";
+      json::AppendQuoted(req.ignored[i], params);
+    }
+    params += "]";
+  }
+  params += "}";
 
   std::string out = "{\"images\":[";
   for (std::size_t i = 0; i < res.b64_images.size(); ++i) {
@@ -800,9 +869,17 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
         if (!decoded || decoded->empty()) {
           return Bad("reference_audio must be valid base64 or data-URI", "reference_audio");
         }
-        auto info = model::InspectWavHeader(*decoded, 64ULL * 1024 * 1024, 300.0);
+        auto info = model::InspectWavHeader(*decoded, std::numeric_limits<std::size_t>::max(), 0.0);
         if (!info) {
           return Bad(std::format("invalid reference_audio: {}", info.error()), "reference_audio");
+        }
+        auto peak_bytes = base::EstimateWavDecodePeakBytes(*info);
+        if (!peak_bytes) {
+          return Bad("reference_audio decode peak memory overflows", "reference_audio");
+        }
+        if (auto err = ChargeParser(memory, decode_charge, *peak_bytes, "reference audio decode",
+                                    req_charge.bytes())) {
+          return std::unexpected(*err);
         }
         if (auto err = ChargeParser(memory, req_charge, decoded->size(), "reference audio",
                                     decode_charge.bytes())) {
@@ -959,22 +1036,46 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
   };
 
   if (content_type.find("multipart/form-data") != std::string_view::npos) {
-    auto bpos = content_type.find("boundary=");
-    if (bpos == std::string_view::npos) {
+    std::string_view boundary;
+    {
+      auto semi = content_type.find(';');
+      while (semi != std::string_view::npos) {
+        std::string_view rest = content_type.substr(semi + 1);
+        auto next_semi = rest.find(';');
+        std::string_view param =
+            trim(next_semi == std::string_view::npos ? rest : rest.substr(0, next_semi));
+        auto eq = param.find('=');
+        if (eq != std::string_view::npos) {
+          std::string_view pkey = trim(param.substr(0, eq));
+          constexpr std::string_view kBoundary = "boundary";
+          bool match = (pkey.size() == kBoundary.size());
+          for (std::size_t i = 0; match && i < kBoundary.size(); ++i) {
+            const char c = pkey[i];
+            const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            if (lower != kBoundary[i]) {
+              match = false;
+            }
+          }
+          if (match) {
+            boundary = trim(param.substr(eq + 1));
+            break;
+          }
+        }
+        if (next_semi == std::string_view::npos) {
+          break;
+        }
+        semi += 1 + next_semi;
+      }
+    }
+    if (boundary.empty()) {
       return Bad("missing boundary in multipart/form-data", "content-type");
     }
-    std::string_view boundary = trim(content_type.substr(bpos + 9));
     if (boundary.starts_with('"')) {
       const auto qend = boundary.find('"', 1);
       if (qend == std::string_view::npos) {
         return Bad("unterminated quoted boundary in multipart/form-data", "content-type");
       }
       boundary = boundary.substr(1, qend - 1);
-    } else {
-      if (auto sc = boundary.find(';'); sc != std::string_view::npos) {
-        boundary = boundary.substr(0, sc);
-      }
-      boundary = trim(boundary);
     }
     if (boundary.empty()) {
       return Bad("empty boundary in multipart/form-data", "content-type");
@@ -1069,6 +1170,8 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
       } else if (auto sep2 = part.find("\n\n"); sep2 != std::string_view::npos) {
         headers_part = part.substr(0, sep2);
         payload_part = part.substr(sep2 + 2);
+      } else if (!trim(part).empty()) {
+        return Bad("malformed multipart part: missing header terminator", "file");
       } else {
         pos = next_delim;
         continue;
@@ -1107,9 +1210,13 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
         auto trimmed = trim(payload_part);
         double val = 0.0;
         auto [ptr, ec] = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), val);
-        if (ec == std::errc()) {
-          temperature = val;
+        if (ec != std::errc() || ptr != trimmed.data() + trimmed.size() || !std::isfinite(val) ||
+            val < 0.0 || val > kMaxTemperature) {
+          return Bad(
+              std::format("temperature must be a finite number from 0 to {}", kMaxTemperature),
+              "temperature");
         }
+        temperature = val;
       } else if (name == "stream") {
         auto val = trim(payload_part);
         stream = (val == "true" || val == "1");
@@ -1177,7 +1284,13 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
           response_format = std::string(v.string());
         }
       } else if (key == "temperature") {
-        if (auto val = v.float64()) {
+        if (!v.is_null()) {
+          const auto val = v.is_number() ? v.float64() : std::nullopt;
+          if (!val || !std::isfinite(*val) || *val < 0.0 || *val > kMaxTemperature) {
+            return Bad(
+                std::format("temperature must be a finite number from 0 to {}", kMaxTemperature),
+                "temperature");
+          }
           temperature = *val;
         }
       } else if (key == "stream") {
@@ -1193,18 +1306,20 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
       }
     }
 
-    if (file_node.has_value() && file_node->is_string()) {
+    if (file_node.has_value() && !file_node->is_null()) {
+      if (!file_node->is_string() || file_node->string().empty()) {
+        return Bad("file must be a non-empty string", "file");
+      }
       const std::uint64_t b64_upper_bound = (file_node->string().size() * 3) / 4 + 64;
       if (auto err = ChargeParser(memory, req_charge, b64_upper_bound, "audio file")) {
         return std::unexpected(*err);
       }
-      auto parsed_media =
-          chat::ParseMediaSource(file_node->string(), "audio/wav", 128ULL * 1024 * 1024, false);
-      if (parsed_media && !parsed_media->bytes.empty()) {
-        audio_bytes = std::move(parsed_media->bytes);
-      } else if (auto decoded = Base64Decode(file_node->string()); decoded && !decoded->empty()) {
-        audio_bytes = std::move(*decoded);
+      auto parsed_media = chat::ParseMediaSource(file_node->string(), "audio/wav",
+                                                 std::numeric_limits<std::size_t>::max(), false);
+      if (!parsed_media) {
+        return Bad(std::format("invalid audio media source: {}", parsed_media.error()), "file");
       }
+      audio_bytes = std::move(parsed_media->bytes);
     }
   }
 
@@ -1221,7 +1336,8 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
                "response_format");
   }
 
-  auto inspect_res = model::InspectWavHeader(audio_bytes, 128ULL * 1024 * 1024, 7200.0);
+  auto inspect_res =
+      model::InspectWavHeader(audio_bytes, std::numeric_limits<std::size_t>::max(), 0.0);
   if (!inspect_res) {
     return std::unexpected(
         Error{.status = 400,
@@ -1229,6 +1345,10 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
               .message = std::format("invalid WAV audio header: {}", inspect_res.error()),
               .param = "file",
               .code = "invalid_wav_header"});
+  }
+  auto wav_peak_bytes = base::EstimateWavDecodePeakBytes(*inspect_res);
+  if (!wav_peak_bytes) {
+    return Bad("audio WAV decode peak memory overflows", "file");
   }
 
   const auto in_frames = static_cast<std::size_t>(inspect_res->num_frames);
@@ -1238,10 +1358,28 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
                                     : static_cast<std::size_t>(std::max<std::int64_t>(
                                           1, std::llround(static_cast<double>(in_frames) * ratio)));
   const std::size_t window_samples = 16000 * 30;
-  const std::size_t num_windows = (resampled_frames + window_samples - 1) / window_samples;
-  const std::size_t retained_window_mem =
-      resampled_frames * sizeof(float) + num_windows * sizeof(model::AudioWindow);
-  const std::size_t temp_wav_mem = (in_frames + resampled_frames) * sizeof(float) + 64 * 1024;
+  std::size_t num_windows_num = 0;
+  if (__builtin_add_overflow(resampled_frames, window_samples - 1, &num_windows_num)) {
+    return Bad("resampled audio frame count overflows", "file");
+  }
+  const std::size_t num_windows = num_windows_num / window_samples;
+  std::size_t resampled_bytes = 0;
+  std::size_t window_structs_bytes = 0;
+  std::size_t retained_window_mem = 0;
+  if (__builtin_mul_overflow(resampled_frames, sizeof(float), &resampled_bytes) ||
+      __builtin_mul_overflow(num_windows, sizeof(model::AudioWindow), &window_structs_bytes) ||
+      __builtin_add_overflow(resampled_bytes, window_structs_bytes, &retained_window_mem)) {
+    return Bad("decoded audio window memory overflows", "file");
+  }
+  std::size_t total_frames = 0;
+  std::size_t temp_samples_bytes = 0;
+  std::size_t temp_wav_mem = 0;
+  if (__builtin_add_overflow(in_frames, resampled_frames, &total_frames) ||
+      __builtin_mul_overflow(total_frames, sizeof(float), &temp_samples_bytes) ||
+      __builtin_add_overflow(temp_samples_bytes, std::size_t{64 * 1024}, &temp_wav_mem)) {
+    return Bad("decoded audio workspace memory overflows", "file");
+  }
+  temp_wav_mem = std::max<std::size_t>(temp_wav_mem, static_cast<std::size_t>(*wav_peak_bytes));
   if (auto err = ChargeParser(memory, req_charge, retained_window_mem, "decoded audio windows")) {
     return std::unexpected(*err);
   }
@@ -1353,6 +1491,14 @@ std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body
         if (!info) {
           return Bad(std::format("invalid image: {}", info.error()), "image");
         }
+        auto peak_bytes = base::EstimatePngDecodePeakBytes(*info);
+        if (!peak_bytes) {
+          return Bad("image decode peak memory overflows", "image");
+        }
+        if (auto err = ChargeParser(memory, decode_charge, *peak_bytes, "reference image decode",
+                                    req_charge.bytes())) {
+          return std::unexpected(*err);
+        }
         if (auto err = ChargeParser(memory, req_charge, decoded->size(), "reference image",
                                     decode_charge.bytes())) {
           return std::unexpected(*err);
@@ -1429,8 +1575,11 @@ std::expected<VideoJobRequest, Error> ParseVideoJobRequest(std::string_view body
   }
 
   if (!has_explicit_num_frames && seconds_val.has_value()) {
-    request.num_frames = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
-        std::llround(*seconds_val * static_cast<double>(request.fps)) + 1, 1, 241));
+    const double raw_frames = std::rint(*seconds_val * static_cast<double>(request.fps)) + 1.0;
+    if (!std::isfinite(raw_frames) || raw_frames < 1.0 || raw_frames > 241.0) {
+      return Bad("seconds * fps + 1 must be between 1 and 241 frames", "seconds");
+    }
+    request.num_frames = static_cast<std::uint32_t>(std::llround(raw_frames));
   }
 
   model::ImageSizeLimits size_limits{.granule = 16,

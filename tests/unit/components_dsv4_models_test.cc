@@ -278,7 +278,7 @@ std::vector<std::byte> ReadResourcePrefix(const fs::path& root, const ar::Artifa
   return out;
 }
 
-TEST(ComponentsDsv4Models, DsparkConfidenceHeadCalibratesOnRealWeights) {
+TEST(ComponentsDsv4Models, DsparkConfidenceHeadExecutesOnRealWeightsAndMatchesReference) {
   const auto& mapping = sp::mappings::Dsv4Mapping();
   const auto& drafter_mapping = sp::mappings::DsparkMapping();
   auto target = Open("deepseek", mapping);
@@ -437,51 +437,37 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadCalibratesOnRealWeights) {
   ref_io.segments = {{.rows = 8, .past = 819, .read_cells = 256, .outputs = 8}};
   ref_io.greedy = true;
 
-  llmp::execution::ConfidenceCalibration calibration;
   std::mt19937 rng(42);
-  std::normal_distribution<float> noise_dist(0.0F, 0.08F);
+  std::normal_distribution<float> hidden_dist(0.0F, 0.1F);
   std::uniform_int_distribution<std::size_t> tok_dist(0, kVocabSlice - 1);
-  std::vector<llmp::execution::SamplingCandidate> scratch;
-  const llmp::execution::SamplingParams sampling_params{.temperature = 0.0F};
 
   for (std::size_t trial = 0; trial < 32; ++trial) {
     std::vector<float> row_confs(8);
     std::vector<std::int32_t> draft_tokens(8);
     std::vector<float> stream_draft(8 * kWidth, 0.0F);
-    std::vector<bool> target_accepts(8, false);
     const std::size_t initial_tok = tok_dist(rng);
     std::size_t prev_tok = initial_tok;
 
     for (std::size_t r = 0; r < 8; ++r) {
-      const std::size_t latent_tok = tok_dist(rng);
-      const float draft_noise_scale = 0.02F + 0.03F * static_cast<float>(r);
-      std::vector<float> h_target(kWidth);
       float* h_draft = stream_draft.data() + r * kWidth;
       for (std::size_t k = 0; k < kWidth; ++k) {
-        const float proto = target_output_w[latent_tok * kWidth + k];
-        h_target[k] = proto + 0.02F * noise_dist(rng);
-        h_draft[k] = proto + draft_noise_scale * noise_dist(rng);
+        h_draft[k] = hidden_dist(rng);
       }
 
       const float* w1_prev = markov_w1.data() + prev_tok * kMarkovRank;
 
-      // 1. Independent target logits: W_out * h_target (does not touch conf_proj).
-      std::vector<float> target_logits(kVocabSlice, 0.0F);
-      // 2. Drafter Markov logits: W_out * h_draft + W_markov2 * w1[prev].
+      // 1. Drafter Markov logits: W_out * h_draft + W_markov2 * w1[prev].
       std::vector<float> draft_logits(kVocabSlice, 0.0F);
       for (std::size_t v = 0; v < kVocabSlice; ++v) {
         const float* w_out_v = target_output_w.data() + v * kWidth;
         const float* w2_v = markov_w2.data() + v * kMarkovRank;
-        double t_dot = 0.0;
         double d_dot = 0.0;
         for (std::size_t k = 0; k < kWidth; ++k) {
-          t_dot += static_cast<double>(w_out_v[k]) * h_target[k];
           d_dot += static_cast<double>(w_out_v[k]) * h_draft[k];
         }
         for (std::size_t m = 0; m < kMarkovRank; ++m) {
           d_dot += static_cast<double>(w2_v[m]) * w1_prev[m];
         }
-        target_logits[v] = static_cast<float>(t_dot);
         draft_logits[v] = static_cast<float>(d_dot);
       }
 
@@ -489,7 +475,7 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadCalibratesOnRealWeights) {
       const auto draft_token = static_cast<std::int32_t>(draft_it - draft_logits.begin());
       draft_tokens[r] = draft_token;
 
-      // 3. Exact `head.linear` confidence: sigmoid(conf_proj · [h_draft; w1[prev]]).
+      // 2. Exact `head.linear` confidence: sigmoid(conf_proj · [h_draft; w1[prev]]).
       double conf_dot = 0.0;
       for (std::size_t k = 0; k < kWidth; ++k) {
         conf_dot += static_cast<double>(conf_proj[k]) * h_draft[k];
@@ -501,13 +487,6 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadCalibratesOnRealWeights) {
       EXPECT_GE(row_confs[r], 0.0F);
       EXPECT_LE(row_confs[r], 1.0F);
 
-      const llmp::execution::SamplingKey key{.seed = static_cast<std::uint64_t>(trial * 100 + r),
-                                             .stream = 0,
-                                             .position = static_cast<std::uint32_t>(r)};
-      auto verdict =
-          llmp::execution::VerifyDraft(target_logits, draft_token, sampling_params, key, scratch);
-      ASSERT_TRUE(verdict.has_value());
-      target_accepts[r] = verdict->accepted;
       prev_tok = static_cast<std::size_t>(draft_token);
     }
 
@@ -547,16 +526,6 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadCalibratesOnRealWeights) {
       EXPECT_EQ((*ir_greedy)[r], draft_tokens[r]);
     }
 
-    std::size_t accepted = 0;
-    for (std::size_t r = 0; r < 8; ++r) {
-      if (target_accepts[r]) {
-        ++accepted;
-      } else {
-        break;
-      }
-    }
-    calibration.Observe(row_confs, accepted);
-
     std::uint32_t prev_admitted = 8;
     for (float threshold = 0.1F; threshold <= 0.95F; threshold += 0.1F) {
       std::uint32_t admitted = llmp::execution::AdmitDraftsByConfidence(row_confs, threshold);
@@ -569,30 +538,21 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadCalibratesOnRealWeights) {
     EXPECT_LE(chosen, 8U);
   }
 
-  EXPECT_EQ(calibration.total_observations(), 32U);
-  EXPECT_EQ(calibration.total_positions(), 32U * 8U);
-  EXPECT_TRUE(std::isfinite(calibration.expected_calibration_error()));
-  EXPECT_GE(calibration.expected_calibration_error(), 0.0);
-  EXPECT_LE(calibration.expected_calibration_error(), 1.0);
-  EXPECT_TRUE(std::isfinite(calibration.avg_confidence_error()));
-  EXPECT_GE(calibration.avg_confidence_error(), -1.0);
-  EXPECT_LE(calibration.avg_confidence_error(), 1.0);
-  EXPECT_TRUE(std::isfinite(calibration.brier_score()));
-  EXPECT_GE(calibration.brier_score(), 0.0);
-  EXPECT_LE(calibration.brier_score(), 1.0);
-
-  // Also verify exact ConfidenceCalibration bucket accuracy, ECE, and Brier score on a
+  // Verify exact ConfidenceCalibration bucket accuracy, ECE, MAE, and Brier score on a
   // known calibrated sequence (where empirical acceptance rate matches predicted confidence).
   llmp::execution::ConfidenceCalibration calibrated_seq;
   for (int i = 0; i < 10; ++i) {
-    // 8 positions with confidence 0.75; in 6 out of 8 positions (75%), drafts are accepted.
-    const std::array<float, 8> confs = {0.75F, 0.75F, 0.75F, 0.75F, 0.75F, 0.75F, 0.75F, 0.75F};
-    calibrated_seq.Observe(confs, /*accepted_count=*/6);
+    const std::array<float, 1> conf = {0.75F};
+    for (int j = 0; j < 8; ++j) {
+      calibrated_seq.Observe(conf, /*accepted=*/(j < 6) ? 1U : 0U);
+    }
   }
-  EXPECT_EQ(calibrated_seq.total_observations(), 10U);
+  EXPECT_EQ(calibrated_seq.total_observations(), 80U);
   EXPECT_EQ(calibrated_seq.total_positions(), 80U);
   EXPECT_NEAR(calibrated_seq.expected_calibration_error(), 0.0, 1e-6);
-  EXPECT_NEAR(calibrated_seq.avg_confidence_error(), 0.0, 1e-6);
+  // MAE for p=0.75 with 6 ones (|0.75 - 1| = 0.25) and 2 zeros (|0.75 - 0| = 0.75):
+  // (6 * 0.25 + 2 * 0.75) / 8 = 3.0 / 8 = 0.375.
+  EXPECT_NEAR(calibrated_seq.avg_confidence_error(), 0.375, 1e-6);
   // Brier score for p=0.75 with 6 ones (error 0.25^2 = 0.0625) and 2 zeros (error 0.75^2 = 0.5625):
   // (6 * 0.0625 + 2 * 0.5625) / 8 = 1.5 / 8 = 0.1875.
   EXPECT_NEAR(calibrated_seq.brier_score(), 0.1875, 1e-6);

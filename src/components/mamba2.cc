@@ -190,7 +190,30 @@ model::StateContract State(const Instance& in) {
   };
 }
 
-constexpr std::array<SplitOption, 0> kSplits{};
+constexpr std::array kHeadRoles{
+    RoleSplit{.role = kInProj, .dim = 0xFF},
+    RoleSplit{.role = kConv, .dim = 0xFF},
+    RoleSplit{.role = kConvBias, .dim = 0xFF},
+    RoleSplit{.role = kDtBias, .dim = 0},
+    RoleSplit{.role = kA, .dim = 0},
+    RoleSplit{.role = kD, .dim = 0},
+    RoleSplit{.role = kNorm, .dim = 0},
+    RoleSplit{.role = kOutput, .dim = 0},
+    RoleSplit{.role = kInputNorm, .dim = 0xFF},
+    RoleSplit{.role = kPostNorm, .dim = 0xFF},
+};
+constexpr std::uint32_t kState = 1;
+constexpr std::array kHeadState{StateSplit{.tensor = kState, .dim = 2}};
+std::uint32_t GroupUnits(const Instance& in) {
+  return static_cast<std::uint32_t>(in.params.Int("groups"));
+}
+std::uint64_t StreamBytes(const SplitStep& s) { return s.instance->stage.width * s.rows * 4; }
+constexpr std::array kSplits{SplitOption{.kind = SplitKind::kHeads,
+                                         .collective = ir::Op::kAllReduce,
+                                         .units = GroupUnits,
+                                         .bytes_per_step = StreamBytes,
+                                         .weights = kHeadRoles,
+                                         .state = kHeadState}};
 
 std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   ir::Builder& b = f.b;
@@ -249,8 +272,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
              (d_inner + conv_ch) * el);
 
   ir::TensorId dt = b.Unary(b.Add(dt_raw, w(kDtBias)), ir::UnaryFn::kSoftplus);
-  if (d.dt_max > d.dt_min && d.dt_max > 0.0F) {
-    dt = b.Clamp(dt, d.dt_min, d.dt_max);
+  const float eff_dt_max = d.dt_max > 0.0F ? d.dt_max : (d.dt_min > 0.0F ? 1.0e30F : 0.0F);
+  if (eff_dt_max > d.dt_min && eff_dt_max > 0.0F) {
+    dt = b.Clamp(dt, d.dt_min, eff_dt_max);
   }
   const ir::TensorId dt_heads = b.Reshape(dt, Shape({1, d.heads, rows, 1}));
   const ir::TensorId a_head = b.Reshape(w(kA), Shape({1, d.heads, 1, 1}));
@@ -506,8 +530,11 @@ std::expected<void, std::string> Reference(RefIO& io) {
 
         double dt_val =
             Softplus(dt_raw[(r * d.heads) + h] + static_cast<double>(weight(kDtBias)[h]));
-        if (d.dt_max > d.dt_min && d.dt_max > 0.0) {
-          dt_val = std::clamp(dt_val, static_cast<double>(d.dt_min), static_cast<double>(d.dt_max));
+        const double eff_dt_max = d.dt_max > 0.0F
+                                      ? static_cast<double>(d.dt_max)
+                                      : (d.dt_min > 0.0F ? static_cast<double>(1.0e30F) : 0.0);
+        if (eff_dt_max > static_cast<double>(d.dt_min) && eff_dt_max > 0.0) {
+          dt_val = std::clamp(dt_val, static_cast<double>(d.dt_min), eff_dt_max);
         }
         const double a_val = d.a_log ? -static_cast<double>(std::exp(weight(kA)[h]))
                                      : static_cast<double>(weight(kA)[h]);

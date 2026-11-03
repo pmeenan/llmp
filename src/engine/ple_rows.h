@@ -65,6 +65,7 @@ struct PleRead {
   std::uint64_t file_offset = 0;
   std::uint64_t length = 0;
   std::uint64_t landing = 0;
+  bool operator==(const PleRead&) const = default;
 };
 
 struct PleRowPlan {
@@ -76,6 +77,7 @@ struct PleRowPlan {
   std::uint64_t landing_bytes = 0;  // the reads' total
   std::uint64_t useful_bytes = 0;   // distinct rows x row bytes
   std::uint64_t extents = 0;        // distinct 2 MiB chunks the rows touch
+  bool operator==(const PleRowPlan&) const = default;
 };
 
 inline constexpr std::uint64_t kPleBlock = 4096;
@@ -222,22 +224,6 @@ struct DeviceRowMailboxView {
   std::uint64_t* sources_out = nullptr;    // capacity >= max_rows
   std::uint32_t max_rows = 0;
 };
-
-// Publishes a row request to the mailbox: copies `rows` into `requested_rows`,
-// updates `row_count`, and stores `seq` into `request_seq` with release memory order.
-void PublishDeviceRowRequest(const DeviceRowMailboxView& mailbox, std::uint64_t seq,
-                             std::span<const std::int32_t> rows);
-
-// Host reader polling service function:
-// Polls header->request_seq until equal to `expected_seq`.
-// Validates row_count <= max_rows.
-// Runs PlanPleRows and ReadPleRows into landing.
-// Populates slots_out, sources_out, distinct_count, and sets status.
-// Stores ready_seq with release memory order.
-std::expected<PleRowPlan, std::string> ServiceDeviceRowMailbox(
-    const DeviceRowMailboxView& mailbox, std::uint64_t expected_seq, const PleTable& table,
-    providers::Storage& storage, int fd, std::byte* landing, std::uint64_t landing_capacity,
-    std::chrono::milliseconds stall = kPleStall);
 
 // The job's gather is a kernel of its own (kernels/paging/paging.h,
 // GatherPleRows).

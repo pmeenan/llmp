@@ -22,9 +22,7 @@ TEST(VideoPipelineTest, InspectMingImageRealCheckpoint) {
   const std::filesystem::path path =
       "/mnt/llm/checkpoints/hf/inclusionAI/"
       "Ming-Image-0.1-Design@208087ada1486931692c1896f38d4cd16ff3df82";
-  if (!std::filesystem::exists(path)) {
-    GTEST_SKIP() << "Checkpoint not found on /mnt/llm: " << path;
-  }
+  ASSERT_TRUE(std::filesystem::exists(path)) << "Checkpoint not found on /mnt/llm: " << path;
 
   const auto res = InspectMingImageDirectory(path);
   ASSERT_TRUE(res.has_value()) << res.error();
@@ -108,9 +106,7 @@ TEST(VideoPipelineTest, ComputeMingFlowMatchScheduleInvalidParams) {
 TEST(VideoPipelineTest, InspectMiniMaxH3RealCheckpoint) {
   const std::filesystem::path path =
       "/mnt/llm/checkpoints/hf/MiniMaxAI/MiniMax-H3@42ed227ee7df40d41602854ae760620d6eb651fe";
-  if (!std::filesystem::exists(path)) {
-    GTEST_SKIP() << "Checkpoint not found on /mnt/llm: " << path;
-  }
+  ASSERT_TRUE(std::filesystem::exists(path)) << "Checkpoint not found on /mnt/llm: " << path;
 
   const auto res = InspectMiniMaxH3Directory(path);
   ASSERT_TRUE(res.has_value()) << res.error();

@@ -101,9 +101,10 @@ class ExllamaV3Component(unittest.TestCase):
     COMMIT = "6b84a21b6f1e5da3f291b9e1019061f0de788279"
     EXT = "exllamav3/exllamav3_ext/"
     # The compilation units the build compiles: all three codebooks (cb0, cb1, cb2)
-    # at integer rates 1..8, and llmpalooza's instance unit.
+    # at integer rates 1..8, the mul1 half-bit units h1..h3, and llmpalooza's instance unit.
     UNITS = ["exllamav3/exllamav3_ext/quant/comp_units/exl3_comp_unit_" + str(bits) + "_cb" + str(cb) + ".cu"
              for cb in (1, 0, 2) for bits in range(1, 9)]
+    UNITS += [f"exllamav3/exllamav3_ext/quant/comp_units/exl3_comp_unit_h{bits}.cu" for bits in (1, 2, 3)]
     UNITS += ["llmp/llmp_exl3_kernels.cu"]
     # Kept sources the instance unit includes rather than compiles on their own.
     INCLUDED_SOURCES = [EXT + "add.cu", EXT + "quant/hadamard.cu", EXT + "quant/reconstruct.cu"]

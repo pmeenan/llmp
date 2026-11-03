@@ -24,18 +24,53 @@
 namespace llmp::kernels::ggml {
 namespace {
 
-constexpr std::uint64_t kBlocks = 8192ULL * (4096 / 32);
-constexpr std::uint64_t kScales = kBlocks * sizeof(std::uint16_t);
-constexpr std::uint64_t kCodes = kBlocks * 32;
-constexpr std::uint64_t kTable = 4096ULL * 32 * 8;
-constexpr std::uint64_t kScratch = kScales + kCodes + kTable;
 constexpr std::uint64_t kShared = ((2ULL * 128) + (2ULL * 128)) * (32 + 8) * 2;
+
+struct OutAScratchLayout {
+  std::uint64_t blocks = 0;
+  std::uint64_t scales_bytes = 0;
+  std::uint64_t codes_bytes = 0;
+  std::uint64_t table_bytes = 0;
+  std::uint64_t total_bytes = 0;
+};
+
+OutAScratchLayout ScratchLayoutOf(const ggml_tensor* node, const Dsv4OutAParams& p) {
+  const auto* w = node->src[0];
+  const auto* x = node->src[1];
+  const auto per = static_cast<std::uint64_t>(w->ne[0]);
+  const auto o_rank = static_cast<std::uint64_t>(w->ne[1]);
+  const auto groups = static_cast<std::uint64_t>(w->ne[2]);
+  const auto rows = static_cast<std::uint64_t>(x->ne[2]);
+  const std::uint64_t blocks = (per / 32) * o_rank * groups;
+  const std::uint64_t scales_bytes = blocks * sizeof(std::uint16_t);
+  const std::uint64_t codes_bytes = blocks * 32;
+  const std::uint64_t table_rows = ((rows + 127) / 128) * 128;
+  const std::uint64_t table_bytes = table_rows * p.dims * sizeof(float);
+  return {.blocks = blocks,
+          .scales_bytes = scales_bytes,
+          .codes_bytes = codes_bytes,
+          .table_bytes = table_bytes,
+          .total_bytes = scales_bytes + codes_bytes + table_bytes};
+}
+
+bool CanUseDs4Product(const LaunchContext& launch, const ggml_tensor* node,
+                      const Dsv4OutAParams& p) {
+  const auto* w = node->src[0];
+  const auto* x = node->src[1];
+  return w->type == GGML_TYPE_Q8_0 && detail::Aligned(x, 16) && detail::Aligned(node, 16) &&
+         Dsv4OutASupported(launch) &&
+         ds4_product::OutAFits(
+             static_cast<std::uint64_t>(w->ne[0]), static_cast<std::uint64_t>(w->ne[1]),
+             static_cast<std::uint64_t>(w->ne[2]), static_cast<std::uint64_t>(x->ne[0]),
+             static_cast<std::uint64_t>(x->ne[1]), p.dims, p.offset);
+}
 
 // Only a byte-layout conversion: raw Q8_0 scales and signed codes retain
 // every bit. The staged F16/HMMA arithmetic is the qualified product core.
-__global__ void PackOutA(const std::uint16_t* raw, std::uint16_t* scales, std::int8_t* codes) {
+__global__ void PackOutA(const std::uint16_t* raw, std::uint16_t* scales, std::int8_t* codes,
+                         std::uint64_t blocks) {
   const auto block = (static_cast<std::uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
-  if (block >= kBlocks) return;
+  if (block >= blocks) return;
   scales[block] = raw[block * 17];
   const auto* source = reinterpret_cast<const std::int8_t*>(raw + (block * 17) + 1);
   for (std::uint32_t j = 0; j < 32; ++j) codes[(block * 32) + j] = source[j];
@@ -44,10 +79,10 @@ __global__ void PackOutA(const std::uint16_t* raw, std::uint16_t* scales, std::i
 // The same bytes, coalesced: each thread moves one of a block's seventeen
 // 16-bit words (the F16 scale, then sixteen code pairs).
 __global__ void PackOutAFast(const std::uint16_t* __restrict__ raw,
-                             std::uint16_t* __restrict__ scales,
-                             std::uint16_t* __restrict__ codes) {
+                             std::uint16_t* __restrict__ scales, std::uint16_t* __restrict__ codes,
+                             std::uint64_t blocks) {
   const auto word = (static_cast<std::uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
-  if (word >= kBlocks * 17) return;
+  if (word >= blocks * 17) return;
   const std::uint64_t block = word / 17;
   const std::uint64_t k = word - (block * 17);
   const std::uint16_t value = raw[word];
@@ -58,8 +93,9 @@ __global__ void PackOutAFast(const std::uint16_t* __restrict__ raw,
   }
 }
 
-bool WorkspaceOverlaps(const LaunchContext& launch, const ggml_tensor* node) {
-  // The run's scratch is the first kScratch bytes of the selected lane's
+bool WorkspaceOverlaps(const LaunchContext& launch, const ggml_tensor* node,
+                       std::uint64_t scratch_bytes) {
+  // The run's scratch is the first scratch_bytes bytes of the selected lane's
   // pool, which the pool hands out from its base (empty between runs).
   const auto base = launch.scratch_base();
   const std::array<const ggml_tensor*, 4> operands = {node, node->src[0], node->src[1],
@@ -68,7 +104,7 @@ bool WorkspaceOverlaps(const LaunchContext& launch, const ggml_tensor* node) {
   for (const auto* tensor : operands) {
     const auto address = reinterpret_cast<std::uintptr_t>(tensor->data);
     const auto extent = detail::Extent(tensor);
-    if (!extent || (base >= address ? base - address < *extent : address - base < kScratch)) {
+    if (!extent || (base >= address ? base - address < *extent : address - base < scratch_bytes)) {
       return true;
     }
   }
@@ -129,18 +165,24 @@ __global__ void OutAGenericKernel(const void* __restrict__ w_data, std::uint64_t
                                   std::uint32_t p_offset, float p_base, float p_scale,
                                   float p_extension, float corr0, float corr1, float mscale_ext) {
   constexpr std::uint64_t kRowTile = 8;
+  constexpr std::uint64_t kWarpsPerBlock = 8;
+  constexpr std::uint32_t kMaxCachedPairs = 256;
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+  __shared__ float2 shared_cs[kRowTile][kMaxCachedPairs];
+
   const std::uint64_t out_cols = o_rank * groups;
   const std::uint64_t row_tiles = (padded_rows + kRowTile - 1) / kRowTile;
-  const std::uint64_t total_tiles = row_tiles * out_cols;
-  const std::uint64_t warp_id =
-      (static_cast<std::uint64_t>(blockIdx.x) * (blockDim.x / 32)) + (threadIdx.x / 32);
-  const std::uint64_t total_warps = static_cast<std::uint64_t>(gridDim.x) * (blockDim.x / 32);
+  const std::uint64_t col_tiles = (out_cols + kWarpsPerBlock - 1) / kWarpsPerBlock;
+  const std::uint64_t total_cta_tiles = row_tiles * col_tiles;
+  const std::uint64_t warp_in_block = threadIdx.x / 32;
   const unsigned int lane = threadIdx.x & 31;
   const std::uint64_t heads_per_group = per / head_dim;
+  const std::uint32_t pairs = p_dims / 2;
+  std::uint64_t cached_tile_row = UINT64_MAX;
 
-  for (std::uint64_t tile_idx = warp_id; tile_idx < total_tiles; tile_idx += total_warps) {
-    const std::uint64_t tile_row = tile_idx / out_cols;
-    const std::uint64_t out_col = tile_idx % out_cols;
+  for (std::uint64_t cta_tile = blockIdx.x; cta_tile < total_cta_tiles; cta_tile += gridDim.x) {
+    const std::uint64_t tile_row = cta_tile / col_tiles;
+    const std::uint64_t out_col = (cta_tile % col_tiles) * kWarpsPerBlock + warp_in_block;
     const std::uint64_t row_base = tile_row * kRowTile;
 
     std::uint32_t active_rows = 0;
@@ -151,11 +193,36 @@ __global__ void OutAGenericKernel(const void* __restrict__ w_data, std::uint64_t
       if (row < rows) {
         pos_t[r] = positions[row];
         active_rows = static_cast<std::uint32_t>(r + 1);
-      } else if (row < padded_rows && lane == 0) {
+      } else if (row < padded_rows && out_col < out_cols && lane == 0) {
         low[row * out_cols + out_col] = 0.0f;
       }
     }
-    if (active_rows == 0) {
+
+    if (pairs <= kMaxCachedPairs && tile_row != cached_tile_row) {
+      __syncthreads();
+      const std::uint32_t total_pairs = active_rows * pairs;
+      for (std::uint32_t idx = threadIdx.x; idx < total_pairs; idx += blockDim.x) {
+        const std::uint32_t r = idx / pairs;
+        const std::uint32_t pair_idx = idx % pairs;
+        const std::uint32_t i = pair_idx * 2;
+        const float freq = powf(p_base, -static_cast<float>(i) / static_cast<float>(p_dims));
+        float ramp = 0.0f;
+        if (p_extension != 0.0f) {
+          const float y = (static_cast<float>(pair_idx) - corr0) / fmaxf(0.001f, corr1 - corr0);
+          ramp = (1.0f - fminf(1.0f, fmaxf(0.0f, y))) * p_extension;
+        }
+        const float theta_extrap = static_cast<float>(pos_t[r]) * freq;
+        const float theta_interp = p_scale * theta_extrap;
+        const float theta = p_extension != 0.0f
+                                ? (theta_interp * (1.0f - ramp) + theta_extrap * ramp)
+                                : theta_interp;
+        shared_cs[r][pair_idx] = make_float2(cosf(theta) * mscale_ext, -sinf(theta) * mscale_ext);
+      }
+      __syncthreads();
+      cached_tile_row = tile_row;
+    }
+
+    if (active_rows == 0 || out_col >= out_cols) {
       continue;
     }
 
@@ -177,27 +244,40 @@ __global__ void OutAGenericKernel(const void* __restrict__ w_data, std::uint64_t
       } else {
         const std::uint32_t rel = static_cast<std::uint32_t>(hd) - p_offset;
         const std::uint32_t i = rel & ~1u;
+        const std::uint32_t pair_idx = i / 2;
         const std::uint32_t pair_base = p_offset + i;
-        const float freq = powf(p_base, -static_cast<float>(i) / static_cast<float>(p_dims));
-        float ramp = 0.0f;
-        if (p_extension != 0.0f) {
-          const float y = (static_cast<float>(i / 2) - corr0) / fmaxf(0.001f, corr1 - corr0);
-          ramp = (1.0f - fminf(1.0f, fmaxf(0.0f, y))) * p_extension;
-        }
-        for (std::uint32_t r = 0; r < active_rows; ++r) {
-          const float* head_ptr = heads + (((row_base + r) * heads_count + h) * head_dim);
-          const float f0 = head_ptr[pair_base];
-          const float f1 = head_ptr[pair_base + 1];
-          const float theta_extrap = static_cast<float>(pos_t[r]) * freq;
-          const float theta_interp = p_scale * theta_extrap;
-          const float theta = p_extension != 0.0f
-                                  ? (theta_interp * (1.0f - ramp) + theta_extrap * ramp)
-                                  : theta_interp;
-          const float c = cosf(theta) * mscale_ext;
-          const float s = -sinf(theta) * mscale_ext;
-          const float rot_x = (rel & 1u) == 0 ? __fmaf_rn(c, f0, -__fmul_rn(s, f1))
-                                              : __fmaf_rn(s, f0, __fmul_rn(c, f1));
-          acc[r] += w_val * rot_x;
+        if (pairs <= kMaxCachedPairs) {
+          for (std::uint32_t r = 0; r < active_rows; ++r) {
+            const float* head_ptr = heads + (((row_base + r) * heads_count + h) * head_dim);
+            const float f0 = head_ptr[pair_base];
+            const float f1 = head_ptr[pair_base + 1];
+            const float2 cs = shared_cs[r][pair_idx];
+            const float rot_x = (rel & 1u) == 0 ? __fmaf_rn(cs.x, f0, -__fmul_rn(cs.y, f1))
+                                                : __fmaf_rn(cs.y, f0, __fmul_rn(cs.x, f1));
+            acc[r] += w_val * rot_x;
+          }
+        } else {
+          const float freq = powf(p_base, -static_cast<float>(i) / static_cast<float>(p_dims));
+          float ramp = 0.0f;
+          if (p_extension != 0.0f) {
+            const float y = (static_cast<float>(pair_idx) - corr0) / fmaxf(0.001f, corr1 - corr0);
+            ramp = (1.0f - fminf(1.0f, fmaxf(0.0f, y))) * p_extension;
+          }
+          for (std::uint32_t r = 0; r < active_rows; ++r) {
+            const float* head_ptr = heads + (((row_base + r) * heads_count + h) * head_dim);
+            const float f0 = head_ptr[pair_base];
+            const float f1 = head_ptr[pair_base + 1];
+            const float theta_extrap = static_cast<float>(pos_t[r]) * freq;
+            const float theta_interp = p_scale * theta_extrap;
+            const float theta = p_extension != 0.0f
+                                    ? (theta_interp * (1.0f - ramp) + theta_extrap * ramp)
+                                    : theta_interp;
+            const float c = cosf(theta) * mscale_ext;
+            const float s = -sinf(theta) * mscale_ext;
+            const float rot_x = (rel & 1u) == 0 ? __fmaf_rn(c, f0, -__fmul_rn(s, f1))
+                                                : __fmaf_rn(s, f0, __fmul_rn(c, f1));
+            acc[r] += w_val * rot_x;
+          }
         }
       }
     }
@@ -224,9 +304,8 @@ std::expected<std::uint64_t, KernelFailure> PlanDsv4OutA(const LaunchContext& la
                                                          const ggml_tensor* node) {
   if (auto checked = CheckDsv4OutA(node); !checked) return std::unexpected(checked.error());
   const auto p = Dsv4OutAParamsOf(node);
-  if (Dsv4OutALegacy(node->src[0], node->src[1], node->src[2], p) && detail::Aligned(node, 16) &&
-      Dsv4OutASupported(launch)) {
-    return kScratch;
+  if (CanUseDs4Product(launch, node, p)) {
+    return ScratchLayoutOf(node, p).total_bytes;
   }
   const auto& info = ggml_cuda_info();
   if (launch.device() < 0 || launch.device() >= info.device_count ||
@@ -241,14 +320,14 @@ std::expected<void, KernelFailure> RunDsv4OutA(LaunchContext& launch, ggml_tenso
   auto planned = PlanDsv4OutA(launch, node);
   if (!planned) return std::unexpected(planned.error());
   const auto p = Dsv4OutAParamsOf(node);
-  if (Dsv4OutALegacy(node->src[0], node->src[1], node->src[2], p) && detail::Aligned(node, 16) &&
-      Dsv4OutASupported(launch)) {
-    if (WorkspaceOverlaps(launch, node))
+  if (CanUseDs4Product(launch, node, p)) {
+    const auto layout = ScratchLayoutOf(node, p);
+    if (WorkspaceOverlaps(launch, node, layout.total_bytes))
       return detail::Rejected("DeepSeek output-A scratch overlaps an operand");
     const ds4_product::Rope rope = {
         .positions = static_cast<const std::int32_t*>(node->src[2]->data),
         .original_context = static_cast<std::uint32_t>(p.original_context),
-        .rotary = 64,
+        .rotary = p.dims,
         .base = p.base,
         .scale = p.scale,
         .extension = p.extension,
@@ -256,19 +335,21 @@ std::expected<void, KernelFailure> RunDsv4OutA(LaunchContext& launch, ggml_tenso
         .beta_fast = p.beta_fast,
         .beta_slow = p.beta_slow,
         .inverse = true};
-    return launch.Run(base::Bytes(*planned), [node, rope, fast_pack](auto& context) {
-      ggml_cuda_pool_alloc<std::byte> scratch(context.pool(), static_cast<std::size_t>(kScratch));
+    return launch.Run(base::Bytes(*planned), [node, rope, fast_pack, layout](auto& context) {
+      ggml_cuda_pool_alloc<std::byte> scratch(context.pool(),
+                                              static_cast<std::size_t>(layout.total_bytes));
       auto* bytes = scratch.get();
       auto* scales = reinterpret_cast<std::uint16_t*>(bytes);
-      auto* codes = reinterpret_cast<std::int8_t*>(bytes + kScales);
-      auto* table = bytes + kScales + kCodes;
+      auto* codes = reinterpret_cast<std::int8_t*>(bytes + layout.scales_bytes);
+      auto* table = bytes + layout.scales_bytes + layout.codes_bytes;
       if (fast_pack) {
-        PackOutAFast<<<static_cast<unsigned>(((kBlocks * 17) + 255) / 256), 256, 0,
+        PackOutAFast<<<static_cast<unsigned>(((layout.blocks * 17) + 255) / 256), 256, 0,
                        context.stream()>>>(static_cast<const std::uint16_t*>(node->src[0]->data),
-                                           scales, reinterpret_cast<std::uint16_t*>(codes));
+                                           scales, reinterpret_cast<std::uint16_t*>(codes),
+                                           layout.blocks);
       } else {
-        PackOutA<<<static_cast<unsigned>((kBlocks + 255) / 256), 256, 0, context.stream()>>>(
-            static_cast<const std::uint16_t*>(node->src[0]->data), scales, codes);
+        PackOutA<<<static_cast<unsigned>((layout.blocks + 255) / 256), 256, 0, context.stream()>>>(
+            static_cast<const std::uint16_t*>(node->src[0]->data), scales, codes, layout.blocks);
       }
       CUDA_CHECK(cudaGetLastError());
       if (internal::CudaErrorPending()) return;

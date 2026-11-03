@@ -57,7 +57,7 @@ class Capture {
 TEST(McpMedia, OptionsDefaults) {
   llmp::cli::McpMediaOptions options;
   EXPECT_EQ(options.endpoint, "http://127.0.0.1:8114");
-  EXPECT_EQ(options.timeout_seconds, 300);
+  EXPECT_EQ(options.timeout_seconds, 0);
 }
 
 TEST(McpMedia, VideoDurationSecondsArgumentEmitsSeconds) {
@@ -333,7 +333,69 @@ TEST(McpMedia, ToolsCallWithCustomTransport) {
   auto fail_res = llmp::cli::HandleMcpMediaMessage(gen_img_req, options, fail_transport);
   ASSERT_TRUE(fail_res.has_value());
   EXPECT_THAT(*fail_res, HasSubstr(R"("isError":true)"));
-  EXPECT_THAT(*fail_res, HasSubstr("HTTP 400"));
+  EXPECT_THAT(*fail_res, HasSubstr("HTTP 400: invalid image dimensions"));
+
+  // Verify upstream JSON error message is surfaced across speech, transcription, and video tools
+  // (A11)
+  auto speech_fail = llmp::cli::HandleMcpMediaMessage(speech_req, options, fail_transport);
+  ASSERT_TRUE(speech_fail.has_value());
+  EXPECT_THAT(*speech_fail, HasSubstr("HTTP 400: invalid image dimensions"));
+
+  auto trsc_fail = llmp::cli::HandleMcpMediaMessage(trsc_req, options, fail_transport);
+  ASSERT_TRUE(trsc_fail.has_value());
+  EXPECT_THAT(*trsc_fail, HasSubstr("HTTP 400: invalid image dimensions"));
+
+  auto vid_fail = llmp::cli::HandleMcpMediaMessage(video_req, options, fail_transport);
+  ASSERT_TRUE(vid_fail.has_value());
+  EXPECT_THAT(*vid_fail, HasSubstr("HTTP 400: invalid image dimensions"));
+
+  auto status_fail = llmp::cli::HandleMcpMediaMessage(status_req, options, fail_transport);
+  ASSERT_TRUE(status_fail.has_value());
+  EXPECT_THAT(*status_fail, HasSubstr("HTTP 400: invalid image dimensions"));
+}
+
+TEST(McpMedia, LiveLoopbackChunkedTransferEncoding) {
+  int server_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(server_fd, 0);
+
+  struct sockaddr_in sin{};
+  sin.sin_family = AF_INET;
+  sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  sin.sin_port = 0;
+  ASSERT_EQ(::bind(server_fd, reinterpret_cast<struct sockaddr*>(&sin), sizeof(sin)), 0);
+  ASSERT_EQ(::listen(server_fd, 1), 0);
+
+  socklen_t sin_len = sizeof(sin);
+  ASSERT_EQ(::getsockname(server_fd, reinterpret_cast<struct sockaddr*>(&sin), &sin_len), 0);
+  const int port = ntohs(sin.sin_port);
+
+  std::thread server_thread([server_fd]() {
+    int client_fd = ::accept(server_fd, nullptr, nullptr);
+    if (client_fd >= 0) {
+      char buf[2048];
+      (void)::recv(client_fd, buf, sizeof(buf), 0);
+      const std::string part1 = R"({"data":[{"b64_json":")";
+      const std::string part2 = R"(chunked_png_payload"}]})";
+      std::string resp = std::format(
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+          "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+          "{:x}\r\n{}\r\n{:x};ext=1\r\n{}\r\n0\r\n\r\n",
+          part1.size(), part1, part2.size(), part2);
+      (void)::send(client_fd, resp.data(), resp.size(), 0);
+      ::close(client_fd);
+    }
+    ::close(server_fd);
+  });
+
+  llmp::cli::McpMediaOptions options;
+  options.endpoint = std::format("http://127.0.0.1:{}", port);
+  const std::string req =
+      R"({"jsonrpc":"2.0","id":78,"method":"tools/call","params":{"name":"generate_image","arguments":{"prompt":"chunked cat"}}})";
+  auto res = llmp::cli::HandleMcpMediaMessage(req, options, nullptr);
+  ASSERT_TRUE(res.has_value());
+  EXPECT_THAT(*res, HasSubstr(R"("isError":false)"));
+  EXPECT_THAT(*res, HasSubstr(R"("data":"chunked_png_payload")"));
+  server_thread.join();
 }
 
 TEST(McpMedia, LiveLoopbackSocketTransport) {

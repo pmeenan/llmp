@@ -98,12 +98,7 @@ void QueryStateRow(const Registry& registry, std::uint32_t arch, std::uint32_t f
   row.role = CoverageRole::kState;
   row.format = fmt;
 
-  // BF16 and MXFP8 state have no attention kernel in the CUDA registry and are not accepted
-  // by importer/runtime for KV cache.
-  if (fmt.encoding == Encoding::kBF16 || fmt.encoding == Encoding::kMxfp8) {
-    row.decode_impl = "";
-    row.decode_rung = Rung::kNative;
-  } else {
+  {
     const ir::AttnParams attn_params{.scale = 1.0f, .accumulate = ir::Accumulate::kF32};
     const auto params_bytes = std::as_bytes(std::span(&attn_params, 1));
 
@@ -127,25 +122,15 @@ void QueryStateRow(const Registry& registry, std::uint32_t arch, std::uint32_t f
                        .output_encoding = Encoding::kF32,
                        .all_rows = true});
     }
-    tuned.push_back({.implementation = "llmp.attention.f32",
-                     .rows = 1,
-                     .k = 128,
-                     .n = 128,
-                     .output_encoding = Encoding::kF32,
-                     .all_rows = true});
     q.tuned = tuned;
 
     const Encoding mask_enc = (fmt.encoding == Encoding::kF32) ? Encoding::kF32 : Encoding::kF16;
 
     const OperandMemory q_mem{.nb = {4, 512, 512, 512}, .root_alignment = 16};
-    const std::uint64_t kv_elem_bytes = (fmt.encoding == Encoding::kQ8_0)   ? 34
-                                        : (fmt.encoding == Encoding::kQ4_0) ? 18
-                                        : (fmt.encoding == Encoding::kF16)  ? 2
-                                                                            : 4;
-    const std::uint64_t kv_stride1 =
-        (fmt.encoding == Encoding::kQ8_0 || fmt.encoding == Encoding::kQ4_0)
-            ? (128 / 32) * kv_elem_bytes
-            : 128 * kv_elem_bytes;
+    const auto& enc_info = format::Info(fmt.encoding);
+    const std::uint64_t block_elems = enc_info.block_elements > 0 ? enc_info.block_elements : 1;
+    const std::uint64_t kv_elem_bytes = format::BlockBytes(fmt.encoding).value_or(4);
+    const std::uint64_t kv_stride1 = (128 / block_elems) * kv_elem_bytes;
     const OperandMemory kv_mem{
         .nb = {kv_elem_bytes, kv_stride1, kv_stride1 * 256, kv_stride1 * 256},
         .root_alignment = 16};
@@ -195,10 +180,7 @@ void QueryStateRow(const Registry& registry, std::uint32_t arch, std::uint32_t f
   }
 
   // Prefill: Op::kCacheStore (k = 1024, rows = 64)
-  if (fmt.encoding == Encoding::kMxfp8) {
-    row.prefill_impl = "";
-    row.prefill_rung = Rung::kNative;
-  } else {
+  {
     CapabilityQuery q;
     q.op = ir::Primitive(ir::Op::kCacheStore);
     q.rows = 64;
@@ -377,7 +359,8 @@ std::string FormatCoverageText(const Registry& registry, std::uint32_t arch,
           std::format("bits={} grp={} scale={} zp={}", r.format.params.bits, r.format.params.group,
                       static_cast<int>(r.format.params.scale), r.format.params.zero_point);
     } else if (r.format.encoding == *format::EncodingByName("exl3_trellis")) {
-      details = std::format("bits={} cb={}", r.format.params.k_bits,
+      details = std::format("bits={}{} cb={}", r.format.params.k_bits,
+                            r.format.params.half_bit ? ".5" : "",
                             static_cast<int>(r.format.params.codebook));
     } else if (r.format.encoding == Encoding::kFp8Scaled) {
       details = std::format("{}x{}", r.format.params.block_rows, r.format.params.block_cols);

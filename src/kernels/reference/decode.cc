@@ -234,14 +234,15 @@ std::expected<void, DecodeError> DecodeRow(const TensorFormat& f, const Parts& p
     }
     case Layout::kGgmlBlocks: {
       if (f.encoding == Encoding::kPq2_0) {
-        const std::uint64_t row_bytes = k / 128 * 34;
+        const format::BlockStruct pq2_block = *format::BlockStructOf(Encoding::kPq2_0);
+        const std::uint64_t row_bytes = k / pq2_block.elements * pq2_block.bytes;
         const Bytes row = p.data.subspan(r * row_bytes, row_bytes);
-        for (std::uint64_t b = 0; b < k / 128; ++b) {
-          const Bytes x = row.subspan(b * 34, 34);
+        for (std::uint64_t b = 0; b < k / pq2_block.elements; ++b) {
+          const Bytes x = row.subspan(b * pq2_block.bytes, pq2_block.bytes);
           const float d = F16ToF32(Load<std::uint16_t>(x, 0));
-          for (std::uint64_t j = 0; j < 128; ++j) {
+          for (std::uint64_t j = 0; j < pq2_block.elements; ++j) {
             const std::uint8_t q = (U8(x, 2 + (j / 4)) >> ((j % 4) * 2)) & 0x03U;
-            y[(b * 128) + j] = (static_cast<float>(q) - 1.0f) * d;
+            y[(b * pq2_block.elements) + j] = (static_cast<float>(q) - 1.0f) * d;
           }
         }
         return {};

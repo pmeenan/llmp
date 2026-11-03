@@ -36,6 +36,7 @@
 
 #include "base/report.h"
 #include "base/surface_versions.h"
+#include "base/work_pulse.h"
 #include "platform/crash_policy.h"
 #include "platform/event_loop.h"
 #include "platform/memory_pressure.h"
@@ -756,7 +757,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
   const Route route = server_detail::ClassifyPostRoute(request.path).value_or(Route::kChat);
   const auto& desc = server_detail::DescribeRoute(route);
   channel->encoder = StreamEncoder(desc.stream_route);
-  if (desc.id_prefix != "chatcmpl-") {
+  if (desc.id_prefix != "chatcmpl-" && channel->id.starts_with("chatcmpl-")) {
     channel->id.replace(0, 9, desc.id_prefix);
   }
   auto parse = std::make_unique<Parse>();
@@ -772,7 +773,10 @@ void Server::OnRequest(Connection& c, http::Request request) {
   // A large body is parsed on the parse thread, so this thread goes on
   // serving every other connection (TakeParsed hands it back); so is one
   // the request memory cannot take now, which waits there for it.
-  if (parse->body.size() < kParseOffThreadBytes && parse->Run(*memory_, true)) {
+  // Route::kCountTokens always runs on the parse thread so tokenization
+  // never blocks the HTTP I/O event loop.
+  if (route != Route::kCountTokens && parse->body.size() < kParseOffThreadBytes &&
+      parse->Run(*memory_, true)) {
     OnParsed(c, *parse);
     return;
   }
@@ -805,12 +809,51 @@ void Server::ParseLoop(const std::stop_token& stop) {
   if (auto stack = platform::InstallThreadSignalStack(); !stack) {
     Log("the chat route's parse thread has no signal stack: " + stack.error());
   }
+  base::WorkPulse parse_pulse;
+  struct PulseReset {
+    explicit PulseReset(base::WorkPulse* p) { base::SetThreadPulse(p); }
+    ~PulseReset() { base::SetThreadPulse(nullptr); }
+    PulseReset(const PulseReset&) = delete;
+    PulseReset& operator=(const PulseReset&) = delete;
+  } const scoped_pulse(&parse_pulse);
   // Parses the request memory cannot take now are set aside, so the bodies
   // behind them go on, and tried again only when what may let them fit
   // moves (RequestMemory::epoch: the grant grown or shrunk, a denial, room
   // now); one the driver could not grow the memory for is refused (503).
   std::deque<std::unique_ptr<Parse>> waiting;
   std::uint64_t seen = memory_->epoch();
+  const auto run_count_tokens = [this, &parse_pulse](Parse& p) {
+    if (p.route != Route::kCountTokens || !p.parsed) {
+      return;
+    }
+    bool gone = false;
+    bool stopping = false;
+    bool unhealthy = false;
+    {
+      const std::scoped_lock lock(mutex_);
+      gone = p.channel != nullptr && p.channel->gone;
+      stopping = stopping_;
+      unhealthy = options_.stall_fails && !watchdog_.health().healthy;
+    }
+    if (gone || stopping || unhealthy) {
+      return;
+    }
+    const auto model = std::ranges::find(models_, p.parsed->model, &ModelInfo::name);
+    if (model == models_.end() || !model->chat) {
+      return;
+    }
+    std::uint64_t text = 0;
+    for (const Message& m : p.parsed->messages) {
+      text += m.content.PayloadBytes() + (m.reasoning ? m.reasoning->size() : 0);
+    }
+    if (model->render_bytes != 0 && text > model->render_bytes) {
+      return;
+    }
+    p.count_tokens_started = Clock::now();
+    parse_pulse.Clear();
+    parse_pulse.Beat();
+    p.count_tokens_result = backend_.CountTokens(*p.parsed);
+  };
   const auto hand_back = [this](std::unique_ptr<Parse> parse) {
     {
       const std::scoped_lock lock(parse_mutex_);
@@ -841,6 +884,7 @@ void Server::ParseLoop(const std::stop_token& stop) {
     if (parse != nullptr) {
       parse->denials = memory_->denials();
       if (parse->Run(*memory_, true)) {
+        run_count_tokens(*parse);
         hand_back(std::move(parse));
       } else {
         waiting.push_back(std::move(parse));
@@ -870,6 +914,7 @@ void Server::ParseLoop(const std::stop_token& stop) {
       const std::uint64_t denials = memory_->denials();
       for (auto it = waiting.begin(); it != waiting.end();) {
         if ((*it)->Run(*memory_, denials == (*it)->denials)) {
+          run_count_tokens(**it);
           hand_back(std::move(*it));
           it = waiting.erase(it);
         } else {
@@ -1042,9 +1087,6 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     return;
   }
   channel->model = parsed->model;
-  if (route == Route::kCompletion) {
-    channel->id.replace(0, 9, "cmpl-");
-  }
   channel->stream = desc.allows_stream ? parsed->stream : false;
   channel->queued_at = Clock::now();
   bool stopping = false;
@@ -1057,8 +1099,11 @@ void Server::OnParsed(Connection& c, Parse& parse) {
       unhealthy = options_.stall_fails && !watchdog_.health().healthy;
     }
     if (!stopping && !unhealthy) {
-      const auto started = Clock::now();
-      auto tokens = backend_.CountTokens(*parsed);
+      const auto started = parse.count_tokens_started != Clock::time_point{}
+                               ? parse.count_tokens_started
+                               : Clock::now();
+      auto tokens =
+          parse.count_tokens_result ? *parse.count_tokens_result : backend_.CountTokens(*parsed);
       if (!tokens) {
         Refuse(c, tokens.error());
         return;
@@ -1103,9 +1148,9 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     if (!stopping && !unhealthy && !no_room &&
         (!options_.max_queued || queue_.size() < *options_.max_queued)) {
       if (route == Route::kVideoJob && video_job) {
-        auto created = video_jobs_.CreateJob(std::move(*video_job),
-                                             static_cast<std::int64_t>(std::time(nullptr)), 3600,
-                                             std::move(parse.request_charge));
+        auto created = video_jobs_.CreateJob(
+            std::move(*video_job), static_cast<std::int64_t>(std::time(nullptr)),
+            options_.video_job_retention.count(), std::move(parse.request_charge));
         if (!created) {
           channel->PutError(created.error());
         } else {

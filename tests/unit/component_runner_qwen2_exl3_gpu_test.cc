@@ -2705,6 +2705,39 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
       ASSERT_TRUE(st.has_value()) << st.error().detail;
     }
     const auto cuda_stream = static_cast<cudaStream_t>((*execution)->Submission(*stream)->handle);
+    ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+
+    // Verify RoutedGemm is CUDA-graph capturable and replays identically.
+    {
+      std::vector<float> eager_y(static_cast<std::size_t>(kBenchN) * kBenchPairs, 0.0f);
+      ASSERT_EQ(cudaMemcpy(eager_y.data(), reinterpret_cast<const void*>(d_y),
+                           eager_y.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(d_y), 0, eager_y.size() * sizeof(float),
+                                cuda_stream),
+                cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+
+      cudaGraph_t graph = nullptr;
+      cudaGraphExec_t graph_exec = nullptr;
+      ASSERT_EQ(cudaStreamBeginCapture(cuda_stream, cudaStreamCaptureModeRelaxed), cudaSuccess);
+      auto cap_st = (*raw_ctx)->RoutedGemm(ops, *plan);
+      ASSERT_TRUE(cap_st.has_value()) << cap_st.error().detail;
+      ASSERT_EQ(cudaStreamEndCapture(cuda_stream, &graph), cudaSuccess);
+      ASSERT_NE(graph, nullptr);
+      ASSERT_EQ(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0), cudaSuccess);
+      ASSERT_EQ(cudaGraphLaunch(graph_exec, cuda_stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+
+      std::vector<float> replay_y(eager_y.size(), 0.0f);
+      ASSERT_EQ(cudaMemcpy(replay_y.data(), reinterpret_cast<const void*>(d_y),
+                           replay_y.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_EQ(replay_y, eager_y);
+      ASSERT_EQ(cudaGraphExecDestroy(graph_exec), cudaSuccess);
+      ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+    }
+
     cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
     ASSERT_EQ(cudaEventCreate(&ev_start), cudaSuccess);
     ASSERT_EQ(cudaEventCreate(&ev_stop), cudaSuccess);
@@ -2734,6 +2767,123 @@ TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThr
     testing::Test::RecordProperty("routed_moe_latency_us", std::format("{:.2f}", mean_us));
     testing::Test::RecordProperty("routed_moe_bandwidth_gbps", std::format("{:.2f}", gbps));
     testing::Test::RecordProperty("routed_moe_tflops", std::format("{:.3f}", tflops));
+  }
+
+  // GPU row-invariance check on PackedGemmLinear with DefaultGemmPlan across batch sizes 1..16.
+  {
+    constexpr int kRowInvK = 128;
+    constexpr int kRowInvN = 128;
+    constexpr int kMaxRows = 16;
+    constexpr std::uint8_t kRowInvBits = 4;
+    const ex::Weights weights_desc{.k = kRowInvK,
+                                   .n = kRowInvN,
+                                   .bits = kRowInvBits,
+                                   .codebook = fmt::Codebook::kMul1,
+                                   .half_bit = false};
+    const std::size_t codes_bytes = ex::TrellisBytes(weights_desc);
+    const std::size_t suh_bytes = static_cast<std::size_t>(kRowInvK) * sizeof(__half);
+    const std::size_t svh_bytes = static_cast<std::size_t>(kRowInvN) * sizeof(__half);
+    const auto d_codes = allocate(codes_bytes);
+    const auto d_suh = allocate(suh_bytes);
+    const auto d_svh = allocate(svh_bytes);
+    const auto d_x = allocate(static_cast<std::size_t>(kMaxRows) * kRowInvK * sizeof(__half));
+    const auto d_a_had = allocate(static_cast<std::size_t>(kMaxRows) * kRowInvK * sizeof(__half));
+    const auto d_y = allocate(static_cast<std::size_t>(kMaxRows) * kRowInvN * sizeof(float));
+
+    std::vector<std::uint8_t> h_codes(codes_bytes);
+    for (std::size_t i = 0; i < h_codes.size(); ++i) {
+      h_codes[i] = static_cast<std::uint8_t>((i * 131U + 17U) & 0xFFU);
+    }
+    std::vector<__half> h_suh(kRowInvK, __float2half(1.0f));
+    std::vector<__half> h_svh(kRowInvN, __float2half(1.0f));
+    std::vector<__half> h_x(static_cast<std::size_t>(kMaxRows) * kRowInvK);
+    for (std::size_t i = 0; i < h_x.size(); ++i) {
+      const float val =
+          (static_cast<float>(static_cast<int>((i * 73U + 19U) % 200U) - 100)) * 0.01f;
+      h_x[i] = __float2half(val);
+    }
+    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_codes), h_codes.data(), codes_bytes,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(reinterpret_cast<void*>(d_suh), h_suh.data(), suh_bytes, cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(reinterpret_cast<void*>(d_svh), h_svh.data(), svh_bytes, cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_x), h_x.data(), h_x.size() * sizeof(__half),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+
+    auto raw_ctx = ex::LaunchContext::Create(0, **execution, *stream, allocate(ex::kLockBytes));
+    ASSERT_TRUE(raw_ctx.has_value()) << raw_ctx.error().detail;
+    const auto cuda_stream = static_cast<cudaStream_t>((*execution)->Submission(*stream)->handle);
+
+    std::vector<std::vector<float>> solo_y(kMaxRows, std::vector<float>(kRowInvN, 0.0f));
+    const auto solo_plan = ex::DefaultGemmPlan(fmt::Codebook::kMul1, *packed_cap, 1, kRowInvK,
+                                               kRowInvN, kRowInvBits, ex::Output::kF32, false);
+    ASSERT_TRUE(solo_plan.has_value());
+    for (int r = 0; r < kMaxRows; ++r) {
+      const ex::LinearOperands solo_ops{
+          .weights = {.trellis = d_codes,
+                      .suh = d_suh,
+                      .svh = d_svh,
+                      .k = kRowInvK,
+                      .n = kRowInvN,
+                      .bits = kRowInvBits,
+                      .codebook = fmt::Codebook::kMul1,
+                      .half_bit = false},
+          .x = d_x + static_cast<std::uint64_t>(r) * kRowInvK * sizeof(__half),
+          .a_had = d_a_had,
+          .y = d_y,
+          .output = ex::Output::kF32,
+          .m = 1};
+      auto st = (*raw_ctx)->Gemm(solo_ops, *solo_plan);
+      ASSERT_TRUE(st.has_value()) << st.error().detail;
+      ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(solo_y[static_cast<std::size_t>(r)].data(), reinterpret_cast<const void*>(d_y),
+                     kRowInvN * sizeof(float), cudaMemcpyDeviceToHost),
+          cudaSuccess);
+    }
+
+    for (const int batch_rows : {1, 2, 4, 8, 16}) {
+      const auto batch_plan =
+          ex::DefaultGemmPlan(fmt::Codebook::kMul1, *packed_cap, batch_rows, kRowInvK, kRowInvN,
+                              kRowInvBits, ex::Output::kF32, false);
+      ASSERT_TRUE(batch_plan.has_value());
+      EXPECT_EQ(batch_plan->shape, solo_plan->shape);
+      EXPECT_EQ(batch_plan->blocks, solo_plan->blocks);
+      const ex::LinearOperands batch_ops{.weights = {.trellis = d_codes,
+                                                     .suh = d_suh,
+                                                     .svh = d_svh,
+                                                     .k = kRowInvK,
+                                                     .n = kRowInvN,
+                                                     .bits = kRowInvBits,
+                                                     .codebook = fmt::Codebook::kMul1,
+                                                     .half_bit = false},
+                                         .x = d_x,
+                                         .a_had = d_a_had,
+                                         .y = d_y,
+                                         .output = ex::Output::kF32,
+                                         .m = batch_rows};
+      auto st = (*raw_ctx)->Gemm(batch_ops, *batch_plan);
+      ASSERT_TRUE(st.has_value()) << st.error().detail;
+      ASSERT_EQ(cudaStreamSynchronize(cuda_stream), cudaSuccess);
+      std::vector<float> batch_y(static_cast<std::size_t>(batch_rows) * kRowInvN, 0.0f);
+      ASSERT_EQ(cudaMemcpy(batch_y.data(), reinterpret_cast<const void*>(d_y),
+                           batch_y.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      for (int r = 0; r < batch_rows; ++r) {
+        for (int col = 0; col < kRowInvN; ++col) {
+          ASSERT_EQ(batch_y[static_cast<std::size_t>(r * kRowInvN + col)],
+                    solo_y[static_cast<std::size_t>(r)][static_cast<std::size_t>(col)])
+              << "GPU row-invariance mismatch at row=" << r << " col=" << col
+              << " batch_rows=" << batch_rows;
+        }
+      }
+    }
+    raw_ctx->reset();
   }
 
   const auto native = (*execution)->Submission(*stream).value();

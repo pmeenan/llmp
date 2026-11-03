@@ -168,6 +168,16 @@ std::expected<Key, std::string_view> Classify(const spec::Mapping& t, std::strin
   if ((key.size() > own.size() && key.starts_with(own) && key[own.size()] == '.') ||
       key.starts_with("llmp."))
     return std::unexpected(kUnconsumedSemantics);
+  if (const auto dot = key.rfind('.'); dot != std::string_view::npos && dot + 1 < key.size()) {
+    const auto suffix = key.substr(dot + 1);
+    if (std::ranges::all_of(suffix, [](char c) { return c >= '0' && c <= '9'; })) {
+      if (const auto parent = Classify(t, container, key.substr(0, dot), false, source)) {
+        if (parent->kind == MetadataClass::kSelected)
+          return Key{.auxiliary = static_cast<std::uint32_t>(t.auxiliary.size())};
+        if (parent->kind == MetadataClass::kAuxiliary) return *parent;
+      }
+    }
+  }
   // A transformers config's key no rule classifies: known provenance (its
   // entry after the mapping's own and the unread slot), else refused.
   if (HfConfigSource(container)) {
@@ -1622,7 +1632,8 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
                                                   : a.offset < b.offset;
     });
     const auto is_midpoint_zeros = [](const Tensor& t) {
-      return t.affine_pack && t.affine_pack->kind == AffinePackKind::kSymmetricMidpointZeros;
+      return t.affine_pack && (t.affine_pack->kind == AffinePackKind::kSymmetricMidpointZeros ||
+                               t.affine_pack->kind == AffinePackKind::kDeinterleaveRows);
     };
     for (std::size_t i = 1; i < plan.order_.size(); ++i) {
       const auto& a = plan.routes_[plan.order_[i - 1]].extent;
@@ -1808,10 +1819,8 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     if (!inventory) return std::unexpected(inventory.error());
     assembled = std::move(*inventory);
     if (selected_output) assembled->outputs.push_back(std::move(*selected_output));
-    if (table.architecture != "gpt-oss") {
-      auto relaid = RelayoutExpertTables(assembled->outputs, table);
-      if (!relaid) return std::unexpected(relaid.error());
-    }
+    auto relaid = RelayoutExpertTables(assembled->outputs, table);
+    if (!relaid) return std::unexpected(relaid.error());
     for (auto& out : assembled->outputs)
       if (auto relaid_matrix = RelayoutMxfp8Matrix(out, table); !relaid_matrix)
         return std::unexpected(relaid_matrix.error());
@@ -1922,7 +1931,8 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
                                                 : a.offset < b.offset;
   });
   const auto is_midpoint_zeros = [](const Tensor& t) {
-    return t.affine_pack && t.affine_pack->kind == AffinePackKind::kSymmetricMidpointZeros;
+    return t.affine_pack && (t.affine_pack->kind == AffinePackKind::kSymmetricMidpointZeros ||
+                             t.affine_pack->kind == AffinePackKind::kDeinterleaveRows);
   };
   for (std::size_t i = 1; i < names.size(); ++i) {
     const auto& a = input.tensors[names[i - 1]].extent;
@@ -2064,6 +2074,15 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
         }
         tensor.csf->exceptions.push_back(word);
       }
+      std::ranges::sort(tensor.csf->exceptions, [](std::uint32_t a, std::uint32_t b) {
+        return (a & 0x00ffffffu) < (b & 0x00ffffffu);
+      });
+      for (std::size_t e = 1; e < tensor.csf->exceptions.size(); ++e) {
+        if ((tensor.csf->exceptions[e - 1] & 0x00ffffffu) ==
+            (tensor.csf->exceptions[e] & 0x00ffffffu)) {
+          return Bad("CSF exception list contains duplicate index", Rule::kQuantization);
+        }
+      }
       if (recorded_exceptions.insert(exc_ti).second) {
         plan.semantic_.push_back({static_cast<std::uint32_t>(exc_ti), exc_tensor.extent,
                                   base::Sha256{}.Update(exc_bytes).Finish()});
@@ -2079,24 +2098,25 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     const auto& g_tensor = input.tensors[g_idx_ti];
     const std::uint64_t k = tensor.affine_pack->k;
     const std::uint32_t group = tensor.affine_pack->group;
-    if (group == 0 || g_tensor.extent.bytes != k * 4) {
+    if (group == 0 || g_tensor.extent.bytes != k * sizeof(std::int32_t)) {
       return Bad("GPTQ g_idx extent does not match K elements", ItemKind::kTensor,
                  static_cast<std::uint32_t>(g_idx_ti), Rule::kBounds);
     }
-    std::vector<std::byte> g_bytes(static_cast<std::size_t>(g_tensor.extent.bytes));
-    if (auto read = input.Read(g_tensor.extent, 0, g_bytes); !read)
-      return std::unexpected(read.error());
-    for (std::uint64_t i = 0; i < k; ++i) {
-      std::int32_t val = 0;
-      std::memcpy(&val, g_bytes.data() + i * 4, sizeof(std::int32_t));
-      if (val != static_cast<std::int32_t>(i / group)) {
+    base::Sha256Digest digest{};
+    if (tensor.affine_pack->g_idx_sha256) {
+      digest = *tensor.affine_pack->g_idx_sha256;
+    } else {
+      std::vector<std::byte> g_bytes(static_cast<std::size_t>(g_tensor.extent.bytes));
+      if (auto read = input.Read(g_tensor.extent, 0, g_bytes); !read)
+        return std::unexpected(read.error());
+      if (!HasStaticGidxOrder(g_bytes, k, group)) {
         return Bad("GPTQ g_idx is not static group order", ItemKind::kTensor,
                    static_cast<std::uint32_t>(g_idx_ti), Rule::kUnsupported);
       }
+      digest = base::Sha256{}.Update(g_bytes).Finish();
     }
     if (recorded_g_idx.insert(g_idx_ti).second) {
-      plan.semantic_.push_back({static_cast<std::uint32_t>(g_idx_ti), g_tensor.extent,
-                                base::Sha256{}.Update(g_bytes).Finish()});
+      plan.semantic_.push_back({static_cast<std::uint32_t>(g_idx_ti), g_tensor.extent, digest});
     }
   }
   const bool drafter = table.role == spec::StageRole::kDrafter;
@@ -2128,7 +2148,9 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
                                                 plan.canonical_, plan.values_)
                          : spec::Synthesize(table, plan.canonical_, plan.values_);
     if (!model) {
-      return Bad("source does not satisfy the architecture mapping");
+      return Failure(Error{.rule = Rule::kContainer,
+                           .reason = "source does not satisfy the architecture mapping",
+                           .detail = ErrorDetail(std::move(model.error()))});
     }
     if (!drafter) model->stages.front().sampling = sampling;
     return std::move(*model);
@@ -2142,7 +2164,9 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
                 : components::ValidateSpec(model, plan.canonical_.tensors,
                                            components::ValidationPurpose::kImport);
     if (!valid) {
-      return Bad("normalized tensors do not satisfy their components");
+      return Failure(Error{.rule = Rule::kContainer,
+                           .reason = "normalized tensors do not satisfy their components",
+                           .detail = ErrorDetail(std::move(valid.error()))});
     }
     return {};
   };

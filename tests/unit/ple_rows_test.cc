@@ -33,6 +33,7 @@
 #include <random>
 #include <set>
 #include <span>
+#include <thread>
 #include <vector>
 
 #include "kernels/paging/paging.h"
@@ -46,6 +47,7 @@ using llmp::engine::DeviceRowMailboxHeader;
 using llmp::engine::DeviceRowMailboxView;
 using llmp::engine::kPleBlock;
 using llmp::engine::kPleMaxRead;
+using llmp::engine::kPleStall;
 using llmp::engine::MeasurePleRowReuse;
 using llmp::engine::PlanPleRows;
 using llmp::engine::PleLandingBound;
@@ -53,11 +55,86 @@ using llmp::engine::PleRowPlan;
 using llmp::engine::PleRowReadAhead;
 using llmp::engine::PleRowReuseReport;
 using llmp::engine::PleTable;
-using llmp::engine::PublishDeviceRowRequest;
 using llmp::engine::ReadPleRows;
 using llmp::engine::RowPagingPays;
-using llmp::engine::ServiceDeviceRowMailbox;
 using llmp::kernels::paging::GatherPleRows;
+
+void PublishDeviceRowRequest(const DeviceRowMailboxView& mailbox, std::uint64_t seq,
+                             std::span<const std::int32_t> rows) {
+  if (mailbox.header == nullptr) {
+    return;
+  }
+  const std::uint32_t count = rows.size() > std::numeric_limits<std::uint32_t>::max()
+                                  ? std::numeric_limits<std::uint32_t>::max()
+                                  : static_cast<std::uint32_t>(rows.size());
+  const std::uint32_t to_copy = std::min(count, mailbox.max_rows);
+  if (mailbox.requested_rows != nullptr && to_copy > 0) {
+    std::copy_n(rows.data(), to_copy, mailbox.requested_rows);
+  }
+  mailbox.header->row_count = count;
+  mailbox.header->request_seq.store(seq, std::memory_order_release);
+}
+
+std::expected<PleRowPlan, std::string> ServiceDeviceRowMailbox(
+    const DeviceRowMailboxView& mailbox, std::uint64_t expected_seq, const PleTable& table,
+    llmp::providers::Storage& storage, int fd, std::byte* landing, std::uint64_t landing_capacity,
+    std::chrono::milliseconds stall = kPleStall) {
+  if (mailbox.header == nullptr) {
+    return std::unexpected("null mailbox header");
+  }
+  const auto start = std::chrono::steady_clock::now();
+  while (mailbox.header->request_seq.load(std::memory_order_acquire) != expected_seq) {
+    std::this_thread::yield();
+    if (std::chrono::steady_clock::now() - start > stall) {
+      return std::unexpected("timed out waiting for mailbox request seq");
+    }
+  }
+
+  const std::uint32_t row_count = mailbox.header->row_count;
+  if (row_count > mailbox.max_rows) {
+    mailbox.header->status = -1;
+    mailbox.header->ready_seq.store(expected_seq, std::memory_order_release);
+    return std::unexpected("requested rows exceeds mailbox capacity");
+  }
+  if (row_count == 0) {
+    mailbox.header->distinct_count = 0;
+    mailbox.header->status = 0;
+    mailbox.header->ready_seq.store(expected_seq, std::memory_order_release);
+    return PleRowPlan{};
+  }
+  if (mailbox.requested_rows == nullptr) {
+    mailbox.header->status = -1;
+    mailbox.header->ready_seq.store(expected_seq, std::memory_order_release);
+    return std::unexpected("mailbox requested_rows buffer is null");
+  }
+
+  const auto plan =
+      PlanPleRows(table, std::span<const std::int32_t>(mailbox.requested_rows, row_count),
+                  landing_capacity, mailbox.max_rows);
+  if (!plan.has_value()) {
+    mailbox.header->status = -1;
+    mailbox.header->ready_seq.store(expected_seq, std::memory_order_release);
+    return std::unexpected(plan.error());
+  }
+
+  const auto read = ReadPleRows(storage, fd, *plan, landing, stall);
+  if (!read.has_value()) {
+    mailbox.header->status = -1;
+    mailbox.header->ready_seq.store(expected_seq, std::memory_order_release);
+    return std::unexpected(read.error());
+  }
+
+  if (mailbox.slots_out != nullptr) {
+    std::copy(plan->slots.begin(), plan->slots.end(), mailbox.slots_out);
+  }
+  if (mailbox.sources_out != nullptr) {
+    std::copy(plan->sources.begin(), plan->sources.end(), mailbox.sources_out);
+  }
+  mailbox.header->distinct_count = static_cast<std::uint32_t>(plan->sources.size());
+  mailbox.header->status = 0;
+  mailbox.header->ready_seq.store(expected_seq, std::memory_order_release);
+  return *plan;
+}
 
 constexpr std::uint64_t kChunk = std::uint64_t{2} << 20U;
 
@@ -532,6 +609,65 @@ TEST(PleRowsTest, LandingAndSourcesCanExceedFourGiB) {
   ASSERT_TRUE(plan) << (plan ? "" : plan.error());
   EXPECT_GT(plan->landing_bytes, std::uint64_t{1} << 32U);
   EXPECT_EQ(plan->sources.back(), std::uint64_t{1} << 32U);
+  EXPECT_EQ(*plan, *plan);
+}
+
+TEST(PleRowsTest, SeparatePrefetchLandingPreservesActiveStepLanding) {
+  PleTable table = Table();
+  const auto file = Pattern(table.file_bytes);
+  const char* scratch = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
+  const std::filesystem::path directory = scratch != nullptr
+                                              ? std::filesystem::path(scratch)
+                                              : std::filesystem::path(::testing::TempDir());
+  std::filesystem::create_directories(directory);
+  const std::filesystem::path path = directory / "ple_rows_double_buffer_test.bin";
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(file.data()),
+              static_cast<std::streamsize>(file.size()));
+  }
+  const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+  ASSERT_GE(fd, 0);
+  auto ring = llmp::providers::UringStorage::Create(8);
+  ASSERT_TRUE(ring.has_value());
+
+  const std::vector<std::int32_t> step0_rows{0, 1, 2, 3};
+  const std::vector<std::int32_t> step1_rows{64, 65, 66, 67};
+  const std::uint64_t capacity = PleLandingBound(4);
+  const auto plan0 = PlanPleRows(table, step0_rows, capacity, 4);
+  const auto plan1 = PlanPleRows(table, step1_rows, capacity, 4);
+  ASSERT_TRUE(plan0.has_value());
+  ASSERT_TRUE(plan1.has_value());
+  EXPECT_NE(plan0->reads, plan1->reads);
+
+  auto* active_landing =
+      static_cast<std::byte*>(std::aligned_alloc(kPleBlock, capacity));  // NOLINT(*-no-malloc)
+  auto* prefetch_landing =
+      static_cast<std::byte*>(std::aligned_alloc(kPleBlock, capacity));  // NOLINT(*-no-malloc)
+  ASSERT_NE(active_landing, nullptr);
+  ASSERT_NE(prefetch_landing, nullptr);
+
+  ASSERT_TRUE(ReadPleRows(**ring, fd, *plan0, active_landing).has_value());
+  const std::vector<std::byte> active_snapshot(active_landing,
+                                               active_landing + plan0->landing_bytes);
+
+  PleRowReadAhead prefetch_ahead;
+  prefetch_ahead.Begin(**ring, fd, *plan1, prefetch_landing);
+  ASSERT_TRUE(prefetch_ahead.Wait().has_value());
+
+  // Active landing must remain byte-for-byte untouched while prefetch_landing holds step 1's rows.
+  EXPECT_EQ(std::memcmp(active_landing, active_snapshot.data(), active_snapshot.size()), 0);
+  for (std::size_t i = 0; i < step1_rows.size(); ++i) {
+    const auto slot = static_cast<std::size_t>(plan1->slots[i]);
+    const std::uint64_t src = plan1->sources[slot];
+    const std::uint64_t at = table.file_offset + (static_cast<std::uint64_t>(step1_rows[i]) * 90);
+    EXPECT_EQ(std::memcmp(prefetch_landing + src, file.data() + at, 90), 0);
+  }
+
+  std::free(prefetch_landing);  // NOLINT(cppcoreguidelines-no-malloc)
+  std::free(active_landing);    // NOLINT(cppcoreguidelines-no-malloc)
+  (void)::close(fd);
+  std::filesystem::remove(path);
 }
 
 // On a GB10: a real file read through io_uring into pinned memory, the rows

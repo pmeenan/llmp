@@ -4715,5 +4715,220 @@ TEST(ComponentsTest, Mamba2MultiGroupUsesContiguousHeadGroupAssignment) {
   Compare(*in, formats, cells, steps, 1e-5);
 }
 
+TEST(ComponentsTest, Llama4LowFreqEqualsHighFreqAndNopeTempTuningMatchesReference) {
+  constexpr std::uint64_t kTestWidth = 32;
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kKvHeads = 2;
+  constexpr std::uint64_t kKeyDim = 8;
+  constexpr std::uint64_t kValueDim = 8;
+  const StageFacts facts{.width = kTestWidth, .context = 4096, .streams = 1};
+
+  // 1. R4-N3: low_freq_factor == high_freq_factor == 1.0 validates cleanly.
+  {
+    auto in = MakeInstance(
+        C("attention.dense",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+           P("kv_heads", I(kKvHeads)), P("key_dim", I(kKeyDim)), P("value_dim", I(kValueDim)),
+           P("scale", R(1.0 / std::sqrt(8.0))), P("window", I(0)), P("rotation", N("normal")),
+           P("rope_dims", I(8)), P("rope_base", R(500000.0)), P("rope_scale", R(1.0)),
+           P("llama3_rope", ParamValue(true)), P("rope_factor", R(16.0)),
+           P("yarn_context", I(8192)), P("low_freq_factor", R(1.0)),
+           P("high_freq_factor", R(1.0))}),
+        facts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    EXPECT_TRUE(in->def->shapes(*in).has_value());
+  }
+
+  // 2. R4-N3: high_freq_factor < low_freq_factor is still refused.
+  {
+    auto in = MakeInstance(
+        C("attention.dense",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+           P("kv_heads", I(kKvHeads)), P("key_dim", I(kKeyDim)), P("value_dim", I(kValueDim)),
+           P("scale", R(1.0 / std::sqrt(8.0))), P("window", I(0)), P("rotation", N("normal")),
+           P("rope_dims", I(8)), P("rope_base", R(500000.0)), P("rope_scale", R(1.0)),
+           P("llama3_rope", ParamValue(true)), P("rope_factor", R(16.0)),
+           P("yarn_context", I(8192)), P("low_freq_factor", R(2.0)),
+           P("high_freq_factor", R(1.0))}),
+        facts, Site::kLayer, 0, 1);
+    EXPECT_FALSE(in.has_value());
+  }
+
+  // 3. R4-N1: NoPE temperature tuning records bucket in shape_parameters and matches reference.
+  {
+    auto in = MakeInstance(
+        C("attention.dense",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+           P("kv_heads", I(kKvHeads)), P("key_dim", I(kKeyDim)), P("value_dim", I(kValueDim)),
+           P("scale", R(1.0 / std::sqrt(8.0))), P("window", I(0)), P("rotation", N("none")),
+           P("rope_dims", I(0)), P("rope_base", R(10000.0)), P("rope_scale", R(1.0)),
+           P("attn_temp_tuning", ParamValue(true)), P("attn_temp_floor_scale", R(8.0)),
+           P("attn_temp_scale", R(0.1))}),
+        facts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    ASSERT_NE(in->def->shape_parameters, nullptr);
+    EXPECT_TRUE(in->def->shape_parameter_intervals);
+
+    std::array<std::uint64_t, 4> p0{};
+    std::array<std::uint64_t, 4> p1{};
+    std::array<std::uint64_t, 4> p2{};
+    model::ShapeParameterSink sink0(p0);
+    model::ShapeParameterSink sink1(p1);
+    model::ShapeParameterSink sink2(p2);
+    in->def->shape_parameters(*in, 1, 0, 1, sink0);
+    in->def->shape_parameters(*in, 1, 7, 1, sink1);
+    in->def->shape_parameters(*in, 1, 8, 1, sink2);
+    EXPECT_EQ(p0[0], 0U);  // bucket 0 << 1 = 0
+    EXPECT_EQ(p1[0], 2U);  // bucket 1 << 1 = 2
+    EXPECT_EQ(p2[0], 2U);  // bucket 1 << 1 = 2
+
+    std::vector<format::TensorFormat> formats(18);
+    formats[0] = Vector(kTestWidth);
+    formats[1] = Matrix(Encoding::kF32, kTestWidth, kHeads * kKeyDim);
+    formats[2] = Matrix(Encoding::kF32, kTestWidth, kKvHeads * kKeyDim);
+    formats[3] = Matrix(Encoding::kF32, kTestWidth, kKvHeads * kValueDim);
+    formats[4] = Matrix(Encoding::kF32, kHeads * kValueDim, kTestWidth);
+    const std::array<std::uint64_t, 2> cells{32, 32};
+    const std::vector<Step> steps{
+        {.shape = {.segments = {Seg(0, 4, 0, 16, 4)}}},
+        {.shape = {.segments = {Seg(0, 4, 4, 16, 4)}}},
+        {.shape = {.segments = {Seg(0, 1, 8, 16, 1)}}},
+    };
+    Compare(*in, formats, cells, steps, 1e-5, kF16StateTolerance);
+  }
+}
+
+TEST(ComponentsTest, LongRopeSelectsShortOrLongFactorsPerSegmentAndRecordsShapeParameters) {
+  constexpr std::uint64_t kTestWidth = 32;
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kKvHeads = 2;
+  constexpr std::uint64_t kKeyDim = 8;
+  constexpr std::uint64_t kValueDim = 8;
+  const StageFacts facts{.width = kTestWidth, .context = 256, .streams = 2};
+
+  auto in = MakeInstance(
+      C("attention.dense",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+         P("kv_heads", I(kKvHeads)), P("key_dim", I(kKeyDim)), P("value_dim", I(kValueDim)),
+         P("scale", R(1.0 / std::sqrt(8.0))), P("window", I(0)), P("rotation", N("neox")),
+         P("rope_dims", I(8)), P("rope_base", R(10000.0)), P("rope_scale", R(1.0)),
+         P("longrope", ParamValue(true)), P("rope_factor", R(4.0)), P("yarn_context", I(8)),
+         P("attn_factor", R(1.0))}),
+      facts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  ASSERT_NE(in->def->shape_parameters, nullptr);
+  EXPECT_TRUE(in->def->shape_parameter_intervals);
+
+  // Ragged step: segment 0 is short (past=2, rows=1 -> 3 <= 8), segment 1 is long (past=10, rows=1
+  // -> 11 > 8).
+  const planner::StepShape ragged{.segments = {Seg(0, 1, 2, 16, 1), Seg(1, 1, 10, 16, 1)}};
+  std::array<std::uint64_t, 4> p_short{};
+  std::array<std::uint64_t, 4> p_long{};
+  model::ShapeParameterSink s_short(p_short);
+  model::ShapeParameterSink s_long(p_long);
+  in->def->shape_parameters(*in, 1, 2, 1, s_short);
+  in->def->shape_parameters(*in, 1, 10, 1, s_long);
+  EXPECT_EQ(p_short[0], 0U);
+  EXPECT_EQ(p_long[0], 1U);
+
+  std::vector<format::TensorFormat> formats(18);
+  formats[0] = Vector(kTestWidth);
+  formats[1] = Matrix(Encoding::kF32, kTestWidth, kHeads * kKeyDim);
+  formats[2] = Matrix(Encoding::kF32, kTestWidth, kKvHeads * kKeyDim);
+  formats[3] = Matrix(Encoding::kF32, kTestWidth, kKvHeads * kValueDim);
+  formats[4] = Matrix(Encoding::kF32, kHeads * kValueDim, kTestWidth);
+  formats[13] = Vector(4);  // rope_freqs_short
+  formats[14] = Vector(4);  // rope_freqs_long
+  const std::array<std::uint64_t, 2> cells{64, 64};
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 2, 0, 16, 2), Seg(1, 10, 0, 16, 10)}}},
+      {.shape = ragged},
+  };
+  Compare(*in, formats, cells, steps, 1e-5, kF16StateTolerance,
+          {{13, {1.0F, 1.5F}}, {14, {2.0F, 4.0F}}});
+}
+
+TEST(ComponentsTest, KdaLowerBoundUsesSigmoidAndMamba2InfiniteMaxClampsMin) {
+  // 1. F6: KDA gate_lower_bound uses lower_bound * sigmoid(exp(A_log) * (alpha + dt_bias))
+  {
+    constexpr std::uint64_t kTestWidth = 16;
+    constexpr std::uint64_t kHeads = 2;
+    constexpr std::uint64_t kHeadDim = 8;
+    constexpr std::uint64_t kConv = 4;
+    constexpr std::uint64_t kFRank = 4;
+    constexpr std::uint64_t kGRank = 4;
+    const StageFacts facts{.width = kTestWidth, .context = 64, .streams = 1};
+    auto in = MakeInstance(
+        C("attention.kda",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+           P("head_dim", I(kHeadDim)), P("conv", I(kConv)), P("f_rank", I(kFRank)),
+           P("g_rank", I(kGRank)), P("a_log", ParamValue(true)), P("gate_lower_bound", R(-5.0))}),
+        facts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    const std::uint64_t d_inner = kHeads * kHeadDim;
+    std::vector<format::TensorFormat> formats(17);
+    formats[0] = Matrix(Encoding::kF32, kTestWidth, d_inner);
+    formats[1] = Matrix(Encoding::kF32, kTestWidth, d_inner);
+    formats[2] = Matrix(Encoding::kF32, kTestWidth, d_inner);
+    formats[3] = Matrix(Encoding::kF32, kConv, d_inner);
+    formats[4] = Matrix(Encoding::kF32, kConv, d_inner);
+    formats[5] = Matrix(Encoding::kF32, kConv, d_inner);
+    formats[6] = Matrix(Encoding::kF32, kTestWidth, kFRank);
+    formats[7] = Matrix(Encoding::kF32, kFRank, d_inner);
+    formats[8] = Vector(d_inner);
+    formats[9] = Vector(kHeads);
+    formats[10] = Matrix(Encoding::kF32, kTestWidth, kHeads);
+    formats[11] = Matrix(Encoding::kF32, kTestWidth, kGRank);
+    formats[12] = Matrix(Encoding::kF32, kGRank, d_inner);
+    formats[13] = Vector(kHeadDim);
+    formats[14] = Matrix(Encoding::kF32, d_inner, kTestWidth);
+    formats[15] = Vector(kTestWidth);
+    const std::array<std::uint64_t, 2> cells{1, 1};
+    const std::vector<Step> steps{
+        {.shape = {.segments = {Seg(0, 2, 0, 0, 2)}}},
+        {.shape = {.segments = {Seg(0, 1, 2, 0, 1)}}},
+    };
+    Compare(*in, formats, cells, steps, 1e-5);
+  }
+
+  // 2. F2: Mamba2 with dt_min > 0 and dt_max == 0 (representing [dt_min, Infinity]) clamps from
+  // below
+  {
+    constexpr std::uint64_t kHeads = 2;
+    constexpr std::uint64_t kGroups = 1;
+    constexpr std::uint64_t kHeadDim = 8;
+    constexpr std::uint64_t kStateSize = 4;
+    constexpr std::uint64_t kConvKernel = 2;
+    const StageFacts facts{.width = 16, .context = 64, .streams = 1};
+    auto in = MakeInstance(
+        C("attention.mamba2",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+           P("groups", I(kGroups)), P("head_dim", I(kHeadDim)), P("state_size", I(kStateSize)),
+           P("conv", I(kConvKernel)), P("conv_bias", ParamValue(true)), P("dt_min", R(0.5)),
+           P("dt_max", R(0.0))}),
+        facts, Site::kLayer, 0, 1);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    const std::uint64_t inner = kHeads * kHeadDim;
+    const std::uint64_t conv_ch = inner + 2 * kGroups * kStateSize;
+    const std::uint64_t ssm_in_rows = 2 * inner + 2 * kGroups * kStateSize + kHeads;
+    std::vector<format::TensorFormat> formats(10);
+    formats[0] = Matrix(Encoding::kF32, facts.width, ssm_in_rows);
+    formats[1] = Matrix(Encoding::kF32, kConvKernel, conv_ch);
+    formats[2] = Vector(conv_ch);
+    formats[3] = Vector(kHeads);
+    formats[4] = Vector(kHeads);
+    formats[5] = Vector(kHeads);
+    formats[6] = Vector(inner);
+    formats[7] = Matrix(Encoding::kF32, inner, facts.width);
+    formats[8] = Vector(facts.width);
+    const std::array<std::uint64_t, 2> cells{1, 1};
+    const std::vector<Step> steps{
+        {.shape = {.segments = {Seg(0, 2, 0, 0, 2)}}},
+        {.shape = {.segments = {Seg(0, 1, 2, 0, 1)}}},
+    };
+    Compare(*in, formats, cells, steps, 1e-5);
+  }
+}
+
 }  // namespace
 }  // namespace llmp::components

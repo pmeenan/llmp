@@ -25,6 +25,7 @@
 
 #include "base/build_info.h"
 #include "base/json.h"
+#include "base/media.h"
 #include "cli/cli.h"
 
 namespace llmp::cli {
@@ -38,42 +39,8 @@ constexpr std::string_view kMcpMediaHelp =
     "Options:\n"
     "  --endpoint URL       llmp HTTP endpoint (default $LLMP_ENDPOINT or http://127.0.0.1:8114)\n"
     "  --api-key KEY        optional API key for bearer authorization (default $LLMP_API_KEY)\n"
-    "  --timeout SECONDS    request timeout in seconds (0 for unlimited, default 300)\n"
+    "  --timeout SECONDS    request timeout in seconds (0 for unlimited, default 0)\n"
     "  --help, -h           print this help\n";
-
-constexpr std::string_view kBase64Alphabet =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-std::string Base64Encode(std::span<const std::uint8_t> data) {
-  std::string out;
-  out.reserve(((data.size() + 2) / 3) * 4);
-  std::size_t i = 0;
-  while (i + 3 <= data.size()) {
-    const std::uint32_t val = (static_cast<std::uint32_t>(data[i]) << 16) |
-                              (static_cast<std::uint32_t>(data[i + 1]) << 8) |
-                              static_cast<std::uint32_t>(data[i + 2]);
-    out.push_back(kBase64Alphabet[(val >> 18) & 0x3F]);
-    out.push_back(kBase64Alphabet[(val >> 12) & 0x3F]);
-    out.push_back(kBase64Alphabet[(val >> 6) & 0x3F]);
-    out.push_back(kBase64Alphabet[val & 0x3F]);
-    i += 3;
-  }
-  if (i + 1 == data.size()) {
-    const std::uint32_t val = static_cast<std::uint32_t>(data[i]) << 16;
-    out.push_back(kBase64Alphabet[(val >> 18) & 0x3F]);
-    out.push_back(kBase64Alphabet[(val >> 12) & 0x3F]);
-    out.push_back('=');
-    out.push_back('=');
-  } else if (i + 2 == data.size()) {
-    const std::uint32_t val = (static_cast<std::uint32_t>(data[i]) << 16) |
-                              (static_cast<std::uint32_t>(data[i + 1]) << 8);
-    out.push_back(kBase64Alphabet[(val >> 18) & 0x3F]);
-    out.push_back(kBase64Alphabet[(val >> 12) & 0x3F]);
-    out.push_back(kBase64Alphabet[(val >> 6) & 0x3F]);
-    out.push_back('=');
-  }
-  return out;
-}
 
 std::string MakeJsonRpcError(std::string_view id_raw, int code, std::string_view message) {
   std::string out = "{\"jsonrpc\":\"2.0\",\"id\":";
@@ -112,6 +79,86 @@ std::string MakeMcpTextError(std::string_view id_raw, std::string_view message) 
   base::json::AppendQuoted(message, content);
   content.append("}]");
   return MakeMcpToolResult(id_raw, content, true);
+}
+
+std::string ExtractUpstreamErrorMessage(std::string_view body) {
+  auto doc = base::json::Parse(body);
+  if (doc && doc->root().is_object()) {
+    if (auto err = doc->root().find("error")) {
+      if (err->is_string() && !err->string().empty()) {
+        return std::string(err->string());
+      }
+      if (err->is_object()) {
+        if (auto msg = err->find("message"); msg && msg->is_string() && !msg->string().empty()) {
+          if (auto code = err->find("code"); code && code->is_string() && !code->string().empty()) {
+            return std::format("{} ({})", msg->string(), code->string());
+          }
+          return std::string(msg->string());
+        }
+      }
+    }
+    if (auto msg = doc->root().find("message"); msg && msg->is_string() && !msg->string().empty()) {
+      return std::string(msg->string());
+    }
+  }
+  return std::string(body);
+}
+
+std::string ResponseError(std::string_view id_raw, int status, std::string_view body) {
+  return MakeMcpTextError(id_raw,
+                          std::format("HTTP {}: {}", status, ExtractUpstreamErrorMessage(body)));
+}
+
+std::expected<std::string, std::string> DecodeChunkedBody(std::string_view raw_body) {
+  std::string out;
+  std::size_t pos = 0;
+  while (pos < raw_body.size()) {
+    auto line_end = raw_body.find("\r\n", pos);
+    std::size_t sep_len = 2;
+    if (line_end == std::string_view::npos) {
+      line_end = raw_body.find('\n', pos);
+      sep_len = 1;
+    }
+    if (line_end == std::string_view::npos) {
+      return std::unexpected("malformed chunked response: missing chunk size line terminator");
+    }
+    std::string_view size_line = raw_body.substr(pos, line_end - pos);
+    if (auto semi = size_line.find(';'); semi != std::string_view::npos) {
+      size_line = size_line.substr(0, semi);
+    }
+    while (!size_line.empty() && (size_line.front() == ' ' || size_line.front() == '\t')) {
+      size_line.remove_prefix(1);
+    }
+    while (!size_line.empty() && (size_line.back() == ' ' || size_line.back() == '\t')) {
+      size_line.remove_suffix(1);
+    }
+    if (size_line.empty()) {
+      return std::unexpected("malformed chunked response: empty chunk size");
+    }
+    std::size_t chunk_size = 0;
+    auto [ptr, ec] =
+        std::from_chars(size_line.data(), size_line.data() + size_line.size(), chunk_size, 16);
+    if (ec != std::errc{} || ptr != size_line.data() + size_line.size()) {
+      return std::unexpected("malformed chunked response: invalid hex chunk size");
+    }
+    pos = line_end + sep_len;
+    if (chunk_size == 0) {
+      return out;
+    }
+    if (chunk_size > raw_body.size() - pos) {
+      return std::unexpected("malformed chunked response: truncated chunk payload");
+    }
+    out.append(raw_body.substr(pos, chunk_size));
+    pos += chunk_size;
+    if (pos + 2 <= raw_body.size() && raw_body.substr(pos, 2) == "\r\n") {
+      pos += 2;
+    } else if (pos + 1 <= raw_body.size() && raw_body[pos] == '\n') {
+      pos += 1;
+    } else {
+      return std::unexpected("malformed chunked response: missing trailing CRLF after chunk");
+    }
+  }
+  return std::unexpected("malformed chunked response: missing terminal zero chunk");
 }
 
 constexpr std::string_view kToolsListJson =
@@ -171,7 +218,7 @@ std::string HandleGenerateImage(std::string_view id_raw, const base::json::Value
     return MakeMcpTextError(id_raw, "HTTP request failed: " + resp.error());
   }
   if (resp->first != 200) {
-    return MakeMcpTextError(id_raw, std::format("HTTP {}: {}", resp->first, resp->second));
+    return ResponseError(id_raw, resp->first, resp->second);
   }
 
   auto doc = base::json::Parse(resp->second);
@@ -261,7 +308,7 @@ std::string HandleEditImage(std::string_view id_raw, const base::json::Value& ar
     return MakeMcpTextError(id_raw, "HTTP request failed: " + resp.error());
   }
   if (resp->first != 200) {
-    return MakeMcpTextError(id_raw, std::format("HTTP {}: {}", resp->first, resp->second));
+    return ResponseError(id_raw, resp->first, resp->second);
   }
 
   auto doc = base::json::Parse(resp->second);
@@ -334,10 +381,10 @@ std::string HandleGenerateSpeech(std::string_view id_raw, const base::json::Valu
     return MakeMcpTextError(id_raw, "HTTP request failed: " + resp.error());
   }
   if (resp->first != 200) {
-    return MakeMcpTextError(id_raw, std::format("HTTP {}: {}", resp->first, resp->second));
+    return ResponseError(id_raw, resp->first, resp->second);
   }
 
-  std::string b64 = Base64Encode(std::span<const std::uint8_t>(
+  std::string b64 = base::Base64Encode(std::span<const std::uint8_t>(
       reinterpret_cast<const std::uint8_t*>(resp->second.data()), resp->second.size()));
   std::string summary = std::format("Synthesized audio ({} bytes).", resp->second.size());
 
@@ -387,7 +434,7 @@ std::string HandleTranscribeAudio(std::string_view id_raw, const base::json::Val
     return MakeMcpTextError(id_raw, "HTTP request failed: " + resp.error());
   }
   if (resp->first != 200) {
-    return MakeMcpTextError(id_raw, std::format("HTTP {}: {}", resp->first, resp->second));
+    return ResponseError(id_raw, resp->first, resp->second);
   }
 
   std::string content = "[{\"type\":\"text\",\"text\":";
@@ -446,7 +493,7 @@ std::string HandleGenerateVideo(std::string_view id_raw, const base::json::Value
     return MakeMcpTextError(id_raw, "HTTP request failed: " + resp.error());
   }
   if (resp->first != 200) {
-    return MakeMcpTextError(id_raw, std::format("HTTP {}: {}", resp->first, resp->second));
+    return ResponseError(id_raw, resp->first, resp->second);
   }
 
   std::string content = "[{\"type\":\"text\",\"text\":";
@@ -468,7 +515,7 @@ std::string HandleGetVideoStatus(std::string_view id_raw, const base::json::Valu
   for (const char ch : raw_job_id) {
     const auto c = static_cast<unsigned char>(ch);
     const bool valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                       c == '_' || c == '-';
+                       c == '_' || c == '-' || c == '.';
     if (!valid) {
       return MakeMcpTextError(id_raw, "invalid video job id");
     }
@@ -486,7 +533,7 @@ std::string HandleGetVideoStatus(std::string_view id_raw, const base::json::Valu
     return MakeMcpTextError(id_raw, "HTTP request failed: " + resp.error());
   }
   if (resp->first != 200) {
-    return MakeMcpTextError(id_raw, std::format("HTTP {}: {}", resp->first, resp->second));
+    return ResponseError(id_raw, resp->first, resp->second);
   }
 
   auto doc = base::json::Parse(resp->second);
@@ -507,7 +554,7 @@ std::string HandleGetVideoStatus(std::string_view id_raw, const base::json::Valu
     auto content_resp = http ? http("GET", content_path, "", "")
                              : DefaultHttpTransport(options, "GET", content_path, "", "");
     if (content_resp && content_resp->first == 200) {
-      std::string b64 = Base64Encode(std::span<const std::uint8_t>(
+      std::string b64 = base::Base64Encode(std::span<const std::uint8_t>(
           reinterpret_cast<const std::uint8_t*>(content_resp->second.data()),
           content_resp->second.size()));
       std::string content = "[{\"type\":\"text\",\"text\":";
@@ -691,6 +738,33 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
       std::from_chars(status_part.data(), status_part.data() + status_part.size(), status_code);
   if (ec != std::errc() || status_code < 100 || status_code > 599) {
     return std::unexpected("invalid status code in HTTP response");
+  }
+
+  bool is_chunked = false;
+  for (std::size_t i = 0; i + 18 <= headers.size(); ++i) {
+    if ((i == 0 && ::strncasecmp(headers.data(), "transfer-encoding:", 18) == 0) ||
+        (headers[i] == '\n' && i + 19 <= headers.size() &&
+         ::strncasecmp(headers.data() + i + 1, "transfer-encoding:", 18) == 0)) {
+      std::size_t val_start = i + (i == 0 ? 18 : 19);
+      auto line_end = headers.find('\n', val_start);
+      std::string_view val =
+          headers.substr(val_start, line_end == std::string_view::npos ? std::string_view::npos
+                                                                       : line_end - val_start);
+      for (std::size_t j = 0; j + 7 <= val.size(); ++j) {
+        if (::strncasecmp(val.data() + j, "chunked", 7) == 0) {
+          is_chunked = true;
+          break;
+        }
+      }
+      if (is_chunked) break;
+    }
+  }
+  if (is_chunked) {
+    auto decoded = DecodeChunkedBody(resp_body);
+    if (!decoded) {
+      return std::unexpected(decoded.error());
+    }
+    return std::pair<int, std::string>{status_code, std::move(*decoded)};
   }
 
   for (std::size_t i = 0; i + 15 < headers.size(); ++i) {

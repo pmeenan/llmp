@@ -98,11 +98,41 @@ ModelCardSampling ParseModelCardSamplingDefaults(std::string_view text) {
     return true;
   };
 
-  while (i < n) {
-    if (card.temperature && card.top_p && card.top_k && card.min_p && card.do_sample) {
-      break;
-    }
+  bool conflict_temperature = false;
+  bool conflict_top_p = false;
+  bool conflict_top_k = false;
+  bool conflict_min_p = false;
+  bool conflict_do_sample = false;
 
+  const auto record_real = [](std::optional<double>& slot, bool& conflict, double val) {
+    if (conflict) return;
+    if (!slot) {
+      slot = val;
+    } else if (std::abs(*slot - val) > 1e-9) {
+      slot.reset();
+      conflict = true;
+    }
+  };
+  const auto record_int = [](std::optional<std::int64_t>& slot, bool& conflict, std::int64_t val) {
+    if (conflict) return;
+    if (!slot) {
+      slot = val;
+    } else if (*slot != val) {
+      slot.reset();
+      conflict = true;
+    }
+  };
+  const auto record_bool = [](std::optional<bool>& slot, bool& conflict, bool val) {
+    if (conflict) return;
+    if (!slot) {
+      slot = val;
+    } else if (*slot != val) {
+      slot.reset();
+      conflict = true;
+    }
+  };
+
+  while (i < n) {
     // Word start boundary check: previous char must not be alphanumeric, '_', or '-'
     if (i > 0) {
       const char prev = text[i - 1];
@@ -183,21 +213,21 @@ ModelCardSampling ParseModelCardSamplingDefaults(std::string_view text) {
     if (*matched_key == TargetKey::kDoSample) {
       if (j + 4 <= n && equals_ci(text.substr(j, 4), "true")) {
         if (j + 4 == n || !std::isalnum(static_cast<unsigned char>(text[j + 4]))) {
-          if (!card.do_sample) card.do_sample = true;
+          record_bool(card.do_sample, conflict_do_sample, true);
           j += 4;
         }
       } else if (j + 5 <= n && equals_ci(text.substr(j, 5), "false")) {
         if (j + 5 == n || !std::isalnum(static_cast<unsigned char>(text[j + 5]))) {
-          if (!card.do_sample) card.do_sample = false;
+          record_bool(card.do_sample, conflict_do_sample, false);
           j += 5;
         }
       } else if (text[j] == '0' &&
                  (j + 1 == n || !std::isalnum(static_cast<unsigned char>(text[j + 1])))) {
-        if (!card.do_sample) card.do_sample = false;
+        record_bool(card.do_sample, conflict_do_sample, false);
         ++j;
       } else if (text[j] == '1' &&
                  (j + 1 == n || !std::isalnum(static_cast<unsigned char>(text[j + 1])))) {
-        if (!card.do_sample) card.do_sample = true;
+        record_bool(card.do_sample, conflict_do_sample, true);
         ++j;
       }
     } else if (*matched_key == TargetKey::kTopK) {
@@ -208,7 +238,7 @@ ModelCardSampling ParseModelCardSamplingDefaults(std::string_view text) {
       if (ec == std::errc{} && ptr != first) {
         if (ptr == last || (*ptr != '.' && !std::isalnum(static_cast<unsigned char>(*ptr)))) {
           if (v >= 0 && v <= std::numeric_limits<std::int32_t>::max()) {
-            if (!card.top_k) card.top_k = v;
+            record_int(card.top_k, conflict_top_k, v);
           }
           j += static_cast<std::size_t>(ptr - first);
         }
@@ -222,15 +252,15 @@ ModelCardSampling ParseModelCardSamplingDefaults(std::string_view text) {
         if (ptr == last || (!std::isalnum(static_cast<unsigned char>(*ptr)) && *ptr != '.')) {
           if (*matched_key == TargetKey::kTemperature) {
             if (std::isfinite(v) && v >= 0.0 && v <= 2.0) {
-              if (!card.temperature) card.temperature = v;
+              record_real(card.temperature, conflict_temperature, v);
             }
           } else if (*matched_key == TargetKey::kTopP) {
             if (std::isfinite(v) && static_cast<float>(v) > 0.0f && v <= 1.0) {
-              if (!card.top_p) card.top_p = v;
+              record_real(card.top_p, conflict_top_p, v);
             }
           } else if (*matched_key == TargetKey::kMinP) {
             if (std::isfinite(v) && v >= 0.0 && v <= 1.0) {
-              if (!card.min_p) card.min_p = v;
+              record_real(card.min_p, conflict_min_p, v);
             }
           }
           j += static_cast<std::size_t>(ptr - first);

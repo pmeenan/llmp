@@ -1098,6 +1098,12 @@ Status ModelRunner::SetupRowTables() {
     held.landing = landing->data;
     if (Address(held.landing) % kPleBlock != 0)
       return Error("a row table's landing is not aligned");
+    auto prefetch_landing = memory_.PinnedAligned(PleLandingBound(held.capacity), kPleBlock);
+    if (!prefetch_landing) return Error(prefetch_landing.error());
+    held.prefetch_landing_allocation = prefetch_landing->allocation;
+    held.prefetch_landing = prefetch_landing->data;
+    if (Address(held.prefetch_landing) % kPleBlock != 0)
+      return Error("a row table's prefetch landing is not aligned");
     auto sources = memory_.Pinned(source_bytes);
     if (!sources) return Error(sources.error());
     held.sources = static_cast<std::uint64_t*>(*sources);
@@ -1219,6 +1225,11 @@ bool ModelRunner::SettleRowReads(RowTableState& table) {
   if (table.read_ahead.active()) {
     (void)table.read_ahead.Pump();
   }
+  if (table.prefetch_ahead.active()) {
+    if (table.prefetch_ahead.Pump()) {
+      table.prefetch_ready = true;
+    }
+  }
   if (!table.reads_unproven) return true;
   if (!table.storage) {
     table.reads_unproven = false;
@@ -1280,7 +1291,15 @@ Status ModelRunner::Release() {
   released_ = true;
   // A ring's stalled reads that landed since are harvested: then it goes.
   for (auto& table : row_tables_) {
-    if (table) (void)SettleRowReads(*table);
+    if (!table) continue;
+    if (table->prefetch_ahead.active()) {
+      table->prefetch_ahead.Cancel();
+      table->prefetch_ready = false;
+      if (table->storage && table->storage->in_flight() != 0) {
+        (void)table->prefetch_ahead.Wait(config_.row_read_stall);
+      }
+    }
+    (void)SettleRowReads(*table);
   }
   // The recordings name the launch and the memory: they go first (D-090).
   DropPlans();
@@ -1290,10 +1309,18 @@ Status ModelRunner::Release() {
   std::vector<std::string> problems;
   for (auto& table : row_tables_) {
     table->read_ahead.Cancel();
-    const std::array<void*, 1> landings{table->landing_allocation};
+    table->prefetch_ahead.Cancel();
+    table->prefetch_ready = false;
+    table->pending_prefetch_plan.reset();
+    const std::array<void*, 2> landings{table->landing_allocation,
+                                        table->prefetch_landing_allocation};
     if (node_.RetireRing(std::move(table->storage), landings)) {
       problems.emplace_back("row-table reads remain in flight; their landing and ring are kept");
     }
+    table->landing_allocation = nullptr;
+    table->landing = nullptr;
+    table->prefetch_landing_allocation = nullptr;
+    table->prefetch_landing = nullptr;
   }
   memory_.ReleaseMappings(problems);
   slots_.Release(node_.memory(), problems);

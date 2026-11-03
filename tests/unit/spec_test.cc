@@ -2752,30 +2752,6 @@ TEST(MappingTest, SynthesizeAndValidateKimiLinearDeepSeek2AndMistral4) {
     auto valid = components::ValidateSpec(*spec, source.tensors);
     ASSERT_TRUE(valid.has_value()) << valid.error();
   }
-
-  // 4. Real GGUF checkpoint headers if /mnt/llm is mounted
-  const std::array real_paths{
-      "/mnt/llm/checkpoints/hf/bartowski/"
-      "moonshotai_Kimi-Linear-48B-A3B-Instruct-GGUF@228dbe476e5a02091624a19068f4c962caa8a1c5/"
-      "moonshotai_Kimi-Linear-48B-A3B-Instruct-Q8_0/"
-      "moonshotai_Kimi-Linear-48B-A3B-Instruct-Q8_0-00001-of-00002.gguf",
-      "/mnt/llm/checkpoints/hf/unsloth/GLM-4.7-Flash-GGUF@0d32489ecb9db6d2a4fc93bd27ef01519f95474d/"
-      "GLM-4.7-Flash-Q8_0.gguf",
-      "/mnt/llm/checkpoints/hf/unsloth/"
-      "Mistral-Small-4-119B-2603-GGUF@bd93c721735aa32c035c0f19e738cb3371fd56ff/UD-Q4_K_XL/"
-      "Mistral-Small-4-119B-2603-UD-Q4_K_XL-00001-of-00003.gguf",
-  };
-  for (const auto* p : real_paths) {
-    if (std::filesystem::exists(p)) {
-      auto source = import::ReadGguf(p);
-      ASSERT_TRUE(source.has_value()) << p << ": " << source.error().ToString();
-      auto plan = import::Normalize(std::move(*source), {4ULL << 30U, 1ULL << 48U});
-      ASSERT_TRUE(plan.has_value()) << p << ": " << plan.error().ToString();
-      auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
-      ASSERT_TRUE(valid.has_value()) << p << ": " << valid.error();
-      EXPECT_FALSE(plan->spec().stages.empty());
-    }
-  }
 }
 
 TEST(MappingTest, SynthesizeAndValidateGptOssMimo2Llama4AndMuseGlimmer) {
@@ -3165,57 +3141,60 @@ TEST(MappingTest, SynthesizeAndValidateGptOssMimo2Llama4AndMuseGlimmer) {
 TEST(MappingTest, RealStagedFrontierGgufCheckpointsInspectHeaders) {
   const auto inspect = [](const std::filesystem::path& path, std::string_view expected_arch) {
     std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) {
-      return false;
-    }
+    ASSERT_TRUE(std::filesystem::exists(path, ec)) << "Missing checkpoint: " << path;
     std::ifstream f(path, std::ios::binary);
-    if (!f.is_open()) return false;
+    ASSERT_TRUE(f.is_open()) << "Cannot open: " << path;
     std::vector<std::byte> buf(32ULL << 20);
     f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
     const std::streamsize bytes_read = f.gcount();
-    if (bytes_read <= 0) return false;
+    ASSERT_GT(bytes_read, 0) << path;
     buf.resize(static_cast<std::size_t>(bytes_read));
     auto header = base::gguf::ParseMetadata(buf);
-    EXPECT_TRUE(header.has_value()) << path << ": " << header.error().ToString();
-    if (!header.has_value()) return false;
+    ASSERT_TRUE(header.has_value()) << path << ": " << header.error().ToString();
     const auto* arch = header->Find("general.architecture");
-    EXPECT_NE(arch, nullptr) << path;
-    if (arch) {
-      EXPECT_EQ(base::gguf::String(*arch), expected_arch) << path;
-    }
-    return true;
+    ASSERT_NE(arch, nullptr) << path;
+    EXPECT_EQ(base::gguf::String(*arch), expected_arch) << path;
   };
 
-  bool inspected_any = false;
-  inspected_any |= inspect(
-      "/mnt/llm/checkpoints/hf/unsloth/gpt-oss-20b-GGUF@bd0adcbcaaa3a8eb8da4bdff3c2fd9108ee2bb3d/"
-      "gpt-oss-20b-MXFP4.gguf",
-      "gpt-oss");
-  inspected_any |= inspect(
+  inspect(
       "/mnt/llm/checkpoints/hf/ggml-org/gpt-oss-20b-GGUF@ef9b12f2ff56c69cf32153a02784e7a3c88bf524/"
       "gpt-oss-20b-MXFP4.gguf",
       "gpt-oss");
-  inspected_any |= inspect(
+  inspect(
       "/mnt/llm/checkpoints/hf/ggml-org/gpt-oss-120b-GGUF@238abdd290bb874b90a5da1b4549881b7d05c091/"
       "gpt-oss-120b-MXFP4.gguf",
       "gpt-oss");
-  inspected_any |= inspect(
-      "/mnt/llm/checkpoints/hf/unsloth/MiMo-V2-Flash-GGUF@c59571eb184ba6bd2141ab143be843b30b984688/"
-      "UD-Q4_K_XL/MiMo-V2-Flash-UD-Q4_K_XL-00001-of-00004.gguf",
-      "mimo2");
-  inspected_any |= inspect(
+  inspect(
       "/mnt/llm/checkpoints/hf/unsloth/"
       "Llama-4-Scout-17B-16E-Instruct-GGUF@72a6853f56a66dc13a3a4b6bdc9cf7ee4c364b47/UD-Q4_K_XL/"
       "Llama-4-Scout-17B-16E-Instruct-UD-Q4_K_XL-00001-of-00002.gguf",
       "llama4");
-  inspected_any |= inspect(
+  inspect(
       "/mnt/llm/checkpoints/hf/meta-models/"
       "Muse-Glimmer-30B-GGUF@70bf1b61ac09f91b24d39038091b41c582bc5d7a/"
       "Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
       "muse-glimmer");
 
-  if (!inspected_any) {
-    GTEST_SKIP() << "No frontier GGUF checkpoints found on /mnt/llm";
+  const std::array real_paths{
+      "/mnt/llm/checkpoints/hf/bartowski/"
+      "moonshotai_Kimi-Linear-48B-A3B-Instruct-GGUF@228dbe476e5a02091624a19068f4c962caa8a1c5/"
+      "moonshotai_Kimi-Linear-48B-A3B-Instruct-Q8_0/"
+      "moonshotai_Kimi-Linear-48B-A3B-Instruct-Q8_0-00001-of-00002.gguf",
+      "/mnt/llm/checkpoints/hf/unsloth/GLM-4.7-Flash-GGUF@0d32489ecb9db6d2a4fc93bd27ef01519f95474d/"
+      "GLM-4.7-Flash-Q8_0.gguf",
+      "/mnt/llm/checkpoints/hf/unsloth/"
+      "Mistral-Small-4-119B-2603-GGUF@bd93c721735aa32c035c0f19e738cb3371fd56ff/UD-Q4_K_XL/"
+      "Mistral-Small-4-119B-2603-UD-Q4_K_XL-00001-of-00003.gguf",
+  };
+  for (const auto* p : real_paths) {
+    ASSERT_TRUE(std::filesystem::exists(p)) << "Missing checkpoint: " << p;
+    auto source = import::ReadGguf(p);
+    ASSERT_TRUE(source.has_value()) << p << ": " << source.error().ToString();
+    auto plan = import::Normalize(std::move(*source), {4ULL << 30U, 1ULL << 48U});
+    ASSERT_TRUE(plan.has_value()) << p << ": " << plan.error().ToString();
+    auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
+    ASSERT_TRUE(valid.has_value()) << p << ": " << valid.error();
+    EXPECT_FALSE(plan->spec().stages.empty());
   }
 }
 
@@ -3304,9 +3283,8 @@ TEST(SpecTest, Mimo2RealCheckpointArchiveWhenPresent) {
   const std::filesystem::path path =
       "/mnt/llm/checkpoints/hf/benthecarman/"
       "MiMo-V2.6-Flash-RL-exl3@5ae87b830eb950c705967aea6130601a8e1f74a5";
-  if (!std::filesystem::exists(path)) {
-    GTEST_SKIP() << "MiMo-V2.6-Flash-RL-exl3 checkpoint not found on /mnt/llm";
-  }
+  ASSERT_TRUE(std::filesystem::exists(path))
+      << "MiMo-V2.6-Flash-RL-exl3 checkpoint not found on /mnt/llm: " << path;
   auto cp = import::ReadCheckpoint(path);
   ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
   EXPECT_EQ(cp->architecture, "mimo_v2");
@@ -3423,6 +3401,204 @@ TEST(SpecTest, Mistral4GgufAndHfNormalizeYarnLogMultiplierToDimensionlessMscale)
   // so mscale^2 ≈ 2.2058 (never 1.0994).
   const double mscale = 0.1 * std::get<double>(p_gguf->value) * std::log(128.0) + 1.0;
   EXPECT_NEAR(mscale * mscale, 2.205828, 1e-4);
+}
+
+TEST(SpecTest, Llama4SupportsGgufTempTuningAndMaverickInterleavedMoeAndNoRopeLayers) {
+  const auto add_tensor = [](spec::Source& s, std::string name,
+                             std::initializer_list<std::uint64_t> ne, bool expert = false) {
+    s.tensors.push_back({.name = std::move(name),
+                         .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf(ne)),
+                         .experts = expert});
+  };
+
+  // 1. R4-N2: Llama 4 GGUF synthesizes attn_temp_tuning = true, floor_scale = 8192, scale = 0.1.
+  {
+    spec::Source source{.architecture = "llama4", .container = "gguf"};
+    add_tensor(source, "token_embd.weight", {64, 256});
+    add_tensor(source, "output_norm.weight", {64});
+    add_tensor(source, "output.weight", {64, 256});
+    for (int l = 0; l < 4; ++l) {
+      const std::string p = std::format("blk.{}.", l);
+      add_tensor(source, p + "attn_norm.weight", {64});
+      add_tensor(source, p + "attn_q.weight", {64, 64});
+      add_tensor(source, p + "attn_k.weight", {64, 32});
+      add_tensor(source, p + "attn_v.weight", {64, 32});
+      add_tensor(source, p + "attn_output.weight", {64, 64});
+      add_tensor(source, p + "ffn_norm.weight", {64});
+      add_tensor(source, p + "ffn_gate_inp.weight", {64, 4});
+      add_tensor(source, p + "ffn_gate_exps.weight", {64, 64, 4}, true);
+      add_tensor(source, p + "ffn_up_exps.weight", {64, 64, 4}, true);
+      add_tensor(source, p + "ffn_down_exps.weight", {64, 64, 4}, true);
+      add_tensor(source, p + "ffn_gate_shexp.weight", {64, 64});
+      add_tensor(source, p + "ffn_up_shexp.weight", {64, 64});
+      add_tensor(source, p + "ffn_down_shexp.weight", {64, 64});
+    }
+    const std::vector<SourceValue> values{
+        {.key = "llama4.context_length", .value = std::int64_t{8192}},
+        {.key = "llama4.embedding_length", .value = std::int64_t{64}},
+        {.key = "llama4.block_count", .value = std::int64_t{4}},
+        {.key = "llama4.feed_forward_length", .value = std::int64_t{64}},
+        {.key = "llama4.expert_feed_forward_length", .value = std::int64_t{64}},
+        {.key = "llama4.expert_count", .value = std::int64_t{4}},
+        {.key = "llama4.expert_used_count", .value = std::int64_t{1}},
+        {.key = "llama4.attention.head_count", .value = std::int64_t{4}},
+        {.key = "llama4.attention.head_count_kv", .value = std::int64_t{2}},
+        {.key = "llama4.attention.key_length", .value = std::int64_t{16}},
+        {.key = "llama4.attention.value_length", .value = std::int64_t{16}},
+        {.key = "llama4.attention.layer_norm_rms_epsilon", .value = 1e-5},
+        {.key = "llama4.rope.freq_base", .value = 500000.0},
+        {.key = "llama4.rope.dimension_count", .value = std::int64_t{16}},
+        {.key = "llama4.attention.chunk_size", .value = std::int64_t{1024}},
+    };
+    auto spec = Synthesize(mappings::Llama4Mapping(), source, values);
+    ASSERT_TRUE(spec.has_value()) << spec.error();
+    ASSERT_EQ(spec->stages[0].layers.size(), 4U);
+    // Layer 3 is NoPE ('f') with attn_temp_tuning = true
+    const ComponentRef& nope_attn = spec->stages[0].layers[3].components[0];
+    ASSERT_NE(nope_attn.Find("attn_temp_tuning"), nullptr);
+    EXPECT_TRUE(std::get<bool>(nope_attn.Find("attn_temp_tuning")->value));
+    EXPECT_NEAR(std::get<double>(nope_attn.Find("attn_temp_floor_scale")->value), 8192.0, 1e-6);
+    EXPECT_NEAR(std::get<double>(nope_attn.Find("attn_temp_scale")->value), 0.1, 1e-6);
+  }
+
+  // 2. R4-N8: Maverick-style HF config with interleave_moe_layer_step = 2, use_qk_norm = false,
+  // and explicit no_rope_layers = [1, 0].
+  {
+    spec::Source source{.architecture = "llama4", .container = "safetensors"};
+    add_tensor(source, "token_embd.weight", {64, 256});
+    add_tensor(source, "output_norm.weight", {64});
+    add_tensor(source, "output.weight", {64, 256});
+    // Layer 0: dense FFN (step 2 -> odd index 1 is MoE, index 0 is dense), RoPE enabled
+    // (no_rope_layers[0]=1)
+    {
+      const std::string p = "blk.0.";
+      add_tensor(source, p + "attn_norm.weight", {64});
+      add_tensor(source, p + "attn_q.weight", {64, 64});
+      add_tensor(source, p + "attn_k.weight", {64, 32});
+      add_tensor(source, p + "attn_v.weight", {64, 32});
+      add_tensor(source, p + "attn_output.weight", {64, 64});
+      add_tensor(source, p + "ffn_norm.weight", {64});
+      add_tensor(source, p + "ffn_gate.weight", {64, 128});
+      add_tensor(source, p + "ffn_up.weight", {64, 128});
+      add_tensor(source, p + "ffn_down.weight", {128, 64});
+    }
+    // Layer 1: MoE FFN, NoPE (no_rope_layers[1]=0)
+    {
+      const std::string p = "blk.1.";
+      add_tensor(source, p + "attn_norm.weight", {64});
+      add_tensor(source, p + "attn_q.weight", {64, 64});
+      add_tensor(source, p + "attn_k.weight", {64, 32});
+      add_tensor(source, p + "attn_v.weight", {64, 32});
+      add_tensor(source, p + "attn_output.weight", {64, 64});
+      add_tensor(source, p + "ffn_norm.weight", {64});
+      add_tensor(source, p + "ffn_gate_inp.weight", {64, 4});
+      add_tensor(source, p + "ffn_gate_exps.weight", {64, 64, 4}, true);
+      add_tensor(source, p + "ffn_up_exps.weight", {64, 64, 4}, true);
+      add_tensor(source, p + "ffn_down_exps.weight", {64, 64, 4}, true);
+      add_tensor(source, p + "ffn_gate_shexp.weight", {64, 64});
+      add_tensor(source, p + "ffn_up_shexp.weight", {64, 64});
+      add_tensor(source, p + "ffn_down_shexp.weight", {64, 64});
+    }
+    const std::vector<SourceValue> values{
+        {.key = "max_position_embeddings", .value = std::int64_t{8192}},
+        {.key = "hidden_size", .value = std::int64_t{64}},
+        {.key = "num_hidden_layers", .value = std::int64_t{2}},
+        {.key = "intermediate_size", .value = std::int64_t{64}},
+        {.key = "intermediate_size_mlp", .value = std::int64_t{128}},
+        {.key = "num_local_experts", .value = std::int64_t{4}},
+        {.key = "num_experts_per_tok", .value = std::int64_t{1}},
+        {.key = "interleave_moe_layer_step", .value = std::int64_t{2}},
+        {.key = "no_rope_layers", .value = std::vector<std::int64_t>{1, 0}},
+        {.key = "use_qk_norm", .value = false},
+        {.key = "num_attention_heads", .value = std::int64_t{4}},
+        {.key = "num_key_value_heads", .value = std::int64_t{2}},
+        {.key = "head_dim", .value = std::int64_t{16}},
+        {.key = "rms_norm_eps", .value = 1e-5},
+        {.key = "rope_theta", .value = 500000.0},
+        {.key = "attention_chunk_size", .value = std::int64_t{1024}},
+    };
+    auto spec = Synthesize(mappings::Llama4Mapping(), source, values);
+    ASSERT_TRUE(spec.has_value()) << spec.error();
+    ASSERT_EQ(spec->stages[0].layers.size(), 2U);
+    EXPECT_EQ(spec->stages[0].layers[0].components[1].kind, "ffn.glu");
+    EXPECT_EQ(std::get<std::int64_t>(spec->stages[0].layers[0].components[1].Find("hidden")->value),
+              128);
+    EXPECT_EQ(spec->stages[0].layers[1].components[1].kind, "ffn.moe");
+    EXPECT_EQ(
+        std::get<std::int64_t>(spec->stages[0].layers[0].components[0].Find("rope_dims")->value),
+        16);
+    EXPECT_EQ(
+        std::get<std::int64_t>(spec->stages[0].layers[1].components[0].Find("rope_dims")->value),
+        0);
+    EXPECT_FALSE(
+        std::get<bool>(spec->stages[0].layers[0].components[0].Find("qk_norm_unweighted")->value));
+    const auto valid = components::ValidateSpec(*spec, source.tensors);
+    EXPECT_TRUE(valid.has_value()) << (valid ? "" : valid.error());
+  }
+
+  // 3. G13: DeepSeek2 with three leading dense blocks (leading_dense_block_count = 3)
+  // resolves per-layer router_bias on layer 3.
+  {
+    spec::Source source{.architecture = "deepseek2", .container = "gguf"};
+    add_tensor(source, "token_embd.weight", {64, 256});
+    add_tensor(source, "output_norm.weight", {64});
+    add_tensor(source, "output.weight", {64, 256});
+    for (int l = 0; l < 4; ++l) {
+      const std::string p = std::format("blk.{}.", l);
+      add_tensor(source, p + "attn_norm.weight", {64});
+      add_tensor(source, p + "attn_q_a.weight", {64, 32});
+      add_tensor(source, p + "attn_q_a_norm.weight", {32});
+      add_tensor(source, p + "attn_q_b.weight", {32, 128});
+      add_tensor(source, p + "attn_kv_a_mqa.weight", {64, 32});
+      add_tensor(source, p + "attn_kv_a_norm.weight", {16});
+      add_tensor(source, p + "attn_k_b.weight", {16, 16, 4});
+      add_tensor(source, p + "attn_v_b.weight", {16, 16, 4});
+      add_tensor(source, p + "attn_output.weight", {64, 64});
+      add_tensor(source, p + "ffn_norm.weight", {64});
+      if (l < 3) {
+        add_tensor(source, p + "ffn_gate.weight", {64, 128});
+        add_tensor(source, p + "ffn_up.weight", {64, 128});
+        add_tensor(source, p + "ffn_down.weight", {128, 64});
+      } else {
+        add_tensor(source, p + "ffn_gate_inp.weight", {64, 8});
+        add_tensor(source, p + "exp_probs_b.bias", {8});
+        add_tensor(source, p + "ffn_gate_exps.weight", {64, 64, 8}, true);
+        add_tensor(source, p + "ffn_up_exps.weight", {64, 64, 8}, true);
+        add_tensor(source, p + "ffn_down_exps.weight", {64, 64, 8}, true);
+        add_tensor(source, p + "ffn_gate_shexp.weight", {64, 64});
+        add_tensor(source, p + "ffn_up_shexp.weight", {64, 64});
+        add_tensor(source, p + "ffn_down_shexp.weight", {64, 64});
+      }
+    }
+    const std::vector<SourceValue> values{
+        {.key = "deepseek2.context_length", .value = std::int64_t{4096}},
+        {.key = "deepseek2.embedding_length", .value = std::int64_t{64}},
+        {.key = "deepseek2.block_count", .value = std::int64_t{4}},
+        {.key = "deepseek2.leading_dense_block_count", .value = std::int64_t{3}},
+        {.key = "deepseek2.feed_forward_length", .value = std::int64_t{128}},
+        {.key = "deepseek2.expert_feed_forward_length", .value = std::int64_t{64}},
+        {.key = "deepseek2.expert_count", .value = std::int64_t{8}},
+        {.key = "deepseek2.expert_used_count", .value = std::int64_t{2}},
+        {.key = "deepseek2.expert_weights_scale", .value = 1.0},
+        {.key = "deepseek2.attention.head_count", .value = std::int64_t{4}},
+        {.key = "deepseek2.attention.q_lora_rank", .value = std::int64_t{32}},
+        {.key = "deepseek2.attention.kv_lora_rank", .value = std::int64_t{16}},
+        {.key = "deepseek2.attention.layer_norm_rms_epsilon", .value = 1e-5},
+        {.key = "deepseek2.rope.dimension_count", .value = std::int64_t{16}},
+        {.key = "deepseek2.rope.freq_base", .value = 10000.0},
+    };
+    auto spec = Synthesize(mappings::DeepSeek2Mapping(), source, values);
+    ASSERT_TRUE(spec.has_value()) << spec.error();
+    ASSERT_EQ(spec->stages[0].layers.size(), 4U);
+    for (std::size_t l = 0; l < 3; ++l) {
+      EXPECT_EQ(spec->stages[0].layers[l].components[1].kind, "ffn.glu");
+    }
+    const ComponentRef& moe = spec->stages[0].layers[3].components[1];
+    EXPECT_EQ(moe.kind, "ffn.moe");
+    ASSERT_NE(moe.Find("router_bias"), nullptr);
+    EXPECT_TRUE(std::get<bool>(moe.Find("router_bias")->value));
+    EXPECT_TRUE(components::ValidateSpec(*spec, source.tensors).has_value());
+  }
 }
 
 }  // namespace

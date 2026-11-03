@@ -120,15 +120,18 @@ struct ToolResultPart {
 struct ImagePart {
   std::string media_type;
   std::string source;
+  std::uint32_t estimated_tokens = 0;
 };
 struct AudioPart {
   std::string media_type;
   std::string source;
   std::string format = {};
+  std::uint32_t estimated_tokens = 0;
 };
 struct VideoPart {
   std::string media_type;
   std::string source;
+  std::uint32_t estimated_tokens = 0;
 };
 using MessagePart =
     std::variant<TextPart, ToolUsePart, ToolResultPart, ImagePart, AudioPart, VideoPart>;
@@ -401,6 +404,28 @@ std::expected<Rendered, Error> RenderGemma4E(const Conversation& conversation);
 std::expected<Rendered, Error> RenderGemma4Unsloth(const Conversation& conversation);
 std::expected<Rendered, Error> RenderGemma4EUnsloth(const Conversation& conversation);
 std::expected<Rendered, Error> RenderGemma4April(const Conversation& conversation);
+
+// Returns true when every assistant tool call in `conversation` (whether given
+// as structured `tool_calls` or native `<|tool_call>call:NAME{...}<tool_call|>`
+// text) has a corresponding `Role::kTool` response message.
+bool GemmaToolCallsHaveTypedResponses(const Conversation& conversation);
+
+// Orders reasoning_effort values ("none" < "minimal" < "low" < "medium" <
+// "high" < "xhigh" < "max"). Returns std::nullopt for unrecognized strings.
+inline constexpr std::optional<int> ReasoningEffortRank(std::string_view effort) noexcept {
+  if (effort == "none") return 0;
+  if (effort == "minimal") return 1;
+  if (effort == "low") return 2;
+  if (effort == "medium") return 3;
+  if (effort == "high") return 4;
+  if (effort == "xhigh") return 5;
+  if (effort == "max") return 6;
+  return std::nullopt;
+}
+
+inline constexpr bool IsValidReasoningEffort(std::string_view effort) noexcept {
+  return ReasoningEffortRank(effort).has_value();
+}
 
 // Image prompts return a renderer-authored special-span index at the end
 // of the dropped system prefix. Encode the complete rendering once with

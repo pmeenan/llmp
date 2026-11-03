@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <span>
 #include <string>
@@ -64,6 +65,8 @@ std::optional<std::uint64_t> SourcePartBytes(const Tensor& tensor) {
       case AffinePackKind::kSymmetricMidpointZeros:
         return (tensor.affine_pack->k / tensor.affine_pack->group) * tensor.affine_pack->n *
                tensor.affine_pack->scale_bytes;
+      case AffinePackKind::kDeinterleaveRows:
+        return tensor.affine_pack->k * tensor.affine_pack->n * 2 * tensor.affine_pack->scale_bytes;
     }
     return std::nullopt;
   }
@@ -166,6 +169,20 @@ std::vector<spec::SourceValue> ValuesOf(const Checkpoint& checkpoint) {
     }
   }
   return out;
+}
+
+bool HasStaticGidxOrder(std::span<const std::byte> bytes, std::uint64_t k, std::uint32_t group) {
+  if (group == 0 || bytes.size() != k * sizeof(std::int32_t)) {
+    return false;
+  }
+  for (std::uint64_t i = 0; i < k; ++i) {
+    std::int32_t val = 0;
+    std::memcpy(&val, bytes.data() + i * sizeof(std::int32_t), sizeof(std::int32_t));
+    if (val != static_cast<std::int32_t>(i / group)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace llmp::import

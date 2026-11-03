@@ -1203,12 +1203,13 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
   for (const auto& impl : impls) {
     std::string_view native_name = impl.name;
     if (native_name.ends_with(".f32_input")) native_name.remove_suffix(10);
-    if (native_name == "exl3.device.linear.gemv" ||
-        native_name == "exl3.device.linear.reconstruct" ||
-        native_name == "exl3.device.linear.reconstruct_fused") {
+    if (native_name == "exl3.device.linear.gemv") {
       EXPECT_EQ(impl.capability->priority, 1);
     } else {
       EXPECT_EQ(impl.capability->priority, 0);
+    }
+    if (native_name == "exl3.device.moe.matmul_id") {
+      EXPECT_TRUE(impl.capability->capturable);
     }
     if (native_name == "exl3.device.linear.gemv" || native_name == "exl3.device.linear.gemm" ||
         native_name == "exl3.device.linear.reconstruct" ||
@@ -1216,6 +1217,8 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
       EXPECT_FALSE(impl.capability->needs_tuning);
     }
   }
+  EXPECT_FALSE((*generic_source)->Tuning(121).empty());
+  EXPECT_FALSE(ex::SelectedSource(ex::FrozenCache::k40G, std::nullopt, std::nullopt, true));
 
   namespace execution = llmp::execution;
   auto arena = kg::TensorArena::Create(16).value();

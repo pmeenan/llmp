@@ -501,8 +501,16 @@ std::vector<float> ImageDenoiserRotaryRect(const ImageDenoiserProfile& p, std::u
     }
   }
   const std::uint32_t pairs = p.head_dim / 2;
-  const std::size_t rows = text_rows + (std::size_t{height} * width);
-  std::vector<float> out(rows * pairs * 2);
+  std::size_t img_rows = 0;
+  std::size_t rows = 0;
+  std::size_t total_floats = 0;
+  if (__builtin_mul_overflow(std::size_t{height}, std::size_t{width}, &img_rows) ||
+      __builtin_add_overflow(std::size_t{text_rows}, img_rows, &rows) ||
+      __builtin_mul_overflow(rows, std::size_t{pairs}, &total_floats) ||
+      __builtin_mul_overflow(total_floats, std::size_t{2}, &total_floats)) {
+    return {};
+  }
+  std::vector<float> out(total_floats);
   const auto put = [&](std::size_t row, std::array<std::int64_t, 3> pos) {
     std::size_t k = 0;
     for (std::size_t a = 0; a < 3; ++a) {
@@ -538,8 +546,14 @@ std::vector<float> ImageDenoiserRotary(const ImageDenoiserProfile& p, std::uint3
 std::vector<std::uint8_t> ImagePixels(std::span<const std::uint16_t> decoded,
                                       std::uint32_t channels, std::uint32_t height,
                                       std::uint32_t width) {
-  const std::size_t pixels = std::size_t{height} * width;
-  std::vector<std::uint8_t> out(pixels * channels);
+  std::size_t pixels = 0;
+  std::size_t total_bytes = 0;
+  if (__builtin_mul_overflow(std::size_t{height}, std::size_t{width}, &pixels) ||
+      __builtin_mul_overflow(pixels, std::size_t{channels}, &total_bytes) ||
+      decoded.size() < total_bytes) {
+    return {};
+  }
+  std::vector<std::uint8_t> out(total_bytes);
   for (std::uint32_t c = 0; c < channels; ++c) {
     for (std::size_t i = 0; i < pixels; ++i) {
       float v = FromBf16(decoded[(c * pixels) + i]);
@@ -568,17 +582,21 @@ std::expected<AdjustedImageSize, std::string> AdjustImageSize(std::uint32_t requ
   if (req_w == 0 || req_h == 0) {
     return Refused("image dimensions must be positive");
   }
+  std::uint64_t req_pixels = 0;
+  if (__builtin_mul_overflow(std::uint64_t{req_w}, std::uint64_t{req_h}, &req_pixels)) {
+    return Refused("image dimensions overflow pixel count");
+  }
 
   double s = 1.0;
   const double dw = static_cast<double>(req_w);
   const double dh = static_cast<double>(req_h);
   const double max_dim = std::max(dw, dh);
-  const double total_pixels = dw * dh;
+  const double total_pixels = static_cast<double>(req_pixels);
 
   if (limits.max_side > 0 && max_dim > limits.max_side) {
     s = std::min(s, static_cast<double>(limits.max_side) / max_dim);
   }
-  if (limits.max_pixels > 0 && total_pixels > limits.max_pixels) {
+  if (limits.max_pixels > 0 && req_pixels > limits.max_pixels) {
     s = std::min(s, std::sqrt(static_cast<double>(limits.max_pixels) / total_pixels));
   }
 
@@ -592,10 +610,24 @@ std::expected<AdjustedImageSize, std::string> AdjustImageSize(std::uint32_t requ
   const auto w_prime = static_cast<std::uint32_t>(w_scaled);
   const auto h_prime = static_cast<std::uint32_t>(h_scaled);
 
-  const std::uint32_t w_adjusted =
-      std::max(limits.granule, (w_prime / limits.granule) * limits.granule);
-  const std::uint32_t h_adjusted =
-      std::max(limits.granule, (h_prime / limits.granule) * limits.granule);
+  std::uint32_t w_adjusted = std::max(limits.granule, (w_prime / limits.granule) * limits.granule);
+  std::uint32_t h_adjusted = std::max(limits.granule, (h_prime / limits.granule) * limits.granule);
+  if (limits.max_side > 0 && (w_adjusted > limits.max_side || h_adjusted > limits.max_side)) {
+    return Refused("image size granule exceeds max_side");
+  }
+  std::uint64_t adj_pixels = 0;
+  if (__builtin_mul_overflow(std::uint64_t{w_adjusted}, std::uint64_t{h_adjusted}, &adj_pixels) ||
+      (limits.max_pixels > 0 && adj_pixels > limits.max_pixels)) {
+    if (limits.max_pixels > 0 && w_adjusted > limits.granule &&
+        std::uint64_t{w_adjusted - limits.granule} * h_adjusted <= limits.max_pixels) {
+      w_adjusted -= limits.granule;
+    } else if (limits.max_pixels > 0 && h_adjusted > limits.granule &&
+               std::uint64_t{w_adjusted} * (h_adjusted - limits.granule) <= limits.max_pixels) {
+      h_adjusted -= limits.granule;
+    } else {
+      return Refused("adjusted image dimensions exceed max_pixels");
+    }
+  }
 
   AdjustedImageSize result;
   result.requested_width = req_w;

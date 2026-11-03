@@ -512,6 +512,11 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
 }
 
 std::expected<std::uint32_t, api::Error> NodeBackend::CountTokens(const api::ChatRequest& request) {
+  // Thread-safety contract: `CountTokens` may run on the parse worker thread
+  // concurrently with driver-thread model execution. `server_.Find()` inspects
+  // the post-startup immutable `models_` table, and `PrepareChat()` invokes
+  // only post-`Setup()` immutable `Llm` methods (`usable_context()`,
+  // `tokenizer()`, `Defaults()`, `RenderChargeFor()`, `RenderChat()`).
   Served* m = server_.Find(request.model);
   if (m == nullptr || !m->llm()) {
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
@@ -772,8 +777,10 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
     }
   }
   Floors floors = llm.floors();
-  if (!exchange.Admit({.prompt_tokens = seq_len,
-                       .max_tokens = 0,
+  const auto decision_tokens =
+      std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(request.questions.size()));
+  if (!exchange.Admit({.prompt_tokens = std::max<std::uint32_t>(1U, seq_len),
+                       .max_tokens = decision_tokens,
                        .swap_bytes = swap_bytes,
                        .floors = floors})) {
     return api::SystemOneResult{.answers = {}, .usage = {}, .model = request.model};
@@ -802,11 +809,21 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
   }
   std::vector<float> hidden_states;
   bool row_width_mismatch = false;
+  bool cancelled_in_flight = false;
   const auto run = [&]() -> Status {
+    if (!exchange.Next(Phase::kPrefill, std::max<std::uint32_t>(1U, seq_len)) ||
+        !exchange.Continue()) {
+      cancelled_in_flight = true;
+      return {};
+    }
     auto extracted = clef->extract_hidden_states((*held_tokens)->values());
     if (!extracted) return std::unexpected(extracted.error());
     if (extracted->size() != static_cast<std::size_t>(seq_len) * hidden_size) {
       row_width_mismatch = true;
+      return {};
+    }
+    if (!exchange.Next(Phase::kDecode, decision_tokens) || !exchange.Continue()) {
+      cancelled_in_flight = true;
       return {};
     }
     hidden_states = std::move(*extracted);
@@ -819,6 +836,9 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
     }
     Fail(std::format("{}'s request: {}", m->name(), ran.error()));
     return std::unexpected(Failure(500, "the decision failed; the runtime is stopping"));
+  }
+  if (cancelled_in_flight) {
+    return api::SystemOneResult{.answers = {}, .usage = {}, .model = request.model};
   }
   if (row_width_mismatch) {
     return std::unexpected(Failure(
@@ -936,13 +956,23 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
       .width = request.adjusted_width,
       .height = request.adjusted_height,
       .steps = request.num_inference_steps,
-      .seed = request.seed,
+      .seed = base_seed,
       .output = temp_output_dir,
   };
   if (auto prepared = image.PrepareRequest(input); !prepared) {
     return std::unexpected(Failure(400, "image request preparation failed: " + prepared.error(),
                                    "invalid_image_request"));
   }
+  struct AbandonPreparedImage {
+    Image& image;
+    bool completed = false;
+    ~AbandonPreparedImage() {
+      if (!completed) {
+        (void)image.Abandon();
+      }
+    }
+  } abandon_image{.image = image};
+
   std::uint64_t swap_bytes = 0;
   if (server_.resident() != m) {
     swap_bytes = m->weight_read_bytes();
@@ -950,8 +980,13 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
       swap_bytes += static_cast<Llm&>(*out).state_snapshot_bytes();
     }
   }
-  if (!exchange.Admit({.prompt_tokens = 1,
-                       .max_tokens = request.num_inference_steps,
+  const auto prompt_work =
+      std::max<std::uint32_t>(1U, static_cast<std::uint32_t>((request.prompt.size() / 4U) + 1U));
+  const auto step_scale = std::max<std::uint32_t>(
+      1U, (request.adjusted_width * request.adjusted_height) / (256U * 256U));
+  const auto step_work = std::max<std::uint32_t>(1U, request.num_inference_steps) * step_scale;
+  if (!exchange.Admit({.prompt_tokens = prompt_work,
+                       .max_tokens = step_work,
                        .swap_bytes = swap_bytes,
                        .floors = {}})) {
     return std::unexpected(Failure(499, "image generation cancelled at admission", "cancelled"));
@@ -972,13 +1007,13 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
   std::string pixels_sha;
   bool cancelled_in_flight = false;
   auto ran = server_.InRequest(image, [&]() -> Status {
-    if (!exchange.Next(Phase::kPrefill, 1) || !exchange.Continue()) {
+    if (!exchange.Next(Phase::kPrefill, prompt_work) || !exchange.Continue()) {
       cancelled_in_flight = true;
       return std::unexpected("cancelled");
     }
     if (auto r = image.FirstOutput(step_sha); !r) return r;
     return image.Finish(pixels_sha, [&]() -> bool {
-      if (!exchange.Next(Phase::kDecode, 1) || !exchange.Continue()) {
+      if (!exchange.Next(Phase::kDecode, step_scale) || !exchange.Continue()) {
         cancelled_in_flight = true;
         return false;
       }
@@ -995,6 +1030,7 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
     }
     return std::unexpected(Failure(500, "image generation failed: " + ran.error()));
   }
+  abandon_image.completed = true;
 
   const std::filesystem::path rgba_path = temp_output_dir / "image.rgba8";
   const std::uintmax_t expected_rgba_bytes =
@@ -1069,8 +1105,13 @@ std::expected<std::vector<std::uint8_t>, api::Error> NodeBackend::SynthesizeSpee
     }
   }
   Floors floors = m->llm() ? static_cast<Llm&>(*m).floors() : Floors{};
-  if (!exchange.Admit(
-          {.prompt_tokens = 1, .max_tokens = 1, .swap_bytes = swap_bytes, .floors = floors})) {
+  const auto speech_prompt_tokens =
+      std::max<std::uint32_t>(1U, static_cast<std::uint32_t>((request.input.size() / 4U) + 1U));
+  const auto speech_max_tokens = std::max<std::uint32_t>(16U, speech_prompt_tokens * 2U);
+  if (!exchange.Admit({.prompt_tokens = speech_prompt_tokens,
+                       .max_tokens = speech_max_tokens,
+                       .swap_bytes = swap_bytes,
+                       .floors = floors})) {
     return std::unexpected(Failure(499, "speech synthesis cancelled at admission", "cancelled"));
   }
   if (server_.resident() != m && !exchange.Next(Phase::kSwap, swap_bytes)) {
@@ -1087,12 +1128,12 @@ std::expected<std::vector<std::uint8_t>, api::Error> NodeBackend::SynthesizeSpee
   std::expected<std::vector<std::uint8_t>, std::string> out;
   bool cancelled_in_flight = false;
   auto ran = server_.InRequest(*m, [&]() -> Status {
-    if (!exchange.Next(Phase::kPrefill, 1) || !exchange.Continue()) {
+    if (!exchange.Next(Phase::kPrefill, speech_prompt_tokens) || !exchange.Continue()) {
       cancelled_in_flight = true;
       return std::unexpected("cancelled");
     }
     out = m->speech_synthesizer()(request, [&]() {
-      if (!exchange.Continue()) {
+      if (!exchange.Next(Phase::kDecode, 1) || !exchange.Continue()) {
         cancelled_in_flight = true;
         return false;
       }
@@ -1148,8 +1189,13 @@ std::expected<api::AudioTranscriptionResult, api::Error> NodeBackend::Transcribe
     }
   }
   Floors floors = m->llm() ? static_cast<Llm&>(*m).floors() : Floors{};
-  if (!exchange.Admit(
-          {.prompt_tokens = 1, .max_tokens = 1, .swap_bytes = swap_bytes, .floors = floors})) {
+  const auto audio_prompt_tokens = std::max<std::uint32_t>(
+      1U, static_cast<std::uint32_t>((request.audio_bytes.size() / 1024U) + 1U));
+  const auto audio_max_tokens = std::max<std::uint32_t>(16U, (audio_prompt_tokens / 2U) + 1U);
+  if (!exchange.Admit({.prompt_tokens = audio_prompt_tokens,
+                       .max_tokens = audio_max_tokens,
+                       .swap_bytes = swap_bytes,
+                       .floors = floors})) {
     return std::unexpected(Failure(499, "audio transcription cancelled at admission", "cancelled"));
   }
   if (server_.resident() != m && !exchange.Next(Phase::kSwap, swap_bytes)) {
@@ -1166,12 +1212,12 @@ std::expected<api::AudioTranscriptionResult, api::Error> NodeBackend::Transcribe
   std::expected<api::AudioTranscriptionResult, std::string> out;
   bool cancelled_in_flight = false;
   auto ran = server_.InRequest(*m, [&]() -> Status {
-    if (!exchange.Next(Phase::kPrefill, 1) || !exchange.Continue()) {
+    if (!exchange.Next(Phase::kPrefill, audio_prompt_tokens) || !exchange.Continue()) {
       cancelled_in_flight = true;
       return std::unexpected("cancelled");
     }
     out = m->audio_transcriber()(request, [&]() {
-      if (!exchange.Continue()) {
+      if (!exchange.Next(Phase::kDecode, 1) || !exchange.Continue()) {
         cancelled_in_flight = true;
         return false;
       }
@@ -1230,8 +1276,15 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
     }
   }
   Floors floors = m->llm() ? static_cast<Llm&>(*m).floors() : Floors{};
-  if (!exchange.Admit(
-          {.prompt_tokens = 1, .max_tokens = 1, .swap_bytes = swap_bytes, .floors = floors})) {
+  const auto video_prompt_tokens =
+      std::max<std::uint32_t>(1U, static_cast<std::uint32_t>((request.prompt.size() / 4U) + 1U));
+  const auto video_frames =
+      std::max<std::uint32_t>(1U, std::max<std::uint32_t>(1U, request.num_frames) *
+                                      std::max<std::uint32_t>(1U, request.num_inference_steps));
+  if (!exchange.Admit({.prompt_tokens = video_prompt_tokens,
+                       .max_tokens = video_frames,
+                       .swap_bytes = swap_bytes,
+                       .floors = floors})) {
     return std::unexpected(Failure(499, "video generation cancelled at admission", "cancelled"));
   }
   if (server_.resident() != m && !exchange.Next(Phase::kSwap, swap_bytes)) {
@@ -1248,12 +1301,12 @@ std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
   std::expected<std::vector<std::byte>, std::string> out;
   bool cancelled_in_flight = false;
   auto ran = server_.InRequest(*m, [&]() -> Status {
-    if (!exchange.Next(Phase::kPrefill, 1) || !exchange.Continue()) {
+    if (!exchange.Next(Phase::kPrefill, video_prompt_tokens) || !exchange.Continue()) {
       cancelled_in_flight = true;
       return std::unexpected("cancelled");
     }
     out = m->video_generator()(request, [&]() {
-      if (!exchange.Continue()) {
+      if (!exchange.Next(Phase::kDecode, 1) || !exchange.Continue()) {
         cancelled_in_flight = true;
         return false;
       }

@@ -153,9 +153,50 @@ std::uint64_t Content::ProjectionBytes() const {
   return bytes;
 }
 
+struct ExtractedNativeGemmaCalls {
+  std::string remaining_text;
+  std::vector<ToolUsePart> uses;
+};
+
+std::optional<ExtractedNativeGemmaCalls> ExtractNativeGemmaToolCalls(const Message& m) {
+  if (m.role != Role::kAssistant || !m.tool_calls.empty() || !m.content.text()) {
+    return std::nullopt;
+  }
+  const std::string_view text = *m.content.text();
+  const auto start = text.find("<|tool_call>call:");
+  if (start == std::string_view::npos ||
+      text.find("<tool_call|>", start) == std::string_view::npos) {
+    return std::nullopt;
+  }
+  const auto limits = ToolArgumentLimits(text);
+  auto req = ToolRequest::Create({}, ToolChoice{}, true, limits);
+  if (!req) {
+    return std::nullopt;
+  }
+  ToolInterpreter interp(GemmaToolCalls(), std::move(*req), limits);
+  ExtractedNativeGemmaCalls out;
+  auto sink = [&](ToolEvent ev) -> ToolInterpreter::Flow {
+    if (const auto* t = std::get_if<TextPart>(&ev)) {
+      out.remaining_text += t->text;
+    } else if (auto* u = std::get_if<ToolUsePart>(&ev)) {
+      out.uses.push_back(std::move(*u));
+    }
+    return {ToolInterpreter::Flow::kContinue};
+  };
+  if (!interp.Push(text, sink) || !interp.Finish(ToolFinish::kStop, sink) || out.uses.empty()) {
+    return std::nullopt;
+  }
+  return out;
+}
+
+bool HasNativeGemmaToolCallText(const Message& m) {
+  return ExtractNativeGemmaToolCalls(m).has_value();
+}
+
 bool HasStructuredContent(const Conversation& conversation) {
   return std::ranges::any_of(conversation.messages, [](const Message& m) {
-    return m.content.parts() != nullptr || (m.role == Role::kTool && !m.tool_result_normalized);
+    return m.content.parts() != nullptr || (m.role == Role::kTool && !m.tool_result_normalized) ||
+           HasNativeGemmaToolCallText(m);
   });
 }
 
@@ -185,6 +226,29 @@ std::expected<Conversation, Error> ProjectContent(const Conversation& conversati
     Message& m = out.messages[i];
     const auto* parts = conversation.messages[i].content.parts();
     if (parts == nullptr) {
+      if (auto extracted = ExtractNativeGemmaToolCalls(m)) {
+        if (!supports_tools) {
+          return std::unexpected(Error{.rule = Rule::kUnsupported,
+                                       .reason = "this template does not render tool use",
+                                       .item = i});
+        }
+        for (const auto& use : extracted->uses) {
+          auto doc = base::json::Parse(use.input_json, ToolArgumentLimits(use.input_json));
+          if (!doc || !doc->root().is_object()) {
+            return std::unexpected(Error{.rule = Rule::kUnsupported,
+                                         .reason = "tool input must be a JSON object",
+                                         .item = i});
+          }
+          auto owner = std::make_shared<const base::json::Document>(std::move(*doc));
+          m.tool_calls.push_back({.name = use.name,
+                                  .arguments = owner->root(),
+                                  .id = use.id,
+                                  .owner = std::move(owner)});
+        }
+        m.content = extracted->remaining_text.empty()
+                        ? Content(std::nullopt)
+                        : Content(std::move(extracted->remaining_text));
+      }
       continue;
     }
     const auto fail = [i](std::string_view reason) {

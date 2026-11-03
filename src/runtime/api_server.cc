@@ -155,6 +155,7 @@ Server::Server(Backend& backend, ServerOptions options)
       io_wake_(platform::Waker::Open()),
       ready_(platform::Waker::Open()),
       watchdog_(options_.stall, Clock::now()) {
+  video_jobs_.set_retention_seconds(options_.video_job_retention.count());
   if (options_.ladder != nullptr) {
     ladder_ = options_.ladder;
     return;
@@ -350,7 +351,7 @@ std::string Server::DefaultSdModel() const {
       return m.name;
     }
   }
-  return models_.empty() ? "" : models_.front().name;
+  return {};
 }
 
 void Server::SetSdModelCheckpoint(std::string checkpoint) {

@@ -118,10 +118,10 @@ objects, tagged parameters and object notation are generic syntax encodings:
   `mistralai/Mistral-Small-4-119B-2603-eagle@9a8ea22d`),
   `6480e9ef…` (`nvidia/Mistral-Medium-3.5-128B-NVFP4@b8c66d20`), and
   `a126eea7…` (`unsloth/Mistral-Small-3.2-24B-Instruct-2506@3ed8d341`).
-- **Harmony (`HarmonyToolCalls`, `<|start|>assistant<|channel|>commentary to=functions.NAME<|constrain|>json<|message|>{…}<|call|>`):**
+- **Harmony (`HarmonyToolCalls`, `assistant to=functions.NAME<|channel|>commentary json<|message|>{…}<|call|>` and `<|start|>assistant<|channel|>commentary to=functions.NAME<|constrain|>json<|message|>{…}<|call|>`):**
   `a4c9919c…` (`openai/gpt-oss-120b@b5c939de`, `turboderp/gpt-oss-120b-exl3@2afc5709`,
   `ggml-org/gpt-oss-120b-GGUF@238abdd2`, `ggml-org/gpt-oss-20b-GGUF@ef9b12f2`).
-- **ATEM (`AtemToolCalls`, `<|tool_call_start|>call:NAME{…}<|tool_call_end|>`):**
+- **ATEM (`AtemToolCalls`, `<atem:function_calls><atem:invoke name="NAME"><atem:parameter name="KEY">…</atem:parameter></atem:invoke></atem:function_calls>`):**
   `114f55eb…` (`nvidia/Muse-Glimmer-30B-NVFP4@47818374`,
   `turboderp/Muse-Glimmer-30B-exl3@cbe266d6`) and
   `cfc67e5f…` (`meta-models/Muse-Glimmer-30B-GGUF@70bf1b61`).

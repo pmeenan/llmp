@@ -2634,6 +2634,7 @@ TEST_F(EngineLlmTest, SampledSpeculativeVerificationTracksAcceptanceProfileAndHi
   const auto merged = llm_->ProposeDraftsWithHistory(BranchAt(0), learned, 3);
   ASSERT_GE(merged.size(), 2U);
   EXPECT_EQ(merged[0].token, 8);
+  EXPECT_EQ(merged[1].token, 9);
   EXPECT_EQ(merged[1].source, llmp::execution::ProposalSource::kHistoryCopy);
 
   // Run speculative generation with non-greedy sampling (temperature > 0, top_k > 1)
@@ -2654,9 +2655,15 @@ TEST_F(EngineLlmTest, SampledSpeculativeVerificationTracksAcceptanceProfileAndHi
 
 TEST_F(EngineLlmTest,
        MixedDrafterCascadePreservesTargetDistributionAcrossDeterministicAndSampledProposals) {
-  // First drafter (kMtp): deterministic selected-head proposal of token 60.
-  // Second drafter (kBlock): sampled identity-head proposal concentrated on token 0.
-  // Target verify probabilities: P(0) = P(60) = 0.5.
+  // First drafter (kMtp): deterministic selected-head proposal of token 60 (point-mass).
+  // Second drafter (kBlock): sampled narrower identity-head proposal (head_rows = 32 <
+  // score_width_, padded with -inf to vocabulary width) with distribution Q(0) = 0.25, Q(1) = 0.75.
+  // Target verify row 0 (verifying drafter 0's deterministic token 60): P(0) = 0.25, P(60) = 0.75.
+  // Target verify row 1 (verifying drafter 1's sampled proposal): P(0) = 0.25, P(1) = 0.75 = Q.
+  // Under exact sampled verification (VerifySampledDraft), since P == Q on row 1,
+  // min(1, P(d)/Q(d)) = 1.0, so 100% of trials that accept row 0 must also accept row 1
+  // (out.accepted == 2), whereas a broken point-mass fallback (VerifyDraft) would accept row 1
+  // only 0.25^2 + 0.75^2 = 62.5% of the time.
   auto custom_build =
       [this](const rt::ModelSettings& settings) -> std::expected<rt::LlmBuildParts, std::string> {
     auto parts = Build(/*drafters=*/true)(settings);
@@ -2666,6 +2673,7 @@ TEST_F(EngineLlmTest,
     parts->mode.drafters[0].head_ids = head_ids;
     parts->mode.drafters[1].max_depth = 1;
     parts->mode.drafters[1].head_ids = nullptr;
+    parts->mode.drafters[1].head_rows = 32;
     return parts;
   };
 
@@ -2683,14 +2691,20 @@ TEST_F(EngineLlmTest,
   node_->Run();
   ASSERT_TRUE(llm_->Bind());
 
-  source_->options().transform_logits = [](pl::Phase phase, std::int32_t, std::int32_t,
+  source_->options().transform_logits = [](pl::Phase phase, std::int32_t, std::int32_t pos,
                                            std::span<float> row) {
     std::ranges::fill(row, -100.0F);
     if (phase == pl::Phase::kDraft) {
       row[0] = 20.0F;
+      row[1] = 20.0F + std::log(3.0F);
     } else if (phase == pl::Phase::kVerify) {
-      row[0] = 20.0F;
-      row[60] = 20.0F;
+      if (pos == 16) {
+        row[0] = 20.0F;
+        row[60] = 20.0F + std::log(3.0F);
+      } else {
+        row[0] = 20.0F + std::log(3.0F);
+        row[1] = 20.0F;
+      }
     } else {
       row[0] = 20.0F;
     }
@@ -2699,6 +2713,8 @@ TEST_F(EngineLlmTest,
   const auto prompt = Prompt(16, 3);
   std::uint32_t count_60 = 0;
   std::uint32_t count_0 = 0;
+  std::uint32_t count_m1_1 = 0;
+  std::uint32_t count_m1_0 = 0;
   constexpr std::uint32_t kTrials = 128;
 
   for (std::uint32_t trial = 0; trial < kTrials; ++trial) {
@@ -2709,17 +2725,22 @@ TEST_F(EngineLlmTest,
     ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused, {}, nullptr, /*fresh=*/true));
 
     rt::GenerateOptions options;
-    options.max_tokens = 6;
+    options.max_tokens = 4;
     options.stop = false;
     options.seed = 1000 + trial;
     options.sampling = llmp::execution::SamplingParams{
         .temperature = 1.0f, .top_k = 61, .top_p = 1.0f, .min_p = 0.0f};
     rt::Generation out;
     ASSERT_TRUE(BranchAt(0).Generate(head, options, out));
-    ASSERT_EQ(out.tokens.size(), 6U);
+    ASSERT_EQ(out.tokens.size(), 4U);
     ASSERT_GE(out.drafted, 2U);
     if (out.tokens[1] == 60) {
       ++count_60;
+      if (out.tokens[2] == 1) {
+        ++count_m1_1;
+      } else if (out.tokens[2] == 0) {
+        ++count_m1_0;
+      }
     } else if (out.tokens[1] == 0) {
       ++count_0;
     }
@@ -2727,9 +2748,15 @@ TEST_F(EngineLlmTest,
   }
 
   EXPECT_EQ(count_60 + count_0, kTrials);
-  // Target distribution has P(60) = P(0) = 0.5; count_60 must be near 64, never 128/128.
-  EXPECT_GE(count_60, 40U);
-  EXPECT_LE(count_60, 88U);
+  // Target distribution at row 0 has P(60) = 0.75 (expected 96/128), P(0) = 0.25 (expected 32/128).
+  EXPECT_GE(count_60, 80U);
+  EXPECT_LE(count_60, 112U);
+  EXPECT_EQ(count_m1_1 + count_m1_0, count_60);
+  // Draft distribution at row 1 has Q(1) = 0.75, Q(0) = 0.25, while target distribution at row 1
+  // has P(1) = 0.25, P(0) = 0.75. Under exact sampled verification (VerifySampledDraft), the
+  // committed token at row 1 follows P (token 0 ~75%, token 1 ~25%), opposite to Q.
+  EXPECT_GT(count_m1_0, count_m1_1);
+  EXPECT_GE(count_m1_1, 10U);
   Stop();
 }
 
@@ -2794,6 +2821,93 @@ TEST_F(EngineLlmTest, PaddedHeadModelSupportsNonGreedySamplingAndPreallocatesDra
   EXPECT_EQ(out.tokens.size(), 6U);
   // After generation finishes, sampling and draft scratch are retired.
   EXPECT_EQ(BranchAt(0).sampling_scratch_bytes(), 0U);
+  Close();
+  Stop();
+}
+
+TEST_F(EngineLlmTest,
+       DraftProposalLoopRollbackOnMidRowErrorPreservesCascadePositionAndStopCountsAcceptedDraft) {
+  // Drafter 0 (kBlock, max_depth = 2): row 0 succeeds, row 1 has NaN logits (failing mid-loop).
+  // ProposalLoopRollback must roll back row 0's DraftProposalMeta and draft_logits_scratch_ so
+  // Drafter 1 (kMtp, max_depth = 1) proposes at base_pos + 0 instead of a stale base_pos + 1.
+  // Also verify that when an accepted draft triggers a stop token, AcceptanceProfile::Observe
+  // records accepted_drafts = m + 1 (not m).
+  auto custom_build =
+      [this](const rt::ModelSettings& settings) -> std::expected<rt::LlmBuildParts, std::string> {
+    auto parts = Build(/*drafters=*/true)(settings);
+    if (!parts) return parts;
+    parts->mode.drafters[0] = {
+        .stage = kBlock, .shape = en::DrafterSpec::Shape::kBlock, .max_depth = 2, .fill = kFill};
+    parts->mode.drafters[1] = {.stage = kMtp,
+                               .shape = en::DrafterSpec::Shape::kAutoregressive,
+                               .max_depth = 1,
+                               .catch_up = true};
+    return parts;
+  };
+
+  node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+      .compute_streams = compute_streams_, .slots = 2, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node_->Open());
+  const std::uint64_t fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+  llm_ = std::make_unique<rt::Llm>(*node_, entry_, Settings(/*speculate=*/true), roles_, 0,
+                                   custom_build);
+  ASSERT_TRUE(llm_->Setup());
+  ASSERT_TRUE(
+      node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
+  ASSERT_TRUE(node_->Start(Bytes(fixed + (128 * kExtent))));
+  ASSERT_TRUE(llm_->Register());
+  node_->Run();
+  ASSERT_TRUE(llm_->Bind());
+
+  // In kDraft: when a 2-row block draft runs (pos == 17, second row), inject NaN so Drafter 0
+  // fails on its second row after pushing row 0; Drafter 1 (1-row autoregressive at pos == 16)
+  // succeeds and proposes token 2 (which is in options.extra_stops).
+  bool saw_second_draft_row = false;
+  source_->options().transform_logits = [&saw_second_draft_row](pl::Phase phase, std::int32_t,
+                                                                std::int32_t pos,
+                                                                std::span<float> row) {
+    std::ranges::fill(row, -100.0F);
+    if (phase == pl::Phase::kDraft) {
+      if (pos == 17) {
+        saw_second_draft_row = true;
+        row[0] = std::numeric_limits<float>::quiet_NaN();
+      } else {
+        row[2] = 20.0F;
+      }
+    } else if (phase == pl::Phase::kVerify) {
+      row[2] = 20.0F;
+    } else {
+      row[1] = 20.0F;
+    }
+  };
+
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).Clear().has_value());
+  const auto prompt = Prompt(16, 3);
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused, {}, nullptr, /*fresh=*/true));
+
+  const std::array<std::int32_t, 1> extra_stops{2};
+  rt::GenerateOptions options;
+  options.max_tokens = 5;
+  options.stop = true;
+  options.extra_stops = extra_stops;
+  options.seed = 123;
+  options.sampling = llmp::execution::SamplingParams{
+      .temperature = 1.0f, .top_k = 8, .top_p = 1.0f, .min_p = 0.0f};
+  rt::Generation out;
+  ASSERT_TRUE(BranchAt(0).Generate(head, options, out));
+  EXPECT_TRUE(saw_second_draft_row);
+  EXPECT_TRUE(out.stopped);
+  // Drafter 0's 2-row proposal failed on row 1 and rolled back; Drafter 1 proposed 1 draft (token
+  // 2) at position base_pos + 0, which verify accepted and then stopped on.
+  // AcceptanceProfile::Observe must record 1 accepted draft out of 1 proposed (updating the 0.5
+  // prior upward to 64.5/128 rather than downward to 63.5/128).
+  const auto& profile = llm_->acceptance_profile(0);
+  EXPECT_EQ(profile.Steps(llmp::execution::ProposalSource::kLearnedDrafter), 1U);
+  EXPECT_DOUBLE_EQ(profile.Conditional(llmp::execution::ProposalSource::kLearnedDrafter, 1),
+                   64.5 / 128.0);
   Close();
   Stop();
 }

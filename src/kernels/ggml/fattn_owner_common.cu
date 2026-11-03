@@ -251,7 +251,7 @@ __global__ void flash_attn_owner_runtime_f16(
         m_val = __half2float(mask_row[c]);
       }
       m_val = __shfl_sync(0xffffffff, m_val, 0);
-      if (m_val <= -10000.0f || isnan(m_val) || isinf(m_val)) {
+      if (m_val == -INFINITY) {
         continue;
       }
     }
@@ -281,9 +281,9 @@ __global__ void flash_attn_owner_runtime_f16(
     }
     score += m_val;
 
-    const float m_new = fmaxf(m, score);
-    const float alpha = expf(m - m_new);
-    const float p = expf(score - m_new);
+    const float m_new = (isnan(m) || isnan(score)) ? NAN : fmaxf(m, score);
+    const float alpha = (m == -INFINITY && m_new == -INFINITY) ? 0.0f : expf(m - m_new);
+    const float p = (score == -INFINITY && m_new == -INFINITY) ? 0.0f : expf(score - m_new);
     m = m_new;
     l = l * alpha + p;
 
@@ -300,7 +300,7 @@ __global__ void flash_attn_owner_runtime_f16(
     }
   }
 
-  const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+  const float inv_l = isnan(l) ? NAN : ((l > 0.0f) ? (1.0f / l) : 0.0f);
   char* out_row_ptr =
       reinterpret_cast<char*>(dst_ptr) + static_cast<std::int64_t>(owner) * dst_nb3 +
       static_cast<std::int64_t>(row) * dst_nb2 + static_cast<std::int64_t>(q_head) * dst_nb1;

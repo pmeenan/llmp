@@ -27,6 +27,12 @@ namespace llmp::kernels::ggml::ds4_product {
 
 using namespace original;
 
+bool OutAFits(std::uint64_t per, std::uint64_t o_rank, std::uint64_t groups, std::uint64_t head_dim,
+              std::uint64_t heads, std::uint32_t dims, std::uint32_t offset) {
+  return per == kOAK && o_rank == kOARank && groups == kOAGroups && head_dim == kOAHD &&
+         heads * head_dim == groups * per && dims == kOANRot && offset == kOANNope;
+}
+
 cudaError_t OutA(const void* scales, const void* codes, const float* heads, float* low, void* table,
                  void* quantized, std::uint32_t rows, Rope r, cudaStream_t stream) {
   const auto table_rows = ((static_cast<std::uint64_t>(rows) + 127) / 128) * 128;

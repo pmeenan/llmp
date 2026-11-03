@@ -4,6 +4,7 @@
 #include "cli/doctor.h"
 
 #include <pwd.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -126,6 +127,18 @@ bool Doctor(const std::filesystem::path& root, const DoctorOptions& options, bas
             const std::function<bool(std::string_view)>& write) {
   DescribeBuild(base::GetBuildInfo(), report);
   platform::DescribeHost(root, report);
+  for (auto& section : report.sections) {
+    if (section.title == "host") {
+      rlimit memlock{};
+      if (::getrlimit(RLIMIT_MEMLOCK, &memlock) == 0) {
+        section.Add("locked memory limit",
+                    memlock.rlim_cur == RLIM_INFINITY
+                        ? "unlimited"
+                        : base::FormatBytes(static_cast<std::uint64_t>(memlock.rlim_cur)));
+      }
+      break;
+    }
+  }
   DescribeConfiguration(options, report);
   // Out before the driver is touched: a wedged GPU can hang cuInit.
   if (!write(SectionsText(report, 0))) {

@@ -269,6 +269,11 @@ TEST_F(GgmlValidateTest, TheDenseQwen2ShapesPass) {
   EXPECT_TRUE(CheckMulMatF(product).has_value());
   ggml_tensor* column = ggml_view_2d(context(), scaled, kWidth, 1, scaled->nb[1], 0);
   EXPECT_TRUE(CheckMulMat(Bound(ggml_mul_mat(context(), m, column))).has_value());
+  ggml_tensor* scalar_proj = Bound(ggml_new_tensor_2d(context(), GGML_TYPE_BF16, kWidth, 1));
+  ggml_tensor* scalar_out = Bound(ggml_mul_mat(context(), scalar_proj, column));
+  EXPECT_EQ(scalar_out->nb[1], sizeof(float));
+  EXPECT_TRUE(CheckMulMat(scalar_out).has_value());
+  Rejected(CheckMulMatF(scalar_out));
   ggml_tensor* wide = F32(kWidth, 17);
   Rejected(CheckMulMatF(Bound(ggml_mul_mat(context(), m, wide))));  // MMF takes 16
   EXPECT_TRUE(CheckMulMat(Bound(ggml_mul_mat(context(), m, wide))).has_value());

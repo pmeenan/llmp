@@ -92,9 +92,13 @@ bool ToolSampling::Preserves(std::int32_t token) const {
   const auto text = context_->tokenizer->Text(token);
   const auto& f = context_->format;
   for (const auto* marker :
-       {&f.call_begin, &f.call_end, &f.block_begin, &f.block_end, &f.reasoning_end,
+       {&f.call_begin, &f.call_end, &f.block_begin, &f.block_end, &f.name_end, &f.reasoning_end,
         &f.reasoning_begin, &f.quote, &f.parameter_begin, &f.parameter_end})
     if (!text.empty() && marker->find(text) != std::string::npos) return true;
+  for (const auto& marker : f.call_begin_aliases)
+    if (!text.empty() && marker.find(text) != std::string::npos) return true;
+  for (const auto& marker : f.name_end_aliases)
+    if (!text.empty() && marker.find(text) != std::string::npos) return true;
   for (const auto& marker : f.call_end_aliases)
     if (!text.empty() && marker.find(text) != std::string::npos) return true;
   for (const auto& header : f.parameter_aliases)

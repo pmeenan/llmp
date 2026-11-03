@@ -174,6 +174,10 @@ struct EncodingInfo {
   // the trellis's 16-value tile edge; 1 for dense encodings; for the
   // affine encoding 8, the least group (a tensor's group is a parameter).
   std::uint32_t block_elements = 1;
+  // The byte size of one block of a single-part block encoding (GGML's
+  // block types, PQ2_0); 0 for dense encodings (whose byte size is
+  // element_bits / 8) and multi-part encodings.
+  std::uint32_t block_bytes = 0;
   // Bits per element of a dense encoding, or per code of MXFP4, MXFP8 and
   // NVFP4; 0 where codes are not uniform (GGML's blocks, the trellis) or
   // a parameter (the affine encoding's).

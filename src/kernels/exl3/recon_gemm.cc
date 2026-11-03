@@ -20,6 +20,7 @@
 
 #include "kernels/exl3/launch.h"
 #include "kernels/exl3/validate.h"
+#include "providers/device_runtime.h"
 
 namespace llmp::kernels::exl3 {
 namespace {
@@ -99,6 +100,9 @@ std::expected<std::unique_ptr<ReconGemm>, KernelFailure> ReconGemm::Create() {
     if (NumericsSwitch(name)) {
       return Rejected(std::format("{} is set, which changes how cuBLAS computes", name));
     }
+  }
+  if (!providers::GuardBlockingDriverCall().ok()) {
+    return Rejected("cublasLtCreate in submit region");
   }
   cublasLtHandle_t handle = nullptr;
   if (const cublasStatus_t status = cublasLtCreate(&handle); status != CUBLAS_STATUS_SUCCESS) {

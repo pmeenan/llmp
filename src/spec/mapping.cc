@@ -709,6 +709,27 @@ class Synthesis {
           } else {
             return Refuse("moe_layer_freq", "not a list of layer frequencies");
           }
+        } else if (slot.count_key == "interleave_moe_layer_step") {
+          if (const ParamValue* explicit_moe = FindValue(m_, values_, "moe_layers");
+              explicit_moe != nullptr) {
+            auto moe_set = LayersOf(m_, "moe_layers", values_, layers_);
+            if (!moe_set) return std::unexpected(moe_set.error());
+            for (std::uint32_t il = 0; il < layers_; ++il) {
+              const bool is_moe = moe_set->contains(il);
+              if (is_moe == slot.count_above) at.insert(il);
+            }
+          } else {
+            std::uint64_t step = 1;
+            if (found != nullptr) {
+              auto parsed = Count(found, slot.count_key, 1, layers_);
+              if (!parsed) return std::unexpected(parsed.error());
+              step = *parsed;
+            }
+            for (std::uint32_t il = 0; il < layers_; ++il) {
+              const bool is_moe = ((il + 1) % step) == 0;
+              if (is_moe == slot.count_above) at.insert(il);
+            }
+          }
         } else {
           std::uint64_t n = 0;
           if (found != nullptr) {

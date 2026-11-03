@@ -35,6 +35,7 @@
 #include <variant>
 #include <vector>
 
+#include "base/sha256.h"
 #include "format/encoding.h"
 #include "format/tensor_format.h"
 #include "import/error.h"
@@ -111,6 +112,7 @@ enum class AffinePackKind : std::uint8_t {
   kTransposeScales,
   kRowPackedCodes,
   kSymmetricMidpointZeros,
+  kDeinterleaveRows,
 };
 
 struct AffinePackInfo {
@@ -121,7 +123,10 @@ struct AffinePackInfo {
   std::uint8_t bits = 4;
   std::uint8_t scale_bytes = 2;
   bool gptq_v1_offset = false;
+  bool row_packed_zeros = false;
+  bool odd_rows = false;
   std::optional<std::size_t> g_idx_tensor_index{};
+  std::optional<base::Sha256Digest> g_idx_sha256{};
 };
 
 struct Extent {
@@ -153,6 +158,10 @@ struct Tensor {
 // Physical source bytes, validating any scalar-storage override separately
 // from the canonical logical format. A missing result denotes invalid metadata.
 std::optional<std::uint64_t> SourcePartBytes(const Tensor& tensor);
+
+// Whether a GPTQ g_idx companion tensor's bytes follow static group order
+// (`g_idx[i] == i / group` for `0 <= i < k`).
+bool HasStaticGidxOrder(std::span<const std::byte> bytes, std::uint64_t k, std::uint32_t group);
 
 // A diffusers pipeline (container "diffusers"; readers/diffusers.h) is a
 // checkpoint of components, each a checkpoint of its own with its role

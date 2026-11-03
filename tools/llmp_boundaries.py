@@ -134,7 +134,10 @@ FORMAT_WORDS = frozenset({"kGgmlBlocks", "kGgmlNvfp4Blocks", "kNvfp4GgmlBlocks",
 FORMAT_STRINGS = re.compile(r"^(exl3|ggml_blocks|ggml_nvfp4_blocks|exl3_tiles|exl3_trellis)$", re.IGNORECASE)
 GGUF_KEY = re.compile(r"\btokenizer\.ggml\.\w+")
 
-FAMILY_PATTERN = re.compile(r"(dsv4|gemma|qwen|deepseek|llama|mistral|dspark|(?<![a-z])ming)", re.IGNORECASE)
+FAMILY_PATTERN = re.compile(
+    r"(dsv4|gemma|qwen|deepseek|llama|mistral|dspark|(?<![a-z])ming|kimi|glm|mimo|nemotron|phi|cohere|minimax)",
+    re.IGNORECASE,
+)
 IMPL_ID_PATTERN = re.compile(r'"((?:ggml|llmp|exl3|decode|reference)\.[^"]*)"')
 
 DIMENSION_TABLE_FILES = frozenset({
@@ -146,6 +149,7 @@ DIMENSION_TABLE_FILES = frozenset({
     "src/kernels/ggml/mul_mat_cublas.cu",
     "src/kernels/ggml/ds4_attention_core.cuh",
     "src/kernels/ggml/ds4_product_original.cuh",
+    "src/kernels/ggml/fattn_mma_q16.cuh",
     "src/kernels/ggml/hc_norm.cc",
     "src/kernels/ggml/llmp_ops.h",
     "src/kernels/ggml/validate_ext.cc",
@@ -154,12 +158,25 @@ DIMENSION_TABLE_FILES = frozenset({
 
 HARDWARE_AND_ALGORITHM_CONSTANTS = frozenset(range(65)) | frozenset({
     72, 75, 80, 90, 95, 96, 100, 112, 121, 126, 127, 128, 136, 144, 160, 192,
-    255, 256, 288, 320, 448, 511, 512, 576, 700, 800, 870, 890, 900, 1023, 1024,
-    1200, 1210, 2048, 4096, 8192, 10000, 16384, 21520, 30258, 32768, 64512, 65535, 65536,
-    88576, 101376, 131072, 4202760, 16777216,
-    0x08040201, 0x48434131, 0x7fffffff, 0x80402010, 0xffffffff,
+    255, 256, 288, 320, 511, 512, 700, 800, 870, 890, 900, 1023, 1024,
+    1200, 1210, 2048, 4096, 8192, 10000, 16384, 32768, 64512, 65535, 65536,
+    88576, 101376, 131072, 16777216,
+    0x5410, 0x7632, 0x08040201, 0x48434131, 0x7fffffff, 0x80402010, 0xffffffff,
 })
 NUMBER_LITERAL_PATTERN = re.compile(r"\b(?<![.\w])(0[xX][0-9a-fA-F']+|0[bB][01']+|\d[\d'.eEpP+-]*)\b")
+CONSTEXPR_INT_DEF_PATTERN = re.compile(
+    r"\bconstexpr\s+(?:std::)?(?:u?int(?:8|16|32|64)_t|size_t|"
+    r"unsigned(?:\s+int|\s+long(?:\s+long)?)?|int|long(?:\s+long)?)\s+"
+    r"([A-Za-z_]\w*)\s*=\s*([^;]+);"
+)
+_CONST_ATOM = r"(?:[A-Za-z_]\w*|0[xX][0-9a-fA-F']+[uUlLzZ]*|0[bB][01']+[uUlLzZ]*|\d[\d']*[uUlLzZ]*)"
+CONST_EXPR_PATTERN = re.compile(
+    rf"(?<![.\w])(?:\(\s*)*{_CONST_ATOM}(?:\s*(?:\*|\+|-|<<|>>)\s*(?:\(\s*)*{_CONST_ATOM}(?:\s*\))*)+(?:\s*\))*"
+    rf"|(?<![.\w]){_CONST_ATOM}"
+)
+_CONST_TOKEN_PATTERN = re.compile(
+    r"0[xX][0-9a-fA-F']+[uUlLzZ]*|0[bB][01']+[uUlLzZ]*|\d[\d']*[uUlLzZ]*|[A-Za-z_]\w*|<<|>>|[()+*\-]"
+)
 
 INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*(?:([<"])([^>"]+)[>"]|([A-Za-z_]\w*))', re.MULTILINE)
 DEFINE = re.compile(r'^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+[<"]([^>"]+)[>"]', re.MULTILINE)
@@ -295,6 +312,45 @@ def _line(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
+def _parse_int_atom(tok: str, env: dict[str, tuple[int, list[int]]]) -> tuple[int, list[int]] | None:
+    tok = tok.strip()
+    if tok in env:
+        return env[tok]
+    clean = re.sub(r"[uUlLzZ]+$", "", tok.replace("'", ""))
+    if re.fullmatch(r"0[xX][0-9a-fA-F]+|0[bB][01]+|\d+", clean):
+        try:
+            v = int(clean, 0)
+            return v, [v]
+        except ValueError:
+            return None
+    return None
+
+
+def _eval_const_expr(expr: str, env: dict[str, tuple[int, list[int]]]) -> tuple[int, list[int], bool] | None:
+    tokens = _CONST_TOKEN_PATTERN.findall(expr)
+    if not tokens or re.sub(r"\s+", "", "".join(tokens)) != re.sub(r"\s+", "", expr):
+        return None
+    rebuilt: list[str] = []
+    factors: list[int] = []
+    for t in tokens:
+        if t in ("(", ")", "+", "-", "*", "<<", ">>"):
+            rebuilt.append(t)
+        else:
+            parsed = _parse_int_atom(t, env)
+            if parsed is None:
+                return None
+            rebuilt.append(str(parsed[0]))
+            factors.extend(parsed[1])
+    try:
+        val = eval(" ".join(rebuilt), {"__builtins__": {}}, {})
+    except Exception:
+        return None
+    if not isinstance(val, int):
+        return None
+    is_non_literal = len(tokens) > 1 or tokens[0] in env
+    return val, factors, is_non_literal
+
+
 def findings(name: str, text: str) -> list[tuple[str, str]]:
     """(rule, problem) for one source file, whatever its place."""
     code, strings, plain = split(text)
@@ -367,7 +423,7 @@ def findings(name: str, text: str) -> list[tuple[str, str]]:
                     continue
                 if val not in HARDWARE_AND_ALGORITHM_CONSTANTS:
                     add(DIMENSION, m.start(1), f"uses integer literal {tok}, which is not an allowed constant")
-                if is_cap_or_lower and val > 512:
+                if not name.endswith(CUDA_SUFFIXES) and val > 512:
                     before = code[:m.start(1)].rstrip()
                     after = code[m.end(1):].lstrip()
                     if before.endswith("==") or before.endswith("!="):
@@ -376,6 +432,34 @@ def findings(name: str, text: str) -> list[tuple[str, str]]:
                     elif after.startswith("==") or after.startswith("!="):
                         op = after[:2]
                         add(DIMENSION, m.start(1), f"compares {op} against integer literal {tok} > 512")
+
+            const_env: dict[str, tuple[int, list[int]]] = {}
+            for m in CONSTEXPR_INT_DEF_PATTERN.finditer(code):
+                res = _eval_const_expr(m.group(2), const_env)
+                if res is not None:
+                    const_env[m.group(1)] = (res[0], res[1])
+            for m in CONST_EXPR_PATTERN.finditer(code):
+                expr = m.group(0).strip()
+                res = _eval_const_expr(expr, const_env)
+                if res is None:
+                    continue
+                val, factors, is_non_literal = res
+                if not is_non_literal:
+                    continue
+                if (not name.endswith(CUDA_SUFFIXES) and "*" in expr and val > 512 and
+                        val not in HARDWARE_AND_ALGORITHM_CONSTANTS and 65535 not in factors and
+                        1024 not in factors and (val & (val - 1)) != 0):
+                    add(DIMENSION, m.start(),
+                        f"uses constant expression {expr} (== {val}), which is not an allowed constant")
+                if val > 512:
+                    before = code[:m.start()].rstrip()
+                    after = code[m.end():].lstrip()
+                    if before.endswith("==") or before.endswith("!="):
+                        op = before[-2:]
+                        add(DIMENSION, m.start(), f"compares {op} against constant expression {expr} (== {val}) > 512")
+                    elif after.startswith("==") or after.startswith("!="):
+                        op = after[:2]
+                        add(DIMENSION, m.start(), f"compares {op} against constant expression {expr} (== {val}) > 512")
     return found
 
 

@@ -15,10 +15,37 @@
 
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 
 namespace llmp::import {
+
+class ErrorDetail {
+ public:
+  ErrorDetail() = default;
+  explicit ErrorDetail(std::string text)
+      : text_(text.empty() ? nullptr : std::make_unique<const std::string>(std::move(text))) {}
+  ErrorDetail(const ErrorDetail& other)
+      : text_(other.text_ ? std::make_unique<const std::string>(*other.text_) : nullptr) {}
+  ErrorDetail& operator=(const ErrorDetail& other) {
+    if (this != &other) {
+      text_ = other.text_ ? std::make_unique<const std::string>(*other.text_) : nullptr;
+    }
+    return *this;
+  }
+  ErrorDetail(ErrorDetail&&) noexcept = default;
+  ErrorDetail& operator=(ErrorDetail&&) noexcept = default;
+
+  bool empty() const noexcept { return !text_ || text_->empty(); }
+  std::string_view view() const noexcept {
+    return text_ ? std::string_view(*text_) : std::string_view{};
+  }
+  bool operator==(const ErrorDetail& other) const noexcept { return view() == other.view(); }
+
+ private:
+  std::unique_ptr<const std::string> text_{};
+};
 
 enum class Rule : std::uint8_t {
   kIo,            // a system call failed, or a file changed while it was read
@@ -45,6 +72,7 @@ struct Error {
   ItemKind kind = ItemKind::kNone;
   std::uint64_t item = kNoItem;
   std::uint64_t component = kNoItem;  // a pipeline's component, by role index
+  ErrorDetail detail{};
 
   // "container: a tensor's data past the end of its file (file 1, tensor 17)",
   // in a pipeline "(component 2, file 1, tensor 17)".

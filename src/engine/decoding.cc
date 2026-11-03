@@ -265,7 +265,9 @@ std::uint32_t DecodingOrchestrator::CatchUpPrompt(std::span<const PromptCatchUp>
     const WaveReport wave = RunWave(*runner_, *composer_, pending, segments, /*advance=*/false);
     steps += wave.steps;
     for (std::size_t j = 0; j < pending.size(); ++j) {
-      if (!wave.outcomes[j].refusal) cursor_.at(At(of[j], d)) = ends[j];
+      if (!wave.outcomes[j].refusal) {
+        cursor_.at(At(of[j], d)) = ends[j];
+      }
     }
   }
   return steps;

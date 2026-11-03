@@ -127,8 +127,7 @@ bool Holds(Layout layout, const EncodingInfo& info) {
     case Layout::kDense:
       return !info.quantized && info.block_elements == 1;
     case Layout::kGgmlBlocks:
-      return info.quantized && (info.ggml.has_value() || info.id == Encoding::kPq2_0) &&
-             info.id != Encoding::kNvfp4;
+      return info.quantized && BlockStructOf(info.id).has_value() && info.id != Encoding::kNvfp4;
     case Layout::kGgmlNvfp4Blocks:
       return info.id == Encoding::kNvfp4;
     case Layout::kSplit:
@@ -149,12 +148,10 @@ std::optional<AddressUnit> UnitOf(Layout layout, const EncodingInfo& info) {
     case Layout::kDense:
       return AddressUnit{.elements = 1, .bytes = info.element_bits / 8};
     case Layout::kGgmlBlocks:
-      if (info.id == Encoding::kPq2_0) {
-        return AddressUnit{.elements = 128, .bytes = 34};
-      }
-      return AddressUnit{.elements = info.ggml->block_elements, .bytes = info.ggml->block_bytes};
-    case Layout::kGgmlNvfp4Blocks:
-      return AddressUnit{.elements = info.ggml->block_elements, .bytes = info.ggml->block_bytes};
+    case Layout::kGgmlNvfp4Blocks: {
+      const BlockStruct block = *BlockStructOf(info.id);
+      return AddressUnit{.elements = block.elements, .bytes = block.bytes};
+    }
     default:
       return std::nullopt;
   }

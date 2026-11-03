@@ -267,14 +267,11 @@ TEST(ClefPipelineTest, InspectRealCheckpointsIfAvailable) {
        2048},
   };
 
-  bool found_any = false;
   for (const auto& entry : entries) {
     const auto config_path = entry.path_prefix + "/joint_head_config.json";
     const auto safetensors_path = entry.path_prefix + "/joint_head.safetensors";
-    if (!std::filesystem::exists(config_path) || !std::filesystem::exists(safetensors_path)) {
-      continue;
-    }
-    found_any = true;
+    ASSERT_TRUE(std::filesystem::exists(config_path)) << "Missing: " << config_path;
+    ASSERT_TRUE(std::filesystem::exists(safetensors_path)) << "Missing: " << safetensors_path;
 
     // Read and parse config
     std::ifstream cfg_file(config_path);
@@ -299,10 +296,6 @@ TEST(ClefPipelineTest, InspectRealCheckpointsIfAvailable) {
     mismatched_cfg.hidden_size = (entry.expected_hidden_size == 4096 ? 5120 : 4096);
     auto mismatch_res = InspectClefJointHeadSafetensors(safetensors_path, mismatched_cfg);
     EXPECT_FALSE(mismatch_res.has_value()) << "Expected mismatch error for " << safetensors_path;
-  }
-
-  if (!found_any) {
-    GTEST_SKIP() << "No real Clef checkpoints found on /mnt/llm";
   }
 }
 
@@ -520,9 +513,8 @@ TEST(ClefPipelineTest, RealCheckpointLoadAndEvaluationIfAvailable) {
   const std::string config_path = flash_dir + "/joint_head_config.json";
   const std::string safetensors_path = flash_dir + "/joint_head.safetensors";
 
-  if (!std::filesystem::exists(config_path) || !std::filesystem::exists(safetensors_path)) {
-    GTEST_SKIP() << "clef-flash checkpoint not found on /mnt/llm";
-  }
+  ASSERT_TRUE(std::filesystem::exists(config_path)) << "Missing: " << config_path;
+  ASSERT_TRUE(std::filesystem::exists(safetensors_path)) << "Missing: " << safetensors_path;
 
   std::ifstream cfg_file(config_path);
   std::string cfg_str((std::istreambuf_iterator<char>(cfg_file)), std::istreambuf_iterator<char>());

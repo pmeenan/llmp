@@ -8,11 +8,14 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "chat/chat.h"
 #include "chat/tool_sampling.h"
 
 namespace {
@@ -1588,6 +1591,58 @@ TEST(ToolCalls, M35TemplateHashLookupAndBindings) {
   // Unknown
   EXPECT_EQ(c::ToolCallsForTemplate("unknown_hash"), nullptr);
   EXPECT_EQ(c::ToolCallsForTemplate(""), nullptr);
+
+  // Hash real pinned template files from disk via ChatTemplate::ForText and verify
+  // their computed SHA-256 digest and bound ToolCallFormat* match (A1).
+  const auto read_template_file = [](std::string_view filename) -> std::string {
+    std::vector<std::string> prefixes;
+    // NOLINTNEXTLINE(concurrency-mt-unsafe)
+    if (const char* env_dir = std::getenv("LLMP_TEST_DATA"); env_dir != nullptr) {
+      prefixes.push_back(std::string(env_dir) + "/chat/templates/");
+    }
+    prefixes.emplace_back("tests/unit/data/chat/templates/");
+    prefixes.emplace_back("build/native/tests/unit/data/chat/templates/");
+    prefixes.emplace_back("../tests/unit/data/chat/templates/");
+    prefixes.emplace_back("../../tests/unit/data/chat/templates/");
+    for (const auto& prefix : prefixes) {
+      std::ifstream in(prefix + std::string(filename), std::ios::binary);
+      if (in) {
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      }
+    }
+    return {};
+  };
+
+  struct PinnedTemplateCase {
+    std::string_view file;
+    std::string_view expected_sha256;
+    const c::ToolCallFormat* expected_format;
+  };
+  const std::array<PinnedTemplateCase, 7> pinned_files{{
+      {"deepseek-v4-0731.jinja", "e643c31fcec17f342f72296e02c46d35846bf4c70f6a0271f23bad73fd4eb645",
+       &c::DsmlToolCalls()},
+      {"deepseek-v4-chat-v2.jinja",
+       "872492071c22c8d2025238120309ffbddddb666b49f4433f55c19b69bf51af27", &c::DsmlToolCalls()},
+      {"gemma-4-20260402.jinja", "2dfbfc7d538912f4ea11d29d85b4e25d7bc26386e53f57529f1d707c28b5828c",
+       &c::GemmaToolCalls()},
+      {"gemma-4-20260428.jinja", "94899c0f917d93f6fe81c95744d1e8ddab2d21d39228d2e4aec1fb2a25bff413",
+       &c::GemmaToolCalls()},
+      {"gemma-4-e.jinja", "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5",
+       &c::GemmaToolCalls()},
+      {"gemma-4.jinja", "ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4",
+       &c::GemmaToolCalls()},
+      {"qwen3.8.jinja", "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+       &c::QwenToolCalls()},
+  }};
+  for (const auto& tc : pinned_files) {
+    const std::string text = read_template_file(tc.file);
+    ASSERT_FALSE(text.empty()) << tc.file;
+    const auto compiled = c::ChatTemplate::ForText(text, {});
+    ASSERT_TRUE(compiled.has_value()) << tc.file << ": " << compiled.error();
+    EXPECT_EQ(compiled->sha256(), tc.expected_sha256) << tc.file;
+    EXPECT_EQ(compiled->tool_calls(), tc.expected_format) << tc.file;
+    EXPECT_EQ(c::ToolCallsForTemplate(compiled->sha256()), tc.expected_format) << tc.file;
+  }
 }
 
 TEST(ToolCalls, M35ActiveNamesValidateAcrossAllNewFormats) {
@@ -2121,4 +2176,72 @@ TEST(ToolSampling, M35AllTenGrammarsAndSpeculativeDraftVerification) {
     }
   }
 }
+
+TEST(ToolCalls, HarmonyCommentaryAliasGemmaEscapesAndKimiCallIds) {
+  // 1. A7: Harmony commentary to=functions.X without <|constrain|>json and with <|constrain|>json
+  for (const std::string_view wire : {
+           "<|channel|>commentary to=functions.lookup<|message|>{\"s\":\"paris\"}<|call|>",
+           "<|channel|>commentary to=functions.lookup "
+           "<|constrain|>json<|message|>{\"s\":\"paris\"}<|call|>",
+           "<|channel|>commentary "
+           "to=functions.lookup<|constrain|>json<|message|>{\"s\":\"paris\"}<|call|>",
+       }) {
+    c::ToolInterpreter parser(c::HarmonyToolCalls(), Request(), Limits());
+    Output out;
+    EXPECT_TRUE(parser.Allows(wire)) << wire;
+    ASSERT_TRUE(parser.Push(wire, out.Sink())) << wire;
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink())) << wire;
+    ASSERT_EQ(out.calls.size(), 1U) << wire;
+    EXPECT_EQ(out.calls[0].name, "lookup");
+    EXPECT_EQ(out.calls[0].input_json, R"({"s":"paris"})");
+  }
+
+  // 2. V1-M2: Gemma tool calls unescape \" and \\ inside <|"|>...<|"|> string arguments
+  {
+    const std::string gemma_wire =
+        R"(<|tool_call>call:lookup{s:<|"|>say \"hello\" \\ world<|"|>}<tool_call|>)";
+    c::ToolInterpreter parser(c::GemmaToolCalls(), Request(), Limits());
+    Output out;
+    ASSERT_TRUE(parser.Push(gemma_wire, out.Sink()));
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+    ASSERT_EQ(out.calls.size(), 1U);
+    EXPECT_EQ(out.calls[0].name, "lookup");
+    EXPECT_EQ(out.calls[0].input_json, R"({"s":"say \"hello\" \\ world"})");
+  }
+
+  // 3. V1-M3: Kimi tool call ID extracted from functions.name:idx
+  {
+    const std::string kimi_wire =
+        "<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup:0"
+        "<|tool_call_argument_begin|>{\"s\":\"paris\"}<|tool_call_end|>"
+        "<|tool_call_begin|>functions.other:7"
+        "<|tool_call_argument_begin|>{}<|tool_call_end|><|tool_calls_section_end|>";
+    c::ToolInterpreter parser(c::KimiToolCalls(), Request(), Limits());
+    Output out;
+    ASSERT_TRUE(parser.Push(kimi_wire, out.Sink()));
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+    ASSERT_EQ(out.calls.size(), 2U);
+    EXPECT_EQ(out.calls[0].name, "lookup");
+    EXPECT_EQ(out.calls[0].id, "functions.lookup:0");
+    EXPECT_EQ(out.calls[1].name, "other");
+    EXPECT_EQ(out.calls[1].id, "functions.other:7");
+  }
+
+  // 4. A16: Non-bare JSON envelope rejects non-object or multi-object payloads inside <tool_call>
+  {
+    for (const std::string_view bad_wire : {
+             "<tool_call>[{\"name\":\"lookup\",\"arguments\":{}}]</tool_call>",
+             "<tool_call>{\"name\":\"lookup\",\"arguments\":{}},"
+             "{\"name\":\"other\",\"arguments\":{}}</tool_call>",
+             "<tool_call>{{\"name\":\"lookup\",\"arguments\":{}}}</tool_call>",
+             "<tool_call>\"name\":\"lookup\"</tool_call>",
+         }) {
+      c::ToolInterpreter parser(c::QwenJsonToolCalls(), Request(), Limits());
+      EXPECT_FALSE(parser.Allows(bad_wire)) << bad_wire;
+      Output out;
+      EXPECT_FALSE(parser.Push(bad_wire, out.Sink())) << bad_wire;
+    }
+  }
+}
+
 }  // namespace

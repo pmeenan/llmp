@@ -71,6 +71,7 @@
 #include "engine/component_source.h"
 #include "engine/live_state.h"
 #include "engine/paged_node.h"
+#include "execution/confidence_budget.h"
 #include "ir/graph.h"
 #include "ir/op.h"
 #include "kept_restart_serving_checks.h"
@@ -677,15 +678,34 @@ TEST_F(Dsv4EngineDspark, JoinedDraftVerifyWavesAgreeWithRowsAndWithTokens) {
       sessions.owned[i] = std::move(*opened);
     }
     const auto before = Engine().counts();
+    llmp::execution::ConfidenceCalibration wave_calibration;
     for (unsigned wave = 0; wave < 48 && (!sessions.owned[0]->done() || !sessions.owned[1]->done());
          ++wave) {
+      std::array<std::uint64_t, 2> drafted_before{out[0].drafted, out[1].drafted};
+      std::array<std::uint64_t, 2> accepted_before{out[0].accepted, out[1].accepted};
       std::array<rt::Llm::GenerationSession*, 2> active{};
       std::size_t count = 0;
       for (auto& s : sessions.owned)
         if (!s->done()) active[count++] = s.get();
       const auto ran = Engine().RunGenerationWave(std::span(active).first(count));
       ASSERT_TRUE(ran) << "wave " << wave << ": " << (ran ? "" : ran.error());
+      for (std::uint32_t i = 0; i < 2; ++i) {
+        const std::uint64_t step_drafted = out[i].drafted - drafted_before[i];
+        const std::uint64_t step_accepted = out[i].accepted - accepted_before[i];
+        if (step_drafted > 0) {
+          const auto& profile = Engine().acceptance_profile(i);
+          std::vector<float> step_confs(static_cast<std::size_t>(step_drafted));
+          for (std::size_t d = 0; d < step_confs.size(); ++d) {
+            step_confs[d] = static_cast<float>(
+                profile.Conditional(llmp::execution::ProposalSource::kLearnedDrafter, d + 1));
+          }
+          wave_calibration.Observe(step_confs, static_cast<std::size_t>(step_accepted));
+        }
+      }
     }
+    EXPECT_GT(wave_calibration.total_observations(), 0U);
+    EXPECT_TRUE(std::isfinite(wave_calibration.expected_calibration_error()));
+    EXPECT_TRUE(std::isfinite(wave_calibration.brier_score()));
     const auto after = Engine().counts();
     EXPECT_GT(after.joined_waves, before.joined_waves);
     EXPECT_GT(after.speculative_units, before.speculative_units);

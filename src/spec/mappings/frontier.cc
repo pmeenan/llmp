@@ -339,6 +339,17 @@ constexpr std::array kMimo2KeyAliases{
     KeyAlias{"moe_layer_freq", "moe_layer_freq"},
     KeyAlias{"hybrid_layer_pattern", "hybrid_layer_pattern"},
     KeyAlias{"attention_projection_layout", "attention_projection_layout"},
+    KeyAlias{"attention_value_scale", "attention.value_scale"},
+    KeyAlias{"partial_rotary_factor", "rope.partial_factor"},
+    KeyAlias{"sliding_window_size", "attention.sliding_window"},
+    KeyAlias{"norm_topk_prob", "expert_weights_norm"},
+    KeyAlias{"routed_scaling_factor", "expert_weights_scale"},
+    KeyAlias{"scoring_func", "scoring_func"},
+    KeyAlias{"topk_method", "topk_method"},
+    KeyAlias{"n_group", "expert_group_count"},
+    KeyAlias{"topk_group", "expert_group_used_count"},
+    KeyAlias{"n_shared_experts", "expert_shared_count"},
+    KeyAlias{"attention_bias", "attention.bias"},
 };
 
 constexpr std::array kMimo2Params = {
@@ -354,6 +365,7 @@ constexpr std::array kMimo2Params = {
     FromKey("attention", "value_dim", "attention.value_length", kInt, Transform::kNone, {}, true),
     FromKey("attention", "value_dim", "attention.key_length", kInt),
     When(Flag("attention", "padded_v", true), "attention_projection_layout", "fused_qkv"),
+    FromKey("attention", "value_scale", "attention.value_scale", kReal, Transform::kNone, {}, true),
     Real("attention", "value_scale", 0.707),
     FromKey("attention", "scale", "attention.key_length", kReal, Transform::kRsqrt),
     FromKey("attention", "window", "attention.sliding_window", kInt, Transform::kNone, "s"),
@@ -362,6 +374,8 @@ constexpr std::array kMimo2Params = {
     Flag("attention", "sinks", true, "s"),
     Flag("attention", "sinks", false, "f"),
     Name("attention", "rotation", "neox"),
+    FromKey("attention", "rope_partial_factor", "rope.partial_factor", kReal, Transform::kNone, {},
+            true),
     Real("attention", "rope_partial_factor", 0.334),
     FromKey("attention", "rope_dims", "rope.dimension_count", kInt, Transform::kNone, {}, true),
     Int("attention", "rope_dims", 64),
@@ -385,41 +399,39 @@ constexpr std::array kMimo2Params = {
     FromKey("moe", "expert_hidden", "feed_forward_length", kInt),
     Name("moe", "router", "sigmoid_topk"),
     Flag("moe", "router_bias", true),
+    FromKey("moe", "normalize", "expert_weights_norm", kBool, Transform::kNone, {}, true),
     Flag("moe", "normalize", true),
+    FromKey("moe", "route_scale", "expert_weights_scale", kReal, Transform::kNone, {}, true),
+    Real("moe", "route_scale", 1.0),
     Name("moe", "router_input", "stream"),
     FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
+    Require("scoring_func", "sigmoid", true),
+    Require("topk_method", "noaux_tc", true),
+    RequireInt("expert_group_count", 1, true),
+    RequireInt("expert_group_used_count", 1, true),
+    RequireInt("expert_shared_count", 0, true),
+    ParamRule{.key = "attention.bias", .type = kBool, .value = {.flag = false}, .optional = true},
 };
 
 constexpr auto kMimo2Auxiliary = [] {
-  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 27> out{};
+  std::array<AuxiliaryNamespace, kNativeAuxiliary.size() + 16> out{};
   std::ranges::copy(kNativeAuxiliary, out.begin());
   std::size_t next = kNativeAuxiliary.size();
   out[next++] = AuxiliaryNamespace{"add_full_attention_sink_bias", "sink bias presence"};
   out[next++] = AuxiliaryNamespace{"add_swa_attention_sink_bias", "sink bias presence"};
-  out[next++] = AuxiliaryNamespace{"attention_bias", "attention bias configuration"};
   out[next++] = AuxiliaryNamespace{"attention_chunk_size", "chunked attention size"};
-  out[next++] = AuxiliaryNamespace{"attention_value_scale", "attention value scale"};
   out[next++] = AuxiliaryNamespace{"audio_end_token_id", "tokenizer audio token"};
   out[next++] = AuxiliaryNamespace{"audio_start_token_id", "tokenizer audio token"};
   out[next++] = AuxiliaryNamespace{"auto_map.", "transformers auto class mapping"};
   out[next++] = AuxiliaryNamespace{"hidden_act", "activation function"};
   out[next++] = AuxiliaryNamespace{"hybrid_block_size", "hybrid block size"};
   out[next++] = AuxiliaryNamespace{"moe_router_dtype", "router computation dtype"};
-  out[next++] = AuxiliaryNamespace{"n_group", "expert routing group count"};
-  out[next++] = AuxiliaryNamespace{"n_shared_experts", "shared expert count"};
-  out[next++] = AuxiliaryNamespace{"norm_topk_prob", "router top-k normalization"};
   out[next++] = AuxiliaryNamespace{"num_nextn_predict_layers", "MTP next-n prediction layer count"};
-  out[next++] = AuxiliaryNamespace{"partial_rotary_factor", "rotary factor for nope attention"};
   out[next++] = AuxiliaryNamespace{"processor_config.", "multimodal processor configuration"};
   out[next++] = AuxiliaryNamespace{"rope_parameters.", "rope parameter block"};
-  out[next++] = AuxiliaryNamespace{"routed_scaling_factor", "expert routed scaling factor"};
-  out[next++] = AuxiliaryNamespace{"scoring_func", "router scoring function"};
-  out[next++] = AuxiliaryNamespace{"sliding_window_size", "sliding window size"};
   out[next++] = AuxiliaryNamespace{"swa_head_dim", "swa head dimension"};
   out[next++] = AuxiliaryNamespace{"swa_num_attention_heads", "swa attention head count"};
   out[next++] = AuxiliaryNamespace{"swa_v_head_dim", "swa value head dimension"};
-  out[next++] = AuxiliaryNamespace{"topk_group", "expert routing top-k group"};
-  out[next++] = AuxiliaryNamespace{"topk_method", "expert routing top-k method"};
   out[next++] = AuxiliaryNamespace{"vision_model_type", "vision model type"};
   return out;
 }();
@@ -452,7 +464,16 @@ constexpr std::array kLlama4Codes{
 constexpr std::array kLlama4Slots = {
     SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.token"},
     SlotRule{.slot = "attention", .site = Site::kLayer, .kind = "attention.dense"},
-    SlotRule{.slot = "moe", .site = Site::kLayer, .kind = "ffn.moe"},
+    SlotRule{.slot = "ffn_dense",
+             .site = Site::kLayer,
+             .kind = "ffn.glu",
+             .count_key = "interleave_moe_layer_step",
+             .count_above = false},
+    SlotRule{.slot = "moe",
+             .site = Site::kLayer,
+             .kind = "ffn.moe",
+             .count_key = "interleave_moe_layer_step",
+             .count_above = true},
     SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
     SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
 };
@@ -475,6 +496,13 @@ constexpr std::array kLlama4Tensors = {
                .optional = true,
                .layer_types = "s",
                .any_part = true},
+    TensorRule{
+        .pattern = names::kFfnNorm.gguf, .slot = "ffn_dense", .role = "norm", .any_part = true},
+    TensorRule{
+        .pattern = names::kFfnGate.gguf, .slot = "ffn_dense", .role = "gate", .any_part = true},
+    TensorRule{.pattern = names::kFfnUp.gguf, .slot = "ffn_dense", .role = "up", .any_part = true},
+    TensorRule{
+        .pattern = names::kFfnDown.gguf, .slot = "ffn_dense", .role = "down", .any_part = true},
     TensorRule{.pattern = names::kFfnNorm.gguf, .slot = "moe", .role = "norm", .any_part = true},
     TensorRule{
         .pattern = names::kFfnGateInp.gguf, .slot = "moe", .role = "router", .any_part = true},
@@ -509,11 +537,11 @@ constexpr std::array kLlama4Tensors = {
                .any_part = true},
 };
 
-constexpr auto kLlama4TensorAliases =
-    Aliases(names::kTokenEmbd, names::kOutputNorm, names::kOutput, names::kAttnNorm, names::kAttnQ,
-            names::kAttnK, names::kAttnV, names::kAttnOutput, names::kFfnNorm, names::kFfnGateInp,
-            names::kFfnGateShexp, names::kFfnUpShexp, names::kFfnDownShexp, names::kFfnGateExps,
-            names::kFfnUpExps, names::kFfnDownExps);
+constexpr auto kLlama4TensorAliases = Aliases(
+    names::kTokenEmbd, names::kOutputNorm, names::kOutput, names::kAttnNorm, names::kAttnQ,
+    names::kAttnK, names::kAttnV, names::kAttnOutput, names::kFfnNorm, names::kFfnGate,
+    names::kFfnUp, names::kFfnDown, names::kFfnGateInp, names::kFfnGateShexp, names::kFfnUpShexp,
+    names::kFfnDownShexp, names::kFfnGateExps, names::kFfnUpExps, names::kFfnDownExps);
 
 constexpr std::array kLlama4KeyAliases{
     keys::kLayerCount,
@@ -532,6 +560,10 @@ constexpr std::array kLlama4KeyAliases{
     keys::kExpertWidth,
     keys::kSharedExpertWidth,
     KeyAlias{"num_local_experts", "expert_count"},
+    KeyAlias{"interleave_moe_layer_step", "interleave_moe_layer_step"},
+    KeyAlias{"moe_layers", "moe_layers"},
+    KeyAlias{"no_rope_layers", "no_rope_layers"},
+    KeyAlias{"intermediate_size_mlp", "feed_forward_length_mlp"},
     KeyAlias{"attention_chunk_size", "attention.sliding_window"},
     KeyAlias{"use_qk_norm", "attention.use_qk_norm"},
     KeyAlias{"attn_temperature_tuning", "attention.temperature_tuning"},
@@ -576,6 +608,7 @@ constexpr std::array kLlama4Params = {
     Flag("attention", "qk_norm_unweighted", false, "g"),
     Name("attention", "rotation", "normal"),
     FromKey("attention", "rope_dims", "rope.dimension_count", kInt, Transform::kNone, "s"),
+    FromKey("attention", "rope_dims", "attention.key_length", kInt, Transform::kNone, "s"),
     Int("attention", "rope_dims", 128, "s"),
     Int("attention", "rope_dims", 0, "g"),
     FromKey("attention", "rope_base", "rope.freq_base", kReal),
@@ -600,15 +633,27 @@ constexpr std::array kLlama4Params = {
                  Transform::kNone, "s", true),
          "rope.scaling.type", "llama3"),
     FromKey("attention", "attn_temp_tuning", "attention.temperature_tuning", kBool,
-            Transform::kNone, "g", true),
+            Transform::kNone, "g"),
+    Flag("attention", "attn_temp_tuning", true, "g"),
+    Flag("attention", "attn_temp_tuning", false, "s"),
     FromKey("attention", "attn_temp_floor_scale", "attention.floor_scale", kReal, Transform::kNone,
-            "g", true),
+            "g"),
+    Real("attention", "attn_temp_floor_scale", 8192.0, "g"),
     FromKey("attention", "attn_temp_scale", "attention.temperature_scale", kReal, Transform::kNone,
-            "g", true),
+            "g"),
+    Real("attention", "attn_temp_scale", 0.1, "g"),
+    Name("ffn_dense", "placement", "pre"),
+    FromKey("ffn_dense", "eps", "attention.layer_norm_rms_epsilon", kReal),
+    Name("ffn_dense", "activation", "silu"),
+    FromKey("ffn_dense", "hidden", "feed_forward_length_mlp", kInt, Transform::kNone, {}, true),
+    FromKey("ffn_dense", "hidden", "feed_forward_length", kInt),
+    Int("ffn_dense", "hidden", 16384),
     Name("moe", "placement", "pre"),
     FromKey("moe", "eps", "attention.layer_norm_rms_epsilon", kReal),
     Name("moe", "activation", "silu"),
     FromKey("moe", "hidden", "expert_shared_feed_forward_length", kInt),
+    FromKey("moe", "hidden", "expert_feed_forward_length", kInt),
+    FromKey("moe", "hidden", "feed_forward_length", kInt),
     Int("moe", "hidden", 8192),
     FromKey("moe", "experts", "expert_count", kInt),
     FromKey("moe", "used", "expert_used_count", kInt),
@@ -620,17 +665,20 @@ constexpr std::array kLlama4Params = {
     FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
 };
 
+constexpr std::array kLlama4Lists{
+    ListRequirement{.key = "moe_layers", .size = 1024, .min_size = 1, .optional = true},
+};
+
+constexpr std::array<std::string_view, 2> kLlama4NullSemantics{
+    "moe_layers",
+    "no_rope_layers",
+};
+
 constexpr auto kLlama4Auxiliary = Concat(
-    kNativeAuxiliary,
-    std::array{
-        AuxiliaryNamespace{"interleave_moe_layer_step", "MoE layer interleaving step"},
-        AuxiliaryNamespace{"llama4.interleave_moe_layer_step", "MoE layer interleaving step"},
-        AuxiliaryNamespace{"intermediate_size_mlp", "dense MLP intermediate size"},
-        AuxiliaryNamespace{"moe_layers", "explicit MoE layer index list"},
-        AuxiliaryNamespace{"no_rope_layers", "explicit NoPE layer flag list"},
-        AuxiliaryNamespace{"for_llm_compressor", "LLM Compressor export flag"},
-        AuxiliaryNamespace{"attention_bias", "attention projection bias flag"},
-    });
+    kNativeAuxiliary, std::array{
+                          AuxiliaryNamespace{"for_llm_compressor", "LLM Compressor export flag"},
+                          AuxiliaryNamespace{"attention_bias", "attention projection bias flag"},
+                      });
 
 constexpr std::array<std::string_view, 4> kLlama4IgnoredPrefixes{
     "vision_model.", "multi_modal_projector.", "model.vision_tower.", "vision_tower."};
@@ -849,12 +897,16 @@ const Mapping& Llama4Mapping() {
       .slots = kLlama4Slots,
       .tensors = kLlama4Tensors,
       .params = kLlama4Params,
+      .layer_flags_key = "no_rope_layers",
+      .layer_flag_type = 's',
       .policies = kDensePolicies,
       .containers = kFrontierContainers,
       .tensor_aliases = kLlama4TensorAliases,
       .key_aliases = kLlama4KeyAliases,
       .auxiliary = kLlama4Auxiliary,
+      .lists = kLlama4Lists,
       .extended_components = true,
+      .null_semantics = kLlama4NullSemantics,
       .ignored_tensor_prefixes = kLlama4IgnoredPrefixes,
   };
   return mapping;

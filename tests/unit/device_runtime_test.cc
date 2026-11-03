@@ -22,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "kernels/paging/paging.h"
 #include "providers/device_execution.h"
@@ -266,11 +267,43 @@ TEST_F(DeviceRuntimeTest, ScopedSubmitRegionGuardsBlockingDriverCalls) {
     EXPECT_TRUE(pr::InSubmitRegion());
     EXPECT_FALSE(pr::GuardBlockingDriverCall().ok());
     EXPECT_EQ(pr::SubmitRegionViolations(), 3U);
+
+    // Real provider calls must fail and increment violations inside a submit region.
+    const auto pinned = pr::AllocatePinned(64);
+    EXPECT_FALSE(pinned.has_value());
+    EXPECT_EQ(pr::SubmitRegionViolations(), 4U);
+
+    const auto mark = pr::CreateTimingMark();
+    EXPECT_FALSE(mark.has_value());
+    EXPECT_EQ(pr::SubmitRegionViolations(), 5U);
+
+    const auto mem_info = pr::QueryDeviceMemory();
+    EXPECT_FALSE(mem_info.has_value());
+    EXPECT_EQ(pr::SubmitRegionViolations(), 6U);
+
+    const auto stream_in_region = device_.execution->CreateStream();
+    EXPECT_FALSE(stream_in_region.has_value());
+    EXPECT_EQ(pr::SubmitRegionViolations(), 7U);
+
+    // CopyAsync from pageable (unregistered) host memory blocks the caller thread
+    // and must be rejected inside a submit region, whereas pinned host memory is permitted.
+    std::vector<std::byte> pageable(kBytes, std::byte{0x11});
+    const auto native = Native();
+    const auto pageable_copy =
+        pr::CopyAsync(native, on_device_, pageable.data(), kBytes, pr::CopyKind::kHostToDevice);
+    EXPECT_FALSE(pageable_copy.ok());
+    EXPECT_EQ(pr::SubmitRegionViolations(), 8U);
+
+    const auto pinned_copy =
+        pr::CopyAsync(native, on_device_, host_, kBytes, pr::CopyKind::kHostToDevice);
+    EXPECT_TRUE(pinned_copy.ok());
+    EXPECT_EQ(pr::SubmitRegionViolations(), 8U);
   }
+  Finish();
 
   EXPECT_FALSE(pr::InSubmitRegion());
   EXPECT_TRUE(pr::GuardBlockingDriverCall().ok());
-  EXPECT_EQ(pr::SubmitRegionViolations(), 3U);
+  EXPECT_EQ(pr::SubmitRegionViolations(), 8U);
   pr::ResetSubmitRegionViolations();
   EXPECT_EQ(pr::SubmitRegionViolations(), 0U);
 }

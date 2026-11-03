@@ -74,6 +74,7 @@ constexpr EncodingInfo Ggml(Encoding id, std::string_view name, std::uint32_t ty
   return {.id = id,
           .name = name,
           .block_elements = block_elements,
+          .block_bytes = block_bytes,
           .element_bits = 0,
           .quantized = true,
           .floating = false,
@@ -182,6 +183,7 @@ constexpr std::array kEncodings = {
     EncodingInfo{.id = Encoding::kPq2_0,
                  .name = "pq2_0",
                  .block_elements = 128,
+                 .block_bytes = 34,
                  .element_bits = 0,
                  .quantized = true,
                  .floating = false,
@@ -324,7 +326,8 @@ std::optional<Codebook> CodebookOf(Encoding encoding, const EncodingParams& para
   if (static_cast<std::size_t>(encoding) >= kEncodings.size()) return std::nullopt;
   if (encoding == Encoding::kExl3Trellis) {
     if (!IsValidCodebook(params.codebook) || params.k_bits < 1 || params.k_bits > 8 ||
-        (params.half_bit && params.k_bits > 7))
+        (params.half_bit &&
+         (params.codebook != Codebook::kMul1 || params.k_bits < 1 || params.k_bits > 3)))
       return std::nullopt;
     return params.codebook;
   }
@@ -382,12 +385,12 @@ bool EqualsIgnoreCase(std::string_view a, std::string_view b) {
 }  // namespace
 
 std::optional<std::uint32_t> BlockBytes(Encoding encoding) {
-  if (encoding == Encoding::kPq2_0) {
-    return 34U;
-  }
   const EncodingInfo& info = Info(encoding);
   if (info.ggml.has_value()) {
     return info.ggml->block_bytes;
+  }
+  if (info.block_bytes != 0) {
+    return info.block_bytes;
   }
   if (info.parts.empty() && info.block_elements == 1 && info.element_bits != 0 &&
       info.element_bits % 8 == 0) {
@@ -398,8 +401,13 @@ std::optional<std::uint32_t> BlockBytes(Encoding encoding) {
 
 std::optional<BlockStruct> BlockStructOf(Encoding encoding) {
   const EncodingInfo& info = Info(encoding);
-  if (!info.ggml.has_value()) return std::nullopt;
-  return BlockStruct{.elements = info.ggml->block_elements, .bytes = info.ggml->block_bytes};
+  if (info.ggml.has_value()) {
+    return BlockStruct{.elements = info.ggml->block_elements, .bytes = info.ggml->block_bytes};
+  }
+  if (info.block_bytes != 0) {
+    return BlockStruct{.elements = info.block_elements, .bytes = info.block_bytes};
+  }
+  return std::nullopt;
 }
 
 std::optional<Encoding> EncodingByTypeName(std::string_view name) {

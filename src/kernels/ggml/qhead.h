@@ -27,7 +27,7 @@ struct Dsv4QHeadParams {
   float beta_fast = 0;
   float beta_slow = 0;
   std::uint32_t dims = 64;
-  std::uint32_t offset = 448;
+  std::uint32_t offset = UINT32_MAX;
 };
 
 // Shared logical admission: positive head and token counts, even suffix and

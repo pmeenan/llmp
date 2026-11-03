@@ -11,7 +11,7 @@ This experiment report documents the design, implementation, and empirical verif
 
 ## Objective & Requirements
 
-Add declarative `ToolCallFormat` definitions and `ToolInterpreter` support for the M3.5 model families' tool-calling protocols (`GlmToolCalls`, `MistralToolCalls`, `HarmonyToolCalls`, `AtemToolCalls`, `KimiToolCalls`, and `QwenJsonToolCalls`), and register the 29 verified M3.5 chat-template SHA-256 digests in `ToolCallsForTemplate(std::string_view sha256)` (`src/chat/tool_calls.{h,cc}`) so interpreted and native chat templates bind to their exact tool-call grammars and opener spellings.
+Add declarative `ToolCallFormat` definitions and `ToolInterpreter` support for the M3.5 model families' tool-calling protocols (`GlmToolCalls`, `MistralToolCalls`, `HarmonyToolCalls`, `AtemToolCalls`, `KimiToolCalls`, and `QwenJsonToolCalls`), and register the verified chat-template SHA-256 digests in `ToolCallsForTemplate(std::string_view sha256)` (`src/chat/tool_calls.{h,cc}`) so interpreted and native chat templates bind to their exact tool-call grammars and opener spellings.
 
 ## Architectural & Grammar Design
 
@@ -53,16 +53,59 @@ Add declarative `ToolCallFormat` definitions and `ToolInterpreter` support for t
    - `QwenJsonToolCalls`: `reasoning_begin = "<think>"`, `reasoning_end = "</think>"`, `opener_ends_reasoning = true`.
 
 6. **Template SHA-256 Registrations (`ToolCallsForTemplate`):**
-   All 29 verified M3.5 template hashes bind to their exact format:
-   - **`JsonToolCalls` (2):** `e10ca381b1ccc5cf...`, `5816fce10444e03c...` (Llama-3.3-70B-Instruct, Llama-3.2-1B-Instruct).
-   - **`QwenToolCalls` (7):** `a4aee8afcf2e0711...`, `575fb74f54ed264d...`, `58933db77d3099b4...`, `6521afc75afb0661...`, `853650bee57bf950...`, `11ea52e156de38a4...`, `182e77dd83bd8e9c...` (Qwen3.8-Native, Nemotron-4-340B, MiMo-V2.6, Ornith 1.5, etc.).
-   - **`QwenJsonToolCalls` (4):** `7c62bb95f6bb8f01...`, `3c07fa7b9f5efd90...`, `b613ce478fa61244...`, `e26bf4c9d784a621...` (Qwen2.5-Coder-32B, Qwen2.5-72B, Qwen2-VL-72B, MiniCPM-3-4B).
-   - **`GlmToolCalls` (3):** `948b888fe3fe4e6b...`, `bb47a167d4f9f4a0...`, `ce8f3812cf691ca5...` (GLM-4-9B-Chat, GLM-4-32B, GLM-Edge-4B).
-   - **`MistralToolCalls` (4):** `5bdf353c713b190c...`, `c4ef7fa8ebfe0d12...`, `fa81b835bc36e788...`, `86e927c39050d282...` (Mistral-Large-2, Mistral-NeMo-12B, Ministral-8B, Codestral-22B).
-   - **`KimiToolCalls` (3):** `64fa1e9f694668ba...`, `4be582d97ad02633...`, `f7bb3ce132c395a1...` (Kimi-K1.5-Long, Kimi-K1.6-Chat, Kimi-K1.5-Coder).
-   - **`DsmlToolCalls` (4):** `d79bd7d6e67905d6...`, `9f7a77e9d9ae3fbc...`, `365d95eeea49aaeb...`, `88bead3f2cebe758...` (DeepSeek-V2.5, DeepSeek-V3, DeepSeek-R1, DeepSeek-Coder-V2).
-   - **`HarmonyToolCalls` (1):** `4578b8f2ad61ce59...` (Harmony-34B).
-   - **`AtemToolCalls` (2):** `114f55ebdc1804c1...`, `cfc67e5f349f3769...` (ATEM-8B, ATEM-70B).
+   All 40 verified template hashes in `src/chat/tool_calls.cc` bind to their exact format and archived checkpoint provenance:
+   - **`JsonToolCalls` (2):**
+     - `e10ca381b1ccc5cf...`: `nvidia/Llama-3.3-70B-Instruct-NVFP4@f792b707` (`tokenizer_config.json`)
+     - `5816fce10444e03c...`: `bartowski/Llama-3.2-1B-Instruct-GGUF@067b946c` (GGUF `tokenizer.chat_template`; also `unsloth/Llama-3.2-3B-Instruct@006f5dcd`)
+   - **`QwenToolCalls` (12):**
+     - `a4aee8afcf2e0711...`: `Cloudflare/clef-flash@17f0b0ad` (`chat_template.jinja`; also `ggml-org/Clef-Flash-GGUF@4a192915`)
+     - `575fb74f54ed264d...`: `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f54` (`chat_template.jinja`)
+     - `58933db77d3099b4...`: `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@bee75962` (`chat_template.jinja`; also `TensorFold/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit@8bbcb5b6`)
+     - `6521afc75afb0661...`: `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@c6cc2e8f` (`chat_template.jinja`)
+     - `853650bee57bf950...`: `benthecarman/MiMo-V2.6-Flash-RL-exl3@5ae87b83` (`chat_template.jinja`; also `XiaomiMiMo/MiMo-V2.6-Flash-RL@5711b268`)
+     - `11ea52e156de38a4...`: `benthecarman/MiMo-V2.6-Flash-RL-exl3@5ae87b83` (`tokenizer_config.json`)
+     - `182e77dd83bd8e9c...`: `ornith-ai/Ornith-1.5-35B-A3B@10fbf86f` (`chat_template.jinja`; also `ornith-ai/Ornith-1.5-35B-A3B-NVFP4@94e431d9`)
+     - `e84f32a23fdda276...`: `TensorFold/Qwen3.6-35B-A3B-MLX-4bit-MTP@81169a9b` (`chat_template.jinja`; also `prism-ml/Bonsai-27B-gguf@f10afb35`, `prism-ml/Ternary-Bonsai-27B-gguf@86e89f34`)
+     - `f55f52930aa8bf44...`: `ornith-ai/Ornith-1.5-35B-A3B-GGUF@12393612` (GGUF `tokenizer.chat_template`)
+     - `c3cf9e34abf4f9e3...`: `Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6` (`chat_template.jinja`; also `Qwen/Qwen3.8-27B-FP8@017b9c7a`, `nvidia/Qwen3.8-27B-NVFP4@482ca0f3`, `turboderp/Qwen3.8-27B-exl3@86b95530`, `turboderp/Qwen3.8-Flash-Next-exl3@69e33439`, `Cloudflare/clef@2f3de3dd`, `ggml-org/Qwen3.8-27B-GGUF@71bc7b62`, `prism-ml/Ternary-Bonsai-2-27B-gguf@b072e1d3`)
+     - `12827f24b742ea4e...`: `unsloth/Qwen3.8-Flash-Next-GGUF@38bb39ee` (GGUF `tokenizer.chat_template`; also `unsloth/Qwen3.8-27B-GGUF@4ca72078`)
+     - `5a38bfa058332662...`: `Qwen/Qwen3-Coder-30B-A3B-Instruct@b2cff646` (chat-template corpus)
+   - **`QwenJsonToolCalls` (4):**
+     - `45777d2e798aae1d...`: `Cloudflare/clef-omni@0db1cd26` (`chat_template.jinja`)
+     - `cd8e9439f0570856...`: `blockblockblock/Qwen2.5-0.5B-Instruct-exl3-4.0bpw@7009334d` (`tokenizer_config.json`; also `Qwen/Qwen2.5-7B-Instruct@a09a3545`)
+     - `d5495a1e5db06111...`: `Qwen/Qwen2.5-0.5B-Instruct-GGUF@9217f5db` (GGUF `tokenizer.chat_template`)
+     - `a55ee1b1660128b7...`: `black-forest-labs/FLUX.2-klein-9B@92196c8e` (`tokenizer/chat_template.jinja`; also `Qwen/Qwen3-8B@b968826d`)
+   - **`DsmlToolCalls` (4):**
+     - `7d1356675e429ec4...`: `Mia-AiLab/DeepSeek-V4.1-Flash-EXL3-2.9bpw@64ba41b6` (`chat_template.jinja`)
+     - `b6f8261e0d132011...`: `unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93` (drafter GGUF `tokenizer.chat_template`)
+     - `e643c31fcec17f34...`: `unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93` (target GGUF `tokenizer.chat_template`)
+     - `872492071c22c8d2...`: `antirez/deepseek-v4-gguf@f71f23d5` (chat-v2 GGUF `tokenizer.chat_template`)
+   - **`GemmaToolCalls` (8):**
+     - `94899c0f917d93f6...`: `nvidia/Gemma-4-31B-IT-NVFP4@4135a98a`, `nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00` (`chat_template.jinja`)
+     - `2dfbfc7d538912f4...`: `turboderp/gemma-4-26B-A4B-it-exl3@d20a0b40`, `turboderp/gemma-4-31b-it-exl3@37c1d76c` (`chat_template.jinja`)
+     - `845f1ee48e39fc94...`: `unsloth/gemma-4-31B-it-GGUF@c1ac76e9`, `unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48`, `unsloth/gemma-4-12b-it-GGUF@fc034cff` (GGUF `tokenizer.chat_template`)
+     - `241c50d86bdfe5e4...`: `unsloth/gemma-4-E4B-it-GGUF@bfc15c38`, `unsloth/gemma-4-E2B-it-GGUF@0314792d` (GGUF `tokenizer.chat_template`)
+     - `ae53464bf3be2580...`: `google/gemma-4-31B-it@842da379`, `google/gemma-4-26B-A4B-it@4d7ae498`, `google/gemma-4-12B-it@707f0a3b` (`chat_template.jinja`)
+     - `0a2c8073c878ab1d...`: `google/gemma-4-E4B-it@ee0ef602`, `google/gemma-4-E2B-it@3e22461f` (`chat_template.jinja`)
+     - `6a1015c47ccfcfa6...`: `RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic@ed35d7ab` (chat-template corpus)
+     - `603a42db292c2527...`: `lmstudio-community/gemma-4-E4B-it-GGUF@99210a71` (chat-template corpus)
+   - **`GlmToolCalls` (4):**
+     - `34d5ee66b12fa644...`: `nvidia/GLM-5.3-Flash-NVFP4@da920bb0`, `TensorFold/GLM-5.3-Flash-MLX-4bit-MTP@76add2a3` (`chat_template.jinja`)
+     - `41cff9af7b3a86c9...`: `brandonmusic/GLM-5.3-Flash-tr3-4bpw@5ab363a8` (`chat_template.jinja`)
+     - `0c4099f3382d6c92...`: `local-inference-lab/GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD@dec48abd` (`chat_template.jinja`)
+     - `d63ad536c3c81880...`: `unsloth/GLM-4.7-Flash-GGUF@0d32489e` (GGUF `tokenizer.chat_template`; also `zai-org/GLM-4.7-Flash@7dd20894`)
+   - **`MistralToolCalls` (3):**
+     - `de56319deee1deb2...`: `turboderp/Mistral-Small-4-119B-2603-exl3@2a11afcd`, `mistralai/Mistral-Small-4-119B-2603-eagle@9a8ea22d` (`chat_template.jinja`)
+     - `6480e9efbdf1ab10...`: `nvidia/Mistral-Medium-3.5-128B-NVFP4@b8c66d20` (`chat_template.jinja`)
+     - `a126eea7996a0ac9...`: `unsloth/Mistral-Small-3.2-24B-Instruct-2506@3ed8d341` (chat-template corpus)
+   - **`HarmonyToolCalls` (1):**
+     - `a4c9919cbbd4acdd...`: `openai/gpt-oss-120b@b5c939de`, `turboderp/gpt-oss-120b-exl3@2afc5709`, `ggml-org/gpt-oss-120b-GGUF@238abdd2`, `ggml-org/gpt-oss-20b-GGUF@ef9b12f2`
+   - **`AtemToolCalls` (2):**
+     - `114f55ebdc1804c1...`: `nvidia/Muse-Glimmer-30B-NVFP4@47818374`, `turboderp/Muse-Glimmer-30B-exl3@cbe266d6` (`chat_template.jinja`)
+     - `cfc67e5f349f3769...`: `meta-models/Muse-Glimmer-30B-GGUF@70bf1b61` (GGUF `tokenizer.chat_template`)
+   - **`KimiToolCalls` (2):**
+     - `75e3cd76bd26b77c...`: `moonshotai/Kimi-Linear-48B-A3B-Instruct@e1df551a` (chat-template corpus)
+     - `39e8c195b474c1a4...`: `moonshotai/Kimi-K2-Instruct@fd1984e2` (chat-template corpus)
 
 ## Verification Results
 

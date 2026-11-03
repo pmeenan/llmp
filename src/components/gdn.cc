@@ -228,13 +228,30 @@ model::StateContract State(const Instance& in) {
                   Fixed("recurrent", model::StateKind::kRecurrent, d.d * d.d * d.hv * 4)}};
 }
 
-// By heads: the value heads' rows of every product with their key heads
-// (whole key-head groups), the output product by its columns, the
-// recurrent state by its value heads; the partial sums reduce after the
-// output product. The convolution's channels (q, k and v together) do not
-// split by contiguous rows, so no split is declared until a component
-// takes its channels apart (the partitioner then runs it whole).
-constexpr std::array<SplitOption, 0> kSplits{};
+// By heads: the value heads' rows of the gate/beta/alpha products (whole
+// key-head groups), the output product by its columns; the partial sums
+// reduce after the output product. The fused qkv product and convolution
+// channels remain replicated across the group.
+constexpr std::array kHeadRoles{
+    RoleSplit{.role = kQkv, .dim = 0xFF},      RoleSplit{.role = kGate, .dim = 1},
+    RoleSplit{.role = kBeta, .dim = 1},        RoleSplit{.role = kAlpha, .dim = 1},
+    RoleSplit{.role = kDtBias, .dim = 0},      RoleSplit{.role = kA, .dim = 0},
+    RoleSplit{.role = kConv, .dim = 0xFF},     RoleSplit{.role = kNorm, .dim = 0xFF},
+    RoleSplit{.role = kOutput, .dim = 0},      RoleSplit{.role = kInputNorm, .dim = 0xFF},
+    RoleSplit{.role = kPostNorm, .dim = 0xFF},
+};
+constexpr std::uint32_t kState = 1;
+constexpr std::array kHeadState{StateSplit{.tensor = kState, .dim = 2}};
+std::uint32_t KeyHeadUnits(const Instance& in) {
+  return static_cast<std::uint32_t>(in.params.Int("k_heads"));
+}
+std::uint64_t StreamBytes(const SplitStep& s) { return s.instance->stage.width * s.rows * 4; }
+constexpr std::array kSplits{SplitOption{.kind = SplitKind::kHeads,
+                                         .collective = ir::Op::kAllReduce,
+                                         .units = KeyHeadUnits,
+                                         .bytes_per_step = StreamBytes,
+                                         .weights = kHeadRoles,
+                                         .state = kHeadState}};
 
 std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   ir::Builder& b = f.b;

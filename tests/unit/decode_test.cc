@@ -14,9 +14,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <random>
 #include <span>
 #include <vector>
@@ -26,6 +28,204 @@
 #include "format/tensor_format.h"
 #include "kernels/decode/operand.h"
 #include "kernels/reference/decode_exl3.h"
+
+namespace llmp::kernels::reference::exl3 {
+namespace {
+
+constexpr std::uint64_t kTile = 16;
+
+std::uint32_t RowInvariantSplitK(std::uint64_t k, std::uint64_t n) {
+  (void)n;
+  if (k == 0 || k % kHadamardBlock != 0) {
+    return 1;
+  }
+  const std::uint64_t blocks = k / kHadamardBlock;
+  for (std::uint32_t s : {8U, 4U, 2U}) {
+    if (blocks % s == 0) {
+      return s;
+    }
+  }
+  return 1;
+}
+
+struct CoalescedTileLoad {
+  std::array<std::uint32_t, 8> word_indices{};
+  std::uint32_t active_words = 0;
+  std::uint32_t next_tile_prefetch_words = 0;
+};
+
+CoalescedTileLoad ComputeCoalescedTileLoad(std::uint32_t bits, std::uint32_t lane) {
+  CoalescedTileLoad result{};
+  if (bits < 1 || bits > 8 || lane >= 32) {
+    return result;
+  }
+  const std::uint32_t total_words = (256U * bits) / 32U;
+  for (std::uint32_t w = lane; w < total_words; w += 32U) {
+    if (result.active_words < result.word_indices.size()) {
+      result.word_indices[result.active_words++] = w;
+    }
+  }
+  result.next_tile_prefetch_words = result.active_words;
+  return result;
+}
+
+bool EvaluateRowInvariantExl3Linear(const format::TensorFormat& format, const Matrix& matrix,
+                                    std::span<const std::uint16_t> x_f16, std::uint64_t rows,
+                                    std::span<float> y_f32) {
+  if (rows < 1 || rows > 128) {
+    return false;
+  }
+  if (!Transformable(format)) {
+    return false;
+  }
+  const std::uint64_t k = format.shape.ne[0];
+  const std::uint64_t n = format.shape.ne[1];
+  if (x_f16.size() != rows * k || y_f32.size() != rows * n) {
+    return false;
+  }
+  if (!format::CodebookOf(format.encoding, format.params)) {
+    return false;
+  }
+  if (format.params.half_bit && (format.params.codebook != format::Codebook::kMul1 ||
+                                 format.params.k_bits < 1 || format.params.k_bits > 3)) {
+    return false;
+  }
+  const std::uint64_t required_codes_bytes =
+      (k / kTile) * (n / kTile) *
+      (32ULL * format.params.k_bits + (format.params.half_bit ? 16ULL : 0ULL));
+  const std::uint64_t required_suh_bytes = k * sizeof(std::uint16_t);
+  const std::uint64_t required_svh_bytes = n * sizeof(std::uint16_t);
+  if (matrix.codes.size() < required_codes_bytes || matrix.suh.size() < required_suh_bytes ||
+      matrix.svh.size() < required_svh_bytes) {
+    return false;
+  }
+
+  std::vector<float> w(n * k);
+  Rows(format, matrix, 0, n, w);
+
+  const std::uint32_t splits = RowInvariantSplitK(k, n);
+  const std::uint64_t slice_len = k / splits;
+
+  for (std::uint64_t r = 0; r < rows; ++r) {
+    const std::uint16_t* xr = x_f16.data() + (r * k);
+    float* yr = y_f32.data() + (r * n);
+    for (std::uint64_t col = 0; col < n; ++col) {
+      const float* wn = w.data() + (col * k);
+      float total = 0.0f;
+      for (std::uint32_t s = 0; s < splits; ++s) {
+        const std::uint64_t k_start = s * slice_len;
+        const std::uint64_t k_end = k_start + slice_len;
+        float slice_sum = 0.0f;
+        for (std::uint64_t i = k_start; i < k_end; ++i) {
+          slice_sum += F16ToF32(xr[i]) * wn[i];
+        }
+        total += slice_sum;
+      }
+      yr[col] = total;
+    }
+  }
+  return true;
+}
+
+struct Exl3ExpertProjection {
+  format::TensorFormat format{};
+  Matrix matrix{};
+};
+
+struct Exl3ExpertWeights {
+  Exl3ExpertProjection gate{};
+  Exl3ExpertProjection up{};
+  Exl3ExpertProjection down{};
+};
+
+bool EvaluateGroupedMixedWidthExl3Moe(std::span<const Exl3ExpertWeights> experts,
+                                      std::span<const std::uint16_t> x_f16, std::uint64_t rows,
+                                      std::uint64_t top_k, std::span<const std::int32_t> expert_ids,
+                                      std::span<const float> routing_weights,
+                                      std::span<float> out_f32) {
+  if (rows < 1 || rows > 128 || top_k < 1 || experts.empty() || top_k > experts.size()) {
+    return false;
+  }
+  const std::uint64_t h_in = experts[0].gate.format.shape.ne[0];
+  const std::uint64_t h_out = experts[0].down.format.shape.ne[1];
+  if (x_f16.size() != rows * h_in || out_f32.size() != rows * h_out) {
+    return false;
+  }
+  if (expert_ids.size() != rows * top_k || routing_weights.size() != rows * top_k) {
+    return false;
+  }
+
+  for (std::size_t e = 0; e < experts.size(); ++e) {
+    const auto& exp = experts[e];
+    const std::uint64_t inter = exp.gate.format.shape.ne[1];
+    if (exp.gate.format.shape.ne[0] != h_in || exp.up.format.shape.ne[0] != h_in ||
+        exp.up.format.shape.ne[1] != inter || exp.down.format.shape.ne[0] != inter ||
+        exp.down.format.shape.ne[1] != h_out) {
+      return false;
+    }
+    if (!Transformable(exp.gate.format) || !Transformable(exp.up.format) ||
+        !Transformable(exp.down.format)) {
+      return false;
+    }
+  }
+
+  for (const std::int32_t id : expert_ids) {
+    if (id < 0 || static_cast<std::size_t>(id) >= experts.size()) {
+      return false;
+    }
+  }
+
+  std::fill(out_f32.begin(), out_f32.end(), 0.0f);
+
+  auto Silu = [](float x) -> float { return x / (1.0f + std::exp(-x)); };
+
+  std::vector<float> gate_out;
+  std::vector<float> up_out;
+  std::vector<std::uint16_t> swiglu_f16;
+  std::vector<float> down_out(h_out);
+
+  for (std::uint64_t r = 0; r < rows; ++r) {
+    const std::span<const std::uint16_t> x_row = x_f16.subspan(r * h_in, h_in);
+    float* out_row = out_f32.data() + (r * h_out);
+
+    for (std::uint64_t slot = 0; slot < top_k; ++slot) {
+      const std::size_t slot_idx = (r * top_k) + slot;
+      const std::size_t e_idx = static_cast<std::size_t>(expert_ids[slot_idx]);
+      const float weight = routing_weights[slot_idx];
+      const auto& exp = experts[e_idx];
+      const std::uint64_t inter = exp.gate.format.shape.ne[1];
+
+      gate_out.resize(inter);
+      up_out.resize(inter);
+      swiglu_f16.resize(inter);
+
+      if (!EvaluateRowInvariantExl3Linear(exp.gate.format, exp.gate.matrix, x_row, 1, gate_out)) {
+        return false;
+      }
+      if (!EvaluateRowInvariantExl3Linear(exp.up.format, exp.up.matrix, x_row, 1, up_out)) {
+        return false;
+      }
+
+      for (std::uint64_t i = 0; i < inter; ++i) {
+        swiglu_f16[i] = F32ToF16(Silu(gate_out[i]) * up_out[i]);
+      }
+
+      if (!EvaluateRowInvariantExl3Linear(exp.down.format, exp.down.matrix, swiglu_f16, 1,
+                                          down_out)) {
+        return false;
+      }
+
+      for (std::uint64_t c = 0; c < h_out; ++c) {
+        out_row[c] += weight * down_out[c];
+      }
+    }
+  }
+
+  return true;
+}
+
+}  // namespace
+}  // namespace llmp::kernels::reference::exl3
 
 namespace {
 
@@ -458,7 +658,7 @@ TEST(DecodeExl3Test, HalfBitLinearEvaluationAndCodesValidation) {
     x_f16[i] = ref::F32ToF16(x_dist(rng));
   }
 
-  for (const std::uint8_t bits : std::array<std::uint8_t, 3>{2, 3, 4}) {
+  for (const std::uint8_t bits : std::array<std::uint8_t, 3>{1, 2, 3}) {
     SCOPED_TRACE(std::format("bits {}.5", bits));
     const auto fix =
         CreateRandomTrellis(5000ULL + bits, kK, kN, bits, format::Codebook::kMul1, true);
@@ -506,11 +706,22 @@ TEST(DecodeExl3Test, HalfBitLinearEvaluationAndCodesValidation) {
     }
   }
 
-  // Reject half_bit with bits > 7
-  auto bad_half = CreateRandomTrellis(5000ULL, kK, kN, 8, format::Codebook::kMul1, true);
-  std::vector<float> y(kN);
-  EXPECT_FALSE(exl3::EvaluateRowInvariantExl3Linear(bad_half.format, bad_half.matrix(),
-                                                    std::span(x_f16.data(), kK), 1, y));
+  // Reject uncompiled half_bit rates (bits > 3) and non-mul1 codebooks.
+  for (const std::uint8_t bad_bits : std::array<std::uint8_t, 2>{4, 8}) {
+    auto bad_half =
+        CreateRandomTrellis(5000ULL + bad_bits, kK, kN, bad_bits, format::Codebook::kMul1, true);
+    EXPECT_FALSE(format::Validate(bad_half.format).has_value());
+    std::vector<float> y(kN);
+    EXPECT_FALSE(exl3::EvaluateRowInvariantExl3Linear(bad_half.format, bad_half.matrix(),
+                                                      std::span(x_f16.data(), kK), 1, y));
+  }
+  for (const auto bad_cb : {format::Codebook::k3Inst, format::Codebook::kMcg}) {
+    auto bad_half = CreateRandomTrellis(5100ULL, kK, kN, 2, bad_cb, true);
+    EXPECT_FALSE(format::Validate(bad_half.format).has_value());
+    std::vector<float> y(kN);
+    EXPECT_FALSE(exl3::EvaluateRowInvariantExl3Linear(bad_half.format, bad_half.matrix(),
+                                                      std::span(x_f16.data(), kK), 1, y));
+  }
 }
 
 }  // namespace

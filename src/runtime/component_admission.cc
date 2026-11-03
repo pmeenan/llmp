@@ -490,6 +490,13 @@ PreparedDrafterComposition::Make(const artifact::Artifact& target,
       if (auto configured = spec::ConfigureComposedDraftVocabulary(out->model_, width); !configured)
         return Refused(configured.error());
     }
+    if (std::holds_alternative<spec::BlockDraft>(drafting) &&
+        std::ranges::any_of(admitted.source.tensors, [](const auto& t) {
+          return t.name == "conf_proj.weight" && t.part == format::PartRole::kData && !t.experts;
+        })) {
+      if (auto configured = spec::ConfigureComposedConfidenceHead(out->model_); !configured)
+        return Refused(configured.error());
+    }
     if (auto valid = CheckComposedAdmission(out->model_, target_source, admitted.source); !valid)
       return Refused(valid.error());
   }

@@ -898,8 +898,9 @@ std::expected<ImageGenerationRequest, std::string> ReadImageInput(
   request.noise.resize(elements);
   if (input.noise_buffer) {
     std::memcpy(request.noise.data(), noise_buffer.data(), noise_buffer.size());
-  } else if (!input.noise.empty() || (!owner->noise.empty() && width == 1024 && height == 1024 &&
-                                      !input.seed.has_value())) {
+  } else if (!input.noise.empty() || (!owner->noise.empty() && !input.seed.has_value() &&
+                                      width == owner->settings.image_size.value &&
+                                      height == owner->settings.image_size.value)) {
     const auto& noise_path = input.noise.empty() ? owner->noise : input.noise;
     auto noise = platform::ReadSmallFile(noise_path, elements * sizeof(std::uint16_t));
     if (!noise || noise->size() != elements * sizeof(std::uint16_t))

@@ -232,6 +232,8 @@ struct Usage {
 // ---------------------------------------------------------------- Jev / SystemOne decision API
 // (D-101)
 
+inline constexpr std::size_t kMaxSystemOneOptions = 128;
+
 enum class SystemOneQuestionType : std::uint8_t { kNoul, kChoice, kScore };
 
 struct SystemOneQuestion {
@@ -405,6 +407,7 @@ class VideoJobStore {
  public:
   using ApiError = Error;
   static constexpr std::int64_t kRetentionSeconds = 3600;
+  static constexpr std::size_t kDefaultMaxStoredJobs = 256;
   struct FundedContent {
     std::vector<std::byte> body;
     MemoryCharge charge;
@@ -421,9 +424,22 @@ class VideoJobStore {
     std::byte operator[](std::size_t i) const noexcept { return data()[i]; }
   };
 
+  explicit VideoJobStore(std::size_t max_stored_jobs = kDefaultMaxStoredJobs,
+                         std::int64_t retention_seconds = kRetentionSeconds)
+      : max_stored_jobs_(max_stored_jobs),
+        retention_seconds_(retention_seconds > 0 ? retention_seconds : kRetentionSeconds) {}
+  ~VideoJobStore();
+  VideoJobStore(const VideoJobStore&) = delete;
+  VideoJobStore& operator=(const VideoJobStore&) = delete;
+
+  void set_max_stored_jobs(std::size_t max_jobs);
+  std::size_t max_stored_jobs() const noexcept;
+  void set_retention_seconds(std::int64_t retention_seconds) noexcept;
+  std::int64_t retention_seconds() const noexcept;
+  std::size_t size() const noexcept;
+
   std::expected<VideoJobStatus, Error> CreateJob(VideoJobRequest req, std::int64_t now_epoch_s,
-                                                 std::int64_t ttl_s = kRetentionSeconds,
-                                                 MemoryCharge charge = {});
+                                                 std::int64_t ttl_s = 0, MemoryCharge charge = {});
   bool StartJob(std::string_view job_id, std::int64_t now_epoch_s);
   bool CompleteJob(std::string_view job_id, std::vector<std::byte> mp4_bytes,
                    std::int64_t now_epoch_s, RequestMemory* memory = nullptr);
@@ -432,7 +448,6 @@ class VideoJobStore {
   std::optional<VideoJobStatus> GetJob(std::string_view job_id, std::int64_t now_epoch_s);
   std::shared_ptr<const VideoJobRequest> GetJobRequest(std::string_view job_id) const;
   std::optional<FundedContent> GetContent(std::string_view job_id, std::int64_t now_epoch_s);
-  std::optional<FundedContent> TakeJobContent(std::string_view job_id, std::int64_t now_epoch_s);
   bool DeleteJob(std::string_view job_id);
   std::size_t PruneExpired(std::int64_t now_epoch_s);
 
@@ -454,6 +469,8 @@ class VideoJobStore {
   mutable std::mutex mutex_;
   std::unordered_map<std::string, Entry> jobs_;
   std::uint64_t next_id_ = 1;
+  std::size_t max_stored_jobs_ = kDefaultMaxStoredJobs;
+  std::int64_t retention_seconds_ = kRetentionSeconds;
 };
 
 std::string Base64Encode(std::span<const std::uint8_t> data);
@@ -694,6 +711,9 @@ struct ModelInfo {
   bool speech = false;         // true: a speech synthesis pipeline
   bool transcription = false;  // true: an audio transcription pipeline
   bool video = false;          // true: a video generation pipeline
+  bool vision = false;         // true: multimodal vision input supported
+  bool tools = true;           // true: tool calling supported on chat route
+  bool thinking = false;       // true: reasoning/thinking supported on chat route
 };
 std::string ModelJson(const ModelInfo& model, std::int64_t created);
 std::string ModelsJson(const std::vector<ModelInfo>& models, std::int64_t created);

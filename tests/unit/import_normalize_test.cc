@@ -33,6 +33,7 @@
 #include "import/readers/gguf.h"
 #include "import/readers/mlx.h"
 #include "import/readers/safetensors.h"
+#include "import/sampling_defaults.h"
 #include "import_fixtures.h"
 #include "import_target_fixture.h"
 #include "model/state_contract.h"
@@ -3051,6 +3052,40 @@ TEST(ImportNormalizeTest, NormalizationBoundChargesDraftHeadRowsAndEnforcesTenso
   EXPECT_GT(head_bound->metadata_bytes, base_bound->metadata_bytes);
   EXPECT_GT(head_bound->work_units, base_bound->work_units);
   EXPECT_FALSE(nd::Bound(input, *mapping, {.draft_head_rows = kMaxTensors}));
+}
+
+TEST(ImportNormalizeTest, ErrorDetailPreservesBoundedContextAndCardDefaultsDropConflicts) {
+  // 1. G11: ErrorDetail is <= 64 bytes and included in Error::ToString()
+  static_assert(sizeof(Error) <= 64);
+  Error err{
+      .rule = Rule::kConfig,
+      .reason = "checkpoint metadata cannot synthesize the mapping's ModelSpec",
+      .detail = ErrorDetail("missing required key: hidden_size"),
+  };
+  EXPECT_EQ(err.detail.view(), "missing required key: hidden_size");
+  EXPECT_NE(err.ToString().find("missing required key: hidden_size"), std::string::npos);
+
+  // 2. G15: ParseModelCardSamplingDefaults scans entire document and drops conflicting keys
+  {
+    const auto card = ParseModelCardSamplingDefaults(
+        "temperature: 0.7\n"
+        "top_p: 0.9\n"
+        "top_k: 40\n"
+        "min_p: 0.05\n"
+        "do_sample: true\n"
+        "For coding tasks use temperature: 0.2 and top_k: 40.\n");
+    // temperature conflicted (0.7 vs 0.2) -> dropped
+    EXPECT_FALSE(card.temperature.has_value());
+    // top_p, top_k (both 40), min_p, do_sample had no conflicts -> kept
+    ASSERT_TRUE(card.top_p.has_value());
+    EXPECT_NEAR(*card.top_p, 0.9, 1e-6);
+    ASSERT_TRUE(card.top_k.has_value());
+    EXPECT_EQ(*card.top_k, 40);
+    ASSERT_TRUE(card.min_p.has_value());
+    EXPECT_NEAR(*card.min_p, 0.05, 1e-6);
+    ASSERT_TRUE(card.do_sample.has_value());
+    EXPECT_TRUE(*card.do_sample);
+  }
 }
 
 }  // namespace

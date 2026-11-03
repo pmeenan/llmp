@@ -854,10 +854,12 @@ context = 512
 prefill_chunk = 4096
 prefill_floor_tok_s = 250
 decode_floor_tok_s = 1
+min_draft_confidence = 0.25
 [models.b]
 artifact = "{1}"
 )",
                                                std::string(64, 'a'), std::string(64, 'b')));
+  EXPECT_EQ(config.models[0].Real("min_draft_confidence"), 0.25);
   ASSERT_THAT(config.models, SizeIs(2));
   EXPECT_EQ(config.models[0].Integer("context"), llmp::config::kMinContext);
   EXPECT_EQ(config.models[0].Integer("prefill_chunk"), 4096);

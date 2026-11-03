@@ -54,7 +54,6 @@ bool IsStandaloneAttributionHeader(std::string_view text) {
 
 std::expected<std::shared_ptr<const ToolOptions>, Error> ParseAnthropicTools(
     const json::Value& root, Ignored& ignored, RequestMemory* memory, MemoryCharge& charge) {
-  (void)charge;
   auto tools = root.find("tools");
   auto tool_choice = root.find("tool_choice");
   const auto present = [](const std::optional<json::Value>& v) { return v && !v->is_null(); };
@@ -65,6 +64,10 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseAnthropicTools(
   if (present(tools)) {
     if (!tools->is_array()) {
       return Bad("tools must be an array", "tools");
+    }
+    const std::uint64_t vec_bytes = tools->size() * sizeof(chat::ToolDefinition);
+    if (memory != nullptr && !charge.Add(*memory, vec_bytes)) {
+      return std::unexpected(MemoryRefusal(*memory, vec_bytes, "tool definitions"));
     }
     definitions.reserve(tools->size());
     for (std::size_t i = 0; i < tools->size(); ++i) {
@@ -85,14 +88,23 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseAnthropicTools(
       if (!schema || !schema->is_object()) {
         return Bad(where + ".input_schema must be an object", "tools");
       }
+      auto desc = item.find("description");
+      const std::uint64_t str_bytes =
+          name->string().size() + (desc && desc->is_string() ? desc->string().size() : 0);
+      if (memory != nullptr && !charge.Add(*memory, str_bytes)) {
+        return std::unexpected(MemoryRefusal(*memory, str_bytes, "tool definitions"));
+      }
       chat::ToolDefinition def;
       def.name = std::string(name->string());
-      auto desc = item.find("description");
       if (desc && desc->is_string()) {
         def.description = std::string(desc->string());
       }
       def.parameters_json.clear();
       AppendJson(*schema, def.parameters_json);
+      if (memory != nullptr && !charge.Add(*memory, def.parameters_json.capacity())) {
+        return std::unexpected(
+            MemoryRefusal(*memory, def.parameters_json.capacity(), "tool definitions"));
+      }
 
       def.function_json = "{\"name\":";
       json::AppendQuoted(def.name, def.function_json);
@@ -103,6 +115,10 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseAnthropicTools(
       def.function_json += ",\"parameters\":";
       def.function_json += def.parameters_json;
       def.function_json += "}";
+      if (memory != nullptr && !charge.Add(*memory, def.function_json.capacity())) {
+        return std::unexpected(
+            MemoryRefusal(*memory, def.function_json.capacity(), "tool definitions"));
+      }
 
       for (std::size_t k = 0; k < item.size(); ++k) {
         const std::string_view kkey = item.key(k);
@@ -115,7 +131,8 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseAnthropicTools(
     }
   }
 
-  chat::ToolChoice choice{.kind = chat::ToolChoiceKind::kAuto, .name = {}};
+  chat::ToolChoice choice{
+      definitions.empty() ? chat::ToolChoiceKind::kNone : chat::ToolChoiceKind::kAuto, {}};
   bool parallel_calls = true;
   if (present(tool_choice)) {
     if (!tool_choice->is_object()) {
@@ -153,6 +170,9 @@ std::expected<std::shared_ptr<const ToolOptions>, Error> ParseAnthropicTools(
         ignored.Add("tool_choice.", kkey);
       }
     }
+  }
+  if (definitions.empty() && choice.kind == chat::ToolChoiceKind::kAuto) {
+    choice.kind = chat::ToolChoiceKind::kNone;
   }
 
   const auto bound = chat::ToolRequestBytes(definitions);
@@ -562,6 +582,7 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
             return Bad("thinking.budget_tokens must be a positive integer", "thinking");
           }
           request.thinking_budget_tokens = static_cast<std::uint32_t>(*bval);
+          ignored.Add("thinking.", "budget_tokens");
         }
       } else {
         return Bad(std::format("unsupported thinking.type '{}'", ttype), "thinking");
@@ -613,6 +634,12 @@ std::expected<ChatRequest, Error> ParseMessagesRequest(std::string_view body, Re
         if (okey == "effort") {
           if (!oval.is_string() || oval.string().empty()) {
             return Bad("output_config.effort must be a nonempty string", "output_config");
+          }
+          if (!chat::IsValidReasoningEffort(oval.string())) {
+            return Bad(std::format("output_config.effort '{}' is not supported; expected one of "
+                                   "none, minimal, low, medium, high, xhigh, max",
+                                   oval.string()),
+                       "output_config");
           }
           request.reasoning_effort = std::string(oval.string());
         } else {

@@ -338,8 +338,11 @@ std::expected<File, Error> Interpret(const gg::Header& header, std::uint64_t siz
     }
     if (offsets_valid) {
       std::ranges::stable_sort(order, {}, &OffsetEntry::start);
+      const format::BlockStruct q2_block = *format::BlockStructOf(format::Encoding::kQ2_0);
+      const format::BlockStruct pq2_block = *format::BlockStructOf(format::Encoding::kPq2_0);
       bool saw_q2 = false;
       bool saw_pq2 = false;
+      std::optional<std::size_t> ambiguous_tensor;
       for (std::size_t pos = 0; pos < order.size(); ++pos) {
         const std::size_t i = order[pos].index;
         const gg::TensorInfo& info = header.tensors[i];
@@ -347,7 +350,7 @@ std::expected<File, Error> Interpret(const gg::Header& header, std::uint64_t siz
           continue;
         }
         const std::uint64_t k = info.ne[0];
-        if (k % 64 != 0) {
+        if (k % q2_block.elements != 0) {
           break;
         }
         std::uint64_t rows = 1;
@@ -356,24 +359,30 @@ std::expected<File, Error> Interpret(const gg::Header& header, std::uint64_t siz
           overflow = overflow || __builtin_mul_overflow(rows, info.ne[d], &rows);
         }
         std::uint64_t q2_bytes = 0;
-        overflow = overflow || __builtin_mul_overflow(k / 64, std::uint64_t{18}, &q2_bytes) ||
+        overflow = overflow ||
+                   __builtin_mul_overflow(k / q2_block.elements,
+                                          static_cast<std::uint64_t>(q2_block.bytes), &q2_bytes) ||
                    __builtin_mul_overflow(q2_bytes, rows, &q2_bytes);
         std::uint64_t pq2_bytes = 0;
-        if (k % 128 == 0) {
-          overflow = overflow || __builtin_mul_overflow(k / 128, std::uint64_t{34}, &pq2_bytes) ||
-                     __builtin_mul_overflow(pq2_bytes, rows, &pq2_bytes);
+        if (k % pq2_block.elements == 0) {
+          overflow =
+              overflow ||
+              __builtin_mul_overflow(k / pq2_block.elements,
+                                     static_cast<std::uint64_t>(pq2_block.bytes), &pq2_bytes) ||
+              __builtin_mul_overflow(pq2_bytes, rows, &pq2_bytes);
         }
         if (overflow) {
           break;
         }
         const std::uint64_t start = order[pos].start;
         const std::uint64_t limit = (pos + 1 < order.size()) ? order[pos + 1].start : size;
-        const std::uint64_t min_bytes = (k % 128 == 0) ? pq2_bytes : q2_bytes;
+        const std::uint64_t min_bytes = (k % pq2_block.elements == 0) ? pq2_bytes : q2_bytes;
         const auto min_end = Add(start, min_bytes);
         if (!min_end || *min_end > limit) {
           // Truncated or overlapping tensor: let the main loop report kContainer/kBounds.
           saw_q2 = false;
           saw_pq2 = false;
+          ambiguous_tensor.reset();
           break;
         }
         const auto q2_end = Add(start, q2_bytes);
@@ -381,23 +390,43 @@ std::expected<File, Error> Interpret(const gg::Header& header, std::uint64_t siz
         const bool matches_q2 = q2_end && *q2_end <= limit &&
                                 (limit == *q2_end || (q2_aligned && limit == *q2_aligned));
         bool matches_pq2 = false;
-        if (k % 128 == 0) {
-          const auto pq2_end = Add(start, pq2_bytes);
+        std::optional<std::uint64_t> pq2_end;
+        if (k % pq2_block.elements == 0) {
+          pq2_end = Add(start, pq2_bytes);
           const auto pq2_aligned = pq2_end ? AlignUp(*pq2_end, alignment) : std::nullopt;
           matches_pq2 = pq2_end && *pq2_end <= limit &&
                         (limit == *pq2_end || (pq2_aligned && limit == *pq2_aligned));
         }
-        if (matches_q2 == matches_pq2) {
+        if (matches_q2 && !matches_pq2) {
+          saw_q2 = true;
+        } else if (matches_pq2 && !matches_q2) {
+          saw_pq2 = true;
+        } else if (matches_q2 && matches_pq2) {
+          if (!ambiguous_tensor) {
+            ambiguous_tensor = i;
+          }
+        } else if (pos + 1 == order.size()) {
+          if (k % pq2_block.elements == 0 && pq2_end && *pq2_end <= limit &&
+              (!q2_end || *q2_end > limit)) {
+            saw_pq2 = true;
+          } else if (k % pq2_block.elements != 0 && q2_end && *q2_end <= limit) {
+            saw_q2 = true;
+          } else if (!ambiguous_tensor) {
+            ambiguous_tensor = i;
+          }
+        } else {
           return Fail(Rule::kQuantization, "ambiguous GGUF Q2_0 / PQ2_0 tensor byte span", file,
                       ItemKind::kTensor, i);
         }
-        saw_q2 = saw_q2 || matches_q2;
-        saw_pq2 = saw_pq2 || matches_pq2;
         if (saw_q2 && saw_pq2) {
           return Fail(Rule::kQuantization,
                       "mixed GGUF Q2_0 and PQ2_0 tensor byte spans in one file", file,
                       ItemKind::kTensor, i);
         }
+      }
+      if (!saw_q2 && !saw_pq2 && ambiguous_tensor.has_value()) {
+        return Fail(Rule::kQuantization, "ambiguous GGUF Q2_0 / PQ2_0 tensor byte span", file,
+                    ItemKind::kTensor, *ambiguous_tensor);
       }
       if (saw_pq2 && !saw_q2) {
         type_42_encoding = format::Encoding::kPq2_0;

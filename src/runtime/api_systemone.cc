@@ -228,8 +228,10 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
       }
       if (!options_node && criteria_node && criteria_node->is_object()) {
         const std::size_t num_opts = criteria_node->size();
-        if (num_opts < 2 || num_opts > 255) {
-          return Bad("choice options must have between 2 and 255 elements", "criteria");
+        if (num_opts < 2 || num_opts > kMaxSystemOneOptions) {
+          return Bad(std::format("choice options must have between 2 and {} elements",
+                                 kMaxSystemOneOptions),
+                     "criteria");
         }
         std::set<std::string> seen_opts;
         for (std::size_t opt_idx = 0; opt_idx < num_opts; ++opt_idx) {
@@ -255,8 +257,10 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
           return Bad("choice question requires an options array or criteria object", "options");
         }
         const std::size_t num_opts = arr_node->size();
-        if (num_opts < 2 || num_opts > 255) {
-          return Bad("choice options must have between 2 and 255 elements", "options");
+        if (num_opts < 2 || num_opts > kMaxSystemOneOptions) {
+          return Bad(std::format("choice options must have between 2 and {} elements",
+                                 kMaxSystemOneOptions),
+                     "options");
         }
         std::set<std::string> seen_opts;
         for (std::size_t opt_idx = 0; opt_idx < num_opts; ++opt_idx) {

@@ -496,7 +496,8 @@ bool AcceptsRouted(const execution::CapabilityQuery& query) {
   const auto* ids = operand(2);
   const auto* y = operand(execution::kOutputOperand);
   if (!w || (w->memory && (w->memory->is_view || w->memory->view_offset != 0)) ||
-      (w->params.half_bit && (w->params.k_bits < 1 || w->params.k_bits > 7)) ||
+      (w->params.half_bit && (w->params.codebook != format::Codebook::kMul1 ||
+                              w->params.k_bits < 1 || w->params.k_bits > 3)) ||
       !RateCompiled(w->params.codebook, w->params.k_bits, w->params.half_bit)) {
     return false;
   }
@@ -701,12 +702,13 @@ class Source final : public kernels::SelectedSource {
                                              .max_arch = defaults_   ? defaults_->arch
                                                          : capacity_ ? capacity_->arch
                                                                      : 121U},
-                                  .row_invariant = false,
+                                  .row_invariant = true,
                                   .capturable = false,
                                   .priority = 1,
                                   .accepts = &AcceptsBias};
       } else {
         auto& capability = *declaration.capability;
+        capability.row_invariant = false;
         // Pair() writes adjacent F32 results; Linear() permits F16 or F32.
         // Selection must reject other encodings before either lowering runs.
         capability.operands = native_name == "exl3.multi_linear.mgemm"
@@ -749,27 +751,29 @@ class Source final : public kernels::SelectedSource {
         canonical_.erase(canonical_.begin() + static_cast<std::ptrdiff_t>(i));
         declarations_.erase(declarations_.begin() + static_cast<std::ptrdiff_t>(i));
       }
-      const std::uint32_t dev_arch = defaults_   ? defaults_->arch
-                                     : capacity_ ? capacity_->arch
-                                                 : 121U;
+      const std::uint32_t dev_arch = defaults_ ? defaults_->arch : capacity_ ? capacity_->arch : 0U;
       for (auto& declaration : declarations_) {
         if (declaration.name.ends_with(".linear.reconstruct")) {
           declaration.capability->device = {.min_arch = dev_arch, .max_arch = dev_arch};
           declaration.capability->shape.min_rows = 145;
           declaration.capability->shape.max_rows = 1023;
           declaration.capability->needs_tuning = false;
-          declaration.capability->priority = 1;
+          declaration.capability->priority = 0;
         } else if (declaration.name.ends_with(".linear.reconstruct_fused")) {
           declaration.capability->device = {.min_arch = dev_arch, .max_arch = dev_arch};
           declaration.capability->shape.min_rows = 1024;
           declaration.capability->shape.max_rows = kMaxRows;
           declaration.capability->needs_tuning = false;
-          declaration.capability->priority = 1;
+          declaration.capability->priority = 0;
         } else {
           declaration.capability->priority = declaration.name.ends_with(".linear.gemv") ? 1 : 0;
           if (declaration.name.ends_with(".linear.gemm") ||
               declaration.name.ends_with(".linear.gemv")) {
             declaration.capability->needs_tuning = false;
+          }
+          if (declaration.name.ends_with(".linear.gemm") ||
+              declaration.name.ends_with(".multi_linear.mgemm")) {
+            declaration.capability->row_invariant = true;
           }
         }
       }
@@ -794,8 +798,8 @@ class Source final : public kernels::SelectedSource {
                         .n_multiple = static_cast<std::uint64_t>(kHadamardBlock)},
               .rung = execution::Rung::kOnChipDecode,
               .expansion = execution::Expansion::kNone,
-              .row_invariant = false,
-              .capturable = false,
+              .row_invariant = true,
+              .capturable = true,
               .priority = 0,
               .needs_tuning = false,
               .accepts = &AcceptsRouted};
@@ -822,7 +826,7 @@ class Source final : public kernels::SelectedSource {
       companion.capability->operands =
           is_routed ? std::span<const execution::OperandRule>(kF32RoutedRules)
                     : std::span<const execution::OperandRule>(kF32LinearRules);
-      companion.capability->capturable = false;
+      companion.capability->capturable = is_routed;
       canonical_.push_back(canonical_[i]);
       declarations_.push_back(std::move(companion));
     }
@@ -842,14 +846,13 @@ class Source final : public kernels::SelectedSource {
                : declarations_[static_cast<std::size_t>(at - canonical_.begin())].name;
   }
   std::vector<execution::TunedShape> Tuning(std::uint32_t arch) const override {
-    if (generic_) return {};
     if ((defaults_ && arch != defaults_->arch) || (capacity_ && arch != capacity_->arch)) return {};
     const bool pinned_device =
         (!defaults_ || defaults_->sms == 48) && (!capacity_ || capacity_->sms == 48);
     const auto sms = defaults_ ? defaults_->sms : capacity_ ? capacity_->sms : 48;
     auto result = pinned_device ? ReconstructionTuning(arch) : std::vector<execution::TunedShape>{};
     for (auto& fact : result) fact.implementation = Name(fact.implementation);
-    if (arch != 121) return result;
+    if (generic_ || arch != 121) return result;
     // Physical problems present in the authenticated caches, not model dispatch.
     constexpr std::array shapes{std::pair{896, 896}, std::pair{896, 128}, std::pair{896, 4864},
                                 std::pair{4864, 896}, std::pair{896, 151936}};
@@ -1027,7 +1030,9 @@ class Source final : public kernels::SelectedSource {
       } else {
         const std::uint32_t dev_arch = defaults_   ? defaults_->arch
                                        : capacity_ ? capacity_->arch
-                                                   : 121U;
+                                                   : 0U;
+        if (dev_arch == 0U)
+          return Reject("generic EXL3 reconstruction requires a queried device architecture");
         if (auto pinned = ReconstructionAlgorithms(call->codebook, dev_arch, call->rows, call->k,
                                                    call->n, call->output)) {
           call->algorithms = std::move(*pinned);
@@ -1257,6 +1262,8 @@ std::expected<std::shared_ptr<const kernels::SelectedSource>, std::string> Selec
   if (ProfileName(cache).empty() || (!generic && (Optimized(cache) != capacity.has_value())))
     return std::unexpected(
         "the frozen O profile requires queried GEMV capacities; G requires none");
+  if (generic && !defaults && !capacity)
+    return std::unexpected("generic EXL3 source requires queried device capacities");
   if (capacity) {
     for (const auto& rate : capacity->blocks)
       for (const auto& output : rate)

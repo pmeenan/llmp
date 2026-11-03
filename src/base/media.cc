@@ -668,7 +668,66 @@ std::expected<DecodedPngImage, std::string> DecodePngRgb8(std::span<const std::u
   return result;
 }
 
+std::optional<std::uint64_t> EstimatePngDecodePeakBytes(const PngHeaderInfo& info) noexcept {
+  if (info.width == 0 || info.height == 0) {
+    return std::nullopt;
+  }
+  const std::uint64_t channels = (info.channels >= 1 && info.channels <= 4) ? info.channels : 4;
+  const std::uint64_t bpp = channels;
+  std::uint64_t row_bytes = 0;
+  if (__builtin_mul_overflow(static_cast<std::uint64_t>(info.width), bpp, &row_bytes) ||
+      __builtin_add_overflow(row_bytes, std::uint64_t{1}, &row_bytes)) {
+    return std::nullopt;
+  }
+  std::uint64_t raw_bytes = 0;
+  if (__builtin_mul_overflow(row_bytes, static_cast<std::uint64_t>(info.height), &raw_bytes)) {
+    return std::nullopt;
+  }
+  std::uint64_t pixels = 0;
+  if (__builtin_mul_overflow(static_cast<std::uint64_t>(info.width),
+                             static_cast<std::uint64_t>(info.height), &pixels)) {
+    return std::nullopt;
+  }
+  std::uint64_t float_rgb_bytes = 0;
+  if (__builtin_mul_overflow(pixels, std::uint64_t{3} * sizeof(float), &float_rgb_bytes)) {
+    return std::nullopt;
+  }
+  std::uint64_t total = 0;
+  if (__builtin_add_overflow(raw_bytes, float_rgb_bytes, &total)) {
+    return std::nullopt;
+  }
+  return total;
+}
+
 // ----------------------------------------------------------------------- audio
+
+std::optional<std::uint64_t> EstimateWavDecodePeakBytes(const WavHeaderInfo& info) noexcept {
+  if (info.channels == 0 || info.bits_per_sample == 0) {
+    return std::nullopt;
+  }
+  const std::uint64_t bytes_per_sample = std::max<std::uint64_t>(1, info.bits_per_sample / 8);
+  std::uint64_t bytes_per_frame = 0;
+  if (__builtin_mul_overflow(static_cast<std::uint64_t>(info.channels), bytes_per_sample,
+                             &bytes_per_frame) ||
+      bytes_per_frame == 0) {
+    return std::nullopt;
+  }
+  const std::uint64_t frames =
+      (info.num_frames > 0) ? info.num_frames : (info.data_bytes / bytes_per_frame);
+  std::uint64_t raw_pcm_bytes = 0;
+  if (__builtin_mul_overflow(frames, bytes_per_frame, &raw_pcm_bytes)) {
+    return std::nullopt;
+  }
+  std::uint64_t mono_f32_bytes = 0;
+  if (__builtin_mul_overflow(frames, static_cast<std::uint64_t>(sizeof(float)), &mono_f32_bytes)) {
+    return std::nullopt;
+  }
+  std::uint64_t total = 0;
+  if (__builtin_add_overflow(raw_pcm_bytes, mono_f32_bytes, &total)) {
+    return std::nullopt;
+  }
+  return total;
+}
 
 std::expected<WavHeaderInfo, std::string> InspectWavHeader(std::span<const std::uint8_t> bytes,
                                                            std::uint64_t max_bytes,
@@ -714,22 +773,35 @@ std::expected<WavHeaderInfo, std::string> InspectWavHeader(std::span<const std::
                          (static_cast<std::uint32_t>(bytes[payload + 5]) << 8U) |
                          (static_cast<std::uint32_t>(bytes[payload + 6]) << 16U) |
                          (static_cast<std::uint32_t>(bytes[payload + 7]) << 24U);
+      const auto block_align = static_cast<std::uint16_t>(
+          bytes[payload + 12] | (static_cast<std::uint16_t>(bytes[payload + 13]) << 8U));
       info.bits_per_sample = static_cast<std::uint32_t>(
           bytes[payload + 14] | (static_cast<std::uint32_t>(bytes[payload + 15]) << 8U));
 
-      if (info.audio_format == 0xFFFEU && chunk_len >= 40) {
+      if (info.audio_format == 0xFFFEU) {
+        if (chunk_len < 40) {
+          return Refused("truncated WAVE_FORMAT_EXTENSIBLE fmt chunk");
+        }
+        static constexpr std::array<std::uint8_t, 14> kKsDataFormatSubtypeTail = {
+            0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
+        for (std::size_t g = 0; g < kKsDataFormatSubtypeTail.size(); ++g) {
+          if (bytes[payload + 26 + g] != kKsDataFormatSubtypeTail[g]) {
+            return Refused("unsupported WAVE_FORMAT_EXTENSIBLE SubFormat GUID");
+          }
+        }
         const auto sub_format = static_cast<std::uint16_t>(
             bytes[payload + 24] | (static_cast<std::uint16_t>(bytes[payload + 25]) << 8U));
         info.audio_format = sub_format;
       }
 
       if (info.audio_format != 1 && info.audio_format != 3) {
-        return Refused(std::format("unsupported WAV audio format {}", info.audio_format));
+        return Refused(
+            std::format("unsupported or non-PCM WAV audio format {}", info.audio_format));
       }
       if (info.audio_format == 1) {
-        if (info.bits_per_sample != 16 && info.bits_per_sample != 24 &&
+        if (info.bits_per_sample != 8 && info.bits_per_sample != 16 && info.bits_per_sample != 24 &&
             info.bits_per_sample != 32) {
-          return Refused(std::format("unsupported PCM bit depth {} (expected 16, 24, or 32)",
+          return Refused(std::format("unsupported PCM bit depth {} (expected 8, 16, 24, or 32)",
                                      info.bits_per_sample));
         }
       } else if (info.audio_format == 3) {
@@ -737,6 +809,14 @@ std::expected<WavHeaderInfo, std::string> InspectWavHeader(std::span<const std::
           return Refused(std::format("unsupported IEEE float bit depth {} (expected 32)",
                                      info.bits_per_sample));
         }
+      }
+      if (info.channels == 0 || info.channels > 64) {
+        return Refused(std::format("invalid WAV channel count {}", info.channels));
+      }
+      const std::uint32_t expected_align = info.channels * (info.bits_per_sample / 8U);
+      if (block_align != 0 && block_align != expected_align) {
+        return Refused(
+            std::format("invalid WAV block_align {} (expected {})", block_align, expected_align));
       }
       found_fmt = true;
     } else if (chunk_id == "data") {
@@ -772,9 +852,6 @@ std::expected<WavHeaderInfo, std::string> InspectWavHeader(std::span<const std::
     return Refused("invalid WAV frame size 0");
   }
   info.num_frames = info.data_bytes / bytes_per_frame;
-  if (info.num_frames == 0) {
-    return Refused("WAV has zero audio frames");
-  }
 
   const double duration = info.duration_seconds();
   if (max_duration_seconds > 0.0 && duration > max_duration_seconds) {
@@ -783,6 +860,210 @@ std::expected<WavHeaderInfo, std::string> InspectWavHeader(std::span<const std::
   }
 
   return info;
+}
+
+std::expected<WavHeaderInfo, std::string> InspectAudioHeader(std::span<const std::uint8_t> bytes,
+                                                             std::uint64_t max_bytes,
+                                                             double max_duration_seconds) {
+  if (max_bytes > 0 && bytes.size() > max_bytes) {
+    return Refused(
+        std::format("audio size {} bytes exceeds max_bytes bound {}", bytes.size(), max_bytes));
+  }
+  if (bytes.size() < 4) {
+    return Refused("audio data too short (less than 4 bytes)");
+  }
+  // 1. RIFF/WAVE
+  if (bytes.size() >= 12 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' &&
+      bytes[3] == 'F' && bytes[8] == 'W' && bytes[9] == 'A' && bytes[10] == 'V' &&
+      bytes[11] == 'E') {
+    return InspectWavHeader(bytes, max_bytes, max_duration_seconds);
+  }
+  // 2. FLAC ("fLaC" + STREAMINFO metadata block)
+  if (bytes[0] == 'f' && bytes[1] == 'L' && bytes[2] == 'a' && bytes[3] == 'C') {
+    if (bytes.size() < 42) {
+      return Refused("FLAC header truncated (less than 42 bytes)");
+    }
+    const std::uint8_t block_type = bytes[4] & 0x7FU;
+    const std::uint32_t block_len = (static_cast<std::uint32_t>(bytes[5]) << 16U) |
+                                    (static_cast<std::uint32_t>(bytes[6]) << 8U) |
+                                    static_cast<std::uint32_t>(bytes[7]);
+    if (block_type != 0 || block_len < 34) {
+      return Refused("FLAC missing valid STREAMINFO metadata block");
+    }
+    const std::uint32_t sample_rate = (static_cast<std::uint32_t>(bytes[18]) << 12U) |
+                                      (static_cast<std::uint32_t>(bytes[19]) << 4U) |
+                                      (static_cast<std::uint32_t>(bytes[20]) >> 4U);
+    const std::uint32_t channels = ((static_cast<std::uint32_t>(bytes[20]) >> 1U) & 0x07U) + 1U;
+    const std::uint32_t bps = (((static_cast<std::uint32_t>(bytes[20]) & 0x01U) << 4U) |
+                               (static_cast<std::uint32_t>(bytes[21]) >> 4U)) +
+                              1U;
+    const std::uint64_t total_samples = (static_cast<std::uint64_t>(bytes[21] & 0x0FU) << 32U) |
+                                        (static_cast<std::uint64_t>(bytes[22]) << 24U) |
+                                        (static_cast<std::uint64_t>(bytes[23]) << 16U) |
+                                        (static_cast<std::uint64_t>(bytes[24]) << 8U) |
+                                        static_cast<std::uint64_t>(bytes[25]);
+    if (sample_rate == 0 || channels == 0) {
+      return Refused("FLAC STREAMINFO has zero sample rate or channels");
+    }
+    WavHeaderInfo info{
+        .format = "flac",
+        .sample_rate = sample_rate,
+        .channels = channels,
+        .bits_per_sample = bps,
+        .audio_format = 1,
+        .num_frames = total_samples,
+        .data_offset = 42,
+        .data_bytes = bytes.size() - 42,
+    };
+    const double duration = info.duration_seconds();
+    if (max_duration_seconds > 0.0 && duration > max_duration_seconds) {
+      return Refused(
+          std::format("audio duration {:.2f}s exceeds max_duration_seconds bound {:.2f}s", duration,
+                      max_duration_seconds));
+    }
+    return info;
+  }
+  // 3. OGG ("OggS" page with Vorbis or Opus identification header)
+  if (bytes[0] == 'O' && bytes[1] == 'g' && bytes[2] == 'g' && bytes[3] == 'S') {
+    if (bytes.size() < 28) {
+      return Refused("OGG header truncated (less than 28 bytes)");
+    }
+    const std::uint8_t num_segments = bytes[26];
+    const std::size_t pkt_offset = 27 + std::size_t{num_segments};
+    if (pkt_offset > bytes.size()) {
+      return Refused("OGG segment table truncated");
+    }
+    std::size_t first_pkt_len = 0;
+    for (std::uint8_t s = 0; s < num_segments; ++s) {
+      first_pkt_len += bytes[27 + s];
+    }
+    if (pkt_offset + first_pkt_len > bytes.size()) {
+      return Refused("OGG identification packet truncated");
+    }
+    const auto pkt = bytes.subspan(pkt_offset, first_pkt_len);
+    std::uint32_t sample_rate = 0;
+    std::uint32_t channels = 0;
+    if (pkt.size() >= 16 && std::string_view(reinterpret_cast<const char*>(pkt.data()), 7) ==
+                                std::string_view("\x01vorbis", 7)) {
+      channels = pkt[11];
+      sample_rate = static_cast<std::uint32_t>(pkt[12]) |
+                    (static_cast<std::uint32_t>(pkt[13]) << 8U) |
+                    (static_cast<std::uint32_t>(pkt[14]) << 16U) |
+                    (static_cast<std::uint32_t>(pkt[15]) << 24U);
+    } else if (pkt.size() >= 12 &&
+               std::string_view(reinterpret_cast<const char*>(pkt.data()), 8) == "OpusHead") {
+      channels = pkt[9];
+      sample_rate = 48000;
+    } else {
+      return Refused("OGG stream missing Vorbis or Opus identification header");
+    }
+    if (sample_rate == 0 || channels == 0) {
+      return Refused("OGG stream has zero sample rate or channels");
+    }
+    // Scan Ogg pages for highest granule position
+    std::uint64_t max_granule = 0;
+    std::size_t page_off = 0;
+    while (page_off + 27 <= bytes.size() && bytes[page_off] == 'O' && bytes[page_off + 1] == 'g' &&
+           bytes[page_off + 2] == 'g' && bytes[page_off + 3] == 'S') {
+      std::uint64_t granule = 0;
+      for (int b = 7; b >= 0; --b) {
+        granule = (granule << 8U) | bytes[page_off + 6 + static_cast<std::size_t>(b)];
+      }
+      if (granule != 0xFFFFFFFFFFFFFFFFULL && granule > max_granule) {
+        max_granule = granule;
+      }
+      const std::uint8_t segs = bytes[page_off + 26];
+      if (page_off + 27 + segs > bytes.size()) break;
+      std::size_t body_len = 0;
+      for (std::uint8_t s = 0; s < segs; ++s) {
+        body_len += bytes[page_off + 27 + s];
+      }
+      if (body_len > bytes.size() - (page_off + 27 + segs)) break;
+      page_off += 27 + segs + body_len;
+    }
+    WavHeaderInfo info{
+        .format = "ogg",
+        .sample_rate = sample_rate,
+        .channels = channels,
+        .bits_per_sample = 16,
+        .audio_format = 1,
+        .num_frames = max_granule,
+        .data_offset = pkt_offset,
+        .data_bytes = bytes.size() - pkt_offset,
+    };
+    const double duration = info.duration_seconds();
+    if (max_duration_seconds > 0.0 && duration > max_duration_seconds) {
+      return Refused(
+          std::format("audio duration {:.2f}s exceeds max_duration_seconds bound {:.2f}s", duration,
+                      max_duration_seconds));
+    }
+    return info;
+  }
+  // 4. MP3 (optional ID3v2 header followed by MPEG frame sync)
+  std::size_t mp3_off = 0;
+  if (bytes.size() >= 10 && bytes[0] == 'I' && bytes[1] == 'D' && bytes[2] == '3') {
+    const std::uint32_t id3_size = ((static_cast<std::uint32_t>(bytes[6] & 0x7FU) << 21U) |
+                                    (static_cast<std::uint32_t>(bytes[7] & 0x7FU) << 14U) |
+                                    (static_cast<std::uint32_t>(bytes[8] & 0x7FU) << 7U) |
+                                    static_cast<std::uint32_t>(bytes[9] & 0x7FU));
+    mp3_off = 10 + std::size_t{id3_size};
+    if (mp3_off + 4 > bytes.size()) {
+      return Refused("MP3 ID3v2 tag exceeds audio buffer");
+    }
+  }
+  if (mp3_off + 4 <= bytes.size() && bytes[mp3_off] == 0xFFU &&
+      (bytes[mp3_off + 1] & 0xE0U) == 0xE0U) {
+    const std::uint8_t b1 = bytes[mp3_off + 1];
+    const std::uint8_t b2 = bytes[mp3_off + 2];
+    const std::uint8_t b3 = bytes[mp3_off + 3];
+    const unsigned version_id = (b1 >> 3U) & 0x03U;
+    const unsigned layer_id = (b1 >> 1U) & 0x03U;
+    const unsigned bitrate_idx = (b2 >> 4U) & 0x0FU;
+    const unsigned sr_idx = (b2 >> 2U) & 0x03U;
+    const unsigned chan_mode = (b3 >> 6U) & 0x03U;
+    if (version_id == 1 || layer_id == 0 || bitrate_idx == 0 || bitrate_idx == 15 || sr_idx == 3) {
+      return Refused("invalid MP3 frame header fields");
+    }
+    static constexpr std::array<std::uint32_t, 3> kMpeg1Sr = {44100, 48000, 32000};
+    std::uint32_t sample_rate = kMpeg1Sr[sr_idx];
+    if (version_id == 2) {
+      sample_rate /= 2;
+    } else if (version_id == 0) {
+      sample_rate /= 4;
+    }
+    static constexpr std::array<std::uint32_t, 16> kMpeg1L3BitrateKbps = {
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0};
+    static constexpr std::array<std::uint32_t, 16> kMpeg2L3BitrateKbps = {
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0};
+    const std::uint32_t bitrate_kbps =
+        (version_id == 3) ? kMpeg1L3BitrateKbps[bitrate_idx] : kMpeg2L3BitrateKbps[bitrate_idx];
+    if (bitrate_kbps == 0) {
+      return Refused("unsupported MP3 bitrate");
+    }
+    const std::size_t payload_bytes = bytes.size() - mp3_off;
+    const double duration =
+        (static_cast<double>(payload_bytes) * 8.0) / (static_cast<double>(bitrate_kbps) * 1000.0);
+    const auto num_frames =
+        static_cast<std::uint64_t>(std::llround(duration * static_cast<double>(sample_rate)));
+    WavHeaderInfo info{
+        .format = "mp3",
+        .sample_rate = sample_rate,
+        .channels = (chan_mode == 3) ? 1U : 2U,
+        .bits_per_sample = 16,
+        .audio_format = 1,
+        .num_frames = num_frames,
+        .data_offset = mp3_off,
+        .data_bytes = payload_bytes,
+    };
+    if (max_duration_seconds > 0.0 && info.duration_seconds() > max_duration_seconds) {
+      return Refused(
+          std::format("audio duration {:.2f}s exceeds max_duration_seconds bound {:.2f}s",
+                      info.duration_seconds(), max_duration_seconds));
+    }
+    return info;
+  }
+
+  return Refused("unrecognized audio format: expected WAV, FLAC, OGG, or MP3 header");
 }
 
 std::expected<std::vector<float>, std::string> DecodeWavMonoF32(std::span<const std::uint8_t> bytes,
@@ -794,6 +1075,9 @@ std::expected<std::vector<float>, std::string> DecodeWavMonoF32(std::span<const 
     return Refused(std::move(header_res.error()));
   }
   const auto& info = *header_res;
+  if (info.num_frames == 0) {
+    return Refused("WAV has zero audio frames");
+  }
   if (out_header != nullptr) {
     *out_header = info;
   }
@@ -810,7 +1094,9 @@ std::expected<std::vector<float>, std::string> DecodeWavMonoF32(std::span<const 
       const std::size_t sample_offset = frame_offset + (c * bytes_per_sample);
       float val = 0.0f;
       if (info.audio_format == 1) {
-        if (info.bits_per_sample == 16) {
+        if (info.bits_per_sample == 8) {
+          val = (static_cast<float>(data_span[sample_offset]) - 128.0f) / 128.0f;
+        } else if (info.bits_per_sample == 16) {
           const auto raw = static_cast<std::int16_t>(
               static_cast<std::uint16_t>(data_span[sample_offset]) |
               (static_cast<std::uint16_t>(data_span[sample_offset + 1]) << 8U));
@@ -915,20 +1201,29 @@ std::expected<Mp4HeaderInfo, std::string> InspectMp4Header(std::span<const std::
     return Refused("video data truncated (less than 8 bytes)");
   }
 
+  constexpr int kMaxMp4BoxDepth = 16;
   std::uint32_t width = 0;
   std::uint32_t height = 0;
   double duration_seconds = 0.0;
   bool found_mvhd = false;
 
-  auto scan_boxes = [&](auto& self, std::span<const std::uint8_t> box_span, int depth) -> void {
-    if (depth > 6) return;
+  auto scan_boxes = [&](auto& self, std::span<const std::uint8_t> box_span,
+                        int depth) -> std::expected<void, std::string> {
+    if (depth > kMaxMp4BoxDepth) {
+      return Refused(
+          std::format("MP4 box nesting depth {} exceeds maximum {}", depth, kMaxMp4BoxDepth));
+    }
     std::size_t offset = 0;
+    std::optional<std::uint64_t> stts_samples;
+    std::optional<std::uint64_t> stsz_samples;
     while (offset + 8 <= box_span.size()) {
       std::uint64_t box_size = ReadUint32Be(&box_span[offset]);
       const std::string_view type(reinterpret_cast<const char*>(&box_span[offset + 4]), 4);
       std::size_t header_size = 8;
       if (box_size == 1) {
-        if (offset + 16 > box_span.size()) break;
+        if (offset + 16 > box_span.size()) {
+          return Refused("MP4 64-bit box header truncated");
+        }
         box_size = 0;
         for (std::size_t b = 0; b < 8; ++b) {
           box_size = (box_size << 8U) | box_span[offset + 8 + b];
@@ -938,12 +1233,15 @@ std::expected<Mp4HeaderInfo, std::string> InspectMp4Header(std::span<const std::
         box_size = box_span.size() - offset;
       }
       if (box_size < header_size || box_size > box_span.size() - offset) {
-        break;
+        return Refused("MP4 box size out of bounds");
       }
       const auto payload = box_span.subspan(offset + header_size, box_size - header_size);
 
-      if (type == "moov" || type == "trak" || type == "mdia") {
-        self(self, payload, depth + 1);
+      if (type == "moov" || type == "trak" || type == "mdia" || type == "minf" || type == "stbl" ||
+          type == "edts" || type == "dinf" || type == "udta") {
+        if (auto sub = self(self, payload, depth + 1); !sub.has_value()) {
+          return sub;
+        }
       } else if (type == "mvhd" && !found_mvhd) {
         if (payload.size() >= 20) {
           const std::uint8_t version = payload[0];
@@ -978,12 +1276,79 @@ std::expected<Mp4HeaderInfo, std::string> InspectMp4Header(std::span<const std::
             }
           }
         }
+      } else if (type == "stts") {
+        if (payload.size() < 8) {
+          return Refused("MP4 stts box truncated (less than 8 bytes)");
+        }
+        const std::uint32_t entry_count = ReadUint32Be(&payload[4]);
+        std::uint64_t table_bytes = 0;
+        if (__builtin_mul_overflow(static_cast<std::uint64_t>(entry_count), std::uint64_t{8},
+                                   &table_bytes) ||
+            table_bytes > payload.size() - 8) {
+          return Refused("MP4 stts entry table exceeds box payload");
+        }
+        std::uint64_t total_samples = 0;
+        std::uint64_t total_ticks = 0;
+        for (std::uint32_t i = 0; i < entry_count; ++i) {
+          const std::size_t entry_off = 8 + (static_cast<std::size_t>(i) * 8);
+          const std::uint32_t sample_count = ReadUint32Be(&payload[entry_off]);
+          const std::uint32_t sample_delta = ReadUint32Be(&payload[entry_off + 4]);
+          if ((sample_delta & 0x80000000U) != 0U) {
+            return Refused("MP4 stts has negative or non-monotone sample_delta");
+          }
+          if (__builtin_add_overflow(total_samples, static_cast<std::uint64_t>(sample_count),
+                                     &total_samples)) {
+            return Refused("MP4 stts total sample count overflow");
+          }
+          std::uint64_t entry_ticks = 0;
+          if (__builtin_mul_overflow(static_cast<std::uint64_t>(sample_count),
+                                     static_cast<std::uint64_t>(sample_delta), &entry_ticks) ||
+              __builtin_add_overflow(total_ticks, entry_ticks, &total_ticks)) {
+            return Refused("MP4 stts cumulative duration overflow");
+          }
+        }
+        stts_samples = total_samples;
+      } else if (type == "stsz") {
+        if (payload.size() < 12) {
+          return Refused("MP4 stsz box truncated (less than 12 bytes)");
+        }
+        const std::uint32_t sample_size = ReadUint32Be(&payload[4]);
+        const std::uint32_t sample_count = ReadUint32Be(&payload[8]);
+        if (sample_size == 0) {
+          std::uint64_t table_bytes = 0;
+          if (__builtin_mul_overflow(static_cast<std::uint64_t>(sample_count), std::uint64_t{4},
+                                     &table_bytes) ||
+              table_bytes > payload.size() - 12) {
+            return Refused("MP4 stsz entry table exceeds box payload");
+          }
+          std::uint64_t total_size = 0;
+          for (std::uint32_t i = 0; i < sample_count; ++i) {
+            const std::uint32_t sz = ReadUint32Be(&payload[12 + (static_cast<std::size_t>(i) * 4)]);
+            if (__builtin_add_overflow(total_size, static_cast<std::uint64_t>(sz), &total_size)) {
+              return Refused("MP4 stsz cumulative sample size overflow");
+            }
+          }
+        } else {
+          std::uint64_t total_size = 0;
+          if (__builtin_mul_overflow(static_cast<std::uint64_t>(sample_size),
+                                     static_cast<std::uint64_t>(sample_count), &total_size)) {
+            return Refused("MP4 stsz total sample size overflow");
+          }
+        }
+        stsz_samples = sample_count;
       }
       offset += box_size;
     }
+    if (stts_samples.has_value() && stsz_samples.has_value() && *stts_samples != *stsz_samples) {
+      return Refused(std::format("MP4 stts sample count {} does not match stsz sample count {}",
+                                 *stts_samples, *stsz_samples));
+    }
+    return {};
   };
 
-  scan_boxes(scan_boxes, bytes, 0);
+  if (auto res = scan_boxes(scan_boxes, bytes, 0); !res.has_value()) {
+    return Refused(std::move(res.error()));
+  }
 
   if (!found_mvhd) {
     return Refused("MP4 missing or truncated mvhd header box");

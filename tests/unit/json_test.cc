@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/json_stream.h"
 #include "expected_error.h"
 #include "tokenizer_fixtures.h"
 
@@ -469,6 +470,27 @@ TEST(Json, AccessorsCheckKindAndBounds) {
   EXPECT_TRUE(arr->at(2).is_null());
   EXPECT_EQ(arr->key(0), "");
   EXPECT_TRUE(arr->member(0).is_null());
+}
+
+TEST(JsonStream, FloatExponentClampRefusesOutOfRangeAndParsesFinite) {
+  // Huge exponents must not overflow int during accumulation or produce Inf (A6).
+  EXPECT_FALSE(json::ParseFiniteDouble("1e999999").has_value());
+  EXPECT_FALSE(json::ParseFiniteDouble("-1e999999").has_value());
+  EXPECT_FALSE(json::ParseFiniteDouble("1e309").has_value());
+  EXPECT_FALSE(json::ParseFiniteDouble("-1e309").has_value());
+
+  // Extremely negative exponents clamp safely and underflow to 0.0 without UB.
+  const auto underflow = json::ParseFiniteDouble("1e-999999");
+  ASSERT_TRUE(underflow.has_value()) << underflow.error();
+  EXPECT_DOUBLE_EQ(*underflow, 0.0);
+
+  // Normal scientific and decimal floats parse accurately.
+  const auto sci = json::ParseFiniteDouble("-2.5e3");
+  ASSERT_TRUE(sci.has_value()) << sci.error();
+  EXPECT_DOUBLE_EQ(*sci, -2500.0);
+  const auto dec = json::ParseFiniteDouble("0.125");
+  ASSERT_TRUE(dec.has_value()) << dec.error();
+  EXPECT_DOUBLE_EQ(*dec, 0.125);
 }
 
 }  // namespace

@@ -219,13 +219,14 @@ std::expected<void, KernelFailure> CheckMulMatInto(const ggml_tensor* node, cons
       !element_strides_fit(out) || out->ne[2] > 65535 || out->ne[3] > 65535) {
     return Rejected("mul_mat operands beyond the selected implementation's indexing or grid");
   }
-  // MMVF/MMF load element pairs. cuBLAS instead accepts element-aligned
-  // leading dimensions and batch strides, including odd attention lengths.
-  // Its conversions also support scalar elements: convert_unary_cont_cuda
-  // selects vec4 only after checking the actual base alignment and count.
+  // MMVF/MMF load element pairs from weights and input; a single-row MMVF
+  // projection (out->ne[0] == 1) writes one scalar float per column. cuBLAS
+  // instead accepts element-aligned leading dimensions and batch strides,
+  // including odd attention lengths, and convert_unary_cont_cuda selects vec4
+  // only after checking the actual base alignment and count.
   const auto weights_alignment = (cublas ? 1U : 2U) * ggml_type_size(weights->type);
   const auto input_alignment = cublas ? ggml_type_size(input->type) : 8U;
-  const auto output_alignment = cublas ? sizeof(float) : 8U;
+  const auto output_alignment = (cublas || out->ne[0] == 1) ? sizeof(float) : 8U;
   if (!AlignedEverywhere(weights, weights_alignment) ||
       !AlignedEverywhere(input, input_alignment) || !AlignedEverywhere(out, output_alignment)) {
     return Rejected("mul_mat operands at misaligned addresses or strides");
@@ -398,8 +399,8 @@ std::expected<void, KernelFailure> CheckMulMatF(const ggml_tensor* node) {
     return checked;
   }
   const ggml_tensor* weights = node->src[0];
-  if (node->src[1]->ne[1] > 16) {
-    return Rejected("MMF takes at most 16 activation columns");
+  if (node->src[1]->ne[1] > 16 || !AlignedEverywhere(node, 8U)) {
+    return Rejected("MMF takes at most 16 activation columns and paired output strides");
   }
   // The launcher counts F16 and BF16 strides in pairs and asserts them even,
   // which upstream's selection does not fully check.

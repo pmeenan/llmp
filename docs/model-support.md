@@ -153,7 +153,7 @@ are recorded separately as they complete.
 | [Phi-3.5-mini-instruct](#phi-35-mini-instruct) Q8_0 | target | Spec & Importer Only (M3.5; serving and reference comparison open) | not verified (LongRoPE, fused QKV, gate-up SwiGLU) |
 | [Command-R 7B](#command-r-7b) Q8_0 | target | Spec & Importer Only (M3.5; serving and reference comparison open) | not verified (LayerNorm, parallel attention+FFN, logit scale, NoPE globals) |
 | [Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q1_0 | target | Spec & Importer Only (M3.5; serving and reference comparison open) | not verified (1-bit Q1_0 on Qwen3.5, with Q4_1 DSpark drafter) |
-| [Ternary-Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q2_0 | target | Spec & Importer Only (M3.5; `Normalize` and reference comparison open) | not verified (2-bit `kPq2_0` on Qwen3.5, with Q4_1 DSpark drafter; rotated Hadamard variants `prism.hadamard.*` refused) |
+| [Ternary-Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q2_0 & PQ2_0 | target | Spec & Importer Only (M3.5; reference comparison open) | not verified (2-bit `kPq2_0` on Qwen3.5, with Q4_1 DSpark drafter; rotated Hadamard Bonsai-2 variants `prism.hadamard.*` refused) |
 | [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (9B, 27B, 35B-A3B, Ornith-1.5-27B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, safetensors, MLX affine, and EXL3 | import-only (hybrid linear attention schedule `lllf`, 3D expert tensors) |
 | [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, NVFP4, MLX 4-bit, and EXL3 | import-only (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
 | [Kimi Linear, GLM-4.7/5.1 & Mistral Small 4](#kimi-linear-glm-47-and-mistral-small-4) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF and EXL3 | import-only (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
@@ -1380,18 +1380,18 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
 - **Checkpoints:**
   - `prism-ml/Bonsai-27B-gguf@f10afb35`, `Bonsai-27B-Q1_0.gguf` (1-bit `Q1_0`,
     128 values per 18-byte block) and drafter `Bonsai-27B-dspark-Q4_1.gguf` (`dspark`).
-  - `prism-ml/Ternary-Bonsai-27B-gguf@86e89f34`, `Ternary-Bonsai-27B-Q2_0.gguf`
+  - `prism-ml/Ternary-Bonsai-27B-gguf@86e89f34`, `Ternary-Bonsai-27B-Q2_0.gguf` (type 42 disambiguated to `kPq2_0`) and `Ternary-Bonsai-27B-PQ2_0.gguf` (type 142 `kPq2_0`, unrotated, no `prism.hadamard.*` metadata)
     (2-bit `kPq2_0`, 128 values per 34-byte block: 2 bytes leading FP16 scale + 32 bytes
     sequential 2-bit codes `(q - 1) * d`) and drafter `Ternary-Bonsai-27B-dspark-Q4_1.gguf` (`dspark`).
-- **Status:** `Bonsai-27B-Q1_0` passes `ReadGguf`, `Normalize`, `ValidateSpec`, `StageLayout`,
-  and `BuildStep`; `Ternary-Bonsai-27B-Q2_0` passes `ReadGguf` (with `Normalize` and real-weight
+- **Status:** `Bonsai-27B-Q1_0`, `Ternary-Bonsai-27B-Q2_0`, and `Ternary-Bonsai-27B-PQ2_0` pass
+  `ReadGguf`, `Normalize`, `ValidateSpec`, `StageLayout`, and `BuildStep` (with real-weight
   reference output comparisons open)
   ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)).
-- **Refused Rotated Variants:** Rotated Hadamard checkpoints
-  (`Ternary-Bonsai-2-27B-PQ2_0.gguf`, `Ternary-Bonsai-2-27B-PTQ1_0.gguf`,
-  `Ternary-Bonsai-27B-PQ2_0.gguf`) require PrismML's specialized Hadamard transform and
-  produce silent garbage when loaded as unrotated weights; they are explicitly refused
-  with `Rule::kUnsupported` ("rotated Hadamard Bonsai weights are unsupported").
+- **Refused Rotated Variants:** Rotated Hadamard Bonsai-2 checkpoints carrying `prism.hadamard.*`
+  metadata (`Ternary-Bonsai-2-27B-PQ2_0.gguf`, `Ternary-Bonsai-2-27B-PTQ1_0.gguf`) require
+  PrismML's specialized Hadamard transform and produce silent garbage when loaded as unrotated
+  weights; they are explicitly refused with `Rule::kUnsupported` ("rotated Hadamard Bonsai weights
+  are unsupported").
 
 ## M2 fixtures (served on the shared engine)
 

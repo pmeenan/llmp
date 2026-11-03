@@ -165,12 +165,16 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
         if (!geom.has_value()) {
           return Refused(std::format("image header inspection failed: {}", geom.error()));
         }
-        const std::uint32_t patch = std::max(1U, bounds.image_patch_merge);
-        const std::uint32_t grid_w = (geom->width + patch - 1) / patch;
-        const std::uint32_t grid_h = (geom->height + patch - 1) / patch;
-        const std::uint32_t est_tokens = std::max(1U, grid_w * grid_h);
+        const std::uint64_t patch = std::max<std::uint64_t>(1U, bounds.image_patch_merge);
+        const std::uint64_t grid_w = (static_cast<std::uint64_t>(geom->width) + patch - 1) / patch;
+        const std::uint64_t grid_h = (static_cast<std::uint64_t>(geom->height) + patch - 1) / patch;
+        const std::uint64_t est_tokens64 = std::max<std::uint64_t>(1ULL, grid_w * grid_h);
+        const std::uint64_t part_tokens64 =
+            std::max<std::uint64_t>(est_tokens64, img->estimated_tokens);
+        const auto est_tokens = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(part_tokens64, std::numeric_limits<std::uint32_t>::max()));
 
-        total_media_tokens += est_tokens;
+        total_media_tokens += part_tokens64;
         items.push_back(ValidatedMediaItem{
             .kind = MediaKind::kImage,
             .media_type = std::move(parsed->media_type),
@@ -196,16 +200,28 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
         if (!parsed.has_value()) {
           return Refused(std::format("audio intake failed: {}", parsed.error()));
         }
-        auto geom = base::InspectWavHeader(parsed->bytes, bounds.max_audio_bytes,
-                                           bounds.max_audio_duration_seconds);
+        auto geom = base::InspectAudioHeader(parsed->bytes, bounds.max_audio_bytes,
+                                             bounds.max_audio_duration_seconds);
         if (!geom.has_value()) {
           return Refused(std::format("audio header inspection failed: {}", geom.error()));
         }
         const double duration = geom->duration_seconds();
-        const auto windows = std::max(1U, static_cast<std::uint32_t>(std::ceil(duration / 30.0)));
-        const std::uint32_t est_tokens = windows * bounds.tokens_per_audio_window;
+        if (!std::isfinite(duration) || duration < 0.0) {
+          return Refused("audio header inspection failed: invalid duration");
+        }
+        const double raw_windows = std::max(1.0, std::ceil(duration / 30.0));
+        if (raw_windows > static_cast<double>(std::numeric_limits<std::uint32_t>::max())) {
+          return Refused("audio duration produces too many windows");
+        }
+        const auto windows = static_cast<std::uint32_t>(raw_windows);
+        const std::uint64_t est_tokens64 =
+            static_cast<std::uint64_t>(windows) * bounds.tokens_per_audio_window;
+        const std::uint64_t part_tokens64 =
+            std::max<std::uint64_t>(est_tokens64, aud->estimated_tokens);
+        const auto est_tokens = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(part_tokens64, std::numeric_limits<std::uint32_t>::max()));
 
-        total_media_tokens += est_tokens;
+        total_media_tokens += part_tokens64;
         items.push_back(ValidatedMediaItem{
             .kind = MediaKind::kAudio,
             .media_type = std::move(parsed->media_type),
@@ -228,16 +244,28 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
         if (!geom.has_value()) {
           return Refused(std::format("video header inspection failed: {}", geom.error()));
         }
-        const auto frames =
-            std::max(1U, static_cast<std::uint32_t>(std::ceil(geom->duration_seconds * 2.0)));
-        if (bounds.max_video_frames > 0 && frames > bounds.max_video_frames) {
-          return Refused(std::format(
-              "sampled video frames {} (at 2 fps for {:.2f}s) exceed max_video_frames bound {}",
-              frames, geom->duration_seconds, bounds.max_video_frames));
+        if (!std::isfinite(geom->duration_seconds) || geom->duration_seconds < 0.0) {
+          return Refused("video header inspection failed: invalid duration");
         }
-        const std::uint32_t est_tokens = frames * bounds.tokens_per_video_frame;
+        const double raw_frames = std::max(1.0, std::ceil(geom->duration_seconds * 2.0));
+        if (bounds.max_video_frames > 0 &&
+            raw_frames > static_cast<double>(bounds.max_video_frames)) {
+          return Refused(std::format(
+              "sampled video frames {:.0f} (at 2 fps for {:.2f}s) exceed max_video_frames bound {}",
+              raw_frames, geom->duration_seconds, bounds.max_video_frames));
+        }
+        if (raw_frames > static_cast<double>(std::numeric_limits<std::uint32_t>::max())) {
+          return Refused("video duration produces too many frames");
+        }
+        const auto frames = static_cast<std::uint32_t>(raw_frames);
+        const std::uint64_t est_tokens64 =
+            static_cast<std::uint64_t>(frames) * bounds.tokens_per_video_frame;
+        const std::uint64_t part_tokens64 =
+            std::max<std::uint64_t>(est_tokens64, vid->estimated_tokens);
+        const auto est_tokens = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(part_tokens64, std::numeric_limits<std::uint32_t>::max()));
 
-        total_media_tokens += est_tokens;
+        total_media_tokens += part_tokens64;
         items.push_back(ValidatedMediaItem{
             .kind = MediaKind::kVideo,
             .media_type = std::move(parsed->media_type),
