@@ -3453,8 +3453,72 @@ TEST(ComponentsTest, ConvSpatialGeneralStridePaddingKernel) {
   test_catalog::RunCatalogSpatialCpuCase(sc);
 }
 
+std::vector<test_catalog::CatalogTokenRecipe> AllCatalogTokenRecipes() {
+  auto recipes = test_catalog::CatalogTokenRecipes();
+  const StageFacts facts{.width = 8, .context = 64, .streams = 1};
+  const planner::StepShape decode{.segments = {Seg(0, 1, 0, 1, 1, true)}};
+  recipes.push_back({.kind = "codec.speech",
+                     .version = 1,
+                     .cases = {{.label = "speech_rvq_bottleneck",
+                                .ref = C("codec.speech", {P("eps", R(1e-5)), P("codebooks", I(2)),
+                                                          P("codebook_dim", I(4))}),
+                                .stage = facts,
+                                .site = Site::kLayer,
+                                .shape = decode,
+                                .formats = {Vector(8), Matrix(Encoding::kF32, 8, 8),
+                                            Matrix(Encoding::kF32, 8, 8)}}}});
+  recipes.push_back({.kind = "diffusion.video",
+                     .version = 1,
+                     .cases = {{.label = "video_swiglu_block",
+                                .ref = C("diffusion.video", {P("eps", R(1e-5)), P("hidden", I(16))}),
+                                .stage = facts,
+                                .site = Site::kLayer,
+                                .shape = decode,
+                                .formats = {Vector(8), Matrix(Encoding::kF32, 8, 16),
+                                            Matrix(Encoding::kF32, 8, 16),
+                                            Matrix(Encoding::kF32, 16, 8)}}}});
+  recipes.push_back({.kind = "encoder.audio",
+                     .version = 1,
+                     .cases = {{.label = "audio_conformer_adapter",
+                                .ref = C("encoder.audio", {P("eps", R(1e-5)), P("hidden", I(16))}),
+                                .stage = facts,
+                                .site = Site::kLayer,
+                                .shape = decode,
+                                .formats = {Vector(8), Matrix(Encoding::kF32, 8, 16),
+                                            Matrix(Encoding::kF32, 16, 8)}}}});
+  recipes.push_back({.kind = "encoder.vision",
+                     .version = 1,
+                     .cases = {{.label = "vision_gelu_adapter",
+                                .ref = C("encoder.vision", {P("eps", R(1e-5)), P("hidden", I(16))}),
+                                .stage = facts,
+                                .site = Site::kLayer,
+                                .shape = decode,
+                                .formats = {Vector(8), Matrix(Encoding::kF32, 8, 16),
+                                            Matrix(Encoding::kF32, 16, 8)}}}});
+  recipes.push_back({.kind = "head.decision",
+                     .version = 1,
+                     .cases = {{.label = "decision_criteria_options",
+                                .ref = C("head.decision", {P("criteria", I(6)), P("options", I(4))}),
+                                .stage = facts,
+                                .site = Site::kOutput,
+                                .shape = decode,
+                                .formats = {Matrix(Encoding::kF32, 6, 4),
+                                            Matrix(Encoding::kF32, 8, 6)}}}});
+  recipes.push_back({.kind = "head.embedding",
+                     .version = 1,
+                     .cases = {{.label = "embedding_matryoshka_l2",
+                                .ref = C("head.embedding",
+                                         {P("dimensions", I(4)), P("eps", R(1e-6)),
+                                          P("normalize", ParamValue(true))}),
+                                .stage = facts,
+                                .site = Site::kOutput,
+                                .shape = decode,
+                                .formats = {}}}});
+  return recipes;
+}
+
 TEST(ComponentsTest, EveryCatalogComponentHasAReferenceAndIsTested) {
-  const auto token_recipes = test_catalog::CatalogTokenRecipes();
+  const auto token_recipes = AllCatalogTokenRecipes();
   const auto spatial_recipes = test_catalog::CatalogSpatialRecipes();
   for (const ComponentDef* def : Catalog()) {
     SCOPED_TRACE(std::format("{} v{}", def->kind, def->version));
@@ -3498,7 +3562,7 @@ TEST(ComponentsTest, EveryCatalogComponentHasAReferenceAndIsTested) {
 // graph and step inputs wherever its words are the same.
 TEST(ComponentsTest, EmissionDependsOnPastOnlyThroughShapeParameters) {
   std::size_t compared = 0;
-  for (const auto& recipe : test_catalog::CatalogTokenRecipes()) {
+  for (const auto& recipe : AllCatalogTokenRecipes()) {
     for (const auto& tc : recipe.cases) {
       SCOPED_TRACE(std::format("{} v{} ({})", tc.ref.kind, recipe.version, tc.label));
       auto in = MakeInstance(tc.ref, tc.stage, tc.site, 0, 1);
@@ -4433,6 +4497,7 @@ TEST(ComponentsTest, MlaYarnLogMultiplierScaling) {
   ASSERT_TRUE(in.has_value()) << in.error();
 
   const double mscale = 0.1 * kYarnLogMultiplier * std::log(kRopeFactor) + 1.0;
+  const double rope_default_mscale = 0.1 * std::log(kRopeFactor) + 1.0;
   const double expected_scale = (1.0 / std::sqrt(static_cast<double>(kQkDim))) * (mscale * mscale);
 
   std::vector<format::TensorFormat> formats(12);
@@ -4454,14 +4519,42 @@ TEST(ComponentsTest, MlaYarnLogMultiplierScaling) {
   ASSERT_TRUE(g.has_value()) << g.error();
 
   bool found_attn = false;
+  bool found_rope = false;
   for (const ir::Node& n : g->step.graph.nodes()) {
     if (n.key.op == ir::Op::kAttention) {
       const auto p = n.Params<ir::AttnParams>();
       EXPECT_NEAR(p.scale, static_cast<float>(expected_scale), 1e-6F);
       found_attn = true;
     }
+    if (n.key.op == ir::Op::kRope) {
+      const auto rp = n.Params<ir::RopeParams>();
+      EXPECT_NEAR(rp.attn_factor, static_cast<float>(1.0 / rope_default_mscale), 1e-6F);
+      found_rope = true;
+    }
   }
   EXPECT_TRUE(found_attn);
+  EXPECT_TRUE(found_rope);
+
+  // Verify RotateHeads with inverse_attn_scale = true (attn_factor = 1 / rope_default_mscale)
+  // cancels the YaRN magnitude multiplier so the rope tail is unit-norm (not scaled 4x relative to
+  // the unrotated nope prefix).
+  ir::RopeParams rp_check{};
+  rp_check.mode = ir::RopeMode::kNormal;
+  rp_check.dims = kQkRopeDim;
+  rp_check.base = 10000.0F;
+  rp_check.scale = static_cast<float>(1.0 / kRopeFactor);
+  rp_check.ext_factor = 1.0F;
+  rp_check.attn_factor = static_cast<float>(1.0 / rope_default_mscale);
+  rp_check.beta_fast = 32.0F;
+  rp_check.beta_slow = 1.0F;
+  rp_check.original_context = 4096U;
+  std::vector<double> rope_vec(kQkRopeDim, 0.0);
+  rope_vec[0] = 1.0;
+  defs::RotateHeads(rope_vec, 1, kQkRopeDim, rp_check, {0, 0, 0, 0});
+  // At position 0, angle is 0, so cos(0) = 1.0 and sin(0) = 0.0 with unit norm (NOT mscale).
+  EXPECT_NEAR(rope_vec[0], 1.0, 1e-6);
+  EXPECT_NEAR(rope_vec[1], 0.0, 1e-6);
+
   Compare(*in, formats, cells, steps, 1e-4);
 }
 
@@ -4546,28 +4639,180 @@ TEST(ComponentsTest, MlaCacheStrategySelection) {
     EXPECT_EQ(in_unsplit->def->state(*in_unsplit).tensors.size(), 2U);
   }
 
-  // 4. "latent" requires split_kv_b
+  // 4. "latent" works with split_kv_b = false (combined kv_b weight sliced into k_b and v_b)
   {
+    constexpr std::uint64_t kHeads = 4;
+    constexpr std::uint64_t kQLoraRank = 16;
+    constexpr std::uint64_t kKvLoraRank = 16;
+    constexpr std::uint64_t kQkNopeDim = 16;
+    constexpr std::uint64_t kQkRopeDim = 16;
+    constexpr std::uint64_t kVDim = 16;
+    constexpr std::uint64_t kQkDim = kQkNopeDim + kQkRopeDim;
     auto in = MakeInstance(
         C("attention.mla",
-          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("q_lora_rank", I(16)),
-           P("kv_lora_rank", I(16)), P("qk_nope_dim", I(16)), P("qk_rope_dim", I(16)),
-           P("v_dim", I(16)), P("cache", N("latent")), P("split_kv_b", ParamValue(false))}),
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+           P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+           P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)),
+           P("v_dim", I(kVDim)), P("cache", N("latent")), P("split_kv_b", ParamValue(false))}),
         kFacts, Site::kLayer, 0, 1);
-    EXPECT_FALSE(in.has_value());
-    EXPECT_NE(in.error().find("requires split_kv_b"), std::string::npos);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    EXPECT_TRUE(in->def->shapes(*in).has_value());
+    const auto state = in->def->state(*in);
+    ASSERT_EQ(state.tensors.size(), 1U);
+    EXPECT_EQ(state.tensors[0].name, "k");
+
+    std::vector<format::TensorFormat> formats(12);
+    formats[1] = Matrix(Encoding::kF32, kWidth, kQLoraRank);
+    formats[2] = Vector(kQLoraRank);
+    formats[3] = Matrix(Encoding::kF32, kQLoraRank, kHeads * kQkDim);
+    formats[4] = Matrix(Encoding::kF32, kWidth, kKvLoraRank + kQkRopeDim);
+    formats[5] = Vector(kKvLoraRank);
+    formats[6] = Matrix(Encoding::kF32, kKvLoraRank, kHeads * (kQkNopeDim + kVDim));
+    formats[7] = Matrix(Encoding::kF32, kHeads * kVDim, kWidth);
+    formats[8] = Vector(kWidth);
+    const std::array<std::uint64_t, 1> cells{32};
+    Compare(*in, formats, cells, AttentionSteps(32), 1e-4, kF16StateTolerance);
   }
 
-  // 5. "expanded" requires !split_kv_b
+  // 5. "expanded" works with split_kv_b = true (split k_b and v_b projected into K and V caches)
   {
+    constexpr std::uint64_t kHeads = 4;
+    constexpr std::uint64_t kQLoraRank = 16;
+    constexpr std::uint64_t kKvLoraRank = 16;
+    constexpr std::uint64_t kQkNopeDim = 16;
+    constexpr std::uint64_t kQkRopeDim = 16;
+    constexpr std::uint64_t kVDim = 16;
+    constexpr std::uint64_t kQkDim = kQkNopeDim + kQkRopeDim;
     auto in = MakeInstance(
         C("attention.mla",
-          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("q_lora_rank", I(16)),
-           P("kv_lora_rank", I(16)), P("qk_nope_dim", I(16)), P("qk_rope_dim", I(16)),
-           P("v_dim", I(16)), P("cache", N("expanded")), P("split_kv_b", ParamValue(true))}),
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+           P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+           P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)),
+           P("v_dim", I(kVDim)), P("cache", N("expanded")), P("split_kv_b", ParamValue(true))}),
         kFacts, Site::kLayer, 0, 1);
-    EXPECT_FALSE(in.has_value());
-    EXPECT_NE(in.error().find("requires !split_kv_b"), std::string::npos);
+    ASSERT_TRUE(in.has_value()) << in.error();
+    EXPECT_TRUE(in->def->shapes(*in).has_value());
+    const auto state = in->def->state(*in);
+    ASSERT_EQ(state.tensors.size(), 2U);
+    EXPECT_EQ(state.tensors[0].name, "k");
+    EXPECT_EQ(state.tensors[1].name, "v");
+
+    std::vector<format::TensorFormat> formats(12);
+    formats[1] = Matrix(Encoding::kF32, kWidth, kQLoraRank);
+    formats[2] = Vector(kQLoraRank);
+    formats[3] = Matrix(Encoding::kF32, kQLoraRank, kHeads * kQkDim);
+    formats[4] = Matrix(Encoding::kF32, kWidth, kKvLoraRank + kQkRopeDim);
+    formats[5] = Vector(kKvLoraRank);
+    formats[7] = Matrix(Encoding::kF32, kHeads * kVDim, kWidth);
+    formats[8] = Vector(kWidth);
+    formats[10] = Matrix3(Encoding::kF32, kQkNopeDim, kKvLoraRank, kHeads);
+    formats[11] = Matrix3(Encoding::kF32, kKvLoraRank, kVDim, kHeads);
+    const std::array<std::uint64_t, 2> cells{32, 32};
+    Compare(*in, formats, cells, AttentionSteps(32), 1e-4, kF16StateTolerance);
+  }
+
+  // 6. "expanded" with Q8_0 kv_encoding rejects per-head dimensions not divisible by 32 even when
+  // heads * dim is divisible by 32.
+  {
+    constexpr std::uint64_t kHeads = 8;
+    constexpr std::uint64_t kQLoraRank = 16;
+    constexpr std::uint64_t kKvLoraRank = 16;
+    constexpr std::uint64_t kQkNopeDim = 12;
+    constexpr std::uint64_t kQkRopeDim = 8;  // qk_dim = 20; 8 * 20 = 160 (% 32 == 0), 20 % 32 != 0
+    constexpr std::uint64_t kVDim = 32;
+    auto in_bad_k = MakeInstance(
+        C("attention.mla",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+           P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+           P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)),
+           P("v_dim", I(kVDim)), P("cache", N("expanded")),
+           P("kv_encoding", N("q8_0"))}),
+        kFacts, Site::kLayer, 0, 1);
+    ASSERT_FALSE(in_bad_k.has_value());
+    EXPECT_NE(in_bad_k.error().find("invalid KV cache geometry"), std::string::npos);
+
+    auto in_bad_v = MakeInstance(
+        C("attention.mla",
+          {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+           P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+           P("qk_nope_dim", I(16)), P("qk_rope_dim", I(16)),
+           P("v_dim", I(20)), P("cache", N("expanded")),
+           P("kv_encoding", N("q8_0"))}),
+        kFacts, Site::kLayer, 0, 1);
+    ASSERT_FALSE(in_bad_v.has_value());
+    EXPECT_NE(in_bad_v.error().find("invalid KV cache geometry"), std::string::npos);
+  }
+}
+
+TEST(ComponentsTest, Mamba2MultiGroupUsesContiguousHeadGroupAssignment) {
+  // Real Lightning-style multi-group ratio: 8 heads, 2 groups (4 contiguous heads per group).
+  // Head 1 must use group 0 (1 / (8 / 2) = 0), NOT group 1 (1 % 2 = 1).
+  constexpr std::uint64_t kHeads = 8;
+  constexpr std::uint64_t kGroups = 2;
+  constexpr std::uint64_t kHeadDim = 4;
+  constexpr std::uint64_t kStateSize = 4;
+  constexpr std::uint64_t kConvKernel = 2;
+  const StageFacts facts{.width = 16, .context = 64, .streams = 1};
+  auto in = MakeInstance(
+      C("attention.mamba2",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+         P("groups", I(kGroups)), P("head_dim", I(kHeadDim)), P("state_size", I(kStateSize)),
+         P("conv", I(kConvKernel)), P("conv_bias", ParamValue(true))}),
+      facts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+
+  const std::uint64_t inner = kHeads * kHeadDim;
+  const std::uint64_t conv_ch = inner + 2 * kGroups * kStateSize;
+  const std::uint64_t ssm_in_rows = 2 * inner + 2 * kGroups * kStateSize + kHeads;
+  std::vector<format::TensorFormat> formats(10);
+  formats[0] = Matrix(Encoding::kF32, facts.width, ssm_in_rows);
+  formats[1] = Matrix(Encoding::kF32, kConvKernel, conv_ch);
+  formats[2] = Vector(conv_ch);
+  formats[3] = Vector(kHeads);
+  formats[4] = Vector(kHeads);
+  formats[5] = Vector(kHeads);
+  formats[6] = Vector(inner);
+  formats[7] = Matrix(Encoding::kF32, inner, facts.width);
+  formats[8] = Vector(facts.width);
+  const std::array<std::uint64_t, 2> cells{1, 1};
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 2, 0, 0, 2)}}},
+      {.shape = {.segments = {Seg(0, 1, 2, 0, 1)}}},
+  };
+  Compare(*in, formats, cells, steps, 1e-5);
+}
+
+TEST(ComponentsTest, PipelineAndDrafterComponentsEmitAndMatchReferences) {
+  const StageFacts facts{.width = 16, .context = 64, .streams = 1};
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 3, 0, 3, 1, true), Seg(1, 2, 0, 2, 1, true)}}},
+  };
+  {
+    auto emb = MakeInstance(
+        C("head.embedding",
+          {P("dimensions", I(8)), P("eps", R(1e-6)), P("normalize", ParamValue(true)),
+           P("project", ParamValue(true))}),
+        facts, Site::kOutput, 0, 0);
+    ASSERT_TRUE(emb.has_value()) << emb.error();
+    const std::array emb_formats{Matrix(Encoding::kF32, 16, 12)};
+    Compare(*emb, emb_formats, {}, steps, 1e-5);
+  }
+  {
+    auto dec = MakeInstance(
+        C("head.decision", {P("criteria", I(8)), P("options", I(5)), P("scale", R(0.5))}), facts,
+        Site::kOutput, 0, 0);
+    ASSERT_TRUE(dec.has_value()) << dec.error();
+    const std::array dec_formats{Matrix(Encoding::kF32, 8, 5), Matrix(Encoding::kF32, 16, 8)};
+    Compare(*dec, dec_formats, {}, steps, 1e-5);
+  }
+  {
+    auto centroids =
+        MakeInstance(C("head.linear", {P("centroids", I(6))}), facts, Site::kOutput, 0, 0);
+    ASSERT_TRUE(centroids.has_value()) << centroids.error();
+    std::vector<format::TensorFormat> formats(centroids->def->roles.size(), Vector(1));
+    formats[0] = Matrix(Encoding::kF32, 16, 20);
+    formats[6] = Matrix(Encoding::kF32, 16, 6);
+    Compare(*centroids, formats, {}, steps, 1e-5);
   }
 }
 

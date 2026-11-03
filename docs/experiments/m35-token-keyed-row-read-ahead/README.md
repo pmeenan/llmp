@@ -10,8 +10,7 @@ capabilities from `docs/plan.md` ("Token-keyed row read-ahead, measure first", l
 
 ## Prospective protocol
 
-Prospective protocol `/tmp/protocol-m35-token-keyed-row-read-ahead.md`
-(SHA-256 `17622b5793917c87661d78a678d949535591c08429d78fa7218284fc5e111327`)
+Prospective protocol (SHA-256 `17622b5793917c87661d78a678d949535591c08429d78fa7218284fc5e111327`)
 governs the scope, design contracts, and verification criteria.
 
 ## Measured direct-read latencies on Spark (GB10)

@@ -91,9 +91,43 @@ std::expected<QuantScheme, Error> LayerScheme(std::string_view algorithm,
   return scheme->first;
 }
 
+bool ValidExclusionPattern(std::string_view p) {
+  if (p.empty() || p.size() > kMaxPatternBytes) return false;
+  if (p.starts_with("re:")) {
+    const std::string_view re = p.substr(3);
+    if (re.empty()) return false;
+    bool in_class = false;
+    bool escaped = false;
+    int paren_depth = 0;
+    for (char c : re) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (c == '\\') {
+        escaped = true;
+        continue;
+      }
+      if (in_class) {
+        if (c == ']') in_class = false;
+        continue;
+      }
+      if (c == '[') {
+        in_class = true;
+      } else if (c == '(') {
+        ++paren_depth;
+      } else if (c == ')') {
+        if (--paren_depth < 0) return false;
+      }
+    }
+    return !escaped && !in_class && paren_depth == 0;
+  }
+  return !p.contains('[');
+}
+
 std::expected<std::vector<std::string>, Error> Patterns(json::Value object) {
   std::vector<std::string> out;
-  for (const std::string_view key : {"ignore", "exclude_modules"}) {
+  for (const std::string_view key : {"ignore", "exclude_modules", "modules_to_not_convert"}) {
     const auto list = object.find(key);
     if (!list || list->is_null()) {
       continue;
@@ -103,8 +137,7 @@ std::expected<std::vector<std::string>, Error> Patterns(json::Value object) {
     }
     for (std::size_t i = 0; i < list->size(); ++i) {
       const json::Value p = list->at(i);
-      if (!p.is_string() || p.string().empty() || p.string().size() > kMaxPatternBytes ||
-          p.string().contains('[')) {
+      if (!p.is_string() || !ValidExclusionPattern(p.string())) {
         return Refuse(Rule::kConfig,
                       "a quantization exclusion that is not a name with '*' and '?' wildcards");
       }
@@ -255,49 +288,85 @@ std::expected<std::optional<Quantization>, Error> Normalize(json::Value object) 
         if (!cfg_groups || !cfg_groups->is_object() || cfg_groups->size() == 0) {
           return Refuse(Rule::kConfig, "compressed-tensors pack-quantized requires config_groups");
         }
-        const json::Value first_grp = cfg_groups->member(0);
-        if (!first_grp.is_object()) {
-          return Refuse(Rule::kConfig, "compressed-tensors config group must be an object");
-        }
-        const auto weights_obj = first_grp.find("weights");
-        if (!weights_obj || !weights_obj->is_object()) {
-          return Refuse(Rule::kConfig, "compressed-tensors config group missing weights");
-        }
-        const auto num_bits = weights_obj->find("num_bits");
-        if (!num_bits || !num_bits->int64() ||
-            (*num_bits->int64() != 4 && *num_bits->int64() != 8)) {
-          return Refuse(Rule::kConfig, "compressed-tensors pack-quantized num_bits must be 4 or 8");
-        }
-        const auto grp_size = weights_obj->find("group_size");
-        if (!grp_size || !grp_size->int64() ||
-            (*grp_size->int64() != 32 && *grp_size->int64() != 64 && *grp_size->int64() != 128)) {
-          return Refuse(Rule::kConfig,
-                        "compressed-tensors pack-quantized group_size must be 32, 64, or 128");
-        }
-        const auto strategy = StringMember(*weights_obj, "strategy");
-        if (strategy && *strategy != "group") {
-          return Refuse(Rule::kUnsupported,
-                        "compressed-tensors pack-quantized strategy must be group");
-        }
-        bool symmetric = false;
-        if (const auto sym = weights_obj->find("symmetric"); sym && sym->is_bool()) {
-          symmetric = sym->boolean();
-        }
         auto exclude = Patterns(object);
         if (!exclude) return std::unexpected(exclude.error());
+        std::optional<std::uint8_t> bits;
+        std::optional<std::uint32_t> group_size;
+        std::optional<bool> symmetric;
+        for (std::size_t g = 0; g < cfg_groups->size(); ++g) {
+          const json::Value grp = cfg_groups->member(g);
+          if (!grp.is_object()) {
+            return Refuse(Rule::kConfig, "compressed-tensors config group must be an object");
+          }
+          const auto weights_obj = grp.find("weights");
+          if (!weights_obj || !weights_obj->is_object()) {
+            return Refuse(Rule::kConfig, "compressed-tensors config group missing weights");
+          }
+          const auto num_bits = weights_obj->find("num_bits");
+          if (!num_bits || !num_bits->int64() ||
+              (*num_bits->int64() != 4 && *num_bits->int64() != 8)) {
+            return Refuse(Rule::kConfig,
+                          "compressed-tensors pack-quantized num_bits must be 4 or 8");
+          }
+          const auto grp_size = weights_obj->find("group_size");
+          if (!grp_size || !grp_size->int64() ||
+              (*grp_size->int64() != 32 && *grp_size->int64() != 64 &&
+               *grp_size->int64() != 128)) {
+            return Refuse(Rule::kConfig,
+                          "compressed-tensors pack-quantized group_size must be 32, 64, or 128");
+          }
+          const auto strategy = StringMember(*weights_obj, "strategy");
+          if (strategy && *strategy != "group") {
+            return Refuse(Rule::kUnsupported,
+                          "compressed-tensors pack-quantized strategy must be group");
+          }
+          bool grp_sym = false;
+          if (const auto sym = weights_obj->find("symmetric"); sym && sym->is_bool()) {
+            grp_sym = sym->boolean();
+          }
+          const auto grp_bits = static_cast<std::uint8_t>(*num_bits->int64());
+          const auto grp_gsize = static_cast<std::uint32_t>(*grp_size->int64());
+          if (bits && (*bits != grp_bits || *group_size != grp_gsize || *symmetric != grp_sym)) {
+            return Refuse(Rule::kUnsupported,
+                          "compressed-tensors config_groups with differing weight parameters");
+          }
+          bits = grp_bits;
+          group_size = grp_gsize;
+          symmetric = grp_sym;
+          auto grp_exclude = Patterns(grp);
+          if (!grp_exclude) return std::unexpected(grp_exclude.error());
+          exclude->insert(exclude->end(), grp_exclude->begin(), grp_exclude->end());
+        }
+        if (exclude->size() > kMaxExclusions) {
+          return Refuse(Rule::kBounds, "compressed-tensors exclusions exceed maximum cap");
+        }
+        std::ranges::sort(*exclude);
+        const auto [first, last] = std::ranges::unique(*exclude);
+        exclude->erase(first, last);
         Quantization q{
             .method = "compressed-tensors",
             .algorithm = "pack-quantized",
             .scheme = QuantScheme::kCompressedPack,
             .exclude = std::move(*exclude),
-            .bits = static_cast<std::uint8_t>(*num_bits->int64()),
-            .group_size = static_cast<std::uint32_t>(*grp_size->int64()),
-            .zero_point = !symmetric,
-            .symmetric = symmetric,
+            .bits = *bits,
+            .group_size = *group_size,
+            .zero_point = !*symmetric,
+            .symmetric = *symmetric,
         };
         return std::optional<Quantization>(std::move(q));
       }
       return Refuse(Rule::kUnsupported, "a compressed-tensors format the reader cannot describe");
+    }
+    if (m == "mxfp4") {
+      auto exclude = Patterns(object);
+      if (!exclude) return std::unexpected(exclude.error());
+      Quantization q{
+          .method = "mxfp4",
+          .algorithm = "mxfp4",
+          .scheme = QuantScheme::kMxfp4,
+          .exclude = std::move(*exclude),
+      };
+      return std::optional<Quantization>(std::move(q));
     }
     if (m == "awq") {
       std::int64_t bits = 0;
@@ -436,11 +505,278 @@ bool Charge(std::uint64_t& budget, std::uint64_t steps) {
   return true;
 }
 
+bool MatchEscapedClass(char code, char c) {
+  switch (code) {
+    case 'd':
+      return c >= '0' && c <= '9';
+    case 'D':
+      return !(c >= '0' && c <= '9');
+    case 'w':
+      return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    case 'W':
+      return !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '_');
+    case 's':
+      return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+    case 'S':
+      return !(c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v');
+    default:
+      return c == code;
+  }
+}
+
+bool MatchCharClass(std::string_view cls, char c) {
+  bool negate = false;
+  std::size_t i = 0;
+  if (!cls.empty() && cls[0] == '^') {
+    negate = true;
+    ++i;
+  }
+  bool matched = false;
+  while (i < cls.size()) {
+    if (cls[i] == '\\' && i + 1 < cls.size()) {
+      if (MatchEscapedClass(cls[i + 1], c)) matched = true;
+      i += 2;
+      continue;
+    }
+    if (i + 2 < cls.size() && cls[i + 1] == '-' && cls[i + 2] != '\\') {
+      if (static_cast<unsigned char>(c) >= static_cast<unsigned char>(cls[i]) &&
+          static_cast<unsigned char>(c) <= static_cast<unsigned char>(cls[i + 2])) {
+        matched = true;
+      }
+      i += 3;
+      continue;
+    }
+    if (cls[i] == c) matched = true;
+    ++i;
+  }
+  return negate ? !matched : matched;
+}
+
+// Bounded regex matcher for `re:` exclusion patterns (`^`, `$`, `.`, `\d`,
+// `\w`, `\s`, escaped literals, `[...]`, `(...)`, `|`, `*`, `+`, `?`).
+std::optional<bool> MatchesRegexHere(std::string_view pat, std::string_view text, std::size_t pos,
+                                     std::uint64_t& budget, unsigned depth = 0) {
+  if (depth > 64) return false;
+  if (!Charge(budget, 1)) return std::nullopt;
+
+  // Handle top-level alternation `a|b`.
+  {
+    int paren = 0;
+    bool in_cls = false;
+    bool esc = false;
+    for (std::size_t i = 0; i < pat.size(); ++i) {
+      if (esc) {
+        esc = false;
+        continue;
+      }
+      if (pat[i] == '\\') {
+        esc = true;
+        continue;
+      }
+      if (in_cls) {
+        if (pat[i] == ']') in_cls = false;
+        continue;
+      }
+      if (pat[i] == '[') {
+        in_cls = true;
+      } else if (pat[i] == '(') {
+        ++paren;
+      } else if (pat[i] == ')') {
+        --paren;
+      } else if (pat[i] == '|' && paren == 0) {
+        const auto left = MatchesRegexHere(pat.substr(0, i), text, pos, budget, depth + 1);
+        if (!left) return std::nullopt;
+        if (*left) return true;
+        return MatchesRegexHere(pat.substr(i + 1), text, pos, budget, depth + 1);
+      }
+    }
+  }
+
+  if (pat.empty()) return true;
+
+  if (pat[0] == '^') {
+    if (pos != 0) return false;
+    return MatchesRegexHere(pat.substr(1), text, pos, budget, depth + 1);
+  }
+  if (pat[0] == '$') {
+    if (pat.size() == 1) return pos == text.size();
+    if (pos != text.size()) return false;
+    return MatchesRegexHere(pat.substr(1), text, pos, budget, depth + 1);
+  }
+
+  // Parse one atom from `pat[0..atom_end)`.
+  std::size_t atom_end = 1;
+  if (pat[0] == '\\') {
+    atom_end = std::min<std::size_t>(2, pat.size());
+  } else if (pat[0] == '[') {
+    bool esc = false;
+    while (atom_end < pat.size()) {
+      if (esc) {
+        esc = false;
+      } else if (pat[atom_end] == '\\') {
+        esc = true;
+      } else if (pat[atom_end] == ']') {
+        ++atom_end;
+        break;
+      }
+      ++atom_end;
+    }
+  } else if (pat[0] == '(') {
+    int paren = 1;
+    bool in_cls = false;
+    bool esc = false;
+    while (atom_end < pat.size() && paren > 0) {
+      if (esc) {
+        esc = false;
+      } else if (pat[atom_end] == '\\') {
+        esc = true;
+      } else if (in_cls) {
+        if (pat[atom_end] == ']') in_cls = false;
+      } else if (pat[atom_end] == '[') {
+        in_cls = true;
+      } else if (pat[atom_end] == '(') {
+        ++paren;
+      } else if (pat[atom_end] == ')') {
+        --paren;
+      }
+      ++atom_end;
+    }
+  }
+
+  const std::string_view atom = pat.substr(0, atom_end);
+  char quant = '\0';
+  std::size_t rest_start = atom_end;
+  if (rest_start < pat.size() &&
+      (pat[rest_start] == '*' || pat[rest_start] == '+' || pat[rest_start] == '?')) {
+    quant = pat[rest_start];
+    ++rest_start;
+    if (rest_start < pat.size() && pat[rest_start] == '?') {
+      ++rest_start;  // non-greedy modifier
+    }
+  }
+  const std::string_view rest = pat.substr(rest_start);
+
+  const auto match_single = [&](std::size_t at) -> std::optional<bool> {
+    if (at >= text.size()) return false;
+    if (!Charge(budget, 1)) return std::nullopt;
+    const char c = text[at];
+    if (atom[0] == '.') return c != '\n';
+    if (atom[0] == '\\') {
+      return atom.size() >= 2 ? MatchEscapedClass(atom[1], c) : (c == '\\');
+    }
+    if (atom[0] == '[') {
+      return MatchCharClass(atom.substr(1, atom.size() >= 2 ? atom.size() - 2 : 0), c);
+    }
+    return c == atom[0];
+  };
+
+  if (atom[0] == '(') {
+    std::string_view inner = atom.substr(1, atom.size() >= 2 ? atom.size() - 2 : 0);
+    if (inner.starts_with("?:")) inner.remove_prefix(2);
+    if (quant == '\0') {
+      // Try matching `inner` on a prefix `text[pos..mid)` followed by `rest` at `mid`.
+      for (std::size_t mid = pos; mid <= text.size(); ++mid) {
+        const auto m1 = MatchesRegexHere(inner, text.substr(0, mid), pos, budget, depth + 1);
+        if (!m1) return std::nullopt;
+        if (*m1) {
+          const auto m2 = MatchesRegexHere(rest, text, mid, budget, depth + 1);
+          if (!m2) return std::nullopt;
+          if (*m2) return true;
+        }
+      }
+      return false;
+    }
+    if (quant == '?') {
+      const auto skip = MatchesRegexHere(rest, text, pos, budget, depth + 1);
+      if (!skip) return std::nullopt;
+      if (*skip) return true;
+      return MatchesRegexHere(std::string(inner) + std::string(rest), text, pos, budget, depth + 1);
+    }
+    // For `*` or `+` on a group:
+    if (quant == '*') {
+      const auto skip = MatchesRegexHere(rest, text, pos, budget, depth + 1);
+      if (!skip) return std::nullopt;
+      if (*skip) return true;
+    }
+    for (std::size_t mid = pos + 1; mid <= text.size(); ++mid) {
+      const auto m1 = MatchesRegexHere(inner, text.substr(0, mid), pos, budget, depth + 1);
+      if (!m1) return std::nullopt;
+      if (*m1) {
+        const auto m2 = MatchesRegexHere(rest, text, mid, budget, depth + 1);
+        if (!m2) return std::nullopt;
+        if (*m2) return true;
+        const auto m3 = MatchesRegexHere(pat, text, mid, budget, depth + 1);
+        if (!m3) return std::nullopt;
+        if (*m3) return true;
+      }
+    }
+    return false;
+  }
+
+  if (quant == '\0') {
+    const auto ok = match_single(pos);
+    if (!ok) return std::nullopt;
+    if (!*ok) return false;
+    return MatchesRegexHere(rest, text, pos + 1, budget, depth + 1);
+  }
+  if (quant == '?') {
+    const auto ok = match_single(pos);
+    if (!ok) return std::nullopt;
+    if (*ok) {
+      const auto m1 = MatchesRegexHere(rest, text, pos + 1, budget, depth + 1);
+      if (!m1) return std::nullopt;
+      if (*m1) return true;
+    }
+    return MatchesRegexHere(rest, text, pos, budget, depth + 1);
+  }
+  // `*` or `+` on a single-char atom.
+  std::size_t max_end = pos;
+  while (max_end < text.size()) {
+    const auto ok = match_single(max_end);
+    if (!ok) return std::nullopt;
+    if (!*ok) break;
+    ++max_end;
+  }
+  const std::size_t min_end = (quant == '+') ? (pos + 1) : pos;
+  if (max_end < min_end) return false;
+  for (std::size_t cur = max_end; cur >= min_end; --cur) {
+    const auto m = MatchesRegexHere(rest, text, cur, budget, depth + 1);
+    if (!m) return std::nullopt;
+    if (*m) return true;
+    if (cur == min_end) break;
+  }
+  return false;
+}
+
+std::optional<bool> MatchesRegex(std::string_view pattern, std::string_view name,
+                                 std::uint64_t& budget) {
+  if (pattern.starts_with('^')) {
+    return MatchesRegexHere(pattern.substr(1), name, 0, budget);
+  }
+  for (std::size_t start = 0; start <= name.size(); ++start) {
+    const auto m = MatchesRegexHere(pattern, name, start, budget);
+    if (!m) return std::nullopt;
+    if (*m) return true;
+  }
+  return false;
+}
+
 // The configured scheme of module `m` (none when matching spent the budget).
 std::optional<Covered> Configured(const Quantization& q, std::string_view m,
                                   std::uint64_t& budget) {
   if (q.scheme) {
     for (const std::string& p : q.exclude) {
+      if (p.starts_with("re:")) {
+        const auto matched = MatchesRegex(std::string_view(p).substr(3), m, budget);
+        if (!matched) {
+          return std::nullopt;
+        }
+        if (*matched) {
+          return Covered{};
+        }
+        continue;
+      }
       if (!p.contains('*') && !p.contains('?')) {
         // A comparison reads up to the shorter name and one byte more.
         if (!Charge(budget, std::min(p.size(), m.size()) + 1)) {
@@ -717,9 +1053,221 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
         name.ends_with(".weight_packed") || name.ends_with(".weight_global_scale") ||
         name.ends_with(".qweight") || name.ends_with(".scales") || name.ends_with(".qzeros") ||
         name.ends_with(".weight_zero_point") || name.ends_with(".g_idx") || name == "g_idx" ||
-        name.ends_with(".weight_g_idx") || name.ends_with(".weight_shape");
+        name.ends_with(".weight_g_idx") || name.ends_with(".weight_shape") ||
+        name.ends_with("_blocks") || name.ends_with("_scales") || name.ends_with("_bias");
     if (scale || weight || awq_gptq_part) {
       return Refuse(Rule::kQuantization, "a quantized weight with an empty part");
+    }
+  }
+
+  if (q.scheme == QuantScheme::kMxfp4) {
+    std::uint64_t mxfp4_budget = kMatchBudget;
+    std::vector<Tensor> synthesized_mxfp4;
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+      const std::string_view name = tensors[i].name;
+      constexpr std::string_view kDownScales = ".down_proj_scales";
+      constexpr std::string_view kGateUpScales = ".gate_up_proj_scales";
+      if (name.ends_with(kDownScales) && name.size() > kDownScales.size()) {
+        const std::string module(name.substr(0, name.size() - kDownScales.size()));
+        const auto covered = Configured(q, module, mxfp4_budget);
+        if (!covered) {
+          return Refuse(Rule::kBounds,
+                        "quantization exclusions beyond the reader's matching budget");
+        }
+        if (covered->scheme && !find(module + ".down_proj_blocks")) {
+          return RefuseTensor(Rule::kQuantization, "MXFP4 scales missing blocks companion",
+                              tensors[i], i);
+        }
+      } else if (name.ends_with(kGateUpScales) && name.size() > kGateUpScales.size()) {
+        const std::string module(name.substr(0, name.size() - kGateUpScales.size()));
+        const auto covered = Configured(q, module, mxfp4_budget);
+        if (!covered) {
+          return Refuse(Rule::kBounds,
+                        "quantization exclusions beyond the reader's matching budget");
+        }
+        if (covered->scheme && !find(module + ".gate_up_proj_blocks")) {
+          return RefuseTensor(Rule::kQuantization, "MXFP4 scales missing blocks companion",
+                              tensors[i], i);
+        }
+      }
+    }
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+      const std::string_view name = tensors[i].name;
+      constexpr std::string_view kDownBlocks = ".down_proj_blocks";
+      constexpr std::string_view kGateUpBlocks = ".gate_up_proj_blocks";
+      const bool is_down = name.ends_with(kDownBlocks) && name.size() > kDownBlocks.size();
+      const bool is_gate_up =
+          !is_down && name.ends_with(kGateUpBlocks) && name.size() > kGateUpBlocks.size();
+      if (!is_down && !is_gate_up) continue;
+
+      const std::string module(
+          name.substr(0, name.size() - (is_down ? kDownBlocks.size() : kGateUpBlocks.size())));
+      const auto covered = Configured(q, module, mxfp4_budget);
+      if (!covered) {
+        return Refuse(Rule::kBounds, "quantization exclusions beyond the reader's matching budget");
+      }
+      if (!covered->scheme) continue;
+
+      const std::string scale_name =
+          module + (is_down ? ".down_proj_scales" : ".gate_up_proj_scales");
+      const std::string bias_name =
+          module + (is_down ? ".down_proj_bias" : ".gate_up_proj_bias");
+      const auto scale_idx = find(scale_name);
+      if (!scale_idx) {
+        return RefuseTensor(Rule::kQuantization, "MXFP4 blocks missing scales companion",
+                            tensors[i], i);
+      }
+      const auto bias_idx = find(bias_name);
+
+      Tensor& w = tensors[i];
+      Tensor& s = tensors[*scale_idx];
+      if (w.dtype != "U8" || (s.dtype != "U8" && s.dtype != "F8_E8M0")) {
+        return RefuseTensor(Rule::kQuantization,
+                            "MXFP4 blocks must be U8 and scales must be U8 or F8_E8M0", w, i);
+      }
+      if (w.dims.size() != 4 || s.dims.size() != 3 || w.dims[3] != 16 || w.dims[0] == 0 ||
+          w.dims[1] == 0 || w.dims[2] == 0 || s.dims[0] != w.dims[0] || s.dims[1] != w.dims[1] ||
+          s.dims[2] != w.dims[2]) {
+        return RefuseTensor(Rule::kQuantization,
+                            "MXFP4 blocks and scales dimensions disagree with 32-element blocks", w,
+                            i);
+      }
+      const std::uint64_t E = w.dims[0];
+      const std::uint64_t rows = w.dims[1];
+      const std::uint64_t G = w.dims[2];
+      const std::uint64_t K = G * 32;
+
+      if (is_down) {
+        format::TensorFormat f{
+            .encoding = Encoding::kMxfp4,
+            .layout = format::Layout::kSplit,
+            .shape = {.ne = {K, rows, E, 1}, .rank = 3},
+        };
+        const auto parts = format::PartsOf(f);
+        if (!parts || parts->Find(PartRole::kCodes)->bytes != w.extent.bytes ||
+            parts->Find(PartRole::kBlockScales)->bytes != s.extent.bytes) {
+          return RefuseTensor(Rule::kQuantization,
+                              "MXFP4 down_proj extents disagree with format size", w, i);
+        }
+        w.name = module + ".down_proj.weight";
+        w.dims = {E, rows, G * 16};
+        w.format = f;
+        w.part = PartRole::kCodes;
+        w.experts = true;
+
+        s.name = module + ".down_proj.scales";
+        s.dims = {E, rows, G};
+        s.format = f;
+        s.part = PartRole::kBlockScales;
+        s.experts = true;
+
+        if (bias_idx) {
+          Tensor& b = tensors[*bias_idx];
+          if (b.dims.size() != 2 || b.dims[0] != E || b.dims[1] != rows) {
+            return RefuseTensor(Rule::kQuantization,
+                                "MXFP4 down_proj_bias dimensions disagree with experts and rows", b,
+                                *bias_idx);
+          }
+          b.name = module + ".down_proj.bias";
+          b.experts = false;
+        }
+      } else {
+        if (rows % 2 != 0) {
+          return RefuseTensor(Rule::kQuantization,
+                              "MXFP4 gate_up_proj rows must be even for gate/up deinterleaving", w,
+                              i);
+        }
+        const std::uint64_t F = rows / 2;
+        format::TensorFormat f{
+            .encoding = Encoding::kMxfp4,
+            .layout = format::Layout::kSplit,
+            .shape = {.ne = {K, F, E, 1}, .rank = 3},
+        };
+        const auto parts = format::PartsOf(f);
+        if (!parts || parts->Find(PartRole::kCodes)->bytes * 2 != w.extent.bytes ||
+            parts->Find(PartRole::kBlockScales)->bytes * 2 != s.extent.bytes) {
+          return RefuseTensor(Rule::kQuantization,
+                              "MXFP4 gate_up_proj extents disagree with format size", w, i);
+        }
+        w.name = module + ".gate_proj.weight";
+        w.dims = {E, F, G * 16};
+        w.format = f;
+        w.part = PartRole::kCodes;
+        w.experts = true;
+        w.affine_pack = AffinePackInfo{
+            .kind = AffinePackKind::kSymmetricMidpointZeros,
+            .k = 2 * F * E,
+            .n = G * 16,
+            .group = 1,
+            .bits = 0,
+            .scale_bytes = 1,
+            .gptq_v1_offset = false,
+        };
+        Tensor w_up = w;
+        w_up.name = module + ".up_proj.weight";
+        w_up.affine_pack->gptq_v1_offset = true;
+        synthesized_mxfp4.push_back(std::move(w_up));
+
+        s.name = module + ".gate_proj.scales";
+        s.dims = {E, F, G};
+        s.format = f;
+        s.part = PartRole::kBlockScales;
+        s.experts = true;
+        s.affine_pack = AffinePackInfo{
+            .kind = AffinePackKind::kSymmetricMidpointZeros,
+            .k = 2 * F * E,
+            .n = G,
+            .group = 1,
+            .bits = 0,
+            .scale_bytes = 1,
+            .gptq_v1_offset = false,
+        };
+        Tensor s_up = s;
+        s_up.name = module + ".up_proj.scales";
+        s_up.affine_pack->gptq_v1_offset = true;
+        synthesized_mxfp4.push_back(std::move(s_up));
+
+        if (bias_idx) {
+          Tensor& b = tensors[*bias_idx];
+          const auto b_enc = format::EncodingOfDtype(b.dtype);
+          const std::uint8_t b_elem_bytes = (b.dtype == "F32")                        ? 4U
+                                            : (b.dtype == "BF16" || b.dtype == "F16") ? 2U
+                                                                                      : 0U;
+          if (!b_enc || b_elem_bytes == 0 || b.dims.size() != 2 || b.dims[0] != E ||
+              b.dims[1] != 2 * F || b.extent.bytes != 2 * F * E * b_elem_bytes) {
+            return RefuseTensor(Rule::kQuantization,
+                                "MXFP4 gate_up_proj_bias dimensions or dtype invalid", b,
+                                *bias_idx);
+          }
+          format::TensorFormat bf{
+              .encoding = *b_enc,
+              .layout = format::Layout::kDense,
+              .shape = {.ne = {F, E, 1, 1}, .rank = 2},
+          };
+          b.name = module + ".gate_proj.bias";
+          b.dims = {E, F};
+          b.format = bf;
+          b.part = PartRole::kData;
+          b.experts = false;
+          b.affine_pack = AffinePackInfo{
+              .kind = AffinePackKind::kSymmetricMidpointZeros,
+              .k = 2 * F * E,
+              .n = 1,
+              .group = 1,
+              .bits = 0,
+              .scale_bytes = b_elem_bytes,
+              .gptq_v1_offset = false,
+          };
+          Tensor b_up = b;
+          b_up.name = module + ".up_proj.bias";
+          b_up.affine_pack->gptq_v1_offset = true;
+          synthesized_mxfp4.push_back(std::move(b_up));
+        }
+      }
+    }
+    if (!synthesized_mxfp4.empty()) {
+      tensors.insert(tensors.end(), std::make_move_iterator(synthesized_mxfp4.begin()),
+                     std::make_move_iterator(synthesized_mxfp4.end()));
     }
   }
 
@@ -913,9 +1461,10 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
         gptq_v1_offset = !q.gptq_v2;
       } else {
         // kCompressedPack
-        if (w.dtype != "I32") {
+        if (w.dtype != "I32" || (zero_idx && tensors[*zero_idx].dtype != "I32")) {
           return RefuseTensor(Rule::kQuantization,
-                              "compressed-tensors pack-quantized weight must be I32", w, i);
+                              "compressed-tensors pack-quantized weight and zeros must be I32", w,
+                              i);
         }
         const std::uint64_t pack = 32U / bits;
         if (group == 0 || group < pack) {
@@ -976,6 +1525,7 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
         }
       }
 
+      bool z_row_packed = false;
       if (zero_idx) {
         Tensor& z = tensors[*zero_idx];
         if (q.scheme == QuantScheme::kAwq) {
@@ -985,9 +1535,15 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
           }
         } else {
           const std::uint64_t pack = 32U / bits;
-          if (z.dims[0] != G || z.dims[1] != N / pack) {
+          const bool g_by_n = (z.dims[0] == G && z.dims[1] == N / pack);
+          const bool n_by_g =
+              (q.scheme == QuantScheme::kCompressedPack && z.dims[0] == N / pack && z.dims[1] == G);
+          if (!g_by_n && !n_by_g) {
             return RefuseTensor(Rule::kQuantization,
                                 "quantized zero dimensions disagree with G and N", z, *zero_idx);
+          }
+          if (q.scheme == QuantScheme::kCompressedPack) {
+            z_row_packed = (G == N / pack) ? !s_needs_transpose : n_by_g;
           }
         }
       }
@@ -1066,7 +1622,8 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
             .n = N,
             .group = group,
             .bits = bits,
-            .scale_bytes = scale_bytes,
+            .scale_bytes =
+                z_row_packed ? static_cast<std::uint8_t>(scale_bytes | 0x80U) : scale_bytes,
             .gptq_v1_offset = gptq_v1_offset,
         };
       } else {

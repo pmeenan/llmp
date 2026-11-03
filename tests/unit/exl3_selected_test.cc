@@ -99,11 +99,13 @@ struct Product {
   ir::Node node;
 };
 Product Make(ggml_context* context, int rows, int k, int n, Encoding output, int bits = 4,
-             fmt::Codebook codebook = fmt::Codebook::kMcg) {
+             fmt::Codebook codebook = fmt::Codebook::kMcg, bool half_bit = false) {
   Product result;
   auto& weight = result.inputs[0];
   weight.desc.format = {.encoding = Encoding::kExl3Trellis,
-                        .params = {.k_bits = static_cast<std::uint8_t>(bits), .codebook = codebook},
+                        .params = {.k_bits = static_cast<std::uint8_t>(bits),
+                                   .codebook = codebook,
+                                   .half_bit = half_bit},
                         .layout = fmt::Layout::kExl3Tiles,
                         .shape = ir::ShapeOf({static_cast<unsigned>(k), static_cast<unsigned>(n)})};
   const auto extents = fmt::PartsOf(weight.desc.format);
@@ -298,6 +300,15 @@ TEST(Exl3SelectedTest, Mul1UsesExactPartsCapacityAndSourceIdentityWithoutFrozenP
     auto changed = ex::SelectedSource(ex::FrozenCache::k40G, gemv, changed_capacity, true);
     ASSERT_TRUE(changed) << llmp::test_support::Failed(changed).value_or(std::string{});
     EXPECT_NE(source->ExecutionIdentity(), (*changed)->ExecutionIdentity());
+  }
+  for (int bits = 1; bits <= 3; ++bits) {
+    SCOPED_TRACE(std::format("{}.5", bits));
+    auto product =
+        Make(arena.context(), 2, 384, 512, Encoding::kF32, bits, fmt::Codebook::kMul1, true);
+    ASSERT_EQ(product.inputs[0].parts.size(), 4U);
+    const auto call = source->Lower(gemm, product.node, product.inputs, product.output);
+    ASSERT_TRUE(call) << llmp::test_support::Failed(call).value_or(llmp::kernels::KernelFailure{}).detail;
+    EXPECT_FALSE(source->Lower(vector, product.node, product.inputs, product.output));
   }
   EXPECT_TRUE(source->Tuning(121).empty());
   EXPECT_FALSE(
@@ -1185,17 +1196,22 @@ TEST(Exl3SelectedTest, GenericSourceKeepsGemvAndBiasAdd) {
   EXPECT_TRUE(has("exl3.device.multi_linear.mgemm"));
   EXPECT_TRUE(has("exl3.device.linear.gemv"));
   EXPECT_TRUE(has("exl3.device.bias_add"));
-  EXPECT_FALSE(has("exl3.device.linear.reconstruct"));
+  EXPECT_TRUE(has("exl3.device.linear.reconstruct"));
+  EXPECT_TRUE(has("exl3.device.linear.reconstruct_fused"));
 
   for (const auto& impl : impls) {
     std::string_view native_name = impl.name;
     if (native_name.ends_with(".f32_input")) native_name.remove_suffix(10);
-    if (native_name == "exl3.device.linear.gemv") {
+    if (native_name == "exl3.device.linear.gemv" ||
+        native_name == "exl3.device.linear.reconstruct" ||
+        native_name == "exl3.device.linear.reconstruct_fused") {
       EXPECT_EQ(impl.capability->priority, 1);
     } else {
       EXPECT_EQ(impl.capability->priority, 0);
     }
-    if (native_name == "exl3.device.linear.gemv" || native_name == "exl3.device.linear.gemm") {
+    if (native_name == "exl3.device.linear.gemv" || native_name == "exl3.device.linear.gemm" ||
+        native_name == "exl3.device.linear.reconstruct" ||
+        native_name == "exl3.device.linear.reconstruct_fused") {
       EXPECT_FALSE(impl.capability->needs_tuning);
     }
   }

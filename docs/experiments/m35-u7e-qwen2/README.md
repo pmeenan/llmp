@@ -95,7 +95,7 @@ comparisons remain the historical anchors; it is not a new broad quality gate.
 
 ## Performance and remaining gaps
 
-[Aggregate values and receipt hashes](results.json) retain the two-repeat means.
+The tables below report the two-repeat means; raw per-run JSON and receipt hashes remain outside Git.
 All measured arms below complete exactly 32 tokens per request; each format/arm
 has 14 measured requests plus seven excluded warm-up requests. Native reports
 zero cached prompt tokens. Its overlap-window decode rate is the existing

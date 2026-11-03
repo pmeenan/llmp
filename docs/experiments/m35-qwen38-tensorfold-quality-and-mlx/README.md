@@ -5,7 +5,7 @@
 
 ## 1. Executive Summary
 
-This experiment resolves and closes the **Current TensorFold quality lead** item under **Qwen3.8** in `docs/plan.md` (lines 1463–1472, Spike 61, `docs/decisions.md` D-085, D-107, D-108, D-109, D-121) following prospective protocol `/tmp/protocol-m35-qwen38-tensorfold-quality-and-mlx.md` (SHA-256 `873f27bc195bb73347c669ee38c11e64627b0b8c8d0c0c00efbe6ce40f5d72f1`).
+This experiment resolves and closes the **Current TensorFold quality lead** item under **Qwen3.8** in `docs/plan.md` (lines 1463–1472, Spike 61, `docs/decisions.md` D-085, D-107, D-108, D-109, D-121) following the registered prospective protocol (SHA-256 `873f27bc195bb73347c669ee38c11e64627b0b8c8d0c0c00efbe6ce40f5d72f1`).
 
 The investigation executed two parts on the NVIDIA Blackwell GB10 (`spark-b`):
 1. **Part A — ModelOpt v1 (`02354af162f30b6ec6a117d5311da7d642c5be3128867750be55eeb7b6cd38b9`) Causal Isolation on the Shared Component Engine:**

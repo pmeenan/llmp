@@ -1216,6 +1216,9 @@ bool ModelRunner::unproven() const noexcept {
 }
 
 bool ModelRunner::SettleRowReads(RowTableState& table) {
+  if (table.read_ahead.active()) {
+    (void)table.read_ahead.Pump();
+  }
   if (!table.reads_unproven) return true;
   if (!table.storage) {
     table.reads_unproven = false;
@@ -1286,6 +1289,7 @@ Status ModelRunner::Release() {
   if (prepared_ && config_.retire) config_.retire();
   std::vector<std::string> problems;
   for (auto& table : row_tables_) {
+    table->read_ahead.Cancel();
     const std::array<void*, 1> landings{table->landing_allocation};
     if (node_.RetireRing(std::move(table->storage), landings)) {
       problems.emplace_back("row-table reads remain in flight; their landing and ring are kept");

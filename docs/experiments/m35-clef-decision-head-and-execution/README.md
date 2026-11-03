@@ -3,9 +3,7 @@
 
 # M3.5 Clef Joint Schema Decision Head, Record Encoding, Safetensors Loader, and Batched Execution Report
 
-- **Prospective Protocol:** `/tmp/protocol-m35-clef-decision-head-and-execution.md`
 - **Protocol SHA-256:** `c5bc007504051b1691db95869c1d55fa8dacd6f3b85a2c8a819be7983d05a0f5`
-- **Target Worktree:** `/home/pmeenan/src/llmp-u7a-hc-post`
 - **Archived Checkpoints:**
   - `Cloudflare/clef@2f3de3dd85f379784083b0814d997ab627200f0c` (`hidden_size: 5120`)
   - `Cloudflare/clef-flash@17f0b0ad64efb65d273590632833508766b2aae6` (`hidden_size: 4096`)

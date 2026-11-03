@@ -196,10 +196,29 @@ Ming-Image, MiniMax-H3, Breeze-TTS-2, Kokoro, Qwen3-TTS) have declarative mappin
 in `src/spec/mappings/`, artifact normalization in `src/import/`, and isolated
 component execution / GGML lowering verified in unit tests (`components_catalog_gpu_test.cc`,
 `m35_format_and_kernel_qualification_test.cc`), but are not registered or served
-as complete end-to-end models in `llmp-runtime`.
+as complete end-to-end models in `llmp-runtime`:
+
+- **Image generation (`/v1/images/*`, `/sdapi/v1/*`, chat image routes):** `NodeBackend::GenerateImages`
+  executes `ImageModel::Run` (`Qwen-Image-2.1`) end-to-end via `temp_output_dir` and
+  encodes the generated `width * height * 4` RGBA8 image buffer to PNG.
+- **Decision models (`/v1/systemone`):** `NodeBackend::Decide` executes
+  `model::EncodeClefRecord` and `Llm::PreparePrompt` over declarative `PipelineKind::kDecision`
+  models (or a bound `Llm::ClefDecisionHead` hook) and refuses ordinary LLMs without a
+  decision head (`400 / invalid_model_type`).
+- **Speech, transcription, and video routes (`/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/videos`):**
+  `Server::Make` registers declarative `PipelineKind::kSpeech` (`speech_synthesizer`,
+  `audio_transcriber`) and `PipelineKind::kVideo` (`video_generator`) runners over
+  `ModelRunner`, and `NodeBackend` executes bound `Served` pipeline callbacks while
+  refusing models without a bound pipeline (`400 / invalid_model_type`), with no
+  synthetic audio or video fallbacks.
+- **Multimodal chat intake (`/v1/chat/completions`):** `InspectAndValidateChatMedia`
+  validates inline image, audio, and video headers, dimensions, and context token
+  budgets, and `PrepareChat` retains `validated_media`, `media_conditioning`, and
+  SHA-256 `caller_scope` isolation across shared prefixes.
 
 Similarly, production speculative serving in `llmp-runtime` actively uses `VerifyDraft`,
-`SampleDraft`, `AdmitDraftsByConfidence`, `AcceptanceProfile`, `ProposeHistoryCopyDrafts`,
+`VerifySampledDraft` (over aligned per-proposal `DraftProposalMeta`), `SampleDraft`,
+`AdmitDraftsByConfidence`, `AcceptanceProfile`, `ProposeHistoryCopyDrafts`,
 and `SelectCompatibleCohortGroup` with validated drafter models (such as DSpark and Qwen3.8 MTP),
 whereas advanced drafter pipelines (EAGLE-3, DFlash, Laguna) and multimodal perception
 stages (vision/audio encoders) are contract- and stage-qualified in component fixtures
@@ -1508,8 +1527,9 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   `kDFlash2`, `kDFlashLaguna`, `kMuseGlimmerAssistant`.
 - **Checkpoints:** All 15 archived drafter checkpoints on `/mnt/llm`
   (`src/model/drafter_pipeline.{h,cc}`).
-- **Verified:** Verified config parsing, tensor structure, and operator math
-  ([drafters report](experiments/m35-drafters-eagle3-dflash2-and-mtp/README.md)).
+- **Status:** Component- and stage-verified config parsing, tensor structure, and operator math
+  ([drafters report](experiments/m35-drafters-eagle3-dflash2-and-mtp/README.md));
+  MTP and DSpark/block drafters run in production `Llm` cascades (`src/runtime/llm_execution.cc`).
   Implements EAGLE-3 feature concatenation/fusion, DFlash2 low-rank Markov transition
   codebooks, Gemma 4 masked embedding centroid shortlist (2048 centroids, 262,144-element
   token ordering), LiLiCorr dynamic 1D convolution, and MTP stage validation.
@@ -1520,7 +1540,10 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   carrier at 16 kHz / 128 mels / 30 s windows, `/v1/audio/transcriptions`), `SigLIP`,
   `Llama 4 Tiles`, `Pixtral`, `DeepSeek V4 Vision-Exp` (N-layout), `Qwen3-Omni`, and
   `google/embeddinggemma-2`.
-- **Verified:** Qualified through grid computation, patch extraction, and embedding projections
+- **Status (`C8` open for live `Llm` prefill injection):** Component-qualified through grid
+  computation, patch extraction, and embedding projections, with chat media header/budget
+  intake wired on `/v1/chat/completions`; live encoder-embedding injection into `Llm` prefill
+  steps remains open under `C8`
   ([vision report](experiments/m35-vision-towers-and-multimodal-encoders/README.md),
   [audio report](experiments/m35-audio-intake-and-windowing/README.md),
   [EmbeddingGemma report](experiments/m35-embeddinggemma2-assessment/README.md)).
@@ -1530,8 +1553,12 @@ policy recorded. No broad speed parity claim follows from the batching gain.
 ## Decision Models over Jev /v1/systemone
 
 - **Models:** `Cloudflare/clef`, `Cloudflare/clef-flash`, `Cloudflare/clef-omni`.
-- **Verified:** Qualified across prompt/span encoding, joint schema head evaluation, and
-  ragged multi-request batching
+- **Status (`C8` open for `Server::Start` artifact loading):** Component-qualified across
+  prompt/span encoding, joint schema head evaluation (`EvaluateClefJointHead`), and ragged
+  multi-request batching; `NodeBackend::Decide` executes bound `Llm::ClefDecisionHead` models
+  (with explicit `extract_hidden_states` and `RequestMemory` charging) and refuses ordinary
+  LLMs without a decision head (`400 / invalid_model_type`), while `Server::Start` loading of
+  `joint_head.safetensors` from `[models]` remains open under `C8`
   ([clef report](experiments/m35-clef-decision-head-and-execution/README.md),
   [Jev API report](experiments/m35-jev-systemone-api/README.md)).
   Implements the 125M 2-layer bidirectional non-causal `ClefJointSchemaHead`, TypeSafe wire
@@ -1541,15 +1568,27 @@ policy recorded. No broad speed parity claim follows from the batching gain.
 ## Media Generation and Speech Models
 
 - **Pipelines:**
-  - `Ming-Image-0.1-Design`: 5-component flow-matching DiT, 4-channel RGBA, `/v1/images/generations`,
-    `/sdapi/v1/*`, and chat `message.images`
+  - `Qwen-Image-2.1` & `Ming-Image-0.1-Design`: `Qwen-Image-2.1` single-image generation (`n = 1`)
+    runs end-to-end through `NodeBackend::GenerateImages`, `/v1/images/generations`,
+    `/sdapi/v1/txt2img`, and chat `message.images` (while `/v1/images/edits`, `/sdapi/v1/img2img`,
+    and `n > 1` batching are parsed at the HTTP layer and explicitly refused by
+    `NodeBackend::GenerateImages` until edit/batch diffusion execution is wired under `C8`);
+    `Ming-Image-0.1-Design` 5-component flow-matching DiT and 4-channel RGBA pipeline are
+    component-qualified
     ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
     [WebUI report](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md)).
-  - `MiniMax-H3`: Spatio-temporal DiT, 16× spatial / 4× temporal VAE, `/v1/videos` async job lifecycle
+  - `MiniMax-H3`: Spatio-temporal DiT, 16× spatial / 4× temporal VAE, and `/v1/videos` async job
+    lifecycle (`VideoJobStore` with `RequestMemory` MP4 accounting and cancellation on `DELETE`);
+    `NodeBackend::GenerateVideo` executes bound `Served::video_generator()` callbacks and refuses
+    unbound models (`Server::Start` video runner registration open under `C8`)
     ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
     [routes report](experiments/m35-media-generation-routes/README.md)).
-  - Text-to-Speech: `Breeze-TTS-2`, `Kokoro-82M` (native misaki G2P + safe PyTorch zip/pickle reader),
-    and `Qwen3-TTS-12Hz` (`/v1/audio/speech` with 1-frame priority chunk streaming and speaker cache)
+  - Text-to-Speech & Transcriptions: `Breeze-TTS-2`, `Kokoro-82M` (native misaki G2P + safe PyTorch
+    zip/pickle reader), `Qwen3-TTS-12Hz` (`/v1/audio/speech` with 1-frame priority chunk streaming
+    and speaker cache), and `/v1/audio/transcriptions` are component- and route-qualified;
+    `NodeBackend::SynthesizeSpeech` and `TranscribeAudio` execute bound `Served::speech_synthesizer()`
+    and `Served::audio_transcriber()` callbacks and refuse unbound models (`Server::Start`
+    speech/transcription runner registration open under `C8`)
     ([speech report](experiments/m35-speech-tts-pipelines/README.md)).
   - MCP Media Server: `llmp mcp-media` exposing image/speech/video tools over stdio JSON-RPC 2.0
     ([MCP report](experiments/m35-mcp-media-server/README.md)).

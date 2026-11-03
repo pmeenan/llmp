@@ -9,8 +9,7 @@ This spike implements the shared prefix key and boundary infrastructure from `do
 
 ## Prospective protocol
 
-Prospective protocol `/tmp/protocol-m35-prefix-keys-boundaries.md`
-(SHA-256 `167152658f9459fdc0dd38568147cde24a812a98d90957fc358293b5092eb723`)
+Prospective protocol (SHA-256 `167152658f9459fdc0dd38568147cde24a812a98d90957fc358293b5092eb723`)
 governs the scope, design contracts, and verification criteria.
 
 ## Implementation details

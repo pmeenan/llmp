@@ -51,6 +51,10 @@ const char* DeviceStatus::text() const {
 }
 
 std::expected<Device, Failure> OpenDevice(int ordinal, DeviceSettings settings) {
+  if (!GuardBlockingDriverCall().ok()) {
+    return std::unexpected(
+        Failure{.error = ProviderError::kFailed, .detail = "OpenDevice in submit region"});
+  }
   cudaError_t context = cudaSetDevice(ordinal);
   if (context == cudaSuccess) context = cudaFree(nullptr);
   if (context != cudaSuccess) {
@@ -107,6 +111,9 @@ std::expected<DeviceFacts, DeviceStatus> QueryDeviceFacts(int ordinal) {
 }
 
 std::expected<DeviceMemoryInfo, DeviceStatus> QueryDeviceMemory() {
+  if (const DeviceStatus guard = GuardBlockingDriverCall(); !guard.ok()) {
+    return std::unexpected(guard);
+  }
   DeviceMemoryInfo info;
   if (const cudaError_t r = cudaMemGetInfo(&info.free, &info.total); r != cudaSuccess) {
     return Failed(r);
@@ -128,6 +135,9 @@ DeviceStatus TakeLastError() { return Status(cudaGetLastError()); }
 DeviceStatus PeekLastError() { return Status(cudaPeekAtLastError()); }
 
 std::expected<TimingMark, DeviceStatus> CreateTimingMark() {
+  if (const DeviceStatus guard = GuardBlockingDriverCall(); !guard.ok()) {
+    return std::unexpected(guard);
+  }
   cudaEvent_t event = nullptr;
   if (const cudaError_t r = cudaEventCreate(&event); r != cudaSuccess) {
     return Failed(r);
@@ -151,16 +161,19 @@ std::expected<float, DeviceStatus> ElapsedMilliseconds(TimingMark begin, TimingM
 
 void DestroyTimingMark(TimingMark mark) {
   if (mark.handle != nullptr) {
+    (void)GuardBlockingDriverCall();
     (void)cudaEventDestroy(static_cast<cudaEvent_t>(mark.handle));
   }
 }
 
 void RecordedWork::Reset() {
   if (executable_ != nullptr) {
+    (void)GuardBlockingDriverCall();
     (void)cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(executable_));
     executable_ = nullptr;
   }
   if (recording_ != nullptr) {
+    (void)GuardBlockingDriverCall();
     (void)cudaGraphDestroy(static_cast<cudaGraph_t>(recording_));
     recording_ = nullptr;
   }
@@ -191,6 +204,9 @@ DeviceStatus Replay(const RecordedWork& work, NativeStream stream) {
 }
 
 std::expected<void*, DeviceStatus> AllocatePinned(std::size_t bytes) {
+  if (const DeviceStatus guard = GuardBlockingDriverCall(); !guard.ok()) {
+    return std::unexpected(guard);
+  }
   void* pointer = nullptr;
   if (const cudaError_t r = cudaMallocHost(&pointer, bytes); r != cudaSuccess) {
     return Failed(r);
@@ -200,16 +216,9 @@ std::expected<void*, DeviceStatus> AllocatePinned(std::size_t bytes) {
 
 void FreePinned(void* pointer) {
   if (pointer != nullptr) {
+    (void)GuardBlockingDriverCall();
     (void)cudaFreeHost(pointer);
   }
-}
-
-DeviceStatus GuardBlockingDriverCall() {
-  if (InSubmitRegion()) {
-    RecordSubmitRegionViolation();
-    return Status(cudaErrorNotPermitted);
-  }
-  return DeviceStatus();
 }
 
 }  // namespace llmp::providers

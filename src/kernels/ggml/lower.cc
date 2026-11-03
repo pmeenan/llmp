@@ -1110,7 +1110,7 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
     const auto at = weights_.find(prim.v);
     if (at == weights_.end()) return Refused("a weight the step does not list");
     if (at->second->parts.size() != 1 || d.format.encoding == Encoding::kMxfp8 ||
-        d.format.encoding == Encoding::kFp8Scaled ||
+        d.format.encoding == Encoding::kFp8Scaled || d.format.encoding == Encoding::kPq2_0 ||
         (d.format.encoding == Encoding::kNvfp4 &&
          d.format.layout != format::Layout::kGgmlNvfp4Blocks)) {
       return MakeParts(out, d, *at->second);
@@ -1313,6 +1313,13 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
   ggml_tensor* t = ggml_new_tensor(c_, *type, rank, ne.data());
   if (n.key.op == Op::kWeight) {
     const auto at = weights_.find(prim.v);
+    format::TensorFormat expected_format = d.format;
+    expected_format.shape.ne[1] = static_cast<std::uint64_t>(ne[1]);
+    const auto extents = format::PartsOf(expected_format);
+    if (!extents || extents->size() != 1 || (*extents)[0].role != format::PartRole::kData ||
+        ggml_nbytes(t) != (*extents)[0].bytes || ggml_nbytes(t) > (*extents)[0].readable) {
+      return Refused("a weight leaf's GGML byte size disagrees with its format extent");
+    }
     // As the builders bind a block-quantized weight whose rows are not
     // whole padded steps: the artifact's readable range covers the read
     // past each row (artifact/representation.h kGgmlRowPadding).
@@ -1373,8 +1380,12 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
     if (first == nullptr) first = t;
   };
   if (options_.selected_source != nullptr && d.format.encoding == Encoding::kExl3Trellis &&
-      d.format.layout == format::Layout::kExl3Tiles && matrices == 1 && slots == 0) {
-    const auto extents = format::PartsOf(d.format);
+      d.format.layout == format::Layout::kExl3Tiles && matrices >= 1 && slots == 0 &&
+      (!w.ref.expert_array || !in_.addresses.expert_part)) {
+    auto one = d.format;
+    one.shape.rank = 2;
+    one.shape.ne[2] = one.shape.ne[3] = 1;
+    const auto extents = format::PartsOf(one);
     if (!extents || extents->size() != w.parts.size())
       return Refused("invalid selected weight parts");
     for (const auto& extent : extents->parts()) {
@@ -1382,7 +1393,7 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
           w.parts, [&](const auto& entry) { return entry.second == extent.role; });
       if (count != 1 || extent.readable > static_cast<std::uint64_t>(INT64_MAX))
         return Refused("missing, duplicate or oversized selected weight part");
-      part(extent.role, bytes(static_cast<std::int64_t>(extent.readable), 1, 1));
+      part(extent.role, bytes(static_cast<std::int64_t>(extent.readable), matrices, 1));
     }
   } else if (options_.selected_source != nullptr && w.ref.expert_array && !BlockScaledGemm(out)) {
     // The selected decoder owns the format; every physical part is carried
@@ -1492,7 +1503,7 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeParts(TensorId out,
   } else if (options_.selected_source != nullptr && slots == 0 && !w.ref.expert_array &&
              (d.format.encoding == Encoding::kNvfp4 || d.format.encoding == Encoding::kAffine ||
               d.format.encoding == Encoding::kMxfp4 || d.format.encoding == Encoding::kMxfp8 ||
-              d.format.encoding == Encoding::kFp8Scaled)) {
+              d.format.encoding == Encoding::kFp8Scaled || d.format.encoding == Encoding::kPq2_0)) {
     // Generic resident multipart weights, including stacked and batched
     // matrices. The format owns the byte geometry (atoms include padding).
     const auto extents = format::PartsOf(d.format);
@@ -1536,7 +1547,7 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Mask(const ir::Graph& graph
   const bool frozen = cells.cells.frozen;
   const bool ahead = p.kind == ir::MaskKind::kAhead;
   const std::uint32_t window = p.kind == ir::MaskKind::kWindow || ahead ? p.window : 0U;
-  if (!options_.device_masks || cells.cells.block != 0) {
+  if (!options_.device_masks || cells.cells.block != 0 || p.chunked) {
     if (frozen && !options_.frozen_host_masks) {
       return Refused("a frozen read's host mask without a stager that builds it");
     }
@@ -1555,7 +1566,8 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Mask(const ir::Graph& graph
                          .read = out.ne(0),
                          .window = window,
                          .mask_rows = static_cast<std::uint32_t>(out.ne(1)),
-                         .ahead = ahead};
+                         .ahead = ahead,
+                         .chunked = p.chunked};
     input_leaves_.emplace_back(t, slot);
     out_.leaves.push_back({.tensor = t, .primitive = slot.tensor});
     return t;
@@ -2600,6 +2612,32 @@ std::expected<void, KernelFailure> Lowering::Bind() {
   // A measurement binds placeholders where it has no address; a program
   // that runs is refused one (a weight or state the caller does not bind).
   for (const auto& [t, w] : weight_leaves_) {
+    if (!w->tensor.valid() || w->tensor.v >= g_.tensor_count() || w->parts.size() != 1 ||
+        w->parts.front().second != format::PartRole::kData)
+      return Refused("a weight leaf lacks its single-part primitive binding");
+    format::TensorFormat expected_format = g_.tensor(w->tensor).format;
+    expected_format.shape.ne[1] = static_cast<std::uint64_t>(t->ne[1]);
+    const auto extents = format::PartsOf(expected_format);
+    if (!extents || extents->size() != 1 || (*extents)[0].role != format::PartRole::kData)
+      return Refused("a weight leaf's format extent is invalid at bind");
+    const std::uint64_t stride =
+        (w->ref.expert_array && options_.expert_stride) ? options_.expert_stride(w->ref) : 0;
+    if (stride == 0) {
+      if (ggml_nbytes(t) != (*extents)[0].bytes || ggml_nbytes(t) > (*extents)[0].readable)
+        return Refused("a weight leaf's bound GGML byte size disagrees with its readable extent");
+    } else {
+      const std::uint64_t experts = static_cast<std::uint64_t>(t->ne[2]);
+      const std::uint64_t one_bytes = experts != 0 ? (*extents)[0].bytes / experts : 0;
+      const std::uint64_t expected_nbytes =
+          experts != 0 ? (experts - 1) * stride + one_bytes : 0;
+      if (one_bytes > stride || ggml_nbytes(t) != expected_nbytes)
+        return Refused("an expert weight leaf's bound GGML byte size disagrees with its pitch");
+    }
+    if (w->ref.expert_array && addresses.expert_part) {
+      if (const auto binding = addresses.expert_part(w->ref.stage, w->parts.front().first);
+          binding && binding->bytes < ggml_nbytes(t))
+        return Refused("an expert weight's bound bytes are smaller than ggml_nbytes");
+    }
     const std::uint64_t address =
         addresses.weight ? addresses.weight(w->ref, w->parts.front().second) : 0;
     if (address == 0 && !addresses.measuring())
@@ -2655,10 +2693,12 @@ std::expected<void, KernelFailure> Lowering::Bind() {
       if (named != w->parts.end()) {
         const auto binding = addresses.expert_part(w->ref.stage, named->first);
         if (binding &&
-            (binding->format.encoding == Encoding::kNvfp4 ||
-             binding->format.encoding == Encoding::kAffine ||
-             binding->format.encoding == Encoding::kFp8Scaled) &&
-            binding->format.layout == format::Layout::kSplit) {
+            (((binding->format.encoding == Encoding::kNvfp4 ||
+               binding->format.encoding == Encoding::kAffine ||
+               binding->format.encoding == Encoding::kFp8Scaled) &&
+              binding->format.layout == format::Layout::kSplit) ||
+             (binding->format.encoding == Encoding::kExl3Trellis &&
+              binding->format.layout == format::Layout::kExl3Tiles))) {
           if (address != 0 && address != binding->address)
             return Refused("split source binding differs from the ordinary weight address");
           address = binding->address;
@@ -4594,7 +4634,7 @@ std::expected<void, KernelFailure> Lowering::MakeSpecial(NodeId id, const ir::No
       const std::int64_t b = static_cast<std::int64_t>(v.ne(3));
       const std::int64_t dk = static_cast<std::int64_t>(p_.tensor(n.src[0]).ne(0));
       ggml_tensor* result = nullptr;
-      if (dk != d) {
+      if (Selected(id) == kGdnRectName || dk != d) {
         result = GatedDeltaNetRect(c_, src(0), src(1), src(2), src(3), src(4), src(5));
       } else {
         result = ggml_gated_delta_net(c_, src(0), src(1), src(2), src(3), src(4), src(5), 1);

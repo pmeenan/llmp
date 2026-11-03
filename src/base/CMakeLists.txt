@@ -12,7 +12,7 @@ target_include_directories(llmp_surface_versions INTERFACE "${PROJECT_SOURCE_DIR
 # Invariant checks (check.h), typed identities (ids.h), byte counts
 # (bytes.h), process-lifetime retention (process_retention.h), SHA-256
 # (sha256.h) and XXH3 (xxh3.h).
-add_library(llmp_base STATIC check.cc process_retention.cc sha256.cc sha256_aarch64.cc xxh3.cc)
+add_library(llmp_base STATIC check.cc media.cc process_retention.cc sha256.cc sha256_aarch64.cc xxh3.cc)
 target_include_directories(llmp_base PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_base PRIVATE llmp_warnings)
 

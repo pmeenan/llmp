@@ -171,10 +171,13 @@ std::expected<void, KernelFailure> CheckSliceBounds(int slices, int blocks) {
 }  // namespace
 
 bool RateCompiled(format::Codebook codebook, int bits, bool half_bit) {
+  if (bits < 1 || bits > 8 || (half_bit && bits > 7)) {
+    return false;
+  }
   return std::ranges::contains(kCompiledVariants, Variant{bits, codebook, half_bit});
 }
 bool GemvRateCompiled(format::Codebook codebook, int bits, bool half_bit) {
-  if (half_bit) {
+  if (half_bit || bits < 1 || bits > 8) {
     return false;
   }
   return std::ranges::contains(kGemvVariants, Variant{bits, codebook, false});
@@ -196,7 +199,7 @@ int UpstreamCodebook(format::Codebook codebook) {
 int OutputBytes(Output output) { return output == Output::kF32 ? 4 : 2; }
 
 std::uint64_t TrellisBytes(const Weights& w) {
-  if (w.k < 0 || w.n < 0 || w.bits < 0) {
+  if (w.k < 0 || w.n < 0 || w.bits < 0 || (w.half_bit && (w.bits < 1 || w.bits > 7))) {
     return 0;
   }
   return static_cast<std::uint64_t>(w.k / 16) * static_cast<std::uint64_t>(w.n / 16) *
@@ -383,6 +386,153 @@ std::expected<void, KernelFailure> CheckMultiGemm(const MultiLinearOperands& o,
     return Rejected(std::format("a grid of {} blocks", plan.blocks));
   }
   if (auto bounds = CheckSliceBounds(Slices(plan.shape, o.first), plan.blocks); !bounds) {
+    return bounds;
+  }
+  return CheckCoresident(plan.blocks * plan.concurrency, coresident);
+}
+
+std::expected<void, KernelFailure> CheckRoutedGemm(const RoutedLinearOperands& o,
+                                                   const MultiGemmPlan& plan, int coresident,
+                                                   std::uint64_t locks) {
+  if (auto weights = CheckWeights(o.weights); !weights) {
+    return weights;
+  }
+  if (o.experts < 1 || o.experts > kMaxRoutedExperts) {
+    return Rejected(std::format("{} experts; a routed launch takes 1 to {}", o.experts,
+                                kMaxRoutedExperts));
+  }
+  if (o.used < 1 || o.tokens < 1 ||
+      static_cast<std::uint64_t>(o.used) * static_cast<std::uint64_t>(o.tokens) >
+          static_cast<std::uint64_t>(kMaxRoutedPairs)) {
+    return Rejected(std::format("{} × {} routed pairs; at most {}", o.used, o.tokens,
+                                kMaxRoutedPairs));
+  }
+  if (o.x_lanes != 1 && o.x_lanes != o.used) {
+    return Rejected(std::format("x_lanes {} must be 1 or used ({})", o.x_lanes, o.used));
+  }
+  const auto pairs = static_cast<std::uint64_t>(o.used) * static_cast<std::uint64_t>(o.tokens);
+  if (auto extent = CheckExtent(1, o.weights.k, static_cast<int>(pairs)); !extent) {
+    return extent;
+  }
+  if (auto extent = CheckExtent(1, o.weights.n, static_cast<int>(pairs)); !extent) {
+    return extent;
+  }
+  const std::uint64_t t_bytes = TrellisBytes(o.weights);
+  const std::uint64_t suh_bytes = Half(static_cast<std::uint64_t>(o.weights.k));
+  const std::uint64_t svh_bytes = Half(static_cast<std::uint64_t>(o.weights.n));
+  if (o.experts > 1) {
+    if (o.trellis_pitch < t_bytes || o.trellis_pitch % 16 != 0) {
+      return Rejected("routed trellis pitch is smaller than one trellis or not 16-byte aligned");
+    }
+    if (o.suh_pitch < suh_bytes || o.suh_pitch % 8 != 0) {
+      return Rejected("routed suh pitch is smaller than one vector or not 8-byte aligned");
+    }
+    if (o.svh_pitch < svh_bytes || o.svh_pitch % 8 != 0) {
+      return Rejected("routed svh pitch is smaller than one vector or not 8-byte aligned");
+    }
+  }
+  std::uint64_t t_span = 0, suh_span = 0, svh_span = 0;
+  const auto extra = static_cast<std::uint64_t>(o.experts - 1);
+  if (__builtin_mul_overflow(extra, o.trellis_pitch, &t_span) ||
+      __builtin_add_overflow(t_span, t_bytes, &t_span) ||
+      __builtin_mul_overflow(extra, o.suh_pitch, &suh_span) ||
+      __builtin_add_overflow(suh_span, suh_bytes, &suh_span) ||
+      __builtin_mul_overflow(extra, o.svh_pitch, &svh_span) ||
+      __builtin_add_overflow(svh_span, svh_bytes, &svh_span)) {
+    return Rejected("routed expert weight span overflows");
+  }
+  const Range trellis_all{"the trellis", o.weights.trellis, t_span};
+  const Range suh_all{"suh", o.weights.suh, suh_span};
+  const Range svh_all{"svh", o.weights.svh, svh_span};
+  if (auto checked = CheckRange(trellis_all, 16); !checked) return checked;
+  if (auto checked = CheckRange(suh_all, 8); !checked) return checked;
+  if (auto checked = CheckRange(svh_all, 8); !checked) return checked;
+  if (auto disjoint = Disjoint(trellis_all, {suh_all, svh_all}); !disjoint) return disjoint;
+  if (auto disjoint = Disjoint(suh_all, {svh_all}); !disjoint) return disjoint;
+
+  const std::uint64_t ids_row_bytes = static_cast<std::uint64_t>(o.used) * sizeof(std::int32_t);
+  if (o.tokens > 1 && (o.ids_stride < ids_row_bytes || o.ids_stride % sizeof(std::int32_t) != 0 ||
+                       o.ids_stride / sizeof(std::int32_t) > INT32_MAX)) {
+    return Rejected("routed ids_stride is invalid");
+  }
+  std::uint64_t ids_bytes = 0;
+  if (__builtin_mul_overflow(static_cast<std::uint64_t>(o.tokens - 1), o.ids_stride, &ids_bytes) ||
+      __builtin_add_overflow(ids_bytes, ids_row_bytes, &ids_bytes)) {
+    return Rejected("routed ids byte span overflows");
+  }
+  const Range ids_range{"ids", o.ids, ids_bytes};
+  if (auto checked = CheckRange(ids_range, 4); !checked) return checked;
+
+  const std::uint64_t x_rows =
+      static_cast<std::uint64_t>(o.x_lanes) * static_cast<std::uint64_t>(o.tokens);
+  const std::uint64_t x_elem = o.x_is_f32 ? 4ULL : 2ULL;
+  const Range x_range{"x", o.x, x_rows * static_cast<std::uint64_t>(o.weights.k) * x_elem};
+  if (auto checked = CheckRange(x_range, o.x_is_f32 ? 4 : 8); !checked) return checked;
+
+  const bool needs_x_prep = o.x_is_f32 || (o.tokens > 1 && o.x_lanes == 1);
+  if (!needs_x_prep && o.x_prepared != 0) {
+    return Rejected("unexpected x_prepared when x is directly consumable");
+  }
+  const Range x_prep{"x_prepared", o.x_prepared,
+                     needs_x_prep ? Half(pairs * static_cast<std::uint64_t>(o.weights.k)) : 0};
+  if (needs_x_prep) {
+    if (auto checked = CheckRange(x_prep, 16); !checked) return checked;
+  }
+
+  const Range a_had{"a_had", o.a_had, Half(pairs * static_cast<std::uint64_t>(o.weights.k))};
+  const Range y{"y", o.y,
+                pairs * static_cast<std::uint64_t>(o.weights.n) *
+                    static_cast<std::uint64_t>(OutputBytes(o.output))};
+  const Range lock_area{"the lock area", locks, kLockBytes};
+  const std::uint64_t table_bytes = pairs * sizeof(std::uint64_t);
+  const std::array<Range, 3> tables{{{"the trellis table", o.trellis_table, table_bytes},
+                                     {"the suh table", o.suh_table, table_bytes},
+                                     {"the svh table", o.svh_table, table_bytes}}};
+  for (const auto& [range, alignment] :
+       {std::pair{a_had, std::uint64_t{16}},
+        std::pair{y, o.output == Output::kF32 ? std::uint64_t{16} : std::uint64_t{8}},
+        std::pair{lock_area, std::uint64_t{16}}, std::pair{tables[0], std::uint64_t{8}},
+        std::pair{tables[1], std::uint64_t{8}}, std::pair{tables[2], std::uint64_t{8}}}) {
+    if (auto checked = CheckRange(range, alignment); !checked) return checked;
+  }
+  for (const Range& written : {x_prep, a_had, y, tables[0], tables[1], tables[2]}) {
+    if (written.bytes == 0) continue;
+    if (auto disjoint = Disjoint(written, {x_range, ids_range, trellis_all, suh_all, svh_all,
+                                           lock_area});
+        !disjoint) {
+      return disjoint;
+    }
+  }
+  if (auto disjoint = Disjoint(a_had, {x_prep, y, tables[0], tables[1], tables[2]}); !disjoint) {
+    return disjoint;
+  }
+  if (auto disjoint = Disjoint(y, {x_prep, tables[0], tables[1], tables[2]}); !disjoint) {
+    return disjoint;
+  }
+  if (needs_x_prep) {
+    if (auto disjoint = Disjoint(x_prep, {tables[0], tables[1], tables[2]}); !disjoint) {
+      return disjoint;
+    }
+  }
+  for (std::size_t i = 0; i < tables.size(); ++i) {
+    for (std::size_t j = i + 1; j < tables.size(); ++j) {
+      if (auto disjoint = Disjoint(tables[i], {tables[j]}); !disjoint) return disjoint;
+    }
+  }
+  if (auto shape = CheckShape(plan.shape, o.weights); !shape) {
+    return shape;
+  }
+  if (plan.concurrency < 1 || plan.concurrency > static_cast<int>(pairs)) {
+    return Rejected(std::format("concurrency {} for {} routed pairs", plan.concurrency, pairs));
+  }
+  if (plan.blocks > Slices(plan.shape, o.weights)) {
+    return Rejected(std::format("{} blocks for {} split-K slices", plan.blocks,
+                                Slices(plan.shape, o.weights)));
+  }
+  if (plan.blocks < 1) {
+    return Rejected(std::format("a grid of {} blocks", plan.blocks));
+  }
+  if (auto bounds = CheckSliceBounds(Slices(plan.shape, o.weights), plan.blocks); !bounds) {
     return bounds;
   }
   return CheckCoresident(plan.blocks * plan.concurrency, coresident);

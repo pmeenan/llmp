@@ -128,8 +128,7 @@ copy entered either arm.
 
 Raw samples, all failed/successful supervisor logs, receipts, source
 manifests, build inventories and retained executables remain outside Git
-under workstation `/tmp/llmp-hc-full-run` and Spark B
-`/home/pmeenan/scratch/llmp-hc-full-20261030`; supervisor records also live
+in workstation and Spark B scratch storage; supervisor records also live
 under the installed job directory. The aggregate tables and provenance
 above remain useful after milestone cleanup removes those raw artifacts.
 
@@ -155,6 +154,6 @@ Both hosts match the integrated 54-file source manifest SHA-256
 `1f9ece2d323df2f58704d84d1a3dd2a6a80887faa44a74d0626845b53cb9526d`.
 The exact-80 XML audit SHA-256 is
 `0260ac0f028f192a9aba76703c2b41c9f0fae4c66c7b84d7478af81eb0b7a6e9`;
-these receipts and the shared-repair audit remain under workstation
-`/tmp/llmp-m35-orchestrator-W5cvJM/`. This completes the slice's integrated
+these receipts and the shared-repair audit remain outside Git in workstation
+scratch storage. This completes the slice's integrated
 gate without adding a new-shape throughput or whole-model speed claim.

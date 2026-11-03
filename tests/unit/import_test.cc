@@ -54,6 +54,7 @@
 #include "import/readers/hf_quant.h"
 #include "import/readers/pytorch_zip.h"
 #include "import/readers/safetensors.h"
+#include "import/route.h"
 #include "import_fixtures.h"
 #include "spec/mapping.h"
 #include "spec/spec.h"
@@ -2873,6 +2874,125 @@ TEST(PytorchZipTest, RefusesCyclicDictionaryInPickle) {
   EXPECT_TRUE(res.error().reason.contains("cyclic dictionary in pickle")) << res.error().reason;
 }
 
+TEST(PytorchZipTest, RefusesExcessiveDictionaryNestingAndCorruptedZip64Offsets) {
+  // 1. Dictionary nesting > 256 levels is refused iteratively without stack overflow
+  {
+    std::vector<std::byte> p;
+    AppendText(p, "\x80\x02");
+    AppendText(p, "}");
+    for (int d = 0; d < 260; ++d) {
+      AppendText(p, "X");
+      Append(p, 1, 4);
+      AppendText(p, "k");
+      AppendText(p, "}");
+    }
+    for (int d = 0; d < 260; ++d) {
+      AppendText(p, "s");  // SETITEM
+    }
+    AppendText(p, ".");
+    const auto zip = MakeSyntheticZip({{"archive/data.pkl", p}});
+    const auto res = ParsePytorchZip(zip);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kBounds);
+    EXPECT_TRUE(res.error().reason.contains("exceeds maximum depth")) << res.error().reason;
+  }
+
+  // 2. Corrupted ZIP64 EOCD offset (> file size) is refused without unsigned underflow
+  {
+    const auto pkl = MakeSyntheticPickle("weight", {2}, "0", 2);
+    std::vector<std::byte> data(8, std::byte{0});
+    auto zip = MakeSyntheticZip({
+        {"archive/data.pkl", pkl},
+        {"archive/data/0", data},
+    });
+    // Corrupt EOCD cd_offset to 0xFFFFFFFF and prepend a fake ZIP64 EOCD locator at eocd_pos - 20
+    // pointing to an out-of-bounds offset.
+    ASSERT_GE(zip.size(), 42U);
+    const std::size_t eocd_pos = zip.size() - 22;
+    const std::size_t loc_pos = eocd_pos - 20;
+    // Write ZIP64 EOCD locator signature 0x07064b50 at loc_pos
+    zip[loc_pos + 0] = std::byte{0x50};
+    zip[loc_pos + 1] = std::byte{0x4b};
+    zip[loc_pos + 2] = std::byte{0x06};
+    zip[loc_pos + 3] = std::byte{0x07};
+    // Write zip64_eocd_offset = 0xFFFFFFFFFFFFFF00ULL at loc_pos + 8
+    for (std::size_t b = 0; b < 8; ++b) {
+      zip[loc_pos + 8 + b] = std::byte{0xFF};
+    }
+    // Set EOCD cd_offset = 0xFFFFFFFF so parser consults ZIP64 locator
+    for (std::size_t b = 0; b < 4; ++b) {
+      zip[eocd_pos + 16 + b] = std::byte{0xFF};
+    }
+    const auto res = ParsePytorchZip(zip);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kContainer);
+  }
+
+  // 3. Shared diamond DAG of dicts (20 levels, 2^20 > 65536 flattened items) is refused by
+  // kMaxFlattenedItems without exponential blowup.
+  {
+    std::vector<std::byte> p;
+    AppendText(p, "\x80\x02");
+    AppendText(p, "}");  // leaf dict (memo 1)
+    AppendText(p, "q");
+    Append(p, 1, 1);
+    for (int level = 2; level <= 20; ++level) {
+      AppendText(p, "}");  // push new dict (memo `level`)
+      AppendText(p, "q");
+      Append(p, static_cast<std::uint64_t>(level), 1);
+      AppendText(p, "(");
+      AppendText(p, "X");
+      Append(p, 1, 4);
+      AppendText(p, "a");
+      AppendText(p, "h");
+      Append(p, static_cast<std::uint64_t>(level - 1), 1);
+      AppendText(p, "X");
+      Append(p, 1, 4);
+      AppendText(p, "b");
+      AppendText(p, "h");
+      Append(p, static_cast<std::uint64_t>(level - 1), 1);
+      AppendText(p, "u");
+    }
+    AppendText(p, ".");
+    const auto zip = MakeSyntheticZip({{"archive/data.pkl", p}});
+    const auto res = ParsePytorchZip(zip);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kBounds);
+    EXPECT_TRUE(res.error().reason.contains("exceeds maximum item bound")) << res.error().reason;
+  }
+
+  // 4. 50,000-level nested dict chain and self-referential cycle clean up iteratively via
+  // PickleArena without recursive shared_ptr stack overflow or leaked reference cycles.
+  {
+    std::vector<std::byte> p;
+    AppendText(p, "\x80\x02");
+    AppendText(p, "}");
+    for (int d = 0; d < 50000; ++d) {
+      AppendText(p, "U");
+      Append(p, 1, 1);
+      AppendText(p, "k");
+      AppendText(p, "}");
+    }
+    for (int d = 0; d < 50000; ++d) {
+      AppendText(p, "s");
+    }
+    AppendText(p, ".");
+    const auto zip = MakeSyntheticZip({{"archive/data.pkl", p}});
+    const auto res = ParsePytorchZip(zip);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kBounds);
+
+    // Self-referential cycle: root["self"] = root
+    std::vector<std::byte> cyc;
+    AppendText(cyc, "\x80\x02}q\x01U\x04selfh\x01s.");
+    const auto cyc_zip = MakeSyntheticZip({{"archive/data.pkl", cyc}});
+    const auto cyc_res = ParsePytorchZip(cyc_zip);
+    ASSERT_FALSE(cyc_res.has_value());
+    EXPECT_EQ(cyc_res.error().rule, Rule::kContainer);
+    EXPECT_TRUE(cyc_res.error().reason.contains("cyclic")) << cyc_res.error().reason;
+  }
+}
+
 TEST(ImportRealArchivesTest, ValidatesRealCheckpointsIfMounted) {
   // 1. Google Gemma 4 12B QAT W4A16 CT
   const std::filesystem::path gemma_dir =
@@ -3084,6 +3204,483 @@ TEST(ImportRealArchivesTest, NormalizeGemma4DenseAndMoeExl3Checkpoints) {
       }
       EXPECT_TRUE(found_expert_tensor) << "Expected assembled expert tensors in " << c_info.path;
     }
+  }
+}
+
+TEST_F(ImportSafetensorsFilesTest, CompressedTensorsAsymmetricZeroPointsMultiGroupAndRegexIgnore) {
+  constexpr NormalizationLimits kFunded{std::uint64_t{2} << 30U, std::uint64_t{1} << 45U};
+  const std::string config = R"({
+    "model_type": "llama",
+    "architectures": ["LlamaForCausalLM"],
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_hidden_layers": 1,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 2,
+    "head_dim": 32,
+    "max_position_embeddings": 128,
+    "rms_norm_eps": 0.000001,
+    "rope_theta": 10000,
+    "hidden_act": "silu",
+    "vocab_size": 16,
+    "tie_word_embeddings": false,
+    "quantization_config": {
+      "quant_method": "compressed-tensors",
+      "format": "pack-quantized",
+      "ignore": ["re:^lm_head$", "re:.*\\.mlp\\.(gate|up|down)_proj$"],
+      "config_groups": {
+        "group_0": {
+          "weights": {
+            "num_bits": 4,
+            "group_size": 32,
+            "strategy": "group",
+            "symmetric": false
+          }
+        },
+        "group_1": {
+          "ignore": ["re:.*\\.self_attn\\.(o_proj|v_proj)$"],
+          "weights": {
+            "num_bits": 4,
+            "group_size": 32,
+            "strategy": "group",
+            "symmetric": false
+          }
+        }
+      }
+    }
+  })";
+
+  // q_proj: N=64, K=64, group=32 -> G=2, N/pack=8 (non-square [N/pack, G] = [8, 2]).
+  // k_proj: N=16 (Wait: kv_heads=2 * head_dim=32 = 64; let's test [N/pack, G] = [8, 2] on q_proj
+  // and [G, N/pack] = [2, 8] on k_proj, plus direct PartRoutePlan::AffineUnpack on square G == N/pack).
+  std::vector<Entry> entries{
+      E("model.embed_tokens.weight", "F16", {16, 64}),
+      E("model.norm.weight", "F16", {64}),
+      E("lm_head.weight", "F16", {16, 64}),
+      E("model.layers.0.input_layernorm.weight", "F16", {64}),
+      E("model.layers.0.post_attention_layernorm.weight", "F16", {64}),
+      // q_proj: row-packed [N, K/8] = [64, 8], scale [N, G] = [64, 2], zero_point [N/8, G] = [8, 2]
+      E("model.layers.0.self_attn.q_proj.weight_packed", "I32", {64, 8}),
+      E("model.layers.0.self_attn.q_proj.weight_scale", "F16", {64, 2}),
+      E("model.layers.0.self_attn.q_proj.weight_zero_point", "I32", {8, 2}),
+      // k_proj: row-packed [N, K/8] = [64, 8], scale [N, G] = [64, 2], zero_point [G, N/8] = [2, 8]
+      E("model.layers.0.self_attn.k_proj.weight_packed", "I32", {64, 8}),
+      E("model.layers.0.self_attn.k_proj.weight_scale", "F16", {64, 2}),
+      E("model.layers.0.self_attn.k_proj.weight_zero_point", "I32", {2, 8}),
+      // v_proj and o_proj excluded via group_1 ignore regex; mlp excluded via top-level ignore regex
+      E("model.layers.0.self_attn.v_proj.weight", "F16", {64, 64}),
+      E("model.layers.0.self_attn.o_proj.weight", "F16", {64, 64}),
+      E("model.layers.0.mlp.gate_proj.weight", "F16", {128, 64}),
+      E("model.layers.0.mlp.up_proj.weight", "F16", {128, 64}),
+      E("model.layers.0.mlp.down_proj.weight", "F16", {64, 128}),
+  };
+
+  Write(dir_ / "config.json", config);
+  Write(dir_ / "model.safetensors", Shard(entries));
+
+  auto cp = ReadSafetensors(dir_);
+  ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+
+  // Verify q_proj zero point has row-packed flag (0x80) set, while k_proj does not.
+  const Tensor* q_zp = cp->FindTensor("model.layers.0.self_attn.q_proj.weight_zero");
+  const Tensor* k_zp = cp->FindTensor("model.layers.0.self_attn.k_proj.weight_zero");
+  ASSERT_NE(q_zp, nullptr);
+  ASSERT_NE(k_zp, nullptr);
+  ASSERT_TRUE(q_zp->affine_pack.has_value());
+  ASSERT_TRUE(k_zp->affine_pack.has_value());
+  EXPECT_NE(q_zp->affine_pack->scale_bytes & 0x80U, 0U);
+  EXPECT_EQ(k_zp->affine_pack->scale_bytes & 0x80U, 0U);
+
+  auto plan = Normalize(std::move(*cp), kFunded);
+  ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
+
+  // Verify PartRoutePlan::AffineUnpack on row-packed [N/pack, G] vs [G, N/pack] (including square
+  // G == N/pack: K=64, group=32 -> G=2, N=16 -> N/pack=2).
+  {
+    AffinePackInfo row_packed_info{
+        .kind = AffinePackKind::kGptqZeros,
+        .k = 64,
+        .n = 16,
+        .group = 32,
+        .bits = 4,
+        .scale_bytes = static_cast<std::uint8_t>(2U | 0x80U),
+        .gptq_v1_offset = false,
+    };
+    auto rp_plan = PartRoutePlan::AffineUnpack(row_packed_info);
+    ASSERT_TRUE(rp_plan.has_value()) << rp_plan.error().ToString();
+    // Input is [N/8 = 2, G = 2] of U32:
+    // c=0, g=0: nibbles 0..7 = 1..8 (0x87654321)
+    // c=0, g=1: nibbles 0..7 = 9..15,0 (0x0FEDCBA9)
+    // c=1, g=0: nibbles 0..7 = 2..9 (0x98765432)
+    // c=1, g=1: nibbles 0..7 = 3..10 (0xA9876543)
+    const std::array<std::uint32_t, 4> in_words = {
+        0x87654321U,
+        0x0FEDCBA9U,
+        0x98765432U,
+        0xA9876543U,
+    };
+    std::vector<std::byte> ws(static_cast<std::size_t>(rp_plan->workspace_bytes()));
+    auto exec = rp_plan->Start(ws);
+    ASSERT_TRUE(exec.has_value()) << exec.error().ToString();
+    std::vector<std::byte> out(static_cast<std::size_t>(rp_plan->output_bytes()));
+    ASSERT_TRUE(exec->Consume(0, std::as_bytes(std::span(in_words)),
+                              [&](std::uint64_t at, std::span<const std::byte> bytes)
+                                  -> std::expected<void, Error> {
+                                std::memcpy(out.data() + at, bytes.data(), bytes.size());
+                                return {};
+                              })
+                    .has_value());
+    // Row n=0 (c=0, p=0): g=0 -> 1, g=1 -> 9 -> byte 0x91
+    // Row n=1 (c=0, p=1): g=0 -> 2, g=1 -> 10 -> byte 0xA2
+    // Row n=8 (c=1, p=0): g=0 -> 2, g=1 -> 3 -> byte 0x32
+    EXPECT_EQ(out[0], std::byte{0x91});
+    EXPECT_EQ(out[1], std::byte{0xA2});
+    EXPECT_EQ(out[8], std::byte{0x32});
+  }
+}
+
+TEST_F(ImportSafetensorsFilesTest, NormalizesGptOssMxfp4AndDeinterleavesGateUp) {
+  constexpr NormalizationLimits kFunded{std::uint64_t{2} << 30U, std::uint64_t{1} << 45U};
+  const std::string config = R"({
+    "model_type": "gpt_oss",
+    "architectures": ["GptOssForCausalLM"],
+    "hidden_size": 32,
+    "intermediate_size": 32,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 1,
+    "head_dim": 16,
+    "max_position_embeddings": 256,
+    "initial_context_length": 128,
+    "rms_norm_eps": 0.00001,
+    "rope_theta": 150000.0,
+    "rope_scaling": {
+      "rope_type": "yarn",
+      "factor": 2.0,
+      "original_max_position_embeddings": 128,
+      "beta_fast": 32.0,
+      "beta_slow": 1.0,
+      "truncate": false
+    },
+    "sliding_window": 64,
+    "layer_types": ["sliding_attention", "full_attention"],
+    "num_local_experts": 4,
+    "experts_per_token": 2,
+    "swiglu_limit": 7.0,
+    "attention_bias": true,
+    "hidden_act": "silu",
+    "vocab_size": 16,
+    "tie_word_embeddings": false,
+    "quantization_config": {
+      "quant_method": "mxfp4",
+      "modules_to_not_convert": [
+        "model.layers.*.self_attn",
+        "model.layers.*.mlp.router",
+        "model.embed_tokens",
+        "lm_head"
+      ]
+    }
+  })";
+
+  auto make_layer = [](std::vector<Entry>& entries, int l) {
+    const std::string p = std::format("model.layers.{}", l);
+    entries.push_back(E(p + ".input_layernorm.weight", "BF16", {32}));
+    entries.push_back(E(p + ".post_attention_layernorm.weight", "BF16", {32}));
+    entries.push_back(E(p + ".self_attn.q_proj.weight", "BF16", {32, 32}));
+    entries.push_back(E(p + ".self_attn.q_proj.bias", "BF16", {32}));
+    entries.push_back(E(p + ".self_attn.k_proj.weight", "BF16", {16, 32}));
+    entries.push_back(E(p + ".self_attn.k_proj.bias", "BF16", {16}));
+    entries.push_back(E(p + ".self_attn.v_proj.weight", "BF16", {16, 32}));
+    entries.push_back(E(p + ".self_attn.v_proj.bias", "BF16", {16}));
+    entries.push_back(E(p + ".self_attn.o_proj.weight", "BF16", {32, 32}));
+    entries.push_back(E(p + ".self_attn.o_proj.bias", "BF16", {32}));
+    entries.push_back(E(p + ".self_attn.sinks", "BF16", {2}));
+    entries.push_back(E(p + ".mlp.router.weight", "BF16", {4, 32}));
+    entries.push_back(E(p + ".mlp.router.bias", "BF16", {4}));
+    // E=4, F=32 (2*F=64), W=32 -> G = 32/32 = 1.
+    entries.push_back(E(p + ".mlp.experts.gate_up_proj_blocks", "U8", {4, 64, 1, 16}));
+    entries.push_back(E(p + ".mlp.experts.gate_up_proj_scales", "U8", {4, 64, 1}));
+    entries.push_back(E(p + ".mlp.experts.gate_up_proj_bias", "BF16", {4, 64}));
+    entries.push_back(E(p + ".mlp.experts.down_proj_blocks", "U8", {4, 32, 1, 16}));
+    entries.push_back(E(p + ".mlp.experts.down_proj_scales", "U8", {4, 32, 1}));
+    entries.push_back(E(p + ".mlp.experts.down_proj_bias", "BF16", {4, 32}));
+  };
+
+  std::vector<Entry> entries{
+      E("model.embed_tokens.weight", "BF16", {16, 32}),
+      E("model.norm.weight", "BF16", {32}),
+      E("lm_head.weight", "BF16", {16, 32}),
+  };
+  make_layer(entries, 0);
+  make_layer(entries, 1);
+
+  Write(dir_ / "config.json", config);
+  Write(dir_ / "model.safetensors", Shard(entries));
+
+  auto cp = ReadSafetensors(dir_);
+  ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+  EXPECT_EQ(cp->quantization, "mxfp4");
+
+  const Tensor* gate_w = cp->FindTensor("model.layers.0.mlp.experts.gate_proj.weight");
+  const Tensor* up_w = cp->FindTensor("model.layers.0.mlp.experts.up_proj.weight");
+  ASSERT_NE(gate_w, nullptr);
+  ASSERT_NE(up_w, nullptr);
+  ASSERT_TRUE(gate_w->affine_pack.has_value());
+  ASSERT_TRUE(up_w->affine_pack.has_value());
+  EXPECT_FALSE(gate_w->affine_pack->gptq_v1_offset);
+  EXPECT_TRUE(up_w->affine_pack->gptq_v1_offset);
+
+  // Verify deinterleaving route execution extracts even rows for gate and odd rows for up.
+  {
+    auto gate_route = PartRoutePlan::AffineUnpack(*gate_w->affine_pack);
+    auto up_route = PartRoutePlan::AffineUnpack(*up_w->affine_pack);
+    ASSERT_TRUE(gate_route.has_value()) << gate_route.error().ToString();
+    ASSERT_TRUE(up_route.has_value()) << up_route.error().ToString();
+    EXPECT_EQ(gate_route->workspace_bytes(), 0U);
+    EXPECT_EQ(up_route->workspace_bytes(), 0U);
+    std::vector<std::byte> src(static_cast<std::size_t>(gate_route->input_bytes()));
+    for (std::size_t row = 0; row < 4 * 64; ++row) {
+      std::memset(src.data() + row * 16, static_cast<int>(row & 0xFFU), 16);
+    }
+    std::vector<std::byte> gate_out(static_cast<std::size_t>(gate_route->output_bytes()));
+    std::vector<std::byte> up_out(static_cast<std::size_t>(up_route->output_bytes()));
+    auto g_exec = gate_route->Start({});
+    auto u_exec = up_route->Start({});
+    ASSERT_TRUE(g_exec.has_value());
+    ASSERT_TRUE(u_exec.has_value());
+    // Feed in 17-byte unaligned chunks to exercise streaming across row boundaries.
+    for (std::size_t pos = 0; pos < src.size(); pos += 17) {
+      const std::size_t n = std::min<std::size_t>(17, src.size() - pos);
+      ASSERT_TRUE(g_exec
+                      ->Consume(pos, std::span(src).subspan(pos, n),
+                                [&](std::uint64_t at, std::span<const std::byte> b)
+                                    -> std::expected<void, Error> {
+                                  std::memcpy(gate_out.data() + at, b.data(), b.size());
+                                  return {};
+                                })
+                      .has_value());
+      ASSERT_TRUE(u_exec
+                      ->Consume(pos, std::span(src).subspan(pos, n),
+                                [&](std::uint64_t at, std::span<const std::byte> b)
+                                    -> std::expected<void, Error> {
+                                  std::memcpy(up_out.data() + at, b.data(), b.size());
+                                  return {};
+                                })
+                      .has_value());
+    }
+    for (std::size_t r = 0; r < 4 * 32; ++r) {
+      EXPECT_EQ(gate_out[r * 16], static_cast<std::byte>((2 * r) & 0xFFU));
+      EXPECT_EQ(up_out[r * 16], static_cast<std::byte>((2 * r + 1) & 0xFFU));
+    }
+  }
+
+  auto plan = Normalize(std::move(*cp), kFunded);
+  ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
+  auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
+  EXPECT_TRUE(valid.has_value()) << valid.error();
+}
+
+TEST(PytorchZipTest, Zip64PartialExtraFieldPickleNodeCapAndSelfBuildSafety) {
+  // 1. G7: ZIP64 extra field (0x0001) when only uncompressed_size == 0xFFFFFFFF (8-byte field)
+  // while compressed_size and local_header_offset fit in 32 bits.
+  {
+    const auto pkl = MakeSyntheticPickle("weight", {2}, "0", 2);
+    std::vector<std::byte> data(8, std::byte{0x11});
+    std::vector<std::byte> zip;
+    const auto write_entry = [&](std::string_view name, std::span<const std::byte> payload,
+                                 std::uint32_t& out_offset) {
+      out_offset = static_cast<std::uint32_t>(zip.size());
+      AppendText(zip, "\x50\x4b\x03\x04");
+      Append(zip, 45, 2);
+      Append(zip, 0, 2);
+      Append(zip, 0, 2);
+      Append(zip, 0, 4);
+      Append(zip, 0, 4);
+      Append(zip, payload.size(), 4);
+      Append(zip, payload.size(), 4);
+      Append(zip, name.size(), 2);
+      Append(zip, 0, 2);
+      AppendText(zip, name);
+      zip.insert(zip.end(), payload.begin(), payload.end());
+    };
+    std::uint32_t pkl_off = 0;
+    std::uint32_t data_off = 0;
+    write_entry("archive/data.pkl", pkl, pkl_off);
+    write_entry("archive/data/0", data, data_off);
+
+    const auto cd_offset = static_cast<std::uint32_t>(zip.size());
+    // Entry 0 (data.pkl): standard 32-bit
+    AppendText(zip, "\x50\x4b\x01\x02");
+    Append(zip, 45, 2);
+    Append(zip, 45, 2);
+    Append(zip, 0, 2);
+    Append(zip, 0, 2);
+    Append(zip, 0, 4);
+    Append(zip, 0, 4);
+    Append(zip, pkl.size(), 4);
+    Append(zip, pkl.size(), 4);
+    Append(zip, 16, 2);
+    Append(zip, 0, 2);
+    Append(zip, 0, 2);
+    Append(zip, 0, 2);
+    Append(zip, 0, 2);
+    Append(zip, 0, 4);
+    Append(zip, pkl_off, 4);
+    AppendText(zip, "archive/data.pkl");
+
+    // Entry 1 (data/0): uncomp_size = 0xFFFFFFFF in 32-bit header, 8-byte ZIP64 extra field with
+    // true uncomp_size = 8, while comp_size = 8 and local_offset = data_off (< 4 GiB).
+    AppendText(zip, "\x50\x4b\x01\x02");
+    Append(zip, 45, 2);
+    Append(zip, 45, 2);
+    Append(zip, 0, 2);
+    Append(zip, 0, 2);
+    Append(zip, 0, 4);
+    Append(zip, 0, 4);
+    Append(zip, data.size(), 4);   // comp_size (32-bit)
+    Append(zip, 0xFFFFFFFFULL, 4); // uncomp_size sentinel -> triggers 8-byte ZIP64 field
+    Append(zip, 14, 2);            // name_len ("archive/data/0")
+    Append(zip, 12, 2);            // extra_len (4-byte header + 8-byte uncomp_size)
+    Append(zip, 0, 2);
+    Append(zip, 0, 2);
+    Append(zip, 0, 2);
+    Append(zip, 0, 4);
+    Append(zip, data_off, 4);      // 32-bit local_offset (must NOT be overwritten!)
+    AppendText(zip, "archive/data/0");
+    Append(zip, 0x0001, 2);        // ZIP64 tag
+    Append(zip, 8, 2);             // 8 bytes: only uncomp_size
+    Append(zip, data.size(), 8);   // 64-bit uncomp_size = 8
+
+    const auto cd_size = static_cast<std::uint32_t>(zip.size() - cd_offset);
+    AppendText(zip, "\x50\x4b\x05\x06");
+    Append(zip, 0, 2);
+    Append(zip, 0, 2);
+    Append(zip, 2, 2);
+    Append(zip, 2, 2);
+    Append(zip, cd_size, 4);
+    Append(zip, cd_offset, 4);
+    Append(zip, 0, 2);
+
+    const auto parsed = ParsePytorchZip(zip);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().ToString();
+    ASSERT_EQ(parsed->tensors.size(), 1U);
+    EXPECT_EQ(parsed->tensors[0].extent.bytes, 8U);
+  }
+
+  // 2. G8: Pickle BUILD ('b') where state aliases obj on stack (self-append safety, no UB)
+  {
+    const auto pkl_base = MakeSyntheticPickle("weight", {2}, "0", 2);
+    // Construct a pickle that builds a dict, memoizes it as 99, puts a tensor in it, then runs
+    // BUILD with state == obj (h\x63 h\x63 b).
+    std::vector<std::byte> p(pkl_base.begin(), pkl_base.end() - 1);  // strip trailing '.'
+    AppendText(p, "qchcb.");
+    std::vector<std::byte> data(8, std::byte{0});
+    const auto zip = MakeSyntheticZip({
+        {"archive/data.pkl", p},
+        {"archive/data/0", data},
+    });
+    // Self-BUILD duplicates the "weight" entry in the dict, which Flatten then refuses as a
+    // duplicate tensor name without triggering vector self-insert UB.
+    const auto res = ParsePytorchZip(zip);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kContainer);
+    EXPECT_TRUE(res.error().reason.contains("duplicate tensor name")) << res.error().reason;
+  }
+
+  // 3. G6: Pickle container item cap (repeated BUILD doubling a dict's items past 2^20)
+  {
+    std::vector<std::byte> p;
+    AppendText(p, "\x80\x02}q\x01(U\x01kK\x01u");
+    for (int i = 0; i < 22; ++i) {
+      AppendText(p, "h\x01" "b");  // doubles dict_items each iteration: 2^22 > kMaxPickleStackItems
+    }
+    AppendText(p, ".");
+    const auto zip = MakeSyntheticZip({{"archive/data.pkl", p}});
+    const auto res = ParsePytorchZip(zip);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kBounds);
+    EXPECT_TRUE(res.error().reason.contains("exceed") || res.error().reason.contains("cap"))
+        << res.error().reason;
+  }
+}
+
+TEST_F(ImportSafetensorsFilesTest, RefusesDuplicateTensorNamesAcrossReadersAndNormalize) {
+  // 1. Safetensors single-shard header with duplicate tensor key
+  {
+    const std::string header =
+        R"({"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},)"
+        R"("a":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}})";
+    std::vector<std::byte> raw;
+    Append(raw, header.size(), 8);
+    AppendText(raw, header);
+    raw.resize(raw.size() + 8, std::byte{0});
+    const auto parsed = ParseSafetensors(raw, kConfig);
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(parsed.error().rule, Rule::kContainer);
+    EXPECT_TRUE(parsed.error().reason.contains("duplicate tensor name") ||
+                parsed.error().reason.contains("not valid JSON"))
+        << parsed.error().reason;
+  }
+
+  // 2. Safetensors shard index weight_map with duplicate tensor key
+  {
+    Write(dir_ / "config.json", kConfig);
+    Write(dir_ / "model.safetensors.index.json",
+          R"({"weight_map":{"a":"model-00001-of-00002.safetensors",)"
+          R"("a":"model-00002-of-00002.safetensors"}})");
+    Write(dir_ / "model-00001-of-00002.safetensors", Shard({E("a", "F32", {1})}));
+    Write(dir_ / "model-00002-of-00002.safetensors", Shard({E("a", "F32", {1})}));
+    const auto res = ReadSafetensors(dir_);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().rule, Rule::kConfig);
+    EXPECT_TRUE(res.error().reason.contains("duplicate tensor name") ||
+                res.error().reason.contains("not valid JSON"))
+        << res.error().reason;
+  }
+
+  // 3. Preflight/Normalize refuses Checkpoint with duplicate tensor names
+  {
+    const std::string cfg = R"({
+      "model_type": "llama",
+      "architectures": ["LlamaForCausalLM"],
+      "hidden_size": 32,
+      "intermediate_size": 64,
+      "num_hidden_layers": 1,
+      "num_attention_heads": 2,
+      "num_key_value_heads": 1,
+      "head_dim": 16,
+      "max_position_embeddings": 128,
+      "rms_norm_eps": 0.000001,
+      "rope_theta": 10000,
+      "hidden_act": "silu",
+      "vocab_size": 10,
+      "tie_word_embeddings": false
+    })";
+    Write(dir_ / "dup_norm" / "config.json", cfg);
+    Write(dir_ / "dup_norm" / "model.safetensors",
+          Shard({
+              E("model.embed_tokens.weight", "F16", {10, 32}),
+              E("model.norm.weight", "F16", {32}),
+              E("lm_head.weight", "F16", {10, 32}),
+              E("model.layers.0.input_layernorm.weight", "F16", {32}),
+              E("model.layers.0.post_attention_layernorm.weight", "F16", {32}),
+              E("model.layers.0.self_attn.q_proj.weight", "F16", {32, 32}),
+              E("model.layers.0.self_attn.k_proj.weight", "F16", {16, 32}),
+              E("model.layers.0.self_attn.v_proj.weight", "F16", {16, 32}),
+              E("model.layers.0.self_attn.o_proj.weight", "F16", {32, 32}),
+              E("model.layers.0.mlp.gate_proj.weight", "F16", {64, 32}),
+              E("model.layers.0.mlp.up_proj.weight", "F16", {64, 32}),
+              E("model.layers.0.mlp.down_proj.weight", "F16", {32, 64}),
+          }));
+    auto cp = ReadSafetensors(dir_ / "dup_norm");
+    ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+    ASSERT_FALSE(cp->tensors.empty());
+    cp->tensors.push_back(cp->tensors.front());
+    const auto pre = Normalize(std::move(*cp), {4ULL << 30U, 1ULL << 48U});
+    ASSERT_FALSE(pre.has_value());
+    EXPECT_EQ(pre.error().rule, Rule::kContainer);
+    EXPECT_TRUE(pre.error().reason.contains("duplicate source tensor name"))
+        << pre.error().reason;
   }
 }
 

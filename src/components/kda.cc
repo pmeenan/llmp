@@ -209,7 +209,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const auto w = [&](std::uint16_t role) {
     if (role == kInputNorm || role == kPostNorm) return parameters.Norm(role);
     if (role == kA) return parameters.Get(role, in.params.Flag("a_log"));
-    if (role == kDtBias || role == kNorm) return parameters.Get(role, false);
+    if (role == kQConv || role == kKConv || role == kVConv || role == kDtBias || role == kNorm) {
+      return parameters.Get(role, false);
+    }
     return f.Weight(role);
   };
   const std::uint64_t rows = f.step.rows();

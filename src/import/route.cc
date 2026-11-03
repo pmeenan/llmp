@@ -178,6 +178,18 @@ std::expected<PartRoutePlan, Error> PartRoutePlan::Csf(CsfCodec codec, std::uint
 }
 std::expected<PartRoutePlan, Error> PartRoutePlan::AffineUnpack(
     const AffinePackInfo& info, std::optional<HeadPermutationPlan> permutation) {
+  if (info.kind == AffinePackKind::kSymmetricMidpointZeros && info.bits == 0) {
+    if (info.k == 0 || info.k % 2 != 0 || info.n == 0 || info.group != 1 ||
+        info.scale_bytes == 0 || permutation.has_value()) {
+      return Bad("invalid interleaved row unpack parameters");
+    }
+    PartRoutePlan out;
+    out.affine_pack_ = info;
+    out.row_bytes_ = info.n * info.scale_bytes;
+    out.input_bytes_ = info.k * out.row_bytes_;
+    out.output_bytes_ = (info.k / 2) * out.row_bytes_;
+    return out;
+  }
   if (info.k == 0 || info.n == 0) {
     return Bad("affine unpack dimensions must be positive");
   }
@@ -406,6 +418,50 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
   };
   if (affine_unpack_) {
     if (affine_unpack_->info.kind == AffinePackKind::kSymmetricMidpointZeros) {
+      if (affine_unpack_->info.bits == 0) {
+        const auto take =
+            std::min<std::size_t>(input.size(), static_cast<std::size_t>(input_bytes_ - received_));
+        const std::uint64_t parity = affine_unpack_->info.gptq_v1_offset ? 1U : 0U;
+        std::array<std::byte, 65536> buf{};
+        std::size_t buf_used = 0;
+        std::uint64_t buf_dst = 0;
+        std::uint64_t pos = received_;
+        const std::uint64_t end = received_ + take;
+        while (pos < end) {
+          const std::uint64_t row_idx = pos / row_bytes_;
+          const std::uint64_t in_row = pos % row_bytes_;
+          const std::uint64_t step = std::min<std::uint64_t>(end - pos, row_bytes_ - in_row);
+          if ((row_idx & 1U) == parity) {
+            const std::uint64_t dst = (row_idx / 2U) * row_bytes_ + in_row;
+            std::uint64_t copied = 0;
+            while (copied < step) {
+              if (buf_used > 0 &&
+                  (buf_dst + buf_used != dst + copied || buf_used == buf.size())) {
+                if (auto ok = emit(buf_dst, std::span(buf).first(buf_used)); !ok) return ok;
+                acknowledged_ += buf_used;
+                buf_used = 0;
+              }
+              if (buf_used == 0) buf_dst = dst + copied;
+              const std::size_t chunk =
+                  std::min<std::size_t>(static_cast<std::size_t>(step - copied),
+                                        buf.size() - buf_used);
+              std::memcpy(buf.data() + buf_used,
+                          input.data() + static_cast<std::size_t>((pos - received_) + copied),
+                          chunk);
+              buf_used += chunk;
+              copied += chunk;
+            }
+          }
+          pos += step;
+        }
+        if (buf_used > 0) {
+          if (auto ok = emit(buf_dst, std::span(buf).first(buf_used)); !ok) return ok;
+          acknowledged_ += buf_used;
+        }
+        received_ += take;
+        complete = true;
+        return {};
+      }
       const auto take =
           std::min<std::size_t>(input.size(), static_cast<std::size_t>(input_bytes_ - received_));
       received_ += take;
@@ -508,10 +564,12 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
           const auto c = n / P;
           const auto p = n % P;
           const auto shift = p * bits;
+          const bool row_packed = (pack.scale_bytes & 0x80U) != 0U;
           if (bits == 4U) {
             std::memset(out_row.data(), 0, static_cast<std::size_t>(row_bytes_));
             for (std::uint64_t g = 0; g < G; ++g) {
-              const auto w = ReadU32Le(in + (g * (N / P) + c) * 4U);
+              const auto word_idx = row_packed ? (c * G + g) : (g * (N / P) + c);
+              const auto w = ReadU32Le(in + word_idx * 4U);
               const auto raw_zp = (w >> shift) & 0x0FU;
               const auto zp = (raw_zp + (pack.gptq_v1_offset ? 1U : 0U)) & 0x0FU;
               if ((g & 1U) == 0U) {
@@ -523,7 +581,8 @@ std::expected<void, Error> PartRouteExecution::Consume(std::uint64_t offset,
             }
           } else {
             for (std::uint64_t g = 0; g < G; ++g) {
-              const auto w = ReadU32Le(in + (g * (N / P) + c) * 4U);
+              const auto word_idx = row_packed ? (c * G + g) : (g * (N / P) + c);
+              const auto w = ReadU32Le(in + word_idx * 4U);
               const auto raw_zp = (w >> shift) & 0xFFU;
               const auto zp = (raw_zp + (pack.gptq_v1_offset ? 1U : 0U)) & 0xFFU;
               out_row[g] = static_cast<std::byte>(zp);

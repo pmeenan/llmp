@@ -41,6 +41,9 @@ EXL3_KERNEL_EXTERNS_CB(5, 2)
 EXL3_KERNEL_EXTERNS_CB(6, 2)
 EXL3_KERNEL_EXTERNS_CB(7, 2)
 EXL3_KERNEL_EXTERNS_CB(8, 2)
+EXL3_KERNEL_EXTERNS_H(1)
+EXL3_KERNEL_EXTERNS_H(2)
+EXL3_KERNEL_EXTERNS_H(3)
 
 namespace llmp::tests::exl3 {
 
@@ -53,9 +56,10 @@ struct RateTables {
   fp_exl3_gemm_kernel* gemm_fp32;
   fp_exl3_mgemm_kernel* mgemm_fp16;
   fp_exl3_mgemm_kernel* mgemm_fp32;
+  bool half_bit = false;
 };
 
-inline const std::array<RateTables, 24> kRates{{
+inline const std::array<RateTables, 27> kRates{{
     {1, 1, tfp_exl3_gemm_kernel_fp16_b1_cb1, tfp_exl3_gemm_kernel_fp32_b1_cb1,
      tfp_exl3_mgemm_kernel_fp16_b1_cb1, tfp_exl3_mgemm_kernel_fp32_b1_cb1},
     {2, 1, tfp_exl3_gemm_kernel_fp16_b2_cb1, tfp_exl3_gemm_kernel_fp32_b2_cb1,
@@ -104,6 +108,12 @@ inline const std::array<RateTables, 24> kRates{{
      tfp_exl3_mgemm_kernel_fp16_b7_cb2, tfp_exl3_mgemm_kernel_fp32_b7_cb2},
     {8, 2, tfp_exl3_gemm_kernel_fp16_b8_cb2, tfp_exl3_gemm_kernel_fp32_b8_cb2,
      tfp_exl3_mgemm_kernel_fp16_b8_cb2, tfp_exl3_mgemm_kernel_fp32_b8_cb2},
+    {1, 2, tfp_exl3_gemm_kernel_fp16_h1, tfp_exl3_gemm_kernel_fp32_h1,
+     tfp_exl3_mgemm_kernel_fp16_h1, tfp_exl3_mgemm_kernel_fp32_h1, true},
+    {2, 2, tfp_exl3_gemm_kernel_fp16_h2, tfp_exl3_gemm_kernel_fp32_h2,
+     tfp_exl3_mgemm_kernel_fp16_h2, tfp_exl3_mgemm_kernel_fp32_h2, true},
+    {3, 2, tfp_exl3_gemm_kernel_fp16_h3, tfp_exl3_gemm_kernel_fp32_h3,
+     tfp_exl3_mgemm_kernel_fp16_h3, tfp_exl3_mgemm_kernel_fp32_h3, true},
 }};
 
 constexpr int kShapes = EXL3_GEMM_NUM_SHAPES;

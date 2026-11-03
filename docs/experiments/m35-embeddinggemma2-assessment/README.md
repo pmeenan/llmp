@@ -3,9 +3,7 @@
 
 # M3.5 EmbeddingGemma 2 Assessment, Task Prefix Resolution, Mean Pooling, Projection, and Matryoshka Normalization Report
 
-- **Prospective Protocol:** `/tmp/protocol-m35-embeddinggemma2-and-pooling.md`
 - **Protocol SHA-256:** `2c8b2722f397bc54ccfb39a0d2f66db5a6b0414b2f151491a6ec079cef0e31fe`
-- **Target Worktree:** `/home/pmeenan/src/llmp-u7a-hc-post`
 - **Archived Checkpoint:** `/mnt/llm/checkpoints/hf/google/embeddinggemma-2@914f7f89142e33e77833254d9c9b90c3cef7303b`
 
 ## 1. Checkpoint & License Verification

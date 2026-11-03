@@ -643,5 +643,25 @@ TEST(ImportModelOptModelsTest, PublishesPinnedNativeTargetWithCompleteSourceAuth
   RecordProperty("spec_sha256", base::ToHex(spec->Digest()));
 }
 
+TEST(ImportModelOptModelsTest, NormalizesGptOssMxfp4AndExl3Checkpoints) {
+  const std::array<std::string_view, 2> kPaths = {{
+      "/mnt/llm/checkpoints/hf/openai/"
+      "gpt-oss-120b@b5c939de8f754692c1647ca79fbf85e8c1e70f8a",
+      "/mnt/llm/checkpoints/hf/turboderp/"
+      "gpt-oss-120b-exl3@2afc5709f5cd74889dbf1ce0932b03f33edec515",
+  }};
+  for (const auto path : kPaths) {
+    ASSERT_TRUE(std::filesystem::exists(path)) << "Missing required checkpoint: " << path;
+    auto cp = ReadCheckpoint(path);
+    ASSERT_TRUE(cp.has_value()) << "Failed to read " << path << ": " << cp.error().ToString();
+    auto plan = Normalize(std::move(*cp), {4ULL << 30U, 1ULL << 48U});
+    ASSERT_TRUE(plan.has_value()) << "Failed to normalize " << path << ": "
+                                  << plan.error().ToString();
+    auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
+    EXPECT_TRUE(valid.has_value())
+        << "Failed to validate spec for " << path << ": " << valid.error();
+  }
+}
+
 }  // namespace
 }  // namespace llmp::import

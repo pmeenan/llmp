@@ -572,7 +572,9 @@ TEST(DecodeSelectedProducts, CanonicalSingletonRowsAndExpertsUseLogicalExtents) 
     format.shape = ir::ShapeOf({256});
     format.stacked = 1;
     const auto extents = fmt::PartsOf(format).value();
-    if (native && (extents.size() != 1 || extents[0].role != Role::kData)) continue;
+    if (native && (extents.size() != 1 || extents[0].role != Role::kData ||
+                   !fmt::Info(format.encoding).ggml.has_value()))
+      continue;
     // Actual native GGML descriptors must cross the same shared boundary as
     // raw parts. This catches missing storage identities before GPU execution.
     const auto weight = [&](std::uint64_t base) {

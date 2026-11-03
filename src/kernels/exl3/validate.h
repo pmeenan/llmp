@@ -90,18 +90,20 @@ struct Variant {
   }
 };
 inline constexpr std::array kCompiledVariants{
-    Variant{1, format::Codebook::kMcg},   Variant{2, format::Codebook::kMcg},
-    Variant{3, format::Codebook::kMcg},   Variant{4, format::Codebook::kMcg},
-    Variant{5, format::Codebook::kMcg},   Variant{6, format::Codebook::kMcg},
-    Variant{7, format::Codebook::kMcg},   Variant{8, format::Codebook::kMcg},
-    Variant{1, format::Codebook::k3Inst}, Variant{2, format::Codebook::k3Inst},
-    Variant{3, format::Codebook::k3Inst}, Variant{4, format::Codebook::k3Inst},
-    Variant{5, format::Codebook::k3Inst}, Variant{6, format::Codebook::k3Inst},
-    Variant{7, format::Codebook::k3Inst}, Variant{8, format::Codebook::k3Inst},
-    Variant{1, format::Codebook::kMul1},  Variant{2, format::Codebook::kMul1},
-    Variant{3, format::Codebook::kMul1},  Variant{4, format::Codebook::kMul1},
-    Variant{5, format::Codebook::kMul1},  Variant{6, format::Codebook::kMul1},
-    Variant{7, format::Codebook::kMul1},  Variant{8, format::Codebook::kMul1}};
+    Variant{1, format::Codebook::kMcg},         Variant{2, format::Codebook::kMcg},
+    Variant{3, format::Codebook::kMcg},         Variant{4, format::Codebook::kMcg},
+    Variant{5, format::Codebook::kMcg},         Variant{6, format::Codebook::kMcg},
+    Variant{7, format::Codebook::kMcg},         Variant{8, format::Codebook::kMcg},
+    Variant{1, format::Codebook::k3Inst},       Variant{2, format::Codebook::k3Inst},
+    Variant{3, format::Codebook::k3Inst},       Variant{4, format::Codebook::k3Inst},
+    Variant{5, format::Codebook::k3Inst},       Variant{6, format::Codebook::k3Inst},
+    Variant{7, format::Codebook::k3Inst},       Variant{8, format::Codebook::k3Inst},
+    Variant{1, format::Codebook::kMul1},        Variant{2, format::Codebook::kMul1},
+    Variant{3, format::Codebook::kMul1},        Variant{4, format::Codebook::kMul1},
+    Variant{5, format::Codebook::kMul1},        Variant{6, format::Codebook::kMul1},
+    Variant{7, format::Codebook::kMul1},        Variant{8, format::Codebook::kMul1},
+    Variant{1, format::Codebook::kMul1, true},  Variant{2, format::Codebook::kMul1, true},
+    Variant{3, format::Codebook::kMul1, true}};
 inline constexpr std::array kGemvVariants{
     Variant{2, format::Codebook::kMcg},  Variant{3, format::Codebook::kMcg},
     Variant{4, format::Codebook::kMcg},  Variant{4, format::Codebook::k3Inst},
@@ -214,6 +216,45 @@ std::array<std::uint64_t, 6> MultiGemmTables(const Weights& first, const Weights
 std::expected<void, KernelFailure> CheckMultiGemm(const MultiLinearOperands& operands,
                                                   const MultiGemmPlan& plan, int coresident,
                                                   std::uint64_t locks);
+
+inline constexpr int kMaxRoutedExperts = 4096;
+inline constexpr int kMaxRoutedPairs = 4096;
+
+// Routed MoE expert linear (Op::kMatMulId): `experts` stacked linears of
+// shape k × n, with expert 0's addresses in `weights` and expert-to-expert
+// byte pitches `trellis_pitch`, `suh_pitch`, `svh_pitch`. `ids` holds
+// `used × tokens` I32 expert indices with row stride `ids_stride` bytes.
+// `x` holds `k × x_lanes × tokens` input activations (in F16 if !x_is_f32,
+// or F32 if x_is_f32), where `x_lanes` is 1 or `used`. `x_prepared` is
+// `used * tokens * k` F16 scratch when input gathering or F32->F16
+// conversion is required (0 otherwise). `trellis_table`, `suh_table` and
+// `svh_table` are device pointer tables of `used * tokens` 64-bit addresses
+// populated on device from `ids`. `a_had` is `used * tokens * k` F16
+// scratch, and `y` is `n × used × tokens` (F16 or F32).
+struct RoutedLinearOperands {
+  Weights weights;
+  std::uint64_t trellis_pitch = 0;
+  std::uint64_t suh_pitch = 0;
+  std::uint64_t svh_pitch = 0;
+  int experts = 0;
+  std::uint64_t ids = 0;
+  std::uint64_t ids_stride = 0;
+  int used = 0;
+  int tokens = 0;
+  std::uint64_t x = 0;
+  int x_lanes = 0;
+  bool x_is_f32 = false;
+  std::uint64_t x_prepared = 0;
+  std::uint64_t trellis_table = 0;
+  std::uint64_t suh_table = 0;
+  std::uint64_t svh_table = 0;
+  std::uint64_t a_had = 0;
+  std::uint64_t y = 0;
+  Output output = Output::kF16;
+};
+std::expected<void, KernelFailure> CheckRoutedGemm(const RoutedLinearOperands& operands,
+                                                   const MultiGemmPlan& plan, int coresident,
+                                                   std::uint64_t locks);
 
 // Columns [column, column + columns) of the linear's weights, reconstructed
 // into w (k × columns F16, row-major): in the rotated basis

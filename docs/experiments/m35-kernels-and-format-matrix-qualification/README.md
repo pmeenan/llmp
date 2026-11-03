@@ -4,7 +4,6 @@
 # M3.5 Kernels and Quantization Format Matrix Qualification (`m35-kernels-and-format-matrix-qualification`)
 
 - **Milestone:** M3.5 Foundation Review & Qualification (Spike 60, closing `Kernels` line 1987 and `Quantization formats` line 1990 in `docs/plan.md`)
-- **Prospective Protocol:** `/tmp/protocol-m35-kernels-and-format-matrix-qualification.md`
 - **Protocol SHA-256:** `9e9b151682e2aa74705b320ffb31f7513e29af0f34cf98f7d6d999b188e931fb`
 - **Date:** 2026-11-01
 - **Target Hosts:** Workstation (x86-64, Ubuntu 26.04.1 LTS, sm_86) and `spark-b` (NVIDIA DGX Spark, GB10, aarch64, sm_121)

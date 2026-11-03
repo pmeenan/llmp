@@ -18,6 +18,7 @@
 #include "base/ids.h"
 #include "providers/cuda/cuda_errors.h"
 #include "providers/device_execution.h"
+#include "providers/device_runtime.h"
 
 namespace llmp::providers::cuda {
 namespace {
@@ -66,6 +67,10 @@ class CudaDeviceExecution final : public DeviceExecution {
   CudaDeviceExecution& operator=(CudaDeviceExecution&&) = delete;
 
   std::expected<StreamId, Failure> CreateStream(StreamPriority priority) override {
+    if (!GuardBlockingDriverCall().ok()) {
+      return std::unexpected(
+          Failure{.error = ProviderError::kFailed, .detail = "cuStreamCreate in submit region"});
+    }
     if (auto current = Current(); !current) {
       return std::unexpected(current.error());
     }
@@ -100,6 +105,10 @@ class CudaDeviceExecution final : public DeviceExecution {
   }
 
   std::expected<void, Failure> DestroyStream(StreamId stream) override {
+    if (!GuardBlockingDriverCall().ok()) {
+      return std::unexpected(
+          Failure{.error = ProviderError::kFailed, .detail = "cuStreamDestroy in submit region"});
+    }
     CUstream handle = nullptr;
     {
       const std::scoped_lock lock(mutex_);

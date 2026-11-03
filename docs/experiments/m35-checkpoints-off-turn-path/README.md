@@ -18,8 +18,7 @@ This experiment implements the checkpoints-off-turn-path spike from `docs/plan.m
 
 ## Prospective protocol
 
-Prospective protocol `/tmp/protocol-m35-checkpoints-off-turn-path.md`
-(SHA-256 `a479f0621e1d7b5f2f14dd25035e35e53cdf23200de85023cedb404514d3d4aa`)
+Prospective protocol (SHA-256 `a479f0621e1d7b5f2f14dd25035e35e53cdf23200de85023cedb404514d3d4aa`)
 governed the implementation and verification criteria.
 
 ## Measured Checkpoint Byte Reduction

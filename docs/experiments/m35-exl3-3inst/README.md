@@ -78,8 +78,8 @@ comparisons of quantization quality between codebooks.
 | 3inst K3 | 9 | 0 / 9 | 15.552–123.791 | — |
 | 3inst K4 | 9 | 9 / 0 | 14.381–117.248 | 0.335–0.857 |
 
-[Compact results and provenance](results.json) record source/harness/binary
-hashes, final checks, aggregates and raw receipt locations. The native
+Raw run receipts outside Git record source/harness/binary
+hashes, final checks, and per-case measurements. The native
 `component_runner_qwen2_exl3_gpu_test` target also built successfully. The
 full shared suite and affected model-test union remain the orchestrator's
 merged-tree check; no new 3inst checkpoint or model is qualified here.
@@ -105,7 +105,7 @@ The final prepared tree is
 no upstream kernel body or license tier changed. The final receipt reports
 this exact locked, unmodified tree and core/MIT classification. Its remote
 Git version is stale because source synchronization excludes `.git`; the
-local base and changed-source hashes in `results.json` identify this slice.
+local base and changed-source hashes in the external run receipts identify this slice.
 Post-check review corrected comments in the test table header and the
 capability/template identity strings in `implementations.cc` to state exact
 codebook/rate coverage. Dispatch, arithmetic and kernel bodies are unchanged.
@@ -131,7 +131,7 @@ The new format identity/value test and malformed tuning-metadata test accompany
 this correction, along with the boundary acceptance/refusal test. The four
 changed shared files pass a targeted local boundary scan; native/CPU tests and
 the full boundary gate are left to the orchestrator's merged checks. The
-post-screen hashes are recorded separately in `results.json`; original measured
+post-screen hashes are recorded separately in the external run receipts; original measured
 source and binary hashes are retained, including the benchmark and oracle whose
 type spelling changed after measurement.
 
@@ -148,7 +148,7 @@ those are excluded from the fresh candidate count.
 
 The checked snapshot also includes the reviewed F32 HC work and the still
 unadopted MXFP8 layout candidate. Its 83-file non-document source manifest,
-receipt hashes and per-host checks are preserved in `results.json`; these
+receipt hashes and per-host checks are preserved in the external run receipts; these
 checks do not qualify the rejected MXFP8 vector performance transfer.
 Independent review and challenge, including the post-screen format identity
 and contradictory-metadata fixes, are clean. No full all-model or full CPU

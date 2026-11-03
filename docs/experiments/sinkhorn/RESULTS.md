@@ -121,9 +121,8 @@ layout patch; this screen does not qualify the MX layout. The remote checkout's
 Git version is stale; the verified source tree and executable/registry hashes
 above identify the compared artifacts.
 
-Raw samples and full supervisor receipts are in
-`/tmp/llmp-sinkhorn-evidence` on the workstation and
-`/tmp/llmp-sinkhorn` plus installed job records on Spark B. Jobs are
+Raw samples and full supervisor receipts remain outside Git in
+workstation and Spark B scratch storage plus installed job records on Spark B. Jobs are
 `u7a-sinkhorn-baseline` (pass), `u7a-sinkhorn-candidate` (compile failure),
 `u7a-sinkhorn-candidate2` (compile failure), `u7a-sinkhorn-candidate3` (pass),
 `u7a-sinkhorn-focused` (52/54), `u7a-sinkhorn-fixture-fix` (build + 2/2 pass)
@@ -149,8 +148,7 @@ manifest, not the stale Git version in either warm checkout. All 22 changed
 production source hashes matched main and both checked hosts; that manifest's
 SHA-256 is `26cbaa4539ab59ae64a8cc3fbf7e1ca3bf3e359d209bab47ac5ec38374a52ef7`.
 
-The exact aggregate audit is retained at
-`/tmp/llmp-m35-orchestrator-W5cvJM/wave6-final-audit.json`, SHA-256
+The exact aggregate audit (`wave6-final-audit.json`, retained outside Git) has SHA-256
 `014a8d8963b1c30a957a12361319d9051ed7022ca250f71328fb5a9449929884`.
 The inventory SHA-256 is
 `cc627357af77ee47bc461bb64275092be4a494977702b55d9f3b1951fed0a1a7`.

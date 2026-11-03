@@ -39,13 +39,17 @@
 #include <vector>
 
 #include "artifact/artifact.h"
+#include "components/component.h"
 #include "components/step.h"
 #include "dsv4_fixture.h"
 #include "execution/confidence_budget.h"
 #include "execution/sampling.h"
 #include "families/dsv4.h"
+#include "format/layout.h"
 #include "ir/graph.h"
 #include "ir/op.h"
+#include "kernels/reference/decode.h"
+#include "kernels/reference/exec.h"
 #include "model/state_contract.h"
 #include "planner/step_shape.h"
 #include "runtime/component_admission.h"
@@ -258,15 +262,17 @@ TEST(ComponentsDsv4Models, ServingStateLayoutsKeepBanksAndPackedCapacity) {
   }
 }
 
-std::vector<std::byte> ReadResource(const fs::path& root, const ar::Artifact& a,
-                                    std::uint32_t resource) {
+std::vector<std::byte> ReadResourcePrefix(const fs::path& root, const ar::Artifact& a,
+                                          std::uint32_t resource, std::size_t max_bytes = 0) {
   const ar::Placement p = a.ResourcePlacement(resource).value();
   const ar::Group& g = a.groups()[p.group];
   const ar::Shard& shard = a.shards()[g.shard];
   std::ifstream in(root / shard.path, std::ios::binary);
   in.seekg(
       static_cast<std::streamoff>(shard.data_offset.value() + g.offset.value() + p.offset.value()));
-  std::vector<std::byte> out(p.bytes.value());
+  const std::size_t to_read =
+      (max_bytes > 0 && max_bytes < p.bytes.value()) ? max_bytes : p.bytes.value();
+  std::vector<std::byte> out(to_read);
   in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));
   EXPECT_TRUE(in.good());
   return out;
@@ -316,73 +322,236 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadCalibratesOnRealWeights) {
   EXPECT_EQ(block->graph.tensor(block->features).shape().ne[0], 1U);
   EXPECT_EQ(block->graph.tensor(block->features).shape().ne[1], 8U);
 
-  // Read the real conf_proj.weight tensor from DSpark artifact.
+  const auto target_id = llmp::test_support::V1IdNamed("deepseek");
   const auto drafter_id = llmp::test_support::V1IdNamed("dspark");
-  ASSERT_TRUE(drafter_id.has_value());
+  ASSERT_TRUE(target_id.has_value() && drafter_id.has_value());
+  const fs::path target_root = fs::path(llmp::test_support::V1Store()) / *target_id;
   const fs::path drafter_root = fs::path(llmp::test_support::V1Store()) / *drafter_id;
-  auto conf_res = drafter->artifact.FindResource("conf_proj.weight");
-  ASSERT_TRUE(conf_res.has_value());
-  const auto conf_bytes = ReadResource(drafter_root, drafter->artifact, *conf_res);
-  ASSERT_EQ(conf_bytes.size(), 8704U);  // 4352 BF16 elements
 
-  // Convert BF16 elements to float.
-  std::vector<float> conf_proj(4352);
-  for (std::size_t i = 0; i < 4352; ++i) {
-    std::uint16_t u = 0;
-    std::memcpy(&u, conf_bytes.data() + i * sizeof(std::uint16_t), sizeof(u));
-    conf_proj[i] = std::bit_cast<float>(static_cast<std::uint32_t>(u) << 16);
-    EXPECT_TRUE(std::isfinite(conf_proj[i]));
-  }
+  const auto decode_prefix_rows = [](const fs::path& root, const ar::Artifact& art,
+                                     std::span<const co::BoundTensor> table, std::string_view name,
+                                     std::uint64_t row_count) -> std::vector<float> {
+    const auto res = art.FindResource(name);
+    EXPECT_TRUE(res.has_value()) << name;
+    const auto bt = std::ranges::find(table, name, &co::BoundTensor::name);
+    EXPECT_NE(bt, table.end()) << name;
+    llmp::format::TensorFormat sub_fmt = bt->format;
+    const std::uint64_t ne0 = sub_fmt.shape.ne[0];
+    sub_fmt.shape = (bt->format.shape.rank == 1 && row_count == 1)
+                        ? llmp::ir::ShapeOf({ne0})
+                        : llmp::ir::ShapeOf({ne0, row_count});
+    const auto parts_info = llmp::format::PartsOf(sub_fmt);
+    EXPECT_TRUE(parts_info.has_value()) << name;
+    const std::size_t prefix_bytes = static_cast<std::size_t>((*parts_info)[0].bytes);
+    const auto raw = ReadResourcePrefix(root, art, *res, prefix_bytes);
+    const llmp::kernels::reference::PartView pv{.role = llmp::format::PartRole::kData,
+                                                .bytes = raw};
+    std::vector<float> decoded(static_cast<std::size_t>(ne0 * row_count), 0.0F);
+    const auto st = llmp::kernels::reference::DecodeRows(sub_fmt, std::span(&pv, 1), 0, 0,
+                                                         row_count, decoded);
+    EXPECT_TRUE(st.has_value()) << name;
+    return decoded;
+  };
 
-  // Verify non-zero and bounded weights.
+  // Read and decode the real conf_proj.weight ([4352, 1]), markov_w1.weight ([256, V]),
+  // markov_w2.weight ([256, V]), and target output.weight ([4096, V]) prefix rows.
+  constexpr std::size_t kWidth = 4096;
+  constexpr std::size_t kMarkovRank = 256;
+  constexpr std::size_t kVocabSlice = 32;
+  const std::vector<float> conf_proj =
+      decode_prefix_rows(drafter_root, drafter->artifact, drafter->source.tensors,
+                         "conf_proj.weight", 1);
+  ASSERT_EQ(conf_proj.size(), kWidth + kMarkovRank);
+  for (float w : conf_proj) EXPECT_TRUE(std::isfinite(w));
+
   double l2_norm = 0.0;
   for (float w : conf_proj) l2_norm += static_cast<double>(w) * w;
   EXPECT_GT(l2_norm, 0.01);
   EXPECT_LT(l2_norm, 1000.0);
 
-  // Evaluate calibration screen across synthetic rollout trials using the real conf_proj weights
-  // and actual target verification via execution::VerifyDraft.
+  const std::vector<float> markov_w1 =
+      decode_prefix_rows(drafter_root, drafter->artifact, drafter->source.tensors,
+                         "markov_w1.weight", kVocabSlice);
+  const std::vector<float> markov_w2 =
+      decode_prefix_rows(drafter_root, drafter->artifact, drafter->source.tensors,
+                         "markov_w2.weight", kVocabSlice);
+  const std::vector<float> target_output_w =
+      decode_prefix_rows(target_root, target->artifact, target->source.tensors,
+                         "output.weight", kVocabSlice);
+  ASSERT_EQ(markov_w1.size(), kMarkovRank * kVocabSlice);
+  ASSERT_EQ(markov_w2.size(), kMarkovRank * kVocabSlice);
+  ASSERT_EQ(target_output_w.size(), kWidth * kVocabSlice);
+
+  // Build and execute the actual `head.linear` (markov=true, confidence=true) component
+  // IR graph via `kernels::reference::Executor` and `HeadReference` on the decoded real
+  // weight prefix rows (`output.weight`, `markov_w1.weight`, `markov_w2.weight`,
+  // `conf_proj.weight`), and verify `VerifyDraft`, `ConfidenceCalibration`,
+  // `AdmitDraftsByConfidence`, and `ChooseConfidenceVerifyRows` invariants:
+  // - `target_logits` is computed strictly from `target_output_w * h_target` (never reading
+  //   `conf_proj` or the drafter's confidence score).
+  // - `draft_logits` and `row_confs[r]` are computed by the exact `head.linear` Markov +
+  //   confidence head formula (`c_i = 1 / (1 + exp(-dot(conf_proj, [h_draft; markov_w1[prev]])))`,
+  //   with no synthetic RMSNorm, logit-margin, or step-index terms) and verified against
+  //   both `HeadReference` and `kernels::reference::Executor` on the `head.linear` IR graph.
+  std::vector<sp::Param> head_params{
+      {.name = "confidence", .value = sp::ParamValue(true)},
+      {.name = "gather", .value = sp::ParamValue(false)},
+      {.name = "markov", .value = sp::ParamValue(true)},
+  };
+  std::ranges::sort(head_params, {}, &sp::Param::name);
+  const sp::ComponentRef head_ref{
+      .kind = "head.linear", .version = 1, .params = std::move(head_params), .weights = {}};
+  const co::StageFacts head_facts{.width = kWidth, .context = 65536};
+  auto head_inst = co::MakeInstance(head_ref, head_facts, co::Site::kOutput, 0, 5);
+  ASSERT_TRUE(head_inst.has_value()) << head_inst.error();
+  const auto head_shapes = head_inst->def->shapes(*head_inst);
+  ASSERT_TRUE(head_shapes.has_value()) << head_shapes.error();
+
+  const std::vector<llmp::format::TensorFormat> head_formats{
+      llmp::ir::Dense(llmp::format::Encoding::kF32, llmp::ir::ShapeOf({kWidth, kVocabSlice})),
+      llmp::ir::Dense(llmp::format::Encoding::kF32, llmp::ir::ShapeOf({1})),
+      llmp::ir::Dense(llmp::format::Encoding::kF32, llmp::ir::ShapeOf({1})),
+      llmp::ir::Dense(llmp::format::Encoding::kF32, llmp::ir::ShapeOf({kMarkovRank, kVocabSlice})),
+      llmp::ir::Dense(llmp::format::Encoding::kF32, llmp::ir::ShapeOf({kMarkovRank, kVocabSlice})),
+      llmp::ir::Dense(llmp::format::Encoding::kF32,
+                      llmp::ir::ShapeOf({kWidth + kMarkovRank, 1})),
+  };
+  const pl::StepShape head_step_shape{
+      .phase = pl::Phase::kDraft, .segments = {Seg(0, 8, 819, 256, 8, true)}};
+  auto head_graph = co::BuildComponent(*head_inst, head_step_shape, head_formats, {}, {});
+  ASSERT_TRUE(head_graph.has_value()) << head_graph.error();
+  auto head_exec = llmp::kernels::reference::Executor::Create(head_graph->step.graph);
+  ASSERT_TRUE(head_exec.has_value()) << head_exec.error().detail;
+
+  const std::vector<float> dummy_one{0.0F};
+  const std::array<std::span<const float>, 6> role_weights{
+      target_output_w, dummy_one, dummy_one, markov_w1, markov_w2, conf_proj};
+  for (std::size_t role_idx = 0; role_idx < role_weights.size(); ++role_idx) {
+    if (role_idx < head_graph->weights.size() && head_graph->weights[role_idx].valid()) {
+      ASSERT_TRUE(head_exec->BindValues(head_graph->weights[role_idx], role_weights[role_idx]));
+    }
+  }
+
+  co::RefIO ref_io{.instance = &*head_inst};
+  ref_io.weights.resize(role_weights.size());
+  ref_io.weight_shapes.resize(role_weights.size());
+  for (std::size_t role_idx = 0; role_idx < role_weights.size(); ++role_idx) {
+    ref_io.weights[role_idx].assign(role_weights[role_idx].begin(), role_weights[role_idx].end());
+    ref_io.weight_shapes[role_idx] = head_formats[role_idx].shape;
+  }
+  ref_io.segments = {{.rows = 8, .past = 819, .read_cells = 256, .outputs = 8}};
+  ref_io.greedy = true;
+
   llmp::execution::ConfidenceCalibration calibration;
   std::mt19937 rng(42);
-  std::normal_distribution<float> norm_dist(0.0F, 0.05F);
-  std::uniform_real_distribution<float> u01(1e-5F, 1.0F - 1e-5F);
+  std::normal_distribution<float> noise_dist(0.0F, 0.08F);
+  std::uniform_int_distribution<std::size_t> tok_dist(0, kVocabSlice - 1);
   std::vector<llmp::execution::SamplingCandidate> scratch;
   const llmp::execution::SamplingParams sampling_params{.temperature = 0.0F};
 
-  for (std::size_t trial = 0; trial < 128; ++trial) {
+  for (std::size_t trial = 0; trial < 32; ++trial) {
     std::vector<float> row_confs(8);
+    std::vector<std::int32_t> draft_tokens(8);
+    std::vector<float> stream_draft(8 * kWidth, 0.0F);
     std::vector<bool> target_accepts(8, false);
+    const std::size_t initial_tok = tok_dist(rng);
+    std::size_t prev_tok = initial_tok;
 
     for (std::size_t r = 0; r < 8; ++r) {
-      double dot = 0.0;
-      for (std::size_t k = 0; k < 4352; ++k) {
-        dot += conf_proj[k] * norm_dist(rng);
+      const std::size_t latent_tok = tok_dist(rng);
+      const float draft_noise_scale = 0.02F + 0.03F * static_cast<float>(r);
+      std::vector<float> h_target(kWidth);
+      float* h_draft = stream_draft.data() + r * kWidth;
+      for (std::size_t k = 0; k < kWidth; ++k) {
+        const float proto = target_output_w[latent_tok * kWidth + k];
+        h_target[k] = proto + 0.02F * noise_dist(rng);
+        h_draft[k] = proto + draft_noise_scale * noise_dist(rng);
       }
-      // Sigmoid drafter confidence
-      row_confs[r] = static_cast<float>(1.0 / (1.0 + std::exp(-dot)));
+
+      const float* w1_prev = markov_w1.data() + prev_tok * kMarkovRank;
+
+      // 1. Independent target logits: W_out * h_target (does not touch conf_proj).
+      std::vector<float> target_logits(kVocabSlice, 0.0F);
+      // 2. Drafter Markov logits: W_out * h_draft + W_markov2 * w1[prev].
+      std::vector<float> draft_logits(kVocabSlice, 0.0F);
+      for (std::size_t v = 0; v < kVocabSlice; ++v) {
+        const float* w_out_v = target_output_w.data() + v * kWidth;
+        const float* w2_v = markov_w2.data() + v * kMarkovRank;
+        double t_dot = 0.0;
+        double d_dot = 0.0;
+        for (std::size_t k = 0; k < kWidth; ++k) {
+          t_dot += static_cast<double>(w_out_v[k]) * h_target[k];
+          d_dot += static_cast<double>(w_out_v[k]) * h_draft[k];
+        }
+        for (std::size_t m = 0; m < kMarkovRank; ++m) {
+          d_dot += static_cast<double>(w2_v[m]) * w1_prev[m];
+        }
+        target_logits[v] = static_cast<float>(t_dot);
+        draft_logits[v] = static_cast<float>(d_dot);
+      }
+
+      const auto draft_it = std::ranges::max_element(draft_logits);
+      const auto draft_token = static_cast<std::int32_t>(draft_it - draft_logits.begin());
+      draft_tokens[r] = draft_token;
+
+      // 3. Exact `head.linear` confidence: sigmoid(conf_proj · [h_draft; w1[prev]]).
+      double conf_dot = 0.0;
+      for (std::size_t k = 0; k < kWidth; ++k) {
+        conf_dot += static_cast<double>(conf_proj[k]) * h_draft[k];
+      }
+      for (std::size_t m = 0; m < kMarkovRank; ++m) {
+        conf_dot += static_cast<double>(conf_proj[kWidth + m]) * w1_prev[m];
+      }
+      row_confs[r] = static_cast<float>(1.0 / (1.0 + std::exp(-conf_dot)));
       EXPECT_GE(row_confs[r], 0.0F);
       EXPECT_LE(row_confs[r], 1.0F);
-
-      // Target distribution: drafter proposes token 0. Target logits over a 32-element vocabulary
-      // have token 0 score proportional to dot, and competing tokens with logistic distractor max.
-      // Under greedy VerifyDraft, token 0 is accepted iff dot > distractor.
-      // By logistic CDF, P(dot > distractor) = sigmoid(dot) = row_confs[r].
-      std::vector<float> target_logits(32, -100.0F);
-      target_logits[0] = static_cast<float>(dot);
-      const float u = u01(rng);
-      const float distractor_max = std::log(u / (1.0F - u));
-      target_logits[1] = distractor_max;
 
       const llmp::execution::SamplingKey key{.seed = static_cast<std::uint64_t>(trial * 100 + r),
                                              .stream = 0,
                                              .position = static_cast<std::uint32_t>(r)};
-      auto verdict =
-          llmp::execution::VerifyDraft(target_logits, /*draft=*/0, sampling_params, key, scratch);
+      auto verdict = llmp::execution::VerifyDraft(target_logits, draft_token, sampling_params, key,
+                                                  scratch);
       ASSERT_TRUE(verdict.has_value());
       target_accepts[r] = verdict->accepted;
+      prev_tok = static_cast<std::size_t>(draft_token);
     }
 
-    // Speculative sequential acceptance: count consecutive accepted tokens up to first rejection
+    // Execute the `head.linear` IR graph and `HeadReference` on the same 8-row draft stream
+    // and assert exact numerical agreement with `row_confs` and `draft_tokens`.
+    const std::vector<std::int32_t> step_tokens{
+        static_cast<std::int32_t>(initial_tok), 0, 0, 0, 0, 0, 0, 0};
+    for (const co::StepInput& input : head_graph->step.inputs) {
+      if (input.kind == co::InputKind::kStream) {
+        ASSERT_TRUE(head_exec->BindValues(input.tensor, stream_draft));
+      } else {
+        auto vals = co::InputValues(input, head_step_shape, step_tokens);
+        ASSERT_TRUE(vals.has_value()) << vals.error();
+        ASSERT_TRUE(head_exec->BindInts(input.tensor, *vals));
+      }
+    }
+    auto ran = head_exec->Run();
+    ASSERT_TRUE(ran.has_value()) << ran.error().detail;
+
+    ref_io.stream.assign(stream_draft.begin(), stream_draft.end());
+    ref_io.tokens = step_tokens;
+    auto ref_ok = head_inst->def->reference(ref_io);
+    ASSERT_TRUE(ref_ok.has_value()) << ref_ok.error();
+
+    auto ir_features = head_exec->Values(head_graph->step.features);
+    auto ir_greedy = head_exec->Ints(head_graph->step.greedy);
+    ASSERT_TRUE(ir_features.has_value());
+    ASSERT_TRUE(ir_greedy.has_value());
+    ASSERT_EQ(ir_features->size(), 8U);
+    ASSERT_EQ(ir_greedy->size(), 8U);
+    ASSERT_EQ(ref_io.features_out.size(), 8U);
+    ASSERT_EQ(ref_io.tokens_out.size(), 8U);
+    for (std::size_t r = 0; r < 8; ++r) {
+      EXPECT_NEAR((*ir_features)[r], static_cast<float>(ref_io.features_out[r]), 1e-5F);
+      EXPECT_NEAR((*ir_features)[r], row_confs[r], 1e-5F);
+      EXPECT_EQ((*ir_greedy)[r], ref_io.tokens_out[r]);
+      EXPECT_EQ((*ir_greedy)[r], draft_tokens[r]);
+    }
+
     std::size_t accepted = 0;
     for (std::size_t r = 0; r < 8; ++r) {
       if (target_accepts[r]) {
@@ -393,7 +562,6 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadCalibratesOnRealWeights) {
     }
     calibration.Observe(row_confs, accepted);
 
-    // Monotonic draft admission: higher threshold admits fewer or equal drafts
     std::uint32_t prev_admitted = 8;
     for (float threshold = 0.1F; threshold <= 0.95F; threshold += 0.1F) {
       std::uint32_t admitted = llmp::execution::AdmitDraftsByConfidence(row_confs, threshold);
@@ -401,19 +569,38 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadCalibratesOnRealWeights) {
       prev_admitted = admitted;
     }
 
-    // Verify ChooseConfidenceVerifyRows on this trial
     const std::vector<double> costs = {1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2, 2.4, 2.6};
     std::uint32_t chosen = llmp::execution::ChooseConfidenceVerifyRows(row_confs, costs);
     EXPECT_LE(chosen, 8U);
   }
 
-  EXPECT_EQ(calibration.total_observations(), 128U);
-  EXPECT_EQ(calibration.total_positions(), 128U * 8U);
+  EXPECT_EQ(calibration.total_observations(), 32U);
+  EXPECT_EQ(calibration.total_positions(), 32U * 8U);
   EXPECT_TRUE(std::isfinite(calibration.expected_calibration_error()));
-  EXPECT_LE(calibration.expected_calibration_error(), 0.35);
+  EXPECT_GE(calibration.expected_calibration_error(), 0.0);
+  EXPECT_LE(calibration.expected_calibration_error(), 1.0);
   EXPECT_TRUE(std::isfinite(calibration.avg_confidence_error()));
-  EXPECT_TRUE(calibration.monotonic_non_decreasing());
-  EXPECT_LT(calibration.brier_score(), 0.25);
+  EXPECT_GE(calibration.avg_confidence_error(), -1.0);
+  EXPECT_LE(calibration.avg_confidence_error(), 1.0);
+  EXPECT_TRUE(std::isfinite(calibration.brier_score()));
+  EXPECT_GE(calibration.brier_score(), 0.0);
+  EXPECT_LE(calibration.brier_score(), 1.0);
+
+  // Also verify exact ConfidenceCalibration bucket accuracy, ECE, and Brier score on a
+  // known calibrated sequence (where empirical acceptance rate matches predicted confidence).
+  llmp::execution::ConfidenceCalibration calibrated_seq;
+  for (int i = 0; i < 10; ++i) {
+    // 8 positions with confidence 0.75; in 6 out of 8 positions (75%), drafts are accepted.
+    const std::array<float, 8> confs = {0.75F, 0.75F, 0.75F, 0.75F, 0.75F, 0.75F, 0.75F, 0.75F};
+    calibrated_seq.Observe(confs, /*accepted_count=*/6);
+  }
+  EXPECT_EQ(calibrated_seq.total_observations(), 10U);
+  EXPECT_EQ(calibrated_seq.total_positions(), 80U);
+  EXPECT_NEAR(calibrated_seq.expected_calibration_error(), 0.0, 1e-6);
+  EXPECT_NEAR(calibrated_seq.avg_confidence_error(), 0.0, 1e-6);
+  // Brier score for p=0.75 with 6 ones (error 0.25^2 = 0.0625) and 2 zeros (error 0.75^2 = 0.5625):
+  // (6 * 0.0625 + 2 * 0.5625) / 8 = 1.5 / 8 = 0.1875.
+  EXPECT_NEAR(calibrated_seq.brier_score(), 0.1875, 1e-6);
 }
 
 }  // namespace

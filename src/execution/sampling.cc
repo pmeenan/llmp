@@ -456,6 +456,15 @@ std::expected<DraftVerdict, SamplingError> VerifyDraft(std::span<const float> lo
 std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
     std::span<const float> target_logits, std::span<const float> draft_logits, std::int32_t draft,
     const SamplingParams& params, const SamplingKey& key, std::vector<SamplingCandidate>& scratch) {
+  std::vector<SamplingCandidate> draft_scratch;
+  return VerifySampledDraft(target_logits, draft_logits, draft, params, key, scratch,
+                            draft_scratch);
+}
+
+std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
+    std::span<const float> target_logits, std::span<const float> draft_logits, std::int32_t draft,
+    const SamplingParams& params, const SamplingKey& key, std::vector<SamplingCandidate>& scratch,
+    std::vector<SamplingCandidate>& q_scratch) {
   if (!ParamsValid(params)) {
     return std::unexpected(SamplingError::kInvalidParams);
   }
@@ -483,7 +492,6 @@ std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
     return std::unexpected(SamplingError::kNoLogits);
   }
 
-  std::vector<SamplingCandidate> q_scratch;
   const Kept kept_q = Distribution(draft_logits, params, *scan_q, q_scratch);
   if (kept_q.total <= 0.0) {
     return std::unexpected(SamplingError::kNoLogits);

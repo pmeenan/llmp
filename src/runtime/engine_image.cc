@@ -155,6 +155,10 @@ Status EngineImage::FirstOutput(std::string& sha) {
 Status EngineImage::Finish(std::string& sha) {
   return execution_ ? execution_->Finish(sha) : std::unexpected("image before setup");
 }
+Status EngineImage::Finish(std::string& sha, std::function<bool()> should_continue) {
+  return execution_ ? execution_->Finish(sha, std::move(should_continue))
+                    : std::unexpected("image before setup");
+}
 void EngineImage::ReclaimCandidates(std::uint32_t owner, bool running,
                                     std::vector<memory::ReclaimCandidate>& out) {
   if (execution_) execution_->ReclaimCandidates(owner, running, out);

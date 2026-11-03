@@ -86,7 +86,7 @@ class Runtime final : public SelectedLaunch {
   int sms_;
 };
 
-enum class Kind : std::uint8_t { kGemm, kGemv, kMulti, kReconstruct, kFused, kBias };
+enum class Kind : std::uint8_t { kGemm, kGemv, kMulti, kReconstruct, kFused, kBias, kRouted };
 
 class Bound final : public BoundSelectedCall {
  public:
@@ -113,6 +113,9 @@ class Bound final : public BoundSelectedCall {
           ran = runtime_.launch->AfterQueued(kernel_.Run(*runtime_.launch, multi, multi_plan));
         }
         break;
+      case Kind::kRouted:
+        ran = kernel_.Run(*runtime_.launch, routed, multi_plan);
+        break;
       case Kind::kReconstruct:
       case Kind::kFused:
         ran = kernel_.Run(*runtime_.launch, *runtime_.gemm, recon, algorithms);
@@ -127,6 +130,7 @@ class Bound final : public BoundSelectedCall {
   }
   std::uint64_t convert_x = 0, convert_y = 0, convert_elements = 0;
   MultiLinearOperands multi{};
+  RoutedLinearOperands routed{};
   MultiGemmPlan multi_plan{};
   GemvPlan gemv{};
   LinearOperands linear{};
@@ -148,6 +152,13 @@ class Call final : public SelectedCall {
       : SelectedCall(owner), kind(kind), native(native), identity(identity) {}
   std::uint64_t scratch_bytes() const override {
     if (kind == Kind::kBias) return 0;
+    if (kind == Kind::kRouted) {
+      const auto pairs = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
+      const auto table_stride = Align(pairs * sizeof(std::uint64_t));
+      const auto pair_input = Align(pairs * static_cast<unsigned>(k) * 2U);
+      const bool needs_x_prep = convert_input || (tokens > 1 && x_lanes == 1);
+      return 3 * table_stride + (needs_x_prep ? pair_input : 0) + pair_input;
+    }
     const auto input = Align(static_cast<std::uint64_t>(rows) * static_cast<unsigned>(k) * 2U);
     const auto conversion = convert_input ? input : 0;
     if (kind == Kind::kMulti) return 256 + input * 2;
@@ -169,7 +180,8 @@ class Call final : public SelectedCall {
     return 16384;
   }
   std::uint64_t launches() const override {
-    if (kind == Kind::kMulti) return 3;  // lazy zero, table upload, cooperative product
+    if (kind == Kind::kMulti || kind == Kind::kRouted)
+      return 3;  // lazy zero, table/input prep, cooperative product
     if (kind == Kind::kGemm || kind == Kind::kGemv || kind == Kind::kBias)
       return 2 + (convert_input ? 1U : 0U);  // includes lazy lock zeroing
     return 1U + (convert_input ? 1U : 0U) +
@@ -191,21 +203,77 @@ class Call final : public SelectedCall {
     auto kernel = Kernel::Bind(*native);
     if (!kernel) return std::unexpected(Convert(kernel.error()));
     auto bound = std::make_unique<Bound>(runtime, *kernel, kind);
+    const auto disjoint = [&](const TensorRef& tensor) {
+      if (!tensor) return false;
+      const auto facts = tensor.facts();
+      if (!facts.data) return false;
+      const auto base = AddressOf(facts), bytes = facts.bytes;
+      if (base + bytes < base) return false;
+      return base >= scratch.base ? base - scratch.base >= scratch.bytes
+                                  : scratch.base - base >= bytes;
+    };
+    if (kind == Kind::kRouted) {
+      const auto xf = x ? x.facts() : TensorFacts{};
+      const auto idsf = ids ? ids.facts() : TensorFacts{};
+      const auto yf = y ? y.facts() : TensorFacts{};
+      if (!x || !ids || !y ||
+          xf.type != (convert_input ? StorageType::kF32 : StorageType::kF16) ||
+          xf.ne[0] != k || xf.ne[1] != x_lanes || xf.ne[2] != tokens || xf.ne[3] != 1 ||
+          !xf.contiguous || idsf.type != StorageType::kI32 || idsf.ne[0] != used ||
+          idsf.ne[1] != tokens || idsf.ne[2] != 1 || idsf.ne[3] != 1 ||
+          idsf.nb[0] != sizeof(std::int32_t) || (tokens > 1 && idsf.nb[1] != ids_stride) ||
+          yf.type != (output == Output::kF32 ? StorageType::kF32 : StorageType::kF16) ||
+          yf.ne[0] != n || yf.ne[1] != used || yf.ne[2] != tokens || yf.ne[3] != 1 ||
+          !yf.contiguous)
+        return Reject("EXL3 routed operand descriptors changed before Bind");
+      if (!disjoint(x) || !disjoint(ids) || !disjoint(y) || !std::ranges::all_of(parts, disjoint))
+        return Reject("EXL3 routed scratch overlaps an actual operand");
+      const auto pairs = static_cast<std::uint64_t>(used) * static_cast<std::uint64_t>(tokens);
+      const auto table_stride = Align(pairs * sizeof(std::uint64_t));
+      const auto pair_input = Align(pairs * static_cast<unsigned>(k) * 2U);
+      const bool needs_x_prep = convert_input || (tokens > 1 && x_lanes == 1);
+      Weights weights{.trellis = Address(parts[0]),
+                      .suh = Address(parts[1]),
+                      .svh = Address(parts[2]),
+                      .k = k,
+                      .n = n,
+                      .bits = bits,
+                      .codebook = codebook,
+                      .half_bit = half_bit};
+      bound->routed = {.weights = weights,
+                       .trellis_pitch = part_pitches[0],
+                       .suh_pitch = part_pitches[1],
+                       .svh_pitch = part_pitches[2],
+                       .experts = experts,
+                       .ids = Address(ids),
+                       .ids_stride = ids_stride,
+                       .used = used,
+                       .tokens = tokens,
+                       .x = Address(x),
+                       .x_lanes = x_lanes,
+                       .x_is_f32 = convert_input,
+                       .x_prepared = needs_x_prep ? scratch.base + 3 * table_stride : 0,
+                       .trellis_table = scratch.base,
+                       .suh_table = scratch.base + table_stride,
+                       .svh_table = scratch.base + 2 * table_stride,
+                       .a_had = scratch.base + 3 * table_stride + (needs_x_prep ? pair_input : 0),
+                       .y = Address(y),
+                       .output = output};
+      bound->multi_plan = multi_plan;
+      auto resident =
+          runtime.launch->MultiGemmCoresident(codebook, bits, multi_plan.shape, output, half_bit);
+      if (!resident) return std::unexpected(Convert(resident.error()));
+      auto checked =
+          CheckRoutedGemm(bound->routed, multi_plan, *resident, runtime.launch->locks());
+      if (!checked) return std::unexpected(Convert(checked.error()));
+      return bound;
+    }
     std::uint64_t product_input = Address(x);
     if (convert_input) {
       const auto xf = x ? x.facts() : TensorFacts{};
       if (!x || xf.type != StorageType::kF32 || xf.ne[0] != k || xf.ne[1] != rows ||
           xf.ne[2] != 1 || xf.ne[3] != 1 || !xf.contiguous)
         return Reject("EXL3 original F32 input descriptor changed before Bind");
-      const auto disjoint = [&](const TensorRef& tensor) {
-        if (!tensor) return false;
-        const auto facts = tensor.facts();
-        if (!facts.data) return false;
-        const auto base = AddressOf(facts), bytes = facts.bytes;
-        if (base + bytes < base) return false;
-        return base >= scratch.base ? base - scratch.base >= scratch.bytes
-                                    : scratch.base - base >= bytes;
-      };
       if (!disjoint(x) || !disjoint(y) || !std::ranges::all_of(parts, disjoint))
         return Reject("EXL3 F32 conversion scratch overlaps an actual operand");
       const auto elements = static_cast<std::uint64_t>(rows) * static_cast<unsigned>(k);
@@ -259,7 +327,8 @@ class Call final : public SelectedCall {
                       .output = output,
                       .m = rows};
       bound->multi_plan = multi_plan;
-      auto resident = runtime.launch->MultiGemmCoresident(codebook, bits, multi_plan.shape, output);
+      auto resident =
+          runtime.launch->MultiGemmCoresident(codebook, bits, multi_plan.shape, output, half_bit);
       if (!resident) return std::unexpected(Convert(resident.error()));
       auto checked = CheckMultiGemm(bound->multi, multi_plan, *resident, runtime.launch->locks());
       if (!checked) return std::unexpected(Convert(checked.error()));
@@ -283,7 +352,8 @@ class Call final : public SelectedCall {
             !checked)
           return std::unexpected(Convert(checked.error()));
       } else {
-        auto resident = runtime.launch->GemmCoresident(codebook, bits, plan.shape, output);
+        auto resident =
+            runtime.launch->GemmCoresident(codebook, bits, plan.shape, output, half_bit);
         if (!resident) return std::unexpected(Convert(resident.error()));
         if (auto checked = CheckGemm(bound->linear, plan, *resident, runtime.launch->locks());
             !checked)
@@ -334,11 +404,15 @@ class Call final : public SelectedCall {
   MultiGemmPlan multi_plan{};
   GemvPlan gemv{};
   int rows = 0, k = 0, n = 0, bits = 0;
+  int experts = 0, used = 0, tokens = 0, x_lanes = 0;
+  std::uint64_t ids_stride = 0;
+  std::array<std::uint64_t, 3> part_pitches{};
   format::Codebook codebook = format::Codebook::kNone;
   bool half_bit = false;
   Output output = Output::kF16;
   std::vector<TensorRef> parts{};
   TensorRef x{};
+  TensorRef ids{};
   TensorRef y{};
   TensorRef bias{};
   GemmPlan plan{};
@@ -354,6 +428,7 @@ bool Dense(const SelectedOperand& operand, format::Encoding encoding) {
 constexpr std::array kF16 = {format::Encoding::kF16};
 constexpr std::array kOutputs = {format::Encoding::kF16, format::Encoding::kF32};
 constexpr std::array kF32 = {format::Encoding::kF32};
+constexpr std::array kI32 = {format::Encoding::kI32};
 constexpr std::array kTrellis = {format::Encoding::kExl3Trellis};
 constexpr std::array kTiles = {format::Layout::kExl3Tiles};
 constexpr std::array kDense = {format::Layout::kDense};
@@ -365,6 +440,18 @@ constexpr std::array<execution::OperandRule, 3> kLinearRules = {{
 constexpr std::array<execution::OperandRule, 3> kF32LinearRules = {{
     {.operand = 0, .encodings = kTrellis, .layouts = kTiles},
     {.operand = 1, .encodings = kF32, .layouts = kDense},
+    {.operand = execution::kOutputOperand, .encodings = kOutputs, .layouts = kDense},
+}};
+constexpr std::array<execution::OperandRule, 4> kRoutedRules = {{
+    {.operand = 0, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 1, .encodings = kF16, .layouts = kDense},
+    {.operand = 2, .encodings = kI32, .layouts = kDense},
+    {.operand = execution::kOutputOperand, .encodings = kOutputs, .layouts = kDense},
+}};
+constexpr std::array<execution::OperandRule, 4> kF32RoutedRules = {{
+    {.operand = 0, .encodings = kTrellis, .layouts = kTiles},
+    {.operand = 1, .encodings = kF32, .layouts = kDense},
+    {.operand = 2, .encodings = kI32, .layouts = kDense},
     {.operand = execution::kOutputOperand, .encodings = kOutputs, .layouts = kDense},
 }};
 constexpr std::array<execution::OperandRule, 5> kPairRules = {{
@@ -379,6 +466,85 @@ constexpr std::array<execution::OperandRule, 3> kBiasRules = {{
     {.operand = 1, .encodings = kF16, .layouts = kDense},
     {.operand = execution::kOutputOperand, .encodings = kF16, .layouts = kDense},
 }};
+bool AcceptsRouted(const execution::CapabilityQuery& query) {
+  if (!CompiledForDevice(query.arch) || query.op != ir::Primitive(ir::Op::kMatMulId)) {
+    return false;
+  }
+  if (!query.params.empty()) {
+    if (query.params.size() < sizeof(ir::ProductParams)) return false;
+    ir::ProductParams params{};
+    std::memcpy(&params, query.params.data(), sizeof(params));
+    if (params.accumulate != ir::Accumulate::kDefault || params.hint != ir::ProductHint::kNone ||
+        params.arithmetic != ir::ProductArithmetic::kImplementation ||
+        params.reserved != decltype(params.reserved){} ||
+        params.arithmetic_reserved != decltype(params.arithmetic_reserved){})
+      return false;
+  }
+  const auto operand = [&](std::uint8_t id) -> const execution::OperandFormat* {
+    const auto at = std::ranges::find(query.operands, id, &execution::OperandFormat::operand);
+    return at == query.operands.end() ? nullptr : &*at;
+  };
+  const auto packed = [](const execution::OperandFormat& o, std::uint64_t element) {
+    if (!o.memory) return true;
+    std::uint64_t stride = element;
+    for (std::size_t d = 0; d < 4; ++d) {
+      if (o.memory->nb[d] != stride || __builtin_mul_overflow(stride, o.ne[d], &stride))
+        return false;
+    }
+    return true;
+  };
+  const auto* w = operand(0);
+  const auto* x = operand(1);
+  const auto* ids = operand(2);
+  const auto* y = operand(execution::kOutputOperand);
+  if (!w || (w->memory && (w->memory->is_view || w->memory->view_offset != 0)) ||
+      (w->params.half_bit && (w->params.k_bits < 1 || w->params.k_bits > 7)) ||
+      !RateCompiled(w->params.codebook, w->params.k_bits, w->params.half_bit)) {
+    return false;
+  }
+  constexpr auto kIntMax = static_cast<std::uint64_t>(INT32_MAX);
+  constexpr auto kSideMin = static_cast<std::uint64_t>(kHadamardBlock);
+  constexpr auto kSideMax = static_cast<std::uint64_t>(kMaxDimension);
+  if (w->ne[0] != 0) {
+    if (!x || !ids) return false;
+    const std::uint64_t k = w->ne[0], n = w->ne[1], experts = w->ne[2];
+    const std::uint64_t used = ids->ne[0], tokens = ids->ne[1];
+    std::uint64_t pairs = 0;
+    if (__builtin_mul_overflow(used, tokens, &pairs) || k < kSideMin || n < kSideMin ||
+        k > kSideMax || n > kSideMax || k % kSideMin != 0 || n % kSideMin != 0 || experts < 1 ||
+        experts > static_cast<std::uint64_t>(kMaxRoutedExperts) || w->ne[3] != 1 || used < 1 ||
+        tokens < 1 || pairs > static_cast<std::uint64_t>(kMaxRoutedPairs) || ids->ne[2] != 1 ||
+        ids->ne[3] != 1 || x->ne[0] != k || (x->ne[1] != 1 && x->ne[1] != used) ||
+        x->ne[2] != tokens || x->ne[3] != 1 ||
+        !packed(*x, x->encoding == format::Encoding::kF32 ? 4 : 2)) {
+      return false;
+    }
+    if (ids->memory &&
+        (ids->memory->nb[0] != sizeof(std::int32_t) ||
+         (tokens > 1 && (ids->memory->nb[1] % sizeof(std::int32_t) != 0 ||
+                         ids->memory->nb[1] / sizeof(std::int32_t) < used ||
+                         ids->memory->nb[1] / sizeof(std::int32_t) > kIntMax)))) {
+      return false;
+    }
+    if (y && y->ne[0] != 0 &&
+        (y->ne != std::array{n, used, tokens, std::uint64_t{1}} ||
+         !packed(*y, y->encoding == format::Encoding::kF32 ? 4 : 2))) {
+      return false;
+    }
+    if ((k / 16) * (n / 16) * (16ULL * w->params.k_bits + (w->params.half_bit ? 8ULL : 0ULL)) >
+            kIntMax ||
+        pairs * k > kIntMax || pairs * n > kIntMax) {
+      return false;
+    }
+    return true;
+  }
+  return query.k >= kSideMin && query.n >= kSideMin && query.k <= kSideMax && query.n <= kSideMax &&
+         query.rows >= 1 && query.rows <= static_cast<std::uint64_t>(kMaxRoutedPairs) &&
+         (query.k / 16) * (query.n / 16) *
+                 (16ULL * w->params.k_bits + (w->params.half_bit ? 8ULL : 0ULL)) <=
+             kIntMax &&
+         query.rows * query.k <= kIntMax && query.rows * query.n <= kIntMax;
+}
 bool AcceptsBias(const execution::CapabilityQuery& query) {
   const auto operand = [&](std::uint8_t id) -> const execution::OperandFormat* {
     const auto at = std::ranges::find(query.operands, id, &execution::OperandFormat::operand);
@@ -438,6 +604,59 @@ std::expected<std::vector<TensorRef>, Failure> PhysicalParts(const SelectedOpera
     result[i] = found->tensor;
   }
   return result;
+}
+struct RoutedParts {
+  std::vector<TensorRef> tensors;
+  std::array<std::uint64_t, 3> pitches{};
+};
+std::expected<RoutedParts, Failure> RoutedPhysicalParts(const SelectedOperand& operand) {
+  auto one = operand.desc.format;
+  one.shape.rank = 2;
+  one.shape.ne[2] = one.shape.ne[3] = 1;
+  const auto extents = format::PartsOf(one);
+  const std::uint64_t experts = operand.desc.ne(2);
+  if (!extents || operand.parts.size() != extents->size() || experts < 1 ||
+      experts > static_cast<std::uint64_t>(kMaxRoutedExperts))
+    return Reject("EXL3 routed weight requires its format-derived physical parts");
+  constexpr std::array roles{format::PartRole::kCodes, format::PartRole::kInputSigns,
+                             format::PartRole::kOutputSigns, format::PartRole::kCodebookMarker};
+  RoutedParts out;
+  out.tensors.resize(extents->size());
+  for (std::size_t i = 0; i < extents->size(); ++i) {
+    const auto found = std::ranges::find(operand.parts, roles[i], &SelectedPart::role);
+    const auto extent = extents->Find(roles[i]);
+    if (found == operand.parts.end() || !found->tensor || !extent ||
+        std::ranges::count(operand.parts, roles[i], &SelectedPart::role) != 1)
+      return Reject("EXL3 routed weight has a missing or duplicate part");
+    const auto facts = found->tensor.facts();
+    const std::uint64_t single = extent->readable;
+    std::uint64_t pitch = single;
+    std::uint64_t expected_bytes = 0;
+    const bool two_dim = facts.ne[0] == static_cast<std::int64_t>(single) &&
+                         facts.ne[1] == static_cast<std::int64_t>(experts) && facts.ne[2] == 1 &&
+                         facts.ne[3] == 1 && facts.nb[0] == 1 && facts.nb[1] >= single;
+    const bool one_dim =
+        !__builtin_mul_overflow(single, experts, &expected_bytes) &&
+        facts.ne[0] == static_cast<std::int64_t>(expected_bytes) && facts.ne[1] == 1 &&
+        facts.ne[2] == 1 && facts.ne[3] == 1 && facts.nb[0] == 1 && facts.bytes == expected_bytes;
+    if (two_dim) {
+      pitch = experts > 1 ? facts.nb[1] : single;
+      if (__builtin_mul_overflow(experts - 1, facts.nb[1], &expected_bytes) ||
+          __builtin_add_overflow(expected_bytes, single, &expected_bytes) ||
+          facts.bytes != expected_bytes)
+        return Reject("EXL3 routed 2D part extent is inconsistent with its pitch");
+    } else if (!one_dim) {
+      return Reject("EXL3 routed part has an unexpected physical shape or byte extent");
+    }
+    if (i < 3) {
+      const std::uint64_t align = i == 0 ? 16ULL : 8ULL;
+      if (experts > 1 && pitch % align != 0)
+        return Reject("EXL3 routed part pitch violates kernel alignment");
+      out.pitches[i] = pitch;
+    }
+    out.tensors[i] = found->tensor;
+  }
+  return out;
 }
 class Source final : public kernels::SelectedSource {
  public:
@@ -526,16 +745,63 @@ class Source final : public kernels::SelectedSource {
         if (canonical_[i].name == "exl3.linear.gemm" ||
             canonical_[i].name == "exl3.multi_linear.mgemm" ||
             (canonical_[i].name == "exl3.linear.gemv" && capacity_.has_value()) ||
+            canonical_[i].name == "exl3.linear.reconstruct" ||
+            canonical_[i].name == "exl3.linear.reconstruct_fused" ||
             canonical_[i].name == "exl3.bias_add")
           continue;
         canonical_.erase(canonical_.begin() + static_cast<std::ptrdiff_t>(i));
         declarations_.erase(declarations_.begin() + static_cast<std::ptrdiff_t>(i));
       }
+      const std::uint32_t dev_arch = defaults_ ? defaults_->arch : capacity_ ? capacity_->arch : 121U;
       for (auto& declaration : declarations_) {
-        declaration.capability->priority = declaration.name.ends_with(".linear.gemv") ? 1 : 0;
-        if (declaration.name.ends_with(".linear.gemm") ||
-            declaration.name.ends_with(".linear.gemv")) {
+        if (declaration.name.ends_with(".linear.reconstruct")) {
+          declaration.capability->device = {.min_arch = dev_arch, .max_arch = dev_arch};
+          declaration.capability->shape.min_rows = 145;
+          declaration.capability->shape.max_rows = 1023;
           declaration.capability->needs_tuning = false;
+          declaration.capability->priority = 1;
+        } else if (declaration.name.ends_with(".linear.reconstruct_fused")) {
+          declaration.capability->device = {.min_arch = dev_arch, .max_arch = dev_arch};
+          declaration.capability->shape.min_rows = 1024;
+          declaration.capability->shape.max_rows = kMaxRows;
+          declaration.capability->needs_tuning = false;
+          declaration.capability->priority = 1;
+        } else {
+          declaration.capability->priority = declaration.name.ends_with(".linear.gemv") ? 1 : 0;
+          if (declaration.name.ends_with(".linear.gemm") ||
+              declaration.name.ends_with(".linear.gemv")) {
+            declaration.capability->needs_tuning = false;
+          }
+        }
+      }
+      if (defaults_) {
+        const auto mgemm =
+            std::ranges::find(canonical_, "exl3.multi_linear.mgemm", &execution::Implementation::name);
+        if (mgemm != canonical_.end()) {
+          execution::Implementation routed_canonical = *mgemm;
+          execution::Implementation routed_decl =
+              declarations_[static_cast<std::size_t>(mgemm - canonical_.begin())];
+          routed_decl.name = "exl3.device.moe.matmul_id";
+          routed_decl.operation = ir::Primitive(ir::Op::kMatMulId);
+          routed_decl.variant +=
+              "; routed MoE Op::kMatMulId over device-prepared expert pointer tables";
+          routed_decl.capability = execution::Capability{
+              .op = ir::Primitive(ir::Op::kMatMulId),
+              .operands = kRoutedRules,
+              .device = {.min_arch = defaults_->arch, .max_arch = defaults_->arch},
+              .shape = {.min_rows = 1,
+                        .max_rows = static_cast<std::uint64_t>(kMaxRoutedPairs),
+                        .k_multiple = static_cast<std::uint64_t>(kHadamardBlock),
+                        .n_multiple = static_cast<std::uint64_t>(kHadamardBlock)},
+              .rung = execution::Rung::kOnChipDecode,
+              .expansion = execution::Expansion::kNone,
+              .row_invariant = false,
+              .capturable = false,
+              .priority = 0,
+              .needs_tuning = false,
+              .accepts = &AcceptsRouted};
+          canonical_.push_back(std::move(routed_canonical));
+          declarations_.push_back(std::move(routed_decl));
         }
       }
     }
@@ -547,13 +813,16 @@ class Source final : public kernels::SelectedSource {
     canonical_.reserve(native_count * 2);
     declarations_.reserve(native_count * 2);
     for (std::size_t i = 0; i < native_count; ++i) {
-      if (!canonical_[i].name.starts_with("exl3.linear.")) continue;
+      const bool is_routed = declarations_[i].name.ends_with(".moe.matmul_id");
+      if (!canonical_[i].name.starts_with("exl3.linear.") && !is_routed) continue;
       auto companion = declarations_[i];
       companion.name += ".f32_input";
       companion.variant += std::format(
           "; original packed F32 input; mandatory RN F16 scratch conversion; converter {}",
           InputConversionSourceIdentity());
-      companion.capability->operands = kF32LinearRules;
+      companion.capability->operands = is_routed
+                                           ? std::span<const execution::OperandRule>(kF32RoutedRules)
+                                           : std::span<const execution::OperandRule>(kF32LinearRules);
       companion.capability->capturable = false;
       canonical_.push_back(canonical_[i]);
       declarations_.push_back(std::move(companion));
@@ -657,6 +926,10 @@ class Source final : public kernels::SelectedSource {
       return std::make_unique<Call>(this, kind, &canonical_[index],
                                     execution::IdentityOf(implementation));
     };
+    if (selected->operation == ir::Primitive(ir::Op::kMatMulId)) {
+      return Routed(node, inputs, outputs, implementation.name.ends_with(".f32_input"),
+                    make(Kind::kRouted));
+    }
     if (name == "exl3.multi_linear.mgemm") return Pair(node, inputs, outputs, make(Kind::kMulti));
     if (node.nout != 1 || outputs.size() != 1 || inputs.size() != 2)
       return Reject("EXL3 selected operation has an unsupported identity or arity");
@@ -717,6 +990,8 @@ class Source final : public kernels::SelectedSource {
     if (!parts) return std::unexpected(parts.error());
     call->parts = *parts;
     if (kind == Kind::kGemv) {
+      if (!GemvRateCompiled(call->codebook, call->bits, call->half_bit))
+        return Reject("the EXL3 GEMV does not support this rate");
       const auto plan =
           Gemv(call->codebook, call->rows, call->k, call->n, call->bits, call->output);
       if (!plan) return Reject("the frozen O profile does not select this GEMV");
@@ -742,13 +1017,31 @@ class Source final : public kernels::SelectedSource {
       if (UpstreamPath(call->rows) != expected)
         return Reject(
             "EXL3 selected reconstruction path disagrees with the approved row threshold");
-      if ((defaults_ && (defaults_->arch != 121 || defaults_->sms != 48)) ||
-          (capacity_ && (capacity_->arch != 121 || capacity_->sms != 48)))
-        return Reject("reconstruction requires the measured device; use the packed default");
-      auto algorithms =
-          ReconstructionAlgorithms(call->codebook, 121, call->rows, call->k, call->n, call->output);
-      if (!algorithms) return Reject(algorithms.error());
-      call->algorithms = std::move(*algorithms);
+      if (!generic_) {
+        if ((defaults_ && (defaults_->arch != 121 || defaults_->sms != 48)) ||
+            (capacity_ && (capacity_->arch != 121 || capacity_->sms != 48)))
+          return Reject("reconstruction requires the measured device; use the packed default");
+        auto algorithms =
+            ReconstructionAlgorithms(call->codebook, 121, call->rows, call->k, call->n, call->output);
+        if (!algorithms) return Reject(algorithms.error());
+        call->algorithms = std::move(*algorithms);
+      } else {
+        const std::uint32_t dev_arch =
+            defaults_ ? defaults_->arch : capacity_ ? capacity_->arch : 121U;
+        if (auto pinned = ReconstructionAlgorithms(call->codebook, dev_arch, call->rows, call->k,
+                                                   call->n, call->output)) {
+          call->algorithms = std::move(*pinned);
+        } else {
+          for (const int columns : ReconstructSlices(call->n)) {
+            call->algorithms.push_back(LtAlgorithm{.config = {},
+                                                   .m = call->rows,
+                                                   .k = call->k,
+                                                   .n = columns,
+                                                   .ldc = call->n,
+                                                   .output = call->output});
+          }
+        }
+      }
     }
     return call;
   }
@@ -778,6 +1071,86 @@ class Source final : public kernels::SelectedSource {
   }
 
  private:
+  std::expected<std::unique_ptr<SelectedCall>, Failure> Routed(
+      const ir::Node& node, std::span<const SelectedOperand> inputs,
+      std::span<const SelectedOperand> outputs, bool convert_input,
+      std::unique_ptr<Call> call) const {
+    if (node.key != ir::Primitive(ir::Op::kMatMulId) || node.nsrc != 3 || node.nout != 1 ||
+        inputs.size() != 3 || outputs.size() != 1 || !defaults_)
+      return Reject("routed EXL3 product requires three inputs, one output and device defaults");
+    const auto pp = node.Params<ir::ProductParams>();
+    if (pp.accumulate != ir::Accumulate::kDefault || pp.hint != ir::ProductHint::kNone ||
+        pp.arithmetic != ir::ProductArithmetic::kImplementation ||
+        pp.reserved != decltype(pp.reserved){} ||
+        pp.arithmetic_reserved != decltype(pp.arithmetic_reserved){})
+      return Reject("routed EXL3 product requires its native accumulation and no hint");
+    const auto& w = inputs[0];
+    const auto& x = inputs[1];
+    const auto& ids = inputs[2];
+    const auto& out = outputs[0];
+    const auto x_enc = convert_input ? format::Encoding::kF32 : format::Encoding::kF16;
+    if (!x.tensor || !x.parts.empty() || x.desc.format.encoding != x_enc ||
+        x.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(x.desc) ||
+        x.desc.ne(3) != 1 || !ids.tensor || !ids.parts.empty() ||
+        ids.desc.format.encoding != format::Encoding::kI32 ||
+        ids.desc.format.layout != format::Layout::kDense || ids.desc.ne(2) != 1 ||
+        ids.desc.ne(3) != 1 || !out.tensor || !out.parts.empty() ||
+        (out.desc.format.encoding != format::Encoding::kF16 &&
+         out.desc.format.encoding != format::Encoding::kF32) ||
+        out.desc.format.layout != format::Layout::kDense || !ir::IsContiguous(out.desc) ||
+        out.desc.ne(3) != 1 || w.desc.format.encoding != format::Encoding::kExl3Trellis ||
+        w.desc.format.layout != format::Layout::kExl3Tiles || w.desc.is_view() ||
+        w.desc.view_offset != 0 || !format::Validate(w.desc.format) || w.desc.ne(3) != 1 ||
+        !RateCompiled(w.desc.format.params.codebook, w.desc.format.params.k_bits,
+                      w.desc.format.params.half_bit))
+      return Reject("routed EXL3 product has an unsupported encoding or layout");
+    const std::uint64_t k = w.desc.ne(0), n = w.desc.ne(1), experts = w.desc.ne(2);
+    const std::uint64_t used = ids.desc.ne(0), tokens = ids.desc.ne(1);
+    std::uint64_t pairs = 0;
+    if (__builtin_mul_overflow(used, tokens, &pairs) || k < kHadamardBlock || n < kHadamardBlock ||
+        k > kMaxDimension || n > kMaxDimension || k % kHadamardBlock != 0 ||
+        n % kHadamardBlock != 0 || experts < 1 ||
+        experts > static_cast<std::uint64_t>(kMaxRoutedExperts) || used < 1 || tokens < 1 ||
+        pairs > static_cast<std::uint64_t>(kMaxRoutedPairs) || x.desc.ne(0) != k ||
+        (x.desc.ne(1) != 1 && x.desc.ne(1) != used) || x.desc.ne(2) != tokens ||
+        out.desc.ne(0) != n || out.desc.ne(1) != used || out.desc.ne(2) != tokens ||
+        pairs * std::max(k, n) > static_cast<std::uint64_t>(INT32_MAX))
+      return Reject("routed EXL3 product dimensions are out of bounds or mismatched");
+    const auto idsf = ids.tensor.facts();
+    if (ids.desc.nb[0] != sizeof(std::int32_t) || idsf.nb[0] != sizeof(std::int32_t) ||
+        ids.desc.view_offset % sizeof(std::int32_t) != 0 ||
+        (tokens > 1 && (ids.desc.nb[1] < used * sizeof(std::int32_t) ||
+                        ids.desc.nb[1] % sizeof(std::int32_t) != 0 ||
+                        ids.desc.nb[1] / sizeof(std::int32_t) > INT32_MAX ||
+                        idsf.nb[1] != ids.desc.nb[1])))
+      return Reject("routed EXL3 IDs have an invalid pitch");
+    const auto parts = RoutedPhysicalParts(w);
+    if (!parts) return std::unexpected(parts.error());
+    call->convert_input = convert_input;
+    call->parts = parts->tensors;
+    call->part_pitches = parts->pitches;
+    call->x = x.tensor;
+    call->ids = ids.tensor;
+    call->y = out.tensor;
+    call->k = static_cast<int>(k);
+    call->n = static_cast<int>(n);
+    call->experts = static_cast<int>(experts);
+    call->used = static_cast<int>(used);
+    call->tokens = static_cast<int>(tokens);
+    call->x_lanes = static_cast<int>(x.desc.ne(1));
+    call->rows = static_cast<int>(pairs);
+    call->ids_stride = tokens > 1 ? ids.desc.nb[1] : used * sizeof(std::int32_t);
+    call->bits = w.desc.format.params.k_bits;
+    call->codebook = w.desc.format.params.codebook;
+    call->half_bit = w.desc.format.params.half_bit;
+    call->output = out.desc.format.encoding == format::Encoding::kF32 ? Output::kF32 : Output::kF16;
+    auto plan = DefaultMultiGemmPlan(call->codebook, *defaults_, 1, call->k, call->n, call->bits,
+                                     call->output, call->half_bit);
+    if (!plan) return Reject(plan.error());
+    plan->concurrency = std::min(plan->concurrency, static_cast<int>(pairs));
+    call->multi_plan = *plan;
+    return call;
+  }
   std::expected<std::unique_ptr<SelectedCall>, Failure> Pair(
       const ir::Node& node, std::span<const SelectedOperand> inputs,
       std::span<const SelectedOperand> outputs, std::unique_ptr<Call> call) const {

@@ -52,8 +52,8 @@ constexpr std::array kFolds = {
                         "(Qwen3.8; llama.cpp's converter)"},
 };
 
-constexpr std::array<std::string_view, 5> kPipelines = {"llm", "image", "embedding", "speech",
-                                                        "decision"};
+constexpr std::array<std::string_view, 6> kPipelines = {"llm",    "image",    "embedding",
+                                                        "speech", "decision", "video"};
 constexpr std::array<std::string_view, 6> kRoles = {"target",       "drafter",  "encoder",
                                                     "text_encoder", "denoiser", "vae"};
 constexpr std::array<std::string_view, 4> kTapPoints = {"layer_out", "streams", "post_final_norm",

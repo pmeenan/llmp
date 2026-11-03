@@ -160,12 +160,39 @@ std::expected<std::unique_ptr<ReconGemm::Prepared>, KernelFailure> ReconGemm::Pr
   }
   // The algorithm from its configuration alone (cublaslt_pin_probe.cc):
   // initialized by its ID, then every other attribute set at the size
-  // cuBLASLt reports for it.
+  // cuBLASLt reports for it. When config is all zeros (generic device
+  // reconstruction for unpinned shapes), select a zero-workspace algorithm
+  // via cublasLtMatmulAlgoGetHeuristic.
+  const bool is_unpinned = algorithm.config == decltype(algorithm.config){};
+  cublasLtMatmulAlgo_t& algo = prepared->algo;
+  if (is_unpinned) {
+    cublasLtMatmulPreference_t pref = nullptr;
+    status = cublasLtMatmulPreferenceCreate(&pref);
+    if (status != CUBLAS_STATUS_SUCCESS) {
+      return Rejected("cublasLtMatmulPreferenceCreate failed: " + Status(status));
+    }
+    const std::uint64_t max_workspace = 0;
+    status = cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_workspace, sizeof(max_workspace));
+    cublasLtMatmulHeuristicResult_t heuristic{};
+    int returned = 0;
+    if (status == CUBLAS_STATUS_SUCCESS) {
+      status = cublasLtMatmulAlgoGetHeuristic(handle_, descriptors.operation, descriptors.a,
+                                              descriptors.b, descriptors.d, descriptors.d, pref, 1,
+                                              &heuristic, &returned);
+    }
+    (void)cublasLtMatmulPreferenceDestroy(pref);
+    if (status != CUBLAS_STATUS_SUCCESS || returned < 1 ||
+        heuristic.state != CUBLAS_STATUS_SUCCESS || heuristic.workspaceSize != 0) {
+      return Rejected("cuBLASLt found no zero-workspace heuristic algorithm for this GEMM");
+    }
+    algo = heuristic.algo;
+    return prepared;
+  }
   const std::uint64_t algo_id = algorithm.config[0];
   if (algo_id > INT32_MAX) {
     return Rejected(std::format("algorithm {}", algo_id));
   }
-  cublasLtMatmulAlgo_t& algo = prepared->algo;
   status = cublasLtMatmulAlgoInit(handle_, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16F, CUDA_R_16F,
                                   out_type, out_type, static_cast<int>(algo_id), &algo);
   for (std::size_t i = 1; status == CUBLAS_STATUS_SUCCESS && i < kAttributes.size(); ++i) {

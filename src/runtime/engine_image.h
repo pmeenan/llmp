@@ -99,6 +99,7 @@ class EngineImage final : public Image {
   Status ReplaceGeometry(ImageGeometry geometry);
   Status FirstOutput(std::string& sha) override;
   Status Finish(std::string& sha) override;
+  Status Finish(std::string& sha, std::function<bool()> should_continue) override;
   Status Abandon() override;
 
  private:

@@ -55,7 +55,7 @@ Final repaired `history_bounds.cc` SHA-256 is `fbde85af10e1fc12b884cc0b98c1176e7
 
 Earlier build logs remain retained: `gdn-history-native-1` found two signed-conversion diagnostics; `gdn-history-native-2` found a designated-initializer order error. Both were corrected before successful native/focused jobs. No failed execution result was discarded.
 
-Timing jobs `gdn-history-legacy-representative`, `gdn-history-legacy-representative-repeat` and `gdn-history-legacy-remaining` ran exclusively and all have positive supervisor completion. Raw JSONL, identities and frozen binaries are outside Git at `spark:/tmp/llmp-gdn-history-proof-20261030`; local receipts and summaries are in `/tmp/llmp-gdn-history-proof-local-20261030`. The collector-only baseline worktree is `/tmp/llmp-gdn-history-baseline-20261030`. Retain them through review; remove raw evidence at milestone closeout.
+Timing jobs `gdn-history-legacy-representative`, `gdn-history-legacy-representative-repeat` and `gdn-history-legacy-remaining` ran exclusively and all have positive supervisor completion. Raw JSONL, identities, local receipts/summaries and frozen binaries remain outside Git on Spark and workstation scratch storage.
 
 The external state-address ownership contract is unchanged. Per-node output/read aliases, typed owner/view identity and actual two-owner stores/replay are tested; arbitrary cross-owner external-address alias rejection is not claimed. Convolution/norm-gate generalization, truthful SsmConv/GatedDelta primitive admission, K=1 policy fallback and the recurrence crossover remain separate work.
 

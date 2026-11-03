@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <format>
 #include <limits>
 #include <map>
+#include <random>
 #include <set>
 #include <utility>
 
@@ -896,12 +898,39 @@ std::expected<ImageGenerationRequest, std::string> ReadImageInput(
   request.noise.resize(elements);
   if (input.noise_buffer) {
     std::memcpy(request.noise.data(), noise_buffer.data(), noise_buffer.size());
-  } else {
+  } else if (!input.noise.empty() ||
+             (!owner->noise.empty() && width == 1024 && height == 1024 &&
+              !input.seed.has_value())) {
     const auto& noise_path = input.noise.empty() ? owner->noise : input.noise;
     auto noise = platform::ReadSmallFile(noise_path, elements * sizeof(std::uint16_t));
     if (!noise || noise->size() != elements * sizeof(std::uint16_t))
       return Error("image noise file differs from the exact requested BF16 extent");
     std::memcpy(request.noise.data(), noise->data(), noise->size());
+  } else {
+    std::uint64_t seed_val = 0;
+    if (input.seed.has_value()) {
+      seed_val = *input.seed;
+    } else {
+      std::random_device rd;
+      seed_val = (static_cast<std::uint64_t>(rd()) << 32U) ^ static_cast<std::uint64_t>(rd());
+    }
+    std::mt19937_64 rng(seed_val);
+    std::size_t i = 0;
+    const auto to_bf16 = [](float f) -> std::uint16_t {
+      const auto u = std::bit_cast<std::uint32_t>(f);
+      return static_cast<std::uint16_t>((u + 0x7FFFU + ((u >> 16U) & 1U)) >> 16U);
+    };
+    while (i < elements) {
+      const double u1 =
+          std::max(1e-12, static_cast<double>(rng() >> 11U) * (1.0 / 9007199254740992.0));
+      const double u2 = static_cast<double>(rng() >> 11U) * (1.0 / 9007199254740992.0);
+      const double r = std::sqrt(-2.0 * std::log(u1));
+      const double theta = 6.28318530717958647692 * u2;
+      request.noise[i++] = to_bf16(static_cast<float>(r * std::cos(theta)));
+      if (i < elements) {
+        request.noise[i++] = to_bf16(static_cast<float>(r * std::sin(theta)));
+      }
+    }
   }
   return request;
 }

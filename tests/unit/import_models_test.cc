@@ -1179,9 +1179,7 @@ TEST(ImportGgufModelsTest, NormalizesClosedQwen38TargetHeadersWithoutPayloadRead
 
 TEST_F(ImportSafetensorsModelsTest, TensorFoldMlxAffineCheckpointsQualifyEndToEnd) {
   const std::filesystem::path tensorfold_dir = "/mnt/llm/checkpoints/hf/TensorFold";
-  if (!Exists(tensorfold_dir)) {
-    GTEST_SKIP() << "TensorFold directory absent: " << tensorfold_dir;
-  }
+  ASSERT_TRUE(Exists(tensorfold_dir)) << "TensorFold directory absent: " << tensorfold_dir;
 
   struct MlxCase {
     const char* relative_path;
@@ -1232,9 +1230,8 @@ TEST_F(ImportSafetensorsModelsTest, TensorFoldMlxAffineCheckpointsQualifyEndToEn
   for (const auto& c : cases) {
     SCOPED_TRACE(c.relative_path);
     const auto checkpoint_dir = tensorfold_dir / c.relative_path;
-    if (!Exists(checkpoint_dir / "config.json")) {
-      GTEST_SKIP() << "Checkpoint missing: " << checkpoint_dir;
-    }
+    ASSERT_TRUE(Exists(checkpoint_dir / "config.json"))
+        << "Checkpoint missing: " << checkpoint_dir;
 
     auto checkpoint = ReadCheckpoint(checkpoint_dir);
     ASSERT_TRUE(checkpoint.has_value()) << checkpoint.error().ToString();
@@ -1255,12 +1252,9 @@ TEST_F(ImportSafetensorsModelsTest, TensorFoldMlxAffineCheckpointsQualifyEndToEn
     EXPECT_EQ(w_tensor->format.params.bits, c.expected_bits);
     EXPECT_EQ(w_tensor->format.params.group, c.expected_group);
 
-    // Decode row 0 of test tensor and verify finite + affine formula w = q * s + b on column 0
+    // Decode row 0 of test tensor and verify every column against w = fma(s, q, b)
     const std::vector<float> decoded = DecodeSlice(*checkpoint, {w_name, s_name, b_name}, 0, 0, 1);
     ASSERT_FALSE(decoded.empty());
-    for (float val : decoded) {
-      EXPECT_TRUE(std::isfinite(val));
-    }
 
     const std::uint64_t w_row =
         format::RowBytes(w_tensor->format, format::PartRole::kCodes).value();
@@ -1275,15 +1269,20 @@ TEST_F(ImportSafetensorsModelsTest, TensorFoldMlxAffineCheckpointsQualifyEndToEn
     ASSERT_TRUE(checkpoint->Read(s_tensor->extent, 0, sb).has_value());
     ASSERT_TRUE(checkpoint->Read(b_tensor->extent, 0, bb).has_value());
 
-    std::uint16_t s_bits = 0;
-    std::uint16_t b_bits = 0;
-    std::memcpy(&s_bits, sb.data(), 2);
-    std::memcpy(&b_bits, bb.data(), 2);
-    const float s_val = kernels::reference::Bf16ToF32(s_bits);
-    const float b_val = kernels::reference::Bf16ToF32(b_bits);
-    const std::uint8_t q_val = static_cast<std::uint8_t>(wb[0]) & 0x0F;
-    const float expected_w0 = std::fma(s_val, static_cast<float>(q_val), b_val);
-    EXPECT_FLOAT_EQ(decoded[0], expected_w0);
+    for (std::size_t col = 0; col < decoded.size(); ++col) {
+      const std::size_t g = col / c.expected_group;
+      std::uint16_t s_bits = 0;
+      std::uint16_t b_bits = 0;
+      std::memcpy(&s_bits, sb.data() + g * 2U, 2);
+      std::memcpy(&b_bits, bb.data() + g * 2U, 2);
+      const float s_val = kernels::reference::Bf16ToF32(s_bits);
+      const float b_val = kernels::reference::Bf16ToF32(b_bits);
+      const std::uint8_t byte_val = static_cast<std::uint8_t>(wb[col / 2U]);
+      const std::uint8_t q_val =
+          (col % 2U == 0U) ? (byte_val & 0x0FU) : ((byte_val >> 4U) & 0x0FU);
+      const float expected_w = std::fma(s_val, static_cast<float>(q_val), b_val);
+      EXPECT_FLOAT_EQ(decoded[col], expected_w) << "col=" << col;
+    }
 
     // If gate override is present, verify 8-bit affine group 64 format and decoding
     if (c.gate_weight_name != nullptr) {
@@ -1303,9 +1302,6 @@ TEST_F(ImportSafetensorsModelsTest, TensorFoldMlxAffineCheckpointsQualifyEndToEn
       const std::vector<float> gate_decoded =
           DecodeSlice(*checkpoint, {gw_name, gs_name, gb_name}, 0, 0, 1);
       ASSERT_FALSE(gate_decoded.empty());
-      for (float val : gate_decoded) {
-        EXPECT_TRUE(std::isfinite(val));
-      }
 
       const std::uint64_t gw_row = format::RowBytes(gw->format, format::PartRole::kCodes).value();
       const std::uint64_t gs_row =
@@ -1318,15 +1314,18 @@ TEST_F(ImportSafetensorsModelsTest, TensorFoldMlxAffineCheckpointsQualifyEndToEn
       ASSERT_TRUE(checkpoint->Read(gs->extent, 0, gsb).has_value());
       ASSERT_TRUE(checkpoint->Read(gb->extent, 0, gbb).has_value());
 
-      std::uint16_t gs_bits = 0;
-      std::uint16_t gb_bits = 0;
-      std::memcpy(&gs_bits, gsb.data(), 2);
-      std::memcpy(&gb_bits, gbb.data(), 2);
-      const float gs_val = kernels::reference::Bf16ToF32(gs_bits);
-      const float gb_val = kernels::reference::Bf16ToF32(gb_bits);
-      const std::uint8_t gq_val = static_cast<std::uint8_t>(gwb[0]);  // 8-bit affine
-      const float expected_gw0 = std::fma(gs_val, static_cast<float>(gq_val), gb_val);
-      EXPECT_FLOAT_EQ(gate_decoded[0], expected_gw0);
+      for (std::size_t col = 0; col < gate_decoded.size(); ++col) {
+        const std::size_t g = col / 64U;
+        std::uint16_t gs_bits = 0;
+        std::uint16_t gb_bits = 0;
+        std::memcpy(&gs_bits, gsb.data() + g * 2U, 2);
+        std::memcpy(&gb_bits, gbb.data() + g * 2U, 2);
+        const float gs_val = kernels::reference::Bf16ToF32(gs_bits);
+        const float gb_val = kernels::reference::Bf16ToF32(gb_bits);
+        const std::uint8_t gq_val = static_cast<std::uint8_t>(gwb[col]);  // 8-bit affine
+        const float expected_gw = std::fma(gs_val, static_cast<float>(gq_val), gb_val);
+        EXPECT_FLOAT_EQ(gate_decoded[col], expected_gw) << "col=" << col;
+      }
     }
 
     // Normalization and execution qualification
@@ -1435,7 +1434,8 @@ TEST(ImportSafetensorsModelsTest, FlareComparatorCheckpointsReadCleanly) {
     return count;
   };
 
-  if (Exists(qwen_nvfp4)) {
+  ASSERT_TRUE(Exists(qwen_nvfp4)) << qwen_nvfp4;
+  {
     auto c = ReadCheckpoint(qwen_nvfp4);
     ASSERT_TRUE(c.has_value()) << "Qwen3.8-27B-NVFP4: " << c.error().ToString();
     EXPECT_EQ(c->container, "safetensors");
@@ -1458,7 +1458,8 @@ TEST(ImportSafetensorsModelsTest, FlareComparatorCheckpointsReadCleanly) {
     EXPECT_EQ(nvfp4_tensor_scales, 193U);
   }
 
-  if (Exists(qwen_csf)) {
+  ASSERT_TRUE(Exists(qwen_csf)) << qwen_csf;
+  {
     auto c = ReadCheckpoint(qwen_csf);
     ASSERT_TRUE(c.has_value()) << "Qwen3.8-CSF: " << c.error().ToString();
     EXPECT_EQ(c->container, "safetensors");
@@ -1474,7 +1475,8 @@ TEST(ImportSafetensorsModelsTest, FlareComparatorCheckpointsReadCleanly) {
     EXPECT_GT(mxfp8_count, 0U);
   }
 
-  if (Exists(bolt)) {
+  ASSERT_TRUE(Exists(bolt)) << bolt;
+  {
     auto c = ReadCheckpoint(bolt);
     ASSERT_TRUE(c.has_value()) << "Bolt-74B: " << c.error().ToString();
     EXPECT_EQ(c->container, "safetensors");
@@ -1494,7 +1496,8 @@ TEST(ImportSafetensorsModelsTest, FlareComparatorCheckpointsReadCleanly) {
     EXPECT_EQ(bolt_nvfp4_scales, 80U);
   }
 
-  if (Exists(lilicorr)) {
+  ASSERT_TRUE(Exists(lilicorr)) << lilicorr;
+  {
     auto c = ReadCheckpoint(lilicorr);
     ASSERT_TRUE(c.has_value()) << "LiLiCorr: " << c.error().ToString();
     EXPECT_EQ(c->container, "safetensors");
@@ -1510,7 +1513,8 @@ TEST(ImportSafetensorsModelsTest, FlareComparatorCheckpointsReadCleanly) {
     EXPECT_GT(lili_nvfp4_codes, 0U);
   }
 
-  if (Exists(glm_m4 / "config.json")) {
+  ASSERT_TRUE(Exists(glm_m4 / "config.json")) << (glm_m4 / "config.json");
+  {
     std::ifstream f(glm_m4 / "config.json");
     ASSERT_TRUE(f.is_open());
     std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -1519,7 +1523,8 @@ TEST(ImportSafetensorsModelsTest, FlareComparatorCheckpointsReadCleanly) {
     EXPECT_EQ(doc->root().find("model_type")->string(), "glm5_next");
   }
 
-  if (Exists(deepseek_m4 / "config.json")) {
+  ASSERT_TRUE(Exists(deepseek_m4 / "config.json")) << (deepseek_m4 / "config.json");
+  {
     std::ifstream f(deepseek_m4 / "config.json");
     ASSERT_TRUE(f.is_open());
     std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());

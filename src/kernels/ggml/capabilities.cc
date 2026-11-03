@@ -1256,6 +1256,7 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
 
   bool bounded = false;
   bool all_aligned = true;
+  std::int64_t widest = 0;
   for (std::uint32_t o = 0; o < p->owners; ++o) {
     const auto* k = Operand(q, static_cast<std::uint8_t>(2 + o));
     const auto* v = Operand(q, static_cast<std::uint8_t>(2 + p->owners + o));
@@ -1267,12 +1268,15 @@ bool AcceptsOwnerAttentionCommon(const ex::CapabilityQuery& q) {
         k->ne[1] != v->ne[1] || k->ne[1] <= 0 || static_cast<std::int64_t>(k->ne[1]) > cells)
       return false;
     shape.kv_cells[o] = static_cast<std::int64_t>(k->ne[1]);
+    widest = std::max(widest, shape.kv_cells[o]);
     if (static_cast<std::int64_t>(k->ne[1]) != cells) bounded = true;
     if (k->ne[1] % 256 != 0) all_aligned = false;
   }
+  if (widest != cells) return false;
   shape.bounded_roots = bounded;
   shape.mma_compiled =
       OwnerCommonMmaCompiled(kd, vd, cells, a.softcap) && (!bounded || all_aligned);
+  if (!shape.mma_compiled && cells > 512) return false;
 
   if (!CheckOwnerCommonShape(shape).has_value()) return false;
 
@@ -2648,7 +2652,7 @@ bool AcceptsGatedDeltaLanes(const ex::CapabilityQuery& q) {
   return true;
 }
 
-bool AcceptsGatedDeltaRect(const ex::CapabilityQuery& q) {
+bool AcceptsScanOperands(const ex::CapabilityQuery& q) {
   if (!Built(q)) return false;
   const auto* q_op = Operand(q, 0);
   const auto* k_op = Operand(q, 1);
@@ -2667,7 +2671,10 @@ bool AcceptsGatedDeltaRect(const ex::CapabilityQuery& q) {
   }
   const std::uint64_t sk = q_op->ne[0], sv = v_op->ne[0], hk = q_op->ne[1], tokens = q_op->ne[2],
                       seqs = q_op->ne[3], heads = v_op->ne[1];
-  if (hk == 0 || heads == 0 || tokens == 0 || seqs != 1) {
+  constexpr std::uint64_t kMaxGridY = 65535;
+  constexpr std::uint64_t kColsPerBlock = 16;
+  if (sk == 0 || sk > 512 || sv == 0 || sv > kMaxGridY * kColsPerBlock || hk == 0 || heads == 0 ||
+      tokens == 0 || seqs != 1) {
     return false;
   }
   if (v_op->ne[2] != tokens || v_op->ne[3] != seqs || k_op->ne != q_op->ne || heads % hk != 0) {
@@ -2686,51 +2693,55 @@ bool AcceptsGatedDeltaRect(const ex::CapabilityQuery& q) {
     return false;
   }
   if (heads > static_cast<std::uint64_t>(INT32_MAX) ||
-      tokens > static_cast<std::uint64_t>(UINT32_MAX)) {
+      tokens > static_cast<std::uint64_t>(INT32_MAX)) {
     return false;
+  }
+  std::uint64_t total_t = 0, total_vals = 0;
+  if (__builtin_add_overflow(tokens, sk, &total_t) ||
+      __builtin_mul_overflow(sv, heads, &total_vals) ||
+      __builtin_mul_overflow(total_vals, total_t, &total_vals) ||
+      total_vals > static_cast<std::uint64_t>(INT64_MAX) / sizeof(float)) {
+    return false;
+  }
+  if (q_op->memory && k_op->memory && q_op->memory->nb != k_op->memory->nb) return false;
+  for (const auto* op : {q_op, k_op, v_op, g_op, b_op}) {
+    if (!op->memory) continue;
+    const auto& m = *op->memory;
+    if (m.nb[0] != 4 || m.nb[1] % 4 != 0 || m.nb[2] % 4 != 0 || m.nb[3] % 4 != 0 ||
+        m.view_offset % 4 != 0 || (m.root_alignment != 0 && m.root_alignment % 4 != 0)) {
+      return false;
+    }
+  }
+  for (const auto* op : {s_op, out0, out1}) {
+    if (!op->memory) continue;
+    const auto& m = *op->memory;
+    if (!PackedOf(op, 4) || m.view_offset % 4 != 0 ||
+        (m.root_alignment != 0 && m.root_alignment % 4 != 0)) {
+      return false;
+    }
+  }
+  for (const auto* op : {q_op, k_op, v_op, g_op, b_op, s_op, out0, out1}) {
+    if (!op || !op->memory) continue;
+    const auto& m = *op->memory;
+    std::uint64_t extent = 4;
+    for (std::size_t d = 0; d < 4; ++d) {
+      if (m.nb[d] > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return false;
+      }
+      std::uint64_t step = 0;
+      if (__builtin_mul_overflow(op->ne[d] - 1, m.nb[d], &step) ||
+          __builtin_add_overflow(extent, step, &extent) ||
+          extent > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return false;
+      }
+    }
   }
   return true;
 }
 
-bool AcceptsSsmScan(const ex::CapabilityQuery& q) {
-  if (!Built(q)) return false;
-  const auto* q_op = Operand(q, 0);
-  const auto* k_op = Operand(q, 1);
-  const auto* v_op = Operand(q, 2);
-  const auto* g_op = Operand(q, 3);
-  const auto* b_op = Operand(q, 4);
-  const auto* s_op = Operand(q, 5);
-  const auto* out0 = Operand(q, kOut);
-  const auto* out1 = Operand(q, kOut + 1);
-  if (!q_op || !k_op || !v_op || !g_op || !b_op || !s_op || !out0 || !out1 || Has(q, 6) ||
-      Has(q, kOut + 2)) {
-    return false;
-  }
-  for (const auto* op : {q_op, k_op, v_op, g_op, b_op, s_op, out0, out1}) {
-    if (op->encoding != Encoding::kF32 || op->layout != Layout::kDense) return false;
-  }
-  const std::uint64_t sk = q_op->ne[0], sv = v_op->ne[0], hk = q_op->ne[1], tokens = q_op->ne[2],
-                      seqs = q_op->ne[3], heads = v_op->ne[1];
-  if (hk == 0 || heads == 0 || tokens == 0 || seqs != 1) {
-    return false;
-  }
-  if (v_op->ne[2] != tokens || v_op->ne[3] != seqs || k_op->ne != q_op->ne || heads % hk != 0) {
-    return false;
-  }
-  if ((g_op->ne[0] != 1 && g_op->ne[0] != sk) || g_op->ne[1] != heads || g_op->ne[2] != tokens ||
-      g_op->ne[3] != seqs) {
-    return false;
-  }
-  if (!ShapedOperand(q, 4, {1, heads, tokens, seqs})) {
-    return false;
-  }
-  if (!ShapedOperand(q, 5, {sk, sv, heads, seqs}) ||
-      !ShapedOperand(q, kOut, {sv, heads, tokens, seqs}) ||
-      !ShapedOperand(q, kOut + 1, {sk, sv, heads, seqs})) {
-    return false;
-  }
-  return true;
-}
+bool AcceptsGatedDeltaRect(const ex::CapabilityQuery& q) { return AcceptsScanOperands(q); }
+
+bool AcceptsSsmScan(const ex::CapabilityQuery& q) { return AcceptsScanOperands(q); }
 // llmp.qsa.prep: the interleaved multi-section rotation of 64 dimensions,
 // heads of whole warps from 64 to 512 values.
 bool QsaRope(const ir::RopeParams& r) {

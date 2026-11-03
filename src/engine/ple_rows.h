@@ -165,6 +165,9 @@ class PleRowReadAhead {
   // Preserves ReadPleRows's exact unproven-submission and drain invariants.
   std::expected<void, std::string> Wait(std::chrono::milliseconds stall = kPleStall);
 
+  // Stops submitting any remaining queued reads and harvests ready completions.
+  void Cancel();
+
   bool active() const noexcept { return active_; }
   std::size_t in_flight() const noexcept { return in_flight_; }
 

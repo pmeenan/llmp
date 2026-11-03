@@ -88,6 +88,8 @@ enum class Encoding : std::uint16_t {
   kAffine,
   // E4M3FN values with an F32 multiplicative scale per 2-D block.
   kFp8Scaled,
+  // PrismML 128-element 2-bit blocks (FP16 scale + 32 bytes of 2-bit codes).
+  kPq2_0,
 };
 
 // The parts a multi-part encoding stores: codes and their block scales, a
@@ -135,7 +137,6 @@ Encoding AffineScaleEncoding(AffineScale scale);
 struct EncodingParams {
   std::uint8_t k_bits = 0;              // EXL3: bits per weight, 1 to 8
   Codebook codebook = Codebook::kNone;  // EXL3
-  bool half_bit = false;                // EXL3: fractional +0.5 bit per weight
   bool tensor_scale = false;            // NVFP4: an F32 scale per matrix
   // Affine: bits a code (1 to 8), values a group (a multiple of 8, which
   // ne[0] is a multiple of), the scales' (and biases') element type, and
@@ -144,6 +145,7 @@ struct EncodingParams {
   std::uint32_t group = 0;
   AffineScale scale = AffineScale::kNone;
   bool zero_point = false;
+  bool half_bit = false;                // EXL3: fractional +0.5 bit per weight
   // fp8_scaled: positive block dimensions in logical [rows, columns] order.
   std::uint32_t block_rows = 0;
   std::uint32_t block_cols = 0;

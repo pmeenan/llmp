@@ -116,7 +116,7 @@ TEST(StreamEncoder, MessagesWaitsForAdmissionAndClosesIndexedText) {
   EXPECT_EQ(message->find("usage")->find("input_tokens")->int64(), 9);
   EXPECT_EQ(message->find("usage")->find("cache_read_input_tokens")->int64(), 4);
   EXPECT_EQ(message->find("usage")->find("output_tokens")->int64(), 0);
-  EXPECT_FALSE(encoder.Text(kIdentity, api::StreamText::kReasoning, "unsigned", output.sink));
+  ASSERT_TRUE(encoder.Text(kIdentity, api::StreamText::kReasoning, "", output.sink));
   ASSERT_TRUE(encoder.Text(kIdentity, api::StreamText::kContent, "", output.sink));
   EXPECT_EQ(output.events.size(), 2U);
   ASSERT_TRUE(encoder.Text(kIdentity, api::StreamText::kContent, "one\n", output.sink));
@@ -132,6 +132,24 @@ TEST(StreamEncoder, MessagesWaitsForAdmissionAndClosesIndexedText) {
   EXPECT_THAT(output.events[6], HasSubstr("\"output_tokens\":7"));
   EXPECT_EQ(output.events[7], "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
   output.ValidateJson();
+}
+
+TEST(StreamEncoder, MessagesThinkingBlocksAndStopSequenceAreStreamed) {
+  api::StreamEncoder encoder(api::StreamRoute::kMessages);
+  Capture output;
+  ASSERT_TRUE(encoder.Start(kIdentity, kUsage, output.sink));
+  ASSERT_TRUE(encoder.Text(kIdentity, api::StreamText::kReasoning, "step 1", output.sink));
+  ASSERT_TRUE(encoder.Text(kIdentity, api::StreamText::kContent, "final", output.sink));
+  ASSERT_TRUE(
+      encoder.End(kIdentity, api::StreamStop::kStopSequence, kUsage, false, output.sink, "STOP"));
+  output.ValidateJson();
+  ASSERT_EQ(output.events.size(), 9U);
+  EXPECT_THAT(output.events[1], HasSubstr("\"type\":\"thinking\""));
+  EXPECT_THAT(output.events[2], HasSubstr("\"type\":\"thinking_delta\""));
+  EXPECT_THAT(output.events[4], HasSubstr("\"type\":\"text\""));
+  EXPECT_THAT(output.events[5], HasSubstr("\"type\":\"text_delta\""));
+  EXPECT_THAT(output.events[7], HasSubstr("\"stop_reason\":\"stop_sequence\""));
+  EXPECT_THAT(output.events[7], HasSubstr("\"stop_sequence\":\"STOP\""));
 }
 
 TEST(StreamEncoder, MessagesFinalUsageReportsCacheReuseDiscoveredAfterAdmission) {

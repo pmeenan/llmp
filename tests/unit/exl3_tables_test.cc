@@ -55,21 +55,32 @@ TEST(Exl3KernelTablesTest, TheLookupsFindTheTablesAndTheInstances) {
   namespace k = llmp_exl3;
   for (const RateTables& rate : kRates) {
     for (int shape = 1; shape <= kShapes; ++shape) {
-      EXPECT_EQ(k::GemmKernel(rate.codebook, rate.bits, shape, false),
+      EXPECT_EQ(k::GemmKernel(rate.codebook, rate.bits, shape, false, rate.half_bit),
                 reinterpret_cast<const void*>(rate.gemm_fp16[shape]));
-      EXPECT_EQ(k::GemmKernel(rate.codebook, rate.bits, shape, true),
+      EXPECT_EQ(k::GemmKernel(rate.codebook, rate.bits, shape, true, rate.half_bit),
                 reinterpret_cast<const void*>(rate.gemm_fp32[shape]));
-      EXPECT_EQ(k::MultiGemmKernel(rate.codebook, rate.bits, shape, false),
+      EXPECT_EQ(k::MultiGemmKernel(rate.codebook, rate.bits, shape, false, rate.half_bit),
                 reinterpret_cast<const void*>(rate.mgemm_fp16[shape]));
-      EXPECT_EQ(k::MultiGemmKernel(rate.codebook, rate.bits, shape, true),
+      EXPECT_EQ(k::MultiGemmKernel(rate.codebook, rate.bits, shape, true, rate.half_bit),
                 reinterpret_cast<const void*>(rate.mgemm_fp32[shape]));
     }
-    EXPECT_EQ(k::GemmKernel(rate.codebook, rate.bits, 0, false), nullptr);
-    EXPECT_EQ(k::GemmKernel(rate.codebook, rate.bits, kShapes + 1, false), nullptr);
-    EXPECT_NE(k::ReconstructKernel(rate.codebook, rate.bits), nullptr);
-    EXPECT_NE(k::ReconstructHadKernel(rate.codebook, rate.bits), nullptr);
-    EXPECT_NE(k::ReconstructKernel(rate.codebook, rate.bits),
-              k::ReconstructHadKernel(rate.codebook, rate.bits));
+    EXPECT_EQ(k::GemmKernel(rate.codebook, rate.bits, 0, false, rate.half_bit), nullptr);
+    EXPECT_EQ(k::GemmKernel(rate.codebook, rate.bits, kShapes + 1, false, rate.half_bit), nullptr);
+    EXPECT_NE(k::ReconstructKernel(rate.codebook, rate.bits, rate.half_bit), nullptr);
+    EXPECT_NE(k::ReconstructHadKernel(rate.codebook, rate.bits, rate.half_bit), nullptr);
+    EXPECT_NE(k::ReconstructKernel(rate.codebook, rate.bits, rate.half_bit),
+              k::ReconstructHadKernel(rate.codebook, rate.bits, rate.half_bit));
+  }
+  for (const int bits : {4, 5, 6, 7, 8}) {
+    EXPECT_EQ(k::GemmKernel(2, bits, 2, false, true), nullptr);
+    EXPECT_EQ(k::ReconstructKernel(2, bits, true), nullptr);
+    EXPECT_EQ(k::ReconstructHadKernel(2, bits, true), nullptr);
+  }
+  for (const int cb : {0, 1}) {
+    for (const int bits : {1, 2, 3}) {
+      EXPECT_EQ(k::GemmKernel(cb, bits, 2, false, true), nullptr);
+      EXPECT_EQ(k::ReconstructKernel(cb, bits, true), nullptr);
+    }
   }
   for (const int bits : {0, 9}) {
     EXPECT_EQ(k::GemmKernel(1, bits, 2, false), nullptr);

@@ -983,6 +983,28 @@ std::expected<std::vector<Range>, std::string> SlotLifecycle::CheckpointRanges(
   return out;
 }
 
+std::expected<std::vector<Range>, std::string> SlotLifecycle::MutableCheckpointRanges(
+    std::uint32_t index, std::uint32_t positions) const {
+  if (auto active = CheckActive(index); !active) return std::unexpected(active.error());
+  const Slot& slot = slots_[index];
+  if (slot.restoring || verify_pending(index) || owed(index)) {
+    return Refuse("checkpoint needs a settled state: no restore or verify pending");
+  }
+  std::vector<Range> out;
+  for (std::size_t s = 0; s < slot.stages.size(); ++s) {
+    auto writes = model::CheckpointWrites(options_.stages[s].layout,
+                                          std::min(positions, options_.stages[s].layout.context));
+    if (!writes) return std::unexpected(writes.error());
+    auto ranges = CheckpointMutableRanges(slot.stages[s].live->used_ranges(), AsRanges(*writes));
+    if (!ranges) return std::unexpected(ranges.error());
+    for (Range& r : *ranges) {
+      r.region = s;
+      out.push_back(r);
+    }
+  }
+  return out;
+}
+
 Status SlotLifecycle::ValidateFootprint(std::uint32_t positions,
                                         std::span<const Range> footprint) const {
   std::size_t previous_stage = 0;
@@ -1004,8 +1026,9 @@ Status SlotLifecycle::ValidateFootprint(std::uint32_t positions,
   }
   for (std::size_t s = 0; s < options_.stages.size(); ++s) {
     const auto& layout = options_.stages[s].layout;
-    if (positions > layout.context) return Refuse("restored positions pass the context");
-    auto needed = model::UsedThrough(layout, positions);
+    if (s == 0 && positions > layout.context) return Refuse("restored positions pass the context");
+    const std::uint32_t stage_positions = std::min(positions, layout.context);
+    auto needed = model::UsedThrough(layout, stage_positions);
     if (!needed) return std::unexpected(needed.error());
     for (const auto& r : *needed) {
       if (r.bytes == 0) continue;
@@ -1024,7 +1047,8 @@ Status SlotLifecycle::ValidateFootprint(std::uint32_t positions,
 
 Status SlotLifecycle::PrepareRestore(std::uint32_t index, std::uint32_t positions,
                                      std::span<const Range> footprint,
-                                     std::string_view source_layout, bool full_footprint) {
+                                     std::string_view source_layout, bool full_footprint,
+                                     bool mutable_ranges) {
   if (source_layout.empty() || source_layout != kept_layout_id_) {
     return Refuse("checkpoint source layout differs");
   }
@@ -1084,9 +1108,11 @@ Status SlotLifecycle::PrepareRestore(std::uint32_t index, std::uint32_t position
     needed.assign(footprint.begin(), footprint.end());
   } else {
     for (std::size_t s = 0; s < slot.stages.size(); ++s) {
-      auto writes = model::CheckpointWrites(options_.stages[s].layout, positions);
+      const std::uint32_t stage_positions = std::min(positions, options_.stages[s].layout.context);
+      auto writes = model::CheckpointWrites(options_.stages[s].layout, stage_positions);
       if (!writes) return std::unexpected(writes.error());
-      auto pages = CheckpointPages(OfStage(footprint, s), AsRanges(*writes));
+      auto pages = mutable_ranges ? CheckpointMutableRanges(OfStage(footprint, s), AsRanges(*writes))
+                                  : CheckpointPages(OfStage(footprint, s), AsRanges(*writes));
       if (!pages) return std::unexpected(pages.error());
       for (Range& page : *pages) {
         page.region = s;
@@ -1144,6 +1170,10 @@ Status SlotLifecycle::CopyState(std::uint32_t index, void* pinned, std::span<con
   if (auto active = Ready(index, /*within_restore=*/!to_host); !active) return active;
   for (const Range& r : ranges) {
     if (r.region >= slot.stages.size()) return Refuse("a copied range names no stage");
+    const std::uint64_t stage_bytes = options_.stages[r.region].layout.bytes;
+    if (r.bytes == 0 || r.offset >= stage_bytes || r.bytes > stage_bytes - r.offset) {
+      return Refuse("a copied range is outside the stage's state bytes");
+    }
   }
   if (!to_host) {
     if (auto recorded = RecordWrite(index, ranges); !recorded) return recorded;

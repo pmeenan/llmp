@@ -10,8 +10,7 @@ and shards (D-054)", `docs/flare-assessment.md` §11, amending D-105's record fo
 
 ## Prospective protocol
 
-Prospective protocol `/tmp/protocol-m35-xxh3-integrity.md`
-(SHA-256 `a8e2e2aca6aaa158d1a6df3e696bba9bcd0d8c42e26bfb6c2231f6a21382c873`)
+Prospective protocol (SHA-256 `a8e2e2aca6aaa158d1a6df3e696bba9bcd0d8c42e26bfb6c2231f6a21382c873`)
 governs the scope, design contracts, and verification criteria.
 
 ## Implementation details

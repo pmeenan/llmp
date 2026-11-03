@@ -267,7 +267,7 @@ and capture node count matched. Dynamic-library hashes matched between arms.
 The case2 individual ratio1.110753 is retained; its case median passed the
 unchanged rule. External receipts: spark-b jobs `owner-common-legacy-first`
 and `owner-common-legacy-full`; raw triplets, binary/library hashes and snapshots
-in `/tmp/llmp-owner-attention-u7a-20261030` on spark-b. Remote checkout Git metadata
+remain outside Git in Spark B scratch storage. Remote checkout Git metadata
 belongs to the shared host, not these source arms: arm provenance is the stated
 local worktree base plus the recorded exact file hashes and binary identities.
 
@@ -331,8 +331,8 @@ legacy collector executable is
 `1906893af7e9273ba33c27b44f4d8448abc19f5e4599fe9b5c1c4a01dba7a566`;
 corridor collector executable is
 `2eb9e9c7aec7d1860d636ce3251b6f0b221a27f3f3464e8533b3ada9bc8f7e34`.
-Logs and exact source/library manifests are external under
-`/tmp/llmp-owner-attention-u7a-20261030` and the named supervised Spark B jobs.
+Logs and exact source/library manifests are external in Spark B scratch storage
+and the named supervised Spark B jobs.
 The final repaired-binary timing gates below qualify these binaries; the
 preliminary table remains a separate historical result.
 
@@ -401,8 +401,8 @@ executable SHA256
 `153583a73422981cccd5a81b42dd73252a581368c3f9cff6b0d3a8fefcc13f51`.
 Passing jobs: `owner-common-final-corridor-first-kept` and
 `owner-common-final-corridor-rest`. Raw samples, both-pass F32 output receipts,
-fixture/output digests and every triplet remain outside Git under
-`/tmp/llmp-owner-attention-u7a-20261030` on Spark B and the workstation.
+fixture/output digests and every triplet remain outside Git in Spark B and
+workstation scratch storage.
 The reviewed16-test/464-comparison arithmetic evidence remains unchanged;
 final integrated shared/model gates pass in the merged verification below.
 

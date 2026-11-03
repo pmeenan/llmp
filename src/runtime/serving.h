@@ -88,6 +88,7 @@
 #include "execution/sampling.h"
 #include "kernels/common/step_program.h"
 #include "memory/reclaim.h"
+#include "model/clef_pipeline.h"
 #include "runtime/api.h"
 #include "runtime/calibration.h"
 #include "runtime/commands.h"
@@ -404,11 +405,31 @@ class Served {
   const memory::ReclaimStamp& weight_use() const { return weight_use_; }
   std::uint64_t weight_tick() const { return weight_tick_; }
 
+  using SpeechSynthesizerFn =
+      std::function<std::expected<std::vector<std::uint8_t>, std::string>(
+          const api::AudioSpeechRequest&, const std::function<bool()>&)>;
+  using AudioTranscriberFn =
+      std::function<std::expected<api::AudioTranscriptionResult, std::string>(
+          const api::AudioTranscriptionRequest&, const std::function<bool()>&)>;
+  using VideoGeneratorFn =
+      std::function<std::expected<std::vector<std::byte>, std::string>(
+          const api::VideoJobRequest&, const std::function<bool()>&)>;
+
+  void SetSpeechSynthesizer(SpeechSynthesizerFn fn) { speech_synthesizer_ = std::move(fn); }
+  void SetAudioTranscriber(AudioTranscriberFn fn) { audio_transcriber_ = std::move(fn); }
+  void SetVideoGenerator(VideoGeneratorFn fn) { video_generator_ = std::move(fn); }
+  const SpeechSynthesizerFn& speech_synthesizer() const { return speech_synthesizer_; }
+  const AudioTranscriberFn& audio_transcriber() const { return audio_transcriber_; }
+  const VideoGeneratorFn& video_generator() const { return video_generator_; }
+
  protected:
   std::string name_;
   ModelSettings settings_;
   memory::ReclaimStamp weight_use_;
   std::uint64_t weight_tick_ = 0;
+  SpeechSynthesizerFn speech_synthesizer_;
+  AudioTranscriberFn audio_transcriber_;
+  VideoGeneratorFn video_generator_;
 };
 
 // A generation's result.
@@ -519,6 +540,7 @@ class Llm final : public Served {
     Clock::time_point created;
     Clock::time_point last_used;
     std::uint64_t reuses = 0;
+    std::size_t active_transfers = 0;
   };
 
  public:
@@ -612,7 +634,9 @@ class Llm final : public Served {
     // set_capacity_reclaim): the state usable at its completed prefix.
     bool capacity_refused() const { return capacity_refused_; }
     std::uint64_t sampling_scratch_bytes() const {
-      return scratch_.capacity() * sizeof(execution::SamplingCandidate);
+      return (scratch_.capacity() + draft_scratch_.capacity()) *
+                 sizeof(execution::SamplingCandidate) +
+             draft_logits_scratch_.capacity() * sizeof(float);
     }
 
    private:
@@ -626,6 +650,7 @@ class Llm final : public Served {
     const std::uint32_t slot_;
     MemoryCharge history_charge_;
     std::vector<std::int32_t> history_;
+    std::string caller_scope_;
     // A possibly run failed step invalidates this branch until native clear.
     bool needs_clear_ = false;
     // A capability never owns this issuer. Expiry rejects before payload reads.
@@ -644,6 +669,8 @@ class Llm final : public Served {
     std::vector<std::int32_t> lazy_ids_;  // the tokens a lazy top-k choice compacted
     std::uint64_t seed_ = 0;
     std::vector<execution::SamplingCandidate> scratch_;
+    std::vector<execution::SamplingCandidate> draft_scratch_;
+    std::vector<float> draft_logits_scratch_;
     std::vector<TurnCheckpoint> turn_checkpoints_;
     std::uint64_t checkpoint_capture_bytes_ = 0;
     // When its history was last extended or reused, with the reclaim
@@ -715,6 +742,19 @@ class Llm final : public Served {
 
   // Attach before any history allocation; the pool outlives this model.
   void SetTokenMemory(RequestMemory& memory);
+  struct ClefDecisionHead {
+    model::ClefHeadConfig config;
+    model::ClefJointHeadWeights weights;
+    std::vector<float> output_embedding_table;
+    std::size_t vocab_size = 0;
+    std::function<std::expected<std::vector<float>, std::string>(
+        std::span<const std::int32_t> input_ids)>
+        extract_hidden_states{};
+  };
+  void SetClefDecisionHead(ClefDecisionHead head) { clef_decision_head_ = std::move(head); }
+  const ClefDecisionHead* clef_decision_head() const {
+    return clef_decision_head_.has_value() ? &*clef_decision_head_ : nullptr;
+  }
   std::uint64_t token_history_bytes() const;
   std::uint64_t IdleHistoryBytes(const Branch& branch) const;
   bool HistoryReclaimable(const Branch& branch) const;
@@ -1162,7 +1202,13 @@ class Llm final : public Served {
   std::uint64_t shared_prefix_checkpoint_bytes() const;
   std::uint64_t shared_prefix_reuses() const;
   std::uint64_t shared_prefix_capture_bytes() const { return shared_prefix_capture_bytes_; }
-  bool shared_prefix_transfers_active() const { return prefix_transfers_.ActiveTransfers() != 0; }
+  bool shared_prefix_transfers_active() const {
+    return prefix_transfers_.ActiveTransfers() != 0 || prefix_transfers_.HasPendingWaiters() ||
+           std::ranges::any_of(shared_prefix_checkpoints_,
+                               [](const SharedPrefixCheckpoint& c) {
+                                 return c.active_transfers != 0;
+                               });
+  }
   std::size_t ReusableSharedPrefix(std::span<const std::int32_t> tokens,
                                    std::string_view caller_scope = {}) const;
   bool HasSharedPrefixCheckpoint(std::span<const std::int32_t> prefix,
@@ -1516,6 +1562,8 @@ class Llm final : public Served {
 
   std::expected<std::vector<engine::LiveState::Range>, std::string> CheckpointRangesFor(
       const Branch& branch, std::uint32_t positions) const;
+  std::expected<std::vector<engine::LiveState::Range>, std::string> MutableCheckpointRangesFor(
+      const Branch& branch, std::uint32_t positions) const;
   std::expected<std::vector<engine::LiveState::Range>, std::string> FullCheckpointRangesFor(
       const Branch& branch, std::uint32_t positions) const;
 
@@ -1531,7 +1579,8 @@ class Llm final : public Served {
   // its own.
   Status PreparePositionRestoreFor(Branch& branch, std::uint32_t position, std::uint32_t cursor,
                                    std::span<const engine::LiveState::Range> footprint,
-                                   std::string_view layout, bool full_footprint = false);
+                                   std::string_view layout, bool full_footprint = false,
+                                   bool mutable_ranges = false);
   Status CheckCheckpointMetadataFor(const Branch& branch, std::uint32_t position,
                                     std::uint32_t cursor,
                                     std::span<const engine::LiveState::Range> footprint) const;
@@ -1779,6 +1828,18 @@ class Llm final : public Served {
   std::uint32_t slots_ = 1;
   std::vector<Branch*> active_branches_;
   std::uint32_t verify_rows_ = 1;
+  enum class DraftProposalKind : std::uint8_t {
+    kPointMass,
+    kSampledDistribution,
+  };
+  struct DraftProposalMeta {
+    DraftProposalKind kind = DraftProposalKind::kPointMass;
+    std::int32_t token = -1;
+    std::uint64_t position = 0;
+    std::size_t logits_offset = 0;
+    std::size_t logits_size = 0;
+  };
+
   // Per slot: its drafters' cursors to reset before its next speculative
   // unit; and the judge's record of a verify's kept rows' logits, when the
   // unit asked for them.
@@ -1786,7 +1847,7 @@ class Llm final : public Served {
   std::array<bool, kMaxBranches> want_rows_{};
   std::array<bool, kMaxBranches> verify_tokens_{};
   std::array<std::vector<std::vector<float>>, kMaxBranches> verified_rows_{};
-  std::array<std::vector<std::vector<float>>, kMaxBranches> draft_logits_{};
+  std::array<std::vector<DraftProposalMeta>, kMaxBranches> draft_proposals_{};
   std::array<std::vector<float>, kMaxBranches> draft_confidences_{};
   std::array<execution::AcceptanceProfile, kMaxBranches> acceptance_profiles_{};
   float min_draft_confidence_ = 0.0f;
@@ -1795,6 +1856,7 @@ class Llm final : public Served {
   // ModelRunner::retains_head_rows), and each slot's from its last step.
   bool head_rows_ = false;
   std::array<std::optional<HeadRow>, kMaxBranches> read_rows_{};
+  std::optional<ClefDecisionHead> clef_decision_head_{};
   Counts counts_;
   kernels::PlanRecordSink plan_report_sink_{};
 };
@@ -1812,6 +1874,7 @@ struct ImageNoise {
 struct ImageInput {
   std::string_view prompt;
   std::uint32_t width = 0, height = 0, steps = 0;
+  std::optional<std::uint64_t> seed{};
   std::filesystem::path noise{};
   std::optional<ImageNoise> noise_buffer{};
   // Explicit quality/export observer only. Empty leaves timing unobserved.
@@ -1832,6 +1895,13 @@ class Image : public Served {
   virtual Status FirstOutput(std::string& sha) = 0;
   // The remaining steps and the decoder; the RGBA pixels' SHA-256.
   virtual Status Finish(std::string& sha) = 0;
+  virtual Status Finish(std::string& sha, std::function<bool()> should_continue) {
+    if (should_continue && !should_continue()) {
+      (void)Abandon();
+      return std::unexpected("cancelled");
+    }
+    return Finish(sha);
+  }
   // Ends a generation stopped after its first output without finishing it
   // (the swap table's B, whose endpoint is that output): the next
   // FirstOutput starts a generation again and a request may be prepared.

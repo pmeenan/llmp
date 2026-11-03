@@ -401,7 +401,7 @@ activity, support investigating load overlap before a shared-memory scale
 tile. They do not establish a sector-only cause. The requested DRAM metric
 was not emitted; short replay warp samples were inconsistent, so neither is
 used for a conclusion. Raw reports remain outside Git, including
-`/tmp/mxlayout-r2-root-profile.ncu-rep` on Spark B. No successful repair or
+`mxlayout-r2-root-profile.ncu-rep` on Spark B. No successful repair or
 performance transfer is claimed at this checkpoint.
 
 Candidate 04's original process bookends are
@@ -412,8 +412,8 @@ local time, rc 0. Raw report provenance:
 
 | Raw report (Spark B, outside Git) | Bytes | SHA-256 |
 | --- | ---: | --- |
-| `/tmp/mxlayout-r2-root-profile.ncu-rep` | 1,331,764 | `d002e0dccda40ca6b866b0717014856fad5a49bff2f450d7451e5f7fed72bd2f` |
-| `/tmp/mxlayout-r2-sectors.ncu-rep` | 1,274,872 | `f1f0228991fd0f8a4742d410ef9a19de2b8c567540be1744cb997d446dbce33f` |
+| `mxlayout-r2-root-profile.ncu-rep` | 1,331,764 | `d002e0dccda40ca6b866b0717014856fad5a49bff2f450d7451e5f7fed72bd2f` |
+| `mxlayout-r2-sectors.ncu-rep` | 1,274,872 | `f1f0228991fd0f8a4742d410ef9a19de2b8c567540be1744cb997d446dbce33f` |
 
 The diagnostic-only benchmark override and expanded partial-band controls
 are frozen in patch SHA-256
@@ -435,7 +435,7 @@ followed. All reported products were bit-identical and finite.
 Before synchronization, A saved its original production benchmark
 (`build/spark-native/benchmarks/llmp_mxfp8_layout_before_pipeline`, SHA256
 `f85bf978059acaac06b4e5b8061cb2a4cad76ca7c89914fc3348aab1aec979f9`) and native
-object (`/tmp/mxlayout-before-pipeline-ops.o`, SHA256
+object (`mxlayout-before-pipeline-ops.o`, SHA256
 `694924c4eabd87b8d1b2bf163a74b818ebecc7e7190442c5e5eafef8b447309d`). Kernel
 source matched the integrated baseline SHA256
 `3ae618ca850dc2b081d400728d32f4715401a264e9cdb70db88bf0c41fc958af`.
@@ -459,7 +459,7 @@ movement, and atoms were about 8.7% slower than original atoms. Source SHA256
 `cf1f0199ee46923b7c191de18eeb9d8266880833a143233ec5a86be46274068f`, executable
 SHA256 `094aa0f225df7e7ddfb83f1f6112dfa2fab841aca5e9738d3f5c16416619be34`.
 Receipts: `mxlayout-pipeline-matched-01`, `mxlayout-pipeline-resource-01`,
-`mxlayout-pipeline-sass-01`; SASS `/tmp/mxlayout-pipeline-r2.sass` on A.
+`mxlayout-pipeline-sass-01` (SASS `mxlayout-pipeline-r2.sass` on A, outside Git).
 
 Candidate 02 initialized a scale cursor only for lanes with an initial vector,
 then advanced it 2048 bytes only when the next vector existed. Thirty-two code
@@ -472,8 +472,8 @@ Nevertheless atom/split was 1.20839 with 6.837% split movement; atoms were 6.28%
 slower than original atoms. Source SHA256
 `973675b34cd872486fda1788df9aa140d0d51378251933fe4b5f9453459f1b27`, executable
 SHA256 `b21151f64824bf23c14b5ae07825046b72294f697d7455efbb13d9009f624da4`.
-Receipts: `mxlayout-pipeline-matched-02`, `mxlayout-pipeline-sass-02`; SASS
-`/tmp/mxlayout-pipeline-r2-02.sass` on A. Pointer induction fixed the identified
+Receipts: `mxlayout-pipeline-matched-02`, `mxlayout-pipeline-sass-02` (SASS
+`mxlayout-pipeline-r2-02.sass` on A, outside Git). Pointer induction fixed the identified
 code-generation problem but did not make the raw-byte pipeline competitive.
 
 Both native candidates passed the six focused MXFP8 tests before timing,
@@ -488,7 +488,7 @@ K became a runtime loop variable; an explicit uint64 cast corrected it before
 any timing. Kernel compilation itself succeeded.
 
 The frozen rejected candidate 02 code delta relative to the alternate baseline
-is `/tmp/mxlayout-pipeline-02.patch`, SHA256
+(`mxlayout-pipeline-02.patch`, outside Git) has SHA256
 `014e6f9dc54c903db132ceb7e8a1a25e4593a27fdf30f0d72ae5d39912f92d22`.
 It is experiment evidence, not a qualified production change. The unchanged
 import-layout performance gap remains open.

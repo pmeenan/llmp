@@ -27,6 +27,7 @@
 #ifndef LLMP_RUNTIME_API_H_
 #define LLMP_RUNTIME_API_H_
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -47,6 +48,10 @@
 #include "config/node_config.h"
 #include "model/audio_pipeline.h"
 #include "runtime/intake_limits.h"
+
+namespace llmp::base::json {
+class Value;
+}  // namespace llmp::base::json
 
 namespace llmp::runtime::api {
 
@@ -187,6 +192,8 @@ struct ChatRequest {
   bool stream = false;
   bool include_usage = false;
   std::optional<std::string> reasoning_effort;
+  std::optional<bool> enable_thinking;
+  std::optional<std::uint32_t> thinking_budget_tokens;
   // The unknown fields' names, each once, at most kMaxIgnoredPerRequest:
   // "x" at the top, "messages[].x", "messages[].content[].x",
   // "stream_options.x"; a name cut to kMaxIgnoredNameBytes at a character.
@@ -233,7 +240,9 @@ struct SystemOneQuestion {
   std::string prompt;
   std::optional<std::string> instructions;
   std::optional<std::string> criteria;
+  std::optional<std::string> false_criteria;
   std::vector<std::string> options;
+  std::vector<std::string> option_descriptions;
   std::optional<std::uint32_t> levels;
 };
 
@@ -317,6 +326,7 @@ struct ImageGenerationRequest {
   std::uint32_t n = 1;
   std::uint32_t num_inference_steps = 20;
   float guidance_scale = 4.0f;
+  bool has_guidance_scale = false;
   float denoising_strength = 0.75f;
   std::optional<std::uint64_t> seed;
   std::string response_format = "b64_json";
@@ -333,6 +343,7 @@ struct ImageGenerationResult {
   std::uint32_t height = 0;
   bool size_adjusted = false;
   std::string size_adjustment_log;
+  std::optional<std::uint64_t> seed;
   std::vector<std::string> b64_images;
 };
 
@@ -364,13 +375,21 @@ struct VideoJobRequest {
   std::vector<std::string> ignored;
 };
 
-enum class VideoJobState : std::uint8_t { kQueued, kRunning, kCompleted, kFailed, kExpired };
+enum class VideoJobState : std::uint8_t {
+  kQueued,
+  kRunning,
+  kCompleted,
+  kFailed,
+  kCancelled,
+  kExpired
+};
 
 struct VideoJobStatus {
   std::string id;
   std::string model;
   VideoJobState state = VideoJobState::kQueued;
   std::int64_t created_at = 0;
+  std::int64_t completed_at = 0;
   std::int64_t expires_at = 0;
   std::uint32_t width = 0;
   std::uint32_t height = 0;
@@ -380,29 +399,56 @@ struct VideoJobStatus {
   bool content_available = false;
 };
 
+bool IsValidVideoJobId(std::string_view id);
+
 class VideoJobStore {
  public:
   using ApiError = Error;
+  static constexpr std::int64_t kRetentionSeconds = 3600;
+  struct FundedContent {
+    std::vector<std::byte> body;
+    MemoryCharge charge;
+    std::shared_ptr<const std::vector<std::byte>> shared_body;
+    std::shared_ptr<MemoryCharge> shared_charge;
 
-  std::expected<VideoJobStatus, Error> CreateJob(const VideoJobRequest& req,
-                                                 std::int64_t now_epoch_s,
-                                                 std::int64_t ttl_s = 3600);
+    std::size_t size() const noexcept {
+      return body.empty() && shared_body ? shared_body->size() : body.size();
+    }
+    bool empty() const noexcept { return size() == 0; }
+    const std::byte* data() const noexcept {
+      return body.empty() && shared_body ? shared_body->data() : body.data();
+    }
+    std::byte operator[](std::size_t i) const noexcept { return data()[i]; }
+  };
+
+  std::expected<VideoJobStatus, Error> CreateJob(VideoJobRequest req, std::int64_t now_epoch_s,
+                                                 std::int64_t ttl_s = kRetentionSeconds,
+                                                 MemoryCharge charge = {});
   bool StartJob(std::string_view job_id, std::int64_t now_epoch_s);
   bool CompleteJob(std::string_view job_id, std::vector<std::byte> mp4_bytes,
-                   std::int64_t now_epoch_s);
+                   std::int64_t now_epoch_s, RequestMemory* memory = nullptr);
   bool FailJob(std::string_view job_id, std::string_view error_message, std::int64_t now_epoch_s);
+  bool CancelJob(std::string_view job_id, std::int64_t now_epoch_s);
   std::optional<VideoJobStatus> GetJob(std::string_view job_id, std::int64_t now_epoch_s);
-  std::optional<VideoJobRequest> GetJobRequest(std::string_view job_id) const;
-  std::optional<std::vector<std::byte>> TakeJobContent(std::string_view job_id,
-                                                       std::int64_t now_epoch_s);
+  std::shared_ptr<const VideoJobRequest> GetJobRequest(std::string_view job_id) const;
+  std::optional<FundedContent> GetContent(std::string_view job_id, std::int64_t now_epoch_s);
+  std::optional<FundedContent> TakeJobContent(std::string_view job_id, std::int64_t now_epoch_s);
   bool DeleteJob(std::string_view job_id);
+  std::size_t PruneExpired(std::int64_t now_epoch_s);
 
  private:
+  struct FundedRequest {
+    VideoJobRequest request;
+    MemoryCharge charge;
+  };
   struct Entry {
     VideoJobStatus status;
-    VideoJobRequest request;
-    std::optional<std::vector<std::byte>> content;
+    std::int64_t ttl_s = kRetentionSeconds;
+    std::shared_ptr<const FundedRequest> request;
+    std::shared_ptr<const std::vector<std::byte>> content;
+    std::shared_ptr<MemoryCharge> content_charge;
   };
+  std::size_t PruneExpiredLocked(std::int64_t now_epoch_s);
   void ExpireBeforeLocked(std::int64_t now_epoch_s);
 
   mutable std::mutex mutex_;
@@ -522,6 +568,7 @@ class PromptTokens {
   static std::expected<std::shared_ptr<const PromptTokens>, Error> Hold(
       std::vector<std::int32_t> tokens, RequestMemory& memory);
   const std::vector<std::int32_t>& values() const { return tokens_; }
+  std::uint64_t bytes() const { return charge_.bytes(); }
 
  private:
   // Release backing before its payment, including on shared-owner retirement.
@@ -556,7 +603,7 @@ class IgnoredFields {
 
 // ---------------------------------------------------------------- output
 
-enum class Finish : std::uint8_t { kStop, kLength, kToolCalls };
+enum class Finish : std::uint8_t { kStop, kLength, kToolCalls, kStopSequence };
 
 // A reply's finish reason. A generation its allowance ended (neither it nor
 // a stop string stopped it) is length; otherwise a reply that emitted tool
@@ -601,12 +648,16 @@ std::string CompletionJson(std::string_view id, std::int64_t created, std::strin
                            std::span<const chat::ToolUsePart> calls = {},
                            std::span<const std::string> images = {});
 // Anthropic Messages non-streaming envelope.
-std::optional<std::size_t> MessageJsonBytes(std::string_view id, std::string_view model,
-                                            std::string_view content,
-                                            std::span<const chat::ToolUsePart> calls = {});
+std::optional<std::size_t> MessageJsonBytes(
+    std::string_view id, std::string_view model, std::string_view content,
+    std::span<const chat::ToolUsePart> calls = {},
+    std::optional<std::string_view> reasoning = std::nullopt,
+    std::optional<std::string_view> stop_sequence = std::nullopt);
 std::string MessageJson(std::string_view id, std::string_view model, std::string_view content,
                         Finish finish, const Usage& usage,
-                        std::span<const chat::ToolUsePart> calls = {});
+                        std::span<const chat::ToolUsePart> calls = {},
+                        std::optional<std::string_view> reasoning = std::nullopt,
+                        std::optional<std::string_view> stop_sequence = std::nullopt);
 // Legacy OpenAI arrays and the vLLM prompt_logprobs extension. The result's
 // scores come from the natural target distribution, before sampling filters.
 // The body is at most `max_bytes` (the request memory's capacity).
@@ -638,7 +689,11 @@ struct ModelInfo {
   std::uint64_t render_bytes = 0;
   std::string display_name = {};
   std::string description = {};
-  bool image = false;  // true: an image generation pipeline
+  bool image = false;          // true: an image generation pipeline
+  bool audio = false;          // true: an audio speech or transcription pipeline
+  bool speech = false;         // true: a speech synthesis pipeline
+  bool transcription = false;  // true: an audio transcription pipeline
+  bool video = false;          // true: a video generation pipeline
 };
 std::string ModelJson(const ModelInfo& model, std::int64_t created);
 std::string ModelsJson(const std::vector<ModelInfo>& models, std::int64_t created);
@@ -646,6 +701,8 @@ std::string AnthropicModelJson(const ModelInfo& model, std::int64_t created);
 std::string AnthropicModelsJson(const std::vector<ModelInfo>& models, std::int64_t created);
 std::string FormatSdModelsJson(std::span<const ModelInfo> models);
 std::string FormatSdOptionsJson(std::string_view current_checkpoint);
+std::expected<std::optional<std::string>, Error> ParseSdOptionsRequest(
+    std::string_view body, std::span<const ModelInfo> models, RequestMemory* memory = nullptr);
 
 // The generated text on its way out: the reasoning (before the template's
 // end-of-reasoning marker) and the answer, with the request's stop strings
@@ -678,6 +735,7 @@ class OutputText {
   // A tool event separates contiguous answer segments; stop strings never span it.
   Out Boundary();
   bool stopped() const { return stopped_; }
+  const std::optional<std::string>& stop_sequence() const { return matched_stop_; }
 
  private:
   std::shared_ptr<const StopMatcher> stops_;
@@ -686,6 +744,7 @@ class OutputText {
   // allocated until compacting it moves at most as many bytes as emitted.
   std::string held_;
   std::size_t held_start_ = 0;
+  std::optional<std::string> matched_stop_;
   bool had_reasoning_ = false;
   bool content_started_ = false;
   bool stopped_ = false;
@@ -698,6 +757,52 @@ struct ReleaseReport {
   std::uint64_t reclaimed_bytes = 0;
   std::size_t released_backings = 0;
 };
+
+namespace detail {
+
+inline constexpr std::uint64_t kNameIndexEntryBytes = 64;
+
+std::unexpected<Error> Bad(std::string message, std::string param = {}, std::string code = {});
+std::string Quoted(std::string_view text);
+std::optional<Error> ChargeParser(RequestMemory* memory, MemoryCharge& charge, std::uint64_t bytes,
+                                  std::string_view what, std::uint64_t already_held = 0);
+
+// The unknown fields' names a request carries (ChatRequest::ignored).
+class Ignored {
+ public:
+  explicit Ignored(std::vector<std::string>& names) : names_(names) {}
+
+  void Add(std::string_view prefix, std::string_view key) {
+    if (names_.size() >= kMaxIgnoredPerRequest) {
+      return;
+    }
+    std::string name(prefix);
+    name += key;
+    if (name.size() > kMaxIgnoredNameBytes) {
+      // Cut at a character: never inside a UTF-8 sequence (the parser
+      // checked the key's encoding).
+      std::size_t cut = kMaxIgnoredNameBytes;
+      while (cut > 0 && (static_cast<unsigned char>(name[cut]) & 0xC0U) == 0x80U) {
+        --cut;
+      }
+      name.resize(cut);
+    }
+    if (std::ranges::find(names_, name) == names_.end()) {
+      names_.push_back(std::move(name));
+    }
+  }
+
+ private:
+  std::vector<std::string>& names_;
+};
+
+std::expected<std::shared_ptr<const StopMatcher>, Error> ParseStop(const base::json::Value& v,
+                                                                   RequestMemory* memory,
+                                                                   MemoryCharge& charge);
+std::expected<std::uint32_t, Error> ParseMaxTokens(const base::json::Value& v,
+                                                   std::string_view name, std::int64_t least = 1);
+
+}  // namespace detail
 
 }  // namespace llmp::runtime::api
 

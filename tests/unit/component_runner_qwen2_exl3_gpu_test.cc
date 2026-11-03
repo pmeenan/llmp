@@ -9,6 +9,8 @@
 // Kept controls retire one native owner, then adopt its authenticated v2 files
 // into a fresh owner in the same process; they do not simulate a process crash.
 // This diagnostic is not the historical1570-linear or750-statistic TierC gate.
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <sys/stat.h>
@@ -52,12 +54,22 @@
 #include "engine/paged_weights.h"
 #include "engine/plan_cache.h"
 #include "engine/support.h"
+#include "format/encoding.h"
+#include "format/tensor_format.h"
+#include "ir/builder.h"
+#include "kernels/exl3/launch.h"
 #include "kernels/exl3/selected_source.h"
 #include "kernels/ggml/implementations.h"
+#include "kernels/ggml/lower.h"
 #include "kernels/ggml/step_program.h"
+#include "kernels/ggml/tensors.h"
+#include "kernels/reference/decode.h"
 #include "planner/pattern.h"
+#include "planner/plan.h"
 #include "platform/host_probe.h"
 #include "platform/kept_files.h"
+#include "providers/cuda/cuda_device_execution.h"
+#include "providers/device_runtime.h"
 #include "runner_kernels.h"
 #include "runtime/kept_record.h"
 #include "runtime/memory_guard.h"
@@ -2031,4 +2043,711 @@ TEST(ComponentRunnerExl3Gpu, WeightReloadAndFreshOwner40G) { RunReloadControl(fa
 TEST(ComponentRunnerExl3Gpu, WeightReloadAndFreshOwner45G) { RunReloadControl(true, false); }
 TEST(ComponentRunnerExl3Gpu, WeightReloadAndFreshOwner40O) { RunReloadControl(false, true); }
 TEST(ComponentRunnerExl3Gpu, WeightReloadAndFreshOwner45O) { RunReloadControl(true, true); }
+
+namespace {
+
+// Independent CPU reference decoder for EXL3 trellis tiles + 128-point
+// Walsh-Hadamard transform (matching kernels/reference/decode_exl3.cc).
+void DecodeExl3ExpertRowsCpu(const llmp::format::TensorFormat& f,
+                             std::span<const std::byte> codes,
+                             std::span<const std::byte> suh,
+                             std::span<const std::byte> svh,
+                             std::span<float> out) {
+  using llmp::format::Codebook;
+  constexpr std::uint64_t kTile = 16;
+  constexpr std::uint64_t kPositions = 256;
+  constexpr std::uint64_t kHadamardBlock = 128;
+
+  const auto f16_to_f32 = [](std::uint16_t bits) -> float {
+    __half h{};
+    std::memcpy(&h, &bits, sizeof(bits));
+    return __half2float(h);
+  };
+  const auto f32_to_f16 = [](float val) -> std::uint16_t {
+    const __half h = __float2half_rn(val);
+    std::uint16_t bits = 0;
+    std::memcpy(&bits, &h, sizeof(bits));
+    return bits;
+  };
+  const auto codebook_value = [&](Codebook cb, std::uint16_t state) -> std::uint16_t {
+    std::uint32_t x = state;
+    const auto lop3 = [](std::uint32_t v) { return (v & 0x8FFF8FFFU) ^ 0x3B603B60U; };
+    const auto half_sum = [&](std::uint32_t v) {
+      return f32_to_f16(f16_to_f32(static_cast<std::uint16_t>(v & 0xFFFFU)) +
+                        f16_to_f32(static_cast<std::uint16_t>(v >> 16U)));
+    };
+    switch (cb) {
+      case Codebook::k3Inst:
+        x = (x * 89226354U) + 64248484U;
+        return half_sum(lop3(x));
+      case Codebook::kMcg:
+        x *= 0xCBAC1FEDU;
+        return half_sum(lop3(x));
+      case Codebook::kMul1: {
+        x *= 0x83DCD12DU;
+        const std::uint32_t sum =
+            (x & 0xFFU) + ((x >> 8U) & 0xFFU) + ((x >> 16U) & 0xFFU) + (x >> 24U) + 0x6400U;
+        const float h = f16_to_f32(static_cast<std::uint16_t>(sum & 0xFFFFU));
+        return f32_to_f16(std::fma(h, f16_to_f32(0x1EEEU), f16_to_f32(0xC931U)));
+      }
+      case Codebook::kNone:
+        break;
+    }
+    return 0x7E00U;
+  };
+
+  std::array<std::uint8_t, kPositions> placement{};
+  for (int lane = 0; lane < 32; ++lane) {
+    if ((lane & 4) != 0) continue;
+    for (int reg = 0; reg < 4; ++reg) {
+      for (int high = 0; high < 2; ++high) {
+        const int row = ((lane % 4) * 2) + ((reg % 2) * 8) + high;
+        const int pair = (lane / 8) + ((reg / 2) * 4);
+        const int pos = (8 * lane) + (2 * reg) + high;
+        placement.at(static_cast<std::size_t>(pos)) =
+            static_cast<std::uint8_t>((row * 16) + (2 * pair));
+        placement.at(static_cast<std::size_t>(pos + 32)) =
+            static_cast<std::uint8_t>((row * 16) + (2 * pair) + 1);
+      }
+    }
+  }
+
+  const auto word = [](std::span<const std::byte> tile, std::uint32_t w) -> std::uint32_t {
+    std::uint32_t v = 0;
+    std::memcpy(&v, tile.data() + (std::size_t{4} * w), sizeof(v));
+    return v;
+  };
+
+  const auto decode_tile = [&](std::span<const std::byte> tile,
+                               std::array<std::uint16_t, kPositions>& dst) {
+    const std::uint32_t bits = f.params.k_bits;
+    if (!f.params.half_bit) {
+      const std::uint32_t words = bits * 256 / 32;
+      for (std::uint32_t t = 0; t < kPositions; ++t) {
+        const std::uint32_t b0 = (t * bits) + bits - 16 + (256 * bits);
+        const std::uint32_t b1 = b0 + 16;
+        const std::uint32_t i0 = b0 / 32;
+        const std::uint32_t i1 = (b1 - 1) / 32;
+        const std::uint32_t s0 = ((i1 + 1) * 32) - b1;
+        const std::uint64_t merged =
+            (std::uint64_t{word(tile, i0 % words)} << 32U) | word(tile, i1 % words);
+        const auto st = static_cast<std::uint16_t>((merged >> s0) & 0xFFFFU);
+        dst[placement[t]] = codebook_value(f.params.codebook, st);
+      }
+      return;
+    }
+    const int ka = static_cast<int>(bits);
+    const int bits2 = 2 * ka + 1;
+    const int words = 4 * bits2;
+    const int gspan = 18 + 3 * ka;
+    const auto extract_group = [&](int e) -> std::uint64_t {
+      const int hi = (e - 1) / 32;
+      const int lo = (e - gspan) / 32;
+      const int s = (hi + 1) * 32 - e;
+      const auto w_hi = static_cast<__uint128_t>(
+          word(tile, static_cast<std::uint32_t>(hi) % static_cast<std::uint32_t>(words)));
+      if (hi == lo) return static_cast<std::uint64_t>(((w_hi << 32U) | w_hi) >> s);
+      const auto w_mid = static_cast<__uint128_t>(word(
+          tile, static_cast<std::uint32_t>(hi - 1 + words) % static_cast<std::uint32_t>(words)));
+      if (hi == lo + 1) return static_cast<std::uint64_t>(((w_mid << 32U) | w_hi) >> s);
+      const auto w_lo = static_cast<__uint128_t>(
+          word(tile, static_cast<std::uint32_t>(lo + words) % static_cast<std::uint32_t>(words)));
+      const __uint128_t merged = (w_lo << 64U) | (w_mid << 32U) | w_hi;
+      return static_cast<std::uint64_t>(merged >> s);
+    };
+    for (int lane = 0; lane < 32; ++lane) {
+      const int t_offset = 8 * lane;
+      const int e7 = ((t_offset >> 1) + 4) * bits2 + 128 * bits2;
+      const int e3 = e7 - 2 * bits2;
+      std::uint64_t w[8];
+      w[7] = extract_group(e7);
+      w[6] = w[7] >> (ka + 1);
+      w[5] = w[6] >> ka;
+      w[4] = w[5] >> (ka + 1);
+      w[3] = extract_group(e3);
+      w[2] = w[3] >> (ka + 1);
+      w[1] = w[2] >> ka;
+      w[0] = w[1] >> (ka + 1);
+      for (int i = 0; i < 8; ++i) {
+        dst[placement[static_cast<std::size_t>(t_offset + i)]] =
+            codebook_value(f.params.codebook, static_cast<std::uint16_t>(w[i] & 0xFFFFU));
+      }
+    }
+  };
+
+  const auto hadamard = [](double* v) {
+    for (std::uint64_t h = 1; h < kHadamardBlock; h *= 2) {
+      for (std::uint64_t i = 0; i < kHadamardBlock; i += 2 * h) {
+        for (std::uint64_t j = i; j < i + h; ++j) {
+          const double a = v[j];
+          const double b = v[j + h];
+          v[j] = a + b;
+          v[j + h] = a - b;
+        }
+      }
+    }
+  };
+
+  const std::uint64_t k = f.shape.ne[0];
+  const std::uint64_t n_cols = f.shape.ne[1];
+  const std::uint64_t tile_bytes =
+      std::uint64_t{32} * f.params.k_bits + (f.params.half_bit ? 16U : 0U);
+  std::vector<double> block(k * kHadamardBlock);
+  std::vector<double> column(k);
+  std::array<std::uint16_t, kPositions> tile{};
+  constexpr std::uint64_t kTilesPerBlock = kHadamardBlock / kTile;
+  for (std::uint64_t b = 0; b * kHadamardBlock < n_cols; ++b) {
+    for (std::uint64_t kt = 0; kt < k / kTile; ++kt) {
+      for (std::uint64_t j = 0; j < kTilesPerBlock; ++j) {
+        const std::uint64_t nt = (b * kTilesPerBlock) + j;
+        const auto tile_span =
+            codes.subspan(((kt * (n_cols / kTile)) + nt) * tile_bytes, tile_bytes);
+        decode_tile(tile_span, tile);
+        for (std::uint64_t r = 0; r < kTile; ++r) {
+          for (std::uint64_t c = 0; c < kTile; ++c) {
+            block[((kt * kTile + r) * kHadamardBlock) + (j * kTile) + c] =
+                f16_to_f32(tile.at((r * kTile) + c));
+          }
+        }
+      }
+    }
+    for (std::uint64_t row = 0; row < k; ++row) {
+      hadamard(&block[row * kHadamardBlock]);
+    }
+    for (std::uint64_t n = b * kHadamardBlock; n < (b + 1) * kHadamardBlock; ++n) {
+      const std::uint64_t j = n - (b * kHadamardBlock);
+      for (std::uint64_t row = 0; row < k; ++row) {
+        column[row] = block[(row * kHadamardBlock) + j];
+      }
+      for (std::uint64_t kb = 0; kb < k; kb += kHadamardBlock) {
+        hadamard(&column[kb]);
+      }
+      std::uint16_t sv_bits = 0;
+      std::memcpy(&sv_bits, svh.data() + 2 * n, sizeof(sv_bits));
+      const double sv = f16_to_f32(sv_bits);
+      float* y = out.data() + (n * k);
+      for (std::uint64_t row = 0; row < k; ++row) {
+        std::uint16_t su_bits = 0;
+        std::memcpy(&su_bits, suh.data() + 2 * row, sizeof(su_bits));
+        y[row] = static_cast<float>(column[row] * f16_to_f32(su_bits) * sv / 128.0);
+      }
+    }
+  }
+}
+
+}  // namespace
+
+TEST(ComponentRunnerExl3Gpu, Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThroughput) {
+  namespace ex = llmp::kernels::exl3;
+  namespace fmt = llmp::format;
+  namespace ir = llmp::ir;
+  using fmt::Encoding;
+
+  auto packed_cap = ex::QueryPackedCapacity(0);
+  ASSERT_TRUE(packed_cap.has_value()) << packed_cap.error();
+  auto gemv_cap = ex::QueryGemvCapacity(0);
+  ASSERT_TRUE(gemv_cap.has_value()) << gemv_cap.error();
+  auto generic_source =
+      ex::SelectedSource(ex::FrozenCache::k40G, *gemv_cap, *packed_cap, /*generic=*/true);
+  ASSERT_TRUE(generic_source.has_value()) << generic_source.error();
+
+  auto declarations = kg::Implementations();
+  std::vector<std::string> preferred;
+  for (auto& impl : (*generic_source)->Implementations()) {
+    preferred.push_back(impl.name);
+    declarations.push_back(std::move(impl));
+  }
+  auto registry = llmp::execution::Registry::Create(std::move(declarations));
+  ASSERT_TRUE(registry.has_value()) << registry.error().detail;
+
+  auto execution = llmp::providers::cuda::OpenDeviceExecution(0);
+  ASSERT_TRUE(execution.has_value()) << execution.error().detail;
+  auto stream = (*execution)->CreateStream();
+  ASSERT_TRUE(stream.has_value()) << stream.error().detail;
+
+  auto free_cuda = [](void* ptr) {
+    if (ptr != nullptr) EXPECT_EQ(cudaFree(ptr), cudaSuccess);
+  };
+  std::vector<std::unique_ptr<void, decltype(free_cuda)>> allocations;
+  const auto allocate = [&](std::uint64_t bytes) -> std::uint64_t {
+    void* ptr = nullptr;
+    EXPECT_EQ(cudaMalloc(&ptr, std::max<std::uint64_t>(bytes, 256U)), cudaSuccess);
+    allocations.emplace_back(ptr, free_cuda);
+    return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ptr));
+  };
+
+  const auto persistent_bytes = (*generic_source)->persistent_bytes();
+  auto launch = (*generic_source)
+                    ->Launch(0, **execution, *stream,
+                             {.base = allocate(persistent_bytes), .bytes = persistent_bytes});
+  ASSERT_TRUE(launch.has_value()) << launch.error().detail;
+
+  struct CaseConfig {
+    fmt::Codebook codebook;
+    std::uint8_t k_bits;
+    bool half_bit;
+    std::uint32_t k;
+    std::uint32_t n;
+    std::uint32_t experts;
+    std::uint32_t used;
+    std::uint32_t tokens;
+    std::uint32_t x_lanes;
+    Encoding x_encoding;
+    bool pitched_expert_array;
+    bool include_out_of_range_id;
+  };
+
+  const std::array<CaseConfig, 4> cases{{
+      {fmt::Codebook::kMcg, 4, false, 256, 256, 6, 2, 3, 1, Encoding::kF16, false, true},
+      {fmt::Codebook::kMcg, 4, false, 256, 384, 4, 2, 2, 2, Encoding::kF32, true, false},
+      {fmt::Codebook::k3Inst, 3, false, 256, 256, 4, 2, 2, 1, Encoding::kF32, false, false},
+      {fmt::Codebook::kMul1, 2, true, 256, 256, 4, 2, 2, 2, Encoding::kF16, true, false},
+  }};
+
+  std::uint64_t rng = 0x9e3779b97f4a7c15ULL;
+  const auto next_u32 = [&]() -> std::uint32_t {
+    rng ^= rng >> 12U;
+    rng ^= rng << 25U;
+    rng ^= rng >> 27U;
+    return static_cast<std::uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 32U);
+  };
+
+  for (std::size_t case_idx = 0; case_idx < cases.size(); ++case_idx) {
+    const auto& cfg = cases[case_idx];
+    SCOPED_TRACE(std::format("case={} codebook={} bits={}{} k={} n={} E={} U={} T={} B1={} x={}",
+                             case_idx, static_cast<int>(cfg.codebook), cfg.k_bits,
+                             cfg.half_bit ? ".5" : "", cfg.k, cfg.n, cfg.experts, cfg.used,
+                             cfg.tokens, cfg.x_lanes,
+                             cfg.x_encoding == Encoding::kF32 ? "f32" : "f16"));
+
+    fmt::TensorFormat weights_fmt{
+        .encoding = Encoding::kExl3Trellis,
+        .params = {.k_bits = cfg.k_bits, .codebook = cfg.codebook, .half_bit = cfg.half_bit},
+        .layout = fmt::Layout::kExl3Tiles,
+        .shape = *fmt::ShapeOf(std::array<std::uint64_t, 3>{cfg.k, cfg.n, cfg.experts})};
+    auto one_expert_fmt = weights_fmt;
+    one_expert_fmt.shape = *fmt::ShapeOf(std::array<std::uint64_t, 2>{cfg.k, cfg.n});
+
+    const auto one_parts = fmt::PartsOf(one_expert_fmt);
+    ASSERT_TRUE(one_parts.has_value());
+
+    const std::size_t single_codes_bytes = ex::TrellisBytes(
+        ex::Weights{.k = static_cast<int>(cfg.k),
+                    .n = static_cast<int>(cfg.n),
+                    .bits = cfg.k_bits,
+                    .codebook = cfg.codebook,
+                    .half_bit = cfg.half_bit});
+    const std::size_t single_suh_bytes = static_cast<std::size_t>(cfg.k) * sizeof(__half);
+    const std::size_t single_svh_bytes = static_cast<std::size_t>(cfg.n) * sizeof(__half);
+    const std::size_t single_marker_bytes =
+        cfg.codebook == fmt::Codebook::k3Inst ? 0U : sizeof(std::uint32_t);
+
+    const std::size_t codes_pitch =
+        cfg.pitched_expert_array ? ((single_codes_bytes + 511U) / 512U) * 512U + 256U
+                                 : single_codes_bytes;
+    const std::size_t suh_pitch =
+        cfg.pitched_expert_array ? ((single_suh_bytes + 255U) / 256U) * 256U + 128U
+                                 : single_suh_bytes;
+    const std::size_t svh_pitch =
+        cfg.pitched_expert_array ? ((single_svh_bytes + 255U) / 256U) * 256U + 128U
+                                 : single_svh_bytes;
+    const std::size_t marker_pitch = single_marker_bytes;
+
+    std::vector<std::byte> host_codes(codes_pitch * (cfg.experts - 1U) + single_codes_bytes);
+    std::vector<std::byte> host_suh(suh_pitch * (cfg.experts - 1U) + single_suh_bytes);
+    std::vector<std::byte> host_svh(svh_pitch * (cfg.experts - 1U) + single_svh_bytes);
+    std::vector<std::byte> host_marker(
+        single_marker_bytes == 0U ? 0U : marker_pitch * (cfg.experts - 1U) + single_marker_bytes);
+
+    std::vector<std::vector<float>> decoded_experts(
+        cfg.experts, std::vector<float>(static_cast<std::size_t>(cfg.k) * cfg.n));
+
+    for (std::uint32_t e = 0; e < cfg.experts; ++e) {
+      auto* codes_e = reinterpret_cast<std::uint16_t*>(host_codes.data() + e * codes_pitch);
+      for (std::size_t i = 0; i < single_codes_bytes / sizeof(std::uint16_t); ++i) {
+        codes_e[i] = static_cast<std::uint16_t>(next_u32() & 0xFFFFU);
+      }
+      auto* suh_e = reinterpret_cast<__half*>(host_suh.data() + e * suh_pitch);
+      for (std::uint32_t i = 0; i < cfg.k; ++i) {
+        const float sign = (next_u32() & 1U) != 0U ? 1.0f : -1.0f;
+        suh_e[i] = __float2half_rn(sign);
+      }
+      auto* svh_e = reinterpret_cast<__half*>(host_svh.data() + e * svh_pitch);
+      for (std::uint32_t i = 0; i < cfg.n; ++i) {
+        const float val = (static_cast<float>(static_cast<int>(next_u32() % 9U) - 4) * 0.25f) + 0.5f;
+        svh_e[i] = __float2half_rn(val);
+      }
+      if (single_marker_bytes != 0U) {
+        const std::uint32_t marker_val =
+            cfg.codebook == fmt::Codebook::kMcg ? 0x77c856d9U : 0x168937a9U;
+        std::memcpy(host_marker.data() + e * marker_pitch, &marker_val, sizeof(marker_val));
+      }
+
+      DecodeExl3ExpertRowsCpu(
+          one_expert_fmt,
+          std::span(host_codes.data() + e * codes_pitch, single_codes_bytes),
+          std::span(host_suh.data() + e * suh_pitch, single_suh_bytes),
+          std::span(host_svh.data() + e * svh_pitch, single_svh_bytes),
+          decoded_experts[e]);
+    }
+
+    const std::size_t x_elements =
+        static_cast<std::size_t>(cfg.k) * cfg.x_lanes * cfg.tokens;
+    std::vector<float> host_x_f32(x_elements);
+    std::vector<__half> host_x_f16(x_elements);
+    for (std::size_t i = 0; i < x_elements; ++i) {
+      const float v = static_cast<float>(static_cast<int>(next_u32() % 21U) - 10) * 0.125f;
+      host_x_f16[i] = __float2half_rn(v);
+      host_x_f32[i] = __half2float(host_x_f16[i]);
+    }
+
+    std::vector<std::int32_t> host_ids(static_cast<std::size_t>(cfg.used) * cfg.tokens);
+    for (std::uint32_t t = 0; t < cfg.tokens; ++t) {
+      for (std::uint32_t u = 0; u < cfg.used; ++u) {
+        host_ids[static_cast<std::size_t>(t) * cfg.used + u] =
+            static_cast<std::int32_t>((t * cfg.used + u) % cfg.experts);
+      }
+    }
+    if (cfg.include_out_of_range_id && cfg.tokens > 1 && cfg.used > 1) {
+      host_ids[1 * cfg.used + 1] = -1;
+    }
+
+    std::vector<float> expected_y(static_cast<std::size_t>(cfg.n) * cfg.used * cfg.tokens, 0.0f);
+    for (std::uint32_t t = 0; t < cfg.tokens; ++t) {
+      for (std::uint32_t u = 0; u < cfg.used; ++u) {
+        const std::size_t pair = static_cast<std::size_t>(t) * cfg.used + u;
+        const std::int32_t e = host_ids[pair];
+        if (e < 0 || static_cast<std::uint32_t>(e) >= cfg.experts) continue;
+        const std::size_t x_lane = cfg.x_lanes == 1U ? 0U : u;
+        const float* x_row =
+            host_x_f32.data() + (static_cast<std::size_t>(t) * cfg.x_lanes + x_lane) * cfg.k;
+        const auto& w_e = decoded_experts[static_cast<std::size_t>(e)];
+        float* y_row = expected_y.data() + pair * cfg.n;
+        for (std::uint32_t col = 0; col < cfg.n; ++col) {
+          double sum = 0.0;
+          const float* w_col = w_e.data() + static_cast<std::size_t>(col) * cfg.k;
+          for (std::uint32_t k_i = 0; k_i < cfg.k; ++k_i) {
+            sum += static_cast<double>(x_row[k_i]) * static_cast<double>(w_col[k_i]);
+          }
+          y_row[col] = static_cast<float>(sum);
+        }
+      }
+    }
+
+    ir::Builder b;
+    const ir::WeightRef w_ref{.stage = 0,
+                              .component = 0,
+                              .role = 0,
+                              .layer = 0,
+                              .expert_array = cfg.pitched_expert_array};
+    const auto w_id = b.Weight(weights_fmt, w_ref, "w");
+    const auto x_id = b.Input(
+        ir::Dense(cfg.x_encoding,
+                  *fmt::ShapeOf(std::array<std::uint64_t, 3>{cfg.k, cfg.x_lanes, cfg.tokens})),
+        "x");
+    const auto ids_id = b.Input(
+        ir::Dense(Encoding::kI32, *fmt::ShapeOf(std::array<std::uint64_t, 2>{cfg.used, cfg.tokens})),
+        "ids");
+    const auto y_id = b.MatMulId(w_id, x_id, ids_id);
+    const auto y_flat = b.Reshape(
+        y_id, *fmt::ShapeOf(std::array<std::uint64_t, 2>{cfg.n, cfg.used * cfg.tokens}));
+    b.Output(y_flat);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph.has_value()) << graph.error().detail;
+
+    co::StepGraph step{std::move(*graph), {}, {}, {}};
+    std::vector<std::pair<std::string, fmt::PartRole>> weight_parts{
+        {"w.trellis", fmt::PartRole::kCodes},
+        {"w.suh", fmt::PartRole::kInputSigns},
+        {"w.svh", fmt::PartRole::kOutputSigns}};
+    if (single_marker_bytes != 0U) {
+      weight_parts.emplace_back(cfg.codebook == fmt::Codebook::kMcg ? "w.mcg" : "w.mul1",
+                                fmt::PartRole::kCodebookMarker);
+    }
+    step.weights.push_back({.tensor = w_id, .ref = w_ref, .parts = weight_parts});
+    step.inputs.push_back({.tensor = x_id, .kind = co::InputKind::kTokens});
+    step.inputs.push_back({.tensor = ids_id, .kind = co::InputKind::kTokens});
+    step.logits = y_flat;
+
+    pl::Policy policy;
+    policy.vector_rows = 16;
+    const pl::StepShape shape{
+        .phase = pl::Phase::kPrefill,
+        .segments = {{.slot = 0,
+                      .rows = cfg.used * cfg.tokens,
+                      .past = 0,
+                      .read_cells = 256,
+                      .outputs = cfg.used * cfg.tokens}}};
+    pl::PlanOptions plan_opts;
+    plan_opts.staged = std::vector<ir::TensorId>{x_id, ids_id};
+    plan_opts.written = &kg::WrittenBytes;
+    plan_opts.within = &kg::WithinRoot;
+    plan_opts.shape = &shape;
+    auto plan = pl::Plan(step.graph.Clone(), *registry,
+                         {.device_class = "sm_121",
+                          .arch = static_cast<std::uint32_t>(packed_cap->arch),
+                          .tuned = (*generic_source)->Tuning(packed_cap->arch),
+                          .preferred = preferred},
+                         policy, plan_opts);
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+
+    const auto d_codes = allocate(host_codes.size());
+    const auto d_suh = allocate(host_suh.size());
+    const auto d_svh = allocate(host_svh.size());
+    const auto d_marker = single_marker_bytes != 0U ? allocate(host_marker.size()) : 0ULL;
+    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_codes), host_codes.data(), host_codes.size(),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_suh), host_suh.data(), host_suh.size(),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_svh), host_svh.data(), host_svh.size(),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    if (single_marker_bytes != 0U) {
+      ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_marker), host_marker.data(),
+                           host_marker.size(), cudaMemcpyHostToDevice),
+                cudaSuccess);
+    }
+
+    kn::Addresses addresses;
+    addresses.weight = [&](const ir::WeightRef&, fmt::PartRole role) -> std::uint64_t {
+      switch (role) {
+        case fmt::PartRole::kCodes:
+          return d_codes;
+        case fmt::PartRole::kInputSigns:
+          return d_suh;
+        case fmt::PartRole::kOutputSigns:
+          return d_svh;
+        case fmt::PartRole::kCodebookMarker:
+          return d_marker;
+        default:
+          return 0;
+      }
+    };
+    if (cfg.pitched_expert_array) {
+      addresses.expert_part = [&](std::uint32_t,
+                                  std::string_view name) -> std::optional<kn::ExpertPartBinding> {
+        if (name == "w.trellis") {
+          return kn::ExpertPartBinding{.address = d_codes,
+                                       .bytes = host_codes.size(),
+                                       .pitch = codes_pitch,
+                                       .format = one_expert_fmt,
+                                       .role = fmt::PartRole::kCodes};
+        }
+        if (name == "w.suh") {
+          return kn::ExpertPartBinding{.address = d_suh,
+                                       .bytes = host_suh.size(),
+                                       .pitch = suh_pitch,
+                                       .format = one_expert_fmt,
+                                       .role = fmt::PartRole::kInputSigns};
+        }
+        if (name == "w.svh") {
+          return kn::ExpertPartBinding{.address = d_svh,
+                                       .bytes = host_svh.size(),
+                                       .pitch = svh_pitch,
+                                       .format = one_expert_fmt,
+                                       .role = fmt::PartRole::kOutputSigns};
+        }
+        if (name == "w.mcg" || name == "w.mul1") {
+          return kn::ExpertPartBinding{.address = d_marker,
+                                       .bytes = host_marker.size(),
+                                       .pitch = marker_pitch,
+                                       .format = one_expert_fmt,
+                                       .role = fmt::PartRole::kCodebookMarker};
+        }
+        return std::nullopt;
+      };
+    }
+
+    kg::DeviceChoices choices;
+    choices.mul_mat = [](const ggml_tensor*) -> std::expected<kg::MulMatPath, kg::KernelFailure> {
+      return kg::MulMatPath::kCublas;
+    };
+    const kn::LowerInput lower_in{*plan, step, shape, addresses, 256};
+    auto lowered =
+        kg::LowerStep(lower_in, *registry, choices, {.selected_source = generic_source->get()});
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+    ASSERT_EQ(lowered->selected.size(), 1U);
+    const std::string expected_impl = cfg.x_encoding == Encoding::kF32
+                                          ? "exl3.device.moe.matmul_id.f32_input"
+                                          : "exl3.device.moe.matmul_id";
+    EXPECT_EQ(lowered->selected[0].implementation->name, expected_impl);
+
+    const std::size_t x_bytes =
+        x_elements * (cfg.x_encoding == Encoding::kF32 ? sizeof(float) : sizeof(__half));
+    const std::size_t ids_bytes = host_ids.size() * sizeof(std::int32_t);
+    const std::size_t y_bytes = expected_y.size() * sizeof(float);
+    const auto d_x = allocate(x_bytes);
+    const auto d_ids = allocate(ids_bytes);
+    const auto d_y = allocate(y_bytes);
+    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_x),
+                         cfg.x_encoding == Encoding::kF32
+                             ? static_cast<const void*>(host_x_f32.data())
+                             : static_cast<const void*>(host_x_f16.data()),
+                         x_bytes, cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_ids), host_ids.data(), ids_bytes,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(d_y), 0x7F, y_bytes), cudaSuccess);
+
+    lowered->selected[0].tensor->data = reinterpret_cast<void*>(d_y);
+    for (const auto& leaf : lowered->leaves) {
+      if (leaf.part.has_value()) {
+        leaf.tensor->data = reinterpret_cast<void*>(addresses.weight({}, *leaf.part));
+      } else if (leaf.primitive == x_id) {
+        leaf.tensor->data = reinterpret_cast<void*>(d_x);
+      } else if (leaf.primitive == ids_id) {
+        leaf.tensor->data = reinterpret_cast<void*>(d_ids);
+      }
+    }
+
+    const auto scratch_bytes = lowered->selected[0].call->scratch_bytes();
+    const auto d_scratch = allocate(scratch_bytes);
+    auto bound_call = lowered->selected[0].call->Bind(
+        *lowered->selected[0].implementation, **launch, {.base = d_scratch, .bytes = scratch_bytes});
+    ASSERT_TRUE(bound_call.has_value()) << bound_call.error().detail;
+
+    const auto native_stream = (*execution)->Submission(*stream);
+    ASSERT_TRUE(native_stream.has_value()) << native_stream.error().detail;
+    auto run_status = (*bound_call)->Run(*native_stream);
+    ASSERT_TRUE(run_status.has_value()) << run_status.error().detail;
+
+    ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native_stream->handle)), cudaSuccess);
+
+    std::vector<float> got_y(expected_y.size(), 0.0f);
+    ASSERT_EQ(
+        cudaMemcpy(got_y.data(), reinterpret_cast<const void*>(d_y), y_bytes, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+
+    double diff_sq = 0.0;
+    double ref_sq = 0.0;
+    for (std::size_t i = 0; i < expected_y.size(); ++i) {
+      EXPECT_NEAR(got_y[i], expected_y[i], 2.5e-2f) << "index=" << i;
+      const double d = static_cast<double>(got_y[i]) - static_cast<double>(expected_y[i]);
+      diff_sq += d * d;
+      ref_sq += static_cast<double>(expected_y[i]) * static_cast<double>(expected_y[i]);
+    }
+    const double rel_rms = std::sqrt(diff_sq / std::max(ref_sq, 1e-12));
+    EXPECT_LT(rel_rms, 1.5e-3);
+  }
+
+  // Throughput benchmark on routed MoE kMatMulId (K=1024, N=1024, E=16, U=4, T=8).
+  {
+    constexpr int kBenchK = 1024;
+    constexpr int kBenchN = 1024;
+    constexpr int kBenchE = 16;
+    constexpr int kBenchU = 4;
+    constexpr int kBenchT = 8;
+    constexpr int kBenchPairs = kBenchU * kBenchT;
+    constexpr std::uint8_t kBenchBits = 4;
+    const std::size_t single_codes = ex::TrellisBytes(
+        ex::Weights{.k = kBenchK,
+                    .n = kBenchN,
+                    .bits = kBenchBits,
+                    .codebook = fmt::Codebook::kMcg,
+                    .half_bit = false});
+    const std::size_t single_suh = static_cast<std::size_t>(kBenchK) * sizeof(__half);
+    const std::size_t single_svh = static_cast<std::size_t>(kBenchN) * sizeof(__half);
+    const auto d_codes = allocate(single_codes * kBenchE);
+    const auto d_suh = allocate(single_suh * kBenchE);
+    const auto d_svh = allocate(single_svh * kBenchE);
+    const auto d_x = allocate(static_cast<std::size_t>(kBenchK) * kBenchT * sizeof(__half));
+    const auto d_ids = allocate(static_cast<std::size_t>(kBenchPairs) * sizeof(std::int32_t));
+    const auto d_y = allocate(static_cast<std::size_t>(kBenchN) * kBenchPairs * sizeof(float));
+    const auto d_tables = allocate(768U);
+
+    ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(d_codes), 0x55, single_codes * kBenchE),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(d_suh), 0x3C, single_suh * kBenchE), cudaSuccess);
+    ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(d_svh), 0x3C, single_svh * kBenchE), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemset(reinterpret_cast<void*>(d_x), 0x3C,
+                   static_cast<std::size_t>(kBenchK) * kBenchT * sizeof(__half)),
+        cudaSuccess);
+    std::vector<std::int32_t> bench_ids(kBenchPairs);
+    for (int i = 0; i < kBenchPairs; ++i) bench_ids[static_cast<std::size_t>(i)] = i % kBenchE;
+    ASSERT_EQ(cudaMemcpy(reinterpret_cast<void*>(d_ids), bench_ids.data(),
+                         bench_ids.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice),
+              cudaSuccess);
+
+    auto plan = ex::DefaultMultiGemmPlan(fmt::Codebook::kMcg, *packed_cap, kBenchPairs, kBenchK,
+                                         kBenchN, kBenchBits, ex::Output::kF32, false);
+    ASSERT_TRUE(plan.has_value());
+
+    const ex::RoutedLinearOperands ops{
+        .weights = {.trellis = d_codes,
+                    .suh = d_suh,
+                    .svh = d_svh,
+                    .k = kBenchK,
+                    .n = kBenchN,
+                    .bits = kBenchBits,
+                    .codebook = fmt::Codebook::kMcg,
+                    .half_bit = false},
+        .trellis_pitch = single_codes,
+        .suh_pitch = single_suh,
+        .svh_pitch = single_svh,
+        .experts = kBenchE,
+        .ids = d_ids,
+        .ids_stride = static_cast<std::uint64_t>(kBenchU) * sizeof(std::int32_t),
+        .used = kBenchU,
+        .tokens = kBenchT,
+        .x = d_x,
+        .x_lanes = 1,
+        .x_is_f32 = false,
+        .x_prepared = allocate(static_cast<std::size_t>(kBenchPairs) * kBenchK * sizeof(__half)),
+        .trellis_table = d_tables,
+        .suh_table = d_tables + 256U,
+        .svh_table = d_tables + 512U,
+        .a_had = allocate(static_cast<std::size_t>(kBenchPairs) * kBenchK * sizeof(__half)),
+        .y = d_y,
+        .output = ex::Output::kF32};
+
+    auto raw_ctx = ex::LaunchContext::Create(0, **execution, *stream, allocate(ex::kLockBytes));
+    ASSERT_TRUE(raw_ctx.has_value()) << raw_ctx.error().detail;
+    for (int w = 0; w < 10; ++w) {
+      auto st = (*raw_ctx)->RoutedGemm(ops, *plan);
+      ASSERT_TRUE(st.has_value()) << st.error().detail;
+    }
+    const auto cuda_stream = static_cast<cudaStream_t>((*execution)->Submission(*stream)->handle);
+    cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
+    ASSERT_EQ(cudaEventCreate(&ev_start), cudaSuccess);
+    ASSERT_EQ(cudaEventCreate(&ev_stop), cudaSuccess);
+    constexpr int kTimedIters = 50;
+    ASSERT_EQ(cudaEventRecord(ev_start, cuda_stream), cudaSuccess);
+    for (int it = 0; it < kTimedIters; ++it) {
+      auto st = (*raw_ctx)->RoutedGemm(ops, *plan);
+      ASSERT_TRUE(st.has_value()) << st.error().detail;
+    }
+    ASSERT_EQ(cudaEventRecord(ev_stop, cuda_stream), cudaSuccess);
+    ASSERT_EQ(cudaEventSynchronize(ev_stop), cudaSuccess);
+    float elapsed_ms = 0.0f;
+    ASSERT_EQ(cudaEventElapsedTime(&elapsed_ms, ev_start, ev_stop), cudaSuccess);
+    ASSERT_EQ(cudaEventDestroy(ev_start), cudaSuccess);
+    ASSERT_EQ(cudaEventDestroy(ev_stop), cudaSuccess);
+    raw_ctx->reset();
+
+    const double mean_us = (static_cast<double>(elapsed_ms) * 1000.0) / kTimedIters;
+    const double active_bytes =
+        static_cast<double>(kBenchPairs) * static_cast<double>(single_codes + single_suh + single_svh);
+    const double gbps = (active_bytes / (mean_us * 1e-6)) / 1e9;
+    const double tflops =
+        (2.0 * kBenchPairs * static_cast<double>(kBenchK) * static_cast<double>(kBenchN)) /
+        (mean_us * 1e-6) / 1e12;
+    EXPECT_GT(mean_us, 0.0);
+    EXPECT_TRUE(std::isfinite(gbps));
+    testing::Test::RecordProperty("routed_moe_latency_us", std::format("{:.2f}", mean_us));
+    testing::Test::RecordProperty("routed_moe_bandwidth_gbps", std::format("{:.2f}", gbps));
+    testing::Test::RecordProperty("routed_moe_tflops", std::format("{:.3f}", tflops));
+  }
+
+  const auto native = (*execution)->Submission(*stream).value();
+  const auto fence = (*execution)->Record(*stream).value();
+  ASSERT_EQ(cudaStreamSynchronize(static_cast<cudaStream_t>(native.handle)), cudaSuccess);
+  EXPECT_EQ((*execution)->Query(fence).value(), llmp::providers::FenceState::kComplete);
+  EXPECT_TRUE((*execution)->Release(fence));
+  launch->reset();
+  EXPECT_TRUE((*execution)->DestroyStream(*stream));
+}
 }  // namespace

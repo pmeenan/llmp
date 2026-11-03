@@ -1900,12 +1900,38 @@ const ToolCallFormat& KimiToolCalls() {
   return format;
 }
 const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
-  // Llama-3.3-70B-Instruct, Llama-3.2-1B-Instruct
+  // Bare JSON envelope (`name` + `parameters`):
+  // - e10ca381...: nvidia/Llama-3.3-70B-Instruct-NVFP4@f792b707 (tokenizer_config.json)
+  // - 5816fce1...: bartowski/Llama-3.2-1B-Instruct-GGUF@067b946c (GGUF tokenizer.chat_template;
+  //   also unsloth/Llama-3.2-3B-Instruct@006f5dcd)
   if (sha256 == "e10ca381b1ccc5cf9db52e371f3b6651576caee0a630b452e2816b2d404d4b65" ||
       sha256 == "5816fce10444e03c2e9ee1ef8a4a1ea61ae7e69e438613f3b17b69d0426223a4")
     return &JsonToolCalls();
 
-  // Qwen / Nemotron / MiMo / Ornith
+  // Qwen XML tagged parameters (`<tool_call>\n<function=NAME>\n<parameter=KEY>`):
+  // - a4aee8af...: Cloudflare/clef-flash@17f0b0ad (chat_template.jinja; also
+  //   ggml-org/Clef-Flash-GGUF@4a192915)
+  // - 575fb74f...: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f54 (chat_template.jinja)
+  // - 58933db7...: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@bee75962
+  //   (chat_template.jinja; also TensorFold/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit@8bbcb5b6)
+  // - 6521afc7...: nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@c6cc2e8f (chat_template.jinja)
+  // - 853650be...: benthecarman/MiMo-V2.6-Flash-RL-exl3@5ae87b83 (chat_template.jinja; also
+  //   XiaomiMiMo/MiMo-V2.6-Flash-RL@5711b268)
+  // - 11ea52e1...: benthecarman/MiMo-V2.6-Flash-RL-exl3@5ae87b83 (tokenizer_config.json)
+  // - 182e77dd...: ornith-ai/Ornith-1.5-35B-A3B@10fbf86f (chat_template.jinja; also
+  //   ornith-ai/Ornith-1.5-35B-A3B-NVFP4@94e431d9)
+  // - e84f32a2...: TensorFold/Qwen3.6-35B-A3B-MLX-4bit-MTP@81169a9b (chat_template.jinja; also
+  //   ornith-ai/Ornith-1.5-35B-A3B@10fbf86f tokenizer_config.json,
+  //   prism-ml/Bonsai-27B-gguf@f10afb35, prism-ml/Ternary-Bonsai-27B-gguf@86e89f34)
+  // - f55f5293...: ornith-ai/Ornith-1.5-35B-A3B-GGUF@12393612 (GGUF tokenizer.chat_template)
+  // - c3cf9e34...: Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6 (chat_template.jinja; also
+  //   Qwen/Qwen3.8-27B-FP8@017b9c7a, nvidia/Qwen3.8-27B-NVFP4@482ca0f3,
+  //   turboderp/Qwen3.8-27B-exl3@86b95530, turboderp/Qwen3.8-Flash-Next-exl3@69e33439,
+  //   Cloudflare/clef@2f3de3dd, ggml-org/Qwen3.8-27B-GGUF@71bc7b62,
+  //   prism-ml/Ternary-Bonsai-2-27B-gguf@b072e1d3)
+  // - 12827f24...: unsloth/Qwen3.8-Flash-Next-GGUF@38bb39ee (GGUF tokenizer.chat_template; also
+  //   unsloth/Qwen3.8-27B-GGUF@4ca72078)
+  // - 5a38bfa0...: Qwen/Qwen3-Coder-30B-A3B-Instruct@b2cff646 (chat-template corpus)
   if (sha256 == "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715" ||
       sha256 == "575fb74f54ed264df9047d0ecce3c98938aae953fb4f50356675706264cbb68a" ||
       sha256 == "58933db77d3099b4f78c55a38347a72e1ea05b97d6bd8f38775303dc0194e0a9" ||
@@ -1920,21 +1946,47 @@ const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
       sha256 == "5a38bfa05833266240066aedc497decc9b00cc0d3e3b8cceea98cf530196ab06")
     return &QwenToolCalls();
 
-  // Qwen JSON envelope
+  // Qwen JSON envelope (`<tool_call>\n{"name": ..., "arguments": ...}\n</tool_call>`):
+  // - 45777d2e...: Cloudflare/clef-omni@0db1cd26 (chat_template.jinja)
+  // - cd8e9439...: blockblockblock/Qwen2.5-0.5B-Instruct-exl3-4.0bpw@7009334d
+  //   (tokenizer_config.json; also 4.5bpw@030d3a41, Qwen/Qwen2.5-7B-Instruct@a09a3545)
+  // - d5495a1e...: Qwen/Qwen2.5-0.5B-Instruct-GGUF@9217f5db (GGUF tokenizer.chat_template)
+  // - a55ee1b1...: black-forest-labs/FLUX.2-klein-9B@92196c8e (tokenizer/chat_template.jinja;
+  //   also Qwen/Qwen3-8B@b968826d)
   if (sha256 == "45777d2e798aae1d1ce6844e69edcb23fc0c710009554711c78efab9044da2c8" ||
       sha256 == "cd8e9439f0570856fd70470bf8889ebd8b5d1107207f67a5efb46e342330527f" ||
       sha256 == "d5495a1e5db0611132a97e46a65dbb64a642a499421228b9c8b93229097fa9a4" ||
       sha256 == "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8")
     return &QwenJsonToolCalls();
 
-  // DeepSeek DSML
+  // DeepSeek DSML (`<｜DSML｜function_calls>\n<｜DSML｜invoke name="...">`):
+  // - 7d135667...: Mia-AiLab/DeepSeek-V4.1-Flash-EXL3-2.9bpw@64ba41b6 (chat_template.jinja)
+  // - b6f8261e...: unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93
+  //   (dspark-DeepSeek-V4-Flash-0731-Q8_0.gguf GGUF tokenizer.chat_template)
+  // - e643c31f...: unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93 (0731 target GGUF
+  //   tokenizer.chat_template)
+  // - 87249207...: antirez/deepseek-v4-gguf@f71f23d5 (chat-v2 GGUF tokenizer.chat_template)
   if (sha256 == "7d1356675e429ec4a55cbcc1a6fbeb40615dbeb257aca25b8c3705a42087f33e" ||
       sha256 == "b6f8261e0d132011f6420590294c9811f715fc9a51fb376d939d1f1d7150e967" ||
       sha256 == "e643c31fcec17f342f72296e02c46d35846bf4c70f6a0271f23bad73fd4eb645" ||
       sha256 == "872492071c22c8d2025238120309ffbddddb666b49f4433f55c19b69bf51af27")
     return &DsmlToolCalls();
 
-  // Gemma
+  // Gemma 4 (`<|tool_call>call:NAME{...}<tool_call|>`):
+  // - 94899c0f...: nvidia/Gemma-4-31B-IT-NVFP4@4135a98a, nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00
+  //   (chat_template.jinja)
+  // - 2dfbfc7d...: turboderp/gemma-4-26B-A4B-it-exl3@d20a0b40,
+  //   turboderp/gemma-4-31b-it-exl3@37c1d76c (chat_template.jinja)
+  // - 845f1ee4...: unsloth/gemma-4-31B-it-GGUF@c1ac76e9, unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48,
+  //   unsloth/gemma-4-12b-it-GGUF@fc034cff (GGUF tokenizer.chat_template)
+  // - 241c50d8...: unsloth/gemma-4-E4B-it-GGUF@bfc15c38, unsloth/gemma-4-E2B-it-GGUF@0314792d
+  //   (GGUF tokenizer.chat_template)
+  // - ae53464b...: google/gemma-4-31B-it@842da379, google/gemma-4-26B-A4B-it@4d7ae498,
+  //   google/gemma-4-12B-it@707f0a3b (chat_template.jinja and QAT GGUFs)
+  // - 0a2c8073...: google/gemma-4-E4B-it@ee0ef602, google/gemma-4-E2B-it@3e22461f
+  //   (chat_template.jinja and QAT GGUFs)
+  // - 6a1015c4...: RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic@ed35d7ab (chat-template corpus)
+  // - 603a42db...: lmstudio-community/gemma-4-E4B-it-GGUF@99210a71 (chat-template corpus)
   if (sha256 == "94899c0f917d93f6fe81c95744d1e8ddab2d21d39228d2e4aec1fb2a25bff413" ||
       sha256 == "2dfbfc7d538912f4ea11d29d85b4e25d7bc26386e53f57529f1d707c28b5828c" ||
       sha256 == "845f1ee48e39fc942fe190da9df6a1c5db229e17a96ea08966ad1c9274e73d1b" ||
@@ -1945,29 +1997,47 @@ const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
       sha256 == "603a42db292c25278e9b23d94c7abbe77453f13e26a053c43c5c2f900b4136f7")
     return &GemmaToolCalls();
 
-  // GLM
+  // GLM (`<tool_call>NAME\n<arg_key>...</arg_key><arg_value>...</arg_value></tool_call>`):
+  // - 34d5ee66...: nvidia/GLM-5.3-Flash-NVFP4@da920bb0,
+  //   TensorFold/GLM-5.3-Flash-MLX-4bit-MTP@76add2a3 (chat_template.jinja)
+  // - 41cff9af...: brandonmusic/GLM-5.3-Flash-tr3-4bpw@5ab363a8 (chat_template.jinja)
+  // - 0c4099f3...: local-inference-lab/GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD@dec48abd
+  //   (chat_template.jinja)
+  // - d63ad536...: unsloth/GLM-4.7-Flash-GGUF@0d32489e (GGUF tokenizer.chat_template; also
+  //   zai-org/GLM-4.7-Flash@7dd20894)
   if (sha256 == "34d5ee66b12fa6446cdae131c352b8f68cd85369e0e6fda115583805fada3891" ||
       sha256 == "41cff9af7b3a86c96751b107a8444f245fbda0bd5320b636a5bb1f7f4ba1a5c3" ||
       sha256 == "0c4099f3382d6c92700dfb99725025360966fd73032f0ecf32377c0d9e6309c5" ||
       sha256 == "d63ad536c3c81880043e22ec7fd08db42b4d8fb7c89c7138bc562bfa25281375")
     return &GlmToolCalls();
 
-  // Mistral
+  // Mistral (`[TOOL_CALLS]NAME[ARGS]{...}`):
+  // - de56319d...: turboderp/Mistral-Small-4-119B-2603-exl3@2a11afcd,
+  //   mistralai/Mistral-Small-4-119B-2603-eagle@9a8ea22d (chat_template.jinja)
+  // - 6480e9ef...: nvidia/Mistral-Medium-3.5-128B-NVFP4@b8c66d20 (chat_template.jinja)
+  // - a126eea7...: unsloth/Mistral-Small-3.2-24B-Instruct-2506@3ed8d341 (chat-template corpus)
   if (sha256 == "de56319deee1deb2b88cf576cf20bdc57a8789723f7ff75f9c54acd740d15ecb" ||
       sha256 == "6480e9efbdf1ab1018c5c974549d63307faacd2a0420191758cfeee3e6d6c092" ||
       sha256 == "a126eea7996a0ac9540b2fc7fb4af1dad975d3b388c194c713921f2b4205aa19")
     return &MistralToolCalls();
 
-  // Harmony
+  // Harmony (`<|start|>assistant<|channel|>commentary to=functions.NAME<|constrain|>json<|message|>`):
+  // - a4c9919c...: openai/gpt-oss-120b@b5c939de, turboderp/gpt-oss-120b-exl3@2afc5709,
+  //   ggml-org/gpt-oss-120b-GGUF@238abdd2, ggml-org/gpt-oss-20b-GGUF@ef9b12f2
   if (sha256 == "a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146")
     return &HarmonyToolCalls();
 
-  // ATEM
+  // ATEM (`<|tool_call_start|>call:NAME{...}<|tool_call_end|>`):
+  // - 114f55eb...: nvidia/Muse-Glimmer-30B-NVFP4@47818374,
+  //   turboderp/Muse-Glimmer-30B-exl3@cbe266d6 (chat_template.jinja)
+  // - cfc67e5f...: meta-models/Muse-Glimmer-30B-GGUF@70bf1b61 (GGUF tokenizer.chat_template)
   if (sha256 == "114f55ebdc1804c1af371197b9fdf2d6bb925966c9dfe46b73782a71bc07965e" ||
       sha256 == "cfc67e5f349f37690dfd31ed1f18bc4442a9dd32fe39a648f993cb4eb3cae678")
     return &AtemToolCalls();
 
-  // Kimi
+  // Kimi (`<|tool_calls_section_begin|><|tool_call_begin|>functions.NAME:0<|tool_call_argument_begin|>`):
+  // - 75e3cd76...: moonshotai/Kimi-Linear-48B-A3B-Instruct@e1df551a (chat-template corpus)
+  // - 39e8c195...: moonshotai/Kimi-K2-Instruct@fd1984e2 (chat-template corpus)
   if (sha256 == "75e3cd76bd26b77c02507eb35073b66c8ffd0c88eab185ebc6f8c6e425161809" ||
       sha256 == "39e8c195b474c1a4148046f41fedd177b2ff8f420fa376e52fcdddb829e8f0c5")
     return &KimiToolCalls();

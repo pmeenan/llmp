@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "runtime/service_backend.h"
 
+#include "base/xxh3.h"
+
 namespace llmp::runtime::service_detail {
 namespace {
 // A deferred request's rendering, kept with it in the queue (Start).
@@ -11,6 +13,39 @@ struct ChatPrepared final : api::CooperativeBackend::Prepared {
   ChatPrompt rendered;
   std::shared_ptr<api::LiteralOutput> literal;
 };
+
+template <typename WorkFrame>
+scheduler::BatchCandidate MakeCohortCandidate(const WorkFrame& frame, std::uint64_t id,
+                                              std::uint8_t stage_tag, std::uint64_t mem_bytes) {
+  base::Xxh3 group_hasher;
+  group_hasher.Update(frame.model.name());
+  group_hasher.Update(std::as_bytes(std::span(&stage_tag, 1)));
+  const std::uint8_t spec_flag = frame.model.speculative() ? 1U : 0U;
+  group_hasher.Update(std::as_bytes(std::span(&spec_flag, 1)));
+  const std::uint64_t comp_group = group_hasher.Finish64();
+
+  std::uint64_t prefix_hash = 0;
+  std::uint32_t prefix_tokens = 0;
+  const std::size_t p_bound =
+      std::min<std::size_t>(frame.rendered.prefix_boundary, frame.rendered.tokens().size());
+  if (p_bound > 0) {
+    base::Xxh3 p_hasher;
+    p_hasher.Update(frame.rendered.caller_scope);
+    p_hasher.Update(std::as_bytes(std::span(frame.rendered.tokens().data(), p_bound)));
+    prefix_hash = p_hasher.Finish64();
+    if (prefix_hash == 0) prefix_hash = 1;
+    prefix_tokens = static_cast<std::uint32_t>(p_bound);
+  }
+  return scheduler::BatchCandidate{
+      .id = id,
+      .admitted = frame.admitted,
+      .compatibility_group = comp_group,
+      .prefix_hash = prefix_hash,
+      .prefix_tokens = prefix_tokens,
+      .memory_bytes = std::max<std::uint64_t>(mem_bytes, 1ULL),
+      .waited_seconds = frame.waited_seconds,
+  };
+}
 }  // namespace
 
 bool NodeBackend::Supports(const api::CooperativeBackend::Request& request) const {
@@ -82,7 +117,9 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
                           .reasoning = false,
                           .may_reason = false,
                           .tools = nullptr,
-                          .output_charge = nullptr};
+                          .output_charge = nullptr,
+                          .validated_media = {},
+                          .media_conditioning = {}};
   } else {
     rendered = PrepareChat(model, request.options, exchange, *memory_);
   }
@@ -340,21 +377,23 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
       (choice.decode || (prompt != nullptr && cohort_model_->supports_causal_waves()))) {
     std::vector<scheduler::BatchCandidate> candidates;
     candidates.reserve(selected_decode_.size());
+    std::uint64_t max_single_bytes = 1;
     for (std::size_t i = 0; i < selected_decode_.size(); ++i) {
       const ChatWork* frame = selected_decode_[i];
-      candidates.push_back(scheduler::BatchCandidate{
-          .id = static_cast<std::uint64_t>(i),
-          .admitted = frame->admitted,
-          .compatibility_group = frame->model.speculative() ? 1ULL : 0ULL,
-          .prefix_hash = 0,
-          .prefix_tokens = 0,
-          .memory_bytes = 1,
-          .waited_seconds = frame->waited_seconds,
-      });
+      const std::uint64_t mem_bytes =
+          std::max<std::uint64_t>(frame->branch.state_snapshot_bytes(), 1ULL);
+      max_single_bytes = std::max(max_single_bytes, mem_bytes);
+      candidates.push_back(
+          MakeCohortCandidate(*frame, static_cast<std::uint64_t>(i), 0x10U, mem_bytes));
     }
+    const std::uint64_t raw_budget = server_.dynamic_budget() > 0
+                                         ? server_.dynamic_budget()
+                                         : (memory_ != nullptr ? memory_->capacity()
+                                                               : std::numeric_limits<std::uint64_t>::max());
+    const std::uint64_t mem_budget = std::max(raw_budget, max_single_bytes);
     const auto group = scheduler::SelectCompatibleCohortGroup(
-        candidates, cohort_model_->generation_wave_capacity(),
-        std::numeric_limits<std::uint64_t>::max(), starvation_bound_seconds_);
+        candidates, cohort_model_->generation_wave_capacity(), mem_budget,
+        starvation_bound_seconds_);
     if (!group.selected_indices.empty()) {
       std::vector<ChatWork*> filtered;
       filtered.reserve(group.selected_indices.size());
@@ -400,15 +439,68 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
   double expected = ExpectedSeconds(Phase::kPrefill, unit->rows, prompt->floors);
   // Keep the scheduler's shortest/aged choice first. Only an already
   // runnable compatible chunk may share this same completed prompt unit.
+  std::vector<ChatWork*> joinable_peers;
+  std::vector<std::uint32_t> joinable_rows;
+  std::vector<scheduler::BatchCandidate> prefill_candidates;
+  const std::uint8_t prompt_stage_tag =
+      static_cast<std::uint8_t>(0x20U | static_cast<std::uint8_t>(unit->phase));
+  const std::uint64_t lead_mem =
+      PromptStateToCome(prompt->model, prompt->branch, prompt->rendered.tokens().size())
+          .value_or(prompt->branch.state_snapshot_bytes());
+  auto lead_cand = MakeCohortCandidate(*prompt, 0, prompt_stage_tag, lead_mem);
+  lead_cand.admitted = 0;  // keep selected prompt leader first
+  prefill_candidates.push_back(lead_cand);
+  joinable_peers.push_back(prompt);
+  joinable_rows.push_back(unit->rows);
+
+  std::uint64_t max_prefill_mem = lead_cand.memory_bytes;
   for (ChatWork* peer : frames) {
-    if (selected_prefill_count_ >= cohort_model_->prefill_wave_capacity()) break;
     if (peer == prompt || peer->stage != ChatWork::Stage::kPrompt ||
         !prompt->prompt_session->CanJoin(*peer->prompt_session))
       continue;
     const auto other = peer->prompt_session->NextUnit();
     base::Check(other.has_value(), "a compatible prompt has no declared unit");
-    selected_prefill_[selected_prefill_count_++] = peer;
-    expected += ExpectedSeconds(Phase::kPrefill, other->rows, peer->floors);
+    const std::uint8_t peer_tag =
+        static_cast<std::uint8_t>(0x20U | static_cast<std::uint8_t>(other->phase));
+    const std::uint64_t peer_mem =
+        PromptStateToCome(peer->model, peer->branch, peer->rendered.tokens().size())
+            .value_or(peer->branch.state_snapshot_bytes());
+    auto cand =
+        MakeCohortCandidate(*peer, static_cast<std::uint64_t>(joinable_peers.size()), peer_tag, peer_mem);
+    max_prefill_mem = std::max(max_prefill_mem, cand.memory_bytes);
+    prefill_candidates.push_back(cand);
+    joinable_peers.push_back(peer);
+    joinable_rows.push_back(other->rows);
+  }
+  if (prefill_candidates.size() > 1) {
+    const std::uint64_t raw_budget = server_.dynamic_budget() > 0
+                                         ? server_.dynamic_budget()
+                                         : (memory_ != nullptr ? memory_->capacity()
+                                                               : std::numeric_limits<std::uint64_t>::max());
+    const std::uint64_t mem_budget = std::max(raw_budget, max_prefill_mem);
+    const auto p_group = scheduler::SelectCompatibleCohortGroup(
+        prefill_candidates, cohort_model_->prefill_wave_capacity(), mem_budget,
+        starvation_bound_seconds_);
+    std::vector<scheduler::BatchCandidate> chosen_cands;
+    std::vector<std::uint32_t> chosen_tokens;
+    chosen_cands.push_back(prefill_candidates[0]);
+    chosen_tokens.push_back(static_cast<std::uint32_t>(prompt->rendered.tokens().size()));
+    for (const std::size_t idx : p_group.selected_indices) {
+      if (idx == 0 || idx >= joinable_peers.size()) continue;
+      if (selected_prefill_count_ >= cohort_model_->prefill_wave_capacity()) break;
+      selected_prefill_[selected_prefill_count_++] = joinable_peers[idx];
+      chosen_cands.push_back(prefill_candidates[idx]);
+      chosen_tokens.push_back(
+          static_cast<std::uint32_t>(joinable_peers[idx]->rendered.tokens().size()));
+      expected += ExpectedSeconds(Phase::kPrefill, joinable_rows[idx], joinable_peers[idx]->floors);
+    }
+    const auto fork_plan = scheduler::ComputeCopyOnForkPrefillRows(chosen_cands, chosen_tokens);
+    if (fork_plan.forked_branches > 0 && fork_plan.naive_prefill_rows > 0 &&
+        fork_plan.forked_prefill_rows < fork_plan.naive_prefill_rows) {
+      const double ratio = static_cast<double>(fork_plan.forked_prefill_rows) /
+                           static_cast<double>(fork_plan.naive_prefill_rows);
+      expected *= std::max(ratio, 0.1);
+    }
   }
   if (unit->phase != Llm::PromptSession::Phase::kChunk) {
     selected_decode_.clear();
@@ -578,6 +670,7 @@ std::expected<void, std::string> NodeBackend::Advance(
   if (sessions.empty()) {
     return {};
   }
+  const auto wave_start = Clock::now();
   if (auto advanced = cohort_model_->RunGenerationWave(sessions, true); !advanced) {
     if (server_.node().TakeHangCancelled()) {
       return HangCohort("a generation wave");
@@ -588,8 +681,12 @@ std::expected<void, std::string> NodeBackend::Advance(
   if (server_.node().TakeHangCancelled()) {
     return HangCohort("a generation wave");  // a step ended after its request was cancelled
   }
-  const double wave_seconds = ExpectedSeconds(Phase::kDecode, cohort_model_->speculative() ? 4 : 1,
-                                              cohort_model_->floors());
+  const double measured_wave_seconds =
+      std::chrono::duration<double>(Clock::now() - wave_start).count();
+  const double calibrated_wave_seconds =
+      static_cast<double>(cohort_model_->speculative() ? 4 : 1) *
+      (cohort_model_->settings().recompute_ms_per_token.value / 1000.0);
+  const double wave_seconds = std::max(measured_wave_seconds, calibrated_wave_seconds);
   for (ChatWork* frame : stepped) {
     frame->waited = 0;
     frame->waited_seconds = 0.0;

@@ -20,8 +20,8 @@ passing build. No numerical or timing bound changed.
 `qsa-prep-focused-01` passed **12 CTest identities**, with no skips: six CPU
 unit identities and six GPU identities, selected from the pinned CTest JSON
 inventory by their freshly rebuilt executable command paths. Other matches
-from the warm build were excluded. The [machine-readable aggregates](results.json)
-include the exact names and executable SHA-256s.
+from the warm build were excluded. Raw run receipts outside Git record
+the exact names and executable SHA-256s.
 
 These passes precede both review repairs. Streaming pool weights now require
 contiguous storage: zero/padded strides otherwise passed binding while the
@@ -69,14 +69,13 @@ and current/short-parent controls pass in the rebuilt CPU test.
 
 The 13 touched source/build-input files match the local manifest on Spark:
 `43d2c2ebc8a1761c5d8ff773dd46485aeda8b4718f33575a1a711d77c49fba8b`.
-Exact file and executable hashes are under `repair_verification` in
-[results.json](results.json); historical hashes above remain pre-repair.
+Exact file and executable hashes are retained in the raw verification receipts
+outside Git; historical hashes above remain pre-repair.
 Both frozen pre-format test files were retrieved individually. Pinned formatting
 changes only whitespace; separate repair diffs contain only the new physical
-controls and wide analytic test. Local raw proof is in
-`/tmp/llmp-qsa-evidence/{pre-format,formatted-pre-repair}/`,
-`formatting-provenance.json` and the per-file `.format-only.diff` and
-`.review-repair.diff` files. No production or test source changed after this
+controls and wide analytic test. Raw proof (`formatting-provenance.json` and
+the per-file `.format-only.diff` and `.review-repair.diff` files) is kept
+outside Git in local scratch storage. No production or test source changed after this
 passing build. Independent repair review closes both findings and verifies all 13 source/build
 hashes, unchanged legacy bodies/launches and the passing controls.
 
@@ -120,7 +119,7 @@ Baseline: `34f1fe9d` plus the identical collector and its CMake target only.
 Candidate source and executable were frozen before switching the warm build
 to that baseline. Source-manifest and collector hashes, fixture sizes, CUDA
 driver/runtime versions, registry digests and output hashes are retained in
-[results.json](results.json). Runtime reports CUDA driver API 13000 and
+the raw receipts outside Git. Runtime reports CUDA driver API 13000 and
 runtime 13040. The source snapshot includes the exact tested source; subsequent
 formatting of the test-only warning repairs changes no production code.
 
@@ -132,8 +131,7 @@ formatting of the test-only warning repairs changes no production code.
   `qsa-prep-screen-remaining`. No build overlapped either job.
 
 Raw process samples, outputs, supervisor receipts and frozen sources/binaries
-remain outside Git at `spark:/home/pmeenan/scratch/qsa-preparation-20261030/`
-and workstation `/tmp/llmp-qsa-evidence/`. Both failed native-build receipts
+remain outside Git in Spark and workstation scratch storage. Both failed native-build receipts
 are retained. Final merged shared and affected-model checks pass; no new model capability
 or QSA attention-head extension is claimed.
 

@@ -7,8 +7,7 @@ This experiment implements native import normalization for symmetric `compressed
 
 ## Prospective Protocol
 
-Prospective protocol `/tmp/protocol-m35-symmetric-pack-and-safe-pickle-import.md`
-(SHA-256 `c4e4d3dc26a2a2bf45d462db1e5fdf3f4b79344559bfa492543b23571ac45158`)
+Prospective protocol (SHA-256 `c4e4d3dc26a2a2bf45d462db1e5fdf3f4b79344559bfa492543b23571ac45158`)
 governed the implementation and verification criteria.
 
 ## Implementation Details
@@ -40,7 +39,7 @@ governed the implementation and verification criteria.
 
 ## Verification Evidence
 
-All local test suites compiled and executed cleanly in `/home/pmeenan/src/llmp-iq1-packed`:
+All local test suites compiled and executed cleanly:
 
 1. `tests/unit/transforms_test` (14/14 tests passed):
    - Verified `RepackAffinePart` with `kSymmetricMidpointZeros` filling `0x88` and `0x80`.

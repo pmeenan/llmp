@@ -82,7 +82,7 @@ shape refusal. K1/K5/K6/K7/K8 have no GEMV and their timing remains GEMM-only.
 
 The target was NVIDIA GB10 / SM121 / 48 SMs, Ubuntu 24.04.5, glibc 2.39,
 NVIDIA 580.178.04, SDK `aarch64-8486b6bf58a61039`, NVCC 13.4.92 and Clang
-22.1.8. [Compact aggregates and provenance](results.json) retain the frozen
+22.1.8. External run receipts outside Git retain the frozen
 screen inventory, controls, source/binary/build-receipt hashes and job receipts.
 The exact source and binary manifests matched before and after the screen.
 Remote Git still names `61f8426f`; the real isolated local base is `21e36ca3`.

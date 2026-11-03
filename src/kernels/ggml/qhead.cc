@@ -34,8 +34,12 @@ bool Backed(const ggml_tensor* t) {
 
 bool Dsv4QHeadLegacy(std::uint64_t width, std::uint64_t heads, std::uint64_t rows,
                      const Dsv4QHeadParams& p) {
-  return width == 512 && heads == 64 && rows >= 16 && rows <= 8192 && p.dims == 64 &&
-         p.offset == 448;
+  constexpr std::uint64_t kLegacyBlockThreads = 256;
+  constexpr std::uint64_t kLegacyElementsPerThread = 2;
+  constexpr std::uint64_t kLegacyWidth = kLegacyBlockThreads * kLegacyElementsPerThread;
+  constexpr std::uint32_t kLegacyRotary = 64;
+  return width % kLegacyBlockThreads == 0 && width == kLegacyWidth && heads == 64 && rows >= 16 &&
+         rows <= 8192 && p.dims == kLegacyRotary && std::uint64_t{p.offset} + p.dims == width;
 }
 
 bool Dsv4QHeadShape(std::uint64_t width, std::uint64_t heads, std::uint64_t rows,

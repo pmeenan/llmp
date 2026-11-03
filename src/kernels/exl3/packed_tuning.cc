@@ -145,7 +145,6 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
                                                      const PackedCapacity& capacity, int rows,
                                                      int k, int n, int bits, Output output,
                                                      bool multi, bool half_bit) {
-  if (half_bit) return std::unexpected("packed EXL3 does not support half-bit rates");
   constexpr auto rates = kCompiledVariants;
   const auto rate = std::ranges::find(rates, Variant{bits, codebook, half_bit});
   if (capacity.arch < 80 || capacity.sms < 1 ||
@@ -154,8 +153,8 @@ std::expected<GemmPlan, std::string> DefaultGemmPlan(format::Codebook codebook,
       n % 128 ||
       std::uint64_t(rows) * static_cast<std::uint64_t>(std::max(k, n)) * (multi ? 2U : 1U) >
           INT32_MAX ||
-      std::uint64_t(k / 16) * static_cast<std::uint64_t>(n / 16) * 16 *
-              static_cast<unsigned>(bits) >
+      std::uint64_t(k / 16) * static_cast<std::uint64_t>(n / 16) *
+              (16U * static_cast<unsigned>(bits) + (half_bit ? 8U : 0U)) >
           INT32_MAX)
     return std::unexpected("no default packed EXL3 plan within kernel indexing bounds");
   const auto& counts =
@@ -185,7 +184,6 @@ std::expected<MultiGemmPlan, std::string> DefaultMultiGemmPlan(format::Codebook 
                                                                const PackedCapacity& capacity,
                                                                int rows, int k, int n, int bits,
                                                                Output output, bool half_bit) {
-  if (half_bit) return std::unexpected("multi-GEMM does not support half-bit rates");
   const auto r = DefaultGemmPlan(codebook, capacity, rows, k, n, bits, output, true, half_bit);
   if (!r) return std::unexpected(r.error());
   const auto at = static_cast<std::size_t>(r->shape);

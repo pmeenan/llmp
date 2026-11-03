@@ -75,7 +75,7 @@ inline constexpr std::uint32_t kMaxStreams = 16;
 inline constexpr std::uint64_t kMaxWidth = std::uint64_t{1} << 24U;
 inline constexpr std::uint32_t kMaxContext = std::uint32_t{1} << 30U;
 
-enum class PipelineKind : std::uint8_t { kLlm, kImage, kEmbedding, kSpeech, kDecision };
+enum class PipelineKind : std::uint8_t { kLlm, kImage, kEmbedding, kSpeech, kDecision, kVideo };
 enum class StageRole : std::uint8_t { kTarget, kDrafter, kEncoder, kTextEncoder, kDenoiser, kVae };
 enum class TapPoint : std::uint8_t {
   kLayerOut,       // the residual stream after layer `layer`

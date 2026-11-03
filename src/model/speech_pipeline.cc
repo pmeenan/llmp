@@ -769,8 +769,10 @@ std::string KokoroEnglishToIpa(std::string_view english_text) {
 
 void SpeechVoiceCache::SetEncoders(SpeakerEncoderFn speaker_encoder, CodecEncoderFn codec_encoder) {
   std::lock_guard lock(mutex_);
+  ++encoder_generation_;
   speaker_encoder_ = std::move(speaker_encoder);
   codec_encoder_ = std::move(codec_encoder);
+  entries_.clear();
 }
 
 void SpeechVoiceCache::PutVoice(CachedVoiceEntry entry) { UpsertVoice(std::move(entry)); }
@@ -802,13 +804,17 @@ std::vector<std::string> SpeechVoiceCache::ListVoiceNames() const {
 
 std::expected<CachedVoiceEntry, std::string> SpeechVoiceCache::GetOrComputeClonedVoice(
     std::span<const float> reference_pcm, std::uint32_t sample_rate,
-    std::string_view reference_text, std::uint32_t embedding_dim) {
+    std::string_view reference_text, std::uint32_t embedding_dim, std::uint32_t num_codebooks) {
+  if (num_codebooks == 0) {
+    return std::unexpected("voice cloning requires num_codebooks >= 1");
+  }
   base::Xxh3 hasher;
   if (!reference_pcm.empty()) {
     hasher.Update(std::as_bytes(std::span(reference_pcm.data(), reference_pcm.size())));
   }
   hasher.Update(std::as_bytes(std::span(&sample_rate, 1)));
   hasher.Update(std::as_bytes(std::span(&embedding_dim, 1)));
+  hasher.Update(std::as_bytes(std::span(&num_codebooks, 1)));
   if (!reference_text.empty()) {
     hasher.Update(reference_text);
   }
@@ -816,12 +822,14 @@ std::expected<CachedVoiceEntry, std::string> SpeechVoiceCache::GetOrComputeClone
 
   SpeakerEncoderFn speaker_encoder;
   CodecEncoderFn codec_encoder;
+  std::uint64_t captured_gen = 0;
   {
     std::lock_guard lock(mutex_);
     auto it = entries_.find(voice_id);
     if (it != entries_.end()) {
       return it->second;
     }
+    captured_gen = encoder_generation_;
     speaker_encoder = speaker_encoder_;
     codec_encoder = codec_encoder_;
   }
@@ -849,7 +857,7 @@ std::expected<CachedVoiceEntry, std::string> SpeechVoiceCache::GetOrComputeClone
 
   std::vector<std::int32_t> codec_frames;
   if (codec_encoder) {
-    auto codec_res = codec_encoder(reference_pcm, sample_rate, 8);
+    auto codec_res = codec_encoder(reference_pcm, sample_rate, num_codebooks);
     if (!codec_res) {
       return std::unexpected(codec_res.error());
     }
@@ -865,7 +873,9 @@ std::expected<CachedVoiceEntry, std::string> SpeechVoiceCache::GetOrComputeClone
 
   {
     std::lock_guard lock(mutex_);
-    entries_[voice_id] = entry;
+    if (encoder_generation_ == captured_gen) {
+      entries_[voice_id] = entry;
+    }
   }
   return entry;
 }

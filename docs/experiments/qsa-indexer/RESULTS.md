@@ -132,5 +132,5 @@ Successful jobs were positively waited: `u7a-qsa-baseline-build2`,
 `u7a-qsa-component-diagnostic`. Raw JSONL, source manifests, saved binaries,
 protocol snapshot and build receipts remain outside Git at
 `/home/pmeenan/scratch/u7a-qsa` on Spark A; supervised logs remain in
-`~/.local/share/llmp/jobs`. Local aggregate inputs and final focused log are
-in `/tmp/llmp-u7a-qsa-verification`. Milestone cleanup follows workflow.md.
+`~/.local/share/llmp/jobs`. Local aggregate inputs and final focused logs remain
+outside Git in workstation scratch storage. Milestone cleanup follows workflow.md.

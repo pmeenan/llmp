@@ -29,7 +29,7 @@ and 32-bit element bounds.
 
 ## Prospective Protocol and Verification
 
-- Prospective protocol registered before measurement at `/tmp/protocol-u7a-qsa-attn.md`
+- Prospective protocol registered before measurement
   (SHA-256 `74a856448a0184a8de0b1fb0ad54e119f7c54d3b94640daead14fca25146795f`).
 - Host: `spark-b` (`spark-56f5`, NVIDIA GB10 `sm_121`, driver 580.178.04, CUDA 13.4, AArch64 SDK
   `aarch64-8486b6bf58a61039`).
@@ -44,8 +44,8 @@ and 32-bit element bounds.
 ## Legacy Regression Screen (`spark-b`, GB10)
 
 Identical collector (`benchmarks/qsa_indexer_bench.cc` with `attn` subcommand) built against baseline
-`b42cc03c` (`/tmp/llmp_qsa_indexer_bench_baseline`, SHA-256 `84a800813323d2b7d9a43d83cdcd408b43039f84119b8853ddb5fbde24d09b71`)
-and candidate (`/tmp/llmp_qsa_indexer_bench_candidate`, SHA-256 `041a252a45b3332a16eecb69182c9732d7a2269ca36fb6bf0d9f0d8a4ebb9b23`).
+`b42cc03c` (baseline binary SHA-256 `84a800813323d2b7d9a43d83cdcd408b43039f84119b8853ddb5fbde24d09b71`)
+and candidate (candidate binary SHA-256 `041a252a45b3332a16eecb69182c9732d7a2269ca36fb6bf0d9f0d8a4ebb9b23`).
 Each process runs 4 warmups and 7 timed samples of 16 captured nodes × 32 replays (`u7a-qsa-aba-screen`).
 All 12 triplets across the 4 legacy `d = 256` shapes pass `ratio <= 1.10` (max `1.0307`), bookend drift
 `<= 10%` (max `5.68%`), and bit-exact output SHA-256 parity:

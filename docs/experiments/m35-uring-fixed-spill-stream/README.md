@@ -26,8 +26,7 @@ This spike implements the third bullet of small serving improvements from Flare
 
 ## Prospective protocol
 
-Prospective protocol `/tmp/protocol-m35-uring-fixed-spill-stream.md`
-(SHA-256 `296532da8f535e49c5d7102045206ebb611c24ab73d3c7cf23ec4553debc486f`)
+Prospective protocol (SHA-256 `296532da8f535e49c5d7102045206ebb611c24ab73d3c7cf23ec4553debc486f`)
 governed the implementation and test matrix.
 
 ## Implementation details

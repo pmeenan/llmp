@@ -19,8 +19,10 @@
 #include <utility>
 #include <vector>
 
+#include "chat/media_intake.h"
 #include "runtime/api_server.h"
 #include "runtime/completion_tokens.h"
+#include "runtime/prefix_key.h"
 #include "runtime/serving.h"
 #include "tokenizer/tokenizer.h"
 
@@ -80,6 +82,8 @@ struct ChatPrompt {
   bool may_reason = false;  // ChatRenderOptions::may_reason
   std::shared_ptr<ChatTools> tools;
   std::shared_ptr<ChatOutputMemory> output_charge;
+  std::vector<chat::ValidatedMediaItem> validated_media = {};
+  std::vector<ConditioningInput> media_conditioning = {};
 };
 
 // The context's refusal, for a conversation that cannot fit before it is

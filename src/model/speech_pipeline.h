@@ -133,10 +133,12 @@ class SpeechVoiceCache {
 
   std::expected<CachedVoiceEntry, std::string> GetOrComputeClonedVoice(
       std::span<const float> reference_pcm, std::uint32_t sample_rate,
-      std::string_view reference_text = "", std::uint32_t embedding_dim = 1024);
+      std::string_view reference_text = "", std::uint32_t embedding_dim = 1024,
+      std::uint32_t num_codebooks = 16);
 
  private:
   mutable std::mutex mutex_;
+  std::uint64_t encoder_generation_ = 0;
   SpeakerEncoderFn speaker_encoder_;
   CodecEncoderFn codec_encoder_;
   std::unordered_map<std::string, CachedVoiceEntry> entries_;

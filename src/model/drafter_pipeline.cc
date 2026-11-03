@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "base/json.h"
+#include "base/media.h"
 
 namespace llmp::model {
 namespace {
@@ -93,117 +94,6 @@ inline float DecodeF16(std::uint16_t h) {
     f = (sign << 31U) | ((exp + (127 - 15)) << 23U) | (mant << 13U);
   }
   return std::bit_cast<float>(f);
-}
-
-// Internal tensor record extracted from safetensors header.
-struct SafetensorsTensorHeader {
-  std::string name;
-  std::string dtype;
-  std::vector<std::uint64_t> shape;
-  std::uint64_t data_begin = 0;
-  std::uint64_t data_end = 0;
-
-  std::uint64_t ElementSize() const {
-    if (dtype == "F32" || dtype == "I32" || dtype == "U32") return 4;
-    if (dtype == "F16" || dtype == "BF16" || dtype == "I16" || dtype == "U16") return 2;
-    if (dtype == "I64" || dtype == "U64" || dtype == "F64") return 8;
-    if (dtype == "I8" || dtype == "U8" || dtype == "BOOL" || dtype == "F8_E4M3" ||
-        dtype == "F8_E5M2")
-      return 1;
-    return 1;
-  }
-
-  std::uint64_t TotalBytes() const {
-    std::uint64_t count = 1;
-    for (auto d : shape) count *= d;
-    return count * ElementSize();
-  }
-};
-
-std::expected<std::vector<SafetensorsTensorHeader>, std::string> ReadSafetensorsHeaders(
-    std::string_view safetensors_path) {
-  std::ifstream f(std::string(safetensors_path), std::ios::binary);
-  if (!f.is_open()) {
-    return std::unexpected(std::format("failed to open safetensors file: {}", safetensors_path));
-  }
-
-  std::uint8_t len_bytes[8];
-  f.read(reinterpret_cast<char*>(len_bytes), 8);
-  if (f.gcount() < 8) {
-    return std::unexpected("safetensors file smaller than 8 bytes");
-  }
-
-  std::uint64_t header_len = 0;
-  for (int i = 0; i < 8; ++i) {
-    header_len |= (static_cast<std::uint64_t>(len_bytes[i]) << (i * 8));
-  }
-
-  if (header_len == 0 || header_len > 100ULL * 1024ULL * 1024ULL) {
-    return std::unexpected(std::format("invalid safetensors header length: {} bytes", header_len));
-  }
-
-  std::string header_json(header_len, '\0');
-  f.read(header_json.data(), static_cast<std::streamsize>(header_len));
-  if (static_cast<std::uint64_t>(f.gcount()) < header_len) {
-    return std::unexpected("truncated safetensors header");
-  }
-
-  auto doc = base::json::Parse(header_json);
-  if (!doc) {
-    return std::unexpected(
-        std::format("failed to parse safetensors header JSON: {}", doc.error().ToString()));
-  }
-
-  const auto root = doc->root();
-  if (!root.is_object()) {
-    return std::unexpected("safetensors header root is not a JSON object");
-  }
-
-  std::vector<SafetensorsTensorHeader> tensors;
-  const std::size_t num_members = root.size();
-  tensors.reserve(num_members);
-
-  for (std::size_t i = 0; i < num_members; ++i) {
-    const std::string_view name = root.key(i);
-    if (name == "__metadata__") continue;
-
-    const auto tensor_val = root.member(i);
-    if (!tensor_val.is_object()) continue;
-
-    SafetensorsTensorHeader th{};
-    th.name = std::string(name);
-
-    const auto dtype_val = tensor_val.find("dtype");
-    if (dtype_val && dtype_val->is_string()) {
-      th.dtype = std::string(dtype_val->string());
-    }
-
-    const auto shape_val = tensor_val.find("shape");
-    if (shape_val && shape_val->is_array()) {
-      const std::size_t rank = shape_val->size();
-      th.shape.reserve(rank);
-      for (std::size_t r = 0; r < rank; ++r) {
-        const auto d = shape_val->at(r).int64();
-        if (d && *d >= 0) {
-          th.shape.push_back(static_cast<std::uint64_t>(*d));
-        }
-      }
-    }
-
-    const auto offsets_val = tensor_val.find("data_offsets");
-    if (offsets_val && offsets_val->is_array() && offsets_val->size() >= 2) {
-      const auto b = offsets_val->at(0).int64();
-      const auto e = offsets_val->at(1).int64();
-      if (b && e && *b >= 0 && *e >= *b) {
-        th.data_begin = static_cast<std::uint64_t>(*b);
-        th.data_end = static_cast<std::uint64_t>(*e);
-      }
-    }
-
-    tensors.push_back(std::move(th));
-  }
-
-  return tensors;
 }
 
 // Computes Root Mean Square Layer Normalization: y = (x / rms(x)) * weight.
@@ -473,22 +363,19 @@ std::expected<DrafterConfigInfo, std::string> InspectDrafterConfig(std::string_v
 
 std::expected<DrafterInspectionResult, std::string> InspectDrafterSafetensorsHeader(
     std::string_view safetensors_path, const DrafterConfigInfo& info) {
-  auto tensors_expected = ReadSafetensorsHeaders(safetensors_path);
-  if (!tensors_expected) {
-    return std::unexpected(tensors_expected.error());
+  auto hdr = base::ReadSafetensorsFileHeader(safetensors_path, 100ULL * 1024ULL * 1024ULL);
+  if (!hdr) {
+    return std::unexpected(hdr.error());
   }
 
-  const auto& tensors = *tensors_expected;
+  const auto& tensors = hdr->tensors;
   DrafterInspectionResult result{};
   result.config = info;
   result.safetensors_path = std::string(safetensors_path);
   result.tensor_names.reserve(tensors.size());
 
-  auto FindTensor = [&](std::string_view name) -> const SafetensorsTensorHeader* {
-    for (const auto& th : tensors) {
-      if (th.name == name) return &th;
-    }
-    return nullptr;
+  auto FindTensor = [&](std::string_view name) -> const base::SafetensorsTensorHeader* {
+    return hdr->FindTensor(name);
   };
 
   for (const auto& th : tensors) {
@@ -699,19 +586,78 @@ std::expected<DrafterInspectionResult, std::string> InspectDrafterDirectory(
 std::expected<MaskedEmbeddingCentroidData, std::string> LoadMaskedEmbeddingCentroids(
     std::string_view safetensors_path, std::uint32_t num_centroids, std::uint32_t hidden_size,
     std::uint32_t vocab_size) {
-  auto headers = ReadSafetensorsHeaders(safetensors_path);
-  if (!headers) return std::unexpected(headers.error());
-
-  const SafetensorsTensorHeader* c_hdr = nullptr;
-  const SafetensorsTensorHeader* o_hdr = nullptr;
-
-  for (const auto& th : *headers) {
-    if (th.name == "masked_embedding.centroids.weight") c_hdr = &th;
-    if (th.name == "masked_embedding.token_ordering") o_hdr = &th;
+  if (num_centroids == 0 || hidden_size == 0 || vocab_size == 0 ||
+      vocab_size % num_centroids != 0) {
+    return std::unexpected("invalid centroid dimensions");
   }
+
+  std::size_t total_c_elements = 0;
+  if (__builtin_mul_overflow(static_cast<std::size_t>(num_centroids),
+                             static_cast<std::size_t>(hidden_size), &total_c_elements)) {
+    return std::unexpected("centroid element count overflow");
+  }
+
+  auto hdr = base::ReadSafetensorsFileHeader(safetensors_path, 100ULL * 1024ULL * 1024ULL);
+  if (!hdr) return std::unexpected(hdr.error());
+
+  const base::SafetensorsTensorHeader* c_hdr = hdr->FindTensor("masked_embedding.centroids.weight");
+  const base::SafetensorsTensorHeader* o_hdr = hdr->FindTensor("masked_embedding.token_ordering");
 
   if (!c_hdr || !o_hdr) {
     return std::unexpected("safetensors missing masked_embedding centroids or token_ordering");
+  }
+
+  if (c_hdr->shape.size() != 2 || c_hdr->shape[0] != num_centroids ||
+      c_hdr->shape[1] != hidden_size) {
+    return std::unexpected("masked_embedding.centroids.weight shape mismatch");
+  }
+  if (o_hdr->shape.size() != 1 || o_hdr->shape[0] != vocab_size) {
+    return std::unexpected("masked_embedding.token_ordering shape mismatch");
+  }
+
+  std::uint64_t c_elem_bytes = 0;
+  if (c_hdr->dtype == "BF16" || c_hdr->dtype == "F16") {
+    c_elem_bytes = sizeof(std::uint16_t);
+  } else if (c_hdr->dtype == "F32") {
+    c_elem_bytes = sizeof(float);
+  } else {
+    return std::unexpected(std::format("unsupported centroid dtype: {}", c_hdr->dtype));
+  }
+
+  std::uint64_t o_elem_bytes = 0;
+  if (o_hdr->dtype == "I64") {
+    o_elem_bytes = sizeof(std::int64_t);
+  } else if (o_hdr->dtype == "I32") {
+    o_elem_bytes = sizeof(std::int32_t);
+  } else {
+    return std::unexpected(std::format("unsupported token_ordering dtype: {}", o_hdr->dtype));
+  }
+
+  std::uint64_t expected_c_bytes = 0;
+  if (__builtin_mul_overflow(static_cast<std::uint64_t>(total_c_elements), c_elem_bytes,
+                             &expected_c_bytes)) {
+    return std::unexpected("centroid byte size overflow");
+  }
+  std::uint64_t expected_o_bytes = 0;
+  if (__builtin_mul_overflow(static_cast<std::uint64_t>(vocab_size), o_elem_bytes,
+                             &expected_o_bytes)) {
+    return std::unexpected("token_ordering byte size overflow");
+  }
+
+  if (c_hdr->data_end < c_hdr->data_begin ||
+      c_hdr->data_end - c_hdr->data_begin != expected_c_bytes) {
+    return std::unexpected("centroid data_offsets length mismatch");
+  }
+  if (o_hdr->data_end < o_hdr->data_begin ||
+      o_hdr->data_end - o_hdr->data_begin != expected_o_bytes) {
+    return std::unexpected("token_ordering data_offsets length mismatch");
+  }
+
+  const std::uint64_t base_offset = hdr->data_base;
+  const std::uint64_t file_size = hdr->file_size;
+  if (base_offset > file_size || c_hdr->data_end > file_size - base_offset ||
+      o_hdr->data_end > file_size - base_offset) {
+    return std::unexpected("centroid or token_ordering offsets exceed safetensors file size");
   }
 
   std::ifstream f(std::string(safetensors_path), std::ios::binary);
@@ -719,58 +665,69 @@ std::expected<MaskedEmbeddingCentroidData, std::string> LoadMaskedEmbeddingCentr
     return std::unexpected("failed to open safetensors file");
   }
 
-  std::uint8_t len_bytes[8];
-  f.read(reinterpret_cast<char*>(len_bytes), 8);
-  std::uint64_t header_len = 0;
-  for (int i = 0; i < 8; ++i) {
-    header_len |= (static_cast<std::uint64_t>(len_bytes[i]) << (i * 8));
-  }
-  const std::uint64_t base_offset = 8 + header_len;
-
   MaskedEmbeddingCentroidData data{};
   data.num_centroids = num_centroids;
   data.hidden_size = hidden_size;
   data.vocab_size = vocab_size;
-
-  const std::size_t total_c_elements = static_cast<std::size_t>(num_centroids) * hidden_size;
   data.centroids.resize(total_c_elements);
 
   f.seekg(static_cast<std::streamoff>(base_offset + c_hdr->data_begin));
+  if (!f.good()) {
+    return std::unexpected("failed to seek to centroids tensor");
+  }
   if (c_hdr->dtype == "BF16") {
     std::vector<std::uint16_t> raw(total_c_elements);
-    f.read(reinterpret_cast<char*>(raw.data()),
-           static_cast<std::streamsize>(total_c_elements * sizeof(std::uint16_t)));
+    f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(expected_c_bytes));
+    if (static_cast<std::uint64_t>(f.gcount()) != expected_c_bytes) {
+      return std::unexpected("failed to read centroids tensor");
+    }
     for (std::size_t i = 0; i < total_c_elements; ++i) {
       data.centroids[i] = DecodeBf16(raw[i]);
     }
   } else if (c_hdr->dtype == "F16") {
     std::vector<std::uint16_t> raw(total_c_elements);
-    f.read(reinterpret_cast<char*>(raw.data()),
-           static_cast<std::streamsize>(total_c_elements * sizeof(std::uint16_t)));
+    f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(expected_c_bytes));
+    if (static_cast<std::uint64_t>(f.gcount()) != expected_c_bytes) {
+      return std::unexpected("failed to read centroids tensor");
+    }
     for (std::size_t i = 0; i < total_c_elements; ++i) {
       data.centroids[i] = DecodeF16(raw[i]);
     }
-  } else if (c_hdr->dtype == "F32") {
-    f.read(reinterpret_cast<char*>(data.centroids.data()),
-           static_cast<std::streamsize>(total_c_elements * sizeof(float)));
   } else {
-    return std::unexpected(std::format("unsupported centroid dtype: {}", c_hdr->dtype));
+    f.read(reinterpret_cast<char*>(data.centroids.data()),
+           static_cast<std::streamsize>(expected_c_bytes));
+    if (static_cast<std::uint64_t>(f.gcount()) != expected_c_bytes) {
+      return std::unexpected("failed to read centroids tensor");
+    }
   }
 
   data.token_ordering.resize(vocab_size);
   f.seekg(static_cast<std::streamoff>(base_offset + o_hdr->data_begin));
+  if (!f.good()) {
+    return std::unexpected("failed to seek to token_ordering tensor");
+  }
   if (o_hdr->dtype == "I64") {
     f.read(reinterpret_cast<char*>(data.token_ordering.data()),
-           static_cast<std::streamsize>(vocab_size * sizeof(std::int64_t)));
-  } else if (o_hdr->dtype == "I32") {
+           static_cast<std::streamsize>(expected_o_bytes));
+    if (static_cast<std::uint64_t>(f.gcount()) != expected_o_bytes) {
+      return std::unexpected("failed to read token_ordering tensor");
+    }
+  } else {
     std::vector<std::int32_t> raw32(vocab_size);
-    f.read(reinterpret_cast<char*>(raw32.data()),
-           static_cast<std::streamsize>(vocab_size * sizeof(std::int32_t)));
+    f.read(reinterpret_cast<char*>(raw32.data()), static_cast<std::streamsize>(expected_o_bytes));
+    if (static_cast<std::uint64_t>(f.gcount()) != expected_o_bytes) {
+      return std::unexpected("failed to read token_ordering tensor");
+    }
     for (std::size_t i = 0; i < vocab_size; ++i) {
       data.token_ordering[i] = raw32[i];
     }
-  } else {
-    return std::unexpected(std::format("unsupported token_ordering dtype: {}", o_hdr->dtype));
+  }
+
+  for (std::size_t i = 0; i < vocab_size; ++i) {
+    if (data.token_ordering[i] < 0 ||
+        data.token_ordering[i] >= static_cast<std::int64_t>(vocab_size)) {
+      return std::unexpected("token_ordering entry out of vocab bounds");
+    }
   }
 
   return data;

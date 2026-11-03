@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "base/json.h"
+#include "base/media.h"
 
 namespace llmp::model {
 namespace {
@@ -499,26 +500,11 @@ std::expected<bool, std::string> InspectVisionCheckpoint(const std::filesystem::
   // Check *.safetensors headers
   for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
     if (entry.is_regular_file(ec) && entry.path().extension() == ".safetensors") {
-      std::ifstream sf(entry.path(), std::ios::binary);
-      if (sf.is_open()) {
-        std::uint64_t hl = 0;
-        sf.read(reinterpret_cast<char*>(&hl), sizeof(hl));
-        if (sf.gcount() == sizeof(hl) && hl > 0 && hl < (std::size_t{64} << 20U)) {
-          std::string hstr(hl, '\0');
-          sf.read(hstr.data(), static_cast<std::streamsize>(hl));
-          if (static_cast<std::uint64_t>(sf.gcount()) == hl) {
-            if (auto doc = base::json::Parse(hstr); doc.has_value()) {
-              const auto root = doc->root();
-              if (root.is_object()) {
-                for (std::size_t i = 0; i < root.size(); ++i) {
-                  const auto key = root.key(i);
-                  if (key.contains("visual") || key.contains("vision") ||
-                      key.contains("embed_vision")) {
-                    return true;
-                  }
-                }
-              }
-            }
+      if (auto st = base::ReadSafetensorsFileHeader(entry.path().string()); st.has_value()) {
+        for (const auto& th : st->tensors) {
+          if (th.name.contains("visual") || th.name.contains("vision") ||
+              th.name.contains("embed_vision")) {
+            return true;
           }
         }
       }

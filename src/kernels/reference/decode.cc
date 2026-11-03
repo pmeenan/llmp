@@ -233,6 +233,19 @@ std::expected<void, DecodeError> DecodeRow(const TensorFormat& f, const Parts& p
       return {};
     }
     case Layout::kGgmlBlocks: {
+      if (f.encoding == Encoding::kPq2_0) {
+        const std::uint64_t row_bytes = k / 128 * 34;
+        const Bytes row = p.data.subspan(r * row_bytes, row_bytes);
+        for (std::uint64_t b = 0; b < k / 128; ++b) {
+          const Bytes x = row.subspan(b * 34, 34);
+          const float d = F16ToF32(Load<std::uint16_t>(x, 0));
+          for (std::uint64_t j = 0; j < 128; ++j) {
+            const std::uint8_t q = (U8(x, 2 + (j / 4)) >> ((j % 4) * 2)) & 0x03U;
+            y[(b * 128) + j] = (static_cast<float>(q) - 1.0f) * d;
+          }
+        }
+        return {};
+      }
       const format::GgmlBlock& g = *info.ggml;
       const std::uint64_t row_bytes = k / g.block_elements * g.block_bytes;
       const Bytes row = p.data.subspan(r * row_bytes, row_bytes);
@@ -506,7 +519,7 @@ bool CanDecodeOnCpu(const format::TensorFormat& format) {
     }
     case Layout::kGgmlBlocks: {
       if (format.encoding == Encoding::kMxfp4 || format.encoding == Encoding::kQ8_1 ||
-          format.encoding == Encoding::kQ8_K) {
+          format.encoding == Encoding::kQ8_K || format.encoding == Encoding::kPq2_0) {
         return true;
       }
       const format::EncodingInfo& info = format::Info(format.encoding);
@@ -618,6 +631,32 @@ std::expected<void, DecodeError> EncodeRows(const format::TensorFormat& format,
         std::memcpy(out.data() + (2 * i), &v, 2);
       }
       return {};
+    case Encoding::kPq2_0: {
+      const std::size_t nb = rows.size() / 128;
+      for (std::size_t b = 0; b < nb; ++b) {
+        const float* x = rows.data() + (b * 128);
+        std::byte* y = out.data() + (b * 34);
+        float amax = 0.0f;
+        for (std::size_t j = 0; j < 128; ++j) {
+          const float a = std::fabs(x[j]);
+          if (a > amax) amax = a;
+        }
+        const float d = amax;
+        const float id = d > 0.0f ? 1.0f / d : 0.0f;
+        const std::uint16_t d_f16 = F32ToF16(d);
+        std::memcpy(y, &d_f16, 2);
+        std::memset(y + 2, 0, 32);
+        for (std::size_t j = 0; j < 128; ++j) {
+          int q = static_cast<int>(std::round(x[j] * id)) + 1;
+          if (q < 0) q = 0;
+          if (q > 3) q = 3;
+          const std::size_t byte_index = j / 4;
+          const std::size_t bit_offset = (j % 4) * 2;
+          y[2 + byte_index] |= static_cast<std::byte>(static_cast<std::uint8_t>(q) << bit_offset);
+        }
+      }
+      return {};
+    }
     default:
       break;
   }

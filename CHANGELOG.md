@@ -24,6 +24,10 @@ The entries below record each change; the record of the milestone is
 
 ### Added
 
+- EXL3 grouped routed MoE (`ir::Op::kMatMulId`) GPU execution path, general `exl3.reconstruct_cublas` tuning across codebooks and rates, and unified half-bit validation
+  (`src/kernels/exl3/validate.{h,cc}`, `src/kernels/exl3/pointer_table.{h,cu}`, `src/kernels/exl3/launch.{h,cc}`, `src/kernels/exl3/implementations.{h,cc}`, `src/kernels/exl3/tuning.cc`, `src/kernels/exl3/selected_source.cc`, `src/kernels/ggml/lower.cc`, `tests/unit/component_runner_qwen2_exl3_gpu_test.cc`):
+  added `RoutedLinearOperands`, `CheckRoutedGemm`, `LaunchPrepareRoutedLinear`, `LaunchContext::RoutedGemm`, `exl3.device.moe.matmul_id`, and `exl3.device.moe.matmul_id.f32_input` executing `ir::Op::kMatMulId` on 3D `[K, N, E]` `kExl3Trellis` expert weights on GPU over device-prepared pointer tables and cooperative `exl3_mgemm_kernel` launches without host syncs or cross-expert atomics; extended `Lowering::MakeParts` and `Lowering::Bind` in `src/kernels/ggml/lower.cc` to lower 3D and pitched `kExl3Trellis` expert parts; qualified `exl3.reconstruct_cublas` tuning facts (`E5`) across `kMcg`, `k3Inst`, and `kMul1` and all valid integer/half-bit rates; unified `half_bit` validation (`E4`, `1 <= k_bits <= 7` and `RateCompiled` / `GemvRateCompiled`) across `validate.cc` and `implementations.cc`; and verified GPU numerical agreement against `reference::DecodeRows` and throughput in `ComponentRunnerExl3Gpu.Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThroughput`, completing Spike 58 ([evidence](docs/experiments/m35-exl3-row-invariant-and-grouped-moe/README.md)).
+
 - M3.5 closeout review remediation (`C1`–`C9`) across shared-prefix restoration, EXL3 fractional-bit dispatch, Mamba2 SSD recurrence, mixed speculative wave fallback, PyTorch ZIP/pickle parser safety, MiMo-V2.6-Flash mapping, MoE bias gather, MLA YaRN scaling and latent cache strategy, funded media HTTP parsing, voice cloning validation, production `NodeBackend` route/speculative/cohort/multimodal wiring, and qualification test guarantees
   (`src/chat/`, `src/cli/`, `src/components/`, `src/engine/`, `src/execution/`, `src/import/`, `src/ir/`, `src/kernels/exl3/`, `src/kernels/ggml/`, `src/kernels/reference/`, `src/model/`, `src/runtime/`, `src/spec/`, `tests/unit/`, `docs/model-support.md`, `docs/plan.md`, `docs/m35-record.md`).
 
@@ -90,8 +94,8 @@ The entries below record each change; the record of the milestone is
   GLM-4.7-Flash, GLM-5.3-Flash, and Kimi Linear; added `attention.kda` v1 supporting separate `q`, `k`, `v` projections and causal
   convolutions, low-rank decay projections (`f_a -> f_b` with optional `gate_lower_bound` clamping), low-rank output gating (`g_a -> g_b`),
   and recurrent `GatedDeltaNet` state with verify/commit for Kimi Linear and GLM-5.3-Flash; and added `attention.mamba2` v1 supporting
-  fused `in_proj` (`z, xbc, dt`), causal convolution with optional bias, `GatedDeltaNet` SSD lowering over `[state_size, head_dim, heads, 1]`
-  state, skip connection `d`, and gated RMSNorm for Nemotron 3 Super and Nemotron 3.5 Lightning, verified on x86_64 and `spark-b`,
+  fused `in_proj` (`z, xbc, dt`), causal convolution with optional bias, native `FusedKind::kSsmScan` SSD recurrence over `[state_size, head_dim, heads, 1]`
+  state, skip connection `d`, and grouped gated RMSNorm (`RMSNorm_grouped(y * silu(z)) * w`) for Nemotron 3 Super and Nemotron 3.5 Lightning, verified on x86_64 and `spark-b`,
   completing Spike 40 ([evidence](docs/experiments/m35-mla-kda-and-mamba2-components/README.md)).
 
 - Symmetric `compressed-tensors` `pack-quantized` import (`"symmetric": true`, synthesized midpoint zeros, `.weight_shape` and `.weight_g_idx` companions), GPTQ on-disk static `g_idx` verification, and safe non-executing PyTorch `.pth`/`.pt` ZIP and restricted-pickle reader

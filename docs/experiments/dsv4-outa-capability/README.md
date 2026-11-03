@@ -35,8 +35,7 @@ This U7a slice generalizes the fused DeepSeek output-A stage (`llmp.dsv4.outa`) 
 
 ## Verification
 
-- **Prospective Protocol:** Registered before implementation at `/tmp/protocol-u7a-outa.md`
-  (SHA-256 `77a3ae84d4122a0a810fefed2e38ad86bcdcf46bca9d77744b74557618030204`).
+- **Prospective Protocol:** Registered before implementation (SHA-256 `77a3ae84d4122a0a810fefed2e38ad86bcdcf46bca9d77744b74557618030204`).
 - **Target Host:** `spark-b` (`spark-2959`, NVIDIA GB10 `sm_121`, driver 580.178.04, CUDA 13.4, AArch64 SDK `aarch64-8486b6bf58a61039`).
 - **Verification Suites:**
   - `ir_test`: `InverseRopeGroupedMatMulDecomposesMultipartRowAddressableWeights` (NVFP4 split format decomposes into grouped product without `b.Cont`).

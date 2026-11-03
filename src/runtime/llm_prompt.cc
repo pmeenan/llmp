@@ -325,6 +325,7 @@ Status Llm::PromptSession::CompleteChunk(std::uint32_t rows, double wall_seconds
     return Fail(std::move(error));
   }
   branch_.history_.insert(branch_.history_.end(), tokens_.begin() + at, tokens_.begin() + end);
+  branch_.caller_scope_ = caller_scope_;
   branch_.history_used_ = Clock::now();
   run_.end = end;
   ++run_.chunks;

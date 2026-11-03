@@ -308,6 +308,8 @@ class SlotLifecycle {
   // the slot is active, usable and settled (no verify pending or owed).
   std::expected<std::vector<Range>, std::string> CheckpointRanges(std::uint32_t slot,
                                                                   std::uint32_t positions) const;
+  std::expected<std::vector<Range>, std::string> MutableCheckpointRanges(
+      std::uint32_t slot, std::uint32_t positions) const;
   // A restored footprint: whole extents of the stages' layouts in
   // (stage, offset) order, covering what `positions` positions read, empty
   // at none.
@@ -321,7 +323,7 @@ class SlotLifecycle {
   // checkpoint holds was copied in, in order).
   Status PrepareRestore(std::uint32_t slot, std::uint32_t positions,
                         std::span<const Range> footprint, std::string_view source_layout,
-                        bool full_footprint = false);
+                        bool full_footprint = false, bool mutable_ranges = false);
   Status CompleteRestore(std::uint32_t slot, std::uint32_t positions);
   // Packed copies between the slot's state and pinned host memory: to the
   // host outside a restore, to the device only within one; refused while a

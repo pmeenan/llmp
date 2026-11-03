@@ -1135,7 +1135,13 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
           const auto cell = static_cast<std::int64_t>(cp[c]);
           bool seen = cell >= 0 && cell <= pos;
           if (p.kind == ir::MaskKind::kWindow) {
-            seen = seen && pos - cell < static_cast<std::int64_t>(p.window);
+            if (p.chunked) {
+              seen = seen && pos >= 0 &&
+                     (static_cast<std::uint64_t>(pos) / p.window) ==
+                         (static_cast<std::uint64_t>(cell) / p.window);
+            } else {
+              seen = seen && pos - cell < static_cast<std::int64_t>(p.window);
+            }
           } else if (p.kind == ir::MaskKind::kBlock) {
             const auto block = static_cast<std::int64_t>(p.block);
             seen = cell >= 0 && pos >= 0 && cell < ((pos / block) + 1) * block;

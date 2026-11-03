@@ -170,10 +170,11 @@ std::vector<execution::TunedShape> ReconstructionTuning(std::uint32_t arch) {
   for (const auto& p : kPins) {
     // A slice is not a tunable full matrix. All slices, their full output
     // pitch and their output encoding must have pins before publishing it.
-    if (!ReconstructionAlgorithms(llmp::format::Codebook::kMcg, arch, p.m, p.k, p.ldc, p.output))
+    if (!ReconstructionAlgorithms(format::Codebook::kMcg, arch, p.m, p.k, p.ldc, p.output))
       continue;
     const execution::TunedShape shape{
-        .implementation = p.m >= 1024 ? "exl3.linear.reconstruct_fused" : "exl3.linear.reconstruct",
+        .implementation =
+            p.m >= 1024 ? "exl3.linear.reconstruct_fused" : "exl3.linear.reconstruct",
         .rows = static_cast<std::uint64_t>(p.m),
         .k = static_cast<std::uint64_t>(p.k),
         .n = static_cast<std::uint64_t>(p.ldc),

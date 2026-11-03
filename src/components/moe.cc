@@ -695,7 +695,14 @@ constexpr std::array kExpertRoles{
     RoleSplit{.role = kExpertScale, .dim = 0},     RoleSplit{.role = kGateScale, .dim = 0},
     RoleSplit{.role = kUpScale, .dim = 0},         RoleSplit{.role = kDownScale, .dim = 0},
     RoleSplit{.role = kGateExpertsBias, .dim = 1}, RoleSplit{.role = kUpExpertsBias, .dim = 1},
-    RoleSplit{.role = kDownExpertsBias, .dim = 1}};
+    RoleSplit{.role = kDownExpertsBias, .dim = 1}, RoleSplit{.role = kNorm, .dim = 0xFF},
+    RoleSplit{.role = kGate, .dim = 0xFF},         RoleSplit{.role = kUp, .dim = 0xFF},
+    RoleSplit{.role = kDown, .dim = 0xFF},         RoleSplit{.role = kDensePostNorm, .dim = 0xFF},
+    RoleSplit{.role = kRouter, .dim = 0xFF},       RoleSplit{.role = kRouterScale, .dim = 0xFF},
+    RoleSplit{.role = kRoutedNorm, .dim = 0xFF},   RoleSplit{.role = kRoutedPostNorm, .dim = 0xFF},
+    RoleSplit{.role = kPostNorm, .dim = 0xFF},     RoleSplit{.role = kSharedGate, .dim = 0xFF},
+    RoleSplit{.role = kRouterBias, .dim = 0xFF},   RoleSplit{.role = kLatentIn, .dim = 0xFF},
+    RoleSplit{.role = kLatentOut, .dim = 0xFF}};
 constexpr std::array kSplits{SplitOption{
     .kind = SplitKind::kExperts,
     .collective = ir::Op::kAllReduce,

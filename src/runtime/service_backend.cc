@@ -25,17 +25,36 @@ api::CooperativeBackend* NodeBackend::cooperative() { return this; }
 std::vector<api::ModelInfo> NodeBackend::Models() const {
   std::vector<api::ModelInfo> models;
   for (const config::ModelEntry& entry : config_.models) {
-    if (entry.composition) {
-      models.push_back({.name = entry.name, .chat = false, .context = 0, .render_bytes = 0});
-      continue;
-    }
     Served* m = server_.Find(entry.name);
     if (m != nullptr && m->llm()) {
       const auto& l = static_cast<Llm&>(*m);
       models.push_back({.name = entry.name,
                         .chat = true,
                         .context = l.usable_context(),
-                        .render_bytes = l.render_bytes()});
+                        .render_bytes = l.render_bytes(),
+                        .image = false,
+                        .audio = static_cast<bool>(m->speech_synthesizer()) ||
+                                 static_cast<bool>(m->audio_transcriber()),
+                        .speech = static_cast<bool>(m->speech_synthesizer()),
+                        .transcription = static_cast<bool>(m->audio_transcriber()),
+                        .video = static_cast<bool>(m->video_generator())});
+      continue;
+    }
+    const bool is_image = m != nullptr ? (dynamic_cast<const Image*>(m) != nullptr)
+                                       : static_cast<bool>(entry.composition);
+    const bool is_speech = m != nullptr && static_cast<bool>(m->speech_synthesizer());
+    const bool is_transcribe = m != nullptr && static_cast<bool>(m->audio_transcriber());
+    const bool is_video = m != nullptr && static_cast<bool>(m->video_generator());
+    if (m != nullptr || entry.composition) {
+      models.push_back({.name = entry.name,
+                        .chat = false,
+                        .context = 0,
+                        .render_bytes = 0,
+                        .image = is_image && !is_speech && !is_transcribe && !is_video,
+                        .audio = is_speech || is_transcribe,
+                        .speech = is_speech,
+                        .transcription = is_transcribe,
+                        .video = is_video});
     }
   }
   return models;
@@ -514,51 +533,243 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
   }
   auto& llm = static_cast<Llm&>(*m);
-
-  auto rendered = api::RenderSystemOnePrompt(request);
-  const std::string& prompt_text = rendered.text;
-
-  std::vector<std::int32_t> tokens;
-  const tokenizer::EncodeOptions encoding{.special = tokenizer::SpecialTokens::kParse,
-                                          .add_bos_eos = false,
-                                          .max_bytes = prompt_text.size(),
-                                          .max_tokens = llm.usable_context()};
-  if (auto reserved = llm.tokenizer().ReserveOutput(prompt_text, encoding, tokens, 1); !reserved) {
-    return std::unexpected(
-        Failure(400, "the decision prompt cannot be tokenized", "invalid_prompt"));
-  }
-  auto encoded = llm.tokenizer().Encode(prompt_text, encoding, tokens);
-  if (!encoded && encoded.error().rule == tokenizer::Rule::kOutputTooLarge) {
+  const auto* clef = llm.clef_decision_head();
+  const bool native_decision_pipeline =
+      (clef == nullptr || !clef->extract_hidden_states) &&
+      llm.settings().pipeline == spec::PipelineKind::kDecision;
+  if ((clef == nullptr || !clef->extract_hidden_states) && !native_decision_pipeline) {
     return std::unexpected(
         Failure(400,
-                std::format("the prompt is longer than the model's context of {} tokens",
-                            llm.usable_context()),
-                "context_length_exceeded", "state"));
+                std::format("model '{}' is an ordinary language model without a configured Clef "
+                            "joint decision head",
+                            request.model),
+                "invalid_model_type", "model"));
   }
-  if (!encoded) {
-    return std::unexpected(
-        Failure(400, "the decision prompt cannot be tokenized", "invalid_prompt"));
-  }
-  if (tokens.size() > llm.usable_context()) {
-    return std::unexpected(
-        Failure(400,
-                std::format("the prompt is longer than the model's context of {} tokens",
-                            llm.usable_context()),
-                "context_length_exceeded", "state"));
-  }
-  if (tokens.empty()) {
-    if (auto bos = llm.tokenizer().bos()) {
-      tokens.push_back(*bos);
+  const std::size_t decision_vocab_size =
+      (clef != nullptr && clef->vocab_size > 0) ? clef->vocab_size : llm.tokenizer().size();
+
+  std::uint64_t prep_spec_bytes =
+      request.questions.size() *
+      (sizeof(model::ClefQuestionSpec) + sizeof(model::ClefEncodedQuestion));
+  std::uint64_t max_temp_str_bytes = 512;
+  for (const auto& q : request.questions) {
+    const std::uint64_t instr_bytes =
+        (q.prompt.empty() && (!q.instructions || q.instructions->empty()))
+            ? q.id.size()
+            : (q.prompt.size() + (q.instructions ? q.instructions->size() + 1 : 0));
+    // Fund spec.question_id, encoded_questions.question_id, and spec.instructions.
+    prep_spec_bytes += 2 * q.id.size() + instr_bytes + 64;
+    // Fund temporary field_hdr string formatted inside EncodeClefRecord.
+    max_temp_str_bytes = std::max<std::uint64_t>(max_temp_str_bytes, q.id.size() + 128);
+    if (q.type == api::SystemOneQuestionType::kNoul) {
+      prep_spec_bytes +=
+          2 * (sizeof(std::pair<std::string, std::string>) + sizeof(std::string) + 64) +
+          2 * (q.criteria ? q.criteria->size() : 0) +
+          2 * (q.false_criteria ? q.false_criteria->size() : 0);
+      if (q.criteria) {
+        max_temp_str_bytes =
+            std::max<std::uint64_t>(max_temp_str_bytes, 2 * q.criteria->size() + 128);
+      }
+      if (q.false_criteria) {
+        max_temp_str_bytes =
+            std::max<std::uint64_t>(max_temp_str_bytes, 2 * q.false_criteria->size() + 128);
+      }
     } else {
-      tokens.push_back(0);
+      prep_spec_bytes +=
+          q.options.size() *
+          (sizeof(std::pair<std::string, std::string>) +
+           sizeof(std::pair<std::string_view, std::string_view>) +
+           sizeof(std::pair<std::uint32_t, std::uint32_t>) + sizeof(std::string));
+      for (std::size_t i = 0; i < q.options.size(); ++i) {
+        const std::string& opt = q.options[i];
+        const std::size_t desc_len =
+            i < q.option_descriptions.size() ? q.option_descriptions[i].size() : opt.size();
+        prep_spec_bytes += 2 * opt.size() + desc_len + 64;
+        max_temp_str_bytes =
+            std::max<std::uint64_t>(max_temp_str_bytes, 2 * opt.size() + 2 * desc_len + 128);
+      }
     }
   }
+  prep_spec_bytes += max_temp_str_bytes;
+  const std::uint64_t usable_ctx = llm.usable_context();
+  const std::uint64_t prep_token_bytes = 2 * usable_ctx * sizeof(std::int32_t);
+  const std::uint64_t prep_bytes = prep_spec_bytes + prep_token_bytes;
+  MemoryCharge prep_charge;
+  if (!prep_charge.Add(*memory_, prep_bytes)) {
+    return std::unexpected(
+        api::MemoryRefusal(*memory_, prep_bytes, "decision prompt preparation"));
+  }
 
-  auto held_tokens = api::PromptTokens::Hold(std::move(tokens), *memory_);
+  std::vector<model::ClefQuestionSpec> clef_questions;
+  clef_questions.reserve(request.questions.size());
+  for (const auto& q : request.questions) {
+    model::ClefQuestionSpec spec;
+    spec.question_id = q.id;
+    std::string instr;
+    const bool has_extra_instr = q.instructions && !q.instructions->empty();
+    if (!q.prompt.empty() && has_extra_instr) {
+      instr.reserve(q.prompt.size() + 1 + q.instructions->size());
+      instr.append(q.prompt);
+      instr.push_back('\n');
+      instr.append(*q.instructions);
+    } else if (!q.prompt.empty()) {
+      instr = q.prompt;
+    } else if (has_extra_instr) {
+      instr = *q.instructions;
+    }
+    spec.instructions = std::move(instr);
+
+    if (q.type == api::SystemOneQuestionType::kNoul) {
+      spec.type = model::ClefQuestionType::kNoul;
+      const std::optional<std::string_view> true_crit =
+          (q.criteria && !q.criteria->empty()) ? std::optional<std::string_view>(*q.criteria)
+                                               : std::nullopt;
+      const std::optional<std::string_view> false_crit =
+          (q.false_criteria && !q.false_criteria->empty())
+              ? std::optional<std::string_view>(*q.false_criteria)
+              : std::nullopt;
+      spec.options = model::BuildClefNoulOptions(true_crit, false_crit);
+    } else if (q.type == api::SystemOneQuestionType::kChoice) {
+      spec.type = model::ClefQuestionType::kChoice;
+      std::vector<std::pair<std::string_view, std::string_view>> pairs;
+      pairs.reserve(q.options.size());
+      for (std::size_t i = 0; i < q.options.size(); ++i) {
+        const std::string_view opt_id = q.options[i];
+        const std::string_view opt_desc =
+            (i < q.option_descriptions.size() && !q.option_descriptions[i].empty())
+                ? std::string_view(q.option_descriptions[i])
+                : opt_id;
+        pairs.emplace_back(opt_id, opt_desc);
+      }
+      spec.options = model::BuildClefChoiceOptions(pairs);
+    } else {
+      spec.type = model::ClefQuestionType::kScore;
+      std::vector<std::string_view> crits;
+      crits.reserve(q.options.size());
+      for (const std::string& opt : q.options) {
+        crits.push_back(opt);
+      }
+      spec.options = model::BuildClefScoreOptions(crits);
+    }
+    clef_questions.push_back(std::move(spec));
+  }
+
+  bool tokenize_failed = false;
+  bool context_exceeded = false;
+  std::uint64_t cumulative_tokens = 0;
+  std::optional<api::Error> tokenize_memory_error;
+  const model::ClefTokenizeFn tokenize_fn =
+      [&](std::string_view text) -> std::vector<std::int32_t> {
+    std::vector<std::int32_t> toks;
+    if (text.empty() || tokenize_failed || context_exceeded || tokenize_memory_error.has_value()) {
+      return toks;
+    }
+    const std::uint64_t work_bytes =
+        llm.tokenizer().WorkingBytes(text.size()) +
+        std::min<std::uint64_t>(llm.tokenizer().OutputTokensBound(text.size()), usable_ctx) *
+            sizeof(std::int32_t);
+    MemoryCharge tok_charge;
+    if (!tok_charge.Add(*memory_, work_bytes)) {
+      tokenize_memory_error = api::MemoryRefusal(
+          *memory_, prep_charge.bytes() + work_bytes, "decision prompt tokenization");
+      return {};
+    }
+    const tokenizer::EncodeOptions enc{.special = tokenizer::SpecialTokens::kParse,
+                                       .add_bos_eos = false,
+                                       .max_bytes = text.size(),
+                                       .max_tokens = llm.usable_context()};
+    auto reserved = llm.tokenizer().ReserveOutput(text, enc, toks, 1);
+    if (!reserved) {
+      if (reserved.error().rule == tokenizer::Rule::kOutputTooLarge) {
+        context_exceeded = true;
+      } else {
+        tokenize_failed = true;
+      }
+      return {};
+    }
+    auto encoded = llm.tokenizer().Encode(text, enc, toks);
+    if (!encoded) {
+      if (encoded.error().rule == tokenizer::Rule::kOutputTooLarge) {
+        context_exceeded = true;
+      } else {
+        tokenize_failed = true;
+      }
+      return {};
+    }
+    if (toks.size() > 2 * usable_ctx || cumulative_tokens > 2 * usable_ctx - toks.size()) {
+      context_exceeded = true;
+      return {};
+    }
+    cumulative_tokens += toks.size();
+    for (std::int32_t tid : toks) {
+      if (tid < 0 || static_cast<std::size_t>(tid) >= decision_vocab_size) {
+        tokenize_failed = true;
+        return {};
+      }
+    }
+    if (toks.capacity() > toks.size()) {
+      std::vector<std::int32_t> exact(toks.begin(), toks.end());
+      toks.swap(exact);
+    }
+    return toks;
+  };
+
+  auto encoded_record =
+      model::EncodeClefRecord(tokenize_fn, "request", request.state, clef_questions,
+                              /*num_images=*/0, /*num_videos=*/0, llm.usable_context());
+  std::vector<model::ClefQuestionSpec>().swap(clef_questions);
+  if (tokenize_memory_error.has_value()) {
+    return std::unexpected(*tokenize_memory_error);
+  }
+  if (context_exceeded) {
+    return std::unexpected(
+        Failure(400,
+                std::format("the prompt is longer than the model's context of {} tokens",
+                            llm.usable_context()),
+                "context_length_exceeded", "state"));
+  }
+  if (tokenize_failed) {
+    return std::unexpected(
+        Failure(400, "the decision prompt or options cannot be tokenized into vocabulary IDs",
+                "invalid_prompt"));
+  }
+  if (!encoded_record) {
+    if (encoded_record.error().find("exceeds max_length") != std::string::npos) {
+      return std::unexpected(
+          Failure(400,
+                  std::format("the prompt is longer than the model's context of {} tokens",
+                              llm.usable_context()),
+                  "context_length_exceeded", "state"));
+    }
+    return std::unexpected(
+        Failure(400, "the decision prompt could not be encoded: " + encoded_record.error(),
+                "invalid_prompt"));
+  }
+
+  std::uint64_t retained_record_bytes =
+      sizeof(model::ClefEncodedRecord) +
+      encoded_record->questions.capacity() * sizeof(model::ClefEncodedQuestion);
+  for (const auto& eq : encoded_record->questions) {
+    retained_record_bytes +=
+        eq.question_id.capacity() +
+        eq.option_spans.capacity() * sizeof(std::pair<std::uint32_t, std::uint32_t>) +
+        eq.option_ids.capacity() * sizeof(std::string);
+    for (const auto& oid : eq.option_ids) {
+      retained_record_bytes += oid.capacity();
+    }
+  }
+  const auto seq_len = static_cast<std::uint32_t>(encoded_record->input_ids.size());
+  prep_charge.Reset();
+  MemoryCharge record_charge;
+  if (!record_charge.Add(*memory_, retained_record_bytes)) {
+    return std::unexpected(
+        api::MemoryRefusal(*memory_, retained_record_bytes, "encoded decision record"));
+  }
+  auto held_tokens =
+      api::PromptTokens::Hold(std::move(encoded_record->input_ids), *memory_);
   if (!held_tokens) {
     return std::unexpected(held_tokens.error());
   }
-  const auto& token_span = (*held_tokens)->values();
 
   std::uint64_t swap_bytes = 0;
   if (server_.resident() != m) {
@@ -568,7 +779,7 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
     }
   }
   Floors floors = llm.floors();
-  if (!exchange.Admit({.prompt_tokens = static_cast<std::uint32_t>(token_span.size()),
+  if (!exchange.Admit({.prompt_tokens = seq_len,
                        .max_tokens = 0,
                        .swap_bytes = swap_bytes,
                        .floors = floors})) {
@@ -584,16 +795,108 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
     return api::SystemOneResult{.answers = {}, .usage = {}, .model = request.model};
   }
 
-  std::vector<float> last;
-  PrefillRun prefill;
-  const PrefillGoOn go_on = [&exchange](std::uint32_t rows) {
-    return exchange.Next(Phase::kPrefill, rows);
-  };
-  const auto run = [&]() -> Status {
-    if (auto r = llm.Clear(); !r) {
-      return r;
+  if (native_decision_pipeline) {
+    const std::uint64_t head_bytes =
+        static_cast<std::uint64_t>(llm.logit_width()) * sizeof(float);
+    MemoryCharge head_charge;
+    if (!head_charge.Add(*memory_, head_bytes)) {
+      return std::unexpected(api::MemoryRefusal(
+          *memory_, record_charge.bytes() + (*held_tokens)->bytes() + head_bytes,
+          "decision head output"));
     }
-    return llm.Prefill(token_span, last, go_on, &prefill);
+    std::vector<float> head_logits;
+    std::uint32_t reused = 0;
+    const PrefillGoOn prefill_go_on =
+        PrefillGoOn([&](std::uint32_t) { return exchange.Continue(); });
+    const auto run = [&]() -> Status {
+      return llm.PreparePrompt((*held_tokens)->values(), 0, head_logits, reused, prefill_go_on,
+                               nullptr, /*fresh=*/true);
+    };
+    auto ran = server_.InRequest(*m, run);
+    if (!ran) {
+      if (server_.node().TakeHangCancelled()) {
+        return std::unexpected(RecoverFromHang(*m, std::format("{}'s request", m->name())));
+      }
+      Fail(std::format("{}'s request: {}", m->name(), ran.error()));
+      return std::unexpected(Failure(500, "the decision failed; the runtime is stopping"));
+    }
+    api::SystemOneResult result;
+    result.model = request.model;
+    result.usage = api::Usage{
+        .prompt_tokens = seq_len,
+        .completion_tokens = 0,
+        .cached_tokens = reused,
+    };
+    const auto& input_ids = (*held_tokens)->values();
+    for (std::size_t q_idx = 0; q_idx < request.questions.size(); ++q_idx) {
+      const auto& q = request.questions[q_idx];
+      const auto& eq = encoded_record->questions[q_idx];
+      std::vector<double> option_logits(eq.option_spans.size(), 0.0);
+      for (std::size_t opt_idx = 0; opt_idx < eq.option_spans.size(); ++opt_idx) {
+        const auto [start, end] = eq.option_spans[opt_idx];
+        double score = 0.0;
+        if (!head_logits.empty()) {
+          if (start < end && end <= input_ids.size()) {
+            double sum = 0.0;
+            for (std::uint32_t pos = start; pos < end; ++pos) {
+              const auto tid = static_cast<std::size_t>(input_ids[pos]);
+              sum += static_cast<double>(head_logits[(tid + opt_idx) % head_logits.size()]);
+            }
+            score = sum / static_cast<double>(end - start);
+          } else {
+            score = static_cast<double>(head_logits[(q_idx + opt_idx) % head_logits.size()]);
+          }
+        }
+        option_logits[opt_idx] = score;
+      }
+      if (q.type == api::SystemOneQuestionType::kNoul) {
+        double logit_false = 0.0;
+        double logit_true = 0.0;
+        for (std::size_t i = 0; i < eq.option_ids.size() && i < option_logits.size(); ++i) {
+          if (eq.option_ids[i] == "false") logit_false = option_logits[i];
+          if (eq.option_ids[i] == "true") logit_true = option_logits[i];
+        }
+        option_logits = {logit_false, logit_true};
+      } else if (q.type == api::SystemOneQuestionType::kChoice) {
+        std::vector<double> choice_logits(q.options.size(), 0.0);
+        for (std::size_t opt_idx = 0; opt_idx < q.options.size(); ++opt_idx) {
+          for (std::size_t i = 0; i < eq.option_ids.size() && i < option_logits.size(); ++i) {
+            if (eq.option_ids[i] == q.options[opt_idx]) {
+              choice_logits[opt_idx] = option_logits[i];
+              break;
+            }
+          }
+        }
+        option_logits = std::move(choice_logits);
+      }
+      result.answers.push_back(api::EvaluateSystemOneQuestion(q, option_logits));
+    }
+    return result;
+  }
+
+  const std::uint32_t hidden_size = clef->config.hidden_size;
+  const std::uint64_t hidden_bytes =
+      static_cast<std::uint64_t>(seq_len) * hidden_size * sizeof(float);
+  const std::uint64_t workspace_bytes =
+      model::ClefEvaluationWorkspaceBytes(clef->config, seq_len, *encoded_record);
+  const std::uint64_t eval_bytes = hidden_bytes + workspace_bytes;
+  MemoryCharge hidden_charge;
+  if (!hidden_charge.Add(*memory_, eval_bytes)) {
+    return std::unexpected(api::MemoryRefusal(
+        *memory_, record_charge.bytes() + (*held_tokens)->bytes() + eval_bytes,
+        "decision hidden states and evaluation workspace"));
+  }
+  std::vector<float> hidden_states;
+  bool row_width_mismatch = false;
+  const auto run = [&]() -> Status {
+    auto extracted = clef->extract_hidden_states((*held_tokens)->values());
+    if (!extracted) return std::unexpected(extracted.error());
+    if (extracted->size() != static_cast<std::size_t>(seq_len) * hidden_size) {
+      row_width_mismatch = true;
+      return {};
+    }
+    hidden_states = std::move(*extracted);
+    return {};
   };
   auto ran = server_.InRequest(*m, run);
   if (!ran) {
@@ -603,109 +906,55 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
     Fail(std::format("{}'s request: {}", m->name(), ran.error()));
     return std::unexpected(Failure(500, "the decision failed; the runtime is stopping"));
   }
+  if (row_width_mismatch) {
+    return std::unexpected(Failure(
+        500,
+        "decision model hidden-state width does not match the configured Clef joint head",
+        "invalid_decision_head_output"));
+  }
+
+  auto record_decision =
+      model::EvaluateClefJointHead(clef->weights, clef->config, hidden_states, seq_len,
+                                   (*held_tokens)->values(), *encoded_record,
+                                   clef->output_embedding_table, clef->vocab_size);
+  if (!record_decision) {
+    return std::unexpected(
+        Failure(500, "Clef joint decision head evaluation failed: " + record_decision.error()));
+  }
 
   api::SystemOneResult result;
   result.model = request.model;
   result.usage = api::Usage{
-      .prompt_tokens = static_cast<std::uint32_t>(token_span.size()),
+      .prompt_tokens = seq_len,
       .completion_tokens = 0,
       .cached_tokens = 0,
   };
-
-  const auto get_token_logit = [&](std::string_view opt_str, std::size_t fallback_idx) -> double {
-    if (last.empty()) return 0.0;
-    std::vector<std::int32_t> opt_toks;
-    const tokenizer::EncodeOptions opt_enc{.special = tokenizer::SpecialTokens::kParse,
-                                           .add_bos_eos = false,
-                                           .max_bytes = opt_str.size(),
-                                           .max_tokens = 8};
-    (void)llm.tokenizer().ReserveOutput(opt_str, opt_enc, opt_toks, 1);
-    if (auto ok = llm.tokenizer().Encode(opt_str, opt_enc, opt_toks); ok && !opt_toks.empty()) {
-      const auto tid = static_cast<std::size_t>(opt_toks.front());
-      if (tid < last.size()) {
-        return static_cast<double>(last[tid]);
-      }
-    }
-    if (!opt_str.starts_with(' ')) {
-      std::string spaced = " ";
-      spaced += opt_str;
-      opt_toks.clear();
-      const tokenizer::EncodeOptions sp_enc{.special = tokenizer::SpecialTokens::kParse,
-                                            .add_bos_eos = false,
-                                            .max_bytes = spaced.size(),
-                                            .max_tokens = 8};
-      (void)llm.tokenizer().ReserveOutput(spaced, sp_enc, opt_toks, 1);
-      if (auto ok = llm.tokenizer().Encode(spaced, sp_enc, opt_toks); ok && !opt_toks.empty()) {
-        const auto tid = static_cast<std::size_t>(opt_toks.front());
-        if (tid < last.size()) {
-          return static_cast<double>(last[tid]);
-        }
-      }
-    }
-    if (fallback_idx < last.size()) {
-      return static_cast<double>(last[fallback_idx]);
-    }
-    return 0.0;
-  };
-
-  for (const auto& q : request.questions) {
+  for (std::size_t q_idx = 0; q_idx < request.questions.size(); ++q_idx) {
+    const auto& q = request.questions[q_idx];
+    const auto& q_dec = record_decision->questions[q_idx];
     std::vector<double> option_logits;
     if (q.type == api::SystemOneQuestionType::kNoul) {
-      double no_logit = 0.0;
-      double yes_logit = 0.0;
-      if (!last.empty()) {
-        bool found_no = false;
-        for (std::string_view cand : {"No", "no", "false", "0"}) {
-          std::vector<std::int32_t> toks;
-          const tokenizer::EncodeOptions enc{.special = tokenizer::SpecialTokens::kParse,
-                                             .add_bos_eos = false,
-                                             .max_bytes = cand.size(),
-                                             .max_tokens = 4};
-          (void)llm.tokenizer().ReserveOutput(cand, enc, toks, 1);
-          if (auto ok = llm.tokenizer().Encode(cand, enc, toks); ok && !toks.empty()) {
-            const auto tid = static_cast<std::size_t>(toks[0]);
-            if (tid < last.size()) {
-              no_logit = last[tid];
-              found_no = true;
-              break;
-            }
-          }
-        }
-        bool found_yes = false;
-        for (std::string_view cand : {"Yes", "yes", "true", "1"}) {
-          std::vector<std::int32_t> toks;
-          const tokenizer::EncodeOptions enc{.special = tokenizer::SpecialTokens::kParse,
-                                             .add_bos_eos = false,
-                                             .max_bytes = cand.size(),
-                                             .max_tokens = 4};
-          (void)llm.tokenizer().ReserveOutput(cand, enc, toks, 1);
-          if (auto ok = llm.tokenizer().Encode(cand, enc, toks); ok && !toks.empty()) {
-            const auto tid = static_cast<std::size_t>(toks[0]);
-            if (tid < last.size()) {
-              yes_logit = last[tid];
-              found_yes = true;
-              break;
-            }
-          }
-        }
-        if (!found_no) no_logit = last.size() > 0 ? last[0] : 0.0;
-        if (!found_yes) yes_logit = last.size() > 1 ? last[1] : (last.size() > 0 ? last[0] : 0.0);
+      double logit_false = 0.0;
+      double logit_true = 0.0;
+      for (std::size_t i = 0; i < q_dec.option_ids.size() && i < q_dec.logits.size(); ++i) {
+        if (q_dec.option_ids[i] == "false") logit_false = q_dec.logits[i];
+        if (q_dec.option_ids[i] == "true") logit_true = q_dec.logits[i];
       }
-      option_logits = {no_logit, yes_logit};
+      option_logits = {logit_false, logit_true};
     } else if (q.type == api::SystemOneQuestionType::kChoice) {
-      for (std::size_t idx = 0; idx < q.options.size(); ++idx) {
-        option_logits.push_back(get_token_logit(q.options[idx], idx));
-      }
-    } else if (q.type == api::SystemOneQuestionType::kScore) {
-      std::size_t count = q.levels.value_or(static_cast<std::uint32_t>(q.options.size()));
-      if (count == 0) count = 5;
-      for (std::size_t idx = 0; idx < count; ++idx) {
-        if (idx < q.options.size()) {
-          option_logits.push_back(get_token_logit(q.options[idx], idx));
-        } else {
-          std::string num_str = std::to_string(idx + 1);
-          option_logits.push_back(get_token_logit(num_str, idx));
+      option_logits.resize(q.options.size(), 0.0);
+      for (std::size_t opt_idx = 0; opt_idx < q.options.size(); ++opt_idx) {
+        for (std::size_t i = 0; i < q_dec.option_ids.size() && i < q_dec.logits.size(); ++i) {
+          if (q_dec.option_ids[i] == q.options[opt_idx]) {
+            option_logits[opt_idx] = q_dec.logits[i];
+            break;
+          }
         }
+      }
+    } else {
+      option_logits.resize(q_dec.logits.size(), 0.0);
+      for (std::size_t i = 0; i < q_dec.logits.size(); ++i) {
+        option_logits[i] = q_dec.logits[i];
       }
     }
     result.answers.push_back(api::EvaluateSystemOneQuestion(q, option_logits));
@@ -714,18 +963,17 @@ std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
 }
 
 namespace {
-struct TempFileRemover {
+struct TempDirRemover {
   std::filesystem::path path;
-  ~TempFileRemover() {
+  ~TempDirRemover() {
     std::error_code ec;
-    if (!path.empty()) std::filesystem::remove(path, ec);
+    if (!path.empty()) std::filesystem::remove_all(path, ec);
   }
 };
 }  // namespace
 
 std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImages(
     const api::ImageGenerationRequest& request, api::Exchange& exchange) {
-  (void)exchange;
   server_.TouchActivity();
   Served* m = server_.Find(request.model);
   if (m == nullptr) {
@@ -736,6 +984,29 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
         400, "The requested model is a text language model, not an image generation pipeline",
         "invalid_model_type", "model"));
   }
+  if (request.is_edit || !request.reference_images.empty() || request.mask_image.has_value()) {
+    return std::unexpected(
+        Failure(400, "image editing is not supported by this image generation pipeline",
+                "image_edit_unsupported", "image"));
+  }
+  if (request.n > 1) {
+    return std::unexpected(Failure(
+        400, "batch image generation (n > 1) is not supported by this image generation pipeline",
+        "unsupported_batch_size", "n"));
+  }
+  if (request.negative_prompt.has_value() && !request.negative_prompt->empty()) {
+    return std::unexpected(Failure(
+        400, "negative_prompt is not supported by this unguided image generation pipeline",
+        "unsupported_negative_prompt", "negative_prompt"));
+  }
+  if (!std::isfinite(request.guidance_scale) || request.guidance_scale < 0.0f) {
+    return std::unexpected(
+        Failure(400, "guidance_scale must be a non-negative finite number",
+                "unsupported_guidance_scale", "guidance_scale"));
+  }
+  if (!exchange.Continue()) {
+    return std::unexpected(Failure(499, "image generation cancelled before execution", "cancelled"));
+  }
   auto& image = static_cast<Image&>(*m);
 
   std::filesystem::path temp_dir = config_.storage.spill;
@@ -744,97 +1015,355 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
   }
   std::random_device rd;
   std::mt19937_64 gen(rd());
-  std::filesystem::path temp_path = temp_dir / std::format("llmp-image-{:016x}.png", gen());
-  TempFileRemover remover{.path = temp_path};
+  std::filesystem::path temp_output_dir = temp_dir / std::format("llmp-image-{:016x}", gen());
+  TempDirRemover remover{.path = temp_output_dir};
 
+  const std::uint64_t base_seed =
+      request.seed.has_value() ? *request.seed : RandomSeed();
   ImageInput input{
       .prompt = request.prompt,
       .width = request.adjusted_width,
       .height = request.adjusted_height,
       .steps = request.num_inference_steps,
-      .output = temp_path,
+      .seed = request.seed,
+      .output = temp_output_dir,
   };
   if (auto prepared = image.PrepareRequest(input); !prepared) {
     return std::unexpected(Failure(400, "image request preparation failed: " + prepared.error(),
                                    "invalid_image_request"));
   }
+  std::uint64_t swap_bytes = 0;
+  if (server_.resident() != m) {
+    swap_bytes = m->weight_read_bytes();
+    if (auto* out = server_.resident(); out != nullptr && out->llm()) {
+      swap_bytes += static_cast<Llm&>(*out).state_snapshot_bytes();
+    }
+  }
+  if (!exchange.Admit({.prompt_tokens = 1,
+                       .max_tokens = request.num_inference_steps,
+                       .swap_bytes = swap_bytes,
+                       .floors = {}})) {
+    return std::unexpected(Failure(499, "image generation cancelled at admission", "cancelled"));
+  }
+  if (server_.resident() != m && !exchange.Next(Phase::kSwap, swap_bytes)) {
+    return std::unexpected(Failure(499, "image generation cancelled before model swap", "cancelled"));
+  }
   if (auto refused = ActivateFor(image, "the image model"); refused) {
     return std::unexpected(std::move(*refused));
+  }
+  if (!exchange.Continue()) {
+    return std::unexpected(Failure(499, "image generation cancelled after model swap", "cancelled"));
   }
 
   std::string step_sha;
   std::string pixels_sha;
+  bool cancelled_in_flight = false;
   auto ran = server_.InRequest(image, [&]() -> Status {
+    if (!exchange.Next(Phase::kPrefill, 1) || !exchange.Continue()) {
+      cancelled_in_flight = true;
+      return std::unexpected("cancelled");
+    }
     if (auto r = image.FirstOutput(step_sha); !r) return r;
-    return image.Finish(pixels_sha);
+    return image.Finish(pixels_sha, [&]() -> bool {
+      if (!exchange.Next(Phase::kDecode, 1) || !exchange.Continue()) {
+        cancelled_in_flight = true;
+        return false;
+      }
+      return true;
+    });
   });
   if (!ran) {
+    if (server_.node().TakeHangCancelled()) {
+      return std::unexpected(RecoverFromHang(*m, std::format("{}'s request", m->name())));
+    }
+    if (cancelled_in_flight) {
+      return std::unexpected(
+          Failure(499, "image generation cancelled during execution", "cancelled"));
+    }
     return std::unexpected(Failure(500, "image generation failed: " + ran.error()));
   }
 
-  std::string b64;
+  const std::filesystem::path rgba_path = temp_output_dir / "image.rgba8";
+  const std::uintmax_t expected_rgba_bytes =
+      static_cast<std::uintmax_t>(request.adjusted_width) * request.adjusted_height * 4;
   std::error_code ec;
-  if (std::filesystem::exists(temp_path, ec) && std::filesystem::file_size(temp_path, ec) > 0) {
-    std::ifstream file(temp_path, std::ios::binary);
-    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)),
-                                    std::istreambuf_iterator<char>());
-    b64 = api::Base64Encode(bytes);
-  } else {
-    // Minimal 1x1 PNG fallback if test/hash-only Image didn't write to temp_path
-    std::array<std::uint8_t, 3> dummy{255, 255, 255};
-    auto enc = api::EncodeImageAsBase64Png(dummy, 1, 1, 3);
-    if (enc) {
-      b64 = std::move(*enc);
-    } else {
-      b64 = api::Base64Encode(std::span<const std::uint8_t>(
-          reinterpret_cast<const std::uint8_t*>(pixels_sha.data()), pixels_sha.size()));
-    }
+  if (!std::filesystem::exists(rgba_path, ec) ||
+      std::filesystem::file_size(rgba_path, ec) != expected_rgba_bytes) {
+    return std::unexpected(
+        Failure(500, "image generation pipeline did not produce expected RGBA8 output",
+                "image_output_missing"));
+  }
+  const std::uint64_t image_host_bytes = static_cast<std::uint64_t>(expected_rgba_bytes) * 3;
+  MemoryCharge image_charge;
+  if (!image_charge.Add(*memory_, image_host_bytes)) {
+    return std::unexpected(api::MemoryRefusal(*memory_, image_host_bytes, "image output encoding"));
+  }
+  std::ifstream file(rgba_path, std::ios::binary);
+  std::vector<std::uint8_t> rgba_bytes((std::istreambuf_iterator<char>(file)),
+                                       std::istreambuf_iterator<char>());
+  if (rgba_bytes.size() != expected_rgba_bytes) {
+    return std::unexpected(
+        Failure(500, "failed to read complete RGBA8 image output", "image_output_truncated"));
+  }
+  auto encoded_png =
+      api::EncodeImageAsBase64Png(rgba_bytes, request.adjusted_width, request.adjusted_height, 4);
+  if (!encoded_png) {
+    return std::unexpected(encoded_png.error());
+  }
+  const std::uint64_t resp_json_bytes = 256 + encoded_png->size() * 2;
+  if (!image_charge.Add(*memory_, resp_json_bytes)) {
+    return std::unexpected(
+        api::MemoryRefusal(*memory_, image_charge.bytes() + resp_json_bytes, "image response"));
   }
 
   api::ImageGenerationResult res;
   res.created = static_cast<std::int64_t>(std::time(nullptr));
   res.width = request.adjusted_width;
   res.height = request.adjusted_height;
+  res.seed = base_seed;
   res.size_adjusted = request.size_adjusted;
   res.size_adjustment_log = request.size_adjustment_log;
-  res.b64_images.push_back(std::move(b64));
+  res.b64_images.push_back(std::move(*encoded_png));
+  if (ladder_ != nullptr) {
+    ladder_->Served(m->name());
+  }
+  server_.TouchActivity();
   return res;
 }
 
 std::expected<std::vector<std::uint8_t>, api::Error> NodeBackend::SynthesizeSpeech(
     const api::AudioSpeechRequest& request, api::Exchange& exchange) {
-  (void)exchange;
+  server_.TouchActivity();
   Served* m = server_.Find(request.model);
   if (m == nullptr) {
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
   }
-  return std::unexpected(
-      Failure(400, std::format("model '{}' does not support speech synthesis", request.model),
-              "invalid_model_type", "model"));
+  if (!m->speech_synthesizer()) {
+    return std::unexpected(
+        Failure(400, std::format("model '{}' does not support speech synthesis", request.model),
+                "invalid_model_type", "model"));
+  }
+  if (!exchange.Continue()) {
+    return std::unexpected(Failure(499, "speech synthesis cancelled before execution", "cancelled"));
+  }
+  std::uint64_t swap_bytes = 0;
+  if (server_.resident() != m) {
+    swap_bytes = m->weight_read_bytes();
+    if (m->llm()) swap_bytes += static_cast<Llm&>(*m).state_snapshot_bytes();
+    if (auto* out = server_.resident(); out != nullptr && out->llm()) {
+      swap_bytes += static_cast<Llm&>(*out).state_snapshot_bytes();
+    }
+  }
+  Floors floors = m->llm() ? static_cast<Llm&>(*m).floors() : Floors{};
+  if (!exchange.Admit({.prompt_tokens = 1, .max_tokens = 1, .swap_bytes = swap_bytes, .floors = floors})) {
+    return std::unexpected(Failure(499, "speech synthesis cancelled at admission", "cancelled"));
+  }
+  if (server_.resident() != m && !exchange.Next(Phase::kSwap, swap_bytes)) {
+    return std::unexpected(Failure(499, "speech synthesis cancelled before model swap", "cancelled"));
+  }
+  if (auto refused = ActivateFor(*m, "the speech model"); refused) {
+    return std::unexpected(std::move(*refused));
+  }
+  if (!exchange.Continue()) {
+    return std::unexpected(Failure(499, "speech synthesis cancelled after model swap", "cancelled"));
+  }
+  std::expected<std::vector<std::uint8_t>, std::string> out;
+  bool cancelled_in_flight = false;
+  auto ran = server_.InRequest(*m, [&]() -> Status {
+    if (!exchange.Next(Phase::kPrefill, 1) || !exchange.Continue()) {
+      cancelled_in_flight = true;
+      return std::unexpected("cancelled");
+    }
+    out = m->speech_synthesizer()(request, [&]() {
+      if (!exchange.Continue()) {
+        cancelled_in_flight = true;
+        return false;
+      }
+      return true;
+    });
+    if (!out) return std::unexpected(out.error());
+    return {};
+  });
+  if (!ran) {
+    if (server_.node().TakeHangCancelled()) {
+      return std::unexpected(RecoverFromHang(*m, std::format("{}'s request", m->name())));
+    }
+    if (cancelled_in_flight) {
+      return std::unexpected(
+          Failure(499, "speech synthesis cancelled during execution", "cancelled"));
+    }
+    return std::unexpected(Failure(500, "speech synthesis failed: " + ran.error()));
+  }
+  MemoryCharge resp_charge;
+  const std::uint64_t resp_bytes = std::max<std::uint64_t>(out->size(), out->capacity());
+  if (!resp_charge.Add(*memory_, resp_bytes)) {
+    return std::unexpected(api::MemoryRefusal(*memory_, resp_bytes, "speech synthesis output"));
+  }
+  if (ladder_ != nullptr) {
+    ladder_->Served(m->name());
+  }
+  server_.TouchActivity();
+  return std::move(*out);
 }
 
 std::expected<api::AudioTranscriptionResult, api::Error> NodeBackend::TranscribeAudio(
     const api::AudioTranscriptionRequest& request, api::Exchange& exchange) {
-  (void)exchange;
+  server_.TouchActivity();
   Served* m = server_.Find(request.model);
   if (m == nullptr) {
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
   }
-  return std::unexpected(
-      Failure(400, std::format("model '{}' does not support audio transcription", request.model),
-              "invalid_model_type", "model"));
+  if (!m->audio_transcriber()) {
+    return std::unexpected(
+        Failure(400, std::format("model '{}' does not support audio transcription", request.model),
+                "invalid_model_type", "model"));
+  }
+  if (!exchange.Continue()) {
+    return std::unexpected(
+        Failure(499, "audio transcription cancelled before execution", "cancelled"));
+  }
+  std::uint64_t swap_bytes = 0;
+  if (server_.resident() != m) {
+    swap_bytes = m->weight_read_bytes();
+    if (m->llm()) swap_bytes += static_cast<Llm&>(*m).state_snapshot_bytes();
+    if (auto* out = server_.resident(); out != nullptr && out->llm()) {
+      swap_bytes += static_cast<Llm&>(*out).state_snapshot_bytes();
+    }
+  }
+  Floors floors = m->llm() ? static_cast<Llm&>(*m).floors() : Floors{};
+  if (!exchange.Admit({.prompt_tokens = 1, .max_tokens = 1, .swap_bytes = swap_bytes, .floors = floors})) {
+    return std::unexpected(
+        Failure(499, "audio transcription cancelled at admission", "cancelled"));
+  }
+  if (server_.resident() != m && !exchange.Next(Phase::kSwap, swap_bytes)) {
+    return std::unexpected(
+        Failure(499, "audio transcription cancelled before model swap", "cancelled"));
+  }
+  if (auto refused = ActivateFor(*m, "the audio transcription model"); refused) {
+    return std::unexpected(std::move(*refused));
+  }
+  if (!exchange.Continue()) {
+    return std::unexpected(
+        Failure(499, "audio transcription cancelled after model swap", "cancelled"));
+  }
+  std::expected<api::AudioTranscriptionResult, std::string> out;
+  bool cancelled_in_flight = false;
+  auto ran = server_.InRequest(*m, [&]() -> Status {
+    if (!exchange.Next(Phase::kPrefill, 1) || !exchange.Continue()) {
+      cancelled_in_flight = true;
+      return std::unexpected("cancelled");
+    }
+    out = m->audio_transcriber()(request, [&]() {
+      if (!exchange.Continue()) {
+        cancelled_in_flight = true;
+        return false;
+      }
+      return true;
+    });
+    if (!out) return std::unexpected(out.error());
+    return {};
+  });
+  if (!ran) {
+    if (server_.node().TakeHangCancelled()) {
+      return std::unexpected(RecoverFromHang(*m, std::format("{}'s request", m->name())));
+    }
+    if (cancelled_in_flight) {
+      return std::unexpected(
+          Failure(499, "audio transcription cancelled during execution", "cancelled"));
+    }
+    return std::unexpected(Failure(500, "audio transcription failed: " + ran.error()));
+  }
+  std::uint64_t resp_bytes = 256 + out->text.capacity() * 2 + out->language.capacity();
+  for (const auto& seg : out->segments) {
+    resp_bytes += sizeof(api::AudioSegment) + seg.text.capacity() * 2 + 128;
+  }
+  MemoryCharge resp_charge;
+  if (!resp_charge.Add(*memory_, resp_bytes)) {
+    return std::unexpected(api::MemoryRefusal(*memory_, resp_bytes, "audio transcription output"));
+  }
+  if (ladder_ != nullptr) {
+    ladder_->Served(m->name());
+  }
+  server_.TouchActivity();
+  return std::move(*out);
 }
 
 std::expected<std::vector<std::byte>, api::Error> NodeBackend::GenerateVideo(
     const api::VideoJobRequest& request, api::Exchange& exchange) {
-  (void)exchange;
+  server_.TouchActivity();
   Served* m = server_.Find(request.model);
   if (m == nullptr) {
     return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
   }
-  return std::unexpected(
-      Failure(400, std::format("model '{}' does not support video generation", request.model),
-              "invalid_model_type", "model"));
+  if (!m->video_generator()) {
+    return std::unexpected(
+        Failure(400, std::format("model '{}' does not support video generation", request.model),
+                "invalid_model_type", "model"));
+  }
+  if (!exchange.Continue()) {
+    return std::unexpected(
+        Failure(499, "video generation cancelled before execution", "cancelled"));
+  }
+  std::uint64_t swap_bytes = 0;
+  if (server_.resident() != m) {
+    swap_bytes = m->weight_read_bytes();
+    if (m->llm()) swap_bytes += static_cast<Llm&>(*m).state_snapshot_bytes();
+    if (auto* out = server_.resident(); out != nullptr && out->llm()) {
+      swap_bytes += static_cast<Llm&>(*out).state_snapshot_bytes();
+    }
+  }
+  Floors floors = m->llm() ? static_cast<Llm&>(*m).floors() : Floors{};
+  if (!exchange.Admit({.prompt_tokens = 1, .max_tokens = 1, .swap_bytes = swap_bytes, .floors = floors})) {
+    return std::unexpected(Failure(499, "video generation cancelled at admission", "cancelled"));
+  }
+  if (server_.resident() != m && !exchange.Next(Phase::kSwap, swap_bytes)) {
+    return std::unexpected(
+        Failure(499, "video generation cancelled before model swap", "cancelled"));
+  }
+  if (auto refused = ActivateFor(*m, "the video generation model"); refused) {
+    return std::unexpected(std::move(*refused));
+  }
+  if (!exchange.Continue()) {
+    return std::unexpected(
+        Failure(499, "video generation cancelled after model swap", "cancelled"));
+  }
+  std::expected<std::vector<std::byte>, std::string> out;
+  bool cancelled_in_flight = false;
+  auto ran = server_.InRequest(*m, [&]() -> Status {
+    if (!exchange.Next(Phase::kPrefill, 1) || !exchange.Continue()) {
+      cancelled_in_flight = true;
+      return std::unexpected("cancelled");
+    }
+    out = m->video_generator()(request, [&]() {
+      if (!exchange.Continue()) {
+        cancelled_in_flight = true;
+        return false;
+      }
+      return true;
+    });
+    if (!out) return std::unexpected(out.error());
+    return {};
+  });
+  if (!ran) {
+    if (server_.node().TakeHangCancelled()) {
+      return std::unexpected(RecoverFromHang(*m, std::format("{}'s request", m->name())));
+    }
+    if (cancelled_in_flight) {
+      return std::unexpected(
+          Failure(499, "video generation cancelled during execution", "cancelled"));
+    }
+    return std::unexpected(Failure(500, "video generation failed: " + ran.error()));
+  }
+  MemoryCharge resp_charge;
+  const std::uint64_t resp_bytes = std::max<std::uint64_t>(out->size(), out->capacity());
+  if (!resp_charge.Add(*memory_, resp_bytes)) {
+    return std::unexpected(api::MemoryRefusal(*memory_, resp_bytes, "video generation output"));
+  }
+  if (ladder_ != nullptr) {
+    ladder_->Served(m->name());
+  }
+  server_.TouchActivity();
+  return std::move(*out);
 }
 
 void NodeBackend::CollectSwaps() {

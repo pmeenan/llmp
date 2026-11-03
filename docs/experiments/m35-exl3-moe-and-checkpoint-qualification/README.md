@@ -3,9 +3,7 @@
 
 # M3.5 EXL3 MoE & Checkpoint Qualification Report
 
-- **Prospective Protocol:** `/tmp/protocol-m35-exl3-moe-and-checkpoint-qualification.md`
 - **Protocol SHA-256:** `117b1f0ad0293193d0f26858e7604ffb952a68a805ff09776dbf02c37015d7bb`
-- **Target Worktree:** `/home/pmeenan/src/llmp-u7a-hc-post`
 
 ## 1. Summary of Qualification & Implementation
 

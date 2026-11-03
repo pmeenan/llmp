@@ -6,9 +6,8 @@
 ## Scope and Prospective Protocol
 
 - **Date:** 2026-10-31
-- **Prospective protocol:** `/tmp/protocol-u7c-schedule-products.md`
-  (SHA-256 `c2bce0255fe9d840631a4486e0f871fa4eef9b03311b63b87294cec240681bce`,
-  registered before timing and runtime measurements).
+- **Prospective protocol:** SHA-256 `c2bce0255fe9d840631a4486e0f871fa4eef9b03311b63b87294cec240681bce`
+  (registered before timing and runtime measurements).
 - **Plan item:** `docs/plan.md` **U7c** ("screen the schedule products
   (`compact_experts`, `pair_experts`, `pair_glu`, `pair_glu_q8`,
   `vector_floats`, `d2r_experts`; only DeepSeek and DSpark enable them, and

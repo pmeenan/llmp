@@ -127,7 +127,8 @@ bool Holds(Layout layout, const EncodingInfo& info) {
     case Layout::kDense:
       return !info.quantized && info.block_elements == 1;
     case Layout::kGgmlBlocks:
-      return info.quantized && info.ggml.has_value() && info.id != Encoding::kNvfp4;
+      return info.quantized && (info.ggml.has_value() || info.id == Encoding::kPq2_0) &&
+             info.id != Encoding::kNvfp4;
     case Layout::kGgmlNvfp4Blocks:
       return info.id == Encoding::kNvfp4;
     case Layout::kSplit:
@@ -148,6 +149,10 @@ std::optional<AddressUnit> UnitOf(Layout layout, const EncodingInfo& info) {
     case Layout::kDense:
       return AddressUnit{.elements = 1, .bytes = info.element_bits / 8};
     case Layout::kGgmlBlocks:
+      if (info.id == Encoding::kPq2_0) {
+        return AddressUnit{.elements = 128, .bytes = 34};
+      }
+      return AddressUnit{.elements = info.ggml->block_elements, .bytes = info.ggml->block_bytes};
     case Layout::kGgmlNvfp4Blocks:
       return AddressUnit{.elements = info.ggml->block_elements, .bytes = info.ggml->block_bytes};
     default:
@@ -382,7 +387,7 @@ std::expected<PartList, FormatError> PartsOf(const TensorFormat& format) {
     // GGML's over-read past the tensor (representation.cc's rule).
     const std::uint64_t step = Info(format.layout).over_read_row_step;
     const std::uint64_t k = format.shape.ne[0];
-    if (m.role == PartRole::kData && step != 0 && k % step != 0) {
+    if (m.role == PartRole::kData && step != 0 && k % step != 0 && info.ggml.has_value()) {
       const GgmlBlock& block = *info.ggml;
       const Size over = Mul((step - (k % step)) / block.block_elements, block.block_bytes);
       const Size readable = over ? Add(p.bytes, *over) : over;

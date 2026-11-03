@@ -10,6 +10,7 @@
 
 #include "base/check.h"
 #include "engine/prompt_wave.h"
+#include "engine/step_transaction.h"
 #include "execution/acceptance_profile.h"
 #include "execution/confidence_budget.h"
 #include "execution/history_drafts.h"
@@ -164,6 +165,8 @@ Status Llm::Setup() {
     return Error(std::format("model {}: speculation is on but its parts have no drafter", name_));
   }
   const bool speculate = drafters && settings_.speculation.value;
+  min_draft_confidence_ =
+      std::clamp(static_cast<float>(settings_.min_draft_confidence.value), 0.0f, 1.0f);
   context_margin_ = 0;
   if (speculate) {
     for (const auto& drafter : drafter_specs_)
@@ -238,9 +241,14 @@ std::uint64_t Llm::activations_needed() const {
 std::uint64_t Llm::pool_needed() const { return runner_ ? runner_->pool_needed() : 0; }
 std::uint64_t Llm::host_input_bytes() const {
   // Beside the runner's staging: per slot a retained frontier and a
-  // prepared row, and the sampling candidates' bound (2 × vocabulary).
-  const std::uint64_t heap = std::uint64_t{slots_} * logit_width_ *
-                             (2 * sizeof(float) + 2 * sizeof(execution::SamplingCandidate));
+  // prepared row, the sampling candidates' bound (2 × vocabulary; 4 × when
+  // speculative sampling also scores draft distributions), and the speculative
+  // draft rows' logits bound ((verify_rows - 1) × vocabulary).
+  const std::uint64_t draft_rows = (speculate_ && verify_rows_ > 1) ? (verify_rows_ - 1) : 0;
+  const std::uint64_t candidate_factor = speculate_ ? 4 : 2;
+  const std::uint64_t heap =
+      std::uint64_t{slots_} * logit_width_ *
+      ((2 + draft_rows) * sizeof(float) + candidate_factor * sizeof(execution::SamplingCandidate));
   return (runner_ ? runner_->host_input_bytes() : 0) + heap;
 }
 std::uint64_t Llm::plan_floor_bytes() const { return runner_ ? runner_->plan_floor_bytes() : 0; }
@@ -499,8 +507,19 @@ std::vector<execution::DraftProposal> Llm::ProposeDraftsWithHistory(
     return std::vector<execution::DraftProposal>(
         learned.begin(), learned.begin() + static_cast<std::ptrdiff_t>(max_budget));
   }
+  const auto base_history = branch.history();
+  if (learned.empty()) {
+    const auto history_copy = execution::ProposeHistoryCopyDrafts(base_history, max_budget);
+    return execution::MergeDraftProposals(learned, history_copy, max_budget);
+  }
+  std::vector<std::int32_t> extended;
+  extended.reserve(base_history.size() + learned.size());
+  extended.insert(extended.end(), base_history.begin(), base_history.end());
+  for (const auto& p : learned) {
+    extended.push_back(p.token);
+  }
   const auto history_copy =
-      execution::ProposeHistoryCopyDrafts(branch.history(), max_budget - learned.size());
+      execution::ProposeHistoryCopyDrafts(extended, max_budget - learned.size());
   return execution::MergeDraftProposals(learned, history_copy, max_budget);
 }
 
@@ -514,7 +533,11 @@ en::DecodingPolicy Llm::Policy() {
              std::uint32_t want) -> std::expected<std::vector<std::int32_t>, std::string> {
     if (drafter >= drafter_specs_.size()) return Error("unknown drafter output mode");
     const auto b = this->branch(slot);
-    if (drafter_specs_[drafter].device_tokens) {
+    std::vector<float> retained_draft_logits;
+    if (drafter_specs_[drafter].device_tokens && b && sampling(**b) && runner_ &&
+        en::TakeDraftLogitsReadback(*runner_, slot, retained_draft_logits)) {
+      outputs = std::as_bytes(std::span<const float>(retained_draft_logits));
+    } else if (drafter_specs_[drafter].device_tokens) {
       if (want == 0 || outputs.size() < std::size_t{want} * sizeof(std::int32_t))
         return Error("a draft returned fewer native tokens than requested");
       std::vector<std::int32_t> tokens(want);
@@ -522,36 +545,62 @@ en::DecodingPolicy Llm::Policy() {
       for (const auto token : tokens)
         if (token < 0 || std::cmp_greater_equal(token, logit_width_))
           return Error("a draft returned a token outside the target vocabulary");
-      if (outputs.size() >=
-          std::size_t{want} * sizeof(std::int32_t) + std::size_t{want} * sizeof(float)) {
+      if (!drafter_specs_[drafter].features &&
+          outputs.size() ==
+              std::size_t{want} * sizeof(std::int32_t) + std::size_t{want} * sizeof(float)) {
         if (auto confs =
                 execution::ExtractDraftConfidences(outputs, want, /*device_tokens=*/true)) {
-          draft_confidences_.at(slot).insert(draft_confidences_.at(slot).end(), confs->begin(),
-                                             confs->end());
+          auto& slot_confs = draft_confidences_.at(slot);
+          const std::size_t prior_confs = slot_confs.size();
+          slot_confs.insert(slot_confs.end(), confs->begin(), confs->end());
           if (min_draft_confidence_ > 0.0f) {
+            const std::size_t total_admitted =
+                execution::AdmitDraftsByConfidence(slot_confs, min_draft_confidence_);
             const std::size_t admitted =
-                execution::AdmitDraftsByConfidence(*confs, min_draft_confidence_);
+                total_admitted > prior_confs ? total_admitted - prior_confs : 0;
             const bool block = drafter_specs_[drafter].shape == en::DrafterSpec::Shape::kBlock;
             const std::size_t keep_count = block ? std::max<std::size_t>(1, admitted) : admitted;
             if (keep_count < tokens.size()) tokens.resize(keep_count);
           }
         }
       }
+      auto& slot_proposals = draft_proposals_.at(slot);
       if (history_copy_fallback_ && b && tokens.size() < want) {
+        const std::size_t prior_count = slot_proposals.size();
         std::vector<execution::DraftProposal> learned;
-        learned.reserve(tokens.size());
+        learned.reserve(prior_count + tokens.size());
+        for (const auto& prev : slot_proposals) {
+          learned.push_back(
+              execution::DraftProposal{.token = prev.token,
+                                       .source = execution::ProposalSource::kLearnedDrafter,
+                                       .confidence = 1.0f});
+        }
         for (const auto tok : tokens) {
           learned.push_back(
               execution::DraftProposal{.token = tok,
                                        .source = execution::ProposalSource::kLearnedDrafter,
                                        .confidence = 1.0f});
         }
-        const auto merged = ProposeDraftsWithHistory(**b, learned, want);
+        const auto merged = ProposeDraftsWithHistory(**b, learned, prior_count + want);
         tokens.clear();
-        tokens.reserve(merged.size());
-        for (const auto& p : merged) {
-          if (p.token >= 0 && std::cmp_less(p.token, logit_width_)) tokens.push_back(p.token);
+        tokens.reserve(merged.size() > prior_count ? merged.size() - prior_count : 0);
+        for (std::size_t k = prior_count; k < merged.size(); ++k) {
+          if (merged[k].token >= 0 && std::cmp_less(merged[k].token, logit_width_)) {
+            tokens.push_back(merged[k].token);
+          }
         }
+      }
+      if (slot_proposals.empty() && b) {
+        (*b)->draft_logits_scratch_.clear();
+      }
+      const std::uint64_t base_pos = std::uint64_t{runner_->slots().positions(slot)} + 1;
+      for (const auto tok : tokens) {
+        slot_proposals.push_back(DraftProposalMeta{
+            .kind = DraftProposalKind::kPointMass,
+            .token = tok,
+            .position = base_pos + slot_proposals.size(),
+            .logits_offset = 0,
+            .logits_size = 0});
       }
       return tokens;
     }
@@ -567,14 +616,17 @@ en::DecodingPolicy Llm::Policy() {
                                outputs.size(), logit_width_));
     }
     std::size_t max_rows = rows;
-    if (outputs.size() >= rows * row_bytes + rows * sizeof(float)) {
+    if (!drafter_spec.features && outputs.size() == rows * row_bytes + rows * sizeof(float)) {
       if (auto confs = execution::ExtractDraftConfidences(outputs, static_cast<std::uint32_t>(rows),
                                                           /*device_tokens=*/false, width)) {
-        draft_confidences_.at(slot).insert(draft_confidences_.at(slot).end(), confs->begin(),
-                                           confs->end());
+        auto& slot_confs = draft_confidences_.at(slot);
+        const std::size_t prior_confs = slot_confs.size();
+        slot_confs.insert(slot_confs.end(), confs->begin(), confs->end());
         if (min_draft_confidence_ > 0.0f) {
+          const std::size_t total_admitted =
+              execution::AdmitDraftsByConfidence(slot_confs, min_draft_confidence_);
           const std::size_t admitted =
-              execution::AdmitDraftsByConfidence(*confs, min_draft_confidence_);
+              total_admitted > prior_confs ? total_admitted - prior_confs : 0;
           const bool block = drafter_spec.shape == en::DrafterSpec::Shape::kBlock;
           max_rows = std::min(rows, block ? std::max<std::size_t>(1, admitted) : admitted);
         }
@@ -584,49 +636,104 @@ en::DecodingPolicy Llm::Policy() {
     // tokenizer's, as a bounded device argmax proposes (RE-050). A padding
     // row's proposal would only be refused by every verdict.
     const bool identity = !drafter_spec.head_ids || drafter_spec.head_ids->empty();
+    const bool injective_shortlist =
+        !identity && drafter_spec.head_ids->size() > 1 &&
+        (*drafter_spec.head_ids)[0] != (*drafter_spec.head_ids)[1];
     const std::size_t vocabulary = tokenizer_ ? tokenizer_->size() : 0;
+    const std::size_t full_vocab =
+        vocabulary != 0 && vocabulary < logit_width_ ? vocabulary : logit_width_;
     std::vector<std::int32_t> proposed;
+    auto& slot_proposals = draft_proposals_.at(slot);
+    if (slot_proposals.empty() && b) {
+      (*b)->draft_logits_scratch_.clear();
+    }
+    const std::uint64_t base_pos = std::uint64_t{runner_->slots().positions(slot)} + 1;
     for (std::size_t i = 0; i < max_rows; ++i) {
       auto row = std::span(reinterpret_cast<const float*>(outputs.data() + (i * row_bytes)), width);
       if (identity) row = execution::VocabularyRow(row, vocabulary);
+      const std::uint64_t position = base_pos + slot_proposals.size();
       std::uint32_t selected_index = 0;
-      if (b && sampling(**b) && identity) {
-        if (auto prepared = PrepareSamplingScratchFor(**b, row.size()); !prepared) {
+      std::int32_t selected_token = 0;
+      bool sampled_distribution = false;
+      std::size_t sampled_offset = 0;
+      std::size_t sampled_size = 0;
+      if (b && sampling(**b) && (identity || injective_shortlist)) {
+        auto& scratch_logits = (*b)->draft_logits_scratch_;
+        sampled_offset = scratch_logits.size();
+        if (identity) {
+          scratch_logits.insert(scratch_logits.end(), row.begin(), row.end());
+          sampled_size = row.size();
+        } else {
+          scratch_logits.resize(sampled_offset + full_vocab,
+                                -std::numeric_limits<float>::infinity());
+          for (std::size_t k = 0; k < row.size() && k < drafter_spec.head_ids->size(); ++k) {
+            const std::int32_t tid = (*drafter_spec.head_ids)[k];
+            if (tid >= 0 && std::cmp_less(tid, full_vocab)) {
+              scratch_logits[sampled_offset + static_cast<std::size_t>(tid)] = row[k];
+            }
+          }
+          sampled_size = full_vocab;
+        }
+        const std::span<const float> draft_vocab(scratch_logits.data() + sampled_offset,
+                                                 sampled_size);
+        if (auto prepared = PrepareSamplingScratchFor(**b, draft_vocab.size()); !prepared) {
           return std::unexpected(prepared.error());
         }
-        const std::uint64_t position =
-            std::uint64_t{runner_->slots().positions(slot)} + 1 + draft_logits_.at(slot).size();
         auto sampled = execution::SampleDraft(
-            row, *(*b)->sampling_, {.seed = (*b)->seed_, .stream = 0, .position = position},
+            draft_vocab, *(*b)->sampling_, {.seed = (*b)->seed_, .stream = 0, .position = position},
             (*b)->scratch_);
         if (!sampled) {
           return Error(std::format("sampling: {}", execution::SamplingErrorName(sampled.error())));
         }
-        selected_index = static_cast<std::uint32_t>(*sampled);
-        draft_logits_.at(slot).emplace_back(row.begin(), row.end());
+        selected_token = *sampled;
+        sampled_distribution = true;
       } else {
         selected_index = static_cast<std::uint32_t>(Argmax(row));
+        auto token = en::DrafterHeadToken(drafter_spec, selected_index, logit_width_);
+        if (!token) return Error(token.error());
+        selected_token = *token;
       }
-      auto token = en::DrafterHeadToken(drafter_spec, selected_index, logit_width_);
-      if (!token) return Error(token.error());
-      proposed.push_back(*token);
+      if (selected_token < 0 || std::cmp_greater_equal(selected_token, logit_width_)) {
+        return Error("a draft returned a token outside the target vocabulary");
+      }
+      proposed.push_back(selected_token);
+      if (sampled_distribution) {
+        slot_proposals.push_back(DraftProposalMeta{
+            .kind = DraftProposalKind::kSampledDistribution,
+            .token = selected_token,
+            .position = position,
+            .logits_offset = sampled_offset,
+            .logits_size = sampled_size});
+      } else {
+        slot_proposals.push_back(DraftProposalMeta{
+            .kind = DraftProposalKind::kPointMass,
+            .token = selected_token,
+            .position = position,
+            .logits_offset = 0,
+            .logits_size = 0});
+      }
     }
     if (history_copy_fallback_ && b && proposed.size() < want) {
+      const std::size_t prior_count =
+          slot_proposals.size() >= proposed.size() ? slot_proposals.size() - proposed.size() : 0;
       std::vector<execution::DraftProposal> learned;
-      learned.reserve(proposed.size());
-      for (const auto tok : proposed) {
+      learned.reserve(slot_proposals.size());
+      for (const auto& prev : slot_proposals) {
         learned.push_back(
-            execution::DraftProposal{.token = tok,
+            execution::DraftProposal{.token = prev.token,
                                      .source = execution::ProposalSource::kLearnedDrafter,
                                      .confidence = 1.0f});
       }
-      const auto merged = ProposeDraftsWithHistory(**b, learned, want);
-      for (std::size_t k = proposed.size(); k < merged.size(); ++k) {
+      const auto merged = ProposeDraftsWithHistory(**b, learned, prior_count + want);
+      for (std::size_t k = slot_proposals.size(); k < merged.size(); ++k) {
         if (merged[k].token >= 0 && std::cmp_less(merged[k].token, logit_width_)) {
           proposed.push_back(merged[k].token);
-          if (sampling(**b) && identity) {
-            draft_logits_.at(slot).emplace_back();
-          }
+          slot_proposals.push_back(DraftProposalMeta{
+              .kind = DraftProposalKind::kPointMass,
+              .token = merged[k].token,
+              .position = base_pos + slot_proposals.size(),
+              .logits_offset = 0,
+              .logits_size = 0});
         }
       }
     }
@@ -638,6 +745,14 @@ en::DecodingPolicy Llm::Policy() {
   policy.judge =
       [this](std::uint32_t slot, std::span<const std::int32_t> verified,
              std::span<const std::byte> outputs) -> std::expected<en::Verdict, std::string> {
+    struct ClearDraftProposalsGuard {
+      Llm& self;
+      std::uint32_t slot;
+      ~ClearDraftProposalsGuard() {
+        self.draft_proposals_.at(slot).clear();
+        self.draft_confidences_.at(slot).clear();
+      }
+    } clear_guard{*this, slot};
     auto branch = this->branch(slot);
     if (!branch) return std::unexpected(branch.error());
     if (verify_tokens_.at(slot)) {
@@ -655,8 +770,6 @@ en::DecodingPolicy Llm::Policy() {
                                               verified.size() - 1,
                                               verdict->keep > 0 ? verdict->keep - 1 : 0);
       }
-      draft_logits_.at(slot).clear();
-      draft_confidences_.at(slot).clear();
       return verdict;
     }
     auto rows = HeadRows(outputs);
@@ -670,7 +783,7 @@ en::DecodingPolicy Llm::Policy() {
     kept_rows.clear();
     std::optional<chat::ToolSampling> tentative;
     if ((*branch)->tool_sampling_) tentative = *(*branch)->tool_sampling_;
-    const auto& slot_draft_logits = draft_logits_.at(slot);
+    const auto& slot_draft_proposals = draft_proposals_.at(slot);
     std::uint32_t m = 0;
     std::int32_t next = -1;
     for (;; ++m) {
@@ -679,9 +792,17 @@ en::DecodingPolicy Llm::Policy() {
       const std::uint64_t position = std::uint64_t{pos} + m + 1;
       std::int32_t token = -1;
       if (m + 1 < verified.size()) {
-        const std::span<const float> draft_row = m < slot_draft_logits.size()
-                                                     ? std::span<const float>(slot_draft_logits[m])
-                                                     : std::span<const float>{};
+        std::span<const float> draft_row{};
+        if (m < slot_draft_proposals.size()) {
+          const auto& meta = slot_draft_proposals[m];
+          const auto& scratch_logits = (*branch)->draft_logits_scratch_;
+          if (meta.kind == DraftProposalKind::kSampledDistribution &&
+              meta.token == verified[m + 1] && meta.position == position &&
+              meta.logits_offset + meta.logits_size <= scratch_logits.size()) {
+            draft_row =
+                std::span<const float>(scratch_logits).subspan(meta.logits_offset, meta.logits_size);
+          }
+        }
         auto keep = Keep(**branch, *row, verified[m + 1], position, token,
                          tentative ? &*tentative : nullptr, draft_row);
         if (!keep) return std::unexpected(keep.error());
@@ -726,7 +847,7 @@ en::DecodingPolicy Llm::Policy() {
       acceptance_profiles_.at(slot).Observe(execution::ProposalSource::kLearnedDrafter,
                                             verified.size() - 1, m);
     }
-    draft_logits_.at(slot).clear();
+    draft_proposals_.at(slot).clear();
     draft_confidences_.at(slot).clear();
     en::Verdict verdict{.keep = m + 1, .tokens = {}};
     verdict.tokens.assign(verified.begin() + 1, verified.begin() + 1 + m);
@@ -1000,7 +1121,7 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
     verify_tokens_.at(slot) = owner_device;
     want_rows_.at(slot) = unit.step.need_logits;
     verified_rows_.at(slot).clear();
-    draft_logits_.at(slot).clear();
+    draft_proposals_.at(slot).clear();
     draft_confidences_.at(slot).clear();
     work.push_back({.slot = slot,
                     .history = unit.step.all,
@@ -1009,6 +1130,16 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
                     .score = {}});
   }
   SyncDrafters(work);
+  const bool any_sampled =
+      std::ranges::any_of(units, [this](const auto& unit) { return sampling(*unit.branch); });
+  if (any_sampled && runner_) en::SetDraftLogitsReadback(&*runner_, true);
+  struct DraftReadbackGuard {
+    en::ModelRunner* runner;
+    bool active;
+    ~DraftReadbackGuard() {
+      if (active && runner != nullptr) en::SetDraftLogitsReadback(runner, false);
+    }
+  } draft_readback_guard{runner_ ? &*runner_ : nullptr, any_sampled};
   const en::DecodeReport report = speculative_->Step(work);
   std::uint32_t complete = 0, committed = 0;
   for (std::size_t i = 0; i < units.size(); ++i) {
@@ -1024,6 +1155,8 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
       // Nothing was kept: the verify did not run or was undone whole.
       unit.failed_prefix_valid = StateUsableFor(*unit.branch);
       verified_rows_.at(slot).clear();
+      draft_proposals_.at(slot).clear();
+      draft_confidences_.at(slot).clear();
       continue;
     }
     if (wave_mode_ && unit.step.left >= verify_rows_ && out.proposed.size() + 1 == verify_rows_ &&
@@ -1163,7 +1296,11 @@ bool Llm::GenerationCohortUsable() const {
 }
 
 Status Llm::PrepareSamplingScratchFor(Branch& branch, std::size_t rows) {
-  if (rows != logit_width_) {
+  const std::size_t vocab_rows =
+      tokenizer_ && tokenizer_->size() > 0 && tokenizer_->size() < logit_width_
+          ? tokenizer_->size()
+          : std::size_t{logit_width_};
+  if (rows != logit_width_ && rows != vocab_rows) {
     return Error(std::format("{}'s sampling needs its whole head row", name_));
   }
   // Top-k may reserve 2k: the whole bound, before the first sample.
@@ -1313,6 +1450,11 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
                                                      execution::AdaptiveWaveMode::Mode::kPlain);
           },
       .catch_up_stage = catch_up_stage};
+  for (const auto idx : of) {
+    const auto& unit = prepared[idx];
+    en::StepTransaction::PrefetchUpcomingPleRows(*runner_, 0, unit.all, unit.past + unit.rows,
+                                                 prefill_.chunk_rows);
+  }
   en::PrefillOrchestrator prefill(*runner_, *composer_, prefill_);
   const auto report = prefill.StepPrepared(units, peers, continuation);
   if (report.refusal) {
@@ -1540,7 +1682,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       verify_tokens_.at(slot) = owner_device;
       want_rows_.at(slot) = unit.step.need_logits;
       verified_rows_.at(slot).clear();
-      draft_logits_.at(slot).clear();
+      draft_proposals_.at(slot).clear();
       draft_confidences_.at(slot).clear();
       spec_work.push_back({.slot = slot,
                            .history = unit.step.all,
@@ -1731,6 +1873,17 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
     return verify_report;
   };
 
+  const bool any_sampled_wave = std::ranges::any_of(spec_indices, [&](std::size_t idx) {
+    return generations[idx].branch != nullptr && sampling(*generations[idx].branch);
+  });
+  if (any_sampled_wave && runner_) en::SetDraftLogitsReadback(&*runner_, true);
+  struct WaveDraftReadbackGuard {
+    en::ModelRunner* runner;
+    bool active;
+    ~WaveDraftReadbackGuard() {
+      if (active && runner != nullptr) en::SetDraftLogitsReadback(runner, false);
+    }
+  } wave_draft_readback_guard{runner_ ? &*runner_ : nullptr, any_sampled_wave};
   const en::DecodeReport report = speculative_->Step(spec_work, verify_runner);
   if (!verify_ran && (!prompts.empty() || spec_indices.size() < generations.size())) {
     (void)verify_runner({}, {}, {});
@@ -1748,6 +1901,8 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       unit.result = Error(out.refusal->what);
       unit.failed_prefix_valid = StateUsableFor(*unit.branch);
       verified_rows_.at(slot).clear();
+      draft_proposals_.at(slot).clear();
+      draft_confidences_.at(slot).clear();
       continue;
     }
     if (wave_mode_ && unit.step.left >= verify_rows_ && out.proposed.size() + 1 == verify_rows_ &&
@@ -2049,6 +2204,16 @@ std::expected<std::vector<en::LiveState::Range>, std::string> Llm::CheckpointRan
   return runner_->slots().CheckpointRanges(slot, positions);
 }
 
+std::expected<std::vector<en::LiveState::Range>, std::string> Llm::MutableCheckpointRangesFor(
+    const Branch& branch, std::uint32_t positions) const {
+  if (auto built = Built(); !built) return std::unexpected(built.error());
+  const std::uint32_t slot = Slot(branch);
+  if (positions != runner_->slots().positions(slot)) {
+    return Error(std::format("{}'s checkpoint boundary differs from its completed state", name_));
+  }
+  return runner_->slots().MutableCheckpointRanges(slot, positions);
+}
+
 std::expected<std::vector<en::LiveState::Range>, std::string> Llm::FullCheckpointRangesFor(
     const Branch& branch, std::uint32_t positions) const {
   if (auto built = Built(); !built) return std::unexpected(built.error());
@@ -2079,11 +2244,13 @@ Status Llm::CheckCheckpointMetadataFor(const Branch& /*branch*/, std::uint32_t p
 
 Status Llm::PreparePositionRestoreFor(Branch& branch, std::uint32_t position, std::uint32_t cursor,
                                       std::span<const en::LiveState::Range> footprint,
-                                      std::string_view layout, bool full_footprint) {
+                                      std::string_view layout, bool full_footprint,
+                                      bool mutable_ranges) {
   if (auto checked = CheckCheckpointMetadataFor(branch, position, cursor, footprint); !checked) {
     return checked;
   }
-  return runner_->slots().PrepareRestore(Slot(branch), position, footprint, layout, full_footprint);
+  return runner_->slots().PrepareRestore(Slot(branch), position, footprint, layout, full_footprint,
+                                         mutable_ranges);
 }
 
 Status Llm::CompletePositionRestoreFor(Branch& branch, std::uint32_t position) {

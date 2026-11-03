@@ -610,12 +610,13 @@ Outputs DecomposeSsmScan(D& d, const ParamBytes&) {
     return b.View(x, S(xt.ne(0), 1, xt.ne(1), xt.ne(3)), Nb{xt.nb[0], xt.nb[1], xt.nb[1], xt.nb[3]},
                   i * xt.nb[2]);
   };
-  // Spread q or k across all tokens at once: head h reads h % Hk and sequence
-  // s reads s / (B / Bq), producing [Sk, H, T, B].
+  // Spread q or k across all tokens at once: head h reads contiguous group
+  // h / (H / Hk) and sequence s reads s / (B / Bq), producing [Sk, H, T, B].
   const auto spread_all = [&](TensorId x) {
     TensorId y = x;
     if (hk != h) {
-      y = b.Repeat(y, S(sk, h, t, bq));
+      y = b.Reshape(d.Packed(y), S(sk, 1, hk, t * bq));
+      y = b.Reshape(b.Repeat(y, S(sk, h / hk, hk, t * bq)), S(sk, h, t, bq));
     }
     if (bq != seqs) {
       y = b.Reshape(d.Packed(y), S(sk * h * t, 1, bq));

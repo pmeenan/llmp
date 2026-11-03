@@ -385,7 +385,7 @@ constexpr std::array kPhi3GgufTensors = {
 };
 
 constexpr std::array kPhi3Params{
-    LLMP_DENSE_DECODER_CORE_PARAMS(Transform::kNone, "normal"),
+    LLMP_DENSE_DECODER_CORE_PARAMS(Transform::kNone, "neox"),
     Flag("attention", "qkv_fused", true),
     Flag("ffn", "gated", false),
     KeyEquals("attention", "longrope", "rope.scaling.type", "longrope"),

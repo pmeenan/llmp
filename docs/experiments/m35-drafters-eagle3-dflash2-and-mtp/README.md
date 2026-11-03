@@ -7,7 +7,6 @@
 
 This spike implements the M3.5 drafter family inspection, tensor verification, and mathematical reference operator pipelines in `src/model/drafter_pipeline.{h,cc}`, covering all 8 drafter family variants across 15 archived checkpoints on `/mnt/llm` (`docs/plan.md` lines 1966–2000, `docs/m35-families.md` lines 250–310).
 
-- **Prospective Protocol**: `/tmp/protocol-m35-drafters-eagle3-dflash2-and-mtp.md`
 - **Protocol SHA-256**: `6d668eb16d5aa8585b88bd0a4f4a19f16c79ccb14786daf52c2366bafba1992a`
 
 ## Drafter Family Variants

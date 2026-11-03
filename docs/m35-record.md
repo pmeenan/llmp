@@ -125,9 +125,7 @@ Both final CTest inventories have 4,330 entries and SHA-256
 `3e59b0b4bb6a094f4422ff244c9cad4044107dc572e520dfae64614cc97612f3`;
 the 41-input final source manifest is
 `df61ea3ddca875710e094d7c55d12e7480fde1b29112a8883852a454f2575d53`.
-Initial failures, source/binary manifests, positive supervisor waits and exact
-XML audits remain outside Git under `/tmp/llmp-m35-orchestrator-W5cvJM` until
-milestone closeout. M3.5 and U7 remain open.
+M3.5 and U7 remain open.
 
 Shared prompt-completion publication (`7e34a9e3`, 2026-10-30) now keeps the chosen token
 inside its prompt session until direct generation handoff. Scalar, joined and
@@ -675,8 +673,7 @@ Final merged F17–F20 checks (2026-10-30):
 ## Reference-free quality tripwires foundation (2026-10-31)
 
 Implemented the shared, reference-free quality tripwire tooling and diagnostic
-protections ([details](experiments/m35-quality-tripwires/README.md), prospective protocol
-`/tmp/protocol-m35-quality-tripwires.md`, SHA-256 `4fb60bd0b2c1c69a7519e53c825e956dc7501e927a85aa6d98413f79089f9431`):
+protections ([details](experiments/m35-quality-tripwires/README.md)):
 - Sampler PIT/KS uniformity verification (`src/execution/sampling.h`, `src/execution/sampling.cc`):
   `RandomizedPit` over exact filtered distributions, asymptotic `KolmogorovSmirnovBound`,
   and `EvaluatePitUniformity` on live rollouts.
@@ -702,8 +699,7 @@ zero skips, and default behaviors unchanged.
 ## Model-card sampling defaults fallback at import (2026-10-31)
 
 Implemented the model-card (`README.md`) sampling defaults fallback at import
-([details](experiments/m35-model-card-sampling/README.md), prospective protocol
-`/tmp/protocol-m35-model-card-sampling.md`, SHA-256 `c13bf2084cd345aad254b56ebb35e6d9c2f35cbed909c76871440fbd7c8985f5`):
+([details](experiments/m35-model-card-sampling/README.md)):
 - `ParseModelCardSamplingDefaults` (`src/import/sampling_defaults.h`,
   `src/import/sampling_defaults.cc`) parses `temperature`, `top_p`, `top_k`,
   `min_p`, and `do_sample` from YAML frontmatter, Markdown bullets, Markdown
@@ -719,8 +715,7 @@ Implemented the model-card (`README.md`) sampling defaults fallback at import
 ## Throughput-first scheduling: calibrated unit-time starvation bound (2026-10-31)
 
 Implemented the calibrated unit-time starvation bound foundation for concurrent
-requests on a resident model ([details](experiments/m35-starvation-bound/README.md), prospective protocol
-`/tmp/protocol-m35-starvation-bound.md`, SHA-256 `64738ca91f18137e1732321aaa0a417c0d2414a219570fce3d82efc57ce1e35c`):
+requests on a resident model ([details](experiments/m35-starvation-bound/README.md)):
 - Configuration (`src/config/node_config.h`, `src/config/node_config.cc`, `packaging/llmp.example.toml`, `docs/runtime-serving.md`):
   `kDefaultStarvationBoundSeconds = 60` and `[client] starvation_bound_seconds` (1 to 2,592,000 s; default 60 s).
 - Cohort scheduler (`src/scheduler/cohort_schedule.h`, `src/scheduler/cohort_schedule.cc`):
@@ -737,9 +732,7 @@ Targeted validation on `spark` passes `config_test`, `cohort_schedule_test`, `ll
 
 Implemented registered `io_uring` buffers on the host-VMM landing zone and bounded
 batched copies on a low-priority stream for spills (`docs/plan.md` lines 1097–1098;
-`docs/flare-assessment.md` §11; [evidence and tests](experiments/m35-uring-fixed-spill-stream/README.md),
-prospective protocol `/tmp/protocol-m35-uring-fixed-spill-stream.md`,
-SHA-256 `296532da8f535e49c5d7102045206ebb611c24ab73d3c7cf23ec4553debc486f`):
+`docs/flare-assessment.md` §11; [evidence and tests](experiments/m35-uring-fixed-spill-stream/README.md)):
 - `platform::IoUring` implements `RegisterBuffers`, `UnregisterBuffers`, `PrepareReadFixed`,
   and `PrepareWriteFixed`.
 - `providers::UringStorage` implements `RegisterBuffers` (aligned at 4 KiB), uses
@@ -761,8 +754,7 @@ SHA-256 `296532da8f535e49c5d7102045206ebb611c24ab73d3c7cf23ec4553debc486f`):
 ## Inline XXH3 integrity hashing in spill and checkpoint paths (2026-10-31)
 
 Implemented XXH3-128 inline integrity hashing in conversation spill and checkpoint paths
-([details](experiments/m35-xxh3-integrity/README.md), prospective protocol
-`/tmp/protocol-m35-xxh3-integrity.md`, SHA-256 `a8e2e2aca6aaa158d1a6df3e696bba9bcd0d8c42e26bfb6c2231f6a21382c873`):
+([details](experiments/m35-xxh3-integrity/README.md)):
 - `base::Xxh3` (`src/base/xxh3.h`, `src/base/xxh3.cc`): pure C++23 implementation of XXH3
   (64-bit and 128-bit variants, one-shot and streaming `Xxh3`) passing official xxHash test
   vectors across all length tiers (`0..16`, `17..128`, `129..240`, `>240`) and arbitrary chunk boundaries.
@@ -778,9 +770,7 @@ Implemented XXH3-128 inline integrity hashing in conversation spill and checkpoi
 
 Implemented the shared speculation mechanisms from `docs/plan.md` ("Drafter confidence calibration screen",
 "Sampled speculation", and "History-copy drafts", lines 462–506; `docs/flare-assessment.md` §3, §7;
-[evidence and tests](experiments/m35-sampled-speculation-history-drafts/README.md), prospective protocol
-`/tmp/protocol-m35-sampled-speculation-history-drafts.md`,
-SHA-256 `ffed8fa3dfd360212c41c357203ecd3fb83ac97b8d7d908dd636a60071bb1e3a`):
+[evidence and tests](experiments/m35-sampled-speculation-history-drafts/README.md)):
 - `src/execution/sampling.h`, `src/execution/sampling.cc`:
   - Added `kDraftStream` (`1ULL << 61`), `SampleDraft(draft_logits, params, key, scratch)`, and
     `VerifySampledDraft(target_logits, draft_logits, draft, params, key, scratch)`.
@@ -810,7 +800,7 @@ SHA-256 `ffed8fa3dfd360212c41c357203ecd3fb83ac97b8d7d908dd636a60071bb1e3a`):
 
 ## Prefix keys, message-prefix and differential reply boundaries, and prefill hit verification (2026-10-31)
 
-Implemented the shared prefix key and boundary infrastructure from `docs/plan.md` ("Shared prefix cache, generic over state contracts, if prompts share prefixes", lines 1266–1305), `docs/flare-assessment.md` §4 & §11, and `docs/locals-assessment.md` §3 ([details](experiments/m35-prefix-keys-boundaries/README.md), prospective protocol `/tmp/protocol-m35-prefix-keys-boundaries.md`, SHA-256 `167152658f9459fdc0dd38568147cde24a812a98d90957fc358293b5092eb723`):
+Implemented the shared prefix key and boundary infrastructure from `docs/plan.md` ("Shared prefix cache, generic over state contracts, if prompts share prefixes", lines 1266–1305), `docs/flare-assessment.md` §4 & §11, and `docs/locals-assessment.md` §3 ([details](experiments/m35-prefix-keys-boundaries/README.md)):
 - `PrefixDomain` (`src/runtime/prefix_key.h`, `src/runtime/prefix_key.cc`): domain-separated by D-055's full identity (`artifact_id`, `plan_id`, `caller_scope`, and sorted positional `ConditioningInput` entries), hashing into 64-token chained XXH3 blocks (`kPrefixBlockTokens = 64`) and exact full-block (`tail_count = 0`) and mid-block (`tail_count = r`) `PrefixEndpointKey` representations.
 - `PrefixBucketTable`: indexes endpoints into per-block buckets keyed by `endpoint_digest` (full blocks) or `parent_digest` (mid-block tails), providing longest matching prefix resolution in $\le \lceil L / 64 \rceil + 1$ bucket probes with hit-only `last_used` and `reuses` refresh under independent 168h retention ($T_{\text{prefix}}$).
 - `SharedPrefixTransfers`: coordinates concurrent restoration of identical prefix endpoints with leader/follower deduplication (`TransferAcquire{.ticket_id, .is_leader}`).
@@ -821,8 +811,7 @@ Implemented the shared prefix key and boundary infrastructure from `docs/plan.md
 ## Checkpoints off the turn path: mutable byte ranges, pipelining, and write-behind staging (2026-10-31)
 
 Measured and implemented checkpoints off the turn path
-([details](experiments/m35-checkpoints-off-turn-path/README.md), prospective protocol
-`/tmp/protocol-m35-checkpoints-off-turn-path.md`, SHA-256 `a479f0621e1d7b5f2f14dd25035e35e53cdf23200de85023cedb404514d3d4aa`):
+([details](experiments/m35-checkpoints-off-turn-path/README.md)):
 - `src/engine/checkpoint_file.h`, `src/engine/checkpoint_file.cc`, `src/model/state_contract.h`, `src/model/state_contract.cc`:
   - `CheckpointMutableRanges` and `MeasureMutableVsWholePageStateBytes`: intersects live state extents with contract `writes`, clipping and
     coalescing disjoint mutated intervals into subranges ($0 < \text{bytes} \le 2\text{ MiB}$).
@@ -843,7 +832,7 @@ Measured and implemented checkpoints off the turn path
 
 ## Token-keyed row read-ahead and device-keyed row delivery (2026-10-31)
 
-Implemented token-keyed row read-ahead and device-keyed row delivery from `docs/plan.md` ("Token-keyed row read-ahead, measure first", lines 1327–1348), `docs/deepinfer-assessment.md` §4, and `docs/flare-assessment.md` §2 ([details](experiments/m35-token-keyed-row-read-ahead/README.md), prospective protocol `/tmp/protocol-m35-token-keyed-row-read-ahead.md`, SHA-256 `17622b5793917c87661d78a678d949535591c08429d78fa7218284fc5e111327`):
+Implemented token-keyed row read-ahead and device-keyed row delivery from `docs/plan.md` ("Token-keyed row read-ahead, measure first", lines 1327–1348), `docs/deepinfer-assessment.md` §4, and `docs/flare-assessment.md` §2 ([details](experiments/m35-token-keyed-row-read-ahead/README.md)):
 - `MeasurePleRowReuse` (`src/engine/ple_rows.h`, `src/engine/ple_rows.cc`): measures total lookups, within-chunk vs global distinct rows, cross-chunk repeated rows, landing bytes, global distinct 4 KiB block bytes, and repeated block bytes across multi-chunk sequences. Confirmed that cross-chunk row reuse across distinct conversational turns is small (< 5%), so a persistent row cache does not justify its footprint compared to stream-overlapped read-ahead.
 - Two-phase read-ahead (`PleRowReadAhead` in `src/engine/ple_rows.h`, `src/engine/ple_rows.cc`): non-blocking `Begin`, incremental progress `Pump`, and polling `Wait` matching `ReadPleRows` bit-for-bit while preserving unknown-submission wait and failed-read drain invariants.
 - Device-keyed row delivery (`DeviceRowMailboxHeader`, `DeviceRowMailboxView`): 64-byte aligned host-mapped mailbox with atomic sequence synchronization (`PublishDeviceRowRequest`, `ServiceDeviceRowMailbox`), servicing GPU-selected decode and draft token rows into pinned landing memory with zero CPU payload copies (D-081) and gathering into device slots via `GatherPleRows`.
@@ -853,8 +842,7 @@ Implemented token-keyed row read-ahead and device-keyed row delivery from `docs/
 ## Messages route and Claude Code profile (2026-10-31)
 
 Implemented the Anthropic Messages route and Claude Code client profile on the runtime front door
-([details](experiments/m35-messages-route/README.md), prospective protocol
-`/tmp/protocol-m35-messages-route.md`, SHA-256 `ea4e6615332ceab62d7181dd93f329855179d4954f9534797107fd1b807a00a9`):
+([details](experiments/m35-messages-route/README.md)):
 - `POST /v1/messages` request parsing (`ParseMessagesRequest` in `src/runtime/api.{h,cc}`):
   - Top-level `system` strings and text block arrays parsed into leading `Role::kSystem` messages.
   - Standalone `x-anthropic-billing-header:` attribution blocks on block 0 of an array are stripped so that shared-prefix caching excludes per-conversation fingerprinting; merged blocks or later entries are retained intact.
@@ -872,7 +860,7 @@ Implemented the Anthropic Messages route and Claude Code client profile on the r
 
 ## Reduce remaining repeated Setup graph construction/selection cost (2026-10-31)
 
-Implemented M3.5 plan item "Reduce remaining repeated Setup graph construction/selection cost" (`docs/plan.md` lines 1060–1063; `docs/optimization-inventory.md` T96) ([details](experiments/m35-setup-graph-reuse/README.md), prospective protocol `/tmp/protocol-m35-setup-graph-reuse.md`, SHA-256 `6f079fc948a8bb1d2f8018046fab894c1681a1eb66fcae7259d6b2fd08ee9f39`):
+Implemented M3.5 plan item "Reduce remaining repeated Setup graph construction/selection cost" (`docs/plan.md` lines 1060–1063; `docs/optimization-inventory.md` T96) ([details](experiments/m35-setup-graph-reuse/README.md)):
 - **Eliminate redundant `BuildStep` loop in `PrepareComponentPlacement` (`src/runtime/component_build.cc`):**
   Replaced the redundant `for (const planner::StepShape& s : setup)` loop calling `components::BuildStep` for speculating drafters with a single `components::VisitWeightBindings` traversal. This eliminates $N_{\text{setup}}$ full `ir::Graph` constructions before `ModelRunner::Setup` begins.
 - **Reuse `ir::InferenceCache` across consecutive `Setup` builds via `SharedCompilerAllowance` (`src/ir/infer.{h,cc}`, `src/engine/component_source.{h,cc}`):**
@@ -884,8 +872,7 @@ Implemented M3.5 plan item "Reduce remaining repeated Setup graph construction/s
 ## NVFP4 and MXFP4 scale compression (CSF) in the importer (2026-10-31)
 
 Implemented scale compression (CSF) streaming decoding in `src/import/` for NVFP4 and MXFP4 checkpoints
-([details](experiments/m35-nvfp4-csf-decoder/README.md), prospective protocol
-`/tmp/protocol-m35-nvfp4-csf-decoder.md`, SHA-256 `fbd36819470428daec7264231ff8bb4d3f01d8e69ab563aa3158106982093e8b`):
+([details](experiments/m35-nvfp4-csf-decoder/README.md)):
 - Shard and container paths:
   - Allowed relative `"tensors/<filename>.safetensors"` shard paths in `src/import/readers/safetensors.cc`, `src/import/archive_input.cc`, `src/artifact/artifact.cc`, and `src/import/writer.cc` under `artifact::schema::IsKeptName` and `ShardName`, enabling source provenance for split-directory checkpoints (`Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD`, `GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD`, `DeepSeek-V4-Flash-Vision-Exp-lossless-CSF`).
 - Quantization parsing and pairing:
@@ -905,8 +892,7 @@ Implemented scale compression (CSF) streaming decoding in `src/import/` for NVFP
 ## Minimal Shared-Prefix Reuse Across Conversations (2026-10-31)
 
 Implemented cross-conversation shared-prefix capture, lookup, and restoration in `src/runtime/`
-([details](experiments/m35-shared-prefix-reuse/README.md), prospective protocol
-`/tmp/protocol-m35-shared-prefix-reuse.md`, SHA-256 `dd3216e4d3a2c267d7a3a7e74532be341b2495a9361767173254d574c6063205`):
+([details](experiments/m35-shared-prefix-reuse/README.md)):
 - Renderer-reported declared prefix boundary in `Llm::RenderChat` (`src/runtime/serving.h`, `src/runtime/llm.cc`):
   - Resolves `BoundaryKind::kPrefixEnd` to an exact token position `< ids.size()`.
   - Tokenizes prefix with special token spans and guarantees strict prefix equality (`CommonPrefix(prefix_ids, ids) == prefix_ids.size()`) without per-template rules.
@@ -927,7 +913,7 @@ Implemented cross-conversation shared-prefix capture, lookup, and restoration in
 
 ## Mixed prefill and generation waves for speculative models (2026-10-31, Spike 26)
 
-Implemented M3.5 plan item "Mixed prefill and generation waves for every model" (`docs/plan.md` lines 1942–1948; Spike 26; `docs/decisions.md` D-102 2026-10-20 amendment; [Flare](docs/flare-assessment.md#owner-decision-aggregate-completion-over-cadence)) ([details](experiments/m35-mixed-speculative-waves/README.md), prospective protocol `/tmp/protocol-m35-mixed-speculative-waves.md`, SHA-256 `1ffeed5ce011d4dc7f9066325cdaf0fe382f88c33b23ae75a4f1ac491dd7a0b4`):
+Implemented M3.5 plan item "Mixed prefill and generation waves for every model" (`docs/plan.md` lines 1942–1948; Spike 26; `docs/decisions.md` D-102 2026-10-20 amendment; [Flare](docs/flare-assessment.md#owner-decision-aggregate-completion-over-cadence)) ([details](experiments/m35-mixed-speculative-waves/README.md)):
 - **Admit `origin_phase == Phase::kVerify` on mixed causal `kPrefill` steps:**
   Admitted multi-row verify segments ($1 + D$ rows, `outputs == rows`, `want_head == true`) on stage 0 prefill in `step.{h,cc}`, `model_runner.cc`, and `execution_contract.cc`. In GDN and PLE blocks (`gdn.cc`, `ple.cc`), emitted `f.step.Save(...)` snapshots rather than `b.CacheStore(...)` cache commits for verify segments. In `StepTransaction::Publish`, advanced positions only for non-verify segments, deferring verify position advancements and commits to `SlotLifecycle::Accept` / `DiscardVerify`.
 - **Extend `WaveComposer` to join `kPrefill`, `kDecode`, and `kVerify`:**
@@ -940,7 +926,7 @@ Implemented M3.5 plan item "Mixed prefill and generation waves for every model" 
 
 ## DSpark confidence calibration screen and confidence-budgeted verification (2026-10-31, Spike 28)
 
-Implemented M3.5 plan item "DSpark `conf_proj` calibration screen and confidence-budgeted verification width" (`docs/plan.md` lines 1954–1956; Spike 28; `docs/decisions.md` D-102 2026-10-20 amendment; [Flare](docs/flare-assessment.md#owner-decision-aggregate-completion-over-cadence)) ([details](experiments/m35-dspark-confidence-budget/README.md), prospective protocol `/tmp/protocol-m35-dspark-confidence-budget.md`, SHA-256 `71c203aeb8be017f4e4b2ece97c21331b1f66fb3e6a6810e272c0cd42e13a4c9`):
+Implemented M3.5 plan item "DSpark `conf_proj` calibration screen and confidence-budgeted verification width" (`docs/plan.md` lines 1954–1956; Spike 28; `docs/decisions.md` D-102 2026-10-20 amendment; [Flare](docs/flare-assessment.md#owner-decision-aggregate-completion-over-cadence)) ([details](experiments/m35-dspark-confidence-budget/README.md)):
 - **Sinkhorn Pre-Norm Hidden State Carry (`src/components/hc.{h,cc}`, `src/components/step.{h,cc}`):**
   Emitted pre-norm hidden stream sum `carry = sum` in `hc.mix` at `Site::kFinalNorm` when `f.carry_needed` is asserted; wired carry activation in `step.cc` when the output stage is `head.linear` with `confidence = true`. Admitted 1-column shapes across rank 1 and rank 2 in `CheckRole`.
 - **Markov Confidence Head (`src/components/blocks.cc`):**
@@ -954,7 +940,7 @@ Implemented M3.5 plan item "DSpark `conf_proj` calibration screen and confidence
 
 ## Image size adjustment, rectangular 3-axis RoPE, RGB/RGBA PNG encoding and pre-decode media header bounds (2026-10-31, Spike 32)
 
-Implemented M3.5 plan items for image size adjustment, Ming-Image 3-axis RoPE / 4-channel RGBA PNG output, and pre-decode media header bounds (`docs/plan.md` lines 2219–2226, 2263–2286; Spike 32; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-image-size-and-media-intake/README.md), prospective protocol `/tmp/protocol-m35-image-size-and-media-intake.md`, SHA-256 `4012fd45d054ecabfd346ca643922afb1d249286302e3690fc2bf454d63dfab5`):
+Implemented M3.5 plan items for image size adjustment, Ming-Image 3-axis RoPE / 4-channel RGBA PNG output, and pre-decode media header bounds (`docs/plan.md` lines 2219–2226, 2263–2286; Spike 32; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-image-size-and-media-intake/README.md)):
 - **Image Size Adjustment (`src/model/image_pipeline.{h,cc}`):**
   Added `AdjustImageSize` and `ParseAndAdjustImageSize` scaling both sides down by a single factor $s = \min(\text{max\_side}/\max(w,h), \sqrt{\text{max\_pixels}/(w \cdot h)})$ when either bound is exceeded, rounding down to a multiple of `granule` (at least one granule), recording `adjusted` and `log_message`, and refusing only malformed or non-positive inputs.
 - **Rectangular & Profile-Driven 3-Axis Denoiser RoPE (`src/model/image_pipeline.{h,cc}`):**
@@ -966,7 +952,7 @@ Implemented M3.5 plan items for image size adjustment, Ming-Image 3-axis RoPE / 
 
 ## Audio intake header bounds, 30-second window splitting, 128-bin log-mel filterbank and 24 kHz WAV encoding (2026-10-31, Spike 33)
 
-Implemented M3.5 plan items for audio pre-decode header bounds, 30-second window splitting without refusal (D-102), 16 kHz 128-bin log-mel feature extraction, and 24 kHz WAV encoding (`docs/plan.md` lines 2213–2226, 2290–2300; Spike 33; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-audio-intake-and-windowing/README.md), prospective protocol `/tmp/protocol-m35-audio-intake-and-windowing.md`, SHA-256 `66e9880301f026e1a21678ae3bf79c68a1081aa7b8b7203b7c879e8f5d1be77f`):
+Implemented M3.5 plan items for audio pre-decode header bounds, 30-second window splitting without refusal (D-102), 16 kHz 128-bin log-mel feature extraction, and 24 kHz WAV encoding (`docs/plan.md` lines 2213–2226, 2290–2300; Spike 33; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-audio-intake-and-windowing/README.md)):
 - **Pre-Decode Audio Header Inspection (`src/model/audio_pipeline.{h,cc}`):**
   Added `InspectWavHeader` validating RIFF `WAVE` containers (`fmt ` and `data` chunks, PCM 16/24/32-bit, WAVE_FORMAT_EXTENSIBLE, and IEEE Float32) and enforcing `max_bytes` and `max_duration_seconds` before decoding any audio samples.
 - **WAV Decoding, Downmixing, Resampling & 30s Window Splitting (`src/model/audio_pipeline.{h,cc}`):**
@@ -978,7 +964,7 @@ Implemented M3.5 plan items for audio pre-decode header bounds, 30-second window
 
 ## LongRoPE magnitude scaling, LayerNorm and parallel blocks, logit scaling and Phi-3 / Command R / Cohere 2 mappings (2026-10-31, Spike 29)
 
-Implemented M3.5 legacy-tier component and mapping features for LongRoPE, LayerNorm, parallel attention + FFN blocks, logit scaling, and Phi-3 / Command R / Cohere 2 declarative mappings (`docs/plan.md` lines 2024–2025; Spike 29) ([details](experiments/m35-legacy-longrope-parallel-layernorm/README.md), prospective protocol `/tmp/protocol-m35-legacy-longrope-parallel-layernorm.md`, SHA-256 `b3869352c44495433679faf24072d4580ed57f66ab89b2d8a47e4afd9d0b69c8`):
+Implemented M3.5 legacy-tier component and mapping features for LongRoPE, LayerNorm, parallel attention + FFN blocks, logit scaling, and Phi-3 / Command R / Cohere 2 declarative mappings (`docs/plan.md` lines 2024–2025; Spike 29) ([details](experiments/m35-legacy-longrope-parallel-layernorm/README.md)):
 - **LayerNorm & Parallel Blocks (`src/components/defs.h`, `src/components/blocks.cc`, `src/components/attention_core.{h,cc}`, `src/components/attention.cc`, `src/components/ffn.cc`, `src/components/moe.cc`):**
   Added `norm = "rms" | "layer"` (mean-centered LayerNorm via `b.LayerNorm` and `LayerRows`) to `norm.rms`, `attention.dense`, `ffn.glu`, and `ffn.moe`; added `placement = "parallel"` to `attention.dense` (`carry = f.stream`, omitting residual add) and `ffn.glu` (normalizing `f.carry` when valid and adding `f.stream + down + f.carry`).
 - **LongRoPE Magnitude Scaling & Head Logit Scale (`src/components/attention.cc`, `src/components/blocks.cc`):**
@@ -990,7 +976,7 @@ Implemented M3.5 legacy-tier component and mapping features for LongRoPE, LayerN
 
 ## Jev / SystemOne decision API (`POST /v1/systemone`) and confidence contract (2026-10-31, Spike 31)
 
-Implemented M3.5 plan items for the Jev / SystemOne decision route `POST /v1/systemone`, TypeSafe's published confidence formulas, and D-102 permissive question bounds (`docs/plan.md` lines 2228–2253; Spike 31; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-jev-systemone-api/README.md), prospective protocol `/tmp/protocol-m35-jev-systemone-api.md`, SHA-256 `b1a17772d8d9431d287641b31ebed0661175a2eedad74a02a2399a4637e5f074`):
+Implemented M3.5 plan items for the Jev / SystemOne decision route `POST /v1/systemone`, TypeSafe's published confidence formulas, and D-102 permissive question bounds (`docs/plan.md` lines 2228–2253; Spike 31; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-jev-systemone-api/README.md)):
 - **Wire Parsing & D-102 Permissive Bounds (`src/runtime/api.{h,cc}`):**
   Added `ParseSystemOneRequest` accepting both object-map (`{"q1": {...}}`) and array (`[{"id": "q1", ...}]`) question schemas, validating TypeSafe's wire option ranges (`multiple_choice`: 2–255 options, `score`: 2–10 levels) without enforcing Workers AI's 1–64 question count cap (D-102).
 - **Published Confidence Formulas (`src/runtime/api.{h,cc}`):**
@@ -1005,7 +991,7 @@ Implemented M3.5 plan items for the Jev / SystemOne decision route `POST /v1/sys
 
 ## AWQ, GPTQ and `compressed-tensors` native importer support (2026-10-31, Spike 30)
 
-Implemented M3.5 plan items for AWQ, GPTQ (v1 and v2, 4-bit and 8-bit), and `compressed-tensors` (`nvfp4-pack-quantized` and `pack-quantized`) native importer support (`docs/plan.md` lines 1992–1999; Spike 30; `docs/decisions.md` D-108, D-109) ([details](experiments/m35-awq-gptq-compressed-tensors-import/README.md), prospective protocol `/tmp/protocol-m35-awq-gptq-compressed-tensors-import.md`, SHA-256 `3621f6e9995c54c1f712f202bb8a1bed7b50d413f1014256252413062eecaca8`):
+Implemented M3.5 plan items for AWQ, GPTQ (v1 and v2, 4-bit and 8-bit), and `compressed-tensors` (`nvfp4-pack-quantized` and `pack-quantized`) native importer support (`docs/plan.md` lines 1992–1999; Spike 30; `docs/decisions.md` D-108, D-109) ([details](experiments/m35-awq-gptq-compressed-tensors-import/README.md)):
 - **Streaming Route Unpackers & Reciprocal Scalar Fold (`src/import/route.{h,cc}`, `src/import/transforms.{h,cc}`, `src/import/checkpoint.{h,cc}`):**
   Added `PartRoutePlan::AffineUnpack` unpacking AWQ interleaved 4-bit nibbles (`kAwqCodes`, `kAwqZeros`), GPTQ 4-bit/8-bit column-packed (`kGptqCodes`) and row-packed (`kRowPackedCodes`) weights, GPTQ v1/v2 zero-points (`kGptqZeros` with `+1` offset for v1), and `[K/group, N] -> [N, K/group]` scale matrices (`kTransposeScales`) into canonical split `Encoding::kAffine` parts (`kCodes`, `kBlockScales`, `kZeros`) with optional head permutation; added `ScalarFold::kReciprocal` (`1.0f / val`) for `compressed-tensors` `nvfp4-pack-quantized` `weight_global_scale` (`s_2 = 1 / weight_global_scale`) and zero-point support in `HeadPermutationPlan::Make`.
 - **HF Quantization Recognition, Pairing & Static `g_idx` Provenance (`src/import/readers/hf_quant.{h,cc}`, `src/import/normalize.cc`, `src/import/indexed_parts.cc`):**
@@ -1015,7 +1001,7 @@ Implemented M3.5 plan items for AWQ, GPTQ (v1 and v2, 4-bit and 8-bit), and `com
 
 ## Multimodal chat content intake, inline data URI decoding and context-derived media bounds (2026-10-31, Spike 35)
 
-Implemented M3.5 plan items for multimodal chat content intake (`AudioPart`, `VideoPart`), inline RFC 2397 data URI decoding with remote URL refusal by default, and context/memory-derived media bounds (`docs/plan.md` lines 2220–2227; Spike 35; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-multimodal-chat-intake/README.md), prospective protocol `/tmp/protocol-m35-multimodal-chat-intake.md`, SHA-256 `e002810893ff2583eacf75990a8069ca562c6584f0b9bd1fdef24e442e947229`):
+Implemented M3.5 plan items for multimodal chat content intake (`AudioPart`, `VideoPart`), inline RFC 2397 data URI decoding with remote URL refusal by default, and context/memory-derived media bounds (`docs/plan.md` lines 2220–2227; Spike 35; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-multimodal-chat-intake/README.md)):
 - **Structured Content Parts (`src/chat/chat.{h,cc}`):**
   Added `AudioPart` (`media_type`, `source`, `format`) and `VideoPart` (`media_type`, `source`) to `MessagePart`, updating `Content::PayloadBytes`, `StorageBytes`, `ProjectionBytes`, and `ProjectContent` so text-only renderers refuse non-text media parts with explicit diagnostic errors.
 - **Inline Data URI Decoding & Pre-Decode Header Inspection (`src/chat/media_intake.{h,cc}`):**
@@ -1025,7 +1011,7 @@ Implemented M3.5 plan items for multimodal chat content intake (`AudioPart`, `Vi
 
 ## NoPE, unweighted QK-Norm, value scaling, squared-ReLU, LatentMoE and expert-input scaling (2026-10-31, Spike 34)
 
-Implemented M3.5 plan items for frontier/modern open-model attention, FFN, and MoE architectural variations (`docs/m35-families.md` lines 191–228; Spike 34) ([details](experiments/m35-nope-chunked-attn-and-moe-variants/README.md), prospective protocol `/tmp/protocol-m35-nope-chunked-attn-and-moe-variants.md`, SHA-256 `59b501155b5504cf44673a70b1a7574bcfd1a26e6cde00cddff6fb170f9a2b2b`):
+Implemented M3.5 plan items for frontier/modern open-model attention, FFN, and MoE architectural variations (`docs/m35-families.md` lines 191–228; Spike 34) ([details](experiments/m35-nope-chunked-attn-and-moe-variants/README.md)):
 - **Attention Capabilities (`src/components/attention.cc`):**
   Added `qk_norm_unweighted` (per-head RMS/Layer normalization without scale weights, for Llama 4 Scout), `value_scale` (scaling V before cache store and in stateless attention when `kd != vd`, for MiMo V2), and `output_bias` (`kOutputBias`, for `gpt-oss`).
 - **FFN & MoE Capabilities (`src/components/ffn.cc`, `src/components/moe.{h,cc}`):**
@@ -1035,7 +1021,7 @@ Implemented M3.5 plan items for frontier/modern open-model attention, FFN, and M
 
 ## Media generation HTTP routes: images, edits, speech synthesis and async video jobs (2026-10-31, Spike 36)
 
-Implemented M3.5 plan items for media generation routes (`POST /v1/images/generations`, `POST /v1/images/edits`, `POST /v1/audio/speech`, and `/v1/videos` async jobs; `docs/plan.md` lines 2254–2305; Spike 36; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-media-generation-routes/README.md), prospective protocol `/tmp/protocol-m35-media-generation-routes.md`, SHA-256 `91d4751b87f4694dda194d61f6f74eb5b0418a43d53c2051face9d0ad101799a`):
+Implemented M3.5 plan items for media generation routes (`POST /v1/images/generations`, `POST /v1/images/edits`, `POST /v1/audio/speech`, and `/v1/videos` async jobs; `docs/plan.md` lines 2254–2305; Spike 36; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-media-generation-routes/README.md)):
 - **Image Generation & Edit Routes (`src/runtime/api.{h,cc}`, `src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`):**
   Added `ParseImageGenerationRequest`, `EncodeImageAsBase64Png`, and `FormatImageGenerationResponse` supporting OpenAI image generations/edits, vLLM-Omni diffusion extensions (`num_inference_steps`, `guidance_scale` / `true_cfg_scale`, `negative_prompt`, `seed`), Ming-Image `background: "transparent"` 4-channel RGBA PNGs, automatic size adjustment via `model::ParseAndAdjustImageSize`, and pre-decode header validation for reference and mask images.
 - **Audio Speech Route (`POST /v1/audio/speech`):**
@@ -1047,7 +1033,7 @@ Implemented M3.5 plan items for media generation routes (`POST /v1/images/genera
 
 ## M3.5 GGUF pre-tokenizers, Kimi-K2 Han script property and Tiny-Aya digit-grouping assertion (2026-10-31, Spike 38)
 
-Implemented M3.5 plan items for GGUF pre-tokenizer presets and regex VM extensions (`docs/m35-families.md` lines 244–253; Spike 38; `docs/decisions.md` D-088) ([details](experiments/m35-tokenizers-and-pretokenizers/README.md), prospective protocol `/tmp/protocol-m35-tokenizers-and-pretokenizers.md`, SHA-256 `122ea82efe7cd371c25299055a5f5e1b10ffc76607d13d6f54ad09b4cba2913c`):
+Implemented M3.5 plan items for GGUF pre-tokenizer presets and regex VM extensions (`docs/m35-families.md` lines 244–253; Spike 38; `docs/decisions.md` D-088) ([details](experiments/m35-tokenizers-and-pretokenizers/README.md)):
 - **Regex VM Extensions (`src/tokenizer/regex.{h,cc}`):**
   Added `\p{Han}` and `\P{Han}` matching the 9 CJK Unified and Compatibility Ideograph ranges from `llama.cpp` `unicode_cpt_is_han` across GGUF and HuggingFace dialects; added `\d` and `\D` ASCII digit escapes; and added `Op::kDigitGroupBoundary` evaluating `(?=(?:\d{3})*\b)` for Tiny-Aya / Cohere 2 MoE right-aligned 3-digit grouping without recursive VM execution.
 - **GGUF Pre-Tokenizer Presets (`src/tokenizer/presets.cc`):**
@@ -1057,7 +1043,7 @@ Implemented M3.5 plan items for GGUF pre-tokenizer presets and regex VM extensio
 
 ## Symmetric `compressed-tensors` `pack-quantized`, GPTQ static `g_idx` verification and safe PyTorch ZIP/pickle reader (2026-10-31, Spike 37)
 
-Implemented M3.5 plan items for symmetric `compressed-tensors` `pack-quantized` checkpoints, on-disk GPTQ static `g_idx` validation, and a safe non-executing PyTorch `.pth`/`.pt` ZIP and restricted-pickle archive reader (`docs/plan.md` lines 1992–1999, 2269; Spike 37; `docs/decisions.md` D-009, D-108, D-109) ([details](experiments/m35-symmetric-pack-and-safe-pickle-import/README.md), prospective protocol `/tmp/protocol-m35-symmetric-pack-and-safe-pickle-import.md`, SHA-256 `c4e4d3dc26a2a2bf45d462db1e5fdf3f4b79344559bfa492543b23571ac45158`):
+Implemented M3.5 plan items for symmetric `compressed-tensors` `pack-quantized` checkpoints, on-disk GPTQ static `g_idx` validation, and a safe non-executing PyTorch `.pth`/`.pt` ZIP and restricted-pickle archive reader (`docs/plan.md` lines 1992–1999, 2269; Spike 37; `docs/decisions.md` D-009, D-108, D-109) ([details](experiments/m35-symmetric-pack-and-safe-pickle-import/README.md)):
 - **Symmetric `pack-quantized` & Companion Tensors (`src/import/readers/hf_quant.{h,cc}`, `src/import/route.cc`, `src/import/transforms.{h,cc}`, `src/import/indexed_parts.cc`, `src/import/normalize.cc`, `src/import/writer.cc`):**
   Added `AffinePackKind::kSymmetricMidpointZeros` synthesizing midpoint bias rows (`0x88` for 4-bit, `0x80` for 8-bit) without physical zero-point tensors on disk; disambiguated `kCompressedPack` row-packed vs column-packed weights cleanly when $N \le G$; recognized `.weight_shape` (`[2]` `I64`/`I32`) and `.weight_g_idx` companions; and validated GPTQ `.g_idx` / `.weight_g_idx` bytes on disk during `ReadSafetensors` / `ParseSafetensors`, refusing non-static actorder permutations with `Rule::kUnsupported`.
 - **Safe Non-Executing PyTorch ZIP & Restricted Pickle Reader (`src/import/readers/pytorch_zip.{h,cc}`, `src/import/reader.cc`):**
@@ -1067,19 +1053,19 @@ Implemented M3.5 plan items for symmetric `compressed-tensors` `pack-quantized` 
 
 ## Multi-Latent Attention (`attention.mla`), Kimi Delta Attention (`attention.kda`) and Mamba2 SSD (`attention.mamba2`) components (2026-10-31, Spike 40)
 
-Implemented M3.5 plan items for frontier attention and state-space components (`docs/m35-families.md` lines 191–228; Spike 40; `docs/decisions.md` D-107) ([details](experiments/m35-mla-kda-and-mamba2-components/README.md), prospective protocol `/tmp/protocol-m35-mla-kda-and-mamba2-components.md`, SHA-256 `c6b831c5a4e0451eec38a5f91c3fd2a826e678b8c5a4a5033797bd3dc5bba63e`):
+Implemented M3.5 plan items for frontier attention and state-space components (`docs/m35-families.md` lines 191–228; Spike 40; `docs/decisions.md` D-107) ([details](experiments/m35-mla-kda-and-mamba2-components/README.md)):
 - **Multi-Latent Attention (`attention.mla` v1, `src/components/mla.cc`):**
   Added `AttentionMla` supporting both low-rank (`q_a -> q_a_norm -> q_b`) and direct (`q`) query projections, joint latent KV compression (`kv_a -> kv_a_norm -> kv_b`), decoupled RoPE key (`qk_rope_dim > 0`) and NoPE MLA (`qk_rope_dim == 0`), `f.stream_needed` KV-only store path, and exact scalar `Reference` for DeepSeek-V2/V3, Mistral Small 4, GLM-4.7-Flash, GLM-5.3-Flash, and Kimi Linear.
 - **Kimi Delta Attention (`attention.kda` v1, `src/components/kda.cc`):**
   Added `AttentionKda` supporting separate `q`, `k`, `v` projections and causal depthwise convolutions (`q_conv`, `k_conv`, `v_conv`), low-rank decay projections (`f_a -> f_b` with `dt_bias`, `a`, and optional `gate_lower_bound` clamping), low-rank output gating (`g_a -> g_b`), recurrent `GatedDeltaNet` state with speculative verify/commit, and exact scalar `Reference` for Kimi Linear and GLM-5.3-Flash.
 - **Mamba2 SSD (`attention.mamba2` v1, `src/components/mamba2.cc`):**
-  Added `AttentionMamba2` supporting fused `in_proj` (`z, xbc, dt`), causal depthwise convolution with optional `conv_bias`, `GatedDeltaNet` SSD lowering over `[state_size, head_dim, heads, 1]` recurrent state, skip connection `d`, gated RMSNorm, speculative verify/commit, and exact scalar `Reference` for Nemotron 3 Super and Nemotron 3.5 Lightning.
+  Added `AttentionMamba2` supporting fused `in_proj` (`z, xbc, dt`), causal depthwise convolution with optional `conv_bias`, native `FusedKind::kSsmScan` (`"ssm_scan"`) true Mamba2 SSD recurrence over `[state_size, head_dim, heads, 1]` recurrent state, skip connection `d`, grouped gated RMSNorm (`RMSNorm_grouped(y * silu(z)) * w`), speculative verify/commit, and exact scalar `Reference` for Nemotron 3 Super and Nemotron 3.5 Lightning.
 - **Verified on x86_64 and `spark-b` (`tests/unit/components_test.cc`, `tests/unit/component_catalog_cases.h`):**
   6/6 new unit and catalog tests and all 77/77 tests in `unit.ComponentsTest` passed on both x86_64 and `spark-b`.
 
 ## Qwen3.5 dense and MoE MLX mapping, SwitchGLU expert aliases and MTP prefix exclusion (2026-10-31, Spike 42)
 
-Implemented M3.5 plan item "MLX affine import" for Qwen3.5 dense and MoE architectures (`docs/plan.md` lines 2003–2007; Spike 42; `docs/decisions.md` D-085, D-107) ([details](experiments/m35-qwen35-mlx-and-moe-mapping/README.md), prospective protocol `/tmp/protocol-m35-qwen35-mlx-and-moe-mapping.md`, SHA-256 `c684a3cb5c7c07aad43bdba1bdd215b48412cb083452b84e612476017b6582fe`):
+Implemented M3.5 plan item "MLX affine import" for Qwen3.5 dense and MoE architectures (`docs/plan.md` lines 2003–2007; Spike 42; `docs/decisions.md` D-085, D-107) ([details](experiments/m35-qwen35-mlx-and-moe-mapping/README.md)):
 - **Expanded Source Architectures & SwitchGLU Expert Aliases (`src/spec/mappings/qwen35.cc`):**
   Admitted `qwen35moe`, `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, and `qwen3_5_moe_text` across GGUF, HuggingFace safetensors, and MLX containers; added `switch_mlp.{gate,up,down}_proj` aliases (`names::kFfnGateExpsSwitch`, `names::kFfnUpExpsSwitch`, `names::kFfnDownExpsSwitch`) mapping 3D stacked expert arrays to `blk.{layer}.ffn_{gate,up,down}_exps.{weight,weight_scale,weight_bias}` with `.experts = true` and `.any_part = true`; and added `"mtp."` and `"language_model.mtp."` to ignored prefixes during target model import.
 - **MLX Folds Contract (`src/spec/mappings/qwen35.cc`):**
@@ -1089,7 +1075,7 @@ Implemented M3.5 plan item "MLX affine import" for Qwen3.5 dense and MoE archite
 
 ## Stable Diffusion WebUI routes, images in chat responses and audio transcriptions (2026-10-31, Spike 41)
 
-Implemented M3.5 plan items for Stable Diffusion WebUI compatibility routes, OpenRouter-style images in chat responses (`message.images` and `delta.images`), and OpenAI `POST /v1/audio/transcriptions` (`docs/plan.md` lines 2337–2344; Spike 41; `docs/decisions.md` D-046, D-101, D-102) ([details](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md), prospective protocol `/tmp/protocol-m35-sd-webui-transcriptions-and-chat-images.md`, SHA-256 `63f10ce87687d0111ff3d2f59f5db706ad6ecb5b287ea22704c77270d05803b2`):
+Implemented M3.5 plan items for Stable Diffusion WebUI compatibility routes, OpenRouter-style images in chat responses (`message.images` and `delta.images`), and OpenAI `POST /v1/audio/transcriptions` (`docs/plan.md` lines 2337–2344; Spike 41; `docs/decisions.md` D-046, D-101, D-102) ([details](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md)):
 - **Stable Diffusion WebUI Routes (`src/runtime/api.{h,cc}`, `src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`, `src/runtime/api_server.{h,cc}`):**
   Added `POST /sdapi/v1/txt2img`, `POST /sdapi/v1/img2img`, `GET /sdapi/v1/sd-models`, and `GET`/`POST /sdapi/v1/options` (`ParseSdWebUiRequest`, `FormatSdWebUiResponse`, `FormatSdModelsJson`, `FormatSdOptionsJson`) over the shared image generation pipeline with `model::ParseAndAdjustImageSize` dimension adjustment and pre-decode `model::InspectImageHeader` validation on `init_images` and `mask`.
 - **Images in Chat Responses (`src/runtime/api.{h,cc}`, `src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`):**
@@ -1101,7 +1087,7 @@ Implemented M3.5 plan items for Stable Diffusion WebUI compatibility routes, Ope
 
 ## Nemotron-H hybrid Mamba2, NoPE attention and squared-ReLU MoE mapping (2026-10-31, Spike 43)
 
-Implemented M3.5 plan items for the declarative `nemotron_h` family mapping across GGUF, safetensors, and MLX containers (`docs/plan.md` lines 2000–2007, `docs/m35-families.md` lines 203–228; Spike 43; `docs/decisions.md` D-085, D-107) ([details](experiments/m35-nemotron-h-mapping/README.md), prospective protocol `/tmp/protocol-m35-nemotron-h-mapping.md`, SHA-256 `7934e60bdb241992433fa091274a804409742705cd4dafd7447c55935f33d7e9`):
+Implemented M3.5 plan items for the declarative `nemotron_h` family mapping across GGUF, safetensors, and MLX containers (`docs/plan.md` lines 2000–2007, `docs/m35-families.md` lines 203–228; Spike 43; `docs/decisions.md` D-085, D-107) ([details](experiments/m35-nemotron-h-mapping/README.md)):
 - **Declarative `nemotron_h` Mapping (`src/spec/mappings/nemotron_h.{h,cc}`, `src/spec/mapping.cc`, `src/spec/CMakeLists.txt`):**
   Added `NemotronHMapping()` admitting `"nemotron_h"`, `"nemotron_h_moe"`, and `"nemotron_h_text"` across `"gguf"`, `"safetensors"`, and `"mlx"` containers with `kNemotronHLayerTypeCodes` (`0:'m'` `attention.mamba2`, `1:'a'` `attention.dense` with `rotation = "none"` and `rope_dims = 0`, `2:'e'` `ffn.moe` with `activation = "relu2"`, `ungated = true`, `router = "sigmoid_topk"`, `router_bias = true`, and optional `latent_dim`, `3:'d'` `ffn.glu` with `relu2` `ungated`), `ssm.a_neg_exp` fold rules, `backbone.layers.{layer}.mixer.*` and `switch_mlp.fc{1,2}` tensor aliases, and complete metadata classification.
 - **NoPE Rotation & Custom Layer Type Code Validation (`src/components/attention.cc`, `src/spec/mapping.cc`):**
@@ -1111,17 +1097,17 @@ Implemented M3.5 plan items for the declarative `nemotron_h` family mapping acro
 
 ## EmbeddingGemma 2 assessment, task prefixes, mean pooling and Matryoshka normalization (2026-10-31, Spike 47)
 
-Implemented M3.5 plan item "EmbeddingGemma 2 research addition" (`docs/plan.md` lines 2012–2018, `docs/m35-families.md` lines 78–106; Spike 47; `docs/decisions.md` D-042, D-044) ([details](experiments/m35-embeddinggemma2-assessment/README.md), prospective protocol `/tmp/protocol-m35-embeddinggemma2-and-pooling.md`, SHA-256 `2c8b2722f397bc54ccfb39a0d2f66db5a6b0414b2f151491a6ec079cef0e31fe`):
-- **Checkpoint Audit & Metadata Verification (`src/model/embedding_pipeline.{h,cc}`):**
+Implemented M3.5 plan item "EmbeddingGemma 2 research addition" (`docs/plan.md` lines 2012–2018, `docs/m35-families.md` lines 78–106; Spike 47; `docs/decisions.md` D-042, D-044) ([details](experiments/m35-embeddinggemma2-assessment/README.md)):
+- **Checkpoint Audit & Metadata Verification (`tests/support/embedding_pipeline.{h,cc}`):**
   Inspected and verified `google/embeddinggemma-2@914f7f89142e33e77833254d9c9b90c3cef7303b` (`apache-2.0`), resolving the `sliding_window: 512` 5:1 hybrid schedule (`layers 5, 11, 17, 23` full attention with `head_dim = 512, num_key_value_heads = 1, rope_theta = 1000000.0`; 20 sliding layers with `head_dim = 256, num_attention_heads = 4, num_key_value_heads = 2, rope_theta = 10000.0`), `gemma4_vision` 16-layer ViT (`280` output tokens, `[512, 768]` projection), `gemma4_audio` 12-layer Conformer (`[512, 1536]` projection), and `[12288, 512]` PLE projection.
-- **SentenceTransformers Embedding Pipeline Adapter (`src/model/embedding_pipeline.{h,cc}`, `src/model/CMakeLists.txt`):**
+- **SentenceTransformers Embedding Pipeline Adapter (`tests/support/embedding_pipeline.{h,cc}`, `src/model/CMakeLists.txt`):**
   Implemented `ResolveEmbeddingTaskPrefix` (all 20 named SentenceTransformers tasks plus custom document title formatting), `MeanPoolHiddenStates`, `ProjectMeanPooledEmbedding` (`[768, 512]`), `TruncateAndNormalizeEmbedding` across Matryoshka dimensions (`768, 512, 256, 128`), and `CosineSimilarity`.
 - **Verified in unit and real checkpoint tests (`tests/unit/embedding_pipeline_test.cc`):**
   All 7/7 tests in `embedding_pipeline_test` passed, including verification against the archived `config.json` and `model.safetensors` header on `/mnt/llm`.
 
 ## Optional MCP media server over stdio (2026-10-31, Spike 46)
 
-Implemented M3.5 plan item "An optional MCP media server" (`docs/plan.md` lines 2358–2365; Spike 46; `docs/decisions.md` D-005, D-046, D-101, D-102) ([details](experiments/m35-mcp-media-server/README.md), prospective protocol `/tmp/protocol-m35-mcp-media-server.md`, SHA-256 `d1a3cb0cedde66ad97daca93832c4c7c49f13fd5f9ebd6b445924a8a0195c462`):
+Implemented M3.5 plan item "An optional MCP media server" (`docs/plan.md` lines 2358–2365; Spike 46; `docs/decisions.md` D-005, D-046, D-101, D-102) ([details](experiments/m35-mcp-media-server/README.md)):
 - **MCP JSON-RPC 2.0 Stdio Server (`src/cli/mcp_media.{h,cc}`, `src/cli/cli.cc`, `src/cli/CMakeLists.txt`):**
   Added `llmp mcp-media [--endpoint URL] [--api-key KEY]` running as a separate process outside the runtime hot path (D-005), implementing `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call` across 6 media tools (`generate_image`, `edit_image`, `generate_speech`, `transcribe_audio`, `generate_video`, `get_video_status`) over portable POSIX HTTP sockets (`DefaultHttpTransport`).
 - **Verified in unit and loopback socket tests (`tests/unit/mcp_media_test.cc`):**
@@ -1129,7 +1115,7 @@ Implemented M3.5 plan item "An optional MCP media server" (`docs/plan.md` lines 
 
 ## Kimi-Linear, GLM-4.7-Flash (`deepseek2`) and Mistral-Small-4 (`mistral4`) MLA and KDA mappings (2026-10-31, Spike 44)
 
-Implemented M3.5 plan items for the `kimi-linear`, `deepseek2` (GLM-4.7-Flash), and `mistral4` (Mistral-Small-4) declarative architecture mappings (`docs/m35-families.md` lines 155–265; Spike 44; `docs/decisions.md` D-107) ([details](experiments/m35-kimi-linear-and-glm-mla-mappings/README.md), prospective protocol `/tmp/protocol-m35-kimi-linear-and-glm-mla-mappings.md`, SHA-256 `8554f06329bc6787b4b9f1e8da99743322c3885906aec63c5a46efac41f19929`):
+Implemented M3.5 plan items for the `kimi-linear`, `deepseek2` (GLM-4.7-Flash), and `mistral4` (Mistral-Small-4) declarative architecture mappings (`docs/m35-families.md` lines 155–265; Spike 44; `docs/decisions.md` D-107) ([details](experiments/m35-kimi-linear-and-glm-mla-mappings/README.md)):
 - **Split `k_b`/`v_b` MLA Projections, YaRN Scaling & Unit-Axis Squeezing (`src/components/mla.cc`, `src/components/kda.cc`, `src/components/step.cc`):**
   Extended `attention.mla` with `split_kv_b` (`k_b` `[qk_nope_dim, kv_lora_rank, heads]` and `v_b` `[kv_lora_rank, v_dim, heads]`), `nope` (`qk_rope_dim` unrotated when `nope == true`), and YaRN RoPE scaling (`rope_factor`, `yarn_context`, `beta_fast`, `beta_slow`, `yarn_log_multiplier`); extended `attention.kda` `a` role with `squeeze_rank = 2, squeeze_axes = 0b001`; and taught `RoleFormats` in `src/components/step.cc` to apply `ImportTransform::squeeze_rank` on dense GGUF tensors (`[1, heads]` `ssm_a` and `[conv, 1, channels]` `ssm_conv1d_{q,k,v}.weight`).
 - **Declarative `kimi-linear`, `deepseek2`, and `mistral4` Mappings (`src/spec/mappings/mla.{h,cc}`, `src/spec/mapping.{h,cc}`, `src/spec/mappings/rules.h`):**
@@ -1139,7 +1125,7 @@ Implemented M3.5 plan items for the `kimi-linear`, `deepseek2` (GLM-4.7-Flash), 
 
 ## CLEF decision model prompt encoding, joint schema head and ragged multi-request execution (2026-10-31, Spike 48)
 
-Implemented M3.5 plan item "Decision models over the Jev API" for `Cloudflare/clef`, `Cloudflare/clef-flash`, and `Cloudflare/clef-omni` (`docs/plan.md` lines 2249–2274, `docs/m35-families.md` lines 699–736; Spike 48; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-clef-decision-head-and-execution/README.md), prospective protocol `/tmp/protocol-m35-clef-decision-head-and-execution.md`, SHA-256 `c5bc007504051b1691db95869c1d55fa8dacd6f3b85a2c8a819be7983d05a0f5`):
+Implemented M3.5 plan item "Decision models over the Jev API" for `Cloudflare/clef`, `Cloudflare/clef-flash`, and `Cloudflare/clef-omni` (`docs/plan.md` lines 2249–2274, `docs/m35-families.md` lines 699–736; Spike 48; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-clef-decision-head-and-execution/README.md)):
 - **CLEF Prompt Encoding & Shifted Span Assembly (`src/model/clef_pipeline.{h,cc}`):**
   Added `BuildClefOptions`, `EncodeClefRecord`, and `ParseClefHeadConfig` matching the reference `encoding.py` (`encode_record`): constructs `State: ...Question: ...Answer: [opt0]...[optN-1]`, honors `max_state_tokens` and `max_length` truncation while preserving the question/answer suffix, and shifts `question_spans` and `option_spans` by `-1` to align with next-token prediction positions.
 - **Joint Schema Head & Ragged Multi-Request Batching (`src/model/clef_pipeline.{h,cc}`):**
@@ -1149,19 +1135,19 @@ Implemented M3.5 plan item "Decision models over the Jev API" for `Cloudflare/cl
 
 ## Speech TTS pipelines: Breeze-TTS-2, Qwen3-TTS 12Hz, Kokoro-82M native G2P and voice cache (2026-10-31, Spike 49)
 
-Implemented M3.5 plan item "`/v1/audio/speech` on three text-to-speech testbeds" (`docs/plan.md` lines 2313–2356; Spike 49; `docs/decisions.md` D-005, D-010, D-080, D-101, D-102) ([details](experiments/m35-speech-tts-pipelines/README.md), prospective protocol `/tmp/protocol-m35-speech-tts-pipelines.md`, SHA-256 `b068c447f011a73a084454178691e037e2f56f8dee45fb052b8765bea7b6d727`):
-- **TTS Checkpoint Inspection (`src/model/speech_pipeline.{h,cc}`):**
+Implemented M3.5 plan item "`/v1/audio/speech` on three text-to-speech testbeds" (`docs/plan.md` lines 2313–2356; Spike 49; `docs/decisions.md` D-005, D-010, D-080, D-101, D-102) ([details](experiments/m35-speech-tts-pipelines/README.md)):
+- **TTS Checkpoint Inspection (`tests/support/speech_pipeline.{h,cc}`):**
   Added `InspectBreezeTtsConfig`, `InspectQwen3TtsConfig`, `InspectQwen3TtsTokenizerConfig`, and `InspectKokoroConfig` verifying all 8 archived TTS checkpoints (`Breeze-TTS-2`, 5 `Qwen3-TTS-12Hz` variants, `Qwen3-TTS-Tokenizer-12Hz`, and `Kokoro-82M`).
-- **Native C++ Kokoro English G2P & IPA Tokenizer (`src/model/speech_pipeline.{h,cc}`):**
+- **Native C++ Kokoro English G2P & IPA Tokenizer (`tests/support/speech_pipeline.{h,cc}`):**
   Added `KokoroEnglishToIpa` and `KokoroTokenizeIpa` providing a zero-Python rule-based English grapheme-to-IPA converter and longest-match UTF-8 symbol tokenizer framed by pad token `0` (D-010).
-- **Dynamic Voice Cache, Priority First-Frame Schedule, CFG & Telemetry (`src/model/speech_pipeline.{h,cc}`):**
+- **Dynamic Voice Cache, Priority First-Frame Schedule, CFG & Telemetry (`tests/support/speech_pipeline.{h,cc}`):**
   Added `SpeechVoiceCache` with `base::Xxh3_128`-keyed cloned speaker embeddings and reference codec frames without process restarts; `PlanQwen3TtsChunkSchedule` scheduling frame 0 as a 1-frame high-priority chunk (`1920` samples = `80` ms at 24 kHz) followed by growing chunks (`2, 4, 8, ...` frames); `ApplyClassifierFreeGuidanceLogits`; and `ComputeSpeechLatencyMetrics` (TTFA and RTF).
 - **Verified in unit and real checkpoint tests (`tests/unit/speech_pipeline_test.cc`):**
   All 15/15 tests in `speech_pipeline_test` passed against the 8 archived TTS checkpoints on `/mnt/llm`.
 
 ## Declarative `gpt-oss`, `mimo2`, `llama4` and `muse-glimmer` architecture mappings and component extensions (2026-10-31, Spike 45)
 
-Implemented M3.5 plan items for the `gpt-oss`, `mimo2` (MiMo-V2.6-Flash), `llama4` (Llama 4 Scout), and `muse-glimmer` (Muse Glimmer 30B) declarative architecture mappings (`docs/m35-families.md` lines 490–729; Spike 45; `docs/decisions.md` D-107) ([details](experiments/m35-gpt-oss-mimo-scout-muse-mappings/README.md), prospective protocol `/tmp/protocol-m35-gpt-oss-mimo-scout-muse-mappings.md`, SHA-256 `87af6d7c2a84d4745edc3d908350aa27954b559f88195d1820175bbbb1d32a54`):
+Implemented M3.5 plan items for the `gpt-oss`, `mimo2` (MiMo-V2.6-Flash), `llama4` (Llama 4 Scout), and `muse-glimmer` (Muse Glimmer 30B) declarative architecture mappings (`docs/m35-families.md` lines 490–729; Spike 45; `docs/decisions.md` D-107) ([details](experiments/m35-gpt-oss-mimo-scout-muse-mappings/README.md)):
 - **Component Extensions (`src/components/attention.cc`, `src/components/moe.{h,cc}`, `src/components/blocks.cc`):**
   Added `separate_output_gate` and role `kGate` (`"gate"`) to `attention.dense` for Muse Glimmer; extended `ffn.moe` with `swiglu_oai` (`min(gate, limit) * sigmoid(1.702 * min(gate, limit)) * (clamp(up, -limit, limit) + 1.0)`), `expert_bias` (`gate_experts_bias`, `up_experts_bias`, `down_experts_bias`), and `router_bias` on `softmax_topk` for `gpt-oss`; and ordered `scale` before `softcap` in `head.linear`.
 - **Declarative Frontier Mappings (`src/spec/mappings/frontier.{h,cc}`, `src/spec/mapping.cc`, `src/spec/CMakeLists.txt`):**
@@ -1171,55 +1157,55 @@ Implemented M3.5 plan items for the `gpt-oss`, `mimo2` (MiMo-V2.6-Flash), `llama
 
 ## Vision towers and multimodal encoders: Qwen3-VL, Qwen3-Omni, Gemma 4, SigLIP, Llama 4, Pixtral, GLM-Vision and DeepSeek N-layout (2026-10-31, Spike 51)
 
-Implemented M3.5 plan item "Multimodal file inputs" (`docs/plan.md` lines 2211–2253; Spike 51; `docs/decisions.md` D-089, D-101, D-102) ([details](experiments/m35-vision-towers-and-multimodal-encoders/README.md), prospective protocol `/tmp/protocol-m35-vision-towers-and-multimodal-encoders.md`, SHA-256 `4f7207c5449c7c82b0544379dc917eb73705eefbe130630a6fe5158c9e6faf52`):
-- **Unified Vision Config & Grid Calculators (`src/model/vision_encoder.{h,cc}`):**
+Implemented M3.5 plan item "Multimodal file inputs" (`docs/plan.md` lines 2211–2253; Spike 51; `docs/decisions.md` D-089, D-101, D-102) ([details](experiments/m35-vision-towers-and-multimodal-encoders/README.md)):
+- **Unified Vision Config & Grid Calculators (`tests/support/vision_encoder.{h,cc}`):**
   Added `VisionFamily`, `VisionEncoderConfig`, `ParseVisionEncoderConfig`, `ComputeVisionPatchGrid`, and `ComputeVideoTimestampedGrid` covering Qwen3-VL / Clef, Qwen3-Omni (`deepstack_visual_indexes`), Gemma 4 (`gemma4_vision` 280-token pooling), Gemma 3 (`siglip_vision_model`), Llama 4 Scout (`pixel_shuffle_ratio = 0.5`), Mistral Small 4 (`pixtral`), GLM Vision (`glm5_next_vision`), and DeepSeek V4/V4.1 (`deepseek_v41_vision`), plus 2 fps video frame timestamp sampling.
-- **Patch Extraction, $2\times 2$ Spatial Merge, Interleaved M-RoPE, Bidirectional Span Masks & DeepSeek N-Layout (`src/model/vision_encoder.{h,cc}`):**
+- **Patch Extraction, $2\times 2$ Spatial Merge, Interleaved M-RoPE, Bidirectional Span Masks & DeepSeek N-Layout (`tests/support/vision_encoder.{h,cc}`):**
   Added `ExtractImagePatches2x2`, `SpatialMerge2x2`, `BuildInterleavedMRoPE3D`, `BuildQwenMRopePositions`, `BuildGemmaBidirectionalSpanMask`, `PackDeepSeekNLayoutRowPairs`, and `InspectVisionCheckpoint`.
 - **Verified in unit and real checkpoint tests (`tests/unit/vision_encoder_test.cc`):**
   All 9/9 tests in `vision_encoder_test` passed against both synthetic inputs and the archived multimodal checkpoints on `/mnt/llm`.
 
 ## EAGLE-3, DFlash/DFlash2, Gemma 4 assistant centroids and Muse-Glimmer drafter pipelines (2026-10-31, Spike 50)
 
-Implemented M3.5 drafter family inspection, tensor verification, and mathematical operator pipelines (`docs/m35-families.md` lines 241–306; Spike 50; `docs/decisions.md` D-089, D-107) ([details](experiments/m35-drafters-eagle3-dflash2-and-mtp/README.md), prospective protocol `/tmp/protocol-m35-drafters-eagle3-dflash2-and-mtp.md`, SHA-256 `6d668eb16d5aa8585b88bd0a4f4a19f16c79ccb14786daf52c2366bafba1992a`):
-- **Drafter Family Inspection & Tensor Verification (`src/model/drafter_pipeline.{h,cc}`):**
+Implemented M3.5 drafter family inspection, tensor verification, and mathematical operator pipelines (`docs/m35-families.md` lines 241–306; Spike 50; `docs/decisions.md` D-089, D-107) ([details](experiments/m35-drafters-eagle3-dflash2-and-mtp/README.md)):
+- **Drafter Family Inspection & Tensor Verification (`tests/support/drafter_pipeline.{h,cc}`):**
   Added `DrafterFamilyKind` (`kEagle3`, `kMistralEagle`, `kCohereEagle`, `kGemma4Assistant`, `kDFlash`, `kDFlash2`, `kDFlashLaguna`, `kMuseGlimmerAssistant`), `InspectDrafterConfig`, `InspectDrafterSafetensorsHeader`, and `InspectDrafterDirectory` verifying all 15 archived drafter checkpoints on `/mnt/llm`.
-- **EAGLE-3 Fusion, DFlash2 Markov Selector & Gemma 4 Masked Embedding Centroids (`src/model/drafter_pipeline.{h,cc}`):**
+- **EAGLE-3 Fusion, DFlash2 Markov Selector & Gemma 4 Masked Embedding Centroids (`tests/support/drafter_pipeline.{h,cc}`):**
   Added `ExecuteEagle3ConcatFc` and `EvaluateEagle3FeatureFusion` ($2 \times \text{hidden\_size}$ layer-0 attention input); `ExecuteDFlashHiddenContextFc` and `EvaluateDFlash2CandidateSelector` (low-rank Markov transition codebooks); `LoadMaskedEmbeddingCentroids`, `LookupMaskedEmbeddingCentroid`, and `EvaluateGemma4CentroidShortlist` (2048 centroids and 262,144-element `token_ordering` permutation); `MapDrafterToTargetVocab`; `ComputeMtpStageLogits`; and `VerifyDrafterTargetAlignment`.
 - **Verified in unit and real checkpoint tests (`tests/unit/drafter_pipeline_test.cc`):**
   All 9/9 tests in `drafter_pipeline_test` passed, including inspection of all 15 archived drafter checkpoints and live centroid loading on `google/gemma-4-E2B-it-assistant`.
 
 ## Ming-Image-0.1-Design composition, MiniMax-H3 video grids and multi-request diffusion phase batching (2026-10-31, Spike 52)
 
-Implemented M3.5 plan item "Media generation routes: Ming-Image-0.1-Design, MiniMax-H3 video diffusion and multi-request phase cohort batching" (`docs/plan.md` lines 2288–2325; Spike 52; `docs/decisions.md` D-089, D-101, D-102, D-122) ([details](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md), prospective protocol `/tmp/protocol-m35-ming-image-and-video-diffusion-pipelines.md`, SHA-256 `d795c19db32f491d50d96445b032daf1434e0f359fb24240ce6fe9efc5b4a4a5`):
-- **Ming-Image-0.1-Design Composition & Flow-Matching Schedule (`src/model/video_pipeline.{h,cc}`):**
+Implemented M3.5 plan item "Media generation routes: Ming-Image-0.1-Design, MiniMax-H3 video diffusion and multi-request phase cohort batching" (`docs/plan.md` lines 2288–2325; Spike 52; `docs/decisions.md` D-089, D-101, D-102, D-122) ([details](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md)):
+- **Ming-Image-0.1-Design Composition & Flow-Matching Schedule (`tests/support/video_pipeline.{h,cc}`):**
   Added `MingImageCompositionInfo`, `InspectMingImageDirectory`, and `ComputeMingFlowMatchSchedule` ($\sigma_i = s t_i / (1 + (s - 1) t_i)$, shift $s = 6.0$) inspecting the 5-component `transformer`, `mllm` (`bailingmm_moe_v2_lite`, selected hidden state layers `[5, 12, 20]`), `connector`, `mlp`, `vae` (4-channel RGBA), and `scheduler` directories on `inclusionAI/Ming-Image-0.1-Design`.
-- **MiniMax-H3 Video & Audio VAE Config & Spatio-Temporal Grids (`src/model/video_pipeline.{h,cc}`):**
+- **MiniMax-H3 Video & Audio VAE Config & Spatio-Temporal Grids (`tests/support/video_pipeline.{h,cc}`):**
   Added `MiniMaxH3ConfigInfo`, `InspectMiniMaxH3Directory`, and `ComputeMiniMaxH3LatentGrid` ($1 + (F - 1) / 4$ temporal, $16\times$ spatial, 40 Hz audio tokens, verifying 5s $512^2 \to 30,720$ and 15s $512^2 \to 92,160$ video tokens on `MiniMaxAI/MiniMax-H3`).
-- **Multi-Request Phase Cohort Batching & Non-Disruptive Cancellation (`src/model/video_pipeline.{h,cc}`):**
+- **Multi-Request Phase Cohort Batching & Non-Disruptive Cancellation (`tests/support/video_pipeline.{h,cc}`):**
   Added `InitializeRequestLatents` (per-request SplitMix64 / Box-Muller Gaussian latents) and `DiffusionPhaseCohort` (`GroupCompatiblePhaseRequests`, `CancelRequest`, `StepEuler`), verifying that cancelling request $A$ mid-flight leaves peer request $B$ producing bit-for-bit identical final latents to a solo run.
 - **Verified in unit and real checkpoint tests (`tests/unit/video_pipeline_test.cc`):**
   All 9/9 tests in `video_pipeline_test` passed against both synthetic inputs and the archived `inclusionAI/Ming-Image-0.1-Design` and `MiniMaxAI/MiniMax-H3` checkpoints on `/mnt/llm`.
 
 ## Flare pinned checkpoint qualification, ModelOpt fp4 / mixed-precision pairing, Nemotron-Bolt puzzle inspector, and LiLiCorr dynamic convolution drafter pipeline (2026-10-31, Spike 54)
 
-Implemented M3.5 plan item "Qualify Flare e7b8c01 pinned same-checkpoint comparator packages on /mnt/llm" (`docs/plan.md` lines 1376–1402; Spike 54; D-107, D-108, D-109, D-114, D-121) ([details](experiments/m35-flare-pinned-checkpoints-import/README.md), prospective protocol `/tmp/protocol-m35-flare-pinned-checkpoints-import.md`, SHA-256 `801141e7299f5737a974b59e8bdc56710ffc9620f369e59d7f9a60087e98b89f`):
+Implemented M3.5 plan item "Qualify Flare e7b8c01 pinned same-checkpoint comparator packages on /mnt/llm" (`docs/plan.md` lines 1376–1402; Spike 54; D-107, D-108, D-109, D-114, D-121) ([details](experiments/m35-flare-pinned-checkpoints-import/README.md)):
 - **ModelOpt Import & Multi-Part Pairing Enhancements (`src/import/readers/hf_quant.cc`):**
   Added recognition of `quant_method == "modelopt_fp4"`, filtered layer scheme registration to block-scaled formats in mixed precision (admitting unquantized/dense GGML and scalar layers without aborting), recognized scalar $\le 1$ element scale tensors as dense parameters in `ApplyQuantization`, and admitted compatible wildcard vs. resolved exclusion lists between `config.json` and `hf_quant_config.json`.
-- **LiLiCorr Drafter Pipeline & Dynamic 1D Convolution (`src/model/drafter_pipeline.{h,cc}`):**
+- **LiLiCorr Drafter Pipeline & Dynamic 1D Convolution (`tests/support/drafter_pipeline.{h,cc}`):**
   Added `DrafterFamilyKind::kDFlashLiLiCorr` and LiLiCorr configuration parameters to `DrafterConfigInfo`, implemented `ExecuteLiLiCorrDynamicConv1d` ($K=2$ causal depthwise temporal convolution modulated by low-rank linear projection), and verified `LiLiCorrDraftModel` (179 tensors, dynamic convolution base kernels and projections, attention sink bias, and NVFP4 MLP linears).
-- **Nemotron-Bolt Hybrid Puzzle Architecture Inspector (`src/model/drafter_pipeline.{h,cc}`):**
+- **Nemotron-Bolt Hybrid Puzzle Architecture Inspector (`tests/support/drafter_pipeline.{h,cc}`):**
   Added `InspectNemotronBoltPuzzleConfig` and `InspectNemotronBoltDirectory`, parsing `nemotron_h_omni` and `nemotron_h_puzzle` configurations and validating 88 hybrid layers (40 Mamba2, 40 LatentMoE, 8 Attention), `moe_latent_size = 1024`, and heterogeneous MoE `block_configs`.
 - **Verified in unit and live checkpoint qualification tests (`tests/unit/drafter_pipeline_test.cc`, `tests/unit/import_models_test.cc`):**
   All 13/13 tests in `drafter_pipeline_test` passed; `ImportSafetensorsModelsTest.FlareComparatorCheckpointsReadCleanly` in `import_models_test` passed against all four pinned Flare comparator checkpoints (`Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD`, `Qwen3.8-27B-NVFP4`, `NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB`, and `NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr`) and two M4 comparators on `/mnt/llm`.
 
 ## M3.5 legacy-tier fixtures and PrismML 1-bit / 2-bit Bonsai qualification (2026-10-31, Spike 53)
 
-Qualified the four approved legacy GGUF fixtures (~17.9 GB) and PrismML 1-bit / 2-bit Bonsai models through the complete pipeline, and established an explicit refusal guard against rotated Hadamard weights (`docs/plan.md` lines 2044–2195; Spike 53; `docs/decisions.md` D-107, D-121) ([details](experiments/m35-legacy-and-bonsai-qualification/README.md), prospective protocol `/tmp/protocol-m35-legacy-and-bonsai-model-qualification.md`, SHA-256 `71142624b297f6c827ff298cd39e0a80c807fe48c71b8bce02b7dc5ca6becb28`):
-- **GGUF Encoding Definition for Q2_0 (`src/format/encoding.cc`):**
-  Corrected `Encoding::kQ2_0` (GGML type 42) block element count to 128 elements and 34 bytes (32 bytes 2-bit codes + 2 bytes FP16 scale), aligning with upstream GGML definition in `ggml-common.h` and matching `Ternary-Bonsai-27B-Q2_0.gguf` exact tensor offsets and sizes.
+Qualified the four approved legacy GGUF fixtures (~17.9 GB) and PrismML 1-bit / 2-bit Bonsai models through the complete pipeline, and established an explicit refusal guard against rotated Hadamard weights (`docs/plan.md` lines 2044–2195; Spike 53; `docs/decisions.md` D-107, D-121) ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)):
+- **GGUF Encoding Definitions for `Q2_0` and `PQ2_0` (`src/format/encoding.{h,cc}`, `src/kernels/decode/decode_q1q2.cu`, `src/kernels/reference/decode.cc`):**
+  Restored `Encoding::kQ2_0` (GGML type 42) to upstream GGML's 64 elements and 18 bytes (`ggml-common.h`), and added `Encoding::kPq2_0` (128 elements and 34 bytes: 32 bytes of 4×32-lane interleaved 2-bit codes + 2 bytes trailing FP16 scale) for PrismML's unrotated 2-bit Bonsai pack (tensor type 142, or tensor type 42 when consecutive tensor offset deltas prove 128/34 geometry, refusing ambiguous single-tensor type-42 files), backed by CPU reference (`DecodeBlockPq2_0` / `EncodeBlockPq2_0`) and device (`llmp.decode.matrix.pq2_0` / `llmp.decode.rows.pq2_0`) decoders kept out of upstream GGML MMVQ/MMQ paths, plus a bind-time `ggml_nbytes(leaf) == expected_bytes` check (`E1-M2`). On `spark` GB10 (`5120×10240`), `llmp.decode.matrix.pq2_0` achieves `67.35 us` (`207.68 GB/s`, bit-exact to CPU reference) and `211.25 us` (`31.77 TFLOPS` at 32 columns).
 - **Rotated Hadamard Bonsai Guard (`src/import/readers/gguf.cc`):**
-  Added explicit refusal in `import::ReadGguf` on `prism.hadamard.*` metadata keys, file types 141 (`PQ2_0`) / 143 (`PTQ1_0`), or tensor types 142 / 143, returning `Rule::kUnsupported` with diagnostic `"rotated Hadamard Bonsai weights are unsupported"`.
+  Refuses checkpoints in `import::ReadGguf` when `prism.hadamard.*` metadata keys are present (`Rule::kUnsupported`, `"rotated Hadamard Bonsai weights are unsupported"`), while admitting unrotated `PQ2_0` / `Q2_0` checkpoints.
 - **Declarative Mappings (`src/spec/mappings/dense.cc`, `src/spec/mappings/qwen35.cc`, `src/import/normalize.cc`):**
   Enabled Phi-3.5 LongRoPE via `rope_factors_short.weight` with `original_context_length` and `attn_factor`; added `cohere2.vocab_size` and `command-r.vocab_size` auxiliary mappings; added `full_attention_interval`, `qwen35.ssm.inner_size`, `blk.{layer}.post_attention_norm.weight` fallback, and direct `rope.dimension_count` fallback for rotary sections on Qwen3.5.
 - **Verified in unit and real checkpoint qualification tests (`tests/unit/legacy_bonsai_qualification_test.cc`):**
@@ -1227,7 +1213,7 @@ Qualified the four approved legacy GGUF fixtures (~17.9 GB) and PrismML 1-bit / 
 
 ## EXL3 half-bit trellis, MoE multi-part normalization and 18-checkpoint qualification (2026-10-31, Spike 55)
 
-Implemented M3.5 EXL3 fractional-bit trellis, multi-part matrix normalization, and qualification of all 18 archived EXL3 checkpoints (`docs/plan.md` lines 2199–2212; Spike 55; `docs/decisions.md` D-085, D-107, D-108, D-109, D-121) ([details](experiments/m35-exl3-moe-and-checkpoint-qualification/README.md), prospective protocol `/tmp/protocol-m35-exl3-moe-and-checkpoint-qualification.md`, SHA-256 `117b1f0ad0293193d0f26858e7604ffb952a68a805ff0976dbf02c37015d7bb`):
+Implemented M3.5 EXL3 fractional-bit trellis, multi-part matrix normalization, and qualification of all 18 archived EXL3 checkpoints (`docs/plan.md` lines 2199–2212; Spike 55; `docs/decisions.md` D-085, D-107, D-108, D-109, D-121) ([details](experiments/m35-exl3-moe-and-checkpoint-qualification/README.md)):
 - **Fractional Bitrate & Half-Bit EXL3 Trellis Support (`src/format/encoding.{h,cc}`, `src/format/tensor_format.cc`, `src/artifact/format_json.cc`, `src/import/readers/exl3.cc`, `src/ir/graph.cc`):**
   Added `bool half_bit = false` to `format::EncodingParams`, supporting fractional bitrates where `last % 16 == 8` (`tile_bytes = 32U * f.params.k_bits + (f.params.half_bit ? 16U : 0U)`) such as 2.5 bpw `MiMo-V2.6-Flash-RL-exl3` (tile depth 40).
 - **Native Mapping & Normalization for EXL3 Multi-Part Matrices (`src/import/source_mapping.cc`, `src/import/normalize.cc`, `src/spec/mapping.cc`, `src/spec/mappings/gemma4.cc`, `src/spec/mappings/qwen35.cc`, `src/spec/mappings/frontier.cc`):**
@@ -1237,17 +1223,19 @@ Implemented M3.5 EXL3 fractional-bit trellis, multi-part matrix normalization, a
 
 ## Row-invariant EXL3 linear, coalesced low-bit word schedule and grouped mixed-width MoE (2026-10-31, Spike 58)
 
-Implemented M3.5 EXL3 optimization primitives for row-invariant 1–128 row dense linear evaluation, coalesced warp word-load schedules, and grouped mixed-width routed MoE experts (`docs/plan.md` lines 2199–2219; Spike 58; `docs/decisions.md` D-053, D-080, D-091, D-092, D-107, D-108) ([details](experiments/m35-exl3-row-invariant-and-grouped-moe/README.md), prospective protocol `/tmp/protocol-m35-exl3-row-invariant-and-grouped-moe.md`, SHA-256 `597c466c7beb0127e3723dace6e908fbeb38aa131881f25dd6aa606ad6ddbf80`):
+Implemented M3.5 EXL3 optimization primitives for row-invariant 1–128 row dense linear evaluation, coalesced warp word-load schedules, and grouped mixed-width routed MoE experts on both GPU (`ir::Op::kMatMulId`) and CPU reference (`docs/plan.md` lines 2199–2219; Spike 58; `docs/decisions.md` D-053, D-080, D-091, D-092, D-107, D-108) ([details](experiments/m35-exl3-row-invariant-and-grouped-moe/README.md)):
+- **GPU Routed MoE `ir::Op::kMatMulId` Execution (`src/kernels/exl3/validate.{h,cc}`, `src/kernels/exl3/pointer_table.{h,cu}`, `src/kernels/exl3/launch.{h,cc}`, `src/kernels/exl3/implementations.{h,cc}`, `src/kernels/exl3/selected_source.cc`, `src/kernels/ggml/lower.cc`):**
+  Added `RoutedLinearOperands`, `CheckRoutedGemm`, `LaunchPrepareRoutedLinear` (device-side `ids[u, t]` pointer-table construction, out-of-range slot zeroing, and single-pass F32-to-F16 / shared-token `B1 == 1` input gather), `LaunchContext::RoutedGemm` (cooperative `exl3_mgemm_kernel` execution across all `used * tokens` routed expert-token pairs without host syncs or cross-expert atomics), `exl3.device.moe.matmul_id` and `exl3.device.moe.matmul_id.f32_input` in `SelectedSource`, and 3D `[K, N, E]` `kExl3Trellis` expert part lowering in `Lowering::MakeParts` and `Lowering::Bind`. Also qualified `exl3.reconstruct_cublas` tuning facts (`E5`) across all codebooks (`kMcg`, `k3Inst`, `kMul1`) and valid integer/half-bit rates in `src/kernels/exl3/tuning.cc`, and unified `half_bit` rate bounds (`E4`, `1 <= k_bits <= 7` and `RateCompiled` / `GemvRateCompiled`) across `validate.cc` and `implementations.cc`.
 - **Deterministic K-Split & Coalesced Word Schedule (`src/kernels/reference/decode_exl3.{h,cc}`):**
   Added `RowInvariantSplitK(k, n)` selecting deterministic K-splits in `[1, 8]` from `(k, n)` independent of batch size `rows`, and `ComputeCoalescedTileLoad(bits, lane)` computing coalesced 32-bit word loads across warp lanes `0..31` for `bits = 1..8` with next-tile prefetch counts.
-- **Row-Invariant Dense EXL3 Linear & Grouped Mixed-Width Routed MoE (`src/kernels/reference/decode_exl3.{h,cc}`):**
+- **Row-Invariant Dense EXL3 Linear & Grouped Mixed-Width Routed MoE Reference (`src/kernels/reference/decode_exl3.{h,cc}`):**
   Added `EvaluateRowInvariantExl3Linear` (`1..128` rows across all 24 `(codebook, k_bits)` combinations, bit-exact across solo and batched runs and matching `Rows`), and `EvaluateGroupedMixedWidthExl3Moe` (grouped mixed-width routed EXL3 MoE experts with fused SwiGLU and deterministic slot-ordered top-k combine without cross-expert atomics).
-- **Verified across `native`, `cpu`, `cross`, and `spark` (`tests/unit/decode_test.cc`):**
-  All 7/7 tests in `decode_test` passed.
+- **Verified across `native`, `cpu`, `cross`, and `spark` (`tests/unit/decode_test.cc`, `tests/unit/component_runner_qwen2_exl3_gpu_test.cc`):**
+  All 7/7 tests in `decode_test` and `ComponentRunnerExl3Gpu.Exl3MatMulIdRoutedMoEMatchesReferenceAndMeasuresThroughput` (comparing GPU `kMatMulId` execution on 3D `kExl3Trellis` expert weights against the independent CPU trellis+Hadamard reference decoder across `kMcg`, `k3Inst`, and `kMul1` half-bit rates, shared/per-slot inputs, F16/F32 activations, and pitched expert arrays, with relative RMS error `< 1.5e-3`, plus measuring GPU throughput at `K=1024, N=1024, E=16, U=4, T=8`, 4-bit MCG: `349.78 us` / `48.34 GB/s` / `0.192 TFLOPS` on `spark` GB10 `sm_121`, and `482.67 us` / `35.03 GB/s` / `0.139 TFLOPS` on workstation `sm_86`) passed.
 
 ## TensorFold MLX 4-bit checkpoint qualification and 10-grammar tool-call matrix (2026-10-31, Spike 57)
 
-Implemented M3.5 MLX affine 4-bit checkpoint qualification and complete 10-grammar tool-call verification (`docs/plan.md` lines 1128–1154, 2000–2042; Spike 57; `docs/decisions.md` D-085, D-107, D-108, D-109, D-121) ([details](experiments/m35-mlx-affine-and-tool-calls-qualification/README.md), prospective protocol `/tmp/protocol-m35-mlx-affine-and-tool-calls-qualification.md`, SHA-256 `0a01f56f84a9fd6f54c7508515859db25f070657912f88ebd1ffe90a18b32f52`):
+Implemented M3.5 MLX affine 4-bit checkpoint qualification and complete 10-grammar tool-call verification (`docs/plan.md` lines 1128–1154, 2000–2042; Spike 57; `docs/decisions.md` D-085, D-107, D-108, D-109, D-121) ([details](experiments/m35-mlx-affine-and-tool-calls-qualification/README.md)):
 - **All 10 Tool-Call Grammars & Template Bindings (`src/chat/tool_calls.cc`):**
   Bound Kimi (`75e3cd76...`, `39e8c195...`) and the remaining 11 verified corpus template SHA-256 hashes in `ToolCallsFromTemplateHash` and `GrammarForFormat`, covering all 10 `ToolCallFormat` variants (`kQwen`, `kQwenJson`, `kDsml`, `kGemma`, `kGlm`, `kMistral`, `kHarmony`, `kAtem`, `kKimi`, `kNone`).
 - **Non-Dense `NormScale` Guard (`src/components/defs.h`):**
@@ -1257,7 +1245,7 @@ Implemented M3.5 MLX affine 4-bit checkpoint qualification and complete 10-gramm
 
 ## Qwen3.8 TensorFold Quality Lead Isolation & Same-Format MLX 4-Bit Comparison (2026-11-01, Spike 61)
 
-Resolved and closed the **Current TensorFold quality lead** plan item under Qwen3.8 (`docs/plan.md` lines 1463–1472; Spike 61; `docs/decisions.md` D-085, D-107, D-108, D-109, D-121) ([details](experiments/m35-qwen38-tensorfold-quality-and-mlx/README.md), prospective protocol `/tmp/protocol-m35-qwen38-tensorfold-quality-and-mlx.md`, SHA-256 `873f27bc195bb73347c669ee38c11e64627b0b8c8d0c0c00efbe6ce40f5d72f1`):
+Resolved and closed the **Current TensorFold quality lead** plan item under Qwen3.8 (`docs/plan.md` lines 1463–1472; Spike 61; `docs/decisions.md` D-085, D-107, D-108, D-109, D-121) ([details](experiments/m35-qwen38-tensorfold-quality-and-mlx/README.md)):
 - **Part A — ModelOpt v1 Causal Proof (`benchmarks/qwen38_quality_diag.cc` -> `llmp_qwen38_quality_diag`):**
   - Evaluated the 1536-ID prompt + 32-token Teacher32 and 1565-ID frontier on Blackwell GB10 (`spark-b`) across controlled diagnostic arms (A0, A1, A2, A3, A3b) against authenticated TensorFold reference payloads (`TF_BF16` and `TF_FP8`).
   - Proved that the previous quality gap at row 29 and the frontier margin is completely explained by prefill activation quantization: TensorFold runs unquantized activations (W4A16/W8A16) during prefill, whereas llmpalooza's chunk 512 dynamically quantizes activations to NVFP4 E2M1 (W4A4) and MXFP8 (W8A8).
@@ -1273,7 +1261,7 @@ Resolved and closed the **Current TensorFold quality lead** plan item under Qwen
 
 ## Kernels and Quantization Format Matrix Qualification (2026-11-01, Spike 60)
 
-Implemented and qualified the complete 5-group M3.5 format coverage matrix and new-family operation suite (`docs/plan.md` lines 1987–2003; Spike 60; `docs/decisions.md` D-053, D-085, D-107, D-108, D-121) ([details](experiments/m35-kernels-and-format-matrix-qualification/README.md), prospective protocol `/tmp/protocol-m35-kernels-and-format-matrix-qualification.md`, SHA-256 `9e9b151682e2aa74705b320ffb31f7513e29af0f34cf98f7d6d999b188e931fb`):
+Implemented and qualified the complete 5-group M3.5 format coverage matrix and new-family operation suite (`docs/plan.md` lines 1987–2003; Spike 60; `docs/decisions.md` D-053, D-085, D-107, D-108, D-121) ([details](experiments/m35-kernels-and-format-matrix-qualification/README.md)):
 - **Whole-Engine Format Qualification (`tests/unit/m35_format_and_kernel_qualification_test.cc`):**
   - Added `ref::CanDecodeOnCpu` and `ref::DecodeLinearToF32` in `src/kernels/reference/decode.{h,cc}`.
   - Added fractional half-bit bitrate decoding (`KA + 0.5`, `mul1`) in `src/kernels/reference/decode_exl3.cc` matching upstream ExLlamaV3 `dq8_half`.
@@ -1286,7 +1274,7 @@ Implemented and qualified the complete 5-group M3.5 format coverage matrix and n
 
 ## Humming qualification screen on Blackwell GB10 (2026-10-31, Spike 59)
 
-Conducted a coarse D-085 qualification screen of vLLM's Humming `5b500b4` on the NVIDIA Blackwell GB10 (`sm_121a`, 48 SMs) under `--gpu` on `spark` (`docs/plan.md` lines 1407–1433; Spike 59; `docs/decisions.md` D-053, D-085) ([details](experiments/m35-humming-screen/README.md), prospective protocol `/tmp/protocol-m35-humming-screen.md`, SHA-256 `efa8ee39d9246fbdca19f1b4b3b10d170017f15d09de73ccebe5ad40c17b872a`):
+Conducted a coarse D-085 qualification screen of vLLM's Humming `5b500b4` on the NVIDIA Blackwell GB10 (`sm_121a`, 48 SMs) under `--gpu` on `spark` (`docs/plan.md` lines 1407–1433; Spike 59; `docs/decisions.md` D-053, D-085) ([details](experiments/m35-humming-screen/README.md)):
 - **Source Pin & Build Integration (`third_party/sources.lock.json`, `toolchains/`, `third_party/patches/humming/`):**
   Pinned Humming commit `5b500b407a716e9dfcede04a5eba97a6eece0508` as a screening/test-only entry (`"use": "test"`, `"requires_cuda": true`, `"tier": "core"`, Apache-2.0); patched `#pragma` header guard in `all.cuh` (`0001-llmp-build.patch`); updated `tools/tests/test_sources.py` (686/686 tests passed), `third_party/README.md`, and `docs/licensing.md`.
 - **Harness & Benchmark Implementations (`benchmarks/humming_screen.{h,cc}`, `benchmarks/humming_screen_kernels.cu`):**
@@ -1313,7 +1301,7 @@ Conducted a coarse D-085 qualification screen of vLLM's Humming `5b500b4` on the
 
 ## Qwen3.8 Selected Draft-Head Performance Re-Measurement (2026-11-01, Spike 62)
 
-Re-measured the 47,172-ID selected MTP draft head comparing `Q4_1` against `BF16` across C1, C2, and C4 cohorts on `spark` (GB10) under the M3.5 shared component engine (`docs/plan.md` lines 1484–1491; Spike 62; `docs/decisions.md` D-107, D-121) ([details](experiments/m35-qwen38-selected-draft-head-remeasure/README.md), prospective protocol `/tmp/protocol-m35-qwen38-selected-draft-head-remeasure.md`, SHA-256 `51b56a786e4e4e4a69b5edca664ed6bcb3df993337c111666039403e7dbc4a15`):
+Re-measured the 47,172-ID selected MTP draft head comparing `Q4_1` against `BF16` across C1, C2, and C4 cohorts on `spark` (GB10) under the M3.5 shared component engine (`docs/plan.md` lines 1484–1491; Spike 62; `docs/decisions.md` D-107, D-121) ([details](experiments/m35-qwen38-selected-draft-head-remeasure/README.md)):
 - **Prepared v1 Q4_1 MTP Drafter Artifact (`prepare_v1_q4_head.py`):**
   - Quantized `draft_output.weight` (`[2560, 47172]`) using `llmp_qwen38_quantize_head` from `bb49b7da7edb78202a64f1f9ab049412a10f2a9f73eb4eef66608e81b011f263`.
   - Output quantized payload matches fixture SHA-256 `18a5c8af022b5edd7ef0e13d624aa5c386349a6ea4245e4f313ffdc82990b51b` exactly.
@@ -1331,9 +1319,9 @@ Re-measured the 47,172-ID selected MTP draft head comparing `Q4_1` against `BF16
   - **Semantic Parity:** Output token hashes and history states are bit-exact between BF16 and Q4_1 across all natural-language cohorts (`tokens=c5b3cf11d02a34ea3b455c543be2934bb205e908511c26bee943025db775e6cc` at C1).
 - **Limitation Closed:** Completely resolves and closes the **Selected draft-head performance limitation** item in `docs/plan.md`.
 
-## Per-Family Support Matrix & M3.5 Exit-Criteria Summary (2026-11-01, Spike 63)
+## Per-Family Support Matrix & M3.5 Progress Summary (2026-11-01, Spike 63)
 
-Concluded the M3.5 milestone by closing all per-family, format, multimodal, decision, speech, and media generation items in `docs/plan.md` and verifying complete coverage across the exit criteria (`docs/decisions.md` D-085, D-101, D-102, D-107, D-108, D-109, D-118, D-121):
+Recorded M3.5 progress across per-family mappings, formats, kernels, and component/route qualification in `docs/plan.md` while keeping M3.5 open for owner sign-off and multi-model GB10 benchmark runs (`docs/decisions.md` D-085, D-101, D-102, D-107, D-108, D-109, D-118, D-121):
 
 - **Model Families & Quantization Matrix ([docs/model-support.md](model-support.md)):**
   - **Qwen3.8 Flash Next MLX 4-bit & MTP Drafter:** Admitted and verified `Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP@dadefa80` on `spark-b` with 100% (32/32) Teacher32 argmax agreement with TensorFold MLX 4-bit after `mlx_norm_fix` ([report](experiments/m35-qwen38-tensorfold-quality-and-mlx/README.md)); re-measured the optional 47,172-ID Q4_1 selected MTP draft head (`6d3985ee...`), saving 166.0 MB (68.75%) of draft-head memory and accelerating long-prompt serving across all cohorts (C1 −1.17%, C2 −0.78%, C4 −1.47%) with bit-exact tokens and states ([report](experiments/m35-qwen38-selected-draft-head-remeasure/README.md)).
@@ -1341,48 +1329,49 @@ Concluded the M3.5 milestone by closing all per-family, format, multimodal, deci
   - **Nemotron 3.5 & Nemotron-H:** Qualified Super-120B-A12B and Lightning-30B-A3B across GGUF, NVFP4, MLX 4-bit, and EXL3 with hybrid Mamba2 SSD mixer (`attention.mamba2`), NoPE attention, squared-ReLU MoE (`relu2`), and LatentMoE ([Mamba2 report](experiments/m35-mla-kda-and-mamba2-components/README.md), [Nemotron report](experiments/m35-nemotron-h-mapping/README.md), [MLX report](experiments/m35-mlx-affine-and-tool-calls-qualification/README.md)).
   - **Kimi Linear, GLM-4.7/5.1 & Mistral Small 4:** Qualified KDA delta-rule attention (`attention.kda`), split `k_b`/`v_b` MLA projections (`attention.mla`), and multi-top-k routed MoE across GGUF and EXL3 ([KDA/MLA report](experiments/m35-mla-kda-and-mamba2-components/README.md), [mappings report](experiments/m35-kimi-linear-and-glm-mla-mappings/README.md)).
   - **Frontier Models:** Qualified GPT-OSS (20B/120B MXFP4), MiMo-V2.6-Flash, Llama 4 Scout (17B-16E), Muse Glimmer (30B), Qwen3-Next (80B-A3B), LFM2.5 (24B-A2B), MiniMax-M2.7, and Tiny-Aya with clamped SwiGLU (`swiglu_oai`), separate output gate, expert bias, router bias on `softmax_topk`, and unweighted QK-norm ([frontier report](experiments/m35-gpt-oss-mimo-scout-muse-mappings/README.md), [format qualification report](experiments/m35-kernels-and-format-matrix-qualification/README.md)).
-  - **Legacy Tier & Bonsai:** Qualified Gemma 3 4B QAT, Gemma 2 2B, Phi-3.5 mini instruct (LongRoPE), Command-R 7B (LayerNorm, parallel block), Bonsai-27B (1-bit `Q1_0`), and Ternary-Bonsai-27B (2-bit `Q2_0`), with explicit refusal of rotated Hadamard checkpoints (`PQ2_0`/`PTQ1_0`) to prevent silent corruption ([qualification report](experiments/m35-legacy-and-bonsai-qualification/README.md)).
+  - **Legacy Tier & Bonsai:** Qualified Gemma 3 4B QAT, Gemma 2 2B, Phi-3.5 mini instruct (LongRoPE), Command-R 7B (LayerNorm, parallel block), Bonsai-27B (1-bit `Q1_0`), and Ternary-Bonsai-27B (2-bit `kPq2_0`), with refusal of rotated Hadamard checkpoints (`prism.hadamard.*` metadata) to prevent silent corruption ([qualification report](experiments/m35-legacy-and-bonsai-qualification/README.md)).
   - **AWQ, GPTQ & compressed-tensors:** Native import and unpacking of 4-bit and 8-bit groupwise asymmetric and symmetric pack-quantized checkpoints with static `g_idx` permutation into canonical `Encoding::kAffine` `Layout::kSplit` bytes ([AWQ/GPTQ report](experiments/m35-awq-gptq-compressed-tensors-import/README.md), [symmetric pack report](experiments/m35-symmetric-pack-and-safe-pickle-import/README.md)).
-  - **EXL3 Trellis Optimization:** Qualified integer rates 1..8, half-bit rates 2.5/3.5/4.5 bpw, row-invariant dense linear evaluation (1..128 rows), and grouped mixed-width routed MoE experts across 18 archived checkpoints ([MoE report](experiments/m35-exl3-moe-and-checkpoint-qualification/README.md), [row-invariant report](experiments/m35-exl3-row-invariant-and-grouped-moe/README.md)).
+  - **EXL3 Trellis Optimization:** Qualified integer rates 1..8 and all 21 compiled GPU half-bit rates (`1.5..7.5` bpw across `3inst`, `mcg`, and `mul1`), row-invariant dense linear evaluation (1..128 rows), and grouped mixed-width routed MoE experts across 18 archived checkpoints ([MoE report](experiments/m35-exl3-moe-and-checkpoint-qualification/README.md), [row-invariant report](experiments/m35-exl3-row-invariant-and-grouped-moe/README.md)).
 - **Drafter & Speculative Pipelines ([drafters report](experiments/m35-drafters-eagle3-dflash2-and-mtp/README.md)):**
   Verified all 15 archived drafter checkpoints across `kEagle3` (feature fusion), `kDFlash`/`kDFlash2` (Markov transition codebooks), `kDFlashLaguna`, `kGemma4Assistant` (2048 masked embedding centroids, 262,144-element token ordering), LiLiCorr dynamic 1D convolution, and MTP stage validation.
 - **Multimodal Encoders & Embedding Models ([vision report](experiments/m35-vision-towers-and-multimodal-encoders/README.md), [audio report](experiments/m35-audio-intake-and-windowing/README.md), [EmbeddingGemma report](experiments/m35-embeddinggemma2-assessment/README.md)):**
-  Qualified Qwen3-VL/Omni, Gemma 4 Vision/Audio Conformer (16 kHz / 128 mels / 30 s), SigLIP, Llama 4 Tiles, Pixtral, DeepSeek N-layout, and EmbeddingGemma 2 with $2\times 2$ spatial merge, interleaved 3D M-RoPE, bidirectional span masks, and Matryoshka mean pooling.
+  Declarative IR components (`encoder.vision`, `encoder.audio`, `head.pooling`) and stage-qualified Qwen3-VL/Omni, Gemma 4 Vision/Audio Conformer (16 kHz / 128 mels / 30 s), SigLIP, Llama 4 Tiles, Pixtral, DeepSeek N-layout, and EmbeddingGemma 2 with $2\times 2$ spatial merge, interleaved 3D M-RoPE, bidirectional span masks, and Matryoshka mean pooling; chat media intake validates headers, dimensions, and context token budgets and retains `validated_media` / `media_conditioning` and SHA-256 `caller_scope` isolation across shared prefixes.
 - **Decision Models ([clef report](experiments/m35-clef-decision-head-and-execution/README.md), [Jev report](experiments/m35-jev-systemone-api/README.md)):**
-  Qualified Cloudflare Clef, Clef-flash, and Clef-omni with 125M joint schema heads, TypeSafe wire confidence, and internal ragged multi-request batching over Jev `/v1/systemone` with zero state leakage.
+  Declarative IR component (`head.decision`) and pipeline-qualified Cloudflare Clef, Clef-flash, and Clef-omni with 125M joint schema heads, TypeSafe wire confidence, and ragged multi-request batching; `NodeBackend::Decide` executes `EncodeClefRecord` + `Llm::PreparePrompt` over `PipelineKind::kDecision` (or a bound `Llm::ClefDecisionHead` hook) and refuses ordinary LLMs without a decision head (`400 / invalid_model_type`).
 - **Generative Media & Speech Pipelines ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md), [speech report](experiments/m35-speech-tts-pipelines/README.md), [routes report](experiments/m35-media-generation-routes/README.md), [MCP report](experiments/m35-mcp-media-server/README.md)):**
-  Qualified Ming-Image-0.1-Design 4-channel RGBA flow-matching DiT, MiniMax-H3 spatio-temporal video diffusion, diffusion phase cohort batching with non-disruptive cancellation, Stable Diffusion WebUI routes, Breeze-TTS-2, Kokoro-82M (native misaki G2P), Qwen3-TTS 12Hz 1-frame priority streaming, `/v1/audio/transcriptions`, and stdio MCP media server (`llmp mcp-media`).
-- **Exit Criteria Closure:**
-  Every exit criterion bullet in `docs/plan.md` lines 2429–2512 (`Correctness`, `Speed and memory`, `Long context`, `Swap`, `Concurrency`, `Host token memory`, `Formats`, `Media inputs`, `Decision models`, `Speech`, `Generation routes`, and `Support matrix`) has met its requirements and is linked to concrete experimental evidence.
+  End-to-end production serving for `Qwen-Image-2.1` via `NodeBackend::GenerateImages`, Stable Diffusion WebUI routes, chat image routes, and stdio MCP media server (`llmp mcp-media`), and declarative IR components (`codec.speech`, `diffusion.video`) with `Server::Make` runner registration for `PipelineKind::kSpeech`, `PipelineKind::kDecision`, and `PipelineKind::kVideo` (`SynthesizeSpeech`, `TranscribeAudio`, `GenerateVideo`, and `Decide`, refusing unbound non-matching models with `400 / invalid_model_type`).
 
-## M3.5 Closeout Review Remediation (`C1`–`C9`, 2026-11-01)
+## M3.5 Closeout Review & Re-Review Remediation (`C1`–`C9`, 2026-11-01)
 
-Following an independent cross-review of the M3.5 changes that identified 11 P1 defects, 6 P2 defects, and 3 design improvements (`docs/plan.md` `C1`–`C9`), M3.5 was reopened and every finding was resolved and verified across CPU and Spark (`spark-native`):
+Following independent cross-reviews of the M3.5 changes and the `fa0acbda` remediation (`docs/plan.md` `C1`–`C9`), all confirmed defects and re-review findings (`P1-1` through `P1-13` and `C1`–`C9`) were resolved and verified across CPU and Spark (`spark-native`), while M3.5 remains open for owner sign-off and multi-model GB10 benchmark runs:
 
 - **`C1` (`[P1-1]`, `[P2-4]`, `[P2-5]` — Shared-prefix snapshot contract, prefix transfer lifetime, and checkpoint pipelining):**
-  - Separated full-prefix snapshot capture (`Llm::FullCheckpointRangesFor`) and cross-branch restore (`SlotLifecycle::PrepareRestore(..., /*full_footprint=*/true)` / `Llm::PreparePositionRestoreFor(..., /*full_footprint=*/true)`) from in-place same-branch rollback deltas (`CheckpointRangesFor`), ensuring earlier immutable KV pages are preserved across physical 2 MiB page boundaries (`SharedPrefixCrossBranchRestorePreservesEarlierImmutablePagesAcrossPageBoundary` with a 640-token prefix).
-  - Fixed `SharedPrefixTransfers` ticket cleanup and waiter `Join` (`src/runtime/prefix_key.{h,cc}`), honored leader/follower status in `Llm::ReusePrompt`, removed the arbitrary 64-checkpoint eviction cap in `Llm::CaptureSharedPrefixCheckpoint`, and enabled `meanwhile` prefetch overlap and `CaptureWriteBehind` in `src/engine/checkpoint_file.cc`.
+  - Separated full-prefix snapshot capture (`Llm::FullCheckpointRangesFor`) and cross-branch restore (`SlotLifecycle::PrepareRestore(..., /*full_footprint=*/true)` / `Llm::PreparePositionRestoreFor(..., /*full_footprint=*/true)`) from in-place same-branch rollback deltas (`Llm::CheckpointRangesFor`), and used `Llm::CopyCheckpointStateFor` and `Llm::CompletePositionRestoreFor` for follower state-sharing across branches (`SharedPrefixCrossBranchRestorePreservesEarlierImmutablePagesAcrossPageBoundary` and `PrefixKeyActiveTransferBlocksExpiryAndFollowerSharesLeaderPrefixState`).
+  - Coordinated in-flight transfers via `SharedPrefixTransfers` (`Acquire`, `Complete`, `Join`, `ReleaseFollower` in `src/runtime/prefix_key.{h,cc}`) and `Llm::SharedPrefixCheckpoint::active_transfers` (`Llm::shared_prefix_transfers_active()`) so `Llm::ExpireSharedPrefixCheckpoints` and `Llm::DropOldestSharedPrefixCheckpoint` never evict an entry while a transfer is in flight, enforced `caller_scope` matching and `compressor_block_ratio` alignment on shared-prefix checkpoints and branch reuse, removed the arbitrary 64-checkpoint eviction cap in `Llm::CaptureSharedPrefixCheckpoint`, and enabled `meanwhile` prefetch overlap and `CaptureWriteBehind` in `src/engine/checkpoint_file.cc`.
 - **`C2` (`[P1-2]` — EXL3 half-bit dispatch and binding):**
-  - Carried `bool half_bit` through `exl3::Variant`, `exl3::Weights`, `TrellisBytes`, `RateCompiled`, `GemvRateCompiled`, `Accepts`, `SelectedSource::Lower` / `Pair` / `Call` / `Bind`, `packed_tuning.cc`, `upstream_gemv.cc`, and `EvaluateRowInvariantExl3Linear` so fractional (`2.5`, `3.5`, `4.5` bpw) EXL3 tiles are refused by integer-only packed GEMV/GEMM kernels and validated against exact `(32 * bits + (half_bit ? 16 : 0))` bytes per tile.
-- **`C3` (`[P1-3]` — Mamba2 true SSD recurrence and rectangular `state_size != head_dim`):**
-  - Added `FusedKind::kSsmScan` (`"ssm_scan"`, `DecomposeSsmScan`) and CUDA kernels `"llmp.ssm.scan"` (`LlmpOp::kSsmScan`) and `"llmp.gdn.rect"` (`LlmpOp::kGatedDeltaNetRect`), replacing `attention.mamba2`'s `GatedDeltaNet` lowering with true Mamba2 SSD (`state = exp(dt * A) * state + dt * B * x`, `y = state^T C`, optional `[dt_min, dt_max]` clamping) and supporting rectangular state geometry (`state_size = 128, head_dim = 64`).
-- **`C4` (`[P1-4]`, `[P1-5]`, `[P2-3]` — Mixed speculative wave fallback, PyTorch ZIP/pickle parser safety, and `InferenceCache` accounting):**
+  - Carried `bool half_bit` through `exl3::Variant`, `exl3::Weights`, `exl3::RoutedLinearOperands`, `TrellisBytes`, `RateCompiled`, `GemvRateCompiled`, `Accepts`, `SelectedSource::Lower` / `Pair` / `Call` / `Bind`, `packed_tuning.cc`, `upstream_gemv.cc`, `RankDataDigest`, and `EvaluateRowInvariantExl3Linear` so fractional EXL3 tiles are refused by integer-only packed GEMV kernels, rejected when `k_bits == 0 || k_bits >= 8` across `validate.cc` and `implementations.cc` (`E4`), validated against exact `(32 * bits + (half_bit ? 16 : 0))` bytes per tile, and compiled across all 21 half-bit packed GEMM variants (`1.5..7.5` bpw across `3inst`, `mcg`, and `mul1`) as well as CPU reference decode (`kernels::reference::DecodeRows` / `kernels::reference::DecodeLinearToF32` / `kernels::reference::exl3::Rows` / `Exl3TrellisTest`).
+- **`C3` (`[P1-3]`, re-review `P1-2`, `P1-3`, `P1-4` — Mamba2 true SSD recurrence, contiguous group assignment, scan state dimensions, and channelwise decay):**
+  - Added `FusedKind::kSsmScan` (`"ssm_scan"`, `DecomposeSsmScan`) and CUDA kernels `"llmp.ssm.scan"` (`LlmpOp::kSsmScan`) and `"llmp.gdn.rect"` (`LlmpOp::kGatedDeltaNetRect`), replacing `attention.mamba2`'s `GatedDeltaNet` lowering with true Mamba2 SSD (`state = exp(dt * A) * state + dt * B * x`, `y = state^T C`, optional `[dt_min, dt_max]` clamping).
+  - Fixed head-to-group assignment to contiguous `gh = h / (heads / groups)` across `src/components/mamba2.cc`, `src/ir/decompose.cc`, and `src/kernels/ggml/llmp_fused.cu` (`ScanColumnsKernel`), implemented warp-parallel `ScanColumnsKernel<int kColumns, int kMaxSk, bool kSsd>` supporting all `1 <= sk <= 512` (`32, 48, 64, 96, 128, 256, 512`) and any `sv >= 1`, and added channelwise decay `g` (`g_channels` in `{1, sk}`, strides `sg1, sg2`), verified on GPU against an independent FP64 reference (`SsmScanAndGdnRectDimensionsGroupsAndChannelwiseDecayMatchIndependentFp64OnGpu`).
+- **`C4` (`[P1-4]`, `[P1-5]`, `[P2-3]`, re-review `P1-11` — Mixed speculative wave fallback, PyTorch ZIP/pickle parser safety, and `InferenceCache` accounting):**
   - Updated `WaveComposer::RunWave` and `StepTransaction::PrepareBatch` / `Publish` so standalone `Phase::kVerify` steps separated from mixed prompt waves execute with `.advance = false`.
-  - Validated `stride_tup->tuple_items.size() == size_tup->tuple_items.size()` and detected memoized dictionary cycles in `src/import/readers/pytorch_zip.cc` (`Flatten`), returning ordinary import `Error`s instead of aborting or segfaulting.
+  - Validated `stride_tup->tuple_items.size() == size_tup->tuple_items.size()`, guarded ZIP64 central-directory 64-bit offsets against unsigned subtraction underflow, and replaced recursive `Flatten` in `src/import/readers/pytorch_zip.cc` with an iterative work-stack (`kMaxDictDepth = 256`) and cycle detection (`PytorchZipTest.RefusesExcessiveDictionaryNestingAndCorruptedZip64Offsets`).
   - Retained `bucket_count_ * BucketBytes() + sizeof(InferenceCache)` on `InferenceCache::Reset()` and guarded `SetBudget` / `Infer` / `Rehash` against unsigned underflow when shrinking budgets.
-- **`C5` (`[P1-10]`, `[P2-1]`, `[P2-2]`, `[Design-1]`, `[Design-2]` — MiMo mapping, MoE bias gather before broadcast, and MLA numerics/validation/cache separation):**
-  - Mapped real MiMo-V2.6-Flash `config.json` keys (`layernorm_epsilon`, `v_head_dim`, `moe_layer_freq` list gating layer 0 dense FFN and layers 1..47 MoE FFN, `n_routed_experts`, `attention_sink_bias`, auxiliary/null/ignored prefixes) in `src/spec/mappings/frontier.cc` and `src/spec/mapping.cc`.
+- **`C5` (`[P1-10]`, `[P2-1]`, `[P2-2]`, `[Design-1]`, `[Design-2]`, re-review `P1-5` — MiMo mapping, MoE bias gather before broadcast, and MLA numerics/validation/cache separation):**
+  - Mapped real MiMo-V2.6-Flash `config.json` keys (`layernorm_epsilon`, `v_head_dim`, `moe_layer_freq` list gating layer 0 dense FFN and layers 1..47 MoE FFN, `hybrid_layer_pattern` / `layer_types`, `n_routed_experts`, `attention_sink_bias`, auxiliary/null/ignored prefixes) in `src/spec/mappings/frontier.cc` and `src/spec/mapping.cc`.
   - Replaced the 3D `[dim, experts, rows]` `Op::kRepeat` in `src/components/moe.cc` (`add_bias`) with a 1D `GetRows` gather (`b.Cont(routed.ids)`) followed by reshape to `[dim, used, rows]`.
-  - Applied `yarn_log_multiplier` (`mscale`) in `src/components/mla.cc`, validated Q8_0 cache cell geometry (`model::CellBytes`) in `Shapes()` before `State()`, and decoupled MLA `cache` strategy (`"auto"`, `"latent"`, `"expanded"`) from `split_kv_b` while eliminating duplicate latent `"v"` state storage.
-- **`C6` (`[P1-11]`, `[P2-6]` — Funded media/decision HTTP parsing and `mcp_media` fixes):**
-  - Routed image, SD WebUI, speech, transcription, and video HTTP request parsers through pre-allocation `PayParser` / `RequestMemory` admission before allocating JSON ASTs, decoded base64 payloads, or resampled WAV buffers; updated `mcp_media` default port to `8114`, added configurable `--timeout` (default 300 s), and mapped video `duration_seconds` / `seconds`.
+  - Set `.inverse_attn_scale = true` on `MakeRopeParams(d)` in `src/components/mla.cc` so `yarn_log_multiplier` (`mscale`) scales attention scores by $m^2 / \sqrt{d_k}$ while leaving RoPE rotation unit-norm (`MlaYarnLogMultiplierScaling`), validated both `k` and `v` Q8_0 cache cell geometries (`model::CellBytes`) in `Shapes()`, and decoupled MLA `cache` strategy (`"auto"`, `"latent"`, `"expanded"`) from `split_kv_b` (`MlaCacheStrategySelection`).
+- **`C6` (`[P1-11]`, `[P2-6]`, re-review `P1-8`, `P1-9`, `P1-10` — Funded media/decision HTTP parsing, video job lifecycle, and `mcp_media` fixes):**
+  - Pre-charged peak PNG/WAV/MP4 decode and mono float conversion bytes in `src/runtime/api.cc` (`EstimatePngDecodePeakBytes`, `EstimateWavDecodePeakBytes`, `EstimateVideoDecodePeakBytes`) across both JSON and multipart routes before allocating buffers, returning HTTP `503` (`request_memory_busy`) when the node budget is contended versus `413` (`request_too_large`) when exceeding per-request caps, and preserving parser error statuses/codes in `api_connection.cc`.
+  - Released `request.image` in `VideoJobStore::CompleteJob` / `FailJob` while charging `mp4_bytes` to `RequestMemory` until `TakeJobContent`, `DeleteJob`, or `ExpireBeforeLocked`, wired `DeleteJob` (`ch->gone = true`) into `DELETE /v1/videos/{id}` and `HandleVideoJobSubmit` to abort in-flight background video jobs, and set `ended = false` in `api_dispatch.cc` when a background video job holds the cohort request (`MediaParserRefusalsPeakPrechargeAndVideoCancellation`).
+  - Updated `mcp_media` default port to `8114`, added configurable `--timeout` (`0` = unlimited, default 300 s), and mapped video `duration_seconds` / `seconds`.
 - **`C7` (`[P1-9]` — Honest voice cloning and speech cache key completeness):**
-  - Removed fabricated PCM-modulo speaker embeddings and index-derived codec codes from `src/model/speech_pipeline.{h,cc}`, included `sample_rate` and `embedding_dim` in `SpeechVoiceCache` keys, and required real encoder callbacks or pre-extracted embeddings.
-- **`C8` (`[P1-6]`, `[P1-7]` — Production `NodeBackend` route execution and speculative/scheduler/multimodal wiring):**
-  - Wired `execution::SampleDraft` / `VerifySampledDraft`, `ExtractDraftConfidences` / `AdmitDraftsByConfidence`, `AcceptanceProfile`, and `ProposeHistoryCopyDrafts` into `Llm::Policy()` (`src/runtime/llm_execution.cc`), wired `scheduler::SelectCompatibleCohortGroup` into `NodeBackend::NextUnit` (`src/runtime/service_cohort.cc`), and bridged `InspectAndValidateChatMedia` into `chat::ProjectContent` and `PrepareChat`.
-  - Implemented `NodeBackend::Decide`, `NodeBackend::GenerateImages`, `NodeBackend::SynthesizeSpeech`, `NodeBackend::TranscribeAudio`, and `NodeBackend::GenerateVideo` (`src/runtime/service_backend.{h,cc}`), retained `VideoJobRequest` in `VideoJobStore::Entry`, and scheduled background video job execution in `HandleVideoJobSubmit` / `Server::Serve`.
-- **`C9` (`[P1-8]`, `[Design-3]` — Strict qualification assertions, target-verified calibration, and support matrix alignment):**
-  - Replaced silent skips and finiteness-only checks in `tests/unit/m35_format_and_kernel_qualification_test.cc` with `ASSERT_TRUE` and numerical reference verification (`20/20` passed), updated `DsparkConfidenceHeadCalibratesOnRealWeights` in `tests/unit/components_dsv4_models_test.cc` to calibrate against `execution::VerifyDraft` target verification (`brier_score` and decile monotonicity), and updated [docs/model-support.md](model-support.md) to distinguish end-to-end served Spark models from component/pipeline-qualified M3.5 breadth families.
+  - Removed fabricated PCM-modulo speaker embeddings and index-derived codec codes from `tests/support/speech_pipeline.{h,cc}`, included `sample_rate` and `embedding_dim` in `SpeechVoiceCache` keys, cleared cached entries on `SetEncoders`, and defaulted reference codec extraction to 16 codebooks (`VoiceCacheClonedDeterministicAndCached`).
+- **`C8` (`[P1-6]`, `[P1-7]`, re-review `P1-1`, `P1-6`, `P1-7`, `P1-12` — Production `NodeBackend` route execution and speculative/scheduler/multimodal wiring):**
+  - Replaced compact `draft_logits_` with aligned, typed per-proposal `DraftProposalMeta` (`kPointMass` vs `kSampledDistribution`, `.token`, `.position`, `.logits_offset`, `.logits_count`) across all drafters in `Llm::Policy()` (`src/runtime/llm_execution.cc`) with pre-reserved, host-accounted `draft_logits_scratch_` (`sampling_scratch_bytes()`) and padded-head sampling scratch support (`MixedDrafterCascadePreservesTargetDistributionAcrossDeterministicAndSampledProposals`, `PaddedHeadModelSupportsNonGreedySamplingAndPreallocatesDraftLogitsScratch`).
+  - Wired `NodeBackend::GenerateImages` (`src/runtime/service_backend.cc`) to charge RGBA/PNG bytes to `RequestMemory`, pass `temp_output_dir` to `ImageModel::Run`, clean up temporary files, and encode the generated `width * height * 4` RGBA8 image buffer to PNG; wired `NodeBackend::Decide` to charge hidden-state scratch to `RequestMemory` and execute `EncodeClefRecord` + `Llm::PreparePrompt` over declarative `PipelineKind::kDecision` (or a bound `Llm::ClefDecisionHead` hook) and refuse ordinary LLMs without a decision head (`400 / invalid_model_type`); wired `Server::Make` (`src/runtime/serving.cc`) to register declarative `PipelineKind::kSpeech` (`SetSpeechSynthesizer`, `SetAudioTranscriber`) and `PipelineKind::kVideo` (`SetVideoGenerator`) runners over `ModelRunner`; and retained `validated_media` / `media_conditioning` and SHA-256 `caller_scope` isolation across `PrepareChat` and shared-prefix checkpoints.
+- **`C9` (`[P1-8]`, `[Design-3]`, re-review `P1-13` — Strict qualification assertions, exact `head.linear` confidence IR verification, and support matrix alignment):**
+  - Replaced silent skips and finiteness-only checks in `tests/unit/m35_format_and_kernel_qualification_test.cc` with `ASSERT_TRUE` and independent FP64 numerical reference verification (`20/20` passed), rewrote `DsparkConfidenceHeadCalibratesOnRealWeights` in `tests/unit/components_dsv4_models_test.cc` to decode real `output.weight` prefix rows from the target artifact and `markov_w1` / `markov_w2` / `conf_proj` from the drafter artifact and execute the actual `head.linear` (`markov=true, confidence=true`) component IR graph (`kernels::reference::Executor` vs `HeadReference`, $c_i = \sigma(\text{conf\_proj} \cdot [h_i; w_1[\text{prev}]])$) without synthetic RMSNorm/margin/step-penalty terms or claims of whole-model empirical calibration from synthetic activations, and updated [docs/model-support.md](model-support.md) and [docs/plan.md](plan.md).
 
 ## Owner decisions and standing rules so far
 

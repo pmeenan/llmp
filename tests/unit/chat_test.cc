@@ -1603,8 +1603,38 @@ TEST(ChatContent, ProjectContentAcceptsImageAudioAndVideoWhenMultimodalEnabled) 
             "Describe: <|image_pad|><|audio_pad|><|video_pad|>");
   ASSERT_EQ(projected->validated_media.size(), 3U);
   EXPECT_EQ(projected->validated_media[0].kind, chat::MediaKind::kImage);
+  EXPECT_EQ(projected->validated_media[0].token_count,
+            projected->validated_media[0].estimated_tokens);
+  EXPECT_GT(projected->validated_media[0].token_count, 0U);
   EXPECT_EQ(projected->validated_media[1].kind, chat::MediaKind::kAudio);
+  EXPECT_EQ(projected->validated_media[1].token_count,
+            projected->validated_media[1].estimated_tokens);
+  EXPECT_GT(projected->validated_media[1].token_count, 0U);
   EXPECT_EQ(projected->validated_media[2].kind, chat::MediaKind::kVideo);
+  EXPECT_EQ(projected->validated_media[2].token_count,
+            projected->validated_media[2].estimated_tokens);
+  EXPECT_GT(projected->validated_media[2].token_count, 0U);
+
+  const std::vector<llmp::tokenizer::TokenId> base_tokens = {10, 20, 30, 40};
+  std::uint32_t stable_boundary = 2;
+  auto expanded =
+      chat::ExpandMediaTokens(base_tokens, projected->validated_media, 4096, &stable_boundary, 99);
+  ASSERT_TRUE(expanded.has_value()) << expanded.error().reason;
+  const std::size_t expected_extra = projected->validated_media[0].token_count +
+                                     projected->validated_media[1].token_count +
+                                     projected->validated_media[2].token_count;
+  EXPECT_EQ(expanded->size(), base_tokens.size() + expected_extra);
+  EXPECT_EQ(stable_boundary, 2U + expected_extra);
+  EXPECT_EQ((*expanded)[0], 10);
+  EXPECT_EQ((*expanded)[1], 20);
+  EXPECT_EQ((*expanded)[2], 99);
+  EXPECT_EQ((*expanded)[2 + expected_extra - 1], 99);
+  EXPECT_EQ((*expanded)[2 + expected_extra], 30);
+  EXPECT_EQ((*expanded)[2 + expected_extra + 1], 40);
+
+  auto overflow = chat::ExpandMediaTokens(base_tokens, projected->validated_media, 10);
+  ASSERT_FALSE(overflow.has_value());
+  EXPECT_TRUE(overflow.error().bound);
 
   // Invalid media is still refused when supports_multimodal is true
   chat::Conversation bad_conv;

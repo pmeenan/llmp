@@ -105,7 +105,7 @@ std::expected<std::map<std::string, ZipEntry, std::less<>>, Error> ParseZipDirec
       const std::byte* locator = bytes.data() + *eocd_pos - 20;
       if (ReadU32Le(locator) == 0x07064b50U) {
         const std::uint64_t zip64_eocd_offset = ReadU64Le(locator + 8);
-        if (zip64_eocd_offset + 56 <= bytes.size()) {
+        if (zip64_eocd_offset <= bytes.size() && bytes.size() - zip64_eocd_offset >= 56) {
           const std::byte* zip64_eocd = bytes.data() + zip64_eocd_offset;
           if (ReadU32Le(zip64_eocd) == 0x06064b50U) {
             total_entries = ReadU64Le(zip64_eocd + 32);
@@ -128,7 +128,7 @@ std::expected<std::map<std::string, ZipEntry, std::less<>>, Error> ParseZipDirec
   std::map<std::string, ZipEntry, std::less<>> entries;
   std::size_t offset = cd_offset;
   for (std::uint64_t i = 0; i < total_entries; ++i) {
-    if (offset + 46 > bytes.size()) {
+    if (offset > bytes.size() || bytes.size() - offset < 46) {
       return Fail(Rule::kContainer, "truncated ZIP Central Directory entry", file_index);
     }
     const std::byte* cd = bytes.data() + offset;
@@ -141,42 +141,74 @@ std::expected<std::map<std::string, ZipEntry, std::less<>>, Error> ParseZipDirec
       return Fail(Rule::kUnsupported, "compressed ZIP entries are not supported", file_index);
     }
 
+    std::uint64_t comp_size = ReadU32Le(cd + 20);
     std::uint64_t uncomp_size = ReadU32Le(cd + 24);
     const std::uint16_t name_len = ReadU16Le(cd + 28);
     const std::uint16_t extra_len = ReadU16Le(cd + 30);
     const std::uint16_t comment_len = ReadU16Le(cd + 32);
     std::uint64_t local_offset = ReadU32Le(cd + 42);
 
-    if (offset + 46 + name_len + extra_len + comment_len > bytes.size()) {
+    const std::size_t entry_header_size = 46 + static_cast<std::size_t>(name_len) +
+                                          static_cast<std::size_t>(extra_len) +
+                                          static_cast<std::size_t>(comment_len);
+    if (bytes.size() - offset < entry_header_size) {
       return Fail(Rule::kContainer, "ZIP entry exceeds Central Directory bounds", file_index);
     }
 
     const std::string name(reinterpret_cast<const char*>(cd + 46), name_len);
 
-    // Zip64 extra field check
-    if (uncomp_size == 0xFFFFFFFFU || local_offset == 0xFFFFFFFFU) {
+    // Zip64 extra field check (PKWARE APPNOTE 4.5.3: 8-byte fields are present
+    // in order [uncompressed_size, compressed_size, local_header_offset] only
+    // when the corresponding 32-bit standard field is 0xFFFFFFFF).
+    const bool need_uncomp = (uncomp_size == 0xFFFFFFFFU);
+    const bool need_comp = (comp_size == 0xFFFFFFFFU);
+    const bool need_offset = (local_offset == 0xFFFFFFFFU);
+    if (need_uncomp || need_comp || need_offset) {
       std::size_t extra_pos = offset + 46 + name_len;
       const std::size_t extra_end = extra_pos + extra_len;
-      while (extra_pos + 4 <= extra_end) {
+      bool found_zip64 = false;
+      while (extra_pos < extra_end) {
+        if (extra_end - extra_pos < 4) {
+          return Fail(Rule::kContainer, "truncated ZIP extra field header", file_index);
+        }
         const std::uint16_t tag = ReadU16Le(bytes.data() + extra_pos);
         const std::uint16_t field_size = ReadU16Le(bytes.data() + extra_pos + 2);
         extra_pos += 4;
-        if (extra_pos + field_size > extra_end) break;
+        if (extra_end - extra_pos < field_size) {
+          return Fail(Rule::kContainer, "ZIP extra field exceeds entry bounds", file_index);
+        }
         if (tag == 0x0001U) {
           std::size_t cur = extra_pos;
-          if (uncomp_size == 0xFFFFFFFFU && cur + 8 <= extra_pos + field_size) {
+          const std::size_t field_end = extra_pos + field_size;
+          if (need_uncomp) {
+            if (field_end - cur < 8) {
+              return Fail(Rule::kContainer, "truncated ZIP64 uncompressed size", file_index);
+            }
             uncomp_size = ReadU64Le(bytes.data() + cur);
             cur += 8;
           }
-          if (cur + 8 <= extra_pos + field_size) {
-            cur += 8;  // skip compressed size
+          if (need_comp) {
+            if (field_end - cur < 8) {
+              return Fail(Rule::kContainer, "truncated ZIP64 compressed size", file_index);
+            }
+            comp_size = ReadU64Le(bytes.data() + cur);
+            cur += 8;
           }
-          if (local_offset == 0xFFFFFFFFU && cur + 8 <= extra_pos + field_size) {
+          if (need_offset) {
+            if (field_end - cur < 8) {
+              return Fail(Rule::kContainer, "truncated ZIP64 local header offset", file_index);
+            }
             local_offset = ReadU64Le(bytes.data() + cur);
+            cur += 8;
           }
+          found_zip64 = true;
           break;
         }
         extra_pos += field_size;
+      }
+      if (!found_zip64) {
+        return Fail(Rule::kContainer, "missing ZIP64 extra field for 0xFFFFFFFF header value",
+                    file_index);
       }
     }
 
@@ -186,7 +218,7 @@ std::expected<std::map<std::string, ZipEntry, std::less<>>, Error> ParseZipDirec
     }
 
     // Local file header verification
-    if (local_offset + 30 > bytes.size()) {
+    if (local_offset > bytes.size() || bytes.size() - local_offset < 30) {
       return Fail(Rule::kContainer, "ZIP local file header exceeds archive bounds", file_index);
     }
     const std::byte* loc = bytes.data() + local_offset;
@@ -196,14 +228,22 @@ std::expected<std::map<std::string, ZipEntry, std::less<>>, Error> ParseZipDirec
 
     const std::uint16_t loc_name_len = ReadU16Le(loc + 26);
     const std::uint16_t loc_extra_len = ReadU16Le(loc + 28);
-    const std::uint64_t data_offset = local_offset + 30 + loc_name_len + loc_extra_len;
+    const std::uint64_t loc_header_len =
+        30ULL + static_cast<std::uint64_t>(loc_name_len) + static_cast<std::uint64_t>(loc_extra_len);
+    if (bytes.size() - local_offset < loc_header_len) {
+      return Fail(Rule::kContainer, "ZIP local file header exceeds archive bounds", file_index);
+    }
+    const std::uint64_t data_offset = local_offset + loc_header_len;
 
     if (data_offset > bytes.size() || uncomp_size > bytes.size() - data_offset) {
       return Fail(Rule::kContainer, "ZIP entry payload exceeds archive bounds", file_index);
     }
 
-    entries[name] = ZipEntry{.name = name, .offset = data_offset, .size = uncomp_size};
-    offset += 46 + name_len + extra_len + comment_len;
+    if (!entries.emplace(name, ZipEntry{.name = name, .offset = data_offset, .size = uncomp_size})
+             .second) {
+      return Fail(Rule::kContainer, "duplicate entry name in ZIP archive", file_index);
+    }
+    offset += entry_header_size;
   }
 
   return entries;
@@ -299,25 +339,67 @@ std::expected<std::string, Error> ReadLine(std::span<const std::byte> bytes, std
   return s;
 }
 
-std::expected<void, Error> Flatten(const PickleValuePtr& val, std::string prefix,
-                                   std::vector<Tensor>& out, std::uint32_t file_index,
-                                   std::unordered_set<const PickleValue*>& active) {
-  if (!val) return {};
-  if (val->kind == PickleValue::Kind::kDict) {
-    if (active.contains(val.get())) {
-      return Fail(Rule::kContainer, "pytorch_zip: cyclic dictionary in pickle", file_index);
+std::expected<void, Error> Flatten(const PickleValuePtr& root, std::vector<Tensor>& out,
+                                   std::uint32_t file_index) {
+  if (!root) return {};
+  constexpr std::size_t kMaxDictDepth = 256;
+  constexpr std::size_t kMaxFlattenedItems = 65536;
+  constexpr std::size_t kMaxFlattenedTensors = 32768;
+  constexpr std::size_t kMaxTensorNameBytes = 4096;
+  struct Frame {
+    const PickleValue* dict = nullptr;
+    std::string prefix;
+    std::size_t next_idx = 0;
+  };
+  std::vector<Frame> frames;
+  std::unordered_set<const PickleValue*> active;
+  std::unordered_set<std::string> seen_names;
+  active.insert(root.get());
+  frames.push_back(Frame{.dict = root.get(), .prefix = "", .next_idx = 0});
+  std::size_t visited_items = 0;
+  while (!frames.empty()) {
+    Frame& cur = frames.back();
+    if (cur.next_idx >= cur.dict->dict_items.size()) {
+      active.erase(cur.dict);
+      frames.pop_back();
+      continue;
     }
-    active.insert(val.get());
-    for (const auto& [key, subval] : val->dict_items) {
-      std::string name = prefix.empty() ? key : prefix + "." + key;
-      auto res = Flatten(subval, std::move(name), out, file_index, active);
-      if (!res) return res;
+    if (++visited_items > kMaxFlattenedItems) {
+      return Fail(Rule::kBounds,
+                  "pytorch_zip: dictionary traversal exceeds maximum item bound",
+                  file_index);
     }
-    active.erase(val.get());
-  } else if (val->kind == PickleValue::Kind::kTensor) {
-    Tensor t = val->tensor;
-    t.name = prefix;
-    out.push_back(std::move(t));
+    const auto& [key, subval] = cur.dict->dict_items[cur.next_idx++];
+    if (!subval) continue;
+    if (cur.prefix.size() + 1 + key.size() > kMaxTensorNameBytes) {
+      return Fail(Rule::kBounds,
+                  "pytorch_zip: flattened tensor name exceeds maximum length",
+                  file_index);
+    }
+    std::string name = cur.prefix.empty() ? key : cur.prefix + "." + key;
+    if (subval->kind == PickleValue::Kind::kDict) {
+      if (active.contains(subval.get())) {
+        return Fail(Rule::kContainer, "pytorch_zip: cyclic dictionary in pickle", file_index);
+      }
+      if (frames.size() >= kMaxDictDepth) {
+        return Fail(Rule::kBounds, "pytorch_zip: dictionary nesting exceeds maximum depth",
+                    file_index);
+      }
+      active.insert(subval.get());
+      frames.push_back(Frame{.dict = subval.get(), .prefix = std::move(name), .next_idx = 0});
+    } else if (subval->kind == PickleValue::Kind::kTensor) {
+      if (out.size() >= kMaxFlattenedTensors) {
+        return Fail(Rule::kBounds,
+                    "pytorch_zip: flattened tensor count exceeds maximum bound",
+                    file_index);
+      }
+      if (!seen_names.insert(name).second) {
+        return Fail(Rule::kContainer, "duplicate tensor name in PyTorch checkpoint", file_index);
+      }
+      Tensor t = subval->tensor;
+      t.name = std::move(name);
+      out.push_back(std::move(t));
+    }
   }
   return {};
 }
@@ -326,9 +408,63 @@ std::expected<void, Error> Flatten(const PickleValuePtr& val, std::string prefix
 std::expected<std::vector<Tensor>, Error> ParsePickleData(
     std::span<const std::byte> pkl_bytes, const std::string& prefix,
     const std::map<std::string, ZipEntry, std::less<>>& entries, std::uint32_t file_index) {
+  constexpr std::size_t kMaxPickleStackItems = std::size_t{1} << 20U;
+  constexpr std::size_t kMaxPickleTotalStringBytes = std::size_t{64} << 20U;
+
+  struct PickleArena {
+    std::vector<PickleValuePtr> nodes;
+    PickleValuePtr Make(PickleValue&& v) {
+      auto ptr = std::make_shared<PickleValue>(std::move(v));
+      nodes.push_back(ptr);
+      return ptr;
+    }
+    ~PickleArena() {
+      // Clear child references while `nodes` holds a reference to every node,
+      // breaking any memoized reference cycles and preventing recursive
+      // shared_ptr destruction on deep graphs.
+      for (auto& node : nodes) {
+        node->tuple_items.clear();
+        node->dict_items.clear();
+      }
+    }
+  } arena;
+
   std::vector<PickleValuePtr> stack;
   std::map<std::uint32_t, PickleValuePtr> memo;
   std::size_t pos = 0;
+  std::size_t total_container_items = 0;
+  std::size_t total_string_bytes = 0;
+
+  auto Push = [&](PickleValuePtr v) -> std::expected<void, Error> {
+    if (stack.size() >= kMaxPickleStackItems) {
+      return Fail(Rule::kBounds, "pickle stack exceeds maximum item cap", file_index);
+    }
+    stack.push_back(std::move(v));
+    return {};
+  };
+
+  auto MakeNode = [&](PickleValue&& v) -> std::expected<PickleValuePtr, Error> {
+    if (arena.nodes.size() >= kMaxPickleStackItems) {
+      return Fail(Rule::kBounds, "pickle node count exceeds maximum item cap", file_index);
+    }
+    return arena.Make(std::move(v));
+  };
+
+  auto ChargeString = [&](std::size_t n) -> std::expected<void, Error> {
+    if (n > kMaxPickleTotalStringBytes - total_string_bytes) {
+      return Fail(Rule::kBounds, "pickle string allocation exceeds maximum byte cap", file_index);
+    }
+    total_string_bytes += n;
+    return {};
+  };
+
+  auto ChargeItems = [&](std::size_t n) -> std::expected<void, Error> {
+    if (n > kMaxPickleStackItems - total_container_items) {
+      return Fail(Rule::kBounds, "pickle container items exceed maximum item cap", file_index);
+    }
+    total_container_items += n;
+    return {};
+  };
 
   auto Pop = [&]() -> std::expected<PickleValuePtr, Error> {
     if (stack.empty()) {
@@ -356,18 +492,21 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         goto parse_complete;
       }
       case '(': {  // MARK
-        stack.push_back(
-            std::make_shared<PickleValue>(PickleValue{.kind = PickleValue::Kind::kMark}));
+        auto node = MakeNode(PickleValue{.kind = PickleValue::Kind::kMark});
+        if (!node) return std::unexpected(node.error());
+        if (auto ok = Push(std::move(*node)); !ok) return std::unexpected(ok.error());
         break;
       }
       case '}': {  // EMPTY_DICT
-        stack.push_back(
-            std::make_shared<PickleValue>(PickleValue{.kind = PickleValue::Kind::kDict}));
+        auto node = MakeNode(PickleValue{.kind = PickleValue::Kind::kDict});
+        if (!node) return std::unexpected(node.error());
+        if (auto ok = Push(std::move(*node)); !ok) return std::unexpected(ok.error());
         break;
       }
       case ')': {  // EMPTY_TUPLE
-        stack.push_back(
-            std::make_shared<PickleValue>(PickleValue{.kind = PickleValue::Kind::kTuple}));
+        auto node = MakeNode(PickleValue{.kind = PickleValue::Kind::kTuple});
+        if (!node) return std::unexpected(node.error());
+        if (auto ok = Push(std::move(*node)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 'd': {  // DICT
@@ -379,15 +518,18 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           return Fail(Rule::kContainer, "DICT opcode without MARK", file_index);
         }
         --mark_pos;  // point to MARK
-        auto dict = std::make_shared<PickleValue>(PickleValue{.kind = PickleValue::Kind::kDict});
+        auto dict = MakeNode(PickleValue{.kind = PickleValue::Kind::kDict});
+        if (!dict) return std::unexpected(dict.error());
+        const std::size_t span = stack.size() - (mark_pos + 1);
+        if (span % 2 != 0) {
+          return Fail(Rule::kContainer, "odd number of elements for DICT", file_index);
+        }
+        if (auto ok = ChargeItems(span / 2); !ok) return std::unexpected(ok.error());
         for (std::size_t i = mark_pos + 1; i < stack.size(); i += 2) {
-          if (i + 1 >= stack.size()) {
-            return Fail(Rule::kContainer, "odd number of elements for DICT", file_index);
-          }
-          dict->dict_items.push_back({stack[i]->str_val, stack[i + 1]});
+          (*dict)->dict_items.push_back({stack[i]->str_val, stack[i + 1]});
         }
         stack.erase(stack.begin() + static_cast<std::ptrdiff_t>(mark_pos), stack.end());
-        stack.push_back(std::move(dict));
+        if (auto ok = Push(std::move(*dict)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 's': {  // SETITEM
@@ -398,6 +540,7 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         if (stack.empty() || stack.back()->kind != PickleValue::Kind::kDict) {
           return Fail(Rule::kContainer, "SETITEM without dict on stack", file_index);
         }
+        if (auto ok = ChargeItems(1); !ok) return std::unexpected(ok.error());
         stack.back()->dict_items.push_back({(*key)->str_val, *val});
         break;
       }
@@ -414,10 +557,12 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         if (dict_idx >= stack.size() || stack[dict_idx]->kind != PickleValue::Kind::kDict) {
           return Fail(Rule::kContainer, "SETITEMS without dict below MARK", file_index);
         }
+        const std::size_t span = stack.size() - mark_pos;
+        if (span % 2 != 0) {
+          return Fail(Rule::kContainer, "odd number of elements for SETITEMS", file_index);
+        }
+        if (auto ok = ChargeItems(span / 2); !ok) return std::unexpected(ok.error());
         for (std::size_t i = mark_pos; i < stack.size(); i += 2) {
-          if (i + 1 >= stack.size()) {
-            return Fail(Rule::kContainer, "odd number of elements for SETITEMS", file_index);
-          }
           stack[dict_idx]->dict_items.push_back({stack[i]->str_val, stack[i + 1]});
         }
         stack.erase(stack.begin() + static_cast<std::ptrdiff_t>(mark_pos - 1), stack.end());
@@ -432,20 +577,26 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           return Fail(Rule::kContainer, "TUPLE opcode without MARK", file_index);
         }
         --mark_pos;
-        auto tuple = std::make_shared<PickleValue>(PickleValue{.kind = PickleValue::Kind::kTuple});
+        auto tuple = MakeNode(PickleValue{.kind = PickleValue::Kind::kTuple});
+        if (!tuple) return std::unexpected(tuple.error());
+        if (auto ok = ChargeItems(stack.size() - (mark_pos + 1)); !ok) {
+          return std::unexpected(ok.error());
+        }
         for (std::size_t i = mark_pos + 1; i < stack.size(); ++i) {
-          tuple->tuple_items.push_back(stack[i]);
+          (*tuple)->tuple_items.push_back(stack[i]);
         }
         stack.erase(stack.begin() + static_cast<std::ptrdiff_t>(mark_pos), stack.end());
-        stack.push_back(std::move(tuple));
+        if (auto ok = Push(std::move(*tuple)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 0x85: {  // TUPLE1
         auto v = Pop();
         if (!v) return std::unexpected(v.error());
-        auto t = std::make_shared<PickleValue>(PickleValue{.kind = PickleValue::Kind::kTuple});
-        t->tuple_items.push_back(*v);
-        stack.push_back(std::move(t));
+        auto t = MakeNode(PickleValue{.kind = PickleValue::Kind::kTuple});
+        if (!t) return std::unexpected(t.error());
+        if (auto ok = ChargeItems(1); !ok) return std::unexpected(ok.error());
+        (*t)->tuple_items.push_back(*v);
+        if (auto ok = Push(std::move(*t)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 0x86: {  // TUPLE2
@@ -453,10 +604,12 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         if (!v2) return std::unexpected(v2.error());
         auto v1 = Pop();
         if (!v1) return std::unexpected(v1.error());
-        auto t = std::make_shared<PickleValue>(PickleValue{.kind = PickleValue::Kind::kTuple});
-        t->tuple_items.push_back(*v1);
-        t->tuple_items.push_back(*v2);
-        stack.push_back(std::move(t));
+        auto t = MakeNode(PickleValue{.kind = PickleValue::Kind::kTuple});
+        if (!t) return std::unexpected(t.error());
+        if (auto ok = ChargeItems(2); !ok) return std::unexpected(ok.error());
+        (*t)->tuple_items.push_back(*v1);
+        (*t)->tuple_items.push_back(*v2);
+        if (auto ok = Push(std::move(*t)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 0x87: {  // TUPLE3
@@ -466,21 +619,24 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         if (!v2) return std::unexpected(v2.error());
         auto v1 = Pop();
         if (!v1) return std::unexpected(v1.error());
-        auto t = std::make_shared<PickleValue>(PickleValue{.kind = PickleValue::Kind::kTuple});
-        t->tuple_items.push_back(*v1);
-        t->tuple_items.push_back(*v2);
-        t->tuple_items.push_back(*v3);
-        stack.push_back(std::move(t));
+        auto t = MakeNode(PickleValue{.kind = PickleValue::Kind::kTuple});
+        if (!t) return std::unexpected(t.error());
+        if (auto ok = ChargeItems(3); !ok) return std::unexpected(ok.error());
+        (*t)->tuple_items.push_back(*v1);
+        (*t)->tuple_items.push_back(*v2);
+        (*t)->tuple_items.push_back(*v3);
+        if (auto ok = Push(std::move(*t)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 'J': {  // BININT
-        if (pos + 4 > pkl_bytes.size()) {
+        if (pkl_bytes.size() - pos < 4) {
           return Fail(Rule::kContainer, "truncated BININT", file_index);
         }
         const std::int32_t val = ReadI32Le(pkl_bytes.data() + pos);
         pos += 4;
-        stack.push_back(std::make_shared<PickleValue>(
-            PickleValue{.kind = PickleValue::Kind::kInt, .int_val = val}));
+        auto node = MakeNode(PickleValue{.kind = PickleValue::Kind::kInt, .int_val = val});
+        if (!node) return std::unexpected(node.error());
+        if (auto ok = Push(std::move(*node)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 'K': {  // BININT1
@@ -488,18 +644,20 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           return Fail(Rule::kContainer, "truncated BININT1", file_index);
         }
         const std::int64_t val = std::to_integer<std::uint8_t>(pkl_bytes[pos++]);
-        stack.push_back(std::make_shared<PickleValue>(
-            PickleValue{.kind = PickleValue::Kind::kInt, .int_val = val}));
+        auto node = MakeNode(PickleValue{.kind = PickleValue::Kind::kInt, .int_val = val});
+        if (!node) return std::unexpected(node.error());
+        if (auto ok = Push(std::move(*node)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 'M': {  // BININT2
-        if (pos + 2 > pkl_bytes.size()) {
+        if (pkl_bytes.size() - pos < 2) {
           return Fail(Rule::kContainer, "truncated BININT2", file_index);
         }
         const std::int64_t val = ReadU16Le(pkl_bytes.data() + pos);
         pos += 2;
-        stack.push_back(std::make_shared<PickleValue>(
-            PickleValue{.kind = PickleValue::Kind::kInt, .int_val = val}));
+        auto node = MakeNode(PickleValue{.kind = PickleValue::Kind::kInt, .int_val = val});
+        if (!node) return std::unexpected(node.error());
+        if (auto ok = Push(std::move(*node)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 0x8a: {  // LONG1
@@ -507,7 +665,7 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           return Fail(Rule::kContainer, "truncated LONG1", file_index);
         }
         const std::size_t n = std::to_integer<std::uint8_t>(pkl_bytes[pos++]);
-        if (pos + n > pkl_bytes.size()) {
+        if (pkl_bytes.size() - pos < n) {
           return Fail(Rule::kContainer, "truncated LONG1 payload", file_index);
         }
         std::int64_t val = 0;
@@ -525,23 +683,27 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           return Fail(Rule::kBounds, "pickle LONG1 integer exceeds 64 bits", file_index);
         }
         pos += n;
-        stack.push_back(std::make_shared<PickleValue>(
-            PickleValue{.kind = PickleValue::Kind::kInt, .int_val = val}));
+        auto node = MakeNode(PickleValue{.kind = PickleValue::Kind::kInt, .int_val = val});
+        if (!node) return std::unexpected(node.error());
+        if (auto ok = Push(std::move(*node)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 0x89: {  // NEWFALSE
-        stack.push_back(std::make_shared<PickleValue>(
-            PickleValue{.kind = PickleValue::Kind::kBool, .bool_val = false}));
+        auto node = MakeNode(PickleValue{.kind = PickleValue::Kind::kBool, .bool_val = false});
+        if (!node) return std::unexpected(node.error());
+        if (auto ok = Push(std::move(*node)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 0x88: {  // NEWTRUE
-        stack.push_back(std::make_shared<PickleValue>(
-            PickleValue{.kind = PickleValue::Kind::kBool, .bool_val = true}));
+        auto node = MakeNode(PickleValue{.kind = PickleValue::Kind::kBool, .bool_val = true});
+        if (!node) return std::unexpected(node.error());
+        if (auto ok = Push(std::move(*node)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 'N': {  // NONE
-        stack.push_back(
-            std::make_shared<PickleValue>(PickleValue{.kind = PickleValue::Kind::kNone}));
+        auto node = MakeNode(PickleValue{.kind = PickleValue::Kind::kNone});
+        if (!node) return std::unexpected(node.error());
+        if (auto ok = Push(std::move(*node)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 0x8c: {  // SHORT_BINUNICODE
@@ -549,28 +711,34 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           return Fail(Rule::kContainer, "truncated SHORT_BINUNICODE", file_index);
         }
         const std::size_t n = std::to_integer<std::uint8_t>(pkl_bytes[pos++]);
-        if (pos + n > pkl_bytes.size()) {
+        if (pkl_bytes.size() - pos < n) {
           return Fail(Rule::kContainer, "truncated SHORT_BINUNICODE payload", file_index);
         }
+        if (auto ok = ChargeString(n); !ok) return std::unexpected(ok.error());
         std::string s(reinterpret_cast<const char*>(pkl_bytes.data() + pos), n);
         pos += n;
-        stack.push_back(std::make_shared<PickleValue>(
-            PickleValue{.kind = PickleValue::Kind::kString, .str_val = std::move(s)}));
+        auto node =
+            MakeNode(PickleValue{.kind = PickleValue::Kind::kString, .str_val = std::move(s)});
+        if (!node) return std::unexpected(node.error());
+        if (auto ok = Push(std::move(*node)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 'X': {  // BINUNICODE
-        if (pos + 4 > pkl_bytes.size()) {
+        if (pkl_bytes.size() - pos < 4) {
           return Fail(Rule::kContainer, "truncated BINUNICODE", file_index);
         }
         const std::size_t n = ReadU32Le(pkl_bytes.data() + pos);
         pos += 4;
-        if (pos + n > pkl_bytes.size()) {
+        if (pkl_bytes.size() - pos < n) {
           return Fail(Rule::kContainer, "truncated BINUNICODE payload", file_index);
         }
+        if (auto ok = ChargeString(n); !ok) return std::unexpected(ok.error());
         std::string s(reinterpret_cast<const char*>(pkl_bytes.data() + pos), n);
         pos += n;
-        stack.push_back(std::make_shared<PickleValue>(
-            PickleValue{.kind = PickleValue::Kind::kString, .str_val = std::move(s)}));
+        auto node =
+            MakeNode(PickleValue{.kind = PickleValue::Kind::kString, .str_val = std::move(s)});
+        if (!node) return std::unexpected(node.error());
+        if (auto ok = Push(std::move(*node)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 'U': {  // SHORT_BINSTRING
@@ -578,28 +746,34 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           return Fail(Rule::kContainer, "truncated SHORT_BINSTRING", file_index);
         }
         const std::size_t n = std::to_integer<std::uint8_t>(pkl_bytes[pos++]);
-        if (pos + n > pkl_bytes.size()) {
+        if (pkl_bytes.size() - pos < n) {
           return Fail(Rule::kContainer, "truncated SHORT_BINSTRING payload", file_index);
         }
+        if (auto ok = ChargeString(n); !ok) return std::unexpected(ok.error());
         std::string s(reinterpret_cast<const char*>(pkl_bytes.data() + pos), n);
         pos += n;
-        stack.push_back(std::make_shared<PickleValue>(
-            PickleValue{.kind = PickleValue::Kind::kString, .str_val = std::move(s)}));
+        auto node =
+            MakeNode(PickleValue{.kind = PickleValue::Kind::kString, .str_val = std::move(s)});
+        if (!node) return std::unexpected(node.error());
+        if (auto ok = Push(std::move(*node)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 'T': {  // BINSTRING
-        if (pos + 4 > pkl_bytes.size()) {
+        if (pkl_bytes.size() - pos < 4) {
           return Fail(Rule::kContainer, "truncated BINSTRING", file_index);
         }
         const std::size_t n = ReadU32Le(pkl_bytes.data() + pos);
         pos += 4;
-        if (pos + n > pkl_bytes.size()) {
+        if (pkl_bytes.size() - pos < n) {
           return Fail(Rule::kContainer, "truncated BINSTRING payload", file_index);
         }
+        if (auto ok = ChargeString(n); !ok) return std::unexpected(ok.error());
         std::string s(reinterpret_cast<const char*>(pkl_bytes.data() + pos), n);
         pos += n;
-        stack.push_back(std::make_shared<PickleValue>(
-            PickleValue{.kind = PickleValue::Kind::kString, .str_val = std::move(s)}));
+        auto node =
+            MakeNode(PickleValue{.kind = PickleValue::Kind::kString, .str_val = std::move(s)});
+        if (!node) return std::unexpected(node.error());
+        if (auto ok = Push(std::move(*node)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 'q': {  // BINPUT
@@ -614,7 +788,7 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         break;
       }
       case 'r': {  // LONG_BINPUT
-        if (pos + 4 > pkl_bytes.size()) {
+        if (pkl_bytes.size() - pos < 4) {
           return Fail(Rule::kContainer, "truncated LONG_BINPUT", file_index);
         }
         const std::uint32_t idx = ReadU32Le(pkl_bytes.data() + pos);
@@ -641,11 +815,11 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         if (it == memo.end()) {
           return Fail(Rule::kContainer, "BINGET index not found in memo", file_index);
         }
-        stack.push_back(it->second);
+        if (auto ok = Push(it->second); !ok) return std::unexpected(ok.error());
         break;
       }
       case 'j': {  // LONG_BINGET
-        if (pos + 4 > pkl_bytes.size()) {
+        if (pkl_bytes.size() - pos < 4) {
           return Fail(Rule::kContainer, "truncated LONG_BINGET", file_index);
         }
         const std::uint32_t idx = ReadU32Le(pkl_bytes.data() + pos);
@@ -654,7 +828,7 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         if (it == memo.end()) {
           return Fail(Rule::kContainer, "LONG_BINGET index not found in memo", file_index);
         }
-        stack.push_back(it->second);
+        if (auto ok = Push(it->second); !ok) return std::unexpected(ok.error());
         break;
       }
       case 'c': {  // GLOBAL
@@ -666,11 +840,16 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           return Fail(Rule::kUnsupported, "PyTorch pickle references a non-allowlisted global",
                       file_index);
         }
-        stack.push_back(std::make_shared<PickleValue>(PickleValue{
+        if (auto ok = ChargeString(mod->size() + name->size()); !ok) {
+          return std::unexpected(ok.error());
+        }
+        auto node = MakeNode(PickleValue{
             .kind = PickleValue::Kind::kGlobal,
             .global_module = std::move(*mod),
             .global_name = std::move(*name),
-        }));
+        });
+        if (!node) return std::unexpected(node.error());
+        if (auto ok = Push(std::move(*node)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 0x93: {  // STACK_GLOBAL
@@ -682,11 +861,13 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           return Fail(Rule::kUnsupported, "PyTorch pickle references a non-allowlisted global",
                       file_index);
         }
-        stack.push_back(std::make_shared<PickleValue>(PickleValue{
+        auto node = MakeNode(PickleValue{
             .kind = PickleValue::Kind::kGlobal,
             .global_module = std::move((*mod)->str_val),
             .global_name = std::move((*name)->str_val),
-        }));
+        });
+        if (!node) return std::unexpected(node.error());
+        if (auto ok = Push(std::move(*node)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 'Q': {  // BINPERSID
@@ -695,7 +876,8 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         if ((*pid)->kind != PickleValue::Kind::kTuple || (*pid)->tuple_items.size() != 5) {
           return Fail(Rule::kContainer, "invalid persistent id tuple structure", file_index);
         }
-        if ((*pid)->tuple_items[0]->str_val != "storage") {
+        if ((*pid)->tuple_items[0]->kind != PickleValue::Kind::kString ||
+            (*pid)->tuple_items[0]->str_val != "storage") {
           return Fail(Rule::kContainer, "persistent id is not a storage reference", file_index);
         }
         const auto& sclass = (*pid)->tuple_items[1];
@@ -705,6 +887,12 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         auto sinfo = StorageInfo(sclass->global_name);
         if (!sinfo) {
           return Fail(Rule::kUnsupported, "unsupported storage class in persistent id", file_index);
+        }
+        if ((*pid)->tuple_items[2]->kind != PickleValue::Kind::kString ||
+            (*pid)->tuple_items[2]->str_val.empty() ||
+            (*pid)->tuple_items[4]->kind != PickleValue::Kind::kInt) {
+          return Fail(Rule::kContainer, "invalid storage key or numel type in persistent id",
+                      file_index);
         }
         const std::string& key = (*pid)->tuple_items[2]->str_val;
         const std::int64_t numel_raw = (*pid)->tuple_items[4]->int_val;
@@ -719,18 +907,21 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           return Fail(Rule::kContainer, "storage payload entry not found in zip archive",
                       file_index);
         }
-        if (it->second.size != numel * sinfo->elem_bytes) {
+        std::uint64_t expected_storage_bytes = 0;
+        if (__builtin_mul_overflow(numel, sinfo->elem_bytes, &expected_storage_bytes) ||
+            it->second.size != expected_storage_bytes) {
           return Fail(Rule::kContainer, "storage entry size mismatch with numel", file_index);
         }
 
-        auto s = std::make_shared<PickleValue>(PickleValue{
+        auto s = MakeNode(PickleValue{
             .kind = PickleValue::Kind::kStorage,
             .elem_bytes = sinfo->elem_bytes,
             .dtype = std::string(sinfo->dtype),
             .storage_offset = it->second.offset,
             .storage_size = it->second.size,
         });
-        stack.push_back(std::move(s));
+        if (!s) return std::unexpected(s.error());
+        if (auto ok = Push(std::move(*s)); !ok) return std::unexpected(ok.error());
         break;
       }
       case 'R': {  // REDUCE
@@ -751,6 +942,9 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           if (storage->kind != PickleValue::Kind::kStorage) {
             return Fail(Rule::kContainer, "_rebuild_tensor arg 0 is not Storage", file_index);
           }
+          if ((*args)->tuple_items[1]->kind != PickleValue::Kind::kInt) {
+            return Fail(Rule::kContainer, "_rebuild_tensor arg 1 is not Int", file_index);
+          }
           const std::int64_t offset_raw = (*args)->tuple_items[1]->int_val;
           if (offset_raw < 0) {
             return Fail(Rule::kBounds, "negative tensor storage offset", file_index);
@@ -769,7 +963,7 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
             dims = {1};  // 0-D scalar tensor represented as 1D [1]
           } else {
             for (const auto& d : size_tup->tuple_items) {
-              if (d->int_val <= 0) {
+              if (d->kind != PickleValue::Kind::kInt || d->int_val <= 0) {
                 return Fail(Rule::kContainer, "non-positive dimension in PyTorch tensor",
                             file_index);
               }
@@ -800,6 +994,9 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           for (std::size_t d = size_tup->tuple_items.size(); d-- > 0;) {
             const std::uint64_t s_dim =
                 static_cast<std::uint64_t>(size_tup->tuple_items[d]->int_val);
+            if (stride_tup->tuple_items[d]->kind != PickleValue::Kind::kInt) {
+              return Fail(Rule::kContainer, "non-integer stride in PyTorch tensor", file_index);
+            }
             const std::int64_t s_stride_raw = stride_tup->tuple_items[d]->int_val;
             if (s_stride_raw < 0) {
               return Fail(Rule::kContainer, "negative stride in PyTorch tensor", file_index);
@@ -809,7 +1006,9 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
               return Fail(Rule::kUnsupported, "non-contiguous PyTorch tensor layout not supported",
                           file_index);
             }
-            stride_mult *= s_dim;
+            if (__builtin_mul_overflow(stride_mult, s_dim, &stride_mult)) {
+              return Fail(Rule::kBounds, "PyTorch tensor stride product overflows", file_index);
+            }
           }
 
           std::uint64_t numel = 1;
@@ -819,7 +1018,8 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
             }
           }
 
-          if (storage_offset + numel > storage->storage_size / storage->elem_bytes) {
+          const std::uint64_t max_elems = storage->storage_size / storage->elem_bytes;
+          if (storage_offset > max_elems || numel > max_elems - storage_offset) {
             return Fail(Rule::kBounds, "tensor extent exceeds storage bounds", file_index);
           }
 
@@ -839,13 +1039,15 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           t.extent.offset = storage->storage_offset + storage_offset * storage->elem_bytes;
           t.extent.bytes = numel * storage->elem_bytes;
 
-          auto val = std::make_shared<PickleValue>(
+          auto val = MakeNode(
               PickleValue{.kind = PickleValue::Kind::kTensor, .tensor = std::move(t)});
-          stack.push_back(std::move(val));
+          if (!val) return std::unexpected(val.error());
+          if (auto ok = Push(std::move(*val)); !ok) return std::unexpected(ok.error());
         } else if ((*callable)->global_module == "collections" &&
                    (*callable)->global_name == "OrderedDict") {
-          stack.push_back(
-              std::make_shared<PickleValue>(PickleValue{.kind = PickleValue::Kind::kDict}));
+          auto node = MakeNode(PickleValue{.kind = PickleValue::Kind::kDict});
+          if (!node) return std::unexpected(node.error());
+          if (auto ok = Push(std::move(*node)); !ok) return std::unexpected(ok.error());
         } else {
           return Fail(Rule::kUnsupported, "unsupported callable in pickle REDUCE", file_index);
         }
@@ -857,20 +1059,31 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
         auto obj = Pop();
         if (!obj) return std::unexpected(obj.error());
         if ((*obj)->kind == PickleValue::Kind::kDict) {
+          PickleValue* src_dict = nullptr;
           if ((*state)->kind == PickleValue::Kind::kDict) {
-            (*obj)->dict_items.insert((*obj)->dict_items.end(),
-                                      std::make_move_iterator((*state)->dict_items.begin()),
-                                      std::make_move_iterator((*state)->dict_items.end()));
+            src_dict = state->get();
           } else if ((*state)->kind == PickleValue::Kind::kTuple &&
                      !(*state)->tuple_items.empty() &&
                      (*state)->tuple_items[0]->kind == PickleValue::Kind::kDict) {
-            (*obj)->dict_items.insert(
-                (*obj)->dict_items.end(),
-                std::make_move_iterator((*state)->tuple_items[0]->dict_items.begin()),
-                std::make_move_iterator((*state)->tuple_items[0]->dict_items.end()));
+            src_dict = (*state)->tuple_items[0].get();
+          }
+          if (src_dict != nullptr) {
+            if (auto ok = ChargeItems(src_dict->dict_items.size()); !ok) {
+              return std::unexpected(ok.error());
+            }
+            if (src_dict == obj->get()) {
+              auto copy = src_dict->dict_items;
+              (*obj)->dict_items.insert((*obj)->dict_items.end(),
+                                        std::make_move_iterator(copy.begin()),
+                                        std::make_move_iterator(copy.end()));
+            } else {
+              (*obj)->dict_items.insert((*obj)->dict_items.end(),
+                                        std::make_move_iterator(src_dict->dict_items.begin()),
+                                        std::make_move_iterator(src_dict->dict_items.end()));
+            }
           }
         }
-        stack.push_back(std::move(*obj));
+        if (auto ok = Push(std::move(*obj)); !ok) return std::unexpected(ok.error());
         break;
       }
       default: {
@@ -890,8 +1103,7 @@ parse_complete:
     root->tensor.name = "weight";
     tensors.push_back(std::move(root->tensor));
   } else if (root->kind == PickleValue::Kind::kDict) {
-    std::unordered_set<const PickleValue*> active;
-    auto res = Flatten(root, "", tensors, file_index, active);
+    auto res = Flatten(root, tensors, file_index);
     if (!res) return std::unexpected(res.error());
   } else {
     return Fail(Rule::kContainer, "root pickle object is neither tensor nor dictionary",

@@ -68,7 +68,7 @@ GPU compute processes after positive completion.
 
 The A/B columns below are medians across the three triplets (A is the mean of
 each triplet's two baseline process medians); acceptance uses each individual
-triplet, retained in [results.json](results.json), not the aggregate.
+triplet, retained in the raw receipts outside Git, not the aggregate.
 
 | Case | Rows | A (µs/kernel) | B (µs/kernel) | Individual B/A range | Max A drift |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -94,10 +94,9 @@ original warm binary is separate from the comparable collector-only baseline.
 The original legacy preparation and cluster source region is byte-identical,
 SHA-256 `8e8864ad48aa55f1492f68cea049fa269e694fda055413ff82101a4a072705c2`.
 
-Raw job logs/receipts remain under
-`spark-b:~/.local/share/llmp/jobs/u7a-hcprep-*`; benchmark binaries, sample
-JSONL, source manifests and timing script remain under
-`spark-b:/tmp/llmp-u7a-hc-preparation` and the matching local scratch path.
+Raw job logs, benchmark binaries, sample JSONL, source manifests and timing
+receipts remain outside Git on Spark B (`~/.local/share/llmp/jobs/u7a-hcprep-*`)
+and local scratch storage.
 Only aggregate timing/provenance goes in Git. Sinkhorn remains open; this
 spike makes no new-shape or whole-model throughput claim.
 
@@ -115,7 +114,7 @@ Formatting, REUSE/headers (2,657 files), portability (742 files) and all 126
 CPU planner checks from a rebuilt target pass. Workstation checks waited for
 the shared measurement lock before running. No full CPU preset build or
 all-model milestone sweep ran. The complete source hashes, per-host jobs,
-XML/log digests and exact-set audit are retained in [results.json](results.json).
+XML/log digests and exact-set audit are retained in the raw receipts outside Git.
 
 This snapshot also contains the still-unadopted MXFP8 import-layout candidate.
 Its failed operator transfer remains recorded; HC preparation's adoption

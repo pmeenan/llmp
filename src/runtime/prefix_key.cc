@@ -274,36 +274,42 @@ TransferAcquire SharedPrefixTransfers::Acquire(const base::Xxh3Digest& endpoint_
     tickets_[id] = TicketState{
         .endpoint_digest = endpoint_digest,
         .waiters = 0,
+        .active_followers = 0,
         .completed = false,
         .succeeded = false,
+        .source_slot = std::nullopt,
     };
     return TransferAcquire{.ticket_id = id, .is_leader = true};
   }
   const std::uint64_t id = it->second;
   tickets_[id].waiters += 1;
+  tickets_[id].active_followers += 1;
   return TransferAcquire{.ticket_id = id, .is_leader = false};
 }
 
-bool SharedPrefixTransfers::Complete(std::uint64_t ticket_id, bool succeeded) {
+bool SharedPrefixTransfers::Complete(std::uint64_t ticket_id, bool succeeded,
+                                     std::optional<std::uint32_t> source_slot) {
   std::lock_guard lock(mutex_);
   auto it = tickets_.find(ticket_id);
-  if (it == tickets_.end()) {
+  if (it == tickets_.end() || it->second.completed) {
     return false;
   }
   it->second.completed = true;
   it->second.succeeded = succeeded;
+  it->second.source_slot = source_slot;
   in_flight_.erase(it->second.endpoint_digest);
   cv_.notify_all();
-  if (it->second.waiters == 0) {
+  if (it->second.waiters == 0 && it->second.active_followers == 0) {
     tickets_.erase(it);
   }
   return true;
 }
 
-bool SharedPrefixTransfers::Join(std::uint64_t ticket_id) {
+bool SharedPrefixTransfers::Join(std::uint64_t ticket_id,
+                                 std::optional<std::uint32_t>* source_slot_out) {
   std::unique_lock lock(mutex_);
   auto it = tickets_.find(ticket_id);
-  if (it == tickets_.end()) {
+  if (it == tickets_.end() || it->second.waiters == 0) {
     return false;
   }
   cv_.wait(lock, [&]() {
@@ -311,22 +317,47 @@ bool SharedPrefixTransfers::Join(std::uint64_t ticket_id) {
     return cur != tickets_.end() && cur->second.completed;
   });
   it = tickets_.find(ticket_id);
-  if (it == tickets_.end()) {
+  if (it == tickets_.end() || it->second.waiters == 0) {
     return false;
   }
   const bool succeeded = it->second.succeeded;
-  if (it->second.waiters > 0) {
-    --it->second.waiters;
+  if (source_slot_out != nullptr) {
+    *source_slot_out = it->second.source_slot;
   }
-  if (it->second.waiters == 0) {
-    tickets_.erase(it);
+  --it->second.waiters;
+  if (source_slot_out == nullptr) {
+    if (it->second.active_followers > 0) {
+      --it->second.active_followers;
+    }
+    if (it->second.waiters == 0 && it->second.active_followers == 0) {
+      tickets_.erase(it);
+    }
   }
   return succeeded;
+}
+
+void SharedPrefixTransfers::ReleaseFollower(std::uint64_t ticket_id) noexcept {
+  std::lock_guard lock(mutex_);
+  auto it = tickets_.find(ticket_id);
+  if (it == tickets_.end()) {
+    return;
+  }
+  if (it->second.active_followers > 0) {
+    --it->second.active_followers;
+  }
+  if (it->second.waiters == 0 && it->second.active_followers == 0 && it->second.completed) {
+    tickets_.erase(it);
+  }
 }
 
 std::size_t SharedPrefixTransfers::ActiveTransfers() const noexcept {
   std::lock_guard lock(mutex_);
   return in_flight_.size();
+}
+
+bool SharedPrefixTransfers::HasPendingWaiters() const noexcept {
+  std::lock_guard lock(mutex_);
+  return !in_flight_.empty() || !tickets_.empty();
 }
 
 std::size_t SharedPrefixTransfers::WaitersOn(std::uint64_t ticket_id) const noexcept {

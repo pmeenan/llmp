@@ -99,6 +99,17 @@ TEST(GgmlMeasuredRanksTest, DeviceRanksRequireEveryMeasuredFactAndUnbatchedOpera
     misses();
     operands[0].params.tensor_scale = !operands[0].params.tensor_scale;
     misses();
+    operands[0].params.half_bit = !operands[0].params.half_bit;
+    misses();
+    auto half_bit_record = record;
+    half_bit_record.params.half_bit = !half_bit_record.params.half_bit;
+    const auto half_bit_registry =
+        Registry::Create(
+            {Capable(std::string(record.implementation), {.op = record.op}, record.version),
+             Capable("fake.alternative", {.op = record.op, .priority = 100})},
+            ex::RankData{{half_bit_record}})
+            .value();
+    EXPECT_NE(half_bit_registry.RankDigest(), registry.RankDigest());
     ++operands[0].params.block_rows;
     misses();
     ++operands[0].params.block_cols;

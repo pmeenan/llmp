@@ -7,7 +7,6 @@ This experiment report documents the design, implementation, and verification of
 
 ## Prospective Protocol Reference
 
-- **Protocol Path:** `/tmp/protocol-m35-mixed-speculative-waves.md`
 - **Protocol SHA-256:** `1ffeed5ce011d4dc7f9066325cdaf0fe382f88c33b23ae75a4f1ac491dd7a0b4`
 
 ## Problem Statement & Architecture

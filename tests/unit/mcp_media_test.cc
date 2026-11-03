@@ -470,15 +470,19 @@ TEST(Cli, McpMediaArgumentHandling) {
   // Missing or invalid argument to --timeout
   const Result timeout_miss = RunWith({"mcp-media", "--timeout"});
   EXPECT_EQ(timeout_miss.status, llmp::cli::kExitUsage);
-  EXPECT_THAT(timeout_miss.err, HasSubstr("--timeout needs a positive integer"));
+  EXPECT_THAT(timeout_miss.err, HasSubstr("--timeout needs a non-negative integer"));
+
+  // --timeout 0 is accepted as unlimited timeout (--help exits after parsing --timeout 0 without reading std::cin)
+  const Result timeout_zero = RunWith({"mcp-media", "--timeout", "0", "--help"});
+  EXPECT_EQ(timeout_zero.status, llmp::cli::kExitOk);
 
   const Result timeout_neg = RunWith({"mcp-media", "--timeout", "-10"});
   EXPECT_EQ(timeout_neg.status, llmp::cli::kExitUsage);
-  EXPECT_THAT(timeout_neg.err, HasSubstr("--timeout needs a positive integer"));
+  EXPECT_THAT(timeout_neg.err, HasSubstr("--timeout needs a non-negative integer"));
 
   const Result timeout_nan = RunWith({"mcp-media", "--timeout", "xyz"});
   EXPECT_EQ(timeout_nan.status, llmp::cli::kExitUsage);
-  EXPECT_THAT(timeout_nan.err, HasSubstr("--timeout needs a positive integer"));
+  EXPECT_THAT(timeout_nan.err, HasSubstr("--timeout needs a non-negative integer"));
 
   // Unexpected argument
   const Result bogus_res = RunWith({"mcp-media", "--bogus"});

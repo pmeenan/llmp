@@ -2652,4 +2652,148 @@ TEST_F(EngineLlmTest, SampledSpeculativeVerificationTracksAcceptanceProfileAndHi
   Close();
 }
 
+TEST_F(EngineLlmTest, MixedDrafterCascadePreservesTargetDistributionAcrossDeterministicAndSampledProposals) {
+  // First drafter (kMtp): deterministic selected-head proposal of token 60.
+  // Second drafter (kBlock): sampled identity-head proposal concentrated on token 0.
+  // Target verify probabilities: P(0) = P(60) = 0.5.
+  auto custom_build = [this](const rt::ModelSettings& settings)
+      -> std::expected<rt::LlmBuildParts, std::string> {
+    auto parts = Build(/*drafters=*/true)(settings);
+    if (!parts) return parts;
+    auto head_ids = std::make_shared<std::vector<std::int32_t>>(score_width_, 60);
+    parts->mode.drafters[0].max_depth = 1;
+    parts->mode.drafters[0].head_ids = head_ids;
+    parts->mode.drafters[1].max_depth = 1;
+    parts->mode.drafters[1].head_ids = nullptr;
+    return parts;
+  };
+
+  node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+      .compute_streams = compute_streams_, .slots = 2, .copy_lane = true, .slot_bytes = kExtent});
+  ASSERT_TRUE(node_->Open());
+  const std::uint64_t fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+  llm_ = std::make_unique<rt::Llm>(*node_, entry_, Settings(/*speculate=*/true), roles_, 0,
+                                   custom_build);
+  ASSERT_TRUE(llm_->Setup());
+  ASSERT_TRUE(
+      node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
+  ASSERT_TRUE(node_->Start(Bytes(fixed + (128 * kExtent))));
+  ASSERT_TRUE(llm_->Register());
+  node_->Run();
+  ASSERT_TRUE(llm_->Bind());
+
+  source_->options().transform_logits = [](pl::Phase phase, std::int32_t, std::int32_t,
+                                           std::span<float> row) {
+    std::ranges::fill(row, -100.0F);
+    if (phase == pl::Phase::kDraft) {
+      row[0] = 20.0F;
+    } else if (phase == pl::Phase::kVerify) {
+      row[0] = 20.0F;
+      row[60] = 20.0F;
+    } else {
+      row[0] = 20.0F;
+    }
+  };
+
+  const auto prompt = Prompt(16, 3);
+  std::uint32_t count_60 = 0;
+  std::uint32_t count_0 = 0;
+  constexpr std::uint32_t kTrials = 128;
+
+  for (std::uint32_t trial = 0; trial < kTrials; ++trial) {
+    Open({&BranchAt(0)});
+    ASSERT_TRUE(BranchAt(0).Clear().has_value());
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused, {}, nullptr, /*fresh=*/true));
+
+    rt::GenerateOptions options;
+    options.max_tokens = 6;
+    options.stop = false;
+    options.seed = 1000 + trial;
+    options.sampling = llmp::execution::SamplingParams{
+        .temperature = 1.0f, .top_k = 61, .top_p = 1.0f, .min_p = 0.0f};
+    rt::Generation out;
+    ASSERT_TRUE(BranchAt(0).Generate(head, options, out));
+    ASSERT_EQ(out.tokens.size(), 6U);
+    ASSERT_GE(out.drafted, 2U);
+    if (out.tokens[1] == 60) {
+      ++count_60;
+    } else if (out.tokens[1] == 0) {
+      ++count_0;
+    }
+    Close();
+  }
+
+  EXPECT_EQ(count_60 + count_0, kTrials);
+  // Target distribution has P(60) = P(0) = 0.5; count_60 must be near 64, never 128/128.
+  EXPECT_GE(count_60, 40U);
+  EXPECT_LE(count_60, 88U);
+  Stop();
+}
+
+TEST_F(EngineLlmTest, PaddedHeadModelSupportsNonGreedySamplingAndPreallocatesDraftLogitsScratch) {
+  // Simulate a padded-head model (RE-050): score_width_ (logit_width) = 320 > choice_vocabulary_ = 283.
+  llmp::tokenizer::TokenizerSpec tok_spec;
+  tok_spec.pre_tokenizer = llmp::tokenizer::PreTokenizer::kRawBpe;
+  constexpr std::string_view hex = "0123456789ABCDEF";
+  for (unsigned b = 0; b < 256; ++b) {
+    std::string value = "<0x00>";
+    value[3] = hex[b >> 4U];
+    value[4] = hex[b & 15U];
+    tok_spec.tokens.push_back(std::move(value));
+    tok_spec.kinds.push_back(llmp::tokenizer::TokenKind::kByte);
+  }
+  for (char ch = 'a'; ch <= 'z'; ++ch) {
+    tok_spec.tokens.emplace_back(1, ch);
+    tok_spec.kinds.push_back(llmp::tokenizer::TokenKind::kNormal);
+  }
+  tok_spec.tokens.emplace_back("▁");
+  tok_spec.kinds.push_back(llmp::tokenizer::TokenKind::kNormal);
+  const auto vocab_size = static_cast<std::uint32_t>(tok_spec.tokens.size());
+  chat_assets_ = rt::ChatAssets{
+      .spec = std::move(tok_spec), .chat_template = "{{ messages[0].content }}", .from = "test"};
+  score_width_ = 320;
+  choice_vocabulary_ = vocab_size;
+  Start(/*drafters=*/true, /*speculate=*/true);
+
+  Open({&BranchAt(0)});
+  ASSERT_TRUE(BranchAt(0).Clear().has_value());
+  const auto prompt = Prompt(16, 5);
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused, {}, nullptr, /*fresh=*/true));
+  EXPECT_EQ(head.size(), score_width_);
+  // Also verify truncated head of choice_vocabulary_ rows is accepted by PrepareSamplingScratchFor.
+  head.resize(choice_vocabulary_);
+
+  rt::GenerateOptions options;
+  options.max_tokens = 6;
+  options.stop = false;
+  options.seed = 777;
+  options.sampling = llmp::execution::SamplingParams{
+      .temperature = 0.7f, .top_k = 8, .top_p = 0.9f, .min_p = 0.0f};
+  rt::Generation out;
+  auto opened = BranchAt(0).BeginGeneration(head, options, out);
+  ASSERT_TRUE(opened.has_value());
+  std::unique_ptr<rt::Llm::GenerationSession> session(opened->release());
+
+  // Verify Branch::sampling_scratch_bytes() accounts for pre-reserved draft_logits_scratch_
+  // in addition to sampling_indices_scratch_ and sampling_probs_scratch_.
+  const std::size_t base_scratch =
+      static_cast<std::size_t>(score_width_) * (sizeof(std::int32_t) + sizeof(float));
+  EXPECT_GT(BranchAt(0).sampling_scratch_bytes(), base_scratch);
+
+  while (!session->done()) {
+    const std::array active{session.get()};
+    ASSERT_TRUE(llm_->RunGenerationWave(active));
+  }
+  ASSERT_TRUE(session->Finish());
+  EXPECT_EQ(out.tokens.size(), 6U);
+  // After generation finishes, sampling and draft scratch are retired.
+  EXPECT_EQ(BranchAt(0).sampling_scratch_bytes(), 0U);
+  Close();
+  Stop();
+}
+
 }  // namespace

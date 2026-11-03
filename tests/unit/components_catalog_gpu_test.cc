@@ -41,6 +41,7 @@
 #include "expected_error.h"
 #include "format/encoding.h"
 #include "ggml.h"
+#include "ir/builder.h"
 #include "ir/graph.h"
 #include "kernels/common/step_program.h"
 #include "kernels/ggml/cublas.h"
@@ -944,6 +945,257 @@ TEST(ComponentsCatalogGpuTest, EveryCatalogComponentAndFormatMatchesCpuReference
         << "Component " << def->kind << " v" << def->version
         << " is missing from ComponentsCatalogGpuTest";
   }
+}
+
+void RunScanGpuCase(std::uint64_t sk, std::uint64_t sv, std::uint64_t qk_heads,
+                    std::uint64_t heads, std::uint64_t rows, bool ssd, bool channelwise_g,
+                    bool expect_fused = true) {
+  auto& env = CatalogGpuEnvironment::Instance();
+  DeviceBufferScope mem{env.execution(), env.stream(), {}};
+
+  const auto f32 = [](std::initializer_list<std::uint64_t> dims) {
+    format::Shape s{};
+    s.rank = static_cast<std::uint8_t>(dims.size());
+    std::size_t idx = 0;
+    for (std::uint64_t d : dims) s.ne[idx++] = d;
+    for (; idx < 4; ++idx) s.ne[idx] = 1;
+    return ir::Dense(Encoding::kF32, s);
+  };
+
+  const std::uint64_t g_ch = channelwise_g ? sk : 1;
+  ir::Builder b;
+  b.SetOwner(0);
+  const ir::TensorId q_id = b.Input(f32({sk, qk_heads, rows}));
+  const ir::TensorId k_id = b.Input(f32({sk, qk_heads, rows}));
+  const ir::TensorId v_id = b.Input(f32({sv, heads, rows}));
+  const ir::TensorId g_id = b.Input(f32({g_ch, heads, rows}));
+  const ir::TensorId beta_id = b.Input(f32({1, heads, rows}));
+  const ir::TensorId state_id = b.Input(f32({sk, sv, heads}));
+
+  ir::Outputs scan_out{};
+  if (ssd) {
+    const std::array<ir::TensorId, 6> srcs{q_id, k_id, v_id, g_id, beta_id, state_id};
+    scan_out = b.Fused(ir::FusedKind::kSsmScan, srcs);
+  } else {
+    scan_out = b.GatedDeltaNet(q_id, k_id, v_id, g_id, beta_id, state_id);
+  }
+  b.Output(scan_out[0]);
+  b.Output(scan_out[1]);
+  auto g_res = std::move(b).Finish();
+  ASSERT_TRUE(g_res.has_value());
+  const ir::Graph& g = *g_res;
+
+  std::mt19937 rng(static_cast<std::uint32_t>(sk * 131 + sv * 17 + qk_heads * 7 + heads * 3 +
+                                              (ssd ? 1 : 0) + (channelwise_g ? 2 : 0)));
+  std::uniform_real_distribution<float> dist(-0.35F, 0.35F);
+
+  std::vector<float> q_val(sk * qk_heads * rows);
+  std::vector<float> k_val(sk * qk_heads * rows);
+  std::vector<float> v_val(sv * heads * rows);
+  std::vector<float> g_val(g_ch * heads * rows);
+  std::vector<float> beta_val(heads * rows);
+  std::vector<float> state_val(sk * sv * heads);
+
+  // Give each qk_head group distinct scale/offset so group mis-indexing is unmistakable.
+  for (std::uint64_t r = 0; r < rows; ++r) {
+    for (std::uint64_t gh = 0; gh < qk_heads; ++gh) {
+      const float group_bias = static_cast<float>(gh + 1) * 0.25F;
+      for (std::uint64_t j = 0; j < sk; ++j) {
+        q_val[(r * qk_heads + gh) * sk + j] = dist(rng) + group_bias * ((j % 2 == 0) ? 1.0F : -0.7F);
+        k_val[(r * qk_heads + gh) * sk + j] = dist(rng) + group_bias * ((j % 2 == 0) ? 0.8F : -1.1F);
+      }
+    }
+  }
+  for (float& x : v_val) x = dist(rng);
+  // Give each channel j a distinct decay rate so scalar g[0] mis-indexing is unmistakable.
+  for (std::uint64_t r = 0; r < rows; ++r) {
+    for (std::uint64_t h = 0; h < heads; ++h) {
+      for (std::uint64_t j = 0; j < g_ch; ++j) {
+        const float ch_slope = channelwise_g ? (-0.05F - 1.6F * static_cast<float>(j) /
+                                                             static_cast<float>(std::max<std::uint64_t>(1, g_ch - 1)))
+                                             : -0.35F;
+        g_val[(r * heads + h) * g_ch + j] = ch_slope + 0.05F * dist(rng);
+      }
+      beta_val[r * heads + h] = ssd ? (0.4F + 0.2F * std::abs(dist(rng)))
+                                    : (0.25F + 0.5F * std::abs(dist(rng)));
+    }
+  }
+  for (float& x : state_val) x = 0.4F * dist(rng);
+
+  // Independent FP64 oracle for (1) correct contiguous/modulo group + channelwise decay,
+  // (2) buggy modulo group for SSD, and (3) buggy scalar g[0] decay.
+  const auto run_oracle = [&](bool force_modulo_group, bool force_scalar_g0) {
+    std::vector<double> st(state_val.begin(), state_val.end());
+    std::vector<double> out(sv * heads * rows, 0.0);
+    for (std::uint64_t r = 0; r < rows; ++r) {
+      for (std::uint64_t h = 0; h < heads; ++h) {
+        const std::uint64_t gh =
+            (ssd && !force_modulo_group) ? (h / (heads / qk_heads)) : (h % qk_heads);
+        double* s_h = st.data() + h * sk * sv;
+        const float* q_hr = q_val.data() + (r * qk_heads + gh) * sk;
+        const float* k_hr = k_val.data() + (r * qk_heads + gh) * sk;
+        const float* v_hr = v_val.data() + (r * heads + h) * sv;
+        const float* g_hr = g_val.data() + (r * heads + h) * g_ch;
+        const double b_hr = beta_val[r * heads + h];
+        double* out_hr = out.data() + (r * heads + h) * sv;
+
+        for (std::uint64_t i = 0; i < sv; ++i) {
+          double acc = 0.0;
+          if (ssd) {
+            for (std::uint64_t j = 0; j < sk; ++j) {
+              const std::uint64_t gj = (!channelwise_g || force_scalar_g0) ? 0 : j;
+              const double decay = std::exp(static_cast<double>(g_hr[gj]));
+              s_h[i * sk + j] =
+                  decay * s_h[i * sk + j] + b_hr * static_cast<double>(k_hr[j]) * v_hr[i];
+              acc += s_h[i * sk + j] * static_cast<double>(q_hr[j]);
+            }
+          } else {
+            double pred = 0.0;
+            for (std::uint64_t j = 0; j < sk; ++j) {
+              const std::uint64_t gj = (!channelwise_g || force_scalar_g0) ? 0 : j;
+              const double decay = std::exp(static_cast<double>(g_hr[gj]));
+              s_h[i * sk + j] *= decay;
+              pred += s_h[i * sk + j] * static_cast<double>(k_hr[j]);
+            }
+            const double delta = b_hr * (static_cast<double>(v_hr[i]) - pred);
+            for (std::uint64_t j = 0; j < sk; ++j) {
+              s_h[i * sk + j] += static_cast<double>(k_hr[j]) * delta;
+              acc += s_h[i * sk + j] * static_cast<double>(q_hr[j]);
+            }
+          }
+          out_hr[i] = ssd ? acc : (acc / std::sqrt(static_cast<double>(sk)));
+        }
+      }
+    }
+    return std::pair{std::move(out), std::move(st)};
+  };
+
+  const auto [want_out, want_state] = run_oracle(false, false);
+
+  const std::vector<ir::TensorId> staged(g.inputs().begin(), g.inputs().end());
+  auto plan = pl::Plan(g.Clone(), env.registry(), {.device_class = "sm_121", .arch = 121},
+                       pl::Policy{},
+                       {.staged = staged,
+                        .written = kg::WrittenBytes,
+                        .within = kg::WithinRoot,
+                        .activation_alignment = 256,
+                        .alignment_staged = staged});
+  ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+
+  kn::Addresses measure_addrs;
+  measure_addrs.activations = 0;
+  measure_addrs.activation_bytes = 0;
+  measure_addrs.activation_alignment = 256;
+  const auto choices = kg::DeviceChoicesOf(env.launch());
+  const GraphBuildIO step_io{
+      .graph = g,
+      .inputs = g.inputs(),
+      .outputs = g.outputs(),
+      .weights = {},
+  };
+  auto measured = kg::LowerStep({*plan, step_io, measure_addrs}, env.registry(), choices);
+  ASSERT_TRUE(measured.has_value()) << measured.error().detail;
+
+  const std::uint64_t act_bytes =
+      std::max<std::uint64_t>(std::max(plan->placement.extent, measured->extent), 256);
+  const std::uint64_t act_base = mem.Allocate(act_bytes);
+  kn::Addresses bound_addrs = measure_addrs;
+  bound_addrs.activations = act_base;
+  bound_addrs.activation_bytes = act_bytes;
+
+  auto lowered = kg::LowerStep({*plan, step_io, bound_addrs}, env.registry(), choices);
+  ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+
+  bool found_fused = false;
+  for (const kg::PlanStep& ps : lowered->plan.steps) {
+    const std::string_view impl = ps.implementation;
+    if (impl == kg::kSsmScanName || impl == kg::kGdnRectName ||
+        impl == kg::kGatedDeltaNetColumnsName || impl == kg::kGatedDeltaNetLanesName) {
+      found_fused = true;
+    }
+  }
+  EXPECT_EQ(found_fused, expect_fused)
+      << "sk=" << sk << " sv=" << sv << " ssd=" << ssd << " channelwise_g=" << channelwise_g;
+
+  const auto upload_floats = [&](ir::TensorId tid, std::span<const float> vals) {
+    for (const kn::InputSlot& slot : lowered->inputs) {
+      if (slot.tensor == tid) {
+        ASSERT_EQ(slot.bytes, vals.size() * sizeof(float));
+        mem.Upload(slot.device_address, std::as_bytes(vals));
+        return;
+      }
+    }
+    FAIL() << "Missing input slot for tensor " << tid.v;
+  };
+  upload_floats(q_id, q_val);
+  upload_floats(k_id, k_val);
+  upload_floats(v_id, v_val);
+  upload_floats(g_id, g_val);
+  upload_floats(beta_id, beta_val);
+  upload_floats(state_id, state_val);
+
+  auto bound = kg::BoundGraph::Bind(env.registry(), lowered->plan);
+  ASSERT_TRUE(bound.has_value()) << bound.error().detail;
+  auto gpu_ran = bound->Run(env.launch());
+  ASSERT_TRUE(gpu_ran.has_value()) << gpu_ran.error().detail;
+  env.Finish();
+
+  ASSERT_EQ(lowered->keep.size(), 2U);
+  const std::vector<float> got_out = mem.ReadTensorValues(lowered->keep[0]);
+  const std::vector<float> got_state = mem.ReadTensorValues(lowered->keep[1]);
+
+  double out_norm = 0.0;
+  for (float v : got_out) out_norm += static_cast<double>(v) * v;
+  EXPECT_GT(out_norm, 1e-4) << "sk=" << sk << " produced all-zero output";
+
+  EXPECT_LE(Gap(got_out, want_out), 1e-4)
+      << "sk=" << sk << " sv=" << sv << " ssd=" << ssd << " channelwise=" << channelwise_g;
+  EXPECT_LE(Gap(got_state, want_state), 1e-4)
+      << "sk=" << sk << " sv=" << sv << " ssd=" << ssd << " channelwise=" << channelwise_g;
+
+  if (ssd && qk_heads > 1 && heads > qk_heads) {
+    const auto [wrong_mod_out, _] = run_oracle(true, false);
+    EXPECT_GT(Gap(got_out, wrong_mod_out), 1e-2)
+        << "Contiguous group test must distinguish h/(heads/groups) from h%groups";
+  }
+  if (channelwise_g && sk > 1) {
+    const auto [wrong_scalar_out, _] = run_oracle(false, true);
+    EXPECT_GT(Gap(got_out, wrong_scalar_out), 1e-2)
+        << "Channelwise decay test must distinguish g[j] from scalar g[0]";
+  }
+}
+
+TEST(ComponentsCatalogGpuTest,
+     SsmScanAndGdnRectDimensionsGroupsAndChannelwiseDecayMatchIndependentFp64OnGpu) {
+  // P1-2: State dimensions sk in {32, 48, 64, 96, 128, 256, 512} for both SSD and GDN rect.
+  for (const std::uint64_t sk : {32ULL, 48ULL, 64ULL, 96ULL, 128ULL, 256ULL, 512ULL}) {
+    for (const bool ssd : {true, false}) {
+      SCOPED_TRACE(std::format("dim_case sk={} ssd={}", sk, ssd));
+      RunScanGpuCase(sk, /*sv=*/24, /*qk_heads=*/2, /*heads=*/4, /*rows=*/3, ssd,
+                     /*channelwise_g=*/false, /*expect_fused=*/true);
+    }
+  }
+
+  // P1-3: Multi-group Mamba2 contiguous group indexing h / (heads / groups), including
+  // the real Nemotron-H Lightning ratio (64 heads, 8 groups).
+  RunScanGpuCase(/*sk=*/64, /*sv=*/32, /*qk_heads=*/2, /*heads=*/8, /*rows=*/3, /*ssd=*/true,
+                 /*channelwise_g=*/false, /*expect_fused=*/true);
+  RunScanGpuCase(/*sk=*/128, /*sv=*/64, /*qk_heads=*/8, /*heads=*/64, /*rows=*/2, /*ssd=*/true,
+                 /*channelwise_g=*/false, /*expect_fused=*/true);
+
+  // P1-4: Channelwise decay g with shape [sk, heads, rows] for both SSD and GDN rect.
+  for (const std::uint64_t sk : {48ULL, 64ULL, 128ULL}) {
+    for (const bool ssd : {true, false}) {
+      SCOPED_TRACE(std::format("channelwise_case sk={} ssd={}", sk, ssd));
+      RunScanGpuCase(sk, /*sv=*/32, /*qk_heads=*/2, /*heads=*/4, /*rows=*/3, ssd,
+                     /*channelwise_g=*/true, /*expect_fused=*/true);
+    }
+  }
+
+  // Unsupported sk > 512 (e.g., 768) is rejected by capability predicates and falls back
+  // cleanly to primitive decomposition without silently succeeding as a no-op kernel.
+  RunScanGpuCase(/*sk=*/768, /*sv=*/16, /*qk_heads=*/2, /*heads=*/4, /*rows=*/2, /*ssd=*/true,
+                 /*channelwise_g=*/false, /*expect_fused=*/false);
 }
 
 }  // namespace

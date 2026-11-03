@@ -7,7 +7,6 @@ This experiment report documents the design, implementation, and empirical verif
 
 ## Prospective Protocol Reference
 
-- **Protocol Path:** `/tmp/protocol-m35-media-generation-routes.md`
 - **Protocol SHA-256:** `91d4751b87f4694dda194d61f6f74eb5b0418a43d53c2051face9d0ad101799a`
 
 ## Governing Architecture & Design Choices

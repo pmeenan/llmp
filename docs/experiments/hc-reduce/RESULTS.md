@@ -131,9 +131,8 @@ Final exclusive job `u7a-hc-screen-direct`, 2026-10-30
 16:37:20–16:38:14 UTC, completed 45/45 steps. Final focused checks are recorded
 by jobs `u7a-hc-direct-build` and `u7a-hc-wide-bounds`. All jobs were positively
 waited through the installed supervisor. Raw outputs and job receipts remain
-outside Git in `/tmp/llmp-u7a-hc` and `~/.local/share/llmp/jobs` on Spark; local
-copies are in `/tmp/llmp-u7a-hc/{initial,unrolled,direct}`. No raw bundle is needed
-to interpret the aggregates above.
+outside Git under `~/.local/share/llmp/jobs` on Spark and local scratch storage.
+No raw bundle is needed to interpret the aggregates above.
 
 Supervisor display times use `America/New_York` (UTC−04:00 on this date);
 the job intervals above are converted to UTC. Final receipt epoch end

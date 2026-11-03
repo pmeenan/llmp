@@ -162,8 +162,16 @@ struct TensorRule {
 // kInts: a list of integers (from a key only: a GGUF array, the n-gram
 // hash's constants).
 enum class ValueType : std::uint8_t { kInt, kReal, kBool, kString, kInts };
-// Applied to a real value: 1 / x, sqrt(x), 1 / sqrt(x), float32, or a product of two keys.
-enum class Transform : std::uint8_t { kNone, kReciprocal, kSqrt, kRsqrt, kFloat32, kProduct };
+// Applied to a real value: 1 / x, sqrt(x), 1 / sqrt(x), float32, a product of two keys, or x / 0.1.
+enum class Transform : std::uint8_t {
+  kNone,
+  kReciprocal,
+  kSqrt,
+  kRsqrt,
+  kFloat32,
+  kProduct,
+  kDivideTenth,
+};
 
 // A rule's constant (when it has no key) or a requirement's value.
 struct Literal {
@@ -754,10 +762,10 @@ constexpr std::string_view StripSourceTensorPrefix(const Mapping& mapping, std::
 }
 
 // The effective serving recipe for `mapping`: its explicit `serving` recipe
-// when set, or `kDefaultServingRecipe` for any target LLM mapping.
+// when set, or `kDefaultServingRecipe` for any target component-engine mapping.
 constexpr const ServingRecipe* ServingRecipeOf(const Mapping& mapping) {
   if (mapping.serving != nullptr) return mapping.serving;
-  if (mapping.role == StageRole::kTarget && mapping.pipeline == PipelineKind::kLlm) {
+  if (mapping.role == StageRole::kTarget && mapping.pipeline != PipelineKind::kImage) {
     return &kDefaultServingRecipe;
   }
   return nullptr;

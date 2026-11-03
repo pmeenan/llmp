@@ -16,6 +16,7 @@
 #include <arpa/inet.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <malloc.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -51,6 +52,7 @@
 #include "base/json.h"
 #include "config/node_config.h"
 #include "model/audio_pipeline.h"
+#include "model/clef_pipeline.h"
 #include "model/image_pipeline.h"
 #include "platform/interfaces.h"
 #include "runtime/api_server.h"
@@ -1268,7 +1270,7 @@ TEST(MessagesRequest, HandlesSystemStringAndBlocksWithAttributionStripping) {
   EXPECT_EQ(req3->messages[0].content.text().value(),
             "x-anthropic-billing-header: cc-123\nMerged instruction");
 
-  // 4. Attribution block at index > 0 is retained
+  // 4. Attribution block at index > 0 is retained and joined with prior system blocks (A4)
   const std::string later_body = R"({
     "model": "m",
     "max_tokens": 10,
@@ -1280,9 +1282,10 @@ TEST(MessagesRequest, HandlesSystemStringAndBlocksWithAttributionStripping) {
   })";
   auto req4 = api::ParseMessagesRequest(later_body);
   ASSERT_TRUE(req4.has_value());
-  ASSERT_EQ(req4->messages.size(), 3U);
-  EXPECT_EQ(req4->messages[0].content.text().value(), "First system prompt");
-  EXPECT_EQ(req4->messages[1].content.text().value(), "x-anthropic-billing-header: cc-later\r\n");
+  ASSERT_EQ(req4->messages.size(), 2U);
+  EXPECT_EQ(req4->messages[0].role, api::Role::kSystem);
+  EXPECT_EQ(req4->messages[0].content.text().value(),
+            "First system prompt\n\nx-anthropic-billing-header: cc-later\r\n");
 }
 
 TEST(MessagesRequest, ParsesToolsAndToolChoice) {
@@ -1360,9 +1363,10 @@ TEST(MessagesRequest, RejectsAssistantThinkingBlocksWithBoundError) {
     ]
   })";
   auto req = api::ParseMessagesRequest(body);
-  ASSERT_FALSE(req.has_value());
-  EXPECT_EQ(req.error().status, 400);
-  EXPECT_THAT(req.error().message, HasSubstr("bound to a different conversation"));
+  ASSERT_TRUE(req.has_value()) << req.error().message;
+  ASSERT_EQ(req->messages.size(), 3U);
+  ASSERT_TRUE(req->messages[1].reasoning.has_value());
+  EXPECT_EQ(*req->messages[1].reasoning, "pondering...");
 }
 
 TEST(MessagesRequest, HandlesClaudeCodeDefaultFields) {
@@ -1373,19 +1377,22 @@ TEST(MessagesRequest, HandlesClaudeCodeDefaultFields) {
     "thinking": {"type": "disabled"},
     "messages": [{"role": "user", "content": "hi"}]
   })";
-  EXPECT_TRUE(api::ParseMessagesRequest(disabled_thinking).has_value());
+  auto dis = api::ParseMessagesRequest(disabled_thinking);
+  ASSERT_TRUE(dis.has_value());
+  EXPECT_EQ(dis->enable_thinking, std::optional<bool>(false));
 
-  // 2. thinking enabled or budget is rejected with error naming thinking
+  // 2. thinking enabled or budget is accepted and mapped to enable_thinking /
+  // thinking_budget_tokens
   const std::string enabled_thinking = R"({
     "model": "m",
     "max_tokens": 10,
     "thinking": {"type": "enabled", "budget_tokens": 1024},
     "messages": [{"role": "user", "content": "hi"}]
   })";
-  auto err1 = api::ParseMessagesRequest(enabled_thinking);
-  ASSERT_FALSE(err1.has_value());
-  EXPECT_EQ(err1.error().status, 400);
-  EXPECT_THAT(err1.error().message, HasSubstr("thinking"));
+  auto en = api::ParseMessagesRequest(enabled_thinking);
+  ASSERT_TRUE(en.has_value()) << en.error().message;
+  EXPECT_EQ(en->enable_thinking, std::optional<bool>(true));
+  EXPECT_EQ(en->thinking_budget_tokens, std::optional<std::uint32_t>(1024U));
 
   // 3. context_management: clear_thinking_20251015 keep: all is accepted
   const std::string cm_ok = R"({
@@ -2211,11 +2218,11 @@ TEST(ApiMediaRoutes, VideoJobStoreLifecycle) {
   ASSERT_TRUE(created.has_value()) << created.error().message;
   EXPECT_EQ(created->state, api::VideoJobState::kQueued);
   EXPECT_FALSE(created->content_available);
-  EXPECT_EQ(created->expires_at, 1100);
+  EXPECT_EQ(created->expires_at, 0);
   const std::string job_id = created->id;
 
-  // Polling queued status
-  auto get_queued = store.GetJob(job_id, t0 + 10);
+  // Polling queued status (even past t0 + 100, queued jobs do not expire before completion: A3)
+  auto get_queued = store.GetJob(job_id, t0 + 150);
   ASSERT_TRUE(get_queued.has_value());
   EXPECT_EQ(get_queued->state, api::VideoJobState::kQueued);
   EXPECT_FALSE(get_queued->content_available);
@@ -2229,6 +2236,7 @@ TEST(ApiMediaRoutes, VideoJobStoreLifecycle) {
   ASSERT_TRUE(get_completed.has_value());
   EXPECT_EQ(get_completed->state, api::VideoJobState::kCompleted);
   EXPECT_TRUE(get_completed->content_available);
+  EXPECT_EQ(get_completed->expires_at, t0 + 120);
 
   // FormatVideoJobStatus
   std::string status_json = api::FormatVideoJobStatus(*get_completed);
@@ -2237,7 +2245,7 @@ TEST(ApiMediaRoutes, VideoJobStoreLifecycle) {
   EXPECT_EQ(In(doc->root(), {"status"}).string(), "completed");
   EXPECT_EQ(In(doc->root(), {"content_available"}).boolean(), true);
 
-  // Single-fetch reclamation ("kept only until fetched or expired")
+  // Single-fetch reclamation via TakeJobContent
   auto fetched = store.TakeJobContent(job_id, t0 + 30);
   ASSERT_TRUE(fetched.has_value());
   EXPECT_EQ(fetched->size(), 1024U);
@@ -2248,19 +2256,18 @@ TEST(ApiMediaRoutes, VideoJobStoreLifecycle) {
   ASSERT_TRUE(get_after_fetch.has_value());
   EXPECT_FALSE(get_after_fetch->content_available);
 
-  // Second fetch returns nullopt (reclaimed!)
+  // Second TakeJobContent returns nullopt (reclaimed!)
   auto second_fetch = store.TakeJobContent(job_id, t0 + 32);
   EXPECT_FALSE(second_fetch.has_value());
 
-  // Expiration test
+  // Expiration test: expires_at is completed_at (t0 + 10) + ttl (50) = t0 + 60, and PruneExpired
+  // erases expired terminal jobs (A3)
   auto exp_job = store.CreateJob(req, t0, 50);
   ASSERT_TRUE(exp_job.has_value());
   EXPECT_TRUE(store.CompleteJob(exp_job->id, mp4_payload, t0 + 10));
-  // Advance past expiration (t0 + 60 > t0 + 50)
+  // Advance to expiration (t0 + 60 >= t0 + 10 + 50): entry is pruned and erased
   auto get_expired = store.GetJob(exp_job->id, t0 + 60);
-  ASSERT_TRUE(get_expired.has_value());
-  EXPECT_EQ(get_expired->state, api::VideoJobState::kExpired);
-  EXPECT_FALSE(get_expired->content_available);
+  EXPECT_FALSE(get_expired.has_value());
   EXPECT_FALSE(store.TakeJobContent(exp_job->id, t0 + 60).has_value());
 
   // DeleteJob
@@ -6350,11 +6357,14 @@ TEST_F(ServerTest, AnswersAnAnthropicMessage) {
   const std::string json_body = BodyOf(raw);
   auto doc = json::Parse(json_body);
   ASSERT_TRUE(doc.has_value()) << json_body;
-  EXPECT_THAT(In(doc->root(), {"id"}).string(), StartsWith("msg_"));
+  EXPECT_EQ(In(doc->root(), {"id"}).string().substr(0, 4), "msg_");
   EXPECT_EQ(In(doc->root(), {"type"}).string(), "message");
   EXPECT_EQ(In(doc->root(), {"role"}).string(), "assistant");
   EXPECT_EQ(In(doc->root(), {"stop_reason"}).string(), "end_turn");
-  EXPECT_EQ(In(doc->root(), {"content"}).at(0).find("text")->string(), "Hello");
+  ASSERT_EQ(In(doc->root(), {"content"}).size(), 2U);
+  EXPECT_EQ(In(doc->root(), {"content"}).at(0).find("type")->string(), "thinking");
+  EXPECT_EQ(In(doc->root(), {"content"}).at(0).find("thinking")->string(), "hmm");
+  EXPECT_EQ(In(doc->root(), {"content"}).at(1).find("text")->string(), "Hello");
 }
 
 TEST_F(ServerTest, StreamsAnAnthropicMessage) {
@@ -6550,17 +6560,6 @@ TEST_F(ServerTest, VideoJobLifecycleRoutes) {
   EXPECT_EQ(In(create_doc->root(), {"status"}).string(), "queued");
   EXPECT_EQ(In(create_doc->root(), {"content_available"}).boolean(), false);
 
-  // VideoJobStore retains request parameters
-  auto stored_req = server_->video_jobs().GetJobRequest(job_id);
-  ASSERT_TRUE(stored_req.has_value());
-  EXPECT_EQ(stored_req->prompt, "flowing river");
-  EXPECT_EQ(stored_req->adjusted_width, 832U);
-  EXPECT_EQ(stored_req->adjusted_height, 480U);
-  EXPECT_EQ(stored_req->num_frames, 81U);
-  EXPECT_EQ(stored_req->fps, 24U);
-  ASSERT_TRUE(stored_req->seed.has_value());
-  EXPECT_EQ(*stored_req->seed, 42U);
-
   // Wait for background execution to complete GenerateVideo
   for (int i = 0; i < 200 && backend_.generate_video_calls.load() == 0; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -6589,10 +6588,11 @@ TEST_F(ServerTest, VideoJobLifecycleRoutes) {
   EXPECT_THAT(content_raw, HasSubstr("Content-Type: video/mp4\r\n"));
   EXPECT_EQ(BodyOf(content_raw), std::string("\x4d\x50\x34\x00", 4));
 
-  // GET /v1/videos/{id}/content (second fetch returns 404: single-fetch reclamation)
+  // GET /v1/videos/{id}/content (second fetch also succeeds until deleted or expired: A15)
   const std::string second_content_raw = Exchange(
       std::format("GET /v1/videos/{}/content HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", job_id));
-  EXPECT_THAT(second_content_raw, StartsWith("HTTP/1.1 404 "));
+  EXPECT_THAT(second_content_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
+  EXPECT_EQ(BodyOf(second_content_raw), std::string("\x4d\x50\x34\x00", 4));
 
   // DELETE /v1/videos/{id}
   const std::string delete_raw =
@@ -6852,6 +6852,278 @@ TEST_F(ServerTest, AudioTranscriptionsRoutesAndWindowing) {
   EXPECT_NEAR(In(In(win_doc->root(), {"segments"}).at(0), {"end"}).float64().value(), 30.0, 0.01);
   EXPECT_NEAR(In(In(win_doc->root(), {"segments"}).at(1), {"start"}).float64().value(), 30.0, 0.01);
   EXPECT_NEAR(In(In(win_doc->root(), {"segments"}).at(1), {"end"}).float64().value(), 35.0, 0.01);
+}
+
+TEST_F(ServerTest, MediaParserRefusalsPeakPrechargeAndVideoCancellation) {
+  // 1. Multipart WAV peak precharge refuses when node budget cannot cover peak PCM + mono float
+  std::vector<float> samples_1s(16000, 0.05f);
+  auto wav_1s = llmp::model::EncodeWavPcm16(samples_1s, 16000, 1);
+  ASSERT_TRUE(wav_1s.has_value());
+  const std::string boundary = "----WebKitFormBoundaryPeakTest";
+  std::string mp_body;
+  mp_body.append(std::format(
+      "--{}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper\r\n", boundary));
+  mp_body.append(
+      std::format("--{}\r\nContent-Disposition: form-data; name=\"file\"; "
+                  "filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+                  boundary));
+  mp_body.append(reinterpret_cast<const char*>(wav_1s->data()), wav_1s->size());
+  mp_body.append(std::format("\r\n--{}--\r\n", boundary));
+
+  // Capacity of 512 KiB (> peak WAV decode ~192 KiB), but grant floor is 16 KiB -> 503 busy
+  llmp::runtime::RequestMemory tight_budget(/*floor=*/16384, /*capacity=*/512 * 1024);
+  auto mp_refused = api::ParseAudioTranscriptionRequest(
+      mp_body, &tight_budget, std::format("multipart/form-data; boundary={}", boundary));
+  ASSERT_FALSE(mp_refused.has_value());
+  EXPECT_EQ(mp_refused.error().status, 503);
+  EXPECT_EQ(mp_refused.error().code, "request_memory_busy");
+  EXPECT_EQ(tight_budget.used(), 0U);
+
+  // Sufficient budget succeeds
+  llmp::runtime::RequestMemory ample_budget(/*floor=*/16ULL << 20U, /*capacity=*/64ULL << 20U);
+  auto mp_ok = api::ParseAudioTranscriptionRequest(
+      mp_body, &ample_budget, std::format("multipart/form-data; boundary={}", boundary));
+  ASSERT_TRUE(mp_ok.has_value());
+  EXPECT_EQ(ample_budget.used(), 0U);
+
+  // 2. Per-request capacity exceeded returns 413, whereas node budget temporarily busy returns 503
+  {
+    std::string data_uri_1s = "data:audio/wav;base64," + api::Base64Encode(*wav_1s);
+    const std::string json_body = std::format(R"({{"model":"whisper","file":"{}"}})", data_uri_1s);
+
+    llmp::runtime::RequestMemory cap_exceeded(/*floor=*/4096, /*capacity=*/4096);
+    auto cap_res = api::ParseAudioTranscriptionRequest(json_body, &cap_exceeded);
+    ASSERT_FALSE(cap_res.has_value());
+    EXPECT_EQ(cap_res.error().status, 413);
+
+    llmp::runtime::RequestMemory busy_budget(/*floor=*/512 * 1024, /*capacity=*/512 * 1024);
+    ASSERT_TRUE(busy_budget.TryCharge(500 * 1024));
+    auto busy_res = api::ParseAudioTranscriptionRequest(json_body, &busy_budget);
+    ASSERT_FALSE(busy_res.has_value());
+    EXPECT_EQ(busy_res.error().status, 503);
+    EXPECT_EQ(busy_res.error().code, "request_memory_busy");
+    busy_budget.Release(500 * 1024);
+  }
+
+  // 3. VideoJobStore shares FundedRequest ownership during execution and releases full request
+  // (prompt + image) on completion, failure, or expiry.
+  {
+    llmp::runtime::RequestMemory job_pool(/*floor=*/16ULL << 20U, /*capacity=*/64ULL << 20U);
+    api::VideoJobStore store;
+    api::VideoJobRequest req;
+    req.model = "image";
+    req.prompt = std::string(2048, 'p');
+    req.image = std::vector<std::byte>(4096, std::byte{0x7F});
+    const std::uint64_t req_bytes = api::RequestBytes(req);
+    llmp::runtime::MemoryCharge charge;
+    ASSERT_TRUE(charge.Add(job_pool, req_bytes));
+    const std::int64_t now = 1700000000;
+    auto created = store.CreateJob(req, now, 3600, std::move(charge));
+    ASSERT_TRUE(created.has_value());
+    EXPECT_EQ(job_pool.used(), req_bytes);
+
+    // GetJobRequest returns a shared_ptr aliasing FundedRequest without duplicating memory
+    auto exec_req = store.GetJobRequest(created->id);
+    ASSERT_NE(exec_req, nullptr);
+    EXPECT_EQ(exec_req->prompt.size(), 2048U);
+    ASSERT_TRUE(exec_req->image.has_value());
+    EXPECT_EQ(exec_req->image->size(), 4096U);
+    EXPECT_EQ(job_pool.used(), req_bytes);
+
+    // CompleteJob releases store's reference to FundedRequest and charges output MP4 bytes;
+    // while exec_req is still alive on the execution thread, its req_bytes charge stays funded!
+    // Moving mp4 into CompleteJob transfers the underlying vector buffer without allocating a
+    // second copy.
+    std::vector<std::byte> mp4(512, std::byte{0x42});
+    const std::byte* original_mp4_ptr = mp4.data();
+    const std::size_t mp4_size = mp4.size();
+    ASSERT_TRUE(store.CompleteJob(created->id, std::move(mp4), now + 1, &job_pool));
+    EXPECT_EQ(store.GetJobRequest(created->id), nullptr);
+    EXPECT_EQ(job_pool.used(), req_bytes + mp4_size);
+
+    // Dropping exec_req releases the FundedRequest (prompt + image) and its charge
+    exec_req.reset();
+    EXPECT_EQ(job_pool.used(), mp4_size);
+
+    // TakeJobContent transfers funded ownership of the MP4 payload with zero copy so the charge
+    // stays live until the HTTP response body is sent or discarded
+    auto taken = store.TakeJobContent(created->id, now + 1);
+    ASSERT_TRUE(taken.has_value());
+    EXPECT_EQ(taken->size(), mp4_size);
+    EXPECT_EQ(taken->data(), original_mp4_ptr);
+    EXPECT_EQ(job_pool.used(), mp4_size);
+    taken.reset();
+    EXPECT_EQ(job_pool.used(), 0U);
+
+    // Create a second job: DeleteJob while execution holds exec_req2 keeps req_bytes funded until
+    // exec_req2 is released
+    llmp::runtime::MemoryCharge charge2;
+    ASSERT_TRUE(charge2.Add(job_pool, req_bytes));
+    auto created2 = store.CreateJob(req, now + 2, 3600, std::move(charge2));
+    ASSERT_TRUE(created2.has_value());
+    auto exec_req2 = store.GetJobRequest(created2->id);
+    ASSERT_NE(exec_req2, nullptr);
+    EXPECT_TRUE(store.DeleteJob(created2->id));
+    EXPECT_FALSE(store.GetJob(created2->id, now + 3).has_value());
+    EXPECT_EQ(job_pool.used(), req_bytes);
+    exec_req2.reset();
+    EXPECT_EQ(job_pool.used(), 0U);
+
+    // Create a third job: queued jobs do not expire while waiting, and once terminal, TTL expiry
+    // prunes the job record and releases its charge.
+    llmp::runtime::MemoryCharge charge3;
+    ASSERT_TRUE(charge3.Add(job_pool, req_bytes));
+    auto created3 = store.CreateJob(req, now + 10, /*ttl_s=*/60, std::move(charge3));
+    ASSERT_TRUE(created3.has_value());
+    EXPECT_EQ(job_pool.used(), req_bytes);
+    auto still_queued = store.GetJob(created3->id, now + 100);
+    ASSERT_TRUE(still_queued.has_value());
+    EXPECT_EQ(still_queued->state, api::VideoJobState::kQueued);
+    EXPECT_EQ(job_pool.used(), req_bytes);
+    ASSERT_TRUE(store.FailJob(created3->id, "terminal", now + 100));
+    EXPECT_EQ(store.GetJobRequest(created3->id), nullptr);
+    EXPECT_EQ(job_pool.used(), 0U);
+    EXPECT_FALSE(store.GetJob(created3->id, now + 161).has_value());
+
+    // Create a fourth job: empty output vector with substantial reserved capacity (1 MiB) is
+    // rejected and its backing is released without retaining uncharged capacity
+    llmp::runtime::MemoryCharge charge4;
+    ASSERT_TRUE(charge4.Add(job_pool, req_bytes));
+    auto created4 = store.CreateJob(req, now + 110, 3600, std::move(charge4));
+    ASSERT_TRUE(created4.has_value());
+    std::vector<std::byte> empty_reserved;
+    empty_reserved.reserve(1ULL << 20U);
+    ASSERT_EQ(empty_reserved.size(), 0U);
+    ASSERT_GE(empty_reserved.capacity(), 1ULL << 20U);
+    EXPECT_FALSE(store.CompleteJob(created4->id, std::move(empty_reserved), now + 111, &job_pool));
+    auto failed_empty = store.GetJob(created4->id, now + 111);
+    ASSERT_TRUE(failed_empty.has_value());
+    EXPECT_EQ(failed_empty->state, api::VideoJobState::kFailed);
+    EXPECT_FALSE(failed_empty->content_available);
+    EXPECT_FALSE(store.TakeJobContent(created4->id, now + 111).has_value());
+    EXPECT_EQ(job_pool.used(), 0U);
+  }
+
+  // 4. Overlapping JSON document + RequestBytes allocations are funded additively (never max)
+  {
+    const std::string large_prompt(65536, 'a');
+    const std::string image_json =
+        std::format(R"({{"model":"image","prompt":"{}"}})", large_prompt);
+    const std::uint64_t parse_bytes = json::ParseWorkingBytes(image_json);
+    llmp::runtime::RequestMemory probe_mem(/*floor=*/16ULL << 20U, /*capacity=*/64ULL << 20U);
+    auto ok_req = api::ParseImageGenerationRequest(image_json, &probe_mem);
+    ASSERT_TRUE(ok_req.has_value());
+    const std::uint64_t req_bytes = api::RequestBytes(*ok_req);
+
+    // Budget larger than max(parse_bytes, req_bytes) alone, but smaller than parse_bytes +
+    // req_bytes: must be refused because `document` and `request` are simultaneously live during
+    // parsing!
+    const std::uint64_t underfunded_cap = std::max(parse_bytes, req_bytes) + 4096;
+    ASSERT_LT(underfunded_cap, parse_bytes + req_bytes);
+    llmp::runtime::RequestMemory underfunded(/*floor=*/underfunded_cap,
+                                             /*capacity=*/underfunded_cap);
+    auto refused_img = api::ParseImageGenerationRequest(image_json, &underfunded);
+    ASSERT_FALSE(refused_img.has_value());
+    EXPECT_EQ(refused_img.error().status, 413);
+    EXPECT_EQ(underfunded.used(), 0U);
+
+    // Same additive overlap check for ParseSystemOneRequest
+    const std::string sys1_json = std::format(
+        R"({{"model":"alpha","state":"{}","questions":{{"q1":{{"type":"noul","prompt":"ok"}}}}}})",
+        large_prompt);
+    const std::uint64_t sys1_parse = json::ParseWorkingBytes(sys1_json);
+    auto ok_sys1 = api::ParseSystemOneRequest(sys1_json, &probe_mem);
+    ASSERT_TRUE(ok_sys1.has_value());
+    const std::uint64_t sys1_req = api::RequestBytes(*ok_sys1);
+    const std::uint64_t sys1_underfunded_cap = std::max(sys1_parse, sys1_req) + 4096;
+    ASSERT_LT(sys1_underfunded_cap, sys1_parse + sys1_req);
+    llmp::runtime::RequestMemory sys1_underfunded(/*floor=*/sys1_underfunded_cap,
+                                                  /*capacity=*/sys1_underfunded_cap);
+    auto refused_sys1 = api::ParseSystemOneRequest(sys1_json, &sys1_underfunded);
+    ASSERT_FALSE(refused_sys1.has_value());
+    EXPECT_EQ(refused_sys1.error().status, 413);
+    EXPECT_EQ(sys1_underfunded.used(), 0U);
+  }
+
+  // 5. Large-schema Clef preparation bounds live token-buffer allocations to 2 * max_length slots
+  //    (65,536-token context with a 50,000-token instruction and a 25,000-token state)
+  {
+    constexpr std::uint32_t kMaxLength = 65536;
+    constexpr std::size_t kPrepaidTokenBytes =
+        2 * static_cast<std::size_t>(kMaxLength) * sizeof(std::int32_t);
+    std::vector<llmp::model::ClefQuestionSpec> questions(1);
+    questions[0].question_id = "q_large";
+    questions[0].type = llmp::model::ClefQuestionType::kChoice;
+    questions[0].instructions = "INSTR_50K";
+    questions[0].options = {{"opt_a", "OPT_A"}, {"opt_b", "OPT_B"}, {"opt_c", "OPT_C"}};
+
+    const std::size_t baseline_heap = ::mallinfo2().uordblks;
+    std::size_t max_heap_delta = 0;
+    std::size_t heap_delta_after_instr_released = 0;
+    bool saw_allowed_options = false;
+
+    const llmp::model::ClefTokenizeFn tokenize_fn =
+        [&](std::string_view piece) -> std::vector<std::int32_t> {
+      const std::size_t cur_before = ::mallinfo2().uordblks;
+      if (cur_before > baseline_heap) {
+        max_heap_delta = std::max(max_heap_delta, cur_before - baseline_heap);
+      }
+      if (piece == "\nALLOWED OPTIONS:\n") {
+        saw_allowed_options = true;
+        heap_delta_after_instr_released =
+            cur_before > baseline_heap ? (cur_before - baseline_heap) : 0;
+      }
+      std::size_t count = 8;
+      if (piece == "INSTR_50K") {
+        count = 50000;
+      } else if (piece == "STATE_25K") {
+        count = 25000;
+      } else if (piece.find("description") != std::string_view::npos) {
+        count = 256;
+      }
+      std::vector<std::int32_t> toks(count, 7);
+      const std::size_t cur_after = ::mallinfo2().uordblks;
+      if (cur_after > baseline_heap) {
+        max_heap_delta = std::max(max_heap_delta, cur_after - baseline_heap);
+      }
+      return toks;
+    };
+
+    auto encoded = llmp::model::EncodeClefRecord(tokenize_fn, "rec_large", "STATE_25K", questions,
+                                                 /*num_images=*/0, /*num_videos=*/0, kMaxLength);
+    ASSERT_TRUE(encoded.has_value()) << encoded.error();
+    EXPECT_EQ(encoded->input_ids.size(), kMaxLength);
+    EXPECT_EQ(encoded->input_ids.capacity(), kMaxLength);
+    EXPECT_TRUE(saw_allowed_options);
+    // By the time "\nALLOWED OPTIONS:\n" is tokenized, the 50,000-token (200 KiB) instruction
+    // vector has already been freed inside append_schema, leaving only pre-reserved schema_ids
+    // (256 KiB) + small question metadata:
+    EXPECT_LE(heap_delta_after_instr_released,
+              static_cast<std::size_t>(kMaxLength) * sizeof(std::int32_t) + 16384U);
+    // Across the entire 65,536-token encoding, peak live heap delta never exceeds the prepaid
+    // 2 * max_length token slots (512 KiB) + small metadata overhead (32 KiB):
+    EXPECT_LE(max_heap_delta, kPrepaidTokenBytes + 32768U);
+  }
+}
+
+TEST_F(ServerTest, CountTokensExecutesWithoutDispatcherSlotWhileDriverIsOccupied) {
+  // Occupy the single dispatcher slot with a blocking chat completion request.
+  const int blocked_fd =
+      Connect(Post(R"({"model":"alpha","messages":[{"role":"user","content":"block"}]})"));
+  ASSERT_TRUE(WaitFor([this] { return backend_.started.load(); }));
+
+  // While the dispatcher slot is held, /v1/messages/count_tokens must still
+  // succeed immediately without queuing for a dispatcher cohort slot.
+  const std::string count_resp = Exchange(
+      PostCountTokens(R"({"model":"alpha","messages":[{"role":"user","content":"hello world"}]})"));
+  EXPECT_THAT(count_resp, HasSubstr("HTTP/1.1 200 OK"));
+  EXPECT_THAT(count_resp, HasSubstr(R"({"input_tokens":11})"));
+  EXPECT_EQ(backend_.count_tokens_calls.load(), 1U);
+
+  backend_.release.store(true);
+  std::string pending;
+  (void)ReadResponse(blocked_fd, pending);
+  (void)::close(blocked_fd);
 }
 
 }  // namespace

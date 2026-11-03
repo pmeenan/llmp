@@ -12,8 +12,7 @@ re-map poisoning, and concurrent-lane GPU delay-injection stress.
 
 ## Prospective protocol
 
-Prospective protocol `/tmp/protocol-m35-quality-tripwires.md`
-(SHA-256 `4fb60bd0b2c1c69a7519e53c825e956dc7501e927a85aa6d98413f79089f9431`)
+Prospective protocol (SHA-256 `4fb60bd0b2c1c69a7519e53c825e956dc7501e927a85aa6d98413f79089f9431`)
 governs the scope and acceptance criteria before running.
 
 ## Implementation overview

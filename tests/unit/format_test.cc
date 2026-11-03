@@ -99,6 +99,8 @@ TEST(FormatTest, AddressUnitsDescribePhysicalBlocksRatherThanScaleGroups) {
            Case{Encoding::kF32, Layout::kDense, {1, 4}},
            Case{Encoding::kBF16, Layout::kDense, {1, 2}},
            Case{Encoding::kQ8_0, Layout::kGgmlBlocks, {32, 34}},
+           Case{Encoding::kQ2_0, Layout::kGgmlBlocks, {64, 18}},
+           Case{Encoding::kPq2_0, Layout::kGgmlBlocks, {128, 34}},
            Case{Encoding::kQ4_K, Layout::kGgmlBlocks, {256, 144}},
            Case{Encoding::kNvfp4, Layout::kGgmlNvfp4Blocks, {64, 36}},
        }) {
@@ -180,9 +182,12 @@ TEST(FormatTest, TablesAreCompleteAndNamed) {
       EXPECT_EQ(info.ggml->block_elements, info.block_elements) << info.name;
     }
   }
-  EXPECT_EQ(format::Encodings().size(), static_cast<std::size_t>(Encoding::kFp8Scaled) + 1);
+  EXPECT_EQ(format::Encodings().size(), static_cast<std::size_t>(Encoding::kPq2_0) + 1);
   EXPECT_FALSE(format::EncodingByName("Q4_K"));  // names are lower-case
   EXPECT_EQ(format::EncodingByName("q4_k"), Encoding::kQ4_K);
+  EXPECT_EQ(format::EncodingByName("pq2_0"), Encoding::kPq2_0);
+  EXPECT_EQ(format::BlockBytes(Encoding::kQ2_0), 18U);
+  EXPECT_EQ(format::BlockBytes(Encoding::kPq2_0), 34U);
   EXPECT_EQ(format::Info(Encoding::kNvfp4).ggml->block_elements, 64U);
   EXPECT_EQ(format::Info(Encoding::kNvfp4).block_elements, 16U);
   for (std::size_t i = 0; i < format::Layouts().size(); ++i) {
@@ -208,6 +213,11 @@ TEST(FormatTest, DenseAndGgmlBlocksSizeAsTheirElementsAndBlocks) {
   const auto q8 = Parts(Matrix(Encoding::kQ8_0, Layout::kGgmlBlocks, 640, 3));
   EXPECT_EQ(q8[0].bytes, 3U * 20 * 34);
   EXPECT_EQ(q8[0].readable, (3U * 20 * 34) + (12U * 34));
+  // PQ2_0, K = 640: 5 blocks of 34 bytes per row, executed via decode.* at
+  // source size with no GGML over-read padding.
+  const auto pq2 = Parts(Matrix(Encoding::kPq2_0, Layout::kGgmlBlocks, 640, 3));
+  EXPECT_EQ(pq2[0].bytes, 3U * 5 * 34);
+  EXPECT_EQ(pq2[0].readable, 3U * 5 * 34);
   // GGML's NVFP4 blocks: 64 values in 36 bytes, the same over-read rule.
   const auto nv = Parts(Matrix(Encoding::kNvfp4, Layout::kGgmlNvfp4Blocks, 640, 2560));
   EXPECT_EQ(nv[0].bytes, 2560U * 10 * 36);

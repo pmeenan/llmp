@@ -514,6 +514,22 @@ std::chrono::milliseconds DefaultHang(std::chrono::milliseconds stall);
 // I/O thread goes on serving every other connection meanwhile.
 inline constexpr std::size_t kParseOffThreadBytes = std::size_t{64} << 10U;
 
+enum class Route : std::uint8_t {
+  kChat = 0,
+  kChatImage,
+  kCompletion,
+  kMessages,
+  kCountTokens,
+  kSystemOne,
+  kImageGeneration,
+  kImageEdit,
+  kSdTxt2Img,
+  kSdImg2Img,
+  kAudioSpeech,
+  kAudioTranscription,
+  kVideoJob,
+};
+
 class Server {
  public:
   Server(Backend& backend, ServerOptions options);
@@ -560,23 +576,14 @@ class Server {
  private:
   struct Pending {
     std::shared_ptr<Channel> channel;
+    Route route = Route::kChat;
     ChatRequest request;
     std::optional<CompletionRequest> literal;
     std::optional<SystemOneRequest> systemone;
     std::optional<ImageGenerationRequest> image_gen;
     std::optional<AudioSpeechRequest> audio_speech;
     std::optional<AudioTranscriptionRequest> audio_transcription;
-    std::optional<VideoJobRequest> video_job;
     std::string video_job_id;
-    bool messages_route = false;
-    bool count_tokens_route = false;
-    bool systemone_route = false;
-    bool image_gen_route = false;
-    bool audio_speech_route = false;
-    bool sd_webui_route = false;
-    bool is_sd_img2img = false;
-    bool chat_image_route = false;
-    bool audio_transcription_route = false;
     MemoryCharge charge;  // the parsed request's bytes
     // A request that yielded its place: what its backend continues it from
     // and its response's progress (Stream).
@@ -660,6 +667,7 @@ class Server {
   // a 500 for any other failure), those whose clients left skipped.
   void AnswerReleasesLocked(std::span<const PendingRelease> releases,
                             const std::expected<ReleaseReport, std::string>& report);
+  void Respond(Pending& pending, int status, std::string_view content_type, std::string body);
   void Serve(Pending& pending, int wake_fd, const std::function<bool()>& on_wake);
   std::expected<void, std::string> ServeCooperative(Pending first, CooperativeBackend& cooperative,
                                                     int wake_fd,

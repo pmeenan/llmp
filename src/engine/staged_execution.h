@@ -172,7 +172,7 @@ class StagedExecution final : public PagedModel {
   // part way (AcknowledgeFence), so a frontend reads it here.
   std::optional<base::Sha256Digest> request_layout() const;
   Status FirstOutput(std::string& sha);
-  Status Finish(std::string& sha);
+  Status Finish(std::string& sha, std::function<bool()> should_continue = {});
   Status Abandon();
 
  private:
@@ -190,7 +190,8 @@ class StagedExecution final : public PagedModel {
   std::vector<std::shared_ptr<State>> transitions_;
   Status PrepareState(State& state);
   Status BindState(State& state);
-  Status RunThrough(std::size_t end, std::string& sha);
+  Status RunThrough(std::size_t end, std::string& sha,
+                    const std::function<bool()>& should_continue = {});
   // ReplaceGeometry's last part: `previous` retired and `candidate` (fully
   // prepared and bound) installed; resumed by AcknowledgeFence when the
   // retirement stopped part way.

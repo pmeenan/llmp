@@ -346,7 +346,7 @@ std::string Server::DefaultSdModel() const {
     return sd_model_checkpoint_;
   }
   for (const auto& m : models_) {
-    if (m.image || (!m.chat && m.name != "whisper")) {
+    if (m.image || (!m.chat && !m.audio && !m.speech && !m.transcription && !m.video)) {
       return m.name;
     }
   }

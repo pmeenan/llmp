@@ -7,7 +7,6 @@ This experiment report documents the design, implementation, and verification of
 
 ## Prospective Protocol Reference
 
-- **Protocol Path:** `/tmp/protocol-m35-setup-graph-reuse.md`
 - **Protocol SHA-256:** `6f079fc948a8bb1d2f8018046fab894c1681a1eb66fcae7259d6b2fd08ee9f39`
 
 ## Problem Statement & Architecture

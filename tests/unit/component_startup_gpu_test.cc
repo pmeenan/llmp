@@ -13,10 +13,22 @@
 #include "artifact_writer.h"
 #include "chat_tokenizer.h"
 #include "expected_error.h"
+#include "model/clef_pipeline.h"
 #include "runtime/component_build.h"
 #include "runtime/memory_guard.h"
+#include "runtime/service_backend.h"
 #include "runtime/serving.h"
 #include "spec/stored.h"
+
+namespace llmp::runtime {
+struct ServerTestAccess {
+  static engine::PagedNode& node(Server& s) { return s.node_; }
+  static std::vector<std::unique_ptr<Served>>& models(Server& s) { return s.models_; }
+  static Served*& resident(Server& s) { return s.resident_; }
+  static bool& started(Server& s) { return s.started_; }
+  static bool& torn_down(Server& s) { return s.torn_down_; }
+};
+}  // namespace llmp::runtime
 
 namespace {
 namespace rt = llmp::runtime;
@@ -357,6 +369,536 @@ TEST_F(ComponentStartupGpu, ChatRetryBeforeRunnerAdoptionPreservesTheLastSuccess
   EXPECT_TRUE(retried) << Failed(retried).value_or("");
   EXPECT_TRUE(model.has_paged());
   ASSERT_TRUE(node.TearDown({}));
+}
+
+namespace {
+
+class StubPagedModel final : public en::PagedModel {
+ public:
+  explicit StubPagedModel(std::uint32_t stream) : stream_(stream) {}
+  std::uint32_t stream() const override { return stream_; }
+  const llmp::catalog::Closure& fence_closure() const override { return closure_; }
+  std::vector<llmp::catalog::ExtentId> managed_extents() const override { return {}; }
+  en::Status Release() override { return {}; }
+
+ private:
+  std::uint32_t stream_ = 0;
+  llmp::catalog::Closure closure_{};
+};
+
+class StubImage final : public rt::Image {
+ public:
+  explicit StubImage(std::string name, std::uint32_t stream = 0) : paged_(stream) {
+    name_ = std::move(name);
+  }
+  en::PagedModel& paged() override { return paged_; }
+  bool has_paged() const override { return true; }
+  rt::Status Setup() override { return {}; }
+  std::uint64_t activations_needed() const override { return 0; }
+  std::uint64_t pool_needed() const override { return 0; }
+  rt::Status Register() override { return {}; }
+  rt::Status Bind() override { return {}; }
+  std::vector<llmp::catalog::ExtentId> weights() const override { return {}; }
+  const llmp::catalog::Closure& everything() const override { return paged_.fence_closure(); }
+  std::uint64_t weight_read_bytes() const override { return 4096; }
+
+  rt::Status PrepareRequest(const rt::ImageInput& input) override {
+    last_seed = input.seed;
+    last_width = input.width;
+    last_height = input.height;
+    last_steps = input.steps;
+    last_output = input.output;
+    return {};
+  }
+  rt::Status FirstOutput(std::string& sha) override {
+    ++first_output_calls;
+    sha = "first-output-sha";
+    return {};
+  }
+  rt::Status Finish(std::string& sha) override { return Finish(sha, {}); }
+  rt::Status Finish(std::string& sha, std::function<bool()> should_continue) override {
+    const std::uint32_t stages = (last_steps > 1 ? last_steps - 1 : 1) + 1;
+    for (std::uint32_t s = 0; s < stages; ++s) {
+      if (should_continue && !should_continue()) {
+        (void)Abandon();
+        return std::unexpected("cancelled");
+      }
+      ++completed_finish_stages;
+    }
+    ++finish_calls;
+    sha = "finish-output-sha";
+    std::error_code ec;
+    fs::create_directories(last_output, ec);
+    const std::size_t bytes =
+        static_cast<std::size_t>(last_width ? last_width : 16) * (last_height ? last_height : 16) * 4;
+    std::vector<char> rgba(bytes, '\x7f');
+    std::ofstream out(last_output / "image.rgba8", std::ios::binary);
+    out.write(rgba.data(), static_cast<std::streamsize>(rgba.size()));
+    return {};
+  }
+  rt::Status Abandon() override {
+    ++abandon_calls;
+    return {};
+  }
+
+  std::optional<std::uint64_t> last_seed{};
+  std::uint32_t last_width = 0;
+  std::uint32_t last_height = 0;
+  std::uint32_t last_steps = 0;
+  fs::path last_output{};
+  std::uint32_t first_output_calls = 0;
+  std::uint32_t finish_calls = 0;
+  std::uint32_t completed_finish_stages = 0;
+  std::uint32_t abandon_calls = 0;
+
+ private:
+  StubPagedModel paged_;
+};
+
+class StubLlmServed final : public rt::Served {
+ public:
+  explicit StubLlmServed(std::string name, std::uint32_t stream = 0) : paged_(stream) {
+    name_ = std::move(name);
+  }
+  bool llm() const override { return false; }
+  en::PagedModel& paged() override { return paged_; }
+  bool has_paged() const override { return true; }
+  rt::Status Setup() override { return {}; }
+  std::uint64_t activations_needed() const override { return 0; }
+  std::uint64_t pool_needed() const override { return 0; }
+  rt::Status Register() override { return {}; }
+  rt::Status Bind() override { return {}; }
+  std::vector<llmp::catalog::ExtentId> weights() const override { return {}; }
+  const llmp::catalog::Closure& everything() const override { return paged_.fence_closure(); }
+  std::uint64_t weight_read_bytes() const override { return 4096; }
+
+ private:
+  StubPagedModel paged_;
+};
+
+class RecordingImageExchange final : public rt::api::Exchange {
+ public:
+  std::uint32_t cancel_on_decode_call = 0;
+  std::uint32_t admit_calls = 0;
+  std::uint32_t prefill_calls = 0;
+  std::uint32_t decode_calls = 0;
+  std::uint64_t last_decode_units = 0;
+
+  bool Admit(const Admission&) override {
+    ++admit_calls;
+    return true;
+  }
+  bool Next(rt::Phase phase, std::uint64_t units) override {
+    if (phase == rt::Phase::kPrefill) {
+      ++prefill_calls;
+      return true;
+    }
+    if (phase == rt::Phase::kDecode) {
+      ++decode_calls;
+      last_decode_units = units;
+      return !(cancel_on_decode_call > 0 && decode_calls >= cancel_on_decode_call);
+    }
+    return true;
+  }
+  bool Reasoning(std::string_view) override { return true; }
+  bool Content(std::string_view) override { return true; }
+  bool Continue() override {
+    return !(cancel_on_decode_call > 0 && decode_calls >= cancel_on_decode_call);
+  }
+};
+
+}  // namespace
+
+TEST_F(ComponentStartupGpu, NodeBackendGenerateImagesValidatesControlsSeedsAndExchangeAbandon) {
+  llmp::config::NodeConfig cfg;
+  cfg.storage.spill = store;
+  llmp::config::RuntimeRoles roles;
+  roles.installed = store;
+  roles.spill = store;
+  roles.state = store;
+  rt::ServingOptions serving_opts;
+  rt::Server server(cfg, roles, serving_opts, stderr);
+
+  auto& node = rt::ServerTestAccess::node(server);
+  ASSERT_TRUE(node.Open());
+  const auto fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
+  node.SetHostFloor(0);
+  ASSERT_TRUE(node.Start(llmp::base::Bytes(fixed + 8 * en::kPagedExtent)));
+  node.Run();
+  rt::ServerTestAccess::started(server) = true;
+
+  auto stub_image = std::make_unique<StubImage>("test-image", 0);
+  StubImage* image_ptr = stub_image.get();
+  rt::ServerTestAccess::models(server).push_back(std::move(stub_image));
+  rt::ServerTestAccess::resident(server) = image_ptr;
+
+  auto memory = std::make_shared<rt::RequestMemory>(16ULL << 20U, 16ULL << 20U);
+  rt::service_detail::NodeBackend backend(server, cfg, memory, stderr);
+
+  // 1. Non-empty negative_prompt is refused with 400 unsupported_negative_prompt
+  {
+    rt::api::ImageGenerationRequest req;
+    req.model = "test-image";
+    req.prompt = "a mountain";
+    req.negative_prompt = "clouds";
+    req.adjusted_width = 16;
+    req.adjusted_height = 16;
+    req.num_inference_steps = 4;
+    RecordingImageExchange ex;
+    auto res = backend.GenerateImages(req, ex);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status, 400);
+    EXPECT_EQ(res.error().code, "unsupported_negative_prompt");
+  }
+
+  // 2. Explicit non-unit guidance_scale is refused with 400 unsupported_guidance_scale
+  {
+    rt::api::ImageGenerationRequest req;
+    req.model = "test-image";
+    req.prompt = "a mountain";
+    req.guidance_scale = 7.5f;
+    req.has_guidance_scale = true;
+    req.adjusted_width = 16;
+    req.adjusted_height = 16;
+    req.num_inference_steps = 4;
+    RecordingImageExchange ex;
+    auto res = backend.GenerateImages(req, ex);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status, 400);
+    EXPECT_EQ(res.error().code, "unsupported_guidance_scale");
+  }
+
+  // 3. Valid seeded request forwards seed and reports per-step prefill + decode progress to Exchange
+  {
+    rt::api::ImageGenerationRequest req;
+    req.model = "test-image";
+    req.prompt = "a mountain";
+    req.seed = 987654321ULL;
+    req.guidance_scale = 1.0f;
+    req.has_guidance_scale = true;
+    req.adjusted_width = 16;
+    req.adjusted_height = 16;
+    req.num_inference_steps = 4;
+    RecordingImageExchange ex;
+    auto res = backend.GenerateImages(req, ex);
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_TRUE(image_ptr->last_seed.has_value());
+    EXPECT_EQ(*image_ptr->last_seed, 987654321ULL);
+    EXPECT_EQ(ex.admit_calls, 1U);
+    EXPECT_EQ(ex.prefill_calls, 1U);
+    EXPECT_EQ(ex.decode_calls, 4U);
+    EXPECT_EQ(ex.last_decode_units, 1U);
+    EXPECT_EQ(image_ptr->first_output_calls, 1U);
+    EXPECT_EQ(image_ptr->completed_finish_stages, 4U);
+    EXPECT_EQ(image_ptr->finish_calls, 1U);
+    EXPECT_EQ(image_ptr->abandon_calls, 0U);
+    EXPECT_FALSE(res->b64_images.empty());
+    EXPECT_FALSE(res->b64_images[0].empty());
+  }
+
+  // 4. Cancellation after a later denoising step inside Finish() aborts remaining steps and VAE decode
+  {
+    rt::api::ImageGenerationRequest req;
+    req.model = "test-image";
+    req.prompt = "a mountain";
+    req.adjusted_width = 16;
+    req.adjusted_height = 16;
+    req.num_inference_steps = 4;
+    RecordingImageExchange ex;
+    ex.cancel_on_decode_call = 2;  // allow 1st Finish step, cancel before 2nd Finish step
+    auto res = backend.GenerateImages(req, ex);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status, 499);
+    EXPECT_EQ(res.error().code, "cancelled");
+    EXPECT_EQ(ex.decode_calls, 2U);
+    EXPECT_EQ(image_ptr->first_output_calls, 2U);
+    EXPECT_EQ(image_ptr->completed_finish_stages, 5U);  // 4 from test 3 + 1 before cancel
+    EXPECT_EQ(image_ptr->abandon_calls, 1U);
+    EXPECT_EQ(image_ptr->finish_calls, 1U);
+  }
+
+  rt::ServerTestAccess::models(server).clear();
+  rt::ServerTestAccess::resident(server) = nullptr;
+  rt::ServerTestAccess::torn_down(server) = true;
+  ASSERT_TRUE(node.TearDown({}));
+}
+
+TEST_F(ComponentStartupGpu, NodeBackendDecideChargesClefEvaluationWorkspaceBytes) {
+  ASSERT_TRUE(plan.spec);
+  auto spec = sp::FromJson(*plan.spec);
+  ASSERT_TRUE(spec);
+  spec->stages[0].context = 1024;
+  spec->stages[0].heads.output->params = {{"rows", std::int64_t{261}}};
+  spec->stages[0].embedding->weights[0].tensor = "head";
+  sp::Canonicalize(*spec);
+  plan.spec = sp::ToJson(*spec);
+  settings.context.value = 1024;
+  plan.groups[0].resources[0].aliases.clear();
+  plan.groups[0].resources.push_back({.name = "head",
+                                      .format = {.encoding = llmp::format::Encoding::kF32,
+                                                 .layout = llmp::format::Layout::kDense,
+                                                 .shape = {.ne = {32, 261, 1, 1}, .rank = 2}}});
+  plan.meta = {{"tokenizer.model", llmp::test_support::chat_tokenizer::Model()},
+               {"tokenizer_config.json", R"({"bos_token":"<bos>","eos_token":"<eos>"})"}};
+  const auto path = llmp::test::Publish(store, llmp::test::Render(plan));
+  entry.artifact = path.filename().string();
+  entry.chat_template = store / "decide-template.jinja";
+  std::ofstream(*entry.chat_template) << "{{ messages[0].content }}";
+
+  llmp::config::NodeConfig cfg;
+  cfg.storage.spill = store;
+  llmp::config::RuntimeRoles roles;
+  roles.installed = store;
+  roles.spill = store;
+  roles.state = store;
+  rt::ServingOptions serving_opts;
+  rt::Server server(cfg, roles, serving_opts, stderr);
+
+  auto& node = rt::ServerTestAccess::node(server);
+  ASSERT_TRUE(node.Open());
+  rt::ComponentBuildOptions build_opts;
+  build_opts.automatic_startup_cap = std::uint64_t{32} << 30U;
+  build_opts.shared_compiler = std::make_shared<en::SharedCompilerAllowance>();
+  auto factory = rt::ComponentLlmBuild(node, store, entry, 0, std::move(build_opts));
+  auto model = std::make_unique<rt::Llm>(node, entry, settings, roles, 0, factory);
+  ASSERT_TRUE(model->Setup()) << Failed(model->Setup()).value_or("");
+
+  rt::Llm::ClefDecisionHead clef_head;
+  clef_head.config.hidden_size = 8;
+  clef_head.config.width = 8;
+  clef_head.config.routing_layers = 1;
+  clef_head.config.layers = 1;
+  clef_head.config.heads = 2;
+  clef_head.config.feedforward = 16;
+  clef_head.vocab_size = 261;
+  clef_head.output_embedding_table.assign(261 * 8, 0.1f);
+  clef_head.weights.hidden_norm_weight.assign(8, 1.0f);
+  clef_head.weights.hidden_norm_bias.assign(8, 0.0f);
+  clef_head.weights.memory_projection_weight.assign(8 * 8, 0.1f);
+  clef_head.weights.question_projection_weight.assign(8 * 8, 0.1f);
+  clef_head.weights.option_question_projection_weight.assign(8 * 8, 0.1f);
+  clef_head.weights.global_projection_weight.assign(8 * 8, 0.1f);
+  clef_head.weights.option_context_projection_weight.assign(8 * 8, 0.1f);
+  clef_head.weights.option_lexical_projection_weight.assign(8 * 8, 0.1f);
+  clef_head.weights.type_embedding_weight.assign(3 * 8, 0.05f);
+  clef_head.weights.evidence_layers.resize(1);
+  clef_head.weights.evidence_layers[0].query_norm_weight.assign(8, 1.0f);
+  clef_head.weights.evidence_layers[0].query_norm_bias.assign(8, 0.0f);
+  clef_head.weights.evidence_layers[0].memory_norm_weight.assign(8, 1.0f);
+  clef_head.weights.evidence_layers[0].memory_norm_bias.assign(8, 0.0f);
+  clef_head.weights.evidence_layers[0].attention_in_proj_weight.assign(24 * 8, 0.05f);
+  clef_head.weights.evidence_layers[0].attention_in_proj_bias.assign(24, 0.0f);
+  clef_head.weights.evidence_layers[0].attention_out_proj_weight.assign(8 * 8, 0.05f);
+  clef_head.weights.evidence_layers[0].attention_out_proj_bias.assign(8, 0.0f);
+  clef_head.weights.evidence_layers[0].feedforward_norm_weight.assign(8, 1.0f);
+  clef_head.weights.evidence_layers[0].feedforward_norm_bias.assign(8, 0.0f);
+  clef_head.weights.evidence_layers[0].feedforward_0_weight.assign(16 * 8, 0.05f);
+  clef_head.weights.evidence_layers[0].feedforward_0_bias.assign(16, 0.0f);
+  clef_head.weights.evidence_layers[0].feedforward_3_weight.assign(8 * 16, 0.05f);
+  clef_head.weights.evidence_layers[0].feedforward_3_bias.assign(8, 0.0f);
+  clef_head.weights.option_summary_norm_weight.assign(8, 1.0f);
+  clef_head.weights.option_summary_norm_bias.assign(8, 0.0f);
+  clef_head.weights.layers.resize(1);
+  clef_head.weights.layers[0].norm1_weight.assign(8, 1.0f);
+  clef_head.weights.layers[0].norm1_bias.assign(8, 0.0f);
+  clef_head.weights.layers[0].self_attn_in_proj_weight.assign(24 * 8, 0.05f);
+  clef_head.weights.layers[0].self_attn_in_proj_bias.assign(24, 0.0f);
+  clef_head.weights.layers[0].self_attn_out_proj_weight.assign(8 * 8, 0.05f);
+  clef_head.weights.layers[0].self_attn_out_proj_bias.assign(8, 0.0f);
+  clef_head.weights.layers[0].norm2_weight.assign(8, 1.0f);
+  clef_head.weights.layers[0].norm2_bias.assign(8, 0.0f);
+  clef_head.weights.layers[0].multihead_attn_in_proj_weight.assign(24 * 8, 0.05f);
+  clef_head.weights.layers[0].multihead_attn_in_proj_bias.assign(24, 0.0f);
+  clef_head.weights.layers[0].multihead_attn_out_proj_weight.assign(8 * 8, 0.05f);
+  clef_head.weights.layers[0].multihead_attn_out_proj_bias.assign(8, 0.0f);
+  clef_head.weights.layers[0].norm3_weight.assign(8, 1.0f);
+  clef_head.weights.layers[0].norm3_bias.assign(8, 0.0f);
+  clef_head.weights.layers[0].linear1_weight.assign(16 * 8, 0.05f);
+  clef_head.weights.layers[0].linear1_bias.assign(16, 0.0f);
+  clef_head.weights.layers[0].linear2_weight.assign(8 * 16, 0.05f);
+  clef_head.weights.layers[0].linear2_bias.assign(8, 0.0f);
+  clef_head.weights.field_norm_weight.assign(8, 1.0f);
+  clef_head.weights.field_norm_bias.assign(8, 0.0f);
+  clef_head.weights.option_norm_weight.assign(8, 1.0f);
+  clef_head.weights.option_norm_bias.assign(8, 0.0f);
+  clef_head.weights.residual_scorer_0_weight.assign(8 * 32, 0.05f);
+  clef_head.weights.residual_scorer_0_bias.assign(8, 0.0f);
+  clef_head.weights.residual_scorer_3_weight.assign(8, 0.1f);
+  clef_head.weights.residual_scorer_3_bias.assign(1, 0.0f);
+  clef_head.weights.prior_logit_scale = 0.0f;
+  clef_head.weights.joint_logit_scale = 0.0f;
+  clef_head.weights.residual_gate = 0.5f;
+  clef_head.extract_hidden_states =
+      [](std::span<const std::int32_t> tokens) -> std::expected<std::vector<float>, std::string> {
+    return std::vector<float>(tokens.size() * 8, 0.25f);
+  };
+  model->SetClefDecisionHead(std::move(clef_head));
+
+  const auto fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
+  node.SetHostFloor(0);
+  ASSERT_TRUE(
+      node.MapWorkspace(model->activations_needed(), std::max(model->pool_needed(), en::kPagedExtent)));
+  ASSERT_TRUE(node.Start(llmp::base::Bytes(fixed + 32 * en::kPagedExtent)));
+  ASSERT_TRUE(model->Register());
+  ASSERT_TRUE(model->Bind());
+  node.Run();
+  rt::Llm* llm_ptr = model.get();
+  rt::ServerTestAccess::models(server).push_back(std::move(model));
+  rt::ServerTestAccess::resident(server) = llm_ptr;
+  rt::ServerTestAccess::started(server) = true;
+
+  rt::api::SystemOneRequest req;
+  req.model = entry.name;
+  req.state = "a";
+  rt::api::SystemOneQuestion q1;
+  q1.id = "q1";
+  q1.type = rt::api::SystemOneQuestionType::kNoul;
+  q1.prompt = "a";
+  req.questions = {q1};
+
+  // 1. Sufficient RequestMemory succeeds end-to-end
+  {
+    auto funded = std::make_shared<rt::RequestMemory>(1ULL << 20U, 1ULL << 20U);
+    rt::service_detail::NodeBackend backend(server, cfg, funded, stderr);
+    RecordingImageExchange ex;
+    auto res = backend.Decide(req, ex);
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_EQ(res->answers.size(), 1U);
+    EXPECT_EQ(funded->used(), 0U);
+  }
+
+  // 2. Underfunded preparation memory is refused before Clef question/prompt encoding
+  {
+    auto underfunded_prep = std::make_shared<rt::RequestMemory>(512, 512);
+    rt::service_detail::NodeBackend backend(server, cfg, underfunded_prep, stderr);
+    RecordingImageExchange ex;
+    auto res = backend.Decide(req, ex);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status, 413);
+    EXPECT_EQ(res.error().code, "request_too_large");
+    EXPECT_NE(res.error().message.find("decision prompt preparation"), std::string::npos)
+        << res.error().message;
+    EXPECT_EQ(underfunded_prep->used(), 0U);
+  }
+
+  // 3. Enough for preparation + PromptTokens::Hold + hidden_bytes (~20 KiB), but less than
+  // hidden_bytes + ClefEvaluationWorkspaceBytes (~70 KiB): refused at workspace admission!
+  {
+    auto underfunded_ws = std::make_shared<rt::RequestMemory>(32768, 32768);
+    rt::service_detail::NodeBackend backend(server, cfg, underfunded_ws, stderr);
+    RecordingImageExchange ex;
+    auto res = backend.Decide(req, ex);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status, 413);
+    EXPECT_EQ(res.error().code, "request_too_large");
+    EXPECT_NE(res.error().message.find("decision hidden states and evaluation workspace"),
+              std::string::npos)
+        << res.error().message;
+    EXPECT_EQ(underfunded_ws->used(), 0U);
+  }
+
+  // 4. Schema or state exceeding usable_ctx returns 400 context_length_exceeded and releases memory
+  {
+    auto funded = std::make_shared<rt::RequestMemory>(1ULL << 20U, 1ULL << 20U);
+    rt::service_detail::NodeBackend backend(server, cfg, funded, stderr);
+    RecordingImageExchange ex;
+    rt::api::SystemOneRequest long_req = req;
+    long_req.state = std::string(2048, 'a');
+    auto res = backend.Decide(long_req, ex);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status, 400);
+    EXPECT_EQ(res.error().code, "context_length_exceeded");
+    EXPECT_EQ(funded->used(), 0U);
+  }
+
+  // 5. Large instruction (~400 tokens + ~575 system/schema tokens = ~975 of 1023 usable context)
+  //    succeeds end-to-end and releases all memory cleanly without reallocation overflow
+  {
+    auto funded = std::make_shared<rt::RequestMemory>(1ULL << 20U, 1ULL << 20U);
+    rt::service_detail::NodeBackend backend(server, cfg, funded, stderr);
+    RecordingImageExchange ex;
+    rt::api::SystemOneRequest large_instr_req = req;
+    large_instr_req.questions[0].prompt = std::string(400, 'a');
+    auto res = backend.Decide(large_instr_req, ex);
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_EQ(res->answers.size(), 1U);
+    EXPECT_EQ(funded->used(), 0U);
+  }
+
+  // 6. Large question ID with empty prompt/instructions accounts for all simultaneous ID copies
+  //    (spec.question_id, encoded_questions.question_id, fallback instruction, and field_hdr):
+  //    a 16 KiB ID exceeds a 32 KiB RequestMemory at preparation admission before allocation
+  {
+    auto underfunded_id = std::make_shared<rt::RequestMemory>(32768, 32768);
+    rt::service_detail::NodeBackend backend(server, cfg, underfunded_id, stderr);
+    RecordingImageExchange ex;
+    rt::api::SystemOneRequest large_id_req = req;
+    large_id_req.questions[0].id = std::string(16384, 'q');
+    large_id_req.questions[0].prompt.clear();
+    large_id_req.questions[0].instructions.reset();
+    auto res = backend.Decide(large_id_req, ex);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status, 413);
+    EXPECT_EQ(res.error().code, "request_too_large");
+    EXPECT_NE(res.error().message.find("decision prompt preparation"), std::string::npos)
+        << res.error().message;
+    EXPECT_EQ(underfunded_id->used(), 0U);
+  }
+
+  // 7. Quote/backslash-heavy kChoice options format into a single pre-reserved JSON buffer
+  //    bounded by 4 * opt.size() + 128 temporary bytes (plus 3 * opt.size() persistent bytes):
+  //    (a) a 4 KiB quote/backslash option exceeds a 32 KiB RequestMemory at preparation admission,
+  //    (b) succeeds through preparation under the 4N allowance before failing context length, and
+  //    (c) a quote/backslash-heavy option fitting within context succeeds end-to-end.
+  {
+    std::string heavy_4k;
+    heavy_4k.reserve(4096);
+    for (std::size_t i = 0; i < 2048; ++i) {
+      heavy_4k += "\"\\";
+    }
+    rt::api::SystemOneRequest heavy_opt_req = req;
+    heavy_opt_req.questions[0].type = rt::api::SystemOneQuestionType::kChoice;
+    heavy_opt_req.questions[0].options = {heavy_4k, "ok"};
+
+    auto underfunded_opt = std::make_shared<rt::RequestMemory>(32768, 32768);
+    rt::service_detail::NodeBackend backend_under(server, cfg, underfunded_opt, stderr);
+    RecordingImageExchange ex_under;
+    auto res_under = backend_under.Decide(heavy_opt_req, ex_under);
+    ASSERT_FALSE(res_under.has_value());
+    EXPECT_EQ(res_under.error().status, 413);
+    EXPECT_EQ(res_under.error().code, "request_too_large");
+    EXPECT_NE(res_under.error().message.find("decision prompt preparation"), std::string::npos)
+        << res_under.error().message;
+    EXPECT_EQ(underfunded_opt->used(), 0U);
+
+    auto funded_ctx = std::make_shared<rt::RequestMemory>(4ULL << 20U, 4ULL << 20U);
+    rt::service_detail::NodeBackend backend_ctx(server, cfg, funded_ctx, stderr);
+    RecordingImageExchange ex_ctx;
+    auto res_ctx = backend_ctx.Decide(heavy_opt_req, ex_ctx);
+    ASSERT_FALSE(res_ctx.has_value());
+    EXPECT_EQ(res_ctx.error().status, 400);
+    EXPECT_EQ(res_ctx.error().code, "context_length_exceeded");
+    EXPECT_EQ(funded_ctx->used(), 0U);
+
+    std::string heavy_short;
+    heavy_short.reserve(64);
+    for (std::size_t i = 0; i < 32; ++i) {
+      heavy_short += "\"\\";
+    }
+    rt::api::SystemOneRequest short_heavy_req = req;
+    short_heavy_req.questions[0].type = rt::api::SystemOneQuestionType::kChoice;
+    short_heavy_req.questions[0].options = {heavy_short, "plain"};
+    auto res_ok = backend_ctx.Decide(short_heavy_req, ex_ctx);
+    ASSERT_TRUE(res_ok.has_value()) << res_ok.error().message;
+    EXPECT_EQ(res_ok->answers.size(), 1U);
+    EXPECT_EQ(funded_ctx->used(), 0U);
+  }
+
+  en::PagedModel* paged_model = &llm_ptr->paged();
+  rt::ServerTestAccess::resident(server) = nullptr;
+  rt::ServerTestAccess::torn_down(server) = true;
+  ASSERT_TRUE(node.TearDown({&paged_model, 1}));
+  rt::ServerTestAccess::models(server).clear();
 }
 
 }  // namespace

@@ -1,0 +1,483 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <ctime>
+#include <expected>
+#include <format>
+#include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "base/check.h"
+#include "base/json.h"
+#include "runtime/api.h"
+
+namespace llmp::runtime::api {
+namespace {
+
+namespace json = base::json;
+using detail::Quoted;
+
+std::string_view FinishName(Finish finish) {
+  return finish == Finish::kStop ? "stop" : finish == Finish::kToolCalls ? "tool_calls" : "length";
+}
+
+std::string UsageJson(const Usage& u) {
+  return std::format(R"({{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{},)"
+                     R"("prompt_tokens_details":{{"cached_tokens":{}}}}})",
+                     u.prompt_tokens, u.completion_tokens,
+                     std::uint64_t{u.prompt_tokens} + std::uint64_t{u.completion_tokens},
+                     u.cached_tokens);
+}
+
+}  // namespace
+
+std::string ErrorJson(const Error& error) {
+  return std::format(R"({{"error":{{"message":{},"type":{},"param":{},"code":{}}}}})",
+                     Quoted(error.message), Quoted(error.type),
+                     error.param.empty() ? "null" : Quoted(error.param),
+                     error.code.empty() ? "null" : Quoted(error.code));
+}
+
+std::optional<std::size_t> CompletionJsonBytes(std::string_view id, std::string_view model,
+                                               std::string_view content,
+                                               std::optional<std::string_view> reasoning,
+                                               std::span<const chat::ToolUsePart> calls,
+                                               std::span<const std::string> images) {
+  // Fixed keys, punctuation, bounded-width integer formatting and its temporary
+  // usage string. The variable payload is counted with its actual escaping.
+  std::size_t bytes = 1024;
+  const auto quoted = [&](std::string_view value) {
+    if (__builtin_add_overflow(bytes, std::size_t{2}, &bytes)) return false;
+    for (const char ch : value) {
+      const auto c = static_cast<unsigned char>(ch);
+      const std::size_t width =
+          c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c == '\b' || c == '\f' ? 2
+          : c < 0x20                                                                             ? 6
+                     : 1;
+      if (__builtin_add_overflow(bytes, width, &bytes)) return false;
+    }
+    return true;
+  };
+  if (!quoted(id) || !quoted(model) || !quoted(content) || (reasoning && !quoted(*reasoning)))
+    return std::nullopt;
+  for (const auto& call : calls) {
+    if (__builtin_add_overflow(bytes, std::size_t{128}, &bytes) || !quoted(call.id) ||
+        !quoted(call.name) || !quoted(call.input_json))
+      return std::nullopt;
+  }
+  for (const auto& img : images) {
+    if (__builtin_add_overflow(bytes, std::size_t{128}, &bytes) || !quoted(img))
+      return std::nullopt;
+  }
+  return bytes;
+}
+
+std::string CompletionJson(std::string_view id, std::int64_t created, std::string_view model,
+                           std::string_view content, std::optional<std::string_view> reasoning,
+                           Finish finish, const Usage& usage,
+                           std::span<const chat::ToolUsePart> calls,
+                           std::span<const std::string> images) {
+  const auto bound = CompletionJsonBytes(id, model, content, reasoning, calls, images);
+  base::Check(bound.has_value(), "completion serialization exceeds addressable storage");
+  std::string out;
+  out.reserve(*bound);
+  out = "{\"id\":";
+  json::AppendQuoted(id, out);
+  out += std::format(",\"object\":\"chat.completion\",\"created\":{},\"model\":", created);
+  json::AppendQuoted(model, out);
+  out += ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":";
+  // A reply of tool calls alone has no content (null, as OpenAI sends it);
+  // the fixed allowance in CompletionJsonBytes covers the two extra bytes.
+  if (content.empty() && !calls.empty())
+    out += "null";
+  else
+    json::AppendQuoted(content, out);
+  if (reasoning) {
+    out += ",\"reasoning\":";
+    json::AppendQuoted(*reasoning, out);
+  }
+  if (!calls.empty()) {
+    out += ",\"tool_calls\":[";
+    for (std::size_t i = 0; i < calls.size(); ++i) {
+      if (i != 0) out += ',';
+      out += "{\"id\":";
+      json::AppendQuoted(calls[i].id, out);
+      out += ",\"type\":\"function\",\"function\":{\"name\":";
+      json::AppendQuoted(calls[i].name, out);
+      out += ",\"arguments\":";
+      json::AppendQuoted(calls[i].input_json, out);
+      out += "}}";
+    }
+    out += ']';
+  }
+  if (!images.empty()) {
+    out += ",\"images\":[";
+    for (std::size_t i = 0; i < images.size(); ++i) {
+      if (i != 0) out += ',';
+      out += "{\"type\":\"image_url\",\"image_url\":{\"url\":";
+      json::AppendQuoted(images[i], out);
+      out += "}}";
+    }
+    out += ']';
+  }
+  out += "},\"logprobs\":null,\"finish_reason\":\"";
+  out += FinishName(finish);
+  out += "\"}],\"usage\":";
+  out += UsageJson(usage);
+  out += '}';
+  base::Check(out.size() <= *bound, "completion serialization exceeded its paid bound");
+  return out;
+}
+
+std::optional<std::size_t> MessageJsonBytes(std::string_view id, std::string_view model,
+                                            std::string_view content,
+                                            std::span<const chat::ToolUsePart> calls,
+                                            std::optional<std::string_view> reasoning,
+                                            std::optional<std::string_view> stop_sequence) {
+  std::size_t bytes = 1024;
+  const auto quoted = [&](std::string_view value) {
+    if (__builtin_add_overflow(bytes, std::size_t{2}, &bytes)) return false;
+    for (const char ch : value) {
+      const auto c = static_cast<unsigned char>(ch);
+      const std::size_t width =
+          c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c == '\b' || c == '\f' ? 2
+          : c < 0x20                                                                             ? 6
+                     : 1;
+      if (__builtin_add_overflow(bytes, width, &bytes)) return false;
+    }
+    return true;
+  };
+  if (!quoted(id) || !quoted(model) || !quoted(content) || (reasoning && !quoted(*reasoning)) ||
+      (stop_sequence && !quoted(*stop_sequence))) {
+    return std::nullopt;
+  }
+  for (const auto& call : calls) {
+    if (__builtin_add_overflow(bytes, std::size_t{128}, &bytes) || !quoted(call.id) ||
+        !quoted(call.name) || !quoted(call.input_json)) {
+      return std::nullopt;
+    }
+  }
+  return bytes;
+}
+
+std::string MessageJson(std::string_view id, std::string_view model, std::string_view content,
+                        Finish finish, const Usage& usage, std::span<const chat::ToolUsePart> calls,
+                        std::optional<std::string_view> reasoning,
+                        std::optional<std::string_view> stop_sequence) {
+  const auto bound = MessageJsonBytes(id, model, content, calls, reasoning, stop_sequence);
+  base::Check(bound.has_value(), "message serialization exceeds addressable storage");
+  std::string out;
+  out.reserve(*bound);
+  out = "{\"id\":";
+  json::AppendQuoted(id, out);
+  out += ",\"type\":\"message\",\"role\":\"assistant\",\"model\":";
+  json::AppendQuoted(model, out);
+  out += ",\"content\":[";
+  bool first_block = true;
+  if (reasoning && !reasoning->empty()) {
+    out += "{\"type\":\"thinking\",\"thinking\":";
+    json::AppendQuoted(*reasoning, out);
+    out += '}';
+    first_block = false;
+  }
+  if (!content.empty()) {
+    if (!first_block) out += ',';
+    out += "{\"type\":\"text\",\"text\":";
+    json::AppendQuoted(content, out);
+    out += '}';
+    first_block = false;
+  }
+  for (const auto& call : calls) {
+    if (!first_block) out += ',';
+    first_block = false;
+    out += "{\"type\":\"tool_use\",\"id\":";
+    json::AppendQuoted(call.id, out);
+    out += ",\"name\":";
+    json::AppendQuoted(call.name, out);
+    out += ",\"input\":";
+    if (call.input_json.empty()) {
+      out += "{}";
+    } else {
+      out += call.input_json;
+    }
+    out += '}';
+  }
+  out += "],\"stop_reason\":";
+  const std::string_view reason = (finish == Finish::kToolCalls || !calls.empty()) ? "tool_use"
+                                  : finish == Finish::kLength                      ? "max_tokens"
+                                  : (finish == Finish::kStopSequence || stop_sequence.has_value())
+                                      ? "stop_sequence"
+                                      : "end_turn";
+  json::AppendQuoted(reason, out);
+  out += ",\"stop_sequence\":";
+  if (stop_sequence.has_value()) {
+    json::AppendQuoted(*stop_sequence, out);
+  } else {
+    out += "null";
+  }
+  out += ",\"usage\":";
+  const std::uint64_t prompt_tokens = usage.prompt_tokens;
+  const std::uint64_t cached_tokens = usage.cached_tokens;
+  const std::uint64_t input_tokens =
+      prompt_tokens >= cached_tokens ? prompt_tokens - cached_tokens : 0;
+  out += std::format(
+      R"({{"input_tokens":{},"cache_creation_input_tokens":0,"cache_read_input_tokens":{},"output_tokens":{}}})",
+      input_tokens, cached_tokens, usage.completion_tokens);
+  out += '}';
+  base::Check(out.size() <= *bound, "message serialization exceeded its paid bound");
+  return out;
+}
+
+std::expected<std::string, Error> LiteralCompletionJson(std::string_view id, std::int64_t created,
+                                                        const CompletionRequest& request,
+                                                        std::string_view content,
+                                                        const LiteralResult& result, Finish finish,
+                                                        const Usage& usage, std::size_t max_bytes) {
+  std::size_t allowance = 1024;
+  const auto charge = [&](std::size_t bytes) {
+    if (allowance > max_bytes || bytes > max_bytes - allowance) {
+      return false;
+    }
+    allowance += bytes;
+    return true;
+  };
+  const auto charge_text = [&](std::string_view text) {
+    return text.size() <= max_bytes / 6 && charge(6 * text.size());
+  };
+  // A row's top scores: those asked for, and the supplied token beside them.
+  const std::size_t most_top =
+      std::size_t{std::max(
+          {request.logprobs.value_or(0), request.prompt_logprobs.value_or(0), std::uint32_t{1}})} +
+      1;
+  const auto charge_rows = [&](std::span<const TokenLogprob> rows) {
+    for (const auto& row : rows) {
+      if (!charge(kScoreRowBytes) || !charge_text(row.token) || row.top.size() > most_top ||
+          (row.logprob && (!std::isfinite(*row.logprob) || *row.logprob > 0))) {
+        return false;
+      }
+      for (const auto& score : row.top) {
+        if (!charge(kTopScoreBytes) || !charge_text(score.token) || !std::isfinite(score.logprob) ||
+            score.logprob > 0 || score.rank == 0) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  if (!charge_text(content) || (request.echo && !charge_text(result.prompt_text)) ||
+      (request.logprobs && !charge_rows(result.logprobs)) ||
+      (request.prompt_logprobs && !charge_rows(result.prompt_logprobs))) {
+    return std::unexpected(Error{.status = 413,
+                                 .type = "invalid_request_error",
+                                 .message = "completion scores exceed the finite bounded response",
+                                 .param = "logprobs",
+                                 .code = "response_too_large"});
+  }
+  const auto arrays = [&](std::span<const TokenLogprob> rows) {
+    std::string tokens = "[";
+    std::string scores = "[";
+    std::string top = "[";
+    std::string offsets = "[";
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+      const auto& row = rows[i];
+      if (i != 0) {
+        tokens += ',';
+        scores += ',';
+        top += ',';
+        offsets += ',';
+      }
+      tokens += Quoted(row.token);
+      scores += row.logprob ? std::format("{:.17g}", *row.logprob) : "null";
+      offsets += std::to_string(row.text_offset);
+      if (!row.logprob) {
+        top += "null";
+      } else {
+        top += '{';
+        std::map<std::string, double> unique;
+        for (std::size_t j = 0; j < row.top.size(); ++j) {
+          const auto& score = row.top[j];
+          if (j >= *request.logprobs && score.id != row.id) {
+            continue;
+          }
+          const auto [at, inserted] = unique.try_emplace(score.token, score.logprob);
+          if (!inserted) {
+            at->second = std::max(at->second, score.logprob);
+          }
+        }
+        bool first = true;
+        for (const auto& [token, score] : unique) {
+          if (!first) {
+            top += ',';
+          }
+          first = false;
+          top += Quoted(token) + ':' + std::format("{:.17g}", score);
+        }
+        top += '}';
+      }
+    }
+    return "{\"tokens\":" + tokens + "],\"token_logprobs\":" + scores +
+           "],\"top_logprobs\":" + top + "],\"text_offset\":" + offsets + "]}";
+  };
+  std::string text = request.echo ? result.prompt_text : std::string();
+  text += content;
+  std::string prompt_scores;
+  if (request.prompt_logprobs) {
+    prompt_scores = ",\"prompt_logprobs\":[";
+    for (std::size_t i = 0; i < result.prompt_logprobs.size(); ++i) {
+      if (i != 0) {
+        prompt_scores += ',';
+      }
+      const auto& row = result.prompt_logprobs[i];
+      if (!row.logprob) {
+        prompt_scores += "null";
+      } else {
+        prompt_scores += '{';
+        bool first = true;
+        for (std::size_t j = 0; j < row.top.size(); ++j) {
+          const auto& score = row.top[j];
+          if (j >= *request.prompt_logprobs && score.id != row.id) {
+            continue;
+          }
+          if (!first) {
+            prompt_scores += ',';
+          }
+          first = false;
+          prompt_scores += std::format(R"({}:{{"logprob":{:.17g},"rank":{},"decoded_token":{}}})",
+                                       Quoted(std::to_string(score.id)), score.logprob, score.rank,
+                                       Quoted(score.token));
+        }
+        prompt_scores += '}';
+      }
+    }
+    prompt_scores += ']';
+  }
+  std::string body = std::format(
+      R"({{"id":{},"object":"text_completion","created":{},"model":{},"choices":[{{"index":0,"text":{},"logprobs":{},"finish_reason":"{}"{}}}],"usage":{}}})",
+      Quoted(id), created, Quoted(request.options.model), Quoted(text),
+      request.logprobs ? arrays(result.logprobs) : "null", FinishName(finish), prompt_scores,
+      UsageJson(usage));
+  if (body.size() > max_bytes) {
+    return std::unexpected(Error{.status = 413,
+                                 .type = "invalid_request_error",
+                                 .message = "completion exceeds the bounded response size",
+                                 .param = "logprobs",
+                                 .code = "response_too_large"});
+  }
+  return body;
+}
+
+std::string ChunkJson(std::string_view id, std::int64_t created, std::string_view model,
+                      Delta delta, std::string_view text, Finish finish) {
+  std::string body;
+  switch (delta) {
+    case Delta::kRole:
+      body = R"({"role":"assistant","content":""})";
+      break;
+    case Delta::kReasoning:
+      body = "{\"reasoning\":" + Quoted(text) + "}";
+      break;
+    case Delta::kContent:
+      body = "{\"content\":" + Quoted(text) + "}";
+      break;
+    case Delta::kFinish:
+      body = "{}";
+      break;
+  }
+  return std::format(
+      R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},"choices":[{{)"
+      R"("index":0,"delta":{},"logprobs":null,"finish_reason":{}}}]}})",
+      Quoted(id), created, Quoted(model), body,
+      delta == Delta::kFinish ? Quoted(FinishName(finish)) : std::string("null"));
+}
+
+std::string ImageChunkJson(std::string_view id, std::int64_t created, std::string_view model,
+                           std::span<const std::string> images) {
+  std::string images_json = "{\"images\":[";
+  for (std::size_t i = 0; i < images.size(); ++i) {
+    if (i != 0) images_json += ',';
+    images_json += "{\"type\":\"image_url\",\"image_url\":{\"url\":";
+    json::AppendQuoted(images[i], images_json);
+    images_json += "}}";
+  }
+  images_json += "]}";
+
+  return std::format(
+      R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},"choices":[{{)"
+      R"("index":0,"delta":{},"logprobs":null,"finish_reason":null}}]}})",
+      Quoted(id), created, Quoted(model), images_json);
+}
+
+std::string UsageChunkJson(std::string_view id, std::int64_t created, std::string_view model,
+                           const Usage& usage) {
+  return std::format(
+      R"({{"id":{},"object":"chat.completion.chunk","created":{},"model":{},"choices":[],)"
+      R"("usage":{}}})",
+      Quoted(id), created, Quoted(model), UsageJson(usage));
+}
+
+std::string ModelJson(const ModelInfo& model, std::int64_t created) {
+  return std::format(R"({{"id":{},"object":"model","created":{},"owned_by":"llmp"}})",
+                     Quoted(model.name), created);
+}
+
+std::string ModelsJson(const std::vector<ModelInfo>& models, std::int64_t created) {
+  std::string data;
+  for (const ModelInfo& m : models) {
+    data += (data.empty() ? "" : ",") + ModelJson(m, created);
+  }
+  return std::format(R"({{"object":"list","data":[{}]}})", data);
+}
+
+std::string AnthropicModelJson(const ModelInfo& model, std::int64_t created) {
+  std::time_t t = static_cast<std::time_t>(created);
+  std::tm tm{};
+  gmtime_r(&t, &tm);
+  char buf[32];
+  const std::size_t n = std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm);
+  const std::string_view rfc3339(buf, n);
+
+  std::string out;
+  out.reserve(256 + model.name.size() + model.display_name.size() + model.description.size());
+  out = "{\"id\":";
+  json::AppendQuoted(model.name, out);
+  out += ",\"type\":\"model\",\"display_name\":";
+  json::AppendQuoted(model.display_name.empty() ? model.name : model.display_name, out);
+  if (!model.description.empty()) {
+    out += ",\"description\":";
+    json::AppendQuoted(model.description, out);
+  }
+  out += ",\"created_at\":";
+  json::AppendQuoted(rfc3339, out);
+  out += '}';
+  return out;
+}
+
+std::string AnthropicModelsJson(const std::vector<ModelInfo>& models, std::int64_t created) {
+  std::string data = "[";
+  for (std::size_t i = 0; i < models.size(); ++i) {
+    if (i != 0) data += ',';
+    data += AnthropicModelJson(models[i], created);
+  }
+  data += ']';
+  std::string first_id = "null";
+  std::string last_id = "null";
+  if (!models.empty()) {
+    first_id.clear();
+    json::AppendQuoted(models.front().name, first_id);
+    last_id.clear();
+    json::AppendQuoted(models.back().name, last_id);
+  }
+  return std::format(R"({{"data":{},"has_more":false,"first_id":{},"last_id":{}}})", data, first_id,
+                     last_id);
+}
+
+}  // namespace llmp::runtime::api

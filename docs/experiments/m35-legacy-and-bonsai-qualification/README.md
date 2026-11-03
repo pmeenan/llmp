@@ -3,9 +3,7 @@
 
 # M3.5 Legacy-Tier & 1-Bit / 2-Bit Bonsai Model Qualification Report
 
-- **Prospective Protocol:** `/tmp/protocol-m35-legacy-and-bonsai-model-qualification.md`
 - **Protocol SHA-256:** `71142624b297f6c827ff298cd39e0a80c807fe48c71b8bce02b7dc5ca6becb28`
-- **Target Worktree:** `/home/pmeenan/src/llmp-iq1-packed`
 
 ## 1. Summary of Changes
 

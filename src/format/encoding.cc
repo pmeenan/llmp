@@ -103,7 +103,7 @@ constexpr std::array kEncodings = {
     Dense(Encoding::kF8E5M2, "f8_e5m2", 8, true),
     Dense(Encoding::kE8M0, "e8m0", 8, true),
     Ggml(Encoding::kQ1_0, "q1_0", 41, 128, 18),
-    Ggml(Encoding::kQ2_0, "q2_0", 42, 128, 34),
+    Ggml(Encoding::kQ2_0, "q2_0", 42, 64, 18),
     Ggml(Encoding::kQ4_0, "q4_0", 2, 32, 18),
     Ggml(Encoding::kQ4_1, "q4_1", 3, 32, 20),
     Ggml(Encoding::kQ5_0, "q5_0", 6, 32, 22),
@@ -179,6 +179,14 @@ constexpr std::array kEncodings = {
                  .floating = false,
                  .parts = kFp8ScaledParts,
                  .ggml = std::nullopt},
+    EncodingInfo{.id = Encoding::kPq2_0,
+                 .name = "pq2_0",
+                 .block_elements = 128,
+                 .element_bits = 0,
+                 .quantized = true,
+                 .floating = false,
+                 .parts = {},
+                 .ggml = std::nullopt},
 };
 
 constexpr bool InEnumOrder() {
@@ -187,7 +195,7 @@ constexpr bool InEnumOrder() {
       return false;
     }
   }
-  return kEncodings.back().id == Encoding::kFp8Scaled;
+  return kEncodings.back().id == Encoding::kPq2_0;
 }
 static_assert(InEnumOrder(), "the table lists every encoding in enum order");
 
@@ -315,7 +323,8 @@ bool IsValidCodebook(Codebook codebook) {
 std::optional<Codebook> CodebookOf(Encoding encoding, const EncodingParams& params) {
   if (static_cast<std::size_t>(encoding) >= kEncodings.size()) return std::nullopt;
   if (encoding == Encoding::kExl3Trellis) {
-    if (!IsValidCodebook(params.codebook) || params.k_bits < 1 || params.k_bits > 8)
+    if (!IsValidCodebook(params.codebook) || params.k_bits < 1 || params.k_bits > 8 ||
+        (params.half_bit && params.k_bits > 7))
       return std::nullopt;
     return params.codebook;
   }
@@ -373,6 +382,9 @@ bool EqualsIgnoreCase(std::string_view a, std::string_view b) {
 }  // namespace
 
 std::optional<std::uint32_t> BlockBytes(Encoding encoding) {
+  if (encoding == Encoding::kPq2_0) {
+    return 34U;
+  }
   const EncodingInfo& info = Info(encoding);
   if (info.ggml.has_value()) {
     return info.ggml->block_bytes;

@@ -130,17 +130,22 @@ class SharedPrefixTransfers {
   SharedPrefixTransfers() = default;
 
   TransferAcquire Acquire(const base::Xxh3Digest& endpoint_digest);
-  bool Complete(std::uint64_t ticket_id, bool succeeded);
-  bool Join(std::uint64_t ticket_id);
+  bool Complete(std::uint64_t ticket_id, bool succeeded,
+                std::optional<std::uint32_t> source_slot = std::nullopt);
+  bool Join(std::uint64_t ticket_id, std::optional<std::uint32_t>* source_slot_out = nullptr);
+  void ReleaseFollower(std::uint64_t ticket_id) noexcept;
   std::size_t ActiveTransfers() const noexcept;
+  bool HasPendingWaiters() const noexcept;
   std::size_t WaitersOn(std::uint64_t ticket_id) const noexcept;
 
  private:
   struct TicketState {
     base::Xxh3Digest endpoint_digest{};
     std::size_t waiters = 0;
+    std::size_t active_followers = 0;
     bool completed = false;
     bool succeeded = false;
+    std::optional<std::uint32_t> source_slot{};
   };
 
   struct Xxh3DigestHash {

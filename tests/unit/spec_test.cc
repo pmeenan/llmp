@@ -201,7 +201,7 @@ TEST(SpecTest, RefusesWhatIsNotCanonicalOrValid) {
       // Folds are a stage's, never the model's.
       {"model-wide folds", Replace(good, R"({"pipeline":)", R"({"folds":[],"pipeline":)")},
       {"stage without folds", Replace(good, R"("folds":[],)", "")},
-      {"unknown pipeline", Replace(good, R"("pipeline":"llm")", R"("pipeline":"video")")},
+      {"unknown pipeline", Replace(good, R"("pipeline":"llm")", R"("pipeline":"audio")")},
       {"artifact index", Replace(good, R"("artifact":1)", R"("artifact":16)")},
       {"component version", Replace(good, R"("kind":"head.linear","params":{},"version":1)",
                                     R"("kind":"head.linear","params":{},"version":65536)")},
@@ -2809,11 +2809,11 @@ TEST(MappingTest, SynthesizeAndValidateGptOssMimo2Llama4AndMuseGlimmer) {
       add_tensor(source, std::format("blk.{}.ffn_gate_inp.weight", il), {256, 4});
       add_tensor(source, std::format("blk.{}.ffn_gate_inp.bias", il), {4});
       add_tensor(source, std::format("blk.{}.ffn_gate_exps.weight", il), {256, 128, 4}, true);
-      add_tensor(source, std::format("blk.{}.ffn_gate_exps.bias", il), {128, 4}, true);
+      add_tensor(source, std::format("blk.{}.ffn_gate_exps.bias", il), {128, 4});
       add_tensor(source, std::format("blk.{}.ffn_up_exps.weight", il), {256, 128, 4}, true);
-      add_tensor(source, std::format("blk.{}.ffn_up_exps.bias", il), {128, 4}, true);
+      add_tensor(source, std::format("blk.{}.ffn_up_exps.bias", il), {128, 4});
       add_tensor(source, std::format("blk.{}.ffn_down_exps.weight", il), {128, 256, 4}, true);
-      add_tensor(source, std::format("blk.{}.ffn_down_exps.bias", il), {256, 4}, true);
+      add_tensor(source, std::format("blk.{}.ffn_down_exps.bias", il), {256, 4});
     }
     add_tensor(source, "output_norm.weight", {256});
     add_tensor(source, "output.weight", {256, 1024});
@@ -3035,7 +3035,7 @@ TEST(MappingTest, SynthesizeAndValidateGptOssMimo2Llama4AndMuseGlimmer) {
       EXPECT_TRUE(std::get<bool>(p_qknorm->value));
       const Param* p_rot = attn.Find("rotation");
       ASSERT_NE(p_rot, nullptr);
-      EXPECT_EQ(std::get<std::string>(p_rot->value), "neox");
+      EXPECT_EQ(std::get<std::string>(p_rot->value), "normal");
       const Param* p_rope = attn.Find("rope_dims");
       ASSERT_NE(p_rope, nullptr);
       EXPECT_EQ(std::get<std::int64_t>(p_rope->value), 64);
@@ -3051,7 +3051,7 @@ TEST(MappingTest, SynthesizeAndValidateGptOssMimo2Llama4AndMuseGlimmer) {
     EXPECT_FALSE(std::get<bool>(p_qknorm->value));
     const Param* p_rot = g_attn.Find("rotation");
     ASSERT_NE(p_rot, nullptr);
-    EXPECT_EQ(std::get<std::string>(p_rot->value), "neox");
+    EXPECT_EQ(std::get<std::string>(p_rot->value), "normal");
     const Param* p_rope = g_attn.Find("rope_dims");
     ASSERT_NE(p_rope, nullptr);
     EXPECT_EQ(std::get<std::int64_t>(p_rope->value), 0);
@@ -3336,6 +3336,95 @@ TEST(SpecTest, Mimo2RealCheckpointArchiveWhenPresent) {
   for (std::size_t i = 1; i < 48; ++i) {
     EXPECT_EQ(freq[i], 1);  // MoE layers 1..47
   }
+
+  auto cost = import::NormalizationBound(*cp);
+  ASSERT_TRUE(cost.has_value()) << cost.error().ToString();
+  auto plan = import::Normalize(*cp, {.metadata_bytes = cost->metadata_bytes,
+                                      .work_units = cost->work_units});
+  ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
+  EXPECT_EQ(plan->mapping_architecture(), "mimo2");
+  ASSERT_EQ(plan->spec().stages.size(), 1U);
+  ASSERT_EQ(plan->spec().stages[0].layers.size(), 48U);
+  const Param* padded_v0 = plan->spec().stages[0].layers[0].components[0].Find("padded_v");
+  ASSERT_NE(padded_v0, nullptr);
+  EXPECT_TRUE(std::get<bool>(padded_v0->value));
+  const auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
+  ASSERT_TRUE(valid.has_value()) << valid.error();
+}
+
+TEST(SpecTest, Mistral4GgufAndHfNormalizeYarnLogMultiplierToDimensionlessMscale) {
+  const auto add_tensor = [](spec::Source& s, std::string name,
+                             std::initializer_list<std::uint64_t> ne, bool expert = false) {
+    s.tensors.push_back({.name = std::move(name),
+                         .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf(ne)),
+                         .experts = expert});
+  };
+  spec::Source source{.architecture = "mistral4", .container = "gguf"};
+  add_tensor(source, "token_embd.weight", {64, 256});
+  add_tensor(source, "output_norm.weight", {64});
+  add_tensor(source, "output.weight", {64, 256});
+  add_tensor(source, "blk.0.attn_norm.weight", {64});
+  add_tensor(source, "blk.0.attn_q_a.weight", {64, 32});
+  add_tensor(source, "blk.0.attn_q_a_norm.weight", {32});
+  add_tensor(source, "blk.0.attn_q_b.weight", {32, 128});
+  add_tensor(source, "blk.0.attn_kv_a_mqa.weight", {64, 32});
+  add_tensor(source, "blk.0.attn_kv_a_norm.weight", {16});
+  add_tensor(source, "blk.0.attn_k_b.weight", {16, 16, 4});
+  add_tensor(source, "blk.0.attn_v_b.weight", {16, 16, 4});
+  add_tensor(source, "blk.0.attn_output.weight", {64, 64});
+  add_tensor(source, "blk.0.ffn_norm.weight", {64});
+  add_tensor(source, "blk.0.ffn_gate_inp.weight", {64, 8});
+  add_tensor(source, "blk.0.ffn_gate_up_exps.weight", {64, 128, 8}, true);
+  add_tensor(source, "blk.0.ffn_down_exps.weight", {64, 64, 8}, true);
+  add_tensor(source, "blk.0.ffn_gate_shexp.weight", {64, 64});
+  add_tensor(source, "blk.0.ffn_up_shexp.weight", {64, 64});
+  add_tensor(source, "blk.0.ffn_down_shexp.weight", {64, 64});
+
+  std::vector<SourceValue> common_values{
+      {.key = "mistral4.context_length", .value = std::int64_t{1048576}},
+      {.key = "mistral4.embedding_length", .value = std::int64_t{64}},
+      {.key = "mistral4.block_count", .value = std::int64_t{1}},
+      {.key = "mistral4.expert_feed_forward_length", .value = std::int64_t{64}},
+      {.key = "mistral4.expert_count", .value = std::int64_t{8}},
+      {.key = "mistral4.expert_used_count", .value = std::int64_t{2}},
+      {.key = "mistral4.attention.head_count", .value = std::int64_t{4}},
+      {.key = "mistral4.attention.q_lora_rank", .value = std::int64_t{32}},
+      {.key = "mistral4.attention.kv_lora_rank", .value = std::int64_t{16}},
+      {.key = "mistral4.attention.key_length", .value = std::int64_t{16}},
+      {.key = "mistral4.rope.dimension_count", .value = std::int64_t{16}},
+      {.key = "mistral4.attention.value_length", .value = std::int64_t{16}},
+      {.key = "mistral4.attention.layer_norm_rms_epsilon", .value = 1e-5},
+      {.key = "mistral4.rope.freq_base", .value = 1000000.0},
+      {.key = "mistral4.rope.scaling.factor", .value = 128.0},
+      {.key = "mistral4.rope.scaling.original_context_length", .value = std::int64_t{8192}},
+  };
+
+  // 1. GGUF stores mistral4.rope.scaling.yarn_log_multiplier = 0.1f (already multiplied by 0.1)
+  auto gguf_values = common_values;
+  gguf_values.push_back(
+      {.key = "mistral4.rope.scaling.yarn_log_multiplier", .value = static_cast<double>(0.1f)});
+  auto spec_gguf = Synthesize(mappings::Mistral4Mapping(), source, gguf_values);
+  ASSERT_TRUE(spec_gguf.has_value()) << spec_gguf.error();
+
+  // 2. HF stores rope_parameters.mscale = 1.0 (mapped to mistral4.rope.scaling.mscale)
+  auto hf_values = common_values;
+  hf_values.push_back({.key = "mistral4.rope.scaling.mscale", .value = 1.0});
+  auto spec_hf = Synthesize(mappings::Mistral4Mapping(), source, hf_values);
+  ASSERT_TRUE(spec_hf.has_value()) << spec_hf.error();
+
+  const Param* p_gguf =
+      spec_gguf->stages[0].layers[0].components[0].Find("yarn_log_multiplier");
+  const Param* p_hf =
+      spec_hf->stages[0].layers[0].components[0].Find("yarn_log_multiplier");
+  ASSERT_NE(p_gguf, nullptr);
+  ASSERT_NE(p_hf, nullptr);
+  EXPECT_NEAR(std::get<double>(p_gguf->value), 1.0, 1e-6);
+  EXPECT_NEAR(std::get<double>(p_hf->value), 1.0, 1e-6);
+
+  // At factor = 128 and yarn_log_multiplier = 1.0, mscale = 0.1 * 1.0 * log(128) + 1.0 ≈ 1.485203,
+  // so mscale^2 ≈ 2.2058 (never 1.0994).
+  const double mscale = 0.1 * std::get<double>(p_gguf->value) * std::log(128.0) + 1.0;
+  EXPECT_NEAR(mscale * mscale, 2.205828, 1e-4);
 }
 
 }  // namespace

@@ -171,6 +171,7 @@ struct InputSlot {
   std::uint64_t ring = 0;
   // A block drafter's mask also sees later rows of its current block.
   bool ahead = false;
+  bool chunked = false;
   // Joined verify saves use stable slots, each max_verify_rows wide.
   // Their row indices are supplied by the runner, independently of past.
   bool commit_save = false;

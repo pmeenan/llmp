@@ -237,6 +237,7 @@ ir::RopeParams MakeRopeParams(const Dims& d) {
       .context = d.yarn_context,
       .beta_fast = d.beta_fast,
       .beta_slow = d.beta_slow,
+      .inverse_attn_scale = d.yarn_log_multiplier > 0.0F,
   };
   const auto mode = d.rope_style == "neox" ? ir::RopeMode::kNeox : ir::RopeMode::kNormal;
   return MakeRopeParams(mode, static_cast<std::uint32_t>(d.qk_rope_dim), 0, d.yarn_context,
@@ -252,22 +253,19 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if (d.eps <= 0.0F) {
     return std::unexpected("attention.mla requires eps > 0");
   }
-  if (d.cache == "latent" && !d.split_kv_b) {
-    return std::unexpected("attention.mla requires split_kv_b for latent cache strategy");
-  }
-  if (d.cache == "expanded" && d.split_kv_b) {
-    return std::unexpected("attention.mla requires !split_kv_b for expanded cache strategy");
-  }
   const auto enc = d.kv_encoding == "q8_0" ? format::Encoding::kQ8_0 : format::Encoding::kF16;
   if (IsLatentCache(d)) {
     const auto k_cells = model::CellBytes(enc, d.kv_lora_rank + d.qk_rope_dim);
-    if (!k_cells) {
+    const auto v_cells = model::CellBytes(enc, d.kv_lora_rank);
+    if (!k_cells || !v_cells) {
       return std::unexpected("attention.mla: invalid KV cache geometry for latent cache");
     }
   } else {
+    const auto k_head_cells = model::CellBytes(enc, d.qk_dim());
+    const auto v_head_cells = model::CellBytes(enc, d.v_dim);
     const auto k_cells = model::CellBytes(enc, d.heads * d.qk_dim());
     const auto v_cells = model::CellBytes(enc, d.heads * d.v_dim);
-    if (!k_cells || !v_cells) {
+    if (!k_head_cells || !v_head_cells || !k_cells || !v_cells) {
       return std::unexpected("attention.mla: invalid KV cache geometry for expanded cache");
     }
   }
@@ -378,6 +376,33 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const std::uint64_t qk_dim = d.qk_dim();
 
   if (IsLatentCache(d)) {
+    ir::TensorId w_kb{};
+    ir::TensorId w_vb{};
+    if (f.stream_needed) {
+      if (d.split_kv_b) {
+        w_kb = w(kKB);
+        w_vb = w(kVB);
+      } else {
+        const ir::TensorId kvb = w(kKvB);
+        const auto kvb_desc = b.tensor(kvb);
+        const std::uint64_t unit = ir::UnitBytes(kvb_desc.format);
+        const std::uint64_t per = ir::UnitElements(kvb_desc.format);
+        if (unit == 0 || per != 1) {
+          return std::unexpected("attention.mla latent cache with merged kv_b requires dense kv_b");
+        }
+        const std::uint64_t row_bytes = d.kv_lora_rank * unit;
+        const std::uint64_t head_bytes = (d.qk_nope_dim + d.v_dim) * row_bytes;
+        const std::uint64_t total_bytes = d.heads * head_bytes;
+        const ir::TensorId kb_t = b.View(kvb, Shape({d.kv_lora_rank, d.qk_nope_dim, d.heads, 1}),
+                                         {unit, row_bytes, head_bytes, total_bytes}, 0);
+        w_kb = b.Cont(b.Permute(kb_t, {1, 0, 2, 3}));
+        const ir::TensorId vb_view =
+            b.View(kvb, Shape({d.kv_lora_rank, d.v_dim, d.heads, 1}),
+                   {unit, row_bytes, head_bytes, total_bytes}, d.qk_nope_dim * row_bytes);
+        w_vb = vb_view;
+      }
+    }
+
     // 1. Query projection
     ir::TensorId q_lat{};
     if (f.stream_needed) {
@@ -406,14 +431,14 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
           q_rot = b.Rope(q_rope, f.step.Positions(), {}, MakeRopeParams(d));
         }
         const ir::TensorId q_nope_3d = b.Cont(b.Permute(q_nope, {0, 2, 1, 3}));
-        const ir::TensorId q_abs = b.MatMul(w(kKB), q_nope_3d);
+        const ir::TensorId q_abs = b.MatMul(w_kb, q_nope_3d);
         const ir::TensorId q_rope_3d = b.Cont(b.Permute(q_rot, {0, 2, 1, 3}));
         const ir::TensorId q_lat_3d = b.Concat(q_abs, q_rope_3d, 0);
         q_lat = b.Cont(b.Permute(q_lat_3d, {0, 2, 1, 3}));
       } else {
         const ir::TensorId q_nope = b.Reshape(q_raw, Shape({d.qk_nope_dim, d.heads, rows, 1}));
         const ir::TensorId q_nope_3d = b.Cont(b.Permute(q_nope, {0, 2, 1, 3}));
-        const ir::TensorId q_abs = b.MatMul(w(kKB), q_nope_3d);
+        const ir::TensorId q_abs = b.MatMul(w_kb, q_nope_3d);
         q_lat = b.Cont(b.Permute(q_abs, {0, 2, 1, 3}));
       }
     }
@@ -494,7 +519,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::TensorId out = JoinSegmentOutputs(b, outputs);
     const ir::TensorId out_4d = b.Reshape(out, Shape({vd, d.heads, rows, 1}));
     const ir::TensorId out_perm = b.Cont(b.Permute(out_4d, {0, 2, 1, 3}));
-    const ir::TensorId v_out = b.MatMul(w(kVB), out_perm);
+    const ir::TensorId v_out = b.MatMul(w_vb, out_perm);
     const ir::TensorId v_out_perm = b.Cont(b.Permute(v_out, {0, 2, 1, 3}));
     const ir::TensorId v_flat = b.Reshape(v_out_perm, Shape({d.v_dim * d.heads, rows}));
     ir::TensorId projected = b.MatMul(w(kOutput), v_flat);
@@ -545,18 +570,30 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const std::uint64_t kva_stride = (d.kv_lora_rank + d.qk_rope_dim) * el;
   const ir::TensorId c_kv = b.Cont(b.View(kva, Shape({d.kv_lora_rank, rows}), {el, kva_stride}, 0));
   const ir::TensorId c_norm = b.Mul(b.RmsNorm(c_kv, d.eps), parameters.Norm(kKvANorm));
-  const ir::TensorId kv_b = b.MatMul(w(kKvB), c_norm);
-
-  const std::uint64_t kv_head_dim = d.qk_nope_dim + d.v_dim;
-  const std::uint64_t stride_kv_head = kv_head_dim * el;
-  const std::uint64_t stride_kv_row = d.heads * kv_head_dim * el;
-  const std::uint64_t stride_kv_batch = stride_kv_row * rows;
-  const ir::TensorId k_nope =
-      b.Cont(b.View(kv_b, Shape({d.qk_nope_dim, d.heads, rows, 1}),
-                    {el, stride_kv_head, stride_kv_row, stride_kv_batch}, 0));
-  const ir::TensorId v =
-      b.Cont(b.View(kv_b, Shape({d.v_dim, d.heads, rows, 1}),
-                    {el, stride_kv_head, stride_kv_row, stride_kv_batch}, d.qk_nope_dim * el));
+  ir::TensorId k_nope{};
+  ir::TensorId v{};
+  if (d.split_kv_b) {
+    const auto kb_desc = b.tensor(w(kKB));
+    if (ir::UnitBytes(kb_desc.format) == 0 || ir::UnitElements(kb_desc.format) != 1) {
+      return std::unexpected("attention.mla expanded cache with split_kv_b requires dense k_b");
+    }
+    const ir::TensorId kb_2d =
+        b.Reshape(b.Cont(b.Permute(w(kKB), {1, 0, 2, 3})),
+                  Shape({d.kv_lora_rank, d.qk_nope_dim * d.heads}));
+    const ir::TensorId vb_2d = b.Reshape(w(kVB), Shape({d.kv_lora_rank, d.v_dim * d.heads}));
+    k_nope = b.Reshape(b.MatMul(kb_2d, c_norm), Shape({d.qk_nope_dim, d.heads, rows, 1}));
+    v = b.Reshape(b.MatMul(vb_2d, c_norm), Shape({d.v_dim, d.heads, rows, 1}));
+  } else {
+    const ir::TensorId kv_b = b.MatMul(w(kKvB), c_norm);
+    const std::uint64_t kv_head_dim = d.qk_nope_dim + d.v_dim;
+    const std::uint64_t stride_kv_head = kv_head_dim * el;
+    const std::uint64_t stride_kv_row = d.heads * kv_head_dim * el;
+    const std::uint64_t stride_kv_batch = stride_kv_row * rows;
+    k_nope = b.Cont(b.View(kv_b, Shape({d.qk_nope_dim, d.heads, rows, 1}),
+                           {el, stride_kv_head, stride_kv_row, stride_kv_batch}, 0));
+    v = b.Cont(b.View(kv_b, Shape({d.v_dim, d.heads, rows, 1}),
+                      {el, stride_kv_head, stride_kv_row, stride_kv_batch}, d.qk_nope_dim * el));
+  }
 
   ir::TensorId k{};
   if (d.qk_rope_dim > 0) {
@@ -681,8 +718,27 @@ std::expected<void, std::string> Reference(RefIO& io) {
   if (IsLatentCache(d)) {
     const std::uint64_t kd = d.kv_lora_rank + d.qk_rope_dim;
     const std::uint64_t vd = d.kv_lora_rank;
-    const std::span<const float> w_kb = weight(kKB);
-    const std::span<const float> w_vb = weight(kVB);
+    std::vector<float> synth_kb;
+    std::vector<float> synth_vb;
+    if (!d.split_kv_b) {
+      const std::span<const float> w_kvb = weight(kKvB);
+      synth_kb.resize(d.heads * d.kv_lora_rank * d.qk_nope_dim);
+      synth_vb.resize(d.heads * d.v_dim * d.kv_lora_rank);
+      const std::uint64_t kv_dim = d.qk_nope_dim + d.v_dim;
+      for (std::uint64_t h = 0; h < d.heads; ++h) {
+        const float* kvb_h = &w_kvb[h * kv_dim * d.kv_lora_rank];
+        float* kb_h = &synth_kb[h * d.kv_lora_rank * d.qk_nope_dim];
+        for (std::uint64_t k_idx = 0; k_idx < d.qk_nope_dim; ++k_idx) {
+          for (std::uint64_t j = 0; j < d.kv_lora_rank; ++j) {
+            kb_h[j * d.qk_nope_dim + k_idx] = kvb_h[k_idx * d.kv_lora_rank + j];
+          }
+        }
+        std::copy_n(kvb_h + d.qk_nope_dim * d.kv_lora_rank, d.v_dim * d.kv_lora_rank,
+                    &synth_vb[h * d.v_dim * d.kv_lora_rank]);
+      }
+    }
+    const std::span<const float> w_kb = d.split_kv_b ? weight(kKB) : std::span<const float>(synth_kb);
+    const std::span<const float> w_vb = d.split_kv_b ? weight(kVB) : std::span<const float>(synth_vb);
 
     std::vector<double> q_lat(rows * d.heads * kd, 0.0);
     std::vector<double> k_lat(rows * kd, 0.0);
@@ -792,8 +848,28 @@ std::expected<void, std::string> Reference(RefIO& io) {
     return {};
   }
 
+  std::vector<float> synth_kvb;
+  if (d.split_kv_b) {
+    const std::span<const float> w_kb = weight(kKB);
+    const std::span<const float> w_vb = weight(kVB);
+    const std::uint64_t kv_dim = d.qk_nope_dim + d.v_dim;
+    synth_kvb.resize(d.heads * kv_dim * d.kv_lora_rank);
+    for (std::uint64_t h = 0; h < d.heads; ++h) {
+      float* kvb_h = &synth_kvb[h * kv_dim * d.kv_lora_rank];
+      const float* kb_h = &w_kb[h * d.kv_lora_rank * d.qk_nope_dim];
+      for (std::uint64_t k_idx = 0; k_idx < d.qk_nope_dim; ++k_idx) {
+        for (std::uint64_t j = 0; j < d.kv_lora_rank; ++j) {
+          kvb_h[k_idx * d.kv_lora_rank + j] = kb_h[j * d.qk_nope_dim + k_idx];
+        }
+      }
+      std::copy_n(&w_vb[h * d.v_dim * d.kv_lora_rank], d.v_dim * d.kv_lora_rank,
+                  kvb_h + d.qk_nope_dim * d.kv_lora_rank);
+    }
+  }
+  const std::span<const float> w_kvb =
+      d.split_kv_b ? std::span<const float>(synth_kvb) : weight(kKvB);
   const std::vector<double> kv_b =
-      Product(weight(kKvB), d.kv_lora_rank, d.heads * (d.qk_nope_dim + d.v_dim), c_kv);
+      Product(w_kvb, d.kv_lora_rank, d.heads * (d.qk_nope_dim + d.v_dim), c_kv);
 
   std::vector<double> q(rows * d.heads * qk_dim);
   std::vector<double> k(rows * d.heads * qk_dim);

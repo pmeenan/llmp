@@ -401,6 +401,7 @@ struct MaskDecl {
   std::uint32_t window = 0;
   bool ahead = false;
   bool exact = false;
+  bool chunked = false;
   auto operator<=>(const MaskDecl&) const = default;
 };
 
@@ -478,7 +479,7 @@ class StepContext {
   // kMaskRowAlign)], or exactly rows with `exact`; made by Declare.
   std::expected<ir::TensorId, std::string> Mask(std::size_t segment, const CellKey& cells,
                                                 std::uint32_t window, bool ahead = false,
-                                                bool exact = false) const;
+                                                bool exact = false, bool chunked = false) const;
   // Makes every mask a stage's components declared (masks of one segment
   // together, causal first, then by window, a kind's after the plain).
   using MaskKey = MaskDecl;

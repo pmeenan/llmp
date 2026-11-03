@@ -37,7 +37,7 @@ This U7a slice enables whole-weight reshaped 2D row-addressable weights (`[K, N 
 
 ## Verification
 
-- Prospective protocol registered before measurement at `/tmp/protocol-u7a-weight-regroup.md`
+- Prospective protocol registered before measurement
   (SHA-256 `5ccdc187a2411dddf9f75f12771bba279b5589e319c3984aa32e7e76c2ab7f36`).
 - Host: `spark-b` (`spark-56f5`, NVIDIA GB10 `sm_121`, driver 580.178.04, CUDA 13.4, AArch64 SDK
   `aarch64-8486b6bf58a61039`).

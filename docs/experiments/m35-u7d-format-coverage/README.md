@@ -3,7 +3,7 @@
 
 # Spike 13: Complete GGML Block Weight Coverage and Format Coverage Matrix (U7d / U7 Exit)
 
-- **Prospective Protocol:** `/tmp/protocol-u7d-ggml-encoding-coverage.md` (SHA-256: `10a44f61b05d143532ae2baadd17512ed7b51750ab32f85cd7fa2399e08ab51d`)
+- **Prospective Protocol SHA-256:** `10a44f61b05d143532ae2baadd17512ed7b51750ab32f85cd7fa2399e08ab51d`
 
 This milestone slice completes GGML block weight coverage for all 26 `numerics::kBlockWeightEncodings` across decode and prefill, provides the Format Coverage Matrix and report (`execution::FormatCoverage` / `execution::FormatCoverageText`), and closes `docs/plan.md` U7d and U7's format coverage exit criterion.
 

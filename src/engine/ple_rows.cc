@@ -257,6 +257,21 @@ bool PleRowReadAhead::Pump() {
   return false;
 }
 
+void PleRowReadAhead::Cancel() {
+  if (plan_ != nullptr) {
+    next_ = plan_->reads.size();
+  }
+  if (storage_ != nullptr) {
+    std::array<providers::IoCompletion, 64> done{};
+    while (storage_->Harvest(done, false) != 0) {
+    }
+    in_flight_ = storage_->in_flight();
+  } else {
+    in_flight_ = 0;
+  }
+  active_ = (in_flight_ != 0);
+}
+
 std::expected<void, std::string> PleRowReadAhead::Wait(std::chrono::milliseconds stall) {
   if (!active_) {
     if (!failure_.empty()) {

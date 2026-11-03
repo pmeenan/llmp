@@ -123,8 +123,8 @@ the benchmark SHA-256 is
 the build-receipt SHA-256 is
 `6b1098c39e36e5f96e2c278b2df1e30dc6335ca053fe945c65b674a1d7b23087`.
 
-The raw receipts, plans, logs and independent audits remain outside Git at
-`/tmp/llmp-m35-orchestrator-W5cvJM/whole-controls/`; the aggregate source
+The raw receipts, plans, logs and independent audits remain outside Git in
+workstation scratch storage; the aggregate source
 audits are `whole-control-audit.json`, `whole-paid-audit.json`,
 `root-semantic-audit.json`, `root-plan-audit.json`, and `artifact-audit.json`.
 One initial plan-audit attempt failed with a parser SyntaxError before reading

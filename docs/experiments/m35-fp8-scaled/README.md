@@ -6,7 +6,7 @@
 ## Scope & Protocol
 
 - **Date:** 2026-10-30
-- **Prospective protocol:** `/tmp/protocol-u7d-fp8-scaled.md` (SHA-256 `d1ff39d5e6d21af7703746ca324aee018438d0d151fb9596861e228f9c81ccdf`)
+- **Prospective protocol SHA-256:** `d1ff39d5e6d21af7703746ca324aee018438d0d151fb9596861e228f9c81ccdf`
 - **Host:** `spark` (`spark-c4e2`, NVIDIA GB10 `sm_121`, Ubuntu 24.04.5, driver 580.178.04)
 - **Goal:** Provide on-chip device coverage (`DecoderId::kFp8ScaledSplit`) for HuggingFace block-scaled FP8 E4M3FN checkpoints (`Encoding::kFp8Scaled`, `Layout::kSplit`) imported by U3b (`D-108`, `D-127`), covering `vector`, `vector_glu`, `matrix` (`m16n8k16` BF16 MMA), `matrix_fma`, `grouped`, and `rows` across resident, paged (`block_rows == 1`), and expert-array weights.
 

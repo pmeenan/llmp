@@ -102,9 +102,33 @@ void Server::AnswerReleasesLocked(std::span<const PendingRelease> releases,
   }
 }
 
+void Server::Respond(Pending& pending, int status, std::string_view content_type,
+                     std::string body) {
+  Channel& channel = *pending.channel;
+  MemoryCharge resp_charge;
+  if (memory_ != nullptr && !body.empty()) {
+    resp_charge.Force(*memory_, body.capacity());
+  }
+  {
+    const std::scoped_lock lock(mutex_);
+    blocked_ = false;
+    std::erase(running_, pending.channel);
+    channel.PutHead(status, content_type, body.size());
+    channel.body = std::move(body);
+    channel.response = std::move(resp_charge);
+    channel.PutEnd();
+    if (!channel.dirty) {
+      channel.dirty = true;
+      dirty_.push_back(channel.connection);
+    }
+  }
+  WakeIo();
+}
+
 void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& on_wake) {
   const auto started = Clock::now();
   Channel& channel = *pending.channel;
+  const auto& desc = server_detail::DescribeRoute(pending.route);
   std::optional<std::string> recovered;
   bool gone = false;
   {
@@ -126,29 +150,12 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     return;
   }
   Recovered(recovered);
-  if (pending.count_tokens_route) {
+  if (pending.route == Route::kCountTokens) {
     auto tokens = backend_.CountTokens(pending.request);
-    int status = 200;
-    std::string body;
-    if (tokens) {
-      body = std::format(R"({{"input_tokens":{}}})", *tokens);
-    } else {
-      status = tokens.error().status;
-      body = channel.encoder.ErrorBody(tokens.error());
-    }
-    {
-      const std::scoped_lock lock(mutex_);
-      blocked_ = false;
-      std::erase(running_, pending.channel);
-      channel.PutHead(status, server_detail::kJson, body.size());
-      channel.PutBody(body);
-      channel.PutEnd();
-      if (!channel.dirty) {
-        channel.dirty = true;
-        dirty_.push_back(channel.connection);
-      }
-    }
-    WakeIo();
+    const int status = tokens ? 200 : tokens.error().status;
+    std::string body = tokens ? std::format(R"({{"input_tokens":{}}})", *tokens)
+                              : channel.encoder.ErrorBody(tokens.error());
+    Respond(pending, status, server_detail::kJson, std::move(body));
     Log(std::format("request {}: {} {} (count_tokens), {} tokens, {:.3f} s", channel.id,
                     pending.request.model, status, tokens ? *tokens : 0,
                     Seconds(Clock::now() - started)));
@@ -159,28 +166,13 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
   if (pending.systemone) {
     Stream stream(*this, pending, wake_fd, on_wake, started);
     auto result = backend_.Decide(*pending.systemone, stream);
-    int status = 200;
-    std::string body;
-    if (result) {
-      body = SystemOneJson(
-          channel.id, result->model.empty() ? pending.systemone->model : result->model, *result);
-    } else {
-      status = result.error().status;
-      body = ErrorJson(result.error());
-    }
-    {
-      const std::scoped_lock lock(mutex_);
-      blocked_ = false;
-      std::erase(running_, pending.channel);
-      channel.PutHead(status, server_detail::kJson, body.size());
-      channel.PutBody(body);
-      channel.PutEnd();
-      if (!channel.dirty) {
-        channel.dirty = true;
-        dirty_.push_back(channel.connection);
-      }
-    }
-    WakeIo();
+    const int status = result ? 200 : result.error().status;
+    std::string body =
+        result ? SystemOneJson(channel.id,
+                               result->model.empty() ? pending.systemone->model : result->model,
+                               *result)
+               : ErrorJson(result.error());
+    Respond(pending, status, server_detail::kJson, std::move(body));
     Log(std::format("request {}: {} {} (systemone), {} answers, {:.3f} s", channel.id,
                     pending.systemone->model, status, result ? result->answers.size() : 0,
                     Seconds(Clock::now() - started)));
@@ -191,30 +183,14 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
   if (pending.image_gen) {
     Stream stream(*this, pending, wake_fd, on_wake, started);
     auto result = backend_.GenerateImages(*pending.image_gen, stream);
-    int status = 200;
-    std::string body;
-    if (result) {
-      body = pending.sd_webui_route ? FormatSdWebUiResponse(*pending.image_gen, *result)
-                                    : FormatImageGenerationResponse(*result);
-    } else {
-      status = result.error().status;
-      body = ErrorJson(result.error());
-    }
-    {
-      const std::scoped_lock lock(mutex_);
-      blocked_ = false;
-      std::erase(running_, pending.channel);
-      channel.PutHead(status, server_detail::kJson, body.size());
-      channel.PutBody(body);
-      channel.PutEnd();
-      if (!channel.dirty) {
-        channel.dirty = true;
-        dirty_.push_back(channel.connection);
-      }
-    }
-    WakeIo();
+    const int status = result ? 200 : result.error().status;
+    std::string body = result
+                           ? (desc.is_sd_webui ? FormatSdWebUiResponse(*pending.image_gen, *result)
+                                               : FormatImageGenerationResponse(*result))
+                           : ErrorJson(result.error());
+    Respond(pending, status, server_detail::kJson, std::move(body));
     Log(std::format("request {}: {} {} ({}), {} images, {:.3f} s", channel.id,
-                    pending.image_gen->model, status, pending.sd_webui_route ? "sdapi" : "images",
+                    pending.image_gen->model, status, desc.is_sd_webui ? "sdapi" : "images",
                     result ? result->b64_images.size() : 0, Seconds(Clock::now() - started)));
     backend_.AfterResponse();
     Progress(Phase::kIdle, 0);
@@ -234,19 +210,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
       content_type = server_detail::kJson;
       body = ErrorJson(result.error());
     }
-    {
-      const std::scoped_lock lock(mutex_);
-      blocked_ = false;
-      std::erase(running_, pending.channel);
-      channel.PutHead(status, content_type, body.size());
-      channel.PutBody(body);
-      channel.PutEnd();
-      if (!channel.dirty) {
-        channel.dirty = true;
-        dirty_.push_back(channel.connection);
-      }
-    }
-    WakeIo();
+    Respond(pending, status, content_type, std::move(body));
     Log(std::format("request {}: {} {} (audio), {} bytes, {:.3f} s", channel.id,
                     pending.audio_speech->model, status, result ? result->size() : 0,
                     Seconds(Clock::now() - started)));
@@ -270,19 +234,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
       content_type = server_detail::kJson;
       body = ErrorJson(result.error());
     }
-    {
-      const std::scoped_lock lock(mutex_);
-      blocked_ = false;
-      std::erase(running_, pending.channel);
-      channel.PutHead(status, content_type, body.size());
-      channel.PutBody(body);
-      channel.PutEnd();
-      if (!channel.dirty) {
-        channel.dirty = true;
-        dirty_.push_back(channel.connection);
-      }
-    }
-    WakeIo();
+    Respond(pending, status, content_type, std::move(body));
     Log(std::format("request {}: {} {} (transcription), {} characters, {:.3f} s", channel.id,
                     pending.audio_transcription->model, status, result ? result->text.size() : 0,
                     Seconds(Clock::now() - started)));
@@ -290,30 +242,54 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     Progress(Phase::kIdle, 0);
     return;
   }
-  if (pending.video_job) {
+  if (pending.route == Route::kVideoJob) {
     const std::int64_t now_s = static_cast<std::int64_t>(std::time(nullptr));
-    video_jobs_.StartJob(pending.video_job_id, now_s);
+    if (!video_jobs_.StartJob(pending.video_job_id, now_s)) {
+      {
+        const std::scoped_lock lock(mutex_);
+        blocked_ = false;
+        std::erase(running_, pending.channel);
+      }
+      Log(std::format("request {}: video job was deleted or expired before start",
+                      pending.video_job_id));
+      Progress(Phase::kIdle, 0);
+      return;
+    }
+    const auto job_req = video_jobs_.GetJobRequest(pending.video_job_id);
+    if (!job_req) {
+      {
+        const std::scoped_lock lock(mutex_);
+        blocked_ = false;
+        std::erase(running_, pending.channel);
+      }
+      Log(std::format("request {}: video job was deleted before execution", pending.video_job_id));
+      Progress(Phase::kIdle, 0);
+      return;
+    }
     Stream stream(*this, pending, wake_fd, on_wake, started);
-    auto result = backend_.GenerateVideo(*pending.video_job, stream);
+    auto result = backend_.GenerateVideo(*job_req, stream);
     const std::int64_t end_s = static_cast<std::int64_t>(std::time(nullptr));
     {
       const std::scoped_lock lock(mutex_);
       blocked_ = false;
       std::erase(running_, pending.channel);
     }
+    const std::size_t video_bytes = result.has_value() ? result->size() : 0;
+    bool completed = false;
     if (result.has_value()) {
-      video_jobs_.CompleteJob(pending.video_job_id, std::move(*result), end_s);
+      completed =
+          video_jobs_.CompleteJob(pending.video_job_id, std::move(*result), end_s, memory_.get());
     } else {
       video_jobs_.FailJob(pending.video_job_id, result.error().message, end_s);
     }
     Log(std::format("request {}: {} {} (video), {} bytes, {:.3f} s", pending.video_job_id,
-                    pending.video_job->model, result ? "200" : "error", result ? result->size() : 0,
+                    job_req->model, completed ? "200" : "error", completed ? video_bytes : 0,
                     Seconds(Clock::now() - started)));
     backend_.AfterResponse();
     Progress(Phase::kIdle, 0);
     return;
   }
-  if (pending.chat_image_route) {
+  if (pending.route == Route::kChatImage) {
     Stream stream(*this, pending, wake_fd, on_wake, started);
     std::string prompt;
     for (auto it = pending.request.messages.rbegin(); it != pending.request.messages.rend(); ++it) {
@@ -331,26 +307,12 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
       }
     }
     if (prompt.empty()) {
-      int status = 400;
       Error err{.status = 400,
                 .type = "invalid_request_error",
                 .message = "the last user message must contain a text prompt",
                 .param = "messages",
                 .code = "missing_prompt"};
-      std::string body = ErrorJson(err);
-      {
-        const std::scoped_lock lock(mutex_);
-        blocked_ = false;
-        std::erase(running_, pending.channel);
-        channel.PutHead(status, server_detail::kJson, body.size());
-        channel.PutBody(body);
-        channel.PutEnd();
-        if (!channel.dirty) {
-          channel.dirty = true;
-          dirty_.push_back(channel.connection);
-        }
-      }
-      WakeIo();
+      Respond(pending, 400, server_detail::kJson, ErrorJson(err));
       backend_.AfterResponse();
       Progress(Phase::kIdle, 0);
       return;
@@ -362,21 +324,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     img_req.seed = pending.request.seed;
     auto result = backend_.GenerateImages(img_req, stream);
     if (!result) {
-      int status = result.error().status;
-      std::string body = ErrorJson(result.error());
-      {
-        const std::scoped_lock lock(mutex_);
-        blocked_ = false;
-        std::erase(running_, pending.channel);
-        channel.PutHead(status, server_detail::kJson, body.size());
-        channel.PutBody(body);
-        channel.PutEnd();
-        if (!channel.dirty) {
-          channel.dirty = true;
-          dirty_.push_back(channel.connection);
-        }
-      }
-      WakeIo();
+      Respond(pending, result.error().status, server_detail::kJson, ErrorJson(result.error()));
       backend_.AfterResponse();
       Progress(Phase::kIdle, 0);
       return;
@@ -414,19 +362,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
       Usage usage{};
       std::string body = CompletionJson(channel.id, channel.created, pending.request.model, "",
                                         std::nullopt, Finish::kStop, usage, {}, images);
-      {
-        const std::scoped_lock lock(mutex_);
-        blocked_ = false;
-        std::erase(running_, pending.channel);
-        channel.PutHead(200, server_detail::kJson, body.size());
-        channel.PutBody(body);
-        channel.PutEnd();
-        if (!channel.dirty) {
-          channel.dirty = true;
-          dirty_.push_back(channel.connection);
-        }
-      }
-      WakeIo();
+      Respond(pending, 200, server_detail::kJson, std::move(body));
     }
     Log(std::format("request {}: {} 200 (chat_images), {} images, {:.3f} s", channel.id,
                     pending.request.model, images.size(), Seconds(Clock::now() - started)));
@@ -634,15 +570,9 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
   // The queue as this cohort sees it (CohortPolicy::Look), under mutex_.
   const auto look = [&](std::string_view model) {
     return Policy::Look(
-        queue_, model,
-        [](const Pending& p) -> std::string_view {
-          if (p.video_job) return p.video_job->model;
-          return p.request.model;
-        },
+        queue_, model, [](const Pending& p) -> std::string_view { return p.request.model; },
         [&](const Pending& head) {
-          if (head.count_tokens_route || head.systemone_route || head.image_gen_route ||
-              head.audio_speech_route || head.sd_webui_route || head.audio_transcription_route ||
-              head.chat_image_route || head.video_job) {
+          if (!server_detail::DescribeRoute(head.route).cooperative) {
             return false;
           }
           return cooperative.Supports({.options = head.request,
@@ -993,10 +923,7 @@ std::expected<void, std::string> Server::ServeCooperative(Pending first,
       }
     }
     if (replacement) {
-      if (!replacement->count_tokens_route && !replacement->systemone_route &&
-          !replacement->image_gen_route && !replacement->audio_speech_route &&
-          !replacement->sd_webui_route && !replacement->audio_transcription_route &&
-          !replacement->chat_image_route && !replacement->video_job &&
+      if (server_detail::DescribeRoute(replacement->route).cooperative &&
           cooperative.Supports({.options = replacement->request,
                                 .literal = replacement->literal ? &*replacement->literal : nullptr,
                                 .resume = replacement->resume.get()})) {
@@ -1083,9 +1010,7 @@ std::expected<void, std::string> Server::Run(int wake_fd, const std::function<bo
         queue_.pop_front();
         ++dispatching_;
       }
-      if (cooperative != nullptr && !next->count_tokens_route && !next->systemone_route &&
-          !next->image_gen_route && !next->audio_speech_route && !next->sd_webui_route &&
-          !next->audio_transcription_route && !next->chat_image_route && !next->video_job &&
+      if (cooperative != nullptr && server_detail::DescribeRoute(next->route).cooperative &&
           cooperative->Supports({.options = next->request,
                                  .literal = next->literal ? &*next->literal : nullptr,
                                  .resume = next->resume.get()})) {

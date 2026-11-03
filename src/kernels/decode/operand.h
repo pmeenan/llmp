@@ -43,6 +43,7 @@ enum class DecoderId : std::uint8_t {
   kTq2_0Blocks,       // GGML: F16 scale, 256 2-bit values in 66 bytes
   kQ8_1Blocks,        // GGML: F16 delta and sum, 32 I8 quants (36 bytes)
   kQ8_KBlocks,        // GGML: F32 delta, 256 I8 quants, 16 bsums (292 bytes); F32 arithmetic
+  kPq2_0Blocks,       // PrismML: F16 scale, 128 2-bit values in 34 bytes
   kCount
 };
 
@@ -71,6 +72,8 @@ inline constexpr std::uint32_t kTq1_0Block = 256;
 inline constexpr std::uint32_t kTq1_0BlockBytes = 54;
 inline constexpr std::uint32_t kTq2_0Block = 256;
 inline constexpr std::uint32_t kTq2_0BlockBytes = 64 + 2;
+inline constexpr std::uint32_t kPq2_0Block = 128;
+inline constexpr std::uint32_t kPq2_0BlockBytes = 34;
 
 // CUTLASS's SM1xx scale atoms (format/layout.h's).
 inline constexpr std::uint64_t kAtomRows = 128;

@@ -87,11 +87,33 @@ StreamEncoder::Status StreamEncoder::Text(const StreamIdentity& identity, Stream
     }
     return {};
   }
-  if (kind == StreamText::kReasoning) {
-    return std::unexpected("Messages reasoning requires signed thinking blocks");
-  }
   if (text.empty()) {
     return {};
+  }
+  if (kind == StreamText::kReasoning) {
+    if (block_ == Block::kText) {
+      CloseBlock(sink);
+    }
+    if (block_ == Block::kNone) {
+      if (index_ == std::numeric_limits<std::uint64_t>::max()) {
+        return std::unexpected("content block index overflows");
+      }
+      Event("content_block_start",
+            std::format(R"({{"type":"content_block_start","index":{},)"
+                        R"("content_block":{{"type":"thinking","thinking":""}}}})",
+                        index_),
+            sink);
+      block_ = Block::kThinking;
+    }
+    Event("content_block_delta",
+          std::format(R"({{"type":"content_block_delta","index":{},)"
+                      R"("delta":{{"type":"thinking_delta","thinking":{}}}}})",
+                      index_, Quote(text)),
+          sink);
+    return {};
+  }
+  if (block_ == Block::kThinking) {
+    CloseBlock(sink);
   }
   if (block_ == Block::kNone) {
     if (index_ == std::numeric_limits<std::uint64_t>::max()) {
@@ -124,8 +146,9 @@ StreamEncoder::Status StreamEncoder::ToolStart(const StreamIdentity& identity, s
   if (!started_ || ended_ || block_ == Block::kTool) {
     return std::unexpected("tool start requires an active stream without a tool input");
   }
-  // Closing a text block consumes an index before the tool's own index.
-  if (index_ >= std::numeric_limits<std::uint64_t>::max() - (block_ == Block::kText ? 1U : 0U)) {
+  // Closing a text or thinking block consumes an index before the tool's own index.
+  if (index_ >= std::numeric_limits<std::uint64_t>::max() -
+                    ((block_ == Block::kText || block_ == Block::kThinking) ? 1U : 0U)) {
     return std::unexpected("content block index overflows");
   }
   CloseBlock(sink);
@@ -204,7 +227,8 @@ StreamEncoder::Status StreamEncoder::ToolEnd(const Sink& sink) {
 }
 
 StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamStop stop,
-                                         const Usage& usage, bool include_usage, const Sink& sink) {
+                                         const Usage& usage, bool include_usage, const Sink& sink,
+                                         std::optional<std::string_view> stop_sequence) {
   if (!started_ || ended_ || block_ == Block::kTool) {
     return std::unexpected("finish requires an active stream without an open tool input");
   }
@@ -225,7 +249,9 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
     } else {
       Event({},
             ChunkJson(identity.id, identity.created, identity.model, Delta::kFinish, {},
-                      stop == StreamStop::kStop ? Finish::kStop : Finish::kLength),
+                      (stop == StreamStop::kStop || stop == StreamStop::kStopSequence)
+                          ? Finish::kStop
+                          : Finish::kLength),
             sink);
     }
     if (include_usage) {
@@ -233,16 +259,19 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
     }
     sink("data: [DONE]\n\n");
   } else {
-    const std::string_view reason = stop == StreamStop::kStop     ? "end_turn"
-                                    : stop == StreamStop::kLength ? "max_tokens"
-                                                                  : "tool_use";
+    const std::string_view reason =
+        stop == StreamStop::kToolUse                                    ? "tool_use"
+        : stop == StreamStop::kLength                                   ? "max_tokens"
+        : (stop == StreamStop::kStopSequence || stop_sequence.has_value()) ? "stop_sequence"
+                                                                        : "end_turn";
+    const std::string stop_seq_json = stop_sequence.has_value() ? Quote(*stop_sequence) : "null";
     Event("message_delta",
           std::format(
               R"({{"type":"message_delta","delta":{{"stop_reason":{},)"
-              R"("stop_sequence":null}},"usage":{{"input_tokens":{},"cache_read_input_tokens":{},)"
+              R"("stop_sequence":{}}},"usage":{{"input_tokens":{},"cache_read_input_tokens":{},)"
               R"("output_tokens":{}}}}})",
-              Quote(reason), usage.prompt_tokens - usage.cached_tokens, usage.cached_tokens,
-              usage.completion_tokens),
+              Quote(reason), stop_seq_json, usage.prompt_tokens - usage.cached_tokens,
+              usage.cached_tokens, usage.completion_tokens),
           sink);
     Event("message_stop", R"({"type":"message_stop"})", sink);
   }

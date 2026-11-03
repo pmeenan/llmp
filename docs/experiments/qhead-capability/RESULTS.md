@@ -122,8 +122,7 @@ exclusive jobs, each bounded to 600 seconds and positively waited. Frozen
 binaries, their hard-linked cuBLAS libraries and hashes, source manifests,
 build receipts, initial failed compile/numerical logs, successful focused
 logs, protocol snapshots and every timing sample remain outside the repository
-under `/tmp/llmp-qhead-u7a` on Spark B; compact receipts also exist at that
-local path. They are temporary milestone evidence. This aggregate does not
+in Spark B and local scratch storage. They are temporary milestone evidence. This aggregate does not
 depend on keeping those raw files indefinitely.
 
 Output allocation sizes and SHA-256 identities (equal in all compared arms):
@@ -235,11 +234,11 @@ Compact provenance:
 
 The installed supervisor jobs `qhead-c1-build1` (shared) and
 `qhead-c1-screen1` (exclusive) were each bounded to 600 seconds, positively
-waited and completed rc 0. Scratch evidence is
-`/tmp/llmp-qhead-u7a/c1/` locally and on Spark B: `PROTOCOL.md`, collector,
+waited and completed rc 0. Scratch evidence (`PROTOCOL.md`, collector,
 `build-receipt.json`, `native-build-receipt.json`, `initial/summary.json`, all
 six `initial/*.{jsonl,stderr,receipt.json}` files, source guards, and local
-`build-supervisor.log` / `screen-supervisor.log`. Frozen libraries and executable
+`build-supervisor.log` / `screen-supervisor.log`) is kept outside Git in local
+and Spark B scratch storage. Frozen libraries and executable
 remain on Spark B. This temporary evidence follows the milestone retention
 policy. Spark B was explicitly released after its final source guard and idle
 check; subsequent work there does not affect the frozen artifacts.

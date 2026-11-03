@@ -367,6 +367,9 @@ std::expected<OwnerCommonPlan, KernelFailure> PlanFlashAttnOwnersCommon(const La
       OwnerCommonMmaCompiled(in.q->ne[0], in.v[0]->ne[0], in.mask->ne[0], in.logit_softcap) &&
       (!in.bounded_roots || AllKvCellsAligned(in));
   if (!mma) {
+    if (in.mask->ne[0] > 512) {
+      return Rejected("owner common runtime fallback is bounded to at most 512 KV cells");
+    }
     OwnerCommonPlan plan;
     plan.columns = 1;
     plan.query_tiles = static_cast<int>(in.q->ne[1]);

@@ -3,9 +3,7 @@
 
 # M3.5 Legacy LongRoPE, Parallel Attention+FFN, and Centered LayerNorm Report
 
-- **Prospective Protocol:** `/tmp/protocol-m35-legacy-longrope-parallel-layernorm.md`
 - **Protocol SHA-256:** `b3869352c44495433679faf24072d4580ed57f66ab89b2d8a47e4afd9d0b69c8`
-- **Target Worktree:** `/home/pmeenan/src/llmp-u7a-hc-post`
 - **Remote Host:** `spark-b` (NVIDIA DGX Spark, GB10, aarch64)
 
 ## 1. Summary of Changes
@@ -57,7 +55,7 @@ This spike completes the remaining legacy text-decoder capabilities across llmpa
   - `git diff --check`: PASSED (clean)
 
 ### Remote (`spark-b`, GB10 aarch64)
-- Synced worktree via `rsync -rlpc --delete --exclude=/.git --exclude=/build --exclude=/.env /home/pmeenan/src/llmp-u7a-hc-post/ spark-b:~/llmp/`.
+- Synced repository via `rsync -rlpc --delete --exclude=/.git --exclude=/build --exclude=/.env ./ spark-b:~/llmp/`.
 - Built target binaries with `spark-job start --shared --name m35-spike29-build -- ./tools/build test spark-native --target components_test spec_test`.
 - Executed tests on `spark-b`:
   - `./build/spark-native/tests/unit/components_test --gtest_filter="ComponentsTest.*LayerNorm*:ComponentsTest.*Parallel*:ComponentsTest.*LongRope*:ComponentsTest.*LinearHeadScale*"`: 5/5 PASSED (24 ms)

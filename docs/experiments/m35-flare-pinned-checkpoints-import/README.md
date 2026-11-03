@@ -6,7 +6,6 @@
 **Author:** llmpalooza contributors  
 **Date:** 2026-10-31  
 **Status:** Complete  
-**Prospective Protocol:** `/tmp/protocol-m35-flare-pinned-checkpoints-import.md`  
 **Protocol SHA-256:** `801141e7299f5737a974b59e8bdc56710ffc9620f369e59d7f9a60087e98b89f`  
 **Governing Decisions:** D-107, D-108, D-109, D-114, D-121  
 

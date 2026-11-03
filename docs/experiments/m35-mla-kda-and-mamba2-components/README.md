@@ -3,9 +3,7 @@
 
 # M3.5 Multi-Latent Attention, KDA, and Mamba2 Components Report
 
-- **Prospective Protocol:** `/tmp/protocol-m35-mla-kda-and-mamba2-components.md`
 - **Protocol SHA-256:** `c6b831c5a4e0451eec38a5f91c3fd2a826e678b8c5a4a5033797bd3dc5bba63e`
-- **Target Worktree:** `/home/pmeenan/src/llmp-u7a-hc-post`
 - **Remote Host:** `spark-b` (NVIDIA DGX Spark, GB10, aarch64)
 
 ## 1. Summary of Changes
@@ -33,8 +31,8 @@ This spike implements three key frontier attention and sequence-modeling archite
    - Implemented `Shapes`, `State`, `Emit`, `Commit`, and `Reference` for Mamba2 structured state-space sequence modeling.
    - Input projection: single fused `in_proj` projecting input to `[z, xbc, dt]`.
    - 1D depthwise causal convolution on `xbc` with optional `conv_bias`.
-   - Lowers to `b.GatedDeltaNet` where `q = c_ssm`, `k = b_ssm`, `v = x_ssm`, `g = gate`, `beta = Sigmoid(dt)`, with state shape `[state_size, head_dim, heads, 1]`.
-   - Emits gated RMSNorm with `d` skip residual connection before `out_proj`.
+   - Lowers to native `b.Fused(ir::FusedKind::kSsmScan, {x_ssm, dt_pos, w(kSsmA), b_ssm, c_ssm, w(kSsmD), s_in})` with state shape `[state_size, head_dim, heads, 1]`.
+   - Emits grouped gated RMSNorm (`RMSNorm_grouped(y * silu(z)) * w`) before `out_proj`.
    - Supports multi-segment prefill with `seg_verify` state snapshotting and `Commit` for durable state transition, verified against an exact scalar reference.
 
 4. **Catalog Registration & Declarations (`src/components/defs.h`, `src/components/catalog.cc`, `src/components/CMakeLists.txt`):**

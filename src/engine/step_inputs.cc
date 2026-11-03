@@ -104,8 +104,13 @@ std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl
         if (cell >= m.slot.read) return false;
         for (std::uint32_t row = 0; row < m.segment.rows; ++row) {
           const auto at = std::int64_t{m.segment.past} + row;
-          const bool seen = position >= 0 && (m.slot.ahead || position <= at) &&
-                            (m.slot.window == 0 || at - position < std::int64_t{m.slot.window});
+          const bool in_win =
+              m.slot.window == 0 ||
+              (m.slot.chunked
+                   ? (static_cast<std::uint64_t>(at) / m.slot.window) ==
+                         (static_cast<std::uint64_t>(position) / m.slot.window)
+                   : (at - position < std::int64_t{m.slot.window}));
+          const bool seen = position >= 0 && (m.slot.ahead || position <= at) && in_win;
           if (seen) {
             const std::uint32_t value = 0;
             std::memcpy(m.into.data() + (std::uint64_t{row} * m.slot.read + cell) * m.element_bytes,

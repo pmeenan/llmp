@@ -74,6 +74,8 @@ constexpr std::array<DecoderRow, static_cast<std::size_t>(DecoderId::kCount)> kD
      "f16", 4},
     {DecoderId::kQ8_KBlocks, Encoding::kQ8_K, Layout::kGgmlBlocks, "q8_k.ggml_blocks", kQ8_KBlock,
      "f32", 4},
+    {DecoderId::kPq2_0Blocks, Encoding::kPq2_0, Layout::kGgmlBlocks, "pq2_0.ggml_blocks",
+     kPq2_0Block, "f16", 2},
 }};
 
 constexpr bool InIdOrder() {

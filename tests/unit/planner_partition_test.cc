@@ -285,10 +285,16 @@ std::uint64_t Stream(const components::SplitStep& s) {
 
 constexpr std::array kExpertRoles{components::RoleSplit{.role = kGate, .dim = 2},
                                   components::RoleSplit{.role = kUp, .dim = 2},
-                                  components::RoleSplit{.role = kDown, .dim = 2}};
+                                  components::RoleSplit{.role = kDown, .dim = 2},
+                                  components::RoleSplit{.role = kNorm, .dim = 0xFF},
+                                  components::RoleSplit{.role = kRouter, .dim = 0xFF},
+                                  components::RoleSplit{.role = kScale, .dim = 0xFF}};
 constexpr std::array kColumnRoles{components::RoleSplit{.role = kGate, .dim = 1},
                                   components::RoleSplit{.role = kUp, .dim = 1},
-                                  components::RoleSplit{.role = kDown, .dim = 0}};
+                                  components::RoleSplit{.role = kDown, .dim = 0},
+                                  components::RoleSplit{.role = kNorm, .dim = 0xFF},
+                                  components::RoleSplit{.role = kRouter, .dim = 0xFF},
+                                  components::RoleSplit{.role = kScale, .dim = 0xFF}};
 constexpr std::array kSplits{
     components::SplitOption{
         .kind = SplitKind::kExperts,

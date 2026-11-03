@@ -10,6 +10,7 @@
 #include <functional>
 #include <limits>
 #include <new>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,34 @@ namespace sc = scheduler;
 using step_inputs::WriteComputed;
 using step_inputs::WriteRows;
 using support::Error;
+
+thread_local const ModelRunner* g_draft_logits_runner = nullptr;
+thread_local std::array<std::vector<float>, 16> g_draft_logits_by_slot{};
+thread_local std::array<bool, 16> g_draft_logits_ready{};
+}  // namespace
+
+void SetDraftLogitsReadback(ModelRunner* runner, bool enabled) {
+  g_draft_logits_runner = enabled ? runner : nullptr;
+  if (!enabled) {
+    for (std::size_t i = 0; i < g_draft_logits_ready.size(); ++i) {
+      g_draft_logits_ready[i] = false;
+      g_draft_logits_by_slot[i].clear();
+    }
+  }
+}
+
+bool TakeDraftLogitsReadback(const ModelRunner& runner, std::uint32_t slot,
+                             std::vector<float>& out) {
+  if (g_draft_logits_runner != &runner || slot >= g_draft_logits_ready.size() ||
+      !g_draft_logits_ready[slot]) {
+    return false;
+  }
+  g_draft_logits_ready[slot] = false;
+  out = std::move(g_draft_logits_by_slot[slot]);
+  return !out.empty();
+}
+
+namespace {
 // A prepared batch step's host inputs. A history counts by its length: what
 // the step reads of it (its side rows) is derived again and compared
 // (PreparedInputsMatch), never hashed whole.
@@ -1288,37 +1317,6 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
     }
   }
 
-  std::shared_ptr<ModelRunner::RoutedFlight> prepared_route;
-  if (batch_) prepared_route = std::move(batch_.data_->entries[batch_index_].route);
-  if (auto begin = runner_.BeginRouted(program, runs, *copies, *outputs, *carries, capture,
-                                       std::move(prepared_route), batch_);
-      !begin)
-    return Refused(begin.error(), transaction.FinishPreparations().has_value());
-  // Plan construction and preparation may call driver-owned lifecycle hooks.
-  // Only the current exact ledger units may proceed to recorded writes.
-  if (auto current = transaction.Revalidate(request); !current) {
-    if (!transaction.FinishPreparations()) current.error().clean = false;
-    return std::unexpected(std::move(current.error()));
-  }
-  // What the step writes, recorded before the job (incremental spill).
-  for (const pl::Segment& s : shape.segments) {
-    if (auto recorded = runner_.slots_.RecordWrite(s.slot, s.past); !recorded) {
-      if (!transaction.FinishPreparations()) return Refused(recorded.error(), false);
-      return Refused(recorded.error(), true, s.slot);
-    }
-  }
-  // What of `wrote` is the step's own work (its program's queueing), apart
-  // from what its owners owed: owed work runs whole or stays owed, so a
-  // failure after it alone leaves their states as consistent as before.
-  // A verify's saves queued: work on the stream (the job never "not
-  // started"), though they write no state.
-  for (const pl::Segment& s : shape.segments) {
-    if (auto prepared = runner_.slots_.PrepareOwed(s.slot); !prepared) {
-      const bool drained = transaction.FinishPreparations().has_value();
-      return Refused(prepared.error(),
-                     drained && !runner_.slots_.faulted() && runner_.slots_.usable(s.slot));
-    }
-  }
   for (RowRead& read : row_reads) {
     ModelRunner::RowTableState& table = *read.table;
     const int fd =
@@ -1333,18 +1331,87 @@ std::expected<void, StepRefusal> StepTransaction::PrepareState(Frame& frame) {
       (void)transaction.FinishPreparations();
       return Refused("row-table reads have unproven completion", false);
     }
-    if (auto loaded = ReadPleRows(*table.storage, fd, read.plan, table.landing,
-                                  runner_.config_.row_read_stall);
-        !loaded) {
+    table.read_ahead.Begin(*table.storage, fd, read.plan, table.landing);
+  }
+  const auto drain_read_aheads = [&]() -> bool {
+    bool all_proven = true;
+    for (RowRead& read : row_reads) {
+      ModelRunner::RowTableState& table = *read.table;
+      if (table.read_ahead.active()) {
+        table.read_ahead.Cancel();
+        if (table.storage->in_flight() != 0) {
+          (void)table.read_ahead.Wait(runner_.config_.row_read_stall);
+        }
+      }
+      if (table.storage->in_flight() != 0) {
+        table.reads_unproven = true;
+        all_proven = false;
+      }
+    }
+    return all_proven;
+  };
+  struct ResetReadAheadOnFailure {
+    decltype(drain_read_aheads)& drain;
+    bool committed = false;
+    ~ResetReadAheadOnFailure() {
+      if (!committed) (void)drain();
+    }
+  } reset_read_ahead{drain_read_aheads};
+
+  std::shared_ptr<ModelRunner::RoutedFlight> prepared_route;
+  if (batch_) prepared_route = std::move(batch_.data_->entries[batch_index_].route);
+  if (auto begin = runner_.BeginRouted(program, runs, *copies, *outputs, *carries, capture,
+                                       std::move(prepared_route), batch_);
+      !begin) {
+    const bool reads_ok = drain_read_aheads();
+    return Refused(begin.error(), transaction.FinishPreparations().has_value() && reads_ok);
+  }
+  for (RowRead& read : row_reads) {
+    if (read.table->read_ahead.active()) (void)read.table->read_ahead.Pump();
+  }
+  // Plan construction and preparation may call driver-owned lifecycle hooks.
+  // Only the current exact ledger units may proceed to recorded writes.
+  if (auto current = transaction.Revalidate(request); !current) {
+    const bool reads_ok = drain_read_aheads();
+    if (!transaction.FinishPreparations() || !reads_ok) current.error().clean = false;
+    return std::unexpected(std::move(current.error()));
+  }
+  // What the step writes, recorded before the job (incremental spill).
+  for (const pl::Segment& s : shape.segments) {
+    if (auto recorded = runner_.slots_.RecordWrite(s.slot, s.past); !recorded) {
+      const bool reads_ok = drain_read_aheads();
+      if (!transaction.FinishPreparations() || !reads_ok) return Refused(recorded.error(), false);
+      return Refused(recorded.error(), true, s.slot);
+    }
+  }
+  // What of `wrote` is the step's own work (its program's queueing), apart
+  // from what its owners owed: owed work runs whole or stays owed, so a
+  // failure after it alone leaves their states as consistent as before.
+  // A verify's saves queued: work on the stream (the job never "not
+  // started"), though they write no state.
+  for (const pl::Segment& s : shape.segments) {
+    if (auto prepared = runner_.slots_.PrepareOwed(s.slot); !prepared) {
+      const bool reads_ok = drain_read_aheads();
+      const bool drained = transaction.FinishPreparations().has_value();
+      return Refused(prepared.error(),
+                     drained && reads_ok && !runner_.slots_.faulted() &&
+                         runner_.slots_.usable(s.slot));
+    }
+  }
+  for (RowRead& read : row_reads) {
+    ModelRunner::RowTableState& table = *read.table;
+    if (auto loaded = table.read_ahead.Wait(runner_.config_.row_read_stall); !loaded) {
       if (table.storage->in_flight() != 0) {
         table.reads_unproven = true;
       }
+      const bool reads_ok = drain_read_aheads();
       const bool drained = transaction.FinishPreparations().has_value();
-      return Refused(loaded.error(), drained && !table.reads_unproven);
+      return Refused(loaded.error(), drained && reads_ok && !table.reads_unproven);
     }
     std::ranges::copy(read.plan.sources, table.sources);
     *table.count = static_cast<std::uint32_t>(read.plan.sources.size());
   }
+  reset_read_ahead.committed = true;
   reset_saving.committed = true;
   return {};
 }
@@ -1383,6 +1450,10 @@ void StepTransaction::Queue(Frame& frame) {
   posted = runner_.node_.Job(
       runner_.slots_.execution(),
       [&](providers::NativeStream native) {
+        std::optional<providers::ScopedSubmitRegion> submit_guard;
+        if (!capture) {
+          submit_guard.emplace();
+        }
         // What the owners' states owe (a verify's restore and commit)
         // before this step's own work.
         for (const pl::Segment& s : shape.segments) {
@@ -1780,6 +1851,58 @@ std::expected<StepReport, StepRefusal> StepTransaction::Publish(Frame& frame) {
   }
   if (request.readback != nullptr && request.readback->want && request.readback->take)
     ReadBack(frame);
+  if (g_draft_logits_runner == &runner_ && shape.phase == pl::Phase::kDraft &&
+      !program.retained().empty() && frame.output_base != nullptr) {
+    const auto retained = program.retained();
+    for (std::size_t s = 0; s < shape.segments.size(); ++s) {
+      const pl::Segment& segment = shape.segments[s];
+      if (!segment.greedy || segment.outputs == 0 || segment.slot >= g_draft_logits_ready.size()) {
+        continue;
+      }
+      const auto kept = std::ranges::find_if(retained, [&](const kn::OutputSlot& slot) {
+        return slot.segment == s || slot.segment == ir::kJoinedSegment;
+      });
+      if (kept == retained.end() || kept->bytes == 0 || kept->bytes % sizeof(float) != 0) {
+        continue;
+      }
+      std::uint64_t bytes = kept->bytes;
+      std::uint64_t from = kept->device_address;
+      if (kept->segment == ir::kJoinedSegment && shape.segments.size() > 1) {
+        if (kept->bytes % shape.segments.size() != 0) continue;
+        bytes = kept->bytes / shape.segments.size();
+        from += s * bytes;
+      }
+      if (bytes == 0 || bytes > frame.output_bytes || bytes % sizeof(float) != 0) {
+        continue;
+      }
+      std::string failure;
+      JobReport job;
+      const auto before = retirement_;
+      Queued();
+      const auto posted = runner_.node_.Job(
+          runner_.slots_.execution(),
+          [&](providers::NativeStream native) {
+            const auto copied =
+                providers::CopyAsync(native, frame.output_base, support::Pointer(from), bytes,
+                                     providers::CopyKind::kDeviceToHost);
+            if (copied.ok()) return sc::JobResult::kQueued;
+            failure = std::format("a draft head row's readback: {}", copied.text());
+            return sc::JobResult::kUnknown;
+          },
+          "a draft head row's readback", runner_.stream_, {}, &job);
+      retirement_ =
+          job.retirement == JobReport::Retirement::kUnproven ? Retirement::kUnproven : before;
+      if (!posted || !failure.empty() || job.retirement != JobReport::Retirement::kRetired) {
+        runner_.slots_.CheckFailedJob();
+        continue;
+      }
+      const std::size_t count = static_cast<std::size_t>(bytes / sizeof(float));
+      g_draft_logits_by_slot[segment.slot].resize(count);
+      std::memcpy(g_draft_logits_by_slot[segment.slot].data(), frame.output_base,
+                  static_cast<std::size_t>(bytes));
+      g_draft_logits_ready[segment.slot] = true;
+    }
+  }
   if (const auto& sink = runner_.config_.plan_report_sink; sink) {
     // A paid install (including lookahead) is not evidence of use. Emit
     // only after positive completion and successful state publication.
@@ -1802,6 +1925,48 @@ std::expected<StepReport, StepRefusal> StepTransaction::Publish(Frame& frame) {
     if (entry.serial == 0) program.ReportPlanRecords(sink);
   }
   return std::move(report);
+}
+
+void StepTransaction::PrefetchUpcomingPleRows(ModelRunner& runner, std::uint16_t stage,
+                                              std::span<const std::int32_t> tokens,
+                                              std::size_t current_end, std::size_t upcoming_rows) {
+  if (runner.row_tables_.empty() || current_end >= tokens.size() || upcoming_rows == 0) {
+    return;
+  }
+  const std::size_t next_end = std::min(tokens.size(), current_end + upcoming_rows);
+  const auto upcoming_tokens = tokens.subspan(current_end, next_end - current_end);
+  for (auto& table : runner.row_tables_) {
+    if (!table || table->config.weight.stage != stage || table->config.rows_per_token != 1 ||
+        table->config.weight.stage >= runner.config_.weights.size() ||
+        runner.config_.weights[table->config.weight.stage].weights == nullptr) {
+      continue;
+    }
+    const int fd =
+        runner.config_.weights[table->config.weight.stage].weights->shard_fd(table->shard);
+    if (fd < 0) continue;
+    std::vector<std::int32_t> ids;
+    ids.reserve(upcoming_tokens.size());
+    const auto table_rows = static_cast<std::int64_t>(table->table.rows);
+    for (const std::int32_t tok : upcoming_tokens) {
+      if (tok >= 0 && tok < table_rows) {
+        ids.push_back(tok);
+      }
+    }
+    if (ids.empty() || !ModelRunner::SettleRowReads(*table)) {
+      continue;
+    }
+    auto plan = PlanPleRows(table->table, ids, PleLandingBound(table->capacity), table->capacity);
+    if (!plan || plan->reads.empty()) {
+      continue;
+    }
+    if (auto loaded =
+            ReadPleRows(*table->storage, fd, *plan, table->landing, runner.config_.row_read_stall);
+        !loaded) {
+      if (table->storage->in_flight() != 0) {
+        table->reads_unproven = true;
+      }
+    }
+  }
 }
 
 }  // namespace llmp::engine

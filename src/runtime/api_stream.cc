@@ -215,12 +215,17 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
     usage_.completion_tokens = result->completion_tokens;
     usage_.cached_tokens = result->cached_tokens;
     const Finish finish = FinishReason(text_.stopped(), result->stopped, tool_count_);
+    const std::optional<std::string_view> reasoning_view =
+        reasoning_.empty() ? std::nullopt : std::optional<std::string_view>(reasoning_);
+    const std::optional<std::string_view> stop_seq_view =
+        text_.stop_sequence() ? std::optional<std::string_view>(*text_.stop_sequence())
+                              : std::nullopt;
     // The body's most: what the request memory could hold besides it.
     const std::uint64_t most = server_.memory_->capacity();
     bool funded = true;
-    if (pending_.messages_route) {
-      const auto bound =
-          MessageJsonBytes(channel_.id, pending_.request.model, content_, tool_calls_);
+    if (pending_.route == Route::kMessages) {
+      const auto bound = MessageJsonBytes(channel_.id, pending_.request.model, content_,
+                                          tool_calls_, reasoning_view, stop_seq_view);
       std::uint64_t peak = 0;
       funded = bound && !__builtin_add_overflow(std::uint64_t{*bound}, std::uint64_t{512}, &peak) &&
                body_charge.Add(*server_.memory_, peak);
@@ -228,10 +233,8 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
         body = std::unexpected(
             MemoryRefusal(*server_.memory_, peak, "serializing the completed response"));
     } else if (!pending_.literal) {
-      const auto bound = CompletionJsonBytes(
-          channel_.id, pending_.request.model, content_,
-          reasoning_.empty() ? std::nullopt : std::optional<std::string_view>(reasoning_),
-          tool_calls_);
+      const auto bound = CompletionJsonBytes(channel_.id, pending_.request.model, content_,
+                                             reasoning_view, tool_calls_);
       std::uint64_t peak = 0;
       funded = bound && !__builtin_add_overflow(std::uint64_t{*bound}, std::uint64_t{512}, &peak) &&
                body_charge.Add(*server_.memory_, peak);
@@ -240,18 +243,20 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
             MemoryRefusal(*server_.memory_, peak, "serializing the completed response"));
     }
     if (funded) {
-      if (pending_.messages_route) {
-        body = std::expected<std::string, Error>(MessageJson(
-            channel_.id, pending_.request.model, content_, finish, usage_, tool_calls_));
+      if (pending_.route == Route::kMessages) {
+        const Finish msg_finish =
+            (finish == Finish::kStop && stop_seq_view.has_value()) ? Finish::kStopSequence : finish;
+        body = std::expected<std::string, Error>(
+            MessageJson(channel_.id, pending_.request.model, content_, msg_finish, usage_,
+                        tool_calls_, reasoning_view, stop_seq_view));
       } else if (pending_.literal) {
         body =
             LiteralCompletionJson(channel_.id, channel_.created, *pending_.literal, content_,
                                   result->literal, finish, usage_, static_cast<std::size_t>(most));
       } else {
-        body = std::expected<std::string, Error>(CompletionJson(
-            channel_.id, channel_.created, pending_.request.model, content_,
-            reasoning_.empty() ? std::nullopt : std::optional<std::string_view>(reasoning_), finish,
-            usage_, tool_calls_));
+        body = std::expected<std::string, Error>(
+            CompletionJson(channel_.id, channel_.created, pending_.request.model, content_,
+                           reasoning_view, finish, usage_, tool_calls_));
       }
     }
     std::string().swap(content_);
@@ -303,7 +308,14 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
           if (!channel_.head_sent) {
             channel_.PutStart();
           }
-          channel_.PutFinish(finish, usage_, pending_.request.include_usage);
+          const std::optional<std::string_view> stop_seq_view =
+              text_.stop_sequence() ? std::optional<std::string_view>(*text_.stop_sequence())
+                                    : std::nullopt;
+          const Finish stream_finish = (pending_.route == Route::kMessages &&
+                                        finish == Finish::kStop && stop_seq_view.has_value())
+                                           ? Finish::kStopSequence
+                                           : finish;
+          channel_.PutFinish(stream_finish, usage_, pending_.request.include_usage, stop_seq_view);
           if (channel_.encoding_error) {
             status = channel_.encoding_error->status;
           }
@@ -357,7 +369,7 @@ void Server::Stream::EmitLocked(const OutputText::Out& out) {
   if (!channel_.head_sent) {
     channel_.PutStart();
   }
-  if (!out.reasoning.empty() && !pending_.messages_route) {
+  if (!out.reasoning.empty()) {
     channel_.PutText(StreamText::kReasoning, out.reasoning);
   }
   if (!out.content.empty()) {

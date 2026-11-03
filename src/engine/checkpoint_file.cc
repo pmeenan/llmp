@@ -430,30 +430,70 @@ std::expected<CheckpointFile, CheckpointFailure> CheckpointFile::CaptureWriteBeh
 
   checkpoint.digests_.reserve(ranges.size());
   std::uint64_t at = 0;
+  auto flush_window = [&](std::size_t idx, std::uint64_t file_offset)
+      -> std::expected<std::uint64_t, CheckpointFailure> {
+    const Range& r = ranges[idx];
+    Staging& win = *windows[idx % (has_two ? 2 : 1)];
+    const std::uint64_t transfer = support::Round(r.bytes, kAlignment);
+    std::memset(win.memory() + r.bytes, 0, transfer - r.bytes);
+    const auto page_bytes = std::span(win.memory(), static_cast<std::size_t>(transfer));
+    const base::Xxh3Digest page_digest = base::Xxh3_128(std::as_bytes(page_bytes));
+    auto written = platform::TransferDirectFile(checkpoint.fd_, file_offset, page_bytes, true);
+    if (!written) {
+      return Failure("writing checkpoint: " + std::system_category().message(written.error()));
+    }
+    checkpoint.digests_.push_back(page_digest);
+    checkpoint.bytes_ += r.bytes;
+    return transfer;
+  };
+
   for (std::size_t i = 0; i < ranges.size(); ++i) {
     const Range& range = ranges[i];
     if (go_on && !go_on()) {
       return Failure("checkpoint capture cancelled", false, true);
     }
     Staging& cur = *windows[i % (has_two ? 2 : 1)];
+    bool prev_flushed = false;
+    std::expected<std::uint64_t, CheckpointFailure> prev_result = std::uint64_t{0};
+    auto flush_previous = [&]() {
+      if (prev_flushed || !has_two || i == 0) return;
+      prev_flushed = true;
+      prev_result = flush_window(i - 1, at);
+    };
+    const std::function<void()> meanwhile =
+        (has_two && i > 0) ? std::function<void()>(flush_previous) : std::function<void()>{};
+
     LiveState::CopyRetirement retirement = LiveState::CopyRetirement::kProven;
-    if (auto copied = copy(cur.memory(), std::span(&range, 1), &retirement, {}); !copied) {
+    if (auto copied = copy(cur.memory(), std::span(&range, 1), &retirement, meanwhile); !copied) {
       if (retirement == LiveState::CopyRetirement::kUnproven) {
         cur.Unknown();
       }
       return Failure(copied.error(), true);
     }
-    const std::uint64_t transfer = support::Round(range.bytes, kAlignment);
-    std::memset(cur.memory() + range.bytes, 0, transfer - range.bytes);
-    const auto page_bytes = std::span(cur.memory(), static_cast<std::size_t>(transfer));
-    const base::Xxh3Digest page_digest = base::Xxh3_128(std::as_bytes(page_bytes));
-    auto written = platform::TransferDirectFile(checkpoint.fd_, at, page_bytes, true);
-    if (!written) {
-      return Failure("writing checkpoint: " + std::system_category().message(written.error()));
+    if (has_two) {
+      if (i > 0) {
+        if (!prev_flushed) {
+          flush_previous();
+        }
+        if (!prev_result) {
+          return std::unexpected(prev_result.error());
+        }
+        at += *prev_result;
+      }
+    } else {
+      auto cur_result = flush_window(i, at);
+      if (!cur_result) {
+        return std::unexpected(cur_result.error());
+      }
+      at += *cur_result;
     }
-    checkpoint.digests_.push_back(page_digest);
-    at += transfer;
-    checkpoint.bytes_ += range.bytes;
+  }
+  if (has_two && !ranges.empty()) {
+    auto last_result = flush_window(ranges.size() - 1, at);
+    if (!last_result) {
+      return std::unexpected(last_result.error());
+    }
+    at += *last_result;
   }
   if (go_on && !go_on()) {
     return Failure("checkpoint capture cancelled", false, true);

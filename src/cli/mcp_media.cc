@@ -38,7 +38,7 @@ constexpr std::string_view kMcpMediaHelp =
     "Options:\n"
     "  --endpoint URL       llmp HTTP endpoint (default $LLMP_ENDPOINT or http://127.0.0.1:8114)\n"
     "  --api-key KEY        optional API key for bearer authorization (default $LLMP_API_KEY)\n"
-    "  --timeout SECONDS    request timeout in seconds (default 300)\n"
+    "  --timeout SECONDS    request timeout in seconds (0 for unlimited, default 300)\n"
     "  --help, -h           print this help\n";
 
 constexpr std::string_view kBase64Alphabet =
@@ -461,7 +461,19 @@ std::string HandleGetVideoStatus(std::string_view id_raw, const base::json::Valu
   if (!job_id_val || !job_id_val->is_string() || job_id_val->string().empty()) {
     return MakeMcpTextError(id_raw, "id is required");
   }
-  std::string job_id = std::string(job_id_val->string());
+  const std::string_view raw_job_id = job_id_val->string();
+  if (raw_job_id.size() > 128) {
+    return MakeMcpTextError(id_raw, "invalid video job id");
+  }
+  for (const char ch : raw_job_id) {
+    const auto c = static_cast<unsigned char>(ch);
+    const bool valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9') || c == '_' || c == '-';
+    if (!valid) {
+      return MakeMcpTextError(id_raw, "invalid video job id");
+    }
+  }
+  std::string job_id(raw_job_id);
 
   bool include_content = true;
   if (auto inc = args.find("include_content"); inc && inc->is_bool()) {
@@ -500,8 +512,9 @@ std::string HandleGetVideoStatus(std::string_view id_raw, const base::json::Valu
           content_resp->second.size()));
       std::string content = "[{\"type\":\"text\",\"text\":";
       base::json::AppendQuoted(resp->second, content);
-      content += "},{\"type\":\"resource\",\"resource\":{\"uri\":\"video://" + job_id +
-                 "\",\"mimeType\":\"video/mp4\",\"blob\":";
+      content += "},{\"type\":\"resource\",\"resource\":{\"uri\":";
+      base::json::AppendQuoted("video://" + job_id, content);
+      content += ",\"mimeType\":\"video/mp4\",\"blob\":";
       base::json::AppendQuoted(b64, content);
       content += "}}]";
       return MakeMcpToolResult(id_raw, content, false);
@@ -519,6 +532,18 @@ std::string HandleGetVideoStatus(std::string_view id_raw, const base::json::Valu
 std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
     const McpMediaOptions& options, std::string_view method, std::string_view path,
     std::string_view content_type, std::string_view body) {
+  const auto has_ctl_or_space = [](std::string_view s, bool allow_space) {
+    for (const char ch : s) {
+      const auto c = static_cast<unsigned char>(ch);
+      if (c < 0x20 || c == 0x7F || (!allow_space && c == ' ')) return true;
+    }
+    return false;
+  };
+  if (has_ctl_or_space(method, false) || has_ctl_or_space(path, false) ||
+      has_ctl_or_space(options.endpoint, false) || has_ctl_or_space(content_type, true) ||
+      has_ctl_or_space(options.api_key, false)) {
+    return std::unexpected("HTTP request header or target contains control characters");
+  }
   std::string_view ep = options.endpoint;
   if (ep.starts_with("http://")) {
     ep.remove_prefix(7);
@@ -582,11 +607,13 @@ std::expected<std::pair<int, std::string>, std::string> DefaultHttpTransport(
     fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
     if (fd < 0) continue;
 
-    struct timeval tv{};
-    tv.tv_sec = options.timeout_seconds > 0 ? options.timeout_seconds : 300;
-    tv.tv_usec = 0;
-    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (options.timeout_seconds > 0) {
+      struct timeval tv{};
+      tv.tv_sec = options.timeout_seconds;
+      tv.tv_usec = 0;
+      (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
 
     if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
       break;
@@ -831,14 +858,16 @@ int RunMcpMedia(std::span<const std::string_view> args, std::FILE* in, std::FILE
       options.api_key = std::string(args[++i]);
     } else if (args[i] == "--timeout") {
       if (i + 1 >= args.size() || args[i + 1].empty()) {
-        std::fwrite("llmp: --timeout needs a positive integer in seconds\n", 1, 54, err);
+        std::fwrite("llmp: --timeout needs a non-negative integer in seconds (0 for unlimited)\n",
+                    1, 74, err);
         return kExitUsage;
       }
-      int timeout = 0;
+      int timeout = -1;
       auto sv = args[++i];
       auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), timeout);
-      if (ec != std::errc() || timeout <= 0) {
-        std::fwrite("llmp: --timeout needs a positive integer in seconds\n", 1, 54, err);
+      if (ec != std::errc() || ptr != sv.data() + sv.size() || timeout < 0) {
+        std::fwrite("llmp: --timeout needs a non-negative integer in seconds (0 for unlimited)\n",
+                    1, 74, err);
         return kExitUsage;
       }
       options.timeout_seconds = timeout;

@@ -3,9 +3,7 @@
 
 # M3.5 MLX Affine Checkpoint Qualification and Tool-Call Grammar / Sampling Qualification Report
 
-- **Prospective Protocol:** `/tmp/protocol-m35-mlx-affine-and-tool-calls-qualification.md`
 - **Protocol SHA-256:** `0a01f56f84a9fd6f54c7508515859db25f070657912f88ebd1ffe90a18b32f52`
-- **Target Worktree:** `/home/pmeenan/src/llmp-qsa-prep-pool`
 
 ## 1. Summary of Changes
 

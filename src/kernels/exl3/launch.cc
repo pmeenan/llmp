@@ -119,15 +119,16 @@ std::expected<std::unique_ptr<LaunchContext>, KernelFailure> LaunchContext::Crea
     for (int shape = 1; shape <= kShapes; ++shape) {
       for (const bool fp32 : {false, true}) {
         for (const void* kernel :
-             {llmp_exl3::GemmKernel(UpstreamCodebook(codebook), bits, shape, fp32),
-              llmp_exl3::MultiGemmKernel(UpstreamCodebook(codebook), bits, shape, fp32)}) {
+             {llmp_exl3::GemmKernel(UpstreamCodebook(codebook), bits, shape, fp32, half_bit),
+              llmp_exl3::MultiGemmKernel(UpstreamCodebook(codebook), bits, shape, fp32,
+                                         half_bit)}) {
           if (kernel == nullptr ||
               cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                    kGemmSharedMemory) != cudaSuccess) {
             (void)cudaGetLastError();
             return Rejected(std::format(
-                "the K = {} shape {} GEMM kernels cannot take {} bytes of shared memory", bits,
-                shape, kGemmSharedMemory));
+                "the K = {}{} shape {} GEMM kernels cannot take {} bytes of shared memory", bits,
+                half_bit ? ".5" : "", shape, kGemmSharedMemory));
           }
         }
       }
@@ -257,24 +258,26 @@ std::expected<int, KernelFailure> LaunchContext::Coresident(const void* kernel, 
 }
 
 std::expected<int, KernelFailure> LaunchContext::GemmCoresident(format::Codebook codebook, int bits,
-                                                                int shape, Output output) {
+                                                                int shape, Output output,
+                                                                bool half_bit) {
   if (shape < 1 || shape > kShapes) {
     return Rejected(std::format("tile shape {}", shape));
   }
-  return Coresident(
-      llmp_exl3::GemmKernel(UpstreamCodebook(codebook), bits, shape, output == Output::kF32),
-      kBlockDim.at(static_cast<std::size_t>(shape)), kGemmSharedMemory);
+  return Coresident(llmp_exl3::GemmKernel(UpstreamCodebook(codebook), bits, shape,
+                                          output == Output::kF32, half_bit),
+                    kBlockDim.at(static_cast<std::size_t>(shape)), kGemmSharedMemory);
 }
 
 std::expected<int, KernelFailure> LaunchContext::MultiGemmCoresident(format::Codebook codebook,
                                                                      int bits, int shape,
-                                                                     Output output) {
+                                                                     Output output,
+                                                                     bool half_bit) {
   if (shape < 1 || shape > kShapes) {
     return Rejected(std::format("tile shape {}", shape));
   }
-  return Coresident(
-      llmp_exl3::MultiGemmKernel(UpstreamCodebook(codebook), bits, shape, output == Output::kF32),
-      kBlockDim.at(static_cast<std::size_t>(shape)), kGemmSharedMemory);
+  return Coresident(llmp_exl3::MultiGemmKernel(UpstreamCodebook(codebook), bits, shape,
+                                               output == Output::kF32, half_bit),
+                    kBlockDim.at(static_cast<std::size_t>(shape)), kGemmSharedMemory);
 }
 
 std::expected<int, KernelFailure> LaunchContext::GemvCoresident(format::Codebook codebook, int bits,
@@ -304,15 +307,17 @@ std::expected<std::optional<GemvPlan>, KernelFailure> LaunchContext::UpstreamGem
 
 std::expected<void, KernelFailure> LaunchContext::Gemm(const LinearOperands& o,
                                                        const GemmPlan& plan) {
-  auto coresident = GemmCoresident(o.weights.codebook, o.weights.bits, plan.shape, o.output);
+  auto coresident =
+      GemmCoresident(o.weights.codebook, o.weights.bits, plan.shape, o.output, o.weights.half_bit);
   if (!coresident) {
     return std::unexpected(coresident.error());
   }
   if (auto checked = CheckGemm(o, plan, *coresident, locks_); !checked) {
     return checked;
   }
-  const void* kernel = llmp_exl3::GemmKernel(UpstreamCodebook(o.weights.codebook), o.weights.bits,
-                                             plan.shape, o.output == Output::kF32);
+  const void* kernel =
+      llmp_exl3::GemmKernel(UpstreamCodebook(o.weights.codebook), o.weights.bits, plan.shape,
+                            o.output == Output::kF32, o.weights.half_bit);
   auto stream = Begin();
   if (!stream) {
     return std::unexpected(stream.error());
@@ -377,15 +382,17 @@ std::expected<void, KernelFailure> LaunchContext::Gemv(const LinearOperands& o,
 
 std::expected<void, KernelFailure> LaunchContext::MultiGemm(const MultiLinearOperands& o,
                                                             const MultiGemmPlan& plan) {
-  auto coresident = MultiGemmCoresident(o.first.codebook, o.first.bits, plan.shape, o.output);
+  auto coresident =
+      MultiGemmCoresident(o.first.codebook, o.first.bits, plan.shape, o.output, o.first.half_bit);
   if (!coresident) {
     return std::unexpected(coresident.error());
   }
   if (auto checked = CheckMultiGemm(o, plan, *coresident, locks_); !checked) {
     return checked;
   }
-  const void* kernel = llmp_exl3::MultiGemmKernel(UpstreamCodebook(o.first.codebook), o.first.bits,
-                                                  plan.shape, o.output == Output::kF32);
+  const void* kernel =
+      llmp_exl3::MultiGemmKernel(UpstreamCodebook(o.first.codebook), o.first.bits, plan.shape,
+                                 o.output == Output::kF32, o.first.half_bit);
   auto stream = Begin();
   if (!stream) {
     return std::unexpected(stream.error());
@@ -424,16 +431,77 @@ std::expected<void, KernelFailure> LaunchContext::MultiGemm(const MultiLinearOpe
       kGemmSharedMemory, static_cast<cudaStream_t>(*stream))));
 }
 
+std::expected<void, KernelFailure> LaunchContext::RoutedGemm(const RoutedLinearOperands& o,
+                                                             const MultiGemmPlan& plan) {
+  auto coresident = MultiGemmCoresident(o.weights.codebook, o.weights.bits, plan.shape, o.output,
+                                        o.weights.half_bit);
+  if (!coresident) {
+    return std::unexpected(coresident.error());
+  }
+  if (auto checked = CheckRoutedGemm(o, plan, *coresident, locks_); !checked) {
+    return checked;
+  }
+  const void* kernel =
+      llmp_exl3::MultiGemmKernel(UpstreamCodebook(o.weights.codebook), o.weights.bits, plan.shape,
+                                 o.output == Output::kF32, o.weights.half_bit);
+  {
+    auto stream = Begin();
+    if (!stream) {
+      return std::unexpected(stream.error());
+    }
+    if (auto prepared = End(LaunchPrepareRoutedLinear(*stream, o)); !prepared) {
+      return prepared;
+    }
+  }
+  auto stream = Begin();
+  if (!stream) {
+    return AfterQueued(std::unexpected(stream.error()));
+  }
+  const int pairs = o.used * o.tokens;
+  const bool single_input = (o.x_prepared == 0 && o.tokens == 1 && o.x_lanes == 1);
+  void* a = Pointer(o.x_prepared != 0 ? o.x_prepared : o.x);
+  void* b_list = Pointer(o.trellis_table);
+  void* c = Pointer(o.y);
+  int size_m = 1;
+  int size_k = o.weights.k;
+  int size_n = o.weights.n;
+  void* locks = Pointer(locks_);
+  void* suh_list = Pointer(o.suh_table);
+  void* a_had = Pointer(o.a_had);
+  void* svh_list = Pointer(o.svh_table);
+  void* indices = nullptr;
+  void* weights = nullptr;
+  int bszm_in = single_input ? 1 : pairs;
+  int bszm_out = pairs;
+  int min_index = -1;
+  int max_index = -1;
+  int num_tokens = 1;
+  void* size_n_list = nullptr;
+  void* c_list = nullptr;
+  void* n_stride_list = nullptr;
+  void* had_src_list = nullptr;
+  int num_had_src = 0;
+  auto args = Arguments(a, b_list, c, size_m, size_k, size_n, locks, suh_list, a_had, svh_list,
+                        indices, weights, bszm_in, bszm_out, min_index, max_index, num_tokens,
+                        size_n_list, c_list, n_stride_list, had_src_list, num_had_src);
+  return AfterQueued(End(Launched(cudaLaunchCooperativeKernel(
+      kernel, dim3(static_cast<unsigned>(plan.blocks), 1, static_cast<unsigned>(plan.concurrency)),
+      dim3(static_cast<unsigned>(kBlockDim.at(static_cast<std::size_t>(plan.shape)))), args.data(),
+      kGemmSharedMemory, static_cast<cudaStream_t>(*stream)))));
+}
+
 std::expected<void, KernelFailure> LaunchContext::Reconstruct(const ReconstructOperands& o) {
   if (auto checked = CheckReconstruct(o); !checked) {
     return checked;
   }
   const void* kernel =
-      o.fused
-          ? llmp_exl3::ReconstructHadKernel(UpstreamCodebook(o.weights.codebook), o.weights.bits)
-          : llmp_exl3::ReconstructKernel(UpstreamCodebook(o.weights.codebook), o.weights.bits);
+      o.fused ? llmp_exl3::ReconstructHadKernel(UpstreamCodebook(o.weights.codebook),
+                                                o.weights.bits, o.weights.half_bit)
+              : llmp_exl3::ReconstructKernel(UpstreamCodebook(o.weights.codebook), o.weights.bits,
+                                             o.weights.half_bit);
   if (kernel == nullptr) {
-    return Rejected(std::format("no reconstruction kernel for K = {}", o.weights.bits));
+    return Rejected(std::format("no reconstruction kernel for K = {}{}", o.weights.bits,
+                                o.weights.half_bit ? ".5" : ""));
   }
   auto stream = Begin();
   if (!stream) {
@@ -534,9 +602,11 @@ std::expected<PackedCapacity, std::string> QueryPackedCapacity(int device) {
         for (const bool multi : {false, true}) {
           const void* kernel =
               multi ? llmp_exl3::MultiGemmKernel(UpstreamCodebook(rates[rate].codebook),
-                                                 rates[rate].bits, shape, output != 0)
+                                                 rates[rate].bits, shape, output != 0,
+                                                 rates[rate].half_bit)
                     : llmp_exl3::GemmKernel(UpstreamCodebook(rates[rate].codebook),
-                                            rates[rate].bits, shape, output != 0);
+                                            rates[rate].bits, shape, output != 0,
+                                            rates[rate].half_bit);
           int per_sm = 0;
           if (kernel != nullptr &&
               cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,

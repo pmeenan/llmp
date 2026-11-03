@@ -3,9 +3,7 @@
 
 # M3.5 Nemotron-H Hybrid Mamba2 + Attention + MoE Mapping Report
 
-- **Prospective Protocol:** `/tmp/protocol-m35-nemotron-h-mapping.md`
 - **Protocol SHA-256:** `7934e60bdb241992433fa091274a804409742705cd4dafd7447c55935f33d7e9`
-- **Target Worktree:** `/home/pmeenan/src/llmp-u7a-hc-post`
 - **Remote Host:** `spark-b` (NVIDIA DGX Spark, GB10, aarch64)
 
 ## 1. Summary of Changes

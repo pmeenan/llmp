@@ -7,7 +7,6 @@ This spike implements the concurrent batching, copy-on-fork branch scheduling, a
 
 ## Prospective Protocol
 
-- **Protocol Path:** `/tmp/protocol-m35-concurrent-batching-and-fork-scheduler.md`
 - **Protocol SHA-256:** `46735b91a282d85bfa3c41e6d994869460bd46f1a3179acde27974868cb41e70`
 
 ## Components Implemented

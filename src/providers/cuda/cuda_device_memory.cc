@@ -20,6 +20,7 @@
 #include "base/bytes.h"
 #include "providers/cuda/cuda_errors.h"
 #include "providers/device_memory.h"
+#include "providers/device_runtime.h"
 
 namespace llmp::providers::cuda {
 namespace {
@@ -62,6 +63,10 @@ class CudaDeviceMemory final : public VmmProvider {
 
  protected:
   std::expected<std::uint64_t, Failure> DoReserve(Bytes size) override {
+    if (!GuardBlockingDriverCall().ok()) {
+      return std::unexpected(Failure{.error = ProviderError::kFailed,
+                                     .detail = "cuMemAddressReserve in submit region"});
+    }
     if (auto current = Current(); !current) {
       return std::unexpected(current.error());
     }
@@ -75,11 +80,19 @@ class CudaDeviceMemory final : public VmmProvider {
   }
 
   std::expected<void, Failure> DoFree(std::uint64_t base, Bytes size) override {
+    if (!GuardBlockingDriverCall().ok()) {
+      return std::unexpected(
+          Failure{.error = ProviderError::kFailed, .detail = "cuMemAddressFree in submit region"});
+    }
     return Call(cuMemAddressFree(Pointer(base), size.value()), "cuMemAddressFree");
   }
 
   std::expected<Handle, Failure> DoCreate(const AllocationClass& allocation_class,
                                           Bytes size) override {
+    if (!GuardBlockingDriverCall().ok()) {
+      return std::unexpected(
+          Failure{.error = ProviderError::kFailed, .detail = "cuMemCreate in submit region"});
+    }
     if (auto current = Current(); !current) {
       return std::unexpected(current.error());
     }
@@ -93,10 +106,18 @@ class CudaDeviceMemory final : public VmmProvider {
   }
 
   std::expected<void, Failure> DoRelease(Handle handle, Bytes /*size*/) override {
+    if (!GuardBlockingDriverCall().ok()) {
+      return std::unexpected(
+          Failure{.error = ProviderError::kFailed, .detail = "cuMemRelease in submit region"});
+    }
     return Call(cuMemRelease(static_cast<CUmemGenericAllocationHandle>(handle)), "cuMemRelease");
   }
 
   std::expected<void, Failure> DoMap(std::uint64_t address, Bytes size, Handle handle) override {
+    if (!GuardBlockingDriverCall().ok()) {
+      return std::unexpected(
+          Failure{.error = ProviderError::kFailed, .detail = "cuMemMap in submit region"});
+    }
     return Call(cuMemMap(Pointer(address), size.value(), 0,
                          static_cast<CUmemGenericAllocationHandle>(handle), 0),
                 "cuMemMap");
@@ -104,6 +125,10 @@ class CudaDeviceMemory final : public VmmProvider {
 
   std::expected<void, Failure> DoSetAccess(std::uint64_t address, Bytes size, Access access,
                                            bool host) override {
+    if (!GuardBlockingDriverCall().ok()) {
+      return std::unexpected(
+          Failure{.error = ProviderError::kFailed, .detail = "cuMemSetAccess in submit region"});
+    }
     CUmemAccess_flags flags = CU_MEM_ACCESS_FLAGS_PROT_NONE;
     if (access == Access::kRead) {
       flags = CU_MEM_ACCESS_FLAGS_PROT_READ;
@@ -127,6 +152,10 @@ class CudaDeviceMemory final : public VmmProvider {
   }
 
   std::expected<void, Failure> DoUnmap(std::uint64_t address, Bytes size) override {
+    if (!GuardBlockingDriverCall().ok()) {
+      return std::unexpected(
+          Failure{.error = ProviderError::kFailed, .detail = "cuMemUnmap in submit region"});
+    }
     return Call(cuMemUnmap(Pointer(address), size.value()), "cuMemUnmap");
   }
 
@@ -138,10 +167,20 @@ class CudaDeviceMemory final : public VmmProvider {
       std::memset(reinterpret_cast<void*>(address), 0xa5, size.value());
       return {};
     }
+    if (!GuardBlockingDriverCall().ok()) {
+      return std::unexpected(
+          Failure{.error = ProviderError::kFailed, .detail = "cuMemsetD8 in submit region"});
+    }
     if (auto current = Current(); !current) {
       return std::unexpected(current.error());
     }
-    return Call(cuMemsetD8(Pointer(address), 0xa5, size.value()), "cuMemsetD8");
+    if (auto filled = Call(cuMemsetD8(Pointer(address), 0xa5, size.value()), "cuMemsetD8");
+        !filled) {
+      return filled;
+    }
+    // Synchronize the legacy default stream so the poison fill completes before
+    // Remap returns and cannot race non-blocking execution streams.
+    return Call(cuStreamSynchronize(nullptr), "cuStreamSynchronize");
   }
 
  private:

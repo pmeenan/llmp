@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "artifact/artifact.h"
+#include "base/media.h"
 
 namespace llmp::model {
 namespace {
@@ -39,59 +40,6 @@ std::string Named(std::string_view pattern, std::uint32_t index) {
 }
 std::string Joined(std::string_view prefix, std::string_view suffix) {
   return std::string(prefix) + std::string(suffix);
-}
-
-std::uint32_t Crc32(std::span<const std::uint8_t> a, std::span<const std::uint8_t> b = {}) {
-  static const auto table = [] {
-    std::array<std::uint32_t, 256> t{};
-    for (std::uint32_t i = 0; i < 256; ++i) {
-      std::uint32_t c = i;
-      for (int k = 0; k < 8; ++k) {
-        c = (c & 1) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
-      }
-      t[i] = c;
-    }
-    return t;
-  }();
-  std::uint32_t crc = 0xFFFFFFFFU;
-  for (std::uint8_t byte : a) {
-    crc = table[(crc ^ byte) & 0xFF] ^ (crc >> 8);
-  }
-  for (std::uint8_t byte : b) {
-    crc = table[(crc ^ byte) & 0xFF] ^ (crc >> 8);
-  }
-  return ~crc;
-}
-
-void WriteUint32Be(std::vector<std::uint8_t>& buf, std::uint32_t val) {
-  buf.push_back(static_cast<std::uint8_t>((val >> 24) & 0xFF));
-  buf.push_back(static_cast<std::uint8_t>((val >> 16) & 0xFF));
-  buf.push_back(static_cast<std::uint8_t>((val >> 8) & 0xFF));
-  buf.push_back(static_cast<std::uint8_t>(val & 0xFF));
-}
-
-void WriteChunk(std::vector<std::uint8_t>& out, std::string_view type,
-                std::span<const std::uint8_t> data) {
-  WriteUint32Be(out, static_cast<std::uint32_t>(data.size()));
-  const auto type_span = std::span<const std::uint8_t>(
-      reinterpret_cast<const std::uint8_t*>(type.data()), type.size());
-  out.insert(out.end(), type_span.begin(), type_span.end());
-  out.insert(out.end(), data.begin(), data.end());
-  const std::uint32_t crc = Crc32(type_span, data);
-  WriteUint32Be(out, crc);
-}
-
-void UpdateAdler32(std::uint32_t& s1, std::uint32_t& s2, std::span<const std::uint8_t> data) {
-  std::size_t i = 0;
-  while (i < data.size()) {
-    const std::size_t batch = std::min<std::size_t>(data.size() - i, 5552);
-    for (std::size_t end = i + batch; i < end; ++i) {
-      s1 += data[i];
-      s2 += s1;
-    }
-    s1 %= 65521;
-    s2 %= 65521;
-  }
 }
 
 // The decoder's tensors and steps, built together.
@@ -711,277 +659,22 @@ std::expected<AdjustedImageSize, std::string> ParseAndAdjustImageSize(
 std::expected<std::vector<std::uint8_t>, std::string> EncodePng(
     std::span<const std::uint8_t> pixels, std::uint32_t channels, std::uint32_t height,
     std::uint32_t width) {
-  if (channels != 3 && channels != 4) {
-    return Refused(
-        std::format("EncodePng: channels must be 3 (RGB) or 4 (RGBA), got {}", channels));
-  }
-  if (height == 0 || width == 0) {
-    return Refused("EncodePng: dimensions must be positive");
-  }
-  const std::uint64_t expected_pixels = std::uint64_t{height} * width;
-  const std::uint64_t expected_bytes = expected_pixels * channels;
-  if (pixels.size() != expected_bytes) {
-    return Refused(
-        std::format("EncodePng: pixel buffer size {} does not match dimensions {}x{} and channels "
-                    "{} (expected {})",
-                    pixels.size(), width, height, channels, expected_bytes));
-  }
-
-  // PNG signature
-  std::vector<std::uint8_t> out = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
-
-  // IHDR chunk
-  std::vector<std::uint8_t> ihdr;
-  ihdr.reserve(13);
-  WriteUint32Be(ihdr, width);
-  WriteUint32Be(ihdr, height);
-  ihdr.push_back(8);                      // bit depth: 8
-  ihdr.push_back(channels == 3 ? 2 : 6);  // color type: 2 (RGB) or 6 (RGBA)
-  ihdr.push_back(0);                      // compression: 0 (deflate)
-  ihdr.push_back(0);                      // filter: 0 (standard)
-  ihdr.push_back(0);                      // interlace: 0 (none)
-  WriteChunk(out, "IHDR", ihdr);
-
-  // Uncompressed filtered scanlines (filter byte 0 per scanline)
-  const std::size_t row_bytes = std::size_t{width} * channels;
-  std::vector<std::uint8_t> raw;
-  raw.reserve(std::size_t{height} * (1 + row_bytes));
-  for (std::uint32_t y = 0; y < height; ++y) {
-    raw.push_back(0);  // filter type 0: None
-    const auto row = pixels.subspan(y * row_bytes, row_bytes);
-    raw.insert(raw.end(), row.begin(), row.end());
-  }
-
-  // Adler-32 of raw stream
-  std::uint32_t s1 = 1;
-  std::uint32_t s2 = 0;
-  UpdateAdler32(s1, s2, raw);
-  const std::uint32_t adler = (s2 << 16) | s1;
-
-  // IDAT chunk with zlib stream (RFC 1950 + RFC 1951 stored blocks)
-  std::vector<std::uint8_t> idat;
-  idat.push_back(0x78);  // CMF: deflate, 32K window
-  idat.push_back(0x01);  // FLG: check bits (0x7801 % 31 == 0)
-
-  constexpr std::size_t kMaxBlock = 65535;
-  std::size_t offset = 0;
-  do {
-    const std::size_t block_len = std::min(raw.size() - offset, kMaxBlock);
-    const bool is_final = (offset + block_len == raw.size());
-    idat.push_back(is_final ? 0x01 : 0x00);
-    const auto len = static_cast<std::uint16_t>(block_len);
-    const auto nlen = static_cast<std::uint16_t>(~len);
-    idat.push_back(static_cast<std::uint8_t>(len & 0xFF));
-    idat.push_back(static_cast<std::uint8_t>((len >> 8) & 0xFF));
-    idat.push_back(static_cast<std::uint8_t>(nlen & 0xFF));
-    idat.push_back(static_cast<std::uint8_t>((nlen >> 8) & 0xFF));
-    if (block_len > 0) {
-      const auto block_span = std::span(raw).subspan(offset, block_len);
-      idat.insert(idat.end(), block_span.begin(), block_span.end());
-    }
-    offset += block_len;
-  } while (offset < raw.size());
-
-  WriteUint32Be(idat, adler);
-  WriteChunk(out, "IDAT", idat);
-
-  // IEND chunk
-  WriteChunk(out, "IEND", {});
-
-  return out;
+  return base::EncodePng(pixels, channels, height, width);
 }
 
 std::expected<ImageHeaderInfo, std::string> InspectImageHeader(std::span<const std::uint8_t> bytes,
                                                                std::uint64_t max_bytes,
                                                                std::uint64_t max_pixels) {
-  if (max_bytes > 0 && bytes.size() > max_bytes) {
-    return Refused(
-        std::format("image size {} bytes exceeds max_bytes bound {}", bytes.size(), max_bytes));
+  auto res = base::InspectImageHeader(bytes, max_bytes, max_pixels);
+  if (!res.has_value()) {
+    return Refused(std::move(res.error()));
   }
-  if (bytes.size() < 12) {
-    return Refused("image data too short for header inspection");
-  }
-
-  std::string_view format;
-  std::uint32_t width = 0;
-  std::uint32_t height = 0;
-  std::uint32_t channels = 0;
-
-  // 1. PNG
-  static constexpr std::array<std::uint8_t, 8> kPngSig = {0x89, 0x50, 0x4E, 0x47,
-                                                          0x0D, 0x0A, 0x1A, 0x0A};
-  if (bytes.size() >= 8 && std::equal(kPngSig.begin(), kPngSig.end(), bytes.begin())) {
-    format = "png";
-    if (bytes.size() < 29) {
-      return Refused("truncated PNG image: missing or incomplete IHDR chunk");
-    }
-    // Check first chunk is IHDR with standard 13-byte payload
-    const std::uint32_t ihdr_len = (static_cast<std::uint32_t>(bytes[8]) << 24) |
-                                   (static_cast<std::uint32_t>(bytes[9]) << 16) |
-                                   (static_cast<std::uint32_t>(bytes[10]) << 8) | bytes[11];
-    if (ihdr_len != 13 || bytes[12] != 'I' || bytes[13] != 'H' || bytes[14] != 'D' ||
-        bytes[15] != 'R') {
-      return Refused("invalid PNG: first chunk is not a 13-byte IHDR");
-    }
-    width = (static_cast<std::uint32_t>(bytes[16]) << 24) |
-            (static_cast<std::uint32_t>(bytes[17]) << 16) |
-            (static_cast<std::uint32_t>(bytes[18]) << 8) | bytes[19];
-    height = (static_cast<std::uint32_t>(bytes[20]) << 24) |
-             (static_cast<std::uint32_t>(bytes[21]) << 16) |
-             (static_cast<std::uint32_t>(bytes[22]) << 8) | bytes[23];
-    const std::uint8_t color_type = bytes[25];
-    switch (color_type) {
-      case 0:
-        channels = 1;
-        break;  // Grayscale
-      case 2:
-        channels = 3;
-        break;  // RGB
-      case 3:
-        channels = 3;
-        break;  // Palette / Indexed
-      case 4:
-        channels = 2;
-        break;  // Grayscale + Alpha
-      case 6:
-        channels = 4;
-        break;  // RGBA
-      default:
-        return Refused(std::format("unsupported PNG color type {}", color_type));
-    }
-  } else if (bytes[0] == 0xFF && bytes[1] == 0xD8) {
-    // 2. JPEG
-    format = "jpeg";
-    std::size_t offset = 2;
-    bool found_sof = false;
-    while (offset < bytes.size()) {
-      if (bytes[offset] != 0xFF) {
-        return Refused(std::format("malformed JPEG: expected 0xFF marker at offset {}", offset));
-      }
-      while (offset < bytes.size() && bytes[offset] == 0xFF) {
-        ++offset;
-      }
-      if (offset >= bytes.size()) {
-        return Refused("truncated JPEG: marker prefix without marker code");
-      }
-      const std::uint8_t marker = bytes[offset++];
-      if (marker == 0xD8) continue;                                        // SOI
-      if (marker == 0xD9) break;                                           // EOI
-      if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;  // Standalone markers
-      if (offset + 2 > bytes.size()) {
-        return Refused("truncated JPEG: missing segment length");
-      }
-      const std::uint32_t seg_len =
-          (static_cast<std::uint32_t>(bytes[offset]) << 8) | bytes[offset + 1];
-      if (seg_len < 2) {
-        return Refused("invalid JPEG: segment length less than 2");
-      }
-      if (offset + seg_len > bytes.size()) {
-        return Refused("truncated JPEG: segment exceeds available data");
-      }
-      const bool is_sof = (marker >= 0xC0 && marker <= 0xC3) ||
-                          (marker >= 0xC5 && marker <= 0xC7) ||
-                          (marker >= 0xC9 && marker <= 0xCB) || (marker >= 0xCD && marker <= 0xCF);
-      if (is_sof) {
-        if (seg_len < 8) {
-          return Refused("invalid JPEG SOF segment length");
-        }
-        height = (static_cast<std::uint32_t>(bytes[offset + 3]) << 8) | bytes[offset + 4];
-        width = (static_cast<std::uint32_t>(bytes[offset + 5]) << 8) | bytes[offset + 6];
-        channels = bytes[offset + 7];
-        found_sof = true;
-        break;
-      }
-      if (marker == 0xDA) {  // Start of scan
-        break;
-      }
-      offset += seg_len;
-    }
-    if (!found_sof) {
-      return Refused("JPEG image missing SOF marker before scan/EOI");
-    }
-  } else if (bytes.size() >= 12 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' &&
-             bytes[3] == 'F' && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' &&
-             bytes[11] == 'P') {
-    // 3. WebP
-    format = "webp";
-    std::size_t offset = 12;
-    bool found_image_chunk = false;
-    while (offset + 8 <= bytes.size()) {
-      const std::string_view fourcc(reinterpret_cast<const char*>(&bytes[offset]), 4);
-      const std::uint32_t chunk_len = static_cast<std::uint32_t>(bytes[offset + 4]) |
-                                      (static_cast<std::uint32_t>(bytes[offset + 5]) << 8) |
-                                      (static_cast<std::uint32_t>(bytes[offset + 6]) << 16) |
-                                      (static_cast<std::uint32_t>(bytes[offset + 7]) << 24);
-      const std::size_t payload = offset + 8;
-      if (std::size_t{chunk_len} > bytes.size() - payload) {
-        return Refused("truncated WebP chunk data");
-      }
-      if (fourcc == "VP8X") {
-        if (chunk_len < 10) return Refused("truncated WebP VP8X chunk");
-        const std::uint8_t flags = bytes[payload];
-        width = 1 + (static_cast<std::uint32_t>(bytes[payload + 4]) |
-                     (static_cast<std::uint32_t>(bytes[payload + 5]) << 8) |
-                     (static_cast<std::uint32_t>(bytes[payload + 6]) << 16));
-        height = 1 + (static_cast<std::uint32_t>(bytes[payload + 7]) |
-                      (static_cast<std::uint32_t>(bytes[payload + 8]) << 8) |
-                      (static_cast<std::uint32_t>(bytes[payload + 9]) << 16));
-        channels = (flags & 0x10) ? 4 : 3;
-        found_image_chunk = true;
-        break;
-      }
-      if (fourcc == "VP8 ") {
-        if (chunk_len < 10) return Refused("truncated WebP VP8 chunk");
-        // Start code: 0x9D 0x01 0x2A
-        if (bytes[payload + 3] != 0x9D || bytes[payload + 4] != 0x01 ||
-            bytes[payload + 5] != 0x2A) {
-          return Refused("invalid WebP VP8 start code");
-        }
-        width = (static_cast<std::uint32_t>(bytes[payload + 6]) |
-                 (static_cast<std::uint32_t>(bytes[payload + 7]) << 8)) &
-                0x3FFF;
-        height = (static_cast<std::uint32_t>(bytes[payload + 8]) |
-                  (static_cast<std::uint32_t>(bytes[payload + 9]) << 8)) &
-                 0x3FFF;
-        channels = 3;
-        found_image_chunk = true;
-        break;
-      }
-      if (fourcc == "VP8L") {
-        if (chunk_len < 5) return Refused("truncated WebP VP8L chunk");
-        if (bytes[payload] != 0x2F) return Refused("invalid WebP VP8L signature");
-        const std::uint32_t val = static_cast<std::uint32_t>(bytes[payload + 1]) |
-                                  (static_cast<std::uint32_t>(bytes[payload + 2]) << 8) |
-                                  (static_cast<std::uint32_t>(bytes[payload + 3]) << 16) |
-                                  (static_cast<std::uint32_t>(bytes[payload + 4]) << 24);
-        width = (val & 0x3FFF) + 1;
-        height = ((val >> 14) & 0x3FFF) + 1;
-        channels = ((val >> 28) & 1) ? 4 : 3;
-        found_image_chunk = true;
-        break;
-      }
-      const std::size_t padded = std::size_t{chunk_len} + (std::size_t{chunk_len} & 1U);
-      if (padded > bytes.size() - payload) break;
-      offset = payload + padded;
-    }
-    if (!found_image_chunk) {
-      return Refused("WebP missing valid VP8/VP8L/VP8X chunk");
-    }
-  } else {
-    return Refused("unrecognized image format");
-  }
-
-  if (width == 0 || height == 0) {
-    return Refused(std::format("{} image has zero dimensions: {}x{}", format, width, height));
-  }
-
-  const ImageHeaderInfo info{
-      .format = format, .width = width, .height = height, .channels = channels};
-  if (max_pixels > 0 && info.pixels() > max_pixels) {
-    return Refused(std::format("image dimensions {}x{} ({} pixels) exceed max_pixels bound {}",
-                               info.width, info.height, info.pixels(), max_pixels));
-  }
-  return info;
+  return ImageHeaderInfo{
+      .format = res->format,
+      .width = res->width,
+      .height = res->height,
+      .channels = res->channels,
+  };
 }
 
 }  // namespace llmp::model

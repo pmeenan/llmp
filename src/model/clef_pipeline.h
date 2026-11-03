@@ -181,6 +181,10 @@ struct ClefBatchItem {
   const ClefEncodedRecord* record = nullptr;
 };
 
+// Upper bound on host workspace bytes allocated during EvaluateClefJointHead.
+std::uint64_t ClefEvaluationWorkspaceBytes(const ClefHeadConfig& config, std::uint32_t seq_len,
+                                           const ClefEncodedRecord& record);
+
 // Evaluate single record joint schema head.
 std::expected<ClefRecordDecision, std::string> EvaluateClefJointHead(
     const ClefJointHeadWeights& weights, const ClefHeadConfig& config,

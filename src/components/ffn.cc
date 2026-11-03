@@ -99,13 +99,23 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
 
 // By the hidden columns: the gate and up products by their output rows, the
 // down product by its input columns (whole blocks of its encoding, which the
-// partitioner checks); the down product's partial sums reduce.
-constexpr std::array kColumnRoles{RoleSplit{.role = kGate, .dim = 1},
-                                  RoleSplit{.role = kUp, .dim = 1},
-                                  RoleSplit{.role = kDown, .dim = 0}};
+// partitioner checks); the down product's partial sums reduce. Fused gate_up
+// (gated == false && ungated == false, e.g. Phi-3) packs [gate; up] along
+// dim 1 of `up`, so slicing `up` along dim 1 is invalid and refused via units.
+constexpr std::array kColumnRoles{
+    RoleSplit{.role = kGate, .dim = 1},
+    RoleSplit{.role = kUp, .dim = 1},
+    RoleSplit{.role = kDown, .dim = 0},
+    RoleSplit{.role = kNorm, .dim = 0xFF},
+    RoleSplit{.role = kPostNorm, .dim = 0xFF},
+};
+std::uint32_t ColumnUnits(const Instance& in) {
+  if (!Gated(in) && !Ungated(in)) return 0;
+  return static_cast<std::uint32_t>(Hidden(in));
+}
 constexpr std::array kSplits{SplitOption{.kind = SplitKind::kColumns,
                                          .collective = ir::Op::kAllReduce,
-                                         .units = nullptr,
+                                         .units = ColumnUnits,
                                          .bytes_per_step = [](const SplitStep& s) -> std::uint64_t {
                                            return s.instance->stage.width * s.rows * 4;
                                          },

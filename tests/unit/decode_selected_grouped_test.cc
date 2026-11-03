@@ -514,7 +514,9 @@ TEST(DecodeSelectedGrouped, EveryDecoderRetainsPitchedCompletePhysicalParts) {
     const auto extents = fmt::PartsOf(matrix);
     ASSERT_TRUE(extents);
     if (native) {
-      if (extents->size() != 1 || (*extents)[0].role != Role::kData) continue;
+      if (extents->size() != 1 || (*extents)[0].role != Role::kData ||
+          !fmt::Info(weight.desc.format.encoding).ggml.has_value())
+        continue;
       const auto type = kg::GgmlTypeOf(fmt::Info(weight.desc.format.encoding).name).value();
       auto* t = ggml_new_tensor_3d(c, type, 256, 130, 4);
       kg::TensorArena::Bind(t, 0x100000);

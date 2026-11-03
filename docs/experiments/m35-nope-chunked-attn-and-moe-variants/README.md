@@ -3,9 +3,7 @@
 
 # M3.5 NoPE, Unweighted QK-Norm, Value Scale, Squared-ReLU, LatentMoE & Expert-Input Scaling Report
 
-- **Prospective Protocol:** `/tmp/protocol-m35-nope-chunked-attn-and-moe-variants.md`
 - **Protocol SHA-256:** `59b501155b5504cf44673a70b1a7574bcfd1a26e6cde00cddff6fb170f9a2b2b`
-- **Target Worktree:** `/home/pmeenan/src/llmp-u7a-hc-post`
 - **Remote Host:** `spark-b` (NVIDIA DGX Spark, GB10, aarch64)
 
 ## 1. Summary of Changes

@@ -761,9 +761,11 @@ Out InferMaskBuild(const Ctx& c) {
   LLMP_TRY(IndexSrc(c, 1));
   const auto p = c.params<MaskParams>();
   LLMP_TRY(Bool(c, 1));
-  LLMP_TRY(Zero(c, 2, 2));
+  LLMP_TRY(Bool(c, 2));
+  LLMP_TRY(Zero(c, 3, 1));
   if (static_cast<std::uint8_t>(p.kind) > static_cast<std::uint8_t>(MaskKind::kAhead) ||
       (p.kind == MaskKind::kWindow && p.window == 0) ||
+      (p.chunked && p.kind != MaskKind::kWindow) ||
       ((p.kind == MaskKind::kCausal || p.kind == MaskKind::kBlock) && p.window != 0) ||
       (p.kind == MaskKind::kBlock) != (p.block != 0)) {
     return Fail(GraphError::kParams, c,
@@ -1640,7 +1642,8 @@ std::expected<Inferred, VerifyError> InferenceCache::Infer(const detail::FusedQu
   if (!result) return result;
   if (!buckets_) Rehash(1);
   if (!buckets_) return result;
-  if (stats_.entries >= bucket_count_ && bucket_count_ <= SIZE_MAX / 2) {
+  if (stats_.entries >= bucket_count_ && bucket_count_ < kMaxEntries &&
+      bucket_count_ <= SIZE_MAX / 2) {
     Rehash(2 * bucket_count_);
   }
   const auto entry_bytes = EntryBytes();
@@ -1649,7 +1652,10 @@ std::expected<Inferred, VerifyError> InferenceCache::Infer(const detail::FusedQu
          oldest_) {
     EraseOldest(true);
   }
-  if (stats_.bytes >= limit_ || limit_ - stats_.bytes < entry_bytes) return result;
+  if (stats_.entries >= kMaxEntries || stats_.bytes >= limit_ ||
+      limit_ - stats_.bytes < entry_bytes) {
+    return result;
+  }
   auto* entry = new (std::nothrow) Entry{query, *result, hash, generation_};
   if (!entry) return result;
   const auto bucket = hash % bucket_count_;
@@ -1783,6 +1789,7 @@ std::uint64_t InferenceScope::MinimumBytes() {
 
 std::optional<std::uint64_t> InferenceScope::WorkingSetBytes(std::uint64_t components) {
   if (components == 0) return std::uint64_t{0};
+  if (components > InferenceCache::kMaxEntries) return {};
   // One fixed-size result per component plus old/new bucket growth overlap.
   // Several components often share one query; misses never affect correctness.
   const auto unit = InferenceCache::EntryBytes() + 3 * sizeof(void*);

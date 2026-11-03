@@ -27,8 +27,7 @@ expansion, hidden workspace or new model-specific dispatch.
 
 ## Prospective bounded operator screen
 
-Prospective protocol `/tmp/protocol-u7d-exl3-all-integer-rates.md`
-(SHA-256 `13b6b2f1c6fa25a6dc04c406cb752b36a68a6c56a3f5df84f933bf56739982a8`)
+Prospective protocol (SHA-256 `13b6b2f1c6fa25a6dc04c406cb752b36a68a6c56a3f5df84f933bf56739982a8`)
 was declared before any new rate timing. After focused correctness passes, run
 `llmp_exl3_rate_screen` in an installed `spark-job --gpu --timeout 600` on the
 assigned Spark (`spark`). The fixed inventory is 216 cases: `MCG`, `3inst`, and `mul1`
@@ -103,5 +102,5 @@ Large 4096x12288 cases for K3 follow upstream shape refusals to GEMM.
 
 The target was NVIDIA GB10 / SM121 / 48 SMs on host `spark`, Ubuntu 24.04.5 LTS,
 NVIDIA 580.178.04, SDK `aarch64-8486b6bf58a61039`, NVCC 13.4.92 and Clang 22.1.8.
-[Compact aggregates and provenance](results.json) retain the frozen screen inventory,
-controls, and results.
+Raw run receipts outside Git retain the frozen screen inventory,
+controls, and per-case results.

@@ -9,8 +9,7 @@ boundary discovery, and prefill launch predictor foundation from `docs/experimen
 
 ## Prospective protocol
 
-Prospective protocol `/tmp/protocol-m35-shared-prefix-reuse.md`
-(SHA-256 `dd3216e4d3a2c267d7a3a7e74532be341b2495a9361767173254d574c6063205`)
+Prospective protocol (SHA-256 `dd3216e4d3a2c267d7a3a7e74532be341b2495a9361767173254d574c6063205`)
 governs the scope, design contracts, and verification criteria.
 
 ## Implementation details

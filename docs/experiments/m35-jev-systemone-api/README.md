@@ -7,7 +7,6 @@ This experiment report documents the design, implementation, and empirical verif
 
 ## Prospective Protocol Reference
 
-- **Protocol Path:** `/tmp/protocol-m35-jev-systemone-api.md`
 - **Protocol SHA-256:** `b1a17772d8d9431d287641b31ebed0661175a2eedad74a02a2399a4637e5f074`
 
 ## Governing Architecture & Decisions

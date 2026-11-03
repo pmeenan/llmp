@@ -620,7 +620,8 @@ Status StagedExecution::BindState(State& s) {
   return {};
 }
 
-Status StagedExecution::RunThrough(std::size_t end, std::string& sha) {
+Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
+                                   const std::function<bool()>& should_continue) {
   if (!state_ || !state_->bound || state_->released || state_->unproven.active() ||
       end > state_->parts.request.sequence.size() || end <= state_->next)
     return Error("image execution order or completion is invalid");
@@ -661,6 +662,9 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha) {
   // starts cold.
   std::uint64_t last_run = 0;  // the plan's serial (Entry::serial), 0 for none
   for (; s.next < end; ++s.next) {
+    if (should_continue && !should_continue()) {
+      return Error("cancelled");
+    }
     const en::PlanStep protect;
     const auto invocation = s.parts.request.sequence[s.next];
     const auto& stage = s.parts.stages[invocation.stage];
@@ -1065,10 +1069,10 @@ Status StagedExecution::FirstOutput(std::string& sha) {
   if (!state_ || state_->next != 0) return Error("image first output order");
   return RunThrough(state_->parts.request.first_output + 1, sha);
 }
-Status StagedExecution::Finish(std::string& sha) {
+Status StagedExecution::Finish(std::string& sha, std::function<bool()> should_continue) {
   if (!state_ || state_->next != state_->parts.request.first_output + 1)
     return Error("image finish order");
-  auto result = RunThrough(state_->parts.request.sequence.size(), sha);
+  auto result = RunThrough(state_->parts.request.sequence.size(), sha, should_continue);
   if (result) state_->generation_complete = true;
   return result;
 }

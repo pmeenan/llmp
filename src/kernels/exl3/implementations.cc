@@ -212,6 +212,7 @@ bool Accepts(const execution::CapabilityQuery& q, std::span<const std::uint8_t> 
   for (const std::uint8_t operand : weights) {
     const execution::OperandFormat* w = OperandOf(q, operand);
     if (w == nullptr || (w->memory && (w->memory->is_view || w->memory->view_offset != 0)) ||
+        (w->params.half_bit && (w->params.k_bits < 1 || w->params.k_bits > 7)) ||
         !(gemv ? GemvRateCompiled(w->params.codebook, w->params.k_bits, w->params.half_bit)
                : RateCompiled(w->params.codebook, w->params.k_bits, w->params.half_bit)) ||
         (first != nullptr && w->params != first->params)) {
@@ -251,7 +252,7 @@ bool Accepts(const execution::CapabilityQuery& q, std::span<const std::uint8_t> 
   // Within these bounds no product below overflows 64 bits.
   return q.k >= kSideMin && q.n >= kSideMin && q.k <= kSideMax && q.n <= kSideMax && q.rows >= 1 &&
          q.rows <= static_cast<std::uint64_t>(kMaxRows) &&
-         (q.k / 16) * (q.n / 16) * 16 * first->params.k_bits <= kIntMax &&
+         (q.k / 16) * (q.n / 16) * (16ULL * first->params.k_bits + (first->params.half_bit ? 8ULL : 0ULL)) <= kIntMax &&
          q.rows * q.k * matrices <= kIntMax && q.rows * q.n * matrices <= kIntMax;
 }
 
@@ -436,6 +437,15 @@ std::expected<void, KernelFailure> Kernel::Run(LaunchContext& launch,
     return takes;
   }
   return MultiLinear(launch, operands, plan);
+}
+
+std::expected<void, KernelFailure> Kernel::Run(LaunchContext& launch,
+                                               const RoutedLinearOperands& operands,
+                                               const MultiGemmPlan& plan) const {
+  if (auto takes = Takes(*entry_, Path::kMultiGemm, "a routed multi-GEMM plan"); !takes) {
+    return takes;
+  }
+  return launch.RoutedGemm(operands, plan);
 }
 
 std::expected<void, KernelFailure> Kernel::Run(LaunchContext& launch,

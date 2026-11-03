@@ -206,6 +206,11 @@ std::expected<Conversation, Error> ProjectContent(const Conversation& conversati
       out.validated_media = std::move(*validated);
     }
   }
+  for (ValidatedMediaItem& item : out.validated_media) {
+    if (item.token_count == 0) {
+      item.token_count = item.estimated_tokens;
+    }
+  }
   std::unordered_set<std::string_view> ids;  // one message's tool-use IDs, viewing its parts
   for (std::size_t i = 0; i < out.messages.size(); ++i) {
     Message& m = out.messages[i];
@@ -627,6 +632,43 @@ std::string_view PythonStrip(std::string_view text) {
     text.remove_suffix(n);
   }
   return text;
+}
+
+std::expected<std::vector<tokenizer::TokenId>, Error> ExpandMediaTokens(
+    std::span<const tokenizer::TokenId> prompt_tokens,
+    std::span<const ValidatedMediaItem> media_items, std::uint32_t max_tokens,
+    std::uint32_t* stable_boundary, tokenizer::TokenId placeholder_token) {
+  std::uint64_t extra = 0;
+  for (const ValidatedMediaItem& item : media_items) {
+    const std::uint32_t count = item.token_count != 0 ? item.token_count : item.estimated_tokens;
+    extra += count;
+  }
+  if (extra == 0) {
+    return std::vector<tokenizer::TokenId>(prompt_tokens.begin(), prompt_tokens.end());
+  }
+  const std::uint64_t total = static_cast<std::uint64_t>(prompt_tokens.size()) + extra;
+  if (max_tokens != 0 && total > max_tokens) {
+    return std::unexpected(Error{
+        .rule = Rule::kUnsupported,
+        .reason = "prompt with expanded multimodal media tokens exceeds the model's context length",
+        .bound = true});
+  }
+  std::vector<tokenizer::TokenId> out;
+  out.reserve(static_cast<std::size_t>(total));
+  const std::size_t insert_at = (stable_boundary != nullptr && *stable_boundary > 0 &&
+                                 *stable_boundary <= prompt_tokens.size())
+                                    ? static_cast<std::size_t>(*stable_boundary)
+                                    : prompt_tokens.size();
+  out.insert(out.end(), prompt_tokens.begin(),
+             prompt_tokens.begin() + static_cast<std::ptrdiff_t>(insert_at));
+  out.insert(out.end(), static_cast<std::size_t>(extra), placeholder_token);
+  out.insert(out.end(), prompt_tokens.begin() + static_cast<std::ptrdiff_t>(insert_at),
+             prompt_tokens.end());
+  if (stable_boundary != nullptr && *stable_boundary > 0 &&
+      *stable_boundary <= prompt_tokens.size()) {
+    *stable_boundary = static_cast<std::uint32_t>(insert_at + extra);
+  }
+  return out;
 }
 
 std::expected<std::vector<tokenizer::TokenId>, Error> StopTokens(

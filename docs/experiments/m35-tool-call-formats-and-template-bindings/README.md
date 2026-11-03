@@ -7,7 +7,6 @@ This experiment report documents the design, implementation, and empirical verif
 
 ## Prospective Protocol Reference
 
-- **Protocol Path:** `/tmp/protocol-m35-tool-call-formats-and-template-bindings.md`
 - **Protocol SHA-256:** `f37dafff7c6f90ef7ceef6ed9c8cae5a590c3c7de3ee059685d8087ac4f5ebc2`
 
 ## Objective & Requirements

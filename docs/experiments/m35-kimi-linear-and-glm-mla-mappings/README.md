@@ -3,14 +3,13 @@
 
 # M3.5 Kimi-Linear, GLM-4.7-Flash (`deepseek2`), and Mistral Small 4 (`mistral4`) Declarative Architecture Mappings
 
-This experiment report documents the design, implementation, and empirical verification of declarative architecture mappings and required component capability extensions for the three MLA/KDA covering-set models in [docs/m35-families.md](file:///home/pmeenan/src/llmp/docs/m35-families.md):
+This experiment report documents the design, implementation, and empirical verification of declarative architecture mappings and required component capability extensions for the three MLA/KDA covering-set models in [docs/m35-families.md](../../m35-families.md):
 1. **Kimi-Linear-48B-A3B-Instruct** (`kimi-linear`, `bartowski/moonshotai_Kimi-Linear-48B-A3B-Instruct-GGUF@228dbe476e5a02091624a19068f4c962caa8a1c5`)
 2. **GLM-4.7-Flash** (`deepseek2`, `unsloth/GLM-4.7-Flash-GGUF@0d32489ecb9db6d2a4fc93bd27ef01519f95474d`)
 3. **Mistral Small 4 119B-2603** (`mistral4`, `unsloth/Mistral-Small-4-119B-2603-GGUF@bd93c721735aa32c035c0f19e738cb3371fd56ff` and `turboderp/Mistral-Small-4-119B-2603-exl3@0c2fc726b6be9359236c75eed71eda97ddc2a156`)
 
 ## Prospective Protocol Reference
 
-- **Protocol Path:** `/tmp/protocol-m35-kimi-linear-and-glm-mla-mappings.md`
 - **Protocol SHA-256:** `8554f06329bc6787b4b9f1e8da99743322c3885906aec63c5a46efac41f19929`
 
 ## Component Extensions

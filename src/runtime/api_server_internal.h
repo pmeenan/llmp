@@ -59,6 +59,158 @@ bool Readable(int fd);
 std::string RequestId();
 double Seconds(Clock::duration duration);
 bool PeerIsLoopback(const sockaddr_storage& peer);
+
+struct RouteDescriptor {
+  Route route;
+  std::string_view id_prefix;
+  StreamRoute stream_route;
+  bool cooperative;
+  bool needs_dispatcher_slot;
+  bool requires_text_model;
+  bool allows_stream;
+  bool is_sd_webui;
+  bool is_image_edit;
+};
+
+inline constexpr std::array<RouteDescriptor, 13> kRouteDescriptors = {{
+    {.route = Route::kChat,
+     .id_prefix = "chatcmpl-",
+     .stream_route = StreamRoute::kChatCompletions,
+     .cooperative = true,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = true,
+     .allows_stream = true,
+     .is_sd_webui = false,
+     .is_image_edit = false},
+    {.route = Route::kChatImage,
+     .id_prefix = "chatcmpl-",
+     .stream_route = StreamRoute::kChatCompletions,
+     .cooperative = false,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = false,
+     .allows_stream = true,
+     .is_sd_webui = false,
+     .is_image_edit = false},
+    {.route = Route::kCompletion,
+     .id_prefix = "cmpl-",
+     .stream_route = StreamRoute::kChatCompletions,
+     .cooperative = true,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = true,
+     .allows_stream = true,
+     .is_sd_webui = false,
+     .is_image_edit = false},
+    {.route = Route::kMessages,
+     .id_prefix = "msg_",
+     .stream_route = StreamRoute::kMessages,
+     .cooperative = true,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = true,
+     .allows_stream = true,
+     .is_sd_webui = false,
+     .is_image_edit = false},
+    {.route = Route::kCountTokens,
+     .id_prefix = "chatcmpl-",
+     .stream_route = StreamRoute::kMessages,
+     .cooperative = false,
+     .needs_dispatcher_slot = false,
+     .requires_text_model = true,
+     .allows_stream = false,
+     .is_sd_webui = false,
+     .is_image_edit = false},
+    {.route = Route::kSystemOne,
+     .id_prefix = "sys1-",
+     .stream_route = StreamRoute::kChatCompletions,
+     .cooperative = false,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = true,
+     .allows_stream = false,
+     .is_sd_webui = false,
+     .is_image_edit = false},
+    {.route = Route::kImageGeneration,
+     .id_prefix = "img-",
+     .stream_route = StreamRoute::kChatCompletions,
+     .cooperative = false,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = false,
+     .allows_stream = false,
+     .is_sd_webui = false,
+     .is_image_edit = false},
+    {.route = Route::kImageEdit,
+     .id_prefix = "img-",
+     .stream_route = StreamRoute::kChatCompletions,
+     .cooperative = false,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = false,
+     .allows_stream = false,
+     .is_sd_webui = false,
+     .is_image_edit = true},
+    {.route = Route::kSdTxt2Img,
+     .id_prefix = "sd-",
+     .stream_route = StreamRoute::kChatCompletions,
+     .cooperative = false,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = false,
+     .allows_stream = false,
+     .is_sd_webui = true,
+     .is_image_edit = false},
+    {.route = Route::kSdImg2Img,
+     .id_prefix = "sd-",
+     .stream_route = StreamRoute::kChatCompletions,
+     .cooperative = false,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = false,
+     .allows_stream = false,
+     .is_sd_webui = true,
+     .is_image_edit = true},
+    {.route = Route::kAudioSpeech,
+     .id_prefix = "aud-",
+     .stream_route = StreamRoute::kChatCompletions,
+     .cooperative = false,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = false,
+     .allows_stream = false,
+     .is_sd_webui = false,
+     .is_image_edit = false},
+    {.route = Route::kAudioTranscription,
+     .id_prefix = "trsc-",
+     .stream_route = StreamRoute::kChatCompletions,
+     .cooperative = false,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = false,
+     .allows_stream = false,
+     .is_sd_webui = false,
+     .is_image_edit = false},
+    {.route = Route::kVideoJob,
+     .id_prefix = "vid-",
+     .stream_route = StreamRoute::kChatCompletions,
+     .cooperative = false,
+     .needs_dispatcher_slot = true,
+     .requires_text_model = false,
+     .allows_stream = false,
+     .is_sd_webui = false,
+     .is_image_edit = false},
+}};
+
+constexpr const RouteDescriptor& DescribeRoute(Route route) {
+  return kRouteDescriptors[static_cast<std::size_t>(route)];
+}
+
+constexpr std::optional<Route> ClassifyPostRoute(std::string_view path) {
+  if (path == "/v1/chat/completions") return Route::kChat;
+  if (path == "/v1/completions") return Route::kCompletion;
+  if (path == "/v1/messages") return Route::kMessages;
+  if (path == "/v1/messages/count_tokens") return Route::kCountTokens;
+  if (path == "/v1/systemone") return Route::kSystemOne;
+  if (path == "/v1/images/generations") return Route::kImageGeneration;
+  if (path == "/v1/images/edits") return Route::kImageEdit;
+  if (path == "/sdapi/v1/txt2img") return Route::kSdTxt2Img;
+  if (path == "/sdapi/v1/img2img") return Route::kSdImg2Img;
+  if (path == "/v1/audio/speech") return Route::kAudioSpeech;
+  if (path == "/v1/audio/transcriptions") return Route::kAudioTranscription;
+  if (path == "/v1/videos") return Route::kVideoJob;
+  return std::nullopt;
+}
 }  // namespace server_detail
 // ---------------------------------------------------------------- Channel
 
@@ -77,9 +229,12 @@ struct Server::Channel {
   Clock::time_point queued_at;
   std::chrono::seconds idle_timeout{0};
 
-  std::string out;              // bytes the I/O thread has not taken yet
-  std::string body;             // a non-streaming body, kept apart so it is moved, never copied
-  MemoryCharge response;        // `body`'s allocation, which follows it to the socket
+  std::string out;                  // bytes the I/O thread has not taken yet
+  std::string body;                 // a non-streaming body, kept apart so it is moved, never copied
+  std::vector<std::byte> raw_body;  // a non-streaming binary body (e.g., MP4), moved without copy
+  std::shared_ptr<const std::vector<std::byte>> shared_raw_body;
+  MemoryCharge response;  // `body`/`raw_body`'s allocation, which follows it to the socket
+  std::shared_ptr<MemoryCharge> shared_response;
   MemoryCharge unread;          // `out`'s allocation, as a stream's output grows
   Clock::time_point paused_at;  // when `paused` was last set
   bool head_sent = false;       // the head is in `out` or gone out
@@ -144,13 +299,15 @@ struct Server::Channel {
       Encoded(encoder.Text(identity(), kind, text, sink()));
     }
   }
-  void PutFinish(Finish finish, const Usage& usage, bool include_usage) {
+  void PutFinish(Finish finish, const Usage& usage, bool include_usage,
+                 std::optional<std::string_view> stop_sequence = std::nullopt) {
     if (!ended) {
       Encoded(encoder.End(identity(),
-                          finish == Finish::kStop        ? StreamStop::kStop
-                          : finish == Finish::kToolCalls ? StreamStop::kToolUse
-                                                         : StreamStop::kLength,
-                          usage, include_usage, sink()));
+                          finish == Finish::kStop           ? StreamStop::kStop
+                          : finish == Finish::kStopSequence ? StreamStop::kStopSequence
+                          : finish == Finish::kToolCalls    ? StreamStop::kToolUse
+                                                            : StreamStop::kLength,
+                          usage, include_usage, sink(), stop_sequence));
     }
     if (!ended) {
       PutEnd();
@@ -213,8 +370,11 @@ struct Server::Connection {
   Clock::time_point linger_by;
   Clock::time_point progress_at;  // the last write that went out, or when output became pending
   std::string wbuf;
+  std::vector<std::byte> raw_wbuf;
+  std::shared_ptr<const std::vector<std::byte>> shared_raw_wbuf;
   std::size_t woff = 0;
-  MemoryCharge response;  // a non-streaming body's allocation, in `wbuf`
+  MemoryCharge response;  // a non-streaming body's allocation, in `wbuf`/`raw_wbuf`
+  std::shared_ptr<MemoryCharge> shared_response;
   std::shared_ptr<Channel> channel;
   bool close_after = false;   // pipelined, refused mid-request, or input closed: no reuse
   bool input_closed = false;  // the peer shut its sending side after a whole request
@@ -223,7 +383,19 @@ struct Server::Connection {
   std::size_t lingered = 0;
   bool dead = false;
 
-  bool pending_output() const { return woff < wbuf.size(); }
+  std::size_t wbuf_size() const {
+    return !wbuf.empty()       ? wbuf.size()
+           : !raw_wbuf.empty() ? raw_wbuf.size()
+           : shared_raw_wbuf   ? shared_raw_wbuf->size()
+                               : 0;
+  }
+  const char* wbuf_data() const {
+    return !wbuf.empty()       ? wbuf.data()
+           : !raw_wbuf.empty() ? reinterpret_cast<const char*>(raw_wbuf.data())
+           : shared_raw_wbuf   ? reinterpret_cast<const char*>(shared_raw_wbuf->data())
+                               : nullptr;
+  }
+  bool pending_output() const { return woff < wbuf_size(); }
 };
 
 // ---------------------------------------------------------------- Parse
@@ -233,17 +405,8 @@ struct Server::Connection {
 struct Server::Parse {
   std::uint64_t connection = 0;
   std::shared_ptr<Channel> channel;
-  bool literal_route = false;
-  bool messages_route = false;
-  bool count_tokens_route = false;
-  bool systemone_route = false;
-  bool image_gen_route = false;
-  bool is_edit = false;
-  bool audio_speech_route = false;
-  bool sd_webui_route = false;
-  bool is_sd_img2img = false;
+  Route route = Route::kChat;
   std::string default_model;
-  bool audio_transcription_route = false;
   std::string content_type;
   std::string body;
   MemoryCharge body_charge;  // the body's buffer
@@ -253,6 +416,7 @@ struct Server::Parse {
   std::optional<ImageGenerationRequest> image_gen;
   std::optional<AudioSpeechRequest> audio_speech;
   std::optional<AudioTranscriptionRequest> audio_transcription;
+  std::optional<VideoJobRequest> video_job;
   MemoryCharge request_charge;  // the parsed request's bytes
   std::uint64_t denials = 0;    // the request memory's when it began to wait
   bool large = false;           // its body was large (the heap is trimmed after it)
@@ -262,82 +426,118 @@ struct Server::Parse {
   // cannot take the charges now but its driver may grow it (`may_wait`):
   // the caller waits for it and runs the parse again.
   bool Run(RequestMemory& memory, bool may_wait) {
-    if (sd_webui_route) {
-      auto raw = ParseSdWebUiRequest(body, &memory, is_sd_img2img, default_model);
-      if (raw) {
-        image_gen = std::move(*raw);
-        ChatRequest req;
-        req.model = image_gen->model;
-        parsed = std::move(req);
-      } else {
-        parsed = std::unexpected(raw.error());
+    const auto& desc = server_detail::DescribeRoute(route);
+    switch (route) {
+      case Route::kVideoJob: {
+        auto raw = ParseVideoJobRequest(body, &memory);
+        if (raw) {
+          video_job = std::move(*raw);
+          ChatRequest req;
+          req.model = video_job->model;
+          parsed = std::move(req);
+        } else {
+          parsed = std::unexpected(raw.error());
+        }
+        break;
       }
-    } else if (audio_transcription_route) {
-      auto raw = ParseAudioTranscriptionRequest(body, &memory, content_type);
-      if (raw) {
-        audio_transcription = std::move(*raw);
-        ChatRequest req;
-        req.model = audio_transcription->model;
-        parsed = std::move(req);
-      } else {
-        parsed = std::unexpected(raw.error());
+      case Route::kSdTxt2Img:
+      case Route::kSdImg2Img: {
+        auto raw = ParseSdWebUiRequest(body, &memory, desc.is_image_edit, default_model);
+        if (raw) {
+          image_gen = std::move(*raw);
+          ChatRequest req;
+          req.model = image_gen->model;
+          parsed = std::move(req);
+        } else {
+          parsed = std::unexpected(raw.error());
+        }
+        break;
       }
-    } else if (image_gen_route) {
-      auto raw = ParseImageGenerationRequest(body, &memory, is_edit);
-      if (raw) {
-        image_gen = std::move(*raw);
-        ChatRequest req;
-        req.model = image_gen->model;
-        parsed = std::move(req);
-      } else {
-        parsed = std::unexpected(raw.error());
+      case Route::kAudioTranscription: {
+        auto raw = ParseAudioTranscriptionRequest(body, &memory, content_type);
+        if (raw) {
+          audio_transcription = std::move(*raw);
+          ChatRequest req;
+          req.model = audio_transcription->model;
+          parsed = std::move(req);
+        } else {
+          parsed = std::unexpected(raw.error());
+        }
+        break;
       }
-    } else if (audio_speech_route) {
-      auto raw = ParseAudioSpeechRequest(body, &memory);
-      if (raw) {
-        audio_speech = std::move(*raw);
-        ChatRequest req;
-        req.model = audio_speech->model;
-        parsed = std::move(req);
-      } else {
-        parsed = std::unexpected(raw.error());
+      case Route::kImageGeneration:
+      case Route::kImageEdit: {
+        auto raw = ParseImageGenerationRequest(body, &memory, desc.is_image_edit);
+        if (raw) {
+          image_gen = std::move(*raw);
+          ChatRequest req;
+          req.model = image_gen->model;
+          parsed = std::move(req);
+        } else {
+          parsed = std::unexpected(raw.error());
+        }
+        break;
       }
-    } else if (systemone_route) {
-      auto raw = ParseSystemOneRequest(body, &memory);
-      if (raw) {
-        systemone = std::move(*raw);
-        ChatRequest req;
-        req.model = systemone->model;
-        parsed = std::move(req);
-      } else {
-        parsed = std::unexpected(raw.error());
+      case Route::kAudioSpeech: {
+        auto raw = ParseAudioSpeechRequest(body, &memory);
+        if (raw) {
+          audio_speech = std::move(*raw);
+          ChatRequest req;
+          req.model = audio_speech->model;
+          parsed = std::move(req);
+        } else {
+          parsed = std::unexpected(raw.error());
+        }
+        break;
       }
-    } else if (literal_route) {
-      auto raw = ParseCompletionRequest(body, &memory);
-      if (raw) {
-        parsed = raw->options;
-        literal = std::move(*raw);
-      } else {
-        parsed = std::unexpected(raw.error());
+      case Route::kSystemOne: {
+        auto raw = ParseSystemOneRequest(body, &memory);
+        if (raw) {
+          systemone = std::move(*raw);
+          ChatRequest req;
+          req.model = systemone->model;
+          parsed = std::move(req);
+        } else {
+          parsed = std::unexpected(raw.error());
+        }
+        break;
       }
-    } else if (messages_route || count_tokens_route) {
-      parsed = ParseMessagesRequest(body, &memory, /*require_max_tokens=*/!count_tokens_route);
-      if (count_tokens_route && parsed) {
-        parsed->stream = false;
+      case Route::kCompletion: {
+        auto raw = ParseCompletionRequest(body, &memory);
+        if (raw) {
+          parsed = raw->options;
+          literal = std::move(*raw);
+        } else {
+          parsed = std::unexpected(raw.error());
+        }
+        break;
       }
-    } else {
-      parsed = ParseChatRequest(body, &memory);
+      case Route::kMessages:
+      case Route::kCountTokens: {
+        const bool is_count_tokens = route == Route::kCountTokens;
+        parsed = ParseMessagesRequest(body, &memory, /*require_max_tokens=*/!is_count_tokens);
+        if (is_count_tokens && parsed) {
+          parsed->stream = false;
+        }
+        break;
+      }
+      case Route::kChat:
+      case Route::kChatImage: {
+        parsed = ParseChatRequest(body, &memory);
+        break;
+      }
     }
     const auto busy = [&] {
       return !parsed && parsed.error().code == "request_memory_busy" && may_wait && memory.grows();
     };
     if (parsed) {
-      const std::uint64_t bytes = audio_transcription ? RequestBytes(*audio_transcription)
-                                  : image_gen         ? RequestBytes(*image_gen)
-                                  : audio_speech      ? RequestBytes(*audio_speech)
-                                  : systemone         ? RequestBytes(*systemone)
-                                  : literal           ? RequestBytes(*literal)
-                                                      : RequestBytes(*parsed);
+      const std::uint64_t bytes = video_job             ? RequestBytes(*video_job)
+                                  : audio_transcription ? RequestBytes(*audio_transcription)
+                                  : image_gen           ? RequestBytes(*image_gen)
+                                  : audio_speech        ? RequestBytes(*audio_speech)
+                                  : systemone           ? RequestBytes(*systemone)
+                                  : literal             ? RequestBytes(*literal)
+                                                        : RequestBytes(*parsed);
       if (!request_charge.Add(memory, bytes)) {
         parsed = std::unexpected(MemoryRefusal(memory, bytes, "the parsed request"));
         literal.reset();
@@ -345,6 +545,7 @@ struct Server::Parse {
         image_gen.reset();
         audio_speech.reset();
         audio_transcription.reset();
+        video_job.reset();
       }
     }
     if (busy()) {
@@ -353,6 +554,7 @@ struct Server::Parse {
       image_gen.reset();
       audio_speech.reset();
       audio_transcription.reset();
+      video_job.reset();
       return false;
     }
     large = body.size() >= server_detail::kTrimAfterBytes;

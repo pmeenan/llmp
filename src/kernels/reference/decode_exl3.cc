@@ -168,41 +168,38 @@ void Tile(std::span<const std::byte> tile, std::uint32_t bits, bool half_bit, Co
   const int bits2 = 2 * ka + 1;
   const int words = 4 * bits2;
   const int gspan = 18 + 3 * ka;
-  auto fshift = [](std::uint32_t b, std::uint32_t a, int s) -> std::uint32_t {
-    const std::uint64_t merged = (std::uint64_t{a} << 32U) | std::uint64_t{b};
-    return static_cast<std::uint32_t>(merged >> s);
+  auto extract_group = [&](int e) -> std::uint64_t {
+    const int hi = (e - 1) / 32;
+    const int lo = (e - gspan) / 32;
+    const int s = (hi + 1) * 32 - e;
+    const auto w_hi = static_cast<__uint128_t>(
+        Word(tile, static_cast<std::uint32_t>(hi) % static_cast<std::uint32_t>(words)));
+    if (hi == lo) {
+      return static_cast<std::uint64_t>(((w_hi << 32U) | w_hi) >> s);
+    }
+    const auto w_mid = static_cast<__uint128_t>(
+        Word(tile, static_cast<std::uint32_t>(hi - 1 + words) % static_cast<std::uint32_t>(words)));
+    if (hi == lo + 1) {
+      return static_cast<std::uint64_t>(((w_mid << 32U) | w_hi) >> s);
+    }
+    const auto w_lo = static_cast<__uint128_t>(
+        Word(tile, static_cast<std::uint32_t>(lo + words) % static_cast<std::uint32_t>(words)));
+    const __uint128_t merged = (w_lo << 64U) | (w_mid << 32U) | w_hi;
+    return static_cast<std::uint64_t>(merged >> s);
   };
   for (int lane = 0; lane < 32; ++lane) {
     const int t_offset = 8 * lane;
     const int e7 = ((t_offset >> 1) + 4) * bits2 + 128 * bits2;
     const int e3 = e7 - 2 * bits2;
-    std::uint32_t w[8];
-    {
-      const int hi = (e7 - 1) / 32;
-      const int lo = (e7 - gspan) / 32;
-      const int s = (hi + 1) * 32 - e7;
-      const std::uint32_t a =
-          Word(tile, static_cast<std::uint32_t>(lo) % static_cast<std::uint32_t>(words));
-      const std::uint32_t b =
-          Word(tile, static_cast<std::uint32_t>(hi) % static_cast<std::uint32_t>(words));
-      w[7] = fshift(b, a, s);
-      w[6] = w[7] >> (ka + 1);
-      w[5] = w[6] >> ka;
-      w[4] = w[5] >> (ka + 1);
-    }
-    {
-      const int hi = (e3 - 1) / 32;
-      const int lo = (e3 - gspan) / 32;
-      const int s = (hi + 1) * 32 - e3;
-      const std::uint32_t a =
-          Word(tile, static_cast<std::uint32_t>(lo) % static_cast<std::uint32_t>(words));
-      const std::uint32_t b =
-          Word(tile, static_cast<std::uint32_t>(hi) % static_cast<std::uint32_t>(words));
-      w[3] = fshift(b, a, s);
-      w[2] = w[3] >> (ka + 1);
-      w[1] = w[2] >> ka;
-      w[0] = w[1] >> (ka + 1);
-    }
+    std::uint64_t w[8];
+    w[7] = extract_group(e7);
+    w[6] = w[7] >> (ka + 1);
+    w[5] = w[6] >> ka;
+    w[4] = w[5] >> (ka + 1);
+    w[3] = extract_group(e3);
+    w[2] = w[3] >> (ka + 1);
+    w[1] = w[2] >> ka;
+    w[0] = w[1] >> (ka + 1);
     for (int i = 0; i < 8; ++i) {
       out[kPlacement[static_cast<std::size_t>(t_offset + i)]] =
           values[static_cast<std::uint16_t>(w[i] & 0xFFFFU)];

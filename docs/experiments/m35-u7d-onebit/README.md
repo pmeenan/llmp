@@ -128,8 +128,7 @@ rather than a process allocation estimate. No additional shapes or models ran.
   hashes, not that label, identify the executed candidate.
 
 Raw logs, binary hashes, recipes, failure receipts and successful receipts are
-retained outside Git at `/tmp/llmp-iq1-packed-review-7rjc5l8r/receipts` on the
-workstation (recipes/manifests in its parent directory). Successful job names:
+retained outside Git in workstation scratch storage. Successful job names:
 `iq1-packed-native-grouped-fix`, `iq1-packed-focused-grouped-fix`,
 `iq1-packed-onebit-rect`, `iq1-packed-portability`. B was released after the
 installed supervisor reported no holds, waiters or GPU compute processes.
@@ -157,6 +156,6 @@ Both hosts match the 54-file integrated source manifest SHA-256
 `1f9ece2d323df2f58704d84d1a3dd2a6a80887faa44a74d0626845b53cb9526d`.
 The exact-80 XML audit SHA-256 is
 `0260ac0f028f192a9aba76703c2b41c9f0fae4c66c7b84d7478af81eb0b7a6e9`.
-Raw receipts and audits are outside Git under
-`/tmp/llmp-m35-orchestrator-W5cvJM/`. These integrated regressions add no
+Raw receipts and audits remain outside Git in workstation scratch storage.
+These integrated regressions add no
 IQ1_M checkpoint, quality or competitive-speed qualification.

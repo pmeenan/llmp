@@ -416,7 +416,7 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
     return Invalid();
   if (m.slots.empty() || m.slots.size() > (table.extended_components ? 16U : 8U) ||
       m.tensors.size() > nd::kRuleLimit || m.params.size() > 512 || m.folds.size() > 16 ||
-      m.policies.size() > 8 || m.pipeline != spec::PipelineKind::kLlm ||
+      m.policies.size() > 8 || m.pipeline == spec::PipelineKind::kImage ||
       (!table.extended_components && !m.layer_type_key.empty()) ||
       !spec::IsSourceKey(spec::CanonicalKey(m, m.layer_count_key)))
     return Invalid();

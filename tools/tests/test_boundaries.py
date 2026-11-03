@@ -278,9 +278,11 @@ class Check(unittest.TestCase):
 
     def test_dimension_literals_and_comparison_rules(self):
         # Non-allowlist dimension integer literal in generic kernel file
-        self.assertEqual(self.check({"src/kernels/ggml/custom.cc": "int dim = 3072;\n"}), [
-            "src/kernels/ggml/custom.cc:1: uses integer literal 3072, which is not an allowed constant",
-        ])
+        for dim in (3072, 3840, 7918, 25600, 51505, 130800):
+            with self.subTest(dim=dim):
+                self.assertEqual(self.check({"src/kernels/ggml/custom.cc": f"int dim = {dim};\n"}), [
+                    f"src/kernels/ggml/custom.cc:1: uses integer literal {dim}, which is not an allowed constant",
+                ])
         # Allowlist integer literal passes
         self.assertEqual(self.check({"src/kernels/ggml/custom.cc": "int dim = 256;\n"}), [])
 

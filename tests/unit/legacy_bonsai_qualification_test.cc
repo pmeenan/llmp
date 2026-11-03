@@ -16,6 +16,7 @@
 #include "import/checkpoint.h"
 #include "import/normalize.h"
 #include "import/readers/gguf.h"
+#include "kernels/reference/decode.h"
 #include "planner/step_shape.h"
 #include "spec/spec.h"
 
@@ -40,8 +41,13 @@ TEST(LegacyBonsaiQualificationTest, EncodingRegistration) {
   EXPECT_TRUE(q2.quantized);
   ASSERT_TRUE(q2.ggml.has_value());
   EXPECT_EQ(q2.ggml->type, 42U);
-  EXPECT_EQ(q2.ggml->block_elements, 128U);
-  EXPECT_EQ(q2.ggml->block_bytes, 34U);
+  EXPECT_EQ(q2.ggml->block_elements, 64U);
+  EXPECT_EQ(q2.ggml->block_bytes, 18U);
+
+  const auto& pq2 = format::Info(format::Encoding::kPq2_0);
+  EXPECT_TRUE(pq2.quantized);
+  EXPECT_FALSE(pq2.ggml.has_value());
+  EXPECT_EQ(pq2.name, "pq2_0");
 }
 
 class SyntheticGgufBuilder {
@@ -93,11 +99,13 @@ class SyntheticGgufBuilder {
       AppendU64(out, data_offset);
 
       std::uint64_t bytes = 0;
-      if (t.type == 0) {
+      if (t.custom_bytes != 0) {
+        bytes = t.custom_bytes;
+      } else if (t.type == 0) {
         bytes = t.ne0 * 4;
       } else if (t.type == 41) {
         bytes = (t.ne0 / 128) * 18;
-      } else if (t.type == 42) {
+      } else if (t.type == 42 || t.type == 142) {
         bytes = (t.ne0 / 128) * 34;
       } else {
         bytes = 64;
@@ -115,11 +123,18 @@ class SyntheticGgufBuilder {
     return out;
   }
 
+  void AddTensorWithBytes(std::string_view name, std::uint32_t type, std::uint64_t ne0,
+                          std::uint64_t custom_bytes) {
+    tensors_.push_back(TensorEntry{
+        .name = std::string(name), .type = type, .ne0 = ne0, .custom_bytes = custom_bytes});
+  }
+
  private:
   struct TensorEntry {
     std::string name;
     std::uint32_t type = 0;
     std::uint64_t ne0 = 128;
+    std::uint64_t custom_bytes = 0;
   };
 
   static void AppendU32(std::vector<std::byte>& v, std::uint32_t val) {
@@ -165,60 +180,74 @@ TEST(LegacyBonsaiQualificationTest, SyntheticRotatedHadamardGuardRefusals) {
               std::string::npos);
   }
 
-  // 2. Refusal on general.file_type = 141 (PQ2_0)
+  // 2. Acceptance of unrotated GGML tensor type 142 (PQ2_0, 128 elements / 34 bytes)
   {
     SyntheticGgufBuilder b;
     b.AddU32Kv("general.file_type", 141);
-    b.AddTensor("token_embd.weight", 0, 128);
-    const auto bytes = b.Build();
-    const auto file = temp_dir / "filetype_141.gguf";
-    std::ofstream(file, std::ios::binary)
-        .write(reinterpret_cast<const char*>(bytes.data()),
-               static_cast<std::streamsize>(bytes.size()));
-
-    auto res = import::ReadGguf(file);
-    ASSERT_FALSE(res.has_value());
-    EXPECT_EQ(res.error().rule, import::Rule::kUnsupported);
-    EXPECT_NE(res.error().ToString().find("rotated Hadamard Bonsai weights are unsupported"),
-              std::string::npos);
-  }
-
-  // 3. Refusal on general.file_type = 143 (PTQ1_0)
-  {
-    SyntheticGgufBuilder b;
-    b.AddU32Kv("general.file_type", 143);
-    b.AddTensor("token_embd.weight", 0, 128);
-    const auto bytes = b.Build();
-    const auto file = temp_dir / "filetype_143.gguf";
-    std::ofstream(file, std::ios::binary)
-        .write(reinterpret_cast<const char*>(bytes.data()),
-               static_cast<std::streamsize>(bytes.size()));
-
-    auto res = import::ReadGguf(file);
-    ASSERT_FALSE(res.has_value());
-    EXPECT_EQ(res.error().rule, import::Rule::kUnsupported);
-    EXPECT_NE(res.error().ToString().find("rotated Hadamard Bonsai weights are unsupported"),
-              std::string::npos);
-  }
-
-  // 4. Refusal on GGML tensor type 142 (PQ2_0)
-  {
-    SyntheticGgufBuilder b;
     b.AddTensor("token_embd.weight", 142, 128);
     const auto bytes = b.Build();
-    const auto file = temp_dir / "tensor_type_142.gguf";
+    const auto file = temp_dir / "tensor_type_142_ok.gguf";
+    std::ofstream(file, std::ios::binary)
+        .write(reinterpret_cast<const char*>(bytes.data()),
+               static_cast<std::streamsize>(bytes.size()));
+
+    auto res = import::ReadGguf(file);
+    ASSERT_TRUE(res.has_value()) << res.error().ToString();
+    ASSERT_EQ(res->tensors.size(), 1U);
+    EXPECT_EQ(res->tensors[0].format.encoding, format::Encoding::kPq2_0);
+  }
+
+  // 3. Disambiguation of type 42: 64 elements / 18 bytes -> kQ2_0
+  {
+    SyntheticGgufBuilder b;
+    b.AddTensorWithBytes("token_embd.weight", 42, 2048, 576);
+    b.AddTensorWithBytes("output.weight", 42, 2048, 576);
+    const auto bytes = b.Build();
+    const auto file = temp_dir / "type_42_upstream_q2_0.gguf";
+    std::ofstream(file, std::ios::binary)
+        .write(reinterpret_cast<const char*>(bytes.data()),
+               static_cast<std::streamsize>(bytes.size()));
+
+    auto res = import::ReadGguf(file);
+    ASSERT_TRUE(res.has_value()) << res.error().ToString();
+    ASSERT_EQ(res->tensors.size(), 2U);
+    EXPECT_EQ(res->tensors[0].format.encoding, format::Encoding::kQ2_0);
+  }
+
+  // 4. Disambiguation of type 42: 128 elements / 34 bytes -> kPq2_0
+  {
+    SyntheticGgufBuilder b;
+    b.AddTensorWithBytes("token_embd.weight", 42, 2048, 544);
+    b.AddTensorWithBytes("output.weight", 42, 2048, 544);
+    const auto bytes = b.Build();
+    const auto file = temp_dir / "type_42_prism_pq2_0.gguf";
+    std::ofstream(file, std::ios::binary)
+        .write(reinterpret_cast<const char*>(bytes.data()),
+               static_cast<std::streamsize>(bytes.size()));
+
+    auto res = import::ReadGguf(file);
+    ASSERT_TRUE(res.has_value()) << res.error().ToString();
+    ASSERT_EQ(res->tensors.size(), 2U);
+    EXPECT_EQ(res->tensors[0].format.encoding, format::Encoding::kPq2_0);
+  }
+
+  // 5. Refusal on mixed/ambiguous type 42 geometry
+  {
+    SyntheticGgufBuilder b;
+    b.AddTensorWithBytes("token_embd.weight", 42, 2048, 576);
+    b.AddTensorWithBytes("output.weight", 42, 2048, 544);
+    const auto bytes = b.Build();
+    const auto file = temp_dir / "type_42_mixed.gguf";
     std::ofstream(file, std::ios::binary)
         .write(reinterpret_cast<const char*>(bytes.data()),
                static_cast<std::streamsize>(bytes.size()));
 
     auto res = import::ReadGguf(file);
     ASSERT_FALSE(res.has_value());
-    EXPECT_EQ(res.error().rule, import::Rule::kUnsupported);
-    EXPECT_NE(res.error().ToString().find("rotated Hadamard Bonsai weights are unsupported"),
-              std::string::npos);
+    EXPECT_EQ(res.error().rule, import::Rule::kQuantization);
   }
 
-  // 5. Refusal on GGML tensor type 143 (PTQ1_0)
+  // 6. Refusal on GGML tensor type 143 (PTQ1_0)
   {
     SyntheticGgufBuilder b;
     b.AddTensor("token_embd.weight", 143, 128);
@@ -231,15 +260,13 @@ TEST(LegacyBonsaiQualificationTest, SyntheticRotatedHadamardGuardRefusals) {
     auto res = import::ReadGguf(file);
     ASSERT_FALSE(res.has_value());
     EXPECT_EQ(res.error().rule, import::Rule::kUnsupported);
-    EXPECT_NE(res.error().ToString().find("rotated Hadamard Bonsai weights are unsupported"),
-              std::string::npos);
   }
 
   std::error_code ec;
   std::filesystem::remove_all(temp_dir, ec);
 }
 
-TEST(LegacyBonsaiQualificationTest, LegacyApprovedGgufFixtures) {
+TEST(LegacyBonsaiQualificationModelsTest, LegacyApprovedGgufFixtures) {
   const std::array cases = {
       FixtureCase{
           .name = "gemma-3-4b-it-qat-Q4_0",
@@ -275,12 +302,8 @@ TEST(LegacyBonsaiQualificationTest, LegacyApprovedGgufFixtures) {
       .segments = {
           planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 64, .outputs = 1}}};
 
-  bool tested_any = false;
   for (const auto& c : cases) {
-    if (!std::filesystem::exists(c.path)) {
-      continue;
-    }
-    tested_any = true;
+    ASSERT_TRUE(std::filesystem::exists(c.path)) << "Missing /mnt/llm fixture: " << c.path;
     SCOPED_TRACE(std::string(c.name));
 
     auto source = import::ReadGguf(c.path);
@@ -303,13 +326,9 @@ TEST(LegacyBonsaiQualificationTest, LegacyApprovedGgufFixtures) {
     auto step = components::BuildStep(spec, 0, shape, bindings);
     ASSERT_TRUE(step.has_value()) << c.name << " BuildStep failed: " << step.error();
   }
-
-  if (!tested_any) {
-    GTEST_SKIP() << "No legacy GGUF fixtures found on /mnt/llm";
-  }
 }
 
-TEST(LegacyBonsaiQualificationTest, BonsaiGgufFixtures) {
+TEST(LegacyBonsaiQualificationModelsTest, BonsaiGgufFixtures) {
   const std::array cases = {
       FixtureCase{
           .name = "Bonsai-27B-Q1_0",
@@ -324,23 +343,85 @@ TEST(LegacyBonsaiQualificationTest, BonsaiGgufFixtures) {
                   "Ternary-Bonsai-27B-Q2_0.gguf",
           .expected_arch = "qwen35",
       },
+      FixtureCase{
+          .name = "Ternary-Bonsai-27B-PQ2_0",
+          .path = "/mnt/llm/checkpoints/hf/prism-ml/"
+                  "Ternary-Bonsai-27B-gguf@86e89f34c93201c3dfd5e5880fedb0022fc7e34d/"
+                  "Ternary-Bonsai-27B-PQ2_0.gguf",
+          .expected_arch = "qwen35",
+      },
   };
 
   const planner::StepShape shape{
       .segments = {
           planner::Segment{.slot = 0, .rows = 1, .past = 0, .read_cells = 64, .outputs = 1}}};
 
-  bool tested_any = false;
+  std::vector<float> q2_0_decoded_row;
+  std::vector<float> pq2_0_decoded_row;
+
   for (const auto& c : cases) {
-    if (!std::filesystem::exists(c.path)) {
-      continue;
-    }
-    tested_any = true;
+    ASSERT_TRUE(std::filesystem::exists(c.path)) << "Missing /mnt/llm fixture: " << c.path;
     SCOPED_TRACE(std::string(c.name));
 
     auto source = import::ReadGguf(c.path);
     ASSERT_TRUE(source.has_value()) << c.name << " ReadGguf failed: " << source.error().ToString();
     EXPECT_EQ(source->architecture, c.expected_arch);
+
+    // Verify real weight row decoding against independent PrismML Q1_0 / PQ2_0 formula
+    const import::Tensor* emb = source->FindTensor("token_embd.weight");
+    ASSERT_NE(emb, nullptr);
+    const std::uint64_t k = emb->format.shape.ne[0];
+    ASSERT_EQ(k % 128U, 0U);
+    format::TensorFormat row_fmt = emb->format;
+    row_fmt.shape.ne[1] = 1;
+    if (c.name == "Bonsai-27B-Q1_0") {
+      EXPECT_EQ(emb->format.encoding, format::Encoding::kQ1_0);
+      const std::uint64_t row_bytes = (k / 128U) * 18U;
+      std::vector<std::byte> raw(row_bytes);
+      ASSERT_TRUE(source->Read(emb->extent, 0, raw).has_value());
+      std::vector<float> decoded(k, 0.0f);
+      const kernels::reference::PartView pv{.role = format::PartRole::kData, .bytes = raw};
+      ASSERT_TRUE(
+          kernels::reference::DecodeRows(row_fmt, std::span(&pv, 1), 0, 0, 1, decoded)
+              .has_value());
+      for (std::uint64_t b = 0; b < k / 128U; ++b) {
+        std::uint16_t d_bits = 0;
+        std::memcpy(&d_bits, raw.data() + b * 18U, 2);
+        const float d = kernels::reference::F16ToF32(d_bits);
+        for (std::uint64_t j = 0; j < 128U; ++j) {
+          const std::uint8_t bit =
+              (static_cast<std::uint8_t>(raw[b * 18U + 2U + (j / 8U)]) >> (j % 8U)) & 1U;
+          EXPECT_FLOAT_EQ(decoded[b * 128U + j], bit != 0U ? d : -d);
+        }
+      }
+    } else {
+      EXPECT_EQ(emb->format.encoding, format::Encoding::kPq2_0);
+      const std::uint64_t row_bytes = (k / 128U) * 34U;
+      std::vector<std::byte> raw(row_bytes);
+      ASSERT_TRUE(source->Read(emb->extent, 0, raw).has_value());
+      std::vector<float> decoded(k, 0.0f);
+      const kernels::reference::PartView pv{.role = format::PartRole::kData, .bytes = raw};
+      ASSERT_TRUE(
+          kernels::reference::DecodeRows(row_fmt, std::span(&pv, 1), 0, 0, 1, decoded)
+              .has_value());
+      for (std::uint64_t b = 0; b < k / 128U; ++b) {
+        std::uint16_t d_bits = 0;
+        std::memcpy(&d_bits, raw.data() + b * 34U, 2);
+        const float d = kernels::reference::F16ToF32(d_bits);
+        for (std::uint64_t j = 0; j < 128U; ++j) {
+          const std::uint8_t q =
+              (static_cast<std::uint8_t>(raw[b * 34U + 2U + (j / 4U)]) >> ((j % 4U) * 2U)) & 0x03U;
+          // Ternary-Bonsai uses codes {0, 1, 2} -> {-1, 0, +1} * d
+          EXPECT_LE(q, 2U);
+          EXPECT_FLOAT_EQ(decoded[b * 128U + j], (static_cast<float>(q) - 1.0f) * d);
+        }
+      }
+      if (c.name == "Ternary-Bonsai-27B-Q2_0") {
+        q2_0_decoded_row = std::move(decoded);
+      } else {
+        pq2_0_decoded_row = std::move(decoded);
+      }
+    }
 
     auto plan = import::Normalize(*source, {4ULL << 30U, 1ULL << 48U});
     ASSERT_TRUE(plan.has_value()) << c.name << " Normalize failed: " << plan.error().ToString();
@@ -359,12 +440,11 @@ TEST(LegacyBonsaiQualificationTest, BonsaiGgufFixtures) {
     ASSERT_TRUE(step.has_value()) << c.name << " BuildStep failed: " << step.error();
   }
 
-  if (!tested_any) {
-    GTEST_SKIP() << "No Bonsai GGUF fixtures found on /mnt/llm";
-  }
+  ASSERT_FALSE(q2_0_decoded_row.empty());
+  EXPECT_EQ(q2_0_decoded_row, pq2_0_decoded_row);
 }
 
-TEST(LegacyBonsaiQualificationTest, BonsaiDsparkDrafterFixtures) {
+TEST(LegacyBonsaiQualificationModelsTest, BonsaiDsparkDrafterFixtures) {
   const std::array cases = {
       FixtureCase{
           .name = "Bonsai-27B-dspark-Q4_1",
@@ -382,25 +462,17 @@ TEST(LegacyBonsaiQualificationTest, BonsaiDsparkDrafterFixtures) {
       },
   };
 
-  bool tested_any = false;
   for (const auto& c : cases) {
-    if (!std::filesystem::exists(c.path)) {
-      continue;
-    }
-    tested_any = true;
+    ASSERT_TRUE(std::filesystem::exists(c.path)) << "Missing /mnt/llm fixture: " << c.path;
     SCOPED_TRACE(std::string(c.name));
 
     auto source = import::ReadGguf(c.path);
     ASSERT_TRUE(source.has_value()) << c.name << " ReadGguf failed: " << source.error().ToString();
     EXPECT_EQ(source->architecture, c.expected_arch);
   }
-
-  if (!tested_any) {
-    GTEST_SKIP() << "No Bonsai DSpark drafter fixtures found on /mnt/llm";
-  }
 }
 
-TEST(LegacyBonsaiQualificationTest, RotatedHadamardBonsaiRefused) {
+TEST(LegacyBonsaiQualificationModelsTest, RotatedHadamardBonsaiRefused) {
   const std::array rotated_paths = {
       "/mnt/llm/checkpoints/hf/prism-ml/"
       "Ternary-Bonsai-2-27B-gguf@b072e1d3b35a0a630cece372c2127528e0994386/"
@@ -408,17 +480,10 @@ TEST(LegacyBonsaiQualificationTest, RotatedHadamardBonsaiRefused) {
       "/mnt/llm/checkpoints/hf/prism-ml/"
       "Ternary-Bonsai-2-27B-gguf@b072e1d3b35a0a630cece372c2127528e0994386/"
       "Ternary-Bonsai-2-27B-PTQ1_0.gguf",
-      "/mnt/llm/checkpoints/hf/prism-ml/"
-      "Ternary-Bonsai-27B-gguf@86e89f34c93201c3dfd5e5880fedb0022fc7e34d/"
-      "Ternary-Bonsai-27B-PQ2_0.gguf",
   };
 
-  bool tested_any = false;
   for (const auto* path : rotated_paths) {
-    if (!std::filesystem::exists(path)) {
-      continue;
-    }
-    tested_any = true;
+    ASSERT_TRUE(std::filesystem::exists(path)) << "Missing /mnt/llm fixture: " << path;
     SCOPED_TRACE(path);
 
     auto source = import::ReadGguf(path);
@@ -429,10 +494,6 @@ TEST(LegacyBonsaiQualificationTest, RotatedHadamardBonsaiRefused) {
       EXPECT_NE(source.error().ToString().find("rotated Hadamard Bonsai weights are unsupported"),
                 std::string::npos);
     }
-  }
-
-  if (!tested_any) {
-    GTEST_SKIP() << "No rotated Hadamard Bonsai checkpoints found on /mnt/llm";
   }
 }
 

@@ -34,6 +34,7 @@
 #include "spec/mappings/ming_transformer.h"
 #include "spec/mappings/mla.h"
 #include "spec/mappings/nemotron_h.h"
+#include "spec/mappings/pipelines.h"
 #include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
 #include "spec/mappings/qwen_image_vae.h"
@@ -226,7 +227,9 @@ class RuleEnv final : public Env {
   std::expected<std::optional<TensorDims>, std::string> Tensor(
       std::string_view name) const override {
     if (tensors_ == nullptr) return std::optional<TensorDims>();
-    const auto it = tensors_->find(name);
+    const std::string expanded =
+        name.contains(kLayerField) ? Expand(name, layer_.layer) : std::string{};
+    const auto it = tensors_->find(expanded.empty() ? name : std::string_view(expanded));
     if (it == tensors_->end()) return std::optional<TensorDims>();
     const auto& shape = it->second->format.shape;
     TensorDims dims{.rank = static_cast<std::uint8_t>(shape.rank)};
@@ -286,6 +289,11 @@ class LoweredRule {
         break;
       case Transform::kFloat32:
         x = Unary(ExprKind::kFloat32, x);
+        break;
+      case Transform::kDivideTenth:
+        x = Unary(
+            ExprKind::kFloat32,
+            Binary(ExprKind::kRealDivide, x, Add({.literal = static_cast<double>(0.1F)})));
         break;
       case Transform::kNone:
       case Transform::kProduct:
@@ -1451,7 +1459,10 @@ std::span<const Mapping* const> Mappings() {
       &mappings::QwenImageVaeMapping(), &mappings::MingTransformerMapping(),
       &mappings::NemotronHMapping(),    &mappings::GptOssMapping(),
       &mappings::Mimo2Mapping(),        &mappings::Llama4Mapping(),
-      &mappings::MuseGlimmerMapping()};
+      &mappings::MuseGlimmerMapping(),  &mappings::Qwen3EmbeddingMapping(),
+      &mappings::ClefMapping(),         &mappings::Qwen3TtsMapping(),
+      &mappings::Ltx2VideoMapping(),    &mappings::Eagle3DrafterMapping(),
+      &mappings::Dflash2DrafterMapping(), &mappings::LiliCorrDrafterMapping()};
   return all;
 }
 
@@ -1957,7 +1968,7 @@ Status ValidateMapping(const Mapping& m) {
     if (auto ok = ValidateMapping(selected->mapping); !ok) return ok;
   }
   if (!IsArchitecture(m.architecture) || m.version == 0 ||
-      static_cast<std::uint8_t>(m.pipeline) > static_cast<std::uint8_t>(PipelineKind::kDecision)) {
+      static_cast<std::uint8_t>(m.pipeline) > static_cast<std::uint8_t>(PipelineKind::kVideo)) {
     return Refuse(where, "an invalid architecture, version or pipeline");
   }
   for (std::size_t i = 0; i < m.source_architectures.size(); ++i)
@@ -2212,7 +2223,8 @@ Status ValidateMapping(const Mapping& m) {
     const std::string at = std::format("{} parameter {}.{}", where, r.slot, r.param);
     if (static_cast<std::uint8_t>(r.type) > static_cast<std::uint8_t>(ValueType::kInts) ||
         (r.type == ValueType::kInts && (r.key.empty() || r.per_layer)) ||
-        static_cast<std::uint8_t>(r.transform) > static_cast<std::uint8_t>(Transform::kProduct) ||
+        static_cast<std::uint8_t>(r.transform) >
+            static_cast<std::uint8_t>(Transform::kDivideTenth) ||
         (r.transform != Transform::kNone && r.transform != Transform::kProduct &&
          r.type != ValueType::kReal) ||
         (r.transform == Transform::kProduct &&

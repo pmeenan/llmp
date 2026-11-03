@@ -15,8 +15,7 @@ clamping requests.
 
 ## Prospective protocol
 
-Prospective protocol `/tmp/protocol-m35-model-card-sampling.md`
-(SHA-256 `c13bf2084cd345aad254b56ebb35e6d9c2f35cbed909c76871440fbd7c8985f5`)
+Prospective protocol (SHA-256 `c13bf2084cd345aad254b56ebb35e6d9c2f35cbed909c76871440fbd7c8985f5`)
 governed the implementation and test matrix.
 
 ## Implementation overview

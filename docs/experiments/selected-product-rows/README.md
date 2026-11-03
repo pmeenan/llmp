@@ -100,8 +100,8 @@ Provenance (SHA-256):
 - Candidate executable:
   `63bf0031a5440abf029ef999f464e20ee215e740149ab45979cdbffbdb5e9cbb`.
 
-Raw process JSON and source manifests remain outside the repository under
-workstation `/tmp/llmp-u7a-rows-w4d4rehb` and Spark A `/tmp/llmp-u7a-rows`.
+Raw process JSON and source manifests remain outside the repository in
+workstation and Spark A scratch storage.
 Supervised job receipts are `u7a-rows-build-01`, `u7a-rows-focused-01`,
 `u7a-rows-baseline-build-01`, `u7a-rows-screen-first` and
 `u7a-rows-screen-rest`, all positively waited to exit zero. Full local receipt

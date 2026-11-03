@@ -13,4 +13,4 @@
 # the resource core never includes it.
 add_library(llmp_model STATIC audio_pipeline.cc clef_pipeline.cc context.cc drafter_pipeline.cc embedding_pipeline.cc image_pipeline.cc speech_pipeline.cc state.cc state_contract.cc video_pipeline.cc vision_encoder.cc)
 target_include_directories(llmp_model PUBLIC "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(llmp_model PUBLIC llmp_base llmp_catalog llmp_format PRIVATE llmp_artifact llmp_warnings)
+target_link_libraries(llmp_model PUBLIC llmp_base llmp_catalog llmp_format PRIVATE llmp_artifact llmp_json llmp_warnings)

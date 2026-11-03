@@ -7,8 +7,7 @@ This experiment implements native import normalization and route-streaming unpac
 
 ## Prospective Protocol
 
-Prospective protocol `/tmp/protocol-m35-awq-gptq-compressed-tensors-import.md`
-(SHA-256 `3621f6e9995c54c1f712f202bb8a1bed7b50d413f1014256252413062eecaca8`)
+Prospective protocol (SHA-256 `3621f6e9995c54c1f712f202bb8a1bed7b50d413f1014256252413062eecaca8`)
 governed the implementation and verification criteria.
 
 ## Implementation Details

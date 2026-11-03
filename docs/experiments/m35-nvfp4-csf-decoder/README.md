@@ -20,8 +20,7 @@ This experiment implements scale compression (CSF) streaming decoding in `src/im
 
 ## Prospective Protocol
 
-Prospective protocol `/tmp/protocol-m35-nvfp4-csf-decoder.md`
-(SHA-256 `fbd36819470428daec7264231ff8bb4d3f01d8e69ab563aa3158106982093e8b`)
+Prospective protocol (SHA-256 `fbd36819470428daec7264231ff8bb4d3f01d8e69ab563aa3158106982093e8b`)
 governed the implementation and verification criteria.
 
 ## Bit-Exact Real Checkpoint Verification

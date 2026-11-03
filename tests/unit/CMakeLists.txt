@@ -23,6 +23,11 @@ add_executable(mcp_media_test mcp_media_test.cc)
 target_link_libraries(mcp_media_test PRIVATE llmp_cli llmp_base llmp_json)
 llmp_gtest(mcp_media_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+add_executable(media_intake_test media_intake_test.cc)
+target_link_libraries(media_intake_test PRIVATE llmp_chat llmp_base)
+llmp_gtest(media_intake_test TEST_PREFIX unit. PROPERTIES LABELS unit
+             ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+
 add_executable(base_test base_test.cc)
 target_link_libraries(base_test PRIVATE llmp_report llmp_base)
 llmp_gtest(base_test TEST_PREFIX unit. PROPERTIES LABELS unit)
@@ -1012,27 +1017,49 @@ llmp_gtest(image_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(embedding_pipeline_test embedding_pipeline_test.cc)
 target_link_libraries(embedding_pipeline_test PRIVATE llmp_model llmp_base)
-llmp_gtest(embedding_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+llmp_gtest(embedding_pipeline_test TEST_PREFIX unit.
+             TEST_FILTER "-EmbeddingPipelineTest.InspectEmbeddingGemma2ConfigParsesRealArchivedCheckpoint:EmbeddingPipelineTest.InspectSafetensorsHeaderAssertsExactKeyShapes"
+             PROPERTIES LABELS unit)
+gtest_discover_tests(embedding_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
+                     TEST_FILTER "EmbeddingPipelineTest.InspectEmbeddingGemma2ConfigParsesRealArchivedCheckpoint:EmbeddingPipelineTest.InspectSafetensorsHeaderAssertsExactKeyShapes"
+                     PROPERTIES LABELS "unit\;models")
 
 add_executable(clef_pipeline_test clef_pipeline_test.cc)
 target_link_libraries(clef_pipeline_test PRIVATE llmp_model llmp_base)
-llmp_gtest(clef_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+llmp_gtest(clef_pipeline_test TEST_PREFIX unit. TEST_FILTER "-*RealCheckpoint*"
+             PROPERTIES LABELS unit)
+gtest_discover_tests(clef_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
+                     TEST_FILTER "*RealCheckpoint*" PROPERTIES LABELS "unit\;models")
 
 add_executable(speech_pipeline_test speech_pipeline_test.cc)
 target_link_libraries(speech_pipeline_test PRIVATE llmp_model llmp_base)
-llmp_gtest(speech_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+llmp_gtest(speech_pipeline_test TEST_PREFIX unit. TEST_FILTER "-*Real*"
+             PROPERTIES LABELS unit)
+gtest_discover_tests(speech_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
+                     TEST_FILTER "*Real*" PROPERTIES LABELS "unit\;models")
 
 add_executable(vision_encoder_test vision_encoder_test.cc)
 target_link_libraries(vision_encoder_test PRIVATE llmp_model llmp_base)
-llmp_gtest(vision_encoder_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+llmp_gtest(vision_encoder_test TEST_PREFIX unit.
+             TEST_FILTER "-VisionEncoderTest.InspectVisionCheckpointRecognizesRealArchivedCheckpoints"
+             PROPERTIES LABELS unit)
+gtest_discover_tests(vision_encoder_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
+                     TEST_FILTER "VisionEncoderTest.InspectVisionCheckpointRecognizesRealArchivedCheckpoints"
+                     PROPERTIES LABELS "unit\;models")
 
 add_executable(drafter_pipeline_test drafter_pipeline_test.cc)
 target_link_libraries(drafter_pipeline_test PRIVATE llmp_model llmp_base)
-llmp_gtest(drafter_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+llmp_gtest(drafter_pipeline_test TEST_PREFIX unit. TEST_FILTER "-*Archived*:*Live*"
+             PROPERTIES LABELS unit)
+gtest_discover_tests(drafter_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
+                     TEST_FILTER "*Archived*:*Live*" PROPERTIES LABELS "unit\;models")
 
 add_executable(video_pipeline_test video_pipeline_test.cc)
 target_link_libraries(video_pipeline_test PRIVATE llmp_model llmp_base)
-llmp_gtest(video_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+llmp_gtest(video_pipeline_test TEST_PREFIX unit. TEST_FILTER "-*RealCheckpoint*"
+             PROPERTIES LABELS unit)
+gtest_discover_tests(video_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
+                     TEST_FILTER "*RealCheckpoint*" PROPERTIES LABELS "unit\;models")
 
 # The Qwen-Image-2.1 adapter (model/image_pipeline.h) over its frozen family
 # (tests/support/image_family.h): schedule, tensor lists and binding, the
@@ -1227,14 +1254,24 @@ llmp_gtest(component_admission_test TEST_PREFIX unit. WORKING_DIRECTORY "${CMAKE
 # their profiles' values (tests/support/families/gemma.h).
 add_executable(spec_test spec_test.cc)
 target_link_libraries(spec_test PRIVATE llmp_import llmp_spec llmp_components llmp_artifact llmp_json)
-llmp_gtest(spec_test TEST_PREFIX unit. PROPERTIES LABELS unit
+llmp_gtest(spec_test TEST_PREFIX unit.
+             TEST_FILTER "-MappingTest.RealStagedFrontierGgufCheckpointsInspectHeaders:SpecTest.Mimo2RealCheckpointArchiveWhenPresent"
+             PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
+gtest_discover_tests(spec_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
+                     TEST_FILTER "MappingTest.RealStagedFrontierGgufCheckpointsInspectHeaders:SpecTest.Mimo2RealCheckpointArchiveWhenPresent"
+                     PROPERTIES LABELS "unit\;models"
+                     ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
 
 # Qualification of M3.5 legacy fixtures and PrismML 1-bit / 2-bit Bonsai models.
 add_executable(legacy_bonsai_qualification_test legacy_bonsai_qualification_test.cc)
-target_link_libraries(legacy_bonsai_qualification_test PRIVATE llmp_import llmp_spec llmp_components llmp_artifact llmp_json)
-llmp_gtest(legacy_bonsai_qualification_test TEST_PREFIX unit. PROPERTIES LABELS unit
+target_link_libraries(legacy_bonsai_qualification_test PRIVATE llmp_import llmp_spec llmp_components llmp_artifact llmp_reference_kernels llmp_json)
+llmp_gtest(legacy_bonsai_qualification_test TEST_PREFIX unit. TEST_FILTER "-*ModelsTest.*"
+             PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
+gtest_discover_tests(legacy_bonsai_qualification_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
+                     TEST_FILTER "*ModelsTest.*" PROPERTIES LABELS "unit\;models"
+                     ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
 
 # The spec a v1 artifact or composition stores (spec/stored.h, D-113), on
 # artifacts the test-only writer makes, and v0's goldens refused (D-118).
@@ -1332,7 +1369,8 @@ llmp_gtest(components_dsv4_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 # stored spec and its DSpark drafter's composition, the fixture's equal to
 # them, the M3 runners' state layouts, every step kind built.
 add_executable(components_dsv4_models_test components_dsv4_models_test.cc)
-target_link_libraries(components_dsv4_models_test PRIVATE llmp_components llmp_spec llmp_model
+target_link_libraries(components_dsv4_models_test PRIVATE llmp_components llmp_reference_kernels
+                                                          llmp_spec llmp_model
                                                           llmp_artifact llmp_json llmp_runtime
                                                           llmp_execution llmp_test_v1_frozen)
 llmp_gtest(components_dsv4_models_test TEST_PREFIX unit. PROPERTIES LABELS "unit\;models")
@@ -1589,8 +1627,13 @@ endif()
 # quantizations, which reader claims what, and the mapping sources.
 add_executable(import_test import_test.cc import_readers_test.cc)
 target_link_libraries(import_test PRIVATE llmp_import llmp_components llmp_gguf llmp_spec llmp_json)
-llmp_gtest(import_test TEST_PREFIX unit. PROPERTIES LABELS unit
+llmp_gtest(import_test TEST_PREFIX unit. TEST_FILTER "-ImportRealArchivesTest.*"
+             PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+gtest_discover_tests(import_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
+                     TEST_FILTER "ImportRealArchivesTest.*"
+                     PROPERTIES LABELS "unit\;models"
+                     ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
 # Closed native ModelOpt normalization and separately funded source control.
 add_executable(import_modelopt_normalize_test import_modelopt_normalize_test.cc)
@@ -1635,7 +1678,12 @@ llmp_gtest(import_indexed_parts_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(import_route_test import_route_test.cc)
 target_link_libraries(import_route_test PRIVATE llmp_import llmp_reference_kernels)
-llmp_gtest(import_route_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+llmp_gtest(import_route_test TEST_PREFIX unit.
+             TEST_FILTER "-ImportRouteTest.CsfRealCheckpointBitExact"
+             PROPERTIES LABELS unit)
+gtest_discover_tests(import_route_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
+                     TEST_FILTER "ImportRouteTest.CsfRealCheckpointBitExact"
+                     PROPERTIES LABELS "unit\;models")
 
 # The importer's routed-expert relayout into the scale-atom layout, decoded
 # by the CPU references against its split sources.
@@ -1705,4 +1753,15 @@ target_link_libraries(m35_qualification_test PRIVATE
   llmp_spec
   llmp_ir
   llmp_base)
-llmp_gtest(m35_qualification_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+if(LLMP_CUDA)
+  target_compile_definitions(m35_qualification_test PRIVATE LLMP_HAS_CUDA_KERNEL_MODULES=1)
+  target_include_directories(m35_qualification_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(m35_qualification_test PRIVATE llmp_decode_kernels llmp_exl3_kernels)
+  llmp_cublas_runpath(m35_qualification_test)
+  gtest_discover_tests(m35_qualification_test DISCOVERY_MODE PRE_TEST TEST_PREFIX gpu.
+                       TEST_FILTER "*GpuTest.*" PROPERTIES LABELS "gpu\;gpu-discrete"
+                       RESOURCE_LOCK gpu)
+endif()
+llmp_gtest(m35_qualification_test TEST_PREFIX unit. TEST_FILTER "-*GpuTest.*"
+             PROPERTIES LABELS unit)

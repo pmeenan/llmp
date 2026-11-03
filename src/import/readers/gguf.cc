@@ -72,8 +72,14 @@ std::optional<std::uint64_t> AlignUp(std::uint64_t x, std::uint64_t a) {
   return *sum & ~(a - 1);
 }
 
+constexpr std::uint32_t kGgufTypeQ2_0 = 42;
+constexpr std::uint32_t kGgufTypePq2_0 = 142;
+
 // The encoding of each GGML type the format layer names.
 std::optional<format::Encoding> EncodingOfGgmlType(std::uint32_t type) {
+  if (type == kGgufTypePq2_0) {
+    return format::Encoding::kPq2_0;
+  }
   for (const format::EncodingInfo& info : format::Encodings()) {
     if (info.ggml && info.ggml->type == type) {
       return info.id;
@@ -243,17 +249,9 @@ std::expected<File, Error> Interpret(const gg::Header& header, std::uint64_t siz
   std::optional<std::uint64_t> split_tensors;
   for (std::size_t k = 0; k < header.metadata.size(); ++k) {
     const gg::KeyValue& kv = header.metadata[k];
-    if (kv.key.starts_with("prism.hadamard.") || kv.key == "prism.hadamard.transform") {
+    if (kv.key.starts_with("prism.hadamard.")) {
       return Fail(Rule::kUnsupported, "rotated Hadamard Bonsai weights are unsupported", file,
                   ItemKind::kKey, k);
-    }
-    if (kv.key == "general.file_type") {
-      const auto a = gg::IsInteger(kv.type) ? gg::SignedValue(kv.type, gg::ScalarBits(kv))
-                                            : std::optional<std::int64_t>();
-      if (a && (*a == 141 || *a == 143)) {
-        return Fail(Rule::kUnsupported, "rotated Hadamard Bonsai weights are unsupported", file,
-                    ItemKind::kKey, k);
-      }
     }
     if (kv.key == kAlignmentKey) {
       // gguf.cpp writes a u32; any integer type names the same alignment.
@@ -306,6 +304,106 @@ std::expected<File, Error> Interpret(const gg::Header& header, std::uint64_t siz
   if (!data) {
     return Fail(Rule::kBounds, "a data section beyond 64-bit offsets", file);
   }
+  // Disambiguate GGUF type 42 across all type-42 tensors in the file:
+  // upstream Q2_0 uses 64-element / 18-byte blocks, while legacy PrismML
+  // Ternary-Bonsai checkpoints store 128-element / 34-byte PQ2_0 blocks under
+  // type ID 42.
+  format::Encoding type_42_encoding = format::Encoding::kQ2_0;
+  const bool has_type_42 = std::ranges::any_of(
+      header.tensors, [](const gg::TensorInfo& info) { return info.type == kGgufTypeQ2_0; });
+  if (has_type_42) {
+    struct OffsetEntry {
+      std::uint64_t start = 0;
+      std::size_t index = 0;
+    };
+    std::vector<OffsetEntry> order;
+    order.reserve(header.tensors.size());
+    bool offsets_valid = true;
+    for (std::size_t i = 0; i < header.tensors.size(); ++i) {
+      const gg::TensorInfo& info = header.tensors[i];
+      if (info.dims == 0 || info.dims > format::kMaxDims) {
+        offsets_valid = false;
+        break;
+      }
+      const std::span<const std::uint64_t> dims(info.ne.data(), info.dims);
+      if (std::ranges::contains(dims, std::uint64_t{0})) {
+        continue;
+      }
+      const auto start = Add(*data, info.offset);
+      if (!start || *start > size) {
+        offsets_valid = false;
+        break;
+      }
+      order.push_back({.start = *start, .index = i});
+    }
+    if (offsets_valid) {
+      std::ranges::stable_sort(order, {}, &OffsetEntry::start);
+      bool saw_q2 = false;
+      bool saw_pq2 = false;
+      for (std::size_t pos = 0; pos < order.size(); ++pos) {
+        const std::size_t i = order[pos].index;
+        const gg::TensorInfo& info = header.tensors[i];
+        if (info.type != kGgufTypeQ2_0) {
+          continue;
+        }
+        const std::uint64_t k = info.ne[0];
+        if (k % 64 != 0) {
+          break;
+        }
+        std::uint64_t rows = 1;
+        bool overflow = false;
+        for (std::uint32_t d = 1; d < info.dims; ++d) {
+          overflow = overflow || __builtin_mul_overflow(rows, info.ne[d], &rows);
+        }
+        std::uint64_t q2_bytes = 0;
+        overflow = overflow || __builtin_mul_overflow(k / 64, std::uint64_t{18}, &q2_bytes) ||
+                   __builtin_mul_overflow(q2_bytes, rows, &q2_bytes);
+        std::uint64_t pq2_bytes = 0;
+        if (k % 128 == 0) {
+          overflow = overflow || __builtin_mul_overflow(k / 128, std::uint64_t{34}, &pq2_bytes) ||
+                     __builtin_mul_overflow(pq2_bytes, rows, &pq2_bytes);
+        }
+        if (overflow) {
+          break;
+        }
+        const std::uint64_t start = order[pos].start;
+        const std::uint64_t limit = (pos + 1 < order.size()) ? order[pos + 1].start : size;
+        const std::uint64_t min_bytes = (k % 128 == 0) ? pq2_bytes : q2_bytes;
+        const auto min_end = Add(start, min_bytes);
+        if (!min_end || *min_end > limit) {
+          // Truncated or overlapping tensor: let the main loop report kContainer/kBounds.
+          saw_q2 = false;
+          saw_pq2 = false;
+          break;
+        }
+        const auto q2_end = Add(start, q2_bytes);
+        const auto q2_aligned = q2_end ? AlignUp(*q2_end, alignment) : std::nullopt;
+        const bool matches_q2 = q2_end && *q2_end <= limit &&
+                                (limit == *q2_end || (q2_aligned && limit == *q2_aligned));
+        bool matches_pq2 = false;
+        if (k % 128 == 0) {
+          const auto pq2_end = Add(start, pq2_bytes);
+          const auto pq2_aligned = pq2_end ? AlignUp(*pq2_end, alignment) : std::nullopt;
+          matches_pq2 = pq2_end && *pq2_end <= limit &&
+                        (limit == *pq2_end || (pq2_aligned && limit == *pq2_aligned));
+        }
+        if (matches_q2 == matches_pq2) {
+          return Fail(Rule::kQuantization, "ambiguous GGUF Q2_0 / PQ2_0 tensor byte span", file,
+                      ItemKind::kTensor, i);
+        }
+        saw_q2 = saw_q2 || matches_q2;
+        saw_pq2 = saw_pq2 || matches_pq2;
+        if (saw_q2 && saw_pq2) {
+          return Fail(Rule::kQuantization,
+                      "mixed GGUF Q2_0 and PQ2_0 tensor byte spans in one file", file,
+                      ItemKind::kTensor, i);
+        }
+      }
+      if (saw_pq2 && !saw_q2) {
+        type_42_encoding = format::Encoding::kPq2_0;
+      }
+    }
+  }
   // Where each tensor's bytes lie: inside the file, and no two overlapping.
   // gguf.cpp also packs them in info order at the alignment, and ignores
   // bytes after the last; any placement that meets the first two rules
@@ -320,11 +418,8 @@ std::expected<File, Error> Interpret(const gg::Header& header, std::uint64_t siz
   out.tensors.reserve(header.tensors.size());
   for (std::size_t i = 0; i < header.tensors.size(); ++i) {
     const gg::TensorInfo& info = header.tensors[i];
-    if (info.type == 142 || info.type == 143) {
-      return Fail(Rule::kUnsupported, "rotated Hadamard Bonsai weights are unsupported", file,
-                  ItemKind::kTensor, i);
-    }
-    const auto encoding = EncodingOfGgmlType(info.type);
+    const auto encoding = info.type == kGgufTypeQ2_0 ? std::optional(type_42_encoding)
+                                                     : EncodingOfGgmlType(info.type);
     if (!encoding) {
       return Fail(Rule::kUnsupported, "a GGML type the format layer does not name", file,
                   ItemKind::kTensor, i);

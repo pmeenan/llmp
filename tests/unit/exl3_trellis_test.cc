@@ -83,11 +83,12 @@ using format::TensorFormat;
 // ---------------------------------------------------------------- selection
 
 ex::OperandFormat Trellis(std::uint8_t operand, std::uint8_t bits,
-                          Codebook codebook = Codebook::kMcg) {
+                          Codebook codebook = Codebook::kMcg, bool half_bit = false) {
   return {.operand = operand,
           .encoding = Encoding::kExl3Trellis,
           .layout = Layout::kExl3Tiles,
-          .params = {.k_bits = bits, .codebook = codebook, .tensor_scale = false}};
+          .params = {
+              .k_bits = bits, .codebook = codebook, .tensor_scale = false, .half_bit = half_bit}};
 }
 
 ex::OperandFormat Dense(std::uint8_t operand, Encoding encoding) {
@@ -198,6 +199,16 @@ TEST(Exl3TrellisSelectionTest, CandidatesFollowRowsRatesShapesAndDevices) {
     const std::array kb = {Trellis(0, static_cast<std::uint8_t>(bits)), Dense(1, Encoding::kF16)};
     EXPECT_TRUE(Names(r, Product(kb, 1)).empty()) << bits;
     EXPECT_TRUE(Names(r, Product(kb, 1024)).empty()) << bits;
+  }
+  for (int bits = 1; bits <= 3; ++bits) {
+    const std::array half_mul1 = {
+        Trellis(0, static_cast<std::uint8_t>(bits), Codebook::kMul1, true),
+        Dense(1, Encoding::kF16)};
+    EXPECT_EQ(Names(r, Product(half_mul1, 1)), Strings{"exl3.linear.gemm"});
+    EXPECT_EQ(Names(r, Tuned(Product(half_mul1, 145), tuned)), Strings{"exl3.linear.gemm"});
+    const std::array half_mcg = {Trellis(0, static_cast<std::uint8_t>(bits), Codebook::kMcg, true),
+                                 Dense(1, Encoding::kF16)};
+    EXPECT_TRUE(Names(r, Product(half_mcg, 1)).empty());
   }
   for (int bits = 1; bits <= 8; ++bits) {
     const std::array other = {Trellis(0, static_cast<std::uint8_t>(bits), Codebook::kMul1),
@@ -342,7 +353,8 @@ struct Linear {
             .k = k(),
             .n = n(),
             .bits = bits(),
-            .codebook = format.params.codebook};
+            .codebook = format.params.codebook,
+            .half_bit = format.params.half_bit};
   }
   std::vector<ref::PartView> parts() const {
     std::vector<ref::PartView> result{{PartRole::kCodes, codes},
@@ -362,13 +374,14 @@ struct Linear {
 };
 
 std::unique_ptr<Linear> RandomLinear(std::uint64_t seed, int k, int n, int bits,
-                                     Codebook codebook = Codebook::kMcg) {
+                                     Codebook codebook = Codebook::kMcg, bool half_bit = false) {
   auto l = std::make_unique<Linear>();
-  l->name = std::format("random {}x{} K{}", k, n, bits);
+  l->name = std::format("random {}x{} K{}{}", k, n, bits, half_bit ? ".5" : "");
   l->format = {.encoding = Encoding::kExl3Trellis,
                .params = {.k_bits = static_cast<std::uint8_t>(bits),
                           .codebook = codebook,
-                          .tensor_scale = false},
+                          .tensor_scale = false,
+                          .half_bit = half_bit},
                .layout = Layout::kExl3Tiles,
                .stacked = 1,
                .shape = {.ne = {static_cast<std::uint64_t>(k), static_cast<std::uint64_t>(n), 1, 1},
@@ -602,7 +615,8 @@ class Exl3TrellisTest : public ::testing::Test {
     const int k = l.k();
     const int n = l.n();
     const std::array operands = {
-        Trellis(0, static_cast<std::uint8_t>(l.bits()), l.format.params.codebook),
+        Trellis(0, static_cast<std::uint8_t>(l.bits()), l.format.params.codebook,
+                l.format.params.half_bit),
         Dense(1, Encoding::kF16)};
     ex::CapabilityQuery q =
         Product(operands, static_cast<std::uint64_t>(rows), static_cast<std::uint64_t>(k),
@@ -675,8 +689,8 @@ class Exl3TrellisTest : public ::testing::Test {
         }
       } else if (impl.name == "exl3.linear.gemm") {
         const int shape = k % exl3::kTileK[2] == 0 && n % exl3::kTileN[2] == 0 ? 2 : 1;
-        const auto coresident =
-            launch_->GemmCoresident(l.format.params.codebook, l.bits(), shape, output);
+        const auto coresident = launch_->GemmCoresident(l.format.params.codebook, l.bits(), shape,
+                                                        output, l.format.params.half_bit);
         ASSERT_TRUE(coresident.has_value()) << coresident.error().detail;
         const int slices = (k / exl3::kTileK.at(static_cast<std::size_t>(shape))) *
                            (n / exl3::kTileN.at(static_cast<std::size_t>(shape)));
@@ -684,8 +698,8 @@ class Exl3TrellisTest : public ::testing::Test {
           for (int tile = 1; tile <= exl3::kShapes; ++tile) {
             const auto at = static_cast<std::size_t>(tile);
             if (k % exl3::kTileK[at] || n % exl3::kTileN[at]) continue;
-            const auto resident =
-                launch_->GemmCoresident(l.format.params.codebook, l.bits(), tile, output);
+            const auto resident = launch_->GemmCoresident(l.format.params.codebook, l.bits(), tile,
+                                                          output, l.format.params.half_bit);
             ASSERT_TRUE(resident);
             const int work = (k / exl3::kTileK[at]) * (n / exl3::kTileN[at]);
             Check(kernel->Run(*launch_, o, exl3::GemmPlan{tile, std::min(work, *resident)}, 0),
@@ -756,15 +770,18 @@ class Exl3TrellisTest : public ::testing::Test {
     const int k = gate.k();
     const int n = gate.n();
     const std::array operands = {
-        Trellis(0, static_cast<std::uint8_t>(gate.bits()), gate.format.params.codebook),
-        Trellis(1, static_cast<std::uint8_t>(up.bits()), up.format.params.codebook),
+        Trellis(0, static_cast<std::uint8_t>(gate.bits()), gate.format.params.codebook,
+                gate.format.params.half_bit),
+        Trellis(1, static_cast<std::uint8_t>(up.bits()), up.format.params.codebook,
+                up.format.params.half_bit),
         Dense(2, Encoding::kF16)};
     ex::CapabilityQuery q =
         Product(operands, static_cast<std::uint64_t>(rows), static_cast<std::uint64_t>(k),
                 static_cast<std::uint64_t>(n), arch_);
     q.op = ir::Fused(ir::FusedKind::kPreparedProducts);
     const std::vector<std::size_t> candidates = ex::Candidates(*registry_, q);
-    if (gate.bits() != up.bits() || gate.format.params.codebook != up.format.params.codebook) {
+    if (gate.bits() != up.bits() || gate.format.params.codebook != up.format.params.codebook ||
+        gate.format.params.half_bit != up.format.params.half_bit) {
       EXPECT_TRUE(candidates.empty());
       return;
     }
@@ -795,8 +812,8 @@ class Exl3TrellisTest : public ::testing::Test {
       if (gate.bits() >= 4 && gate.format.params.codebook == Codebook::kMcg && shape != 2) continue;
       const auto at = static_cast<std::size_t>(shape);
       if (k % exl3::kTileK[at] || n % exl3::kTileN[at]) continue;
-      const auto coresident =
-          launch_->MultiGemmCoresident(gate.format.params.codebook, gate.bits(), shape, output);
+      const auto coresident = launch_->MultiGemmCoresident(gate.format.params.codebook, gate.bits(),
+                                                           shape, output, gate.format.params.half_bit);
       ASSERT_TRUE(coresident.has_value()) << coresident.error().detail;
       const int slices = (k / exl3::kTileK[at]) * (n / exl3::kTileN[at]);
       Check(kernel->Run(
@@ -827,8 +844,8 @@ class Exl3TrellisTest : public ::testing::Test {
 // against the reference (no pinned GEMM, so on a discrete GPU too).
 TEST_F(Exl3TrellisTest, ReconstructionIsTheReferenceDecode) {
   for (const auto [bits, codebook, half_bit] : exl3::kCompiledVariants) {
-    const auto l =
-        RandomLinear(static_cast<std::uint64_t>(bits) * 1000003U, 256, 384, bits, codebook);
+    const auto l = RandomLinear(static_cast<std::uint64_t>(bits) * 1000003U + (half_bit ? 17U : 0U),
+                                256, 384, bits, codebook, half_bit);
     CheckRotated(*l, 0, 384);
     CheckRotated(*l, 128, 256);
     CheckFused(*l);
@@ -875,6 +892,25 @@ TEST_F(Exl3TrellisTest, ThreeInstProductsAndCodebookControlsMatchCpuDecode) {
 TEST_F(Exl3TrellisTest, Mul1IntegerProductsAndCodebookControlsMatchCpuDecode) {
   constexpr std::array rates{1, 2, 3, 4, 5, 6, 7, 8};
   CheckCodebookProducts(Codebook::kMul1, rates);
+}
+
+TEST_F(Exl3TrellisTest, Mul1HalfBitProductsMatchIndependentCpuDecode) {
+  for (const int bits : {1, 2, 3}) {
+    for (const auto [k, n] : {std::pair{256, 384}, std::pair{384, 640}, std::pair{384, 512}}) {
+      auto linear = RandomLinear(7001, k, n, bits, Codebook::kMul1, true);
+      auto second = RandomLinear(9199, k, n, bits, Codebook::kMul1, true);
+      auto integer_mul1 = RandomLinear(7001, k, n, bits, Codebook::kMul1, false);
+      const auto weights = linear->Rows(), second_weights = second->Rows(),
+                 int_weights = integer_mul1->Rows();
+      EXPECT_GT(linear->codes.size(), integer_mul1->codes.size());
+      EXPECT_NE(weights, int_weights);
+      for (const auto output : {Output::kF16, Output::kF32}) {
+        for (const int rows : {1, 2, 8, 9, 17}) CheckProducts(*linear, weights, rows, output);
+        CheckMulti(*linear, weights, *second, second_weights, 2, output);
+        CheckMulti(*linear, weights, *integer_mul1, int_weights, 2, output);
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------- fixtures

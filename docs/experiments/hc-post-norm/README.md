@@ -37,7 +37,7 @@ whitelists from:
 
 ## Prospective Protocol and Verification
 
-- Prospective protocol registered before measurement at `/tmp/protocol-u7a-hc-post.md`
+- Prospective protocol registered before measurement
   (SHA-256 `15cf7d0cbfe2bf94d6cd83ca7120764523151faa13cc8830a5e207d84a523151`).
 - Host: `spark-b` (`spark-56f5`, NVIDIA GB10 `sm_121`, driver 580.178.04, CUDA 13.4, AArch64 SDK
   `aarch64-8486b6bf58a61039`).
@@ -57,8 +57,8 @@ whitelists from:
 ## Legacy Regression Screen (`spark-b`, GB10)
 
 Identical collector (`benchmarks/hc_reduce_bench.cc`) built against baseline `0ca4dd2e`
-(`/tmp/llmp_hc_reduce_bench_baseline`, SHA-256 `0d12c17a8d7915c2ae171cf561ee2ce9ba27d83f212880f74c66f3040de3d3e5`)
-and candidate (`/tmp/llmp_hc_reduce_bench_candidate`, SHA-256 `644dea63644abb46caab8c1d0d80c02502173ee7e3d5474fceea497654113208`).
+(baseline binary SHA-256 `0d12c17a8d7915c2ae171cf561ee2ce9ba27d83f212880f74c66f3040de3d3e5`)
+and candidate (candidate binary SHA-256 `644dea63644abb46caab8c1d0d80c02502173ee7e3d5474fceea497654113208`).
 Each process runs 4 warmups and 7 timed samples of 64 captured launches × 64 replays (`u7a-aba-screen` and
 registered drift repeat `u7a-aba-repeat`). All 10 legacy cases pass `ratio <= 1.10`, bookend drift `<= 10%`
 (after the single registered repeat on `hc_post_norm_f32 64`), and bit-exact output SHA-256 parity:

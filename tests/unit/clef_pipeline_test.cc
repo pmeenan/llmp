@@ -182,6 +182,49 @@ TEST(ClefPipelineTest, EncodeClefRecordHonorsMaxStateTokensAndMaxLength) {
   EXPECT_FALSE(res_overflow.has_value());
 }
 
+TEST(ClefPipelineTest, EncodeClefRecordEscapesLongQuoteBackslashOptionsWithinSingleBufferBound) {
+  constexpr std::size_t kPatternRepeats = 1024;
+  std::string heavy_opt;
+  heavy_opt.reserve(kPatternRepeats * 5);
+  for (std::size_t i = 0; i < kPatternRepeats; ++i) {
+    heavy_opt.append("\"\'\\\n\t", 5);
+  }
+  ASSERT_EQ(heavy_opt.size(), 5120U);
+
+  std::string captured_semantics;
+  std::size_t max_seen_chunk = 0;
+  auto tokenize = [&](std::string_view text) -> std::vector<std::int32_t> {
+    max_seen_chunk = std::max(max_seen_chunk, text.size());
+    if (text.starts_with(R"({"description":")")) {
+      captured_semantics = std::string(text);
+    }
+    return {1};
+  };
+
+  const std::array<std::pair<std::string_view, std::string_view>, 1> choice_in = {{
+      {heavy_opt, heavy_opt},
+  }};
+  std::vector<ClefQuestionSpec> questions;
+  questions.push_back({
+      .question_id = "q_heavy",
+      .type = ClefQuestionType::kChoice,
+      .instructions = {},
+      .options = BuildClefChoiceOptions(choice_in),
+  });
+
+  auto res = EncodeClefRecord(tokenize, "rec_heavy", "state", questions,
+                              /*num_images=*/0, /*num_videos=*/0, /*max_length=*/1024);
+  ASSERT_TRUE(res.has_value()) << res.error();
+  // 4 of every 5 characters (", \, \n, \t) expand to 2 characters -> 9 bytes per 5-byte repeat.
+  const std::size_t expected_escaped_len = kPatternRepeats * 9;
+  const std::size_t expected_semantics_len =
+      std::string_view(R"({"description":"","option_id":""})").size() + 2 * expected_escaped_len;
+  EXPECT_EQ(captured_semantics.size(), expected_semantics_len);
+  EXPECT_LE(max_seen_chunk, 4 * heavy_opt.size() + 128);
+  EXPECT_TRUE(captured_semantics.starts_with(R"({"description":"\"'\\\n\t)"));
+  EXPECT_TRUE(captured_semantics.ends_with(R"(\"'\\\n\t"})"));
+}
+
 TEST(ClefPipelineTest, ParseClefHeadConfigParsesValidAndRejectsInvalid) {
   const std::string_view valid_json = R"({
     "hidden_size": 4096,

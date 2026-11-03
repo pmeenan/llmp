@@ -721,6 +721,7 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
     std::uint64_t* sources = nullptr;
     std::uint32_t* count = nullptr;
     std::unique_ptr<providers::Storage> storage;
+    PleRowReadAhead read_ahead{};
     // A read gave up with reads still in flight (ReadPleRows): nothing may
     // reuse the ring or the landing until their completions are harvested.
     // Only that harvest proves them (SettleRowReads), never a stream fence.

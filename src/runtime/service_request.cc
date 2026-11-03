@@ -3,9 +3,12 @@
 #include "runtime/service_request.h"
 
 #include <limits>
+#include <mutex>
+#include <unordered_map>
 
 #include "base/check.h"
 #include "base/report.h"
+#include "base/sha256.h"
 #include "base/work_pulse.h"
 #include "chat/media_intake.h"
 #include "platform/sockets.h"
@@ -112,6 +115,89 @@ api::Error ContextExceeded(std::uint32_t usable) {
                  "context_length_exceeded", "messages");
 }
 
+namespace {
+
+struct TemplateProbeCache {
+  std::mutex mu;
+  std::unordered_map<const tokenizer::Tokenizer*, bool> rewrite_later_system;
+  std::unordered_map<std::string, bool> effort_supported;
+};
+
+TemplateProbeCache& ProbeCache() {
+  static TemplateProbeCache cache;
+  return cache;
+}
+
+bool SupportsReasoningEffortCached(const Llm& model, std::string_view effort) {
+  auto& cache = ProbeCache();
+  const std::string key =
+      std::format("{:p}:{}:{}", static_cast<const void*>(&model.tokenizer()), model.name(), effort);
+  {
+    const std::scoped_lock lock(cache.mu);
+    if (auto it = cache.effort_supported.find(key); it != cache.effort_supported.end()) {
+      return it->second;
+    }
+  }
+  chat::Conversation base_probe;
+  model.Defaults(base_probe);
+  base_probe.messages.push_back({.role = chat::Role::kUser, .content = chat::Content("hi")});
+  chat::Conversation effort_probe = base_probe;
+  effort_probe.reasoning_effort = std::string(effort);
+  auto baseline = model.RenderChat(base_probe);
+  auto trial = model.RenderChat(effort_probe);
+  bool supported = trial && baseline && (*trial != *baseline);
+  if (!supported) {
+    base_probe.messages.insert(base_probe.messages.begin(),
+                               {.role = chat::Role::kSystem, .content = chat::Content("sys")});
+    effort_probe = base_probe;
+    effort_probe.reasoning_effort = std::string(effort);
+    baseline = model.RenderChat(base_probe);
+    trial = model.RenderChat(effort_probe);
+    supported = trial && baseline && (*trial != *baseline);
+  }
+  {
+    const std::scoped_lock lock(cache.mu);
+    if (cache.effort_supported.size() >= 256) {
+      cache.effort_supported.clear();
+    }
+    cache.effort_supported[key] = supported;
+  }
+  return supported;
+}
+
+bool RewritesLaterSystemCached(const Llm& model) {
+  auto& cache = ProbeCache();
+  const tokenizer::Tokenizer* tok = &model.tokenizer();
+  {
+    const std::scoped_lock lock(cache.mu);
+    if (auto it = cache.rewrite_later_system.find(tok); it != cache.rewrite_later_system.end()) {
+      return it->second;
+    }
+  }
+  chat::Conversation with_sys_probe;
+  model.Defaults(with_sys_probe);
+  with_sys_probe.messages.push_back({.role = chat::Role::kSystem, .content = chat::Content("s0")});
+  with_sys_probe.messages.push_back({.role = chat::Role::kUser, .content = chat::Content("u1")});
+  with_sys_probe.messages.push_back(
+      {.role = chat::Role::kSystem, .content = chat::Content("__llmp_sys_probe__")});
+  with_sys_probe.messages.push_back({.role = chat::Role::kUser, .content = chat::Content("u2")});
+  chat::Conversation stripped_probe = with_sys_probe;
+  stripped_probe.messages[2].content = chat::Content(std::string{});
+  auto with_sys = model.RenderChat(with_sys_probe);
+  auto without_sys = model.RenderChat(stripped_probe);
+  const bool rewrite = !with_sys || (without_sys && *with_sys == *without_sys);
+  {
+    const std::scoped_lock lock(cache.mu);
+    if (cache.rewrite_later_system.size() >= 256) {
+      cache.rewrite_later_system.clear();
+    }
+    cache.rewrite_later_system[tok] = rewrite;
+  }
+  return rewrite;
+}
+
+}  // namespace
+
 std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatRequest& request,
                                                   api::Exchange& exchange, RequestMemory& memory) {
   const std::uint32_t usable = model.usable_context();
@@ -178,6 +264,9 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   }
   if (tools) conversation.tools = request.tools->request.TemplateTools();
   model.Defaults(conversation);
+  if (request.enable_thinking.has_value()) {
+    conversation.enable_thinking = *request.enable_thinking;
+  }
   conversation.max_render_bytes = static_cast<std::size_t>(render.output);
   conversation.max_live_bytes = static_cast<std::size_t>(render.live);
   // The projection a structured conversation needs, charged at its bound and
@@ -202,7 +291,8 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
       }
       if (has_media) break;
     }
-    if (has_media && conversation.supports_multimodal) {
+    if (has_media) {
+      conversation.supports_multimodal = true;
       const std::uint64_t avail =
           memory.capacity() > memory.used() ? memory.capacity() - memory.used() : 0;
       const auto media_bounds = chat::DeriveMediaIntakeBounds(avail, usable, 0);
@@ -211,15 +301,14 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
         return std::unexpected(Failure(400, validated.error(), "invalid_media", "messages"));
       }
       conversation.validated_media = std::move(*validated);
+      for (auto& item : conversation.validated_media) {
+        if (item.token_count == 0) item.token_count = item.estimated_tokens;
+      }
     }
   }
   if (request.reasoning_effort) {
     conversation.reasoning_effort = *request.reasoning_effort;
-    chat::Conversation baseline_conv = conversation;
-    baseline_conv.reasoning_effort.reset();
-    auto baseline = model.RenderChat(baseline_conv);
-    auto trial = model.RenderChat(conversation);
-    if (!trial || !baseline || *trial == *baseline) {
+    if (!SupportsReasoningEffortCached(model, *request.reasoning_effort)) {
       return std::unexpected(
           Failure(400, "output_config.effort is not supported by this model's template",
                   "unsupported_parameter", "output_config"));
@@ -232,23 +321,13 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
       break;
     }
   }
-  if (has_later_system) {
-    chat::Conversation stripped = conversation;
-    for (std::size_t i = 1; i < stripped.messages.size(); ++i) {
-      if (stripped.messages[i].role == chat::Role::kSystem) {
-        stripped.messages[i].content = chat::Content(std::string{});
-      }
-    }
-    auto with_sys = model.RenderChat(conversation);
-    auto without_sys = model.RenderChat(stripped);
-    if (!with_sys || (without_sys && *with_sys == *without_sys)) {
-      for (std::size_t i = 1; i < conversation.messages.size(); ++i) {
-        if (conversation.messages[i].role == chat::Role::kSystem) {
-          const std::string text_val = conversation.messages[i].content.text().value_or("");
-          conversation.messages[i].role = chat::Role::kUser;
-          conversation.messages[i].content =
-              chat::Content(std::format("<system>\n{}\n</system>", text_val));
-        }
+  if (has_later_system && RewritesLaterSystemCached(model)) {
+    for (std::size_t i = 1; i < conversation.messages.size(); ++i) {
+      if (conversation.messages[i].role == chat::Role::kSystem) {
+        const std::string text_val = conversation.messages[i].content.text().value_or("");
+        conversation.messages[i].role = chat::Role::kUser;
+        conversation.messages[i].content =
+            chat::Content(std::format("<system>\n{}\n</system>", text_val));
       }
     }
   }
@@ -298,6 +377,93 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   if (!rendered) {
     return std::unexpected(
         Failure(400, "the conversation cannot be rendered: " + rendered.error(), {}, "messages"));
+  }
+  if (!conversation.validated_media.empty()) {
+    std::uint64_t extra_tokens = 0;
+    for (const auto& item : conversation.validated_media) {
+      extra_tokens += item.token_count != 0 ? item.token_count : item.estimated_tokens;
+    }
+    const std::uint64_t expanded_bytes =
+        (static_cast<std::uint64_t>(rendered->size()) + extra_tokens) * sizeof(tokenizer::TokenId);
+    MemoryCharge expand_charge;
+    if (!expand_charge.Add(memory, expanded_bytes)) {
+      return std::unexpected(
+          api::MemoryRefusal(memory, expanded_bytes, "expanding multimodal prompt tokens"));
+    }
+    const tokenizer::TokenId pad_token =
+        model.tokenizer().eos().value_or(model.tokenizer().bos().value_or(0));
+    auto expanded = chat::ExpandMediaTokens(*rendered, conversation.validated_media, usable,
+                                            &result.stable_boundary, pad_token);
+    if (!expanded) {
+      if (expanded.error().bound) {
+        return std::unexpected(ContextExceeded(usable));
+      }
+      return std::unexpected(
+          Failure(400, std::string(expanded.error().reason), "invalid_media", "messages"));
+    }
+    *rendered = std::move(*expanded);
+    result.validated_media = std::move(conversation.validated_media);
+  }
+  {
+    base::Sha256 scope_hasher;
+    scope_hasher.Update("llmp.prefix.conditioning.v1");
+    for (std::size_t i = 0; i < request.messages.size(); ++i) {
+      if (request.messages[i].role == api::Role::kSystem) {
+        scope_hasher.Update(std::format(":sys[{}]=", i));
+        if (const auto txt = request.messages[i].content.text()) {
+          scope_hasher.Update(*txt);
+        }
+      }
+      if (const auto* parts = request.messages[i].content.parts()) {
+        std::uint32_t part_idx = 0;
+        for (const auto& p : *parts) {
+          std::string_view media_ref;
+          if (const auto* img = std::get_if<chat::ImagePart>(&p)) {
+            media_ref = img->source;
+          } else if (const auto* aud = std::get_if<chat::AudioPart>(&p)) {
+            media_ref = aud->source;
+          } else if (const auto* vid = std::get_if<chat::VideoPart>(&p)) {
+            media_ref = vid->source;
+          }
+          if (!media_ref.empty()) {
+            base::Sha256 media_hasher;
+            media_hasher.Update(media_ref);
+            const std::string digest = base::ToHex(media_hasher.Finish());
+            result.media_conditioning.push_back(
+                ConditioningInput{.position = static_cast<std::uint32_t>(i * 1024 + part_idx),
+                                  .digest = digest});
+            scope_hasher.Update(std::format(":media[{},{}]={}", i, part_idx, digest));
+          }
+          ++part_idx;
+        }
+      }
+    }
+    if (request.tools) {
+      for (const auto& name : request.tools->request.ExposedNames()) {
+        scope_hasher.Update(":tool=");
+        scope_hasher.Update(name);
+      }
+    }
+    for (const auto& tool : conversation.tools) {
+      if (const auto fn = tool.find("function")) {
+        if (const auto n = fn->find("name")) {
+          scope_hasher.Update(":tname=");
+          scope_hasher.Update(n->string());
+        }
+        if (const auto d = fn->find("description")) {
+          scope_hasher.Update(":tdesc=");
+          scope_hasher.Update(d->string());
+        }
+      }
+    }
+    if (conversation.enable_thinking.has_value()) {
+      scope_hasher.Update(*conversation.enable_thinking ? ":think=1" : ":think=0");
+    }
+    if (conversation.reasoning_effort.has_value() && !conversation.reasoning_effort->empty()) {
+      scope_hasher.Update(":effort=");
+      scope_hasher.Update(*conversation.reasoning_effort);
+    }
+    result.caller_scope = base::ToHex(scope_hasher.Finish());
   }
   auto held = api::PromptTokens::Hold(std::move(*rendered), memory);
   if (!held) {

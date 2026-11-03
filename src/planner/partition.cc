@@ -301,6 +301,8 @@ const WeightUse* WeightOf(const Info& info, std::uint16_t role) {
   return nullptr;
 }
 
+constexpr std::uint8_t kReplicatedRoleDim = 0xFF;
+
 // Whether `o` splits the instance `g` ways.
 bool Fits(const Info& info, const SplitOption& o, std::uint32_t g) {
   if (g < 2) return false;
@@ -308,7 +310,13 @@ bool Fits(const Info& info, const SplitOption& o, std::uint32_t g) {
     const std::uint32_t u = o.units(*info.in);
     if (u == 0 || u % g != 0) return false;
   }
+  for (const WeightUse& w : info.weights) {
+    const bool declared = std::ranges::any_of(
+        o.weights, [&](const components::RoleSplit& rs) { return rs.role == w.role; });
+    if (!declared) return false;
+  }
   for (const components::RoleSplit& rs : o.weights) {
+    if (rs.dim == kReplicatedRoleDim) continue;
     const WeightUse* w = WeightOf(info, rs.role);
     if (w == nullptr) continue;
     if (rs.dim >= format::kMaxDims || w->format.shape.ne.at(rs.dim) % g != 0) return false;
@@ -342,7 +350,7 @@ bool Hold(const Info& info, const SplitOption* o, std::uint32_t g, std::uint32_t
     std::optional<std::uint8_t> dim;
     if (o != nullptr) {
       for (const components::RoleSplit& rs : o->weights) {
-        if (rs.role == w.role) dim = rs.dim;
+        if (rs.role == w.role && rs.dim != kReplicatedRoleDim) dim = rs.dim;
       }
     }
     if (!dim) {
@@ -1744,7 +1752,7 @@ Lay Partitioner::Current(TensorId src, const ir::Node& node, const Place& place)
     }
     if (role) {
       for (const components::RoleSplit& rs : place.option->weights) {
-        if (rs.role == *role) return SplitAt(rs.dim);
+        if (rs.role == *role && rs.dim != kReplicatedRoleDim) return SplitAt(rs.dim);
       }
     }
     return kFull;

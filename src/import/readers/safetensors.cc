@@ -214,6 +214,21 @@ std::expected<void, Error> Flatten(json::Value v, const std::string& key, bool a
       }
       return {};
     case json::Kind::kArray:
+      if ((key == "time_step_limit" || key.ends_with(".time_step_limit")) && v.size() == 2) {
+        for (std::size_t i = 0; i < 2; ++i) {
+          const json::Value elem = v.at(i);
+          double val = 0.0;
+          if (elem.is_number()) {
+            if (const auto d = elem.float64(); d && std::isfinite(*d)) {
+              val = *d;
+            }
+          }
+          if (auto ok = Insert(key + "." + std::to_string(i), val, out); !ok) {
+            return ok;
+          }
+        }
+        return {};
+      }
       return Insert(key, ListOf(v), out);
     case json::Kind::kNumber: {
       if (v.is_integer()) {
@@ -348,6 +363,7 @@ std::expected<std::vector<Tensor>, Error> ParseHeader(std::string_view header, s
   };
   std::vector<Entry> entries;
   std::vector<Tensor> tensors;
+  std::set<std::string_view> seen_names;
   entries.reserve(root.size());
   tensors.reserve(root.size());
   for (std::size_t i = 0; i < root.size(); ++i) {
@@ -356,6 +372,9 @@ std::expected<std::vector<Tensor>, Error> ParseHeader(std::string_view header, s
     const auto refuse = [&](Rule rule, std::string_view reason) {
       return Fail(rule, reason, file, ItemKind::kTensor, i);
     };
+    if (!seen_names.insert(name).second) {
+      return refuse(Rule::kContainer, "duplicate tensor name in safetensors header");
+    }
     if (name == "__metadata__") {
       // Free text, but for the writer's `format`: MLX's arrays keep their
       // own axis order (readers/mlx.h).
@@ -516,7 +535,10 @@ std::expected<std::map<std::string, std::string, std::less<>>, Error> ParseIndex
       return Fail(Rule::kConfig, "a shard index entry that is not a tensor and a shard file name",
                   kNoItem, ItemKind::kKey, i);
     }
-    out.emplace(std::string(map->key(i)), std::string(shard.string()));
+    if (!out.emplace(std::string(map->key(i)), std::string(shard.string())).second) {
+      return Fail(Rule::kConfig, "duplicate tensor name in shard index", kNoItem, ItemKind::kKey,
+                  i);
+    }
   }
   return out;
 }
@@ -1077,7 +1099,12 @@ std::expected<Checkpoint, Error> Quantized(HfDirectory dir,
     return std::unexpected(ok.error());
   }
   if (*quantization) {
-    c.quantization = (*quantization)->method + " " + (*quantization)->algorithm;
+    if ((*quantization)->algorithm.empty() ||
+        (*quantization)->algorithm == (*quantization)->method) {
+      c.quantization = (*quantization)->method;
+    } else {
+      c.quantization = (*quantization)->method + " " + (*quantization)->algorithm;
+    }
   }
   return std::move(c);
 }

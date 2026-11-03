@@ -183,12 +183,18 @@ void Server::Drop(Connection& c) {
         std::erase_if(parked_, [&](const Pending& p) { return p.channel == c.channel; });
       }
       Release(c.channel->body);
+      std::vector<std::byte>().swap(c.channel->raw_body);
+      c.channel->shared_raw_body.reset();
       c.channel->response.Reset();
+      c.channel->shared_response.reset();
       std::string().swap(c.channel->out);
       c.channel->unread.Reset();
     }
     Release(c.wbuf);
+    std::vector<std::byte>().swap(c.raw_wbuf);
+    c.shared_raw_wbuf.reset();
     c.response.Reset();
+    c.shared_response.reset();
   }
   Release(c.in);
   c.body.Reset();
@@ -240,6 +246,8 @@ void Server::Flush(Connection& c) {
   while (!c.dead) {
     if (!c.pending_output()) {
       Release(c.wbuf);
+      std::vector<std::byte>().swap(c.raw_wbuf);
+      c.shared_raw_wbuf.reset();
       c.woff = 0;
       bool ended = false;
       bool gone = false;
@@ -247,6 +255,7 @@ void Server::Flush(Connection& c) {
       {
         const std::scoped_lock lock(mutex_);
         c.response.Reset();
+        c.shared_response.reset();
         if (c.channel) {
           if (!c.channel->out.empty()) {
             // Its allocation's charge follows it to the socket.
@@ -263,6 +272,13 @@ void Server::Flush(Connection& c) {
           } else if (!c.channel->body.empty()) {
             c.wbuf.swap(c.channel->body);
             c.response = std::move(c.channel->response);
+          } else if (!c.channel->raw_body.empty()) {
+            c.raw_wbuf.swap(c.channel->raw_body);
+            c.response = std::move(c.channel->response);
+          } else if (c.channel->shared_raw_body != nullptr &&
+                     !c.channel->shared_raw_body->empty()) {
+            c.shared_raw_wbuf = std::move(c.channel->shared_raw_body);
+            c.shared_response = std::move(c.channel->shared_response);
           }
           ended = c.channel->ended;
           gone = c.channel->gone;
@@ -273,7 +289,7 @@ void Server::Flush(Connection& c) {
         Drop(c);
         return;
       }
-      if (c.wbuf.empty()) {
+      if (c.wbuf_size() == 0) {
         if (c.channel && ended && c.state == Connection::State::kBusy) {
           // The response is out.
           c.channel.reset();
@@ -295,7 +311,7 @@ void Server::Flush(Connection& c) {
       c.progress_at = Clock::now();
     }
     const ssize_t n =
-        platform::SendNoSignal(c.fd.get(), c.wbuf.data() + c.woff, c.wbuf.size() - c.woff, false);
+        platform::SendNoSignal(c.fd.get(), c.wbuf_data() + c.woff, c.wbuf_size() - c.woff, false);
     if (n > 0) {
       c.woff += static_cast<std::size_t>(n);
       c.progress_at = Clock::now();
@@ -642,16 +658,13 @@ void Server::OnRequest(Connection& c, http::Request request) {
       return;
     }
     if (request.method == "POST") {
-      auto doc = base::json::Parse(request.body);
-      if (doc && doc->root().is_object()) {
-        for (std::size_t j = 0; j < doc->root().size(); ++j) {
-          if (doc->root().key(j) == "sd_model_checkpoint") {
-            const auto val = doc->root().member(j);
-            if (val.is_string() && !val.string().empty()) {
-              SetSdModelCheckpoint(std::string(val.string()));
-            }
-          }
-        }
+      auto checkpoint = ParseSdOptionsRequest(request.body, models_, memory_.get());
+      if (!checkpoint) {
+        Refuse(c, checkpoint.error());
+        return;
+      }
+      if (checkpoint->has_value() && !(*checkpoint)->empty()) {
+        SetSdModelCheckpoint(std::move(**checkpoint));
       }
       answer("{}");
       return;
@@ -681,7 +694,7 @@ void Server::OnRequest(Connection& c, http::Request request) {
         return;
       }
       std::string_view id = rest.substr(0, rest.size() - 8);
-      auto content = video_jobs_.TakeJobContent(id, now);
+      auto content = video_jobs_.GetContent(id, now);
       if (!content) {
         Refuse(c,
                Refusal(404, "video content not found or already retrieved", "content_not_found"));
@@ -690,8 +703,8 @@ void Server::OnRequest(Connection& c, http::Request request) {
       {
         const std::scoped_lock lock(mutex_);
         channel->PutHead(200, "video/mp4", content->size());
-        channel->PutBody(
-            std::string_view(reinterpret_cast<const char*>(content->data()), content->size()));
+        channel->shared_response = std::move(content->shared_charge);
+        channel->shared_raw_body = std::move(content->shared_body);
         channel->PutEnd();
       }
       Flush(c);
@@ -702,6 +715,25 @@ void Server::OnRequest(Connection& c, http::Request request) {
       if (!video_jobs_.DeleteJob(id)) {
         Refuse(c, Refusal(404, "video job not found", "job_not_found"));
         return;
+      }
+      {
+        const std::scoped_lock lock(mutex_);
+        std::erase_if(queue_, [&](Pending& p) {
+          if (p.route == Route::kVideoJob && p.video_job_id == id) {
+            if (p.channel != nullptr) {
+              p.channel->queued = false;
+              p.channel->gone = true;
+            }
+            return true;
+          }
+          return false;
+        });
+        for (const auto& ch : running_) {
+          if (ch != nullptr && ch->id == id) {
+            ch->gone = true;
+          }
+        }
+        drained_.notify_all();
       }
       std::string out = "{\"id\":";
       base::json::AppendQuoted(id, out);
@@ -721,100 +753,17 @@ void Server::OnRequest(Connection& c, http::Request request) {
     Refuse(c, Refusal(405, "use GET, DELETE"), {"Allow: GET, DELETE"});
     return;
   }
-  if (request.path == "/v1/videos") {
-    auto parsed_req = ParseVideoJobRequest(request.body, memory_.get());
-    if (!parsed_req) {
-      Refuse(c, parsed_req.error());
-      return;
-    }
-    for (const std::string& name :
-         ignored_.Record(parsed_req->ignored, static_cast<std::int64_t>(std::time(nullptr)))) {
-      Log(
-          std::format("an unknown request field is ignored: {} (logged once; "
-                      "GET /llmp/v1/ignored-fields counts them)",
-                      base::Printable(name)));
-    }
-    const auto it = std::ranges::find(models_, parsed_req->model, &ModelInfo::name);
-    if (it == models_.end()) {
-      Error error = Refusal(404, "The model does not exist or is not configured on this node",
-                            "model_not_found");
-      error.param = "model";
-      Refuse(c, error);
-      return;
-    }
-    auto created =
-        video_jobs_.CreateJob(*parsed_req, static_cast<std::int64_t>(std::time(nullptr)));
-    if (!created) {
-      Refuse(c, created.error());
-      return;
-    }
-    answer(FormatVideoJobStatus(*created));
-
-    auto job_channel = std::make_shared<Channel>();
-    job_channel->id = created->id;
-    job_channel->ended = true;
-    job_channel->head_sent = true;
-    job_channel->queued = true;
-    Pending pending;
-    pending.channel = job_channel;
-    pending.video_job = std::move(*parsed_req);
-    pending.video_job_id = created->id;
-    {
-      const std::scoped_lock lock(mutex_);
-      queue_.push_back(std::move(pending));
-      ++enqueued_;
-      drained_.notify_all();
-    }
-    ready_.Signal();
-    return;
-  }
-  const bool literal_route = request.path == "/v1/completions";
-  const bool messages_route = request.path == "/v1/messages";
-  const bool count_tokens_route = request.path == "/v1/messages/count_tokens";
-  const bool systemone_route = request.path == "/v1/systemone";
-  const bool image_gen_route =
-      request.path == "/v1/images/generations" || request.path == "/v1/images/edits";
-  const bool is_edit = request.path == "/v1/images/edits";
-  const bool audio_speech_route = request.path == "/v1/audio/speech";
-  const bool sd_webui_route =
-      request.path == "/sdapi/v1/txt2img" || request.path == "/sdapi/v1/img2img";
-  const bool is_sd_img2img = request.path == "/sdapi/v1/img2img";
-  const bool audio_transcription_route = request.path == "/v1/audio/transcriptions";
-  if (messages_route || count_tokens_route) {
-    channel->encoder = StreamEncoder(StreamRoute::kMessages);
-    if (messages_route) {
-      channel->id.replace(0, 9, "msg_");
-    }
-  } else {
-    channel->encoder = StreamEncoder(StreamRoute::kChatCompletions);
-    if (literal_route) {
-      channel->id.replace(0, 9, "cmpl-");
-    } else if (systemone_route) {
-      channel->id.replace(0, 9, "sys1-");
-    } else if (image_gen_route) {
-      channel->id.replace(0, 9, "img-");
-    } else if (audio_speech_route) {
-      channel->id.replace(0, 9, "aud-");
-    } else if (sd_webui_route) {
-      channel->id.replace(0, 9, "sd-");
-    } else if (audio_transcription_route) {
-      channel->id.replace(0, 9, "trsc-");
-    }
+  const Route route = server_detail::ClassifyPostRoute(request.path).value_or(Route::kChat);
+  const auto& desc = server_detail::DescribeRoute(route);
+  channel->encoder = StreamEncoder(desc.stream_route);
+  if (desc.id_prefix != "chatcmpl-") {
+    channel->id.replace(0, 9, desc.id_prefix);
   }
   auto parse = std::make_unique<Parse>();
   parse->connection = c.id;
   parse->channel = channel;
-  parse->literal_route = literal_route;
-  parse->messages_route = messages_route;
-  parse->count_tokens_route = count_tokens_route;
-  parse->systemone_route = systemone_route;
-  parse->image_gen_route = image_gen_route;
-  parse->is_edit = is_edit;
-  parse->audio_speech_route = audio_speech_route;
-  parse->sd_webui_route = sd_webui_route;
-  parse->is_sd_img2img = is_sd_img2img;
+  parse->route = route;
   parse->default_model = DefaultSdModel();
-  parse->audio_transcription_route = audio_transcription_route;
   if (const std::string* ct = request.Find("content-type")) {
     parse->content_type = *ct;
   }
@@ -1013,21 +962,13 @@ void Server::RetryBody(Connection& c) {
 
 void Server::OnParsed(Connection& c, Parse& parse) {
   const std::shared_ptr<Channel>& channel = parse.channel;
-  const bool literal_route = parse.literal_route;
-  const bool messages_route = parse.messages_route;
-  const bool count_tokens_route = parse.count_tokens_route;
-  const bool systemone_route = parse.systemone_route;
-  const bool image_gen_route = parse.image_gen_route;
-  const bool audio_speech_route = parse.audio_speech_route;
-  const bool sd_webui_route = parse.sd_webui_route;
-  const bool is_sd_img2img = parse.is_sd_img2img;
-  const bool audio_transcription_route = parse.audio_transcription_route;
   std::expected<ChatRequest, Error>& parsed = parse.parsed;
   std::optional<CompletionRequest>& literal = parse.literal;
   std::optional<SystemOneRequest>& systemone = parse.systemone;
   std::optional<ImageGenerationRequest>& image_gen = parse.image_gen;
   std::optional<AudioSpeechRequest>& audio_speech = parse.audio_speech;
   std::optional<AudioTranscriptionRequest>& audio_transcription = parse.audio_transcription;
+  std::optional<VideoJobRequest>& video_job = parse.video_job;
   if (!parsed) {
     Refuse(c, parsed.error());
     return;
@@ -1035,6 +976,7 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   const auto& ignored_names = audio_transcription ? audio_transcription->ignored
                               : image_gen         ? image_gen->ignored
                               : audio_speech      ? audio_speech->ignored
+                              : video_job         ? video_job->ignored
                               : systemone         ? systemone->ignored
                                                   : parsed->ignored;
   for (const std::string& name :
@@ -1052,14 +994,11 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     Refuse(c, error);
     return;
   }
-  const bool chat_completions_route = !literal_route && !messages_route && !count_tokens_route &&
-                                      !systemone_route && !image_gen_route && !audio_speech_route &&
-                                      !sd_webui_route && !audio_transcription_route;
-  const bool chat_image_route =
-      chat_completions_route && (model->image || (!model->chat && model->name != "whisper"));
+  const Route route =
+      (parse.route == Route::kChat && model->image) ? Route::kChatImage : parse.route;
+  const auto& desc = server_detail::DescribeRoute(route);
 
-  if (!model->chat && !image_gen_route && !audio_speech_route && !sd_webui_route &&
-      !audio_transcription_route && !chat_image_route) {
+  if (desc.requires_text_model && !model->chat) {
     Error error =
         Refusal(400, "This is not a text model and thus not supported by a completions endpoint",
                 "model_not_supported");
@@ -1082,8 +1021,7 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   if (systemone) {
     text += RenderSystemOnePrompt(*systemone).text.size();
   }
-  if (!image_gen_route && !audio_speech_route && !sd_webui_route && !audio_transcription_route &&
-      !chat_image_route &&
+  if (desc.requires_text_model &&
       ((model->render_bytes != 0 && text > model->render_bytes) ||
        (literal && model->context != 0 && literal->token_ids.size() > model->context))) {
     Error error = Refusal(
@@ -1104,17 +1042,45 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     return;
   }
   channel->model = parsed->model;
-  if (literal_route) {
+  if (route == Route::kCompletion) {
     channel->id.replace(0, 9, "cmpl-");
   }
-  channel->stream = (systemone_route || image_gen_route || audio_speech_route || sd_webui_route ||
-                     audio_transcription_route)
-                        ? false
-                        : parsed->stream;
+  channel->stream = desc.allows_stream ? parsed->stream : false;
   channel->queued_at = Clock::now();
   bool stopping = false;
   bool unhealthy = false;
   bool no_room = false;
+  if (!desc.needs_dispatcher_slot) {
+    {
+      const std::scoped_lock lock(mutex_);
+      stopping = stopping_;
+      unhealthy = options_.stall_fails && !watchdog_.health().healthy;
+    }
+    if (!stopping && !unhealthy) {
+      const auto started = Clock::now();
+      auto tokens = backend_.CountTokens(*parsed);
+      if (!tokens) {
+        Refuse(c, tokens.error());
+        return;
+      }
+      std::string body = std::format(R"({{"input_tokens":{}}})", *tokens);
+      MemoryCharge resp_charge;
+      if (memory_ != nullptr) {
+        resp_charge.Force(*memory_, body.capacity());
+      }
+      {
+        const std::scoped_lock lock(mutex_);
+        channel->PutHead(200, kJson, body.size());
+        channel->body = std::move(body);
+        channel->response = std::move(resp_charge);
+        channel->PutEnd();
+      }
+      Log(std::format("request {}: {} 200 (count_tokens), {} tokens, {:.3f} s", channel->id,
+                      parsed->model, *tokens, server_detail::Seconds(Clock::now() - started)));
+      Flush(c);
+      return;
+    }
+  }
   {
     const std::scoped_lock lock(mutex_);
     stopping = stopping_;
@@ -1136,31 +1102,62 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     no_room = queued > grant - (grant / kQueueHeadroomShare);
     if (!stopping && !unhealthy && !no_room &&
         (!options_.max_queued || queue_.size() < *options_.max_queued)) {
-      channel->queued = true;
-      Pending pending;
-      pending.channel = channel;
-      pending.request = std::move(*parsed);
-      pending.literal = std::move(literal);
-      pending.systemone = std::move(systemone);
-      pending.image_gen = std::move(image_gen);
-      pending.audio_speech = std::move(audio_speech);
-      pending.audio_transcription = std::move(audio_transcription);
-      pending.messages_route = messages_route;
-      pending.count_tokens_route = count_tokens_route;
-      pending.systemone_route = systemone_route;
-      pending.image_gen_route = image_gen_route;
-      pending.audio_speech_route = audio_speech_route;
-      pending.sd_webui_route = sd_webui_route;
-      pending.is_sd_img2img = is_sd_img2img;
-      pending.chat_image_route = chat_image_route;
-      pending.audio_transcription_route = audio_transcription_route;
-      pending.charge = std::move(parse.request_charge);
-      queue_.push_back(std::move(pending));
-      ++enqueued_;
-      drained_.notify_all();  // a cohort waiting for its readers may admit it
-      ready_.Signal();
-      return;
+      if (route == Route::kVideoJob && video_job) {
+        auto created = video_jobs_.CreateJob(std::move(*video_job),
+                                             static_cast<std::int64_t>(std::time(nullptr)), 3600,
+                                             std::move(parse.request_charge));
+        if (!created) {
+          channel->PutError(created.error());
+        } else {
+          std::string body = FormatVideoJobStatus(*created);
+          MemoryCharge resp_charge;
+          if (memory_ != nullptr) {
+            resp_charge.Force(*memory_, body.capacity());
+          }
+          channel->PutHead(200, "application/json; charset=utf-8", body.size());
+          channel->body = std::move(body);
+          channel->response = std::move(resp_charge);
+          channel->PutEnd();
+
+          auto job_channel = std::make_shared<Channel>();
+          job_channel->id = created->id;
+          job_channel->model = created->model;
+          job_channel->ended = false;
+          job_channel->head_sent = true;
+          job_channel->queued = true;
+          Pending pending;
+          pending.channel = job_channel;
+          pending.route = Route::kVideoJob;
+          pending.request.model = created->model;
+          pending.video_job_id = created->id;
+          queue_.push_back(std::move(pending));
+          ++enqueued_;
+          drained_.notify_all();
+          ready_.Signal();
+        }
+      } else {
+        channel->queued = true;
+        Pending pending;
+        pending.channel = channel;
+        pending.route = route;
+        pending.request = std::move(*parsed);
+        pending.literal = std::move(literal);
+        pending.systemone = std::move(systemone);
+        pending.image_gen = std::move(image_gen);
+        pending.audio_speech = std::move(audio_speech);
+        pending.audio_transcription = std::move(audio_transcription);
+        pending.charge = std::move(parse.request_charge);
+        queue_.push_back(std::move(pending));
+        ++enqueued_;
+        drained_.notify_all();  // a cohort waiting for its readers may admit it
+        ready_.Signal();
+        return;
+      }
     }
+  }
+  if (route == Route::kVideoJob && channel->ended) {
+    Flush(c);
+    return;
   }
   if (unhealthy && !stopping) {
     // The backend stalled and has not made progress since: nothing queued
@@ -1263,6 +1260,7 @@ Clock::time_point Server::Sweep(Clock::time_point now) {
   Clock::time_point next = now + std::chrono::seconds(1);
   const auto soon = [&](Clock::time_point t) { next = std::min(next, t); };
   // The backend: a stall ends the running request and refuses the queue.
+  (void)video_jobs_.PruneExpired(static_cast<std::int64_t>(std::time(nullptr)));
   std::vector<std::uint64_t> expired;
   WatchBackend(now, expired);
   WatchHang(now);
@@ -1278,7 +1276,7 @@ Clock::time_point Server::Sweep(Clock::time_point now) {
     if (const auto wait = options_.queue_wait) {
       std::erase_if(queue_, [&](const Pending& p) {
         Channel& ch = *p.channel;
-        if (ch.stream || p.started) {
+        if (ch.stream || p.started || p.route == Route::kVideoJob) {
           // A model-paused or reader-yielded request is already admitted.
           // Returning it to the FIFO cannot turn it into a new 429 refusal.
           return false;
@@ -1398,11 +1396,11 @@ Clock::time_point Server::Sweep(Clock::time_point now) {
   std::size_t output = 0;
   for (const auto& [id, c] : connections_) {
     if (!c->dead) {
-      held += c->in.capacity() + c->wbuf.capacity();
-      output += c->wbuf.size() - c->woff;
+      held += c->in.capacity() + c->wbuf.capacity() + c->raw_wbuf.capacity();
+      output += c->wbuf_size() - c->woff;
       const std::scoped_lock lock(mutex_);
       if (c->channel) {
-        output += c->channel->out.size() + c->channel->body.size();
+        output += c->channel->out.size() + c->channel->body.size() + c->channel->raw_body.size();
       }
     }
   }

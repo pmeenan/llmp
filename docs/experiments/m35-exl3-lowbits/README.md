@@ -104,13 +104,13 @@ Maximum relative output L2 difference, including the K4 control, was
 upstream GEMV policy for these operators; it does not measure a new model
 or close the separate EXL3 prefill-speed gap.
 
-[Machine-readable aggregates](results.json) retain each selected shape/grid,
+External run receipts outside Git retain each selected shape/grid,
 case, timing and numerical difference. The run used NVIDIA GB10 sm_121,
 48 SMs, Ubuntu 24.04.5, NVIDIA driver 580.178.04, CUDA runtime API
 13040 / driver API 13000, SDK
 `aarch64-8486b6bf58a61039`, and locked MIT/core EXL3 tree
 `2f3988126e0da6ff8e2faaa8f5df484e26ec898baad29fb32dd2295eaeb1f3a4`.
-The aggregate records the source lock at measurement and the harness hash.
+The run receipts record the source lock at measurement and the harness hash.
 A later wording correction describes the existing production runtime linkage
 in the source lock’s license obligations; it changes neither dependency bytes
 nor licensing terms. Local source base

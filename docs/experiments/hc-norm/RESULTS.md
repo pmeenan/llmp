@@ -124,9 +124,9 @@ Exclusive supervised job `u7a-hcnorm-screen` completed 45/45 processes on
 (UTC−04:00); receipt end epoch 1793385808.526 confirms the UTC end. Every job
 was positively waited through the installed supervisor. Spark B was verified
 free and released immediately after the screen. Raw JSON, saved executables
-and job receipts remain outside Git under `/tmp/llmp-u7a-hc-norm` and
-`~/.local/share/llmp/jobs` on Spark B; local copies are under the same scratch
-path. The aggregates above are self-contained and do not require a raw bundle.
+and job receipts remain outside Git under `~/.local/share/llmp/jobs` on Spark B
+and local scratch storage. The aggregates above are self-contained and do not
+require a raw bundle.
 
 ## Main's merged adoption checks (2026-10-30)
 
@@ -139,7 +139,7 @@ and touched-model union, not an all-model milestone sweep.
 
 The snapshot also contains the 3inst changes and the unadopted MXFP8 import
 layout. Its 83-file non-document source manifest is retained in
-[the merged validation receipt](../m35-exl3-3inst/results.json), with
+the merged validation receipt (see [3inst EXL3 device coverage](../m35-exl3-3inst/README.md)), with
 manifest-file SHA-256
 `02104af7d1b789688703cdebee0a767ca458ec7892eca4425464e84d349d3e15`.
 The Qwen3.8 batch XML hashes are

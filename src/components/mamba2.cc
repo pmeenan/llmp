@@ -3,9 +3,9 @@
 
 // attention.mamba2, version 1: Mamba2 SSD state-space mixer (Nemotron 3
 // Super / Nemotron 3.5 Lightning). Supports fused input projection (z, xbc,
-// dt), causal depthwise convolution with optional bias, GatedDeltaNet
-// lowering over [state_size, head_dim, heads, 1] recurrent state, skip
-// connection d, and gated RMSNorm.
+// dt), causal depthwise convolution with optional bias, native FusedKind::kSsmScan
+// SSD recurrence over [state_size, head_dim, heads, 1] recurrent state, skip
+// connection d, and grouped gated RMSNorm.
 
 #include <algorithm>
 #include <array>
@@ -200,7 +200,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const auto w = [&](std::uint16_t role) {
     if (role == kInputNorm || role == kPostNorm) return parameters.Norm(role);
     if (role == kA) return parameters.Get(role, in.params.Flag("a_log"));
-    if (role == kDtBias || role == kD || role == kNorm || role == kConvBias) {
+    if (role == kConv || role == kDtBias || role == kD || role == kNorm || role == kConvBias) {
       return parameters.Get(role, false);
     }
     return f.Weight(role);
@@ -328,9 +328,18 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   for (std::size_t s = 1; s < outputs.size(); ++s) out = b.Concat(out, outputs[s], 2);
 
   const ir::TensorId out_flat = b.Reshape(out, Shape({d_inner, rows}));
-  const ir::TensorId normed = b.Mul(b.RmsNorm(out_flat, d.eps), w(kNorm));
-  const ir::TensorId gated = b.Mul(normed, b.Unary(b.Cont(z), ir::UnaryFn::kSilu));
-  ir::TensorId projected = b.MatMul(w(kOutput), gated);
+  const ir::TensorId gate_z = b.Unary(b.Cont(z), ir::UnaryFn::kSilu);
+  const ir::TensorId gated = b.Mul(out_flat, gate_z);
+  ir::TensorId normed_unscaled{};
+  if (d.groups > 1 && d_inner % d.groups == 0) {
+    const ir::TensorId gated_3d =
+        b.Reshape(gated, Shape({d_inner / d.groups, d.groups, rows}));
+    normed_unscaled = b.Reshape(b.RmsNorm(gated_3d, d.eps), Shape({d_inner, rows}));
+  } else {
+    normed_unscaled = b.RmsNorm(gated, d.eps);
+  }
+  const ir::TensorId normed = b.Mul(normed_unscaled, w(kNorm));
+  ir::TensorId projected = b.MatMul(w(kOutput), normed);
 
   if (d.placement == "sandwich") {
     projected = b.Mul(b.RmsNorm(projected, d.eps), parameters.Norm(kPostNorm));
@@ -491,7 +500,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
       const double* c_ssm = &conv[d_inner + d.groups * d.state_size];
 
       for (std::uint64_t h = 0; h < d.heads; ++h) {
-        const std::uint64_t gh = h % d.groups;
+        const std::uint64_t gh = h / (d.heads / d.groups);
         const double* q = &c_ssm[gh * d.state_size];
         const double* k = &b_ssm[gh * d.state_size];
         const double* v = &x_ssm[h * d.head_dim];
@@ -528,9 +537,17 @@ std::expected<void, std::string> Reference(RefIO& io) {
     first += seg.rows;
   }
 
-  RmsRows(out, d_inner, d.eps, weight(kNorm));
   for (std::size_t i = 0; i < out.size(); ++i) {
     out[i] *= Silu(z[i]);
+  }
+  const std::uint64_t group_size =
+      (d.groups > 1 && d_inner % d.groups == 0) ? (d_inner / d.groups) : d_inner;
+  RmsRows(out, group_size, d.eps, {});
+  const auto norm_w = weight(kNorm);
+  for (std::uint64_t r = 0; r < rows; ++r) {
+    for (std::uint64_t c = 0; c < d_inner; ++c) {
+      out[(r * d_inner) + c] *= static_cast<double>(norm_w[c]);
+    }
   }
   std::vector<double> projected = Product(weight(kOutput), d_inner, w, out);
   if (d.placement == "sandwich") {

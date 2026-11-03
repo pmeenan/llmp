@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "base/json.h"
+#include "base/media.h"
 
 namespace llmp::model {
 namespace {
@@ -35,9 +36,17 @@ constexpr std::string_view kSystemPrompt =
 constexpr std::string_view kVisionPlaceholder = "<|vision_start|><|image_pad|><|vision_end|>";
 constexpr std::string_view kVideoPlaceholder = "<|vision_start|><|video_pad|><|vision_end|>";
 
-std::string EscapeJson(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 8);
+std::size_t EscapedJsonSize(std::string_view s) noexcept {
+  std::size_t len = s.size();
+  for (char c : s) {
+    if (c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t') {
+      ++len;
+    }
+  }
+  return len;
+}
+
+void AppendEscapedJson(std::string& out, std::string_view s) {
   for (char c : s) {
     if (c == '"') {
       out += "\\\"";
@@ -52,6 +61,29 @@ std::string EscapeJson(std::string_view s) {
     } else {
       out += c;
     }
+  }
+}
+
+std::string BuildOptionSemanticsJson(std::string_view opt_id, std::string_view desc) {
+  std::string out;
+  if (desc.empty()) {
+    constexpr std::string_view kPrefix = R"({"option_id":")";
+    constexpr std::string_view kSuffix = R"("})";
+    out.reserve(kPrefix.size() + EscapedJsonSize(opt_id) + kSuffix.size());
+    out.append(kPrefix);
+    AppendEscapedJson(out, opt_id);
+    out.append(kSuffix);
+  } else {
+    constexpr std::string_view kPrefix = R"({"description":")";
+    constexpr std::string_view kMid = R"(","option_id":")";
+    constexpr std::string_view kSuffix = R"("})";
+    out.reserve(kPrefix.size() + EscapedJsonSize(desc) + kMid.size() + EscapedJsonSize(opt_id) +
+                kSuffix.size());
+    out.append(kPrefix);
+    AppendEscapedJson(out, desc);
+    out.append(kMid);
+    AppendEscapedJson(out, opt_id);
+    out.append(kSuffix);
   }
   return out;
 }
@@ -300,15 +332,26 @@ std::expected<ClefEncodedRecord, std::string> EncodeClefRecord(
   }
 
   std::vector<std::int32_t> schema_ids;
-  auto schema_header_tokens = tokenize("\n\nSCHEMA FIELDS:\n");
-  schema_ids.insert(schema_ids.end(), schema_header_tokens.begin(), schema_header_tokens.end());
+  schema_ids.reserve(max_length);
+  const auto append_schema = [&](std::vector<std::int32_t> toks) -> bool {
+    const bool ok = toks.size() <= max_length && schema_ids.size() <= max_length - toks.size();
+    if (ok) {
+      schema_ids.insert(schema_ids.end(), toks.begin(), toks.end());
+    }
+    std::vector<std::int32_t>().swap(toks);
+    return ok;
+  };
+  const auto schema_too_long = [max_length]() {
+    return std::unexpected(std::format("schema exceeds max_length ({})", max_length));
+  };
+  if (!append_schema(tokenize("\n\nSCHEMA FIELDS:\n"))) return schema_too_long();
 
   std::vector<ClefEncodedQuestion> encoded_questions;
   encoded_questions.reserve(questions.size());
 
   for (std::size_t q_idx = 0; q_idx < questions.size(); ++q_idx) {
     const auto& q = questions[q_idx];
-    std::string type_str;
+    std::string_view type_str;
     switch (q.type) {
       case ClefQuestionType::kNoul:
         type_str = "noul";
@@ -321,19 +364,32 @@ std::expected<ClefEncodedRecord, std::string> EncodeClefRecord(
         break;
     }
 
-    const std::string field_hdr = std::format(
-        "\nFIELD {}\nID: {}\nTYPE: {}\nINSTRUCTION: ", q_idx + 1, q.question_id, type_str);
-    auto hdr_tokens = tokenize(field_hdr);
-    schema_ids.insert(schema_ids.end(), hdr_tokens.begin(), hdr_tokens.end());
+    {
+      const std::string idx_str = std::to_string(q_idx + 1);
+      constexpr std::string_view kFieldPrefix = "\nFIELD ";
+      constexpr std::string_view kIdPrefix = "\nID: ";
+      constexpr std::string_view kTypePrefix = "\nTYPE: ";
+      constexpr std::string_view kInstrPrefix = "\nINSTRUCTION: ";
+      std::string field_hdr;
+      field_hdr.reserve(kFieldPrefix.size() + idx_str.size() + kIdPrefix.size() +
+                        q.question_id.size() + kTypePrefix.size() + type_str.size() +
+                        kInstrPrefix.size());
+      field_hdr.append(kFieldPrefix);
+      field_hdr.append(idx_str);
+      field_hdr.append(kIdPrefix);
+      field_hdr.append(q.question_id);
+      field_hdr.append(kTypePrefix);
+      field_hdr.append(type_str);
+      field_hdr.append(kInstrPrefix);
+      if (!append_schema(tokenize(field_hdr))) return schema_too_long();
+    }
 
     const auto question_start = static_cast<std::uint32_t>(schema_ids.size());
     const std::string_view instr = q.instructions.empty() ? q.question_id : q.instructions;
-    auto instr_tokens = tokenize(instr);
-    schema_ids.insert(schema_ids.end(), instr_tokens.begin(), instr_tokens.end());
+    if (!append_schema(tokenize(instr))) return schema_too_long();
     const auto question_end = static_cast<std::uint32_t>(schema_ids.size());
 
-    auto allowed_tokens = tokenize("\nALLOWED OPTIONS:\n");
-    schema_ids.insert(schema_ids.end(), allowed_tokens.begin(), allowed_tokens.end());
+    if (!append_schema(tokenize("\nALLOWED OPTIONS:\n"))) return schema_too_long();
 
     std::vector<std::pair<std::uint32_t, std::uint32_t>> option_spans;
     std::vector<std::string> option_ids;
@@ -342,31 +398,25 @@ std::expected<ClefEncodedRecord, std::string> EncodeClefRecord(
 
     for (std::size_t opt_idx = 0; opt_idx < q.options.size(); ++opt_idx) {
       const auto& [opt_id, desc] = q.options[opt_idx];
-      const std::string opt_hdr = std::format("OPTION {}: ", opt_idx + 1);
-      auto opt_hdr_tokens = tokenize(opt_hdr);
-      schema_ids.insert(schema_ids.end(), opt_hdr_tokens.begin(), opt_hdr_tokens.end());
+      {
+        const std::string opt_hdr = std::format("OPTION {}: ", opt_idx + 1);
+        if (!append_schema(tokenize(opt_hdr))) return schema_too_long();
+      }
 
       const auto opt_start = static_cast<std::uint32_t>(schema_ids.size());
-      std::string semantics;
-      if (desc.empty()) {
-        semantics = std::format(R"({{"option_id":"{}"}})", EscapeJson(opt_id));
-      } else {
-        semantics = std::format(R"({{"description":"{}","option_id":"{}"}})", EscapeJson(desc),
-                                EscapeJson(opt_id));
+      {
+        const std::string semantics = BuildOptionSemanticsJson(opt_id, desc);
+        if (!append_schema(tokenize(semantics))) return schema_too_long();
       }
-      auto sem_tokens = tokenize(semantics);
-      schema_ids.insert(schema_ids.end(), sem_tokens.begin(), sem_tokens.end());
       const auto opt_end = static_cast<std::uint32_t>(schema_ids.size());
 
       option_spans.emplace_back(opt_start, opt_end);
       option_ids.push_back(opt_id);
 
-      auto nl_tokens = tokenize("\n");
-      schema_ids.insert(schema_ids.end(), nl_tokens.begin(), nl_tokens.end());
+      if (!append_schema(tokenize("\n"))) return schema_too_long();
     }
 
-    auto end_field_tokens = tokenize("END FIELD\n");
-    schema_ids.insert(schema_ids.end(), end_field_tokens.begin(), end_field_tokens.end());
+    if (!append_schema(tokenize("END FIELD\n"))) return schema_too_long();
 
     encoded_questions.push_back({
         .question_id = q.question_id,
@@ -377,39 +427,71 @@ std::expected<ClefEncodedRecord, std::string> EncodeClefRecord(
     });
   }
 
-  const std::string prefix_text =
-      std::format("<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\nSTATE:\n", kSystemPrompt);
-  auto prefix_ids = tokenize(prefix_text);
-
-  if (num_images > 0 || num_videos > 0) {
-    std::string media_text;
-    for (std::uint32_t i = 0; i < num_images; ++i) {
-      media_text += kVisionPlaceholder;
-    }
-    for (std::uint32_t i = 0; i < num_videos; ++i) {
-      media_text += kVideoPlaceholder;
-    }
-    media_text += "\n";
-    auto media_ids = tokenize(media_text);
-    prefix_ids.insert(prefix_ids.end(), media_ids.begin(), media_ids.end());
+  if (schema_ids.capacity() > schema_ids.size()) {
+    std::vector<std::int32_t> exact_schema(schema_ids.begin(), schema_ids.end());
+    schema_ids.swap(exact_schema);
   }
 
-  const std::string suffix_text =
-      "\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nJOINT SCHEMA DECISIONS:";
-  auto suffix_ids = tokenize(suffix_text);
+  std::vector<std::int32_t> prefix_ids;
+  {
+    constexpr std::string_view kPrefixStart = "<|im_start|>system\n";
+    constexpr std::string_view kPrefixMid = "<|im_end|>\n<|im_start|>user\nSTATE:\n";
+    std::string prefix_text;
+    const std::size_t media_bytes =
+        (num_images > 0 || num_videos > 0)
+            ? (num_images * kVisionPlaceholder.size() + num_videos * kVideoPlaceholder.size() + 1)
+            : 0;
+    prefix_text.reserve(kPrefixStart.size() + kSystemPrompt.size() + kPrefixMid.size() +
+                        media_bytes);
+    prefix_text.append(kPrefixStart);
+    prefix_text.append(kSystemPrompt);
+    prefix_text.append(kPrefixMid);
+    if (num_images > 0 || num_videos > 0) {
+      for (std::uint32_t i = 0; i < num_images; ++i) {
+        prefix_text.append(kVisionPlaceholder);
+      }
+      for (std::uint32_t i = 0; i < num_videos; ++i) {
+        prefix_text.append(kVideoPlaceholder);
+      }
+      prefix_text.push_back('\n');
+    }
+    prefix_ids = tokenize(prefix_text);
+  }
+  if (prefix_ids.capacity() > prefix_ids.size()) {
+    std::vector<std::int32_t> exact_prefix(prefix_ids.begin(), prefix_ids.end());
+    prefix_ids.swap(exact_prefix);
+  }
+  if (prefix_ids.size() > max_length || schema_ids.size() > max_length - prefix_ids.size()) {
+    return std::unexpected(
+        std::format("schema requires {} tokens before state, which exceeds max_length ({})",
+                    prefix_ids.size() + schema_ids.size(), max_length));
+  }
 
-  auto state_ids = tokenize(state_text);
-  if (max_state_tokens.has_value() && state_ids.size() > *max_state_tokens) {
-    state_ids.resize(*max_state_tokens);
+  constexpr std::string_view kSuffixText =
+      "\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nJOINT SCHEMA DECISIONS:";
+  auto suffix_ids = tokenize(kSuffixText);
+  if (suffix_ids.capacity() > suffix_ids.size()) {
+    std::vector<std::int32_t> exact_suffix(suffix_ids.begin(), suffix_ids.end());
+    suffix_ids.swap(exact_suffix);
   }
 
   const std::size_t fixed_length = prefix_ids.size() + schema_ids.size() + suffix_ids.size();
   if (fixed_length > max_length) {
-    return std::unexpected(std::format("schema requires {} tokens before state; maximum is {}",
-                                       fixed_length, max_length));
+    return std::unexpected(
+        std::format("schema requires {} tokens before state, which exceeds max_length ({})",
+                    fixed_length, max_length));
   }
-  if (state_ids.size() > max_length - fixed_length) {
-    state_ids.resize(max_length - fixed_length);
+
+  std::size_t max_state = max_length - fixed_length;
+  if (max_state_tokens.has_value()) {
+    max_state = std::min<std::size_t>(max_state, *max_state_tokens);
+  }
+  auto state_ids = tokenize(state_text);
+  const std::size_t kept_state = std::min<std::size_t>(state_ids.size(), max_state);
+  if (state_ids.capacity() > kept_state) {
+    std::vector<std::int32_t> truncated(
+        state_ids.begin(), state_ids.begin() + static_cast<std::ptrdiff_t>(kept_state));
+    state_ids.swap(truncated);
   }
 
   const auto schema_offset = static_cast<std::uint32_t>(prefix_ids.size() + state_ids.size());
@@ -422,12 +504,18 @@ std::expected<ClefEncodedRecord, std::string> EncodeClefRecord(
     }
   }
 
+  const std::size_t total_len =
+      prefix_ids.size() + state_ids.size() + schema_ids.size() + suffix_ids.size();
   std::vector<std::int32_t> input_ids;
-  input_ids.reserve(prefix_ids.size() + state_ids.size() + schema_ids.size() + suffix_ids.size());
+  input_ids.reserve(total_len);
   input_ids.insert(input_ids.end(), prefix_ids.begin(), prefix_ids.end());
+  std::vector<std::int32_t>().swap(prefix_ids);
   input_ids.insert(input_ids.end(), state_ids.begin(), state_ids.end());
+  std::vector<std::int32_t>().swap(state_ids);
   input_ids.insert(input_ids.end(), schema_ids.begin(), schema_ids.end());
+  std::vector<std::int32_t>().swap(schema_ids);
   input_ids.insert(input_ids.end(), suffix_ids.begin(), suffix_ids.end());
+  std::vector<std::int32_t>().swap(suffix_ids);
 
   if (input_ids.empty() || encoded_questions.empty()) {
     return std::unexpected("record produced no model input or questions");
@@ -454,37 +542,38 @@ std::expected<ClefHeadConfig, std::string> ParseClefHeadConfig(std::string_view 
 
   ClefHeadConfig cfg;
   auto hs = root.find("hidden_size");
-  if (!hs || !hs->is_number() || !hs->int64() || *hs->int64() <= 0) {
+  if (!hs || !hs->is_number() || !hs->int64() || *hs->int64() <= 0 || *hs->int64() > 65536) {
     return std::unexpected("missing or invalid hidden_size in joint_head_config.json");
   }
   cfg.hidden_size = static_cast<std::uint32_t>(*hs->int64());
 
   auto w = root.find("width");
-  if (!w || !w->is_number() || !w->int64() || *w->int64() <= 0) {
+  if (!w || !w->is_number() || !w->int64() || *w->int64() <= 0 || *w->int64() > 65536) {
     return std::unexpected("missing or invalid width in joint_head_config.json");
   }
   cfg.width = static_cast<std::uint32_t>(*w->int64());
 
   auto rl = root.find("routing_layers");
-  if (!rl || !rl->is_number() || !rl->int64() || *rl->int64() <= 0) {
+  if (!rl || !rl->is_number() || !rl->int64() || *rl->int64() <= 0 || *rl->int64() > 256) {
     return std::unexpected("missing or invalid routing_layers in joint_head_config.json");
   }
   cfg.routing_layers = static_cast<std::uint32_t>(*rl->int64());
 
   auto ly = root.find("layers");
-  if (!ly || !ly->is_number() || !ly->int64() || *ly->int64() <= 0) {
+  if (!ly || !ly->is_number() || !ly->int64() || *ly->int64() <= 0 || *ly->int64() > 256) {
     return std::unexpected("missing or invalid layers in joint_head_config.json");
   }
   cfg.layers = static_cast<std::uint32_t>(*ly->int64());
 
   auto h = root.find("heads");
-  if (!h || !h->is_number() || !h->int64() || *h->int64() <= 0) {
+  if (!h || !h->is_number() || !h->int64() || *h->int64() <= 0 || *h->int64() > 1024 ||
+      cfg.width % static_cast<std::uint32_t>(*h->int64()) != 0) {
     return std::unexpected("missing or invalid heads in joint_head_config.json");
   }
   cfg.heads = static_cast<std::uint32_t>(*h->int64());
 
   auto ff = root.find("feedforward");
-  if (!ff || !ff->is_number() || !ff->int64() || *ff->int64() <= 0) {
+  if (!ff || !ff->is_number() || !ff->int64() || *ff->int64() <= 0 || *ff->int64() > 262144) {
     return std::unexpected("missing or invalid feedforward in joint_head_config.json");
   }
   cfg.feedforward = static_cast<std::uint32_t>(*ff->int64());
@@ -498,6 +587,16 @@ std::expected<ClefHeadConfig, std::string> ParseClefHeadConfig(std::string_view 
 
 namespace {
 
+std::expected<void, std::string> ValidateClefHeadConfig(const ClefHeadConfig& cfg) {
+  if (cfg.hidden_size == 0 || cfg.hidden_size > 65536 || cfg.width == 0 || cfg.width > 65536 ||
+      cfg.routing_layers == 0 || cfg.routing_layers > 256 || cfg.layers == 0 || cfg.layers > 256 ||
+      cfg.heads == 0 || cfg.heads > 1024 || cfg.width % cfg.heads != 0 || cfg.feedforward == 0 ||
+      cfg.feedforward > 262144) {
+    return std::unexpected("invalid ClefHeadConfig dimensions");
+  }
+  return {};
+}
+
 struct ExpectedTensor {
   std::string name;
   std::vector<std::uint32_t> shape;
@@ -505,7 +604,8 @@ struct ExpectedTensor {
 
 std::vector<ExpectedTensor> BuildExpectedTensors(const ClefHeadConfig& cfg) {
   std::vector<ExpectedTensor> list;
-  list.reserve(122);
+  list.reserve(10 + 14 * static_cast<std::size_t>(cfg.routing_layers) +
+               18 * static_cast<std::size_t>(cfg.layers) + 11);
 
   list.push_back({"hidden_norm.weight", {cfg.hidden_size}});
   list.push_back({"hidden_norm.bias", {cfg.hidden_size}});
@@ -575,91 +675,39 @@ std::vector<ExpectedTensor> BuildExpectedTensors(const ClefHeadConfig& cfg) {
   return list;
 }
 
-struct ParsedSafetensorsHeader {
-  std::uint64_t header_len = 0;
-  base::json::Document doc;
-};
-
-std::expected<ParsedSafetensorsHeader, std::string> ReadSafetensorsHeader(std::string_view path) {
-  std::ifstream file(std::string(path), std::ios::binary);
-  if (!file.is_open()) {
-    return std::unexpected(std::format("failed to open safetensors file: {}", path));
-  }
-
-  std::uint64_t header_len = 0;
-  file.read(reinterpret_cast<char*>(&header_len), sizeof(header_len));
-  if (file.gcount() != sizeof(header_len)) {
-    return std::unexpected("safetensors file shorter than 8-byte header length");
-  }
-
-  if (header_len > (std::size_t{64} << 20U)) {
-    return std::unexpected("safetensors header length exceeds 64 MiB limit");
-  }
-
-  std::string header_str(header_len, '\0');
-  file.read(header_str.data(), static_cast<std::streamsize>(header_len));
-  if (static_cast<std::uint64_t>(file.gcount()) != header_len) {
-    return std::unexpected("failed to read full safetensors header JSON");
-  }
-
-  auto doc = base::json::Parse(header_str);
-  if (!doc) {
-    return std::unexpected("failed to parse safetensors header JSON");
-  }
-
-  return ParsedSafetensorsHeader{
-      .header_len = header_len,
-      .doc = std::move(*doc),
-  };
-}
-
-}  // namespace
-
-std::expected<void, std::string> InspectClefJointHeadSafetensors(std::string_view path,
-                                                                 const ClefHeadConfig& cfg) {
-  auto parsed = ReadSafetensorsHeader(path);
-  if (!parsed) {
-    return std::unexpected(parsed.error());
-  }
-
-  const auto root = parsed->doc.root();
-  if (!root.is_object()) {
-    return std::unexpected("safetensors header root is not an object");
-  }
-
-  std::size_t tensor_count = 0;
-  for (std::size_t i = 0; i < root.size(); ++i) {
-    if (root.key(i) != "__metadata__") {
-      ++tensor_count;
-    }
+std::expected<void, std::string> ValidateClefSafetensorsHeader(
+    const base::SafetensorsFileHeader& parsed, const ClefHeadConfig& cfg) {
+  if (auto ok = ValidateClefHeadConfig(cfg); !ok) {
+    return std::unexpected(ok.error());
   }
 
   const auto expected = BuildExpectedTensors(cfg);
-  if (tensor_count != expected.size()) {
+  if (parsed.tensors.size() != expected.size()) {
     return std::unexpected(std::format("expected {} tensors in joint_head.safetensors, found {}",
-                                       expected.size(), tensor_count));
+                                       expected.size(), parsed.tensors.size()));
   }
 
   for (const auto& exp : expected) {
-    auto val = root.find(exp.name);
-    if (!val || !val->is_object()) {
+    const auto* th = parsed.FindTensor(exp.name);
+    if (!th) {
       return std::unexpected(std::format("missing tensor '{}' in safetensors header", exp.name));
     }
-    auto shape_val = val->find("shape");
-    if (!shape_val || !shape_val->is_array()) {
-      return std::unexpected(std::format("missing or invalid shape for tensor '{}'", exp.name));
+
+    if (th->dtype != "BF16" && th->dtype != "F16" && th->dtype != "F32") {
+      return std::unexpected(
+          std::format("unsupported dtype '{}' for tensor '{}'", th->dtype, exp.name));
     }
 
-    if (shape_val->size() != exp.shape.size()) {
+    if (th->shape.size() != exp.shape.size()) {
       return std::unexpected(std::format("rank mismatch for tensor '{}': expected {}, found {}",
-                                         exp.name, exp.shape.size(), shape_val->size()));
+                                         exp.name, exp.shape.size(), th->shape.size()));
     }
+
     for (std::size_t d = 0; d < exp.shape.size(); ++d) {
-      auto dim = shape_val->at(d).int64();
-      if (!dim || *dim != static_cast<std::int64_t>(exp.shape[d])) {
+      if (th->shape[d] != exp.shape[d]) {
         return std::unexpected(
             std::format("dimension mismatch for tensor '{}' at axis {}: expected {}, found {}",
-                        exp.name, d, exp.shape[d], dim.value_or(-1)));
+                        exp.name, d, exp.shape[d], th->shape[d]));
       }
     }
   }
@@ -667,11 +715,25 @@ std::expected<void, std::string> InspectClefJointHeadSafetensors(std::string_vie
   return {};
 }
 
-std::expected<ClefJointHeadWeights, std::string> LoadClefJointHeadSafetensors(
-    std::string_view path, const ClefHeadConfig& cfg) {
-  auto parsed = ReadSafetensorsHeader(path);
+}  // namespace
+
+std::expected<void, std::string> InspectClefJointHeadSafetensors(std::string_view path,
+                                                                 const ClefHeadConfig& cfg) {
+  auto parsed = base::ReadSafetensorsFileHeader(path);
   if (!parsed) {
     return std::unexpected(parsed.error());
+  }
+  return ValidateClefSafetensorsHeader(*parsed, cfg);
+}
+
+std::expected<ClefJointHeadWeights, std::string> LoadClefJointHeadSafetensors(
+    std::string_view path, const ClefHeadConfig& cfg) {
+  auto parsed = base::ReadSafetensorsFileHeader(path);
+  if (!parsed) {
+    return std::unexpected(parsed.error());
+  }
+  if (auto ok = ValidateClefSafetensorsHeader(*parsed, cfg); !ok) {
+    return std::unexpected(ok.error());
   }
 
   std::ifstream file(std::string(path), std::ios::binary);
@@ -679,71 +741,67 @@ std::expected<ClefJointHeadWeights, std::string> LoadClefJointHeadSafetensors(
     return std::unexpected(std::format("failed to open safetensors file: {}", path));
   }
 
-  const std::uint64_t data_base = 8 + parsed->header_len;
-  const auto root = parsed->doc.root();
+  const std::uint64_t data_base = parsed->data_base;
+  const std::uint64_t file_size = parsed->file_size;
 
   auto load_tensor = [&](std::string_view name, std::vector<float>& target,
                          std::size_t expected_elements) -> std::expected<void, std::string> {
-    auto val = root.find(name);
-    if (!val || !val->is_object()) {
+    const auto* th = parsed->FindTensor(name);
+    if (!th) {
       return std::unexpected(std::format("missing tensor '{}' in safetensors", name));
     }
-    auto dt = val->find("dtype");
-    if (!dt || !dt->is_string()) {
-      return std::unexpected(std::format("missing dtype for tensor '{}'", name));
-    }
-    const std::string_view dtype = dt->string();
-
-    auto offsets_val = val->find("data_offsets");
-    if (!offsets_val || !offsets_val->is_array() || offsets_val->size() != 2) {
-      return std::unexpected(std::format("invalid data_offsets for tensor '{}'", name));
-    }
-    auto o_begin = offsets_val->at(0).int64();
-    auto o_end = offsets_val->at(1).int64();
-    if (!o_begin || !o_end || *o_begin < 0 || *o_end < *o_begin) {
-      return std::unexpected(std::format("invalid data_offsets values for tensor '{}'", name));
+    const std::string_view dtype = th->dtype;
+    std::uint64_t elem_bytes = 0;
+    if (dtype == "BF16" || dtype == "F16") {
+      elem_bytes = 2;
+    } else if (dtype == "F32") {
+      elem_bytes = 4;
+    } else {
+      return std::unexpected(std::format("unsupported dtype '{}' for tensor '{}'", dtype, name));
     }
 
-    const std::uint64_t byte_len = static_cast<std::uint64_t>(*o_end - *o_begin);
-    const std::uint64_t file_offset = data_base + static_cast<std::uint64_t>(*o_begin);
+    std::uint64_t expected_bytes = 0;
+    if (__builtin_mul_overflow(static_cast<std::uint64_t>(expected_elements), elem_bytes,
+                               &expected_bytes)) {
+      return std::unexpected(std::format("byte size overflow for tensor '{}'", name));
+    }
 
+    const std::uint64_t begin_u = th->data_begin;
+    const std::uint64_t end_u = th->data_end;
+    if (end_u < begin_u || end_u - begin_u != expected_bytes) {
+      return std::unexpected(std::format("byte length mismatch for {} tensor '{}'", dtype, name));
+    }
+    if (data_base > file_size || end_u > file_size - data_base) {
+      return std::unexpected(std::format("tensor '{}' offsets exceed safetensors file size", name));
+    }
+
+    const std::uint64_t file_offset = data_base + begin_u;
     file.seekg(static_cast<std::streamoff>(file_offset));
     if (!file.good()) {
       return std::unexpected(
           std::format("failed to seek to tensor '{}' at offset {}", name, file_offset));
     }
 
-    std::vector<std::uint8_t> raw(byte_len);
-    file.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(byte_len));
-    if (static_cast<std::uint64_t>(file.gcount()) != byte_len) {
+    std::vector<std::uint8_t> raw(static_cast<std::size_t>(expected_bytes));
+    file.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(expected_bytes));
+    if (static_cast<std::uint64_t>(file.gcount()) != expected_bytes) {
       return std::unexpected(
-          std::format("failed to read {} bytes for tensor '{}'", byte_len, name));
+          std::format("failed to read {} bytes for tensor '{}'", expected_bytes, name));
     }
 
     target.resize(expected_elements);
     if (dtype == "BF16") {
-      if (byte_len != expected_elements * 2) {
-        return std::unexpected(std::format("byte length mismatch for BF16 tensor '{}'", name));
-      }
       const auto* u16 = reinterpret_cast<const std::uint16_t*>(raw.data());
       for (std::size_t i = 0; i < expected_elements; ++i) {
         target[i] = Bf16ToF32(u16[i]);
       }
     } else if (dtype == "F16") {
-      if (byte_len != expected_elements * 2) {
-        return std::unexpected(std::format("byte length mismatch for F16 tensor '{}'", name));
-      }
       const auto* u16 = reinterpret_cast<const std::uint16_t*>(raw.data());
       for (std::size_t i = 0; i < expected_elements; ++i) {
         target[i] = F16ToF32(u16[i]);
       }
-    } else if (dtype == "F32") {
-      if (byte_len != expected_elements * 4) {
-        return std::unexpected(std::format("byte length mismatch for F32 tensor '{}'", name));
-      }
-      std::memcpy(target.data(), raw.data(), byte_len);
     } else {
-      return std::unexpected(std::format("unsupported dtype '{}' for tensor '{}'", dtype, name));
+      std::memcpy(target.data(), raw.data(), static_cast<std::size_t>(expected_bytes));
     }
 
     return {};
@@ -930,6 +988,38 @@ std::expected<ClefJointHeadWeights, std::string> LoadClefJointHeadSafetensors(
   weights.residual_gate = scalar_buf[0];
 
   return weights;
+}
+
+std::uint64_t ClefEvaluationWorkspaceBytes(const ClefHeadConfig& config, std::uint32_t seq_len,
+                                           const ClefEncodedRecord& record) {
+  const std::uint64_t n_seq = seq_len;
+  const std::uint64_t n_q = record.questions.size();
+  std::uint64_t n_opt = 0;
+  for (const auto& q : record.questions) {
+    n_opt += q.option_spans.size();
+  }
+  const std::uint64_t h = config.hidden_size;
+  const std::uint64_t w = config.width;
+  const std::uint64_t ff = config.feedforward;
+
+  // Persistent vectors held across EvaluateClefJointHead:
+  // seq_hidden, memory, question_vectors, option_contexts, lexical_options,
+  // routed_options, base_fields, option_summaries, norm_summaries, gv_proj,
+  // fields, final_fields.
+  const std::uint64_t persistent_floats =
+      n_seq * h + n_seq * w + n_q * h + 2 * n_opt * h + n_opt * w + 5 * n_q * w + w;
+
+  // Peak per-layer workspace across evidence routing layers and decoder layers:
+  const std::uint64_t routing_layer_floats = 5 * n_opt * w + 3 * n_seq * w + n_seq + n_opt * ff;
+  const std::uint64_t decoder_layer_floats =
+      6 * n_q * w + 2 * n_seq * w + std::max(n_q, n_seq) + n_q * ff;
+  const std::uint64_t scoring_floats = 3 * h + 6 * w + n_opt * 2;
+  const std::uint64_t peak_temp_floats =
+      std::max({routing_layer_floats, decoder_layer_floats, scoring_floats});
+
+  const std::uint64_t container_overhead = (3 * n_q + 2 * n_opt) * sizeof(std::vector<float>) +
+                                           2 * n_q * sizeof(std::vector<std::vector<float>>);
+  return (persistent_floats + peak_temp_floats) * sizeof(float) + container_overhead;
 }
 
 std::expected<ClefRecordDecision, std::string> EvaluateClefJointHead(

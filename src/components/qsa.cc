@@ -264,9 +264,14 @@ std::vector<MaskUse> Masks(const Instance& in) {
 // their rows, the output product by its columns, K and V by their heads;
 // the indexer and its caches whole on every device (the selection is the
 // same on each).
-constexpr std::array kHeadRoles{RoleSplit{.role = kQ, .dim = 1}, RoleSplit{.role = kK, .dim = 1},
-                                RoleSplit{.role = kV, .dim = 1},
-                                RoleSplit{.role = kOutput, .dim = 0}};
+constexpr std::array kHeadRoles{
+    RoleSplit{.role = kQ, .dim = 1},            RoleSplit{.role = kK, .dim = 1},
+    RoleSplit{.role = kV, .dim = 1},            RoleSplit{.role = kOutput, .dim = 0},
+    RoleSplit{.role = kQNorm, .dim = 0xFF},     RoleSplit{.role = kKNorm, .dim = 0xFF},
+    RoleSplit{.role = kIndexerQNorm, .dim = 0xFF}, RoleSplit{.role = kIndexerKNorm, .dim = 0xFF},
+    RoleSplit{.role = kIndexerQk, .dim = 0xFF}, RoleSplit{.role = kIndexerQ, .dim = 0xFF},
+    RoleSplit{.role = kIndexerK, .dim = 0xFF},  RoleSplit{.role = kNorm, .dim = 0xFF},
+    RoleSplit{.role = kPostNorm, .dim = 0xFF}};
 constexpr std::array kHeadState{StateSplit{.tensor = kCacheK, .dim = 0},
                                 StateSplit{.tensor = kCacheV, .dim = 0}};
 constexpr std::array kSplits{SplitOption{

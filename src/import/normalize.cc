@@ -7,7 +7,6 @@
 #include <bit>
 #include <charconv>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 #include <format>
 #include <limits>
@@ -420,12 +419,10 @@ std::string WeightName(std::string_view name, format::PartRole part) {
       return std::string(stripped.substr(0, stripped.size() - suffix.size())) + ".weight";
   return std::string(name);
 }
-bool IndexedSource(const Checkpoint& source) {
+bool IndexedSource(const Checkpoint& source, const spec::Mapping& table) {
   if (source.container == "safetensors" || source.container == "mlx") return true;
   if (source.container == "exl3") {
-    return source.architecture != "qwen2" && source.architecture != "llama" &&
-           source.architecture != "mistral" && source.architecture != "gemma" &&
-           source.architecture != "gemma2" && source.architecture != "starcoder2";
+    return std::ranges::any_of(table.tensors, &spec::TensorRule::any_part);
   }
   return false;
 }
@@ -739,6 +736,17 @@ std::expected<NormalizationCost, Error> SpatialRecipeBound(const Checkpoint& sou
       source.metadata.size() > kMaxMetadata || source.tensors.empty() ||
       source.tensors.size() > kMaxTensors || source.skipped_tensors.size() > kMaxTensors)
     return Bad("configured spatial source exceeds importer bounds", Rule::kBounds);
+  {
+    std::set<std::string_view> seen_names;
+    for (const auto& skipped : source.skipped_tensors) {
+      if (!seen_names.insert(skipped.name).second)
+        return Bad("duplicate source tensor name", Rule::kContainer);
+    }
+    for (std::size_t i = 0; i < source.tensors.size(); ++i) {
+      if (!seen_names.insert(source.tensors[i].name).second)
+        return Bad("duplicate source tensor name", ItemKind::kTensor, i, Rule::kContainer);
+    }
+  }
   if (auto valid = ValidateImportMapping(mapping, source.container); !valid)
     return std::unexpected(valid.error());
 
@@ -915,7 +923,7 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
   if ((s.architecture != m.architecture &&
        !std::ranges::contains(m.source_architectures, s.architecture)) ||
       !s.role.empty() ||
-      (!IndexedSource(s) &&
+      (!IndexedSource(s, t) &&
        s.quantization != (s.container == "exl3" ? std::string_view("exl3") : std::string_view{})) ||
       !s.components.empty())
     return Bad("source is outside the normalization domain", ItemKind::kNone, kNoItem,
@@ -978,7 +986,7 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       bool duplicate = false;
       for (std::size_t j = 0; j < selected; ++j)
         if (selected_keys[j] == key->canonical) {
-          if (!IndexedSource(s) || *selected_values[j] != e.value)
+          if (!IndexedSource(s, t) || *selected_values[j] != e.value)
             return Bad("inconsistent metadata aliases", ItemKind::kKey, i);
           duplicate = true;
         }
@@ -1276,7 +1284,10 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
         std::ranges::any_of(m.params, [&](const auto& p) {
           return spec::MatchesCanonicalKey(m, p.key, key->canonical) && p.per_layer;
         });
-    if (per_layer && count != layers)
+    const bool covered_by_list_rule = std::ranges::any_of(t.lists, [&](const auto& rule) {
+      return rule.per_layer && spec::MatchesCanonicalKey(m, rule.key, key->canonical);
+    });
+    if (per_layer && !covered_by_list_rule && count != layers)
       return Bad("selected layer list does not cover every layer", ItemKind::kKey, i);
     if (t.extended_components && !per_layer && std::ranges::none_of(t.lists, [&](const auto& rule) {
           return spec::MatchesCanonicalKey(m, rule.key, key->canonical);
@@ -1311,7 +1322,7 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     return IgnoredTensor(t, tensor.name, static_cast<std::uint32_t>(layers));
   });
   if (s.tensors.empty() ||
-      (!IndexedSource(s) && s.tensors.size() - static_cast<std::size_t>(ignored) > maximum))
+      (!IndexedSource(s, t) && s.tensors.size() - static_cast<std::size_t>(ignored) > maximum))
     return Bad("tensor count exceeds the complete mapping", ItemKind::kNone, kNoItem,
                Rule::kBounds);
   for (std::size_t i = 0; i < s.files.size(); ++i) {
@@ -1325,6 +1336,17 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
   // A skipped empty role is absent from synthesis, which owns optional,
   // fallback and conditional requiredness. Readers already check all live and
   // skipped names for duplicates across shards.
+  {
+    std::set<std::string_view> seen_names;
+    for (const auto& skipped : s.skipped_tensors) {
+      if (!seen_names.insert(skipped.name).second)
+        return Bad("duplicate source tensor name", Rule::kContainer);
+    }
+    for (std::size_t i = 0; i < s.tensors.size(); ++i) {
+      if (!seen_names.insert(s.tensors[i].name).second)
+        return Bad("duplicate source tensor name", ItemKind::kTensor, i, Rule::kContainer);
+    }
+  }
   std::uint64_t payload = 0;
   for (std::size_t i = 0; i < s.tensors.size(); ++i) {
     const auto& tensor = s.tensors[i];
@@ -1355,7 +1377,7 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     const auto parts = format::PartsOf(tensor.format);
     const auto part = parts ? parts->Find(tensor.part) : std::nullopt;
     if (!part || tensor.part != name->part ||
-        (tensor.experts != name->experts && !IndexedSource(s)) || tensor.format.stacked != 1 ||
+        (tensor.experts != name->experts && !IndexedSource(s, t)) || tensor.format.stacked != 1 ||
         tensor.dims.size() > format::kMaxDims)
       return Bad("tensor is not a complete source part", ItemKind::kTensor, i);
     if (s.container == "exl3") {
@@ -1391,14 +1413,15 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
         if (!dims_ok)
           return Bad("EXL3 trellis part dtype or dimensions disagree", ItemKind::kTensor, i);
       }
-    } else if (IndexedSource(s)) {
+    } else if (IndexedSource(s, t)) {
       if (!SourceDescriptor(tensor))
         return Bad("source physical descriptor disagrees with logical format", ItemKind::kTensor,
                    i);
     } else {
       if (parts->size() != 1 || (*parts)[0].role != format::PartRole::kData ||
           tensor.dims.size() != tensor.format.shape.rank ||
-          !format::Info(tensor.format.encoding).ggml ||
+          (!format::Info(tensor.format.encoding).ggml &&
+           tensor.format.encoding != format::Encoding::kPq2_0) ||
           tensor.dtype != format::Info(tensor.format.encoding).name ||
           !std::ranges::equal(tensor.dims,
                               std::span(tensor.format.shape.ne).first(tensor.dims.size())))
@@ -1509,7 +1532,7 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     effort(a.Mul(a.Mul(spec::kMaxMappingRules, spec::kMaxMappingRules), spec::kMaxText));
   effort(64ULL * 64 * 1024 * 256 + 1024ULL * 1024 * 256);
   if (has_imported_folds) effort(a.Mul(T, 4096));
-  if (IndexedSource(s) || has_imported_folds) {
+  if (IndexedSource(s, t) || has_imported_folds) {
     const auto O = std::min<std::uint64_t>(kMaxTensors, a.Mul(T, 2));
     const auto Mem = T;
     charge(a.Add(65536 + 8 * 64,
@@ -1646,7 +1669,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
   std::optional<TensorAssembly> selected_output;
   std::vector<Tensor> head_parts;
   if (options.draft_head) {
-    if (!target || !table.draft || !IndexedSource(plan.source_))
+    if (!target || !table.draft || !IndexedSource(plan.source_, table))
       return Bad("selected head requires a native drafter and actual target", Rule::kUnsupported);
     const auto& head = *options.draft_head;
     auto vocab = spec::Vocabulary(target->model, target->source);
@@ -1779,14 +1802,16 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     plan.options_ += '}';
   }
   std::optional<AssemblyInventory> assembled;
-  if (IndexedSource(input)) {
+  if (IndexedSource(input, table)) {
     auto inventory =
         Assemble(input, table, cost->layers, selected_output ? &*selected_output : nullptr);
     if (!inventory) return std::unexpected(inventory.error());
     assembled = std::move(*inventory);
     if (selected_output) assembled->outputs.push_back(std::move(*selected_output));
-    auto relaid = RelayoutExpertTables(assembled->outputs, table);
-    if (!relaid) return std::unexpected(relaid.error());
+    if (table.architecture != "gpt-oss") {
+      auto relaid = RelayoutExpertTables(assembled->outputs, table);
+      if (!relaid) return std::unexpected(relaid.error());
+    }
     for (auto& out : assembled->outputs)
       if (auto relaid_matrix = RelayoutMxfp8Matrix(out, table); !relaid_matrix)
         return std::unexpected(relaid_matrix.error());
@@ -2117,7 +2142,6 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
                 : components::ValidateSpec(model, plan.canonical_.tensors,
                                            components::ValidationPurpose::kImport);
     if (!valid) {
-      std::puts(valid.error().c_str());
       return Bad("normalized tensors do not satisfy their components");
     }
     return {};

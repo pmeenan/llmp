@@ -260,8 +260,8 @@ The source is main `53299cc0c53e` plus the original MXFP8 layout candidate,
 the reviewed standalone Sinkhorn candidate, and the reviewed workload
 harness/sampler fix. The source is deliberately registered before those
 production changes' final adoption commits; a Git HEAD on a warm Spark is
-not its source identity. The complete pre-registration diff is retained at
-`/tmp/llmp-m35-orchestrator-W5cvJM/wave6-pre-workload-complete.patch`, SHA256
+not its source identity. The complete pre-registration diff (`wave6-pre-workload-complete.patch`,
+retained outside Git) has SHA256
 `1803299ddd6a3c3bfb80b4392c11b9264ff24bed1a8ad8f2e93b7c02d403e1d6`.
 The 1,485-file non-document source manifest is retained alongside it as
 `whole-workload-full-source-manifest.json`, SHA256

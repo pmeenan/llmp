@@ -23,7 +23,7 @@ namespace llmp::runtime::api {
 
 enum class StreamRoute : std::uint8_t { kChatCompletions, kMessages };
 enum class StreamText : std::uint8_t { kContent, kReasoning };
-enum class StreamStop : std::uint8_t { kStop, kLength, kToolUse };
+enum class StreamStop : std::uint8_t { kStop, kLength, kToolUse, kStopSequence };
 
 struct StreamIdentity {
   std::string_view id;
@@ -54,7 +54,8 @@ class StreamEncoder {
   Status ToolInput(const StreamIdentity& identity, std::string_view fragment, const Sink& sink);
   Status ToolEnd(const Sink& sink);
   Status End(const StreamIdentity& identity, StreamStop stop, const Usage& usage,
-             bool include_usage, const Sink& sink);
+             bool include_usage, const Sink& sink,
+             std::optional<std::string_view> stop_sequence = std::nullopt);
   void Keepalive(const Sink& sink) const;
   // A terminal error emits no successful finish marker. Also works before
   // Start (e.g. Messages sent queue pings but admission subsequently failed).
@@ -62,7 +63,7 @@ class StreamEncoder {
   std::string ErrorBody(const Error& error) const;
 
  private:
-  enum class Block : std::uint8_t { kNone, kText, kTool };
+  enum class Block : std::uint8_t { kNone, kThinking, kText, kTool };
   void CloseBlock(const Sink& sink);
   std::string ToolDelta(const StreamIdentity& identity, std::string_view delta) const;
   StreamRoute route_;

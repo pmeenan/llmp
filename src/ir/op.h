@@ -381,7 +381,8 @@ struct MaskParams {
   // of the query's rows, as llmp's QSA kernels and GGML's flash attention
   // at the pin do); otherwise its producer may pad them (op.h kMaskBuild).
   bool exact_rows = false;
-  std::array<std::uint8_t, 2> reserved{};
+  bool chunked = false;
+  std::array<std::uint8_t, 1> reserved{};
   std::uint32_t window = 0;  // kWindow, kAhead: positions seen (kAhead: 0 for every one)
   std::uint32_t block = 0;   // kBlock: positions a block
 };

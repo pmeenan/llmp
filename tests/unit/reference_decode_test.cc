@@ -183,7 +183,7 @@ TEST(ReferenceDecodeTest, GgmlBlockEncodingsAreGgmlsDequantization) {
   int checked = 0;
   for (const format::EncodingInfo& info : format::Encodings()) {
     if (!info.quantized || !info.ggml || info.id == Encoding::kNvfp4 ||
-        info.id == Encoding::kMxfp4 || info.id == Encoding::kQ2_0) {
+        info.id == Encoding::kMxfp4) {
       continue;
     }
     SCOPED_TRACE(std::string(info.name));
@@ -228,7 +228,53 @@ TEST(ReferenceDecodeTest, GgmlBlockEncodingsAreGgmlsDequantization) {
     }
     ++checked;
   }
-  EXPECT_EQ(checked, 24);
+  EXPECT_EQ(checked, 25);
+}
+
+TEST(ReferenceDecodeTest, GgmlEncodingInfoMatchesUpstreamTraits) {
+  for (const format::EncodingInfo& info : format::Encodings()) {
+    if (!info.ggml.has_value()) {
+      continue;
+    }
+    SCOPED_TRACE(std::string(info.name));
+    const auto type = static_cast<ggml_type>(info.ggml->type);
+    EXPECT_EQ(info.ggml->block_elements, static_cast<std::uint32_t>(ggml_blck_size(type)));
+    EXPECT_EQ(info.ggml->block_bytes, static_cast<std::uint32_t>(ggml_type_size(type)));
+    if (info.id != Encoding::kNvfp4) {
+      EXPECT_EQ(info.block_elements, static_cast<std::uint32_t>(ggml_blck_size(type)));
+    }
+  }
+}
+
+TEST(ReferenceDecodeTest, Pq2_0BlockDecodingMatchesPrismMl128ElementLayout) {
+  const TensorFormat f = Matrix(Encoding::kPq2_0, Layout::kGgmlBlocks, 256, 2);
+  EXPECT_TRUE(ref::CanDecodeOnCpu(f));
+  const auto parts = format::PartsOf(f);
+  ASSERT_TRUE(parts.has_value());
+  ASSERT_EQ(parts->size(), 1U);
+  EXPECT_EQ((*parts)[0].bytes, 4U * 34U);
+  EXPECT_EQ((*parts)[0].readable, 4U * 34U);
+
+  std::vector<std::byte> data((*parts)[0].bytes, std::byte{0});
+  std::vector<float> want(2 * 256, 0.0f);
+  for (std::size_t b = 0; b < 4; ++b) {
+    const std::uint16_t d_f16 = ggml_fp32_to_fp16(0.25f * static_cast<float>(b + 1));
+    const float d = ggml_fp16_to_fp32(d_f16);
+    std::memcpy(data.data() + (b * 34), &d_f16, 2);
+    for (std::size_t j = 0; j < 128; ++j) {
+      const std::uint8_t q = static_cast<std::uint8_t>((b + j) & 3U);
+      auto& qs_byte = data[(b * 34) + 2 + (j / 4)];
+      qs_byte = static_cast<std::byte>(std::to_integer<std::uint8_t>(qs_byte) |
+                                       static_cast<std::uint8_t>(q << ((j % 4) * 2)));
+      want[(b * 128) + j] = (static_cast<float>(q) - 1.0f) * d;
+    }
+  }
+  const ref::PartView view{.role = PartRole::kData, .bytes = data};
+  const std::vector<float> got = Decode(f, {&view, 1}, 0, 0, 2);
+  ASSERT_EQ(got.size(), want.size());
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    ASSERT_TRUE(SameBits(got[i], want[i])) << i << ": " << got[i] << " " << want[i];
+  }
 }
 
 // EncodeRows writes exactly GGML's reference quantization of those rows,

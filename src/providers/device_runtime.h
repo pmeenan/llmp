@@ -210,7 +210,13 @@ inline void RecordSubmitRegionViolation() {
   detail::g_submit_violations.fetch_add(1, std::memory_order_relaxed);
 }
 
-DeviceStatus GuardBlockingDriverCall();
+inline DeviceStatus GuardBlockingDriverCall() {
+  if (InSubmitRegion()) {
+    RecordSubmitRegionViolation();
+    return DeviceStatus(800);
+  }
+  return DeviceStatus();
+}
 
 class ScopedSubmitRegion {
  public:

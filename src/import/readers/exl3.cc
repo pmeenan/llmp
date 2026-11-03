@@ -148,8 +148,8 @@ std::expected<void, Error> Apply(std::vector<Tensor>& tensors,
     format::TensorFormat f{.encoding = Encoding::kExl3Trellis,
                            .params = {.k_bits = static_cast<std::uint8_t>(last / 16),
                                       .codebook = codebook,
-                                      .half_bit = half_bit,
-                                      .tensor_scale = false},
+                                      .tensor_scale = false,
+                                      .half_bit = half_bit},
                            .layout = format::Layout::kExl3Tiles,
                            .shape = {.ne = {k, n, 1, 1}, .rank = 2}};
     const auto parts = format::PartsOf(f);

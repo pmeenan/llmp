@@ -103,6 +103,9 @@ class Kernel {
                                          std::span<const LtAlgorithm> algorithms) const;
   std::expected<void, KernelFailure> Run(LaunchContext& launch, const MultiLinearOperands& operands,
                                          const MultiGemmPlan& plan) const;
+  std::expected<void, KernelFailure> Run(LaunchContext& launch,
+                                         const RoutedLinearOperands& operands,
+                                         const MultiGemmPlan& plan) const;
   std::expected<void, KernelFailure> Run(LaunchContext& launch, const BiasOperands& operands) const;
 
   std::string_view name() const;

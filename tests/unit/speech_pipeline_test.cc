@@ -382,6 +382,23 @@ TEST(SpeechPipelineTest, VoiceCacheClonedDeterministicAndCached) {
   custom.voice_id = "custom_voice";
   cache.PutVoice(custom);
   EXPECT_TRUE(cache.FindVoice("custom_voice").has_value());
+
+  // SetEncoders clears previously cached entries and 16-codebook default yields 4 * 16 = 64 codes
+  cache.SetEncoders(
+      [](std::span<const float>, std::uint32_t,
+         std::uint32_t dim) -> std::expected<std::vector<float>, std::string> {
+        return std::vector<float>(dim, 0.25f);
+      },
+      [](std::span<const float>, std::uint32_t,
+         std::uint32_t codebooks) -> std::expected<std::vector<std::int32_t>, std::string> {
+        EXPECT_EQ(codebooks, 16U);
+        return std::vector<std::int32_t>(4U * codebooks, 7);
+      });
+  EXPECT_FALSE(cache.FindVoice(c1->voice_id).has_value());
+  EXPECT_FALSE(cache.FindVoice("custom_voice").has_value());
+  const auto c_recomputed = cache.GetOrComputeClonedVoice(pcm, 24000, "Reference prompt", 1024);
+  ASSERT_TRUE(c_recomputed.has_value());
+  EXPECT_EQ(c_recomputed->reference_codec_frames.size(), 64U);
 }
 
 // ============================================================================
@@ -491,6 +508,36 @@ TEST(SpeechPipelineTest, ComputeSpeechLatencyMetrics) {
   EXPECT_FALSE(ComputeSpeechLatencyMetrics(-1.0, 100.0, 1000, 24000).has_value());
   EXPECT_FALSE(ComputeSpeechLatencyMetrics(150.0, 100.0, 1000, 24000).has_value());
   EXPECT_FALSE(ComputeSpeechLatencyMetrics(50.0, 100.0, 1000, 0).has_value());
+}
+
+TEST(SpeechPipelineTest, VoiceCacheSkipsStaleInsertionWhenSetEncodersRunsConcurrently) {
+  SpeechVoiceCache cache;
+  const std::vector<float> pcm(480, 0.25f);
+
+  // Speaker encoder simulates a concurrent SetEncoders call mid-flight (while unlocked).
+  cache.SetEncoders(
+      [&cache](std::span<const float>, std::uint32_t, std::uint32_t dim)
+          -> std::expected<std::vector<float>, std::string> {
+        // Reconfigure encoders while the outer GetOrComputeClonedVoice is in flight.
+        cache.SetEncoders([](std::span<const float>, std::uint32_t, std::uint32_t d)
+                              -> std::expected<std::vector<float>, std::string> {
+          return std::vector<float>(d, 0.9f);
+        });
+        return std::vector<float>(dim, 0.1f);
+      });
+
+  auto first = cache.GetOrComputeClonedVoice(pcm, 24000, "hello", 8, 4);
+  ASSERT_TRUE(first.has_value()) << first.error();
+  ASSERT_EQ(first->speaker_embedding.size(), 8U);
+  EXPECT_FLOAT_EQ(first->speaker_embedding[0], 0.1f);
+
+  // Because SetEncoders incremented encoder_generation_ while `first` was computing,
+  // `first` must NOT have been inserted into the cache; the next lookup must invoke the new encoder.
+  EXPECT_FALSE(cache.FindVoice(first->voice_id).has_value());
+  auto second = cache.GetOrComputeClonedVoice(pcm, 24000, "hello", 8, 4);
+  ASSERT_TRUE(second.has_value()) << second.error();
+  EXPECT_FLOAT_EQ(second->speaker_embedding[0], 0.9f);
+  EXPECT_TRUE(cache.FindVoice(second->voice_id).has_value());
 }
 
 }  // namespace

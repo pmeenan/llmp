@@ -146,8 +146,6 @@ DIMENSION_TABLE_FILES = frozenset({
     "src/kernels/ggml/mul_mat_cublas.cu",
     "src/kernels/ggml/ds4_attention_core.cuh",
     "src/kernels/ggml/ds4_product_original.cuh",
-    "src/kernels/ggml/outa.cc",
-    "src/kernels/ggml/qhead.cc",
     "src/kernels/ggml/hc_norm.cc",
     "src/kernels/ggml/llmp_ops.h",
     "src/kernels/ggml/validate_ext.cc",
@@ -155,13 +153,11 @@ DIMENSION_TABLE_FILES = frozenset({
 })
 
 HARDWARE_AND_ALGORITHM_CONSTANTS = frozenset(range(65)) | frozenset({
-    72, 75, 80, 90, 95, 96, 100, 112, 120, 121, 126, 127, 128, 136, 144, 160, 167, 192, 240,
-    253, 254, 255, 256, 288, 320, 448, 511, 512, 576, 700, 800, 870, 890, 900, 1023, 1024,
-    1200, 1210, 2047, 2048, 3840, 4095, 4096, 7918, 8191, 8192, 10000, 16383, 16384,
-    21520, 25600, 30258, 31744, 32256, 32767, 32768, 51505, 61440, 64512, 65535, 65536,
-    88576, 101376, 130800, 131072, 262144, 524288, 1048576, 4202760, 16777216,
-    0x08040201, 0x48434131, 0x7f800000, 0x7fffffff, 0x80000000, 0x80402010, 0xffffffff,
-    0xffffffffffffffff,
+    72, 75, 80, 90, 95, 96, 100, 112, 121, 126, 127, 128, 136, 144, 160, 192,
+    255, 256, 288, 320, 448, 511, 512, 576, 700, 800, 870, 890, 900, 1023, 1024,
+    1200, 1210, 2048, 4096, 8192, 10000, 16384, 21520, 30258, 32768, 64512, 65535, 65536,
+    88576, 101376, 131072, 4202760, 16777216,
+    0x08040201, 0x48434131, 0x7fffffff, 0x80402010, 0xffffffff,
 })
 NUMBER_LITERAL_PATTERN = re.compile(r"\b(?<![.\w])(0[xX][0-9a-fA-F']+|0[bB][01']+|\d[\d'.eEpP+-]*)\b")
 

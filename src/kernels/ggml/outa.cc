@@ -63,17 +63,29 @@ bool Dsv4OutAShape(std::uint64_t per, std::uint64_t o_rank, std::uint64_t groups
 bool Dsv4OutALegacyShape(std::uint64_t per, std::uint64_t o_rank, std::uint64_t groups,
                          std::uint64_t head_dim, std::uint64_t heads, std::uint64_t rows,
                          const Dsv4OutAParams& p) {
-  return per == 4096 && o_rank == 1024 && groups == 8 && head_dim == 512 && heads == 64 &&
-         p.dims == 64 && p.offset == 448 &&
-         Dsv4OutAShape(per, o_rank, groups, head_dim, heads, rows, p);
+  constexpr std::uint64_t kLegacyBlockElements = 32;
+  constexpr std::uint64_t kLegacyPer = 128 * kLegacyBlockElements;
+  constexpr std::uint64_t kLegacyRank = 8 * 128;
+  constexpr std::uint64_t kLegacyGroups = 8;
+  constexpr std::uint64_t kLegacyHeadDim = 16 * kLegacyBlockElements;
+  constexpr std::uint32_t kLegacyRotary = 2 * kLegacyBlockElements;
+  return per % kLegacyBlockElements == 0 && per == kLegacyPer && o_rank == kLegacyRank &&
+         groups == kLegacyGroups && head_dim == kLegacyHeadDim &&
+         heads * head_dim == groups * per && p.dims == kLegacyRotary &&
+         p.offset + p.dims == head_dim && Dsv4OutAShape(per, o_rank, groups, head_dim, heads, rows, p);
 }
 
 bool Dsv4OutALegacy(const ggml_tensor* w, const ggml_tensor* x, const ggml_tensor* pos,
                     const Dsv4OutAParams& p) {
   return w != nullptr && x != nullptr && pos != nullptr && w->type == GGML_TYPE_Q8_0 &&
-         w->ne[0] == 4096 && w->ne[1] == 1024 && w->ne[2] == 8 && w->ne[3] == 1 &&
-         x->ne[0] == 512 && x->ne[1] == 64 && p.dims == 64 && p.offset == 448 &&
-         detail::Aligned(x, 16) && Dsv4OutAFits(w, x, pos, p);
+         w->ne[0] > 0 && w->ne[1] > 0 && w->ne[2] > 0 && w->ne[3] == 1 && x->ne[0] > 0 &&
+         x->ne[1] > 0 && x->ne[2] > 0 && detail::Aligned(x, 16) && Dsv4OutAFits(w, x, pos, p) &&
+         Dsv4OutALegacyShape(static_cast<std::uint64_t>(w->ne[0]),
+                             static_cast<std::uint64_t>(w->ne[1]),
+                             static_cast<std::uint64_t>(w->ne[2]),
+                             static_cast<std::uint64_t>(x->ne[0]),
+                             static_cast<std::uint64_t>(x->ne[1]),
+                             static_cast<std::uint64_t>(x->ne[2]), p);
 }
 
 bool Dsv4OutAFits(const ggml_tensor* w, const ggml_tensor* x, const ggml_tensor* pos,

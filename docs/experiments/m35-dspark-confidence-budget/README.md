@@ -7,7 +7,6 @@ This experiment report documents the design, implementation, and empirical verif
 
 ## Prospective Protocol Reference
 
-- **Protocol Path:** `/tmp/protocol-m35-dspark-confidence-budget.md`
 - **Protocol SHA-256:** `71c203aeb8be017f4e4b2ece97c21331b1f66fb3e6a6810e272c0cd42e13a4c9`
 
 ## Problem Statement & Architecture

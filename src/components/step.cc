@@ -1186,9 +1186,10 @@ std::uint64_t StepContext::ReadCells(std::size_t segment, const CellKey& cells) 
 std::expected<ir::TensorId, std::string> StepContext::Mask(std::size_t segment,
                                                            const CellKey& cells,
                                                            std::uint32_t window, bool ahead,
-                                                           bool exact) const {
+                                                           bool exact, bool chunked) const {
   const auto at = masks_.find(
-      {segment, MaskKey{.cells = cells, .window = window, .ahead = ahead, .exact = exact}});
+      {segment,
+       MaskKey{.cells = cells, .window = window, .ahead = ahead, .exact = exact, .chunked = chunked}});
   if (at == masks_.end()) return Refused("a mask its component did not declare");
   return at->second;
 }
@@ -1371,8 +1372,8 @@ void StepContext::DeclareMasks(std::span<const MaskKey> masks) {
   // cells within.
   std::vector<MaskKey> order(masks.begin(), masks.end());
   std::ranges::sort(order, [](const MaskKey& a, const MaskKey& b) {
-    return std::tie(a.window, a.ahead, a.cells, a.exact) <
-           std::tie(b.window, b.ahead, b.cells, b.exact);
+    return std::tie(a.window, a.ahead, a.chunked, a.cells, a.exact) <
+           std::tie(b.window, b.ahead, b.chunked, b.cells, b.exact);
   });
   order.erase(std::ranges::unique(order).begin(), order.end());
   for (std::size_t s = 0; s < segments_.size(); ++s) {
@@ -1385,6 +1386,7 @@ void StepContext::DeclareMasks(std::span<const MaskKey> masks) {
       b_.SetOwner(static_cast<std::uint8_t>(s));
       ir::MaskParams params{.kind = key.window == 0 ? ir::MaskKind::kCausal : ir::MaskKind::kWindow,
                             .exact_rows = key.exact,
+                            .chunked = key.chunked,
                             .window = key.window};
       if (key.ahead) params.kind = ir::MaskKind::kAhead;
       const ir::TensorId mask =
@@ -1736,7 +1738,8 @@ std::expected<std::vector<std::vector<std::optional<Stateful>>>, std::string> Bi
           masks.push_back({.cells = KeyOf(st.contract.tensors.at(m.tensor), st.cells.at(m.tensor)),
                            .window = m.window,
                            .ahead = m.ahead,
-                           .exact = in.def->exact_masks});
+                           .exact = in.def->exact_masks,
+                           .chunked = m.chunked});
         }
       }
       first = static_cast<std::uint16_t>(first + st.contract.tensors.size());
@@ -2405,7 +2408,8 @@ std::expected<ComponentGraph, std::string> BuildComponent(
       masks.push_back({.cells = KeyOf(contract.tensors.at(m.tensor), cells[m.tensor]),
                        .window = m.window,
                        .ahead = m.ahead,
-                       .exact = in.def->exact_masks});
+                       .exact = in.def->exact_masks,
+                       .chunked = m.chunked});
     }
   }
   ctx.DeclareMasks(masks);

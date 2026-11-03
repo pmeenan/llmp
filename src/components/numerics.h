@@ -73,12 +73,12 @@ inline constexpr std::array kNvfp4Encoding{Encoding::kNvfp4};
 // Block-quantized weight encodings whose product consumes a block32 Q8 input.
 // Capability checks retain the individual implementation's narrower limits.
 inline constexpr std::array kBlockWeightEncodings{
-    Encoding::kQ1_0,  Encoding::kQ2_0,    Encoding::kQ4_0,   Encoding::kQ4_1,  Encoding::kQ5_0,
-    Encoding::kQ5_1,  Encoding::kQ8_0,    Encoding::kQ8_1,   Encoding::kQ2_K,  Encoding::kQ3_K,
-    Encoding::kQ4_K,  Encoding::kQ5_K,    Encoding::kQ6_K,   Encoding::kQ8_K,  Encoding::kIQ1_S,
-    Encoding::kIQ1_M, Encoding::kIQ2_XXS, Encoding::kIQ2_XS, Encoding::kIQ2_S, Encoding::kIQ3_XXS,
-    Encoding::kIQ3_S, Encoding::kIQ4_NL,  Encoding::kIQ4_XS, Encoding::kTQ1_0, Encoding::kTQ2_0,
-    Encoding::kMxfp4};
+    Encoding::kQ1_0,   Encoding::kQ2_0,    Encoding::kPq2_0,  Encoding::kQ4_0,  Encoding::kQ4_1,
+    Encoding::kQ5_0,   Encoding::kQ5_1,    Encoding::kQ8_0,   Encoding::kQ8_1,  Encoding::kQ2_K,
+    Encoding::kQ3_K,   Encoding::kQ4_K,    Encoding::kQ5_K,   Encoding::kQ6_K,  Encoding::kQ8_K,
+    Encoding::kIQ1_S,  Encoding::kIQ1_M,   Encoding::kIQ2_XXS, Encoding::kIQ2_XS,
+    Encoding::kIQ2_S,  Encoding::kIQ3_XXS, Encoding::kIQ3_S,  Encoding::kIQ4_NL,
+    Encoding::kIQ4_XS, Encoding::kTQ1_0,   Encoding::kTQ2_0,  Encoding::kMxfp4};
 }  // namespace numerics
 }  // namespace llmp::components
 

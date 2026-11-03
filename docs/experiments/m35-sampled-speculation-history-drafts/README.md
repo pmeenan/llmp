@@ -39,8 +39,7 @@ lines 462–506; `docs/flare-assessment.md` §3, §7):
 
 ## Prospective protocol
 
-Prospective protocol `/tmp/protocol-m35-sampled-speculation-history-drafts.md`
-(SHA-256 `ffed8fa3dfd360212c41c357203ecd3fb83ac97b8d7d908dd636a60071bb1e3a`)
+Prospective protocol (SHA-256 `ffed8fa3dfd360212c41c357203ecd3fb83ac97b8d7d908dd636a60071bb1e3a`)
 governed the implementation and test matrix.
 
 ## Verification results

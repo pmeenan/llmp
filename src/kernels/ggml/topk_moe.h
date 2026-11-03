@@ -17,10 +17,18 @@
 namespace llmp::kernels::ggml {
 class LaunchContext;
 inline constexpr std::int64_t kGemmaMoeMaxRows = std::numeric_limits<int>::max();
-// Exactly the specializations compiled by upstream topk-moe.cu.
-constexpr bool GemmaRoutingShapeFits(std::int64_t experts, std::int64_t used, std::int64_t rows) {
+// Exactly the warp-tiled expert counts compiled by upstream topk-moe.cu
+// (powers of two up to 16 warps * 32 lanes = 512, plus 9-warp and 18-warp
+// warp-aligned counts).
+constexpr bool CompiledTopkMoeExperts(std::int64_t experts) {
+  constexpr std::int64_t kWarpLanes = 32;
   return experts > 0 &&
-         (((experts & (experts - 1)) == 0 && experts <= 512) || experts == 288 || experts == 576) &&
+         (((experts & (experts - 1)) == 0 && experts <= 16 * kWarpLanes) ||
+          (experts % kWarpLanes == 0 &&
+           (experts / kWarpLanes == 9 || experts / kWarpLanes == 18)));
+}
+constexpr bool GemmaRoutingShapeFits(std::int64_t experts, std::int64_t used, std::int64_t rows) {
+  return CompiledTopkMoeExperts(experts) &&
          used > 0 && used <= experts && rows > 0 &&
          rows <= std::numeric_limits<int>::max() / experts &&
          rows <= std::numeric_limits<int>::max() - 7;  // upstream ceil(rows/8)

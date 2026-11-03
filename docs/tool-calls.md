@@ -47,25 +47,89 @@ unfinished call fails; an output-limit end drops that unfinished call. A
 required/named request fails at a natural end without a qualifying call; an
 output-limit end without one ends the reply by length (no calls, no error).
 
-Each verified native template registration supplies syntax data: optional
+Each verified template registration in `src/chat/tool_calls.cc` (`ToolCallsForTemplate`)
+supplies syntax data: optional
 outer wrappers, call delimiters, name position, argument encoding, parameter
 boundaries, wrapping-newline policy, explicit string/JSON suffixes where used,
 and the reasoning boundary. The interpreter has no family dispatch. JSON
-objects, tagged parameters and object notation are generic syntax encodings.
-Qwen, DSML and Gemma declarations come from their checked-in renderers and
-pinned templates; all native variants are covered by renderer-call round trips.
-The source-verified Llama 3.3 template hash
-`e10ca381b1ccc5cf9db52e371f3b6651576caee0a630b452e2816b2d404d4b65`
-(`nvidia/Llama-3.3-70B-Instruct-NVFP4@f792b707`) independently binds a bare
-JSON object envelope with `name` and `parameters`, even when rendering is
-interpreted. Only an object at the start of the answer (after whitespace) or
-right after a call is a candidate, as in vLLM and llama.cpp; JSON in prose is
-answer text and is not withheld. In auto mode a candidate that is not a call
-(no name or arguments, or not valid JSON) is answer text; required and named
-modes refuse it. Arguments given as a JSON string that holds an object are
-accepted. An interpreted template with unknown output syntax exposes no grammar. A
-synthetic key/value-tag grammar tests extensibility without claiming support
-for an unverified GLM template.
+objects, tagged parameters and object notation are generic syntax encodings:
+- **Bare JSON object (`JsonToolCalls`, `{"name": ..., "parameters": ...}`):**
+  `e10ca381b1ccc5cf9db52e371f3b6651576caee0a630b452e2816b2d404d4b65`
+  (`nvidia/Llama-3.3-70B-Instruct-NVFP4@f792b707`) and
+  `5816fce10444e03c2e9ee1ef8a4a1ea61ae7e69e438613f3b17b69d0426223a4`
+  (`bartowski/Llama-3.2-1B-Instruct-GGUF@067b946c`,
+  `unsloth/Llama-3.2-3B-Instruct@006f5dcd`). Only an object at the start of the
+  answer (after whitespace) or right after a call is a candidate, as in vLLM
+  and llama.cpp; JSON in prose is answer text and is not withheld. In auto mode
+  a candidate that is not a call (no name or arguments, or not valid JSON) is
+  answer text; required and named modes refuse it. Arguments given as a JSON
+  string that holds an object are accepted.
+- **Qwen XML tagged parameters (`QwenToolCalls`, `<tool_call>\n<function=NAME>\n<parameter=KEY>`):**
+  `a4aee8af…` (`Cloudflare/clef-flash@17f0b0ad`, `ggml-org/Clef-Flash-GGUF@4a192915`),
+  `575fb74f…` (`nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f54`),
+  `58933db7…` (`nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4@bee75962`),
+  `6521afc7…` (`nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB@c6cc2e8f`),
+  `853650be…` and `11ea52e1…` (`benthecarman/MiMo-V2.6-Flash-RL-exl3@5ae87b83`),
+  `182e77dd…` (`ornith-ai/Ornith-1.5-35B-A3B@10fbf86f`,
+  `ornith-ai/Ornith-1.5-35B-A3B-NVFP4@94e431d9`),
+  `e84f32a2…` (`TensorFold/Qwen3.6-35B-A3B-MLX-4bit-MTP@81169a9b`,
+  `prism-ml/Bonsai-27B-gguf@f10afb35`, `prism-ml/Ternary-Bonsai-27B-gguf@86e89f34`),
+  `f55f5293…` (`ornith-ai/Ornith-1.5-35B-A3B-GGUF@12393612`),
+  `c3cf9e34…` (`Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6`,
+  `Qwen/Qwen3.8-27B-FP8@017b9c7a`, `nvidia/Qwen3.8-27B-NVFP4@482ca0f3`,
+  `turboderp/Qwen3.8-27B-exl3@86b95530`, `turboderp/Qwen3.8-Flash-Next-exl3@69e33439`,
+  `Cloudflare/clef@2f3de3dd`, `ggml-org/Qwen3.8-27B-GGUF@71bc7b62`,
+  `prism-ml/Ternary-Bonsai-2-27B-gguf@b072e1d3`),
+  `12827f24…` (`unsloth/Qwen3.8-Flash-Next-GGUF@38bb39ee`,
+  `unsloth/Qwen3.8-27B-GGUF@4ca72078`), and
+  `5a38bfa0…` (`Qwen/Qwen3-Coder-30B-A3B-Instruct@b2cff646`).
+- **Qwen JSON envelope (`QwenJsonToolCalls`, `<tool_call>\n{"name": ..., "arguments": ...}\n</tool_call>`):**
+  `45777d2e…` (`Cloudflare/clef-omni@0db1cd26`),
+  `cd8e9439…` (`blockblockblock/Qwen2.5-0.5B-Instruct-exl3-4.0bpw@7009334d`,
+  `Qwen/Qwen2.5-7B-Instruct@a09a3545`),
+  `d5495a1e…` (`Qwen/Qwen2.5-0.5B-Instruct-GGUF@9217f5db`), and
+  `a55ee1b1…` (`black-forest-labs/FLUX.2-klein-9B@92196c8e`, `Qwen/Qwen3-8B@b968826d`).
+- **DeepSeek DSML (`DsmlToolCalls`, `<｜DSML｜function_calls>\n<｜DSML｜invoke name="…">`):**
+  `7d135667…` (`Mia-AiLab/DeepSeek-V4.1-Flash-EXL3-2.9bpw@64ba41b6`),
+  `b6f8261e…` and `e643c31f…` (`unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93`), and
+  `87249207…` (`antirez/deepseek-v4-gguf@f71f23d5`).
+- **Gemma 4 (`GemmaToolCalls`, `<|tool_call>call:NAME{…}<tool_call|>`):**
+  `94899c0f…` (`nvidia/Gemma-4-31B-IT-NVFP4@4135a98a`,
+  `nvidia/Gemma-4-26B-A4B-NVFP4@a19cfe00`),
+  `2dfbfc7d…` (`turboderp/gemma-4-26B-A4B-it-exl3@d20a0b40`,
+  `turboderp/gemma-4-31b-it-exl3@37c1d76c`),
+  `845f1ee4…` (`unsloth/gemma-4-31B-it-GGUF@c1ac76e9`,
+  `unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48`, `unsloth/gemma-4-12b-it-GGUF@fc034cff`),
+  `241c50d8…` (`unsloth/gemma-4-E4B-it-GGUF@bfc15c38`,
+  `unsloth/gemma-4-E2B-it-GGUF@0314792d`),
+  `ae53464b…` (`google/gemma-4-31B-it@842da379`, `google/gemma-4-26B-A4B-it@4d7ae498`,
+  `google/gemma-4-12B-it@707f0a3b`),
+  `0a2c8073…` (`google/gemma-4-E4B-it@ee0ef602`, `google/gemma-4-E2B-it@3e22461f`),
+  `6a1015c4…` (`RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic@ed35d7ab`), and
+  `603a42db…` (`lmstudio-community/gemma-4-E4B-it-GGUF@99210a71`).
+- **GLM key/value tags (`GlmToolCalls`, `<tool_call>NAME\n<arg_key>…</arg_key><arg_value>…</arg_value></tool_call>`):**
+  `34d5ee66…` (`nvidia/GLM-5.3-Flash-NVFP4@da920bb0`,
+  `TensorFold/GLM-5.3-Flash-MLX-4bit-MTP@76add2a3`),
+  `41cff9af…` (`brandonmusic/GLM-5.3-Flash-tr3-4bpw@5ab363a8`),
+  `0c4099f3…` (`local-inference-lab/GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD@dec48abd`), and
+  `d63ad536…` (`unsloth/GLM-4.7-Flash-GGUF@0d32489e`, `zai-org/GLM-4.7-Flash@7dd20894`).
+- **Mistral (`MistralToolCalls`, `[TOOL_CALLS]NAME[ARGS]{…}`):**
+  `de56319d…` (`turboderp/Mistral-Small-4-119B-2603-exl3@2a11afcd`,
+  `mistralai/Mistral-Small-4-119B-2603-eagle@9a8ea22d`),
+  `6480e9ef…` (`nvidia/Mistral-Medium-3.5-128B-NVFP4@b8c66d20`), and
+  `a126eea7…` (`unsloth/Mistral-Small-3.2-24B-Instruct-2506@3ed8d341`).
+- **Harmony (`HarmonyToolCalls`, `<|start|>assistant<|channel|>commentary to=functions.NAME<|constrain|>json<|message|>{…}<|call|>`):**
+  `a4c9919c…` (`openai/gpt-oss-120b@b5c939de`, `turboderp/gpt-oss-120b-exl3@2afc5709`,
+  `ggml-org/gpt-oss-120b-GGUF@238abdd2`, `ggml-org/gpt-oss-20b-GGUF@ef9b12f2`).
+- **ATEM (`AtemToolCalls`, `<|tool_call_start|>call:NAME{…}<|tool_call_end|>`):**
+  `114f55eb…` (`nvidia/Muse-Glimmer-30B-NVFP4@47818374`,
+  `turboderp/Muse-Glimmer-30B-exl3@cbe266d6`) and
+  `cfc67e5f…` (`meta-models/Muse-Glimmer-30B-GGUF@70bf1b61`).
+- **Kimi (`KimiToolCalls`, `<|tool_calls_section_begin|><|tool_call_begin|>functions.NAME:0<|tool_call_argument_begin|>{…}<|tool_call_end|><|tool_calls_section_end|>`):**
+  `75e3cd76…` (`moonshotai/Kimi-Linear-48B-A3B-Instruct@e1df551a`) and
+  `39e8c195…` (`moonshotai/Kimi-K2-Instruct@fd1984e2`).
+
+An interpreted template with unknown output syntax exposes no grammar.
 
 **One grammar.** The sampler's cursor is a `ToolInterpreter` fed exactly the
 bytes the output parser receives (each token decoded by the same stream

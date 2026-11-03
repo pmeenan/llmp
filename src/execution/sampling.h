@@ -162,6 +162,10 @@ std::expected<DraftVerdict, SamplingError> VerifyDraft(std::span<const float> lo
 std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
     std::span<const float> target_logits, std::span<const float> draft_logits, std::int32_t draft,
     const SamplingParams& params, const SamplingKey& key, std::vector<SamplingCandidate>& scratch);
+std::expected<DraftVerdict, SamplingError> VerifySampledDraft(
+    std::span<const float> target_logits, std::span<const float> draft_logits, std::int32_t draft,
+    const SamplingParams& params, const SamplingKey& key, std::vector<SamplingCandidate>& scratch,
+    std::vector<SamplingCandidate>& draft_scratch);
 
 // Philox4x32-10's block for a 128-bit counter and 64-bit key.
 std::array<std::uint32_t, 4> Philox4x32(std::array<std::uint32_t, 4> counter,

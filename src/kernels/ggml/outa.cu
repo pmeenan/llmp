@@ -128,68 +128,85 @@ __global__ void OutAGenericKernel(const void* __restrict__ w_data, std::uint64_t
                                   std::uint64_t padded_rows, std::uint32_t p_dims,
                                   std::uint32_t p_offset, float p_base, float p_scale,
                                   float p_extension, float corr0, float corr1, float mscale_ext) {
+  constexpr std::uint64_t kRowTile = 8;
   const std::uint64_t out_cols = o_rank * groups;
-  const std::uint64_t total_items = padded_rows * out_cols;
+  const std::uint64_t row_tiles = (padded_rows + kRowTile - 1) / kRowTile;
+  const std::uint64_t total_tiles = row_tiles * out_cols;
   const std::uint64_t warp_id =
       (static_cast<std::uint64_t>(blockIdx.x) * (blockDim.x / 32)) + (threadIdx.x / 32);
   const std::uint64_t total_warps = static_cast<std::uint64_t>(gridDim.x) * (blockDim.x / 32);
   const unsigned int lane = threadIdx.x & 31;
   const std::uint64_t heads_per_group = per / head_dim;
 
-  for (std::uint64_t idx = warp_id; idx < total_items; idx += total_warps) {
-    const std::uint64_t row = idx / out_cols;
-    const std::uint64_t out_col = idx % out_cols;
+  for (std::uint64_t tile_idx = warp_id; tile_idx < total_tiles; tile_idx += total_warps) {
+    const std::uint64_t tile_row = tile_idx / out_cols;
+    const std::uint64_t out_col = tile_idx % out_cols;
+    const std::uint64_t row_base = tile_row * kRowTile;
 
-    if (row >= rows) {
-      if (lane == 0) {
-        low[idx] = 0.0f;
+    std::uint32_t active_rows = 0;
+    std::int32_t pos_t[kRowTile]{};
+    float acc[kRowTile]{};
+    for (std::uint64_t r = 0; r < kRowTile; ++r) {
+      const std::uint64_t row = row_base + r;
+      if (row < rows) {
+        pos_t[r] = positions[row];
+        active_rows = static_cast<std::uint32_t>(r + 1);
+      } else if (row < padded_rows && lane == 0) {
+        low[row * out_cols + out_col] = 0.0f;
       }
+    }
+    if (active_rows == 0) {
       continue;
     }
 
     const std::uint64_t g = out_col / o_rank;
     const std::uint64_t col = out_col % o_rank;
     const auto* row_ptr = static_cast<const char*>(w_data) + (col * w_nb1 + g * w_nb2);
-    const std::int32_t pos_t = positions[row];
 
-    float acc = 0.0f;
     for (std::uint64_t k = lane; k < per; k += 32) {
+      const float w_val = QRowValue<kType>(row_ptr, static_cast<int>(k));
       const std::uint64_t sub_h = k / head_dim;
       const std::uint64_t hd = k % head_dim;
       const std::uint64_t h = g * heads_per_group + sub_h;
 
-      const float* head_ptr = heads + ((row * heads_count + h) * head_dim);
-      float rot_x = 0.0f;
       if (hd < p_offset) {
-        rot_x = head_ptr[hd];
+        for (std::uint32_t r = 0; r < active_rows; ++r) {
+          const float* head_ptr = heads + (((row_base + r) * heads_count + h) * head_dim);
+          acc[r] += w_val * head_ptr[hd];
+        }
       } else {
         const std::uint32_t rel = static_cast<std::uint32_t>(hd) - p_offset;
         const std::uint32_t i = rel & ~1u;
         const std::uint32_t pair_base = p_offset + i;
-        const float f0 = head_ptr[pair_base];
-        const float f1 = head_ptr[pair_base + 1];
-        const float theta_extrap =
-            static_cast<float>(pos_t) *
-            powf(p_base, -static_cast<float>(i) / static_cast<float>(p_dims));
-        const float theta_interp = p_scale * theta_extrap;
-        float theta = theta_interp;
+        const float freq = powf(p_base, -static_cast<float>(i) / static_cast<float>(p_dims));
+        float ramp = 0.0f;
         if (p_extension != 0.0f) {
           const float y = (static_cast<float>(i / 2) - corr0) / fmaxf(0.001f, corr1 - corr0);
-          const float ramp = (1.0f - fminf(1.0f, fmaxf(0.0f, y))) * p_extension;
-          theta = theta_interp * (1.0f - ramp) + theta_extrap * ramp;
+          ramp = (1.0f - fminf(1.0f, fmaxf(0.0f, y))) * p_extension;
         }
-        const float c = cosf(theta) * mscale_ext;
-        const float s = -sinf(theta) * mscale_ext;
-        rot_x = (rel & 1u) == 0 ? __fmaf_rn(c, f0, -__fmul_rn(s, f1))
-                                : __fmaf_rn(s, f0, __fmul_rn(c, f1));
+        for (std::uint32_t r = 0; r < active_rows; ++r) {
+          const float* head_ptr = heads + (((row_base + r) * heads_count + h) * head_dim);
+          const float f0 = head_ptr[pair_base];
+          const float f1 = head_ptr[pair_base + 1];
+          const float theta_extrap = static_cast<float>(pos_t[r]) * freq;
+          const float theta_interp = p_scale * theta_extrap;
+          const float theta =
+              p_extension != 0.0f ? (theta_interp * (1.0f - ramp) + theta_extrap * ramp)
+                                  : theta_interp;
+          const float c = cosf(theta) * mscale_ext;
+          const float s = -sinf(theta) * mscale_ext;
+          const float rot_x = (rel & 1u) == 0 ? __fmaf_rn(c, f0, -__fmul_rn(s, f1))
+                                              : __fmaf_rn(s, f0, __fmul_rn(c, f1));
+          acc[r] += w_val * rot_x;
+        }
       }
-      const float w_val = QRowValue<kType>(row_ptr, static_cast<int>(k));
-      acc += w_val * rot_x;
     }
 
-    acc = WarpSum(acc);
-    if (lane == 0) {
-      low[idx] = acc;
+    for (std::uint32_t r = 0; r < active_rows; ++r) {
+      const float sum = WarpSum(acc[r]);
+      if (lane == 0) {
+        low[(row_base + r) * out_cols + out_col] = sum;
+      }
     }
   }
 }
@@ -292,9 +309,10 @@ std::expected<void, KernelFailure> RunDsv4OutA(LaunchContext& launch, ggml_tenso
   const auto padded_rows = static_cast<std::uint64_t>(node->ne[1]);
 
   const std::uint64_t out_cols = o_rank * groups;
-  const std::uint64_t total_items = padded_rows * out_cols;
+  const std::uint64_t row_tiles = (padded_rows + 7) / 8;
+  const std::uint64_t total_tiles = row_tiles * out_cols;
   const unsigned blocks = static_cast<unsigned>(
-      std::clamp((total_items + 7) / 8, std::uint64_t{1}, std::uint64_t{65535}));
+      std::clamp((total_tiles + 7) / 8, std::uint64_t{1}, std::uint64_t{65535}));
 
   const auto w_type = w->type;
 

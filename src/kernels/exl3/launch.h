@@ -97,6 +97,12 @@ class LaunchContext {
   // weights, expert range or slices.
   std::expected<void, KernelFailure> MultiGemm(const MultiLinearOperands& operands,
                                                const MultiGemmPlan& plan);
+  // exl3_mgemm_kernel at `plan`, cooperatively, for routed MoE expert
+  // products (Op::kMatMulId): prepares the device pointer tables (and
+  // optional F32->F16 or token-broadcast input scratch) on this stream,
+  // then launches exl3_mgemm_kernel across all `used * tokens` pairs.
+  std::expected<void, KernelFailure> RoutedGemm(const RoutedLinearOperands& operands,
+                                                const MultiGemmPlan& plan);
   // reconstruct_kernel (grid columns / 128 × k / 16, 256 threads) or
   // reconstruct_had_kernel (columns / 128 × k / 128, 256 threads), as
   // reconstruct_slice and reconstruct_had_slice launch them.
@@ -121,9 +127,10 @@ class LaunchContext {
 
   // Blocks of the kernel that fit on the device at once.
   std::expected<int, KernelFailure> GemmCoresident(format::Codebook codebook, int bits, int shape,
-                                                   Output output);
+                                                   Output output, bool half_bit = false);
   std::expected<int, KernelFailure> MultiGemmCoresident(format::Codebook codebook, int bits,
-                                                        int shape, Output output);
+                                                        int shape, Output output,
+                                                        bool half_bit = false);
   std::expected<int, KernelFailure> GemvCoresident(format::Codebook codebook, int bits,
                                                    Output output, int m, int config);
   // Where upstream's EXL3-O profile would launch the GEMV (upstream_gemv.h),

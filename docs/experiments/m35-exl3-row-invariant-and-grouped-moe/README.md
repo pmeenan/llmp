@@ -6,7 +6,6 @@
 **Author:** llmpalooza contributors  
 **Date:** 2026-10-31  
 **Status:** Complete  
-**Prospective Protocol:** `/tmp/protocol-m35-exl3-row-invariant-and-grouped-moe.md`  
 **Protocol SHA-256:** `597c466c7beb0127e3723dace6e908fbeb38aa131881f25dd6aa606ad6ddbf80`  
 **Governing Decisions:** D-053, D-080, D-091, D-092, D-107, D-108, D-121  
 

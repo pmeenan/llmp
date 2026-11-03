@@ -10,8 +10,7 @@ concurrent work, within a starvation bound", owner 2026-10-20; `docs/decisions.m
 
 ## Prospective protocol
 
-Prospective protocol `/tmp/protocol-m35-starvation-bound.md`
-(SHA-256 `64738ca91f18137e1732321aaa0a417c0d2414a219570fce3d82efc57ce1e35c`)
+Prospective protocol (SHA-256 `64738ca91f18137e1732321aaa0a417c0d2414a219570fce3d82efc57ce1e35c`)
 governs the scope and verification criteria before running.
 
 ## Implementation details

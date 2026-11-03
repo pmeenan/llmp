@@ -41,8 +41,7 @@ runtime front door (`docs/plan.md` lines 1198–1248; `docs/client-api-baseline.
 
 ## Prospective Protocol
 
-Prospective protocol `/tmp/protocol-m35-messages-route.md`
-(SHA-256 `ea4e6615332ceab62d7181dd93f329855179d4954f9534797107fd1b807a00a9`)
+Prospective protocol (SHA-256 `ea4e6615332ceab62d7181dd93f329855179d4954f9534797107fd1b807a00a9`)
 governed the implementation and verification criteria.
 
 ## Verification

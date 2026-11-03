@@ -132,10 +132,27 @@ struct Tq2_0Blocks {
   }
 };
 
+struct Pq2_0Blocks {
+  using Mma = __half;
+  __device__ static void Load(const Operand& p, std::uint32_t row, std::uint32_t seg, Values& v) {
+    const auto* b =
+        p.data + row * p.row_bytes + static_cast<std::uint64_t>(seg / 8U) * kPq2_0BlockBytes;
+    const float d =
+        __half2float(__ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(b))));
+    const auto* qs = b + 2U + (seg % 8U) * 4U;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const std::uint32_t q = (Byte(qs + (i / 4)) >> ((i % 4) * 2)) & 3U;
+      v[i] = static_cast<float>(static_cast<std::int32_t>(q) - 1) * d;
+    }
+  }
+};
+
 constexpr DecoderKernels kQ1 = KernelsOf<Q1_0Blocks>();
 constexpr DecoderKernels kIq1 = KernelsOf<Iq1MBlocks>();
 constexpr DecoderKernels kTq1 = KernelsOf<Tq1_0Blocks>();
 constexpr DecoderKernels kTq2 = KernelsOf<Tq2_0Blocks>();
+constexpr DecoderKernels kPq2 = KernelsOf<Pq2_0Blocks>();
 
 }  // namespace
 
@@ -144,6 +161,7 @@ const DecoderKernels* Iq1Kernels(DecoderId id) {
   if (id == DecoderId::kIq1MBlocks) return &kIq1;
   if (id == DecoderId::kTq1_0Blocks) return &kTq1;
   if (id == DecoderId::kTq2_0Blocks) return &kTq2;
+  if (id == DecoderId::kPq2_0Blocks) return &kPq2;
   return nullptr;
 }
 

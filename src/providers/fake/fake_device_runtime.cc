@@ -249,6 +249,9 @@ DeviceStatus Replay(const RecordedWork& work, NativeStream stream) {
 }
 
 std::expected<void*, DeviceStatus> AllocatePinned(std::size_t bytes) {
+  if (const DeviceStatus guard = GuardBlockingDriverCall(); !guard.ok()) {
+    return std::unexpected(guard);
+  }
   {
     const std::lock_guard lock(pinned_alignment_mutex);
     if (pinned_misalignment && *pinned_misalignment == bytes) {
@@ -275,6 +278,9 @@ std::expected<void*, DeviceStatus> AllocatePinned(std::size_t bytes) {
 }
 
 void FreePinned(void* pointer) {
+  if (pointer != nullptr) {
+    (void)GuardBlockingDriverCall();
+  }
   auto after_free = TakePinnedFreeHook(pointer);
   void* backing = pointer;
   {
@@ -286,14 +292,6 @@ void FreePinned(void* pointer) {
   }
   std::free(backing);  // NOLINT(cppcoreguidelines-no-malloc)
   if (after_free) after_free();
-}
-
-DeviceStatus GuardBlockingDriverCall() {
-  if (InSubmitRegion()) {
-    RecordSubmitRegionViolation();
-    return DeviceStatus(1);
-  }
-  return DeviceStatus();
 }
 
 }  // namespace llmp::providers
