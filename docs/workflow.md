@@ -302,6 +302,17 @@ downgrade a heavy-path change to the light loop on their own.
   just before commit. Finished slices from the two streams are merged
   together and checked by that one run, then land as separate commits.
   Never run two check tiers on one tree at once.
+  *Owner direction, 2026-11-04 (checkpoint cadence; supersedes the
+  per-commit full shared set above):* a slice lands after its targeted
+  tests and the `gpu` and `models` tests of the areas it touched pass on
+  the merged tree. The full shared `-LE 'models|timing'` set runs at
+  integration checkpoints, every three to five landed slices or at the end
+  of a wave, and at milestone closeout; a checkpoint failure is bisected
+  across the commits since the last checkpoint and fixed before more land.
+  CPU-only tests run as `--shared` jobs; only `gpu`-labelled tests take an
+  exclusive `--gpu` job. Slices finishing together land as a pair checked
+  by one run over their union. Heavy-path code keeps its one adversarial
+  review; test-, docs- and tooling-only slices get a lighter check.
   *Owner override, 2026-09-29:* during the current M3 optimization run,
   keep per-slice checks on the Sparks and defer all x86 workstation checks
   until the implementations are settled at the end. Checked, reviewed

@@ -335,8 +335,11 @@ the commit gate.
     only the model tests of the areas touched; the full all-models sweep and
     the `cpu` preset build wait for milestone closeout. Use `spark` and
     `spark-b` in parallel and re-import only artifacts whose output changed.
-    The full shared set and the union of touched model areas run once, on the
-    merged tree, before commit. Never hand off broken, read any `Skipped`
+    A slice lands after its targeted tests and the `gpu`/`models` tests of
+    the touched areas pass on the merged tree; the full shared set runs at
+    integration checkpoints (every 3–5 slices or a wave's end) and at
+    milestone closeout (owner, 2026-11-04); CPU-only tests run as
+    `--shared` jobs. Never hand off broken, read any `Skipped`
     result with `-V` (RE-053), and say which checks ran where.
     docs/workflow.md ("Check cadence", "Focused optimization checks").
 11. **Product behaviour agents must not undo.** Each is an owner direction;
