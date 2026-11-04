@@ -57,17 +57,21 @@ time. Shared prompt-completion first-token publication remains open.
   inside the bounded envelope its section states, which the runtime enforces
   by refusing larger settings. These rows come from M3.5's family work, which
   is parked; they are not in M3's swap table.
-- **Spec, Importer & Component Qualified (M3.5):** The model architecture has a
+- **Spec, Importer & Component Checks (M3.5):** The model architecture has a
   declarative mapping (`src/spec/mappings/`), native artifact normalization and import
-  (`src/import/`), and its constituent layer blocks or operations are verified against
-  their scalar references (the component's own same-author reference, not an independent one) and lowered to GGML primitives in the component catalog
+  (`src/import/`), and its constituent layer blocks or operations run on the CPU
+  reference executor against the same component's own scalar reference (a
+  same-author comparison, not an independent one) and lower to GGML primitives
   (`src/components/`, `tests/unit/components_catalog_gpu_test.cc`,
-  `tests/unit/m35_format_and_kernel_qualification_test.cc`). The composite architecture
-  is not registered or qualified for end-to-end production serving in `llmp-runtime`.
-- **Importer & Decode Kernel Qualified (M3.5):** Quantization container normalization
-  and dequantization/decode kernel primitives (e.g. AWQ, GPTQ, compressed-tensors) are
-  verified at the import and kernel level, but the composite architecture is not served
-  end-to-end.
+  `tests/unit/m35_format_and_kernel_qualification_test.cc`, suite
+  `M35KernelInternalConsistencyTest`). That is the `import-only` rung: no
+  independent engine has been compared on real weights, and the composite
+  architecture is not registered for end-to-end serving in `llmp-runtime`.
+- **Importer & Decode Checks (M3.5):** Quantization container normalization and
+  dequantization/decode primitives are compared with the upstream dequantizers
+  on real archived tensors where the archive and the importer allow it
+  ([formats compared](#decode-formats-compared-with-upstream-dequantizers));
+  the composite architecture is not served end-to-end.
 - **Harness-only:** runs only in a benchmark harness under `benchmarks/`.
 - **Fixture:** a small M2 test model, harness-only, never served.
 
@@ -89,6 +93,28 @@ each judged against its current implementation by the matched 1% gate
 ([engine-components.md](engine-components.md#migration-and-its-gate)); all
 models run on the shared `ModelRunner` (`src/engine/model_runner.h`) and
 `SlotLifecycle` (`src/engine/slot_lifecycle.h`).
+
+### Decode formats compared with upstream dequantizers
+
+C9 (M3.5 completion run, 2026-11-04) compares our CPU decoders with the upstream
+projects' own dequantizers on real archived tensors, through goldens made in
+pinned reference images ([reference-comparisons.md](reference-comparisons.md),
+tests in `M35RealWeightsTest`, label `models`). Bounds were registered before
+each run (`docs/experiments/m35-c9-*/golden/bounds.json`). This is decode
+evidence for a format, not a model's qualification.
+
+| Format | Upstream dequantizer | Real tensors | Result |
+| --- | --- | --- | --- |
+| GGML block types (18 of 25) | ggml `to_float` (the pinned ggml) | first tensor of each type in 12 archived GGUFs, 16-row windows | equal within 4 ULP |
+| Q5_0, Q8_1, Q8_K, IQ1_S, IQ1_M, TQ1_0, ggml Q2_0, NVFP4 | ggml `to_float` | none in the archive | synthetic full-range blocks only |
+| MXFP4, NVFP4 (GGML block layouts) | ggml `to_float` | MXFP4: gemma-4-26B MXFP4_MOE; NVFP4: none | synthetic equal; MXFP4 real equal |
+| EXL3 (mcg K=2,3,4,5,6,8; mul1 K=2,2.5,3,4,5,6) | ExLlamaV3 1.6.6 `LinearEXL3.get_weight_tensor()` | 12 linears from 8 checkpoints, 16 output features each | within F16 arithmetic (rms 4.7e-4, max/rms up to 1.6e-2; bounds 4e-3 and 2e-2) |
+| EXL3 3inst | same | none: no archived linear is 3inst | synthetic internal checks only |
+| AWQ GEMM 4-bit g128 | AutoAWQ 0.2.9 `dequantize_gemm` | llama-3.3-70b AWQ q_proj and down_proj | bit-equal (F32 arithmetic) |
+| MLX affine 4-bit and 8-bit, g64 | MLX 0.32.4 `mx.dequantize` | Qwen3.8-27B MLX down_proj; Qwen3.6-35B MLX router gate | bit-equal |
+| compressed-tensors pack-quantized (symmetric int4, g32, actorder null) | compressed-tensors 0.20.1 `PackedQuantizationCompressor.decompress` | Gemma 4 E2B QAT W4A16 q_proj and down_proj; Gemma 4 12B QAT W4A16 down_proj, 32 rows each | bit-equal (F32 arithmetic) |
+| GPTQ; compressed-tensors with actorder = group | gptqmodel 7.8.0 / compressed-tensors (in the image) | the only archived checkpoints (shuyuej GPTQ, desc_act; RedHatAI w4a16, actorder = group) carry non-static `g_idx`: the importer refuses them (asserted by test) | no comparison possible; GPTQ decode has synthetic tests only |
+| PQ2_0 | PrismML llama.cpp `prism-b12128-d7b2896` (gguf reader and `to_float`) | 5 Ternary-Bonsai-27B tensors | bit-equal |
 
 ### Workflow for adding a model
 
@@ -138,16 +164,16 @@ are recorded separately as they complete.
 | [Gemma 4 26B-A4B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_M and [31B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_XL | target, with its assistant as drafter | Served (M3.5, bounded; on the shared engine since M3.6, with the assistant): optimized recipe at context 8,192 and four slots; scalar route beyond | not verified; bounded controls only (below) |
 | [Gemma 4 assistants](#gemma-4-26b-a4b-and-31b) for 26B-A4B and 31B (Q8_0) | drafter | Served (M3.6, on the shared engine), with its target | not verified; the 31B screen's transactions byte-exact (below) |
 | [Llama 3.2 1B Instruct](#llama-32-1b-instruct) Q8_0 and Q4_K_M | target | Served (M3.5, on the shared engine) | paged-correct; decode faster than llama.cpp v0.6.0 (below) |
-| [Phi-3.5-mini-instruct](#phi-35-mini-instruct) Q8_0 | target | Spec & Importer qualified (graph builds; not yet reference-qualified or approved in approvals.cc) | not verified (LongRoPE, fused QKV, gate-up SwiGLU) |
-| [Command-R 7B](#command-r-7b) (`c4ai-command-r-v01` / `Command-R-7B`) Q8_0 | target | Spec & Importer qualified (graph builds; not yet reference-qualified or approved in approvals.cc) | not verified (LayerNorm, parallel attention+FFN, logit scale, NoPE globals) |
-| [Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q1_0 | target | Spec & Importer qualified (graph builds; not yet reference-qualified or approved in approvals.cc) | not verified (1-bit Q1_0 on Qwen3.5, with Q4_1 DSpark drafter) |
-| [Ternary-Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q2_0 & PQ2_0 | target | Spec & Importer qualified (graph builds; not yet reference-qualified or approved in approvals.cc) | not verified (2-bit `kPq2_0` on Qwen3.5, with Q4_1 DSpark drafter; rotated Hadamard Bonsai-2 variants `prism.hadamard.*` refused) |
+| [Phi-3.5-mini-instruct](#phi-35-mini-instruct) Q8_0 | target | Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc) | not verified (LongRoPE, fused QKV, gate-up SwiGLU) |
+| [Command-R 7B](#command-r-7b) (`c4ai-command-r-v01` / `Command-R-7B`) Q8_0 | target | Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc) | not verified (LayerNorm, parallel attention+FFN, logit scale, NoPE globals) |
+| [Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q1_0 | target | Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc) | not verified (1-bit Q1_0 on Qwen3.5, with Q4_1 DSpark drafter) |
+| [Ternary-Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q2_0 & PQ2_0 | target | Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc) | not verified (2-bit `kPq2_0` on Qwen3.5, with Q4_1 DSpark drafter; rotated Hadamard Bonsai-2 variants `prism.hadamard.*` refused) |
 | [Qwen3.8-27B GGUF](#qwen38-27b-gguf-q4_k_m) Q4_K_M | target | Served (M3.5, on the shared engine): context 262,144, 12 slots | resident-correct against llama.cpp v0.6.0 on the same GGUF (v1 depth bound failed: 2 hard mismatches, bound 0; passes the v2 bounds from the reference's self-variance); exact across swap paging |
 | [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (9B, 27B, 35B-A3B, Ornith-1.5-27B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, safetensors, MLX affine, and EXL3 | import-only (hybrid linear attention schedule `lllf`, 3D expert tensors) |
 | [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, NVFP4, MLX 4-bit, and EXL3 | import-only (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
 | [Kimi Linear, GLM-4.7/5.1 & Mistral Small 4](#kimi-linear-glm-47-and-mistral-small-4) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF and EXL3 | import-only (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
 | [Frontier Models (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)](#frontier-architectures-gpt-oss-mimo-2-llama-4-scout-muse-glimmer) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, MXFP4, safetensors, and EXL3 | import-only (swiglu_oai, separate output gate, expert/router bias) |
-| [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Importer & Decode Kernel Only (M3.5; reference comparison open) | import-only (4-bit/8-bit groupwise affine & symmetric, static `g_idx`) |
+| [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Importer & Decode Checks only (M3.5; model-level reference comparison open) | import-only (AWQ GEMM, MLX affine and static compressed-tensors pack-quantized decode match AutoAWQ, MLX and compressed-tensors on real tensors; the archived GPTQ and actorder = group compressed-tensors checkpoints carry non-static `g_idx` and are refused by the importer) |
 | [Drafter Pipeline Families](#drafter-pipeline-families) (`EAGLE-3`, `DFlash2`, `LiLiCorr`, MTP, Assistants) | drafter | EAGLE-3 drafter mapping (`src/spec/mappings/drafters.{h,cc}`) that composes onto a gpt-oss target, but every import still refuses (YaRN `truncate: false`; no joined-tap feature input); DFlash2 and LiLiCorr refused (math not implemented); no reference comparison or serving yet | not qualified |
 | [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) (`EmbeddingGemma-2`) | encoder / composition | Not implemented: no encoder component or mapping; chat media parts refuse with `400` (`C8` open) | none (the earlier fragment graphs were removed in slice 0g) |
 | [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (`Clef`, `Clef-flash`, `Clef-omni`) | decision target | Not served: `/v1/systemone` refuses with `400`; the `JointSchemaHead` IR graph is a test oracle (`tests/support/clef_head_oracle.{h,cc}`) on the CPU reference executor (`C8` open) | head oracle only: matches upstream PyTorch `JointSchemaHead` on the three real heads (`tools/reference/clef_head_golden.py`); no backbone hidden states, no component, no serving |
@@ -184,8 +210,8 @@ DSpark, and the bounded Gemma models). The M3.5 LLM breadth families above (e.g.
 Nemotron-H, Kimi Linear, GLM-4.7, MiMo-2, Frontier Models, AWQ/GPTQ) and
 Ming-Image have declarative mappings in `src/spec/mappings/`, artifact
 normalization in `src/import/`, and isolated component execution / GGML lowering
-verified in unit tests (`components_catalog_gpu_test.cc`,
-`m35_format_and_kernel_qualification_test.cc`), while the media/decision/drafter/embedding
+checked in unit tests that compare each component with its own scalar reference (`components_catalog_gpu_test.cc`,
+`m35_format_and_kernel_qualification_test.cc`: internal consistency, not an independent reference), while the media/decision/drafter/embedding
 breadth families (`EAGLE-3`, `DFlash2`, `LiLiCorr`, `Clef`, `MiniMax-H3`, `LTX-2.5`,
 `Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`, `EmbeddingGemma-2`) have no production code: their routes refuse with `400`, and `Server::Make` registers no runner for them (`C8` open). An EAGLE-3 drafter mapping lives in `src/spec/mappings/drafters.{h,cc}` (DFlash2 and LiLiCorr are refused: their math is not implemented; the drafter helpers in `tests/support/drafter_pipeline.*` are config and header inspection and plain CPU helpers, with no PyTorch golden); the Clef head survives only as a test oracle checked against upstream PyTorch (`tests/support/clef_head_oracle.{h,cc}`):
 
@@ -1352,7 +1378,7 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
 - **Checkpoint:** `bartowski/Phi-3.5-mini-instruct-GGUF@6d70da17`,
   `Phi-3.5-mini-instruct-Q8_0.gguf` (4,061,643,840 bytes).
 - **Tokenizer:** Llama 2 32K SentencePiece from GGUF.
-- **Status (`Spec & Importer qualified (graph builds; not yet reference-qualified or approved in approvals.cc)`):** Tested through `import::ReadGguf` -> `import::Normalize` ->
+- **Status (`Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc)`):** Tested through `import::ReadGguf` -> `import::Normalize` ->
   `components::ValidateSpec` -> `components::StageLayout` -> `components::BuildStep`; real-weight
   reference output comparisons and `approvals.cc` admission remain open
   ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)). Real
@@ -1367,7 +1393,7 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
 - **Checkpoint:** `bartowski/c4ai-command-r7b-12-2024-GGUF@bfc7a934`,
   `c4ai-command-r7b-12-2024-Q8_0.gguf` (8,007,178,816 bytes).
 - **Tokenizer:** Cohere2 BPE (256,000 vocab).
-- **Status (`Spec & Importer qualified (graph builds; not yet reference-qualified or approved in approvals.cc)`):** Tested through `import::ReadGguf` -> `import::Normalize` ->
+- **Status (`Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc)`):** Tested through `import::ReadGguf` -> `import::Normalize` ->
   `components::ValidateSpec` -> `components::StageLayout` -> `components::BuildStep`; real-weight
   reference output comparisons and `approvals.cc` admission remain open
   ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)).
@@ -1380,11 +1406,11 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
 - **Checkpoints:**
   - `prism-ml/Bonsai-27B-gguf@f10afb35`, `Bonsai-27B-Q1_0.gguf` (1-bit `Q1_0`,
     128 values per 18-byte block) and drafter `Bonsai-27B-dspark-Q4_1.gguf` (`dspark`).
-  - `prism-ml/Ternary-Bonsai-27B-gguf@86e89f34`, `Ternary-Bonsai-27B-Q2_0.gguf` (type 42 disambiguated to `kPq2_0`) and `Ternary-Bonsai-27B-PQ2_0.gguf` (type 142 `kPq2_0`, unrotated, no `prism.hadamard.*` metadata)
+  - `prism-ml/Ternary-Bonsai-27B-gguf@86e89f34`, `Ternary-Bonsai-27B-Q2_0.gguf` (the file's type-42 tensors hold PQ2_0 blocks, not ggml's Q2_0 layout, and the importer reads them as `kPq2_0`; no archived file holds a real ggml Q2_0 tensor) and `Ternary-Bonsai-27B-PQ2_0.gguf` (type 142 `kPq2_0`, unrotated, no `prism.hadamard.*` metadata)
     (2-bit `kPq2_0`, 128 values per 34-byte block: 2 bytes leading FP16 scale + 32 bytes
     sequential 2-bit codes `(q - 1) * d`) and drafter `Ternary-Bonsai-27B-dspark-Q4_1.gguf` (`dspark`).
-- **Status (`Spec & Importer qualified (graph builds; not yet reference-qualified or approved in approvals.cc)`):** `Bonsai-27B-Q1_0`, `Ternary-Bonsai-27B-Q2_0`, and `Ternary-Bonsai-27B-PQ2_0` pass
-  `ReadGguf`, `Normalize`, `ValidateSpec`, `StageLayout`, and `BuildStep` (not yet reference-qualified or approved in `approvals.cc`)
+- **Status (`Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc)`):** `Bonsai-27B-Q1_0`, `Ternary-Bonsai-27B-Q2_0`, and `Ternary-Bonsai-27B-PQ2_0` pass
+  `ReadGguf`, `Normalize`, `ValidateSpec`, `StageLayout`, and `BuildStep` (no reference comparison yet; not approved in `approvals.cc`)
   ([details](experiments/m35-legacy-and-bonsai-qualification/README.md)).
 - **Refused Rotated Variants:** Rotated Hadamard Bonsai-2 checkpoints carrying `prism.hadamard.*`
   metadata (`Ternary-Bonsai-2-27B-PQ2_0.gguf`, `Ternary-Bonsai-2-27B-PTQ1_0.gguf`) require

@@ -38,23 +38,25 @@ In `src/kernels/reference/decode_exl3.cc`:
 The whole-engine qualification suite is implemented in `tests/unit/m35_format_and_kernel_qualification_test.cc` and registered as `m35_qualification_test` in `tests/unit/CMakeLists.txt`:
 
 ### Part A: Format Coverage Matrix Qualification
-1. `M35FormatQualificationTest.Group1GgufQuantFormatsCoveringSet`:
+> Corrected 2026-11-04 (C9): the suites below compare with ggml's `to_float` (Group 1, MXFP4/NVFP4 GGML layouts) or with formulas written by the same author (the rest); the kernel operations are internal-consistency checks, not independent references. Real-tensor comparisons with ExLlamaV3, AutoAWQ, MLX and PrismML's llama.cpp are in `M35RealWeightsTest` (goldens `docs/experiments/m35-c9-*`). Test names below are the current ones.
+
+1. `M35FormatQualificationTest.Group1GgufQuantFormatsCoveringSet` (full-range random blocks against ggml `to_float`):
    - Validates all 21 GGUF encodings at shape `256 x 4`.
    - Asserts `CanDecodeOnCpu` is true and `DecodeLinearToF32` succeeds with zero NaNs/Infs.
    - Validates planner capability queries at `rows = 1` and `rows = 64` for architectures `sm_121` and `sm_86`.
 2. `M35FormatQualificationTest.Group1DynamicMultiLayerMixQualification`:
    - Builds and executes a multi-layer sequence chaining `Q6_K -> Q4_K -> IQ3_XXS -> IQ2_XXS`.
    - Validates IR graph verification and CPU reference execution.
-3. `M35FormatQualificationTest.Group2BlockScaledMicrofloatingFormats`:
+3. `M35FormatQualificationTest.Group2BlockScaledFormatsMatchGgmlAndSpecFormulas`:
    - Qualifies MXFP4 (`kGgmlBlocks`, `kSplit`, `kScaleAtoms`), NVFP4 (`kGgmlNvfp4Blocks`, `kSplit`, `kScaleAtoms`, `kRowInterleaved`, and CSF-decoded scales), MXFP8 (`kSplit`, `kScaleAtoms`), and FP8_E4M3 (per-tensor, per-channel, and `[128, 128]` block-scales).
-4. `M35FormatQualificationTest.Group3AwqGptqAndCompressedTensorsFormats`:
+4. `M35FormatQualificationTest.Group3AffineSplitDecodeMatchesAffineFormula` (same-author formula):
    - Qualifies U4 and U8 affine (`kPackedRow` and `kPackedAwq`) with scales + biases.
-5. `M35FormatQualificationTest.Group4MlxAffineFormats`:
+5. `M35FormatQualificationTest.Group4MlxAffineDecodeMatchesAffineFormula` (same-author formula):
    - Qualifies MLX U4 and U8 affine across group sizes `32`, `64`, and `128` with scales + biases.
-6. `M35FormatQualificationTest.Group5Exl3TrellisFormats`:
+6. `M35FormatQualificationTest.Group5Exl3TrellisDecodeInternalConsistency` (internal consistency only):
    - Qualifies integer rates `1..8` across codebooks `3inst`, `mcg`, `mul1`, half-bit rates `2.5`, `3.5`, `4.5` (`mul1`), and mixed-width MoE.
 
-### Part B: New-Family Kernel & Primitive Fallback Qualification
+### Part B: New-Family Kernel & Primitive Fallback checks (`M35KernelInternalConsistencyTest`)
 Covers all 14 M3.5 operations:
 1. `Operation1AttentionMla`: Multi-Latent Attention with latent KV compression, optional Q LoRA rank, split `k_b`/`v_b`, and direct query.
 2. `Operation2AttentionKda`: Kimi-Linear delta rule recurrent linear attention.
@@ -71,7 +73,7 @@ Covers all 14 M3.5 operations:
 13. `Operation13LayerNormCentered`: Centered LayerNorm with learnable weight and bias (`norm = "layer"`).
 14. `Operation14ParallelAttentionAndFfnBlock`: Parallel attention and FFN residual block.
 
-Each operation passes `ir::VerifyGraph`, `ir::Decompose`, CPU reference execution with finite outputs matching component reference within tolerance, and GGML lowering (`LowerStep`) confirming valid primitive fallback (`D-053`).
+Each operation passes `ir::VerifyGraph`, `ir::Decompose`, CPU reference execution with finite outputs matching the same component's scalar reference within tolerance (same-author), and GGML lowering (`LowerStep`) confirming valid primitive fallback (`D-053`).
 
 ---
 

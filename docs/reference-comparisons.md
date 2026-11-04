@@ -79,6 +79,32 @@ file was written before its run.
 | `llmp-exl3-reference:20261103` | `sha256:31246ea7c9a84dde43af18e58864c1a560a68baf25f8f4ef6acde6d1c9e2345a` | `nvcr.io/nvidia/pytorch@sha256:2140e699…` | ExLlamaV3 v1.6.6 (`bd1f5191`, source archive `sha256:20e6670c…`), its extension compiled for sm_121 at build, no ARM patch (upstream guards its x86 code since #393); marisa-trie 1.4.1, llguidance 1.8.0 | Qwen2.5-0.5B-Instruct EXL3 4.0bpw, the same 980 target IDs: PPL 51.997, against 52.101 for the F16 checkpoint in transformers (a different quantization, so for information only; [summary](../tools/reference/images/exl3/smoke.json)) |
 | `llmp-tts-reference:20261103` | `sha256:5ee17aa5009907e14c9d982b739622c6360ae2117790a86d2d3b0b9b25a42437` | `nvcr.io/nvidia/pytorch@sha256:2140e699…` | qwen-tts 0.1.1 with transformers 4.57.3 and accelerate 1.12.0; kokoro 0.9.4, misaki[en] 0.9.4, spaCy 3.8.9 with `en_core_web_sm` 3.8.0 (`sha256:1932429d…`); torchaudio 2.11.1; Breeze-TTS inference code `daa6cb2e` (archive `sha256:f5b739da…`); `pip check` reports only the base's own complaint | One sentence each: Kokoro-82M 3.25 s, Qwen3-TTS-12Hz-0.6B-CustomVoice 3.04 s, Breeze-TTS-2 3.04 s at 24 kHz, every sample finite ([summary](../tools/reference/images/tts/smoke.json)); a smoke, not a golden. Breeze upstream pins torch 2.9.1; this image runs it on torch 2.13 |
 
+Two derived images were added by C9 (2026-11-04), built on `spark-b` by
+`images/build.py` (jobs `c9-img-quant2`, `c9-img-prism2`) from the same NGC base
+and held only by `spark-b` (checked 2026-11-04; to use them on `spark`, copy with
+`docker save | docker load` and check the ID against `images/images.json`). The
+quant image's `requirements.txt` leaves `dill` and `datasets` unpinned; the
+receipt records what resolved (`dill==0.4.1`, `datasets==5.0.0`), and a rebuild
+should pin those first. Licenses of the reference code they run (none of it is
+vendored in this repository): AutoAWQ MIT, GPTQModel Apache-2.0, MLX MIT,
+compressed-tensors Apache-2.0, PrismML's llama.cpp fork MIT (the ggml authors'
+notice), each read from the image:
+
+| Image | Image ID | Pinned contents | Used by |
+| --- | --- | --- | --- |
+| `llmp-quant-reference:20261104` | `sha256:a050e69a09926eb03dde70e10684a599d442b032a0cec401950a18f4d36095ef` | transformers 5.22.1, MLX `mlx[cpu]` 0.32.4, compressed-tensors 0.20.1, safetensors 0.8.0; AutoAWQ 0.2.9 and GPTQModel 7.8.0 from their source archives (sha256 `f3397687…`, `cf08b96b…`) at `/opt/quant`, imported by path, never installed; [receipt](../tools/reference/images/quant/receipt.json) | [`quant_decode_golden.py`](../tools/reference/quant_decode_golden.py) (AWQ against AutoAWQ's `dequantize_gemm`, MLX affine against `mx.dequantize`); [`ct_decode_golden.py`](../tools/reference/ct_decode_golden.py) (compressed-tensors pack-quantized against `PackedQuantizationCompressor.decompress`) |
+| `llmp-prism-reference:20261104` | `sha256:597d52ac1c18e6f7f6ea10e39d6ab46e97f5fa1da96f444e7cf19f8ab4b7fac0` | PrismML-Eng/llama.cpp tag `prism-b12128-d7b2896`, commit `d7b28968306207fd176e7ff10796ccb6be607865` (archive sha256 `bae7bf2c…`), GGML built CPU-only; `prism_dequant` (gguf reader and type-traits `to_float`); [receipt](../tools/reference/images/prism/receipt.json) | [`pq2_decode_golden.py`](../tools/reference/pq2_decode_golden.py) |
+
+The existing `llmp-exl3-reference:20261103` runs
+[`exl3_decode_golden.py`](../tools/reference/exl3_decode_golden.py): ExLlamaV3's
+`LinearEXL3.get_weight_tensor()` on 12 real linears (every codebook and bitrate
+the archive holds). The four goldens live in
+`docs/experiments/m35-c9-{exl3,affine,ct,pq2}-decode/golden/` with their
+pre-registered `bounds.json` (the generation job's first step printed the bounds
+files' SHA-256: affine `5e693b8f…`, exl3 `570c8a5c…`, pq2 `817f2e1a…`, ct
+`9aac3a77…`); tests:
+`M35RealWeightsTest` in `tests/unit/m35_format_and_kernel_qualification_test.cc`.
+
 `images/build.py` records the full resolved package sets.
 
 The images are built on `spark` and were copied to `spark-b` (one

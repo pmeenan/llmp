@@ -1,0 +1,49 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "config.json",
+     "sha256": "aa3ba82096a857e8b9a157df21a50df15a67e889a84b7580a4eb4f2b86c28d78",
+     "size": 6183
+    },
+    {
+     "path": "model.safetensors",
+     "sha256": "60b6e3989502969d8ae04185d72ecbbc7db63978d5af747a493d53895aa6bfa3",
+     "size": 10264229896
+    }
+   ],
+   "repo": "google/gemma-4-12B-it-qat-w4a16-ct",
+   "revision": "1d2c2d7f2466070e69d6fb3fd5ce9a7d75f2f6ee"
+  },
+  {
+   "files": [
+    {
+     "path": "config.json",
+     "sha256": "d1b2018bd9bd9459ce40b2998c0e32ab7df693053520cfbcdcf47a93cd4410d7",
+     "size": 22202
+    },
+    {
+     "path": "model.safetensors",
+     "sha256": "93177bfc1b53823f2e01c7cebc3b94f65d189e373a647d086112f614ba448ab9",
+     "size": 8316306646
+    }
+   ],
+   "repo": "google/gemma-4-E2B-it-qat-w4a16-ct",
+   "revision": "971342c08f607aa7779983f6b5289778b5d271a7"
+  }
+ ],
+ "command": "tools/reference/ct_decode_golden.sh OUT_DIR /mnt/llm/checkpoints/hf",
+ "date": "2026-11-04T09:25:28Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/ct_decode_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-quant-reference:20261104@sha256:a050e69a09926eb03dde70e10684a599d442b032a0cec401950a18f4d36095ef",
+ "outputs": {
+  "ct_decode.json": {
+   "bytes": 4553,
+   "sha256": "3cd4286149be86b401002fa42a4c49a838701668df03f56c91d45c4637638be8"
+  }
+ },
+ "source_pin": "compressed-tensors 0.20.1; torch 2.13.0a0+9186a08b2c.nv26.07"
+}

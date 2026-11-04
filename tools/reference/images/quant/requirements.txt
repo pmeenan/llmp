@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+transformers==5.22.1
+accelerate==1.15.0
+safetensors==0.8.0
+mlx[cpu]==0.32.4
+compressed-tensors==0.20.1
+pypcre==0.6.4
+tokenicer==0.0.14
+logbar==0.4.15
+device-smi==0.5.7
+threadpoolctl==3.7.0
+defuser==0.0.29
+dill
+datasets

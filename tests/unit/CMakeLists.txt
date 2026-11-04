@@ -1748,6 +1748,8 @@ target_link_libraries(m35_qualification_test PRIVATE
   llmp_import
   llmp_spec
   llmp_ir
+  llmp_json
+  llmp_test_golden
   llmp_base)
 if(LLMP_CUDA)
   target_compile_definitions(m35_qualification_test PRIVATE LLMP_HAS_CUDA_KERNEL_MODULES=1)
@@ -1755,9 +1757,13 @@ if(LLMP_CUDA)
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(m35_qualification_test PRIVATE llmp_decode_kernels llmp_exl3_kernels)
   llmp_cublas_runpath(m35_qualification_test)
+  # The PQ2_0 GPU test reads a real Ternary-Bonsai tensor from the model archive: `models`.
   gtest_discover_tests(m35_qualification_test DISCOVERY_MODE PRE_TEST TEST_PREFIX gpu.
-                       TEST_FILTER "*GpuTest.*" PROPERTIES LABELS "gpu\;gpu-discrete"
+                       TEST_FILTER "*GpuTest.*" PROPERTIES LABELS "gpu\;gpu-discrete\;models"
                        RESOURCE_LOCK gpu)
 endif()
-llmp_gtest(m35_qualification_test TEST_PREFIX unit. TEST_FILTER "-*GpuTest.*"
-             PROPERTIES LABELS unit)
+llmp_gtest(m35_qualification_test TEST_PREFIX unit.
+           TEST_FILTER "-*GpuTest.*:*RealWeightsTest.*" PROPERTIES LABELS unit)
+# Archived GGUF tensors against ggml's own decoder: needs the model archive (`models`).
+gtest_discover_tests(m35_qualification_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
+                     TEST_FILTER "*RealWeightsTest.*" PROPERTIES LABELS "unit\;models")

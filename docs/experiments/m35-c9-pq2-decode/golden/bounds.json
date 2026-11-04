@@ -1,0 +1,10 @@
+{
+ "format": "llmp-c9-decode-bounds/1",
+ "registered": "2026-11-04, before the first run of the generator or the comparison",
+ "comparison": "our DecodeRows of PQ2_0 (and the type-42 blocks of Ternary-Bonsai-27B-Q2_0.gguf) against PrismML llama.cpp prism-b12128-d7b2896's gguf reader and type-traits to_float on the same real tensors",
+ "reasoning": "ternary blocks are (q - 1) * d with d an F16 scale: both sides compute one F32 multiply per element, so the results must be bit-equal",
+ "per_case": {
+  "max_abs_diff_over_rms_ref": 0.0,
+  "rms_diff_over_rms_ref": 0.0
+ }
+}

@@ -14,6 +14,12 @@
  "tts": {"tag": "llmp-tts-reference:20261103",
          "image_id": "sha256:5ee17aa5009907e14c9d982b739622c6360ae2117790a86d2d3b0b9b25a42437",
          "source_pin": "qwen-tts==0.1.1, kokoro==0.9.4, misaki==0.9.4, breeze-tts daa6cb2efe5471f09369229f322d20bb956cb3c3"},
+ "quant": {"tag": "llmp-quant-reference:20261104",
+           "image_id": "sha256:a050e69a09926eb03dde70e10684a599d442b032a0cec401950a18f4d36095ef",
+           "source_pin": "autoawq 0.2.9 (sdist f3397687), gptqmodel 7.8.0 (sdist cf08b96b), mlx[cpu] 0.32.4, compressed-tensors 0.20.1, transformers 5.22.1"},
+ "prism": {"tag": "llmp-prism-reference:20261104",
+           "image_id": "sha256:597d52ac1c18e6f7f6ea10e39d6ab46e97f5fa1da96f444e7cf19f8ab4b7fac0",
+           "source_pin": "PrismML-Eng/llama.cpp prism-b12128-d7b2896 d7b28968306207fd176e7ff10796ccb6be607865 (CPU GGML + prism_dequant)"},
  "allowed_images": [
   {"image": "nvcr.io/nvidia/pytorch@sha256:2140e699b3beaf7f96a0081fd9c9406bc3832b435cdb60dfa2d261f7d2f34a1c",
    "reason": "NGC PyTorch 26.07 base of the hf image; the Clef decision-head generator runs it directly (tools/reference/clef_head_golden.sh)"}

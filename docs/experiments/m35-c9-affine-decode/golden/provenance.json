@@ -1,0 +1,50 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "model-00001-of-00004.safetensors",
+     "sha256": "09f3e6ecb0b7af6e6a38bc8169a134c821b0924c2679b2bb8f4426ad38d032b8",
+     "size": 5288196018
+    }
+   ],
+   "repo": "TensorFold/Qwen3.6-35B-A3B-MLX-4bit-MTP",
+   "revision": "81169a9bc511a27c1b4eedb77a2cd98ced431847"
+  },
+  {
+   "files": [
+    {
+     "path": "model-00001-of-00003.safetensors",
+     "sha256": "6cc1508e96fb5d0865dfd5753a79f4ec60651bf3e2a82844a7e8ae9c60528c0d",
+     "size": 5343268662
+    }
+   ],
+   "repo": "TensorFold/Qwen3.8-27B-MLX-4bit",
+   "revision": "70ae7fac63274ff2eac54152031433374cb80f2f"
+  },
+  {
+   "files": [
+    {
+     "path": "model-00001-of-00009.safetensors",
+     "sha256": "a41869ade591c1ee5eb60ab4ab5b67b1a8914c0d63be3c8cd4893a6e11d6b0ea",
+     "size": 4969219128
+    }
+   ],
+   "repo": "casperhansen/llama-3.3-70b-instruct-awq",
+   "revision": "64d255621f40b42adaf6d1f32a47e1d4534c0f14"
+  }
+ ],
+ "command": "tools/reference/quant_decode_golden.sh OUT_DIR /mnt/llm/checkpoints/hf",
+ "date": "2026-11-04T09:25:24Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/quant_decode_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-quant-reference:20261104@sha256:a050e69a09926eb03dde70e10684a599d442b032a0cec401950a18f4d36095ef",
+ "outputs": {
+  "affine_decode.json": {
+   "bytes": 5902,
+   "sha256": "e244e9c6a38e82a0fe93592148f284c20fb6158c1e10fc8f3c8fbed61a04be07"
+  }
+ },
+ "source_pin": "autoawq 0.2.9 (sdist sha256 f3397687118c7d23c769de0de05ff1dca8950a2644acbe1b6eb1399c691fe7ee); mlx 0.32.4; torch 2.13.0a0+9186a08b2c.nv26.07"
+}

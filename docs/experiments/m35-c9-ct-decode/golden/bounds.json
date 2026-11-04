@@ -1,0 +1,10 @@
+{
+ "format": "llmp-c9-decode-bounds/1",
+ "registered": "2026-11-04 (C9 review), before the first run of the generator or the comparison",
+ "comparison": "our import route (AffineUnpack on the source bytes) plus DecodeRows against compressed-tensors 0.20.1 PackedQuantizationCompressor.decompress on the same real pack-quantized (symmetric int4, group 32, actorder null) modules, BF16 scales widened to F32 so the upstream dequantize computes (q - 8) * s in F32",
+ "reasoning": "a small signed integer times an exactly widened BF16 scale is exact in F32 on both sides; any difference is a packing order, offset or group-indexing bug",
+ "per_case": {
+  "max_abs_diff_over_rms_ref": 1e-5,
+  "rms_diff_over_rms_ref": 1e-6
+ }
+}

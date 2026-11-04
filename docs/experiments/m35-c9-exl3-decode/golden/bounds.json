@@ -1,0 +1,10 @@
+{
+ "format": "llmp-c9-decode-bounds/1",
+ "registered": "2026-11-04, before the first run of the generator or the comparison",
+ "comparison": "our CPU DecodeRows (F64 transforms, one F32 rounding) against exllamav3 LinearEXL3.get_weight_tensor() (F16 reconstruction, F16 Hadamard butterflies), 128 output features of one real linear per (codebook, K)",
+ "reasoning": "upstream rounds the reconstruction and the two Hadamard passes to F16 (about 2^-11 relative per step, 14 butterfly stages); the bound allows that arithmetic and nothing like a layout or codebook difference, which moves values by O(1) of the row scale",
+ "per_case": {
+  "max_abs_diff_over_rms_ref": 0.02,
+  "rms_diff_over_rms_ref": 0.004
+ }
+}

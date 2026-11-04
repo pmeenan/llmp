@@ -1,0 +1,10 @@
+{
+ "format": "llmp-c9-decode-bounds/1",
+ "registered": "2026-11-04, before the first run of the generator or the comparison",
+ "comparison": "our import route (AffineUnpack on the source bytes) plus DecodeRows against AutoAWQ dequantize_gemm and mlx.core.dequantize on the same real tensors, scales widened to F32 so both sides compute (q - z) * s or q * s + b in F32",
+ "reasoning": "both sides evaluate the same affine expression on the same exact inputs in F32; any difference beyond float rounding of that expression is a code order or zero-point bug",
+ "per_case": {
+  "max_abs_diff_over_rms_ref": 1e-5,
+  "rms_diff_over_rms_ref": 1e-6
+ }
+}

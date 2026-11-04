@@ -1,0 +1,28 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "Ternary-Bonsai-27B-PQ2_0.gguf",
+     "sha256": "e4781999f1997ef97ce0c58d05750835acc999d18d83ee6489ba7ac7b14cb5f6",
+     "size": 7165121600
+    }
+   ],
+   "repo": "prism-ml/Ternary-Bonsai-27B-gguf",
+   "revision": "86e89f34c93201c3dfd5e5880fedb0022fc7e34d"
+  }
+ ],
+ "command": "tools/reference/pq2_decode_golden.sh OUT_DIR /mnt/llm/checkpoints/hf",
+ "date": "2026-11-04T09:25:30Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/pq2_decode_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-prism-reference:20261104@sha256:597d52ac1c18e6f7f6ea10e39d6ab46e97f5fa1da96f444e7cf19f8ab4b7fac0",
+ "outputs": {
+  "pq2_decode.json": {
+   "bytes": 7085,
+   "sha256": "1ce97b89dc3cc04018ada697a4d2bc6be141eaf424857e9b2adedd409e617058"
+  }
+ },
+ "source_pin": "PrismML-Eng/llama.cpp prism-b12128-d7b2896 d7b28968306207fd176e7ff10796ccb6be607865 (archive sha256 bae7bf2c...)"
+}

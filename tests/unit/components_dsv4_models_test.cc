@@ -19,6 +19,10 @@
 // These build the steps, they do not run them (the reference executor
 // binds whole weights: tens of GB a target); DeepSeek V4's numerical gate
 // is the lowering's on the GPU against today's runner (slice G4b).
+// The one test that executes (the confidence head on real weight prefixes,
+// CPU reference executor) compares three same-author readings of one
+// formula and says so in its name; none of these tests compares anything
+// with an independent DeepSeek V4 or DSpark implementation.
 
 #include <gtest/gtest.h>
 
@@ -42,7 +46,6 @@
 #include "components/component.h"
 #include "components/step.h"
 #include "dsv4_fixture.h"
-#include "execution/confidence_budget.h"
 #include "execution/sampling.h"
 #include "families/dsv4.h"
 #include "format/layout.h"
@@ -278,7 +281,16 @@ std::vector<std::byte> ReadResourcePrefix(const fs::path& root, const ar::Artifa
   return out;
 }
 
-TEST(ComponentsDsv4Models, DsparkConfidenceHeadExecutesOnRealWeightsAndMatchesReference) {
+// DSpark's `head.linear` (markov + confidence) on the real drafter and target weights: the IR graph
+// run on the CPU reference executor, the component's scalar `HeadReference`, and the head formula
+// written out below are three readings by the same author of one design. This test therefore
+// checks that the graph's wiring, the weight bindings and the tensor decode of the real
+// [4352, 1] BF16 `conf_proj` agree with the author's formula. It is NOT an independent reference
+// (no upstream DSpark implementation was run), executes nothing on the GPU and measures no
+// calibration (`ConfidenceCalibration` on real rollouts is the confidence slice's work).
+// The confidence metrics and the admission/verify-row choice have their own unit tests
+// (confidence_budget_test).
+TEST(ComponentsDsv4Models, DsparkConfidenceHeadGraphMatchesSameAuthorFormulaOnRealWeights) {
   const auto& mapping = sp::mappings::Dsv4Mapping();
   const auto& drafter_mapping = sp::mappings::DsparkMapping();
   auto target = Open("deepseek", mapping);
@@ -378,19 +390,13 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadExecutesOnRealWeightsAndMatchesRe
   ASSERT_EQ(markov_w2.size(), kMarkovRank * kVocabSlice);
   ASSERT_EQ(target_output_w.size(), kWidth * kVocabSlice);
 
-  // Build and execute the actual `head.linear` (markov=true, confidence=true) component
-  // IR graph via `kernels::reference::Executor` and `HeadReference` on the decoded real
-  // weight prefix rows (`output.weight`, `markov_w1.weight`, `markov_w2.weight`,
-  // `conf_proj.weight`), and check `AdmitDraftsByConfidence`'s monotone threshold on
-  // its confidences (the head's calibration on the device, against the target's
-  // verdicts, is docs/experiments/m35-dspark-confidence-budget's and
-  // dsv4_engine_serving_gpu_test's):
-  // - `target_logits` is computed strictly from `target_output_w * h_target` (never reading
-  //   `conf_proj` or the drafter's confidence score).
-  // - `draft_logits` and `row_confs[r]` are computed by the exact `head.linear` Markov +
-  //   confidence head formula (`c_i = 1 / (1 + exp(-dot(conf_proj, [h_draft; markov_w1[prev]])))`,
-  //   with no synthetic RMSNorm, logit-margin, or step-index terms) and verified against
-  //   both `HeadReference` and `kernels::reference::Executor` on the `head.linear` IR graph.
+  // Build and execute the `head.linear` (markov=true, confidence=true) component IR graph via
+  // `kernels::reference::Executor` and `HeadReference` on the decoded real weight prefix rows
+  // (`output.weight`, `markov_w1.weight`, `markov_w2.weight`, `conf_proj.weight`), and compare
+  // both with the head formula written out in this test (same author):
+  //   draft_logits = output_w * h_draft + markov_w2 * markov_w1[prev]
+  //   conf_i = sigmoid(dot(conf_proj, [h_draft; markov_w1[prev]])).
+  // It also checks AdmitDraftsByConfidence's monotone threshold on those confidences.
   std::vector<sp::Param> head_params{
       {.name = "confidence", .value = sp::ParamValue(true)},
       {.name = "gather", .value = sp::ParamValue(false)},

@@ -1,21 +1,36 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Whole-engine format and new-family kernel qualification suite (D-053, D-085, D-108,
-// docs/plan.md lines 1987-2003, Spike 60: m35-kernels-and-format-matrix-qualification).
+// Format decode checks and new-family component checks for M3.5 (D-053, D-085, D-108).
 //
-// Part A: Whole-engine 5-group format coverage matrix qualification:
-//   1. GGUF K-quants, I-quants, legacy and dynamic mixes (all 21 encodings + multi-layer mix);
-//   2. Block-scaled micro-floating formats (MXFP4, NVFP4 [including CSF scales and atoms], MXFP8,
-//   FP8_E4M3);
-//   3. AWQ, GPTQ and compressed-tensors (U4, U8 affine packed, symmetric with static g_idx);
-//   4. MLX affine (U4, U8 with group sizes 32, 64, 128);
-//   5. EXL3 trellis (3inst, mcg, mul1 across integer rates K=1..8, compiled GPU kMul1 half-bit
-//   rates 1.5, 2.5, 3.5, CPU reference decode for 2.5, 3.5, 4.5, and mixed-width MoE).
+// What each suite is evidence of (see docs/model-support.md; nothing here is a model's
+// qualification, which needs the Q-gate against an independent engine on real weights):
 //
-// Part B: New-family kernel & primitive fallback qualification for M3.5 ops:
-//   MLA, KDA, Mamba2, LatentMoE, NoPE, unweighted QK-norm, value_scale, relu2,
-//   swiglu_oai, separate_output_gate, expert_bias, LongRoPE, LayerNorm, parallel_block.
+//   M35FormatQualificationTest
+//     Group1: every GGML-block encoding's CPU decoder against ggml's OWN to_float
+//       (upstream code linked from the pinned source) on full-range random blocks (finite scales);
+//       Q1_0/Q2_0 are PrismML types that the pinned ggml also carries; PQ2_0 is not in ggml and is
+//       checked here against a same-author formula (real tensors against PrismML's fork in
+//       M35RealWeightsTest).
+//     Group2: MXFP4 / NVFP4 GGML-block layouts against ggml's to_float, and every layout against
+//     the
+//       OCP MX / NVFP4 spec formulas written in the test (same author, so a spec reading check).
+//     Group3/Group4: the affine decoder against the affine formula written in the test (same
+//       author; real AWQ/MLX/compressed-tensors tensors are compared in M35RealWeightsTest).
+//     Group5: EXL3 decode internal consistency only (sign-flip symmetry; executor matmul against
+//       our own decode); real tensors against ExLlamaV3 are in M35RealWeightsTest.
+//   M35RealWeightsTest (label `models`): archived tensors decoded by our CPU decoder (and, for
+//       safetensors affine formats, the import's AffineUnpack route) against upstream decoders:
+//       ggml's to_float for GGUF; goldens from ExLlamaV3, AutoAWQ, MLX, compressed-tensors and
+//       PrismML's llama.cpp fork (tools/reference/*_decode_golden.py).
+//   M35KernelInternalConsistencyTest: component graphs run on the CPU reference executor against
+//       the same component's scalar reference, then planned and lowered. Internal consistency of
+//       one author's two implementations; not an independent reference.
+//   M35SyntheticFp64ConsistencyTest: synthetic-weight model steps against FP64 formulas written
+//       in the test by the same author (see Part C).
+//   M35KernelConstraintTest: shape-predicate unit checks.
+//   M35GpuTest (labels gpu, models): the PQ2_0 GPU kernels against our CPU decoder on a real
+//       Ternary-Bonsai tensor.
 
 #include <gtest/gtest.h>
 
@@ -28,13 +43,17 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "components/component.h"
@@ -47,6 +66,8 @@
 #include "ggml.h"
 #include "import/checkpoint.h"
 #include "import/normalize.h"
+#include "import/reader.h"
+#include "import/readers/exl3.h"
 #include "import/readers/gguf.h"
 #include "import/route.h"
 #include "ir/builder.h"
@@ -61,6 +82,8 @@
 #include "kernels/decode/products.h"
 #include "kernels/exl3/implementations.h"
 #endif
+#include "base/json.h"
+#include "base/sha256.h"
 #include "kernels/ggml/capabilities.h"
 #include "kernels/ggml/fattn_owner_common.h"
 #include "kernels/ggml/llmp_ops.h"
@@ -76,6 +99,7 @@
 #include "planner/step_shape.h"
 #include "spec/mapping.h"
 #include "spec/spec.h"
+#include "support/golden.h"
 
 namespace llmp {
 namespace {
@@ -100,10 +124,25 @@ ex::Registry QualificationRegistry() {
   return ex::Registry::Create(std::move(impls)).value();
 }
 
+// Candidate checks that need the CUDA kernel modules are counted when this build lacks them, and
+// the test then ends as SKIPPED (visible with -V), never silently passing (RE-053).
+std::size_t g_candidate_checks_unavailable = 0;
+
+void SkipIfCandidateChecksUnavailable() {
+  const std::size_t n = std::exchange(g_candidate_checks_unavailable, 0);
+  if (n != 0) {
+    GTEST_SKIP() << n << " matmul-candidate checks need the CUDA kernel modules, absent from this "
+                 << "build; the decode checks above ran";
+  }
+}
+
 void ExpectMatMulCandidates(const ex::Registry& registry, const TensorFormat& f,
                             bool require_cuda_module = false) {
 #if !defined(LLMP_HAS_CUDA_KERNEL_MODULES)
-  if (require_cuda_module) return;
+  if (require_cuda_module) {
+    ++g_candidate_checks_unavailable;
+    return;
+  }
 #else
   (void)require_cuda_module;
 #endif
@@ -155,6 +194,60 @@ std::vector<std::byte> SafeBytes(std::size_t n, std::uint8_t salt = 1) {
   return out;
 }
 
+// Full-range random bytes (every bit pattern of a code field), seeded.
+std::vector<std::byte> RandomBytes(std::size_t n, std::uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::vector<std::byte> out(n);
+  for (auto& b : out) b = static_cast<std::byte>(rng() & 0xFFU);
+  return out;
+}
+
+// Full-range random bytes with the NaN encodings of E4M3 (S.1111.111) replaced.
+std::vector<std::byte> RandomE4m3Bytes(std::size_t n, std::uint32_t seed) {
+  auto out = RandomBytes(n, seed);
+  for (auto& b : out) {
+    if ((static_cast<std::uint8_t>(b) & 0x7FU) == 0x7FU) b = static_cast<std::byte>(0x3F);
+  }
+  return out;
+}
+
+// Random block-scale bytes that are never a NaN encoding and keep decoded values finite: E8M0
+// exponents 2^-27..2^27, or UE4M3 bytes 1..126 (never 0x7F).
+std::vector<std::byte> RandomScaleBytes(std::size_t n, std::uint32_t seed, bool e8m0) {
+  std::mt19937 rng(seed);
+  std::vector<std::byte> out(n);
+  for (auto& b : out) {
+    std::uint8_t v = static_cast<std::uint8_t>(1U + (rng() % 126U));  // exponent well inside range
+    if (e8m0) v = static_cast<std::uint8_t>(100U + (rng() % 55U));    // 2^-27 .. 2^27
+    b = static_cast<std::byte>(v);
+  }
+  return out;
+}
+
+// Full-range random GGML blocks whose upstream ggml decode is finite and small: each block is
+// redrawn until ggml's own to_float gives only finite values below 1e6.
+std::vector<std::byte> RandomGgmlBlocks(const format::EncodingInfo& info, std::size_t blocks,
+                                        std::uint32_t seed) {
+  const auto* traits = ggml_get_type_traits(static_cast<ggml_type>(info.ggml->type));
+  std::vector<std::byte> out(blocks * info.ggml->block_bytes);
+  std::vector<float> scratch(info.ggml->block_elements);
+  std::mt19937 rng(seed);
+  for (std::size_t b = 0; b < blocks; ++b) {
+    std::byte* block = out.data() + b * info.ggml->block_bytes;
+    for (int attempt = 0; attempt < 100000; ++attempt) {
+      for (std::uint32_t i = 0; i < info.ggml->block_bytes; ++i) {
+        block[i] = static_cast<std::byte>(rng() & 0xFFU);
+      }
+      traits->to_float(block, scratch.data(), static_cast<std::int64_t>(scratch.size()));
+      bool ok = true;
+      for (float v : scratch) ok = ok && std::isfinite(v) && std::fabs(v) < 1e6F;
+      if (ok) break;
+      EXPECT_LT(attempt, 99999) << "no finite block found for " << info.name;
+    }
+  }
+  return out;
+}
+
 std::vector<float> MatVecProduct(const std::vector<float>& w, std::span<const float> x,
                                  std::uint64_t k, std::uint64_t n) {
   std::vector<float> y(n, 0.0f);
@@ -200,14 +293,28 @@ TEST(M35FormatQualificationTest, Group1GgufQuantFormatsCoveringSet) {
     ASSERT_TRUE(extents.has_value());
     ASSERT_EQ(extents->size(), 1U);
 
-    auto data = SafeBytes((*extents)[0].bytes, static_cast<std::uint8_t>(enc));
+    // GGML encodings: full-range random blocks, redrawn until upstream ggml's decode is finite.
+    // PQ2_0 (not in ggml): every byte value is valid, so full-range random bytes.
+    auto data = info.ggml.has_value()
+                    ? RandomGgmlBlocks(info, (*extents)[0].bytes / info.ggml->block_bytes,
+                                       100U + static_cast<std::uint32_t>(enc))
+                    : RandomBytes((*extents)[0].bytes, 100U + static_cast<std::uint32_t>(enc));
+    if (!info.ggml.has_value()) {
+      // PQ2_0: a finite F16 scale at the head of each 34-byte block.
+      for (std::size_t blk = 0; blk < data.size() / 34U; ++blk) {
+        const std::uint16_t d = ref::F32ToF16(0.01F + 0.25F * static_cast<float>(blk % 16U));
+        std::memcpy(data.data() + blk * 34U, &d, 2);
+      }
+    }
     ref::PartView view{.role = PartRole::kData, .bytes = data};
 
     auto decoded = ref::DecodeLinearToF32(f, std::span(&view, 1));
     ASSERT_TRUE(decoded.has_value()) << ref::DecodeErrorName(decoded.error());
     ASSERT_EQ(decoded->size(), kK * kN);
 
-    // Compare element-by-element against upstream ggml to_float or independent PQ2_0 formula
+    // Compare element-by-element against upstream ggml's own to_float. PQ2_0 is not in ggml: it is
+    // compared with a same-author formula from the PrismML layout here; real tensors are compared
+    // with PrismML's fork in M35RealWeightsTest.Pq2DecodeMatchesPrismFork.
     std::vector<float> expected(kK * kN, 0.0f);
     if (info.ggml.has_value()) {
       const auto* traits = ggml_get_type_traits(static_cast<ggml_type>(info.ggml->type));
@@ -239,7 +346,7 @@ TEST(M35FormatQualificationTest, Group1GgufQuantFormatsCoveringSet) {
     }
     EXPECT_TRUE(has_nonzero) << "All zeros in decoded " << info.name;
 
-    // Compare MatVecProduct against independent FP64 dot product on expected[]
+    // Compare MatVecProduct against an FP64 dot product on expected[]
     auto y_ref = MatVecProduct(*decoded, x, kK, kN);
     auto y_expected = MatVecProduct(expected, x, kK, kN);
     for (std::size_t r = 0; r < kN; ++r) {
@@ -250,6 +357,7 @@ TEST(M35FormatQualificationTest, Group1GgufQuantFormatsCoveringSet) {
     static const ex::Registry registry = QualificationRegistry();
     ExpectMatMulCandidates(registry, f, /*require_cuda_module=*/enc == Encoding::kPq2_0);
   }
+  SkipIfCandidateChecksUnavailable();
 }
 
 TEST(M35FormatQualificationTest, Group1DynamicMultiLayerMixQualification) {
@@ -314,7 +422,7 @@ TEST(M35FormatQualificationTest, Group1DynamicMultiLayerMixQualification) {
   ASSERT_TRUE(out_vals.has_value());
   ASSERT_EQ(out_vals->size(), kDim);
 
-  // Compute independent reference 4-layer chain via upstream ggml dequantizers + FP64 matvec
+  // Reference 4-layer chain: upstream ggml dequantizers + FP64 matvec
   std::vector<float> cur_vec = in_values;
   for (std::size_t i = 0; i < kMixEncodings.size(); ++i) {
     const auto& info = format::Info(kMixEncodings[i]);
@@ -330,7 +438,7 @@ TEST(M35FormatQualificationTest, Group1DynamicMultiLayerMixQualification) {
   }
 }
 
-TEST(M35FormatQualificationTest, Group2BlockScaledMicrofloatingFormats) {
+TEST(M35FormatQualificationTest, Group2BlockScaledFormatsMatchGgmlAndSpecFormulas) {
   constexpr std::uint64_t kK = 256;
   constexpr std::uint64_t kN = 4;
   const ex::Registry registry = QualificationRegistry();
@@ -370,10 +478,26 @@ TEST(M35FormatQualificationTest, Group2BlockScaledMicrofloatingFormats) {
     ExpectMatMulCandidates(registry, f1);
     auto parts1 = format::PartsOf(f1);
     ASSERT_TRUE(parts1.has_value());
-    auto data1 = SafeBytes((*parts1)[0].bytes, 10);
+    // Full-range codes; each block's E8M0 scale byte (offset 0 of 17) is never the NaN encoding.
+    auto data1 = RandomBytes((*parts1)[0].bytes, 10);
+    {
+      const auto scales = RandomScaleBytes(data1.size() / 17U, 15, /*e8m0=*/true);
+      for (std::size_t b = 0; b < scales.size(); ++b) data1[b * 17U] = scales[b];
+    }
     ref::PartView v1{.role = PartRole::kData, .bytes = data1};
     auto dec1 = ref::DecodeLinearToF32(f1, std::span(&v1, 1));
     ASSERT_TRUE(dec1.has_value());
+    {
+      // Upstream: ggml's own MXFP4 dequantizer on the same bytes.
+      const auto* traits = ggml_get_type_traits(static_cast<ggml_type>(39));  // GGML_TYPE_MXFP4
+      ASSERT_NE(traits, nullptr);
+      ASSERT_NE(traits->to_float, nullptr);
+      std::vector<float> upstream(kK * kN);
+      traits->to_float(data1.data(), upstream.data(), static_cast<std::int64_t>(kK * kN));
+      for (std::size_t i = 0; i < upstream.size(); ++i) {
+        EXPECT_FLOAT_EQ((*dec1)[i], upstream[i]) << "MXFP4 vs ggml, idx=" << i;
+      }
+    }
     for (std::uint64_t r = 0; r < kN; ++r) {
       const auto* row_ptr = data1.data() + r * (kK / 32U * 17U);
       for (std::uint64_t j = 0; j < kK; ++j) {
@@ -394,8 +518,8 @@ TEST(M35FormatQualificationTest, Group2BlockScaledMicrofloatingFormats) {
     ExpectMatMulCandidates(registry, f2, true);
     auto parts2 = format::PartsOf(f2);
     ASSERT_TRUE(parts2.has_value());
-    auto codes2 = SafeBytes((*parts2)[0].bytes, 11);
-    auto scales2 = SafeBytes((*parts2)[1].bytes, 12);
+    auto codes2 = RandomBytes((*parts2)[0].bytes, 11);
+    auto scales2 = RandomScaleBytes((*parts2)[1].bytes, 12, true);
     std::array<ref::PartView, 2> v2 = {
         ref::PartView{.role = PartRole::kCodes, .bytes = codes2},
         ref::PartView{.role = PartRole::kBlockScales, .bytes = scales2},
@@ -419,8 +543,8 @@ TEST(M35FormatQualificationTest, Group2BlockScaledMicrofloatingFormats) {
     ExpectMatMulCandidates(registry, f3, true);
     auto parts3 = format::PartsOf(f3);
     ASSERT_TRUE(parts3.has_value());
-    auto codes3 = SafeBytes((*parts3)[0].bytes, 13);
-    auto scales3 = SafeBytes((*parts3)[1].bytes, 14);
+    auto codes3 = RandomBytes((*parts3)[0].bytes, 13);
+    auto scales3 = RandomScaleBytes((*parts3)[1].bytes, 14, true);
     std::array<ref::PartView, 2> v3 = {
         ref::PartView{.role = PartRole::kCodes, .bytes = codes3},
         ref::PartView{.role = PartRole::kBlockScales, .bytes = scales3},
@@ -448,10 +572,28 @@ TEST(M35FormatQualificationTest, Group2BlockScaledMicrofloatingFormats) {
     ExpectMatMulCandidates(registry, fnv1, true);
     auto parts1 = format::PartsOf(fnv1);
     ASSERT_TRUE(parts1.has_value());
-    auto data1 = SafeBytes((*parts1)[0].bytes, 20);
+    // Full-range codes; each 36-byte block's four UE4M3 scales (offsets 0..3) are never NaN.
+    auto data1 = RandomBytes((*parts1)[0].bytes, 20);
+    {
+      const auto scales = RandomScaleBytes((data1.size() / 36U) * 4U, 25, /*e8m0=*/false);
+      for (std::size_t b = 0; b < data1.size() / 36U; ++b) {
+        for (std::size_t k = 0; k < 4U; ++k) data1[b * 36U + k] = scales[b * 4U + k];
+      }
+    }
     ref::PartView v1{.role = PartRole::kData, .bytes = data1};
     auto dec1 = ref::DecodeLinearToF32(fnv1, std::span(&v1, 1));
     ASSERT_TRUE(dec1.has_value());
+    {
+      // Upstream: ggml's own NVFP4 dequantizer on the same bytes.
+      const auto* traits = ggml_get_type_traits(static_cast<ggml_type>(40));  // GGML_TYPE_NVFP4
+      ASSERT_NE(traits, nullptr);
+      ASSERT_NE(traits->to_float, nullptr);
+      std::vector<float> upstream(kK * kN);
+      traits->to_float(data1.data(), upstream.data(), static_cast<std::int64_t>(kK * kN));
+      for (std::size_t i = 0; i < upstream.size(); ++i) {
+        EXPECT_FLOAT_EQ((*dec1)[i], upstream[i]) << "NVFP4 vs ggml, idx=" << i;
+      }
+    }
     for (std::uint64_t r = 0; r < kN; ++r) {
       const auto* row_ptr = data1.data() + r * (kK / 64U * 36U);
       for (std::uint64_t j = 0; j < kK; ++j) {
@@ -473,8 +615,8 @@ TEST(M35FormatQualificationTest, Group2BlockScaledMicrofloatingFormats) {
     ExpectMatMulCandidates(registry, fnv2, true);
     auto parts2 = format::PartsOf(fnv2);
     ASSERT_TRUE(parts2.has_value());
-    auto codes2 = SafeBytes((*parts2)[0].bytes, 21);
-    auto scales2 = SafeBytes((*parts2)[1].bytes, 22);
+    auto codes2 = RandomBytes((*parts2)[0].bytes, 21);
+    auto scales2 = RandomScaleBytes((*parts2)[1].bytes, 22, false);
     std::array<ref::PartView, 2> v2 = {
         ref::PartView{.role = PartRole::kCodes, .bytes = codes2},
         ref::PartView{.role = PartRole::kBlockScales, .bytes = scales2},
@@ -498,8 +640,8 @@ TEST(M35FormatQualificationTest, Group2BlockScaledMicrofloatingFormats) {
     ExpectMatMulCandidates(registry, fnv3, true);
     auto parts3 = format::PartsOf(fnv3);
     ASSERT_TRUE(parts3.has_value());
-    auto codes3 = SafeBytes((*parts3)[0].bytes, 23);
-    auto scales3 = SafeBytes((*parts3)[1].bytes, 24);
+    auto codes3 = RandomBytes((*parts3)[0].bytes, 23);
+    auto scales3 = RandomScaleBytes((*parts3)[1].bytes, 24, false);
     std::array<ref::PartView, 2> v3 = {
         ref::PartView{.role = PartRole::kCodes, .bytes = codes3},
         ref::PartView{.role = PartRole::kBlockScales, .bytes = scales3},
@@ -524,7 +666,17 @@ TEST(M35FormatQualificationTest, Group2BlockScaledMicrofloatingFormats) {
     ExpectMatMulCandidates(registry, fnv4, true);
     auto parts4 = format::PartsOf(fnv4);
     ASSERT_TRUE(parts4.has_value());
-    auto data4 = SafeBytes((*parts4)[0].bytes, 23);
+    auto data4 = RandomBytes((*parts4)[0].bytes, 26);
+    {
+      // Row layout: K/2 code bytes, then K/16 UE4M3 scale bytes (never NaN).
+      const std::size_t stride = (kK / 2U) + (kK / 16U);
+      const auto scales = RandomScaleBytes(kN * (kK / 16U), 27, /*e8m0=*/false);
+      for (std::size_t row = 0; row < kN; ++row) {
+        for (std::size_t k = 0; k < kK / 16U; ++k) {
+          data4[row * stride + (kK / 2U) + k] = scales[row * (kK / 16U) + k];
+        }
+      }
+    }
     ref::PartView v4{.role = PartRole::kData, .bytes = data4};
     auto dec4 = ref::DecodeLinearToF32(fnv4, std::span(&v4, 1));
     ASSERT_TRUE(dec4.has_value());
@@ -555,8 +707,8 @@ TEST(M35FormatQualificationTest, Group2BlockScaledMicrofloatingFormats) {
     ExpectMatMulCandidates(registry, fmx8, true);
     auto parts = format::PartsOf(fmx8);
     ASSERT_TRUE(parts.has_value());
-    auto codes = SafeBytes((*parts)[0].bytes, 31);
-    auto scales = SafeBytes((*parts)[1].bytes, 32);
+    auto codes = RandomE4m3Bytes((*parts)[0].bytes, 31);
+    auto scales = RandomScaleBytes((*parts)[1].bytes, 32, true);
     std::array<ref::PartView, 2> v = {
         ref::PartView{.role = PartRole::kCodes, .bytes = codes},
         ref::PartView{.role = PartRole::kBlockScales, .bytes = scales},
@@ -582,7 +734,7 @@ TEST(M35FormatQualificationTest, Group2BlockScaledMicrofloatingFormats) {
     auto parts = format::PartsOf(ffp8);
     ASSERT_TRUE(parts.has_value());
     ASSERT_EQ(parts->size(), 1U);
-    auto data = SafeBytes((*parts)[0].bytes, 41);
+    auto data = RandomE4m3Bytes((*parts)[0].bytes, 41);
     ref::PartView v{.role = PartRole::kData, .bytes = data};
     auto dec = ref::DecodeLinearToF32(ffp8, std::span(&v, 1));
     ASSERT_TRUE(dec.has_value());
@@ -600,8 +752,8 @@ TEST(M35FormatQualificationTest, Group2BlockScaledMicrofloatingFormats) {
     auto parts_ts = format::PartsOf(fnv_ts);
     ASSERT_TRUE(parts_ts.has_value());
     ASSERT_EQ(parts_ts->size(), 3U);
-    auto codes_ts = SafeBytes((*parts_ts)[0].bytes, 42);
-    auto scales_ts = SafeBytes((*parts_ts)[1].bytes, 43);
+    auto codes_ts = RandomBytes((*parts_ts)[0].bytes, 42);
+    auto scales_ts = RandomScaleBytes((*parts_ts)[1].bytes, 43, false);
     float t_scale = 1.25f;
     auto t_scale_bytes = std::as_bytes(std::span(&t_scale, 1));
     std::array<ref::PartView, 3> v_ts = {
@@ -630,7 +782,7 @@ TEST(M35FormatQualificationTest, Group2BlockScaledMicrofloatingFormats) {
     ExpectMatMulCandidates(registry, fscaled, true);
     auto parts_sc = format::PartsOf(fscaled);
     ASSERT_TRUE(parts_sc.has_value());
-    auto codes_sc = SafeBytes((*parts_sc)[0].bytes, 44);
+    auto codes_sc = RandomE4m3Bytes((*parts_sc)[0].bytes, 44);
     std::vector<float> scales_sc = {0.5f, 0.25f};
     std::array<ref::PartView, 2> v_sc = {
         ref::PartView{.role = PartRole::kCodes, .bytes = codes_sc},
@@ -646,9 +798,10 @@ TEST(M35FormatQualificationTest, Group2BlockScaledMicrofloatingFormats) {
       }
     }
   }
+  SkipIfCandidateChecksUnavailable();
 }
 
-TEST(M35FormatQualificationTest, Group3AwqGptqAndCompressedTensorsFormats) {
+TEST(M35FormatQualificationTest, Group3AffineSplitDecodeMatchesAffineFormula) {
   constexpr std::uint64_t kK = 256;
   constexpr std::uint64_t kN = 4;
   const ex::Registry registry = QualificationRegistry();
@@ -670,7 +823,7 @@ TEST(M35FormatQualificationTest, Group3AwqGptqAndCompressedTensorsFormats) {
     ASSERT_TRUE(extents.has_value());
     ASSERT_EQ(extents->size(), 3U);  // codes, block scales, biases
 
-    auto codes = SafeBytes((*extents)[0].bytes, 50 + bits);
+    auto codes = RandomBytes((*extents)[0].bytes, 50U + bits);
     const std::uint16_t s_f16 = ref::F32ToF16(0.5f);
     const std::uint16_t b_f16 = ref::F32ToF16(0.1f);
     std::vector<std::uint16_t> scales(kK / 128 * kN, s_f16);
@@ -698,9 +851,10 @@ TEST(M35FormatQualificationTest, Group3AwqGptqAndCompressedTensorsFormats) {
       }
     }
   }
+  SkipIfCandidateChecksUnavailable();
 }
 
-TEST(M35FormatQualificationTest, Group4MlxAffineFormats) {
+TEST(M35FormatQualificationTest, Group4MlxAffineDecodeMatchesAffineFormula) {
   constexpr std::uint64_t kK = 256;
   constexpr std::uint64_t kN = 4;
   const ex::Registry registry = QualificationRegistry();
@@ -722,7 +876,7 @@ TEST(M35FormatQualificationTest, Group4MlxAffineFormats) {
       auto extents = format::PartsOf(f);
       ASSERT_TRUE(extents.has_value());
 
-      auto codes = SafeBytes((*extents)[0].bytes, 60 + bits);
+      auto codes = RandomBytes((*extents)[0].bytes, 60U + bits);
       const std::size_t num_groups = (kK / group) * kN;
       const std::uint16_t s_bf16 = ref::F32ToBf16(0.25f);
       const std::uint16_t b_bf16 = ref::F32ToBf16(0.05f);
@@ -752,9 +906,10 @@ TEST(M35FormatQualificationTest, Group4MlxAffineFormats) {
       }
     }
   }
+  SkipIfCandidateChecksUnavailable();
 }
 
-TEST(M35FormatQualificationTest, Group5Exl3TrellisFormats) {
+TEST(M35FormatQualificationTest, Group5Exl3TrellisDecodeInternalConsistency) {
   constexpr std::uint64_t kK = 256;
   constexpr std::uint64_t kN = 256;
   const ex::Registry registry = QualificationRegistry();
@@ -842,7 +997,7 @@ TEST(M35FormatQualificationTest, Group5Exl3TrellisFormats) {
       const std::size_t expected_parts = (cb == format::Codebook::k3Inst) ? 3U : 4U;
       ASSERT_EQ(extents->size(), expected_parts);
 
-      auto codes = SafeBytes((*extents)[0].bytes, 70 + bits);
+      auto codes = RandomBytes((*extents)[0].bytes, 70U + bits);
       VerifyExl3AgainstSignFlipAndMatMul(f, codes, expected_parts);
     }
   }
@@ -863,7 +1018,7 @@ TEST(M35FormatQualificationTest, Group5Exl3TrellisFormats) {
     auto extents = format::PartsOf(f);
     ASSERT_TRUE(extents.has_value());
 
-    auto codes = SafeBytes((*extents)[0].bytes, 80 + int_bits);
+    auto codes = RandomBytes((*extents)[0].bytes, 80U + int_bits);
     VerifyExl3AgainstSignFlipAndMatMul(f, codes, 4U);
   }
 
@@ -887,6 +1042,7 @@ TEST(M35FormatQualificationTest, Group5Exl3TrellisFormats) {
     EXPECT_FALSE(format::Validate(bad_codebook).has_value());
     EXPECT_FALSE(ref::CanDecodeOnCpu(bad_codebook));
   }
+  SkipIfCandidateChecksUnavailable();
 }
 
 // -----------------------------------------------------------------------------
@@ -1215,7 +1371,7 @@ void QualifyComponentExecution(const cp::Instance& in, std::span<const TensorFor
   }
 }
 
-TEST(M35KernelQualificationTest, Operation1AttentionMla) {
+TEST(M35KernelInternalConsistencyTest, Operation1AttentionMla) {
   constexpr std::uint64_t kHeads = 4;
   constexpr std::uint64_t kQLoraRank = 16;
   constexpr std::uint64_t kKvLoraRank = 16;
@@ -1267,7 +1423,7 @@ TEST(M35KernelQualificationTest, Operation1AttentionMla) {
   QualifyComponentExecution(*direct, dir_formats, cells, steps);
 }
 
-TEST(M35KernelQualificationTest, Operation2AttentionKda) {
+TEST(M35KernelInternalConsistencyTest, Operation2AttentionKda) {
   constexpr std::uint64_t kHeads = 2;
   constexpr std::uint64_t kHeadDim = 16;
   constexpr std::uint64_t kConv = 4;
@@ -1307,7 +1463,7 @@ TEST(M35KernelQualificationTest, Operation2AttentionKda) {
   QualifyComponentExecution(*in, formats, fixed_cells, steps);
 }
 
-TEST(M35KernelQualificationTest, Operation3AttentionMamba2) {
+TEST(M35KernelInternalConsistencyTest, Operation3AttentionMamba2) {
   constexpr std::uint64_t kHeads = 2;
   constexpr std::uint64_t kHeadDim = 16;
   constexpr std::uint64_t kStateSize = 16;
@@ -1341,8 +1497,8 @@ TEST(M35KernelQualificationTest, Operation3AttentionMamba2) {
   QualifyComponentExecution(*in, formats, fixed_cells, steps);
 
   // Also verify multi-group Mamba2 (8 heads, 2 groups) with contiguous head-to-group assignment
-  // h / (heads / groups) against an independent FP64 SSD scan oracle (and prove h % groups
-  // differs).
+  // h / (heads / groups) against an FP64 SSD scan written in this test (same author) (and prove h %
+  // groups differs).
   constexpr std::uint64_t kMultiHeads = 8;
   constexpr std::uint64_t kMultiGroups = 2;
   constexpr std::uint64_t kMultiSk = 8;
@@ -1396,7 +1552,7 @@ TEST(M35KernelQualificationTest, Operation3AttentionMamba2) {
   auto got_out = exec->Values(out[0]);
   ASSERT_TRUE(got_out.has_value());
 
-  const auto independent_ssd = [&](bool use_modulo) {
+  const auto fp64_ssd = [&](bool use_modulo) {
     std::vector<double> s(st_v.begin(), st_v.end());
     std::vector<double> y(kMultiSv * kMultiHeads * kMultiRows, 0.0);
     for (std::uint64_t r = 0; r < kMultiRows; ++r) {
@@ -1421,13 +1577,13 @@ TEST(M35KernelQualificationTest, Operation3AttentionMamba2) {
     }
     return y;
   };
-  const auto want_contiguous = independent_ssd(false);
-  const auto wrong_modulo = independent_ssd(true);
+  const auto want_contiguous = fp64_ssd(false);
+  const auto wrong_modulo = fp64_ssd(true);
   EXPECT_LE(Gap(*got_out, want_contiguous), 1e-5);
   EXPECT_GT(Gap(*got_out, wrong_modulo), 1e-2);
 }
 
-TEST(M35KernelQualificationTest, Operation4LatentMoE) {
+TEST(M35KernelInternalConsistencyTest, Operation4LatentMoE) {
   constexpr std::uint64_t kLatentDim = 32;
   constexpr std::uint64_t kExperts = 8;
   constexpr std::uint64_t kExpertHidden = 32;
@@ -1455,7 +1611,7 @@ TEST(M35KernelQualificationTest, Operation4LatentMoE) {
   QualifyComponentExecution(*in, formats, {}, steps);
 }
 
-TEST(M35KernelQualificationTest, Operation5ExpertBias) {
+TEST(M35KernelInternalConsistencyTest, Operation5ExpertBias) {
   constexpr std::uint64_t kExperts = 8;
   constexpr std::uint64_t kExpertHidden = 32;
   auto in = cp::MakeInstance(
@@ -1484,7 +1640,7 @@ TEST(M35KernelQualificationTest, Operation5ExpertBias) {
   QualifyComponentExecution(*in, formats, {}, steps);
 }
 
-TEST(M35KernelQualificationTest, Operation6Relu2Activation) {
+TEST(M35KernelInternalConsistencyTest, Operation6Relu2Activation) {
   // ffn.glu with relu2
   auto in = cp::MakeInstance(
       C("ffn.glu", {P("placement", N("pre")), P("eps", R(1e-6)), P("activation", N("relu2")),
@@ -1503,7 +1659,7 @@ TEST(M35KernelQualificationTest, Operation6Relu2Activation) {
   QualifyComponentExecution(*in, formats, {}, steps);
 }
 
-TEST(M35KernelQualificationTest, Operation7SwigluOaiActivation) {
+TEST(M35KernelInternalConsistencyTest, Operation7SwigluOaiActivation) {
   constexpr std::uint64_t kExperts = 8;
   constexpr std::uint64_t kExpertHidden = 32;
   auto in = cp::MakeInstance(
@@ -1527,7 +1683,7 @@ TEST(M35KernelQualificationTest, Operation7SwigluOaiActivation) {
   QualifyComponentExecution(*in, formats, {}, steps);
 }
 
-TEST(M35KernelQualificationTest, Operation8NoPeAttention) {
+TEST(M35KernelInternalConsistencyTest, Operation8NoPeAttention) {
   auto in = cp::MakeInstance(
       C("attention.dense",
         {P("placement", N("pre")), P("eps", R(1e-5)), P("heads", I(4)), P("kv_heads", I(2)),
@@ -1547,7 +1703,7 @@ TEST(M35KernelQualificationTest, Operation8NoPeAttention) {
   QualifyComponentExecution(*in, formats, cells, steps);
 }
 
-TEST(M35KernelQualificationTest, Operation9UnweightedQkNorm) {
+TEST(M35KernelInternalConsistencyTest, Operation9UnweightedQkNorm) {
   auto in = cp::MakeInstance(
       C("attention.dense",
         {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("kv_heads", I(2)),
@@ -1571,7 +1727,7 @@ TEST(M35KernelQualificationTest, Operation9UnweightedQkNorm) {
   QualifyComponentExecution(*in, formats, cells, steps);
 }
 
-TEST(M35KernelQualificationTest, Operation10ValueScale) {
+TEST(M35KernelInternalConsistencyTest, Operation10ValueScale) {
   auto in = cp::MakeInstance(
       C("attention.dense",
         {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("kv_heads", I(2)),
@@ -1595,7 +1751,7 @@ TEST(M35KernelQualificationTest, Operation10ValueScale) {
   QualifyComponentExecution(*in, formats, cells, steps);
 }
 
-TEST(M35KernelQualificationTest, Operation11SeparateOutputGate) {
+TEST(M35KernelInternalConsistencyTest, Operation11SeparateOutputGate) {
   auto in = cp::MakeInstance(
       C("attention.dense",
         {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(4)), P("kv_heads", I(2)),
@@ -1620,7 +1776,7 @@ TEST(M35KernelQualificationTest, Operation11SeparateOutputGate) {
   QualifyComponentExecution(*in, formats, cells, steps);
 }
 
-TEST(M35KernelQualificationTest, Operation12LongRoPE) {
+TEST(M35KernelInternalConsistencyTest, Operation12LongRoPE) {
   cp::StageFacts facts = kFacts;
   facts.context = 64;
   auto in = cp::MakeInstance(
@@ -1649,7 +1805,7 @@ TEST(M35KernelQualificationTest, Operation12LongRoPE) {
   QualifyComponentExecution(*in, formats, cells, steps);
 }
 
-TEST(M35KernelQualificationTest, Operation13LayerNormCentered) {
+TEST(M35KernelInternalConsistencyTest, Operation13LayerNormCentered) {
   // norm.rms with norm = "layer"
   auto in = cp::MakeInstance(C("norm.rms", {P("norm", N("layer")), P("eps", R(1e-5))}), kFacts,
                              Site::kFinalNorm, 0, 3);
@@ -1662,7 +1818,7 @@ TEST(M35KernelQualificationTest, Operation13LayerNormCentered) {
   QualifyComponentExecution(*in, formats, {}, steps);
 }
 
-TEST(M35KernelQualificationTest, Operation14ParallelAttentionAndFfnBlock) {
+TEST(M35KernelInternalConsistencyTest, Operation14ParallelAttentionAndFfnBlock) {
   // attention.dense with parallel = true
   auto in = cp::MakeInstance(
       C("attention.dense",
@@ -1684,9 +1840,14 @@ TEST(M35KernelQualificationTest, Operation14ParallelAttentionAndFfnBlock) {
 }
 
 // -----------------------------------------------------------------------------
-// Part C: Executed Output Comparisons Against Independent References
-// (Owner Directions 2, 3, 4: Phi-3.5, Command-R 7B, Bonsai-27B & Ternary-Bonsai,
-// Llama 4, gpt-oss safetensors/MXFP4, Nemotron-H, Muse Glimmer GGUF vs HF)
+// Part C: Synthetic-weight model steps against same-author FP64 formulas
+// (Phi-3.5, Command-R 7B, Bonsai Q1_0/PQ2_0, Llama 4, gpt-oss, Nemotron-H, Muse Glimmer).
+// These execute the synthesized spec through components::BuildStep and the CPU reference
+// executor on small synthetic weights and compare with a formula the same author wrote in the
+// test. They check the mappings' parameter choices and the graph's wiring against the author's
+// reading of each architecture. They are NOT comparisons with an independent reference
+// (llama.cpp, HF, upstream decoder) on real weights, and no docs/model-support.md row may cite
+// them as such; the Q-gate's logit dumps (tools/reference/logits.py) are that evidence.
 // -----------------------------------------------------------------------------
 
 namespace {
@@ -1839,7 +2000,7 @@ std::vector<float> RunSingleComponent(const cp::Instance& in, std::span<const Te
 
 }  // namespace
 
-TEST(M35ReferenceOutputComparisonTest, Phi35ExecutedOutputMatchesIndependentReference) {
+TEST(M35SyntheticFp64ConsistencyTest, Phi35StepMatchesSameAuthorFp64Formula) {
   // Synthesize Phi-3.5 (G3: NEOX RoPE, fused QKV, fused gate/up, LongRoPE) from GGUF source
   constexpr std::uint64_t kD = 64;
   constexpr std::uint64_t kHeads = 2;
@@ -1918,8 +2079,8 @@ TEST(M35ReferenceOutputComparisonTest, Phi35ExecutedOutputMatchesIndependentRefe
   EXPECT_EQ(st.layers[0].components[0].Find("longrope")->value, spec::ParamValue{true});
   EXPECT_EQ(st.layers[0].components[1].Find("gated")->value, spec::ParamValue{false});
 
-  // Independent FP64 reference calculation for Phi-3.5 across 2 tokens at pos=[0, 1]
-  // (max_seq_len = 2 > original_context_length = 1 -> selects rope_factors_long and attn_factor
+  // Same-author FP64 formula (not an independent reference) for Phi-3.5 across 2 tokens at pos=[0,
+  // 1] (max_seq_len = 2 > original_context_length = 1 -> selects rope_factors_long and attn_factor
   // = 1.15):
   const double mscale = 1.15;
   std::array<std::vector<float>, 2> h, q_rows, k_rows, v_rows;
@@ -1988,7 +2149,7 @@ TEST(M35ReferenceOutputComparisonTest, Phi35ExecutedOutputMatchesIndependentRefe
   }
 }
 
-TEST(M35ReferenceOutputComparisonTest, CommandR7BExecutedOutputMatchesIndependentReference) {
+TEST(M35SyntheticFp64ConsistencyTest, CommandR7BStepMatchesSameAuthorFp64Formula) {
   // Synthesize Cohere2 / Command-R 7B: centered LayerNorm, parallel attention+FFN block,
   // logit_scale
   constexpr std::uint64_t kD = 64;
@@ -2055,7 +2216,7 @@ TEST(M35ReferenceOutputComparisonTest, CommandR7BExecutedOutputMatchesIndependen
   ASSERT_TRUE(st.heads.output.has_value());
   EXPECT_EQ(st.heads.output->Find("scale")->value, spec::ParamValue{0.0625});
 
-  // Independent FP64 reference for Command-R / Cohere2:
+  // Same-author FP64 formula for Command-R / Cohere2:
   // Parallel block: shared centered LayerNorm `norm_x = LayerNormCentered(h, attn_norm)` feeds
   // BOTH attention and FFN; `h_out = h + attn_out + ffn_out`.
   std::vector<float> h(kD);
@@ -2083,9 +2244,10 @@ TEST(M35ReferenceOutputComparisonTest, CommandR7BExecutedOutputMatchesIndependen
   }
 }
 
-TEST(M35ReferenceOutputComparisonTest, BonsaiQ1AndTernaryBonsaiPq2ExecutedOutputsMatchReference) {
+TEST(M35SyntheticFp64ConsistencyTest, BonsaiQ1AndPq2StepMatchesSameAuthorFp64Formula) {
   // Execute both Bonsai Q1_0 (128 elements / 18B) and Ternary-Bonsai PQ2_0 (128 elements / 34B)
-  // through components::BuildStep + ref::Executor and compare against independent PrismML formulas
+  // through components::BuildStep + ref::Executor and compare against the same-author reading of
+  // the PrismML formulas
   constexpr std::uint64_t kD = 128;
   constexpr std::uint64_t kFfn = 128;
   constexpr std::uint64_t kVocab = 16;
@@ -2179,7 +2341,7 @@ TEST(M35ReferenceOutputComparisonTest, BonsaiQ1AndTernaryBonsaiPq2ExecutedOutput
     auto res = SynthesizeAndRunStep("llama", "gguf", values, tensors, shape, std::span(&tok, 1),
                                     raw_weights);
 
-    // Independent FP64 reference calculation using PrismML dequantized weights
+    // Same-author FP64 formula (not an independent reference) using PrismML dequantized weights
     std::vector<float> h(kD);
     std::copy_n(f32_weights["token_embd.weight"].data() + tok * kD, kD, h.begin());
     auto an = RefRmsNorm(h, f32_weights["blk.0.attn_norm.weight"], 1e-5);
@@ -2206,7 +2368,7 @@ TEST(M35ReferenceOutputComparisonTest, BonsaiQ1AndTernaryBonsaiPq2ExecutedOutput
   }
 }
 
-TEST(M35ReferenceOutputComparisonTest, Llama4G2AllFourDefectsExecutedOutputMatchesReference) {
+TEST(M35SyntheticFp64ConsistencyTest, Llama4G2DefectsMatchSameAuthorFp64Formulas) {
   // Verify Llama 4 (G2):
   // 1) rotation == "normal" (adjacent pairs)
   // 2) chunked attention (chunked_attention = true, window = 4, NOT sliding window!)
@@ -2256,7 +2418,8 @@ TEST(M35ReferenceOutputComparisonTest, Llama4G2AllFourDefectsExecutedOutputMatch
             planner::Segment{.slot = 0, .rows = 2, .past = 0, .read_cells = 16, .outputs = 2}}};
     auto y0 = RunSingleComponent(*in, formats, cells, shape0, x_vals, weights);
 
-    // Independent FP64 calculation for normal RoPE with rope_freqs = 2.0 and qk_norm_unweighted
+    // Same-author FP64 calculation (not an independent reference) for normal RoPE with rope_freqs
+    // = 2.0 and qk_norm_unweighted
     std::array<std::vector<float>, 2> q_rot, k_rot;
     for (std::size_t r = 0; r < 2U; ++r) {
       q_rot[r].assign(x_vals.begin() + static_cast<std::ptrdiff_t>(r * kD),
@@ -2354,7 +2517,7 @@ TEST(M35ReferenceOutputComparisonTest, Llama4G2AllFourDefectsExecutedOutputMatch
             planner::Segment{.slot = 0, .rows = 2, .past = 0, .read_cells = 16, .outputs = 2}}};
     auto y = RunSingleComponent(*in, formats, cells, shape, x_vals, weights);
 
-    // Independent reference for row 1 at pos = 1:
+    // Same-author formula for row 1 at pos = 1:
     // temp_scale = 1 + 0.5 * log(floor((1 + 1) / 1.0) + 1) = 1 + 0.5 * log(3.0)
     const double temp = 1.0 + 0.5 * std::log(std::floor((1.0 + 1.0) / 1.0) + 1.0);
     const double w0 = 1.0 / (1.0 + std::exp(static_cast<double>(kD) * temp));
@@ -2368,9 +2531,9 @@ TEST(M35ReferenceOutputComparisonTest, Llama4G2AllFourDefectsExecutedOutputMatch
   }
 }
 
-TEST(M35ReferenceOutputComparisonTest, GptOssClampedSwiGluAndSinksMatchIndependentReference) {
+TEST(M35SyntheticFp64ConsistencyTest, GptOssSwigluOaiAndSinksMatchSameAuthorFp64Formulas) {
   // Verify gpt-oss (G4): clamped SwiGLU (`swiglu_oai`: alpha = 1.702, limit = 7.0, up_bias = +1.0)
-  // against an independent FP64 reference.
+  // against a same-author FP64 formula.
   constexpr std::uint64_t kD = 64;
   constexpr std::uint64_t kFfn = 64;
 
@@ -2433,7 +2596,7 @@ TEST(M35ReferenceOutputComparisonTest, GptOssClampedSwiGluAndSinksMatchIndepende
   std::vector<float> x_vals(kD, 1.0f);
   auto y = RunSingleComponent(*in, formats, {}, shape, x_vals, weights);
 
-  // Independent FP64 formula for swiglu_oai:
+  // Same-author FP64 formula (not an independent reference) for swiglu_oai:
   // g_c = min(gate, 7.0), u_c = clamp(up, -7.0, 7.0)
   // oai(g, u) = (g_c / (1 + exp(-1.702 * g_c))) * (u_c + 1.0)
   auto RefOai = [](double g, double u) -> double {
@@ -2492,7 +2655,8 @@ TEST(M35ReferenceOutputComparisonTest, GptOssClampedSwiGluAndSinksMatchIndepende
   }
 }
 
-TEST(M35ReferenceOutputComparisonTest, NemotronHF1GroupedRmsNormAndF2UnclampedDtMatchReference) {
+TEST(M35SyntheticFp64ConsistencyTest,
+     NemotronHGroupedRmsNormAndUnclampedDtMatchSameAuthorFp64Formula) {
   // Verify Nemotron-H (F1 & F2):
   // - F1: Gated norm is `RMSNorm_grouped(y * silu(z), groups=8) * w` (NOT `RMSNorm(y) * w *
   // silu(z)`!)
@@ -2569,8 +2733,8 @@ TEST(M35ReferenceOutputComparisonTest, NemotronHF1GroupedRmsNormAndF2UnclampedDt
   x_vals[0] = std::sqrt(static_cast<float>(kD));  // RMSNorm(x)[0] == 1.0, others 0.0!
   auto y_exec = RunSingleComponent(*in, formats, cells, shape, x_vals, weights);
 
-  // Independent FP64 reference calculation for Mamba2 with grouped RMSNorm (F1) and unclamped dt
-  // (F2)
+  // Same-author FP64 formula (not an independent reference) for Mamba2 with grouped RMSNorm (F1)
+  // and unclamped dt (F2)
   auto silu = [](double v) { return v / (1.0 + std::exp(-v)); };
   const double norm_x0 = static_cast<double>(RefRmsNorm(x_vals, w_norm, 1e-5)[0]);
   const double dt = std::log(1.0 + std::exp(2.0 * norm_x0 + 0.5));  // unclamped (~2.578889)
@@ -2601,9 +2765,10 @@ TEST(M35ReferenceOutputComparisonTest, NemotronHF1GroupedRmsNormAndF2UnclampedDt
   }
 }
 
-TEST(M35ReferenceOutputComparisonTest, MuseGlimmerGgufNormalRopeVsSafetensorsNeoxRope) {
+TEST(M35SyntheticFp64ConsistencyTest,
+     MuseGlimmerGgufNormalRopeVsSafetensorsNeoxRopeMatchSameAuthorFp64Formula) {
   // Verify V4-M1: Muse Glimmer GGUF uses "normal" RoPE (adjacent pairs) while safetensors uses
-  // "neox" RoPE (half-split pairs), and both match their independent FP64 reference calculations.
+  // "neox" RoPE (half-split pairs), and both match same-author FP64 formulas.
   constexpr std::uint64_t kD = 64;
   constexpr std::uint64_t kHeads = 2;
   constexpr std::uint64_t kHeadDim = 32;
@@ -2764,6 +2929,406 @@ TEST(M35ReferenceOutputComparisonTest, MuseGlimmerGgufNormalRopeVsSafetensorsNeo
   EXPECT_TRUE(differs) << "Normal vs NEOX RoPE should produce distinct attention scores";
 }
 
+// Real archived GGUF tensors decoded by our CPU decoder and by ggml's own to_float (label
+// `models`: needs the model archive, and fails, never skips, without it). For every GGML encoding
+// some archived GGUF holds, the first tensor of that encoding contributes a window of rows from
+// the middle of the tensor. Encodings no archived GGUF holds (Q5_0, Q8_1, Q8_K, IQ1_S, IQ1_M,
+// NVFP4, TQ1_0, and upstream's Q2_0: the archived Ternary-Bonsai "Q2_0" file stores PQ2_0 blocks
+// under type 42, which ggml cannot decode) have only the synthetic full-range comparison with ggml
+// in Group1/Group2.
+TEST(M35RealWeightsTest, ArchivedGgufTensorsDecodeLikeUpstreamGgml) {
+  const std::filesystem::path root = "/mnt/llm/checkpoints/hf";
+  constexpr std::array<std::string_view, 12> kFiles = {
+      "google/gemma-4-E2B-it-qat-q4_0-gguf@675cff42a74c774d6cb76f76d8eacb49b48c9b93/"
+      "gemma-4-E2B_q4_0-it.gguf",
+      "unsloth/gemma-4-E2B-it-GGUF@0314792d7f1f7e229411f620751375812bb9faf2/"
+      "gemma-4-E2B-it-Q4_K_M.gguf",
+      "unsloth/gemma-4-E2B-it-GGUF@0314792d7f1f7e229411f620751375812bb9faf2/"
+      "gemma-4-E2B-it-Q8_0.gguf",
+      "unsloth/gemma-4-E2B-it-qat-GGUF@66a399f68ddd113b06dff02fca9523e55465d11d/"
+      "gemma-4-E2B-it-qat-UD-Q2_K_XL.gguf",
+      "unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48e663fd284577b04978a94ffccb261841/"
+      "gemma-4-26B-A4B-it-MXFP4_MOE.gguf",
+      "unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48e663fd284577b04978a94ffccb261841/"
+      "gemma-4-26B-A4B-it-UD-IQ2_M.gguf",
+      "unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48e663fd284577b04978a94ffccb261841/"
+      "gemma-4-26B-A4B-it-UD-IQ4_XS.gguf",
+      "unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48e663fd284577b04978a94ffccb261841/"
+      "gemma-4-26B-A4B-it-UD-Q3_K_XL.gguf",
+      "unsloth/gemma-4-31B-it-GGUF@c1ac76e99d5513b141e8adde7288b85c3f9c32ec/"
+      "gemma-4-31B-it-UD-IQ2_XXS.gguf",
+      "unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93fb787c21338159b0af3318bb3f4d9768/UD-Q2_K_XL/"
+      "DeepSeek-V4-Flash-0731-UD-Q2_K_XL-00001-of-00003.gguf",
+      "prism-ml/Bonsai-27B-gguf@f10afb355f104535e3e3e98cf7ab7795c72bd292/Bonsai-27B-Q1_0.gguf",
+      "prism-ml/Bonsai-27B-gguf@f10afb355f104535e3e3e98cf7ab7795c72bd292/"
+      "Bonsai-27B-dspark-Q4_1.gguf",
+  };
+  constexpr std::array<Encoding, 19> kRequired = {
+      Encoding::kQ4_0,   Encoding::kQ4_1,  Encoding::kQ5_1,    Encoding::kQ8_0,  Encoding::kQ2_K,
+      Encoding::kQ3_K,   Encoding::kQ4_K,  Encoding::kQ5_K,    Encoding::kQ6_K,  Encoding::kIQ2_XXS,
+      Encoding::kIQ2_XS, Encoding::kIQ2_S, Encoding::kIQ3_XXS, Encoding::kIQ3_S, Encoding::kIQ4_NL,
+      Encoding::kIQ4_XS, Encoding::kTQ2_0, Encoding::kMxfp4,   Encoding::kQ1_0,
+  };
+  constexpr std::uint64_t kWindowRows = 16;
+
+  std::map<Encoding, std::string> covered;
+  for (const std::string_view rel : kFiles) {
+    const std::filesystem::path path = root / rel;
+    ASSERT_TRUE(std::filesystem::exists(path)) << "missing archived GGUF: " << path;
+    auto cp = import::ReadGguf(path);
+    ASSERT_TRUE(cp.has_value()) << path << ": " << cp.error().ToString();
+    for (const import::Tensor& t : cp->tensors) {
+      const Encoding enc = t.format.encoding;
+      const auto& info = format::Info(enc);
+      if (!info.quantized || !info.ggml.has_value() || covered.contains(enc)) continue;
+      SCOPED_TRACE(std::format("{} {} {}", info.name, rel, t.name));
+      const std::uint64_t ne0 = t.format.shape.ne[0];
+      const std::uint64_t rows_total = t.format.shape.ne[1];
+      ASSERT_EQ(ne0 % info.ggml->block_elements, 0U);
+      const std::uint64_t rows = std::min(kWindowRows, rows_total);
+      const std::uint64_t first_row = (rows_total - rows) / 2U;
+      const std::uint64_t row_bytes = ne0 / info.ggml->block_elements * info.ggml->block_bytes;
+
+      TensorFormat sub = t.format;
+      sub.shape = {.ne = {ne0, rows, 1, 1}, .rank = 2};
+      ASSERT_TRUE(format::Validate(sub).has_value());
+      std::vector<std::byte> bytes(rows * row_bytes);
+      ASSERT_TRUE(cp->Read(t.extent, first_row * row_bytes, bytes).has_value());
+
+      const ref::PartView view{.role = PartRole::kData, .bytes = bytes};
+      auto decoded = ref::DecodeLinearToF32(sub, std::span(&view, 1));
+      ASSERT_TRUE(decoded.has_value()) << ref::DecodeErrorName(decoded.error());
+      ASSERT_EQ(decoded->size(), ne0 * rows);
+      const auto* traits = ggml_get_type_traits(static_cast<ggml_type>(info.ggml->type));
+      ASSERT_NE(traits, nullptr);
+      ASSERT_NE(traits->to_float, nullptr);
+      std::vector<float> upstream(ne0 * rows);
+      traits->to_float(bytes.data(), upstream.data(), static_cast<std::int64_t>(upstream.size()));
+
+      std::size_t mismatches = 0;
+      bool nonzero = false;
+      for (std::size_t i = 0; i < upstream.size(); ++i) {
+        const auto a = ::testing::internal::FloatingPoint<float>((*decoded)[i]);
+        const auto b = ::testing::internal::FloatingPoint<float>(upstream[i]);
+        if (!a.AlmostEquals(b)) {
+          if (++mismatches <= 5) {
+            ADD_FAILURE() << "idx " << i << ": ours " << (*decoded)[i] << ", ggml " << upstream[i];
+          }
+        }
+        nonzero = nonzero || upstream[i] != 0.0F;
+      }
+      EXPECT_EQ(mismatches, 0U);
+      EXPECT_TRUE(nonzero) << "all-zero window decodes nothing";
+      covered.emplace(enc, std::format("{} / {}", rel, t.name));
+    }
+  }
+  for (const Encoding enc : kRequired) {
+    EXPECT_TRUE(covered.contains(enc))
+        << "no archived GGUF tensor of " << format::Info(enc).name << " was compared";
+  }
+  for (const auto& [enc, where] : covered) {
+    RecordProperty(std::string("real_") + std::string(format::Info(enc).name), where);
+  }
+}
+
+// ---- Comparisons with goldens from independent upstream decoders (tools/reference/) ----------
+
+namespace golden = test_support::golden;
+
+struct DecodeBounds {
+  double max_abs_over_rms = 0.0;
+  double rms_over_rms = 0.0;
+};
+
+// The bounds registered before the generator ran: <experiment>/golden/bounds.json, key `case`
+// (or "per_case"). They are data; no test edits them.
+DecodeBounds LoadDecodeBounds(std::string_view experiment) {
+  const auto path = golden::DefaultPaths().experiments / experiment / "golden" / "bounds.json";
+  std::ifstream in(path, std::ios::binary);
+  std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  EXPECT_FALSE(text.empty()) << path;
+  auto doc = base::json::Parse(text);
+  EXPECT_TRUE(doc.has_value()) << path;
+  DecodeBounds b;
+  if (!doc.has_value()) return b;
+  const auto per = doc->root().find("per_case");
+  EXPECT_TRUE(per.has_value());
+  if (!per.has_value()) return b;
+  b.max_abs_over_rms = per->find("max_abs_diff_over_rms_ref").value().float64().value();
+  b.rms_over_rms = per->find("rms_diff_over_rms_ref").value().float64().value();
+  return b;
+}
+
+// Max |ours - ref| and the rms of the difference, each over the rms of the reference.
+// F16 values as four hex digits each (tools/reference/decode_golden_json.py), widened exactly.
+std::vector<float> DecodeF16Hex(std::string_view hex) {
+  std::vector<float> out;
+  out.reserve(hex.size() / 4U);
+  for (std::size_t i = 0; i + 4U <= hex.size(); i += 4U) {
+    std::uint32_t word = 0;
+    for (std::size_t k = 0; k < 4U; ++k) {
+      const char c = hex[i + k];
+      word = (word << 4U) | static_cast<std::uint32_t>(c <= '9' ? c - '0' : c - 'a' + 10);
+    }
+    out.push_back(ref::F16ToF32(static_cast<std::uint16_t>(word)));
+  }
+  return out;
+}
+
+// Bit-equality with upstream's exact F32 output: the golden keeps its SHA-256, its element count
+// and sampled values (positions drawn by the seeded rule the generator records), so a mismatch
+// reports where our decode differs without the golden storing the rows.
+void ExpectEqualsHashedGolden(std::span<const float> ours, base::json::Value item,
+                              std::string_view what) {
+  const auto count = static_cast<std::size_t>(item.find("count").value().int64().value());
+  ASSERT_EQ(ours.size(), count) << what;
+  base::Sha256 h;
+  h.Update(std::as_bytes(ours));
+  const std::string hex = base::ToHex(h.Finish());
+  const std::string_view want = item.find("sha256").value().string();
+  if (hex != want) {
+    const auto samples = item.find("samples").value();
+    std::size_t shown = 0;
+    for (std::size_t k = 0; k < samples.size() && shown < 5; ++k) {
+      const auto i = static_cast<std::size_t>(samples.at(k).find("i").value().int64().value());
+      const auto v = static_cast<float>(samples.at(k).find("v").value().float64().value());
+      if (ours[i] != v) {
+        ADD_FAILURE() << what << ": sample " << i << " ours " << ours[i] << ", upstream " << v;
+        ++shown;
+      }
+    }
+  }
+  EXPECT_EQ(hex, want) << what << ": SHA-256 of the decoded F32 bytes";
+  std::printf("[compare] %-16.*s bit-equal %s (%zu values)\n", static_cast<int>(what.size()),
+              what.data(), hex == want ? "yes" : "NO", count);
+}
+
+void ExpectWithinDecodeBounds(std::span<const float> ours, std::span<const float> ref,
+                              const DecodeBounds& bounds, std::string_view what) {
+  ASSERT_EQ(ours.size(), ref.size()) << what;
+  ASSERT_FALSE(ref.empty());
+  double ss_ref = 0.0, ss_diff = 0.0, max_diff = 0.0;
+  for (std::size_t i = 0; i < ref.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(ours[i])) << what << " idx " << i;
+    const double d = static_cast<double>(ours[i]) - static_cast<double>(ref[i]);
+    ss_ref += static_cast<double>(ref[i]) * ref[i];
+    ss_diff += d * d;
+    max_diff = std::max(max_diff, std::fabs(d));
+  }
+  const double rms_ref = std::sqrt(ss_ref / static_cast<double>(ref.size()));
+  const double rms_diff = std::sqrt(ss_diff / static_cast<double>(ref.size()));
+  ASSERT_GT(rms_ref, 0.0) << what << ": all-zero reference";
+  ::testing::Test::RecordProperty(
+      std::string("cmp_") + std::string(what),
+      std::format("max/rms {:.3e} rms/rms {:.3e}", max_diff / rms_ref, rms_diff / rms_ref));
+  std::printf("[compare] %-16.*s max/rms %.3e rms/rms %.3e (bounds %.1e / %.1e)\n",
+              static_cast<int>(what.size()), what.data(), max_diff / rms_ref, rms_diff / rms_ref,
+              bounds.max_abs_over_rms, bounds.rms_over_rms);
+  EXPECT_LE(max_diff / rms_ref, bounds.max_abs_over_rms) << what;
+  EXPECT_LE(rms_diff / rms_ref, bounds.rms_over_rms) << what;
+}
+
+// 16 output features of one real EXL3 linear per (codebook, K) the archive holds, decoded by
+// our CPU decoder and compared with ExLlamaV3's own reconstruction (LinearEXL3.get_weight_tensor
+// in the pinned exl3 image; tools/reference/exl3_decode_golden.py). Label `models`.
+TEST(M35RealWeightsTest, Exl3DecodeMatchesExllamav3ReconstructionOnRealTensors) {
+  constexpr std::string_view kExperiment = "m35-c9-exl3-decode";
+  auto gold = golden::LoadJson(kExperiment, "exl3_decode.json");
+  ASSERT_TRUE(gold.has_value()) << gold.error();
+  const DecodeBounds bounds = LoadDecodeBounds(kExperiment);
+  const auto cases = gold->root().find("cases").value();
+  ASSERT_EQ(cases.size(), 12U);
+  const std::filesystem::path hf = golden::DefaultPaths().archive / "hf";
+  std::map<std::string, import::Checkpoint> opened;
+  for (std::size_t c = 0; c < cases.size(); ++c) {
+    const auto item = cases.at(c);
+    const std::string name(item.find("name").value().string());
+    SCOPED_TRACE(name);
+    const std::string repo(item.find("repo").value().string());
+    const std::string tensor(item.find("tensor").value().string());
+    const auto first = static_cast<std::uint64_t>(item.find("first_row").value().int64().value());
+    const auto rows = static_cast<std::uint64_t>(item.find("rows").value().int64().value());
+    if (!opened.contains(repo)) {
+      auto cp = import::ReadExl3(hf / repo);
+      ASSERT_TRUE(cp.has_value()) << repo << ": " << cp.error().ToString();
+      opened.emplace(repo, std::move(*cp));
+    }
+    const import::Checkpoint& cp = opened.at(repo);
+    std::vector<std::vector<std::byte>> storage;
+    std::vector<ref::PartView> parts;
+    std::optional<TensorFormat> fmt;
+    for (const import::Tensor& t : cp.tensors) {
+      if (!t.name.starts_with(tensor + ".") ||
+          t.name.find('.', tensor.size() + 1) != std::string::npos)
+        continue;
+      if (t.format.encoding != Encoding::kExl3Trellis) continue;
+      fmt = t.format;
+      storage.emplace_back(t.extent.bytes);
+      ASSERT_TRUE(cp.Read(t.extent, 0, storage.back()).has_value()) << t.name;
+      parts.push_back({.role = t.part, .bytes = storage.back()});
+    }
+    ASSERT_TRUE(fmt.has_value()) << "no EXL3 parts for " << tensor;
+    ASSERT_EQ(static_cast<std::string>(item.find("codebook").value().string()),
+              fmt->params.codebook == format::Codebook::kMcg    ? "mcg"
+              : fmt->params.codebook == format::Codebook::kMul1 ? "mul1"
+                                                                : "3inst");
+    const auto want = DecodeF16Hex(item.find("f16_hex").value().string());
+    ASSERT_EQ(want.size(), rows * fmt->shape.ne[0]);
+    std::vector<float> got(rows * fmt->shape.ne[0]);
+    auto ok = ref::DecodeRows(*fmt, parts, 0, first, rows, got);
+    ASSERT_TRUE(ok.has_value()) << ref::DecodeErrorName(ok.error());
+    ExpectWithinDecodeBounds(got, want, bounds, name);
+  }
+}
+
+namespace {
+// Runs an AffineUnpack route over a source extent's bytes (the import's own transform).
+std::vector<std::byte> RunAffineRoute(const import::PartRoutePlan& plan,
+                                      std::span<const std::byte> input) {
+  std::vector<std::byte> output(static_cast<std::size_t>(plan.output_bytes()));
+  std::vector<std::byte> ws(static_cast<std::size_t>(plan.workspace_bytes()));
+  auto run = plan.Start(ws);
+  EXPECT_TRUE(run.has_value());
+  if (!run.has_value()) return output;
+  const import::PartSink sink =
+      [&](std::uint64_t at, std::span<const std::byte> part) -> std::expected<void, import::Error> {
+    std::memcpy(output.data() + at, part.data(), part.size());
+    return {};
+  };
+  EXPECT_TRUE(run->Consume(0, input, sink).has_value());
+  EXPECT_TRUE(run->Finish().has_value());
+  return output;
+}
+
+// Every case of an affine golden: the module's parts read from the archive, the import's own
+// AffineUnpack route where the reader attached one, then DecodeRows, against the golden rows.
+void CompareAffineGolden(std::string_view experiment, std::string_view file,
+                         std::size_t expected_cases) {
+  auto gold = golden::LoadJson(experiment, file);
+  ASSERT_TRUE(gold.has_value()) << gold.error();
+  const auto cases = gold->root().find("cases").value();
+  ASSERT_EQ(cases.size(), expected_cases);
+  const std::filesystem::path hf = golden::DefaultPaths().archive / "hf";
+  std::map<std::string, import::Checkpoint> opened;
+  for (std::size_t c = 0; c < cases.size(); ++c) {
+    const auto item = cases.at(c);
+    const std::string name(item.find("name").value().string());
+    SCOPED_TRACE(name);
+    const std::string repo(item.find("repo").value().string());
+    const std::string module(item.find("module").value().string());
+    const auto first = static_cast<std::uint64_t>(item.find("first_row").value().int64().value());
+    const auto rows = static_cast<std::uint64_t>(item.find("rows").value().int64().value());
+    if (!opened.contains(repo)) {
+      auto cp = import::ReadCheckpoint(hf / repo);
+      ASSERT_TRUE(cp.has_value()) << repo << ": " << cp.error().ToString();
+      opened.emplace(repo, std::move(*cp));
+    }
+    const import::Checkpoint& cp = opened.at(repo);
+    std::vector<std::vector<std::byte>> storage;
+    std::vector<ref::PartView> parts;
+    std::optional<TensorFormat> fmt;
+    for (const import::Tensor& t : cp.tensors) {
+      if (!t.name.starts_with(module + ".") ||
+          t.name.find('.', module.size() + 1) != std::string::npos) {
+        continue;
+      }
+      if (t.format.encoding != Encoding::kAffine) continue;
+      fmt = t.format;
+      std::vector<std::byte> source(t.extent.bytes);
+      ASSERT_TRUE(cp.Read(t.extent, 0, source).has_value()) << t.name;
+      if (t.affine_pack.has_value()) {
+        auto plan = import::PartRoutePlan::AffineUnpack(*t.affine_pack);
+        ASSERT_TRUE(plan.has_value()) << t.name << ": " << plan.error().ToString();
+        ASSERT_EQ(plan->input_bytes(), source.size()) << t.name;
+        storage.push_back(RunAffineRoute(*plan, source));
+      } else {
+        storage.push_back(std::move(source));
+      }
+      parts.push_back({.role = t.part, .bytes = storage.back()});
+    }
+    ASSERT_TRUE(fmt.has_value()) << "no affine parts for " << module;
+    ASSERT_EQ(fmt->params.bits, item.find("bits").value().int64().value());
+    ASSERT_EQ(fmt->params.group, item.find("group").value().int64().value());
+    std::vector<float> got(rows * fmt->shape.ne[0]);
+    auto ok = ref::DecodeRows(*fmt, parts, 0, first, rows, got);
+    ASSERT_TRUE(ok.has_value()) << ref::DecodeErrorName(ok.error());
+    ExpectEqualsHashedGolden(got, item, name);
+  }
+}
+}  // namespace
+
+// Real AWQ and MLX modules: our import route plus CPU decode against AutoAWQ's dequantize_gemm and
+// mlx.core.dequantize (pinned quant image; tools/reference/quant_decode_golden.py). Label `models`.
+TEST(M35RealWeightsTest, AwqAndMlxAffineDecodeMatchUpstreamDequantizers) {
+  CompareAffineGolden("m35-c9-affine-decode", "affine_decode.json", 4U);
+}
+
+// Real compressed-tensors pack-quantized modules (Gemma 4 QAT W4A16, symmetric int4, group 32,
+// actorder null): our import route plus CPU decode against compressed-tensors'
+// PackedQuantizationCompressor.decompress (pinned quant image;
+// tools/reference/ct_decode_golden.py). The archived RedHatAI checkpoint (actorder = group) is
+// refused instead (the next test). Label `models`.
+TEST(M35RealWeightsTest, CompressedTensorsPackQuantizedDecodeMatchesUpstream) {
+  CompareAffineGolden("m35-c9-ct-decode", "ct_decode.json", 3U);
+}
+
+// The archived GPTQ (shuyuej, desc_act = true) and RedHatAI compressed-tensors (actorder = group)
+// checkpoints carry non-static g_idx in every module; the importer refuses them
+// (Rule::kUnsupported, "g_idx is not static group order"). This test pins that refusal. No archived
+// GPTQ checkpoint has static group order, so GPTQ decode has no real-weight comparison yet; static
+// compressed-tensors checkpoints are compared above.
+TEST(M35RealWeightsTest, ArchivedGptqAndCompressedTensorsDescActCheckpointsAreRefused) {
+  const std::filesystem::path hf = golden::DefaultPaths().archive / "hf";
+  for (const std::string_view rel :
+       {"shuyuej/Llama-3.3-70B-Instruct-GPTQ@3a7f7f7d46e362291821aaefb0a38b632f1190a8",
+        "RedHatAI/"
+        "Llama-3.3-70B-Instruct-quantized.w4a16@da23851b92f5ea8023d6c70f790feb8e05269812"}) {
+    ASSERT_TRUE(std::filesystem::exists(hf / rel)) << rel;
+    auto cp = import::ReadCheckpoint(hf / rel);
+    ASSERT_FALSE(cp.has_value()) << rel << " was read; its g_idx is not static order";
+    EXPECT_EQ(cp.error().rule, import::Rule::kUnsupported) << cp.error().ToString();
+    EXPECT_NE(cp.error().ToString().find("g_idx"), std::string::npos) << cp.error().ToString();
+  }
+}
+
+// PQ2_0 rows of real Ternary-Bonsai-27B tensors: our CPU decoder against PrismML's llama.cpp fork's
+// own gguf reader and type traits (pinned prism image; tools/reference/pq2_decode_golden.py).
+// The archived Ternary-Bonsai-27B-Q2_0.gguf stores PQ2_0 blocks under GGUF type 42 (the fork's and
+// upstream's Q2_0 is a different layout), so it has no upstream decode and is not compared.
+TEST(M35RealWeightsTest, Pq2DecodeMatchesPrismFork) {
+  constexpr std::string_view kExperiment = "m35-c9-pq2-decode";
+  auto gold = golden::LoadJson(kExperiment, "pq2_decode.json");
+  ASSERT_TRUE(gold.has_value()) << gold.error();
+  const auto cases = gold->root().find("cases").value();
+  ASSERT_EQ(cases.size(), 5U);
+  const std::filesystem::path hf = golden::DefaultPaths().archive / "hf";
+  for (std::size_t c = 0; c < cases.size(); ++c) {
+    const auto item = cases.at(c);
+    const std::string name(item.find("name").value().string());
+    SCOPED_TRACE(name);
+    ASSERT_EQ(item.find("type").value().int64().value(), 142);
+    const std::filesystem::path path = hf / std::string(item.find("repo").value().string()) /
+                                       std::string(item.find("file").value().string());
+    auto cp = import::ReadGguf(path);
+    ASSERT_TRUE(cp.has_value()) << cp.error().ToString();
+    const import::Tensor* t = cp->FindTensor(item.find("tensor").value().string());
+    ASSERT_NE(t, nullptr);
+    ASSERT_EQ(t->format.encoding, Encoding::kPq2_0);
+    const auto first = static_cast<std::uint64_t>(item.find("first_row").value().int64().value());
+    const auto rows = static_cast<std::uint64_t>(item.find("rows").value().int64().value());
+    const std::uint64_t ne0 = t->format.shape.ne[0];
+    const std::uint64_t row_bytes = ne0 / 128U * 34U;
+    TensorFormat sub = t->format;
+    sub.shape = {.ne = {ne0, rows, 1, 1}, .rank = 2};
+    std::vector<std::byte> bytes(rows * row_bytes);
+    ASSERT_TRUE(cp->Read(t->extent, first * row_bytes, bytes).has_value());
+    const ref::PartView view{.role = PartRole::kData, .bytes = bytes};
+    auto got = ref::DecodeLinearToF32(sub, std::span(&view, 1));
+    ASSERT_TRUE(got.has_value()) << ref::DecodeErrorName(got.error());
+    ExpectEqualsHashedGolden(*got, item, name);
+  }
+}
+
 TEST(M35FormatQualificationTest, FormatTableGgmlBlockTraitsMatchUpstreamGgml) {
   std::size_t checked = 0;
   for (const auto& info : format::Encodings()) {
@@ -2777,7 +3342,7 @@ TEST(M35FormatQualificationTest, FormatTableGgmlBlockTraitsMatchUpstreamGgml) {
   EXPECT_GT(checked, 0U);
 }
 
-TEST(M35KernelQualificationTest, FlashAttnOwnerCommonRefusesUncompiledCellsOver512) {
+TEST(M35KernelConstraintTest, FlashAttnOwnerCommonRefusesUncompiledCellsOver512) {
   kg::OwnerCommonShape s{
       .head = 128,
       .kd = 128,
@@ -2808,8 +3373,7 @@ TEST(M35KernelQualificationTest, FlashAttnOwnerCommonRefusesUncompiledCellsOver5
   EXPECT_EQ(refused_768.error().error, kg::KernelError::kRejected);
 }
 
-TEST(M35KernelQualificationTest,
-     QHeadShapeChecksAlgorithmicConstraintsWithoutHardcodedModelGeometry) {
+TEST(M35KernelConstraintTest, QHeadShapeChecksAlgorithmicConstraintsWithoutHardcodedModelGeometry) {
   const kg::Dsv4QHeadParams params{
       .eps = 1e-6F,
       .original_context = 4096,
@@ -2896,7 +3460,10 @@ TEST(M35FormatQualificationTest,
 }
 
 #if defined(LLMP_HAS_CUDA_KERNEL_MODULES)
-TEST(M35GpuTest, BonsaiPq2GpuDecodeAndMatMulSpeedAndAccuracy) {
+// The GPU kernels against OUR CPU decoder on a real Ternary-Bonsai tensor (PQ2_0 is not in ggml,
+// so there is no upstream decoder: an internal GPU-versus-CPU consistency check on real weights).
+// The speed it prints has no comparator and is not a claim. Label `models` (reads the archive).
+TEST(M35GpuTest, BonsaiPq2GpuKernelsMatchCpuDecodeOnRealWeights) {
   int device_count = 0;
   ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
   ASSERT_GT(device_count, 0);

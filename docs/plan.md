@@ -1060,6 +1060,21 @@ live LLM step graph) and the remaining open M3.5 items close:
       against independent references (`llama.cpp`, HF, ExLlamaV3, TensorFold); reassess
       every row in `docs/model-support.md` and `docs/plan.md` so only
       production-wired, verified capabilities are claimed.
+      *Status 2026-11-04.* Done: silent skips removed (a build without the CUDA modules ends
+      SKIPPED, visibly); suites renamed for what they check (`M35KernelInternalConsistencyTest`,
+      `M35SyntheticFp64ConsistencyTest`: same-author references); the circular confidence tail
+      of the DSpark head test removed; decode compared with upstream dequantizers on real
+      archived tensors (`M35RealWeightsTest`: ggml block types, MXFP4, EXL3 against ExLlamaV3,
+      AWQ against AutoAWQ, MLX affine against MLX, static compressed-tensors pack-quantized
+      against compressed-tensors, PQ2_0 against PrismML's llama.cpp fork; goldens
+      `docs/experiments/m35-c9-*`). Owed: GPTQ decode against its library (the only archived
+      GPTQ checkpoint is desc_act, which the importer refuses, as it does the actorder = group
+      compressed-tensors one);
+      EXL3 3inst and ggml Q2_0/Q5_0/IQ1_S/IQ1_M/NVFP4/TQ1_0 on real tensors (none archived);
+      real-weight reference comparisons of the model-step tests (Phi-3.5, Command-R, Bonsai,
+      Llama 4, gpt-oss, Nemotron-H, Muse Glimmer) and of Operation1-14, which belong to the
+      families' Q-gate slices; an independent reference for the DSpark confidence head and its
+      calibration (S1).
 
 - [x] **Family selection** (approved by the owner 2026-09-29: all 13
       checkpoints of [m35-families.md](m35-families.md), with the answers
