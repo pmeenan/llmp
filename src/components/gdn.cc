@@ -228,10 +228,13 @@ model::StateContract State(const Instance& in) {
                   Fixed("recurrent", model::StateKind::kRecurrent, d.d * d.d * d.hv * 4)}};
 }
 
-// By heads: the value heads' rows of the gate/beta/alpha products (whole
-// key-head groups), the output product by its columns; the partial sums
-// reduce after the output product. The fused qkv product and convolution
-// channels remain replicated across the group.
+// By heads: the gate/beta/alpha products' value-head columns, their
+// per-head parameters and the output product's rows are split; the partial
+// sums reduce after the output product. The fused qkv product, its
+// convolution channels and the key heads are replicated on every device (q
+// and k arrive whole), and each device keeps its value heads' recurrent
+// state. It fits when the key-head count and the state's value heads divide
+// by the ways.
 constexpr std::array kHeadRoles{
     RoleSplit{.role = kQkv, .dim = 0xFF},      RoleSplit{.role = kGate, .dim = 1},
     RoleSplit{.role = kBeta, .dim = 1},        RoleSplit{.role = kAlpha, .dim = 1},

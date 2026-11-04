@@ -330,6 +330,16 @@ if(LLMP_CUDA)
                              "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
   target_link_libraries(device_runtime_test PRIVATE llmp_device_runtime llmp_paging_kernels)
   llmp_gpu_gtest(device_runtime_test DISCRETE ALL)
+
+  # The pinned-host registry inside cuda_device_runtime.cc: the test
+  # includes that translation unit to reach its file-local registry, so it
+  # links the runtime's dependencies and not llmp_cuda_device_runtime.
+  add_executable(cuda_pinned_registry_test cuda_pinned_registry_test.cc)
+  target_include_directories(cuda_pinned_registry_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(cuda_pinned_registry_test PRIVATE llmp_cuda_device_memory
+                        llmp_paging_kernels)
+  llmp_gpu_gtest(cuda_pinned_registry_test DISCRETE ALL)
 endif()
 
 # The executed-plan recording's JSON lines (tests/support/plan_record.h),

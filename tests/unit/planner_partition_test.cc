@@ -2164,10 +2164,13 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
     }
   }
 
-  const auto verify_tp = [](std::string_view label, std::uint32_t tp,
-                            const spec::ComponentRef& comp, std::vector<BoundTensor> layer_tensors,
-                            std::vector<std::string> folds = {}) {
+  std::size_t checked = 0;
+  const auto verify_tp = [&checked](std::string_view label, std::uint32_t tp,
+                                    const spec::ComponentRef& comp,
+                                    std::vector<BoundTensor> layer_tensors,
+                                    std::vector<std::string> folds = {}, bool divides = true) {
     SCOPED_TRACE(label);
+    ++checked;
     spec::ModelSpec s;
     s.pipeline = spec::PipelineKind::kLlm;
     spec::Stage stage{
@@ -2201,6 +2204,14 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
     ASSERT_TRUE(a.has_value()) << a.error();
     ASSERT_EQ(a->per_layer.size(), 1U);
     ASSERT_EQ(a->per_layer[0].size(), 1U);
+    if (!divides) {
+      // The unit count does not divide the ways: the planner refuses the
+      // split honestly and the layer runs whole on every device.
+      EXPECT_EQ(a->per_layer[0][0].split, SplitKind::kNone);
+      Tiny whole{.spec = std::move(s), .tensors = std::move(tensors)};
+      TinySteps(whole, *a, 5e-3);
+      return;
+    }
     EXPECT_EQ(a->per_layer[0][0].split, SplitKind::kHeads);
 
     const auto layout = components::StageLayout(s, 0, kContext, kMaxRows);
@@ -2455,6 +2466,139 @@ TEST(PartitionTest, M35AttentionComponentsExposeValidHeadSplitsForMultiDeviceAss
           {"gdn.value_heads_tiled", "ssm.a_neg_exp"});
     }
   }
+
+  // Real head and group counts from the archived configs, with small
+  // head_dim/state sizes so the CPU reference stays fast. Tolerance 5e-3
+  // (the cases above), declared before the first run.
+  //  - MLA: Kimi-Linear-48B-A3B (GGUF attention.head_count 32) and
+  //    GLM-5.3-Flash (text_config.num_attention_heads 64).
+  //  - KDA: Kimi-Linear (kda heads 32) and GLM-5.3-Flash
+  //    (linear_attn_config.num_heads 64).
+  //  - Mamba2: NVIDIA-Nemotron-3.5-Lightning-30B (mamba_num_heads 64,
+  //    n_groups 8) and Nemotron-3-Super-120B (128 heads, 8 groups).
+  // TP=2 and 4 divide every count; TP=3 divides none, so each is refused
+  // (SplitKind::kNone) and the layer runs whole on every device.
+  for (const std::uint32_t tp : {2U, 4U, 3U}) {
+    const bool divides = tp != 3;
+    for (const std::uint32_t heads : {32U, 64U}) {
+      for (const char* cache : {"expanded", "latent"}) {
+        const std::uint32_t r = 16;
+        verify_tp(
+            std::format("attention.mla ({}, heads={}, tp={})", cache, heads, tp), tp,
+            C("attention.mla",
+              {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(heads)),
+               P("q_lora_rank", I(r)), P("kv_lora_rank", I(r)), P("qk_nope_dim", I(r)),
+               P("qk_rope_dim", I(r)), P("v_dim", I(r)), P("cache", N(cache)),
+               P("split_kv_b", ParamValue(true))},
+              {{"norm", "blk.0.attn_norm.weight"},
+               {"q_a", "blk.0.attn_q_a.weight"},
+               {"q_a_norm", "blk.0.attn_q_a_norm.weight"},
+               {"q_b", "blk.0.attn_q_b.weight"},
+               {"kv_a", "blk.0.attn_kv_a_mqa.weight"},
+               {"kv_a_norm", "blk.0.attn_kv_a_norm.weight"},
+               {"k_b", "blk.0.attn_k_b.weight"},
+               {"v_b", "blk.0.attn_v_b.weight"},
+               {"output", "blk.0.attn_output.weight"}}),
+            {
+                {.name = "blk.0.attn_norm.weight", .format = Format(Encoding::kF32, {64})},
+                {.name = "blk.0.attn_q_a.weight", .format = Format(Encoding::kF32, {64, r})},
+                {.name = "blk.0.attn_q_a_norm.weight", .format = Format(Encoding::kF32, {r})},
+                {.name = "blk.0.attn_q_b.weight",
+                 .format = Format(Encoding::kF32, {r, heads * 2 * r})},
+                {.name = "blk.0.attn_kv_a_mqa.weight",
+                 .format = Format(Encoding::kF32, {64, 2 * r})},
+                {.name = "blk.0.attn_kv_a_norm.weight", .format = Format(Encoding::kF32, {r})},
+                {.name = "blk.0.attn_k_b.weight", .format = Format(Encoding::kF32, {r, r, heads})},
+                {.name = "blk.0.attn_v_b.weight", .format = Format(Encoding::kF32, {r, r, heads})},
+                {.name = "blk.0.attn_output.weight",
+                 .format = Format(Encoding::kF32, {heads * r, 64})},
+            },
+            {}, divides);
+      }
+
+      const std::uint32_t hd = 4;
+      const std::uint32_t dim = heads * hd;
+      verify_tp(
+          std::format("attention.kda (heads={}, tp={})", heads, tp), tp,
+          C("attention.kda",
+            {P("placement", N("pre")), P("output_gate", N("sigmoid")), P("eps", R(1e-6)),
+             P("heads", I(heads)), P("head_dim", I(hd)), P("conv", I(4)), P("f_rank", I(16)),
+             P("g_rank", I(16)), P("a_log", ParamValue(false))},
+            {{"input_norm", "blk.0.attn_norm.weight"},
+             {"q", "blk.0.attn_q.weight"},
+             {"k", "blk.0.attn_k.weight"},
+             {"v", "blk.0.attn_v.weight"},
+             {"q_conv", "blk.0.ssm_q_conv.weight"},
+             {"k_conv", "blk.0.ssm_k_conv.weight"},
+             {"v_conv", "blk.0.ssm_v_conv.weight"},
+             {"f_a", "blk.0.ssm_f_a.weight"},
+             {"f_b", "blk.0.ssm_f_b.weight"},
+             {"dt_bias", "blk.0.ssm_dt.bias"},
+             {"a", "blk.0.ssm_a"},
+             {"beta", "blk.0.ssm_beta.weight"},
+             {"g_a", "blk.0.ssm_g_a.weight"},
+             {"g_b", "blk.0.ssm_g_b.weight"},
+             {"norm", "blk.0.ssm_norm.weight"},
+             {"output", "blk.0.attn_output.weight"}}),
+          {
+              {.name = "blk.0.attn_norm.weight", .format = Format(Encoding::kF32, {64})},
+              {.name = "blk.0.attn_q.weight", .format = Format(Encoding::kF32, {64, dim})},
+              {.name = "blk.0.attn_k.weight", .format = Format(Encoding::kF32, {64, dim})},
+              {.name = "blk.0.attn_v.weight", .format = Format(Encoding::kF32, {64, dim})},
+              {.name = "blk.0.ssm_q_conv.weight", .format = Format(Encoding::kF32, {4, dim})},
+              {.name = "blk.0.ssm_k_conv.weight", .format = Format(Encoding::kF32, {4, dim})},
+              {.name = "blk.0.ssm_v_conv.weight", .format = Format(Encoding::kF32, {4, dim})},
+              {.name = "blk.0.ssm_f_a.weight", .format = Format(Encoding::kF32, {64, 16})},
+              {.name = "blk.0.ssm_f_b.weight", .format = Format(Encoding::kF32, {16, dim})},
+              {.name = "blk.0.ssm_dt.bias", .format = Format(Encoding::kF32, {dim})},
+              {.name = "blk.0.ssm_a", .format = Format(Encoding::kF32, {heads})},
+              {.name = "blk.0.ssm_beta.weight", .format = Format(Encoding::kF32, {64, heads})},
+              {.name = "blk.0.ssm_g_a.weight", .format = Format(Encoding::kF32, {64, 16})},
+              {.name = "blk.0.ssm_g_b.weight", .format = Format(Encoding::kF32, {16, dim})},
+              {.name = "blk.0.ssm_norm.weight", .format = Format(Encoding::kF32, {hd})},
+              {.name = "blk.0.attn_output.weight", .format = Format(Encoding::kF32, {dim, 64})},
+          },
+          {}, divides);
+    }
+
+    for (const std::uint32_t heads : {64U, 128U}) {
+      const std::uint32_t hd = 4;
+      const std::uint32_t state = 4;
+      const std::uint32_t groups = 8;
+      const std::uint32_t inner = heads * hd;
+      const std::uint32_t conv_ch = inner + 2 * groups * state;
+      const std::uint32_t in_proj = inner + conv_ch + heads;
+      verify_tp(
+          std::format("attention.mamba2 (heads={}, groups={}, tp={})", heads, groups, tp), tp,
+          C("attention.mamba2",
+            {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(heads)),
+             P("head_dim", I(hd)), P("state_size", I(state)), P("groups", I(groups)),
+             P("conv", I(4)), P("a_log", ParamValue(false)), P("conv_bias", ParamValue(false))},
+            {{"input_norm", "blk.0.attn_norm.weight"},
+             {"in_proj", "blk.0.ssm_in.weight"},
+             {"conv", "blk.0.ssm_conv1d.weight"},
+             {"dt_bias", "blk.0.ssm_dt.bias"},
+             {"a", "blk.0.ssm_a"},
+             {"d", "blk.0.ssm_d"},
+             {"norm", "blk.0.ssm_norm.weight"},
+             {"output", "blk.0.ssm_out.weight"}}),
+          {
+              {.name = "blk.0.attn_norm.weight", .format = Format(Encoding::kF32, {64})},
+              {.name = "blk.0.ssm_in.weight", .format = Format(Encoding::kF32, {64, in_proj})},
+              {.name = "blk.0.ssm_conv1d.weight", .format = Format(Encoding::kF32, {4, conv_ch})},
+              {.name = "blk.0.ssm_dt.bias", .format = Format(Encoding::kF32, {heads})},
+              {.name = "blk.0.ssm_a", .format = Format(Encoding::kF32, {heads})},
+              {.name = "blk.0.ssm_d", .format = Format(Encoding::kF32, {heads})},
+              {.name = "blk.0.ssm_norm.weight", .format = Format(Encoding::kF32, {inner})},
+              {.name = "blk.0.ssm_out.weight", .format = Format(Encoding::kF32, {inner, 64})},
+          },
+          {}, divides);
+    }
+  }
+
+  // 5 single-TP2 cases, 4 GDN, and per ways (2, 4, 3): MLA 2 heads x 2
+  // caches, KDA 2 heads, Mamba2 2 heads.
+  EXPECT_EQ(checked, 5U + 4U + (3U * 8U));
 
   // F3: Verify that attention.dense with output_bias = true (gpt-oss) and ffn.glu with
   // gated = false / ungated = false (Phi-3 fused gate_up) are refused by multi-device TP Fits
