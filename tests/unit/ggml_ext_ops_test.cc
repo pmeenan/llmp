@@ -3923,7 +3923,10 @@ TEST_F(GgmlExtOpsTest, Gemma2SoftcapRejectsInvalidParametersAndOtherAttentionCon
   EXPECT_FALSE(kg::CheckFlashAttnMma(build(256, 24, 2)));
   EXPECT_FALSE(kg::CheckFlashAttnMma(build(512, 64, 1)));
   EXPECT_FALSE(kg::CheckFlashAttnMma128(build(128, 4, 4)));
-  EXPECT_FALSE(kg::CheckFlashAttnVec256(build(256, 8, 2)));
+  // D256 vector attention serves 2 to 4 query heads per KV head (I2); one
+  // and eight are still refused.
+  EXPECT_FALSE(kg::CheckFlashAttnVec256(build(256, 2, 2)));
+  EXPECT_FALSE(kg::CheckFlashAttnVec256(build(256, 16, 2)));
   EXPECT_FALSE(kg::CheckFlashAttnMmaGqa2(build(256, 8, 2)));
 }
 
