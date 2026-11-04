@@ -47,7 +47,7 @@ This spike implements the end-to-end confidence pipeline:
   - `ExtractDraftConfidences`: parses trailing F32 confidence floats from output bytes, validating bounds $[0, 1]$ and finiteness.
   - `AdmitDraftsByConfidence`: causal prefix thresholding.
   - `ChooseConfidenceVerifyRows`: single-slot expected efficiency optimization.
-  - `ChooseWaveConfidenceBudgets`: multi-slot greedy marginal efficiency allocation.
+  - `ChooseWaveConfidenceBudgets`: multi-slot greedy marginal efficiency allocation (moved by slice 0f to `tests/support/wave_confidence_budget.h`: no production caller yet).
   - `ConfidenceCalibration`: decile binned ECE and per-position calibration tracking.
 
 ### 5. Verification on `spark`

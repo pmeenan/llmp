@@ -8,6 +8,12 @@
 add_executable(llmp_host_mask_probe host_mask_probe.cc)
 target_link_libraries(llmp_host_mask_probe PRIVATE llmp_model llmp_warnings)
 
+# Logit-row tripwire metrics (KL, top-1 margin, top-10 overlap) for the
+# harnesses' drift checks; not part of the serving path.
+add_library(llmp_tripwire_metrics STATIC tripwire_metrics.cc)
+target_include_directories(llmp_tripwire_metrics PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(llmp_tripwire_metrics PUBLIC llmp_sampling PRIVATE llmp_warnings)
+
 add_library(llmp_draft_vocab_contract STATIC qwen38_vocab.cc)
 target_include_directories(llmp_draft_vocab_contract PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(llmp_draft_vocab_contract PRIVATE llmp_json llmp_chat

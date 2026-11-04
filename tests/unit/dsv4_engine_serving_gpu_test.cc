@@ -71,7 +71,6 @@
 #include "engine/component_source.h"
 #include "engine/live_state.h"
 #include "engine/paged_node.h"
-#include "execution/confidence_budget.h"
 #include "ir/graph.h"
 #include "ir/op.h"
 #include "kept_restart_serving_checks.h"
@@ -659,21 +658,6 @@ TEST_F(Dsv4EngineDspark, JoinedDraftVerifyWavesAgreeWithRowsAndWithTokens) {
   ASSERT_TRUE(funding.funded());
   constexpr std::array<std::uint32_t, 2> kPrompt{257, 258};
   std::array<Observed, 2> by_rows, by_tokens;
-  std::array<std::array<std::vector<float>, 2>, 48> recorded_step_confs{};
-  const auto row_top1_probability = [](std::span<const float> row) -> float {
-    if (row.empty()) return 0.5F;
-    float max_logit = -INFINITY;
-    for (const float v : row) {
-      if (std::isfinite(v) && v > max_logit) max_logit = v;
-    }
-    if (!std::isfinite(max_logit)) return 0.5F;
-    double sum_exp = 0.0;
-    for (const float v : row) {
-      if (std::isfinite(v)) sum_exp += std::exp(static_cast<double>(v - max_logit));
-    }
-    if (sum_exp <= 0.0 || !std::isfinite(sum_exp)) return 0.5F;
-    return static_cast<float>(std::clamp(1.0 / sum_exp, 0.0, 1.0));
-  };
   for (const bool device : {false, true}) {
     auto& seen = device ? by_tokens : by_rows;
     std::array<std::vector<float>, 2> last;
@@ -693,44 +677,15 @@ TEST_F(Dsv4EngineDspark, JoinedDraftVerifyWavesAgreeWithRowsAndWithTokens) {
       sessions.owned[i] = std::move(*opened);
     }
     const auto before = Engine().counts();
-    llmp::execution::ConfidenceCalibration wave_calibration;
     for (unsigned wave = 0; wave < 48 && (!sessions.owned[0]->done() || !sessions.owned[1]->done());
          ++wave) {
-      std::array<std::uint64_t, 2> drafted_before{out[0].drafted, out[1].drafted};
-      std::array<std::uint64_t, 2> accepted_before{out[0].accepted, out[1].accepted};
-      std::array<std::size_t, 2> logits_before{out[0].logits.size(), out[1].logits.size()};
       std::array<rt::Llm::GenerationSession*, 2> active{};
       std::size_t count = 0;
       for (auto& s : sessions.owned)
         if (!s->done()) active[count++] = s.get();
       const auto ran = Engine().RunGenerationWave(std::span(active).first(count));
       ASSERT_TRUE(ran) << "wave " << wave << ": " << (ran ? "" : ran.error());
-      for (std::uint32_t i = 0; i < 2; ++i) {
-        const std::uint64_t step_drafted = out[i].drafted - drafted_before[i];
-        const std::uint64_t step_accepted = out[i].accepted - accepted_before[i];
-        if (step_drafted > 0) {
-          if (!device) {
-            std::vector<float> step_confs(static_cast<std::size_t>(step_drafted));
-            const std::size_t new_rows = out[i].logits.size() - logits_before[i];
-            const float fallback_conf =
-                new_rows > 0 ? row_top1_probability(out[i].logits.back())
-                             : row_top1_probability(last[i]);
-            for (std::size_t d = 0; d < step_confs.size(); ++d) {
-              const std::size_t row_idx = logits_before[i] + d;
-              step_confs[d] = row_idx < out[i].logits.size()
-                                  ? row_top1_probability(out[i].logits[row_idx])
-                                  : fallback_conf;
-            }
-            recorded_step_confs[wave][i] = std::move(step_confs);
-          }
-          wave_calibration.Observe(recorded_step_confs[wave][i],
-                                   static_cast<std::size_t>(step_accepted));
-        }
-      }
     }
-    EXPECT_GT(wave_calibration.total_observations(), 0U);
-    EXPECT_TRUE(std::isfinite(wave_calibration.expected_calibration_error()));
-    EXPECT_TRUE(std::isfinite(wave_calibration.brier_score()));
     const auto after = Engine().counts();
     EXPECT_GT(after.joined_waves, before.joined_waves);
     EXPECT_GT(after.speculative_units, before.speculative_units);

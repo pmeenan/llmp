@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "execution/confidence_budget.h"
+#include "wave_confidence_budget.h"
 
 #include <gtest/gtest.h>
 
@@ -17,7 +18,7 @@ namespace {
 
 using llmp::execution::AdmitDraftsByConfidence;
 using llmp::execution::ChooseConfidenceVerifyRows;
-using llmp::execution::ChooseWaveConfidenceBudgets;
+using llmp::test_support::ChooseWaveConfidenceBudgets;
 using llmp::execution::ConfidenceCalibration;
 using llmp::execution::ExtractDraftConfidences;
 

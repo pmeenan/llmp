@@ -6580,6 +6580,16 @@ TEST_F(ServerTest, VideoJobLifecycleRoutes) {
   EXPECT_THAT(chat_media_raw, HasSubstr("image content requires a multimodal renderer"));
   EXPECT_EQ(backend_.chat_calls.load(), 0U);
 
+  // Media parts sent to an image-generation model through chat are refused with 400 and
+  // txt2img is not run.
+  const unsigned image_calls_before = backend_.generate_images_calls.load();
+  const std::string chat_image_media =
+      R"({"model":"image","messages":[{"role":"user","content":[{"type":"text","text":"draw"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]})";
+  const std::string chat_image_raw = Exchange(Post(chat_image_media));
+  EXPECT_THAT(chat_image_raw, StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(chat_image_raw, HasSubstr("unsupported_content_type"));
+  EXPECT_EQ(backend_.generate_images_calls.load(), image_calls_before);
+
   // POST /v1/videos
   const std::string create_body =
       R"({"model":"image","prompt":"flowing river","size":"832x480","num_frames":81,"fps":24,"seed":42})";
@@ -6957,7 +6967,9 @@ TEST_F(ServerTest, MediaParserRefusalsPeakPrechargeAndVideoCancellation) {
     const std::int64_t now = 1700000000;
     auto created = store.CreateJob(req, now, 3600, std::move(charge));
     ASSERT_TRUE(created.has_value());
-    EXPECT_EQ(job_pool.used(), req_bytes);
+    // The entry's own bookkeeping is charged beside the request.
+    const std::uint64_t meta = job_pool.used() - req_bytes;
+    EXPECT_GT(meta, 0U);
 
     // GetJobRequest returns a shared_ptr aliasing FundedRequest without duplicating memory
     auto exec_req = store.GetJobRequest(created->id);
@@ -6965,7 +6977,7 @@ TEST_F(ServerTest, MediaParserRefusalsPeakPrechargeAndVideoCancellation) {
     EXPECT_EQ(exec_req->prompt.size(), 2048U);
     ASSERT_TRUE(exec_req->image.has_value());
     EXPECT_EQ(exec_req->image->size(), 4096U);
-    EXPECT_EQ(job_pool.used(), req_bytes);
+    EXPECT_EQ(job_pool.used(), req_bytes + meta);
 
     // CompleteJob releases store's reference to FundedRequest and charges output MP4 bytes;
     // while exec_req is still alive on the execution thread, its req_bytes charge stays funded!
@@ -6976,11 +6988,11 @@ TEST_F(ServerTest, MediaParserRefusalsPeakPrechargeAndVideoCancellation) {
     const std::size_t mp4_size = mp4.size();
     ASSERT_TRUE(store.CompleteJob(created->id, std::move(mp4), now + 1, &job_pool));
     EXPECT_EQ(store.GetJobRequest(created->id), nullptr);
-    EXPECT_EQ(job_pool.used(), req_bytes + mp4_size);
+    EXPECT_EQ(job_pool.used(), req_bytes + mp4_size + meta);
 
     // Dropping exec_req releases the FundedRequest (prompt + image) and its charge
     exec_req.reset();
-    EXPECT_EQ(job_pool.used(), mp4_size);
+    EXPECT_EQ(job_pool.used(), mp4_size + meta);
 
     // GetContent shares funded ownership of the MP4 payload with zero copy so the charge
     // stays live until both the job entry and any in-flight HTTP response release it
@@ -6988,7 +7000,7 @@ TEST_F(ServerTest, MediaParserRefusalsPeakPrechargeAndVideoCancellation) {
     ASSERT_TRUE(taken.has_value());
     EXPECT_EQ(taken->size(), mp4_size);
     EXPECT_EQ(taken->data(), original_mp4_ptr);
-    EXPECT_EQ(job_pool.used(), mp4_size);
+    EXPECT_EQ(job_pool.used(), mp4_size + meta);
     EXPECT_TRUE(store.DeleteJob(created->id));
     EXPECT_EQ(job_pool.used(), mp4_size);
     taken.reset();
@@ -7004,7 +7016,7 @@ TEST_F(ServerTest, MediaParserRefusalsPeakPrechargeAndVideoCancellation) {
     ASSERT_NE(exec_req2, nullptr);
     EXPECT_TRUE(store.DeleteJob(created2->id));
     EXPECT_FALSE(store.GetJob(created2->id, now + 3).has_value());
-    EXPECT_EQ(job_pool.used(), req_bytes);
+    EXPECT_EQ(job_pool.used(), req_bytes);  // the entry's metadata went with it
     exec_req2.reset();
     EXPECT_EQ(job_pool.used(), 0U);
 
@@ -7014,14 +7026,15 @@ TEST_F(ServerTest, MediaParserRefusalsPeakPrechargeAndVideoCancellation) {
     ASSERT_TRUE(charge3.Add(job_pool, req_bytes));
     auto created3 = store.CreateJob(req, now + 10, /*ttl_s=*/60, std::move(charge3));
     ASSERT_TRUE(created3.has_value());
-    EXPECT_EQ(job_pool.used(), req_bytes);
+    EXPECT_EQ(job_pool.used(), req_bytes + meta);
     auto still_queued = store.GetJob(created3->id, now + 100);
     ASSERT_TRUE(still_queued.has_value());
     EXPECT_EQ(still_queued->state, api::VideoJobState::kQueued);
-    EXPECT_EQ(job_pool.used(), req_bytes);
+    EXPECT_EQ(job_pool.used(), req_bytes + meta);
     ASSERT_TRUE(store.FailJob(created3->id, "terminal", now + 100));
     EXPECT_EQ(store.GetJobRequest(created3->id), nullptr);
-    EXPECT_EQ(job_pool.used(), 0U);
+    // The request is released; the failed entry's metadata and error text stay charged.
+    EXPECT_EQ(job_pool.used(), meta + std::string_view("terminal").size());
     EXPECT_FALSE(store.GetJob(created3->id, now + 161).has_value());
 
     // Create a fourth job: empty output vector with substantial reserved capacity (1 MiB) is
@@ -7040,7 +7053,57 @@ TEST_F(ServerTest, MediaParserRefusalsPeakPrechargeAndVideoCancellation) {
     EXPECT_EQ(failed_empty->state, api::VideoJobState::kFailed);
     EXPECT_FALSE(failed_empty->content_available);
     EXPECT_FALSE(store.GetContent(created4->id, now + 111).has_value());
-    EXPECT_EQ(job_pool.used(), 0U);
+    EXPECT_EQ(job_pool.used(), meta + failed_empty->error_message.size());
+  }
+
+  // 3b. Retained MP4s cannot push the request memory past its capacity: a result that
+  // cannot be funded fails the job with a recorded error and holds nothing.
+  {
+    llmp::runtime::RequestMemory tight(/*floor=*/1ULL << 20U, /*capacity=*/1ULL << 20U);
+    api::VideoJobStore store;
+    api::VideoJobRequest req;
+    req.model = "v";
+    req.prompt = "p";
+    llmp::runtime::MemoryCharge charge;
+    ASSERT_TRUE(charge.Add(tight, api::RequestBytes(req)));
+    auto created = store.CreateJob(req, 100, 3600, std::move(charge));
+    ASSERT_TRUE(created.has_value());
+    EXPECT_GT(store.QueuedRequestBytes(), 0U);
+    std::vector<std::byte> big(2ULL << 20U, std::byte{1});
+    EXPECT_FALSE(store.CompleteJob(created->id, std::move(big), 101, &tight));
+    auto status = store.GetJob(created->id, 101);
+    ASSERT_TRUE(status.has_value());
+    EXPECT_EQ(status->state, api::VideoJobState::kFailed);
+    EXPECT_FALSE(status->content_available);
+    EXPECT_FALSE(status->error_message.empty());
+    EXPECT_EQ(store.QueuedRequestBytes(), 0U);
+    EXPECT_LE(tight.used(), tight.capacity());
+    EXPECT_FALSE(store.GetContent(created->id, 101).has_value());
+    // The failed job holds only its metadata and error text, so a chat request is
+    // still admitted beside it.
+    auto chat_request = Parse(R"({"model":"m","messages":[{"role":"user","content":"hi"}]})");
+    ASSERT_TRUE(chat_request.has_value());
+    llmp::runtime::MemoryCharge chat_charge;
+    EXPECT_TRUE(chat_charge.Add(tight, api::RequestBytes(*chat_request)));
+    chat_charge.Reset();
+
+    // A large request's own bytes fund its result: once the executor and the store
+    // drop the request, an MP4 that fits only in their place completes. A running
+    // job's request is not counted as queued.
+    api::VideoJobRequest large;
+    large.model = "v";
+    large.prompt.assign(std::size_t{600} << 10U, 'x');
+    llmp::runtime::MemoryCharge large_charge;
+    ASSERT_TRUE(large_charge.Add(tight, api::RequestBytes(large)));
+    auto created_large = store.CreateJob(std::move(large), 102, 3600, std::move(large_charge));
+    ASSERT_TRUE(created_large.has_value());
+    EXPECT_GE(store.QueuedRequestBytes(), std::uint64_t{600} << 10U);
+    ASSERT_TRUE(store.StartJob(created_large->id, 102));
+    EXPECT_EQ(store.QueuedRequestBytes(), 0U);
+    std::vector<std::byte> fits(std::size_t{600} << 10U, std::byte{2});
+    EXPECT_TRUE(store.CompleteJob(created_large->id, std::move(fits), 103, &tight));
+    EXPECT_LE(tight.used(), tight.capacity());
+    EXPECT_TRUE(store.GetContent(created_large->id, 103).has_value());
   }
 
   // 4. Overlapping JSON document + RequestBytes allocations are funded additively (never max)

@@ -1058,6 +1058,26 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     Refuse(c, error);
     return;
   }
+  if (route == Route::kChatImage) {
+    // An image-generation model reads only the last user text prompt; media
+    // parts cannot be honored, so they are refused before anything runs.
+    for (const Message& m : parsed->messages) {
+      if (const auto* parts = m.content.parts()) {
+        for (const auto& p : *parts) {
+          if (std::holds_alternative<chat::ImagePart>(p) ||
+              std::holds_alternative<chat::AudioPart>(p) ||
+              std::holds_alternative<chat::VideoPart>(p)) {
+            Error error = Refusal(
+                400, "an image generation model accepts text prompts only; media parts are refused",
+                "unsupported_content_type");
+            error.param = "messages";
+            Refuse(c, error);
+            return;
+          }
+        }
+      }
+    }
+  }
   if (desc.requires_text_model && !model->vision) {
     for (const Message& m : parsed->messages) {
       if (const auto* parts = m.content.parts()) {
@@ -1174,6 +1194,8 @@ void Server::OnParsed(Connection& c, Parse& parse) {
     for (const Pending& p : queue_) {
       queued += p.charge.bytes();
     }
+    // Queued video jobs keep their funded requests in the store.
+    queued += video_jobs_.QueuedRequestBytes();
     const std::uint64_t grant = std::max(memory_->grant(), memory_->used());
     no_room = queued > grant - (grant / kQueueHeadroomShare);
     if (!stopping && !unhealthy && !no_room &&
@@ -1185,31 +1207,41 @@ void Server::OnParsed(Connection& c, Parse& parse) {
         if (!created) {
           channel->PutError(created.error());
         } else {
-          std::string body = FormatVideoJobStatus(*created);
-          MemoryCharge resp_charge;
-          if (memory_ != nullptr) {
-            resp_charge.Force(*memory_, body.capacity());
-          }
-          channel->PutHead(200, "application/json; charset=utf-8", body.size());
-          channel->body = std::move(body);
-          channel->response = std::move(resp_charge);
-          channel->PutEnd();
-
-          auto job_channel = std::make_shared<Channel>();
-          job_channel->id = created->id;
-          job_channel->model = created->model;
-          job_channel->ended = false;
-          job_channel->head_sent = true;
-          job_channel->queued = true;
           Pending pending;
-          pending.channel = job_channel;
           pending.route = Route::kVideoJob;
           pending.request.model = created->model;
           pending.video_job_id = created->id;
-          queue_.push_back(std::move(pending));
-          ++enqueued_;
-          drained_.notify_all();
-          ready_.Signal();
+          // The queued entry itself (its model name and id) is charged too.
+          if (memory_ != nullptr &&
+              !pending.charge.Add(*memory_, sizeof(Pending) + pending.request.model.capacity() +
+                                                pending.video_job_id.capacity())) {
+            video_jobs_.DeleteJob(created->id);
+            channel->PutError(Refusal(
+                503, "the request memory cannot hold another queued video job",
+                "request_memory_busy"));
+          } else {
+            std::string body = FormatVideoJobStatus(*created);
+            MemoryCharge resp_charge;
+            if (memory_ != nullptr) {
+              resp_charge.Force(*memory_, body.capacity());
+            }
+            channel->PutHead(200, "application/json; charset=utf-8", body.size());
+            channel->body = std::move(body);
+            channel->response = std::move(resp_charge);
+            channel->PutEnd();
+
+            auto job_channel = std::make_shared<Channel>();
+            job_channel->id = created->id;
+            job_channel->model = created->model;
+            job_channel->ended = false;
+            job_channel->head_sent = true;
+            job_channel->queued = true;
+            pending.channel = job_channel;
+            queue_.push_back(std::move(pending));
+            ++enqueued_;
+            drained_.notify_all();
+            ready_.Signal();
+          }
         }
       } else {
         channel->queued = true;

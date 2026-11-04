@@ -223,6 +223,8 @@ class MemoryCharge {
   // Charges `bytes` more whatever the grant (RequestMemory::Force).
   void Force(RequestMemory& pool, std::uint64_t bytes);
   std::uint64_t bytes() const { return bytes_; }
+  // The pool this charge was made to (null when it never held one).
+  RequestMemory* pool() const { return pool_; }
   void Reset();
 
  private:

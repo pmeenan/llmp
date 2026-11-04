@@ -523,7 +523,7 @@ target_link_libraries(confidence_budget_test PRIVATE llmp_execution)
 llmp_gtest(confidence_budget_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(sampling_test sampling_test.cc)
-target_link_libraries(sampling_test PRIVATE llmp_sampling)
+target_link_libraries(sampling_test PRIVATE llmp_sampling llmp_tripwire_metrics)
 llmp_gtest(sampling_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 # The implementation registry and plans (D-053), on fake declarations, and

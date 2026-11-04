@@ -30,7 +30,7 @@ governs the scope and acceptance criteria before running.
    - `EvaluatePitUniformity(pit_values, out_of_support, alpha)` returns a `PitKsReport`
      verifying zero out-of-support selections and empirical distribution uniformity.
 
-2. **Full-Vocabulary KL, Top-1 Margin, and Top-10 Overlap Tripwire Metrics (`src/execution/tripwire_metrics.h`, `src/execution/tripwire_metrics.cc`)**:
+2. **Full-Vocabulary KL, Top-1 Margin, and Top-10 Overlap Tripwire Metrics (`benchmarks/tripwire_metrics.h`, `benchmarks/tripwire_metrics.cc`, library `llmp_tripwire_metrics` since slice 0f)**:
    - `CompareLogitRow(ref_logits, cand_logits, vocab)` computes full-vocabulary
      $\text{KL}(P_{\text{ref}} \| P_{\text{cand}})$ in double precision, identifies
      `ref_top1` and `cand_top1`, calculates reference top-1 margin

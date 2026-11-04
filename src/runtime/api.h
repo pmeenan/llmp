@@ -437,6 +437,9 @@ class VideoJobStore {
   void set_retention_seconds(std::int64_t retention_seconds) noexcept;
   std::int64_t retention_seconds() const noexcept;
   std::size_t size() const noexcept;
+  // The bytes the queued jobs' requests hold (their parsed bodies wait in
+  // the store, not the dispatch queue), for the queue-headroom sum.
+  std::uint64_t QueuedRequestBytes() const;
 
   std::expected<VideoJobStatus, Error> CreateJob(VideoJobRequest req, std::int64_t now_epoch_s,
                                                  std::int64_t ttl_s = 0, MemoryCharge charge = {});
@@ -462,7 +465,11 @@ class VideoJobStore {
     std::shared_ptr<const FundedRequest> request;
     std::shared_ptr<const std::vector<std::byte>> content;
     std::shared_ptr<MemoryCharge> content_charge;
+    // The entry's own bookkeeping (status, strings, the error text), charged
+    // from creation to removal; empty when the job was created unfunded.
+    MemoryCharge meta_charge;
   };
+  static void SetErrorLocked(Entry& entry, std::string_view message);
   std::size_t PruneExpiredLocked(std::int64_t now_epoch_s);
   void ExpireBeforeLocked(std::int64_t now_epoch_s);
 

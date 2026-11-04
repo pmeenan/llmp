@@ -677,7 +677,7 @@ protections ([details](experiments/m35-quality-tripwires/README.md)):
 - Sampler PIT/KS uniformity verification (`src/execution/sampling.h`, `src/execution/sampling.cc`):
   `RandomizedPit` over exact filtered distributions, asymptotic `KolmogorovSmirnovBound`,
   and `EvaluatePitUniformity` on live rollouts.
-- Tripwire metrics (`src/execution/tripwire_metrics.h`, `src/execution/tripwire_metrics.cc`):
+- Tripwire metrics (`benchmarks/tripwire_metrics.{h,cc}`, library `llmp_tripwire_metrics`, moved out of `llmp_sampling` by slice 0f; harness and test use only):
   full-vocabulary double-precision KL, top-1 margin ($z_{\text{ref}}(\text{top1}) - z_{\text{ref}}(\text{top2})$),
   and top-10 overlap. Near-tie top-1 flips within `benign_top1_margin` are classified as benign;
   `DeriveThreeWayBounds` derives three-way noise-floor bounds from reference-vs-canonical comparisons.
@@ -934,7 +934,7 @@ Implemented M3.5 plan item "DSpark `conf_proj` calibration screen and confidence
 - **Composed Spec Helper (`src/spec/stored.{h,cc}`):**
   Added `spec::ConfigureComposedConfidenceHead` to bind `conf_proj.weight` to role `conf_proj` and set `confidence = true` on the drafter output stage post-composition, preserving existing frozen v1 spec digests when confidence is disabled.
 - **Confidence Budgeting & Calibration Screen (`src/execution/confidence_budget.{h,cc}`):**
-  Implemented `ExtractDraftConfidences` (payload bounds validation), `AdmitDraftsByConfidence` (causal prefix thresholding $\prod_{j=1}^m c_j \ge \tau$ inspecting $\le m$ only), `ChooseConfidenceVerifyRows` (expected committed tokens per calibrated step cost maximization), `ChooseWaveConfidenceBudgets` (multi-slot wave budget greedy marginal efficiency allocation), and `ConfidenceCalibration` (10-bin decile ECE and per-position metrics).
+  Implemented `ExtractDraftConfidences` (payload bounds validation), `AdmitDraftsByConfidence` (causal prefix thresholding $\prod_{j=1}^m c_j \ge \tau$ inspecting $\le m$ only), `ChooseConfidenceVerifyRows` (expected committed tokens per calibrated step cost maximization), `ChooseWaveConfidenceBudgets` (multi-slot wave budget greedy marginal efficiency allocation; moved by slice 0f to `tests/support/wave_confidence_budget.h` because no production caller exists; S1 restores it when joined-wave admission calls it), and `ConfidenceCalibration` (10-bin decile ECE and per-position metrics).
 - **Verified on Spark (`spark-native`):**
   Tested on `spark` (`spark-c4e2`): `confidence_budget_test` (7/7 passed), `components_dsv4_test` (23/23 passed, including `MarkovConfidenceHeadMatchesItsReference`), `components_dsv4_models_test` (3/3 passed, including `DsparkConfidenceHeadCalibratesOnRealWeights` reading real DSpark v1 `conf_proj.weight` [4352, 1] BF16 weights and verifying the `head.linear` IR graph against `HeadReference`; real-weight whole-model confidence calibration `ECE <= 0.35` remains open under `F4`/`H2`), `approvals_models_test` (1/1 passed), and `decoding_test` (45/45 passed).
 

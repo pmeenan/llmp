@@ -259,7 +259,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
       Progress(Phase::kIdle, 0);
       return;
     }
-    const auto job_req = video_jobs_.GetJobRequest(pending.video_job_id);
+    auto job_req = video_jobs_.GetJobRequest(pending.video_job_id);
     if (!job_req) {
       {
         const std::scoped_lock lock(mutex_);
@@ -279,6 +279,9 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
       std::erase(running_, pending.channel);
     }
     const std::size_t video_bytes = result.has_value() ? result->size() : 0;
+    // The request is done with: dropping it here lets its charge fund the
+    // result once the store drops its reference too (CompleteJob).
+    job_req.reset();
     bool completed = false;
     if (result.has_value()) {
       completed =
@@ -287,7 +290,7 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
       video_jobs_.FailJob(pending.video_job_id, result.error().message, end_s);
     }
     Log(std::format("request {}: {} {} (video), {} bytes, {:.3f} s", pending.video_job_id,
-                    job_req->model, completed ? "200" : "error", completed ? video_bytes : 0,
+                    pending.request.model, completed ? "200" : "error", completed ? video_bytes : 0,
                     Seconds(Clock::now() - started)));
     backend_.AfterResponse();
     Progress(Phase::kIdle, 0);

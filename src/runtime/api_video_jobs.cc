@@ -131,6 +131,35 @@ std::string FormatVideoJobStatus(const VideoJobStatus& status) {
   return out;
 }
 
+void VideoJobStore::SetErrorLocked(Entry& entry, std::string_view message) {
+  entry.status.error_message.clear();
+  entry.status.error_message.shrink_to_fit();
+  if (RequestMemory* pool = entry.meta_charge.pool(); pool != nullptr) {
+    // The error text is job metadata and is charged, within the grant (this
+    // runs under the store's lock, where growth must not); if it cannot be
+    // funded the job still records that it failed, in a string too short to
+    // allocate.
+    if (!entry.meta_charge.Add(*pool, message.size(), /*granted=*/true)) {
+      entry.status.error_message = "failed";
+      return;
+    }
+  }
+  entry.status.error_message = std::string(message);
+}
+
+std::uint64_t VideoJobStore::QueuedRequestBytes() const {
+  const std::scoped_lock lock(mutex_);
+  std::uint64_t bytes = 0;
+  for (const auto& [id, entry] : jobs_) {
+    // A running job's request is held by the executor, as a running chat
+    // request's is; only those still waiting count as queued.
+    if (entry.request && entry.status.state == VideoJobState::kQueued) {
+      bytes += entry.request->charge.bytes();
+    }
+  }
+  return bytes;
+}
+
 std::expected<VideoJobStatus, Error> VideoJobStore::CreateJob(VideoJobRequest req,
                                                               std::int64_t now_epoch_s,
                                                               std::int64_t ttl_s,
@@ -161,13 +190,26 @@ std::expected<VideoJobStatus, Error> VideoJobStore::CreateJob(VideoJobRequest re
       .error_message = {},
       .content_available = false,
   };
+  MemoryCharge meta;
+  if (RequestMemory* pool = charge.pool(); pool != nullptr) {
+    const std::uint64_t meta_bytes = sizeof(Entry) + id.capacity() * 2 + status.model.capacity();
+    if (!meta.Add(*pool, meta_bytes)) {
+      --next_id_;
+      return std::unexpected(Error{.status = 503,
+                                   .type = "server_error",
+                                   .message = "the request memory cannot hold another video job",
+                                   .param = {},
+                                   .code = "request_memory_busy"});
+    }
+  }
   auto funded = std::make_shared<FundedRequest>(
       FundedRequest{.request = std::move(req), .charge = std::move(charge)});
   jobs_[id] = Entry{.status = status,
                     .ttl_s = effective_ttl,
                     .request = std::move(funded),
                     .content = nullptr,
-                    .content_charge = nullptr};
+                    .content_charge = nullptr,
+                    .meta_charge = std::move(meta)};
   return status;
 }
 
@@ -203,34 +245,68 @@ bool VideoJobStore::CompleteJob(std::string_view job_id, std::vector<std::byte> 
     std::vector<std::byte>().swap(mp4_bytes);
     return false;
   }
+  const auto fail = [&](Entry& entry, std::int64_t ttl, std::string_view message) {
+    std::vector<std::byte>().swap(mp4_bytes);
+    entry.status.state = VideoJobState::kFailed;
+    entry.status.completed_at = now_epoch_s;
+    entry.status.expires_at = now_epoch_s + ttl;
+    entry.status.content_available = false;
+    entry.content.reset();
+    SetErrorLocked(entry, message);
+  };
+  const auto find_live = [&]() {
+    PruneExpiredLocked(now_epoch_s);
+    auto it = jobs_.find(std::string(job_id));
+    if (it != jobs_.end() && (it->second.status.state == VideoJobState::kExpired ||
+                              it->second.status.state == VideoJobState::kCancelled)) {
+      it = jobs_.end();
+    }
+    return it;
+  };
+  {
+    const std::scoped_lock lock(mutex_);
+    auto it = find_live();
+    if (it == jobs_.end()) {
+      std::vector<std::byte>().swap(mp4_bytes);
+      return false;
+    }
+    const std::int64_t ttl = it->second.ttl_s > 0 ? it->second.ttl_s : kRetentionSeconds;
+    // The store's reference to the request goes first, so its bytes (once
+    // the executor has dropped its own) fund the result.
+    it->second.request.reset();
+    it->second.content_charge.reset();
+    if (mp4_bytes.empty()) {
+      fail(it->second, ttl, "generated video output is empty");
+      return false;
+    }
+  }
+  // Charged outside the store's lock: on the driver's thread the charge may
+  // grow the request memory through the reclaim order (GPU and disk work),
+  // and intake takes the store's lock under the server's.
+  std::shared_ptr<MemoryCharge> content_charge;
+  bool funded = true;
+  std::uint64_t held_bytes = 0;
+  if (memory != nullptr && mp4_bytes.capacity() > 0) {
+    content_charge = std::make_shared<MemoryCharge>();
+    held_bytes = std::max<std::uint64_t>(mp4_bytes.size(), mp4_bytes.capacity());
+    funded = content_charge->Add(*memory, held_bytes);
+  }
   const std::scoped_lock lock(mutex_);
-  PruneExpiredLocked(now_epoch_s);
-  auto it = jobs_.find(std::string(job_id));
-  if (it == jobs_.end() || it->second.status.state == VideoJobState::kExpired ||
-      it->second.status.state == VideoJobState::kCancelled) {
+  auto it = find_live();
+  if (it == jobs_.end()) {
     std::vector<std::byte>().swap(mp4_bytes);
     return false;
   }
   const std::int64_t ttl = it->second.ttl_s > 0 ? it->second.ttl_s : kRetentionSeconds;
-  it->second.request.reset();
-  it->second.content_charge.reset();
-  if (mp4_bytes.empty()) {
-    std::vector<std::byte>().swap(mp4_bytes);
-    it->second.status.state = VideoJobState::kFailed;
-    it->second.status.completed_at = now_epoch_s;
-    it->second.status.expires_at = now_epoch_s + ttl;
-    it->second.status.error_message = "generated video output is empty";
-    it->second.status.content_available = false;
-    it->second.content.reset();
+  if (!funded) {
+    // The job fails with a recorded error rather than holding bytes past
+    // capacity: the result is not persisted, so the reclaim order cannot
+    // spill it, and a job that cannot be served must say so (D-102).
+    fail(it->second, ttl,
+         std::format("the request memory cannot hold the {}-byte generated video", held_bytes));
     return false;
   }
-  if (memory != nullptr && mp4_bytes.capacity() > 0) {
-    auto content_charge = std::make_shared<MemoryCharge>();
-    const std::uint64_t held_bytes =
-        std::max<std::uint64_t>(mp4_bytes.size(), mp4_bytes.capacity());
-    content_charge->Force(*memory, held_bytes);
-    it->second.content_charge = std::move(content_charge);
-  }
+  it->second.content_charge = std::move(content_charge);
   it->second.status.state = VideoJobState::kCompleted;
   it->second.status.completed_at = now_epoch_s;
   it->second.status.expires_at = now_epoch_s + ttl;
@@ -254,8 +330,8 @@ bool VideoJobStore::FailJob(std::string_view job_id, std::string_view error_mess
   it->second.status.state = VideoJobState::kFailed;
   it->second.status.completed_at = now_epoch_s;
   it->second.status.expires_at = now_epoch_s + ttl;
-  it->second.status.error_message = std::string(error_message);
   it->second.status.content_available = false;
+  SetErrorLocked(it->second, error_message);
   it->second.content.reset();
   it->second.content_charge.reset();
   it->second.request.reset();
