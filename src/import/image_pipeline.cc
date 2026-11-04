@@ -217,15 +217,29 @@ std::expected<void, Error> ClassifyComponentConfig(
         return refuse("an image component configuration key its mapping requires absent or null");
       continue;
     }
-    if (read.contains(key) ||
-        std::ranges::any_of(auxiliary,
-                            [&](const spec::AuxiliaryNamespace& a) {
-                              return a.prefix.ends_with('.') ? key.starts_with(a.prefix)
-                                                             : key == a.prefix;
-                            }) ||
-        spec::ProvenanceIndex(spec::DiffusersProvenanceKeys(), key) ||
-        spec::ProvenanceIndex(spec::HfProvenanceKeys(), key))
-      continue;
+    // A small array is flattened to `key.0`, `key.1`, ... by the reader: an
+    // element is classified by its parent key, as the LLM path does
+    // (normalize.cc Classify).
+    const auto classified = [&](std::string_view k) {
+      return read.contains(k) ||
+             std::ranges::any_of(auxiliary,
+                                 [&](const spec::AuxiliaryNamespace& a) {
+                                   return a.prefix.ends_with('.') ? k.starts_with(a.prefix)
+                                                                  : k == a.prefix;
+                                 }) ||
+             spec::ProvenanceIndex(spec::DiffusersProvenanceKeys(), k) ||
+             spec::ProvenanceIndex(spec::HfProvenanceKeys(), k);
+    };
+    bool ok = classified(key);
+    for (std::string_view k = key; !ok;) {
+      const auto dot = k.rfind('.');
+      if (dot == std::string_view::npos || dot + 1 >= k.size() ||
+          !std::ranges::all_of(k.substr(dot + 1), [](char c) { return c >= '0' && c <= '9'; }))
+        break;
+      k = k.substr(0, dot);
+      ok = classified(k);
+    }
+    if (ok) continue;
     return refuse("an image component configuration key its mapping neither reads nor classifies");
   }
   return {};
