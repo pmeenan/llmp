@@ -57,7 +57,7 @@ and separate quality controls; they do not replace those oracles.
 | 12 | Ornith 1.5 35B-A3B (Ornith, M7) | MoE 36B/3B | GGUF Q4_K_M, llama.cpp | 262,144 | Qwen3.5 MoE (256 experts top-8 + shared) without QSA, hyper-connections or PLE; M7's daily driver |
 | 13 | GLM-4.7-Flash (Z.ai) | MoE 31B/3B | GGUF Q8_0, llama.cpp | 202,752 | MTP on MLA, the GLM tokenizer and template; M4's GLM-5.3 path |
 
-Owner-requested: Nemotron 3.5 Super VL ([below](#owner-requested-addition-nemotron-35-super-vl)) and NVIDIA's Qwen3.8 Flash Next FP4-Local quant ([below](#owner-requested-addition-qwen38-flash-next-fp4-local)).
+Owner-requested: Nemotron 3.5 Super VL ([below](#owner-requested-addition-nemotron-35-super-vl)), NVIDIA's Qwen3.8 Flash Next FP4-Local quant ([below](#owner-requested-addition-qwen38-flash-next-fp4-local)) and Ripple-65B Preview ([below](#owner-requested-addition-ripple-65b-preview)).
 Optional, by usage or a feature a smaller set already covers: MiniMax
 M2.7 (IQ3_XXS), Laguna S 2.1, Step 3.7 Flash, Ling 3.0 flash, Nemotron 3.5
 Lightning, Cohere North Mini Code and Mistral Medium 3.5
@@ -164,6 +164,42 @@ it supports this checkpoint; confirm at M3.5's entry TensorFold re-pin, per
 AGENTS.md rule 3), with the card's vLLM container as a fallback, and compare
 quality and speed against the served Mia-AiLab quant. Nothing here is
 verified yet.
+
+## Owner-requested addition: Ripple-65B Preview
+
+**Listed at the owner's request, 2026-11-04 (its release day); a later M3.5
+slice (wave 5–6), started once a same-format reference merges.**
+[`ricursiveAI/Ripple-65B-Preview`](https://huggingface.co/ricursiveAI/Ripple-65B-Preview)
+(Ricursive Intelligence, Apache-2.0, recorded per D-087) is a dense 64.8B
+model trained from scratch on an Olmo 3-derived architecture, post-trained
+lightly for agentic coding, with Qwen-style `<tool_call>` JSON and `<think>`
+reasoning in a ChatML template. Its config (read 2026-11-04, revision
+`4f308b99`) has 80 layers (hidden 5120, FFN 40960, 80 query and 8 KV heads of
+128), 64 sliding-window layers (window 1024, RoPE θ 10000) and 16 global
+layers without RoPE (every fifth), a 2,097,152-position limit (the card says
+"up to 1M"), per-head Q/K RMSNorm, a sigmoid-gated attention output, a value
+residual that blends layer 0's state into each layer's V through a learned
+sigmoid, four norms per block, an FFN clamp at 20 and a cl100k-style 100,352
+vocabulary. The benchmarks on the card are self-reported.
+
+What it adds: the gated attention output and the cross-layer value residual
+(a carried layer-0 state, which touches the graph IR and the state contract);
+the sliding/NoPE hybrid overlaps F3 (Muse Glimmer) and the FFN clamp F4's
+clamped SwiGLU. Archived 2026-11-04 (D-114):
+`AtomicChat/Ripple-65B-Preview-GGUF@57066fdb` (Q4_K_M, 38.8 GB),
+`ricursiveAI/Ripple-65B-Preview-NVFP4@99eea447` (ModelOpt, 57.2 GB; self-attention,
+embeddings and head unquantized) and its DFlash2 drafter
+`ricursiveAI/Ripple-65B-Preview-DFlash2@35609b3b` (8.1 GB). The BF16 weights
+(about 130 GB) do not fit one Spark.
+
+At bring-up: neither reference has merged support yet (llama.cpp
+[#31692](https://github.com/ggml-org/llama.cpp/pull/31692), vLLM
+[#65745](https://github.com/vllm-project/vllm/pull/65745), both open on
+2026-11-04); a Q-gate pins a merged release, not a PR. Gate the Q4_K_M
+against llama.cpp first, then the NVFP4 against vLLM, then the drafter
+(after DFlash2, P2b). The repo's remote modeling code
+(`modeling_ricursive.py`) can serve as a transformers reference. Expect the
+"Preview" to be revised; re-pin at bring-up. Nothing here is verified yet.
 
 ## Capability matrix
 

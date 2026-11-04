@@ -180,7 +180,9 @@ carried):
   block-scaled grouped GEMM over split scales); the MXFP4/MXFP8 relayout of
   routed experts and dense NVFP4 linears; the stored per-geometry image spec
   (with U8); full-weight Gemma 2/3 27B qualification.
-- Families: Nemotron 3.5 Super VL ([m35-families.md](m35-families.md)).
+- Families: Nemotron 3.5 Super VL ([m35-families.md](m35-families.md));
+  Ripple-65B Preview (owner, 2026-11-04; archived, waiting for a merged
+  llama.cpp or vLLM reference, [m35-families.md](m35-families.md#owner-requested-addition-ripple-65b-preview)).
 - Engine and runtime: masking head rows past `tokenizer_vocab`
   ([RE-050](rough-edges.md)); `Q4_0` as a KV cache encoding setting; Qwen2's
   single-owner policy, the DeepSeek-only schedule products and the kernel
