@@ -15,6 +15,10 @@
 
 namespace llmp::spec::mappings {
 const Mapping& Qwen35Mapping();
+// llama.cpp's GGUF conversion of the routed-expert series (arch `qwen35moe`):
+// Qwen35Mapping's tables under the `qwen35moe.` keys, its trailing MTP block
+// left to the drafter that would read it.
+const Mapping& Qwen35MoeGgufMapping();
 // The dense series' MTP drafter from llama.cpp's GGUF (`mtp-*.gguf`,
 // stage "mtp"): one NextN block after the trunk's layers, composed onto a
 // qwen35 target (qwen35.cc).

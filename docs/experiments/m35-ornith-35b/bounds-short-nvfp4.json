@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F2 rule-11 gate, nvfp4 checkpoint, short phase, written 2026-11-04 before any run of this checkpoint (native or reference). Against vLLM v0.33.0 (llmp-vllm-reference:20261103). This checkpoint has no reference self-variance of its own yet; the bounds are the Q4_K_M checkpoint's short bounds (bounds-short.json: the model's measured sensitivity to numerics, llama.cpp's own spread across five geometries x 1.25), applied to the same 1,023 targets of the same model. A failure is recorded as a failure; the bounds are not revised after the run.",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 60,
+  "max_abs_ppl_delta_pct": 3.1,
+  "max_mean_abs_nll_diff": 0.23
+ }
+}

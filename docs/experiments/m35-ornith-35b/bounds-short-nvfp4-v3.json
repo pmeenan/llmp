@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F2 rule-11 gate, NVFP4 checkpoint, short phase, v3 (written 2026-11-04 before the rerun it governs). v1 and v2 stay recorded: v1 compared against a vLLM server with an FP8 KV cache (the checkpoint's declaration) and borrowed bounds; v2 asked for --kv-cache-dtype auto, which still follows the checkpoint and ran fp8_e4m3 (its vLLM logs say so). Here vLLM v0.33.0 runs --kv-cache-dtype bfloat16 (logs: kv_cache_dtype=bfloat16) at --max-num-batched-tokens 256, 512 and 1024 (8192 crashed at engine start). Its own spread over the 6 ordered pairs (variance.py --all-pairs): worst mean |dNLL| 0.20965, worst hard mismatches 52, worst |PPL change| 1.3174%. Each bound is the worst pair x 1.25, rounded up: hard 65, mean 0.27, PPL 1.7. It governs the native run against EVERY one of the three dumps.",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 65,
+  "max_abs_ppl_delta_pct": 1.7,
+  "max_mean_abs_nll_diff": 0.27
+ }
+}

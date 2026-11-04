@@ -1688,6 +1688,21 @@ passes rotary positions (decode after a non-sequential M-RoPE image needs a
 carried offset); the vision tower itself is P3's.
 [Report](experiments/m35-i3-embedding-injection/README.md).
 
+## F2: Ornith 1.5 35B-A3B through the Q-gate (2026-11-04)
+
+[Report](experiments/m35-ornith-35b/README.md). Artifact `4eb3be32…efb`
+(`ornith-1.5-35b-a3b-q4_k_m` in `approvals.cc` and `v1-ids.json`). The
+existing `qwen35` tables served the model once the GGUF's own key namespace
+(`Qwen35MoeGgufMapping`) and its trailing MTP block (`trailing_layers_key`) were
+handled. The reference's geometry spread (mean |ΔNLL| 0.20-0.22, 356-415 hard
+mismatches at 8K) was measured before the first native run and set the bounds;
+native sits inside it. Not met: the greedy rule at C12 (one request, 0.871 >
+0.783), the template-hash criterion as worded (GGUF template `f55f5293…` is not
+the checkpoint's `182e77dd…`; the served rendering equals transformers').
+Rule 11: BF16 passes (PPL -0.07%, 15 hard of 60) and NVFP4 fails its hard-mismatch bound
+(70-85 against 65 vs vLLM's own spread; mean and PPL pass); both about 36% slower than vLLM at 8K prefill; decode +6.9% (BF16) and parity
+(NVFP4).
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

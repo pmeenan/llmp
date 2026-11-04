@@ -1,0 +1,40 @@
+{
+  "format": "llmp-f2-qgate-prereg/1",
+  "name": "Ornith 1.5 35B-A3B Q4_K_M, native vs llama.cpp v0.6.0",
+  "written": "2026-11-04, before any native model run of this slice (the reference's geometry sweep and its repeat run precede it, README.md section 2)",
+  "checkpoint": "ornith-ai/Ornith-1.5-35B-A3B-GGUF@12393612fd4f730ff5aadc23e9b8f9648aa49ceb/Ornith-1.5-35B-Q4_K_M.gguf",
+  "checkpoint_sha256": "42739874cc2ccfdb8523b23fbe52e29b2a7555c8176737ca9ca0b5d59859d41f",
+  "correctness": {
+    "bounds_files": [
+      "bounds-short.json",
+      "bounds-depth.json"
+    ],
+    "rule": "every bound holds against EACH of the reference's five geometries (512-row batches with flash attention on, 8, 64, 2048-row batches, flash attention off); no single geometry governs",
+    "derivation": "each bound is the reference's worst pair of those five geometries (all 20 ordered pairs, variance.py --all-pairs) x 1.25, rounded up; the reference run twice at one geometry is bit-identical, so the spread is geometry"
+  },
+  "bounds": {
+    "near_tie_margin_nats": 0.5
+  },
+  "concurrency": {
+    "cells": [
+      1,
+      2,
+      4,
+      8,
+      12
+    ],
+    "prompt_ids": 1024,
+    "max_tokens": 128,
+    "greedy_rule": "each request's generated IDs equal its solo (C1) run's; at the first differing step the solo run's top-1 minus top-2 log-probability margin must be below greedy_margin_nats",
+    "contamination": "same4 (one prompt in four slots) and permuted (four prompts in four orders): every request must satisfy the greedy rule; whether the outputs match across slots and orders is reported",
+    "speed_rule": "aggregate decode tok/s per cell against llama-server batched serving on the same Spark; more than 10% slower fails (D-085)",
+    "greedy_margin_nats": 0.783,
+    "greedy_margin_derivation": "written 2026-11-04 after llama-server's own batched run (job f2-ref-batch1, before any native batch run): its largest parting margin against its own solo runs is 0.627 (same4, slot 3 of 4 identical requests; the cells' largest is 0.468 at C12), x 1.25 = 0.783, above near_tie_margin_nats 0.5, which is the floor"
+  },
+  "speed": {
+    "rule": "prefill tok/s and decode tok/s at 8K and 32K depth against llama.cpp on the same Spark; more than 10% slower fails (D-085)"
+  },
+  "memory": {
+    "rule": "node MemAvailable drop at the 32K speed run in shared-machine mode within about 1.1x of llama.cpp's"
+  }
+}

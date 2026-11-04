@@ -71,12 +71,15 @@ class HeadPermutationCursor {
   std::uint64_t key_heads_ = 0;
   std::uint64_t per_key_ = 0;
   std::uint64_t next_ = 0;
+  // per_key_ 0 marks a part no head axis crosses (the one scale of a
+  // single-block fp8_scaled matrix): copied whole.
 };
 
 // Grouped-to-tiled heads: destination j*K+g receives source g*(V/K)+j.
-// Dense F32/BF16, split MXFP8 (codes AND block scales), or split affine
+// Dense F32/BF16, split MXFP8 (codes AND block scales), split affine
 // 4/8-bit, groups 32/64/128, BF16/F16/F32 scales (codes AND block scales
-// AND biases), all unstacked.
+// AND biases), or fp8_scaled with ONE block the size of the matrix (the
+// codes permute, the one scale is copied), all unstacked.
 // Affine is rank 2 only; dense/MXFP8 remain rank 1 or 2. Rows are rank 2,
 // with unchanged prefix/suffix; columns cover a whole row. Quantized column
 // heads are whole encoding groups and packed code bytes. No decoding,

@@ -388,7 +388,19 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
 }
 // The one matcher (source_mapping.h IgnoredTensor), on the name and on its
 // source-prefix-stripped spelling.
-bool IgnoredTensor(const spec::Mapping& table, std::string_view name, std::uint32_t layers) {
+bool IgnoredTensor(const spec::Mapping& table, std::string_view name, std::uint32_t layers,
+                   std::uint32_t trailing = 0) {
+  // A trailing layer the stage does not hold (spec::Mapping::trailing_layers_key):
+  // every tensor under `blk.<n>.` with layers <= n < layers + trailing; one beyond
+  // them is no layer of the source's own count and stays unmapped (refused).
+  if (!table.trailing_layers_key.empty() && name.starts_with("blk.")) {
+    const auto digits = name.substr(4, name.find('.', 4) - 4);
+    std::uint32_t value = 0;
+    const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+    if (!digits.empty() && parsed.ec == std::errc{} && parsed.ptr == digits.data() + digits.size() &&
+        value >= layers && value - layers < trailing)
+      return true;
+  }
   const auto stripped = spec::StripSourceTensorPrefix(table, name);
   return import::IgnoredTensor(table.ignored_tensors, table.ignored_tensor_prefixes, name,
                                layers) ||
@@ -575,6 +587,7 @@ struct AssemblyInventory {
 };
 std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
                                                  const spec::Mapping& table, std::uint32_t layers,
+                                                 std::uint32_t trailing,
                                                  const TensorAssembly* selection = nullptr) {
   struct Group {
     TensorAssembly output{};
@@ -601,7 +614,7 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
       continue;
     }
     auto name = TensorName(table, source.container, tensor.name, layers, tensor.part);
-    if (!name && IgnoredTensor(table, tensor.name, layers)) {
+    if (!name && IgnoredTensor(table, tensor.name, layers, trailing)) {
       inventory.dispositions[ti] = {SourceDispositionKind::kAuxiliary, 1};
       continue;
     }
@@ -1039,6 +1052,9 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
   std::uint64_t metadata_bytes = 0, layers = 0, width = 0, selected = 0;
   // The source's total layer count (spec::Mapping::source_layers_key), 0 without one.
   std::uint64_t source_layers = 0;
+  // The trailing layers of the total that the stage does not hold
+  // (spec::Mapping::trailing_layers_key), 0 when the source states none.
+  std::uint64_t trailing_layers = 0;
   std::array<std::string_view, kRuleLimit> selected_keys{};
   std::array<const MetaValue*, kRuleLimit> selected_values{};
   bool architecture = false;
@@ -1079,6 +1095,10 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
           spec::MatchesCanonicalKey(m, m.source_layers_key, key->canonical) && integer &&
           *integer > 0)
         source_layers = static_cast<std::uint64_t>(*integer);
+      if (!m.trailing_layers_key.empty() &&
+          spec::MatchesCanonicalKey(m, m.trailing_layers_key, key->canonical) && integer &&
+          *integer >= 0)
+        trailing_layers = static_cast<std::uint64_t>(*integer);
       for (const auto& p : m.params)
         if (p.slot == spec::kStreamSlot && p.param == "width" &&
             spec::MatchesCanonicalKey(m, p.key, key->canonical) && integer && *integer > 0)
@@ -1233,6 +1253,12 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       if (*state == spec::RequirementState::kAbsent)
         return Bad("required source profile key is absent");
     }
+  }
+  if (trailing_layers != 0) {
+    if (trailing_layers >= layers)
+      return Bad("source trailing layers leave the stage no layer", ItemKind::kNone, kNoItem,
+                 Rule::kBounds);
+    layers -= trailing_layers;
   }
   if (!architecture || layers == 0 || layers > kLayerLimit || width == 0 ||
       width > components::kMaxStreamWidth)
@@ -1410,7 +1436,8 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     maximum = a.Add(maximum, rule.pattern.contains(spec::kLayerField) ? layers : 1);
   }
   const auto ignored = std::ranges::count_if(s.tensors, [&](const Tensor& tensor) {
-    return IgnoredTensor(t, tensor.name, static_cast<std::uint32_t>(layers));
+    return IgnoredTensor(t, tensor.name, static_cast<std::uint32_t>(layers),
+                         static_cast<std::uint32_t>(trailing_layers));
   });
   if (s.tensors.empty() ||
       (!IndexedSource(s, t) && s.tensors.size() - static_cast<std::size_t>(ignored) > maximum))
@@ -1451,7 +1478,8 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
         tensor.name.ends_with(".mxfp4_csf_exceptions") || tensor.name.ends_with(".g_idx") ||
         tensor.name == "g_idx" || tensor.name.ends_with(".weight_g_idx") ||
         tensor.name.ends_with(".weight_shape");
-    if ((!name && IgnoredTensor(t, tensor.name, static_cast<std::uint32_t>(layers))) ||
+    if ((!name && IgnoredTensor(t, tensor.name, static_cast<std::uint32_t>(layers),
+                                static_cast<std::uint32_t>(trailing_layers))) ||
         is_semantic) {
       const auto& extent = tensor.extent;
       const auto parts = format::PartsOf(tensor.format);
@@ -1645,7 +1673,8 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
   }
   if (!a.ok) return Bad("normalization bound overflow", ItemKind::kNone, kNoItem, Rule::kBounds);
   return NormalizationCost{bytes, work, payload, static_cast<std::uint32_t>(layers),
-                           static_cast<std::uint32_t>(layer_base)};
+                           static_cast<std::uint32_t>(layer_base),
+                           static_cast<std::uint32_t>(trailing_layers)};
 }
 
 std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapping& table,
@@ -1897,7 +1926,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
   std::optional<AssemblyInventory> assembled;
   if (IndexedSource(input, table)) {
     auto inventory =
-        Assemble(input, table, cost->layers, selected_output ? &*selected_output : nullptr);
+        Assemble(input, table, cost->layers, cost->trailing, selected_output ? &*selected_output : nullptr);
     if (!inventory) return std::unexpected(inventory.error());
     assembled = std::move(*inventory);
     if (selected_output) assembled->outputs.push_back(std::move(*selected_output));
@@ -1969,7 +1998,7 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     tensor.dtype = format::Info(tensor.format.encoding).name;
     const auto name = TensorName(table, input.container, tensor.name, cost->layers,
                                  format::PartRole::kData, true, cost->layer_base);
-    if (!name && IgnoredTensor(table, tensor.name, cost->layers)) continue;
+    if (!name && IgnoredTensor(table, tensor.name, cost->layers, cost->trailing)) continue;
     if (!name) return Bad("tensor mapping changed after preflight", ItemKind::kTensor, i);
     plan.canonical_.tensors.push_back({.name = Expand(*name),
                                        .format = tensor.format,

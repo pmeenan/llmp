@@ -48,6 +48,8 @@ struct NormalizationCost {
   // The source index of the stage's first layer (spec::Mapping::
   // source_layers_key: its total less `layers`; 0 without one).
   std::uint32_t layer_base = 0;
+  // The trailing layers the stage does not hold (spec::Mapping::trailing_layers_key).
+  std::uint32_t trailing = 0;
 };
 
 // A selected draft head's token list (`llmp import --draft-head`): one

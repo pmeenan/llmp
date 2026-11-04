@@ -796,6 +796,130 @@ TEST(Qwen38DenseGgufModelsTest, RecurrentLayersAgreeWithTheSchedule) {
       << refused.error().ToString();
 }
 
+// ornith-ai's Ornith-1.5-35B-A3B Q4_K_M (F2, docs/experiments/m35-ornith-35b):
+// llama.cpp's `qwen35moe` conversion. Its `block_count` (41) counts the MTP
+// head stored as the last block (`nextn_predict_layers` 1), which is not the
+// trunk's: the stage holds the 40 layers before it, every one a Gated
+// DeltaNet or gated full-attention layer (`lllf`) over a routed-expert block
+// (256 experts, 8 used) with a gated shared expert, and the trailing block's
+// tensors are left out as the source's own.
+TEST(OrnithGgufModelsTest, TheTrunkIsTheLayersBeforeTheMtpBlock) {
+  const std::filesystem::path path =
+      "/mnt/llm/checkpoints/hf/ornith-ai/"
+      "Ornith-1.5-35B-A3B-GGUF@12393612fd4f730ff5aadc23e9b8f9648aa49ceb/"
+      "Ornith-1.5-35B-Q4_K_M.gguf";
+  std::error_code ec;
+  ASSERT_TRUE(std::filesystem::exists(path, ec)) << "missing archived checkpoint " << path;
+  auto checkpoint = ReadCheckpoint(path);
+  ASSERT_TRUE(checkpoint) << checkpoint.error().ToString();
+  EXPECT_EQ(checkpoint->architecture, "qwen35moe");
+  const Checkpoint original = *checkpoint;
+  EXPECT_EQ(FindImportMapping("gguf", "qwen35moe"), &spec::mappings::Qwen35MoeGgufMapping());
+
+  auto bound = NormalizationBound(*checkpoint);
+  ASSERT_TRUE(bound) << bound.error().ToString();
+  const NormalizationLimits limits{bound->metadata_bytes, bound->work_units};
+  auto plan = Normalize(std::move(*checkpoint), limits);
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  const std::array<std::span<const spec::SourceTensor>, 1> tables{plan->canonical().tensors};
+  auto valid = components::ValidateSpec(plan->spec(), tables);
+  ASSERT_TRUE(valid) << valid.error();
+  ASSERT_EQ(plan->spec().stages.size(), 1U);
+  const auto& layers = plan->spec().stages[0].layers;
+  ASSERT_EQ(layers.size(), 40U);
+  for (std::size_t i = 0; i < layers.size(); ++i) {
+    const bool full = (i + 1) % 4 == 0;
+    std::vector<std::string_view> kinds;
+    for (const auto& c : layers[i].components) kinds.push_back(c.kind);
+    EXPECT_EQ(kinds, (std::vector<std::string_view>{full ? "attention.dense" : "attention.gdn",
+                                                    "ffn.moe"}))
+        << "layer " << i;
+    const auto* moe = layers[i].components[1].Find("experts");
+    ASSERT_NE(moe, nullptr);
+    EXPECT_EQ(std::get<std::int64_t>(moe->value), 256);
+    const auto* used = layers[i].components[1].Find("used");
+    ASSERT_NE(used, nullptr);
+    EXPECT_EQ(std::get<std::int64_t>(used->value), 8);
+  }
+  // No tensor of the trailing block is the stage's: all 17 are source
+  // tensors the stage does not read (blk.40.*).
+  std::size_t trailing = 0;
+  for (const auto& tensor : plan->canonical().tensors)
+    if (tensor.name.starts_with("blk.40.")) ++trailing;
+  EXPECT_EQ(trailing, 0U);
+
+  // Its approval (runtime/approvals.cc) pins this source.
+  const auto* approval = runtime::FindApprovalNamed("ornith-1.5-35b-a3b-q4_k_m");
+  ASSERT_NE(approval, nullptr);
+  EXPECT_EQ(approval->architecture, plan->canonical().architecture);
+  EXPECT_EQ(approval->container, plan->canonical().container);
+  EXPECT_TRUE(std::ranges::equal(approval->folds, plan->canonical().folds));
+  EXPECT_EQ(approval->tensors, plan->canonical().tensors.size());
+  const auto inventory = runtime::internal::CheckInventory(plan->canonical(), *approval);
+  EXPECT_TRUE(inventory) << (inventory ? "" : inventory.error());
+  EXPECT_EQ(base::ToHex(plan->spec().Digest()), approval->spec);
+
+  // A trailing count that leaves no layer, or that is not an integer, is refused.
+  for (const std::int64_t count : {41, 1000}) {
+    Checkpoint all = original;
+    auto entry = std::ranges::find(all.metadata, std::string_view("qwen35moe.nextn_predict_layers"),
+                                   &MetaEntry::key);
+    ASSERT_NE(entry, all.metadata.end());
+    entry->value = count;
+    auto refused = Normalize(std::move(all), limits);
+    EXPECT_FALSE(refused) << count;
+  }
+  // A tensor of a 42nd layer, past the declared trailing block, is no one's:
+  // refused, not left out.
+  Checkpoint stray = original;
+  const auto donor = std::ranges::find(stray.tensors, std::string("blk.40.attn_norm.weight"),
+                                       &Tensor::name);
+  ASSERT_NE(donor, stray.tensors.end());
+  Tensor extra = *donor;
+  extra.name = "blk.41.attn_norm.weight";
+  stray.tensors.push_back(extra);
+  EXPECT_FALSE(Normalize(std::move(stray), limits));
+  // Without a trailing count the 41st layer is a trunk layer, which the source cannot supply.
+  Checkpoint none = original;
+  auto entry = std::ranges::find(none.metadata, std::string_view("qwen35moe.nextn_predict_layers"),
+                                 &MetaEntry::key);
+  ASSERT_NE(entry, none.metadata.end());
+  entry->value = std::int64_t{0};
+  auto untrimmed = Normalize(std::move(none), limits);
+  EXPECT_FALSE(untrimmed) << "41 layers would need blk.40 to be a gated full-attention one";
+}
+
+// The archived ModelOpt NVFP4 checkpoint (F2): its 130 FP8 projections are
+// single-block fp8_scaled tensors, the value-head fold is planned over them,
+// and the spec validates.
+TEST(OrnithNvfp4ModelsTest, Fp8ProjectionsAreSingleBlockAndTheFoldIsPlanned) {
+  const std::filesystem::path path =
+      "/mnt/llm/checkpoints/hf/ornith-ai/"
+      "Ornith-1.5-35B-A3B-NVFP4@94e431d9cc47fa1986a7a1a4e9a80f7f118b03aa";
+  std::error_code ec;
+  ASSERT_TRUE(std::filesystem::exists(path, ec)) << "missing archived checkpoint " << path;
+  auto checkpoint = ReadCheckpoint(path);
+  ASSERT_TRUE(checkpoint) << checkpoint.error().ToString();
+  auto bound = NormalizationBound(*checkpoint);
+  ASSERT_TRUE(bound) << bound.error().ToString();
+  auto plan = Normalize(std::move(*checkpoint), {bound->metadata_bytes, bound->work_units});
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  const std::array<std::span<const spec::SourceTensor>, 1> tables{plan->canonical().tensors};
+  auto valid = components::ValidateSpec(plan->spec(), tables);
+  ASSERT_TRUE(valid) << valid.error();
+  std::size_t fp8 = 0;
+  for (const auto& t : plan->canonical().tensors) {
+    if (t.format.encoding != Encoding::kFp8Scaled || t.part != PartRole::kCodes) continue;
+    ++fp8;
+    EXPECT_EQ(t.format.params.block_rows, t.format.shape.ne[1]) << t.name;
+    EXPECT_EQ(t.format.params.block_cols, t.format.shape.ne[0]) << t.name;
+  }
+  EXPECT_EQ(fp8, 130U);
+  bool tiled = false;
+  for (const auto& f : plan->planned_folds()) tiled = tiled || f.fold == "gdn.value_heads_tiled";
+  EXPECT_TRUE(tiled);
+}
+
 // The same revision's MTP drafter (`mtp-Qwen3.8-27B-Q4_0.gguf`, llama.cpp's
 // `convert_hf_to_gguf.py --mtp`: general.architecture qwen35, block_count 65,
 // its NextN block stored as blk.64) imports by naming its component onto the

@@ -630,6 +630,12 @@ struct Mapping {
   // with `nextn_predict_layers` of them). The importer names them from 0
   // (canonical `blk.<i>`); a source layer before them maps to nothing.
   std::string_view source_layers_key{};
+  // Optional: a source key counting trailing layers of `layer_count_key`'s
+  // total that this stage does not hold (a GGUF target that stores its MTP
+  // head after the trunk: llama.cpp's `nextn_predict_layers`). The stage's
+  // layers are the total less this count; a source layer `blk.<n>` at or past
+  // them is not the stage's and is left out (another stage's, or none).
+  std::string_view trailing_layers_key{};
   std::string_view context_key{};
   std::string_view softcap_key{};
   std::string_view layer_types{};  // one letter a layer, repeating

@@ -143,6 +143,62 @@ TEST(ImportRouteTest, PermutationsCoverEveryByteInEitherPartOrder) {
   }
 }
 
+// ModelOpt FP8 (one scalar scale for the whole matrix, described as one
+// fp8_scaled block): the head permutation moves the codes' rows or columns and
+// copies the one scale whole, and a format with more than one block is refused.
+TEST(ImportRouteTest, SingleBlockFp8PermutesCodesAndCopiesTheScale) {
+  constexpr std::array<std::size_t, 6> source_heads{0, 3, 1, 4, 2, 5};
+  for (const auto axis : {HeadAxis::kRows, HeadAxis::kColumns}) {
+    format::TensorFormat format{
+        .encoding = Encoding::kFp8Scaled,
+        .layout = Layout::kSplit,
+        .shape = {.ne = axis == HeadAxis::kRows ? std::array<std::uint64_t, 4>{64, 9, 1, 1}
+                                                : std::array<std::uint64_t, 4>{192, 3, 1, 1},
+                  .rank = 2}};
+    format.params.block_rows = static_cast<std::uint32_t>(format.shape.ne[1]);
+    format.params.block_cols = static_cast<std::uint32_t>(format.shape.ne[0]);
+    auto permutation = HeadPermutationPlan::Make(
+        format, axis, 2, 6, axis == HeadAxis::kRows ? 1 : 32, axis == HeadAxis::kRows ? 2 : 0);
+    ASSERT_TRUE(permutation);
+    const auto find = [&](PartRole role) {
+      return std::ranges::find(permutation->parts(), role, &format::PartExtent::role);
+    };
+    const auto codes = find(PartRole::kCodes);
+    const auto scale = find(PartRole::kBlockScales);
+    ASSERT_TRUE(codes != permutation->parts().end() && scale != permutation->parts().end());
+    EXPECT_EQ(scale->bytes, 4U);
+    const auto row = static_cast<std::size_t>(format.shape.ne[0]);
+    std::vector<std::byte> source(static_cast<std::size_t>(codes->bytes));
+    for (std::size_t j = 0; j < source.size(); ++j) source[j] = static_cast<std::byte>(j * 7 % 251);
+    auto expected = source;
+    if (axis == HeadAxis::kRows) {
+      for (std::size_t h = 0; h < source_heads.size(); ++h)
+        std::copy_n(source.begin() + static_cast<std::ptrdiff_t>((2 + source_heads[h]) * row), row,
+                    expected.begin() + static_cast<std::ptrdiff_t>((2 + h) * row));
+    } else {
+      const auto head = row / 6;
+      for (std::size_t r = 0; r < 3; ++r)
+        for (std::size_t h = 0; h < source_heads.size(); ++h)
+          std::copy_n(source.begin() + static_cast<std::ptrdiff_t>(r * row + source_heads[h] * head),
+                      head, expected.begin() + static_cast<std::ptrdiff_t>(r * row + h * head));
+    }
+    auto code_plan = PartRoutePlan::Permute(*permutation, PartRole::kCodes);
+    ASSERT_TRUE(code_plan);
+    for (const std::size_t chunk : {1U, 3U, 37U, 4096U}) Check(*code_plan, source, expected, chunk);
+    const std::array<std::byte, 4> one_scale{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+    auto scale_plan = PartRoutePlan::Permute(*permutation, PartRole::kBlockScales);
+    ASSERT_TRUE(scale_plan);
+    for (const std::size_t chunk : {1U, 3U}) Check(*scale_plan, one_scale, one_scale, chunk);
+  }
+  // A blocked grid is not one scale: refused.
+  format::TensorFormat blocked{.encoding = Encoding::kFp8Scaled,
+                               .layout = Layout::kSplit,
+                               .shape = {.ne = {64, 9, 1, 1}, .rank = 2}};
+  blocked.params.block_rows = 3;
+  blocked.params.block_cols = 32;
+  EXPECT_FALSE(HeadPermutationPlan::Make(blocked, HeadAxis::kRows, 2, 6, 1, 2));
+}
+
 TEST(ImportRouteTest, ScalarIdentityWidensExactBitsAcrossFragmentBoundaries) {
   constexpr std::array<std::uint16_t, 8> bf16{0x0000, 0x8000, 0x0001, 0x3F80,
                                               0xBF80, 0x7F80, 0x7F81, 0xFFFF};

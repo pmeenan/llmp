@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F2 Q-gate, phase short, written 2026-11-04 before any native run. Derived from llama.cpp's own variance over the same 1,023 targets: all 20 ordered pairs of five geometries (512-row batches with flash attention on, 8, 64, 2048-row batches, flash attention off; README.md section 2): worst hard mismatches 48, worst mean |dNLL| 0.18269, worst |PPL change| 2.480%. Each bound is the reference's worst pair x 1.25 (hard 60, mean 0.23 rounded up, PPL 3.1). It governs the native run against EVERY one of the five reference dumps (all five must pass), never against one geometry.",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 60,
+  "max_abs_ppl_delta_pct": 3.1,
+  "max_mean_abs_nll_diff": 0.23
+ }
+}

@@ -204,7 +204,7 @@ inline std::string V1IdsPath() {
 // "qwen38-gguf", "qwen38-modelopt", "qwen38-modelopt-mtp", "qwen38-mlx",
 // "deepseek", "deepseek-iq2xxs", "dspark", "qwen2-fp16", "qwen2-exl3-4.0",
 // "qwen2-exl3-4.5", "llama32-1b-q8_0", "llama32-1b-q4_k_m", "qwen38-27b-q4_k_m",
-// "qwen38-27b-mtp-q4_0", and the Qwen-Image composition
+// "qwen38-27b-mtp-q4_0", "ornith-1.5-35b-a3b-q4_k_m", and the Qwen-Image composition
 // "qwen-image" with its "qwen-image-text-encoder", "qwen-image-transformer" and "qwen-image-vae"),
 // nullopt for a name it does not have.
 inline std::optional<std::string> V1IdNamed(std::string_view name) {

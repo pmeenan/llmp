@@ -1587,6 +1587,20 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   reference's self-variance (closing run `f1-final`). The EXL3, FP8 and MLX forms of
   this model are slices F10a, F11c and F12.
 
+## Ornith 1.5 35B-A3B
+
+- **Architecture:** `qwen35moe` (`Qwen35MoeGgufMapping`, `spec/mappings/qwen35.cc`): 30 `attention.gdn` and 10 gated `attention.dense` layers (`lllf`) over `ffn.moe` (256 experts, 8 used, gated shared expert); the GGUF's trailing MTP block is not imported.
+- **Checkpoints:** `ornith-ai/Ornith-1.5-35B-A3B-GGUF@12393612` Q4_K_M (artifact `4eb3be32b031e9f338aa94c8484ce8b0f30a7ae1216d05174699f16d804d1efb`, `approvals.cc` `ornith-1.5-35b-a3b-q4_k_m`: context 262,144, 12 slots); `ornith-ai/Ornith-1.5-35B-A3B@10fbf86f` BF16 (`8f60f8fc…`); `-NVFP4@94e431d9` ModelOpt mixed FP8/NVFP4 (`24c01b82…`). The last two are imported and gated but not approved.
+- **Template:** the GGUF's `tokenizer.chat_template` `f55f5293…` (not the checkpoint's `182e77dd…`), rendered by the Jinja interpreter; equals transformers' on 17 fixture cases.
+- **Verified (spark, 2026-11-04, [report](experiments/m35-ornith-35b/README.md)):** Q4_K_M against llama.cpp v0.6.0: scores within bounds derived from the reference's geometry variance (10 of 10), prefill +96%/+89% and decode +6%/+8% at 8K/32K, C1-C12 aggregate +3% to +12%, swap with Gemma 3 4B 12/12 exact, 262,080-token prompt in 147.5 s with output equal to llama.cpp's, memory 1.06x in shared mode. **Greedy rule not met** at one C12 request. BF16 against transformers: short gate passes; NVFP4 against vLLM: short hard-mismatch bound **fails**; both about 36% slower than vLLM at 8K prefill (hypothesis, README section 9).
+- **Divergences from the checkpoints (recorded, not refused):**
+  - The NVFP4 checkpoint declares static FP8 activation scaling (W8A8: `input_scale` on its 130 FP8 attention and linear-attention projections). The importer keeps the weights in their FP8 encoding and ignores `input_scale`, so native runs those projections W8A16. A W8A8 FP8 mode that consumes `input_scale` stays a possible per-alias speed lever (owed, not built; no BACKLOG file exists in the tree, so it is recorded here and in the F2 report).
+  - The same checkpoint declares an FP8 KV cache (`kv_cache_quant_algo FP8`, with no scale tensors); native keeps F16 K/V, and the vLLM reference is run with `--kv-cache-dtype auto` to match.
+  - The Q4_K_M GGUF carries the checkpoint's MTP head as a trailing block; it is not imported (slice P2d).
+  - The served chat template is the GGUF publisher's (`f55f5293…`); it differs from the checkpoint's `182e77dd…` only in merging two leading system messages.
+- **Accepted exception (orchestrator, 2026-11-04):** the Q-gate's greedy rule fails at C12 (request 6, step 33, solo margin 0.871 against the pre-registered 0.783, deterministic across seven runs); C1-C8 pass and the same-prompt and slot-order contamination checks are clean. Accepted as batch-shape numerics; `max_slots` stays 12.
+- **Status:** Q4_K_M served (component engine), pending review; BF16 passes its short gate; NVFP4 fails its short hard-mismatch bound (85/73/70 against 65 versus vLLM's own spread with a BF16 KV cache, mean and PPL pass) and both are slower than vLLM at 8K prefill.
+
 ## Qwen3.5 Dense and MoE
 
 - **Architecture:** `qwen35` (`spec/mappings/qwen35.*`: hybrid linear attention and

@@ -2106,6 +2106,21 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         short draft-logit gate; a models test holds the drafter to a
         committed llama.cpp golden. Open
         until the orchestrator's review lands it.
+      - [ ] Ornith 1.5 35B-A3B Q4_K_M (slice F2): imported through
+        `Qwen35MoeGgufMapping` and served on the shared engine, pinned in
+        `approvals.cc`, and run through the Q-gate against llama.cpp v0.6.0
+        ([report](experiments/m35-ornith-35b/README.md)). Bounds were set from
+        the reference's own variance across five geometries (mean |ΔNLL| about
+        0.2, 356-415 hard mismatches at 8K) and all ten comparisons pass; speed
+        (prefill +96%/+89%, decode +6%/+8%), C1-C12 speed, the swap, 262K
+        context and memory (1.06x) pass; the greedy rule fails at one C12
+        request (margin 0.871 against the pre-registered 0.783); the GGUF's
+        chat template differs from the checkpoint's and is interpreted. Rule
+        11: BF16 passes its short gate against transformers; NVFP4 imports
+        after three importer changes but fails its short hard-mismatch bound against
+        vLLM bf16-KV (70-85 hard against 65; mean and PPL pass); both are
+        36% slower than vLLM at 8K prefill (cause a hypothesis; owed to the CP
+        carried-perf slice). Open until the orchestrator's review lands it.
 - [x] **Concurrent requests with continuous batching** (the owner,
       2026-09-29; [compatible cohort group batching, copy-on-fork and starvation-bounded aging](experiments/m35-concurrent-batching-and-fork-scheduler/README.md), [diffusion phase cohort batching](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md), [shared-prefix checkpoint reuse](experiments/m35-shared-prefix-reuse/README.md)). The primary workload includes an agent plus
       subagents, which is several concurrent requests on the same

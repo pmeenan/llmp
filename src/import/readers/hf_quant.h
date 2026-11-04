@@ -52,12 +52,17 @@
 // scales even in a configured module) stays dense: the reader refuses
 // only what it cannot describe correctly.
 //
+// ModelOpt FP8 (a MIXED_PRECISION module with quant_algo FP8): M.weight
+// F8_E4M3 [N, K] with one F32 M.weight_scale (a scalar) that multiplies the
+// codes: {fp8_scaled, kSplit, [K, N]} with a single block the size of the
+// matrix (block_rows N, block_cols K), parts kCodes and kBlockScales.
+//
 // Recognized and refused, naming why: compressed-tensors other than
 // `dense` (its NVFP4 global scale is the reciprocal of NVFP4's tensor
 // scale, so describing it needs a fold), AWQ and GPTQ (the affine
 // encoding with zero points, but packed across output columns, AWQ's in
-// its own nibble order: no layout yet), ModelOpt FP8 and
-// algorithms outside those described here, MLX's `quantization` object (the MLX
+// its own nibble order: no layout yet), ModelOpt algorithms outside those
+// described here, MLX's `quantization` object (the MLX
 // reader's), EXL3 (the EXL3 reader's), and any other method. With no
 // quantization config every tensor is dense.
 
@@ -86,7 +91,12 @@ enum class QuantScheme : std::uint8_t {
   kAwq,
   kGptq,
   kCompressedNvfp4,
-  kCompressedPack
+  kCompressedPack,
+  // ModelOpt's FP8 (quant_algo FP8, per module of a MIXED_PRECISION export):
+  // M.weight F8_E4M3 [N, K] and one F32 M.weight_scale for the whole matrix
+  // (a scalar), described as kFp8Scaled with one block, N x K. The module's
+  // static activation scale (M.input_scale) stays a separate dense tensor.
+  kFp8Tensor
 };
 
 struct CompressedPackGroup {

@@ -13,8 +13,8 @@
 namespace llmp::spec::mappings {
 namespace {
 using enum ValueType;
-constexpr std::array<std::string_view, 5> kQwen35SourceArchitectures{
-    "qwen35moe", "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"};
+constexpr std::array<std::string_view, 4> kQwen35SourceArchitectures{
+    "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"};
 constexpr std::array<std::string_view, 4> kQwen35Containers{"gguf", "safetensors", "mlx", "exl3"};
 constexpr std::array kQwen35LayerTypeCodes{
     LayerTypeCode{.value = 0, .type = 'l', .label = "linear_attention"},
@@ -322,6 +322,27 @@ constexpr auto kQwen35TensorAliases = Aliases(
 constexpr std::array<std::string_view, 7> kQwen35IgnoredPrefixes{
     "model.vision_tower.",    "model.visual.", "vision_tower.",      "visual.",
     "multi_modal_projector.", "mtp.",          "language_model.mtp."};
+// The per-tensor activation scales (`input_scale`) of a ModelOpt mixed-precision
+// export's FP8 attention and linear-attention projections: the matrices' own
+// encodings are bound and the activations stay in the engine's precision, so
+// these are source provenance, not inputs (the dense mappings leave theirs out
+// the same way).
+constexpr std::array<std::string_view, 14> kQwen35IgnoredTensors{
+    "model.language_model.layers.{layer}.linear_attn.in_proj_qkv.input_scale",
+    "model.language_model.layers.{layer}.linear_attn.in_proj_z.input_scale",
+    "model.language_model.layers.{layer}.linear_attn.out_proj.input_scale",
+    "model.language_model.layers.{layer}.self_attn.q_proj.input_scale",
+    "model.language_model.layers.{layer}.self_attn.k_proj.input_scale",
+    "model.language_model.layers.{layer}.self_attn.v_proj.input_scale",
+    "model.language_model.layers.{layer}.self_attn.o_proj.input_scale",
+    "model.layers.{layer}.linear_attn.in_proj_qkv.input_scale",
+    "model.layers.{layer}.linear_attn.in_proj_z.input_scale",
+    "model.layers.{layer}.linear_attn.out_proj.input_scale",
+    "model.layers.{layer}.self_attn.q_proj.input_scale",
+    "model.layers.{layer}.self_attn.k_proj.input_scale",
+    "model.layers.{layer}.self_attn.v_proj.input_scale",
+    "model.layers.{layer}.self_attn.o_proj.input_scale",
+};
 // The Clef GGUF's decision head: `decision.*`, its blocks `dec.blk.*` and
 // its question-type embedding `token_types.weight`.
 constexpr std::array<std::string_view, 3> kClefIgnoredPrefixes{"decision.", "dec.", "token_types."};
@@ -406,6 +427,7 @@ constexpr Mapping kQwen35Mapping{
     .lists = kQwen35Lists,
     .extended_components = true,
     .semantic = kQwen35Semantic,
+    .ignored_tensors = kQwen35IgnoredTensors,
     .ignored_tensor_prefixes = kQwen35IgnoredPrefixes,
 };
 
@@ -609,8 +631,34 @@ constexpr Mapping kClefMapping = [] {
   m.ignored_tensor_prefixes = kClefIgnoredPrefixes;
   return m;
 }();
+
+// llama.cpp's GGUF conversion of the routed-expert series (arch `qwen35moe`,
+// its keys under `qwen35moe.`): the same tables. Its file also holds the
+// checkpoint's MTP head as one trailing block (`blk.<block_count - 1>` with
+// `nextn_predict_layers` of them), which is not the trunk's: the stage's
+// layers are the total less those (Mapping::trailing_layers_key).
+constexpr std::array<std::string_view, 1> kQwen35MoeContainers{"gguf"};
+constexpr auto kQwen35MoeAuxiliary = [] {
+  std::array<AuxiliaryNamespace, kQwen35Auxiliary.size() + 1> out{};
+  std::ranges::copy(kQwen35Auxiliary, out.begin());
+  out[kQwen35Auxiliary.size()] = AuxiliaryNamespace{
+      "qwen35moe.ssm.inner_size", "linear value width stated by its output projection",
+      "blk.0.ssm_out.weight", 0};
+  return out;
+}();
+constexpr Mapping kQwen35MoeGgufMapping = [] {
+  Mapping m = kQwen35Mapping;
+  m.architecture = "qwen35moe";
+  m.source_architectures = {};
+  m.key_prefix = "qwen35moe";
+  m.trailing_layers_key = "nextn_predict_layers";
+  m.containers = kQwen35MoeContainers;
+  m.auxiliary = kQwen35MoeAuxiliary;
+  return m;
+}();
 }  // namespace
 
+const Mapping& Qwen35MoeGgufMapping() { return kQwen35MoeGgufMapping; }
 const Mapping& Qwen35Mapping() { return kQwen35Mapping; }
 const Mapping& Qwen35MtpMapping() { return kQwen35MtpMapping; }
 const Mapping& ClefBackboneMapping() { return kClefMapping; }

@@ -1523,6 +1523,66 @@ TEST(ImportQuantizationTest, PairsMxfp8AndMixedPrecision) {
             Rule::kQuantization);
 }
 
+// ModelOpt FP8 beside NVFP4 in a MIXED_PRECISION export (Ornith 1.5's NVFP4
+// checkpoint, slice F2): the FP8 module's weight and its one scalar F32 scale
+// are one fp8_scaled tensor with a single block the size of the matrix, its
+// activation scale stays a dense tensor of its own; a module the config does
+// not list as FP8 keeps its scalar scale dense, as before.
+TEST(ImportQuantizationTest, PairsModelOptFp8WithOneScalarScale) {
+  const std::string mixed = R"({"quant_method":"modelopt","quant_algo":"MIXED_PRECISION",
+    "quantized_layers":{"layers.0.attn.q_proj":{"quant_algo":"FP8"},
+                        "layers.0.mlp.experts":{"quant_algo":"W4A16_NVFP4","group_size":16}},
+    "config_groups":{},"ignore":[]})";
+  const auto config = [&](std::string_view q) {
+    return std::format(R"({{"model_type":"t","quantization_config":{}}})", q);
+  };
+  const auto parse = [&](std::vector<Entry> entries) {
+    return ParseSafetensors(Shard(std::move(entries)), config(mixed), mixed);
+  };
+  const auto ok = parse({E("layers.0.attn.q_proj.weight", "F8_E4M3", {8, 32}),
+                         E("layers.0.attn.q_proj.weight_scale", "F32", {}),
+                         E("layers.0.attn.q_proj.input_scale", "F32", {}),
+                         E("layers.0.attn.k_proj.weight", "F8_E4M3", {4, 32}),
+                         E("layers.0.attn.k_proj.weight_scale", "F32", {})});
+  ASSERT_TRUE(ok.has_value()) << ok.error().ToString();
+  const Tensor& weight = Named(*ok, "layers.0.attn.q_proj.weight");
+  EXPECT_EQ(weight.format.encoding, Encoding::kFp8Scaled);
+  EXPECT_EQ(weight.format.shape.ne[0], 32U);
+  EXPECT_EQ(weight.format.shape.ne[1], 8U);
+  EXPECT_EQ(weight.format.params.block_rows, 8U);
+  EXPECT_EQ(weight.format.params.block_cols, 32U);
+  EXPECT_EQ(weight.part, PartRole::kCodes);
+  EXPECT_EQ(weight.extent.bytes, 256U);
+  const Tensor& scale = Named(*ok, "layers.0.attn.q_proj.weight_scale");
+  EXPECT_EQ(scale.format, weight.format);
+  EXPECT_EQ(scale.part, PartRole::kBlockScales);
+  EXPECT_EQ(scale.extent.bytes, 4U);
+  EXPECT_EQ(scale.dims, (std::vector<std::uint64_t>{1, 1}));
+  EXPECT_NE(Named(*ok, "layers.0.attn.q_proj.input_scale").format, weight.format);
+  // k_proj is not listed: its scalar scale is a tensor of its own.
+  EXPECT_NE(Named(*ok, "layers.0.attn.k_proj.weight").format.encoding, Encoding::kFp8Scaled);
+
+  // Top-level quant_algo FP8: every module with a scalar scale is one block.
+  const std::string root = R"({"quant_method":"modelopt","quant_algo":"FP8"})";
+  const auto top = ParseSafetensors(
+      Shard({E("m.weight", "F8_E4M3", {8, 32}), E("m.weight_scale", "F32", {})}),
+      std::format(R"({{"model_type":"t","quantization_config":{}}})", root), root);
+  ASSERT_TRUE(top.has_value()) << top.error().ToString();
+  EXPECT_EQ(Named(*top, "m.weight").format.encoding, Encoding::kFp8Scaled);
+  EXPECT_EQ(Named(*top, "m.weight").format.params.block_rows, 8U);
+
+  // A scale that is not one F32 value, or codes that are not E4M3, are refused.
+  EXPECT_EQ(RuleOf(parse({E("layers.0.attn.q_proj.weight", "F8_E4M3", {8, 32}),
+                          E("layers.0.attn.q_proj.weight_scale", "F16", {})})),
+            Rule::kQuantization);
+  EXPECT_EQ(RuleOf(parse({E("layers.0.attn.q_proj.weight", "F8_E4M3", {8, 32}),
+                          E("layers.0.attn.q_proj.weight_scale", "F32", {8})})),
+            Rule::kQuantization);
+  EXPECT_EQ(RuleOf(parse({E("layers.0.attn.q_proj.weight", "BF16", {8, 32}),
+                          E("layers.0.attn.q_proj.weight_scale", "F32", {})})),
+            Rule::kQuantization);
+}
+
 TEST(ImportQuantizationTest, PairsHfBlockFp8WithInverseF32ScaleGrid) {
   const std::string config = R"({"model_type":"t","quantization_config":
     {"quant_method":"fp8","weight_block_size":[3,2],"activation_scheme":"dynamic"}})";
@@ -1746,7 +1806,6 @@ TEST(ImportQuantizationTest, RecognizesAndRefusesMethods) {
           R"({"quant_method":"gptq","bits":3,"group_size":128})",
           R"({"quant_method":"gptq","bits":4,"group_size":256})",
           R"({"quant_method":"bitsandbytes"})",
-          R"({"quant_method":"modelopt","quant_algo":"FP8"})",
           R"({"quant_method":"modelopt","quant_algo":"MIXED_PRECISION","quantized_layers":{"a":{"quant_algo":"INT4_AWQ"}}})",
           R"({"group_size":64,"bits":4})",
       }) {

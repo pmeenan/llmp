@@ -321,6 +321,36 @@ TEST(ChatTemplates, InterpreterReproducesEveryFixture) {
   }
 }
 
+// Ornith 1.5's GGUF carries its own template (`tokenizer.chat_template` of
+// ornith-ai/Ornith-1.5-35B-A3B-GGUF@12393612, SHA-256 `f55f5293…`), not the
+// checkpoint's `chat_template.jinja` (`182e77dd…`): it merges a leading pair of
+// system or developer messages. No native renderer is pinned to it, so the chat
+// route renders it through the interpreter; that rendering equals transformers'
+// (docs/experiments/m35-ornith-35b/render_fixture.py) on every case of its
+// fixture.
+TEST(ChatTemplates, OrnithGgufTemplateIsInterpretedAndReproducesTransformers) {
+  const std::string text = Template("ornith-1.5-gguf");
+  const json::Document doc = LoadJson("chat/ornith-1.5-gguf.json");
+  EXPECT_EQ(Get(doc.root(), "template_sha256").string(),
+            "f55f52930aa8bf44ab5cb85f99370fcc3c56e9a85640b812086d5330bce5d86b");
+  auto t = chat::ChatTemplate::ForText(text, QwenFacts());
+  ASSERT_TRUE(t.has_value()) << t.error();
+  EXPECT_EQ(t->how(), chat::ChatTemplate::How::kInterpreted);
+  const json::Value cases = Get(doc.root(), "cases");
+  std::size_t rendered = 0;
+  for (std::size_t i = 0; i < cases.size(); ++i) {
+    const json::Value c = cases.at(i);
+    const std::string_view name = Get(c, "name").string();
+    std::deque<json::Document> arguments;
+    const chat::Conversation conv = ConversationFrom(c, &arguments);
+    const auto r = t->Render(conv);
+    ASSERT_TRUE(r.has_value()) << name << ": " << r.error().ToString();
+    EXPECT_EQ(r->text, Get(c, "text").string()) << name;
+    ++rendered;
+  }
+  EXPECT_GE(rendered, 15U);
+}
+
 // An interpreted template marks the control tokens its own text placed,
 // never one in a message, and reports where the generation prompt starts.
 TEST(ChatTemplates, InterpretedRenderingsMarkOnlyTemplateTokens) {

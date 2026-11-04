@@ -304,18 +304,27 @@ std::expected<HeadPermutationPlan, Error> HeadPermutationPlan::Make(
        format.params.scale == format::AffineScale::kF16 ||
        format.params.scale == format::AffineScale::kF32) &&
       !format.params.tensor_scale;
+  // ModelOpt FP8's whole-matrix block: the codes are one byte an element, rows
+  // and columns addressable, and the one scale belongs to every head.
+  const bool single_block_fp8 =
+      format.encoding == Encoding::kFp8Scaled && format.layout == Layout::kSplit &&
+      format.shape.rank == 2 && format.params.block_rows == format.shape.ne[1] &&
+      format.params.block_cols == format.shape.ne[0] && !format.params.tensor_scale;
   if (!parts || format.stacked != 1 || format.shape.rank < 1 || format.shape.rank > 2 ||
       !((dense && format.layout == Layout::kDense) ||
         (format.encoding == Encoding::kMxfp8 && format.layout == Layout::kSplit &&
          !format.params.tensor_scale) ||
-        affine)) {
+        affine || single_block_fp8)) {
     return Refuse(
-        "head permutation needs unstacked dense F32/F16/BF16, split MXFP8 or affine4/BF16/group32");
+        "head permutation needs unstacked dense F32/F16/BF16, split MXFP8, affine4/BF16/group32 "
+        "or single-block fp8_scaled");
   }
   if ((dense && (parts->size() != 1 || !parts->Find(PartRole::kData))) ||
       (format.encoding == Encoding::kMxfp8 &&
        (parts->size() != 2 || !parts->Find(PartRole::kCodes) ||
         !parts->Find(PartRole::kBlockScales))) ||
+      (single_block_fp8 && (parts->size() != 2 || !parts->Find(PartRole::kCodes) ||
+                            !parts->Find(PartRole::kBlockScales))) ||
       (affine && (parts->size() != 3 || !parts->Find(PartRole::kCodes) ||
                   !parts->Find(PartRole::kBlockScales) ||
                   !(format.params.zero_point ? parts->Find(PartRole::kZeros)
@@ -347,6 +356,7 @@ std::expected<HeadPermutationPlan, Error> HeadPermutationPlan::Make(
   // PartsOf checked the whole byte products. Each part is row-addressable;
   // every derived head/prefix interval is bounded by that whole part.
   for (const format::PartExtent& part : parts->parts()) {
+    if (single_block_fp8 && part.role == PartRole::kBlockScales) continue;
     if (!format::RowBytes(format, part.role)) return Refuse("head part has no addressable rows");
   }
   HeadPermutationPlan plan;
@@ -364,6 +374,13 @@ std::expected<HeadPermutationCursor, Error> HeadPermutationPlan::CursorFor(
     format::PartRole part) const {
   const auto extent = parts_.Find(part);
   if (!extent) return Refuse("head permutation cursor names an absent part");
+  if (format_.encoding == format::Encoding::kFp8Scaled && part == format::PartRole::kBlockScales) {
+    HeadPermutationCursor cursor;
+    cursor.axis_ = axis_;
+    cursor.part_ = part;
+    cursor.bytes_ = extent->bytes;
+    return cursor;
+  }
   const auto row_bytes = format::RowBytes(format_, part);
   if (!row_bytes) return Refuse("head part has no addressable rows");
   HeadPermutationCursor cursor;
@@ -385,7 +402,9 @@ std::expected<std::optional<CopyRun>, Error> HeadPermutationCursor::Next(
   if (maximum_bytes == 0) return Refuse("a head-permutation run must hold bytes");
   if (next_ == bytes_) return std::optional<CopyRun>();
   CopyRun run{.part = part_, .source = next_, .destination = next_, .bytes = bytes_ - next_};
-  if (axis_ == HeadAxis::kRows && next_ < first_) {
+  if (per_key_ == 0) {
+    // A part no head axis crosses: copied whole.
+  } else if (axis_ == HeadAxis::kRows && next_ < first_) {
     run.bytes = first_ - next_;
   } else if (axis_ == HeadAxis::kColumns || next_ < end_) {
     const std::uint64_t base =

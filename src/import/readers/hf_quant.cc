@@ -190,8 +190,9 @@ std::expected<Quantization, Error> ModelOpt(json::Value object) {
                         "weight_scale_encoding is supported only for NVFP4 and MXFP8");
         }
       }
-      if (*layer_algorithm != "FP8" && *layer_algorithm != "Q8_0" &&
-          *layer_algorithm != "IQ2_XXS") {
+      if (*layer_algorithm == "FP8") {
+        q.layers.emplace(std::string(layers->key(i)), QuantScheme::kFp8Tensor);
+      } else if (*layer_algorithm != "Q8_0" && *layer_algorithm != "IQ2_XXS") {
         auto scheme = LayerScheme(*layer_algorithm, layer.find("group_size"));
         if (!scheme) {
           return std::unexpected(scheme.error());
@@ -213,11 +214,15 @@ std::expected<Quantization, Error> ModelOpt(json::Value object) {
                       "weight_scale_encoding is supported only for NVFP4 and MXFP8");
       }
     }
-    auto scheme = LayerScheme(q.algorithm, object.find("group_size"));
-    if (!scheme) {
-      return std::unexpected(scheme.error());
+    if (q.algorithm == "FP8") {
+      q.scheme = QuantScheme::kFp8Tensor;  // every module: ModelOpt per-tensor FP8
+    } else {
+      auto scheme = LayerScheme(q.algorithm, object.find("group_size"));
+      if (!scheme) {
+        return std::unexpected(scheme.error());
+      }
+      q.scheme = *scheme;
     }
-    q.scheme = *scheme;
   }
   auto exclude = Patterns(object);
   if (!exclude) {
@@ -894,6 +899,29 @@ std::expected<format::TensorFormat, Error> Describe(QuantScheme scheme, const Pa
   const auto refuse = [&](std::string_view reason) {
     return RefuseTensor(Rule::kQuantization, reason, w, p.weight);
   };
+  if (scheme == QuantScheme::kFp8Tensor) {
+    if (w.dims.size() != 2 || w.dtype != "F8_E4M3" || s.dtype != "F32" || Elements(s) != 1 ||
+        s.dims.size() > 2 || p.tensor_scale || w.dims[0] > std::numeric_limits<std::uint32_t>::max() ||
+        w.dims[1] > std::numeric_limits<std::uint32_t>::max()) {
+      return refuse("a ModelOpt FP8 weight that is not E4M3 codes [N, K] with one F32 scale");
+    }
+    // One block the size of the matrix: the scale grid is 1 x 1.
+    format::TensorFormat f{.layout = format::Layout::kSplit};
+    f.encoding = Encoding::kFp8Scaled;
+    f.shape = {.ne = {w.dims[1], w.dims[0], 1, 1}, .rank = 2};
+    f.params.block_rows = static_cast<std::uint32_t>(w.dims[0]);
+    f.params.block_cols = static_cast<std::uint32_t>(w.dims[1]);
+    const auto grid = format::Fp8ScaleShapeOf(f);
+    const auto parts = format::PartsOf(f);
+    if (!grid || grid->ne[0] != 1 || grid->ne[1] != 1 || !parts) {
+      return refuse("a ModelOpt FP8 weight whose scale grid is not one block");
+    }
+    if (parts->Find(PartRole::kCodes)->bytes != w.extent.bytes ||
+        parts->Find(PartRole::kBlockScales)->bytes != s.extent.bytes) {
+      return refuse("a ModelOpt FP8 weight whose part sizes disagree with its source");
+    }
+    return f;
+  }
   if (w.dims.size() != 2 || s.dims.size() != 2) {
     return refuse("a scaled weight or its scales of other than two dimensions");
   }
@@ -1805,12 +1833,14 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
       }
     }
     const auto weight = find(module + ".weight");
-    if (!weight || (!is_csf && Elements(tensors[i]) <= 1 && tensors[*weight].dtype == "F8_E4M3")) {
-      continue;  // not a weight's block scales: a tensor of its own, dense
-    }
+    if (!weight) continue;
     const auto covered = Configured(q, module, budget);
     if (!covered) {
       return Refuse(Rule::kBounds, "quantization exclusions beyond the reader's matching budget");
+    }
+    if (!is_csf && Elements(tensors[i]) <= 1 && tensors[*weight].dtype == "F8_E4M3" &&
+        covered->scheme != QuantScheme::kFp8Tensor) {
+      continue;  // not a weight's block scales: a tensor of its own, dense
     }
 
     std::optional<std::size_t> exc_index{};
@@ -1917,6 +1947,9 @@ std::expected<void, Error> ApplyQuantization(const std::optional<Quantization>& 
     };
     set(*weight, PartRole::kCodes);
     set(i, PartRole::kBlockScales);
+    // One scalar scale is the 1 x 1 grid of the matrix's single block: the same
+    // four bytes, described with the grid's two dimensions.
+    if (*scheme == QuantScheme::kFp8Tensor) tensors[i].dims = {1, 1};
     if (pair.tensor_scale) {
       const std::size_t s2 = *pair.tensor_scale;
       if (described[s2] && tensors[s2].format != *f) {

@@ -1119,9 +1119,20 @@ std::expected<Made, std::string> MakeStage(const Mapping& mapping, const Source&
     }
   }
   const ParamValue* found = FindValue(mapping, by_key, mapping.layer_count_key);
-  const auto layers = Count(found, mapping.layer_count_key, 1, kMaxLayers);
+  auto layers = Count(found, mapping.layer_count_key, 1, kMaxLayers);
   if (!layers) {
     return std::unexpected(layers.error());
+  }
+  // The trailing layers the stage does not hold (Mapping::trailing_layers_key).
+  if (!mapping.trailing_layers_key.empty()) {
+    if (const ParamValue* tv = FindValue(mapping, by_key, mapping.trailing_layers_key);
+        tv != nullptr) {
+      const auto trailing = Count(tv, mapping.trailing_layers_key, 0, kMaxLayers);
+      if (!trailing) return std::unexpected(trailing.error());
+      if (*trailing >= *layers)
+        return Refuse(mapping.trailing_layers_key, "trailing layers leave the stage no layer");
+      *layers -= *trailing;
+    }
   }
   if (auto ok = CheckRequirements(mapping, by_key); !ok) {
     return std::unexpected(ok.error());
@@ -1477,6 +1488,7 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::DsparkMapping(),
                                  &mappings::Qwen2Mapping(),
                                  &mappings::Qwen35Mapping(),
+                                 &mappings::Qwen35MoeGgufMapping(),
                                  &mappings::ClefBackboneMapping(),
                                  &mappings::LlamaMapping(),
                                  &mappings::MistralMapping(),
@@ -1612,6 +1624,7 @@ std::expected<ResolvedMapping, std::string> ResolveSourceMapping(const Mapping& 
   }
   m.layer_count_key = key(m.layer_count_key);
   m.source_layers_key = key(m.source_layers_key);
+  m.trailing_layers_key = key(m.trailing_layers_key);
   m.context_key = key(m.context_key);
   m.softcap_key = key(m.softcap_key);
   m.folds = d->folds;
@@ -1955,6 +1968,7 @@ std::vector<std::string> SourceKeys(const Mapping& m) {
   }
   add(m.layer_count_key);
   add(m.source_layers_key);
+  add(m.trailing_layers_key);
   add(m.context_key);
   add(m.softcap_key);
   add(m.layer_type_key);
@@ -2057,6 +2071,10 @@ Status ValidateMapping(const Mapping& m) {
   if (!m.source_layers_key.empty() &&
       (!IsText(m.source_layers_key) || m.source_layers_key == m.layer_count_key))
     return Refuse(where, "an invalid source layer count key");
+  if (!m.trailing_layers_key.empty() &&
+      (!IsText(m.trailing_layers_key) || m.trailing_layers_key == m.layer_count_key ||
+       !m.source_layers_key.empty()))
+    return Refuse(where, "an invalid trailing layer count key");
   if (!m.source_key_prefix.empty() &&
       (!m.source_key_prefix.ends_with('.') ||
        !IsText(m.source_key_prefix.substr(0, m.source_key_prefix.size() - 1))))

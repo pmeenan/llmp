@@ -120,6 +120,7 @@ std::uint8_t KeyTypes(const spec::Mapping& m, std::string_view key, bool allow_u
   if (m.draft && (matches(m.draft->depth_key) || matches(m.draft->fill_key))) add(kInteger);
   if (matches(m.layer_count_key)) add(kInteger);
   if (matches(m.source_layers_key)) add(kInteger);
+  if (matches(m.trailing_layers_key)) add(kInteger);
   if (matches(m.context_key)) add(kInteger);
   if (matches(m.softcap_key)) add(kInteger | kReal);
   if (matches(m.layer_type_key)) add(kIntegers | kText);
@@ -426,7 +427,9 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
       (!table.extended_components && !m.layer_type_key.empty()) ||
       !spec::IsSourceKey(spec::CanonicalKey(m, m.layer_count_key)) ||
       (!m.source_layers_key.empty() &&
-       !spec::IsSourceKey(spec::CanonicalKey(m, m.source_layers_key))))
+       !spec::IsSourceKey(spec::CanonicalKey(m, m.source_layers_key))) ||
+      (!m.trailing_layers_key.empty() &&
+       !spec::IsSourceKey(spec::CanonicalKey(m, m.trailing_layers_key))))
     return Invalid();
   for (const auto& slot : m.slots)
     if (!table.extended_components &&
@@ -544,6 +547,7 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
     };
     if (matches_aux(m.layer_count_key) ||
         (!m.source_layers_key.empty() && matches_aux(m.source_layers_key)) ||
+        (!m.trailing_layers_key.empty() && matches_aux(m.trailing_layers_key)) ||
         (!m.layer_flags_key.empty() && matches_aux(m.layer_flags_key)))
       return Invalid();
     for (const auto& slot : m.slots)

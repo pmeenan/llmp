@@ -130,6 +130,16 @@ constexpr std::array kQwen38DenseMtpSources{
                   1680271776ULL},
 };
 
+// ornith-ai/Ornith-1.5-35B-A3B-GGUF@12393612fd4f730ff5aadc23e9b8f9648aa49ceb
+// (F2, docs/experiments/m35-ornith-35b): llama.cpp's `qwen35moe` conversion;
+// the converter's folds are the source's own, and its trailing MTP block
+// (blk.40) is not the trunk's.
+constexpr std::array kOrnithGgufSources{
+    SourceReceipt{"Ornith-1.5-35B-Q4_K_M.gguf",
+                  "42739874cc2ccfdb8523b23fbe52e29b2a7555c8176737ca9ca0b5d59859d41f",
+                  21713463040ULL},
+};
+
 constexpr std::array kQwen38GgufSources{
     SourceReceipt{"Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00003.gguf",
                   "268f81fdedf3149a538f252308927a4d5d1f6e062c178568a51e3b519744f8a8", 10946624ULL},
@@ -588,6 +598,22 @@ constexpr std::array kApprovals{
              .policy = ApprovedPolicy::kNone,
              .target = "qwen3.8-27b-q4_k_m",
              .mapping = &spec::mappings::Qwen35MtpMapping},
+    // Ornith 1.5 35B-A3B Q4_K_M, the routed-expert hybrid (F2): the trained
+    // context and twelve owners. The Q-gate's pre-registered greedy rule held at
+    // C1-C8 but failed at C12 (request 6, step 33, solo margin 0.871 against
+    // 0.783, deterministic; same-prompt and slot-order contamination checks
+    // clean); the orchestrator accepted it as batch-shape numerics (2026-11-04),
+    // docs/experiments/m35-ornith-35b/README.md.
+    Approval{.name = "ornith-1.5-35b-a3b-q4_k_m",
+             .label = "Ornith 1.5 35B-A3B GGUF",
+             .architecture = "qwen35moe",
+             .container = "gguf",
+             .sources = kOrnithGgufSources,
+             .tensors = 733,
+             .inventory = "9b59b3dec6d40ca223fc82b76bfd50ef9136fd296b293be00131fc7732c7f0f2",
+             .spec = "652a7160b577b92cd517887ce4dcd919ce7d07bccb59c3fae0d239f59cb891ac",
+             .max_context = 262144,
+             .max_slots = 12},
     // Three shards, UD-IQ3_XXS. The writer verified their whole streams while
     // publishing; admission checks their receipts and the complete stored
     // inventory and spec without rehashing payloads.
