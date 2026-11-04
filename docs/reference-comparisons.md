@@ -8,6 +8,136 @@ comparison after integration, including its production solo and optimized
 batched paths. The milestone's numerical, speed, memory, context and state
 criteria still apply; primitive tests do not qualify a model.
 
+## Golden values, reference images and the Q-gate's tools
+
+Slice R0 of the M3.5 completion run (2026-11-03) set the convention every
+"verified against <reference>" claim now follows. The tools live in
+[`tools/reference/`](../tools/reference/).
+
+### Golden values
+
+- **Generators.** `tools/reference/<family>_<what>.py` runs the pinned
+  upstream implementation (a git commit or wheel version, recorded) inside a
+  pinned reference image, offline, on archived checkpoints (revision named)
+  and committed or seeded inputs. Its wrapper script is the command.
+- **Output.** It writes `docs/experiments/<exp>/golden/<file>.{json,safetensors}`
+  and `provenance.json` beside them, through
+  [`tools/reference/golden.py`](../tools/reference/golden.py): format
+  `llmp-golden-provenance/1`, generator, command, image digest, source pin,
+  host, date, every checkpoint file the generator read (path, size and
+  SHA-256, from the archive's revision manifest) and each output's bytes and
+  SHA-256.
+- **Loading.** Tests read goldens only through
+  [`tests/support/golden.h`](../tests/support/golden.h). It checks that the
+  provenance exists and is complete, that its generator is a file of the
+  source tree and its image is registered in
+  [`images/images.json`](../tools/reference/images/images.json) (an image
+  ID built there, or a digest of its `allowed_images`, which holds the NGC
+  PyTorch base the Clef generator runs), that the golden is the bytes the
+  generator wrote, and that each named revision is in the archive with every
+  input file at the recorded size and digest. A golden that names
+  checkpoints therefore needs the archive, so its test is labelled `models`.
+- **The rule.** New tests carry no pasted reference values.
+  [`tools/llmp_literals.py`](../tools/llmp_literals.py), a `mise run check`
+  step, refuses an all-numeric initializer under `tests/` or `benchmarks/`
+  with 8 or more floating literals of 5 or more significant digits, or 24 or
+  more 32-bit hexadecimal literals (float bits). Hand-written inputs and
+  edge-case bit patterns stay below those thresholds. The nine initializers
+  that predate the rule are listed in the tool with what each is; one of
+  them, `qwen_image_test.cc`'s scheduler sigmas, has no committed
+  generator yet.
+- **First conversion.** The Clef `JointSchemaHead` golden
+  ([`clef_head_golden.py`](../tools/reference/clef_head_golden.py)) now lives
+  in [`m35-clef-decision-head-and-execution/golden/`](experiments/m35-clef-decision-head-and-execution/golden/)
+  with its provenance.
+
+### Reference images
+
+Each image is built once, with network access, on a Spark under `spark-job`
+(the owner's permission of 2026-11-03), by
+[`images/build.py`](../tools/reference/images/build.py). Every base is pinned
+by digest. Downloaded sources are checked against a SHA-256 fixed in the
+Dockerfile. The build writes a receipt holding the resolved packages
+(`images/<name>/receipt.json`). After the build, every run is offline:
+`--network none`, read-only root, the archive mounted read-only, and Python
+writing no bytecode. [`images/images.json`](../tools/reference/images/images.json)
+is the registry the drivers and the smoke runner read.
+
+The images were built on `spark` on 2026-11-03, each from
+`tools/reference/images/<name>/Dockerfile` (`spark-job` builds `r0-img1` to
+`r0-img4`). The smokes ran there under `spark-job --gpu` with
+[`smoke.py`](../tools/reference/smoke.py): `r0-gpu2` for llama.cpp,
+`r0-gpu9` for vLLM, `r0-gpu6` for ExLlamaV3 and `r0-gpu7` for TTS. Each
+prompt is `passage(corpus, 100003, 4000)`, about 1K tokens, and every bounds
+file was written before its run.
+
+| Image | Image ID | Base (by digest) | Pinned contents | Smoke on `spark` (GB10, sm_121) |
+| --- | --- | --- | --- | --- |
+| `llmp-llamacpp-reference:20261103` | `sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b` | `ghcr.io/ggml-org/llama.cpp@sha256:c604ea4f…` (b11429, v0.6.0 `d8123504`) | the release's `include/` and `ggml/include/` from its source archive (`sha256:6b58785f…`); `llamacpp_logits` built against them | Qwen2.5-0.5B-Instruct F16 GGUF, 980 targets, against transformers float32 on the same file: PPL 52.0906 against 52.1011 (−0.020%), 14 greedy mismatches, all near ties (≤ 0.25 nats), top-20 overlap 0.993: passes the [bounds](../tools/reference/smoke/qwen25-f16-bounds.json) ([report](../tools/reference/images/llamacpp/smoke-llamacpp-vs-hf.json)) |
+| `llmp-hf-reference:20261103` | `sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b` | `nvcr.io/nvidia/pytorch@sha256:2140e699…` (26.07, torch `2.13.0a0+9186a08b2c.nv26.07`) | transformers 5.22.1, diffusers 0.42.1, accelerate 1.15.0, gguf 0.19.0, sentencepiece 0.2.2; huggingface_hub 1.33.0 resolved; [receipt](../tools/reference/images/hf/receipt.json) | The reference arm of the llama.cpp and vLLM smokes |
+| `llmp-vllm-reference:20261103` | `sha256:f2720b385c1f3ad2e7ea16edba811a6936115a9ed6c977f8fba0f2cd9d4b34b8` | `vllm/vllm-openai@sha256:e3481489…` (`v0.33.0-aarch64`, 2026-11-02; torch 2.14.0+cu130, transformers 5.20.2) | unchanged release; `probe.py` | Gemma 4 E2B-it BF16 (no Qwen2.5-0.5B or Gemma 3 4B safetensors are archived, and v0.33.0 registers no GGUF loader without its plugin), 1,070 targets, against transformers BF16 on the same checkpoint: PPL 161.672 against 162.825 (−0.71%), 28 greedy mismatches, all near ties (≤ 0.5 nats), top-20 overlap 0.973: passes the [bounds](../tools/reference/smoke/gemma4-e2b-bounds.json) ([report](../tools/reference/images/vllm/smoke-vllm-vs-hf.json)). The first run tokenized without Gemma's BOS (its tokenizer leaves BOS to the chat template), scored PPL ~4,000 on both engines and failed the same bounds (68 hard mismatches, [kept](../tools/reference/images/vllm/smoke-vllm-vs-hf-no-bos.json)); the driver now ensures BOS. [`probe.py`](../tools/reference/images/vllm/probe.json) shows `NemotronHForCausalLM`, `Eagle3LlamaForCausalLM`, `DFlash2DraftModel` and `LiLiCorrDraftModel` registered, with `modelopt_fp4`, `awq_marlin`, `gptq_marlin`, `fp8` and `compressed-tensors`; none of those paths ran here. Torch is built for sm_120, which the GB10 runs. The `qwen38-flash-next` dev image registers neither DFlash2 nor LiLiCorr |
+| `llmp-exl3-reference:20261103` | `sha256:31246ea7c9a84dde43af18e58864c1a560a68baf25f8f4ef6acde6d1c9e2345a` | `nvcr.io/nvidia/pytorch@sha256:2140e699…` | ExLlamaV3 v1.6.6 (`bd1f5191`, source archive `sha256:20e6670c…`), its extension compiled for sm_121 at build, no ARM patch (upstream guards its x86 code since #393); marisa-trie 1.4.1, llguidance 1.8.0 | Qwen2.5-0.5B-Instruct EXL3 4.0bpw, the same 980 target IDs: PPL 51.997, against 52.101 for the F16 checkpoint in transformers (a different quantization, so for information only; [summary](../tools/reference/images/exl3/smoke.json)) |
+| `llmp-tts-reference:20261103` | `sha256:5ee17aa5009907e14c9d982b739622c6360ae2117790a86d2d3b0b9b25a42437` | `nvcr.io/nvidia/pytorch@sha256:2140e699…` | qwen-tts 0.1.1 with transformers 4.57.3 and accelerate 1.12.0; kokoro 0.9.4, misaki[en] 0.9.4, spaCy 3.8.9 with `en_core_web_sm` 3.8.0 (`sha256:1932429d…`); torchaudio 2.11.1; Breeze-TTS inference code `daa6cb2e` (archive `sha256:f5b739da…`); `pip check` reports only the base's own complaint | One sentence each: Kokoro-82M 3.25 s, Qwen3-TTS-12Hz-0.6B-CustomVoice 3.04 s, Breeze-TTS-2 3.04 s at 24 kHz, every sample finite ([summary](../tools/reference/images/tts/smoke.json)); a smoke, not a golden. Breeze upstream pins torch 2.9.1; this image runs it on torch 2.13 |
+
+`images/build.py` records the full resolved package sets.
+
+The images are built on `spark` and were copied to `spark-b` (one
+`docker save` of the five tags piped to `docker load` there, job
+`r0-imgcopy`), which keeps the image IDs; both hosts hold them, each ID
+checked against `images/images.json`. A rebuild elsewhere does not reproduce
+these image IDs: pip resolves unpinned transitive packages at build time, and
+the TTS image's `apt-get` packages are not pinned. To run a reference on
+another host, copy the built image the same way and check its ID against
+`images/images.json`. The smoke runs mount the drivers from the worktree
+(`/llmp`), so the copies baked into the images are not the code that ran.
+
+The previous images stay as historical anchors:
+`llmp-exl3-reference:20260922` (`sha256:5d405cce…`, ExLlamaV3 `6b84a21b`
+with the ARM patch) is the EXL3 parity anchor, and the
+`vllm/vllm-openai:qwen38-flash-next` dev build (`sha256:fc120ece…`, vLLM
+`0.1.dev20073+g8e685d198`) stays the M3.5 Qwen3.8 and Llama 3.3 reference.
+
+### The Q-gate's logit dumps
+
+[`tools/reference/logits.py`](../tools/reference/logits.py) implements
+step 2 of the Q-gate:
+
+- **Prompts.** One prompts file of token IDs (`llmp-logit-prompts/1`) is
+  scored by both engines, teacher-forced. It is tokenized once, by the
+  reference's tokenizer, so a tokenizer difference cannot hide in the
+  comparison.
+- **Dumps.** Every driver computes a float64 log-softmax over the full
+  vocabulary at each position. Its dump (`llmp-logits/1`, JSON lines) keeps
+  the target's NLL, the argmax and the top K. The header's `driver_sha256`
+  maps each driver file that wrote it (`logits.py`, the family script, and
+  for `llamacpp` the `llamacpp_logits.cc` beside the binary) to its SHA-256;
+  `compare` refuses a dump without it and its report carries it for itself
+  and, in each header, for both dumps. The drivers:
+  - `openai`: any vLLM-style `prompt_logprobs` server. vLLM ran it in the
+    smoke. `llmp-runtime` emits the same wire format
+    (`src/runtime/api_output.cc`), but R0 did not run the driver against it;
+  - `llamacpp`: the `llamacpp_logits` dumper, built against the release's
+    own `llama.h`;
+  - `logits_hf.py`: transformers, including GGUF files;
+  - `logits_exl3.py`: upstream's `flash_attn_nc` forward, as its `eval/ppl.py`
+    scores.
+
+  TensorFold scores histories only through each family's in-process
+  engine, so a family slice writes this format with the `DumpWriter` class.
+- **Comparison.** `logits.py compare` reports greedy agreement, separating
+  near ties (each engine ranks the other's argmax within `near_tie` of its
+  own top 1) from hard mismatches. It also reports the top-K overlap, the
+  perplexity delta and the per-target NLL differences, each checked against
+  a bounds file (`llmp-logit-bounds/1`) written before the run. A
+  `near_tie` needs `max_hard_mismatches` beside it, and a dump compared with
+  itself, or a reference dump whose engine is llmpalooza's, is refused. That
+  the bounds predate the run is a convention: the report records the bounds
+  file's SHA-256, and the bounds file is committed before the run it
+  governs. `logits.py ppl` gives each dump's perplexity.
+- **Losses.** [`tools/quality_pair.py`](../tools/quality_pair.py) reads a
+  dump as a loss file, so its existing pre-registered pairing applies
+  unchanged.
+
 ## Current llama.cpp reference
 
 For new comparisons, use the [official release reference](experiments/llama-reference-refresh/README.md)

@@ -1,0 +1,30 @@
+[
+ {
+  "model": "Kokoro-82M",
+  "sample_rate": 24000,
+  "samples": 78000,
+  "seconds": 3.25,
+  "rms": 0.0471269838075569,
+  "finite": true,
+  "elapsed_s": 6.415753947920166
+ },
+ {
+  "model": "Qwen3-TTS-12Hz-0.6B-CustomVoice",
+  "sample_rate": 24000,
+  "samples": 72960,
+  "seconds": 3.04,
+  "rms": 0.11244708474632438,
+  "finite": true,
+  "elapsed_s": 33.20055863005109,
+  "speaker": "aiden"
+ },
+ {
+  "model": "Breeze-TTS-2",
+  "sample_rate": 24000,
+  "samples": 72960,
+  "seconds": 3.04,
+  "rms": 0.0998734408757585,
+  "finite": true,
+  "elapsed_s": 120.3567528789863
+ }
+]

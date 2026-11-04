@@ -1,0 +1,4 @@
+{"format": "llmp-logit-bounds/1",
+ "note": "Fixed 2026-11-03 before the first run: llama.cpp d812 (F16 weights, F16 KV, flash attention auto) against transformers float32 on the same F16 GGUF, ~1K corpus tokens. A greedy mismatch is a near tie when the reference ranks the candidate's argmax within 0.25 nats of its own top 1.",
+ "bounds": {"near_tie": 0.25, "max_hard_mismatches": 0, "max_abs_ppl_delta_pct": 1.0,
+            "min_topk_overlap": 0.9}}

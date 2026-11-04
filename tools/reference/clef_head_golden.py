@@ -16,9 +16,12 @@ output. The head runs in float64 (the reference values) and in float32 (for
 information), with the checkpoint's BF16 weights widened exactly.
 
 Run only through ``clef_head_golden.sh`` (the pinned PyTorch container, no
-network, checkpoints mounted read-only). Usage:
+network, checkpoints mounted read-only). It follows the golden convention
+(``golden.py``): ``OUT_DIR/clef_head_golden.json`` and
+``OUT_DIR/provenance.json``, copied into
+``docs/experiments/m35-clef-decision-head-and-execution/golden/``. Usage:
 
-  clef_head_golden.py --output OUT.json --container IMAGE@DIGEST \\
+  clef_head_golden.py --out-dir OUT_DIR --container IMAGE@DIGEST --command CMD \\
       --checkpoint ROOT REPO@REVISION [--checkpoint ...]
 """
 
@@ -33,8 +36,13 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True  # never write __pycache__ beside a checkpoint
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # golden.py (python -I drops it)
 
+import golden  # noqa: E402
 import torch  # noqa: E402
+
+OUTPUT = "clef_head_golden.json"
+INPUT_FILES = ("joint_head.safetensors", "joint_head_config.json", "joint_schema_model.py")
 
 # The input recipe, which the C++ test reads back from the output.
 SEQ_LEN = 16
@@ -160,8 +168,9 @@ def run_case(root, repo_at_revision):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--output", required=True)
+    parser.add_argument("--out-dir", required=True)
     parser.add_argument("--container", required=True)
+    parser.add_argument("--command", required=True, help="the command line that ran this")
     parser.add_argument("--checkpoint", nargs=2, action="append", required=True,
                         metavar=("ROOT", "REPO@REVISION"))
     args = parser.parse_args()
@@ -189,7 +198,20 @@ def main():
         },
         "cases": cases,
     }
-    Path(args.output).write_text(json.dumps(output, indent=1) + "\n")
+    out_dir = Path(args.out_dir)
+    (out_dir / OUTPUT).write_text(json.dumps(output, indent=1) + "\n")
+    golden.write_provenance(
+        out_dir,
+        generator="tools/reference/clef_head_golden.py",
+        command=args.command,
+        image=args.container,
+        source_pin="upstream joint_schema_model.py as each checkpoint revision ships it "
+                   "(SHA-256 per case in the golden); torch " + torch.__version__,
+        checkpoints=[golden.archive_files(root, repo, list(INPUT_FILES),
+                                          verify_bytes=INPUT_FILES)
+                     for root, repo in args.checkpoint],
+        outputs=[OUTPUT],
+        inputs=output["inputs"])
 
 
 if __name__ == "__main__":

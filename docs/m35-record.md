@@ -1431,7 +1431,8 @@ EmbeddingGemma-2 pooling head), with golden values that had no generator. Slice 
   (no network, archive read-only, no bytecode written), which runs upstream
   `joint_schema_model.py` `JointSchemaHead` in float64 on each revision's real
   `joint_head.safetensors` with exactly reproducible synthetic inputs. Its output,
-  `tests/unit/data/clef/clef_head_golden.json`, is what
+  `tests/unit/data/clef/clef_head_golden.json` (moved by R0 to
+  `docs/experiments/m35-clef-decision-head-and-execution/golden/` with its provenance), is what
   `ClefPipelineTest.RealCheckpointMatchesUpstreamJointSchemaHead` reads, with a bound of 1e-4
   declared before the run. Upstream's own float32 run differs from float64 by at most 3.9e-6 in
   any logit. The inputs are synthetic and the backbone hidden states are not the engine's: this
@@ -1460,6 +1461,40 @@ stays owed under `C8` and the plan's items. Details of each removal are in the s
 | 0i Evidence at merged HEAD | The orchestrator's integration checkpoint (full shared set and the `models` tests of touched areas); its logs, not this section, are the evidence | n/a here |
 | 0j Partition numerics | `TinySteps` whole-vs-partitioned cases at TP=2/4 (and TP=3 refusal) with head and group counts from archived Kimi-Linear, GLM-5.3-Flash and Nemotron configs for MLA, KDA and Mamba2 (`tests/unit/planner_partition_test.cc`); a stale `gdn.cc` comment; `PinnedHostRegistry` unit tests (`tests/unit/cuda_pinned_registry_test.cc`) | The comparison is against the components' own CPU references, not an independent engine |
 | 0k Image config arrays | `src/import/image_pipeline.cc` classifies a flattened array element (`key.0`) by its parent key, as the LLM path does | The duplicate of that helper in `normalize.cc` `Classify` should be shared |
+
+## Reference harness (slice R0, 2026-11-03)
+
+The convention and tools are described in
+[reference comparisons](reference-comparisons.md#golden-values-reference-images-and-the-q-gates-tools).
+What landed:
+
+- **Golden loader.** `tests/support/golden.{h,cc}` and its writer side,
+  `tools/reference/golden.py` (`llmp-golden-provenance/1`), with
+  `tests/unit/golden_test.cc` covering the loader and its refusals on a
+  synthetic tree and archive.
+- **Literal check.** `tools/llmp_literals.py` is a `mise run check` step. It
+  grandfathers nine pre-existing initializers, each listed with what it is.
+- **Clef conversion.** The Clef generator follows the convention. Re-run on
+  `spark` it produced byte-identical values, and the test now loads them
+  through `golden.h`.
+- **Q-gate logit tooling.** `tools/reference/logits.py`, `logits_hf.py`,
+  `logits_exl3.py` and `llamacpp_logits.cc`. `quality_pair.py` reads the
+  dumps.
+- **Reference images.** Five pinned images, built once and offline at run
+  time, each with a smoke inference on `spark`. vLLM v0.33.0 runs Gemma 4
+  E2B-it in BF16 on sm_121 and passes its bounds against transformers.
+
+Not done, or open:
+
+- **TensorFold.** It has no generic logit driver; a family slice writes one
+  with `DumpWriter`.
+- **vLLM coverage.** vLLM's Nemotron-H NVFP4, AWQ/Marlin, FP8-block, EAGLE-3,
+  DFlash2 and LiLiCorr paths are registered in v0.33.0 (`probe.py`) but not
+  exercised. Only Gemma 4 E2B in BF16 ran.
+- **Speed tools.** `speed_gate.py` is unchanged. The Q-gate's reference-speed
+  driver is still to be written.
+- **Scheduler sigmas.** `qwen_image_test.cc`'s scheduler sigmas still have no
+  generator.
 
 ## Owner decisions and standing rules so far
 

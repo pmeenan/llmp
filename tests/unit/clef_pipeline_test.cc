@@ -20,6 +20,7 @@
 #include "base/json.h"
 #include "support/clef_head_oracle.h"
 #include "support/clef_reference.h"
+#include "support/golden.h"
 
 namespace llmp::test_support {
 namespace {
@@ -697,9 +698,10 @@ TEST(ClefPipelineTest, EvaluateClefJointHeadSoloVsRaggedBatchBitEquivalence) {
 }
 
 // Clef's JointSchemaHead oracle against upstream PyTorch on the real archived
-// heads. The expected values, and the recipe for the inputs, are the output
-// of tools/reference/clef_head_golden.py (run by clef_head_golden.sh in the
-// pinned PyTorch container): upstream joint_schema_model.py JointSchemaHead,
+// heads. The expected values, and the recipe for the inputs, are the golden
+// docs/experiments/m35-clef-decision-head-and-execution/golden/clef_head_golden.json,
+// written by tools/reference/clef_head_golden.py (run by clef_head_golden.sh in
+// the pinned PyTorch container): upstream joint_schema_model.py JointSchemaHead,
 // float64, on each revision's joint_head.safetensors. The inputs are integer
 // hashes times powers of two, so these float32 inputs are bit-identical to
 // the generator's. Bound, fixed before the generator ran: 1e-4 absolute on
@@ -707,16 +709,10 @@ TEST(ClefPipelineTest, EvaluateClefJointHeadSoloVsRaggedBatchBitEquivalence) {
 // executor and the scalar reference.
 TEST(ClefPipelineTest, RealCheckpointMatchesUpstreamJointSchemaHead) {
   constexpr double kBound = 1e-4;
-  const char* data = std::getenv("LLMP_TEST_DATA");  // NOLINT(concurrency-mt-unsafe)
-  ASSERT_NE(data, nullptr);
-  const std::filesystem::path golden_path =
-      std::filesystem::path(data) / "clef/clef_head_golden.json";
-  std::ifstream golden_file(golden_path);
-  ASSERT_TRUE(golden_file) << golden_path;
-  const std::string golden_text((std::istreambuf_iterator<char>(golden_file)),
-                                std::istreambuf_iterator<char>());
-  auto doc = base::json::Parse(golden_text);
-  ASSERT_TRUE(doc.has_value()) << doc.error().ToString();
+  // golden.h checks the provenance and that each case's revision and input
+  // files are the archive's.
+  auto doc = golden::LoadJson("m35-clef-decision-head-and-execution", "clef_head_golden.json");
+  ASSERT_TRUE(doc.has_value()) << doc.error();
   const auto root = doc->root();
   const auto member = [](const base::json::Value& v, std::string_view key) {
     auto found = v.find(key);
@@ -786,8 +782,11 @@ TEST(ClefPipelineTest, RealCheckpointMatchesUpstreamJointSchemaHead) {
   ASSERT_EQ(cases.size(), 3U);
   for (std::size_t c = 0; c < cases.size(); ++c) {
     const auto tc = cases.at(c);
-    const std::string dir =
-        "/mnt/llm/checkpoints/hf/" + std::string(member(tc, "checkpoint").string());
+    const std::string_view checkpoint = member(tc, "checkpoint").string();
+    auto archived = doc->checkpoint(checkpoint.substr(0, checkpoint.find('@')));
+    ASSERT_TRUE(archived.has_value()) << archived.error();
+    ASSERT_EQ(checkpoint, (*archived)->repo + "@" + (*archived)->revision);
+    const std::string dir = (*archived)->dir.string();
     const std::string config_path = dir + "/joint_head_config.json";
     const std::string safetensors_path = dir + "/joint_head.safetensors";
     ASSERT_TRUE(std::filesystem::exists(config_path)) << "Missing: " << config_path;

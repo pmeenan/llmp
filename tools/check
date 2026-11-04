@@ -10,7 +10,8 @@
 
 `mise run check`, `mise run check:full` and `mise run check:spark -- --host
 HOST` run these. `check` checks formatting, REUSE compliance, embedded
-license headers and the portability boundaries (tools/llmp_boundaries.py),
+license headers, the portability boundaries (tools/llmp_boundaries.py) and
+that no reference values are pasted into tests (tools/llmp_literals.py),
 runs the tooling tests, builds and tests the native,
 CPU-only and cross presets (cross under qemu-user), then runs clang-tidy. `full` adds the sanitizer builds, the offline,
 copyleft-disabled build in the reference container, the arm64 package with
@@ -49,6 +50,7 @@ from collections.abc import Callable
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import llmp_boundaries as boundaries  # noqa: E402
 import llmp_headers as headers  # noqa: E402
+import llmp_literals as literals  # noqa: E402
 import llmp_package as packagelib  # noqa: E402
 import llmp_sdk as sdklib  # noqa: E402
 import llmp_sources as srclib  # noqa: E402
@@ -228,6 +230,14 @@ def check_boundaries() -> bool:
     return not problems
 
 
+def check_literals() -> bool:
+    checked, problems = literals.check(REPO, worktree_files())
+    for problem in problems:
+        log(problem)
+    log(f"literal check: {checked} files, {len(problems)} problem(s)")
+    return not problems
+
+
 def tools_tests() -> bool:
     return run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tools/tests"]) == 0
 
@@ -388,6 +398,8 @@ def plan(tier: str, sdk: sdklib.Sdk | None, host: str | None = None) -> list[Ste
              lambda: check_headers(sdk)),
         Step("boundaries", "Linux-specific code only in src/platform/ and the Linux providers, CUDA only in "
              "src/providers/cuda/ and src/kernels/ (docs/portability.md)", check_boundaries),
+        Step("literals", "no reference values pasted into tests: goldens through tests/support/golden.h "
+             "(tools/llmp_literals.py)", check_literals),
         Step("tools", "the tooling regression tests (tools/tests)", tools_tests),
         Step("native", "x86-64 build and tests, GPU tests skipped", lambda: build_and_test("native")),
         Step("cpu", "CPU-only build and tests, no CUDA toolkit (D-026)", lambda: build_and_test("cpu")),

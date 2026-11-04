@@ -1,0 +1,36 @@
+{
+ "note": "smoke.py exl3 on spark (job r0-gpu6, 2026-11-03): ExLlamaV3 v1.6.6 on Qwen2.5-0.5B-Instruct EXL3 4.0bpw, teacher-forced over passage(corpus, 100003, 4000). For information, the F16 dumps of the same IDs (smoke.py llm, job r0-gpu2): the prompts files tokenize to identical IDs.",
+ "same_token_ids_as_f16_smoke": true,
+ "ppl": [
+  {
+   "dump": "/home/pmeenan/.local/share/llmp/r0/smoke-exl3/exl3.jsonl",
+   "engine": "exllamav3",
+   "targets": 980,
+   "nll": 3.951194774924363,
+   "ppl": 51.99745499211416,
+   "document_ppl": {
+    "0": 51.99745499211416
+   }
+  },
+  {
+   "dump": "/home/pmeenan/.local/share/llmp/r0/smoke-llm/hf.jsonl",
+   "engine": "transformers",
+   "targets": 980,
+   "nll": 3.953186556061129,
+   "ppl": 52.10112575258637,
+   "document_ppl": {
+    "0": 52.10112575258637
+   }
+  },
+  {
+   "dump": "/home/pmeenan/.local/share/llmp/r0/smoke-llm/llamacpp.jsonl",
+   "engine": "llama.cpp",
+   "targets": 980,
+   "nll": 3.9529845179051963,
+   "ppl": 52.090600400514475,
+   "document_ppl": {
+    "0": 52.090600400514475
+   }
+  }
+ ]
+}

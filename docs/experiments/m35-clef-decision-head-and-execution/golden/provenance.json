@@ -1,0 +1,185 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "joint_head.safetensors",
+     "sha256": "19cdcec8c81dc9212be320fff47462ab342fbc1278be4368fb3da71241cf5ba0",
+     "size": 243538016
+    },
+    {
+     "path": "joint_head_config.json",
+     "sha256": "77efe959a38b5b17b241543e129e695f3c77465ece55a25985279bd8176279a0",
+     "size": 119
+    },
+    {
+     "path": "joint_schema_model.py",
+     "sha256": "0e304cf7c6500e8bb59bef7e2afd2c6373f82596dfb3b57d1aa93c175e2dc3a3",
+     "size": 23263
+    }
+   ],
+   "repo": "Cloudflare/clef-flash",
+   "revision": "17f0b0ad64efb65d273590632833508766b2aae6"
+  },
+  {
+   "files": [
+    {
+     "path": "joint_head.safetensors",
+     "sha256": "a010ac04f078e699988e4049cbea5e62c962393f59fec366640b64e8d69a4953",
+     "size": 256125024
+    },
+    {
+     "path": "joint_head_config.json",
+     "sha256": "890be585d75b981201eb96a35f98a9967afe37bc8d220cfdea2e72d56507534f",
+     "size": 119
+    },
+    {
+     "path": "joint_schema_model.py",
+     "sha256": "0e304cf7c6500e8bb59bef7e2afd2c6373f82596dfb3b57d1aa93c175e2dc3a3",
+     "size": 23263
+    }
+   ],
+   "repo": "Cloudflare/clef",
+   "revision": "2f3de3dd85f379784083b0814d997ab627200f0c"
+  },
+  {
+   "files": [
+    {
+     "path": "joint_head.safetensors",
+     "sha256": "d5ee8d7e75c9a503edce94400dda9074fc0f2f4d62729012bf0a827df947ba9c",
+     "size": 218364000
+    },
+    {
+     "path": "joint_head_config.json",
+     "sha256": "96bc7dbf43ae9e42a34ce7bb3032d51769a29912c800df297b37300f41a69fe5",
+     "size": 119
+    },
+    {
+     "path": "joint_schema_model.py",
+     "sha256": "21d05ebb8cbea26a26af65eca3d16cf4b69bf80a320e2d5b203e86f0d632a670",
+     "size": 29376
+    }
+   ],
+   "repo": "Cloudflare/clef-omni",
+   "revision": "0db1cd2607d76a7bdb2a382f659e7b313079f84b"
+  }
+ ],
+ "command": "tools/reference/clef_head_golden.sh OUT_DIR /mnt/llm/checkpoints/hf",
+ "date": "2026-11-04T02:49:48Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/clef_head_golden.py",
+ "host": "spark-c4e2",
+ "image": "nvcr.io/nvidia/pytorch:26.07-py3@sha256:2140e699b3beaf7f96a0081fd9c9406bc3832b435cdb60dfa2d261f7d2f34a1c",
+ "inputs": {
+  "hash_multiplier": 2654435761,
+  "hidden": {
+   "scale_log2": -3,
+   "seed": 12345
+  },
+  "input_ids": [
+   1,
+   2,
+   3,
+   4,
+   5,
+   2,
+   3,
+   4,
+   5,
+   6,
+   7,
+   8,
+   9,
+   10,
+   11,
+   12
+  ],
+  "layout": "hidden[t * hidden_size + c] = value(t * hidden_size + c); table[v * hidden_size + c] = value(v * hidden_size + c)",
+  "questions": [
+   {
+    "option_ids": [
+     "true",
+     "false"
+    ],
+    "option_spans": [
+     [
+      5,
+      7
+     ],
+     [
+      7,
+      8
+     ]
+    ],
+    "question_id": "safe",
+    "question_span": [
+     5,
+     8
+    ],
+    "type": 0
+   },
+   {
+    "option_ids": [
+     "a",
+     "b",
+     "c"
+    ],
+    "option_spans": [
+     [
+      8,
+      9
+     ],
+     [
+      9,
+      11
+     ],
+     [
+      11,
+      12
+     ]
+    ],
+    "question_id": "topic",
+    "question_span": [
+     8,
+     12
+    ],
+    "type": 1
+   },
+   {
+    "option_ids": [
+     "0",
+     "1"
+    ],
+    "option_spans": [
+     [
+      12,
+      14
+     ],
+     [
+      14,
+      16
+     ]
+    ],
+    "question_id": "quality",
+    "question_span": [
+     12,
+     16
+    ],
+    "type": 2
+   }
+  ],
+  "seq_len": 16,
+  "table": {
+   "scale_log2": -5,
+   "seed": 67890
+  },
+  "vocab": 32
+ },
+ "outputs": {
+  "clef_head_golden.json": {
+   "bytes": 7409,
+   "sha256": "7e832f83df3a71af4c2a58c88bd8a1982fc12749366bb60b6cdaada439d9bc3a"
+  }
+ },
+ "source_pin": "upstream joint_schema_model.py as each checkpoint revision ships it (SHA-256 per case in the golden); torch 2.13.0a0+9186a08b2c.nv26.07"
+}

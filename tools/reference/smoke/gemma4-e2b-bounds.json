@@ -1,0 +1,4 @@
+{"format": "llmp-logit-bounds/1",
+ "note": "Fixed 2026-11-03 before the first run: vLLM v0.33.0 (BF16, raw logprobs) against transformers BF16 on the same Gemma 4 E2B-it checkpoint, ~1K corpus tokens. BF16 on both sides, different kernels: near ties within 0.5 nats; perplexity within 2%.",
+ "bounds": {"near_tie": 0.5, "max_hard_mismatches": 0, "max_abs_ppl_delta_pct": 2.0,
+            "min_topk_overlap": 0.85}}

@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+# Top-level pins; images/tts/receipt.json records the resolved set. pip
+# check's report beside the base's is recorded too (qwen-tts pins
+# accelerate 1.12.0 and transformers 4.57.3, which Breeze also pins).
+qwen-tts==0.1.1
+transformers==4.57.3
+accelerate==1.12.0
+kokoro==0.9.4
+misaki[en]==0.9.4
+spacy==3.8.9
+torchaudio==2.11.1
+soundfile==0.14.0

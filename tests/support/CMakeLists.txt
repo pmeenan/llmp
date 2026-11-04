@@ -108,6 +108,15 @@ add_library(llmp_test_audio STATIC audio_pipeline.cc)
 target_include_directories(llmp_test_audio PUBLIC "${PROJECT_SOURCE_DIR}/tests")
 target_link_libraries(llmp_test_audio PUBLIC llmp_base PRIVATE llmp_warnings)
 
+# Golden values from independent references, loaded with their provenance
+# checked against the model archive (golden.h; docs/reference-comparisons.md).
+add_library(llmp_test_golden STATIC golden.cc)
+target_include_directories(llmp_test_golden PUBLIC "${PROJECT_SOURCE_DIR}/tests")
+target_compile_definitions(llmp_test_golden
+                           PRIVATE LLMP_GOLDEN_SOURCE_EXPERIMENTS="${PROJECT_SOURCE_DIR}/docs/experiments"
+                           LLMP_GOLDEN_SOURCE_ROOT="${PROJECT_SOURCE_DIR}")
+target_link_libraries(llmp_test_golden PUBLIC llmp_json PRIVATE llmp_base llmp_warnings)
+
 # No production binary links the support libraries, directly or through
 # another library. Checked once every target exists.
 function(llmp_check_no_test_support)
@@ -116,7 +125,7 @@ function(llmp_check_no_test_support)
   while(pending)
     list(POP_FRONT pending target)
     # Anywhere in the item, so that a generator expression cannot hide it.
-    if(target MATCHES "(^|[^A-Za-z0-9_])llmp_(test_expected|test_main|plan_record|plan_record_sample|launch_recorder|paged_programs|paged_node|paged_runners|fake_step_source|test_artifact_writer|test_audio|corpus_score|runner_kernels)([^A-Za-z0-9_]|$)")
+    if(target MATCHES "(^|[^A-Za-z0-9_])llmp_(test_expected|test_main|plan_record|plan_record_sample|launch_recorder|paged_programs|paged_node|paged_runners|fake_step_source|test_artifact_writer|test_audio|test_golden|corpus_score|runner_kernels)([^A-Za-z0-9_]|$)")
       message(FATAL_ERROR "A production binary links the test support library: ${target}.")
     endif()
     if(target IN_LIST seen OR NOT TARGET "${target}")

@@ -11,6 +11,7 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+- Reference harness (slice R0) (`tools/reference/`, `tests/support/golden.{h,cc}`, `tools/llmp_literals.py`, `tools/quality_pair.py`): goldens from independent references now come with `provenance.json` and are loaded only through `tests/support/golden.h`, which checks the generator's record against the model archive; `mise run check` refuses reference values pasted into tests; pinned, offline reference images for llama.cpp, transformers, vLLM, ExLlamaV3 and the TTS references (digests in `docs/reference-comparisons.md`); teacher-forced full-vocabulary logit dumps, comparison and perplexity for the Q-gate (`tools/reference/logits.py`), with drivers for `llmp-runtime`/vLLM, llama.cpp, transformers and ExLlamaV3. The Clef head golden moved to `docs/experiments/m35-clef-decision-head-and-execution/golden/`.
 - Drafter, import and component honesty (slice 0c)
   (`src/components/{inject.cc,blocks.cc,catalog.cc,defs.h,attention.cc}`, `src/spec/mappings/drafters.{h,cc}`, `src/spec/{mapping.h,mapping.cc}`, `src/import/{normalize.cc,source_mapping.cc,readers/safetensors.cc}`, `src/model/`, `tests/support/drafter_pipeline.{h,cc}`, `tests/unit/{drafter_pipeline_test,component_catalog_cases,import_models_test,import_modelopt_models_test}`):
   removed the `conv.dynamic` and `head.lilicorr` components, the `head.linear` `candidate_selector` mode, `src/model/drafter_pipeline.{h,cc}` and their test-support twins, whose formulas were not DFlash2's or LiLiCorr's (DFlash2 and LiLiCorr checkpoints are refused at import; this corrects the three entries below that announce them); the EAGLE-3 mapping is now a drafter-role mapping (`ComposeDrafter` composes it onto a gpt-oss target, import without `--target` refuses), takes its token embedding from the target, maps YaRN `rope_scaling` and refuses `truncate: false`, and checks the `eagle_config` keys it implements; `attention.dense` `hidden_norm` and `embedding.eagle3` refuse when no token embedding is wired; the safetensors reader no longer rewrites `model_type` or `midlayer.*` (`TensorAlias::layer_zero` expresses the latter in the mapping).
@@ -563,7 +564,7 @@ The entries below record each change; the record of the milestone is
   of them. The fragment graphs and their unprovenanced "PyTorch reference" tests are deleted; the
   Clef head graph survives as a test oracle (`tests/support/clef_head_oracle.{h,cc}`) whose
   real-checkpoint test reads upstream `JointSchemaHead` float64 outputs from
-  `tests/unit/data/clef/clef_head_golden.json`, written by `tools/reference/clef_head_golden.py`
+  `docs/experiments/m35-clef-decision-head-and-execution/golden/clef_head_golden.json`, written by `tools/reference/clef_head_golden.py`
   in the pinned PyTorch container; the audio WAV windowing and log-mel code is test support.
 
 - Fused inference memoization belongs to each paid compilation, with lazy

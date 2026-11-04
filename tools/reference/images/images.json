@@ -1,0 +1,21 @@
+{
+ "llamacpp": {"tag": "llmp-llamacpp-reference:20261103",
+              "image_id": "sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+              "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"},
+ "hf": {"tag": "llmp-hf-reference:20261103",
+        "image_id": "sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+        "source_pin": "transformers==5.22.1, diffusers==0.42.1, accelerate==1.15.0, gguf==0.19.0, torch 2.13.0a0+9186a08b2c.nv26.07"},
+ "vllm": {"tag": "llmp-vllm-reference:20261103",
+          "image_id": "sha256:f2720b385c1f3ad2e7ea16edba811a6936115a9ed6c977f8fba0f2cd9d4b34b8",
+          "source_pin": "vLLM v0.33.0 (official arm64 image)"},
+ "exl3": {"tag": "llmp-exl3-reference:20261103",
+          "image_id": "sha256:31246ea7c9a84dde43af18e58864c1a560a68baf25f8f4ef6acde6d1c9e2345a",
+          "source_pin": "exllamav3 v1.6.6 bd1f519172406a9560bd5c90e61000691bb69a07"},
+ "tts": {"tag": "llmp-tts-reference:20261103",
+         "image_id": "sha256:5ee17aa5009907e14c9d982b739622c6360ae2117790a86d2d3b0b9b25a42437",
+         "source_pin": "qwen-tts==0.1.1, kokoro==0.9.4, misaki==0.9.4, breeze-tts daa6cb2efe5471f09369229f322d20bb956cb3c3"},
+ "allowed_images": [
+  {"image": "nvcr.io/nvidia/pytorch@sha256:2140e699b3beaf7f96a0081fd9c9406bc3832b435cdb60dfa2d261f7d2f34a1c",
+   "reason": "NGC PyTorch 26.07 base of the hf image; the Clef decision-head generator runs it directly (tools/reference/clef_head_golden.sh)"}
+ ]
+}

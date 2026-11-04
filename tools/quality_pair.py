@@ -17,6 +17,8 @@ A *loss file* is one of
   * `losses.jsonl`: one `{"document": D, "position": P, "target": ID, "nll": X}` a line
     (collect-qwen-reference.py's output for a reference implementation, and what `extract`
     writes for a native record, so that it can be retained as a later reference);
+  * a `tools/reference/logits.py` dump (`llmp-logits/1`, any engine's driver): its header
+    line, then rows that are loss rows with their top-K beside them;
   * a `speed_gate.py quality` record (`FAMILY-quality-LABEL.json`) with its sibling
     score-response file, which holds every target loss with its token ID (document 0, the
     position in the scored prompt; the file's SHA-256 is verified);
@@ -56,6 +58,7 @@ import sys
 sys.dont_write_bytecode = True
 
 PREREG_FORMAT = "llmp-quality-prereg/1"
+LOGITS_FORMAT = "llmp-logits/1"  # tools/reference/logits.py's teacher-forced dumps
 REPORT_FORMAT = "llmp-quality-pair/1"
 CAP = 256 << 20  # a response with every target loss is a few MiB; refuse an absurd file
 BOUNDS = ("expected_targets", "min_targets", "max_ppl_increase_pct", "max_abs_ppl_delta_pct",
@@ -120,6 +123,12 @@ def from_jsonl(path: pathlib.Path, raw: bytes) -> Losses:
             continue
         try:
             row = json.loads(line)
+            if number == 1 and isinstance(row, dict) and "format" in row:
+                # A tools/reference/logits.py dump's header; its rows are loss rows.
+                if row["format"] != LOGITS_FORMAT:
+                    raise Refused(f"{path}: a {row['format']} header, not {LOGITS_FORMAT}")
+                losses.kind = "logits"
+                continue
             document, position, target, nll = (row["document"], row["position"], row["target"],
                                                row["nll"])
         except (ValueError, KeyError, TypeError) as e:

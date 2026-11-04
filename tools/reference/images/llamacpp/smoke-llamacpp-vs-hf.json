@@ -1,0 +1,102 @@
+{
+ "format": "llmp-logit-compare/1",
+ "bounds": {
+  "near_tie": 0.25,
+  "max_hard_mismatches": 0,
+  "max_abs_ppl_delta_pct": 1.0,
+  "min_topk_overlap": 0.9
+ },
+ "bounds_sha256": "505262ddcb5f67cea549e020e9a02a43d2880b716e0dea76a2e235caa2e7973b",
+ "candidate": {
+  "path": "/home/pmeenan/.local/share/llmp/r0/smoke-llm/llamacpp.jsonl",
+  "sha256": "f278fbff97c50558f5e7f0296f8c3b9af86d2ee6c8747d066ad16ae75d75432b",
+  "header": {
+   "checkpoint": "Qwen/Qwen2.5-0.5B-Instruct-GGUF@9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-fp16.gguf",
+   "engine": "llama.cpp",
+   "engine_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)",
+   "format": "llmp-logits/1",
+   "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+   "prompts_sha256": "3d3dcde41d31c89851e2b282e68c20a6dd0b4f25fa3c87e5a27bf9402dd6c999",
+   "settings": {
+    "flash_attn": "auto",
+    "kv_unified": false,
+    "log_softmax": "float64",
+    "n_batch": 2048,
+    "n_ctx": 1024,
+    "n_gpu_layers": -1,
+    "n_ubatch": 512,
+    "n_vocab": 151936,
+    "swa_full": false,
+    "type_k": "default",
+    "type_v": "default"
+   },
+   "top_k": 20
+  }
+ },
+ "reference": {
+  "path": "/home/pmeenan/.local/share/llmp/r0/smoke-llm/hf.jsonl",
+  "sha256": "08b813007b9af4bed4124516adca05cfc00380a551f3e792a8c4ba2a6bebd6f9",
+  "header": {
+   "checkpoint": "Qwen/Qwen2.5-0.5B-Instruct-GGUF@9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-fp16.gguf",
+   "engine": "transformers",
+   "engine_pin": "transformers==5.22.1, torch==2.13.0a0+9186a08b2c.nv26.07",
+   "format": "llmp-logits/1",
+   "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+   "prompts_sha256": "3d3dcde41d31c89851e2b282e68c20a6dd0b4f25fa3c87e5a27bf9402dd6c999",
+   "settings": {
+    "attn": "sdpa",
+    "device": "cuda",
+    "dtype": "float32",
+    "gguf": "qwen2.5-0.5b-instruct-fp16.gguf",
+    "log_softmax": "float64",
+    "model_class": "Qwen2ForCausalLM"
+   },
+   "top_k": 20
+  }
+ },
+ "result": {
+  "targets": 980,
+  "candidate": {
+   "nll": 3.9529845179051963,
+   "ppl": 52.090600400514475
+  },
+  "reference": {
+   "nll": 3.953186556061129,
+   "ppl": 52.10112575258637
+  },
+  "ppl_delta_pct": -0.020201774759875946,
+  "mean_abs_nll_diff": 0.0108985029934907,
+  "max_abs_nll_diff": 0.06486895532389703,
+  "max_abs_nll_diff_at": [
+   0,
+   1
+  ],
+  "top1_agreement": 0.9857142857142858,
+  "greedy_mismatches": 14,
+  "near_tie_mismatches": 14,
+  "hard_mismatches": 0,
+  "hard_mismatch_examples": [],
+  "topk_overlap": 0.9929591836734718
+ },
+ "checks": [
+  {
+   "bound": "max_hard_mismatches",
+   "value": 0,
+   "limit": 0,
+   "pass": true
+  },
+  {
+   "bound": "max_abs_ppl_delta_pct",
+   "value": 0.020201774759875946,
+   "limit": 1.0,
+   "pass": true
+  },
+  {
+   "bound": "min_topk_overlap",
+   "value": 0.9929591836734718,
+   "limit": 0.9,
+   "pass": true
+  }
+ ],
+ "pass": true
+}

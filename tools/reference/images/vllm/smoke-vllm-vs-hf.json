@@ -1,0 +1,97 @@
+{
+ "format": "llmp-logit-compare/1",
+ "bounds": {
+  "near_tie": 0.5,
+  "max_hard_mismatches": 0,
+  "max_abs_ppl_delta_pct": 2.0,
+  "min_topk_overlap": 0.85
+ },
+ "bounds_sha256": "aa0672e2d3792d1873159709cd4d948f846e0e343f2bb062981b10151410fe8e",
+ "candidate": {
+  "path": "/home/pmeenan/.local/share/llmp/r0/smoke-vllm/vllm.jsonl",
+  "sha256": "e9896f509036f24af1dd63295ab8b8c4f959217a9be231078993ad112d26f6ca",
+  "header": {
+   "checkpoint": "google/gemma-4-E2B-it@3e22461f65e89153144f8adb70e3b8c2cc9845a7",
+   "engine": "vllm",
+   "engine_pin": "vLLM v0.33.0 (official arm64 image)",
+   "format": "llmp-logits/1",
+   "image": "llmp-vllm-reference:20261103@sha256:f2720b385c1f3ad2e7ea16edba811a6936115a9ed6c977f8fba0f2cd9d4b34b8",
+   "prompts_sha256": "4d470954d2fc9dbe7de6c7a0fbd38687e566802f782ff8dc041c0de965e74b93",
+   "settings": {
+    "base": "http://127.0.0.1:18731",
+    "model": "gemma4-e2b",
+    "prompt_logprobs": 20,
+    "route": "/v1/completions",
+    "server": "vllm serve /ckpt/google/gemma-4-E2B-it@3e22461f65e89153144f8adb70e3b8c2cc9845a7 --served-model-name gemma4-e2b --host 127.0.0.1 --port 18731 --dtype bfloat16 --max-model-len 4096 --gpu-memory-utilization 0.35 --max-num-seqs 1 --max-logprobs 20 --logprobs-mode raw_logprobs --no-enable-prefix-caching --generation-config vllm"
+   },
+   "top_k": 20
+  }
+ },
+ "reference": {
+  "path": "/home/pmeenan/.local/share/llmp/r0/smoke-vllm/hf.jsonl",
+  "sha256": "be31976c9107794589ba5cf65b48235932e01ba6eb9ecbbffa7ea8a4b992dc4b",
+  "header": {
+   "checkpoint": "google/gemma-4-E2B-it@3e22461f65e89153144f8adb70e3b8c2cc9845a7",
+   "engine": "transformers",
+   "engine_pin": "transformers==5.22.1, torch==2.13.0a0+9186a08b2c.nv26.07",
+   "format": "llmp-logits/1",
+   "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+   "prompts_sha256": "4d470954d2fc9dbe7de6c7a0fbd38687e566802f782ff8dc041c0de965e74b93",
+   "settings": {
+    "attn": "default",
+    "attn_effective": "sdpa",
+    "device": "cuda",
+    "dtype": "bfloat16",
+    "gguf": null,
+    "log_softmax": "float64",
+    "model_class": "Gemma4ForConditionalGeneration"
+   },
+   "top_k": 20
+  }
+ },
+ "result": {
+  "targets": 1070,
+  "candidate": {
+   "nll": 5.085572023298387,
+   "ppl": 161.6723931677759
+  },
+  "reference": {
+   "nll": 5.0926748497342,
+   "ppl": 162.82481198636353
+  },
+  "ppl_delta_pct": -0.7077660981326006,
+  "mean_abs_nll_diff": 0.06977065068916177,
+  "max_abs_nll_diff": 1.2745999849340786,
+  "max_abs_nll_diff_at": [
+   0,
+   647
+  ],
+  "top1_agreement": 0.9738317757009346,
+  "greedy_mismatches": 28,
+  "near_tie_mismatches": 28,
+  "hard_mismatches": 0,
+  "hard_mismatch_examples": [],
+  "topk_overlap": 0.9728971962616899
+ },
+ "checks": [
+  {
+   "bound": "max_hard_mismatches",
+   "value": 0,
+   "limit": 0,
+   "pass": true
+  },
+  {
+   "bound": "max_abs_ppl_delta_pct",
+   "value": 0.7077660981326006,
+   "limit": 2.0,
+   "pass": true
+  },
+  {
+   "bound": "min_topk_overlap",
+   "value": 0.9728971962616899,
+   "limit": 0.85,
+   "pass": true
+  }
+ ],
+ "pass": true
+}

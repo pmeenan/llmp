@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+# ExLlamaV3 v1.6.6's requirements.txt beyond what the NGC base already holds
+# (torch, numpy, safetensors, tokenizers, pillow, rich, pydantic, ninja,
+# PyYAML, typing_extensions): pinned.
+marisa-trie==1.4.1
+llguidance==1.8.0

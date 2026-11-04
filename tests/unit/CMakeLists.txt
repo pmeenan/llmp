@@ -1029,18 +1029,25 @@ llmp_gtest(image_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 # Clef's JointSchemaHead oracle (support/clef_head_oracle.h, the IR graph on the
 # reference executor) and record encoding; the real-checkpoint case compares
-# with upstream PyTorch's values in data/clef/clef_head_golden.json
-# (tools/reference/clef_head_golden.py).
+# with upstream PyTorch's values in the golden
+# docs/experiments/m35-clef-decision-head-and-execution/golden/clef_head_golden.json
+# (tools/reference/clef_head_golden.py), loaded through support/golden.h.
 add_executable(clef_pipeline_test clef_pipeline_test.cc ../support/clef_reference.cc
                                   ../support/clef_head_oracle.cc)
 target_include_directories(clef_pipeline_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
 target_link_libraries(clef_pipeline_test PRIVATE llmp_reference_kernels llmp_ir llmp_format llmp_base
-                                                 llmp_json)
+                                                 llmp_json llmp_test_golden)
 llmp_gtest(clef_pipeline_test TEST_PREFIX unit. TEST_FILTER "-*RealCheckpoint*"
              PROPERTIES LABELS unit)
 gtest_discover_tests(clef_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
                      TEST_FILTER "*RealCheckpoint*" PROPERTIES LABELS "unit\;models"
                      ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
+
+# The golden loader (support/golden.h): provenance, output digests and the
+# archive's revision manifests, on a synthetic experiment tree and archive.
+add_executable(golden_test golden_test.cc)
+target_link_libraries(golden_test PRIVATE llmp_test_golden llmp_base)
+llmp_gtest(golden_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(drafter_pipeline_test drafter_pipeline_test.cc "${PROJECT_SOURCE_DIR}/tests/support/drafter_pipeline.cc")
 target_include_directories(drafter_pipeline_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")

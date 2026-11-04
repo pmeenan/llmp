@@ -39,7 +39,8 @@ class Tiers(unittest.TestCase):
 
     def test_check_formats_builds_every_workstation_profile_and_lints(self):
         self.assertEqual(self.names("check"),
-                         ["format", "reuse", "headers", "boundaries", "tools", "native", "cpu", "cross",
+                         ["format", "reuse", "headers", "boundaries", "literals", "tools", "native", "cpu",
+                          "cross",
                           "tidy"])
 
     def test_full_adds_the_sanitizers_the_reference_build_the_package_and_jobs(self):
