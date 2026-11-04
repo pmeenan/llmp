@@ -3,6 +3,8 @@
 
 # M3.5 EmbeddingGemma 2 Assessment, Task Prefix Resolution, Mean Pooling, Projection, and Matryoshka Normalization Report
 
+> **Status (slice 0h, 2026-11-03):** Slice 0g deleted `embedding_pipeline` (the pooling head graph, task-prefix resolution and Matryoshka code) and `tests/unit/embedding_pipeline_test.cc`; their expected values had no committed generator. Only the checkpoint audit in this report stands. No EmbeddingGemma-2 component, mapping or runner exists; embeddings are not implemented (`C8`).
+
 - **Archived Checkpoint:** `/mnt/llm/checkpoints/hf/google/embeddinggemma-2@914f7f89142e33e77833254d9c9b90c3cef7303b`
 
 ## 1. Checkpoint & License Verification

@@ -17,7 +17,16 @@ governs the scope and acceptance criteria before running.
 
 ## Implementation overview
 
-1. **Sampler PIT/KS Uniformity Check on Live Rollouts (`src/execution/sampling.h`, `src/execution/sampling.cc`)**:
+*Status (slice 0h): what exists and what it is applied to.* `RandomizedPit`/`EvaluatePitUniformity`
+(`src/execution/sampling.{h,cc}`) and the KL/top-1/top-10 metrics (`benchmarks/tripwire_metrics.*`)
+are library functions exercised by `tests/unit/sampling_test.cc` on synthetic logits and seeded
+rollouts; no job in this report applies them to a served model's rollouts, so "rollouts" in this report
+means sampler draws in unit tests. `ScopedSubmitRegion` and `GuardBlockingDriverCall` are
+in production paths (`src/engine/step_transaction.cc`, `src/kernels/ggml/launch.cu`, `cublas.cc`,
+`src/kernels/exl3/recon_gemm.cc`). `LLMP_POISON_ON_REMAP` (`src/providers/cuda/cuda_device_memory.cc`)
+and `LLMP_LANE_DELAY_CYCLES` (`src/kernels/ggml/launch.cu`) are off-by-default diagnostics.
+
+1. **Sampler PIT/KS Uniformity Check on Unit-Test Rollouts (`src/execution/sampling.h`, `src/execution/sampling.cc`)**:
    - `RandomizedPit(logits, token, params, key, scratch)` computes the randomized
      Probability Integral Transform (PIT) $\sum_{v \prec \text{token}} p(v) + U \cdot p(\text{token}) \in [0, 1)$
      over the exact filtered distribution (`Distribution`) used by `Sample` and `VerifyDraft`.
@@ -50,7 +59,7 @@ governs the scope and acceptance criteria before running.
      or synchronous device copy. When invoked inside an active submit region, it records
      the violation and returns `cudaErrorNotPermitted` (`DeviceStatus(1)` in fake provider),
      preventing driver blocking in step dispatch paths.
-   - Guarded regions: `DeviceService::Run(OperationId, LaunchWork&)` and `PagedNode` step submission.
+   - Guarded region: the step job's non-capture submission in `src/engine/step_transaction.cc` (`ScopedSubmitRegion`); `DeviceService::Run` and `src/engine/paged_node_requests.cc` open none.
 
 4. **Poison-on-Remap Diagnostic Mode & Concurrent-Lane (T15) Delay-Injection Stress (`src/providers/device_memory.h`, `src/providers/device_memory.cc`, `src/providers/cuda/cuda_device_memory.cc`, `src/providers/fake/fake_device_memory.h`, `src/providers/fake/fake_device_memory.cc`, `src/scheduler/commands.h`, `src/scheduler/pagein.cc`, `src/scheduler/services.cc`, `src/kernels/ggml/launch.h`, `src/kernels/ggml/launch.cu`, `src/kernels/ggml/executor.cc`)**:
    - `VmmProvider`: `SetPoisonOnRemap(bool)` / `poison_on_remap()` / `poisoned_remaps()` / `Poison(...)`.

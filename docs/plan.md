@@ -707,7 +707,7 @@ D-122).
         closing U7a.
       - **U7b:** complete: implemented `family` and `dimension` rules in
         `tools/llmp_boundaries.py` with unit tests in `tools/tests/test_boundaries.py`,
-        enforcing the `HARDWARE_AND_ALGORITHM_CONSTANTS` allowlist, rejecting
+        enforcing the `HARDWARE_AND_ALGORITHM_CONSTANTS` allowlist (a short list of hardware and algorithm constants; since slice 0a derived grid/shared-memory sizes are allowed only per file through `FILE_CONSTANTS` with a stated reason, and an unused entry is itself an error), rejecting
         basenames and implementation IDs matching family names, rejecting
         equality/inequality comparisons against literals `> 512` in `capabilities.cc`
         and `lower.cc`, and adding ", a fast path gated on one model's dimensions"
@@ -1193,7 +1193,7 @@ live LLM step graph) and the remaining open M3.5 items close:
       disjoint offsets in $O(N)$ without running `FitIntervals`, and reused
       physical placement in `Lowering::PlacePhysical` across second-call
       unmodified schedules. Transferred T96 to component engine ([protocol](experiments/m35-setup-graph-reuse/README.md)).
-- [x] **Reference-free quality tripwires** (owner, 2026-10-20, from
+- [ ] **Reference-free quality tripwires** (owner, 2026-10-20, from
       [DeepInfer](deepinfer-assessment.md#9-reference-free-quality-tripwires)),
       shared tooling that every served family runs unchanged: a
       decode-against-prefill check (teacher-force about 1K tokens through
@@ -1212,8 +1212,12 @@ live LLM step graph) and the remaining open M3.5 items close:
       extents with a poison pattern on every (re)map and the swap, wave
       and verify model tests run under it (the RE-058 class, where a value
       prepared once in shared scratch is lost on re-backing); and
-      concurrent lanes (T15) get delay-injection stress. Foundation
-      complete 2026-10-31 ([evidence and tests](experiments/m35-quality-tripwires/README.md)).
+      concurrent lanes (T15) get delay-injection stress. *Foundation only
+      (2026-10-31): the sampler PIT/KS functions and the KL/margin/overlap metrics are library code
+      with unit tests on synthetic logits, the submit-region guard is active in step submission, and
+      poison-on-remap and lane delay are off-by-default diagnostics; no served family runs the
+      decode-against-prefill or PIT/KS checks on real rollouts, which stays open*
+      ([evidence and tests](experiments/m35-quality-tripwires/README.md)).
 - [x] **Small serving items from Flare** (owner, 2026-10-20,
       [assessment](flare-assessment.md#11-smaller-items)):
       - [x] sampling defaults recorded at import from the model card for
@@ -2374,8 +2378,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       Spike 55 ([half-bit trellis, MoE multi-part normalization and 18-checkpoint qualification](experiments/m35-exl3-moe-and-checkpoint-qualification/README.md)),
       and Spike 58 ([row-invariant 1–128 row dense linear, coalesced low-bit word schedule, `ReconstructionTuning` on `kMcg` with packed GEMM priority preserved on unmeasured shapes (`E5`), and GPU `ir::Op::kMatMulId` routed MoE (`exl3.device.moe.matmul_id`, `LaunchContext::RoutedGemm`, `LaunchPrepareRoutedLinear`, measured at `349.78 us` / `48.34 GB/s` / `0.192 TFLOPS` on `spark` GB10 `sm_121` at `K=1024, N=1024, E=16, U=4, T=8`, 4-bit MCG)](experiments/m35-exl3-row-invariant-and-grouped-moe/README.md)).
 - [ ] **Multimodal file inputs** (D-101, moved from M10 by the owner,
-      2026-10-02; *component encoders and chat media header/budget intake complete;
-      live encoder-embedding injection into `Llm` prefill steps remains open under `C8`*): images (several per request), video files and audio
+      2026-10-02; *chat media header/budget intake is implemented (`src/chat/media_intake.{h,cc}`); no vision or audio encoder component exists (the earlier fragment graphs were removed in slice 0g) and encoder-embedding injection into `Llm` prefill steps is not implemented, both open under `C8`*): images (several per request), video files and audio
       files on every model here that takes them, brought up with its
       family. Live streams stay deferred (D-042). Encoders are components
       of the model's composition (D-089), paged and released like other
@@ -2492,7 +2495,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         image-to-video, on D-041's job machinery, with generated media kept
         only until fetched or expired ([HTTP routes and async video jobs](experiments/m35-media-generation-routes/README.md), [MiniMax-H3 33B DiT, video/audio VAE config and 3D spatio-temporal/40 Hz audio token grids](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md)).
       - `/v1/audio/speech` on three text-to-speech testbeds (owner,
-        2026-10-02; Qwen3-TTS added 2026-10-09; *HTTP route, funded parser, and standalone CPU reference/config helpers in `tests/support/` (including a test-support English phoneme rule table, not misaki) are implemented; production `/v1/audio/speech` returns `400` until declarative speech components and `Server::Start` runner registration land under `C8`*: [speech TTS pipelines, English phoneme rule table, voice cache and priority streaming](experiments/m35-speech-tts-pipelines/README.md)):
+        2026-10-02; Qwen3-TTS added 2026-10-09; *HTTP route and funded parser are implemented; the standalone CPU reference/config helpers (including the English phoneme rule table) were removed in slice 0g; no speech pipeline exists and production `/v1/audio/speech` returns `400` until declarative speech components and `Server::Start` runner registration land under `C8`*: [speech TTS pipelines, English phoneme rule table, voice cache and priority streaming](experiments/m35-speech-tts-pipelines/README.md)):
         - **Breeze-TTS-2:** 3.47B in BF16. A T5Gemma2 text encoder (26
           layers), a Qwen3 backbone (28 layers, 2048 wide), a depth
           decoder over 16 codebooks and a Mimi-style codec at 24 kHz.
@@ -2548,7 +2551,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         `delta.images`, D-046), so a chat request to an image model
         returns its image. **Done 2026-10-31** (`CompletionJson` `images` parameter and `ImageChunkJson` in `src/runtime/api.{h,cc}` and `chat_image_route` in `src/runtime/api_connection.cc` / `src/runtime/api_dispatch.cc`; [report](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md)).
       - `POST /v1/audio/transcriptions` on the audio carrier, in OpenAI's
-        shape, for voice input in Open WebUI and LibreChat. *Route, funded parser, and `Backend::TranscribeAudio` contract implemented (`src/runtime/api.{h,cc}`, `src/runtime/api_server.h`, `src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`, `src/runtime/service_backend.cc`; [report](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md)); `Server::Start` audio-carrier runner registration remains open under `C8`.*
+        shape, for voice input in Open WebUI and LibreChat. *Route and funded parser implemented, `Backend::TranscribeAudio` refuses every model with `400` (`src/runtime/api.{h,cc}`, `src/runtime/api_server.h`, `src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`, `src/runtime/service_backend.cc`; [report](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md)); `Server::Start` audio-carrier runner registration remains open under `C8`.*
       - An optional **MCP media server**, a separate process calling these
         routes. It is how coding agents whose built-in image generation
         cannot point at a local server mix generated images into chat:
@@ -2583,8 +2586,9 @@ TensorFold comparisons report speed, memory and separate quality controls.
   Teacher32 argmax match with TensorFold MLX 4-bit after `mlx_norm_fix`
   and frontier argmax `93788` ([quality report](experiments/m35-qwen38-tensorfold-quality-and-mlx/README.md));
   causal isolation proved prefill activation quantization is the sole driver of
-  the previous row-29 margin; exact draft verification and likelihood bounds
-  verified across GGUF, MLX, EXL3, AWQ/GPTQ, and legacy families
+  the previous row-29 margin; the U3 checkpoints' same-format quality pairs are in the U3
+  report; AWQ/GPTQ and the legacy families (Phi-3.5, Command-R, Bonsai) have no real-weight
+  reference comparison yet, and the tripwire library is exercised by unit tests only
   ([tripwires](experiments/m35-quality-tripwires/README.md),
   [U3 quality](experiments/m35-u3-quality/README.md),
   [legacy qualification](experiments/m35-legacy-and-bonsai-qualification/README.md)).
@@ -2659,9 +2663,9 @@ TensorFold comparisons report speed, memory and separate quality controls.
   them. Generated text alone is not evidence. Inputs past their bounds
   are refused before any decode, and the intake passes its adversarial
   challenge.
-  *In progress (M3.5 open):* standalone multimodal vision/audio reference helpers (`tests/support/`)
-  and chat media header/budget intake (`src/chat/media_intake.{h,cc}`)
-  are implemented, while production serving refuses multimodal content parts (`image_url`, `input_audio`, `video_url`)
+  *In progress (M3.5 open):* chat media header/budget intake (`src/chat/media_intake.{h,cc}`) is implemented and the earlier
+  audio WAV windowing/log-mel code is test support (`tests/support/audio_pipeline.{h,cc}`, unchecked against HF);
+  the vision-encoder helpers and graphs were removed in slice 0g and no encoder exists, and production serving refuses multimodal content parts (`image_url`, `input_audio`, `video_url`)
   with `400` until declarative encoder components, embedding injection, and GB10
   teacher-forced multimodal logit verification are completed (`C8`)
   ([vision encoders](experiments/m35-vision-towers-and-multimodal-encoders/README.md),
@@ -2691,11 +2695,10 @@ TensorFold comparisons report speed, memory and separate quality controls.
   reference within bounds. Time to first audio and the real-time factor
   are at least as good as each reference's on the GB10 (D-085). Open
   WebUI speaks through `/v1/audio/speech` unmodified.
-  *In progress (M3.5 open):* standalone Breeze-TTS-2, Kokoro-82M (test-support English phoneme rule table, not misaki, + safe PyTorch
-  zip/pickle reader), and Qwen3-TTS 12Hz reference/config helpers (`tests/support/`) are implemented with 1-frame
-  priority chunk scheduling and speaker embedding cache, while production `/v1/audio/speech` and `/v1/audio/transcriptions`
-  refuse unbound models (`400 / invalid_model_type`);
-  declarative speech components, `Server::Start` runner registration, and GB10 reference
+  *In progress (M3.5 open):* not implemented: the earlier Breeze-TTS-2, Kokoro-82M and Qwen3-TTS reference/config helpers
+  and the residual-block graph were removed in slice 0g (no reference generator), and production
+  `/v1/audio/speech` and `/v1/audio/transcriptions` refuse every model (`400 / invalid_model_type`);
+  the Kokoro G2P, declarative speech components, `Server::Start` runner registration, and GB10 reference
   waveform/latency comparisons remain open (`C8`) ([speech pipelines](experiments/m35-speech-tts-pipelines/README.md)).
 - **Generation routes:** Qwen-Image's generated and edited images from
   the routes equal the native pipeline's for the same seed;
@@ -2722,9 +2725,11 @@ TensorFold comparisons report speed, memory and separate quality controls.
   parsers/cancellation, and the stdio MCP media server (`llmp mcp-media`) are wired
   end-to-end; `/v1/images/edits`, `/sdapi/v1/img2img`, and `n > 1` image batching are
   parsed at the HTTP layer and explicitly refused by `NodeBackend::GenerateImages` until
-  edit/batch diffusion execution is wired under `C8`; Ming-Image-0.1-Design 4-channel RGBA
-  DiT, MiniMax-H3 spatio-temporal video diffusion, and `/v1/audio/transcriptions` are
-  component- and route-qualified, while `Server::Start` artifact runner registration for
+  edit/batch diffusion execution is wired under `C8`; Ming-Image-0.1-Design has import-only
+  transformer and VAE mappings (U8) and no composed pipeline, and MiniMax-H3 video
+  diffusion and the transcription pipeline are not implemented (their earlier fragment graphs were
+  removed in slice 0g; `/v1/audio/transcriptions` and `/v1/videos` parse and bound input, then
+  refuse every model with `400`), and `Server::Start` artifact runner registration for
   speech, transcription, and video models remains open under `C8`
   ([diffusion pipelines](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
   [generation routes](experiments/m35-media-generation-routes/README.md),

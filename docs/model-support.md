@@ -60,7 +60,7 @@ time. Shared prompt-completion first-token publication remains open.
 - **Spec, Importer & Component Qualified (M3.5):** The model architecture has a
   declarative mapping (`src/spec/mappings/`), native artifact normalization and import
   (`src/import/`), and its constituent layer blocks or operations are verified against
-  their scalar references and lowered to GGML primitives in the component catalog
+  their scalar references (the component's own same-author reference, not an independent one) and lowered to GGML primitives in the component catalog
   (`src/components/`, `tests/unit/components_catalog_gpu_test.cc`,
   `tests/unit/m35_format_and_kernel_qualification_test.cc`). The composite architecture
   is not registered or qualified for end-to-end production serving in `llmp-runtime`.
@@ -72,15 +72,15 @@ time. Shared prompt-completion first-token publication remains open.
 - **Fixture:** a small M2 test model, harness-only, never served.
 
 **Level** is the highest rung of the ladder in
-[features.md](features.md) (unsupported, import-only, component-correct,
-contract-qualified, stage-qualified, resident-correct, paged-correct,
-distributed-correct, performance-validated) that the linked evidence reaches.
-While M3 models reached `paged-correct` or `resident-correct` under active serving,
-breadth families whose components were verified in unit tests without complete end-to-end
-serving execution are categorized as `component-correct`, `contract-qualified`, or
-`stage-qualified`, resolving previous over-claiming where component tests were conflated
-with full-model runtime paging. Performance-validated means a milestone exit judged it;
-an accepted milestone speed exception does not establish measured parity.
+[features.md](features.md) (unsupported, import-only, resident-correct,
+paged-correct, distributed-correct, performance-validated) that the linked
+evidence reaches. A row whose evidence is an import, a component unit test or a
+refusal sits at `import-only` or `unsupported`; the "Spec ..." status labels above
+say what exists beyond that. Earlier drafts of this legend named further rungs
+(`component-correct`, `contract-qualified`, `stage-qualified`); features.md does
+not define them and they are not used. Performance-validated means a milestone
+exit judged it; an accepted milestone speed exception does not establish measured
+parity.
 The [M3 record](m3-record.md) keeps the remaining Qwen/DeepSeek gaps and
 the owner's M9 deferral beside the qualification evidence.
 
@@ -161,9 +161,10 @@ Nothing is distributed-correct: two-node execution is M4's.
 **EmbeddingGemma 2** (`google/embeddinggemma-2`) was added to the
 [model-family research list](m35-families.md#owner-requested-research-addition-embeddinggemma-2)
 at the owner's request on 2026-10-06. Google's release describes multimodal
-embeddings; its configuration parsing, 20-task SentenceTransformers prefix resolution,
-masked mean pooling, `[768, 512]` linear projection, and Matryoshka (`128, 256, 512, 768`)
-L2 normalization were qualified in Spike 47 ([assessment](experiments/m35-embeddinggemma2-assessment/README.md)).
+embeddings. Spike 47 audited the archived checkpoint's configuration and tensor headers
+([assessment](experiments/m35-embeddinggemma2-assessment/README.md)); its prefix, pooling,
+projection and Matryoshka code and tests were deleted in slice 0g (no reference generator),
+so nothing is implemented or qualified.
 
 ## Architecture foundations
 
@@ -203,12 +204,15 @@ breadth families (`EAGLE-3`, `DFlash2`, `LiLiCorr`, `Clef`, `MiniMax-H3`, `LTX-2
   with `400` until vision/audio encoder components and embedding injection are wired (`C8` open).
 
 Similarly, production speculative serving in `llmp-runtime` uses `VerifyDraft` and
-`SampleDraft` with validated drafter models (such as DSpark and Qwen3.8 MTP);
+`SampleDraft` with the DSpark and Qwen3.8 MTP drafters;
 host-mediated sampled draft verification (`VerifySampledDraft`), confidence-budgeted
 verification (`AdmitDraftsByConfidence`, `ChooseConfidenceVerifyRows`, `min_draft_confidence`),
-and history-copy drafting (`ProposeHistoryCopyDrafts`, with `set_history_copy_fallback`
-currently exercised in unit tests via `engine_llm_test`) are wired in `Llm::Policy()` for
-correctness (while device-native sampled verification without per-pass D2H readback and
+and history-copy drafting (`ProposeHistoryCopyDrafts`, `src/execution/history_drafts.cc`) are
+implemented in `Llm` (`src/runtime/llm_execution.cc`), but history-copy drafting is **not wired
+into serving**: `Llm::history_copy_fallback_` defaults to `false` and only
+`tests/unit/engine_llm_test.cc` calls `set_history_copy_fallback(true)`; no configuration or
+server path enables it. The other paths are exercised by unit tests, not by a reference
+comparison (while device-native sampled verification without per-pass D2H readback and
 GB10 calibration/speed benchmarks remain open), and EXL3 half-bit support compiles the 3
 upstream ExLlamaV3 `mul1` K=1..3 half-bit rates (`1.5, 2.5, 3.5` bpw) on GPU with CPU
 reference fallback (`ReconstructionTuning` uses tuned facts for `kMcg` while preserving
@@ -1573,25 +1577,28 @@ policy recorded. No broad speed parity claim follows from the batching gain.
     `/sdapi/v1/txt2img`, and chat `message.images` (while `/v1/images/edits`, `/sdapi/v1/img2img`,
     and `n > 1` batching are parsed at the HTTP layer and explicitly refused by
     `NodeBackend::GenerateImages` until edit/batch diffusion execution is wired under `C8`);
-    `Ming-Image-0.1-Design` 5-component flow-matching DiT and 4-channel RGBA components are
-    tested on synthetic fixtures while real-weight reference image comparisons remain open
+    `Ming-Image-0.1-Design` has import-only transformer and first-frame RGBA VAE mappings
+    ([import evidence](#ming-image-01-design--import-evidence-only)); no composed pipeline,
+    runner or real-weight reference image comparison exists
     ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
     [WebUI report](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md)).
-  - `MiniMax-H3` & `LTX-2.5` (`IR stage graph + test-support helpers; not reachable from production serving (C8 open)`):
+  - `MiniMax-H3` & `LTX-2.5` (`not implemented; C8 open`):
     no video component, mapping or runner exists (slice 0g removed the one-block LTX-2.5 VAE graph
     and the test-support helpers, which had no reference generator). The `/v1/videos` async job
     lifecycle (`VideoJobStore` with `RequestMemory` MP4 accounting and cancellation on `DELETE`) is
     wired; `NodeBackend::GenerateVideo` refuses every model with `400` (`Server::Make` does not register `kVideo` runners; `C8` open)
     ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
     [routes report](experiments/m35-media-generation-routes/README.md)).
-  - Text-to-Speech & Transcriptions (`Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`: `IR stage graph + test-support helpers; not reachable from production serving (C8 open)`):
+  - Text-to-Speech & Transcriptions (`Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`: `not implemented; C8 open`):
     no speech component, mapping or runner exists. Slice 0g removed the residual-block graph (it
     skipped the ConvTranspose upsampling and approximated `sin`), the Kokoro rule-table G2P and the
     other test-support helpers, none of which had a reference generator. The `/v1/audio/speech` and
     `/v1/audio/transcriptions` HTTP routes parse and bound their inputs;
     `NodeBackend::SynthesizeSpeech` and `TranscribeAudio` refuse every model with `400` (`Server::Make` does not register `kSpeech` runners; `C8` open)
     ([speech report](experiments/m35-speech-tts-pipelines/README.md)).
-  - MCP Media Server: `llmp mcp-media` exposing image/speech/video tools over stdio JSON-RPC 2.0
+  - MCP Media Server: `llmp mcp-media` exposing image/speech/video tools over stdio JSON-RPC 2.0;
+    against a runtime only `generate_image` (no edits) can succeed, since the speech, transcription
+    and video routes it calls refuse with `400`
     ([MCP report](experiments/m35-mcp-media-server/README.md)).
 
 ## Pinned, not run by llmpalooza

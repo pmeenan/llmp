@@ -5,6 +5,11 @@
 
 This experiment report documents the design, implementation, and empirical verification of the M3.5 plan item **"DSpark `conf_proj` calibration screen and confidence-budgeted verification width"** (`docs/plan.md` lines 1954–1956; Spike 28; `docs/decisions.md` D-102 2026-10-20 amendment; [Flare](docs/flare-assessment.md#owner-decision-aggregate-completion-over-cadence)).
 
+> **Status (slice 0h, 2026-11-03):** the plan item stays open. The confidence head runs on the CPU
+> reference executor against its own scalar reference (no independent reference, not on the GPU),
+> no calibration was measured on real target+DSpark rollouts, and `ChooseWaveConfidenceBudgets`
+> is test support with no production caller.
+
 ## Problem Statement & Architecture
 
 In speculative decoding with DSpark (DeepSeek V4's Markov block drafter), draft verification efficiency depends on selecting an appropriate verification row budget $k \in [0, D]$. Rather than relying exclusively on fixed or heuristically decaying acceptance rate models, DSpark checkpoints train an explicit confidence projection head (`conf_proj.weight`) that predicts token acceptance probability given the drafter's pre-norm collapsed hidden state and the Markov embedding of the previous proposal token.
@@ -54,7 +59,7 @@ This spike implements the end-to-end confidence pipeline:
 - **Unit Tests:**
   - `tests/unit/confidence_budget_test.cc`: 7 comprehensive tests covering extraction, causal admission invariance, single-slot utility maximization, multi-slot wave allocation, and calibration metrics.
   - `tests/unit/components_dsv4_test.cc`: Added `MarkovConfidenceHeadMatchesItsReference` verifying graph execution vs reference with and without pre-norm carry.
-  - `tests/unit/components_dsv4_models_test.cc`: Added `DsparkConfidenceHeadExecutesOnRealWeightsAndMatchesReference`, which loads the published DSpark v1 artifact (`e14bf29f...`) on `spark`, builds an 8-row draft step emitting $[1, 8]$ features, reads the real $[4352, 1]$ BF16 `conf_proj.weight` tensor from the shard, decodes it to F32, executes the step on GPU, and verifies that emitted confidence probabilities match `components::HeadReference` within `1e-5f` and drive `AdmitDraftsByConfidence` and `ChooseConfidenceVerifyRows`.
+  - `tests/unit/components_dsv4_models_test.cc`: Added `DsparkConfidenceHeadExecutesOnRealWeightsAndMatchesReference`, which loads the published DSpark v1 artifact (`e14bf29f...`) on `spark`, builds an 8-row draft step emitting $[1, 8]$ features (graph shape only), reads the real $[4352, 1]$ BF16 `conf_proj.weight` tensor and prefix rows of `markov_w1/w2` and the target `output.weight` from the shards, decodes them to F32, runs the `head.linear` graph on the **CPU reference executor** (`kernels::reference::Executor`, not the GPU) over a 32-row vocabulary slice, and checks that its confidences match `components::HeadReference` within `1e-5f` and feed `AdmitDraftsByConfidence` and `ChooseConfidenceVerifyRows`. This checks the head graph against the same component's scalar reference on real weights; it is not an independent reference, did not execute on the GPU, and measures no calibration (the `ConfidenceCalibration` decile screen on real rollouts, `F4`/`H2`, is not done).
 
 ## Test Results
 

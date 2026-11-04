@@ -3,6 +3,8 @@
 
 # M3.5 Jev `/v1/systemone` Decision API & Joint Prompt/Confidence Contract (Spike 31)
 
+> **Status (slice 0h, 2026-11-03):** `ComputeSystemOneDecision` and `Service::SystemOne` no longer exist; the request parser, per-question evaluation, prompt rendering and JSON formatting are in `src/runtime/api_systemone.cc`, and `POST /v1/systemone` refuses every model with `400` (no decision pipeline is served).
+
 This experiment report documents the design, implementation, and empirical verification of the M3.5 plan item **"Decision models over the Jev API"** (`docs/plan.md` lines 2227–2252; Spike 31; `docs/m35-families.md` lines 1111–1186; `docs/decisions.md` D-101 and D-102 2026-10-03 intake bounds revision).
 
 ## Governing Architecture & Decisions

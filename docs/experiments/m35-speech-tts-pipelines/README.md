@@ -3,6 +3,8 @@
 
 # Spike 49: M3.5 Speech TTS Pipelines (`m35-speech-tts-pipelines`)
 
+> **Status (slice 0h, 2026-11-03):** Slice 0g deleted `speech_pipeline` and its tests (checkpoint inspection, Kokoro rule table, voice cache, chunk schedule, ResBlock graph); none had a reference generator. No speech component, mapping or runner exists and `/v1/audio/speech` refuses every model with `400`. Read this report as the history of what was tried, not as support.
+
 ## Protocol & Provenance
 - **Governing Decisions & Plan Requirements:**
   - `docs/plan.md` lines 2306–2349: Speech synthesis pipeline adapter covering Breeze-TTS-2, Kokoro-82M, Qwen3-TTS 12Hz, cached voice speaker embeddings, priority first-frame streaming schedule, classifier-free guidance, and speech latency telemetry.

@@ -3,6 +3,8 @@
 
 # M3.5 Media Generation HTTP Routes (Spike 36)
 
+> **Status (slice 0h, 2026-11-03):** Request parsing, bounds and the `/v1/videos` job lifecycle (`VideoJobStore`) exist (`src/runtime/api_media.cc`, `src/runtime/api_video_jobs.cc`). Since slice 0g `/v1/audio/speech` and `/v1/videos` refuse every model with `400` (no speech or video pipeline exists), and `/v1/images/edits` is refused; only `n = 1` text-to-image on `Qwen-Image-2.1` produces output. Slice 0e charges retained MP4s with a refusing charge and fails unfunded jobs.
+
 This experiment report documents the design, implementation, and empirical verification of the M3.5 plan item **"Media Generation HTTP Routes (`/v1/images/generations`, `/v1/images/edits`, `/v1/audio/speech`, `/v1/videos`)"** (`docs/plan.md` lines 2254–2305; Spike 36; `docs/decisions.md` D-101 and D-102).
 
 ## Governing Architecture & Design Choices

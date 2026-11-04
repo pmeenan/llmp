@@ -3,6 +3,8 @@
 
 # M3.5 Vision Towers and Multimodal Encoders Report
 
+> **Status (slice 0h, 2026-11-03):** Slice 0g deleted `vision_encoder` (the Gemma 4 vision-layer graph, patch/merge/M-RoPE helpers) and `tests/unit/vision_encoder_test.cc`; their expected values had no generator. No vision or audio encoder component exists and chat `image_url`/`input_audio`/`video_url` parts refuse with `400`. What stands is the archived-checkpoint inspection described here, as history (`C8`).
+
 - **Verified Multimodal Families:**
   - Qwen3-VL / Clef / Clef-Flash (`qwen3_5_vision`)
   - Qwen3-Omni / Clef-Omni (`qwen3_omni_moe_vision_encoder` with DeepStack tap layers `[8, 16, 24]`)

@@ -3,6 +3,8 @@
 
 # Spike 52: M3.5 Ming-Image-0.1-Design, MiniMax-H3 Video Diffusion Pipelines and Phase Batching (`m35-ming-image-and-video-diffusion-pipelines`)
 
+> **Status (slice 0h, 2026-11-03):** Slice 0g deleted `video_pipeline` and `tests/unit/video_pipeline_test.cc` (Ming-Image composition inspection, flow-match schedule, MiniMax-H3 latent grids, LTX-2.5 VAE block, phase cohort); none had a reference generator. No Ming-Image runner or composed pipeline exists (its transformer and VAE mappings are import-only, U8), and no MiniMax-H3 or LTX-2.5 component, mapping or runner exists and `/v1/videos` refuses every model with `400`. Read this report as history.
+
 ## Protocol & Provenance
 - **Governing Decisions & Plan Requirements:**
   - `docs/plan.md` lines 2275–2312 (`docs/m35-families.md` lines 963–1061):

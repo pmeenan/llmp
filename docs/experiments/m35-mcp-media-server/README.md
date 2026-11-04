@@ -3,6 +3,8 @@
 
 # Spike 46: Optional MCP Media Server (`m35-mcp-media-server`)
 
+> **Status (slice 0h, 2026-11-03):** The server and its six tools exist (`src/cli/mcp_media.{h,cc}`, `tests/unit/mcp_media_test.cc`), but against a runtime only `generate_image` (no edits) can succeed; `generate_speech`, `transcribe_audio`, `generate_video` and `get_video_status` call routes that refuse with `400` until the pipelines exist.
+
 ## Protocol & Provenance
 - **Governing Decisions & Plan Requirements:**
   - `docs/plan.md` lines 2345–2350: An optional MCP media server as a separate process calling the media routes, enabling coding agents whose built-in image generation cannot point at a local server to mix generated images into chat (Claude Code, OpenCode, Codex, Gemini CLI, Antigravity).

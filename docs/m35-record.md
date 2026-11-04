@@ -65,7 +65,7 @@ The regressions F10b's final checks found are fixed or explained by F15
 | **U7a** Whole-weight regrouping with physical-part authority (2026-10-31) | `9b4f0a7a` ([results](experiments/selected-product-regroup/README.md)) | Whole-weight reshaped 2D row-addressable weights (`[K, N * G]` -> `[K, N, G2, G3]`, such as `attention.mqa`'s `out_a`) execute directly from stored physical parts without fictional part views or grouped copies across all row-addressable decoders in shared selected products (`vector`, `matrix`, `matrix_fma`, `vector_glu`), matching the CPU reference executor. All 17 focused selected-product tests, 58 IR tests, 126 planner tests, 27 GPU decode tests, and 116 regression tests (344 total) pass without skips. |
 | **U7a** Capability-selected MoE routing/combine/GLU and lowering shape-literal cleanup (2026-10-31) | `b16724d2` | `MakeRoute` dispatches `kDsv4RouteName` and `kGemmaRouteName` by `Selected(id)`, `AcceptsMoeRouter`, `AcceptsMoeGlu` and `AcceptsGatedCombine` enforce the exact shape, stride, alignment and signed-extent bounds of `CheckMoeRouter`, `CheckMoeGlu` and `CheckMoeCombine` (so unsupported forms fall back to primitive decomposition in the planner), `kRmsNormMulRope` lowering replaces inline `512/64/8192/448` shape literals with `Dsv4QHeadLegacy`, and post-`Bind()` lowering enforces `CheckMoeRouter`, `CheckMoeGlu`, `CheckMoeCombine`, `CheckDsv4Route` and `CheckDsv4Combine`. All 409 focused CPU and GPU tests pass on `spark` after closing three review findings. |
 | **U7a** Fused output-A shapes and encodings (2026-10-31) | `51567bce` ([Report](experiments/dsv4-outa-capability/README.md)) | Multipart 2D row-addressable non-view weights (`RowAddressable(w.format)`) reshape directly in `DecomposeInverseRopeGroupedMatMul` without `b.Cont` or `UnitBytes` failures. `Dsv4OutA` generalizes from hardcoded model literals (`4096, 8192, 1024, 512, 64, 448`) to validated positive head dimensions, groups, ranks, YaRN/RoPE spans, and 9 weight encodings (`F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL`), preserving the qualified verbatim `ds4_product::OutA` launch for legacy GB10 Q8_0 geometries and executing a zero-scratch generic CUDA warp-per-output kernel for general shapes and encodings. All 294 focused CPU and GPU unit tests pass across five suites (`ir_test`, `planner_test`, `ggml_lower_dsv4_test`, `ggml_lower_dsv4_gpu_test`, `dsv4_stages_test`) on `spark-b`. |
-| **U7a/U7b** Family-named kernel files/implementation IDs rename & boundary model-dimension literal lint (2026-10-31) | `22592c89` | Renames all 33 family-named kernel files in `src/kernels/ggml/` (`dsv4_*`, `gemma_*`) and all 23 family-named implementation IDs (`ggml.dsv4_*`, `ggml.gemma.*`, `llmp.dsv4.*` to neutral `ggml.hc_*`, `ggml.topk_moe.*`, `llmp.moe.*`, `llmp.hc.*`, `llmp.mqa.*`). Generalizes remaining model-dimension literals from `capabilities.cc`, `mul_mat_q.cu`, `mul_mat_q2_d2r.cu`, `mul_mat_q_glu.cu`, and `validate_ext.cc`, moving the 13-row conv2d evidence table to `measured_ranks.h`. Implements U7b `family` and `dimension` lint in `tools/llmp_boundaries.py` enforcing the `HARDWARE_AND_ALGORITHM_CONSTANTS` allowlist, rejecting model-family file basenames and implementation IDs, rejecting equality/inequality checks against literals `> 512` in `capabilities.cc` and `lower.cc`, with unit test coverage in `tools/tests/test_boundaries.py`, and updates `docs/workflow.md` step 2 review criteria. All focused CPU/GPU tests pass on `spark-b`. Closes U7b. |
+| **U7a/U7b** Family-named kernel files/implementation IDs rename & boundary model-dimension literal lint (2026-10-31) | `22592c89` | Renames all 33 family-named kernel files in `src/kernels/ggml/` (`dsv4_*`, `gemma_*`) and all 23 family-named implementation IDs (`ggml.dsv4_*`, `ggml.gemma.*`, `llmp.dsv4.*` to neutral `ggml.hc_*`, `ggml.topk_moe.*`, `llmp.moe.*`, `llmp.hc.*`, `llmp.mqa.*`). Generalizes remaining model-dimension literals from `capabilities.cc`, `mul_mat_q.cu`, `mul_mat_q2_d2r.cu`, `mul_mat_q_glu.cu`, and `validate_ext.cc`, moving the 13-row conv2d evidence table to `measured_ranks.h`. Implements U7b `family` and `dimension` lint in `tools/llmp_boundaries.py` enforcing the `HARDWARE_AND_ALGORITHM_CONSTANTS` allowlist (a short list of hardware and algorithm constants; since slice 0a derived grid/shared-memory sizes are allowed only per file through `FILE_CONSTANTS` with a stated reason, and an unused entry is itself an error), rejecting model-family file basenames and implementation IDs, rejecting equality/inequality checks against literals `> 512` in `capabilities.cc` and `lower.cc`, with unit test coverage in `tools/tests/test_boundaries.py`, and updates `docs/workflow.md` step 2 review criteria. All focused CPU/GPU tests pass on `spark-b`. Closes U7b. |
 | **U7a** Owner-attention dynamic carriers and runtime head sizes (2026-10-31) | `e1e6a561` ([results](experiments/owner-attention-capability/README.md#spike-9-u7a-dynamic-carriers-and-runtime-head-sizes-2026-10-31)) | `ir::kMaxOwnerCohort` raised from 64 to 255 matching the segment identity domain `0..254`. `Lowering::MakeOwners` preserves `p.offset` on `llmp.flash_attn.owner_roots.mma_common` across multi-carrier cohorts rewritten by `OwnerRewrite`. Post-`Bind()` validation loop checks `CheckFlashAttnOwnersCommonNode` and `CheckFlashAttnOwnersNode`. `Bounded` static assertion in `fattn_owner_kernel.cuh` relaxed for `Common` to enable compiled MMA heads with `Bounded=true`. `OwnerCommonShape` and `AcceptsOwnerAttentionCommon` admit runtime heads (`OwnerHeadDimValid`), bounded roots, and non-256 cells. Non-compiled heads, softcaps, and unaligned cells run `flash_attn_owner_runtime_f16` with online softmax, warp-coalesced loads, and early mask-infeasible prune. Closes U7a. |
 | **U7c** Schedule-products screen and capability enablement (2026-10-31) | `612b5911` ([results](experiments/m35-u7c-schedule-products/README.md)) | Screens `compact_experts`, `pair_experts`, `pair_glu`, `pair_glu_q8`, `dense_pair`, `vector_floats` and `d2r_experts` across Qwen3.8 GGUF and NVFP4, Gemma 4 26B-A4B GGUF, Gemma 2/3/31B dense projections, and DeepSeek/DSpark (`ScheduleProductsCrossFamilyScreen`, 58 operator rows with `ExpectSameBytes` bit-identity controls, plus 8K C1 `AB/BA/AB` runtime checks on `spark-b`), enables bit-identical `compact_experts`, `dense_pair`, `pair_experts`, `pair_glu` and `pair_glu_q8` by default in `planner::ProductPolicy` with `no_product <choice>` opt-out syntax, sets `compact_expert_min_rows 1024` on Gemma 4 26B-A4B's MoE policy rules (Qwen3.8 GGUF 8K TTFT −12.14%, wall +11.83% tok/s; Gemma 4 26B-A4B 8K TTFT −5.27%, wall +4.38% tok/s; 100% bit-identical greedy tokens), and retains `d2r_experts` (non-bit-identical, rule 11) and `vector_floats` (+3.1% to +16.8% slower on Qwen3.8's `2560x512` router) as explicit per-mapping opt-ins on `deepseek4`/`dflash`. Closes U7c. |
 | **U7d** Quantized KV head size 128 (2026-10-30) | `ba9e9ec3` | Native Q8_0/Q4_0 vector kernels, softcap and blocked-state primitive fallback replace the D128 refusal. Layout, byte and launch-grid bounds are checked before binding. Synthetic NMSE stays below 5e-4; native/upstream GPU-work ratios stay below 1.063. Encoded payload is 53.125%/28.125% of F16, but both quantized paths are slower than the F16 vector control. Q8 remains default-off per alias; Q4 is kernel-only; no model-quality qualification. |
@@ -676,7 +676,7 @@ Implemented the shared, reference-free quality tripwire tooling and diagnostic
 protections ([details](experiments/m35-quality-tripwires/README.md)):
 - Sampler PIT/KS uniformity verification (`src/execution/sampling.h`, `src/execution/sampling.cc`):
   `RandomizedPit` over exact filtered distributions, asymptotic `KolmogorovSmirnovBound`,
-  and `EvaluatePitUniformity` on live rollouts.
+  and `EvaluatePitUniformity`, exercised by unit tests on synthetic logits and seeded sampler draws (no served-model rollout is checked).
 - Tripwire metrics (`benchmarks/tripwire_metrics.{h,cc}`, library `llmp_tripwire_metrics`, moved out of `llmp_sampling` by slice 0f; harness and test use only):
   full-vocabulary double-precision KL, top-1 margin ($z_{\text{ref}}(\text{top1}) - z_{\text{ref}}(\text{top2})$),
   and top-10 overlap. Near-tie top-1 flips within `benign_top1_margin` are classified as benign;
@@ -684,7 +684,7 @@ protections ([details](experiments/m35-quality-tripwires/README.md)):
 - Submit-region sync guard (`src/providers/device_runtime.h`, `src/providers/cuda/cuda_device_runtime.cc`,
   `src/providers/fake/fake_device_runtime.cc`): thread-local `ScopedSubmitRegion` and
   `GuardBlockingDriverCall()` rejecting blocking driver calls (`cudaErrorNotPermitted`)
-  inside `DeviceService::Run` and `PagedNode` step submission.
+  inside the step job's submit region (`src/engine/step_transaction.cc`, non-capture submissions).
 - Diagnostic poison-on-remap and lane delay stress (`src/providers/device_memory.h`,
   `src/providers/cuda/cuda_device_memory.cc`, `src/kernels/ggml/launch.h`, `src/kernels/ggml/launch.cu`,
   `src/kernels/ggml/executor.cc`): `SetPoisonOnRemap(true)` (`LLMP_POISON_ON_REMAP=1`) fills discardable
@@ -952,6 +952,8 @@ Implemented M3.5 plan items for image size adjustment, Ming-Image 3-axis RoPE / 
 
 ## Audio intake header bounds, 30-second window splitting, 128-bin log-mel filterbank and 24 kHz WAV encoding (2026-10-31, Spike 33)
 
+*Superseded by slice 0g (see "Pipeline quarantine"): `src/model/audio_pipeline.{h,cc}` no longer exists. WAV windowing, resampling, `BuildMelFilterbank`/`ComputeLogMelSpectrogram` live in `tests/support/audio_pipeline.{h,cc}` as test support only, and the log-mel is not checked against HF's feature extractor (its golden had no generator and was deleted). Header inspection and PCM16 WAV encoding (`InspectWavHeader`, `EncodeWavPcm16`) are in `src/base/media.{h,cc}`. No production route uses the windowing or mel code.*
+
 Implemented M3.5 plan items for audio pre-decode header bounds, 30-second window splitting without refusal (D-102), 16 kHz 128-bin log-mel feature extraction, and 24 kHz WAV encoding (`docs/plan.md` lines 2213–2226, 2290–2300; Spike 33; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-audio-intake-and-windowing/README.md)):
 - **Pre-Decode Audio Header Inspection (`src/model/audio_pipeline.{h,cc}`):**
   Added `InspectWavHeader` validating RIFF `WAVE` containers (`fmt ` and `data` chunks, PCM 16/24/32-bit, WAVE_FORMAT_EXTENSIBLE, and IEEE Float32) and enforcing `max_bytes` and `max_duration_seconds` before decoding any audio samples.
@@ -975,6 +977,8 @@ Implemented M3.5 legacy-tier component and mapping features for LongRoPE, LayerN
   All 5 new component tests, `EveryCatalogComponentHasAReferenceAndIsTested`, `SynthesizeAndBuildStepForPhi3CommandRAndCohere2`, and `CompiledMappingsAreValid` passed on both x86_64 and `spark-b`.
 
 ## Jev / SystemOne decision API (`POST /v1/systemone`) and confidence contract (2026-10-31, Spike 31)
+
+*Superseded in part by slice 0g: `ParseSystemOneRequest`, `EvaluateSystemOneQuestion`, `RenderSystemOnePrompt` and `SystemOneJson` exist in `src/runtime/api_systemone.cc`, but `ComputeSystemOneDecision` and `Service::SystemOne` do not, and `POST /v1/systemone` refuses every model with `400` before queueing (no backbone, no head component, no `kDecision` runner). The route is parsed and refused, not served.*
 
 Implemented M3.5 plan items for the Jev / SystemOne decision route `POST /v1/systemone`, TypeSafe's published confidence formulas, and D-102 permissive question bounds (`docs/plan.md` lines 2228–2253; Spike 31; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-jev-systemone-api/README.md)):
 - **Wire Parsing & D-102 Permissive Bounds (`src/runtime/api.{h,cc}`):**
@@ -1020,6 +1024,8 @@ Implemented M3.5 plan items for frontier/modern open-model attention, FFN, and M
   5/5 new unit tests and all 72/72 tests in `unit.ComponentsTest` passed on both x86_64 and `spark-b`.
 
 ## Media generation HTTP routes: images, edits, speech synthesis and async video jobs (2026-10-31, Spike 36)
+
+*Superseded in part by slice 0g: request parsing, bounds and the `VideoJobStore` lifecycle exist (`src/runtime/api_media.cc`, `src/runtime/api_video_jobs.cc`), but `/v1/audio/speech` and `/v1/videos` refuse every model with `400` (no speech or video component or runner exists), and `/v1/images/edits` is refused. Only `n = 1` text-to-image on `Qwen-Image-2.1` produces output.*
 
 Implemented M3.5 plan items for media generation routes (`POST /v1/images/generations`, `POST /v1/images/edits`, `POST /v1/audio/speech`, and `/v1/videos` async jobs; `docs/plan.md` lines 2254–2305; Spike 36; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-media-generation-routes/README.md)):
 - **Image Generation & Edit Routes (`src/runtime/api.{h,cc}`, `src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`):**
@@ -1075,6 +1081,8 @@ Implemented M3.5 plan item "MLX affine import" for Qwen3.5 dense and MoE archite
 
 ## Stable Diffusion WebUI routes, images in chat responses and audio transcriptions (2026-10-31, Spike 41)
 
+*Superseded in part by slice 0g: `/v1/audio/transcriptions` parses and bounds its input but `NodeBackend::TranscribeAudio` refuses every model with `400`; `model::InspectWavHeader` and `model::DecodeAndWindowWav` are no longer in `src/model` (see Spike 33's note). `/sdapi/v1/img2img` and `n > 1` are refused; `txt2img` and chat `message.images` run `Qwen-Image-2.1` only.*
+
 Implemented M3.5 plan items for Stable Diffusion WebUI compatibility routes, OpenRouter-style images in chat responses (`message.images` and `delta.images`), and OpenAI `POST /v1/audio/transcriptions` (`docs/plan.md` lines 2337–2344; Spike 41; `docs/decisions.md` D-046, D-101, D-102) ([details](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md)):
 - **Stable Diffusion WebUI Routes (`src/runtime/api.{h,cc}`, `src/runtime/api_connection.cc`, `src/runtime/api_dispatch.cc`, `src/runtime/api_server.{h,cc}`):**
   Added `POST /sdapi/v1/txt2img`, `POST /sdapi/v1/img2img`, `GET /sdapi/v1/sd-models`, and `GET`/`POST /sdapi/v1/options` (`ParseSdWebUiRequest`, `FormatSdWebUiResponse`, `FormatSdModelsJson`, `FormatSdOptionsJson`) over the shared image generation pipeline with `model::ParseAndAdjustImageSize` dimension adjustment and pre-decode `model::InspectImageHeader` validation on `init_images` and `mask`.
@@ -1097,6 +1105,8 @@ Implemented M3.5 plan items for the declarative `nemotron_h` family mapping acro
 
 ## EmbeddingGemma 2 assessment, task prefixes, mean pooling and Matryoshka normalization (2026-10-31, Spike 47)
 
+*Superseded by slice 0g: `tests/unit/embedding_pipeline_test.cc` and the embedding helpers (`ResolveEmbeddingTaskPrefix`, pooling, Matryoshka) were deleted; their expected values had no committed generator. What remains is the plan item, the [assessment](experiments/m35-embeddinggemma2-assessment/README.md) and the archived-config facts. Not implemented.*
+
 Implemented M3.5 plan item "EmbeddingGemma 2 research addition" (`docs/plan.md` lines 2012–2018, `docs/m35-families.md` lines 78–106; Spike 47; `docs/decisions.md` D-042, D-044) ([details](experiments/m35-embeddinggemma2-assessment/README.md)):
 - **Checkpoint Audit & Metadata Verification (`tests/support/`):**
   Inspected and verified `google/embeddinggemma-2@914f7f89142e33e77833254d9c9b90c3cef7303b` (`apache-2.0`), resolving the `sliding_window: 512` 5:1 hybrid schedule (`layers 5, 11, 17, 23` full attention with `head_dim = 512, num_key_value_heads = 1, rope_theta = 1000000.0`; 20 sliding layers with `head_dim = 256, num_attention_heads = 4, num_key_value_heads = 2, rope_theta = 10000.0`), `gemma4_vision` 16-layer ViT (`280` output tokens, `[512, 768]` projection), `gemma4_audio` 12-layer Conformer (`[512, 1536]` projection), and `[12288, 512]` PLE projection.
@@ -1106,6 +1116,8 @@ Implemented M3.5 plan item "EmbeddingGemma 2 research addition" (`docs/plan.md` 
   All 7/7 tests in `embedding_pipeline_test` passed, including verification against the archived `config.json` and `model.safetensors` header on `/mnt/llm`.
 
 ## Optional MCP media server over stdio (2026-10-31, Spike 46)
+
+*Note (slice 0g): the server and its tools exist (`src/cli/mcp_media.{h,cc}`), but of the six tools only `generate_image` (no edits) can succeed against a runtime; the speech, transcription and video tools call routes that answer `400`.*
 
 Implemented M3.5 plan item "An optional MCP media server" (`docs/plan.md` lines 2358–2365; Spike 46; `docs/decisions.md` D-005, D-046, D-101, D-102) ([details](experiments/m35-mcp-media-server/README.md)):
 - **MCP JSON-RPC 2.0 Stdio Server (`src/cli/mcp_media.{h,cc}`, `src/cli/cli.cc`, `src/cli/CMakeLists.txt`):**
@@ -1125,6 +1137,8 @@ Implemented M3.5 plan items for the `kimi-linear`, `deepseek2` (GLM-4.7-Flash), 
 
 ## CLEF decision model prompt encoding, joint schema head and ragged multi-request execution (2026-10-31, Spike 48)
 
+*Superseded by slice 0g: `src/model/clef_pipeline.{h,cc}` was removed. Prompt encoding and the `JointSchemaHead` IR graph are test support in `tests/support/clef_head_oracle.{h,cc}` (the `BuildClefJointHeadGraph`/`ExecuteClefJointHeadGraph*` names above became that oracle's API), checked against upstream by `tools/reference/clef_head_golden.py` (below, "Pipeline quarantine"). Nothing here is served; `/v1/systemone` refuses with `400`.*
+
 Implemented M3.5 plan item "Decision models over the Jev API" for `Cloudflare/clef`, `Cloudflare/clef-flash`, and `Cloudflare/clef-omni` (`docs/plan.md` lines 2249–2274, `docs/m35-families.md` lines 699–736; Spike 48; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-clef-decision-head-and-execution/README.md)):
 - **CLEF Prompt Encoding & Span Assembly (`src/model/clef_pipeline.{h,cc}`, test-bound only):**
   Added `BuildClefChoiceOptions`, `BuildClefScoreOptions`, `BuildClefNoulOptions`, `EncodeClefRecord`, and `ParseClefHeadConfig` matching `Cloudflare/clef`'s `joint_schema_model.py`: constructs `<|im_start|>system ... STATE: ... SCHEMA FIELDS: ... JOINT SCHEMA DECISIONS:`, honors `max_state_tokens` and `max_length` truncation while preserving the question/option schema suffix, and records inclusive `[start, end]` token spans (`state_span`, `question_spans`, and `option_spans`).
@@ -1134,6 +1148,8 @@ Implemented M3.5 plan item "Decision models over the Jev API" for `Cloudflare/cl
   All 9/9 tests in `clef_pipeline_test` passed, including exact solo vs. ragged multi-request batch bit-equivalence, safetensors header inspection across `Cloudflare/clef`, `Cloudflare/clef-flash`, and `Cloudflare/clef-omni` on `/mnt/llm`, and live weight loading and synthetic-input evaluation on `Cloudflare/clef-flash`.
 
 ## Speech TTS pipelines: Breeze-TTS-2, Qwen3-TTS 12Hz, Kokoro-82M test-support English phoneme rule table (not misaki) and voice cache (2026-10-31, Spike 49)
+
+*Superseded by slice 0g: `tests/unit/speech_pipeline_test.cc` and `tests/support/speech_pipeline.{h,cc}` (checkpoint inspection, the Kokoro rule table, the voice cache, chunk schedule) were deleted; none had a reference generator. No speech component, mapping or runner exists and `/v1/audio/speech` refuses with `400`. The "15/15" count below is history.*
 
 Implemented M3.5 plan item "`/v1/audio/speech` on three text-to-speech testbeds" (`docs/plan.md` lines 2313–2356; Spike 49; `docs/decisions.md` D-005, D-010, D-080, D-101, D-102) ([details](experiments/m35-speech-tts-pipelines/README.md)):
 - **TTS Checkpoint Inspection (`tests/support/`):**
@@ -1157,6 +1173,8 @@ Implemented M3.5 plan items for the `gpt-oss`, `mimo2` (MiMo-V2.6-Flash), `llama
 
 ## Vision towers and multimodal encoders: Qwen3-VL, Qwen3-Omni, Gemma 4, SigLIP, Llama 4, Pixtral, GLM-Vision and DeepSeek N-layout (2026-10-31, Spike 51)
 
+*Superseded by slice 0g: `tests/unit/vision_encoder_test.cc` and `tests/support/vision_encoder.{h,cc}` were deleted (no generator for the expected values). No vision tower, merge, M-RoPE or encoder component exists; chat `image_url`/`input_audio`/`video_url` parts refuse with `400`. The "9/9" count below is history.*
+
 Implemented M3.5 plan item "Multimodal file inputs" (`docs/plan.md` lines 2211–2253; Spike 51; `docs/decisions.md` D-089, D-101, D-102) ([details](experiments/m35-vision-towers-and-multimodal-encoders/README.md)):
 - **Unified Vision Config & Grid Calculators (`tests/support/`):**
   Added `VisionFamily`, `VisionEncoderConfig`, `ParseVisionEncoderConfig`, `ComputeVisionPatchGrid`, and `ComputeVideoTimestampedGrid` covering Qwen3-VL / Clef, Qwen3-Omni (`deepstack_visual_indexes`), Gemma 4 (`gemma4_vision` 280-token pooling), Gemma 3 (`siglip_vision_model`), Llama 4 Scout (`pixel_shuffle_ratio = 0.5`), Mistral Small 4 (`pixtral`), GLM Vision (`glm5_next_vision`), and DeepSeek V4/V4.1 (`deepseek_v41_vision`), plus 2 fps video frame timestamp sampling.
@@ -1167,6 +1185,8 @@ Implemented M3.5 plan item "Multimodal file inputs" (`docs/plan.md` lines 2211�
 
 ## EAGLE-3, DFlash/DFlash2, Gemma 4 assistant centroids and Muse-Glimmer drafter pipelines (2026-10-31, Spike 50)
 
+*Superseded by slice 0c: the DFlash2 candidate selector and LiLiCorr math were not upstream's and were removed with `src/model/drafter_pipeline.*`; `tests/support/drafter_pipeline.*` keeps config and header inspection plus plain CPU helpers that are not references for any served model (`ExecuteEagle3ConcatFc`, `ExecuteDFlashHiddenContextFc`, centroid lookups; to be pruned). "Mathematical operator pipelines" below is history; "15 checkpoints verified" means headers and configs were read, nothing was run.*
+
 Implemented M3.5 drafter family inspection, tensor verification, and mathematical operator pipelines (`docs/m35-families.md` lines 241–306; Spike 50; `docs/decisions.md` D-089, D-107) ([details](experiments/m35-drafters-eagle3-dflash2-and-mtp/README.md)):
 - **Drafter Family Inspection & Tensor Verification (`tests/support/`):**
   Added `DrafterFamilyKind` (`kEagle3`, `kMistralEagle`, `kCohereEagle`, `kGemma4Assistant`, `kDFlash`, `kDFlash2`, `kDFlashLaguna`, `kMuseGlimmerAssistant`), `InspectDrafterConfig`, `InspectDrafterSafetensorsHeader`, and `InspectDrafterDirectory` verifying all 15 archived drafter checkpoints on `/mnt/llm`.
@@ -1176,6 +1196,8 @@ Implemented M3.5 drafter family inspection, tensor verification, and mathematica
   All 9/9 tests in `drafter_pipeline_test` passed, including inspection of all 15 archived drafter checkpoints and live centroid loading on `google/gemma-4-E2B-it-assistant`.
 
 ## Ming-Image-0.1-Design composition, MiniMax-H3 video grids and multi-request diffusion phase batching (2026-10-31, Spike 52)
+
+*Superseded by slice 0g: `tests/unit/video_pipeline_test.cc` and `tests/support/video_pipeline.{h,cc}` (composition inspection, flow-match schedule, latent grids, phase cohort) were deleted; none had a reference generator. No Ming-Image runner or composed pipeline exists (its transformer and VAE mappings are import-only, U8), and no MiniMax-H3 or LTX-2.5 component, mapping or runner exists.*
 
 Implemented M3.5 plan item "Media generation routes: Ming-Image-0.1-Design, MiniMax-H3 video diffusion and multi-request phase cohort batching" (`docs/plan.md` lines 2288–2325; Spike 52; `docs/decisions.md` D-089, D-101, D-102, D-122) ([details](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md)):
 - **Ming-Image-0.1-Design Composition & Flow-Matching Schedule (`tests/support/`):**
@@ -1188,6 +1210,8 @@ Implemented M3.5 plan item "Media generation routes: Ming-Image-0.1-Design, Mini
   All 9/9 tests in `video_pipeline_test` passed against both synthetic inputs and the archived `inclusionAI/Ming-Image-0.1-Design` and `MiniMaxAI/MiniMax-H3` checkpoints on `/mnt/llm`.
 
 ## Flare pinned checkpoint qualification, ModelOpt fp4 / mixed-precision pairing, Nemotron-Bolt puzzle inspector, and LiLiCorr dynamic convolution drafter pipeline (2026-10-31, Spike 54)
+
+*Superseded in part by slice 0c: the "LiLiCorr dynamic convolution drafter pipeline" (`ExecuteLiLiCorrDynamicConv1d`) was removed; LiLiCorr is refused at import. The ModelOpt import changes and the Nemotron-Bolt header inspector (`tests/support/drafter_pipeline.cc`) remain.*
 
 Implemented M3.5 plan item "Qualify Flare e7b8c01 pinned same-checkpoint comparator packages on /mnt/llm" (`docs/plan.md` lines 1376–1402; Spike 54; D-107, D-108, D-109, D-114, D-121) ([details](experiments/m35-flare-pinned-checkpoints-import/README.md)):
 - **ModelOpt Import & Multi-Part Pairing Enhancements (`src/import/readers/hf_quant.cc`):**
@@ -1415,6 +1439,27 @@ EmbeddingGemma-2 pooling head), with golden values that had no generator. Slice 
 
 No `__pycache__` or `.pyc` remains under `/mnt/llm/checkpoints/hf/Cloudflare/` (checked on spark,
 2026-11-03).
+
+## Round-4 remediation (slice 0, 2026-11-03)
+
+The round-4 review found claims in code and docs that no code or independent reference
+supported. Slice 0 removed or refused what never worked, kept only what an upstream comparison
+backs, and corrected the docs. Nothing here makes a plan item done; every removed capability
+stays owed under `C8` and the plan's items. Details of each removal are in the sections above
+(marked "Superseded") and in "Slice 0c" and "Pipeline quarantine".
+
+| Slice | What it did | What remains |
+| --- | --- | --- |
+| 0a Lint honesty | `tools/llmp_boundaries.py`: the global allowlist of derived tile sizes became per-file `FILE_CONSTANTS` (an unused entry is an error), the constant-expression skip was replaced by evaluating `a / b * b` correctly, and a `QUOTIENT_COMPARISON` rule flags `x / N == M` disguises; the five DSv4 gates (`hc_norm.cu`, `hca_tokentile.cu`, `ops_ext.cu`) compare against named constants in `src/kernels/ggml/legacy_row_geometry.h`; cases in `tools/tests/test_boundaries.py` | Suffixed literals (`16384u`), `case N:` and `std::array` sizes still bypass the literal rule; the DSv4 gates are still fixed-geometry fast paths (generalization by capability is M9's) |
+| 0b D-128 and citations | D-128 is `proposed` (not owner-accepted); AGENTS.md and workflow.md cite the owner's 2026-11-02 review directions rather than D-128; the compaction-proof task ledger rule was removed from workflow.md | The owner's wording check of the rule 11 bullet |
+| 0c Drafter, import and component honesty | Removed `conv.dynamic`, `head.lilicorr`, the DFlash2 candidate selector and `src/model/drafter_pipeline.*`; DFlash2 and LiLiCorr refuse at import; EAGLE-3 is a drafter-role mapping (stops at the engine contract); safetensors reader keeps `model_type`/tensor names byte-true; `attention.dense` `hidden_norm` and `embedding.eagle3` refuse without a wired token embedding | DFlash2, LiLiCorr and EAGLE-3 serving; gpt-oss mapping drops `rope_scaling.truncate` as auxiliary (`frontier.cc`) while our RoPE rounds the YaRN correction range; the EAGLE-3 `norm_before_fc`, `target_layers` order, vocabulary and refusal-reason follow-ups; `tests/support/drafter_pipeline.*` still holds same-author helpers (`ExecuteEagle3ConcatFc`, `ExecuteDFlashHiddenContextFc`, centroid lookups) to prune |
+| 0e Runtime API honesty | Chat image/audio/video parts sent to an image model answer `400`; a completed MP4 that does not fit request memory fails the job with a recorded error instead of a forced charge; video-job metadata and queued entries are charged and counted in queue headroom | MP4 results are not spillable (unfunded ones fail the job); `ParseAudioSpeechRequest` still base64-decodes `reference_audio` and charges a WAV decode peak nothing performs (`api_media.cc`); transcription copies audio only to inspect the header |
+| 0f Restored dead code | `ChooseWaveConfidenceBudgets` moved to `tests/support/wave_confidence_budget.h`; `tripwire_metrics.*` moved to `benchmarks/`; the DSpark serving test no longer claims calibration | Joined-wave confidence admission and the real calibration (`F4`/`H2`) |
+| 0g Pipeline quarantine | Removed the Clef, embedding, vision, speech, video and audio per-family builders from `llmp_model` and `Llm::ClefDecisionHead` plus the `Served` speech/transcription/video hooks; the routes refuse with `400`; deleted the fragment graphs and their unprovenanced tests; kept the Clef head as a test oracle with a committed generator (`tools/reference/clef_head_golden.py`, `tests/unit/data/clef/clef_head_golden.json`); `audio_pipeline` is test support | Every removed pipeline as components over the IR with generators: Clef backbone/head/adapter, vision and audio encoders, speech, video, embeddings (`C8`); the `SystemOneRequest` to Clef question translation (recoverable from `src/runtime/service_backend.cc` at `9b8a29dc`); `base::ReadSafetensorsFileHeader` is used only by tests; an upstream copyright line on `tests/support/clef_head_oracle.*` (rule 12) is undecided |
+| 0h Docs overclaim sweep | This section and the "Superseded" notes above; `docs/model-support.md` legend uses features.md's rungs only and states history-copy drafting is not wired; CHANGELOG, plan.md, experiment READMEs and the quality-tripwire plan item corrected (the tripwire item is reopened: the foundation exists, no served family runs the checks) | Owner/reviewer check of the sweep |
+| 0i Evidence at merged HEAD | The orchestrator's integration checkpoint (full shared set and the `models` tests of touched areas); its logs, not this section, are the evidence | n/a here |
+| 0j Partition numerics | `TinySteps` whole-vs-partitioned cases at TP=2/4 (and TP=3 refusal) with head and group counts from archived Kimi-Linear, GLM-5.3-Flash and Nemotron configs for MLA, KDA and Mamba2 (`tests/unit/planner_partition_test.cc`); a stale `gdn.cc` comment; `PinnedHostRegistry` unit tests (`tests/unit/cuda_pinned_registry_test.cc`) | The comparison is against the components' own CPU references, not an independent engine |
+| 0k Image config arrays | `src/import/image_pipeline.cc` classifies a flattened array element (`key.0`) by its parent key, as the LLM path does | The duplicate of that helper in `normalize.cc` `Classify` should be shared |
 
 ## Owner decisions and standing rules so far
 

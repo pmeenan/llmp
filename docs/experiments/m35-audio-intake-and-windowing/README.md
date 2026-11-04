@@ -3,6 +3,8 @@
 
 # Spike 33: M3.5 Audio Intake Header Bounds, 30-Second Window Splitting, Log-Mel Filterbank & 24 kHz WAV Encoding (`m35-audio-intake-and-windowing`)
 
+> **Status (slice 0h, 2026-11-03):** `src/model/audio_pipeline.{h,cc}` moved to `tests/support/audio_pipeline.{h,cc}` in slice 0g and is test support only: the WAV windowing, resampling and log-mel code is not wired to any route and the log-mel is not checked against HF's feature extractor (its golden had no generator and was deleted). `InspectWavHeader` and `EncodeWavPcm16` used by the routes are in `src/base/media.{h,cc}`. Native host preprocessing checked against the reference processor is owed (`C8`).
+
 ## Protocol & Provenance
 - **Governing Decisions & Plan Requirements:**
   - `docs/plan.md` lines 2213–2218: Audio intake for Gemma 4 / multimodal carrier: 16 kHz, 128 mels, 30 s per encoder window. Longer audio is split into windows, not refused (D-102).
