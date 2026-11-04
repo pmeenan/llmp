@@ -45,6 +45,8 @@ class Split(unittest.TestCase):
 class Check(unittest.TestCase):
     def setUp(self):
         self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # The tree's per-file constants are for the tree; tests name their own.
+        self.enterContext(mock.patch.dict(boundaries.FILE_CONSTANTS, clear=True))
 
     def check(self, files: dict[str, str]) -> list[str]:
         for name, text in files.items():
@@ -316,6 +318,55 @@ class Check(unittest.TestCase):
 
         # Files in DIMENSION_TABLE_FILES are exempt from literal checking
         self.assertEqual(self.check({"src/kernels/ggml/measured_ranks.h": "int dim = 3072;\n"}), [])
+
+    def test_fixed_geometry_gates_name_their_kernel_constants(self):
+        # The literal comparison is a finding; the named constant (a dimension
+        # table's name, resolved nowhere in the file) is not.
+        self.assertEqual(self.check({"src/kernels/ggml/hc_norm.cu": "bool f(long c) { return c == 16384; }\n"}), [
+            "src/kernels/ggml/hc_norm.cu:1: compares == against integer literal 16384 > 512"])
+        self.assertEqual(self.check({"src/kernels/ggml/hc_norm.cu":
+                                     "bool f(long c) { return c == kHcNormColumns; }\n"}), [])
+        # The geometry header is a dimension table and holds the literals.
+        self.assertIn("src/kernels/ggml/legacy_row_geometry.h", boundaries.DIMENSION_TABLE_FILES)
+        self.assertEqual(self.check({"src/kernels/ggml/legacy_row_geometry.h":
+                                     "inline constexpr long long kWidth = 16384;\n"}), [])
+        self.assertNotIn("src/kernels/ggml/legacy_row_geometry.h", boundaries.FILE_CONSTANTS)
+
+    def test_division_and_modulo_are_not_a_way_around_the_comparison_rules(self):
+        for disguise in ("c % 512 == 0 && c / 512 == 32", "c / 512 == 8", "c / 1024 != 16",
+                         "c%512==0 && c/512==32", "(c / 512) == 32", "32 == c / 512",
+                         "8 == (c/512)", "(c >> 9) == 32", "c>>12==4", "p->ne[0] / 512 == 8"):
+            with self.subTest(disguise=disguise):
+                found = self.check({"src/kernels/ggml/hc_norm.cu": f"bool f(long c) {{ return {disguise}; }}\n"})
+                self.assertTrue(any("compares a quotient by" in problem for problem in found), found)
+        # A quotient compared against a small result is arithmetic, not a dimension.
+        self.assertEqual(self.check({"src/kernels/ggml/hc_norm.cu": "bool f(long c) { return c / 64 == 2; }\n"}), [])
+        self.assertEqual(self.check({"src/kernels/ggml/hc_norm.cu": "bool f(int t) { return (t >> 5) == 0; }\n"}), [])
+        # "a / b * b" rounds down; its tail is not a constant product.
+        self.assertEqual(self.check({"src/kernels/ggml/custom.cc": (
+            "constexpr long kPad = 512;\n"
+            "long Padded(long k) { return (k + kPad - 1) / kPad * kPad; }\n"
+            "long Floor(long k) { return k / 1024 * 1024; }\n")}), [])
+        # A real product still is one.
+        self.assertEqual(self.check({"src/kernels/ggml/custom.cc": "long n = 256 * 100;\n"}), [
+            "src/kernels/ggml/custom.cc:1: uses constant expression 256 * 100 (== 25600), "
+            "which is not an allowed constant"])
+
+    def test_derived_constants_are_allowed_per_file_and_kept_exact(self):
+        # No tile product is allowed everywhere.
+        for value in (640, 1296, 8704, 40960, 49024, 1048545, 4194240, 16776960, 67107840):
+            self.assertNotIn(value, boundaries.HARDWARE_AND_ALGORITHM_CONSTANTS)
+        expr = {"src/kernels/ggml/topk_moe.h": "constexpr long kMost = 65535LL * 256;\n"}
+        with mock.patch.dict(boundaries.FILE_CONSTANTS, {"src/kernels/ggml/topk_moe.h": {16776960: "why"}}):
+            other = self.check({"src/kernels/ggml/other.h": expr["src/kernels/ggml/topk_moe.h"]})
+        self.assertEqual(other, [
+            "src/kernels/ggml/other.h:1: uses constant expression 65535LL * 256 (== 16776960), "
+            "which is not an allowed constant"])
+        with mock.patch.dict(boundaries.FILE_CONSTANTS, {"src/kernels/ggml/topk_moe.h": {16776960: "why"}}):
+            self.assertEqual(self.check(expr), [])
+        with mock.patch.dict(boundaries.FILE_CONSTANTS, {"src/kernels/ggml/topk_moe.h": {16776960: "why", 99999: "why"}}):
+            self.assertEqual(self.check(expr), [
+                "src/kernels/ggml/topk_moe.h: allowed the constant 99999 it no longer needs"])
 
     def test_only_sources_under_src_are_checked(self):
         checked, problems = boundaries.check(self.root, [])

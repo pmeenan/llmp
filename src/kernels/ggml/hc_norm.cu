@@ -18,6 +18,7 @@
 
 #include "base/bytes.h"
 #include "common.cuh"
+#include "kernels/ggml/legacy_row_geometry.h"
 #include "kernels/ggml/hc_norm.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/llmp_ops.h"
@@ -26,8 +27,8 @@
 namespace llmp::kernels::ggml {
 namespace {
 
-constexpr int kThreads = 1024;
-constexpr int kPerThread = 16;  // 16384 columns
+constexpr int kThreads = kHcNormThreads;
+constexpr int kPerThread = kHcNormPerThread;
 
 // Native rms_norm's reduction (ascending tid + j * 1024 local FMA sums,
 // block_reduce<SUM, 1024>, mean, rsqrt) and F32 scale * x: stored as is
@@ -238,7 +239,7 @@ std::expected<void, KernelFailure> RunDsv4HcNormF16(LaunchContext& launch, ggml_
   const auto rows = static_cast<std::size_t>(norm->ne[1]);
   const float epsilon = LlmpOpEps(norm);
 
-  const bool legacy = cols % 512 == 0 && cols / 512 == 32 && rows <= 65535 &&
+  const bool legacy = cols == static_cast<std::size_t>(kHcNormColumns) && rows <= 65535 &&
                       detail::Aligned(norm, 16) && detail::Aligned(norm->src[0], 16);
   if (legacy) {
     return launch.Run(base::Bytes(0), [=](auto& context) {
@@ -281,7 +282,8 @@ std::expected<void, KernelFailure> RunDsv4HcPostNormF16(LaunchContext& launch, g
   const auto rows = static_cast<std::size_t>(post->ne[2]);
   const float epsilon = LlmpOpEps(norm);
 
-  const bool legacy = width % 512 == 0 && width / 512 == 8 && streams == 4 && rows <= 65535 &&
+  const bool legacy = width == static_cast<std::size_t>(kHcPostWidth) &&
+                      streams == static_cast<std::size_t>(kHcPostStreams) && rows <= 65535 &&
                       detail::Aligned(norm, 16) && detail::Aligned(post, 16);
   if (legacy) {
     return launch.Run(base::Bytes(0), [=](auto& context) {

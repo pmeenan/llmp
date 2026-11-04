@@ -17,14 +17,15 @@
 namespace llmp::kernels::ggml {
 class LaunchContext;
 inline constexpr std::int64_t kGemmaMoeMaxRows = std::numeric_limits<int>::max();
+// The non-power-of-two warp counts upstream topk-moe.cu compiles (9 and 18 warps).
+constexpr bool IsCompiledWarpCount(std::int64_t warps) { return warps == 9 || warps == 18; }
 // Exactly the warp-tiled expert counts compiled by upstream topk-moe.cu
-// (powers of two up to 16 warps * 32 lanes = 512, plus 9-warp and 18-warp
-// warp-aligned counts).
+// (powers of two up to 16 warps * 32 lanes = 512, plus the counts above).
 constexpr bool CompiledTopkMoeExperts(std::int64_t experts) {
   constexpr std::int64_t kWarpLanes = 32;
   return experts > 0 &&
          (((experts & (experts - 1)) == 0 && experts <= 16 * kWarpLanes) ||
-          (experts % kWarpLanes == 0 && (experts / kWarpLanes == 9 || experts / kWarpLanes == 18)));
+          (experts % kWarpLanes == 0 && IsCompiledWarpCount(experts / kWarpLanes)));
 }
 constexpr bool GemmaRoutingShapeFits(std::int64_t experts, std::int64_t used, std::int64_t rows) {
   return CompiledTopkMoeExperts(experts) && used > 0 && used <= experts && rows > 0 &&

@@ -13,6 +13,7 @@
 #include "common.cuh"
 #include "ds4_attn_tokentile.cuh"
 #include "kernels/ggml/ds4_attention.h"
+#include "kernels/ggml/legacy_row_geometry.h"
 #include "kernels/ggml/ggml_support.h"
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/ops_ext.h"
@@ -104,7 +105,7 @@ bool Dsv4HcaTokentileFits(const LaunchContext& launch, const ggml_tensor* node) 
   const auto raw = LlmpOpInt(node->src[3], 0);
   const auto compressed = node->src[1]->ne[1] - raw;
   return tokens >= kDsv4HcaMinRows && tokens <= kDsv4HcaMaxRows && raw >= tokens + 256 &&
-         (compressed == 256 || (compressed % 512 == 0 && compressed / 512 == 2 && tokens <= 2048));
+         (compressed == 256 || (compressed == kHcaWideCompressed && tokens <= kHcaWideMaxTokens));
 }
 
 std::expected<std::uint64_t, KernelFailure> PlanDsv4HcaTokentile(const LaunchContext& launch,

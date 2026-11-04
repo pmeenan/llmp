@@ -65,6 +65,7 @@ LINUX = "linux"
 CUDA = "cuda"
 KERNEL = "kernel"
 SOURCE = "source"
+USED_CONSTANT = "used-constant"
 FAMILY = "family"
 DIMENSION = "dimension"
 LINUX_HOMES = ("src/platform/", "src/providers/uring_storage.")
@@ -152,6 +153,8 @@ DIMENSION_TABLE_FILES = frozenset({
     "src/kernels/ggml/ds4_product_original.cuh",
     "src/kernels/ggml/fattn_mma_q16.cuh",
     "src/kernels/ggml/hc_norm.cc",
+    # Fixed-geometry legacy kernels' row widths (the gates' named constants).
+    "src/kernels/ggml/legacy_row_geometry.h",
     "src/kernels/ggml/llmp_ops.h",
     "src/kernels/ggml/validate_ext.cc",
     "src/kernels/reference/decode.cc",
@@ -159,12 +162,42 @@ DIMENSION_TABLE_FILES = frozenset({
 
 HARDWARE_AND_ALGORITHM_CONSTANTS = frozenset(range(65)) | frozenset({
     72, 75, 80, 90, 95, 96, 100, 112, 121, 126, 127, 128, 136, 144, 160, 192,
-    255, 256, 288, 320, 511, 512, 640, 700, 800, 870, 890, 900, 1023, 1024,
-    1200, 1210, 1296, 2048, 2592, 4096, 6912, 8192, 8704, 10000, 16384, 32768,
-    40960, 41472, 49024, 64512, 65535, 65536, 88576, 96768, 101376, 131072,
-    1048545, 1048560, 4194240, 16776960, 16777216, 67107840,
+    255, 256, 288, 320, 511, 512, 700, 800, 870, 890, 900, 1023, 1024,
+    1200, 1210, 2048, 4096, 8192, 10000, 16384, 32768, 64512, 65535, 65536,
+    88576, 101376, 131072, 16777216,
     0x5410, 0x7632, 0x08040201, 0x48434131, 0x7fffffff, 0x80402010, 0xffffffff,
 })
+# file -> {value: why}. Derived constants (a CUDA grid limit times a tile, a
+# shared-memory size) that one file legitimately computes. A value allowed
+# here is allowed in that file only, and an entry the file no longer needs is
+# itself a problem (check()), so the table stays exact.
+FILE_CONSTANTS: dict[str, dict[int, str]] = {
+    "src/kernels/decode/launch.h": {4194240: "grid y 65535 times 64 rows per tile"},
+    "src/kernels/ggml/capabilities.cc": {
+        1048545: "65535 grid blocks times 16, less 15 (batch grid limit)",
+        67107840: "65535 grid blocks times 1024 rows per block",
+        4194240: "65535 grid blocks times 64 rows per tile",
+        1048560: "65535 grid blocks times 16 columns per block",
+    },
+    "src/kernels/ggml/conv2d_tiled.cu": {
+        6912: "patch tile shared bytes (216 pixels x 16 channels x 2)",
+        1296: "tile output columns times 9 taps",
+        41472: "weight tile shared bytes",
+        96768: "two-stage shared bytes",
+        2592: "weight rows times 2",
+    },
+    "src/kernels/ggml/llmp_ops.cc": {
+        67107840: "65535 grid blocks times 1024 rows per block",
+        49024: "default 48 KiB shared memory less 32 warp maxima",
+        1048560: "65535 grid blocks times 16 columns per block",
+        4194240: "65535 grid blocks times 64 rows per tile",
+    },
+    "src/kernels/ggml/llmp_ops.cu": {640: "32 lanes times the wide lane stride"},
+    "src/kernels/ggml/mqa_sparse.cu": {8704: "key tile times its padded stride"},
+    "src/kernels/ggml/outa.cu": {40960: "output-A shared-memory staging bytes"},
+    "src/kernels/ggml/topk_moe.h": {16776960: "65535 grid blocks times a width tile of 256"},
+    "src/kernels/ggml/validate.cc": {1048545: "65535 grid blocks times 16, less 15 (batch grid limit)"},
+}
 NUMBER_LITERAL_PATTERN = re.compile(r"\b(?<![.\w])(0[xX][0-9a-fA-F']+|0[bB][01']+|\d[\d'.eEpP+-]*)\b")
 CONSTEXPR_INT_DEF_PATTERN = re.compile(
     r"\bconstexpr\s+(?:std::)?(?:u?int(?:8|16|32|64)_t|size_t|"
@@ -173,8 +206,16 @@ CONSTEXPR_INT_DEF_PATTERN = re.compile(
 )
 _CONST_ATOM = r"(?:[A-Za-z_]\w*|0[xX][0-9a-fA-F']+[uUlLzZ]*|0[bB][01']+[uUlLzZ]*|\d[\d']*[uUlLzZ]*)"
 CONST_EXPR_PATTERN = re.compile(
-    rf"(?<![.\w/])(?:\(\s*)*{_CONST_ATOM}(?:\s*(?:\*|\+|-|<<|>>)\s*(?:\(\s*)*{_CONST_ATOM}(?:\s*\))*)+(?:\s*\))*"
-    rf"|(?<![.\w/]){_CONST_ATOM}"
+    rf"(?<![.\w])(?:\(\s*)*{_CONST_ATOM}(?:\s*(?:\*|\+|-|<<|>>)\s*(?:\(\s*)*{_CONST_ATOM}(?:\s*\))*)+(?:\s*\))*"
+    rf"|(?<![.\w]){_CONST_ATOM}"
+)
+# "x / N == M" and "(x >> S) == M" are "x == N * M" and "x == M << S" spelled
+# to avoid the comparison rule (with "x % N == 0" or a mask beside them), in
+# either order and with or without parentheses or spaces.
+_OPERAND = r"[A-Za-z_][\w.\[\]]*(?:->[\w.\[\]]+)*(?:\s*\))?"
+QUOTIENT_COMPARISON = re.compile(
+    rf"(?<![\w.]){_OPERAND}\s*(?P<op>/|>>)\s*(?P<by>{_CONST_ATOM})(?![\w.(])\s*\)*\s*(?P<cmp>==|!=)\s*\(?\s*(?P<to>{_CONST_ATOM})(?![\w.(])"
+    rf"|(?<![\w.])(?P<to2>{_CONST_ATOM})\s*(?P<cmp2>==|!=)\s*\(?\s*{_OPERAND}\s*(?P<op2>/|>>)\s*(?P<by2>{_CONST_ATOM})(?![\w.(*])"
 )
 _CONST_TOKEN_PATTERN = re.compile(
     r"0[xX][0-9a-fA-F']+[uUlLzZ]*|0[bB][01']+[uUlLzZ]*|\d[\d']*[uUlLzZ]*|[A-Za-z_]\w*|<<|>>|[()+*\-]"
@@ -411,6 +452,14 @@ def findings(name: str, text: str) -> list[tuple[str, str]]:
             if FAMILY_PATTERN.search(impl_id):
                 add(FAMILY, m.start(1), f"names {impl_id}, an implementation ID named for a model family")
 
+        def allowed_value(val: int) -> bool:
+            if val in HARDWARE_AND_ALGORITHM_CONSTANTS:
+                return True
+            if val in FILE_CONSTANTS.get(name, {}):
+                found.append((USED_CONSTANT, str(val)))
+                return True
+            return False
+
         is_cap_or_lower = name in ("src/kernels/ggml/capabilities.cc", "src/kernels/ggml/lower.cc")
         if is_cap_or_lower or name not in DIMENSION_TABLE_FILES:
             for m in NUMBER_LITERAL_PATTERN.finditer(code):
@@ -423,7 +472,7 @@ def findings(name: str, text: str) -> list[tuple[str, str]]:
                     val = int(clean, 0)
                 except ValueError:
                     continue
-                if val not in HARDWARE_AND_ALGORITHM_CONSTANTS:
+                if not allowed_value(val):
                     add(DIMENSION, m.start(1), f"uses integer literal {tok}, which is not an allowed constant")
                 if val > 512:
                     before = code[:m.start(1)].rstrip()
@@ -440,17 +489,38 @@ def findings(name: str, text: str) -> list[tuple[str, str]]:
                 res = _eval_const_expr(m.group(2), const_env)
                 if res is not None:
                     const_env[m.group(1)] = (res[0], res[1])
-            for m in CONST_EXPR_PATTERN.finditer(code):
-                if code[:m.start()].rstrip().endswith(("/", "%")):
+            for m in QUOTIENT_COMPARISON.finditer(code):
+                op, by = (m.group("op"), m.group("by")) if m.group("op") else (m.group("op2"), m.group("by2"))
+                cmp, to = (m.group("cmp"), m.group("to")) if m.group("cmp") else (m.group("cmp2"), m.group("to2"))
+                divisor = _eval_const_expr(by, const_env)
+                quotient = _eval_const_expr(to, const_env)
+                if divisor is None or quotient is None:
                     continue
+                if op == ">>":
+                    if not 0 <= divisor[0] < 64:
+                        continue
+                    whole = quotient[0] << divisor[0]
+                else:
+                    whole = divisor[0] * quotient[0]
+                if whole > 512:
+                    add(DIMENSION, m.start(),
+                        f"compares a quotient by {op} {by} {cmp} {to}, "
+                        f"which is a comparison against {whole} > 512")
+            for m in CONST_EXPR_PATTERN.finditer(code):
                 expr = m.group(0).strip()
+                if code[:m.start()].rstrip().endswith(("/", "%")):
+                    # The right operand of a division binds tighter than what
+                    # follows it ("a / b * b" is (a / b) * b): only its first
+                    # atom is a constant here, never the product after it.
+                    atom = re.match(_CONST_ATOM, expr)
+                    expr = atom.group(0) if atom else expr
                 res = _eval_const_expr(expr, const_env)
                 if res is None:
                     continue
                 val, factors, is_non_literal = res
                 if not is_non_literal:
                     continue
-                if "*" in expr and val > 512 and val not in HARDWARE_AND_ALGORITHM_CONSTANTS:
+                if "*" in expr and val > 512 and not allowed_value(val):
                     add(DIMENSION, m.start(),
                         f"uses constant expression {expr} (== {val}), which is not an allowed constant")
                 if val > 512:
@@ -479,6 +549,7 @@ def check(root: pathlib.Path, names: list[str]) -> tuple[int, list[str]]:
     """(files checked, problems) over `names` (paths relative to root)."""
     problems: list[str] = []
     needed: set[tuple[str, str]] = set()
+    used_constants: set[tuple[str, int]] = set()
     checked = 0
     for name in sorted(names):
         if not name.startswith(SCOPE) or not name.endswith(SOURCE_SUFFIXES):
@@ -489,6 +560,9 @@ def check(root: pathlib.Path, names: list[str]) -> tuple[int, list[str]]:
         checked += 1
         text = path.read_text(encoding="utf-8", errors="replace")
         for rule, problem in findings(name, text):
+            if rule == USED_CONSTANT:
+                used_constants.add((name, int(problem)))
+                continue
             if home(rule, name):
                 continue
             if rule in EXCEPTIONS.get(name, {}):
@@ -499,6 +573,12 @@ def check(root: pathlib.Path, names: list[str]) -> tuple[int, list[str]]:
         for rule in sorted(rules):
             if (name, rule) not in needed:
                 problems.append(f"{name}: allowed an exception to the {rule} rule it no longer needs")
+    for name, values in sorted(FILE_CONSTANTS.items()):
+        if name not in names:
+            continue
+        for value in sorted(values):
+            if (name, value) not in used_constants:
+                problems.append(f"{name}: allowed the constant {value} it no longer needs")
     return checked, problems
 
 
