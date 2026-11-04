@@ -371,6 +371,10 @@ constexpr Mapping kQwen35Mapping{
     .tensors = kQwen35Tensors,
     .params = kQwen35Params,
     .folds = kQwen35Folds,
+    // llama.cpp's GGUF conversion also lists each layer's recurrence
+    // (true: linear attention); it must agree with the interval schedule.
+    .layer_flags_key = "attention.recurrent_layers",
+    .layer_flag_type = 'l',
     .policies = kDensePolicies,
     .containers = kQwen35Containers,
     .tensor_aliases = kQwen35TensorAliases,

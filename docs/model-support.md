@@ -142,6 +142,7 @@ are recorded separately as they complete.
 | [Command-R 7B](#command-r-7b) (`c4ai-command-r-v01` / `Command-R-7B`) Q8_0 | target | Spec & Importer qualified (graph builds; not yet reference-qualified or approved in approvals.cc) | not verified (LayerNorm, parallel attention+FFN, logit scale, NoPE globals) |
 | [Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q1_0 | target | Spec & Importer qualified (graph builds; not yet reference-qualified or approved in approvals.cc) | not verified (1-bit Q1_0 on Qwen3.5, with Q4_1 DSpark drafter) |
 | [Ternary-Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q2_0 & PQ2_0 | target | Spec & Importer qualified (graph builds; not yet reference-qualified or approved in approvals.cc) | not verified (2-bit `kPq2_0` on Qwen3.5, with Q4_1 DSpark drafter; rotated Hadamard Bonsai-2 variants `prism.hadamard.*` refused) |
+| [Qwen3.8-27B GGUF](#qwen38-27b-gguf-q4_k_m) Q4_K_M | target | Served (M3.5, on the shared engine): context 262,144, 12 slots | resident-correct against llama.cpp v0.6.0 on the same GGUF (v1 depth bound failed: 2 hard mismatches, bound 0; passes the v2 bounds from the reference's self-variance); exact across swap paging |
 | [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (9B, 27B, 35B-A3B, Ornith-1.5-27B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, safetensors, MLX affine, and EXL3 | import-only (hybrid linear attention schedule `lllf`, 3D expert tensors) |
 | [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, NVFP4, MLX 4-bit, and EXL3 | import-only (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
 | [Kimi Linear, GLM-4.7/5.1 & Mistral Small 4](#kimi-linear-glm-47-and-mistral-small-4) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF and EXL3 | import-only (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
@@ -570,6 +571,7 @@ hashes the model files on a Spark).
 | DeepSeek V4 Flash 0731 | `e643c31fcec17f342f72296e02c46d35846bf4c70f6a0271f23bad73fd4eb645` | The 0731 GGUF's `tokenizer.chat_template` (Unsloth's port of DeepSeek's `encoding_dsv4.py`), kept in the artifact's GGUF metadata | `deepseek-v4-flash-0731`; `<｜end▁of▁sentence｜>` |
 | DeepSeek V4 community IQ2_XXS | `872492071c22c8d2025238120309ffbddddb666b49f4433f55c19b69bf51af27` | The community GGUF's `tokenizer.chat_template` ("chat-v2", 5,016 bytes), kept in artifact `cd39d504…`'s (v1 `a4fb10cc…`'s) GGUF metadata | `deepseek-v4-flash-chat-v2`; `<｜end▁of▁sentence｜>` |
 | Qwen3.8 Flash Next | `c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041` | `chat_template.jinja` of `Mia-AiLab/Qwen3.8-Flash-Next-NVFP4@925d7be6` (pinned in [pins.json](experiments/fast-swap/pins.json); the MLX baseline ships the same bytes) | `qwen3.8-flash-next`; `<\|im_end\|>`, `<\|endoftext\|>` |
+| Qwen3.8-27B GGUF (ggml-org) | `c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041`, the row above's | The GGUF's `tokenizer.chat_template` (8,952 bytes), kept in artifact `9bdf990c…`'s GGUF metadata | `qwen3.8-flash-next`; `<\|im_end\|>`, `<\|endoftext\|>` |
 | Qwen3.8 Unsloth GGUFs (Flash Next, 27B) | none pinned; `12827f24…` today | The GGUFs' `tokenizer.chat_template`, Unsloth's variant | `qwen3.8-flash-next-unsloth` by probe equivalence; `<\|im_end\|>`, `<\|endoftext\|>` |
 | Gemma 2 2B Q8_0 | `ecd6ae513fe103f0eb62e8ab5bfa8d0fe45c1074fa398b089c93a7e70c15cfd6` (no renderer) | The approved GGUF's `tokenizer.chat_template` (591 bytes), kept in the artifact ([gemma2.md](gemma2.md#serving-admission-foundation)) | the Jinja-subset interpreter; end-of-turn 107 and EOS 1 |
 | Gemma 3 4B QAT | `7de1c58e208eda46e9c7f86397df37ec49883aeece39fb961e0a6b24088dd3c4` | The approved GGUF's stored template ([HTTP controls](experiments/gemma3-execution/README.md#http-lifecycle-and-retained-conversations)); the same bytes as `unsloth/gemma-3-4b-it@bf46152c`'s ([tokenizer.md](tokenizer.md#chat-templates)) | `gemma-3`; `<end_of_turn>` |
@@ -1457,6 +1459,58 @@ policy recorded. No broad speed parity claim follows from the batching gain.
     C1 generation −1.17%, C2 generation −0.78%, C4 generation −1.47%. Total C1 generation
     time (1.7932 s) matches the TensorFold C1 reference (1.7912 s) to within +0.11% (+1.97 ms).
     Tokens and state hashes are bit-exact between BF16 and Q4_1.
+
+## Qwen3.8-27B GGUF Q4_K_M
+
+- **Architecture:** `qwen35` (`spec/mappings/qwen35.*`), dense hybrid: 48
+  `attention.gdn` layers (SiLU output gate) and 16 gated `attention.dense`
+  layers (`lllf`, also read from the GGUF's `attention.recurrent_layers`
+  and checked against `full_attention_interval`), `ffn.glu` every layer,
+  untied Q6_K head. No component or kernel was written for it.
+- **Checkpoint:** `ggml-org/Qwen3.8-27B-GGUF@71bc7b62`, `Qwen3.8-27B-Q4_K_M.gguf`
+  (18,973,870,528 bytes, SHA-256 `c600de0300ae8a0eb3a6c0b8b5561b8b96f16bd2c863c2a66c42de29d391a747`).
+- **Artifact:** v1 `9bdf990c405a8b7bbef3fe2074320265a269665161efabdaf90f37cfda8a40e6`
+  (`qwen38-27b-q4_k_m`) by `llmp import`, pinned in `runtime/approvals.cc`
+  (`qwen3.8-27b-q4_k_m`: context 262,144, 12 slots).
+- **Tokenizer:** byte-level BPE from the GGUF (248,320 tokens, `qwen35`
+  pre-tokenizer); llama.cpp's tokenization of the corpus begins with the same
+  ID (6164) as the HF tokenizer's in the MLX screen.
+- **Template:** the GGUF's `tokenizer.chat_template`, SHA-256 `c3cf9e34…`,
+  byte-identical to Qwen3.8 Flash Next's. It is rendered by the native
+  `qwen3.8-flash-next` renderer, chosen by that hash; `Qwen38DenseGgufModelsTest`
+  checks the hash and the choice. On the 18 non-error cases of the Qwen3.8
+  fixture (tools and thinking among them), llama-server's `/apply-template`
+  equals transformers' text on 14. The 4 that differ are llama.cpp's own
+  behavior: it drops the trailing end-of-turn of a final assistant message
+  (2 cases), it trims only ASCII whitespace (1), and its tokenizer differs on
+  un-normalized text (1). The native renderer equals transformers on all
+  cases (`chat_test`). The runtime's GGUF tokenizer gives transformers' IDs
+  on 17 of 18; the exception is a non-NFC input, which the GGUF tokenizer
+  does not normalize ([report](experiments/m35-qwen38-27b/README.md#7-chat-template)).
+- **Decoding:** greedy, plain; literal completions and target likelihoods;
+  batched decode across up to 12 requests. MTP and DFlash2 drafting are
+  not wired (slices P2a, P2b).
+- **Verified (spark-b, 2026-11-03, against llama.cpp v0.6.0 `d8123504`,
+  [report](experiments/m35-qwen38-27b/README.md)):** teacher-forced
+  full-vocabulary scores with R0's `logits.py` at 1K and 8K (all 9,215
+  targets): PPL −0.38% and +0.05%, mean |ΔNLL| 0.032 and 0.042; **at 8K two
+  greedy mismatches are hard under the two-way 0.5-nat near-tie rule, failing
+  its pre-registered bound of 0** (short: none). An earlier first pass with
+  the slice's own helper failed depth's mean |ΔNLL| (0.0506 over the last
+  1,024 targets, bound 0.05). Prefill +14.6% / +13.1% and decode +2.6% / +0.4% against llama.cpp
+  at 8K / 32K; aggregate decode C1–C12 +4% to +42% against llama-server
+  batched, every request equal to solo or parted at a near-tie; A→B→A with
+  Gemma 3 4B exact on return (12/12 rows); 262,080 prompt tokens plus 16
+  generated in 551 s on one Spark (llama.cpp did not finish that prompt
+  within a 600 s job). Peak memory at 32K 23.4 GiB in shared mode against
+  llama.cpp's 22.1 GiB (dedicated mode's pool fills headroom by design). The
+  two hard mismatches sit inside both engines' own variance across batch and
+  chunk geometries (no defect found).
+- **Status:** served (component engine). The Q-gate's correctness step
+  failed its v1 depth bound (2 hard mismatches, bound 0; within both
+  engines' own variance) and passes the v2 bounds derived from the
+  reference's self-variance (closing run `f1-final`). The EXL3, FP8 and MLX forms of
+  this model are slices F10a, F11c and F12.
 
 ## Qwen3.5 Dense and MoE
 

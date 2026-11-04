@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F1 Q-gate step 2, phase short, written before the R0-tooling runs (2026-11-03). The thresholds are prereg.json's, unchanged: |PPL change| <= 2%, mean |dNLL| <= 0.05, no greedy mismatch outside a 0.5-nat near tie (R0's two-way rule).",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 0,
+  "max_abs_ppl_delta_pct": 2.0,
+  "max_mean_abs_nll_diff": 0.05
+ }
+}

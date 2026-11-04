@@ -2057,6 +2057,17 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         transcription, video, and multimodal encoders remain open (`C8`, `C9`);
         details and evidence links in [docs/model-support.md](model-support.md) and
         [docs/m35-record.md](m35-record.md).*
+      - [ ] Qwen3.8-27B GGUF Q4_K_M (slice F1, the first family through the
+        guide): imported and served on the shared engine, pinned in
+        `approvals.cc`, and run through the Q-gate against llama.cpp v0.6.0
+        ([report](experiments/m35-qwen38-27b/README.md)): PPL, mean |ΔNLL|, speed,
+        C1–C12, the swap and 262K context pass; at 8K two greedy mismatches are
+        hard under the pre-registered two-way near-tie rule (bound 0); both lie
+        inside each engine's own geometry variance (no defect found); the closing
+        run passes the v2 depth bounds set from the reference's self-variance.
+        Peak memory in shared mode is 1.06× llama.cpp's; the chat template is
+        the Qwen3.8 template, rendered natively. Open until the orchestrator's
+        review lands it.
 - [x] **Concurrent requests with continuous batching** (the owner,
       2026-09-29; [compatible cohort group batching, copy-on-fork and starvation-bounded aging](experiments/m35-concurrent-batching-and-fork-scheduler/README.md), [diffusion phase cohort batching](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md), [shared-prefix checkpoint reuse](experiments/m35-shared-prefix-reuse/README.md)). The primary workload includes an agent plus
       subagents, which is several concurrent requests on the same

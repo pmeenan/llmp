@@ -111,6 +111,15 @@ constexpr std::array kLlama32Q4kmSources{
                   "6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83", 807694464ULL},
 };
 
+// ggml-org/Qwen3.8-27B-GGUF@71bc7b627595dc8a91039addd9c791ae548d6747 (F1,
+// docs/experiments/m35-qwen38-27b). Its three converter folds are the
+// source's own; the importer applies none.
+constexpr std::array kQwen38DenseGgufSources{
+    SourceReceipt{"Qwen3.8-27B-Q4_K_M.gguf",
+                  "c600de0300ae8a0eb3a6c0b8b5561b8b96f16bd2c863c2a66c42de29d391a747",
+                  18973870528ULL},
+};
+
 constexpr std::array kQwen38GgufSources{
     SourceReceipt{"Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00003.gguf",
                   "268f81fdedf3149a538f252308927a4d5d1f6e062c178568a51e3b519744f8a8", 10946624ULL},
@@ -540,6 +549,19 @@ constexpr std::array kApprovals{
              .tied_output = true,
              .max_context = 131072,
              .max_slots = 4},
+    // Qwen3.8-27B Q4_K_M, the dense hybrid (F1): its envelope the Q-gate's
+    // (docs/experiments/m35-qwen38-27b/README.md): twelve owners, the
+    // trained context.
+    Approval{.name = "qwen3.8-27b-q4_k_m",
+             .label = "Qwen3.8 27B GGUF",
+             .architecture = "qwen35",
+             .container = "gguf",
+             .sources = kQwen38DenseGgufSources,
+             .tensors = 851,
+             .inventory = "62941a122dcbb457747931e82deb9b19108148d3d8592d827ad9f077ed37e7e8",
+             .spec = "d4c9ee62d1030ffc423499da1481fffb549572a2cc1cb7f450267c893caa2a4a",
+             .max_context = 262144,
+             .max_slots = 12},
     // Three shards, UD-IQ3_XXS. The writer verified their whole streams while
     // publishing; admission checks their receipts and the complete stored
     // inventory and spec without rehashing payloads.

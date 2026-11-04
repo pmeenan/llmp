@@ -16,6 +16,7 @@
 
 #include "artifact/artifact.h"
 #include "base/sha256.h"
+#include "chat/chat.h"
 #include "components/step.h"
 #include "import/normalize.h"
 #include "import/reader.h"
@@ -24,7 +25,9 @@
 #include "kernels/decode/selected_source.h"
 #endif
 #include "qwen38_fixture.h"
+#include "runtime/approvals.h"
 #include "runtime/component_admission.h"
+#include "runtime/component_admission_internal.h"
 #include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
 #include "tokenizer_fixtures.h"
@@ -705,6 +708,89 @@ TEST(ImportMlxNormalizeTest, RealStagedQwen35DenseAndMoeMlxCheckpointsNormalizeA
     EXPECT_TRUE(std::ranges::contains(stage_folds, "norm.plus_one")) << path;
     EXPECT_TRUE(std::ranges::contains(stage_folds, "ssm.a_neg_exp")) << path;
   }
+}
+
+// ggml-org's Qwen3.8-27B Q4_K_M (F1, docs/experiments/m35-qwen38-27b): the
+// GGUF lists each layer's recurrence (`qwen35.attention.recurrent_layers`),
+// which the mapping consumes against its interval schedule; a list that
+// disagrees with the schedule is refused.
+TEST(Qwen38DenseGgufModelsTest, RecurrentLayersAgreeWithTheSchedule) {
+  const std::filesystem::path path =
+      "/mnt/llm/checkpoints/hf/ggml-org/"
+      "Qwen3.8-27B-GGUF@71bc7b627595dc8a91039addd9c791ae548d6747/Qwen3.8-27B-Q4_K_M.gguf";
+  std::error_code ec;
+  ASSERT_TRUE(std::filesystem::exists(path, ec)) << "missing archived checkpoint " << path;
+  auto checkpoint = ReadCheckpoint(path);
+  ASSERT_TRUE(checkpoint) << checkpoint.error().ToString();
+  EXPECT_EQ(checkpoint->architecture, "qwen35");
+  const Checkpoint original = *checkpoint;
+
+  auto bound = NormalizationBound(*checkpoint);
+  ASSERT_TRUE(bound) << bound.error().ToString();
+  const NormalizationLimits limits{bound->metadata_bytes, bound->work_units};
+  auto plan = Normalize(std::move(*checkpoint), limits);
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  const std::array<std::span<const spec::SourceTensor>, 1> tables{plan->canonical().tensors};
+  auto valid = components::ValidateSpec(plan->spec(), tables);
+  ASSERT_TRUE(valid) << valid.error();
+  ASSERT_EQ(plan->spec().stages.size(), 1U);
+  const auto& layers = plan->spec().stages[0].layers;
+  ASSERT_EQ(layers.size(), 64U);
+  for (std::size_t i = 0; i < layers.size(); ++i) {
+    const bool full = (i + 1) % 4 == 0;
+    std::vector<std::string_view> kinds;
+    for (const auto& c : layers[i].components) kinds.push_back(c.kind);
+    EXPECT_EQ(kinds, (std::vector<std::string_view>{full ? "attention.dense" : "attention.gdn",
+                                                    "ffn.glu"}))
+        << "layer " << i;
+    if (!full) {
+      const auto* gate = layers[i].components[0].Find("output_gate");
+      ASSERT_NE(gate, nullptr);
+      EXPECT_EQ(std::get<std::string>(gate->value), "silu");
+    }
+  }
+
+  // Its approval (runtime/approvals.cc) pins this source: its folds, its
+  // complete native inventory and the spec the importer synthesizes.
+  const auto* approval = runtime::FindApprovalNamed("qwen3.8-27b-q4_k_m");
+  ASSERT_NE(approval, nullptr);
+  EXPECT_EQ(approval->architecture, plan->canonical().architecture);
+  EXPECT_EQ(approval->container, plan->canonical().container);
+  std::string folds;
+  for (const auto& fold : plan->canonical().folds) folds += fold + " ";
+  EXPECT_TRUE(std::ranges::equal(approval->folds, plan->canonical().folds)) << folds;
+  EXPECT_EQ(approval->tensors, plan->canonical().tensors.size());
+  const auto inventory = runtime::internal::CheckInventory(plan->canonical(), *approval);
+  EXPECT_TRUE(inventory) << (inventory ? "" : inventory.error());
+  EXPECT_EQ(base::ToHex(plan->spec().Digest()), approval->spec);
+
+  // Its chat template is the Qwen3.8 template byte for byte, so serving
+  // renders it with the native `qwen3.8-flash-next` renderer (chat_test's
+  // Qwen38 fixture; docs/experiments/m35-qwen38-27b, "Chat template").
+  const auto* tmpl = original.FindValue("tokenizer.chat_template");
+  ASSERT_NE(tmpl, nullptr);
+  const auto* text = std::get_if<std::string>(tmpl);
+  ASSERT_NE(text, nullptr);
+  const std::string template_sha = base::ToHex(base::Sha256().Update(*text).Finish());
+  EXPECT_EQ(template_sha, "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041");
+  const auto pinned = chat::FindTemplateForText(*text);
+  ASSERT_TRUE(pinned) << (pinned ? "" : pinned.error());
+  EXPECT_EQ((*pinned)->name, "qwen3.8-flash-next");
+
+  // One layer's flag flipped: the list no longer matches the interval.
+  Checkpoint flipped = original;
+  auto entry = std::ranges::find(
+      flipped.metadata, std::string_view("qwen35.attention.recurrent_layers"), &MetaEntry::key);
+  ASSERT_NE(entry, flipped.metadata.end());
+  auto* flags = std::get_if<std::vector<std::int64_t>>(&entry->value);
+  ASSERT_NE(flags, nullptr);
+  ASSERT_EQ(flags->size(), 64U);
+  EXPECT_EQ(std::ranges::count(*flags, 0), 16);
+  (*flags)[3] = 1;
+  auto refused = Normalize(std::move(flipped), limits);
+  ASSERT_FALSE(refused);
+  EXPECT_NE(refused.error().ToString().find("disagrees with layer flags"), std::string::npos)
+      << refused.error().ToString();
 }
 
 TEST(ImportMlxNormalizeTest, RealStagedNemotronLightningNormalizesCleanly) {

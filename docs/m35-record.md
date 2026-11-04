@@ -1541,6 +1541,32 @@ The plan item "Drafter confidence calibration screen"
   and 5 refuse to start at four slots: the fixed 4 MiB per-lane scratch,
   `kLaneScratchBytes`).
 
+## F1: Qwen3.8-27B GGUF through the Q-gate (2026-11-03)
+
+The first family through "adding a family" ([report](experiments/m35-qwen38-27b/README.md)).
+The guide held: the existing `qwen35` mapping served the model once it
+consumed llama.cpp's `attention.recurrent_layers` (`layer_flags_key`,
+checked against the interval; `Qwen38DenseGgufModelsTest.RecurrentLayersAgreeWithTheSchedule`
+covers it and the refusal of a disagreeing list). No component, kernel or
+runtime code changed. Artifact `9bdf990c…a40e6`, pinned in `approvals.cc`
+(`qwen3.8-27b-q4_k_m`) and `v1-ids.json`.
+
+| Check | Result |
+| --- | --- |
+| Import | Published, deep-validated (`f1-import2`); the first attempt refused the unconsumed key (`f1-import1`) |
+| Scores, 1K (R0 `logits.py`) | PPL −0.384%, mean \|ΔNLL\| 0.0322, 1,003/1,023 top-1 equal, 20 near-ties (≤ 0.190 nats): pass |
+| Scores, 8K (R0 `logits.py`, governing) | 9,215 targets: PPL +0.052%, mean \|ΔNLL\| 0.042, 97.8% top-1, 201 near ties: pass; **2 hard mismatches (bound 0): fail** |
+| Scores, 8K first pass (own helper, superseded) | Last 1,024 targets: PPL +0.607%, no mismatch past the one-way margin; **mean \|ΔNLL\| 0.0506 > 0.05: fail** (reference self-noise 0.0486) |
+| Speed 8K / 32K | Prefill +14.6% / +13.1%, decode +2.6% / +0.4% vs llama.cpp |
+| C1–C12 | +4.2%, +12.1%, +23.6%, +40.6%, +42.3% vs llama-server; greedy rule holds |
+| Swap with Gemma 3 4B | 12/12 rows exact, worst 2.119 s |
+| Context | 262,080 + 16 tokens in 551 s; llama.cpp not finished in a 600 s job |
+| Scores, closing run (`f1-final`, runtime `8d1e7af7…`) | Short PASS (`bounds-short.json`); depth PASS against v2 (`bounds-depth-v2.json`: ≤ 3 hard, mean \|ΔNLL\| ≤ 0.052, from the reference's self-variance): 2 hard, 0.042 |
+| Chat template | `c3cf9e34…`, the Qwen3.8 template, native renderer by hash; llama.cpp's `/apply-template` equals transformers on 14/18 fixture cases (4 llama.cpp-side differences); runtime IDs equal transformers' on 17/18 (one non-NFC input) |
+| Peak memory at 32K | shared mode 23.42 GiB vs llama.cpp 22.07 GiB (1.06×); dedicated mode 44.09 GiB, the D-124 pool's empty handles filling headroom after the first turn |
+| Hard mismatches at 6,216 / 6,568 | Inside both engines' own variance: the reference's 5 geometries pick 3 argmaxes at 6,216, native's 5 chunk sizes split at both; native's self-variance (mean \|ΔNLL\| 0.042) equals the cross-engine difference; no depth-growing error; no defect found |
+| Graphs | Captured and replayed (13–15 replays on swap returns, 138 in a 32K speed run); the swap table's end summary reflects first-use rows dropping plans by design |
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

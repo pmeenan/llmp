@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F1 Q-gate step 2, depth, v2 (orchestrator decision 2026-11-03; v1 bounds-depth.json stays, its FAIL stands). Derived from the reference's self-variance over the same 9,215 targets, all 20 ordered pairs of llama.cpp's five geometries (8/64/512/2048-row batches, flash attention off; README.md section 2): worst hard mismatches 1, worst mean |dNLL| 0.04184. Bounds: hard <= 3 (3x the reference's worst pair), mean |dNLL| <= 0.052 (0.04184 + 25%, rounded), near tie and PPL as v1.",
+ "bounds": {
+  "expected_targets": 9215,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 3,
+  "max_abs_ppl_delta_pct": 2.0,
+  "max_mean_abs_nll_diff": 0.052
+ }
+}

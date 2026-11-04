@@ -1,0 +1,33 @@
+{
+  "format": "llmp-f1-qgate-prereg/1",
+  "name": "Qwen3.8-27B Q4_K_M teacher-forced logits, native vs llama.cpp v0.6.0",
+  "written": "2026-11-03, before any native or reference model run of this slice",
+  "checkpoint": "ggml-org/Qwen3.8-27B-GGUF@71bc7b627595dc8a91039addd9c791ae548d6747/Qwen3.8-27B-Q4_K_M.gguf",
+  "checkpoint_sha256": "c600de0300ae8a0eb3a6c0b8b5561b8b96f16bd2c863c2a66c42de29d391a747",
+  "reference_image": "ghcr.io/ggml-org/llama.cpp@sha256:c604ea4f1c2e8d5c8b27d89fef727384d59e23c5b07e369cde5393820e0607db",
+  "reference_source": "d81235049384534c167caea52b85a694f6103d14",
+  "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+  "ids": "the GGUF tokenizer's first 9,216 IDs of the corpus, no BOS, no special tokens (collect_reference prepare)",
+  "geometry": {"chunk": 512, "kv": "f16", "slots": 1, "topk": 20},
+  "phases": {
+    "short": {"ids": 1024, "first_scored": 1, "targets": 1023},
+    "depth": {"ids": 9216, "first_scored": 8192, "targets": 1024}
+  },
+  "bounds": {
+    "max_abs_ppl_delta_pct": 2.0,
+    "max_mean_abs_nll_diff": 0.05,
+    "near_tie_margin_nats": 0.5,
+    "max_greedy_mismatch_outside_near_ties": 0,
+    "notes": "Per phase. PPL is exp(mean target NLL) over every scored target, both sides from a double log-sum-exp over the full 248,320-entry row. Greedy: at every scored row the native top-1 ID must equal the reference top-1 ID unless the reference's top-1 minus top-2 log-probability margin is below near_tie_margin_nats; every near-tie mismatch is listed. A failed bound is recorded as a failure; the bounds are not revised after any run."
+  },
+  "concurrency": {
+    "cells": [1, 2, 4, 8, 12],
+    "prompt_ids": 1024,
+    "max_tokens": 128,
+    "greedy_rule": "each request's generated IDs equal its solo (C1) run's; at the first differing step, a near-tie is allowed when the solo run's top-1 minus top-2 log-probability margin is below near_tie_margin_nats",
+    "speed_rule": "aggregate decode tok/s per cell against llama-server batched serving on the same Spark; more than 10% slower fails (D-085)"
+  },
+  "speed": {
+    "rule": "prefill tok/s and decode tok/s at 8K and 32K depth against llama.cpp on the same Spark; more than 10% slower fails (D-085)"
+  }
+}

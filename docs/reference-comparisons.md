@@ -115,7 +115,8 @@ step 2 of the Q-gate:
   and, in each header, for both dumps. The drivers:
   - `openai`: any vLLM-style `prompt_logprobs` server. vLLM ran it in the
     smoke. `llmp-runtime` emits the same wire format
-    (`src/runtime/api_output.cc`), but R0 did not run the driver against it;
+    (`src/runtime/api_output.cc`); slice F1 ran the driver against it
+    ([Qwen3.8-27B](experiments/m35-qwen38-27b/README.md));
   - `llamacpp`: the `llamacpp_logits` dumper, built against the release's
     own `llama.h`;
   - `logits_hf.py`: transformers, including GGUF files;
