@@ -18,6 +18,7 @@
 #include <span>
 #include <utility>
 
+#include "artifact/composition.h"
 #include "artifact/gguf_metadata.h"
 #include "base/json.h"
 #include "base/report.h"
@@ -443,8 +444,20 @@ std::expected<ArtifactFacts, std::string> ReadArtifactFacts(const config::ModelE
        opened_out->target_admission || opened_out->drafter_admission || opened_out->composition))
     return Error("artifact facts require an empty retained owner");
   if (entry.composition) {
+    // The pipeline its stored spec names (an image pipeline when it stores
+    // none): which adapter Server::Make registers. One the store does not
+    // hold (a prepared image's source, opened by its harness) stays the
+    // image route's, which reports its own refusal.
     ArtifactFacts pipeline;
     pipeline.composition = true;
+    pipeline.pipeline = spec::PipelineKind::kImage;
+    auto composition = artifact::OpenComposition(store / *entry.composition, *entry.composition);
+    if (!composition) return pipeline;
+    if (const auto json = composition->spec_json()) {
+      auto stored = spec::FromJson(*json);
+      if (!stored) return Error(std::format("the composition's spec: {}", stored.error()));
+      pipeline.pipeline = stored->pipeline;
+    }
     return pipeline;
   }
   auto target = OpenInstalled(store, entry.artifact.value_or(""));
@@ -582,7 +595,7 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   s.architecture = facts.architecture;
   s.container = facts.container;
   s.composition = facts.composition;
-  s.pipeline = facts.composition ? spec::PipelineKind::kImage : facts.pipeline;
+  s.pipeline = facts.pipeline;
   s.drafter = entry.drafter.has_value();
   s.drafter_mtp = facts.drafter_mtp;
   if (facts.composition && entry.Text("kv_cache_encoding"))

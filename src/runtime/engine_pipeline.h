@@ -1,0 +1,304 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// The composite pipeline runner (docs/engine-components.md, "Composite
+// pipelines"; D-107: one engine, every pipeline): one generic runner for a
+// stored stage graph of token stages and typed stages
+// (spec::PipelineStagesOf), and one thin adapter a pipeline kind
+// (EngineDecision, EngineEmbedding, EngineSpeech, EngineVideo) that only
+// names its kind. No family code is here.
+//
+// - The token stage is an ordinary Llm on the pipeline's stream: its slots,
+//   prompt chunks and joined waves, paging, the reclaim order's plan and
+//   state candidates and fences are the LLM's own. The pipeline keeps no
+//   conversation: every request's branch is cleared when its token work
+//   ends (prefill-only and generation alike retain no state).
+// - The typed stages are one StagedExecution on the same stream (a second
+//   model root there: a fence of the stream acknowledges both,
+//   PagedNode::RecoverAfterFence). A batch of requests is one geometry: an
+//   owner a request (at most components::kOwners), so compatible typed
+//   units of independent requests run as one invocation of each stage.
+// - The edge into the first typed stage is the stored spec's
+//   (spec::PipelineEdge): a token stage's tap rows land in the typed
+//   stage's external device ports, written by the token stage's own job
+//   (the I2/I4 port contract: Llm::Branch::BeginHiddenPrompt into an
+//   engine::HiddenPort, EngineHiddenExport); a
+//   speech talker's generated tokens are staged into its I32 ports; a
+//   video pipeline's request input is staged from the host.
+//
+// Memory, paging, reclaim and fences come from the two existing owners;
+// the pipeline adds no resource owner and no count or time limit (D-102):
+// a batch is what the typed graph's owners and the token stage's slots
+// hold.
+
+#ifndef LLMP_RUNTIME_ENGINE_PIPELINE_H_
+#define LLMP_RUNTIME_ENGINE_PIPELINE_H_
+
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "catalog/catalog.h"
+#include "components/spatial.h"
+#include "config/node_config.h"
+#include "engine/model_runner.h"
+#include "engine/paged_node.h"
+#include "engine/prefill.h"
+#include "engine/staged_execution.h"
+#include "execution/sampling.h"
+#include "runtime/serving.h"
+#include "spec/stored.h"
+
+namespace llmp::runtime {
+
+// One request of a composite pipeline.
+struct PipelineInput {
+  std::vector<std::int32_t> tokens{};  // the token stage's prompt (none for video)
+  // A tap edge's exported rows (engine::RowSpan: [first, first + rows)
+  // counting the prompt's tokens from 0, sorted, disjoint, nonempty);
+  // empty: every row of the prompt.
+  std::vector<engine::RowSpan> rows{};
+  // A tokens edge's generation: its bound and sampling (absent: greedy).
+  std::uint32_t max_tokens = 0;
+  std::optional<execution::SamplingParams> sampling{};
+  std::uint64_t seed = 0;
+  // A request edge's typed input, the first typed stage's exact encoded
+  // bytes (F32 [rows] of `width`), with its rows.
+  std::vector<std::byte> input{};
+  std::uint32_t input_rows = 0;
+};
+
+// One request's result: the last typed stage's F32 output of its owner,
+// with its WHCN shape, and the token stage's generated tokens (a tokens
+// edge).
+struct PipelineOutput {
+  std::vector<std::int32_t> tokens{};
+  std::vector<float> values{};
+  components::SpatialShape shape{};
+};
+
+// One owner of a batch's typed geometry: the rows its first typed stage
+// takes, and the bytes staged into its port (a tokens edge's I32 IDs, a
+// request edge's input; empty for a tap edge, whose port is external).
+struct PipelineOwner {
+  std::uint32_t rows = 0;
+  std::span<const std::byte> staged{};
+};
+
+// The typed half's build, made at Setup: its execution parts (the first
+// geometry among them, one owner of one row) and the geometries a batch
+// takes. Every geometry: one owner a request in batch order; the first
+// typed stage's input port of owner i is port i (external for a tap edge,
+// its staged bytes otherwise); every typed stage's outputs observed whole
+// at the last stage (StagedProgram::observe_all), whose finish writes
+// owner i's values and shape into results[i].
+struct EnginePipelineTyped : engine::StagedExecutionParts {
+  using Results = std::shared_ptr<std::vector<PipelineOutput>>;
+  // The layout digest of a batch of these owners' rows: equal layouts take
+  // the installed graphs (only their request is replaced).
+  std::function<base::Sha256Digest(std::span<const PipelineOwner>)> batch_layout{};
+  std::function<std::expected<engine::StagedRequest, std::string>(std::span<const PipelineOwner>,
+                                                                  Results)>
+      batch_request{};
+  std::function<std::expected<engine::StagedGeometry, std::string>(std::span<const PipelineOwner>,
+                                                                   Results)>
+      batch_geometry{};
+};
+using EnginePipelineTypedBuild =
+    std::function<std::expected<EnginePipelineTyped, std::string>(const ModelSettings& settings)>;
+
+// The typed stages' geometry from stored spec data, the same in every
+// build: each typed stage compiled alone (PipelineAdmission::typed) by the
+// spatial compiler over a batch's owners, its ports and the request that
+// runs them whole. The backend, weights and payment are the caller's.
+struct PipelineTypedSource {
+  spec::PipelineEdge first{};             // the edge into the first typed stage
+  std::vector<spec::ModelSpec> stages{};  // each typed stage alone, in order
+  // Each stage's own tensors (its component artifact's).
+  std::vector<std::vector<components::BoundTensor>> tables{};
+  // Each stage's weights (an index of the executor's parts.weights): one a
+  // distinct component, shared by its stages. Empty: stage t's are t.
+  std::vector<std::uint16_t> weights{};
+  // A bound tensor's device address in stage `stage`'s weights (0: none).
+  std::function<std::uint64_t(std::size_t stage, std::string_view tensor)> address{};
+  // Pays the compiler's graph metadata (components::SpatialPayment).
+  std::function<bool(std::uint64_t)> charge{};
+  std::function<void(std::uint64_t)> release{};
+  base::Sha256Digest identity{};  // the composition's (the plans' key)
+  bool sink_layouts = false;      // the planning policy's layout sinking
+};
+// The typed build's layout, request and geometry over `source`.
+void BindPipelineTyped(std::shared_ptr<const PipelineTypedSource> source, EnginePipelineTyped& out);
+
+// The token stage's half of a tap edge (the I2/I4 port contract): each
+// request's prompt run as a prefill-only hidden program on its branch, the
+// rows `rows` names (all of them when empty) of the final norm written,
+// F32 [width, rows] packed in prompt order, into `port` by the token
+// stage's own jobs; returning only once the last one completed. The caller
+// has selected the branches, holds the token stage's request and clears the
+// branches after (no retained state).
+struct HiddenExport {
+  Llm::Branch* branch = nullptr;
+  std::span<const std::int32_t> tokens{};
+  std::span<const engine::RowSpan> rows{};
+  engine::HiddenPort port{};
+};
+using HiddenExportRun = std::function<Status(Llm& token, const spec::PipelineEdge& edge,
+                                             std::span<const HiddenExport> requests,
+                                             const std::function<bool()>& go_on)>;
+// The production binding of a tap edge: the engine's hidden export
+// (Llm::Branch::BeginHiddenPrompt, I2), the requests' hidden prompts joined
+// in prompt waves (hidden sessions join only one another). It exports the
+// final norm's rows only: an edge of any other tap point is refused.
+HiddenExportRun EngineHiddenExport();
+
+struct EnginePipelineParts {
+  spec::PipelineStages stages{};
+  // The token stage (an LLM as configured, not yet set up), when the kind
+  // has one.
+  std::unique_ptr<Llm> token{};
+  EnginePipelineTypedBuild typed{};
+  HiddenExportRun hidden{};  // a tap edge's producer
+};
+using EnginePipelineBuild = std::function<std::expected<EnginePipelineParts, std::string>()>;
+
+// The generic runner: Served for every composite kind. llm() is false: the
+// server runs it as it runs an image (no conversation to spill or keep).
+class EnginePipeline : public Served {
+ public:
+  EnginePipeline(engine::PagedNode& node, const config::ModelEntry& entry,
+                 const ModelSettings& settings, int index, EnginePipelineBuild build);
+  EnginePipeline(const EnginePipeline&) = delete;
+  EnginePipeline& operator=(const EnginePipeline&) = delete;
+  EnginePipeline(EnginePipeline&&) = delete;
+  EnginePipeline& operator=(EnginePipeline&&) = delete;
+  ~EnginePipeline() override;
+
+  bool llm() const override { return false; }
+  // The token stage's runner when there is one, else the typed executor;
+  // the other is a model root of the same stream.
+  engine::PagedModel& paged() override;
+  bool has_paged() const override;
+  Status Setup() override;
+  Status Register() override;
+  Status Bind() override;
+  std::uint64_t activations_needed() const override;
+  std::uint64_t pool_needed() const override;
+  std::uint64_t host_input_bytes() const override;
+  std::uint64_t plan_floor_bytes() const override;
+  std::uint64_t startup_host_bytes() const override;
+  std::string plan_report() const override;
+  void set_plan_report_sink(kernels::PlanRecordSink sink) override;
+  void ReportPlans(const kernels::PlanRecordSink& sink) const override;
+  std::string serial_reason() const override;
+  std::string slots_report() const override;
+  // Both halves' candidates; a candidate's ID names its half in its top bit.
+  void ReclaimCandidates(std::uint32_t owner, bool running,
+                         std::vector<memory::ReclaimCandidate>& out) override;
+  std::uint64_t Reclaim(memory::ReclaimKind kind, std::uint64_t id) override;
+  std::vector<catalog::ExtentId> weights() const override;
+  std::vector<catalog::ExtentId> state() const override;
+  const catalog::Closure& everything() const override;
+  const catalog::Closure& request_closure() const override;
+  std::uint64_t weight_read_bytes() const override;
+  Status AfterLoad() override;
+  Status CheckPlaces() override;
+  void DropPlans() override;
+  Status RecoverInPlace() override;
+  std::string extra() const override;
+  // The token stage's (the typed executor keeps no graph counts, demand
+  // reads or violations of its own: its plans report through plan_report).
+  std::uint64_t graph_measured_bytes() const override;
+  double plan_seconds() const override;
+  double demand_seconds() const override;
+  std::uint64_t demand_bytes() const override;
+  GraphCounts graphs() const override;
+  std::string violations() const override;
+  std::string allocation_report() const override;
+  // Where both halves report (the server's log).
+  void set_log(std::function<void(std::string_view)> log);
+
+  const spec::PipelineStages& stages() const { return stages_; }
+  // Owner `owner`'s external typed port of the installed geometry (a tap
+  // edge's), as its writer borrows it.
+  std::expected<engine::HiddenPort, std::string> external_port(std::uint32_t owner) const;
+  // The token stage (null for a pipeline of typed stages only).
+  Llm* token() { return token_.get(); }
+  // The most requests one batch takes: the typed graph's owners, and the
+  // token stage's slots.
+  std::size_t batch_capacity() const;
+  // Every request of `inputs` through the stage graph as one batch:
+  // the token stage's work joined (its prompt waves; its generation
+  // waves), each request's branch cleared after it, then the typed stages
+  // once over the batch. Called without a request lease on the stream (it
+  // opens and ends its own, as the typed stages replace their geometry
+  // between leases). `go_on`, checked between units, cancels the batch.
+  std::expected<std::vector<PipelineOutput>, std::string> Run(
+      std::span<const PipelineInput> inputs, const std::function<bool()>& go_on = {});
+
+ protected:
+  std::function<void(std::string_view)> log_;
+
+ private:
+  Status SetupOnce();
+  Status RunTokenStage(std::span<const PipelineInput> inputs,
+                       std::span<std::vector<std::int32_t>> generated,
+                       const std::function<bool()>& go_on);
+  Status InstallBatch(std::span<const PipelineOwner> owners);
+  Status RefreshClosures();
+  engine::PagedNode& node_;
+  int index_;
+  EnginePipelineBuild build_;
+  spec::PipelineStages stages_;
+  std::unique_ptr<Llm> token_;
+  engine::StagedExecutionOwner typed_;
+  EnginePipelineTyped::Results results_ = std::make_shared<std::vector<PipelineOutput>>();
+  std::function<base::Sha256Digest(std::span<const PipelineOwner>)> layout_;
+  std::function<std::expected<engine::StagedRequest, std::string>(std::span<const PipelineOwner>,
+                                                                  EnginePipelineTyped::Results)>
+      request_;
+  std::function<std::expected<engine::StagedGeometry, std::string>(std::span<const PipelineOwner>,
+                                                                   EnginePipelineTyped::Results)>
+      geometry_;
+  HiddenExportRun hidden_;
+  kernels::PlanRecordSink plan_report_sink_;
+  catalog::Closure everything_, request_closure_;
+  std::uint64_t batches_ = 0, requests_ = 0, joined_typed_ = 0;
+  bool bound_ = false;
+};
+
+// The thin per-kind adapters. Each only names its kind: the stage graph,
+// its edges and its typed outputs are the stored spec's. Their routes stay
+// refused (400) until a P slice qualifies a composition of the kind.
+class EngineDecision final : public EnginePipeline {
+ public:
+  using EnginePipeline::EnginePipeline;
+};
+class EngineEmbedding final : public EnginePipeline {
+ public:
+  using EnginePipeline::EnginePipeline;
+};
+class EngineSpeech final : public EnginePipeline {
+ public:
+  using EnginePipeline::EnginePipeline;
+};
+class EngineVideo final : public EnginePipeline {
+ public:
+  using EnginePipeline::EnginePipeline;
+};
+
+// The adapter of a composite pipeline's kind (decision, embedding, speech,
+// video); refused for any other kind.
+std::expected<std::unique_ptr<EnginePipeline>, std::string> MakeEnginePipeline(
+    spec::PipelineKind kind, engine::PagedNode& node, const config::ModelEntry& entry,
+    const ModelSettings& settings, int index, EnginePipelineBuild build);
+
+}  // namespace llmp::runtime
+
+#endif  // LLMP_RUNTIME_ENGINE_PIPELINE_H_

@@ -23,6 +23,7 @@
 #include "artifact/schema.h"
 #include "base/json_stream.h"
 #include "base/sha256.h"
+#include "components/spatial.h"
 #include "components/state_encoding.h"
 #include "components/step.h"
 #include "kernels/common/lower.h"
@@ -1146,6 +1147,90 @@ std::expected<spec::PolicyRule, std::string> AdmittedPolicy(const spec::ModelSpe
       return *mapping->serving->serving_rule;
   }
   return spec::PolicyRule{};
+}
+
+std::expected<PipelineAdmission, std::string> ReadPipelineAdmission(
+    const artifact::Composition& composition,
+    std::span<const artifact::Artifact* const> components) {
+  const auto refuse = [&](std::string what) -> std::unexpected<std::string> {
+    return std::unexpected(std::format("pipeline composition {}: {}", composition.id(), what));
+  };
+  if (components.size() != composition.components().size())
+    return refuse("its components are not all open");
+  for (std::size_t i = 0; i < components.size(); ++i) {
+    const auto* component = components[i];
+    if (component == nullptr) return refuse("a component is not open");
+    if (auto served = RequireServedVersion(*component); !served) return refuse(served.error());
+    // One artifact under two roles would register its weights twice (the
+    // token stage's runner and the typed executor, or two typed sources).
+    for (std::size_t j = 0; j < i; ++j)
+      if (components[j] != nullptr && components[j]->id() == component->id())
+        return refuse(std::format("roles {} and {} name one artifact {}",
+                                  composition.components()[j].role,
+                                  composition.components()[i].role, component->id()));
+  }
+  auto stored = spec::StoredSpec(composition, components);
+  if (!stored) return refuse(stored.error());
+  auto stages = spec::PipelineStagesOf(*stored);
+  if (!stages) return refuse(stages.error());
+  PipelineAdmission out{.spec = std::move(*stored), .stages = std::move(*stages)};
+  // The engine exports a token stage's final-norm rows (the hidden export,
+  // I2) and no other tap.
+  for (const auto& edge : out.stages.edges)
+    if (edge.kind == spec::PipelineEdgeKind::kTap && edge.point != spec::TapPoint::kPostFinalNorm)
+      return refuse(
+          std::format("tap {} is not the token stage's post-final-norm rows, the only "
+                      "rows the engine exports",
+                      edge.tap));
+  const auto& model = out.spec;
+  if (out.stages.token) {
+    const auto& token = model.stages[*out.stages.token];
+    const auto* artifact = components[token.artifact];
+    auto own = spec::StoredSpec(*artifact);
+    if (!own) return refuse(std::format("the token stage's artifact: {}", own.error()));
+    if (own->stages.size() != 1 || own->stages[0].role != spec::StageRole::kTarget)
+      return refuse("the token stage's artifact stores no single target stage");
+    auto stripped = token;
+    auto served = own->stages[0];
+    stripped.taps.clear();
+    served.taps.clear();
+    stripped.name = served.name;
+    stripped.artifact = served.artifact;
+    if (stripped != served)
+      return refuse(std::format("token stage {} is not the target its artifact {} stores",
+                                token.name, artifact->id()));
+    out.token_component = token.artifact;
+  }
+  for (const auto index : out.stages.typed) {
+    const auto& stage = model.stages[index];
+    const std::string where = std::format("typed stage {}", stage.name);
+    if (out.stages.token && stage.artifact == model.stages[*out.stages.token].artifact)
+      return refuse(where + " runs from the token stage's artifact");
+    std::string borrowed;
+    spec::EachComponent(stage, [&](const spec::ComponentRef& component, const std::string& path) {
+      for (const auto& w : component.weights)
+        if (!w.stage.empty() && borrowed.empty())
+          borrowed = std::format("{} binds {} of stage {}", path, w.tensor, w.stage);
+      const auto* def = components::Find(component.kind, component.version);
+      if ((def == nullptr || components::MaxSpatialNodes(*def) == 0) && borrowed.empty())
+        borrowed = std::format("{} ({}) has no stateless spatial fragment", path, component.kind);
+    });
+    if (!borrowed.empty()) return refuse(std::format("{}: {}", where, borrowed));
+    // Compiled alone, a typed stage is a stateless spatial stage: the kind
+    // the spatial compiler and the step validator take as one
+    // (components::BuildSpatialStep), whatever pipeline holds it.
+    spec::ModelSpec alone{.pipeline = spec::PipelineKind::kImage, .stages = {stage}};
+    alone.stages[0].artifact = 0;
+    alone.stages[0].reads.clear();
+    if (auto valid = spec::Validate(alone); !valid) return refuse(where + ": " + valid.error());
+    auto source = spec::SourceOf(*components[stage.artifact]);
+    if (!source) return refuse(where + ": " + source.error());
+    if (auto valid = components::ValidateSpec(alone, source->tensors); !valid)
+      return refuse(where + ": " + valid.error());
+    out.typed.push_back(std::move(alone));
+    out.typed_components.push_back(stage.artifact);
+  }
+  return out;
 }
 
 }  // namespace llmp::runtime

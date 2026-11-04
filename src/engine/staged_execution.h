@@ -26,6 +26,11 @@ struct StagedPort {
   format::TensorFormat format;
   std::uint8_t owner = 0;
   std::vector<std::byte> initial;  // exact encoded bytes, or produced by an earlier stage
+  // Written before the sequence by another model of this stream (a token
+  // stage's hidden export into an engine::HiddenPort): never staged from the host,
+  // its contents what that writer's completed job left. A port is external,
+  // initial or an earlier stage's output, exactly one of them.
+  bool external = false;
 };
 struct StagedProgram {
   std::shared_ptr<const components::SpatialGraph> graph;
@@ -45,6 +50,10 @@ struct StagedProgram {
   // stage's invocations of a generation (planner/plan.h
   // PlanOptions::invariant): a run after a run of the stage skips them.
   std::vector<std::uint32_t> invariant{};
+  // Observe every graph output, not only `observation`: each copied to the
+  // host in output order at 256-byte offsets (a batched stage's one output
+  // an owner, each request's own result). `finish` then reads them all.
+  bool observe_all = false;
 };
 struct StagedInvocation {
   std::uint32_t stage = 0;
@@ -63,6 +72,9 @@ struct StagedRequest {
   std::vector<StagedPort> ports;
   std::vector<StagedInvocation> sequence;
   std::uint32_t first_output = 0;  // inclusive invocation index
+  // Runs whole (StagedExecution::Run): its first output is its last, with
+  // no separate first-output endpoint (FirstOutput refuses it).
+  bool whole = false;
   std::function<Status(const StagedInvocation&, std::size_t, std::span<std::byte>)> fill;
   // Final conversion is host-side pipeline output formatting, after the last
   // typed F32 output has completed. It cannot submit work or change the plan.
@@ -173,6 +185,15 @@ class StagedExecution final : public PagedModel {
   std::optional<base::Sha256Digest> request_layout() const;
   Status FirstOutput(std::string& sha);
   Status Finish(std::string& sha, std::function<bool()> should_continue = {});
+  // The whole sequence at once (a composite pipeline's typed stages, whose
+  // first output is no separate endpoint), from an idle initial or
+  // completed request.
+  Status Run(std::string& sha, std::function<bool()> should_continue = {});
+  // An external port of the installed geometry as a writer borrows it
+  // (engine::HiddenPort, model_runner.h): its device range and this model's
+  // owner, whose pinned runtime memory holds it (resident, valid until the
+  // next geometry replacement). Refused for any other port.
+  std::expected<HiddenPort, std::string> ExternalPort(std::uint32_t port) const;
   Status Abandon();
 
  private:

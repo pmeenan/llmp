@@ -508,3 +508,94 @@ std::expected<Source, std::string> SourceOf(const artifact::Artifact& artifact) 
 }
 
 }  // namespace llmp::spec
+
+namespace llmp::spec {
+
+std::expected<PipelineStages, std::string> PipelineStagesOf(const ModelSpec& spec) {
+  constexpr std::string_view kWhere = "pipeline";
+  if (auto ok = Validate(spec); !ok) return std::unexpected(ok.error());
+  if (spec.pipeline == PipelineKind::kLlm || spec.pipeline == PipelineKind::kImage)
+    return Refuse(kWhere, std::format("the {} kind is not a composite pipeline",
+                                      PipelineName(spec.pipeline)));
+  PipelineStages out{.kind = spec.pipeline};
+  for (std::size_t i = 0; i < spec.stages.size(); ++i) {
+    const Stage& s = spec.stages[i];
+    const std::string at = std::format("stages[{}]", i);
+    switch (s.role) {
+      case StageRole::kTarget:
+        if (out.token)
+          return Refuse(at, std::format("a second token stage (stage {} is one)",
+                                        spec.stages[*out.token].name));
+        out.token = static_cast<std::uint16_t>(i);
+        out.execution.push_back(StageExecution::kToken);
+        break;
+      case StageRole::kDrafter:
+        return Refuse(at, "a drafter: a pipeline's token stage does not speculate");
+      case StageRole::kEncoder:
+      case StageRole::kTextEncoder:
+      case StageRole::kDenoiser:
+      case StageRole::kVae:
+        out.typed.push_back(static_cast<std::uint16_t>(i));
+        out.execution.push_back(StageExecution::kTyped);
+        break;
+    }
+  }
+  const bool needs_token = spec.pipeline != PipelineKind::kVideo;
+  if (needs_token && (!out.token || *out.token != 0))
+    return Refuse(kWhere, std::format("a {} pipeline's one token stage must come first",
+                                      PipelineName(spec.pipeline)));
+  if (out.typed.empty()) return Refuse(kWhere, "a composite pipeline needs a typed stage");
+  for (std::size_t t = 0; t < out.typed.size(); ++t) {
+    const std::uint16_t index = out.typed[t];
+    const Stage& s = spec.stages[index];
+    const std::string at = std::format("stages[{}]", index);
+    if (!s.taps.empty()) return Refuse(at, "taps on a typed stage, which nothing reads");
+    if (s.reads.size() > 1) return Refuse(at, "a typed stage reads at most one other stage");
+    PipelineEdge edge{.to = index};
+    if (s.reads.empty()) {
+      if (t > 0) {
+        edge.kind = PipelineEdgeKind::kCarry;
+        edge.from = out.typed[t - 1];
+      } else if (spec.pipeline == PipelineKind::kSpeech) {
+        edge.kind = PipelineEdgeKind::kTokens;
+        edge.from = *out.token;
+      } else if (spec.pipeline == PipelineKind::kVideo && !out.token) {
+        edge.kind = PipelineEdgeKind::kRequest;
+        edge.from = index;
+      } else {
+        return Refuse(at, std::format("the first typed stage of a {} pipeline reads no tap of its "
+                                      "token stage",
+                                      PipelineName(spec.pipeline)));
+      }
+      out.edges.push_back(std::move(edge));
+      continue;
+    }
+    const Read& r = s.reads.front();
+    if (t > 0) return Refuse(at, "only the first typed stage reads the token stage");
+    if (r.kind != ReadKind::kTap)
+      return Refuse(at, "a state read: a typed stage keeps and borrows no state");
+    // Validate: the read names an earlier stage and one of its taps.
+    const auto producer = std::ranges::find(spec.stages, r.stage, &Stage::name);
+    const auto from = static_cast<std::uint16_t>(producer - spec.stages.begin());
+    if (!out.token || from != *out.token)
+      return Refuse(at, "a tap read of a stage that is not the token stage");
+    const auto tap = std::ranges::find(producer->taps, r.name, &FeatureTap::name);
+    if (tap->point == TapPoint::kStreams)
+      return Refuse(at, std::format("tap {}: the hyper-connection streams, which no typed stage "
+                                    "takes",
+                                    r.name));
+    if (producer->stream.width == 0 || producer->stream.width != s.stream.width)
+      return Refuse(at, std::format("tap {} rows of width {}, read by a stage of width {}", r.name,
+                                    producer->stream.width, s.stream.width));
+    edge.kind = PipelineEdgeKind::kTap;
+    edge.from = from;
+    edge.tap = r.name;
+    edge.point = tap->point;
+    edge.layer = tap->layer;
+    edge.width = producer->stream.width;
+    out.edges.push_back(std::move(edge));
+  }
+  return out;
+}
+
+}  // namespace llmp::spec

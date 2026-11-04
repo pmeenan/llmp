@@ -52,8 +52,10 @@
 #include "platform/memory_pressure.h"
 #include "providers/device_runtime.h"
 #include "runtime/component_build.h"
+#include "runtime/component_build_pipeline.h"
 #include "runtime/component_image_build.h"
 #include "runtime/engine_image.h"
+#include "runtime/engine_pipeline.h"
 #include "runtime/intake_limits.h"
 #include "runtime/memory_guard.h"
 #include "runtime/prefill.h"
@@ -304,6 +306,36 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
         return Error(std::format("model {}: no serving adapter for the {} pipeline kind yet",
                                  entry.name, spec::PipelineName(settings.pipeline)));
     }
+  }
+  // A composite pipeline (decision, embedding, speech, video): the
+  // generic runner's adapter of its stored kind (engine_pipeline.h), its
+  // token stage built as the LLM its component artifact serves. Its routes
+  // refuse until a composition of the kind is qualified.
+  if (settings.pipeline != spec::PipelineKind::kImage) {
+    if (startup_parser_loan_ == 0 || startup_cap_ == 0)
+      return Error(
+          std::format("model {}: pipeline serving requires paid startup host memory", entry.name));
+    if (AutomaticStartup() && !compiler_)
+      compiler_ = std::make_shared<engine::SharedCompilerAllowance>();
+    auto made = MakeEnginePipeline(
+        settings.pipeline, node_, entry, settings, index,
+        ComponentPipelineBuild(
+            node_, roles_, entry, index,
+            {.token = {.target_policy = options_.diagnostic_target_policy,
+                       .automatic_startup_cap = AutomaticStartup() ? startup_cap_ : 0,
+                       .shared_compiler = compiler_,
+                       .prefill_lookahead = options_.prefill_lookahead,
+                       .prepare_state = options_.prepare_state,
+                       .state_only_prefill = options_.state_only_prefill,
+                       .chat_assets = true,
+                       .chat_reader = startup_reader_},
+             .plain = options_.plain,
+             .trained_max_context = options_.trained_max_context,
+             .startup_cap = startup_cap_,
+             .reader = startup_reader_}));
+    if (!made) return Error(std::format("model {}: {}", entry.name, made.error()));
+    models_.push_back(std::move(*made));
+    return {};
   }
   // Every other entry is a composition: an image pipeline.
   const auto prepared = std::ranges::find_if(
@@ -969,8 +1001,13 @@ Status Server::Start(bool snapshot) {
       static_cast<Llm&>(*m).set_checkpoint_admission(
           [this](std::uint64_t bytes) { return TrimTurnCheckpoints(bytes); });
       static_cast<Llm&>(*m).set_log([this](std::string_view text) { Log(text); });
-    } else {
-      static_cast<Image&>(*m).set_log([this](std::string_view text) { Log(text); });
+    } else if (auto* image = dynamic_cast<Image*>(m.get())) {
+      image->set_log([this](std::string_view text) { Log(text); });
+    } else if (auto* pipeline = dynamic_cast<EnginePipeline*>(m.get())) {
+      // Its token stage's prompts and generations draw on the node's token
+      // pool as any LLM's do; both halves report to the log.
+      if (pipeline->token() != nullptr) pipeline->token()->SetTokenMemory(token_memory_);
+      pipeline->set_log([this](std::string_view text) { Log(text); });
     }
   }
   token_catalog_ready_ = true;

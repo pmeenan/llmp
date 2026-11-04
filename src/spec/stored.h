@@ -30,6 +30,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "spec/mapping.h"
 #include "spec/spec.h"
@@ -90,6 +91,77 @@ std::expected<ModelSpec, std::string> StoredSpec(
 // source's folds (so that a spec synthesized from it lists them). Any other
 // format version is refused (D-118: re-import a v0 artifact).
 std::expected<Source, std::string> SourceOf(const artifact::Artifact& artifact);
+
+// ------------------------------------------------- composite pipelines (I4)
+
+// How a stage of a composite pipeline runs (docs/engine-components.md,
+// "Composite pipelines"): a token stage on the model runner (its slots,
+// prefill, waves: an LLM backbone, a TTS talker), a typed stage on the
+// staged executor (a stateless spatial graph: a decision head, a codec, a
+// vocoder, a DiT, a VAE, an encoder tower).
+enum class StageExecution : std::uint8_t { kToken, kTyped };
+
+// What feeds a typed stage's primary input port.
+enum class PipelineEdgeKind : std::uint8_t {
+  // A token stage's feature tap rows (the typed stage's `reads`, kind
+  // kTap): F32 [width, rows] written into the typed stage's device port by
+  // the token stage's own job (the engine's row export; the I2/I4 port
+  // contract).
+  kTap,
+  // The token stage's generated token IDs (a speech talker's codes), I32
+  // [rows]: published to the host by the generation, staged into the port.
+  kTokens,
+  // The previous typed stage's last export (a device carry inside the
+  // staged executor, as an image pipeline's stages hand off).
+  kCarry,
+  // The request's own typed input, staged from the host (a video
+  // pipeline's first stage: the conditioning the request prepares).
+  kRequest,
+};
+
+struct PipelineEdge {
+  std::uint16_t from = 0;  // the producing stage (kTap, kTokens, kCarry); `to` for kRequest
+  std::uint16_t to = 0;    // the typed stage it feeds
+  PipelineEdgeKind kind = PipelineEdgeKind::kRequest;
+  std::string tap{};                     // kTap: the producer's tap
+  TapPoint point = TapPoint::kLayerOut;  // kTap: where it is taken
+  std::uint32_t layer = 0;               // kTap: its layer
+  std::uint64_t width = 0;               // kTap: F32 values a row (the producer's stream width)
+  bool operator==(const PipelineEdge&) const = default;
+};
+
+// A composite pipeline's stage graph from its stored spec: each stage's
+// execution and the one edge into each typed stage, in stage order.
+struct PipelineStages {
+  PipelineKind kind = PipelineKind::kDecision;
+  std::vector<StageExecution> execution{};  // by stage
+  std::optional<std::uint16_t> token{};     // the token stage, when the kind has one
+  std::vector<std::uint16_t> typed{};       // the typed stages, in execution order
+  std::vector<PipelineEdge> edges{};        // edges[i] feeds typed[i]
+  bool operator==(const PipelineStages&) const = default;
+};
+
+// The stage graph of a composite pipeline's validated spec (Validate's
+// rules first), or why it is not one. A stage of role target is a token
+// stage; encoder, text encoder, denoiser and VAE stages are typed. Refused:
+//   - the llm and image kinds (served by Llm and EngineImage);
+//   - a drafter stage (a pipeline's token stage does not speculate yet);
+//   - decision, embedding and speech without exactly one token stage, the
+//     first; any kind without a typed stage; more than one token stage;
+//   - a typed stage with taps (nothing reads a typed stage's rows), a
+//     state read (a typed stage keeps and borrows no state), more than one
+//     read, or a read of a stage other than the token stage;
+//   - a tap read of the hyper-connection streams (kStreams: several rows a
+//     position, which no typed stage takes yet), or one whose producer's
+//     stream width differs from the reader's;
+//   - the first typed stage of decision and embedding without its tap read
+//     (nothing else carries the token stage's rows to it), and that of a
+//     video pipeline with a token stage but no read;
+//   - a later typed stage with a read (only the first reads the token
+//     stage; the rest carry the previous typed stage's export).
+// The first typed stage of speech without a read takes the generated
+// tokens; that of video without a token stage takes the request's input.
+std::expected<PipelineStages, std::string> PipelineStagesOf(const ModelSpec& spec);
 
 }  // namespace llmp::spec
 

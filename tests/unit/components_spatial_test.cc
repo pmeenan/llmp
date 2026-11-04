@@ -2871,5 +2871,76 @@ TEST(ComponentsSpatial, RectangularDecoderCarriesGeometryInItsGraphIdentity) {
   EXPECT_TRUE(::llmp::test_support::QwenImageVaeGraph(WithVae(profile), 1, 272));
 }
 
+// A token stage's rows (SpatialBuildOptions::token_rows: F32 [channels,
+// rows], a row's channels contiguous, a composite pipeline's tap port) enter
+// the channel layout before the first component: an RMS norm over each row's
+// channels, run by the reference executor, equals the FP64 formula on the
+// same rows (a wrong transpose would normalize across rows), for two owners
+// of different rows in one graph, each output in the channel layout.
+TEST(SpatialComponentsTest, TokenRowsEnterTheChannelLayoutBeforeTheFirstComponent) {
+  constexpr std::uint64_t kChannels = 3;
+  spec::Stage stage{.name = "head", .role = spec::StageRole::kEncoder, .artifact = 0};
+  stage.stream.width = kChannels;
+  spec::ComponentRef norm{.kind = "norm.rms", .version = 1};
+  norm.params.push_back({.name = "eps", .value = 1e-6});
+  norm.weights.push_back({.role = "weight", .tensor = "head.norm"});
+  stage.layers.push_back({.components = {std::move(norm)}});
+  spec::ModelSpec model{.pipeline = spec::PipelineKind::kImage, .stages = {std::move(stage)}};
+  spec::Canonicalize(model);
+  const std::array tensors{
+      BoundTensor{.name = "head.norm",
+                  .format = ir::Dense(format::Encoding::kF32, ir::ShapeOf({kChannels})),
+                  .part = format::PartRole::kData}};
+  const std::array<std::span<const BoundTensor>, 1> tables{tensors};
+  const std::array<std::uint64_t, 2> rows{2, 4};
+  const std::array owners{SpatialOwner{0, {1, rows[0], kChannels, 1}},
+                          SpatialOwner{1, {1, rows[1], kChannels, 1}}};
+  Budget budget;
+  auto graph = BuildSpatialStep(model, tables, owners, budget.Payment(), {.token_rows = true});
+  ASSERT_TRUE(graph) << Failed(graph).value_or("");
+  ASSERT_EQ(graph->graph().inputs().size(), 2U);
+  ASSERT_EQ(graph->graph().outputs().size(), 2U);
+  auto executor = ref::Executor::Create(graph->graph());
+  ASSERT_TRUE(executor) << Failed(executor, &ref::ExecFailure::detail).value_or("");
+  const std::array<float, kChannels> weight{0.5F, 2.0F, -1.5F};
+  ASSERT_EQ(graph->weights().size(), 1U);
+  ASSERT_TRUE(executor->BindValues(graph->weights()[0].tensor, weight));
+  std::array<std::vector<float>, 2> inputs;
+  for (std::size_t o = 0; o < 2; ++o) {
+    const auto& input = graph->graph().tensor(graph->graph().inputs()[o]);
+    // The input root is the token rows themselves: ne [channels, rows].
+    EXPECT_EQ(input.shape().ne[0], kChannels);
+    EXPECT_EQ(input.shape().ne[1], rows[o]);
+    for (std::uint64_t r = 0; r < rows[o]; ++r)
+      for (std::uint64_t c = 0; c < kChannels; ++c)
+        inputs[o].push_back(static_cast<float>(o * 100 + r * 10 + c + 1) * (c == 1 ? -1.F : 1.F));
+    ASSERT_TRUE(executor->BindValues(graph->graph().inputs()[o], inputs[o]));
+  }
+  ASSERT_TRUE(executor->Run());
+  for (std::size_t o = 0; o < 2; ++o) {
+    auto output = executor->Values(graph->graph().outputs()[o]);
+    ASSERT_TRUE(output);
+    EXPECT_EQ(graph->outputs()[o].shape, (SpatialShape{1, rows[o], kChannels, 1}));
+    ASSERT_EQ(output->size(), rows[o] * kChannels);
+    for (std::uint64_t r = 0; r < rows[o]; ++r) {
+      double square = 0;
+      for (std::uint64_t c = 0; c < kChannels; ++c) {
+        const double x = inputs[o][r * kChannels + c];
+        square += x * x;
+      }
+      const double scale = 1.0 / std::sqrt(square / kChannels + 1e-6);
+      for (std::uint64_t c = 0; c < kChannels; ++c) {
+        const double expected = inputs[o][r * kChannels + c] * scale * weight[c];
+        // The channel layout: (row r, channel c) at c * rows + r.
+        EXPECT_NEAR((*output)[c * rows[o] + r], expected, 1e-5 * std::abs(expected) + 1e-6)
+            << "owner " << o << " row " << r << " channel " << c;
+      }
+    }
+  }
+  // Token rows are F32 rows of one image only.
+  const std::array images{SpatialOwner{0, {1, 2, kChannels, 2}}};
+  EXPECT_FALSE(BuildSpatialStep(model, tables, images, budget.Payment(), {.token_rows = true}));
+}
+
 }  // namespace
 }  // namespace llmp::components

@@ -97,6 +97,10 @@ struct ComponentBuildOptions {
   // Llm::UseChatAssets uses it.
   bool chat_assets = false;
   StartupReaderLoan chat_reader{};
+  // A composite pipeline's token stage whose rows a typed stage reads: its
+  // hidden prompt chunks measured at setup (ComponentSetupShapes'
+  // hidden_prompts), which Branch::BeginHiddenPrompt requires.
+  bool hidden_prompts = false;
 };
 
 // The parts of `entry`'s model (its artifact and drafter in `store`), made

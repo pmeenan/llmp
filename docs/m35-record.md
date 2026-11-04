@@ -1365,7 +1365,7 @@ Recorded M3.5 progress across per-family mappings, formats, kernels, and compone
 - **Decision Models ([clef report](experiments/m35-clef-decision-head-and-execution/README.md), [Jev report](experiments/m35-jev-systemone-api/README.md)):**
   Not served. Since slice 0g `NodeBackend::Decide` refuses every model with `400 / invalid_model_type`; the joint schema head is a test oracle (`tests/support/clef_head_oracle.{h,cc}`) that matches upstream PyTorch on the three real heads (below, "Pipeline quarantine").
 - **Generative Media & Speech Pipelines ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md), [speech report](experiments/m35-speech-tts-pipelines/README.md), [routes report](experiments/m35-media-generation-routes/README.md), [MCP report](experiments/m35-mcp-media-server/README.md)):**
-  End-to-end production serving for `Qwen-Image-2.1` via `NodeBackend::GenerateImages`, Stable Diffusion WebUI routes, chat image routes, and stdio MCP media server (`llmp mcp-media`); speech (`kSpeech`) and video (`kVideo`) component pipelines (`C8`) remain open and `Server::Make` refuses `kEmbedding`, `kDecision`, `kSpeech`, and `kVideo` artifacts until their real component adapters land.
+  End-to-end production serving for `Qwen-Image-2.1` via `NodeBackend::GenerateImages`, Stable Diffusion WebUI routes, chat image routes, and stdio MCP media server (`llmp mcp-media`); speech (`kSpeech`) and video (`kVideo`) component pipelines (`C8`) remain open and `Server::Make` refuses `kEmbedding`, `kDecision`, `kSpeech`, and `kVideo` artifacts until their real component adapters land (since I4, compositions of those kinds register on the generic `EnginePipeline` runner, and their routes still refuse).
 
 ## M3.5 Closeout Review & Re-Review Remediation (`C1`–`C9`, 2026-11-02)
 
@@ -1626,6 +1626,42 @@ read is deferred (refused at admission). `BuildStep` no longer gathers the
 final norm's rows when every row is an output, which changes plan identities
 (not bits) of existing post-final-norm tap steps.
 [Report](experiments/m35-i2-hidden-export/README.md).
+## I4: composite pipeline runner and `Server::Make` registration (2026-11-04)
+
+One generic runner for every non-LLM, non-image pipeline kind
+([design](engine-components.md#composite-pipelines)): `EnginePipeline`
+(`runtime/engine_pipeline.h`), an ordinary `Llm` token stage and one
+`StagedExecution` of typed stages on the same stream, with thin
+`EngineDecision`, `EngineEmbedding`, `EngineSpeech` and `EngineVideo`
+adapters that name only their kind. `Server::Make` registers a composition
+whose stored spec is of one of those kinds (`ComponentPipelineBuild`,
+`ReadPipelineAdmission`); the stage graph and its edges are stored spec data
+(`spec::PipelineStagesOf`).
+
+| Check | Result |
+| --- | --- |
+| Stage graph from stored spec (`SpecStoredTest.*Pipeline*`, CPU) | decision/embedding tap edges, speech token edges, video request and carry edges; refusals of drafters, typed taps and state reads, second reads, width mismatches, a head reading nothing |
+| Fake-backend runner (`EnginePipelineTest`, `engine_pipeline_test.cc`; a real `Llm` and `StagedExecution`, real spatial graphs and GGML planning, a fake lowering) | 9/9 (job `i4-c-cpu1`, spark-b, final tree on main `6c68560f`, 188/188 with EngineImage, EngineLlm, HiddenPromptLlm, ImageStage, SpecStored, SpatialComponents and the admission tests): a speech-shaped batch (prompts joined in prefill waves, generations in decode waves, one typed invocation of two owners, tokens the fake's exact chain, no retained state); the same layout reusing the installed plans and compiling nothing; a video-shaped pipeline (request edge, two typed stages on one component, each owner carried); a cancelled batch keeping nothing; both halves' closures, reclaim candidates and the stream's fence; the hidden edge (two requests' hidden prompts joined, their final-norm rows in the typed ports, the typed input equal bit for bit to a plain `BeginHiddenPrompt`'s rows); a token stage without hidden shapes refused at Setup; six requests against a prefill wave capacity of two run in several joined waves, each result equal to its solo run |
+| Token-rows input root (`SpatialComponentsTest.TokenRowsEnterTheChannelLayoutBeforeTheFirstComponent`, reference executor) | RMS norm over each row's channels equals the FP64 formula for two owners (job `i4-c-cpu1`) |
+| One artifact under two roles (`PipelineAdmissionTest`) | refused at admission (job `i4-c-cpu1`) |
+| GPU, speech-shaped fixture (`PipelineServingGpu.ASpeechShaped…`, Qwen2.5 0.5B FP16 + a typed token-table lookup; not a model claim) | `Server::Make` registered the composition as `EngineSpeech`; two requests batched (joined token waves, one typed invocation of two owners); each request's tokens equal the same artifact's plain-LLM greedy generation; each typed output the table's rows of those tokens, bit for bit; pipeline → LLM → pipeline swap with unchanged outputs |
+| GPU, the hidden edge (`PipelineServingGpu.ADecisionShaped…`, the same target with a post-final-norm tap, a typed probe doubling each value; not a model claim) | `Server::Make` registered it as `EngineDecision`, its token stage measuring hidden shapes; two requests' hidden prompts joined into the probe's ports, one typed invocation; the probe's input equals, bit for bit, the rows plain joined `BeginHiddenPrompt`s write into the same ports, read back by a job of the stream (finite, nonzero) |
+| GPU jobs | `i4-c-gpu1` (spark-b, final tree): PipelineServingGpu ×2 and HiddenExportGpu 3/3; `i4-b-gpu2` (before the wave-capacity fix in `RunPrompts`): 22/22 with HiddenExportGpu, ComponentStartupGpu, WeightFilesServingGpu, ImageSpatialGpu, ImageWholeVaeGpu and the dense-decoder serving tests; `i4-b-gpu3` ImageGenerationGpu 7/7 |
+
+- **Not done.** Borrowed weight-row reads (a typed stage binding the
+  token stage's tensor, Clef's head) are refused at admission: the spatial
+  compiler takes only a stage's own roles. A composition entry takes only the
+  image keys (`KeyAppliesTo`), so its token stage runs with its artifact's
+  defaults. A retried `EnginePipeline::Setup` leaves the failed attempt's
+  node-kept halves (pinned ports, setup payments) charged until teardown; the
+  server aborts startup on a failed Setup, so nothing retries today. The
+  typed stages replan on every new exact row layout (see
+  [the design](engine-components.md#composite-pipelines): row buckets or a
+  per-layout plan cache are owed before a route serves through the runner).
+  No pipeline is served: every such route still answers `400`
+  (`NodeBackend::Decide`, `SynthesizeSpeech`, `TranscribeAudio`,
+  `GenerateVideo`; the image route and the chat and swap-table commands now
+  refuse a composite pipeline instead of casting it to an image).
 
 ## Owner decisions and standing rules so far
 

@@ -30,6 +30,7 @@
 #include "spec/image_family.h"
 #include "spec/mapping.h"
 #include "spec/spec.h"
+#include "spec/stored.h"
 
 namespace llmp::kernels {
 struct ConstructionFunder;
@@ -211,6 +212,40 @@ struct ImageAdmission {
   model::ImageProfile profile;
 };
 std::expected<ImageAdmission, std::string> ReadImageAdmission(
+    const artifact::Composition& composition,
+    std::span<const artifact::Artifact* const> components);
+
+// A composite pipeline's admission (decision, embedding, speech, video;
+// docs/engine-components.md, "Composite pipelines"), from stored spec data
+// only: the v1 composition's spec with its components opened in its order
+// (spec::StoredSpec), its stage graph (spec::PipelineStagesOf), and:
+//   - the token stage the one its component artifact stores itself (that
+//     artifact's single target stage), but for the composition's name,
+//     artifact index and taps (the exports the composition adds): the LLM
+//     that artifact serves is what runs;
+//   - every tap edge the token stage's post-final-norm rows (the only rows
+//     the engine's hidden export publishes, I2);
+//   - no artifact named by two roles, and no typed stage on the token
+//     stage's component (one artifact's weights register once; typed
+//     stages of one component share its registration), every one of
+//     its components with a stateless spatial fragment, binding only its
+//     own artifact's tensors (a borrowed weight-row read, the I2 contract's
+//     section 4, needs the spatial compiler's borrowed roles: refused until
+//     they exist), and the stage alone (artifact 0, no reads) validated
+//     against its component's tensors (components::ValidateSpec).
+struct PipelineAdmission {
+  spec::ModelSpec spec{};  // the composition's
+  spec::PipelineStages stages{};
+  // The token stage's component (an index of the composition's
+  // components), when the kind has one.
+  std::optional<std::uint32_t> token_component{};
+  // Each typed stage alone (artifact 0, no reads, of the image kind: a
+  // stateless spatial stage as the spatial compiler takes one) and its
+  // component, in stages.typed order.
+  std::vector<spec::ModelSpec> typed{};
+  std::vector<std::uint32_t> typed_components{};
+};
+std::expected<PipelineAdmission, std::string> ReadPipelineAdmission(
     const artifact::Composition& composition,
     std::span<const artifact::Artifact* const> components);
 

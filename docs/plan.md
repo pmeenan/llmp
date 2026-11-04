@@ -1046,9 +1046,16 @@ live LLM step graph) and the remaining open M3.5 items close:
         `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/videos`, `/v1/systemone`, and
         multimodal chat parts (`image_url`, `input_audio`, `video_url`)
         return `400` with no synthetic or stand-in output.
-      - *Open:* build real declarative mappings, IR components, and generic pipeline-kind
-        runners (`Server::Make` / `Server::Start` loading and runner registration for
-        decision, speech, transcription, and video models; image edits and `n > 1`
+      - *I4 (2026-11-04):* the generic pipeline-kind runner (`EnginePipeline`,
+        `runtime/engine_pipeline.h`) and its `Server::Make` registration for decision,
+        embedding, speech and video compositions from stored spec data, batched, paged,
+        reclaimed, fenced and swapped as one model ([record](m35-record.md#i4-composite-pipeline-runner-and-servermake-registration-2026-11-04));
+        a tap edge's rows come through I2's hidden export; no pipeline is served by it,
+        and borrowed weight-row reads and the typed stages' per-layout replanning are
+        still owed.
+      - *Open:* build real declarative mappings, IR components, and the per-kind
+        compositions on that runner (decision, speech, transcription, and video models;
+        their qualification by P slices; image edits and `n > 1`
         batching; real multimodal encoder-embedding injection into the live LLM step graph)
         and verify them against reference outputs on real weights.
 - [ ] **C9 Production qualification tests and support-matrix reassessment (P1-8, Design-3, re-review P1-13):**

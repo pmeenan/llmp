@@ -801,6 +801,11 @@ conversation sessions and the single shared runner. Its execution lives in
 `runtime/llm_execution.cc`; host conversation operations remain in `llm.cc`,
 `llm_prompt.cc`, `llm_generation.cc` and `llm_mixed.cc`. `Served` retains the
 LLM/image boundary, with `EngineImage final : Image` in `runtime/engine_image.h`.
+Composite pipelines (decision, embedding, speech, video) use one generic runner,
+`EnginePipeline` (`runtime/engine_pipeline.h`): an ordinary `Llm` token stage
+and a `StagedExecution` of typed stages on the same stream, joined by the stored
+spec's edges ([engine-components.md](engine-components.md#composite-pipelines));
+`engine_pipeline_test` drives it over the fake backend.
 Both pipelines build in every profile in `llmp_runtime_llm`: they reach the engine through
 the core and name no kernel library, so `engine_llm_test` drives a whole `Llm`
 session over the fake backend.

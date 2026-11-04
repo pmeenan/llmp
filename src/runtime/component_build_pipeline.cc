@@ -1,0 +1,210 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+#include "runtime/component_build_pipeline.h"
+
+#include <array>
+#include <format>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "artifact/composition.h"
+#include "base/sha256.h"
+#include "engine/device_backend.h"
+#include "engine/paged_weights.h"
+#include "runtime/component_admission.h"
+#include "runtime/model_settings.h"
+#include "runtime/serving_support.h"
+#include "spec/stored.h"
+
+namespace llmp::runtime {
+namespace {
+namespace en = engine;
+using serving_support::ChargeExecutionMetadata;
+using serving_support::Error;
+
+// The typed stages' retained source: their weights (owned by the staged
+// executor's parts, borrowed here for addresses), each bound tensor's
+// resource, and the device backend their programs lower through.
+struct TypedModel {
+  std::shared_ptr<en::ExecutionMetadataAllowance> allowance;
+  std::shared_ptr<const artifact::Composition> composition;
+  std::vector<std::shared_ptr<const artifact::Artifact>> artifacts;
+  std::vector<en::PagedWeights*> weights;
+  std::vector<std::map<std::string, std::uint32_t, std::less<>>> resources;
+  std::unique_ptr<kernels::DeviceBackend> backend;
+};
+
+// What an initial geometry of one owner of one row stages: the zero
+// request input of the first typed stage's port (none for a tap edge).
+std::vector<std::byte> InitialInput(const spec::PipelineEdge& edge, const spec::ModelSpec& first) {
+  switch (edge.kind) {
+    case spec::PipelineEdgeKind::kTokens:
+      return std::vector<std::byte>(sizeof(std::int32_t));
+    case spec::PipelineEdgeKind::kRequest:
+      return std::vector<std::byte>(first.stages.front().stream.width * sizeof(float));
+    default:
+      return {};
+  }
+}
+
+}  // namespace
+
+EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::RuntimeRoles& roles,
+                                           const config::ModelEntry& entry, int index,
+                                           PipelineBuildOptions options) {
+  return [&node, &roles, entry, index,
+          options = std::move(options)]() -> std::expected<EnginePipelineParts, std::string> {
+    if (!entry.composition) return Error("a composite pipeline is a composition");
+    const auto& store = roles.installed;
+    const auto& id = *entry.composition;
+    auto opened = artifact::OpenComposition(store / id, id);
+    if (!opened) return Error(opened.error().ToString());
+    auto composition = std::make_shared<const artifact::Composition>(std::move(*opened));
+    std::vector<std::shared_ptr<const artifact::Artifact>> artifacts;
+    std::vector<const artifact::Artifact*> views;
+    for (const auto& component : composition->components()) {
+      auto artifact = OpenInstalled(store, component.artifact);
+      if (!artifact) return Error(artifact.error());
+      if (artifact->model().architecture != component.architecture)
+        return Error(
+            std::format("component {}'s artifact architecture differs from the "
+                        "composition's record",
+                        component.role));
+      artifacts.push_back(std::make_shared<const artifact::Artifact>(std::move(*artifact)));
+      views.push_back(artifacts.back().get());
+    }
+    auto admitted = ReadPipelineAdmission(*composition, views);
+    if (!admitted) return Error(admitted.error());
+    auto admission = std::make_shared<const PipelineAdmission>(std::move(*admitted));
+    EnginePipelineParts parts{.stages = admission->stages};
+    if (admission->token_component) {
+      // The LLM its component artifact serves, as an alias of that
+      // artifact with this entry's overrides would be.
+      config::ModelEntry token = entry;
+      token.composition.reset();
+      token.drafter.reset();
+      token.artifact = composition->components()[*admission->token_component].artifact;
+      auto facts = ReadArtifactFacts(token, store);
+      if (!facts) return Error(std::format("the token stage: {}", facts.error()));
+      auto settings =
+          ResolveSettings(token, *facts, nullptr, options.plain, options.trained_max_context);
+      if (!settings) return Error(std::format("the token stage: {}", settings.error()));
+      // A tap edge reads the token stage's hidden rows: its hidden prompt
+      // chunks are measured at setup.
+      auto token_options = options.token;
+      token_options.hidden_prompts =
+          admission->stages.edges.front().kind == spec::PipelineEdgeKind::kTap;
+      parts.token = std::make_unique<Llm>(
+          node, token, *settings, roles, index,
+          ComponentLlmBuild(node, store, token, index, std::move(token_options)), options.reader);
+    }
+    parts.hidden = EngineHiddenExport();
+    parts.typed =
+        [&node, index, cap = options.startup_cap, store = store, composition, artifacts,
+         admission](const ModelSettings&) -> std::expected<EnginePipelineTyped, std::string> {
+      if (cap == 0) return Error("a pipeline's typed stages need paid startup host memory");
+      auto allowance = serving_support::AdmitStartup(node, 65536, cap);
+      if (!allowance) return Error(allowance.error());
+      auto held = std::make_shared<TypedModel>();
+      held->allowance = *allowance;
+      held->composition = composition;
+      held->artifacts = artifacts;
+      EnginePipelineTyped out;
+      auto source = std::make_shared<PipelineTypedSource>();
+      source->first = admission->stages.edges.front();
+      source->stages = admission->typed;
+      // One PagedWeights per distinct component: typed stages of one
+      // component (a codec's decoder and vocoder) share its registration.
+      std::map<std::uint32_t, std::uint16_t> opened;
+      for (std::size_t t = 0; t < admission->typed.size(); ++t) {
+        const auto component = admission->typed_components[t];
+        const auto& artifact = artifacts[component];
+        auto inventory = spec::SourceOf(*artifact);
+        if (!inventory) return Error(inventory.error());
+        source->tables.push_back(std::move(inventory->tensors));
+        if (const auto known = opened.find(component); known != opened.end()) {
+          source->weights.push_back(known->second);
+          continue;
+        }
+        const auto slot = static_cast<std::uint16_t>(out.weights.size());
+        opened.emplace(component, slot);
+        source->weights.push_back(slot);
+        auto& resources = held->resources.emplace_back();
+        for (std::uint32_t r = 0; r < artifact->resources().size(); ++r) {
+          const auto& resource = artifact->resources()[r];
+          if (resource.part != format::PartRole::kData) continue;
+          for (const auto& role : resource.roles) resources.emplace(role, r);
+        }
+        auto weights = std::make_unique<en::PagedWeights>();
+        if (auto read = weights->Open(artifact, store / artifact->id()); !read)
+          return Error(read.error());
+        held->weights.push_back(weights.get());
+        const auto groups = weights->artifact().layout().groups.size();
+        out.weights.push_back({.weights = std::move(weights),
+                               .places = std::vector(groups, en::GroupPlace::kDevice),
+                               .slabs = {}});
+      }
+      source->address = [held, slots = source->weights](std::size_t stage,
+                                                        std::string_view tensor) -> std::uint64_t {
+        if (stage >= slots.size()) return 0;
+        const auto slot = slots[stage];
+        const auto at = held->resources[slot].find(tensor);
+        return at == held->resources[slot].end()
+                   ? 0
+                   : held->weights[slot]->resource_address(at->second);
+      };
+      const auto allowance_ptr = *allowance;
+      source->charge = [allowance_ptr, &node, cap](std::uint64_t bytes) {
+        return ChargeExecutionMetadata(allowance_ptr, bytes, &node, cap);
+      };
+      source->release = [allowance_ptr](std::uint64_t bytes) { allowance_ptr->Release(bytes); };
+      source->identity = base::Sha256{}.Update("llmp-pipeline").Update(composition->id()).Finish();
+      auto backend = en::CreateDeviceBackend(node, static_cast<std::uint32_t>(index));
+      if (!backend) return Error(backend.error());
+      held->backend = std::move(*backend);
+      if (auto declared = held->backend->Declare({}, source->charge, source->release); !declared)
+        return Error(declared.error());
+      if (auto funded = held->backend->FundConstruction(source->charge, source->release); !funded)
+        return Error(funded.error());
+      BindPipelineTyped(source, out);
+      // The first geometry: one owner of one row (the executor grows to a
+      // batch's measured geometry as images do, GrowWorkspace).
+      const auto initial = InitialInput(source->first, source->stages.front());
+      const std::array owners{PipelineOwner{.rows = 1, .staged = initial}};
+      auto geometry =
+          out.batch_geometry(owners, std::make_shared<std::vector<PipelineOutput>>(owners.size()));
+      if (!geometry) return Error(geometry.error());
+      out.keep = held;
+      out.architecture = composition->architecture();
+      out.construction = held->allowance;
+      out.geometry_keep = geometry->keep;
+      out.identity = geometry->identity;
+      out.stages = std::move(geometry->stages);
+      out.request = std::move(geometry->request);
+      out.backend = std::make_shared<kernels::StepBackend>(held->backend->Backend());
+      out.policy = planner::Policy{};
+      out.kernel_memory = en::BackendKernelMemory(*held->backend, "pipeline typed");
+      out.prepare = [held](std::span<const std::uint64_t> bases) -> Status {
+        if (auto bound = held->backend->BindWorkspaces(bases); !bound) return Error(bound.error());
+        return {};
+      };
+      // One launch over the pool's virtual capacity serves every geometry
+      // (as the image's): a step draws within its measured envelope, which
+      // the executor checks against its geometry's pool prefix; no lanes.
+      out.launch = [&node,
+                    held]() -> std::expected<std::unique_ptr<kernels::StepLaunch>, std::string> {
+        return held->backend->Launch(
+            {.base = node.pool().base, .size = base::Bytes(node.pool().capacity_bytes)},
+            /*allow_lanes=*/false);
+      };
+      out.retire = [held] { held->backend->ReleaseWorkspaces(); };
+      return out;
+    };
+    return parts;
+  };
+}
+
+}  // namespace llmp::runtime

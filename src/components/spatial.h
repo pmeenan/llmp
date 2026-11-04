@@ -19,6 +19,10 @@
 
 namespace llmp::components {
 
+// The distinct owners one typed graph holds (its owner IDs' range): a
+// batched stage's requests, an image's guidance branches.
+inline constexpr std::size_t kMaxSpatialOwners = 16;
+
 // Logical order WHCN, width innermost. No token rows, past or KV semantics.
 struct SpatialShape {
   std::uint64_t width = 0, height = 0, channels = 0, images = 1;
@@ -67,6 +71,12 @@ struct SpatialBuildOptions {
   bool sink_layouts = false;
   // Pipeline stage owning this graph's weights (standalone graphs use zero).
   std::uint16_t stage = 0;
+  // Each owner's primary input arrives as a token stage's rows, F32
+  // [channels, rows] with a row's channels contiguous (engine::HiddenPort, engine/model_runner.h:
+  // a hidden export's port), its owner shape {1, rows, channels, 1}: the
+  // graph's input root is that layout and is transposed into the channel
+  // layout before the first component.
+  bool token_rows = false;
 };
 struct SpatialFragment {
   ir::Builder& builder;

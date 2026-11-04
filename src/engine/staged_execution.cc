@@ -278,13 +278,31 @@ struct StagedExecution::State {
   }
   // The observation every run of a stage copies out (part of its recording).
   en::Copies Observed(std::size_t stage, const kn::StepProgram& program) const {
+    if (parts.stages[stage].observe_all) {
+      en::Copies copies;
+      std::uint64_t at = 0;
+      for (const auto& out : program.outputs()) {
+        copies.push_back({en::support::Address(output) + at, out.device_address, out.bytes});
+        at += Round(out.bytes, 256);
+      }
+      return copies;
+    }
     const auto& observed = program.outputs()[parts.stages[stage].observation];
     return {{en::support::Address(output), observed.device_address, observed.bytes}};
   }
+  // What Observed copies, in bytes: the span `finish` (or the hash) reads.
+  static std::uint64_t ObservedBytes(const StagedProgram& stage, const kn::StepProgram& program) {
+    if (!stage.observe_all) return program.outputs()[stage.observation].bytes;
+    std::uint64_t at = 0;
+    for (const auto& out : program.outputs()) at += Round(out.bytes, 256);
+    return at;
+  }
   std::expected<std::uint64_t, std::string> Request(const StagedRequest& request) const {
+    // The first output precedes the last, unless the request runs whole
+    // (Run: a composite pipeline's typed stages).
     if (!request.keep || request.layout == base::Sha256Digest{} ||
         request.identity == base::Sha256Digest{} || request.sequence.empty() ||
-        request.first_output >= request.sequence.size() - 1)
+        request.first_output >= request.sequence.size() - (request.whole ? 0 : 1))
       return Error("image request needs a paid owner, identities and complete sequence");
     std::vector<bool> initialized;
     std::uint64_t initial_bytes = 0;
@@ -292,7 +310,9 @@ struct StagedExecution::State {
       const auto bytes = Bytes(port.format);
       if (!bytes || (!port.initial.empty() && port.initial.size() != *bytes))
         return Error("image initial port encoding or length differs");
-      initialized.push_back(!port.initial.empty());
+      if (port.external && !port.initial.empty())
+        return Error("an external port has host initial bytes");
+      initialized.push_back(!port.initial.empty() || port.external);
       if (!port.initial.empty() &&
           (*bytes > UINT64_MAX - 255 ||
            __builtin_add_overflow(initial_bytes, Round(*bytes, 256), &initial_bytes)))
@@ -311,6 +331,8 @@ struct StagedExecution::State {
         if (output_port) {
           if (*output_port >= initialized.size())
             return Error("image sequence names no output port");
+          if (request.ports[*output_port].external)
+            return Error("a stage writes an external port its writer owns");
           initialized[*output_port] = true;
         }
     }
@@ -499,10 +521,13 @@ Status StagedExecution::PrepareState(State& s) {
   }
   // Measure each actual stage once. Exact consumed source intervals, not all
   // resources merely sharing its artifact, determine its residency closure.
+  std::uint64_t observed_bytes = 0;
   for (std::size_t stage = 0; stage < s.parts.stages.size(); ++stage) {
     auto program = s.Build(stage, true);
     if (!program) return Error(std::format("measuring image stage {}: {}", stage, program.error()));
     if (auto ports = s.Ports(stage, **program); !ports) return ports;
+    observed_bytes =
+        std::max(observed_bytes, State::ObservedBytes(s.parts.stages[stage], **program));
     auto envelope = en::ProgramEnvelope::Measure(**program, true);
     if (!envelope) return Error(envelope.error());
     s.ObservePlanCoverage(**program);
@@ -537,7 +562,7 @@ Status StagedExecution::PrepareState(State& s) {
   auto pool = s.measured.pool == 0 ? std::expected<std::uint64_t, std::string>(0)
                                    : Margin(s.measured.pool, en::kPagedExtent);
   auto inputs = Margin(std::max(s.measured.inputs, *initial_bytes), 256),
-       outputs = Margin(s.measured.outputs, 256);
+       outputs = Margin(std::max(s.measured.outputs, observed_bytes), 256);
   if (!activations || !pool || !inputs || !outputs)
     return Error("image measured envelope overflows");
   s.activation_bytes = *activations;
@@ -770,7 +795,7 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
       return checked;
     }
     const bool observe = s.next + 1 == end;
-    const auto& observed = program.outputs()[stage.observation];
+    const auto observed_bytes = State::ObservedBytes(stage, program);
     // Fixed observation addresses are part of the captured plan contract.
     // Always copy this stage output; only requested boundaries publish it.
     en::Copies outputs = s.Observed(invocation.stage, program);
@@ -823,7 +848,7 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
     en::Count(s.stats, queued->path);
     last_run = entry->serial;
     if (observe) {
-      const std::span<const std::byte> bytes(s.output, static_cast<std::size_t>(observed.bytes));
+      const std::span<const std::byte> bytes(s.output, static_cast<std::size_t>(observed_bytes));
       if (end == s.parts.request.sequence.size() && s.parts.request.finish) {
         auto converted = s.parts.request.finish(bytes);
         if (!converted) {
@@ -948,7 +973,8 @@ Status StagedExecution::ReplaceRequest(StagedRequest request) {
     return Error("image request geometry requires separate resource preparation");
   for (std::size_t i = 0; i < request.ports.size(); ++i)
     if (request.ports[i].format != current.ports[i].format ||
-        request.ports[i].owner != current.ports[i].owner)
+        request.ports[i].owner != current.ports[i].owner ||
+        request.ports[i].external != current.ports[i].external)
       return Error("image request changed a retained typed port");
   auto initial = s.Request(request);
   if (!initial || *initial > s.input_bytes)
@@ -1066,7 +1092,8 @@ Status StagedExecution::FirstOutput(std::string& sha) {
     state_->next = 0;
     state_->generation_complete = false;
   }
-  if (!state_ || state_->next != 0) return Error("image first output order");
+  if (!state_ || state_->next != 0 || state_->parts.request.whole)
+    return Error("image first output order");
   return RunThrough(state_->parts.request.first_output + 1, sha);
 }
 Status StagedExecution::Finish(std::string& sha, std::function<bool()> should_continue) {
@@ -1075,6 +1102,27 @@ Status StagedExecution::Finish(std::string& sha, std::function<bool()> should_co
   auto result = RunThrough(state_->parts.request.sequence.size(), sha, should_continue);
   if (result) state_->generation_complete = true;
   return result;
+}
+
+Status StagedExecution::Run(std::string& sha, std::function<bool()> should_continue) {
+  if (state_ && state_->generation_complete && !state_->unproven.active() &&
+      !state_->flight.held() && !state_->released) {
+    state_->next = 0;
+    state_->generation_complete = false;
+  }
+  if (!state_ || state_->next != 0) return Error("staged run order");
+  auto result = RunThrough(state_->parts.request.sequence.size(), sha, should_continue);
+  if (result) state_->generation_complete = true;
+  return result;
+}
+
+std::expected<HiddenPort, std::string> StagedExecution::ExternalPort(std::uint32_t port) const {
+  if (!state_ || !state_->setup || state_->released || port >= state_->ports.size() ||
+      port >= state_->parts.request.ports.size() || !state_->parts.request.ports[port].external)
+    return Error("no external port of the installed geometry");
+  const auto bytes = Bytes(state_->parts.request.ports[port].format);
+  if (!bytes) return Error(bytes.error());
+  return HiddenPort{.address = state_->ports[port]->base, .bytes = *bytes, .owner = index_};
 }
 
 Status StagedExecution::Abandon() {

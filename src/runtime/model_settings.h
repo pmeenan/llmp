@@ -263,7 +263,8 @@ struct ModelSettings {
   std::string architecture;  // empty for a composition
   std::string container;
   bool composition = false;
-  // The serving adapter's kind (a composition's: the image pipeline).
+  // The serving adapter's kind (a composition's: its stored spec's, the
+  // image pipeline when it stores none).
   spec::PipelineKind pipeline = spec::PipelineKind::kLlm;
   bool drafter = false;
   bool drafter_mtp = false;

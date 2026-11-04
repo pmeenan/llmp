@@ -1011,7 +1011,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     setup_caps.front() = serving_policy->batching();
     auto measured = ComponentSetupShapes(
         hold->layouts, setup_caps, slots, read_align, mode, options.execution_domain.get(),
-        options.diagnostic_setup_shapes, serving_policy->device_tokens());
+        options.diagnostic_setup_shapes, serving_policy->device_tokens(), options.hidden_prompts);
     if (!measured) return Error(measured.error());
     auto setup = std::move(*measured);
     auto placed =

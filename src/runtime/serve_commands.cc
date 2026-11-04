@@ -216,6 +216,9 @@ Status RunChat(Server& server, const ChatOptions& o, const ServingOptions& servi
     if (m == nullptr) {
       return Error(std::format("turn {}: no registered model is named {}", index + 1, turn.model));
     }
+    if (!m->llm() && dynamic_cast<Image*>(m) == nullptr)
+      return Error(std::format("turn {}: model {} is a composite pipeline, which chat does not run",
+                               index + 1, turn.model));
     if (!m->llm()) {
       if (auto prepared = static_cast<Image&>(*m).PrepareRequest({.prompt = turn.text}); !prepared)
         return Error(std::format("turn {}: {}", index + 1, prepared.error()));
@@ -910,6 +913,13 @@ Status Table::Run() {
       pairs.emplace_back(sa, sb);
     }
   }
+  // A composite pipeline's first output is no swap-table endpoint yet:
+  // refused before any pair runs.
+  for (const auto& [a, b] : pairs)
+    for (const Served* m : {a, b})
+      if (!m->llm() && dynamic_cast<const Image*>(m) == nullptr)
+        return Error(std::format(
+            "model {} is a composite pipeline, which the swap table does not run", m->name()));
   for (const auto& [a, b] : pairs) {
     if (auto r = Pair(*a, *b); !r) {
       return r;

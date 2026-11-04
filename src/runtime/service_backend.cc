@@ -556,6 +556,12 @@ std::expected<api::ImageGenerationResult, api::Error> NodeBackend::GenerateImage
         400, "The requested model is a text language model, not an image generation pipeline",
         "invalid_model_type", "model"));
   }
+  // A composite pipeline (decision, speech, video, embedding) is no image
+  // generation pipeline either.
+  if (dynamic_cast<Image*>(m) == nullptr) {
+    return std::unexpected(Failure(400, "The requested model is not an image generation pipeline",
+                                   "invalid_model_type", "model"));
+  }
   if (request.is_edit || !request.reference_images.empty() || request.mask_image.has_value()) {
     return std::unexpected(
         Failure(400, "image editing is not supported by this image generation pipeline",

@@ -621,4 +621,123 @@ TEST(SpecStoredTest, BorrowedTiedAliasesRequireConsensusAndNamedSitesKeepIdentit
   EXPECT_FALSE(spec::ComposeStoredDrafter(actual, stored));
 }
 
+// ------------------------------------------------- composite pipelines (I4)
+
+// A composite pipeline: the one-layer target as its token stage (with a
+// final norm, so it may tap its post-final-norm rows) and typed stages of
+// the target's width after it.
+spec::Stage TypedStage(std::string name, std::uint32_t artifact, std::uint64_t width = 64,
+                       spec::StageRole role = spec::StageRole::kEncoder) {
+  spec::Stage s{.name = std::move(name), .role = role, .artifact = artifact};
+  s.stream = {.streams = 1, .width = width, .mixing = std::nullopt};
+  s.layers.push_back(spec::Layer{.components = {C("norm.rms", {W("weight", "head.norm.weight")})}});
+  return s;
+}
+spec::ModelSpec Pipeline(spec::PipelineKind kind, std::vector<spec::Stage> typed,
+                         bool token = true) {
+  spec::ModelSpec m{.pipeline = kind, .stages = {}};
+  if (token) {
+    auto target = Target(0).stages.front();
+    target.heads.final_norm = C("norm.rms", {W("weight", "output_norm.weight")});
+    target.taps.push_back(
+        spec::FeatureTap{.name = "hidden", .layer = 0, .point = spec::TapPoint::kPostFinalNorm});
+    m.stages.push_back(std::move(target));
+  }
+  for (auto& stage : typed) m.stages.push_back(std::move(stage));
+  spec::Canonicalize(m);
+  return m;
+}
+spec::Read TapRead(std::string tap) {
+  return {.stage = "target", .kind = spec::ReadKind::kTap, .name = std::move(tap)};
+}
+
+TEST(SpecStoredTest, ADecisionPipelinesHeadReadsItsTokenStagesTapThroughADevicePort) {
+  auto head = TypedStage("head", 1);
+  head.reads = {TapRead("hidden")};
+  auto carried = TypedStage("probe", 1);
+  const auto spec = Pipeline(spec::PipelineKind::kDecision, {head, carried});
+  auto stages = spec::PipelineStagesOf(spec);
+  ASSERT_TRUE(stages) << llmp::test_support::Failed(stages).value_or("");
+  EXPECT_EQ(stages->kind, spec::PipelineKind::kDecision);
+  EXPECT_EQ(stages->token, std::optional<std::uint16_t>(0));
+  EXPECT_EQ(stages->execution,
+            (std::vector{spec::StageExecution::kToken, spec::StageExecution::kTyped,
+                         spec::StageExecution::kTyped}));
+  EXPECT_EQ(stages->typed, (std::vector<std::uint16_t>{1, 2}));
+  ASSERT_EQ(stages->edges.size(), 2U);
+  EXPECT_EQ(stages->edges[0], (spec::PipelineEdge{.from = 0,
+                                                  .to = 1,
+                                                  .kind = spec::PipelineEdgeKind::kTap,
+                                                  .tap = "hidden",
+                                                  .point = spec::TapPoint::kPostFinalNorm,
+                                                  .layer = 0,
+                                                  .width = 64}));
+  EXPECT_EQ(stages->edges[1].kind, spec::PipelineEdgeKind::kCarry);
+  EXPECT_EQ(stages->edges[1].from, 1);
+  EXPECT_EQ(stages->edges[1].to, 2);
+  // A layer's residual stream is a tap a head may read too.
+  auto layer = TypedStage("head", 1);
+  layer.reads = {TapRead("features")};
+  auto by_layer = spec::PipelineStagesOf(Pipeline(spec::PipelineKind::kEmbedding, {layer}));
+  ASSERT_TRUE(by_layer) << llmp::test_support::Failed(by_layer).value_or("");
+  EXPECT_EQ(by_layer->edges[0].point, spec::TapPoint::kLayerOut);
+}
+
+TEST(SpecStoredTest, SpeechTakesGeneratedTokensAndVideoTheRequestsInput) {
+  auto speech = spec::PipelineStagesOf(
+      Pipeline(spec::PipelineKind::kSpeech, {TypedStage("codec", 1, 64, spec::StageRole::kVae)}));
+  ASSERT_TRUE(speech) << llmp::test_support::Failed(speech).value_or("");
+  EXPECT_EQ(speech->edges[0].kind, spec::PipelineEdgeKind::kTokens);
+  EXPECT_EQ(speech->edges[0].from, 0);
+  auto video =
+      spec::PipelineStagesOf(Pipeline(spec::PipelineKind::kVideo,
+                                      {TypedStage("dit", 0, 64, spec::StageRole::kDenoiser),
+                                       TypedStage("vae", 1, 64, spec::StageRole::kVae)},
+                                      /*token=*/false));
+  ASSERT_TRUE(video) << llmp::test_support::Failed(video).value_or("");
+  EXPECT_FALSE(video->token);
+  EXPECT_EQ(video->edges[0].kind, spec::PipelineEdgeKind::kRequest);
+  EXPECT_EQ(video->edges[1].kind, spec::PipelineEdgeKind::kCarry);
+}
+
+TEST(SpecStoredTest, PipelineStagesRefuseWhatNoEdgeOrRunnerCarries) {
+  const auto refused = [](const spec::ModelSpec& m) {
+    return !spec::PipelineStagesOf(m).has_value();
+  };
+  auto head = TypedStage("head", 1);
+  head.reads = {TapRead("hidden")};
+  // The LLM and image kinds have their own adapters.
+  EXPECT_TRUE(refused(Pipeline(spec::PipelineKind::kLlm, {head})));
+  EXPECT_TRUE(refused(Pipeline(spec::PipelineKind::kImage, {head})));
+  // No typed stage; no token stage for a kind that needs one.
+  EXPECT_TRUE(refused(Pipeline(spec::PipelineKind::kDecision, {})));
+  EXPECT_TRUE(refused(Pipeline(spec::PipelineKind::kSpeech,
+                               {TypedStage("codec", 0, 64, spec::StageRole::kVae)}, false)));
+  // A decision head that reads nothing has no rows.
+  EXPECT_TRUE(refused(Pipeline(spec::PipelineKind::kDecision, {TypedStage("head", 1)})));
+  // A width the tap's rows do not have.
+  auto narrow = TypedStage("head", 1, 32);
+  narrow.reads = {TapRead("hidden")};
+  EXPECT_TRUE(refused(Pipeline(spec::PipelineKind::kDecision, {narrow})));
+  // A state read: a typed stage borrows no state.
+  auto state = TypedStage("head", 1);
+  state.reads = {{.stage = "target", .kind = spec::ReadKind::kState, .name = "kv"}};
+  EXPECT_TRUE(refused(Pipeline(spec::PipelineKind::kDecision, {state})));
+  // Taps on a typed stage; a later typed stage reading the token stage.
+  auto tapped = head;
+  tapped.taps = {spec::FeatureTap{.name = "rows", .layer = 0}};
+  EXPECT_TRUE(refused(Pipeline(spec::PipelineKind::kDecision, {tapped})));
+  auto second = TypedStage("probe", 1);
+  second.reads = {TapRead("hidden")};
+  EXPECT_TRUE(refused(Pipeline(spec::PipelineKind::kDecision, {head, second})));
+  // A drafter in a pipeline.
+  auto with_drafter = Pipeline(spec::PipelineKind::kDecision, {head});
+  auto drafter = TypedStage("drafter", 1, 64, spec::StageRole::kDrafter);
+  with_drafter.stages.push_back(drafter);
+  EXPECT_TRUE(refused(with_drafter));
+  // A video pipeline with a token stage whose first typed stage reads nothing.
+  EXPECT_TRUE(refused(Pipeline(spec::PipelineKind::kVideo,
+                               {TypedStage("dit", 1, 64, spec::StageRole::kDenoiser)})));
+}
+
 }  // namespace

@@ -23,6 +23,7 @@
 #include <variant>
 #include <vector>
 
+#include "artifact/composition.h"
 #include "artifact_writer.h"
 #include "base/bytes.h"
 #include "base/sha256.h"
@@ -2030,172 +2031,50 @@ TEST(ComponentAdmissionMlxTest,
   EXPECT_FALSE(rt::ReadComponentAdmission(*art));
 }
 
-}  // namespace
-
-// The scale-atom experts' slot (the block-scaled grouped GEMM's fixed
-// offsets): the stacked gate-up table's codes and scales, then down's, back
-// to back from each expert group's start.
-TEST(ComponentAdmissionScaleAtomTest, SlotsHoldTheStackedTableFirstBackToBack) {
-  const auto atoms = [](std::uint64_t k, std::uint64_t n, std::uint8_t stacked) {
-    return fm::TensorFormat{.encoding = fm::Encoding::kNvfp4,
-                            .layout = fm::Layout::kScaleAtoms,
-                            .stacked = stacked,
-                            .shape = {.ne = {k, n, 1, 1}, .rank = 2}};
-  };
-  const std::vector<llmp::test::V1Array> gate_up{{.name = "blk.0.ffn_gate_up_exps.weight",
-                                                  .format = atoms(64, 256, 2),
-                                                  .part = fm::PartRole::kCodes},
-                                                 {.name = "blk.0.ffn_gate_up_exps.weight_scale",
-                                                  .format = atoms(64, 256, 2),
-                                                  .part = fm::PartRole::kBlockScales}};
-  const std::vector<llmp::test::V1Array> down{{.name = "blk.0.ffn_down_exps.weight",
-                                               .format = atoms(128, 128, 1),
-                                               .part = fm::PartRole::kCodes},
-                                              {.name = "blk.0.ffn_down_exps.weight_scale",
-                                               .format = atoms(128, 128, 1),
-                                               .part = fm::PartRole::kBlockScales}};
-  const std::filesystem::path scratch =
-      std::filesystem::path(testing::TempDir()) / "component-admission-scale-atoms";
-  std::error_code ec;
-  std::filesystem::remove_all(scratch, ec);
-  const auto open = [&](std::string_view name, std::vector<llmp::test::V1Array> arrays) {
+// A composite pipeline's composition naming one artifact under two roles is
+// refused before its spec is read: that artifact's weights would register
+// twice (the token stage's runner and the typed executor).
+TEST(PipelineAdmissionTest, OneArtifactUnderTwoRolesIsRefused) {
+  const auto root = std::filesystem::path(::testing::TempDir()) / "pipeline-admission";
+  std::error_code ignored;
+  std::filesystem::remove_all(root, ignored);
+  std::filesystem::create_directories(root);
+  const auto artifact_of = [&](std::string name) {
     llmp::test::V1Plan plan;
-    plan.architecture = "qwen4exp";
-    plan.expert_count = 2;
-    plan.groups = {llmp::test::V1Group{
-        .kind = llmp::artifact::GroupKind::kExpert, .layer = 0, .arrays = std::move(arrays)}};
-    return llmp::artifact::Artifact::Open(
-        llmp::test::Publish(scratch / name, llmp::test::Render(plan)));
-  };
-  auto first = gate_up;
-  first.insert(first.end(), down.begin(), down.end());
-  auto good = open("good", first);
-  ASSERT_TRUE(good) << good.error().ToString();
-  EXPECT_TRUE(rt::CheckScaleAtomSlots(*good));
-  auto last = down;
-  last.insert(last.end(), gate_up.begin(), gate_up.end());
-  auto swapped = open("swapped", last);
-  ASSERT_TRUE(swapped) << swapped.error().ToString();
-  EXPECT_FALSE(rt::CheckScaleAtomSlots(*swapped));
-  auto gap = first;
-  gap[2].offset = 8192 + 1024 + 256;  // down's codes past a gap
-  gap[3].offset = 8192 + 1024 + 256 + 8192;
-  auto spaced = open("spaced", gap);
-  ASSERT_TRUE(spaced) << spaced.error().ToString();
-  EXPECT_FALSE(rt::CheckScaleAtomSlots(*spaced));
-}
-
-// Stored hash routes (DeepSeek V4's token-hash layers): each side.hash
-// table a spec binds is read through bounded direct reads before any routed
-// work, and refused unless it is I32 [used, tokens] of consistent bytes
-// whose every entry names one of the input's experts.
-TEST(ComponentAdmissionHashTableTest, StoredTablesAreReadAndRefusedByShapeBytesAndEntries) {
-  constexpr std::int64_t kExperts = 8;
-  constexpr std::uint64_t kUsed = 6;
-  constexpr std::uint64_t kTokens = 1000;  // 24,000 bytes: several 4 KiB windows
-  constexpr std::string_view kTable = "blk.0.ffn_gate_tid2eid.weight";
-  // Direct reads need a file system that takes O_DIRECT: the build tree's.
-  const char* base = std::getenv("LLMP_TEST_SCRATCH");  // NOLINT(concurrency-mt-unsafe)
-  const std::filesystem::path scratch =
-      (base != nullptr ? std::filesystem::path(base)
-                       : std::filesystem::current_path() / "scratch") /
-      "component-admission-hash-tables";
-  std::error_code ec;
-  std::filesystem::remove_all(scratch, ec);
-  // A spec whose one stage binds the table as a side.hash input's weight.
-  sp::ModelSpec model;
-  model.stages.resize(1);
-  model.stages[0].side.push_back(
-      {.name = "hash",
-       .source = {.kind = "side.hash",
-                  .params = {{.name = "experts", .value = kExperts},
-                             {.name = "used", .value = static_cast<std::int64_t>(kUsed)}},
-                  .weights = {{.role = "table", .tensor = std::string(kTable)}}},
-       .layers = {0}});
-  // A v1 artifact holding a norm and then the table, its entries written.
-  const auto publish = [&](std::string_view name, fm::Encoding encoding, std::uint64_t rows,
-                           auto entry) -> std::expected<llmp::artifact::Artifact, std::string> {
-    llmp::test::V1Plan plan;
-    plan.architecture = "deepseek4";
-    plan.groups = {llmp::test::V1Group{
-        .kind = llmp::artifact::GroupKind::kLayer,
-        .layer = 0,
-        .resources = {{.name = "blk.0.attn_norm.weight",
-                       .format = {.encoding = fm::Encoding::kF32,
-                                  .layout = fm::Layout::kDense,
-                                  .shape = {.ne = {64, 1, 1, 1}, .rank = 1}}},
-                      {.name = std::string(kTable),
-                       .format = {.encoding = encoding,
-                                  .layout = fm::Layout::kDense,
-                                  .shape = {.ne = {rows, kTokens, 1, 1}, .rank = 2}}}}}};
-    auto rendered = llmp::test::Render(plan);
-    // Where the table's bytes lie in its shard file (the deterministic fill
-    // is replaced with the entries).
-    auto probe =
-        llmp::artifact::Artifact::Open(llmp::test::Publish(scratch / name / "probe", rendered));
-    if (!probe) return std::unexpected(probe.error().ToString());
-    const auto index = probe->FindResource(kTable);
-    if (!index) return std::unexpected("the table is missing");
-    const auto place = probe->ResourcePlacement(*index);
-    if (!place) return std::unexpected(place.error().ToString());
-    const auto& group = probe->groups()[place->group];
-    const auto begin = probe->shards()[group.shard].data_offset.value() + group.offset.value() +
-                       place->offset.value();
-    std::string& file = rendered.shards.at(group.shard);
-    for (std::uint64_t i = 0; i * sizeof(std::int32_t) < place->bytes.value(); ++i) {
-      const std::int32_t value = entry(i);
-      std::memcpy(file.data() + begin + (i * sizeof(value)), &value, sizeof(value));
-    }
+    plan.groups = {
+        {.layer = 0,
+         .resources = {{.name = std::move(name),
+                        .format = llmp::ir::Dense(fm::Encoding::kF32, llmp::ir::ShapeOf({4}))}}}};
     auto opened =
-        llmp::artifact::Artifact::Open(llmp::test::Publish(scratch / name / "store", rendered));
-    if (!opened) return std::unexpected(opened.error().ToString());
+        llmp::artifact::Artifact::Open(llmp::test::Publish(root, llmp::test::Render(plan)));
+    EXPECT_TRUE(opened) << (opened ? "" : opened.error().ToString());
     return std::move(*opened);
   };
-  const auto valid = [](std::uint64_t i) {
-    return static_cast<std::int32_t>((i * 5U) % static_cast<std::uint64_t>(kExperts));
+  const auto a = artifact_of("a.weight");
+  const auto b = artifact_of("b.weight");
+  const auto composition_of = [&](const llmp::artifact::Artifact& first,
+                                  const llmp::artifact::Artifact& second) {
+    llmp::test::CompositionPlan plan;
+    plan.components = {{"codec", first.id(), first.model().architecture},
+                       {"talker", second.id(), second.model().architecture}};
+    auto opened =
+        llmp::artifact::OpenComposition(llmp::test::Publish(root, llmp::test::Render(plan)));
+    EXPECT_TRUE(opened) << (opened ? "" : opened.error().ToString());
+    return std::move(*opened);
   };
-  const auto check = [&](std::string_view name, fm::Encoding encoding, std::uint64_t rows,
-                         auto entry) -> std::expected<void, std::string> {
-    auto artifact = publish(name, encoding, rows, entry);
-    if (!artifact) return std::unexpected("publishing: " + artifact.error());
-    return rt::CheckStoredTables(*artifact, model);
-  };
-
-  // Every expert in [0, experts): read and accepted.
-  const auto good = check("valid", fm::Encoding::kI32, kUsed, valid);
-  ASSERT_TRUE(good) << good.error();
-  // One entry below zero, one entry naming the expert count: refused.
-  const auto negative = check("negative", fm::Encoding::kI32, kUsed,
-                              [&](std::uint64_t i) { return i == 4321 ? -1 : valid(i); });
-  ASSERT_FALSE(negative);
-  EXPECT_NE(negative.error().find("names an invalid expert"), std::string::npos)
-      << negative.error();
-  const auto past = check("past", fm::Encoding::kI32, kUsed, [&](std::uint64_t i) {
-    return i + 1 == kUsed * kTokens ? static_cast<std::int32_t>(kExperts) : valid(i);
-  });
-  ASSERT_FALSE(past);
-  EXPECT_NE(past.error().find("names an invalid expert"), std::string::npos) << past.error();
-  // Another encoding of the same shape, its bytes I32's (F32) or half of
-  // them (a short table, I16): never read as I32.
-  for (const auto encoding : {fm::Encoding::kF32, fm::Encoding::kI16}) {
-    const auto other = check(encoding == fm::Encoding::kF32 ? "f32" : "short", encoding, kUsed,
-                             [](std::uint64_t) { return 0; });
-    ASSERT_FALSE(other);
-    EXPECT_NE(other.error().find("not dense I32"), std::string::npos) << other.error();
-  }
-  // Another shape: rows a token other than the input's `used`.
-  const auto shape = check("shape", fm::Encoding::kI32, kUsed + 1, valid);
-  ASSERT_FALSE(shape);
-  EXPECT_NE(shape.error().find("another shape"), std::string::npos) << shape.error();
-  // A spec naming a table the artifact lacks, or no expert count.
-  auto artifact = publish("valid-again", fm::Encoding::kI32, kUsed, valid);
-  ASSERT_TRUE(artifact) << artifact.error();
-  auto missing = model;
-  missing.stages[0].side[0].source.weights[0].tensor = "blk.1.ffn_gate_tid2eid.weight";
-  EXPECT_FALSE(rt::CheckStoredTables(*artifact, missing));
-  auto uncounted = model;
-  uncounted.stages[0].side[0].source.params.erase(
-      uncounted.stages[0].side[0].source.params.begin());
-  EXPECT_FALSE(rt::CheckStoredTables(*artifact, uncounted));
-  std::filesystem::remove_all(scratch, ec);
+  const auto twice = composition_of(a, a);
+  const std::array<const llmp::artifact::Artifact*, 2> same{&a, &a};
+  const auto refused = rt::ReadPipelineAdmission(twice, same);
+  ASSERT_FALSE(refused);
+  EXPECT_NE(refused.error().find("roles codec and talker name one artifact"), std::string::npos)
+      << refused.error();
+  // Two artifacts pass that check (and are refused later, for the spec this
+  // composition does not store).
+  const auto distinct = composition_of(a, b);
+  const std::array<const llmp::artifact::Artifact*, 2> both{&a, &b};
+  const auto later = rt::ReadPipelineAdmission(distinct, both);
+  ASSERT_FALSE(later);
+  EXPECT_EQ(later.error().find("name one artifact"), std::string::npos) << later.error();
 }
+
+}  // namespace

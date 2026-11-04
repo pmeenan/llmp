@@ -3646,6 +3646,73 @@ none). This authenticates existing metadata and retains prior prepared weights
 without another payload pass; it does not newly deep-verify payload bytes
 (D-109).
 
+### Composite pipelines
+
+Decision, embedding, speech and video pipelines share one generic runner,
+`runtime::EnginePipeline` (`runtime/engine_pipeline.h`), and register in
+`Server::Make` from their composition's stored spec kind through thin
+adapters (`EngineDecision`, `EngineEmbedding`, `EngineSpeech`,
+`EngineVideo`) that name only their kind. No family code is in it.
+
+- **The stage graph is stored spec data** (`spec::PipelineStagesOf`,
+  `spec/stored.h`): a `target` stage is a *token stage* (run by an ordinary
+  `Llm` on the pipeline's stream, its slots, prompt chunks, joined waves,
+  paging and fences the LLM's own), every `encoder`, `text_encoder`,
+  `denoiser` and `vae` stage a *typed stage* (a stateless spatial graph on
+  one `StagedExecution`, a second model root of the same stream, so a fence
+  of the stream is acknowledged by both). The one edge into each typed stage
+  is: a typed stage's `reads` of a token stage's tap (`kTap`: a device port,
+  below), a speech talker's generated tokens (`kTokens`: the first typed
+  stage of a speech pipeline with no read), the previous typed stage's export
+  (`kCarry`) or the request's input (`kRequest`: a video pipeline with no
+  token stage). Refused: drafters, typed-stage taps or state reads, a second
+  read, reads of anything but the token stage, the hyper-connection streams,
+  a width mismatch, and a decision or embedding head that reads nothing.
+- **Admission** (`ReadPipelineAdmission`, `runtime/component_admission.h`)
+  requires the token stage to be the target its component artifact stores
+  (but for the composition's name, artifact index and added taps: the LLM
+  that artifact serves is what runs), no artifact under two roles, each
+  typed stage on a component other than the token stage's (one artifact's
+  weights register once; typed stages of one component share one
+  registration), with stateless spatial fragments only, binding only its own
+  tensors, and validated alone against them.
+- **A batch is one geometry.** Requests are owners of the typed graphs (at
+  most `components::kMaxSpatialOwners`, and the token stage's slots); their
+  prompts join in prompt waves and their generations in decode waves, then
+  each typed stage runs once over every owner (`StagedProgram::observe_all`
+  returns each owner's output). An equal row layout keeps the installed
+  graphs and plans and compiles nothing (only the request is replaced);
+  another layout is a geometry replacement, measured as an image's is,
+  whose plans start cold. **Known cost:** the layout is every owner's
+  exact row count, so batches of varied prompt or generation lengths replan
+  the typed stages nearly every time. Row buckets are not used because
+  padded rows are exact only for spatially row-independent stages and the
+  component flag that would say so (`row_local`) describes token rows;
+  a per-layout plan cache needs the staged executor to retain several
+  geometries. Either is owed before a route serves through the runner. Every request's branch is
+  cleared after its token work: a pipeline keeps no conversation.
+- **Device ports** (`engine::HiddenPort`, the I2/I4 port contract). A tap
+  edge's rows land in the first typed stage's *external* ports
+  (`StagedPort::external`): pinned runtime memory the typed executor owns
+  (its owner's, so the runner's coverage check accepts it), F32
+  `[width, rows]` with a row's channels contiguous, written by the token
+  stage's own jobs and read by the typed graph through its token-rows input
+  root (`SpatialBuildOptions::token_rows`, which transposes into the channel
+  layout before the first component). The producer is the engine's hidden
+  export (`EngineHiddenExport`: each request's `Branch::BeginHiddenPrompt`
+  into its port, the hidden sessions joined in prompt waves, the branches
+  cleared after). A tap edge's token stage measures hidden prompt shapes at
+  setup (`ComponentBuildOptions::hidden_prompts`), and Setup refuses one
+  whose hidden rows are not the edge's width. Only post-final-norm taps are
+  admitted: they are the rows the engine exports. Borrowed weight-row reads
+  (a typed stage binding the token stage's tensor) need the spatial
+  compiler's borrowed roles and are refused at admission until they exist.
+- Every kind's route stays refused (`400`) until a P slice qualifies a
+  composition of the kind; the generic runner's tests (a fake-backend
+  end-to-end test, a Qwen2.5 0.5B GPU fixture with a trivial typed table
+  lookup and one whose typed stage reads its hidden rows) are fixtures of the
+  runner, not model claims.
+
 ## Partitioning
 
 Tensor, pipeline and expert parallelism with any number of splits, mixed

@@ -26,7 +26,8 @@ std::optional<std::uint64_t> SpatialElements(SpatialShape shape) {
 }
 namespace {
 
-constexpr std::size_t kComponents = spec::kMaxComponents, kOwners = 16, kTensors = 1024;
+constexpr std::size_t kComponents = spec::kMaxComponents, kOwners = kMaxSpatialOwners,
+                      kTensors = 1024;
 constexpr std::size_t kParameterChars = 64;
 static_assert(kComponents <= std::numeric_limits<std::uint16_t>::max());
 
@@ -325,6 +326,11 @@ std::expected<std::uint64_t, std::string> MetadataBound(
   if (spec.pipeline != spec::PipelineKind::kImage || spec.stages.size() != 1 ||
       tensors.size() > 16 || owners.empty() || owners.size() > kOwners)
     return std::unexpected("spatial compilation needs one image stage and 1..16 owners");
+  if (options.token_rows)
+    for (const auto& owner : owners)
+      if (owner.shape.width != 1 || owner.shape.images != 1 ||
+          options.input_encoding != format::Encoding::kF32)
+        return std::unexpected("token rows enter as F32 [channels, rows] of one image");
   const auto& stage = spec.stages.front();
   if (!stage.scalar_bindings.empty())
     return std::unexpected("spatial compilation requires resolved stage scalar bindings");
@@ -728,8 +734,9 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
     return std::unexpected("spatial graph/reference buffers were not funded");
   std::size_t primitive_count = 0;
   for (const auto* instance : chain) primitive_count += MaxSpatialNodes(*instance->def);
-  const auto max_nodes =
-      owners.size() * (primitive_count + 1) + options.inputs.size() + roles.size();
+  // Token rows add their transpose and reshape an owner.
+  const auto max_nodes = owners.size() * (primitive_count + (options.token_rows ? 4 : 1)) +
+                         options.inputs.size() + roles.size();
   ir::Builder builder(max_nodes);
   std::vector<StepWeight> weights;
   std::vector<std::uint64_t> parameters{0x5350415449414cULL, 2, owners.size(), chain.size()};
@@ -783,7 +790,16 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
     const auto& owner = owners[i];
     builder.SetOwner(owner.owner);
     auto shape = owner.shape;
-    auto input = builder.Input(Format(shape, options.input_encoding));
+    ir::TensorId input;
+    if (options.token_rows) {
+      // F32 [channels, rows] (a row's channels contiguous) to the channel
+      // layout WHCN {1, rows, channels, 1} (a channel's rows contiguous).
+      const auto rows = builder.Input(Format({shape.channels, shape.height, 1, 1}));
+      input = builder.Reshape(builder.Cont(builder.Permute(rows, {1, 0, 2, 3})),
+                              ir::ShapeOf({1, shape.height, shape.channels, 1}));
+    } else {
+      input = builder.Input(Format(shape, options.input_encoding));
+    }
     std::vector<SpatialValue> produced{{input, shape}}, ports;
     input_ports.push_back(owner);
     for (const auto& port : options.inputs)
@@ -836,6 +852,7 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
       }
     }
   }
+  if (options.token_rows) parameters.push_back(0x544f4b454e524f57ULL);  // "TOKENROW"
   auto graph = std::move(builder).Finish();
   if (!graph) return std::unexpected(graph.error().detail);
   if (options.sink_layouts) {

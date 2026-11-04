@@ -435,6 +435,17 @@ if(LLMP_CUDA)
   llmp_gpu_gtest(dense_decoder_serving_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
+  # A composite pipeline on the server (runtime/engine_pipeline.h): the
+  # published Qwen2.5 0.5B FP16 artifact as a speech-shaped composition's
+  # token stage and a trivial typed table lookup (the generic runner's
+  # fixture, not a model claim), batched and swapped with the plain LLM.
+  add_executable(pipeline_serving_gpu_test pipeline_serving_gpu_test.cc)
+  target_link_libraries(pipeline_serving_gpu_test PRIVATE llmp_runtime_serving
+                                                          llmp_test_v1_frozen
+                                                          llmp_test_artifact_writer)
+  llmp_gpu_gtest(pipeline_serving_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
+                               "LLMP_TEST_DATA=${tokenizer_data}")
   # Gemma 4 with its assistant as the drafter: published v1 artifacts against
   # the frozen digests (tests/support/v1_frozen.h).
   add_executable(gemma_assistant_v1_gpu_test gemma_assistant_v1_gpu_test.cc)
@@ -731,6 +742,17 @@ add_executable(engine_image_test engine_image_test.cc)
 target_link_libraries(engine_image_test PRIVATE llmp_runtime_llm llmp_fake_device_backend
                                                 llmp_test_artifact_writer)
 llmp_gtest(engine_image_test TEST_PREFIX unit.fake. PROPERTIES LABELS unit
+             ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+
+# The composite pipeline runner (runtime/engine_pipeline.h): a real Llm token
+# stage and StagedExecution typed stage on the fake device, joined batches,
+# the tap edge's consumer half and the lifecycle as one model.
+add_executable(engine_pipeline_test engine_pipeline_test.cc)
+target_link_libraries(engine_pipeline_test PRIVATE llmp_runtime_llm llmp_engine_core
+                                                   llmp_fake_step_source llmp_fake_device_backend
+                                                   llmp_test_artifact_writer llmp_ggml_tensors
+                                                   llmp_platform)
+llmp_gtest(engine_pipeline_test TEST_PREFIX unit.fake. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
 add_executable(engine_llm_test engine_llm_test.cc)

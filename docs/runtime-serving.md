@@ -850,10 +850,14 @@ open-file limit (D-102) stays as it is, for the chat route's connections.
 
 M3.6 replaces each family's serving class with one adapter per pipeline
 kind over the shared runner (D-107; [engine.md](engine.md#the-serving-adapter)):
-`Llm` (`runtime/serving.h`) for LLMs and `EngineImage`
-(`runtime/engine_image.h`) for image pipelines. `Server::Make` picks one by
-the pipeline kind of the model's spec (its settings', from the stored
-spec; a composition's, the image pipeline) for an architecture whose
+`Llm` (`runtime/serving.h`) for LLMs, `EngineImage`
+(`runtime/engine_image.h`) for image pipelines, and the composite pipeline
+runner `EnginePipeline` (`runtime/engine_pipeline.h`) with its thin
+decision, embedding, speech and video adapters
+([engine-components.md](engine-components.md#composite-pipelines)).
+`Server::Make` picks one by the pipeline kind of the model's spec (its
+settings', from the stored spec; a composition's, its stored spec's kind,
+the image pipeline when it stores none) for an architecture whose
 mapping carries a serving recipe (`spec::ServingRecipe`, D-118), and names
 no architecture: what differs between families is the recipe's data
 (default prompt chunks and the context above which they shrink, owner
@@ -899,8 +903,13 @@ are served on the shared engine through `Llm` (`runtime/serving.h`) and
 `EngineImage` (`runtime/engine_image.h`). All legacy per-family serving classes,
 runners, plans and graph builders have been deleted.
 `src/runtime/serving.cc` (`Server::Make`) builds all LLM and drafter sessions
-through `ComponentLlmBuild` (`src/runtime/component_build.h`) onto `Llm`
-and image compositions onto `EngineImage`, gated by `src/runtime/component_admission.h`
+through `ComponentLlmBuild` (`src/runtime/component_build.h`) onto `Llm`,
+image compositions onto `EngineImage`, and composite pipelines (decision,
+embedding, speech, video) through `ComponentPipelineBuild`
+(`src/runtime/component_build_pipeline.h`: `ReadPipelineAdmission`, the token
+stage as the `Llm` its component artifact serves, the typed stages over the
+device backend) onto their `EnginePipeline` adapter, whose routes still
+refuse (`400`) until a composition of the kind is qualified, gated by `src/runtime/component_admission.h`
 (validating every stored v1 `spec.json`, tensor formats, component catalog,
 fold receipts and mapping recipes directly under D-119). Historical LLM
 approvals are retained only when their complete source and execution contracts
