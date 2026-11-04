@@ -1462,16 +1462,36 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
     }
     return Error(metadata_payment.error());
   }
+  // Hidden prompts' port writes (PrefillOrchestrator::Writes: at most one
+  // per selected span, or one), paid before they are made.
+  std::size_t hidden_writes = 0;
+  for (const auto& unit : prepared)
+    if (unit.session && unit.session->hidden())
+      hidden_writes += std::max<std::size_t>(1, unit.session->select_.size());
+  auto writes_payment = node_ref_.PrepayHost(hidden_writes * sizeof(en::HiddenWrite) + 64);
+  if (!writes_payment) {
+    for (auto& unit : prepared) {
+      if (unit.branch) MarkCapacityRefused(*unit.branch, true);
+      unit.capacity_refused = true;
+      unit.result = Error(writes_payment.error());
+    }
+    return Error(writes_payment.error());
+  }
+  std::vector<en::HiddenWrite> writes;
+  writes.reserve(hidden_writes);
   // Declared after its payment: all temporary capacity dies before refund.
   std::vector<en::PrefillUnit> units;
   std::vector<std::size_t> of;
+  std::vector<en::PrefillOrchestrator::Publication> published;
   units.reserve(prepared.size());
   of.reserve(prepared.size());
+  published.reserve(prepared.size());
   for (std::size_t i = 0; i < prepared.size(); ++i) {
     auto& unit = prepared[i];
     unit.capacity_refused = false;
     if (unit.branch) MarkCapacityRefused(*unit.branch, false);
     const bool scoring = unit.session && unit.session->scoring();
+    const bool hidden = unit.session && unit.session->hidden();
     if (unit.branch == nullptr || &unit.branch->model() != this || unit.rows == 0 ||
         unit.all.size() != std::size_t{unit.past} + unit.rows) {
       unit.result = Error(std::format("{} needs its own nonempty prompt chunks", name_));
@@ -1507,11 +1527,13 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
                                                 : pl::Phase::kPrefill,
                      .past = unit.past,
                      .rows = unit.rows,
-                     .outputs = scoring ? unit.rows : (unit.want_head ? 1U : 0U),
+                     .outputs = scoring || hidden ? (unit.want_head ? unit.rows : 0U)
+                                                  : (unit.want_head ? 1U : 0U),
                      .want_head = unit.want_head,
                      .greedy = unit.chosen != nullptr,
                      .row_invariant = false,
-                     .alone = false},
+                     .alone = false,
+                     .hidden = hidden && unit.want_head},
          .work = {.tokens = unit.all.subspan(unit.past, unit.rows),
                   .bytes = {},
                   .feature = {},
@@ -1526,9 +1548,25 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
          .verify_greedy = device_verify_ && unit.session &&
                           !unit.session->continuation_sampling().value_or(true) &&
                           DeviceChooses(*unit.branch),
-         .all_outputs = scoring,
+         .all_outputs = scoring || hidden,
          .generation_expected = unit.session && unit.session->has_continuation(),
-         .sampling = unit.session && unit.session->continuation_sampling().value_or(false)});
+         .sampling = unit.session && unit.session->continuation_sampling().value_or(false),
+         .hidden = hidden});
+    // A hidden chunk's rows to its port: its selected prompt rows, packed.
+    published.push_back({});
+    if (hidden) {
+      const auto& session = *unit.session;
+      const en::PromptWork prompt{.tokens = session.tokens_,
+                                  .all_outputs = true,
+                                  .hidden = true,
+                                  .select = session.select_,
+                                  .port = session.port_};
+      const std::size_t first = writes.size();
+      published.back() =
+          en::PrefillOrchestrator::Writes(prompt, unit.past, units.back().current, writes);
+      units.back().work.port = session.port_;
+      units.back().work.writes = std::span(writes).subspan(first);
+    }
     of.push_back(i);
   }
   std::vector<en::PrefillPeer> peers;
@@ -1620,6 +1658,21 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
       } else {
         ResetDrafters(slot);
       }
+    }
+    if (unit.session && unit.session->hidden()) {
+      // Its rows are in its port (and the host outputs); no head row.
+      const auto outputs = units[j].current.outputs;
+      if (unit.want_head &&
+          (outputs == 0 || outcome.outputs.empty() ||
+           outcome.outputs.size() % (std::size_t{outputs} * sizeof(float)) != 0)) {
+        unit.result = Error("a hidden chunk returned no complete final-norm rows");
+        unit.branch->needs_clear_ = true;
+        continue;
+      }
+      unit.session->published_ += published[j].rows;
+      if (unit.logits) unit.logits->clear();
+      unit.result = {};
+      continue;
     }
     if (unit.chosen) {
       std::int32_t token = 0;

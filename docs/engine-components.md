@@ -3537,6 +3537,18 @@ Shared blocks (attention variants, norms, GLUs, convolutions, rotations)
 are the same components the LLMs use. Qwen-Image moves onto them after the
 LLM families; decision models, embeddings and speech arrive as specs.
 
+**The token-to-typed port contract** (I2/I4, 2026-11-04). A token stage
+publishes final-norm rows to a typed stage through a hidden prompt
+(`Llm::Branch::BeginHiddenPrompt`; [engine.md](engine.md#hidden-steps-and-device-ports)):
+rows F32 `[width, rows]`, packed in prompt order, copied inside the token
+step's job into a `HiddenPort` the consumer reserves exactly (published rows
+× width × 4 bytes, its own resident runtime or live-state memory), valid
+once that job completed. The typed stage reads them on its primary input;
+the composite runner validates typed stages itself. Reading the token
+stage's output-head rows (Clef's option tokens) as a borrowed read-only
+weight, through `GetRows` in the tensor's source encoding (D-108), is the
+intended design and is refused at admission until it is built.
+
 ### Image pipelines
 
 An image pipeline's graphs depend on each request's geometry. Flow and VAE

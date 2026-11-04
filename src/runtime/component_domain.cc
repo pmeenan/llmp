@@ -32,7 +32,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     std::span<const model::StateLayoutDerived> layouts, std::span<const model::Batching> batching,
     std::uint32_t owners, std::uint32_t read_align, const engine::DecodingMode& mode,
     const engine::NumericalDomain* explicit_domain,
-    std::span<const planner::StepShape> diagnostic_shapes, bool device_tokens) {
+    std::span<const planner::StepShape> diagnostic_shapes, bool device_tokens,
+    bool hidden_prompts) {
   if (layouts.empty() || layouts.size() != batching.size() || owners == 0 ||
       owners > engine::kMaxRequestSlots || read_align == 0 || read_align % 256 != 0)
     return Error("setup measurement needs the actual stage and owner capacities");
@@ -68,8 +69,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   std::vector<planner::StepShape> shapes;
   shapes.reserve(capacity);
   const auto add = [&](std::uint16_t stage, planner::Phase phase, std::uint32_t wanted_owners,
-                       std::uint32_t rows, std::uint32_t outputs,
-                       bool greedy) -> std::expected<void, std::string> {
+                       std::uint32_t rows, std::uint32_t outputs, bool greedy,
+                       bool hidden = false) -> std::expected<void, std::string> {
     const auto& state = layouts[stage];
     const auto& caps = batching[stage];
     if (rows == 0 || rows > state.max_rows ||
@@ -96,7 +97,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
                       .rows = rows,
                       .outputs = outputs,
                       .want_head = outputs != 0,
-                      .greedy = greedy});
+                      .greedy = greedy,
+                      .hidden = hidden});
     auto composed = composer->Compose(work);
     if (!composed.refused.empty()) return Error(composed.refused.front().second);
     for (auto& step : composed.steps) {
@@ -120,6 +122,11 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
       if (greedy && !device_tokens) continue;
       if (width == 1 || batching.front().join_prefill)
         if (auto result = add(0, planner::Phase::kPrefill, width, chunk, 1, greedy); !result)
+          return Error(result.error());
+      // A hidden prompt's chunk publishes every row's final norm (I2).
+      if (hidden_prompts && !greedy && (width == 1 || batching.front().join_prefill))
+        if (auto result = add(0, planner::Phase::kPrefill, width, chunk, chunk, false, true);
+            !result)
           return Error(result.error());
       if (auto result = add(0, planner::Phase::kDecode, width, 1, 1, greedy); !result)
         return Error(result.error());

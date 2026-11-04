@@ -3750,8 +3750,8 @@ struct Environment {
       ASSERT_EQ(a.bytes, kW * sizeof(float));
       ASSERT_EQ(a.segment, i);
       ASSERT_EQ(a.segment, m.segment);
-      ASSERT_FALSE(a.features);
-      ASSERT_EQ(a.features, m.features);
+      ASSERT_FALSE(a.features());
+      ASSERT_EQ(a.kind, m.kind);
       ASSERT_TRUE(same_place(a.device_address, m.device_address, a.bytes));
       if (i == 0) first_output = a.device_address;
       ASSERT_EQ(a.device_address, first_output + i * kW * sizeof(float));

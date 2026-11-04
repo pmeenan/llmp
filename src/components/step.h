@@ -142,7 +142,10 @@ std::expected<void, std::string> VisitWeightBindings(
 // after it, the final norm and the head run at the step's output rows
 // rather than its rows. BuildStep and the planner's traffic model both
 // take it from here.
-std::optional<std::pair<std::size_t, std::size_t>> NarrowPoint(const StageInstances& instances);
+// A hidden step's (planner::Segment::hidden) head is the final norm alone,
+// so only it need be row local.
+std::optional<std::pair<std::size_t, std::size_t>> NarrowPoint(const StageInstances& instances,
+                                                               bool hidden = false);
 
 // The spec checked against the catalog and the tensors bound to each
 // stage (`tensors[stage artifact]`, a list per bound artifact): spec::
@@ -573,6 +576,11 @@ struct StepGraph {
   ir::TensorId logits{};    // F32 [vocab, outputs], when the step has outputs
   ir::TensorId greedy{};    // I32 [outputs], when every segment is greedy
   ir::TensorId features{};  // F32 [feature width, outputs]: a drafter head's next feature
+  // F32 [1, outputs]: a block drafter's per-row confidence (host only).
+  ir::TensorId confidence{};
+  // F32 [final norm width, outputs]: a hidden step's final-norm rows
+  // (planner::Segment::hidden), in segment order; the head is not run.
+  ir::TensorId hidden{};
   // A verify's saves for its commit (outputs of the step).
   std::vector<CommitSave> saves{};
   std::vector<ir::TensorId> owner_products{};

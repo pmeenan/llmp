@@ -1,0 +1,55 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "Clef-Flash-Q4_K_M.gguf",
+     "sha256": "fd3e90605e8103307dca37cb5a8cdb036267e2fe3cb2d908d80a8ceb9ec0638c",
+     "size": 6486448288
+    }
+   ],
+   "repo": "ggml-org/Clef-Flash-GGUF",
+   "revision": "4a192915ef971886004b5b13294f2b4c7a7fc39d"
+  }
+ ],
+ "command": "tools/reference/qwen35_hidden_golden.sh gguf OUT",
+ "date": "2026-11-04T12:29:39Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/qwen35_hidden_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "inputs": {
+  "binary_sha256": "f2d19b2e1421f1ab5dcd6c4af871a57a932f5e3ad4af27283159fc0584166381",
+  "ids": "the hf golden's ids (same documents)",
+  "llamacpp_hidden_sha256": "04756c509e130a5cd7ffd8eaa9478f16e094b8a0828ec1b1987b62e8eb49e858",
+  "settings": {
+   "fa_off": {
+    "flash_attn": "off",
+    "n_batch": 2048,
+    "n_ctx": 1280,
+    "n_embd": 4096,
+    "n_gpu_layers": -1,
+    "n_ubatch": 1100,
+    "outputs": "every position",
+    "tensor": "result_norm"
+   },
+   "fa_on": {
+    "flash_attn": "on",
+    "n_batch": 2048,
+    "n_ctx": 1280,
+    "n_embd": 4096,
+    "n_gpu_layers": -1,
+    "n_ubatch": 1100,
+    "outputs": "every position",
+    "tensor": "result_norm"
+   }
+  }
+ },
+ "outputs": {
+  "qwen35_hidden_gguf.safetensors": {
+   "bytes": 5089676,
+   "sha256": "bb7d6901956ebc839a430109e78ffc37143932a3f5589058b29a884696565410"
+  }
+ },
+ "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+}

@@ -324,16 +324,17 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadGraphMatchesSameAuthorFormulaOnRe
                                 .stages = layouts,
                                 .artifacts = artifacts};
 
-  // Build draft step of 8 rows and verify that step.features is emitted with shape [1, 8].
+  // Build draft step of 8 rows: its confidence ([1, 8]) leaves as step.confidence, not features.
   const auto block = co::BuildStep(
       *composed, 1,
       {.stage = 1, .phase = pl::Phase::kDraft, .segments = {Seg(0, 8, 819, 256, 8, true)}},
       d_bindings);
   ASSERT_TRUE(block.has_value()) << block.error();
   EXPECT_TRUE(block->greedy.valid());
-  EXPECT_TRUE(block->features.valid());
-  EXPECT_EQ(block->graph.tensor(block->features).shape().ne[0], 1U);
-  EXPECT_EQ(block->graph.tensor(block->features).shape().ne[1], 8U);
+  EXPECT_TRUE(block->confidence.valid());
+  EXPECT_FALSE(block->features.valid());
+  EXPECT_EQ(block->graph.tensor(block->confidence).shape().ne[0], 1U);
+  EXPECT_EQ(block->graph.tensor(block->confidence).shape().ne[1], 8U);
 
   const auto target_id = llmp::test_support::V1IdNamed("deepseek");
   const auto drafter_id = llmp::test_support::V1IdNamed("dspark");
@@ -520,7 +521,7 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadGraphMatchesSameAuthorFormulaOnRe
     auto ref_ok = head_inst->def->reference(ref_io);
     ASSERT_TRUE(ref_ok.has_value()) << ref_ok.error();
 
-    auto ir_features = head_exec->Values(head_graph->step.features);
+    auto ir_features = head_exec->Values(head_graph->step.confidence);
     auto ir_greedy = head_exec->Ints(head_graph->step.greedy);
     ASSERT_TRUE(ir_features.has_value());
     ASSERT_TRUE(ir_greedy.has_value());

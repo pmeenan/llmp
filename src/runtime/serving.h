@@ -79,6 +79,7 @@
 #include "engine/live_state.h"
 #include "engine/model_runner.h"
 #include "engine/paged_node.h"
+#include "engine/prefill.h"
 #include "engine/runner_owner.h"
 #include "engine/wave_composer.h"
 #include "execution/acceptance_profile.h"
@@ -592,6 +593,18 @@ class Llm final : public Served {
     std::expected<std::unique_ptr<PromptSession>, std::string> BeginScoringPrompt(
         std::span<const std::int32_t> tokens,
         std::function<bool(std::int32_t, std::span<const float>)> on_row, bool resume = false) &;
+    // A hidden prompt (slice I2; engine/prefill.h PromptWork::hidden): a
+    // prefill-only program from an empty history whose chunks publish the
+    // final norm's rows, F32 [width, rows] packed in prompt order, into
+    // `port` (the consumer's resident device memory, its owner's) inside
+    // each chunk's job: every row without `select`, else exactly the
+    // selected prompt rows (sorted, disjoint, nonempty spans). The port holds
+    // the rows once the session completed without error. It joins
+    // RunPromptWave with other hidden sessions only, generates nothing, and
+    // leaves state the caller discards (Branch::Clear) after Finish.
+    std::expected<std::unique_ptr<PromptSession>, std::string> BeginHiddenPrompt(
+        std::span<const std::int32_t> tokens, std::span<const engine::RowSpan> select,
+        engine::HiddenPort port) &;
     std::size_t turn_checkpoints() const { return turn_checkpoints_.size(); }
     // Retained padded files plus the disk capacity reserved by a capture
     // under way (not a residency lease); held until publication or failure.
@@ -1084,6 +1097,10 @@ class Llm final : public Served {
     // Its reuse settled: its first unit ran.
     bool started() const;
     bool scoring() const { return scoring_; }
+    // A hidden prompt's (Branch::BeginHiddenPrompt): whether it is one, and
+    // the rows its completed chunks published to its port so far.
+    bool hidden() const { return hidden_; }
+    std::uint64_t published_rows() const { return published_; }
     // Plain chunks only, with the same publication mode. Reuse, checkpoints
     // and scoring keep independent completed-session boundaries.
     bool CanJoin(const PromptSession& peer) const;
@@ -1137,6 +1154,11 @@ class Llm final : public Served {
     const bool resume_;
     const bool scoring_;
     const std::function<bool(std::int32_t, std::span<const float>)> on_row_;
+    // A hidden prompt's selection (prompt rows), port and published rows.
+    bool hidden_ = false;
+    std::vector<engine::RowSpan> select_{};
+    engine::HiddenPort port_{};
+    std::uint64_t published_ = 0;
     std::vector<float> last_;
     std::optional<std::int32_t> chosen_;
     bool device_first_ = false;

@@ -182,6 +182,20 @@ struct InputSlot {
   bool invariant = false;
 };
 
+// What an output slot holds, which decides where the engine sends it
+// beyond the host (every slot is copied to the host).
+enum class OutputKind : std::uint8_t {
+  kHead,  // the head's logits or device-chosen tokens (a spatial result too)
+  // A drafter head's next features (its segment's rows, F32 [width, rows],
+  // after its logits): what the engine carries to the slot's next pass.
+  kFeatures,
+  // A block drafter's per-row confidence (F32 [1, rows]): host only.
+  kConfidence,
+  // A hidden step's final-norm rows (F32 [width, outputs]): the host, and
+  // the consumer's device port (engine/model_runner.h HiddenPort).
+  kHidden,
+};
+
 // An output the step returns: copied to the host after the run, each
 // segment's to its owner alone (independent outputs), a joined one whole.
 struct OutputSlot {
@@ -189,9 +203,8 @@ struct OutputSlot {
   std::uint64_t bytes = 0;
   ir::TensorId tensor{};
   std::uint8_t segment = ir::kJoinedSegment;
-  // A drafter head's next features (its segment's rows, F32 [width, rows],
-  // after its logits): what the engine carries to the slot's next pass.
-  bool features = false;
+  OutputKind kind = OutputKind::kHead;
+  bool features() const { return kind == OutputKind::kFeatures; }
 };
 
 // A range the program reads or writes, by role: a weight, a request's

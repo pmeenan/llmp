@@ -757,6 +757,43 @@ What the shared pieces reproduce of each family (completed in M3.6):
 | DeepSeek V4 | Total wave rows ≤ 16 (`max_step_rows`), joined row-local work with per-owner state (`planner/owner_products.h`), scalar prefill (`join_prefill` false), two futures and prepare ahead, state-only cuts; joined drafts and verifies (decoding modes); float products over groups of whole owners fitting 8 columns and `SetVecQOneToken` for one-row waves (planner, from the shape); HCA per-position patch (`Position`, uncapturable `PlanKey::capturable = false`) | — |
 | Qwen2, Llama, Mistral | Generic pre-norm dense decoder (`embedding.token`, `attention.dense` with GQA, RoPE / `rope_freqs` / YaRN, `ffn.glu` (`silu`), `norm.rms`, `head.linear` tied or untied) across GGUF, plain (unquantized) safetensors and EXL3 (`spec/mappings/dense.h`), served via `kDefaultServingRecipe` | Served and verified only for Llama 3.2 1B (GGUF) and Qwen2.5 0.5B (GGUF FP16, EXL3); Mistral and the safetensors/EXL3 forms of Llama are synthetic-source tested only. HF-quantized safetensors (AWQ, GPTQ, compressed-tensors, ModelOpt, MLX) have no import path for these families. Qwen2 serves single-owner (`max_decode_rows 1`, `owners_alone`) |
 
+### Hidden steps and device ports
+
+A *hidden* step (slice I2; `execution::Segment::hidden`) is a token stage's
+prefill-only program whose head is its final norm: `components::BuildStep`
+runs the stage to the final norm (narrowed at the stage's narrow point when
+the final norm is row local) and returns its rows, F32 `[width, outputs]`
+in segment order, as `StepGraph::hidden`, without the output head, its
+weights or a vocabulary-sized workspace. A step's owners are all hidden or
+none are; the wave composer joins hidden work only with hidden work, of
+any ragged rows. The lowering returns each owner's rows as an
+`OutputSlot` of kind `kHidden` (`kernels/common/step_program.h`
+`OutputKind`: `kHead`, `kFeatures`, `kConfidence`, `kHidden`), copied to the
+host like any output and, when the segment's work names a `HiddenPort`
+(`engine/model_runner.h`: a consumer's device range and its owner), into
+that port by device copies queued with the carries inside the step's own
+job, so the job's completion proves the port holds them. The runner checks
+that the port is the owner's reserved live-state, runtime or communication
+memory (`PagedNode::Covered`; never the shared workspace) and every copy's
+bounds; it never reserves or frees the port. `PrefillOrchestrator` takes a
+hidden prompt (`PromptWork::hidden`): every row (`all_outputs`), the last,
+or selected spans (`select`, Clef's question and option spans), packing the
+published rows in prompt order from `port_row`; a chunk holding no
+selected row is a state-only cut. The runtime's entry is
+`Llm::Branch::BeginHiddenPrompt(tokens, select, port)`: a fresh prompt
+session that joins `Llm::RunPromptWave` with other hidden sessions only,
+generates nothing and whose state the caller discards (`Branch::Clear`)
+after `Finish`; `ComponentSetupShapes(..., hidden_prompts)` measures its
+chunk shapes. A drafter's post-final-norm tap and a hidden export are the
+same rows. The port contract with the stage that reads them is in
+[engine-components.md](engine-components.md#other-pipelines). Checked on
+the Clef-Flash backbone against transformers and llama.cpp
+([report](experiments/m35-i2-hidden-export/README.md)).
+
+The same change gives a block drafter's per-row confidence its own kind
+(`kConfidence`, `StepGraph::confidence`): it once left the step as the
+drafter's next features and was copied into the drafter's carry each pass.
+
 ## The serving adapter
 
 The concrete `Llm final : Served` (`runtime/serving.h`) owns both its

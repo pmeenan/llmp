@@ -167,7 +167,7 @@ TEST(CorpusScore, GuardedLowerRejectsTypedNarrowedAndMisownedHeadsBeforeExecutio
             program->slots[1].segment = 0;
             break;
           case 3:
-            program->slots[1].features = true;
+            program->slots[1].kind = llmp::kernels::OutputKind::kFeatures;
             break;
           case 4:
             program->slots[1].tensor = ir::TensorId{1};

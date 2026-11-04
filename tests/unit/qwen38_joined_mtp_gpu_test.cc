@@ -379,7 +379,7 @@ en::Status SetUp(Lifetime& life) {
     if (shape.phase == pl::Phase::kCommit) return {};
     std::array<bool, 2> seen{};
     for (const auto& output : program.outputs()) {
-      if (output.features) continue;
+      if (output.features()) continue;
       if (output.segment >= shape.segments.size() || seen[output.segment])
         return std::unexpected("duplicate or foreign head owner");
       const auto& own = shape.segments[output.segment];

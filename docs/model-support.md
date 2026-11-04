@@ -1701,7 +1701,7 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   `joint_schema_model.py` `JointSchemaHead` in float64 within the declared 1e-4
   (`ClefPipelineTest.RealCheckpointMatchesUpstreamJointSchemaHead`; expected values from
   `tools/reference/clef_head_golden.py` in `nvcr.io/nvidia/pytorch:26.07-py3`,
-  `experiments/m35-clef-decision-head-and-execution/golden/clef_head_golden.json`, loaded with its provenance through `tests/support/golden.h`). Backbone hidden states from the engine, the head as
+  `experiments/m35-clef-decision-head-and-execution/golden/clef_head_golden.json`, loaded with its provenance through `tests/support/golden.h`). Clef-Flash's backbone hidden states come from the engine's hidden prompts (slice I2: BF16 and the `clef` Q4_K_M GGUF imported as the backbone; solo rows match transformers float32 and llama.cpp's `result_norm`, batched rows within twice the references' own batched spread (v2 bounds; v1's per-row maximum was mis-derived), [report](experiments/m35-i2-hidden-export/README.md)); the head as
   a component and the decision adapter are open
   ([clef report](experiments/m35-clef-decision-head-and-execution/README.md),
   [Jev API report](experiments/m35-jev-systemone-api/README.md)).

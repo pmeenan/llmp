@@ -1645,6 +1645,18 @@ if(LLMP_CUDA)
                                                                  llmp_test_v1_frozen)
   llmp_gpu_gtest(component_runner_qwen38_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+
+  # I2: the engine's hidden-state export on the real Clef-Flash backbone
+  # (BF16 and Q4_K_M v1 artifacts) against transformers and llama.cpp
+  # (goldens docs/experiments/m35-i2-hidden-export{,-gguf}/golden, generator
+  # tools/reference/qwen35_hidden_golden.py, through support/golden.h).
+  add_executable(hidden_export_gpu_test hidden_export_gpu_test.cc)
+  target_link_libraries(hidden_export_gpu_test PRIVATE llmp_engine llmp_ggml_kernels llmp_runtime
+                                                       llmp_runner_kernels llmp_components
+                                                       llmp_spec llmp_artifact llmp_json
+                                                       llmp_test_golden llmp_test_v1_frozen)
+  llmp_gpu_gtest(hidden_export_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 endif()
 
 # The general GGUF header parser (base/gguf.h) and the importer's container

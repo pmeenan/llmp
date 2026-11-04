@@ -104,6 +104,17 @@ Llm::PromptSession::PromptSession(Llm& model, Branch& branch, std::uint32_t stab
       scoring_(scoring),
       on_row_(std::move(on_row)) {}
 
+namespace {
+// Whether a hidden prompt's chunk [at, at + rows) publishes rows: every
+// chunk without a selection, else one holding a selected row.
+bool HiddenHead(std::span<const engine::RowSpan> select, std::uint32_t at, std::uint32_t rows) {
+  return select.empty() || std::ranges::any_of(select, [&](const engine::RowSpan& s) {
+           return std::uint64_t{s.first} < std::uint64_t{at} + rows &&
+                  std::uint64_t{s.first} + s.rows > at;
+         });
+}
+}  // namespace
+
 Llm::PromptSession::~PromptSession() {
   base::Check(finished_, "an unfinished prompt session was destroyed");
 }
@@ -139,9 +150,9 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::BeginPrompt
 
 void Llm::PromptSession::SetGenerationOutput(const GenerateOptions& options) {
   base::Check(!started(), "the prompt output contract changes only before work");
-  device_first_ = !resume_ && !scoring_ && model_.device_greedy_ && !model_.PaddedHead() &&
-                  options.max_tokens != 0 && !options.keep_logits && !options.on_logits &&
-                  !options.tool_sampling &&
+  device_first_ = !resume_ && !scoring_ && !hidden_ && model_.device_greedy_ &&
+                  !model_.PaddedHead() && options.max_tokens != 0 && !options.keep_logits &&
+                  !options.on_logits && !options.tool_sampling &&
                   !(options.sampling && options.sampling->temperature > 0);
 }
 
@@ -149,6 +160,7 @@ std::expected<std::unique_ptr<Llm::GenerationSession>, std::string>
 Llm::PromptSession::BeginGeneration(const GenerateOptions& options, Generation& out) {
   if (!done() || run_.stopped || !ran_)
     return Error("generation needs a successfully completed prompt");
+  if (hidden_) return Error("a hidden prompt generates nothing");
   // Capture only under this session's live branch ownership. Finish discards
   // the publication, so it can never outlive a later prompt or state mutation.
   const auto chosen = chosen_;
@@ -179,7 +191,8 @@ std::expected<Llm::PromptSession::Unit, std::string> Llm::PromptSession::NextUni
     unit.rows =
         PrefillRows(end - at, scoring_ ? model_.ScoreChunkRowsFor(branch_) : model_.max_rows_);
     if (unit.rows == 0) return Error("the model has no admitted scoring row capacity");
-    unit.want_head = scoring_ || at + unit.rows == tokens_.size();
+    unit.want_head =
+        hidden_ ? HiddenHead(select_, at, unit.rows) : scoring_ || at + unit.rows == tokens_.size();
   }
   return unit;
 }
@@ -233,7 +246,8 @@ Status Llm::PromptSession::Fail(std::string error) {
 }
 
 bool Llm::PromptSession::CanJoin(const PromptSession& peer) const {
-  if (&model_ != &peer.model_ || this == &peer || scoring_ || peer.scoring_ || model_.speculate_)
+  if (&model_ != &peer.model_ || this == &peer || scoring_ || peer.scoring_ || model_.speculate_ ||
+      hidden_ != peer.hidden_)
     return false;
   const auto a = NextUnit(), b = peer.NextUnit();
   return a && b && a->phase == Phase::kChunk && b->phase == Phase::kChunk &&
@@ -253,7 +267,8 @@ std::optional<std::size_t> Llm::PromptSession::SelectForWave(
     return chosen;
   for (std::size_t i = 0; i < sessions.size(); ++i) {
     const auto* peer = sessions[i];
-    if (peer == nullptr || peer == &anchor || &peer->model_ != &anchor.model_ || peer->scoring_)
+    if (peer == nullptr || peer == &anchor || &peer->model_ != &anchor.model_ || peer->scoring_ ||
+        peer->hidden_ != anchor.hidden_)
       continue;
     const auto next = peer->NextUnit();
     if (!next || (next->phase != Phase::kReuse && next->phase != Phase::kCheckpoint)) continue;
@@ -289,10 +304,12 @@ PrefillHint Llm::PromptSession::NextPrefillHint(std::uint32_t current_end) const
   if (scoring_) return hint;  // Paid scoring batches admit their next capacity on demand.
   if (current_end < boundary) {
     hint.rows = scoring_ ? 1U : PrefillRows(boundary - current_end, model_.max_rows_);
-    hint.want_head = scoring_ || current_end + hint.rows == tokens_.size();
+    hint.want_head = hidden_ ? HiddenHead(select_, current_end, hint.rows)
+                             : scoring_ || current_end + hint.rows == tokens_.size();
     if (const auto after = current_end + hint.rows; after < boundary) {
       hint.after_rows = scoring_ ? 1U : PrefillRows(boundary - after, model_.max_rows_);
-      hint.after_want_head = scoring_ || after + hint.after_rows == tokens_.size();
+      hint.after_want_head = hidden_ ? HiddenHead(select_, after, hint.after_rows)
+                                     : scoring_ || after + hint.after_rows == tokens_.size();
     }
   }
   return hint;
@@ -582,15 +599,16 @@ Status Llm::PromptSession::Advance(const PrefillGoOn& go_on, bool defer_capacity
     // Scalar sessions carry the same authoritative continuation facts as a
     // shared prompt wave, including scoring/speculative sessions that cannot
     // join the public RunPromptWave entry point.
-    PreparedPrefill unit{.session = this,
-                         .branch = &branch_,
-                         .all = std::span(tokens_).first(end),
-                         .past = at,
-                         .rows = rows,
-                         .want_head = scoring_ || end == tokens_.size(),
-                         .next = hint,
-                         .logits = &last_,
-                         .result = {}};
+    PreparedPrefill unit{
+        .session = this,
+        .branch = &branch_,
+        .all = std::span(tokens_).first(end),
+        .past = at,
+        .rows = rows,
+        .want_head = hidden_ ? HiddenHead(select_, at, rows) : scoring_ || end == tokens_.size(),
+        .next = hint,
+        .logits = &last_,
+        .result = {}};
     auto dispatched = model_.RunPreparedPrefillWave(std::span(&unit, 1));
     auto chunk = !dispatched && unit.result ? std::move(dispatched) : std::move(unit.result);
     const double seconds = Seconds(Clock::now() - started);

@@ -150,8 +150,8 @@ std::expected<void, StepRefusal> StepTransaction::ValidateAuthorization(
          permit->phase_ != segment.origin_phase.value_or(shape.phase) ||
          permit->past_ != segment.past || permit->rows_ != segment.rows ||
          permit->outputs_ != segment.outputs || permit->want_head_ != segment.want_head ||
-         permit->greedy_ != segment.greedy || permit->feature_.kind != feature.kind ||
-         permit->feature_.position != feature.position))
+         permit->greedy_ != segment.greedy || permit->hidden_ != segment.hidden ||
+         permit->feature_.kind != feature.kind || permit->feature_.position != feature.position))
       return Refused("step differs from its exact execution permit", true, segment.slot);
     if (shape.stage != 0 && !runner_.slots_.layout(shape.stage).borrowed.empty() &&
         !runner_.slots_.borrowed(segment.slot, 0) &&
@@ -454,7 +454,15 @@ Status StepTransaction::PrepareBatch(
             return Error("batch row-plan storage overflows");
         }
     }
-    for (const auto& output : program.outputs()) carry_ports += output.features ? 1U : 0U;
+    for (const auto& output : program.outputs()) carry_ports += output.features() ? 1U : 0U;
+    // A hidden owner's port writes ride with the carries (EmitCarryCopies).
+    for (const auto& output : program.outputs())
+      if (output.kind == kn::OutputKind::kHidden) {
+        const auto found =
+            std::ranges::find(pending, shape.segments.at(output.segment).slot, &PendingWork::slot);
+        if (found != pending.end())
+          carry_ports += work[static_cast<std::size_t>(found - pending.begin())].writes.size();
+      }
     for (std::size_t stage = 1; stage < runner.slots_.stages(); ++stage)
       if (const auto* tap = model::FeatureTap(runner.slots_.layout(stage));
           shape.stage == 0 && tap && tap->contract.cells == model::CellRule::kPerRow)
@@ -849,7 +857,7 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
     features->resize(feature_sink.size());
     carries->resize(frame.carry_capacity);
     CopySink carry_sink{std::span(*carries)};
-    if (auto emitted = runner_.EmitCarryCopies(program, shape, carry_sink); !emitted)
+    if (auto emitted = runner_.EmitCarryCopies(program, request, carry_sink); !emitted)
       return Refused(emitted.error());
     carries->resize(carry_sink.size());
     taps->resize(frame.tap_capacity);
@@ -991,7 +999,7 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
     if (!features) return Refused(features.error());
   }
   if (!frame.preflight) {
-    carries = runner_.CarryCopies(program, shape);
+    carries = runner_.CarryCopies(program, request);
     if (!carries) return Refused(carries.error());
     taps = runner_.TapCarries(shape);
     if (!taps) return Refused(taps.error());
@@ -1841,7 +1849,7 @@ std::expected<StepReport, StepRefusal> StepTransaction::Publish(Frame& frame) {
     }
   }
   for (const kn::OutputSlot& out : program.outputs()) {
-    if (out.features && out.segment < shape.segments.size()) {
+    if (out.features() && out.segment < shape.segments.size()) {
       const pl::Segment& seg = shape.segments[out.segment];
       runner_.carry_rows_.at((std::size_t{seg.slot} * runner_.slots_.stages()) + shape.stage) =
           seg.outputs;

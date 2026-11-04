@@ -1123,6 +1123,26 @@ bool AcceptsCommonVectorAttention(const ex::CapabilityQuery& q) {
 bool AcceptsAttention256(const ex::CapabilityQuery& q) {
   return Built(q) && q.k == 256 && q.n == 256;
 }
+// The query heads a KV head serves, when the query names both operands
+// (validate_ext.cc CheckFlashAttnMmaGroup: the grouped MMA kernels are
+// compiled for a group of more than 4, or exactly 2 with group2); 0 when
+// unknown. A ratio no rung's check takes must not select it (I2: Qwen3.5-9B,
+// 16 query heads over 4 KV heads, D256).
+std::uint64_t QueryHeadGroup(const ex::CapabilityQuery& q) {
+  const auto* query = Operand(q, 0);
+  const auto* key = Operand(q, 1);
+  if (query == nullptr || key == nullptr || key->ne[2] == 0 || query->ne[2] % key->ne[2] != 0)
+    return 0;
+  return query->ne[2] / key->ne[2];
+}
+bool AcceptsAttentionMma(const ex::CapabilityQuery& q) {
+  const auto group = QueryHeadGroup(q);
+  return AcceptsAttention(q) && (group == 0 || group > 4);
+}
+bool AcceptsAttentionGqa2(const ex::CapabilityQuery& q) {
+  const auto group = QueryHeadGroup(q);
+  return AcceptsAttention256(q) && (group == 0 || group == 2);
+}
 
 // llmp.causal.mask (llmp_ops.h CausalMask): a causal or window mask; its
 // producer derives the cells' positions from the ring's capacity.
@@ -4195,10 +4215,10 @@ const std::array kEntries = {
           Cap(P(Op::kAttention), kF16Attention, &AcceptsAttention256, false, kAttentionGroup, 2),
           "; selectable for the build's SASS architectures at head size 256"},
     Entry{"ggml.flash_attn_ext.mma_gqa2",
-          Cap(P(Op::kAttention), kF16Attention, &AcceptsAttention256, false, kAttentionGroup, 1),
+          Cap(P(Op::kAttention), kF16Attention, &AcceptsAttentionGqa2, false, kAttentionGroup, 1),
           "; selectable for the build's SASS architectures at head size 256"},
     Entry{"ggml.flash_attn_ext.mma",
-          Cap(P(Op::kAttention), kF16Attention, &AcceptsAttention, false, kAttentionGroup),
+          Cap(P(Op::kAttention), kF16Attention, &AcceptsAttentionMma, false, kAttentionGroup),
           "; selectable for the build's SASS architectures at head size 256 or 512"},
     Entry{kFlashAttnMmaWideName,
           Cap(P(Op::kAttention), kF16Attention, &AcceptsWideAttention, false, kAttentionGroup, 1),

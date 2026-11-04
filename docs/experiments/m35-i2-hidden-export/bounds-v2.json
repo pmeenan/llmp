@@ -1,0 +1,22 @@
+{
+ "format": "llmp-i2-hidden-bounds/2",
+ "written": "2026-11-04, after the references' every-row variance runs (i2-var-hf; i2-var-ll2 over the golden's llama.cpp runs) and before any native run under this file. bounds.json (v1) stays as written: its per-row batched maximum failed (i2-gpu9), mis-derived (README, v1)",
+ "metric": "per row ||native - reference|| / ||reference|| over the final norm's 4096 values",
+ "exact": "port rows = host rows; selected rows = the same rows solo; a request's rows are bit-equal under other-content companions of the same lengths and under another segment order (the contamination gate)",
+ "hf": {
+  "reference": "transformers float32 (hidden.fp32) for solo rows; batched rows against native solo rows",
+  "max_rel": 0.10,
+  "mean_rel": 0.025,
+  "batched_mean_rel": 0.026,
+  "batched_p99_rel": 0.050,
+  "why": "solo: unchanged from v1 (2x the BF16 reference's worst stored row 0.0492 and worst document mean 0.0123). batched: 2x transformers' own BF16 batched-vs-solo spread over every row (variance/hf.json bf16_batched_vs_solo: mean 0.01294, p99 0.02521; its max 0.2659 is doc 3 row 160)"
+ },
+ "gguf": {
+  "reference": "llama.cpp result_norm, flash attention on (hidden.fa_on) for solo rows; batched rows against native solo rows",
+  "max_rel": 0.23,
+  "mean_rel": 0.095,
+  "batched_mean_rel": 0.076,
+  "batched_p99_rel": 0.155,
+  "why": "solo: unchanged from v1 (2x llama.cpp's flash-attention on/off worst stored row 0.1160 and worst document mean 0.0472). batched: 2x llama.cpp's own flash-attention off-vs-on spread over every row (variance/llamacpp.json: mean 0.03794, p99 0.07752; max 0.1657), its only measurable geometry change: the clef arch prefills as one encoder pass, so neither batching nor ubatch splitting can be varied (i2-var-ll)"
+ }
+}

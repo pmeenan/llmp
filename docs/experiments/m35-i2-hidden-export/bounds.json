@@ -1,0 +1,19 @@
+{
+ "format": "llmp-i2-hidden-bounds/1",
+ "written": "2026-11-04, after the references' own variance runs (i2-ref-hf1, i2-ref-gguf2) and before any native run",
+ "metric": "per row ||native - reference|| / ||reference|| over the final norm's 4096 values",
+ "hf": {
+  "reference": "transformers float32 (hidden.fp32)",
+  "max_rel": 0.10,
+  "mean_rel": 0.025,
+  "batched_max_rel": 0.05,
+  "why": "2x the reference's own BF16-vs-float32 worst row (0.0492, doc 3) and worst document mean (0.0123, doc 1); batched and selected rows within the BF16 reference's worst row deviation (0.05), tighter than its own batched-vs-solo spread (0.266)"
+ },
+ "gguf": {
+  "reference": "llama.cpp result_norm, flash attention on (hidden.fa_on)",
+  "max_rel": 0.23,
+  "mean_rel": 0.095,
+  "batched_max_rel": 0.116,
+  "why": "2x llama.cpp's own flash-attention on-vs-off worst row (0.1160, doc 3) and worst document mean (0.0472, doc 1); batched and selected rows within 1x that worst row"
+ }
+}

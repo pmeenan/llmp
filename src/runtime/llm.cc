@@ -214,6 +214,36 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
   return model_.BeginPrompt(*this, tokens, 0, !resume, resume, true, std::move(on_row));
 }
 
+std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::BeginHiddenPrompt(
+    std::span<const std::int32_t> tokens, std::span<const engine::RowSpan> select,
+    engine::HiddenPort port) & {
+  if (model_.speculate_ || model_.speculative_)
+    return Error("a hidden prompt runs on a target without drafters");
+  if (port.bytes == 0) return Error("a hidden prompt needs its device port");
+  // Its chunk shapes were measured at setup (ComponentSetupShapes'
+  // hidden_prompts), which sized the output staging for every row's
+  // final norm; else it would step unmeasured shapes.
+  const std::uint64_t row = model_.runner_ ? model_.runner_->hidden_row_bytes() : 0;
+  if (row == 0)
+    return Error("this model was not set up for hidden prompts (no hidden shape was measured)");
+  const engine::PromptWork work{.tokens = tokens, .all_outputs = true, .hidden = true,
+                                .select = select};
+  if (!engine::ValidSelection(work))
+    return Error("a hidden prompt's selection is not sorted, disjoint spans of its rows");
+  // The port holds every row it publishes, checked before any work.
+  std::uint64_t need = 0;
+  if (__builtin_mul_overflow(engine::PublishedRows(work), row, &need) || need > port.bytes)
+    return Error(std::format("a hidden prompt's port holds {} bytes, its {} rows need {}",
+                             port.bytes, engine::PublishedRows(work), need));
+  auto opened = model_.BeginPrompt(*this, tokens, 0, /*fresh=*/true, false, false, {});
+  if (!opened) return opened;
+  auto& session = **opened;
+  session.hidden_ = true;
+  session.select_.assign(select.begin(), select.end());
+  session.port_ = port;
+  return opened;
+}
+
 std::expected<std::unique_ptr<Llm::GenerationSession>, std::string> Llm::Branch::BeginGeneration(
     const std::vector<float>& last, const GenerateOptions& options, Generation& out) & {
   return model_.BeginGeneration(*this, last, options, out);

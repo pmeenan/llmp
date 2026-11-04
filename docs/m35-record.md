@@ -1595,6 +1595,38 @@ the draft-calibration record for drafters without confidences. Artifact
 | Adoption | Pre-registered rule holds: speculation is the pair's default |
 | Calibration log content | `LLMP_DIAGNOSTIC_DRAFT_CALIBRATION` records now carry `judged`, and drafters without confidences (MTP, EAGLE-3) now write records with an empty `c` list; S1's `calibrate.py` reads only `c` and `accepted`, so its DSpark analysis is unchanged, but a log from another drafter now holds such records |
 
+## I2: engine hidden-state export (2026-11-04)
+
+A token stage's prefill-only *hidden* program (`execution::Segment::hidden`)
+publishes its final norm's rows instead of logits, to the host and, inside
+the step's job, into a consumer's device port (`engine::HiddenPort`,
+`HiddenWrite`), for every row, the last, or selected spans
+(`PromptWork::hidden`, `select`, `port_row`); the runtime entry is
+`Llm::Branch::BeginHiddenPrompt(tokens, select, port)`. Step outputs now have
+kinds (`kernels::OutputKind`), so DSpark's confidence leaves the step as
+`kConfidence` and is no longer copied into the drafter's carry. The `clef`
+GGUF (llama.cpp's Clef conversion) imports as its Qwen3.5 backbone
+(`ClefBackboneMapping`), and D256 attention at 3–4 query heads a KV head runs
+GGML's vector kernel instead of failing at measurement. On the Clef-Flash
+backbone (v1 `0dbb73c7…` BF16, `2caec956…` Q4_K_M) solo rows match
+transformers' float32 (worst 0.0189, mean 0.0036) and llama.cpp's
+`result_norm` (worst 0.111, mean 0.040) within the pre-registered bounds;
+port and selected rows are exact; no state is retained; a request's rows
+are bit-equal beside other companions (the contamination gate). Batched rows
+pass the v2 bounds (every row's mean and p99 against twice the references'
+own batched or geometry spread); the v1 per-row batched maximum failed on 1
+and 4 of 1,980 rows, a mis-derived bound (GEMMs are not batch-invariant; the
+outlier rows are the references' most sensitive too), accepted as an
+exception by the orchestrator (2026-11-04; jobs `i2-gpu9`, review diagnostic
+`i2rev-gpu2`). The runtime entry is tested on the fake backend
+(`HiddenPromptLlmTest`). **Open:** the D256 group-4 MMA
+kernel is owed for speed (D-085 debt: prefill of that group runs GGML's
+vector kernel; no served model changed kernel); the borrowed output-head row
+read is deferred (refused at admission). `BuildStep` no longer gathers the
+final norm's rows when every row is an output, which changes plan identities
+(not bits) of existing post-final-norm tap steps.
+[Report](experiments/m35-i2-hidden-export/README.md).
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

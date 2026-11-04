@@ -31,7 +31,8 @@ pl::Phase DispatchPhase(const model::Batching& caps, const PendingWork& p) {
 }
 auto Kind(const model::Batching& caps, const PendingWork& p) {
   return std::make_tuple(p.stage, static_cast<int>(DispatchPhase(caps, p)), p.row_invariant,
-                         caps.mixed_greedy ? false : p.greedy, caps.mixed_heads || p.want_head);
+                         caps.mixed_greedy ? false : p.greedy, caps.mixed_heads || p.want_head,
+                         p.hidden);
 }
 bool Join(const model::Batching& caps, const PendingWork& first, const PendingWork& next,
           std::size_t owners, std::uint32_t rows, std::uint32_t first_read,
@@ -236,6 +237,7 @@ Composition WaveComposer::Compose(std::span<const PendingWork> pending) const {
                                    .group = 0,
                                    .want_head = p.want_head,
                                    .greedy = p.greedy,
+                                   .hidden = p.hidden,
                                    .origin_phase = DispatchPhase(caps_, p) != p.phase
                                                        ? std::optional(p.phase)
                                                        : std::nullopt});
@@ -304,6 +306,7 @@ std::expected<std::size_t, WaveComposer::PredictionError> WaveComposer::ComposeP
                               .group = 0,
                               .want_head = p.want_head,
                               .greedy = p.greedy,
+                              .hidden = p.hidden,
                               .origin_phase = DispatchPhase(caps_, p) != p.phase
                                                   ? std::optional(p.phase)
                                                   : std::nullopt});
@@ -327,6 +330,7 @@ StepAuthorization WaveComposer::Authorize(const ModelRunner& runner, const Pendi
   permit.outputs_ = work.outputs;
   permit.want_head_ = work.want_head;
   permit.greedy_ = work.greedy;
+  permit.hidden_ = work.hidden;
   permit.part_ = StepAuthorization::Part::kOrigin;
   return permit;
 }

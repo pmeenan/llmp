@@ -416,7 +416,8 @@ std::uint64_t StreamBytes(const StageModel& m, std::uint32_t rows) {
 // A pipeline boundary after the final row-mixing layer carries narrowed rows.
 std::uint64_t BoundaryBytes(const StageModel& model, std::uint32_t first_layer, std::uint32_t rows,
                             std::uint32_t outputs) {
-  const auto narrow = components::NarrowPoint(model.instances);
+  // A stage without an output head heads only hidden steps (its final norm).
+  const auto narrow = components::NarrowPoint(model.instances, !model.instances.output);
   return StreamBytes(model, narrow && first_layer > narrow->first ? outputs : rows);
 }
 
@@ -558,7 +559,10 @@ std::expected<Infos, std::string> InfosOf(const StageModel& m, const Workload& w
     out.output = *i;
   }
   // What follows the narrowing component runs at the output rows.
-  if (const auto at = components::NarrowPoint(s)) {
+  // A stage without an output head heads only hidden steps (I2: its final
+  // norm); a stage with one is modelled at its logits head, whose narrow
+  // point a hidden step of it shares whenever the head is row local.
+  if (const auto at = components::NarrowPoint(s, !s.output)) {
     for (std::size_t l = at->first; l < out.layers.size(); ++l) {
       for (std::size_t c = l == at->first ? at->second + 1 : 0; c < out.layers[l].size(); ++c) {
         out.all[out.layers[l][c]].narrowed = true;

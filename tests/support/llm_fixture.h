@@ -271,6 +271,22 @@ class LlmFixture : public ::testing::Test {
                             .drop_plans = {}};
       parts.config.setup_shapes = {Wide(0, pl::Phase::kPrefill, private_score_ ? 1U : chunk_rows_,
                                         256, context_rows_, slot_count_)};
+      if (hidden_shapes_) {
+        // Hidden prompt chunks (I2), measured as the runtime's
+        // ComponentSetupShapes(..., hidden_prompts) measures them.
+        auto hidden = Wide(0, pl::Phase::kPrefill, chunk_rows_, 256, context_rows_, slot_count_);
+        for (auto& segment : hidden.segments) segment.hidden = true;
+        parts.config.setup_shapes.push_back(std::move(hidden));
+      }
+      if (hidden_port_bytes_ != 0) {
+        // A consumer's port: runtime memory of this runner's owner.
+        parts.config.kernel_memory.push_back({.name = "hidden port", .bytes = hidden_port_bytes_});
+        parts.config.prepare = [this](std::span<const std::uint64_t> bases) -> en::Status {
+          if (bases.size() != 1) return std::unexpected("the hidden port is not mapped");
+          hidden_port_ = bases[0];
+          return {};
+        };
+      }
       if (retained_rows_) {
         const auto greedy = [](pl::StepShape shape) {
           for (auto& segment : shape.segments) segment.greedy = true;
@@ -569,6 +585,10 @@ class LlmFixture : public ::testing::Test {
   std::uint32_t choice_vocabulary_ = 0;
   bool equal_prefill_ = false, mixed_prefill_heads_ = false;
   bool save_checkpoints_ = true;  // Llm::set_turn_checkpoints at Start
+  // I2: hidden prompt chunks among the setup shapes, and a port of this many
+  // bytes mapped as the runner's runtime memory (its base, once prepared).
+  bool hidden_shapes_ = false;
+  std::uint64_t hidden_port_bytes_ = 0, hidden_port_ = 0;
 };
 
 }  // namespace llmp::test_support::llm_fixture

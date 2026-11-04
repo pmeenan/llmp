@@ -3649,6 +3649,14 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
     if (head == 256 && node->src[1]->ne[2] > 0 && node->src[0]->ne[2] == 2 * node->src[1]->ne[2])
       return device_.flash_attn_vec256 && device_.flash_attn_vec256(node) ? kFlashAttnVec256Name
                                                                           : kFlashAttnMmaGqa2Name;
+    // D256 at 3 or 4 query heads a KV head (Qwen3.5-9B's 16 over 4, I2):
+    // the grouped MMA kernels are compiled for a group of more than 4 or of
+    // 2 only (CheckFlashAttnMmaGroup), GGML's vector kernel takes any group.
+    // Correct, not tuned: an MMA instance of that group is owed (M3.5
+    // follow-up), never a refusal at measurement.
+    if (head == 256 && node->src[1]->ne[2] > 0 && node->src[0]->ne[2] % node->src[1]->ne[2] == 0 &&
+        node->src[0]->ne[2] / node->src[1]->ne[2] <= 4 && CheckFlashAttnVec256(node))
+      return kFlashAttnVec256Name;
     if (device_.ds4_hca && device_.ds4_hca_fits && device_.ds4_hca_fits(node))
       return kDsv4HcaTokentileName;
     const auto name = registry_.at(selected.implementation).name;
@@ -4085,13 +4093,19 @@ std::expected<void, KernelFailure> Lowering::Slots() {
         first_output += n;
       }
     }
-    // A drafter head's next features, each owner's rows after its logits.
-    if (in_.token->step.features.valid() && shape.outputs() != 0) {
-      const TensorId planned = plan_.tensors.at(in_.token->step.features.v);
+    // Each owner's rows of a per-row result, after its head's (I2): a
+    // drafter head's next features (carried to its slot), a block
+    // drafter's confidence (host only) and a hidden step's final-norm rows
+    // (host and the consumer's device port), each F32 [width, outputs].
+    const auto rows_out = [&](TensorId result, kernels::OutputKind kind,
+                              std::string_view what) -> std::expected<void, KernelFailure> {
+      if (!result.valid() || shape.outputs() == 0) return {};
+      const TensorId planned = plan_.tensors.at(result.v);
       const ggml_tensor* t = planned.valid() ? made_.at(planned.v) : nullptr;
       if (t == nullptr || t->data == nullptr || !ggml_is_contiguous(t) ||
-          static_cast<std::uint64_t>(t->ne[1]) != shape.outputs()) {
-        return Refused("the step's features were not made whole");
+          static_cast<std::uint64_t>(t->ne[1]) != shape.outputs() ||
+          (kind != kernels::OutputKind::kFeatures && t->type != GGML_TYPE_F32)) {
+        return Refused(std::format("the step's {} were not made whole", what));
       }
       std::uint64_t first = 0;
       for (std::size_t i = 0; i < shape.segments.size(); ++i) {
@@ -4101,12 +4115,23 @@ std::expected<void, KernelFailure> Lowering::Slots() {
                                                       reinterpret_cast<std::uintptr_t>(t->data)) +
                                                   (first * t->nb[1]),
                                 .bytes = n * t->nb[1],
-                                .tensor = in_.token->step.features,
+                                .tensor = result,
                                 .segment = static_cast<std::uint8_t>(i),
-                                .features = true});
+                                .kind = kind});
         first += n;
       }
-    }
+      return {};
+    };
+    if (auto made = rows_out(in_.token->step.features, kernels::OutputKind::kFeatures, "features");
+        !made)
+      return made;
+    if (auto made =
+            rows_out(in_.token->step.confidence, kernels::OutputKind::kConfidence, "confidences");
+        !made)
+      return made;
+    if (auto made = rows_out(in_.token->step.hidden, kernels::OutputKind::kHidden, "hidden rows");
+        !made)
+      return made;
   }
   // Every tensor the steps touch, by the role of its storage.
   std::set<std::tuple<std::uint64_t, std::uint64_t, ir::Role>> seen;

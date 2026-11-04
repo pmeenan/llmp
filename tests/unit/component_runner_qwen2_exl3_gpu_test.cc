@@ -1306,7 +1306,7 @@ void RunControl(bool full, bool corpus = false, bool mixed_rate = false, bool li
               desc.shape() != llmp::ir::ShapeOf({vocabulary, input.token->shape.rows()}) ||
               !llmp::ir::IsContiguous(desc) || outputs.size() != 1 ||
               outputs.front().tensor != head || outputs.front().segment != 0 ||
-              outputs.front().features ||
+              outputs.front().features() ||
               outputs.front().bytes !=
                   std::uint64_t{vocabulary} * input.token->shape.rows() * sizeof(float))
             return std::unexpected("lifecycle lowered head identity or geometry differs");

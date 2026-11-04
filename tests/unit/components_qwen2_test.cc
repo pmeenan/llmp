@@ -326,3 +326,100 @@ TEST(ComponentsQwen2, Fp16FloatFusionsAreSelectedOnlyForOneColumn) {
 }
 
 }  // namespace
+
+// I2: a hidden step (planner::Segment::hidden) publishes the final norm's
+// rows and runs no vocabulary head: its graph binds no output-head weight
+// and returns F32 [width, outputs] in segment order, narrowed to the last
+// row or every row; it lowers to one kHidden slot an owner. A step mixing
+// hidden and logits owners, or a hidden greedy owner, is refused.
+TEST(ComponentsQwen2, HiddenStepsPublishFinalNormRowsWithoutTheHead) {
+  namespace kg = llmp::kernels::ggml;
+  namespace ex = llmp::execution;
+  namespace pl = llmp::planner;
+  std::vector<ex::Implementation> implementations;
+  for (auto d : kg::PlanningImplementations()) implementations.push_back(std::move(d));
+  auto registry = ex::Registry::Create(std::move(implementations));
+  ASSERT_TRUE(registry.has_value());
+  const auto source = Source(false);
+  const auto& mapping = sp::mappings::Qwen2Mapping();
+  const auto& p = fam::Qwen25Instruct05B();
+  const auto values = fam::Qwen2Values(p);
+  ASSERT_TRUE(values.has_value());
+  const auto spec = sp::Synthesize(mapping, source, *values);
+  ASSERT_TRUE(spec.has_value()) << spec.error();
+  const auto state = co::StageLayout(*spec, 0, 2048, 1024);
+  ASSERT_TRUE(state.has_value()) << state.error();
+  const auto policy = pl::ParsePolicy(mapping.policies.front().text);
+  ASSERT_TRUE(policy.has_value()) << policy.error();
+  kg::DeviceChoices choices;
+  choices.mul_mat =
+      [](const ggml_tensor* tensor) -> std::expected<kg::MulMatPath, kg::KernelFailure> {
+    return tensor->ne[1] == 1 ? kg::MulMatPath::kVector : kg::MulMatPath::kCublas;
+  };
+  choices.vector_fusible = [](const ggml_tensor* tensor) { return tensor->ne[1] == 1; };
+  const llmp::kernels::Addresses addresses{};
+  // The head's own weight: bound by a logits step, never by a hidden one.
+  const auto logits_shape = pl::StepShape{
+      .segments = {{.slot = 0, .rows = 7, .past = 0, .read_cells = 256, .outputs = 1}}};
+  auto logits =
+      co::BuildStep(*spec, 0, logits_shape, {.tensors = source.tensors, .state = &*state});
+  ASSERT_TRUE(logits.has_value()) << logits.error();
+  for (const bool every : {false, true}) {
+    SCOPED_TRACE(every);
+    const std::uint32_t a = 7, b = 40;
+    const pl::StepShape shape{.segments = {{.slot = 0,
+                                            .rows = a,
+                                            .past = 0,
+                                            .read_cells = 256,
+                                            .outputs = every ? a : 1,
+                                            .hidden = true},
+                                           {.slot = 1,
+                                            .rows = b,
+                                            .past = 9,
+                                            .read_cells = 256,
+                                            .outputs = every ? b : 1,
+                                            .hidden = true}}};
+    auto step = co::BuildStep(*spec, 0, shape, {.tensors = source.tensors, .state = &*state});
+    ASSERT_TRUE(step.has_value()) << step.error();
+    EXPECT_FALSE(step->logits.valid());
+    EXPECT_FALSE(step->greedy.valid());
+    ASSERT_TRUE(step->hidden.valid());
+    const auto& desc = step->graph.tensor(step->hidden);
+    EXPECT_EQ(desc.format.encoding, Encoding::kF32);
+    EXPECT_EQ(desc.ne(0), p.width);
+    EXPECT_EQ(desc.ne(1), shape.outputs());
+    // No vocabulary-sized tensor: the output head does not run (Qwen2.5's
+    // head is tied to the token table, so the weights bound are the same).
+    for (std::uint32_t t = 0; t < step->graph.tensor_count(); ++t)
+      EXPECT_NE(step->graph.tensor(ir::TensorId{t}).ne(0), p.vocab) << "tensor " << t;
+    bool head_logits = false;
+    for (std::uint32_t t = 0; t < logits->graph.tensor_count(); ++t)
+      head_logits = head_logits || logits->graph.tensor(ir::TensorId{t}).ne(0) == p.vocab;
+    EXPECT_TRUE(head_logits);
+    std::vector<ir::TensorId> staged;
+    for (const auto& input : step->inputs)
+      if (input.kind != co::InputKind::kCellPositions) staged.push_back(input.tensor);
+    auto plan =
+        pl::Plan(step->graph.Clone(), *registry, {.device_class = "sm_121", .arch = 121}, *policy,
+                 {.staged = staged, .written = &kg::WrittenBytes, .shape = &shape});
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    const llmp::kernels::LowerInput input{*plan, *step, shape, addresses, 2048};
+    auto lowered = kg::LowerStep(input, *registry, choices, {});
+    ASSERT_TRUE(lowered.has_value()) << lowered.error().detail;
+    ASSERT_EQ(lowered->outputs.size(), 2U);
+    for (std::size_t i = 0; i < 2; ++i) {
+      EXPECT_EQ(lowered->outputs[i].kind, llmp::kernels::OutputKind::kHidden);
+      EXPECT_EQ(lowered->outputs[i].segment, i);
+      EXPECT_EQ(lowered->outputs[i].bytes,
+                std::uint64_t{shape.segments[i].outputs} * p.width * sizeof(float));
+    }
+  }
+  pl::StepShape mixed{
+      .segments = {{.slot = 0, .rows = 4, .read_cells = 256, .outputs = 1, .hidden = true},
+                   {.slot = 1, .rows = 4, .read_cells = 256, .outputs = 1}}};
+  EXPECT_FALSE(co::BuildStep(*spec, 0, mixed, {.tensors = source.tensors, .state = &*state}));
+  pl::StepShape greedy{
+      .segments = {
+          {.slot = 0, .rows = 4, .read_cells = 256, .outputs = 1, .greedy = true, .hidden = true}}};
+  EXPECT_FALSE(co::BuildStep(*spec, 0, greedy, {.tensors = source.tensors, .state = &*state}));
+}

@@ -19,5 +19,9 @@ const Mapping& Qwen35Mapping();
 // stage "mtp"): one NextN block after the trunk's layers, composed onto a
 // qwen35 target (qwen35.cc).
 const Mapping& Qwen35MtpMapping();
+// llama.cpp's GGUF conversion of a Clef decision model (arch `clef`): its
+// Qwen3.5 backbone, by Qwen35Mapping's tables under the `clef.` keys; the
+// decision head (`decision.*`, `clef.decision.*`) is not this stage's.
+const Mapping& ClefBackboneMapping();
 }  // namespace llmp::spec::mappings
 #endif  // LLMP_SPEC_MAPPINGS_QWEN35_H_

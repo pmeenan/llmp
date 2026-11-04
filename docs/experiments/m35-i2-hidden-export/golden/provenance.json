@@ -1,0 +1,102 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "config.json",
+     "sha256": "66f87f6fb2616b46604daf2a9c67ddc87938296d07156efa34d59b5be49e3238",
+     "size": 2832
+    },
+    {
+     "path": "model-00001-of-00004.safetensors",
+     "sha256": "8b45a8e968141cdcc58fb71c9adfc258e2c77b5f062bc636c1fd5bc5d916b565",
+     "size": 4942706120
+    },
+    {
+     "path": "model-00002-of-00004.safetensors",
+     "sha256": "7590856c713eed844a2dcf48e6c43c4de165b788bc3f80e328311183cdbc7db8",
+     "size": 4987757928
+    },
+    {
+     "path": "model-00003-of-00004.safetensors",
+     "sha256": "e6eac2467952c33361ed7dcb3c7959d1086bbe57201cd3749c3d769fdc17fe63",
+     "size": 4954810240
+    },
+    {
+     "path": "model-00004-of-00004.safetensors",
+     "sha256": "9fcecc6556b39171238373a465f409794b7f821fb4cd1e6459e3a9c0fe317af7",
+     "size": 3934446832
+    },
+    {
+     "path": "model.safetensors.index.json",
+     "sha256": "941305ff9f77551e145a6cea976ef456cd5cb208cbece99f168376c752fcf96c",
+     "size": 69253
+    },
+    {
+     "path": "tokenizer.json",
+     "sha256": "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
+     "size": 19989325
+    },
+    {
+     "path": "tokenizer_config.json",
+     "sha256": "91a08f825d370d085d692e04cf117cdd7faad7bf18e996f1e6031b6dab03db72",
+     "size": 1075
+    }
+   ],
+   "repo": "Cloudflare/clef-flash",
+   "revision": "17f0b0ad64efb65d273590632833508766b2aae6"
+  },
+  {
+   "files": [
+    {
+     "path": "Clef-Flash-Q4_K_M.gguf",
+     "sha256": "fd3e90605e8103307dca37cb5a8cdb036267e2fe3cb2d908d80a8ceb9ec0638c",
+     "size": 6486448288
+    }
+   ],
+   "repo": "ggml-org/Clef-Flash-GGUF",
+   "revision": "4a192915ef971886004b5b13294f2b4c7a7fc39d"
+  }
+ ],
+ "command": "tools/reference/qwen35_hidden_golden.sh hf OUT",
+ "date": "2026-11-04T12:22:08Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/qwen35_hidden_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+ "inputs": {
+  "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+  "lengths": [
+   29,
+   211,
+   640,
+   1100
+  ],
+  "lexical_ids": [
+   0,
+   1,
+   13,
+   220,
+   1000,
+   12345,
+   151643,
+   248044,
+   248319
+  ],
+  "offsets": [
+   1000,
+   200003,
+   400009,
+   700001
+  ],
+  "stride": 16,
+  "tokenizer": "the checkpoint's tokenizer.json, add_special_tokens=False"
+ },
+ "outputs": {
+  "qwen35_hidden_hf.safetensors": {
+   "bytes": 5385216,
+   "sha256": "94ed4e87d05f581f9b2dceec81667f79e8d444e1219a1df02fe09fc25d8b8e6c"
+  }
+ },
+ "source_pin": "transformers==5.22.1, gguf==0.19.0, torch 2.13.0a0+9186a08b2c.nv26.07"
+}

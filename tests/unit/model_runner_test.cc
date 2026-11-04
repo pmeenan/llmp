@@ -58,6 +58,7 @@
 #include "engine/runner_owner.h"
 #include "engine/step_inputs.h"
 #include "engine/step_runs.h"
+#include "engine/support.h"
 #include "engine/wave_composer.h"
 #include "execution/registry.h"
 #include "expected_error.h"
@@ -70,10 +71,12 @@
 #include "model/state_contract.h"
 #include "plan_report.h"
 #include "planner/step_shape.h"
+#include "providers/device_runtime.h"
 #include "providers/fake/fake_device_execution.h"
 #include "providers/fake/fake_device_runtime.h"
 #include "providers/fake/fake_storage.h"
 #include "runtime/component_bindings.h"
+#include "scheduler/commands.h"
 
 namespace {
 
@@ -1229,6 +1232,92 @@ TEST_F(ModelRunnerTest, PrefillsWritesItsCellsAndReturnsItsFrontier) {
   EXPECT_TRUE(wrong.error().clean);
   EXPECT_EQ(wrong.error().slot, 0U);
   EXPECT_EQ(runner_->slots().positions(0), 100U);
+}
+
+// I2: a hidden step's final-norm rows (kHidden outputs) go to the host and,
+// by its segment's HiddenWrites, into the consumer's port inside the step's
+// job; a port outside its owner's reserved runtime or live-state memory (the
+// shared workspace) or a write past it is refused before any work.
+class HiddenPortTest : public ModelRunnerTest {
+ protected:
+  static constexpr std::uint64_t kPortBytes = std::uint64_t{64} * sizeof(ts::FakeRow);
+  std::vector<pl::StepShape> SetupShapes() override {
+    auto shapes = ModelRunnerTest::SetupShapes();
+    shapes.push_back(HiddenShape());
+    return shapes;
+  }
+  static pl::StepShape HiddenShape() {
+    auto seg = Seg(0, 0, 100, 100);
+    seg.hidden = true;
+    return Shape(pl::Phase::kPrefill, {seg});
+  }
+  void Configure(en::RunnerConfig& config) override {
+    config.kernel_memory.push_back({.name = "hidden port", .bytes = kPortBytes});
+    config.prepare = [this](std::span<const std::uint64_t> bases) -> en::Status {
+      if (bases.size() != 1) return std::unexpected("the port is not mapped");
+      port_ = bases[0];
+      return {};
+    };
+  }
+  std::expected<en::StepReport, en::StepRefusal> RunHidden(
+      en::HiddenPort port, std::span<const en::HiddenWrite> writes) {
+    tokens_ = {Tokens(100, 7)};
+    const std::array work{en::SegmentWork{.tokens = tokens_[0], .port = port, .writes = writes}};
+    return runner_->RunStep(
+        {.shape = HiddenShape(), .work = work, .step_bytes = {}, .advance = true, .ahead = {}});
+  }
+  std::vector<ts::FakeRow> Port(std::uint32_t rows) {
+    std::vector<llmp::catalog::ExtentId> staging;
+    auto host = node_.Pinned(kExtent, 0, staging);
+    EXPECT_TRUE(host.has_value());
+    if (!host) return {};
+    const std::uint64_t bytes = std::uint64_t{rows} * sizeof(ts::FakeRow);
+    EXPECT_TRUE(node_.Job(
+        runner_->slots().execution(),
+        [&](llmp::providers::NativeStream native) {
+          return llmp::providers::CopyAsync(native, *host, en::support::Pointer(port_), bytes,
+                                            llmp::providers::CopyKind::kDeviceToHost)
+                         .ok()
+                     ? llmp::scheduler::JobResult::kQueued
+                     : llmp::scheduler::JobResult::kUnknown;
+        },
+        "read the hidden port", 0));
+    auto out = Rows(std::span(static_cast<const std::byte*>(*host), bytes));
+    (void)node_.FreePinned(*host);
+    return out;
+  }
+  std::uint64_t port_ = 0;
+};
+
+TEST_F(HiddenPortTest, HiddenRowsReachThePortPackedAndBadPortsAreRefused) {
+  ASSERT_NE(port_, 0U);
+  // Refused before work: the shared workspace, a write past the port, and
+  // a write past the segment's outputs.
+  const std::array past_port{en::HiddenWrite{.output = 0, .rows = 65, .port_row = 0}};
+  const std::array ok_writes{en::HiddenWrite{.output = 10, .rows = 5, .port_row = 0},
+                             en::HiddenWrite{.output = 90, .rows = 10, .port_row = 5}};
+  const std::array past_rows{en::HiddenWrite{.output = 95, .rows = 6, .port_row = 0}};
+  auto workspace =
+      RunHidden({.address = node_.activations().base, .bytes = kPortBytes, .owner = 0}, ok_writes);
+  ASSERT_FALSE(workspace.has_value());
+  EXPECT_EQ(runner_->slots().positions(0), 0U);
+  const en::HiddenPort port{.address = port_, .bytes = kPortBytes, .owner = 0};
+  EXPECT_FALSE(RunHidden(port, past_port).has_value());
+  EXPECT_FALSE(RunHidden(port, past_rows).has_value());
+  EXPECT_EQ(runner_->slots().positions(0), 0U);
+  // Published: the host rows are every output row; the port holds the
+  // written ones, packed.
+  auto ran = RunHidden(port, ok_writes);
+  ASSERT_TRUE(ran.has_value()) << ran.error().what;
+  const auto host = Rows(ran->outputs.at(0));
+  ASSERT_EQ(host.size(), 100U);
+  const auto rows = Port(15);
+  ASSERT_EQ(rows.size(), 15U);
+  for (std::uint32_t k = 0; k < 15; ++k) {
+    const std::uint32_t row = k < 5 ? 10 + k : 85 + k;
+    EXPECT_EQ(std::memcmp(&rows[k], &host[row], sizeof(ts::FakeRow)), 0) << "port row " << k;
+    EXPECT_EQ(rows[k].position, static_cast<std::int32_t>(row));
+  }
 }
 
 TEST_F(ModelRunnerTest, CapturesOnTheSecondRunAndReplays) {

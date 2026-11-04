@@ -1548,8 +1548,11 @@ static std::expected<void, KernelFailure> CheckFlashAttnVecHead(const ggml_tenso
       node->ne[3] != 1) {
     return Rejected("vector attention whose shapes do not follow from its operands");
   }
-  if (head == 256 && q->ne[2] / k->ne[2] != 2) {
-    return Rejected("D256 vector attention requires exactly two query heads per KV head");
+  // Any whole group: the kernel reads KV head `head / gqa_ratio`
+  // (fattn-vec.cuh:106-111). The grouped MMA kernels serve D256 groups of 2
+  // and of more than 4; this one also serves 3 and 4 (Qwen3.5-9B, I2).
+  if (head == 256 && (q->ne[2] / k->ne[2] < 2 || q->ne[2] / k->ne[2] > 4)) {
+    return Rejected("D256 vector attention serves 2 to 4 query heads per KV head");
   }
   // The attended cells padded to 256, as llama.cpp pads its cache and the
   // vector kernel requires (fattn.cu's selection); one F16 mask row per

@@ -44,6 +44,10 @@ struct Segment {
   std::uint8_t group = 0;        // the joined group it belongs to (WaveComposer)
   bool want_head = true;         // false: the head is skipped (state-only)
   bool greedy = false;           // tokens chosen on the device instead of logits returned
+  // The head publishes the final norm's output rows (F32 [width, outputs])
+  // instead of logits: a prefill-only hidden program (a decision or
+  // embedding backbone). Requires want_head and !greedy.
+  bool hidden = false;
 
   // Present only in a mixed causal target step normalized to kPrefill. It
   // retains each owner's real invocation role for keys and admission.
@@ -52,7 +56,7 @@ struct Segment {
   bool operator==(const Segment& other) const {
     return slot == other.slot && rows == other.rows && read_cells == other.read_cells &&
            outputs == other.outputs && group == other.group && want_head == other.want_head &&
-           greedy == other.greedy && origin_phase == other.origin_phase;
+           greedy == other.greedy && hidden == other.hidden && origin_phase == other.origin_phase;
   }
 };
 
@@ -147,6 +151,7 @@ inline std::size_t HashOf(const PlanKey& key) {
     mix((std::uint64_t{s.slot} << 56U) | (std::uint64_t{s.group} << 48U) |
         (std::uint64_t{s.want_head} << 40U) | (std::uint64_t{s.greedy} << 32U) | s.rows);
     mix((std::uint64_t{s.read_cells} << 32U) | s.outputs);
+    if (s.hidden) mix(0x200U);
     if (s.origin_phase) mix(0x100U + static_cast<std::uint64_t>(*s.origin_phase));
   }
   for (const std::uint64_t p : key.parameters) mix(p);

@@ -221,8 +221,10 @@ class StepBuilder {
     return out;
   }
 
-  std::expected<StepGraph, std::string> Finish(ir::TensorId logits, ir::TensorId greedy,
-                                               ir::TensorId features) && {
+  struct Heads {
+    ir::TensorId logits{}, greedy{}, features{}, confidence{}, hidden{};
+  };
+  std::expected<StepGraph, std::string> Finish(const Heads& heads) && {
     auto inputs = ctx_.TakeInputs();
     auto saves = ctx_.TakeSaves();
     auto owners = ctx_.TakeOwnerProducts();
@@ -237,9 +239,11 @@ class StepBuilder {
                    .inputs = std::move(inputs),
                    .weights = std::move(weights_),
                    .state = std::move(state_),
-                   .logits = logits,
-                   .greedy = greedy,
-                   .features = features,
+                   .logits = heads.logits,
+                   .greedy = heads.greedy,
+                   .features = heads.features,
+                   .confidence = heads.confidence,
+                   .hidden = heads.hidden,
                    .saves = std::move(saves),
                    .owner_products = std::move(owners)};
     MarkAccess(step);
@@ -280,6 +284,9 @@ std::expected<void, std::string> CheckShape(const planner::StepShape& shape) {
     if (s.greedy && s.outputs == 0) {
       return Refused("a greedy segment needs an output");
     }
+    if (s.hidden && (s.greedy || !s.want_head || s.origin_phase)) {
+      return Refused("a hidden segment publishes its final norm's rows, never tokens");
+    }
     if (s.past > std::numeric_limits<std::uint32_t>::max() - s.rows) {
       return Refused("a segment's positions overflow");
     }
@@ -291,6 +298,12 @@ std::expected<void, std::string> CheckShape(const planner::StepShape& shape) {
     return Refused(any_verify ? "a step with only origin-phase segments must use its own phase"
                               : "a step with only decode segments must use the decode phase");
   }
+  // One head a step: every owner's outputs are its final norm's rows, or
+  // none of them are.
+  const auto hidden = [](const planner::Segment& s) { return s.hidden && s.outputs != 0; };
+  const auto heads = [](const planner::Segment& s) { return !s.hidden && s.outputs != 0; };
+  if (std::ranges::any_of(shape.segments, hidden) && std::ranges::any_of(shape.segments, heads))
+    return Refused("a step whose owners mix hidden rows and the vocabulary head");
   return {};
 }
 
@@ -1856,11 +1869,15 @@ std::expected<void, std::string> CheckMappedStateAccess(
   return CheckStateAccessImpl(graph, state, original_to_planned, false);
 }
 
-std::optional<std::pair<std::size_t, std::size_t>> NarrowPoint(const StageInstances& instances) {
-  if (!instances.output || (instances.final_norm && !instances.final_norm->def->row_local) ||
-      !instances.output->def->row_local ||
-      (instances.output->def->gathers != nullptr &&
-       !instances.output->def->gathers(*instances.output))) {
+std::optional<std::pair<std::size_t, std::size_t>> NarrowPoint(const StageInstances& instances,
+                                                               bool hidden) {
+  // A hidden step's head is the final norm alone (BuildStep).
+  if (hidden
+          ? (!instances.final_norm || !instances.final_norm->def->row_local)
+          : (!instances.output || (instances.final_norm && !instances.final_norm->def->row_local) ||
+             !instances.output->def->row_local ||
+             (instances.output->def->gathers != nullptr &&
+              !instances.output->def->gathers(*instances.output)))) {
     return std::nullopt;
   }
   for (std::size_t l = instances.layers.size(); l-- > 0;) {
@@ -1901,7 +1918,15 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
     ctx.SetRoundedIndexerContext(bindings.state->context);
   }
   const bool head = ctx.outputs() > 0;
-  if (head && !instances->output) return Refused("outputs from a stage without an output head");
+  // A hidden step's head is its final norm: its rows are the step's
+  // outputs, and the output head does not run (CheckShape: no step mixes).
+  const bool hidden = head && std::ranges::any_of(shape.segments, [](const planner::Segment& s) {
+                        return s.hidden && s.outputs != 0;
+                      });
+  if (hidden && !instances->final_norm)
+    return Refused("hidden rows from a stage without a final norm");
+  if (head && !hidden && !instances->output)
+    return Refused("outputs from a stage without an output head");
   TensorTables tables{.own = bindings.tensors, .stages = {}};
   for (std::size_t i = 0; i < spec.stages.size(); ++i) {
     if (i != stage && spec.stages[i].artifact < bindings.artifacts.size()) {
@@ -2108,7 +2133,7 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   // narrow_final), and what follows it, row-local, runs at their width;
   // unless the options keep every row (a policy without narrow_final).
   const std::optional<std::pair<std::size_t, std::size_t>> narrow_at =
-      head && options.narrow && !row_final_tap ? NarrowPoint(*instances) : std::nullopt;
+      head && options.narrow && !row_final_tap ? NarrowPoint(*instances, hidden) : std::nullopt;
   bool narrowed = false;
   for (std::size_t l = 0; l < instances->layers.size(); ++l) {
     flow.carry = {};  // a layer's own
@@ -2163,6 +2188,8 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   ir::TensorId logits{};
   ir::TensorId greedy{};
   ir::TensorId features{};
+  ir::TensorId confidence{};
+  ir::TensorId hidden_rows{};
   if (row_final_tap) {
     if (!instances->final_norm) return Refused("a final norm's tap of a stage without one");
     // Nothing narrowed before it (narrow_at is off with such a tap), and the
@@ -2172,7 +2199,9 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
     if (!out) return Refused(std::format("final norm: {}", out.error()));
     follow(flow, *out);
     base::Check(!out->narrowed, "a final norm's tap of every row from a norm that kept them");
-    if (head) features = out->features;
+    // A hidden step's head is this same norm (its rows are taken below,
+    // never a second norm).
+    if (head && !hidden) features = out->features;
     for (const TapWrite& tap : *taps) {
       if (tap.tap.point != spec::TapPoint::kPostFinalNorm ||
           tap.tensor.contract.cells != model::CellRule::kPerRow)
@@ -2186,32 +2215,52 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       if (!out) return Refused(std::format("final norm: {}", out.error()));
       follow(flow, *out);
       narrowed = narrowed || out->narrowed;
-      features = out->features;
+      if (!hidden) features = out->features;
     }
-    auto out = emit(*instances->output, flow, {}, 0, true, false, narrowed);
-    if (!out) return Refused(std::format("output: {}", out.error()));
-    logits = out->logits;
-    greedy = out->greedy;
-    if (out->features.valid()) features = out->features;
-    sb.b().Output(logits);
-    if (greedy.valid()) sb.b().Output(greedy);
-    if (features.valid()) sb.b().Output(features);
-    // The final norm's taps: its output rows, stored at their positions'
-    // cells of each reader's tensor.
+    // The final norm's output rows in segment order (the norm above, or a
+    // per-row tap's early norm of every row): the stream itself when the
+    // step narrowed it to them (its rows are no longer the step's rows) or
+    // every row is an output (OutputRows is then each segment's every row,
+    // in order), else the output rows gathered.
     ir::TensorId rows{};
+    const auto final_rows = [&] {
+      if (!rows.valid()) {
+        sb.b().SetComponent(kFrameworkComponent);
+        ctx.SetComponent(kFrameworkComponent);
+        rows = narrowed || ctx.outputs() == ctx.rows()
+                   ? flow.stream
+                   : sb.b().GetRows(flow.stream, ctx.OutputRows());
+      }
+      return rows;
+    };
+    if (hidden) {
+      // A hidden step publishes those rows (F32 [width, outputs]) and runs
+      // no vocabulary head.
+      hidden_rows = final_rows();
+      if (sb.b().tensor(hidden_rows).format.encoding != format::Encoding::kF32)
+        return Refused("a hidden step's final norm rows are not F32");
+      sb.b().Output(hidden_rows);
+    } else {
+      auto out = emit(*instances->output, flow, {}, 0, true, false, narrowed);
+      if (!out) return Refused(std::format("output: {}", out.error()));
+      logits = out->logits;
+      greedy = out->greedy;
+      if (out->features.valid()) features = out->features;
+      confidence = out->confidence;
+      sb.b().Output(logits);
+      if (greedy.valid()) sb.b().Output(greedy);
+      if (features.valid()) sb.b().Output(features);
+      if (confidence.valid()) sb.b().Output(confidence);
+    }
+    // The final norm's taps of output rows (per-row ones were written with
+    // the early norm): its output rows, stored at their positions' cells
+    // of each reader's tensor.
     for (const TapWrite& tap : *taps) {
       if (tap.tap.point != spec::TapPoint::kPostFinalNorm ||
           tap.tensor.contract.cells == model::CellRule::kPerRow)
         continue;
       if (!instances->final_norm) return Refused("a final norm's tap of a stage without one");
-      // The output rows in segment order: the stream itself when the step
-      // narrowed it to them (its rows are no longer the step's rows).
-      if (!rows.valid()) {
-        sb.b().SetComponent(kFrameworkComponent);
-        ctx.SetComponent(kFrameworkComponent);
-        rows = narrowed ? flow.stream : sb.b().GetRows(flow.stream, ctx.OutputRows());
-      }
-      if (auto ok = write_tap(tap, rows, true); !ok) return std::unexpected(ok.error());
+      if (auto ok = write_tap(tap, final_rows(), true); !ok) return std::unexpected(ok.error());
     }
   }
   // Each injecting drafter's injection, after the stage's own work (as
@@ -2309,7 +2358,11 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
       }
     }
   }
-  auto step = std::move(sb).Finish(logits, greedy, features);
+  auto step = std::move(sb).Finish({.logits = logits,
+                                    .greedy = greedy,
+                                    .features = features,
+                                    .confidence = confidence,
+                                    .hidden = hidden_rows});
   if (!step) return step;
   // A verify writes none of its stage's state that rolls back by commit:
   // a rejected row must leave no trace in it (its commit writes it).
@@ -2393,7 +2446,7 @@ std::expected<StepGraph, std::string> BuildCommit(const spec::ModelSpec& spec, s
     }
   }
   if (!any) return Refused("a stage with nothing to commit");
-  return std::move(sb).Finish({}, {}, {});
+  return std::move(sb).Finish({});
 }
 
 std::expected<ComponentGraph, std::string> BuildComponent(
@@ -2502,6 +2555,7 @@ std::expected<ComponentGraph, std::string> BuildComponent(
     sb.b().Output(emitted->logits);
     if (emitted->greedy.valid()) sb.b().Output(emitted->greedy);
     if (emitted->features.valid()) sb.b().Output(emitted->features);
+    if (emitted->confidence.valid()) sb.b().Output(emitted->confidence);
   } else if (f.stream_needed) {
     if (emitted->features.valid()) sb.b().Output(emitted->features);
     if (emitted->stream.valid() && emitted->stream != out.stream_in) {
@@ -2521,7 +2575,10 @@ std::expected<ComponentGraph, std::string> BuildComponent(
       sb.b().Output(out.carry2_out);
     }
   }
-  auto step = std::move(sb).Finish(emitted->logits, emitted->greedy, emitted->features);
+  auto step = std::move(sb).Finish({.logits = emitted->logits,
+                                    .greedy = emitted->greedy,
+                                    .features = emitted->features,
+                                    .confidence = emitted->confidence});
   if (!step) return std::unexpected(step.error());
   std::vector<StepInput> lone;
   for (const auto& [id, kind] :

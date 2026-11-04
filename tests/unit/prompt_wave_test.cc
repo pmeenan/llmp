@@ -430,3 +430,63 @@ TEST_F(JoinedPromptPromptWaveTest, MixedSpeculativeWaveSeparatedFallbackSucceeds
 }
 
 }  // namespace
+
+namespace {
+// I2: a hidden prompt's publication rules (engine/prefill.h): which rows a
+// chunk publishes, where in the consumer's port, and the selection's checks.
+TEST(HiddenPromptPublication, RowsLandPackedInPromptOrder) {
+  const std::vector<std::int32_t> tokens(1100, 7);
+  const std::array<en::RowSpan, 3> spans{{{3, 7}, {500, 200}, {1090, 10}}};
+  en::PromptWork prompt{.tokens = tokens,
+                        .all_outputs = true,
+                        .hidden = true,
+                        .select = spans,
+                        .port = {.address = 1 << 20, .bytes = 1 << 20},
+                        .port_row = 5};
+  ASSERT_TRUE(en::ValidSelection(prompt));
+  EXPECT_EQ(en::PublishedRows(prompt), 217U);
+  // A chunk of every row's outputs holding [3, 10) and [500, 512).
+  std::vector<en::HiddenWrite> writes;
+  const en::PendingWork first{.rows = 512, .outputs = 512, .want_head = true, .hidden = true};
+  const auto a = en::PrefillOrchestrator::Writes(prompt, 0, first, writes);
+  EXPECT_EQ(a.first, 5U);
+  EXPECT_EQ(a.rows, 19U);
+  ASSERT_EQ(writes.size(), 2U);
+  EXPECT_EQ(writes[0].output, 3U);
+  EXPECT_EQ(writes[0].rows, 7U);
+  EXPECT_EQ(writes[0].port_row, 5U);
+  EXPECT_EQ(writes[1].output, 500U);
+  EXPECT_EQ(writes[1].rows, 12U);
+  EXPECT_EQ(writes[1].port_row, 12U);
+  // The next chunk continues the span at its first row, after 19 rows.
+  writes.clear();
+  const auto b = en::PrefillOrchestrator::Writes(prompt, 512, first, writes);
+  EXPECT_EQ(b.first, 24U);
+  EXPECT_EQ(b.rows, 188U);
+  ASSERT_EQ(writes.size(), 1U);
+  EXPECT_EQ(writes[0].output, 0U);
+  EXPECT_EQ(writes[0].port_row, 24U);
+  // Without a port only the counts are reported.
+  prompt.port = {};
+  writes.clear();
+  EXPECT_EQ(en::PrefillOrchestrator::Writes(prompt, 0, first, writes).rows, 19U);
+  EXPECT_TRUE(writes.empty());
+  // Every row: port rows follow prompt rows; the last row alone: row 0.
+  en::PromptWork every{
+      .tokens = tokens, .all_outputs = true, .hidden = true, .port = {.address = 1, .bytes = 1}};
+  EXPECT_EQ(en::PublishedRows(every), 1100U);
+  EXPECT_EQ(en::PrefillOrchestrator::Writes(every, 0, first, writes).first, 0U);
+  every.all_outputs = false;
+  EXPECT_EQ(en::PublishedRows(every), 1U);
+  // Unsorted, overlapping, empty or out-of-range spans are refused.
+  for (const auto bad :
+       {std::array<en::RowSpan, 2>{{{10, 5}, {3, 2}}}, std::array<en::RowSpan, 2>{{{3, 5}, {7, 2}}},
+        std::array<en::RowSpan, 2>{{{3, 0}, {7, 2}}},
+        std::array<en::RowSpan, 2>{{{3, 1}, {1099, 2}}}}) {
+    en::PromptWork p{.tokens = tokens, .hidden = true, .select = bad};
+    EXPECT_FALSE(en::ValidSelection(p));
+  }
+  // A plain prompt publishes nothing.
+  EXPECT_EQ(en::PublishedRows(en::PromptWork{.tokens = tokens}), 0U);
+}
+}  // namespace

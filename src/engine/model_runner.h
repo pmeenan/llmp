@@ -280,6 +280,29 @@ struct FeatureFrom {
   std::uint32_t position = 0;
 };
 
+// A consumer-owned device range a hidden step's rows (planner::Segment::
+// hidden) are copied into, on the runner's stream inside the step's own job,
+// after its graph: the job's positive completion is the proof the range
+// holds them. `owner` is the PagedModel owner whose reserved memory holds it:
+// the range must be PagedNode::Covered for that owner as live state, runtime
+// or communication memory (never the shared scratch workspace, which the next
+// job reuses, nor weights). The runner checks that and every copy's bounds
+// before queueing; it never reserves, charges, pins or frees the range.
+struct HiddenPort {
+  std::uint64_t address = 0;
+  std::uint64_t bytes = 0;  // 0: no device port
+  int owner = 0;
+};
+// One copy of a hidden segment's output rows [output, output + rows) into
+// the port's rows from `port_row` on: port.address + port_row * row bytes,
+// a row the final norm's width in F32 (the segment's hidden slot's bytes
+// over its outputs).
+struct HiddenWrite {
+  std::uint32_t output = 0;
+  std::uint32_t rows = 0;
+  std::uint64_t port_row = 0;
+};
+
 // One segment's host data for a step, by the shape's segment order.
 struct SegmentWork {
   std::span<const std::int32_t> tokens{};  // kTokens inputs: one a row
@@ -290,6 +313,11 @@ struct SegmentWork {
   // tokens; an explicit StepRequest side_rows
   // remains authoritative and is never partially replaced from history.
   std::span<const std::int32_t> history{};
+  // A hidden segment's device publication (docs: the I2 port contract):
+  // its writes into the port, borrowed for the synchronous step. Empty:
+  // host outputs only.
+  HiddenPort port{};
+  std::span<const HiddenWrite> writes{};
 };
 
 class ModelRunner;
@@ -314,7 +342,7 @@ class StepAuthorization {
   std::uint16_t stage_ = 0;
   planner::Phase phase_ = planner::Phase::kPrefill;
   std::uint32_t past_ = 0, rows_ = 0, outputs_ = 0;
-  bool want_head_ = false, greedy_ = false;
+  bool want_head_ = false, greedy_ = false, hidden_ = false;
   FeatureFrom feature_;
   Part part_ = Part::kNone;
   std::optional<StateBorrowPermit> borrowed_{};
@@ -521,6 +549,10 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // its device choices came from, so a step's HeadRowReadback can read any
   // of its greedy owners' rows (into staging that holds one).
   bool retains_head_rows() const { return retains_head_rows_; }
+  // Setup measured hidden steps (a setup shape with Segment::hidden): one
+  // published final-norm row's bytes (width × 4); 0 when none was measured,
+  // so a hidden prompt would step unmeasured shapes and is refused.
+  std::uint64_t hidden_row_bytes() const { return hidden_row_bytes_; }
   bool graphs() const { return programs_.runs().graphs(); }
   void set_graphs(bool on) { programs_.runs().set_graphs(on); }
   // Its counts, as one JSON object (the runtime's report).
@@ -576,11 +608,13 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
       const kernels::StepProgram& program, const StepRequest& request) const;
   // The device copies carrying each segment's next features (a drafter
   // head's) to its slot's carry on the step's stage.
-  std::expected<std::vector<RunCopy>, std::string> CarryCopies(
-      const kernels::StepProgram& program, const planner::StepShape& shape) const;
+  // And each hidden segment's rows to its consumer's port (HiddenWrite),
+  // after the step's graph like the carries.
+  std::expected<std::vector<RunCopy>, std::string> CarryCopies(const kernels::StepProgram& program,
+                                                               const StepRequest& request) const;
   Status EmitFeatureCopies(const kernels::StepProgram& program, const StepRequest& request,
                            CopySink& into) const;
-  Status EmitCarryCopies(const kernels::StepProgram& program, const planner::StepShape& shape,
+  Status EmitCarryCopies(const kernels::StepProgram& program, const StepRequest& request,
                          CopySink& into) const;
   std::uint64_t CarryAddress(std::uint32_t slot, std::size_t stage) const;
   void ForgetCarry(std::uint32_t slot);
@@ -695,6 +729,7 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   std::byte* outputs_staging_ = nullptr;
   std::uint64_t outputs_staging_bytes_ = 0;
   bool retains_head_rows_ = false;  // Setup's: HeadRowReadback works
+  std::uint64_t hidden_row_bytes_ = 0;  // Setup's: hidden_row_bytes()
   Mapped snapshots_;                // every slot's stages' verify snapshots
   struct CommitPlace {
     CommitBuffer buffer;

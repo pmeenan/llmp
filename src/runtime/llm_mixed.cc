@@ -28,7 +28,7 @@ Status Llm::RunCausalWave(std::span<PromptSession* const> prompts,
   for (std::size_t i = 0; i < prompts.size(); ++i) {
     auto* session = prompts[i];
     if (!session || &session->model_ != this || session->done() || session->advancing_ ||
-        session->scoring_)
+        session->scoring_ || session->hidden_)
       return Error("mixed causal dispatch has an inactive or foreign prompt");
     const auto unit = session->NextUnit();
     if (!unit || unit->phase != PromptSession::Phase::kChunk ||

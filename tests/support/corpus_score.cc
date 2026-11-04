@@ -235,8 +235,8 @@ engine::Status CheckCorpusHead(const kernels::LowerInput& input,
     return Error("corpus lower must return exactly one head per owner");
   std::array<const kernels::OutputSlot*, CorpusScore::kMaxDocuments> outputs{};
   for (const auto& out : program.outputs()) {
-    if (out.segment >= shape.segments.size() || out.features || outputs[out.segment] ||
-        out.tensor != input.token->step.logits)
+    if (out.segment >= shape.segments.size() || out.kind != kernels::OutputKind::kHead ||
+        outputs[out.segment] || out.tensor != input.token->step.logits)
       return Error("corpus lower returned another tensor/joined/duplicate/feature output");
     outputs[out.segment] = &out;
   }

@@ -597,8 +597,13 @@ std::expected<std::unique_ptr<kn::StepProgram>, std::string> FakeStepSource::Bui
                            (options_.logits != 0 ? std::uint64_t{options_.logits} * sizeof(float)
                                                  : sizeof(FakeRow));
       s.out = place(bytes);
-      outputs.push_back(
-          {.device_address = s.out, .bytes = bytes, .tensor = {}, .segment = segment});
+      // A hidden segment's rows are its final-norm rows (I2): the same
+      // fake rows, published as kHidden.
+      outputs.push_back({.device_address = s.out,
+                         .bytes = bytes,
+                         .tensor = {},
+                         .segment = segment,
+                         .kind = seg.hidden ? kn::OutputKind::kHidden : kn::OutputKind::kHead});
       if (seg.greedy && options_.logits != 0 && options_.retained) {
         const std::uint64_t kept = std::uint64_t{seg.outputs} * options_.logits * sizeof(float);
         s.kept = place(kept);
@@ -618,7 +623,7 @@ std::expected<std::unique_ptr<kn::StepProgram>, std::string> FakeStepSource::Bui
                        .bytes = std::uint64_t{s.outputs} * feature_bytes,
                        .tensor = {},
                        .segment = static_cast<std::uint8_t>(i),
-                       .features = true});
+                       .kind = kn::OutputKind::kFeatures});
   }
   if (shape.phase == pl::Phase::kCommit) {
     inputs.clear();

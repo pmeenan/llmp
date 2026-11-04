@@ -2480,8 +2480,13 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       2026-10-02; *not served: `NodeBackend::Decide` refuses every model with
       `400 / invalid_model_type`; the head's IR graph is a test oracle
       (`tests/support/clef_head_oracle.{h,cc}`) that matches upstream PyTorch on the three
-      real heads; backbone hidden states, the head component and the adapter are open
-      under `C8`*): `POST /v1/systemone`, wire-compatible with TypeSafe's
+      real heads; backbone hidden states come from the engine's hidden prompts
+      (slice I2: solo rows match transformers and llama.cpp on Clef-Flash,
+      batched rows within the references' own spread); the head component
+      and the adapter are open under `C8`*; owed speed debt (D-085): the
+      Clef-Flash backbone's D256 attention at 4 query heads a KV head runs
+      GGML's vector kernel for prefill until its grouped MMA instance is
+      built and measured against llama.cpp): `POST /v1/systemone`, wire-compatible with TypeSafe's
       Jev/SystemOne OpenAPI spec, which the TypeSafe SDKs, gateways and
       Workers AI's Clef share.
       - **Test models:** `Cloudflare/clef` (Qwen3.8-27B backbone) and

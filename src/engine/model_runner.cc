@@ -203,6 +203,9 @@ std::expected<void, std::string> ModelRunner::CheckShape(const pl::StepShape& sh
     if (s.outputs > s.rows || (!s.want_head && s.outputs != 0)) {
       return Error(std::format("slot {}'s outputs exceed its rows", s.slot));
     }
+    if (s.hidden && (s.greedy || !s.want_head || s.origin_phase || shape.stage != 0)) {
+      return Error(std::format("slot {}'s hidden rows are a target prompt's final norm", s.slot));
+    }
     // D-092: a row-invariant step (an exact verify) reads what each owner
     // reads alone, never its peers' alignment or cells.
     if (shape.row_invariant && (shape.read_align != slots_.read_align(shape.stage) ||
@@ -580,8 +583,17 @@ Status ModelRunner::Setup() {
     pool = std::max(pool, measured->pool);
     for (const kn::OutputSlot& slot : p.outputs()) {
       // A drafter's next features: what one segment's carry holds at most.
-      if (slot.features && shape.stage != 0) {
+      if (slot.features() && shape.stage != 0) {
         carry[shape.stage] = std::max(carry[shape.stage], slot.bytes);
+      }
+      // A hidden step measured at setup: its final-norm row's bytes
+      // (hidden_row_bytes), which a hidden prompt's port is sized by.
+      if (slot.kind == kn::OutputKind::kHidden && slot.segment < shape.segments.size() &&
+          shape.segments[slot.segment].outputs != 0) {
+        const std::uint64_t row = slot.bytes / shape.segments[slot.segment].outputs;
+        if (hidden_row_bytes_ != 0 && hidden_row_bytes_ != row)
+          return Error("hidden steps measured different final-norm row widths");
+        hidden_row_bytes_ = row;
       }
     }
     // Whether each greedy target owner keeps the head logits its device
@@ -857,17 +869,51 @@ Status ModelRunner::EmitTapCarries(const pl::StepShape& shape, CopySink& copies)
 }
 
 std::expected<std::vector<RunCopy>, std::string> ModelRunner::CarryCopies(
-    const kn::StepProgram& program, const pl::StepShape& shape) const {
+    const kn::StepProgram& program, const StepRequest& request) const {
   Copies copies;
   CopySink into(copies);
-  if (auto emitted = EmitCarryCopies(program, shape, into); !emitted) return Error(emitted.error());
+  if (auto emitted = EmitCarryCopies(program, request, into); !emitted)
+    return Error(emitted.error());
   return copies;
 }
 
-Status ModelRunner::EmitCarryCopies(const kn::StepProgram& program, const pl::StepShape& shape,
+Status ModelRunner::EmitCarryCopies(const kn::StepProgram& program, const StepRequest& request,
                                     CopySink& copies) const {
+  const pl::StepShape& shape = request.shape;
   for (const kn::OutputSlot& out : program.outputs()) {
-    if (!out.features) continue;
+    if (out.kind == kn::OutputKind::kHidden) {
+      if (out.segment >= shape.segments.size() || out.segment >= request.work.size())
+        return Error("a step's hidden rows name no segment");
+      const SegmentWork& work = request.work[out.segment];
+      if (work.writes.empty()) continue;
+      const pl::Segment& seg = shape.segments[out.segment];
+      if (!seg.hidden || seg.outputs == 0 || out.bytes % seg.outputs != 0)
+        return Error("a step's hidden rows are not its segment's outputs");
+      const std::uint64_t row = out.bytes / seg.outputs;
+      const HiddenPort& port = work.port;
+      if (port.bytes == 0 || port.address > UINT64_MAX - port.bytes)
+        return Error("hidden rows written without their port");
+      // The consumer's own reserved memory, never the shared workspace a
+      // later job reuses (the port contract).
+      const auto covered = node_.Covered(port.address, port.bytes, port.owner);
+      if (!covered || (*covered != catalog::MemoryClass::kLiveState &&
+                       *covered != catalog::MemoryClass::kRuntime &&
+                       *covered != catalog::MemoryClass::kCommunication))
+        return Error("a hidden port is not its owner's reserved device memory");
+      for (const HiddenWrite& w : work.writes) {
+        if (w.rows == 0 || w.output > seg.outputs || w.rows > seg.outputs - w.output)
+          return Error("a hidden write passes its segment's outputs");
+        const std::uint64_t bytes = std::uint64_t{w.rows} * row;
+        std::uint64_t offset = 0;
+        if (__builtin_mul_overflow(w.port_row, row, &offset) || offset > port.bytes ||
+            bytes > port.bytes - offset)
+          return Error("a hidden write passes its port");
+        if (!copies.Push({port.address + offset, out.device_address + (w.output * row), bytes}))
+          return Error("hidden writes exceed their paid capacity");
+      }
+      continue;
+    }
+    if (!out.features()) continue;
     if (shape.stage == 0 || out.segment >= shape.segments.size() ||
         out.bytes > carry_bytes_.at(shape.stage)) {
       return Error("a step's next features pass their carry");
@@ -1484,7 +1530,8 @@ std::expected<void, StepRefusal> ModelRunner::CheckAdmission(
       authorization && authorization->runner_ == this && authorization->slot_ == slot &&
       authorization->stage_ == stage && authorization->past_ == segment.past &&
       authorization->rows_ == segment.rows && authorization->outputs_ == segment.outputs &&
-      authorization->want_head_ == segment.want_head && authorization->greedy_ == segment.greedy;
+      authorization->want_head_ == segment.want_head && authorization->greedy_ == segment.greedy &&
+      authorization->hidden_ == segment.hidden;
   if (segment.origin_phase) {
     const bool valid_decode = *segment.origin_phase == pl::Phase::kDecode && segment.rows == 1 &&
                               segment.want_head && segment.outputs == 1;

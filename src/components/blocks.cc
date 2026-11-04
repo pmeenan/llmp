@@ -397,7 +397,7 @@ std::expected<std::vector<RoleShape>, std::string> HeadShapes(const Instance& in
 
 struct MarkovOut {
   ir::TensorId logits{};
-  ir::TensorId features{};
+  ir::TensorId confidence{};
 };
 
 // The Markov head's bias of each segment's rows (in their order): row i's
@@ -459,7 +459,7 @@ std::expected<MarkovOut, std::string> Markov(Fragment& f, ir::TensorId logits, i
       joined_conf = joined_conf.valid() ? b.Concat(joined_conf, seg_conf, 1) : seg_conf;
     }
   }
-  return MarkovOut{.logits = joined, .features = joined_conf};
+  return MarkovOut{.logits = joined, .confidence = joined_conf};
 }
 
 bool HeadGathers(const Instance& in) { return in.params.Flag("gather"); }
@@ -507,7 +507,7 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
     auto markov = Markov(f, logits, rows);
     if (!markov) return std::unexpected(markov.error());
     FragmentOut out{.stream = f.stream, .logits = markov->logits};
-    if (markov->features.valid()) out.features = markov->features;
+    if (markov->confidence.valid()) out.confidence = markov->confidence;
     if (f.step.greedy()) out.greedy = b.Argmax(markov->logits, ir::ArgmaxNan::kIgnore);
     return out;
   }

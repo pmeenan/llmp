@@ -380,7 +380,8 @@ en::Status CheckOrdinaryHead(const kn::LowerInput& input, const kn::StepProgram&
     return std::unexpected("ordinary original head is not packed F32 full vocabulary");
   std::array<const kn::OutputSlot*, kOwners> outputs{};
   for (const auto& out : program.outputs()) {
-    if (out.segment >= owners || out.features || outputs[out.segment] || out.tensor != step.logits)
+    if (out.segment >= owners || out.kind != llmp::kernels::OutputKind::kHead ||
+        outputs[out.segment] || out.tensor != step.logits)
       return std::unexpected("ordinary outputs reorder or replace owner heads");
     outputs[out.segment] = &out;
   }

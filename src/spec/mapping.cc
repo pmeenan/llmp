@@ -306,11 +306,10 @@ class LoweredRule {
     const Expr* gate = nullptr;
     if (!r.when_key.empty()) {
       const Expr* key = Add({.kind = ExprKind::kValue, .name = r.when_key});
-      gate = r.when_int ? Binary(ExprKind::kEqual, key, Add({.literal = *r.when_int}))
-             : r.when_value.empty()
-                 ? Unary(ExprKind::kNot, Unary(ExprKind::kPresent, key))
-                 : Binary(ExprKind::kEqual, key,
-                          Add({.kind = ExprKind::kText, .name = r.when_value}));
+      gate = r.when_int             ? Binary(ExprKind::kEqual, key, Add({.literal = *r.when_int}))
+             : r.when_value.empty() ? Unary(ExprKind::kNot, Unary(ExprKind::kPresent, key))
+                                    : Binary(ExprKind::kEqual, key,
+                                             Add({.kind = ExprKind::kText, .name = r.when_value}));
     }
     if (!r.unless_fold.empty()) {
       const Expr* fold =
@@ -1468,21 +1467,34 @@ std::optional<std::size_t> ProvenanceIndex(std::span<const AuxiliaryNamespace> k
 }
 
 std::span<const Mapping* const> Mappings() {
-  static const std::array all = {
-      &mappings::Gemma2Mapping(),       &mappings::Gemma3Mapping(),
-      &mappings::Gemma4Mapping(),       &mappings::Gemma4AssistantMapping(),
-      &mappings::Qwen38Mapping(),       &mappings::Qwen38MtpMapping(),
-      &mappings::Dsv4Mapping(),         &mappings::DsparkMapping(),
-      &mappings::Qwen2Mapping(),        &mappings::Qwen35Mapping(),
-      &mappings::LlamaMapping(),        &mappings::MistralMapping(),
-      &mappings::Phi3Mapping(),         &mappings::CommandRMapping(),
-      &mappings::Cohere2Mapping(),      &mappings::KimiLinearMapping(),
-      &mappings::DeepSeek2Mapping(),    &mappings::Mistral4Mapping(),
-      &mappings::QwenImageVaeMapping(), &mappings::MingTransformerMapping(),
-      &mappings::NemotronHMapping(),    &mappings::GptOssMapping(),
-      &mappings::Mimo2Mapping(),        &mappings::Llama4Mapping(),
-      &mappings::MuseGlimmerMapping(),  &mappings::Eagle3Mapping(),
-      &mappings::Qwen35MtpMapping()};
+  static const std::array all = {&mappings::Gemma2Mapping(),
+                                 &mappings::Gemma3Mapping(),
+                                 &mappings::Gemma4Mapping(),
+                                 &mappings::Gemma4AssistantMapping(),
+                                 &mappings::Qwen38Mapping(),
+                                 &mappings::Qwen38MtpMapping(),
+                                 &mappings::Dsv4Mapping(),
+                                 &mappings::DsparkMapping(),
+                                 &mappings::Qwen2Mapping(),
+                                 &mappings::Qwen35Mapping(),
+                                 &mappings::ClefBackboneMapping(),
+                                 &mappings::LlamaMapping(),
+                                 &mappings::MistralMapping(),
+                                 &mappings::Phi3Mapping(),
+                                 &mappings::CommandRMapping(),
+                                 &mappings::Cohere2Mapping(),
+                                 &mappings::KimiLinearMapping(),
+                                 &mappings::DeepSeek2Mapping(),
+                                 &mappings::Mistral4Mapping(),
+                                 &mappings::QwenImageVaeMapping(),
+                                 &mappings::MingTransformerMapping(),
+                                 &mappings::NemotronHMapping(),
+                                 &mappings::GptOssMapping(),
+                                 &mappings::Mimo2Mapping(),
+                                 &mappings::Llama4Mapping(),
+                                 &mappings::MuseGlimmerMapping(),
+                                 &mappings::Eagle3Mapping(),
+                                 &mappings::Qwen35MtpMapping()};
   return all;
 }
 

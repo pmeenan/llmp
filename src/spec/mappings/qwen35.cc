@@ -322,6 +322,9 @@ constexpr auto kQwen35TensorAliases = Aliases(
 constexpr std::array<std::string_view, 7> kQwen35IgnoredPrefixes{
     "model.vision_tower.",    "model.visual.", "vision_tower.",      "visual.",
     "multi_modal_projector.", "mtp.",          "language_model.mtp."};
+// The Clef GGUF's decision head: `decision.*`, its blocks `dec.blk.*` and
+// its question-type embedding `token_types.weight`.
+constexpr std::array<std::string_view, 3> kClefIgnoredPrefixes{"decision.", "dec.", "token_types."};
 constexpr std::array kQwen35Requirements = {
     ScalarRequirement{.key = "rope.mrope_interleaved", .optional = true, .boolean = true},
     ScalarRequirement{
@@ -355,6 +358,25 @@ constexpr std::array kQwen35Lists = {
                     .sections_of = "attention.key_length",
                     .sections_multiplier_key = "rope.partial_rotary_factor"},
 };
+// llama.cpp's GGUF conversion of the Clef decision models (arch `clef`, its
+// keys under `clef.`): a Qwen3.5 backbone, which this mapping reads, plus
+// the decision head (`decision.*` tensors, `clef.decision.*` keys), a stage
+// of its own in a decision composition (the I2 port contract), never part
+// of this target stage.
+constexpr auto kClefAuxiliary = [] {
+  std::array<AuxiliaryNamespace, kQwen35Auxiliary.size() + 3> out{};
+  std::ranges::copy(kQwen35Auxiliary, out.begin());
+  out[kQwen35Auxiliary.size()] = AuxiliaryNamespace{
+      "clef.ssm.inner_size", "linear value width stated by its output projection",
+      "blk.0.ssm_out.weight", 0};
+  out[kQwen35Auxiliary.size() + 1] =
+      AuxiliaryNamespace{"clef.decision.", "the decision head's metadata (its own stage)"};
+  // The decision head's LayerNorm epsilon (the backbone's RMS norms read
+  // attention.layer_norm_rms_epsilon).
+  out[kQwen35Auxiliary.size() + 2] = AuxiliaryNamespace{
+      "clef.attention.layer_norm_epsilon", "the decision head's LayerNorm epsilon (its own stage)"};
+  return out;
+}();
 constexpr Mapping kQwen35Mapping{
     .architecture = "qwen35",
     .source_architectures = kQwen35SourceArchitectures,
@@ -574,8 +596,22 @@ constexpr Mapping kQwen35MtpMapping{
     .extended_components = true,
     .ignored_tensors = kQwen35MtpIgnored,
 };
+
+// The Clef GGUF's backbone: the same tables under the GGUF's own
+// architecture and key namespace.
+constexpr std::array<std::string_view, 1> kClefContainers{"gguf"};
+constexpr Mapping kClefMapping = [] {
+  Mapping m = kQwen35Mapping;
+  m.architecture = "clef";
+  m.source_architectures = {};
+  m.containers = kClefContainers;
+  m.auxiliary = kClefAuxiliary;
+  m.ignored_tensor_prefixes = kClefIgnoredPrefixes;
+  return m;
+}();
 }  // namespace
 
 const Mapping& Qwen35Mapping() { return kQwen35Mapping; }
 const Mapping& Qwen35MtpMapping() { return kQwen35MtpMapping; }
+const Mapping& ClefBackboneMapping() { return kClefMapping; }
 }  // namespace llmp::spec::mappings

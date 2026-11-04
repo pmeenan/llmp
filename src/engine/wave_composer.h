@@ -64,6 +64,9 @@ struct PendingWork {
   bool greedy = false;
   bool row_invariant = false;
   bool alone = false;  // steps by itself (RunWave's fallback)
+  // Its outputs are its final norm's rows (planner::Segment::hidden): it
+  // joins only other hidden work.
+  bool hidden = false;
 };
 
 struct ComposedStep {

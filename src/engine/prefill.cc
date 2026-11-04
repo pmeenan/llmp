@@ -30,23 +30,108 @@ std::uint32_t PrefillOrchestrator::ChunkRows(const PromptWork& prompt, std::uint
   return rows;
 }
 
+namespace {
+// The selected rows of a hidden prompt in [at, at + rows), and how many
+// selected rows precede `at`.
+std::pair<std::uint64_t, std::uint64_t> Selected(const PromptWork& prompt, std::uint32_t at,
+                                                 std::uint32_t rows) {
+  std::uint64_t in = 0, before = 0;
+  const std::uint64_t end = std::uint64_t{at} + rows;
+  for (const RowSpan& s : prompt.select) {
+    const std::uint64_t first = s.first, last = std::uint64_t{s.first} + s.rows;
+    before += std::min(last, std::uint64_t{at}) - std::min(first, std::uint64_t{at});
+    const std::uint64_t lo = std::max(first, std::uint64_t{at}), hi = std::min(last, end);
+    if (hi > lo) in += hi - lo;
+  }
+  return {in, before};
+}
+}  // namespace
+
+bool ValidSelection(const PromptWork& prompt) {
+  std::uint64_t end = 0;
+  for (std::size_t i = 0; i < prompt.select.size(); ++i) {
+    const RowSpan& s = prompt.select[i];
+    if (s.rows == 0 || (i > 0 && s.first < end) ||
+        std::uint64_t{s.first} + s.rows > prompt.tokens.size())
+      return false;
+    end = std::uint64_t{s.first} + s.rows;
+  }
+  return true;
+}
+
+std::uint64_t PublishedRows(const PromptWork& prompt) {
+  if (!prompt.hidden || prompt.tokens.empty()) return 0;
+  if (!prompt.select.empty()) {
+    std::uint64_t n = 0;
+    for (const RowSpan& s : prompt.select) n += s.rows;
+    return n;
+  }
+  if (!prompt.want_head) return 0;
+  return prompt.all_outputs ? prompt.tokens.size() : 1;
+}
+
+PrefillOrchestrator::Publication PrefillOrchestrator::Writes(const PromptWork& prompt,
+                                                             std::uint32_t at,
+                                                             const PendingWork& chunk,
+                                                             std::vector<HiddenWrite>& into) {
+  if (!prompt.hidden || chunk.outputs == 0) return {};
+  if (prompt.select.empty()) {
+    // Every row (all_outputs: port rows are prompt rows) or the last.
+    const std::uint64_t first = prompt.port_row + (prompt.all_outputs ? at : 0);
+    if (prompt.port.bytes != 0)
+      into.push_back({.output = 0, .rows = chunk.outputs, .port_row = first});
+    return {.first = first, .rows = chunk.outputs};
+  }
+  // A chunk with a selected row returns every row's outputs (ChunkAt).
+  const auto [count, before] = Selected(prompt, at, chunk.rows);
+  std::uint64_t row = prompt.port_row + before;
+  const std::uint64_t end = std::uint64_t{at} + chunk.rows;
+  for (const RowSpan& s : prompt.select) {
+    const std::uint64_t lo = std::max<std::uint64_t>(s.first, at);
+    const std::uint64_t hi = std::min<std::uint64_t>(std::uint64_t{s.first} + s.rows, end);
+    if (hi <= lo) continue;
+    if (prompt.port.bytes != 0) {
+      // Contiguous selected rows of the chunk coalesce into one copy.
+      if (!into.empty() && into.back().port_row + into.back().rows == row &&
+          into.back().output + into.back().rows == lo - at)
+        into.back().rows += static_cast<std::uint32_t>(hi - lo);
+      else
+        into.push_back({.output = static_cast<std::uint32_t>(lo - at),
+                        .rows = static_cast<std::uint32_t>(hi - lo),
+                        .port_row = row});
+    }
+    row += hi - lo;
+  }
+  return {.first = prompt.port_row + before, .rows = static_cast<std::uint32_t>(count)};
+}
+
 PendingWork PrefillOrchestrator::ChunkAt(const PromptWork& prompt, std::uint32_t at) const {
   const std::uint32_t rows = ChunkRows(prompt, at);
   const bool last = at + rows == prompt.tokens.size();
-  const bool head = last ? prompt.want_head : !options_.state_only;
+  bool head = last ? prompt.want_head : !options_.state_only;
+  bool every = prompt.all_outputs;
+  // A selecting hidden prompt's head runs exactly where it publishes.
+  if (prompt.hidden && !prompt.select.empty()) {
+    head = rows != 0 && Selected(prompt, at, rows).first != 0;
+    every = true;
+  } else if (prompt.hidden) {
+    // Every row is published from every chunk, or only the prompt's last.
+    head = prompt.all_outputs ? rows != 0 : last && prompt.want_head;
+  }
   return {.slot = prompt.slot,
           .stage = prompt.stage,
           .phase = pl::Phase::kPrefill,
           .past = static_cast<std::uint32_t>(std::min<std::uint64_t>(
               std::uint64_t{prompt.past} + at, std::numeric_limits<std::uint32_t>::max())),
           .rows = rows,
-          .outputs = !head                ? 0U
-                     : prompt.all_outputs ? rows
-                                          : 1U,
+          .outputs = !head   ? 0U
+                     : every ? rows
+                             : 1U,
           .want_head = head,
           .greedy = false,
           .row_invariant = false,
-          .alone = false};
+          .alone = false,
+          .hidden = prompt.hidden && head};
 }
 
 std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
@@ -124,7 +209,11 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
       next.past = stages[depth].first;
       next.rows = stages[depth].rows;
       next.want_head = stages[depth].want_head;
-      next.greedy = next.want_head && unit.prompt_greedy;
+      // A hidden prompt's predicted heads follow its hints (a selection's
+      // head chunks are the ones holding a selected row) and publish
+      // every row (all_outputs), never tokens.
+      next.greedy = next.want_head && unit.prompt_greedy && !unit.hidden;
+      next.hidden = next.want_head && unit.hidden;
       next.outputs = next.want_head ? (unit.all_outputs ? next.rows : 1U) : 0U;
       pending.push_back(next);
     }
@@ -409,12 +498,36 @@ PrefillReport PrefillOrchestrator::Step(std::span<const PromptWork> prompts) {
     refused.refusal = StepRefusal{.what = payment.error(), .capacity_refused = true};
     return refused;
   }
+  // Each hidden prompt's port writes, borrowed by its unit's work for the
+  // synchronous wave (paid with the units: at most a write per selected
+  // span, or one).
+  std::uint64_t write_count = 0;
+  for (const auto& prompt : prompts) {
+    if (!prompt.hidden) continue;
+    if (!ValidSelection(prompt)) {
+      PrefillReport refused;
+      refused.refusal = StepRefusal{.what = "a hidden prompt's selection is not sorted spans"};
+      return refused;
+    }
+    write_count += std::max<std::size_t>(1, prompt.select.size());
+  }
+  auto writes_payment = runner_.PayHostMetadata(write_count * sizeof(HiddenWrite) + 64);
+  if (!writes_payment) {
+    PrefillReport refused;
+    refused.refusal = StepRefusal{.what = writes_payment.error(), .capacity_refused = true};
+    return refused;
+  }
+  std::vector<HiddenWrite> writes;
+  writes.reserve(static_cast<std::size_t>(write_count));
+  std::vector<Publication> published(prompts.size());
   std::vector<PrefillUnit> units;
   units.reserve(prompts.size());
   for (const auto& prompt : prompts) {
     const auto chunk = ChunkAt(prompt, 0);
     const auto next = ChunkAt(prompt, chunk.rows);
     const auto after = ChunkAt(prompt, chunk.rows + next.rows);
+    const std::size_t first_write = writes.size();
+    published[units.size()] = Writes(prompt, 0, chunk, writes);
     units.push_back(
         {.current = chunk,
          .work = {.tokens = prompt.tokens.first(chunk.rows),
@@ -433,9 +546,20 @@ PrefillReport PrefillOrchestrator::Step(std::span<const PromptWork> prompts) {
          .remaining = {},
          .decode_greedy = false,
          .verify_greedy = false,
-         .all_outputs = prompt.all_outputs});
+         // A selecting hidden prompt's head chunks return every row
+         // (ChunkAt), which the lookahead's predicted outputs follow.
+         .all_outputs = prompt.all_outputs || (prompt.hidden && !prompt.select.empty()),
+         .hidden = prompt.hidden});
+    units.back().work.port = prompt.port;
+    units.back().work.writes = std::span(writes).subspan(first_write);
   }
-  return StepPrepared(units);
+  auto report = StepPrepared(units);
+  for (std::size_t i = 0; i < report.outcomes_.size(); ++i) {
+    if (report.outcomes_[i].refusal) continue;
+    report.outcomes_[i].published = published[i].rows;
+    report.outcomes_[i].published_first = published[i].first;
+  }
+  return report;
 }
 
 PrefillReport PrefillOrchestrator::StepPrepared(std::span<const PrefillUnit> units,

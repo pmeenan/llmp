@@ -335,6 +335,9 @@ struct FragmentOut {
   ir::TensorId logits{};
   ir::TensorId greedy{};
   ir::TensorId features{};
+  // A block drafter's per-row confidence in its proposals (F32 [1,
+  // outputs], a Markov head's confidence projection): host output only.
+  ir::TensorId confidence{};
   // The streams it wrote (a stage of several streams; invalid: unchanged).
   ir::TensorId residual{};
   // What the next component of its layer reads (Fragment::carry, carry2).

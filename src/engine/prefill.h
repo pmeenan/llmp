@@ -60,6 +60,12 @@ struct PrefillOptions {
   bool state_only = true;  // nonfinal chunks skip the head
 };
 
+// Prompt rows [first, first + rows) a hidden prompt publishes (row 0 is
+// the prompt's first token, at position `past`).
+struct RowSpan {
+  std::uint32_t first = 0, rows = 0;
+};
+
 // One prompt's work: the tokens not yet prefilled, after its slot's
 // positions.
 struct PromptWork {
@@ -76,7 +82,28 @@ struct PromptWork {
   // Full history through these prompt tokens, required by stages whose
   // steps read their owners' histories (side-row lookups).
   std::span<const std::int32_t> history{};
+  // A hidden prompt (planner::Segment::hidden): its head publishes the
+  // final norm's rows instead of logits, a prefill-only program. Without
+  // `select`, every row with all_outputs, else the last; with it exactly
+  // those rows (sorted, disjoint, nonempty spans within the tokens): a
+  // chunk holding none of them is a state-only cut, one holding any
+  // returns every row's outputs and publishes the selected ones.
+  bool hidden = false;
+  std::span<const RowSpan> select{};
+  // Where published rows go on the device (bytes 0: host outputs only):
+  // packed in prompt order, the k-th row these tokens publish at port row
+  // port_row + k (port_row: the rows this prompt's earlier calls published,
+  // PrefillOutcome::published summed). `select` is in rows of `tokens`.
+  HiddenPort port{};
+  std::uint64_t port_row = 0;
 };
+
+// The rows a hidden prompt publishes: its selection's, else every row
+// (all_outputs) or its last; 0 for a prompt that is not hidden.
+std::uint64_t PublishedRows(const PromptWork& prompt);
+// Whether a hidden prompt's selection is sorted, disjoint, nonempty spans
+// within its tokens.
+bool ValidSelection(const PromptWork& prompt);
 
 // Production input: an exact chunk and the session's actual next geometry.
 // Histories/tokens are borrowed only for the synchronous StepPrepared call.
@@ -92,6 +119,7 @@ struct PrefillUnit {
   std::optional<std::uint32_t> remaining{};
   bool prompt_greedy = false, decode_greedy = false, verify_greedy = false, all_outputs = false;
   bool generation_expected = false, sampling = false;
+  bool hidden = false;  // a hidden prompt's (PromptWork::hidden): predicted heads are hidden
 };
 struct PrefillPeer {
   PendingWork next;  // exact next decode coordinate, including its output mode
@@ -124,6 +152,11 @@ struct PrefillOutcome {
   std::uint32_t first_row = 0;
   std::uint32_t first_output = 0;
   RunPath path = RunPath::kEager;
+  // A hidden chunk's publication: how many rows it published, and the port
+  // (packed) row of its first (host outputs keep every output row; the
+  // published ones are the chunk's selected rows).
+  std::uint32_t published = 0;
+  std::uint64_t published_first = 0;
 };
 
 class PrefillReport {
@@ -167,6 +200,15 @@ class PrefillOrchestrator {
   std::uint32_t ChunkRows(const PromptWork& prompt, std::uint32_t at) const;
   // The pending work of that chunk.
   PendingWork ChunkAt(const PromptWork& prompt, std::uint32_t at) const;
+  // A hidden chunk's writes into its prompt's port (its selected rows,
+  // contiguous ones coalesced), appended to `into`; the port row of its
+  // first published row and how many it publishes.
+  struct Publication {
+    std::uint64_t first = 0;
+    std::uint32_t rows = 0;
+  };
+  static Publication Writes(const PromptWork& prompt, std::uint32_t at, const PendingWork& chunk,
+                            std::vector<HiddenWrite>& into);
 
   // One completed unit: every prompt's next chunk.
   PrefillReport Step(std::span<const PromptWork> prompts);

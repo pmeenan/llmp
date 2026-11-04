@@ -20,7 +20,10 @@
 
 #include <fstream>
 
+#include "engine/support.h"
 #include "llm_fixture.h"
+#include "providers/device_runtime.h"
+#include "scheduler/commands.h"
 
 namespace {
 using namespace llmp::test_support::llm_fixture;
@@ -2912,4 +2915,140 @@ TEST_F(EngineLlmTest,
   Stop();
 }
 
+}  // namespace
+
+namespace {
+using namespace llmp::test_support::llm_fixture;
+// I2: Branch::BeginHiddenPrompt and the RunPrefill hidden path on the fake
+// backend: every row and selected spans across chunks packed into the
+// consumer's port, published_rows, the hidden-only CanJoin rule and the
+// refusals (no measured hidden shapes, a port too small, a bad selection,
+// generation, a plain peer).
+class HiddenPromptLlmTest : public LlmFixture {
+ protected:
+  // Every row's bytes the fake publishes (its logits rows).
+  static constexpr std::uint64_t kRow = std::uint64_t{kWidth} * sizeof(float);
+  std::vector<std::byte> ReadPort(std::uint64_t offset, std::uint64_t bytes) {
+    std::vector<llmp::catalog::ExtentId> staging;
+    auto host = node_->Pinned((bytes + kExtent - 1) / kExtent * kExtent, 0, staging);
+    EXPECT_TRUE(host.has_value());
+    if (!host) return {};
+    EXPECT_TRUE(node_->Job(
+        llm_->request_closure(),
+        [&](llmp::providers::NativeStream native) {
+          return llmp::providers::CopyAsync(native, *host,
+                                            en::support::Pointer(hidden_port_ + offset), bytes,
+                                            llmp::providers::CopyKind::kDeviceToHost)
+                         .ok()
+                     ? llmp::scheduler::JobResult::kQueued
+                     : llmp::scheduler::JobResult::kUnknown;
+        },
+        "read the hidden port", llm_->paged().stream()));
+    const auto* b = static_cast<const std::byte*>(*host);
+    std::vector<std::byte> out(b, b + bytes);
+    (void)node_->FreePinned(*host);
+    return out;
+  }
+  // A hidden prompt run to completion alone: its published rows.
+  std::uint64_t RunAlone(rt::Llm::PromptSession& session) {
+    while (!session.done()) {
+      auto advanced = session.Advance();
+      EXPECT_TRUE(advanced) << Why(advanced);
+      if (!advanced) break;
+    }
+    EXPECT_TRUE(session.last().empty());
+    return session.published_rows();
+  }
+};
+
+TEST_F(HiddenPromptLlmTest, AModelWithoutHiddenShapesRefusesHiddenPrompts) {
+  Start(false, false);
+  const auto prompt = Prompt(100, 3);
+  auto begun = BranchAt(0).BeginHiddenPrompt(prompt, {}, {.address = 4096, .bytes = 1 << 20});
+  ASSERT_FALSE(begun.has_value());
+  EXPECT_NE(begun.error().find("not set up for hidden prompts"), std::string::npos);
+}
+
+TEST_F(HiddenPromptLlmTest, RowsAndSpansPackAcrossChunksAndJoinOnlyHiddenPeers) {
+  hidden_shapes_ = true;
+  hidden_port_bytes_ = 4 * kExtent;
+  Start(false, false);
+  ASSERT_NE(hidden_port_, 0U);
+  ASSERT_EQ(llm_->runner().hidden_row_bytes(), kRow);
+  const auto prompt = Prompt(150, 3);  // chunks of 64, 64 and 22 rows
+  rt::Llm::Branch& a = BranchAt(0);
+  rt::Llm::Branch& b = BranchAt(1);
+  const en::HiddenPort whole{.address = hidden_port_, .bytes = 2 * kExtent, .owner = 0};
+  const en::HiddenPort part{
+      .address = hidden_port_ + 2 * kExtent, .bytes = 2 * kExtent, .owner = 0};
+  // Refusals before any work.
+  EXPECT_FALSE(a.BeginHiddenPrompt(prompt, {},
+                                   {.address = hidden_port_, .bytes = 150 * kRow - 1, .owner = 0}));
+  EXPECT_FALSE(a.BeginHiddenPrompt(prompt, {}, {}));
+  const std::array bad{en::RowSpan{.first = 10, .rows = 5}, en::RowSpan{.first = 12, .rows = 3}};
+  EXPECT_FALSE(a.BeginHiddenPrompt(prompt, bad, whole));
+  EXPECT_FALSE(a.HasRetainedState());
+  // Every row on branch a, beside spans across both chunk boundaries and a
+  // span in the last chunk on branch b: joined waves of hidden sessions.
+  const std::array spans{en::RowSpan{.first = 3, .rows = 7}, en::RowSpan{.first = 60, .rows = 10},
+                         en::RowSpan{.first = 120, .rows = 15},
+                         en::RowSpan{.first = 148, .rows = 2}};
+  Open({&a, &b});
+  auto all = a.BeginHiddenPrompt(prompt, {}, whole);
+  ASSERT_TRUE(all.has_value()) << all.error();
+  auto some = b.BeginHiddenPrompt(prompt, spans, part);
+  ASSERT_TRUE(some.has_value()) << some.error();
+  EXPECT_TRUE((*all)->hidden());
+  // Reuse units first, alone.
+  for (auto* s : {all->get(), some->get()})
+    while (!s->done() && s->NextUnit() &&
+           s->NextUnit()->phase != rt::Llm::PromptSession::Phase::kChunk)
+      ASSERT_TRUE(s->Advance());
+  EXPECT_TRUE((*all)->CanJoin(**some));
+  const std::array<rt::PrefillGoOn, 2> go_on{};
+  while (!(*all)->done() && !(*some)->done()) {
+    const std::array<rt::Llm::PromptSession*, 2> both = {all->get(), some->get()};
+    auto ran = llm_->RunPromptWave(both, go_on);
+    ASSERT_TRUE(ran) << Why(ran);
+  }
+  EXPECT_EQ(RunAlone(**all), 150U);
+  EXPECT_EQ(RunAlone(**some), 34U);
+  EXPECT_GE(llm_->counts().joined_prefill_steps, 1U);
+  // The selected rows equal the same rows of every row's publication,
+  // packed in prompt order.
+  const auto every = ReadPort(0, 150 * kRow);
+  const auto packed = ReadPort(2 * kExtent, 34 * kRow);
+  std::uint64_t k = 0;
+  for (const auto& span : spans)
+    for (std::uint32_t r = span.first; r < span.first + span.rows; ++r, ++k)
+      EXPECT_EQ(std::memcmp(packed.data() + k * kRow, every.data() + std::uint64_t{r} * kRow, kRow),
+                0)
+          << "port row " << k << " (prompt row " << r << ")";
+  // A hidden session never generates.
+  rt::GenerateOptions options;
+  options.max_tokens = 4;
+  rt::Generation out;
+  EXPECT_FALSE((*all)->BeginGeneration(options, out).has_value());
+  for (auto* s : {all->get(), some->get()}) ASSERT_TRUE(s->Finish());
+  // A plain prompt never joins a hidden one.
+  ASSERT_TRUE(a.Clear());
+  ASSERT_TRUE(b.Clear());
+  auto plain = a.BeginPrompt(prompt);
+  ASSERT_TRUE(plain.has_value()) << plain.error();
+  auto hidden = b.BeginHiddenPrompt(prompt, {}, whole);
+  ASSERT_TRUE(hidden.has_value()) << hidden.error();
+  for (auto* s : {plain->get(), hidden->get()})
+    while (!s->done() && s->NextUnit() &&
+           s->NextUnit()->phase != rt::Llm::PromptSession::Phase::kChunk)
+      ASSERT_TRUE(s->Advance());
+  EXPECT_FALSE((*plain)->CanJoin(**hidden));
+  EXPECT_FALSE((*hidden)->CanJoin(**plain));
+  const std::array<rt::Llm::PromptSession*, 2> mixed = {plain->get(), hidden->get()};
+  EXPECT_FALSE(llm_->RunPromptWave(mixed, go_on));
+  for (auto* s : {plain->get(), hidden->get()}) {
+    s->Cancel();
+    (void)s->Finish();
+  }
+  Close();
+}
 }  // namespace
