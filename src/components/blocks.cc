@@ -2,7 +2,10 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: MIT AND Apache-2.0
 
-// norm.rms, version 1: rms_norm(x) · w over the stream (a final norm).
+// norm.rms, version 1: rms_norm(x) · w over the stream (a final norm); a
+// drafter's final norm may also give its output as the drafter's next
+// feature (`features`: an MTP drafter whose feature is its target's final
+// norm's output, llama.cpp's h_nextn).
 // scale.learned, version 1: the stream times one learned value (Gemma 4's
 // layer output scale), after the layer's residual add.
 // embedding.token, version 1: rows of a token table, scaled (Gemma's
@@ -63,6 +66,12 @@ constexpr std::array kNormParams{
               .most = 65536,
               .fallback = 0},
     ParamSpec{.name = "eps", .type = ParamType::kReal, .least = 0.0, .most = 1.0},
+    ParamSpec{.name = "features",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0.0},
 };
 constexpr std::array kNormRoles{
     WeightRole{.name = "weight", .encodings = kNormEncodings, .derived = kZeroCenteredNorm}};
@@ -91,7 +100,9 @@ std::expected<FragmentOut, std::string> NormEmit(Fragment& f) {
                                   : f.b.RmsNorm(f.stream, eps);
   ir::TensorId weight = NormScale(f.b, f.Weight(0));
   if (f.instance.params.Flag("norm_zero_centered")) weight = f.b.Scale(weight, 1.0F, 1.0F);
-  return FragmentOut{.stream = f.b.Mul(normed, weight)};
+  FragmentOut out{.stream = f.b.Mul(normed, weight)};
+  if (f.instance.params.Flag("features")) out.features = out.stream;
+  return out;
 }
 
 std::expected<void, std::string> NormReference(RefIO& io) {
@@ -108,6 +119,7 @@ std::expected<void, std::string> NormReference(RefIO& io) {
   } else {
     RmsRows(io.stream, width, F32(in.params.Real("eps")), weight);
   }
+  if (in.params.Flag("features")) io.features_out = io.stream;
   return {};
 }
 

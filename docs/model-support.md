@@ -169,6 +169,7 @@ are recorded separately as they complete.
 | [Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q1_0 | target | Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc) | not verified (1-bit Q1_0 on Qwen3.5, with Q4_1 DSpark drafter) |
 | [Ternary-Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q2_0 & PQ2_0 | target | Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc) | not verified (2-bit `kPq2_0` on Qwen3.5, with Q4_1 DSpark drafter; rotated Hadamard Bonsai-2 variants `prism.hadamard.*` refused) |
 | [Qwen3.8-27B GGUF](#qwen38-27b-gguf-q4_k_m) Q4_K_M | target | Served (M3.5, on the shared engine): context 262,144, 12 slots | resident-correct against llama.cpp v0.6.0 on the same GGUF (v1 depth bound failed: 2 hard mismatches, bound 0; passes the v2 bounds from the reference's self-variance); exact across swap paging |
+| [Qwen3.8-27B MTP](#qwen38-27b-mtp-drafter-q4_0) Q4_0 | drafter | Served (M3.5, on the shared engine), with its Q4_K_M target; speculation is the pair's default | draft logits within llama.cpp v0.6.0's own variance (D-gate passes); greedy equal or near-tie; decode 1.96× plain at C1; Q8_0 and BF16 siblings import and pass the short draft-logit gate (not approved) |
 | [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (9B, 27B, 35B-A3B, Ornith-1.5-27B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, safetensors, MLX affine, and EXL3 | import-only (hybrid linear attention schedule `lllf`, 3D expert tensors) |
 | [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, NVFP4, MLX 4-bit, and EXL3 | import-only (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
 | [Kimi Linear, GLM-4.7/5.1 & Mistral Small 4](#kimi-linear-glm-47-and-mistral-small-4) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF and EXL3 | import-only (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
@@ -981,6 +982,10 @@ primitive ([controls](experiments/qwen-device-masks/README.md)).
   ([publication proof](experiments/m35-source-fold/RESULTS.md)); complete index
   and tensor bytes are unchanged. Structural parameters and fold provenance
   come from the stored spec/manifest; kept GGUF bytes retain source provenance.
+- **Context and slots:** at the approval's 262,144 context, a 230,000-ID
+  prompt speculates to completion (11 of 12 drafts accepted), and 12 slots
+  at C12 complete with output equal to plain or parted at near ties; a
+  plain 230K control and 12 long prompts at once are not run.
 - **Other quantizations:** the binding takes any GGML type; the graph
   refuses one this build's products do not take. Matrix products cover
   Q8_0, Q4_0, Q2_0, the K-quants Q2_K–Q6_K, IQ1_S, IQ2_XXS/XS/S,
@@ -1147,6 +1152,49 @@ evidence only, not a composed pipeline or serving qualification. See the
 [U8 evidence report](experiments/m35-image-pipeline-data/RESULTS.md) for
 configuration, artifact, source and validation details. Final integrated U8
 checks passed, with the coverage accounting described there.
+
+## Qwen3.8-27B MTP drafter (Q4_0)
+
+- **Architecture:** `qwen35-mtp` (`spec/mappings/qwen35.cc`), llama.cpp's
+  `graph_mtp` for `qwen35`: `embedding.mtp` in its joined single-stream
+  form (`eh_proj` over the RMS-normed token row and the target's final-norm
+  output), one gated full-attention block (`attention.dense`, `ffn.glu`, the
+  target's full-attention form), `shared_head_norm` (`norm.rms`, its output
+  the next pass's feature) and the drafter file's own head. The target
+  writes the feature of every row from its final norm.
+- **Checkpoint:** `ggml-org/Qwen3.8-27B-GGUF@71bc7b62`, `mtp-Qwen3.8-27B-Q4_0.gguf`
+  (1,680,271,776 bytes, SHA-256 `c5be331f82fb61f5304adfa00ccd60c6743c8ce52255d66fa863446231d49ba4`),
+  the quantization llama.cpp pairs with a 4-bit target. Its NextN block is
+  `blk.64` after the trunk's 64 layers (`Mapping::source_layers_key`); its
+  copy of the target's `output_norm` is not read.
+- **Artifact:** v1 `249435ec45bb59e62d19ff2b3e282c5f0c587590ec5ae1e258f32b63f6921588`
+  (`qwen38-27b-mtp-q4_0`) by `llmp import --component mtp --target 9bdf990c…`,
+  pinned in `runtime/approvals.cc` (`mtp-qwen3.8-27b-q4_0`, target
+  `qwen3.8-27b-q4_k_m`); the pair is `qwen38-27b+mtp` in `v1-ids.json`.
+- **Decoding:** greedy speculative, `draft_rows` 3 with adaptive depth (two
+  or three drafts), C1 to C4 batched; the default whenever the drafter is
+  configured.
+- **Verified (spark-b, 2026-11-04, against llama.cpp v0.6.0 `d8123504`
+  `--spec-type draft-mtp`, [report](experiments/m35-qwen38-27b-mtp/README.md)):**
+  teacher-forced draft logits on each engine's own target hidden states,
+  full vocabulary, at 1K and 8K (9,214 targets): PPL −0.07% / +0.009%, mean
+  |ΔNLL| 0.042 / 0.051, 0 / 1 hard mismatches, inside bounds written from
+  the reference's own variance before the native run. Speculative output
+  equals plain greedy or parts at a near tie (≤ 0.087 nats) on 36/36
+  requests, corpus and agentic prompts, C1/C2/C4. Acceptance at depths 1 and
+  2: 0.78 / 0.55 against llama.cpp's 0.76 / 0.53; at a fixed depth of 3,
+  0.78 / 0.54 / 0.36 against 0.76 / 0.53 / 0.37. Decode 22.5 / 39.1 /
+  52.5 tok/s at C1 / C2 / C4: 1.96× / 1.91× / 1.39× plain on the same
+  binary, and −6.6% / +21.7% / −8.1% against llama.cpp's speculation.
+  `Qwen35MtpGoldenGpu` (gpu, models) holds the draft logits to a committed
+  llama.cpp golden.
+- **Other quantizations:** the revision's `mtp-Qwen3.8-27B-Q8_0.gguf` (v1
+  `0a701d8c…`) and `-BF16.gguf` (v1 `156ef13a…`) import onto the same
+  target and pass the short teacher-forced gate (mean |ΔNLL| 0.042 / 0.035,
+  0 hard); C1 decode 21.4 / 19.4 tok/s, −0.9% / +3.6% against llama.cpp
+  with the same file. Not approved or published; their 8K gate, greedy
+  equality and C2/C4 are not run.
+- **Status:** served with its target (component engine); D-gate passed.
 
 ## Qwen3.5 Dense and MoE MLX — import evidence only
 
@@ -1513,9 +1561,10 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   cases (`chat_test`). The runtime's GGUF tokenizer gives transformers' IDs
   on 17 of 18; the exception is a non-NFC input, which the GGUF tokenizer
   does not normalize ([report](experiments/m35-qwen38-27b/README.md#7-chat-template)).
-- **Decoding:** greedy, plain; literal completions and target likelihoods;
-  batched decode across up to 12 requests. MTP and DFlash2 drafting are
-  not wired (slices P2a, P2b).
+- **Decoding:** greedy; literal completions and target likelihoods;
+  batched decode across up to 12 requests; speculative with its
+  [MTP drafter](#qwen38-27b-mtp-drafter-q4_0) when the configuration names
+  it (slice P2a). DFlash2 drafting is not wired (slice P2b).
 - **Verified (spark-b, 2026-11-03, against llama.cpp v0.6.0 `d8123504`,
   [report](experiments/m35-qwen38-27b/README.md)):** teacher-forced
   full-vocabulary scores with R0's `logits.py` at 1K and 8K (all 9,215

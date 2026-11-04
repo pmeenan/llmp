@@ -1,0 +1,27 @@
+{
+  "format": "llmp-p2a-dgate-prereg/1",
+  "name": "Qwen3.8-27B MTP drafter (mtp-Qwen3.8-27B-Q4_0.gguf) on the F1 target: the D-gate, native against llama.cpp v0.6.0 draft-mtp",
+  "written": "2026-11-04, after the reference's own variance runs were started and before any native model run of this slice",
+  "target": "ggml-org/Qwen3.8-27B-GGUF@71bc7b627595dc8a91039addd9c791ae548d6747/Qwen3.8-27B-Q4_K_M.gguf (v1 9bdf990c...)",
+  "drafter": "ggml-org/Qwen3.8-27B-GGUF@71bc7b627595dc8a91039addd9c791ae548d6747/mtp-Qwen3.8-27B-Q4_0.gguf (sha256 c5be331f82fb61f5304adfa00ccd60c6743c8ce52255d66fa863446231d49ba4)",
+  "reference": "llmp-llamacpp-reference:20261103 (sha256:026eefe0...f0044b), llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14, mtp_logits.cc for teacher-forced draft logits, llama-server --spec-type draft-mtp for speculation",
+  "greedy_equality": {
+    "rule": "every speculative request's generated IDs (C1, C2, C4; corpus and agentic prompts) equal the same prompt's plain (speculation off) C1 IDs; at the first differing step a near tie is allowed when the plain run's top-1 minus top-2 log-probability margin is below near_tie_margin_nats; anything else fails",
+    "near_tie_margin_nats": 0.5
+  },
+  "draft_logits": {
+    "phases": {"short": {"ids": 1024, "targets": 1022, "positions": "2..1023"},
+               "depth": {"ids": 9216, "targets": 9214, "positions": "2..9215"}},
+    "derivation": "Bounds are written per phase from the reference's own variance before the first native run: the governing reference dump (512-row batches, flash attention on) against each other geometry (64- and 2,048-row batches, flash attention off), logits.py compare under the two-way 0.5-nat near-tie rule. max_hard_mismatches = max(1, 3 x the worst pair's); max_mean_abs_nll_diff = the worst pair's x 1.25 (rounded up in the third significant digit); max_abs_ppl_delta_pct = max(2.0, the worst pair's |PPL change| x 1.25). The skip-first variant (the drafter's row 0 never decoded, as llmpalooza's catch-up) is measured and reported, not a bound's input.",
+    "never_revised": "A failed bound is recorded as a failure; bounds are not revised after a native run."
+  },
+  "acceptance_and_speed": {
+    "prompts": "spec-prompts.json: eight 1,024-ID corpus windows (F1's IDs, stride 1,531) and the four agentic transcripts of m35-dspark-confidence-budget rendered and tokenized by llama-server",
+    "cells": [1, 2, 4],
+    "max_tokens": 128,
+    "depth": "three drafts a verify on both engines (llama.cpp --spec-draft-n-max 3, its default; llmpalooza draft_rows = 3)",
+    "acceptance": "per depth d, the share of verifies whose first d drafts were kept (llama.cpp's /metrics accepted-per-position over verification steps; llmpalooza's draft-calibration log), reported side by side",
+    "speed_rule": "aggregate decode tok/s per cell (bench.py's method): llmpalooza speculative against llama.cpp speculative on the same prompts and Spark; more than 10% slower fails (D-085)",
+    "adoption_rule": "speculation with this drafter is the pair's default (model-support row, published pair) only if llmpalooza's speculative decode is at least 10% faster than its own plain decode at C1 and not slower at C2 and C4, all on the same prompts and binary; otherwise it is recorded as not adopted"
+  }
+}

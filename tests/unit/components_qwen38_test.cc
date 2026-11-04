@@ -59,6 +59,7 @@
 #include "planner/step_shape.h"
 #include "qwen38_fixture.h"
 #include "spec/mapping.h"
+#include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
 #include "spec/spec.h"
 #include "state_layouts.h"
@@ -1014,6 +1015,37 @@ TEST(ComponentsQwen38Test, TheMtpDraftersInputMatchesItsReference) {
   EXPECT_EQ(contract.tensors[0].cell_bytes, kHcWidth * kStreams * 4);
 }
 
+// The joined single-stream form (llama.cpp's qwen35 graph_mtp): the token's
+// row and the feature, each RMS-normed, joined [embedding; feature] and
+// projected by one matrix; refused in a stage of streams, as the summed form
+// is in a stage of one.
+TEST(ComponentsQwen38Test, TheJoinedMtpDraftersInputMatchesItsReference) {
+  const StageFacts one{.width = kHcWidth, .context = 4096, .streams = 1, .folds = Folds()};
+  const auto joined =
+      C("embedding.mtp", {P("eps", R(1e-6)), P("tap", N("features")), P("joined", B(true))});
+  auto in = MakeInstance(joined, one, Site::kEmbedding, 0, 0);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  // table, norm_embd, (fc_embd), norm_hidden, (fc_hidden), fc.
+  const std::vector<format::TensorFormat> f{Matrix(Encoding::kQ8_0, kHcWidth, 40),
+                                            Vector(kHcWidth),
+                                            Vector(1),
+                                            Vector(kHcWidth),
+                                            Vector(1),
+                                            Matrix(Encoding::kQ8_0, 2 * kHcWidth, kHcWidth)};
+  const std::array<std::uint64_t, 1> cells{9};
+  Compare(*in, f, cells, RowSteps(), kTolerance, kTolerance);
+  const auto contract = in->def->state(*in);
+  ASSERT_EQ(contract.tensors.size(), 1U);
+  EXPECT_EQ(contract.tensors[0].cells, model::CellRule::kPerRow);
+  EXPECT_TRUE(contract.tensors[0].target_writes);
+  EXPECT_EQ(contract.tensors[0].cell_bytes, kHcWidth * 4);
+  auto streams = MakeInstance(joined, kHcFacts, Site::kEmbedding, 0, 0);
+  EXPECT_FALSE(streams.has_value() && in->def->shapes(*streams).has_value());
+  auto summed = MakeInstance(C("embedding.mtp", {P("eps", R(1e-6)), P("tap", N("features"))}), one,
+                             Site::kEmbedding, 0, 0);
+  EXPECT_FALSE(summed.has_value() && in->def->shapes(*summed).has_value());
+}
+
 // ---------------------------------------------------------------- native tiny parameters
 
 struct ParameterCase {
@@ -1723,6 +1755,156 @@ TEST(ComponentsQwen38Test, TheTargetWritesItsDraftersStreamsEveryRow) {
       BuildStep(*spec, 1, {.stage = 1, .segments = {Seg(0, 2, 40, 256, 0)}}, drafter_bindings);
   ASSERT_TRUE(catch_up.has_value()) << catch_up.error();
   EXPECT_EQ(Count(catch_up->graph, ir::Op::kCacheStore), 4U);
+}
+
+// A target whose drafter reads its final norm's output of every row (the
+// dense Qwen3.5/3.6 MTP drafter, qwen35-mtp): every step of the target, a
+// headless prompt chunk included, runs its final norm over every row and
+// writes it to the drafter's per-row tap; nothing narrows the rows first; a
+// stage without a final norm is refused. A tiny synthesized pair (one
+// full-attention layer, width 64, F32 tensors).
+TEST(ComponentsQwen38Test, TheTargetWritesItsMtpDraftersFinalNormEveryRow) {
+  constexpr std::uint64_t kW = 64, kFf = 96, kVocab = 40;
+  const auto add = [](spec::Source& source, std::string name, std::vector<std::uint64_t> ne) {
+    source.tensors.push_back(
+        {.name = std::move(name),
+         .format = ne.size() == 1 ? Vector(ne[0]) : Matrix(Encoding::kF32, ne[0], ne[1]),
+         .part = format::PartRole::kData,
+         .experts = false});
+  };
+  const auto block = [&](spec::Source& source) {
+    add(source, "blk.0.attn_norm.weight", {kW});
+    add(source, "blk.0.attn_q.weight", {kW, 2 * 2 * 32});
+    add(source, "blk.0.attn_k.weight", {kW, 32});
+    add(source, "blk.0.attn_v.weight", {kW, 32});
+    add(source, "blk.0.attn_q_norm.weight", {32});
+    add(source, "blk.0.attn_k_norm.weight", {32});
+    add(source, "blk.0.attn_output.weight", {2 * 32, kW});
+    add(source, "blk.0.ffn_norm.weight", {kW});
+    add(source, "blk.0.ffn_gate.weight", {kW, kFf});
+    add(source, "blk.0.ffn_up.weight", {kW, kFf});
+    add(source, "blk.0.ffn_down.weight", {kFf, kW});
+  };
+  std::vector<spec::SourceValue> values{
+      {"qwen35.context_length", std::int64_t{4096}},
+      {"qwen35.embedding_length", std::int64_t{kW}},
+      {"qwen35.feed_forward_length", std::int64_t{kFf}},
+      {"qwen35.full_attention_interval", std::int64_t{1}},
+      {"qwen35.attention.layer_norm_rms_epsilon", 1e-6},
+      {"qwen35.attention.head_count", std::int64_t{2}},
+      {"qwen35.attention.head_count_kv", std::int64_t{1}},
+      {"qwen35.attention.key_length", std::int64_t{32}},
+      {"qwen35.attention.value_length", std::int64_t{32}},
+      {"qwen35.rope.dimension_count", std::int64_t{16}},
+      {"qwen35.rope.freq_base", 10000000.0},
+  };
+  spec::Source target_source{.architecture = "qwen35", .container = "gguf"};
+  add(target_source, "token_embd.weight", {kW, kVocab});
+  add(target_source, "output_norm.weight", {kW});
+  add(target_source, "output.weight", {kW, kVocab});
+  block(target_source);
+  std::vector<spec::SourceValue> target_values = values;
+  target_values.push_back({"qwen35.block_count", std::int64_t{1}});
+  auto target = spec::Synthesize(spec::mappings::Qwen35Mapping(), target_source, target_values);
+  ASSERT_TRUE(target) << target.error();
+  spec::Source drafter_source{.architecture = "qwen35", .container = "gguf"};
+  add(drafter_source, "token_embd.weight", {kW, kVocab});
+  add(drafter_source, "nextn.enorm.weight", {kW});
+  add(drafter_source, "nextn.hnorm.weight", {kW});
+  add(drafter_source, "nextn.eh_proj.weight", {2 * kW, kW});
+  block(drafter_source);
+  add(drafter_source, "nextn.shared_head_norm.weight", {kW});
+  add(drafter_source, "output.weight", {kW, kVocab});
+  std::vector<spec::SourceValue> drafter_values = values;
+  drafter_values.push_back({"qwen35.block_count", std::int64_t{2}});
+  drafter_values.push_back({"qwen35.nextn_predict_layers", std::int64_t{1}});
+  auto spec =
+      spec::ComposeDrafter(*target, spec::mappings::Qwen35Mapping(),
+                           spec::mappings::Qwen35MtpMapping(), drafter_source, drafter_values);
+  ASSERT_TRUE(spec) << spec.error();
+  const std::array<std::span<const BoundTensor>, 2> artifacts{target_source.tensors,
+                                                              drafter_source.tensors};
+  const auto valid = ValidateSpec(*spec, artifacts);
+  ASSERT_TRUE(valid) << valid.error();
+  ASSERT_EQ(spec->stages[0].taps.size(), 1U);
+  EXPECT_EQ(spec->stages[0].taps[0].point, spec::TapPoint::kPostFinalNorm);
+  const auto t_layout = StageLayout(*spec, 0, 4096, 64);
+  const auto d_layout = StageLayout(*spec, 1, 4096, 64);
+  ASSERT_TRUE(t_layout && d_layout);
+  const std::array<const model::StateLayoutDerived*, 2> layouts{&*t_layout, &*d_layout};
+  const Bindings bindings{.tensors = target_source.tensors,
+                          .state = &*t_layout,
+                          .stages = layouts,
+                          .artifacts = artifacts};
+  // The tap's stores: of the full width, one row a step row.
+  const auto tap_rows = [&](const StepGraph& step) {
+    std::vector<std::uint64_t> rows;
+    for (const auto& node : step.graph.nodes()) {
+      if (node.key.op != ir::Op::kCacheStore) continue;
+      for (std::uint8_t i = 0; i < node.nsrc; ++i) {
+        const auto& t = step.graph.tensor(node.src[i]);
+        if (t.role == ir::Role::kActivation && t.ne(0) == kW) rows.push_back(t.ne(1));
+      }
+    }
+    return rows;
+  };
+  for (const auto outputs : {0U, 1U}) {
+    SCOPED_TRACE(outputs);
+    const planner::StepShape shape{.phase = planner::Phase::kPrefill,
+                                   .segments = {Seg(0, 16, 0, 256, outputs)}};
+    auto step = BuildStep(*spec, 0, shape, bindings, {.narrow = true});
+    ASSERT_TRUE(step) << step.error();
+    EXPECT_EQ(step->logits.valid(), outputs != 0);
+    // Every row's feature, headless or not: the final norm over all 16 rows
+    // (no narrowing to the output row before it), at the rows' cells.
+    EXPECT_EQ(tap_rows(*step), std::vector<std::uint64_t>{16});
+    const auto taps = std::ranges::count_if(
+        step->state, [](const StepState& st) { return st.tap && st.written; });
+    EXPECT_EQ(taps, 1);
+    for (const StepInput& in : step->inputs) {
+      if (in.kind != InputKind::kStoreCells || !in.cells.per_row) continue;
+      const auto cells = InputValues(in, shape, {});
+      ASSERT_TRUE(cells);
+      EXPECT_EQ(cells->size(), 16U);
+    }
+  }
+  // Without the drafter, the same target narrows a head step to its output
+  // row before the final norm (the tap is what keeps every row).
+  const std::array<std::span<const BoundTensor>, 1> alone{target_source.tensors};
+  const auto alone_layout = StageLayout(*target, 0, 4096, 64);
+  ASSERT_TRUE(alone_layout);
+  const std::array<const model::StateLayoutDerived*, 1> alone_layouts{&*alone_layout};
+  auto narrowed = BuildStep(
+      *target, 0, {.phase = planner::Phase::kPrefill, .segments = {Seg(0, 16, 0, 256, 1)}},
+      {.tensors = target_source.tensors,
+       .state = &*alone_layout,
+       .stages = alone_layouts,
+       .artifacts = alone},
+      {.narrow = true});
+  ASSERT_TRUE(narrowed) << narrowed.error();
+  // The rows the final norm normalizes: its stage-width RMS norm, the last.
+  const auto final_norm_rows = [&](const StepGraph& step) {
+    std::uint64_t rows = 0;
+    for (const auto& node : step.graph.nodes())
+      if (node.key.op == ir::Op::kRmsNorm && step.graph.tensor(node.out[0]).ne(0) == kW)
+        rows = step.graph.tensor(node.out[0]).ne(1);
+    return rows;
+  };
+  EXPECT_EQ(final_norm_rows(*narrowed), 1U);
+  auto composed =
+      BuildStep(*spec, 0, {.phase = planner::Phase::kPrefill, .segments = {Seg(0, 16, 0, 256, 1)}},
+                bindings, {.narrow = true});
+  ASSERT_TRUE(composed) << composed.error();
+  EXPECT_EQ(final_norm_rows(*composed), 16U);
+  // A stage without a final norm has no final norm's tap to write.
+  spec::ModelSpec headless = *spec;
+  headless.stages[0].heads.final_norm.reset();
+  auto refused =
+      BuildStep(headless, 0,
+                {.phase = planner::Phase::kPrefill, .segments = {Seg(0, 16, 0, 256, 0)}}, bindings);
+  ASSERT_FALSE(refused);
+  EXPECT_NE(refused.error().find("a final norm's tap of a stage without one"), std::string::npos)
+      << refused.error();
 }
 
 // ---------------------------------------------------------------- reads

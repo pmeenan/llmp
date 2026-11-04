@@ -119,6 +119,7 @@ std::uint8_t KeyTypes(const spec::Mapping& m, std::string_view key, bool allow_u
   };
   if (m.draft && (matches(m.draft->depth_key) || matches(m.draft->fill_key))) add(kInteger);
   if (matches(m.layer_count_key)) add(kInteger);
+  if (matches(m.source_layers_key)) add(kInteger);
   if (matches(m.context_key)) add(kInteger);
   if (matches(m.softcap_key)) add(kInteger | kReal);
   if (matches(m.layer_type_key)) add(kIntegers | kText);
@@ -405,8 +406,13 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
   }
   for (const auto key : m.null_semantics)
     if (!spec::IsSourceKey(key)) return Invalid();
+  // An ignored pattern names source layers by the stage's count
+  // (IgnoredTensor); a stage of trailing source layers (source_layers_key)
+  // would have it miss the source's later layers, so it names none.
   for (const auto pattern : m.ignored_tensors)
-    if (!nd::Pattern(pattern)) return Invalid();
+    if (!nd::Pattern(pattern) ||
+        (!m.source_layers_key.empty() && pattern.find(spec::kLayerField) != std::string_view::npos))
+      return Invalid();
   for (const auto prefix : m.ignored_tensor_prefixes)
     if (!spec::IsSourceKey(prefix)) return Invalid();
   const bool drafter = m.role == spec::StageRole::kDrafter;
@@ -418,7 +424,9 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
       m.tensors.size() > nd::kRuleLimit || m.params.size() > 512 || m.folds.size() > 16 ||
       m.policies.size() > 8 || m.pipeline == spec::PipelineKind::kImage ||
       (!table.extended_components && !m.layer_type_key.empty()) ||
-      !spec::IsSourceKey(spec::CanonicalKey(m, m.layer_count_key)))
+      !spec::IsSourceKey(spec::CanonicalKey(m, m.layer_count_key)) ||
+      (!m.source_layers_key.empty() &&
+       !spec::IsSourceKey(spec::CanonicalKey(m, m.source_layers_key))))
     return Invalid();
   for (const auto& slot : m.slots)
     if (!table.extended_components &&
@@ -456,9 +464,12 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
     return s;
   };
   for (const auto& a : table.tensor_aliases) {
-    if (!nd::Pattern(a.source) || (a.layer_zero ? a.source.contains(spec::kLayerField) ||
-                                                      !a.canonical.contains(spec::kLayerField)
-                                                : !SameShape(a.source, a.canonical)))
+    if (!nd::Pattern(a.source) ||
+        (a.layer_zero ? a.stage_layer || a.source.contains(spec::kLayerField) ||
+                            !a.canonical.contains(spec::kLayerField)
+         : a.stage_layer
+             ? !a.source.contains(spec::kLayerField) || a.canonical.contains(spec::kLayerField)
+             : !SameShape(a.source, a.canonical)))
       return Invalid();
     std::size_t matches = 0;
     for (const auto& r : m.tensors) matches += (!r.target && r.pattern == a.canonical);
@@ -532,6 +543,7 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
       return matches_aux_raw({buf_i.data(), static_cast<std::size_t>(out - buf_i.data())});
     };
     if (matches_aux(m.layer_count_key) ||
+        (!m.source_layers_key.empty() && matches_aux(m.source_layers_key)) ||
         (!m.layer_flags_key.empty() && matches_aux(m.layer_flags_key)))
       return Invalid();
     for (const auto& slot : m.slots)

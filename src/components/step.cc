@@ -2034,9 +2034,17 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
              return std::ranges::contains(i.taps, l, &spec::FeatureTap::layer);
            });
   };
+  // A final norm's tap of every row (a reader's cells by row, not its
+  // output rows': an MTP drafter's feature, llama.cpp's unmasked h_nextn):
+  // the final norm runs over every row of every step, with or without a
+  // head, and nothing before it narrows the rows.
+  const bool row_final_tap = std::ranges::any_of(*taps, [](const TapWrite& t) {
+    return t.tap.point == spec::TapPoint::kPostFinalNorm &&
+           t.tensor.contract.cells == model::CellRule::kPerRow;
+  });
   // Which components' output streams something reads: from the head back.
   std::vector<std::vector<bool>> needed(instances->layers.size());
-  bool need = head;
+  bool need = head || row_final_tap;
   for (std::size_t l = instances->layers.size(); l-- > 0;) {
     need = need || layer_tap(l);
     needed[l].resize(instances->layers[l].size());
@@ -2100,7 +2108,7 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   // narrow_final), and what follows it, row-local, runs at their width;
   // unless the options keep every row (a policy without narrow_final).
   const std::optional<std::pair<std::size_t, std::size_t>> narrow_at =
-      head && options.narrow ? NarrowPoint(*instances) : std::nullopt;
+      head && options.narrow && !row_final_tap ? NarrowPoint(*instances) : std::nullopt;
   bool narrowed = false;
   for (std::size_t l = 0; l < instances->layers.size(); ++l) {
     flow.carry = {};  // a layer's own
@@ -2155,8 +2163,25 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   ir::TensorId logits{};
   ir::TensorId greedy{};
   ir::TensorId features{};
+  if (row_final_tap) {
+    if (!instances->final_norm) return Refused("a final norm's tap of a stage without one");
+    // Nothing narrowed before it (narrow_at is off with such a tap), and the
+    // final norm is asked not to narrow.
+    base::Check(!narrowed, "a final norm's tap of every row reads every row");
+    auto out = emit(*instances->final_norm, flow, {}, 0, true, false, narrowed);
+    if (!out) return Refused(std::format("final norm: {}", out.error()));
+    follow(flow, *out);
+    base::Check(!out->narrowed, "a final norm's tap of every row from a norm that kept them");
+    if (head) features = out->features;
+    for (const TapWrite& tap : *taps) {
+      if (tap.tap.point != spec::TapPoint::kPostFinalNorm ||
+          tap.tensor.contract.cells != model::CellRule::kPerRow)
+        continue;
+      if (auto ok = write_tap(tap, flow.stream, false); !ok) return std::unexpected(ok.error());
+    }
+  }
   if (head) {
-    if (instances->final_norm) {
+    if (instances->final_norm && !row_final_tap) {
       auto out = emit(*instances->final_norm, flow, {}, 0, true, false, narrowed);
       if (!out) return Refused(std::format("final norm: {}", out.error()));
       follow(flow, *out);
@@ -2175,7 +2200,9 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
     // cells of each reader's tensor.
     ir::TensorId rows{};
     for (const TapWrite& tap : *taps) {
-      if (tap.tap.point != spec::TapPoint::kPostFinalNorm) continue;
+      if (tap.tap.point != spec::TapPoint::kPostFinalNorm ||
+          tap.tensor.contract.cells == model::CellRule::kPerRow)
+        continue;
       if (!instances->final_norm) return Refused("a final norm's tap of a stage without one");
       // The output rows in segment order: the stream itself when the step
       // narrowed it to them (its rows are no longer the step's rows).

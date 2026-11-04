@@ -468,6 +468,11 @@ struct TensorAlias {
   // The canonical pattern is layered and the source names no layer: the
   // source is layer 0's (a one-layer drafter's "midlayer.*").
   bool layer_zero = false;
+  // The canonical pattern names no layer and the source names the stage's
+  // one layer (its stage-level tensors stored under it: a GGUF NextN block's
+  // `blk.<n>.nextn.enorm.weight`, Mapping::source_layers_key). A stage of
+  // more than one layer has no such tensor.
+  bool stage_layer = false;
 };
 struct KeyAlias {
   std::string_view source{};
@@ -619,6 +624,12 @@ struct Mapping {
   // Container metadata may nest the same semantic dialect (HF text_config).
   std::string_view source_key_prefix{};
   std::string_view layer_count_key{};
+  // Optional: the source's total layer count, of which the stage's layers
+  // (layer_count_key's) are the last, each named by its source index: a
+  // GGUF's MTP heads, stored after its trunk (llama.cpp's `blk.<n_layer + i>`
+  // with `nextn_predict_layers` of them). The importer names them from 0
+  // (canonical `blk.<i>`); a source layer before them maps to nothing.
+  std::string_view source_layers_key{};
   std::string_view context_key{};
   std::string_view softcap_key{};
   std::string_view layer_types{};  // one letter a layer, repeating

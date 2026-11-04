@@ -1567,6 +1567,34 @@ runtime code changed. Artifact `9bdf990c…a40e6`, pinned in `approvals.cc`
 | Hard mismatches at 6,216 / 6,568 | Inside both engines' own variance: the reference's 5 geometries pick 3 argmaxes at 6,216, native's 5 chunk sizes split at both; native's self-variance (mean \|ΔNLL\| 0.042) equals the cross-engine difference; no depth-growing error; no defect found |
 | Graphs | Captured and replayed (13–15 replays on swap returns, 138 in a 32K speed run); the swap table's end summary reflects first-use rows dropping plans by design |
 
+## P2a: Qwen3.8-27B MTP drafter through the D-gate (2026-11-04)
+
+The dense series' NextN drafter from llama.cpp's `--mtp` GGUF on the F1
+target ([report](experiments/m35-qwen38-27b-mtp/README.md)). Shared pieces,
+no per-family code: `qwen35-mtp` mapping; `embedding.mtp`'s joined
+single-stream form; `norm.rms` `features`; the step builder's per-row
+post-final-norm tap (final norm over every row, no narrowing, with or without
+a head); the importer's `Mapping::source_layers_key` and
+`TensorAlias::stage_layer`; the CLI's archive path for container drafters;
+the draft-calibration record for drafters without confidences. Artifact
+`249435ec…` (`mtp-qwen3.8-27b-q4_0`, target `qwen3.8-27b-q4_k_m`), pair
+`qwen38-27b+mtp`.
+
+| Check | Result |
+| --- | --- |
+| Reference | llama.cpp v0.6.0 supports it (`qwen35` `graph_mtp`, `draft-mtp`); Q4_0 is its own pairing for a Q4_K_M target |
+| Draft logits, 1K (`p2a-nat-tf6`) | PPL −0.072%, mean \|ΔNLL\| 0.0418 (≤ 0.0536), 0 hard (≤ 1), 21 near ties: pass |
+| Draft logits, 8K | 9,214 targets: PPL +0.009%, mean \|ΔNLL\| 0.0508 (≤ 0.0646), 1 hard (≤ 9), 268 near ties: pass |
+| Bounds | From the reference's own variance (64/2,048-row batches, flash-off), measured first (`p2a-ref-short`, `p2a-ref-depth`); hashes printed by the governed job |
+| Greedy equality | 36/36 pass (17 equal, 19 near ties ≤ 0.087 nats); plain C2/C4 against plain C1 parts as often (16) |
+| Acceptance per depth (C1) | Default adaptive depth (drafts 2 or 3; a departure from prereg.json's fixed 3, disclosed in the report): 0.779 / 0.549 at depths 1 / 2 against llama.cpp's 0.759 / 0.532. Fixed depth 3 (`p2a-nat-depth3`, `depth_cost_ratio = 0.01`), over its three-draft verifies: 0.777 / 0.540 / 0.361 against 0.759 / 0.532 / 0.368, decode 23.35 tok/s (−3.0%) |
+| Decode C1 / C2 / C4, one binary (`2142410d…`, merged tree) | Speculative 22.48 / 39.12 / 52.50 tok/s (`p2a-nat-spec5`) against plain 11.46 / 20.52 / 37.74 (`p2a-nat-plain2`): 1.96× / 1.91× / 1.39×; −6.6% / +21.7% / −8.1% against llama.cpp's speculation (inside 10%) |
+| Context and slots | At the approval's 262,144 context: one 230,000-ID prompt speculates to completion (`p2a-nat-long`, 11/12 drafts accepted) and 12 slots at C12 complete with greedy equality held (`p2a-nat-slots12`); not run: a plain 230K control and 12 long prompts at once |
+| Other quants | Q8_0 (`0a701d8c…`) and BF16 (`156ef13a…`) drafters import onto the target and pass the short gate (mean \|ΔNLL\| 0.0416 / 0.0350, 0 hard, bounds from the reference first); C1 decode 21.37 / 19.39 tok/s, −0.9% / +3.6% against llama.cpp. Not approved or published (the pair stays Q4_0); their 8K gate, greedy equality and C2/C4 are not run |
+| Regression tests | `ComponentsQwen38Test.TheTargetWritesItsMtpDraftersFinalNormEveryRow` (CPU: per-row tap on a headless chunk, narrowing off, refusal); `Qwen35MtpGoldenGpu` (gpu, models: draft logits against a committed llama.cpp golden, `golden/bounds.json` from the reference's own variance): passes at mean \|ΔNLL\| 0.0499, 0 hard (`p2a-gpu2`), and fails at 10.79 and 126 hard with the joined input swapped to `[h; e]` (`p2a-swap1`) |
+| Adoption | Pre-registered rule holds: speculation is the pair's default |
+| Calibration log content | `LLMP_DIAGNOSTIC_DRAFT_CALIBRATION` records now carry `judged`, and drafters without confidences (MTP, EAGLE-3) now write records with an empty `c` list; S1's `calibrate.py` reads only `c` and `accepted`, so its DSpark analysis is unchanged, but a log from another drafter now holds such records |
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

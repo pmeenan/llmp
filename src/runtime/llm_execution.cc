@@ -828,8 +828,11 @@ en::DecodingPolicy Llm::Policy() {
     // target kept. Not taught by a branch-depth verify (its rows are a tree).
     const auto record_calibration = [&](std::size_t judged_drafts, std::size_t accepted) {
       const auto& confs = draft_confidences_.at(slot);
-      if (!draft_calibration_ || confs.empty() || judged_drafts == 0) return;
-      const std::size_t rows = std::min(confs.size(), judged_drafts);
+      if (!draft_calibration_ || judged_drafts == 0) return;
+      // A drafter without confidences (an MTP drafter's) records its
+      // acceptance of every judged row.
+      const std::size_t rows =
+          confs.empty() ? judged_drafts : std::min(confs.size(), judged_drafts);
       std::ignore = draft_calibration_->Write(
           {.slot = slot,
            .wave = speculative_waves_,
@@ -843,7 +846,8 @@ en::DecodingPolicy Llm::Policy() {
            .position = runner_->slots().positions(slot),
            .accepted = static_cast<std::uint32_t>(std::min(accepted, rows)),
            .sampled = sampling(**branch),
-           .confidences = std::span<const float>(confs).first(rows)});
+           .confidences = std::span<const float>(confs).first(confs.empty() ? 0 : rows),
+           .judged = static_cast<std::uint32_t>(rows)});
     };
     if (verify_tokens_.at(slot)) {
       if (verified.empty() || outputs.size() != verified.size() * sizeof(std::int32_t))
@@ -1004,8 +1008,26 @@ en::DecodingPolicy Llm::Policy() {
                             std::uint32_t kept, bool complete) {
       const auto b = branch(slot);
       if (b && !sampling(**b)) BranchDecoding(**b).Observe(depth, kept, complete);
+      const std::uint32_t accepted = kept > 0 ? kept - 1 : 0;
       acceptance_profiles_.at(slot).Observe(execution::ProposalSource::kLearnedDrafter, depth,
-                                            kept > 0 ? kept - 1 : 0);
+                                            accepted);
+      // The calibration screen's record (a diagnostic): an adaptive-depth
+      // drafter's judged drafts and how many the target kept (it has no
+      // confidences).
+      if (draft_calibration_ && b && depth != 0)
+        std::ignore =
+            draft_calibration_->Write({.slot = slot,
+                                       .wave = speculative_waves_,
+                                       .micros = static_cast<std::uint64_t>(
+                                           std::chrono::duration_cast<std::chrono::microseconds>(
+                                               std::chrono::steady_clock::now().time_since_epoch())
+                                               .count()),
+                                       .wave_width = speculative_wave_width_,
+                                       .position = runner_->slots().positions(slot),
+                                       .accepted = std::min(accepted, depth),
+                                       .sampled = sampling(**b),
+                                       .confidences = {},
+                                       .judged = depth});
     };
   }
   return policy;

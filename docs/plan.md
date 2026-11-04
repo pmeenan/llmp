@@ -2083,6 +2083,22 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         Peak memory in shared mode is 1.06× llama.cpp's; the chat template is
         the Qwen3.8 template, rendered natively. Open until the orchestrator's
         review lands it.
+      - [ ] Qwen3.8-27B MTP drafter (slice P2a, the D-gate): ggml-org's
+        `mtp-Qwen3.8-27B-Q4_0.gguf` imports onto the F1 target (`qwen35-mtp`:
+        the joined `embedding.mtp`, the target's full-attention block, its
+        final norm's output as the next feature; the target taps its final
+        norm every row) and is pinned in `approvals.cc` with the pair in
+        `v1-ids.json` ([report](experiments/m35-qwen38-27b-mtp/README.md)).
+        Against llama.cpp v0.6.0's `draft-mtp`: teacher-forced draft logits
+        pass bounds set from the reference's own variance (1K and 8K);
+        speculative output equals plain greedy or parts at near ties on 36/36
+        requests; acceptance per depth within two points of llama.cpp's, at fixed depth 3
+        too; decode 1.96×/1.91×/1.39× plain at C1/C2/C4 on one binary
+        (−6.6%/+21.7%/−8.1% against llama.cpp's speculation), so speculation
+        is the pair's default. The Q8_0 and BF16 MTP files import and pass the
+        short draft-logit gate; a models test holds the drafter to a
+        committed llama.cpp golden. Open
+        until the orchestrator's review lands it.
 - [x] **Concurrent requests with continuous batching** (the owner,
       2026-09-29; [compatible cohort group batching, copy-on-fork and starvation-bounded aging](experiments/m35-concurrent-batching-and-fork-scheduler/README.md), [diffusion phase cohort batching](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md), [shared-prefix checkpoint reuse](experiments/m35-shared-prefix-reuse/README.md)). The primary workload includes an agent plus
       subagents, which is several concurrent requests on the same

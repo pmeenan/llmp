@@ -185,9 +185,9 @@ std::expected<std::vector<std::vector<double>>, std::string> ParseBudgetCostTabl
 
 std::string FormatDraftCalibrationRecord(const DraftCalibrationRecord& record) {
   std::string out = std::format(
-      R"({{"slot":{},"wave":{},"us":{},"width":{},"pos":{},"accepted":{},"sampled":{},"c":[)",
+      R"({{"slot":{},"wave":{},"us":{},"width":{},"pos":{},"accepted":{},"judged":{},"sampled":{},"c":[)",
       record.slot, record.wave, record.micros, record.wave_width, record.position, record.accepted,
-      record.sampled ? "true" : "false");
+      record.judged, record.sampled ? "true" : "false");
   for (std::size_t i = 0; i < record.confidences.size(); ++i) {
     const float c = record.confidences[i];
     if (i != 0) out += ',';

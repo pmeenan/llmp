@@ -39,6 +39,11 @@
 // state is the tap its target's steps write: every row's streams, a cell a
 // chunk row (CellRule::kPerRow, the rows before the chunk first), from
 // which the engine binds a pass's feature.
+// Its `joined` form, a stage of one stream (llama.cpp's qwen35 graph_mtp,
+// DeepSeek V3's NextN): the token's row RMS-normed (norm_embd) beside the
+// feature RMS-normed (norm_hidden), the two joined [embedding; feature] and
+// projected by one matrix (fc, [2 · width, width]) to the stream. Its
+// feature is its target's final norm's output (or its own last pass's).
 //
 // The fragments emit what the unfused form records, in GGML's graph order.
 
@@ -455,14 +460,22 @@ constexpr std::array kMtpParams{
     // The tap of its target it reads (a spec read of that name).
     ParamSpec{.name = "tap", .type = ParamType::kName},
     kNormZeroCentered,
+    // The single-stream form: both inputs joined, then one projection (fc).
+    ParamSpec{.name = "joined",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0.0},
 };
-enum : std::uint16_t { kTable, kNormEmbd, kFcEmbd, kNormHidden, kFcHidden };
+enum : std::uint16_t { kTable, kNormEmbd, kFcEmbd, kNormHidden, kFcHidden, kFc };
 constexpr std::array kMtpRoles{
     WeightRole{.name = "table", .import_transform = {.row_table = true}},
     WeightRole{.name = "norm_embd", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
     WeightRole{.name = "fc_embd"},
     WeightRole{.name = "norm_hidden", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
     WeightRole{.name = "fc_hidden"},
+    WeightRole{.name = "fc"},
 };
 
 std::expected<std::vector<RoleShape>, std::string> MtpShapes(const Instance& in) {
@@ -470,6 +483,11 @@ std::expected<std::vector<RoleShape>, std::string> MtpShapes(const Instance& in)
     return std::unexpected("zero-centered norms contradict the norm.plus_one fold");
   const std::uint64_t w = in.stage.width;
   const std::uint64_t hc = in.stage.streams;
+  if (in.params.Flag("joined")) {
+    if (hc != 1) return std::unexpected("a joined MTP drafter input in a stage of streams");
+    return std::vector<RoleShape>{Role(kTable, {w, 0}), Role(kNormEmbd, {w}),
+                                  Role(kNormHidden, {w}), Role(kFc, {2 * w, w})};
+  }
   if (hc < 2) return std::unexpected("an MTP drafter's input in a stage of one stream");
   return std::vector<RoleShape>{Role(kTable, {w, 0}), Role(kNormEmbd, {w}), Role(kFcEmbd, {w, w}),
                                 Role(kNormHidden, {w * hc}), Role(kFcHidden, {w, w})};
@@ -497,6 +515,18 @@ std::expected<FragmentOut, std::string> MtpEmit(Fragment& f) {
   const ir::TensorId table = f.Weight(kTable);
   const ir::TensorId tokens = f.step.Tokens();
   ir::TensorId e = b.GetRows(table, tokens);
+  if (in.params.Flag("joined")) {
+    // llama.cpp's graph_mtp order: the feature's norm, the token's, then
+    // their join and the projection.
+    const ir::TensorId hidden = f.step.Features(w);
+    ir::TensorId h = b.RmsNorm(hidden, eps);
+    h = b.Mul(h, parameters.Norm(kNormHidden));
+    e = b.RmsNorm(e, eps);
+    e = b.Mul(e, parameters.Norm(kNormEmbd));
+    const ir::TensorId x = b.MatMul(f.Weight(kFc), b.Concat(e, h, 0));
+    f.step.PreserveOwnerProduct(x);
+    return FragmentOut{.stream = x};
+  }
   const ir::TensorId fc_embd = f.Weight(kFcEmbd);
   e = b.RmsNorm(e, eps);
   e = b.Mul(e, parameters.Norm(kNormEmbd));
@@ -523,6 +553,7 @@ std::expected<void, std::string> MtpReference(RefIO& io) {
   if (io.tokens.size() != rows || io.features.size() != w * hc * rows) {
     return std::unexpected("mtp embedding reference: tokens or features");
   }
+  const bool joined = in.params.Flag("joined");
   std::array<std::vector<float>, kMtpRoles.size()> adjusted;
   if (in.params.Flag("norm_zero_centered")) {
     for (const auto role : {kNormEmbd, kNormHidden}) {
@@ -542,6 +573,19 @@ std::expected<void, std::string> MtpReference(RefIO& io) {
       e[(r * w) + i] = static_cast<double>(weight(kTable)[(t * w) + i]);
   }
   RmsRows(e, w, eps, weight(kNormEmbd));
+  if (joined) {
+    std::vector<double> h = io.features;
+    RmsRows(h, w, eps, weight(kNormHidden));
+    std::vector<double> both(2 * w * rows);
+    for (std::uint64_t r = 0; r < rows; ++r) {
+      for (std::uint64_t i = 0; i < w; ++i) {
+        both[(r * 2 * w) + i] = e[(r * w) + i];
+        both[(r * 2 * w) + w + i] = h[(r * w) + i];
+      }
+    }
+    io.stream = Product(weight(kFc), 2 * w, w, both);
+    return {};
+  }
   e = Product(weight(kFcEmbd), w, w, e);
   std::vector<double> h = io.features;
   RmsRows(h, w * hc, eps, weight(kNormHidden));

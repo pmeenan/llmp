@@ -45,6 +45,9 @@ struct NormalizationLimits {
 struct NormalizationCost {
   std::uint64_t metadata_bytes = 0, work_units = 0, payload_bytes = 0;
   std::uint32_t layers = 0;
+  // The source index of the stage's first layer (spec::Mapping::
+  // source_layers_key: its total less `layers`; 0 without one).
+  std::uint32_t layer_base = 0;
 };
 
 // A selected draft head's token list (`llmp import --draft-head`): one

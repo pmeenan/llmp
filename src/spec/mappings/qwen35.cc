@@ -386,7 +386,196 @@ constexpr Mapping kQwen35Mapping{
     .semantic = kQwen35Semantic,
     .ignored_tensor_prefixes = kQwen35IgnoredPrefixes,
 };
+
+// ------------------------------------------------------------- qwen35-mtp
+//
+// The dense Qwen3.5/3.6 series' MTP drafter as llama.cpp converts it
+// (`convert_hf_to_gguf.py --mtp`: general.architecture qwen35, the trunk's
+// metadata, its one NextN block stored after the trunk's layers as
+// `blk.<block_count - 1>`), and as llama.cpp's graph_mtp runs it
+// (src/models/qwen35.cpp at the pinned d8123504): for the row of token t at
+// position p and the target's final norm's output h at p - 1,
+//   x = eh_proj([enorm(embed(t)); hnorm(h)]),
+// one gated full-attention block (its own K/V cache, the target's dense
+// block form: attention.dense with QK norms and the sigmoid output gate,
+// then ffn.glu), shared_head_norm, then the head (of the output rows). Its next pass takes its
+// own shared_head_norm output as h (llama.cpp's h_nextn of the drafter).
+// Its token table and head are the drafter file's own (the converter copies
+// the target's into it, in the drafter's encoding), as llama.cpp binds
+// them; its `output_norm.weight` copy is not read (shared_head_norm is).
+// Drafter tensors llama.cpp would prefer when present (nextn.embed_tokens,
+// nextn.shared_head_head) have no rule and are refused, never substituted.
+// Selected by naming its component (`--component mtp`) with a qwen35
+// target; nothing else takes "qwen35" for it.
+
+constexpr std::array<std::string_view, 1> kQwen35MtpSourceArchitectures{"qwen35"};
+
+constexpr std::array kQwen35MtpSlots = {
+    SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.mtp"},
+    SlotRule{.slot = "attention", .site = Site::kLayer, .kind = "attention.dense"},
+    SlotRule{.slot = "ffn", .site = Site::kLayer, .kind = "ffn.glu"},
+    SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
+    SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
+};
+
+constexpr std::array kQwen35MtpFolds = {FoldRule{.fold = "norm.plus_one", .container = "gguf"}};
+
+constexpr std::array kQwen35MtpTensors = {
+    TensorRule{
+        .pattern = names::kTokenEmbd.gguf, .slot = "embedding", .role = "table", .any_part = true},
+    TensorRule{.pattern = "nextn.enorm.weight", .slot = "embedding", .role = "norm_embd"},
+    TensorRule{.pattern = "nextn.hnorm.weight", .slot = "embedding", .role = "norm_hidden"},
+    TensorRule{
+        .pattern = "nextn.eh_proj.weight", .slot = "embedding", .role = "fc", .any_part = true},
+    TensorRule{.pattern = names::kAttnNorm.gguf, .slot = "attention", .role = "norm"},
+    TensorRule{.pattern = names::kAttnQ.gguf, .slot = "attention", .role = "q", .any_part = true},
+    TensorRule{.pattern = names::kAttnK.gguf, .slot = "attention", .role = "k", .any_part = true},
+    TensorRule{.pattern = names::kAttnV.gguf, .slot = "attention", .role = "v", .any_part = true},
+    TensorRule{.pattern = names::kAttnQNorm.gguf, .slot = "attention", .role = "q_norm"},
+    TensorRule{.pattern = names::kAttnKNorm.gguf, .slot = "attention", .role = "k_norm"},
+    TensorRule{.pattern = names::kAttnOutput.gguf,
+               .slot = "attention",
+               .role = "output",
+               .any_part = true},
+    TensorRule{.pattern = names::kFfnNorm.gguf,
+               .slot = "ffn",
+               .role = "norm",
+               .fallback = "blk.{layer}.post_attention_norm.weight"},
+    TensorRule{.pattern = names::kFfnGate.gguf, .slot = "ffn", .role = "gate", .any_part = true},
+    TensorRule{.pattern = names::kFfnUp.gguf, .slot = "ffn", .role = "up", .any_part = true},
+    TensorRule{.pattern = names::kFfnDown.gguf, .slot = "ffn", .role = "down", .any_part = true},
+    TensorRule{.pattern = "nextn.shared_head_norm.weight", .slot = "final_norm", .role = "weight"},
+    TensorRule{.pattern = names::kOutput.gguf,
+               .slot = "output",
+               .role = "weight",
+               .fallback = names::kTokenEmbd.gguf,
+               .any_part = true},
+};
+
+// The NextN block's stage-level tensors, stored under its layer, and the
+// FFN norm's spelling.
+constexpr std::array kQwen35MtpTensorAliases = {
+    // llama.cpp's name of the pre-FFN norm (the target's alias too).
+    TensorAlias{.source = "blk.{layer}.post_attention_norm.weight",
+                .canonical = names::kFfnNorm.gguf},
+    TensorAlias{.source = "blk.{layer}.nextn.enorm.weight",
+                .canonical = "nextn.enorm.weight",
+                .stage_layer = true},
+    TensorAlias{.source = "blk.{layer}.nextn.hnorm.weight",
+                .canonical = "nextn.hnorm.weight",
+                .stage_layer = true},
+    TensorAlias{.source = "blk.{layer}.nextn.eh_proj.weight",
+                .canonical = "nextn.eh_proj.weight",
+                .stage_layer = true},
+    TensorAlias{.source = "blk.{layer}.nextn.shared_head_norm.weight",
+                .canonical = "nextn.shared_head_norm.weight",
+                .stage_layer = true},
+};
+
+constexpr std::string_view kMtpEps = "attention.layer_norm_rms_epsilon";
+
+constexpr std::array kQwen35MtpParams = {
+    FromKey(kStageSlot, "context", "context_length", kInt),
+    FromKey(kStreamSlot, "width", "embedding_length", kInt),
+    FromKey("embedding", "eps", kMtpEps, kReal),
+    Name("embedding", "tap", "features"),
+    Flag("embedding", "joined", true),
+    ZeroCenteredNorm("embedding"),
+    // The target's full-attention block (kQwen35Params' "attention" rules).
+    Name("attention", "placement", "pre"),
+    ZeroCenteredNorm("attention"),
+    FromKey("attention", "eps", kMtpEps, kReal),
+    FromKey("attention", "heads", "attention.head_count", kInt),
+    FromKey("attention", "kv_heads", "attention.head_count_kv", kInt),
+    FromOrRatio("attention", "key_dim", "attention.key_length", "embedding_length",
+                "attention.head_count", kInt),
+    FromKey("attention", "value_dim", "attention.value_length", kInt),
+    FromOrRatio("attention", "value_dim", "attention.key_length", "embedding_length",
+                "attention.head_count", kInt),
+    FromOrRatio("attention", "scale", "attention.key_length", "embedding_length",
+                "attention.head_count", kReal, Transform::kRsqrt),
+    Int("attention", "window", 0),
+    Name("attention", "rotation", "neox"),
+    FromKey("attention", "rope_dims", "rope.dimension_count", kInt),
+    FromProduct("attention", "rope_dims", "attention.key_length", "rope.partial_rotary_factor",
+                kInt),
+    FromOrRatio("attention", "rope_dims", "attention.key_length", "embedding_length",
+                "attention.head_count", kInt),
+    FromKey("attention", "rope_base", "rope.freq_base", kReal),
+    Real("attention", "rope_scale", 1.0),
+    Flag("attention", "qk_norm", true),
+    Flag("attention", "output_gate", true),
+    Flag("attention", "scale_scores", true),
+    Flag("attention", "explicit_scores", false),
+    Name("ffn", "placement", "pre"),
+    ZeroCenteredNorm("ffn"),
+    FromKey("ffn", "eps", kMtpEps, kReal),
+    Name("ffn", "activation", "silu"),
+    FromKey("ffn", "hidden", "feed_forward_length", kInt),
+    ZeroCenteredNorm("final_norm"),
+    FromKey("final_norm", "eps", kMtpEps, kReal),
+    // Its output is the drafter's next feature (llama.cpp's h_nextn).
+    Flag("final_norm", "features", true),
+    // Its head gathers its output rows (the default): a draft pass's
+    // catch-up rows end in the one row it proposes from.
+    // llama.cpp's graph_mtp runs one NextN block (it asserts n_layer_nextn == 1).
+    RequireInt("nextn_predict_layers", 1, false),
+};
+
+constexpr std::array kQwen35MtpReads = {
+    ReadRule{.kind = ReadKind::kTap, .name = "features", .point = TapPoint::kPostFinalNorm},
+};
+
+constexpr auto kQwen35MtpAuxiliary =
+    Concat(kGgufAuxiliary,
+           std::array{
+               AuxiliaryNamespace{"qwen35.ssm.",
+                                  "the trunk's linear-attention layers (not the drafter's)"},
+               AuxiliaryNamespace{
+                   "qwen35.full_attention_interval",
+                   "the trunk's layer schedule (the drafter's one block is full attention)"},
+               AuxiliaryNamespace{
+                   "qwen35.attention.recurrent_layers",
+                   "the trunk's per-layer recurrence (the drafter's block is full attention)"},
+           });
+
+// Its own state and passes, fed by its target's final norm's output of every
+// row: the MTP shape (own state, features in, no injection).
+constexpr DraftRecipe kQwen35MtpDraft{.shape = DraftRecipe::Shape::kMtp,
+                                      .target_architecture = "qwen35"};
+
+// The target's final norm, which the converter copies; graph_mtp reads
+// shared_head_norm instead.
+constexpr std::array<std::string_view, 1> kQwen35MtpIgnored{names::kOutputNorm.gguf};
+
+constexpr Mapping kQwen35MtpMapping{
+    .architecture = "qwen35-mtp",
+    .source_architectures = kQwen35MtpSourceArchitectures,
+    .version = 1,
+    .pipeline = PipelineKind::kLlm,
+    .key_prefix = "qwen35",
+    .layer_count_key = "nextn_predict_layers",
+    .source_layers_key = "block_count",
+    .context_key = "context_length",
+    .layer_types = "f",
+    .slots = kQwen35MtpSlots,
+    .tensors = kQwen35MtpTensors,
+    .params = kQwen35MtpParams,
+    .folds = kQwen35MtpFolds,
+    .role = StageRole::kDrafter,
+    .stage = "mtp",
+    .reads = kQwen35MtpReads,
+    .policies = kDensePolicies,
+    .draft = &kQwen35MtpDraft,
+    .containers = kGgufContainers,
+    .tensor_aliases = kQwen35MtpTensorAliases,
+    .auxiliary = kQwen35MtpAuxiliary,
+    .lists = kQwen35Lists,
+    .extended_components = true,
+    .ignored_tensors = kQwen35MtpIgnored,
+};
 }  // namespace
 
 const Mapping& Qwen35Mapping() { return kQwen35Mapping; }
+const Mapping& Qwen35MtpMapping() { return kQwen35MtpMapping; }
 }  // namespace llmp::spec::mappings

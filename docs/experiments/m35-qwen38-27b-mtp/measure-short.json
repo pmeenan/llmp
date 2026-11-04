@@ -1,0 +1,5 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "P2a: a measurement of the reference's own variance, no bound: the draft logits of llama.cpp's MTP drafter, phase short, 1022 targets (positions 2 to the end), mismatches split by the two-way 0.5-nat near-tie rule; max_hard_mismatches is the target count, so only the target count can fail.",
+ "bounds": {"expected_targets": 1022, "near_tie": 0.5, "max_hard_mismatches": 1022}
+}

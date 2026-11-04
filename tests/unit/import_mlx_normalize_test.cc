@@ -6,12 +6,14 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <expected>
 #include <filesystem>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "artifact/artifact.h"
@@ -20,6 +22,7 @@
 #include "components/step.h"
 #include "import/normalize.h"
 #include "import/reader.h"
+#include "import/source_mapping.h"
 #include "import/writer.h"
 #if defined(LLMP_HAS_CUDA)
 #include "kernels/decode/selected_source.h"
@@ -791,6 +794,121 @@ TEST(Qwen38DenseGgufModelsTest, RecurrentLayersAgreeWithTheSchedule) {
   ASSERT_FALSE(refused);
   EXPECT_NE(refused.error().ToString().find("disagrees with layer flags"), std::string::npos)
       << refused.error().ToString();
+}
+
+// The same revision's MTP drafter (`mtp-Qwen3.8-27B-Q4_0.gguf`, llama.cpp's
+// `convert_hf_to_gguf.py --mtp`: general.architecture qwen35, block_count 65,
+// its NextN block stored as blk.64) imports by naming its component onto the
+// F1 target (P2a, docs/experiments/m35-qwen38-27b-mtp): its layer renumbered
+// from 0 (Mapping::source_layers_key), its stage-level NextN tensors named
+// without the layer (TensorAlias::stage_layer), the target's final norm copy
+// not read, the drafter composed as one full-attention stage reading the
+// target's final norm output of every row. A total that does not hold the
+// block, or more than the one block llama.cpp's graph_mtp runs, is refused.
+TEST(Qwen38DenseGgufModelsTest, TheMtpDrafterImportsOntoItsTarget) {
+  const std::filesystem::path dir =
+      "/mnt/llm/checkpoints/hf/ggml-org/Qwen3.8-27B-GGUF@71bc7b627595dc8a91039addd9c791ae548d6747";
+  std::error_code ec;
+  ASSERT_TRUE(std::filesystem::exists(dir / "mtp-Qwen3.8-27B-Q4_0.gguf", ec)) << dir;
+  auto target_checkpoint = ReadCheckpoint(dir / "Qwen3.8-27B-Q4_K_M.gguf");
+  ASSERT_TRUE(target_checkpoint) << target_checkpoint.error().ToString();
+  auto target_bound = NormalizationBound(*target_checkpoint);
+  ASSERT_TRUE(target_bound) << target_bound.error().ToString();
+  auto target_plan = Normalize(std::move(*target_checkpoint),
+                               {target_bound->metadata_bytes, target_bound->work_units});
+  ASSERT_TRUE(target_plan) << target_plan.error().ToString();
+  const NormalizationTarget target{&spec::mappings::Qwen35Mapping(), target_plan->spec(),
+                                   target_plan->canonical()};
+
+  auto checkpoint = ReadCheckpoint(dir / "mtp-Qwen3.8-27B-Q4_0.gguf");
+  ASSERT_TRUE(checkpoint) << checkpoint.error().ToString();
+  EXPECT_EQ(checkpoint->architecture, "qwen35");
+  EXPECT_EQ(FindImportMapping("gguf", "qwen35", "mtp"), &spec::mappings::Qwen35MtpMapping());
+  const Checkpoint original = *checkpoint;
+  const NormalizeOptions options{.component = "mtp"};
+  const auto normalize = [&](Checkpoint source) -> std::expected<NormalizedPlan, Error> {
+    auto bound = NormalizationBound(source, {.component = "mtp"});
+    if (!bound) return std::unexpected(bound.error());
+    return Normalize(std::move(source), {bound->metadata_bytes, bound->work_units}, &target,
+                     options);
+  };
+  auto plan = normalize(original);
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  EXPECT_EQ(plan->canonical().architecture, "qwen35-mtp");
+  std::vector<std::string> names;
+  for (const auto& t : plan->canonical().tensors) names.push_back(t.name);
+  std::ranges::sort(names);
+  EXPECT_EQ(names, (std::vector<std::string>{
+                       "blk.0.attn_k.weight", "blk.0.attn_k_norm.weight", "blk.0.attn_norm.weight",
+                       "blk.0.attn_output.weight", "blk.0.attn_q.weight",
+                       "blk.0.attn_q_norm.weight", "blk.0.attn_v.weight", "blk.0.ffn_down.weight",
+                       "blk.0.ffn_gate.weight", "blk.0.ffn_norm.weight", "blk.0.ffn_up.weight",
+                       "nextn.eh_proj.weight", "nextn.enorm.weight", "nextn.hnorm.weight",
+                       "nextn.shared_head_norm.weight", "output.weight", "token_embd.weight"}));
+  // The composed spec: the target, then the drafter's stage.
+  const auto& model = plan->spec();
+  ASSERT_EQ(model.stages.size(), 2U);
+  const auto& stage = model.stages[1];
+  EXPECT_EQ(stage.name, "mtp");
+  ASSERT_TRUE(stage.drafting.has_value());
+  EXPECT_TRUE(std::holds_alternative<spec::MtpDraft>(*stage.drafting));
+  ASSERT_EQ(stage.layers.size(), 1U);
+  std::vector<std::string_view> kinds;
+  for (const auto& c : stage.layers[0].components) kinds.push_back(c.kind);
+  EXPECT_EQ(kinds, (std::vector<std::string_view>{"attention.dense", "ffn.glu"}));
+  ASSERT_TRUE(stage.embedding.has_value());
+  EXPECT_EQ(stage.embedding->kind, "embedding.mtp");
+  const auto* joined = stage.embedding->Find("joined");
+  ASSERT_NE(joined, nullptr);
+  EXPECT_TRUE(std::get<bool>(joined->value));
+  ASSERT_TRUE(stage.heads.final_norm.has_value());
+  const auto* features = stage.heads.final_norm->Find("features");
+  ASSERT_NE(features, nullptr);
+  EXPECT_TRUE(std::get<bool>(features->value));
+  // The target writes the drafter's feature: its final norm's output.
+  const auto tap = std::ranges::find(model.stages[0].taps, "features", &spec::FeatureTap::name);
+  ASSERT_NE(tap, model.stages[0].taps.end());
+  EXPECT_EQ(tap->point, spec::TapPoint::kPostFinalNorm);
+  const std::array<std::span<const spec::SourceTensor>, 2> tables{target_plan->canonical().tensors,
+                                                                  plan->canonical().tensors};
+  auto valid = components::ValidateSpec(model, tables, components::ValidationPurpose::kImport);
+  EXPECT_TRUE(valid) << (valid ? "" : valid.error());
+  // Its approval pins this source, its native inventory and the composition
+  // with the approved target.
+  const auto* approval = runtime::FindApprovalNamed("mtp-qwen3.8-27b-q4_0");
+  ASSERT_NE(approval, nullptr);
+  EXPECT_TRUE(approval->drafter);
+  EXPECT_EQ(approval->target, "qwen3.8-27b-q4_k_m");
+  EXPECT_EQ(approval->architecture, plan->canonical().architecture);
+  EXPECT_EQ(approval->container, plan->canonical().container);
+  EXPECT_TRUE(plan->canonical().folds.empty());
+  EXPECT_EQ(approval->tensors, plan->canonical().tensors.size());
+  const auto inventory = runtime::internal::CheckInventory(plan->canonical(), *approval);
+  EXPECT_TRUE(inventory) << (inventory ? "" : inventory.error());
+  EXPECT_EQ(base::ToHex(model.Digest()), approval->spec);
+
+  const auto with = [&](std::string_view key, std::int64_t value) {
+    Checkpoint changed = original;
+    auto entry = std::ranges::find(changed.metadata, key, &MetaEntry::key);
+    EXPECT_NE(entry, changed.metadata.end()) << key;
+    if (entry != changed.metadata.end()) entry->value = value;
+    return changed;
+  };
+  const auto refused = [](const std::expected<NormalizedPlan, Error>& got, Rule rule,
+                          std::string_view reason) {
+    ASSERT_FALSE(got) << "accepted";
+    EXPECT_EQ(got.error().rule, rule) << got.error().ToString();
+    EXPECT_NE(got.error().reason.find(reason), std::string::npos) << got.error().ToString();
+  };
+  // A total of 64 places the drafter's layer at blk.63: blk.64 is no layer.
+  refused(normalize(with("qwen35.block_count", 64)), Rule::kContainer,
+          "tensor has no mapping role or declared ignorable pattern");
+  // A total below the stage's layers is no trailing block at all.
+  refused(normalize(with("qwen35.block_count", 0)), Rule::kBounds,
+          "source layer total does not hold the stage's trailing layers");
+  // Two NextN blocks are not graph_mtp's one.
+  refused(normalize(with("qwen35.nextn_predict_layers", 2)), Rule::kContainer,
+          "source profile requirement disagrees");
 }
 
 TEST(ImportMlxNormalizeTest, RealStagedNemotronLightningNormalizesCleanly) {

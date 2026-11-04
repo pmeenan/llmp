@@ -17,6 +17,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "base/check.h"
 #include "base/json.h"
 #include "base/sha256.h"
 #include "components/component.h"
@@ -274,12 +275,26 @@ struct ResolvedName {
   bool experts = false;
   std::optional<std::uint32_t> index{};
   bool is_expert = false, is_shard = false;
+  // The source index of the stage's first layer (NormalizationCost::
+  // layer_base): `digits` name source layer base + i, the canonical layer i.
+  std::uint32_t base = 0;
 };
+// A source layer's digits at or past `base` (none before it: a trunk layer
+// of a drafter stored after its trunk); every layer when `base` is 0.
+bool AtOrPastBase(std::string_view digits, std::uint32_t base) {
+  if (base == 0 || digits.empty()) return true;
+  std::uint32_t value = 0;
+  const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+  return parsed.ec == std::errc{} && parsed.ptr == digits.data() + digits.size() && value >= base;
+}
+// `layers` counts the stage's layers; a nonzero `layer_base` (spec::Mapping::
+// source_layers_key) names them from layer_base in the source.
 std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view container,
                                        std::string_view name, std::uint32_t layers,
                                        format::PartRole source_part = format::PartRole::kData,
-                                       bool prefixed = true) {
+                                       bool prefixed = true, std::uint32_t layer_base = 0) {
   const auto& m = t;
+  const std::uint32_t bound = layers + layer_base;
   if (prefixed) {
     if (!m.tensor_prefix.empty()) {
       if (!name.starts_with(m.tensor_prefix)) return std::nullopt;
@@ -290,7 +305,8 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
   std::optional<ResolvedName> found;
   for (const auto& rule : m.tensors) {
     if (rule.target) continue;
-    if (const auto match = nd::Match(rule.pattern, name, layers)) {
+    if (const auto match = nd::Match(rule.pattern, name, bound);
+        match && AtOrPastBase(match->digits, layer_base)) {
       if (found && found->pattern != rule.pattern) return std::nullopt;
       found = ResolvedName{
           rule.pattern,
@@ -301,24 +317,32 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
           rule.experts,
           match->index,
           match->is_expert,
-          match->is_shard};
+          match->is_shard,
+          match->digits.empty() ? 0U : layer_base};
     }
   }
   for (const auto& alias : t.tensor_aliases)
-    if (const auto match = nd::Match(alias.source, name, layers)) {
+    if (const auto match = nd::Match(alias.source, name, bound);
+        match && (alias.layer_zero || AtOrPastBase(match->digits, layer_base))) {
+      // A stage-level tensor stored under the stage's one layer.
+      if (alias.stage_layer && (layers != 1 || match->digits.empty())) continue;
       if (found) return std::nullopt;
       for (const auto& rule : m.tensors)
         if (!rule.target && rule.pattern == alias.canonical)
-          found = ResolvedName{alias.canonical,
-                               alias.layer_zero ? kLayerZeroDigits : match->digits,
-                               (rule.any_part || container == "safetensors" || container == "mlx" ||
-                                container == "exl3")
-                                   ? source_part
-                                   : rule.part,
-                               rule.experts,
-                               match->index,
-                               match->is_expert,
-                               match->is_shard};
+          found = ResolvedName{
+              alias.canonical,
+              alias.layer_zero    ? kLayerZeroDigits
+              : alias.stage_layer ? std::string_view{}
+                                  : match->digits,
+              (rule.any_part || container == "safetensors" || container == "mlx" ||
+               container == "exl3")
+                  ? source_part
+                  : rule.part,
+              rule.experts,
+              match->index,
+              match->is_expert,
+              match->is_shard,
+              alias.layer_zero || alias.stage_layer || match->digits.empty() ? 0U : layer_base};
     }
   if (!found) {
     if (container == "exl3") {
@@ -326,7 +350,7 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
         if (!name.ends_with(suffix)) continue;
         const std::string base =
             std::string(name.substr(0, name.size() - suffix.size())) + ".weight";
-        if (auto weight = TensorName(t, container, base, layers, source_part, false)) {
+        if (auto weight = TensorName(t, container, base, layers, source_part, false, layer_base)) {
           if (!weight->digits.empty() && weight->digits.data() != kLayerZeroDigits.data())
             weight->digits =
                 name.substr(static_cast<std::size_t>(weight->digits.data() - base.data()),
@@ -348,7 +372,8 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
         if (!stripped_name.ends_with(suffix)) continue;
         const std::string base =
             std::string(stripped_name.substr(0, stripped_name.size() - suffix.size())) + ".weight";
-        if (auto weight = TensorName(t, container, base, layers, format::PartRole::kCodes, false)) {
+        if (auto weight = TensorName(t, container, base, layers, format::PartRole::kCodes, false,
+                                     layer_base)) {
           if (!weight->digits.empty() && weight->digits.data() != kLayerZeroDigits.data())
             weight->digits =
                 name.substr(static_cast<std::size_t>(weight->digits.data() - base.data()),
@@ -372,6 +397,20 @@ bool IgnoredTensor(const spec::Mapping& table, std::string_view name, std::uint3
 std::string Expand(ResolvedName n) {
   const auto at = n.pattern.find(spec::kLayerField);
   if (at == std::string_view::npos) return std::string(n.pattern);
+  // A layer past its stage's base, renumbered from 0. TensorName admitted
+  // only digits at or past the base (AtOrPastBase), and the suffix paths
+  // rebase digits onto the same source name, so the parse holds; checked
+  // all the same.
+  std::string rebased;
+  if (n.base != 0 && !n.digits.empty()) {
+    std::uint32_t value = 0;
+    const auto parsed = std::from_chars(n.digits.data(), n.digits.data() + n.digits.size(), value);
+    base::Check(parsed.ec == std::errc{} && parsed.ptr == n.digits.data() + n.digits.size() &&
+                    value >= n.base,
+                "a rebased layer's digits are a source layer at or past its stage's base");
+    rebased = std::to_string(value - n.base);
+    n.digits = rebased;
+  }
   std::string out;
   out.reserve(n.pattern.size() - spec::kLayerField.size() + n.digits.size());
   out.append(n.pattern.substr(0, at));
@@ -545,6 +584,9 @@ std::expected<AssemblyInventory, Error> Assemble(const Checkpoint& source,
   std::map<std::string, Group, std::less<>> groups;
   AssemblyInventory inventory;
   inventory.dispositions.resize(source.tensors.size());
+  // A stage of trailing source layers (spec::Mapping::source_layers_key) is
+  // never an indexed source: Bound refuses the pair, so names here are the
+  // stage's own (no layer base).
   for (std::uint32_t ti = 0; ti < source.tensors.size(); ++ti) {
     const auto& tensor = source.tensors[ti];
     if (selection && std::ranges::any_of(selection->parts, [&](const auto& part) {
@@ -995,6 +1037,8 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
   };
   Arithmetic a;
   std::uint64_t metadata_bytes = 0, layers = 0, width = 0, selected = 0;
+  // The source's total layer count (spec::Mapping::source_layers_key), 0 without one.
+  std::uint64_t source_layers = 0;
   std::array<std::string_view, kRuleLimit> selected_keys{};
   std::array<const MetaValue*, kRuleLimit> selected_values{};
   bool architecture = false;
@@ -1031,6 +1075,10 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       if (spec::MatchesCanonicalKey(m, m.layer_count_key, key->canonical) && integer &&
           *integer > 0)
         layers = static_cast<std::uint64_t>(*integer);
+      if (!m.source_layers_key.empty() &&
+          spec::MatchesCanonicalKey(m, m.source_layers_key, key->canonical) && integer &&
+          *integer > 0)
+        source_layers = static_cast<std::uint64_t>(*integer);
       for (const auto& p : m.params)
         if (p.slot == spec::kStreamSlot && p.param == "width" &&
             spec::MatchesCanonicalKey(m, p.key, key->canonical) && integer && *integer > 0)
@@ -1190,6 +1238,15 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
       width > components::kMaxStreamWidth)
     return Bad("source layer count or width is outside component bounds", ItemKind::kNone, kNoItem,
                Rule::kBounds);
+  // A stage of the source's last layers (a GGUF's MTP heads after its
+  // trunk): its total states them, and names them past the trunk's.
+  std::uint64_t layer_base = 0;
+  if (!m.source_layers_key.empty()) {
+    if (source_layers < layers || source_layers > kLayerLimit || IndexedSource(s, t))
+      return Bad("source layer total does not hold the stage's trailing layers", ItemKind::kNone,
+                 kNoItem, Rule::kBounds);
+    layer_base = source_layers - layers;
+  }
   std::size_t list_elements = 0;
   for (const auto& rule : t.lists) {
     const auto* value = value_for(rule.key);
@@ -1387,8 +1444,8 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     if (tensor.name.empty() || tensor.name.size() > kMaxNameBytes ||
         !NoControlCharacters(tensor.name) || json::FirstInvalidUtf8(tensor.name))
       return Bad("invalid source tensor name", ItemKind::kTensor, i);
-    const auto name =
-        TensorName(t, s.container, tensor.name, static_cast<std::uint32_t>(layers), tensor.part);
+    const auto name = TensorName(t, s.container, tensor.name, static_cast<std::uint32_t>(layers),
+                                 tensor.part, true, static_cast<std::uint32_t>(layer_base));
     const bool is_semantic =
         SemanticTensor(m, tensor.name) || tensor.name.ends_with(".nvfp4_csf_exceptions") ||
         tensor.name.ends_with(".mxfp4_csf_exceptions") || tensor.name.ends_with(".g_idx") ||
@@ -1587,7 +1644,8 @@ std::expected<NormalizationCost, Error> Bound(const Checkpoint& s, const spec::M
     effort(sampling->work_units);
   }
   if (!a.ok) return Bad("normalization bound overflow", ItemKind::kNone, kNoItem, Rule::kBounds);
-  return NormalizationCost{bytes, work, payload, static_cast<std::uint32_t>(layers)};
+  return NormalizationCost{bytes, work, payload, static_cast<std::uint32_t>(layers),
+                           static_cast<std::uint32_t>(layer_base)};
 }
 
 std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapping& table,
@@ -1909,7 +1967,8 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
   for (std::size_t i = 0; !assembled && i < input.tensors.size(); ++i) {
     auto& tensor = plan.source_.tensors[i];
     tensor.dtype = format::Info(tensor.format.encoding).name;
-    const auto name = TensorName(table, input.container, tensor.name, cost->layers);
+    const auto name = TensorName(table, input.container, tensor.name, cost->layers,
+                                 format::PartRole::kData, true, cost->layer_base);
     if (!name && IgnoredTensor(table, tensor.name, cost->layers)) continue;
     if (!name) return Bad("tensor mapping changed after preflight", ItemKind::kTensor, i);
     plan.canonical_.tensors.push_back({.name = Expand(*name),

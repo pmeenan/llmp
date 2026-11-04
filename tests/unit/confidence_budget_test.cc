@@ -213,9 +213,10 @@ TEST(ConfidenceBudgetTest, DraftCalibrationRecordFormatsCountsAndExactScores) {
                                                          .position = 1234,
                                                          .accepted = 1,
                                                          .sampled = false,
-                                                         .confidences = confs});
+                                                         .confidences = confs,
+                                                         .judged = 4});
   const std::string head =
-      R"({"slot":2,"wave":7,"us":99,"width":4,"pos":1234,"accepted":1,"sampled":false,"c":[)";
+      R"({"slot":2,"wave":7,"us":99,"width":4,"pos":1234,"accepted":1,"judged":4,"sampled":false,"c":[)";
   ASSERT_TRUE(line.starts_with(head)) << line;
   ASSERT_TRUE(line.ends_with("]}")) << line;
   // Each written score parses back to the identical F32.
@@ -237,6 +238,9 @@ TEST(ConfidenceBudgetTest, DraftCalibrationRecordFormatsCountsAndExactScores) {
   EXPECT_TRUE(FormatDraftCalibrationRecord({.sampled = true, .confidences = nan})
                   .ends_with(R"("sampled":true,"c":[null]})"));
   EXPECT_TRUE(FormatDraftCalibrationRecord({}).ends_with(R"("c":[]})"));
+  // A drafter without confidences (an MTP drafter) records its judged rows.
+  EXPECT_TRUE(FormatDraftCalibrationRecord({.accepted = 2, .judged = 3})
+                  .ends_with(R"("accepted":2,"judged":3,"sampled":false,"c":[]})"));
 }
 
 TEST(ConfidenceBudgetTest, DraftCalibrationLogAppendsPrivateLines) {

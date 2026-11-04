@@ -76,6 +76,9 @@ struct DraftCalibrationRecord {
   std::uint32_t accepted = 0;    // judged rows the target kept, a prefix
   bool sampled = false;          // the request samples (else greedy agreement)
   std::span<const float> confidences{};  // one per judged draft row, in order
+  // The judged draft rows: the confidences' count, or a drafter without a
+  // confidence head's (an MTP drafter's: no confidences, the acceptance alone).
+  std::uint32_t judged = 0;
 };
 
 // The record as one JSON line (no newline), every confidence written with

@@ -276,10 +276,11 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
                           {.component = std::string(component), .draft_head = std::move(head)});
     if (!plan) return Failure(err, plan.error());
     // The archive's identities of the files it reads (the head list is
-    // the caller's, not the archive's).
+    // the caller's, not the archive's): an indexed drafter's kept files, or
+    // a container drafter's (a GGUF's) own.
     std::vector<std::optional<base::Sha256Digest>> drafter_expected;
     if (*archive) {
-      for (const auto& file : plan->parts().source().files) {
+      for (const auto& file : plan->source().files) {
         const auto at = std::ranges::find(input->files, file.name, &import::SourceFile::name);
         drafter_expected.push_back(
             at == input->files.end()

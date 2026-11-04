@@ -28,6 +28,7 @@
 #include <string_view>
 
 #include "base/sha256.h"
+#include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
 #include "spec/stored.h"
 
@@ -118,6 +119,15 @@ constexpr std::array kQwen38DenseGgufSources{
     SourceReceipt{"Qwen3.8-27B-Q4_K_M.gguf",
                   "c600de0300ae8a0eb3a6c0b8b5561b8b96f16bd2c863c2a66c42de29d391a747",
                   18973870528ULL},
+};
+
+// Its MTP drafter, the same revision's (llama.cpp's `--mtp` conversion,
+// Q4_0: the quantization llama.cpp's own sibling pick pairs with a 4-bit
+// target; docs/experiments/m35-qwen38-27b-mtp).
+constexpr std::array kQwen38DenseMtpSources{
+    SourceReceipt{"mtp-Qwen3.8-27B-Q4_0.gguf",
+                  "c5be331f82fb61f5304adfa00ccd60c6743c8ce52255d66fa863446231d49ba4",
+                  1680271776ULL},
 };
 
 constexpr std::array kQwen38GgufSources{
@@ -562,6 +572,22 @@ constexpr std::array kApprovals{
              .spec = "d4c9ee62d1030ffc423499da1481fffb549572a2cc1cb7f450267c893caa2a4a",
              .max_context = 262144,
              .max_slots = 12},
+    // Its MTP drafter (P2a, `llmp import --component mtp --target`): one NextN
+    // block, composed with the approved target above.
+    Approval{.name = "mtp-qwen3.8-27b-q4_0",
+             .label = "Qwen3.8 27B MTP",
+             .architecture = "qwen35-mtp",
+             .drafter = true,
+             .container = "gguf",
+             .sources = kQwen38DenseMtpSources,
+             .tensors = 17,
+             .inventory = "1cb5852a3bb9ccc3c62bcd86506b91b37b9e4c85929c0797951ec3949c22e541",
+             .spec = "47f91d38e566b9327cc7cf326e2eb2483ad1316793c0e61bdc9a232fded926bd",
+             .max_context = 262144,
+             .max_slots = 12,
+             .policy = ApprovedPolicy::kNone,
+             .target = "qwen3.8-27b-q4_k_m",
+             .mapping = &spec::mappings::Qwen35MtpMapping},
     // Three shards, UD-IQ3_XXS. The writer verified their whole streams while
     // publishing; admission checks their receipts and the complete stored
     // inventory and spec without rehashing payloads.

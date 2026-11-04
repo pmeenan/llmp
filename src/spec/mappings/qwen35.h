@@ -15,5 +15,9 @@
 
 namespace llmp::spec::mappings {
 const Mapping& Qwen35Mapping();
+// The dense series' MTP drafter from llama.cpp's GGUF (`mtp-*.gguf`,
+// stage "mtp"): one NextN block after the trunk's layers, composed onto a
+// qwen35 target (qwen35.cc).
+const Mapping& Qwen35MtpMapping();
 }  // namespace llmp::spec::mappings
 #endif  // LLMP_SPEC_MAPPINGS_QWEN35_H_

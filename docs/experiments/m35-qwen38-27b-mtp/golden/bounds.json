@@ -1,0 +1,8 @@
+{
+ "format": "llmp-p2a-mtp-golden-bounds/1",
+ "note": "Bounds of Qwen35MtpGoldenGpu (tests/unit/qwen35_mtp_golden_gpu_test.cc), written 2026-11-04 before the golden or the test ran, from the reference's own variance over the same positions (2..127 of F1's IDs; the governing 512-row llama.cpp dump against 64- and 2,048-row batches and flash attention off, p2a-ref-short): mean |dNLL| 0.05896 / 0.05380 / 0.04711, hard mismatches 0 / 0 / 0 under the two-way 0.5-nat near-tie rule. Bounds: mean |dNLL| <= 0.05896 x 1.25 = 0.074 (rounded up), hard <= max(1, 3 x 0) = 1. A drafter whose input is joined in the other order, or whose features are not its target's, scores nats apart.",
+ "positions": 126,
+ "near_tie": 0.5,
+ "max_hard_mismatches": 1,
+ "max_mean_abs_nll_diff": 0.074
+}
