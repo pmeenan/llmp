@@ -480,7 +480,11 @@ TEST_F(GgmlValidateTest, CublasAcceptsOddAttentionStridesWithoutWeakeningPairedK
   ASSERT_TRUE(score_plan) << score_plan.error().detail;
   EXPECT_EQ(score_plan->gemm, CublasGemm::kGemmBatchedEx);
   EXPECT_EQ(score_plan->alignment, 4U);
-  Rejected(CheckMulMat(scores));
+  // The paired kernels pair their weight and input loads, not their output:
+  // MMVF and MMF write one float at a time (mmvf.cu:380, mmf.cuh:282), so an
+  // odd score row (39 floats) is no reason to refuse MMVF (I1). CheckMulMatF
+  // still refuses it by its own conservative 8-byte rule, not upstream's.
+  EXPECT_TRUE(CheckMulMat(scores));
   Rejected(CheckMulMatF(scores));
 
   auto* values = Bound(ggml_new_tensor_3d(context(), GGML_TYPE_F32, kTokens, kHead, kKvHeads));
@@ -521,7 +525,9 @@ TEST_F(GgmlValidateTest, CublasBatchOffsetsAreBytesBeyondThePairedKernelDomain) 
   ASSERT_TRUE(plan) << plan.error().detail;
   EXPECT_EQ(plan->gemm, CublasGemm::kGemmStridedBatchedEx);
   EXPECT_EQ(plan->scratch, 0U);
-  Rejected(CheckMulMat(scores));
+  // Within the paired kernels' 32-bit element spans, and their output is
+  // written a float at a time (mmvf.cu:380): admitted there too (I1).
+  EXPECT_TRUE(CheckMulMat(scores));
   // A genuine dimension overflow is still refused before int conversion.
   keys->ne[0] = static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::max()) + 1;
   queries->ne[0] = keys->ne[0];

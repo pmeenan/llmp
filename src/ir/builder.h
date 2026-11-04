@@ -199,6 +199,10 @@ class Builder {
                         TensorId state);  // attention, state
   TensorId Conv2d(TensorId kernel, TensorId x, TensorId bias, const Conv2dParams& params);
   TensorId Upsample(TensorId x, std::uint32_t factor);
+  TensorId Conv1d(TensorId kernel, TensorId x, TensorId bias, const Conv1dParams& params);
+  TensorId ConvTranspose1d(TensorId kernel, TensorId x, TensorId bias,
+                           const ConvTranspose1dParams& params);
+  TensorId Pad(TensorId x, const PadParams& params);
 
   // ---- hyper-connections
   TensorId HcPre(TensorId x, TensorId w, const HcParams& params);

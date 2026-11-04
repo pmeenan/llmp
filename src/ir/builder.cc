@@ -459,6 +459,25 @@ TensorId Builder::Conv2d(TensorId kernel, TensorId x, TensorId bias, const Conv2
   return One(Primitive(Op::kConv2d), B(params), std::array{kernel, x});
 }
 
+TensorId Builder::Conv1d(TensorId kernel, TensorId x, TensorId bias, const Conv1dParams& params) {
+  if (bias.valid()) {
+    return One(Primitive(Op::kConv1d), B(params), std::array{kernel, x, bias});
+  }
+  return One(Primitive(Op::kConv1d), B(params), std::array{kernel, x});
+}
+
+TensorId Builder::ConvTranspose1d(TensorId kernel, TensorId x, TensorId bias,
+                                  const ConvTranspose1dParams& params) {
+  if (bias.valid()) {
+    return One(Primitive(Op::kConvTranspose1d), B(params), std::array{kernel, x, bias});
+  }
+  return One(Primitive(Op::kConvTranspose1d), B(params), std::array{kernel, x});
+}
+
+TensorId Builder::Pad(TensorId x, const PadParams& params) {
+  return One(Primitive(Op::kPad), B(params), std::array{x});
+}
+
 TensorId Builder::Upsample(TensorId x, std::uint32_t factor) {
   return One(Primitive(Op::kUpsample), B(UpsampleParams{.factor = factor}), std::array{x});
 }

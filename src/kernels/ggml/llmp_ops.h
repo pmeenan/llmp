@@ -164,6 +164,9 @@ enum class LlmpOp : std::uint8_t {
   kConv2dStrided,
   kSsmScan,
   kGatedDeltaNetRect,
+  kConv1dDirect,
+  kConvTranspose1d,
+  kLstm,
 };
 
 class LaunchContext;
@@ -923,6 +926,37 @@ ggml_tensor* Conv2dStrided(ggml_context* context, ggml_tensor* kernel, ggml_tens
                            std::int64_t dilation);
 std::expected<void, KernelFailure> CheckConv2dStrided(const ggml_tensor* node);
 std::expected<void, KernelFailure> RunConv2dStrided(LaunchContext& launch, ggml_tensor* node);
+
+// Media's 1-D operations (ir Op::kConv1d, Op::kConvTranspose1d and
+// FusedKind::kLstm; media_ops.cu). Activations are packed F32 [T, C, N],
+// weights F32, F16 or BF16 read in place through their element strides
+// (D-108), the bias optional and of the same encodings; results packed F32.
+inline constexpr const char* kConv1dDirectName = "llmp.conv1d.direct";
+inline constexpr const char* kConvTranspose1dName = "llmp.conv_transpose_1d";
+inline constexpr const char* kLstmName = "llmp.lstm";
+// A direct 1-D convolution, one thread an output, the group's channels and
+// the taps summed in F32: `kernel` [K, IC / g, OC], `x` [T, IC, N].
+ggml_tensor* Conv1dDirect(ggml_context* context, ggml_tensor* kernel, ggml_tensor* x,
+                          ggml_tensor* bias, std::int64_t stride, std::int64_t padding,
+                          std::int64_t dilation, std::int64_t groups);
+std::expected<void, KernelFailure> CheckConv1dDirect(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunConv1dDirect(LaunchContext& launch, ggml_tensor* node);
+// A transposed 1-D convolution as a gather, one thread an output over the
+// taps that reach it: `kernel` [K, OC / g, IC], `x` [T, IC, N].
+ggml_tensor* ConvTranspose1dDirect(ggml_context* context, ggml_tensor* kernel, ggml_tensor* x,
+                                   ggml_tensor* bias, std::int64_t stride, std::int64_t padding,
+                                   std::int64_t output_padding, std::int64_t dilation,
+                                   std::int64_t groups);
+std::expected<void, KernelFailure> CheckConvTranspose1d(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunConvTranspose1d(LaunchContext& launch, ggml_tensor* node);
+// One LSTM direction (ir fused.lstm): `xp` F32 [4H, T, B] (any F32 strides),
+// `w_hh` [H, 4H], optional packed F32 `h0` and `c0` [H, B]; packed F32 [H,
+// T, B]. One block a sequence, the steps in order (reverse: from the last),
+// a warp per gate row's recurrent product; H at most 2,048.
+ggml_tensor* Lstm(ggml_context* context, ggml_tensor* xp, ggml_tensor* w_hh, ggml_tensor* h0,
+                  ggml_tensor* c0, bool reverse);
+std::expected<void, KernelFailure> CheckLstm(const ggml_tensor* node);
+std::expected<void, KernelFailure> RunLstm(LaunchContext& launch, ggml_tensor* node);
 
 // GemmBf16 with the GB10's pinned cuBLASLt algorithms where its shape has
 // one (llmp.gemm.bf16_lt; mul_mat_cublas.cu kGb10LtPins), else GemmBf16's

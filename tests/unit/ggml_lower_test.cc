@@ -3678,9 +3678,17 @@ TEST(GgmlLowerTest, ForwardInterleavedRopeCapabilityRequiresActualSectionsAndPos
   params = valid;
   params.rotated_dims = 32;
   EXPECT_FALSE(accepts(params));
+  // GGML's vision rotation (I1): pairs (i, i + dims) over exactly a head
+  // of 2 · dims from its first value (rope.cu rope_vision), nothing else.
   params = valid;
   params.mode = ir::RopeMode::kVision;
+  EXPECT_TRUE(accepts(params));
+  params.dims = 32;
   EXPECT_FALSE(accepts(params));
+  params.dims = 64;
+  params.offset = 2;
+  EXPECT_FALSE(accepts(params));
+  params = valid;
   params.mode = ir::RopeMode::kMulti;
   EXPECT_FALSE(accepts(params));
   // CheckRopeExt's scalar domain: no YaRN or Llama 3 scaling in a

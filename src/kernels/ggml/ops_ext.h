@@ -171,6 +171,8 @@ std::expected<void, KernelFailure> Unary(LaunchContext& launch, ggml_tensor* nod
 std::expected<void, KernelFailure> Conv2dF32(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> Conv2dStrided(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> UpsampleNearest(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> Pad(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> PadReflect1d(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> Scale(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> Clamp(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> Fill(LaunchContext& launch, ggml_tensor* node);

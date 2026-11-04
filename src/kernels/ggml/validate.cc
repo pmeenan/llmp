@@ -219,14 +219,18 @@ std::expected<void, KernelFailure> CheckMulMatInto(const ggml_tensor* node, cons
       !element_strides_fit(out) || out->ne[2] > 65535 || out->ne[3] > 65535) {
     return Rejected("mul_mat operands beyond the selected implementation's indexing or grid");
   }
-  // MMVF/MMF load element pairs from weights and input; a single-row MMVF
-  // projection (out->ne[0] == 1) writes one scalar float per column. cuBLAS
-  // instead accepts element-aligned leading dimensions and batch strides,
-  // including odd attention lengths, and convert_unary_cont_cuda selects vec4
-  // only after checking the actual base alignment and count.
+  // MMVF/MMF load element pairs from weights and input (float2/half2,
+  // mmvf.cu:100-210), but both write the output one float at a time, its
+  // fused bias and gate read so too (mmvf.cu:352-380, mmf.cuh:282, 289 and
+  // 576): the output needs only F32 alignment, at any row length (I1: an
+  // odd-length single-column product, which the capability admits, was
+  // refused here and never fell back). cuBLAS instead accepts element-aligned
+  // leading dimensions and batch strides, including odd attention lengths,
+  // and convert_unary_cont_cuda selects vec4 only after checking the actual
+  // base alignment and count.
   const auto weights_alignment = (cublas ? 1U : 2U) * ggml_type_size(weights->type);
   const auto input_alignment = cublas ? ggml_type_size(input->type) : 8U;
-  const auto output_alignment = (cublas || out->ne[0] == 1) ? sizeof(float) : 8U;
+  const auto output_alignment = sizeof(float);
   if (!AlignedEverywhere(weights, weights_alignment) ||
       !AlignedEverywhere(input, input_alignment) || !AlignedEverywhere(out, output_alignment)) {
     return Rejected("mul_mat operands at misaligned addresses or strides");

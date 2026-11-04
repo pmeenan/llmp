@@ -521,8 +521,8 @@ std::expected<void, KernelFailure> CheckUnary(const ggml_tensor* node) {
       default:
         return Rejected("a unary function this implementation does not launch");
     }
-  } else if (node->op != GGML_OP_SQRT) {
-    return Rejected("not a unary or sqrt node");
+  } else if (node->op != GGML_OP_SQRT && node->op != GGML_OP_SIN && node->op != GGML_OP_COS) {
+    return Rejected("not a unary, sqrt, sin or cos node");
   }
   return CheckElementwise(node, node->op, kIntElements);
 }
@@ -567,6 +567,51 @@ std::expected<void, KernelFailure> CheckUpsampleNearest(const ggml_tensor* node)
       node->ne[0] != 2 * x->ne[0] || node->ne[1] != 2 * x->ne[1] || node->ne[2] != x->ne[2] ||
       node->ne[3] != x->ne[3] || !Disjoint(node, x, false))
     return Rejected("nearest upsampling must double only width and height without aliasing");
+  return {};
+}
+
+namespace {
+// The pads' common domain: F32, bound and sane, a packed result disjoint
+// from its source, every extent and the source's span within int.
+std::expected<void, KernelFailure> CheckPadCommon(const ggml_tensor* node, ggml_op op) {
+  if (node == nullptr || node->op != op || !IsF32(node) || !IsF32(node->src[0]) || !Bound(node) ||
+      !Bound(node->src[0]) || !AllSane({node, node->src[0]}) || AnyEmpty({node, node->src[0]}) ||
+      !Packed(node) || !Aligned(node, 4) || !Aligned(node->src[0], 4) ||
+      node->src[0]->nb[0] != sizeof(float) || !detail::ElementStrides(node->src[0]) ||
+      !AllCurrent({node, node->src[0]}) || !Disjoint(node, node->src[0], false) ||
+      std::cmp_greater(ggml_nelements(node), kInt32Max) ||
+      detail::Span(node->src[0]) > static_cast<std::uint64_t>(kInt32Max))
+    return Rejected("padding between F32 tensors, the result packed and apart from its source");
+  return {};
+}
+}  // namespace
+
+std::expected<void, KernelFailure> CheckPad(const ggml_tensor* node) {
+  if (auto checked = CheckPadCommon(node, GGML_OP_PAD); !checked) return checked;
+  const ggml_tensor* x = node->src[0];
+  const auto* p = node->op_params;
+  for (int axis = 0; axis < 4; ++axis) {
+    if (p[2 * axis] < 0 || p[(2 * axis) + 1] < 0 ||
+        node->ne[axis] != x->ne[axis] + p[2 * axis] + p[(2 * axis) + 1])
+      return Rejected("zero padding's sides and extents differ");
+  }
+  // pad_f32's grid: ne1 on y, ne2 · ne3 on z (65,535 each).
+  if (p[8] != 0 || node->ne[1] > 65535 || node->ne[2] * node->ne[3] > 65535 ||
+      !std::ranges::all_of(std::span(node->op_params).subspan(9), [](auto v) { return v == 0; }))
+    return Rejected("zero padding, not circular, within pad_f32's grid");
+  return {};
+}
+
+std::expected<void, KernelFailure> CheckPadReflect1d(const ggml_tensor* node) {
+  if (auto checked = CheckPadCommon(node, GGML_OP_PAD_REFLECT_1D); !checked) return checked;
+  const ggml_tensor* x = node->src[0];
+  const auto p0 = node->op_params[0];
+  const auto p1 = node->op_params[1];
+  if (p0 < 0 || p1 < 0 || p0 >= x->ne[0] || p1 >= x->ne[0] || node->ne[0] != x->ne[0] + p0 + p1 ||
+      node->ne[1] != x->ne[1] || node->ne[2] != x->ne[2] || node->ne[3] != x->ne[3] ||
+      node->ne[2] > 65535 || node->ne[3] > 65535 ||
+      !std::ranges::all_of(std::span(node->op_params).subspan(2), [](auto v) { return v == 0; }))
+    return Rejected("reflection of axis 0 by less than its length, within the kernel's grid");
   return {};
 }
 
@@ -847,7 +892,8 @@ std::expected<void, KernelFailure> CheckRopeExt(const ggml_tensor* node) {
   const std::int32_t n_dims = node->op_params[1];
   const std::int32_t mode = node->op_params[2];
   const std::int32_t offset = node->op_params[15];
-  const bool multi = mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE;
+  const bool vision = mode == GGML_ROPE_TYPE_VISION;
+  const bool multi = mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE || vision;
   const float freq_base = ParamF32(node, 5);
   const float freq_scale = ParamF32(node, 6);
   const float ext_factor = ParamF32(node, 7);
@@ -873,7 +919,12 @@ std::expected<void, KernelFailure> CheckRopeExt(const ggml_tensor* node) {
       return Rejected("invalid proportional RoPE dimensions or frequency scaling");
   }
   if (mode != 0 && mode != GGML_ROPE_TYPE_NEOX && !multi) {
-    return Rejected("normal, NEOX, MROPE or IMROPE rotation (not vision)");
+    return Rejected("normal, NEOX, MROPE, IMROPE or vision rotation");
+  }
+  // rope_vision's threads cover the head's first half and pair (i, i +
+  // n_dims): the head is exactly 2 · n_dims, from its first value.
+  if (vision && (x->ne[0] != 2 * static_cast<std::int64_t>(n_dims) || offset != 0)) {
+    return Rejected("a vision rotation over the whole head, pairs (i, i + n_dims)");
   }
   if (AnyEmpty({node, x, positions}) || !AllSane({node, x, positions})) {
     return Rejected("RoPE on an empty or unmeasurable tensor");

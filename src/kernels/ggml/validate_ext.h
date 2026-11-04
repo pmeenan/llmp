@@ -159,6 +159,11 @@ std::expected<void, KernelFailure> CheckUnary(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckConv2dF32(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckConv2dStrided(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckUpsampleNearest(const ggml_tensor* node);
+// ggml_pad_ext's zero padding (pad.cu pad_f32: any source strides, a packed
+// result, int extents within its grid) and ggml_pad_reflect_1d's reflection
+// of axis 0 (pad_reflect_1d.cu), both F32 and not circular.
+std::expected<void, KernelFailure> CheckPad(const ggml_tensor* node);
+std::expected<void, KernelFailure> CheckPadReflect1d(const ggml_tensor* node);
 std::expected<void, KernelFailure> CheckScale(const ggml_tensor* node);
 // ggml_clamp over packed F32 (clamp.cu), in int elements.
 std::expected<void, KernelFailure> CheckClamp(const ggml_tensor* node);

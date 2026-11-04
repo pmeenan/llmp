@@ -585,6 +585,16 @@ add_executable(reference_exec_test reference_exec_test.cc)
 target_link_libraries(reference_exec_test PRIVATE llmp_reference_kernels llmp_ir llmp_sampling)
 llmp_gtest(reference_exec_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+# The media operations (I1): the reference executor's definitions and their
+# decompositions against upstream PyTorch and transformers
+# (docs/experiments/m35-media-ops/golden/, tools/reference/media_ops_golden.py,
+# loaded through support/golden.h).
+add_executable(ir_media_ops_test ir_media_ops_test.cc)
+target_include_directories(ir_media_ops_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+target_link_libraries(ir_media_ops_test PRIVATE llmp_reference_kernels llmp_ir llmp_format llmp_base
+                                                llmp_json llmp_test_golden)
+llmp_gtest(ir_media_ops_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 # D-068's shape contracts: state representations and composed contexts
 # (model_test), and request programs planned from them and driven through
 # admission, the ledgers and the catalog over the fake device-memory
@@ -1301,6 +1311,18 @@ if(LLMP_CUDA)
                                                             llmp_reference_kernels llmp_ggml_kernels
                                                             llmp_cuda_device_memory)
   llmp_gpu_gtest(components_catalog_gpu_test)
+
+  # The media operations (I1) planned, lowered and run on the GPU, as built
+  # and decomposed, against the same upstream golden as ir_media_ops_test.
+  add_executable(media_ops_gpu_test media_ops_gpu_test.cc)
+  target_include_directories(media_ops_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(media_ops_gpu_test PRIVATE llmp_components llmp_planner
+                                                   llmp_reference_kernels llmp_ggml_kernels
+                                                   llmp_cuda_device_memory llmp_json
+                                                   llmp_test_golden)
+  target_include_directories(media_ops_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  llmp_gpu_gtest(media_ops_gpu_test)
 endif()
 
 # Typed spatial component fragments use the common planner and CPU reference;

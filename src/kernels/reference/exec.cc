@@ -241,6 +241,10 @@ double Apply(ir::UnaryFn fn, double x) {
       return std::fabs(x);
     case ir::UnaryFn::kSgn:
       return x > 0.0 ? 1.0 : (x < 0.0 ? -1.0 : 0.0);
+    case ir::UnaryFn::kSin:
+      return std::sin(x);
+    case ir::UnaryFn::kCos:
+      return std::cos(x);
   }
   return x;
 }
@@ -2013,6 +2017,111 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
                 }
               }
               r[Ix(on, ox, oy, oc, n)] = s;
+            }
+          }
+        }
+      }
+      return Store(out, r);
+    }
+    case Op::kConv1d: {
+      // op.h's definition, directly: every tap of every input channel in
+      // the output's group, zero outside the input.
+      const auto p = node.Params<ir::Conv1dParams>();
+      LLMP_LOAD(w, node.src[0]);
+      LLMP_LOAD(x, node.src[1]);
+      Vec bias;
+      if (has(2)) {
+        LLMP_LOAD(b, node.src[2]);
+        bias = b;
+      }
+      const Ne& wn = ne(0);
+      const Ne& xn = ne(1);
+      const Ne& on = out_ne();
+      const std::uint64_t icg = wn[1], ocg = on[1] / p.groups;
+      Vec r(Count(on));
+      for (std::uint64_t n = 0; n < on[2]; ++n) {
+        for (std::uint64_t oc = 0; oc < on[1]; ++oc) {
+          const std::uint64_t first = (oc / ocg) * icg;
+          for (std::uint64_t t = 0; t < on[0]; ++t) {
+            double sum = bias.empty() ? 0.0 : bias[oc];
+            for (std::uint64_t c = 0; c < icg; ++c) {
+              for (std::uint64_t k = 0; k < wn[0]; ++k) {
+                const auto at = static_cast<std::int64_t>((t * p.stride) + (k * p.dilation)) -
+                                static_cast<std::int64_t>(p.padding);
+                if (at < 0 || at >= static_cast<std::int64_t>(xn[0])) continue;
+                sum += w[Ix(wn, k, c, oc, 0)] *
+                       x[Ix(xn, static_cast<std::uint64_t>(at), first + c, n, 0)];
+              }
+            }
+            r[Ix(on, t, oc, n, 0)] = sum;
+          }
+        }
+      }
+      return Store(out, r);
+    }
+    case Op::kConvTranspose1d: {
+      // Scattered from each input step: x[j] meets tap k at j · s + k · d,
+      // cropped by the padding (op.h).
+      const auto p = node.Params<ir::ConvTranspose1dParams>();
+      LLMP_LOAD(w, node.src[0]);
+      LLMP_LOAD(x, node.src[1]);
+      Vec bias;
+      if (has(2)) {
+        LLMP_LOAD(b, node.src[2]);
+        bias = b;
+      }
+      const Ne& wn = ne(0);
+      const Ne& xn = ne(1);
+      const Ne& on = out_ne();
+      const std::uint64_t ocg = wn[1], icg = xn[1] / p.groups;
+      Vec r(Count(on));
+      for (std::uint64_t n = 0; n < on[2]; ++n) {
+        for (std::uint64_t oc = 0; oc < on[1]; ++oc) {
+          for (std::uint64_t t = 0; t < on[0]; ++t) {
+            r[Ix(on, t, oc, n, 0)] = bias.empty() ? 0.0 : bias[oc];
+          }
+          const std::uint64_t first = (oc / ocg) * icg;
+          for (std::uint64_t i = first; i < first + icg; ++i) {
+            for (std::uint64_t j = 0; j < xn[0]; ++j) {
+              const double v = x[Ix(xn, j, i, n, 0)];
+              for (std::uint64_t k = 0; k < wn[0]; ++k) {
+                const auto t = static_cast<std::int64_t>((j * p.stride) + (k * p.dilation)) -
+                               static_cast<std::int64_t>(p.padding);
+                if (t < 0 || t >= static_cast<std::int64_t>(on[0])) continue;
+                r[Ix(on, static_cast<std::uint64_t>(t), oc, n, 0)] +=
+                    v * w[Ix(wn, k, oc % ocg, i, 0)];
+              }
+            }
+          }
+        }
+      }
+      return Store(out, r);
+    }
+    case Op::kPad: {
+      const auto p = node.Params<ir::PadParams>();
+      LLMP_LOAD(x, node.src[0]);
+      const Ne& xn = ne(0);
+      const Ne& on = out_ne();
+      Vec r(Count(on));
+      for (std::uint64_t i3 = 0; i3 < on[3]; ++i3) {
+        for (std::uint64_t i2 = 0; i2 < on[2]; ++i2) {
+          for (std::uint64_t i1 = 0; i1 < on[1]; ++i1) {
+            for (std::uint64_t i0 = 0; i0 < on[0]; ++i0) {
+              const std::array<std::uint64_t, 4> o{i0, i1, i2, i3};
+              std::array<std::uint64_t, 4> src{};
+              bool inside = true;
+              for (std::size_t a = 0; a < 4; ++a) {
+                auto j = static_cast<std::int64_t>(o.at(a)) - static_cast<std::int64_t>(p.lo.at(a));
+                const auto n = static_cast<std::int64_t>(xn.at(a));
+                if (p.mode == ir::PadMode::kReflect) {
+                  j = j < 0 ? -j : (j >= n ? (2 * (n - 1)) - j : j);
+                } else if (j < 0 || j >= n) {
+                  inside = false;
+                }
+                src.at(a) = static_cast<std::uint64_t>(j);
+              }
+              r[Ix(on, i0, i1, i2, i3)] =
+                  inside ? x[Ix(xn, src[0], src[1], src[2], src[3])] : p.value;
             }
           }
         }

@@ -37,6 +37,8 @@
 #include "kernels/ggml/validate.h"
 #include "kernels/ggml/validate_ext.h"
 #include "lightning-indexer.cuh"
+#include "pad.cuh"
+#include "pad_reflect_1d.cuh"
 #include "rope.cuh"
 #include "scale.cuh"
 #include "set-rows.cuh"
@@ -69,6 +71,12 @@ using Launcher = void (*)(ggml_backend_cuda_context&, ggml_tensor*);
 Launcher UnaryLauncher(const ggml_tensor* node) {
   if (node->op == GGML_OP_SQRT) {
     return &ggml_cuda_op_sqrt;
+  }
+  if (node->op == GGML_OP_SIN) {
+    return &ggml_cuda_op_sin;
+  }
+  if (node->op == GGML_OP_COS) {
+    return &ggml_cuda_op_cos;
   }
   switch (ggml_get_unary_op(node)) {
     case GGML_UNARY_OP_ABS:
@@ -895,6 +903,12 @@ std::expected<void, KernelFailure> Conv2dStrided(LaunchContext& launch, ggml_ten
 }
 std::expected<void, KernelFailure> UpsampleNearest(LaunchContext& launch, ggml_tensor* node) {
   return RunChecked(launch, node, CheckUpsampleNearest(node), &ggml_cuda_op_upscale);
+}
+std::expected<void, KernelFailure> Pad(LaunchContext& launch, ggml_tensor* node) {
+  return RunChecked(launch, node, CheckPad(node), &ggml_cuda_op_pad);
+}
+std::expected<void, KernelFailure> PadReflect1d(LaunchContext& launch, ggml_tensor* node) {
+  return RunChecked(launch, node, CheckPadReflect1d(node), &ggml_cuda_op_pad_reflect_1d);
 }
 
 std::expected<void, KernelFailure> Scale(LaunchContext& launch, ggml_tensor* node) {

@@ -168,6 +168,18 @@ LLMP_PRIMITIVE(kConv2d, "conv_2d", sizeof(Conv2dParams), 2, 3, InferConv2d, Vali
 
 LLMP_PRIMITIVE(kUpsample, "upsample", sizeof(UpsampleParams), 1, 1, InferUpsample, ValidateNone,
                kFixed, kWhole, false, NoDecomposition, kDirect, 0, -1, -1)
+
+// Media's 1-D convolutions and padding (I1): composites with a direct
+// reference and a primitive decomposition (op.h).
+LLMP_PRIMITIVE(kConv1d, "conv_1d", sizeof(Conv1dParams), 2, 3, InferConv1d, ValidateNone, kFixed,
+               kWhole, true, DecomposePrimitiveConv1d, kDirect, 0, -1, -1)
+
+LLMP_PRIMITIVE(kConvTranspose1d, "conv_transpose_1d", sizeof(ConvTranspose1dParams), 2, 3,
+               InferConvTranspose1d, ValidateNone, kFixed, kWhole, true,
+               DecomposePrimitiveConvTranspose1d, kDirect, 0, -1, -1)
+
+LLMP_PRIMITIVE(kPad, "pad", sizeof(PadParams), 1, 1, InferPad, ValidatePad, kFixed, kWhole, true,
+               DecomposePrimitivePad, kDirect, 0, -1, -1)
 // Hyper-connections: composite ops with a mandatory primitive
 // decomposition.
 // streams folded into one
@@ -501,3 +513,13 @@ LLMP_FUSED(kGatedResidualModulateSplit, "gated_residual_modulate_split",
 // and the updated state [Sk, Sv, H, B].
 LLMP_FUSED(kSsmScan, "ssm_scan", 0, 6, 6, InferGatedDeltaNet, ValidateNone, kFixed, kAttention,
            true, DecomposeSsmScan, kDecomposition, 0, -1, -1)
+// (xp [4H, T, B], w_hh [H, 4H], h0? [H, B], c0? [H, B]): LstmParams: one
+// direction of PyTorch's nn.LSTM (gates i, f, g, o in that order of xp's
+// and w_hh's 4H rows; xp is the input product W_ih · x plus both biases,
+// an ordinary product before it). Per step t (from T - 1 down with
+// `reverse`): z = xp[:, t] + w_hh · h, c = sigmoid(z_f) · c + sigmoid(z_i) ·
+// tanh(z_g), h = sigmoid(z_o) · tanh(c), from h0 and c0 (zero when absent);
+// the output is every step's h at its own t, [H, T, B]. A bidirectional
+// layer is two nodes concatenated on axis 0.
+LLMP_FUSED(kLstm, "lstm", sizeof(LstmParams), 2, 4, InferFused, ValidateLstm, kFixed, kWhole, true,
+           DecomposeLstm, kDecomposition, 0, -1, -1)

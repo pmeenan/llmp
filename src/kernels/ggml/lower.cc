@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1722,6 +1723,28 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
     case Op::kPrepare:
       if (out.format.encoding != Encoding::kQ8_1) return Refused("a preparation not into Q8_1");
       return QuantizeQ8(c_, s[0]);
+    case Op::kPad: {
+      const auto p = n.Params<ir::PadParams>();
+      if (s[0] == nullptr || s[0]->type != GGML_TYPE_F32 ||
+          std::ranges::any_of(p.lo, [](auto v) { return v > INT32_MAX; }) ||
+          std::ranges::any_of(p.hi, [](auto v) { return v > INT32_MAX; }))
+        return Refused("padding needs an F32 source and int sides");
+      const auto side = [](std::uint32_t v) { return static_cast<int>(v); };
+      if (p.mode == ir::PadMode::kReflect) {
+        // ggml_pad_reflect_1d asserts a contiguous source and reflects
+        // axis 0 only.
+        if (!ggml_is_contiguous(s[0]) || p.lo[1] != 0 || p.hi[1] != 0 || p.lo[2] != 0 ||
+            p.hi[2] != 0 || p.lo[3] != 0 || p.hi[3] != 0 ||
+            std::cmp_greater_equal(p.lo[0], s[0]->ne[0]) ||
+            std::cmp_greater_equal(p.hi[0], s[0]->ne[0]))
+          return Refused("a reflection needs a contiguous source and axis 0 only");
+        return ggml_pad_reflect_1d(c_, s[0], side(p.lo[0]), side(p.hi[0]));
+      }
+      if (std::bit_cast<std::uint32_t>(p.value) != 0)
+        return Refused("GGML's padding writes +0 only");
+      return ggml_pad_ext(c_, s[0], side(p.lo[0]), side(p.hi[0]), side(p.lo[1]), side(p.hi[1]),
+                          side(p.lo[2]), side(p.hi[2]), side(p.lo[3]), side(p.hi[3]));
+    }
     case Op::kUpsample:
       if (n.Params<ir::UpsampleParams>().factor != 2 || s[0] == nullptr ||
           s[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(s[0]))
@@ -1795,6 +1818,10 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
           return ggml_abs(c_, s[0]);
         case ir::UnaryFn::kSgn:
           return ggml_sgn(c_, s[0]);
+        case ir::UnaryFn::kSin:
+          return ggml_sin(c_, s[0]);
+        case ir::UnaryFn::kCos:
+          return ggml_cos(c_, s[0]);
       }
       return Refused("an unknown unary function");
     case Op::kFill: {
@@ -1835,20 +1862,28 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
     }
     case Op::kRope: {
       const auto p = n.Params<ir::RopeParams>();
-      if (!p.table && p.mode == ir::RopeMode::kInterleavedMulti) {
+      if (!p.table &&
+          (p.mode == ir::RopeMode::kInterleavedMulti || p.mode == ir::RopeMode::kVision)) {
         if (p.inverse || p.rotated_dims != UINT32_MAX)
-          return Refused("interleaved multi RoPE requires its forward complete rotation");
+          return Refused("multi-section RoPE requires its forward complete rotation");
         std::array<int, GGML_MROPE_SECTIONS> sections{};
         for (std::size_t i = 0; i < sections.size(); ++i) {
           if (p.sections[i] > INT32_MAX) return Refused("rotation section exceeds native indexing");
           sections[i] = static_cast<int>(p.sections[i]);
         }
-        return ggml_rope_set_offset(
-            ggml_rope_multi(c_, s[0], s[1], s[2], static_cast<int>(p.dims), sections.data(),
-                            GGML_ROPE_TYPE_IMROPE, static_cast<int>(p.original_context), p.base,
-                            p.scale, p.llama3 ? -1.0F : p.ext_factor, p.attn_factor, p.beta_fast,
-                            p.beta_slow),
-            static_cast<int>(p.offset));
+        const bool vision = p.mode == ir::RopeMode::kVision;
+        ggml_tensor* multi = ggml_rope_multi(
+            c_, s[0], s[1], s[2], static_cast<int>(p.dims), sections.data(),
+            vision ? GGML_ROPE_TYPE_VISION : GGML_ROPE_TYPE_IMROPE,
+            static_cast<int>(p.original_context), p.base, p.scale, p.llama3 ? -1.0F : p.ext_factor,
+            p.attn_factor, p.beta_fast, p.beta_slow);
+        // The vision rotation has no offset (the IR refuses one; GGML's
+        // ggml_rope_set_offset asserts against the mode).
+        if (vision) {
+          if (p.offset != 0) return Refused("a vision rotation with an offset");
+          return multi;
+        }
+        return ggml_rope_set_offset(multi, static_cast<int>(p.offset));
       }
       if (p.table || (p.mode != ir::RopeMode::kNeox && p.mode != ir::RopeMode::kNormal)) {
         return Refused("a rotation other than NORMAL or NEOX over positions");
@@ -2501,6 +2536,34 @@ std::expected<void, KernelFailure> Lowering::MakeNode(NodeId id) {
       // The bias add reads/writes the same per-element activation. This is
       // ordinary checked Add in-place storage, not an elided convolution.
       elided_.emplace_back(conv, result);
+      return {};
+    }
+    case Op::kConv1d:
+    case Op::kConvTranspose1d: {
+      // The selected direct kernels (media_ops.cu); otherwise the planner
+      // decomposed the node.
+      const bool transposed = n.key.op == Op::kConvTranspose1d;
+      if (Selected(id) != (transposed ? kConvTranspose1dName : kConv1dDirectName) || n.nsrc < 2 ||
+          n.nout != 1)
+        return Refused("a 1-D convolution needs its selected direct kernel");
+      auto* kernel = made_.at(n.src[0].v);
+      auto* input = made_.at(n.src[1].v);
+      auto* bias = n.nsrc > 2 && n.src[2].valid() ? made_.at(n.src[2].v) : nullptr;
+      if (kernel == nullptr || input == nullptr || (n.nsrc > 2 && n.src[2].valid() && !bias))
+        return Refused("a 1-D convolution's operands were not made");
+      ggml_tensor* t = nullptr;
+      if (transposed) {
+        const auto p = n.Params<ir::ConvTranspose1dParams>();
+        t = ConvTranspose1dDirect(c_, kernel, input, bias, p.stride, p.padding, p.output_padding,
+                                  p.dilation, p.groups);
+      } else {
+        const auto p = n.Params<ir::Conv1dParams>();
+        t = Conv1dDirect(c_, kernel, input, bias, p.stride, p.padding, p.dilation, p.groups);
+      }
+      if (t == nullptr) return Refused("a 1-D convolution's geometry");
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "1-D convolution"); !valid) return valid;
+      Node(t, id);
+      made_.at(n.out[0].v) = t;
       return {};
     }
     case Op::kHcMix:
@@ -4161,6 +4224,8 @@ bool Lowering::Direct(NodeId id) const {
       return true;
     case FusedKind::kDupUpAdd:
       return Selected(id) == kDupUpAddName;
+    case FusedKind::kLstm:
+      return Selected(id) == kLstmName;
     case FusedKind::kRmsNormMulRope:
       return Selected(id) == kQsaPrepName || Selected(id) == kQsaPrepStreamingName ||
              Selected(id) == kDsv4QHeadName;
@@ -5306,6 +5371,14 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(0, t);
       return {};
     }
+    case FusedKind::kLstm: {
+      ggml_tensor* t = Lstm(c_, src(0), src(1), src(2), src(3), n.Params<ir::LstmParams>().reverse);
+      if (t == nullptr) return Refused("an LSTM takes both initial states or neither");
+      if (auto valid = Matches(p_.tensor(n.out[0]), t, "LSTM"); !valid) return valid;
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
     case FusedKind::kSpatialChannelNorm: {
       const auto p = n.Params<ir::SpatialNormParams>();
       ggml_tensor* t = SpatialChannelNorm(c_, src(0), src(1), p.eps, p.scale, p.silu);
@@ -5886,7 +5959,7 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
           n.key == ir::Fused(FusedKind::kLayerNormModulateSplit) ||
           n.key == ir::Fused(FusedKind::kGatedResidualSplit) ||
           n.key == ir::Fused(FusedKind::kGatedResidualModulateSplit) ||
-          n.key == ir::Fused(FusedKind::kSsmScan))
+          n.key == ir::Fused(FusedKind::kSsmScan) || n.key == ir::Fused(FusedKind::kLstm))
         return true;
       if (n.key == ir::Fused(FusedKind::kHcCombine))
         return planned_implementation(graph, n) == kHcCombineName;
@@ -5959,6 +6032,11 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         case Op::kWeight:
         case Op::kConv2d:
         case Op::kUpsample:
+        case Op::kConv1d:
+        case Op::kConvTranspose1d:
+        case Op::kPad:
+        case Op::kFill:
+        case Op::kDiv:
         case Op::kView:
         case Op::kReshape:
         case Op::kPermute:

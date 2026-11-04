@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
@@ -120,6 +121,18 @@ constexpr std::array<Rule, 3> kNormRopeSectionsRules = {
     {{.operand = 0, .encodings = kF32Bf16, .layouts = kDense},
      {.operand = 1, .encodings = kF32Bf16, .layouts = kDense},
      {.operand = 2, .encodings = kI32, .layouts = kDense}}};
+// Media's 1-D operations (llmp_ops.h kConv1dDirectName and the others):
+// weights and bias in their stored float encodings, F32 activations.
+// The optional operands (a bias, initial states) are their predicates'
+// (a rule needs its operand present).
+constexpr std::array<Rule, 3> kMediaConvRules = {
+    {{.operand = 0, .encodings = kFloats, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 3> kLstmRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kFloats, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kSpatialUpRules = {
     {{.operand = 0, .encodings = kF32, .layouts = kDense},
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
@@ -575,6 +588,8 @@ bool AcceptsUnary(const ex::CapabilityQuery& q) {
     case ir::UnaryFn::kExp:
     case ir::UnaryFn::kSoftplus:
     case ir::UnaryFn::kSqrt:
+    case ir::UnaryFn::kSin:
+    case ir::UnaryFn::kCos:
       return true;
     case ir::UnaryFn::kGeluErf:
     case ir::UnaryFn::kSqr:
@@ -622,7 +637,13 @@ bool AcceptsRopeExt(const ex::CapabilityQuery& q) {
       !std::isfinite(r->beta_slow) || !(r->base > 0.0F) || !(r->scale > 0.0F) ||
       !(r->attn_factor > 0.0F))
     return false;
-  if (r->table || r->inverse || r->mode != ir::RopeMode::kInterleavedMulti ||
+  // GGML's vision rotation (rope.cu rope_vision) pairs (i, i + dims) for
+  // every i of the head's first half: a head of exactly 2 · dims, no offset
+  // (Qwen3-VL's vision tower; I1).
+  const bool vision = r->mode == ir::RopeMode::kVision;
+  if (vision && (!x || x->ne[0] != 2ULL * r->dims || r->offset != 0)) return false;
+  if (r->table || r->inverse ||
+      (r->mode != ir::RopeMode::kInterleavedMulti && r->mode != ir::RopeMode::kVision) ||
       r->rotated_dims != UINT32_MAX || !x || !positions || x->encoding != Encoding::kF32 ||
       x->layout != Layout::kDense || positions->encoding != Encoding::kI32 ||
       positions->layout != Layout::kDense || x->ne[0] == 0 || x->ne[0] % 2 || r->dims == 0 ||
@@ -3359,6 +3380,110 @@ bool AcceptsSpatialUp(const ex::CapabilityQuery& q) {
          std::ranges::all_of(o->ne, [](auto axis) { return axis <= (1ULL << 24U); }) &&
          o->ne == ir::ShapeOf({2 * x->ne[0], 2 * x->ne[1], x->ne[2], x->ne[3]}).ne;
 }
+// ---------------------------------------------------------------- media (I1)
+// Whether an operand's known strides are those of a packed tensor (none
+// known: a hypothetical query, which the lowering's checks settle).
+bool MediaPacked(const ex::OperandFormat* operand) {
+  if (operand == nullptr) return false;
+  if (!operand->memory) return true;
+  std::uint64_t bytes = (format::Info(operand->encoding).element_bits / 8U);
+  for (std::size_t d = 0; d < 4; ++d) {
+    if (operand->memory->nb[d] != bytes || __builtin_mul_overflow(bytes, operand->ne[d], &bytes))
+      return false;
+  }
+  return true;
+}
+bool MediaInt(const ex::OperandFormat* operand) {
+  return operand != nullptr && std::ranges::all_of(operand->ne, [](auto v) {
+           return v > 0 && v <= static_cast<std::uint64_t>(INT32_MAX);
+         });
+}
+bool MediaWeight(const ex::OperandFormat* w) {
+  return MediaInt(w) && w->layout == Layout::kDense &&
+         (w->encoding == Encoding::kF32 || w->encoding == Encoding::kF16 ||
+          w->encoding == Encoding::kBF16) &&
+         (!w->memory || w->memory->nb[0] == (format::Info(w->encoding).element_bits / 8U));
+}
+// ggml.pad: zeros (+0, as pad_f32 writes) over F32, its grid's y and z.
+bool AcceptsPadZero(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::PadParams>(q);
+  const auto* x = Operand(q, 0);
+  const auto* o = Operand(q, ex::kOutputOperand);
+  return Built(q) && p && p->mode == ir::PadMode::kConstant &&
+         std::bit_cast<std::uint32_t>(p->value) == 0 && MediaInt(x) && MediaInt(o) &&
+         MediaPacked(o) && (!x->memory || x->memory->nb[0] == 4) && o->ne[1] <= 65535 &&
+         o->ne[2] * o->ne[3] <= 65535 &&
+         o->ne[0] * o->ne[1] * o->ne[2] * o->ne[3] <= static_cast<std::uint64_t>(INT32_MAX);
+}
+// ggml.pad_reflect_1d: a reflection of axis 0 only.
+bool AcceptsPadReflect(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::PadParams>(q);
+  const auto* x = Operand(q, 0);
+  const auto* o = Operand(q, ex::kOutputOperand);
+  // ggml_pad_reflect_1d asserts a contiguous source.
+  if (!Built(q) || !p || p->mode != ir::PadMode::kReflect || !MediaInt(x) || !MediaPacked(x) ||
+      !MediaInt(o) || !MediaPacked(o))
+    return false;
+  for (std::size_t d = 1; d < 4; ++d)
+    if (p->lo.at(d) != 0 || p->hi.at(d) != 0) return false;
+  return p->lo[0] < x->ne[0] && p->hi[0] < x->ne[0] && o->ne[2] <= 65535 && o->ne[3] <= 65535 &&
+         o->ne[0] * o->ne[1] * o->ne[2] * o->ne[3] <= static_cast<std::uint64_t>(INT32_MAX);
+}
+// llmp.conv1d.direct: a thread an output whose loop covers the group's
+// channels times the taps, F = (IC/g) · K of them. Its domain is F at most
+// measured_ranks.h kConv1dDirectField, the measured crossover on the GB10:
+// the depthwise and small grouped ones (the codec's depthwise K 7 ran at
+// 0.06 of the decomposition's time). Past it the per-tap GEMMs are faster.
+bool AcceptsConv1dDirect(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::Conv1dParams>(q);
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  const auto* o = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !p || p->groups == 0 || p->stride == 0 || p->dilation == 0 ||
+      p->stride > INT32_MAX || p->padding > INT32_MAX / 4 || p->dilation > INT32_MAX ||
+      !MediaWeight(w) || !MediaInt(x) || !MediaPacked(x) || !MediaInt(o) || !MediaPacked(o) ||
+      (Has(q, 2) && !MediaWeight(Operand(q, 2))))
+    return false;
+  return w->ne[1] * w->ne[0] <= kConv1dDirectField && x->ne[3] == 1 &&
+         o->ne[0] * o->ne[1] * o->ne[2] <= static_cast<std::uint64_t>(INT32_MAX) &&
+         x->ne[0] * x->ne[1] * x->ne[2] <= static_cast<std::uint64_t>(INT32_MAX);
+}
+// llmp.conv_transpose_1d: any group, int extents and index range.
+bool AcceptsConvTranspose1d(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::ConvTranspose1dParams>(q);
+  const auto* w = Operand(q, 0);
+  const auto* x = Operand(q, 1);
+  const auto* o = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !p || p->groups == 0 || p->stride == 0 || p->dilation == 0 ||
+      p->stride > INT32_MAX || p->padding > INT32_MAX / 4 || p->dilation > INT32_MAX ||
+      p->output_padding > INT32_MAX || !MediaWeight(w) || !MediaInt(x) || !MediaPacked(x) ||
+      !MediaInt(o) || !MediaPacked(o) || (Has(q, 2) && !MediaWeight(Operand(q, 2))))
+    return false;
+  return x->ne[3] == 1 && o->ne[0] + (2ULL * p->padding) <= static_cast<std::uint64_t>(INT32_MAX) &&
+         o->ne[0] * o->ne[1] * o->ne[2] <= static_cast<std::uint64_t>(INT32_MAX) &&
+         x->ne[0] * x->ne[1] * x->ne[2] <= static_cast<std::uint64_t>(INT32_MAX);
+}
+// llmp.lstm: a block a sequence with the step's shared state, H <= 2,048.
+bool AcceptsLstm(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::LstmParams>(q);
+  const auto* xp = Operand(q, 0);
+  const auto* w = Operand(q, 1);
+  const auto* o = Operand(q, ex::kOutputOperand);
+  if (!Built(q) || !p || p->hidden == 0 || p->hidden > 2048 || !MediaInt(xp) ||
+      (xp->memory && xp->memory->nb[0] != 4) || !MediaWeight(w) || !MediaInt(o) ||
+      !MediaPacked(o) || Has(q, 2) != Has(q, 3))
+    return false;
+  for (std::uint8_t i = 2; i < 4; ++i) {
+    const auto* state = Operand(q, i);
+    if (state != nullptr && (state->encoding != Encoding::kF32 || state->layout != Layout::kDense ||
+                             !MediaPacked(state)))
+      return false;
+  }
+  return xp->ne[2] <= 65535 &&
+         o->ne[0] * o->ne[1] * o->ne[2] <= static_cast<std::uint64_t>(INT32_MAX) &&
+         xp->ne[0] * xp->ne[1] * xp->ne[2] <= static_cast<std::uint64_t>(INT32_MAX);
+}
+
 bool AcceptsLayerNorm(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::NormParams>(q);
   const auto* x = Operand(q, 0);
@@ -3865,6 +3990,14 @@ const std::array kEntries = {
           kBuilt},
     Entry{"ggml.upsample.nearest", Cap(P(Op::kUpsample), kSpatialUpRules, &AcceptsSpatialUp, false),
           kBuilt},
+    Entry{"ggml.pad", Cap(P(Op::kPad), kSpatialUpRules, &AcceptsPadZero, false), kBuilt},
+    Entry{"ggml.pad_reflect_1d", Cap(P(Op::kPad), kSpatialUpRules, &AcceptsPadReflect, false),
+          kBuilt},
+    Entry{kConv1dDirectName, Cap(P(Op::kConv1d), kMediaConvRules, &AcceptsConv1dDirect, false),
+          kBuilt},
+    Entry{kConvTranspose1dName,
+          Cap(P(Op::kConvTranspose1d), kMediaConvRules, &AcceptsConvTranspose1d, false), kBuilt},
+    Entry{kLstmName, Cap(F(FusedKind::kLstm), kLstmRules, &AcceptsLstm, false), kBuilt},
     Entry{"ggml.scale", Cap(P(Op::kScale), kF32In, &AcceptsAny, true), kBuilt},
     Entry{"ggml.add", Cap(P(Op::kAdd), kAddRules, &AcceptsAdd, true), kBuilt},
     Entry{"ggml.mul", Cap(P(Op::kMul), kF32Binary, &AcceptsAny, true), kBuilt},

@@ -68,7 +68,10 @@ if(LLMP_CUDA)
   # GGML component; this file is part of the module's build identity below.
   get_target_property(ggml_project_dir llmp_ggml_cuda SOURCE_DIR)
   target_sources(llmp_ggml_cuda PRIVATE
-    "${ggml_project_dir}/../ggml/src/ggml-cuda/im2col.cu")
+    "${ggml_project_dir}/../ggml/src/ggml-cuda/im2col.cu"
+    # The media ops' zero and reflection padding (ggml.pad, ggml.pad_reflect_1d; I1).
+    "${ggml_project_dir}/../ggml/src/ggml-cuda/pad.cu"
+    "${ggml_project_dir}/../ggml/src/ggml-cuda/pad_reflect_1d.cu")
   # cuBLAS, the SDK's pinned shared library, linked dynamically (D-076):
   # binaries record libcublas.so.13 and libcublasLt.so.13, which
   # libcublas.so.13 finds beside itself (GNU ld on the Spark looks for it
@@ -119,6 +122,7 @@ if(LLMP_CUDA)
   target_sources(llmp_ggml_objects PRIVATE ds4_product_raw.cu ds4_attention.cu)
   target_sources(llmp_ggml_objects PRIVATE weighted_reduce.cu topk_moe.cu)
   target_sources(llmp_ggml_objects PRIVATE qhead.cu)
+  target_sources(llmp_ggml_objects PRIVATE media_ops.cu)
   target_sources(llmp_ggml_objects PRIVATE hc_norm.cu sinkhorn.cu)
   target_sources(llmp_ggml_objects PRIVATE mul_mat_q_glu.cu)
   target_sources(llmp_ggml_objects PRIVATE outa.cu)
@@ -197,6 +201,7 @@ if(LLMP_CUDA)
                    topk_moe.h topk_moe.cc topk_moe.cu
                    graph_read_index.h graph_read_index.cc topk_moe_fusion.h topk_moe_fusion.cc
                    qhead.h qhead.cc qhead.cu
+                   media_ops.cu
                    hc_norm.h hc_norm.cc hc_norm.cu sinkhorn.h sinkhorn.cu
                    mul_mat_q_glu.cuh mul_mat_q_glu.cu
                    outa.h outa.cc outa.cu

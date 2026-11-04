@@ -410,6 +410,36 @@ LLMP_GGML_RECIPE("ggml.upsample.nearest", llmp::ir::Primitive(llmp::ir::Op::kUps
                  ([](ConstNodes n) { return CheckUpsampleNearest(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return UpsampleNearest(launch, n[0]); }))
 
+LLMP_GGML_RECIPE("ggml.pad", llmp::ir::Primitive(llmp::ir::Op::kPad),
+                 "ggml_cuda_op_pad: pad_f32 zeros, not circular, any F32 source strides; "
+                 "upstream launch configuration",
+                 1, ([](ConstNodes n) { return CheckPad(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return Pad(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("ggml.pad_reflect_1d", llmp::ir::Primitive(llmp::ir::Op::kPad),
+                 "ggml_cuda_op_pad_reflect_1d: pad_reflect_1d_kernel_f32, axis 0; upstream "
+                 "launch configuration",
+                 1, ([](ConstNodes n) { return CheckPadReflect1d(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return PadReflect1d(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kConv1dDirectName, llmp::ir::Primitive(llmp::ir::Op::kConv1d),
+                 "llmpalooza direct 1-D convolution: a thread an output, F32/F16/BF16 weight "
+                 "and bias reads in place, F32 FMA over the group's channels then taps",
+                 1, ([](ConstNodes n) { return CheckConv1dDirect(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunConv1dDirect(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kConvTranspose1dName, llmp::ir::Primitive(llmp::ir::Op::kConvTranspose1d),
+                 "llmpalooza transposed 1-D convolution as a gather: a thread an output, the "
+                 "reaching taps in order, F32 FMA over the group's inputs, weights read in place",
+                 1, ([](ConstNodes n) { return CheckConvTranspose1d(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunConvTranspose1d(launch, n[0]); }))
+
+LLMP_GGML_RECIPE(kLstmName, llmp::ir::Fused(llmp::ir::FusedKind::kLstm),
+                 "llmpalooza LSTM direction: a block a sequence, a warp a gate row's F32 "
+                 "recurrent product and warp sum, PyTorch's i, f, g, o cell update in F32",
+                 1, ([](ConstNodes n) { return CheckLstm(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return RunLstm(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("ggml.scale", llmp::ir::Primitive(llmp::ir::Op::kScale),
                  "ggml_cuda_op_scale: scale_f32; upstream launch configuration", 1,
                  ([](ConstNodes n) { return CheckScale(n[0]); }),
@@ -418,7 +448,7 @@ LLMP_GGML_RECIPE("ggml.scale", llmp::ir::Primitive(llmp::ir::Op::kScale),
 LLMP_GGML_RECIPE(
     "ggml.unary", llmp::ir::Primitive(llmp::ir::Op::kUnary),
     "ggml_cuda_op_<function> for abs, sgn, neg, silu, GELU-tanh, tanh, relu, sigmoid, exp, "
-    "softplus and sqrt: unary_op_kernel<op_<function>, float>; upstream launch "
+    "softplus, sqrt, sin and cos: unary_op_kernel<op_<function>, float>; upstream launch "
     "configuration",
     1, ([](ConstNodes n) { return CheckUnary(n[0]); }),
     ([](LaunchContext& launch, Nodes n) { return Unary(launch, n[0]); }))

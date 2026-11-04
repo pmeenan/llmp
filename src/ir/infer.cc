@@ -925,7 +925,7 @@ Out InferScale(const Ctx& c) {
 Out InferUnary(const Ctx& c) {
   LLMP_TRY(FloatSrc(c, 0));
   if (static_cast<std::uint8_t>(c.params<UnaryParams>().fn) >
-      static_cast<std::uint8_t>(UnaryFn::kSgn)) {
+      static_cast<std::uint8_t>(kLastUnaryFn)) {
     return Fail(GraphError::kParams, c, "an unknown function");
   }
   return FloatResult(c.src(0)->shape(), FloatOf(*c.src(0)));
@@ -1219,6 +1219,74 @@ Out InferUpsample(const Ctx& c) {
   return FloatResult(S(x.ne(0) * f, x.ne(1) * f, x.ne(2), x.ne(3)), FloatOf(x));
 }
 
+// Media's 1-D convolutions (op.h): x [T, IC, N], a kernel whose second
+// axis is the group's input (kConv1d) or output (kConvTranspose1d) channels.
+Out InferConv1d(const Ctx& c) {
+  for (std::size_t i = 0; i < 3; ++i) LLMP_TRY(FloatSrc(c, i));
+  const auto p = c.params<Conv1dParams>();
+  const TensorDesc& w = *c.src(0);
+  const TensorDesc& x = *c.src(1);
+  if (p.stride == 0 || p.dilation == 0 || p.groups == 0) {
+    return Fail(GraphError::kParams, c, "stride, dilation and groups at least one");
+  }
+  const std::uint64_t k = w.ne(0), ic = x.ne(1), oc = w.ne(2);
+  LLMP_TRY(Want(
+      w.ne(3) == 1 && x.ne(3) == 1 && k > 0 && ic % p.groups == 0 && oc % p.groups == 0 &&
+          w.ne(1) * p.groups == ic,
+      c,
+      std::format("kernel {} over {} in {} groups", Text(w.shape()), Text(x.shape()), p.groups)));
+  const std::uint64_t span = (std::uint64_t{p.dilation} * (k - 1)) + 1;
+  const std::uint64_t padded = x.ne(0) + (2ULL * p.padding);
+  LLMP_TRY(Want(padded >= span, c, "the kernel is wider than the padded input"));
+  if (const TensorDesc* bias = c.src(2); bias != nullptr) {
+    LLMP_TRY(Want(bias->shape().ne == S(oc).ne, c, "a bias per output channel"));
+  }
+  return FloatResult(S(((padded - span) / p.stride) + 1, oc, x.ne(2)), Encoding::kF32);
+}
+
+Out InferConvTranspose1d(const Ctx& c) {
+  for (std::size_t i = 0; i < 3; ++i) LLMP_TRY(FloatSrc(c, i));
+  const auto p = c.params<ConvTranspose1dParams>();
+  const TensorDesc& w = *c.src(0);
+  const TensorDesc& x = *c.src(1);
+  if (p.stride == 0 || p.dilation == 0 || p.groups == 0) {
+    return Fail(GraphError::kParams, c, "stride, dilation and groups at least one");
+  }
+  if (p.output_padding >= std::max(p.stride, p.dilation)) {
+    return Fail(GraphError::kParams, c, "output padding below the stride or the dilation");
+  }
+  const std::uint64_t k = w.ne(0), ic = x.ne(1), oc = w.ne(1) * p.groups;
+  LLMP_TRY(Want(
+      w.ne(3) == 1 && x.ne(3) == 1 && k > 0 && x.ne(0) > 0 && w.ne(2) == ic && ic % p.groups == 0,
+      c,
+      std::format("kernel {} over {} in {} groups", Text(w.shape()), Text(x.shape()), p.groups)));
+  // (T - 1) s + d (K - 1) + op + 1 - 2p, in 64 bits from 32-bit parameters.
+  const std::uint64_t full =
+      ((x.ne(0) - 1) * p.stride) + (std::uint64_t{p.dilation} * (k - 1)) + p.output_padding + 1;
+  LLMP_TRY(Want(full > 2ULL * p.padding, c, "the padding crops the whole output"));
+  if (const TensorDesc* bias = c.src(2); bias != nullptr) {
+    LLMP_TRY(Want(bias->shape().ne == S(oc).ne, c, "a bias per output channel"));
+  }
+  return FloatResult(S(full - (2ULL * p.padding), oc, x.ne(2)), Encoding::kF32);
+}
+
+Out InferPad(const Ctx& c) {
+  LLMP_TRY(FloatSrc(c, 0));
+  const auto p = c.params<PadParams>();
+  const TensorDesc& x = *c.src(0);
+  std::array<std::uint64_t, 4> ne{};
+  for (std::size_t d = 0; d < 4; ++d) {
+    if (p.mode == PadMode::kReflect && (p.lo.at(d) >= x.ne(d) || p.hi.at(d) >= x.ne(d)) &&
+        (p.lo.at(d) != 0 || p.hi.at(d) != 0)) {
+      return Fail(
+          GraphError::kShape, c,
+          std::format("a reflection of {} past axis {}'s {} values", p.lo.at(d), d, x.ne(d)));
+    }
+    ne.at(d) = x.ne(d) + p.lo.at(d) + p.hi.at(d);
+  }
+  return FloatResult(S(ne[0], ne[1], ne[2], ne[3]), FloatOf(x));
+}
+
 std::expected<void, VerifyError> ValidateHc(const Ctx& c) {
   const auto p = c.params<HcParams>();
   LLMP_TRY(Zero(c, 2, 2));
@@ -1448,6 +1516,23 @@ Checked ValidateSpatialNorm(const Ctx& c) {
   return Zero(c, 9, 3);
 }
 Checked ValidateRopeSections(const Ctx& c) { return Zero(c, 10, 2); }
+Checked ValidatePad(const Ctx& c) {
+  LLMP_TRY(Zero(c, 1, 3));
+  const auto p = c.params<PadParams>();
+  if (static_cast<std::uint8_t>(p.mode) > static_cast<std::uint8_t>(kLastPadMode) ||
+      !Finite(p.value) || (p.mode == PadMode::kReflect && p.value != 0.0f)) {
+    return Fail(GraphError::kParams, c, "a known mode, a finite value (none to reflect)");
+  }
+  return {};
+}
+Checked ValidateLstm(const Ctx& c) {
+  LLMP_TRY(Bool(c, 0));
+  LLMP_TRY(Zero(c, 1, 3));
+  if (c.params<LstmParams>().hidden == 0) {
+    return Fail(GraphError::kParams, c, "a hidden size of at least one");
+  }
+  return {};
+}
 Out InferInvalid(const Ctx& c) { return Fail(GraphError::kParams, c, "an op outside op set v1"); }
 Out InferBatchKey(const Ctx& c) {
   return Fail(GraphError::kParams, c, "grouped_stores is a batch key, not a node");

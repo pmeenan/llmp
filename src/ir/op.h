@@ -224,6 +224,25 @@
 //   kConv2d (kernel [KW, KH, IC, OC], x [W, H, IC, N], bias? [OC]):
 //       Conv2dParams: [W', H', OC, N] (ggml_conv_2d_direct, plus the bias).
 //   kUpsample (x [W, H, C, N]): UpsampleParams: nearest, [f · W, f · H, C, N].
+//   Media's 1-D convolutions (I1, 2026-11-03; PyTorch's definitions,
+//   torch.nn.functional.conv1d and conv_transpose1d, in GGML's order: time
+//   innermost, PyTorch's [N, C, T] reversed; g = groups):
+//   kConv1d (kernel [K, IC / g, OC], x [T, IC, N], bias? [OC]): Conv1dParams:
+//       [T', OC, N], T' = (T + 2p - d · (K - 1) - 1) / s + 1 (floor), out[t,
+//       o, n] = bias[o] + Σ_{c, k} kernel[k, c, o] · x[t · s + k · d - p, o /
+//       (OC / g) · (IC / g) + c, n], zero outside [0, T). A composite: its
+//       decomposition is one product per tap over strided time rows.
+//   kConvTranspose1d (kernel [K, OC / g, IC], x [T, IC, N], bias? [OC]):
+//       ConvTranspose1dParams: [T', OC, N], T' = (T - 1) · s - 2p + d · (K -
+//       1) + output_padding + 1; out[t, o, n] = bias[o] + Σ x[j, i, n] ·
+//       kernel[k, o % (OC / g), i] over the group's inputs i and the (j, k)
+//       with j · s + k · d - p = t. output_padding < max(s, d), as PyTorch's.
+//       A composite: per-tap products, zero-inserted and shifted, summed.
+//   kPad (x): PadParams: x's shape plus lo[d] + hi[d] on each axis.
+//       kConstant: `value` outside x (F.pad constant, ggml_pad_ext for 0);
+//       kReflect: out[i] = x[r(i - lo)], r(j) = -j below 0 and 2 (n - 1) - j
+//       past n - 1, lo and hi below n (F.pad reflect, ggml_pad_reflect_1d on
+//       axis 0). A composite: concatenations of fills and one-wide views.
 // Hyper-connections (HcParams; hc = streams):
 //   kHcPre (x [W, hc, T], w): [W, T]. kWeights: w [hc, T], Σ_h x[:, h] · w[h]
 //       (ggml_dsv4_hc_pre; scale stays 1); kGated: w [W, hc, T], scale ·
@@ -446,7 +465,10 @@ enum class UnaryFn : std::uint8_t {
   kNeg,
   kAbs,
   kSgn,
+  kSin,  // sin(x) (GGML's ggml_sin; media's SnakeBeta, sources and phases)
+  kCos,  // cos(x) (ggml_cos)
 };
+inline constexpr UnaryFn kLastUnaryFn = UnaryFn::kCos;
 struct UnaryParams {
   UnaryFn fn = UnaryFn::kSilu;
 };
@@ -552,6 +574,31 @@ struct Conv2dParams {
 
 struct UpsampleParams {
   std::uint32_t factor = 2;
+};
+
+// Media's 1-D convolutions (op set above); groups divide both channel counts.
+struct Conv1dParams {
+  std::uint32_t stride = 1;
+  std::uint32_t padding = 0;  // zeros on both sides of time
+  std::uint32_t dilation = 1;
+  std::uint32_t groups = 1;
+};
+struct ConvTranspose1dParams {
+  std::uint32_t stride = 1;
+  std::uint32_t padding = 0;         // cropped from both ends of the full output
+  std::uint32_t output_padding = 0;  // added past the end
+  std::uint32_t dilation = 1;
+  std::uint32_t groups = 1;
+};
+
+enum class PadMode : std::uint8_t { kConstant, kReflect };
+inline constexpr PadMode kLastPadMode = PadMode::kReflect;
+struct PadParams {
+  PadMode mode = PadMode::kConstant;
+  std::array<std::uint8_t, 3> reserved{};
+  float value = 0.0f;  // kConstant's
+  std::array<std::uint32_t, 4> lo{};
+  std::array<std::uint32_t, 4> hi{};
 };
 
 enum class PoolKind : std::uint8_t { kMean, kSoftmax };
@@ -699,6 +746,13 @@ struct MoeExpertsParams {
   std::uint32_t hidden = 0;  // F
 };
 
+// fused.lstm's (op_traits.inc): one direction of PyTorch's nn.LSTM layer.
+struct LstmParams {
+  bool reverse = false;  // run from the last step to the first
+  std::array<std::uint8_t, 3> reserved{};
+  std::uint32_t hidden = 0;  // H
+};
+
 // What a step input (a kInput leaf of Role::kInput) holds where a pass
 // reads it as more than its values: its parameters, which the graph's
 // digest includes (names it does not). kNone: nothing beyond its format.
@@ -738,7 +792,8 @@ static_assert(kIsParams<NormParams> && kIsParams<RopeParams> && kIsParams<MaskPa
               kIsParams<CompressorParams> && kIsParams<SinkhornPreParams> &&
               kIsParams<SpatialNormParams> && kIsParams<RopeSectionsParams> &&
               kIsParams<MaskPackParams> && kIsParams<QkAttentionParams> &&
-              kIsParams<SplitModulateParams> && kIsParams<InputParams>);
+              kIsParams<SplitModulateParams> && kIsParams<InputParams> && kIsParams<Conv1dParams> &&
+              kIsParams<ConvTranspose1dParams> && kIsParams<PadParams> && kIsParams<LstmParams>);
 static_assert(sizeof(CompressorParams) == 8 && sizeof(ScaledUnaryParams) == 8 &&
               sizeof(HcFoldParams) == 12 && sizeof(GdnConvParams) == 16 &&
               sizeof(GdnStepParams) == 4 && sizeof(BlockPoolParams) == 8 + sizeof(RopeParams) &&
@@ -762,6 +817,8 @@ static_assert(sizeof(CollectiveParams) == (2 * 4) + 4);
 static_assert(sizeof(NormRopeParams) == 4 + sizeof(RopeParams));
 static_assert(sizeof(OwnerAttnParams) == sizeof(AttnParams) + (3 * 4));
 static_assert(sizeof(InputParams) == 4);
+static_assert(sizeof(Conv1dParams) == 4 * 4 && sizeof(ConvTranspose1dParams) == 5 * 4);
+static_assert(sizeof(PadParams) == 4 + 4 + (8 * 4) && sizeof(LstmParams) == 4 + 4);
 
 }  // namespace llmp::ir
 

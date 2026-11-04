@@ -1,0 +1,20 @@
+{
+ "checkpoints": [],
+ "command": "tools/reference/media_ops_golden.sh OUT_DIR",
+ "date": "2026-11-04T04:07:01Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/media_ops_golden.py",
+ "host": "spark-c4e2",
+ "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+ "inputs": {
+  "hash_multiplier": 2654435761,
+  "recipe": "value(i) = (((i * K + seed) mod 2^32) >> 8) - 2^23, times 2^(scale_log2 - 23); each case's inputs name their seed"
+ },
+ "outputs": {
+  "media_ops_golden.json": {
+   "bytes": 79305,
+   "sha256": "0f91c417daab1f9723cd7784edc923240eb5bb9ae6633dc392e3338b453c4249"
+  }
+ },
+ "source_pin": "torch 2.13.0a0+9186a08b2c.nv26.07 (torch.nn.functional conv1d, conv_transpose1d, pad; torch.nn.LSTM; torch.istft), transformers 5.22.1 (modeling_gemma4 Gemma4VisionRotaryEmbedding, apply_multidimensional_rope; modeling_qwen3_vl Qwen3VLVisionRotaryEmbedding, apply_rotary_pos_emb_vision)"
+}

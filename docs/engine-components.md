@@ -304,6 +304,62 @@ input's), which decomposes to no lookup. The builder's mask validation
 now requires a window for `kWindow`, a block for `kBlock`, and no
 window for `kCausal` or `kBlock`.
 
+**Media ops** (M3.5 slice I1, 2026-11-03; still version 1). The minimal
+set the media pipelines need, chosen from the real graphs: llama.cpp's
+`tools/mtmd` builders for Gemma 4 vision (`gemma4v.cpp`) and audio
+(`gemma4a.cpp`), Whisper-style encoders (`whisper-enc.cpp`) and the
+Qwen3-TTS codec decoder (`qwen3tts-gen.cpp`'s `code2wav`), Kokoro's
+ISTFTNet decoder and LSTMs, and the LTX-2.5 VAE. Every op has its
+definition in `ir/op.h` (PyTorch's, in GGML's axis order: time
+innermost), a trait row, an FP64 reference in `kernels/reference/exec.cc`,
+and a primitive decomposition or GGML lowering; each is held to upstream
+PyTorch or Hugging Face transformers on the CPU and the GPU
+(`tests/unit/ir_media_ops_test.cc`, `media_ops_gpu_test.cc`, over the
+[golden](experiments/m35-media-ops/README.md) that
+`tools/reference/media_ops_golden.py` writes in the registered hf
+reference image, loaded through `tests/support/golden.h`; both as built
+and fully decomposed).
+
+| Op | Model need | Decomposition (primitive fallback) | GGML |
+| --- | --- | --- | --- |
+| `UnaryFn::kSin`, `kCos` | SnakeBeta `x + sin²(αx)/β` (codec, Kokoro; five primitive nodes: GGML's fused `snake.cu` exists only in its own graph fusion, which llmpalooza's dispatch does not run, so no `ggml.snake` implementation is wired yet), iSTFT phases, SineGen | none needed (primitive) | `ggml_sin`, `ggml_cos` in `ggml.unary` |
+| `kPad` (`kConstant` value, `kReflect`; per-axis sides) | reflection pads (Kokoro), causal left pads (codec, Gemma 4 audio's `pad_ext`) | per axis: concatenations of fills, or of one-wide views in reflected order | `ggml.pad` (zeros, any axes), `ggml.pad_reflect_1d` (axis 0, packed source); other forms decompose |
+| `kConv1d` (stride, padding, dilation, groups, bias) | the codec's dilated causal and depthwise convolutions, Kokoro's, Whisper's | the padded input's time rows per group, one product per tap over rows `stride` apart (GEMMs), summed | `llmp.conv1d.direct` (own kernel, weights read in place) where (IC/g)·K ≤ 224, the [measured crossover](experiments/m35-media-ops/README.md#the-direct-1-d-convolutions-gate-llmpconv1ddirect): the depthwise and small grouped ones; past it the decomposition's GEMMs |
+| `kConvTranspose1d` (stride, padding, output padding, dilation, groups, bias) | codec upsampling (K = 2s), Kokoro's (depthwise, output padding 1) | per tap: a product, its rows spread `stride` apart and shifted by k·d, summed, the padding cropped | `llmp.conv_transpose_1d` (own gather kernel, any group) |
+| `FusedKind::kLstm` (one direction, optional h0 and c0) | Kokoro's bidirectional LSTMs | step by step: w_hh · h, the four gates, the cell, each h concatenated at its own t | `llmp.lstm` (own kernel: a block a sequence, a warp a gate row; H ≤ 2048) |
+
+Not new ops, by the same reading:
+
+- **iSTFT** (`ir/signal.h`): the inverse real DFT as one product with a
+  windowed basis `[2F, n_fft]` over `concat(re, im)`, the overlap-add as a
+  transposed convolution with an identity kernel (stride hop; padding
+  n_fft/2 is torch.istft's centre crop) and a division by the window's
+  envelope; `MakeIstftConstants` computes the constants. No FFT op: at
+  Kokoro's n_fft 20 the basis product is 22 · 20 multiply-adds a frame
+  (not measured against an FFT; one is owed only if a larger n_fft
+  measures slow).
+- **2-D vision RoPE.** Gemma 4's (HF `Gemma4VisionRotaryEmbedding` with
+  `apply_multidimensional_rope`) is two `kRope` NEOX rotations of half the
+  head each, x positions at offset 0 and y at offset D/2 (llama.cpp's
+  `add_pos`); Qwen3-VL's (`Qwen3VLVisionRotaryEmbedding`) is
+  `RopeMode::kVision` with sections D/4, D/4 over positions [h, w, 0, 0],
+  which now lowers to GGML's `rope_multi` VISION mode (a head of exactly
+  2 · dims, no offset). Both match HF on the golden; no new mode.
+- **Norms.** With time innermost, InstanceNorm1d is `kLayerNorm` over
+  ne[0]; GroupNorm is `kLayerNorm` of a `[T · C/G, G, N]` reshape, then the
+  affine; AdaIN applies the style's scale and shift with `kMul` and
+  `kAdd`. LeakyReLU is `relu(x) - a · relu(-x)`. Gemma 4's vision pooler
+  (a k × k average pool) is two `kPool` means with permutes.
+- **3-D convolutions** (LTX-2.5, MiniMax VAE) are not an op: a causal one
+  with stride 1 in time is K_t `kConv2d` nodes over views of the frames
+  (frames on ne[3]) and the kernel's tap planes, summed; the causal
+  replicate pad is a `kConcat` of `kRepeat`ed first frames (the image
+  VAE's first-frame form already reads the strided tap view). Unmeasured
+  against GGML's `conv_3d`: the video pipeline slice measures it before a
+  `kConv3d` is added.
+- **Still open, for their slices:** Kokoro's SineGen needs a cumulative
+  sum (no IR op yet) and linear interpolation.
+
 **The planner, as built** (`src/planner`, 2026-10-09). `Plan(primitive
 graph, registry, device facts, policy, options)` gives a `StepPlan`: the
 rewritten graph, its steps (`Selected`: an implementation over one node

@@ -4,6 +4,7 @@
 
 #include "ir/decompose.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -589,6 +590,271 @@ Outputs GatedDeltaNet(D& d) {
   o.n = 2;
   return o;
 }
+
+// ------------------------------------------------------------ media (I1)
+
+// The encoding a padded, convolved or concatenated value keeps: its own
+// where a result may be recorded so, else F32 (one conversion first).
+TensorId Values(D& d, TensorId x) {
+  const format::Encoding e = d.t(x).format.encoding;
+  return ResultEncoding(e) ? x : d.b().Convert(x, format::Encoding::kF32);
+}
+
+// x with `count` values of `axis` from index `first`, one wide each, in
+// that order (first, first + step, ...), concatenated: a reflection's side.
+TensorId Reflected(D& d, TensorId x, std::size_t axis, std::int64_t first, std::int64_t step,
+                   std::uint32_t count) {
+  Builder& b = d.b();
+  TensorId side{};
+  for (std::uint32_t i = 0; i < count && b.ok(); ++i) {
+    const TensorDesc xt = d.t(x);
+    format::Shape shape = xt.shape();
+    shape.ne.at(axis) = 1;
+    const auto at = static_cast<std::uint64_t>(first + (step * static_cast<std::int64_t>(i)));
+    const TensorId one = b.Cont(b.View(x, shape, xt.nb, at * xt.nb.at(axis)));
+    side = side.valid() ? b.Concat(side, one, static_cast<std::uint8_t>(axis)) : one;
+  }
+  return side;
+}
+
+// kPad: each padded axis in turn, as concatenations of fills (kConstant)
+// or of one-wide views (kReflect) on both sides.
+Outputs Pad(D& d, const PadParams& p) {
+  if (!d.need(1, 1)) return {};
+  Builder& b = d.b();
+  TensorId cur = Values(d, d.s(0));
+  for (std::size_t axis = 0; axis < 4 && b.ok(); ++axis) {
+    const std::uint32_t lo = p.lo.at(axis), hi = p.hi.at(axis);
+    if (lo == 0 && hi == 0) continue;
+    const TensorDesc ct = d.t(cur);
+    const auto dim = static_cast<std::uint8_t>(axis);
+    const std::int64_t n = static_cast<std::int64_t>(ct.ne(axis));
+    TensorId left{}, right{};
+    if (p.mode == PadMode::kConstant) {
+      format::Shape shape = ct.shape();
+      if (lo > 0) {
+        shape.ne.at(axis) = lo;
+        left = b.Fill(shape, p.value, ct.format.encoding);
+      }
+      if (hi > 0) {
+        shape.ne.at(axis) = hi;
+        right = b.Fill(shape, p.value, ct.format.encoding);
+      }
+    } else {
+      if (lo > 0) left = Reflected(d, cur, axis, lo, -1, lo);      // x[lo], ..., x[1]
+      if (hi > 0) right = Reflected(d, cur, axis, n - 2, -1, hi);  // x[n - 2], ...
+    }
+    if (left.valid()) cur = b.Concat(left, IsContiguous(d.t(cur)) ? cur : b.Cont(cur), dim);
+    if (right.valid()) cur = b.Concat(IsContiguous(d.t(cur)) ? cur : b.Cont(cur), right, dim);
+  }
+  return One(cur);
+}
+
+// x [T, IC, N] as [IC / g, T, g, N], packed: each group's input channels
+// a row of a time step, the groups a matrix each.
+TensorId GroupRows(D& d, TensorId x, std::uint32_t groups) {
+  Builder& b = d.b();
+  const TensorDesc xt = d.t(x);
+  const std::uint64_t t = xt.ne(0), ic = xt.ne(1), n = xt.ne(2);
+  const TensorId rows = b.Cont(b.Transpose(x));  // [IC, T, N]
+  if (groups == 1) return b.Reshape(rows, S(ic, t, 1, n));
+  return b.Cont(b.Permute(b.Reshape(rows, S(ic / groups, groups, t, n)), {0, 2, 1, 3}));
+}
+
+// A [K, C, OC / g · g or IC] kernel's taps as [C, M, g, K] (packed), where
+// `channel_first` says its second axis is the group's channels C and its
+// third the M · g others (kConv1d's [K, IC/g, OC]: C = IC/g, M = OC/g), or
+// the reverse (kConvTranspose1d's [K, OC/g, IC]: C = IC/g from the third).
+TensorId Taps(D& d, TensorId w, std::uint32_t groups, bool channel_first) {
+  Builder& b = d.b();
+  const TensorId packed = d.Packed(w);
+  const TensorDesc wt = d.t(packed);
+  const std::uint64_t k = wt.ne(0);
+  if (channel_first) {
+    // [K, C, M, g] -> [C, M, g, K].
+    const TensorId r = b.Reshape(packed, S(k, wt.ne(1), wt.ne(2) / groups, groups));
+    return b.Cont(b.Permute(r, {3, 0, 1, 2}));
+  }
+  // [K, M, C, g] -> [C, M, g, K].
+  const TensorId r = b.Reshape(packed, S(k, wt.ne(1), wt.ne(2) / groups, groups));
+  return b.Cont(b.Permute(r, {3, 1, 0, 2}));
+}
+
+// Tap k of Taps' [C, M, g, K]: [C, M, g, 1].
+TensorId Tap(D& d, TensorId taps, std::uint64_t k) {
+  const TensorDesc tt = d.t(taps);
+  return d.b().View(taps, S(tt.ne(0), tt.ne(1), tt.ne(2)), tt.nb, k * tt.nb[3]);
+}
+
+// Products' [M, T, g, N] as [T, M · g, N], packed.
+TensorId TimeRows(D& d, TensorId y) {
+  Builder& b = d.b();
+  const TensorDesc yt = d.t(y);
+  const TensorId t = b.Cont(b.Permute(y, {1, 0, 2, 3}));  // [T, M, g, N]
+  return b.Reshape(t, S(yt.ne(1), yt.ne(0) * yt.ne(2), yt.ne(3)));
+}
+
+// One tap's product of `rows` [IC/g, T, g, N] and `tap` [IC/g, OC/g, g, 1]
+// as [T, OC, N], packed. One sequence (N = 1) takes the transposed product,
+// rows times tap, whose [T, OC/g, g] result is already time-first (no
+// copy, and a single-output-channel tap is the vector, not the matrix);
+// several take tap times rows, then the rows' permute.
+TensorId TapProduct(D& d, TensorId tap, TensorId rows) {
+  Builder& b = d.b();
+  const ProductParams f32{.accumulate = Accumulate::kF32};
+  const TensorDesc rt = d.t(rows);
+  if (rt.ne(3) == 1) {
+    const TensorId y = b.MatMul(rows, tap, f32);  // [T, OC/g, g, 1]
+    if (!b.ok()) return {};
+    const TensorDesc yt = d.t(y);
+    return b.Reshape(y, S(yt.ne(0), yt.ne(1) * yt.ne(2), 1));
+  }
+  return TimeRows(d, b.MatMul(tap, rows, f32));
+}
+
+TensorId WithBias(D& d, TensorId y, TensorId bias) {
+  if (!bias.valid()) return y;
+  Builder& b = d.b();
+  const TensorId packed = d.Packed(bias);
+  const TensorId f32 = d.t(packed).format.encoding == format::Encoding::kF32
+                           ? packed
+                           : b.Convert(packed, format::Encoding::kF32);
+  return b.Add(y, b.Reshape(f32, S(1, d.t(f32).ne(0))));
+}
+
+// kConv1d: the zero-padded input's time rows, one product per tap over
+// rows stride apart (from tap k's k · dilation), summed in tap order.
+Outputs Conv1d(D& d, const Conv1dParams& p) {
+  if (!d.need(2, 3)) return {};
+  Builder& b = d.b();
+  const TensorDesc wt = d.t(d.s(0));
+  const TensorDesc xt = d.t(d.s(1));
+  if (!d.check(p.stride > 0 && p.dilation > 0 && p.groups > 0 && wt.ne(0) > 0 &&
+                   xt.ne(1) % p.groups == 0 && wt.ne(2) % p.groups == 0 &&
+                   wt.ne(1) * p.groups == xt.ne(1),
+               GraphError::kShape, "a 1-D convolution's kernel, groups and input"))
+    return {};
+  const std::uint64_t k = wt.ne(0);
+  const std::uint64_t span = (std::uint64_t{p.dilation} * (k - 1)) + 1;
+  const std::uint64_t padded = xt.ne(0) + (2ULL * p.padding);
+  if (!d.check(padded >= span, GraphError::kShape, "the kernel is wider than the padded input"))
+    return {};
+  const std::uint64_t out_t = ((padded - span) / p.stride) + 1;
+  TensorId x = d.s(1);
+  if (p.padding > 0) {
+    PadParams pad{};
+    pad.lo[0] = pad.hi[0] = p.padding;
+    x = b.Pad(x, pad);
+  }
+  const TensorId rows = GroupRows(d, x, p.groups);        // [IC/g, Tp, g, N]
+  const TensorId taps = Taps(d, d.s(0), p.groups, true);  // [IC/g, OC/g, g, K]
+  if (!b.ok()) return {};
+  const TensorDesc rt = d.t(rows);
+  TensorId acc{};
+  for (std::uint64_t j = 0; j < k && b.ok(); ++j) {
+    const TensorId xj = b.Cont(b.View(rows, S(rt.ne(0), out_t, rt.ne(2), rt.ne(3)),
+                                      Nb{rt.nb[0], rt.nb[1] * p.stride, rt.nb[2], rt.nb[3]},
+                                      j * p.dilation * rt.nb[1]));
+    const TensorId term = TapProduct(d, Tap(d, taps, j), xj);
+    acc = acc.valid() ? b.Add(acc, term) : term;  // [T', OC, N]
+  }
+  return One(WithBias(d, acc, d.s(2)));
+}
+
+// kConvTranspose1d: each tap's product over the input's time rows, its
+// rows spread `stride` apart (zeros between) and shifted by k · dilation
+// into one length, summed in tap order; then the padding cropped.
+Outputs ConvTranspose1d(D& d, const ConvTranspose1dParams& p) {
+  if (!d.need(2, 3)) return {};
+  Builder& b = d.b();
+  const TensorDesc wt = d.t(d.s(0));
+  const TensorDesc xt = d.t(d.s(1));
+  if (!d.check(p.stride > 0 && p.dilation > 0 && p.groups > 0 && wt.ne(0) > 0 && xt.ne(0) > 0 &&
+                   wt.ne(2) == xt.ne(1) && xt.ne(1) % p.groups == 0,
+               GraphError::kShape, "a transposed 1-D convolution's kernel, groups and input"))
+    return {};
+  const std::uint64_t k = wt.ne(0), t = xt.ne(0), oc = wt.ne(1) * p.groups, n = xt.ne(2);
+  const std::uint64_t full =
+      ((t - 1) * p.stride) + (std::uint64_t{p.dilation} * (k - 1)) + p.output_padding + 1;
+  if (!d.check(full > 2ULL * p.padding, GraphError::kShape, "the padding crops the whole output"))
+    return {};
+  const std::uint64_t out_t = full - (2ULL * p.padding);
+  const std::uint64_t length =
+      std::max((t * p.stride) + (std::uint64_t{p.dilation} * (k - 1)), p.padding + out_t);
+  const TensorId rows = GroupRows(d, d.s(1), p.groups);    // [IC/g, T, g, N]
+  const TensorId taps = Taps(d, d.s(0), p.groups, false);  // [IC/g, OC/g, g, K]
+  TensorId acc{};
+  for (std::uint64_t j = 0; j < k && b.ok(); ++j) {
+    TensorId y = TapProduct(d, Tap(d, taps, j), rows);  // [T, OC, N]
+    if (p.stride > 1) {  // [T, OC, N] -> [s · T, OC, N], row t at t · s
+      const TensorId flat = b.Reshape(y, S(1, t, oc * n));
+      const TensorId zeros = b.Fill(S(p.stride - 1, t, oc * n), 0.0f);
+      y = b.Reshape(b.Concat(flat, zeros, 0), S(p.stride * t, oc, n));
+    }
+    PadParams shift{};
+    shift.lo[0] = static_cast<std::uint32_t>(j * p.dilation);
+    shift.hi[0] = static_cast<std::uint32_t>(length - (j * p.dilation) - (p.stride * t));
+    const TensorId placed = b.Pad(y, shift);  // [length, OC, N]
+    acc = acc.valid() ? b.Add(acc, placed) : placed;
+  }
+  if (!b.ok()) return {};
+  const TensorDesc at = d.t(acc);
+  const TensorId cropped =
+      b.Cont(b.View(acc, S(out_t, oc, n), at.nb, std::uint64_t{p.padding} * at.nb[0]));
+  return One(WithBias(d, cropped, d.s(2)));
+}
+
+// fused.lstm: the recurrence step by step (op_traits.inc), each step's h
+// concatenated at its own t.
+Outputs Lstm(D& d, const LstmParams& p) {
+  if (!d.need(2, 4)) return {};
+  Builder& b = d.b();
+  const TensorDesc xt = d.t(d.s(0));
+  const TensorDesc wt = d.t(d.s(1));
+  const std::uint64_t h = p.hidden, steps = xt.ne(1), batch = xt.ne(2);
+  if (!d.check(h > 0 && xt.ne(0) == 4 * h && xt.ne(3) == 1 && steps > 0 &&
+                   wt.shape().ne == S(h, 4 * h).ne,
+               GraphError::kShape, "an LSTM's [4H, T, B] gates and [H, 4H] recurrence"))
+    return {};
+  for (std::size_t i = 2; i < 4; ++i) {
+    if (d.s(i).valid() && !d.check(d.t(d.s(i)).shape().ne == S(h, batch).ne, GraphError::kShape,
+                                   "an LSTM's [H, B] initial state"))
+      return {};
+  }
+  const TensorId xp = Values(d, d.s(0));
+  TensorId hs = d.s(2).valid() ? d.Packed(d.s(2)) : TensorId{};
+  TensorId cs = d.s(3).valid() ? d.Packed(d.s(3)) : TensorId{};
+  TensorId seq{};
+  for (std::uint64_t i = 0; i < steps && b.ok(); ++i) {
+    const std::uint64_t t = p.reverse ? steps - 1 - i : i;
+    const TensorDesc pt = d.t(xp);
+    TensorId z =
+        b.Cont(b.View(xp, S(4 * h, batch),
+                      Nb{pt.nb[0], pt.nb[2], pt.nb[2] * batch, pt.nb[2] * batch}, t * pt.nb[1]));
+    if (hs.valid()) {
+      z = b.Add(b.MatMul(d.s(1), hs, ProductParams{.accumulate = Accumulate::kF32}), z);
+    }
+    const TensorDesc zt = d.t(z);
+    const auto gate = [&](std::uint64_t g, UnaryFn fn) {
+      const TensorId v =
+          b.View(z, S(h, batch), Nb{zt.nb[0], zt.nb[1], zt.nb[1] * batch, zt.nb[1] * batch},
+                 g * h * zt.nb[0]);
+      return b.Unary(b.Cont(v), fn);
+    };
+    const TensorId in = gate(0, UnaryFn::kSigmoid);
+    const TensorId forget = gate(1, UnaryFn::kSigmoid);
+    const TensorId cell = gate(2, UnaryFn::kTanh);
+    const TensorId out = gate(3, UnaryFn::kSigmoid);
+    const TensorId fresh = b.Mul(in, cell);
+    cs = cs.valid() ? b.Add(b.Mul(forget, cs), fresh) : fresh;
+    hs = b.Mul(out, b.Unary(cs, UnaryFn::kTanh));
+    const TensorId piece = b.Reshape(hs, S(h, 1, batch));
+    seq = !seq.valid() ? piece : (p.reverse ? b.Concat(piece, seq, 1) : b.Concat(seq, piece, 1));
+  }
+  return One(seq);
+}
+
+Outputs DecomposeLstm(D& d, const ParamBytes& params) { return Lstm(d, Get<LstmParams>(params)); }
 
 Outputs DecomposeSsmScan(D& d, const ParamBytes&) {
   if (!d.need(6, 6)) {
@@ -1765,6 +2031,15 @@ Outputs DecomposePrimitiveRoute(D& d, const ParamBytes& params) {
 Outputs DecomposePrimitiveExpertReduce(D& d, const ParamBytes&) { return ExpertReduce(d); }
 Outputs DecomposePrimitiveSsmConv(D& d, const ParamBytes&) { return SsmConv(d); }
 Outputs DecomposePrimitiveGatedDeltaNet(D& d, const ParamBytes&) { return GatedDeltaNet(d); }
+Outputs DecomposePrimitiveConv1d(D& d, const ParamBytes& params) {
+  return Conv1d(d, Get<Conv1dParams>(params));
+}
+Outputs DecomposePrimitiveConvTranspose1d(D& d, const ParamBytes& params) {
+  return ConvTranspose1d(d, Get<ConvTranspose1dParams>(params));
+}
+Outputs DecomposePrimitivePad(D& d, const ParamBytes& params) {
+  return Pad(d, Get<PadParams>(params));
+}
 
 using DecomposeHandler = Outputs (*)(D&, const ParamBytes&);
 constexpr DecomposeHandler NoDecomposition = nullptr;

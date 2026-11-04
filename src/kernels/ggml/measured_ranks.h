@@ -14,6 +14,13 @@
 
 namespace llmp::kernels::ggml {
 
+// llmp.conv1d.direct's measured gate on the GB10 (capabilities.cc
+// AcceptsConv1dDirect): the largest receptive field F = (IC/g) · K at or
+// below which every timed shape ran within 1.1 times the decomposition's
+// GEMMs (docs/experiments/m35-media-ops/README.md: 0.97 at F 224, 4.64 at
+// F 240; the rule pre-registered before the run).
+inline constexpr std::uint64_t kConv1dDirectField = 224;
+
 // Measured sm_121 F32 qualification (image-tiled-conv quality/cost01):
 // group repeated operations by exact W,H,Cin,Cout with batch=1. These are
 // evidence entries, not model geometry limits. In particular, rows=W*H*N
