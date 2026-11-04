@@ -148,6 +148,20 @@ struct ServingOptions {
   // gates. Absent from configuration; the service sets it from
   // LLMP_DIAGNOSTIC_SKIP_TURN_CHECKPOINTS=1, as its test hooks.
   bool diagnostic_skip_turn_checkpoints = false;
+  // The drafter calibration screen's per-verify records
+  // (Llm::set_draft_calibration_log; docs/experiments/m35-dspark-confidence-budget):
+  // a directory, in which each model with a drafter appends
+  // <model>.draft-calibration.jsonl (confidences and accepted counts only).
+  // Absent from configuration; the service sets it from
+  // LLMP_DIAGNOSTIC_DRAFT_CALIBRATION.
+  std::filesystem::path diagnostic_draft_calibration;
+  // Confidence-budgeted verification's matched screen
+  // (Llm::set_confidence_budget_costs): each width's measured waves,
+  // "W:R=cost,R=cost;W:..." (draft rows verified in all, a wave's cost in
+  // any unit).
+  // Absent from configuration; the service sets it from
+  // LLMP_DIAGNOSTIC_CONFIDENCE_BUDGET.
+  std::string diagnostic_confidence_budget;
 };
 
 struct ChatOptions {

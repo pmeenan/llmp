@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
@@ -72,6 +73,18 @@ using serving_support::KeptRegionsOf;
 using serving_support::kExtent;
 using serving_support::NowUnixMs;
 using serving_support::Seconds;
+
+// LLMP_DIAGNOSTIC_CONFIDENCE_BUDGET's table (ServingOptions::
+// diagnostic_confidence_budget) as Llm's budget costs
+// (execution::ParseBudgetCostTable).
+std::expected<Llm::BudgetCosts, std::string> ParseBudgetCosts(std::string_view text) {
+  Llm::BudgetCosts costs{};
+  auto table = execution::ParseBudgetCostTable(text, costs.size() - 1);
+  if (!table) return std::unexpected(table.error());
+  for (std::size_t w = 0; w < table->size() && w < costs.size(); ++w)
+    costs[w] = std::move((*table)[w]);
+  return costs;
+}
 
 namespace fs = std::filesystem;
 namespace ja = llmp::artifact;
@@ -260,6 +273,22 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
           llm->set_turn_checkpoints(false);
           Log(std::format("model {}: saves no turn checkpoint (a speed gate's diagnostic)",
                           entry.name));
+        }
+        if (!options_.diagnostic_draft_calibration.empty() && entry.drafter) {
+          const auto path =
+              options_.diagnostic_draft_calibration / (entry.name + ".draft-calibration.jsonl");
+          auto calibration = execution::DraftCalibrationLog::Open(path);
+          if (!calibration) return Error(calibration.error());
+          llm->set_draft_calibration_log(std::move(*calibration));
+          Log(std::format("model {}: records drafter calibration to {} (a diagnostic)", entry.name,
+                          path.string()));
+        }
+        if (!options_.diagnostic_confidence_budget.empty() && entry.drafter) {
+          auto costs = ParseBudgetCosts(options_.diagnostic_confidence_budget);
+          if (!costs) return Error(std::format("model {}: {}", entry.name, costs.error()));
+          llm->set_confidence_budget_costs(std::move(*costs));
+          Log(std::format("model {}: confidence-budgeted verification on {} (a diagnostic)",
+                          entry.name, options_.diagnostic_confidence_budget));
         }
         models_.push_back(std::move(llm));
         return {};

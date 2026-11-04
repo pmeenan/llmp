@@ -56,6 +56,7 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -67,10 +68,12 @@
 #include <tuple>
 #include <vector>
 
+#include "base/json.h"
 #include "base/sha256.h"
 #include "engine/component_source.h"
 #include "engine/live_state.h"
 #include "engine/paged_node.h"
+#include "execution/confidence_budget.h"
 #include "ir/graph.h"
 #include "ir/op.h"
 #include "kept_restart_serving_checks.h"
@@ -720,6 +723,94 @@ TEST_F(Dsv4EngineDspark, JoinedDraftVerifyWavesAgreeWithRowsAndWithTokens) {
       EXPECT_EQ(Argmax(by_rows[i].rows[row]), by_rows[i].tokens[row])
           << "owner " << i << " row " << row;
   }
+  EXPECT_EQ(Engine().runner().coverage().violations, 0U);
+}
+
+// DSpark's confidence head on the device (the calibration screen's
+// instrument, docs/experiments/m35-dspark-confidence-budget): with the
+// record on, each judged verify records one confidence a judged draft row,
+// each a probability the device computed (read with the draft tokens), and
+// its accepted counts are the engine's own; the head ranks the rows the
+// target accepted above those it refused. Its calibration is the screen's.
+TEST_F(Dsv4EngineDspark, TheConfidenceHeadScoresEachDraftRowOnTheDevice) {
+  Shape shape;
+  shape.drafter = true;
+  shape.wave_form = "speculative";
+  const auto started = Start(shape, 1);
+  ASSERT_TRUE(started) << (started ? "" : started.error());
+  const fs::path path = scratch / "draft-calibration.jsonl";
+  auto opened_log = llmp::execution::DraftCalibrationLog::Open(path);
+  ASSERT_TRUE(opened_log) << opened_log.error();
+  Engine().set_draft_calibration_log(std::move(*opened_log));
+  std::vector<llmp::tokenizer::TokenId> ids;
+  ASSERT_TRUE(Engine().tokenizer().Encode(
+      "The history of the printing press begins with Johannes Gutenberg, who around 1440 in "
+      "Mainz combined movable metal type, oil-based ink and a screw press. Within fifty years",
+      {}, ids));
+  const std::vector<std::int32_t> prompt(ids.begin(), ids.end());
+  std::vector<float> last;
+  ASSERT_TRUE(Branch(0).Clear());
+  ASSERT_TRUE(Branch(0).Prefill(prompt, last));
+  rt::GenerateOptions options;
+  options.max_tokens = 96;
+  options.stop = false;
+  rt::Generation out;
+  const auto before = Engine().counts();
+  {
+    SessionSet<rt::Llm::GenerationSession, 1> sessions;
+    auto session = Branch(0).BeginGeneration(last, options, out);
+    ASSERT_TRUE(session) << (session ? "" : session.error());
+    sessions.owned[0] = std::move(*session);
+    for (unsigned wave = 0; wave < 192 && !sessions.owned[0]->done(); ++wave) {
+      std::array<rt::Llm::GenerationSession*, 1> active{sessions.owned[0].get()};
+      const auto ran = Engine().RunGenerationWave(active);
+      ASSERT_TRUE(ran) << "wave " << wave << ": " << (ran ? "" : ran.error());
+    }
+    ASSERT_TRUE(sessions.owned[0]->done());
+  }
+  const auto after = Engine().counts();
+  Engine().set_draft_calibration_log(nullptr);  // closed: every record written
+  ASSERT_EQ(out.tokens.size(), 96U);
+  std::ifstream in(path);
+  std::uint64_t records = 0, rows = 0, accepted = 0;
+  std::array<double, 2> sum{};  // by outcome: refused, accepted
+  std::array<std::uint64_t, 2> count{};
+  for (std::string line; std::getline(in, line);) {
+    auto doc = llmp::base::json::Parse(line);
+    ASSERT_TRUE(doc) << line;
+    const auto c = doc->root().find("c");
+    const auto kept = doc->root().find("accepted");
+    ASSERT_TRUE(c && kept && c->is_array() && kept->int64()) << line;
+    ASSERT_GE(c->size(), 1U) << line;
+    ASSERT_LE(c->size(), 3U) << line;  // the default three drafts a step
+    const auto a = static_cast<std::uint64_t>(*kept->int64());
+    ASSERT_LE(a, c->size()) << line;
+    for (std::size_t d = 0; d < c->size(); ++d) {
+      const auto v = c->at(d).float64();
+      // A probability: the F32 sigmoid saturates to exactly 1 (272 of the
+      // screen's 18,154 rows), which ExtractDraftConfidences admits.
+      ASSERT_TRUE(v && std::isfinite(*v) && *v >= 0.0 && *v <= 1.0) << line;
+      if (a + 1 < d + 1) continue;  // row d + 1 not reached: an earlier draft was refused
+      const std::size_t outcome = a >= d + 1 ? 1 : 0;
+      sum[outcome] += *v;
+      ++count[outcome];
+    }
+    ++records;
+    rows += c->size();
+    accepted += a;
+  }
+  ASSERT_GT(records, 0U);
+  // The records hold the judged rows: every verified draft but those of the
+  // reply's last verify past its 96th token (a full-block verify judges only
+  // the rows the reply may still emit), fewer than a block.
+  const std::uint64_t drafted = after.drafted - before.drafted;
+  EXPECT_LE(rows, drafted);
+  EXPECT_LT(drafted - rows, 3U);
+  EXPECT_EQ(accepted, after.accepted - before.accepted);
+  ASSERT_GT(count[0], 0U) << "no refused draft in " << records << " verifies";
+  ASSERT_GT(count[1], 0U) << "no accepted draft in " << records << " verifies";
+  EXPECT_GT(sum[1] / static_cast<double>(count[1]), sum[0] / static_cast<double>(count[0]))
+      << count[1] << " accepted rows, " << count[0] << " refused";
   EXPECT_EQ(Engine().runner().coverage().violations, 0U);
 }
 

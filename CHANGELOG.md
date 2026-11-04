@@ -15,6 +15,8 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 - Drafter, import and component honesty (slice 0c)
   (`src/components/{inject.cc,blocks.cc,catalog.cc,defs.h,attention.cc}`, `src/spec/mappings/drafters.{h,cc}`, `src/spec/{mapping.h,mapping.cc}`, `src/import/{normalize.cc,source_mapping.cc,readers/safetensors.cc}`, `src/model/`, `tests/support/drafter_pipeline.{h,cc}`, `tests/unit/{drafter_pipeline_test,component_catalog_cases,import_models_test,import_modelopt_models_test}`):
   removed the `conv.dynamic` and `head.lilicorr` components, the `head.linear` `candidate_selector` mode, `src/model/drafter_pipeline.{h,cc}` and their test-support twins, whose formulas were not DFlash2's or LiLiCorr's (DFlash2 and LiLiCorr checkpoints are refused at import; this corrects the three entries below that announce them); the EAGLE-3 mapping is now a drafter-role mapping (`ComposeDrafter` composes it onto a gpt-oss target, import without `--target` refuses), takes its token embedding from the target, maps YaRN `rope_scaling` and refuses `truncate: false`, and checks the `eagle_config` keys it implements; `attention.dense` `hidden_norm` and `embedding.eagle3` refuse when no token embedding is wired; the safetensors reader no longer rewrites `model_type` or `midlayer.*` (`TensorAlias::layer_zero` expresses the latter in the mapping).
+- DSpark confidence calibration screen (slice S1) (`src/execution/confidence_budget.{h,cc}`, `src/engine/decoding.{h,cc}`, `src/runtime/{llm_execution.cc,serving.cc,serving.h,serve_api.cc,commands.h}`, `docs/experiments/m35-dspark-confidence-budget/`):
+  the service records each judged verify's device `conf_proj` confidences and accepted count under the diagnostic `LLMP_DIAGNOSTIC_DRAFT_CALIBRATION` (counts and scores only); on DeepSeek V4 Flash 0731 with DSpark the head is calibrated (cumulative ECE 0.023–0.049, AUROC 0.85–0.88 on the `--check greedy` and agentic prompts, C1 and C4). Confidence-budgeted verification is built as the joined-wave admission (`DecodingPolicy::admit`, `ChooseWaveConfidenceBudgets` back in `src/execution`) but not adopted: it measured slower (C1 decode 0.976×) and stays a diagnostic (`LLMP_DIAGNOSTIC_CONFIDENCE_BUDGET`), off. `min_draft_confidence` now cuts at the wave's admission by the causal threshold alone; the unmeasured cost curve and `ChooseConfidenceVerifyRows`/`ConfidenceCalibration` are removed.
 
 **M3.6, engine components (2026-10-17).** One engine of shared components
 over llmpalooza's own graph IR now serves every model M3 served (Gemma 2, 3
@@ -38,7 +40,7 @@ The entries below record each change; the record of the milestone is
 ### Added
 
 - Runtime API honesty (slice 0e, `src/runtime/api_connection.cc`, `api_video_jobs.cc`): chat requests carrying image, audio or video parts to an image-generation model are refused with `400 unsupported_content_type`; a completed video job whose MP4 does not fit the request memory fails with a recorded error instead of forcing a charge past capacity; video-job metadata, failed-job error text and the queued entry are charged, and queued video requests count in the queue-headroom sum.
-- Dead-code restoration (slice 0f): `ChooseWaveConfidenceBudgets` moved to `tests/support`, tripwire metrics to `benchmarks/`, and the DSpark serving test no longer claims confidence calibration it never measured.
+- Dead-code restoration (slice 0f): `ChooseWaveConfidenceBudgets` moved to `tests/support`, tripwire metrics to `benchmarks/`, and the DSpark serving test no longer claims confidence calibration it never measured (S1 moved `ChooseWaveConfidenceBudgets` back to `src/execution` with its caller).
 
 - EXL3 grouped routed MoE (`ir::Op::kMatMulId`) GPU execution path, `ReconstructionTuning` priority selection, and unified `mul1` K=1..3 half-bit validation
   (`src/kernels/exl3/validate.{h,cc}`, `src/kernels/exl3/pointer_table.{h,cu}`, `src/kernels/exl3/launch.{h,cc}`, `src/kernels/exl3/implementations.{h,cc}`, `src/kernels/exl3/packed_tuning.cc`, `src/kernels/exl3/reconstruction_tuning.cc`, `src/kernels/exl3/selected_source.cc`, `src/kernels/ggml/lower.cc`, `tests/unit/component_runner_qwen2_exl3_gpu_test.cc`):
@@ -215,6 +217,7 @@ The entries below record each change; the record of the milestone is
   decoding, completing Spike 32 ([evidence](docs/experiments/m35-image-size-and-media-intake/README.md)).
 
 - DSpark `conf_proj` confidence head, causal prefix admission, and confidence-budgeted verification
+  (**superseded in part by slice S1:** `ChooseConfidenceVerifyRows` and `ConfidenceCalibration` are removed; the calibration and the budget's measurement are S1's entry above)
   (`src/components/hc.{h,cc}`, `src/components/step.{h,cc}`, `src/components/blocks.cc`,
   `src/spec/stored.{h,cc}`, `src/execution/confidence_budget.{h,cc}`, `src/execution/CMakeLists.txt`,
   `tests/unit/confidence_budget_test.cc`, `tests/unit/components_dsv4_test.cc`,

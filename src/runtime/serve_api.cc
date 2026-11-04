@@ -195,6 +195,18 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
       skip != nullptr && std::string_view(skip) == "1") {
     serving.diagnostic_skip_turn_checkpoints = true;
   }
+  // The drafter calibration screen's records (ServingOptions::
+  // diagnostic_draft_calibration; a diagnostic, never in configuration).
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread starts
+  if (const char* dir = std::getenv("LLMP_DIAGNOSTIC_DRAFT_CALIBRATION");
+      dir != nullptr && dir[0] != '\0') {
+    serving.diagnostic_draft_calibration = dir;
+  }
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread starts
+  if (const char* costs = std::getenv("LLMP_DIAGNOSTIC_CONFIDENCE_BUDGET");
+      costs != nullptr && costs[0] != '\0') {
+    serving.diagnostic_confidence_budget = costs;
+  }
   {
     Server server(config, roles, serving, log);
     server.SetPatience(&patience);

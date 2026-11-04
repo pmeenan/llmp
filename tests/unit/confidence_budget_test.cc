@@ -2,25 +2,35 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "execution/confidence_budget.h"
-#include "wave_confidence_budget.h"
 
 #include <gtest/gtest.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace {
 
 using llmp::execution::AdmitDraftsByConfidence;
-using llmp::execution::ChooseConfidenceVerifyRows;
-using llmp::test_support::ChooseWaveConfidenceBudgets;
-using llmp::execution::ConfidenceCalibration;
+using llmp::execution::BudgetCostsByTotalRows;
+using llmp::execution::ChooseWaveConfidenceBudgets;
+using llmp::execution::DraftCalibrationLog;
+using llmp::execution::DraftCalibrationRecord;
 using llmp::execution::ExtractDraftConfidences;
+using llmp::execution::FormatDraftCalibrationRecord;
+using llmp::execution::ParseBudgetCostTable;
 
 TEST(ConfidenceBudgetTest, ExtractDraftConfidencesHandlesEmptyAndZeroRows) {
   std::vector<std::byte> buf;
@@ -114,94 +124,151 @@ TEST(ConfidenceBudgetTest, AdmitDraftsByConfidenceCausalPrefixProperty) {
   EXPECT_EQ(AdmitDraftsByConfidence(confs_bad, 0.5F), 1U);
 }
 
-TEST(ConfidenceBudgetTest, ChooseConfidenceVerifyRowsMaximizesExpectedEfficiency) {
-  // 3 draft tokens with confidences [0.9, 0.8, 0.7]
-  // Cumulative: C_1 = 0.9, C_2 = 0.72, C_3 = 0.504
-  const std::vector<float> confs = {0.9F, 0.8F, 0.7F};
-
-  // Case 1: Flat step costs: 1.0 for any row count k
-  // k = 0: (1 + 0) / 1.0 = 1.0
-  // k = 1: (1 + 0.9) / 1.0 = 1.9
-  // k = 2: (1 + 0.9 + 0.72) / 1.0 = 2.62
-  // k = 3: (1 + 0.9 + 0.72 + 0.504) / 1.0 = 3.124
-  // Max efficiency at k = 3.
-  const std::vector<double> flat_costs = {1.0, 1.0, 1.0, 1.0};
-  EXPECT_EQ(ChooseConfidenceVerifyRows(confs, flat_costs), 3U);
-
-  // Case 2: Steeply increasing step costs: [1.0, 1.5, 3.0, 6.0]
-  // k = 0: 1 / 1.0 = 1.0
-  // k = 1: 1.9 / 1.5 = 1.2667
-  // k = 2: 2.62 / 3.0 = 0.8733
-  // k = 3: 3.124 / 6.0 = 0.5207
-  // Max efficiency at k = 1.
-  const std::vector<double> steep_costs = {1.0, 1.5, 3.0, 6.0};
-  EXPECT_EQ(ChooseConfidenceVerifyRows(confs, steep_costs), 1U);
-
-  // Case 3: min_cumulative_confidence pruning
-  // If min_cumulative_confidence = 0.8F, C_2 = 0.72 < 0.8, so candidate search stops at k = 1.
-  EXPECT_EQ(ChooseConfidenceVerifyRows(confs, flat_costs, {}, 0.0, 0.8F), 1U);
-}
-
 TEST(ConfidenceBudgetTest, ChooseWaveConfidenceBudgetsAllocatesMultiSlotBudgets) {
-  // Two slots:
-  // Slot 0: [0.95, 0.9] -> C_1 = 0.95, C_2 = 0.855
-  // Slot 1: [0.80, 0.7] -> C_1 = 0.80, C_2 = 0.560
-  std::vector<std::vector<float>> slots = {
-      {0.95F, 0.90F},
-      {0.80F, 0.70F},
-  };
-
-  // Costs for total rows [0..4]
-  // If flat costs: each token added gives positive gain
-  std::vector<double> costs = {1.0, 1.0, 1.0, 1.0, 1.0};
-  auto budgets = ChooseWaveConfidenceBudgets(slots, costs);
-  ASSERT_EQ(budgets.size(), 2U);
-  EXPECT_EQ(budgets[0], 2U);
-  EXPECT_EQ(budgets[1], 2U);
-
-  // If cost jumps heavily beyond 2 total rows:
-  std::vector<double> steep_costs = {1.0, 1.0, 1.1, 5.0, 10.0};
-  auto budgets_steep = ChooseWaveConfidenceBudgets(slots, steep_costs);
-  ASSERT_EQ(budgets_steep.size(), 2U);
-  // Total rows should be 2: slot 0 gets row 1 (C=0.95) and row 2 (C=0.855) since both > slot 1 row
-  // 1 (0.80)
-  EXPECT_EQ(budgets_steep[0], 2U);
-  EXPECT_EQ(budgets_steep[1], 0U);
+  // Slot 0: C = 0.95, 0.855; slot 1: C = 0.80, 0.56.
+  const std::vector<float> s0 = {0.95F, 0.90F}, s1 = {0.80F, 0.70F};
+  const std::array<std::span<const float>, 2> slots = {s0, s1};
+  // Flat costs: every row adds tokens.
+  const std::vector<double> flat = {1.0, 1.0, 1.0, 1.0, 1.0};
+  EXPECT_EQ(ChooseWaveConfidenceBudgets(slots, flat), (std::vector<std::uint32_t>{2, 2}));
+  // Steep past two rows: r = 2 gives (2 + 0.95 + 0.855) / 1.1 = 3.459, the most
+  // (r = 3: 4.605 / 5).
+  const std::vector<double> steep = {1.0, 1.0, 1.1, 5.0, 10.0};
+  EXPECT_EQ(ChooseWaveConfidenceBudgets(slots, steep), (std::vector<std::uint32_t>{2, 0}));
+  // Costs shorter than the rows bound the count considered.
+  const std::vector<double> short_costs = {1.0, 1.0};
+  EXPECT_EQ(ChooseWaveConfidenceBudgets(slots, short_costs), (std::vector<std::uint32_t>{1, 0}));
+  // The floor on cumulative confidence: 0.6 drops slot 1's second row.
+  EXPECT_EQ(ChooseWaveConfidenceBudgets(slots, flat, 0.6F), (std::vector<std::uint32_t>{2, 1}));
+  // No slot, no cost, a cost that is not positive: nothing verified past
+  // the anchors.
+  EXPECT_TRUE(ChooseWaveConfidenceBudgets({}, flat).empty());
+  EXPECT_EQ(ChooseWaveConfidenceBudgets(slots, {}), (std::vector<std::uint32_t>{0, 0}));
+  const std::vector<double> zero = {0.0, 1.0, 1.0};
+  EXPECT_EQ(ChooseWaveConfidenceBudgets(slots, zero), (std::vector<std::uint32_t>{0, 0}));
 }
 
-TEST(ConfidenceBudgetTest, ConfidenceCalibrationCalculatesEceAndMetrics) {
-  ConfidenceCalibration cal;
+// The best count is the maximum over every count, not the first that stops
+// improving: one row loses (1.4 / 1.5 < 1), three gain (2.188 / 1.5).
+TEST(ConfidenceBudgetTest, ChooseWaveConfidenceBudgetsLooksPastALosingRow) {
+  const std::vector<float> s0 = {0.4F, 0.99F, 0.99F};
+  const std::array<std::span<const float>, 1> slots = {s0};
+  const std::vector<double> costs = {1.0, 1.5, 1.5, 1.5};
+  EXPECT_EQ(ChooseWaveConfidenceBudgets(slots, costs), (std::vector<std::uint32_t>{3}));
+  // A score that is not a probability ends its slot's rows.
+  const std::vector<float> bad = {0.9F, std::numeric_limits<float>::quiet_NaN(), 0.9F};
+  const std::array<std::span<const float>, 1> bad_slots = {bad};
+  EXPECT_EQ(ChooseWaveConfidenceBudgets(bad_slots, std::vector<double>(4, 1.0)),
+            (std::vector<std::uint32_t>{1}));
+}
 
-  // Simulate 100 observations of 2 positions
-  // Pos 0: predicted 0.9, accepted 90% of the time (perfectly calibrated)
-  // Pos 1: predicted 0.8 (cum 0.72), accepted 72% of the time (perfectly calibrated)
-  for (int i = 0; i < 100; ++i) {
-    const float confs[2] = {0.9F, 0.8F};
-    std::size_t accepted = 0;
-    if (i < 90) {
-      accepted = (i < 72) ? 2 : 1;
-    }
-    cal.Observe(confs, accepted);
+// A width's costs by total draft rows from its measured waves: linear
+// between them, the first's below it, none past the last.
+TEST(ConfidenceBudgetTest, BudgetCostsByTotalRowsInterpolates) {
+  const std::vector<std::pair<std::uint32_t, double>> points = {{6, 200.0}, {2, 120.0}};
+  const auto costs = BudgetCostsByTotalRows(points);
+  ASSERT_EQ(costs.size(), 7U);
+  EXPECT_DOUBLE_EQ(costs[0], 120.0);
+  EXPECT_DOUBLE_EQ(costs[2], 120.0);
+  EXPECT_DOUBLE_EQ(costs[3], 140.0);
+  EXPECT_DOUBLE_EQ(costs[4], 160.0);
+  EXPECT_DOUBLE_EQ(costs[6], 200.0);
+  EXPECT_TRUE(BudgetCostsByTotalRows({}).empty());
+  const std::vector<std::pair<std::uint32_t, double>> twice = {{1, 1.0}, {1, 2.0}};
+  EXPECT_TRUE(BudgetCostsByTotalRows(twice).empty());
+  const std::vector<std::pair<std::uint32_t, double>> negative = {{1, -1.0}};
+  EXPECT_TRUE(BudgetCostsByTotalRows(negative).empty());
+}
+
+// LLMP_DIAGNOSTIC_CONFIDENCE_BUDGET's table: each width's points, through
+// BudgetCostsByTotalRows; anything malformed refused whole.
+TEST(ConfidenceBudgetTest, ParseBudgetCostTableReadsWidthsAndRefusesMalformedText) {
+  const auto table = ParseBudgetCostTable("1:1=64.95,3=80.84;2:6=122.5", 4);
+  ASSERT_TRUE(table) << table.error();
+  ASSERT_EQ(table->size(), 5U);
+  EXPECT_TRUE((*table)[0].empty());
+  ASSERT_EQ((*table)[1].size(), 4U);
+  EXPECT_DOUBLE_EQ((*table)[1][0], 64.95);
+  EXPECT_DOUBLE_EQ((*table)[1][1], 64.95);
+  EXPECT_DOUBLE_EQ((*table)[1][2], (64.95 + 80.84) / 2);
+  EXPECT_DOUBLE_EQ((*table)[1][3], 80.84);
+  ASSERT_EQ((*table)[2].size(), 7U);
+  EXPECT_DOUBLE_EQ((*table)[2][0], 122.5);
+  EXPECT_DOUBLE_EQ((*table)[2][6], 122.5);
+  EXPECT_TRUE((*table)[3].empty());
+  EXPECT_TRUE((*table)[4].empty());
+  for (const char* bad :
+       {"", "1", "1:", ":1=2", "0:1=2", "5:1=2", "1:1=2;1:2=3", "1:1=", "1:=2", "1:1=2,", "1:x=2",
+        "1:1=2x", "1:1=-2", "1:1=0", "1:1=2,1=3", "1:1=2;", "a:1=2", "1:1=2;;2:2=3"}) {
+    EXPECT_FALSE(ParseBudgetCostTable(bad, 4)) << '"' << bad << '"';
   }
+}
 
-  EXPECT_EQ(cal.total_observations(), 100U);
-  EXPECT_EQ(cal.total_positions(), 200U);
-  EXPECT_NEAR(cal.position_mean_confidence(0), 0.90, 1e-4);
-  EXPECT_NEAR(cal.position_acceptance_rate(0), 0.90, 1e-4);
-  EXPECT_NEAR(cal.position_mean_confidence(1), 0.72, 1e-4);
-  EXPECT_NEAR(cal.position_acceptance_rate(1), 0.72, 1e-4);
-
-  // ECE should be near 0
-  EXPECT_LT(cal.expected_calibration_error(), 0.05);
-
-  // Now add miscalibrated observations: predicted 0.99, but accepted 0
-  ConfidenceCalibration bad_cal;
-  for (int i = 0; i < 50; ++i) {
-    const float confs[1] = {0.99F};
-    bad_cal.Observe(confs, 0);
+TEST(ConfidenceBudgetTest, DraftCalibrationRecordFormatsCountsAndExactScores) {
+  const std::vector<float> confs = {0.1F, 0.987654321F, 1.0F, 0.0F};
+  const std::string line = FormatDraftCalibrationRecord({.slot = 2,
+                                                         .wave = 7,
+                                                         .micros = 99,
+                                                         .wave_width = 4,
+                                                         .position = 1234,
+                                                         .accepted = 1,
+                                                         .sampled = false,
+                                                         .confidences = confs});
+  const std::string head =
+      R"({"slot":2,"wave":7,"us":99,"width":4,"pos":1234,"accepted":1,"sampled":false,"c":[)";
+  ASSERT_TRUE(line.starts_with(head)) << line;
+  ASSERT_TRUE(line.ends_with("]}")) << line;
+  // Each written score parses back to the identical F32.
+  std::string body = line.substr(head.size(), line.size() - head.size() - 2);
+  std::vector<float> back;
+  for (std::size_t at = 0; at <= body.size();) {
+    const std::size_t comma = std::min(body.find(',', at), body.size());
+    float v = -1.0F;
+    const auto parsed = std::from_chars(body.data() + at, body.data() + comma, v);
+    ASSERT_EQ(parsed.ec, std::errc{}) << body;
+    back.push_back(v);
+    at = comma + 1;
   }
-  EXPECT_GT(bad_cal.expected_calibration_error(), 0.90);
-  EXPECT_GT(bad_cal.avg_confidence_error(), 0.90);
+  ASSERT_EQ(back.size(), confs.size());
+  for (std::size_t i = 0; i < confs.size(); ++i)
+    EXPECT_EQ(std::memcmp(&back[i], &confs[i], sizeof(float)), 0) << i;
+  // A non-finite score is JSON null; an empty record has no scores.
+  const std::vector<float> nan = {std::numeric_limits<float>::quiet_NaN()};
+  EXPECT_TRUE(FormatDraftCalibrationRecord({.sampled = true, .confidences = nan})
+                  .ends_with(R"("sampled":true,"c":[null]})"));
+  EXPECT_TRUE(FormatDraftCalibrationRecord({}).ends_with(R"("c":[]})"));
+}
+
+TEST(ConfidenceBudgetTest, DraftCalibrationLogAppendsPrivateLines) {
+  const auto dir = std::filesystem::path(::testing::TempDir()) /
+                   ("draft-calibration-" + std::to_string(::getpid()));
+  std::filesystem::remove_all(dir);
+  ASSERT_TRUE(std::filesystem::create_directories(dir));
+  const auto path = dir / "m.draft-calibration.jsonl";
+  const std::vector<float> confs = {0.5F, 0.25F};
+  {
+    auto log = DraftCalibrationLog::Open(path);
+    ASSERT_TRUE(log) << log.error();
+    EXPECT_TRUE((*log)->Write({.accepted = 2, .confidences = confs}));
+    EXPECT_TRUE((*log)->Write({.accepted = 0, .confidences = confs}));
+    EXPECT_EQ((*log)->written(), 2U);
+  }
+  {  // Reopened, it appends.
+    auto log = DraftCalibrationLog::Open(path);
+    ASSERT_TRUE(log) << log.error();
+    EXPECT_TRUE((*log)->Write({.accepted = 1, .confidences = confs}));
+  }
+  struct stat st{};
+  ASSERT_EQ(::stat(path.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777, 0600);
+  std::ifstream in(path);
+  std::vector<std::string> lines;
+  for (std::string l; std::getline(in, l);) lines.push_back(l);
+  ASSERT_EQ(lines.size(), 3U);
+  EXPECT_NE(lines[0].find(R"("accepted":2)"), std::string::npos);
+  EXPECT_NE(lines[2].find(R"("accepted":1)"), std::string::npos);
+  EXPECT_FALSE(DraftCalibrationLog::Open(dir / "missing" / "x.jsonl"));
+  std::filesystem::remove_all(dir);
 }
 
 }  // namespace

@@ -205,8 +205,10 @@ breadth families (`EAGLE-3`, `DFlash2`, `LiLiCorr`, `Clef`, `MiniMax-H3`, `LTX-2
 
 Similarly, production speculative serving in `llmp-runtime` uses `VerifyDraft` and
 `SampleDraft` with the DSpark and Qwen3.8 MTP drafters;
-host-mediated sampled draft verification (`VerifySampledDraft`), confidence-budgeted
-verification (`AdmitDraftsByConfidence`, `ChooseConfidenceVerifyRows`, `min_draft_confidence`),
+host-mediated sampled draft verification (`VerifySampledDraft`), the wave admission's
+causal `min_draft_confidence` threshold (`AdmitDraftsByConfidence`; confidence-budgeted
+verification, `ChooseWaveConfidenceBudgets`, is a diagnostic, measured slower and off:
+[screen](experiments/m35-dspark-confidence-budget/README.md)),
 and history-copy drafting (`ProposeHistoryCopyDrafts`, `src/execution/history_drafts.cc`) are
 implemented in `Llm` (`src/runtime/llm_execution.cc`), but history-copy drafting is **not wired
 into serving**: `Llm::history_copy_fallback_` defaults to `false` and only
@@ -798,6 +800,12 @@ seeded-sampling evidence in this study.
 - **Components:** drafter only; runs with DeepSeek V4 Flash 0731.
 - **Template and tokenizer:** its target's.
 - **Decoding:** as its target's speculative rows above.
+- **Confidence head:** `conf_proj.weight` is bound to the Markov head and
+  computed on the device, one probability a draft row; against the
+  target's greedy verdicts it is calibrated (cumulative ECE 0.023–0.049,
+  AUROC 0.85–0.88, `--check greedy` and agentic prompts, C1 and C4). No
+  default policy uses it: the confidence budget measured slower
+  ([screen](experiments/m35-dspark-confidence-budget/README.md)).
 - **Block masks:** the shared noncausal GPU producer is an explicit checked
   opt-in; host masks remain selected. A short C2 factor preserves complete
   heads, proposals and settled state, but joined-call time is neutral and the

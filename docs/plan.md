@@ -443,9 +443,22 @@ family" guide, and its long-context scaling work.
       follow-ups below).
 - [ ] **Drafter confidence calibration screen (owner, 2026-10-20): early
       M3.5, beside the memory modes** (independent of them, and light: a
-      diagnostic, no default changes; *in progress: `head.linear` `conf_proj` binding and
-      confidence-budget helpers landed; C1/C4 `--check greedy` and agentic prompt
-      calibration runs on real target+DSpark chains remain open*; [evidence and screen](experiments/m35-dspark-confidence-budget/README.md)).
+      diagnostic, no default changes; *calibration screen done (S1, 2026-11-03): DSpark's
+      device `conf_proj` confidences against the target's greedy verdicts on
+      the `--check greedy` and four agentic prompts, C1 and C4, are
+      calibrated under the bound fixed before the run (cumulative ECE
+      0.023–0.049, greedy C1's 0.0493 inside 0.05 by 0.0007; AUROC
+      0.85–0.88; final-binary jobs `s1-cal-final-*`). Confidence-budgeted verification was
+      built (the joined-wave admission, `DecodingPolicy::admit`) and is
+      **not adopted**: per-request widths multiply the verify's captured
+      shapes (65 → 160 plans) and slowed C2/C4 in the screen, and the C1-only
+      form gave 2.4% lower C1 decode in two ABBA blocks (lower in all four
+      pairs, inside the 2.6% noise band, so no gain); it stays a
+      diagnostic, off. Depths past 3 do not start at four slots (the fixed
+      4 MiB per-lane scratch). Still owed for this item: the per-request
+      acceptance profile, draft and verify as two graphs, and verify graphs
+      keyed by total rows (per-request row counts as device inputs), without
+      which a per-request budget at C2/C4 multiplies shapes*; [evidence and screen](experiments/m35-dspark-confidence-budget/README.md)).
       Bind DSpark's `conf_proj` (imported
       but unbound today, `src/spec/mappings/dsv4.cc`) through the shared
       drafter mapping as a per-row confidence output, and record predicted

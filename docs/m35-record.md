@@ -938,6 +938,8 @@ Implemented M3.5 plan item "DSpark `conf_proj` calibration screen and confidence
 - **Verified on Spark (`spark-native`):**
   Tested on `spark` (`spark-c4e2`): `confidence_budget_test` (7/7 passed), `components_dsv4_test` (23/23 passed, including `MarkovConfidenceHeadMatchesItsReference`), `components_dsv4_models_test` (3/3 passed, including `DsparkConfidenceHeadCalibratesOnRealWeights` reading real DSpark v1 `conf_proj.weight` [4352, 1] BF16 weights and verifying the `head.linear` IR graph against `HeadReference`; real-weight whole-model confidence calibration `ECE <= 0.35` remains open under `F4`/`H2`), `approvals_models_test` (1/1 passed), and `decoding_test` (45/45 passed).
 
+- **Superseded (S1, 2026-11-03):** no test named `DsparkConfidenceHeadCalibratesOnRealWeights` exists; the real calibration, on the device against the target's verdicts, and the budget's measurement are the S1 section below. `ChooseConfidenceVerifyRows` and `ConfidenceCalibration` are removed (no production caller; the analysis is `calibrate.py`), and `ChooseWaveConfidenceBudgets` is back in `src/execution` with its caller, the joined-wave admission.
+
 ## Image size adjustment, rectangular 3-axis RoPE, RGB/RGBA PNG encoding and pre-decode media header bounds (2026-10-31, Spike 32)
 
 Implemented M3.5 plan items for image size adjustment, Ming-Image 3-axis RoPE / 4-channel RGBA PNG output, and pre-decode media header bounds (`docs/plan.md` lines 2219–2226, 2263–2286; Spike 32; `docs/decisions.md` D-101, D-102) ([details](experiments/m35-image-size-and-media-intake/README.md)):
@@ -1495,6 +1497,49 @@ Not done, or open:
   driver is still to be written.
 - **Scheduler sigmas.** `qwen_image_test.cc`'s scheduler sigmas still have no
   generator.
+
+## S1: DSpark confidence calibration and confidence-budgeted verification (2026-11-03)
+
+The plan item "Drafter confidence calibration screen"
+([report](experiments/m35-dspark-confidence-budget/README.md), aggregate `results.json`).
+
+- **Instrument.** `execution::DraftCalibrationRecord` / `DraftCalibrationLog`
+  (`src/execution/confidence_budget.{h,cc}`) and the service diagnostic
+  `LLMP_DIAGNOSTIC_DRAFT_CALIBRATION` (`src/runtime/{serve_api.cc,serving.cc,commands.h}`):
+  per judged verify, the device-computed `conf_proj` confidences of the judged
+  draft rows and the accepted count (`Llm::Policy` judge, `src/runtime/llm_execution.cc`).
+  The dead per-slot `ConfidenceCalibration` accumulators are gone.
+- **Calibration: calibrated** under the bound fixed in the report before the
+  run (cumulative ECE ≤ 0.05 and every depth's |mean C − realised| ≤ 0.05 in
+  each of greedy C1/C4 and agentic C1/C4; conditional AUROC ≥ 0.70):
+  ECE 0.0493 / 0.026 / 0.023 / 0.023 (greedy C1 inside the bound by
+  0.0007), AUROC 0.86 / 0.86 / 0.86 / 0.88 (jobs `s1-cal-final-greedy` and
+  `s1-cal-final-agentic` on the final binary `f0337868…`, each printing the
+  unchanged `calibrate.py` and bound-section SHA-256s first; earlier builds
+  gave identical numbers; the bound's pre-run order is not provable from
+  the files, see the report), on
+  DeepSeek V4 Flash 0731 `01a5e5ba…` with DSpark `e14bf29f…`
+  (`unsloth/DeepSeek-V4-Flash-0731-GGUF@fbbb5b93`). The antirez
+  DSpark-support GGUF is a different layout no mapping imports.
+- **Budget built, not adopted.** `DecodingPolicy::admit` (`src/engine/decoding.{h,cc}`)
+  lets the policy verify a prefix of each unit's proposals before the
+  joined verify; `Llm::Policy` admit applies
+  `execution::ChooseWaveConfidenceBudgets` (back in `src/execution`, now
+  an exact maximum over row counts) on measured costs
+  (`execution::BudgetCostsByTotalRows`, the diagnostic
+  `LLMP_DIAGNOSTIC_CONFIDENCE_BUDGET` parsed by `execution::ParseBudgetCostTable`), else the causal
+  `min_draft_confidence` threshold. The propose-time trimming with an
+  unmeasured cost curve is removed. Measured: every-width budgets
+  multiplied verify shapes (65 → 160 plans, 22 → 66 graphs) and slowed
+  C2/C4 in a screen; the C1-only budget gave C1 decode 0.976× the default
+  in two ABBA blocks of `speed_gate.py run` (lower in all four pairs; the
+  pre-registered noise 2.6%), C2/C4 unchanged within noise; it ran on build
+  `b9c50bed…`, whose differences from the final tree touch neither arm's
+  executed path (the report lists them). Nothing adopted; defaults unchanged.
+- **Owed:** the per-request acceptance profile, two-graph draft/verify and
+  verify graphs keyed by total rows; deeper DSpark blocks (`draft_rows` 4
+  and 5 refuse to start at four slots: the fixed 4 MiB per-lane scratch,
+  `kLaneScratchBytes`).
 
 ## Owner decisions and standing rules so far
 

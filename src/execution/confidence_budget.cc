@@ -3,7 +3,12 @@
 
 #include "execution/confidence_budget.h"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -60,127 +65,172 @@ std::uint32_t AdmitDraftsByConfidence(std::span<const float> row_confidences, fl
   return admitted;
 }
 
-std::uint32_t ChooseConfidenceVerifyRows(std::span<const float> row_confidences,
-                                         std::span<const double> verify_row_costs,
-                                         std::span<const double> empirical_conditional_rates,
-                                         double empirical_weight, float min_cumulative_confidence) {
-  if (verify_row_costs.empty() || verify_row_costs[0] <= 0.0) return 0;
-  const std::size_t d_max = std::min(row_confidences.size(), verify_row_costs.size() - 1);
-  const double w_emp = std::clamp(empirical_weight, 0.0, 1.0);
-  const double min_c = std::clamp(static_cast<double>(min_cumulative_confidence), 0.0, 1.0);
-
-  std::uint32_t best_k = 0;
-  double best_utility = 1.0 / verify_row_costs[0];  // k = 0: E[0] = 1.0
-
-  double cum_c = 1.0;
-  double sum_c = 0.0;
-  for (std::size_t m = 1; m <= d_max; ++m) {
-    const std::size_t j = m - 1;
-    const float raw_c = row_confidences[j];
-    if (!std::isfinite(raw_c) || raw_c < 0.0F) break;
-    const double c_j = std::clamp(static_cast<double>(raw_c), 0.0, 1.0);
-    double s_j = c_j;
-    if (j < empirical_conditional_rates.size()) {
-      const double p_j = std::clamp(empirical_conditional_rates[j], 0.0, 1.0);
-      s_j = std::clamp((1.0 - w_emp) * c_j + w_emp * p_j, 0.0, 1.0);
-    }
-    cum_c *= s_j;
-    if (cum_c < min_c) break;
-    sum_c += cum_c;
-    const double expected_tokens = 1.0 + sum_c;
-    const double cost = verify_row_costs[m];
-    if (cost <= 0.0) continue;
-    const double utility = expected_tokens / cost;
-    if (utility > best_utility) {
-      best_utility = utility;
-      best_k = static_cast<std::uint32_t>(m);
+std::vector<std::uint32_t> ChooseWaveConfidenceBudgets(
+    std::span<const std::span<const float>> slot_confidences,
+    std::span<const double> wave_row_costs, float min_cumulative_confidence) {
+  const std::size_t slots = slot_confidences.size();
+  std::vector<std::uint32_t> budgets(slots, 0);
+  if (slots == 0 || wave_row_costs.empty() || !(wave_row_costs[0] > 0.0)) return budgets;
+  const double floor = std::clamp(static_cast<double>(min_cumulative_confidence), 0.0, 1.0);
+  // Each slot's admissible cumulative confidences, a non-increasing prefix.
+  std::vector<std::vector<double>> cumulative(slots);
+  for (std::size_t s = 0; s < slots; ++s) {
+    double p = 1.0;
+    for (const float c : slot_confidences[s]) {
+      if (!std::isfinite(c) || c < 0.0F || c > 1.0F) break;
+      p *= static_cast<double>(c);
+      if (p < floor) break;
+      cumulative[s].push_back(p);
     }
   }
-  return best_k;
-}
-
-void ConfidenceCalibration::Observe(std::span<const float> row_confidences, std::size_t accepted) {
-  ++total_observations_;
-  double cum = 1.0;
-  for (std::size_t d = 0; d < row_confidences.size(); ++d) {
-    const float raw_c = row_confidences[d];
-    if (!std::isfinite(raw_c)) break;
-    const double single_c = std::clamp(static_cast<double>(raw_c), 0.0, 1.0);
-    cum *= single_c;
-    const double y = (accepted > d) ? 1.0 : 0.0;
-    const double err = std::abs(cum - y);
-    sum_abs_error_ += err;
-    sum_squared_error_ += err * err;
-    ++total_positions_;
-
-    const auto bin_idx = std::min(static_cast<std::size_t>(cum * 10.0), kNumBins - 1);
-    bins_[bin_idx].count++;
-    bins_[bin_idx].sum_confidence += cum;
-    bins_[bin_idx].sum_accepted += y;
-
-    if (d < kMaxPositions) {
-      positions_[d].count++;
-      positions_[d].sum_cumulative_conf += cum;
-      positions_[d].sum_single_conf += single_c;
-      positions_[d].sum_accepted += y;
+  // The rows in the order they are added: the highest next cumulative of any
+  // slot (each slot's are non-increasing, so every prefix of this order is
+  // the r rows of most expected tokens under the prefix rule).
+  std::vector<std::uint32_t> next(slots, 0);
+  std::vector<std::size_t> order;
+  for (;;) {
+    std::size_t pick = slots;
+    for (std::size_t s = 0; s < slots; ++s) {
+      if (next[s] < cumulative[s].size() &&
+          (pick == slots || cumulative[s][next[s]] > cumulative[pick][next[pick]]))
+        pick = s;
+    }
+    if (pick == slots || order.size() + 1 >= wave_row_costs.size()) break;
+    order.push_back(pick);
+    ++next[pick];
+  }
+  double tokens = static_cast<double>(slots);
+  double best = tokens / wave_row_costs[0];
+  std::size_t best_rows = 0;
+  std::ranges::fill(next, 0U);
+  for (std::size_t r = 1; r <= order.size(); ++r) {
+    const std::size_t s = order[r - 1];
+    tokens += cumulative[s][next[s]++];
+    const double cost = wave_row_costs[r];
+    if (!(cost > 0.0)) continue;
+    if (tokens / cost > best) {
+      best = tokens / cost;
+      best_rows = r;
     }
   }
+  for (std::size_t r = 0; r < best_rows; ++r) ++budgets[order[r]];
+  return budgets;
 }
 
-double ConfidenceCalibration::expected_calibration_error() const {
-  if (total_positions_ == 0) return 0.0;
-  double ece = 0.0;
-  for (const auto& b : bins_) {
-    if (b.count == 0) continue;
-    const double mean_conf = b.sum_confidence / static_cast<double>(b.count);
-    const double mean_acc = b.sum_accepted / static_cast<double>(b.count);
-    ece += (static_cast<double>(b.count) / static_cast<double>(total_positions_)) *
-           std::abs(mean_conf - mean_acc);
+std::vector<double> BudgetCostsByTotalRows(
+    std::span<const std::pair<std::uint32_t, double>> points) {
+  if (points.empty()) return {};
+  std::vector<std::pair<std::uint32_t, double>> at(points.begin(), points.end());
+  for (const auto& [rows, cost] : at)
+    if (!(cost > 0.0) || !std::isfinite(cost)) return {};
+  std::ranges::sort(at);
+  for (std::size_t i = 1; i < at.size(); ++i)
+    if (at[i].first == at[i - 1].first) return {};
+  std::vector<double> costs(std::size_t{at.back().first} + 1);
+  for (std::uint32_t r = 0; r < costs.size(); ++r) {
+    if (r <= at.front().first) {
+      costs[r] = at.front().second;
+      continue;
+    }
+    const auto hi = std::ranges::lower_bound(at, r, {}, &std::pair<std::uint32_t, double>::first);
+    const auto lo = hi - 1;
+    const double t =
+        static_cast<double>(r - lo->first) / static_cast<double>(hi->first - lo->first);
+    costs[r] = lo->second + (t * (hi->second - lo->second));
   }
-  return ece;
+  return costs;
 }
 
-double ConfidenceCalibration::avg_confidence_error() const {
-  if (total_positions_ == 0) return 0.0;
-  return sum_abs_error_ / static_cast<double>(total_positions_);
-}
-
-double ConfidenceCalibration::brier_score() const {
-  if (total_positions_ == 0) return 0.0;
-  return sum_squared_error_ / static_cast<double>(total_positions_);
-}
-
-bool ConfidenceCalibration::monotonic_non_decreasing() const {
-  double prev_acc = 0.0;
-  bool first = true;
-  for (const auto& b : bins_) {
-    if (b.count == 0) continue;
-    const double acc = b.sum_accepted / static_cast<double>(b.count);
-    if (!first && acc < prev_acc - 0.05) return false;
-    prev_acc = acc;
-    first = false;
+std::expected<std::vector<std::vector<double>>, std::string> ParseBudgetCostTable(
+    std::string_view text, std::size_t max_width) {
+  std::vector<std::vector<double>> costs(max_width + 1);
+  const std::string_view all = text;
+  const auto bad = [all] {
+    return std::unexpected(
+        std::format("the confidence budget table \"{}\" is not W:R=cost,...;...", all));
+  };
+  if (text.empty() || text.back() == ';') return bad();
+  while (!text.empty()) {
+    const std::size_t end = std::min(text.find(';'), text.size());
+    const std::string_view part = text.substr(0, end);
+    text.remove_prefix(std::min(end + 1, text.size()));
+    const std::size_t colon = part.find(':');
+    std::uint32_t width = 0;
+    if (colon == std::string_view::npos || colon == 0 ||
+        std::from_chars(part.data(), part.data() + colon, width).ptr != part.data() + colon ||
+        width == 0 || width > max_width || !costs[width].empty())
+      return bad();
+    std::vector<std::pair<std::uint32_t, double>> points;
+    std::string_view rest = part.substr(colon + 1);
+    if (!rest.empty() && rest.back() == ',') return bad();
+    while (!rest.empty()) {
+      const std::size_t comma = std::min(rest.find(','), rest.size());
+      const std::string_view point = rest.substr(0, comma);
+      rest.remove_prefix(std::min(comma + 1, rest.size()));
+      const std::size_t eq = point.find('=');
+      std::uint32_t rows = 0;
+      double cost = 0;
+      if (eq == std::string_view::npos || eq == 0 || eq + 1 == point.size() ||
+          std::from_chars(point.data(), point.data() + eq, rows).ptr != point.data() + eq ||
+          std::from_chars(point.data() + eq + 1, point.data() + point.size(), cost).ptr !=
+              point.data() + point.size())
+        return bad();
+      points.emplace_back(rows, cost);
+    }
+    costs[width] = BudgetCostsByTotalRows(points);
+    if (costs[width].empty()) return bad();
   }
+  return costs;
+}
+
+std::string FormatDraftCalibrationRecord(const DraftCalibrationRecord& record) {
+  std::string out = std::format(
+      R"({{"slot":{},"wave":{},"us":{},"width":{},"pos":{},"accepted":{},"sampled":{},"c":[)",
+      record.slot, record.wave, record.micros, record.wave_width, record.position, record.accepted,
+      record.sampled ? "true" : "false");
+  for (std::size_t i = 0; i < record.confidences.size(); ++i) {
+    const float c = record.confidences[i];
+    if (i != 0) out += ',';
+    // A non-finite score is written as null (JSON has no NaN); 9 significant
+    // digits read back every F32 exactly.
+    out += std::isfinite(c) ? std::format("{:.9g}", c) : std::string("null");
+  }
+  out += "]}";
+  return out;
+}
+
+std::expected<std::unique_ptr<DraftCalibrationLog>, std::string> DraftCalibrationLog::Open(
+    const std::filesystem::path& path) {
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): POSIX open
+  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    return std::unexpected(std::format("cannot open the draft calibration log {}: {}",
+                                       path.string(), std::strerror(errno)));
+  }
+  std::FILE* file = ::fdopen(fd, "a");
+  if (file == nullptr) {
+    const int error = errno;
+    ::close(fd);
+    return std::unexpected(std::format("cannot open the draft calibration log {}: {}",
+                                       path.string(), std::strerror(error)));
+  }
+  return std::unique_ptr<DraftCalibrationLog>(new DraftCalibrationLog(file));
+}
+
+DraftCalibrationLog::~DraftCalibrationLog() {
+  if (file_ != nullptr) (void)std::fclose(file_);
+}
+
+bool DraftCalibrationLog::Write(const DraftCalibrationRecord& record) {
+  if (failed_ || file_ == nullptr) return false;
+  std::string line = FormatDraftCalibrationRecord(record);
+  line += '\n';
+  if (std::fwrite(line.data(), 1, line.size(), file_) != line.size() || std::fflush(file_) != 0) {
+    failed_ = true;
+    return false;
+  }
+  ++written_;
   return true;
-}
-
-double ConfidenceCalibration::position_mean_confidence(std::size_t pos) const {
-  if (pos >= kMaxPositions || positions_[pos].count == 0) return 0.0;
-  return positions_[pos].sum_cumulative_conf / static_cast<double>(positions_[pos].count);
-}
-
-double ConfidenceCalibration::position_acceptance_rate(std::size_t pos) const {
-  if (pos >= kMaxPositions || positions_[pos].count == 0) return 0.0;
-  return positions_[pos].sum_accepted / static_cast<double>(positions_[pos].count);
-}
-
-double ConfidenceCalibration::position_single_confidence(std::size_t pos) const {
-  if (pos >= kMaxPositions || positions_[pos].count == 0) return 0.0;
-  return positions_[pos].sum_single_conf / static_cast<double>(positions_[pos].count);
-}
-
-std::size_t ConfidenceCalibration::position_count(std::size_t pos) const {
-  if (pos >= kMaxPositions) return 0;
-  return positions_[pos].count;
 }
 
 }  // namespace llmp::execution

@@ -845,6 +845,28 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     }
   }
 
+  // The wave's admission: the policy may verify fewer of each unit's
+  // proposals (a prefix of them).
+  if (policy_.admit) {
+    std::vector<std::uint32_t> admit_slots, keep;
+    std::vector<std::size_t> admit_of;
+    for (std::size_t i = 0; i < work.size(); ++i) {
+      if (!units[i].live || units[i].proposed.empty()) continue;
+      admit_slots.push_back(work[i].slot);
+      keep.push_back(static_cast<std::uint32_t>(units[i].proposed.size()));
+      admit_of.push_back(i);
+    }
+    if (!admit_slots.empty()) policy_.admit(admit_slots, keep);
+    for (std::size_t j = 0; j < admit_of.size(); ++j) {
+      Unit& u = units[admit_of[j]];
+      if (keep[j] >= u.proposed.size()) continue;
+      const std::size_t cut = u.proposed.size() - keep[j];
+      u.proposed.resize(keep[j]);
+      if (any_history) u.history.resize(u.history.size() - cut);
+      u.full.assign(u.full.size(), false);
+    }
+  }
+
   // One verify of every slot's anchor and proposals.
   std::vector<PendingWork> pending;
   std::vector<std::vector<std::int32_t>> verified;

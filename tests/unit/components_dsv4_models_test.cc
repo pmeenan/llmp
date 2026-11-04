@@ -381,8 +381,10 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadExecutesOnRealWeightsAndMatchesRe
   // Build and execute the actual `head.linear` (markov=true, confidence=true) component
   // IR graph via `kernels::reference::Executor` and `HeadReference` on the decoded real
   // weight prefix rows (`output.weight`, `markov_w1.weight`, `markov_w2.weight`,
-  // `conf_proj.weight`), and verify `VerifyDraft`, `ConfidenceCalibration`,
-  // `AdmitDraftsByConfidence`, and `ChooseConfidenceVerifyRows` invariants:
+  // `conf_proj.weight`), and check `AdmitDraftsByConfidence`'s monotone threshold on
+  // its confidences (the head's calibration on the device, against the target's
+  // verdicts, is docs/experiments/m35-dspark-confidence-budget's and
+  // dsv4_engine_serving_gpu_test's):
   // - `target_logits` is computed strictly from `target_output_w * h_target` (never reading
   //   `conf_proj` or the drafter's confidence score).
   // - `draft_logits` and `row_confs[r]` are computed by the exact `head.linear` Markov +
@@ -532,30 +534,7 @@ TEST(ComponentsDsv4Models, DsparkConfidenceHeadExecutesOnRealWeightsAndMatchesRe
       EXPECT_LE(admitted, prev_admitted);
       prev_admitted = admitted;
     }
-
-    const std::vector<double> costs = {1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2, 2.4, 2.6};
-    std::uint32_t chosen = llmp::execution::ChooseConfidenceVerifyRows(row_confs, costs);
-    EXPECT_LE(chosen, 8U);
   }
-
-  // Verify exact ConfidenceCalibration bucket accuracy, ECE, MAE, and Brier score on a
-  // known calibrated sequence (where empirical acceptance rate matches predicted confidence).
-  llmp::execution::ConfidenceCalibration calibrated_seq;
-  for (int i = 0; i < 10; ++i) {
-    const std::array<float, 1> conf = {0.75F};
-    for (int j = 0; j < 8; ++j) {
-      calibrated_seq.Observe(conf, /*accepted=*/(j < 6) ? 1U : 0U);
-    }
-  }
-  EXPECT_EQ(calibrated_seq.total_observations(), 80U);
-  EXPECT_EQ(calibrated_seq.total_positions(), 80U);
-  EXPECT_NEAR(calibrated_seq.expected_calibration_error(), 0.0, 1e-6);
-  // MAE for p=0.75 with 6 ones (|0.75 - 1| = 0.25) and 2 zeros (|0.75 - 0| = 0.75):
-  // (6 * 0.25 + 2 * 0.75) / 8 = 3.0 / 8 = 0.375.
-  EXPECT_NEAR(calibrated_seq.avg_confidence_error(), 0.375, 1e-6);
-  // Brier score for p=0.75 with 6 ones (error 0.25^2 = 0.0625) and 2 zeros (error 0.75^2 = 0.5625):
-  // (6 * 0.0625 + 2 * 0.5625) / 8 = 1.5 / 8 = 0.1875.
-  EXPECT_NEAR(calibrated_seq.brier_score(), 0.1875, 1e-6);
 }
 
 }  // namespace

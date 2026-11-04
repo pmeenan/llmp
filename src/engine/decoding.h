@@ -217,6 +217,13 @@ struct DecodingPolicy {
                                                     std::span<const std::int32_t> verified,
                                                     std::span<const std::byte> outputs)>
       judge;
+  // The wave's admission of its drafts, after every drafter ran and before
+  // the one verify: unit i (on slots[i]) proposed keep[i] drafts, and the
+  // policy may lower keep[i]; the verify then checks the unit's anchor and
+  // its first keep[i] proposals (a prefix: a draft is admitted on what came
+  // before it only). A unit cut this way teaches no adaptive depth. Unset:
+  // every proposal is verified.
+  std::function<void(std::span<const std::uint32_t> slots, std::span<std::uint32_t> keep)> admit;
   // Alternatives: the drafter for this slot's unit (the alias policy);
   // none: the adaptive choice.
   std::function<std::optional<std::size_t>(std::uint32_t slot)> choose;

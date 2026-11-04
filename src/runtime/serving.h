@@ -1334,6 +1334,7 @@ class Llm final : public Served {
     std::uint64_t joined_causal_steps = 0, joined_causal_rows = 0;
     std::uint64_t joined_waves = 0, joined_units = 0;
     std::uint64_t speculative_units = 0, drafted = 0, accepted = 0, discarded = 0;
+    std::uint64_t budget_trimmed = 0;  // drafts the wave's admission did not verify
     std::uint64_t greedy_tokens = 0;
     std::uint64_t head_rows = 0;  // refused device choices' rows read back
   };
@@ -1347,6 +1348,17 @@ class Llm final : public Served {
   void set_min_draft_confidence(float threshold) noexcept { min_draft_confidence_ = threshold; }
   float min_draft_confidence() const noexcept { return min_draft_confidence_; }
   void set_history_copy_fallback(bool enabled) noexcept { history_copy_fallback_ = enabled; }
+  // Diagnostic (the drafter calibration screen): every judged verify's
+  // drafter confidences and accepted count go to `log`
+  // (ServingOptions::diagnostic_draft_calibration); unset, nothing is kept.
+  void set_draft_calibration_log(std::unique_ptr<execution::DraftCalibrationLog> log) noexcept {
+    draft_calibration_ = std::move(log);
+  }
+  // Confidence-budgeted verification: by wave width, a speculative wave's
+  // cost with r draft rows in all at [r] (execution::ChooseWaveConfidenceBudgets);
+  // a width without costs verifies what min_draft_confidence admits.
+  using BudgetCosts = std::array<std::vector<double>, kMaxBranches + 1>;
+  void set_confidence_budget_costs(BudgetCosts costs) { budget_costs_ = std::move(costs); }
   bool history_copy_fallback() const noexcept { return history_copy_fallback_; }
   std::vector<execution::DraftProposal> ProposeDraftsWithHistory(
       const Branch& branch, std::span<const execution::DraftProposal> learned,
@@ -1827,6 +1839,10 @@ class Llm final : public Served {
   std::array<std::vector<DraftProposalMeta>, kMaxBranches> draft_proposals_{};
   std::array<std::vector<float>, kMaxBranches> draft_confidences_{};
   std::array<execution::AcceptanceProfile, kMaxBranches> acceptance_profiles_{};
+  std::unique_ptr<execution::DraftCalibrationLog> draft_calibration_;
+  BudgetCosts budget_costs_{};
+  std::uint32_t speculative_wave_width_ = 0;  // RunSpeculative's units, for the record
+  std::uint64_t speculative_waves_ = 0;       // RunSpeculative's serial, for the record
   float min_draft_confidence_ = 0.0f;
   bool history_copy_fallback_ = false;
   // The runner reads back refused device choices' head rows (Setup's

@@ -647,6 +647,48 @@ TEST_F(DecodingTest, ACascadeOfTwoDraftersExtendsOneProposalForOneVerify) {
   EXPECT_EQ(commits_, 3U);  // each slot's first Accept, run by the next unit's first job
 }
 
+// The wave's admission (DecodingPolicy::admit) sees every unit's proposals
+// after the drafters ran and before the one verify, and may only lower
+// them: each verify checks its anchor and the admitted prefix, commits what
+// its judge keeps of it, and its rows are that many.
+TEST_F(DecodingTest, TheWaveAdmissionVerifiesAPrefixOfEachUnitsProposals) {
+  auto policy = Policy();
+  std::vector<std::uint32_t> seen_slots, seen_keep;
+  policy.admit = [&](std::span<const std::uint32_t> slots, std::span<std::uint32_t> keep) {
+    seen_slots.assign(slots.begin(), slots.end());
+    seen_keep.assign(keep.begin(), keep.end());
+    const std::array<std::uint32_t, 3> admitted = {1, 9, 0};  // 9: more than proposed
+    for (std::size_t i = 0; i < keep.size(); ++i)
+      keep[i] = std::min(keep[i], admitted.at(slots[i]));
+  };
+  auto o = Make(Cascade(), std::move(policy));
+  const std::array<std::uint32_t, 3> prompts = {40, 41, 42};
+  Prefill(prompts, &o);
+  const auto report = Unit(o, {0, 1, 2});
+  EXPECT_EQ(seen_slots, (std::vector<std::uint32_t>{0, 1, 2}));
+  EXPECT_EQ(seen_keep, (std::vector<std::uint32_t>{4, 4, 4}));
+  const std::array<std::uint32_t, 3> verified = {1, 4, 0};
+  for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
+    const auto& out = report.outcomes[slot];
+    ASSERT_FALSE(out.refusal.has_value()) << out.refusal->what;
+    const std::uint32_t v = prompts[slot];
+    // The drafters still proposed their whole depth; the verify checked the
+    // admitted prefix and every row of it agreed with the truth.
+    EXPECT_EQ(out.drafts[0].proposed + out.drafts[1].proposed, 4U);
+    ASSERT_EQ(out.proposed.size(), verified[slot]);
+    for (std::uint32_t i = 0; i < verified[slot]; ++i) EXPECT_EQ(out.proposed[i], Truth(v + 1 + i));
+    EXPECT_EQ(verify_rows_[slot].size(), verified[slot] + 1);
+    EXPECT_EQ(out.kept, verified[slot] + 1);
+    EXPECT_EQ(slots().positions(slot), v + verified[slot] + 1);
+  }
+  // The next unit continues from what each committed.
+  const auto next = Unit(o, {0, 1, 2});
+  for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
+    ASSERT_FALSE(next.outcomes[slot].refusal.has_value()) << next.outcomes[slot].refusal->what;
+    EXPECT_EQ(slots().positions(slot), prompts[slot] + 2 * (verified[slot] + 1));
+  }
+}
+
 TEST_F(DecodingTest, AUnitTheWaveFormMakesPlainDecodesARowEachAndFeedsTheTaps) {
   auto policy = Policy();
   policy.speculate = [](std::uint32_t width) { return width < kSlots; };

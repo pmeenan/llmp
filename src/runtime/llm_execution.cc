@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <format>
+#include <tuple>
 #include <utility>
 
 #include "base/check.h"
@@ -208,6 +210,7 @@ Status Llm::Setup() {
   auto plain_policy = Policy();
   plain_policy.propose = {};
   plain_policy.judge = {};
+  plain_policy.admit = {};
   plain_policy.depth = {};
   plain_policy.observe = {};
   auto plain = en::DecodingOrchestrator::Make(
@@ -338,12 +341,12 @@ std::string Llm::violations() const {
 
 std::string Llm::extra() const {
   return std::format(
-      R"({{"engine":"component","architecture":"{}","slots":{},"speculative":{},"verify_rows":{},"joined_prefill_steps":{},"joined_prefill_rows":{},"joined_causal_steps":{},"joined_causal_rows":{},"joined_waves":{},"joined_units":{},"speculative_units":{},"drafted":{},"accepted":{},"discarded":{},"greedy_tokens":{},"head_rows":{},"reads_head_rows":{},"runner":{}}})",
+      R"({{"engine":"component","architecture":"{}","slots":{},"speculative":{},"verify_rows":{},"joined_prefill_steps":{},"joined_prefill_rows":{},"joined_causal_steps":{},"joined_causal_rows":{},"joined_waves":{},"joined_units":{},"speculative_units":{},"drafted":{},"accepted":{},"discarded":{},"budget_trimmed":{},"greedy_tokens":{},"head_rows":{},"reads_head_rows":{},"runner":{}}})",
       architecture_, slots_, speculate_, verify_rows_, counts_.joined_prefill_steps,
       counts_.joined_prefill_rows, counts_.joined_causal_steps, counts_.joined_causal_rows,
       counts_.joined_waves, counts_.joined_units, counts_.speculative_units, counts_.drafted,
-      counts_.accepted, counts_.discarded, counts_.greedy_tokens, counts_.head_rows, head_rows_,
-      runner_ ? runner_->report_json() : std::string("{}"));
+      counts_.accepted, counts_.discarded, counts_.budget_trimmed, counts_.greedy_tokens,
+      counts_.head_rows, head_rows_, runner_ ? runner_->report_json() : std::string("{}"));
 }
 
 // ------------------------------------------------------------------ the LLM
@@ -525,8 +528,6 @@ std::vector<execution::DraftProposal> Llm::ProposeDraftsWithHistory(
 
 en::DecodingPolicy Llm::Policy() {
   en::DecodingPolicy policy;
-  auto confidence_calibrations =
-      std::make_shared<std::array<execution::ConfidenceCalibration, kMaxBranches>>();
   // A drafter's proposal a row: its head's most likely token (or sampled draft
   // under stochastic sampling).
   // (A drafter that returns its next features has them after its logits.)
@@ -563,43 +564,11 @@ en::DecodingPolicy Llm::Policy() {
       for (const auto token : tokens)
         if (token < 0 || std::cmp_greater_equal(token, logit_width_))
           return Error("a draft returned a token outside the target vocabulary");
+      // The drafter's per-row confidences, for the wave's admission
+      // (policy.admit) and the calibration record.
       if (readback_confs) {
         auto& slot_confs = draft_confidences_.at(slot);
-        const std::size_t prior_confs = slot_confs.size();
         slot_confs.insert(slot_confs.end(), readback_confs->begin(), readback_confs->end());
-        if (min_draft_confidence_ > 0.0f) {
-          const std::size_t by_threshold =
-              execution::AdmitDraftsByConfidence(slot_confs, min_draft_confidence_);
-          std::vector<double> verify_costs(slot_confs.size() + 1, 1.0);
-          for (std::size_t c_idx = 1; c_idx < verify_costs.size(); ++c_idx) {
-            verify_costs[c_idx] =
-                1.0 + 0.05 * static_cast<double>(c_idx) * std::max(0.0, depth_cost_ratio_ - 1.0);
-          }
-          const auto& profile = acceptance_profiles_.at(slot);
-          std::vector<double> cond_rates;
-          const double emp_weight =
-              profile.Steps(execution::ProposalSource::kLearnedDrafter) >= 8 ? 0.25 : 0.0;
-          if (emp_weight > 0.0) {
-            cond_rates.reserve(slot_confs.size());
-            for (std::size_t d = 1; d <= slot_confs.size(); ++d) {
-              cond_rates.push_back(
-                  profile.Conditional(execution::ProposalSource::kLearnedDrafter, d));
-            }
-          }
-          const std::size_t by_utility = execution::ChooseConfidenceVerifyRows(
-              slot_confs, verify_costs, cond_rates, emp_weight, min_draft_confidence_);
-          const std::size_t total_admitted = std::min(by_threshold, by_utility);
-          const std::size_t admitted =
-              total_admitted > prior_confs ? total_admitted - prior_confs : 0;
-          const bool block = drafter_specs_[drafter].shape == en::DrafterSpec::Shape::kBlock;
-          const std::size_t keep_count = block ? std::max<std::size_t>(1, admitted) : admitted;
-          if (keep_count < tokens.size()) {
-            tokens.resize(keep_count);
-            if (prior_confs + keep_count < slot_confs.size()) {
-              slot_confs.resize(prior_confs + keep_count);
-            }
-          }
-        }
       }
       auto& slot_proposals = draft_proposals_.at(slot);
       if (history_copy_fallback_ && b && tokens.size() < want) {
@@ -680,7 +649,7 @@ en::DecodingPolicy Llm::Policy() {
         .initial_logits = b ? (*b)->draft_logits_scratch_.size() : 0,
         .initial_confidences = draft_confidences_.at(slot).size(),
     };
-    std::size_t max_rows = rows;
+    const std::size_t max_rows = rows;
     std::optional<std::vector<float>> extracted_confs = std::move(readback_confs);
     if (!extracted_confs && !drafter_spec.features &&
         outputs.size() == rows * row_bytes + rows * sizeof(float)) {
@@ -691,40 +660,9 @@ en::DecodingPolicy Llm::Policy() {
     }
     if (extracted_confs) {
       auto& slot_confs = draft_confidences_.at(slot);
-      const std::size_t prior_confs = slot_confs.size();
       const std::size_t count = std::min(rows, extracted_confs->size());
       slot_confs.insert(slot_confs.end(), extracted_confs->begin(),
                         extracted_confs->begin() + static_cast<std::ptrdiff_t>(count));
-      if (min_draft_confidence_ > 0.0f) {
-        const std::size_t by_threshold =
-            execution::AdmitDraftsByConfidence(slot_confs, min_draft_confidence_);
-        std::vector<double> verify_costs(slot_confs.size() + 1, 1.0);
-        for (std::size_t c_idx = 1; c_idx < verify_costs.size(); ++c_idx) {
-          verify_costs[c_idx] =
-              1.0 + 0.05 * static_cast<double>(c_idx) * std::max(0.0, depth_cost_ratio_ - 1.0);
-        }
-        const auto& profile = acceptance_profiles_.at(slot);
-        std::vector<double> cond_rates;
-        const double emp_weight =
-            profile.Steps(execution::ProposalSource::kLearnedDrafter) >= 8 ? 0.25 : 0.0;
-        if (emp_weight > 0.0) {
-          cond_rates.reserve(slot_confs.size());
-          for (std::size_t d = 1; d <= slot_confs.size(); ++d) {
-            cond_rates.push_back(
-                profile.Conditional(execution::ProposalSource::kLearnedDrafter, d));
-          }
-        }
-        const std::size_t by_utility = execution::ChooseConfidenceVerifyRows(
-            slot_confs, verify_costs, cond_rates, emp_weight, min_draft_confidence_);
-        const std::size_t total_admitted = std::min(by_threshold, by_utility);
-        const std::size_t admitted =
-            total_admitted > prior_confs ? total_admitted - prior_confs : 0;
-        const bool block = drafter_spec.shape == en::DrafterSpec::Shape::kBlock;
-        max_rows = std::min(rows, block ? std::max<std::size_t>(1, admitted) : admitted);
-        if (prior_confs + max_rows < slot_confs.size()) {
-          slot_confs.resize(prior_confs + max_rows);
-        }
-      }
     }
     // A head's rows that are its tokens (no selected-ID map): only the
     // tokenizer's, as a bounded device argmax proposes (RE-050). A padding
@@ -832,13 +770,49 @@ en::DecodingPolicy Llm::Policy() {
     }
     return proposed;
   };
+  // The wave's admission of its drafts (confidence-budgeted verification,
+  // docs/experiments/m35-dspark-confidence-budget): with the drafter's
+  // per-row confidence of every unit's proposals, the one verify checks the
+  // prefix of each that the wave's budget chooses on this width's
+  // calibrated costs (execution::ChooseWaveConfidenceBudgets; no clock is
+  // read), or, without costs, the prefix min_draft_confidence admits. A
+  // unit with fewer confidences than proposals (history-copy fill, or a
+  // cascade beside a drafter without a confidence head) leaves the whole
+  // wave as drafted.
+  policy.admit = [this](std::span<const std::uint32_t> slots, std::span<std::uint32_t> keep) {
+    const std::size_t width = slots.size();
+    const std::vector<double>* costs = width < budget_costs_.size() && !budget_costs_[width].empty()
+                                           ? &budget_costs_[width]
+                                           : nullptr;
+    if (costs == nullptr && min_draft_confidence_ <= 0.0f) return;
+    std::vector<std::span<const float>> confs(width);
+    for (std::size_t i = 0; i < width; ++i) {
+      const auto& c = draft_confidences_.at(slots[i]);
+      if (c.size() < keep[i]) return;
+      confs[i] = std::span<const float>(c).first(keep[i]);
+    }
+    std::vector<std::uint32_t> admitted(width);
+    if (costs != nullptr) {
+      admitted = execution::ChooseWaveConfidenceBudgets(confs, *costs, min_draft_confidence_);
+    } else {
+      for (std::size_t i = 0; i < width; ++i)
+        admitted[i] = execution::AdmitDraftsByConfidence(confs[i], min_draft_confidence_);
+    }
+    for (std::size_t i = 0; i < width; ++i) {
+      keep[i] = std::min(keep[i], admitted[i]);
+      auto& c = draft_confidences_.at(slots[i]);
+      if (c.size() > keep[i]) c.resize(keep[i]);
+      auto& proposals = draft_proposals_.at(slots[i]);
+      if (proposals.size() > keep[i]) proposals.resize(keep[i]);
+      counts_.budget_trimmed += confs[i].size() - keep[i];
+    }
+  };
   // The verdict: each draft kept while the model keeps it (greedy agreement,
   // or speculative sampling seeded by its position), then the token in place
   // of the first one refused, or after the last.
   policy.judge =
-      [this, confidence_calibrations](
-          std::uint32_t slot, std::span<const std::int32_t> verified,
-          std::span<const std::byte> outputs) -> std::expected<en::Verdict, std::string> {
+      [this](std::uint32_t slot, std::span<const std::int32_t> verified,
+             std::span<const std::byte> outputs) -> std::expected<en::Verdict, std::string> {
     struct ClearDraftProposalsGuard {
       Llm& self;
       std::uint32_t slot;
@@ -849,6 +823,28 @@ en::DecodingPolicy Llm::Policy() {
     } clear_guard{*this, slot};
     auto branch = this->branch(slot);
     if (!branch) return std::unexpected(branch.error());
+    // The calibration screen's record (a diagnostic, set_draft_calibration_log):
+    // the drafter's confidences of the judged draft rows and how many the
+    // target kept. Not taught by a branch-depth verify (its rows are a tree).
+    const auto record_calibration = [&](std::size_t judged_drafts, std::size_t accepted) {
+      const auto& confs = draft_confidences_.at(slot);
+      if (!draft_calibration_ || confs.empty() || judged_drafts == 0) return;
+      const std::size_t rows = std::min(confs.size(), judged_drafts);
+      std::ignore = draft_calibration_->Write(
+          {.slot = slot,
+           .wave = speculative_waves_,
+           // The diagnostic's own clock: the screen's cost table reads it;
+           // no schedule does.
+           .micros =
+               static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                              std::chrono::steady_clock::now().time_since_epoch())
+                                              .count()),
+           .wave_width = speculative_wave_width_,
+           .position = runner_->slots().positions(slot),
+           .accepted = static_cast<std::uint32_t>(std::min(accepted, rows)),
+           .sampled = sampling(**branch),
+           .confidences = std::span<const float>(confs).first(rows)});
+    };
     if (verify_tokens_.at(slot)) {
       if (verified.empty() || outputs.size() != verified.size() * sizeof(std::int32_t))
         return Error("a verify returned inconsistent native token counts");
@@ -863,12 +859,7 @@ en::DecodingPolicy Llm::Policy() {
         const std::size_t accepted_drafts = verdict->keep > 0 ? verdict->keep - 1 : 0;
         acceptance_profiles_.at(slot).Observe(execution::ProposalSource::kLearnedDrafter,
                                               verified.size() - 1, accepted_drafts);
-        if (!draft_confidences_.at(slot).empty()) {
-          const auto confs = std::span<const float>(draft_confidences_.at(slot));
-          const std::size_t verified_drafts =
-              std::min<std::size_t>(confs.size(), verified.size() - 1);
-          confidence_calibrations->at(slot).Observe(confs.first(verified_drafts), accepted_drafts);
-        }
+        record_calibration(verified.size() - 1, accepted_drafts);
       }
       return verdict;
     }
@@ -948,12 +939,7 @@ en::DecodingPolicy Llm::Policy() {
     if (!branch_depth_ && verified.size() > 1) {
       acceptance_profiles_.at(slot).Observe(execution::ProposalSource::kLearnedDrafter,
                                             verified.size() - 1, accepted_drafts);
-      if (!draft_confidences_.at(slot).empty()) {
-        const auto confs = std::span<const float>(draft_confidences_.at(slot));
-        const std::size_t verified_drafts =
-            std::min<std::size_t>(confs.size(), verified.size() - 1);
-        confidence_calibrations->at(slot).Observe(confs.first(verified_drafts), accepted_drafts);
-      }
+      record_calibration(verified.size() - 1, accepted_drafts);
     }
     draft_proposals_.at(slot).clear();
     draft_confidences_.at(slot).clear();
@@ -1257,6 +1243,8 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
       if (active && runner != nullptr) en::SetDraftLogitsReadback(runner, false);
     }
   } draft_readback_guard{runner_ ? &*runner_ : nullptr, any_sampled};
+  speculative_wave_width_ = static_cast<std::uint32_t>(units.size());
+  ++speculative_waves_;
   const en::DecodeReport report = speculative_->Step(work);
   std::uint32_t complete = 0, committed = 0;
   for (std::size_t i = 0; i < units.size(); ++i) {
