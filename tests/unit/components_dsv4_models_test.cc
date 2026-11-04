@@ -46,6 +46,7 @@
 #include "components/component.h"
 #include "components/step.h"
 #include "dsv4_fixture.h"
+#include "execution/confidence_budget.h"
 #include "execution/sampling.h"
 #include "families/dsv4.h"
 #include "format/layout.h"
