@@ -11,9 +11,9 @@
 #include <string>
 
 #include "artifact_writer.h"
+#include "base/media.h"
 #include "chat_tokenizer.h"
 #include "expected_error.h"
-#include "model/clef_pipeline.h"
 #include "runtime/component_build.h"
 #include "runtime/memory_guard.h"
 #include "runtime/service_backend.h"
@@ -624,7 +624,11 @@ TEST_F(ComponentStartupGpu, NodeBackendGenerateImagesValidatesControlsSeedsAndEx
   ASSERT_TRUE(node.TearDown({}));
 }
 
-TEST_F(ComponentStartupGpu, NodeBackendDecideChargesClefEvaluationWorkspaceBytes) {
+// No decision, speech, transcription or video pipeline is served yet: on a
+// served LLM each route refuses with 400 before admission or any decode, an
+// unknown model is 404, nothing stays charged, and the model list advertises
+// none of them.
+TEST_F(ComponentStartupGpu, NodeBackendRefusesUnservedDecisionAndMediaRoutes) {
   ASSERT_TRUE(plan.spec);
   auto spec = sp::FromJson(*plan.spec);
   ASSERT_TRUE(spec);
@@ -664,77 +668,6 @@ TEST_F(ComponentStartupGpu, NodeBackendDecideChargesClefEvaluationWorkspaceBytes
   auto model = std::make_unique<rt::Llm>(node, entry, settings, roles, 0, factory);
   ASSERT_TRUE(model->Setup()) << Failed(model->Setup()).value_or("");
 
-  rt::Llm::ClefDecisionHead clef_head;
-  clef_head.config.hidden_size = 8;
-  clef_head.config.width = 8;
-  clef_head.config.routing_layers = 1;
-  clef_head.config.layers = 1;
-  clef_head.config.heads = 2;
-  clef_head.config.feedforward = 16;
-  clef_head.vocab_size = 261;
-  clef_head.output_embedding_table.assign(261 * 8, 0.1f);
-  clef_head.weights.hidden_norm_weight.assign(8, 1.0f);
-  clef_head.weights.hidden_norm_bias.assign(8, 0.0f);
-  clef_head.weights.memory_projection_weight.assign(8 * 8, 0.1f);
-  clef_head.weights.question_projection_weight.assign(8 * 8, 0.1f);
-  clef_head.weights.option_question_projection_weight.assign(8 * 8, 0.1f);
-  clef_head.weights.global_projection_weight.assign(8 * 8, 0.1f);
-  clef_head.weights.option_context_projection_weight.assign(8 * 8, 0.1f);
-  clef_head.weights.option_lexical_projection_weight.assign(8 * 8, 0.1f);
-  clef_head.weights.type_embedding_weight.assign(3 * 8, 0.05f);
-  clef_head.weights.evidence_layers.resize(1);
-  clef_head.weights.evidence_layers[0].query_norm_weight.assign(8, 1.0f);
-  clef_head.weights.evidence_layers[0].query_norm_bias.assign(8, 0.0f);
-  clef_head.weights.evidence_layers[0].memory_norm_weight.assign(8, 1.0f);
-  clef_head.weights.evidence_layers[0].memory_norm_bias.assign(8, 0.0f);
-  clef_head.weights.evidence_layers[0].attention_in_proj_weight.assign(24 * 8, 0.05f);
-  clef_head.weights.evidence_layers[0].attention_in_proj_bias.assign(24, 0.0f);
-  clef_head.weights.evidence_layers[0].attention_out_proj_weight.assign(8 * 8, 0.05f);
-  clef_head.weights.evidence_layers[0].attention_out_proj_bias.assign(8, 0.0f);
-  clef_head.weights.evidence_layers[0].feedforward_norm_weight.assign(8, 1.0f);
-  clef_head.weights.evidence_layers[0].feedforward_norm_bias.assign(8, 0.0f);
-  clef_head.weights.evidence_layers[0].feedforward_0_weight.assign(16 * 8, 0.05f);
-  clef_head.weights.evidence_layers[0].feedforward_0_bias.assign(16, 0.0f);
-  clef_head.weights.evidence_layers[0].feedforward_3_weight.assign(8 * 16, 0.05f);
-  clef_head.weights.evidence_layers[0].feedforward_3_bias.assign(8, 0.0f);
-  clef_head.weights.option_summary_norm_weight.assign(8, 1.0f);
-  clef_head.weights.option_summary_norm_bias.assign(8, 0.0f);
-  clef_head.weights.layers.resize(1);
-  clef_head.weights.layers[0].norm1_weight.assign(8, 1.0f);
-  clef_head.weights.layers[0].norm1_bias.assign(8, 0.0f);
-  clef_head.weights.layers[0].self_attn_in_proj_weight.assign(24 * 8, 0.05f);
-  clef_head.weights.layers[0].self_attn_in_proj_bias.assign(24, 0.0f);
-  clef_head.weights.layers[0].self_attn_out_proj_weight.assign(8 * 8, 0.05f);
-  clef_head.weights.layers[0].self_attn_out_proj_bias.assign(8, 0.0f);
-  clef_head.weights.layers[0].norm2_weight.assign(8, 1.0f);
-  clef_head.weights.layers[0].norm2_bias.assign(8, 0.0f);
-  clef_head.weights.layers[0].multihead_attn_in_proj_weight.assign(24 * 8, 0.05f);
-  clef_head.weights.layers[0].multihead_attn_in_proj_bias.assign(24, 0.0f);
-  clef_head.weights.layers[0].multihead_attn_out_proj_weight.assign(8 * 8, 0.05f);
-  clef_head.weights.layers[0].multihead_attn_out_proj_bias.assign(8, 0.0f);
-  clef_head.weights.layers[0].norm3_weight.assign(8, 1.0f);
-  clef_head.weights.layers[0].norm3_bias.assign(8, 0.0f);
-  clef_head.weights.layers[0].linear1_weight.assign(16 * 8, 0.05f);
-  clef_head.weights.layers[0].linear1_bias.assign(16, 0.0f);
-  clef_head.weights.layers[0].linear2_weight.assign(8 * 16, 0.05f);
-  clef_head.weights.layers[0].linear2_bias.assign(8, 0.0f);
-  clef_head.weights.field_norm_weight.assign(8, 1.0f);
-  clef_head.weights.field_norm_bias.assign(8, 0.0f);
-  clef_head.weights.option_norm_weight.assign(8, 1.0f);
-  clef_head.weights.option_norm_bias.assign(8, 0.0f);
-  clef_head.weights.residual_scorer_0_weight.assign(8 * 32, 0.05f);
-  clef_head.weights.residual_scorer_0_bias.assign(8, 0.0f);
-  clef_head.weights.residual_scorer_3_weight.assign(8, 0.1f);
-  clef_head.weights.residual_scorer_3_bias.assign(1, 0.0f);
-  clef_head.weights.prior_logit_scale = 0.0f;
-  clef_head.weights.joint_logit_scale = 0.0f;
-  clef_head.weights.residual_gate = 0.5f;
-  clef_head.extract_hidden_states =
-      [](std::span<const std::int32_t> tokens) -> std::expected<std::vector<float>, std::string> {
-    return std::vector<float>(tokens.size() * 8, 0.25f);
-  };
-  model->SetClefDecisionHead(std::move(clef_head));
-
   const auto fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
   node.SetHostFloor(0);
   ASSERT_TRUE(node.MapWorkspace(model->activations_needed(),
@@ -748,250 +681,66 @@ TEST_F(ComponentStartupGpu, NodeBackendDecideChargesClefEvaluationWorkspaceBytes
   rt::ServerTestAccess::resident(server) = llm_ptr;
   rt::ServerTestAccess::started(server) = true;
 
-  rt::api::SystemOneRequest req;
-  req.model = entry.name;
-  req.state = "a";
+  auto funded = std::make_shared<rt::RequestMemory>(4ULL << 20U, 4ULL << 20U);
+  rt::service_detail::NodeBackend backend(server, cfg, funded, stderr);
+  const auto refused = [&](const auto& res, int status, std::string_view code) {
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().status, status);
+    EXPECT_EQ(res.error().code, code);
+  };
+
+  rt::api::SystemOneRequest decide_req;
+  decide_req.model = entry.name;
+  decide_req.state = "a";
   rt::api::SystemOneQuestion q1;
   q1.id = "q1";
   q1.type = rt::api::SystemOneQuestionType::kNoul;
   q1.prompt = "a";
-  req.questions = {q1};
+  decide_req.questions = {q1};
 
-  // 1. Sufficient RequestMemory succeeds end-to-end
-  {
-    auto funded = std::make_shared<rt::RequestMemory>(1ULL << 20U, 1ULL << 20U);
-    rt::service_detail::NodeBackend backend(server, cfg, funded, stderr);
-    RecordingImageExchange ex;
-    auto res = backend.Decide(req, ex);
-    ASSERT_TRUE(res.has_value()) << res.error().message;
-    EXPECT_EQ(res->answers.size(), 1U);
-    EXPECT_EQ(funded->used(), 0U);
-  }
+  rt::api::AudioSpeechRequest speech_req;
+  speech_req.model = entry.name;
+  speech_req.input = "hello world";
 
-  // 2. Underfunded preparation memory is refused before Clef question/prompt encoding
-  {
-    auto underfunded_prep = std::make_shared<rt::RequestMemory>(512, 512);
-    rt::service_detail::NodeBackend backend(server, cfg, underfunded_prep, stderr);
-    RecordingImageExchange ex;
-    auto res = backend.Decide(req, ex);
-    ASSERT_FALSE(res.has_value());
-    EXPECT_EQ(res.error().status, 413);
-    EXPECT_EQ(res.error().code, "request_too_large");
-    EXPECT_NE(res.error().message.find("decision prompt preparation"), std::string::npos)
-        << res.error().message;
-    EXPECT_EQ(underfunded_prep->used(), 0U);
-  }
+  rt::api::AudioTranscriptionRequest trans_req;
+  trans_req.model = entry.name;
+  std::vector<float> test_pcm(1600, 0.1f);
+  auto wav = llmp::base::EncodeWavPcm16(test_pcm, 16000, 1);
+  ASSERT_TRUE(wav.has_value()) << wav.error();
+  trans_req.audio_bytes = std::move(*wav);
 
-  // 3. Enough for preparation + PromptTokens::Hold + hidden_bytes (~20 KiB), but less than
-  // hidden_bytes + ClefEvaluationWorkspaceBytes (~70 KiB): refused at workspace admission!
-  {
-    auto underfunded_ws = std::make_shared<rt::RequestMemory>(32768, 32768);
-    rt::service_detail::NodeBackend backend(server, cfg, underfunded_ws, stderr);
-    RecordingImageExchange ex;
-    auto res = backend.Decide(req, ex);
-    ASSERT_FALSE(res.has_value());
-    EXPECT_EQ(res.error().status, 413);
-    EXPECT_EQ(res.error().code, "request_too_large");
-    EXPECT_NE(res.error().message.find("decision hidden states and evaluation workspace"),
-              std::string::npos)
-        << res.error().message;
-    EXPECT_EQ(underfunded_ws->used(), 0U);
-  }
+  rt::api::VideoJobRequest video_req;
+  video_req.model = entry.name;
+  video_req.prompt = "sunset over ocean";
+  video_req.num_frames = 4;
+  video_req.num_inference_steps = 2;
 
-  // 4. Schema or state exceeding usable_ctx returns 400 context_length_exceeded and releases memory
-  {
-    auto funded = std::make_shared<rt::RequestMemory>(1ULL << 20U, 1ULL << 20U);
-    rt::service_detail::NodeBackend backend(server, cfg, funded, stderr);
-    RecordingImageExchange ex;
-    rt::api::SystemOneRequest long_req = req;
-    long_req.state = std::string(2048, 'a');
-    auto res = backend.Decide(long_req, ex);
-    ASSERT_FALSE(res.has_value());
-    EXPECT_EQ(res.error().status, 400);
-    EXPECT_EQ(res.error().code, "context_length_exceeded");
-    EXPECT_EQ(funded->used(), 0U);
-  }
+  RecordingImageExchange ex;
+  refused(backend.Decide(decide_req, ex), 400, "invalid_model_type");
+  refused(backend.SynthesizeSpeech(speech_req, ex), 400, "invalid_model_type");
+  refused(backend.TranscribeAudio(trans_req, ex), 400, "invalid_model_type");
+  refused(backend.GenerateVideo(video_req, ex), 400, "invalid_model_type");
+  EXPECT_EQ(ex.admit_calls, 0U);
+  EXPECT_EQ(ex.prefill_calls, 0U);
+  EXPECT_EQ(ex.decode_calls, 0U);
 
-  // 5. Large instruction (~400 tokens + ~575 system/schema tokens = ~975 of 1023 usable context)
-  //    succeeds end-to-end and releases all memory cleanly without reallocation overflow
-  {
-    auto funded = std::make_shared<rt::RequestMemory>(1ULL << 20U, 1ULL << 20U);
-    rt::service_detail::NodeBackend backend(server, cfg, funded, stderr);
-    RecordingImageExchange ex;
-    rt::api::SystemOneRequest large_instr_req = req;
-    large_instr_req.questions[0].prompt = std::string(400, 'a');
-    auto res = backend.Decide(large_instr_req, ex);
-    ASSERT_TRUE(res.has_value()) << res.error().message;
-    EXPECT_EQ(res->answers.size(), 1U);
-    EXPECT_EQ(funded->used(), 0U);
-  }
+  decide_req.model = speech_req.model = trans_req.model = video_req.model = "absent";
+  refused(backend.Decide(decide_req, ex), 404, "model_not_found");
+  refused(backend.SynthesizeSpeech(speech_req, ex), 404, "model_not_found");
+  refused(backend.TranscribeAudio(trans_req, ex), 404, "model_not_found");
+  refused(backend.GenerateVideo(video_req, ex), 404, "model_not_found");
+  EXPECT_EQ(funded->used(), 0U);
 
-  // 6. Large question ID with empty prompt/instructions accounts for all simultaneous ID copies
-  //    (spec.question_id, encoded_questions.question_id, fallback instruction, and field_hdr):
-  //    a 16 KiB ID exceeds a 32 KiB RequestMemory at preparation admission before allocation
-  {
-    auto underfunded_id = std::make_shared<rt::RequestMemory>(32768, 32768);
-    rt::service_detail::NodeBackend backend(server, cfg, underfunded_id, stderr);
-    RecordingImageExchange ex;
-    rt::api::SystemOneRequest large_id_req = req;
-    large_id_req.questions[0].id = std::string(16384, 'q');
-    large_id_req.questions[0].prompt.clear();
-    large_id_req.questions[0].instructions.reset();
-    auto res = backend.Decide(large_id_req, ex);
-    ASSERT_FALSE(res.has_value());
-    EXPECT_EQ(res.error().status, 413);
-    EXPECT_EQ(res.error().code, "request_too_large");
-    EXPECT_NE(res.error().message.find("decision prompt preparation"), std::string::npos)
-        << res.error().message;
-    EXPECT_EQ(underfunded_id->used(), 0U);
-  }
-
-  // 7. Quote/backslash-heavy kChoice options format into a single pre-reserved JSON buffer
-  //    bounded by 4 * opt.size() + 128 temporary bytes (plus 3 * opt.size() persistent bytes):
-  //    (a) a 4 KiB quote/backslash option exceeds a 32 KiB RequestMemory at preparation admission,
-  //    (b) succeeds through preparation under the 4N allowance before failing context length, and
-  //    (c) a quote/backslash-heavy option fitting within context succeeds end-to-end.
-  {
-    std::string heavy_4k;
-    heavy_4k.reserve(4096);
-    for (std::size_t i = 0; i < 2048; ++i) {
-      heavy_4k += "\"\\";
-    }
-    rt::api::SystemOneRequest heavy_opt_req = req;
-    heavy_opt_req.questions[0].type = rt::api::SystemOneQuestionType::kChoice;
-    heavy_opt_req.questions[0].options = {heavy_4k, "ok"};
-
-    auto underfunded_opt = std::make_shared<rt::RequestMemory>(32768, 32768);
-    rt::service_detail::NodeBackend backend_under(server, cfg, underfunded_opt, stderr);
-    RecordingImageExchange ex_under;
-    auto res_under = backend_under.Decide(heavy_opt_req, ex_under);
-    ASSERT_FALSE(res_under.has_value());
-    EXPECT_EQ(res_under.error().status, 413);
-    EXPECT_EQ(res_under.error().code, "request_too_large");
-    EXPECT_NE(res_under.error().message.find("decision prompt preparation"), std::string::npos)
-        << res_under.error().message;
-    EXPECT_EQ(underfunded_opt->used(), 0U);
-
-    auto funded_ctx = std::make_shared<rt::RequestMemory>(4ULL << 20U, 4ULL << 20U);
-    rt::service_detail::NodeBackend backend_ctx(server, cfg, funded_ctx, stderr);
-    RecordingImageExchange ex_ctx;
-    auto res_ctx = backend_ctx.Decide(heavy_opt_req, ex_ctx);
-    ASSERT_FALSE(res_ctx.has_value());
-    EXPECT_EQ(res_ctx.error().status, 400);
-    EXPECT_EQ(res_ctx.error().code, "context_length_exceeded");
-    EXPECT_EQ(funded_ctx->used(), 0U);
-
-    std::string heavy_short;
-    heavy_short.reserve(64);
-    for (std::size_t i = 0; i < 32; ++i) {
-      heavy_short += "\"\\";
-    }
-    rt::api::SystemOneRequest short_heavy_req = req;
-    short_heavy_req.questions[0].type = rt::api::SystemOneQuestionType::kChoice;
-    short_heavy_req.questions[0].options = {heavy_short, "plain"};
-    auto res_ok = backend_ctx.Decide(short_heavy_req, ex_ctx);
-    ASSERT_TRUE(res_ok.has_value()) << res_ok.error().message;
-    EXPECT_EQ(res_ok->answers.size(), 1U);
-    EXPECT_EQ(funded_ctx->used(), 0U);
-  }
-
-  // 8. Bound and unbound SpeechSynthesizer, AudioTranscriber (including deferred
-  //    DecodeAndWindowWav, V2-M2), and VideoGenerator callbacks on Served (V2-M4)
-  {
-    auto funded = std::make_shared<rt::RequestMemory>(4ULL << 20U, 4ULL << 20U);
-    rt::service_detail::NodeBackend backend(server, cfg, funded, stderr);
-    RecordingImageExchange ex;
-
-    rt::api::AudioSpeechRequest speech_req;
-    speech_req.model = entry.name;
-    speech_req.input = "hello world";
-
-    rt::api::AudioTranscriptionRequest trans_req;
-    trans_req.model = entry.name;
-    std::vector<float> test_pcm(1600, 0.1f);
-    auto wav = llmp::model::EncodeWavPcm16(test_pcm, 16000, 1);
-    ASSERT_TRUE(wav.has_value()) << wav.error();
-    trans_req.audio_bytes = std::move(*wav);
-    EXPECT_TRUE(trans_req.windows.empty());
-
-    rt::api::VideoJobRequest video_req;
-    video_req.model = entry.name;
-    video_req.prompt = "sunset over ocean";
-    video_req.num_frames = 4;
-    video_req.num_inference_steps = 2;
-
-    // Unbound: all three refuse with 400 invalid_model_type
-    auto unbound_speech = backend.SynthesizeSpeech(speech_req, ex);
-    ASSERT_FALSE(unbound_speech.has_value());
-    EXPECT_EQ(unbound_speech.error().status, 400);
-    EXPECT_EQ(unbound_speech.error().code, "invalid_model_type");
-
-    auto unbound_trans = backend.TranscribeAudio(trans_req, ex);
-    ASSERT_FALSE(unbound_trans.has_value());
-    EXPECT_EQ(unbound_trans.error().status, 400);
-    EXPECT_EQ(unbound_trans.error().code, "invalid_model_type");
-
-    auto unbound_video = backend.GenerateVideo(video_req, ex);
-    ASSERT_FALSE(unbound_video.has_value());
-    EXPECT_EQ(unbound_video.error().status, 400);
-    EXPECT_EQ(unbound_video.error().code, "invalid_model_type");
-
-    // Bound: exercise ActivateFor, InRequest, step callbacks, deferred WAV decode, and error paths
-    llm_ptr->SetSpeechSynthesizer(
-        [](const rt::api::AudioSpeechRequest& r, const std::function<bool()>& step)
-            -> std::expected<std::vector<std::uint8_t>, std::string> {
-          if (!step()) return std::unexpected("step cancelled");
-          if (r.input == "fail") return std::unexpected("synth failure");
-          return std::vector<std::uint8_t>{0x52, 0x49, 0x46, 0x46};
-        });
-    llm_ptr->SetAudioTranscriber(
-        [](const rt::api::AudioTranscriptionRequest& r, const std::function<bool()>& step)
-            -> std::expected<rt::api::AudioTranscriptionResult, std::string> {
-          if (!step()) return std::unexpected("step cancelled");
-          if (r.windows.empty()) return std::unexpected("expected decoded windows");
-          if (r.prompt == "fail") return std::unexpected("transcribe failure");
-          rt::api::AudioTranscriptionResult res;
-          res.text = "transcribed ok";
-          res.language = "en";
-          res.duration = r.duration_seconds;
-          return res;
-        });
-    llm_ptr->SetVideoGenerator(
-        [](const rt::api::VideoJobRequest& r, const std::function<bool()>& step)
-            -> std::expected<std::vector<std::byte>, std::string> {
-          if (!step()) return std::unexpected("step cancelled");
-          if (r.prompt == "fail") return std::unexpected("video failure");
-          return std::vector<std::byte>{std::byte{0x00}, std::byte{0x01}};
-        });
-
-    auto ok_speech = backend.SynthesizeSpeech(speech_req, ex);
-    ASSERT_TRUE(ok_speech.has_value()) << ok_speech.error().message;
-    EXPECT_EQ(ok_speech->size(), 4U);
-
-    auto ok_trans = backend.TranscribeAudio(trans_req, ex);
-    ASSERT_TRUE(ok_trans.has_value()) << ok_trans.error().message;
-    EXPECT_EQ(ok_trans->text, "transcribed ok");
-
-    auto ok_video = backend.GenerateVideo(video_req, ex);
-    ASSERT_TRUE(ok_video.has_value()) << ok_video.error().message;
-    EXPECT_EQ(ok_video->size(), 2U);
-
-    speech_req.input = "fail";
-    auto err_speech = backend.SynthesizeSpeech(speech_req, ex);
-    ASSERT_FALSE(err_speech.has_value());
-    EXPECT_EQ(err_speech.error().status, 500);
-
-    trans_req.prompt = "fail";
-    auto err_trans = backend.TranscribeAudio(trans_req, ex);
-    ASSERT_FALSE(err_trans.has_value());
-    EXPECT_EQ(err_trans.error().status, 500);
-
-    video_req.prompt = "fail";
-    auto err_video = backend.GenerateVideo(video_req, ex);
-    ASSERT_FALSE(err_video.has_value());
-    EXPECT_EQ(err_video.error().status, 500);
-    EXPECT_EQ(funded->used(), 0U);
-  }
+  cfg.models = {entry};
+  rt::service_detail::NodeBackend listing(server, cfg, funded, stderr);
+  const auto models = listing.Models();
+  ASSERT_EQ(models.size(), 1U);
+  EXPECT_TRUE(models[0].chat);
+  EXPECT_FALSE(models[0].audio);
+  EXPECT_FALSE(models[0].speech);
+  EXPECT_FALSE(models[0].transcription);
+  EXPECT_FALSE(models[0].video);
+  EXPECT_FALSE(models[0].vision);
 
   en::PagedModel* paged_model = &llm_ptr->paged();
   rt::ServerTestAccess::resident(server) = nullptr;

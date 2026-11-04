@@ -1337,7 +1337,7 @@ Recorded M3.5 progress across per-family mappings, formats, kernels, and compone
 - **Multimodal Encoders & Embedding Models ([vision report](experiments/m35-vision-towers-and-multimodal-encoders/README.md), [audio report](experiments/m35-audio-intake-and-windowing/README.md), [EmbeddingGemma report](experiments/m35-embeddinggemma2-assessment/README.md)):**
   Checkpoint inspection and reference implementations for Qwen3-VL/Omni, Gemma 4 Vision/Audio Conformer (16 kHz / 128 mels / 30 s), SigLIP, Llama 4 Tiles, Pixtral, DeepSeek N-layout, and EmbeddingGemma 2 with $2\times 2$ spatial merge, interleaved 3D M-RoPE, bidirectional span masks, and Matryoshka mean pooling; chat media intake validates headers, dimensions, and context token budgets and refuses media parts on text-only models until real multimodal vision/audio components (`C8`) are wired.
 - **Decision Models ([clef report](experiments/m35-clef-decision-head-and-execution/README.md), [Jev report](experiments/m35-jev-systemone-api/README.md)):**
-  Reference implementation for Cloudflare Clef, Clef-flash, and Clef-omni with 125M joint schema heads, TypeSafe wire confidence, and ragged multi-request batching; `NodeBackend::Decide` executes a bound `Llm::ClefDecisionHead` hook (`extract_hidden_states`) and refuses unbound LLMs with `400 / invalid_model_type` until declarative decision components (`C8`) are wired.
+  Not served. Since slice 0g `NodeBackend::Decide` refuses every model with `400 / invalid_model_type`; the joint schema head is a test oracle (`tests/support/clef_head_oracle.{h,cc}`) that matches upstream PyTorch on the three real heads (below, "Pipeline quarantine").
 - **Generative Media & Speech Pipelines ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md), [speech report](experiments/m35-speech-tts-pipelines/README.md), [routes report](experiments/m35-media-generation-routes/README.md), [MCP report](experiments/m35-mcp-media-server/README.md)):**
   End-to-end production serving for `Qwen-Image-2.1` via `NodeBackend::GenerateImages`, Stable Diffusion WebUI routes, chat image routes, and stdio MCP media server (`llmp mcp-media`); speech (`kSpeech`) and video (`kVideo`) component pipelines (`C8`) remain open and `Server::Make` refuses `kEmbedding`, `kDecision`, `kSpeech`, and `kVideo` artifacts until their real component adapters land.
 
@@ -1381,6 +1381,40 @@ Following independent cross-reviews of the M3.5 changes and the `fa0acbda` / `5b
   - the DFlash2 and LiLiCorr mappings. Their checkpoints (`model_type` `qwen3`) are refused at import. The Spike 50 and 54 text above that calls them component-correct is superseded.
 - **EAGLE-3** is a drafter-role mapping (`src/spec/mappings/drafters.cc`): stage `eagle3`, MTP draft shape, three target taps, the target's token table bound by stage, YaRN mapped, `truncate: false` and unmapped `eagle_config` keys refused. Imports without `--target` refuse, and with one they stop at the component contract (no target-written feature input is declared), so no EAGLE-3 artifact exists. Not done: the engine's multi-tap feature input for `embedding.eagle3`, a runner, an approval, and any comparison against vLLM's numerics; the MiniMax EAGLE-3 drafter (own token table) waits for a MiniMax target mapping; `truncate: false` YaRN needs an unrounded correction range in the RoPE kernels.
 - **Import honesty:** the safetensors reader keeps `model_type` and tensor names byte-true; `TensorAlias::layer_zero` carries `midlayer.*`. `attention.dense` `hidden_norm` and `embedding.eagle3` refuse without a wired token embedding.
+
+## Pipeline quarantine (slice 0g, 2026-11-03)
+
+The round-4 review (T2) found the media, decision and speech "IR graphs" to be per-family
+builders in production `llmp_model`, run on the CPU reference executor, mostly fragments of the
+models (one Gemma 4 vision layer without its 2D RoPE, pooler or clamps; a speech residual block
+that skipped the ConvTranspose upsampling and approximated `sin`; one LTX-2.5 VAE block; the
+EmbeddingGemma-2 pooling head), with golden values that had no generator. Slice 0g:
+
+- removed `clef_pipeline`, `embedding_pipeline`, `vision_encoder`, `speech_pipeline`,
+  `video_pipeline` and `audio_pipeline` from `llmp_model`, and `Llm::ClefDecisionHead` and the
+  `Served` speech, transcription and video hooks from `serving.h`; `/v1/systemone`,
+  `/v1/audio/speech`, `/v1/audio/transcriptions` and `/v1/videos` refuse every model with `400`
+  before the request is queued (`Server::OnParsed`, keyed on the model list's capabilities, which
+  no production model sets; `ServerTest.PipelineRoutesRefuseOtherModelsBeforeQueueing`) and again
+  in `NodeBackend` (`ComponentStartupGpu.NodeBackendRefusesUnservedDecisionAndMediaRoutes`);
+- deleted the fragment graphs, their test-support helpers and their "MatchesPyTorchReference"
+  tests, and the audio mel golden that had no generator; the earlier audio WAV windowing and
+  log-mel code is test support (`tests/support/audio_pipeline.{h,cc}`), unverified against HF;
+- kept the Clef `JointSchemaHead` graph, which T2 reproduced against upstream, as a test oracle
+  (`tests/support/clef_head_oracle.{h,cc}`) and committed its golden generator:
+  `tools/reference/clef_head_golden.py`, run by `tools/reference/clef_head_golden.sh` in
+  `nvcr.io/nvidia/pytorch:26.07-py3@sha256:2140e699b3beaf7f96a0081fd9c9406bc3832b435cdb60dfa2d261f7d2f34a1c`
+  (no network, archive read-only, no bytecode written), which runs upstream
+  `joint_schema_model.py` `JointSchemaHead` in float64 on each revision's real
+  `joint_head.safetensors` with exactly reproducible synthetic inputs. Its output,
+  `tests/unit/data/clef/clef_head_golden.json`, is what
+  `ClefPipelineTest.RealCheckpointMatchesUpstreamJointSchemaHead` reads, with a bound of 1e-4
+  declared before the run. Upstream's own float32 run differs from float64 by at most 3.9e-6 in
+  any logit. The inputs are synthetic and the backbone hidden states are not the engine's: this
+  checks the head's arithmetic only.
+
+No `__pycache__` or `.pyc` remains under `/mnt/llm/checkpoints/hf/Cloudflare/` (checked on spark,
+2026-11-03).
 
 ## Owner decisions and standing rules so far
 

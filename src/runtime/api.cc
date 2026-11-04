@@ -263,9 +263,6 @@ std::uint64_t RequestBytes(const AudioTranscriptionRequest& request) {
   if (request.prompt) {
     bytes += request.prompt->capacity();
   }
-  for (const auto& w : request.windows) {
-    bytes += sizeof(model::AudioWindow) + w.samples.capacity() * sizeof(float);
-  }
   bytes += request.ignored.capacity() * sizeof(std::string);
   for (const std::string& name : request.ignored) {
     bytes += name.capacity();

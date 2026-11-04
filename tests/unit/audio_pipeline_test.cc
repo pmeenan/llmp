@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "model/audio_pipeline.h"
+#include "support/audio_pipeline.h"
 
 #include <gtest/gtest.h>
 
@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace llmp::model {
+namespace llmp::test_support {
 namespace {
 
 // ============================================================================
@@ -325,75 +325,6 @@ TEST(AudioPipelineTest, Gemma4AudioMelConfigUsesHtkNaturalLogFloorAnd512Fft320Wi
   }
 }
 
-TEST(AudioPipelineTest, Gemma4AudioMelSpectrogramMatchesGoldenReferenceOnMultiToneWaveform) {
-  // Golden reference computed from google/gemma-4-E2B-it processor_config.json
-  // (Gemma4AudioFeatureExtractor: sampling_rate=16000, fft_length=512, frame_length=320,
-  // hop_length=160, feature_size=128, min_frequency=0.0, max_frequency=8000.0,
-  // mel_floor=0.001, HTK mel scale, periodic Hann window, log(mel + 1e-3)).
-  const MelConfig gemma_cfg = MelConfig::Gemma4Audio();
-  constexpr std::size_t kNumSamples = 800;  // 50 ms at 16 kHz -> 4 frames
-  std::vector<float> waveform(kNumSamples);
-  for (std::size_t i = 0; i < kNumSamples; ++i) {
-    const double t = static_cast<double>(i) / static_cast<double>(gemma_cfg.sample_rate);
-    waveform[i] = static_cast<float>(std::sin(2.0 * std::numbers::pi * 440.0 * t) +
-                                     0.5 * std::cos(2.0 * std::numbers::pi * 880.0 * t));
-  }
-
-  const auto spec = ComputeLogMelSpectrogram(waveform, gemma_cfg);
-  ASSERT_TRUE(spec.has_value()) << spec.error();
-  ASSERT_EQ(spec->size(), 4U * 128U);
-
-  static constexpr float kGoldenFrame0[128] = {
-      -6.907755F, -5.960911F, -6.514431F, -5.691401F, -6.020379F, -6.702019F, -6.747777F,
-      -5.127402F, -5.425102F, -4.473956F, -5.164772F, -6.118409F, -4.746431F, -2.446255F,
-      -3.413542F, -2.892369F, -1.866407F, -0.898042F, 1.059902F,  -0.324604F, 3.073709F,
-      6.227789F,  7.604432F,  7.794240F,  8.600934F,  8.055354F,  7.184755F,  6.160902F,
-      2.183313F,  1.202709F,  -0.223194F, -2.539319F, -2.073356F, -3.071631F, -4.052984F,
-      -3.153687F, -0.823446F, -1.654748F, 4.067229F,  6.119744F,  7.055222F,  7.204116F,
-      6.543161F,  4.823087F,  1.060893F,  -0.735681F, -2.975406F, -3.382547F, -5.114387F,
-      -4.888341F, -6.273789F, -6.114312F, -6.508500F, -6.543099F, -6.730780F, -6.785827F,
-      -6.821386F, -6.841003F, -6.870474F, -6.869268F, -6.890874F, -6.886834F, -6.898805F,
-      -6.895717F, -6.902106F, -6.901348F, -6.903308F, -6.904764F, -6.904432F, -6.905771F,
-      -6.906117F, -6.905978F, -6.906689F, -6.906865F, -6.906897F, -6.907096F, -6.907242F,
-      -6.907290F, -6.907358F, -6.907437F, -6.907491F, -6.907538F, -6.907556F, -6.907584F,
-      -6.907622F, -6.907633F, -6.907657F, -6.907668F, -6.907682F, -6.907691F, -6.907700F,
-      -6.907708F, -6.907714F, -6.907720F, -6.907725F, -6.907729F, -6.907732F, -6.907735F,
-      -6.907738F, -6.907740F, -6.907742F, -6.907744F, -6.907746F, -6.907747F, -6.907748F,
-      -6.907749F, -6.907750F, -6.907750F, -6.907751F, -6.907752F, -6.907752F, -6.907753F,
-      -6.907753F, -6.907753F, -6.907754F, -6.907754F, -6.907754F, -6.907754F, -6.907754F,
-      -6.907755F, -6.907755F, -6.907755F, -6.907755F, -6.907755F, -6.907755F, -6.907755F,
-      -6.907755F, -6.907755F,
-  };
-  for (std::size_t m = 0; m < 128; ++m) {
-    EXPECT_NEAR((*spec)[m], kGoldenFrame0[m], 2e-4F) << "frame 0 bin " << m;
-  }
-
-  // Verify 440 Hz peak neighborhood (bins 20..27) and 880 Hz peak neighborhood (bins 39..44)
-  // across all 4 frames against golden reference values.
-  static constexpr float kGolden440Bins[4][8] = {
-      {3.073709F, 6.227789F, 7.604432F, 7.794240F, 8.600934F, 8.055354F, 7.184755F, 6.160902F},
-      {3.072485F, 6.226800F, 7.605164F, 7.794614F, 8.600745F, 8.054555F, 7.184871F, 6.163749F},
-      {3.073845F, 6.227413F, 7.604170F, 7.794170F, 8.601166F, 8.055449F, 7.184586F, 6.159949F},
-      {3.072926F, 6.227353F, 7.604996F, 7.794499F, 8.600715F, 8.054805F, 7.184907F, 6.163145F},
-  };
-  static constexpr float kGolden880Bins[4][6] = {
-      {6.119744F, 7.055222F, 7.204116F, 6.543161F, 4.823087F, 1.060893F},
-      {6.120435F, 7.053162F, 7.203673F, 6.545365F, 4.823192F, 1.030442F},
-      {6.119415F, 7.055715F, 7.204298F, 6.542628F, 4.822793F, 1.068041F},
-      {6.120145F, 7.053666F, 7.203838F, 6.544821F, 4.822965F, 1.038060F},
-  };
-  for (std::size_t t = 0; t < 4; ++t) {
-    for (std::size_t j = 0; j < 8; ++j) {
-      EXPECT_NEAR((*spec)[(t * 128U) + 20U + j], kGolden440Bins[t][j], 2e-4F)
-          << "frame " << t << " bin " << (20U + j);
-    }
-    for (std::size_t j = 0; j < 6; ++j) {
-      EXPECT_NEAR((*spec)[(t * 128U) + 39U + j], kGolden880Bins[t][j], 2e-4F)
-          << "frame " << t << " bin " << (39U + j);
-    }
-  }
-}
-
 TEST(AudioPipelineTest, WhisperMelConfigAppliesCenterPadAndDynamicRangeNormalization) {
   const MelConfig whisper_cfg = MelConfig::Whisper();
   EXPECT_EQ(whisper_cfg.n_fft, 400U);
@@ -492,4 +423,4 @@ TEST(AudioPipelineTest, InspectWavHeaderValidatesBlockAlignAndClampsStreamingDat
 }
 
 }  // namespace
-}  // namespace llmp::model
+}  // namespace llmp::test_support

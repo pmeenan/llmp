@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "model/clef_pipeline.h"
+#include "support/clef_head_oracle.h"
 
 #include <algorithm>
 #include <array>
@@ -24,7 +24,7 @@
 #include "ir/verify.h"
 #include "kernels/reference/exec.h"
 
-namespace llmp::model {
+namespace llmp::test_support {
 namespace {
 
 constexpr std::string_view kSystemPrompt =
@@ -336,38 +336,6 @@ std::expected<ClefEncodedRecord, std::string> EncodeClefRecord(
       .num_images = num_images,
       .num_videos = num_videos,
   };
-}
-
-std::uint64_t ClefEvaluationWorkspaceBytes(const ClefHeadConfig& config, std::uint32_t seq_len,
-                                           const ClefEncodedRecord& record) {
-  const std::uint64_t n_seq = seq_len;
-  const std::uint64_t n_q = record.questions.size();
-  std::uint64_t n_opt = 0;
-  for (const auto& q : record.questions) {
-    n_opt += q.option_spans.size();
-  }
-  const std::uint64_t h = config.hidden_size;
-  const std::uint64_t w = config.width;
-  const std::uint64_t ff = config.feedforward;
-
-  // Persistent vectors held across EvaluateClefJointHead:
-  // seq_hidden, memory, question_vectors, option_contexts, lexical_options,
-  // routed_options, base_fields, option_summaries, norm_summaries, gv_proj,
-  // fields, final_fields.
-  const std::uint64_t persistent_floats =
-      n_seq * h + n_seq * w + n_q * h + 2 * n_opt * h + n_opt * w + 5 * n_q * w + w;
-
-  // Peak per-layer workspace across evidence routing layers and decoder layers:
-  const std::uint64_t routing_layer_floats = 5 * n_opt * w + 3 * n_seq * w + n_seq + n_opt * ff;
-  const std::uint64_t decoder_layer_floats =
-      6 * n_q * w + 2 * n_seq * w + std::max(n_q, n_seq) + n_q * ff;
-  const std::uint64_t scoring_floats = 3 * h + 6 * w + n_opt * 2;
-  const std::uint64_t peak_temp_floats =
-      std::max({routing_layer_floats, decoder_layer_floats, scoring_floats});
-
-  const std::uint64_t container_overhead = (3 * n_q + 2 * n_opt) * sizeof(std::vector<float>) +
-                                           2 * n_q * sizeof(std::vector<std::vector<float>>);
-  return (persistent_floats + peak_temp_floats) * sizeof(float) + container_overhead;
 }
 
 std::expected<ClefJointHeadGraphPlan, std::string> BuildClefJointHeadGraph(
@@ -1022,26 +990,4 @@ std::expected<ClefRecordDecision, std::string> ExecuteClefJointHeadGraph(
   return decision;
 }
 
-std::expected<std::vector<ClefRecordDecision>, std::string> ExecuteClefJointHeadGraphBatch(
-    const ClefJointHeadWeights& weights, const ClefHeadConfig& config,
-    std::span<const ClefBatchItem> batch, std::span<const float> output_embedding_table,
-    std::size_t vocab_size) {
-  std::vector<ClefRecordDecision> results;
-  results.reserve(batch.size());
-  for (std::size_t i = 0; i < batch.size(); ++i) {
-    const auto& item = batch[i];
-    if (item.record == nullptr) {
-      return std::unexpected(std::format("batch item {} has null record", i));
-    }
-    auto res =
-        ExecuteClefJointHeadGraph(weights, config, item.hidden_states, item.seq_len, item.input_ids,
-                                  *item.record, output_embedding_table, vocab_size);
-    if (!res) {
-      return std::unexpected(std::format("batch item {} evaluation failed: {}", i, res.error()));
-    }
-    results.push_back(std::move(*res));
-  }
-  return results;
-}
-
-}  // namespace llmp::model
+}  // namespace llmp::test_support

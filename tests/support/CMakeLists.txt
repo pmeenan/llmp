@@ -100,6 +100,14 @@ target_include_directories(llmp_test_artifact_writer PUBLIC "${CMAKE_CURRENT_SOU
 target_link_libraries(llmp_test_artifact_writer PUBLIC llmp_artifact llmp_format
                       PRIVATE llmp_base llmp_warnings)
 
+# The audio host preprocessing that earlier M3.5 rounds wrote, out of
+# production until it is rebuilt as native preprocessing checked against the
+# reference processor (audio_pipeline.h): its own tests and the API tests'
+# fake transcription backend.
+add_library(llmp_test_audio STATIC audio_pipeline.cc)
+target_include_directories(llmp_test_audio PUBLIC "${PROJECT_SOURCE_DIR}/tests")
+target_link_libraries(llmp_test_audio PUBLIC llmp_base PRIVATE llmp_warnings)
+
 # No production binary links the support libraries, directly or through
 # another library. Checked once every target exists.
 function(llmp_check_no_test_support)
@@ -108,7 +116,7 @@ function(llmp_check_no_test_support)
   while(pending)
     list(POP_FRONT pending target)
     # Anywhere in the item, so that a generator expression cannot hide it.
-    if(target MATCHES "(^|[^A-Za-z0-9_])llmp_(test_expected|test_main|plan_record|plan_record_sample|launch_recorder|paged_programs|paged_node|paged_runners|fake_step_source|test_artifact_writer|corpus_score|runner_kernels)([^A-Za-z0-9_]|$)")
+    if(target MATCHES "(^|[^A-Za-z0-9_])llmp_(test_expected|test_main|plan_record|plan_record_sample|launch_recorder|paged_programs|paged_node|paged_runners|fake_step_source|test_artifact_writer|test_audio|corpus_score|runner_kernels)([^A-Za-z0-9_]|$)")
       message(FATAL_ERROR "A production binary links the test support library: ${target}.")
     endif()
     if(target IN_LIST seen OR NOT TARGET "${target}")

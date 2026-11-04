@@ -19,7 +19,6 @@
 #include "base/json.h"
 #include "base/media.h"
 #include "chat/media_intake.h"
-#include "model/audio_pipeline.h"
 #include "model/image_pipeline.h"
 #include "runtime/api.h"
 
@@ -869,7 +868,7 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
         if (!decoded || decoded->empty()) {
           return Bad("reference_audio must be valid base64 or data-URI", "reference_audio");
         }
-        auto info = model::InspectWavHeader(*decoded, std::numeric_limits<std::size_t>::max(), 0.0);
+        auto info = base::InspectWavHeader(*decoded, std::numeric_limits<std::size_t>::max(), 0.0);
         if (!info) {
           return Bad(std::format("invalid reference_audio: {}", info.error()), "reference_audio");
         }
@@ -930,7 +929,7 @@ std::expected<AudioSpeechRequest, Error> ParseAudioSpeechRequest(std::string_vie
 
 std::expected<std::vector<std::uint8_t>, Error> EncodeAudioSpeechWav(
     std::span<const float> samples_24khz, std::uint32_t sample_rate) {
-  auto encoded = model::EncodeWavPcm16(samples_24khz, sample_rate, 1);
+  auto encoded = base::EncodeWavPcm16(samples_24khz, sample_rate, 1);
   if (!encoded) {
     return std::unexpected(
         Error{.status = 500,
@@ -1337,7 +1336,7 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
   }
 
   auto inspect_res =
-      model::InspectWavHeader(audio_bytes, std::numeric_limits<std::size_t>::max(), 0.0);
+      base::InspectWavHeader(audio_bytes, std::numeric_limits<std::size_t>::max(), 0.0);
   if (!inspect_res) {
     return std::unexpected(
         Error{.status = 400,
@@ -1349,44 +1348,6 @@ std::expected<AudioTranscriptionRequest, Error> ParseAudioTranscriptionRequest(
   auto wav_peak_bytes = base::EstimateWavDecodePeakBytes(*inspect_res);
   if (!wav_peak_bytes) {
     return Bad("audio WAV decode peak memory overflows", "file");
-  }
-
-  const auto in_frames = static_cast<std::size_t>(inspect_res->num_frames);
-  const double ratio = 16000.0 / static_cast<double>(inspect_res->sample_rate);
-  const auto resampled_frames = inspect_res->sample_rate == 16000
-                                    ? in_frames
-                                    : static_cast<std::size_t>(std::max<std::int64_t>(
-                                          1, std::llround(static_cast<double>(in_frames) * ratio)));
-  const std::size_t window_samples = 16000 * 30;
-  std::size_t num_windows_num = 0;
-  if (__builtin_add_overflow(resampled_frames, window_samples - 1, &num_windows_num)) {
-    return Bad("resampled audio frame count overflows", "file");
-  }
-  const std::size_t num_windows = num_windows_num / window_samples;
-  std::size_t resampled_bytes = 0;
-  std::size_t window_structs_bytes = 0;
-  std::size_t retained_window_mem = 0;
-  if (__builtin_mul_overflow(resampled_frames, sizeof(float), &resampled_bytes) ||
-      __builtin_mul_overflow(num_windows, sizeof(model::AudioWindow), &window_structs_bytes) ||
-      __builtin_add_overflow(resampled_bytes, window_structs_bytes, &retained_window_mem)) {
-    return Bad("decoded audio window memory overflows", "file");
-  }
-  std::size_t total_frames = 0;
-  std::size_t temp_samples_bytes = 0;
-  std::size_t temp_wav_mem = 0;
-  if (__builtin_add_overflow(in_frames, resampled_frames, &total_frames) ||
-      __builtin_mul_overflow(total_frames, sizeof(float), &temp_samples_bytes) ||
-      __builtin_add_overflow(temp_samples_bytes, std::size_t{64 * 1024}, &temp_wav_mem)) {
-    return Bad("decoded audio workspace memory overflows", "file");
-  }
-  temp_wav_mem = std::max<std::size_t>(temp_wav_mem, static_cast<std::size_t>(*wav_peak_bytes));
-  if (auto err = ChargeParser(memory, req_charge, retained_window_mem, "decoded audio windows")) {
-    return std::unexpected(*err);
-  }
-  MemoryCharge decode_charge;
-  if (auto err = ChargeParser(memory, decode_charge, temp_wav_mem, "decoded audio workspace",
-                              req_charge.bytes())) {
-    return std::unexpected(*err);
   }
 
   AudioTranscriptionRequest req;

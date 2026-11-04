@@ -1078,6 +1078,21 @@ void Server::OnParsed(Connection& c, Parse& parse) {
       }
     }
   }
+  // The other pipeline routes too, before the request is queued (where it
+  // would wait behind running work only to be refused) and before the
+  // decision prompt is rendered for the context check below.
+  if ((route == Route::kAudioSpeech && !model->speech) ||
+      (route == Route::kAudioTranscription && !model->transcription) ||
+      (route == Route::kSystemOne && !model->decision)) {
+    const std::string_view kind = route == Route::kAudioSpeech          ? "speech synthesis"
+                                  : route == Route::kAudioTranscription ? "audio transcription"
+                                                                        : "schema decision";
+    Error error = Refusal(400, std::format("The requested model is not a {} pipeline", kind),
+                          "invalid_model_type");
+    error.param = "model";
+    Refuse(c, error);
+    return;
+  }
   if (desc.requires_text_model && !model->vision) {
     for (const Message& m : parsed->messages) {
       if (const auto* parts = m.content.parts()) {

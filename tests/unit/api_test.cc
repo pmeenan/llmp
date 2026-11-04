@@ -52,9 +52,8 @@
 #include <vector>
 
 #include "base/json.h"
+#include "base/media.h"
 #include "config/node_config.h"
-#include "model/audio_pipeline.h"
-#include "model/clef_pipeline.h"
 #include "model/image_pipeline.h"
 #include "platform/interfaces.h"
 #include "runtime/api_server.h"
@@ -65,6 +64,7 @@
 #include "runtime/http.h"
 #include "runtime/intake_limits.h"
 #include "runtime/watchdog.h"
+#include "support/audio_pipeline.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/unicode.h"
 
@@ -2081,7 +2081,7 @@ TEST(ApiMediaRoutes, ImageEditRequestParsing) {
 TEST(ApiMediaRoutes, AudioSpeechRequestParsing) {
   // Create a minimal 24 kHz WAV clip
   std::vector<float> samples(24000, 0.0f);
-  auto wav = llmp::model::EncodeWavPcm16(samples, 24000, 1);
+  auto wav = llmp::base::EncodeWavPcm16(samples, 24000, 1);
   ASSERT_TRUE(wav.has_value()) << wav.error();
   std::string b64_wav = api::Base64Encode(*wav);
 
@@ -2105,7 +2105,7 @@ TEST(ApiMediaRoutes, AudioSpeechRequestParsing) {
   // EncodeAudioSpeechWav verification
   auto encoded_wav = api::EncodeAudioSpeechWav(samples, 24000);
   ASSERT_TRUE(encoded_wav.has_value()) << encoded_wav.error().message;
-  auto wav_info = llmp::model::InspectWavHeader(*encoded_wav, 1024 * 1024, 10.0);
+  auto wav_info = llmp::base::InspectWavHeader(*encoded_wav, 1024 * 1024, 10.0);
   ASSERT_TRUE(wav_info.has_value()) << wav_info.error();
   EXPECT_EQ(wav_info->sample_rate, 24000U);
   EXPECT_EQ(wav_info->channels, 1U);
@@ -2163,11 +2163,11 @@ TEST(ApiMediaRoutes, MediaParserMemoryRefusals) {
   // 3. Audio transcription WAV sample footprint refusal
   // 1 sec of audio at 16 kHz = 16000 frames. Window buffer footprint requires ~192 KB.
   std::vector<float> pcm16(16000, 0.0f);
-  auto wav_encoded = llmp::model::EncodeWavPcm16(pcm16, 16000, 1);
+  auto wav_encoded = llmp::base::EncodeWavPcm16(pcm16, 16000, 1);
   ASSERT_TRUE(wav_encoded.has_value());
   std::string b64_wav = api::Base64Encode(*wav_encoded);
 
-  // Enough memory for JSON working bytes + base64 payload, but not for decoded float PCM windows
+  // Not enough memory for the JSON working bytes and the base64 payload
   llmp::runtime::RequestMemory wav_limit_memory(40000, 40000);
   std::string trsc_body = std::format(R"({{"model":"whisper","file":"{}"}})", b64_wav);
   auto res_trsc = api::ParseAudioTranscriptionRequest(trsc_body, &wav_limit_memory);
@@ -2532,7 +2532,10 @@ class FakeBackend final : public api::Backend {
              .context = 100,
              .render_bytes = 0,
              .display_name = "Alpha Model",
-             .description = "A fast test model"},
+             .description = "A fast test model",
+             .audio = true,
+             .speech = true,
+             .decision = true},
             {.name = "image",
              .chat = false,
              .context = 0,
@@ -2547,11 +2550,27 @@ class FakeBackend final : public api::Backend {
              .render_bytes = 0,
              .display_name = {},
              .description = {},
+             .image = false,
+             .audio = true,
+             .transcription = true},
+            {.name = "canvas",
+             .chat = false,
+             .context = 0,
+             .render_bytes = 0,
+             .display_name = {},
+             .description = {},
              .image = false},
             {.name = "tiny",
              .chat = true,
              .context = 16,
              .render_bytes = 128,
+             .display_name = {},
+             .description = {},
+             .decision = true},
+            {.name = "plain",
+             .chat = true,
+             .context = 100,
+             .render_bytes = 0,
              .display_name = {},
              .description = {}}};
   }
@@ -2848,10 +2867,11 @@ class FakeBackend final : public api::Backend {
                                         .param = {},
                                         .code = {}});
     }
-    std::vector<llmp::model::AudioWindow> decoded_windows;
-    const std::vector<llmp::model::AudioWindow>* windows = &request.windows;
-    if (request.windows.empty() && !request.audio_bytes.empty()) {
-      auto win_res = llmp::model::DecodeAndWindowWav(request.audio_bytes, {.window_seconds = 30.0});
+    std::vector<llmp::test_support::AudioWindow> decoded_windows;
+    const std::vector<llmp::test_support::AudioWindow>* windows = &decoded_windows;
+    if (!request.audio_bytes.empty()) {
+      auto win_res =
+          llmp::test_support::DecodeAndWindowWav(request.audio_bytes, {.window_seconds = 30.0});
       if (!win_res) {
         return std::unexpected(api::Error{.status = 400,
                                           .type = "invalid_request_error",
@@ -6562,6 +6582,33 @@ TEST_F(ServerTest, ServesAudioSpeechSynthesis) {
   EXPECT_EQ(backend_.synthesize_speech_calls.load(), 1U);
 }
 
+// The pipeline routes refuse a model that is not that pipeline in OnParsed,
+// with 400, before the request is queued or the backend is called.
+TEST_F(ServerTest, PipelineRoutesRefuseOtherModelsBeforeQueueing) {
+  const std::string speech_raw = Exchange(
+      PostPath("/v1/audio/speech", R"({"model":"image","input":"Good morning","voice":"alloy"})"));
+  EXPECT_THAT(speech_raw, StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(speech_raw, HasSubstr(R"("code":"invalid_model_type")"));
+  EXPECT_EQ(backend_.synthesize_speech_calls.load(), 0U);
+
+  std::vector<float> samples(1600, 0.05f);
+  auto wav = llmp::base::EncodeWavPcm16(samples, 16000, 1);
+  ASSERT_TRUE(wav.has_value());
+  const std::string transcription_raw =
+      Exchange(PostPath("/v1/audio/transcriptions",
+                        std::format(R"({{"model":"alpha","file":"data:audio/wav;base64,{}"}})",
+                                    api::Base64Encode(*wav))));
+  EXPECT_THAT(transcription_raw, StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(transcription_raw, HasSubstr(R"("code":"invalid_model_type")"));
+  EXPECT_EQ(backend_.transcribe_audio_calls.load(), 0U);
+
+  const std::string decision_raw = Exchange(PostSystemOne(
+      R"({"model":"plain","state":"a","questions":{"q1":{"type":"noul","prompt":"check"}}})"));
+  EXPECT_THAT(decision_raw, StartsWith("HTTP/1.1 400 "));
+  EXPECT_THAT(decision_raw, HasSubstr(R"("code":"invalid_model_type")"));
+  EXPECT_EQ(backend_.decide_calls.load(), 0U);
+}
+
 TEST_F(ServerTest, VideoJobLifecycleRoutes) {
   // POST /v1/videos targeting a non-video chat model is refused immediately in OnParsed with 400.
   const std::string non_video_body =
@@ -6690,9 +6737,9 @@ TEST_F(ServerTest, StableDiffusionWebUiRoutes) {
   ASSERT_TRUE(opts_doc.has_value());
   EXPECT_EQ(In(opts_doc->root(), {"sd_model_checkpoint"}).string(), "image");
 
-  // POST /sdapi/v1/options (set checkpoint to "whisper")
+  // POST /sdapi/v1/options (set checkpoint to "canvas", a non-chat, non-audio model)
   const std::string set_opts_raw =
-      Exchange(PostPath("/sdapi/v1/options", R"({"sd_model_checkpoint":"whisper"})"));
+      Exchange(PostPath("/sdapi/v1/options", R"({"sd_model_checkpoint":"canvas"})"));
   EXPECT_THAT(set_opts_raw, StartsWith("HTTP/1.1 200 OK\r\n"));
   EXPECT_EQ(BodyOf(set_opts_raw), "{}");
 
@@ -6700,7 +6747,7 @@ TEST_F(ServerTest, StableDiffusionWebUiRoutes) {
       Exchange("GET /sdapi/v1/options HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
   auto opts2_doc = json::Parse(BodyOf(opts2_raw));
   ASSERT_TRUE(opts2_doc.has_value());
-  EXPECT_EQ(In(opts2_doc->root(), {"sd_model_checkpoint"}).string(), "whisper");
+  EXPECT_EQ(In(opts2_doc->root(), {"sd_model_checkpoint"}).string(), "canvas");
 
   // Reset checkpoint back to "image" for subsequent requests
   Exchange(PostPath("/sdapi/v1/options", R"({"sd_model_checkpoint":"image"})"));
@@ -6796,7 +6843,7 @@ TEST_F(ServerTest, ChatCompletionsImageModelNonStreamingAndStreaming) {
 TEST_F(ServerTest, AudioTranscriptionsRoutesAndWindowing) {
   // Generate 1-second 16kHz mono audio
   std::vector<float> samples_1s(16000, 0.05f);
-  auto wav_1s = llmp::model::EncodeWavPcm16(samples_1s, 16000, 1);
+  auto wav_1s = llmp::base::EncodeWavPcm16(samples_1s, 16000, 1);
   ASSERT_TRUE(wav_1s.has_value());
   std::string b64_wav_1s = api::Base64Encode(*wav_1s);
   std::string data_uri_1s = "data:audio/wav;base64," + b64_wav_1s;
@@ -6880,7 +6927,7 @@ TEST_F(ServerTest, AudioTranscriptionsRoutesAndWindowing) {
 
   // > 30-second audio: verify 30s windowing split into 2 windows (30s and 5s)
   std::vector<float> samples_35s(16000 * 35, 0.02f);
-  auto wav_35s = llmp::model::EncodeWavPcm16(samples_35s, 16000, 1);
+  auto wav_35s = llmp::base::EncodeWavPcm16(samples_35s, 16000, 1);
   ASSERT_TRUE(wav_35s.has_value());
   std::string data_uri_35s = "data:audio/wav;base64," + api::Base64Encode(*wav_35s);
   const std::string win_body = std::format(
@@ -6901,7 +6948,7 @@ TEST_F(ServerTest, AudioTranscriptionsRoutesAndWindowing) {
 TEST_F(ServerTest, MediaParserRefusalsPeakPrechargeAndVideoCancellation) {
   // 1. Multipart WAV peak precharge refuses when node budget cannot cover peak PCM + mono float
   std::vector<float> samples_1s(16000, 0.05f);
-  auto wav_1s = llmp::model::EncodeWavPcm16(samples_1s, 16000, 1);
+  auto wav_1s = llmp::base::EncodeWavPcm16(samples_1s, 16000, 1);
   ASSERT_TRUE(wav_1s.has_value());
   const std::string boundary = "----WebKitFormBoundaryPeakTest";
   std::string mp_body;
@@ -6923,13 +6970,11 @@ TEST_F(ServerTest, MediaParserRefusalsPeakPrechargeAndVideoCancellation) {
   EXPECT_EQ(mp_refused.error().code, "request_memory_busy");
   EXPECT_EQ(tight_budget.used(), 0U);
 
-  // Sufficient budget succeeds, and ParseAudioTranscriptionRequest leaves windows empty (V2-M2:
-  // DecodeAndWindowWav is deferred to NodeBackend::TranscribeAudio after model lookup).
+  // Sufficient budget succeeds; the parser inspects the header and decodes no samples.
   llmp::runtime::RequestMemory ample_budget(/*floor=*/16ULL << 20U, /*capacity=*/64ULL << 20U);
   auto mp_ok = api::ParseAudioTranscriptionRequest(
       mp_body, &ample_budget, std::format("multipart/form-data; boundary={}", boundary));
   ASSERT_TRUE(mp_ok.has_value());
-  EXPECT_TRUE(mp_ok->windows.empty());
   EXPECT_NEAR(mp_ok->duration_seconds, 1.0, 0.05);
   EXPECT_EQ(ample_budget.used(), 0U);
 
@@ -7145,66 +7190,6 @@ TEST_F(ServerTest, MediaParserRefusalsPeakPrechargeAndVideoCancellation) {
     ASSERT_FALSE(refused_sys1.has_value());
     EXPECT_EQ(refused_sys1.error().status, 413);
     EXPECT_EQ(sys1_underfunded.used(), 0U);
-  }
-
-  // 5. Large-schema Clef preparation bounds live token-buffer allocations to 2 * max_length slots
-  //    (65,536-token context with a 50,000-token instruction and a 25,000-token state)
-  {
-    constexpr std::uint32_t kMaxLength = 65536;
-    constexpr std::size_t kPrepaidTokenBytes =
-        2 * static_cast<std::size_t>(kMaxLength) * sizeof(std::int32_t);
-    std::vector<llmp::model::ClefQuestionSpec> questions(1);
-    questions[0].question_id = "q_large";
-    questions[0].type = llmp::model::ClefQuestionType::kChoice;
-    questions[0].instructions = "INSTR_50K";
-    questions[0].options = {{"opt_a", "OPT_A"}, {"opt_b", "OPT_B"}, {"opt_c", "OPT_C"}};
-
-    const std::size_t baseline_heap = ::mallinfo2().uordblks;
-    std::size_t max_heap_delta = 0;
-    std::size_t heap_delta_after_instr_released = 0;
-    bool saw_allowed_options = false;
-
-    const llmp::model::ClefTokenizeFn tokenize_fn =
-        [&](std::string_view piece) -> std::vector<std::int32_t> {
-      const std::size_t cur_before = ::mallinfo2().uordblks;
-      if (cur_before > baseline_heap) {
-        max_heap_delta = std::max(max_heap_delta, cur_before - baseline_heap);
-      }
-      if (piece == "\nALLOWED OPTIONS:\n") {
-        saw_allowed_options = true;
-        heap_delta_after_instr_released =
-            cur_before > baseline_heap ? (cur_before - baseline_heap) : 0;
-      }
-      std::size_t count = 8;
-      if (piece == "INSTR_50K") {
-        count = 50000;
-      } else if (piece == "STATE_25K") {
-        count = 25000;
-      } else if (piece.find("description") != std::string_view::npos) {
-        count = 256;
-      }
-      std::vector<std::int32_t> toks(count, 7);
-      const std::size_t cur_after = ::mallinfo2().uordblks;
-      if (cur_after > baseline_heap) {
-        max_heap_delta = std::max(max_heap_delta, cur_after - baseline_heap);
-      }
-      return toks;
-    };
-
-    auto encoded = llmp::model::EncodeClefRecord(tokenize_fn, "rec_large", "STATE_25K", questions,
-                                                 /*num_images=*/0, /*num_videos=*/0, kMaxLength);
-    ASSERT_TRUE(encoded.has_value()) << encoded.error();
-    EXPECT_EQ(encoded->input_ids.size(), kMaxLength);
-    EXPECT_EQ(encoded->input_ids.capacity(), kMaxLength);
-    EXPECT_TRUE(saw_allowed_options);
-    // By the time "\nALLOWED OPTIONS:\n" is tokenized, the 50,000-token (200 KiB) instruction
-    // vector has already been freed inside append_schema, leaving only pre-reserved schema_ids
-    // (256 KiB) + small question metadata:
-    EXPECT_LE(heap_delta_after_instr_released,
-              static_cast<std::size_t>(kMaxLength) * sizeof(std::int32_t) + 16384U);
-    // Across the entire 65,536-token encoding, peak live heap delta never exceeds the prepaid
-    // 2 * max_length token slots (512 KiB) + small metadata overhead (32 KiB):
-    EXPECT_LE(max_heap_delta, kPrepaidTokenBytes + 32768U);
   }
 }
 

@@ -21,7 +21,7 @@
 #include "base/json.h"
 #include "base/media.h"
 
-namespace llmp::model {
+namespace llmp::test_support {
 namespace {
 
 float Bf16ToF32(std::uint16_t u) noexcept {
@@ -1114,4 +1114,4 @@ std::expected<ClefJointHeadWeights, std::string> LoadClefJointHeadSafetensors(
   return weights;
 }
 
-}  // namespace llmp::model
+}  // namespace llmp::test_support

@@ -11,9 +11,9 @@
 #include <string_view>
 #include <vector>
 
-#include "model/clef_pipeline.h"
+#include "support/clef_head_oracle.h"
 
-namespace llmp::model {
+namespace llmp::test_support {
 
 // Test-only config parser and safetensors header inspector/loader for Clef's
 // JointSchemaHead checkpoints.
@@ -39,4 +39,4 @@ std::expected<std::vector<ClefRecordDecision>, std::string> EvaluateClefJointHea
     std::span<const ClefBatchItem> batch, std::span<const float> output_embedding_table,
     std::size_t vocab_size);
 
-}  // namespace llmp::model
+}  // namespace llmp::test_support

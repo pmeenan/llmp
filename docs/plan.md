@@ -1028,10 +1028,10 @@ live LLM step graph) and the remaining open M3.5 items close:
         `NodeBackend::GenerateImages`, which charges output RGBA/PNG bytes to `RequestMemory`,
         executes `ImageModel::Run` via `temp_output_dir`, and encodes the generated
         `width * height * 4` RGBA8 image to PNG while refusing edit and `n > 1` requests (`400`);
-        standalone CPU reference/config helpers for drafters, speech, video, vision, and
-        embeddings live in `tests/support/`; in production, `/v1/audio/speech`,
-        `/v1/audio/transcriptions`, `/v1/videos`, `/v1/systemone` (when no `ClefDecisionHead`
-        is bound), and multimodal chat parts (`image_url`, `input_audio`, `video_url`)
+        test-support helpers for drafters, Clef's head oracle (checked against upstream
+        PyTorch) and the earlier audio preprocessing live in `tests/support/`; in production,
+        `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/videos`, `/v1/systemone`, and
+        multimodal chat parts (`image_url`, `input_audio`, `video_url`)
         return `400` with no synthetic or stand-in output.
       - *Open:* build real declarative mappings, IR components, and generic pipeline-kind
         runners (`Server::Make` / `Server::Start` loading and runner registration for
@@ -2419,10 +2419,11 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         video decoders are chosen under D-017 and D-080, and they and the
         intake take the heavy path ([multimodal chat intake, data URI decode and context bounds](experiments/m35-multimodal-chat-intake/README.md)).
 - [ ] **Decision models over the Jev API** (D-101, the owner,
-      2026-10-02; *`NodeBackend::Decide` executes `EncodeClefRecord` + `extract_hidden_states` +
-      `ExecuteClefJointHeadGraph` when a `ClefDecisionHead` is bound and refuses unbound
-      LLMs with `400 / invalid_model_type`; automatic `Server::Start` loading of
-      `joint_head.safetensors` from `[models]` remains open under `C8`*): `POST /v1/systemone`, wire-compatible with TypeSafe's
+      2026-10-02; *not served: `NodeBackend::Decide` refuses every model with
+      `400 / invalid_model_type`; the head's IR graph is a test oracle
+      (`tests/support/clef_head_oracle.{h,cc}`) that matches upstream PyTorch on the three
+      real heads; backbone hidden states, the head component and the adapter are open
+      under `C8`*): `POST /v1/systemone`, wire-compatible with TypeSafe's
       Jev/SystemOne OpenAPI spec, which the TypeSafe SDKs, gateways and
       Workers AI's Clef share.
       - **Test models:** `Cloudflare/clef` (Qwen3.8-27B backbone) and
@@ -2673,11 +2674,14 @@ TensorFold comparisons report speed, memory and separate quality controls.
   TypeSafe SDKs complete requests unmodified. Decision requests to each model batch with each other, including requests with
   different prompt lengths and question sets; their probabilities meet
   the same bounds as solo requests. No state outlives a request.
-  *In progress (M3.5 open):* Clef, Clef-flash, and Clef-omni 125M joint schema head
-  IR graph evaluation (`BuildClefJointHeadGraph`, `ExecuteClefJointHeadGraph`, `ExecuteClefJointHeadGraphBatch`), TypeSafe wire confidence, and internal ragged
-  multi-request batching live in `src/model/clef_pipeline.{h,cc}` (with `LoadClefJointHeadSafetensors` and `EvaluateClefJointHead` in `tests/support/clef_reference.{h,cc}`, invoked when `SetClefDecisionHead` is bound in tests),
-  and `/v1/systemone` (`NodeBackend::Decide`) returns `400 / invalid_model_type` in production
-  until declarative decision components, `Server::Start` loading, and GB10 reference probability parity land (`C8`)
+  *Not started as a served pipeline (M3.5 open):* `/v1/systemone` (`NodeBackend::Decide`)
+  returns `400 / invalid_model_type` for every model. The joint schema head exists only as a
+  test oracle: its IR graph on the CPU reference executor and the record prompt encoding
+  (`tests/support/clef_head_oracle.{h,cc}`, with the safetensors loader and a scalar reference
+  in `tests/support/clef_reference.{h,cc}`) match upstream `joint_schema_model.py` in float64
+  within 1e-4 on all three real heads, with synthetic inputs
+  (`tools/reference/clef_head_golden.py`). Backbone hidden states from the engine, the head as
+  a component, batching, `Server::Make` registration and reference probability parity are open (`C8`)
   ([clef decision head](experiments/m35-clef-decision-head-and-execution/README.md),
   [Jev systemone API](experiments/m35-jev-systemone-api/README.md)).
 - **Speech:** with the same inputs, seed and sampling, Breeze's codebook

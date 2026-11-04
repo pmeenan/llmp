@@ -1,0 +1,388 @@
+{
+ "generator": "tools/reference/clef_head_golden.py",
+ "command": "tools/reference/clef_head_golden.sh",
+ "container": "nvcr.io/nvidia/pytorch:26.07-py3@sha256:2140e699b3beaf7f96a0081fd9c9406bc3832b435cdb60dfa2d261f7d2f34a1c",
+ "python": "3.12.3",
+ "torch": "2.13.0a0+9186a08b2c.nv26.07",
+ "reference": "upstream joint_schema_model.py JointSchemaHead, float64; probabilities are softmax over each question's logits",
+ "inputs": {
+  "seq_len": 16,
+  "vocab": 32,
+  "input_ids": [
+   1,
+   2,
+   3,
+   4,
+   5,
+   2,
+   3,
+   4,
+   5,
+   6,
+   7,
+   8,
+   9,
+   10,
+   11,
+   12
+  ],
+  "hash_multiplier": 2654435761,
+  "hidden": {
+   "seed": 12345,
+   "scale_log2": -3
+  },
+  "table": {
+   "seed": 67890,
+   "scale_log2": -5
+  },
+  "layout": "hidden[t * hidden_size + c] = value(t * hidden_size + c); table[v * hidden_size + c] = value(v * hidden_size + c)",
+  "questions": [
+   {
+    "question_id": "safe",
+    "type": 0,
+    "question_span": [
+     5,
+     8
+    ],
+    "option_spans": [
+     [
+      5,
+      7
+     ],
+     [
+      7,
+      8
+     ]
+    ],
+    "option_ids": [
+     "true",
+     "false"
+    ]
+   },
+   {
+    "question_id": "topic",
+    "type": 1,
+    "question_span": [
+     8,
+     12
+    ],
+    "option_spans": [
+     [
+      8,
+      9
+     ],
+     [
+      9,
+      11
+     ],
+     [
+      11,
+      12
+     ]
+    ],
+    "option_ids": [
+     "a",
+     "b",
+     "c"
+    ]
+   },
+   {
+    "question_id": "quality",
+    "type": 2,
+    "question_span": [
+     12,
+     16
+    ],
+    "option_spans": [
+     [
+      12,
+      14
+     ],
+     [
+      14,
+      16
+     ]
+    ],
+    "option_ids": [
+     "0",
+     "1"
+    ]
+   }
+  ]
+ },
+ "cases": [
+  {
+   "checkpoint": "Cloudflare/clef-flash@17f0b0ad64efb65d273590632833508766b2aae6",
+   "hidden_size": 4096,
+   "joint_head_config": {
+    "hidden_size": 4096,
+    "width": 1024,
+    "routing_layers": 2,
+    "layers": 4,
+    "heads": 16,
+    "feedforward": 4096
+   },
+   "joint_head_bytes": 243538016,
+   "joint_head_sha256": "19cdcec8c81dc9212be320fff47462ab342fbc1278be4368fb3da71241cf5ba0",
+   "joint_schema_model_sha256": "0e304cf7c6500e8bb59bef7e2afd2c6373f82596dfb3b57d1aa93c175e2dc3a3",
+   "questions": [
+    {
+     "question_id": "safe",
+     "option_ids": [
+      "true",
+      "false"
+     ],
+     "logits": [
+      0.6386635315995057,
+      1.6442076228696592
+     ],
+     "probabilities": [
+      0.26785278421067293,
+      0.732147215789327
+     ],
+     "logits_fp32": [
+      0.6386640071868896,
+      1.6442070007324219
+     ],
+     "probabilities_fp32": [
+      0.26785299948294583,
+      0.7321470005170542
+     ]
+    },
+    {
+     "question_id": "topic",
+     "option_ids": [
+      "a",
+      "b",
+      "c"
+     ],
+     "logits": [
+      -8.89251837704842,
+      -5.345440862616306,
+      0.6195038413069315
+     ],
+     "probabilities": [
+      7.376251512321216e-05,
+      0.0025604241103077572,
+      0.997365813374569
+     ],
+     "logits_fp32": [
+      -8.892516136169434,
+      -5.345440864562988,
+      0.6195037961006165
+     ],
+     "probabilities_fp32": [
+      7.376268373019794e-05,
+      0.0025604242203554088,
+      0.9973658130959143
+     ]
+    },
+    {
+     "question_id": "quality",
+     "option_ids": [
+      "0",
+      "1"
+     ],
+     "logits": [
+      -3.377390620046299,
+      -0.7049589469042328
+     ],
+     "probabilities": [
+      0.06461983258759624,
+      0.9353801674124037
+     ],
+     "logits_fp32": [
+      -3.3773915767669678,
+      -0.7049589157104492
+     ],
+     "probabilities_fp32": [
+      0.06461977287401226,
+      0.9353802271259877
+     ]
+    }
+   ]
+  },
+  {
+   "checkpoint": "Cloudflare/clef@2f3de3dd85f379784083b0814d997ab627200f0c",
+   "hidden_size": 5120,
+   "joint_head_config": {
+    "hidden_size": 5120,
+    "width": 1024,
+    "routing_layers": 2,
+    "layers": 4,
+    "heads": 16,
+    "feedforward": 4096
+   },
+   "joint_head_bytes": 256125024,
+   "joint_head_sha256": "a010ac04f078e699988e4049cbea5e62c962393f59fec366640b64e8d69a4953",
+   "joint_schema_model_sha256": "0e304cf7c6500e8bb59bef7e2afd2c6373f82596dfb3b57d1aa93c175e2dc3a3",
+   "questions": [
+    {
+     "question_id": "safe",
+     "option_ids": [
+      "true",
+      "false"
+     ],
+     "logits": [
+      5.72479384473206,
+      -2.15120787157072
+     ],
+     "probabilities": [
+      0.9996203957869311,
+      0.0003796042130689207
+     ],
+     "logits_fp32": [
+      5.724796772003174,
+      -2.1512091159820557
+     ],
+     "probabilities_fp32": [
+      0.9996203973699148,
+      0.0003796026300851235
+     ]
+    },
+    {
+     "question_id": "topic",
+     "option_ids": [
+      "a",
+      "b",
+      "c"
+     ],
+     "logits": [
+      -2.1299897514539765,
+      6.048532337652327,
+      -2.2055938403666917
+     ],
+     "probabilities": [
+      0.00028046468473075134,
+      0.9994594931669011,
+      0.0002600421483681877
+     ],
+     "logits_fp32": [
+      -2.1299898624420166,
+      6.048534393310547,
+      -2.205594301223755
+     ],
+     "probabilities_fp32": [
+      0.0002804640774176137,
+      0.9994594944282852,
+      0.00026004149429716025
+     ]
+    },
+    {
+     "question_id": "quality",
+     "option_ids": [
+      "0",
+      "1"
+     ],
+     "logits": [
+      6.3200306335041905,
+      5.878564471411477
+     ],
+     "probabilities": [
+      0.6086083323183944,
+      0.3913916676816055
+     ],
+     "logits_fp32": [
+      6.320034503936768,
+      5.878568172454834
+     ],
+     "probabilities_fp32": [
+      0.6086083726676224,
+      0.3913916273323775
+     ]
+    }
+   ]
+  },
+  {
+   "checkpoint": "Cloudflare/clef-omni@0db1cd2607d76a7bdb2a382f659e7b313079f84b",
+   "hidden_size": 2048,
+   "joint_head_config": {
+    "hidden_size": 2048,
+    "width": 1024,
+    "routing_layers": 2,
+    "layers": 4,
+    "heads": 16,
+    "feedforward": 4096
+   },
+   "joint_head_bytes": 218364000,
+   "joint_head_sha256": "d5ee8d7e75c9a503edce94400dda9074fc0f2f4d62729012bf0a827df947ba9c",
+   "joint_schema_model_sha256": "21d05ebb8cbea26a26af65eca3d16cf4b69bf80a320e2d5b203e86f0d632a670",
+   "questions": [
+    {
+     "question_id": "safe",
+     "option_ids": [
+      "true",
+      "false"
+     ],
+     "logits": [
+      -1.835446651114124,
+      3.268298732252096
+     ],
+     "probabilities": [
+      0.00603728442960797,
+      0.993962715570392
+     ],
+     "logits_fp32": [
+      -1.835447072982788,
+      3.268298625946045
+     ],
+     "probabilities_fp32": [
+      0.006037282535968899,
+      0.9939627174640312
+     ]
+    },
+    {
+     "question_id": "topic",
+     "option_ids": [
+      "a",
+      "b",
+      "c"
+     ],
+     "logits": [
+      -4.018443489817126,
+      -2.915654282204275,
+      1.3674618509732737
+     ],
+     "probabilities": [
+      0.004498016531868086,
+      0.013550531024058055,
+      0.981951452444074
+     ],
+     "logits_fp32": [
+      -4.018443584442139,
+      -2.915654420852661,
+      1.3674607276916504
+     ],
+     "probabilities_fp32": [
+      0.0044980210779589445,
+      0.01355054412287505,
+      0.9819514347991659
+     ]
+    },
+    {
+     "question_id": "quality",
+     "option_ids": [
+      "0",
+      "1"
+     ],
+     "logits": [
+      -4.942836173322974,
+      4.919834038867606
+     ],
+     "probabilities": [
+      5.208037842187984e-05,
+      0.9999479196215781
+     ],
+     "logits_fp32": [
+      -4.942837715148926,
+      4.919833660125732
+     ],
+     "probabilities_fp32": [
+      5.20803178512108e-05,
+      0.9999479196821487
+     ]
+    }
+   ]
+  }
+ ]
+}

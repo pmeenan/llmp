@@ -539,6 +539,19 @@ The entries below record each change; the record of the milestone is
 
 ### Changed
 
+- The media, decision and speech pipelines' per-family graph builders are out of production
+  (`src/model/`, `src/runtime/{serving.h,service_backend.cc}`, `tests/support/`,
+  `tests/unit/`, `tools/reference/`): `llmp_model` no longer holds the Clef head, EmbeddingGemma
+  head, Gemma 4 vision layer, speech residual block, LTX-2.5 VAE block or audio preprocessing,
+  and `Llm::ClefDecisionHead` and the `Served` speech, transcription and video hooks are gone.
+  `/v1/systemone`, `/v1/audio/speech`, `/v1/audio/transcriptions` and `/v1/videos` refuse every
+  model with `400` (`404` for an unknown one) before admission, and the model list advertises none
+  of them. The fragment graphs and their unprovenanced "PyTorch reference" tests are deleted; the
+  Clef head graph survives as a test oracle (`tests/support/clef_head_oracle.{h,cc}`) whose
+  real-checkpoint test reads upstream `JointSchemaHead` float64 outputs from
+  `tests/unit/data/clef/clef_head_golden.json`, written by `tools/reference/clef_head_golden.py`
+  in the pinned PyTorch container; the audio WAV windowing and log-mel code is test support.
+
 - Fused inference memoization belongs to each paid compilation, with lazy
   byte-bounded LRU eviction and live/peak statistics. Thread-local state retains
   only its routing pointer; no cache survives compilation. Matched Qwen3.8 and

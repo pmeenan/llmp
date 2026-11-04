@@ -148,9 +148,9 @@ are recorded separately as they complete.
 | [Frontier Models (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)](#frontier-architectures-gpt-oss-mimo-2-llama-4-scout-muse-glimmer) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, MXFP4, safetensors, and EXL3 | import-only (swiglu_oai, separate output gate, expert/router bias) |
 | [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Importer & Decode Kernel Only (M3.5; reference comparison open) | import-only (4-bit/8-bit groupwise affine & symmetric, static `g_idx`) |
 | [Drafter Pipeline Families](#drafter-pipeline-families) (`EAGLE-3`, `DFlash2`, `LiLiCorr`, MTP, Assistants) | drafter | EAGLE-3 drafter mapping (`src/spec/mappings/drafters.{h,cc}`) that composes onto a gpt-oss target, but every import still refuses (YaRN `truncate: false`; no joined-tap feature input); DFlash2 and LiLiCorr refused (math not implemented); no reference comparison or serving yet | not qualified |
-| [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) (`EmbeddingGemma-2`) | encoder / composition | IR stage graphs (`src/model/vision_encoder.{h,cc}`, `src/model/embedding_pipeline.{h,cc}`) + test-support helpers (`tests/support/`); not reachable from production serving (`C8` open) | component-correct ($2\times 2$ spatial merge, Gemma 4 vision layer+adapter IR, EmbeddingGemma-2 pooling+projection IR; serving open) |
-| [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (`Clef`, `Clef-flash`, `Clef-omni`) | decision target | IR `JointSchemaHead` graph (`src/model/clef_pipeline.{h,cc}`) bound in tests via `SetClefDecisionHead`; `Server::Make` registration open (`C8` open) | component-correct (125M joint schema head IR graph, ragged multi-request batching; production runner registration open) |
-| [Media Generation & Speech Models](#media-generation-and-speech-models) (`Ming-Image`, `MiniMax-H3`, `LTX-2.5`, `Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`) | generation / speech / MCP | IR stage graphs (`src/model/speech_pipeline.{h,cc}`, `src/model/video_pipeline.{h,cc}`) + test-support helpers (`tests/support/`); not reachable from production serving (`C8` open) | component-correct (SnakeBeta ResBlock IR, LTX-2.5 VAE stage IR, MCP stdio; end-to-end serving open) |
+| [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) (`EmbeddingGemma-2`) | encoder / composition | Not implemented: no encoder component or mapping; chat media parts refuse with `400` (`C8` open) | none (the earlier fragment graphs were removed in slice 0g) |
+| [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (`Clef`, `Clef-flash`, `Clef-omni`) | decision target | Not served: `/v1/systemone` refuses with `400`; the `JointSchemaHead` IR graph is a test oracle (`tests/support/clef_head_oracle.{h,cc}`) on the CPU reference executor (`C8` open) | head oracle only: matches upstream PyTorch `JointSchemaHead` on the three real heads (`tools/reference/clef_head_golden.py`); no backbone hidden states, no component, no serving |
+| [Media Generation & Speech Models](#media-generation-and-speech-models) (`Ming-Image`, `MiniMax-H3`, `LTX-2.5`, `Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`) | generation / speech / MCP | Not implemented: `/v1/audio/speech`, `/v1/audio/transcriptions` and `/v1/videos` refuse with `400` (`C8` open) | none (the earlier fragment graphs were removed in slice 0g) |
 | [Qwen2.5-0.5B-Instruct FP16](#m2-fixtures) | target | Served (M3.5, on the shared engine) | paged-correct |
 | [Qwen2.5-0.5B-Instruct EXL3](#m2-fixtures) 4.0 and 4.5 bpw | target | Served (M3.5, on the shared engine) | paged-correct |
 
@@ -185,20 +185,17 @@ normalization in `src/import/`, and isolated component execution / GGML lowering
 verified in unit tests (`components_catalog_gpu_test.cc`,
 `m35_format_and_kernel_qualification_test.cc`), while the media/decision/drafter/embedding
 breadth families (`EAGLE-3`, `DFlash2`, `LiLiCorr`, `Clef`, `MiniMax-H3`, `LTX-2.5`,
-`Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`, `EmbeddingGemma-2`) have IR stage/head graph builders in `src/model/` (`clef_pipeline`, `embedding_pipeline`, `vision_encoder`, `speech_pipeline`, `video_pipeline`), an EAGLE-3 drafter mapping in `src/spec/mappings/drafters.{h,cc}` (DFlash2 and LiLiCorr are refused: their math is not implemented; the drafter helpers in `tests/support/drafter_pipeline.*` are config and header inspection and plain CPU helpers, with no PyTorch golden), and test-support config/reference helpers in `tests/support/` that are verified against PyTorch golden outputs on the real checkpoints in unit tests, but are not yet registered as end-to-end production runners in `Server::Make` (`C8` open):
+`Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`, `EmbeddingGemma-2`) have no production code: their routes refuse with `400`, and `Server::Make` registers no runner for them (`C8` open). An EAGLE-3 drafter mapping lives in `src/spec/mappings/drafters.{h,cc}` (DFlash2 and LiLiCorr are refused: their math is not implemented; the drafter helpers in `tests/support/drafter_pipeline.*` are config and header inspection and plain CPU helpers, with no PyTorch golden); the Clef head survives only as a test oracle checked against upstream PyTorch (`tests/support/clef_head_oracle.{h,cc}`):
 
 - **Image generation (`/v1/images/*`, `/sdapi/v1/*`, chat image routes):** `NodeBackend::GenerateImages`
   executes `ImageModel::Run` (`Qwen-Image-2.1`) end-to-end (`n = 1`, non-edit) via `temp_output_dir` and
   encodes the generated `width * height * 4` RGBA8 image buffer to PNG; `/v1/images/edits`, `/sdapi/v1/img2img`, and `n > 1` are explicitly refused (`400`) until edit/batch diffusion execution is wired.
-- **Decision models (`/v1/systemone`):** `NodeBackend::Decide` executes
-  `model::EncodeClefRecord`, `extract_hidden_states`, and `model::ExecuteClefJointHeadGraph` only when a
-  `Llm::ClefDecisionHead` is explicitly bound in tests, and refuses ordinary LLMs or models without a
-  bound decision head (`400 / invalid_model_type`) in production; `Server::Make` does not register
-  `kDecision` runners (`C8` open).
+- **Decision models (`/v1/systemone`):** `NodeBackend::Decide` refuses every model with
+  `400 / invalid_model_type` (`404` for an unknown model) before admission; `Server::Make` does not
+  register `kDecision` runners (`C8` open).
 - **Speech, transcription, and video routes (`/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/videos`):**
-  `NodeBackend` executes bound `Served` pipeline callbacks (`Served::speech_synthesizer()`,
-  `Served::audio_transcriber()`, `Served::video_generator()`) and refuses models without a bound pipeline
-  (`400 / invalid_model_type`); `Server::Make` registers only `PipelineKind::kLlm`
+  `NodeBackend` refuses every model with `400 / invalid_model_type` (`404` for an unknown model)
+  before admission or any audio decode (slice 0g removed the test-only `Served` callback hooks); `Server::Make` registers only `PipelineKind::kLlm`
   and `PipelineKind::kImage`, never `kSpeech`, `kVideo`, `kDecision`, or `kEmbedding` (`C8` open).
 - **Multimodal chat intake (`/v1/chat/completions`):** `InspectAndValidateChatMedia`
   validates inline image, audio, and video headers, dimensions, and context token
@@ -1539,9 +1536,12 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   carrier at 16 kHz / 128 mels / 30 s windows, `/v1/audio/transcriptions`), `SigLIP`,
   `Llama 4 Tiles`, `Pixtral`, `DeepSeek V4 Vision-Exp` (N-layout), `Qwen3-Omni`, and
   `EmbeddingGemma-2` (`google/embeddinggemma-2`).
-- **Status (`IR stage graphs + test-support helpers; not reachable from production serving (C8 open)`):**
-  IR stage/head graph builders (`ExecuteGemma4VisionLayerAndAdapterGraph` in `src/model/vision_encoder.{h,cc}` and `ExecuteEmbeddingGemma2HeadGraph` in `src/model/embedding_pipeline.{h,cc}`) verified against PyTorch golden outputs on the real checkpoints alongside standalone grid calculators, patch extraction, and reference helpers in `tests/support/`,
-  with chat media header/budget intake wired on `/v1/chat/completions` while chat media parts
+- **Status (`not implemented; C8 open`):** no encoder or embedding component, mapping or runner
+  exists. Slice 0g removed the earlier fragment graphs (one Gemma 4 vision layer without its 2D RoPE
+  or pooler, and the EmbeddingGemma-2 pooling head), whose expected values had no generator. The
+  earlier rounds' audio host preprocessing (WAV windowing, log-mel) is test support
+  (`tests/support/audio_pipeline.{h,cc}`) and is not checked against HF's feature extractor.
+  Chat media header/budget intake is wired on `/v1/chat/completions` while chat media parts
   (`image_url`, `input_audio`, `video_url`) are refused with `400` until full vision/audio encoder
   stages and live embedding injection are wired under `C8`
   ([vision report](experiments/m35-vision-towers-and-multimodal-encoders/README.md),
@@ -1551,11 +1551,17 @@ policy recorded. No broad speed parity claim follows from the batching gain.
 ## Decision Models over Jev /v1/systemone
 
 - **Models:** `Cloudflare/clef`, `Cloudflare/clef-flash`, `Cloudflare/clef-omni`.
-- **Status (`IR JointSchemaHead graph (src/model/clef_pipeline.{h,cc}) bound in tests via SetClefDecisionHead; Server::Make registration open (C8 open)`):**
-  Prompt/span encoding (`EncodeClefRecord`), IR `JointSchemaHead` graph evaluation (`BuildClefJointHeadGraph`, `ExecuteClefJointHeadGraph`, `ExecuteClefJointHeadGraphBatch`), and ragged multi-request
-  batching live in `src/model/clef_pipeline.{h,cc}` (verified against PyTorch `joint_schema_model.py` golden outputs on all three real checkpoints and invoked when `SetClefDecisionHead` is bound in tests); `/v1/systemone` (`NodeBackend::Decide`) refuses
-  requests with `400 / invalid_model_type` in production (`Server::Make` does not register `kDecision`
-  runners; `C8` open)
+- **Status (`not served; head oracle verified against upstream; C8 open`):**
+  `/v1/systemone` (`NodeBackend::Decide`) refuses every model with `400 / invalid_model_type`, and
+  `Server::Make` registers no `kDecision` runner. The `JointSchemaHead` IR graph and the record
+  prompt encoding (`EncodeClefRecord`) are test support (`tests/support/clef_head_oracle.{h,cc}`),
+  run on the CPU reference executor. On the real `joint_head.safetensors` of all three revisions,
+  with synthetic exactly reproducible inputs, the oracle and the scalar reference match upstream
+  `joint_schema_model.py` `JointSchemaHead` in float64 within the declared 1e-4
+  (`ClefPipelineTest.RealCheckpointMatchesUpstreamJointSchemaHead`; expected values from
+  `tools/reference/clef_head_golden.py` in `nvcr.io/nvidia/pytorch:26.07-py3`,
+  `tests/unit/data/clef/clef_head_golden.json`). Backbone hidden states from the engine, the head as
+  a component and the decision adapter are open
   ([clef report](experiments/m35-clef-decision-head-and-execution/README.md),
   [Jev API report](experiments/m35-jev-systemone-api/README.md)).
 
@@ -1572,19 +1578,18 @@ policy recorded. No broad speed parity claim follows from the batching gain.
     ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
     [WebUI report](experiments/m35-sd-webui-transcriptions-and-chat-images/README.md)).
   - `MiniMax-H3` & `LTX-2.5` (`IR stage graph + test-support helpers; not reachable from production serving (C8 open)`):
-    IR video VAE stage graph (`BuildLtx25VideoVaeStageGraph`, `ExecuteLtx25VideoVaeStageGraph` in `src/model/video_pipeline.{h,cc}` verified against PyTorch golden outputs on `Lightricks/LTX-2.5`), standalone spatio-temporal grid calculator (`tests/support/`), and `/v1/videos`
-    async job lifecycle (`VideoJobStore` with `RequestMemory` MP4 accounting and cancellation on `DELETE`);
-    `NodeBackend::GenerateVideo` executes bound `Served::video_generator()` callbacks and refuses
-    unbound models with `400` (`Server::Make` does not register `kVideo` runners; `C8` open)
+    no video component, mapping or runner exists (slice 0g removed the one-block LTX-2.5 VAE graph
+    and the test-support helpers, which had no reference generator). The `/v1/videos` async job
+    lifecycle (`VideoJobStore` with `RequestMemory` MP4 accounting and cancellation on `DELETE`) is
+    wired; `NodeBackend::GenerateVideo` refuses every model with `400` (`Server::Make` does not register `kVideo` runners; `C8` open)
     ([diffusion report](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md),
     [routes report](experiments/m35-media-generation-routes/README.md)).
   - Text-to-Speech & Transcriptions (`Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`: `IR stage graph + test-support helpers; not reachable from production serving (C8 open)`):
-    IR SnakeBeta residual block graph (`BuildSpeechTokenizerResBlockGraph`, `ExecuteSpeechTokenizerResBlockGraph` in `src/model/speech_pipeline.{h,cc}` verified against PyTorch golden outputs on `Qwen3-TTS-Tokenizer-12Hz` and `Breeze-TTS-2`), `Kokoro-82M` (test-support English phoneme rule table (not misaki) + safe PyTorch
-    zip/pickle reader), `Qwen3-TTS-12Hz` (`/v1/audio/speech` with 1-frame priority chunk schedule
-    and speaker cache), and `/v1/audio/transcriptions` have standalone helpers in `tests/support/`
-    and HTTP routes; `NodeBackend::SynthesizeSpeech` and `TranscribeAudio` execute bound
-    `Served::speech_synthesizer()` and `Served::audio_transcriber()` callbacks and refuse unbound
-    models with `400` (`Server::Make` does not register `kSpeech` runners; `C8` open)
+    no speech component, mapping or runner exists. Slice 0g removed the residual-block graph (it
+    skipped the ConvTranspose upsampling and approximated `sin`), the Kokoro rule-table G2P and the
+    other test-support helpers, none of which had a reference generator. The `/v1/audio/speech` and
+    `/v1/audio/transcriptions` HTTP routes parse and bound their inputs;
+    `NodeBackend::SynthesizeSpeech` and `TranscribeAudio` refuse every model with `400` (`Server::Make` does not register `kSpeech` runners; `C8` open)
     ([speech report](experiments/m35-speech-tts-pipelines/README.md)).
   - MCP Media Server: `llmp mcp-media` exposing image/speech/video tools over stdio JSON-RPC 2.0
     ([MCP report](experiments/m35-mcp-media-server/README.md)).

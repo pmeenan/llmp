@@ -1,14 +1,18 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// The audio pipeline adapter (M3.5; docs/plan.md, lines 2213–2226, 2290–2300;
-// D-102): pre-decode media header inspection with byte and duration bounds,
+// Test support, never linked into production: the audio pipeline's host
+// preprocessing as M3.5's earlier rounds wrote it, moved out of llmp_model
+// until it is rebuilt as native host preprocessing checked against the
+// reference processor (docs/plan.md, the audio input item). Nothing here is
+// verified against HF's feature extractor. Pre-decode media header inspection
+// with byte and duration bounds,
 // WAV decoding for PCM16/24/32 and Float32 with downmixing and linear resampling,
 // 30-second window splitting preserving final partial windows, 128-bin Slaney
 // log10-mel spectrogram feature extraction, and 24 kHz 16-bit PCM WAV encoding.
 
-#ifndef LLMP_MODEL_AUDIO_PIPELINE_H_
-#define LLMP_MODEL_AUDIO_PIPELINE_H_
+#ifndef LLMP_TESTS_SUPPORT_AUDIO_PIPELINE_H_
+#define LLMP_TESTS_SUPPORT_AUDIO_PIPELINE_H_
 
 #include <cstddef>
 #include <cstdint>
@@ -18,7 +22,7 @@
 #include <string_view>
 #include <vector>
 
-namespace llmp::model {
+namespace llmp::test_support {
 
 // ---------------------------------------------------------------- inspection
 
@@ -145,6 +149,6 @@ std::expected<std::vector<float>, std::string> ComputeLogMelSpectrogram(
 std::expected<std::vector<std::uint8_t>, std::string> EncodeWavPcm16(
     std::span<const float> samples, std::uint32_t sample_rate = 24000, std::uint32_t channels = 1);
 
-}  // namespace llmp::model
+}  // namespace llmp::test_support
 
-#endif  // LLMP_MODEL_AUDIO_PIPELINE_H_
+#endif  // LLMP_TESTS_SUPPORT_AUDIO_PIPELINE_H_

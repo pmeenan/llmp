@@ -89,7 +89,6 @@
 #include "execution/sampling.h"
 #include "kernels/common/step_program.h"
 #include "memory/reclaim.h"
-#include "model/clef_pipeline.h"
 #include "runtime/api.h"
 #include "runtime/calibration.h"
 #include "runtime/commands.h"
@@ -406,29 +405,11 @@ class Served {
   const memory::ReclaimStamp& weight_use() const { return weight_use_; }
   std::uint64_t weight_tick() const { return weight_tick_; }
 
-  using SpeechSynthesizerFn = std::function<std::expected<std::vector<std::uint8_t>, std::string>(
-      const api::AudioSpeechRequest&, const std::function<bool()>&)>;
-  using AudioTranscriberFn =
-      std::function<std::expected<api::AudioTranscriptionResult, std::string>(
-          const api::AudioTranscriptionRequest&, const std::function<bool()>&)>;
-  using VideoGeneratorFn = std::function<std::expected<std::vector<std::byte>, std::string>(
-      const api::VideoJobRequest&, const std::function<bool()>&)>;
-
-  void SetSpeechSynthesizer(SpeechSynthesizerFn fn) { speech_synthesizer_ = std::move(fn); }
-  void SetAudioTranscriber(AudioTranscriberFn fn) { audio_transcriber_ = std::move(fn); }
-  void SetVideoGenerator(VideoGeneratorFn fn) { video_generator_ = std::move(fn); }
-  const SpeechSynthesizerFn& speech_synthesizer() const { return speech_synthesizer_; }
-  const AudioTranscriberFn& audio_transcriber() const { return audio_transcriber_; }
-  const VideoGeneratorFn& video_generator() const { return video_generator_; }
-
  protected:
   std::string name_;
   ModelSettings settings_;
   memory::ReclaimStamp weight_use_;
   std::uint64_t weight_tick_ = 0;
-  SpeechSynthesizerFn speech_synthesizer_;
-  AudioTranscriberFn audio_transcriber_;
-  VideoGeneratorFn video_generator_;
 };
 
 // A generation's result.
@@ -752,19 +733,6 @@ class Llm final : public Served {
 
   // Attach before any history allocation; the pool outlives this model.
   void SetTokenMemory(RequestMemory& memory);
-  struct ClefDecisionHead {
-    model::ClefHeadConfig config;
-    model::ClefJointHeadWeights weights;
-    std::vector<float> output_embedding_table;
-    std::size_t vocab_size = 0;
-    std::function<std::expected<std::vector<float>, std::string>(
-        std::span<const std::int32_t> input_ids)>
-        extract_hidden_states{};
-  };
-  void SetClefDecisionHead(ClefDecisionHead head) { clef_decision_head_ = std::move(head); }
-  const ClefDecisionHead* clef_decision_head() const {
-    return clef_decision_head_.has_value() ? &*clef_decision_head_ : nullptr;
-  }
   std::uint64_t token_history_bytes() const;
   std::uint64_t IdleHistoryBytes(const Branch& branch) const;
   bool HistoryReclaimable(const Branch& branch) const;
@@ -1865,7 +1833,6 @@ class Llm final : public Served {
   // ModelRunner::retains_head_rows), and each slot's from its last step.
   bool head_rows_ = false;
   std::array<std::optional<HeadRow>, kMaxBranches> read_rows_{};
-  std::optional<ClefDecisionHead> clef_decision_head_{};
   Counts counts_;
   kernels::PlanRecordSink plan_report_sink_{};
 };

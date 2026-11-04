@@ -1,25 +1,27 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "model/clef_pipeline.h"
-
 #include <gtest/gtest.h>
+#include <malloc.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <numeric>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "ir/verify.h"
-#include "kernels/reference/exec.h"
+#include "base/json.h"
+#include "support/clef_head_oracle.h"
 #include "support/clef_reference.h"
 
-namespace llmp::model {
+namespace llmp::test_support {
 namespace {
 
 TEST(ClefPipelineTest, BuildClefOptionsCoversAllQuestionTypes) {
@@ -694,163 +696,210 @@ TEST(ClefPipelineTest, EvaluateClefJointHeadSoloVsRaggedBatchBitEquivalence) {
   }
 }
 
-TEST(ClefPipelineTest, RealCheckpointLoadAndEvaluationIfAvailable) {
-  struct GoldenQuestionRef {
-    std::vector<float> logits;
-    std::vector<float> probs;
+// Clef's JointSchemaHead oracle against upstream PyTorch on the real archived
+// heads. The expected values, and the recipe for the inputs, are the output
+// of tools/reference/clef_head_golden.py (run by clef_head_golden.sh in the
+// pinned PyTorch container): upstream joint_schema_model.py JointSchemaHead,
+// float64, on each revision's joint_head.safetensors. The inputs are integer
+// hashes times powers of two, so these float32 inputs are bit-identical to
+// the generator's. Bound, fixed before the generator ran: 1e-4 absolute on
+// every logit and probability, for both the IR graph on the reference
+// executor and the scalar reference.
+TEST(ClefPipelineTest, RealCheckpointMatchesUpstreamJointSchemaHead) {
+  constexpr double kBound = 1e-4;
+  const char* data = std::getenv("LLMP_TEST_DATA");  // NOLINT(concurrency-mt-unsafe)
+  ASSERT_NE(data, nullptr);
+  const std::filesystem::path golden_path =
+      std::filesystem::path(data) / "clef/clef_head_golden.json";
+  std::ifstream golden_file(golden_path);
+  ASSERT_TRUE(golden_file) << golden_path;
+  const std::string golden_text((std::istreambuf_iterator<char>(golden_file)),
+                                std::istreambuf_iterator<char>());
+  auto doc = base::json::Parse(golden_text);
+  ASSERT_TRUE(doc.has_value()) << doc.error().ToString();
+  const auto root = doc->root();
+  const auto member = [](const base::json::Value& v, std::string_view key) {
+    auto found = v.find(key);
+    EXPECT_TRUE(found.has_value()) << key;
+    return *found;
   };
-  struct CheckpointGoldenCase {
-    std::string_view dir;
-    std::uint32_t expected_hidden_size;
-    std::vector<GoldenQuestionRef> expected_questions;
-  };
-
-  // Golden reference outputs produced by running upstream joint_schema_model.py (JointSchemaHead)
-  // in PyTorch on the real joint_head.safetensors weights with the deterministic non-constant
-  // hidden states and lexical embedding table constructed below.
-  const std::array<CheckpointGoldenCase, 3> cases = {{
-      {
-          .dir = "/mnt/llm/checkpoints/hf/Cloudflare/"
-                 "clef-flash@17f0b0ad64efb65d273590632833508766b2aae6",
-          .expected_hidden_size = 4096,
-          .expected_questions =
-              {
-                  {.logits = {-1.0172905f, -0.8777987f}, .probs = {0.4651835f, 0.5348165f}},
-                  {.logits = {-4.0977936f, -2.2348843f, -0.2829941f},
-                   .probs = {0.0189358f, 0.1219928f, 0.8590715f}},
-                  {.logits = {1.0001464f, -0.4110954f}, .probs = {0.8039617f, 0.1960383f}},
-              },
-      },
-      {
-          .dir = "/mnt/llm/checkpoints/hf/Cloudflare/clef@2f3de3dd85f379784083b0814d997ab627200f0c",
-          .expected_hidden_size = 5120,
-          .expected_questions =
-              {
-                  {.logits = {-0.2392945f, 0.0309109f}, .probs = {0.4328566f, 0.5671433f}},
-                  {.logits = {-2.0051973f, -1.7003547f, 0.1332017f},
-                   .probs = {0.0922318f, 0.1251042f, 0.7826641f}},
-                  {.logits = {0.5269535f, -0.7363254f}, .probs = {0.7795901f, 0.2204100f}},
-              },
-      },
-      {
-          .dir = "/mnt/llm/checkpoints/hf/Cloudflare/"
-                 "clef-omni@0db1cd2607d76a7bdb2a382f659e7b313079f84b",
-          .expected_hidden_size = 2048,
-          .expected_questions =
-              {
-                  {.logits = {-0.0530058f, 0.9194834f}, .probs = {0.2743846f, 0.7256154f}},
-                  {.logits = {-3.7993388f, -0.1775716f, 0.9834501f},
-                   .probs = {0.0063355f, 0.2369708f, 0.7566937f}},
-                  {.logits = {-2.9871831f, -0.1308110f}, .probs = {0.0543529f, 0.9456472f}},
-              },
-      },
-  }};
-
-  const std::uint32_t seq_len = 16;
-  const std::size_t vocab_size = 32;
-  const std::vector<std::int32_t> input_ids = {1, 2, 3, 4, 5, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
-
-  const ClefEncodedRecord record{
-      .record_id = "real_eval_test",
-      .input_ids = input_ids,
-      .questions =
-          {
-              {
-                  .question_id = "safe",
-                  .type = ClefQuestionType::kNoul,
-                  .question_span = {5, 8},
-                  .option_spans = {{5, 7}, {7, 8}},
-                  .option_ids = {"true", "false"},
-              },
-              {
-                  .question_id = "topic",
-                  .type = ClefQuestionType::kChoice,
-                  .question_span = {8, 12},
-                  .option_spans = {{8, 9}, {9, 11}, {11, 12}},
-                  .option_ids = {"a", "b", "c"},
-              },
-              {
-                  .question_id = "quality",
-                  .type = ClefQuestionType::kScore,
-                  .question_span = {12, 16},
-                  .option_spans = {{12, 14}, {14, 16}},
-                  .option_ids = {"0", "1"},
-              },
-          },
+  const auto as_u32 = [](const base::json::Value& v) {
+    return static_cast<std::uint32_t>(v.int64().value());
   };
 
-  for (const auto& tc : cases) {
-    const std::string config_path = std::string(tc.dir) + "/joint_head_config.json";
-    const std::string safetensors_path = std::string(tc.dir) + "/joint_head.safetensors";
+  const auto inputs = member(root, "inputs");
+  const std::uint32_t seq_len = as_u32(member(inputs, "seq_len"));
+  const std::size_t vocab_size = as_u32(member(inputs, "vocab"));
+  const auto multiplier =
+      static_cast<std::uint32_t>(member(inputs, "hash_multiplier").int64().value());
+  struct Recipe {
+    std::uint32_t seed;
+    int scale_log2;
+  };
+  const auto recipe = [&](std::string_view key) {
+    const auto r = member(inputs, key);
+    return Recipe{.seed = as_u32(member(r, "seed")),
+                  .scale_log2 = static_cast<int>(member(r, "scale_log2").int64().value())};
+  };
+  const Recipe hidden_recipe = recipe("hidden");
+  const Recipe table_recipe = recipe("table");
+  // value(i) = (((i * K + seed) mod 2^32) >> 8) - 2^23, times 2^(scale_log2 - 23): exact.
+  const auto hashed = [&](std::size_t count, const Recipe& r) {
+    std::vector<float> out(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      const std::uint32_t h = static_cast<std::uint32_t>(i) * multiplier + r.seed;
+      const auto centred = static_cast<std::int32_t>(h >> 8) - (std::int32_t{1} << 23);
+      out[i] = std::ldexp(static_cast<float>(centred), r.scale_log2 - 23);
+    }
+    return out;
+  };
 
+  std::vector<std::int32_t> input_ids;
+  const auto ids = member(inputs, "input_ids");
+  for (std::size_t i = 0; i < ids.size(); ++i) {
+    input_ids.push_back(static_cast<std::int32_t>(ids.at(i).int64().value()));
+  }
+  ASSERT_EQ(input_ids.size(), seq_len);
+
+  ClefEncodedRecord record{
+      .record_id = "clef_head_golden", .input_ids = input_ids, .questions = {}};
+  const auto questions = member(inputs, "questions");
+  const auto span = [&](const base::json::Value& v) {
+    return std::pair<std::uint32_t, std::uint32_t>{as_u32(v.at(0)), as_u32(v.at(1))};
+  };
+  for (std::size_t q = 0; q < questions.size(); ++q) {
+    const auto jq = questions.at(q);
+    ClefEncodedQuestion eq;
+    eq.question_id = std::string(member(jq, "question_id").string());
+    eq.type = static_cast<ClefQuestionType>(as_u32(member(jq, "type")));
+    eq.question_span = span(member(jq, "question_span"));
+    const auto spans = member(jq, "option_spans");
+    for (std::size_t o = 0; o < spans.size(); ++o) eq.option_spans.push_back(span(spans.at(o)));
+    const auto option_ids = member(jq, "option_ids");
+    for (std::size_t o = 0; o < option_ids.size(); ++o) {
+      eq.option_ids.emplace_back(option_ids.at(o).string());
+    }
+    record.questions.push_back(std::move(eq));
+  }
+
+  const auto cases = member(root, "cases");
+  ASSERT_EQ(cases.size(), 3U);
+  for (std::size_t c = 0; c < cases.size(); ++c) {
+    const auto tc = cases.at(c);
+    const std::string dir =
+        "/mnt/llm/checkpoints/hf/" + std::string(member(tc, "checkpoint").string());
+    const std::string config_path = dir + "/joint_head_config.json";
+    const std::string safetensors_path = dir + "/joint_head.safetensors";
     ASSERT_TRUE(std::filesystem::exists(config_path)) << "Missing: " << config_path;
     ASSERT_TRUE(std::filesystem::exists(safetensors_path)) << "Missing: " << safetensors_path;
+    EXPECT_EQ(std::filesystem::file_size(safetensors_path),
+              static_cast<std::uintmax_t>(member(tc, "joint_head_bytes").int64().value()));
 
     std::ifstream cfg_file(config_path);
     std::string cfg_str((std::istreambuf_iterator<char>(cfg_file)),
                         std::istreambuf_iterator<char>());
     auto cfg = ParseClefHeadConfig(cfg_str);
-    ASSERT_TRUE(cfg.has_value()) << tc.dir;
-    ASSERT_EQ(cfg->hidden_size, tc.expected_hidden_size);
+    ASSERT_TRUE(cfg.has_value()) << dir;
+    ASSERT_EQ(cfg->hidden_size, as_u32(member(tc, "hidden_size")));
 
     auto weights = LoadClefJointHeadSafetensors(safetensors_path, *cfg);
     ASSERT_TRUE(weights.has_value()) << weights.error();
 
     const std::uint32_t H = cfg->hidden_size;
-    std::vector<float> hidden(seq_len * H);
-    for (std::uint32_t t = 0; t < seq_len; ++t) {
-      for (std::uint32_t c = 0; c < H; ++c) {
-        const float idx = static_cast<float>(t * H + c);
-        const float r = static_cast<float>(t + 1);
-        const float col = static_cast<float>(c + 1);
-        hidden[t * H + c] =
-            0.05f * std::sin(idx * 0.013f + 0.1f) + 0.03f * std::cos(r * col * 0.007f);
+    const std::vector<float> hidden = hashed(std::size_t{seq_len} * H, hidden_recipe);
+    const std::vector<float> table = hashed(vocab_size * H, table_recipe);
+
+    auto scalar = EvaluateClefJointHead(*weights, *cfg, hidden, seq_len, input_ids, record, table,
+                                        vocab_size);
+    ASSERT_TRUE(scalar.has_value()) << scalar.error();
+    auto graph = ExecuteClefJointHeadGraph(*weights, *cfg, hidden, seq_len, input_ids, record,
+                                           table, vocab_size);
+    ASSERT_TRUE(graph.has_value()) << graph.error();
+
+    const auto expected = member(tc, "questions");
+    ASSERT_EQ(expected.size(), record.questions.size());
+    ASSERT_EQ(scalar->questions.size(), record.questions.size());
+    ASSERT_EQ(graph->questions.size(), record.questions.size());
+    double worst = 0.0;
+    for (std::size_t q = 0; q < expected.size(); ++q) {
+      const auto logits = member(expected.at(q), "logits");
+      const auto probs = member(expected.at(q), "probabilities");
+      ASSERT_EQ(graph->questions[q].logits.size(), logits.size());
+      ASSERT_EQ(scalar->questions[q].logits.size(), logits.size());
+      for (std::size_t o = 0; o < logits.size(); ++o) {
+        const double logit = logits.at(o).float64().value();
+        const double prob = probs.at(o).float64().value();
+        for (const auto* got : {&graph->questions[q], &scalar->questions[q]}) {
+          EXPECT_NEAR(got->logits[o], logit, kBound) << dir << " q=" << q << " opt=" << o;
+          EXPECT_NEAR(got->probabilities[o], prob, kBound) << dir << " q=" << q << " opt=" << o;
+          worst = std::max(
+              {worst, std::abs(got->logits[o] - logit), std::abs(got->probabilities[o] - prob)});
+        }
       }
     }
-
-    std::vector<float> output_embedding_table(vocab_size * H);
-    for (std::size_t v = 0; v < vocab_size; ++v) {
-      for (std::uint32_t c = 0; c < H; ++c) {
-        const float idx = static_cast<float>(v * H + c);
-        const float r = static_cast<float>(v + 3);
-        const float col = static_cast<float>(c + 2);
-        output_embedding_table[v * H + c] =
-            0.04f * std::cos(idx * 0.017f - 0.2f) + 0.02f * std::sin(r * col * 0.005f);
-      }
-    }
-
-    auto res = EvaluateClefJointHead(*weights, *cfg, hidden, seq_len, input_ids, record,
-                                     output_embedding_table, vocab_size);
-    ASSERT_TRUE(res.has_value()) << res.error();
-
-    auto ir_res = ExecuteClefJointHeadGraph(*weights, *cfg, hidden, seq_len, input_ids, record,
-                                            output_embedding_table, vocab_size);
-    ASSERT_TRUE(ir_res.has_value()) << ir_res.error();
-
-    ASSERT_EQ(res->questions.size(), tc.expected_questions.size());
-    ASSERT_EQ(ir_res->questions.size(), tc.expected_questions.size());
-    for (std::size_t q = 0; q < tc.expected_questions.size(); ++q) {
-      const auto& expected_q = tc.expected_questions[q];
-      const auto& actual_q = res->questions[q];
-      const auto& ir_q = ir_res->questions[q];
-      ASSERT_EQ(actual_q.logits.size(), expected_q.logits.size());
-      ASSERT_EQ(ir_q.logits.size(), expected_q.logits.size());
-      for (std::size_t opt = 0; opt < expected_q.logits.size(); ++opt) {
-        EXPECT_NEAR(actual_q.logits[opt], expected_q.logits[opt], 1e-4f)
-            << "EvaluateClefJointHead logit mismatch for " << tc.dir << " q=" << q
-            << " opt=" << opt;
-        EXPECT_NEAR(actual_q.probabilities[opt], expected_q.probs[opt], 1e-4f)
-            << "EvaluateClefJointHead prob mismatch for " << tc.dir << " q=" << q << " opt=" << opt;
-        EXPECT_NEAR(ir_q.logits[opt], expected_q.logits[opt], 1e-4f)
-            << "IR Graph logit mismatch for " << tc.dir << " q=" << q << " opt=" << opt;
-        EXPECT_NEAR(ir_q.probabilities[opt], expected_q.probs[opt], 1e-4f)
-            << "IR Graph prob mismatch for " << tc.dir << " q=" << q << " opt=" << opt;
-        EXPECT_NEAR(ir_q.logits[opt], actual_q.logits[opt], 1e-5f);
-        EXPECT_NEAR(ir_q.probabilities[opt], actual_q.probabilities[opt], 1e-5f);
-      }
-    }
+    std::cout << dir << ": largest deviation from upstream float64 " << worst << "\n";
   }
 }
 
+// Clef prompt preparation keeps live token buffers to 2 * max_length slots
+// (a 65,536-token context with a 50,000-token instruction and a 25,000-token
+// state). Moved here from the API tests with the encoder.
+TEST(ClefPipelineTest, EncodeClefRecordBoundsLiveTokenBuffers) {
+  constexpr std::uint32_t kMaxLength = 65536;
+  constexpr std::size_t kPrepaidTokenBytes =
+      2 * static_cast<std::size_t>(kMaxLength) * sizeof(std::int32_t);
+  std::vector<ClefQuestionSpec> questions(1);
+  questions[0].question_id = "q_large";
+  questions[0].type = ClefQuestionType::kChoice;
+  questions[0].instructions = "INSTR_50K";
+  questions[0].options = {{"opt_a", "OPT_A"}, {"opt_b", "OPT_B"}, {"opt_c", "OPT_C"}};
+
+  const std::size_t baseline_heap = ::mallinfo2().uordblks;
+  std::size_t max_heap_delta = 0;
+  std::size_t heap_delta_after_instr_released = 0;
+  bool saw_allowed_options = false;
+
+  const ClefTokenizeFn tokenize_fn = [&](std::string_view piece) -> std::vector<std::int32_t> {
+    const std::size_t cur_before = ::mallinfo2().uordblks;
+    if (cur_before > baseline_heap) {
+      max_heap_delta = std::max(max_heap_delta, cur_before - baseline_heap);
+    }
+    if (piece == "\nALLOWED OPTIONS:\n") {
+      saw_allowed_options = true;
+      heap_delta_after_instr_released =
+          cur_before > baseline_heap ? (cur_before - baseline_heap) : 0;
+    }
+    std::size_t count = 8;
+    if (piece == "INSTR_50K") {
+      count = 50000;
+    } else if (piece == "STATE_25K") {
+      count = 25000;
+    } else if (piece.find("description") != std::string_view::npos) {
+      count = 256;
+    }
+    std::vector<std::int32_t> toks(count, 7);
+    const std::size_t cur_after = ::mallinfo2().uordblks;
+    if (cur_after > baseline_heap) {
+      max_heap_delta = std::max(max_heap_delta, cur_after - baseline_heap);
+    }
+    return toks;
+  };
+
+  auto encoded = EncodeClefRecord(tokenize_fn, "rec_large", "STATE_25K", questions,
+                                  /*num_images=*/0, /*num_videos=*/0, kMaxLength);
+  ASSERT_TRUE(encoded.has_value()) << encoded.error();
+  EXPECT_EQ(encoded->input_ids.size(), kMaxLength);
+  EXPECT_EQ(encoded->input_ids.capacity(), kMaxLength);
+  EXPECT_TRUE(saw_allowed_options);
+  // By the time "\nALLOWED OPTIONS:\n" is tokenized, the 50,000-token (200 KiB) instruction
+  // vector has already been freed inside append_schema, leaving only pre-reserved schema_ids
+  // (256 KiB) + small question metadata:
+  EXPECT_LE(heap_delta_after_instr_released,
+            static_cast<std::size_t>(kMaxLength) * sizeof(std::int32_t) + 16384U);
+  // Across the entire 65,536-token encoding, peak live heap delta never exceeds the prepaid
+  // 2 * max_length token slots (512 KiB) + small metadata overhead (32 KiB):
+  EXPECT_LE(max_heap_delta, kPrepaidTokenBytes + 32768U);
+}
+
 }  // namespace
-}  // namespace llmp::model
+}  // namespace llmp::test_support

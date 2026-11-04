@@ -46,7 +46,6 @@
 #include "chat/chat.h"
 #include "chat/tool_calls.h"
 #include "config/node_config.h"
-#include "model/audio_pipeline.h"
 #include "runtime/intake_limits.h"
 
 namespace llmp::base::json {
@@ -539,7 +538,6 @@ struct AudioTranscriptionRequest {
   double temperature = 0.0;
   bool stream = false;
   double duration_seconds = 0.0;
-  std::vector<model::AudioWindow> windows;
   std::vector<std::string> ignored;
 };
 
@@ -718,6 +716,7 @@ struct ModelInfo {
   bool speech = false;         // true: a speech synthesis pipeline
   bool transcription = false;  // true: an audio transcription pipeline
   bool video = false;          // true: a video generation pipeline
+  bool decision = false;       // true: a schema decision (/v1/systemone) pipeline
   bool vision = false;         // true: multimodal vision input supported
   bool tools = true;           // true: tool calling supported on chat route
   bool thinking = false;       // true: reasoning/thinking supported on chat route

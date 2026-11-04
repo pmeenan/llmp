@@ -149,7 +149,7 @@ llmp_gtest(swap_room_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 # The chat route (D-097): requests and their bounds, the bind resolution and
 # Host guard, and the server over real loopback sockets with a fake backend.
 add_executable(api_test api_test.cc api_tools_test.cc stream_encoder_test.cc)
-target_link_libraries(api_test PRIVATE llmp_runtime llmp_json)
+target_link_libraries(api_test PRIVATE llmp_runtime llmp_json llmp_test_audio)
 llmp_gtest(api_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 # The concrete Llm loops and lifecycle use the real runner on the fake device.
@@ -1007,49 +1007,30 @@ llmp_gtest(composition_test TEST_PREFIX unit.
              PROPERTIES LABELS unit
                         ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
+# The audio host preprocessing that earlier rounds wrote (support/audio_pipeline.h):
+# test support until it is rebuilt against the reference processor.
 add_executable(audio_pipeline_test audio_pipeline_test.cc)
-target_link_libraries(audio_pipeline_test PRIVATE llmp_model)
+target_link_libraries(audio_pipeline_test PRIVATE llmp_test_audio)
 llmp_gtest(audio_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(image_pipeline_test image_pipeline_test.cc)
 target_link_libraries(image_pipeline_test PRIVATE llmp_model)
 llmp_gtest(image_pipeline_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
-add_executable(embedding_pipeline_test embedding_pipeline_test.cc ../support/embedding_reference.cc)
-target_include_directories(embedding_pipeline_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
-target_link_libraries(embedding_pipeline_test PRIVATE llmp_model llmp_reference_kernels llmp_ir llmp_base llmp_json llmp_artifact)
-llmp_gtest(embedding_pipeline_test TEST_PREFIX unit.
-             TEST_FILTER "-EmbeddingPipelineTest.InspectEmbeddingGemma2ConfigParsesRealArchivedCheckpoint:EmbeddingPipelineTest.InspectSafetensorsHeaderAssertsExactKeyShapes:EmbeddingPipelineTest.RealCheckpointHeadGraphMatchesPyTorchReference"
-             PROPERTIES LABELS unit)
-gtest_discover_tests(embedding_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
-                     TEST_FILTER "EmbeddingPipelineTest.InspectEmbeddingGemma2ConfigParsesRealArchivedCheckpoint:EmbeddingPipelineTest.InspectSafetensorsHeaderAssertsExactKeyShapes:EmbeddingPipelineTest.RealCheckpointHeadGraphMatchesPyTorchReference"
-                     PROPERTIES LABELS "unit\;models")
-
-add_executable(clef_pipeline_test clef_pipeline_test.cc ../support/clef_reference.cc)
+# Clef's JointSchemaHead oracle (support/clef_head_oracle.h, the IR graph on the
+# reference executor) and record encoding; the real-checkpoint case compares
+# with upstream PyTorch's values in data/clef/clef_head_golden.json
+# (tools/reference/clef_head_golden.py).
+add_executable(clef_pipeline_test clef_pipeline_test.cc ../support/clef_reference.cc
+                                  ../support/clef_head_oracle.cc)
 target_include_directories(clef_pipeline_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
-target_link_libraries(clef_pipeline_test PRIVATE llmp_model llmp_reference_kernels llmp_ir llmp_base llmp_json)
+target_link_libraries(clef_pipeline_test PRIVATE llmp_reference_kernels llmp_ir llmp_format llmp_base
+                                                 llmp_json)
 llmp_gtest(clef_pipeline_test TEST_PREFIX unit. TEST_FILTER "-*RealCheckpoint*"
              PROPERTIES LABELS unit)
 gtest_discover_tests(clef_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
-                     TEST_FILTER "*RealCheckpoint*" PROPERTIES LABELS "unit\;models")
-
-add_executable(speech_pipeline_test speech_pipeline_test.cc "${PROJECT_SOURCE_DIR}/tests/support/speech_pipeline.cc")
-target_include_directories(speech_pipeline_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
-target_link_libraries(speech_pipeline_test PRIVATE llmp_model llmp_reference_kernels llmp_ir llmp_base llmp_json llmp_artifact)
-llmp_gtest(speech_pipeline_test TEST_PREFIX unit. TEST_FILTER "-*Real*"
-             PROPERTIES LABELS unit)
-gtest_discover_tests(speech_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
-                     TEST_FILTER "*Real*" PROPERTIES LABELS "unit\;models")
-
-add_executable(vision_encoder_test vision_encoder_test.cc "${PROJECT_SOURCE_DIR}/tests/support/vision_encoder.cc")
-target_include_directories(vision_encoder_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
-target_link_libraries(vision_encoder_test PRIVATE llmp_model llmp_reference_kernels llmp_ir llmp_base llmp_json llmp_artifact)
-llmp_gtest(vision_encoder_test TEST_PREFIX unit.
-             TEST_FILTER "-*Real*"
-             PROPERTIES LABELS unit)
-gtest_discover_tests(vision_encoder_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
-                     TEST_FILTER "*Real*"
-                     PROPERTIES LABELS "unit\;models")
+                     TEST_FILTER "*RealCheckpoint*" PROPERTIES LABELS "unit\;models"
+                     ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
 
 add_executable(drafter_pipeline_test drafter_pipeline_test.cc "${PROJECT_SOURCE_DIR}/tests/support/drafter_pipeline.cc")
 target_include_directories(drafter_pipeline_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
@@ -1058,14 +1039,6 @@ llmp_gtest(drafter_pipeline_test TEST_PREFIX unit. TEST_FILTER "-*Archived*:*Liv
              PROPERTIES LABELS unit)
 gtest_discover_tests(drafter_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
                      TEST_FILTER "*Archived*:*Live*" PROPERTIES LABELS "unit\;models")
-
-add_executable(video_pipeline_test video_pipeline_test.cc "${PROJECT_SOURCE_DIR}/tests/support/video_pipeline.cc")
-target_include_directories(video_pipeline_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
-target_link_libraries(video_pipeline_test PRIVATE llmp_model llmp_reference_kernels llmp_ir llmp_base llmp_json llmp_artifact)
-llmp_gtest(video_pipeline_test TEST_PREFIX unit. TEST_FILTER "-*RealCheckpoint*"
-             PROPERTIES LABELS unit)
-gtest_discover_tests(video_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
-                     TEST_FILTER "*RealCheckpoint*" PROPERTIES LABELS "unit\;models")
 
 # The Qwen-Image-2.1 adapter (model/image_pipeline.h) over its frozen family
 # (tests/support/image_family.h): schedule, tensor lists and binding, the

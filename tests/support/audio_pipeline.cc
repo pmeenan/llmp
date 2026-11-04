@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "model/audio_pipeline.h"
+#include "support/audio_pipeline.h"
 
 #include <algorithm>
 #include <cmath>
@@ -17,7 +17,7 @@
 
 #include "base/media.h"
 
-namespace llmp::model {
+namespace llmp::test_support {
 namespace {
 
 std::unexpected<std::string> Refused(std::string why) { return std::unexpected(std::move(why)); }
@@ -335,4 +335,4 @@ std::expected<std::vector<std::uint8_t>, std::string> EncodeWavPcm16(std::span<c
   return base::EncodeWavPcm16(samples, sample_rate, channels);
 }
 
-}  // namespace llmp::model
+}  // namespace llmp::test_support

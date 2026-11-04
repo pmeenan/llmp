@@ -1,6 +1,14 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
 
+// Test support, never linked into production: Clef's JointSchemaHead as an
+// IR graph run on the CPU reference executor (kernels::reference), the
+// oracle and seed for its port to components (docs/plan.md, the decision
+// pipeline). Its golden values come from upstream joint_schema_model.py
+// (tools/reference/clef_head_golden.py). Also the record prompt encoding that
+// joint_schema_model.py's encode_record performs, with the token spans the
+// head reads. Clef is not served: /v1/systemone refuses (D-128).
+
 #pragma once
 
 #include <cstdint>
@@ -16,7 +24,7 @@
 #include "ir/graph.h"
 #include "ir/op.h"
 
-namespace llmp::model {
+namespace llmp::test_support {
 
 // Question types supported by Clef / SystemOne schema decisions.
 enum class ClefQuestionType : std::uint8_t {
@@ -173,10 +181,6 @@ struct ClefBatchItem {
   const ClefEncodedRecord* record = nullptr;
 };
 
-// Upper bound on host workspace bytes allocated during ExecuteClefJointHeadGraph.
-std::uint64_t ClefEvaluationWorkspaceBytes(const ClefHeadConfig& config, std::uint32_t seq_len,
-                                           const ClefEncodedRecord& record);
-
 // IR tensor bindings for one EvidenceRoutingLayer in JointSchemaHead.
 struct ClefEvidenceLayerTensorIds {
   ir::TensorId query_norm_weight;
@@ -277,10 +281,4 @@ std::expected<ClefRecordDecision, std::string> ExecuteClefJointHeadGraph(
     std::span<const std::int32_t> input_ids, const ClefEncodedRecord& record,
     std::span<const float> output_embedding_table, std::size_t vocab_size);
 
-// Builds, verifies, and executes the JointSchemaHead IR graph for a batch of records.
-std::expected<std::vector<ClefRecordDecision>, std::string> ExecuteClefJointHeadGraphBatch(
-    const ClefJointHeadWeights& weights, const ClefHeadConfig& config,
-    std::span<const ClefBatchItem> batch, std::span<const float> output_embedding_table,
-    std::size_t vocab_size);
-
-}  // namespace llmp::model
+}  // namespace llmp::test_support
