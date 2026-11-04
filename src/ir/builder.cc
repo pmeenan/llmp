@@ -292,6 +292,18 @@ TensorId Builder::MaskBuild(TensorId q_pos, TensorId cell_pos, std::uint64_t row
   return One(Primitive(Op::kMaskBuild), B(params), std::array{q_pos, cell_pos}, std::span(&r, 1));
 }
 
+TensorId Builder::MaskBuild(TensorId q_pos, TensorId cell_pos, TensorId q_end, std::uint64_t rows,
+                            const MaskParams& params, format::Encoding encoding) {
+  if (!ok() || !Known(cell_pos)) {
+    Refuse(GraphError::kArity, "a mask over unknown positions");
+    return {};
+  }
+  TensorDesc r;
+  r.format = Dense(encoding, ShapeOf({tensor(cell_pos).ne(0), rows}));
+  return One(Primitive(Op::kMaskBuild), B(params), std::array{q_pos, cell_pos, q_end},
+             std::span(&r, 1));
+}
+
 TensorId Builder::CacheStore(TensorId cache, TensorId src, TensorId idx) {
   return One(Primitive(Op::kCacheStore), ParamBytes{}, std::array{cache, src, idx});
 }

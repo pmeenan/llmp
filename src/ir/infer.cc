@@ -779,6 +779,16 @@ Out InferMaskBuild(const Ctx& c) {
   }
   LLMP_TRY(Want(Elements(qp.shape()) == qp.ne(0) && Elements(cp.shape()) == cp.ne(0), c,
                 "positions are vectors"));
+  if (c.src(2) != nullptr) {
+    // Each query's last seen position: a vector of the queries' length, for
+    // a kind whose causal bound it raises (not kBlock's or kAhead's).
+    LLMP_TRY(IndexSrc(c, 2));
+    const TensorDesc& qe = *c.src(2);
+    LLMP_TRY(Want(Elements(qe.shape()) == qe.ne(0) && qe.ne(0) == qp.ne(0), c,
+                  "a query's last seen positions are a vector of its rows"));
+    LLMP_TRY(Want(p.kind == MaskKind::kCausal || p.kind == MaskKind::kWindow, c,
+                  "last seen positions for a causal or window mask only"));
+  }
   const Encoding e = r->format.encoding;
   LLMP_TRY(Want(e == Encoding::kF16 || e == Encoding::kF32, c, "a mask is F16 or F32"));
   LLMP_TRY(Want(

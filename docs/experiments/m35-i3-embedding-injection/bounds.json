@@ -1,0 +1,29 @@
+{
+ "format": "llmp-i3-injection-bounds/1",
+ "written": "2026-11-04, after the reference's own spread (variance/llamacpp.json: job i3-ref1 on spark-b, six llama.cpp runs) and before any native run under this file",
+ "rows": "the 51 golden positions after the image (262..312: every scored row whose context holds the image); the 4 text rows before it are not compared (no injected row reaches them)",
+ "near_tie": 0.05,
+ "metrics": "per row: |native target log-probability - the reference's| (nll); the largest |log-probability difference| over the reference's top 32 (topk); a greedy mismatch is a near tie when each side's log-probability of the other's argmax is within near_tie of its own top 1 (the native argmax in the reference's top 32), else hard",
+ "solo": {
+  "reference": "the golden (llama.cpp fa on, text decodes of 512): native solo prompts, one chunk and the two-chunk geometry",
+  "mean_abs_nll_diff": 0.152,
+  "p99_abs_nll_diff": 0.855,
+  "mean_topk_diff": 0.889,
+  "p99_topk_diff": 2.26,
+  "max_hard_mismatches": 6,
+  "why": "2x llama.cpp's worst spread over its five other geometries against the golden run (fa on/off x text decodes of 512/16/7): mean nll 0.0757 (on7), p99 nll 0.4277 (off512, off16), mean topk 0.444 (on7), p99 topk 1.129 (on7), hard mismatches 3 of 55 (on7). The repeat (on512b) was bit-equal."
+ },
+ "batched": {
+  "reference": "native solo (the one-chunk prompt) for the image prompt joined with a token prompt; the token prompt against its own solo run",
+  "mean_abs_nll_diff": 0.152,
+  "p99_abs_nll_diff": 0.855,
+  "mean_topk_diff": 0.889,
+  "p99_topk_diff": 2.26,
+  "max_hard_mismatches": 6,
+  "why": "the same: llama.cpp's own geometry changes (its text batch sizes) are the analogous spread"
+ },
+ "controls": {
+  "no_injection_must_exceed": "the image prompt with its placeholder tokens' embeddings instead of the injected rows must fail the solo bounds (mean_abs_nll_diff above 0.152): the comparison sees the image",
+  "causal_image": "the image rows causal instead of bidirectional: reported, not bounded"
+ }
+}

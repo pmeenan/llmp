@@ -66,6 +66,7 @@
 #include <thread>
 #include <vector>
 
+#include "base/sha256.h"
 #include "catalog/catalog.h"
 #include "chat/chat.h"
 #include "chat/tool_sampling.h"
@@ -538,6 +539,32 @@ class Llm final : public Served {
  public:
   class PromptSession;
   class GenerationSession;
+  // An encoder's rows for a prompt (slice I3; docs/engine.md, "Injected
+  // rows"): prompt rows [first, first + rows) take `values`
+  // (F32 [embedding width, rows], row-major by row; the encoder's output,
+  // borrowed unchanged until the prompt session finishes) in place of their token
+  // embeddings; or, with `device` (values empty), the same rows in the
+  // encoder stage's device port (its `owner`'s reserved memory,
+  // `device_bytes` from `device`; engine/injected_rows.h), copied on the
+  // device inside each chunk's job. `digest` is the caller's
+  // contract for everything the rows depend on: the media's bytes, the
+  // encoder's identity (its artifact), its preprocessing (resize,
+  // normalization, the grid) and `bidirectional`. The branch's history
+  // holds a key of it for each of the rows (MediaKey), so a prefix is
+  // reused only over the same digest at the same positions; two encodings
+  // under one digest would alias. With `bidirectional`, the rows see one
+  // another (an image's: llama.cpp's non-causal image ubatch, transformers'
+  // token-type mask); no prefill chunk splits them.
+  struct PromptMedia {
+    std::uint32_t first = 0, rows = 0;
+    std::span<const float> values{};
+    base::Sha256Digest digest{};
+    bool bidirectional = true;
+    std::uint64_t device = 0, device_bytes = 0;
+    int owner = 0;
+  };
+  // The history's key of media row `row` (a negative ID no token has).
+  static std::int32_t MediaKey(const base::Sha256Digest& digest, std::uint32_t row);
   // Host conversation ownership over this model's immutable metadata. Only
   // this model constructs branches; each names one of its native state slots.
   // A branch never registers or owns another model.
@@ -605,6 +632,18 @@ class Llm final : public Served {
     std::expected<std::unique_ptr<PromptSession>, std::string> BeginHiddenPrompt(
         std::span<const std::int32_t> tokens, std::span<const engine::RowSpan> select,
         engine::HiddenPort port) &;
+    // A prompt with injected media rows (PromptMedia, sorted and disjoint
+    // within the tokens; the tokens at its rows are placeholders, any row of
+    // the token table), otherwise as BeginPrompt: reuse of the history up to
+    // the same media (its keys), chunks that never split a bidirectional
+    // span, joined prompt waves with plain prompts. Refused on a model that
+    // speculates (its drafters read the tokens), one whose steps read the
+    // tokens otherwise (side inputs: BuildStep's refusal), or a span wider
+    // than the model's prefill chunk or crossed by a turn boundary.
+    std::expected<std::unique_ptr<PromptSession>, std::string> BeginMediaPrompt(
+        std::span<const std::int32_t> tokens, std::span<const PromptMedia> media,
+        std::uint32_t stable_boundary = 0, bool fresh = false, std::uint32_t prefix_boundary = 0,
+        std::string_view caller_scope = {}) &;
     std::size_t turn_checkpoints() const { return turn_checkpoints_.size(); }
     // Retained padded files plus the disk capacity reserved by a capture
     // under way (not a residency lease); held until publication or failure.
@@ -1101,6 +1140,8 @@ class Llm final : public Served {
     // the rows its completed chunks published to its port so far.
     bool hidden() const { return hidden_; }
     std::uint64_t published_rows() const { return published_; }
+    // A media prompt's (Branch::BeginMediaPrompt): whether it is one.
+    bool media() const { return !injected_.empty(); }
     // Plain chunks only, with the same publication mode. Reuse, checkpoints
     // and scoring keep independent completed-session boundaries.
     bool CanJoin(const PromptSession& peer) const;
@@ -1137,6 +1178,12 @@ class Llm final : public Served {
                   std::uint32_t prefix_boundary = 0, std::string_view caller_scope = {});
     void NextPhase();
     PrefillHint NextPrefillHint(std::uint32_t current_end) const;
+    // A chunk's rows from `at` toward `end` within `cap` (PrefillRows), cut
+    // so that no bidirectional media span is split.
+    std::uint32_t PlanRows(std::uint32_t at, std::uint32_t end, std::uint32_t cap) const;
+    // A reusable prefix of `rows` rows, or the start of the bidirectional
+    // media span it would end inside.
+    std::uint32_t MediaSafePrefix(std::uint32_t rows) const;
     Status PrepareChunk(std::uint32_t rows, bool defer_capacity);
     Status CompleteChunk(std::uint32_t rows, double wall_seconds, double accounted_seconds,
                          Status result, bool defer_capacity, ScoreRows scored = {});
@@ -1159,6 +1206,13 @@ class Llm final : public Served {
     std::vector<engine::RowSpan> select_{};
     engine::HiddenPort port_{};
     std::uint64_t published_ = 0;
+    // A media prompt's injected rows and bidirectional spans (prompt
+    // rows), and its tokens as the steps read them (tokens_ holds the
+    // media keys the history keeps; these the caller's placeholders).
+    std::vector<engine::InjectedRows> injected_{};
+    std::vector<engine::RowSpan> media_spans_{};
+    MemoryCharge step_tokens_charge_;
+    std::vector<std::int32_t> step_tokens_{};
     std::vector<float> last_;
     std::optional<std::int32_t> chosen_;
     bool device_first_ = false;

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <format>
 #include <limits>
 #include <utility>
 
@@ -27,7 +28,32 @@ std::uint32_t PrefillOrchestrator::ChunkRows(const PromptWork& prompt, std::uint
   if (start >= context) return 0;
   rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(rows, context - start));
   if (prompt.boundary > at) rows = std::min(rows, prompt.boundary - at);
+  // A chunk never splits a bidirectional span: it ends before one it would
+  // cut (a span is never wider than a chunk, InvalidInjection).
+  for (const RowSpan& s : prompt.spans) {
+    const std::uint64_t end = std::uint64_t{s.first} + s.rows;
+    if (s.first > at && s.first < std::uint64_t{at} + rows && end > std::uint64_t{at} + rows)
+      rows = s.first - at;
+  }
   return rows;
+}
+
+std::optional<std::string> InvalidInjection(const PromptWork& prompt, std::uint32_t chunk_rows) {
+  const std::uint64_t n = prompt.tokens.size();
+  if (!SortedSpans(prompt.injected, n) || !SortedSpans(prompt.spans, n))
+    return "a prompt's injected rows or spans are not sorted spans of its tokens";
+  for (const InjectedRows& r : prompt.injected)
+    if ((r.device == 0) == r.values.empty() ||
+        (r.device == 0 ? r.values.size() % r.rows : r.device_bytes % r.rows) != 0)
+      return "injected rows without a whole row of host or device values each";
+  for (const RowSpan& s : prompt.spans) {
+    if (s.rows > chunk_rows)
+      return std::format("a bidirectional span of {} rows is wider than a chunk of {}", s.rows,
+                         chunk_rows);
+    if (prompt.boundary > s.first && prompt.boundary < s.first + s.rows)
+      return "a bidirectional span crosses the prompt's boundary";
+  }
+  return std::nullopt;
 }
 
 namespace {
@@ -44,6 +70,17 @@ std::pair<std::uint64_t, std::uint64_t> Selected(const PromptWork& prompt, std::
     if (hi > lo) in += hi - lo;
   }
   return {in, before};
+}
+}  // namespace
+
+namespace {
+// Whether any of `spans` holds a row of [at, at + rows).
+template <typename Span>
+bool Overlaps(std::span<const Span> spans, std::uint32_t at, std::uint32_t rows) {
+  return std::ranges::any_of(spans, [&](const Span& s) {
+    return std::uint64_t{s.first} < std::uint64_t{at} + rows &&
+           std::uint64_t{s.first} + s.rows > at;
+  });
 }
 }  // namespace
 
@@ -126,12 +163,16 @@ PendingWork PrefillOrchestrator::ChunkAt(const PromptWork& prompt, std::uint32_t
           .rows = rows,
           .outputs = !head   ? 0U
                      : every ? rows
-                             : 1U,
+                     : last && prompt.last_outputs > 1 && !prompt.hidden
+                         ? std::min(prompt.last_outputs, rows)
+                         : 1U,
           .want_head = head,
           .greedy = false,
           .row_invariant = false,
           .alone = false,
-          .hidden = prompt.hidden && head};
+          .hidden = prompt.hidden && head,
+          .embeds = Overlaps(prompt.injected, at, rows),
+          .spans = Overlaps(prompt.spans, at, rows)};
 }
 
 std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
@@ -214,6 +255,9 @@ std::expected<StepAhead, std::string> PrefillOrchestrator::Predict(
       // every row (all_outputs), never tokens.
       next.greedy = next.want_head && unit.prompt_greedy && !unit.hidden;
       next.hidden = next.want_head && unit.hidden;
+      // A future's injected rows are unknown here: predicted plain.
+      next.embeds = false;
+      next.spans = false;
       next.outputs = next.want_head ? (unit.all_outputs ? next.rows : 1U) : 0U;
       pending.push_back(next);
     }
@@ -519,6 +563,36 @@ PrefillReport PrefillOrchestrator::Step(std::span<const PromptWork> prompts) {
   }
   std::vector<HiddenWrite> writes;
   writes.reserve(static_cast<std::size_t>(write_count));
+  // Each prompt's injected rows and spans in its first chunk's rows,
+  // borrowed by its unit's work for the synchronous wave.
+  std::uint64_t parts = 0;
+  for (const auto& prompt : prompts) {
+    const std::uint32_t chunk = std::max<std::uint32_t>(
+        1, std::min(options_.chunk_rows, composer_.caps().max_segment_rows == 0
+                                             ? options_.chunk_rows
+                                             : composer_.caps().max_segment_rows));
+    if (auto bad = InvalidInjection(prompt, chunk)) {
+      PrefillReport refused;
+      refused.refusal = StepRefusal{.what = std::move(*bad)};
+      return refused;
+    }
+    parts += prompt.injected.size() + prompt.spans.size();
+  }
+  // Paid only when some prompt has them: plain prompts pay nothing new.
+  auto parts_payment =
+      parts == 0
+          ? decltype(runner_.PayHostMetadata(0)){}
+          : runner_.PayHostMetadata((parts * std::max(sizeof(InjectedRows), sizeof(RowSpan))) +
+                                    (2 * kAllocatorMetadata));
+  if (!parts_payment) {
+    PrefillReport refused;
+    refused.refusal = StepRefusal{.what = parts_payment.error(), .capacity_refused = true};
+    return refused;
+  }
+  std::vector<InjectedRows> injected;
+  std::vector<RowSpan> spans;
+  injected.reserve(static_cast<std::size_t>(parts));
+  spans.reserve(static_cast<std::size_t>(parts));
   std::vector<Publication> published(prompts.size());
   std::vector<PrefillUnit> units;
   units.reserve(prompts.size());
@@ -552,6 +626,23 @@ PrefillReport PrefillOrchestrator::Step(std::span<const PromptWork> prompts) {
          .hidden = prompt.hidden});
     units.back().work.port = prompt.port;
     units.back().work.writes = std::span(writes).subspan(first_write);
+    // The chunk holds every bidirectional span it touches whole
+    // (ChunkRows); one the context bound would cut is refused.
+    if (std::ranges::any_of(prompt.spans, [&](const RowSpan& s) {
+          return s.first < chunk.rows && std::uint64_t{s.first} + s.rows > chunk.rows;
+        })) {
+      PrefillReport refused;
+      refused.refusal = StepRefusal{.what = "a prompt chunk would split a bidirectional span"};
+      return refused;
+    }
+    const std::size_t first_injected = injected.size(), first_span = spans.size();
+    SpansWithin(prompt.injected, 0, chunk.rows, injected, &InjectedRowsPart);
+    SpansWithin(prompt.spans, 0, chunk.rows, spans,
+                [](const RowSpan&, std::uint32_t first, std::uint32_t rows, std::uint32_t) {
+                  return RowSpan{.first = first, .rows = rows};
+                });
+    units.back().work.injected = std::span(injected).subspan(first_injected);
+    units.back().work.spans = std::span(spans).subspan(first_span);
   }
   auto report = StepPrepared(units);
   for (std::size_t i = 0; i < report.outcomes_.size(); ++i) {

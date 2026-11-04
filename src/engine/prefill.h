@@ -60,12 +60,6 @@ struct PrefillOptions {
   bool state_only = true;  // nonfinal chunks skip the head
 };
 
-// Prompt rows [first, first + rows) a hidden prompt publishes (row 0 is
-// the prompt's first token, at position `past`).
-struct RowSpan {
-  std::uint32_t first = 0, rows = 0;
-};
-
 // One prompt's work: the tokens not yet prefilled, after its slot's
 // positions.
 struct PromptWork {
@@ -77,6 +71,9 @@ struct PromptWork {
   std::uint32_t past = 0;
   bool want_head = true;     // the last chunk returns its head
   bool all_outputs = false;  // every row's outputs (scoring)
+  // Without all_outputs: the last chunk's head returns its last this many
+  // rows' outputs (a teacher-forced tail's scores; 0 or 1: its last row's).
+  std::uint32_t last_outputs = 0;
   // Rows into `tokens` no chunk crosses (a checkpoint's boundary); 0: none.
   std::uint32_t boundary = 0;
   // Full history through these prompt tokens, required by stages whose
@@ -96,7 +93,20 @@ struct PromptWork {
   // PrefillOutcome::published summed). `select` is in rows of `tokens`.
   HiddenPort port{};
   std::uint64_t port_row = 0;
+  // Injected rows (slice I3; engine/injected_rows.h): rows of `tokens`
+  // whose embedding rows are the caller's values (an encoder's), and spans
+  // of `tokens` whose rows see one another (an image's). Both sorted,
+  // disjoint spans; no chunk splits a span (a span is never wider than a
+  // chunk, InvalidInjection). The tokens at injected rows are placeholders
+  // (any row of the token table): only the embedding reads them.
+  std::span<const InjectedRows> injected{};
+  std::span<const RowSpan> spans{};
 };
+
+// Whether a prompt's injected rows and spans are sorted spans of its
+// tokens, its spans each fit `chunk_rows` rows and none crosses its
+// boundary: a reason when not.
+std::optional<std::string> InvalidInjection(const PromptWork& prompt, std::uint32_t chunk_rows);
 
 // The rows a hidden prompt publishes: its selection's, else every row
 // (all_outputs) or its last; 0 for a prompt that is not hidden.

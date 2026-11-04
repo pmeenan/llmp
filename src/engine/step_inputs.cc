@@ -7,6 +7,7 @@
 #include <cstring>
 #include <format>
 #include <limits>
+#include <vector>
 
 #include "components/step.h"
 #include "engine/support.h"
@@ -29,8 +30,77 @@ std::expected<void, std::string> WriteRows(std::span<std::byte> out,
 
 // The values of an input the step's shape decides (step_program.h
 // kOutputRows, kStoreCells, kMask/kMaskF32), by components/step.h InputValues' rules.
-std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl::StepShape& shape,
+std::expected<void, std::string> WriteEmbeds(std::span<const InjectedRows> injected,
+                                             std::uint32_t rows, std::span<std::byte> out) {
+  if (rows == 0 || out.size() % (std::size_t{rows} * sizeof(float)) != 0)
+    return Error("injected rows' slot does not hold its segment's rows");
+  const std::size_t row_bytes = out.size() / rows;
+  if (!SortedSpans(injected, rows)) return Error("injected rows are not sorted spans of the rows");
+  std::ranges::fill(out, std::byte{0});
+  for (const InjectedRows& r : injected) {
+    // A device range's rows are copied on the device (ModelRunner::
+    // EmitFeatureCopies) after this staging lands.
+    if (r.device != 0) {
+      if (!r.values.empty()) return Error("injected rows from both host and device memory");
+      if (r.device_bytes != std::uint64_t{r.rows} * row_bytes)
+        return Error("injected rows' device range does not hold their rows");
+      continue;
+    }
+    if (r.values.size_bytes() != std::size_t{r.rows} * row_bytes)
+      return Error(std::format("{} injected rows of {} bytes each hold {} bytes", r.rows, row_bytes,
+                               r.values.size_bytes()));
+    std::memcpy(out.data() + (std::size_t{r.first} * row_bytes), r.values.data(),
+                r.values.size_bytes());
+  }
+  return {};
+}
+
+std::expected<void, std::string> WriteEmbedRows(
+    const pl::StepShape& shape, std::span<const std::span<const InjectedRows>> injected,
+    std::span<std::byte> out) {
+  if (injected.size() != shape.segments.size()) return Error("injected rows of other segments");
+  const std::uint32_t total = shape.rows();
+  if (out.size() != std::size_t{total} * sizeof(std::int32_t))
+    return Error("the injected rows' map does not hold the step's rows");
+  std::uint32_t row = 0, values = total;
+  for (std::size_t s = 0; s < shape.segments.size(); ++s) {
+    const pl::Segment& seg = shape.segments[s];
+    if (!seg.embeds && !injected[s].empty()) return Error("injected rows of a plain segment");
+    if (!SortedSpans(injected[s], seg.rows))
+      return Error("injected rows are not sorted spans of the rows");
+    for (std::uint32_t r = 0; r < seg.rows; ++r) {
+      std::int32_t at = static_cast<std::int32_t>(row + r);
+      for (const InjectedRows& span : injected[s]) {
+        if (r >= span.first && r < span.first + span.rows)
+          at = static_cast<std::int32_t>(values + r);
+      }
+      std::memcpy(out.data() + (std::size_t{row + r} * sizeof(at)), &at, sizeof(at));
+    }
+    row += seg.rows;
+    if (seg.embeds) values += seg.rows;
+  }
+  return {};
+}
+
+std::expected<void, std::string> WriteSpanEnds(const pl::Segment& segment,
+                                               std::span<const RowSpan> spans,
                                                std::span<std::byte> out) {
+  if (out.size() != std::size_t{segment.rows} * sizeof(std::int32_t))
+    return Error("a segment's span ends do not hold its rows");
+  if (!SortedSpans(spans, segment.rows)) return Error("spans are not sorted spans of the rows");
+  for (std::uint32_t r = 0; r < segment.rows; ++r) {
+    std::uint32_t last = r;
+    for (const RowSpan& s : spans)
+      if (r >= s.first && r < s.first + s.rows) last = s.first + s.rows - 1;
+    const auto end = static_cast<std::int32_t>(segment.past + last);
+    std::memcpy(out.data() + (std::size_t{r} * sizeof(end)), &end, sizeof(end));
+  }
+  return {};
+}
+
+std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl::StepShape& shape,
+                                               std::span<std::byte> out,
+                                               std::span<const RowSpan> spans) {
   namespace co = llmp::components;
   const co::CellKey cells{.capacity = in.cells.capacity,
                           .ring = in.cells.ring,
@@ -93,12 +163,26 @@ std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl
         else
           std::memcpy(out.data() + i, &hidden_half, sizeof(hidden_half));
       }
+      if (!in.spans && !spans.empty()) return Error("spans for a mask without them");
+      if (!SortedSpans(spans, segment.rows)) return Error("spans are not sorted spans of the rows");
+      // Each row's last seen row (its span's last, or its own): a table
+      // only for a mask with spans, so other masks stage as before.
+      std::vector<std::uint32_t> last;
+      if (!spans.empty()) {
+        last.resize(segment.rows);
+        for (std::uint32_t r = 0; r < segment.rows; ++r) {
+          last[r] = r;
+          for (const RowSpan& s : spans)
+            if (r >= s.first && r < s.first + s.rows) last[r] = s.first + s.rows - 1;
+        }
+      }
       struct Mask {
         const kn::InputSlot& slot;
         const pl::Segment& segment;
         std::span<std::byte> into;
         std::size_t element_bytes;
-      } mask{in, segment, out, static_cast<std::size_t>(element_bytes)};
+        std::span<const std::uint32_t> last;
+      } mask{in, segment, out, static_cast<std::size_t>(element_bytes), last};
       co::InputValueSink sink(&mask, [](void* context, std::size_t cell, std::int64_t position) {
         auto& m = *static_cast<Mask*>(context);
         if (cell >= m.slot.read) return false;
@@ -109,7 +193,8 @@ std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl
               (m.slot.chunked ? (static_cast<std::uint64_t>(at) / m.slot.window) ==
                                     (static_cast<std::uint64_t>(position) / m.slot.window)
                               : (at - position < std::int64_t{m.slot.window}));
-          const bool seen = position >= 0 && (m.slot.ahead || position <= at) && in_win;
+          const auto end = std::int64_t{m.segment.past} + (m.last.empty() ? row : m.last[row]);
+          const bool seen = position >= 0 && (m.slot.ahead || position <= end) && in_win;
           if (seen) {
             const std::uint32_t value = 0;
             std::memcpy(m.into.data() + (std::uint64_t{row} * m.slot.read + cell) * m.element_bytes,

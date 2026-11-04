@@ -1325,6 +1325,18 @@ target_link_libraries(components_test PRIVATE llmp_components llmp_reference_ker
                                               llmp_model llmp_artifact llmp_json)
 llmp_gtest(components_test TEST_PREFIX unit. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
+
+# Slice I3's injected rows: the step's inputs and span masks on the Gemma 3
+# spec, their host staging, the span mask against the reference executor
+# and llama.cpp's rule, and M-RoPE positions and rotations against
+# transformers (golden docs/experiments/m35-i3-mrope/golden).
+add_executable(injected_rows_test injected_rows_test.cc)
+target_include_directories(injected_rows_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+target_link_libraries(injected_rows_test PRIVATE llmp_engine_core llmp_components
+                                                 llmp_reference_kernels llmp_spec llmp_model
+                                                 llmp_artifact llmp_json llmp_test_golden)
+llmp_gtest(injected_rows_test TEST_PREFIX unit. PROPERTIES LABELS unit
+             ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
 if(LLMP_CUDA)
   add_executable(components_catalog_gpu_test components_catalog_gpu_test.cc)
   target_include_directories(components_catalog_gpu_test SYSTEM PRIVATE
@@ -1678,6 +1690,18 @@ if(LLMP_CUDA)
                                                        llmp_spec llmp_artifact llmp_json
                                                        llmp_test_golden llmp_test_v1_frozen)
   llmp_gpu_gtest(hidden_export_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+
+  # I3: injected rows (an image's encoder rows, bidirectional) in Gemma 3
+  # 4B QAT's prefill against llama.cpp's mtmd (golden docs/experiments/
+  # m35-i3-embedding-injection/golden, generator tools/reference/
+  # gemma3_mtmd_golden.py, through support/golden.h).
+  add_executable(injected_rows_gpu_test injected_rows_gpu_test.cc)
+  target_link_libraries(injected_rows_gpu_test PRIVATE llmp_engine llmp_ggml_kernels llmp_runtime
+                                                       llmp_runner_kernels llmp_components
+                                                       llmp_spec llmp_artifact llmp_json
+                                                       llmp_test_golden llmp_test_v1_frozen)
+  llmp_gpu_gtest(injected_rows_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 endif()
 

@@ -82,6 +82,25 @@ base::Sha256Digest HostInputIdentity(const StepRequest& request) {
     const std::array<std::uint32_t, 2> feature{static_cast<std::uint32_t>(work.feature.kind),
                                                work.feature.position};
     bytes(std::as_bytes(std::span(feature)));
+    // A hidden step's port and writes, and injected rows (their places,
+    // values or device ranges), spans and rotary positions: a prepared
+    // batch step's copies and staging follow them.
+    const std::array<std::uint64_t, 3> port{work.port.address, work.port.bytes,
+                                            static_cast<std::uint64_t>(work.port.owner)};
+    bytes(std::as_bytes(std::span(port)));
+    bytes(std::as_bytes(work.writes));
+    for (const InjectedRows& r : work.injected) {
+      const std::array<std::uint64_t, 5> at{r.first, r.rows, r.device, r.device_bytes,
+                                            static_cast<std::uint64_t>(r.owner)};
+      bytes(std::as_bytes(std::span(at)));
+      // Host values are borrowed unchanged for the step (InjectedRows'
+      // contract): their place and size name them, not a hash of bytes.
+      const std::array<std::uint64_t, 2> values{reinterpret_cast<std::uintptr_t>(r.values.data()),
+                                                r.values.size_bytes()};
+      bytes(std::as_bytes(std::span(values)));
+    }
+    bytes(std::as_bytes(work.spans));
+    bytes(std::as_bytes(work.rope_positions));
   }
   return hash.Finish();
 }
@@ -151,8 +170,16 @@ std::expected<void, StepRefusal> StepTransaction::ValidateAuthorization(
          permit->past_ != segment.past || permit->rows_ != segment.rows ||
          permit->outputs_ != segment.outputs || permit->want_head_ != segment.want_head ||
          permit->greedy_ != segment.greedy || permit->hidden_ != segment.hidden ||
+         permit->embeds_ != segment.embeds || permit->spans_ != segment.spans ||
          permit->feature_.kind != feature.kind || permit->feature_.position != feature.position))
       return Refused("step differs from its exact execution permit", true, segment.slot);
+    // Injected rows and spans only where the shape takes them, as sorted
+    // spans of the segment's rows (a value staged nowhere is never lost).
+    if (const auto& w = request.work[segment_index];
+        (!w.injected.empty() && !segment.embeds) || (!w.spans.empty() && !segment.spans) ||
+        !SortedSpans(w.injected, segment.rows) || !SortedSpans(w.spans, segment.rows))
+      return Refused("a segment's injected rows or spans are not its shape's sorted spans", true,
+                     segment.slot);
     if (shape.stage != 0 && !runner_.slots_.layout(shape.stage).borrowed.empty() &&
         !runner_.slots_.borrowed(segment.slot, 0) &&
         (!permit || !permit->borrowed_ ||
@@ -438,8 +465,12 @@ Status StepTransaction::PrepareBatch(
     std::uint64_t proofs = 0, ranges = 0, largest_ranges = 0, side_bytes = 0, side_inputs = 0,
                   row_plans = 0;
     std::uint64_t retained_rows = 0, scratch_rows = 0;
+    std::uint64_t embed_copies = 0;  // a device range's copy at most a row (EmitFeatureCopies)
     for (const auto& input : program.inputs()) {
       if (input.kind == kn::InputKind::kFeatures) ++feature_ports;
+      if (input.kind == kn::InputKind::kEmbeds && input.segment < shape.segments.size() &&
+          !add(embed_copies, 1, shape.segments[input.segment].rows))
+        return Error("batch injected-row copy count overflows");
       if (input.kind != kn::InputKind::kSideRows) continue;
       ++side_inputs;
       if (input.bytes % sizeof(std::int32_t)) return Error("batch side-row input is not I32");
@@ -485,6 +516,7 @@ Status StepTransaction::PrepareBatch(
     std::uint64_t feature_bound = 0;
     if (__builtin_mul_overflow(feature_ports, std::uint64_t{2}, &feature_bound) ||
         __builtin_mul_overflow(std::uint64_t{owners}, feature_bound, &feature_copies) ||
+        __builtin_add_overflow(feature_copies, embed_copies, &feature_copies) ||
         __builtin_mul_overflow(std::uint64_t{owners}, tap_ports, &tap_copies))
       return Error("batch copy descriptor extent overflows");
     std::uint64_t bytes = sizeof(StepTransaction) + sizeof(Frame) + 512;
@@ -918,16 +950,41 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
         return values.Finish();
       case kn::InputKind::kPositions:
         // In `sections` copies, one after another (a multi-section
-        // rotation's).
+        // rotation's), each a segment's rotary positions where its work
+        // names them (M-RoPE's), else its positions.
         for (std::uint32_t sec = 0; sec < std::max<std::uint32_t>(in.sections, 1); ++sec) {
           for (std::size_t i = 0; i < shape.segments.size(); ++i) {
             if (!joined && i != segment) continue;
-            for (std::uint32_t r = 0; r < shape.segments[i].rows; ++r) {
-              values.push_back(static_cast<std::int32_t>(shape.segments[i].past + r));
+            const auto rope = request.work[i].rope_positions;
+            const std::uint32_t rows = shape.segments[i].rows;
+            if (!rope.empty() &&
+                (in.sections <= 1 || rope.size() != std::size_t{in.sections} * rows))
+              return Error(
+                  std::format("rotary positions of {} values for a step's {} positions of {} rows",
+                              rope.size(), in.sections, rows));
+            for (std::uint32_t r = 0; r < rows; ++r) {
+              values.push_back(rope.empty() ? static_cast<std::int32_t>(shape.segments[i].past + r)
+                                            : rope[(std::size_t{sec} * rows) + r]);
             }
           }
         }
         return values.Finish();
+      case kn::InputKind::kEmbeds:
+        if (joined || !shape.segments[segment].embeds) return Error("injected rows of no segment");
+        return step_inputs::WriteEmbeds(request.work[segment].injected,
+                                        shape.segments[segment].rows, out);
+      case kn::InputKind::kEmbedRows: {
+        if (!joined) return Error("the injected rows' map is the step's");
+        std::array<std::span<const InjectedRows>, Frame::kOwners> injected{};
+        for (std::size_t i = 0; i < shape.segments.size(); ++i)
+          injected[i] = request.work[i].injected;
+        return step_inputs::WriteEmbedRows(shape, std::span(injected).first(shape.segments.size()),
+                                           out);
+      }
+      case kn::InputKind::kSpanEnds:
+        if (joined || !shape.segments[segment].spans) return Error("span ends of no segment");
+        return step_inputs::WriteSpanEnds(shape.segments[segment], request.work[segment].spans,
+                                          out);
       case kn::InputKind::kSideRows: {
         const auto ids = std::span(side_rows[index]);
         if (ids.size_bytes() != out.size()) {
@@ -977,6 +1034,10 @@ std::expected<void, StepRefusal> StepTransaction::Stage(Frame& frame) {
             }
           }
           return rows.Finish();
+        }
+        if (in.spans) {
+          if (joined || !shape.segments[segment].spans) return Error("a spans mask of no segment");
+          return WriteComputed(in, shape, out, request.work[segment].spans);
         }
         return WriteComputed(in, shape, out);
       case kn::InputKind::kFeatures:
@@ -1569,10 +1630,35 @@ void StepTransaction::Queue(Frame& frame) {
           copies_queued = true;
           own_wrote = true;  // a drafter's tap cells: the step's own write
         }
+        // A target's injected rows from a device range: copied into the
+        // host staging of their input (device to host) before the input
+        // copies, which then carry them like host values. Every run's
+        // copies leave from the request's current range, outside any
+        // recording, and a replayed graph's input copies read the staging
+        // at its fixed address: no recording holds a range or a row. Only
+        // a drafter's steps read features, and only a target's take
+        // injected rows, so a program's device copies are one or the other.
+        const bool embeds = std::ranges::any_of(program.inputs(), [](const kn::InputSlot& in) {
+          return in.kind == kn::InputKind::kEmbeds;
+        });
         for (const auto& [to, from, bytes] : *features) {
+          std::byte* host = nullptr;
+          if (embeds) {
+            for (const auto& [dst, staged, at] : *copies)
+              if (to >= dst && bytes <= staged && to - dst <= staged - bytes)
+                host = frame.execution.staging() + at + (to - dst);
+            if (host == nullptr) {
+              failure = "injected rows' device range has no staged input";
+              return wrote || saves_queued || copies_queued ? sc::JobResult::kFailed
+                                                            : sc::JobResult::kNotStarted;
+            }
+          }
           if (const providers::DeviceStatus copied =
-                  providers::CopyAsync(native, support::Pointer(to), support::Pointer(from), bytes,
-                                       providers::CopyKind::kDeviceToDevice);
+                  embeds
+                      ? providers::CopyAsync(native, host, support::Pointer(from), bytes,
+                                             providers::CopyKind::kDeviceToHost)
+                      : providers::CopyAsync(native, support::Pointer(to), support::Pointer(from),
+                                             bytes, providers::CopyKind::kDeviceToDevice);
               !copied.ok()) {
             failure = std::format("a step's features: {}", copied.text());
             unknown = true;

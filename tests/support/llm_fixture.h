@@ -278,6 +278,13 @@ class LlmFixture : public ::testing::Test {
         for (auto& segment : hidden.segments) segment.hidden = true;
         parts.config.setup_shapes.push_back(std::move(hidden));
       }
+      if (media_shapes_) {
+        // Prompt chunks with injected rows and spans (I3), measured as the
+        // runtime's ComponentSetupShapes(..., injected_prompts) measures them.
+        auto media = Wide(0, pl::Phase::kPrefill, chunk_rows_, 256, context_rows_, slot_count_);
+        for (auto& segment : media.segments) segment.embeds = segment.spans = true;
+        parts.config.setup_shapes.push_back(std::move(media));
+      }
       if (hidden_port_bytes_ != 0) {
         // A consumer's port: runtime memory of this runner's owner.
         parts.config.kernel_memory.push_back({.name = "hidden port", .bytes = hidden_port_bytes_});
@@ -588,6 +595,7 @@ class LlmFixture : public ::testing::Test {
   // I2: hidden prompt chunks among the setup shapes, and a port of this many
   // bytes mapped as the runner's runtime memory (its base, once prepared).
   bool hidden_shapes_ = false;
+  bool media_shapes_ = false;
   std::uint64_t hidden_port_bytes_ = 0, hidden_port_ = 0;
 };
 

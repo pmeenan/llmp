@@ -353,6 +353,16 @@ enum class InputKind : std::uint8_t {
   // I32 [segment rows]: completed zero-based blocks, capped by
   // visible_capacity (real cells, excluding padding/dummy) and read (scored C).
   kVisibleCells,
+  // Injected rows (slice I3; planner::Segment::embeds, ::spans), the
+  // caller's: F32 [width, segment rows] the segment's injected rows' values
+  // (its other rows' unread), I32 [rows] each step row's row of the
+  // embedding's rows followed by every embeds segment's values in order
+  // (a token row its own, an injected row rows + its values' row), and
+  // I32 [segment rows] each row's last seen position (kMaskBuild's q_end:
+  // a bidirectional span's last row's, else its own).
+  kEmbeds,
+  kEmbedRows,
+  kSpanEnds,
 };
 struct StepInput {
   ir::TensorId tensor{};
@@ -381,6 +391,8 @@ struct SegmentRows {
   std::uint32_t read_cells = 0;
   std::uint32_t outputs = 0;
   std::optional<planner::Phase> origin_phase{};
+  bool embeds = false;  // planner::Segment::embeds
+  bool spans = false;   // planner::Segment::spans
 };
 
 // A verify's save for its commit (components whose state rolls back by
@@ -459,6 +471,13 @@ class StepContext {
   std::vector<CommitSave> TakeSaves() { return std::move(saves_); }
   // The rows' feature, F32 [width, rows].
   ir::TensorId Features(std::uint64_t width);
+  // Injected rows (planner::Segment::embeds): segment s's values, F32
+  // [width, its rows] (kEmbeds), and the step's rows' map (kEmbedRows).
+  ir::TensorId Embeds(std::size_t segment, std::uint64_t width);
+  ir::TensorId EmbedRows();
+  // Segment s's rows' last seen positions (planner::Segment::spans), I32
+  // [its rows] (kSpanEnds): its masks' q_end.
+  ir::TensorId SpanEnds(std::size_t segment);
   // Request physical owner-column preservation for an ordinary product.
   // Finish proves its lineage; no caller supplies an expansion factor.
   void EnableOwnerProducts(bool enabled) { prove_owner_products_ = enabled; }
@@ -486,7 +505,9 @@ class StepContext {
   // Makes every mask a stage's components declared (masks of one segment
   // together, causal first, then by window, a kind's after the plain).
   using MaskKey = MaskDecl;
-  void DeclareMasks(std::span<const MaskKey> masks);
+  // Refused for a segment with bidirectional spans over exact-rows or
+  // chunked-window masks (their kernels and windows would drop the spans).
+  std::expected<void, std::string> DeclareMasks(std::span<const MaskKey> masks);
   // Component-declared host-computed input (`spec`: its HostInputSpec).
   ir::TensorId HostInput(const HostInputSpec& spec, std::size_t segment = ir::kJoinedSegment,
                          const CellKey& cells = {});
@@ -507,7 +528,8 @@ class StepContext {
   std::uint32_t rounded_indexer_context_ = 0;
   planner::Phase phase_ = planner::Phase::kPrefill;
   std::uint16_t component_ = 0;
-  ir::TensorId tokens_{}, positions_{}, output_rows_{}, features_{}, state_row_{};
+  ir::TensorId tokens_{}, positions_{}, output_rows_{}, features_{}, state_row_{}, embed_rows_{};
+  std::map<std::size_t, ir::TensorId> embeds_, span_ends_;
   std::map<std::tuple<std::size_t, CellKey, std::uint64_t, std::uint64_t>, ir::TensorId>
       visible_cells_;
   std::map<std::uint8_t, ir::TensorId> sectioned_;

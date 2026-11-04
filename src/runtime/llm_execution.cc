@@ -1479,6 +1479,29 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
   }
   std::vector<en::HiddenWrite> writes;
   writes.reserve(hidden_writes);
+  // Media prompts' injected rows and spans within their chunks, paid
+  // before they are made.
+  std::size_t media_parts = 0;
+  for (const auto& unit : prepared)
+    if (unit.session && unit.session->media())
+      media_parts += unit.session->injected_.size() + unit.session->media_spans_.size();
+  // Paid only when a unit has them: plain prompts pay nothing new.
+  auto media_payment =
+      media_parts == 0 ? decltype(node_ref_.PrepayHost(0)){}
+                       : node_ref_.PrepayHost(
+                             media_parts * (sizeof(en::InjectedRows) + sizeof(en::RowSpan)) + 128);
+  if (!media_payment) {
+    for (auto& unit : prepared) {
+      if (unit.branch) MarkCapacityRefused(*unit.branch, true);
+      unit.capacity_refused = true;
+      unit.result = Error(media_payment.error());
+    }
+    return Error(media_payment.error());
+  }
+  std::vector<en::InjectedRows> injected;
+  std::vector<en::RowSpan> spans;
+  injected.reserve(media_parts);
+  spans.reserve(media_parts);
   // Declared after its payment: all temporary capacity dies before refund.
   std::vector<en::PrefillUnit> units;
   std::vector<std::size_t> of;
@@ -1492,10 +1515,40 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
     if (unit.branch) MarkCapacityRefused(*unit.branch, false);
     const bool scoring = unit.session && unit.session->scoring();
     const bool hidden = unit.session && unit.session->hidden();
+    const bool media = unit.session && unit.session->media();
     if (unit.branch == nullptr || &unit.branch->model() != this || unit.rows == 0 ||
-        unit.all.size() != std::size_t{unit.past} + unit.rows) {
+        unit.all.size() != std::size_t{unit.past} + unit.rows ||
+        (media && unit.session->step_tokens_.size() < unit.all.size())) {
       unit.result = Error(std::format("{} needs its own nonempty prompt chunks", name_));
       continue;
+    }
+    // A media prompt's chunk: its injected rows and spans in its rows, and
+    // the caller's placeholder tokens (the history keeps the media keys).
+    const std::size_t first_injected = injected.size(), first_span = spans.size();
+    if (media) {
+      const auto& session = *unit.session;
+      en::SpansWithin(std::span<const en::InjectedRows>(session.injected_), unit.past, unit.rows,
+                      injected, &en::InjectedRowsPart);
+      // A chunk holds each bidirectional span it touches whole (PlanRows):
+      // one it would cut, or start inside (a reuse that ended within a span,
+      // only by a media key collision), is refused, never clipped.
+      bool cut = false;
+      for (const en::RowSpan& s : session.media_spans_) {
+        const std::uint64_t end = std::uint64_t{s.first} + s.rows;
+        if (end > unit.past && s.first < std::uint64_t{unit.past} + unit.rows &&
+            (s.first < unit.past || end > std::uint64_t{unit.past} + unit.rows))
+          cut = true;
+      }
+      if (cut) {
+        unit.result = Error(std::format("{}'s prompt chunk [{}, {}) splits a bidirectional span",
+                                        name_, unit.past, unit.past + unit.rows));
+        injected.resize(first_injected);
+        continue;
+      }
+      en::SpansWithin(std::span<const en::RowSpan>(session.media_spans_), unit.past, unit.rows,
+                      spans,
+                      [](const en::RowSpan&, std::uint32_t first, std::uint32_t rows,
+                         std::uint32_t) { return en::RowSpan{.first = first, .rows = rows}; });
     }
     if (unit.session && unit.session->device_first_ && unit.want_head && !scoring &&
         unit.all.size() == unit.session->tokens_.size()) {
@@ -1510,12 +1563,12 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
       const auto prompt_rows = unit.session->prompt_rows();
       const auto current_end = unit.past + unit.rows;
       if (next.rows == 0 && current_end < prompt_rows) {
-        next.rows = PrefillRows(prompt_rows - current_end, max_rows_);
+        next.rows = unit.session->PlanRows(current_end, prompt_rows, max_rows_);
         next.want_head = current_end + next.rows == prompt_rows;
       }
       const auto after = current_end + next.rows;
       if (next.rows != 0 && next.after_rows == 0 && after < prompt_rows) {
-        next.after_rows = PrefillRows(prompt_rows - after, max_rows_);
+        next.after_rows = unit.session->PlanRows(after, prompt_rows, max_rows_);
         next.after_want_head = after + next.after_rows == prompt_rows;
       }
     }
@@ -1533,11 +1586,17 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
                      .greedy = unit.chosen != nullptr,
                      .row_invariant = false,
                      .alone = false,
-                     .hidden = hidden && unit.want_head},
-         .work = {.tokens = unit.all.subspan(unit.past, unit.rows),
+                     .hidden = hidden && unit.want_head,
+                     .embeds = injected.size() != first_injected,
+                     .spans = spans.size() != first_span},
+         .work = {.tokens = media ? std::span<const std::int32_t>(unit.session->step_tokens_)
+                                        .subspan(unit.past, unit.rows)
+                                  : unit.all.subspan(unit.past, unit.rows),
                   .bytes = {},
                   .feature = {},
-                  .history = unit.all},
+                  .history = unit.all,
+                  .injected = std::span(injected).subspan(first_injected),
+                  .spans = std::span(spans).subspan(first_span)},
          .next = next,
          .prompt_end = unit.session ? std::optional(unit.session->prompt_rows()) : std::nullopt,
          .remaining = unit.session ? unit.session->continuation_rows() : std::nullopt,

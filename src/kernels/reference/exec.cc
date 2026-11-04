@@ -1130,14 +1130,22 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
       const auto p = node.Params<ir::MaskParams>();
       LLMP_LOAD(qp, node.src[0]);
       LLMP_LOAD(cp, node.src[1]);
+      // A query's last seen position (q_end): its own without one.
+      Vec qe = qp;
+      if (node.nsrc > 2 && node.src[2].valid()) {
+        LLMP_LOAD(ends, node.src[2]);
+        if (ends.size() != qp.size()) return Fail(ExecError::kGraph, "q_end of other rows");
+        qe = ends;
+      }
       const Ne& on = out_ne();
       const double inf = std::numeric_limits<double>::infinity();
       Vec r(Count(on), -inf);
       for (std::uint64_t row = 0; row < qp.size(); ++row) {
         const auto pos = static_cast<std::int64_t>(qp[row]);
+        const auto end = static_cast<std::int64_t>(qe[row]);
         for (std::uint64_t c = 0; c < cp.size(); ++c) {
           const auto cell = static_cast<std::int64_t>(cp[c]);
-          bool seen = cell >= 0 && cell <= pos;
+          bool seen = cell >= 0 && cell <= end;
           if (p.kind == ir::MaskKind::kWindow) {
             if (p.chunked) {
               seen = seen && pos >= 0 &&

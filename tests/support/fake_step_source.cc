@@ -89,6 +89,9 @@ struct SegmentPlan {
   // output), a cell's bytes each.
   std::uint64_t features = 0, next = 0, feature_bytes = 0;
   std::uint64_t kept = 0;  // a greedy logits head's rows, left in the workspace
+  // Injected rows (planner::Segment::embeds, I3): one F32 a row; a row
+  // whose value is nonzero holds that value's token instead of its own.
+  std::uint64_t embeds = 0;
 };
 
 void* CellTensor::At(std::uint64_t cell) const {
@@ -234,7 +237,14 @@ class FakeProgram final : public kn::StepProgram {
         std::memcpy(At<void>(s.fixed), &hash, sizeof(hash));
         continue;
       }
-      const auto* tokens = At<const std::int32_t>(s.tokens) + s.first;
+      const auto* staged = At<const std::int32_t>(s.tokens) + s.first;
+      std::vector<std::int32_t> row_tokens(staged, staged + s.rows);
+      for (std::uint32_t r = 0; r < s.rows && s.embeds != 0; ++r) {
+        float v = 0;
+        std::memcpy(&v, At<const void>(s.embeds + (r * sizeof(float))), sizeof(v));
+        if (v != 0.0F) row_tokens[r] = static_cast<std::int32_t>(v);
+      }
+      const std::int32_t* tokens = row_tokens.data();
       const auto* positions = At<const std::int32_t>(s.positions) + s.first;
       const auto position_of = [&](std::uint32_t r) {
         return s.past >= 0 ? static_cast<std::int32_t>(s.past + r) : positions[r];
@@ -525,6 +535,14 @@ std::expected<std::unique_ptr<kn::StepProgram>, std::string> FakeStepSource::Bui
                         .tensor = {},
                         .segment = segment,
                         .kind = kn::InputKind::kPositions});
+    }
+    if (seg.embeds) {
+      s.embeds = place(std::uint64_t{seg.rows} * sizeof(float));
+      inputs.push_back({.device_address = s.embeds,
+                        .bytes = std::uint64_t{seg.rows} * sizeof(float),
+                        .tensor = {},
+                        .segment = segment,
+                        .kind = kn::InputKind::kEmbeds});
     }
     first += seg.rows;
     const bool seg_verify = verify || seg.origin_phase == pl::Phase::kVerify;

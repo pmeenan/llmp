@@ -1663,6 +1663,31 @@ whose stored spec is of one of those kinds (`ComponentPipelineBuild`,
   `GenerateVideo`; the image route and the chat and swap-table commands now
   refuse a composite pipeline instead of casting it to an image).
 
+## I3: embedding injection into the LLM prefill graph (2026-11-04)
+
+Prompt rows can take an encoder's rows in place of their token embeddings
+(`execution::Segment::embeds`; values from host memory or a consumer's
+device range, `engine::InjectedRows`), with bidirectional spans
+(`Segment::spans`; `kMaskBuild`'s optional q_end source, staged as a host
+mask) and caller rotary positions (`SegmentWork::rope_positions`, not yet used
+by a model). No prefill chunk splits a span (one it would cut is refused); injected and token prompts join one wave. The
+runtime entry `Llm::Branch::BeginMediaPrompt` keys the history's media rows
+by the media's digest (`Llm::MediaKey`), so a prefix is reused only over the
+same media. On Gemma 3 4B QAT (v1 `gemma3`) with llama.cpp's own encoder rows
+the teacher-forced scores after the image pass bounds written from llama.cpp
+mtmd's own spread (one chunk: mean |Δnll| 0.074, 1 hard mismatch of 51; two
+chunks, the image at a later chunk's start and a joined wave likewise). The
+no-injection control fails them (mean 1.83). The causal-image control exceeds
+the solo mean bound (0.289 against 0.152; bounded only from v2, registered
+after v1 reported it). Device-port rows are bit-equal to host rows across
+captured and replayed steps (jobs `i3-gpu2`, `i3-gpu4`, `i3-gpu5`). The M-RoPE
+position helpers and rotations match transformers on the reference executor;
+no model's step reads rotary positions yet. Chat media stays refused: no
+composition has an encoder (`ModelInfo::vision`). **Open:** no runtime entry
+passes rotary positions (decode after a non-sequential M-RoPE image needs a
+carried offset); the vision tower itself is P3's.
+[Report](experiments/m35-i3-embedding-injection/README.md).
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

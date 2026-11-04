@@ -32,8 +32,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
     std::span<const model::StateLayoutDerived> layouts, std::span<const model::Batching> batching,
     std::uint32_t owners, std::uint32_t read_align, const engine::DecodingMode& mode,
     const engine::NumericalDomain* explicit_domain,
-    std::span<const planner::StepShape> diagnostic_shapes, bool device_tokens,
-    bool hidden_prompts) {
+    std::span<const planner::StepShape> diagnostic_shapes, bool device_tokens, bool hidden_prompts,
+    bool injected_prompts) {
   if (layouts.empty() || layouts.size() != batching.size() || owners == 0 ||
       owners > engine::kMaxRequestSlots || read_align == 0 || read_align % 256 != 0)
     return Error("setup measurement needs the actual stage and owner capacities");
@@ -60,7 +60,7 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   // frontiers, prompt/decode in both output modes, then complete draft frontiers.
   // The ordinary construction payment owns this schedule inventory. Explicit
   // diagnostic entries add exactly their separately prepaid vector capacity.
-  std::size_t capacity = 8 + (mode.drafters.empty() ? 0U : 4U);
+  std::size_t capacity = 8 + (mode.drafters.empty() ? 0U : 4U) + (injected_prompts ? 4U : 0U);
   for (const auto& draft : mode.drafters)
     if (__builtin_add_overflow(capacity, std::size_t{4} + (draft.catch_up ? 8U : 0U), &capacity))
       return Error("setup shape capacity overflows");
@@ -69,8 +69,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   std::vector<planner::StepShape> shapes;
   shapes.reserve(capacity);
   const auto add = [&](std::uint16_t stage, planner::Phase phase, std::uint32_t wanted_owners,
-                       std::uint32_t rows, std::uint32_t outputs, bool greedy,
-                       bool hidden = false) -> std::expected<void, std::string> {
+                       std::uint32_t rows, std::uint32_t outputs, bool greedy, bool hidden = false,
+                       bool injected = false) -> std::expected<void, std::string> {
     const auto& state = layouts[stage];
     const auto& caps = batching[stage];
     if (rows == 0 || rows > state.max_rows ||
@@ -98,7 +98,9 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
                       .outputs = outputs,
                       .want_head = outputs != 0,
                       .greedy = greedy,
-                      .hidden = hidden});
+                      .hidden = hidden,
+                      .embeds = injected,
+                      .spans = injected});
     auto composed = composer->Compose(work);
     if (!composed.refused.empty()) return Error(composed.refused.front().second);
     for (auto& step : composed.steps) {
@@ -122,6 +124,11 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
       if (greedy && !device_tokens) continue;
       if (width == 1 || batching.front().join_prefill)
         if (auto result = add(0, planner::Phase::kPrefill, width, chunk, 1, greedy); !result)
+          return Error(result.error());
+      // A prompt chunk with injected rows and spans (I3).
+      if (injected_prompts && (width == 1 || batching.front().join_prefill))
+        if (auto result = add(0, planner::Phase::kPrefill, width, chunk, 1, greedy, false, true);
+            !result)
           return Error(result.error());
       // A hidden prompt's chunk publishes every row's final norm (I2).
       if (hidden_prompts && !greedy && (width == 1 || batching.front().join_prefill))

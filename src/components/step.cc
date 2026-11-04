@@ -140,7 +140,9 @@ class StepBuilder {
                      .past = s.past,
                      .read_cells = s.read_cells,
                      .outputs = s.outputs,
-                     .origin_phase = s.origin_phase});
+                     .origin_phase = s.origin_phase,
+                     .embeds = s.embeds,
+                     .spans = s.spans});
       first += s.rows;
     }
     return out;
@@ -286,6 +288,14 @@ std::expected<void, std::string> CheckShape(const planner::StepShape& shape) {
     }
     if (s.hidden && (s.greedy || !s.want_head || s.origin_phase)) {
       return Refused("a hidden segment publishes its final norm's rows, never tokens");
+    }
+    // Injected rows and bidirectional spans are a prompt's (an encoder's
+    // rows in a prefill or a teacher-forced score): never a stage's draft,
+    // verify or commit, whose rows are its own tokens.
+    if ((s.embeds || s.spans) &&
+        (shape.stage != 0 || s.origin_phase ||
+         (shape.phase != planner::Phase::kPrefill && shape.phase != planner::Phase::kScore))) {
+      return Refused("injected rows and bidirectional spans enter a target's prompt rows only");
     }
     if (s.past > std::numeric_limits<std::uint32_t>::max() - s.rows) {
       return Refused("a segment's positions overflow");
@@ -1151,6 +1161,35 @@ ir::TensorId StepContext::Features(std::uint64_t width) {
   return features_;
 }
 
+ir::TensorId StepContext::Embeds(std::size_t segment, std::uint64_t width) {
+  if (const auto at = embeds_.find(segment); at != embeds_.end()) return at->second;
+  const ir::TensorId id =
+      Input(InputKind::kEmbeds, static_cast<std::uint8_t>(segment),
+            ir::Dense(format::Encoding::kF32, ir::ShapeOf({width, segments_.at(segment).rows})), {},
+            0, std::format("embeds.{}", segment));
+  embeds_.emplace(segment, id);
+  return id;
+}
+
+ir::TensorId StepContext::EmbedRows() {
+  if (!embed_rows_.valid()) {
+    embed_rows_ =
+        Input(InputKind::kEmbedRows, ir::kJoinedSegment,
+              ir::Dense(format::Encoding::kI32, ir::ShapeOf({rows_})), {}, 0, "embed_rows");
+  }
+  return embed_rows_;
+}
+
+ir::TensorId StepContext::SpanEnds(std::size_t segment) {
+  if (const auto at = span_ends_.find(segment); at != span_ends_.end()) return at->second;
+  const ir::TensorId id =
+      Input(InputKind::kSpanEnds, static_cast<std::uint8_t>(segment),
+            ir::Dense(format::Encoding::kI32, ir::ShapeOf({segments_.at(segment).rows})), {}, 0,
+            std::format("span_ends.{}", segment));
+  span_ends_.emplace(segment, id);
+  return id;
+}
+
 ir::TensorId StepContext::StoreCells(std::size_t segment, const CellKey& cells) {
   const auto key = std::pair{segment, cells};
   if (const auto at = store_cells_.find(key); at != store_cells_.end()) return at->second;
@@ -1384,7 +1423,17 @@ ir::TensorId StepContext::Saved(const Instance& in, std::string_view what, std::
   return id;
 }
 
-void StepContext::DeclareMasks(std::span<const MaskKey> masks) {
+std::expected<void, std::string> StepContext::DeclareMasks(std::span<const MaskKey> masks) {
+  // Bidirectional spans (q_end) are host masks of a plain or windowed
+  // causal kind: an exact-rows mask (a kernel that builds its own causal
+  // rows from positions) or a chunked window would drop or misplace them.
+  for (std::size_t s = 0; s < segments_.size(); ++s) {
+    if (!segments_[s].spans) continue;
+    for (const MaskKey& key : masks)
+      if (!key.ahead && (key.exact || key.chunked))
+        return std::unexpected(
+            "bidirectional spans in a stage whose masks are exact-rows or chunked windows");
+  }
   // Causal first, then by window (each window's plain before its kind's);
   // cells within.
   std::vector<MaskKey> order(masks.begin(), masks.end());
@@ -1406,14 +1455,21 @@ void StepContext::DeclareMasks(std::span<const MaskKey> masks) {
                             .chunked = key.chunked,
                             .window = key.window};
       if (key.ahead) params.kind = ir::MaskKind::kAhead;
+      const std::uint64_t mask_rows = key.exact ? seg.rows : Pad(seg.rows, kMaskRowAlign);
+      // A segment with bidirectional spans (an injected image's rows): its
+      // rows see up to their span's last row (kMaskBuild's q_end). A block
+      // drafter's ahead mask sees later rows already; no span joins it.
       const ir::TensorId mask =
-          b_.MaskBuild(positions, held, key.exact ? seg.rows : Pad(seg.rows, kMaskRowAlign), params,
-                       format::Encoding::kF16);
+          seg.spans && !key.ahead
+              ? b_.MaskBuild(positions, held, SpanEnds(s), mask_rows, params,
+                             format::Encoding::kF16)
+              : b_.MaskBuild(positions, held, mask_rows, params, format::Encoding::kF16);
       b_.SetJoined();
       b_.SetComponent(component_);
       masks_.emplace(std::pair{s, key}, mask);
     }
   }
+  return {};
 }
 
 ir::TensorId StepContext::HostInput(const HostInputSpec& spec, std::size_t segment,
@@ -1763,7 +1819,7 @@ std::expected<std::vector<std::vector<std::optional<Stateful>>>, std::string> Bi
       slot = std::move(st);
     }
   }
-  ctx.DeclareMasks(masks);
+  if (auto declared = ctx.DeclareMasks(masks); !declared) return Refused(declared.error());
   return stateful;
 }
 
@@ -2033,6 +2089,29 @@ std::expected<StepGraph, std::string> BuildStep(const spec::ModelSpec& spec, std
   auto embedded = emit(*instances->embedding, flow, {}, 0, true);
   if (!embedded) return Refused(std::format("embedding: {}", embedded.error()));
   follow(flow, *embedded);
+  // Injected rows (planner::Segment::embeds; docs/engine.md, "Injected
+  // rows"): an encoder's rows replace the embedding's rows of the rows the
+  // segment's work names, as they are (llama.cpp's and transformers' raw
+  // multimodal embeddings take no token scale). One gather over the
+  // embedding's rows followed by each embeds segment's values: a token row
+  // keeps its own row, an injected row takes its value's.
+  if (std::ranges::any_of(ctx.segments(), &SegmentRows::embeds)) {
+    // What else reads the tokens (a side input's lookup, an embedding that
+    // makes the streams itself) would read a placeholder's: refused.
+    if (!instances->side.empty() || flow.residual.valid() || !instances->embedding->def->row_local)
+      return Refused("injected rows need a row-local embedding whose stream alone the tokens make");
+    ir::Builder& b = sb.b();
+    const std::uint64_t width = b.tensor(flow.stream).ne(0);
+    if (b.tensor(flow.stream).format.encoding != format::Encoding::kF32 ||
+        b.tensor(flow.stream).shape().ne != ir::ShapeOf({width, ctx.rows()}).ne)
+      return Refused("injected rows need an F32 [width, rows] embedding stream");
+    b.SetComponent(kFrameworkComponent);
+    b.SetJoined();
+    ir::TensorId table = flow.stream;
+    for (std::size_t s = 0; s < ctx.segments().size(); ++s)
+      if (ctx.segments()[s].embeds) table = b.Concat(table, ctx.Embeds(s, width), 1);
+    flow.stream = b.GetRows(table, ctx.EmbedRows());
+  }
   // The side inputs, then the streams made from the embedding (unless it
   // made them itself: an MTP drafter's).
   for (std::size_t i = 0; i < instances->side.size(); ++i) {
@@ -2496,7 +2575,7 @@ std::expected<ComponentGraph, std::string> BuildComponent(
                        .chunked = m.chunked});
     }
   }
-  ctx.DeclareMasks(masks);
+  if (auto declared = ctx.DeclareMasks(masks); !declared) return std::unexpected(declared.error());
   struct Ids {
     ir::TensorId stream_in, stream_out, residual_in, residual_out, carry_in, carry_out, carry2_in,
         carry2_out, side_in;
@@ -2616,6 +2695,10 @@ std::expected<void, std::string> EmitInputValues(const StepInput& input,
       return Refused("a lone component's stream, streams, carry or side input are the caller's");
     case InputKind::kFeatures:
       return Refused("a feature's values are the caller's");
+    case InputKind::kEmbeds:
+    case InputKind::kEmbedRows:
+    case InputKind::kSpanEnds:
+      return Refused("injected rows and their spans are the caller's");
     case InputKind::kSideRows:
       return Refused("a side table's rows are the caller's (its source's lookup)");
     case InputKind::kCommitRows:

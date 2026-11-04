@@ -3051,4 +3051,384 @@ TEST_F(HiddenPromptLlmTest, RowsAndSpansPackAcrossChunksAndJoinOnlyHiddenPeers) 
   }
   Close();
 }
+
+// A hidden step's port writes are queued outside its recording (with the
+// carries): the same plan captured and replayed publishes each run's rows
+// into that run's port range, for other prompts and other offsets.
+TEST_F(HiddenPromptLlmTest, ReplayedHiddenStepsWriteEachRunsOwnPort) {
+  hidden_shapes_ = true;
+  hidden_port_bytes_ = 4 * kExtent;
+  Start(false, false);
+  ASSERT_NE(hidden_port_, 0U);
+  rt::Llm::Branch& a = BranchAt(0);
+  Open({&a});
+  const std::uint64_t span = 64 * kRow;  // one 64-row chunk, every row published
+  const std::vector<std::vector<std::int32_t>> prompts{Prompt(64, 3), Prompt(64, 9), Prompt(64, 3),
+                                                       Prompt(64, 17)};
+  for (std::size_t i = 0; i < prompts.size(); ++i) {
+    ASSERT_TRUE(a.Clear());
+    auto session = a.BeginHiddenPrompt(
+        prompts[i], {}, {.address = hidden_port_ + (i * span), .bytes = span, .owner = 0});
+    ASSERT_TRUE(session.has_value()) << session.error();
+    EXPECT_EQ(RunAlone(**session), 64U);
+    ASSERT_TRUE((*session)->Finish());
+  }
+  EXPECT_GE(llm_->graphs().replayed, 2U);
+  std::vector<std::vector<std::byte>> rows;
+  for (std::size_t i = 0; i < prompts.size(); ++i) rows.push_back(ReadPort(i * span, span));
+  // The same prompt twice: the same rows at both offsets; other prompts' differ.
+  EXPECT_EQ(rows[0], rows[2]);
+  EXPECT_NE(rows[0], rows[1]);
+  EXPECT_NE(rows[1], rows[3]);
+  EXPECT_NE(rows[0], rows[3]);
+  Close();
+}
+
+// I3: Branch::BeginMediaPrompt and the RunPrefill media path on the fake
+// backend (its injected rows' values stand for the rows' tokens): the values
+// reach the step, the history keys the media rows by digest (a prefix is
+// reused over the same media only), chunks never split a bidirectional
+// span, media and token prompts join one wave, and the refusals.
+class MediaPromptLlmTest : public LlmFixture {
+ protected:
+  // The fake's logits row's choice (its argmax).
+  static std::int32_t Argmax(const std::vector<float>& row) {
+    return static_cast<std::int32_t>(std::ranges::max_element(row) - row.begin());
+  }
+  struct Ran {
+    std::vector<float> last;
+    std::uint32_t reused = 0, chunks = 0;
+  };
+  Ran RunAlone(rt::Llm::PromptSession& session) {
+    while (!session.done()) {
+      auto advanced = session.Advance();
+      EXPECT_TRUE(advanced) << Why(advanced);
+      if (!advanced) break;
+    }
+    Ran out{.last = session.last(), .reused = session.reused(), .chunks = session.run().chunks};
+    EXPECT_TRUE(session.Finish());
+    return out;
+  }
+};
+
+TEST_F(MediaPromptLlmTest, AModelWithoutInjectedShapesRefusesMediaPrompts) {
+  Start(false, false);
+  const auto prompt = Prompt(100, 3);
+  const std::vector<float> values(10, 5.0F);
+  const std::array media{rt::Llm::PromptMedia{.first = 20, .rows = 10, .values = values}};
+  auto begun = BranchAt(0).BeginMediaPrompt(prompt, media);
+  ASSERT_FALSE(begun.has_value());
+  EXPECT_NE(begun.error().find("not set up for injected rows"), std::string::npos) << begun.error();
+}
+
+TEST_F(MediaPromptLlmTest, InjectedRowsReachTheStepAndPrefixesAreKeyedByTheMedia) {
+  media_shapes_ = true;
+  Start(false, false);
+  ASSERT_EQ(llm_->runner().embeds_row_bytes(), sizeof(float));
+  const auto prompt = Prompt(150, 3);
+  rt::Llm::Branch& a = BranchAt(0);
+  // The media rows: the prompt's last 40 (so the head's row is one), each
+  // value a token the fake's row then holds.
+  std::vector<float> values(40), others(40);
+  for (std::size_t r = 0; r < 40; ++r) {
+    values[r] = static_cast<float>(1 + (r % 50));
+    others[r] = static_cast<float>(2 + (r % 50));
+  }
+  const llmp::base::Sha256Digest d1{1}, d2{2};
+  const std::array media{
+      rt::Llm::PromptMedia{.first = 110, .rows = 40, .values = values, .digest = d1}};
+  // Refusals before any work: values of another width, unsorted media, a
+  // bidirectional span wider than the 64-row chunk, a turn boundary inside one.
+  const std::vector<float> short_values(39);
+  EXPECT_FALSE(a.BeginMediaPrompt(
+      prompt, std::array{rt::Llm::PromptMedia{.first = 110, .rows = 40, .values = short_values}}));
+  const std::vector<float> wide(70, 3.0F);
+  EXPECT_FALSE(a.BeginMediaPrompt(
+      prompt, std::array{rt::Llm::PromptMedia{.first = 10, .rows = 70, .values = wide}}));
+  EXPECT_FALSE(a.BeginMediaPrompt(prompt, media, /*stable_boundary=*/120));
+  EXPECT_FALSE(a.HasRetainedState());
+  Open({&a});
+  auto first = a.BeginMediaPrompt(prompt, media);
+  ASSERT_TRUE(first.has_value()) << first.error();
+  EXPECT_TRUE((*first)->media());
+  const Ran one = RunAlone(**first);
+  // Chunks of 64 that never split the span [110, 150): 64, 46, then 40.
+  EXPECT_EQ(one.chunks, 3U);
+  // The head's row is the last media row: its value's token, not the
+  // prompt's placeholder.
+  ASSERT_EQ(one.last.size(), kWidth);
+  EXPECT_EQ(Argmax(one.last), ts::FakeLogit(static_cast<std::int32_t>(values.back()), 149, kWidth));
+  EXPECT_NE(Argmax(one.last), ts::FakeLogit(prompt.back(), 149, kWidth));
+  // The history holds the media's keys at its rows, the tokens elsewhere.
+  ASSERT_EQ(a.history().size(), prompt.size());
+  for (std::uint32_t r = 0; r < 150; ++r)
+    EXPECT_EQ(a.history()[r], r < 110 ? prompt[r] : rt::Llm::MediaKey(d1, r - 110)) << r;
+  // The next turn (the prompt and more text) over the same media reuses
+  // the whole history; over other media at the same rows (another digest)
+  // the history is no prefix of it, so nothing is reused (no turn
+  // checkpoint here).
+  std::vector<std::int32_t> next(prompt.begin(), prompt.end());
+  for (const std::int32_t t : Prompt(20, 11)) next.push_back(t);
+  auto again = a.BeginMediaPrompt(next, media);
+  ASSERT_TRUE(again.has_value()) << again.error();
+  EXPECT_EQ(RunAlone(**again).reused, 150U);
+  ASSERT_TRUE(a.Clear());
+  auto seeded = a.BeginMediaPrompt(prompt, media);
+  ASSERT_TRUE(seeded.has_value()) << seeded.error();
+  RunAlone(**seeded);
+  const std::array other{
+      rt::Llm::PromptMedia{.first = 110, .rows = 40, .values = others, .digest = d2}};
+  auto changed = a.BeginMediaPrompt(next, other);
+  ASSERT_TRUE(changed.has_value()) << changed.error();
+  const Ran two = RunAlone(**changed);
+  EXPECT_EQ(two.reused, 0U);
+  ASSERT_EQ(a.history().size(), next.size());
+  EXPECT_EQ(a.history()[110], rt::Llm::MediaKey(d2, 0));
+  // Nor do the placeholder tokens themselves match the media's keys.
+  ASSERT_TRUE(a.Clear());
+  auto reseeded = a.BeginMediaPrompt(prompt, media);
+  ASSERT_TRUE(reseeded.has_value()) << reseeded.error();
+  RunAlone(**reseeded);
+  auto plain = a.BeginPrompt(next);
+  ASSERT_TRUE(plain.has_value()) << plain.error();
+  EXPECT_EQ(RunAlone(**plain).reused, 0U);
+  Close();
+}
+
+TEST_F(MediaPromptLlmTest, InjectedRowsFromADevicePortEqualTheHostValues) {
+  media_shapes_ = true;
+  hidden_port_bytes_ = kExtent;  // a consumer's device range (the fixture's runtime region)
+  Start(false, false);
+  ASSERT_NE(hidden_port_, 0U);
+  const auto prompt = Prompt(100, 7);
+  std::vector<float> values(30);
+  for (std::size_t r = 0; r < values.size(); ++r) values[r] = static_cast<float>(3 + (r % 40));
+  // The encoder stage's output, written to its port by a job of its own.
+  {
+    std::vector<llmp::catalog::ExtentId> staging;
+    auto host = node_->Pinned(kExtent, 0, staging);
+    ASSERT_TRUE(host.has_value());
+    std::memcpy(*host, values.data(), values.size() * sizeof(float));
+    ASSERT_TRUE(node_->Job(
+        llm_->request_closure(),
+        [&](llmp::providers::NativeStream native) {
+          return llmp::providers::CopyAsync(native, en::support::Pointer(hidden_port_), *host,
+                                            values.size() * sizeof(float),
+                                            llmp::providers::CopyKind::kHostToDevice)
+                         .ok()
+                     ? llmp::scheduler::JobResult::kQueued
+                     : llmp::scheduler::JobResult::kUnknown;
+        },
+        "write the encoder's port", llm_->paged().stream()));
+    ASSERT_TRUE(node_->FreePinned(*host));
+  }
+  rt::Llm::Branch& a = BranchAt(0);
+  rt::Llm::Branch& b = BranchAt(1);
+  Open({&a, &b});
+  const std::array host_media{
+      rt::Llm::PromptMedia{.first = 70, .rows = 30, .values = values, .digest = {4}}};
+  const std::array port_media{rt::Llm::PromptMedia{.first = 70,
+                                                   .rows = 30,
+                                                   .digest = {4},
+                                                   .device = hidden_port_,
+                                                   .device_bytes = 30 * sizeof(float),
+                                                   .owner = 0}};
+  // A range of other bytes, or one that is no owner's memory, is refused.
+  const std::array short_port{rt::Llm::PromptMedia{
+      .first = 70, .rows = 30, .device = hidden_port_, .device_bytes = 29 * sizeof(float)}};
+  EXPECT_FALSE(b.BeginMediaPrompt(prompt, short_port));
+  auto from_host = a.BeginMediaPrompt(prompt, host_media);
+  ASSERT_TRUE(from_host.has_value()) << from_host.error();
+  const Ran host = RunAlone(**from_host);
+  auto from_port = b.BeginMediaPrompt(prompt, port_media);
+  ASSERT_TRUE(from_port.has_value()) << from_port.error();
+  const Ran port = RunAlone(**from_port);
+  EXPECT_EQ(Argmax(port.last), ts::FakeLogit(static_cast<std::int32_t>(values.back()), 99, kWidth));
+  EXPECT_EQ(host.last, port.last);
+  EXPECT_EQ(a.history(), b.history());
+  Close();
+}
+
+// The same step plan captured and replayed (D-090) over host values, a
+// device port, the port at another row and other places in the chunk, and
+// host values again: every run's rows are its own request's (no recording
+// holds a range, a row or another request's values).
+TEST_F(MediaPromptLlmTest, ReplayedStepsTakeEachRequestsOwnInjectedRows) {
+  media_shapes_ = true;
+  hidden_port_bytes_ = kExtent;
+  Start(false, false);
+  ASSERT_NE(hidden_port_, 0U);
+  const auto prompt = Prompt(64, 5);  // one chunk: the same plan every run
+  std::vector<float> port_values(256);
+  for (std::size_t r = 0; r < port_values.size(); ++r)
+    port_values[r] = static_cast<float>(1 + (r % 57));
+  {
+    std::vector<llmp::catalog::ExtentId> staging;
+    auto host = node_->Pinned(kExtent, 0, staging);
+    ASSERT_TRUE(host.has_value());
+    std::memcpy(*host, port_values.data(), port_values.size() * sizeof(float));
+    ASSERT_TRUE(node_->Job(
+        llm_->request_closure(),
+        [&](llmp::providers::NativeStream native) {
+          return llmp::providers::CopyAsync(native, en::support::Pointer(hidden_port_), *host,
+                                            port_values.size() * sizeof(float),
+                                            llmp::providers::CopyKind::kHostToDevice)
+                         .ok()
+                     ? llmp::scheduler::JobResult::kQueued
+                     : llmp::scheduler::JobResult::kUnknown;
+        },
+        "write the encoder's port", llm_->paged().stream()));
+    ASSERT_TRUE(node_->FreePinned(*host));
+  }
+  std::vector<float> first(24, 11.0F), last(24, 44.0F);
+  first.back() = 13.0F;
+  last.back() = 46.0F;
+  struct Run {
+    std::uint32_t at, rows;
+    const std::vector<float>* values;  // null: the port, from `port_row`
+    std::uint32_t port_row;
+    std::int32_t want;  // the last row's token
+  };
+  const std::vector<Run> runs{
+      {.at = 40, .rows = 24, .values = &first, .port_row = 0, .want = 13},
+      {.at = 40,
+       .rows = 24,
+       .values = nullptr,
+       .port_row = 0,
+       .want = static_cast<std::int32_t>(port_values[23])},
+      {.at = 44,
+       .rows = 20,
+       .values = nullptr,
+       .port_row = 100,
+       .want = static_cast<std::int32_t>(port_values[119])},
+      {.at = 40,
+       .rows = 24,
+       .values = nullptr,
+       .port_row = 7,
+       .want = static_cast<std::int32_t>(port_values[30])},
+      {.at = 40, .rows = 24, .values = &last, .port_row = 0, .want = 46},
+  };
+  rt::Llm::Branch& a = BranchAt(0);
+  Open({&a});
+  for (std::size_t i = 0; i < runs.size(); ++i) {
+    const Run& r = runs[i];
+    SCOPED_TRACE(i);
+    ASSERT_TRUE(a.Clear());
+    const std::array media{rt::Llm::PromptMedia{
+        .first = r.at,
+        .rows = r.rows,
+        .values =
+            r.values != nullptr ? std::span<const float>(*r.values) : std::span<const float>{},
+        .digest = {static_cast<std::uint8_t>(i + 1)},
+        .device = r.values != nullptr ? 0 : hidden_port_ + (std::uint64_t{r.port_row} * 4),
+        .device_bytes = r.values != nullptr ? 0 : std::uint64_t{r.rows} * 4,
+        .owner = 0}};
+    auto session = a.BeginMediaPrompt(prompt, media);
+    ASSERT_TRUE(session.has_value()) << session.error();
+    const Ran ran = RunAlone(**session);
+    EXPECT_EQ(Argmax(ran.last), ts::FakeLogit(r.want, 63, kWidth));
+  }
+  // The later runs replayed the plan's recording.
+  EXPECT_GE(llm_->graphs().replayed, 2U);
+  Close();
+}
+
+// A history that ends inside a span (a shorter media of the same digest
+// before it: only a key collision, or a digest reused for other rows, makes
+// one) is not reused past the span's start: the live history cannot be cut
+// there and no turn checkpoint precedes it, so the prompt is prefilled from
+// its start, the span whole, and completes (RunPrefill's refusal of a chunk
+// starting inside a span stays the backstop).
+TEST_F(MediaPromptLlmTest, AReuseEndingInsideASpanIsRoundedDownToItsStart) {
+  media_shapes_ = true;
+  Start(false, false);
+  const auto prompt = Prompt(150, 3);
+  std::vector<float> values(40, 6.0F);
+  const llmp::base::Sha256Digest d{3};
+  rt::Llm::Branch& a = BranchAt(0);
+  Open({&a});
+  const auto head = std::span(prompt).first(130);
+  const std::array part{rt::Llm::PromptMedia{
+      .first = 110, .rows = 20, .values = std::span(values).first(20), .digest = d}};
+  auto first = a.BeginMediaPrompt(head, part);
+  ASSERT_TRUE(first.has_value()) << first.error();
+  RunAlone(**first);
+  ASSERT_EQ(a.history().size(), 130U);
+  const std::array whole{
+      rt::Llm::PromptMedia{.first = 110, .rows = 40, .values = values, .digest = d}};
+  auto second = a.BeginMediaPrompt(prompt, whole);
+  ASSERT_TRUE(second.has_value()) << second.error();
+  EXPECT_EQ((*second)->remaining_rows(), 150U);
+  const Ran ran = RunAlone(**second);
+  EXPECT_EQ(ran.reused, 0U);
+  EXPECT_EQ(ran.chunks, 3U);  // 64, 46 (cut before the span), 40
+  EXPECT_EQ(Argmax(ran.last), ts::FakeLogit(6, 149, kWidth));
+  ASSERT_EQ(a.history().size(), 150U);
+  EXPECT_EQ(a.history()[149], rt::Llm::MediaKey(d, 39));
+  Close();
+}
+
+// A span the chunk tiling would cut (PrefillRows rounds a chunk of 1,024
+// rows or more down to its tile) is taken whole: 600 text rows, a 1,025-row
+// span and 6 tail rows at 2,048 rows a chunk run as 600, 1,025 and 6.
+TEST_F(MediaPromptLlmTest, ATiledChunkNeverSplitsASpan) {
+  media_shapes_ = true;
+  context_rows_ = 4096;
+  chunk_rows_ = 2048;
+  Start(false, false);
+  const auto prompt = Prompt(1631, 3);
+  std::vector<float> values(1025, 9.0F);
+  values.back() = 21.0F;
+  const std::array media{
+      rt::Llm::PromptMedia{.first = 600, .rows = 1025, .values = values, .digest = {5}}};
+  rt::Llm::Branch& a = BranchAt(0);
+  Open({&a});
+  auto session = a.BeginMediaPrompt(prompt, media);
+  ASSERT_TRUE(session.has_value()) << session.error();
+  std::vector<std::uint32_t> chunks;
+  while (!(*session)->done()) {
+    const auto unit = (*session)->NextUnit();
+    ASSERT_TRUE(unit.has_value()) << unit.error();
+    if (unit->phase == rt::Llm::PromptSession::Phase::kChunk) chunks.push_back(unit->rows);
+    auto advanced = (*session)->Advance();
+    ASSERT_TRUE(advanced) << Why(advanced);
+  }
+  EXPECT_EQ(chunks, (std::vector<std::uint32_t>{600, 1025, 6}));
+  ASSERT_TRUE((*session)->Finish());
+  Close();
+}
+
+TEST_F(MediaPromptLlmTest, MediaAndTokenPromptsJoinOneWave) {
+  media_shapes_ = true;
+  Start(false, false);
+  const auto prompt = Prompt(64, 5);
+  std::vector<float> values(16, 7.0F);
+  const std::array media{
+      rt::Llm::PromptMedia{.first = 48, .rows = 16, .values = values, .digest = {9}}};
+  rt::Llm::Branch& a = BranchAt(0);
+  rt::Llm::Branch& b = BranchAt(1);
+  Open({&a, &b});
+  auto image = a.BeginMediaPrompt(prompt, media);
+  ASSERT_TRUE(image.has_value()) << image.error();
+  auto text = b.BeginPrompt(prompt);
+  ASSERT_TRUE(text.has_value()) << text.error();
+  for (auto* s : {image->get(), text->get()})
+    while (!s->done() && s->NextUnit() &&
+           s->NextUnit()->phase != rt::Llm::PromptSession::Phase::kChunk)
+      ASSERT_TRUE(s->Advance());
+  EXPECT_TRUE((*image)->CanJoin(**text));
+  const auto joined = llm_->counts().joined_prefill_steps;
+  const std::array<rt::PrefillGoOn, 2> go_on{};
+  const std::array<rt::Llm::PromptSession*, 2> both = {image->get(), text->get()};
+  auto ran = llm_->RunPromptWave(both, go_on);
+  ASSERT_TRUE(ran) << Why(ran);
+  EXPECT_EQ(llm_->counts().joined_prefill_steps, joined + 1);
+  ASSERT_TRUE((*image)->done());
+  ASSERT_TRUE((*text)->done());
+  // Each owner's head: the image's its value's token, the text's its own.
+  EXPECT_EQ(Argmax((*image)->last()), ts::FakeLogit(7, 63, kWidth));
+  EXPECT_EQ(Argmax((*text)->last()), ts::FakeLogit(prompt.back(), 63, kWidth));
+  for (auto* s : {image->get(), text->get()}) ASSERT_TRUE(s->Finish());
+  Close();
+}
 }  // namespace

@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 
+#include "engine/injected_rows.h"
 #include "kernels/common/step_program.h"
 #include "planner/step_shape.h"
 
@@ -18,8 +19,25 @@ namespace llmp::engine::step_inputs {
 // Canonical host staging shared by ordinary steps and internal commits.
 std::expected<void, std::string> WriteRows(std::span<std::byte> out,
                                            std::span<const std::int32_t> values);
+// `spans`: a spans mask's segment's bidirectional spans (kernels::
+// InputSlot::spans; ir/op.h kMaskBuild's q_end), in its rows.
 std::expected<void, std::string> WriteComputed(const kernels::InputSlot& input,
                                                const planner::StepShape& shape,
+                                               std::span<std::byte> out,
+                                               std::span<const RowSpan> spans = {});
+
+// Injected rows' inputs (components/step.h kEmbeds, kEmbedRows, kSpanEnds)
+// from each segment's injected rows and spans (SegmentWork's, in the
+// shape's segment order): a segment's values, its other rows zero; each
+// step row's row of the embedding's rows then the embeds segments' values;
+// a segment's rows' last seen positions.
+std::expected<void, std::string> WriteEmbeds(std::span<const InjectedRows> injected,
+                                             std::uint32_t rows, std::span<std::byte> out);
+std::expected<void, std::string> WriteEmbedRows(
+    const planner::StepShape& shape, std::span<const std::span<const InjectedRows>> injected,
+    std::span<std::byte> out);
+std::expected<void, std::string> WriteSpanEnds(const planner::Segment& segment,
+                                               std::span<const RowSpan> spans,
                                                std::span<std::byte> out);
 
 }  // namespace llmp::engine::step_inputs

@@ -115,6 +115,33 @@ bool HiddenHead(std::span<const engine::RowSpan> select, std::uint32_t at, std::
 }
 }  // namespace
 
+std::uint32_t Llm::PromptSession::MediaSafePrefix(std::uint32_t rows) const {
+  for (const engine::RowSpan& s : media_spans_)
+    if (s.first < rows && std::uint64_t{s.first} + s.rows > rows) return s.first;
+  return rows;
+}
+
+std::uint32_t Llm::PromptSession::PlanRows(std::uint32_t at, std::uint32_t end,
+                                           std::uint32_t cap) const {
+  std::uint32_t rows = PrefillRows(end - at, cap);
+  // No chunk splits a bidirectional span: one starting after `at` that the
+  // chunk would cut ends the chunk before it; one starting at `at` (or
+  // holding it) is taken whole when it fits the chunk bound and `end`
+  // (PrefillRows' tiling may round below it), else the chunk is left as it
+  // is and RunPrefill refuses it.
+  for (const engine::RowSpan& s : media_spans_) {
+    const std::uint64_t span_end = std::uint64_t{s.first} + s.rows;
+    if (span_end <= at || s.first >= std::uint64_t{at} + rows ||
+        span_end <= std::uint64_t{at} + rows)
+      continue;
+    if (s.first > at)
+      rows = s.first - at;
+    else if (span_end - at <= cap && span_end <= end)
+      rows = static_cast<std::uint32_t>(span_end - at);
+  }
+  return rows;
+}
+
 Llm::PromptSession::~PromptSession() {
   base::Check(finished_, "an unfinished prompt session was destroyed");
 }
@@ -188,8 +215,7 @@ std::expected<Llm::PromptSession::Unit, std::string> Llm::PromptSession::NextUni
       end = stable_boundary_;
     }
     base::Check(at < end, "a prompt chunk has no rows");
-    unit.rows =
-        PrefillRows(end - at, scoring_ ? model_.ScoreChunkRowsFor(branch_) : model_.max_rows_);
+    unit.rows = PlanRows(at, end, scoring_ ? model_.ScoreChunkRowsFor(branch_) : model_.max_rows_);
     if (unit.rows == 0) return Error("the model has no admitted scoring row capacity");
     unit.want_head =
         hidden_ ? HiddenHead(select_, at, unit.rows) : scoring_ || at + unit.rows == tokens_.size();
@@ -206,6 +232,8 @@ std::uint32_t Llm::PromptSession::remaining_rows() const {
     // Not reused yet: what the reuse would keep (none of a stale history
     // that merely shares a few tokens with the prompt).
     at = model_.ReusableFor(branch_, tokens_, fresh_, resume_, caller_scope_);
+    // ReusePrompt's media rule: none past a span's start it would end in.
+    if (MediaSafePrefix(static_cast<std::uint32_t>(at)) != at) at = 0;
   }
   return at >= tokens_.size() ? 0 : static_cast<std::uint32_t>(tokens_.size() - at);
 }
@@ -284,7 +312,7 @@ std::optional<std::size_t> Llm::PromptSession::SelectForWave(
                                     peer->stable_boundary_ > at
                                 ? peer->stable_boundary_
                                 : static_cast<std::uint32_t>(peer->tokens_.size()));
-    const auto rows = PrefillRows(end - at, peer->model_.max_rows_);
+    const auto rows = peer->PlanRows(at, end, peer->model_.max_rows_);
     const bool want_head = at + rows == peer->tokens_.size();
     if (anchor.model_.CompatiblePrefill(static_cast<std::uint32_t>(anchor.branch_.history_.size()),
                                         unit->rows, at, rows, unit->want_head, want_head))
@@ -303,11 +331,11 @@ PrefillHint Llm::PromptSession::NextPrefillHint(std::uint32_t current_end) const
   }
   if (scoring_) return hint;  // Paid scoring batches admit their next capacity on demand.
   if (current_end < boundary) {
-    hint.rows = scoring_ ? 1U : PrefillRows(boundary - current_end, model_.max_rows_);
+    hint.rows = scoring_ ? 1U : PlanRows(current_end, boundary, model_.max_rows_);
     hint.want_head = hidden_ ? HiddenHead(select_, current_end, hint.rows)
                              : scoring_ || current_end + hint.rows == tokens_.size();
     if (const auto after = current_end + hint.rows; after < boundary) {
-      hint.after_rows = scoring_ ? 1U : PrefillRows(boundary - after, model_.max_rows_);
+      hint.after_rows = scoring_ ? 1U : PlanRows(after, boundary, model_.max_rows_);
       hint.after_want_head = hidden_ ? HiddenHead(select_, after, hint.after_rows)
                                      : scoring_ || after + hint.after_rows == tokens_.size();
     }
@@ -653,6 +681,7 @@ Status Llm::PromptSession::Finish() {
     }
     chosen_.reset();
     model_.ReleaseTokens(tokens_, tokens_charge_);
+    model_.ReleaseTokens(step_tokens_, step_tokens_charge_);
     branch_.prompt_session_ = nullptr;
     finished_ = true;
   }

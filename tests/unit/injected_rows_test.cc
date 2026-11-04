@@ -1,0 +1,355 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Slice I3's injected rows (engine/injected_rows.h; planner::Segment::embeds,
+// ::spans): the step's inputs and masks (components/step.h kEmbeds,
+// kEmbedRows, kSpanEnds; ir/op.h kMaskBuild's q_end) on the Gemma 3 spec, the
+// host staging of their values (engine/step_inputs.h), the host span mask
+// against the reference executor and llama.cpp's rule, and multi-section
+// rotary positions (M-RoPE) and rotations against transformers (golden
+// docs/experiments/m35-i3-mrope/golden, tools/reference/mrope_golden.py).
+
+#include "engine/injected_rows.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "components/step.h"
+#include "engine/step_inputs.h"
+#include "families/gemma.h"
+#include "format/encoding.h"
+#include "ir/builder.h"
+#include "ir/graph.h"
+#include "ir/op.h"
+#include "kernels/common/step_program.h"
+#include "kernels/reference/exec.h"
+#include "planner/step_shape.h"
+#include "spec/mapping.h"
+#include "spec/mappings/gemma3.h"
+#include "spec/spec.h"
+#include "spec_fixtures.h"
+#include "state_layouts.h"
+#include "support/golden.h"
+
+namespace {
+
+namespace co = llmp::components;
+namespace en = llmp::engine;
+namespace ir = llmp::ir;
+namespace kn = llmp::kernels;
+namespace pl = llmp::planner;
+namespace ref = llmp::kernels::reference;
+namespace fam = llmp::test_support::families;
+namespace gd = llmp::test_support::golden;
+using llmp::format::Encoding;
+
+std::vector<std::int32_t> Ints(std::span<const std::byte> bytes) {
+  std::vector<std::int32_t> out(bytes.size() / 4);
+  std::memcpy(out.data(), bytes.data(), out.size() * 4);
+  return out;
+}
+
+std::size_t Count(const ir::Graph& g, ir::Op op, std::size_t sources = 0) {
+  return static_cast<std::size_t>(std::ranges::count_if(g.nodes(), [&](const ir::Node& n) {
+    return n.key == ir::Primitive(op) && (sources == 0 || n.nsrc == sources);
+  }));
+}
+std::size_t Inputs(const co::StepGraph& step, co::InputKind kind) {
+  return static_cast<std::size_t>(std::ranges::count(step.inputs, kind, &co::StepInput::kind));
+}
+
+// ------------------------------------------------------------ the step graph
+
+TEST(InjectedRowsTest, BuildStepTakesInjectedRowsAndSpansOnlyWhereTheShapeSaysSo) {
+  auto values = fam::Gemma3Values(fam::Gemma3_4BQat());
+  ASSERT_TRUE(values.has_value());
+  const auto source = llmp::test_support::Gemma3Source();
+  auto spec = llmp::spec::Synthesize(llmp::spec::mappings::Gemma3Mapping(), source, *values);
+  ASSERT_TRUE(spec.has_value()) << spec.error();
+  const auto layout = llmp::test_support::StageLayoutUniform(*spec, 0, 4096, 512, 2ULL << 20U);
+  ASSERT_TRUE(layout.has_value());
+  const co::Bindings bindings{.tensors = source.tensors, .state = &*layout};
+  // Two owners in a prompt wave: an image prompt's chunk (injected rows,
+  // bidirectional spans) and a token prompt's.
+  pl::StepShape shape{
+      .segments = {{.slot = 0,
+                    .rows = 300,
+                    .past = 0,
+                    .read_cells = 512,
+                    .outputs = 1,
+                    .embeds = true,
+                    .spans = true},
+                   {.slot = 1, .rows = 300, .past = 0, .read_cells = 512, .outputs = 1}}};
+  auto step = co::BuildStep(*spec, 0, shape, bindings);
+  ASSERT_TRUE(step.has_value()) << step.error();
+  EXPECT_EQ(Inputs(*step, co::InputKind::kEmbeds), 1U);
+  EXPECT_EQ(Inputs(*step, co::InputKind::kEmbedRows), 1U);
+  EXPECT_EQ(Inputs(*step, co::InputKind::kSpanEnds), 1U);
+  // Gemma 3's causal and window masks: the image owner's see its span
+  // ends (q_end), the token owner's do not.
+  EXPECT_EQ(Count(step->graph, ir::Op::kMaskBuild, 3), 2U);
+  EXPECT_EQ(Count(step->graph, ir::Op::kMaskBuild, 2), 2U);
+  // The same shape without them: the ordinary step, unchanged.
+  shape.segments[0].embeds = shape.segments[0].spans = false;
+  auto plain = co::BuildStep(*spec, 0, shape, bindings);
+  ASSERT_TRUE(plain.has_value()) << plain.error();
+  EXPECT_EQ(Inputs(*plain, co::InputKind::kEmbeds) + Inputs(*plain, co::InputKind::kEmbedRows) +
+                Inputs(*plain, co::InputKind::kSpanEnds),
+            0U);
+  EXPECT_EQ(Count(plain->graph, ir::Op::kMaskBuild, 3), 0U);
+  EXPECT_EQ(Count(plain->graph, ir::Op::kGetRows) + 1, Count(step->graph, ir::Op::kGetRows));
+  // Injected rows enter a target's prompt rows only.
+  pl::StepShape decode{
+      .phase = pl::Phase::kDecode,
+      .segments = {
+          {.slot = 0, .rows = 1, .past = 7, .read_cells = 256, .outputs = 1, .embeds = true}}};
+  auto refused = co::BuildStep(*spec, 0, decode, bindings);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_NE(refused.error().find("prompt rows only"), std::string::npos) << refused.error();
+}
+
+// Spans only over masks whose host staging honours them: exact-rows masks
+// (a kernel that builds its own causal rows) and chunked windows refuse.
+TEST(InjectedRowsTest, SpansRefuseExactAndChunkedMasks) {
+  for (const bool exact : {false, true}) {
+    for (const bool chunked : {false, true}) {
+      ir::Builder b;
+      co::StepContext ctx(b, {{.slot = 0, .rows = 8, .past = 3, .read_cells = 256, .spans = true}},
+                          false);
+      const std::vector<co::StepContext::MaskKey> masks{
+          {.cells = {.capacity = 256}, .window = 4, .exact = exact, .chunked = chunked}};
+      const auto declared = ctx.DeclareMasks(masks);
+      EXPECT_EQ(declared.has_value(), !exact && !chunked) << exact << " " << chunked;
+      if (!declared) EXPECT_NE(declared.error().find("bidirectional spans"), std::string::npos);
+    }
+  }
+}
+
+// ------------------------------------------------------------ the staging
+
+TEST(InjectedRowsTest, StagingWritesTheValuesTheMapAndTheSpanEnds) {
+  // Two injected spans of width-2 rows in a 6-row segment; other rows 0.
+  const std::vector<float> a{1, 2, 3, 4}, b{5, 6};
+  const std::vector<en::InjectedRows> injected{{.first = 1, .rows = 2, .values = a},
+                                               {.first = 5, .rows = 1, .values = b}};
+  std::vector<std::byte> out(6 * 2 * 4);
+  ASSERT_TRUE(en::step_inputs::WriteEmbeds(injected, 6, out));
+  std::vector<float> got(12);
+  std::memcpy(got.data(), out.data(), out.size());
+  EXPECT_EQ(got, (std::vector<float>{0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 5, 6}));
+  // Wrong widths and unsorted spans are refused.
+  const std::vector<en::InjectedRows> wide{{.first = 0, .rows = 1, .values = a}};
+  EXPECT_FALSE(en::step_inputs::WriteEmbeds(wide, 6, out));
+  const std::vector<en::InjectedRows> unsorted{injected[1], injected[0]};
+  EXPECT_FALSE(en::step_inputs::WriteEmbeds(unsorted, 6, out));
+
+  // The map over three owners (embeds, plain, embeds): a token row its own
+  // row, an injected row rows + its values' row (each embeds owner's values
+  // after the embedding's rows, in segment order).
+  const pl::StepShape shape{.segments = {{.slot = 0, .rows = 4, .embeds = true},
+                                         {.slot = 1, .rows = 3},
+                                         {.slot = 2, .rows = 2, .embeds = true}}};
+  const std::vector<en::InjectedRows> first{{.first = 1, .rows = 2, .values = a}};
+  const std::vector<en::InjectedRows> third{{.first = 0, .rows = 1, .values = b}};
+  const std::vector<std::span<const en::InjectedRows>> by_segment{first, {}, third};
+  std::vector<std::byte> map(9 * 4);
+  ASSERT_TRUE(en::step_inputs::WriteEmbedRows(shape, by_segment, map));
+  EXPECT_EQ(Ints(map), (std::vector<std::int32_t>{0, 10, 11, 3, 4, 5, 6, 13, 8}));
+  // Injected rows of a segment the shape says has none: refused.
+  const std::vector<std::span<const en::InjectedRows>> misplaced{first, third, {}};
+  EXPECT_FALSE(en::step_inputs::WriteEmbedRows(shape, misplaced, map));
+
+  // Span ends: a row in a span sees through its span's last row.
+  const pl::Segment seg{.rows = 6, .past = 10};
+  const std::vector<en::RowSpan> spans{{.first = 1, .rows = 3}};
+  std::vector<std::byte> ends(6 * 4);
+  ASSERT_TRUE(en::step_inputs::WriteSpanEnds(seg, spans, ends));
+  EXPECT_EQ(Ints(ends), (std::vector<std::int32_t>{10, 13, 13, 13, 14, 15}));
+}
+
+// llama.cpp's rule for a non-causal image ubatch under a sliding window
+// (llama-kv-cache.cpp set_input_kq_mask, LLAMA_NON_CAUSAL_TYPE_ALL): a row
+// at p sees a cell holding c >= 0 when c is no later than its span's last
+// position (its own outside a span) and p - c < window.
+bool Seen(std::int64_t p, std::int64_t end, std::int64_t c, std::uint32_t window) {
+  return c >= 0 && c <= end && (window == 0 || p - c < window);
+}
+
+TEST(InjectedRowsTest, TheHostSpanMaskIsTheReferenceExecutorsAndLlamaCppsRule) {
+  const std::uint32_t past = 3, rows = 8, cells = 16;
+  const std::vector<en::RowSpan> spans{{.first = 2, .rows = 4}};
+  for (const std::uint32_t window : {0U, 4U}) {
+    SCOPED_TRACE(window);
+    const pl::StepShape shape{.segments = {{.slot = 0,
+                                            .rows = rows,
+                                            .past = past,
+                                            .read_cells = cells,
+                                            .outputs = 0,
+                                            .spans = true}}};
+    const kn::InputSlot slot{.segment = 0,
+                             .kind = kn::InputKind::kMaskF32,
+                             .cells = {.capacity = cells},
+                             .read = cells,
+                             .window = window,
+                             .mask_rows = rows,
+                             .spans = true};
+    std::vector<std::byte> host(std::size_t{cells} * rows * 4);
+    ASSERT_TRUE(en::step_inputs::WriteComputed(slot, shape, host, spans));
+    std::vector<float> host_mask(std::size_t{cells} * rows);
+    std::memcpy(host_mask.data(), host.data(), host.size());
+    // The IR's kMaskBuild with q_end, on the reference executor.
+    ir::Builder b;
+    const auto q = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({rows})), "q");
+    const auto c = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({cells})), "c");
+    const auto e = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({rows})), "e");
+    const ir::MaskParams params{.kind = window == 0 ? ir::MaskKind::kCausal : ir::MaskKind::kWindow,
+                                .window = window};
+    const auto mask = b.MaskBuild(q, c, e, rows, params, Encoding::kF32);
+    b.Output(mask);
+    auto g = std::move(b).Finish();
+    ASSERT_TRUE(g) << g.error().detail;
+    auto exec = ref::Executor::Create(*g);
+    ASSERT_TRUE(exec) << exec.error().detail;
+    std::vector<std::int64_t> qv, cv, ev;
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      qv.push_back(past + r);
+      std::uint32_t last = r;
+      for (const auto& s : spans)
+        if (r >= s.first && r < s.first + s.rows) last = s.first + s.rows - 1;
+      ev.push_back(past + last);
+    }
+    for (std::uint32_t i = 0; i < cells; ++i) cv.push_back(i < past + rows ? i : -1);
+    ASSERT_TRUE(exec->BindInts(q, qv));
+    ASSERT_TRUE(exec->BindInts(c, cv));
+    ASSERT_TRUE(exec->BindInts(e, ev));
+    ASSERT_TRUE(exec->Run());
+    auto ir_mask = exec->Values(mask);
+    ASSERT_TRUE(ir_mask);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      for (std::uint32_t i = 0; i < cells; ++i) {
+        const bool seen = Seen(qv[r], ev[r], cv[i], window);
+        const std::size_t at = (std::size_t{r} * cells) + i;
+        EXPECT_EQ(host_mask[at] == 0.0F, seen) << "host row " << r << " cell " << i;
+        EXPECT_EQ((*ir_mask)[at] == 0.0F, seen) << "IR row " << r << " cell " << i;
+        if (!seen) EXPECT_TRUE(std::isinf(host_mask[at]) && host_mask[at] < 0);
+      }
+    }
+  }
+  // A mask slot without spans refuses them.
+  const pl::StepShape shape{
+      .segments = {{.slot = 0, .rows = rows, .past = past, .read_cells = cells}}};
+  const kn::InputSlot plain{.segment = 0,
+                            .kind = kn::InputKind::kMaskF32,
+                            .cells = {.capacity = cells},
+                            .read = cells,
+                            .mask_rows = rows};
+  std::vector<std::byte> host(std::size_t{cells} * rows * 4);
+  EXPECT_FALSE(en::step_inputs::WriteComputed(plain, shape, host, spans));
+}
+
+// ------------------------------------------------------------ M-RoPE
+
+TEST(InjectedRowsTest, MultiSectionPositionsAndRotationsMatchTransformers) {
+  auto loaded = gd::LoadJson("m35-i3-mrope", "mrope_golden.json");
+  ASSERT_TRUE(loaded) << loaded.error();
+  const auto cases = loaded->root().find("cases");
+  ASSERT_TRUE(cases.has_value());
+  const auto ints = [](llmp::base::json::Value v) {
+    std::vector<std::int64_t> out;
+    for (std::size_t i = 0; i < v.size(); ++i) out.push_back(*v.at(i).int64());
+    return out;
+  };
+  // The positions: transformers' Qwen2-VL get_rope_index over text, the
+  // image's merged grid, then text.
+  const auto pos = cases->at(0);
+  ASSERT_EQ(pos.find("name")->string(), "qwen2_vl_positions");
+  const auto ids = ints(*pos.find("ids"));
+  const auto first = static_cast<std::uint32_t>(*pos.find("image_first")->int64());
+  const auto image_rows = static_cast<std::uint32_t>(*pos.find("image_rows")->int64());
+  const auto grid = ints(*pos.find("grid"));
+  const auto merge = static_cast<std::uint32_t>(*pos.find("merge")->int64());
+  const auto rows = static_cast<std::uint32_t>(ids.size());
+  std::vector<std::int32_t> mine(4 * std::size_t{rows});
+  std::uint32_t next = en::TextPositions(0, 0, first, rows, mine);
+  const en::Grid g{.t = static_cast<std::uint32_t>(grid[0]),
+                   .h = static_cast<std::uint32_t>(grid[1]) / merge,
+                   .w = static_cast<std::uint32_t>(grid[2]) / merge};
+  ASSERT_EQ(g.rows(), image_rows);
+  const auto after = en::GridPositions(next, g, first, rows, mine);
+  ASSERT_TRUE(after.has_value());
+  next = *after;
+  // A video's grid (t > 1) is not the image rule's: refused.
+  EXPECT_FALSE(en::GridPositions(0, {.t = 2, .h = 3, .w = 4}, 0, rows, mine).has_value());
+  next = en::TextPositions(next, first + image_rows, rows - first - image_rows, rows, mine);
+  const auto want = pos.find("positions");
+  for (std::size_t s = 0; s < 3; ++s) {
+    const auto section = ints(want->at(s));
+    ASSERT_EQ(section.size(), rows);
+    for (std::uint32_t r = 0; r < rows; ++r)
+      EXPECT_EQ(mine[(s * rows) + r], section[r]) << "section " << s << " row " << r;
+  }
+  EXPECT_EQ(std::int64_t{next} - rows, *pos.find("delta")->int64());
+
+  // The rotations at those positions: kMulti (Qwen2-VL) and
+  // kInterleavedMulti (Qwen3-VL's text) on the reference executor.
+  for (std::size_t k = 1; k < cases->size(); ++k) {
+    const auto c = cases->at(k);
+    SCOPED_TRACE(std::string(c.find("name")->string()));
+    const auto d = static_cast<std::uint64_t>(*c.find("head_dim")->int64());
+    const auto heads = static_cast<std::uint64_t>(*c.find("heads")->int64());
+    const auto t = static_cast<std::uint64_t>(*c.find("rows")->int64());
+    const auto sections = ints(*c.find("sections"));
+    const auto seed = static_cast<std::uint64_t>(*c.find("seed")->int64());
+    const auto y = c.find("y");
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({d, heads, t})), "x");
+    const auto p = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({4 * t})), "p");
+    ir::RopeParams rp{.mode = c.find("mode")->string() == "multi" ? ir::RopeMode::kMulti
+                                                                  : ir::RopeMode::kInterleavedMulti,
+                      .dims = static_cast<std::uint32_t>(d),
+                      .base = static_cast<float>(*c.find("theta")->float64())};
+    for (std::size_t s = 0; s < 3; ++s) rp.sections[s] = static_cast<std::uint32_t>(sections[s]);
+    const auto out = b.Rope(x, p, {}, rp);
+    b.Output(out);
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+    auto exec = ref::Executor::Create(*graph);
+    ASSERT_TRUE(exec) << exec.error().detail;
+    // media_ops_golden.py's hashed inputs, cast to float32.
+    std::vector<float> xv(d * heads * t);
+    for (std::size_t i = 0; i < xv.size(); ++i) {
+      const std::uint64_t h = (i * 2654435761ULL + seed) & 0xFFFFFFFFULL;
+      const auto centred = static_cast<std::int64_t>(h >> 8U) - (1LL << 23U);
+      xv[i] = static_cast<float>(std::ldexp(static_cast<double>(centred), -23));
+    }
+    std::vector<std::int64_t> pv(4 * t, 0);
+    for (std::size_t s = 0; s < 3; ++s)
+      for (std::uint64_t r = 0; r < t; ++r) pv[(s * t) + r] = mine[(s * rows) + r];
+    ASSERT_EQ(t, rows);
+    ASSERT_TRUE(exec->BindValues(x, xv));
+    ASSERT_TRUE(exec->BindInts(p, pv));
+    ASSERT_TRUE(exec->Run());
+    auto got = exec->Values(out);
+    ASSERT_TRUE(got);
+    ASSERT_EQ(got->size(), y->size());
+    // Transformers forms its angles in float32 (positions to 25 here):
+    // the rotations agree to float32 rounding.
+    double worst = 0;
+    for (std::size_t i = 0; i < got->size(); ++i)
+      worst = std::max(worst, std::abs(double{(*got)[i]} - *y->at(i).float64()));
+    EXPECT_LE(worst, 1e-5);
+    std::printf("%s: worst |reference executor - transformers| %.3g\n",
+                std::string(c.find("name")->string()).c_str(), worst);
+  }
+}
+
+}  // namespace

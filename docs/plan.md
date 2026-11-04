@@ -2440,7 +2440,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       Spike 55 ([half-bit trellis, MoE multi-part normalization and 18-checkpoint qualification](experiments/m35-exl3-moe-and-checkpoint-qualification/README.md)),
       and Spike 58 ([row-invariant 1–128 row dense linear, coalesced low-bit word schedule, `ReconstructionTuning` on `kMcg` with packed GEMM priority preserved on unmeasured shapes (`E5`), and GPU `ir::Op::kMatMulId` routed MoE (`exl3.device.moe.matmul_id`, `LaunchContext::RoutedGemm`, `LaunchPrepareRoutedLinear`, measured at `349.78 us` / `48.34 GB/s` / `0.192 TFLOPS` on `spark` GB10 `sm_121` at `K=1024, N=1024, E=16, U=4, T=8`, 4-bit MCG)](experiments/m35-exl3-row-invariant-and-grouped-moe/README.md)).
 - [ ] **Multimodal file inputs** (D-101, moved from M10 by the owner,
-      2026-10-02; *chat media header/budget intake is implemented (`src/chat/media_intake.{h,cc}`); no vision or audio encoder component exists (the earlier fragment graphs were removed in slice 0g) and encoder-embedding injection into `Llm` prefill steps is not implemented, both open under `C8`*): images (several per request), video files and audio
+      2026-10-02; *chat media header/budget intake is implemented (`src/chat/media_intake.{h,cc}`); no vision or audio encoder component exists (the earlier fragment graphs were removed in slice 0g), open under `C8`; encoder-row injection into prefill steps exists (slice I3: injected rows, bidirectional spans, media-digest prefix keys; M-RoPE position helpers checked against transformers, the step input not exercised by a model; `Llm::Branch::BeginMediaPrompt`; Gemma 3 4B QAT with llama.cpp's own encoder rows within llama.cpp mtmd's bounds, [report](experiments/m35-i3-embedding-injection/README.md)), and no runtime route passes rotary positions past a prompt yet*): images (several per request), video files and audio
       files on every model here that takes them, brought up with its
       family. Live streams stay deferred (D-042). Encoders are components
       of the model's composition (D-089), paged and released like other
@@ -2733,8 +2733,9 @@ TensorFold comparisons report speed, memory and separate quality controls.
   *In progress (M3.5 open):* chat media header/budget intake (`src/chat/media_intake.{h,cc}`) is implemented and the earlier
   audio WAV windowing/log-mel code is test support (`tests/support/audio_pipeline.{h,cc}`, unchecked against HF);
   the vision-encoder helpers and graphs were removed in slice 0g and no encoder exists, and production serving refuses multimodal content parts (`image_url`, `input_audio`, `video_url`)
-  with `400` until declarative encoder components, embedding injection, and GB10
-  teacher-forced multimodal logit verification are completed (`C8`)
+  with `400` until declarative encoder components and GB10 teacher-forced
+  multimodal logit verification through them are completed (`C8`; the
+  injection of encoder rows is slice I3's)
   ([vision encoders](experiments/m35-vision-towers-and-multimodal-encoders/README.md),
   [audio intake](experiments/m35-audio-intake-and-windowing/README.md),
   [EmbeddingGemma 2 assessment](experiments/m35-embeddinggemma2-assessment/README.md),

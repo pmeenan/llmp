@@ -150,6 +150,10 @@ class Builder {
                      const AttnParams& params);
   TensorId MaskBuild(TensorId q_pos, TensorId cell_pos, std::uint64_t rows,
                      const MaskParams& params, format::Encoding encoding = format::Encoding::kF16);
+  // With each query's last seen position (q_end, I32 [R]: an injected
+  // span's bidirectional rows, op.h kMaskBuild).
+  TensorId MaskBuild(TensorId q_pos, TensorId cell_pos, TensorId q_end, std::uint64_t rows,
+                     const MaskParams& params, format::Encoding encoding = format::Encoding::kF16);
   TensorId CacheStore(TensorId cache, TensorId src, TensorId idx);
   TensorId IndexScore(TensorId q, TensorId k, TensorId w, TensorId mask);
   TensorId RoundedIndexScore(TensorId q, TensorId k, TensorId w, TensorId counts,

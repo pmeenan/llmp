@@ -15,7 +15,12 @@
 //   tiles, and its remainder (fewer rows than a tile) as a chunk of its
 //   own: from 1,024 rows on, the flash-attention kernels' mask pre-pass
 //   reads the mask in whole 8-row column tiles (kernels/ggml/fattn_mma.cu),
-//   and the models' masks have exactly the chunk's rows (RE-036).
+//   and exact-rows masks have exactly the chunk's rows (RE-036). The one
+//   exception: a media prompt's chunk that holds a bidirectional span whole
+//   (Llm::PromptSession::PlanRows, slice I3) may be 1,024 rows or more and
+//   no multiple of 8. Its masks are padded to 32 rows (non-exact masks;
+//   spans refuse exact-rows masks), so the pre-pass reads only mask rows
+//   (checked on the GB10: InjectedRowsGpu's 1,025-row span).
 // - Cancellation: a chunk is the granularity. Before each chunk the loop
 //   asks `go_on` with the chunk's rows (the client still there, the
 //   backend making progress, a non-streaming deadline not passed, the

@@ -48,6 +48,14 @@ struct Segment {
   // instead of logits: a prefill-only hidden program (a decision or
   // embedding backbone). Requires want_head and !greedy.
   bool hidden = false;
+  // Injected rows (slice I3): some of the segment's rows take caller rows
+  // (an encoder's, F32 [width] each) in place of their token embeddings,
+  // and its masks see within the bidirectional spans the request names
+  // (an image's rows see one another). Which rows, and their values, are
+  // the segment's work (engine/model_runner.h SegmentWork); the program
+  // differs only by having the inputs. Prompt phases only (prefill, score).
+  bool embeds = false;
+  bool spans = false;
 
   // Present only in a mixed causal target step normalized to kPrefill. It
   // retains each owner's real invocation role for keys and admission.
@@ -56,7 +64,8 @@ struct Segment {
   bool operator==(const Segment& other) const {
     return slot == other.slot && rows == other.rows && read_cells == other.read_cells &&
            outputs == other.outputs && group == other.group && want_head == other.want_head &&
-           greedy == other.greedy && hidden == other.hidden && origin_phase == other.origin_phase;
+           greedy == other.greedy && hidden == other.hidden && embeds == other.embeds &&
+           spans == other.spans && origin_phase == other.origin_phase;
   }
 };
 
@@ -152,6 +161,8 @@ inline std::size_t HashOf(const PlanKey& key) {
         (std::uint64_t{s.want_head} << 40U) | (std::uint64_t{s.greedy} << 32U) | s.rows);
     mix((std::uint64_t{s.read_cells} << 32U) | s.outputs);
     if (s.hidden) mix(0x200U);
+    if (s.embeds) mix(0x400U);
+    if (s.spans) mix(0x800U);
     if (s.origin_phase) mix(0x100U + static_cast<std::uint64_t>(*s.origin_phase));
   }
   for (const std::uint64_t p : key.parameters) mix(p);

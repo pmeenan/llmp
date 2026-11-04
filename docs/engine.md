@@ -794,6 +794,81 @@ The same change gives a block drafter's per-row confidence its own kind
 (`kConfidence`, `StepGraph::confidence`): it once left the step as the
 drafter's next features and was copied into the drafter's carry each pass.
 
+### Injected rows
+
+*Injected rows* (slice I3; `engine/injected_rows.h`) are prompt rows that
+take a caller's values, an encoder's output rows (an image's, an audio
+window's), in place of their token embeddings, and *bidirectional spans*
+are prompt rows that see one another (an image's rows). A segment says it
+has them (`execution::Segment::embeds`, `::spans`, plan-key bits); which
+rows, and their values, are the segment's work (`SegmentWork::injected`,
+`::spans`), staged with its other inputs, so one program serves every
+placement and every image. Only a target's prompt rows take them
+(`kPrefill`, `kScore`; `components::CheckShape`).
+
+- **The graph** (`components::BuildStep`, after the stage's embedding):
+  one `GetRows` over the embedding's rows followed by each embeds
+  segment's values (`InputKind::kEmbeds`, F32 [width, its rows]) with a
+  joined map (`kEmbedRows`): a token row keeps its row, an injected row
+  takes its value's, unscaled (llama.cpp and transformers inject raw
+  encoder rows; Gemma's √width scales the token rows only). A stage whose
+  tokens something else reads (a side input, an embedding that makes the
+  streams) refuses injected rows.
+- **Where the values come from** (`engine::InjectedRows`): host memory,
+  staged with the step's inputs, or a consumer's device range (an encoder
+  stage's output port, `device`/`owner`: the I2 port contract's mirror),
+  copied device-to-host into the input's staging inside the step's job
+  before the input copies, after the runner checks that the range is its
+  owner's reserved live-state, runtime or communication memory and holds
+  the rows. A captured step graph reads the staging at its fixed address,
+  so every run, captured or replayed, takes its own request's rows (the
+  copy costs one extra pass over the rows; I2's hidden-port writes already
+  run outside recordings, with the carries). A prepared batch step is
+  keyed on the injected rows, spans and ports too (`HostInputIdentity`).
+- **The masks** (`StepContext::DeclareMasks`): a segment with spans builds
+  its masks with `kMaskBuild`'s third source, each row's last seen
+  position (`kSpanEnds`: its span's last row's, else its own; `ir/op.h`):
+  a row sees cells up to it, and a window still counts back from its own
+  position (llama.cpp's non-causal image ubatch with its sliding window,
+  `LLAMA_NON_CAUSAL_TYPE_ALL`; transformers' token-type mask agrees while
+  an image is narrower than the window). The GGML lowering makes such a
+  mask a host mask (`InputSlot::spans`), which `step_inputs::WriteComputed`
+  stages from the segment's spans; spans over exact-rows masks (a kernel
+  that makes its own causal rows) or chunked windows are refused.
+- **Rotary positions** (`SegmentWork::rope_positions`): a step whose
+  positions input has several sections (M-RoPE, `RopeMode::kMulti`,
+  `kInterleavedMulti`) takes each row's sections from its work, section-
+  major; `GridPositions` and `TextPositions` give transformers' Qwen2-VL
+  rule (an image's grid from its start, the next text at start +
+  max(h, w); a video's grid, t > 1, is refused). The helpers and the
+  rotations are checked against transformers; no model's step reads the
+  input yet. Cells and masks keep the rows' sequential positions. Only
+  prefill steps take them: a later row's rotary offset (decode after an
+  image whose rows' positions are not sequential) is not carried yet, so
+  no runtime entry passes them.
+- **Chunks** (`PrefillOrchestrator::ChunkRows`, the runtime's
+  `PromptSession::PlanRows`, used by every chunk, hint and wave choice):
+  no chunk splits a bidirectional span (a chunk ends before one it would
+  cut, and takes one starting at its first row whole even past the tile
+  rounding; a span wider than a chunk, or crossed by a checkpoint boundary,
+  is refused before any work, and `RunPrefill` refuses a chunk that would
+  cut one or start inside one rather than clip it). Injected and token
+  prompts join one wave like any prompt chunks.
+- **The runtime's entry** is `Llm::Branch::BeginMediaPrompt(tokens, media)`
+  (`Llm::PromptMedia`: rows, values, the media's digest, bidirectional): a
+  prompt session whose history holds `Llm::MediaKey(digest, row)` at the
+  media's rows, so a prefix is reused only over the same media at the same
+  positions, while its steps read the caller's placeholder tokens. It is
+  refused on a model with drafters and on one set up without injected
+  shapes (`ModelRunner::embeds_row_bytes`, measured from
+  `ComponentSetupShapes(..., injected_prompts)`). A chat request with media
+  is refused before it reaches a model with no encoder (`ModelInfo::vision`;
+  no composition has one yet).
+
+Checked on Gemma 3 4B QAT with llama.cpp's own encoder rows against
+llama.cpp mtmd's teacher-forced scores, and M-RoPE against transformers
+([report](experiments/m35-i3-embedding-injection/README.md)).
+
 ## The serving adapter
 
 The concrete `Llm final : Served` (`runtime/serving.h`) owns both its

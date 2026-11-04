@@ -731,7 +731,9 @@ std::expected<void, KernelFailure> Lowering::CheckQsaInputs() {
   const auto mask = [&](TensorId t, std::uint8_t segment, std::uint64_t count,
                         std::uint64_t capacity, std::uint32_t block, Encoding encoding) {
     const ir::Node& m = p_.node(p_.producer(t));
-    if (m.key != ir::Primitive(Op::kMaskBuild) || overwritten.contains(p_.root(t))) return false;
+    if (m.key != ir::Primitive(Op::kMaskBuild) || m.source(2).valid() ||
+        overwritten.contains(p_.root(t)))
+      return false;
     const auto mp = m.Params<ir::MaskParams>();
     const co::StepInput* held = input(m.src[1]);
     const ir::TensorDesc& td = p_.tensor(t);
@@ -778,7 +780,7 @@ std::expected<void, KernelFailure> Lowering::CheckQsaInputs() {
       }
     }
     if (options_.device_masks && n.key == ir::Primitive(Op::kMaskBuild) &&
-        n.Params<ir::MaskParams>().exact_rows) {
+        n.Params<ir::MaskParams>().exact_rows && !n.source(2).valid()) {
       const auto mp = n.Params<ir::MaskParams>();
       const co::StepInput* held = input(n.src[1]);
       const ir::TensorDesc& out = p_.tensor(n.out[0]);
@@ -1277,6 +1279,25 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::MakeLeaf(const ir::Node& n)
         // engine, from where the step's work names them.
         slot.kind = InputKind::kFeatures;
         break;
+      case co::InputKind::kEmbeds:
+      case co::InputKind::kEmbedRows:
+      case co::InputKind::kSpanEnds: {
+        // Injected rows and their spans: staged from the segment's work.
+        const bool joined = input.kind == co::InputKind::kEmbedRows;
+        const auto rows = joined ? in_.token->shape.rows()
+                          : input.segment < in_.token->shape.segments.size()
+                              ? in_.token->shape.segments[input.segment].rows
+                              : 0U;
+        const bool values = input.kind == co::InputKind::kEmbeds;
+        if ((joined != (input.segment == ir::kJoinedSegment)) || rows == 0 ||
+            d.format.encoding != (values ? Encoding::kF32 : Encoding::kI32) ||
+            d.shape().ne != (values ? ir::ShapeOf({d.ne(0), rows}) : ir::ShapeOf({rows})).ne)
+          return Refused("an injected rows input disagrees with its segment's rows");
+        slot.kind = values   ? InputKind::kEmbeds
+                    : joined ? InputKind::kEmbedRows
+                             : InputKind::kSpanEnds;
+        break;
+      }
       case co::InputKind::kOutputCells: {
         // A target's tap rows' cells: its segment's last rows' store cells.
         const auto outputs = static_cast<std::uint32_t>(d.ne(0));
@@ -1548,7 +1569,13 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Mask(const ir::Graph& graph
   const bool frozen = cells.cells.frozen;
   const bool ahead = p.kind == ir::MaskKind::kAhead;
   const std::uint32_t window = p.kind == ir::MaskKind::kWindow || ahead ? p.window : 0U;
-  if (!options_.device_masks || cells.cells.block != 0 || p.chunked) {
+  // A mask with its rows' last seen positions (an injected span's
+  // bidirectional rows): a host mask the engine stages from the segment's
+  // spans.
+  const bool spans = n.source(2).valid();
+  if (spans && (frozen || ahead || cells.cells.block != 0))
+    return Refused("bidirectional spans in a frozen, ahead or block mask");
+  if (!options_.device_masks || cells.cells.block != 0 || p.chunked || spans) {
     if (frozen && !options_.frozen_host_masks) {
       return Refused("a frozen read's host mask without a stager that builds it");
     }
@@ -1568,7 +1595,8 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Mask(const ir::Graph& graph
                          .window = window,
                          .mask_rows = static_cast<std::uint32_t>(out.ne(1)),
                          .ahead = ahead,
-                         .chunked = p.chunked};
+                         .chunked = p.chunked,
+                         .spans = spans};
     input_leaves_.emplace_back(t, slot);
     out_.leaves.push_back({.tensor = t, .primitive = slot.tensor});
     return t;
@@ -3736,7 +3764,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
   const auto host_mask = [&](NodeId id) {
     const auto& node = p_.node(id);
     if (!in_.token || node.key != ir::Primitive(Op::kMaskBuild) || node.nout != 1 ||
-        node.nsrc != 2 || !launched_[id.v].empty())
+        (node.nsrc != 2 && node.nsrc != 3) || !launched_[id.v].empty())
       return false;
     const auto original = primitive_.at(node.out[0].v);
     if (!original.valid() || original.v >= g_.tensor_count() ||
@@ -3758,6 +3786,11 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
         cells->segment >= in_.token->shape.segments.size())
       return false;
     const auto segment = cells->segment;
+    // A spans mask's last seen positions: its segment's typed input.
+    if (node.nsrc == 3) {
+      const auto* ends = typed(p_.root(node.src[2]), co::InputKind::kSpanEnds);
+      if (!ends || ends->segment != segment || node.src[2] != p_.root(node.src[2])) return false;
+    }
     std::uint64_t first = 0;
     for (std::size_t k = 0; k < segment; ++k) first += in_.token->shape.segments[k].rows;
     const auto& rows = p_.tensor(node.src[0]);
@@ -4332,7 +4365,7 @@ void Lowering::Needed() {
       // Stage the exact mask's proved equivalent positions, which may be
       // the original plain root rather than a replicated input.
       if (n.key == ir::Primitive(Op::kMaskBuild) && i == 0 &&
-          n.Params<ir::MaskParams>().exact_rows && options_.device_masks) {
+          n.Params<ir::MaskParams>().exact_rows && options_.device_masks && !n.source(2).valid()) {
         need(exact_mask_positions_.at(n.out[0].v));
         continue;
       }
@@ -4403,7 +4436,8 @@ std::expected<void, KernelFailure> Lowering::PlacePhysical() {
         }
         if (n.key == ir::Fused(FusedKind::kMeanPoolNormRopeStore) && (j == 3 || j == 4)) continue;
         if (n.key == ir::Primitive(Op::kMaskBuild) && j == 0 &&
-            n.Params<ir::MaskParams>().exact_rows && options_.device_masks) {
+            n.Params<ir::MaskParams>().exact_rows && options_.device_masks &&
+            !n.source(2).valid()) {
           reads.push_back(exact_mask_positions_.at(n.out[0].v));
           continue;
         }

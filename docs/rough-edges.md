@@ -878,6 +878,14 @@ and [the standalone upstream handoff](upstream/flashinfer.md#pinned-python-profi
   must keep them a multiple of 8, or pad the mask's rows (in the models'
   chunk inputs and graphs), or bound the pre-pass's row reads (the
   upstream fix, as Metal's).
+- **Exception (slice I3, 2026-11-04):** a media prompt's chunk that takes a
+  bidirectional span whole (`Llm::PromptSession::PlanRows`) can be 1,024
+  rows or more and not a multiple of 8. It is safe because spans are
+  refused on exact-rows masks: its masks are non-exact, padded to
+  `kMaskRowAlign` (32) rows, so the pre-pass's 8-row tiles stay inside them
+  (a 1,025-row chunk's mask has 1,056 rows, as a 1,032-row chunk's does).
+  Checked on the GB10 by `InjectedRowsGpu` (a 1,025-row span against the
+  same rows chunked at 1,032).
 
 ## RE-035: NVCC contracts `a*b + c*d` and `a*b - c*d` into different FMAs, so one expression copied into another kernel need not give its bits  (2026-09-28, status: worked-around)
 

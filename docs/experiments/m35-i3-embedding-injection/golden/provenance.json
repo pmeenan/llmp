@@ -1,0 +1,81 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "gemma-3-4b-it-qat-Q4_0.gguf",
+     "sha256": "ee91c3e7a4ab95d8c95672f9fcb58bf236b257e9f217966bcf53a5a6df4ab49a",
+     "size": 2526080992
+    },
+    {
+     "path": "mmproj-model-f16-4B.gguf",
+     "sha256": "c5271cab492e27cd123f808e9115a677b2ecfdb21c8152c1ad45cc455f3b592b",
+     "size": 851251744
+    }
+   ],
+   "repo": "ggml-org/gemma-3-4b-it-qat-GGUF",
+   "revision": "bbcac0d065076c47042838c0675c602411b0dd4c"
+  }
+ ],
+ "command": "tools/reference/gemma3_mtmd_golden.sh pack OUT on512 (after: run OUT on512)",
+ "date": "2026-11-04T18:25:01Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/gemma3_mtmd_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "inputs": {
+  "binary": {
+   "sha256": "79188d57102c2dbe4e49d8fe7b104839734ae62e24c1b3b1e913a64deb329ea4",
+   "source": "tools/reference/llamacpp_mtmd.cc"
+  },
+  "image_file": {
+   "path": "docs/experiments/m35-i3-embedding-injection/inputs/shapes.png",
+   "sha256": "3bfe6bffbd12889256f1c143c26de2bf2f41bba5ec62faf48c463998d86df00f"
+  },
+  "prompt": {
+   "path": "docs/experiments/m35-i3-embedding-injection/inputs/prompt.txt",
+   "sha256": "7a2d3758e17506e40ca650416b9268a3f4bb820ec05941718a043f28f1b132e0"
+  },
+  "settings": {
+   "chunks": [
+    {
+     "first": 0,
+     "rows": 5,
+     "type": "text"
+    },
+    {
+     "first": 5,
+     "rows": 256,
+     "type": "image"
+    },
+    {
+     "first": 261,
+     "rows": 52,
+     "type": "text"
+    }
+   ],
+   "flash_attn": "on",
+   "image_first": 5,
+   "image_rows": 256,
+   "log_softmax": "float64",
+   "n_batch": 512,
+   "n_ctx": 512,
+   "n_embd": 2560,
+   "n_gpu_layers": -1,
+   "n_ubatch": 512,
+   "n_vocab": 262208,
+   "non_causal": true,
+   "placeholder": "<image_soft_token>",
+   "placeholder_id": 262144,
+   "scored": 55,
+   "text_batch": 512
+  }
+ },
+ "outputs": {
+  "gemma3_mtmd.safetensors": {
+   "bytes": 2645820,
+   "sha256": "0b24a9d58e9a6f9f1d2f2edbf30af7fe7894b8be36c82e377f78da4f44c5205e"
+  }
+ },
+ "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+}

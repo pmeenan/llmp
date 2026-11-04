@@ -596,6 +596,15 @@ Status ModelRunner::Setup() {
         hidden_row_bytes_ = row;
       }
     }
+    // A step with injected rows measured at setup: one injected row's
+    // bytes (embeds_row_bytes), which a media prompt's rows are checked by.
+    for (const kn::InputSlot& slot : p.inputs()) {
+      if (slot.kind != kn::InputKind::kEmbeds || slot.segment >= shape.segments.size()) continue;
+      const std::uint64_t row = slot.bytes / shape.segments[slot.segment].rows;
+      if (embeds_row_bytes_ != 0 && embeds_row_bytes_ != row)
+        return Error("injected rows measured at different widths");
+      embeds_row_bytes_ = row;
+    }
     // Whether each greedy target owner keeps the head logits its device
     // choices came from (StepProgram::retained), for a head row's readback.
     for (std::size_t s = 0; shape.stage == 0 && s < shape.segments.size(); ++s) {
@@ -710,6 +719,32 @@ Status ModelRunner::EmitFeatureCopies(const kn::StepProgram& program, const Step
                                       CopySink& copies) const {
   const pl::StepShape& shape = request.shape;
   for (const kn::InputSlot& in : program.inputs()) {
+    // Injected rows held in a consumer's device range (an encoder stage's
+    // port): copied into the segment's staged values (zeros there) on the
+    // device, before the run, inside the step's job.
+    if (in.kind == kn::InputKind::kEmbeds) {
+      if (in.segment >= shape.segments.size() || shape.segments[in.segment].rows == 0 ||
+          in.bytes % shape.segments[in.segment].rows != 0)
+        return Error("a step's injected rows input is not its segment's rows");
+      const std::uint64_t row_bytes = in.bytes / shape.segments[in.segment].rows;
+      for (const InjectedRows& r : request.work[in.segment].injected) {
+        if (r.device == 0) continue;
+        const std::uint64_t bytes = std::uint64_t{r.rows} * row_bytes;
+        if (r.device_bytes != bytes || r.device > UINT64_MAX - bytes)
+          return Error("injected rows' device range does not hold their rows");
+        // The consumer's own reserved memory, never the shared workspace a
+        // later job reuses (the port contract, docs/engine.md).
+        const auto covered = node_.Covered(r.device, bytes, r.owner);
+        if (!covered || (*covered != catalog::MemoryClass::kLiveState &&
+                         *covered != catalog::MemoryClass::kRuntime &&
+                         *covered != catalog::MemoryClass::kCommunication))
+          return Error("injected rows' device range is not its owner's reserved device memory");
+        if (!copies.Push(
+                {in.device_address + (std::uint64_t{r.first} * row_bytes), r.device, bytes}))
+          return Error("injected row copies exceed their paid capacity");
+      }
+      continue;
+    }
     if (in.kind != kn::InputKind::kFeatures) continue;
     std::uint64_t rows = 0;
     for (const pl::Segment& seg : shape.segments) rows += seg.rows;
@@ -1531,7 +1566,8 @@ std::expected<void, StepRefusal> ModelRunner::CheckAdmission(
       authorization->stage_ == stage && authorization->past_ == segment.past &&
       authorization->rows_ == segment.rows && authorization->outputs_ == segment.outputs &&
       authorization->want_head_ == segment.want_head && authorization->greedy_ == segment.greedy &&
-      authorization->hidden_ == segment.hidden;
+      authorization->hidden_ == segment.hidden && authorization->embeds_ == segment.embeds &&
+      authorization->spans_ == segment.spans;
   if (segment.origin_phase) {
     const bool valid_decode = *segment.origin_phase == pl::Phase::kDecode && segment.rows == 1 &&
                               segment.want_head && segment.outputs == 1;

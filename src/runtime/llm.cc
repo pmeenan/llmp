@@ -226,8 +226,8 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
   const std::uint64_t row = model_.runner_ ? model_.runner_->hidden_row_bytes() : 0;
   if (row == 0)
     return Error("this model was not set up for hidden prompts (no hidden shape was measured)");
-  const engine::PromptWork work{.tokens = tokens, .all_outputs = true, .hidden = true,
-                                .select = select};
+  const engine::PromptWork work{
+      .tokens = tokens, .all_outputs = true, .hidden = true, .select = select};
   if (!engine::ValidSelection(work))
     return Error("a hidden prompt's selection is not sorted, disjoint spans of its rows");
   // The port holds every row it publishes, checked before any work.
@@ -241,6 +241,79 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
   session.hidden_ = true;
   session.select_.assign(select.begin(), select.end());
   session.port_ = port;
+  return opened;
+}
+
+std::int32_t Llm::MediaKey(const base::Sha256Digest& digest, std::uint32_t row) {
+  base::Sha256 hash;
+  hash.Update("llmp.media.row.v1");
+  hash.Update(std::as_bytes(std::span(digest)));
+  const std::array<std::uint8_t, 4> at{
+      static_cast<std::uint8_t>(row), static_cast<std::uint8_t>(row >> 8U),
+      static_cast<std::uint8_t>(row >> 16U), static_cast<std::uint8_t>(row >> 24U)};
+  hash.Update(std::as_bytes(std::span(at)));
+  const auto d = hash.Finish();
+  const std::uint32_t bits = std::uint32_t{d[0]} | (std::uint32_t{d[1]} << 8U) |
+                             (std::uint32_t{d[2]} << 16U) | (std::uint32_t{d[3]} << 24U);
+  // [-2^31 + 1, -2]: below every token ID and the -1 some readers keep
+  // for none.
+  return -2 - static_cast<std::int32_t>(bits % 0x7FFFFFFEU);
+}
+
+std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::BeginMediaPrompt(
+    std::span<const std::int32_t> tokens, std::span<const PromptMedia> media,
+    std::uint32_t stable_boundary, bool fresh, std::uint32_t prefix_boundary,
+    std::string_view caller_scope) & {
+  if (media.empty()) return Error("a media prompt names no media rows");
+  // A drafter's steps read the prompt's tokens (and a placeholder is not
+  // what the media holds): refused rather than speculating on them.
+  if (model_.speculate_ || model_.speculative_)
+    return Error("a media prompt runs on a target without drafters");
+  // Its chunk shapes were measured at setup (ComponentSetupShapes'
+  // injected_prompts), which sized the staging of their rows.
+  const std::uint64_t row = model_.runner_ ? model_.runner_->embeds_row_bytes() : 0;
+  if (row == 0 || row % sizeof(float) != 0)
+    return Error("this model was not set up for injected rows (no such shape was measured)");
+  const auto width = static_cast<std::size_t>(row / sizeof(float));
+  std::uint64_t end = 0;
+  for (const PromptMedia& m : media) {
+    if (m.rows == 0 || m.first < end || std::uint64_t{m.first} + m.rows > tokens.size())
+      return Error("a media prompt's rows are not sorted, disjoint spans of its tokens");
+    if (m.device != 0 ? !m.values.empty() || m.device_bytes != std::uint64_t{m.rows} * row
+                      : m.values.size() != std::size_t{m.rows} * width)
+      return Error(
+          std::format("{} media rows need {} values of width {}, given {} ({} device bytes)",
+                      m.rows, std::size_t{m.rows} * width, width, m.values.size(), m.device_bytes));
+    end = std::uint64_t{m.first} + m.rows;
+    if (m.bidirectional && m.rows > model_.max_rows_)
+      return Error(std::format("bidirectional media rows ({}) wider than a prefill chunk ({})",
+                               m.rows, model_.max_rows_));
+    for (const std::uint32_t boundary : {stable_boundary, prefix_boundary}) {
+      if (m.bidirectional && boundary > m.first && boundary < m.first + m.rows)
+        return Error("a turn boundary inside bidirectional media rows");
+    }
+  }
+  auto opened = model_.BeginPrompt(*this, tokens, stable_boundary, fresh, false, false, {},
+                                   prefix_boundary, caller_scope);
+  if (!opened) return opened;
+  auto& session = **opened;
+  if (!model_.ReserveTokens(*this, session.step_tokens_, session.step_tokens_charge_,
+                            tokens.size())) {
+    session.Cancel();
+    (void)session.Finish();
+    return Error("native prompt tokens exceed the execution budget");
+  }
+  session.step_tokens_.assign(tokens.begin(), tokens.end());
+  for (const PromptMedia& m : media) {
+    for (std::uint32_t r = 0; r < m.rows; ++r) session.tokens_[m.first + r] = MediaKey(m.digest, r);
+    session.injected_.push_back({.first = m.first,
+                                 .rows = m.rows,
+                                 .values = m.values,
+                                 .device = m.device,
+                                 .device_bytes = m.device_bytes,
+                                 .owner = m.owner});
+    if (m.bidirectional) session.media_spans_.push_back({.first = m.first, .rows = m.rows});
+  }
   return opened;
 }
 
@@ -1739,6 +1812,12 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
       return now - checkpoint.boundary.created >= retention_;
     });
     common = CommonPrefix(branch.history_, tokens);
+    // A media prompt reuses no prefix that ends inside one of its
+    // bidirectional spans (only a media-key collision, or a digest reused
+    // for other rows, makes one): the prefix stops at the span's start, so
+    // the span is recomputed whole. The live history can't be cut there,
+    // so a turn checkpoint at or before it is reused, else nothing.
+    if (prompt != nullptr) common = prompt->MediaSafePrefix(static_cast<std::uint32_t>(common));
     live = !branch.history_.empty() && common == branch.history_.size() &&
            (common < tokens.size() || (resume && common == tokens.size()));
     if (!live) {
@@ -1847,6 +1926,7 @@ Status Llm::ReusePrompt(Branch& branch, std::span<const std::int32_t> tokens, st
         const std::uint64_t target_handle = hit->handle;
         const auto position = static_cast<std::uint32_t>(it->key.token_count);
         if (position < tokens.size() && it->caller_scope == caller_scope &&
+            (prompt == nullptr || prompt->MediaSafePrefix(position) == position) &&
             it->layout == KeptLayout() && CommonPrefix(it->tokens, tokens) == position) {
           ++it->active_transfers;
           auto ticket = prefix_transfers_.Acquire(it->key.endpoint_digest);

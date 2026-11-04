@@ -1,0 +1,20 @@
+{
+ "checkpoints": [],
+ "command": "tools/reference/mrope_golden.sh OUT_DIR",
+ "date": "2026-11-04T18:40:32Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/mrope_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+ "inputs": {
+  "hash_multiplier": 2654435761,
+  "recipe": "value(i) = (((i * K + seed) mod 2^32) >> 8) - 2^23, times 2^(scale_log2 - 23), cast to float32; q's GGML ne [D, heads, T]"
+ },
+ "outputs": {
+  "mrope_golden.json": {
+   "bytes": 79380,
+   "sha256": "cb2bcb9c5d713cf47d36f7dca64ece8f6c065d46c57be64bd5edef3d46cd1700"
+  }
+ },
+ "source_pin": "torch 2.13.0a0+9186a08b2c.nv26.07, transformers 5.22.1 (modeling_qwen2_vl Qwen2VLModel.get_rope_index, Qwen2VLRotaryEmbedding, apply_rotary_pos_emb; modeling_qwen3_vl Qwen3VLTextRotaryEmbedding, apply_rotary_pos_emb)"
+}

@@ -92,6 +92,11 @@
 //       earlier cell): a block drafter's rows, which see one another and
 //       the committed positions within their window (DSpark's, llama.cpp's
 //       non-causal is_masked_swa). Rows past R and cells below 0 are -inf.
+//       With a third source q_end (I32 [R], kCausal and kWindow only; slice
+//       I3), a query at p sees c <= q_end[r] instead of c <= p, the window
+//       still p - c < window (or p's chunk): the rows of an injected span
+//       (an image's) see one another, as llama.cpp's non-causal ubatch with
+//       its sliding window on positions does (LLAMA_NON_CAUSAL_TYPE_ALL).
 //   kCacheStore (cache [n, C, A2, A3], src [n, R, A2, A3], idx [R, I1, I2],
 //       I32 or I64): the output is a view of cache with src's rows stored
 //       at rows idx[r, j % I1, k % I2] of matrix (j, k), in cache's encoding

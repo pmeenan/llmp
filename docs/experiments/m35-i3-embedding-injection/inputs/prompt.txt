@@ -1,0 +1,4 @@
+<start_of_turn>user
+<__media__>What shapes are in this picture, and what colors are they?<end_of_turn>
+<start_of_turn>model
+The picture shows three shapes on a white background: a red circle on the left, a blue square in the middle and a green triangle on the right.<end_of_turn>

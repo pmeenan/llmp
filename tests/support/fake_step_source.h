@@ -9,7 +9,10 @@
 //
 // Each step program, for each segment (owner) of its shape:
 // - reads its tokens and positions from its inputs (per segment, or one
-//   joined input of every segment's rows);
+//   joined input of every segment's rows); a segment with injected rows
+//   (planner::Segment::embeds, I3) also reads one F32 a row, and a row
+//   whose value is nonzero takes that value as its token (an encoder's
+//   row standing for what the row holds);
 // - writes, for each row, the cell of the stage's tensor 0 (layer 0; a
 //   cell per position, or a ring's or position ring's cell) for the row's
 //   position: a Cell {magic, slot, position, token};

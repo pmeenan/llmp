@@ -107,7 +107,15 @@ struct StepFailure {
 //                        caller computes them from the token history);
 //   kBlockPositions      I32 [sections · read]: the first position of each
 //                        of the segment's first `read` blocks of
-//                        `cells.block` positions, in `sections` copies.
+//                        `cells.block` positions, in `sections` copies;
+//   kEmbeds, kEmbedRows, kSpanEnds  injected rows (components/step.h's,
+//                        slice I3), from the segment's work: its injected
+//                        rows' values (F32 [width, rows], a segment's),
+//                        each step row's row of the embedding's rows and
+//                        the embeds segments' values (I32, joined), each
+//                        row's last seen position (I32, a segment's). A
+//                        mask with `spans` is a host mask whose rows see up
+//                        to their span ends.
 enum class InputKind : std::uint8_t {
   kTokens,
   kPositions,
@@ -126,6 +134,9 @@ enum class InputKind : std::uint8_t {
   kHadamard,
   kVisibleCells,  // I32 owner rows: completed blocks capped by real/scored capacity
   kMaskF32,       // The same mask recipe as kMask, stored as F32.
+  kEmbeds,
+  kEmbedRows,
+  kSpanEnds,
 };
 
 // A state tensor's cells as an input indexes them (components/step.h
@@ -172,6 +183,9 @@ struct InputSlot {
   // A block drafter's mask also sees later rows of its current block.
   bool ahead = false;
   bool chunked = false;
+  // A mask whose rows see up to their bidirectional spans' ends (the
+  // segment's work names them; ir/op.h kMaskBuild's q_end).
+  bool spans = false;
   // Joined verify saves use stable slots, each max_verify_rows wide.
   // Their row indices are supplied by the runner, independently of past.
   bool commit_save = false;

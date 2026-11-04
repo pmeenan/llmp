@@ -1879,7 +1879,7 @@ TEST(ComponentsTest, AheadAndExactMasksAreIndependentForFrozenAndOwnedCells) {
       }
     }
   }
-  ctx.DeclareMasks(declarations);
+  ASSERT_TRUE(ctx.DeclareMasks(declarations));
   std::vector<ir::TensorId> masks;
   for (const auto& key : declarations) {
     const auto mask = ctx.Mask(0, key.cells, key.window, key.ahead, key.exact);

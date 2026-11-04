@@ -70,7 +70,7 @@ LLMP_PRIMITIVE(kAttention, "attention", sizeof(AttnParams), 3, 5, InferAttention
                kFixed, kAttention, true, DecomposePrimitiveAttention, kDirect, 0, -1, -1)
 
 // MaskParams
-LLMP_PRIMITIVE(kMaskBuild, "mask_build", sizeof(MaskParams), 2, 2, InferMaskBuild, ValidateNone,
+LLMP_PRIMITIVE(kMaskBuild, "mask_build", sizeof(MaskParams), 2, 3, InferMaskBuild, ValidateNone,
                kFixed, kWhole, false, NoDecomposition, kDirect, 0, -1, -1)
 
 // rows stored at indices (set_rows)

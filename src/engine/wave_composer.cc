@@ -238,6 +238,8 @@ Composition WaveComposer::Compose(std::span<const PendingWork> pending) const {
                                    .want_head = p.want_head,
                                    .greedy = p.greedy,
                                    .hidden = p.hidden,
+                                   .embeds = p.embeds,
+                                   .spans = p.spans,
                                    .origin_phase = DispatchPhase(caps_, p) != p.phase
                                                        ? std::optional(p.phase)
                                                        : std::nullopt});
@@ -307,6 +309,8 @@ std::expected<std::size_t, WaveComposer::PredictionError> WaveComposer::ComposeP
                               .want_head = p.want_head,
                               .greedy = p.greedy,
                               .hidden = p.hidden,
+                              .embeds = p.embeds,
+                              .spans = p.spans,
                               .origin_phase = DispatchPhase(caps_, p) != p.phase
                                                   ? std::optional(p.phase)
                                                   : std::nullopt});
@@ -331,6 +335,8 @@ StepAuthorization WaveComposer::Authorize(const ModelRunner& runner, const Pendi
   permit.want_head_ = work.want_head;
   permit.greedy_ = work.greedy;
   permit.hidden_ = work.hidden;
+  permit.embeds_ = work.embeds;
+  permit.spans_ = work.spans;
   permit.part_ = StepAuthorization::Part::kOrigin;
   return permit;
 }

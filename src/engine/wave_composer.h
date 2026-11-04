@@ -67,6 +67,10 @@ struct PendingWork {
   // Its outputs are its final norm's rows (planner::Segment::hidden): it
   // joins only other hidden work.
   bool hidden = false;
+  // Injected rows and bidirectional spans in its rows (planner::Segment::
+  // embeds, ::spans): it joins plain prompt work like any prompt chunk.
+  bool embeds = false;
+  bool spans = false;
 };
 
 struct ComposedStep {

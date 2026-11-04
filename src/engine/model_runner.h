@@ -57,6 +57,7 @@
 #include "engine/coverage.h"
 #include "engine/execution_contract.h"
 #include "engine/host_buffer.h"
+#include "engine/injected_rows.h"
 #include "engine/paged_node.h"
 #include "engine/paged_weights.h"
 #include "engine/plan_account.h"
@@ -304,6 +305,8 @@ struct HiddenWrite {
 };
 
 // One segment's host data for a step, by the shape's segment order.
+// Injected rows and bidirectional spans (planner::Segment::embeds, ::spans;
+// engine/injected_rows.h) are in the segment's rows: sorted, disjoint.
 struct SegmentWork {
   std::span<const std::int32_t> tokens{};  // kTokens inputs: one a row
   std::span<const std::byte> bytes{};      // kSegmentBytes inputs
@@ -318,6 +321,16 @@ struct SegmentWork {
   // host outputs only.
   HiddenPort port{};
   std::span<const HiddenWrite> writes{};
+  // Rows taking caller values in place of their token embeddings (each
+  // F32 [embedding width, rows]; a segment with any is Segment::embeds),
+  // and spans whose rows see one another (Segment::spans).
+  std::span<const InjectedRows> injected{};
+  std::span<const RowSpan> spans{};
+  // Each row's rotary positions, `sections` copies of the rows' (a
+  // multi-section rotation's: M-RoPE's temporal, height, width and extra
+  // axes), section-major; empty: every section the row's position. Only a
+  // step whose positions input has that many sections takes them.
+  std::span<const std::int32_t> rope_positions{};
 };
 
 class ModelRunner;
@@ -342,7 +355,7 @@ class StepAuthorization {
   std::uint16_t stage_ = 0;
   planner::Phase phase_ = planner::Phase::kPrefill;
   std::uint32_t past_ = 0, rows_ = 0, outputs_ = 0;
-  bool want_head_ = false, greedy_ = false, hidden_ = false;
+  bool want_head_ = false, greedy_ = false, hidden_ = false, embeds_ = false, spans_ = false;
   FeatureFrom feature_;
   Part part_ = Part::kNone;
   std::optional<StateBorrowPermit> borrowed_{};
@@ -553,6 +566,10 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   // published final-norm row's bytes (width × 4); 0 when none was measured,
   // so a hidden prompt would step unmeasured shapes and is refused.
   std::uint64_t hidden_row_bytes() const { return hidden_row_bytes_; }
+  // Setup measured steps with injected rows (Segment::embeds): one
+  // injected row's bytes (the embedding's width × 4); 0 when none was, so
+  // a prompt with injected rows would step unmeasured shapes and is refused.
+  std::uint64_t embeds_row_bytes() const { return embeds_row_bytes_; }
   bool graphs() const { return programs_.runs().graphs(); }
   void set_graphs(bool on) { programs_.runs().set_graphs(on); }
   // Its counts, as one JSON object (the runtime's report).
@@ -728,9 +745,10 @@ class ModelRunner final : public PagedModel, public SpecializationQuery {
   std::uint64_t inputs_staging_bytes_ = 0;
   std::byte* outputs_staging_ = nullptr;
   std::uint64_t outputs_staging_bytes_ = 0;
-  bool retains_head_rows_ = false;  // Setup's: HeadRowReadback works
+  bool retains_head_rows_ = false;      // Setup's: HeadRowReadback works
   std::uint64_t hidden_row_bytes_ = 0;  // Setup's: hidden_row_bytes()
-  Mapped snapshots_;                // every slot's stages' verify snapshots
+  std::uint64_t embeds_row_bytes_ = 0;  // Setup's: embeds_row_bytes()
+  Mapped snapshots_;                    // every slot's stages' verify snapshots
   struct CommitPlace {
     CommitBuffer buffer;
     std::uint64_t offset = 0;
