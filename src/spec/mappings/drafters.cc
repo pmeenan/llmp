@@ -15,7 +15,7 @@ namespace {
 
 using enum ValueType;
 
-constexpr std::array<std::string_view, 2> kDrafterContainers{"gguf", "safetensors"};
+constexpr std::array<std::string_view, 1> kDrafterContainers{"safetensors"};
 
 constexpr std::string_view kContext = "context_length";
 constexpr std::string_view kWidth = "embedding_length";
@@ -29,6 +29,19 @@ constexpr std::string_view kRopeDims = "rope.dimension_count";
 constexpr std::string_view kRopeBase = "rope.freq_base";
 
 // ----------------------------------------------------------------- eagle3
+//
+// EAGLE-3 drafters (vLLM's llama_eagle3.py; nvidia/gpt-oss-120b-Eagle3-v3,
+// asherszhang/MiniMax-M2.7-EAGLE3): `fc` fuses three of the target's layer
+// streams (the streams entering the layers `eagle_aux_hidden_state_layer_ids`
+// names: vLLM's `_maybe_add_hidden_state(.., i + 1, ..)` after layer i), the
+// one decoder layer reads [norm(token embedding) ; norm(fc output)], then a
+// final norm and an own output head. The token embedding is the target's
+// (bound by stage; a checkpoint that carries its own table, MiniMax's, is not
+// mapped until its target is: its `embed_tokens.weight` is refused, never
+// substituted by the target's). The mapping composes onto a target
+// (`ComposeDrafter`) and refuses to import without one. vLLM's `fc` has no
+// bias and nothing normalizes its output, so an `fc.bias` or a top-level
+// `hidden_norm.weight` has no rule and is refused.
 
 constexpr std::array kEagle3Slots = {
     SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.eagle3"},
@@ -39,50 +52,27 @@ constexpr std::array kEagle3Slots = {
 };
 
 constexpr std::array kEagle3Tensors = {
-    TensorRule{.pattern = names::kTokenEmbd.gguf,
-               .slot = "embedding",
-               .role = "table",
-               .optional = true,
-               .any_part = true},
-    TensorRule{.pattern = "eagle.fc.weight",
-               .slot = "embedding",
-               .role = "fc",
-               .any_part = true},
-    TensorRule{.pattern = "eagle.fc.bias",
-               .slot = "embedding",
-               .role = "fc_bias",
-               .optional = true},
+    // The target's token embedding, bound by stage (ComposeDrafter).
+    TensorRule{
+        .pattern = names::kTokenEmbd.gguf, .slot = "embedding", .role = "table", .target = true},
+    TensorRule{.pattern = "eagle.fc.weight", .slot = "embedding", .role = "fc", .any_part = true},
     TensorRule{.pattern = "eagle.input_norm.weight",
                .slot = "embedding",
                .role = "input_norm",
                .optional = true},
-    TensorRule{.pattern = "eagle.norm.weight",
-               .slot = "embedding",
-               .role = "norm",
-               .optional = true},
     TensorRule{.pattern = names::kAttnNorm.gguf, .slot = "attention", .role = "norm"},
     TensorRule{.pattern = "blk.{layer}.attn_hidden_norm.weight",
                .slot = "attention",
-               .role = "hidden_norm",
-               .optional = true},
+               .role = "hidden_norm"},
+    TensorRule{.pattern = names::kAttnQ.gguf, .slot = "attention", .role = "q", .any_part = true},
+    TensorRule{.pattern = names::kAttnK.gguf, .slot = "attention", .role = "k", .any_part = true},
+    TensorRule{.pattern = names::kAttnV.gguf, .slot = "attention", .role = "v", .any_part = true},
     TensorRule{
-        .pattern = names::kAttnQ.gguf, .slot = "attention", .role = "q", .any_part = true},
+        .pattern = names::kAttnQBias.gguf, .slot = "attention", .role = "q_bias", .optional = true},
     TensorRule{
-        .pattern = names::kAttnK.gguf, .slot = "attention", .role = "k", .any_part = true},
+        .pattern = names::kAttnKBias.gguf, .slot = "attention", .role = "k_bias", .optional = true},
     TensorRule{
-        .pattern = names::kAttnV.gguf, .slot = "attention", .role = "v", .any_part = true},
-    TensorRule{.pattern = names::kAttnQBias.gguf,
-               .slot = "attention",
-               .role = "q_bias",
-               .optional = true},
-    TensorRule{.pattern = names::kAttnKBias.gguf,
-               .slot = "attention",
-               .role = "k_bias",
-               .optional = true},
-    TensorRule{.pattern = names::kAttnVBias.gguf,
-               .slot = "attention",
-               .role = "v_bias",
-               .optional = true},
+        .pattern = names::kAttnVBias.gguf, .slot = "attention", .role = "v_bias", .optional = true},
     TensorRule{.pattern = names::kAttnOutput.gguf,
                .slot = "attention",
                .role = "output",
@@ -92,15 +82,23 @@ constexpr std::array kEagle3Tensors = {
                .role = "output_bias",
                .optional = true},
     TensorRule{.pattern = names::kFfnNorm.gguf, .slot = "ffn", .role = "norm"},
-    TensorRule{
-        .pattern = names::kFfnGate.gguf, .slot = "ffn", .role = "gate", .any_part = true},
+    TensorRule{.pattern = names::kFfnGate.gguf, .slot = "ffn", .role = "gate", .any_part = true},
     TensorRule{.pattern = names::kFfnUp.gguf, .slot = "ffn", .role = "up", .any_part = true},
-    TensorRule{
-        .pattern = names::kFfnDown.gguf, .slot = "ffn", .role = "down", .any_part = true},
+    TensorRule{.pattern = names::kFfnDown.gguf, .slot = "ffn", .role = "down", .any_part = true},
     TensorRule{.pattern = names::kOutputNorm.gguf, .slot = "final_norm", .role = "weight"},
     TensorRule{
         .pattern = names::kOutput.gguf, .slot = "output", .role = "weight", .any_part = true},
 };
+
+// rope.scaling.type: absent, none or default leave the frequencies unscaled
+// (a factor beside them is ambiguous and refused); yarn reads the factor,
+// the original context and its two betas; any other type is refused by the
+// flag's string match, never run as YaRN. YaRN's `truncate` must be true:
+// the shared RoPE kernels round the correction range as ggml's
+// rope_yarn_corr_dims does, and have no unrounded form.
+#define LLMP_EAGLE3_YARN_KEY(PARAM, KEY, TYPE)                                                  \
+  When(FromKey("attention", PARAM, KEY, TYPE, Transform::kNone, {}, true), "rope.scaling.type", \
+       "yarn")
 
 constexpr std::array kEagle3Params = {
     FromKey(kStageSlot, "context", kContext, kInt),
@@ -108,14 +106,10 @@ constexpr std::array kEagle3Params = {
     FromKey("embedding", "eps", kEps, kReal),
     Int("embedding", "taps", 3),
     FromTensorDim("embedding", "feature_width", "eagle.fc.weight", 1),
-    FromTensor("embedding", "has_table", names::kTokenEmbd.gguf),
-    Flag("embedding", "has_table", false),
+    Flag("embedding", "has_table", true),
+    FromKey("embedding", "norm_before_fc", "norm_before_fc", kBool, Transform::kNone, {}, true),
     FromTensor("embedding", "norm_before_fc", "eagle.input_norm.weight"),
     Flag("embedding", "norm_before_fc", false),
-    FromTensor("embedding", "norm_after_fc", "eagle.norm.weight"),
-    Flag("embedding", "norm_after_fc", false),
-    FromTensor("embedding", "fc_bias", "eagle.fc.bias"),
-    Flag("embedding", "fc_bias", false),
     Name("attention", "placement", "pre"),
     FromKey("attention", "eps", kEps, kReal),
     PerLayer("attention", "heads", kHeads, kInt),
@@ -131,7 +125,20 @@ constexpr std::array kEagle3Params = {
     FromOrRatio("attention", "rope_dims", kKeyDim, kWidth, kHeads, kInt),
     FromKey("attention", "rope_base", kRopeBase, kReal, Transform::kNone, {}, true),
     Real("attention", "rope_base", 10000.0),
+    KeyEquals("attention", "yarn", "rope.scaling.type", "yarn"),
+    When(FromKey("attention", "rope_scale", "rope.scaling.factor", kReal, Transform::kReciprocal,
+                 {}, true),
+         "rope.scaling.type", "linear"),
     Real("attention", "rope_scale", 1.0),
+    LLMP_EAGLE3_YARN_KEY("rope_factor", "rope.scaling.factor", kReal),
+    LLMP_EAGLE3_YARN_KEY("yarn_context", "rope.scaling.original_context_length", kInt),
+    LLMP_EAGLE3_YARN_KEY("beta_fast", "rope.scaling.yarn_beta_fast", kReal),
+    LLMP_EAGLE3_YARN_KEY("beta_slow", "rope.scaling.yarn_beta_slow", kReal),
+    When(RequireReal("rope.scaling.factor", 1.0, true), "rope.scaling.type", {}),
+    When(RequireReal("rope.scaling.factor", 1.0, true), "rope.scaling.type", "none"),
+    When(RequireReal("rope.scaling.factor", 1.0, true), "rope.scaling.type", "default"),
+    ParamRule{
+        .key = "rope.scaling.truncate", .type = kBool, .value = {.flag = true}, .optional = true},
     FromTensor("attention", "hidden_norm", "blk.{layer}.attn_hidden_norm.weight"),
     Flag("attention", "hidden_norm", false),
     FromTensor("attention", "qkv_bias", names::kAttnQBias.gguf),
@@ -147,18 +154,33 @@ constexpr std::array kEagle3Params = {
     Require("hidden_act", "silu", true),
     ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}, .optional = true},
     ParamRule{.key = "mlp_bias", .type = kBool, .value = {.flag = false}, .optional = true},
+    // The architecture vLLM implements: the config keys that would change it
+    // are required to say it does not (use_aux_hidden_state false drops fc;
+    // no sliding window, one prediction per step).
+    ParamRule{
+        .key = "use_aux_hidden_state", .type = kBool, .value = {.flag = true}, .optional = true},
+    ParamRule{.key = "use_input_layernorm_in_first_layer",
+              .type = kBool,
+              .value = {.flag = true},
+              .optional = true},
+    ParamRule{
+        .key = "use_last_layernorm", .type = kBool, .value = {.flag = true}, .optional = true},
+    ParamRule{
+        .key = "use_mtp_layernorm", .type = kBool, .value = {.flag = false}, .optional = true},
+    ParamRule{
+        .key = "use_sliding_window", .type = kBool, .value = {.flag = false}, .optional = true},
+    RequireInt("parallel_draft_step", 1, true),
 };
+#undef LLMP_EAGLE3_YARN_KEY
 
+// The vLLM spelling (`layers.N.*`, a `model.` prefix, or the single
+// `midlayer.*` layer of torchspec exports, which is layer 0).
+#define LLMP_EAGLE3_MIDLAYER(SOURCE, CANONICAL) \
+  TensorAlias { SOURCE, CANONICAL, true }
 constexpr std::array kEagle3TensorAliases = {
-    TensorAlias{"embed_tokens.weight", names::kTokenEmbd.gguf},
-    TensorAlias{"model.embed_tokens.weight", names::kTokenEmbd.gguf},
     TensorAlias{"fc.weight", "eagle.fc.weight"},
     TensorAlias{"model.fc.weight", "eagle.fc.weight"},
-    TensorAlias{"eagle_linear.weight", "eagle.fc.weight"},
-    TensorAlias{"fc.bias", "eagle.fc.bias"},
-    TensorAlias{"model.fc.bias", "eagle.fc.bias"},
     TensorAlias{"input_norm.weight", "eagle.input_norm.weight"},
-    TensorAlias{"hidden_norm.weight", "eagle.norm.weight"},
     TensorAlias{"layers.{layer}.input_layernorm.weight", names::kAttnNorm.gguf},
     TensorAlias{"model.layers.{layer}.input_layernorm.weight", names::kAttnNorm.gguf},
     TensorAlias{"layers.{layer}.hidden_norm.weight", "blk.{layer}.attn_hidden_norm.weight"},
@@ -187,10 +209,25 @@ constexpr std::array kEagle3TensorAliases = {
     TensorAlias{"model.layers.{layer}.mlp.up_proj.weight", names::kFfnUp.gguf},
     TensorAlias{"layers.{layer}.mlp.down_proj.weight", names::kFfnDown.gguf},
     TensorAlias{"model.layers.{layer}.mlp.down_proj.weight", names::kFfnDown.gguf},
+    LLMP_EAGLE3_MIDLAYER("midlayer.input_layernorm.weight", names::kAttnNorm.gguf),
+    LLMP_EAGLE3_MIDLAYER("midlayer.hidden_norm.weight", "blk.{layer}.attn_hidden_norm.weight"),
+    LLMP_EAGLE3_MIDLAYER("midlayer.self_attn.q_proj.weight", names::kAttnQ.gguf),
+    LLMP_EAGLE3_MIDLAYER("midlayer.self_attn.k_proj.weight", names::kAttnK.gguf),
+    LLMP_EAGLE3_MIDLAYER("midlayer.self_attn.v_proj.weight", names::kAttnV.gguf),
+    LLMP_EAGLE3_MIDLAYER("midlayer.self_attn.q_proj.bias", names::kAttnQBias.gguf),
+    LLMP_EAGLE3_MIDLAYER("midlayer.self_attn.k_proj.bias", names::kAttnKBias.gguf),
+    LLMP_EAGLE3_MIDLAYER("midlayer.self_attn.v_proj.bias", names::kAttnVBias.gguf),
+    LLMP_EAGLE3_MIDLAYER("midlayer.self_attn.o_proj.weight", names::kAttnOutput.gguf),
+    LLMP_EAGLE3_MIDLAYER("midlayer.self_attn.o_proj.bias", "blk.{layer}.attn_output.bias"),
+    LLMP_EAGLE3_MIDLAYER("midlayer.post_attention_layernorm.weight", names::kFfnNorm.gguf),
+    LLMP_EAGLE3_MIDLAYER("midlayer.mlp.gate_proj.weight", names::kFfnGate.gguf),
+    LLMP_EAGLE3_MIDLAYER("midlayer.mlp.up_proj.weight", names::kFfnUp.gguf),
+    LLMP_EAGLE3_MIDLAYER("midlayer.mlp.down_proj.weight", names::kFfnDown.gguf),
     TensorAlias{"norm.weight", names::kOutputNorm.gguf},
     TensorAlias{"model.norm.weight", names::kOutputNorm.gguf},
     TensorAlias{"lm_head.weight", names::kOutput.gguf},
 };
+#undef LLMP_EAGLE3_MIDLAYER
 
 constexpr std::array kEagle3KeyAliases = {
     keys::kLayerCount,
@@ -206,593 +243,114 @@ constexpr std::array kEagle3KeyAliases = {
     keys::kHiddenAct,
     keys::kAttentionBias,
     KeyAlias{"mlp_bias", "mlp_bias"},
+    KeyAlias{"use_sliding_window", "use_sliding_window"},
+    KeyAlias{"rope_scaling.rope_type", "rope.scaling.type"},
+    KeyAlias{"rope_scaling.type", "rope.scaling.type"},
+    KeyAlias{"rope_scaling.factor", "rope.scaling.factor"},
+    KeyAlias{"rope_scaling.original_max_position_embeddings",
+             "rope.scaling.original_context_length"},
+    KeyAlias{"rope_scaling.beta_fast", "rope.scaling.yarn_beta_fast"},
+    KeyAlias{"rope_scaling.beta_slow", "rope.scaling.yarn_beta_slow"},
+    KeyAlias{"rope_scaling.truncate", "rope.scaling.truncate"},
+    // The three target layers whose entering streams `fc` fuses: the config's
+    // top-level list, else eagle_config's.
+    KeyAlias{"eagle_aux_hidden_state_layer_ids", "target_layers"},
+    KeyAlias{"eagle_config.eagle_aux_hidden_state_layer_ids", "target_layers",
+             "eagle_aux_hidden_state_layer_ids"},
+    KeyAlias{"norm_before_fc", "norm_before_fc"},
+    KeyAlias{"eagle_config.norm_before_fc", "norm_before_fc", "norm_before_fc"},
+    KeyAlias{"eagle_config.use_aux_hidden_state", "use_aux_hidden_state"},
+    KeyAlias{"eagle_config.use_input_layernorm_in_first_layer",
+             "use_input_layernorm_in_first_layer"},
+    KeyAlias{"eagle_config.use_last_layernorm", "use_last_layernorm"},
+    KeyAlias{"eagle_config.use_mtp_layernorm", "use_mtp_layernorm"},
+    KeyAlias{"eagle_config.parallel_draft_step", "parallel_draft_step"},
 };
 
 constexpr std::array kEagle3ExtraAuxiliary = {
-    AuxiliaryNamespace{"draft_vocab_size", "draft head vocabulary size"},
-    AuxiliaryNamespace{"eagle_aux_hidden_state_layer_ids",
-                       "target auxiliary hidden state layer indices"},
-    AuxiliaryNamespace{"eagle_config.", "drafter feature fusion configuration"},
-    AuxiliaryNamespace{"norm_before_fc", "EAGLE-3 input norm before fc toggle"},
-    AuxiliaryNamespace{"rope_parameters.", "target RoPE parameters"},
-    AuxiliaryNamespace{"rope_scaling", "target RoPE scaling configuration"},
-    AuxiliaryNamespace{"rope_scaling.", "target RoPE scaling configuration"},
-    AuxiliaryNamespace{"sliding_window", "sliding window length"},
-    AuxiliaryNamespace{"use_sliding_window", "sliding window toggle"},
+    // Both are stated by the tensors: a draft vocabulary other than the head's
+    // rows would come with a mapping table no rule reads.
+    AuxiliaryNamespace{"draft_vocab_size", "draft head vocabulary size, stated by its rows",
+                       "lm_head.weight", 1},
+    // eagle_config repeats these two top-level keys (equal in the archived
+    // checkpoint); the top-level ones are read.
+    AuxiliaryNamespace{"eagle_config.eagle_aux_hidden_state_layer_ids",
+                       "the same tap layers, repeated beside the top-level list"},
+    AuxiliaryNamespace{"eagle_config.norm_before_fc",
+                       "the same flag, repeated beside the top-level key"},
+    AuxiliaryNamespace{"eagle_config.next_layer_regular",
+                       "training-time layer layout of the one decoder layer; vLLM ignores it"},
+    AuxiliaryNamespace{"eagle_config.parallel_draft_heads_num_layers",
+                       "parallel-draft head depth; parallel_draft_step 1 is required"},
 };
 
-constexpr std::array<std::string_view, 5> kDrafterNulls{
-    "rope_scaling", "rope_parameters", "sliding_window", "pretraining_tp", "bos_token_id"};
+// A null that vLLM reads as absent.
+constexpr std::array<std::string_view, 4> kDrafterNulls{"rope_scaling", "rope_parameters",
+                                                        "sliding_window", "pretraining_tp"};
 
 constexpr auto kEagle3Auxiliary = Concat(kNativeAuxiliary, kEagle3ExtraAuxiliary);
 
-constexpr std::array<SourceDialect, 2> kEagle3Dialects = {
-    SourceDialect{.architecture = "eagle3",
-                  .container = "gguf",
-                  .execution_architecture = "eagle3",
-                  .layer_count_key = "block_count",
-                  .layer_types = "a",
-                  .explicit_layer_rules = true,
-                  .complete_params = true,
-                  .params = kEagle3Params,
-                  .tensors = kEagle3Tensors,
-                  .auxiliary = kGgufAuxiliary,
-                  .policies = kDensePolicies,
-                  .explicit_source_semantics = true},
-    SourceDialect{.architecture = "eagle3",
-                  .container = "safetensors",
-                  .execution_architecture = "eagle3",
-                  .layer_count_key = "block_count",
-                  .context_key = "context_length",
-                  .layer_types = "a",
-                  .explicit_layer_rules = true,
-                  .complete_params = true,
-                  .params = kEagle3Params,
-                  .tensors = kEagle3Tensors,
-                  .tensor_aliases = kEagle3TensorAliases,
-                  .key_aliases = kEagle3KeyAliases,
-                  .auxiliary = kEagle3Auxiliary,
-                  .null_semantics = kDrafterNulls,
-                  .policies = kDensePolicies,
-                  .explicit_source_semantics = true},
+// Exactly three fused target layers (the entering streams of the layers named).
+constexpr std::array kEagle3Lists = {ListRequirement{.key = "target_layers", .size = 3}};
+
+constexpr std::array kEagle3Reads = {
+    ReadRule{.kind = ReadKind::kTap,
+             .name = "features_0",
+             .point = TapPoint::kLayerOut,
+             .layers_key = "target_layers",
+             .index = 0,
+             .entering = true},
+    ReadRule{.kind = ReadKind::kTap,
+             .name = "features_1",
+             .point = TapPoint::kLayerOut,
+             .layers_key = "target_layers",
+             .index = 1,
+             .entering = true},
+    ReadRule{.kind = ReadKind::kTap,
+             .name = "features_2",
+             .point = TapPoint::kLayerOut,
+             .layers_key = "target_layers",
+             .index = 2,
+             .entering = true},
 };
+
+// Its own state and passes, fed by its target's taps: the MTP shape (own
+// state, features in, no injection). gpt-oss is the one target mapping an
+// archived EAGLE-3 drafter pairs with.
+constexpr DraftRecipe kEagle3Draft{.shape = DraftRecipe::Shape::kMtp,
+                                   .target_architecture = "gpt-oss"};
+
+// The checkpoint's model_type: a Llama-shaped decoder. The drafter is selected
+// by naming its component (stage `eagle3`); nothing else takes "llama" for it.
+constexpr std::array<std::string_view, 1> kEagle3SourceArchitectures{"llama"};
 
 constexpr Mapping kEagle3Mapping{
     .architecture = "eagle3",
+    .source_architectures = kEagle3SourceArchitectures,
     .version = 1,
     .pipeline = PipelineKind::kLlm,
-    .key_prefix = "eagle3",
     .layer_count_key = "block_count",
     .context_key = "context_length",
     .layer_types = "a",
     .slots = kEagle3Slots,
     .tensors = kEagle3Tensors,
     .params = kEagle3Params,
+    .role = StageRole::kDrafter,
+    .stage = "eagle3",
+    .reads = kEagle3Reads,
     .policies = kDensePolicies,
+    .draft = &kEagle3Draft,
     .containers = kDrafterContainers,
-    .auxiliary = kGgufAuxiliary,
-    .dialects = kEagle3Dialects,
-};
-
-// ----------------------------------------------------------------- dflash2
-
-constexpr std::array kDFlash2Slots = {
-    SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.eagle3"},
-    SlotRule{.slot = "attn_conv", .site = Site::kLayer, .kind = "conv.dynamic"},
-    SlotRule{.slot = "attention", .site = Site::kLayer, .kind = "attention.dense"},
-    SlotRule{.slot = "mlp_conv", .site = Site::kLayer, .kind = "conv.dynamic"},
-    SlotRule{.slot = "ffn", .site = Site::kLayer, .kind = "ffn.glu"},
-    SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
-    SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
-};
-
-constexpr std::array kDFlash2Tensors = {
-    TensorRule{.pattern = "eagle.fc.weight",
-               .slot = "embedding",
-               .role = "fc",
-               .any_part = true},
-    TensorRule{.pattern = "eagle.norm.weight", .slot = "embedding", .role = "norm"},
-    TensorRule{.pattern = "blk.{layer}.attn_conv.base_kernel",
-               .slot = "attn_conv",
-               .role = "base_kernel"},
-    TensorRule{.pattern = "blk.{layer}.attn_conv.projection.weight",
-               .slot = "attn_conv",
-               .role = "projection",
-               .any_part = true},
-    TensorRule{.pattern = names::kAttnNorm.gguf, .slot = "attention", .role = "norm"},
-    TensorRule{
-        .pattern = names::kAttnQ.gguf, .slot = "attention", .role = "q", .any_part = true},
-    TensorRule{
-        .pattern = names::kAttnK.gguf, .slot = "attention", .role = "k", .any_part = true},
-    TensorRule{
-        .pattern = names::kAttnV.gguf, .slot = "attention", .role = "v", .any_part = true},
-    TensorRule{.pattern = names::kAttnQNorm.gguf, .slot = "attention", .role = "q_norm"},
-    TensorRule{.pattern = names::kAttnKNorm.gguf, .slot = "attention", .role = "k_norm"},
-    TensorRule{.pattern = names::kAttnOutput.gguf,
-               .slot = "attention",
-               .role = "output",
-               .any_part = true},
-    TensorRule{.pattern = "blk.{layer}.mlp_conv.base_kernel",
-               .slot = "mlp_conv",
-               .role = "base_kernel"},
-    TensorRule{.pattern = "blk.{layer}.mlp_conv.projection.weight",
-               .slot = "mlp_conv",
-               .role = "projection",
-               .any_part = true},
-    TensorRule{.pattern = names::kFfnNorm.gguf, .slot = "ffn", .role = "norm"},
-    TensorRule{
-        .pattern = names::kFfnGate.gguf, .slot = "ffn", .role = "gate", .any_part = true},
-    TensorRule{.pattern = names::kFfnUp.gguf, .slot = "ffn", .role = "up", .any_part = true},
-    TensorRule{
-        .pattern = names::kFfnDown.gguf, .slot = "ffn", .role = "down", .any_part = true},
-    TensorRule{.pattern = names::kOutputNorm.gguf, .slot = "final_norm", .role = "weight"},
-    TensorRule{.pattern = "candidate_selector.hidden_projection.weight",
-               .slot = "output",
-               .role = "projection",
-               .any_part = true},
-    TensorRule{.pattern = "candidate_selector.predecessor_codebook",
-               .slot = "output",
-               .role = "markov_w1",
-               .any_part = true},
-    TensorRule{.pattern = "candidate_selector.successor_codebook",
-               .slot = "output",
-               .role = "markov_w2",
-               .any_part = true},
-};
-
-constexpr std::array kDFlash2Params = {
-    FromKey(kStageSlot, "context", kContext, kInt),
-    FromKey(kStreamSlot, "width", kWidth, kInt),
-    FromKey("embedding", "eps", kEps, kReal),
-    Int("embedding", "taps", 5),
-    FromTensorDim("embedding", "feature_width", "eagle.fc.weight", 1),
-    Flag("embedding", "has_table", false),
-    Flag("embedding", "norm_before_fc", false),
-    Flag("embedding", "norm_after_fc", true),
-    Flag("embedding", "fc_bias", false),
-    FromKey("attn_conv", "group_size", "conv.group_size", kInt),
-    FromKey("attn_conv", "kernel", "conv.kernel_size", kInt),
-    Name("attention", "placement", "pre"),
-    FromKey("attention", "eps", kEps, kReal),
-    PerLayer("attention", "heads", kHeads, kInt),
-    PerLayer("attention", "kv_heads", kKvHeads, kInt),
-    FromOrRatio("attention", "key_dim", kKeyDim, kWidth, kHeads, kInt),
-    FromKey("attention", "value_dim", kValDim, kInt),
-    FromOrRatio("attention", "value_dim", kKeyDim, kWidth, kHeads, kInt),
-    FromOrRatio("attention", "scale", kKeyDim, kWidth, kHeads, kReal, Transform::kRsqrt),
-    Real("attention", "softcap", 0.0),
-    Int("attention", "window", 0),
-    Name("attention", "rotation", "neox"),
-    FromKey("attention", "rope_dims", kRopeDims, kInt),
-    FromOrRatio("attention", "rope_dims", kKeyDim, kWidth, kHeads, kInt),
-    FromKey("attention", "rope_base", kRopeBase, kReal, Transform::kNone, {}, true),
-    Real("attention", "rope_base", 10000.0),
-    Real("attention", "rope_scale", 1.0),
-    Flag("attention", "qk_norm", true),
-    FromKey("mlp_conv", "group_size", "conv.group_size", kInt),
-    FromKey("mlp_conv", "kernel", "conv.kernel_size", kInt),
-    Name("ffn", "placement", "pre"),
-    FromKey("ffn", "eps", kEps, kReal),
-    Name("ffn", "activation", "silu"),
-    PerLayer("ffn", "hidden", kFfn, kInt),
-    FromKey("final_norm", "eps", kEps, kReal),
-    Flag("output", "gather", false),
-    Flag("output", "markov", true),
-    Flag("output", "candidate_selector", true),
-    Require("hidden_act", "silu", true),
-    ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}, .optional = true},
-};
-
-constexpr std::array kDFlash2TensorAliases = {
-    TensorAlias{"fc.weight", "eagle.fc.weight"},
-    TensorAlias{"hidden_norm.weight", "eagle.norm.weight"},
-    TensorAlias{"layers.{layer}.attention_conv.base_kernel", "blk.{layer}.attn_conv.base_kernel"},
-    TensorAlias{"layers.{layer}.attention_conv.kernel_projection.weight",
-                "blk.{layer}.attn_conv.projection.weight"},
-    TensorAlias{"layers.{layer}.input_layernorm.weight", names::kAttnNorm.gguf},
-    TensorAlias{"layers.{layer}.self_attn.q_proj.weight", names::kAttnQ.gguf},
-    TensorAlias{"layers.{layer}.self_attn.k_proj.weight", names::kAttnK.gguf},
-    TensorAlias{"layers.{layer}.self_attn.v_proj.weight", names::kAttnV.gguf},
-    TensorAlias{"layers.{layer}.self_attn.q_norm.weight", names::kAttnQNorm.gguf},
-    TensorAlias{"layers.{layer}.self_attn.k_norm.weight", names::kAttnKNorm.gguf},
-    TensorAlias{"layers.{layer}.self_attn.o_proj.weight", names::kAttnOutput.gguf},
-    TensorAlias{"layers.{layer}.mlp_conv.base_kernel", "blk.{layer}.mlp_conv.base_kernel"},
-    TensorAlias{"layers.{layer}.mlp_conv.kernel_projection.weight",
-                "blk.{layer}.mlp_conv.projection.weight"},
-    TensorAlias{"layers.{layer}.post_attention_layernorm.weight", names::kFfnNorm.gguf},
-    TensorAlias{"layers.{layer}.mlp.gate_proj.weight", names::kFfnGate.gguf},
-    TensorAlias{"layers.{layer}.mlp.up_proj.weight", names::kFfnUp.gguf},
-    TensorAlias{"layers.{layer}.mlp.down_proj.weight", names::kFfnDown.gguf},
-    TensorAlias{"norm.weight", names::kOutputNorm.gguf},
-};
-
-constexpr std::array kDFlash2KeyAliases = {
-    keys::kLayerCount,
-    keys::kContext,
-    keys::kWidth,
-    keys::kFfnWidth,
-    keys::kRmsEps,
-    keys::kHeads,
-    keys::kKvHeads,
-    keys::kHeadDim,
-    keys::kRopeTheta,
-    KeyAlias{"rope_parameters.rope_theta", kRopeBase, "rope_theta"},
-    keys::kHiddenAct,
-    keys::kAttentionBias,
-    KeyAlias{"conv_group_size", "conv.group_size"},
-    KeyAlias{"dflash_config.conv_group_size", "conv.group_size", "conv_group_size"},
-    KeyAlias{"conv_kernel_size", "conv.kernel_size"},
-    KeyAlias{"dflash_config.conv_kernel_size", "conv.kernel_size", "conv_kernel_size"},
-};
-
-constexpr std::array kDFlash2ExtraAuxiliary = {
-    AuxiliaryNamespace{"attention_sink_bias", "attention sink bias configuration"},
-    AuxiliaryNamespace{"block_size", "DFlash2 draft block size"},
-    AuxiliaryNamespace{"candidate_selector.", "DFlash2 candidate selector parameters"},
-    AuxiliaryNamespace{"dflash_config.", "DFlash2 target tap and mask configuration"},
-    AuxiliaryNamespace{"is_causal", "DFlash2 non-causal block mask flag"},
-    AuxiliaryNamespace{"layer_types", "transformer block layer types"},
-    AuxiliaryNamespace{"max_window_layers", "sliding window layer count"},
-    AuxiliaryNamespace{"num_target_layers", "target model layer count"},
-    AuxiliaryNamespace{"rope_parameters.", "target RoPE parameters"},
-    AuxiliaryNamespace{"rope_scaling", "target RoPE scaling configuration"},
-    AuxiliaryNamespace{"rope_scaling.", "target RoPE scaling configuration"},
-    AuxiliaryNamespace{"sliding_window", "sliding window length"},
-    AuxiliaryNamespace{"use_sliding_window", "sliding window toggle"},
-};
-
-constexpr auto kDFlash2Auxiliary = Concat(kNativeAuxiliary, kDFlash2ExtraAuxiliary);
-
-constexpr std::array<SourceDialect, 2> kDFlash2Dialects = {
-    SourceDialect{.architecture = "dflash2",
-                  .container = "gguf",
-                  .execution_architecture = "dflash2",
-                  .layer_count_key = "block_count",
-                  .layer_types = "a",
-                  .explicit_layer_rules = true,
-                  .complete_params = true,
-                  .params = kDFlash2Params,
-                  .tensors = kDFlash2Tensors,
-                  .auxiliary = kGgufAuxiliary,
-                  .policies = kDensePolicies,
-                  .explicit_source_semantics = true},
-    SourceDialect{.architecture = "dflash2",
-                  .container = "safetensors",
-                  .execution_architecture = "dflash2",
-                  .layer_count_key = "block_count",
-                  .context_key = "context_length",
-                  .layer_types = "a",
-                  .explicit_layer_rules = true,
-                  .complete_params = true,
-                  .params = kDFlash2Params,
-                  .tensors = kDFlash2Tensors,
-                  .tensor_aliases = kDFlash2TensorAliases,
-                  .key_aliases = kDFlash2KeyAliases,
-                  .auxiliary = kDFlash2Auxiliary,
-                  .null_semantics = kDrafterNulls,
-                  .policies = kDensePolicies,
-                  .explicit_source_semantics = true},
-};
-
-constexpr Mapping kDFlash2Mapping{
-    .architecture = "dflash2",
-    .version = 1,
-    .pipeline = PipelineKind::kLlm,
-    .key_prefix = "dflash2",
-    .layer_count_key = "block_count",
-    .context_key = "context_length",
-    .layer_types = "a",
-    .slots = kDFlash2Slots,
-    .tensors = kDFlash2Tensors,
-    .params = kDFlash2Params,
-    .policies = kDensePolicies,
-    .containers = kDrafterContainers,
-    .auxiliary = kGgufAuxiliary,
-    .dialects = kDFlash2Dialects,
-};
-
-// ----------------------------------------------------------------- lilicorr
-
-constexpr std::array kLiLiCorrSlots = {
-    SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.eagle3"},
-    SlotRule{.slot = "attn_conv", .site = Site::kLayer, .kind = "conv.dynamic"},
-    SlotRule{.slot = "attention", .site = Site::kLayer, .kind = "attention.dense"},
-    SlotRule{.slot = "mlp_conv", .site = Site::kLayer, .kind = "conv.dynamic"},
-    SlotRule{.slot = "ffn", .site = Site::kLayer, .kind = "ffn.glu"},
-    SlotRule{.slot = "lilicorr_layer",
-             .site = Site::kLayer,
-             .kind = "head.lilicorr",
-             .count_key = "scorer.num_layers"},
-    SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
-    SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.lilicorr"},
-};
-
-constexpr std::array kLiLiCorrTensors = {
-    TensorRule{.pattern = "eagle.fc.weight",
-               .slot = "embedding",
-               .role = "fc",
-               .any_part = true},
-    TensorRule{.pattern = "eagle.norm.weight", .slot = "embedding", .role = "norm"},
-    TensorRule{.pattern = "blk.{layer}.attn_conv.base_kernel",
-               .slot = "attn_conv",
-               .role = "base_kernel"},
-    TensorRule{.pattern = "blk.{layer}.attn_conv.projection.weight",
-               .slot = "attn_conv",
-               .role = "projection",
-               .any_part = true},
-    TensorRule{.pattern = names::kAttnNorm.gguf, .slot = "attention", .role = "norm"},
-    TensorRule{
-        .pattern = names::kAttnQ.gguf, .slot = "attention", .role = "q", .any_part = true},
-    TensorRule{
-        .pattern = names::kAttnK.gguf, .slot = "attention", .role = "k", .any_part = true},
-    TensorRule{
-        .pattern = names::kAttnV.gguf, .slot = "attention", .role = "v", .any_part = true},
-    TensorRule{.pattern = names::kAttnQNorm.gguf, .slot = "attention", .role = "q_norm"},
-    TensorRule{.pattern = names::kAttnKNorm.gguf, .slot = "attention", .role = "k_norm"},
-    TensorRule{.pattern = names::kAttnOutput.gguf,
-               .slot = "attention",
-               .role = "output",
-               .any_part = true},
-    TensorRule{.pattern = "blk.{layer}.attn_sinks.weight",
-               .slot = "attention",
-               .role = "sinks",
-               .optional = true},
-    TensorRule{.pattern = "blk.{layer}.mlp_conv.base_kernel",
-               .slot = "mlp_conv",
-               .role = "base_kernel"},
-    TensorRule{.pattern = "blk.{layer}.mlp_conv.projection.weight",
-               .slot = "mlp_conv",
-               .role = "projection",
-               .any_part = true},
-    TensorRule{.pattern = names::kFfnNorm.gguf, .slot = "ffn", .role = "norm"},
-    TensorRule{
-        .pattern = names::kFfnGate.gguf, .slot = "ffn", .role = "gate", .any_part = true},
-    TensorRule{.pattern = names::kFfnUp.gguf, .slot = "ffn", .role = "up", .any_part = true},
-    TensorRule{
-        .pattern = names::kFfnDown.gguf, .slot = "ffn", .role = "down", .any_part = true},
-    TensorRule{.pattern = "lilicorr.layers.{layer}.attn_norm.weight",
-               .slot = "lilicorr_layer",
-               .role = "attn_norm"},
-    TensorRule{.pattern = "lilicorr.layers.{layer}.attn.in_proj_weight",
-               .slot = "lilicorr_layer",
-               .role = "in_proj_weight",
-               .any_part = true},
-    TensorRule{.pattern = "lilicorr.layers.{layer}.attn.in_proj_bias",
-               .slot = "lilicorr_layer",
-               .role = "in_proj_bias"},
-    TensorRule{.pattern = "lilicorr.layers.{layer}.attn.out_proj.weight",
-               .slot = "lilicorr_layer",
-               .role = "out_proj_weight",
-               .any_part = true},
-    TensorRule{.pattern = "lilicorr.layers.{layer}.attn.out_proj.bias",
-               .slot = "lilicorr_layer",
-               .role = "out_proj_bias"},
-    TensorRule{.pattern = "lilicorr.layers.{layer}.mlp_norm.weight",
-               .slot = "lilicorr_layer",
-               .role = "mlp_norm"},
-    TensorRule{.pattern = "lilicorr.layers.{layer}.mlp.up_proj.weight",
-               .slot = "lilicorr_layer",
-               .role = "feature_up_weight",
-               .any_part = true},
-    TensorRule{.pattern = "lilicorr.layers.{layer}.mlp.up_proj.bias",
-               .slot = "lilicorr_layer",
-               .role = "feature_up_bias"},
-    TensorRule{.pattern = "lilicorr.layers.{layer}.mlp.down_proj.weight",
-               .slot = "lilicorr_layer",
-               .role = "feature_down_weight",
-               .any_part = true},
-    TensorRule{.pattern = "lilicorr.layers.{layer}.mlp.down_proj.bias",
-               .slot = "lilicorr_layer",
-               .role = "feature_down_bias"},
-    TensorRule{.pattern = names::kOutputNorm.gguf, .slot = "final_norm", .role = "weight"},
-    TensorRule{.pattern = "lilicorr.context_proj.weight",
-               .slot = "output",
-               .role = "context_proj",
-               .any_part = true},
-    TensorRule{.pattern = "lilicorr.context_proj.bias", .slot = "output", .role = "context_bias"},
-    TensorRule{.pattern = "lilicorr.pass_hidden_proj.weight",
-               .slot = "output",
-               .role = "pass_proj",
-               .any_part = true},
-    TensorRule{.pattern = "lilicorr.pass_hidden_proj.bias", .slot = "output", .role = "pass_bias"},
-    TensorRule{.pattern = "lilicorr.token_proj.weight",
-               .slot = "output",
-               .role = "token_proj",
-               .any_part = true},
-    TensorRule{.pattern = "lilicorr.token_proj.bias", .slot = "output", .role = "token_bias"},
-    TensorRule{.pattern = "lilicorr.factor_input_proj.weight",
-               .slot = "output",
-               .role = "factor_proj",
-               .any_part = true},
-    TensorRule{.pattern = "lilicorr.factor_input_proj.bias",
-               .slot = "output",
-               .role = "factor_bias"},
-    TensorRule{.pattern = "lilicorr.in_head.weight",
-               .slot = "output",
-               .role = "in_head",
-               .any_part = true},
-    TensorRule{.pattern = "lilicorr.in_head.bias", .slot = "output", .role = "in_bias"},
-    TensorRule{.pattern = "lilicorr.output_norm.weight", .slot = "output", .role = "output_norm"},
-    TensorRule{.pattern = "lilicorr.out_head.weight",
-               .slot = "output",
-               .role = "out_head",
-               .any_part = true},
-    TensorRule{.pattern = "lilicorr.out_head.bias", .slot = "output", .role = "out_bias"},
-    TensorRule{.pattern = "lilicorr.anchor_norm.weight", .slot = "output", .role = "anchor_norm"},
-    TensorRule{.pattern = "lilicorr.anchor_out_head.weight",
-               .slot = "output",
-               .role = "anchor_head",
-               .any_part = true},
-    TensorRule{.pattern = "lilicorr.anchor_out_head.bias",
-               .slot = "output",
-               .role = "anchor_bias"},
-    TensorRule{.pattern = "lilicorr.feature_norm.weight",
-               .slot = "output",
-               .role = "feature_norm_weight",
-               .optional = true},
-    TensorRule{.pattern = "lilicorr.feature_norm.bias",
-               .slot = "output",
-               .role = "feature_norm_bias",
-               .optional = true},
-    TensorRule{.pattern = "lilicorr.feature_mlp.up_proj.weight",
-               .slot = "output",
-               .role = "feature_up_weight",
-               .optional = true,
-               .any_part = true},
-    TensorRule{.pattern = "lilicorr.feature_mlp.up_proj.bias",
-               .slot = "output",
-               .role = "feature_up_bias",
-               .optional = true},
-    TensorRule{.pattern = "lilicorr.feature_mlp.down_proj.weight",
-               .slot = "output",
-               .role = "feature_down_weight",
-               .optional = true,
-               .any_part = true},
-    TensorRule{.pattern = "lilicorr.feature_mlp.down_proj.bias",
-               .slot = "output",
-               .role = "feature_down_bias",
-               .optional = true},
-    TensorRule{.pattern = "lilicorr.rank_embedding",
-               .slot = "output",
-               .role = "rank_embedding",
-               .optional = true},
-    TensorRule{.pattern = "lilicorr.slot_embedding",
-               .slot = "output",
-               .role = "slot_embedding",
-               .optional = true},
-    TensorRule{.pattern = "lilicorr.relative_slot_bias",
-               .slot = "output",
-               .role = "relative_slot_bias",
-               .optional = true},
-    TensorRule{.pattern = "lilicorr.same_slot_bias",
-               .slot = "output",
-               .role = "same_slot_bias",
-               .optional = true},
-};
-
-constexpr std::array kLiLiCorrParams = {
-    FromKey(kStageSlot, "context", kContext, kInt),
-    FromKey(kStreamSlot, "width", kWidth, kInt),
-    FromKey("embedding", "eps", kEps, kReal),
-    Int("embedding", "taps", 4),
-    FromTensorDim("embedding", "feature_width", "eagle.fc.weight", 1),
-    Flag("embedding", "has_table", false),
-    Flag("embedding", "norm_before_fc", false),
-    Flag("embedding", "norm_after_fc", true),
-    Flag("embedding", "fc_bias", false),
-    FromKey("attn_conv", "group_size", "conv.group_size", kInt),
-    FromKey("attn_conv", "kernel", "conv.kernel_size", kInt),
-    Name("attention", "placement", "pre"),
-    FromKey("attention", "eps", kEps, kReal),
-    PerLayer("attention", "heads", kHeads, kInt),
-    PerLayer("attention", "kv_heads", kKvHeads, kInt),
-    FromOrRatio("attention", "key_dim", kKeyDim, kWidth, kHeads, kInt),
-    FromKey("attention", "value_dim", kValDim, kInt),
-    FromOrRatio("attention", "value_dim", kKeyDim, kWidth, kHeads, kInt),
-    FromOrRatio("attention", "scale", kKeyDim, kWidth, kHeads, kReal, Transform::kRsqrt),
-    Real("attention", "softcap", 0.0),
-    Int("attention", "window", 0),
-    Name("attention", "rotation", "neox"),
-    FromKey("attention", "rope_dims", kRopeDims, kInt),
-    FromOrRatio("attention", "rope_dims", kKeyDim, kWidth, kHeads, kInt),
-    FromKey("attention", "rope_base", kRopeBase, kReal, Transform::kNone, {}, true),
-    Real("attention", "rope_base", 10000.0),
-    Real("attention", "rope_scale", 1.0),
-    Flag("attention", "qk_norm", true),
-    FromTensor("attention", "sinks", "blk.{layer}.attn_sinks.weight"),
-    Flag("attention", "sinks", false),
-    FromKey("mlp_conv", "group_size", "conv.group_size", kInt),
-    FromKey("mlp_conv", "kernel", "conv.kernel_size", kInt),
-    Name("ffn", "placement", "pre"),
-    FromKey("ffn", "eps", kEps, kReal),
-    Name("ffn", "activation", "silu"),
-    PerLayer("ffn", "hidden", kFfn, kInt),
-    Flag("lilicorr_layer", "layer_mode", true),
-    FromKey("lilicorr_layer", "eps", kEps, kReal),
-    FromTensorDim("lilicorr_layer", "hidden", "lilicorr.context_proj.weight", 0),
-    FromKey("lilicorr_layer", "heads", "scorer.num_heads", kInt, Transform::kNone, {}, true),
-    Int("lilicorr_layer", "heads", 8),
-    FromKey("final_norm", "eps", kEps, kReal),
-    Flag("output", "gather", false),
-    FromKey("output", "eps", kEps, kReal),
-    FromTensorDim("output", "hidden", "lilicorr.context_proj.weight", 0),
-    FromTensorDim("output", "factor_dim", "lilicorr.in_head.weight", 0),
-    FromTensor("output", "has_features", "lilicorr.feature_norm.weight"),
-    Flag("output", "has_features", false),
-    Require("hidden_act", "silu", true),
-    ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}, .optional = true},
-};
-
-constexpr std::array kLiLiCorrExtraTensorAliases = {
-    TensorAlias{"layers.{layer}.self_attn.attention_sink_bias", "blk.{layer}.attn_sinks.weight"},
-};
-
-constexpr auto kLiLiCorrTensorAliases = Concat(kDFlash2TensorAliases, kLiLiCorrExtraTensorAliases);
-
-constexpr std::array kLiLiCorrExtraKeyAliases = {
-    KeyAlias{"lilicorr_num_layers", "scorer.num_layers"},
-    KeyAlias{"dflash_config.lilicorr_num_layers", "scorer.num_layers", "lilicorr_num_layers"},
-    KeyAlias{"lilicorr_num_heads", "scorer.num_heads"},
-    KeyAlias{"dflash_config.lilicorr_num_heads", "scorer.num_heads", "lilicorr_num_heads"},
-};
-
-constexpr auto kLiLiCorrKeyAliases = Concat(kDFlash2KeyAliases, kLiLiCorrExtraKeyAliases);
-
-constexpr std::array<SourceDialect, 2> kLiLiCorrDialects = {
-    SourceDialect{.architecture = "lilicorr",
-                  .container = "gguf",
-                  .execution_architecture = "lilicorr",
-                  .layer_count_key = "block_count",
-                  .layer_types = "a",
-                  .explicit_layer_rules = true,
-                  .complete_params = true,
-                  .params = kLiLiCorrParams,
-                  .tensors = kLiLiCorrTensors,
-                  .auxiliary = kGgufAuxiliary,
-                  .policies = kDensePolicies,
-                  .extended_components = true,
-                  .explicit_source_semantics = true},
-    SourceDialect{.architecture = "lilicorr",
-                  .container = "safetensors",
-                  .execution_architecture = "lilicorr",
-                  .layer_count_key = "block_count",
-                  .context_key = "context_length",
-                  .layer_types = "a",
-                  .explicit_layer_rules = true,
-                  .complete_params = true,
-                  .params = kLiLiCorrParams,
-                  .tensors = kLiLiCorrTensors,
-                  .tensor_aliases = kLiLiCorrTensorAliases,
-                  .key_aliases = kLiLiCorrKeyAliases,
-                  .auxiliary = kDFlash2Auxiliary,
-                  .null_semantics = kDrafterNulls,
-                  .policies = kDensePolicies,
-                  .extended_components = true,
-                  .explicit_source_semantics = true},
-};
-
-constexpr Mapping kLiLiCorrMapping{
-    .architecture = "lilicorr",
-    .version = 1,
-    .pipeline = PipelineKind::kLlm,
-    .key_prefix = "lilicorr",
-    .layer_count_key = "block_count",
-    .context_key = "context_length",
-    .layer_types = "a",
-    .slots = kLiLiCorrSlots,
-    .tensors = kLiLiCorrTensors,
-    .params = kLiLiCorrParams,
-    .policies = kDensePolicies,
-    .containers = kDrafterContainers,
-    .auxiliary = kGgufAuxiliary,
+    .tensor_aliases = kEagle3TensorAliases,
+    .key_aliases = kEagle3KeyAliases,
+    .auxiliary = kEagle3Auxiliary,
+    .lists = kEagle3Lists,
     .extended_components = true,
-    .dialects = kLiLiCorrDialects,
+    .null_semantics = kDrafterNulls,
 };
 
 }  // namespace
 
 const Mapping& Eagle3Mapping() { return kEagle3Mapping; }
-const Mapping& DFlash2DraftMapping() { return kDFlash2Mapping; }
-const Mapping& LiLiCorrDraftMapping() { return kLiLiCorrMapping; }
 
 }  // namespace llmp::spec::mappings

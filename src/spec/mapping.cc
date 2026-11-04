@@ -1481,8 +1481,7 @@ std::span<const Mapping* const> Mappings() {
       &mappings::QwenImageVaeMapping(), &mappings::MingTransformerMapping(),
       &mappings::NemotronHMapping(),    &mappings::GptOssMapping(),
       &mappings::Mimo2Mapping(),        &mappings::Llama4Mapping(),
-      &mappings::MuseGlimmerMapping(),  &mappings::Eagle3Mapping(),
-      &mappings::DFlash2DraftMapping(), &mappings::LiLiCorrDraftMapping()};
+      &mappings::MuseGlimmerMapping(),  &mappings::Eagle3Mapping()};
   return all;
 }
 
@@ -1707,7 +1706,8 @@ std::expected<ResolvedMapping, std::string> ResolveSourceMapping(const Mapping& 
     const bool target_exists = std::ranges::any_of(tensor_rules, [&](const auto& rule) {
       return !rule.target && rule.pattern == alias.canonical;
     });
-    if (!SourceAliasPattern(alias.source, Layered(alias.canonical)) || !target_exists ||
+    if (!SourceAliasPattern(alias.source, Layered(alias.canonical) && !alias.layer_zero) ||
+        (alias.layer_zero && !Layered(alias.canonical)) || !target_exists ||
         std::ranges::count(d->tensor_aliases, alias.source, &TensorAlias::source) != 1)
       return Refuse(alias.source, std::format("invalid or unresolved source tensor alias to {}",
                                               alias.canonical));

@@ -325,20 +325,6 @@ std::expected<Config, Error> ParseConfig(std::string_view text,
                 "config.json has no model_type (or _class_name) string of 1 to 200 bytes");
   }
   c.architecture = std::string(name->string());
-  if (const auto archs = root.find("architectures");
-      archs && archs->is_array() && archs->size() == 1 && archs->at(0).is_string()) {
-    const std::string_view cls = archs->at(0).string();
-    if (cls == "LlamaForCausalLMEagle3")
-      c.architecture = "eagle3";
-    else if (cls == "EagleCohereForCausalLM")
-      c.architecture = "eagle_cohere";
-    else if (cls == "DFlash2DraftModel")
-      c.architecture = "dflash2";
-    else if (cls == "DFlashDraftModel")
-      c.architecture = "dflash";
-    else if (cls == "LiLiCorrDraftModel")
-      c.architecture = "lilicorr";
-  }
   if (hf_text) {
     auto hf =
         ParseConfigDocument(*hf_text, "an hf_quant_config.json larger than its cap",
@@ -353,12 +339,6 @@ std::expected<Config, Error> ParseConfig(std::string_view text,
     return std::unexpected(metadata.error());
   }
   c.metadata = std::move(*metadata);
-  for (auto& e : c.metadata) {
-    if (e.key == "model_type") {
-      e.value = c.architecture;
-      break;
-    }
-  }
   return c;
 }
 
@@ -1137,13 +1117,6 @@ std::expected<Checkpoint, Error> Quantized(HfDirectory dir,
     return std::unexpected(quantization.error());
   }
   Checkpoint& c = dir.checkpoint;
-  if (c.architecture == "eagle3") {
-    for (Tensor& t : c.tensors) {
-      if (t.name.starts_with("midlayer.")) {
-        t.name.replace(0, 9, "layers.0.");
-      }
-    }
-  }
   if (auto ok = ApplyQuantization(*quantization, c.tensors, c.skipped_tensors); !ok) {
     return std::unexpected(ok.error());
   }

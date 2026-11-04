@@ -1501,7 +1501,7 @@ TEST_F(ImportSafetensorsModelsTest, FlareComparatorCheckpointsReadCleanly) {
     EXPECT_EQ(c->container, "safetensors");
     EXPECT_EQ(ShardCount(*c), 1U);
     EXPECT_EQ(c->tensors.size(), 179U);
-    EXPECT_EQ(c->architecture, "lilicorr");
+    EXPECT_EQ(c->architecture, "qwen3");
     std::size_t lili_nvfp4_codes = 0;
     for (const auto& t : c->tensors) {
       if (t.format.encoding == format::Encoding::kNvfp4 && t.part == format::PartRole::kCodes) {

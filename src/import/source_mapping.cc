@@ -456,7 +456,10 @@ std::expected<void, Error> ValidateImportMapping(const spec::Mapping& table,
     return s;
   };
   for (const auto& a : table.tensor_aliases) {
-    if (!nd::Pattern(a.source) || !SameShape(a.source, a.canonical)) return Invalid();
+    if (!nd::Pattern(a.source) || (a.layer_zero ? a.source.contains(spec::kLayerField) ||
+                                                      !a.canonical.contains(spec::kLayerField)
+                                                : !SameShape(a.source, a.canonical)))
+      return Invalid();
     std::size_t matches = 0;
     for (const auto& r : m.tensors) matches += (!r.target && r.pattern == a.canonical);
     if (matches == 0) return Invalid();

@@ -1373,6 +1373,15 @@ Following independent cross-reviews of the M3.5 changes and the `fa0acbda` / `5b
 - **`C9` (`[P1-8]`, `[Design-3]` — In Progress: Strict qualification assertions, confidence calibration, and support matrix alignment):**
   - Replaced silent skips and finiteness-only checks in `tests/unit/m35_format_and_kernel_qualification_test.cc` with `ASSERT_TRUE` and independent FP64 numerical reference verification (`20/20` passed), aligned [docs/model-support.md](model-support.md) and [docs/plan.md](plan.md) with actual verification status, and kept real-weight confidence calibration (`F4`/`H2`) and real-weight reference serving comparisons open.
 
+## Slice 0c: drafter, import and component honesty (2026-11-03)
+
+- **Removed** (a line-by-line comparison with vLLM's `qwen3_dflash2.py` and `lilicorr.py` showed these formulas are not upstream's):
+  - the `conv.dynamic` and `head.lilicorr` components and the `head.linear` `candidate_selector` mode;
+  - `src/model/drafter_pipeline.{h,cc}` (dead per-family builders on the reference executor) and the support twins that checked them;
+  - the DFlash2 and LiLiCorr mappings. Their checkpoints (`model_type` `qwen3`) are refused at import. The Spike 50 and 54 text above that calls them component-correct is superseded.
+- **EAGLE-3** is a drafter-role mapping (`src/spec/mappings/drafters.cc`): stage `eagle3`, MTP draft shape, three target taps, the target's token table bound by stage, YaRN mapped, `truncate: false` and unmapped `eagle_config` keys refused. Imports without `--target` refuse, and with one they stop at the component contract (no target-written feature input is declared), so no EAGLE-3 artifact exists. Not done: the engine's multi-tap feature input for `embedding.eagle3`, a runner, an approval, and any comparison against vLLM's numerics; the MiniMax EAGLE-3 drafter (own token table) waits for a MiniMax target mapping; `truncate: false` YaRN needs an unrounded correction range in the RoPE kernels.
+- **Import honesty:** the safetensors reader keeps `model_type` and tensor names byte-true; `TensorAlias::layer_zero` carries `midlayer.*`. `attention.dense` `hidden_norm` and `embedding.eagle3` refuse without a wired token embedding.
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

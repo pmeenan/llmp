@@ -465,6 +465,9 @@ struct SemanticTensorRule {
 struct TensorAlias {
   std::string_view source{};
   std::string_view canonical{};  // an existing TensorRule pattern
+  // The canonical pattern is layered and the source names no layer: the
+  // source is layer 0's (a one-layer drafter's "midlayer.*").
+  bool layer_zero = false;
 };
 struct KeyAlias {
   std::string_view source{};

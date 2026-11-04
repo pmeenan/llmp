@@ -678,6 +678,14 @@ TEST(ImportModelOptModelsTest, NormalizesGptOssMxfp4AndExl3Checkpoints) {
     auto plan = Normalize(std::move(*cp), {4ULL << 30U, 1ULL << 48U});
     ASSERT_FALSE(plan.has_value());
     EXPECT_EQ(plan.error().rule, Rule::kContainer);
+    // The refusal is the padded width, not any container problem: the
+    // trellis q_proj is [2944, 4096] where the 2880-wide residual implies
+    // [2880, 4096].
+    const std::string reason = plan.error().ToString();
+    EXPECT_NE(reason.find("normalized tensors do not satisfy their components"), std::string::npos)
+        << reason;
+    EXPECT_NE(reason.find("attention.dense role q is [2944, 4096, 1, 1]"), std::string::npos)
+        << reason;
   }
 }
 

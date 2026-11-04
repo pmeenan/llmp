@@ -752,7 +752,16 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::TensorId normed = b.Mul(b.RmsNorm(projected, d.eps), pw);
     return FragmentOut{.stream = b.Add(normed, x)};
   }
-  const ir::TensorId norm_src = d.hidden_norm && f.residual.valid() ? f.residual : x;
+  // hidden_norm concatenates the normed token embedding with the normed
+  // hidden state (EAGLE-3's first layer): without a token embedding wired to
+  // the layer's residual, the stream would stand in for it, which is a
+  // different computation.
+  if (d.hidden_norm && !f.residual.valid()) {
+    return std::unexpected(
+        "attention.dense hidden_norm needs the token embedding as the layer's residual "
+        "(embedding.eagle3 with its table), none is wired");
+  }
+  const ir::TensorId norm_src = d.hidden_norm ? f.residual : x;
   const ir::TensorId norm_in =
       d.layer_norm ? b.LayerNorm(norm_src, d.eps) : b.RmsNorm(norm_src, d.eps);
   ir::TensorId normalized = b.Mul(norm_in, NormScale(b, w(kNorm)));
@@ -1035,8 +1044,11 @@ std::expected<void, std::string> Reference(RefIO& io) {
   const std::span<const float> sinks = d.sinks ? weight(kSinks) : std::span<const float>{};
   std::vector<double> normalized;
   if (d.hidden_norm) {
-    std::vector<double> norm_tok =
-        (!io.residual.empty() && io.residual.size() == width * rows) ? io.residual : io.stream;
+    if (io.residual.empty() || io.residual.size() != width * rows) {
+      return std::unexpected(
+          "attention.dense hidden_norm reference: the token embedding residual is not wired");
+    }
+    std::vector<double> norm_tok = io.residual;
     (d.layer_norm ? LayerRows : RmsRows)(norm_tok, width, d.eps, weight(kNorm));
     std::vector<double> norm_hid = io.stream;
     (d.layer_norm ? LayerRows : RmsRows)(norm_hid, width, d.eps, weight(kHiddenNorm));

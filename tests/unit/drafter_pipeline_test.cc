@@ -5,19 +5,25 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <numeric>
 #include <span>
 #include <string>
+#include <string_view>
+#include <variant>
 #include <vector>
 
 #include "components/component.h"
 #include "components/step.h"
+#include "format/encoding.h"
 #include "import/normalize.h"
 #include "import/readers/safetensors.h"
 #include "spec/mapping.h"
+#include "spec/spec.h"
 
 namespace llmp::model {
 namespace {
@@ -266,34 +272,6 @@ TEST(DrafterPipelineTest, ExecuteDFlashHiddenContextFc) {
     EXPECT_FALSE(std::isnan(v));
     EXPECT_GT(v, 0.0f);
   }
-}
-
-TEST(DrafterPipelineTest, EvaluateDFlash2CandidateSelector) {
-  constexpr std::uint32_t kHidden = 4;
-  constexpr std::uint32_t kRank = 2;
-  constexpr std::uint32_t kVocab = 5;
-  constexpr std::uint32_t kTopK = 3;
-
-  std::vector<float> h = {1.0f, 0.0f, 0.0f, 1.0f};
-  std::vector<float> hidden_proj = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};  // [2, 4]
-  std::vector<float> pred_codebook = {0.1f, 0.2f, 0.5f, 0.1f, 0.0f,
-                                      0.0f, 0.2f, 0.3f, 0.4f, 0.4f};  // [5, 2]
-  std::vector<float> succ_codebook = {
-      1.0f,  0.0f,  // token 0
-      0.0f,  1.0f,  // token 1
-      2.0f,  2.0f,  // token 2 (strongest)
-      0.5f,  0.5f,  // token 3
-      -1.0f, 0.0f   // token 4
-  };  // [5, 2]
-
-  auto candidates = EvaluateDFlash2CandidateSelector(h, hidden_proj, pred_codebook, succ_codebook,
-                                                     1, kHidden, kVocab, kRank, kTopK);
-
-  ASSERT_EQ(candidates.size(), kTopK);
-  // Highest dot product should be token 2
-  EXPECT_EQ(candidates[0].first, 2U);
-  EXPECT_GT(candidates[0].second, candidates[1].second);
-  EXPECT_GT(candidates[1].second, candidates[2].second);
 }
 
 TEST(DrafterPipelineTest, EvaluateGemma4CentroidsAndShortlist) {
@@ -556,78 +534,6 @@ TEST(DrafterPipelineTest, InspectSyntheticLiLiCorrConfig) {
   EXPECT_EQ(res->target_layer_ids[5], 85U);
 }
 
-TEST(DrafterPipelineTest, ExecuteLiLiCorrDynamicConv1dExactEvaluation) {
-  // 3 tokens, hidden_size 4, group_size 2 (num_groups = 2), kernel_size 2 -> factor_dim = 4
-  const std::vector<float> input = {
-      1.0f, 2.0f, 3.0f, 4.0f,  // token 0
-      0.5f, 1.0f, 1.5f, 2.0f,  // token 1
-      2.0f, 0.0f, 1.0f, 3.0f,  // token 2
-  };
-  // kernel_projection_weight [4, 4]:
-  // row 0 (g=0, k=0): [0.1, 0.2, 0.0, 0.1]
-  // row 1 (g=0, k=1): [0.0, 0.1, 0.3, 0.0]
-  // row 2 (g=1, k=0): [0.1, 0.2, 0.0, 0.1]
-  // row 3 (g=1, k=1): [0.0, 0.1, 0.3, 0.0]
-  const std::vector<float> proj = {
-      0.1f, 0.2f, 0.0f, 0.1f,
-      0.0f, 0.1f, 0.3f, 0.0f,
-      0.1f, 0.2f, 0.0f, 0.1f,
-      0.0f, 0.1f, 0.3f, 0.0f,
-  };
-  // base_kernel [2, 2, 4]
-  // tap 0, base: [1.0, 1.0, 1.0, 1.0], scale: [0.5, 0.5, 0.5, 0.5]
-  // tap 1, base: [0.2, 0.2, 0.2, 0.2], scale: [0.1, 0.1, 0.1, 0.1]
-  std::vector<float> base(16, 0.0f);
-  for (std::size_t i = 0; i < 4; ++i) {
-    base[(0 * 2 + 0) * 4 + i] = 1.0f;
-    base[(0 * 2 + 1) * 4 + i] = 0.5f;
-    base[(1 * 2 + 0) * 4 + i] = 0.2f;
-    base[(1 * 2 + 1) * 4 + i] = 0.1f;
-  }
-
-  auto out = ExecuteLiLiCorrDynamicConv1d(input, base, proj, 3, 4, 4, 2, 2);
-  ASSERT_EQ(out.size(), 12U);
-
-  // Manual trace for token 0:
-  // p0[0] = 0.1*1 + 0.2*2 + 0 + 0.1*4 = 0.9
-  // p0[1] = 0 + 0.1*2 + 0.3*3 + 0 = 1.1
-  // For channel 0 (group g=0, tap k=0): factor idx = 0*2+0 = 0 -> p_val = 0.9.
-  // dyn_w0 = 1.0 + 0.5*0.9 = 1.45. Tap 0 (t=0): 1.45 * x[0, 0] = 1.45.
-  EXPECT_NEAR(out[0], 1.45f, 1e-4f);
-
-  // Manual trace for token 1:
-  // p1[0] = 0.1*0.5 + 0.2*1.0 + 0.1*2.0 = 0.45
-  // p1[1] = 0.0*0.5 + 0.1*1.0 + 0.3*1.5 + 0.0*2.0 = 0.55
-  // For channel 0 (g=0):
-  //   tap k=0 uses factor 0*2+0 = 0 -> p1[0] = 0.45 -> dyn_w0 = 1.0 + 0.5*0.45 = 1.225
-  //   tap k=1 uses factor 0*2+1 = 1 -> p1[1] = 0.55 -> dyn_w1 = 0.2 + 0.1*0.55 = 0.255
-  // y[1, 0] = 1.225 * 0.5 + 0.255 * 1.0 = 0.6125 + 0.255 = 0.8675.
-  EXPECT_NEAR(out[4], 0.8675f, 1e-4f);
-
-  // Dual-branch (factor_dim = 8 == 2 * num_groups * kernel_size): w0 * (1 + p0) + w1 * p1
-  std::vector<float> dual_proj(8 * 4, 0.0f);
-  std::copy(proj.begin(), proj.end(), dual_proj.begin());
-  for (std::size_t i = 0; i < 4 * 4; ++i) {
-    dual_proj[16 + i] = 0.2f * proj[i];
-  }
-  auto dual_ref = EvaluateLiLiCorrDynamicConv(input, base, dual_proj, 3, 4, 8, 2, 2);
-  ASSERT_TRUE(dual_ref.has_value()) << dual_ref.error();
-  auto dual_ir = ExecuteDFlash2DynamicConvGraph(input, base, dual_proj, 3, 4, 8, 2, 2);
-  ASSERT_TRUE(dual_ir.has_value()) << dual_ir.error();
-  ASSERT_EQ(dual_ir->size(), dual_ref->size());
-  for (std::size_t i = 0; i < dual_ir->size(); ++i) {
-    EXPECT_NEAR((*dual_ir)[i], (*dual_ref)[i], 1e-4f) << "index " << i;
-  }
-
-  // Mismatched factor_dim (2 != num_groups * kernel_size) must be refused without modulo wrap (C-10)
-  const std::vector<float> short_proj(2 * 4, 0.1f);
-  EXPECT_TRUE(ExecuteLiLiCorrDynamicConv1d(input, base, short_proj, 3, 4, 2, 2, 2).empty());
-  EXPECT_FALSE(EvaluateLiLiCorrDynamicConv(input, base, short_proj, 3, 4, 2, 2, 2).has_value());
-
-  // Non-divisible hidden_size % group_size != 0 must be refused (C-10)
-  EXPECT_TRUE(ExecuteLiLiCorrDynamicConv1d(input, base, proj, 3, 4, 4, 2, 3).empty());
-}
-
 TEST(DrafterPipelineTest, InspectNemotronBoltPuzzleConfig) {
   constexpr std::string_view kJson = R"({
     "model_type": "nemotron_h_omni",
@@ -689,212 +595,204 @@ TEST(DrafterPipelineTest, InspectLiveNemotronBoltCheckpoint) {
   ASSERT_EQ(res->block_configs.size(), 88U);
 }
 
-TEST(DrafterPipelineTest, ExecuteEagle3FeatureFusionLiveCheckpoint) {
-  const std::string kMiniMaxPath =
-      "/mnt/llm/checkpoints/hf/asherszhang/"
-      "MiniMax-M2.7-EAGLE3-draft-vocab200k@252b54f7d05a5d0db7734563ae10e2e6a81d6a7d/"
-      "model.safetensors";
-  if (!fs::exists(kMiniMaxPath)) {
-    GTEST_SKIP() << "MiniMax EAGLE-3 checkpoint not mounted";
-  }
+constexpr std::string_view kGptOssEagle3 =
+    "/mnt/llm/checkpoints/hf/nvidia/"
+    "gpt-oss-120b-Eagle3-v3@975baaffe27cc031ba21ae370602735d8e3df052";
+constexpr std::string_view kMiniMaxEagle3 =
+    "/mnt/llm/checkpoints/hf/asherszhang/"
+    "MiniMax-M2.7-EAGLE3-draft-vocab200k@252b54f7d05a5d0db7734563ae10e2e6a81d6a7d";
+constexpr std::string_view kGptOss120b =
+    "/mnt/llm/checkpoints/hf/openai/gpt-oss-120b@b5c939de8f754692c1647ca79fbf85e8c1e70f8a";
 
-  auto weights = LoadEagle3FeatureFusionSafetensors(kMiniMaxPath, 42U);
-  ASSERT_TRUE(weights.has_value()) << weights.error();
-  EXPECT_EQ(weights->hidden_size, 3072U);
-  EXPECT_EQ(weights->num_aux_layers, 3U);
-  EXPECT_FALSE(weights->norm_before_fc);
+// A composition's reservation also covers the target's tensors; the checks
+// here are about refusal and composition, not about the funding bound.
+constexpr import::NormalizationLimits kLimits{4ULL << 30U, 1ULL << 48U};
 
-  std::vector<float> aux_hidden(3072U * 3U);
-  for (std::size_t i = 0; i < aux_hidden.size(); ++i) {
-    aux_hidden[i] = 0.01f * static_cast<float>((i % 31U) + 1U);
-  }
-
-  auto ir_out = ExecuteEagle3FeatureFusionGraph(aux_hidden, weights->input_norm_weight,
-                                                weights->fc_weight, weights->token_embedding,
-                                                weights->input_layernorm_weight,
-                                                weights->hidden_norm_weight, weights->hidden_size,
-                                                weights->num_aux_layers, weights->norm_before_fc);
-  ASSERT_TRUE(ir_out.has_value()) << ir_out.error();
-  auto ref_out = EvaluateEagle3FeatureFusion(aux_hidden, weights->input_norm_weight,
-                                             weights->fc_weight, weights->token_embedding,
-                                             weights->input_layernorm_weight,
-                                             weights->hidden_norm_weight, weights->hidden_size,
-                                             weights->num_aux_layers, weights->norm_before_fc);
-  ASSERT_EQ(ir_out->size(), ref_out.size());
-  for (std::size_t i = 0; i < ir_out->size(); ++i) {
-    EXPECT_NEAR((*ir_out)[i], ref_out[i], 1e-4f) << "index " << i;
-  }
+void SetMetadata(import::Checkpoint& c, std::string key, import::MetaValue value) {
+  std::erase_if(c.metadata, [&](const auto& e) { return e.key == key; });
+  c.metadata.push_back({std::move(key), std::move(value)});
+  std::ranges::sort(c.metadata, {}, &import::MetaEntry::key);
 }
 
-TEST(DrafterPipelineTest, ExecuteDFlash2DynamicConvAndSelectorLiveCheckpoint) {
-  const std::string kGlmPath =
+// The reader reports a drafter checkpoint as its config.json states it: the
+// model_type is the source's ("llama", "qwen3"), the tensor names the file's
+// (MiniMax's "midlayer.*"), never a class-name translation.
+TEST(DrafterPipelineTest, ArchivedDrafterSourceMetadataIsByteTrue) {
+  if (!fs::exists(kGptOssEagle3) || !fs::exists(kMiniMaxEagle3)) {
+    GTEST_SKIP() << "/mnt/llm/checkpoints drafters not mounted on this host";
+  }
+  for (const auto dir : {kGptOssEagle3, kMiniMaxEagle3}) {
+    auto ckpt = import::ReadSafetensors(dir);
+    ASSERT_TRUE(ckpt.has_value()) << dir << ": " << ckpt.error().ToString();
+    EXPECT_EQ(ckpt->architecture, "llama") << dir;
+    const auto* model_type = ckpt->FindValue("model_type");
+    ASSERT_NE(model_type, nullptr) << dir;
+    ASSERT_TRUE(std::holds_alternative<std::string>(*model_type));
+    EXPECT_EQ(std::get<std::string>(*model_type), "llama") << dir;
+  }
+  auto minimax = import::ReadSafetensors(kMiniMaxEagle3);
+  ASSERT_TRUE(minimax.has_value());
+  EXPECT_NE(minimax->FindTensor("midlayer.self_attn.q_proj.weight"), nullptr);
+  EXPECT_EQ(minimax->FindTensor("layers.0.self_attn.q_proj.weight"), nullptr);
+}
+
+// An EAGLE-3 drafter is a drafter mapping: it needs a target, and every
+// route that would take it for a target model refuses.
+TEST(DrafterPipelineTest, ArchivedEagle3RefusesWithoutATarget) {
+  if (!fs::exists(kGptOssEagle3)) GTEST_SKIP() << "gpt-oss EAGLE-3 drafter not mounted";
+  auto ckpt = import::ReadSafetensors(kGptOssEagle3);
+  ASSERT_TRUE(ckpt.has_value()) << ckpt.error().ToString();
+  // The component names the drafter mapping; with no target it refuses.
+  auto standalone = import::Normalize(*ckpt, kLimits, nullptr, {.component = "eagle3"});
+  ASSERT_FALSE(standalone.has_value());
+  EXPECT_EQ(standalone.error().rule, import::Rule::kUnsupported);
+  EXPECT_NE(standalone.error().ToString().find("--target"), std::string::npos)
+      << standalone.error().ToString();
+  // Without the component it is a "llama" source: the Llama target mapping
+  // must not take the drafter's tensors for a model.
+  auto as_llama =
+      import::Normalize(*ckpt, {.metadata_bytes = 4ULL << 30U, .work_units = 1ULL << 48U});
+  EXPECT_FALSE(as_llama.has_value());
+}
+
+// DFlash2 and LiLiCorr math is not implemented: their checkpoints (model_type
+// qwen3, which no mapping accepts) are refused, never imported as a surrogate.
+TEST(DrafterPipelineTest, ArchivedDFlash2AndLiLiCorrCheckpointsAreRefused) {
+  if (!fs::exists("/mnt/llm/checkpoints")) GTEST_SKIP() << "/mnt/llm/checkpoints not mounted";
+  const std::vector<std::string> dirs = {
       "/mnt/llm/checkpoints/hf/incoai/"
-      "GLM-5.3-Flash-DFlash2@bf582e4eacc1810f76656d1811693ff6c6737d2a/model.safetensors";
-  if (!fs::exists(kGlmPath)) {
-    GTEST_SKIP() << "GLM-5.3-Flash-DFlash2 checkpoint not mounted";
-  }
-
-  auto conv_w = LoadDFlash2DynamicConvSafetensors(kGlmPath, 0U, false, 16U);
-  ASSERT_TRUE(conv_w.has_value()) << conv_w.error();
-  EXPECT_EQ(conv_w->hidden_size, 4096U);
-  EXPECT_EQ(conv_w->kernel_size, 2U);
-  EXPECT_EQ(conv_w->group_size, 16U);
-  EXPECT_EQ(conv_w->factor_dim, 1024U);
-
-  constexpr std::size_t kSeqLen = 3U;
-  std::vector<float> input(kSeqLen * conv_w->hidden_size);
-  for (std::size_t i = 0; i < input.size(); ++i) {
-    input[i] = 0.02f * static_cast<float>(static_cast<int>(i % 29U) - 14);
-  }
-
-  auto ir_conv = ExecuteDFlash2DynamicConvGraph(input, conv_w->base_kernel,
-                                                conv_w->kernel_projection_weight, kSeqLen,
-                                                conv_w->hidden_size, conv_w->factor_dim,
-                                                conv_w->kernel_size, conv_w->group_size);
-  ASSERT_TRUE(ir_conv.has_value()) << ir_conv.error();
-  auto ref_conv = EvaluateLiLiCorrDynamicConv(input, conv_w->base_kernel,
-                                              conv_w->kernel_projection_weight, kSeqLen,
-                                              conv_w->hidden_size, conv_w->factor_dim,
-                                              conv_w->kernel_size, conv_w->group_size);
-  ASSERT_TRUE(ref_conv.has_value()) << ref_conv.error();
-  ASSERT_EQ(ir_conv->size(), ref_conv->size());
-  for (std::size_t i = 0; i < ir_conv->size(); ++i) {
-    EXPECT_NEAR((*ir_conv)[i], (*ref_conv)[i], 1e-4f) << "index " << i;
-  }
-
-  auto sel_w = LoadDFlash2CandidateSelectorSafetensors(kGlmPath, 512U);
-  ASSERT_TRUE(sel_w.has_value()) << sel_w.error();
-  EXPECT_EQ(sel_w->hidden_size, 4096U);
-  EXPECT_EQ(sel_w->rank, 256U);
-  EXPECT_EQ(sel_w->vocab_size, 512U);
-
-  std::vector<float> hidden_state(sel_w->hidden_size);
-  for (std::size_t i = 0; i < hidden_state.size(); ++i) {
-    hidden_state[i] = 0.01f * static_cast<float>(static_cast<int>(i % 19U) - 9);
-  }
-  auto ir_sel = ExecuteDFlash2CandidateSelectorGraph(
-      hidden_state, sel_w->hidden_projection, sel_w->predecessor_codebook,
-      sel_w->successor_codebook, 7U, sel_w->hidden_size, sel_w->vocab_size, sel_w->rank, 16U);
-  ASSERT_TRUE(ir_sel.has_value()) << ir_sel.error();
-  auto ref_sel = EvaluateDFlash2CandidateSelector(
-      hidden_state, sel_w->hidden_projection, sel_w->predecessor_codebook,
-      sel_w->successor_codebook, 7U, sel_w->hidden_size, sel_w->vocab_size, sel_w->rank, 16U);
-  ASSERT_EQ(ir_sel->size(), ref_sel.size());
-  for (std::size_t i = 0; i < ir_sel->size(); ++i) {
-    EXPECT_EQ((*ir_sel)[i].first, ref_sel[i].first);
-    EXPECT_NEAR((*ir_sel)[i].second, ref_sel[i].second, 1e-4f);
-  }
-}
-
-TEST(DrafterPipelineTest, ExecuteLiLiCorrScorerLiveCheckpoint) {
-  const std::string kLiliPath =
+      "GLM-5.3-Flash-DFlash2@bf582e4eacc1810f76656d1811693ff6c6737d2a",
+      "/mnt/llm/checkpoints/hf/z-lab/Qwen3.8-27B-DFlash2@50307d4c4cde6860d4eee73e2547cd786fe8e8a4",
       "/mnt/llm/checkpoints/hf/nvidia/"
-      "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr@abd478065678ee83a93821c4b3f512da24e4cecb/"
-      "model.safetensors";
-  if (!fs::exists(kLiliPath)) {
-    GTEST_SKIP() << "Nemotron LiLiCorr checkpoint not mounted";
-  }
-
-  auto w = LoadLiLiCorrScorerSafetensors(kLiliPath);
-  ASSERT_TRUE(w.has_value()) << w.error();
-  EXPECT_EQ(w->backbone_width, 4096U);
-  EXPECT_EQ(w->hidden_size, 1024U);
-  EXPECT_EQ(w->factor_dim, 1024U);
-
-  std::vector<float> context_hidden(w->backbone_width);
-  std::vector<float> pass_hidden(w->backbone_width);
-  std::vector<float> token_hidden(w->backbone_width);
-  for (std::size_t i = 0; i < w->backbone_width; ++i) {
-    context_hidden[i] = 0.01f * static_cast<float>(static_cast<int>(i % 23U) - 11);
-    pass_hidden[i] = 0.01f * static_cast<float>(static_cast<int>((i + 5U) % 17U) - 8);
-    token_hidden[i] = 0.01f * static_cast<float>(static_cast<int>((i + 11U) % 13U) - 6);
-  }
-
-  auto ir_out = ExecuteLiLiCorrScorerGraph(context_hidden, pass_hidden, token_hidden, *w);
-  ASSERT_TRUE(ir_out.has_value()) << ir_out.error();
-  ASSERT_EQ(ir_out->size(), w->factor_dim);
-
-  // Verify against components::Find("head.lilicorr", 1)->reference when context == pass == token
-  auto ir_same = ExecuteLiLiCorrScorerGraph(context_hidden, context_hidden, context_hidden, *w);
-  ASSERT_TRUE(ir_same.has_value()) << ir_same.error();
-  for (float v : *ir_same) {
-    EXPECT_TRUE(std::isfinite(v));
-  }
-}
-
-TEST(DrafterPipelineTest, ExecuteGemma4CentroidShortlistLiveCheckpoint) {
-  const std::string kE2bPath =
-      "/mnt/llm/checkpoints/hf/google/"
-      "gemma-4-E2B-it-assistant@2d874ef7d29f9a30599a1e4b3c1cbc9595f005df/model.safetensors";
-  if (!fs::exists(kE2bPath)) {
-    GTEST_SKIP() << "gemma-4-E2B checkpoint not mounted";
-  }
-
-  auto res = LoadMaskedEmbeddingCentroids(kE2bPath, 2048, 256, 262144);
-  ASSERT_TRUE(res.has_value()) << res.error();
-
-  std::vector<float> query(256U);
-  for (std::size_t i = 0; i < query.size(); ++i) {
-    query[i] = 0.02f * static_cast<float>(static_cast<int>(i % 19U) - 9);
-  }
-
-  auto ir_shortlist = ExecuteGemma4CentroidShortlistGraph(query, res->centroids, res->token_ordering,
-                                                          2048U, 256U, 262144U, 8U);
-  ASSERT_TRUE(ir_shortlist.has_value()) << ir_shortlist.error();
-  auto ref_shortlist = EvaluateGemma4CentroidShortlist(query, res->centroids, res->token_ordering,
-                                                       2048U, 256U, 262144U, 8U);
-  EXPECT_EQ(*ir_shortlist, ref_shortlist);
-}
-
-TEST(DrafterPipelineTest, NormalizeAndBuildStepArchivedDrafterCheckpoints) {
-  if (!fs::exists("/mnt/llm/checkpoints")) {
-    GTEST_SKIP() << "/mnt/llm/checkpoints not mounted on this host";
-  }
-
-  const std::vector<std::pair<std::string, std::string_view>> kStandaloneDrafters = {
-      {"/mnt/llm/checkpoints/hf/asherszhang/"
-       "MiniMax-M2.7-EAGLE3-draft-vocab200k@252b54f7d05a5d0db7734563ae10e2e6a81d6a7d",
-       "eagle3"},
-      {"/mnt/llm/checkpoints/hf/nvidia/"
-       "gpt-oss-120b-Eagle3-v3@975baaffe27cc031ba21ae370602735d8e3df052",
-       "eagle3"},
-      {"/mnt/llm/checkpoints/hf/incoai/"
-       "GLM-5.3-Flash-DFlash2@bf582e4eacc1810f76656d1811693ff6c6737d2a",
-       "dflash2"},
-      {"/mnt/llm/checkpoints/hf/z-lab/"
-       "Qwen3.8-27B-DFlash2@50307d4c4cde6860d4eee73e2547cd786fe8e8a4",
-       "dflash2"},
-      {"/mnt/llm/checkpoints/hf/nvidia/"
-       "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr@abd478065678ee83a93821c4b3f512da24e4cecb",
-       "lilicorr"},
-  };
-
-  for (const auto& [dir, expected_arch] : kStandaloneDrafters) {
+      "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr@abd478065678ee83a93821c4b3f512da24e4cecb"};
+  for (const auto& dir : dirs) {
     ASSERT_TRUE(fs::exists(dir)) << dir;
     auto ckpt = import::ReadSafetensors(dir);
-    ASSERT_TRUE(ckpt.has_value()) << dir << ": " << ckpt.error().reason;
-    EXPECT_EQ(ckpt->architecture, expected_arch) << dir;
-
-    auto bound = import::NormalizationBound(*ckpt);
-    ASSERT_TRUE(bound.has_value()) << dir << ": " << bound.error().reason;
-
-    auto plan = import::Normalize(*ckpt, {.metadata_bytes = bound->metadata_bytes,
-                                          .work_units = bound->work_units});
-    ASSERT_TRUE(plan.has_value()) << dir << ": " << plan.error().ToString();
-
-    auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors,
-                                          components::ValidationPurpose::kImport);
-    ASSERT_TRUE(valid.has_value()) << dir << ": " << valid.error();
-
-    auto layout = components::StageLayout(plan->spec(), 0, 128, 2);
-    ASSERT_TRUE(layout.has_value()) << dir << ": " << layout.error();
-
-    auto step = components::BuildStep(
-        plan->spec(), 0, {.segments = {{.rows = 2, .read_cells = 32, .outputs = 2}}},
-        {.tensors = plan->canonical().tensors, .state = &*layout});
-    ASSERT_TRUE(step.has_value()) << dir << ": " << step.error();
-    EXPECT_GT(step->graph.nodes().size(), 0U);
+    ASSERT_TRUE(ckpt.has_value()) << dir << ": " << ckpt.error().ToString();
+    EXPECT_EQ(ckpt->architecture, "qwen3") << dir;
+    for (const std::string_view component : {"", "dflash2", "lilicorr"}) {
+      auto bound = import::NormalizationBound(*ckpt, {.component = component});
+      ASSERT_FALSE(bound.has_value()) << dir << " " << component;
+      EXPECT_EQ(bound.error().rule, import::Rule::kUnsupported) << dir << " " << component;
+    }
   }
+}
+
+// EAGLE-3 composes onto a gpt-oss target (ComposeDrafter builds its drafter
+// stage "eagle3" with the MTP draft shape and the three target taps), and its
+// import then stops at the component contract: embedding.eagle3 declares no
+// target-written feature input, because the engine does not yet join three
+// taps into one feature input (the hidden-state export). So an EAGLE-3 import
+// refuses; it never produces an artifact the engine cannot run. The archived
+// drafter's YaRN `truncate: false` is refused first (the shared RoPE has no
+// unrounded form); the same checkpoint with truncate true reaches the
+// component contract, which is what fixes the composition as the stage.
+TEST(DrafterPipelineTest, ArchivedEagle3ComposesOntoAGptOssTargetAndStopsAtTheEngineContract) {
+  if (!fs::exists(kGptOssEagle3) || !fs::exists(kGptOss120b)) {
+    GTEST_SKIP() << "gpt-oss target or EAGLE-3 drafter not mounted";
+  }
+  auto target_ckpt = import::ReadSafetensors(kGptOss120b);
+  ASSERT_TRUE(target_ckpt.has_value()) << target_ckpt.error().ToString();
+  auto target_plan = import::Normalize(*target_ckpt, kLimits);
+  ASSERT_TRUE(target_plan.has_value()) << target_plan.error().ToString();
+  const auto* target_mapping =
+      spec::FindMapping(target_plan->canonical().architecture, target_plan->canonical().container);
+  ASSERT_NE(target_mapping, nullptr);
+  import::NormalizationTarget target{target_mapping, target_plan->spec(), target_plan->canonical()};
+
+  auto drafter = import::ReadSafetensors(kGptOssEagle3);
+  ASSERT_TRUE(drafter.has_value()) << drafter.error().ToString();
+
+  auto as_archived = import::Normalize(*drafter, kLimits, &target, {.component = "eagle3"});
+  ASSERT_FALSE(as_archived.has_value());
+  EXPECT_EQ(as_archived.error().rule, import::Rule::kContainer);
+  EXPECT_EQ(as_archived.error().reason, "source profile requirement disagrees")
+      << as_archived.error().ToString();
+
+  import::Checkpoint truncated = *drafter;
+  SetMetadata(truncated, "rope_scaling.truncate", true);
+  auto plan = import::Normalize(truncated, kLimits, &target, {.component = "eagle3"});
+  ASSERT_FALSE(plan.has_value()) << "an EAGLE-3 artifact needs the engine's joined-tap input";
+  EXPECT_NE(plan.error().ToString().find("stage eagle3 drafting protocol disagrees"),
+            std::string::npos)
+      << plan.error().ToString();
+
+  // TensorAlias::layer_zero: the torchspec spelling of the one layer
+  // (`midlayer.*`, MiniMax's export) binds layer 0 exactly as `layers.0.*`
+  // does, so the renamed checkpoint reaches the same component contract.
+  import::Checkpoint midlayer = truncated;
+  std::size_t renamed = 0;
+  for (auto& t : midlayer.tensors) {
+    if (t.name.starts_with("layers.0.")) {
+      t.name.replace(0, 9, "midlayer.");
+      ++renamed;
+    }
+  }
+  EXPECT_EQ(renamed, 10U);
+  std::ranges::sort(midlayer.tensors, {}, &import::Tensor::name);
+  auto renamed_plan = import::Normalize(midlayer, kLimits, &target, {.component = "eagle3"});
+  ASSERT_FALSE(renamed_plan.has_value());
+  EXPECT_NE(renamed_plan.error().ToString().find("stage eagle3 drafting protocol disagrees"),
+            std::string::npos)
+      << renamed_plan.error().ToString();
+
+  // A part-suffixed name under a layer_zero alias (a quantized torchspec
+  // export's `midlayer.*.weight_scale`) resolves through the part-suffix
+  // path, where the alias's layer digits point into no source name: bounding
+  // and normalizing must not rebase them through a dangling offset (this
+  // part has no encoding to bind, so the import refuses).
+  import::Checkpoint scaled = midlayer;
+  const auto q = std::ranges::find(scaled.tensors, std::string("midlayer.self_attn.q_proj.weight"),
+                                   &import::Tensor::name);
+  ASSERT_NE(q, scaled.tensors.end());
+  import::Tensor scale = *q;
+  scale.name = "midlayer.self_attn.q_proj.weight_scale";
+  scale.part = format::PartRole::kBlockScales;
+  scaled.tensors.push_back(std::move(scale));
+  std::ranges::sort(scaled.tensors, {}, &import::Tensor::name);
+  static_cast<void>(import::NormalizationBound(scaled, {.component = "eagle3"}));
+  EXPECT_FALSE(import::Normalize(scaled, kLimits, &target, {.component = "eagle3"}).has_value());
+}
+
+// attention.dense's hidden_norm concatenates the normed token embedding with
+// the normed hidden state; without the embedding wired as the layer's residual
+// the stream would stand in for it. The reference refuses (the emit refuses
+// the same way: attention.cc "needs the token embedding as the layer's
+// residual").
+TEST(DrafterPipelineTest, HiddenNormAttentionRefusesWithoutAWiredTokenEmbedding) {
+  constexpr std::uint64_t kW = 8;
+  spec::ComponentRef ref{.kind = "attention.dense", .version = 1};
+  const auto param = [&](const char* name, spec::ParamValue value) {
+    ref.params.push_back({name, std::move(value)});
+  };
+  param("placement", std::string("pre"));
+  param("eps", 1e-6);
+  param("heads", std::int64_t{2});
+  param("kv_heads", std::int64_t{2});
+  param("key_dim", std::int64_t{4});
+  param("value_dim", std::int64_t{4});
+  param("scale", 0.5);
+  param("softcap", 0.0);
+  param("window", std::int64_t{0});
+  param("rotation", std::string("neox"));
+  param("rope_dims", std::int64_t{4});
+  param("rope_base", 10000.0);
+  param("rope_scale", 1.0);
+  param("hidden_norm", true);
+  std::ranges::sort(ref.params, {}, &spec::Param::name);
+  auto in =
+      components::MakeInstance(ref, {.width = kW, .context = 64}, components::Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  components::RefIO io;
+  io.instance = &*in;
+  io.segments = {{.rows = 1, .past = 0, .read_cells = 8, .outputs = 1}};
+  io.stream.assign(kW, 1.0);
+  io.state.resize(1);
+  io.state_cells = {8, 8};
+  io.weights.resize(in->def->roles.size());
+  auto without = in->def->reference(io);
+  ASSERT_FALSE(without.has_value());
+  EXPECT_NE(without.error().find("token embedding"), std::string::npos) << without.error();
 }
 
 }  // namespace

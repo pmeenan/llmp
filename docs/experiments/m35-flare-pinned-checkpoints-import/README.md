@@ -3,6 +3,15 @@
 
 # Spike 54: M3.5 Flare Pinned Checkpoints Import, Inspection & Qualification (`m35-flare-pinned-checkpoints-import`)
 
+> **Superseded in part (slice 0c, 2026-11-03).** The `conv.dynamic`, `head.lilicorr` and DFlash2
+> candidate-selector components, the DFlash2 and LiLiCorr mappings and
+> `src/model/drafter_pipeline.{h,cc}` described below were removed: their formulas are not
+> upstream's (vLLM `qwen3_dflash2.py`, `lilicorr.py`), and nothing here was compared with an
+> independent reference. What remains valid is the header and configuration inspection of the
+> archived checkpoints. EAGLE-3 is now a drafter-role mapping that composes onto a target
+> ([model-support](../../model-support.md#drafter-pipeline-families)).
+
+
 **Author:** llmpalooza contributors  
 **Date:** 2026-10-31  
 **Status:** Complete  

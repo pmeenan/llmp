@@ -265,6 +265,9 @@ const components::ImportTransform* RoleTransform(const spec::Mapping& mapping,
              : components::ImportTransformOf(slot->kind, slot->version, rule.role);
 }
 
+// A layer_zero alias's layer digits: they point into no source name, so the
+// part-suffix paths below must not rebase them onto the name they matched.
+constexpr std::string_view kLayerZeroDigits = "0";
 struct ResolvedName {
   std::string_view pattern{}, digits{};
   format::PartRole part = format::PartRole::kData;
@@ -307,7 +310,7 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
       for (const auto& rule : m.tensors)
         if (!rule.target && rule.pattern == alias.canonical)
           found = ResolvedName{alias.canonical,
-                               match->digits,
+                               alias.layer_zero ? kLayerZeroDigits : match->digits,
                                (rule.any_part || container == "safetensors" || container == "mlx" ||
                                 container == "exl3")
                                    ? source_part
@@ -324,7 +327,7 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
         const std::string base =
             std::string(name.substr(0, name.size() - suffix.size())) + ".weight";
         if (auto weight = TensorName(t, container, base, layers, source_part, false)) {
-          if (!weight->digits.empty())
+          if (!weight->digits.empty() && weight->digits.data() != kLayerZeroDigits.data())
             weight->digits =
                 name.substr(static_cast<std::size_t>(weight->digits.data() - base.data()),
                             weight->digits.size());
@@ -346,7 +349,7 @@ std::optional<ResolvedName> TensorName(const spec::Mapping& t, std::string_view 
         const std::string base =
             std::string(stripped_name.substr(0, stripped_name.size() - suffix.size())) + ".weight";
         if (auto weight = TensorName(t, container, base, layers, format::PartRole::kCodes, false)) {
-          if (!weight->digits.empty())
+          if (!weight->digits.empty() && weight->digits.data() != kLayerZeroDigits.data())
             weight->digits =
                 name.substr(static_cast<std::size_t>(weight->digits.data() - base.data()),
                             weight->digits.size());

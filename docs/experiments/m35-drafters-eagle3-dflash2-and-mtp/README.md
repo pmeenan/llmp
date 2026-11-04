@@ -3,6 +3,14 @@
 
 # Spike 50: EAGLE-3, DFlash / DFlash2, LiLi-Corr, Gemma 4 Assistant Centroids, and Muse-Glimmer Drafter Pipelines (`m35-drafters-eagle3-dflash2-and-mtp`)
 
+> **Superseded in part (slice 0c, 2026-11-03).** The `conv.dynamic`, `head.lilicorr` and DFlash2
+> candidate-selector components, the DFlash2 and LiLiCorr mappings and
+> `src/model/drafter_pipeline.{h,cc}` described below were removed: their formulas are not
+> upstream's (vLLM `qwen3_dflash2.py`, `lilicorr.py`), and nothing here was compared with an
+> independent reference. What remains valid is the header and configuration inspection of the
+> archived checkpoints. EAGLE-3 is now a drafter-role mapping that composes onto a target
+> ([model-support](../../model-support.md#drafter-pipeline-families)).
+
 ## Executive Summary
 
 This spike implements the M3.5 drafter family inspection, tensor verification, and mathematical reference operator pipelines in `tests/support/`, covering all 8 drafter family variants across 15 archived checkpoints on `/mnt/llm` (`docs/plan.md` lines 1966–2000, `docs/m35-families.md` lines 250–310).

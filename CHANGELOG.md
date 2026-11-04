@@ -11,6 +11,10 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+- Drafter, import and component honesty (slice 0c)
+  (`src/components/{inject.cc,blocks.cc,catalog.cc,defs.h,attention.cc}`, `src/spec/mappings/drafters.{h,cc}`, `src/spec/{mapping.h,mapping.cc}`, `src/import/{normalize.cc,source_mapping.cc,readers/safetensors.cc}`, `src/model/`, `tests/support/drafter_pipeline.{h,cc}`, `tests/unit/{drafter_pipeline_test,component_catalog_cases,import_models_test,import_modelopt_models_test}`):
+  removed the `conv.dynamic` and `head.lilicorr` components, the `head.linear` `candidate_selector` mode, `src/model/drafter_pipeline.{h,cc}` and their test-support twins, whose formulas were not DFlash2's or LiLiCorr's (DFlash2 and LiLiCorr checkpoints are refused at import; this corrects the three entries below that announce them); the EAGLE-3 mapping is now a drafter-role mapping (`ComposeDrafter` composes it onto a gpt-oss target, import without `--target` refuses), takes its token embedding from the target, maps YaRN `rope_scaling` and refuses `truncate: false`, and checks the `eagle_config` keys it implements; `attention.dense` `hidden_norm` and `embedding.eagle3` refuse when no token embedding is wired; the safetensors reader no longer rewrites `model_type` or `midlayer.*` (`TensorAlias::layer_zero` expresses the latter in the mapping).
+
 **M3.6, engine components (2026-10-17).** One engine of shared components
 over llmpalooza's own graph IR now serves every model M3 served (Gemma 2, 3
 and 4 with their assistants, Qwen3.8 native with MTP and GGUF, DeepSeek V4

@@ -328,30 +328,15 @@ constexpr std::array kHeadParams{
               .least = 0.0,
               .most = 1e6,
               .fallback = 1.0},
-    ParamSpec{.name = "candidate_selector",
-              .type = ParamType::kBool,
-              .required = false,
-              .least = 0,
-              .most = 1,
-              .fallback = 0.0},
 };
-enum : std::uint16_t {
-  kHeadWeight,
-  kHeadProjection,
-  kHeadIds,
-  kMarkovW1,
-  kMarkovW2,
-  kConfProj,
-};
+enum : std::uint16_t { kHeadWeight, kHeadProjection, kHeadIds, kMarkovW1, kMarkovW2, kConfProj };
 constexpr std::array<format::Encoding, 1> kI32Only{format::Encoding::kI32};
-constexpr std::array kHeadRoles{
-    WeightRole{.name = "weight"},
-    WeightRole{.name = "projection"},
-    WeightRole{.name = "ids", .encodings = kI32Only},
-    WeightRole{.name = "markov_w1"},
-    WeightRole{.name = "markov_w2"},
-    WeightRole{.name = "conf_proj"},
-};
+constexpr std::array kHeadRoles{WeightRole{.name = "weight"},
+                                WeightRole{.name = "projection"},
+                                WeightRole{.name = "ids", .encodings = kI32Only},
+                                WeightRole{.name = "markov_w1"},
+                                WeightRole{.name = "markov_w2"},
+                                WeightRole{.name = "conf_proj"}};
 
 // By the vocabulary: the output matrix by its rows, the logits gathered
 // (each output row's logits, F32) where something needs them whole.
@@ -375,17 +360,8 @@ std::expected<std::vector<RoleShape>, std::string> HeadShapes(const Instance& in
   if (in.stage.softcap.has_value() && !(*in.stage.softcap > 0.0)) {
     return std::unexpected("a final softcap above zero");
   }
-  const bool cand_sel = in.params.Flag("candidate_selector");
-  if (cand_sel && !in.params.Flag("markov")) {
-    return std::unexpected("candidate_selector requires markov");
-  }
-  std::vector<RoleShape> out;
-  if (!cand_sel) {
-    out.push_back(Role(kHeadWeight, {in.stage.width, 0}));
-  } else {
-    out.push_back(Role(kHeadProjection, {in.stage.width, 0}));
-  }
-  if (!cand_sel && HeadFeatures(in) != 0) {
+  std::vector<RoleShape> out{Role(kHeadWeight, {in.stage.width, 0})};
+  if (HeadFeatures(in) != 0) {
     out.push_back(Role(kHeadProjection, {in.stage.width, HeadFeatures(in)}));
   }
   if (in.params.Flag("selected")) out.push_back(Role(kHeadIds, {1, 0}));
@@ -486,34 +462,27 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
   // stream to them.
   const ir::TensorId rows =
       gather && !f.narrowed ? b.GetRows(f.stream, f.step.OutputRows()) : f.stream;
-  const bool cand_sel = f.instance.params.Flag("candidate_selector");
-  ir::TensorId logits{};
-  std::uint64_t bound = 0;
-  if (cand_sel) {
-    const ir::TensorId proj = b.MatMul(f.Weight(kHeadProjection), rows);
-    logits = b.MatMul(f.Weight(kMarkovW2), proj);
-  } else {
-    // A prefix of the weight's rows.
-    ir::TensorId weight = f.Weight(kHeadWeight);
-    const auto prefix = static_cast<std::uint64_t>(f.instance.params.Int("rows"));
-    const ir::TensorDesc wd = Desc(b, weight);
-    if (prefix > wd.ne(1)) return std::unexpected("head rows exceed the weight's vocabulary");
-    if (prefix != 0 && prefix < wd.ne(1)) {
-      const format::Shape shape = Shape({wd.ne(0), prefix});
-      weight = b.View(weight, shape, ViewStrides(wd.nb[0], wd.nb[1], 0, shape), 0);
-    }
-    // Of a head wider than its tokenizer, the rows a greedy choice reads: none
-    // past the tokenizer's vocabulary (f.vocabulary, RE-050), so a padding row
-    // never wins on the device. A selected head's rows are mapped IDs, and a
-    // drafter's Markov head proposes over its whole vocabulary (its target
-    // verifies every proposal).
-    const std::uint64_t kept = prefix != 0 ? prefix : wd.ne(1);
-    bound = f.vocabulary != 0 && f.vocabulary < kept && !f.instance.params.Flag("selected") &&
-                    !f.instance.params.Flag("markov")
-                ? f.vocabulary
-                : 0;
-    logits = b.MatMul(weight, rows);
+  // A prefix of the weight's rows.
+  ir::TensorId weight = f.Weight(kHeadWeight);
+  const auto prefix = static_cast<std::uint64_t>(f.instance.params.Int("rows"));
+  const ir::TensorDesc wd = Desc(b, weight);
+  if (prefix > wd.ne(1)) return std::unexpected("head rows exceed the weight's vocabulary");
+  if (prefix != 0 && prefix < wd.ne(1)) {
+    const format::Shape shape = Shape({wd.ne(0), prefix});
+    weight = b.View(weight, shape, ViewStrides(wd.nb[0], wd.nb[1], 0, shape), 0);
   }
+  // Of a head wider than its tokenizer, the rows a greedy choice reads: none
+  // past the tokenizer's vocabulary (f.vocabulary, RE-050), so a padding row
+  // never wins on the device. A selected head's rows are mapped IDs, and a
+  // drafter's Markov head proposes over its whole vocabulary (its target
+  // verifies every proposal).
+  const std::uint64_t kept = prefix != 0 ? prefix : wd.ne(1);
+  const std::uint64_t bound = f.vocabulary != 0 && f.vocabulary < kept &&
+                                      !f.instance.params.Flag("selected") &&
+                                      !f.instance.params.Flag("markov")
+                                  ? f.vocabulary
+                                  : 0;
+  ir::TensorId logits = b.MatMul(weight, rows);
   const float scale = F32(f.instance.params.Real("scale"));
   if (scale != 1.0F) logits = b.Scale(logits, scale);
   if (f.instance.stage.softcap.has_value()) {
@@ -565,19 +534,14 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
 std::expected<void, std::string> HeadReference(RefIO& io) {
   const Instance& in = *io.instance;
   const std::uint64_t width = in.stage.width;
-  const bool cand_sel = in.params.Flag("candidate_selector");
-  std::span<const float> w{};
-  std::uint64_t vocab = 0;
-  if (!cand_sel) {
-    w = io.weights.at(kHeadWeight);
-    vocab = w.size() / width;
-    // A prefix of the weight's rows.
-    const auto prefix = static_cast<std::uint64_t>(in.params.Int("rows"));
-    if (prefix > vocab) return std::unexpected("head rows exceed the weight's vocabulary");
-    if (prefix != 0 && prefix < vocab) {
-      vocab = prefix;
-      w = w.first(vocab * width);
-    }
+  std::span<const float> w = io.weights.at(kHeadWeight);
+  std::uint64_t vocab = w.size() / width;
+  // A prefix of the weight's rows.
+  const auto prefix = static_cast<std::uint64_t>(in.params.Int("rows"));
+  if (prefix > vocab) return std::unexpected("head rows exceed the weight's vocabulary");
+  if (prefix != 0 && prefix < vocab) {
+    vocab = prefix;
+    w = w.first(vocab * width);
   }
   if (io.stream.size() != width * io.rows()) {
     return std::unexpected("head reference: a stream of another shape");
@@ -597,16 +561,7 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
     }
     first += s.rows;
   }
-  if (cand_sel) {
-    const std::span<const float> proj_w = io.weights.at(kHeadProjection);
-    const std::span<const float> w2 = io.weights.at(kMarkovW2);
-    const std::uint64_t rank = proj_w.size() / width;
-    vocab = w2.size() / rank;
-    const std::vector<double> proj = Product(proj_w, width, rank, selected);
-    io.logits = Product(w2, rank, vocab, proj);
-  } else {
-    io.logits = Product(w, width, vocab, selected);
-  }
+  io.logits = Product(w, width, vocab, selected);
   const double scale = in.params.Real("scale");
   if (scale != 1.0) {
     for (double& l : io.logits) l *= scale;
