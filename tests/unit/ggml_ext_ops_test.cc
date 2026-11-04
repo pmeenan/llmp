@@ -2985,6 +2985,46 @@ TEST_F(GgmlExtOpsTest, GemmaLocalAttentionRefusesOverflowingTotalIterationsBefor
   EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 }
 
+// gpt-oss's prefill attention (D64, 64 query heads over 8 KV heads, F32
+// sinks, 256-padded cells, one mask plane) takes the common MMA kernel's
+// upstream GQA tile, 8 query heads of a KV head (ncols2 8) by 8 rows, at 64
+// rows; a ratio that is not a multiple of 8 or 4 rows or fewer keep the
+// group-one tile (F4, fattn_mma.cu PlanFlashAttnMmaCommon).
+TEST_F(GgmlExtOpsTest, CommonMmaGroupsEightQueryHeadsForGptOssPrefill) {
+  struct Case {
+    std::int64_t rows, heads, kv_heads;
+    int group, columns;
+  };
+  for (const Case c : {Case{64, 64, 8, 8, 8}, Case{64, 64, 16, 1, 32}, Case{4, 64, 8, 1, 8}}) {
+    SCOPED_TRACE(std::format("rows {} heads {} kv {}", c.rows, c.heads, c.kv_heads));
+    auto arena = TensorArena::Create(16).value();
+    auto* context = arena.context();
+    std::uint64_t next = 1ULL << 40;
+    const auto bound = [&next](ggml_tensor* tensor) {
+      TensorArena::Bind(tensor, next);
+      next += 1ULL << 32;
+      return tensor;
+    };
+    constexpr std::int64_t kCells = 512;
+    auto* q = bound(ggml_new_tensor_4d(context, GGML_TYPE_F32, 64, c.rows, c.heads, 1));
+    auto* k = bound(ggml_new_tensor_4d(context, GGML_TYPE_F16, 64, kCells, c.kv_heads, 1));
+    auto* v = bound(ggml_new_tensor_4d(context, GGML_TYPE_F16, 64, kCells, c.kv_heads, 1));
+    auto* mask = bound(ggml_new_tensor_2d(context, GGML_TYPE_F16, kCells, c.rows));
+    auto* node = bound(ggml_flash_attn_ext(context, q, k, v, mask, 0.125F, 0, 0));
+    // Sinks where the tensor-core kernel takes them (whole groups of 8, RE-030).
+    if ((c.heads / c.kv_heads) % 8 == 0)
+      ggml_flash_attn_ext_add_sinks(node,
+                                    bound(ggml_new_tensor_1d(context, GGML_TYPE_F32, c.heads)));
+    ggml_prec_set_acc(node, GGML_PREC_F32);
+    ASSERT_TRUE(kg::CheckFlashAttnMmaCommon(node).has_value());
+    const auto plan = kg::PlanFlashAttnMmaCommon(launch(), node);
+    ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+    EXPECT_EQ(plan->head, 64);
+    EXPECT_EQ(plan->group, c.group);
+    EXPECT_EQ(plan->columns, c.columns);
+  }
+}
+
 TEST_F(GgmlExtOpsTest, GemmaAndLegacyMmaPlansBoundTheLastPaddedKvTile) {
   // The pinned Ampere+ configurations use KV tiles of 64 at D256/group2
   // with eight query columns, 64 at D256/group8 with one query column,

@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F4 re-gate against vLLM, phase short, from vLLM's self-variance (prereg-vllm.json's rule over the 6 ordered pairs of its three geometries), written before the re-gate's native scoring: worst hard 23, worst mean |dNLL| 0.13720, worst |PPL change| 0.5344%.",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 69,
+  "max_abs_ppl_delta_pct": 2.0,
+  "max_mean_abs_nll_diff": 0.172
+ }
+}

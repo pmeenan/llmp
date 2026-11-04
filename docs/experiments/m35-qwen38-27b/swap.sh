@@ -11,7 +11,8 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
-data="$HOME/.local/share/llmp/m35-f1"
+data="${LLMP_QG_DATA:-$HOME/.local/share/llmp/m35-f1}"  # LLMP_QG_*: run.sh
+alias="${LLMP_QG_ALIAS:-qwen27}"
 out="${1:?OUT}" qwen="${2:?QWEN27}" gemma="${3:?GEMMA3}"
 context="$HOME/.local/share/llmp/m36-baselines/inputs/gemma-context.txt"
 [[ ! -e "$out" ]] || { echo "$out exists" >&2; exit 2; }
@@ -21,7 +22,7 @@ schema_version = 2
 [storage]
 data_dir = "$out/data"
 installed = "$data/store"
-[models.qwen27]
+[models.$alias]
 artifact = "$qwen"
 context = 16384
 [models.gemma3]
@@ -32,7 +33,7 @@ runtime="$repo/build/spark-native/src/runtime/llmp-runtime"
 sha256sum "$runtime" "$context" > "$out/inputs.sha256"
 status=0
 "$runtime" --config "$out/node.toml" --anchor "$out/enrollment" swap-table \
-  --pairs qwen27:gemma3,gemma3:qwen27 --context-text "$context" --context-tokens 8192 \
+  --pairs "$alias:gemma3,gemma3:$alias" --context-text "$context" --context-tokens 8192 \
   --continue 16 --report "$out/report.json" > "$out/table.out" 2> "$out/table.log" || status=$?
 rm -rf "$out/data"
 exit $status

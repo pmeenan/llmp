@@ -25,10 +25,14 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
 ref="$repo/tools/reference"
-data="$HOME/.local/share/llmp/m35-f1"
-models="$HOME/.local/share/llmp/models/ggml-org/Qwen3.8-27B-GGUF@71bc7b62"
-ckpt="ggml-org/Qwen3.8-27B-GGUF@71bc7b627595dc8a91039addd9c791ae548d6747/Qwen3.8-27B-Q4_K_M.gguf"
-artifact=9bdf990c405a8b7bbef3fe2074320265a269665161efabdaf90f37cfda8a40e6
+# LLMP_QG_* override these for another family (its env.sh; run.sh).
+data="${LLMP_QG_DATA:-$HOME/.local/share/llmp/m35-f1}"
+models="${LLMP_QG_MODELS:-$HOME/.local/share/llmp/models/ggml-org/Qwen3.8-27B-GGUF@71bc7b62}"
+model_file="${LLMP_QG_MODEL_FILE:-Qwen3.8-27B-Q4_K_M.gguf}"
+ckpt="${LLMP_QG_CKPT:-ggml-org/Qwen3.8-27B-GGUF@71bc7b627595dc8a91039addd9c791ae548d6747/Qwen3.8-27B-Q4_K_M.gguf}"
+artifact="${LLMP_QG_ARTIFACT:-9bdf990c405a8b7bbef3fe2074320265a269665161efabdaf90f37cfda8a40e6}"
+bounds_dir="${LLMP_QG_BOUNDS:-$here}"
+alias="${LLMP_QG_ALIAS:-qwen27}"
 image_id=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['llamacpp']['image_id'])" "$ref/images/images.json")
 image_tag=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['llamacpp']['tag'])" "$ref/images/images.json")
 pin=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['llamacpp']['source_pin'])" "$ref/images/images.json")
@@ -47,7 +51,7 @@ for name, count in (("short", 1024), ("depth", 9216)):
 EOF
     for p in short depth; do
       python3 -I -B "$ref/logits.py" prompts --ids-json "$out/ids-$p.json" --out "$out/prompts-$p.json" \
-        --source "m3-reference-corpus.txt (55381941...), GGUF tokenizer via llama.cpp v0.6.0, no BOS, first IDs"
+        --source "m3-reference-corpus.txt (55381941...), GGUF tokenizer via llama.cpp v0.6.0, no BOS, first IDs${LLMP_QG_SOURCE_NOTE:-}"
     done
     sha256sum "$out"/prompts-*.json ;;
   reference)
@@ -57,7 +61,7 @@ EOF
       -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 --network none --gpus all \
       -v "$out:/out" -v "$ref:/llmp:ro" -v "$models:/ckpt:ro" "$image_id" \
       python3 -I -B /llmp/logits.py llamacpp --binary /opt/llmp-reference/llamacpp_logits \
-      --model /ckpt/Qwen3.8-27B-Q4_K_M.gguf --prompts "/out/prompts-$phase.json" --top-k 20 \
+      --model "/ckpt/$model_file" --prompts "/out/prompts-$phase.json" --top-k 20 \
       --engine-pin "$pin" --checkpoint "$ckpt" --image "$image_tag@$image_id" \
       --out "/out/reference-$phase$suffix.jsonl" -- "${dumper[@]}"
     sha256sum "$out/reference-$phase$suffix.jsonl" ;;
@@ -66,7 +70,7 @@ EOF
     [[ "$chunk" == 512 || -n "$suffix" ]] || suffix="-c$chunk"
     python3 "$here/native.py" serve --runtime "$repo/build/spark-native/src/runtime/llmp-runtime" \
       --store "$data/store" --artifact "$artifact" --out "$out/native-$phase$suffix-run" --slots 1 \
-      --context 10240 --chunk "$chunk" -- \
+      --context 10240 --chunk "$chunk" --alias "$alias" -- \
       bash -c 'exec python3 -I -B "$0" openai --base "$LLMP_BASE" --model "$LLMP_MODEL" "$@"' \
       "$ref/logits.py" --prompts "$out/prompts-$phase.json" --top-k 20 --engine llmpalooza \
       --engine-pin "llmp-runtime $(sha256sum "$repo/build/spark-native/src/runtime/llmp-runtime" | cut -c1-64)" \
@@ -74,16 +78,16 @@ EOF
     sha256sum "$out/native-$phase$suffix.jsonl" ;;
   compare)
     python3 -I -B "$ref/logits.py" compare --candidate "$out/native-$phase.jsonl" \
-      --reference "$out/reference-$phase.jsonl" --bounds "$here/bounds-$phase.json" \
+      --reference "$out/reference-$phase.jsonl" --bounds "$bounds_dir/bounds-$phase.json" \
       --report "$out/compare-$phase.json" ;;
   final)
-    sha256sum "$here/bounds-short.json" "$here/bounds-depth-v2.json" \
+    sha256sum "$bounds_dir/bounds-short.json" "$bounds_dir/bounds-${LLMP_QG_DEPTH_BOUNDS:-depth-v2}.json" \
       "$repo/build/spark-native/src/runtime/llmp-runtime"
     status=0
     for p in short depth; do
       "$0" native "$out" "$p" 512 -final
-      bounds="$here/bounds-$p.json"
-      [[ "$p" == depth ]] && bounds="$here/bounds-depth-v2.json"
+      bounds="$bounds_dir/bounds-$p.json"
+      [[ "$p" == depth ]] && bounds="$bounds_dir/bounds-${LLMP_QG_DEPTH_BOUNDS:-depth-v2}.json"
       python3 -I -B "$ref/logits.py" compare --candidate "$out/native-$p-final.jsonl" \
         --reference "$out/reference-$p.jsonl" --bounds "$bounds" \
         --report "$out/compare-$p-final.json" --json > /dev/null || status=$?

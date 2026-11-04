@@ -189,7 +189,7 @@ constexpr std::array kRoles{
     WeightRole{.name = "q_b"},
     WeightRole{.name = "kv"},
     WeightRole{.name = "kv_norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
-    WeightRole{.name = "sinks", .encodings = kF32Only},
+    WeightRole{.name = "sinks", .encodings = kF32Only, .small_parameter = true},
     WeightRole{.name = "out_a"},
     WeightRole{.name = "out_b"},
     WeightRole{.name = "comp_kv"},

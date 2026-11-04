@@ -59,6 +59,9 @@ class ToolSampling {
   void Refuse() const { refused_ = true; }
   bool refused() const { return refused_; }
   bool Preserves(std::int32_t token) const;
+  // The same test for a format alone (a reasoning-only output parser has no sampler).
+  static bool Preserves(const ToolCallFormat& format, const tokenizer::Tokenizer& tokenizer,
+                        std::int32_t token);
   bool ReasoningBoundary(std::int32_t token) const;
   bool ContinuesRouteStop(std::int32_t token) const;
   // Masks before temperature/top-k/min-p/top-p; returned storage is caller paid.

@@ -525,6 +525,15 @@ target_link_libraries(chat_corpus_test PRIVATE llmp_chat llmp_json llmp_base)
 llmp_gtest(chat_corpus_test TEST_PREFIX unit. PROPERTIES LABELS "unit\\;models"
              ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
 
+# gpt-oss's harmony template through the interpreter, and the GGUF
+# tokenizer, against transformers (docs/experiments/m35-gpt-oss-120b/golden/).
+add_executable(gpt_oss_chat_test gpt_oss_chat_test.cc)
+target_include_directories(gpt_oss_chat_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+target_link_libraries(gpt_oss_chat_test PRIVATE llmp_chat llmp_tokenizer llmp_json llmp_base
+                                                llmp_test_golden)
+llmp_gtest(gpt_oss_chat_test TEST_PREFIX unit. PROPERTIES LABELS "unit\\;models"
+             ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
+
 # The tokenizer and renderers against the references' token IDs on the real
 # vocabularies, and NFC against UCD's NormalizationTest: label `models` too,
 # since the files live on the Sparks.
@@ -600,6 +609,17 @@ llmp_gtest(reference_exec_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 # decompositions against upstream PyTorch and transformers
 # (docs/experiments/m35-media-ops/golden/, tools/reference/media_ops_golden.py,
 # loaded through support/golden.h).
+# gpt-oss's YaRN rotation (rounded and unrounded correction ranges) in the
+# reference executor against transformers' frequencies
+# (docs/experiments/m35-gpt-oss-120b/golden/, tools/reference/
+# gpt_oss_yarn_golden.py; its provenance names the archived config, so
+# `models`).
+add_executable(gpt_oss_rope_test gpt_oss_rope_test.cc)
+target_include_directories(gpt_oss_rope_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+target_link_libraries(gpt_oss_rope_test PRIVATE llmp_reference_kernels llmp_ir llmp_format llmp_base
+                                                llmp_json llmp_test_golden)
+llmp_gtest(gpt_oss_rope_test TEST_PREFIX unit. PROPERTIES LABELS "unit\\;models")
+
 add_executable(ir_media_ops_test ir_media_ops_test.cc)
 target_include_directories(ir_media_ops_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
 target_link_libraries(ir_media_ops_test PRIVATE llmp_reference_kernels llmp_ir llmp_format llmp_base
@@ -1357,6 +1377,18 @@ if(LLMP_CUDA)
                                                    llmp_test_golden)
   target_include_directories(media_ops_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
   llmp_gpu_gtest(media_ops_gpu_test)
+
+  # The same rotation on the GPU (planned, lowered, run) against the same
+  # golden.
+  add_executable(gpt_oss_gpu_test gpt_oss_gpu_test.cc)
+  target_include_directories(gpt_oss_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(gpt_oss_gpu_test PRIVATE llmp_components llmp_planner
+                                                      llmp_reference_kernels llmp_ggml_kernels
+                                                      llmp_cuda_device_memory llmp_json
+                                                      llmp_test_golden)
+  target_include_directories(gpt_oss_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  llmp_gpu_gtest(gpt_oss_gpu_test MODELS)
 endif()
 
 # Typed spatial component fragments use the common planner and CPU reference;
@@ -1730,6 +1762,12 @@ target_link_libraries(import_modelopt_drafter_test PRIVATE llmp_import llmp_runt
 llmp_gtest(import_modelopt_drafter_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 # Closed native MLX target normalization and source control.
+# gpt-oss-120b's archived GGUF normalized to its approved spec (F4; models).
+add_executable(gpt_oss_models_test gpt_oss_models_test.cc)
+target_link_libraries(gpt_oss_models_test PRIVATE llmp_import llmp_components llmp_model llmp_artifact
+                                                  llmp_runtime llmp_json llmp_chat)
+llmp_gtest(gpt_oss_models_test TEST_PREFIX unit. PROPERTIES LABELS "unit\\;models")
+
 add_executable(import_mlx_normalize_test import_mlx_normalize_test.cc)
 target_link_libraries(import_mlx_normalize_test PRIVATE llmp_import llmp_components llmp_model llmp_artifact llmp_runtime llmp_json)
 if(LLMP_CUDA)

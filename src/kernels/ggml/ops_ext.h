@@ -184,6 +184,9 @@ std::expected<void, KernelFailure> Div(LaunchContext& launch, ggml_tensor* node)
 std::expected<void, KernelFailure> Concat(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> SumRows(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> SwiGluClamp(LaunchContext& launch, ggml_tensor* node);
+std::expected<void, KernelFailure> SwiGluOai(LaunchContext& launch, ggml_tensor* node);
+// ggml_add_id (CheckAddId): GGML's add_id_kernel, its launch configuration.
+std::expected<void, KernelFailure> AddId(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> RopeExt(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> GetRowsExt(LaunchContext& launch, ggml_tensor* node);
 std::expected<void, KernelFailure> SetRowsExt(LaunchContext& launch, ggml_tensor* node);

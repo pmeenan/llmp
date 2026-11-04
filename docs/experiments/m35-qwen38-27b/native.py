@@ -40,7 +40,7 @@ def config(args, out: pathlib.Path, slots: int, context: int, chunk: int) -> pat
     text = ("schema_version = 2\n[storage]\n"
             f'data_dir = "{out / "data"}"\ninstalled = "{args.store}"\n'
             f'[client]\nbind = ["loopback"]\nport = {PORT}\n'
-            f'[models.qwen27]\nartifact = "{args.artifact}"\ncontext = {context}\n'
+            f'[models.{args.alias}]\nartifact = "{args.artifact}"\ncontext = {context}\n'
             f'prefill_chunk = {chunk}\nmax_slots = {slots}\nkv_cache_encoding = "f16"\n'
             # Extra tables (a diagnostic run's `[memory] mode`), recorded in launch.json.
             + os.environ.get("F1_EXTRA_TOML", "").replace("\\n", "\n"))
@@ -81,7 +81,7 @@ def score(args) -> int:
     service = start(args, out, 1, len(ids) + 1024, 512)
     try:
         started = time.monotonic()
-        body = post("/v1/completions", {"model": "qwen27", "prompt": ids, "max_tokens": 0,
+        body = post("/v1/completions", {"model": args.alias, "prompt": ids, "max_tokens": 0,
                                          "prompt_logprobs": TOPK})
         seconds = time.monotonic() - started
     finally:
@@ -109,7 +109,7 @@ def score(args) -> int:
 def serve(args) -> int:
     service = start(args, args.out, args.slots, args.context, args.chunk)
     try:
-        env = dict(os.environ, LLMP_BASE=f"http://127.0.0.1:{PORT}", LLMP_MODEL="qwen27")
+        env = dict(os.environ, LLMP_BASE=f"http://127.0.0.1:{PORT}", LLMP_MODEL=args.alias)
         status = subprocess.call(args.command, env=env)
     finally:
         print(service.stop())
@@ -126,6 +126,8 @@ def main() -> int:
         p.add_argument("--store", type=pathlib.Path, required=True)
         p.add_argument("--artifact", required=True)
         p.add_argument("--out", type=pathlib.Path, required=True)
+        # The model's name in the configuration (another family's own).
+        p.add_argument("--alias", default="qwen27")
         if name == "score":
             p.add_argument("--ids", type=pathlib.Path, required=True)
             p.add_argument("--first", type=int, required=True)

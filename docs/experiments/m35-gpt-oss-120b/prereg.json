@@ -1,0 +1,30 @@
+{
+  "format": "llmp-f4-qgate-prereg/1",
+  "name": "gpt-oss-120b MXFP4 teacher-forced logits, native vs llama.cpp v0.6.0",
+  "written": "2026-11-04, before any reference or native model run of this slice (the corpus tokenization, a vocabulary-only load, ran first)",
+  "checkpoint": "ggml-org/gpt-oss-120b-GGUF@238abdd290bb874b90a5da1b4549881b7d05c091/gpt-oss-120b-MXFP4.gguf",
+  "checkpoint_sha256": "582bd40f6886200101f4c4ed9f25f3fe80cc14c86e9e2b37746cd8904a0c622d",
+  "reference_image": "llmp-llamacpp-reference:20261103 (tools/reference/images/images.json), llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14",
+  "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+  "ids": "the GGUF tokenizer's first 9,216 IDs of the corpus, no BOS, no special tokens (F1's collect_reference prepare)",
+  "phases": {
+    "short": {"ids": 1024, "targets": 1023},
+    "depth": {"ids": 9216, "targets": 9215}
+  },
+  "governing_geometry": {"reference": "512-row batches, flash attention on, F16 K/V", "native": "512-row prefill chunks, F16 K/V, one slot"},
+  "rope_note": "The native artifact runs gpt-oss's unrounded YaRN correction range (the source config's truncate: false); llama.cpp rounds it (ggml_rope_yarn_corr_dims). The governing comparison is the served native artifact against llama.cpp as it is; the difference is part of what the bounds judge.",
+  "bound_derivation": {
+    "rule": "Before any native run, llama.cpp scores each phase at five geometries: 8-, 64-, 512- and 2,048-row batches with flash attention on, and 512-row batches with flash attention off. Over all 20 ordered pairs of those dumps (R0's logits.py compare, two-way 0.5-nat near-tie rule), per phase: max_hard_mismatches = max(1, 3 x the worst pair's hard mismatches); max_mean_abs_nll_diff = the worst pair's mean |dNLL| plus 25%, rounded up to 3 decimals; near_tie 0.5; max_abs_ppl_delta_pct = max(2.0, 2 x the worst pair's |PPL change| in percent). The bounds files bounds-short.json and bounds-depth.json are written from these numbers before the first native run and never edited afterwards; the governing job prints their SHA-256 first.",
+    "origin": "F1's v2 depth derivation (docs/experiments/m35-qwen38-27b README section 2), applied here before the first native run as RULES.md asks"
+  },
+  "concurrency": {
+    "cells": [1, 2, 4, 8, 12],
+    "prompt_ids": 1024,
+    "max_tokens": 128,
+    "greedy_rule": "each request's generated IDs equal its solo run's, or part first at a step whose solo top-1 minus top-2 log-probability margin is below 0.5 nats",
+    "speed_rule": "aggregate decode tok/s per cell against llama-server batched serving on the same Spark; more than 10% slower fails (D-085)"
+  },
+  "speed": {
+    "rule": "prefill tok/s and decode tok/s at 8K and 32K depth against llama.cpp on the same Spark, medians of three; more than 10% slower fails (D-085)"
+  }
+}

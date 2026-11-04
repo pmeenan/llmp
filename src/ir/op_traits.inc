@@ -263,6 +263,11 @@ LLMP_FUSED(kMatMulGlu, "mul_mat_glu", sizeof(GluParams), 3, 3, InferFused, Valid
 // (w, x, b): w · x + b
 LLMP_FUSED(kMatMulAdd, "mul_mat_add", 0, 3, 3, InferFused, ValidateNone, kFixed, kWhole, true,
            DecomposeMatMulAdd, kDecomposition, 0, -1, -1)
+// (a [n, U, T], b [n, E], ids I32 [U, T]): a + b[:, ids] (GGML's
+// ggml_add_id): each routed slot's row plus its expert's bias, the gathered
+// bias never materialized.
+LLMP_FUSED(kAddId, "add_id", 0, 3, 3, InferFused, ValidateNone, kFixed, kWhole, true,
+           DecomposeAddId, kDecomposition, 0, -1, -1)
 // (q [D, R, H, owners], mask [C, >= R, 1, owners], k0, ..., v0, ...):
 // OwnerAttnParams: joined requests' rows, each owner's R rows attending to
 // its own cache [D, C_o, Hk, 1] (C_o <= C): owner o's queries q[:, :, :,

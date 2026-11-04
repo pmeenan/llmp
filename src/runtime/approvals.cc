@@ -140,6 +140,15 @@ constexpr std::array kOrnithGgufSources{
                   21713463040ULL},
 };
 
+// ggml-org/gpt-oss-120b-GGUF@238abdd290bb874b90a5da1b4549881b7d05c091 (F4,
+// docs/experiments/m35-gpt-oss-120b): MXFP4 experts, Q8_0 attention and
+// head, F32 norms, biases, router and sinks; no folds.
+constexpr std::array kGptOss120bGgufSources{
+    SourceReceipt{"gpt-oss-120b-MXFP4.gguf",
+                  "582bd40f6886200101f4c4ed9f25f3fe80cc14c86e9e2b37746cd8904a0c622d",
+                  63387346208ULL},
+};
+
 constexpr std::array kQwen38GgufSources{
     SourceReceipt{"Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00003.gguf",
                   "268f81fdedf3149a538f252308927a4d5d1f6e062c178568a51e3b519744f8a8", 10946624ULL},
@@ -613,6 +622,21 @@ constexpr std::array kApprovals{
              .inventory = "9b59b3dec6d40ca223fc82b76bfd50ef9136fd296b293be00131fc7732c7f0f2",
              .spec = "652a7160b577b92cd517887ce4dcd919ce7d07bccb59c3fae0d239f59cb891ac",
              .max_context = 262144,
+             .max_slots = 12},
+    // gpt-oss-120b MXFP4 (F4, docs/experiments/m35-gpt-oss-120b/README.md):
+    // the trained context and twelve owners (D-102: no count cap from a
+    // speed cell). Failed cells accepted by the orchestrator, 2026-11-04: C12
+    // decode -11.5% (median of five; run-to-run spread ~8%, earlier rounds
+    // -4.2% and -5.7%) and the C12 greedy rule (README section 6).
+    Approval{.name = "gpt-oss-120b-mxfp4",
+             .label = "gpt-oss 120B GGUF",
+             .architecture = "gpt-oss",
+             .container = "gguf",
+             .sources = kGptOss120bGgufSources,
+             .tensors = 687,
+             .inventory = "4955ff3fcceef564c7f1c0418240c2d3f59175277bfffbbed50bccb0e6ee4012",
+             .spec = "67fa053cb264bbdabf2a73c4bab2b5a97855106f757ca716d19bd631667f4a78",
+             .max_context = 131072,
              .max_slots = 12},
     // Three shards, UD-IQ3_XXS. The writer verified their whole streams while
     // publishing; admission checks their receipts and the complete stored

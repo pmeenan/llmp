@@ -1116,7 +1116,7 @@ std::expected<void, KernelFailure> CheckRope(const ggml_tensor* rope) {
   if (auto checked = CheckRopeInput(rope); !checked) {
     return checked;
   }
-  if (rope->op_params[11] != 0) {
+  if (rope->op_params[11] != 0 || rope->op_params[12] != 0) {
     return CheckRopeExt(rope);
   }
   const ggml_tensor* x = rope->src[0];
@@ -1197,8 +1197,16 @@ std::expected<void, KernelFailure> CheckSoftMax(const ggml_tensor* node) {
   }
   const ggml_tensor* x = node->src[0];
   const ggml_tensor* mask = node->src[1];
-  if (!IsF32(x) || !IsF32(node) || (mask != nullptr && !IsF32(mask)) || node->src[2] != nullptr) {
-    return Rejected("soft_max over F32 with an optional F32 mask and no sinks");
+  const ggml_tensor* sinks = node->src[2];
+  if (!IsF32(x) || !IsF32(node) || (mask != nullptr && !IsF32(mask)) ||
+      (sinks != nullptr && (!Bound(sinks) || !IsF32(sinks)))) {
+    return Rejected("soft_max over F32 with an optional F32 mask and F32 sinks");
+  }
+  // Sinks: one F32 a channel (softmax.cu reads sinks[i02]), packed.
+  if (sinks != nullptr && (sinks->ne[0] != x->ne[2] || ggml_nelements(sinks) != x->ne[2] ||
+                           sinks->nb[0] != sizeof(float) || !Aligned(sinks, sizeof(float)) ||
+                           !Current(sinks) || !Disjoint(node, sinks, /*in_place=*/false))) {
+    return Rejected("sinks: one current F32 a channel, disjoint from the output");
   }
   // op_params: scale, then the ALiBi bias (ggml_soft_max_impl,
   // ggml.c:4150-4185).
@@ -1523,8 +1531,18 @@ static std::expected<void, KernelFailure> CheckFlashAttnVecHead(const ggml_tenso
   const ggml_tensor* k = node->src[1];
   const ggml_tensor* v = node->src[2];
   const ggml_tensor* mask = node->src[3];
-  if (!Bound(q) || !Bound(k) || !Bound(v) || !Bound(mask) || node->src[4] != nullptr) {
-    return Rejected("attention over bound Q, K, V and mask, without sinks");
+  const ggml_tensor* sinks = node->src[4];
+  if (!Bound(q) || !Bound(k) || !Bound(v) || !Bound(mask) ||
+      (sinks != nullptr && (!Bound(sinks) || !IsF32(sinks)))) {
+    return Rejected("attention over bound Q, K, V and mask, with optional F32 sinks");
+  }
+  // Sinks: one F32 a query head (fattn-vec.cuh reads sinks[head]); the
+  // D256 contract (2 to 4 query heads a KV head, below) keeps none.
+  if (sinks != nullptr &&
+      (head == 256 || sinks->ne[0] != q->ne[2] || ggml_nelements(sinks) != q->ne[2] ||
+       sinks->nb[0] != sizeof(float) || !Aligned(sinks, sizeof(float)) || !AllSane({sinks}) ||
+       !AllCurrent({sinks}) || Overlap(node, sinks))) {
+    return Rejected("sinks: one current F32 a query head, disjoint from the output");
   }
   // The instance this implementation compiles:
   // ggml_cuda_flash_attn_ext_vec_case<D, F16, F16> (fattn-vec.cuh:545-573)

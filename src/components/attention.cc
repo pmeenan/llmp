@@ -88,7 +88,7 @@ constexpr ParamSpec OptionalInt(std::string_view name, double most) {
 
 // The parameters both kinds take, in order; the dense kind adds its V's
 // form, the borrowed one the target layer it reads.
-constexpr std::size_t kCommon = 44;
+constexpr std::size_t kCommon = 45;
 constexpr std::array<ParamSpec, kCommon> kCommonParams{
     kNormZeroCentered,
     kNormKind,
@@ -150,6 +150,15 @@ constexpr std::array<ParamSpec, kCommon> kCommonParams{
               .required = false,
               .least = 0.0,
               .most = 1e6,
+              .fallback = 1.0},
+    // YaRN's correction range rounded outward to whole pairs, as
+    // ggml_rope_yarn_corr_dims does (HF's rope_scaling.truncate, true by
+    // default); false keeps it as computed (gpt-oss's truncate: false).
+    ParamSpec{.name = "yarn_truncate",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
               .fallback = 1.0},
     Flag("llama3_rope"),
     ParamSpec{.name = "low_freq_factor",
@@ -284,15 +293,15 @@ constexpr std::array kRoles{
     WeightRole{.name = "post_norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
     WeightRole{.name = "q_norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
     WeightRole{.name = "k_norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
-    WeightRole{.name = "rope_freqs", .encodings = kF32Only},
-    WeightRole{.name = "q_bias", .encodings = kBiasEncodings},
-    WeightRole{.name = "k_bias", .encodings = kBiasEncodings},
-    WeightRole{.name = "v_bias", .encodings = kBiasEncodings},
-    WeightRole{.name = "sinks", .encodings = kF32Only},
-    WeightRole{.name = "rope_freqs_short", .encodings = kF32Only},
-    WeightRole{.name = "rope_freqs_long", .encodings = kF32Only},
+    WeightRole{.name = "rope_freqs", .encodings = kF32Only, .small_parameter = true},
+    WeightRole{.name = "q_bias", .encodings = kBiasEncodings, .small_parameter = true},
+    WeightRole{.name = "k_bias", .encodings = kBiasEncodings, .small_parameter = true},
+    WeightRole{.name = "v_bias", .encodings = kBiasEncodings, .small_parameter = true},
+    WeightRole{.name = "sinks", .encodings = kF32Only, .small_parameter = true},
+    WeightRole{.name = "rope_freqs_short", .encodings = kF32Only, .small_parameter = true},
+    WeightRole{.name = "rope_freqs_long", .encodings = kF32Only, .small_parameter = true},
     WeightRole{.name = "qkv"},
-    WeightRole{.name = "output_bias", .encodings = kBiasEncodings},
+    WeightRole{.name = "output_bias", .encodings = kBiasEncodings, .small_parameter = true},
     WeightRole{.name = "gate"},
     WeightRole{.name = "hidden_norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
 };
@@ -397,7 +406,8 @@ Dims DimsOf(const Instance& in) {
                    .context = yarn_ctx,
                    .beta_fast = F32(p.Real("beta_fast")),
                    .beta_slow = F32(p.Real("beta_slow")),
-                   .inverse_attn_scale = false}};
+                   .inverse_attn_scale = false,
+                   .unrounded = yarn_enabled && !p.Flag("yarn_truncate")}};
 }
 
 std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
@@ -459,6 +469,14 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if (d.yarn_enabled && (!(d.yarn.factor > 1.0F) || d.yarn.context == 0)) {
     return std::unexpected("YaRN requires rope_factor > 1 and a positive original context");
   }
+  // An unrounded range (yarn_truncate false) is YaRN's alone; true is the
+  // rounded default every rotation has.
+  if (!in.params.Flag("yarn_truncate") && (!d.yarn_enabled || d.longrope)) {
+    return std::unexpected("an unrounded YaRN correction range (yarn_truncate false) needs YaRN");
+  }
+  if (d.yarn.unrounded && (d.rope_axes[1] != 0 || d.rope_axes[2] != 0)) {
+    return std::unexpected("an unrounded YaRN correction range requires one-dimensional RoPE");
+  }
   if (d.longrope) {
     if (d.rope_dims == 0) return std::unexpected("LongRoPE requires positive rope_dims");
     if (d.yarn.context == 0) return std::unexpected("LongRoPE requires positive yarn_context");
@@ -488,7 +506,8 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   if (d.output_gate && d.separate_output_gate) {
     return std::unexpected("output_gate and separate_output_gate cannot both be set");
   }
-  if (d.hidden_norm && (d.borrowed || d.bare || d.stateless || d.qkv_fused || d.separate_output_gate)) {
+  if (d.hidden_norm &&
+      (d.borrowed || d.bare || d.stateless || d.qkv_fused || d.separate_output_gate)) {
     return std::unexpected("hidden_norm requires owned separate Q/K/V dense attention");
   }
   const std::uint64_t qkv_in = d.hidden_norm ? (2 * d.width) : d.width;

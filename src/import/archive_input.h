@@ -36,7 +36,8 @@ struct ArchiveInput {
 std::expected<std::optional<ArchiveInput>, Error> FindArchiveInput(
     const std::filesystem::path& source);
 // Resolves an archived directory to its single selected GGUF set, or the
-// selected safetensors directory; ambiguity is refused, never guessed.
+// selected safetensors directory: the one variant with weights directly in
+// it, else the one beneath it; ambiguity is refused, never guessed.
 std::expected<std::filesystem::path, Error> SelectArchiveSource(
     const ArchiveInput& archive, const std::filesystem::path& requested);
 std::expected<std::vector<std::optional<base::Sha256Digest>>, Error> ArchiveFileIdentities(

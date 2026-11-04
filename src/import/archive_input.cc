@@ -306,13 +306,20 @@ std::expected<fs::path, Error> SelectArchiveSource(const ArchiveInput& archive,
   if (error) return Bad("cannot examine selected source", Rule::kIo);
   const auto relative = path.lexically_relative(archive.revision).generic_string();
   const auto prefix = relative == "." ? std::string() : relative + '/';
+  // A variant whose weights sit directly in the selected directory is the
+  // one it names (a revision's top-level safetensors beside `original/`'s);
+  // otherwise the one variant anywhere beneath it.
   std::vector<const ArchiveVariant*> candidates;
-  for (const auto& variant : archive.variants) {
-    if (std::ranges::any_of(variant.files, [&](const auto& name) {
-          return name.starts_with(prefix) &&
-                 (name.ends_with(".gguf") || name.ends_with(".safetensors"));
-        }))
-      candidates.push_back(&variant);
+  for (const bool direct : {true, false}) {
+    for (const auto& variant : archive.variants) {
+      if (std::ranges::any_of(variant.files, [&](const auto& name) {
+            return name.starts_with(prefix) &&
+                   (!direct || name.find('/', prefix.size()) == std::string::npos) &&
+                   (name.ends_with(".gguf") || name.ends_with(".safetensors"));
+          }))
+        candidates.push_back(&variant);
+    }
+    if (!candidates.empty()) break;
   }
   if (candidates.size() != 1)
     return Bad("selected archive directory has zero or multiple variants");

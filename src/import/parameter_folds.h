@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,23 @@ struct AppliedParameterFold {
 // role whose fold this importer cannot compute.
 std::expected<std::vector<AppliedParameterFold>, Error> FoldDerivedParameters(
     const spec::Stage& stage, std::vector<TensorAssembly>& outputs);
+
+// Widens to F32 (ScalarFold::kIdentity, exact) every parameter of `stage`
+// whose roles all carry components::WeightRole::small_parameter (biases,
+// sinks, rotary frequencies), whose stored encoding a role does not declare
+// and whose roles all take F32: a safetensors checkpoint's BF16 attention
+// biases and sinks. Chosen by the roles each tensor binds and its encoding,
+// never by architecture or size, and done once here rather than at every
+// step. Only whole dense BF16 or F16 tensors of one copied source qualify;
+// a kernel or bulk weight carries no marker and never widens. Not a catalog
+// fold (the values are unchanged): the returned outputs, in order, are
+// those now F32.
+// `sources` are the checkpoint's tensors the outputs' parts name; a source
+// read through a transform (a deinterleave, a scalar or CSF decode) is not
+// widened.
+std::expected<std::vector<std::uint32_t>, Error> WidenUndeclaredParameters(
+    const spec::Stage& stage, std::span<const Tensor> sources,
+    std::vector<TensorAssembly>& outputs);
 
 }  // namespace llmp::import
 

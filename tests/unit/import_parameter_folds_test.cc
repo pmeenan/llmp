@@ -154,5 +154,57 @@ TEST(ImportParameterFoldsTest, AFoldCoversAllItsTensorsOrNone) {
   }
 }
 
+// The importer widens to F32 only what a role marks as a small parameter
+// (WeightRole::small_parameter) stored in an encoding the role does not
+// declare: BF16 attention biases and sinks do; a conv.spatial kernel (F16,
+// which its role does not declare) and its bias carry no marker and never
+// widen, nor does a BF16 norm its role declares.
+TEST(ImportParameterFoldsTest, WidensOnlyMarkedSmallParameters) {
+  const auto tensor = [](std::string name, Encoding e, std::vector<std::uint64_t> ne) {
+    TensorAssembly t{
+        .name = std::move(name),
+        .format = {.encoding = e, .layout = format::Layout::kDense},
+        .parts = {{.part = PartRole::kData, .kind = PartAssemblyKind::kCopy, .sources = {0}}}};
+    t.format.shape.rank = static_cast<std::uint8_t>(ne.size());
+    for (std::size_t d = 0; d < ne.size(); ++d) t.format.shape.ne[d] = ne[d];
+    return t;
+  };
+  spec::Stage stage;
+  stage.layers.push_back({.components = {Ref("attention.dense", {},
+                                             {{"q_bias", "blk.0.attn_q.bias"},
+                                              {"sinks", "blk.0.attn_sinks.weight"},
+                                              {"norm", "blk.0.attn_norm.weight"}}),
+                                         Ref("conv.spatial", {},
+                                             {{"kernel", "conv.weight"}, {"bias", "conv.bias"}})}});
+  std::vector<TensorAssembly> outputs{tensor("blk.0.attn_q.bias", Encoding::kBF16, {64}),
+                                      tensor("blk.0.attn_sinks.weight", Encoding::kBF16, {8}),
+                                      tensor("blk.0.attn_norm.weight", Encoding::kBF16, {64}),
+                                      tensor("conv.weight", Encoding::kF16, {3, 3, 4, 4}),
+                                      tensor("conv.bias", Encoding::kF16, {4})};
+  std::vector<Tensor> sources;
+  for (std::uint32_t i = 0; i < outputs.size(); ++i) {
+    outputs[i].parts[0].sources = {i};
+    sources.push_back({.name = outputs[i].name, .format = outputs[i].format});
+  }
+  auto widened = WidenUndeclaredParameters(stage, sources, outputs);
+  ASSERT_TRUE(widened) << widened.error().ToString();
+  EXPECT_EQ(*widened, (std::vector<std::uint32_t>{0, 1}));
+  EXPECT_EQ(outputs[0].format.encoding, Encoding::kF32);
+  EXPECT_EQ(outputs[1].format.encoding, Encoding::kF32);
+  EXPECT_EQ(outputs[2].format.encoding, Encoding::kBF16);
+  EXPECT_EQ(outputs[3].format.encoding, Encoding::kF16);
+  EXPECT_EQ(outputs[4].format.encoding, Encoding::kF16);
+  EXPECT_FALSE(outputs[3].fold);
+  // The marker sits on small parameters only: never on a role without a
+  // declared encoding (a bulk weight) or on a spatial kernel.
+  for (const components::ComponentDef* def : components::Catalog())
+    for (const auto& role : def->roles) {
+      if (!role.small_parameter) continue;
+      SCOPED_TRACE(std::string(def->kind) + "." + std::string(role.name));
+      EXPECT_FALSE(role.encodings.empty());
+      EXPECT_NE(role.name, "kernel");
+    }
+}
+
 }  // namespace
 }  // namespace llmp::import

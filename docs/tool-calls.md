@@ -121,6 +121,14 @@ objects, tagged parameters and object notation are generic syntax encodings:
 - **Harmony (`HarmonyToolCalls`, `assistant to=functions.NAME<|channel|>commentary json<|message|>{…}<|call|>` and `<|start|>assistant<|channel|>commentary to=functions.NAME<|constrain|>json<|message|>{…}<|call|>`):**
   `a4c9919c…` (`openai/gpt-oss-120b@b5c939de`, `turboderp/gpt-oss-120b-exl3@2afc5709`,
   `ggml-org/gpt-oss-120b-GGUF@238abdd2`, `ggml-org/gpt-oss-20b-GGUF@ef9b12f2`).
+  Its role and channel headers between messages (`<|start|>assistant`,
+  `<|channel|>final<|message|>`) are `silent_headers`: structure, never answer
+  text. The `analysis` channel is reasoning; without tools the chat route runs
+  the same interpreter with `tool_choice` none and no sampler (the
+  reasoning-only parser, `service_request.cc`), so `reasoning_content` and
+  `content` split as with tools. That no-tools branch is harmony's alone
+  (`ToolCallFormat::channel_reasoning`, set only here; `NoToolsReasoningFormat`):
+  every other format's chat without tools keeps the plain path.
 - **ATEM (`AtemToolCalls`, `<atem:function_calls><atem:invoke name="NAME"><atem:parameter name="KEY">…</atem:parameter></atem:invoke></atem:function_calls>`):**
   `114f55eb…` (`nvidia/Muse-Glimmer-30B-NVFP4@47818374`,
   `turboderp/Muse-Glimmer-30B-exl3@cbe266d6`) and

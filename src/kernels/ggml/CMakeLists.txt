@@ -71,7 +71,9 @@ if(LLMP_CUDA)
     "${ggml_project_dir}/../ggml/src/ggml-cuda/im2col.cu"
     # The media ops' zero and reflection padding (ggml.pad, ggml.pad_reflect_1d; I1).
     "${ggml_project_dir}/../ggml/src/ggml-cuda/pad.cu"
-    "${ggml_project_dir}/../ggml/src/ggml-cuda/pad_reflect_1d.cu")
+    "${ggml_project_dir}/../ggml/src/ggml-cuda/pad_reflect_1d.cu"
+    # The routed experts' bias rows (ggml.add_id; F4, gpt-oss's expert biases).
+    "${ggml_project_dir}/../ggml/src/ggml-cuda/add-id.cu")
   # cuBLAS, the SDK's pinned shared library, linked dynamically (D-076):
   # binaries record libcublas.so.13 and libcublasLt.so.13, which
   # libcublas.so.13 finds beside itself (GNU ld on the Spark looks for it

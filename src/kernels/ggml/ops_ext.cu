@@ -16,6 +16,7 @@
 #include <string>
 #include <utility>
 
+#include "add-id.cuh"
 #include "argsort.cuh"
 #include "base/bytes.h"
 #include "binbcast.cuh"
@@ -1008,13 +1009,42 @@ std::expected<void, KernelFailure> SwiGluClamp(LaunchContext& launch, ggml_tenso
   });
 }
 
+std::expected<void, KernelFailure> AddId(LaunchContext& launch, ggml_tensor* node) {
+  return RunChecked(launch, node, CheckAddId(node), &ggml_cuda_op_add_id);
+}
+
+std::expected<void, KernelFailure> SwiGluOai(LaunchContext& launch, ggml_tensor* node) {
+  if (auto checked = CheckSwiGluOai(node); !checked) {
+    return checked;
+  }
+  return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
+    if (node->src[1] != nullptr) {
+      ggml_tensor dst = *node;
+      ggml_tensor s0 = *node->src[0];
+      ggml_tensor s1 = *node->src[1];
+      ShiftBinaryLeft(dst, s0, s1);
+      ggml_cuda_op_swiglu_oai(context, &dst);
+      return;
+    }
+    ggml_cuda_op_swiglu_oai(context, node);
+  });
+}
+
+// ops.cu's (compiled without -use_fast_math): the unrounded-YaRN rotation
+// every rope node and rope-store share.
+void LaunchUnroundedYarnRope(cudaStream_t stream, const ggml_tensor* rope, ggml_tensor* set_rows);
+
 std::expected<void, KernelFailure> RopeExt(LaunchContext& launch, ggml_tensor* node) {
   auto checked = CheckRopeExt(node);
   if (!checked) return checked;
   const bool single = node->op_params[2] == 0 || node->op_params[2] == GGML_ROPE_TYPE_NEOX;
-  if (single && (IsLlama3Rope(node) || node->op_params[11] != 0)) {
+  if (single && IsScaledRope(node)) {
     return launch.Run(base::Bytes(0), [node](ggml_backend_cuda_context& context) {
-      LaunchScaledRope(context.stream(), node, nullptr);
+      if (IsUnroundedYarnRope(node)) {
+        LaunchUnroundedYarnRope(context.stream(), node, nullptr);
+      } else {
+        LaunchScaledRope(context.stream(), node, nullptr);
+      }
       CUDA_CHECK(cudaGetLastError());
     });
   }

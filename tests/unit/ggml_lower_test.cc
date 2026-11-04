@@ -56,6 +56,7 @@
 #include "kernels/ggml/llmp_ops.h"
 #include "kernels/ggml/lower.h"
 #include "kernels/ggml/measured_ranks.h"
+#include "kernels/ggml/norm_fused.h"
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/tensors.h"
@@ -2660,6 +2661,88 @@ TEST(GgmlLowerTest, Llama3QuantizedRopeStoreUsesPrimitiveDecomposition) {
       }
     }
   }
+}
+
+// gpt-oss's YaRN over the unrounded correction range (RopeParams::
+// yarn_unrounded): the fused kernels that form YaRN themselves round it, so
+// their capabilities refuse it and the planner keeps the separate rotation
+// (the owned launcher, rope_scaled.cuh) before a quantized cache store; the
+// F16 rope-store runs the same launcher and stays fused.
+TEST(GgmlLowerTest, UnroundedYarnKeepsTheOwnedRotationBeforeQuantizedStores) {
+  using llmp::format::Encoding;
+  const auto registry = PlanningRegistry();
+  const ir::RopeParams params{.mode = ir::RopeMode::kNeox,
+                              .yarn_unrounded = true,
+                              .dims = 64,
+                              .original_context = 4096,
+                              .base = 150000.0F,
+                              .scale = 1.0F / 32.0F,
+                              .ext_factor = 1.0F,
+                              .beta_fast = 32.0F,
+                              .beta_slow = 1.0F};
+  for (const auto encoding : {Encoding::kQ8_0, Encoding::kQ4_0, Encoding::kF16}) {
+    SCOPED_TRACE(static_cast<unsigned>(encoding));
+    const bool quantized = encoding != Encoding::kF16;
+    ir::Builder b;
+    const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({64, 8, 3})));
+    const auto pos = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({3})));
+    const auto idx = b.Input(ir::Dense(Encoding::kI64, ir::ShapeOf({3})));
+    const auto cache =
+        b.State(quantized ? llmp::format::TensorFormat{.encoding = encoding,
+                                                       .layout = llmp::format::Layout::kGgmlBlocks,
+                                                       .shape = ir::ShapeOf({512, 32})}
+                          : ir::Dense(Encoding::kF16, ir::ShapeOf({512, 32})),
+                {});
+    const auto rope = b.Rope(x, pos, {}, params);
+    b.Output(b.CacheStore(cache, b.Reshape(rope, ir::ShapeOf({512, 3})), idx));
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << (graph ? "" : graph.error().detail);
+    auto plan = pl::Plan(std::move(*graph), registry, Gb10(), {}, {});
+    ASSERT_TRUE(plan) << (plan ? "" : plan.error().detail);
+    std::vector<std::string_view> selected;
+    for (const auto& step : plan->steps) selected.push_back(registry.at(step.implementation).name);
+    EXPECT_EQ(std::ranges::count(selected, kg::kRopeSetRowsQuantName), 0);
+    if (quantized) {
+      EXPECT_EQ(std::ranges::count(selected, kg::kSetRowsQuantName), 1);
+      EXPECT_EQ(std::ranges::count_if(
+                    selected, [](std::string_view n) { return n.starts_with("ggml.rope."); }),
+                1);
+    } else {
+      EXPECT_EQ(std::ranges::count(selected, std::string_view("ggml.rope_set_rows.fused")), 1);
+    }
+  }
+
+  // The capabilities themselves: the quantized rope-store and the Gemma
+  // norm-rope take the rounded range and refuse the unrounded one.
+  const auto rounded = [&] {
+    auto r = params;
+    r.yarn_unrounded = false;
+    return r;
+  }();
+  const auto* store = kg::CapabilityOf(kg::kRopeSetRowsQuantName);
+  ASSERT_NE(store, nullptr);
+  const auto store_accepts = [&](const ir::RopeParams& r) {
+    const auto bytes = ir::ToBytes(r);
+    return store->accepts(ex::CapabilityQuery{.op = ir::Fused(ir::FusedKind::kRopeStore),
+                                              .rows = 3,
+                                              .k = 512,
+                                              .arch = kGb10,
+                                              .params = bytes});
+  };
+  EXPECT_TRUE(store_accepts(rounded));
+  EXPECT_FALSE(store_accepts(params));
+  const auto* norm = kg::CapabilityOf(kg::kGemmaNormRopeName);
+  ASSERT_NE(norm, nullptr);
+  const auto norm_accepts = [&](const ir::RopeParams& r) {
+    const auto bytes = ir::ToBytes(ir::NormRopeParams{.eps = 1e-6F, .rope = r});
+    return norm->accepts(ex::CapabilityQuery{.op = ir::Fused(ir::FusedKind::kRmsNormMulRope),
+                                             .rows = 3,
+                                             .k = 64,
+                                             .arch = kGb10,
+                                             .params = bytes});
+  };
+  EXPECT_TRUE(norm_accepts(rounded));
+  EXPECT_FALSE(norm_accepts(params));
 }
 
 // RopeStore writes the cache, not its eliminated F32 rotation. Its descriptor

@@ -147,7 +147,17 @@ step 2 of the Q-gate:
     own `llama.h`;
   - `logits_hf.py`: transformers, including GGUF files;
   - `logits_exl3.py`: upstream's `flash_attn_nc` forward, as its `eval/ppl.py`
-    scores.
+    scores;
+  - `gpt_oss_forward.py` (`gpt_oss_forward.sh`): gpt-oss through
+    transformers' own `GptOssDecoderLayer`, `GptOssRotaryEmbedding` and
+    `GptOssRMSNorm`, one layer resident at a time, MXFP4 experts dequantized
+    by transformers' `convert_moe_packed_tensors`, eager attention over query
+    chunks; FP32 with TF32 off (the NGC base forces TF32 on through
+    `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1`, which the wrapper clears and the
+    driver checks), plus BF16 and Q8-class variants for bounds from the
+    reference's own precision spread; long prompts run in staged jobs
+    (`--layers A:B`, the stream saved between them). F4's same-weights gate
+    ([gpt-oss-120b](experiments/m35-gpt-oss-120b/README.md)).
 
   TensorFold scores histories only through each family's in-process
   engine, so a family slice writes this format with the `DumpWriter` class.

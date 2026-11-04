@@ -52,7 +52,93 @@ bool Foldable(const TensorAssembly& out) {
          out.parts[0].kind == PartAssemblyKind::kCopy && out.parts[0].sources.size() == 1;
 }
 
+// Whether an output may widen: a whole dense BF16 or F16 tensor of one
+// copied source, not otherwise transformed (its roles' small_parameter
+// marker, not its size, says it is a per-channel parameter).
+bool Widenable(const TensorAssembly& out) {
+  return !out.fold && !out.relayout_from && !out.permutation &&
+         (out.format.encoding == format::Encoding::kBF16 ||
+          out.format.encoding == format::Encoding::kF16) &&
+         out.format.layout == format::Layout::kDense && out.format.stacked == 1 &&
+         out.format.shape.rank >= 1 && out.parts.size() == 1 &&
+         out.parts[0].part == format::PartRole::kData &&
+         out.parts[0].kind == PartAssemblyKind::kCopy && out.parts[0].sources.size() == 1;
+}
+
+// Every component instance of a stage, in its order.
+template <typename Visit>
+std::expected<void, Error> EachComponent(const spec::Stage& stage, Visit&& visit) {
+  const auto optional = [&](const std::optional<spec::ComponentRef>& ref) {
+    return ref ? visit(*ref) : std::expected<void, Error>{};
+  };
+  if (auto ok = optional(stage.embedding); !ok) return ok;
+  if (auto ok = optional(stage.stream.mixing); !ok) return ok;
+  for (const auto& side : stage.side)
+    if (auto ok = visit(side.source); !ok) return ok;
+  for (const auto& layer : stage.layers)
+    for (const auto& c : layer.components)
+      if (auto ok = visit(c); !ok) return ok;
+  if (auto ok = optional(stage.heads.final_norm); !ok) return ok;
+  if (auto ok = optional(stage.heads.output); !ok) return ok;
+  for (const auto& c : stage.heads.mtp)
+    if (auto ok = visit(c); !ok) return ok;
+  return {};
+}
+
 }  // namespace
+
+std::expected<std::vector<std::uint32_t>, Error> WidenUndeclaredParameters(
+    const spec::Stage& stage, std::span<const Tensor> sources,
+    std::vector<TensorAssembly>& outputs) {
+  std::map<std::string_view, std::uint32_t> by_name;
+  for (std::uint32_t i = 0; i < outputs.size(); ++i) by_name.emplace(outputs[i].name, i);
+  // Per output bound here: whether a role refuses its stored encoding, and
+  // whether every role it binds takes F32 (a role declaring none takes any).
+  struct Reading {
+    bool undeclared = false;
+    bool f32 = true;
+    bool small = true;  // every role it binds is a marked small parameter
+  };
+  std::map<std::uint32_t, Reading> readings;
+  auto visited =
+      EachComponent(stage, [&](const spec::ComponentRef& ref) -> std::expected<void, Error> {
+        const components::ComponentDef* def = components::Find(ref.kind, ref.version);
+        if (def == nullptr)
+          return Bad("a widened parameter's spec names a component the catalog lacks");
+        for (const spec::WeightBinding& w : ref.weights) {
+          const auto at = by_name.find(w.tensor);
+          if (at == by_name.end()) continue;
+          Reading& r = readings[at->second];
+          const auto role = components::RoleIndex(*def, w.role);
+          if (!role) return Bad("a widened parameter's spec binds a role its component lacks");
+          const auto accepted = def->roles[*role].encodings;
+          r.small = r.small && def->roles[*role].small_parameter;
+          if (!w.stage.empty() || w.part != format::PartRole::kData) {
+            r.f32 = false;
+            continue;
+          }
+          if (accepted.empty()) continue;
+          r.undeclared =
+              r.undeclared || !std::ranges::contains(accepted, outputs[at->second].format.encoding);
+          r.f32 = r.f32 && std::ranges::contains(accepted, format::Encoding::kF32);
+        }
+        return {};
+      });
+  if (!visited) return std::unexpected(visited.error());
+  std::vector<std::uint32_t> widened;
+  for (const auto& [o, r] : readings) {
+    if (!r.small || !r.undeclared || !r.f32 || !Widenable(outputs[o])) continue;
+    const std::uint32_t si = outputs[o].parts[0].sources[0];
+    if (si >= sources.size() || sources[si].affine_pack || sources[si].csf ||
+        sources[si].scalar_storage || sources[si].format.encoding != outputs[o].format.encoding ||
+        !(sources[si].format.shape == outputs[o].format.shape))
+      continue;
+    outputs[o].fold = ScalarFold::kIdentity;
+    outputs[o].format.encoding = format::Encoding::kF32;
+    widened.push_back(o);
+  }
+  return widened;
+}
 
 std::expected<std::vector<AppliedParameterFold>, Error> FoldDerivedParameters(
     const spec::Stage& stage, std::vector<TensorAssembly>& outputs) {

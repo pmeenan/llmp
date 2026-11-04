@@ -460,6 +460,32 @@ Verdict Probe(const Template& native, const jinja::Template& program, const Toke
   return Verdict::kDiffer;
 }
 
+// Interpreted templates whose turns end in more than one way, so the
+// end-of-turn probe below cannot read their stops: each one's stop texts,
+// pinned to its exact bytes (docs/tokenizer.md, "Stop tokens").
+struct PinnedStops {
+  std::string_view sha256;
+  std::array<std::string_view, 3> tokens;
+};
+// Harmony (gpt-oss): a turn ends in <|return|> (a final answer) or
+// <|call|> (a tool call), with <|endoftext|> beside them: the three
+// generation_config.json eos_token_id lists (200002, 200012, 199999).
+// <|end|> closes a channel inside a turn (the analysis channel before the
+// final one) and is not a stop. a4c9919c...: openai/gpt-oss-120b@b5c939de
+// chat_template.jinja, ggml-org/gpt-oss-120b-GGUF@238abdd2 and
+// ggml-org/gpt-oss-20b-GGUF@ef9b12f2 tokenizer.chat_template.
+constexpr std::array<PinnedStops, 1> kPinnedStops{{
+    {"a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146",
+     {"<|return|>", "<|call|>", "<|endoftext|>"}},
+}};
+
+const PinnedStops* PinnedStopsFor(std::string_view sha256) {
+  for (const PinnedStops& p : kPinnedStops) {
+    if (p.sha256 == sha256) return &p;
+  }
+  return nullptr;
+}
+
 // The end-of-turn token an interpreted template places after an assistant
 // message's content, if any.
 std::optional<std::string> EndOfTurn(const jinja::Template& program, const TokenFacts& tokens,
@@ -688,6 +714,10 @@ std::expected<ChatTemplate, std::string> ChatTemplate::ForText(std::string_view 
     return t;
   }
   t.how_ = How::kInterpreted;
+  if (const PinnedStops* pinned = PinnedStopsFor(t.sha256_)) {
+    for (const std::string_view s : pinned->tokens) t.stop_.emplace_back(s);
+    return t;
+  }
   if (auto eot = EndOfTurn(*t.program_, t.tokens_, probes)) {
     t.stop_.push_back(std::move(*eot));
   }

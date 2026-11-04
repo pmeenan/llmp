@@ -1,0 +1,13 @@
+{
+  "format": "llmp-f4-qgate-prereg/1",
+  "name": "gpt-oss-120b same-weights gate: native on openai/gpt-oss-120b's safetensors against an exact FP32 forward through transformers' own modules",
+  "written": "2026-11-04, after the review's round 2 (orchestrator item 4) and before the reference's precision-class variants of the depth prompt run and before any native scoring under this rule. Disclosed: the review's own forward (scratchpad/review/r2ref, not this generator) put native's short dump (regate-hf, runtime ff548bda) at +1.36% PPL and mean |dNLL| 0.110 against its FP32 variant, and its BF16 and Q8 variants at +2.0% and +2.6% (mean 0.118, 0.123); the rule below does not use those numbers",
+  "reference": "tools/reference/gpt_oss_forward.py (transformers 5.22.1 GptOssDecoderLayer, GptOssRotaryEmbedding, GptOssRMSNorm, convert_moe_packed_tensors; eager_attention_forward over query chunks) in llmp-hf-reference:20261103 on openai/gpt-oss-120b@b5c939de, variant fp32 governing",
+  "variants": ["fp32: every module in float32 (the reference)", "bf16: every module and the stream in bfloat16 (the BF16 engines' precision class)", "q8: float32 with expert-product inputs rounded as GGML's Q8_1 and K/V rounded to F16 after the rotation (GGML engines' class)"],
+  "bound_derivation": "Per phase, over the reference's own precision-class spread: the bf16 and q8 dumps each compared against the fp32 dump (logits.py compare, two-way 0.5-nat near-tie rule): max_hard_mismatches = max(1, 3 x the worse variant's hard mismatches); max_mean_abs_nll_diff = the worse variant's mean |dNLL| plus 25%, rounded up to 3 decimals; max_abs_ppl_delta_pct = max(2.0, 2 x the worse variant's |PPL change|); near_tie 0.5. Written to bounds-forward-{short,depth}.json before native is scored under them; the gate job prints their SHA-256 first",
+  "candidates": {
+    "governing": "native on the safetensors artifact (BF16 attention, embedding and head; MXFP4 experts; its small undeclared-encoding parameters widened to F32 at import), 512-row prefill chunks, against the fp32 dump, short then depth",
+    "diagnostic": "native on the GGUF (Q8_0 attention, embedding and head: not the same weights), the same comparison, reported and not governed"
+  },
+  "outcome": "If the safetensors artifact passes both phases its correctness is recorded as qualified against the exact forward, its speed as owed (README section 5); the vLLM re-gate stays a recorded failure"
+}

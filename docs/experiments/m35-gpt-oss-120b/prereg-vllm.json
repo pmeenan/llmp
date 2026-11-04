@@ -1,0 +1,10 @@
+{
+  "format": "llmp-f4-qgate-prereg/1",
+  "name": "gpt-oss-120b re-gate: native (GGUF) vs vLLM v0.33.0 (openai/gpt-oss-120b safetensors)",
+  "written": "2026-11-04, after the review (orchestrator item B1) and before vLLM's self-variance runs and the re-gate's native scoring. Disclosed: native-vs-vLLM at the default vLLM geometry was already observed (job f4-vllm1: depth mean |dNLL| 0.374, 974 hard; short 0.275, 63 hard); the rule below does not use those numbers",
+  "reference": "llmp-vllm-reference:20261103 (vLLM v0.33.0), --enforce-eager, raw_logprobs, prompt_logprobs 20, max-model-len 10240, one sequence",
+  "weights_caveat": "The GGUF's attention, embedding and head are Q8_0; the safetensors' are BF16; the MXFP4 experts are the same tensors",
+  "geometries": ["vLLM default scheduler (f4-vllm1)", "--max-num-batched-tokens 512", "--max-num-batched-tokens 2048"],
+  "bound_derivation": "Per phase, over the 6 ordered pairs of vLLM's three geometries (F1's variance.py --all-pairs, two-way 0.5-nat near-tie rule): max_hard_mismatches = max(1, 3 x worst pair's hard mismatches); max_mean_abs_nll_diff = worst pair's mean |dNLL| plus 25%, rounded up to 3 decimals; max_abs_ppl_delta_pct = max(2.0, 2 x worst pair's |PPL change|); near_tie 0.5. Written to bounds-vllm-{short,depth}.json before the re-gate's native scoring; the re-gate job prints their SHA-256 first and is the native run at the governing geometry (512-row chunks) compared against the default-geometry vLLM dump",
+  "rounded_diagnostic": "vLLM with rope_scaling.truncate forced true (--hf-overrides), not governing: its signed per-position offset against unrounded vLLM, beside rounded native's and llama.cpp's"
+}

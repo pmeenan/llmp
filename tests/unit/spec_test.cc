@@ -33,6 +33,8 @@
 #include "import/normalize.h"
 #include "import/reader.h"
 #include "import/readers/gguf.h"
+#include "ir/graph.h"
+#include "ir/op.h"
 #include "spec/expr.h"
 #include "spec/mapping.h"
 #include "spec/mappings/dense.h"
@@ -1549,6 +1551,14 @@ TEST(MappingTest, DenseDecoderRopeScalingTypesMapOrRefuse) {
       if (c.flag == "yarn") {
         EXPECT_DOUBLE_EQ(std::get<double>(P(attn, "beta_fast").value), 32.0);
         EXPECT_EQ(attn.Find("high_freq_factor"), nullptr);
+        EXPECT_EQ(attn.Find("yarn_truncate"), nullptr);  // rounded, the default
+        // truncate: false is honored as the unrounded range, never rounded.
+        auto unrounded = values;
+        unrounded.push_back({.key = "llama.rope.scaling.truncate", .value = false});
+        const auto honored = Synthesize(mapping, source, unrounded);
+        ASSERT_TRUE(honored.has_value()) << honored.error();
+        EXPECT_FALSE(
+            std::get<bool>(P(honored->stages[0].layers[0].components[0], "yarn_truncate").value));
       }
     }
   }
@@ -2858,6 +2868,64 @@ TEST(MappingTest, SynthesizeAndValidateGptOssMimo2Llama4AndMuseGlimmer) {
     const components::Bindings bindings{.tensors = source.tensors, .state = &*layout};
     auto step = components::BuildStep(*spec, 0, shape, bindings);
     ASSERT_TRUE(step.has_value()) << step.error();
+
+    // YaRN from rope.scaling.type, and the unrounded correction range: the
+    // GGUF states no truncation (llama.cpp's converter drops it), so the
+    // mapping takes gpt-oss's own (openai/gpt-oss-*'s truncate: false).
+    const Param* p_yarn = s_attn.Find("yarn");
+    ASSERT_NE(p_yarn, nullptr);
+    EXPECT_TRUE(std::get<bool>(p_yarn->value));
+    const Param* p_truncate = s_attn.Find("yarn_truncate");
+    ASSERT_NE(p_truncate, nullptr);
+    EXPECT_FALSE(std::get<bool>(p_truncate->value));
+    std::size_t ropes = 0;
+    for (const ir::Node& n : step->graph.nodes()) {
+      if (n.key != ir::Primitive(ir::Op::kRope)) continue;
+      const auto rope = n.Params<ir::RopeParams>();
+      EXPECT_TRUE(rope.yarn_unrounded);
+      EXPECT_EQ(rope.ext_factor, 1.0F);
+      EXPECT_EQ(rope.scale, 1.0F / 32.0F);
+      EXPECT_EQ(rope.original_context, 4096U);
+      ++ropes;
+    }
+    EXPECT_EQ(ropes, 4U);  // Q and K of two layers
+
+    // An explicit truncate: true is honored (the rounded range).
+    auto truncated_values = values;
+    truncated_values.push_back({.key = "gpt-oss.rope.scaling.truncate", .value = true});
+    const auto truncated = Synthesize(mappings::GptOssMapping(), source, truncated_values);
+    ASSERT_TRUE(truncated.has_value()) << truncated.error();
+    const Param* t_truncate = truncated->stages[0].layers[0].components[0].Find("yarn_truncate");
+    ASSERT_NE(t_truncate, nullptr);
+    EXPECT_TRUE(std::get<bool>(t_truncate->value));
+
+    // Without rope.scaling.type there is no YaRN (and no YaRN defaults); a
+    // scaling factor beside no type is refused, as is a type it does not
+    // implement.
+    std::vector<SourceValue> plain;
+    for (const auto& v : values) {
+      if (!v.key.starts_with("gpt-oss.rope.scaling.")) plain.push_back(v);
+    }
+    const auto unscaled = Synthesize(mappings::GptOssMapping(), source, plain);
+    ASSERT_TRUE(unscaled.has_value()) << unscaled.error();
+    const ComponentRef& u_attn = unscaled->stages[0].layers[0].components[0];
+    EXPECT_EQ(u_attn.Find("yarn"), nullptr);
+    EXPECT_EQ(u_attn.Find("rope_factor"), nullptr);
+    EXPECT_EQ(u_attn.Find("yarn_truncate"), nullptr);
+    // The component refuses an unrounded range without YaRN.
+    auto unrounded_plain = *unscaled;
+    auto& plain_attn = unrounded_plain.stages[0].layers[0].components[0];
+    plain_attn.params.push_back({.name = "yarn_truncate", .value = false});
+    spec::Canonicalize(unrounded_plain);
+    EXPECT_FALSE(components::ValidateSpec(unrounded_plain, source.tensors).has_value());
+    auto factor_only = plain;
+    factor_only.push_back({.key = "gpt-oss.rope.scaling.factor", .value = 32.0});
+    EXPECT_FALSE(Synthesize(mappings::GptOssMapping(), source, factor_only).has_value());
+    auto linear = values;
+    for (auto& v : linear) {
+      if (v.key == "gpt-oss.rope.scaling.type") v.value = std::string("linear");
+    }
+    EXPECT_FALSE(Synthesize(mappings::GptOssMapping(), source, linear).has_value());
   }
 
   // 2. mimo2
@@ -3553,20 +3621,19 @@ TEST(SpecTest, Llama4SupportsGgufTempTuningAndMaverickInterleavedMoeAndNoRopeLay
     EXPECT_EQ(std::get<std::int64_t>(spec.stages[0].layers[0].components[1].Find("hidden")->value),
               128);
     EXPECT_EQ(spec.stages[0].layers[1].components[1].kind, "ffn.moe");
-    EXPECT_TRUE(
-        std::get<bool>(spec.stages[0].layers[1].components[1].Find("stacked")->value));
+    EXPECT_TRUE(std::get<bool>(spec.stages[0].layers[1].components[1].Find("stacked")->value));
     EXPECT_EQ(
         std::get<std::int64_t>(spec.stages[0].layers[0].components[0].Find("rope_dims")->value),
         16);
     EXPECT_EQ(
-        std::get<std::int64_t>(spec.stages[0].layers[1].components[0].Find("rope_dims")->value),
-        0);
+        std::get<std::int64_t>(spec.stages[0].layers[1].components[0].Find("rope_dims")->value), 0);
     EXPECT_FALSE(
         std::get<bool>(spec.stages[0].layers[0].components[0].Find("qk_norm_unweighted")->value));
     const auto valid = components::ValidateSpec(spec, plan->canonical().tensors);
     EXPECT_TRUE(valid.has_value()) << (valid ? "" : valid.error());
 
-    // Also verify Maverick GGUF without explicit attention.use_qk_norm sets qk_norm_unweighted=false
+    // Also verify Maverick GGUF without explicit attention.use_qk_norm sets
+    // qk_norm_unweighted=false
     auto gguf_source = plan->canonical();
     gguf_source.container = "gguf";
     const std::vector<SourceValue> gguf_values{

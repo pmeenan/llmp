@@ -2042,7 +2042,7 @@ TEST(SpatialComponentsTest, SourceAxesUseNormalOffsetsAndIndependentNegativePosi
                                         {.role = "v", .tensor = "v"}}};
   // Explicit defaults must fit the same schema-funded storage as omitted
   // defaults, even when there are more than the former 32 supplied parameters.
-  const std::array<spec::Param, 36> defaults{{
+  const std::array<spec::Param, 37> defaults{{
       {"norm_zero_centered", false},
       {"norm", std::string("rms")},
       {"softcap", 0.0},
@@ -2053,6 +2053,7 @@ TEST(SpatialComponentsTest, SourceAxesUseNormalOffsetsAndIndependentNegativePosi
       {"yarn_context", std::int64_t{0}},
       {"beta_fast", 32.0},
       {"beta_slow", 1.0},
+      {"yarn_truncate", true},
       {"llama3_rope", false},
       {"low_freq_factor", 1.0},
       {"high_freq_factor", 4.0},

@@ -150,6 +150,17 @@ struct ToolCallFormat {
   // model/EOS stops still end generation; arbitrary substrings do not qualify.
   std::vector<std::string> continued_route_stops = {};
   bool strip_call_index = false;
+  // Role and channel headers the output parser consumes as structure, never
+  // answer text, wherever they occur outside a call (harmony's
+  // `<|start|>assistant` before each message and `<|channel|>final<|message|>`
+  // before the answer).
+  std::vector<std::string> silent_headers = {};
+  // Reasoning is a channel the chat route splits even without tools
+  // (harmony's analysis channel): a request with no tools still runs this
+  // format's interpreter, tool calls refused and sampling unconstrained.
+  // Only HarmonyToolCalls sets it; every other format's no-tools output
+  // stays the plain path's.
+  bool channel_reasoning = false;
 };
 
 // Declarations from the checked-in renderers and pinned templates, shared by
@@ -165,6 +176,10 @@ const ToolCallFormat& HarmonyToolCalls();
 const ToolCallFormat& AtemToolCalls();
 const ToolCallFormat& KimiToolCalls();
 const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256);
+// The format a chat request without tools still interprets (its reasoning
+// a channel the route splits: ToolCallFormat::channel_reasoning with both
+// reasoning markers), or null: the plain path, every other format's.
+const ToolCallFormat* NoToolsReasoningFormat(const ToolCallFormat* format);
 
 // The sampler binds these texts to tokenizer IDs. End-of-reasoning is the
 // optional forcing boundary.

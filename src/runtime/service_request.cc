@@ -589,6 +589,47 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
         terminals, extra, result.may_reason, model.tool_spelling());
     owner->sampling->Budget(result.max_tokens, usable - prompt);
     result.tools = std::move(owner);
+  } else if (chat::NoToolsReasoningFormat(model.tool_format()) != nullptr) {
+    // No tools, and a format whose reasoning is a channel the route splits
+    // (ToolCallFormat::channel_reasoning, harmony's analysis channel alone):
+    // the same interpreter splits reasoning from the answer and consumes the
+    // format's headers, with tool calls refused (tool_choice none) and
+    // sampling unconstrained. Every other format keeps the plain path.
+    const auto& format = *model.tool_format();
+    std::size_t generated = 0;
+    if (__builtin_mul_overflow(std::size_t{result.max_tokens},
+                               model.tokenizer().longest_token_bytes(), &generated) ||
+        generated > std::numeric_limits<std::size_t>::max() / 16)
+      return std::unexpected(
+          Failure(400, "generated output exceeds addressable bytes", {}, "max_tokens"));
+    const base::json::Limits limits{.max_bytes = generated,
+                                    .max_depth = api::kMaxJsonDepth,
+                                    .max_values = generated + 64,
+                                    .max_string_bytes = generated};
+    auto none = chat::ToolRequest::Create(
+        {}, chat::ToolChoice{.kind = chat::ToolChoiceKind::kNone, .name = {}}, false, limits);
+    if (!none) return std::unexpected(Failure(500, none.error(), "reasoning_unsupported", {}));
+    const auto open = chat::ToolOutputBytes(format, 0);
+    std::uint64_t bytes = 0;
+    if (!open ||
+        __builtin_add_overflow(
+            std::uint64_t{*open},
+            sizeof(ChatTools) + sizeof(api::ToolOptions) + sizeof(ChatOutput::State), &bytes))
+      return std::unexpected(
+          Failure(400, "reasoning output exceeds addressable bytes", {}, "max_tokens"));
+    MemoryCharge paid;
+    if (!paid.Add(memory, bytes))
+      return std::unexpected(api::MemoryRefusal(memory, bytes, "the reasoning output state"));
+    auto options = std::make_shared<api::ToolOptions>();
+    options->request = std::move(*none);
+    auto owner = std::make_shared<ChatTools>();
+    owner->charge = std::move(paid);
+    owner->memory = &memory;
+    owner->fixed = bytes - *open;
+    owner->options = std::move(options);
+    owner->format = format;
+    owner->limits = limits;
+    result.tools = std::move(owner);
   }
   return result;
 }
@@ -729,10 +770,12 @@ bool ChatOutput::Drain() {
     const auto token = state_->unread[state_->consumed++];
     std::string piece;
     if (state_->tools) {
-      const auto& sampling = *state_->tools->sampling;
-      if (model_.tokenizer().Kind(token) == tokenizer::TokenKind::kControl &&
-          !sampling.Preserves(token))
-        continue;
+      // A reasoning-only parser (no tools declared) has no sampler.
+      const bool kept =
+          state_->tools->sampling
+              ? state_->tools->sampling->Preserves(token)
+              : chat::ToolSampling::Preserves(state_->tools->format, model_.tokenizer(), token);
+      if (model_.tokenizer().Kind(token) == tokenizer::TokenKind::kControl && !kept) continue;
       if (auto decoded = state_->decoder.Push(token, piece); !decoded) {
         state_->error = Failure(500, "generated token could not be decoded", "tool_output_invalid");
         return false;

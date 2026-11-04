@@ -150,9 +150,24 @@ constexpr std::array kGptOssKeyAliases{
              "rope.scaling.original_context_length"},
     KeyAlias{"initial_context_length", "rope.scaling.original_context_length",
              "rope_scaling.original_max_position_embeddings"},
-    KeyAlias{"rope_scaling.beta_fast", "rope.scaling.beta_fast"},
-    KeyAlias{"rope_scaling.beta_slow", "rope.scaling.beta_slow"},
+    KeyAlias{"rope_scaling.beta_fast", "rope.scaling.yarn_beta_fast"},
+    KeyAlias{"rope_scaling.beta_slow", "rope.scaling.yarn_beta_slow"},
+    KeyAlias{"rope_scaling.rope_type", "rope.scaling.type"},
+    KeyAlias{"rope_scaling.type", "rope.scaling.type"},
+    KeyAlias{"rope_scaling.truncate", "rope.scaling.truncate"},
 };
+
+// gpt-oss's rotation: rope.scaling.type yarn reads the factor, original
+// context and betas (llama.cpp's GGUF keys, or HF's rope_scaling), with
+// HF's GptOssConfig defaults where a key is absent; absent, none or default
+// leave the frequencies unscaled (a factor beside them is refused); any
+// other type is refused by the flag's string match. The correction range
+// follows rope_scaling.truncate; where the source does not say (llama.cpp's
+// converter drops the key, as for ggml-org's GGUF), it is gpt-oss's own
+// definition: unrounded (OpenAI's reference implementation; the config of
+// every openai/gpt-oss checkpoint states truncate: false). llama.cpp rounds
+// it regardless (ggml_rope_yarn_corr_dims).
+#define LLMP_GPT_OSS_YARN(RULE) When(RULE, "rope.scaling.type", "yarn")
 
 constexpr std::array kGptOssParams = {
     FromKey(kStageSlot, "context", "context_length", kInt),
@@ -169,21 +184,29 @@ constexpr std::array kGptOssParams = {
     Flag("attention", "output_bias", true),
     Flag("attention", "sinks", true),
     Name("attention", "rotation", "neox"),
-    Flag("attention", "yarn", true),
     FromKey("attention", "rope_dims", "attention.key_length", kInt),
     FromKey("attention", "rope_base", "rope.freq_base", kReal),
     Real("attention", "rope_base", 150000.0),
-    FromKey("attention", "rope_scale", "rope.scaling.factor", kReal, Transform::kNone, {}, true),
     Real("attention", "rope_scale", 1.0),
-    FromKey("attention", "yarn_context", "rope.scaling.original_context_length", kInt,
-            Transform::kNone, {}, true),
-    Int("attention", "yarn_context", 4096),
-    FromKey("attention", "rope_factor", "rope.scaling.factor", kReal, Transform::kNone, {}, true),
-    Real("attention", "rope_factor", 32.0),
-    FromKey("attention", "beta_fast", "rope.scaling.beta_fast", kReal, Transform::kNone, {}, true),
-    Real("attention", "beta_fast", 32.0),
-    FromKey("attention", "beta_slow", "rope.scaling.beta_slow", kReal, Transform::kNone, {}, true),
-    Real("attention", "beta_slow", 1.0),
+    KeyEquals("attention", "yarn", "rope.scaling.type", "yarn"),
+    LLMP_GPT_OSS_YARN(FromKey("attention", "yarn_context", "rope.scaling.original_context_length",
+                              kInt, Transform::kNone, {}, true)),
+    LLMP_GPT_OSS_YARN(Int("attention", "yarn_context", 4096)),
+    LLMP_GPT_OSS_YARN(FromKey("attention", "rope_factor", "rope.scaling.factor", kReal,
+                              Transform::kNone, {}, true)),
+    LLMP_GPT_OSS_YARN(Real("attention", "rope_factor", 32.0)),
+    LLMP_GPT_OSS_YARN(FromKey("attention", "beta_fast", "rope.scaling.yarn_beta_fast", kReal,
+                              Transform::kNone, {}, true)),
+    LLMP_GPT_OSS_YARN(Real("attention", "beta_fast", 32.0)),
+    LLMP_GPT_OSS_YARN(FromKey("attention", "beta_slow", "rope.scaling.yarn_beta_slow", kReal,
+                              Transform::kNone, {}, true)),
+    LLMP_GPT_OSS_YARN(Real("attention", "beta_slow", 1.0)),
+    LLMP_GPT_OSS_YARN(FromKey("attention", "yarn_truncate", "rope.scaling.truncate", kBool,
+                              Transform::kNone, {}, true)),
+    LLMP_GPT_OSS_YARN(Flag("attention", "yarn_truncate", false)),
+    When(RequireReal("rope.scaling.factor", 1.0, true), "rope.scaling.type", {}),
+    When(RequireReal("rope.scaling.factor", 1.0, true), "rope.scaling.type", "none"),
+    When(RequireReal("rope.scaling.factor", 1.0, true), "rope.scaling.type", "default"),
     FromKey("attention", "window", "attention.sliding_window", kInt, Transform::kNone, "s"),
     Int("attention", "window", 128, "s"),
     Int("attention", "window", 0, "f"),
@@ -205,15 +228,14 @@ constexpr std::array kGptOssParams = {
     FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
 };
 
+#undef LLMP_GPT_OSS_YARN
+
 constexpr auto kGptOssAuxiliary =
     Concat(kNativeAuxiliary,
            std::array{
                AuxiliaryNamespace{"attention_bias", "attention projection bias configuration"},
                AuxiliaryNamespace{"hidden_act", "activation function configuration"},
                AuxiliaryNamespace{"initial_context_length", "initial pre-YaRN context length"},
-               AuxiliaryNamespace{"rope_scaling.rope_type", "YaRN rope_type selector"},
-               AuxiliaryNamespace{"rope_scaling.type", "YaRN type selector"},
-               AuxiliaryNamespace{"rope_scaling.truncate", "YaRN truncation flag"},
                AuxiliaryNamespace{"output_router_logits", "router logits diagnostic flag"},
                AuxiliaryNamespace{"router_aux_loss_coef", "training router aux loss coefficient"},
                AuxiliaryNamespace{"pad_token_id", "tokenizer pad token id"},
@@ -509,7 +531,8 @@ constexpr std::array kLlama4Tensors = {
     TensorRule{
         .pattern = names::kFfnGateShexp.gguf, .slot = "moe", .role = "gate", .any_part = true},
     TensorRule{.pattern = names::kFfnUpShexp.gguf, .slot = "moe", .role = "up", .any_part = true},
-    TensorRule{.pattern = names::kFfnDownShexp.gguf, .slot = "moe", .role = "down", .any_part = true},
+    TensorRule{
+        .pattern = names::kFfnDownShexp.gguf, .slot = "moe", .role = "down", .any_part = true},
     TensorRule{.pattern = names::kFfnGateUpExpsFused.gguf,
                .slot = "moe",
                .role = "gate_up_experts",
@@ -726,13 +749,12 @@ constexpr std::array<std::string_view, 2> kLlama4NullSemantics{
 };
 
 constexpr auto kLlama4Auxiliary = Concat(
-    kNativeAuxiliary,
-    std::array{
-        AuxiliaryNamespace{"llama4.vocab_size", "matches token_embd.weight rows",
-                           "token_embd.weight", 1},
-        AuxiliaryNamespace{"for_llm_compressor", "LLM Compressor export flag"},
-        AuxiliaryNamespace{"attention_bias", "attention projection bias flag"},
-    });
+    kNativeAuxiliary, std::array{
+                          AuxiliaryNamespace{"llama4.vocab_size", "matches token_embd.weight rows",
+                                             "token_embd.weight", 1},
+                          AuxiliaryNamespace{"for_llm_compressor", "LLM Compressor export flag"},
+                          AuxiliaryNamespace{"attention_bias", "attention projection bias flag"},
+                      });
 
 constexpr std::array<std::string_view, 4> kLlama4IgnoredPrefixes{
     "vision_model.", "multi_modal_projector.", "model.vision_tower.", "vision_tower."};

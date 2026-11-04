@@ -4,6 +4,10 @@
 """Each engine's own variance against the governing depth comparison (README.md, section 2).
 
     variance.py --base REFERENCE.jsonl DUMP... [--positions 6216,6568] [--near-tie 0.5]
+    variance.py --all-pairs DUMP... [--json FILE]
+
+With --all-pairs (F4's bound derivation, ../m35-gpt-oss-120b/prereg.json),
+every ordered pair of the DUMPs instead, each with its PPL change.
 
 For every DUMP (an llmp-logits/1 file over the same prompts) against BASE:
 mean |dNLL| over all targets and per 1,024-position bin (does the
@@ -17,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import pathlib
 
 
@@ -52,19 +57,43 @@ def compare(a, b, near):
             else:
                 hard.append({"position": key[1], "argmax": ax, "base_argmax": ay,
                              "gap_to_base_pick": gap_x, "base_gap_to_pick": gap_y})
+    ppl_a = math.exp(sum(r["nll"] for r in a.values()) / len(a))
+    ppl_b = math.exp(sum(r["nll"] for r in b.values()) / len(b))
     return {"targets": len(diffs), "mean_abs_nll_diff": sum(diffs) / len(diffs),
+            "ppl_delta_pct": 100.0 * (ppl_a / ppl_b - 1.0),
             "max_abs_nll_diff": max(diffs), "near_ties": ties, "hard": hard,
             "bins": {k * 1024: round(sum(v) / len(v), 5) for k, v in sorted(bins.items())}}
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--base", required=True)
+    p.add_argument("--base")
+    p.add_argument("--all-pairs", action="store_true")
     p.add_argument("dumps", nargs="+")
     p.add_argument("--positions", default="6216,6568")
     p.add_argument("--near-tie", type=float, default=0.5)
     p.add_argument("--json")
     args = p.parse_args()
+    if args.all_pairs:
+        dumps = {pathlib.Path(d).name: load(d)[1] for d in args.dumps}
+        out = {"near_tie": args.near_tie, "pairs": []}
+        for x, rx in dumps.items():
+            for y, ry in dumps.items():
+                if x == y:
+                    continue
+                if set(rx) != set(ry):
+                    raise SystemExit(f"{x}, {y}: other positions")
+                c = compare(rx, ry, args.near_tie)
+                c["candidate"], c["base"] = x, y
+                out["pairs"].append(c)
+                print(f"{x} vs {y}: mean|dNLL| {c['mean_abs_nll_diff']:.5f} "
+                      f"PPL {c['ppl_delta_pct']:+.4f}% near ties {c['near_ties']} "
+                      f"hard {len(c['hard'])} {[h['position'] for h in c['hard']]}")
+        if args.json:
+            pathlib.Path(args.json).write_text(json.dumps(out, indent=1) + "\n")
+        return
+    if not args.base:
+        raise SystemExit("--base or --all-pairs")
     _, base = load(args.base)
     out = {"base": args.base, "near_tie": args.near_tie, "pairs": {}, "positions": {}}
     dumps = {pathlib.Path(d).name: load(d)[1] for d in args.dumps}

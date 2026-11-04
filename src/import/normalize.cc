@@ -2317,7 +2317,17 @@ std::expected<NormalizedPlan, Error> Build(Checkpoint&& source, const spec::Mapp
     }
     auto applied = FoldDerivedParameters(own_stage(), outputs);
     if (!applied) return std::unexpected(applied.error());
-    if (!applied->empty() || assembled) {
+    // Small parameters in an encoding their roles do not declare, widened
+    // to F32 once here (D-108's small folds), never at every step.
+    auto widened = WidenUndeclaredParameters(own_stage(), plan.source_.tensors, outputs);
+    if (!widened) return std::unexpected(widened.error());
+    if (!assembled)
+      for (const std::uint32_t oi : *widened) {
+        plan.canonical_.tensors[oi].format = outputs[oi].format;
+        const auto parts = format::PartsOf(outputs[oi].format);
+        plan.routes_[oi].readable = parts->Find(plan.canonical_.tensors[oi].part)->readable;
+      }
+    if (!applied->empty() || !widened->empty() || assembled) {
       for (auto& a : *applied) {
         if (!assembled)
           for (const std::uint32_t oi : a.outputs) {

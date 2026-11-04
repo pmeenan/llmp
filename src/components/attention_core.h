@@ -34,6 +34,9 @@ struct YarnParams {
   float beta_fast = 32.0F;
   float beta_slow = 1.0F;
   bool inverse_attn_scale = false;
+  // The correction range as computed, not rounded outward (RopeParams::
+  // yarn_unrounded; HF's rope_scaling.truncate false).
+  bool unrounded = false;
 };
 
 ir::RopeParams MakeRopeParams(ir::RopeMode mode, std::uint32_t dims, std::uint32_t offset,

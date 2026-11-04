@@ -23,9 +23,13 @@ umask 077
 image=ghcr.io/ggml-org/llama.cpp@sha256:c604ea4f1c2e8d5c8b27d89fef727384d59e23c5b07e369cde5393820e0607db
 scratch="$HOME/.local/share/llmp/llama-reference-v060"
 sdk="$HOME/.local/share/llmp/sdk/aarch64-c09daba6ac31edee"
-models="$HOME/.local/share/llmp/models/ggml-org/Qwen3.8-27B-GGUF@71bc7b62"
-model_file=Qwen3.8-27B-Q4_K_M.gguf
-model_sha=c600de0300ae8a0eb3a6c0b8b5561b8b96f16bd2c863c2a66c42de29d391a747
+# Another family reuses these scripts through the LLMP_QG_* overrides (its
+# own experiment directory's env.sh; F4 gpt-oss-120b the first).
+models="${LLMP_QG_MODELS:-$HOME/.local/share/llmp/models/ggml-org/Qwen3.8-27B-GGUF@71bc7b62}"
+model_file="${LLMP_QG_MODEL_FILE:-Qwen3.8-27B-Q4_K_M.gguf}"
+model_sha="${LLMP_QG_MODEL_SHA:-c600de0300ae8a0eb3a6c0b8b5561b8b96f16bd2c863c2a66c42de29d391a747}"
+model_size="${LLMP_QG_MODEL_SIZE:-18973870528}"
+prefix="${LLMP_QG_PREFIX:-llmp-f1}"
 corpus="$HOME/.local/share/llmp/corpus/m3-reference-corpus.txt"
 corpus_sha=55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -50,7 +54,7 @@ fi
 # Every model mode authenticates its inputs first.
 echo "$corpus_sha  $corpus" | sha256sum --check --quiet
 size=$(stat -c %s "$models/$model_file")
-[[ "$size" == 18973870528 ]] || { echo "model size $size" >&2; exit 2; }
+[[ "$size" == "$model_size" ]] || { echo "model size $size" >&2; exit 2; }
 if [[ ! -f "$models/.verified-$model_sha" ]]; then
   echo "$model_sha  $models/$model_file" | sha256sum --check --quiet
   touch "$models/.verified-$model_sha"
@@ -59,7 +63,7 @@ sudo -n docker image inspect "$image" > /dev/null
 
 [[ ! -e "$out" ]] || { echo "$out exists" >&2; exit 2; }
 mkdir -m 700 -p "$out"
-name="llmp-f1-$(basename "$out")"
+name="$prefix-$(basename "$out")"
 common=(run --rm --network none --read-only --user "$(id -u):$(id -g)" --name "$name"
   --tmpfs /tmp:rw,size=256m --ulimit core=0 --device nvidia.com/gpu=all
   --mount "type=bind,src=$models,dst=/model,readonly"

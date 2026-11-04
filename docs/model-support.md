@@ -170,6 +170,7 @@ are recorded separately as they complete.
 | [Ternary-Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q2_0 & PQ2_0 | target | Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc) | not verified (2-bit `kPq2_0` on Qwen3.5, with Q4_1 DSpark drafter; rotated Hadamard Bonsai-2 variants `prism.hadamard.*` refused) |
 | [Qwen3.8-27B GGUF](#qwen38-27b-gguf-q4_k_m) Q4_K_M | target | Served (M3.5, on the shared engine): context 262,144, 12 slots | resident-correct against llama.cpp v0.6.0 on the same GGUF (v1 depth bound failed: 2 hard mismatches, bound 0; passes the v2 bounds from the reference's self-variance); exact across swap paging |
 | [Qwen3.8-27B MTP](#qwen38-27b-mtp-drafter-q4_0) Q4_0 | drafter | Served (M3.5, on the shared engine), with its Q4_K_M target; speculation is the pair's default | draft logits within llama.cpp v0.6.0's own variance (D-gate passes); greedy equal or near-tie; decode 1.96× plain at C1; Q8_0 and BF16 siblings import and pass the short draft-logit gate (not approved) |
+| [gpt-oss-120b GGUF](#gpt-oss-120b-gguf-mxfp4) MXFP4 | target | Served (M3.5, on the shared engine): context 131,072, 12 slots; harmony through the template interpreter, `analysis` as `reasoning_content` | passes its pre-registered bounds against llama.cpp v0.6.0 (loose, and within native's chunk-size noise); the same weights (safetensors) pass the gate against an exact FP32 forward through transformers' modules (short −0.48%, depth +0.56% PPL), where vLLM is −4.4% to −4.8%; unrounded YaRN confirmed by vLLM rounded; prefill +78–81% and 131K 89 s against llama-server's 145 s, decode −1.7%/−6.8%; C2–C8 within 10% by medians; C12 decode −11.5% and its greedy rule failed (accepted by the orchestrator, 2026-11-04); exact across swap paging; the safetensors artifact's correctness is qualified and its speed owed (prefill ~−60% against vLLM) |
 | [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (9B, 27B, 35B-A3B, Ornith-1.5-27B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, safetensors, MLX affine, and EXL3 | import-only (hybrid linear attention schedule `lllf`, 3D expert tensors) |
 | [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, NVFP4, MLX 4-bit, and EXL3 | import-only (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
 | [Kimi Linear, GLM-4.7/5.1 & Mistral Small 4](#kimi-linear-glm-47-and-mistral-small-4) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF and EXL3 | import-only (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
@@ -1643,6 +1644,44 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   Supports Kimi Delta Attention (`attention.kda`), split `k_b`/`v_b` MLA projections
   (`attention.mla`), and unweighted QK-norm with YaRN RoPE scaling.
 
+## gpt-oss-120b GGUF MXFP4
+
+- **Architecture:** `gpt-oss` (`spec/mappings/frontier.cc`): 36 layers,
+  `attention.dense` (QKV and output biases, a sink a head, sliding window
+  128 on even layers, YaRN ×32 with the unrounded correction range) and
+  `ffn.moe` (128 experts, 4 used, softmax top-k with router bias, clamped
+  SwiGLU `swiglu_oai` at 7, expert biases).
+- **Checkpoint:** `ggml-org/gpt-oss-120b-GGUF@238abdd2`, `gpt-oss-120b-MXFP4.gguf`
+  (63,387,346,208 bytes, SHA-256 `582bd40f6886200101f4c4ed9f25f3fe80cc14c86e9e2b37746cd8904a0c622d`).
+- **Artifact:** v1 `46ce308d643a3e368ca26bdbf2d247c46298f794d901f63330d36879eb85eb7c`
+  by `llmp import`, pinned in `runtime/approvals.cc` (`gpt-oss-120b-mxfp4`:
+  context 131,072, 12 slots; D-102: no count cap from a speed cell. Failed
+  cells accepted by the orchestrator, 2026-11-04: C12 decode −11.5%, median
+  of five with an ~8% run-to-run spread, earlier rounds −4.2%/−5.7%, and the
+  C12 greedy rule).
+- **Chat template:** harmony (`a4c9919c…`), no native renderer: the
+  interpreter renders it equal to transformers on 57 cases, with harmony's
+  pinned stops `<|return|>`, `<|call|>`, `<|endoftext|>`; the chat route
+  streams the `analysis` channel as `reasoning_content`, `final` as content.
+- **Evidence ([report](experiments/m35-gpt-oss-120b/README.md)):** teacher-forced
+  scores against llama.cpp v0.6.0 pass the bounds pre-registered from its
+  self-variance (final: depth mean |ΔNLL| 0.507 ≤ 0.563; round one's pass
+  was within native's chunk-size jitter of failing). An exact FP32 forward
+  through transformers' own gpt-oss modules
+  (`tools/reference/gpt_oss_forward.py`, TF32 off) is the same-weights
+  reference: the safetensors artifact passes bounds from its own precision
+  spread in both phases (short −0.48% PPL, mean 0.089; depth +0.56%, 0.142),
+  vLLM sits −4.4% to −4.8% from it, and the GGUF's Q8_0 attention,
+  embedding and head alone move its PPL −17.4%. Speed: prefill +81%/+78% at
+  8K/32K, decode −1.7%/−6.8%; 131K in 89.4 s against 145.1 s; medians C2
+  −8.8%, C4 −8.2%, C8 −5.2%, **C12 −11.5% (failed)**; greedy rule through
+  C8; no cross-request contamination; swap exact.
+- **Safetensors (BF16 attention, MXFP4 experts):** `openai/gpt-oss-120b@b5c939de`
+  imports (artifact `cf7e13df…`, not approved; its BF16 biases and sinks
+  widened to F32 at import by role) and serves. **Correctness qualified**
+  against the exact forward. **Speed owed:** prefill 58–62% and decode
+  11–13% slower than vLLM, its MXFP4 experts on the decode kernels.
+
 ## Frontier Architectures (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)
 
 - **Architectures:** `gpt_oss` (20B/120B MXFP4), `mimo2` (MiMo-V2.6-Flash), `llama4`
@@ -1679,7 +1718,7 @@ policy recorded. No broad speed parity claim follows from the batching gain.
     - It is a drafter-role mapping (stage `eagle3`, MTP draft shape, three target taps from `eagle_aux_hidden_state_layer_ids`, entering streams as vLLM's `_maybe_add_hidden_state(.., i + 1, ..)`) that `ComposeDrafter` composes onto a gpt-oss target.
     - Importing it without `--target` refuses (`Rule::kUnsupported`, "drafter import requires --target"). With a target, the import stops at the component contract ("stage eagle3 drafting protocol disagrees with its state/taps/injection"): `embedding.eagle3` declares no target-written feature input yet, so no EAGLE-3 artifact is produced.
     - Its token embedding is the target's, bound by stage. `embed_tokens.weight` in a drafter checkpoint (MiniMax-M2.7 EAGLE-3) is refused until a MiniMax target mapping exists; it is never replaced by the target's.
-    - YaRN `rope_scaling` maps through the shared RoPE parameters. `rope_scaling.truncate: false` is refused: the shared RoPE kernels round the YaRN correction range as ggml does and have no unrounded form. The archived gpt-oss Eagle3-v3 states `truncate: false`, so it does not import until that is built (`tests/unit/drafter_pipeline_test.cc` `ArchivedEagle3ComposesOntoAGptOssTargetAndStopsAtTheEngineContract`).
+    - YaRN `rope_scaling` maps through the shared RoPE parameters. `rope_scaling.truncate: false` is still refused by this mapping; since F4 the shared RoPE has an unrounded form (`yarn_truncate`) it could carry. The archived gpt-oss Eagle3-v3 states `truncate: false`, so it does not import until that is built (`tests/unit/drafter_pipeline_test.cc` `ArchivedEagle3ComposesOntoAGptOssTargetAndStopsAtTheEngineContract`).
     - What remains: the engine's multi-tap feature input for `embedding.eagle3`, the draft runner and an approval. There is no reference comparison of its numerics yet (D-gate in the blueprint).
   - **DFlash2 and LiLiCorr** have no mapping, component or runner. The earlier `conv.dynamic`, `head.lilicorr` and DFlash2 candidate-selector components and the `src/model/drafter_pipeline.*` builders computed formulas that are not upstream's and were removed. The checkpoints (`model_type` `qwen3`) are refused at import (`Rule::kUnsupported`, "no complete normalization table for this source").
   - `tests/support/drafter_pipeline.*` keeps only config and safetensors-header inspection and plain CPU helpers; none is a reference for a served model.

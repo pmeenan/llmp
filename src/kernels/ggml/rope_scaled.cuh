@@ -3,10 +3,11 @@
 
 // The scaled rotations GGML's rope kernels do not compute: Llama 3's
 // frequency smoothing (GGML_OP_ROPE with ext_factor < 0 and an original
-// context) and proportional rotation of the first `rotated_dims` of the
-// rotated dimensions (op_params[11]), into F32 rows or, through row ids,
-// F16 cache rows: one kernel for ops.cu's rope and rope-store and
-// ops_ext.cu's rope_ext.
+// context), proportional rotation of the first `rotated_dims` of the
+// rotated dimensions (op_params[11]) and YaRN over an unrounded correction
+// range (op_params[12] = 1; upstream's rope_yarn_corr_dims floors and
+// ceils it), into F32 rows or, through row ids, F16 cache rows: one kernel
+// for ops.cu's rope and rope-store and ops_ext.cu's rope_ext.
 //
 // Everything here has internal linkage on purpose: its includers compile
 // with different math flags (ops_ext.cu with -use_fast_math, ops.cu
@@ -18,6 +19,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -50,7 +52,8 @@ __global__ void ScaledRopeKernel(const char* x_bytes, const std::int32_t* pos_da
                                  std::size_t dst_nb3, int n_dims, int n_offs, int n_ctx_orig,
                                  float freq_base, float freq_scale, float attn_factor,
                                  float beta_fast, float beta_slow, bool neox, bool inverse,
-                                 bool llama3, int rotated_dims) {
+                                 bool llama3, int rotated_dims, float ext_factor, float corr_lo,
+                                 float corr_hi) {
   const std::int64_t flat = blockIdx.x;
   const std::int64_t i1 = flat % ne1;
   const std::int64_t rem = flat / ne1;
@@ -99,9 +102,23 @@ __global__ void ScaledRopeKernel(const char* x_bytes, const std::int32_t* pos_da
       scaled_freq = (1.0f - smooth) * freq * freq_scale + smooth * freq;
     }
     const float ff = freq_factors != nullptr ? freq_factors[pr] : 1.0f;
-    const float theta = (pos * scaled_freq) / ff;
-    const float c_val = cosf(theta) * mscale;
-    const float s_val = (inverse ? -sinf(theta) : sinf(theta)) * mscale;
+    float theta = (pos * scaled_freq) / ff;
+    float magnitude = mscale;
+    if (!llama3 && ext_factor > 0.0f) {
+      // YaRN (rope.cu's rope_yarn) over the host's correction range. Only
+      // ops.cu's copy (compiled without -use_fast_math) runs it: queries
+      // and the rope-store's keys must rotate a position alike, and
+      // __sinf/__cosf lose the angle at long positions (ops.h
+      // LaunchUnroundedYarnRope).
+      const float theta_extrap = (pos * freq) / ff;
+      const float theta_interp = freq_scale * theta_extrap;
+      const float y = (static_cast<float>(pr) - corr_lo) / fmaxf(0.001f, corr_hi - corr_lo);
+      const float ramp_mix = (1.0f - fminf(1.0f, fmaxf(0.0f, y))) * ext_factor;
+      theta = theta_interp * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+      magnitude *= 1.0f + 0.1f * logf(1.0f / freq_scale);
+    }
+    const float c_val = cosf(theta) * magnitude;
+    const float s_val = (inverse ? -sinf(theta) : sinf(theta)) * magnitude;
     const float x0 = x_row[idx0];
     const float x1 = x_row[idx1];
     dst_row[idx0] = ScaledRopeOut<DstT>(x0 * c_val - x1 * s_val);
@@ -114,6 +131,18 @@ bool IsLlama3Rope(const ggml_tensor* rope) {
   float ext_factor = 0.0f;
   std::memcpy(&ext_factor, rope->op_params + 7, sizeof(float));
   return ext_factor < 0.0f && rope->op_params[4] > 0;
+}
+
+// YaRN over the unrounded correction range (lower.cc's word 12).
+bool IsUnroundedYarnRope(const ggml_tensor* rope) {
+  float ext_factor = 0.0f;
+  std::memcpy(&ext_factor, rope->op_params + 7, sizeof(float));
+  return rope->op_params[12] != 0 && ext_factor > 0.0f;
+}
+
+// The rotations only this launcher computes.
+bool IsScaledRope(const ggml_tensor* rope) {
+  return IsLlama3Rope(rope) || rope->op_params[11] != 0 || rope->op_params[12] != 0;
 }
 
 // `rope`'s rotation of its source into `rope` itself (set_rows null) or
@@ -137,6 +166,26 @@ void LaunchScaledRope(cudaStream_t stream, const ggml_tensor* rope, ggml_tensor*
   const bool neox = (mode & GGML_ROPE_TYPE_NEOX) != 0;
   const bool inverse = rope->op == GGML_OP_ROPE_BACK;
   const bool llama3 = IsLlama3Rope(rope);
+  float ext_factor = 0.0f;
+  std::memcpy(&ext_factor, rope->op_params + 7, sizeof(float));
+  // ggml's correction range (ggml.c ggml_rope_yarn_corr_dims), or the same
+  // two values before its floor and ceil.
+  std::array<float, 2> corr{};
+  if (!llama3 && ext_factor > 0.0f) {
+    if (IsUnroundedYarnRope(rope)) {
+      const auto dim = [&](float rotations) {
+        return static_cast<float>(n_dims) *
+               logf(static_cast<float>(n_ctx_orig) / (rotations * 2.0f * 3.14159265358979323846f)) /
+               (2.0f * logf(freq_base));
+      };
+      corr[0] = fmaxf(0.0f, dim(beta_fast));
+      corr[1] = fminf(static_cast<float>(n_dims - 1), dim(beta_slow));
+    } else {
+      ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr.data());
+    }
+  } else {
+    ext_factor = 0.0f;
+  }
   const auto blocks = static_cast<unsigned>(x->ne[1] * x->ne[2] * x->ne[3]);
   if (blocks == 0) return;
   if (set_rows != nullptr) {
@@ -145,13 +194,13 @@ void LaunchScaledRope(cudaStream_t stream, const ggml_tensor* rope, ggml_tensor*
         static_cast<const char*>(x->data), pos, ff, ids, static_cast<char*>(set_rows->data),
         x->ne[0], x->ne[1], x->ne[2], x->nb[1], x->nb[2], x->nb[3], set_rows->nb[1], 0, 0, n_dims,
         n_offs, n_ctx_orig, freq_base, freq_scale, attn_factor, beta_fast, beta_slow, neox, inverse,
-        llama3, rotated_dims);
+        llama3, rotated_dims, ext_factor, corr[0], corr[1]);
   } else {
     ScaledRopeKernel<float, false><<<blocks, 128, 0, stream>>>(
         static_cast<const char*>(x->data), pos, ff, nullptr, static_cast<char*>(rope->data),
         x->ne[0], x->ne[1], x->ne[2], x->nb[1], x->nb[2], x->nb[3], rope->nb[1], rope->nb[2],
         rope->nb[3], n_dims, n_offs, n_ctx_orig, freq_base, freq_scale, attn_factor, beta_fast,
-        beta_slow, neox, inverse, llama3, rotated_dims);
+        beta_slow, neox, inverse, llama3, rotated_dims, ext_factor, corr[0], corr[1]);
   }
 }
 

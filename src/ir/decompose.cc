@@ -1319,6 +1319,23 @@ Outputs DecomposeMatMulAdd(D& d, const ParamBytes&) {
   return One(b.Add(b.MatMul(d.s(0), d.s(1)), d.s(2)));
 }
 
+Outputs DecomposeAddId(D& d, const ParamBytes&) {
+  Builder& b = d.b();
+  if (!d.need(3, 3)) return {};
+  const TensorDesc& a = d.t(d.s(0));
+  const TensorDesc& bias = d.t(d.s(1));
+  const TensorDesc& ids = d.t(d.s(2));
+  if (!d.check(a.ne(0) == bias.ne(0) && bias.ne(2) == 1 && bias.ne(3) == 1 &&
+                   ids.ne(0) == a.ne(1) && ids.ne(1) == a.ne(2) && ids.ne(2) == 1 &&
+                   ids.ne(3) == 1 && a.ne(3) == 1 && ids.format.encoding == format::Encoding::kI32,
+               GraphError::kShape, "add_id takes a [n, U, T], b [n, E] and I32 ids [U, T]"))
+    return {};
+  const std::uint64_t n = a.ne(0), used = a.ne(1), rows = a.ne(2);
+  const TensorId flat_ids = b.Reshape(b.Cont(d.s(2)), ShapeOf({used * rows}));
+  const TensorId gathered = b.GetRows(d.s(1), flat_ids);
+  return One(b.Add(d.s(0), b.Reshape(gathered, ShapeOf({n, used, rows}))));
+}
+
 Outputs DecomposeGroupedMatMul(D& d, const ParamBytes& params) {
   Builder& b = d.b();
   if (!d.need(2, 2)) return {};

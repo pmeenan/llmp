@@ -1,0 +1,7 @@
+{
+  "format": "llmp-f4-qgate-prereg/1",
+  "name": "gpt-oss-120b, same-weights comparison: native on openai/gpt-oss-120b's safetensors (BF16 attention, embedding and head; MXFP4 experts) vs vLLM v0.33.0 on the same files",
+  "written": "2026-11-04, after bounds-vllm-{short,depth}.json were written from vLLM's self-variance (sha256 306cb9b1... and fd8fa187...) and before any native run of the safetensors artifact",
+  "why": "The GGUF stores attention, embedding and head in Q8_0, the safetensors in BF16; vLLM's own geometry variance (depth mean |dNLL| 0.144-0.193) is well below the GGUF-native-vs-vLLM distance already observed (0.374), so the weight difference must be separated from the engine difference",
+  "rule": "The same bounds files, unchanged, govern the safetensors artifact's native dumps (512-row chunks) against vllm-{short,depth}.jsonl; the GGUF artifact's re-gate (prereg-vllm.json) is run and reported too. If the safetensors artifact does not import or serve, that is recorded and the GGUF re-gate alone stands"
+}

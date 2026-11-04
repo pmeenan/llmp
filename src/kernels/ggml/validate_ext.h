@@ -203,6 +203,14 @@ std::expected<void, KernelFailure> CheckTopK(const ggml_tensor* node);
 // clamp(up, -limit, limit), split (two operands) or from one tensor's
 // halves, F32 rows contiguous, the output packed.
 std::expected<void, KernelFailure> CheckSwiGluClamp(const ggml_tensor* node);
+// ggml_swiglu_oai (gpt-oss's clamped SwiGLU), the same split contract.
+std::expected<void, KernelFailure> CheckSwiGluOai(const ggml_tensor* node);
+// ggml_add_id (add-id.cu add_id_kernel): F32 a [n, U, T] plus the F32 row
+// b[:, ids[u, t]] of b [n, E], the I32 ids [U, T]; the result packed F32 of
+// a's shape (the kernel writes ne0 · ne1 rows densely), apart from every
+// source; a row a block (U and T on the grid, 65,535 on y). An id is not
+// checked on the device against E (the routing bounds it, as mul_mat_id's).
+std::expected<void, KernelFailure> CheckAddId(const ggml_tensor* node);
 
 // A ggml_rope_ext, ggml_rope_multi or ggml_rope_ext_back node over F32
 // (rope.cu:535-707): normal, NEOX, multi-section (MROPE) or interleaved

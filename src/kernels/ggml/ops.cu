@@ -306,7 +306,7 @@ std::expected<void, KernelFailure> Rope(LaunchContext& launch, ggml_tensor* rope
   }
   if (rope->op_params[11] != 0) return RopeExt(launch, rope);
   return launch.Run(base::Bytes(0), [rope](ggml_backend_cuda_context& context) {
-    if (IsLlama3Rope(rope)) {
+    if (IsLlama3Rope(rope) || IsUnroundedYarnRope(rope)) {
       LaunchScaledRope(context.stream(), rope, nullptr);
       CUDA_CHECK(cudaGetLastError());
       return;
@@ -315,13 +315,20 @@ std::expected<void, KernelFailure> Rope(LaunchContext& launch, ggml_tensor* rope
   });
 }
 
+// The unrounded-YaRN rotation, compiled in this unit only (no
+// -use_fast_math): ops_ext.cu's rope_ext calls it too, so queries and the
+// rope-store's keys rotate a position alike (rope_scaled.cuh).
+void LaunchUnroundedYarnRope(cudaStream_t stream, const ggml_tensor* rope, ggml_tensor* set_rows) {
+  LaunchScaledRope(stream, rope, set_rows);
+}
+
 std::expected<void, KernelFailure> RopeSetRows(LaunchContext& launch, ggml_tensor* rope,
                                                ggml_tensor* set_rows) {
   if (auto checked = CheckRopeSetRows(rope, set_rows); !checked) {
     return checked;
   }
   return launch.Run(base::Bytes(0), [rope, set_rows](ggml_backend_cuda_context& context) {
-    if (IsLlama3Rope(rope)) {
+    if (IsScaledRope(rope)) {
       LaunchScaledRope(context.stream(), rope, set_rows);
       CUDA_CHECK(cudaGetLastError());
       return;

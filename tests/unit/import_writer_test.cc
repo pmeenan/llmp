@@ -1116,6 +1116,36 @@ TEST_F(ImportWriterTest, CompleteArchivedSplitPublishesToNewStoreHierarchy) {
   EXPECT_EQ(artifacts, 1U);
   EXPECT_FALSE(std::filesystem::is_empty(root / "catalog/events"));
 }
+// A revision's top-level weights beside another variant in a subdirectory
+// (gpt-oss's safetensors beside `original/`): the revision selects the
+// top-level variant, the subdirectory its own, and an archive with two
+// variants only beneath the selected directory stays ambiguous.
+TEST_F(ImportWriterTest, ArchivedDirectorySelectsTheVariantDirectlyInIt) {
+  const auto root = dir_ / "archive";
+  const auto revision = root / "hf/owner/model@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const auto bytes = Gguf(Tiny());
+  const std::vector<std::pair<std::string, std::vector<std::byte>>> files{
+      {"model.gguf", bytes}, {"sub/model.gguf", bytes}, {"sub/other.gguf", bytes}};
+  Write(root / "llmp-archive-root.json", R"({"format":"llmp-archive-root","format_version":1})");
+  for (const auto& [name, payload] : files) Write(revision / name, payload);
+  std::string manifest = ArchiveManifestFiles(files);
+  const std::string one_variant = R"("variants":[{"id":"model","files":["model.gguf",)"
+                                  R"("sub/model.gguf","sub/other.gguf"]}])";
+  const auto at = manifest.find(one_variant);
+  ASSERT_NE(at, std::string::npos);
+  manifest.replace(at, one_variant.size(),
+                   R"("variants":[{"id":"top","files":["model.gguf"]},)"
+                   R"({"id":"sub","files":["sub/model.gguf"]},)"
+                   R"({"id":"other","files":["sub/other.gguf"]}])");
+  Write(revision / "llmp-archive.json", manifest);
+  auto archive = FindArchiveInput(revision);
+  ASSERT_TRUE(archive);
+  ASSERT_TRUE(*archive);
+  auto top = SelectArchiveSource(**archive, revision);
+  ASSERT_TRUE(top) << top.error().reason;
+  EXPECT_EQ(*top, (*archive)->revision / "model.gguf");
+  EXPECT_FALSE(SelectArchiveSource(**archive, (*archive)->revision / "sub"));
+}
 TEST_F(ImportWriterTest, DirectoryCreationRefusesMissingArchiveParentsAndBlockingFiles) {
   EXPECT_FALSE(CreateImportDirectory(dir_ / "missing/catalog", false));
   EXPECT_FALSE(std::filesystem::exists(dir_ / "missing"));

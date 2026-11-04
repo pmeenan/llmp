@@ -57,6 +57,9 @@ class PartRouteExecution {
   std::expected<void, Error> Finish() const;
   void Cancel() { failed_ = true; }
   std::uint64_t received() const { return received_; }
+  // Whether this cursor holds a span of the publication's shared workspace
+  // (routes whose plan needs none, such as a row deinterleave, do not).
+  bool borrows_workspace() const { return !workspace_.empty(); }
 
  private:
   friend class PartRoutePlan;

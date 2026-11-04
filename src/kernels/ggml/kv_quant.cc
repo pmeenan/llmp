@@ -302,6 +302,8 @@ std::expected<void, KernelFailure> CheckRopeSetRowsQuant(const ggml_tensor* rope
     return Rejected("Llama 3 uses separate rotation and quantized cache store");
   if (rope->op_params[11] != 0)
     return Rejected("proportional RoPE uses separate rotation and quantized cache store");
+  if (rope->op_params[12] != 0)
+    return Rejected("unrounded YaRN uses separate rotation and quantized cache store");
   if (set_rows == nullptr || set_rows->op != GGML_OP_SET_ROWS || !Bound(set_rows) ||
       !Bound(set_rows->src[1])) {
     return Rejected("not a bound set_rows node");

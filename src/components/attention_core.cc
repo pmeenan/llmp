@@ -49,6 +49,7 @@ ir::RopeParams MakeRopeParams(ir::RopeMode mode, std::uint32_t dims, std::uint32
       yarn.inverse_attn_scale ? 1.0F / (1.0F + (0.1F * std::log(1.0F / scale))) : 1.0F;
   return {.mode = mode,
           .inverse = inverse,
+          .yarn_unrounded = yarn.unrounded,
           .dims = dims,
           .offset = offset,
           .original_context = yarn.context,

@@ -9,6 +9,9 @@
 #include "kernels/ggml/fattn_mma_shape.cuh"
 
 DECL_FATTN_MMA_F16_CASE(64, 64, 8, 1);
+// D64 with 8 query heads a tile (ncols2 8, upstream's choice for a GQA ratio
+// above 4: gpt-oss's 64 over 8), eight query rows a head group.
+DECL_FATTN_MMA_F16_CASE(64, 64, 8, 8);
 DECL_FATTN_MMA_F16_CASE(64, 64, 32, 1);
 DECL_FATTN_MMA_F16_CASE(80, 80, 8, 1);
 DECL_FATTN_MMA_F16_CASE(80, 80, 32, 1);
@@ -23,7 +26,11 @@ DECL_FATTN_MMA_F16_CASE(192, 192, 32, 1);
 
 namespace llmp::kernels::ggml::detail {
 std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeCommon(int head, int value, int columns,
-                                                                   int device) {
+                                                                   int device, int group) {
+  if (group == 8) {
+    if (head == 64 && value == 64 && columns == 8) return MmaShape<64, 8, false, 8>(device);
+    return std::unexpected(std::string("no grouped common-head MMA specialization"));
+  }
   switch (head) {
     case 64:
       if (columns == 8) return MmaShape<64, 8, false, 1>(device);
@@ -52,7 +59,12 @@ std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeCommon(int head, int
   }
   return std::unexpected(std::string("no common-head MMA specialization"));
 }
-MmaCase FlashAttnMmaCaseCommon(int head, int value, int columns) {
+MmaCase FlashAttnMmaCaseCommon(int head, int value, int columns, int group) {
+  if (group == 8) {
+    if (head == 64 && value == 64 && columns == 8)
+      return &ggml_cuda_flash_attn_ext_mma_f16_case<64, 64, 8, 8>;
+    return nullptr;
+  }
   switch (head) {
     case 64:
       if (columns == 8) return &ggml_cuda_flash_attn_ext_mma_f16_case<64, 64, 8, 1>;

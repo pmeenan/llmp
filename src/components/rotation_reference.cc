@@ -21,8 +21,13 @@ std::array<float, 2> YarnCorrDims(const ir::RopeParams& p) {
                     (beta * 2.0F * std::numbers::pi_v<float>)) /
            (2.0F * std::log(p.base));
   };
-  const float lo = std::max(0.0F, std::floor(corr(p.beta_fast)));
-  const float hi = std::min(static_cast<float>(p.dims - 1), std::ceil(corr(p.beta_slow)));
+  // ggml_rope_yarn_corr_dims rounds the range outward; yarn_unrounded
+  // keeps it as computed (HF's truncate = false).
+  const float fast = corr(p.beta_fast);
+  const float slow = corr(p.beta_slow);
+  const float lo = std::max(0.0F, p.yarn_unrounded ? fast : std::floor(fast));
+  const float hi =
+      std::min(static_cast<float>(p.dims - 1), p.yarn_unrounded ? slow : std::ceil(slow));
   return {lo, hi};
 }
 

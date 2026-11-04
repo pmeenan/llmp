@@ -509,6 +509,18 @@ LLMP_GGML_RECIPE("ggml.swiglu_clamp", llmp::ir::Primitive(llmp::ir::Op::kGlu),
                  1, ([](ConstNodes n) { return CheckSwiGluClamp(n[0]); }),
                  ([](LaunchContext& launch, Nodes n) { return SwiGluClamp(launch, n[0]); }))
 
+LLMP_GGML_RECIPE("ggml.add_id", llmp::ir::Fused(llmp::ir::FusedKind::kAddId),
+                 "ggml_cuda_op_add_id: add_id_kernel, a row a block (U by T), up to 768 "
+                 "threads; upstream launch configuration",
+                 1, ([](ConstNodes n) { return CheckAddId(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return AddId(launch, n[0]); }))
+
+LLMP_GGML_RECIPE("ggml.swiglu_oai", llmp::ir::Primitive(llmp::ir::Op::kGlu),
+                 "ggml_cuda_op_swiglu_oai: swiglu_oai_kernel<float>; upstream launch "
+                 "configuration",
+                 1, ([](ConstNodes n) { return CheckSwiGluOai(n[0]); }),
+                 ([](LaunchContext& launch, Nodes n) { return SwiGluOai(launch, n[0]); }))
+
 LLMP_GGML_RECIPE("ggml.rope.ext", llmp::ir::Primitive(llmp::ir::Op::kRope),
                  "ggml_cuda_op_rope or ggml_cuda_op_rope_back: rope_norm, rope_neox or rope_multi "
                  "<forward, false, float, float> by the node's mode, with its offset and YaRN; "

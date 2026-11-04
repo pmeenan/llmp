@@ -88,6 +88,12 @@ double GluOf(ir::GluKind kind, double gate, double up, float limit) {
       const auto l = static_cast<double>(limit);
       return defs::Silu(std::min(gate, l)) * std::clamp(up, -l, l);
     }
+    case ir::GluKind::kSwiGluOai: {
+      const auto l = static_cast<double>(limit);
+      const double x = std::min(gate, l);
+      return x / (1.0 + std::exp(-static_cast<double>(ir::kSwiGluOaiAlpha) * x)) *
+             (std::clamp(up, -l, l) + 1.0);
+    }
     default:
       return defs::GeluTanh(gate) * up;
   }
@@ -240,10 +246,10 @@ ir::TensorId EmitExperts(ir::Builder& b, ir::TensorId h, const Routed& routed, i
     const std::uint64_t dim = b.tensor(bias_2d).ne(0);
     const std::uint64_t experts = b.tensor(bias_2d).ne(1);
     const ir::TensorId bias_flat = b.Reshape(bias_2d, defs::Shape({dim, experts}));
-    const ir::TensorId ids_1d = b.Reshape(b.Cont(routed.ids), defs::Shape({used * rows}));
-    const ir::TensorId gathered_bias = b.GetRows(bias_flat, ids_1d);
-    const ir::TensorId bias_3d = b.Reshape(gathered_bias, defs::Shape({dim, used, rows}));
-    return b.Add(t, bias_3d);
+    // Each slot's row plus its expert's bias row (fused.add_id; its
+    // decomposition gathers the rows and adds them).
+    const std::array<ir::TensorId, 3> sources{t, bias_flat, routed.ids};
+    return b.Fused(ir::FusedKind::kAddId, sources).ids[0];
   };
   ir::TensorId in = b.Reshape(h, defs::Shape({p.width, 1, rows}));
   if (p.scale_expert_input) {
@@ -289,15 +295,9 @@ ir::TensorId EmitExperts(ir::Builder& b, ir::TensorId h, const Routed& routed, i
     }
     g = add_bias(g, gate_bias);
     u = add_bias(u, up_bias);
-    if (p.swiglu_oai) {
-      const ir::TensorId g_c = b.Clamp(g, -std::numeric_limits<float>::infinity(), p.limit);
-      const ir::TensorId u_c = b.Clamp(u, -p.limit, p.limit);
-      const ir::TensorId u_p1 = b.Add(u_c, b.Fill(b.tensor(u_c).shape(), 1.0F));
-      const ir::TensorId g_act = b.Mul(g_c, b.Unary(b.Scale(g_c, 1.702F), ir::UnaryFn::kSigmoid));
-      act = b.Mul(g_act, u_p1);
-    } else {
-      act = b.Glu(g, u, {.kind = p.kind, .limit = p.limit});
-    }
+    // swiglu_oai is the IR's own GLU kind (ir::GluKind::kSwiGluOai): one
+    // fused node, as every GLU here.
+    act = b.Glu(g, u, {.kind = p.kind, .limit = p.limit});
   }
   const ir::TensorId out = add_bias(b.MatMulId(down, act, routed.ids), down_bias);
   const ir::TensorId reduce_weights =
@@ -534,9 +534,12 @@ constexpr std::array kRoles{
     WeightRole{.name = "router_bias", .encodings = defs::kNormEncodings},
     WeightRole{.name = "latent_in"},
     WeightRole{.name = "latent_out"},
-    WeightRole{.name = "gate_experts_bias", .encodings = defs::kBiasEncodings},
-    WeightRole{.name = "up_experts_bias", .encodings = defs::kBiasEncodings},
-    WeightRole{.name = "down_experts_bias", .encodings = defs::kBiasEncodings},
+    WeightRole{
+        .name = "gate_experts_bias", .encodings = defs::kBiasEncodings, .small_parameter = true},
+    WeightRole{
+        .name = "up_experts_bias", .encodings = defs::kBiasEncodings, .small_parameter = true},
+    WeightRole{
+        .name = "down_experts_bias", .encodings = defs::kBiasEncodings, .small_parameter = true},
 };
 
 struct Dims {
@@ -551,7 +554,8 @@ struct Dims {
   bool router_f32;
 };
 ir::GluKind GluKindOf(std::string_view name) {
-  if (name == "silu" || name == "swiglu_oai") return ir::GluKind::kSwiGlu;
+  if (name == "swiglu_oai") return ir::GluKind::kSwiGluOai;
+  if (name == "silu") return ir::GluKind::kSwiGlu;
   if (name == "silu_clamp") return ir::GluKind::kSwiGluClamp;
   return ir::GluKind::kGeGluTanh;
 }

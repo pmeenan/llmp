@@ -540,6 +540,77 @@ TEST_F(KvQuantTest, Llama3RotationMatchesTheIndependentReference) {
   EXPECT_LT(Nmse(Download(rotated), *want), 1e-7);
 }
 
+// gpt-oss's YaRN over the unrounded correction range (op word 12, the
+// owned launcher): queries rotate through kg::Rope (ops.cu, which hands the
+// node to rope_ext's fast-math unit) and keys through the F16 rope-store
+// (ops.cu itself); both must rotate a position alike, bit for bit, at long
+// positions too, and match the reference executor's yarn_unrounded.
+TEST_F(KvQuantTest, UnroundedYarnRotatesQueriesAndStoredKeysAlike) {
+  constexpr std::int64_t head = 64, heads = 8, tokens = 6, cells = 256;
+  const auto values = Normal(733, N(head * heads * tokens));
+  const std::vector<std::int32_t> positions{1, 127, 4095, 33000, 99999, 131071};
+  const ir::RopeParams params{.mode = ir::RopeMode::kNeox,
+                              .yarn_unrounded = true,
+                              .dims = head,
+                              .original_context = 4096,
+                              .base = 150000.0F,
+                              .scale = 1.0F / 32.0F,
+                              .ext_factor = 1.0F,
+                              .beta_fast = 32.0F,
+                              .beta_slow = 1.0F};
+  ir::Builder b;
+  const auto x = b.Input(ir::Dense(Encoding::kF32, ir::ShapeOf({head, heads, tokens})));
+  const auto pos = b.Input(ir::Dense(Encoding::kI32, ir::ShapeOf({tokens})));
+  const auto out = b.Rope(x, pos, {}, params);
+  b.Output(out);
+  auto graph = std::move(b).Finish();
+  ASSERT_TRUE(graph);
+  auto reference = ref::Executor::Create(*graph);
+  ASSERT_TRUE(reference);
+  ASSERT_TRUE(reference->BindValues(x, values));
+  const std::vector<std::int64_t> wide_positions(positions.begin(), positions.end());
+  ASSERT_TRUE(reference->BindInts(pos, wide_positions));
+  ASSERT_TRUE(reference->Run());
+  const auto want = reference->Values(out);
+  ASSERT_TRUE(want);
+  const auto make = [&] {
+    auto* gx = Place(ggml_new_tensor_3d(c(), GGML_TYPE_F32, head, heads, tokens), values);
+    auto* gp = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I32, tokens), positions);
+    auto* rope = ggml_rope_ext(c(), gx, gp, nullptr, head, GGML_ROPE_TYPE_NEOX, 4096, 150000.0F,
+                               1.0F / 32.0F, 1.0F, 1.0F, 32.0F, 1.0F);
+    rope->op_params[12] = 1;  // lower.cc's yarn_unrounded
+    return Place(rope);
+  };
+  auto* query = make();
+  Launched(kg::Rope(launch(), query), "the queries' rotation");
+  const auto rotated = Download(query);
+  // Written before the first run (F4, 2026-11-04): F32 angle formation
+  // against the reference's, at positions to 131,071 (about 0.008 radians
+  // of F32 angle there, op.h).
+  EXPECT_LT(Nmse(rotated, *want), 1e-5);
+  auto* keys = make();
+  std::vector<std::int64_t> ids(N(tokens));
+  for (std::int64_t t = 0; t < tokens; ++t) ids[N(t)] = (t * 37 + 3) % cells;
+  auto* index = Place(ggml_new_tensor_1d(c(), GGML_TYPE_I64, tokens), ids);
+  auto* cache = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F16, head * heads, cells));
+  auto* flat = ggml_view_2d(c(), keys, head * heads, tokens, keys->nb[2], 0);
+  TensorArena::Bind(flat, reinterpret_cast<std::uintptr_t>(keys->data));
+  auto* store = ggml_set_rows(c(), cache, flat, index);
+  TensorArena::Bind(store, reinterpret_cast<std::uintptr_t>(cache->data));
+  ASSERT_TRUE(kg::CheckRopeSetRows(keys, store));
+  Launched(kg::RopeSetRows(launch(), keys, store), "the keys' rotating store");
+  const auto stored = Download<ggml_fp16_t>(cache);
+  std::size_t differing = 0;
+  for (std::int64_t t = 0; t < tokens; ++t) {
+    for (std::int64_t i = 0; i < head * heads; ++i) {
+      const ggml_fp16_t q = ggml_fp32_to_fp16(rotated[N((t * head * heads) + i)]);
+      const ggml_fp16_t k = stored[N((ids[N(t)] * head * heads) + i)];
+      differing += q != k ? 1 : 0;
+    }
+  }
+  EXPECT_EQ(differing, 0U) << "queries and keys rotate a position differently";
+}
+
 struct RopeCase {
   std::int64_t head = 0;
   std::int64_t heads = 0;

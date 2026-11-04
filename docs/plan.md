@@ -2123,6 +2123,24 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         vLLM bf16-KV (70-85 hard against 65; mean and PPL pass); both are
         36% slower than vLLM at 8K prefill (cause a hypothesis; owed to the CP
         carried-perf slice). Open until the orchestrator's review lands it.
+      - [ ] gpt-oss-120b MXFP4 GGUF (slice F4): imported, served and pinned in
+        `approvals.cc` (context 131,072, 12 slots), with YaRN's unrounded
+        correction range as a shared RoPE parameter (`rope_scaling.truncate`
+        honored), head-64 attention sinks and 8-head GQA tiles in GGML's
+        flash attention, `swiglu_oai` as one GLU kind, the expert biases as
+        `fused.add_id`, small undeclared-encoding parameters widened at
+        import, harmony's stops pinned and its `analysis` channel served as
+        `reasoning_content` ([report](experiments/m35-gpt-oss-120b/README.md)).
+        Correctness passes its pre-registered llama.cpp bounds, and the same
+        weights (safetensors) pass the gate against an exact FP32 forward
+        through transformers' modules (`tools/reference/gpt_oss_forward.py`),
+        where vLLM is the outlier (−4.4% to −4.8%). Speed at 8K/32K, 131K
+        (faster than llama-server), C2–C8 by medians, the greedy rule through
+        C8, the swap and the harmony template pass. **Failures recorded:**
+        C12 decode −11.5% (median of five) and its greedy rule, accepted by
+        the orchestrator (2026-11-04); the safetensors artifact's speed
+        against vLLM (owed to the carried-perf slice). Open until the
+        orchestrator's review lands it.
 - [x] **Concurrent requests with continuous batching** (the owner,
       2026-09-29; [compatible cohort group batching, copy-on-fork and starvation-bounded aging](experiments/m35-concurrent-batching-and-fork-scheduler/README.md), [diffusion phase cohort batching](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md), [shared-prefix checkpoint reuse](experiments/m35-shared-prefix-reuse/README.md)). The primary workload includes an agent plus
       subagents, which is several concurrent requests on the same

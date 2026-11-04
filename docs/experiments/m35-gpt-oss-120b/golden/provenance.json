@@ -1,0 +1,55 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "chat_template.jinja",
+     "sha256": "a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146",
+     "size": 16738
+    },
+    {
+     "path": "config.json",
+     "sha256": "933aeb666a3fd851133ddd7686414f369bc564c4185fb5704416550879f10566",
+     "size": 2089
+    },
+    {
+     "path": "tokenizer.json",
+     "sha256": "0614fe83cadab421296e664e1f48f4261fa8fef6e03e63bb75c20f38e37d07d3",
+     "size": 27868174
+    },
+    {
+     "path": "tokenizer_config.json",
+     "sha256": "9279e942392b742d633c7adbb89ebe002c98399db8926a7af5125c726f404070",
+     "size": 4200
+    }
+   ],
+   "repo": "openai/gpt-oss-120b",
+   "revision": "b5c939de8f754692c1647ca79fbf85e8c1e70f8a"
+  }
+ ],
+ "command": "tools/reference/gpt_oss_golden.sh OUT_DIR /mnt/llm/checkpoints/hf",
+ "date": "2026-11-04T12:29:47Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/gpt_oss_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+ "inputs": {
+  "conversations": "tests/unit/data/chat/corpus-conversations.json",
+  "conversations_sha256": "200bb531fe29b8d93b5fd307727fbdc5b69d70a91ac9ab37650dc7c84e85b36d",
+  "reasoning_efforts": [
+   "low",
+   "high"
+  ]
+ },
+ "outputs": {
+  "gpt_oss_harmony_golden.json": {
+   "bytes": 92093,
+   "sha256": "0852363218d6003725c3444ff950c53ce7cc248287d5d536464612d1a76ed4c6"
+  },
+  "gpt_oss_yarn_golden.json": {
+   "bytes": 2199,
+   "sha256": "49a08fac07a59c3bde30d1516b6d558042082882eba92a61e36bd1baf8a896b6"
+  }
+ },
+ "source_pin": "transformers 5.22.1 (modeling_rope_utils yarn, render_jinja_template), tokenizers 0.23.1"
+}

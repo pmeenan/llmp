@@ -2177,6 +2177,90 @@ TEST(ToolSampling, M35AllTenGrammarsAndSpeculativeDraftVerification) {
   }
 }
 
+// Harmony's real output carries role and channel headers between its
+// messages (`<|start|>assistant`, `<|channel|>final<|message|>`): structure,
+// never answer text (ToolCallFormat::silent_headers), with tools or without
+// (tool_choice none, the chat route's reasoning-only parser), however the
+// bytes are chunked.
+// A chat without tools runs a format's interpreter only for harmony
+// (ToolCallFormat::channel_reasoning): Gemma 4's thought channel and
+// Mistral's [THINK] markers declare reasoning too, and their no-tools chats
+// keep the plain path unchanged (the route's branch is this predicate).
+TEST(ToolCalls, OnlyHarmonyInterpretsAChatWithoutTools) {
+  const std::array<const c::ToolCallFormat*, 10> formats{
+      &c::QwenToolCalls(), &c::DsmlToolCalls(), &c::GemmaToolCalls(),   &c::QwenJsonToolCalls(),
+      &c::JsonToolCalls(), &c::GlmToolCalls(),  &c::MistralToolCalls(), &c::HarmonyToolCalls(),
+      &c::AtemToolCalls(), &c::KimiToolCalls()};
+  for (const auto* format : formats) {
+    const bool harmony = format == &c::HarmonyToolCalls();
+    EXPECT_EQ(c::NoToolsReasoningFormat(format), harmony ? format : nullptr);
+  }
+  EXPECT_EQ(c::NoToolsReasoningFormat(nullptr), nullptr);
+  // Gemma 4's format declares a reasoning channel, which the earlier
+  // condition (reasoning markers without a <think> pair) caught.
+  EXPECT_FALSE(c::GemmaToolCalls().reasoning_begin.empty());
+  EXPECT_FALSE(c::GemmaToolCalls().channel_reasoning);
+  EXPECT_FALSE(c::MistralToolCalls().channel_reasoning);
+  EXPECT_TRUE(c::HarmonyToolCalls().channel_reasoning);
+}
+
+TEST(ToolCalls, HarmonyHeadersAreStructureAndReasoningIsTheAnalysisChannel) {
+  struct Split {
+    std::string reasoning, content;
+    std::vector<c::ToolUsePart> calls;
+    bool thinking = false;
+    c::ToolInterpreter::Sink Sink() {
+      return [this](c::ToolEvent event) {
+        if (auto* t = std::get_if<c::TextPart>(&event))
+          (thinking ? reasoning : content) += t->text;
+        else if (auto* call = std::get_if<c::ToolUsePart>(&event))
+          calls.push_back(std::move(*call));
+        else
+          thinking = std::holds_alternative<c::ToolReasoningBegin>(event);
+        return true;
+      };
+    }
+  };
+  const std::string answer =
+      "<|channel|>analysis<|message|>The user asks for the capital.<|end|>"
+      "<|start|>assistant<|channel|>final<|message|>Paris";
+  for (const std::size_t chunk : {std::size_t{1}, std::size_t{3}, answer.size()}) {
+    for (const auto kind : {c::ToolChoiceKind::kNone, c::ToolChoiceKind::kAuto}) {
+      c::ToolInterpreter parser(c::HarmonyToolCalls(), Request({kind, {}}), Limits());
+      Split out;
+      for (std::size_t at = 0; at < answer.size(); at += chunk)
+        ASSERT_TRUE(parser.Push(std::string_view(answer).substr(at, chunk), out.Sink()));
+      ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+      EXPECT_EQ(out.reasoning, "The user asks for the capital.") << chunk;
+      EXPECT_EQ(out.content, "Paris") << chunk;
+      EXPECT_TRUE(out.calls.empty());
+    }
+  }
+  // A final answer without analysis, and a call after analysis.
+  {
+    c::ToolInterpreter parser(c::HarmonyToolCalls(), Request({c::ToolChoiceKind::kNone, {}}),
+                              Limits());
+    Split out;
+    ASSERT_TRUE(parser.Push("<|channel|>final<|message|>Hello!", out.Sink()));
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+    EXPECT_EQ(out.content, "Hello!");
+    EXPECT_TRUE(out.reasoning.empty());
+  }
+  {
+    c::ToolInterpreter parser(c::HarmonyToolCalls(), Request(), Limits());
+    Split out;
+    ASSERT_TRUE(parser.Push(
+        "<|channel|>analysis<|message|>Need the weather.<|end|><|start|>assistant<|channel|>"
+        "commentary to=functions.lookup <|constrain|>json<|message|>{\"s\":\"paris\"}<|call|>",
+        out.Sink()));
+    ASSERT_TRUE(parser.Finish(c::ToolFinish::kStop, out.Sink()));
+    EXPECT_EQ(out.reasoning, "Need the weather.");
+    EXPECT_TRUE(out.content.empty()) << out.content;
+    ASSERT_EQ(out.calls.size(), 1U);
+    EXPECT_EQ(out.calls[0].name, "lookup");
+  }
+}
+
 TEST(ToolCalls, HarmonyCommentaryAliasGemmaEscapesAndKimiCallIds) {
   // 1. A7: Harmony commentary to=functions.X without <|constrain|>json and with <|constrain|>json
   for (const std::string_view wire : {

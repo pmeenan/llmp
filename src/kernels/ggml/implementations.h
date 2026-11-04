@@ -54,6 +54,8 @@
 //   llmp.top_k.stable            {top_k}                 llmp_ops.h RunStableTopK
 //                                (preferred: ties to the lower index, RE-031)
 //   ggml.swiglu_clamp            {glu}                   ops_ext.h SwiGluClamp
+//   ggml.add_id                  {fused.add_id}          ops_ext.h AddId
+//   ggml.swiglu_oai              {glu}                   ops_ext.h SwiGluOai
 //   ggml.rope.ext                {rope or rope_back}     ops_ext.h RopeExt
 //   ggml.get_rows.ext            {get_rows}              ops_ext.h GetRowsExt
 //   ggml.set_rows.ext            {set_rows}              ops_ext.h SetRowsExt

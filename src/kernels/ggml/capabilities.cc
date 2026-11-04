@@ -147,6 +147,11 @@ constexpr std::array<Rule, 4> kSinkhornHcMixRules = {
      kF32Binary[1],
      {.operand = 2, .encodings = kF32, .layouts = kDense},
      {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
+constexpr std::array<Rule, 4> kAddIdRules = {
+    {{.operand = 0, .encodings = kF32, .layouts = kDense},
+     {.operand = 1, .encodings = kF32, .layouts = kDense},
+     {.operand = 2, .encodings = kI32, .layouts = kDense},
+     {.operand = ex::kOutputOperand, .encodings = kF32, .layouts = kDense}}};
 constexpr std::array<Rule, 2> kAddRules = {
     {{.operand = 0, .encodings = kF32F16, .layouts = kDense},
      {.operand = 1, .encodings = kF32F16, .layouts = kDense}}};
@@ -681,8 +686,8 @@ bool AcceptsNormRope(const ex::CapabilityQuery& q) {
   const std::array values = {r.base,        r.scale,     r.ext_factor,
                              r.attn_factor, r.beta_fast, r.beta_slow};
   return r.mode == ir::RopeMode::kNeox && !r.inverse && !r.table && !r.llama3 &&
-         r.rotated_dims == UINT32_MAX && r.ext_factor >= 0.0F && r.offset == 0 && r.dims == q.k &&
-         r.original_context > 0 &&
+         !r.yarn_unrounded && r.rotated_dims == UINT32_MAX && r.ext_factor >= 0.0F &&
+         r.offset == 0 && r.dims == q.k && r.original_context > 0 &&
          std::ranges::all_of(values, [](float v) { return std::isfinite(v); }) && r.base > 1.0F &&
          r.scale > 0.0F && r.beta_fast > 0.0F && r.beta_slow > 0.0F && r.attn_factor > 0.0F &&
          std::isfinite(p->eps) && p->eps >= 0.0F;
@@ -787,6 +792,21 @@ bool AcceptsGeGlu(const ex::CapabilityQuery& q) { return GgmlGlu(q, ir::GluKind:
 bool AcceptsSwiGlu(const ex::CapabilityQuery& q) { return GgmlGlu(q, ir::GluKind::kSwiGlu); }
 bool AcceptsSwiGluClamp(const ex::CapabilityQuery& q) {
   return GgmlGlu(q, ir::GluKind::kSwiGluClamp);
+}
+// fused.add_id (CheckAddId): F32 a [n, U, T], b [n, E], I32 ids [U, T];
+// T within the grid's y.
+bool AcceptsAddId(const ex::CapabilityQuery& q) {
+  const auto* a = Operand(q, 0);
+  const auto* b = Operand(q, 1);
+  const auto* ids = Operand(q, 2);
+  if (!Built(q) || a == nullptr || b == nullptr || ids == nullptr) return false;
+  return a->ne[3] == 1 && b->ne[0] == a->ne[0] && b->ne[2] == 1 && b->ne[3] == 1 &&
+         ids->ne == std::array<std::uint64_t, 4>{a->ne[1], a->ne[2], 1, 1} && a->ne[2] <= 65535 &&
+         a->ne[1] <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+}
+bool AcceptsSwiGluOai(const ex::CapabilityQuery& q) {
+  const auto g = ParamsOf<ir::GluParams>(q);
+  return GgmlGlu(q, ir::GluKind::kSwiGluOai) && g && g->limit > 0.0F && std::isfinite(g->limit);
 }
 
 // Packed elements of `bytes` each through its last wide axis.
@@ -1071,14 +1091,27 @@ std::uint64_t VectorRows(const ex::CapabilityQuery& q) {
                                    : q.policy.vector_rows;
 }
 bool CommonAttention(const ex::CapabilityQuery& q, bool vector);
+// Per-query-head F32 sinks (operand 4, gpt-oss's), or none: dense [heads].
+// The tensor-core kernels read a group's sinks from its first head
+// (RE-030): there, a whole multiple of 8 query heads per KV head.
+bool AttentionSinks(const ex::CapabilityQuery& q, bool grouped) {
+  const auto* sinks = Operand(q, 4);
+  if (sinks == nullptr) return true;
+  const auto* query = Operand(q, 0);
+  const auto* key = Operand(q, 1);
+  return query && key && key->ne[2] > 0 && sinks->encoding == Encoding::kF32 &&
+         sinks->layout == Layout::kDense &&
+         sinks->ne == std::array<std::uint64_t, 4>{query->ne[2], 1, 1, 1} &&
+         (!grouped || (query->ne[2] / key->ne[2]) % 8 == 0);
+}
 bool AcceptsAttention64(const ex::CapabilityQuery& q) {
   const auto p = ParamsOf<ir::AttnParams>(q);
   const auto* query = Operand(q, 0);
   const auto* key = Operand(q, 1);
   const auto* value = Operand(q, 2);
   const auto* mask = Operand(q, 3);
-  if (!Built(q) || q.k != 64 || q.n != 64 || !p || !query || !key || !value || !mask || Has(q, 4) ||
-      p->sparse_any || p->softcap != 0 || p->max_bias != 0 ||
+  if (!Built(q) || q.k != 64 || q.n != 64 || !p || !query || !key || !value || !mask ||
+      !AttentionSinks(q, false) || p->sparse_any || p->softcap != 0 || p->max_bias != 0 ||
       p->accumulate != ir::Accumulate::kF32 || !(p->scale > 0) ||
       !(p->scale < std::numeric_limits<float>::infinity()) || p->n_kv_max != 0)
     return false;
@@ -1098,9 +1131,9 @@ bool CommonAttention(const ex::CapabilityQuery& q, bool vector) {
   if (!Built(q) || q.arch < 75 ||
       (q.k != 64 && q.k != 80 && q.k != 96 && q.k != 112 && q.k != 128 && q.k != 192) ||
       (q.k == 192 && !vector ? (q.n != 128 && q.n != 192) : q.n != q.k) || !p || !query || !key ||
-      !value || !mask || Has(q, 4) || p->sparse_any || p->n_kv_max != 0 || p->softcap != 0 ||
-      p->max_bias != 0 || p->accumulate != ir::Accumulate::kF32 || !std::isfinite(p->scale) ||
-      p->scale <= 0)
+      !value || !mask || !AttentionSinks(q, !vector) || p->sparse_any || p->n_kv_max != 0 ||
+      p->softcap != 0 || p->max_bias != 0 || p->accumulate != ir::Accumulate::kF32 ||
+      !std::isfinite(p->scale) || p->scale <= 0)
     return false;
   if (key->ne[1] % 256 == 0 && query->ne[1] >= 1024) {
     // The upstream mask pre-pass reads whole query tiles. Vector uses two
@@ -1652,7 +1685,7 @@ bool AcceptsDsv4QHead(const ex::CapabilityQuery& q) {
       !ShapedOperand(q, kOut, {width, heads, tokens, 1}))
     return false;
   const auto& r = p->rope;
-  if (r.mode != ir::RopeMode::kNormal || r.inverse || r.table || r.llama3 ||
+  if (r.mode != ir::RopeMode::kNormal || r.inverse || r.table || r.llama3 || r.yarn_unrounded ||
       r.rotated_dims != UINT32_MAX || r.original_context > INT32_MAX ||
       !Dsv4QHeadShape(width, heads, tokens,
                       {.eps = p->eps,
@@ -1717,7 +1750,7 @@ bool AcceptsDsv4OutA(const ex::CapabilityQuery& q) {
   const std::uint64_t o_rank = w->ne[2] == groups ? w->ne[1] : w->ne[1] / groups;
 
   const auto& r = *p;
-  if (r.mode != ir::RopeMode::kNormal || !r.inverse || r.table || r.llama3 ||
+  if (r.mode != ir::RopeMode::kNormal || !r.inverse || r.table || r.llama3 || r.yarn_unrounded ||
       r.rotated_dims != UINT32_MAX ||
       r.original_context > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()))
     return false;
@@ -3727,8 +3760,8 @@ bool AcceptsQuantStore(const ex::CapabilityQuery& q) { return Built(q) && q.k >=
 bool AcceptsQuantRopeStore(const ex::CapabilityQuery& q) {
   const auto r = ParamsOf<ir::RopeParams>(q);
   const ex::OperandFormat* freq = Operand(q, 4);
-  return r && !r->llama3 && r->ext_factor >= 0.0F && r->rotated_dims == UINT32_MAX &&
-         AcceptsQuantStore(q) &&
+  return r && !r->llama3 && !r->yarn_unrounded && r->ext_factor >= 0.0F &&
+         r->rotated_dims == UINT32_MAX && AcceptsQuantStore(q) &&
          (freq == nullptr || (freq->encoding == Encoding::kF32 && freq->layout == Layout::kDense));
 }
 // ggml.rope_set_rows.fused (RopeSetRowsFusionAt): NEOX into F16 rows.
@@ -4191,6 +4224,11 @@ const std::array kEntries = {
           "; selectable for the build's SASS architectures: split SwiGLU, not swapped"},
     Entry{"ggml.swiglu_clamp", Cap(P(Op::kGlu), kF32Glu, &AcceptsSwiGluClamp, true),
           "; selectable for the build's SASS architectures: split clamped SwiGLU"},
+    Entry{"ggml.add_id", Cap(F(FusedKind::kAddId), kAddIdRules, &AcceptsAddId, true),
+          "; selectable for the build's SASS architectures: F32 rows plus their experts' F32 "
+          "bias rows by I32 ids, tokens on the grid's y"},
+    Entry{"ggml.swiglu_oai", Cap(P(Op::kGlu), kF32Glu, &AcceptsSwiGluOai, true),
+          "; selectable for the build's SASS architectures: split gpt-oss SwiGLU"},
     // Attention and its masks.
     Entry{kAttentionF32, F32MaskedAttention(),
           "; opt-in packed D128 MHA: transient F16 Q/K/V MMA operands and additive mask, "

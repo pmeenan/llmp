@@ -513,6 +513,10 @@ double GluOf(ir::GluKind kind, double g, double u, double limit) {
              u;
     case ir::GluKind::kSwiGluClamp:
       return silu(std::min(g, limit)) * std::clamp(u, -limit, limit);
+    case ir::GluKind::kSwiGluOai: {
+      const double x = std::min(g, limit);
+      return x / (1.0 + std::exp(-ir::kSwiGluOaiAlpha * x)) * (std::clamp(u, -limit, limit) + 1.0);
+    }
     case ir::GluKind::kSwiGlu:
       break;
   }

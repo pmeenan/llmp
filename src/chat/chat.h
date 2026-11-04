@@ -349,8 +349,9 @@ class ChatTemplate {
   // The native renderer's name, or "interpreted".
   std::string_view name() const;
   // End-of-turn token texts: the native renderer's; for an interpreted
-  // template, the control token it places after an assistant message (the
-  // tokenizer's EOS is added where the model registers).
+  // template, those pinned to its hash (harmony's, template.cc), else the
+  // control token it places after an assistant message (the tokenizer's
+  // EOS is added where the model registers).
   const std::vector<std::string>& stop() const { return stop_; }
   // Generated-output grammar only when verified with this native template.
   // An interpreted template can render tools without having a known grammar.

@@ -201,6 +201,11 @@ struct WeightRole {
   // table). Its lookup's indices are a step input the engine computes.
   bool rows_on_demand = false;
   DerivedValue derived{};
+  // A small per-channel parameter (a bias, sinks, rotary frequencies) that
+  // the importer may widen to F32 when stored in an encoding the role does
+  // not declare (import/parameter_folds.h WidenUndeclaredParameters). Bulk
+  // weights and kernels never carry it, whatever their encodings.
+  bool small_parameter = false;
   // A stored ordering convention governing every encoded part of this role.
   std::string_view ordering_fold{};
   ImportTransform import_transform{};

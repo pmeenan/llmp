@@ -833,12 +833,60 @@ std::expected<void, KernelFailure> CheckTopK(const ggml_tensor* node) {
   return {};
 }
 
+namespace {
+// The clamped split GLUs' shared contract (swiglu_clamp and swiglu_oai:
+// unary.cu's split kernels index both alike).
+std::expected<void, KernelFailure> CheckClampedGlu(const ggml_tensor* node, ggml_glu_op op);
+}  // namespace
+
 std::expected<void, KernelFailure> CheckSwiGluClamp(const ggml_tensor* node) {
+  return CheckClampedGlu(node, GGML_GLU_OP_SWIGLU_CLAMP);
+}
+// ggml_swiglu_oai (unary.cu swiglu_oai_kernel): min(gate, limit) ·
+// sigmoid(alpha · min(gate, limit)) · (clamp(up, -limit, limit) + 1).
+std::expected<void, KernelFailure> CheckSwiGluOai(const ggml_tensor* node) {
+  if (node != nullptr && node->op == GGML_OP_GLU &&
+      ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU_OAI) {
+    float alpha = 0.0f, limit = 0.0f;
+    std::memcpy(&alpha, node->op_params + 2, sizeof(float));
+    std::memcpy(&limit, node->op_params + 3, sizeof(float));
+    if (!std::isfinite(alpha) || !(limit > 0.0f) || !std::isfinite(limit) ||
+        node->op_params[1] != 0)
+      return Rejected("swiglu_oai with finite alpha, a positive limit, not swapped");
+  }
+  return CheckClampedGlu(node, GGML_GLU_OP_SWIGLU_OAI);
+}
+
+std::expected<void, KernelFailure> CheckAddId(const ggml_tensor* node) {
+  if (node == nullptr || node->op != GGML_OP_ADD_ID) return Rejected("not an add_id node");
+  const ggml_tensor* a = node->src[0];
+  const ggml_tensor* b = node->src[1];
+  const ggml_tensor* ids = node->src[2];
+  if (a == nullptr || b == nullptr || ids == nullptr || !IsF32(node) || !IsF32(a) || !IsF32(b) ||
+      ids->type != GGML_TYPE_I32 || !Bound(node) || !Bound(a) || !Bound(b) || !Bound(ids) ||
+      !AllSane({node, a, b, ids}) || AnyEmpty({node, a, b, ids}) || !AllCurrent({node, a, b, ids}))
+    return Rejected("add_id over bound F32 a and b and I32 ids, into F32");
+  if (!ggml_are_same_shape(node, a) || node->ne[3] != 1 || b->ne[0] != a->ne[0] || b->ne[2] != 1 ||
+      b->ne[3] != 1 || ids->ne[0] != a->ne[1] || ids->ne[1] != a->ne[2] || ids->ne[2] != 1 ||
+      ids->ne[3] != 1)
+    return Rejected("add_id's a [n, U, T], b [n, E] and ids [U, T]");
+  if (a->nb[0] != sizeof(float) || b->nb[0] != sizeof(float) || ids->nb[0] != sizeof(int32_t) ||
+      !Packed(node) || !Aligned(node, 4) || !Aligned(a, 4) || !Aligned(b, 4) || !Aligned(ids, 4))
+    return Rejected("add_id reads element-strided rows and writes a packed result");
+  if (std::cmp_greater(node->ne[1], kInt32Max) || node->ne[2] > 65535)
+    return Rejected("add_id's grid: U on x, T at most 65,535 on y");
+  if (!Disjoint(node, a, false) || !Disjoint(node, b, false) || !Disjoint(node, ids, false))
+    return Rejected("add_id's result apart from its sources");
+  return {};
+}
+
+namespace {
+std::expected<void, KernelFailure> CheckClampedGlu(const ggml_tensor* node, ggml_glu_op op) {
   if (node == nullptr || node->op != GGML_OP_GLU || !Bound(node) || !Bound(node->src[0])) {
     return Rejected("not a bound GLU node");
   }
-  if (ggml_get_glu_op(node) != GGML_GLU_OP_SWIGLU_CLAMP) {
-    return Rejected("not a clamped SwiGLU");
+  if (ggml_get_glu_op(node) != op) {
+    return Rejected("not this clamped SwiGLU");
   }
   const ggml_tensor* gate = node->src[0];
   const ggml_tensor* up = node->src[1];
@@ -876,6 +924,7 @@ std::expected<void, KernelFailure> CheckSwiGluClamp(const ggml_tensor* node) {
   }
   return {};
 }
+}  // namespace
 
 std::expected<void, KernelFailure> CheckRopeExt(const ggml_tensor* node) {
   if (node == nullptr || (node->op != GGML_OP_ROPE && node->op != GGML_OP_ROPE_BACK) ||
@@ -912,6 +961,12 @@ std::expected<void, KernelFailure> CheckRopeExt(const ggml_tensor* node) {
                              beta_fast <= beta_slow || (ext_factor > 0.0f && freq_base == 1.0f))) {
     return Rejected(
         "RoPE frequency scaling requires positive original context and beta_fast > beta_slow > 0");
+  }
+  // Word 12 of a one-dimensional mode: YaRN over an unrounded correction
+  // range (lower.cc), which only the owned launcher computes.
+  if (!multi && node->op_params[12] != 0 &&
+      (node->op_params[12] != 1 || !(ext_factor > 0.0F) || node->op_params[11] != 0)) {
+    return Rejected("an unrounded YaRN range needs YaRN and the full rotation");
   }
   if (!multi && node->op_params[11] != 0) {
     const auto active = static_cast<std::int64_t>(node->op_params[11]) - 1;
@@ -1526,15 +1581,26 @@ std::expected<void, KernelFailure> CheckDsv4HcaTokentile(const ggml_tensor* node
 
 std::expected<void, KernelFailure> CheckFlashAttnMmaCommon(const ggml_tensor* node) {
   if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || !Bound(node) ||
-      !Bound(node->src[0]) || !Bound(node->src[1]) || !Bound(node->src[2]) ||
-      node->src[4] != nullptr) {
-    return Rejected("not a bound flash_attn_ext node without sinks");
+      !Bound(node->src[0]) || !Bound(node->src[1]) || !Bound(node->src[2])) {
+    return Rejected("not a bound flash_attn_ext node");
   }
   const ggml_tensor* q = node->src[0];
   const ggml_tensor* k = node->src[1];
   const ggml_tensor* v = node->src[2];
-  if (!IsF32(q) || !IsF32(node) || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) {
-    return Rejected("F32 Q, F16 K and V, into F32");
+  const ggml_tensor* sinks = node->src[4];
+  if (!IsF32(q) || !IsF32(node) || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
+      (sinks != nullptr && (!Bound(sinks) || !IsF32(sinks)))) {
+    return Rejected("F32 Q, F16 K and V, optional F32 sinks, into F32");
+  }
+  // Sinks: one F32 a query head; the kernel reads each group's from its
+  // first head (sinks_f[jc % ncols2], RE-030), bounded only for a whole
+  // multiple of 8 query heads per KV head.
+  if (sinks != nullptr &&
+      (k->ne[2] <= 0 || (q->ne[2] / k->ne[2]) % 8 != 0 || sinks->ne[0] != q->ne[2] ||
+       ggml_nelements(sinks) != q->ne[2] || sinks->nb[0] != sizeof(float) ||
+       !Aligned(sinks, sizeof(float)) || !AllSane({sinks}) || !AllCurrent({sinks}) ||
+       !Disjoint(node, sinks, false))) {
+    return Rejected("sinks: one current F32 a query head, 8k query heads per KV head");
   }
   if (!std::isfinite(ParamF32(node, 0)) || ParamF32(node, 0) <= 0 || ParamF32(node, 1) != 0.0f ||
       ParamF32(node, 2) != 0.0f || node->op_params[4] != 0) {

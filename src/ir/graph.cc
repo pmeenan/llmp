@@ -339,7 +339,7 @@ base::Sha256Digest Graph::Digest() const {
 
 base::Sha256Digest Graph::ComputeDigest() const {
   Hasher h;
-  h.Bytes(std::as_bytes(std::span(std::string_view("llmp.ir.graph.v3"))));
+  h.Bytes(std::as_bytes(std::span(std::string_view("llmp.ir.graph.v4"))));
   h.U32(kOpSetVersion);
 
   const std::size_t leaf_count = static_cast<std::size_t>(

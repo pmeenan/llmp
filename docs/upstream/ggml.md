@@ -113,6 +113,31 @@ products retain their separate MMVQ/MMQ routes. No upstream change is proposed.
   an ambiguous legacy 27B export without it refuses with missing semantics.
   This does not add Python conversion to native import or serving.
 
+## gpt-oss YaRN correction range: `truncate: false` dropped and rounded
+
+- **Status:** open; inspected at the pinned release, not reported upstream.
+- **Pin:** `d81235049384534c167caea52b85a694f6103d14`: `convert_hf_to_gguf.py`
+  writes gpt-oss's `rope.scaling.{type,factor,original_context_length,
+  yarn_beta_fast,yarn_beta_slow}` but no truncation key;
+  `ggml/src/ggml.c` `ggml_rope_yarn_corr_dims` floors and ceils the
+  correction range for every model; `src/models/openai-moe.cpp` passes
+  the betas straight to `ggml_rope_ext`.
+- **Problem:** every `openai/gpt-oss-*` `config.json` states
+  `rope_scaling.truncate: false` (OpenAI's reference implementation and
+  transformers' `_compute_yarn_parameters` keep the range unrounded). For
+  head dim 64, base 150000, factor 32, original context 4096 and betas
+  32/1, the range is 8.09 to 17.40 unrounded and 8 to 18 rounded: 9 of
+  the 32 rotary pairs (9 to 17) get another frequency, by 0.3% to 43%
+  (transformers' own `inv_freq` for both,
+  [golden](../experiments/m35-gpt-oss-120b/golden/gpt_oss_yarn_golden.json)).
+- **Suggested fix:** have the converter write the truncation flag (a
+  `rope.scaling.yarn_truncate` key), and `ggml_rope_ext` take it (or the
+  two correction dims directly), the default staying rounded.
+- **Llmpalooza route:** `RopeParams::yarn_unrounded` (src/ir/op.h), set by
+  the gpt-oss mapping from `rope_scaling.truncate`, or gpt-oss's own
+  definition (unrounded) where a GGUF does not say; GGML's rope carries it
+  in op word 12 to the owned launcher (`rope_scaled.cuh`).
+
 ## MMA head 192 configuration (RE-060)
 
 - **Pin:** `d81235049384534c167caea52b85a694f6103d14`,

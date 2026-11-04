@@ -88,9 +88,12 @@ bool ToolSampling::Identity() const {
   return !constrained() && !trigger_.waiting && !trigger_.choice && lexical_.CanStop();
 }
 bool ToolSampling::Preserves(std::int32_t token) const {
-  if (token < 0 || std::cmp_greater_equal(token, context_->tokenizer->size())) return false;
-  const auto text = context_->tokenizer->Text(token);
-  const auto& f = context_->format;
+  return Preserves(context_->format, *context_->tokenizer, token);
+}
+bool ToolSampling::Preserves(const ToolCallFormat& f, const tokenizer::Tokenizer& tokenizer,
+                             std::int32_t token) {
+  if (token < 0 || std::cmp_greater_equal(token, tokenizer.size())) return false;
+  const auto text = tokenizer.Text(token);
   for (const auto* marker :
        {&f.call_begin, &f.call_end, &f.block_begin, &f.block_end, &f.name_end, &f.reasoning_end,
         &f.reasoning_begin, &f.quote, &f.parameter_begin, &f.parameter_end})
@@ -100,6 +103,8 @@ bool ToolSampling::Preserves(std::int32_t token) const {
   for (const auto& marker : f.name_end_aliases)
     if (!text.empty() && marker.find(text) != std::string::npos) return true;
   for (const auto& marker : f.call_end_aliases)
+    if (!text.empty() && marker.find(text) != std::string::npos) return true;
+  for (const auto& marker : f.silent_headers)
     if (!text.empty() && marker.find(text) != std::string::npos) return true;
   for (const auto& header : f.parameter_aliases)
     if (!text.empty() && (header.begin.find(text) != std::string::npos ||

@@ -419,6 +419,15 @@ std::expected<void, VerifyError> CheckRope(const Ctx& c, const RopeParams& p, st
   if (!p.llama3 && p.ext_factor < 0.0F) {
     return Fail(GraphError::kParams, c, "a negative YaRN extension needs Llama 3 RoPE");
   }
+  if (p.reserved != std::array<std::uint8_t, 3>{}) {
+    return Fail(GraphError::kParams, c, "a rotation's reserved bytes are not zero");
+  }
+  if (p.yarn_unrounded && (!(p.ext_factor > 0.0F) || p.llama3 || p.table ||
+                           (p.mode != RopeMode::kNormal && p.mode != RopeMode::kNeox))) {
+    return Fail(GraphError::kParams, c,
+                "an unrounded YaRN correction range needs YaRN (ext_factor > 0) on a "
+                "one-dimensional NORMAL or NEOX rotation over positions");
+  }
   if (p.rotated_dims != UINT32_MAX && (p.rotated_dims > p.dims || p.rotated_dims % 2 != 0 ||
                                        p.table || multi || p.llama3 || p.ext_factor != 0.0F)) {
     return Fail(GraphError::kParams, c,
@@ -976,9 +985,10 @@ Out InferGlu(const Ctx& c) {
   const auto p = c.params<GluParams>();
   LLMP_TRY(Bool(c, 1));
   LLMP_TRY(Zero(c, 2, 2));
-  if (static_cast<std::uint8_t>(p.kind) > static_cast<std::uint8_t>(GluKind::kSwiGluClamp) ||
-      !Finite(p.limit) || (p.kind == GluKind::kSwiGluClamp) != (p.limit > 0.0f)) {
-    return Fail(GraphError::kParams, c, "a known kind; a limit above zero for the clamp only");
+  const bool clamped = p.kind == GluKind::kSwiGluClamp || p.kind == GluKind::kSwiGluOai;
+  if (static_cast<std::uint8_t>(p.kind) > static_cast<std::uint8_t>(GluKind::kSwiGluOai) ||
+      !Finite(p.limit) || clamped != (p.limit > 0.0f)) {
+    return Fail(GraphError::kParams, c, "a known kind; a limit above zero for the clamps only");
   }
   const TensorDesc& g = *c.src(0);
   if (const TensorDesc* u = c.src(1); u != nullptr) {

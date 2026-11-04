@@ -732,7 +732,9 @@ places after an assistant message's content (rendering a two-message
 probe), and the tokenizer's EOS. That is a heuristic for one-channel
 formats: a format whose turns end in more than one way, or that also
 closes channels inside a turn (harmony's `<|call|>`, `<|return|>` and
-`<|end|>`), needs its family's own stop rules before it serves.
+`<|end|>`), needs its family's own stop rules before it serves; those are
+pinned to the template's hash (`chat/template.cc` `kPinnedStops`: gpt-oss's
+harmony template stops at `<|return|>`, `<|call|>` and `<|endoftext|>`).
 
 ### The template interpreter
 

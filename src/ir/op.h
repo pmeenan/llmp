@@ -144,7 +144,9 @@
 //       s^e, t = (float) p · f, then t / freq[i], then x = scale · t;
 //       with YaRN (ext_factor != 0) r = (1 - clamp((i - lo) / max(
 //       0.001, hi - lo), 0, 1)) · ext_factor over ggml_rope_yarn_corr_dims'
-//       float lo and hi, x = x · (1 - r) + t · r and the magnitude m =
+//       float lo and hi (with yarn_unrounded, the same lo and hi before
+//       its floor and ceil: max(0, lo), min(dims - 1, hi), as HF's
+//       truncate = false), x = x · (1 - r) + t · r and the magnitude m =
 //       attn_factor · (1 + 0.1 · logf(1 / scale)), else m = attn_factor.
 //       The rotation is then exact: cos(x) · m and sin(x) · m (negated sin
 //       when inverse) over the F32 x. At long context the F32 angle is the
@@ -167,6 +169,8 @@
 //   kGlu   (gate, up?): GluParams: act(gate) · up; with no up, gate's rows
 //       hold gate then up as halves (up first when swapped). kSwiGluClamp:
 //       silu(min(gate, limit)) · clamp(up, -limit, limit) (ggml_swiglu_clamp).
+//       kSwiGluOai: x · sigmoid(kSwiGluOaiAlpha · x) · (clamp(up, -limit,
+//       limit) + 1) with x = min(gate, limit) (gpt-oss's, ggml_swiglu_oai).
 //   kSoftcap (x): SoftcapParams: cap · tanh(x / cap).
 // Reductions and selection (over each row; ties to the lower index; NaN
 // below every number):
@@ -343,7 +347,8 @@ std::string OpKeyName(OpKey key);
 
 // ---------------------------------------------------------------- parameters
 
-inline constexpr std::size_t kMaxParamBytes = 68;
+// The largest parameter block: BlockPoolParams (8 + RopeParams).
+inline constexpr std::size_t kMaxParamBytes = 72;
 
 enum class QueryRounding : std::uint8_t { kF16 };
 struct RoundedIndexScoreParams {
@@ -379,9 +384,14 @@ enum class RopeMode : std::uint8_t {
 // inverse (ggml_rope_ext_back).
 struct RopeParams {
   RopeMode mode = RopeMode::kNormal;
-  bool inverse = false;      // rotate by -theta
-  bool table = false;        // pos is an F32 cos/sin table, not positions
-  bool llama3 = false;       // Llama 3 smooth frequency scaling
+  bool inverse = false;  // rotate by -theta
+  bool table = false;    // pos is an F32 cos/sin table, not positions
+  bool llama3 = false;   // Llama 3 smooth frequency scaling
+  // YaRN's correction range unrounded (HF's rope_scaling.truncate false,
+  // OpenAI's gpt-oss reference): lo and hi as computed, not floored and
+  // ceiled as ggml_rope_yarn_corr_dims rounds them. Needs ext_factor > 0.
+  bool yarn_unrounded = false;
+  std::array<std::uint8_t, 3> reserved{};
   std::uint32_t dims = 0;    // rotated values a head
   std::uint32_t offset = 0;  // the first rotated value (GGML's n_offs)
   std::uint32_t original_context = 0;
@@ -480,12 +490,14 @@ struct UnaryParams {
 
 // kGeGluErf is GGML's GEGLU_ERF; kGeGluTanh is GGML's GEGLU (ggml_geglu_split,
 // every Gemma FFN). The typed GluParams distinguish the arithmetic.
-enum class GluKind : std::uint8_t { kSwiGlu, kGeGluErf, kGeGluTanh, kSwiGluClamp };
+enum class GluKind : std::uint8_t { kSwiGlu, kGeGluErf, kGeGluTanh, kSwiGluClamp, kSwiGluOai };
+// kSwiGluOai's sigmoid gain (OpenAI's gpt-oss, ggml_swiglu_oai's alpha).
+inline constexpr float kSwiGluOaiAlpha = 1.702f;
 struct GluParams {
   GluKind kind = GluKind::kSwiGlu;
   bool swapped = false;  // a single source's halves: up, then gate
   std::array<std::uint8_t, 2> reserved{};
-  float limit = 0.0f;  // kSwiGluClamp's
+  float limit = 0.0f;  // kSwiGluClamp's and kSwiGluOai's
 };
 
 struct ScaleParams {
@@ -809,7 +821,7 @@ static_assert(sizeof(SinkhornPreParams) == 16 && sizeof(SpatialNormParams) == 12
               sizeof(QkAttentionParams) == 8 && sizeof(SplitModulateParams) == 8);
 
 // No implicit padding: each struct's size is the sum of its fields'.
-static_assert(sizeof(RopeParams) == 4 + (4 * 4) + (6 * 4) + 16);
+static_assert(sizeof(RopeParams) == 4 + 4 + (4 * 4) + (6 * 4) + 16);
 static_assert(sizeof(MaskParams) == 4 + 4 + 4);
 static_assert(sizeof(ProductParams) == 8);
 static_assert(sizeof(AttnParams) == (4 * 4) + 4 + 4);

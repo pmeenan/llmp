@@ -1559,6 +1559,18 @@ class Grammar {
         }
       }
     }
+    // Marker 5: a silent header, consumed as structure outside reasoning.
+    if (!s.reasoning_active && !s.in_block) {
+      for (const auto& header : format_.silent_headers) {
+        if (header.empty()) continue;
+        const std::size_t at = rest.find(header);
+        if (at < found || (at != std::string::npos && at == found && header.size() > found_len)) {
+          found = at;
+          marker = 5;
+          found_len = header.size();
+        }
+      }
+    }
     if (found == std::string::npos) {
       std::size_t held = 0;
       // The reasoning opener counts only at the output's start, which waited
@@ -1573,6 +1585,14 @@ class Grammar {
         if (allow_call_opener) {
           for (const auto& alias : format_.call_begin_aliases) {
             const std::string_view token = alias;
+            for (std::size_t n = 1; n < token.size() && n <= rest.size(); ++n)
+              if (rest.substr(rest.size() - n).starts_with(token.substr(0, n)))
+                held = std::max(held, n);
+          }
+        }
+        if (!s.reasoning_active && !s.in_block) {
+          for (const auto& header : format_.silent_headers) {
+            const std::string_view token = header;
             for (std::size_t n = 1; n < token.size() && n <= rest.size(); ++n)
               if (rest.substr(rest.size() - n).starts_with(token.substr(0, n)))
                 held = std::max(held, n);
@@ -1605,6 +1625,8 @@ class Grammar {
     }
     s.start += found + found_len;
     switch (marker) {
+      case 5:
+        return Next::kAgain;  // structure: no event, no answer text
       case 3:
         s.reasoning_active = false;
         s.reasoning_ended = true;
@@ -1707,6 +1729,11 @@ std::optional<std::size_t> ToolOutputBytes(const ToolCallFormat& format, std::si
     if (!add_string(alias.begin) || !add_string(alias.name_end)) return {};
   for (const auto& marker : format.continued_route_stops)
     if (!add_string(marker)) return {};
+  for (const auto& header : format.silent_headers)
+    if (!add_string(header)) return {};
+  if (__builtin_mul_overflow(format.silent_headers.size(), sizeof(std::string), &entries) ||
+      __builtin_add_overflow(total, entries, &total))
+    return {};
   return total;
 }
 std::optional<std::size_t> ToolRequestBytes(std::span<const ToolDefinition> definitions) {
@@ -2002,7 +2029,9 @@ const ToolCallFormat& HarmonyToolCalls() {
                            "<|channel|>commentary<|constrain|>json<|message|>{",
                            "<|constrain|>json<|message|>{", " <|constrain|>json<|message|>{",
                            " json<|message|>{", "<|message|>{"},
-      .continued_route_stops = {"<|call|>", "<|end|>"}};
+      .continued_route_stops = {"<|call|>", "<|end|>"},
+      .silent_headers = {"<|start|>assistant", "<|channel|>final<|message|>"},
+      .channel_reasoning = true};
   return format;
 }
 const ToolCallFormat& AtemToolCalls() {
@@ -2035,6 +2064,13 @@ const ToolCallFormat& KimiToolCalls() {
                                      .strip_call_index = true};
   return format;
 }
+const ToolCallFormat* NoToolsReasoningFormat(const ToolCallFormat* format) {
+  return format != nullptr && format->channel_reasoning && !format->reasoning_begin.empty() &&
+                 !format->reasoning_end.empty()
+             ? format
+             : nullptr;
+}
+
 const ToolCallFormat* ToolCallsForTemplate(std::string_view sha256) {
   // Bare JSON envelope (`name` + `parameters`):
   // - e10ca381...: nvidia/Llama-3.3-70B-Instruct-NVFP4@f792b707 (tokenizer_config.json)
@@ -2329,6 +2365,7 @@ ToolInterpreter::ToolInterpreter(ToolCallFormat format, ToolRequest request, j::
   for (const auto& alias : format_.call_begin_aliases) attend(alias);
   for (const auto& alias : format_.name_end_aliases) attend(alias);
   for (const auto& alias : format_.call_end_aliases) attend(alias);
+  for (const auto& header : format_.silent_headers) attend(header);
   for (const auto& header : format_.parameter_aliases) {
     attend(header.begin);
     attend(header.name_end);

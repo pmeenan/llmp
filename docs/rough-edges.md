@@ -28,6 +28,18 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-066: Two `mise run test` jobs in one build directory leave stale objects  (2026-11-04, status: worked-around)
+Environment: `spark-b`, spark-native preset, Ninja through `mise run build`/`test`, two
+`spark-job` jobs (one `--shared`, one `--gpu`) started together on the same worktree (slice F4).
+Observed: each test job runs its own incremental build first; when both build at once, Ninja's
+dependency log (`.ninja_deps`) loses entries, and after the next header change (a merge of main)
+objects that include it were not rebuilt: `mapping.h` changed, `mappings/dense.cc.o` kept its old
+layout, and the shared CPU set showed 64 failures, nonsense limits ("too many source dialects")
+and segfaults. Expected: a dirty header rebuilds its dependents. Impact: wrong binaries that link
+and run. Workaround: one build job per directory, then the test jobs (which then build nothing);
+after a suspected overlap, move `.ninja_deps` aside and rebuild (a full spark-native rebuild fits
+one 590 s job).
+
 ## RE-065: NVCC deduced dispatcher returns instantiate host wrappers too early  (2026-10-30, status: worked-around)
 
 On spark-b, SDK `aarch64-8486b6bf58a61039`, NVCC 13.4.92 with Clang

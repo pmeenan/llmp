@@ -16,7 +16,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
-data="$HOME/.local/share/llmp/m35-f1"
+data="${LLMP_QG_DATA:-$HOME/.local/share/llmp/m35-f1}"  # LLMP_QG_*: run.sh
 engine="${1:?engine}" out="${2:?OUT}"
 shift 2
 LLMP_MEM_BEFORE_KB=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
@@ -26,21 +26,21 @@ if [[ "$engine" == native ]]; then
   mkdir -p "$(dirname "$out")"
   python3 "$here/native.py" serve --runtime "$repo/build/spark-native/src/runtime/llmp-runtime" \
     --store "$data/store" --artifact "$artifact" --out "$out" --slots "$slots" \
-    --context "$context" --chunk "${F1_CHUNK:-4096}" -- \
+    --context "$context" --chunk "${F1_CHUNK:-4096}" --alias "${LLMP_QG_ALIAS:-qwen27}" -- \
     bash -c 'exec python3 "$0" "$@" --api llmp --base "$LLMP_BASE"' "$here/bench.py" "$@" \
-    --out "$out/bench.json"
+    --model "${LLMP_QG_ALIAS:-qwen27}" --out "$out/bench.json"
   exit
 fi
 [[ "$engine" == llama ]] || exit 2
 slots="$1" context="$2"; shift 2; [[ "$1" == -- ]] && shift
 port=18928
-"$here/run.sh" server "$out" "$port" -m /model/Qwen3.8-27B-Q4_K_M.gguf -ngl 999 -fa on \
+"$here/run.sh" server "$out" "$port" -m "/model/${LLMP_QG_MODEL_FILE:-Qwen3.8-27B-Q4_K_M.gguf}" -ngl 999 -fa on \
   -ctk f16 -ctv f16 -c "$context" -np "$slots" &
 server=$!
-trap 'sudo -n docker rm -f "llmp-f1-$(basename "$out")" > /dev/null 2>&1 || true; wait $server || true' EXIT
+trap 'sudo -n docker rm -f "${LLMP_QG_PREFIX:-llmp-f1}-$(basename "$out")" > /dev/null 2>&1 || true; wait $server || true' EXIT
 for _ in $(seq 600); do
   curl -sf "http://127.0.0.1:$port/health" > /dev/null && break
   kill -0 $server 2> /dev/null || { echo "server exited" >&2; exit 1; }
   sleep 1
 done
-python3 "$here/bench.py" "$@" --api llama --base "http://127.0.0.1:$port" --out "$out/bench.json"
+python3 "$here/bench.py" "$@" --model "${LLMP_QG_ALIAS:-qwen27}" --api llama --base "http://127.0.0.1:$port" --out "$out/bench.json"

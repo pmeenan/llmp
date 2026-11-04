@@ -1725,3 +1725,63 @@ this record: `docs/experiments/fusion-ranks/READY-MATRIX-RESULTS.md` (86 KB) and
 the other U6 reports repeat registration hashes and review wording and could be
 reduced to their tables; patch 0010 of GGML can be narrowed to the one dispatch
 split `benchmarks/vecq_upstream.cu` uses.
+
+## F4: gpt-oss-120b MXFP4 GGUF through the Q-gate (2026-11-04)
+
+[Report](experiments/m35-gpt-oss-120b/README.md). The 0c review's P1 is fixed
+by building, not refusing: `RopeParams::yarn_unrounded` (IR, reference
+executor, component reference, GGML lowering word 12, the owned launcher)
+and the gpt-oss mapping reading `rope_scaling.truncate` (gpt-oss's
+unrounded range where a GGUF does not say) with YaRN from
+`rope.scaling.type`. Head-64 flash attention and `soft_max` take sinks;
+harmony's stops are pinned to its template. The first governing run failed
+its depth mean |ΔNLL| bound and exposed a query/key rotation mismatch
+between the fast-math and precise copies of the launcher, fixed by one
+precise unit; the rerun passes both phases' pre-registered (loose) bounds.
+Failures recorded: C4/C12 decode, the concurrency greedy rule, 131K prefill
+speed. vLLM (unrounded) on the original safetensors agrees with the served
+artifact (depth PPL 90.8 against 88.8) better than llama.cpp (rounded) does.
+
+*Second round (review F4.md, interim).* The fail-to-pass flip is within
+native's own prefill-chunk jitter (depth mean 0.512–0.587 against the 0.563
+bound across chunk sizes), so it does not show the rotation fix caused the
+pass; the fix itself stands on its test. vLLM's self-variance sets tight
+bounds (`bounds-vllm-*.json`, prereg-vllm.json); the GGUF re-gate against
+vLLM fails both phases (Q8_0 attention/head weights, and scores that move
+as much between two native binaries), and the pre-registered same-weights
+run could not happen: the safetensors artifact imports (after a writer
+invariant fix) but refuses to serve on BF16 biases. vLLM rounded confirms
+the unrounded default. Contamination ruled out (orders, same prompt,
+teacher-forced solo vs batched bit-equal); batched parting is batch-shape
+numerics (I2). The head-64 attention tile now groups 8 query heads
+(131K: 238 s → 96.5 s, faster than llama.cpp's 145 s; prefill +58–60%), and
+`swiglu_oai` is one GLU node; C12 passes by the median of three, **C4 decode
+fails (−12.4%)**, expert bias adds not fused. Harmony's `analysis` channel
+is `reasoning_content`. Approval at 2 slots. Governing `final` run, swap and
+tests on the merged tree in the report.
+
+*Third round.* The BF16 safetensors artifact serves (attention biases and
+sinks in an encoding their role does not declare are taken as F32 by role,
+`F32Parameters::Declared`); its pre-registered same-weights re-gate against
+vLLM passes mean |ΔNLL| and hard mismatches and fails PPL (+4.5%/+5.1%);
+its speed against vLLM fails (prefill −61% to −65%, the MXFP4 experts on
+the decode kernels; an import relayout is owed). The C4 nsys pair found
+the expert-bias chains (fused as `fused.add_id`, GGML's `add_id`), owner
+attention without sinks (+2.2 ms, owed) and host turnaround (+2–3 ms). On
+the final runtime, medians of three: C2 −8.8%, C4 −7.9%, C8 −10.6%
+(failed), C12 −4.2%; approval at 4 slots; 131K in 89.1 s; the governing run
+unchanged to the digit. RE-066 (concurrent builds in one directory).
+
+*Fourth round (review round 2).* An exact FP32 forward through
+transformers' own gpt-oss modules is committed (`tools/reference/gpt_oss_forward.py`);
+the image's TF32 override is cleared (the review's forward and the first
+run were TF32). The safetensors artifact passes the pre-registered
+same-weights gate against it in both phases; vLLM is −4.4% to −4.8% from it;
+the GGUF's Q8_0 weights alone move it −17.4%. BF16 biases and sinks widen at
+import (`WidenUndeclaredParameters`), not per step; the no-tools reasoning
+branch is harmony's alone; a group-8 tile test. At 8 slots the expert
+kernel matches upstream's MMVQ choice. Medians of five: C4 −8.2%, C8 −5.2%,
+C12 −11.5% (failed). Approval at 12 slots: under D-102 no count cap
+from a speed cell; the C12 decode and greedy failures are accepted by the
+orchestrator (2026-11-04). Widening keys on `WeightRole::small_parameter`.
+Owed items in BACKLOG.

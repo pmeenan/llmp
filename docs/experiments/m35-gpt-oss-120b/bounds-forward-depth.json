@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F4 same-weights gate against the exact FP32 forward (tools/reference/gpt_oss_forward.py), phase depth, by prereg-forward.json's rule from the forward's own bf16 and q8 variants against its fp32 variant, written before native is scored under it: bf16 hard 379, mean |dNLL| 0.19895, PPL -3.7712%; q8 hard 283, mean |dNLL| 0.16833, PPL +2.0457%",
+ "bounds": {
+  "expected_targets": 9215,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 1137,
+  "max_abs_ppl_delta_pct": 7.5424,
+  "max_mean_abs_nll_diff": 0.249
+ }
+}

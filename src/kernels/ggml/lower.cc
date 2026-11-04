@@ -306,6 +306,7 @@ std::optional<VecQGlu> VecQGluKind(ir::GluKind kind) {
     case ir::GluKind::kGeGluTanh:
       return VecQGlu::kGeGlu;
     case ir::GluKind::kGeGluErf:
+    case ir::GluKind::kSwiGluOai:
       return std::nullopt;
   }
   return std::nullopt;
@@ -1883,6 +1884,8 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
           return ggml_swiglu_split(c_, s[0], s[1]);
         case ir::GluKind::kSwiGluClamp:
           return ggml_swiglu_clamp(c_, s[0], s[1], p.limit);
+        case ir::GluKind::kSwiGluOai:
+          return ggml_swiglu_oai(c_, s[0], s[1], ir::kSwiGluOaiAlpha, p.limit);
         case ir::GluKind::kGeGluErf:
           return ggml_glu_split(c_, s[0], s[1], GGML_GLU_OP_GEGLU_ERF);
       }
@@ -1928,6 +1931,10 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
       // zero keeps upstream's full rotation and one represents identity.
       if (p.rotated_dims != UINT32_MAX)
         result->op_params[11] = static_cast<int>(p.rotated_dims) + 1;
+      // Word 12, likewise unused by the one-dimensional modes: 1 when
+      // YaRN's correction range is unrounded (the owned launcher's,
+      // rope_scaled.cuh; upstream's rounds it).
+      if (p.yarn_unrounded) result->op_params[12] = 1;
       return result;
     }
     case Op::kCacheStore:
@@ -1954,8 +1961,9 @@ std::expected<ggml_tensor*, KernelFailure> Lowering::Make(const ir::Graph& graph
       return Mask(graph, n, resolve);
     case Op::kSoftMax: {
       const auto p = n.Params<ir::SoftMaxParams>();
-      if (s[2] != nullptr) return Refused("a softmax with sinks");
-      return ggml_soft_max_ext(c_, s[0], s[1], p.scale, p.max_bias);
+      ggml_tensor* t = ggml_soft_max_ext(c_, s[0], s[1], p.scale, p.max_bias);
+      if (s[2] != nullptr) ggml_soft_max_add_sinks(t, s[2]);
+      return t;
     }
     case Op::kSumRows:
       return ggml_sum_rows(c_, s[0]);
@@ -4282,6 +4290,8 @@ bool Lowering::Direct(NodeId id) const {
       return true;
     case FusedKind::kDupUpAdd:
       return Selected(id) == kDupUpAddName;
+    case FusedKind::kAddId:
+      return Selected(id) == "ggml.add_id";
     case FusedKind::kLstm:
       return Selected(id) == kLstmName;
     case FusedKind::kRmsNormMulRope:
@@ -5423,6 +5433,12 @@ std::expected<void, KernelFailure> Lowering::MakeDirect(NodeId id, const ir::Nod
       set(1, modulated);
       return {};
     }
+    case FusedKind::kAddId: {
+      ggml_tensor* t = ggml_add_id(c_, src(0), src(1), src(2));
+      Node(t, id);
+      set(0, t);
+      return {};
+    }
     case FusedKind::kDupUpAdd: {
       const auto p = n.Params<ir::DupUpParams>();
       ggml_tensor* t = DupUpAdd(c_, src(0), src(1), p.factor_t);
@@ -6053,6 +6069,10 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
       if (n.key == ir::Fused(FusedKind::kNormGate)) {
         if (&graph == &g_) return true;
         return planned_implementation(graph, n) == kGdnNormGateName;
+      }
+      if (n.key == ir::Fused(FusedKind::kAddId)) {
+        if (&graph == &g_) return true;
+        return planned_implementation(graph, n) == "ggml.add_id";
       }
       if (n.key == ir::Fused(FusedKind::kRmsNormMulRope))
         return planned_implementation(graph, n) == kGemmaNormRopeName;

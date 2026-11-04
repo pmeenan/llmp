@@ -111,6 +111,8 @@ constexpr auto kDenseHfKeys = Concat(
                         "rope.scaling.original_context_length"},
                KeyAlias{"rope_scaling.beta_fast", "rope.scaling.yarn_beta_fast"},
                KeyAlias{"rope_scaling.beta_slow", "rope.scaling.yarn_beta_slow"},
+               KeyAlias{"rope_scaling.truncate", "rope.scaling.truncate"},
+               KeyAlias{"rope_parameters.truncate", "rope.scaling.truncate"},
                KeyAlias{"rope_scaling.low_freq_factor", "rope.scaling.low_freq_factor"},
                KeyAlias{"rope_scaling.high_freq_factor", "rope.scaling.high_freq_factor"},
                keys::kRopeParametersTheta, keys::kRopeParametersType,
@@ -185,7 +187,8 @@ constexpr std::array<std::string_view, 3> kDenseHfNulls{"rope_scaling", "rope_pa
 // in the attention component's heuristic, linear in llama.cpp's reading of a
 // GGUF, ignored by transformers' default; refused); yarn and llama3 select
 // their component flags and read the factor, original context and their own
-// shape keys; linear is a frequency scale of 1 / factor, never YaRN. Any
+// shape keys (YaRN's truncate: false, the unrounded correction range, is
+// honored, never rounded); linear is a frequency scale of 1 / factor, never YaRN. Any
 // other type (dynamic, longrope, ...) is refused by the flags' string match,
 // never run as YaRN. It holds the rope_scale rules (linear's, then the
 // unscaled constant); the core parameters leave rope_scale to their users.
@@ -204,6 +207,7 @@ constexpr std::array<std::string_view, 3> kDenseHfNulls{"rope_scaling", "rope_pa
                                     "llama3"),                                                    \
       LLMP_DENSE_DECODER_SCALED_KEY("beta_fast", "rope.scaling.yarn_beta_fast", kReal, "yarn"),   \
       LLMP_DENSE_DECODER_SCALED_KEY("beta_slow", "rope.scaling.yarn_beta_slow", kReal, "yarn"),   \
+      LLMP_DENSE_DECODER_SCALED_KEY("yarn_truncate", "rope.scaling.truncate", kBool, "yarn"),     \
       LLMP_DENSE_DECODER_SCALED_KEY("low_freq_factor", "rope.scaling.low_freq_factor", kReal,     \
                                     "llama3"),                                                    \
       LLMP_DENSE_DECODER_SCALED_KEY("high_freq_factor", "rope.scaling.high_freq_factor", kReal,   \

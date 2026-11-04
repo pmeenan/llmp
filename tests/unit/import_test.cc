@@ -3512,6 +3512,10 @@ TEST_F(ImportSafetensorsFilesTest, NormalizesGptOssMxfp4AndDeinterleavesGateUp) 
     auto u_exec = up_route->Start({});
     ASSERT_TRUE(g_exec.has_value());
     ASSERT_TRUE(u_exec.has_value());
+    // The two halves read one source run at once, so the writer lets them
+    // interleave: neither borrows the publication's shared workspace.
+    EXPECT_FALSE(g_exec->borrows_workspace());
+    EXPECT_FALSE(u_exec->borrows_workspace());
     // Feed in 17-byte unaligned chunks to exercise streaming across row boundaries.
     for (std::size_t pos = 0; pos < src.size(); pos += 17) {
       const std::size_t n = std::min<std::size_t>(17, src.size() - pos);
@@ -3542,6 +3546,22 @@ TEST_F(ImportSafetensorsFilesTest, NormalizesGptOssMxfp4AndDeinterleavesGateUp) 
   ASSERT_TRUE(plan.has_value()) << plan.error().ToString();
   auto valid = components::ValidateSpec(plan->spec(), plan->canonical().tensors);
   EXPECT_TRUE(valid.has_value()) << valid.error();
+  // The BF16 attention biases and sinks, whose roles take F32 or F16 and
+  // F32, are widened to F32 here, once; the BF16 norms and router, whose
+  // roles take BF16, and the bulk weights stay as stored.
+  const auto encoding = [&](std::string_view name) {
+    const auto& tensors = plan->canonical().tensors;
+    const auto at = std::ranges::find(tensors, name, &spec::SourceTensor::name);
+    EXPECT_NE(at, tensors.end()) << name;
+    return at == tensors.end() ? Encoding::kI32 : at->format.encoding;
+  };
+  for (const char* widened :
+       {"blk.0.attn_q.bias", "blk.0.attn_k.bias", "blk.0.attn_v.bias", "blk.0.attn_output.bias",
+        "blk.1.attn_sinks.weight", "blk.1.ffn_down_exps.bias"})
+    EXPECT_EQ(encoding(widened), Encoding::kF32) << widened;
+  for (const char* kept : {"blk.0.attn_norm.weight", "blk.0.ffn_gate_inp.bias",
+                           "blk.0.attn_q.weight", "token_embd.weight"})
+    EXPECT_EQ(encoding(kept), Encoding::kBF16) << kept;
 }
 
 TEST(PytorchZipTest, Zip64PartialExtraFieldPickleNodeCapAndSelfBuildSafety) {

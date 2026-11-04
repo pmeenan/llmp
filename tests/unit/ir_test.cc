@@ -42,10 +42,10 @@ namespace {
 using format::Encoding;
 using format::Layout;
 
-// The v3 digest of DigestIsStableAcrossBuilds' graph (68-byte node
+// The v4 digest of DigestIsStableAcrossBuilds' graph (72-byte node
 // parameters; operations by their trait names, not their table rows).
 constexpr std::string_view kGoldenDigest =
-    "4ec8698bd43b4c0c74d6871e0d9c688a2eb444bcac97b340f978911e7efc5b98";
+    "d5403c8183bfaea63b59becd7106cc5bc1926f79bb4e3e5ead6a54d35515d79a";
 
 format::TensorFormat F32(std::initializer_list<std::uint64_t> ne) {
   return Dense(Encoding::kF32, ShapeOf(ne));

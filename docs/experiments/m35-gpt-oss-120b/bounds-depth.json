@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F4 Q-gate step 2, phase depth, from llama.cpp's self-variance before any native run (prereg.json's rule over the 20 ordered pairs of its five geometries): worst hard mismatches 1401, worst mean |dNLL| 0.45036, worst |PPL change| 24.6376%.",
+ "bounds": {
+  "expected_targets": 9215,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 4203,
+  "max_abs_ppl_delta_pct": 49.2751,
+  "max_mean_abs_nll_diff": 0.563
+ }
+}

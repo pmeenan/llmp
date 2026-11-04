@@ -261,6 +261,12 @@ double Glu(const ir::GluParams& p, double g, double u) {
       const double lim = p.limit;
       return Silu(std::min(g, lim)) * std::clamp(u, -lim, lim);
     }
+    case ir::GluKind::kSwiGluOai: {
+      const double lim = p.limit;
+      const double x = std::min(g, lim);
+      const double alpha = static_cast<double>(ir::kSwiGluOaiAlpha);
+      return x / (1.0 + std::exp(-alpha * x)) * (std::clamp(u, -lim, lim) + 1.0);
+    }
   }
   return 0.0;
 }
@@ -322,16 +328,18 @@ std::vector<std::size_t> Order(std::span<const double> row, bool descending) {
 // rotation angle.
 float RoundF32(double v) { return static_cast<float>(v); }
 
-// GGML's YaRN correction dims (ggml.c ggml_rope_yarn_corr_dims), in float.
+// GGML's YaRN correction dims (ggml.c ggml_rope_yarn_corr_dims), in float;
+// `unrounded`: the same range without its floor and ceil (op.h's
+// yarn_unrounded, HF's rope_scaling.truncate false).
 std::array<float, 2> CorrDims(std::uint32_t dims, std::uint32_t ctx, float base, float fast,
-                              float slow) {
+                              float slow, bool unrounded) {
   const auto dim = [&](float rot) {
     return static_cast<float>(dims) *
            std::log(static_cast<float>(ctx) / (rot * 2.0f * std::numbers::pi_v<float>)) /
            (2.0f * std::log(base));
   };
-  const float start = std::floor(dim(fast));
-  const float end = std::ceil(dim(slow));
+  const float start = unrounded ? dim(fast) : std::floor(dim(fast));
+  const float end = unrounded ? dim(slow) : std::ceil(dim(slow));
   return {std::max(0.0f, start), std::min(static_cast<float>(dims) - 1.0f, end)};
 }
 
@@ -1411,10 +1419,10 @@ std::expected<void, ExecFailure> Executor::Exec(const ir::Node& node) {
       const float theta_scale = RoundF32(std::pow(
           static_cast<double>(p.base), static_cast<double>(-2.0f / static_cast<float>(p.dims))));
       const bool llama3 = p.llama3;
-      const std::array<float, 2> corr =
-          (!llama3 && p.ext_factor > 0.0f)
-              ? CorrDims(p.dims, p.original_context, p.base, p.beta_fast, p.beta_slow)
-              : std::array<float, 2>{0.0f, 0.0f};
+      const std::array<float, 2> corr = (!llama3 && p.ext_factor > 0.0f)
+                                            ? CorrDims(p.dims, p.original_context, p.base,
+                                                       p.beta_fast, p.beta_slow, p.yarn_unrounded)
+                                            : std::array<float, 2>{0.0f, 0.0f};
       const std::uint64_t pairs = p.rotated_dims != UINT32_MAX      ? p.rotated_dims / 2
                                   : p.mode == ir::RopeMode::kVision ? p.dims
                                                                     : p.dims / 2;

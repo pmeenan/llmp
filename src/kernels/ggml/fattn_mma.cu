@@ -371,8 +371,24 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaCommon(const Laun
   FlashAttnMmaPlan plan;
   plan.head = static_cast<int>(q->ne[0]);
   plan.group = 1;
-  // switch_ncols1 for ncols2 = 1 (fattn.cu:146-166).
-  if (plan.head != 128) {
+  // switch_ncols2's GQA tile (fattn.cu:194-286): upstream groups 8 query
+  // heads of one KV head when the ratio is above 4, the cells are padded to
+  // 256 and every operand's strides are 16-byte multiples. Built here for
+  // D64 at a ratio that is a multiple of 8 and more than 4 query rows
+  // (ncols1 8; below that the vector kernel decodes), with one mask plane for
+  // every head (the grouped tile reads it once) and no ALiBi slope.
+  const ggml_tensor* v_tensor = node->src[2];
+  const ggml_tensor* m_tensor = node->src[3];
+  bool gqa_opt = m_tensor != nullptr && k->ne[1] % 256 == 0 && plan.head == 64 &&
+                 v_tensor->ne[0] == 64 && k->ne[2] > 0 && (q->ne[2] / k->ne[2]) % 8 == 0 &&
+                 q->ne[1] > 4 && m_tensor->ne[2] == 1 && ggml_get_op_params_f32(node, 1) == 0.0f;
+  for (const ggml_tensor* t : {q, k, v_tensor, m_tensor}) {
+    for (int i = 1; gqa_opt && i < GGML_MAX_DIMS; ++i) gqa_opt = t->nb[i] % 16 == 0;
+  }
+  if (gqa_opt) {
+    plan.group = 8;
+    plan.columns = 8;
+  } else if (plan.head != 128) {
     plan.columns = q->ne[1] <= 8 ? 8 : 32;
   } else if (q->ne[1] <= 8) {
     plan.columns = 8;
@@ -384,15 +400,15 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaCommon(const Laun
     plan.columns = 64;
   }
   auto shape = detail::FlashAttnMmaShapeCommon(plan.head, static_cast<int>(node->src[2]->ne[0]),
-                                               plan.columns, launch.device());
+                                               plan.columns, launch.device(), plan.group);
   if (!shape) {
     return std::unexpected(KernelFailure{.error = KernelError::kUnknown, .detail = shape.error()});
   }
   // launch_fattn<V, columns, 1> with stream-k (fattn-common.cuh:1085-1180);
   // The optional mask scan reads full query tiles, including the tail.
-  const std::int64_t ncols = plan.columns;
+  const std::int64_t ncols = static_cast<std::int64_t>(plan.columns) * plan.group;
   const std::int64_t ntiles_x = (q->ne[1] + plan.columns - 1) / plan.columns;
-  const std::int64_t ntiles_dst = ntiles_x * q->ne[2] * q->ne[3];
+  const std::int64_t ntiles_dst = ntiles_x * (q->ne[2] / plan.group) * q->ne[3];
   if (const auto* mask = node->src[3]; mask && k->ne[1] % 256 == 0 && q->ne[1] >= 1024) {
     if (mask->ne[1] < ntiles_x * plan.columns)
       return Rejected("common-head mask scan needs complete padded query tiles");
@@ -450,7 +466,7 @@ std::expected<void, KernelFailure> FlashAttnMmaCommon(LaunchContext& launch, ggm
   auto plan = PlanFlashAttnMmaCommon(launch, node);
   if (!plan) return std::unexpected(plan.error());
   const auto run = detail::FlashAttnMmaCaseCommon(plan->head, static_cast<int>(node->src[2]->ne[0]),
-                                                  plan->columns);
+                                                  plan->columns, plan->group);
   if (run == nullptr) return Rejected("no common-head MMA query tile");
   return launch.Run(base::Bytes(plan->scratch),
                     [node, run](ggml_backend_cuda_context& context) { run(context, node); });

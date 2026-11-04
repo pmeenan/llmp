@@ -990,10 +990,9 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
                             .item = first + *bad});
               }
               if (!c.route) return Bad("copy route lacks its checked cursor");
-              const bool uses_workspace =
-                  !(from.affine_pack &&
-                    from.affine_pack->kind == AffinePackKind::kSymmetricMidpointZeros);
-              if (uses_workspace) {
+              // Cursors that borrow no workspace (copies, a deinterleave's
+              // two halves reading one source run) may interleave.
+              if (c.route->borrows_workspace()) {
                 base::Check(!active_cursor || *active_cursor == i,
                             "only one publication cursor may borrow the shared workspace");
                 active_cursor = i;
