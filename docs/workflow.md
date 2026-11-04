@@ -236,7 +236,8 @@ downgrade a heavy-path change to the light loop on their own.
   - **Incremental target builds during iteration:** builders compile only the
     specific test target they are iterating on (`ninja -C build/native <target>_test`)
     before running the slice's final check set.
-- **Don't hand off broken, and never fabricate (D-128).**
+- **Don't hand off broken, and never fabricate** (owner, 2026-11-02;
+  proposed as D-128).
   Correctness is the key, not expedience, no matter how long the work takes;
   make the code meet the claims rather than downgrading the claims.
   - A route, component, mapping, or feature that cannot run the real model
@@ -260,14 +261,6 @@ downgrade a heavy-path change to the light loop on their own.
     actual Spark job logs (`~/.local/share/llmp/jobs/` on `spark` and
     `spark-b`), never accepting an implementing agent's summary checklist on
     trust.
-  - **Compaction-proof task ledger and grep-verified reporting:** For multi-slice
-    work or review remediation that spans context compactions, maintain a
-    persistent on-disk ledger (outside the context window) recording every
-    finding/requirement, subagent slice, `git diff`/`grep`-verified file path,
-    symbol name, line number, and verbatim `spark-job` log count. Re-read the
-    ledger immediately after any compaction, and never report a file path,
-    symbol, line number, or test count from memory or a compaction summary
-    without grep-checking `HEAD` and reading the actual job log first.
   - Checks pass before you end your turn; if they
   don't, say so plainly instead of papering over it. Skipped or disabled
   tests are called out by name, and a CTest summary with `Skipped` lines is

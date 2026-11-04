@@ -39,7 +39,7 @@ one Spark and on two.
 
 ---
 
-## D-128: Real model execution, reference qualification, and no claim downgrading (2026-11-02, status: accepted; reinforces D-028, D-085, D-107 and D-121)
+## D-128: Real model execution, reference qualification, and no claim downgrading (2026-11-03, status: proposed; reinforces D-028, D-085, D-107 and D-121)
 
 **Decision.**
 1. **Shared IR and component execution across all pipelines.** Every pipeline
@@ -64,16 +64,22 @@ one Spark and on two.
    FP64 formulas on synthetic fixtures or header/config parsing test internal
    consistency only and do not qualify a model family.
 
-**Context.** M3.5 breadth reviews (`M35-REREVIEW3.md`, `S2-pipelines-docs.md`)
-identified standalone scalar CPU reference loops in `src/model/` that were not
-wired to `llmp::ir::Graph` or declarative components, alongside test suites that
-verified self-referential formulas or config headers without executing IR graphs
-against real checkpoint weights and independent reference outputs.
+**Context.** The owner's review directions of 2026-11-02 on the M3.5 breadth
+work: rebuild the non-LLM pipelines as components; fix the code to meet the
+docs' claims rather than lowering the claims. The reviews found surrogate
+output on served routes, standalone per-family CPU loops in `src/model/`, and
+tests that checked headers or same-author formulas instead of an independent
+reference on real weights. This entry proposes recording those directions as a
+decision; until the owner accepts it, the directions themselves govern.
 
-**Consequences.** Pipeline adapters in `src/model/` build and verify
-`llmp::ir::Graph` execution over real checkpoint tensors and compare outputs
-against independent reference values. `AGENTS.md` and `docs/workflow.md` cite
-D-128 as the single authoritative reference for these rules.
+**Consequences.** Every pipeline is components in `src/components` with
+mappings in `src/spec`, run by the engine on the device through one generic
+runner per pipeline kind, chosen by `Server::Make` and started by
+`Server::Start`. Per-family graph builders in `src/model/` do not meet
+D-107, and production code never runs
+`kernels::reference::Executor` (the test oracle). Expected values in a
+qualification test come from a committed generator that runs the independent
+reference.
 
 **Reopen if.** Never for surrogate/fabricated outputs or unverified support
 claims; if a new modality requires a primitive op not yet in `ir::Op`, extend
