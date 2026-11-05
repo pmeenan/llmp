@@ -1156,11 +1156,12 @@ TEST(MappingTest, Gemma4SpecsFromTheirTablesAndProfiles) {
   }
 }
 
-// Slice J1 (docs/experiments/m35-j1-qwen35-joined-prefill): Qwen3.5's
-// mappings (the dense and routed-expert ones, the Clef backbone over its
-// tables, the MTP drafter) keep the generic decoder's solo prompt chunks;
-// joined prefill was measured and not adopted. Joining them changes Clef
-// decision answers past their references' batched spread.
+// Slices J1 and J1b (docs/experiments/m35-j1-qwen35-joined-prefill,
+// m35-j1b-qwen35-joined-quality): Qwen3.5's mappings (the dense and
+// routed-expert ones, the Clef backbone over its tables, the MTP drafter)
+// keep the generic decoder's solo prompt chunks; joined prefill was measured
+// and not adopted. Joined, a Clef-Flash Q4_K_M decision misses its
+// per-request quality bound against llama.cpp. No rule bounds joined rows.
 TEST(MappingTest, Qwen35PromptsPrefillAlone) {
   for (const Mapping* m : {&mappings::Qwen35Mapping(), &mappings::ClefBackboneMapping(),
                            &mappings::Qwen35MoeGgufMapping(), &mappings::Qwen35MtpMapping(),
@@ -1170,6 +1171,7 @@ TEST(MappingTest, Qwen35PromptsPrefillAlone) {
                             {.architecture = m->architecture, .container = "gguf"});
     ASSERT_TRUE(rule.has_value() && *rule != nullptr) << m->architecture;
     EXPECT_TRUE((*rule)->prompts_alone) << m->architecture;
+    EXPECT_EQ((*rule)->joined_prompt_rows, 0U) << m->architecture;
     EXPECT_FALSE((*rule)->owners_alone) << m->architecture;
     EXPECT_EQ((*rule)->text, "max_decode_rows 16\nvector_rows 16\n") << m->architecture;
   }

@@ -87,6 +87,11 @@ struct ServingOptions {
   // Internal matched target candidate policy, from the paid diagnostic
   // environment only; absent from CLI/TOML/HTTP and never a quality grant.
   std::optional<std::string> diagnostic_target_policy{};
+  // Internal matched A/B: every LLM stage's prompt chunks alone (true) or
+  // joined where its components allow (false), in place of its admitted
+  // rule's; the service's LLMP_DIAGNOSTIC_PROMPTS_ALONE=1|0. Absent from
+  // CLI/TOML/HTTP.
+  std::optional<bool> diagnostic_prompts_alone{};
   // Internal prepared-image migration route, absent from CLI/TOML/HTTP. Each
   // owner was paid on this Server's stopped node; legacy defaults are unchanged.
   std::vector<std::shared_ptr<const PreparedImageGeneration>> diagnostic_prepared_images;

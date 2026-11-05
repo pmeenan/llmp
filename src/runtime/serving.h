@@ -1434,6 +1434,8 @@ class Llm : public Served {
   // waves of more than one owner, speculative units and what they drafted
   // and kept.
   struct Counts {
+    // Prompt steps, the chunks they ran and their rows, alone or joined.
+    std::uint64_t prefill_steps = 0, prefill_chunks = 0, prefill_rows = 0;
     std::uint64_t joined_prefill_steps = 0, joined_prefill_rows = 0;
     std::uint64_t joined_causal_steps = 0, joined_causal_rows = 0;
     std::uint64_t joined_waves = 0, joined_units = 0;

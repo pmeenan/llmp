@@ -256,6 +256,12 @@ struct PolicyRule {
   std::uint32_t max_slots = 0;
   std::string_view text{};
   bool prompts_alone = false;
+  // Joined prompt chunks fill a step only up to so many rows (0: no bound;
+  // model::Batching::max_prompt_step_rows): the products' measured
+  // efficient step width on the qualified device. Slice J1b measured
+  // Qwen3.5's (2,048 on a GB10) but did not adopt joined prompts there;
+  // no rule sets it yet.
+  std::uint32_t joined_prompt_rows = 0;
   bool owners_alone = false;
   // The admitted composition's joined read semantics, independent of which
   // backend mechanisms serving selects. Numerical grants remain separate.

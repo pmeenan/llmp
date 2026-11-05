@@ -83,6 +83,10 @@ std::expected<void, std::string> ApplyServiceDiagnosticEnvironment(ServingOption
       ApplyServiceDiagnostics(options, startup, cap, value("LLMP_DIAGNOSTIC_CAPTURE_FIRST_VERIFY"));
   if (!applied) return applied;
   if (target) options.diagnostic_target_policy = std::string(*target);
+  if (const auto alone = value("LLMP_DIAGNOSTIC_PROMPTS_ALONE")) {
+    if (*alone != "0" && *alone != "1") return Error("LLMP_DIAGNOSTIC_PROMPTS_ALONE is 0 or 1");
+    options.diagnostic_prompts_alone = *alone == "1";
+  }
   return {};
 }
 

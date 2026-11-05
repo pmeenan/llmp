@@ -17,11 +17,17 @@
 //   before the first native run; this test prints its SHA-256 first).
 // - Ragged batches of 2 and 4 against each request alone, each batch run
 //   twice in different orders (a replayed step writing stale ports or rows
-//   would show). Exact: each composition again is bit-equal where its head
-//   geometry is the first run's (and twice in a row always); one request's
-//   answers in one geometry and position are bit-equal with two different
-//   peers, and with a peer of the same length and spans but other content
-//   (no cross-owner state; slice J1).
+//   would show): every member within its batched bound of solo, and within
+//   its own quality bound against the reference truth, the bound it meets
+//   alone (slice J1b; a request the reference does not answer: no farther
+//   from upstream's answer than alone by more than the pooled bound).
+//   LLMP_DIAGNOSTIC_PROMPTS_ALONE=0 joins the prompts (J1b's joined arm,
+//   docs/experiments/m35-j1b-qwen35-joined-quality). Exact: each
+//   composition again is bit-equal where its head geometry is the first
+//   run's (and twice in a row always); one request's answers in one
+//   geometry and position are bit-equal with two different peers, and with
+//   a peer of the same length and spans but other content (no cross-owner
+//   state; slice J1).
 // - No state outlives a request (the token stage's branches empty, live
 //   state back to its value before); the typed ports are exactly the
 //   geometry's rows; a cancelled request (between units) answers nothing
@@ -181,6 +187,9 @@ struct Case {
   std::vector<std::pair<std::uint32_t, std::uint32_t>> question_spans;
   std::vector<std::vector<std::string>> option_ids;
   std::vector<std::vector<double>> truth;  // each question's probabilities
+  // Upstream's own answers (the golden's truth mode) where `truth` is
+  // llama.cpp's: the reference for a request llama.cpp does not answer.
+  std::vector<std::vector<double>> upstream;
   // llama.cpp's answers (a GGUF case it references): its response fields.
   std::optional<json::Value> reference{};
 };
@@ -249,6 +258,12 @@ class DecisionServingGpu : public ::testing::Test {
       config_.models.push_back(twin);
     }
     options_.diagnostic_budget_cap_bytes = kExecutionCap;
+    // The matched A/B arm (slice J1b): prompts alone where set to 1.
+    if (const char* alone = std::getenv("LLMP_DIAGNOSTIC_PROMPTS_ALONE");  // NOLINT
+        alone != nullptr) {
+      options_.diagnostic_prompts_alone = std::string_view(alone) == "1";
+      std::printf("arm: prompts %s\n", *options_.diagnostic_prompts_alone ? "alone" : "joined");
+    }
     options_.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;
     log_ = std::tmpfile();
     server_ = std::make_unique<rt::Server>(config_, roles_, options_, log_);
@@ -308,6 +323,7 @@ class DecisionServingGpu : public ::testing::Test {
       std::vector<std::size_t> matched;
       for (std::size_t c = 0; c < cases_.size(); ++c) {
         auto& k = cases_[c];
+        k.upstream = std::move(k.truth);
         k.truth.clear();
         const auto row = answered.at(c);
         k.body = Body(*row.find("request"), *upstream.at(c).find("questions"));
@@ -369,6 +385,17 @@ class DecisionServingGpu : public ::testing::Test {
       for (std::size_t o = 0; o < a.answers[q].probabilities.size(); ++o)
         worst = std::max(worst,
                          std::abs(a.answers[q].probabilities[o] - b.answers[q].probabilities[o]));
+    return worst;
+  }
+
+  // The largest difference of an answer's options from a reference's
+  // probabilities (one row a question).
+  static double WorstOf(const rt::api::SystemOneResult& a,
+                        const std::vector<std::vector<double>>& truth) {
+    double worst = 0;
+    for (std::size_t q = 0; q < a.answers.size() && q < truth.size(); ++q)
+      for (std::size_t o = 0; o < a.answers[q].probabilities.size() && o < truth[q].size(); ++o)
+        worst = std::max(worst, std::abs(a.answers[q].probabilities[o] - truth[q][o]));
     return worst;
   }
 
@@ -514,11 +541,15 @@ class DecisionServingGpu : public ::testing::Test {
                   seconds[c]);
 
     // Ragged batches, each twice in different orders, and every request
-    // beside a peer.
+    // beside a peer: each member within its batched bound of solo, and
+    // within its own quality bound against the reference truth (the bound
+    // it meets alone; J1b's prereg-j1b.json). A request the reference does
+    // not answer (llama.cpp's record differs): no farther from upstream's
+    // answer than alone, by at most the pooled bound.
     const std::vector<std::vector<std::size_t>> batches{
         {0, 1}, {1, 0}, {1, 2, 3, 4}, {4, 3, 2, 1}, {2, 4, 1, 3}, {0, 4}, {0, 5}, {5, 1, 2, 3}};
     double batch_worst = 0;
-    std::vector<double> case_batched(cases_.size(), 0.0);
+    std::vector<double> case_batched(cases_.size(), 0.0), case_quality(cases_.size(), 0.0);
     std::map<std::vector<std::size_t>, std::vector<rt::api::SystemOneResult>> first_runs;
     std::map<std::vector<std::size_t>, std::vector<llmp::components::DecisionGeometry>> first_heads;
     for (const auto& batch : batches) {
@@ -526,18 +557,40 @@ class DecisionServingGpu : public ::testing::Test {
       auto out = Decide(batch);
       ASSERT_TRUE(out) << out.error();
       for (std::size_t i = 0; i < batch.size(); ++i) {
-        const double d = Worst((*out)[i], solo[batch[i]]);
+        const std::size_t c = batch[i];
+        const double d = Worst((*out)[i], solo[c]);
         batch_worst = std::max(batch_worst, d);
-        case_batched[batch[i]] = std::max(case_batched[batch[i]], d);
-        EXPECT_LE(d, bounds->BatchedOf(batch[i]))
-            << "case " << batch[i] << " in a batch of " << batch.size();
+        case_batched[c] = std::max(case_batched[c], d);
+        EXPECT_LE(d, bounds->BatchedOf(c)) << "case " << c << " in a batch of " << batch.size();
+        if (!cases_[c].truth.empty()) {
+          const double q = WorstOf((*out)[i], cases_[c].truth);
+          case_quality[c] = std::max(case_quality[c], q);
+          EXPECT_LE(q, bounds->ProbabilityOf(c))
+              << "case " << c << " in a batch of " << batch.size() << " against the reference";
+        } else if (!cases_[c].upstream.empty()) {
+          const double alone = WorstOf(solo[c], cases_[c].upstream);
+          const double q = WorstOf((*out)[i], cases_[c].upstream);
+          case_quality[c] = std::max(case_quality[c], q);
+          EXPECT_LE(q, alone + bounds->probability)
+              << "case " << c << " in a batch of " << batch.size() << " against upstream";
+        } else {
+          ADD_FAILURE() << "case " << c << " has no reference";
+        }
       }
       first_runs.emplace(batch, std::move(*out));
       first_heads.emplace(batch, decision_->head_geometry());
     }
-    for (std::size_t c = 0; c < cases_.size(); ++c)
-      std::printf("case %zu: batched worst |p - solo| %.6g (bound %.6g)\n", c, case_batched[c],
-                  bounds->BatchedOf(c));
+    for (std::size_t c = 0; c < cases_.size(); ++c) {
+      if (!cases_[c].truth.empty())
+        std::printf("case %zu: batched worst |p - truth| %.6g (bound %.6g); |p - solo| %.6g\n", c,
+                    case_quality[c], bounds->ProbabilityOf(c), case_batched[c]);
+      else
+        std::printf(
+            "case %zu: batched worst |p - upstream| %.6g (alone %.6g, bound %.6g); |p - solo| "
+            "%.6g\n",
+            c, case_quality[c], WorstOf(solo[c], cases_[c].upstream),
+            WorstOf(solo[c], cases_[c].upstream) + bounds->probability, case_batched[c]);
+    }
     std::printf("batched worst |p - solo| %.6g\n", batch_worst);
 
     // Reproducible: each composition again (after the others ran, in
@@ -750,7 +803,12 @@ TEST_F(DecisionServingGpu, BackendBatchAnswersEachMemberAlone) {
     ASSERT_EQ(got->answers.size(), requests_[c].questions.size()) << what;
     for (std::size_t q = 0; q < got->answers.size(); ++q)
       EXPECT_EQ(got->answers[q].question_id, requests_[c].questions[q].id) << what;
+    // Within the batched bound of solo, and quality against the reference
+    // truth within the bound each meets alone.
     EXPECT_LE(Worst(*got, solo[c]), bounds->batched) << what << " case " << c;
+    EXPECT_LE(WorstOf(*got, cases_[c].truth), bounds->ProbabilityOf(c)) << what << " case " << c;
+    std::printf("%s case %zu: |p - truth| %.6g, |p - solo| %.6g\n", std::string(what).c_str(), c,
+                WorstOf(*got, cases_[c].truth), Worst(*got, solo[c]));
   };
   const auto run = [&](std::vector<const rt::api::SystemOneRequest*> members,
                        std::array<DecisionExchange, 4>& exchanges) {

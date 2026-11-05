@@ -873,6 +873,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     spec::PolicyRule composition = *stored_policy;
     const bool forced = recipe.serving_rule != nullptr;
     if (forced) composition = *recipe.serving_rule;
+    if (options.prompts_alone) composition.prompts_alone = *options.prompts_alone;
     auto indexed = components::StageIndexedMasks(hold->spec, 0);
     if (!indexed) return Error(indexed.error());
     const auto backend_capabilities = engine::DeviceBackendCapabilities();
@@ -937,6 +938,7 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
          .owners_alone = composition.owners_alone,
          .prompts_alone = composition.prompts_alone,
          .common_read = composition.common_read,
+         .joined_prompt_rows = composition.joined_prompt_rows,
          .lookahead = options.prefill_lookahead ? composition.prefill_lookahead : 0U,
          .capture_ahead = composition.capture_ahead,
          .prepare_ahead = options.prepare_state,

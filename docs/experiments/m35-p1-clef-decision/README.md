@@ -360,6 +360,14 @@ batch's records prefill one after another.
   - **`prompts_alone` stays set.** A batch of 4 joined took 0.40 to 0.44 s
     (Flash) and 1.21 s (Clef), against 0.52 to 0.58 s and 1.48 to 1.79 s
     for its records in turn.
+  - **J1b** ([report](../m35-j1b-qwen35-joined-quality/README.md)) gated
+    joined answers on quality against the references, with the same
+    bounds as alone, and joined steps held to 2,048 rows.
+    - Joined batches of 4 took 0.69 to 0.85 of the alone arm's time.
+    - One request still missed: Flash Q4_K_M case 2 was 0.00215 against
+      its v4 bound of 0.00205.
+    - A peer of another length changes a request's bits.
+    - So `prompts_alone` stays set.
 - **When batching gains**: once records join one prefill (above), for
   records short enough that one does not fill the GPU; the head's own
   batch already runs as one (one typed-stage call per batch). Long records

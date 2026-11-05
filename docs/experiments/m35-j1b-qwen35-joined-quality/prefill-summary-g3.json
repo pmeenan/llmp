@@ -1,0 +1,42 @@
+{
+ "cells": [
+  {
+   "length": 16384,
+   "cell": 2,
+   "alone": {
+    "runs": 2,
+    "ttft_wave_s": 37.41815853799926,
+    "ttft_mean_s": 28.054079466499388,
+    "prefill_tok_s": 875.7248863219618
+   },
+   "joined": {
+    "runs": 2,
+    "ttft_wave_s": 37.26719232596224,
+    "ttft_mean_s": 27.950640206516255,
+    "prefill_tok_s": 879.274714057286
+   },
+   "ttft_wave_s_ratio": 0.9959654291409421,
+   "ttft_mean_s_ratio": 0.9963128620881446
+  },
+  {
+   "length": 16384,
+   "cell": 4,
+   "alone": {
+    "runs": 2,
+    "ttft_wave_s": 74.1087504629395,
+    "ttft_mean_s": 46.33568717610615,
+    "prefill_tok_s": 884.3221318244439
+   },
+   "joined": {
+    "runs": 2,
+    "ttft_wave_s": 73.85962641047081,
+    "ttft_mean_s": 46.177461366241914,
+    "prefill_tok_s": 887.308860114461
+   },
+   "ttft_wave_s_ratio": 0.9966383989621675,
+   "ttft_mean_s_ratio": 0.9965852279418481
+  }
+ ],
+ "gains": [],
+ "no_regression": true
+}

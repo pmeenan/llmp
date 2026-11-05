@@ -260,6 +260,7 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
             .capture_first_verify = options_.diagnostic_capture_first_verify,
             .trial_mixed_outputs = options_.diagnostic_mixed_outputs,
             .trial_mixed_causal = options_.diagnostic_mixed_causal,
+            .prompts_alone = options_.diagnostic_prompts_alone,
             .automatic_startup_cap = AutomaticStartup() ? startup_cap_ : 0,
             .shared_compiler = compiler_,
             .prefill_lookahead = options_.prefill_lookahead,
@@ -353,6 +354,7 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
         ComponentPipelineBuild(
             node_, roles_, entry, index,
             {.token = {.target_policy = options_.diagnostic_target_policy,
+                       .prompts_alone = options_.diagnostic_prompts_alone,
                        .automatic_startup_cap = AutomaticStartup() ? startup_cap_ : 0,
                        .shared_compiler = compiler_,
                        .prefill_lookahead = options_.prefill_lookahead,

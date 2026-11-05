@@ -103,6 +103,24 @@ TEST(LlmServingPolicyTest, ActualComponentAndAdmittedCompositionBoundsStayEffect
   EXPECT_EQ(policy->lanes().count, 0U);
 }
 
+// The admitted rule's joined prompt bound reaches the composer, the tighter
+// of it and the components' own (slice J1b); none leaves the step unbounded.
+TEST(LlmServingPolicyTest, JoinedPromptRowBoundIsTheTighter) {
+  auto source = Source();
+  auto request = Request();
+  auto policy = rt::LlmServingPolicy::Resolve(source, kBackend, request);
+  ASSERT_TRUE(policy) << policy.error();
+  EXPECT_EQ(policy->batching().max_prompt_step_rows, 0U);
+  request.joined_prompt_rows = 2048;
+  policy = rt::LlmServingPolicy::Resolve(source, kBackend, request);
+  ASSERT_TRUE(policy) << policy.error();
+  EXPECT_EQ(policy->batching().max_prompt_step_rows, 2048U);
+  source.batching.max_prompt_step_rows = 1024;
+  policy = rt::LlmServingPolicy::Resolve(source, kBackend, request);
+  ASSERT_TRUE(policy) << policy.error();
+  EXPECT_EQ(policy->batching().max_prompt_step_rows, 1024U);
+}
+
 TEST(LlmServingPolicyTest, MalformedPhysicalDeclarationsFailBeforeAssembly) {
   auto source = Source();
   source.max_rows = source.context + 1;

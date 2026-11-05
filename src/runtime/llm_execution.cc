@@ -346,8 +346,9 @@ std::string Llm::violations() const {
 
 std::string Llm::extra() const {
   return std::format(
-      R"({{"engine":"component","architecture":"{}","slots":{},"speculative":{},"verify_rows":{},"joined_prefill_steps":{},"joined_prefill_rows":{},"joined_causal_steps":{},"joined_causal_rows":{},"joined_waves":{},"joined_units":{},"speculative_units":{},"drafted":{},"accepted":{},"discarded":{},"budget_trimmed":{},"greedy_tokens":{},"head_rows":{},"reads_head_rows":{},"runner":{}}})",
-      architecture_, slots_, speculate_, verify_rows_, counts_.joined_prefill_steps,
+      R"({{"engine":"component","architecture":"{}","slots":{},"speculative":{},"verify_rows":{},"prefill_steps":{},"prefill_chunks":{},"prefill_rows":{},"joined_prefill_steps":{},"joined_prefill_rows":{},"joined_causal_steps":{},"joined_causal_rows":{},"joined_waves":{},"joined_units":{},"speculative_units":{},"drafted":{},"accepted":{},"discarded":{},"budget_trimmed":{},"greedy_tokens":{},"head_rows":{},"reads_head_rows":{},"runner":{}}})",
+      architecture_, slots_, speculate_, verify_rows_, counts_.prefill_steps,
+      counts_.prefill_chunks, counts_.prefill_rows, counts_.joined_prefill_steps,
       counts_.joined_prefill_rows, counts_.joined_causal_steps, counts_.joined_causal_rows,
       counts_.joined_waves, counts_.joined_units, counts_.speculative_units, counts_.drafted,
       counts_.accepted, counts_.discarded, counts_.budget_trimmed, counts_.greedy_tokens,
@@ -1773,6 +1774,12 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
   // Each drafter that keeps prompt rows of its own writes them now, while
   // the target's tap still holds their features.
   if (!drafted_prompts.empty()) speculative_->CatchUpPrompt(drafted_prompts);
+  // Every prompt dispatch: its steps, the chunks they ran and their rows
+  // (alone and joined alike; the report's view of how prompts joined).
+  counts_.prefill_steps += report.steps;
+  counts_.prefill_chunks += completed;
+  for (std::size_t j = 0; j < units.size(); ++j)
+    if (!report.outcomes()[j].refusal) counts_.prefill_rows += units[j].current.rows;
   if (completed > 1 && report.steps < completed) {
     const bool mixed =
         std::ranges::any_of(prepared, [](const auto& unit) { return unit.generation != nullptr; });

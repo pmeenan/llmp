@@ -324,7 +324,10 @@ Slice J1 reran C1/C2/C4 with joined prompts, as medians of five on `spark`
 - the greedy rule held in every run.
 
 Joining was not adopted: the qwen35 mapping keeps its solo prompts because
-of the Clef decision results. The table above stands.
+of the Clef decision results (J1, and J1b's quality gate:
+`../m35-j1b-qwen35-joined-quality/`). J1b measured the same cells against a
+prompts-alone arm in one binary: decode 0.998 / 0.993 / 1.008 of alone. The
+table above stands.
 
 Every request's 128 tokens equal its solo run's or part first at a step
 whose solo top-1 − top-2 margin is below the pre-registered 0.5 nats

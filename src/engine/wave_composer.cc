@@ -42,6 +42,8 @@ bool Join(const model::Batching& caps, const PendingWork& first, const PendingWo
          (DispatchPhase(caps, next) != pl::Phase::kPrefill || caps.join_prefill) &&
          owners < caps.max_segments && std::uint64_t{rows} + next.rows <= UINT32_MAX &&
          (caps.max_step_rows == 0 || std::uint64_t{rows} + next.rows <= caps.max_step_rows) &&
+         (DispatchPhase(caps, next) != pl::Phase::kPrefill || caps.max_prompt_step_rows == 0 ||
+          std::uint64_t{rows} + next.rows <= caps.max_prompt_step_rows) &&
          (DispatchPhase(caps, next) != pl::Phase::kPrefill || !caps.equal_prefill ||
           (caps.mixed_causal && first.phase != next.phase) ||
           (next.rows == first.rows && next_read == first_read)) &&

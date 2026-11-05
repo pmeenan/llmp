@@ -1,0 +1,4 @@
+{
+ "slice": "J1b addendum, written after job j1b-chat1 timed out (the 600 s limit; its joined arm lacked its last C2 and C4 runs) and before its rerun.",
+ "procedure": "The chat cells run one arm a job: j1b-chat2-joined, then j1b-chat2-alone, back to back on the same binary (job.sh chat with ORDER one arm). The rule is prereg-j1b.json's decode_rule unchanged (per cell the median of five, joined >= 0.90 x alone) with the greedy rule in every joined run. j1b-chat1's runs are reported, not used for the rule."
+}

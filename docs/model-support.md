@@ -1857,7 +1857,7 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   Spark), Q4_K_M 0.0052 (0.0141) and Q8_0 0.0026 (0.0157) against llama.cpp. Ragged
   batches of 2 and 4 equal solo within the bounds, a request is bit-equal under other
   peers, and no state outlives a request. Concurrent HTTP requests to one model run as
-  one batch (each member's record prepared and refused alone), but gain nothing at these lengths: the backbone's policy runs prompt chunks alone, so a batch of 4 costs what its records cost in turn (joining them was 1.2 to 1.6 times faster but broke the exact contamination check, and is not adopted). TypeSafe's Python 0.7.2 and JS 0.6.0 SDKs work
+  one batch (each member's record prepared and refused alone), but gain nothing at these lengths: the backbone's policy runs prompt chunks alone, so a batch of 4 costs what its records cost in turn (joining them was 1.2 to 1.6 times faster; slices J1 and J1b did not adopt it: J1b's quality gate, with joined steps held to 2,048 rows, missed one Clef-Flash Q4_K_M request's bound, 0.00215 against 0.00205). TypeSafe's Python 0.7.2 and JS 0.6.0 SDKs work
   unmodified. A decision model's context defaults to twice its record's `max_length`
   (32,768); an explicit 262,144 refuses at setup in the D256 vector attention. Clef-Omni
   needs its own thinker and encoders (P1b); its head code is refused at import. The head

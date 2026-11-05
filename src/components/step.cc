@@ -507,6 +507,7 @@ model::Batching Tighter(model::Batching a, const model::Batching& b) {
   a.max_segments = std::min(a.max_segments, b.max_segments);
   a.max_segment_rows = least(a.max_segment_rows, b.max_segment_rows);
   a.max_step_rows = least(a.max_step_rows, b.max_step_rows);
+  a.max_prompt_step_rows = least(a.max_prompt_step_rows, b.max_prompt_step_rows);
   a.group_rows = least(a.group_rows, b.group_rows);
   a.group_segments = least(a.group_segments, b.group_segments);
   a.invariant_group_segments = least(a.invariant_group_segments, b.invariant_group_segments);

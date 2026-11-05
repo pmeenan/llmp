@@ -2257,6 +2257,39 @@ TEST(WaveComposerTest, GroupsReadsAndPromptJoins) {
       composer->Compose(std::vector{Prefill(0, 0, 64), Prefill(1, 0, 64, false)}).steps.size(), 2U);
 }
 
+// A joined prompt step holds at most max_prompt_step_rows rows (slice J1b):
+// prompts join while they fit, the next starts a step of its own, a lone
+// chunk wider than the bound still runs, and decode rows are not bounded by it.
+TEST(WaveComposerTest, JoinedPromptStepsStayWithinTheirRowBound) {
+  auto caps = Caps();
+  caps.max_segments = 8;
+  caps.max_step_rows = 0;
+  caps.join_prefill = true;
+  caps.max_segment_rows = 512;
+  caps.max_prompt_step_rows = 256;
+  auto composer = en::WaveComposer::Make(caps, kContext, 256);
+  ASSERT_TRUE(composer.has_value());
+  const std::vector four{Prefill(0, 0, 128), Prefill(1, 0, 64), Prefill(2, 0, 64),
+                         Prefill(3, 0, 128)};
+  const auto c = composer->Compose(four);
+  ASSERT_EQ(c.steps.size(), 2U);
+  EXPECT_EQ(c.steps[0].shape.rows(), 256U);
+  EXPECT_EQ(c.steps[0].work, (std::vector<std::size_t>{0, 1, 2}));
+  EXPECT_EQ(c.steps[1].shape.rows(), 128U);
+  const auto wide = composer->Compose(std::vector{Prefill(0, 0, 512), Prefill(1, 0, 16)});
+  ASSERT_EQ(wide.steps.size(), 2U);
+  EXPECT_EQ(wide.steps[0].shape.rows(), 512U);
+  EXPECT_FALSE(composer->CanJoinPrefill(0, 200, true, 0, 100, true));
+  EXPECT_TRUE(composer->CanJoinPrefill(0, 200, true, 0, 56, true));
+  std::vector<en::PendingWork> decode;
+  for (std::uint32_t slot = 0; slot < 8; ++slot) decode.push_back(Decode(slot, 0, 64));
+  EXPECT_EQ(composer->Compose(decode).steps.size(), 1U);
+  caps.max_prompt_step_rows = 0;
+  composer = en::WaveComposer::Make(caps, kContext, 256);
+  ASSERT_TRUE(composer.has_value());
+  EXPECT_EQ(composer->Compose(four).steps.size(), 1U);
+}
+
 TEST(WaveComposerTest, AnOwnerSteppingAloneLeavesItsPeersJoined) {
   auto composer = en::WaveComposer::Make(Caps(), kContext, 256);
   ASSERT_TRUE(composer.has_value());

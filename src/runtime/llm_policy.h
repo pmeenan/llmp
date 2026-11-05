@@ -33,6 +33,8 @@ struct LlmPolicyRequest {
   std::uint64_t lane_scratch_bytes = 0;
   // Admitted composition constraints, independently of the requested settings.
   bool owners_alone = false, prompts_alone = false, common_read = false;
+  // A joined prompt step's rows (0: unbounded; PolicyRule::joined_prompt_rows).
+  std::uint32_t joined_prompt_rows = 0;
   std::uint32_t lookahead = 0;
   bool capture_ahead = true, prepare_ahead = true, state_only = true;
   bool trial_mixed_outputs = false;

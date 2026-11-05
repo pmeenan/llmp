@@ -1456,6 +1456,42 @@ TEST(ServiceDiagnostics, EnvironmentPreservesLocalCommandOptionsAndRefusesPartia
   EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
+// Slice J1b's matched A/B: LLMP_DIAGNOSTIC_PROMPTS_ALONE is 1 (alone) or 0
+// (joined) and nothing else; unset leaves the admitted rule's choice.
+TEST(ServiceDiagnostics, PromptsAloneArmIsZeroOrOne) {
+  const int status = CrashChild([] {
+    // NOLINTBEGIN(concurrency-mt-unsafe): isolated child before serving threads
+    if (::unsetenv("LLMP_DIAGNOSTIC_STARTUP_HOST_BYTES") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_NODE_CAP_BYTES") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_TARGET_POLICY") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_CAPTURE_FIRST_VERIFY") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_PROMPTS_ALONE") != 0)
+      std::_Exit(2);
+    llmp::runtime::ServingOptions unset;
+    if (!llmp::runtime::ApplyServiceDiagnosticEnvironment(unset) ||
+        unset.diagnostic_prompts_alone.has_value())
+      std::_Exit(3);
+    for (const auto& [text, alone] : {std::pair{"1", true}, std::pair{"0", false}}) {
+      if (::setenv("LLMP_DIAGNOSTIC_PROMPTS_ALONE", text, 1) != 0) std::_Exit(4);
+      llmp::runtime::ServingOptions options;
+      if (!llmp::runtime::ApplyServiceDiagnosticEnvironment(options) ||
+          options.diagnostic_prompts_alone != alone)
+        std::_Exit(5);
+    }
+    for (const char* bad : {"", "2", "yes", " 1"}) {
+      if (::setenv("LLMP_DIAGNOSTIC_PROMPTS_ALONE", bad, 1) != 0) std::_Exit(6);
+      llmp::runtime::ServingOptions options;
+      if (llmp::runtime::ApplyServiceDiagnosticEnvironment(options) ||
+          options.diagnostic_prompts_alone.has_value())
+        std::_Exit(7);
+    }
+    // NOLINTEND(concurrency-mt-unsafe)
+    std::_Exit(0);
+  });
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
 // The retired per-architecture selector (LLMP_DIAGNOSTIC_COMPONENT_QWEN) no
 // longer narrows or funds anything: the funded pair alone decides.
 TEST(ServiceDiagnostics, TargetNumericalCandidatePolicyNeedsPaymentAndCanonicalText) {

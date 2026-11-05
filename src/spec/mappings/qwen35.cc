@@ -418,10 +418,14 @@ constexpr Mapping kQwen35Mapping{
     // (true: linear attention); it must agree with the interval schedule.
     .layer_flags_key = "attention.recurrent_layers",
     .layer_flag_type = 'l',
-    // Prompts prefill alone (kDensePolicies): joined prefill was measured
-    // and not adopted (slice J1, docs/experiments/m35-j1-qwen35-joined-prefill:
-    // no cross-owner state, but decision answers move with their peers'
-    // lengths past the references' own batched spread).
+    // Prompts prefill alone (kDensePolicies). Joined prefill was measured
+    // twice and not adopted: J1 (docs/experiments/m35-j1-qwen35-joined-prefill)
+    // gated on equality to solo; J1b (m35-j1b-qwen35-joined-quality) gated on
+    // quality against the references, with joined steps held to 2,048 rows
+    // (PolicyRule::joined_prompt_rows), and Clef-Flash Q4_K_M's request 2
+    // missed its per-request bound against llama.cpp (0.00215 vs 0.00205).
+    // Nothing crosses owners: answers are bit-equal beside peers of other
+    // content at equal lengths.
     .policies = kDensePolicies,
     .containers = kQwen35Containers,
     .tensor_aliases = kQwen35TensorAliases,

@@ -1990,3 +1990,39 @@ near-tie rule. Evidence:
   exact checks: content independence and reproducibility at equal head
   geometry.
 
+## J1b: joined prefill for qwen35, gated on quality (2026-11-05, not adopted)
+
+[Report](experiments/m35-j1b-qwen35-joined-quality/README.md). The prereg
+(`prereg-j1b.json` plus two addenda) was hashed into every job's log.
+
+- **Why J1's chat showed no gain.**
+  - The prompts did join: every simultaneous wave joined into one step.
+  - But J1's metric (aggregate decode) excludes prefill.
+  - And wide steps are slower. On a GB10 the dense products' rate falls
+    past about 2,048 rows a step: 8 × 1,024 joined into one 8,192-row
+    step ran at 0.71 of alone, with `mul_mat_q` 34% slower for the same
+    work.
+- **What was measured.** Joined steps bounded at 2,048 rows
+  (`PolicyRule::joined_prompt_rows`, `Batching::max_prompt_step_rows`),
+  against alone, in the same binary (`LLMP_DIAGNOSTIC_PROMPTS_ALONE`).
+  The bounded design is faster where joining should help:
+  - waves of short prompts: 8 × 64 IDs reach first token in 0.57 of the
+    time, and eleven cells gain;
+  - decision batches of 4: 0.69 to 0.85 of the time;
+  - no cell regresses; chat decode is unchanged.
+- **Why it failed.**
+  - Quality: Clef-Flash Q4_K_M request 2 is 0.00215 from llama.cpp's
+    answer against its v4 bound of 0.00205. Every other request of all
+    six models is within its existing bound.
+  - The pre-registered exact check "bit-equal beside peers of other
+    lengths" fails on all six: products' numerics follow the step's row
+    count.
+  - Content independence and reproducibility pass.
+- **Outcome:** `prompts_alone` stays set. The final tree serves what main
+  serves; it keeps the A/B switch, the `serving final` prefill counters
+  and the joined-row bound (unset).
+- **Leads:**
+  - qwen35's 4,096-row prefill chunk is about 10% slower than 1,024 for
+    one long prompt (one run each);
+  - a lone prompt ran 11% slower with joining allowed (unexplained).
+

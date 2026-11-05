@@ -58,6 +58,11 @@ std::expected<LlmServingPolicy, std::string> LlmServingPolicy::Resolve(
   result.batching_.max_segments = std::min(request.owners, source.batching.max_segments);
   if (request.owners_alone) result.batching_.max_segments = 1;
   if (request.prompts_alone) result.batching_.join_prefill = false;
+  if (request.joined_prompt_rows != 0)
+    result.batching_.max_prompt_step_rows =
+        result.batching_.max_prompt_step_rows == 0
+            ? request.joined_prompt_rows
+            : std::min(result.batching_.max_prompt_step_rows, request.joined_prompt_rows);
   const auto rows = source.batching.max_segment_rows;
   result.batching_.max_segment_rows = rows == 0 ? source.max_rows : std::min(rows, source.max_rows);
   result.batching_.common_read |= request.common_read;

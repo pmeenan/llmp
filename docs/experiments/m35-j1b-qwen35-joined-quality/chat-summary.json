@@ -1,0 +1,56 @@
+{
+ "cells": {
+  "1": {
+   "alone": {
+    "runs": 5,
+    "decode_tok_s": 11.183705729933111,
+    "prefill_wall_s": 1.0031419430160895,
+    "greedy_ok": true
+   },
+   "joined": {
+    "runs": 5,
+    "decode_tok_s": 11.165370960342399,
+    "prefill_wall_s": 1.115554130054079,
+    "greedy_ok": true
+   },
+   "decode_ratio": 0.9983605819007165,
+   "prefill_wall_ratio": 1.112060100587566,
+   "pass": true
+  },
+  "2": {
+   "alone": {
+    "runs": 5,
+    "decode_tok_s": 20.545650968193367,
+    "prefill_wall_s": 2.0115870559820905,
+    "greedy_ok": true
+   },
+   "joined": {
+    "runs": 5,
+    "decode_tok_s": 20.395726642333425,
+    "prefill_wall_s": 2.0712398500181735,
+    "greedy_ok": true
+   },
+   "decode_ratio": 0.9927028680623438,
+   "prefill_wall_ratio": 1.0296545923074452,
+   "pass": true
+  },
+  "4": {
+   "alone": {
+    "runs": 5,
+    "decode_tok_s": 37.8868083182907,
+    "prefill_wall_s": 4.121618174947798,
+    "greedy_ok": true
+   },
+   "joined": {
+    "runs": 5,
+    "decode_tok_s": 38.18347964697405,
+    "prefill_wall_s": 4.26406677509658,
+    "greedy_ok": true
+   },
+   "decode_ratio": 1.0078304650576788,
+   "prefill_wall_ratio": 1.0345613286098696,
+   "pass": true
+  }
+ },
+ "pass": true
+}

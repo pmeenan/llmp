@@ -51,6 +51,10 @@ struct ComponentBuildOptions {
   // production remains separate until actual matched evidence selects it.
   bool trial_mixed_outputs = false;
   bool trial_mixed_causal = false;
+  // Internal matched A/B diagnostic: prompt chunks alone (true) or joined
+  // (false) in place of the admitted rule's `prompts_alone`. Joining still
+  // needs the components' own join_prefill; no CLI/settings activation.
+  std::optional<bool> prompts_alone{};
   // Nonzero only under the Server's admitted metadata bootstrap loan (its
   // default automatic startup): the node's startup execution cap. Derive and
   // pin this source's construction budget before graph construction.

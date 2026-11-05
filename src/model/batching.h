@@ -33,6 +33,12 @@ struct Batching {
   // Every owner's rows in one step (a wave's bound, DeepSeek's 16; 0:
   // unbounded).
   std::uint32_t max_step_rows = 0;
+  // Every owner's rows in one joined prompt step (0: unbounded): a prompt
+  // chunk joins its peers only while their rows stay within it, so joining
+  // never makes a step wider than its products' measured efficient width
+  // (a serving policy's PolicyRule::joined_prompt_rows; one owner's own
+  // chunk is bounded by max_segment_rows alone).
+  std::uint32_t max_prompt_step_rows = 0;
   // Joined groups within a step: consecutive owners while their rows fit
   // `group_rows` (the widest joined product, Qwen3.8's 16) and they number
   // at most `group_segments` (Gemma3's four-root attention carriers); 0
