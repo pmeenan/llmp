@@ -1136,6 +1136,63 @@ std::expected<Checkpoint, Error> Quantized(HfDirectory dir,
 
 }  // namespace
 
+std::expected<Checkpoint, Error> ReadSafetensorsSidecar(const std::filesystem::path& directory,
+                                                        std::string_view weights,
+                                                        std::string_view config,
+                                                        std::string_view architecture) {
+  const auto plain = [](std::string_view name) {
+    return !name.empty() && name != "." && name != ".." &&
+           name.find('/') == std::string_view::npos && NoControlCharacters(name);
+  };
+  if (!plain(weights) || !plain(config) || !weights.ends_with(kShardSuffix) ||
+      architecture.empty() || architecture.size() > kMaxArchitecture)
+    return Fail(Rule::kConfig, "a sidecar names a weights file, a document and an architecture");
+  auto root = CheckpointDirectory(directory);
+  if (!root) return std::unexpected(root.error());
+  auto document = OpenCheckpointFile(*root / std::string(config), 1);
+  if (!document) return std::unexpected(document.error());
+  auto text = ReadDocument(*document, kMaxConfigBytes, 1);
+  if (!text) return std::unexpected(text.error());
+  auto parsed =
+      ParseConfigDocument(*text, "a sidecar document larger than its cap",
+                          "a sidecar document is not valid JSON within the reader's limits");
+  if (!parsed) return std::unexpected(parsed.error());
+  auto metadata = FlattenMetadata(parsed->root(), kQuantizationMembers);
+  if (!metadata) return std::unexpected(metadata.error());
+  auto file = OpenCheckpointFile(*root / std::string(weights), 0);
+  if (!file) return std::unexpected(file.error());
+  ShardFormat format = ShardFormat::kNone;
+  std::vector<SkippedTensor> skipped;
+  auto tensors = ReadShard(*file, 0, format, skipped);
+  if (!tensors) return std::unexpected(tensors.error());
+  if (format == ShardFormat::kMlx) return Fail(Rule::kShards, "a sidecar in MLX's format", 0);
+  if (tensors->size() + skipped.size() > kMaxTensors)
+    return Fail(Rule::kBounds, "more tensors than the reader's cap", 0);
+  std::set<std::string_view> seen;
+  for (std::size_t t = 0; t < tensors->size(); ++t)
+    if (!seen.insert((*tensors)[t].name).second)
+      return Fail(Rule::kShards, "a tensor name twice", 0, ItemKind::kTensor, t);
+  Checkpoint c;
+  c.container = "safetensors";
+  c.architecture = std::string(architecture);
+  c.metadata = std::move(*metadata);
+  c.tensors = std::move(*tensors);
+  c.skipped_tensors = std::move(skipped);
+  c.files.push_back({.name = std::string(weights),
+                     .path = file->path,
+                     .bytes = file->bytes,
+                     .device = file->device,
+                     .inode = file->inode,
+                     .parsed = file->parsed});
+  c.files.push_back({.name = std::string(config),
+                     .path = document->path,
+                     .bytes = document->bytes,
+                     .device = document->device,
+                     .inode = document->inode,
+                     .parsed = {document->bytes, base::Sha256().Update(*text).Finish()}});
+  return c;
+}
+
 std::expected<Checkpoint, Error> ReadSafetensors(const std::filesystem::path& directory) {
   std::error_code ec;
   if (std::filesystem::exists(directory / "kokoro-v1_0.pth", ec) &&

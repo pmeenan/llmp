@@ -123,7 +123,8 @@ inline constexpr std::array<RouteDescriptor, 13> kRouteDescriptors = {{
      .stream_route = StreamRoute::kChatCompletions,
      .cooperative = false,
      .needs_dispatcher_slot = true,
-     .requires_text_model = true,
+     // A decision pipeline (ModelInfo::decision, checked below), no chat model.
+     .requires_text_model = false,
      .allows_stream = false,
      .is_sd_webui = false,
      .is_image_edit = false},

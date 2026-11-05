@@ -3683,13 +3683,13 @@ adapters (`EngineDecision`, `EngineEmbedding`, `EngineSpeech`,
   returns each owner's output). An equal row layout keeps the installed
   graphs and plans and compiles nothing (only the request is replaced);
   another layout is a geometry replacement, measured as an image's is,
-  whose plans start cold. **Known cost:** the layout is every owner's
-  exact row count, so batches of varied prompt or generation lengths replan
-  the typed stages nearly every time. Row buckets are not used because
-  padded rows are exact only for spatially row-independent stages and the
-  component flag that would say so (`row_local`) describes token rows;
-  a per-layout plan cache needs the staged executor to retain several
-  geometries. Either is owed before a route serves through the runner. Every request's branch is
+  whose plans start cold. The layout is every owner's exact rows and typed
+  ports. A kind whose typed stage masks padding may run a geometry larger
+  than its requests (`PipelineInput::typed_rows` and its ports): the
+  decision adapter keeps the installed head geometry while it holds a
+  batch and grows it to round counts otherwise, so similar batches replace
+  only the request (P1). Speech and video still replace their geometry per
+  exact layout (owed before their routes serve). Every request's branch is
   cleared after its token work: a pipeline keeps no conversation.
 - **Device ports** (`engine::HiddenPort`, the I2/I4 port contract). A tap
   edge's rows land in the first typed stage's *external* ports
@@ -3704,9 +3704,18 @@ adapters (`EngineDecision`, `EngineEmbedding`, `EngineSpeech`,
   cleared after). A tap edge's token stage measures hidden prompt shapes at
   setup (`ComponentBuildOptions::hidden_prompts`), and Setup refuses one
   whose hidden rows are not the edge's width. Only post-final-norm taps are
-  admitted: they are the rows the engine exports. Borrowed weight-row reads
-  (a typed stage binding the token stage's tensor) need the spatial
-  compiler's borrowed roles and are refused at admission until they exist.
+  admitted: they are the rows the engine exports. **Borrowed weight-row
+  reads** (P1): a typed stage may bind a tensor of the token stage only for
+  a `WeightRole::borrowable` role (a row-read table: `lookup.rows`, a
+  decision head's output-head rows); admission refuses any other borrowed
+  binding. The spatial compiler validates it against the lender's tensor
+  (`components::WithBorrowed`), its leaf (`WeightRef::stage` =
+  `kLentStage`) reads the token runner's resident resource in its source
+  encoding, and the staged executor leases the lender's extents its
+  programs touch (`StagedExecutionParts::borrowed`). A tap edge's typed
+  stage may take ports beside the rows (`SpatialBuildOptions::inputs`; a
+  decision head's layout, `spec/decision.h`); padded port rows are zeroed
+  on the token stage's stream before its export.
 - Every kind's route stays refused (`400`) until a P slice qualifies a
   composition of the kind; the generic runner's tests (a fake-backend
   end-to-end test, a Qwen2.5 0.5B GPU fixture with a trivial typed table

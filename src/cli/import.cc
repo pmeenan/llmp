@@ -16,12 +16,14 @@
 #include "base/json.h"
 #include "cli/cli.h"
 #include "import/archive_input.h"
+#include "import/decision_pipeline.h"
 #include "import/image_pipeline.h"
 #include "import/image_reuse.h"
 #include "import/normalize.h"
 #include "import/reader.h"
 #include "import/writer.h"
 #include "spec/mapping.h"
+#include "spec/mappings/clef.h"
 #include "spec/names.h"
 #include "spec/stored.h"
 
@@ -50,12 +52,14 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
           "                    transformer or vae for a configured spatial component)\n"
           "  --draft-head IDS  give the MTP drafter a selected draft head: IDS lists one\n"
           "                    decimal token ID a line, strictly ascending; their rows\n"
-          "                    of the checkpoint's lm_head.weight become its head\n");
+          "                    of the checkpoint's lm_head.weight become its head\n"
+          "  --decision-backbone ID  import a decision release's joint head (beside the\n"
+          "                    checkpoint) and compose it with this published backbone\n");
     return kExitUsage;
   };
   if (args.empty() || args[0].empty() || args[0].starts_with('-')) return usage();
   std::filesystem::path source(args[0]), store, draft_head;
-  std::string_view component, target_id;
+  std::string_view component, target_id, decision_backbone;
   std::map<std::string_view, std::string_view, std::less<>> reuse;
   const auto artifact_id = [](std::string_view id) {
     return id.size() == 64 && std::ranges::all_of(id, [](char c) {
@@ -90,7 +94,9 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
       const auto id = args[i + 1].substr(split + 1);
       if (!spec::names::IsName(role) || !artifact_id(id) || !reuse.emplace(role, id).second)
         return usage();
-    } else if (args[i] == "--draft-head" && draft_head.empty())
+    } else if (args[i] == "--decision-backbone" && decision_backbone.empty())
+      decision_backbone = args[i + 1];
+    else if (args[i] == "--draft-head" && draft_head.empty())
       draft_head = args[i + 1];
     else
       return usage();
@@ -104,6 +110,9 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
       }))
     return usage();
   if (!target_id.empty() && !artifact_id(target_id)) return usage();
+  if (!decision_backbone.empty() && (!artifact_id(decision_backbone) || !component.empty() ||
+                                     !target_id.empty() || !reuse.empty()))
+    return usage();
   std::optional<import::NormalizationTarget> target;
   if (!target_id.empty()) {
     auto opened = artifact::Artifact::Open(store / target_id);
@@ -126,6 +135,64 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
     source = std::move(*selected);
   }
   if (source.extension() == ".safetensors") source = source.parent_path();
+  if (!decision_backbone.empty()) {
+    // A decision release: its joint head as a component artifact, composed
+    // with the backbone its own import published (import/decision_pipeline.h).
+    auto backbone = artifact::Artifact::Open(store / decision_backbone);
+    if (!backbone || backbone->id() != decision_backbone)
+      return Failure(
+          err, {.rule = import::Rule::kUnsupported,
+                .reason = "--decision-backbone does not name a readable artifact in --store"});
+    // A release directory's joint head sidecar, or a Clef GGUF (its
+    // decision tensors beside the backbone's).
+    const bool gguf = source.extension() == ".gguf";
+    if (!gguf && !import::HasDecisionHead(source))
+      return Failure(err, {.rule = import::Rule::kFileType,
+                           .reason = "the source holds no joint_head.safetensors and config"});
+    auto head = gguf ? import::ReadCheckpoint(source) : import::ReadDecisionHead(source);
+    if (!head) return Failure(err, head.error());
+    std::vector<std::optional<base::Sha256Digest>> head_expected;
+    if (*archive) {
+      auto identities = import::ArchiveFileIdentities(**archive, head->files);
+      if (!identities) return Failure(err, identities.error());
+      head_expected = std::move(*identities);
+    }
+    auto taken = import::StoreLock::Acquire(store);
+    if (!taken) return Failure(err, taken.error());
+    auto plan = import::PlanDecisionPipeline(*head, *backbone);
+    if (!plan) return Failure(err, plan.error());
+    const auto& info = base::GetBuildInfo();
+    const std::string build = info.commit.empty()
+                                  ? "unknown"
+                                  : std::string(info.commit) + (info.modified ? ".dirty" : "");
+    auto written = import::WriteArtifact(plan->head, {.store = store,
+                                                      .lock = &*taken,
+                                                      .build = build,
+                                                      .expected = head_expected,
+                                                      .metadata_bytes = metadata});
+    if (!written) return Failure(err, written.error());
+    auto composed = import::WriteComposition({
+        .store = store,
+        .lock = &*taken,
+        .build = build,
+        .architecture = std::string(spec::mappings::kClefDecisionArchitecture),
+        .components = {{.role = "backbone",
+                        .artifact = std::string(decision_backbone),
+                        .architecture = backbone->model().architecture},
+                       {.role = "head",
+                        .artifact = written->id,
+                        .architecture = head->architecture}},
+        .files = {},
+        .expected = {},
+        .spec = plan->composition,
+    });
+    if (!composed) return Failure(err, composed.error());
+    if (!Print(out,
+               std::format("{} {}\n{} {}\n", written->reused ? "verified" : "published",
+                           written->id, composed->reused ? "verified" : "published", composed->id)))
+      return kExitFailure;
+    return kExitOk;
+  }
   auto input = import::ReadCheckpoint(source);
   if (!input) return Failure(err, input.error());
   std::vector<std::optional<base::Sha256Digest>> expected;

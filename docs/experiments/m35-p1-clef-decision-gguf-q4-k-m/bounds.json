@@ -1,0 +1,7 @@
+{
+ "clef-flash-gguf": {
+  "basis": "llama.cpp v0.6.0's own /v1/systemone on the same GGUF (jobs p1-ref-gguf3-*, spark): its flash-attention on/off spread over the 4 Jev requests it answers, every option, before any native run: 0.004235; each bound is twice it",
+  "probability_abs": 0.0085,
+  "batched_abs": 0.0085
+ }
+}

@@ -225,6 +225,10 @@ std::uint64_t RequestBytes(const SystemOneRequest& request) {
     for (const std::string& desc : q.option_descriptions) {
       bytes += desc.capacity();
     }
+    if (q.instructions_json) bytes += q.instructions_json->capacity();
+    bytes += q.option_json.capacity() * sizeof(std::string);
+    for (const std::string& text : q.option_json) bytes += text.capacity();
+    bytes += q.true_json.capacity() + q.false_json.capacity();
   }
   bytes += request.ignored.capacity() * sizeof(std::string);
   for (const std::string& name : request.ignored) {

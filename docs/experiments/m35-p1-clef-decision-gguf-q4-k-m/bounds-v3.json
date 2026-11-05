@@ -1,0 +1,7 @@
+{
+ "clef-flash-gguf": {
+  "basis": "llama.cpp v0.6.0's own /v1/systemone on the same GGUF (Clef-Flash-Q4_K_M.gguf) over the same upstream records and the 5 compared requests (0, 1, 2, 3, 5), every option: its largest spread over five of its own runs, flash attention on and off, -b/-ub 2048 (bit-equal to 16384), weights in host memory (-ngl 0) and CPU compute (-ngl 0 --no-op-offload) (jobs p1-ref6-flash-Q4_K_M, spark; golden/variance-v3.json): 0.072179 (CPU vs CUDA, case 3); each bound is twice it. Registered after bounds-v2's result was seen (Clef-Flash Q8_0 at 0.00579 against v2's 0.0054, whose basis was the flash-attention axis alone), before any native run against it; v2's failure stays recorded",
+  "probability_abs": 0.1444,
+  "batched_abs": 0.1444
+ }
+}

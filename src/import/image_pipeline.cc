@@ -279,7 +279,8 @@ std::expected<ComponentPlan, Error> PlanComponent(
     const Checkpoint& comp, std::span<const model::ImageTensor> expected_tensors,
     std::span<const std::string_view> ignored, const spec::ModelSpec& spec,
     std::vector<ComponentGroup> groups, std::span<const std::string_view> ignored_prefixes,
-    std::span<const spec::RecipeExpansion::Tensor> recipe_inventory) {
+    std::span<const spec::RecipeExpansion::Tensor> recipe_inventory,
+    std::span<const components::SpatialBuildOptions::Borrowed> lent) {
   if (comp.container != "safetensors" && comp.container != "gguf")
     return Bad("image component uses an unsupported source container", Rule::kContainer);
   struct PhysicalExtent {
@@ -419,9 +420,18 @@ std::expected<ComponentPlan, Error> PlanComponent(
     if (found->dims != contract.source_dims)
       return Bad("a source tensor's raw header dimensions differ from its recipe contract");
   }
-  if (auto valid =
-          components::ValidateSpec(spec, canonical.tensors, components::ValidationPurpose::kImport);
-      !valid) {
+  // A typed stage's borrowed bindings (a decision head's lexical rows)
+  // validate against the lending stage's tensors (components::WithBorrowed).
+  if (!lent.empty()) {
+    auto view = components::WithBorrowed(spec, canonical.tensors, lent);
+    if (!view) return Bad("a component's borrowed binding names no lent row table");
+    if (auto valid = components::ValidateSpec(view->spec, view->tensors,
+                                              components::ValidationPurpose::kImport);
+        !valid)
+      return Bad("a component's spec does not bind its own and lent tensors");
+  } else if (auto valid = components::ValidateSpec(spec, canonical.tensors,
+                                                   components::ValidationPurpose::kImport);
+             !valid) {
     return Bad("a component's spec does not bind its tensors");
   }
   return ComponentPlan{

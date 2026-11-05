@@ -2077,7 +2077,7 @@ TEST_F(GgmlExtOpsTest, ElementwiseFunctionsMatchTheReference) {
     double (*reference)(double);
     bool positive;
   };
-  const std::array<Function, 10> functions = {{
+  const std::array<Function, 11> functions = {{
       {"abs", ggml_abs, [](double v) { return std::abs(v); }, false},
       {"sgn", ggml_sgn,
        [](double v) {
@@ -2096,6 +2096,8 @@ TEST_F(GgmlExtOpsTest, ElementwiseFunctionsMatchTheReference) {
       {"softplus", ggml_softplus, [](double v) { return v > 20.0 ? v : std::log1p(std::exp(v)); },
        false},
       {"sqrt", ggml_sqrt, [](double v) { return std::sqrt(v); }, true},
+      {"gelu_erf", ggml_gelu_erf,
+       [](double v) { return 0.5 * v * (1.0 + std::erf(v / std::sqrt(2.0))); }, false},
   }};
   for (const Function& function : functions) {
     const std::vector<float>& in = function.positive ? positive : x;
@@ -2119,7 +2121,7 @@ TEST_F(GgmlExtOpsTest, ElementwiseFunctionsMatchTheReference) {
   ExpectNmse(Download(gate), want, kDefaultNmse, "sigmoid in place");
   // A function not launched here is refused.
   ggml_tensor* other = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kWidth, kRows), x);
-  EXPECT_EQ(FailedCode(kg::Unary(launch(), Place(ggml_gelu_erf(c(), other)))),
+  EXPECT_EQ(FailedCode(kg::Unary(launch(), Place(ggml_gelu_quick(c(), other)))),
             KernelError::kRejected);
 }
 

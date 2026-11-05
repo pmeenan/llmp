@@ -2,13 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "runtime/service_backend.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <thread>
 
 #include "base/json.h"
 #include "base/media.h"
+#include "runtime/engine_pipeline.h"
 
 namespace llmp::runtime::service_detail {
 namespace {
@@ -43,6 +46,7 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
     if (m != nullptr || entry.composition) {
       models.push_back(
           {.name = entry.name, .chat = false, .context = 0, .render_bytes = 0, .image = is_image});
+      models.back().decision = m != nullptr && dynamic_cast<const EngineDecision*>(m) != nullptr;
     }
   }
   return models;
@@ -520,18 +524,127 @@ std::expected<std::uint32_t, api::Error> NodeBackend::CountTokens(const api::Cha
 
 std::expected<api::SystemOneResult, api::Error> NodeBackend::Decide(
     const api::SystemOneRequest& request, api::Exchange& exchange) {
-  (void)exchange;
+  const std::array requests{&request};
+  const std::array exchanges{&exchange};
+  auto out = DecideBatch(requests, exchanges);
+  return std::move(out.front());
+}
+
+std::size_t NodeBackend::DecisionBatchCapacity(std::string_view model) {
+  auto* decision = dynamic_cast<EngineDecision*>(server_.Find(model));
+  return decision != nullptr ? std::max<std::size_t>(decision->batch_capacity(), 1) : 1;
+}
+
+// One decision batch (rule 11: requests to one decision model batch): each
+// member's record prepared alone (its own refusal is its own: a bad member
+// never fails or names its peers to them), each admitted with the batch's
+// whole work (its prefills run one after another), the model swapped in
+// once, one EngineDecision::Decide over the members still waiting, each
+// answered; a member cancelled before the batch runs is answered 499 and
+// left out, one cancelled while it runs is answered 499 (the batch goes on
+// while any member waits).
+std::vector<std::expected<api::SystemOneResult, api::Error>> NodeBackend::DecideBatch(
+    std::span<const api::SystemOneRequest* const> requests,
+    std::span<api::Exchange* const> exchanges) {
+  using Result = std::expected<api::SystemOneResult, api::Error>;
+  std::vector<Result> out(requests.size(), std::unexpected(Failure(500, "not run")));
   server_.TouchActivity();
-  Served* m = server_.Find(request.model);
+  if (requests.empty()) return out;
+  const auto& model = requests.front()->model;
+  Served* m = server_.Find(model);
   if (m == nullptr) {
-    return std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
+    for (auto& r : out)
+      r = std::unexpected(Failure(404, "The model does not exist", "model_not_found", "model"));
+    return out;
   }
-  // No decision pipeline is served yet: Clef's backbone hidden-state export,
-  // its joint head as a component and the decision adapter are M3.5 work
-  // (docs/plan.md). Until then the route refuses rather than score.
-  return std::unexpected(
-      Failure(400, std::format("model '{}' does not support schema decisions", request.model),
-              "invalid_model_type", "model"));
+  auto* decision = dynamic_cast<EngineDecision*>(m);
+  if (decision == nullptr) {
+    for (auto& r : out)
+      r = std::unexpected(
+          Failure(400, std::format("model '{}' does not support schema decisions", model),
+                  "invalid_model_type", "model"));
+    return out;
+  }
+  std::uint64_t swap_bytes = 0;
+  if (server_.resident() != m) {
+    swap_bytes = m->weight_read_bytes();
+    if (auto* resident = server_.resident(); resident != nullptr && resident->llm())
+      swap_bytes += static_cast<Llm&>(*resident).state_snapshot_bytes();
+  }
+  // Each member's record, alone.
+  std::vector<std::optional<EngineDecision::Prepared>> prepared(requests.size());
+  std::vector<std::size_t> live;
+  std::uint64_t rows = 0;
+  for (std::size_t i = 0; i < requests.size(); ++i) {
+    if (requests[i]->model != model) {
+      out[i] = std::unexpected(Failure(500, "a decision batch spans two models"));
+      continue;
+    }
+    auto one = decision->Prepare(*requests[i]);
+    if (!one) {
+      out[i] = std::unexpected(one.error());
+      continue;
+    }
+    rows += one->record.tokens.size();
+    prepared[i] = std::move(*one);
+    live.push_back(i);
+  }
+  // The batch's prefills run one after another (the token stage's prompt
+  // chunks run alone): every member's deadline and beats allow all of them.
+  const auto work = static_cast<std::uint32_t>(
+      std::clamp<std::uint64_t>(rows, 1, std::numeric_limits<std::uint32_t>::max()));
+  std::erase_if(live, [&](std::size_t i) {
+    if (exchanges[i]->Admit(
+            {.prompt_tokens = work, .max_tokens = 1, .swap_bytes = swap_bytes, .floors = {}}))
+      return false;
+    out[i] = std::unexpected(Failure(499, "decision cancelled at admission", "cancelled"));
+    return true;
+  });
+  const auto drop_cancelled = [&](std::string_view when) {
+    std::erase_if(live, [&](std::size_t i) {
+      if (exchanges[i]->Continue()) return false;
+      out[i] =
+          std::unexpected(Failure(499, std::format("decision cancelled {}", when), "cancelled"));
+      return true;
+    });
+  };
+  if (live.empty()) return out;
+  if (server_.resident() != m) {
+    for (const auto i : live) (void)exchanges[i]->Next(Phase::kSwap, swap_bytes);
+    drop_cancelled("before model swap");
+    if (live.empty()) return out;
+  }
+  if (auto refused = ActivateFor(*m, "the decision model"); refused) {
+    for (const auto i : live) out[i] = std::unexpected(*refused);
+    return out;
+  }
+  for (const auto i : live) (void)exchanges[i]->Next(Phase::kPrefill, work);
+  drop_cancelled("after model swap");
+  if (live.empty()) return out;
+  std::vector<const api::SystemOneRequest*> batch;
+  std::vector<const EngineDecision::Prepared*> records;
+  for (const auto i : live) {
+    batch.push_back(requests[i]);
+    records.push_back(&*prepared[i]);
+  }
+  auto decided = decision->Decide(batch, records, [&] {
+    return std::ranges::any_of(live, [&](std::size_t i) { return exchanges[i]->Continue(); });
+  });
+  if (!decided) {
+    std::optional<api::Error> hung;
+    if (server_.node().TakeHangCancelled())
+      hung = RecoverFromHang(*m, std::format("{}'s request", m->name()));
+    for (const auto i : live) out[i] = std::unexpected(hung ? *hung : decided.error());
+    return out;
+  }
+  for (std::size_t k = 0; k < live.size(); ++k) {
+    const auto i = live[k];
+    out[i] = exchanges[i]->Continue()
+                 ? Result(std::move((*decided)[k]))
+                 : Result(std::unexpected(
+                       Failure(499, "decision cancelled during execution", "cancelled")));
+  }
+  return out;
 }
 
 namespace {

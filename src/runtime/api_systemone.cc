@@ -73,6 +73,7 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
         request.state = std::string(v.string());
       } else {
         json::AppendValue(v, request.state);
+        request.state_json = true;
       }
     } else if (key == "questions") {
       questions_node = v;
@@ -158,11 +159,13 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
           q.prompt = std::string(val.string());
         }
       } else if (key == "instructions") {
-        if (!val.is_null() && !val.is_string()) {
-          return Bad("question instructions must be a string", "questions");
-        }
         if (val.is_string()) {
           q.instructions = std::string(val.string());
+        } else if (val.is_object() || val.is_array()) {
+          q.instructions_json.emplace();
+          json::AppendValue(val, *q.instructions_json);
+        } else if (!val.is_null()) {
+          return Bad("question instructions must be a string, an object or an array", "questions");
         }
       } else if (key == "criteria") {
         if (!val.is_null()) {
@@ -175,13 +178,15 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
       } else if (key == "levels") {
         if (val.is_integer()) {
           auto lvl = val.int64();
-          if (lvl && *lvl >= 2 && *lvl <= 10) {
+          // A count, not descriptions (no level list is made of it): any
+          // positive 32-bit count; what serves it reads the criteria.
+          if (lvl && *lvl >= 1 && *lvl <= UINT32_MAX) {
             q.levels = static_cast<std::uint32_t>(*lvl);
           } else {
-            return Bad("levels must be an integer between 2 and 10", "levels");
+            return Bad("levels must be a positive integer", "levels");
           }
         } else {
-          return Bad("levels must be an integer between 2 and 10", "levels");
+          return Bad("levels must be a positive integer", "levels");
         }
       } else {
         ignored.Add(std::format("questions.{}.", q.id), key);
@@ -206,13 +211,18 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
           for (std::size_t ci = 0; ci < criteria_node->size(); ++ci) {
             const std::string_view ckey = criteria_node->key(ci);
             const json::Value cval = criteria_node->member(ci);
-            if (!cval.is_string()) {
-              return Bad("noul criteria object values must be strings", "criteria");
+            if (cval.is_number() || cval.is_bool()) {
+              return Bad("noul criteria values must be strings, objects, arrays or null",
+                         "criteria");
             }
+            std::string text;
+            json::AppendValue(cval, text);
             if (ckey == "true") {
-              q.criteria = std::string(cval.string());
+              if (cval.is_string()) q.criteria = std::string(cval.string());
+              q.true_json = std::move(text);
             } else if (ckey == "false") {
-              q.false_criteria = std::string(cval.string());
+              if (cval.is_string()) q.false_criteria = std::string(cval.string());
+              q.false_json = std::move(text);
             } else {
               return Bad(std::format("unsupported noul criteria key: {}", ckey), "criteria");
             }
@@ -228,25 +238,30 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
       }
       if (!options_node && criteria_node && criteria_node->is_object()) {
         const std::size_t num_opts = criteria_node->size();
-        if (num_opts < 2 || num_opts > kMaxSystemOneOptions) {
-          return Bad(std::format("choice options must have between 2 and {} elements",
-                                 kMaxSystemOneOptions),
-                     "criteria");
+        // No count cap (D-102): the request's bytes bound it.
+        if (num_opts < 1) {
+          return Bad("choice criteria must not be empty", "criteria");
         }
         std::set<std::string> seen_opts;
         for (std::size_t opt_idx = 0; opt_idx < num_opts; ++opt_idx) {
           const std::string_view opt_key = criteria_node->key(opt_idx);
           const json::Value opt_val = criteria_node->member(opt_idx);
-          if (opt_key.empty() || !opt_val.is_string() || opt_val.string().empty()) {
-            return Bad("choice criteria keys and descriptions must be non-empty strings",
-                       "criteria");
+          // TypeSafe's criteria: a description (string, object or array),
+          // or null for a choice named alone.
+          if (opt_key.empty() || opt_val.is_number() || opt_val.is_bool()) {
+            return Bad(
+                "choice criteria keys must be non-empty and their descriptions strings, "
+                "objects, arrays or null",
+                "criteria");
           }
           std::string opt_id(opt_key);
           if (!seen_opts.insert(opt_id).second) {
             return Bad(std::format("duplicate choice option: {}", opt_id), "criteria");
           }
           q.options.push_back(std::move(opt_id));
-          q.option_descriptions.push_back(std::string(opt_val.string()));
+          q.option_descriptions.push_back(opt_val.is_string() ? std::string(opt_val.string())
+                                                              : std::string());
+          json::AppendValue(opt_val, q.option_json.emplace_back());
         }
       } else {
         const auto& arr_node =
@@ -257,10 +272,8 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
           return Bad("choice question requires an options array or criteria object", "options");
         }
         const std::size_t num_opts = arr_node->size();
-        if (num_opts < 2 || num_opts > kMaxSystemOneOptions) {
-          return Bad(std::format("choice options must have between 2 and {} elements",
-                                 kMaxSystemOneOptions),
-                     "options");
+        if (num_opts < 1) {
+          return Bad("choice options must not be empty", "options");
         }
         std::set<std::string> seen_opts;
         for (std::size_t opt_idx = 0; opt_idx < num_opts; ++opt_idx) {
@@ -288,6 +301,18 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
           if (!seen_opts.insert(opt_id).second) {
             return Bad(std::format("duplicate choice option: {}", opt_id), "options");
           }
+          // As sent: a choice named alone has no description (upstream's
+          // criteria {"id": null}); an object's description as written.
+          std::string described = "null";
+          if (opt_val.is_object()) {
+            auto given = opt_val.find("description");
+            if (!given) given = opt_val.find("criteria");
+            if (given && !given->is_null()) {
+              described.clear();
+              json::AppendValue(*given, described);
+            }
+          }
+          q.option_json.push_back(std::move(described));
           q.options.push_back(std::move(opt_id));
           q.option_descriptions.push_back(std::move(opt_desc));
         }
@@ -301,6 +326,10 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
               q.option_descriptions.resize(q.options.size());
             }
             q.option_descriptions[opt_idx] = std::string(desc_v->string());
+            if (opt_idx < q.option_json.size()) {
+              q.option_json[opt_idx].clear();
+              json::AppendValue(*desc_v, q.option_json[opt_idx]);
+            }
           }
         }
       }
@@ -321,8 +350,8 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
           return Bad("score legend/options must be an array", "legend");
         }
         const std::size_t num_lvls = list_node->size();
-        if (num_lvls < 2 || num_lvls > 10) {
-          return Bad("score levels must be between 2 and 10", "legend");
+        if (num_lvls < 1) {
+          return Bad("score criteria must not be empty", "legend");
         }
         if (q.levels && *q.levels != num_lvls) {
           return Bad("levels count must match legend/options array length", "levels");
@@ -330,19 +359,20 @@ std::expected<SystemOneRequest, Error> ParseSystemOneRequest(std::string_view bo
         q.levels = static_cast<std::uint32_t>(num_lvls);
         for (std::size_t lvl_idx = 0; lvl_idx < num_lvls; ++lvl_idx) {
           const json::Value lvl_val = list_node->at(lvl_idx);
-          if (!lvl_val.is_string() || lvl_val.string().empty()) {
-            return Bad("score legend/options elements must be non-empty strings", "legend");
+          if (!lvl_val.is_string() && !lvl_val.is_object() && !lvl_val.is_array()) {
+            return Bad("score levels must be strings, objects or arrays", "legend");
           }
-          q.options.push_back(std::string(lvl_val.string()));
+          std::string text;
+          json::AppendValue(lvl_val, text);
+          q.options.push_back(lvl_val.is_string() ? std::string(lvl_val.string()) : text);
+          q.option_json.push_back(std::move(text));
         }
-      } else if (q.levels) {
-        for (std::uint32_t lvl = 1; lvl <= *q.levels; ++lvl) {
-          q.options.push_back(std::to_string(lvl));
-        }
-      } else {
-        return Bad("score question requires levels (2..10) or a legend/options/criteria array",
-                   "levels");
+      } else if (!q.levels) {
+        return Bad("score question requires criteria (or a legend/options array, or levels)",
+                   "criteria");
       }
+      // levels alone names no level: a decision model refuses it
+      // (runtime/decision_record.h DecisionOptions), as upstream does.
     }
 
     request.questions.push_back(std::move(q));
@@ -407,6 +437,7 @@ SystemOneAnswer EvaluateSystemOneQuestion(const SystemOneQuestion& question,
   if (question.type == SystemOneQuestionType::kNoul) {
     const double p_true = (n >= 2) ? answer.probabilities[1] : answer.probabilities[0];
     answer.noul_true = (p_true >= 0.5);
+    answer.noul_probability = p_true;
     answer.confidence = std::clamp((answer.top_probability - 0.5) / 0.5, 0.0, 1.0);
   } else if (question.type == SystemOneQuestionType::kChoice) {
     if (best_idx < question.options.size()) {
@@ -482,79 +513,6 @@ SystemOneRenderedPrompt RenderSystemOnePrompt(const SystemOneRequest& request) {
   }
 
   return prompt;
-}
-
-std::string SystemOneJson(std::string_view id, std::string_view model,
-                          const SystemOneResult& result) {
-  std::string out;
-  out.reserve(512 + result.answers.size() * 128);
-  out += "{\"id\":";
-  json::AppendQuoted(id, out);
-  out += ",\"model\":";
-  json::AppendQuoted(model, out);
-  out += ",\"answers\":[";
-  for (std::size_t i = 0; i < result.answers.size(); ++i) {
-    if (i > 0) {
-      out += ",";
-    }
-    const auto& ans = result.answers[i];
-    out += "{\"id\":";
-    json::AppendQuoted(ans.question_id, out);
-    out += ",\"type\":";
-    switch (ans.type) {
-      case SystemOneQuestionType::kNoul:
-        out += "\"noul\"";
-        break;
-      case SystemOneQuestionType::kChoice:
-        out += "\"choice\"";
-        break;
-      case SystemOneQuestionType::kScore:
-        out += "\"score\"";
-        break;
-    }
-    out += std::format(",\"confidence\":{:.6f},\"top_probability\":{:.6f},\"probabilities\":[",
-                       ans.confidence, ans.top_probability);
-    for (std::size_t j = 0; j < ans.probabilities.size(); ++j) {
-      if (j > 0) {
-        out += ",";
-      }
-      out += std::format("{:.6f}", ans.probabilities[j]);
-    }
-    out += "]";
-    if (ans.type == SystemOneQuestionType::kNoul) {
-      const bool val = ans.noul_true.value_or(false);
-      out += std::format(",\"value\":{},\"answer\":{}", val ? "true" : "false",
-                         val ? "true" : "false");
-    } else if (ans.type == SystemOneQuestionType::kChoice) {
-      if (ans.choice_answer) {
-        out += ",\"value\":";
-        json::AppendQuoted(*ans.choice_answer, out);
-        out += ",\"answer\":";
-        json::AppendQuoted(*ans.choice_answer, out);
-      }
-    } else if (ans.type == SystemOneQuestionType::kScore) {
-      if (ans.score_value) {
-        out +=
-            std::format(",\"value\":{:.4f},\"answer\":{:.4f}", *ans.score_value, *ans.score_value);
-      }
-      out += ",\"legend\":[";
-      for (std::size_t j = 0; j < ans.legend.size(); ++j) {
-        if (j > 0) {
-          out += ",";
-        }
-        json::AppendQuoted(ans.legend[j], out);
-      }
-      out += "]";
-    }
-    out += "}";
-  }
-  out += "],\"usage\":";
-  out += std::format(
-      R"({{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}})",
-      result.usage.prompt_tokens, result.usage.completion_tokens,
-      std::uint64_t{result.usage.prompt_tokens} + std::uint64_t{result.usage.completion_tokens});
-  out += "}";
-  return out;
 }
 
 }  // namespace llmp::runtime::api

@@ -209,6 +209,11 @@ struct WeightRole {
   // A stored ordering convention governing every encoded part of this role.
   std::string_view ordering_fold{};
   ImportTransform import_transform{};
+  // A read-only table read by rows (GetRows) that another stage of a
+  // composition may hold (spec::WeightBinding::stage): a decision head's
+  // read of its backbone's output-head rows. Only such a role binds a
+  // borrowed tensor in a typed stage (components/spatial.h WithBorrowed).
+  bool borrowable = false;
 };
 
 // The geometry of a component's head-ordering fold (WeightRole::

@@ -1,0 +1,376 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "config.json",
+     "sha256": "c42e88892bd3fd84e8276b2ad90df58c1c3b797676ea161035006a72ad468c58",
+     "size": 3688
+    },
+    {
+     "path": "joint_head.safetensors",
+     "sha256": "a010ac04f078e699988e4049cbea5e62c962393f59fec366640b64e8d69a4953",
+     "size": 256125024
+    },
+    {
+     "path": "joint_head_config.json",
+     "sha256": "890be585d75b981201eb96a35f98a9967afe37bc8d220cfdea2e72d56507534f",
+     "size": 119
+    },
+    {
+     "path": "joint_schema_model.py",
+     "sha256": "0e304cf7c6500e8bb59bef7e2afd2c6373f82596dfb3b57d1aa93c175e2dc3a3",
+     "size": 23263
+    },
+    {
+     "path": "tokenizer.json",
+     "sha256": "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
+     "size": 19989325
+    },
+    {
+     "path": "tokenizer_config.json",
+     "sha256": "91a08f825d370d085d692e04cf117cdd7faad7bf18e996f1e6031b6dab03db72",
+     "size": 1075
+    }
+   ],
+   "repo": "Cloudflare/clef",
+   "revision": "2f3de3dd85f379784083b0814d997ab627200f0c"
+  }
+ ],
+ "command": "tools/reference/clef_decision_golden.sh clef OUT",
+ "date": "2026-11-04T23:22:26Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/clef_decision_golden.py",
+ "host": "spark-c4e2",
+ "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+ "inputs": {
+  "requests": [
+   {
+    "model": "clef",
+    "questions": {
+     "urgent": {
+      "instructions": "Does the customer need a response today?",
+      "type": "noul"
+     }
+    },
+    "state": "Customer: my order #4411 arrived broken and I need a replacement before Friday's event or I will cancel."
+   },
+   {
+    "model": "clef",
+    "questions": {
+     "mentions_price": {
+      "instructions": "Does the review mention price?",
+      "type": "noul"
+     },
+     "sentiment": {
+      "criteria": {
+       "mixed": "Clearly both favourable and unfavourable.",
+       "negative": "Mostly unfavourable.",
+       "positive": "Mostly favourable."
+      },
+      "instructions": "Overall sentiment of the review.",
+      "type": "choice"
+     }
+    },
+    "state": "The battery lasts two days and the screen is gorgeous, but at this price I expected a charger in the box."
+   },
+   {
+    "model": "clef",
+    "questions": {
+     "quality": {
+      "criteria": [
+       "wrong",
+       "mostly wrong",
+       "partly right",
+       "mostly right",
+       "fully correct"
+      ],
+      "instructions": "How correct is the answer?",
+      "type": "score"
+     }
+    },
+    "state": {
+     "answer": "It boils at 100 degrees Celsius, which is 212 Fahrenheit.",
+     "grader": {
+      "strict": true,
+      "version": 2.5
+     },
+     "question": "What is the boiling point of water at sea level?"
+    }
+   },
+   {
+    "model": "clef",
+    "questions": {
+     "category": {
+      "criteria": {
+       "account": "Logins, passwords or permissions.",
+       "billing": "Invoices, payments or refunds.",
+       "hardware": "Physical devices and peripherals.",
+       "network": "Connectivity, VPN, Wi-Fi or DNS."
+      },
+      "type": "choice"
+     },
+     "escalate": {
+      "type": "noul"
+     },
+     "priority": {
+      "criteria": [
+       "low",
+       "normal",
+       "high"
+      ],
+      "instructions": "Operational priority.",
+      "type": "score"
+     },
+     "regression": {
+      "criteria": {
+       "false": "No change preceded it.",
+       "true": "It began after an update or change."
+      },
+      "instructions": "Did the problem start after a change?",
+      "type": "noul"
+     }
+    },
+    "state": {
+     "ticket": {
+      "body": "Since the update the VPN disconnects hourly; reconnecting works.",
+      "id": 9021,
+      "subject": "VPN drops every hour",
+      "tier": "enterprise"
+     }
+    }
+   },
+   {
+    "model": "clef",
+    "questions": {
+     "anomaly": {
+      "instructions": "Is any single transaction far above the others?",
+      "type": "noul"
+     },
+     "budget": {
+      "criteria": [
+       "poor",
+       "fair",
+       "good",
+       "excellent"
+      ],
+      "instructions": "How disciplined is the spending?",
+      "type": "score"
+     },
+     "top_category": {
+      "criteria": {
+       "airline": "Air travel.",
+       "cafe": "Cafes.",
+       "fuel": "Fuel.",
+       "grocer": "Groceries.",
+       "pharmacy": "Pharmacy."
+      },
+      "instructions": "Where is most money spent?",
+      "type": "choice"
+     }
+    },
+    "state": {
+     "ledger": [
+      {
+       "amount": 15.75,
+       "date": "2026-10-01",
+       "flag": false,
+       "merchant": "fuel"
+      },
+      {
+       "amount": 31.5,
+       "date": "2026-10-02",
+       "flag": false,
+       "merchant": "pharmacy"
+      },
+      {
+       "amount": 47.25,
+       "date": "2026-10-03",
+       "flag": false,
+       "merchant": "airline"
+      },
+      {
+       "amount": 63.0,
+       "date": "2026-10-04",
+       "flag": false,
+       "merchant": "cafe"
+      },
+      {
+       "amount": 78.75,
+       "date": "2026-10-05",
+       "flag": false,
+       "merchant": "grocer"
+      },
+      {
+       "amount": 94.5,
+       "date": "2026-10-06",
+       "flag": false,
+       "merchant": "fuel"
+      },
+      {
+       "amount": 94.5,
+       "date": "2026-10-07",
+       "flag": false,
+       "merchant": "pharmacy"
+      },
+      {
+       "amount": 110.25,
+       "date": "2026-10-08",
+       "flag": false,
+       "merchant": "airline"
+      },
+      {
+       "amount": 126.0,
+       "date": "2026-10-09",
+       "flag": true,
+       "merchant": "cafe"
+      },
+      {
+       "amount": 141.75,
+       "date": "2026-10-10",
+       "flag": false,
+       "merchant": "grocer"
+      },
+      {
+       "amount": 157.5,
+       "date": "2026-10-11",
+       "flag": false,
+       "merchant": "fuel"
+      },
+      {
+       "amount": 173.25,
+       "date": "2026-10-12",
+       "flag": false,
+       "merchant": "pharmacy"
+      },
+      {
+       "amount": 189.0,
+       "date": "2026-10-13",
+       "flag": false,
+       "merchant": "airline"
+      },
+      {
+       "amount": 189.0,
+       "date": "2026-10-14",
+       "flag": false,
+       "merchant": "cafe"
+      },
+      {
+       "amount": 204.75,
+       "date": "2026-10-15",
+       "flag": false,
+       "merchant": "grocer"
+      },
+      {
+       "amount": 220.5,
+       "date": "2026-10-16",
+       "flag": false,
+       "merchant": "fuel"
+      },
+      {
+       "amount": 236.25,
+       "date": "2026-10-17",
+       "flag": false,
+       "merchant": "pharmacy"
+      },
+      {
+       "amount": 252.0,
+       "date": "2026-10-18",
+       "flag": true,
+       "merchant": "airline"
+      },
+      {
+       "amount": 267.75,
+       "date": "2026-10-19",
+       "flag": false,
+       "merchant": "cafe"
+      },
+      {
+       "amount": 283.5,
+       "date": "2026-10-20",
+       "flag": false,
+       "merchant": "grocer"
+      },
+      {
+       "amount": 283.5,
+       "date": "2026-10-21",
+       "flag": false,
+       "merchant": "fuel"
+      },
+      {
+       "amount": 299.25,
+       "date": "2026-10-22",
+       "flag": false,
+       "merchant": "pharmacy"
+      },
+      {
+       "amount": 315.0,
+       "date": "2026-10-23",
+       "flag": false,
+       "merchant": "airline"
+      },
+      {
+       "amount": 330.75,
+       "date": "2026-10-24",
+       "flag": false,
+       "merchant": "cafe"
+      },
+      {
+       "amount": 346.5,
+       "date": "2026-10-25",
+       "flag": false,
+       "merchant": "grocer"
+      },
+      {
+       "amount": 362.25,
+       "date": "2026-10-26",
+       "flag": false,
+       "merchant": "fuel"
+      },
+      {
+       "amount": 378.0,
+       "date": "2026-10-27",
+       "flag": true,
+       "merchant": "pharmacy"
+      },
+      {
+       "amount": 378.0,
+       "date": "2026-10-28",
+       "flag": false,
+       "merchant": "airline"
+      },
+      {
+       "amount": 393.75,
+       "date": "2026-10-29",
+       "flag": false,
+       "merchant": "cafe"
+      },
+      {
+       "amount": 409.5,
+       "date": "2026-10-30",
+       "flag": false,
+       "merchant": "grocer"
+      }
+     ],
+     "owner": "household"
+    }
+   },
+   {
+    "model": "clef",
+    "questions": {
+     "is_greeting": {
+      "type": "noul"
+     }
+    },
+    "state": "ok"
+   }
+  ]
+ },
+ "outputs": {
+  "clef_decision_golden.json": {
+   "bytes": 42753,
+   "sha256": "78245cbb0812fb7ed01fcdfb6d9956add71a7538ca46d4b8142234689a751e61"
+  }
+ },
+ "source_pin": "upstream joint_schema_model.py of the revision; transformers==5.22.1, torch 2.13.0a0+9186a08b2c.nv26.07"
+}

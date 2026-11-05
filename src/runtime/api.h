@@ -231,7 +231,6 @@ struct Usage {
 // ---------------------------------------------------------------- Jev / SystemOne decision API
 // (D-101)
 
-inline constexpr std::size_t kMaxSystemOneOptions = 128;
 
 enum class SystemOneQuestionType : std::uint8_t { kNoul, kChoice, kScore };
 
@@ -245,11 +244,21 @@ struct SystemOneQuestion {
   std::vector<std::string> options;
   std::vector<std::string> option_descriptions;
   std::optional<std::uint32_t> levels;
+  // As sent (minimal JSON text): instructions that are not a string, and
+  // each option's description ("null": none), which a decision model renders
+  // as its record does (runtime/decision_record.h); noul's true and false
+  // criteria likewise (empty: not given).
+  std::optional<std::string> instructions_json;
+  std::vector<std::string> option_json;
+  std::string true_json, false_json;
 };
 
 struct SystemOneRequest {
   std::string model;
+  // The state as sent: a string's text, or (state_json) a JSON value's
+  // minimal text, which a decision model renders as its record does.
   std::string state;
+  bool state_json = false;
   std::vector<SystemOneQuestion> questions;
   std::vector<std::string> ignored;
 };
@@ -261,6 +270,7 @@ struct SystemOneAnswer {
   double top_probability = 0.0;
   std::vector<double> probabilities;
   std::optional<bool> noul_true;
+  std::optional<double> noul_probability;  // P(true)
   std::optional<std::string> choice_answer;
   std::optional<double> score_value;
   std::vector<std::string> legend;
@@ -306,10 +316,6 @@ SystemOneAnswer EvaluateSystemOneQuestion(const SystemOneQuestion& question,
 
 // Renders the canonical Clef/SystemOne joint prompt and computes exact byte spans.
 SystemOneRenderedPrompt RenderSystemOnePrompt(const SystemOneRequest& request);
-
-// Serializes a SystemOneResult to TypeSafe Jev OpenAPI 0.2.0 JSON.
-std::string SystemOneJson(std::string_view id, std::string_view model,
-                          const SystemOneResult& result);
 
 // ---------------------------------------------------------------- Media Generation (D-101, D-102)
 

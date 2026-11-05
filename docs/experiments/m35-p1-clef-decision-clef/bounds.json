@@ -1,0 +1,7 @@
+{
+ "clef-bf16": {
+  "basis": "upstream joint_schema_model.py over transformers BF16 on Cloudflare/clef@2f3de3dd (job p1-ref-clef, spark; its float32 copy does not fit the Spark, so the truth is the BF16 release as upstream loads it): its own spread over the 6 Jev requests, every option, before any native run: BF16 batched or reversed vs BF16 alone 0.006843; each bound is twice it",
+  "probability_abs": 0.0137,
+  "batched_abs": 0.0137
+ }
+}

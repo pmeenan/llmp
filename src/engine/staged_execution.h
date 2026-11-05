@@ -100,6 +100,13 @@ struct StagedExecutionParts {
   std::shared_ptr<void> geometry_keep;
   base::Sha256Digest identity{};
   std::vector<StageWeights> weights;
+  // Another model's resident weights a stage's programs read (a decision
+  // head's borrowed output-head rows, held by the composition's token
+  // stage): never registered, paged or released here, but each stage's
+  // closure leases the extents its programs touch, so they stay resident
+  // while it runs. Borrowed for the setup's measurements only (the extents'
+  // IDs are what stays).
+  std::vector<const PagedWeights*> borrowed{};
   std::vector<RunnerConfig::KernelMemory> kernel_memory;
   std::function<Status(std::span<const std::uint64_t>)> prepare;
   std::function<void()> retire;

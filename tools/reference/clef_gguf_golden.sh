@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Slice P1's GGUF golden decisions (clef_gguf_golden.py): llama.cpp v0.6.0's
+# own /v1/systemone on a Clef GGUF, flash attention on and off (its
+# decision arch prefills as one encoder pass: the batch takes the context), inside the
+# pinned llmp-llamacpp-reference image (offline, read-only, the archive
+# read-only). Under `spark-job --gpu`:
+#
+#   clef_gguf_golden.sh REPO@REV FILE OUT   OUT/fa-{on,off}.json, then packed into
+#                                           OUT/{clef_gguf_golden.json,provenance.json}
+#   clef_gguf_golden.sh REPO@REV FILE OUT VARIANT...
+#                                           more of llama.cpp's own axes, each
+#                                           OUT/VARIANT.json (flash attention on):
+#                                           ub2048 (-b/-ub 2048, the record still
+#                                           one batch), cpu (-ngl 0 --no-op-offload),
+#                                           host (-ngl 0), nocache (timing only:
+#                                           cache_prompt false); then the `variance` step
+#                                           (bounds-v3). `-dev none` aborts at
+#                                           load (an op no CPU backend takes)
+set -euo pipefail
+umask 077
+repo="${1:?repo}" file="${2:?file}" out="$(realpath -m "${3:?OUT}")"
+shift 3
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ll_id="sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b"
+mkdir -p "$out"
+run() {  # NAME LABEL [--no-cache-prompt] FLAGS...
+  local name="$1" label="$2" client=""
+  shift 2
+  if [ "${1:-}" = --no-cache-prompt ]; then client=--no-cache-prompt; shift; fi
+  sudo -n docker run --rm --network none --read-only --user "$(id -u):$(id -g)" \
+    --tmpfs /tmp:rw,exec,size=4g -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 --gpus all \
+    -v "/mnt/llm/checkpoints/hf/$repo:/model:ro" -v "$here:/gen:ro" -v "$out:/out" \
+    --entrypoint /bin/sh "$ll_id" -c "
+      cd /app && LD_LIBRARY_PATH=/app ./llama serve -m /model/$file --host 127.0.0.1 --port 8099 \
+        -np 1 -c 16384 $* > /out/server-$name.log 2>&1 &
+      python3 -I -B /gen/clef_gguf_golden.py --port 8099 --label '$label' --out /out/$name.json $client
+      status=\$?; kill %1; exit \$status"
+}
+if [ $# -gt 0 ]; then
+  ran=()
+  for variant in "$@"; do
+    rm -f "$out/$variant.json"
+    case "$variant" in
+      ub2048) run ub2048 "fa on, -b/-ub 2048" -ngl 999 -fa on -b 2048 -ub 2048 ;;
+      cpu) run cpu "fa on, CPU compute (-ngl 0 --no-op-offload)" -ngl 0 --no-op-offload -fa on \
+        -b 16384 -ub 16384 ;;
+      host) run host "fa on, weights in host memory (-ngl 0)" -ngl 0 -fa on -b 16384 -ub 16384 ;;
+      nocache) run nocache "fa on, cache_prompt false (timing)" --no-cache-prompt -ngl 999 -fa on \
+        -b 16384 -ub 16384 ;;
+      *) echo "unknown variant $variant" >&2; exit 2 ;;
+    esac || echo "variant $variant failed: see $out/server-$variant.log"
+    [ -s "$out/$variant.json" ] && [ "$variant" != nocache ] && ran+=("$variant")
+  done
+  [ ${#ran[@]} -gt 0 ] || exit 0  # timing only
+  [ ${#ran[@]} -gt 0 ] || exit 1
+  python3 -I -B "$here/clef_gguf_golden.py" variance --repo "$repo" --file "$file" \
+    --out-dir "$out" --compared 0 1 2 3 5 --variants "${ran[@]}"
+  exit 0
+fi
+for fa in on off; do
+  run "fa-$fa" "fa $fa" -ngl 999 -fa "$fa" -b 16384 -ub 16384
+done
+python3 -I -B "$here/clef_gguf_golden.py" pack --hf-root /mnt/llm/checkpoints/hf --repo "$repo" \
+  --file "$file" --out-dir "$out" --command "tools/reference/clef_gguf_golden.sh $repo $file OUT"

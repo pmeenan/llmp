@@ -73,6 +73,19 @@ const ComponentDef& AttentionMqa();
 const ComponentDef& SideHash();
 const ComponentDef& EmbeddingInject();
 const ComponentDef& EmbeddingEagle3();
+// A decision head's components (decision_head.cc).
+const ComponentDef& NormLayer();
+const ComponentDef& LinearRows();
+const ComponentDef& PoolMatrix();
+const ComponentDef& LookupRows();
+const ComponentDef& LookupAdd();
+const ComponentDef& DecisionOptionQuery();
+const ComponentDef& DecisionCrossBlock();
+const ComponentDef& DecisionSelfBlock();
+const ComponentDef& DecisionSummary();
+const ComponentDef& DecisionPrior();
+const ComponentDef& DecisionScore();
+const ComponentDef& DecisionLogits();
 
 // Source encodings admitted by the individual parameter-role contracts.
 inline constexpr std::array<format::Encoding, 1> kF32Only{format::Encoding::kF32};

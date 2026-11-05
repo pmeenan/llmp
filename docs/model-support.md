@@ -178,7 +178,7 @@ are recorded separately as they complete.
 | [AWQ, GPTQ & compressed-tensors](#awq-gptq-and-compressed-tensors-models) | target | Importer & Decode Checks only (M3.5; model-level reference comparison open) | import-only (AWQ GEMM, MLX affine and static compressed-tensors pack-quantized decode match AutoAWQ, MLX and compressed-tensors on real tensors; the archived GPTQ and actorder = group compressed-tensors checkpoints carry non-static `g_idx` and are refused by the importer) |
 | [Drafter Pipeline Families](#drafter-pipeline-families) (`EAGLE-3`, `DFlash2`, `LiLiCorr`, MTP, Assistants) | drafter | EAGLE-3 drafter mapping (`src/spec/mappings/drafters.{h,cc}`) that composes onto a gpt-oss target, but every import still refuses (YaRN `truncate: false`; no joined-tap feature input); DFlash2 and LiLiCorr refused (math not implemented); no reference comparison or serving yet | not qualified |
 | [Multimodal Vision & Audio Encoders & EmbeddingGemma 2](#multimodal-vision-and-audio-encoders) (`EmbeddingGemma-2`) | encoder / composition | Not implemented: no encoder component or mapping; chat media parts refuse with `400` (`C8` open) | none (the earlier fragment graphs were removed in slice 0g) |
-| [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (`Clef`, `Clef-flash`, `Clef-omni`) | decision target | Not served: `/v1/systemone` refuses with `400`; the `JointSchemaHead` IR graph is a test oracle (`tests/support/clef_head_oracle.{h,cc}`) on the CPU reference executor (`C8` open) | head oracle only: matches upstream PyTorch `JointSchemaHead` on the three real heads (`tools/reference/clef_head_golden.py`); no backbone hidden states, no component, no serving |
+| [Decision Models over Jev /v1/systemone](#decision-models-over-jev-systemone) (`Clef`, `Clef-flash`, `Clef-omni`) | decision target | Clef-Flash and Clef served on `/v1/systemone` (BF16, Q4_K_M, Q8_0 each), batched; Clef-Omni not served | per-option probabilities within bounds of upstream PyTorch (BF16) and llama.cpp's own `/v1/systemone` (GGUF, 5 requests) for every quant (Clef-Flash's GGUF bounds are v4, per request, registered after v2 failed Q8_0 at 0.0058 against 0.0054: an accepted exception); batches equal solo; TypeSafe SDKs unmodified, [P1 report](experiments/m35-p1-clef-decision/README.md) |
 | [Media Generation & Speech Models](#media-generation-and-speech-models) (`Ming-Image`, `MiniMax-H3`, `LTX-2.5`, `Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`) | generation / speech / MCP | Not implemented: `/v1/audio/speech`, `/v1/audio/transcriptions` and `/v1/videos` refuse with `400` (`C8` open) | none (the earlier fragment graphs were removed in slice 0g) |
 | [Qwen2.5-0.5B-Instruct FP16](#m2-fixtures) | target | Served (M3.5, on the shared engine) | paged-correct |
 | [Qwen2.5-0.5B-Instruct EXL3](#m2-fixtures) 4.0 and 4.5 bpw | target | Served (M3.5, on the shared engine) | paged-correct |
@@ -214,8 +214,8 @@ Ming-Image have declarative mappings in `src/spec/mappings/`, artifact
 normalization in `src/import/`, and isolated component execution / GGML lowering
 checked in unit tests that compare each component with its own scalar reference (`components_catalog_gpu_test.cc`,
 `m35_format_and_kernel_qualification_test.cc`: internal consistency, not an independent reference), while the media/decision/drafter/embedding
-breadth families (`EAGLE-3`, `DFlash2`, `LiLiCorr`, `Clef`, `MiniMax-H3`, `LTX-2.5`,
-`Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`, `EmbeddingGemma-2`) have no production code: their routes refuse with `400`, and `Server::Make` registers no runner for them (`C8` open). An EAGLE-3 drafter mapping lives in `src/spec/mappings/drafters.{h,cc}` (DFlash2 and LiLiCorr are refused: their math is not implemented; the drafter helpers in `tests/support/drafter_pipeline.*` are config and header inspection and plain CPU helpers, with no PyTorch golden); the Clef head survives only as a test oracle checked against upstream PyTorch (`tests/support/clef_head_oracle.{h,cc}`):
+breadth families (`EAGLE-3`, `DFlash2`, `LiLiCorr`, `MiniMax-H3`, `LTX-2.5`,
+`Breeze-TTS-2`, `Kokoro`, `Qwen3-TTS`, `EmbeddingGemma-2`) have no production code: their routes refuse with `400`, and `Server::Make` registers no runner for them (`C8` open). An EAGLE-3 drafter mapping lives in `src/spec/mappings/drafters.{h,cc}` (DFlash2 and LiLiCorr are refused: their math is not implemented; the drafter helpers in `tests/support/drafter_pipeline.*` are config and header inspection and plain CPU helpers, with no PyTorch golden); Clef's and Clef-Flash's decision pipelines are served (P1, below):
 
 - **Image generation (`/v1/images/*`, `/sdapi/v1/*`, chat image routes):** `NodeBackend::GenerateImages`
   executes `ImageModel::Run` (`Qwen-Image-2.1`) end-to-end (`n = 1`, non-edit) via `temp_output_dir` and
@@ -1745,18 +1745,31 @@ policy recorded. No broad speed parity claim follows from the batching gain.
 ## Decision Models over Jev /v1/systemone
 
 - **Models:** `Cloudflare/clef`, `Cloudflare/clef-flash`, `Cloudflare/clef-omni`.
-- **Status (`not served; head oracle verified against upstream; C8 open`):**
-  `/v1/systemone` (`NodeBackend::Decide`) refuses every model with `400 / invalid_model_type`, and
-  `Server::Make` registers no `kDecision` runner. The `JointSchemaHead` IR graph and the record
-  prompt encoding (`EncodeClefRecord`) are test support (`tests/support/clef_head_oracle.{h,cc}`),
-  run on the CPU reference executor. On the real `joint_head.safetensors` of all three revisions,
-  with synthetic exactly reproducible inputs, the oracle and the scalar reference match upstream
-  `joint_schema_model.py` `JointSchemaHead` in float64 within the declared 1e-4
-  (`ClefPipelineTest.RealCheckpointMatchesUpstreamJointSchemaHead`; expected values from
-  `tools/reference/clef_head_golden.py` in `nvcr.io/nvidia/pytorch:26.07-py3`,
-  `experiments/m35-clef-decision-head-and-execution/golden/clef_head_golden.json`, loaded with its provenance through `tests/support/golden.h`). Clef-Flash's backbone hidden states come from the engine's hidden prompts (slice I2: BF16 and the `clef` Q4_K_M GGUF imported as the backbone; solo rows match transformers float32 and llama.cpp's `result_norm`, batched rows within twice the references' own batched spread (v2 bounds; v1's per-row maximum was mis-derived), [report](experiments/m35-i2-hidden-export/README.md)); the head as
-  a component and the decision adapter are open
-  ([clef report](experiments/m35-clef-decision-head-and-execution/README.md),
+- **Status (Clef-Flash and Clef served; Clef-Omni not served):** `POST /v1/systemone`
+  answers through `EngineDecision` (slice P1): the head is decision-head components
+  (`src/components/decision_head.cc`) composed by `src/spec/mappings/clef.cc` over the
+  qwen35/qwen38 backbone, imported with `llmp import <release> --decision-backbone ID` (the
+  BF16 release's `joint_head.safetensors`, or the GGUF's own `decision.*` tensors).
+  Measured on the final tree (jobs `p1-r2-gpu`, `p1-r2-http`,
+  `tests/unit/decision_serving_gpu_test.cc`,
+  [P1 report](experiments/m35-p1-clef-decision/README.md)): the native record equals
+  upstream `encode_record` on 6 Jev requests; per-option probabilities, worst against the
+  bound from the reference's own variance: Clef-Flash BF16 0.0042 (0.0092, upstream over
+  transformers float32), Q4_K_M 0.0193 and Q8_0 0.0058 (bounds-v4: per request, twice llama.cpp's own spread over five of its runs, CPU vs CUDA included, floor 1e-3; registered after v2's 0.0054 failed Q8_0, an accepted exception, and after v3's pooled result) against
+  llama.cpp v0.6.0's own `/v1/systemone` on the 5 requests it renders as upstream does;
+  Clef BF16 0.0074 (0.0137, upstream over transformers BF16; float32 does not fit a
+  Spark), Q4_K_M 0.0052 (0.0141) and Q8_0 0.0026 (0.0157) against llama.cpp. Ragged
+  batches of 2 and 4 equal solo within the bounds, a request is bit-equal under other
+  peers, and no state outlives a request. Concurrent HTTP requests to one model run as
+  one batch (each member's record prepared and refused alone), but gain nothing at these lengths: the backbone's policy runs prompt chunks alone, so a batch of 4 costs what its records cost in turn (joining them was 1.2 to 1.6 times faster but broke the exact contamination check, and is not adopted). TypeSafe's Python 0.7.2 and JS 0.6.0 SDKs work
+  unmodified. A decision model's context defaults to twice its record's `max_length`
+  (32,768); an explicit 262,144 refuses at setup in the D256 vector attention. Clef-Omni
+  needs its own thinker and encoders (P1b); its head code is refused at import. The head
+  oracle remains test support (`tests/support/clef_head_oracle.{h,cc}`) and the
+  components also match its golden on the three real heads
+  (`DecisionHeadTest.RealCheckpointMatchesUpstreamJointSchemaHead`)
+  ([clef head report](experiments/m35-clef-decision-head-and-execution/README.md),
+  [I2 hidden export](experiments/m35-i2-hidden-export/README.md),
   [Jev API report](experiments/m35-jev-systemone-api/README.md)).
 
 ## Media Generation and Speech Models

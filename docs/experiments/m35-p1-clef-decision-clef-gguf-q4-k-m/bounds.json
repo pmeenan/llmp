@@ -1,0 +1,7 @@
+{
+ "clef-gguf": {
+  "basis": "llama.cpp v0.6.0's own /v1/systemone on ggml-org/Clef-GGUF@63840a1a Clef-Q4_K_M.gguf over the same upstream records (gguf_requests; job p1-ref4-clef-Q4_K_M, spark): its flash-attention on/off spread over the 5 requests whose record has upstream's token count (0, 1, 2, 3, 5), every option, before any native run: 0.007065; each bound is twice it",
+  "probability_abs": 0.0141,
+  "batched_abs": 0.0141
+ }
+}

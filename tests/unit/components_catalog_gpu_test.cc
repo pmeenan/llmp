@@ -676,7 +676,7 @@ void RunCatalogSpatialGpuCase(const CatalogSpatialCase& sc) {
   std::map<ir::WeightRef, std::uint64_t> weight_addrs;
   std::map<ir::WeightRef, std::vector<std::byte>> original_weight_bytes;
   std::vector<std::vector<float>> weights(graph->weights().size());
-  std::array<std::span<const float>, 2> roles{};
+  std::vector<std::span<const float>> roles(32);
   for (std::size_t i = 0; i < weights.size(); ++i) {
     const auto& w = graph->weights()[i];
     const auto count = ir::Elements(graph->graph().tensor(w.tensor).shape());
@@ -703,7 +703,10 @@ void RunCatalogSpatialGpuCase(const CatalogSpatialCase& sc) {
 
   std::vector<double> aux_d;
   std::optional<SpatialShape> aux_shape;
-  if (!sc.inputs.empty()) {
+  std::vector<std::vector<double>> general_ports;
+  if (sc.general) {
+    general_ports = test_catalog::BindGeneralPorts(sc, graph->graph(), *exec, rng);
+  } else if (!sc.inputs.empty()) {
     ASSERT_GE(graph->graph().inputs().size(), 2U);
     const auto aux_id = graph->graph().inputs()[1];
     const auto aux_count = ir::Elements(graph->graph().tensor(aux_id).shape());
@@ -740,7 +743,11 @@ void RunCatalogSpatialGpuCase(const CatalogSpatialCase& sc) {
       .auxiliary = aux_d,
       .auxiliary_shape = aux_shape,
   };
-  if (sc.ref.kind == "projection.spatial") {
+  if (sc.general) {
+    auto want = test_catalog::GeneralSpatialOracle(sc, instance, input_d, general_ports, roles);
+    ASSERT_TRUE(want.has_value()) << sc.ref.kind << " (" << sc.label << "): " << want.error();
+    oracle.output = std::move(*want);
+  } else if (sc.ref.kind == "projection.spatial") {
     std::vector<std::span<const float>> bound_weights;
     bound_weights.reserve(instance.ref->weights.size());
     for (const spec::WeightBinding& binding : instance.ref->weights) {

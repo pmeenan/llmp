@@ -1054,3 +1054,35 @@ eager/replay comparisons (maximum NMSE2.64133e-7, bound5e-4), followed by the
 unchanged eight-case legacy gate and default-active Gemma2 C4 operation screen.
 See the linked report for exact source identities, retained failures and results;
 integrated shared/model gates remain pending.
+
+## llama.cpp `/v1/systemone` (Clef decision API) diverges from upstream `joint_schema_model.py`
+
+- **Status:** open (nothing reported).
+- **Project:** [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), v0.6.0
+  `d81235049384534c167caea52b85a694f6103d14` (b11429; image
+  `llmp-llamacpp-reference:20261103`), its server's Clef decision route (#29831) on
+  `ggml-org/Clef-Flash-GGUF@4a192915` (`clef` arch, `tokenizer.chat_template.systemone`).
+- **Problem 1:** a question without `instructions` is refused (400
+  `questions.<id>: "instructions" must be provided`). Upstream
+  `Cloudflare/clef*` `joint_schema_model.py` `encode_record` renders the question's ID
+  instead (`if instructions is None or instructions == "": instructions = str(question_id)`),
+  and TypeSafe's OpenAPI makes `instructions` optional.
+- **Problem 2:** a JSON `state` can render otherwise than upstream's `json.dumps(sort_keys=True,
+  separators=(",", ":"), ensure_ascii=False)`: on a list of 30
+  `{"amount","date","flag","merchant"}` objects (two-decimal floats and booleans) llama.cpp's
+  record is 1,258 tokens against upstream's 1,274 for the same request, also with every key
+  sent pre-sorted (jobs `p1-ref4-*`), so key order is not the cause; the template's
+  `tojson` number or string rendering is suspected but not isolated.
+- **Problem 3:** `llama serve -dev none` (every op on the CPU) aborts at load on the
+  Clef-Flash GGUFs (`ggml-backend.cpp:1434: GGML_ASSERT(*cur_backend_id != -1)` in
+  `ggml_backend_sched_split_graph`, from `llama_context::graph_reserve`: no backend takes
+  one of the decision graph's ops). `-ngl 0 --no-op-offload` runs on the CPU (jobs
+  `p1-ref6-*`), and its probabilities differ from the CUDA run's by up to 0.015 (Q8_0)
+  and 0.072 (Q4_K_M) at one request.
+- **Repro:** `tools/reference/clef_gguf_golden.py` (llmpalooza), whose `gguf_requests`
+  states the IDs (which works around problem 1) and pre-sorts the keys (which does not
+  fix problem 2); jobs `p1-ref-gguf3-*` (before) and `p1-ref4-*` (after).
+- **What to send:** fall back to the question ID; render a JSON state exactly as
+  `json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=False)`, once the
+  differing token is isolated (dump both prompts' text for the ledger request).
+- **Links:** [P1 report](../experiments/m35-p1-clef-decision/README.md).

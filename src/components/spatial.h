@@ -77,6 +77,18 @@ struct SpatialBuildOptions {
   // graph's input root is that layout and is transposed into the channel
   // layout before the first component.
   bool token_rows = false;
+  // Read-only weights another stage of the composition holds (spec::
+  // WeightBinding::stage; a decision head's read of its backbone's output
+  // head rows): each stage name a binding may name, the composition's index
+  // of that stage (the weight leaves' WeightRef::stage) and its artifact's
+  // tensors. A binding to a stage not listed is refused, as is every
+  // borrowed binding when this is empty.
+  struct Borrowed {
+    std::string_view stage{};
+    std::uint16_t index = 0;
+    std::span<const BoundTensor> tensors{};
+  };
+  std::span<const Borrowed> borrowed{};
 };
 struct SpatialFragment {
   ir::Builder& builder;
@@ -122,6 +134,15 @@ struct SpatialOps {
   // Allocation-free metadata preflight for a definition with optional state.
   // The instantiated state contract is checked again before graph construction.
   bool (*stateless_ref)(const spec::ComponentRef&) = nullptr;
+  // A third operand of its own geometry (a decision head's per-request
+  // index or mask beside its two streams): when set, the carry's shape is
+  // not tied to the input's (carry_shape is unused) and this rule infers
+  // the output from all three; the carry is then `carry_encoding` (F32 or
+  // I32). Null: the carry, if any, is F32 of carry_shape's geometry.
+  std::expected<SpatialShape, std::string> (*infer_three)(const Instance&, SpatialShape,
+                                                          std::optional<SpatialShape>,
+                                                          std::optional<SpatialShape>) = nullptr;
+  format::Encoding carry_encoding = format::Encoding::kF32;
 };
 
 // Paid before copies/graph construction. The callbacks retain their actual
@@ -170,6 +191,23 @@ class SpatialGraph {
   std::vector<std::uint64_t> parameters_;
   std::uint64_t metadata_bytes_ = 0, reference_bytes_ = 0;
 };
+
+// A typed stage's spec (one stage) and its own tensors with its borrowed
+// bindings brought in, as the spatial compiler validates and binds them:
+// each binding to a stage of `borrowed` names that stage's tensor under a
+// marked name (kBorrowedMark, the stage, '/', the tensor) in a copy of the
+// spec and of the own table. Refused for a binding to a stage not listed,
+// a tensor its stage lacks, a role that is not WeightRole::borrowable, or
+// an own tensor carrying the mark.
+inline constexpr char kBorrowedMark = '@';
+struct BorrowedView {
+  spec::ModelSpec spec;
+  std::vector<BoundTensor> tensors;
+  bool any = false;  // whether any binding was borrowed
+};
+std::expected<BorrowedView, std::string> WithBorrowed(
+    const spec::ModelSpec& spec, std::span<const BoundTensor> own,
+    std::span<const SpatialBuildOptions::Borrowed> borrowed);
 
 std::uint16_t MaxSpatialNodes(const ComponentDef& def);
 std::expected<SpatialValue, std::string> EmitSpatialFragment(SpatialFragment& fragment);

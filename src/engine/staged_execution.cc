@@ -551,10 +551,24 @@ Status StagedExecution::PrepareState(State& s) {
     for (const auto& use : (*program)->tensors()) {
       if (use.role != ir::Role::kWeight) continue;
       if (use.routed_experts) return Error("stateless image stage has a routed weight");
-      auto count = weights.ExtentsTouching(use.address, use.bytes, scratch);
+      if (weights.Contains(use.address, use.bytes)) {
+        auto count = weights.ExtentsTouching(use.address, use.bytes, scratch);
+        if (!count) return Error(count.error());
+        selected.insert(selected.end(), scratch.begin(),
+                        scratch.begin() + static_cast<std::ptrdiff_t>(*count));
+        continue;
+      }
+      // A borrowed weight: the lender's extents it touches.
+      const auto lender = std::ranges::find_if(s.model->parts.borrowed, [&](const auto* w) {
+        return w != nullptr && w->Contains(use.address, use.bytes);
+      });
+      if (lender == s.model->parts.borrowed.end())
+        return Error("a typed stage's weight lies in no weights it may read");
+      std::vector<catalog::ExtentId> lent((*lender)->extents().size());
+      auto count = (*lender)->ExtentsTouching(use.address, use.bytes, lent);
       if (!count) return Error(count.error());
-      selected.insert(selected.end(), scratch.begin(),
-                      scratch.begin() + static_cast<std::ptrdiff_t>(*count));
+      selected.insert(selected.end(), lent.begin(),
+                      lent.begin() + static_cast<std::ptrdiff_t>(*count));
     }
     Unique(selected);
   }

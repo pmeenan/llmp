@@ -1,0 +1,70 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Clef's decision composition (PipelineKind::kDecision; D-101): a Qwen3.5
+// or Qwen3.8 backbone (the qwen35/qwen38 mappings' target, run as the
+// composition's token stage with a post-final-norm tap) and the joint
+// schema head (upstream joint_schema_model.py JointSchemaHead) as a typed
+// stage of the decision-head components (components/decision_head.cc).
+//
+// The head reads the backbone's final-norm rows through the tap, and the
+// backbone's output-head rows of each option's tokens as a borrowed
+// read-only weight (spec::WeightBinding::stage), in their source encoding.
+// Its per-request inputs are the typed stage's ports, in slot order
+// (DecisionPort): the pooling matrix of the question, option and last-row
+// means, the option tokens with their pooling matrix, each option's
+// question, each question's type, and the key masks of the rows, of the
+// fields and of each field's options. runtime/decision_request.h makes
+// them from an encoded record.
+#ifndef LLMP_SPEC_MAPPINGS_CLEF_H_
+#define LLMP_SPEC_MAPPINGS_CLEF_H_
+
+#include <cstdint>
+#include <expected>
+#include <string>
+#include <string_view>
+
+#include "spec/decision.h"
+#include "spec/spec.h"
+
+namespace llmp::spec::mappings {
+
+// The head's hyper-parameters (joint_head_config.json, or a Clef GGUF's
+// clef.decision.* keys) and where its tensors and the lexical rows are.
+struct ClefHeadFacts {
+  std::uint64_t hidden = 0, width = 0, routing_layers = 0, layers = 0, heads = 0, feedforward = 0;
+  double eps = 1e-5;  // torch.nn.LayerNorm's (and clef.attention.layer_norm_epsilon)
+  // The tensor names: upstream's PyTorch state dict (joint_head.safetensors)
+  // or llama.cpp's GGUF conversion (decision.*, dec.blk.*, token_types.*).
+  enum class Naming : std::uint8_t { kTorch, kGguf } naming = Naming::kTorch;
+  // The backbone's output-head tensor the lexical rows read, and its stage.
+  std::string lexical_tensor{};
+  std::string backbone_stage = "backbone";
+};
+
+// The head as one typed stage named `name` reading the backbone's
+// `tap` (a post-final-norm tap of `facts.hidden` rows); its components'
+// weights bind the artifact's tensors by `facts.naming`, the lexical table
+// the backbone's. Refused for facts no head of this shape has.
+std::expected<Stage, std::string> ClefHeadStage(const ClefHeadFacts& facts, std::string_view name,
+                                                std::string_view tap);
+
+// The decision composition's spec: `backbone` (a validated target stage of
+// a stored LLM spec, renamed to facts.backbone_stage, given the tap) at
+// artifact 0 and the head at artifact 1.
+std::expected<ModelSpec, std::string> ClefDecisionSpec(Stage backbone, const ClefHeadFacts& facts);
+
+// The decision composition's architecture (its importer writes it) and
+// its record template.
+inline constexpr std::string_view kClefDecisionArchitecture = "clef_decision";
+// The SHA-256 of the joint_schema_model.py this template and head follow
+// (Cloudflare/clef@2f3de3dd and clef-flash@17f0b0ad ship it): a release
+// shipping another (Clef-Omni's: another max_length and media prompt) is
+// refused at import rather than given this template.
+inline constexpr std::string_view kClefScriptSha256 =
+    "0e304cf7c6500e8bb59bef7e2afd2c6373f82596dfb3b57d1aa93c175e2dc3a3";
+const DecisionTemplate& ClefRecordTemplate();
+
+}  // namespace llmp::spec::mappings
+
+#endif  // LLMP_SPEC_MAPPINGS_CLEF_H_

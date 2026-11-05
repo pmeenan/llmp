@@ -47,6 +47,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <mutex>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -57,6 +58,9 @@
 #include "model/image_pipeline.h"
 #include "platform/interfaces.h"
 #include "runtime/api_server.h"
+#include "runtime/decision_record.h"
+#include "spec/decision.h"
+#include "spec/mappings/clef.h"
 #include "runtime/api_server_internal.h"
 #include "runtime/binding.h"
 #include "runtime/completion_tokens.h"
@@ -1685,12 +1689,18 @@ TEST(SystemOneRequest, EnforcesBoundsAndRejectsInvalid) {
   })";
   EXPECT_EQ(api::ParseSystemOneRequest(empty_id_body).error().param, "questions");
 
-  // Choice with < 2 options
+  // No count caps (D-102): one option or one level is a request shape;
+  // none is refused.
   const std::string choice_single = R"({
     "model": "m", "state": "x",
     "questions": [{"id": "c1", "type": "choice", "options": ["only_one"]}]
   })";
-  EXPECT_EQ(api::ParseSystemOneRequest(choice_single).error().param, "options");
+  EXPECT_TRUE(api::ParseSystemOneRequest(choice_single).has_value());
+  const std::string choice_none = R"({
+    "model": "m", "state": "x",
+    "questions": [{"id": "c1", "type": "choice", "options": []}]
+  })";
+  EXPECT_EQ(api::ParseSystemOneRequest(choice_none).error().param, "options");
 
   // Choice with duplicate options
   const std::string choice_dup = R"({
@@ -1700,19 +1710,17 @@ TEST(SystemOneRequest, EnforcesBoundsAndRejectsInvalid) {
   EXPECT_THAT(api::ParseSystemOneRequest(choice_dup).error().message,
               ::testing::HasSubstr("duplicate choice option"));
 
-  // Score with < 2 levels
-  const std::string score_low = R"({
-    "model": "m", "state": "x",
-    "questions": [{"id": "s1", "type": "score", "levels": 1}]
-  })";
-  EXPECT_EQ(api::ParseSystemOneRequest(score_low).error().param, "levels");
-
-  // Score with > 10 levels
-  const std::string score_high = R"({
+  // Levels: any positive count (11 is no longer refused), not zero.
+  const std::string score_many = R"({
     "model": "m", "state": "x",
     "questions": [{"id": "s1", "type": "score", "levels": 11}]
   })";
-  EXPECT_EQ(api::ParseSystemOneRequest(score_high).error().param, "levels");
+  EXPECT_TRUE(api::ParseSystemOneRequest(score_many).has_value());
+  const std::string score_zero = R"({
+    "model": "m", "state": "x",
+    "questions": [{"id": "s1", "type": "score", "levels": 0}]
+  })";
+  EXPECT_EQ(api::ParseSystemOneRequest(score_zero).error().param, "levels");
 
   // Score mismatched levels vs legend length
   const std::string score_mismatch = R"({
@@ -1897,62 +1905,6 @@ TEST(SystemOnePrompt, RendersSpansAndCanonicalText) {
       rendered.text.substr(rendered.option_spans[1][2].first,
                            rendered.option_spans[1][2].second - rendered.option_spans[1][2].first),
       "blue");
-}
-
-TEST(SystemOneJson, SerializesAnswersAndUsage) {
-  api::SystemOneResult res;
-  res.model = "clef-flash";
-  res.usage = api::Usage{.prompt_tokens = 50, .completion_tokens = 1, .cached_tokens = 0};
-
-  api::SystemOneAnswer ans1;
-  ans1.question_id = "q1";
-  ans1.type = api::SystemOneQuestionType::kNoul;
-  ans1.confidence = 0.95;
-  ans1.top_probability = 0.975;
-  ans1.probabilities = {0.025, 0.975};
-  ans1.noul_true = true;
-  res.answers.push_back(std::move(ans1));
-
-  api::SystemOneAnswer ans2;
-  ans2.question_id = "q2";
-  ans2.type = api::SystemOneQuestionType::kChoice;
-  ans2.confidence = 0.8;
-  ans2.top_probability = 0.85;
-  ans2.probabilities = {0.85, 0.15};
-  ans2.choice_answer = "option_a";
-  res.answers.push_back(std::move(ans2));
-
-  api::SystemOneAnswer ans3;
-  ans3.question_id = "q3";
-  ans3.type = api::SystemOneQuestionType::kScore;
-  ans3.confidence = 0.7;
-  ans3.top_probability = 0.6;
-  ans3.probabilities = {0.1, 0.3, 0.6};
-  ans3.score_value = 2.5;
-  ans3.legend = {"low", "mid", "high"};
-  res.answers.push_back(std::move(ans3));
-
-  const std::string json_str = api::SystemOneJson("sys1-test1234", res.model, res);
-  auto doc = json::Parse(json_str);
-  ASSERT_TRUE(doc.has_value()) << json_str;
-  EXPECT_EQ(In(doc->root(), {"id"}).string(), "sys1-test1234");
-  EXPECT_EQ(In(doc->root(), {"model"}).string(), "clef-flash");
-  EXPECT_EQ(In(doc->root(), {"usage", "prompt_tokens"}).int64(), 50);
-  EXPECT_EQ(In(doc->root(), {"usage", "total_tokens"}).int64(), 51);
-
-  const json::Value answers = In(doc->root(), {"answers"});
-  ASSERT_EQ(answers.size(), 3U);
-  EXPECT_EQ(In(answers.at(0), {"id"}).string(), "q1");
-  EXPECT_EQ(In(answers.at(0), {"type"}).string(), "noul");
-  EXPECT_EQ(In(answers.at(0), {"value"}).boolean(), true);
-
-  EXPECT_EQ(In(answers.at(1), {"id"}).string(), "q2");
-  EXPECT_EQ(In(answers.at(1), {"type"}).string(), "choice");
-  EXPECT_EQ(In(answers.at(1), {"value"}).string(), "option_a");
-
-  EXPECT_EQ(In(answers.at(2), {"id"}).string(), "q3");
-  EXPECT_EQ(In(answers.at(2), {"type"}).string(), "score");
-  EXPECT_NEAR(In(answers.at(2), {"value"}).float64().value(), 2.5, 1e-3);
 }
 
 TEST(ApiMediaRoutes, ImageGenerationRequestParsingAndAdjustment) {
@@ -2794,6 +2746,28 @@ class FakeBackend final : public api::Backend {
     result.stopped = max_tokens == 0;
     return result;
   }
+
+  std::size_t DecisionBatchCapacity(std::string_view model) override {
+    (void)model;
+    return decision_capacity.load();
+  }
+  // Records each batch's size; the first may wait for release_decide.
+  std::vector<std::expected<api::SystemOneResult, api::Error>> DecideBatch(
+      std::span<const api::SystemOneRequest* const> requests,
+      std::span<api::Exchange* const> exchanges) override {
+    {
+      const std::scoped_lock lock(batch_mutex);
+      decision_batches.push_back(requests.size());
+    }
+    decide_entered.store(true);
+    while (hold_decide.load() && !release_decide.load())
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return api::Backend::DecideBatch(requests, exchanges);
+  }
+  std::atomic<std::size_t> decision_capacity{1};
+  std::atomic<bool> hold_decide{false}, release_decide{false}, decide_entered{false};
+  std::mutex batch_mutex;
+  std::vector<std::size_t> decision_batches;
 
   std::expected<api::SystemOneResult, api::Error> Decide(const api::SystemOneRequest& request,
                                                          api::Exchange& exchange) override {
@@ -6503,7 +6477,7 @@ TEST_F(ServerTest, AnswersASystemOneDecision) {
       "q_priority": {
         "type": "score",
         "prompt": "Priority level 1 to 3",
-        "levels": 3
+        "criteria": ["low", "normal", "high"]
       }
     }
   })";
@@ -6514,16 +6488,19 @@ TEST_F(ServerTest, AnswersASystemOneDecision) {
   const std::string json_body = BodyOf(raw);
   auto doc = json::Parse(json_body);
   ASSERT_TRUE(doc.has_value()) << json_body;
-  EXPECT_THAT(In(doc->root(), {"id"}).string(), StartsWith("sys1-"));
+  // TypeSafe's SystemOneResponse: answers keyed by question, usage in
+  // input and output tokens.
   EXPECT_EQ(In(doc->root(), {"model"}).string(), "alpha");
   const json::Value answers = In(doc->root(), {"answers"});
   ASSERT_EQ(answers.size(), 3U);
-  EXPECT_EQ(In(answers.at(0), {"id"}).string(), "q_refund");
-  EXPECT_EQ(In(answers.at(0), {"type"}).string(), "noul");
-  EXPECT_EQ(In(answers.at(1), {"id"}).string(), "q_topic");
-  EXPECT_EQ(In(answers.at(1), {"type"}).string(), "choice");
-  EXPECT_EQ(In(answers.at(2), {"id"}).string(), "q_priority");
-  EXPECT_EQ(In(answers.at(2), {"type"}).string(), "score");
+  EXPECT_EQ(In(answers, {"q_refund", "type"}).string(), "noul");
+  EXPECT_TRUE(In(answers, {"q_refund", "noul"}).is_number());
+  EXPECT_EQ(In(answers, {"q_topic", "type"}).string(), "choice");
+  EXPECT_TRUE(In(answers, {"q_topic", "choice"}).is_string());
+  EXPECT_EQ(In(answers, {"q_topic", "probabilities"}).size(), 3U);
+  EXPECT_EQ(In(answers, {"q_priority", "type"}).string(), "score");
+  EXPECT_EQ(In(answers, {"q_priority", "legend"}).size(), 3U);
+  EXPECT_EQ(In(doc->root(), {"usage", "input_tokens"}).int64().value_or(0), 42);
   EXPECT_EQ(backend_.decide_calls.load(), 1U);
 }
 
@@ -7339,3 +7316,82 @@ TEST(ApiFixes, ToolChoiceEffortClefAndVideoJobs) {
 }
 
 }  // namespace
+
+// The decision record's state rendering is upstream's json.dumps(value,
+// ensure_ascii=False, separators=(",", ":"), sort_keys=True); the expected
+// text is CPython 3's own output for this document (computed outside the
+// test, by `python3 -c 'import json; ...'`).
+TEST(DecisionRecord, RendersJsonAsPythonJsonDumps) {
+  const std::string input =
+      R"({"b": 1, "a": [1.5, 1e+20, 0.0001, 1e-05, 1.2345678901234568e+17, -0.0, 2.5e-07, true, )"
+      R"(null, "é\n\"\\\u0001"], "A": {"z": {}, "y": []}, "n": 0})";
+  auto doc = json::Parse(input);
+  ASSERT_TRUE(doc);
+  EXPECT_EQ(llmp::runtime::RenderPythonJson(doc->root()),
+            "{\"A\":{\"y\":[],\"z\":{}},\"a\":[1.5,1e+20,0.0001,1e-05,1.2345678901234568e+17,-0.0,"
+            "2.5e-07,true,null,\"\xc3\xa9\\n\\\"\\\\\\u0001\"],\"b\":1,\"n\":0}");
+}
+
+// A decision record's options as upstream's question_options makes them:
+// noul true then false with its defaults, choice by key (a choice named
+// alone has no description), score by level; a score of levels alone (no
+// descriptions) is refused rather than given invented labels.
+TEST(DecisionRecord, OptionsFollowUpstreamAndRefuseLevelsOnlyScores) {
+  const auto* form =
+      llmp::spec::DecisionTemplateOf(llmp::spec::mappings::kClefDecisionArchitecture);
+  ASSERT_NE(form, nullptr);
+  const auto parse = [](std::string_view question) {
+    auto r = api::ParseSystemOneRequest(
+        std::string(R"({"model":"m","state":"x","questions":{"q":)") + std::string(question) + "}}");
+    EXPECT_TRUE(r.has_value());
+    return std::move(r->questions.at(0));
+  };
+  auto noul = llmp::runtime::DecisionOptions(*form, parse(R"({"type":"noul"})"));
+  ASSERT_TRUE(noul);
+  ASSERT_EQ(noul->size(), 2U);
+  EXPECT_EQ((*noul)[0].first, "true");
+  EXPECT_EQ((*noul)[0].second, "\"The proposition is true or the answer is yes.\"");
+  auto array = llmp::runtime::DecisionOptions(
+      *form, parse(R"({"type":"choice","options":["b","a"]})"));
+  ASSERT_TRUE(array);
+  EXPECT_EQ((*array)[0].first, "a");
+  EXPECT_FALSE((*array)[0].second.has_value());  // named alone: no description
+  auto named = llmp::runtime::DecisionOptions(
+      *form, parse(R"({"type":"choice","criteria":{"x":null,"w":{"k":1}}})"));
+  ASSERT_TRUE(named);
+  EXPECT_EQ((*named)[0].first, "w");
+  EXPECT_EQ((*named)[0].second, "{\"k\":1}");
+  EXPECT_FALSE((*named)[1].second.has_value());
+  auto levels = llmp::runtime::DecisionOptions(*form, parse(R"({"type":"score","levels":5})"));
+  ASSERT_FALSE(levels);
+  EXPECT_EQ(levels.error().status, 400);
+  auto score = llmp::runtime::DecisionOptions(
+      *form, parse(R"({"type":"score","criteria":["low","high"]})"));
+  ASSERT_TRUE(score);
+  EXPECT_EQ((*score)[1].first, "1");
+  EXPECT_EQ((*score)[1].second, "\"high\"");
+}
+
+// Decisions to one model queued behind a running one join it as one batch
+// (rule 11): with a capacity of 4, the first runs alone (the others arrive
+// while it holds), then the three queued ones run as one DecideBatch, each
+// answered with its own result.
+TEST_F(ServerTest, QueuedSystemOneDecisionsToOneModelRunAsOneBatch) {
+  backend_.decision_capacity.store(4);
+  backend_.hold_decide.store(true);
+  const std::string body = R"({"model":"alpha","state":"x","questions":{"q":{"type":"noul"}}})";
+  std::vector<std::string> raws(4);
+  std::vector<std::thread> clients;
+  clients.emplace_back([&] { raws[0] = Exchange(PostSystemOne(body)); });
+  while (!backend_.decide_entered.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  for (std::size_t i = 1; i < 4; ++i)
+    clients.emplace_back([&, i] { raws[i] = Exchange(PostSystemOne(body)); });
+  // Time for the three to be parsed and queued behind the held batch.
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  backend_.release_decide.store(true);
+  for (auto& client : clients) client.join();
+  for (const auto& raw : raws) EXPECT_THAT(raw, StartsWith("HTTP/1.1 200 OK\r\n")) << raw;
+  const std::scoped_lock lock(backend_.batch_mutex);
+  EXPECT_EQ(backend_.decision_batches, (std::vector<std::size_t>{1, 3}));
+  EXPECT_EQ(backend_.decide_calls.load(), 4U);
+}

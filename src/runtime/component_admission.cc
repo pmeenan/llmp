@@ -1206,26 +1206,63 @@ std::expected<PipelineAdmission, std::string> ReadPipelineAdmission(
     const std::string where = std::format("typed stage {}", stage.name);
     if (out.stages.token && stage.artifact == model.stages[*out.stages.token].artifact)
       return refuse(where + " runs from the token stage's artifact");
-    std::string borrowed;
+    // A typed stage reads its own tensors, and only a row-read table
+    // (WeightRole::borrowable: a decision head's lexical rows) of the token
+    // stage, which the token stage's runner holds resident; any other
+    // borrowed binding is refused (components::WithBorrowed).
+    std::string refused;
+    bool borrows = false;
     spec::EachComponent(stage, [&](const spec::ComponentRef& component, const std::string& path) {
-      for (const auto& w : component.weights)
-        if (!w.stage.empty() && borrowed.empty())
-          borrowed = std::format("{} binds {} of stage {}", path, w.tensor, w.stage);
+      for (const auto& w : component.weights) {
+        if (w.stage.empty()) continue;
+        borrows = true;
+        if (!refused.empty()) continue;
+        if (!out.stages.token || w.stage != model.stages[*out.stages.token].name) {
+          refused =
+              std::format("{} binds {} of stage {}, not the token stage", path, w.tensor, w.stage);
+          continue;
+        }
+        // Only the token stage's output-head weight (a decision head's
+        // lexical rows) is lent.
+        const auto& head = model.stages[*out.stages.token].heads.output;
+        const bool lent = head && std::ranges::any_of(head->weights, [&](const auto& h) {
+          return h.role == "weight" && h.stage.empty() && h.tensor == w.tensor &&
+                 h.part == w.part;
+        });
+        if (!lent)
+          refused = std::format("{} binds {} of the token stage, which is not its output head",
+                                path, w.tensor);
+      }
       const auto* def = components::Find(component.kind, component.version);
-      if ((def == nullptr || components::MaxSpatialNodes(*def) == 0) && borrowed.empty())
-        borrowed = std::format("{} ({}) has no stateless spatial fragment", path, component.kind);
+      if ((def == nullptr || components::MaxSpatialNodes(*def) == 0) && refused.empty())
+        refused = std::format("{} ({}) has no stateless spatial fragment", path, component.kind);
     });
-    if (!borrowed.empty()) return refuse(std::format("{}: {}", where, borrowed));
+    if (!refused.empty()) return refuse(std::format("{}: {}", where, refused));
     // Compiled alone, a typed stage is a stateless spatial stage: the kind
     // the spatial compiler and the step validator take as one
-    // (components::BuildSpatialStep), whatever pipeline holds it.
+    // (components::BuildSpatialStep), whatever pipeline holds it; a
+    // borrowed binding is validated against the token stage's tensor.
     spec::ModelSpec alone{.pipeline = spec::PipelineKind::kImage, .stages = {stage}};
     alone.stages[0].artifact = 0;
     alone.stages[0].reads.clear();
-    if (auto valid = spec::Validate(alone); !valid) return refuse(where + ": " + valid.error());
     auto source = spec::SourceOf(*components[stage.artifact]);
     if (!source) return refuse(where + ": " + source.error());
-    if (auto valid = components::ValidateSpec(alone, source->tensors); !valid)
+    std::vector<components::BoundTensor> lender;
+    if (borrows) {
+      auto token_source = spec::SourceOf(*components[model.stages[*out.stages.token].artifact]);
+      if (!token_source) return refuse(where + ": " + token_source.error());
+      lender = std::move(token_source->tensors);
+    }
+    const std::array lent{components::SpatialBuildOptions::Borrowed{
+        .stage = borrows ? std::string_view(model.stages[*out.stages.token].name) : "",
+        .index = 0,
+        .tensors = lender}};
+    auto view = components::WithBorrowed(alone, source->tensors,
+                                         borrows ? std::span(lent) : std::span(lent).first(0));
+    if (!view) return refuse(where + ": " + view.error());
+    if (auto valid = spec::Validate(view->spec); !valid)
+      return refuse(where + ": " + valid.error());
+    if (auto valid = components::ValidateSpec(view->spec, view->tensors); !valid)
       return refuse(where + ": " + valid.error());
     out.typed.push_back(std::move(alone));
     out.typed_components.push_back(stage.artifact);

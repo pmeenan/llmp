@@ -595,8 +595,10 @@ bool AcceptsUnary(const ex::CapabilityQuery& q) {
     case ir::UnaryFn::kSqrt:
     case ir::UnaryFn::kSin:
     case ir::UnaryFn::kCos:
-      return true;
+    // ggml_gelu_erf (GGML_UNARY_OP_GELU_ERF: CUDA supports it), which the
+    // lowering emits; PyTorch's exact GELU (a decision head's feed-forward).
     case ir::UnaryFn::kGeluErf:
+      return true;
     case ir::UnaryFn::kSqr:
       return false;
   }

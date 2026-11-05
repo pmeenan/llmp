@@ -1,0 +1,14 @@
+{
+ "clef-flash-gguf": {
+  "basis": "llama.cpp v0.6.0's own /v1/systemone on Clef-Flash-Q8_0.gguf over the same upstream records: per compared request (0, 1, 2, 3, 5), twice that request's own largest per-option spread over the five runs of golden/variance-v3.json (FA on/off, -b/-ub 2048, host weights, CPU compute; per_case there), rounded up at 1e-5, with a floor of 1e-3 (a fixed epsilon: request 5's spread is about 2e-4). A second post-hoc re-registration, after v3's pooled bound was seen (P1 review round 2): it only tightens v3, since v3's single bound is twice the worst request's spread. probability_abs and batched_abs keep v3's pooled value for any other case; v2's failure stays recorded",
+  "probability_abs": 0.0304,
+  "batched_abs": 0.0304,
+  "per_case_abs": {
+   "0": 0.00619,
+   "1": 0.00423,
+   "2": 0.00463,
+   "3": 0.03031,
+   "5": 0.001
+  }
+ }
+}

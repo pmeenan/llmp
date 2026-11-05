@@ -2519,13 +2519,17 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         video decoders are chosen under D-017 and D-080, and they and the
         intake take the heavy path ([multimodal chat intake, data URI decode and context bounds](experiments/m35-multimodal-chat-intake/README.md)).
 - [ ] **Decision models over the Jev API** (D-101, the owner,
-      2026-10-02; *not served: `NodeBackend::Decide` refuses every model with
-      `400 / invalid_model_type`; the head's IR graph is a test oracle
-      (`tests/support/clef_head_oracle.{h,cc}`) that matches upstream PyTorch on the three
-      real heads; backbone hidden states come from the engine's hidden prompts
-      (slice I2: solo rows match transformers and llama.cpp on Clef-Flash,
-      batched rows within the references' own spread); the head component
-      and the adapter are open under `C8`*; owed speed debt (D-085): the
+      2026-10-02; *Clef-Flash and Clef served (slice P1): `EngineDecision`
+      over the decision-head components (`src/components/decision_head.cc`,
+      mapping `src/spec/mappings/clef.cc`), the backbone's output-head rows a
+      borrowed weight, concurrent requests to one model gathered into one
+      batch; BF16, Q4_K_M and Q8_0 of both match upstream PyTorch and
+      llama.cpp's own `/v1/systemone` within bounds from the references'
+      variance (Clef-Flash's GGUFs against per-request bounds-v4, registered after v2 failed Q8_0: an accepted exception), batches equal solo, and the TypeSafe SDKs work
+      unmodified ([P1 report](experiments/m35-p1-clef-decision/README.md)).
+      Open: Clef-Omni (P1b); an explicit 262,144 context refuses at setup (the
+      default, twice the record's `max_length`, serves); batches gain nothing at these record lengths because the backbone's prompt chunks run alone (joining them measured 1.2 to 1.6 times faster but not bit-exact across peers: its own slice, J1); Clef-Flash's GGUFs carry a fixed ~11 ms a request (11 to 16% behind llama.cpp at 142 to 258 tokens; `ReleaseIdleState`, the token stage's request and the head), owed*;
+      owed speed debt (D-085): the
       Clef-Flash backbone's D256 attention at 4 query heads a KV head runs
       GGML's vector kernel for prefill until its grouped MMA instance is
       built and measured against llama.cpp): `POST /v1/systemone`, wire-compatible with TypeSafe's
@@ -2548,9 +2552,9 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         formulas; Clef's reference reports the top probability instead,
         and that difference is recorded ([Jev /v1/systemone route and confidence formulas](experiments/m35-jev-systemone-api/README.md)).
       - **Intake bounds** (D-102 revises D-101's starting bounds): no
-        question or image counts (Workers AI's 1–64 questions and 4
-        images are not adopted); TypeSafe's wire ranges stay (2–255
-        options, 2–10 score levels); image bytes and pixels follow memory
+        question, option, level or image counts (Workers AI's 1–64 questions
+        and 4 images are not adopted; the 2–255 option and 2–10 level ranges
+        were dropped in P1, since upstream has none); image bytes and pixels follow memory
         and the context, as the chat route's media do ([Jev /v1/systemone route and confidence formulas](experiments/m35-jev-systemone-api/README.md)).
       - **Clients:** the TypeSafe Python and JavaScript SDKs, unmodified,
         pointed at llmpalooza by base URL.

@@ -1417,7 +1417,10 @@ constexpr std::array kModelKeys = std::to_array<ModelKeySpec>({
      .type = ModelKeyType::kPath,
      .setting = false,
      .summary = "the chat template, for an artifact that keeps none"},
+    // Also a composite pipeline's: its token stage's (a decision model's
+    // backbone), as its LLM artifact's would be.
     {.key = "context",
+     .kinds = kArtifactModels | kCompositionModels,
      .least = kMinContext,
      .most = kU32Max,
      .unit = " tokens",

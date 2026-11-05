@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "runtime/component_build_pipeline.h"
 
+#include <algorithm>
 #include <array>
 #include <format>
 #include <map>
@@ -12,11 +13,13 @@
 
 #include "artifact/composition.h"
 #include "base/sha256.h"
+#include "components/decision_head.h"
 #include "engine/device_backend.h"
 #include "engine/paged_weights.h"
 #include "runtime/component_admission.h"
 #include "runtime/model_settings.h"
 #include "runtime/serving_support.h"
+#include "spec/decision.h"
 #include "spec/stored.h"
 
 namespace llmp::runtime {
@@ -80,10 +83,18 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
     if (!admitted) return Error(admitted.error());
     auto admission = std::make_shared<const PipelineAdmission>(std::move(*admitted));
     EnginePipelineParts parts{.stages = admission->stages};
+    parts.architecture = composition->architecture();
     if (admission->token_component) {
       // The LLM its component artifact serves, as an alias of that
       // artifact with this entry's overrides would be.
       config::ModelEntry token = entry;
+      // A decision record is at most its template's max_length tokens: the
+      // token stage's default context is twice that (room for the runtime's
+      // context margin; 32,768 for Clef, the measured setting), an entry's
+      // `context` overriding it.
+      if (const auto* form = spec::DecisionTemplateOf(composition->architecture());
+          form != nullptr && form->max_length != 0 && !token.Integer("context"))
+        token.overrides["context"] = std::int64_t{2} * form->max_length;
       token.composition.reset();
       token.drafter.reset();
       token.artifact = composition->components()[*admission->token_component].artifact;
@@ -102,9 +113,9 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
           ComponentLlmBuild(node, store, token, index, std::move(token_options)), options.reader);
     }
     parts.hidden = EngineHiddenExport();
-    parts.typed =
-        [&node, index, cap = options.startup_cap, store = store, composition, artifacts,
-         admission](const ModelSettings&) -> std::expected<EnginePipelineTyped, std::string> {
+    parts.typed = [&node, index, cap = options.startup_cap, store = store, composition, artifacts,
+                   admission](const ModelSettings&,
+                              Llm* token) -> std::expected<EnginePipelineTyped, std::string> {
       if (cap == 0) return Error("a pipeline's typed stages need paid startup host memory");
       auto allowance = serving_support::AdmitStartup(node, 65536, cap);
       if (!allowance) return Error(allowance.error());
@@ -162,6 +173,31 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       };
       source->release = [allowance_ptr](std::uint64_t bytes) { allowance_ptr->Release(bytes); };
       source->identity = base::Sha256{}.Update("llmp-pipeline").Update(composition->id()).Finish();
+      // What the token stage lends (admission allowed only its row-read
+      // tables, components::WithBorrowed): its artifact's tensors, each at
+      // its address in the token runner's resident weights.
+      if (admission->token_component && token != nullptr &&
+          !token->runner().stage_weights().empty()) {
+        const auto& lender = admission->spec.stages[*admission->stages.token];
+        const auto* weights = token->runner().stage_weights().front().weights.get();
+        const auto& artifact = artifacts[*admission->token_component];
+        auto inventory = spec::SourceOf(*artifact);
+        if (!inventory) return Error(inventory.error());
+        std::map<std::string, std::uint32_t, std::less<>> lent;
+        for (std::uint32_t r = 0; r < artifact->resources().size(); ++r) {
+          const auto& resource = artifact->resources()[r];
+          if (resource.part != format::PartRole::kData) continue;
+          for (const auto& role : resource.roles) lent.emplace(role, r);
+        }
+        source->lender = lender.name;
+        source->lent = std::move(inventory->tensors);
+        source->lent_address = [weights, lent = std::move(lent)](std::string_view tensor) {
+          const auto at = lent.find(tensor);
+          return at == lent.end() || weights == nullptr ? std::uint64_t{0}
+                                                        : weights->resource_address(at->second);
+        };
+        out.borrowed.push_back(weights);
+      }
       auto backend = en::CreateDeviceBackend(node, static_cast<std::uint32_t>(index));
       if (!backend) return Error(backend.error());
       held->backend = std::move(*backend);
@@ -173,7 +209,22 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       // The first geometry: one owner of one row (the executor grows to a
       // batch's measured geometry as images do, GrowWorkspace).
       const auto initial = InitialInput(source->first, source->stages.front());
-      const std::array owners{PipelineOwner{.rows = 1, .staged = initial}};
+      // A decision head's ports at the smallest geometry (one row,
+      // question, option and token), zero: it is measured, not run.
+      std::vector<components::SpatialInput> ports;
+      std::vector<std::vector<std::byte>> port_bytes;
+      const auto& first_links = source->stages.front().stages.front().links;
+      const bool takes_ports = std::ranges::any_of(first_links, [](const spec::GraphLink& l) {
+        return l.input_port || l.auxiliary_port || l.carry_port;
+      });
+      if (admission->stages.kind == spec::PipelineKind::kDecision && takes_ports) {
+        ports =
+            components::DecisionPortShapes({.rows = 1, .questions = 1, .options = 1, .tokens = 1});
+        for (const auto& port : ports)
+          port_bytes.emplace_back(port.shape.width * port.shape.height * 4);
+      }
+      const std::array owners{
+          PipelineOwner{.rows = 1, .staged = initial, .ports = ports, .port_bytes = port_bytes}};
       auto geometry =
           out.batch_geometry(owners, std::make_shared<std::vector<PipelineOutput>>(owners.size()));
       if (!geometry) return Error(geometry.error());

@@ -20,6 +20,7 @@
 #include <string_view>
 #include <vector>
 
+#include "components/spatial.h"
 #include "import/checkpoint.h"
 #include "import/normalize.h"
 #include "import/writer.h"
@@ -62,7 +63,8 @@ std::expected<ComponentPlan, Error> PlanComponent(
     const Checkpoint& component, std::span<const model::ImageTensor> tensors,
     std::span<const std::string_view> ignored, const spec::ModelSpec& spec,
     std::vector<ComponentGroup> groups, std::span<const std::string_view> ignored_prefixes = {},
-    std::span<const spec::RecipeExpansion::Tensor> recipe_inventory = {});
+    std::span<const spec::RecipeExpansion::Tensor> recipe_inventory = {},
+    std::span<const components::SpatialBuildOptions::Borrowed> lent = {});
 }  // namespace image_pipeline_detail
 }  // namespace llmp::import
 

@@ -1132,7 +1132,7 @@ void Server::OnParsed(Connection& c, Parse& parse) {
   if (systemone) {
     text += RenderSystemOnePrompt(*systemone).text.size();
   }
-  if (desc.requires_text_model &&
+  if ((desc.requires_text_model || systemone) &&
       ((model->render_bytes != 0 && text > model->render_bytes) ||
        (literal && model->context != 0 && literal->token_ids.size() > model->context))) {
     Error error = Refusal(

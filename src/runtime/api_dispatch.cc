@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <deque>
 #include <expected>
 #include <format>
 #include <functional>
@@ -21,6 +22,7 @@
 
 #include "base/json.h"
 #include "runtime/api_server_internal.h"
+#include "runtime/decision_record.h"
 #include "scheduler/cohort_policy.h"
 
 namespace llmp::runtime::api {
@@ -164,18 +166,62 @@ void Server::Serve(Pending& pending, int wake_fd, const std::function<bool()>& o
     return;
   }
   if (pending.systemone) {
-    Stream stream(*this, pending, wake_fd, on_wake, started);
-    auto result = backend_.Decide(*pending.systemone, stream);
-    const int status = result ? 200 : result.error().status;
-    std::string body =
-        result ? SystemOneJson(channel.id,
-                               result->model.empty() ? pending.systemone->model : result->model,
-                               *result)
-               : ErrorJson(result.error());
-    Respond(pending, status, server_detail::kJson, std::move(body));
-    Log(std::format("request {}: {} {} (systemone), {} answers, {:.3f} s", channel.id,
-                    pending.systemone->model, status, result ? result->answers.size() : 0,
-                    Seconds(Clock::now() - started)));
+    // Decisions to one model batch (rule 11): the queued requests to this
+    // request's model join it, up to what the backend joins in one batch.
+    // A decision is single-shot (one prefill and the head), so the batch
+    // needs no cohort: it runs once and every member is answered.
+    std::deque<Pending> peers;
+    const auto capacity = backend_.DecisionBatchCapacity(pending.systemone->model);
+    std::vector<std::optional<std::string>> peer_recovered;
+    {
+      const std::scoped_lock lock(mutex_);
+      for (auto at = queue_.begin(); at != queue_.end() && 1 + peers.size() < capacity;) {
+        if (at->systemone && at->systemone->model == pending.systemone->model &&
+            !at->channel->gone) {
+          at->channel->queued = false;
+          running_.push_back(at->channel);
+          // Each peer taken up now: its own start (its deadline and its
+          // logged time) and its starting beat, as the first member's.
+          at->started = Clock::now();
+          peer_recovered.push_back(BeatLocked(Phase::kStarting, 0));
+          peers.push_back(std::move(*at));
+          at = queue_.erase(at);
+        } else {
+          ++at;
+        }
+      }
+    }
+    for (auto& one : peer_recovered) Recovered(one);
+    std::vector<Pending*> members{&pending};
+    for (auto& peer : peers) members.push_back(&peer);
+    std::deque<Stream> streams;
+    std::vector<const SystemOneRequest*> requests;
+    std::vector<Exchange*> exchanges;
+    std::vector<Clock::time_point> starts;
+    for (auto* member : members) {
+      starts.push_back(member->started.value_or(started));
+      streams.emplace_back(*this, *member, wake_fd, on_wake, starts.back());
+      requests.push_back(&*member->systemone);
+      exchanges.push_back(&streams.back());
+    }
+    auto results = backend_.DecideBatch(requests, exchanges);
+    for (std::size_t i = 0; i < members.size(); ++i) {
+      auto& member = *members[i];
+      const auto result =
+          i < results.size()
+              ? std::move(results[i])
+              : std::expected<SystemOneResult, Error>(std::unexpected(server_detail::Refusal(
+                    500, "the decision batch returned no result", "server_error")));
+      const int status = result ? 200 : result.error().status;
+      std::string body =
+          result ? DecisionJson(result->model.empty() ? member.systemone->model : result->model,
+                                *member.systemone, *result)
+                 : ErrorJson(result.error());
+      Respond(member, status, server_detail::kJson, std::move(body));
+      Log(std::format("request {}: {} {} (systemone, a batch of {}), {} answers, {:.3f} s",
+                      member.channel->id, member.systemone->model, status, members.size(),
+                      result ? result->answers.size() : 0, Seconds(Clock::now() - starts[i])));
+    }
     backend_.AfterResponse();
     Progress(Phase::kIdle, 0);
     return;

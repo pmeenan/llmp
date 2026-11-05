@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "catalog/catalog.h"
+#include "components/decision_head.h"
 #include "components/spatial.h"
 #include "config/node_config.h"
 #include "engine/model_runner.h"
@@ -52,6 +53,8 @@
 #include "engine/prefill.h"
 #include "engine/staged_execution.h"
 #include "execution/sampling.h"
+#include "runtime/api.h"
+#include "runtime/decision_record.h"
 #include "runtime/serving.h"
 #include "spec/stored.h"
 
@@ -72,6 +75,14 @@ struct PipelineInput {
   // bytes (F32 [rows] of `width`), with its rows.
   std::vector<std::byte> input{};
   std::uint32_t input_rows = 0;
+  // A tap edge's first typed stage: the rows it takes (0: the exported
+  // rows; more: the exported rows, then rows of zeros, a geometry larger
+  // than the request) and its typed ports beside the rows (a decision
+  // head's per-request layout, spec/decision.h): each port's shape and
+  // encoding in slot order (owner 0) and exact bytes.
+  std::uint32_t typed_rows = 0;
+  std::vector<components::SpatialInput> typed_ports{};
+  std::vector<std::vector<std::byte>> typed_port_bytes{};
 };
 
 // One request's result: the last typed stage's F32 output of its owner,
@@ -89,6 +100,10 @@ struct PipelineOutput {
 struct PipelineOwner {
   std::uint32_t rows = 0;
   std::span<const std::byte> staged{};
+  // The first typed stage's ports beside its primary input (shapes in slot
+  // order, owner 0) and their exact bytes.
+  std::span<const components::SpatialInput> ports{};
+  std::span<const std::vector<std::byte>> port_bytes{};
 };
 
 // The typed half's build, made at Setup: its execution parts (the first
@@ -110,8 +125,10 @@ struct EnginePipelineTyped : engine::StagedExecutionParts {
                                                                    Results)>
       batch_geometry{};
 };
-using EnginePipelineTypedBuild =
-    std::function<std::expected<EnginePipelineTyped, std::string>(const ModelSettings& settings)>;
+// The typed build, after the token stage's Setup (null when the kind has
+// none): its runner holds the weights a typed stage borrows.
+using EnginePipelineTypedBuild = std::function<std::expected<EnginePipelineTyped, std::string>(
+    const ModelSettings& settings, Llm* token)>;
 
 // The typed stages' geometry from stored spec data, the same in every
 // build: each typed stage compiled alone (PipelineAdmission::typed) by the
@@ -132,7 +149,17 @@ struct PipelineTypedSource {
   std::function<void(std::uint64_t)> release{};
   base::Sha256Digest identity{};  // the composition's (the plans' key)
   bool sink_layouts = false;      // the planning policy's layout sinking
+  // The token stage's tensors a typed stage may borrow (a row-read table,
+  // components::WithBorrowed): the stage's name, its tensors and a
+  // borrowed tensor's device address in the token stage's resident
+  // weights (0: none). Empty name: nothing is lent.
+  std::string lender{};
+  std::vector<components::BoundTensor> lent{};
+  std::function<std::uint64_t(std::string_view tensor)> lent_address{};
 };
+// The WeightRef stage of a borrowed weight leaf in a typed graph (beyond
+// every typed stage's own index).
+inline constexpr std::uint16_t kLentStage = 0x4000;
 // The typed build's layout, request and geometry over `source`.
 void BindPipelineTyped(std::shared_ptr<const PipelineTypedSource> source, EnginePipelineTyped& out);
 
@@ -164,7 +191,8 @@ struct EnginePipelineParts {
   // has one.
   std::unique_ptr<Llm> token{};
   EnginePipelineTypedBuild typed{};
-  HiddenExportRun hidden{};  // a tap edge's producer
+  HiddenExportRun hidden{};    // a tap edge's producer
+  std::string architecture{};  // the composition's (a decision's record template)
 };
 using EnginePipelineBuild = std::function<std::expected<EnginePipelineParts, std::string>()>;
 
@@ -225,6 +253,7 @@ class EnginePipeline : public Served {
   void set_log(std::function<void(std::string_view)> log);
 
   const spec::PipelineStages& stages() const { return stages_; }
+  const std::string& architecture() const { return architecture_; }
   // Owner `owner`'s external typed port of the installed geometry (a tap
   // edge's), as its writer borrows it.
   std::expected<engine::HiddenPort, std::string> external_port(std::uint32_t owner) const;
@@ -267,9 +296,11 @@ class EnginePipeline : public Served {
                                                                    EnginePipelineTyped::Results)>
       geometry_;
   HiddenExportRun hidden_;
+  std::string architecture_;
   kernels::PlanRecordSink plan_report_sink_;
   catalog::Closure everything_, request_closure_;
   std::uint64_t batches_ = 0, requests_ = 0, joined_typed_ = 0;
+  std::uint32_t per_owner_ = 1;  // the installed first stage's ports an owner
   bool bound_ = false;
 };
 
@@ -279,6 +310,37 @@ class EnginePipeline : public Served {
 class EngineDecision final : public EnginePipeline {
  public:
   using EnginePipeline::EnginePipeline;
+  // Jev/SystemOne decisions (D-101) of a batch of requests (at most
+  // batch_capacity()): each request's record (runtime/decision_record.h,
+  // the composition's record template), its rows exported by the token
+  // stage and its head ports (components/decision_head.h), then the head
+  // once over the batch; per-option logits to answers. The head's geometry
+  // is reused while it holds every request (its padding masked), and grows
+  // to round counts when it does not, so batches of similar records plan
+  // once. `go_on` is checked between units (a cancel).
+  //
+  // A member's own refusal (a record its template refuses: a 400) is its
+  // Prepare's, before any batch: NodeBackend::DecideBatch prepares each
+  // member alone, so one bad request never fails its peers.
+  struct Prepared {
+    DecisionRecord record;
+    components::DecisionGeometry need;
+  };
+  std::expected<Prepared, api::Error> Prepare(const api::SystemOneRequest& request);
+  // `prepared[i]` is `requests[i]`'s.
+  std::expected<std::vector<api::SystemOneResult>, api::Error> Decide(
+      std::span<const api::SystemOneRequest* const> requests,
+      std::span<const Prepared* const> prepared, const std::function<bool()>& go_on = {});
+  // Every request prepared, then decided; any member's refusal is the
+  // batch's (a single request's path, and the adapter's tests).
+  std::expected<std::vector<api::SystemOneResult>, api::Error> Decide(
+      std::span<const api::SystemOneRequest* const> requests,
+      const std::function<bool()>& go_on = {});
+  // The installed head geometry (for its tests).
+  const std::vector<components::DecisionGeometry>& head_geometry() const { return geometry_; }
+
+ private:
+  std::vector<components::DecisionGeometry> geometry_;
 };
 class EngineEmbedding final : public EnginePipeline {
  public:

@@ -186,6 +186,9 @@ class PagedWeights {
   // geometry only, not residency or current-generation permission.
   std::expected<std::size_t, std::string> ExtentsTouching(
       std::uint64_t address, std::uint64_t bytes, std::span<catalog::ExtentId> destination) const;
+  // Whether any reserved device page of these weights meets the interval
+  // (whose ExtentsTouching then says which, or that it is not wholly theirs).
+  bool Contains(std::uint64_t address, std::uint64_t bytes) const;
   std::uint64_t read_bytes() const { return read_bytes_; }  // one full load reads
   std::uint64_t slab_padding() const { return slab_padding_; }
   std::uint64_t bytes() const { return bytes_; }            // the device reservation

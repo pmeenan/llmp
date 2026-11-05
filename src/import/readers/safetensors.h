@@ -101,6 +101,18 @@ std::expected<Checkpoint, Error> ParseSafetensors(std::span<const std::byte> sha
                                                   std::string_view config,
                                                   std::string_view hf_quant_config = {});
 
+// One weights file beside a Hugging Face checkpoint with its own config
+// document (a Clef release's joint_head.safetensors with
+// joint_head_config.json, upstream's separately loaded head): its tensors
+// as one shard's, the document's members as metadata (any JSON object; it
+// names no architecture, so `architecture` is the caller's) and both files
+// in the checkpoint's file order. Read exactly as ReadSafetensors reads a
+// shard and config.json; names are plain file names in `directory`.
+std::expected<Checkpoint, Error> ReadSafetensorsSidecar(const std::filesystem::path& directory,
+                                                        std::string_view weights,
+                                                        std::string_view config,
+                                                        std::string_view architecture);
+
 // ------------------------------------------------ what the other readers share
 
 // A directory read as above with every tensor dense, as its dtype, before

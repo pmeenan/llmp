@@ -254,10 +254,13 @@ std::expected<ModelSpec, std::string> StoredSpec(const artifact::Artifact& artif
   if (!spec) {
     return spec;
   }
-  const bool is_drafter = spec->stages.size() == 2 && spec->stages[0].role == StageRole::kTarget &&
-                          spec->stages[0].artifact == 0 &&
-                          spec->stages[1].role == StageRole::kDrafter &&
-                          spec->stages[1].artifact == 1;
+  // A second stage's artifact beside its first's: a drafter beside its
+  // target, or a decision head beside its backbone (the decision spec).
+  const bool is_drafter =
+      spec->stages.size() == 2 && spec->stages[0].role == StageRole::kTarget &&
+      spec->stages[0].artifact == 0 && spec->stages[1].artifact == 1 &&
+      (spec->stages[1].role == StageRole::kDrafter ||
+       (spec->pipeline == PipelineKind::kDecision && spec->stages[1].role == StageRole::kEncoder));
   if (!is_drafter) {
     for (const Stage& s : spec->stages) {
       if (s.artifact != 0) {

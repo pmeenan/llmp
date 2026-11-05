@@ -1,0 +1,7 @@
+{
+ "clef-flash-bf16": {
+  "basis": "upstream joint_schema_model.py over transformers on Cloudflare/clef-flash@17f0b0ad (job p1-ref-flash, spark): the reference's own spread over 6 Jev requests, every option, before any native run: BF16 alone vs float32 0.004113, BF16 batched vs float32 0.003710, BF16 batched or reversed vs BF16 alone 0.004587; each bound is twice the largest",
+  "probability_abs": 0.0092,
+  "batched_abs": 0.0092
+ }
+}

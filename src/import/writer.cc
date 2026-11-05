@@ -182,13 +182,20 @@ struct PublicationView {
     return parts ? parts->members().size() : 0;
   }
 };
-bool IsDrafter(const spec::ModelSpec& model) {
-  return model.stages.size() == 2 && model.stages[1].role == spec::StageRole::kDrafter &&
-         model.stages[1].artifact == 1;
+// An artifact of a composition's second stage (its tensors alone, beside
+// the first stage's artifact): a drafter beside its target, or a decision
+// head beside its backbone (import/decision_pipeline.h), whose bindings to
+// the first stage (spec::WeightBinding::stage) name that artifact's tensors.
+bool IsSecondStageArtifact(const spec::ModelSpec& model) {
+  return model.stages.size() == 2 && model.stages[1].artifact == 1 &&
+         (model.stages[1].role == spec::StageRole::kDrafter ||
+          (model.pipeline == spec::PipelineKind::kDecision &&
+           model.stages[0].role == spec::StageRole::kTarget &&
+           model.stages[1].role == spec::StageRole::kEncoder));
 }
 bool ValidatePublicationSpec(const spec::ModelSpec& model,
                              std::span<const spec::SourceTensor> tensors) {
-  if (!IsDrafter(model)) {
+  if (!IsSecondStageArtifact(model)) {
     return components::ValidateSpec(model, tensors, components::ValidationPurpose::kImport)
         .has_value();
   }
@@ -313,7 +320,7 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
         return Bad("publication fold name or duplicate", Rule::kConfig);
       // The stages that run from this artifact: a drafter's alone (stage 1,
       // artifact 1), beside its target's carrier.
-      const bool drafter = IsDrafter(plan.spec());
+      const bool drafter = IsSecondStageArtifact(plan.spec());
       for (const auto& stage : plan.spec().stages)
         if (stage.artifact == (drafter ? 1U : 0U) &&
             !std::ranges::contains(stage.folds, receipt.fold))
@@ -446,7 +453,7 @@ std::expected<void, Error> Transfers(const PublicationView& plan, Layout& layout
   }
   if (next != order.size()) return Bad("part publication extra output", Rule::kConfig);
   std::ranges::sort(layout.copies, {}, [](const Copy& c) { return std::tie(c.file, c.source); });
-  const auto artifact_index = IsDrafter(plan.spec()) ? 1U : 0U;
+  const auto artifact_index = IsSecondStageArtifact(plan.spec()) ? 1U : 0U;
   std::set<std::string_view> source_names;
   for (const auto& receipt : plan.source_folds) {
     if (receipt.container != plan.source().container || !source_names.insert(receipt.fold).second)
@@ -521,7 +528,7 @@ std::expected<Layout, Error> Place(const PublicationView& plan, std::uint64_t fu
            tensor_name_bytes * 8) +
       tensors.size() * sizeof(spec::SourceTensor) + tensor_name_bytes;
   if (funding < bound) return Bad("artifact metadata has not been funded", Rule::kBounds);
-  const bool is_drafter = IsDrafter(plan.spec());
+  const bool is_drafter = IsSecondStageArtifact(plan.spec());
   if (!ValidatePublicationSpec(plan.spec(), tensors))
     return Bad("publication spec does not bind canonical tensors", Rule::kConfig);
   std::map<std::string, GroupKey, std::less<>> owners;
@@ -1171,7 +1178,7 @@ std::expected<WriteResult, Error> Publish(const PublicationView& plan,
                                {"resources", A(resources)},
                                {"shards", A(shards)}}) +
                             '\n';
-  const bool is_drafter = IsDrafter(plan.spec());
+  const bool is_drafter = IsSecondStageArtifact(plan.spec());
   // Component selection changes the artifact's execution role. Keep the raw
   // checkpoint identity in its authenticated source/config receipts, while the
   // drafter manifest names the selected mapping rather than its parent model.

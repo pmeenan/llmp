@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <format>
 #include <limits>
 #include <utility>
 
@@ -347,7 +348,7 @@ std::expected<std::uint64_t, std::string> MetadataBound(
       return std::unexpected("spatial component count is outside its bound");
     components += layer.components.size();
     for (const auto& ref : layer.components) {
-      if (ref.kind.size() > 64 || ref.params.size() > spec::kMaxParams || ref.weights.size() > 12)
+      if (ref.kind.size() > 64 || ref.params.size() > spec::kMaxParams || ref.weights.size() > 32)
         return std::unexpected("spatial component metadata exceeds its bound");
       const auto* def = Find(ref.kind, ref.version);
       const auto max_nodes = def != nullptr ? MaxSpatialNodes(*def) : 0U;
@@ -389,7 +390,10 @@ std::expected<std::uint64_t, std::string> MetadataBound(
                std::get<std::string>(param.value).size() <= kParameterChars)))
           return std::unexpected("spatial parameters are bounded scalar numbers, flags or names");
       for (const auto& weight : ref.weights)
-        if (weight.role.size() > 64 || weight.tensor.size() > 256 || !weight.stage.empty())
+        if (weight.role.size() > 64 || weight.tensor.size() > 256 ||
+            (!weight.stage.empty() &&
+             std::ranges::find(options.borrowed, std::string_view(weight.stage),
+                               &SpatialBuildOptions::Borrowed::stage) == options.borrowed.end()))
           return std::unexpected("spatial weight binding exceeds the single-stage domain");
     }
   }
@@ -527,12 +531,18 @@ std::expected<SpatialOperand, std::string> InferSpatialOutput(
   if (auxiliary &&
       (!Values(auxiliary->shape) || auxiliary->encoding != AuxiliarySpatialEncoding(*instance.def)))
     return std::unexpected("spatial auxiliary shape or encoding differs from component contract");
+  const auto three = instance.def->spatial->infer_three;
   if (carry.has_value() != NeedsSpatialCarry(*instance.def) ||
-      (carry && (!Values(carry->shape) || carry->encoding != format::Encoding::kF32 ||
-                 carry->shape != CarrySpatialShape(*instance.def, input.shape))))
+      (carry &&
+       (!Values(carry->shape) || carry->encoding != instance.def->spatial->carry_encoding ||
+        (three == nullptr && carry->shape != CarrySpatialShape(*instance.def, input.shape)))))
     return std::unexpected("spatial carry shape or encoding differs from component contract");
-  auto output = InferSpatialShape(instance, input.shape,
-                                  auxiliary ? std::optional(auxiliary->shape) : std::nullopt);
+  auto output =
+      three != nullptr
+          ? three(instance, input.shape, auxiliary ? std::optional(auxiliary->shape) : std::nullopt,
+                  carry ? std::optional(carry->shape) : std::nullopt)
+          : InferSpatialShape(instance, input.shape,
+                              auxiliary ? std::optional(auxiliary->shape) : std::nullopt);
   if (!output) return std::unexpected(output.error());
   if (!Values(*output)) return std::unexpected("spatial output exceeds representable storage");
   return SpatialOperand{.shape = *output, .encoding = format::Encoding::kF32};
@@ -551,13 +561,16 @@ std::expected<void, std::string> RunSpatialReference(SpatialRefIO& io) {
 }
 
 std::expected<SpatialShape, std::string> ValidateSpatialReference(SpatialRefIO& io) {
-  auto out = InferSpatialShape(io.instance, io.shape, io.auxiliary_shape);
+  const auto three = io.instance.def->spatial->infer_three;
+  auto out = three != nullptr ? three(io.instance, io.shape, io.auxiliary_shape, io.carry_shape)
+                              : InferSpatialShape(io.instance, io.shape, io.auxiliary_shape);
   if (!out || io.input.size() != *Values(io.shape) || !io.bias.empty() ||
       (!io.weights.empty() && !io.kernel.empty()) ||
       io.auxiliary.size() != (io.auxiliary_shape ? *Values(*io.auxiliary_shape) : 0U) ||
       io.carry_shape.has_value() != NeedsSpatialCarry(*io.instance.def) ||
-      (io.carry_shape && (*io.carry_shape != CarrySpatialShape(*io.instance.def, io.shape) ||
-                          io.carry.size() != *Values(*io.carry_shape))) ||
+      (io.carry_shape &&
+       ((three == nullptr && *io.carry_shape != CarrySpatialShape(*io.instance.def, io.shape)) ||
+        io.carry.size() != *Values(*io.carry_shape))) ||
       (!io.carry_shape && !io.carry.empty()))
     return std::unexpected("spatial reference extents differ");
   return out;
@@ -612,6 +625,52 @@ std::expected<void, std::string> RunSpatialStreamReference(SpatialRefIO& io, boo
   return {};
 }
 
+std::expected<BorrowedView, std::string> WithBorrowed(
+    const spec::ModelSpec& spec, std::span<const BoundTensor> own,
+    std::span<const SpatialBuildOptions::Borrowed> borrowed) {
+  if (spec.stages.size() != 1) return std::unexpected("a borrowed view takes one stage");
+  for (const auto& tensor : own)
+    if (!tensor.name.empty() && tensor.name.front() == kBorrowedMark)
+      return std::unexpected("a spatial stage's tensor carries the borrowed mark");
+  BorrowedView out{.spec = spec, .tensors = {own.begin(), own.end()}};
+  for (auto& layer : out.spec.stages.front().layers)
+    for (auto& component : layer.components) {
+      const auto* def = Find(component.kind, component.version);
+      for (auto& weight : component.weights) {
+        if (weight.stage.empty()) continue;
+        const auto role = def != nullptr ? RoleIndex(*def, weight.role) : std::nullopt;
+        if (!role || !def->roles[*role].borrowable)
+          return std::unexpected(
+              std::format("{} role {} binds {} of stage {}: only a row-read table may be borrowed",
+                          component.kind, weight.role, weight.tensor, weight.stage));
+        const auto from = std::ranges::find(borrowed, std::string_view(weight.stage),
+                                            &SpatialBuildOptions::Borrowed::stage);
+        if (from == borrowed.end())
+          return std::unexpected(std::format("{} binds {} of stage {}, which lends no tensors",
+                                             component.kind, weight.tensor, weight.stage));
+        const auto source = std::ranges::find_if(from->tensors, [&](const BoundTensor& t) {
+          return t.name == weight.tensor && t.part == weight.part && t.experts == weight.experts;
+        });
+        if (source == from->tensors.end())
+          return std::unexpected(
+              std::format("stage {} has no tensor {} to lend", weight.stage, weight.tensor));
+        std::string marked = std::string(1, kBorrowedMark) + weight.stage + "/" + weight.tensor;
+        if (std::ranges::none_of(out.tensors, [&](const BoundTensor& t) {
+              return t.name == marked && t.part == weight.part;
+            })) {
+          auto copy = *source;
+          copy.name = marked;
+          out.tensors.push_back(std::move(copy));
+        }
+        weight.tensor = std::move(marked);
+        weight.stage.clear();
+        out.any = true;
+      }
+    }
+  spec::Canonicalize(out.spec);
+  return out;
+}
+
 std::expected<SpatialGraph, std::string> BuildSpatialStep(
     const spec::ModelSpec& spec, std::span<const std::span<const BoundTensor>> tensors,
     std::span<const SpatialOwner> owners, SpatialPayment payment, SpatialBuildOptions options) {
@@ -624,7 +683,40 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
   if (!payment.charge || !payment.release || !payment.charge(*metadata))
     return std::unexpected("spatial compiler metadata was not funded");
   auto hold = std::make_shared<PaymentOwner>(std::move(payment), *metadata);
-  auto instances = InstancesOf(spec, 0);
+  // A borrowed binding (another stage's read-only tensor, options.borrowed)
+  // is checked against that stage's tensor as an own one would be
+  // (WithBorrowed); the weight visit below turns its marked name back into
+  // the holder's stage index and tensor name.
+  BorrowedView local;
+  std::vector<std::span<const BoundTensor>> local_tables(tensors.begin(), tensors.end());
+  const spec::ModelSpec* used_spec = &spec;
+  std::span<const std::span<const BoundTensor>> used_tensors = tensors;
+  if (!options.borrowed.empty() && !spec.stages.empty()) {
+    const auto own = spec.stages.front().artifact;
+    if (own >= tensors.size()) return std::unexpected("spatial stage has no bound tensors");
+    auto view = WithBorrowed(spec, tensors[own], options.borrowed);
+    if (!view) return std::unexpected(view.error());
+    local = std::move(*view);
+    if (!hold->Add(4096 * (local.tensors.size() - tensors[own].size())))
+      return std::unexpected("spatial borrowed table was not funded");
+    local_tables[own] = local.tensors;
+    used_spec = &local.spec;
+    used_tensors = local_tables;
+  }
+  // The holder's stage index and tensor name of a marked part name.
+  const auto unmark = [&](std::string& name) -> std::optional<std::uint16_t> {
+    if (name.empty() || name.front() != kBorrowedMark) return std::nullopt;
+    const auto slash = name.find('/');
+    if (slash == std::string::npos) return std::nullopt;
+    const auto stage = std::string_view(name).substr(1, slash - 1);
+    const auto from =
+        std::ranges::find(options.borrowed, stage, &SpatialBuildOptions::Borrowed::stage);
+    if (from == options.borrowed.end()) return std::nullopt;
+    const auto index = from->index;
+    name.erase(0, slash + 1);
+    return index;
+  };
+  auto instances = InstancesOf(*used_spec, 0);
   if (!instances) return std::unexpected(instances.error());
   std::vector<const Instance*> chain;
   for (const auto& layer : instances->layers)
@@ -699,7 +791,8 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
   }
   std::vector<RoleUse> roles;
   auto visited = VisitWeightBindings(
-      spec, tensors, [&](const WeightBindingView& role) -> std::expected<void, std::string> {
+      *used_spec, used_tensors,
+      [&](const WeightBindingView& role) -> std::expected<void, std::string> {
         const auto parts = format::PartsOf(role.format);
         if (role.use_stage != 0 || role.rows_per_token || role.head_rows || !parts ||
             parts->size() != 1 || role.parts.size() != 1 ||
@@ -716,12 +809,13 @@ std::expected<SpatialGraph, std::string> BuildSpatialStep(
           return std::unexpected("spatial source/reference inventory overflows");
         auto ref = role.ref;
         ref.stage = options.stage;
-        roles.push_back({role.use_component,
-                         role.use_role,
-                         ref,
-                         role.format,
-                         {role.parts.begin(), role.parts.end()},
-                         {}});
+        std::vector<std::pair<std::string, format::PartRole>> bound(role.parts.begin(),
+                                                                    role.parts.end());
+        // A borrowed role's leaf is the holding stage's tensor (its stage
+        // index; the reading component's role identity within it).
+        if (const auto holder = unmark(bound[0].first)) ref.stage = *holder;
+        roles.push_back(
+            {role.use_component, role.use_role, ref, role.format, std::move(bound), {}});
         return {};
       });
   if (!visited) return std::unexpected(visited.error());

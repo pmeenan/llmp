@@ -621,12 +621,11 @@ TEST_F(GgmlExtValidateTest, ElementwiseOperationsTakePackedF32OfOneShape) {
   ggml_tensor* x = New(GGML_TYPE_F32, 4096, 3);
   for (ggml_tensor* (*build)(ggml_context*, ggml_tensor*) :
        {ggml_abs, ggml_sgn, ggml_neg, ggml_silu, ggml_tanh, ggml_relu, ggml_sigmoid, ggml_exp,
-        ggml_softplus, ggml_sqrt, ggml_gelu}) {
+        ggml_softplus, ggml_sqrt, ggml_gelu, ggml_gelu_erf}) {
     Accepted(kg::CheckUnary(Bound(build(c(), x))));
   }
   Accepted(kg::CheckUnary(ggml_sigmoid_inplace(c(), x)));  // in place
   Accepted(kg::CheckUnary(ggml_gelu_inplace(c(), x)));
-  Refused(kg::CheckUnary(Bound(ggml_gelu_erf(c(), x))));
   Refused(kg::CheckUnary(Bound(ggml_gelu_quick(c(), x))));
   Refused(kg::CheckUnary(Bound(ggml_sqr(c(), x))));
   Refused(kg::CheckUnary(Bound(ggml_silu(c(), New(GGML_TYPE_F16, 4096, 3)))));

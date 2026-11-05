@@ -90,6 +90,8 @@ Launcher UnaryLauncher(const ggml_tensor* node) {
       return &ggml_cuda_op_silu;
     case GGML_UNARY_OP_GELU:
       return &ggml_cuda_op_gelu;
+    case GGML_UNARY_OP_GELU_ERF:
+      return &ggml_cuda_op_gelu_erf;
     case GGML_UNARY_OP_TANH:
       return &ggml_cuda_op_tanh;
     case GGML_UNARY_OP_RELU:

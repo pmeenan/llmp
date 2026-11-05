@@ -6140,6 +6140,7 @@ std::expected<LoweredStep, KernelFailure> Lowering::Run() {
         case Op::kAttention:
         case Op::kGatedDeltaNet:
         case Op::kSsmConv:
+        case Op::kSumRows:  // a decision head's per-option dot products
           return true;
         default:
           return false;

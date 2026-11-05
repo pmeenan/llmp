@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <map>
@@ -13,6 +14,8 @@
 #include "base/sha256.h"
 #include "format/tensor_format.h"
 #include "ir/graph.h"
+#include "runtime/decision_record.h"
+#include "spec/decision.h"
 
 namespace llmp::runtime {
 namespace {
@@ -36,6 +39,11 @@ std::uint32_t ExportedRows(const PipelineInput& input) {
   std::uint64_t rows = 0;
   for (const auto& span : input.rows) rows += span.rows;
   return rows > UINT32_MAX ? 0 : static_cast<std::uint32_t>(rows);
+}
+
+// A tap edge's typed rows: its geometry's, at least the exported rows.
+std::uint32_t TypedRows(const PipelineInput& input) {
+  return input.typed_rows != 0 ? input.typed_rows : ExportedRows(input);
 }
 
 // Sorted, disjoint, nonempty and within the prompt.
@@ -78,7 +86,18 @@ base::Sha256Digest TypedLayout(std::span<const PipelineOwner> owners,
   base::Sha256 layout;
   layout.Update("llmp-pipeline-typed-layout-v1");
   layout.Update(std::as_bytes(std::span(source.identity)));
-  for (const auto& owner : owners) layout.Update(std::as_bytes(std::span(&owner.rows, 1)));
+  for (const auto& owner : owners) {
+    layout.Update(std::as_bytes(std::span(&owner.rows, 1)));
+    const std::uint64_t ports = owner.ports.size();
+    layout.Update(std::as_bytes(std::span(&ports, 1)));
+    for (const auto& port : owner.ports) {
+      const std::array<std::uint64_t, 6> fields{
+          port.slot,           static_cast<std::uint64_t>(port.encoding),
+          port.shape.width,    port.shape.height,
+          port.shape.channels, port.shape.images};
+      layout.Update(std::as_bytes(std::span(fields)));
+    }
+  }
   return layout.Finish();
 }
 
@@ -106,6 +125,23 @@ std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
   held->source = source;
   held->layout = TypedLayout(owners, *source);
   const auto n = owners.size();
+  // The first stage's ports beside each owner's rows (owner-major, slot
+  // order), and how many an owner has: every owner the same.
+  std::vector<components::SpatialInput> ports;
+  const auto extras = owners.front().ports.size();
+  for (std::size_t i = 0; i < n; ++i) {
+    if (owners[i].ports.size() != extras || owners[i].port_bytes.size() != extras)
+      return Error("a typed batch's owners take different ports");
+    for (auto port : owners[i].ports) {
+      port.owner = static_cast<std::uint8_t>(i);
+      ports.push_back(port);
+    }
+  }
+  const std::array lent{components::SpatialBuildOptions::Borrowed{
+      .stage = source->lender, .index = kLentStage, .tensors = source->lent}};
+  const auto borrowed = source->lender.empty()
+                            ? std::span(lent).first(0)
+                            : std::span<const components::SpatialBuildOptions::Borrowed>(lent);
   for (std::size_t t = 0; t < source->stages.size(); ++t) {
     const auto& stage = source->stages[t];
     std::vector<components::SpatialOwner> shapes;
@@ -120,26 +156,36 @@ std::expected<std::shared_ptr<TypedGeometryOwner>, std::string> TypedGraphs(
                               ? format::Encoding::kI32
                               : format::Encoding::kF32;
     const std::array<std::span<const components::BoundTensor>, 1> tables{source->tables[t]};
-    auto graph =
-        components::BuildSpatialStep(stage, tables, shapes, {source->charge, source->release},
-                                     {.links = stage.stages.front().links,
-                                      .reference_buffers = false,
-                                      .input_encoding = encoding,
-                                      .exports = stage.stages.front().exports,
-                                      .sink_layouts = source->sink_layouts,
-                                      .stage = static_cast<std::uint16_t>(t),
-                                      .token_rows = tap});
+    auto graph = components::BuildSpatialStep(
+        stage, tables, shapes, {source->charge, source->release},
+        {.links = stage.stages.front().links,
+         .reference_buffers = false,
+         .input_encoding = encoding,
+         .exports = stage.stages.front().exports,
+         .inputs = t == 0 ? std::span<const components::SpatialInput>(ports)
+                          : std::span<const components::SpatialInput>{},
+         .sink_layouts = source->sink_layouts,
+         .stage = static_cast<std::uint16_t>(t),
+         .token_rows = tap,
+         .borrowed = borrowed});
     if (!graph) return Error(std::format("typed stage {}: {}", t, graph.error()));
-    if (graph->outputs().size() != n || graph->graph().inputs().size() != n)
-      return Error(std::format("typed stage {} takes one input and makes one output an owner", t));
-    for (std::size_t i = 0; i < n; ++i)
-      if (graph->outputs()[i].owner != static_cast<std::uint8_t>(i) ||
-          graph->inputs()[i].owner != static_cast<std::uint8_t>(i))
+    const auto per_owner = 1 + (t == 0 ? extras : 0);
+    if (graph->outputs().size() != n || graph->graph().inputs().size() != n * per_owner ||
+        graph->inputs().size() != n * per_owner)
+      return Error(std::format("typed stage {} takes its inputs and makes one output an owner", t));
+    for (std::size_t i = 0; i < n; ++i) {
+      if (graph->outputs()[i].owner != static_cast<std::uint8_t>(i))
         return Error(std::format("typed stage {}'s ports are not in owner order", t));
+      for (std::size_t k = 0; k < per_owner; ++k)
+        if (graph->inputs()[i * per_owner + k].owner != static_cast<std::uint8_t>(i))
+          return Error(std::format("typed stage {}'s ports are not in owner order", t));
+    }
     auto& names = held->names.emplace_back();
     for (const auto& weight : graph->weights()) {
       if (weight.parts.size() != 1 || weight.parts[0].second != format::PartRole::kData)
         return Error("a typed stage's weight is not one complete data part");
+      if (weight.ref.stage != t && weight.ref.stage != kLentStage)
+        return Error("a typed stage's weight belongs to no stage it reads");
       names.emplace(weight.ref, weight.parts[0].first);
     }
     held->graphs.push_back(std::make_shared<const components::SpatialGraph>(std::move(*graph)));
@@ -159,29 +205,36 @@ std::expected<engine::StagedRequest, std::string> TypedRequest(
     EnginePipelineTyped::Results results) {
   const auto& source = *held->source;
   const auto n = owners.size();
-  if (n == 0 || held->graphs.empty() || held->graphs.front()->graph().inputs().size() != n ||
+  if (n == 0 || held->graphs.empty() ||
+      held->graphs.front()->graph().inputs().size() != n * (1 + owners.front().ports.size()) ||
       TypedLayout(owners, source) != held->layout)
     return Error("a typed request's owners differ from its graphs");
   engine::StagedRequest request;
   for (std::size_t t = 0; t < held->graphs.size(); ++t) {
     const auto& graph = held->graphs[t]->graph();
-    for (std::size_t i = 0; i < n; ++i) {
-      engine::StagedPort port{.format = graph.tensor(graph.inputs()[i]).format,
-                              .owner = static_cast<std::uint8_t>(i),
-                              .initial = {},
-                              .external = false};
-      if (t == 0) {
-        port.external = source.first.kind == spec::PipelineEdgeKind::kTap;
-        if (!port.external) {
-          auto bytes = DenseBytes(port.format);
-          if (!bytes) return Error(bytes.error());
-          if (owners[i].staged.size() != *bytes)
-            return Error("a request's staged typed input differs from its port");
-          port.initial.assign(owners[i].staged.begin(), owners[i].staged.end());
+    const auto per_owner = graph.inputs().size() / n;
+    for (std::size_t i = 0; i < n; ++i)
+      for (std::size_t k = 0; k < per_owner; ++k) {
+        engine::StagedPort port{.format = graph.tensor(graph.inputs()[i * per_owner + k]).format,
+                                .owner = static_cast<std::uint8_t>(i),
+                                .initial = {},
+                                .external = false};
+        if (t == 0) {
+          // The primary input (a tap's external rows, or staged), then
+          // the owner's ports, each staged from its exact bytes.
+          port.external = k == 0 && source.first.kind == spec::PipelineEdgeKind::kTap;
+          if (!port.external) {
+            auto bytes = DenseBytes(port.format);
+            if (!bytes) return Error(bytes.error());
+            const auto staged =
+                k == 0 ? owners[i].staged : std::span<const std::byte>(owners[i].port_bytes[k - 1]);
+            if (staged.size() != *bytes)
+              return Error("a request's staged typed input differs from its port");
+            port.initial.assign(staged.begin(), staged.end());
+          }
         }
+        request.ports.push_back(std::move(port));
       }
-      request.ports.push_back(std::move(port));
-    }
     request.sequence.push_back({static_cast<std::uint32_t>(t), 0});
   }
   request.keep = held;
@@ -227,22 +280,28 @@ std::expected<engine::StagedGeometry, std::string> TypedGeometry(
   engine::StagedGeometry out;
   out.keep = held;
   out.identity = held->identity;
+  // Each stage's first request port: the stages' inputs in order.
+  std::vector<std::uint32_t> base(held->graphs.size() + 1, 0);
+  for (std::size_t t = 0; t < held->graphs.size(); ++t)
+    base[t + 1] = base[t] + static_cast<std::uint32_t>(held->graphs[t]->graph().inputs().size());
   for (std::size_t t = 0; t < held->graphs.size(); ++t) {
     engine::StagedProgram program;
     program.graph = held->graphs[t];
     program.weights = source.weights.empty() ? static_cast<std::uint16_t>(t) : source.weights[t];
-    for (std::size_t i = 0; i < n; ++i) {
-      program.inputs.push_back(static_cast<std::uint32_t>(t * n + i));
-      program.outputs.push_back(t == last ? std::nullopt
-                                          : std::optional<std::uint32_t>((t + 1) * n + i));
-    }
+    for (std::uint32_t k = base[t]; k < base[t + 1]; ++k) program.inputs.push_back(k);
+    for (std::size_t i = 0; i < n; ++i)
+      program.outputs.push_back(
+          t == last ? std::nullopt
+                    : std::optional<std::uint32_t>(base[t + 1] + static_cast<std::uint32_t>(i)));
     program.observe_all = t == last;
     program.addresses.weight = [held, t](const ir::WeightRef& ref, format::PartRole part) {
       const auto& names = held->names[t];
       const auto at = names.find(ref);
-      return part == format::PartRole::kData && at != names.end()
-                 ? held->source->address(t, at->second)
-                 : std::uint64_t{0};
+      if (part != format::PartRole::kData || at == names.end()) return std::uint64_t{0};
+      if (ref.stage == kLentStage)
+        return held->source->lent_address ? held->source->lent_address(at->second)
+                                          : std::uint64_t{0};
+      return held->source->address(t, at->second);
     };
     program.addresses.weight_alignment = [](const ir::WeightRef&, format::PartRole) { return 256; };
     out.stages.push_back(std::move(program));
@@ -439,6 +498,7 @@ Status EnginePipeline::SetupOnce() {
     return Error("the pipeline's tap edge has no hidden export");
   token_ = std::move(parts->token);
   hidden_ = std::move(parts->hidden);
+  architecture_ = std::move(parts->architecture);
   if (token_) {
     // Every request's branch is cleared after its token work: nothing is
     // a conversation to checkpoint.
@@ -457,7 +517,7 @@ Status EnginePipeline::SetupOnce() {
     }
   }
   if (!parts->typed) return Error("the pipeline has no typed build");
-  auto typed = parts->typed(settings_);
+  auto typed = parts->typed(settings_, token_.get());
   if (!typed) return Error(std::format("the typed stages: {}", typed.error()));
   if (!typed->batch_layout || !typed->batch_request || !typed->batch_geometry)
     return Error("the typed build has no batch geometry");
@@ -656,7 +716,7 @@ std::string EnginePipeline::extra() const {
 std::expected<engine::HiddenPort, std::string> EnginePipeline::external_port(
     std::uint32_t owner) const {
   if (!typed_) return Error("pipeline before setup");
-  return typed_->ExternalPort(owner);
+  return typed_->ExternalPort(owner * per_owner_);
 }
 
 std::size_t EnginePipeline::batch_capacity() const {
@@ -669,6 +729,9 @@ std::size_t EnginePipeline::batch_capacity() const {
 // theirs (only the request replaced), new graphs otherwise. Between
 // leases, at a completed boundary of the typed executor.
 Status EnginePipeline::InstallBatch(std::span<const PipelineOwner> owners) {
+  // The first typed stage's ports an owner: its primary input, then its
+  // typed ports (request.ports is owner-major).
+  per_owner_ = 1 + static_cast<std::uint32_t>(owners.empty() ? 0 : owners.front().ports.size());
   const auto layout = layout_(owners);
   if (const auto installed = typed_->request_layout(); installed && *installed == layout) {
     auto request = request_(owners, results_);
@@ -705,16 +768,42 @@ Status EnginePipeline::RunTokenStage(std::span<const PipelineInput> inputs,
       if (auto cleared = branch->Clear(); !cleared && result) result = cleared;
     if (node_.InRequest(stream))
       if (auto ended = node_.EndRequest(stream); !ended && result) result = ended;
+    // Then its slots' state backing is discarded too (outside the lease):
+    // the node's live state returns to its value before the request.
+    if (!node_.InRequest(stream))
+      for (auto* branch : branches)
+        if (auto released = branch->ReleaseIdleState(); !released && result) result = released;
     return result;
   };
   if (edge.kind == spec::PipelineEdgeKind::kTap) {
     std::vector<HiddenExport> exports;
     for (std::size_t i = 0; i < inputs.size(); ++i) {
-      auto port = typed_->ExternalPort(static_cast<std::uint32_t>(i));
+      auto port = typed_->ExternalPort(static_cast<std::uint32_t>(i) * per_owner_);
       if (!port) return settle(Error(port.error()));
-      const std::uint64_t needed = std::uint64_t{ExportedRows(inputs[i])} * edge.width * 4;
-      if (port->bytes != needed)
+      const std::uint64_t row = std::uint64_t{edge.width} * 4;
+      const std::uint64_t needed = std::uint64_t{ExportedRows(inputs[i])} * row;
+      const std::uint64_t typed = std::uint64_t{TypedRows(inputs[i])} * row;
+      if (port->bytes != typed || typed < needed)
         return settle(Error("a request's tap rows differ from its typed port"));
+      // A geometry larger than the request: its rows past the exported ones
+      // are zero (finite, which the typed stage's masks and zero pooling
+      // weights rely on), written on the stream before the export's jobs.
+      if (typed > needed) {
+        const auto tail = port->address + needed;
+        const auto bytes = typed - needed;
+        auto zeroed = node_.Job(
+            request_closure_,
+            [tail, bytes](providers::NativeStream native) {
+              return providers::FillAsync(native, reinterpret_cast<void*>(tail), 0,
+                                          static_cast<std::size_t>(bytes))
+                             .ok()
+                         ? scheduler::JobResult::kQueued
+                         : scheduler::JobResult::kUnknown;
+            },
+            "zeroing a typed port's padding rows", stream);
+        if (!zeroed) return settle(Error(zeroed.error()));
+      }
+      port->bytes = needed;
       exports.push_back({.branch = branches[i],
                          .tokens = inputs[i].tokens,
                          .rows = inputs[i].rows,
@@ -798,9 +887,14 @@ std::expected<std::vector<PipelineOutput>, std::string> EnginePipeline::Run(
     const auto& input = inputs[i];
     switch (edge.kind) {
       case spec::PipelineEdgeKind::kTap:
-        if (input.tokens.empty() || !RowsWithin(input) || ExportedRows(input) == 0)
-          return Error("a request's prompt or exported rows are empty or out of order");
-        owners[i].rows = ExportedRows(input);
+        if (input.tokens.empty() || !RowsWithin(input) || ExportedRows(input) == 0 ||
+            TypedRows(input) < ExportedRows(input) ||
+            input.typed_ports.size() != input.typed_port_bytes.size())
+          return Error("a request's prompt, exported rows or typed ports are invalid");
+        owners[i] = {.rows = TypedRows(input),
+                     .staged = {},
+                     .ports = input.typed_ports,
+                     .port_bytes = input.typed_port_bytes};
         break;
       case spec::PipelineEdgeKind::kTokens:
         if (input.tokens.empty() || input.max_tokens == 0)
@@ -837,6 +931,118 @@ std::expected<std::vector<PipelineOutput>, std::string> EnginePipeline::Run(
   ++batches_;
   requests_ += inputs.size();
   if (inputs.size() > 1) joined_typed_ += inputs.size();
+  return out;
+}
+
+namespace {
+std::uint32_t RoundUp(std::uint32_t n, std::uint32_t unit) {
+  return static_cast<std::uint32_t>((std::uint64_t{n} + unit - 1) / unit * unit);
+}
+api::Error DecisionFailure(int status, std::string message, std::string type = "server_error") {
+  api::Error e;
+  e.status = status;
+  e.type = std::move(type);
+  e.message = std::move(message);
+  return e;
+}
+}  // namespace
+
+std::expected<EngineDecision::Prepared, api::Error> EngineDecision::Prepare(
+    const api::SystemOneRequest& request) {
+  const auto* form = spec::DecisionTemplateOf(architecture());
+  if (form == nullptr || token() == nullptr || stages().edges.empty() ||
+      stages().edges.front().kind != spec::PipelineEdgeKind::kTap)
+    return std::unexpected(
+        DecisionFailure(400, std::format("model '{}' has no decision record template", name()),
+                        "invalid_model_type"));
+  // upstream's max_length, within what the token stage holds.
+  const auto context = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+      form->max_length, std::max<std::uint64_t>(token()->usable_context(), 1)));
+  auto record = EncodeDecisionRecord(token()->tokenizer(), *form, request, context);
+  if (!record) return std::unexpected(record.error());
+  auto need =
+      components::DecisionNeeds(static_cast<std::uint32_t>(record->tokens.size()), record->spans);
+  if (!need) return std::unexpected(DecisionFailure(400, need.error(), "invalid_request_error"));
+  return Prepared{.record = std::move(*record), .need = *need};
+}
+
+std::expected<std::vector<api::SystemOneResult>, api::Error> EngineDecision::Decide(
+    std::span<const api::SystemOneRequest* const> requests, const std::function<bool()>& go_on) {
+  std::vector<Prepared> prepared;
+  for (const auto* request : requests) {
+    auto one = Prepare(*request);
+    if (!one) return std::unexpected(one.error());
+    prepared.push_back(std::move(*one));
+  }
+  std::vector<const Prepared*> views;
+  for (const auto& one : prepared) views.push_back(&one);
+  return Decide(requests, views, go_on);
+}
+
+std::expected<std::vector<api::SystemOneResult>, api::Error> EngineDecision::Decide(
+    std::span<const api::SystemOneRequest* const> requests,
+    std::span<const Prepared* const> prepared, const std::function<bool()>& go_on) {
+  if (requests.empty() || requests.size() > batch_capacity() || prepared.size() != requests.size())
+    return std::unexpected(DecisionFailure(500, "a decision batch exceeds the head's owners"));
+  std::vector<components::DecisionGeometry> needs;
+  for (const auto* one : prepared) needs.push_back(one->need);
+  // The installed geometry when it holds every request (padding masked);
+  // else one of round counts at least each request's and the installed.
+  // A geometry far larger than the batch (four times its rows) is not
+  // kept: its padding would cost the head more than a new plan does.
+  bool holds = geometry_.size() == needs.size();
+  for (std::size_t i = 0; holds && i < needs.size(); ++i)
+    holds = geometry_[i].Holds(needs[i]) &&
+            std::uint64_t{geometry_[i].rows} <= 4 * std::uint64_t{RoundUp(needs[i].rows, 256)};
+  if (!holds) {
+    // Grown from the batch alone when the installed one is too large.
+    bool shrink = geometry_.size() == needs.size();
+    for (std::size_t i = 0; shrink && i < needs.size(); ++i)
+      shrink = std::uint64_t{geometry_[i].rows} > 4 * std::uint64_t{RoundUp(needs[i].rows, 256)};
+    if (shrink) geometry_.clear();
+    std::vector<components::DecisionGeometry> grown(needs.size());
+    for (std::size_t i = 0; i < needs.size(); ++i) {
+      const auto& before = i < geometry_.size() && geometry_.size() == needs.size()
+                               ? geometry_[i]
+                               : components::DecisionGeometry{};
+      grown[i] = {.rows = RoundUp(std::max(needs[i].rows, before.rows), 256),
+                  .questions = RoundUp(std::max(needs[i].questions, before.questions), 4),
+                  .options = RoundUp(std::max(needs[i].options, before.options), 16),
+                  .tokens = RoundUp(std::max(needs[i].tokens, before.tokens), 64)};
+    }
+    geometry_ = std::move(grown);
+  }
+  std::vector<PipelineInput> inputs(requests.size());
+  for (std::size_t i = 0; i < requests.size(); ++i) {
+    auto ports = components::MakeDecisionInputs(prepared[i]->record.tokens,
+                                                prepared[i]->record.spans, geometry_[i]);
+    if (!ports) return std::unexpected(DecisionFailure(500, ports.error()));
+    inputs[i].tokens = prepared[i]->record.tokens;
+    inputs[i].typed_rows = geometry_[i].rows;
+    inputs[i].typed_ports = std::move(ports->ports);
+    inputs[i].typed_port_bytes = std::move(ports->bytes);
+  }
+  auto ran = Run(inputs, go_on);
+  if (!ran) {
+    // A failed batch leaves no geometry this adapter relies on.
+    geometry_.clear();
+    if (go_on && !go_on()) return std::unexpected(DecisionFailure(499, "cancelled", "cancelled"));
+    return std::unexpected(DecisionFailure(500, "the decision pipeline failed: " + ran.error()));
+  }
+  std::vector<api::SystemOneResult> out;
+  for (std::size_t i = 0; i < requests.size(); ++i) {
+    const auto& values = (*ran)[i].values;
+    if (values.size() < needs[i].options)
+      return std::unexpected(DecisionFailure(500, "the decision head returned too few logits"));
+    std::vector<double> logits(values.begin(), values.begin() + needs[i].options);
+    for (const double v : logits)
+      if (!std::isfinite(v))
+        return std::unexpected(
+            DecisionFailure(500, "the decision head returned a non-finite logit"));
+    auto result = DecisionAnswers(*requests[i], prepared[i]->record, logits);
+    result.model = requests[i]->model;
+    out.push_back(std::move(result));
+  }
   return out;
 }
 

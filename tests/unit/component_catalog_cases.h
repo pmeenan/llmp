@@ -130,7 +130,44 @@ struct CatalogSpatialCase {
   std::vector<SpatialLink> links{};
   std::vector<BoundTensor> tensors{};
   double tolerance = 2e-2;
+  // A component of several ports (a decision head's, decision_head.cc):
+  // each port bound from `port_values` when given (indices, masks), else
+  // random; the reference takes its weights by binding and its input,
+  // auxiliary and carry from the link's ports (GeneralSpatialOracle).
+  bool general = false;
+  std::vector<std::vector<double>> port_values{};
 };
+
+// F32 tensors named by role for every role `ref`'s instance uses (free
+// extents `free_extent`), for a general case.
+inline std::vector<BoundTensor> RoleTensors(const ComponentRef& ref, std::uint64_t width,
+                                            std::uint64_t free_extent) {
+  spec::Stage stage{.name = "vae", .role = spec::StageRole::kVae, .artifact = 0};
+  stage.stream.width = width;
+  stage.layers.push_back({.components = {ref}});
+  spec::ModelSpec model{.pipeline = spec::PipelineKind::kImage, .stages = {std::move(stage)}};
+  spec::Canonicalize(model);
+  std::vector<BoundTensor> out;
+  auto instances = InstancesOf(model, 0);
+  if (!instances) return out;
+  const Instance& in = instances->layers[0][0];
+  auto shapes = in.def->shapes(in);
+  if (!shapes) return out;
+  for (const auto& r : *shapes) {
+    format::Shape sh;
+    sh.rank = r.rank;
+    for (std::uint8_t d = 0; d < 4; ++d) sh.ne[d] = r.ne[d] == 0 ? free_extent : r.ne[d];
+    format::TensorFormat f{.encoding = Encoding::kF32, .layout = format::Layout::kDense, .shape = sh};
+    out.push_back({.name = std::string(in.def->roles[r.role].name), .format = f});
+  }
+  return out;
+}
+// The role bindings of a general case: each role bound to its own tensor.
+inline std::vector<spec::WeightBinding> RoleBindings(std::initializer_list<std::string_view> roles) {
+  std::vector<spec::WeightBinding> out;
+  for (const auto role : roles) out.push_back({.role = std::string(role), .tensor = std::string(role)});
+  return out;
+}
 
 struct CatalogSpatialRecipe {
   std::string_view kind{};
@@ -621,6 +658,75 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
           },
   });
 
+  // The decision head's components (decision_head.cc): rows [w, n], their
+  // per-request ports (indices, masks and pooling) from the case.
+  {
+    constexpr double kNo = -std::numeric_limits<double>::infinity();
+    const auto general = [&](std::string_view kind, std::vector<Param> params,
+                             std::initializer_list<std::string_view> roles, SpatialShape owner,
+                             std::vector<SpatialInput> inputs, SpatialLink link,
+                             std::vector<std::vector<double>> values, std::uint64_t free = 10) {
+      auto ref = MakeRef(std::string(kind), 1, std::move(params), RoleBindings(roles));
+      auto tensors = RoleTensors(ref, owner.width, free);
+      recipes.push_back({.kind = kind,
+                         .version = 1,
+                         .cases = {CatalogSpatialCase{.label = "f32",
+                                                      .ref = std::move(ref),
+                                                      .owner = SpatialOwner{0, owner},
+                                                      .inputs = std::move(inputs),
+                                                      .links = {link},
+                                                      .tensors = std::move(tensors),
+                                                      .general = true,
+                                                      .port_values = std::move(values)}}});
+    };
+    const auto port = [](std::uint16_t slot, SpatialShape shape, Encoding e = Encoding::kF32) {
+      return SpatialInput{.owner = 0, .slot = slot, .shape = shape, .encoding = e};
+    };
+    // hidden 8, width 8, heads 2; T 5 rows, Q 2 questions, O 3 options, L 4 tokens, S 6.
+    general("norm.layer", {P("width", I(8)), P("eps", R(1e-5))}, {"bias", "weight"}, {8, 5, 1, 1},
+            {}, {.input = 0}, {});
+    general("linear.rows", {P("in", I(8)), P("out", I(4)), P("bias", B(true))},
+            {"bias", "weight"}, {8, 5, 1, 1}, {}, {.input = 0}, {});
+    general("pool.matrix", {}, {}, {8, 5, 1, 1}, {port(0, {5, 6, 1, 1})},
+            {.input = 0, .auxiliary_port = 0}, {});
+    general("lookup.rows", {P("width", I(8))}, {"table"}, {1, 1, 1, 1},
+            {port(0, {4, 1, 1, 1}, Encoding::kI32)}, {.input = 0, .input_port = 0},
+            {{3, 9, 0, 3}});
+    general("lookup.add", {P("width", I(8))}, {"table"}, {8, 2, 1, 1},
+            {port(0, {2, 1, 1, 1}, Encoding::kI32)}, {.input = 0, .auxiliary_port = 0}, {{2, 0}},
+            3);
+    general("decision.option_query", {P("hidden", I(8)), P("width", I(4))},
+            {"context", "lexical", "question"}, {8, 6, 1, 1},
+            {port(0, {8, 3, 1, 1}), port(1, {3, 1, 1, 1}, Encoding::kI32)},
+            {.input = 0, .auxiliary_port = 0, .carry_port = 1}, {{}, {0, 1, 1}});
+    general("decision.cross_block",
+            {P("width", I(8)), P("heads", I(2)), P("feedforward", I(16)), P("memory_norm", B(true))},
+            {"qkv", "qkv_bias", "output", "output_bias", "query_norm", "query_norm_bias",
+             "memory_norm", "memory_norm_bias", "ffn_norm", "ffn_norm_bias", "up", "up_bias", "down",
+             "down_bias"},
+            {8, 3, 1, 1}, {port(0, {8, 5, 1, 1}), port(1, {5, 1, 1, 1})},
+            {.input = 0, .auxiliary_port = 0, .carry_port = 1}, {{}, {0, 0, 0, 0, kNo}});
+    general("decision.self_block",
+            {P("width", I(8)), P("heads", I(2)), P("packed", B(false))},
+            {"q", "q_bias", "k", "k_bias", "v", "v_bias", "output", "output_bias", "norm",
+             "norm_bias"},
+            {8, 3, 1, 1}, {port(0, {3, 1, 1, 1})}, {.input = 0, .carry_port = 0}, {{0, 0, kNo}});
+    general("decision.summary", {P("hidden", I(8)), P("width", I(8))},
+            {"global", "norm", "norm_bias", "question"}, {8, 3, 1, 1},
+            {port(0, {8, 6, 1, 1}), port(1, {3, 2, 1, 1})},
+            {.input = 0, .auxiliary_port = 0, .carry_port = 1}, {{}, {0, kNo, kNo, kNo, 0, 0}});
+    general("decision.prior", {P("hidden", I(8))}, {"scale"}, {8, 3, 1, 1},
+            {port(0, {8, 6, 1, 1}), port(1, {3, 1, 1, 1}, Encoding::kI32)},
+            {.input = 0, .auxiliary_port = 0, .carry_port = 1}, {{}, {0, 1, 1}});
+    general("decision.score", {P("width", I(8))},
+            {"field_norm", "field_norm_bias", "option_norm", "option_norm_bias", "scale", "scorer",
+             "scorer_bias", "scorer_out", "scorer_out_bias"},
+            {8, 2, 1, 1}, {port(0, {8, 3, 1, 1}), port(1, {3, 1, 1, 1}, Encoding::kI32)},
+            {.input = 0, .auxiliary_port = 0, .carry_port = 1}, {{}, {0, 1, 1}});
+    general("decision.logits", {}, {"gate"}, {1, 3, 1, 1}, {port(0, {1, 3, 1, 1})},
+            {.input = 0, .auxiliary_port = 0}, {});
+  }
+
   return recipes;
 }
 
@@ -805,6 +911,63 @@ inline SpatialPayment UnboundedSpatialPayment() {
   return {[](std::uint64_t) { return true; }, [](std::uint64_t) {}};
 }
 
+// A general case's ports bound into `exec` (graph inputs 1.. in slot
+// order), each its values as the reference reads them.
+template <class Exec, class Rng>
+std::vector<std::vector<double>> BindGeneralPorts(const CatalogSpatialCase& sc,
+                                                  const ir::Graph& graph, Exec& exec, Rng& rng) {
+  std::uniform_real_distribution<float> u(-0.6F, 0.6F);
+  std::vector<std::vector<double>> out;
+  for (std::size_t p = 0; p < sc.inputs.size(); ++p) {
+    const auto id = graph.inputs()[1 + p];
+    const auto count = static_cast<std::size_t>(ir::Elements(graph.tensor(id).shape()));
+    std::vector<double> values =
+        p < sc.port_values.size() && !sc.port_values[p].empty() ? sc.port_values[p]
+                                                                : std::vector<double>(count);
+    if (p >= sc.port_values.size() || sc.port_values[p].empty())
+      for (auto& v : values) v = u(rng);
+    if (sc.inputs[p].encoding == Encoding::kI32) {
+      std::vector<std::int64_t> ints(values.begin(), values.end());
+      EXPECT_TRUE(exec.BindInts(id, ints));
+    } else {
+      std::vector<float> floats(values.begin(), values.end());
+      EXPECT_TRUE(exec.BindValues(id, floats));
+      values.assign(floats.begin(), floats.end());
+    }
+    out.push_back(std::move(values));
+  }
+  return out;
+}
+// Runs a general case's FP64 reference: weights by binding (`roles` by role
+// index), input, auxiliary and carry per its one link.
+inline std::expected<std::vector<double>, std::string> GeneralSpatialOracle(
+    const CatalogSpatialCase& sc, const Instance& instance, std::span<const double> input,
+    const std::vector<std::vector<double>>& ports, std::span<const std::span<const float>> roles) {
+  std::vector<std::span<const float>> bound;
+  for (const spec::WeightBinding& binding : instance.ref->weights) {
+    const auto role = std::ranges::find(instance.def->roles, binding.role, &WeightRole::name);
+    if (role == instance.def->roles.end()) return std::unexpected("unknown role");
+    bound.push_back(roles[static_cast<std::size_t>(role - instance.def->roles.begin())]);
+  }
+  const SpatialLink link = sc.links.empty() ? SpatialLink{} : sc.links[0];
+  SpatialRefIO io{.instance = instance, .shape = sc.owner.shape, .input = input};
+  if (link.input_port) {
+    io.input = ports[*link.input_port];
+    io.shape = sc.inputs[*link.input_port].shape;
+  }
+  if (link.auxiliary_port) {
+    io.auxiliary = ports[*link.auxiliary_port];
+    io.auxiliary_shape = sc.inputs[*link.auxiliary_port].shape;
+  }
+  if (link.carry_port) {
+    io.carry = ports[*link.carry_port];
+    io.carry_shape = sc.inputs[*link.carry_port].shape;
+  }
+  io.weights = bound;
+  if (auto r = RunSpatialReference(io); !r) return std::unexpected(r.error());
+  return std::move(io.output);
+}
+
 inline void RunCatalogSpatialCpuCase(const CatalogSpatialCase& sc) {
   const spec::ModelSpec model = MakeSingleSpatialSpec(sc);
   const std::array<std::span<const BoundTensor>, 1> tables{sc.tensors};
@@ -820,7 +983,7 @@ inline void RunCatalogSpatialCpuCase(const CatalogSpatialCase& sc) {
   std::uniform_real_distribution<float> u(-0.6F, 0.6F);
 
   std::vector<std::vector<float>> weights(graph->weights().size());
-  std::array<std::span<const float>, 2> roles{};
+  std::vector<std::span<const float>> roles(32);
   for (std::size_t i = 0; i < weights.size(); ++i) {
     const auto& w = graph->weights()[i];
     const auto count = ir::Elements(graph->graph().tensor(w.tensor).shape());
@@ -838,6 +1001,20 @@ inline void RunCatalogSpatialCpuCase(const CatalogSpatialCase& sc) {
   for (float& x : input_f) x = u(rng);
   ASSERT_TRUE(exec->BindValues(graph->graph().inputs()[0], input_f));
   std::vector<double> input_d(input_f.begin(), input_f.end());
+
+  if (sc.general) {
+    const auto ports = BindGeneralPorts(sc, graph->graph(), *exec, rng);
+    auto ran = exec->Run();
+    ASSERT_TRUE(ran.has_value()) << sc.ref.kind << " (" << sc.label << "): " << ran.error().detail;
+    auto instances = InstancesOf(model, 0);
+    ASSERT_TRUE(instances.has_value()) << instances.error();
+    auto want = GeneralSpatialOracle(sc, instances->layers[0][0], input_d, ports, roles);
+    ASSERT_TRUE(want.has_value()) << sc.ref.kind << " (" << sc.label << "): " << want.error();
+    auto actual = exec->Values(graph->graph().outputs()[0]);
+    ASSERT_TRUE(actual.has_value());
+    EXPECT_LE(Gap(*actual, *want), sc.tolerance) << sc.ref.kind << " (" << sc.label << ")";
+    return;
+  }
 
   std::vector<double> aux_d;
   std::optional<SpatialShape> aux_shape;

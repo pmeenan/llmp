@@ -149,7 +149,7 @@ llmp_gtest(swap_room_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 # The chat route (D-097): requests and their bounds, the bind resolution and
 # Host guard, and the server over real loopback sockets with a fake backend.
 add_executable(api_test api_test.cc api_tools_test.cc stream_encoder_test.cc)
-target_link_libraries(api_test PRIVATE llmp_runtime llmp_json llmp_test_audio)
+target_link_libraries(api_test PRIVATE llmp_runtime llmp_spec llmp_json llmp_test_audio)
 llmp_gtest(api_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 # The concrete Llm loops and lifecycle use the real runner on the fake device.
@@ -1095,6 +1095,19 @@ gtest_discover_tests(clef_pipeline_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit
                      TEST_FILTER "*RealCheckpoint*" PROPERTIES LABELS "unit\;models"
                      ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
 
+# The decision head's components composed by the Clef mapping against
+# upstream PyTorch's JointSchemaHead on the real heads (the 0g golden), with
+# the lexical table borrowed; reads the archived checkpoints (models).
+add_executable(decision_head_test decision_head_test.cc)
+target_include_directories(decision_head_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+target_link_libraries(decision_head_test PRIVATE llmp_import llmp_components llmp_spec
+                                                 llmp_reference_kernels llmp_ir llmp_format
+                                                 llmp_base llmp_json llmp_test_golden)
+llmp_gtest(decision_head_test TEST_PREFIX unit. TEST_FILTER "-*RealCheckpoint*"
+             PROPERTIES LABELS unit)
+gtest_discover_tests(decision_head_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
+                     TEST_FILTER "*RealCheckpoint*" PROPERTIES LABELS "unit\;models")
+
 # The golden loader (support/golden.h): provenance, output digests and the
 # archive's revision manifests, on a synthetic experiment tree and archive.
 add_executable(golden_test golden_test.cc)
@@ -1716,6 +1729,15 @@ if(LLMP_CUDA)
   # (BF16 and Q4_K_M v1 artifacts) against transformers and llama.cpp
   # (goldens docs/experiments/m35-i2-hidden-export{,-gguf}/golden, generator
   # tools/reference/qwen35_hidden_golden.py, through support/golden.h).
+  # Clef decisions served against upstream PyTorch on real Jev requests
+  # (slice P1; the published decision composition in the v1 store).
+  add_executable(decision_serving_gpu_test decision_serving_gpu_test.cc)
+  target_include_directories(decision_serving_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(decision_serving_gpu_test PRIVATE llmp_runtime_serving llmp_artifact
+                                                          llmp_json llmp_test_golden
+                                                          llmp_test_v1_frozen)
+  llmp_gpu_gtest(decision_serving_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   add_executable(hidden_export_gpu_test hidden_export_gpu_test.cc)
   target_link_libraries(hidden_export_gpu_test PRIVATE llmp_engine llmp_ggml_kernels llmp_runtime
                                                        llmp_runner_kernels llmp_components

@@ -448,6 +448,15 @@ std::vector<ExtentId> PagedWeights::ExtentsWhere(
   return out;
 }
 
+bool PagedWeights::Contains(std::uint64_t address, std::uint64_t bytes) const {
+  std::uint64_t end = 0;
+  if (address == 0 || bytes == 0 || __builtin_add_overflow(address, bytes, &end)) return false;
+  return std::ranges::any_of(sources_, [&](const Source& source) {
+    return !source.host && source.address != 0 && source.address < end &&
+           address < source.address + kExtent;
+  });
+}
+
 std::expected<std::size_t, std::string> PagedWeights::ExtentsTouching(
     std::uint64_t address, std::uint64_t bytes, std::span<catalog::ExtentId> destination) const {
   std::uint64_t end = 0;

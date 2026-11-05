@@ -1,0 +1,7 @@
+{
+ "clef-flash-gguf": {
+  "basis": "llama.cpp v0.6.0's own /v1/systemone on the same GGUF over the same upstream records (gguf_requests; jobs p1-ref4-flash-*, spark): its flash-attention on/off spread over the 5 requests whose record has upstream's token count (0, 1, 2, 3, 5), every option, before any native run: 0.029609; each bound is twice it. Replaces bounds.json (3 requests) since the reference set changed",
+  "probability_abs": 0.0592,
+  "batched_abs": 0.0592
+ }
+}

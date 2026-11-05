@@ -1458,9 +1458,8 @@ TEST_F(GgmlOpsTest, UnaryCapabilityMatchesItsLaunchDomain) {
   for (const auto fn :
        {ir::UnaryFn::kAbs, ir::UnaryFn::kSgn, ir::UnaryFn::kNeg, ir::UnaryFn::kSilu,
         ir::UnaryFn::kGeluTanh, ir::UnaryFn::kTanh, ir::UnaryFn::kRelu, ir::UnaryFn::kSigmoid,
-        ir::UnaryFn::kExp, ir::UnaryFn::kSoftplus, ir::UnaryFn::kSqrt})
+        ir::UnaryFn::kExp, ir::UnaryFn::kSoftplus, ir::UnaryFn::kSqrt, ir::UnaryFn::kGeluErf})
     EXPECT_TRUE(accepts(fn)) << static_cast<int>(fn);
-  EXPECT_FALSE(accepts(ir::UnaryFn::kGeluErf));
   EXPECT_FALSE(accepts(ir::UnaryFn::kSqr));
 }
 
