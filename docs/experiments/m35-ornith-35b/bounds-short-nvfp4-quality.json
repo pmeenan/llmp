@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F2q quality gate, native NVFP4 against the BF16 truth (transformers, BF16), written before any new native run. Each bound = worst vLLM-NVFP4 (bf16 KV; chunks 256/512/1024) distance to the truth + vLLM's worst self-pair. distance worst: hard 99, mean 0.31919, |PPL| 3.4453%; self worst: hard 52, mean 0.20965, |PPL| 1.3174%. Derived by derive_nvfp4_quality.py from existing dumps.",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 151,
+  "max_abs_ppl_delta_pct": 4.77,
+  "max_mean_abs_nll_diff": 0.529
+ }
+}

@@ -10,6 +10,7 @@
 #   gate2.sh hf     OUT                    transformers BF16 on the BF16 checkpoint -> reference-short-bf16.jsonl
 #   gate2.sh vllm   OUT                    vLLM on the NVFP4 checkpoint            -> reference-short-nvfp4.jsonl
 #   gate2.sh native OUT NAME ARTIFACT      llmp-runtime, prefill chunk 512, F16 K/V -> native-short-NAME.jsonl
+#   gate2.sh qcompare OUT NAME             native-short-NAME.jsonl against the BF16 truth (reference-short-bf16.jsonl) with bounds-short-nvfp4-quality.json
 #   gate2.sh compare OUT NAME              native-short-NAME.jsonl against reference-short-NAME.jsonl
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,7 +25,7 @@ vllm_image=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]))['vllm'];
 vllm_pin=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]))['vllm'];print(d['source_pin'])" "$ref/images/images.json")
 mode="${1:?mode}"; out="${2:-}"
 case "$mode" in
-  bounds) sha256sum "$here"/bounds-short-*.json ;;
+  bounds) sha256sum "$here"/bounds-short-*.json "$here"/prereg-nvfp4-quality.json ;;
   hf)
     sudo -n docker run --rm --read-only --tmpfs /tmp:rw,exec,size=8g --user "$(id -u):$(id -g)" \
       -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 --network none --gpus all --shm-size 8g \
@@ -80,5 +81,10 @@ case "$mode" in
         --report "$out/compare-short-$name$tag.json" || status=$?
     done
     exit $status ;;
+  qcompare)
+    name="${3:?NAME}"
+    python3 -I -B "$ref/logits.py" compare --candidate "$out/native-short-$name.jsonl" \
+      --reference "$out/reference-short-bf16.jsonl" --bounds "$here/bounds-short-nvfp4-quality.json" \
+      --report "$out/compare-short-$name-vs-bf16.json" ;;
   *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac

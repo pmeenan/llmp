@@ -1,0 +1,20 @@
+{
+  "format": "llmp-f2q-prereg/1",
+  "name": "Ornith 1.5 35B-A3B NVFP4 (ModelOpt MIXED_PRECISION): native quality against the BF16 truth",
+  "written": "2026-11-05, before any new native NVFP4 scoring run of slice F2q; every number below is derived from dumps that already exist (F2's job outputs)",
+  "owner_rule": "AGENTS.md rule 11, 'Gates measure quality, not agreement' (owner, 2026-11-05): the F2 NVFP4 gate compared native with vLLM's NVFP4 and so measured agreement (native W8A16 against vLLM's W8A8 on the FP8 projections). This gate measures distance to an independent truth.",
+  "truth": "reference-short-bf16.jsonl: transformers 5.22.1 (llmp-hf-reference:20261103), BF16 weights of ornith-ai/Ornith-1.5-35B-A3B@10fbf86f, tools/reference/logits_hf.py via gate2.sh hf (F2 job f2-bf16-gate)",
+  "candidate": "native llmp-runtime (the f2q worktree's build of main 3ad4ffb7), NVFP4 artifact 24c01b826d7c0608f243fe74ca0afb5fd77844b8e24c52f2d2b5425571b9c998, F16 K/V, prefill chunk 512, the same 1,023 short-set targets",
+  "reference_nvfp4": "vLLM v0.33.0, ornith-ai/Ornith-1.5-35B-A3B-NVFP4@94e431d9, --kv-cache-dtype bfloat16, --max-num-batched-tokens 256, 512, 1024 (reference-short-nvfp4-b256/b512/b1024.jsonl)",
+  "bounds_file": "bounds-short-nvfp4-quality.json",
+  "bounds_generator": "derive_nvfp4_quality.py",
+  "rule": "native NVFP4 against the BF16 truth must satisfy every bound of bounds_file. Each bound = (the worst of the three vLLM NVFP4 dumps' distance to the truth) + (vLLM's worst self-pair over its six ordered chunk-size pairs, its measured variance), no multiplier, rounded up. Short set only.",
+  "values": {
+    "vllm_distance_to_truth_worst": {"hard_mismatches": 99, "mean_abs_nll_diff": 0.31919, "abs_ppl_delta_pct": 3.4453},
+    "vllm_self_variance_worst": {"hard_mismatches": 52, "mean_abs_nll_diff": 0.20965, "abs_ppl_delta_pct": 1.3174},
+    "bounds": {"max_hard_mismatches": 151, "max_mean_abs_nll_diff": 0.529, "max_abs_ppl_delta_pct": 4.77}
+  },
+  "informational_not_gating": "native is also reported against the vLLM-distance-only values (hard 99, mean 0.319, |PPL| 3.45%) so the report shows how close native sits to the reference quant's own distance",
+  "depth_set": "not run: no BF16 transformers depth dump and no vLLM NVFP4 depth dumps exist; regenerating both is a multi-job GPU effort (depth prompts to 4,096+ tokens) and is not cheap on a shared Spark. Recorded as not done.",
+  "speed": "unchanged and owed to the CP slice: prefill -37.7% against vLLM at 8K"
+}

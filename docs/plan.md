@@ -2124,8 +2124,10 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         request (margin 0.871 against the pre-registered 0.783); the GGUF's
         chat template differs from the checkpoint's and is interpreted. Rule
         11: BF16 passes its short gate against transformers; NVFP4 imports
-        after three importer changes but fails its short hard-mismatch bound against
-        vLLM bf16-KV (70-85 hard against 65; mean and PPL pass); both are
+        after three importer changes; it fails the agreement gate against
+        vLLM bf16-KV (70-85 hard against 65; vLLM applies W8A8, native W8A16)
+        but passes the F2q quality gate against the BF16 truth (+2.78% PPL,
+        mean 0.311, 90 hard within 151/0.529/4.77%); both are
         36% slower than vLLM at 8K prefill (cause a hypothesis; owed to the CP
         carried-perf slice). Open until the orchestrator's review lands it.
       - [ ] gpt-oss-120b MXFP4 GGUF (slice F4): imported, served and pinned in
