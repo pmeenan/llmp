@@ -379,15 +379,20 @@ std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaCommon(const Laun
   // every head (the grouped tile reads it once) and no ALiBi slope.
   const ggml_tensor* v_tensor = node->src[2];
   const ggml_tensor* m_tensor = node->src[3];
-  bool gqa_opt = m_tensor != nullptr && k->ne[1] % 256 == 0 && plan.head == 64 &&
-                 v_tensor->ne[0] == 64 && k->ne[2] > 0 && (q->ne[2] / k->ne[2]) % 8 == 0 &&
-                 q->ne[1] > 4 && m_tensor->ne[2] == 1 && ggml_get_op_params_f32(node, 1) == 0.0f;
+  // D128 groups the same way at every row count (the vector kernel decodes
+  // where capabilities.cc leaves it the node: one row, short cells), with one,
+  // two, four or eight rows a head group (switch_ncols1<128, 128, 8>).
+  const bool d64 = plan.head == 64 && v_tensor->ne[0] == 64 && q->ne[1] > 4;
+  const bool d128 = plan.head == 128 && v_tensor->ne[0] == 128;
+  bool gqa_opt = m_tensor != nullptr && k->ne[1] % 256 == 0 && (d64 || d128) && k->ne[2] > 0 &&
+                 (q->ne[2] / k->ne[2]) % 8 == 0 && m_tensor->ne[2] == 1 &&
+                 ggml_get_op_params_f32(node, 1) == 0.0f;
   for (const ggml_tensor* t : {q, k, v_tensor, m_tensor}) {
     for (int i = 1; gqa_opt && i < GGML_MAX_DIMS; ++i) gqa_opt = t->nb[i] % 16 == 0;
   }
   if (gqa_opt) {
     plan.group = 8;
-    plan.columns = 8;
+    plan.columns = d128 ? (q->ne[1] <= 1 ? 1 : q->ne[1] <= 2 ? 2 : q->ne[1] <= 4 ? 4 : 8) : 8;
   } else if (plan.head != 128) {
     plan.columns = q->ne[1] <= 8 ? 8 : 32;
   } else if (q->ne[1] <= 8) {

@@ -155,6 +155,14 @@ constexpr std::array kEmbeddingParams{
               .least = 1e-30,
               .most = 1e6,
               .fallback = 1.0},
+    // An unweighted RMS norm of each row after the scale (Muse Glimmer's
+    // embedding norm); 0: none.
+    ParamSpec{.name = "norm_eps",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1.0,
+              .fallback = 0.0},
 };
 constexpr std::array kEmbeddingRoles{
     WeightRole{.name = "table", .import_transform = {.row_table = true}}};
@@ -170,7 +178,9 @@ std::expected<FragmentOut, std::string> EmbeddingEmit(Fragment& f) {
   const ir::TensorId rows = f.b.GetRows(table, tokens);
   // A scale of 1 is no node (Qwen3.8's rows are the stream as they are).
   const float scale = F32(f.instance.params.Real("scale"));
-  return FragmentOut{.stream = scale == 1.0F ? rows : f.b.Scale(rows, scale)};
+  const ir::TensorId scaled = scale == 1.0F ? rows : f.b.Scale(rows, scale);
+  const float norm_eps = F32(f.instance.params.Real("norm_eps"));
+  return FragmentOut{.stream = norm_eps > 0.0F ? f.b.RmsNorm(scaled, norm_eps) : scaled};
 }
 
 // Each token's row of `table` (`width` values a row) times `scale`.
@@ -195,6 +205,8 @@ std::expected<void, std::string> EmbeddingReference(RefIO& io) {
   if (io.tokens.size() != io.rows()) return std::unexpected("embedding reference: tokens");
   auto rows = TableRows(io.weights.at(0), in.stage.width, io.tokens, F32(in.params.Real("scale")));
   if (!rows) return std::unexpected(rows.error());
+  const float norm_eps = F32(in.params.Real("norm_eps"));
+  if (norm_eps > 0.0F) RmsRows(*rows, in.stage.width, norm_eps, {});
   io.stream = std::move(*rows);
   return {};
 }

@@ -21,6 +21,14 @@ DECL_FATTN_MMA_F16_CASE(128, 128, 8, 1);
 DECL_FATTN_MMA_F16_CASE(128, 128, 16, 1);
 DECL_FATTN_MMA_F16_CASE(128, 128, 32, 1);
 DECL_FATTN_MMA_F16_CASE(128, 128, 64, 1);
+// Query head grouping (ncols2 8, upstream's choice for a GQA ratio that is a
+// multiple of 8 on 256-padded cells: Muse Glimmer's 32 heads over 2), for one,
+// two, four and eight query rows a head group (switch_ncols1<128, 128, 8>,
+// fattn.cu:194-286).
+DECL_FATTN_MMA_F16_CASE(128, 128, 1, 8);
+DECL_FATTN_MMA_F16_CASE(128, 128, 2, 8);
+DECL_FATTN_MMA_F16_CASE(128, 128, 4, 8);
+DECL_FATTN_MMA_F16_CASE(128, 128, 8, 8);
 
 namespace llmp::kernels::ggml::detail {
 
@@ -36,6 +44,36 @@ std::expected<MmaKernelShape, std::string> FlashAttnMmaShape128(int columns, int
       return MmaShape<128, 64, false, 1>(device);
     default:
       return std::unexpected(std::string("no D=128 MMA case for this column count"));
+  }
+}
+
+std::expected<MmaKernelShape, std::string> FlashAttnMmaShape128Group8(int columns, int device) {
+  switch (columns) {
+    case 1:
+      return MmaShape<128, 1, false, 8>(device);
+    case 2:
+      return MmaShape<128, 2, false, 8>(device);
+    case 4:
+      return MmaShape<128, 4, false, 8>(device);
+    case 8:
+      return MmaShape<128, 8, false, 8>(device);
+    default:
+      return std::unexpected(std::string("no grouped D=128 MMA case for this column count"));
+  }
+}
+
+MmaCase FlashAttnMmaCase128Group8(int columns) {
+  switch (columns) {
+    case 1:
+      return &ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 1, 8>;
+    case 2:
+      return &ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 2, 8>;
+    case 4:
+      return &ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 4, 8>;
+    case 8:
+      return &ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 8, 8>;
+    default:
+      return nullptr;
   }
 }
 

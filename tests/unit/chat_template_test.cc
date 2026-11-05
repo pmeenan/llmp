@@ -351,6 +351,73 @@ TEST(ChatTemplates, OrnithGgufTemplateIsInterpretedAndReproducesTransformers) {
   EXPECT_GE(rendered, 15U);
 }
 
+chat::TokenFacts MuseFacts() {
+  chat::TokenFacts f;
+  f.bos = "<|begin_of_text|>";
+  f.eos = "<|end_of_text|>";
+  f.control = {"<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>",
+               "<|eot|>",           "<|eom|>",         "<|patch|>", "<|video|>"};
+  return f;
+}
+
+// Muse Glimmer's ATEM template, the GGUF's (`tokenizer.chat_template` of
+// meta-models/Muse-Glimmer-30B-GGUF@70bf1b61, SHA-256 `cfc67e5f…`) and the
+// checkpoint's (`chat_template.jinja`, `114f55eb…`): no native renderer is pinned to
+// either, so the chat route renders them through the interpreter, and that
+// rendering equals transformers' on every case of each fixture
+// (docs/experiments/m35-muse-glimmer-30b/render_fixture.py). The two templates
+// differ in bytes and in two cases: a system prompt that carries its own
+// reasoning directive (the GGUF's folds "Reasoning effort" into "Reasoning
+// strength" and does not append a second line).
+TEST(ChatTemplates, MuseGlimmerTemplatesAreInterpretedAndReproduceTransformers) {
+  struct Template_ {
+    std::string_view name, file, sha;
+  };
+  for (const auto& t :
+       {Template_{"muse-glimmer-gguf", "chat/muse-glimmer-gguf.json",
+                  "cfc67e5f349f37690dfd31ed1f18bc4442a9dd32fe39a648f993cb4eb3cae678"},
+        Template_{"muse-glimmer", "chat/muse-glimmer.json",
+                  "114f55ebdc1804c1af371197b9fdf2d6bb925966c9dfe46b73782a71bc07965e"}}) {
+    SCOPED_TRACE(t.name);
+    const std::string text = Template(t.name);
+    const json::Document doc = LoadJson(std::string(t.file));
+    EXPECT_EQ(Get(doc.root(), "template_sha256").string(), t.sha);
+    auto tmpl = chat::ChatTemplate::ForText(text, MuseFacts());
+    ASSERT_TRUE(tmpl.has_value()) << tmpl.error();
+    EXPECT_EQ(tmpl->how(), chat::ChatTemplate::How::kInterpreted);
+    const json::Value cases = Get(doc.root(), "cases");
+    std::size_t rendered = 0, rejected = 0;
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+      const json::Value c = cases.at(i);
+      const std::string_view name = Get(c, "name").string();
+      std::deque<json::Document> arguments;
+      const chat::Conversation conv = ConversationFrom(c, &arguments);
+      // The cases without a system message render the date: transformers got it as
+      // `current_date`, the interpreter gets the same day as its clock.
+      std::optional<chat::jinja::CivilTime> now;
+      if (const auto options = c.find("options")) {
+        if (const auto date = options->find("current_date")) {
+          const std::string_view d = date->string();  // YYYY-MM-DD
+          now = chat::jinja::CivilTime{.year = std::stoi(std::string(d.substr(0, 4))),
+                                       .month = std::stoi(std::string(d.substr(5, 2))),
+                                       .day = std::stoi(std::string(d.substr(8, 2)))};
+        }
+      }
+      const auto r = tmpl->Render(conv, now);
+      if (c.find("text")) {
+        ASSERT_TRUE(r.has_value()) << name << ": " << r.error().ToString();
+        EXPECT_EQ(r->text, Get(c, "text").string()) << name;
+        ++rendered;
+      } else {
+        EXPECT_EQ(Failed(r, &chat::Error::rule), chat::Rule::kInvalid) << name;
+        ++rejected;
+      }
+    }
+    EXPECT_GE(rendered, 20U);
+    EXPECT_EQ(rendered + rejected, cases.size());
+  }
+}
+
 // An interpreted template marks the control tokens its own text placed,
 // never one in a message, and reports where the generation prompt starts.
 TEST(ChatTemplates, InterpretedRenderingsMarkOnlyTemplateTokens) {

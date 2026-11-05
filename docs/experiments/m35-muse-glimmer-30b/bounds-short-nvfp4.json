@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "F3 rule 11, NVFP4 short phase, from vLLM's own spread over 3 geometries (6 ordered pairs) before any native NVFP4 run (prereg.json rule11): worst hard 0, worst mean |dNLL| 0.05538, worst |PPL change| 0.3767%.",
+ "bounds": {
+  "expected_targets": 1023,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 1,
+  "max_abs_ppl_delta_pct": 1.0,
+  "max_mean_abs_nll_diff": 0.07
+ }
+}

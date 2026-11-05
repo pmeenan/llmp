@@ -1150,10 +1150,34 @@ bool CommonAttention(const ex::CapabilityQuery& q, bool vector) {
          mask->ne[0] >= key->ne[1] && mask->ne[1] >= query->ne[1] && mask->ne[2] == 1 &&
          mask->ne[3] == 1;
 }
-bool AcceptsCommonAttention(const ex::CapabilityQuery& q) { return CommonAttention(q, false); }
+// Upstream's choice of the vector kernel over the tensor-core one at head
+// size 128 for F16 K/V on an Ada-or-later device (ggml_cuda_get_best_fattn_kernel,
+// fattn.cu:632-664; earlier devices take the tensor-core kernel): a single query
+// row over 256-padded cells, unless the GQA ratio is above 4 and the cells reach
+// 8,192 (the grouped MMA tile reads each K/V cell once for 8 query heads, the
+// vector kernel once per head). Every other row count takes the tensor-core
+// kernel. Upstream's sparse-decode branch is not modelled, and the grouped tile
+// here forms at ratios that are multiples of 8 where upstream's ncols2 reaches
+// ratios above 4, 2 and 1: the group-one tile covers the rest, which is
+// conservative, not upstream's grouping.
+bool PrefersVectorDecode128(const ex::CapabilityQuery& q) {
+  const auto* query = Operand(q, 0);
+  const auto* key = Operand(q, 1);
+  if (q.arch < 89 || q.k != 128 || query == nullptr || key == nullptr || key->ne[2] == 0 ||
+      query->ne[2] % key->ne[2] != 0 || query->ne[1] != 1 || key->ne[1] % 256 != 0)
+    return false;
+  const std::uint64_t group = query->ne[2] / key->ne[2];
+  return !(group > 4 && key->ne[1] >= 8192);
+}
+bool AcceptsCommonAttention(const ex::CapabilityQuery& q) {
+  return CommonAttention(q, false) && !PrefersVectorDecode128(q);
+}
 bool AcceptsCommonVectorAttention(const ex::CapabilityQuery& q) {
-  return CommonAttention(q, true) && (q.k == 64 || q.k == 128 || q.k == 192) &&
-         Operand(q, 0)->ne[1] <= VectorRows(q) && Operand(q, 1)->ne[1] % 256 == 0;
+  if (!CommonAttention(q, true) || !(q.k == 64 || q.k == 128 || q.k == 192) ||
+      Operand(q, 0)->ne[1] > VectorRows(q) || Operand(q, 1)->ne[1] % 256 != 0)
+    return false;
+  // At head size 128 the vector kernel takes only what upstream gives it.
+  return q.k != 128 || PrefersVectorDecode128(q) || Operand(q, 0)->ne[2] == Operand(q, 1)->ne[2];
 }
 bool AcceptsAttention256(const ex::CapabilityQuery& q) {
   return Built(q) && q.k == 256 && q.n == 256;

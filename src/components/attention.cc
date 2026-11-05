@@ -88,7 +88,7 @@ constexpr ParamSpec OptionalInt(std::string_view name, double most) {
 
 // The parameters both kinds take, in order; the dense kind adds its V's
 // form, the borrowed one the target layer it reads.
-constexpr std::size_t kCommon = 45;
+constexpr std::size_t kCommon = 46;
 constexpr std::array<ParamSpec, kCommon> kCommonParams{
     kNormZeroCentered,
     kNormKind,
@@ -218,6 +218,14 @@ constexpr std::array<ParamSpec, kCommon> kCommonParams{
               .least = 0.0,
               .most = 1e6,
               .fallback = 0.0},
+    // The sandwich's post-norm epsilon when it differs from `eps` (Muse
+    // Glimmer's 1e-8); 0: `eps`.
+    ParamSpec{.name = "post_eps",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1.0,
+              .fallback = 0.0},
 };
 
 template <std::size_t N>
@@ -317,8 +325,8 @@ struct Dims {
   bool chunked_attention, attn_temp_tuning, hidden_norm;
   std::array<std::uint64_t, 3> rope_axes{};
   std::uint32_t target_layer;
-  float eps, scale, softcap, base, freq_scale, low_freq_factor, high_freq_factor, attn_factor,
-      value_scale, attn_temp_floor_scale, attn_temp_scale;
+  float eps, post_eps, scale, softcap, base, freq_scale, low_freq_factor, high_freq_factor,
+      attn_factor, value_scale, attn_temp_floor_scale, attn_temp_scale;
   YarnParams yarn;
 };
 Dims DimsOf(const Instance& in) {
@@ -392,6 +400,7 @@ Dims DimsOf(const Instance& in) {
           .rope_axes = rope_axes,
           .target_layer = borrowed ? static_cast<std::uint32_t>(p.Int("target_layer")) : 0U,
           .eps = F32(p.Real("eps")),
+          .post_eps = F32(p.Real("post_eps") > 0.0 ? p.Real("post_eps") : p.Real("eps")),
           .scale = F32(p.Real("scale")),
           .softcap = F32(p.Real("softcap")),
           .base = F32(p.Real("rope_base")),
@@ -768,7 +777,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     if (d.bare) return FragmentOut{.stream = projected};
     if (!d.sandwich) return FragmentOut{.stream = b.Add(projected, x)};
     const ir::TensorId pw = w(kPostNorm);
-    const ir::TensorId normed = b.Mul(b.RmsNorm(projected, d.eps), pw);
+    const ir::TensorId normed = b.Mul(b.RmsNorm(projected, d.post_eps), pw);
     return FragmentOut{.stream = b.Add(normed, x)};
   }
   // hidden_norm concatenates the normed token embedding with the normed
@@ -1002,7 +1011,7 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   }
   if (!d.sandwich) return FragmentOut{.stream = b.Add(projected, narrowed(x))};
   const ir::TensorId post_norm =
-      d.layer_norm ? b.LayerNorm(projected, d.eps) : b.RmsNorm(projected, d.eps);
+      d.layer_norm ? b.LayerNorm(projected, d.post_eps) : b.RmsNorm(projected, d.post_eps);
   const ir::TensorId normed = b.Mul(post_norm, w(kPostNorm));
   return FragmentOut{.stream = b.Add(normed, narrowed(x))};
 }
@@ -1253,7 +1262,7 @@ std::expected<void, std::string> Reference(RefIO& io) {
       io.carry = normalized;
     }
     if (d.sandwich)
-      (d.layer_norm ? LayerRows : RmsRows)(projected, width, d.eps, weight(kPostNorm));
+      (d.layer_norm ? LayerRows : RmsRows)(projected, width, d.post_eps, weight(kPostNorm));
     for (std::size_t i = 0; i < projected.size(); ++i) io.stream[i] += projected[i];
     return {};
   }
@@ -1398,7 +1407,8 @@ std::expected<void, std::string> Reference(RefIO& io) {
   if (d.parallel) {
     io.carry = normalized;
   }
-  if (d.sandwich) (d.layer_norm ? LayerRows : RmsRows)(projected, width, d.eps, weight(kPostNorm));
+  if (d.sandwich)
+    (d.layer_norm ? LayerRows : RmsRows)(projected, width, d.post_eps, weight(kPostNorm));
   for (std::size_t i = 0; i < projected.size(); ++i) io.stream[i] += projected[i];
   return {};
 }

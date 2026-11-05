@@ -1,0 +1,62 @@
+{
+ "format": "llmp-f3-qgate-prereg/1",
+ "name": "Muse Glimmer 30B Q4_K_M teacher-forced logits, native vs llama.cpp v0.6.0",
+ "written": "2026-11-04, after the reference dumps of five geometries (job f3-refvar-*) and before any native model run of this slice and before the bounds were derived from them",
+ "checkpoint": "meta-models/Muse-Glimmer-30B-GGUF@70bf1b61ac09f91b24d39038091b41c582bc5d7a/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
+ "checkpoint_sha256": "4cc57c0f51040a226e5a72cc47b7613f7772950e460a665f7083de89f183f60e",
+ "reference_image": "llmp-llamacpp-reference:20261103 (tools/reference/images/images.json), llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14",
+ "corpus_sha256": "55381941fdb19f99a88c5170f25d7cbc3e091d7d839a8776ac491a593c978ceb",
+ "ids": "the GGUF tokenizer's first 9,216 IDs of the corpus (193,660 tokens in all), no BOS, no special tokens (F1's collect_reference prepare)",
+ "phases": {
+  "short": {
+   "ids": 1024,
+   "targets": 1023
+  },
+  "depth": {
+   "ids": 9216,
+   "targets": 9215
+  }
+ },
+ "governing_geometry": {
+  "reference": "512-row batches, flash attention on, F16 K/V",
+  "native": "512-row prefill chunks, F16 K/V, one slot"
+ },
+ "bound_derivation": {
+  "rule": "Before any native run, llama.cpp scores each phase at five geometries: 8-, 64-, 512- and 2,048-row batches with flash attention on, and 512-row batches with flash attention off. Over all 20 ordered pairs of those dumps (R0's logits.py compare, two-way 0.5-nat near-tie rule), per phase: max_hard_mismatches = max(1, 3 x the worst pair's hard mismatches); max_mean_abs_nll_diff = the worst pair's mean |dNLL| plus 25%, rounded up to 3 decimals; near_tie 0.5; max_abs_ppl_delta_pct = max(2.0, 2 x the worst pair's |PPL change| in percent). The bounds files bounds-short.json and bounds-depth.json are written from these numbers before the first native run and never edited afterwards; the governing job prints their SHA-256 first.",
+  "origin": "F4's derivation (docs/experiments/m35-gpt-oss-120b/prereg.json), which is F1's v2 depth derivation applied before the first native run; every native comparison is made against ALL five reference dumps (none is an outlier geometry), and a comparison passes only if each of the five passes"
+ },
+ "concurrency": {
+  "cells": [
+   1,
+   2,
+   4,
+   8,
+   12
+  ],
+  "prompt_ids": 1024,
+  "max_tokens": 128,
+  "greedy_rule": "each request's generated IDs equal its solo run's, or part first at a step whose solo top-1 minus top-2 log-probability margin is below 0.5 nats",
+  "speed_rule": "aggregate decode tok/s per cell against llama-server batched serving on the same Spark; more than 10% slower fails (D-085)",
+  "greedy_margin_nats": 0.5
+ },
+ "speed": {
+  "rule": "prefill tok/s and decode tok/s at 8K and 32K depth against llama.cpp on the same Spark, medians of five; more than 10% slower fails (D-085); concurrency cells are medians of five runs, judged against the run-to-run spread (about 8% in F4); a failed cell is recorded as failed (D-102: no slot cap)"
+ },
+ "contamination": "same prompt x4 and slot permutations (contamination.py), run before any greedy-rule break is explained as batch-shape numerics",
+ "rule11": {
+  "written": "2026-11-04, before any native run of the NVFP4 or the EXL3 checkpoint",
+  "scope": "a short (1,023 targets) teacher-forced gate and a C1 speed cell (8K prompt, 128 tokens, medians) for each of the other quants of rule 11",
+  "nvfp4": {
+   "checkpoint": "nvidia/Muse-Glimmer-30B-NVFP4@47818374517751c48c55cde2621594926b1888b6 (ModelOpt MIXED_PRECISION: per-layer FP8 and W4A16 NVFP4 projections)",
+   "reference": "vLLM (llmp-vllm-reference:20261103) with --kv-cache-dtype bfloat16 (auto follows the checkpoint)",
+   "bounds_rule": "vLLM's own spread: its short dump at three max-num-batched-tokens geometries (256, 512, 1024), all six ordered pairs; max_hard_mismatches = ceil(1.25 x the worst pair's hard), max_mean_abs_nll_diff = the worst pair's mean + 25% rounded up to 3 decimals, max_abs_ppl_delta_pct = max(1.0, 1.25 x the worst |PPL change|); written to bounds-short-nvfp4.json by `gate2.sh vllm-bounds` before native is scored and never edited; native is compared with all three dumps and must pass each",
+   "speed_rule": "decode and prefill tok/s at 8K, medians of the repeats, against vLLM on the same checkpoint (--kv-cache-dtype bfloat16, max-num-seqs 1); more than 10% slower fails (D-085)"
+  },
+  "exl3": {
+   "checkpoint": "turboderp/Muse-Glimmer-30B-exl3@cbe266d6c3be4476bf7f47ae7cf8402d990a2bdc (4.0 bpw)",
+   "reference": "ExLlamaV3 v1.6.6 (llmp-exl3-reference:20261103), Model.forward over the whole document (tools/reference/logits_exl3.py); one geometry, so no self-variance is measured",
+   "bounds_rule": "the Q4_K_M short bounds (bounds-short.json, derived from llama.cpp's own spread on the same model and prompts), as F2 borrowed them for its BF16 gate; a failure is recorded as a failure",
+   "speed_rule": "decode and prefill tok/s at 8K against ExLlamaV3 (no server: ExLlamaV3's own generator on the same prompt), more than 10% slower fails; if no comparable harness exists the cell is recorded as not run"
+  }
+ }
+}

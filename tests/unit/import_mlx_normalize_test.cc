@@ -4,10 +4,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <expected>
 #include <filesystem>
+#include <format>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -31,6 +35,7 @@
 #include "runtime/approvals.h"
 #include "runtime/component_admission.h"
 #include "runtime/component_admission_internal.h"
+#include "spec/mappings/frontier.h"
 #include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
 #include "tokenizer_fixtures.h"
@@ -872,8 +877,8 @@ TEST(OrnithGgufModelsTest, TheTrunkIsTheLayersBeforeTheMtpBlock) {
   // A tensor of a 42nd layer, past the declared trailing block, is no one's:
   // refused, not left out.
   Checkpoint stray = original;
-  const auto donor = std::ranges::find(stray.tensors, std::string("blk.40.attn_norm.weight"),
-                                       &Tensor::name);
+  const auto donor =
+      std::ranges::find(stray.tensors, std::string("blk.40.attn_norm.weight"), &Tensor::name);
   ASSERT_NE(donor, stray.tensors.end());
   Tensor extra = *donor;
   extra.name = "blk.41.attn_norm.weight";
@@ -887,6 +892,171 @@ TEST(OrnithGgufModelsTest, TheTrunkIsTheLayersBeforeTheMtpBlock) {
   entry->value = std::int64_t{0};
   auto untrimmed = Normalize(std::move(none), limits);
   EXPECT_FALSE(untrimmed) << "41 layers would need blk.40 to be a gated full-attention one";
+}
+
+// Meta's `muse-glimmer` GGUF (F3): 52 dense layers, three sliding-window
+// (2,048) RoPE layers then a global NoPE one, each attention with a separate
+// sigmoid output gate over the block's input and sandwich norms whose post-norms
+// run at 1e-8, an unweighted RMS norm of the embedding rows, and a head with
+// the output multiplier and the tanh softcap (llama.cpp's muse-glimmer.cpp).
+TEST(MuseGlimmerGgufModelsTest, TheDenseGatedNopeHybridImports) {
+  const std::filesystem::path path =
+      "/mnt/llm/checkpoints/hf/meta-models/"
+      "Muse-Glimmer-30B-GGUF@70bf1b61ac09f91b24d39038091b41c582bc5d7a/"
+      "Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf";
+  std::error_code ec;
+  ASSERT_TRUE(std::filesystem::exists(path, ec)) << "missing archived checkpoint " << path;
+  auto checkpoint = ReadCheckpoint(path);
+  ASSERT_TRUE(checkpoint) << checkpoint.error().ToString();
+  EXPECT_EQ(checkpoint->architecture, "muse-glimmer");
+  EXPECT_EQ(FindImportMapping("gguf", "muse-glimmer"), &spec::mappings::MuseGlimmerMapping());
+  auto bound = NormalizationBound(*checkpoint);
+  ASSERT_TRUE(bound) << bound.error().ToString();
+  auto plan = Normalize(std::move(*checkpoint), {bound->metadata_bytes, bound->work_units});
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  const std::array<std::span<const spec::SourceTensor>, 1> tables{plan->canonical().tensors};
+  auto valid = components::ValidateSpec(plan->spec(), tables);
+  ASSERT_TRUE(valid) << valid.error();
+  ASSERT_EQ(plan->spec().stages.size(), 1U);
+  const auto& stage = plan->spec().stages[0];
+  ASSERT_EQ(stage.layers.size(), 52U);
+  const auto integer = [](const spec::ComponentRef& c, std::string_view name) {
+    const auto* p = c.Find(name);
+    return p == nullptr ? std::int64_t{-1} : std::get<std::int64_t>(p->value);
+  };
+  const auto real = [](const spec::ComponentRef& c, std::string_view name) {
+    const auto* p = c.Find(name);
+    return p == nullptr ? -1.0 : std::get<double>(p->value);
+  };
+  for (std::size_t i = 0; i < stage.layers.size(); ++i) {
+    const bool global = (i + 1) % 4 == 0;
+    ASSERT_EQ(stage.layers[i].components.size(), 2U) << i;
+    const auto& attention = stage.layers[i].components[0];
+    const auto& ffn = stage.layers[i].components[1];
+    EXPECT_EQ(attention.kind, "attention.dense") << i;
+    EXPECT_EQ(ffn.kind, "ffn.glu") << i;
+    EXPECT_EQ(integer(attention, "window"), global ? 0 : 2048) << i;
+    EXPECT_EQ(integer(attention, "rope_dims"), global ? 0 : 128) << i;
+    EXPECT_EQ(integer(attention, "heads"), 32) << i;
+    EXPECT_EQ(integer(attention, "kv_heads"), 2) << i;
+    EXPECT_NEAR(real(attention, "post_eps"), 1e-8, 1e-15) << i;
+    EXPECT_NEAR(real(ffn, "post_eps"), 1e-8, 1e-15) << i;
+    EXPECT_NEAR(real(attention, "eps"), 1e-5, 1e-9) << i;
+    ASSERT_NE(attention.Find("separate_output_gate"), nullptr) << i;
+    EXPECT_TRUE(std::get<bool>(attention.Find("separate_output_gate")->value)) << i;
+    ASSERT_NE(attention.Find("rotation"), nullptr) << i;
+    EXPECT_EQ(std::get<std::string>(attention.Find("rotation")->value), "normal") << i;
+  }
+  ASSERT_TRUE(stage.embedding.has_value());
+  EXPECT_NEAR(real(*stage.embedding, "norm_eps"), 1e-5, 1e-9);
+  ASSERT_TRUE(stage.heads.softcap.has_value());
+  EXPECT_DOUBLE_EQ(*stage.heads.softcap, 20.0);
+  ASSERT_TRUE(stage.heads.output.has_value());
+  EXPECT_NEAR(real(*stage.heads.output, "scale"), 0.1961161345243454, 1e-12);
+
+  // Its approval (runtime/approvals.cc) pins this source.
+  const auto* approval = runtime::FindApprovalNamed("muse-glimmer-30b-q4_k_m");
+  ASSERT_NE(approval, nullptr);
+  EXPECT_EQ(approval->architecture, plan->canonical().architecture);
+  EXPECT_EQ(approval->container, plan->canonical().container);
+  EXPECT_EQ(approval->tensors, plan->canonical().tensors.size());
+  const auto inventory = runtime::internal::CheckInventory(plan->canonical(), *approval);
+  EXPECT_TRUE(inventory) << (inventory ? "" : inventory.error());
+  EXPECT_EQ(base::ToHex(plan->spec().Digest()), approval->spec);
+}
+
+// The two archived transformers-form Muse Glimmer checkpoints (F3, the ModelOpt NVFP4 and the
+// ExLlamaV3 4.0 bpw): the nested `text_config` is read under the dialect's own architecture
+// name `muse_glimmer`, queries and keys are normed without a weight and the block norms are
+// stored as w for the components' zero-centered flag (applied as 1 + w at run time), because the
+// final norm is not zero-centered and a stage's fold covers all its norm roles or none. The
+// layers hold the "sssg" schedule the mapping states (the config's per-layer lists).
+TEST(MuseGlimmerHfModelsTest, BothCheckpointsImportWithRuntimeZeroCenteredBlockNorms) {
+  const std::array<std::filesystem::path, 2> paths = {
+      "/mnt/llm/checkpoints/hf/nvidia/"
+      "Muse-Glimmer-30B-NVFP4@47818374517751c48c55cde2621594926b1888b6",
+      "/mnt/llm/checkpoints/hf/turboderp/"
+      "Muse-Glimmer-30B-exl3@cbe266d6c3be4476bf7f47ae7cf8402d990a2bdc"};
+  for (const auto& path : paths) {
+    SCOPED_TRACE(path.string());
+    std::error_code ec;
+    ASSERT_TRUE(std::filesystem::exists(path, ec)) << "missing archived checkpoint " << path;
+    auto checkpoint = ReadCheckpoint(path);
+    ASSERT_TRUE(checkpoint) << checkpoint.error().ToString();
+    EXPECT_EQ(checkpoint->architecture, "muse_glimmer");
+    auto bound = NormalizationBound(*checkpoint);
+    ASSERT_TRUE(bound) << bound.error().ToString();
+    auto plan = Normalize(std::move(*checkpoint), {bound->metadata_bytes, bound->work_units});
+    ASSERT_TRUE(plan) << plan.error().ToString();
+    const std::array<std::span<const spec::SourceTensor>, 1> tables{plan->canonical().tensors};
+    auto valid = components::ValidateSpec(plan->spec(), tables);
+    ASSERT_TRUE(valid) << valid.error();
+    ASSERT_EQ(plan->spec().stages.size(), 1U);
+    const auto& stage = plan->spec().stages[0];
+    ASSERT_EQ(stage.layers.size(), 52U);
+    EXPECT_TRUE(stage.folds.empty());
+    EXPECT_TRUE(plan->planned_folds().empty());
+    const auto integer = [](const spec::ComponentRef& c, std::string_view name) {
+      const auto* p = c.Find(name);
+      return p == nullptr ? std::int64_t{-1} : std::get<std::int64_t>(p->value);
+    };
+    const auto real = [](const spec::ComponentRef& c, std::string_view name) {
+      const auto* p = c.Find(name);
+      return p == nullptr ? -1.0 : std::get<double>(p->value);
+    };
+    const auto flag = [](const spec::ComponentRef& c, std::string_view name) {
+      const auto* p = c.Find(name);
+      return p != nullptr && std::get<bool>(p->value);
+    };
+    // The config's own per-layer lists: `layer_types` (read by the dialect) and
+    // `layer_rope_theta` (0 on the global NoPE layers) agree with the schedule built.
+    const auto list_of = [&](std::string_view key) {
+      std::ifstream in(path / "config.json");
+      std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      const auto at = text.find(std::format("\"{}\"", key));
+      EXPECT_NE(at, std::string::npos) << key;
+      const auto open = text.find('[', at);
+      const auto close = text.find(']', open);
+      return text.substr(open + 1, close - open - 1);
+    };
+    const std::string types = list_of("layer_types"), thetas = list_of("layer_rope_theta");
+    std::size_t sliding_in_config = 0, full_in_config = 0, zero_thetas = 0;
+    for (std::size_t at = 0; (at = types.find("sliding_attention", at)) != std::string::npos; ++at)
+      ++sliding_in_config;
+    for (std::size_t at = 0; (at = types.find("full_attention", at)) != std::string::npos; ++at)
+      ++full_in_config;
+    for (std::size_t from = 0; from < thetas.size();) {
+      const auto comma = thetas.find(',', from);
+      const std::string item =
+          thetas.substr(from, comma == std::string::npos ? comma : comma - from);
+      const auto digit = item.find_first_not_of(" \n\t");
+      if (digit != std::string::npos && item[digit] == '0') ++zero_thetas;
+      from = comma == std::string::npos ? thetas.size() : comma + 1;
+    }
+    EXPECT_EQ(sliding_in_config, 39U);
+    EXPECT_EQ(full_in_config, 13U);
+    EXPECT_EQ(zero_thetas, 13U);
+    for (std::size_t i = 0; i < stage.layers.size(); ++i) {
+      const bool global = (i + 1) % 4 == 0;
+      const auto& attention = stage.layers[i].components[0];
+      const auto& ffn = stage.layers[i].components[1];
+      EXPECT_EQ(integer(attention, "window"), global ? 0 : 2048) << i;
+      EXPECT_EQ(integer(attention, "rope_dims"), global ? 0 : 128) << i;
+      EXPECT_NEAR(real(attention, "post_eps"), 1e-8, 1e-15) << i;
+      EXPECT_NEAR(real(ffn, "post_eps"), 1e-8, 1e-15) << i;
+      EXPECT_TRUE(flag(attention, "norm_zero_centered")) << i;
+      EXPECT_TRUE(flag(ffn, "norm_zero_centered")) << i;
+      EXPECT_TRUE(flag(attention, "qk_norm_unweighted")) << i;
+      EXPECT_FALSE(flag(attention, "qk_norm")) << i;
+      EXPECT_NEAR(real(attention, "scale"), 3.87 / std::sqrt(128.0), 1e-6) << i;
+    }
+    ASSERT_TRUE(stage.heads.final_norm.has_value());
+    EXPECT_FALSE(flag(*stage.heads.final_norm, "norm_zero_centered"));
+    ASSERT_TRUE(stage.heads.output.has_value());
+    EXPECT_NEAR(real(*stage.heads.output, "scale"), 0.19611613513818404, 1e-9);
+    ASSERT_TRUE(stage.heads.softcap.has_value());
+    EXPECT_DOUBLE_EQ(*stage.heads.softcap, 20.0);
+  }
 }
 
 // The archived ModelOpt NVFP4 checkpoint (F2): its 130 FP8 projections are

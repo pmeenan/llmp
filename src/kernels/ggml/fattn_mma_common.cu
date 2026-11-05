@@ -29,6 +29,7 @@ std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeCommon(int head, int
                                                                    int device, int group) {
   if (group == 8) {
     if (head == 64 && value == 64 && columns == 8) return MmaShape<64, 8, false, 8>(device);
+    if (head == 128 && value == 128) return FlashAttnMmaShape128Group8(columns, device);
     return std::unexpected(std::string("no grouped common-head MMA specialization"));
   }
   switch (head) {
@@ -63,6 +64,7 @@ MmaCase FlashAttnMmaCaseCommon(int head, int value, int columns, int group) {
   if (group == 8) {
     if (head == 64 && value == 64 && columns == 8)
       return &ggml_cuda_flash_attn_ext_mma_f16_case<64, 64, 8, 8>;
+    if (head == 128 && value == 128) return FlashAttnMmaCase128Group8(columns);
     return nullptr;
   }
   switch (head) {

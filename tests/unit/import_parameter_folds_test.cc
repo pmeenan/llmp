@@ -124,6 +124,17 @@ TEST(ImportParameterFoldsTest, AFoldCoversAllItsTensorsOrNone) {
     EXPECT_TRUE(applied->empty());
     EXPECT_FALSE(c.outputs[0].fold);
   }
+  {  // a role that could derive the fold but whose flag is off (Muse Glimmer's final norm):
+     // the fold would clear every flag of the stage at once, so no norm fold at all
+    auto c = Make(false, true);
+    for (auto& p : c.stage.heads.final_norm->params)
+      if (p.name == "norm_zero_centered") p.value = false;
+    auto applied = FoldDerivedParameters(c.stage, c.outputs);
+    ASSERT_TRUE(applied);
+    EXPECT_TRUE(applied->empty());
+    EXPECT_FALSE(c.outputs[2].fold);
+    EXPECT_EQ(c.outputs[2].format.encoding, Encoding::kBF16);
+  }
   {  // a fold the stage already carries never applies twice
     auto c = Make(true, true);
     c.stage.folds = {"norm.plus_one"};

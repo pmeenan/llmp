@@ -86,6 +86,7 @@ std::expected<void, KernelFailure> CheckFlashAttnOwnersCommonNode(const ggml_ten
 
 struct OwnerCommonPlan {
   int columns = 0, query_tiles = 0, kv_tiles = 0, gqa = 0, tiles = 0, blocks = 0;
+  int group = 1;  // query heads a tile (8: head size 128 decode at a ratio of a multiple of 8)
   int threads = 0, blocks_per_sm = 0;
   std::uint64_t shared_bytes = 0, scratch = 0;
 };

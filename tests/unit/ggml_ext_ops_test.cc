@@ -3027,6 +3027,112 @@ TEST_F(GgmlExtOpsTest, CommonMmaGroupsEightQueryHeadsForGptOssPrefill) {
   }
 }
 
+// Muse Glimmer's attention (D128, 32 query heads over 2 KV heads, one mask
+// plane, 256-padded cells) takes upstream's kernel choice
+// (ggml_cuda_get_best_fattn_kernel, fattn.cu:632-664, on a device of Ada or
+// later): the vector kernel for one row over cells below 8,192 (the sliding
+// layers' decode), the tensor-core kernel with 8 query heads a tile ("grouped",
+// ncols1 1, 2, 4 or 8 rows a head group) for the global layers' decode over
+// 8,192 or more cells and for every row count above one. Each is held to an
+// FP64 reference over the F16 K and V; a window mask (2,048 positions) and a
+// causal one are both run (F3).
+TEST_F(GgmlExtOpsTest, Head128GroupedAttentionTakesUpstreamsKernelChoiceAndMatchesTheReference) {
+  struct Case {
+    std::int64_t rows, cells, window;  // window 0: causal
+    bool vector;
+    int columns;
+  };
+  constexpr std::int64_t kHead = 128, kHeads = 32, kKvHeads = 2;
+  const std::array<Case, 11> cases = {{
+      {1, 512, 0, true, 0},
+      {1, 2304, 2048, true, 0},
+      {1, 8448, 0, false, 1},
+      {1, 8448, 2048, false, 1},
+      {2, 512, 0, false, 2},
+      {3, 1024, 2048, false, 4},
+      {4, 2304, 2048, false, 4},
+      {7, 1024, 0, false, 8},
+      {64, 1024, 0, false, 8},
+      {96, 1536, 2048, false, 8},
+      {512, 2560, 2048, false, 8},
+  }};
+  const auto n = [](std::int64_t count) { return static_cast<std::size_t>(count); };
+  for (const Case& test : cases) {
+    SCOPED_TRACE(std::format("rows {} cells {} window {}", test.rows, test.cells, test.window));
+    const std::vector<float> q = Normal(171, n(kHead * test.rows * kHeads));
+    const std::vector<ggml_fp16_t> k16 = Halves(Normal(172, n(kHead * test.cells * kKvHeads)));
+    const std::vector<ggml_fp16_t> v16 = Halves(Normal(173, n(kHead * test.cells * kKvHeads)));
+    std::vector<float> mask(n(test.cells * test.rows), -std::numeric_limits<float>::infinity());
+    for (std::int64_t r = 0; r < test.rows; ++r) {
+      const std::int64_t last = test.cells - test.rows + r - 37;  // the row's own position
+      const std::int64_t first =
+          test.window > 0 ? std::max<std::int64_t>(0, last - test.window + 1) : 0;
+      for (std::int64_t cell = first; cell <= last; ++cell) mask[n((r * test.cells) + cell)] = 0.0f;
+    }
+    const std::vector<ggml_fp16_t> mask16 = Halves(mask);
+    ggml_tensor* tq = Place(ggml_new_tensor_4d(c(), GGML_TYPE_F32, kHead, test.rows, kHeads, 1), q);
+    ggml_tensor* tk =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, kHead, test.cells, kKvHeads, 1), k16);
+    ggml_tensor* tv =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, kHead, test.cells, kKvHeads, 1), v16);
+    ggml_tensor* tm =
+        Place(ggml_new_tensor_4d(c(), GGML_TYPE_F16, test.cells, test.rows, 1, 1), mask16);
+    const float scale = 1.0F / std::sqrt(static_cast<float>(kHead));
+    ggml_tensor* node = ggml_flash_attn_ext(c(), tq, tk, tv, tm, scale, 0.0F, 0.0F);
+    ggml_prec_set_acc(node, GGML_PREC_F32);
+    Place(node);
+    if (test.vector) {
+      ASSERT_TRUE(kg::PlanFlashAttnVecCommon(launch(), node).has_value());
+      Launched(kg::FlashAttnVecCommon(launch(), node), "head 128 vector");
+    } else {
+      const auto plan = kg::PlanFlashAttnMmaCommon(launch(), node);
+      ASSERT_TRUE(plan.has_value()) << plan.error().detail;
+      EXPECT_EQ(plan->group, 8);
+      EXPECT_EQ(plan->columns, test.columns);
+      launch().ResetScratchPeak();
+      Launched(kg::FlashAttnMmaCommon(launch(), node), "head 128 grouped");
+      EXPECT_LE(launch().scratch_peak().value(), plan->scratch);
+    }
+    const auto got = Download(node);
+    // The output is [D, heads, rows].
+    std::vector<double> want(n(kHead * kHeads * test.rows));
+    const std::int64_t gqa = kHeads / kKvHeads;
+    std::vector<double> logits(n(test.cells));
+    for (std::int64_t h = 0; h < kHeads; ++h) {
+      const std::int64_t kh = h / gqa;
+      for (std::int64_t r = 0; r < test.rows; ++r) {
+        double max = -std::numeric_limits<double>::infinity();
+        for (std::int64_t cell = 0; cell < test.cells; ++cell) {
+          const float m = ggml_fp16_to_fp32(mask16[n((r * test.cells) + cell)]);
+          if (std::isinf(m)) {
+            logits[n(cell)] = -std::numeric_limits<double>::infinity();
+            continue;
+          }
+          double dot = 0.0;
+          for (std::int64_t d = 0; d < kHead; ++d) {
+            dot += static_cast<double>(q[n((((h * test.rows) + r) * kHead) + d)]) *
+                   ggml_fp16_to_fp32(k16[n((((kh * test.cells) + cell) * kHead) + d)]);
+          }
+          logits[n(cell)] = (dot * scale) + m;
+          max = std::max(max, logits[n(cell)]);
+        }
+        double sum = 0.0;
+        std::vector<double> out(n(kHead));
+        for (std::int64_t cell = 0; cell < test.cells; ++cell) {
+          if (std::isinf(logits[n(cell)])) continue;
+          const double p = std::exp(logits[n(cell)] - max);
+          sum += p;
+          for (std::int64_t d = 0; d < kHead; ++d)
+            out[n(d)] += p * ggml_fp16_to_fp32(v16[n((((kh * test.cells) + cell) * kHead) + d)]);
+        }
+        for (std::int64_t d = 0; d < kHead; ++d)
+          want[n((((r * kHeads) + h) * kHead) + d)] = out[n(d)] / sum;
+      }
+    }
+    ExpectNmse(got, want, kFlashAttnNmse, "head 128 grouped attention");
+  }
+}
+
 TEST_F(GgmlExtOpsTest, GemmaAndLegacyMmaPlansBoundTheLastPaddedKvTile) {
   // The pinned Ampere+ configurations use KV tiles of 64 at D256/group2
   // with eight query columns, 64 at D256/group8 with one query column,
@@ -7699,6 +7805,12 @@ void GgmlExtOpsTest::RunCommonOwnerAttention(bool extreme_caps) {
   // qualified recipe and its existing execution, not the common fallback.
   cases.push_back({256, 1, 8, 4, 2, 50});
   cases.push_back({512, 1, 32, 4, 4, 0});
+  // Head size 128, a ratio of a multiple of 8, one row an owner: eight query heads a tile (F3,
+  // Muse Glimmer's 32 over 2); two rows an owner and a ratio of 5 keep the group-one tile.
+  cases.push_back({128, 1, 32, 2, 4, 0});
+  cases.push_back({128, 1, 32, 2, 2, 0});
+  cases.push_back({128, 1, 16, 2, 3, 0});
+  cases.push_back({128, 2, 32, 2, 3, 0});
   if (extreme_caps) {
     cases.clear();
     for (const auto d : {128U, 256U, 512U})
@@ -7774,6 +7886,7 @@ void GgmlExtOpsTest::RunCommonOwnerAttention(bool extreme_caps) {
     auto geometry = kg::PlanFlashAttnOwnersCommon(launch(), *inputs);
     ASSERT_TRUE(geometry) << geometry.error().detail;
     EXPECT_EQ(geometry->gqa, heads / kv);
+    EXPECT_EQ(geometry->group, d == 128 && rows == 1 && cap == 0 && (heads / kv) % 8 == 0 ? 8 : 1);
     auto scratch = kg::PlanScratch(launch(), lowered->plan);
     ASSERT_TRUE(scratch) << scratch.error().detail;
     if (!qualified) EXPECT_EQ(*scratch, geometry->scratch);
@@ -8133,6 +8246,8 @@ void GgmlExtOpsTest::RunBoundedOwnerAttention() {
   };
   const std::vector<Case> cases{
       {128, 128, 1, 4, 2, 3, 1024, 0.0F, {512, 256, 768}},
+      // Eight query heads a tile (32 heads over 2 KV heads, one row an owner; F3).
+      {128, 128, 1, 32, 2, 3, 1024, 0.0F, {512, 256, 768}},
       {72, 64, 2, 4, 2, 3, 512, 0.0F, {192, 120, 300}},
   };
   for (const auto& test : cases) {

@@ -184,6 +184,56 @@ TEST(Exl3SelectedTest, LowBitsUseTheirOwnCapacityAndExactPhysicalParts) {
       ex::DefaultGemmPlan(llmp::format::Codebook::kMcg, missing, 1, 384, 640, 4, ex::Output::kF16));
 }
 
+// The generic source offers its GEMV exactly where upstream's heuristic plans it with the
+// device's co-resident counts (96 narrow blocks on the GB10: n / 32 within them is GEMV
+// config 0 at any k), and the GEMM otherwise: Muse Glimmer's down projection (k 19,968, n 6,656)
+// has no GEMV plan and its k and v projections (k 6,656, n 256) have one.
+TEST(Exl3SelectedTest, GenericGemvIsOfferedWhereTheDeviceCountsGiveItAPlan) {
+  ex::PackedCapacity packed{.arch = 121, .sms = 48};
+  for (auto* table : {&packed.gemm, &packed.multi})
+    for (auto& output : *table)
+      for (auto& rate : output) rate.fill(48);
+  ex::GemvCapacity gemv{.arch = 121, .sms = 48};
+  for (auto& rate : gemv.blocks)
+    for (auto& output : rate)
+      for (auto& rows : output) rows = {96, 48};  // synthetic GB10-like counts, no device claim
+  const auto source = ex::SelectedSource(ex::FrozenCache::k45O, gemv, packed, true);
+  ASSERT_TRUE(source);
+  auto registry = llmp::execution::Registry::Create((*source)->Implementations());
+  ASSERT_TRUE(registry.has_value());
+  const std::array<llmp::execution::OperandFormat, 3> operands = {
+      llmp::execution::OperandFormat{.operand = 0,
+                                     .encoding = Encoding::kExl3Trellis,
+                                     .layout = fmt::Layout::kExl3Tiles,
+                                     .params = {.k_bits = 4, .codebook = fmt::Codebook::kMcg}},
+      llmp::execution::OperandFormat{
+          .operand = 1, .encoding = Encoding::kF16, .layout = fmt::Layout::kDense},
+      llmp::execution::OperandFormat{.operand = llmp::execution::kOutputOperand,
+                                     .encoding = Encoding::kF16,
+                                     .layout = fmt::Layout::kDense}};
+  struct Case {
+    std::uint64_t rows, k, n;
+    bool gemv;
+  };
+  for (const Case c :
+       {Case{1, 6656, 256, true}, Case{1, 5120, 1024, true}, Case{8, 6656, 3072, true},
+        Case{1, 896, 896, true}, Case{1, 896, 151936, true}, Case{1, 6656, 4096, false},
+        Case{1, 19968, 6656, false}, Case{1, 6656, 19968, false}, Case{9, 6656, 256, false}}) {
+    SCOPED_TRACE(std::format("{} rows, k {}, n {}", c.rows, c.k, c.n));
+    llmp::execution::CapabilityQuery q;
+    q.op = ir::Primitive(ir::Op::kMatMul);
+    q.operands = operands;
+    q.rows = c.rows;
+    q.k = c.k;
+    q.n = c.n;
+    q.arch = 121;
+    bool offered = false;
+    for (const auto i : llmp::execution::Candidates(*registry, q))
+      offered = offered || registry->at(i).name == "exl3.device.linear.gemv";
+    EXPECT_EQ(offered, c.gemv);
+  }
+}
+
 TEST(Exl3SelectedTest, ThreeInstHasThreePartsExactCapacityAndRealGemmFallback) {
   ex::PackedCapacity packed{.arch = 121, .sms = 48};
   for (auto* table : {&packed.gemm, &packed.multi})

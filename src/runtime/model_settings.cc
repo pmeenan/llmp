@@ -795,11 +795,13 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
                                  recipe.wide_context)};
     }
   }
-  if (bounded) {
-    // Gemma 4's bounded recipes (a context of at most 8,192 and four
-    // owners) were qualified at a prompt chunk, which its mapping's policy
-    // rule for the envelope names (spec/mapping.h PolicyRule::prefill_chunk);
-    // larger contexts and cohorts take the default.
+  if (bounded ||
+      (facts.approval != nullptr &&
+       spec::FindMapping(facts.approval->architecture, facts.approval->container) != nullptr)) {
+    // A recipe qualified at a prompt chunk (Gemma 4's bounded recipes: a
+    // context of at most 8,192 and four owners; Muse Glimmer's 1,024 rows)
+    // names it in its mapping's policy rule for the envelope (spec/mapping.h
+    // PolicyRule::prefill_chunk); larger contexts and cohorts take the default.
     std::uint32_t recipe_chunk = 0;
     const std::string_view label = facts.approval != nullptr ? facts.approval->label : recipe.name;
     if (facts.approval != nullptr) {
@@ -819,7 +821,7 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
     }
     if (recipe_chunk != 0 && s.prefill_chunk.source == SettingSource::kFallback) {
       s.prefill_chunk.value = recipe_chunk;
-      s.prefill_chunk.basis = std::format("qualified bounded {} serving envelope", label);
+      s.prefill_chunk.basis = std::format("qualified {} serving envelope", label);
     }
   }
   // Settings never assert component/backend capacity. The common serving

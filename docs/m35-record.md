@@ -1885,6 +1885,33 @@ from a speed cell; the C12 decode and greedy failures are accepted by the
 orchestrator (2026-11-04). Widening keys on `WeightRole::small_parameter`.
 Owed items in BACKLOG.
 
+## F3: Muse Glimmer 30B through the Q-gate (2026-11-05)
+
+[Report](experiments/m35-muse-glimmer-30b/README.md). Artifact `322a1546…`
+(`muse-glimmer-30b-q4_k_m` in `approvals.cc` and `v1-ids.json`). The model
+needed an unweighted embedding-row norm, the sandwich post-norm epsilon (1e-8)
+and the query scale as a mapping transform (`kQuotientRoot`). C12 first failed
+(−13.8%); a trace pointed at the owner-root attention reading each K/V cell once
+per query head, and the D128 head-group tile (8 query heads a tile, common and
+owner paths; selection by upstream's rule, arch-guarded, pinned by a test)
+closed it (−6.0% to −8.4% medians of five across three sittings). The
+reference's geometry spread set the bounds before the first native run; native
+passes all ten comparisons. Muse is served at a prefill chunk of 1,024 (its
+mapping policy; faster than 4,096 and 1.096× memory against 1.175×). The
+transformers dialect (NVFP4, EXL3) exposed two engine defects fixed here: the
+importer's `norm.plus_one` fold is all-or-none per stage and Muse's final norm is
+not zero-centred (the fold is now left unapplied and the block norms run as
+`1 + w`), and the generic EXL3 source offered a GEMV for shapes upstream keeps on
+the GEMM (now offered only where upstream plans it at the device's counts).
+Failed cells: NVFP4 8K prefill −65.7%, EXL3 8K prefill −76.7% and decode
+−20.1% (both gates pass; `--debug-plans` shows the NVFP4 prefill on the
+decode-matrix kernels and the EXL3 prefill on the in-kernel GEMM). The NVFP4 gate
+passes its hashed bounds file at the floor of 1 hard mismatch, which the
+pre-registration's prose would put at 0. Not done: the HF dialect does not read
+`layer_types`. Backlog: no `chat_template_kwargs`; the checkpoint's and the
+GGUF's templates differ on a system prompt with a reasoning directive; a
+per-role norm fold; the stale image pixel pin.
+
 ## S3: history-copy drafts (2026-11-04)
 
 Replay of `ProposeHistoryCopyDrafts` over 60 recorded agent transcripts

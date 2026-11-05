@@ -2835,30 +2835,55 @@ TEST(M35SyntheticFp64ConsistencyTest,
   const std::array<std::int32_t, 2> toks = {1, 2};
   auto gguf_res = SynthesizeAndRunStep("muse-glimmer", "gguf", gguf_values, gguf_tensors, shape,
                                        toks, gguf_raw);
-  auto hf_res = SynthesizeAndRunStep("muse-glimmer", "safetensors", gguf_values, gguf_tensors,
-                                     shape, toks, gguf_raw);
+  // The transformers form (the dialect's own): queries and keys are normed without a weight (their
+  // tensors do not exist), the query scale folds into the score scale, and the block norms are
+  // stored as 1 + w (the flag, with the weights as the checkpoint has them).
+  constexpr double kQkScale = 3.87;
+  std::vector<spec::SourceValue> hf_values = gguf_values;
+  hf_values.push_back({"qk_scale_factor", kQkScale});
+  hf_values.push_back({"model_type", std::string("muse_glimmer_text")});
+  hf_values.push_back({"hidden_activation", std::string("silu")});
+  hf_values.push_back({"rope.scaling.type", std::string("default")});
+  hf_values.push_back({"post_norm_eps", 1e-8});
+  std::vector<spec::SourceTensor> hf_tensors;
+  for (const auto& t : gguf_tensors)
+    if (t.name.find("attn_q_norm") == std::string::npos &&
+        t.name.find("attn_k_norm") == std::string::npos)
+      hf_tensors.push_back(t);
+  auto hf_res = SynthesizeAndRunStep("muse-glimmer", "safetensors", hf_values, hf_tensors, shape,
+                                     toks, gguf_raw);
 
   EXPECT_EQ(gguf_res.model.stages[0].layers[0].components[0].Find("rotation")->value,
             spec::ParamValue{std::string("normal")});
   EXPECT_EQ(hf_res.model.stages[0].layers[0].components[0].Find("rotation")->value,
             spec::ParamValue{std::string("neox")});
 
-  auto CheckMuseRef = [&](const std::vector<float>& logits_exec, bool expect_neox) {
+  auto CheckMuseRef = [&](const std::vector<float>& logits_exec, bool expect_neox, bool hf) {
+    // The block norms of the transformers form are 1 + w; the final norm and the GGUF's are w.
+    const auto block_norm = [&](const std::string& name) {
+      std::vector<float> w = w_map[name];
+      if (hf)
+        for (float& x : w) x += 1.0F;
+      return w;
+    };
+    const std::vector<float> unit(kHeadDim, 1.0F);
     std::array<std::vector<float>, 2> h, q_rows, k_rows, v_rows, g_rows;
     for (std::size_t r = 0; r < 2U; ++r) {
       h[r].resize(kD);
       std::copy_n(w_map["token_embd.weight"].data() + static_cast<std::size_t>(toks[r]) * kD, kD,
                   h[r].begin());
-      auto an = RefRmsNorm(h[r], w_map["blk.0.attn_norm.weight"], 1e-5);
+      // The embedding rows are RMS-normed without a weight (llama.cpp's embd_norm).
+      h[r] = RefRmsNorm(h[r], std::vector<float>(kD, 1.0F), 1e-5);
+      auto an = RefRmsNorm(h[r], block_norm("blk.0.attn_norm.weight"), 1e-5);
       q_rows[r] = MatVecProduct(w_map["blk.0.attn_q.weight"], an, kD, kD);
       k_rows[r] = MatVecProduct(w_map["blk.0.attn_k.weight"], an, kD, kD);
       v_rows[r] = MatVecProduct(w_map["blk.0.attn_v.weight"], an, kD, kD);
       g_rows[r] = MatVecProduct(w_map["blk.0.attn_gate.weight"], an, kD, kD);
       for (std::uint64_t hd = 0; hd < kHeads; ++hd) {
         auto qh = RefRmsNorm(std::span(q_rows[r]).subspan(hd * kHeadDim, kHeadDim),
-                             w_map["blk.0.attn_q_norm.weight"], 1e-5);
+                             hf ? unit : w_map["blk.0.attn_q_norm.weight"], 1e-5);
         auto kh = RefRmsNorm(std::span(k_rows[r]).subspan(hd * kHeadDim, kHeadDim),
-                             w_map["blk.0.attn_k_norm.weight"], 1e-5);
+                             hf ? unit : w_map["blk.0.attn_k_norm.weight"], 1e-5);
         RefApplyRopeHead(qh, static_cast<std::int32_t>(r), kHeadDim, 10000.0, 1.0, expect_neox);
         RefApplyRopeHead(kh, static_cast<std::int32_t>(r), kHeadDim, 10000.0, 1.0, expect_neox);
         std::copy(qh.begin(), qh.end(),
@@ -2870,7 +2895,7 @@ TEST(M35SyntheticFp64ConsistencyTest,
       }
     }
     std::vector<float> attn_v1(kD, 0.0f);
-    const double scale = 1.0 / std::sqrt(static_cast<double>(kHeadDim));
+    const double scale = (hf ? kQkScale : 1.0) / std::sqrt(static_cast<double>(kHeadDim));
     for (std::uint64_t hd = 0; hd < kHeads; ++hd) {
       double s0 = 0.0, s1 = 0.0;
       for (std::size_t i = 0; i < kHeadDim; ++i) {
@@ -2896,9 +2921,9 @@ TEST(M35SyntheticFp64ConsistencyTest,
       }
     }
     auto attn_out = MatVecProduct(w_map["blk.0.attn_output.weight"], attn_v1, kD, kD);
-    auto attn_post = RefRmsNorm(attn_out, w_map["blk.0.post_attention_norm.weight"], 1e-5);
+    auto attn_post = RefRmsNorm(attn_out, block_norm("blk.0.post_attention_norm.weight"), 1e-8);
     for (std::size_t i = 0; i < kD; ++i) h[1][i] += attn_post[i];
-    auto fn = RefRmsNorm(h[1], w_map["blk.0.ffn_norm.weight"], 1e-5);
+    auto fn = RefRmsNorm(h[1], block_norm("blk.0.ffn_norm.weight"), 1e-5);
     auto gate = MatVecProduct(w_map["blk.0.ffn_gate.weight"], fn, kD, kFfn);
     auto up = MatVecProduct(w_map["blk.0.ffn_up.weight"], fn, kD, kFfn);
     std::vector<float> swiglu(kFfn);
@@ -2907,7 +2932,7 @@ TEST(M35SyntheticFp64ConsistencyTest,
       swiglu[i] = static_cast<float>((g / (1.0 + std::exp(-g))) * static_cast<double>(up[i]));
     }
     auto ffn_out = MatVecProduct(w_map["blk.0.ffn_down.weight"], swiglu, kFfn, kD);
-    auto ffn_post = RefRmsNorm(ffn_out, w_map["blk.0.post_ffw_norm.weight"], 1e-5);
+    auto ffn_post = RefRmsNorm(ffn_out, block_norm("blk.0.post_ffw_norm.weight"), 1e-8);
     for (std::size_t i = 0; i < kD; ++i) h[1][i] += ffn_post[i];
     auto out_norm = RefRmsNorm(h[1], w_map["output_norm.weight"], 1e-5);
     auto logits_ref = MatVecProduct(w_map["output.weight"], out_norm, kD, kVocab);
@@ -2919,8 +2944,8 @@ TEST(M35SyntheticFp64ConsistencyTest,
     }
   };
 
-  CheckMuseRef(gguf_res.logits, /*expect_neox=*/false);
-  CheckMuseRef(hf_res.logits, /*expect_neox=*/true);
+  CheckMuseRef(gguf_res.logits, /*expect_neox=*/false, /*hf=*/false);
+  CheckMuseRef(hf_res.logits, /*expect_neox=*/true, /*hf=*/true);
 
   bool differs = false;
   for (std::size_t i = 0; i < kVocab; ++i) {

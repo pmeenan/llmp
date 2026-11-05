@@ -2924,6 +2924,63 @@ TEST(GgmlLowerTest, D64VectorSelectionKeepsItsPriorityWhileMmaReportsItsRealSupp
   }));
 }
 
+// Head size 128's decode and prefill choice between the vector and the tensor-core kernels follows
+// upstream's (ggml_cuda_get_best_fattn_kernel): the vector kernel for one row over short cells (or
+// at a ratio of 1) on an Ada-or-later device, the grouped tensor-core kernel for a ratio above 4
+// once the cells reach 8,192 and for several rows (F3: Muse Glimmer's 32 heads over 2). The
+// earlier-device rule (`arch < 89` takes the tensor-core kernel) is not built into the GB10-only
+// presets this runs on.
+TEST(GgmlLowerTest, D128AttentionChoosesTheVectorOrTheGroupedKernelAsUpstreamDoes) {
+  using llmp::format::Encoding;
+  using llmp::format::Layout;
+  const auto registry = PlanningRegistry();
+  struct Case {
+    std::uint64_t rows, cells, heads, kv;
+    std::uint32_t arch;
+    bool vec, mma;
+  };
+  const ir::AttnParams params{.scale = .125F, .accumulate = ir::Accumulate::kF32};
+  for (const Case c :
+       {Case{1, 2304, 32, 2, 121, true, false}, Case{1, 8448, 32, 2, 121, false, true},
+        Case{2, 2304, 32, 2, 121, false, true}, Case{1, 2304, 8, 8, 121, true, false},
+        Case{512, 2304, 32, 2, 121, false, true}, Case{1, 2304, 16, 4, 121, true, false}}) {
+    SCOPED_TRACE(std::format("{} rows, {} cells, {} over {} heads, arch {}", c.rows, c.cells,
+                             c.heads, c.kv, c.arch));
+    const std::array operands{ex::OperandFormat{.operand = 0,
+                                                .encoding = Encoding::kF32,
+                                                .layout = Layout::kDense,
+                                                .ne = {128, c.rows, c.heads, 1}},
+                              ex::OperandFormat{.operand = 1,
+                                                .encoding = Encoding::kF16,
+                                                .layout = Layout::kDense,
+                                                .ne = {128, c.cells, c.kv, 1}},
+                              ex::OperandFormat{.operand = 2,
+                                                .encoding = Encoding::kF16,
+                                                .layout = Layout::kDense,
+                                                .ne = {128, c.cells, c.kv, 1}},
+                              ex::OperandFormat{.operand = 3,
+                                                .encoding = Encoding::kF16,
+                                                .layout = Layout::kDense,
+                                                .ne = {c.cells, c.rows, 1, 1}},
+                              ex::OperandFormat{.operand = ex::kOutputOperand,
+                                                .encoding = Encoding::kF32,
+                                                .layout = Layout::kDense,
+                                                .ne = {128, c.heads, c.rows, 1}}};
+    const auto found = ex::Candidates(registry, {.op = ir::Primitive(ir::Op::kAttention),
+                                                 .operands = operands,
+                                                 .rows = c.rows,
+                                                 .k = 128,
+                                                 .n = 128,
+                                                 .arch = c.arch,
+                                                 .params = ir::ToBytes(params)});
+    const auto has = [&](std::string_view name) {
+      return std::ranges::any_of(found, [&](auto at) { return registry.at(at).name == name; });
+    };
+    EXPECT_EQ(has("ggml.flash_attn_ext.vec_common"), c.vec);
+    EXPECT_EQ(has("ggml.flash_attn_ext.mma_common"), c.mma);
+  }
+}
+
 TEST(GgmlLowerTest, CommonAttentionCapabilitiesGateParametersAndOutputEncoding) {
   using llmp::format::Encoding;
   using llmp::format::Layout;

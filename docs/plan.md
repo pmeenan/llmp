@@ -2146,6 +2146,33 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         the orchestrator (2026-11-04); the safetensors artifact's speed
         against vLLM (owed to the carried-perf slice). Open until the
         orchestrator's review lands it.
+      - [ ] Muse Glimmer 30B Q4_K_M (slice F3): imported, served and pinned
+        in `approvals.cc` (context 131,072, 12 slots, prefill chunk 1,024 by
+        its mapping policy), with an unweighted embedding-row norm, the
+        sandwich post-norm epsilon and the query scale as component parameters
+        and a mapping transform, the `muse_glimmer` transformers dialect, an
+        all-or-none `norm.plus_one` fold in the importer, GGML's head-128
+        tensor-core attention grouping 8 query heads of a KV head (common and
+        owner-root paths, selection pinned by tests), and the EXL3 GEMV offered
+        only where upstream plans it at the device's counts
+        ([report](experiments/m35-muse-glimmer-30b/README.md)). Correctness
+        passes its pre-registered llama.cpp bounds (10 of 10); speed at 8K/32K
+        (+10.1%/+9.1% prefill), C1–C12 (C12 −8.4% median, after −13.8%), the
+        greedy rule, the contamination check, memory (1.096×), swap (12/12),
+        131K (150.5 s against 162.8 s) and both templates pass. Rule 11: the
+        ModelOpt NVFP4 passes the hashed bounds file's short gate against vLLM
+        (1 hard mismatch in each geometry, the file's floor of 1; the
+        pre-registration's prose gives 0) with decode −5.4% and **prefill
+        −65.7%**; the ExLlamaV3 4.0 bpw passes its short gate (0 hard) with
+        **prefill −76.7% and decode −20.1%**; both speed gaps are owed to the
+        carried-perf (CP) and F10 slices. **Not done:** the HF dialect does not
+        read the config's `layer_types` (the mapping's `sssg` is asserted
+        against both archived configs by a models test; another schedule would
+        not be refused). The chat route has no `chat_template_kwargs` for the
+        templates' `reasoning_strength`. The heavy-path image confirmation
+        shows bit-identical output and −0.12% `generation_s`, accepted by the
+        orchestrator (the speed tool's default pixel pin is stale on main).
+        Open until the orchestrator's review lands it.
 - [x] **Concurrent requests with continuous batching** (the owner,
       2026-09-29; [compatible cohort group batching, copy-on-fork and starvation-bounded aging](experiments/m35-concurrent-batching-and-fork-scheduler/README.md), [diffusion phase cohort batching](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md), [shared-prefix checkpoint reuse](experiments/m35-shared-prefix-reuse/README.md)). The primary workload includes an agent plus
       subagents, which is several concurrent requests on the same

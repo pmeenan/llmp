@@ -297,6 +297,7 @@ class LoweredRule {
         break;
       case Transform::kNone:
       case Transform::kProduct:
+      case Transform::kQuotientRoot:
         break;
     }
     return Unary(ExprKind::kFinite, x);
@@ -359,11 +360,12 @@ class LoweredRule {
       const Expr* num = Add({.kind = ExprKind::kValue, .name = r.numerator_key});
       const Expr* den = Add({.kind = ExprKind::kValue, .name = r.divisor_key});
       const bool product = r.transform == Transform::kProduct;
-      from_ratio =
-          r.type == ValueType::kInt
-              ? Binary(product ? ExprKind::kProduct : ExprKind::kQuotient, num, den)
-              : Real(Binary(product ? ExprKind::kRealMultiply : ExprKind::kRealDivide, num, den),
-                     product ? Transform::kNone : r.transform);
+      const bool root = r.transform == Transform::kQuotientRoot;
+      from_ratio = r.type == ValueType::kInt
+                       ? Binary(product ? ExprKind::kProduct : ExprKind::kQuotient, num, den)
+                       : Real(Binary(product ? ExprKind::kRealMultiply : ExprKind::kRealDivide, num,
+                                     root ? Unary(ExprKind::kSqrt, den) : den),
+                              product || root ? Transform::kNone : r.transform);
     }
     if (!keyed) {
       value_ = from_ratio;
@@ -429,7 +431,10 @@ std::string RuleWhere(std::string_view where, const ParamRule& r) {
   if (!r.key.empty()) return std::format("{} (from {})", where, r.key);
   if (!r.numerator_key.empty())
     return std::format("{} (from {} {} {})", where, r.numerator_key,
-                       r.transform == Transform::kProduct ? "*" : "/", r.divisor_key);
+                       r.transform == Transform::kProduct        ? "*"
+                       : r.transform == Transform::kQuotientRoot ? "/ sqrt"
+                                                                 : "/",
+                       r.divisor_key);
   return std::string(where);
 }
 
@@ -2285,9 +2290,11 @@ Status ValidateMapping(const Mapping& m) {
     if (static_cast<std::uint8_t>(r.type) > static_cast<std::uint8_t>(ValueType::kInts) ||
         (r.type == ValueType::kInts && (r.key.empty() || r.per_layer)) ||
         static_cast<std::uint8_t>(r.transform) >
-            static_cast<std::uint8_t>(Transform::kDivideTenth) ||
+            static_cast<std::uint8_t>(Transform::kQuotientRoot) ||
         (r.transform != Transform::kNone && r.transform != Transform::kProduct &&
          r.type != ValueType::kReal) ||
+        (r.transform == Transform::kQuotientRoot &&
+         (r.numerator_key.empty() || !r.key.empty() || r.type != ValueType::kReal)) ||
         (r.transform == Transform::kProduct &&
          (r.numerator_key.empty() || (r.type != ValueType::kInt && r.type != ValueType::kReal)))) {
       return Refuse(at, "an unknown type or transform, or a transform of a non-real");

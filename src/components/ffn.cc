@@ -42,6 +42,14 @@ constexpr std::array kParams{
     kNormKind,
     ParamSpec{.name = "placement", .type = ParamType::kName, .choices = kPlacements},
     ParamSpec{.name = "eps", .type = ParamType::kReal, .least = 0.0, .most = 1.0},
+    // The sandwich's post-norm epsilon when it differs from `eps` (Muse
+    // Glimmer's 1e-8); 0: `eps`.
+    ParamSpec{.name = "post_eps",
+              .type = ParamType::kReal,
+              .required = false,
+              .least = 0.0,
+              .most = 1.0,
+              .fallback = 0.0},
     ParamSpec{.name = "activation", .type = ParamType::kName, .choices = kActivations},
     ParamSpec{.name = "hidden", .type = ParamType::kInt, .least = 1, .most = 1 << 20},
     Flag("parallel"),
@@ -64,6 +72,10 @@ bool Parallel(const Instance& in) { return in.params.Flag("parallel"); }
 bool Gated(const Instance& in) { return in.params.Flag("gated"); }
 bool Ungated(const Instance& in) { return in.params.Flag("ungated"); }
 bool LayerNormKind(const Instance& in) { return in.params.Name("norm") == "layer"; }
+float PostEps(const Instance& in) {
+  const double post = in.params.Real("post_eps");
+  return F32(post > 0.0 ? post : in.params.Real("eps"));
+}
 std::uint64_t Hidden(const Instance& in) {
   return static_cast<std::uint64_t>(in.params.Int("hidden"));
 }
@@ -179,7 +191,9 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   if (Bare(f.instance)) return FragmentOut{.stream = down};
   if (parallel) return FragmentOut{.stream = b.Add(down, x)};
   if (!Sandwich(f.instance)) return FragmentOut{.stream = b.Add(down, x)};
-  const ir::TensorId normed_down = layer_norm ? b.LayerNorm(down, eps) : b.RmsNorm(down, eps);
+  const float post_eps = PostEps(f.instance);
+  const ir::TensorId normed_down =
+      layer_norm ? b.LayerNorm(down, post_eps) : b.RmsNorm(down, post_eps);
   return FragmentOut{.stream = b.Add(b.Mul(normed_down, w(kPostNorm)), x)};
 }
 
@@ -276,9 +290,9 @@ std::expected<void, std::string> Reference(RefIO& io) {
   }
   if (Sandwich(in)) {
     if (layer_norm) {
-      LayerRows(down, width, eps, weight(kPostNorm));
+      LayerRows(down, width, PostEps(in), weight(kPostNorm));
     } else {
-      RmsRows(down, width, eps, weight(kPostNorm));
+      RmsRows(down, width, PostEps(in), weight(kPostNorm));
     }
   }
   for (std::size_t i = 0; i < down.size(); ++i) io.stream[i] += down[i];

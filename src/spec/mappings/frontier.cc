@@ -851,8 +851,13 @@ constexpr std::array kMuseGlimmerKeyAliases{
 constexpr std::array kMuseGlimmerParams = {
     FromKey(kStageSlot, "context", "context_length", kInt),
     FromKey(kStreamSlot, "width", "embedding_length", kInt),
+    // The embedding rows are RMS-normed without a weight (llama.cpp's
+    // `embd_norm`, the checkpoint's `embed_norm`) at the block epsilon, and
+    // the sandwich's post-norms run at 1e-8 (`post_norm_eps`), not the block's.
+    FromKey("embedding", "norm_eps", "attention.layer_norm_rms_epsilon", kReal),
     Name("attention", "placement", "sandwich"),
     FromKey("attention", "eps", "attention.layer_norm_rms_epsilon", kReal),
+    Real("attention", "post_eps", 1e-8),
     FromKey("attention", "heads", "attention.head_count", kInt),
     FromKey("attention", "kv_heads", "attention.head_count_kv", kInt),
     FromKey("attention", "key_dim", "attention.key_length", kInt),
@@ -873,6 +878,7 @@ constexpr std::array kMuseGlimmerParams = {
     Real("attention", "rope_scale", 1.0),
     Name("ffn", "placement", "sandwich"),
     FromKey("ffn", "eps", "attention.layer_norm_rms_epsilon", kReal),
+    Real("ffn", "post_eps", 1e-8),
     Name("ffn", "activation", "silu"),
     FromKey("ffn", "hidden", "feed_forward_length", kInt),
     FromKey("final_norm", "eps", "attention.layer_norm_rms_epsilon", kReal),
@@ -889,25 +895,232 @@ constexpr std::array kMuseGlimmerGgufOverrides{
                   .rule = Name("attention", "rotation", "normal")},
 };
 
-constexpr SourceDialect MuseGlimmerDialect(std::string_view container) {
+// The transformers spellings of the checkpoint (a conditional-generation
+// model: the text tower under `model.language_model.`, which the importer reads as `model.`
+// (spec::StripSourceTensorPrefix) beside the nested `text_config`, the head at the top).
+constexpr TensorName kMuseEmbed{names::kTokenEmbd.gguf, "model.embed_tokens.weight"};
+constexpr TensorName kMuseFinalNorm{names::kOutputNorm.gguf, "model.norm.weight"};
+constexpr TensorName kMuseAttnNorm{names::kAttnNorm.gguf,
+                                   "model.layers.{layer}.input_layernorm.weight"};
+constexpr TensorName kMuseAttnQ{names::kAttnQ.gguf, "model.layers.{layer}.self_attn.q_proj.weight"};
+constexpr TensorName kMuseAttnK{names::kAttnK.gguf, "model.layers.{layer}.self_attn.k_proj.weight"};
+constexpr TensorName kMuseAttnV{names::kAttnV.gguf, "model.layers.{layer}.self_attn.v_proj.weight"};
+constexpr TensorName kMuseAttnOutput{names::kAttnOutput.gguf,
+                                     "model.layers.{layer}.self_attn.o_proj.weight"};
+constexpr TensorName kMuseAttnGate{"blk.{layer}.attn_gate.weight",
+                                   "model.layers.{layer}.self_attn.gate_proj.weight"};
+constexpr TensorName kMuseAttnPostNorm{names::kAttnPostNorm.gguf,
+                                       "model.layers.{layer}.post_attention_layernorm.weight"};
+constexpr TensorName kMuseFfnNorm{names::kFfnPreNorm.gguf,
+                                  "model.layers.{layer}.pre_feedforward_layernorm.weight"};
+constexpr TensorName kMuseFfnGate{names::kFfnGate.gguf,
+                                  "model.layers.{layer}.mlp.gate_proj.weight"};
+constexpr TensorName kMuseFfnUp{names::kFfnUp.gguf, "model.layers.{layer}.mlp.up_proj.weight"};
+constexpr TensorName kMuseFfnDown{names::kFfnDown.gguf,
+                                  "model.layers.{layer}.mlp.down_proj.weight"};
+constexpr TensorName kMuseFfnPostNorm{names::kFfnPostNorm.gguf,
+                                      "model.layers.{layer}.post_feedforward_layernorm.weight"};
+
+// The transformers form has no query/key norm tensors (the norms carry no weight).
+constexpr std::array kMuseHfDropQkNorm{
+    TensorEdit{.slot = "attention", .role = "q_norm", .drop = true},
+    TensorEdit{.slot = "attention", .role = "k_norm", .drop = true},
+};
+constexpr auto kMuseHfTensors = Overlay<kMuseGlimmerTensors, kMuseHfDropQkNorm, kNoTensorRules>();
+
+constexpr auto kMuseHfTensorAliases =
+    Aliases(kMuseEmbed, kMuseFinalNorm, names::kOutput, kMuseAttnNorm, kMuseAttnQ, kMuseAttnK,
+            kMuseAttnV, kMuseAttnOutput, kMuseAttnGate, kMuseAttnPostNorm, kMuseFfnNorm,
+            kMuseFfnGate, kMuseFfnUp, kMuseFfnDown, kMuseFfnPostNorm);
+
+// An EXL3 checkpoint: its vectors whole, its matrices as their trellis parts.
+constexpr std::array kMuseTrellisMatrices{
+    TrellisMatrix{kMuseAttnQ, "attention", "q"},
+    TrellisMatrix{kMuseAttnK, "attention", "k"},
+    TrellisMatrix{kMuseAttnV, "attention", "v"},
+    TrellisMatrix{kMuseAttnOutput, "attention", "output"},
+    TrellisMatrix{kMuseAttnGate, "attention", "gate"},
+    TrellisMatrix{kMuseFfnGate, "ffn", "gate"},
+    TrellisMatrix{kMuseFfnUp, "ffn", "up"},
+    TrellisMatrix{kMuseFfnDown, "ffn", "down"},
+    TrellisMatrix{names::kOutput, "output", "weight"},
+};
+constexpr auto kMuseTrellisNames = TrellisNames(kMuseTrellisMatrices);
+constexpr std::array kMuseTrellisVectors = {
+    TensorRule{.pattern = kMuseEmbed.hf, .slot = "embedding", .role = "table"},
+    TensorRule{.pattern = kMuseAttnNorm.hf, .slot = "attention", .role = "norm"},
+    TensorRule{.pattern = kMuseAttnPostNorm.hf, .slot = "attention", .role = "post_norm"},
+    TensorRule{.pattern = kMuseFfnNorm.hf, .slot = "ffn", .role = "norm"},
+    TensorRule{.pattern = kMuseFfnPostNorm.hf, .slot = "ffn", .role = "post_norm"},
+    TensorRule{.pattern = kMuseFinalNorm.hf, .slot = "final_norm", .role = "weight"},
+};
+constexpr auto kMuseTrellisTensors =
+    Concat(kMuseTrellisVectors, TrellisRules(kMuseTrellisMatrices, kMuseTrellisNames));
+constexpr auto kMuseTrellisMarkers = TrellisMarkerAliases(kMuseTrellisNames);
+
+// The checkpoint's config keys (the text tower nested under `text_config`).
+constexpr std::array kMuseGlimmerHfKeyAliases{
+    keys::kLayerCount,
+    keys::kContext,
+    keys::kWidth,
+    keys::kFfnWidth,
+    keys::kRmsEps,
+    keys::kHeads,
+    keys::kKvHeads,
+    keys::kHeadDim,
+    keys::kRopeParametersTheta,
+    keys::kSlidingWindow,
+    keys::kRopeParametersType,
+    KeyAlias{"output_multiplier", "logit_scale"},
+    KeyAlias{"final_logit_softcapping", "final_logit_softcapping"},
+    KeyAlias{"post_norm_eps", "post_norm_eps"},
+    KeyAlias{"qk_scale_factor", "qk_scale_factor"},
+};
+
+// The transformers form: queries are RMS-normed without a weight, then scaled
+// by `qk_scale_factor` (which, rotation being linear, folds into the score
+// scale: qk_scale_factor / sqrt(head_dim)); the keys are normed alone. The
+// block norms are stored as w and applied as 1 + w (the components'
+// zero-centered flag, the weights as the checkpoint has them: the
+// norm.plus_one fold covers every norm role of a stage, and this model's final
+// norm, `MuseGlimmerRMSNorm`, is not zero-centered); the final norm is not.
+constexpr std::array kMuseGlimmerHfOverrides{
+    ParamOverride{.slot = "attention",
+                  .param = "qk_norm",
+                  .key = std::string_view{},
+                  .rule = Flag("attention", "qk_norm", false)},
+    ParamOverride{.slot = "attention",
+                  .param = "scale",
+                  .rule = ParamRule{.slot = "attention",
+                                    .param = "scale",
+                                    .numerator_key = "qk_scale_factor",
+                                    .divisor_key = "attention.key_length",
+                                    .type = kReal,
+                                    .transform = Transform::kQuotientRoot}},
+};
+constexpr std::array kMuseGlimmerHfParams = {
+    Flag("attention", "qk_norm_unweighted", true),
+    ZeroCenteredNorm("attention"),
+    ZeroCenteredNorm("ffn"),
+    FromKey("attention", "post_eps", "post_norm_eps", kReal, Transform::kNone, {}, true),
+    FromKey("ffn", "post_eps", "post_norm_eps", kReal, Transform::kNone, {}, true),
+    // The checkpoint's own statements this mapping implements or the importer must refuse.
+    Require("model_type", "muse_glimmer_text", false),
+    Require("hidden_activation", "silu", false),
+    Require("rope.scaling.type", "default", true),
+    ParamRule{.key = "attention_bias",
+              .type = ValueType::kBool,
+              .value = {.flag = false},
+              .optional = true},
+};
+// The text-only import's account of the other keys (the vision tower, its adapter and projector,
+// the nested text config's provenance). The per-layer lists are the schedule the mapping states
+// ("sssg": three sliding RoPE layers, one global NoPE one). The dialect does not read them
+// (a `layer_type_key` on a dialect with a key prefix fails the table check on its key alias,
+// F3 review S4); models test MuseGlimmerHfModelsTest holds both archived checkpoints'
+// `layer_types` and `layer_rope_theta` (0 on the global layers) to the schedule built.
+constexpr auto kMuseGlimmerHfAuxiliary = Concat(
+    kNativeAuxiliary,
+    std::array{
+        AuxiliaryNamespace{"image_token_id",
+                           "vision placeholder token outside this text-only import"},
+        AuxiliaryNamespace{"video_token_id",
+                           "vision placeholder token outside this text-only import"},
+        AuxiliaryNamespace{"out_hidden_size", "vision adapter width outside this text-only import"},
+        AuxiliaryNamespace{"projector_hidden_act",
+                           "vision projector outside this text-only import"},
+        AuxiliaryNamespace{"projector_hidden_size",
+                           "vision projector outside this text-only import"},
+        AuxiliaryNamespace{"text_config.attention_dropout", "training dropout configuration"},
+        AuxiliaryNamespace{"text_config.bos_token_id", "tokenizer bos token id"},
+        AuxiliaryNamespace{"text_config.dtype", "checkpoint nominal dtype"},
+        AuxiliaryNamespace{"text_config.initializer_range", "weight initializer scale"},
+        AuxiliaryNamespace{"text_config.use_cache", "transformers generation cache default"},
+        AuxiliaryNamespace{"text_config.pad_token_id", "tokenizer padding token id"},
+        AuxiliaryNamespace{"text_config.layer_types",
+                           "per-layer attention types: the mapping's sliding/global schedule"},
+        AuxiliaryNamespace{
+            "text_config.layer_rope_theta",
+            "per-layer rotary base, 0 on the global NoPE layers: the mapping's schedule"},
+    });
+constexpr std::array<std::string_view, 3> kMuseGlimmerHfIgnoredPrefixes{
+    "model.vision_tower.", "model.vision_adapter.", "model.vision_projection."};
+// Static FP8 activation scales the engine does not apply (the ModelOpt
+// projections run W8A16, as F2's Ornith FP8 projections do).
+constexpr std::array<std::string_view, 9> kMuseGlimmerHfIgnored{
+    "model.layers.{layer}.self_attn.q_proj.input_scale",
+    "model.layers.{layer}.self_attn.k_proj.input_scale",
+    "model.layers.{layer}.self_attn.v_proj.input_scale",
+    "model.layers.{layer}.self_attn.o_proj.input_scale",
+    "model.layers.{layer}.self_attn.gate_proj.input_scale",
+    "model.layers.{layer}.mlp.gate_proj.input_scale",
+    "model.layers.{layer}.mlp.up_proj.input_scale",
+    "model.layers.{layer}.mlp.down_proj.input_scale",
+    "lm_head.input_scale"};
+constexpr std::array kMuseGlimmerHfPresence{
+    TensorPresenceRequirement{.flag = "text_config.tie_word_embeddings",
+                              .tensor = names::kOutput.gguf},
+    TensorPresenceRequirement{.flag = "tie_word_embeddings", .tensor = names::kOutput.gguf}};
+// An untied EXL3 head's codes are present.
+constexpr std::array kMuseGlimmerTrellisPresence{TensorPresenceRequirement{
+    .flag = "text_config.tie_word_embeddings",
+    .tensor = TrellisPartName(kMuseTrellisNames, kMuseTrellisMatrices.size() - 1, 0)}};
+
+constexpr SourceDialect MuseGlimmerDialect(std::string_view container,
+                                           std::string_view architecture = "muse-glimmer") {
+  if (container == "gguf") {
+    return SourceDialect{
+        .architecture = "muse-glimmer",
+        .container = container,
+        .source_architectures = kMuseGlimmerSourceArchitectures,
+        .overrides = kMuseGlimmerGgufOverrides,
+        .tensor_aliases = kMuseGlimmerTensorAliases,
+        .key_aliases = kMuseGlimmerKeyAliases,
+        .auxiliary = kNativeAuxiliary,
+        .ignored_tensor_prefixes = kMuseGlimmerIgnoredPrefixes,
+    };
+  }
+  const bool trellis = container == "exl3";
   return SourceDialect{
-      .architecture = "muse-glimmer",
+      .architecture = architecture,  // "muse_glimmer": the config's model_type
       .container = container,
-      .source_architectures = kMuseGlimmerSourceArchitectures,
-      .overrides = container == "gguf" ? std::span<const ParamOverride>(kMuseGlimmerGgufOverrides)
-                                       : std::span<const ParamOverride>{},
-      .tensor_aliases = kMuseGlimmerTensorAliases,
-      .key_aliases = kMuseGlimmerKeyAliases,
-      .auxiliary = kNativeAuxiliary,
-      .ignored_tensor_prefixes = kMuseGlimmerIgnoredPrefixes,
+      .key_prefix = "text_config",
+      .source_key_prefix = "text_config.",
+      .overrides = kMuseGlimmerHfOverrides,
+      .params = kMuseGlimmerHfParams,
+      .tensors = trellis ? std::span<const TensorRule>(kMuseTrellisTensors)
+                         : std::span<const TensorRule>(kMuseHfTensors),
+      .tensor_aliases = trellis ? std::span<const TensorAlias>(kMuseTrellisMarkers)
+                                : std::span<const TensorAlias>(kMuseHfTensorAliases),
+      .key_aliases = kMuseGlimmerHfKeyAliases,
+      .auxiliary = kMuseGlimmerHfAuxiliary,
+      .ignored_tensors = kMuseGlimmerHfIgnored,
+      .ignored_tensor_prefixes = kMuseGlimmerHfIgnoredPrefixes,
+      .tensor_presence =
+          trellis ? std::span<const TensorPresenceRequirement>(kMuseGlimmerTrellisPresence)
+                  : std::span<const TensorPresenceRequirement>(kMuseGlimmerHfPresence),
   };
 }
+
+// The containers with an archived checkpoint and a checked dialect (no MLX conversion of Muse is
+// archived, and its norm convention is unverified).
+constexpr std::array<std::string_view, 3> kMuseContainers{"gguf", "safetensors", "exl3"};
+
+// Muse Glimmer's dense policy at the prompt chunk it was measured at (F3): 1,024 rows
+// are both faster than the benchmark's 4,096 (8K prefill +10.8% against llama.cpp) and
+// hold the workspace to 0.42 GiB (shared-mode memory 1.072x), where 4,096 is 1.131x.
+constexpr std::array kMusePolicies = {
+    PolicyRule{.text = "max_decode_rows 16\nvector_rows 16\n",
+               .prompts_alone = true,
+               .prefill_chunk = 1024},
+};
 
 constexpr std::array kMuseGlimmerDialects{
     MuseGlimmerDialect("gguf"),
     MuseGlimmerDialect("safetensors"),
+    MuseGlimmerDialect("safetensors", "muse_glimmer"),
     MuseGlimmerDialect("exl3"),
-    MuseGlimmerDialect("mlx"),
+    MuseGlimmerDialect("exl3", "muse_glimmer"),
 };
 
 }  // namespace
@@ -1002,8 +1215,8 @@ const Mapping& MuseGlimmerMapping() {
       .slots = kMuseGlimmerSlots,
       .tensors = kMuseGlimmerTensors,
       .params = kMuseGlimmerParams,
-      .policies = kDensePolicies,
-      .containers = kFrontierContainers,
+      .policies = kMusePolicies,
+      .containers = kMuseContainers,
       .tensor_aliases = kMuseGlimmerTensorAliases,
       .key_aliases = kMuseGlimmerKeyAliases,
       .auxiliary = kNativeAuxiliary,

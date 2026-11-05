@@ -162,6 +162,12 @@ std::expected<std::vector<AppliedParameterFold>, Error> FoldDerivedParameters(
       const components::DerivedValue& derived = def->roles[*role].derived;
       const bool derives = !derived.fold.empty() && FlagSet(ref, derived.flag);
       bound.emplace_back(w.tensor, derives ? derived.fold : std::string_view{});
+      if (!derived.fold.empty() && !derives) {
+        // A role that could derive the fold but whose flag is off (a model whose block norms
+        // are zero-centered and whose final norm is not): the stage's fold would clear every
+        // governing flag at once, so the fold is not applied and the flags stay run-time.
+        folds[derived.fold].whole = false;
+      }
       if (!derives) continue;
       if (!ScalarOf(derived.fold)) return Bad("a derived role's fold has no importer transform");
       Governed& g = folds[derived.fold];

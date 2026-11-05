@@ -41,7 +41,9 @@ def config(args, out: pathlib.Path, slots: int, context: int, chunk: int) -> pat
             f'data_dir = "{out / "data"}"\ninstalled = "{args.store}"\n'
             f'[client]\nbind = ["loopback"]\nport = {PORT}\n'
             f'[models.{args.alias}]\nartifact = "{args.artifact}"\ncontext = {context}\n'
-            f'prefill_chunk = {chunk}\nmax_slots = {slots}\nkv_cache_encoding = "f16"\n'
+            # chunk 0: the model's own default (a recipe's qualified chunk, F3), not a setting
+            + (f"prefill_chunk = {chunk}\n" if chunk else "")
+            + f'max_slots = {slots}\nkv_cache_encoding = "f16"\n'
             # Extra tables (a diagnostic run's `[memory] mode`), recorded in launch.json.
             + os.environ.get("F1_EXTRA_TOML", "").replace("\\n", "\n"))
     path = out / "llmp.toml"

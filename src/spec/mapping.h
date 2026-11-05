@@ -171,6 +171,9 @@ enum class Transform : std::uint8_t {
   kFloat32,
   kProduct,
   kDivideTenth,
+  // A ratio's real quotient of the numerator key by the square root of the
+  // divisor key (Muse Glimmer's query scale: qk_scale_factor / sqrt(head_dim)).
+  kQuotientRoot,
 };
 
 // A rule's constant (when it has no key) or a requirement's value.

@@ -171,6 +171,7 @@ are recorded separately as they complete.
 | [Qwen3.8-27B GGUF](#qwen38-27b-gguf-q4_k_m) Q4_K_M | target | Served (M3.5, on the shared engine): context 262,144, 12 slots | resident-correct against llama.cpp v0.6.0 on the same GGUF (v1 depth bound failed: 2 hard mismatches, bound 0; passes the v2 bounds from the reference's self-variance); exact across swap paging |
 | [Qwen3.8-27B MTP](#qwen38-27b-mtp-drafter-q4_0) Q4_0 | drafter | Served (M3.5, on the shared engine), with its Q4_K_M target; speculation is the pair's default | draft logits within llama.cpp v0.6.0's own variance (D-gate passes); greedy equal or near-tie; decode 1.96× plain at C1; Q8_0 and BF16 siblings import and pass the short draft-logit gate (not approved) |
 | [gpt-oss-120b GGUF](#gpt-oss-120b-gguf-mxfp4) MXFP4 | target | Served (M3.5, on the shared engine): context 131,072, 12 slots; harmony through the template interpreter, `analysis` as `reasoning_content` | passes its pre-registered bounds against llama.cpp v0.6.0 (loose, and within native's chunk-size noise); the same weights (safetensors) pass the gate against an exact FP32 forward through transformers' modules (short −0.48%, depth +0.56% PPL), where vLLM is −4.4% to −4.8%; unrounded YaRN confirmed by vLLM rounded; prefill +78–81% and 131K 89 s against llama-server's 145 s, decode −1.7%/−6.8%; C2–C8 within 10% by medians; C12 decode −11.5% and its greedy rule failed (accepted by the orchestrator, 2026-11-04); exact across swap paging; the safetensors artifact's correctness is qualified and its speed owed (prefill ~−60% against vLLM) |
+| [Muse Glimmer 30B GGUF](#muse-glimmer-30b-gguf-q4_k_m) Q4_K_M | target | Served (M3.5, on the shared engine): context 131,072, 12 slots, prefill chunk 1,024; the checkpoint's and the GGUF's chat templates through the interpreter | passes its pre-registered bounds against llama.cpp v0.6.0 in all 10 comparisons (five reference geometries, short and depth); 8K/32K prefill +10.1%/+9.1% and decode +2.7%/+3.6%; C1–C12 medians +1.6%, +0.4%, −1.2%, −1.1%, −8.4%, greedy rule 0 breaks; memory 1.096×; 131K in 150.5 s against 162.8 s; swap 12/12 exact; NVFP4 (ModelOpt) and EXL3 (4.0 bpw) import and pass their short gates against vLLM (on the bound file's floor of 1 hard mismatch, the prose rule gives 0) and ExLlamaV3, with 8K prefill −65.7% and −76.7% (EXL3 decode −20.1%) recorded as failures |
 | [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (9B, 27B, 35B-A3B, Ornith-1.5-27B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, safetensors, MLX affine, and EXL3 | import-only (hybrid linear attention schedule `lllf`, 3D expert tensors) |
 | [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, NVFP4, MLX 4-bit, and EXL3 | import-only (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
 | [Kimi Linear, GLM-4.7/5.1 & Mistral Small 4](#kimi-linear-glm-47-and-mistral-small-4) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF and EXL3 | import-only (KDA delta rule, split `k_b`/`v_b` MLA, top-k routed MoE) |
@@ -1708,13 +1709,55 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   against the exact forward. **Speed owed:** prefill 58–62% and decode
   11–13% slower than vLLM, its MXFP4 experts on the decode kernels.
 
+## Muse Glimmer 30B GGUF Q4_K_M
+
+- **Architecture:** `muse-glimmer` (`spec/mappings/frontier.cc`): 52 dense layers
+  in the `sssg` schedule (39 sliding-window layers of 2,048 cells with RoPE
+  and 13 global layers without positions), 32 query heads over 2 KV heads at
+  head size 128 with a separate attention output gate, sandwich norms (post-norm
+  epsilon 1e-8 against 1e-5), an unweighted RMS norm of each embedding row,
+  logit scale 0.1961 and softcap 20, 202,048-token vocabulary.
+- **Checkpoint:** `meta-models/Muse-Glimmer-30B-GGUF@70bf1b61`,
+  `Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf` (16,756,683,904 bytes, SHA-256
+  `4cc57c0f51040a226e5a72cc47b7613f7772950e460a665f7083de89f183f60e`).
+- **Artifact:** v1 `322a1546bc814479d2bc870773964c2b773c0154f27ce1c6cbac152be8bc94c5`
+  by `llmp import`, pinned in `runtime/approvals.cc`
+  (`muse-glimmer-30b-q4_k_m`: context 131,072, 12 slots).
+- **Chat templates:** the checkpoint's (`114f55eb…`) and the GGUF's
+  (`cfc67e5f…`) both through the interpreter, each equal to transformers on 21
+  cases; they differ from each other on a system prompt that already carries a
+  reasoning directive. Their `reasoning_strength` variable cannot be set (the chat
+  route has no `chat_template_kwargs`).
+- **Evidence ([report](experiments/m35-muse-glimmer-30b/README.md)):**
+  teacher-forced scores against llama.cpp pass bounds pre-registered from its
+  own five-geometry spread (short hard ≤ 9, mean ≤ 0.070; depth hard ≤ 18,
+  mean ≤ 0.074; PPL ≤ 2%) in all 10 comparisons (largest depth hard count 6,
+  mean 0.057). Speed against llama-server (medians of five, Muse's default
+  chunk of 1,024): 8K prefill +10.1% and decode +2.7%, 32K +9.1% and +3.6%;
+  C1 +1.6%, C2 +0.4%, C4 −1.2%, C8 −1.1%, C12 −8.4% (−13.8% before the D128
+  head-group tile reached the owner roots; −6.0% to −6.2% in two earlier
+  medians); greedy rule: no breaks; contamination clean; shared-mode memory
+  1.096× (1.175× at the old 4,096-row chunk); 131K in 150.5 s against 162.8 s;
+  swap exact.
+- **Other quants (rule 11):** ModelOpt NVFP4
+  (`nvidia/Muse-Glimmer-30B-NVFP4@47818374`; artifact `2eae57bb…`, not approved)
+  passes its short gate against vLLM's own spread (1 hard mismatch in three
+  geometries, the bound file's floor of 1; the prose rule gives 0) and decodes within 5.4% at 8K, **prefill −65.7%
+  (failed; its 386 projections run the decode-matrix kernels at 4,096 rows)**; the ExLlamaV3 4.0 bpw checkpoint
+  (`turboderp/Muse-Glimmer-30B-exl3@cbe266d6`; artifact `8188cca2…`, not approved)
+  passes its short gate against ExLlamaV3 (0 hard, mean |ΔNLL| 0.0067) with
+  **prefill −76.7% and decode −20.1% at 8K (failed)**. Both import after the
+  importer's all-or-none norm fold and (EXL3) the GEMV selection fix.
+  The transformers dialect carries zero-centred block norms and an ordinary
+  final norm, so those norms run as `1 + w` at run time.
+
 ## Frontier Architectures (GPT-OSS, MiMo-2, Llama 4 Scout, Muse Glimmer)
 
 - **Architectures:** `gpt_oss` (20B/120B MXFP4), `mimo2` (MiMo-V2.6-Flash), `llama4`
   (Llama 4 Scout 17B-16E), `muse_glimmer` (Muse Glimmer 30B), `qwen3next` (80B-A3B),
   `lfm2` (24B-A2B), `minimax_m2` (MiniMax-M2.7), and `cohere2` (Tiny-Aya).
 - **Checkpoints:** Pinned GGUF, MXFP4, safetensors, and EXL3 fixtures on `/mnt/llm` (`turboderp/gpt-oss-120b-exl3` is reader-qualified via `ReadCheckpoint` only and refused at `Normalize` because its `2880` residual width is 128-padded to `2944` in EXL3 trellis tiles while dense norms/embeddings/router remain `2880`).
-- **Status (`Spec & Importer Only`):** Tested across synthesis, layout, step graphs, and checkpoint headers;
+- **Status (`Spec & Importer Only`, except gpt-oss-120b and Muse Glimmer 30B, which are served: see their sections above):** Tested across synthesis, layout, step graphs, and checkpoint headers;
   real-weight reference output comparisons remain open
   ([frontier report](experiments/m35-gpt-oss-mimo-scout-muse-mappings/README.md),
   [format qualification report](experiments/m35-kernels-and-format-matrix-qualification/README.md)).

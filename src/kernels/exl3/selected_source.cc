@@ -11,6 +11,7 @@
 #include <expected>
 #include <format>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -656,6 +657,55 @@ std::expected<RoutedParts, Failure> RoutedPhysicalParts(const SelectedOperand& o
   }
   return out;
 }
+// Upstream's GEMV plan for a product on a device whose co-resident block counts are `capacity`
+// (exl3_gemv_cfg and exl3_gemv_try_launch; none where it keeps the GEMM kernel).
+std::optional<GemvPlan> GemvPlanAt(const GemvCapacity& capacity, format::Codebook codebook,
+                                   int rows, int k, int n, int bits, Output output) {
+  const auto rate = std::ranges::find(kGemvVariants, Variant{bits, codebook});
+  if (rows < 1 || rows > 8 || rate == kGemvVariants.end()) return {};
+  const auto& counts = capacity.blocks[static_cast<std::size_t>(rate - kGemvVariants.begin())]
+                                      [output == Output::kF32 ? 1 : 0][rows == 1 ? 0 : 1];
+  return UpstreamGemvPlan(
+      UpstreamCcClass(static_cast<int>(capacity.arch / 10), static_cast<int>(capacity.arch % 10)),
+      rows, k, n, bits, UpstreamCodebook(codebook), counts[0], counts[1]);
+}
+
+// The generic source offers its GEMV exactly where GemvPlanAt plans one with the device's real
+// counts, so a shape upstream keeps on the GEMM kernel (Muse's down projection, k 19,968 and
+// n 6,656) goes to the GEMM instead of reaching a lowering with no plan. A capability's
+// predicate is a plain function, so the counts of each generic source's device are registered
+// here (one per architecture) and the broad predicate is the one the registry's declaration
+// carried.
+struct GenericGemvDevices {
+  std::mutex mutex;
+  std::vector<GemvCapacity> capacities;
+  bool (*broad)(const execution::CapabilityQuery&) = nullptr;
+};
+GenericGemvDevices& GenericGemv() {
+  static GenericGemvDevices devices;
+  return devices;
+}
+bool AcceptsGemvAtDeviceOccupancy(const execution::CapabilityQuery& q) {
+  auto& devices = GenericGemv();
+  const std::lock_guard lock(devices.mutex);
+  if (devices.broad == nullptr || !devices.broad(q)) return false;
+  const execution::OperandFormat* weight = nullptr;
+  const execution::OperandFormat* output = nullptr;
+  for (const auto& operand : q.operands) {
+    if (operand.operand == 0) weight = &operand;
+    if (operand.operand == execution::kOutputOperand) output = &operand;
+  }
+  if (weight == nullptr || output == nullptr) return false;
+  for (const auto& capacity : devices.capacities) {
+    if (capacity.arch != q.arch) continue;
+    return GemvPlanAt(capacity, weight->params.codebook, static_cast<int>(q.rows),
+                      static_cast<int>(q.k), static_cast<int>(q.n), weight->params.k_bits,
+                      output->encoding == format::Encoding::kF32 ? Output::kF32 : Output::kF16)
+        .has_value();
+  }
+  return false;
+}
+
 class Source final : public kernels::SelectedSource {
  public:
   Source(FrozenCache cache, std::optional<GemvCapacity> capacity,
@@ -773,6 +823,19 @@ class Source final : public kernels::SelectedSource {
           if (declaration.name.ends_with(".linear.gemm") ||
               declaration.name.ends_with(".linear.gemv")) {
             declaration.capability->needs_tuning = false;
+          }
+          if (declaration.name.ends_with(".linear.gemv") && capacity_) {
+            // No pinned shapes here: offer the GEMV only where upstream's heuristic plans
+            // it with the device's real counts, else the GEMM kernel takes the product.
+            auto& devices = GenericGemv();
+            const std::lock_guard lock(devices.mutex);
+            if (devices.broad == nullptr) devices.broad = declaration.capability->accepts;
+            if (!std::ranges::contains(devices.capacities, *capacity_))
+              devices.capacities.push_back(*capacity_);
+            declaration.capability->accepts = &AcceptsGemvAtDeviceOccupancy;
+            declaration.variant +=
+                "; only the shapes upstream's heuristic plans at the device's "
+                "co-resident block counts";
           }
           if (declaration.name.ends_with(".linear.gemm") ||
               declaration.name.ends_with(".multi_linear.mgemm")) {
@@ -906,13 +969,8 @@ class Source final : public kernels::SelectedSource {
   }
   std::optional<GemvPlan> Gemv(format::Codebook codebook, int rows, int k, int n, int bits,
                                Output output) const {
-    const auto rate = std::ranges::find(kGemvVariants, Variant{bits, codebook});
-    if (!capacity_ || rows < 1 || rows > 8 || rate == kGemvVariants.end()) return {};
-    const auto& counts = capacity_->blocks[static_cast<std::size_t>(rate - kGemvVariants.begin())]
-                                          [output == Output::kF32 ? 1 : 0][rows == 1 ? 0 : 1];
-    return UpstreamGemvPlan(UpstreamCcClass(static_cast<int>(capacity_->arch / 10),
-                                            static_cast<int>(capacity_->arch % 10)),
-                            rows, k, n, bits, UpstreamCodebook(codebook), counts[0], counts[1]);
+    if (!capacity_) return {};
+    return GemvPlanAt(*capacity_, codebook, rows, k, n, bits, output);
   }
   std::uint64_t persistent_bytes() const override { return kPersistent; }
   std::optional<base::Sha256Digest> ExecutionIdentity() const override { return identity_; }

@@ -140,6 +140,15 @@ constexpr std::array kOrnithGgufSources{
                   21713463040ULL},
 };
 
+// meta-models/Muse-Glimmer-30B-GGUF@70bf1b61ac09f91b24d39038091b41c582bc5d7a
+// (F3, docs/experiments/m35-muse-glimmer-30b): Meta's `muse-glimmer` conversion;
+// the converter folds the norms' +1 and the query scale into the weights.
+constexpr std::array kMuseGlimmerGgufSources{
+    SourceReceipt{"Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
+                  "4cc57c0f51040a226e5a72cc47b7613f7772950e460a665f7083de89f183f60e",
+                  16756683904ULL},
+};
+
 // ggml-org/gpt-oss-120b-GGUF@238abdd290bb874b90a5da1b4549881b7d05c091 (F4,
 // docs/experiments/m35-gpt-oss-120b): MXFP4 experts, Q8_0 attention and
 // head, F32 norms, biases, router and sinks; no folds.
@@ -636,6 +645,18 @@ constexpr std::array kApprovals{
              .tensors = 687,
              .inventory = "4955ff3fcceef564c7f1c0418240c2d3f59175277bfffbbed50bccb0e6ee4012",
              .spec = "67fa053cb264bbdabf2a73c4bab2b5a97855106f757ca716d19bd631667f4a78",
+             .max_context = 131072,
+             .max_slots = 12},
+    // Muse Glimmer 30B Q4_K_M (F3, docs/experiments/m35-muse-glimmer-30b/README.md):
+    // the trained context and twelve owners.
+    Approval{.name = "muse-glimmer-30b-q4_k_m",
+             .label = "Muse Glimmer 30B GGUF",
+             .architecture = "muse-glimmer",
+             .container = "gguf",
+             .sources = kMuseGlimmerGgufSources,
+             .tensors = 731,
+             .inventory = "afb25698f15cf33d54ec0f49fdbb184882fa7fba1749e9f9098beb7b58cb3711",
+             .spec = "93ebbd1d7f0b329800dab020d6439cc799b09b7f7750924a6689602fce441b60",
              .max_context = 131072,
              .max_slots = 12},
     // Three shards, UD-IQ3_XXS. The writer verified their whole streams while
