@@ -166,7 +166,10 @@ Status Llm::Setup() {
   if (settings_.speculation.value && !drafters) {
     return Error(std::format("model {}: speculation is on but its parts have no drafter", name_));
   }
-  const bool speculate = drafters && settings_.speculation.value;
+  // No drafter: history copies alone may speculate (history_rows).
+  history_only_ = parts->mode.kind == en::DecodingMode::Kind::kSpeculative &&
+                  parts->mode.drafters.empty() && parts->mode.history_depth != 0;
+  const bool speculate = (drafters && settings_.speculation.value) || history_only_;
   min_draft_confidence_ =
       std::clamp(static_cast<float>(settings_.min_draft_confidence.value), 0.0f, 1.0f);
   context_margin_ = 0;
@@ -209,6 +212,7 @@ Status Llm::Setup() {
   // A plain step's policy reads back the head rows of refused device choices.
   auto plain_policy = Policy();
   plain_policy.propose = {};
+  plain_policy.history_propose = {};
   plain_policy.judge = {};
   plain_policy.admit = {};
   plain_policy.depth = {};
@@ -224,6 +228,7 @@ Status Llm::Setup() {
     speculative_.emplace(std::move(*speculative));
   }
   speculate_ = speculate;
+  drafted_ = drafters && settings_.speculation.value;
   return PrepareBranches(
       slots_, branch_depth_ ? branch_depth_ : std::clamp<std::uint32_t>(verify_rows_ - 1, 1, 7));
 }
@@ -422,8 +427,9 @@ bool Llm::CompatiblePrefill(std::uint32_t past, std::uint32_t rows, std::uint32_
          composer_->CanJoinPrefill(past, rows, want_head, peer_past, peer_rows, peer_want_head);
 }
 
-std::uint32_t Llm::StepTokenBoundFor(const Branch& /*branch*/, std::uint32_t left) const {
-  return std::min(left, speculate_ ? verify_rows_ : 1U);
+std::uint32_t Llm::StepTokenBoundFor(const Branch& /*branch*/, std::uint32_t left,
+                                     bool speculative) const {
+  return std::min(left, speculative ? verify_rows_ : 1U);
 }
 
 // ------------------------------------------------------------- D-105
@@ -503,31 +509,44 @@ std::expected<std::span<const float>, std::string> Llm::LogitsRow(
 
 // ------------------------------------------------------------- decoding
 
-std::vector<execution::DraftProposal> Llm::ProposeDraftsWithHistory(
-    const Branch& branch, std::span<const execution::DraftProposal> learned,
-    std::size_t max_budget) const {
-  if (learned.size() >= max_budget) {
-    return std::vector<execution::DraftProposal>(
-        learned.begin(), learned.begin() + static_cast<std::ptrdiff_t>(max_budget));
+// A drafterless model's proposals: the tokens that followed the latest earlier
+// occurrence of the unit's last (up to eight, at least four) tokens, taken from
+// the engine's history through the anchor, so generated tokens are matched too.
+std::vector<std::int32_t> Llm::HistoryProposals(std::span<const std::int32_t> history,
+                                                std::uint32_t want) const {
+  std::vector<std::int32_t> tokens;
+  const std::size_t tail = std::min(history.size(), execution::kDefaultHistoryWindow + 16);
+  const auto copied = execution::ProposeHistoryCopyDrafts(
+      history.last(tail), want, execution::kDefaultHistoryWindow, 8, kHistoryMinNgram);
+  for (const auto& p : copied) {
+    if (p.token < 0 || std::cmp_greater_equal(p.token, logit_width_)) break;
+    tokens.push_back(p.token);
   }
-  const auto base_history = branch.history();
-  if (learned.empty()) {
-    const auto history_copy = execution::ProposeHistoryCopyDrafts(base_history, max_budget);
-    return execution::MergeDraftProposals(learned, history_copy, max_budget);
-  }
-  std::vector<std::int32_t> extended;
-  extended.reserve(base_history.size() + learned.size());
-  extended.insert(extended.end(), base_history.begin(), base_history.end());
-  for (const auto& p : learned) {
-    extended.push_back(p.token);
-  }
-  const auto history_copy =
-      execution::ProposeHistoryCopyDrafts(extended, max_budget - learned.size());
-  return execution::MergeDraftProposals(learned, history_copy, max_budget);
+  return tokens;
+}
+
+// Whether a unit with this history speculates: always with a drafter; without
+// one, when its history proposes something (greedy requests only, since a
+// proposal is a point mass the sampled verdict has no distribution for).
+bool Llm::SpeculatesFrom(std::span<const std::int32_t> history, const Branch& branch) const {
+  if (!speculate_) return false;
+  if (!history_only_) return true;
+  // A forced span (a tool call's certain tokens) runs plain whatever its history
+  // says, so it neither needs nor asks a wave to verify (the wave splits it off).
+  if (branch.tool_sampling_ != nullptr && !branch.tool_sampling_->certain().empty()) return false;
+  return !sampling(branch) && !HistoryProposals(history, 1).empty();
 }
 
 en::DecodingPolicy Llm::Policy() {
   en::DecodingPolicy policy;
+  if (history_only_) {
+    policy.history_propose = [this](std::uint32_t slot, std::span<const std::int32_t> history,
+                                    std::uint32_t want) -> std::vector<std::int32_t> {
+      const auto branch = this->branch(slot);
+      if (!branch || sampling(**branch) || anchor_only_[slot]) return {};
+      return HistoryProposals(history, want);
+    };
+  }
   // A drafter's proposal a row: its head's most likely token (or sampled draft
   // under stochastic sampling).
   // (A drafter that returns its next features has them after its logits.)
@@ -571,31 +590,6 @@ en::DecodingPolicy Llm::Policy() {
         slot_confs.insert(slot_confs.end(), readback_confs->begin(), readback_confs->end());
       }
       auto& slot_proposals = draft_proposals_.at(slot);
-      if (history_copy_fallback_ && b && tokens.size() < want) {
-        const std::size_t prior_count = slot_proposals.size();
-        std::vector<execution::DraftProposal> learned;
-        learned.reserve(prior_count + tokens.size());
-        for (const auto& prev : slot_proposals) {
-          learned.push_back(
-              execution::DraftProposal{.token = prev.token,
-                                       .source = execution::ProposalSource::kLearnedDrafter,
-                                       .confidence = 1.0f});
-        }
-        for (const auto tok : tokens) {
-          learned.push_back(
-              execution::DraftProposal{.token = tok,
-                                       .source = execution::ProposalSource::kLearnedDrafter,
-                                       .confidence = 1.0f});
-        }
-        const auto merged = ProposeDraftsWithHistory(**b, learned, prior_count + want);
-        tokens.clear();
-        tokens.reserve(merged.size() > prior_count ? merged.size() - prior_count : 0);
-        for (std::size_t k = prior_count; k < merged.size(); ++k) {
-          if (merged[k].token >= 0 && std::cmp_less(merged[k].token, logit_width_)) {
-            tokens.push_back(merged[k].token);
-          }
-        }
-      }
       if (slot_proposals.empty() && b) {
         (*b)->draft_logits_scratch_.clear();
       }
@@ -745,29 +739,6 @@ en::DecodingPolicy Llm::Policy() {
       }
     }
     rollback_guard.committed = true;
-    if (history_copy_fallback_ && b && proposed.size() < want) {
-      const std::size_t prior_count =
-          slot_proposals.size() >= proposed.size() ? slot_proposals.size() - proposed.size() : 0;
-      std::vector<execution::DraftProposal> learned;
-      learned.reserve(slot_proposals.size());
-      for (const auto& prev : slot_proposals) {
-        learned.push_back(
-            execution::DraftProposal{.token = prev.token,
-                                     .source = execution::ProposalSource::kLearnedDrafter,
-                                     .confidence = 1.0f});
-      }
-      const auto merged = ProposeDraftsWithHistory(**b, learned, prior_count + want);
-      for (std::size_t k = slot_proposals.size(); k < merged.size(); ++k) {
-        if (merged[k].token >= 0 && std::cmp_less(merged[k].token, logit_width_)) {
-          proposed.push_back(merged[k].token);
-          slot_proposals.push_back(DraftProposalMeta{.kind = DraftProposalKind::kPointMass,
-                                                     .token = merged[k].token,
-                                                     .position = base_pos + slot_proposals.size(),
-                                                     .logits_offset = 0,
-                                                     .logits_size = 0});
-        }
-      }
-    }
     return proposed;
   };
   // The wave's admission of its drafts (confidence-budgeted verification,
@@ -1239,6 +1210,7 @@ void Llm::RunSpeculative(std::span<PreparedGeneration> units) {
     verified_rows_.at(slot).clear();
     draft_proposals_.at(slot).clear();
     draft_confidences_.at(slot).clear();
+    anchor_only_[slot] = unit.anchor_only;
     work.push_back({.slot = slot,
                     .history = unit.step.all,
                     .left = std::max<std::uint32_t>(unit.step.left, 1),
@@ -1317,6 +1289,25 @@ Status Llm::RunPreparedGenerationWave(std::span<PreparedGeneration> prepared) {
   if (auto built = Built(); !built) return built;
   if (prepared.empty() || prepared.size() > slots_ || prepared.size() > kMaxBranches) {
     return Error(std::format("{}'s generation wave exceeds its request slots", name_));
+  }
+  // A drafterless model's units speculate only where their history proposes
+  // something (SpeculatesFrom). In a wave of both kinds the others verify
+  // their anchor alone beside the proposing ones, as a drafter model's unit
+  // with no room for a draft does: one wave, not a plain one and a verify.
+  if (history_only_ && std::ranges::any_of(prepared, [&prepared](const auto& unit) {
+        return unit.step.speculative != prepared.front().step.speculative;
+      })) {
+    // The proposing units are not forced (SpeculatesFrom); the others, forced
+    // spans included, ride the same kind and the forced ones are split off below.
+    for (PreparedGeneration& unit : prepared) {
+      if (!unit.step.speculative && !unit.step.forced) {
+        unit.step.speculative = true;
+        unit.anchor_only = true;
+        if (unit.session != nullptr) unit.session->VerifyAnchorAlone();
+      } else if (unit.step.forced) {
+        unit.step.speculative = true;
+      }
+    }
   }
   const bool speculative = prepared.front().step.speculative;
   for (const PreparedGeneration& unit : prepared) {
@@ -1670,8 +1661,9 @@ Status Llm::RunPrefill(std::span<PreparedPrefill> prepared) {
       .min_verify_rows = branch_depth_ ? 1U : verify_rows_,
       .plain =
           [&](std::uint32_t owners, bool sampled) {
-            return !speculate_ || (wave_mode_ && wave_mode_->Choose(owners, sampled) ==
-                                                     execution::AdaptiveWaveMode::Mode::kPlain);
+            return !speculate_ || history_only_ ||
+                   (wave_mode_ && wave_mode_->Choose(owners, sampled) ==
+                                      execution::AdaptiveWaveMode::Mode::kPlain);
           },
       .catch_up_stage = catch_up_stage};
   if (of.size() == 1) {
@@ -1923,6 +1915,7 @@ Status Llm::RunPreparedCausalWave(std::span<PreparedPrefill> prompts,
       verified_rows_.at(slot).clear();
       draft_proposals_.at(slot).clear();
       draft_confidences_.at(slot).clear();
+      anchor_only_[slot] = unit.anchor_only;
       spec_work.push_back({.slot = slot,
                            .history = unit.step.all,
                            .left = std::max<std::uint32_t>(unit.step.left, 1),
@@ -2404,7 +2397,7 @@ std::uint64_t Llm::SpillWriteBytesFor(const Branch& branch) const {
 }
 
 Status Llm::PrepareDecodeStateFor(Branch& branch, std::uint32_t pos, std::uint32_t left,
-                                  std::uint32_t certain_rows) {
+                                  std::uint32_t certain_rows, bool speculative) {
   if (auto built = Built(); !built) return built;
   const std::uint32_t slot = Slot(branch);
   if (pos != runner_->slots().positions(slot) || pos >= context_) {
@@ -2414,7 +2407,7 @@ Status Llm::PrepareDecodeStateFor(Branch& branch, std::uint32_t pos, std::uint32
   // context: the decoding orchestrator never takes more.
   const std::uint32_t rows =
       certain_rows != 0 ? certain_rows + 1
-      : speculate_      ? std::max<std::uint32_t>(std::min({left, verify_rows_, context_ - pos}), 1)
+      : speculative     ? std::max<std::uint32_t>(std::min({left, verify_rows_, context_ - pos}), 1)
                         : 1;
   return runner_->slots().ReserveStateThrough(slot, pos + rows);
 }

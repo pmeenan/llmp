@@ -235,6 +235,45 @@ TEST(ComponentSetupTest, ExactDiagnosticShapesAreOwnedAndNeverManufactureWiderSu
   EXPECT_FALSE(rt::ComponentSetupShapes(layouts, batching, 4, 256, {}, &*domain, supplied, false));
 }
 
+TEST(ComponentSetupTest, TheHistoryVerifyFrontierIsMeasuredAndAbsentWithoutIt) {
+  namespace en = llmp::engine;
+  namespace md = llmp::model;
+  namespace pl = llmp::planner;
+  std::array<md::StateLayoutDerived, 1> layouts{};
+  layouts[0].context = 512;
+  layouts[0].max_rows = 8;
+  std::array batching{Source().batching};
+  const en::DecodingMode history{.kind = en::DecodingMode::Kind::kSpeculative,
+                                 .drafters = {},
+                                 .combine = en::DecodingMode::Drafters::kCascade,
+                                 .row_invariant = false,
+                                 .history_depth = 3};
+  EXPECT_EQ(history.verify_rows(), 4U);
+  const auto shapes =
+      rt::ComponentSetupShapes(layouts, batching, 4, 256, history, nullptr, {}, true);
+  ASSERT_TRUE(shapes) << shapes.error();
+  for (const bool greedy : {false, true}) {
+    EXPECT_TRUE(std::ranges::any_of(*shapes, [greedy](const auto& shape) {
+      return shape.stage == 0 && shape.phase == pl::Phase::kVerify && shape.segments.size() == 4 &&
+             shape.segments.front().rows == 4 && shape.segments.front().outputs == 4 &&
+             shape.segments.front().greedy == greedy;
+    })) << greedy;
+  }
+  // history_rows = 0: the plain mode measures no verify and its shapes are the same
+  // as without a mode.
+  const en::DecodingMode plain{.kind = en::DecodingMode::Kind::kPlain};
+  EXPECT_EQ(plain.verify_rows(), 1U);
+  const auto base = rt::ComponentSetupShapes(layouts, batching, 4, 256, {}, nullptr, {}, true);
+  const auto none = rt::ComponentSetupShapes(layouts, batching, 4, 256, plain, nullptr, {}, true);
+  ASSERT_TRUE(base && none);
+  EXPECT_EQ(*base, *none);
+  EXPECT_TRUE(std::ranges::none_of(
+      *base, [](const auto& shape) { return shape.phase == pl::Phase::kVerify; }));
+  // A verify wider than the target's rows is refused.
+  layouts[0].max_rows = 3;
+  EXPECT_FALSE(rt::ComponentSetupShapes(layouts, batching, 4, 256, history));
+}
+
 TEST(ComponentSetupTest, TheCompleteDrafterFrontierIsMeasuredInBothOutputModes) {
   namespace en = llmp::engine;
   namespace md = llmp::model;

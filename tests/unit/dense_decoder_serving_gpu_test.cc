@@ -160,6 +160,10 @@ class DenseDecoderServingGpu : public ::testing::TestWithParam<std::size_t> {
     entry.name = "dense";
     entry.overrides["context"] = std::int64_t{4096};
     entry.overrides["max_slots"] = static_cast<std::int64_t>(profile().slots);
+    // These controls count exactly one token a wave; history-copy speculation
+    // (the dense recipe's default, docs/experiments/m35-history-copy-drafts) is
+    // measured by its own experiment.
+    entry.overrides["history_rows"] = std::int64_t{0};
     life->config.models.push_back(std::move(entry));
     life->options.diagnostic_budget_cap_bytes = kExecutionCap;
     life->options.diagnostic_startup_host_bytes = kResultBytes + kSpillCacheBytes;

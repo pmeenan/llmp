@@ -355,6 +355,19 @@ struct ServingRecipe {
   // a step's reads (execution::ReadCellsFor; 0: every alignment, since
   // no lone decode attention kernel skips masked cells yet).
   std::uint32_t default_draft_rows = 3;
+  // Without a drafter, drafts copied from the request's own history a step
+  // proposes at most (the history_rows setting; 0: off). Set by a family whose
+  // verify and rollback are measured to gain (docs/experiments/
+  // m35-history-copy-drafts).
+  std::uint32_t default_history_rows = 0;
+  // Whether a multi-row verify of this family's target is qualified against
+  // its own one-row decode (output equal except at the engine's measured
+  // near-tie noise), which `history_rows` needs: a recipe that does not
+  // mark it refuses the setting (docs/experiments/m35-history-copy-drafts).
+  bool multirow_verify_qualified = false;
+  // ...and only for this head size (the verify's attention kernel class; the
+  // qualification holds for what was measured). 0: any.
+  std::uint32_t multirow_verify_head_dim = 0;
   std::span<const double> default_wave_costs{};
   std::uint32_t default_draft_vocab = 0;
   double default_depth_cost_ratio = 0;

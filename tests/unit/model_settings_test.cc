@@ -421,6 +421,78 @@ TEST(ModelSettings, DraftDepthUsesStoredSourceAndRepresentableExecutionBounds) {
   EXPECT_FALSE(ResolveSettings(entry, facts, nullptr, false));
 }
 
+TEST(ModelSettings, HistoryRowsNeedAQualifiedVerifyAndAreIgnoredWithADrafter) {
+  // The dense recipe's measured default is 7 rows, and an explicit 0 turns it off;
+  // a family without the default (or without a qualified verify) is off.
+  auto entry = Model("generic");
+  const auto dense = [](const char* arch) {
+    auto facts = Facts(arch);
+    facts.context_ceiling = 8192;
+    facts.container = "gguf";
+    facts.attention_head_dim = 64;  // the measured kernel class
+    return facts;
+  };
+  // Another head size on a qualified mapping is refused, and off by default.
+  {
+    auto wide = dense("llama");
+    wide.attention_head_dim = 128;
+    const auto unasked = ResolveSettings(entry, wide, nullptr, false);
+    ASSERT_TRUE(unasked) << unasked.error();
+    EXPECT_EQ(unasked->history_rows.value, 0U);
+    auto asked = entry;
+    asked.overrides["history_rows"] = std::int64_t{7};
+    const auto refused = ResolveSettings(asked, wide, nullptr, false);
+    ASSERT_FALSE(refused);
+    EXPECT_THAT(refused.error(), HasSubstr("head size 128"));
+    EXPECT_THAT(refused.error(), HasSubstr("measured: 64"));
+  }
+  // A container the default was not measured on (EXL3, safetensors) stays off.
+  for (const char* container : {"exl3", "safetensors"}) {
+    auto facts = dense("qwen2");
+    facts.container = container;
+    const auto other = ResolveSettings(entry, facts, nullptr, false);
+    ASSERT_TRUE(other) << container << ": " << other.error();
+    EXPECT_EQ(other->history_rows.value, 0U) << container;
+  }
+  for (const char* arch : {"llama", "qwen2"}) {
+    const auto by_default = ResolveSettings(entry, dense(arch), nullptr, false);
+    ASSERT_TRUE(by_default) << arch << ": " << by_default.error();
+    EXPECT_EQ(by_default->history_rows.value, 7U) << arch;
+    EXPECT_NE(by_default->history_rows.source, SettingSource::kOverride) << arch;
+  }
+  const auto off = ResolveSettings(Model("ds"), Facts("deepseek4"), nullptr, false);
+  ASSERT_TRUE(off) << off.error();
+  EXPECT_EQ(off->history_rows.value, 0U);
+  entry.overrides["history_rows"] = std::int64_t{0};
+  const auto zero = ResolveSettings(entry, dense("llama"), nullptr, false);
+  ASSERT_TRUE(zero) << zero.error();
+  EXPECT_EQ(zero->history_rows.value, 0U);
+  // An ask is taken on a qualified recipe.
+  entry.overrides["history_rows"] = std::int64_t{3};
+  for (const char* arch : {"llama", "qwen2"}) {
+    const auto on = ResolveSettings(entry, dense(arch), nullptr, false);
+    ASSERT_TRUE(on) << arch << ": " << on.error();
+    EXPECT_EQ(on->history_rows.value, 3U) << arch;
+    EXPECT_EQ(on->history_rows.source, SettingSource::kOverride) << arch;
+  }
+  // Every other family refuses it by name (Gemma 3's multi-row verify is known wrong).
+  entry.overrides["history_rows"] = std::int64_t{7};
+  for (const char* arch : {"gemma3", "deepseek4", "qwen4exp"}) {
+    const auto refused = ResolveSettings(entry, Facts(arch), nullptr, false);
+    ASSERT_FALSE(refused) << arch;
+    EXPECT_THAT(refused.error(), HasSubstr("history_rows needs a qualified multi-row verify"))
+        << arch;
+    EXPECT_THAT(refused.error(), HasSubstr(arch));
+  }
+  // With a drafter the key does not apply: ignored with a warning, never a second mode.
+  auto with_drafter = Model("generic", true);
+  with_drafter.overrides["history_rows"] = std::int64_t{7};
+  const auto ignored = ResolveSettings(with_drafter, Facts("deepseek4", "dflash"), nullptr, false);
+  ASSERT_TRUE(ignored) << ignored.error();
+  EXPECT_EQ(ignored->history_rows.value, 0U);
+  EXPECT_THAT(ignored->ignored, ::testing::Contains("history_rows (has a drafter)"));
+}
+
 TEST(ModelSettings, DraftVocabularyIdentityRequiresFactsForTheSameOverride) {
   auto facts = Facts("qwen4exp", "qwen4exp_mtp");
   facts.drafter_selected_rows = 47172;
@@ -1328,6 +1400,7 @@ TEST(ModelSettings, ListsEverySettingOfTheSchema) {
     EXPECT_EQ(got, expected) << architecture;
   };
   keys_of(Resolved(Model("ds", true), Facts("deepseek4", "dflash")), "deepseek4", false);
+  keys_of(Resolved(Model("plain"), Facts("deepseek4")), "deepseek4 without a drafter", false);
   keys_of(Resolved(Model("q", true), Facts("qwen4exp", "qwen4exp-mtp")), "qwen4exp", false);
   ModelEntry image;
   image.name = "image";

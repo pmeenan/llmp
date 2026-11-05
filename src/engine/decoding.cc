@@ -67,7 +67,7 @@ std::uint32_t DecodingMode::verify_rows() const {
   for (const DrafterSpec& d : drafters) {
     rows = combine == Drafters::kCascade ? rows + d.max_depth : std::max(rows, d.max_depth);
   }
-  return rows + 1;
+  return rows + history_depth + 1;
 }
 
 // --------------------------------------------------------------- the choice
@@ -145,8 +145,14 @@ std::expected<DecodingOrchestrator, std::string> DecodingOrchestrator::Make(
     if (!mode.drafters.empty()) return Error("only speculation drafts");
     return DecodingOrchestrator(runner, composer, std::move(mode), std::move(policy));
   }
-  if (mode.drafters.empty()) return Error("speculation needs a drafter");
-  if (!policy.propose || !policy.judge) return Error("speculation needs proposals and a judge");
+  if (mode.drafters.empty() && mode.history_depth == 0)
+    return Error("speculation needs a drafter or a history depth");
+  if (mode.history_depth != 0 && !mode.drafters.empty())
+    return Error("a history depth does not combine with drafters");
+  if (mode.history_depth != 0 && !policy.history_propose)
+    return Error("a history depth needs a history proposer");
+  if (!policy.judge || (!mode.drafters.empty() && !policy.propose))
+    return Error("speculation needs proposals and a judge");
   const std::uint32_t verify = mode.verify_rows();
   std::vector<bool> seen(slots.stages(), false);
   for (const DrafterSpec& d : mode.drafters) {
@@ -665,6 +671,26 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
     if (u.live && any_history) {
       u.history.reserve(w.history.size() + proposals);
       u.history.assign(w.history.begin(), w.history.end());
+    }
+  }
+
+  // History proposals (no drafter, or beyond the drafters' rows): what the
+  // unit's own history says follows it, within the verify's rows.
+  if (mode_.history_depth != 0 && policy_.history_propose) {
+    for (std::size_t i = 0; i < work.size(); ++i) {
+      Unit& u = units[i];
+      if (!u.live) continue;
+      const DecodeWork& w = work[i];
+      const std::uint64_t room =
+          std::min<std::uint64_t>({w.left, target_context - u.positions, mode_.verify_rows()});
+      const std::uint32_t used = static_cast<std::uint32_t>(u.proposed.size());
+      if (room <= 1U + used) continue;
+      const auto want =
+          static_cast<std::uint32_t>(std::min<std::uint64_t>(mode_.history_depth, room - 1 - used));
+      auto given = policy_.history_propose(w.slot, w.history, want);
+      const auto take = static_cast<std::ptrdiff_t>(std::min<std::size_t>(given.size(), want));
+      u.proposed.insert(u.proposed.end(), given.begin(), given.begin() + take);
+      if (any_history) u.history.insert(u.history.end(), given.begin(), given.begin() + take);
     }
   }
 

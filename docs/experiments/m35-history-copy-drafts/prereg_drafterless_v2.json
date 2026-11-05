@@ -1,0 +1,9 @@
+{
+ "id": "m35-history-copy-prereg-drafterless-v2",
+ "written": "2026-11-04, after the drafterless throughput arms ran and before any exactness arm ran",
+ "why": "prereg_drafterless.json's rule (3) (text differences vs plain within plain_b's + 2) failed on every history arm while rules (1) and (2) passed. Chat text cannot say whether a divergence is a near tie or a defect, and the chat route has no logprobs. This amends only rule (3), as a margin test the orchestrator's 'greedy output equals plain' needs: rules (1) and (2) and their data stand as measured.",
+ "workload": "the 60 corpus prompts rendered by run.py (gemma3: Gemma turns; llama32: Llama 3 headers), literal completions route, greedy, 320 tokens, one request at a time (C1), token IDs and the top 5 logprobs of every generated token (run.py capture --top 5)",
+ "arms": {"plain": "no history_rows", "plain_b": "plain again", "h3": "history_rows = 3", "h7": "history_rows = 7"},
+ "rule_3_prime": "For a history arm against plain: the arm's generated token IDs are equal to plain's for the whole 320 tokens, or part at a first position p where plain's top-1 minus top-2 logprob is <= 0.5 nats (the P2a near-tie rule) and the arm's token at p is plain's top-2. Every divergent prompt must satisfy that. plain_b against plain must be equal, or the same rule applied to it names the noise floor. Rules (1) and (2) are those of prereg_drafterless.json, from its own arms.",
+ "adopt": "prereg_drafterless.json's adoption sentence with rule (3) replaced by rule_3_prime"
+}

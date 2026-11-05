@@ -1498,6 +1498,12 @@ constexpr std::array kModelKeys = std::to_array<ModelKeySpec>({
      .most = std::int64_t{UINT32_MAX} - 1,
      .unit = " rows",
      .summary = "drafts a speculative step proposes at most"},
+    {.key = "history_rows",
+     .least = 0,
+     .most = 63,
+     .unit = " rows",
+     .summary = "without a drafter, tokens a step proposes at most by copying what followed an "
+                "earlier occurrence in the request's own history (0: off)"},
     {.key = "wave_form",
      .type = ModelKeyType::kChoice,
      .choices = kWaveForms,

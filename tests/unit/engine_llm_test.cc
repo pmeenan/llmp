@@ -32,6 +32,15 @@ class EngineLlmTest : public LlmFixture {};
 // Snapshot payload and variable metadata have one catalog charge. These are
 // integration controls over the real slot copy/restore path on the fake node;
 // no test receives a writable pointer into the opaque snapshot.
+namespace {
+// The head's cycle by position (StartHistoryOnly): n tokens after a prompt of `size`.
+std::vector<std::int32_t> CycleAfter(std::size_t size, std::size_t n) {
+  std::vector<std::int32_t> out;
+  for (std::size_t i = 0; i < n; ++i) out.push_back(static_cast<std::int32_t>(10 + (size + i) % 4));
+  return out;
+}
+}  // namespace
+
 TEST_F(EngineLlmTest, MixedVerifyKeepsEachOwnersDeviceOrSampledOutputAndCompletedChain) {
   native_outputs_ = true;
   mixed_outputs_ = true;
@@ -2618,11 +2627,9 @@ TEST_F(EngineLlmTest, CertainSpanTruncatesBeforeStopTokenAndPreservesBranchState
   EXPECT_EQ(next.out.tokens, Chain(continued, 4));
 }
 
-TEST_F(EngineLlmTest, SampledSpeculativeVerificationTracksAcceptanceProfileAndHistoryDrafts) {
+TEST_F(EngineLlmTest, SampledSpeculativeVerificationTracksAcceptanceProfile) {
   Start(/*drafters=*/true, /*speculate=*/true);
-  llm_->set_history_copy_fallback(true);
   llm_->set_min_draft_confidence(0.25f);
-  EXPECT_TRUE(llm_->history_copy_fallback());
   EXPECT_FLOAT_EQ(llm_->min_draft_confidence(), 0.25f);
 
   const auto prompt = std::vector<std::int32_t>{4, 5, 6, 7, 8, 9, 4, 5, 6, 7};
@@ -2630,15 +2637,6 @@ TEST_F(EngineLlmTest, SampledSpeculativeVerificationTracksAcceptanceProfileAndHi
   std::vector<float> head;
   std::uint32_t reused = 0;
   ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused));
-
-  // Verify history-copy fallback merges with learned drafts when budget remains.
-  const std::array<llmp::execution::DraftProposal, 1> learned{llmp::execution::DraftProposal{
-      .token = 8, .source = llmp::execution::ProposalSource::kLearnedDrafter, .confidence = 1.0f}};
-  const auto merged = llm_->ProposeDraftsWithHistory(BranchAt(0), learned, 3);
-  ASSERT_GE(merged.size(), 2U);
-  EXPECT_EQ(merged[0].token, 8);
-  EXPECT_EQ(merged[1].token, 9);
-  EXPECT_EQ(merged[1].source, llmp::execution::ProposalSource::kHistoryCopy);
 
   // Run speculative generation with non-greedy sampling (temperature > 0, top_k > 1)
   // exercising SampleDraft, VerifySampledDraft, and AcceptanceProfile observation.
@@ -2654,6 +2652,246 @@ TEST_F(EngineLlmTest, SampledSpeculativeVerificationTracksAcceptanceProfileAndHi
   EXPECT_GT(llm_->acceptance_profile(0).Steps(llmp::execution::ProposalSource::kLearnedDrafter),
             0U);
   Close();
+}
+
+// A model with no drafter speculates from history copies (history_depth). The
+// prompt holds none of the cycle the fake's head walks (10 to 13 by position),
+// so a proposer that matched only the prompt, as Branch::history() holds it,
+// would never propose; the engine's DecodeWork::history holds the generated
+// tokens, and the greedy output must equal the plain chain.
+TEST_F(EngineLlmTest, DrafterlessHistoryCopyProposesFromGeneratedTokens) {
+  StartHistoryOnly();
+  const auto prompt = std::vector<std::int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused));
+  rt::GenerateOptions options;
+  options.max_tokens = 24;
+  options.stop = false;
+  rt::Generation out;
+  ASSERT_TRUE(BranchAt(0).Generate(head, options, out));
+  Close();
+  EXPECT_EQ(out.tokens, CycleAfter(prompt.size(), 24));
+  EXPECT_GT(llm_->counts().speculative_units, 0U);
+  EXPECT_GT(llm_->counts().drafted, 0U);
+  EXPECT_GT(llm_->counts().accepted, 0U);
+}
+
+// A prompt whose cycle runs one phase off the head's: the first proposals
+// copy it and the target contradicts them, so rejection and rollback run in
+// drafterless mode, and the output is still the plain chain.
+TEST_F(EngineLlmTest, DrafterlessHistoryCopyRejectionRollsBackToThePlainChain) {
+  StartHistoryOnly();
+  std::vector<std::int32_t> prompt;
+  for (std::int32_t q = 0; q < 12; ++q) prompt.push_back(10 + (q + 1) % 4);
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused));
+  rt::GenerateOptions options;
+  options.max_tokens = 24;
+  options.stop = false;
+  rt::Generation out;
+  ASSERT_TRUE(BranchAt(0).Generate(head, options, out));
+  Close();
+  EXPECT_EQ(out.tokens, CycleAfter(prompt.size(), 24));
+  EXPECT_GT(llm_->counts().drafted, 0U);
+  EXPECT_LT(llm_->counts().accepted, llm_->counts().drafted);
+  // The state holds exactly the plain chain's rows: a following turn reuses them.
+  EXPECT_EQ(BranchAt(0).history().size(), prompt.size() + 23);
+}
+
+// Two requests in one wave, one with a history match from its first step
+// and one without: the wave is one verify wave (the second verifies its anchor
+// alone) and both outputs are their plain chains.
+TEST_F(EngineLlmTest, DrafterlessWaveOfProposingAndNonProposingUnitsRunsOneVerifyWave) {
+  StartHistoryOnly();
+  std::vector<std::int32_t> matching;
+  for (std::int32_t q = 0; q < 12; ++q) matching.push_back(10 + (q + 1) % 4);
+  const std::vector<std::int32_t> unique{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  Open({&BranchAt(0), &BranchAt(1)});
+  const std::array<const std::vector<std::int32_t>*, 2> prompts{&matching, &unique};
+  std::array<rt::Generation, 2> outputs;
+  std::array<rt::GenerateOptions, 2> options;  // outlive the sessions
+  std::array<std::unique_ptr<rt::Llm::GenerationSession>, 2> sessions;
+  for (std::size_t i = 0; i < 2; ++i) {
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    ASSERT_TRUE(BranchAt(i).PreparePrompt(*prompts[i], 0, head, reused));
+    options[i].max_tokens = 24;
+    options[i].stop = false;
+    auto opened = BranchAt(i).BeginGeneration(head, options[i], outputs[i]);
+    ASSERT_TRUE(opened);
+    sessions[i].reset(opened->release());
+  }
+  for (unsigned guard = 0; guard < 64; ++guard) {
+    std::vector<rt::Llm::GenerationSession*> active;
+    for (auto& session : sessions)
+      if (!session->done()) active.push_back(session.get());
+    if (active.empty()) break;
+    ASSERT_TRUE(llm_->RunGenerationWave(active));
+  }
+  ASSERT_TRUE(sessions[0]->done());
+  ASSERT_TRUE(sessions[1]->done());
+  for (std::size_t i = 0; i < 2; ++i) {
+    ASSERT_TRUE(sessions[i]->Finish());
+    EXPECT_EQ(outputs[i].tokens, CycleAfter(prompts[i]->size(), 24));
+  }
+  // A verify wave of both slots ran (the anchor-only unit beside a proposing one).
+  EXPECT_TRUE(std::ranges::any_of(source_->built(), [](const auto& built) {
+    return !built.measuring && built.shape.phase == pl::Phase::kVerify &&
+           built.shape.segments.size() == 2;
+  }));
+  Close();
+}
+
+// A sampled unit (top_k 1, so its chain is the head's) beside a proposing greedy unit:
+// the sampled one is promoted into the verify wave and Choose runs through the verify
+// judge. Both outputs are their plain chains.
+TEST_F(EngineLlmTest, DrafterlessSampledUnitBesideAProposingGreedyUnitKeepsItsChain) {
+  StartHistoryOnly();
+  std::vector<std::int32_t> matching;
+  for (std::int32_t q = 0; q < 12; ++q) matching.push_back(10 + (q + 1) % 4);
+  const std::vector<std::int32_t> unique{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  Open({&BranchAt(0), &BranchAt(1)});
+  const std::array<const std::vector<std::int32_t>*, 2> prompts{&matching, &unique};
+  std::array<rt::Generation, 2> outputs;
+  std::array<rt::GenerateOptions, 2> options;
+  std::array<std::unique_ptr<rt::Llm::GenerationSession>, 2> sessions;
+  for (std::size_t i = 0; i < 2; ++i) {
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    ASSERT_TRUE(BranchAt(i).PreparePrompt(*prompts[i], 0, head, reused));
+    options[i].max_tokens = 24;
+    options[i].stop = false;
+    if (i == 1)
+      options[i].sampling =
+          llmp::execution::SamplingParams{.temperature = 1, .top_k = 1, .top_p = 1, .min_p = 0};
+    auto opened = BranchAt(i).BeginGeneration(head, options[i], outputs[i]);
+    ASSERT_TRUE(opened);
+    sessions[i].reset(opened->release());
+  }
+  for (unsigned guard = 0; guard < 64; ++guard) {
+    std::vector<rt::Llm::GenerationSession*> active;
+    for (auto& session : sessions)
+      if (!session->done()) active.push_back(session.get());
+    if (active.empty()) break;
+    ASSERT_TRUE(llm_->RunGenerationWave(active));
+  }
+  ASSERT_TRUE(sessions[0]->done());
+  ASSERT_TRUE(sessions[1]->done());
+  for (std::size_t i = 0; i < 2; ++i) {
+    ASSERT_TRUE(sessions[i]->Finish());
+    EXPECT_EQ(outputs[i].tokens, CycleAfter(prompts[i]->size(), 24));
+  }
+  EXPECT_TRUE(std::ranges::any_of(source_->built(), [](const auto& built) {
+    return !built.measuring && built.shape.phase == pl::Phase::kVerify &&
+           built.shape.segments.size() == 2;
+  }));
+  Close();
+}
+
+// A forced (certain-span) unit beside ordinary units that do not match must not push
+// them off graph-captured plain decode: nobody proposes, so no verify wave runs.
+TEST_F(EngineLlmTest, DrafterlessForcedUnitDoesNotPromoteItsNonMatchingPeers) {
+  StartHistoryOnly();
+  const std::vector<std::int32_t> first{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  const std::vector<std::int32_t> second{2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+  Open({&BranchAt(0), &BranchAt(1)});
+
+  llmp::tokenizer::TokenizerSpec spec;
+  spec.pre_tokenizer = llmp::tokenizer::PreTokenizer::kRawBpe;
+  constexpr std::string_view hex = "0123456789ABCDEF";
+  for (unsigned b = 0; b < 256; ++b) {
+    std::string value = "<0x00>";
+    value[3] = hex[b >> 4U];
+    value[4] = hex[b & 15U];
+    spec.tokens.push_back(std::move(value));
+    spec.kinds.push_back(llmp::tokenizer::TokenKind::kByte);
+  }
+  for (char ch = 'a'; ch <= 'z'; ++ch) {
+    spec.tokens.emplace_back(1, ch);
+    spec.kinds.push_back(llmp::tokenizer::TokenKind::kNormal);
+  }
+  spec.tokens.emplace_back("▁");
+  spec.kinds.push_back(llmp::tokenizer::TokenKind::kNormal);
+  auto tokenizer = llmp::tokenizer::Tokenizer::Create(std::move(spec));
+  ASSERT_TRUE(tokenizer) << tokenizer.error().ToString();
+  const llmp::base::json::Limits limits{
+      .max_bytes = 65536, .max_depth = 32, .max_values = 65536, .max_string_bytes = 65536};
+  const std::vector<llmp::chat::ToolDefinition> defs{
+      {.name = "lookup", .description = "find", .parameters_json = R"({"type":"object"})"}};
+  auto request = llmp::chat::ToolRequest::Create(defs, {}, true, limits);
+  ASSERT_TRUE(request) << request.error();
+  auto tool_sampling =
+      std::make_shared<llmp::chat::ToolSampling>(*tokenizer, llmp::chat::QwenToolCalls(), *request,
+                                                 limits, false, std::span<const std::int32_t>{});
+
+  std::array<rt::Generation, 2> outputs;
+  std::array<rt::GenerateOptions, 2> options;
+  std::array<std::unique_ptr<rt::Llm::GenerationSession>, 2> sessions;
+  const std::array<const std::vector<std::int32_t>*, 2> prompts{&first, &second};
+  for (std::size_t i = 0; i < 2; ++i) {
+    std::vector<float> head;
+    std::uint32_t reused = 0;
+    ASSERT_TRUE(BranchAt(i).PreparePrompt(*prompts[i], 0, head, reused));
+    options[i].max_tokens = 3;
+    options[i].stop = false;
+    if (i == 0) options[i].tool_sampling = tool_sampling;
+    auto opened = BranchAt(i).BeginGeneration(head, options[i], outputs[i]);
+    ASSERT_TRUE(opened) << Failed(opened).value_or("");
+    sessions[i].reset(opened->release());
+  }
+  const auto cycle = CycleAfter(first.size(), 3);
+  tool_sampling->Certain({cycle[1]});
+  const std::array<rt::Llm::GenerationSession*, 2> both{sessions[0].get(), sessions[1].get()};
+  ASSERT_TRUE(llm_->RunGenerationWave(both));
+  EXPECT_EQ(llm_->counts().speculative_units, 0U);
+  EXPECT_TRUE(std::ranges::none_of(source_->built(), [](const auto& built) {
+    return !built.measuring && built.shape.phase == pl::Phase::kVerify;
+  }));
+  // The ordinary unit took one plain decode step.
+  EXPECT_EQ(outputs[1].tokens, CycleAfter(second.size(), 2));
+  while (!sessions[0]->done() || !sessions[1]->done()) {
+    std::vector<rt::Llm::GenerationSession*> active;
+    for (auto& session : sessions)
+      if (!session->done()) active.push_back(session.get());
+    ASSERT_TRUE(llm_->RunGenerationWave(active));
+  }
+  for (auto& session : sessions) ASSERT_TRUE(session->Finish());
+  Close();
+}
+
+// history_depth 0 (history_rows = 0) is the unchanged model: no verify, no
+// speculation, and the same chain.
+TEST_F(EngineLlmTest, WithoutADrafterOrHistoryNothingSpeculatesAndNoVerifyIsBuilt) {
+  Start(/*drafters=*/false, /*speculate=*/false);
+  source_->options().transform_logits = [](pl::Phase, std::int32_t, std::int32_t pos,
+                                           std::span<float> row) {
+    std::ranges::fill(row, -100.0F);
+    row[static_cast<std::size_t>(10 + (pos + 1) % 4)] = 20.0F;
+  };
+  source_->options().transform_native_token = [](pl::Phase, std::int32_t, std::int32_t pos,
+                                                 std::int32_t) { return 10 + (pos + 1) % 4; };
+  const auto prompt = std::vector<std::int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  Open({&BranchAt(0)});
+  std::vector<float> head;
+  std::uint32_t reused = 0;
+  ASSERT_TRUE(BranchAt(0).PreparePrompt(prompt, 0, head, reused));
+  rt::GenerateOptions options;
+  options.max_tokens = 24;
+  options.stop = false;
+  rt::Generation out;
+  ASSERT_TRUE(BranchAt(0).Generate(head, options, out));
+  Close();
+  EXPECT_EQ(out.tokens, CycleAfter(prompt.size(), 24));
+  EXPECT_EQ(llm_->counts().speculative_units, 0U);
+  EXPECT_EQ(llm_->counts().drafted, 0U);
+  EXPECT_TRUE(std::ranges::none_of(
+      source_->built(), [](const auto& built) { return built.shape.phase == pl::Phase::kVerify; }));
+  EXPECT_FALSE(llm_->speculative());
+  EXPECT_FALSE(llm_->drafted());
 }
 
 TEST_F(EngineLlmTest,

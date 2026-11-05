@@ -239,10 +239,15 @@ causal `min_draft_confidence` threshold (`AdmitDraftsByConfidence`; confidence-b
 verification, `ChooseWaveConfidenceBudgets`, is a diagnostic, measured slower and off:
 [screen](experiments/m35-dspark-confidence-budget/README.md)),
 and history-copy drafting (`ProposeHistoryCopyDrafts`, `src/execution/history_drafts.cc`) are
-implemented in `Llm` (`src/runtime/llm_execution.cc`), but history-copy drafting is **not wired
-into serving**: `Llm::history_copy_fallback_` defaults to `false` and only
-`tests/unit/engine_llm_test.cc` calls `set_history_copy_fallback(true)`; no configuration or
-server path enables it. The other paths are exercised by unit tests, not by a reference
+implemented. History-copy drafting beside a drafter measured 0.97 to 1.00 of Qwen3.8-27B's MTP
+decode and is not wired. Without a drafter, the model setting `history_rows`
+([S3](experiments/m35-history-copy-drafts/README.md)) makes a model speculate from copies of its own
+history. It is **7 by default for GGUF `llama` and `qwen2` models of head size 64** and refused on every
+other recipe or head size. Measured on exactly Llama 3.2 1B Q4_K_M (2.26 times plain, output within 0.17
+nats of plain's) and Qwen2.5 0.5B FP16 (2.10 times, 0.007 nats). Unmeasured and so off or refused: head
+size 128, `mistral`, EXL3 and safetensors containers, recurrent-state and MoE models. Gemma 3 4B QAT is
+faster with it (1.4 to 1.7 times in round 1) but its output parts from plain by up to 2.7 nats even with
+one proposal, so it is refused until that is explained. The other paths are exercised by unit tests, not by a reference
 comparison (while device-native sampled verification without per-pass D2H readback and
 GB10 calibration/speed benchmarks remain open), and EXL3 half-bit support compiles the 3
 upstream ExLlamaV3 `mul1` K=1..3 half-bit rates (`1.5, 2.5, 3.5` bpw) on GPU with CPU

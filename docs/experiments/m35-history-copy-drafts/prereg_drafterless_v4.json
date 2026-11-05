@@ -1,0 +1,11 @@
+{
+ "id": "m35-history-copy-prereg-drafterless-v4",
+ "written": "2026-11-04, after prereg_drafterless_v3.json's result and before any arm of this version ran",
+ "follows": "v3 rule C (uncached time to the first chunk, 7 rows against plain, limit 1.05) was measured from one sample per arm and failed on Qwen2.5 0.5B at C4 (1.074) while plain's own second run differed from its first by 5.6% (Llama 12%). The orchestrator ordered a proper re-measure. Rules A and B of v3 passed on both models and stand; the two-wave diagnostic path is deleted, so the single-wave form is the only one measured here.",
+ "models": ["llama32 (Llama 3.2 1B Instruct Q4_K_M)", "qwen25 (Qwen2.5 0.5B Instruct FP16)"],
+ "workload": "run.py bench --salt (a nonce opens every request: nothing is cached), chat route, 8 corpus prompts, max_tokens 16, widths C2 and C4, one untimed warm pass per width; the time to the first chunk of each request is its start-to-first-chunk time",
+ "runs": "5 runs per arm per model, each a fresh runtime start, strictly alternating plain, h7 (history_rows = 7), plain, h7, ... in queue order",
+ "statistic": "per run, the mean first-chunk time over the 8 requests at each width; per arm, the median of the 5 run means",
+ "pass": "for a model: median(h7) / median(plain) <= 1.05 at C2 and at C4",
+ "default": "history_rows = 7 becomes the default on the dense recipe (llama and qwen2, the qualified mappings) iff BOTH models pass; otherwise the default stays 0 and the result is recorded."
+}

@@ -274,7 +274,7 @@ Status Llm::PromptSession::Fail(std::string error) {
 }
 
 bool Llm::PromptSession::CanJoin(const PromptSession& peer) const {
-  if (&model_ != &peer.model_ || this == &peer || scoring_ || peer.scoring_ || model_.speculate_ ||
+  if (&model_ != &peer.model_ || this == &peer || scoring_ || peer.scoring_ || model_.drafted_ ||
       hidden_ != peer.hidden_)
     return false;
   const auto a = NextUnit(), b = peer.NextUnit();
@@ -290,7 +290,7 @@ std::optional<std::size_t> Llm::PromptSession::SelectForWave(
     return std::nullopt;
   const auto& anchor = *sessions[*chosen];
   const auto unit = anchor.NextUnit();
-  if (!unit || unit->phase != Phase::kChunk || anchor.scoring_ || anchor.model_.speculate_ ||
+  if (!unit || unit->phase != Phase::kChunk || anchor.scoring_ || anchor.model_.drafted_ ||
       anchor.model_.prefill_wave_capacity() <= 1)
     return chosen;
   for (std::size_t i = 0; i < sessions.size(); ++i) {
@@ -434,7 +434,7 @@ Status Llm::RunPromptWave(std::span<PromptSession* const> sessions,
   for (std::size_t i = 0; i < sessions.size(); ++i) {
     const auto* session = sessions[i];
     if (!session || &session->model_ != this || session->done() || session->advancing_ ||
-        session->scoring_ || speculate_)
+        session->scoring_ || drafted_)
       return Error("a prompt cohort contains an inactive, scoring or foreign session");
     const auto next = session->NextUnit();
     if (!next || next->phase != PromptSession::Phase::kChunk ||

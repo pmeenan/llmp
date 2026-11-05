@@ -435,7 +435,10 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
   const auto slots = built.policy.owners();
   const auto read_align = built.policy.read_align();
   const auto chunk = target.max_rows;
-  const bool speculate = built.mode.kind == engine::DecodingMode::Kind::kSpeculative;
+  const bool speculate =
+      built.mode.kind == engine::DecodingMode::Kind::kSpeculative && !built.mode.drafters.empty();
+  const bool history = built.mode.kind == engine::DecodingMode::Kind::kSpeculative &&
+                       built.mode.drafters.empty() && built.mode.history_depth != 0;
   auto weights = std::make_unique<engine::PagedWeights>();
   if (auto opened = weights->Open(built.target_artifact, store / id); !opened)
     return Error(opened.error());
@@ -481,6 +484,10 @@ std::expected<LlmBuildParts, std::string> AssembleComponentParts(
     parts.config.weights.push_back({.weights = std::move(dweights),
                                     .places = std::move(built.placements[1].places),
                                     .slabs = std::move(built.placements[1].slabs)});
+    parts.config.max_verify_rows = built.verify_rows;
+    parts.mode = std::move(built.mode);
+  }
+  if (history) {
     parts.config.max_verify_rows = built.verify_rows;
     parts.mode = std::move(built.mode);
   }
@@ -933,11 +940,17 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
          .trial_mixed_causal = options.trial_mixed_causal});
     if (!serving_policy) return Error(serving_policy.error());
     // A verify's rows: the anchor and every draft.
-    const std::uint32_t verify_rows = speculate ? depth + 1 : 0;
-    if (speculate && std::ranges::any_of(hold->layouts, [verify_rows](const auto& layout) {
+    // Without a drafter, history copies may speculate (history_rows).
+    const std::uint32_t history_rows =
+        drafter_id.empty() && !speculate ? settings.history_rows.value : 0U;
+    const std::uint32_t verify_rows = speculate           ? depth + 1
+                                      : history_rows != 0 ? history_rows + 1
+                                                          : 0;
+    if ((speculate || history_rows != 0) &&
+        std::ranges::any_of(hold->layouts, [verify_rows](const auto& layout) {
           return verify_rows > layout.max_rows;
         }))
-      return Error("the complete drafter verify exceeds its actual stage row bounds");
+      return Error("the complete verify exceeds its actual stage row bounds");
     const std::uint32_t read_align = serving_policy->read_align();
     engine::DecodingMode mode;
     if (speculate)
@@ -963,6 +976,12 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                   .head_rows = hold->draft_head_rows}},
               .combine = engine::DecodingMode::Drafters::kCascade,
               .row_invariant = false};
+    else if (history_rows != 0)
+      mode = {.kind = engine::DecodingMode::Kind::kSpeculative,
+              .drafters = {},
+              .combine = engine::DecodingMode::Drafters::kCascade,
+              .row_invariant = false,
+              .history_depth = history_rows};
     auto execution_domain = options.execution_domain;
     if (!execution_domain && !metadata) {
       auto admitted = admit_metadata();

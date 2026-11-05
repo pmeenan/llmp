@@ -17,6 +17,7 @@
 #include <limits>
 #include <span>
 #include <utility>
+#include <variant>
 
 #include "artifact/composition.h"
 #include "artifact/gguf_metadata.h"
@@ -224,6 +225,9 @@ bool KeyAppliesTo(std::string_view key, const ArtifactFacts& facts) {
   if (key == "draft_rows" || key == "min_draft_confidence") {
     return SupportsSpeculativeDrafting(facts);
   }
+  if (key == "history_rows") {
+    return facts.drafter_architecture.empty();
+  }
   if (key == "wave_form") {
     return SupportsWaveForm(facts);
   }
@@ -246,6 +250,9 @@ bool KeyAppliesTo(std::string_view key, const ModelSettings& settings) {
   }
   if (key == "draft_rows" || key == "min_draft_confidence") {
     return SupportsSpeculativeDrafting(settings);
+  }
+  if (key == "history_rows") {
+    return !settings.drafter;
   }
   if (key == "wave_form") {
     return SupportsWaveForm(settings);
@@ -361,6 +368,14 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(const ja::Artifact& ta
   auto vocabulary = spec::Vocabulary(admitted->model, admitted->source);
   if (!vocabulary) return Error(vocabulary.error());
   facts.vocabulary = *vocabulary;
+  for (const spec::Layer& layer : target_stage.layers) {
+    for (const spec::ComponentRef& component : layer.components) {
+      if (component.kind != "attention.dense" || facts.attention_head_dim != 0) continue;
+      if (const spec::Param* key = component.Find("key_dim"))
+        if (const auto* value = std::get_if<std::int64_t>(&key->value); value && *value > 0)
+          facts.attention_head_dim = static_cast<std::uint32_t>(*value);
+    }
+  }
   if (const auto* mapping = spec::FindMapping(facts.architecture, facts.container))
     facts.policy_gates = spec::PolicyGates(*mapping, admitted->model, facts.container,
                                            admitted->source.architecture);
@@ -954,6 +969,33 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   s.min_draft_confidence =
       Pick<double>(entry.Real("min_draft_confidence"), basis("min_draft_confidence"), {}, {}, {},
                    {}, 0.0, "disabled by default");
+  const bool has_drafter = entry.drafter || !facts.drafter_architecture.empty();
+  // The recipe's default holds for the container it was measured on (GGUF:
+  // Llama 3.2 1B Q4_K_M, Qwen2.5 0.5B FP16); EXL3 and safetensors need their own.
+  const bool qualified_class = recipe.multirow_verify_qualified &&
+                               (recipe.multirow_verify_head_dim == 0 ||
+                                facts.attention_head_dim == recipe.multirow_verify_head_dim);
+  const bool by_default = !has_drafter && recipe.default_history_rows != 0 && qualified_class &&
+                          facts.container == "gguf";
+  s.history_rows = Pick<std::uint32_t>(
+      U32(entry.Integer("history_rows")), basis("history_rows"), {}, {}, {}, {},
+      by_default ? recipe.default_history_rows : 0U,
+      by_default ? "measured speed gain without a drafter (GGUF)" : "off by default");
+  if (!has_drafter && s.history_rows.value != 0 && !qualified_class) {
+    return Error(std::format(
+        "history_rows needs a qualified multi-row verify, and {}'s is not{} (Gemma 3's, for one, "
+        "parts from its decode at margins up to 2.7 nats; docs/experiments/"
+        "m35-history-copy-drafts)",
+        arch,
+        recipe.multirow_verify_qualified
+            ? std::format(" for head size {} (measured: {})", facts.attention_head_dim,
+                          recipe.multirow_verify_head_dim)
+            : std::string()));
+  }
+  if (has_drafter && s.history_rows.value != 0) {
+    s.history_rows = {0U, SettingSource::kDerived, "a drafter speculates"};
+    s.ignored.emplace_back("history_rows (has a drafter)");
+  }
   return s;
 }
 
@@ -1054,6 +1096,8 @@ std::vector<ModelSettings::Line> ModelSettings::Lines() const {
       add(k, draft_wave_max);
     } else if (k == "min_draft_confidence") {
       add(k, min_draft_confidence);
+    } else if (k == "history_rows") {
+      add(k, history_rows);
     } else if (k == "wave_lanes") {
       add(k, wave_lanes);
     } else if (k == "wave_read_align") {

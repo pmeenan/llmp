@@ -157,8 +157,13 @@ struct DecodingMode {
   // The verify's plan is row-invariant (D-092's exact mode): each owner
   // reads what it reads alone.
   bool row_invariant = false;
+  // Speculation with no drafter (kSpeculative, `drafters` empty): proposals
+  // come from DecodingPolicy::history_propose over the unit's own history,
+  // at most this many a verify, which then takes this many rows and the
+  // anchor. Zero is off; drafters and a history depth do not combine.
+  std::uint32_t history_depth = 0;
   // A verify's most rows: the anchor and every drafter's depth (a
-  // cascade's), or the deepest's (alternatives').
+  // cascade's), or the deepest's (alternatives'), then history_depth.
   std::uint32_t verify_rows() const;
 };
 
@@ -224,6 +229,14 @@ struct DecodingPolicy {
   // before it only). A unit cut this way teaches no adaptive depth. Unset:
   // every proposal is verified.
   std::function<void(std::span<const std::uint32_t> slots, std::span<std::uint32_t> keep)> admit;
+  // A drafterless speculative mode's proposals (DecodingMode::history_depth):
+  // for the unit on `slot`, whose `history` is every token through its anchor
+  // (generated tokens included), up to `want` tokens that may follow it
+  // (fewer or none: the unit verifies what it has). Every proposal is a point
+  // mass the verdict judges like a drafter's.
+  std::function<std::vector<std::int32_t>(std::uint32_t slot, std::span<const std::int32_t> history,
+                                          std::uint32_t want)>
+      history_propose;
   // Alternatives: the drafter for this slot's unit (the alias policy);
   // none: the adaptive choice.
   std::function<std::optional<std::size_t>(std::uint32_t slot)> choose;

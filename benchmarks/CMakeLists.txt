@@ -37,6 +37,11 @@ target_link_libraries(llmp_lanes_bench PRIVATE llmp_scheduler llmp_warnings)
 add_executable(llmp_sampling_bench sampling_bench.cc)
 target_link_libraries(llmp_sampling_bench PRIVATE llmp_sampling llmp_warnings)
 
+# History-copy proposals replayed over recorded greedy transcripts
+# (execution/history_drafts.h; docs/experiments/m35-history-copy-drafts/).
+add_executable(llmp_history_copy_replay history_copy_replay.cc)
+target_link_libraries(llmp_history_copy_replay PRIVATE llmp_sampling llmp_warnings)
+
 # The tool-call sampler's host cost a generated token on the served
 # vocabularies (chat/tool_sampling.h; docs/experiments/tool-sampling-speed/).
 add_executable(llmp_tool_mask_bench tool_mask_bench.cc)

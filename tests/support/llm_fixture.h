@@ -390,6 +390,49 @@ class LlmFixture : public ::testing::Test {
     ASSERT_TRUE(bound) << Why(bound);
   }
 
+  // A model with no drafter that speculates from copies of its own history
+  // (DecodingMode::history_depth), built from the drafterless fake with the
+  // verify shapes and rows the production build adds. The head walks a cycle
+  // by position, the token after position p being 10 + (p + 1) % 4.
+  void StartHistoryOnly(std::uint32_t depth = 3) {
+    auto build =
+        [this, depth](
+            const rt::ModelSettings& settings) -> std::expected<rt::LlmBuildParts, std::string> {
+      auto parts = Build(/*drafters=*/false)(settings);
+      if (!parts) return parts;
+      parts->config.max_verify_rows = depth + 1;
+      parts->config.setup_shapes.push_back(
+          Wide(0, pl::Phase::kVerify, depth + 1, 256, context_rows_, slot_count_));
+      parts->mode = {.kind = en::DecodingMode::Kind::kSpeculative,
+                     .drafters = {},
+                     .combine = en::DecodingMode::Drafters::kCascade,
+                     .row_invariant = false,
+                     .history_depth = depth};
+      return parts;
+    };
+    node_ = std::make_unique<en::PagedNode>(en::NodeSettings{
+        .compute_streams = compute_streams_, .slots = 2, .copy_lane = true, .slot_bytes = kExtent});
+    ASSERT_TRUE(node_->Open());
+    const std::uint64_t fixed = node_->catalog().OccupancyOf(node_->domain()).Total().value();
+    llm_ =
+        std::make_unique<rt::Llm>(*node_, entry_, Settings(/*speculate=*/false), roles_, 0, build);
+    auto set = llm_->Setup();
+    ASSERT_TRUE(set) << Why(set);
+    ASSERT_TRUE(
+        node_->MapWorkspace(llm_->activations_needed(), std::max(llm_->pool_needed(), kExtent)));
+    ASSERT_TRUE(node_->Start(Bytes(fixed + (128 * kExtent))));
+    ASSERT_TRUE(llm_->Register());
+    node_->Run();
+    ASSERT_TRUE(llm_->Bind());
+    source_->options().transform_logits = [](pl::Phase, std::int32_t, std::int32_t pos,
+                                             std::span<float> row) {
+      std::ranges::fill(row, -100.0F);
+      row[static_cast<std::size_t>(10 + (pos + 1) % 4)] = 20.0F;
+    };
+    source_->options().transform_native_token = [](pl::Phase, std::int32_t, std::int32_t pos,
+                                                   std::int32_t) { return 10 + (pos + 1) % 4; };
+  }
+
   void Stop() {
     if (node_ == nullptr) return;
     for (std::uint32_t stream = 0; stream < compute_streams_; ++stream)

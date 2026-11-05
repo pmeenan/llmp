@@ -515,21 +515,25 @@ family" guide, and its long-context scaling work.
       Verify and commit state are also tested with acceptance forced by a
       one-token constraint, which removes drafter noise
       ([Flare](flare-assessment.md#3-speculation-details-calibration-screen-sampled-speculation)).
-- [ ] **History-copy drafts, measure first** (owner, 2026-10-20, from
-      [Flare](flare-assessment.md#7-history-copy-drafts); *in progress:
-      `ProposeHistoryCopyDrafts` helper landed; recorded agent-transcript acceptance
-      and decode-gain measurements remain open*;
-      [evidence and tests](experiments/m35-sampled-speculation-history-drafts/README.md)):
-      a proposal source
-      in the shared speculation scheduler that suffix-matches the
-      request's own history (n-grams within a bounded window) and proposes
-      what followed, merged with any learned drafter under one verify
-      budget, acceptance tracked per source in the profile above. Its q is
-      a point mass, so it is exact under today's verify rule and under
-      sampled speculation. Measure acceptance and decode gain on recorded
-      agent transcripts (code edits, repeated tool output) first; then
-      offer it to models with no drafter where their verify shapes and
-      rollback contracts exist.
+- [x] **History-copy drafts, measure first** (owner, 2026-10-20, from
+      [Flare](flare-assessment.md#7-history-copy-drafts); *measured in both
+      cases (S3, 2026-11-04); on by default for the qualified dense class*;
+      [evidence](experiments/m35-history-copy-drafts/README.md)): a proposal
+      source in the shared speculation scheduler that suffix-matches the
+      request's own history. Its q is a point mass, so it is exact under
+      today's verify rule and under sampled speculation. *With a drafter
+      (Qwen3.8-27B + MTP): measured 0.97 to 1.00 of MTP's C1/C2/C4 decode,
+      not adopted.* *Without one (`history_rows`, in the shared decode path):*
+      Llama 3.2 1B decodes 2.26 times and Qwen2.5 0.5B 2.10 times plain
+      (7 rows, geomean over C1/C2/C4) with output equal to plain within the
+      engine's own verify noise; the setting is allowed only on recipes that
+      mark their multi-row verify qualified (the dense `llama` and `qwen2`
+      mappings, head size 64) and refused elsewhere; it is on by default
+      (7 rows) for exactly that class on GGUF, after the re-measured
+      uncached-prefill rule passed (median of five runs, 1.048 at worst).
+      Gemma 3's multi-row verify is wrong today (a separate debugging task);
+      head-128 dense models, other containers and recurrent models are
+      follow-ups.
 **M3.6 generality follow-ups (owner, 2026-10-20).** The M3.6 review of
 2026-10-20 found the one-engine structure met but much family knowledge
 moved down a layer: kernel capabilities whitelist checkpoint shapes,

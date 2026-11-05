@@ -1,0 +1,12 @@
+{
+ "id": "m35-history-copy-prereg-variants-v1",
+ "written": "2026-11-04, after the first mtp, hist (suffix >= 4) and mtp_b arms and before any variant arm ran; prereg.json is unchanged",
+ "why": "The hist arm measured 0.977 / 0.968 / 0.997 of the mtp arm at C1 / C2 / C4 (a loss) while its runtime counters were not recorded (the counters skipped branch-depth verifies, fixed since). Whether a higher-precision substitution rule changes the sign is the one question left.",
+ "arms": {
+  "mtp_c": "the mtp arm again, run beside the variants (the reference for them; prereg.json's noise band N_w comes from mtp vs mtp_b)",
+  "hist4": "LLMP_DIAGNOSTIC_HISTORY_COPY=4 again, with the corrected counters",
+  "hist8": "LLMP_DIAGNOSTIC_HISTORY_COPY=8: substitute only when the last 8 tokens of history+proposals occurred earlier"
+ },
+ "adopt_rule": "prereg.json's rule applied to the variant against mtp_c: (1) r_w >= 0.98 at every width; (2) the geometric mean of r_1, r_2, r_4 >= 1.05 and >= 1 + 2 * max_w(N_w), N_w from prereg.json's mtp vs mtp_b; (3) text differences vs mtp_c <= those of mtp_b vs mtp, + 2. Any variant meeting it is adopted at its suffix length; none meeting it: nothing is adopted.",
+ "same_inputs": "corpus.json, the 8-prompt subset, 192 tokens, widths 1,2,4, the same model pair and config as prereg.json"
+}

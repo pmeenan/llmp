@@ -977,6 +977,9 @@ class Llm final : public Served {
   // need rows past the last token (Qwen3.8's MTP drafts).
   std::uint32_t usable_context() const { return context_ - std::min(context_, context_margin_); }
   bool speculative() const { return speculate_; }
+  // Speculating with drafters: a decode unit then costs a verify's rows, and
+  // prompts cannot join, run media or hidden rows.
+  bool drafted() const { return drafted_; }
   // The throughput floors the chat route figures this model's work at
   // (watchdog.h), resolved once at registration (D-103).
   Floors floors() const {
@@ -1289,6 +1292,9 @@ class Llm final : public Served {
       std::span<const std::int32_t> certain{};
       bool forced = false;
     };
+    // The prepared step verifies (its anchor alone, with no proposal): a
+    // drafterless wave of both kinds runs as one verify wave (Llm).
+    void VerifyAnchorAlone() { speculative_ = true; }
     GenerationSession(const GenerationSession&) = delete;
     GenerationSession& operator=(const GenerationSession&) = delete;
     GenerationSession(GenerationSession&&) = delete;
@@ -1358,6 +1364,7 @@ class Llm final : public Served {
     std::string refusal_;  // the last PrepareStep's deferred capacity refusal
     bool failed_prefix_valid_ = false;
     bool prepared_ = false;
+    bool speculative_ = false;  // the prepared step speculates (Llm::SpeculatesFrom)
     bool initialized_ = false, publishing_ = false;
     bool finished_ = false;
   };
@@ -1423,7 +1430,6 @@ class Llm final : public Served {
   }
   void set_min_draft_confidence(float threshold) noexcept { min_draft_confidence_ = threshold; }
   float min_draft_confidence() const noexcept { return min_draft_confidence_; }
-  void set_history_copy_fallback(bool enabled) noexcept { history_copy_fallback_ = enabled; }
   // Diagnostic (the drafter calibration screen): every judged verify's
   // drafter confidences and accepted count go to `log`
   // (ServingOptions::diagnostic_draft_calibration); unset, nothing is kept.
@@ -1435,16 +1441,15 @@ class Llm final : public Served {
   // a width without costs verifies what min_draft_confidence admits.
   using BudgetCosts = std::array<std::vector<double>, kMaxBranches + 1>;
   void set_confidence_budget_costs(BudgetCosts costs) { budget_costs_ = std::move(costs); }
-  bool history_copy_fallback() const noexcept { return history_copy_fallback_; }
-  std::vector<execution::DraftProposal> ProposeDraftsWithHistory(
-      const Branch& branch, std::span<const execution::DraftProposal> learned,
-      std::size_t max_budget) const;
 
  private:
   struct PreparedGeneration {
     GenerationSession* session = nullptr;
     Branch* branch = nullptr;
     GenerationSession::Step step;
+    // Promoted into a verify wave with no proposal (a drafterless model): its
+    // verify takes its anchor alone, whatever its history says.
+    bool anchor_only = false;
     std::vector<float> row;
     std::vector<std::int32_t> kept;
     std::vector<std::vector<float>> logits;
@@ -1617,7 +1622,7 @@ class Llm final : public Served {
   // What a spill would write, excluding unchanged retained extents.
   std::uint64_t SpillWriteBytesFor(const Branch& branch) const;
   Status PrepareDecodeStateFor(Branch& branch, std::uint32_t pos, std::uint32_t left,
-                               std::uint32_t certain_rows = 0);
+                               std::uint32_t certain_rows = 0, bool speculative = false);
 
   std::uint64_t UsedStateBytesFor(const Branch& branch) const;
   std::vector<engine::LiveState::Range> UsedStateRangesFor(const Branch& branch) const;
@@ -1726,7 +1731,8 @@ class Llm final : public Served {
   std::optional<std::uint32_t> configured_rows_;  // the configuration's prefill_chunk
   std::uint32_t context_ = config::kDefaultContext;
   bool speculate_ = false;
-  bool bos_ = false;  // EncodeText puts BOS first
+  bool drafted_ = false;  // speculating with drafters (history copies alone do not)
+  bool bos_ = false;      // EncodeText puts BOS first
   StartupReaderLoan chat_reader_;
   // One reusable node-lifetime high-water pool, with a separate live asset
   // charge. Payload members below die before their charge returns to the pool.
@@ -1794,7 +1800,7 @@ class Llm final : public Served {
   bool ReclaimFor(const Branch& branch);
 
  private:
-  std::uint32_t StepTokenBoundFor(const Branch& branch, std::uint32_t left) const;
+  std::uint32_t StepTokenBoundFor(const Branch& branch, std::uint32_t left, bool speculative) const;
 
   bool ReserveTokens(Branch& branch, std::vector<std::int32_t>& tokens, MemoryCharge& charge,
                      std::size_t capacity);
@@ -1853,6 +1859,10 @@ class Llm final : public Served {
   // after anything that changes its state from outside a unit.
   void ResetDrafters(std::uint32_t slot);
   void SyncDrafters(std::span<const engine::DecodeWork> work);
+  static constexpr std::size_t kHistoryMinNgram = 4;
+  std::vector<std::int32_t> HistoryProposals(std::span<const std::int32_t> history,
+                                             std::uint32_t want) const;
+  bool SpeculatesFrom(std::span<const std::int32_t> history, const Branch& branch) const;
   std::uint32_t Slot(const Branch& branch) const { return BranchIndex(branch); }
   Status Built() const;
   engine::DecodingPolicy Policy();
@@ -1920,7 +1930,11 @@ class Llm final : public Served {
   std::uint32_t speculative_wave_width_ = 0;  // RunSpeculative's units, for the record
   std::uint64_t speculative_waves_ = 0;       // RunSpeculative's serial, for the record
   float min_draft_confidence_ = 0.0f;
-  bool history_copy_fallback_ = false;
+  bool history_only_ = false;  // drafterless speculation from history copies
+  // Per slot, for the wave in hand: its unit verifies its anchor alone (it was
+  // promoted into a verify wave without a proposal), whatever its history says,
+  // so a proposal can never outgrow the one row its state reserved.
+  std::array<bool, kMaxBranches> anchor_only_{};
   // The runner reads back refused device choices' head rows (Setup's
   // ModelRunner::retains_head_rows), and each slot's from its last step.
   bool head_rows_ = false;

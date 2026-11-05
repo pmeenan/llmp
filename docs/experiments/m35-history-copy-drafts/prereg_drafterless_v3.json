@@ -1,0 +1,25 @@
+{
+ "id": "m35-history-copy-prereg-drafterless-v3",
+ "written": "2026-11-04, after the review of the drafterless tree (S3.md) and the S1/S2 changes, before any arm of this version ran",
+ "supersedes": "prereg_drafterless_v2.json's rule 3' (borrowed 0.5-nat bound) and its 'first parting only' check; rules 1 and 2 of prereg_drafterless.json stand. Llama 3.2 1B's earlier arms are re-evaluated under this version after the fact (declared here); every arm below is new, on the final tree.",
+ "models": {
+  "llama32": "Llama 3.2 1B Instruct Q4_K_M (v1 522a36e6...)",
+  "qwen25": "Qwen2.5 0.5B Instruct FP16 GGUF (v1 imported from ggml-org/Qwen2.5-0.5B-Instruct-GGUF@9217f5db), same dense mapping family as Llama's"
+ },
+ "A_exactness": {
+  "workload": "the 60 corpus prompts, literal route, greedy, 320 tokens, one request at a time, token IDs and top 5 logprobs (run.py capture --top 5); arms plain, plain_b, h3 (history_rows 3), h7",
+  "noise": "N = the largest |logprob of the chosen token in the arm - in plain|, over every position of every prompt's shared prefix (before the arm first parts from plain): the engine's own measured verify-versus-decode noise",
+  "pass": "all of: (i) plain_b is equal to plain on every prompt; (ii) N <= 0.25 nats (a verify noisier than that is not rounding); (iii) each prompt's first parting is at a position where plain's top-1 minus top-2 logprob is <= 2N and the arm's token is plain's second choice. Only each prompt's first parting is checked; the shared-prefix bound (ii) covers every earlier position."
+ },
+ "B_speed": {
+  "workload": "corpus.json, 8 prompts, chat route, greedy, streamed, 192 tokens, widths C1, C2, C4, prefix cached, one untimed warm pass per width; arms plain, plain_b, h3, h7, and h7_split (h7 with LLMP_DIAGNOSTIC_HISTORY_SPLIT=1, the earlier two-waves-per-round form)",
+  "metric": "aggregate decode tokens/s as in prereg_drafterless.json",
+  "rules_1_2": "an arm passes when arm/plain >= 0.98 at every width and the geometric mean of the ratios >= 1.05 and >= 1 + 2 * max_w |plain_b/plain - 1|",
+  "S2_single_wave": "the one-wave form (default code) is adopted iff h7/h7_split >= 0.98 at C2 and C4 on both models and the geometric mean over C2 and C4 >= 1.00; otherwise the split form is restored in the tree"
+ },
+ "C_uncached_prefill": {
+  "workload": "as B at C2 and C4 with run.py --salt (a nonce opens every request: nothing is cached) for plain and h7",
+  "pass": "the mean time to the first chunk with h7 <= 1.05 x plain's, at C2 and C4, on both models"
+ },
+ "D_default": "history_rows = 7 becomes the default (ServingRecipe::default_history_rows on the dense recipe that Llama and Qwen2 map to; every other recipe stays off, and an unqualified recipe refuses the setting) iff, on BOTH models, h7 passes A and B rules 1-2 and C. Otherwise the default stays 0 and the setting remains opt-in on the qualified recipe."
+}

@@ -1863,3 +1863,33 @@ C12 −11.5% (failed). Approval at 12 slots: under D-102 no count cap
 from a speed cell; the C12 decode and greedy failures are accepted by the
 orchestrator (2026-11-04). Widening keys on `WeightRole::small_parameter`.
 Owed items in BACKLOG.
+
+## S3: history-copy drafts (2026-11-04)
+
+Replay of `ProposeHistoryCopyDrafts` over 60 recorded agent transcripts
+(Qwen3.8-27B and Gemma 3 4B): 80.6% / 80.5% of proposals accepted at width 3.
+Beside a drafter (Qwen3.8-27B + MTP, pre-registered `s3-*` jobs on `spark`)
+substituting history tokens for the drafter's measured 0.977 / 0.968 / 0.997
+(suffix >= 4) and 1.005 / 0.995 / 0.988 (suffix >= 8) of MTP's C1 / C2 / C4
+decode; where history disagreed with MTP it was accepted 10 of 160 times: not
+wired. Without a drafter the shared decode path speculates from history copies
+(`DecodingMode::history_depth`, `DecodingPolicy::history_propose`, the setting
+`history_rows`). After the Opus review (B1, S1 to S6) the setting is refused
+on any recipe that does not mark `multirow_verify_qualified` (only the dense
+`llama` and `qwen2` do), the drafter-only refusals follow `Llm::drafted()`,
+and a mixed wave is one verify wave (1.10 to 1.17 times the two-wave form).
+Final-tree arms (`prereg_drafterless_v3.json`): Llama 3.2 1B 2.26 and Qwen2.5
+0.5B 2.10 times plain (7 rows, geomean over C1/C2/C4), output equal to plain
+within the engine's measured verify noise (N 0.17 and 0.007 nats, first
+partings at margins up to 0.22 and 0.002); Gemma 3 4B fails (N up to 1.34
+nats, partings up to 2.75) and is refused. The uncached prefill rule gave
+Qwen2.5 1.074 at C4 from one sample (limit 1.05, inside plain's own 5.6%
+spread); re-measured as pre-registered in v4 (median of five alternating runs
+per arm) it passes on both models (worst 1.048), so `history_rows = 7` is the
+default for GGUF `llama` and `qwen2` at head size 64 only (round-2 review R2-S2:
+the qualification is keyed on the mapping and the verify kernel class, and head
+128 is refused until a checkpoint passes). The prompt-only `Branch::history()` fallback is removed; unit tests
+cover generated-token visibility, rejection and rollback, the mixed wave,
+history_rows = 0, the setup shapes and the settings. The Gemma 3 multi-row
+finding is open (a separate debugger). Evidence:
+`docs/experiments/m35-history-copy-drafts/`.

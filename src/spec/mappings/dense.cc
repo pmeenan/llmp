@@ -286,6 +286,21 @@ constexpr std::array kQwen2Dialects{
                   .null_semantics = kQwen2HfNulls,
                   .tensor_presence = kTrellisHeadPresence},
 };
+// The dense pre-norm decoder's serving route: the default recipe, plus the
+// multi-row verify that `history_rows` needs. Measured on exactly two
+// checkpoints, both with head size 64: Llama 3.2 1B Instruct Q4_K_M (GGUF)
+// and Qwen2.5 0.5B Instruct FP16 (GGUF) (docs/experiments/
+// m35-history-copy-drafts). The qualification and the default are for that
+// kernel class only: a model of another head size (Llama 3.x 8B and up, Qwen2.5
+// 7B and up: 128) is refused until one passes the experiment's exactness rule,
+// and the default holds for the GGUF container.
+constexpr ServingRecipe kDenseServing{.family = "generic",
+                                      .name = "default",
+                                      .prefill_rows = 4096,
+                                      .default_history_rows = 7,
+                                      .multirow_verify_qualified = true,
+                                      .multirow_verify_head_dim = 64};
+
 constexpr Mapping kQwen2Mapping{
     .architecture = "qwen2",
     .version = 1,
@@ -296,6 +311,7 @@ constexpr Mapping kQwen2Mapping{
     .tensors = kGgufTensors,
     .params = kQwen2Params,
     .policies = kDensePolicies,
+    .serving = &kDenseServing,
     .containers = kContainers,
     .dialects = kQwen2Dialects,
 };
@@ -345,7 +361,8 @@ constexpr std::array<SourceDialect, 3> DenseDialects(std::string_view architectu
                         .tensor_presence = kTrellisHeadPresence}};
 }
 constexpr Mapping DenseMapping(std::string_view architecture,
-                               std::span<const SourceDialect> dialects) {
+                               std::span<const SourceDialect> dialects,
+                               const ServingRecipe* serving = nullptr) {
   return {.architecture = architecture,
           .version = 1,
           .pipeline = PipelineKind::kLlm,
@@ -355,12 +372,13 @@ constexpr Mapping DenseMapping(std::string_view architecture,
           .tensors = kDenseGgufTensors,
           .params = kDenseCanonicalParams,
           .policies = kDensePolicies,
+          .serving = serving,
           .containers = kContainers,
           .dialects = dialects};
 }
 constexpr auto kLlamaDialects = DenseDialects("llama", kLlamaAuxiliary);
 constexpr auto kMistralDialects = DenseDialects("mistral", kMistralAuxiliary);
-constexpr Mapping kLlamaMapping = DenseMapping("llama", kLlamaDialects);
+constexpr Mapping kLlamaMapping = DenseMapping("llama", kLlamaDialects, &kDenseServing);
 constexpr Mapping kMistralMapping = DenseMapping("mistral", kMistralDialects);
 
 constexpr std::array<std::string_view, 1> kGgufOnlyContainers{"gguf"};

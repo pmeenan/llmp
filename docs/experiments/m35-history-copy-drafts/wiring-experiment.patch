@@ -1,0 +1,360 @@
+diff --git a/src/runtime/commands.h b/src/runtime/commands.h
+index acdc24db..a0d1c032 100644
+--- a/src/runtime/commands.h
++++ b/src/runtime/commands.h
+@@ -162,6 +162,11 @@ struct ServingOptions {
+   // Absent from configuration; the service sets it from
+   // LLMP_DIAGNOSTIC_CONFIDENCE_BUDGET.
+   std::string diagnostic_confidence_budget;
++  // History-copy drafts' matched measurement (Llm::set_history_copy_fallback,
++  // docs/experiments/m35-history-copy-drafts): the shortest suffix, in
++  // tokens, a history-copy proposal needs; 0 is off. Absent from
++  // configuration; the service sets it from LLMP_DIAGNOSTIC_HISTORY_COPY.
++  std::size_t diagnostic_history_copy_min_ngram = 0;
+ };
+ 
+ struct ChatOptions {
+diff --git a/src/runtime/llm_execution.cc b/src/runtime/llm_execution.cc
+index b48c0ad3..014426d2 100644
+--- a/src/runtime/llm_execution.cc
++++ b/src/runtime/llm_execution.cc
+@@ -341,11 +341,12 @@ std::string Llm::violations() const {
+ 
+ std::string Llm::extra() const {
+   return std::format(
+-      R"({{"engine":"component","architecture":"{}","slots":{},"speculative":{},"verify_rows":{},"joined_prefill_steps":{},"joined_prefill_rows":{},"joined_causal_steps":{},"joined_causal_rows":{},"joined_waves":{},"joined_units":{},"speculative_units":{},"drafted":{},"accepted":{},"discarded":{},"budget_trimmed":{},"greedy_tokens":{},"head_rows":{},"reads_head_rows":{},"runner":{}}})",
++      R"({{"engine":"component","architecture":"{}","slots":{},"speculative":{},"verify_rows":{},"joined_prefill_steps":{},"joined_prefill_rows":{},"joined_causal_steps":{},"joined_causal_rows":{},"joined_waves":{},"joined_units":{},"speculative_units":{},"drafted":{},"accepted":{},"discarded":{},"budget_trimmed":{},"history_matches":{},"history_drafted":{},"history_accepted":{},"greedy_tokens":{},"head_rows":{},"reads_head_rows":{},"runner":{}}})",
+       architecture_, slots_, speculate_, verify_rows_, counts_.joined_prefill_steps,
+       counts_.joined_prefill_rows, counts_.joined_causal_steps, counts_.joined_causal_rows,
+       counts_.joined_waves, counts_.joined_units, counts_.speculative_units, counts_.drafted,
+-      counts_.accepted, counts_.discarded, counts_.budget_trimmed, counts_.greedy_tokens,
++      counts_.accepted, counts_.discarded, counts_.budget_trimmed, counts_.history_matches, counts_.history_drafted,
++      counts_.history_accepted, counts_.greedy_tokens,
+       counts_.head_rows, head_rows_, runner_ ? runner_->report_json() : std::string("{}"));
+ }
+ 
+@@ -504,28 +505,68 @@ std::expected<std::span<const float>, std::string> Llm::LogitsRow(
+ // ------------------------------------------------------------- decoding
+ 
+ std::vector<execution::DraftProposal> Llm::ProposeDraftsWithHistory(
+-    const Branch& branch, std::span<const execution::DraftProposal> learned,
++    std::span<const std::int32_t> history, std::span<const execution::DraftProposal> learned,
+     std::size_t max_budget) const {
+   if (learned.size() >= max_budget) {
+     return std::vector<execution::DraftProposal>(
+         learned.begin(), learned.begin() + static_cast<std::ptrdiff_t>(max_budget));
+   }
+-  const auto base_history = branch.history();
+   if (learned.empty()) {
+-    const auto history_copy = execution::ProposeHistoryCopyDrafts(base_history, max_budget);
++    const auto history_copy = execution::ProposeHistoryCopyDrafts(
++        history, max_budget, execution::kDefaultHistoryWindow, 8, history_copy_min_ngram_);
+     return execution::MergeDraftProposals(learned, history_copy, max_budget);
+   }
+   std::vector<std::int32_t> extended;
+-  extended.reserve(base_history.size() + learned.size());
+-  extended.insert(extended.end(), base_history.begin(), base_history.end());
++  extended.reserve(history.size() + learned.size());
++  extended.insert(extended.end(), history.begin(), history.end());
+   for (const auto& p : learned) {
+     extended.push_back(p.token);
+   }
+   const auto history_copy =
+-      execution::ProposeHistoryCopyDrafts(extended, max_budget - learned.size());
++      execution::ProposeHistoryCopyDrafts(extended, max_budget - learned.size(),
++                                          execution::kDefaultHistoryWindow, 8,
++                                          history_copy_min_ngram_);
+   return execution::MergeDraftProposals(learned, history_copy, max_budget);
+ }
+ 
++// The history-copy token for the unit's next depth: the unit's own history
++// through its anchor (the engine's DecodeWork::history, never the branch's,
++// which lacks the tokens generated since its prompt), then the proposals so
++// far in the unit (`slot`'s recorded ones and `pending`, this call's earlier
++// ones), suffix-matched against the request's earlier tokens.
++std::optional<std::int32_t> Llm::HistoryCopyToken(std::uint32_t slot,
++                                                  std::span<const std::int32_t> pending) {
++  if (!history_copy_fallback_) return std::nullopt;
++  const auto history = step_history_.at(slot);
++  if (history.empty()) return std::nullopt;
++  const auto& recorded = draft_proposals_.at(slot);
++  const std::size_t tail = std::min(history.size(), execution::kDefaultHistoryWindow + 16);
++  std::vector<std::int32_t> extended;
++  extended.reserve(tail + recorded.size() + pending.size());
++  extended.insert(extended.end(), history.end() - static_cast<std::ptrdiff_t>(tail),
++                  history.end());
++  for (const auto& meta : recorded) extended.push_back(meta.token);
++  extended.insert(extended.end(), pending.begin(), pending.end());
++  const auto copied = execution::ProposeHistoryCopyDrafts(
++      extended, 1, execution::kDefaultHistoryWindow, 8, history_copy_min_ngram_);
++  if (copied.empty() || copied.front().token < 0 ||
++      std::cmp_greater_equal(copied.front().token, logit_width_))
++    return std::nullopt;
++  ++counts_.history_matches;
++  return copied.front().token;
++}
++
++// Of a verify's `judged` drafts, how many were history-copy proposals and how
++// many of those the target kept (the first `accepted` drafts were kept).
++void Llm::CountHistoryCopy(std::uint32_t slot, std::size_t judged, std::size_t accepted) {
++  const auto& proposals = draft_proposals_.at(slot);
++  for (std::size_t i = 0; i < std::min(judged, proposals.size()); ++i) {
++    if (!proposals[i].from_history) continue;
++    ++counts_.history_drafted;
++    if (i < accepted) ++counts_.history_accepted;
++  }
++}
++
+ en::DecodingPolicy Llm::Policy() {
+   en::DecodingPolicy policy;
+   // A drafter's proposal a row: its head's most likely token (or sampled draft
+@@ -571,28 +612,15 @@ en::DecodingPolicy Llm::Policy() {
+         slot_confs.insert(slot_confs.end(), readback_confs->begin(), readback_confs->end());
+       }
+       auto& slot_proposals = draft_proposals_.at(slot);
+-      if (history_copy_fallback_ && b && tokens.size() < want) {
+-        const std::size_t prior_count = slot_proposals.size();
+-        std::vector<execution::DraftProposal> learned;
+-        learned.reserve(prior_count + tokens.size());
+-        for (const auto& prev : slot_proposals) {
+-          learned.push_back(
+-              execution::DraftProposal{.token = prev.token,
+-                                       .source = execution::ProposalSource::kLearnedDrafter,
+-                                       .confidence = 1.0f});
+-        }
+-        for (const auto tok : tokens) {
+-          learned.push_back(
+-              execution::DraftProposal{.token = tok,
+-                                       .source = execution::ProposalSource::kLearnedDrafter,
+-                                       .confidence = 1.0f});
+-        }
+-        const auto merged = ProposeDraftsWithHistory(**b, learned, prior_count + want);
+-        tokens.clear();
+-        tokens.reserve(merged.size() > prior_count ? merged.size() - prior_count : 0);
+-        for (std::size_t k = prior_count; k < merged.size(); ++k) {
+-          if (merged[k].token >= 0 && std::cmp_less(merged[k].token, logit_width_)) {
+-            tokens.push_back(merged[k].token);
++      // History-copy proposals stand in for the drafter's where the request's
++      // own history says what comes next (greedy, point-mass proposals only).
++      std::vector<bool> from_history(tokens.size(), false);
++      if (history_copy_fallback_ && !readback_confs && !(b && sampling(**b))) {
++        for (std::size_t i = 0; i < tokens.size(); ++i) {
++          const auto copied = HistoryCopyToken(slot, std::span(tokens).first(i));
++          if (copied && *copied != tokens[i]) {
++            tokens[i] = *copied;
++            from_history[i] = true;
+           }
+         }
+       }
+@@ -600,12 +628,13 @@ en::DecodingPolicy Llm::Policy() {
+         (*b)->draft_logits_scratch_.clear();
+       }
+       const std::uint64_t base_pos = std::uint64_t{runner_->slots().positions(slot)} + 1;
+-      for (const auto tok : tokens) {
++      for (std::size_t i = 0; i < tokens.size(); ++i) {
+         slot_proposals.push_back(DraftProposalMeta{.kind = DraftProposalKind::kPointMass,
+-                                                   .token = tok,
++                                                   .token = tokens[i],
+                                                    .position = base_pos + slot_proposals.size(),
+                                                    .logits_offset = 0,
+-                                                   .logits_size = 0});
++                                                   .logits_size = 0,
++                                                   .from_history = from_history[i]});
+       }
+       return tokens;
+     }
+@@ -684,6 +713,7 @@ en::DecodingPolicy Llm::Policy() {
+       bool sampled_distribution = false;
+       std::size_t sampled_offset = 0;
+       std::size_t sampled_size = 0;
++      bool from_history = false;
+       if (b && sampling(**b) && (identity || injective_shortlist)) {
+         auto& scratch_logits = (*b)->draft_logits_scratch_;
+         sampled_offset = scratch_logits.size();
+@@ -725,6 +755,13 @@ en::DecodingPolicy Llm::Policy() {
+         auto token = en::DrafterHeadToken(drafter_spec, selected_index, logit_width_);
+         if (!token) return Error(token.error());
+         selected_token = *token;
++        if (history_copy_fallback_ && !extracted_confs) {
++          const auto copied = HistoryCopyToken(slot, {});
++          if (copied && *copied != selected_token) {
++            selected_token = *copied;
++            from_history = true;
++          }
++        }
+       }
+       if (selected_token < 0 || std::cmp_greater_equal(selected_token, logit_width_)) {
+         return Error("a draft returned a token outside the target vocabulary");
+@@ -741,33 +778,11 @@ en::DecodingPolicy Llm::Policy() {
+                                                    .token = selected_token,
+                                                    .position = position,
+                                                    .logits_offset = 0,
+-                                                   .logits_size = 0});
++                                                   .logits_size = 0,
++                                                   .from_history = from_history});
+       }
+     }
+     rollback_guard.committed = true;
+-    if (history_copy_fallback_ && b && proposed.size() < want) {
+-      const std::size_t prior_count =
+-          slot_proposals.size() >= proposed.size() ? slot_proposals.size() - proposed.size() : 0;
+-      std::vector<execution::DraftProposal> learned;
+-      learned.reserve(slot_proposals.size());
+-      for (const auto& prev : slot_proposals) {
+-        learned.push_back(
+-            execution::DraftProposal{.token = prev.token,
+-                                     .source = execution::ProposalSource::kLearnedDrafter,
+-                                     .confidence = 1.0f});
+-      }
+-      const auto merged = ProposeDraftsWithHistory(**b, learned, prior_count + want);
+-      for (std::size_t k = slot_proposals.size(); k < merged.size(); ++k) {
+-        if (merged[k].token >= 0 && std::cmp_less(merged[k].token, logit_width_)) {
+-          proposed.push_back(merged[k].token);
+-          slot_proposals.push_back(DraftProposalMeta{.kind = DraftProposalKind::kPointMass,
+-                                                     .token = merged[k].token,
+-                                                     .position = base_pos + slot_proposals.size(),
+-                                                     .logits_offset = 0,
+-                                                     .logits_size = 0});
+-        }
+-      }
+-    }
+     return proposed;
+   };
+   // The wave's admission of its drafts (confidence-budgeted verification,
+@@ -865,6 +880,8 @@ en::DecodingPolicy Llm::Policy() {
+                                               verified.size() - 1, accepted_drafts);
+         record_calibration(verified.size() - 1, accepted_drafts);
+       }
++      if (verdict && verified.size() > 1)
++        CountHistoryCopy(slot, verified.size() - 1, verdict->keep > 0 ? verdict->keep - 1 : 0);
+       return verdict;
+     }
+     auto rows = HeadRows(outputs);
+@@ -945,6 +962,7 @@ en::DecodingPolicy Llm::Policy() {
+                                             verified.size() - 1, accepted_drafts);
+       record_calibration(verified.size() - 1, accepted_drafts);
+     }
++    if (verified.size() > 1) CountHistoryCopy(slot, verified.size() - 1, accepted_drafts);
+     draft_proposals_.at(slot).clear();
+     draft_confidences_.at(slot).clear();
+     en::Verdict verdict{.keep = m + 1, .tokens = {}};
+@@ -1109,6 +1127,7 @@ void Llm::ResetDrafters(std::uint32_t slot) {
+ void Llm::SyncDrafters(std::span<const en::DecodeWork> work) {
+   if (!speculative_) return;
+   for (const en::DecodeWork& w : work) {
++    if (w.slot < step_history_.size()) step_history_[w.slot] = w.history;
+     if (w.slot < reset_.size() && reset_[w.slot]) {
+       speculative_->Reset(w.slot);
+       reset_[w.slot] = false;
+diff --git a/src/runtime/serve_api.cc b/src/runtime/serve_api.cc
+index f572765a..899bf35f 100644
+--- a/src/runtime/serve_api.cc
++++ b/src/runtime/serve_api.cc
+@@ -207,6 +207,11 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
+       costs != nullptr && costs[0] != '\0') {
+     serving.diagnostic_confidence_budget = costs;
+   }
++  // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread starts
++  if (const char* ngram = std::getenv("LLMP_DIAGNOSTIC_HISTORY_COPY");
++      ngram != nullptr && ngram[0] != '\0') {
++    serving.diagnostic_history_copy_min_ngram = std::strtoull(ngram, nullptr, 10);
++  }
+   {
+     Server server(config, roles, serving, log);
+     server.SetPatience(&patience);
+diff --git a/src/runtime/serving.cc b/src/runtime/serving.cc
+index 84e4917c..36710c6e 100644
+--- a/src/runtime/serving.cc
++++ b/src/runtime/serving.cc
+@@ -292,6 +292,12 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
+           Log(std::format("model {}: confidence-budgeted verification on {} (a diagnostic)",
+                           entry.name, options_.diagnostic_confidence_budget));
+         }
++        if (options_.diagnostic_history_copy_min_ngram != 0 && entry.drafter) {
++          llm->set_history_copy_fallback(true);
++          llm->set_history_copy_min_ngram(options_.diagnostic_history_copy_min_ngram);
++          Log(std::format("model {}: history-copy drafts on, suffix >= {} tokens (a diagnostic)",
++                          entry.name, options_.diagnostic_history_copy_min_ngram));
++        }
+         models_.push_back(std::move(llm));
+         return {};
+       }
+diff --git a/src/runtime/serving.h b/src/runtime/serving.h
+index 43acece1..b1ca7fe6 100644
+--- a/src/runtime/serving.h
++++ b/src/runtime/serving.h
+@@ -1411,6 +1411,8 @@ class Llm final : public Served {
+     std::uint64_t joined_waves = 0, joined_units = 0;
+     std::uint64_t speculative_units = 0, drafted = 0, accepted = 0, discarded = 0;
+     std::uint64_t budget_trimmed = 0;  // drafts the wave's admission did not verify
++    // Of `drafted` and `accepted`, the history-copy proposals (verify judged).
++    std::uint64_t history_matches = 0, history_drafted = 0, history_accepted = 0;
+     std::uint64_t greedy_tokens = 0;
+     std::uint64_t head_rows = 0;  // refused device choices' rows read back
+   };
+@@ -1424,6 +1426,12 @@ class Llm final : public Served {
+   void set_min_draft_confidence(float threshold) noexcept { min_draft_confidence_ = threshold; }
+   float min_draft_confidence() const noexcept { return min_draft_confidence_; }
+   void set_history_copy_fallback(bool enabled) noexcept { history_copy_fallback_ = enabled; }
++  // History-copy proposals replace the drafter's token at a depth when the
++  // request's own history (through the anchor and the proposals so far) holds
++  // an earlier occurrence of its last `min_ngram` or more tokens.
++  void set_history_copy_min_ngram(std::size_t min_ngram) noexcept {
++    history_copy_min_ngram_ = min_ngram;
++  }
+   // Diagnostic (the drafter calibration screen): every judged verify's
+   // drafter confidences and accepted count go to `log`
+   // (ServingOptions::diagnostic_draft_calibration); unset, nothing is kept.
+@@ -1437,7 +1445,7 @@ class Llm final : public Served {
+   void set_confidence_budget_costs(BudgetCosts costs) { budget_costs_ = std::move(costs); }
+   bool history_copy_fallback() const noexcept { return history_copy_fallback_; }
+   std::vector<execution::DraftProposal> ProposeDraftsWithHistory(
+-      const Branch& branch, std::span<const execution::DraftProposal> learned,
++      std::span<const std::int32_t> history, std::span<const execution::DraftProposal> learned,
+       std::size_t max_budget) const;
+ 
+  private:
+@@ -1853,6 +1861,9 @@ class Llm final : public Served {
+   // after anything that changes its state from outside a unit.
+   void ResetDrafters(std::uint32_t slot);
+   void SyncDrafters(std::span<const engine::DecodeWork> work);
++  std::optional<std::int32_t> HistoryCopyToken(std::uint32_t slot,
++                                               std::span<const std::int32_t> pending);
++  void CountHistoryCopy(std::uint32_t slot, std::size_t judged, std::size_t accepted);
+   std::uint32_t Slot(const Branch& branch) const { return BranchIndex(branch); }
+   Status Built() const;
+   engine::DecodingPolicy Policy();
+@@ -1903,6 +1914,9 @@ class Llm final : public Served {
+     std::uint64_t position = 0;
+     std::size_t logits_offset = 0;
+     std::size_t logits_size = 0;
++    // The token is a history-copy proposal (execution/history_drafts.h)
++    // standing in for the drafter's own at this depth.
++    bool from_history = false;
+   };
+ 
+   // Per slot: its drafters' cursors to reset before its next speculative
+@@ -1921,6 +1935,10 @@ class Llm final : public Served {
+   std::uint64_t speculative_waves_ = 0;       // RunSpeculative's serial, for the record
+   float min_draft_confidence_ = 0.0f;
+   bool history_copy_fallback_ = false;
++  std::size_t history_copy_min_ngram_ = 4;
++  // Per slot: the unit's history through its anchor (the engine's
++  // DecodeWork::history), valid from SyncDrafters to the end of the step.
++  std::array<std::span<const std::int32_t>, kMaxBranches> step_history_{};
+   // The runner reads back refused device choices' head rows (Setup's
+   // ModelRunner::retains_head_rows), and each slot's from its last step.
+   bool head_rows_ = false;
+diff --git a/tests/unit/engine_llm_test.cc b/tests/unit/engine_llm_test.cc
+index 105deb18..64294766 100644
+--- a/tests/unit/engine_llm_test.cc
++++ b/tests/unit/engine_llm_test.cc
+@@ -2634,7 +2634,7 @@ TEST_F(EngineLlmTest, SampledSpeculativeVerificationTracksAcceptanceProfileAndHi
+   // Verify history-copy fallback merges with learned drafts when budget remains.
+   const std::array<llmp::execution::DraftProposal, 1> learned{llmp::execution::DraftProposal{
+       .token = 8, .source = llmp::execution::ProposalSource::kLearnedDrafter, .confidence = 1.0f}};
+-  const auto merged = llm_->ProposeDraftsWithHistory(BranchAt(0), learned, 3);
++  const auto merged = llm_->ProposeDraftsWithHistory(BranchAt(0).history(), learned, 3);
+   ASSERT_GE(merged.size(), 2U);
+   EXPECT_EQ(merged[0].token, 8);
+   EXPECT_EQ(merged[1].token, 9);

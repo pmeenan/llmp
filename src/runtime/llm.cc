@@ -217,7 +217,7 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
 std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::BeginHiddenPrompt(
     std::span<const std::int32_t> tokens, std::span<const engine::RowSpan> select,
     engine::HiddenPort port) & {
-  if (model_.speculate_ || model_.speculative_)
+  if (model_.drafted_)
     return Error("a hidden prompt runs on a target without drafters");
   if (port.bytes == 0) return Error("a hidden prompt needs its device port");
   // Its chunk shapes were measured at setup (ComponentSetupShapes'
@@ -267,7 +267,7 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
   if (media.empty()) return Error("a media prompt names no media rows");
   // A drafter's steps read the prompt's tokens (and a placeholder is not
   // what the media holds): refused rather than speculating on them.
-  if (model_.speculate_ || model_.speculative_)
+  if (model_.drafted_)
     return Error("a media prompt runs on a target without drafters");
   // Its chunk shapes were measured at setup (ComponentSetupShapes'
   // injected_prompts), which sized the staging of their rows.

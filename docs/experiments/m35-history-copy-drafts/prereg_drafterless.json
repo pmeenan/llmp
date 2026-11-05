@@ -1,0 +1,20 @@
+{
+ "id": "m35-history-copy-prereg-drafterless-v1",
+ "written": "2026-11-04, after the drafterless proposer hook (DecodingMode::history_depth, DecodingPolicy::history_propose, model setting history_rows) was built and before any drafterless end-to-end arm ran",
+ "question": "Does a model with no drafter decode faster when it speculates from copies of its own history (history_rows), with greedy output equal to plain decode?",
+ "models": {
+  "gemma3": "Gemma 3 4B QAT Q4_0, v1 e6174d3a... (ggml-org/gemma-3-4b-it-qat-GGUF@bbcac0d0), context 4096",
+  "llama32": "Llama 3.2 1B Instruct Q4_K_M, v1 from bartowski/Llama-3.2-1B-Instruct-GGUF@067b946c, context 4096"
+ },
+ "workload": "corpus.json, 8 prompts chosen by run.py (one per category in turn), chat route, greedy, streamed, max_tokens 192, widths C1, C2, C4 (a width the model refuses is reported as refused, not dropped silently), prefix cached, one untimed warm pass per width",
+ "arms": {
+  "plain": "no history_rows",
+  "plain_b": "plain again, for self-variance",
+  "h3": "history_rows = 3 (verify of 4 rows)",
+  "h7": "history_rows = 7 (verify of 8 rows)"
+ },
+ "metric": "aggregate decode tokens/s: for each request (completion_tokens - 1) / (last chunk - first chunk); a width's value is the mean per-request rate times the width",
+ "noise_band_N_w": "|plain_b / plain - 1| at width w, per model",
+ "adopt_rule": "A history arm passes on a model when all of: (1) r_w = arm / plain >= 0.98 at every width w measured; (2) the geometric mean of r over the widths >= 1.05 and >= 1 + 2 * max_w(N_w); (3) prompts whose text differs from plain's <= prompts whose plain_b text differs from plain's, + 2, at each width. History speculation is made the default for drafterless models (history_rows derived from the passing arm with the higher geomean, overridable per alias, 0 turning it off) only if it passes on every measured model; otherwise it stays off (history_rows 0) and the setting remains an opt-in.",
+ "also_reported": "drafted / accepted from the runtime's final stats, per-width ratios for every arm, each text difference's first divergent position"
+}

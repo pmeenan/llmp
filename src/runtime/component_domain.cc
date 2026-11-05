@@ -46,7 +46,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
         layouts[i].max_rows > layouts[i].context || batching[i].max_segments == 0 ||
         batching[i].max_segments > engine::kMaxRequestSlots)
       return Error("setup measurement lacks an actual component row capacity");
-  std::uint64_t verify = mode.drafters.empty() ? 0 : 1;
+  std::uint64_t verify =
+      (mode.drafters.empty() && mode.history_depth == 0) ? 0 : 1 + mode.history_depth;
   for (const auto& draft : mode.drafters) {
     if (draft.stage == 0 || draft.stage >= layouts.size() || draft.max_depth == 0)
       return Error("setup measurement has an invalid drafter stage");
@@ -60,7 +61,8 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
   // frontiers, prompt/decode in both output modes, then complete draft frontiers.
   // The ordinary construction payment owns this schedule inventory. Explicit
   // diagnostic entries add exactly their separately prepaid vector capacity.
-  std::size_t capacity = 8 + (mode.drafters.empty() ? 0U : 4U) + (injected_prompts ? 4U : 0U);
+  std::size_t capacity = 8 + ((mode.drafters.empty() && mode.history_depth == 0) ? 0U : 4U) +
+                         (injected_prompts ? 4U : 0U);
   for (const auto& draft : mode.drafters)
     if (__builtin_add_overflow(capacity, std::size_t{4} + (draft.catch_up ? 8U : 0U), &capacity))
       return Error("setup shape capacity overflows");
@@ -211,7 +213,8 @@ std::expected<std::shared_ptr<const engine::NumericalDomain>, std::string> Compo
     const std::shared_ptr<engine::ExecutionMetadataAllowance>& allowance,
     std::function<bool(std::uint64_t)> charge_metadata) {
   const bool composed = model_spec.stages.size() > 1;
-  std::uint64_t verify = composed ? 1 : 0;
+  const bool history = !composed && mode.history_depth != 0;
+  std::uint64_t verify = composed ? 1 : history ? 1 + std::uint64_t{mode.history_depth} : 0;
   for (const auto& draft : mode.drafters) {
     if (mode.combine == engine::DecodingMode::Drafters::kCascade)
       verify += draft.max_depth;
@@ -224,9 +227,10 @@ std::expected<std::shared_ptr<const engine::NumericalDomain>, std::string> Compo
       model_spec.stages.size() > std::uint64_t{UINT16_MAX} + 1 ||
       model_spec.stages.size() != layouts.size() || batching.size() != layouts.size() ||
       slots == 0 || slots > engine::kMaxRequestSlots ||
-      (composed ? mode.kind != engine::DecodingMode::Kind::kSpeculative || verify_rows == 0 ||
-                      mode.drafters.size() != layouts.size() - 1
-                : mode.kind != engine::DecodingMode::Kind::kPlain || !mode.drafters.empty()) ||
+      (composed  ? mode.kind != engine::DecodingMode::Kind::kSpeculative || verify_rows == 0 ||
+                       mode.drafters.size() != layouts.size() - 1
+       : history ? mode.kind != engine::DecodingMode::Kind::kSpeculative || !mode.drafters.empty()
+                 : mode.kind != engine::DecodingMode::Kind::kPlain || !mode.drafters.empty()) ||
       !allowance)
     return Error("a serving domain needs its complete state and owner envelope");
   std::uint64_t bytes = sizeof(DerivedDomain) + sizeof(ConstructionCharge) + 512;
@@ -270,10 +274,10 @@ std::expected<std::shared_ptr<const engine::NumericalDomain>, std::string> Compo
         .uses = {engine::NumericalUse::kPrompt, engine::NumericalUse::kDecode,
                  engine::NumericalUse::kScore},
         .phases = {}};
-    if (composed) {
+    if (composed || history) {
       stage.uses.push_back(engine::NumericalUse::kSpeculative);
     }
-    stage.phases.reserve(i == 0 ? (composed ? 5 : 3) : 1);
+    stage.phases.reserve(i == 0 ? (composed || history ? 5 : 3) : 1);
     const auto add = [&](planner::Phase phase, std::uint32_t rows) {
       if (batching[i].max_segment_rows != 0) rows = std::min(rows, batching[i].max_segment_rows);
       const auto owners = std::min(slots, batching[i].max_segments);
@@ -286,11 +290,11 @@ std::expected<std::shared_ptr<const engine::NumericalDomain>, std::string> Compo
     if (i == 0) {
       add(planner::Phase::kPrefill, layouts[i].max_rows);
       add(planner::Phase::kDecode, 1);
-      if (composed) {
+      if (composed || history) {
         add(planner::Phase::kVerify, verify_rows);
       }
       add(planner::Phase::kScore, layouts[i].max_rows);
-      if (composed) add(planner::Phase::kCommit, verify_rows);
+      if (composed || history) add(planner::Phase::kCommit, verify_rows);
     } else {
       const auto& draft = mode.drafters[i - 1];
       add(planner::Phase::kDraft, draft.shape == engine::DrafterSpec::Shape::kBlock

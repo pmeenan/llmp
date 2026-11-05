@@ -238,9 +238,10 @@ std::expected<Llm::GenerationSession::Step, std::string> Llm::GenerationSession:
       }
     }
   }
-  const auto step_tokens = certain_rows_ != 0  ? static_cast<std::uint32_t>(certain_rows_ + 1)
-                           : model_.speculate_ ? model_.StepTokenBoundFor(branch_, left_)
-                                               : 1U;
+  const bool speculative = model_.SpeculatesFrom(all_, branch_);
+  const auto step_tokens = certain_rows_ != 0 ? static_cast<std::uint32_t>(certain_rows_ + 1)
+                           : speculative ? model_.StepTokenBoundFor(branch_, left_, speculative)
+                                         : 1U;
   if (options_.prepare_output && !options_.prepare_output(step_tokens)) {
     out_.cancelled = true;
     return std::unexpected("generation output preparation cancelled");
@@ -254,8 +255,8 @@ std::expected<Llm::GenerationSession::Step, std::string> Llm::GenerationSession:
     failed_prefix_valid_ = true;
     return std::unexpected(ran_.error());
   }
-  if (auto prepared = model_.PrepareDecodeStateFor(branch_, position_, left_,
-                                                   static_cast<std::uint32_t>(certain_rows_));
+  if (auto prepared = model_.PrepareDecodeStateFor(
+          branch_, position_, left_, static_cast<std::uint32_t>(certain_rows_), speculative);
       !prepared) {
     if (defer_capacity && model_.StateRefusedFor(branch_) && model_.StateUsableFor(branch_)) {
       // Refused before dispatch: the session stays active and unprepared,
@@ -268,10 +269,11 @@ std::expected<Llm::GenerationSession::Step, std::string> Llm::GenerationSession:
     return std::unexpected(ran_.error());
   }
   prepared_ = true;
+  speculative_ = speculative;
   return Step{.all = all_,
               .position = position_,
               .left = left_,
-              .speculative = model_.speculate_,
+              .speculative = speculative_,
               .need_logits = options_.keep_logits || static_cast<bool>(options_.on_logits),
               .certain = certain_rows_ != 0 ? options_.tool_sampling->certain().first(certain_rows_)
                                             : std::span<const std::int32_t>{},
@@ -332,13 +334,13 @@ bool Llm::DeviceGreedy(const PreparedGeneration& unit) const {
 }
 
 Status Llm::GenerationSession::ApplyChosen(std::int32_t token) {
-  base::Check(prepared_ && !model_.speculate_, "applying an unprepared ordinary generation step");
+  base::Check(prepared_ && !speculative_, "applying an unprepared ordinary generation step");
   prepared_ = false;
   return ApplyTokens({token}, {});
 }
 
 Status Llm::GenerationSession::ApplyPlain(std::vector<float> row) {
-  base::Check(prepared_ && !model_.speculate_, "applying an unprepared ordinary generation step");
+  base::Check(prepared_ && !speculative_, "applying an unprepared ordinary generation step");
   prepared_ = false;
   auto next = model_.Choose(branch_, row, position_ + 1);
   if (!next) {
@@ -384,7 +386,7 @@ Status Llm::GenerationSession::ApplyCertain(std::vector<float> row,
 Status Llm::GenerationSession::ApplySpeculative(std::vector<std::int32_t> kept,
                                                 std::vector<std::vector<float>> logits,
                                                 std::uint64_t drafted) {
-  base::Check(prepared_ && model_.speculate_, "applying an unprepared speculative generation step");
+  base::Check(prepared_ && speculative_, "applying an unprepared speculative generation step");
   prepared_ = false;
   out_.drafted += drafted;
   if (kept.empty() || kept.size() > left_ ||

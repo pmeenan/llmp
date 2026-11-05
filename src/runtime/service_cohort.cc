@@ -411,8 +411,7 @@ std::expected<api::CooperativeBackend::Unit, std::string> NodeBackend::NextUnit(
   if (choice.decode) {
     double expected = 0;
     for (const ChatWork* frame : selected_decode_) {
-      expected +=
-          ExpectedSeconds(Phase::kDecode, frame->model.speculative() ? 4 : 1, frame->floors);
+      expected += ExpectedSeconds(Phase::kDecode, frame->model.drafted() ? 4 : 1, frame->floors);
     }
     return api::CooperativeBackend::Unit{.phase = Phase::kDecode, .expected_seconds = expected};
   }
@@ -682,7 +681,7 @@ std::expected<void, std::string> NodeBackend::Advance(
   const double measured_wave_seconds =
       std::chrono::duration<double>(Clock::now() - wave_start).count();
   const double calibrated_wave_seconds =
-      static_cast<double>(cohort_model_->speculative() ? 4 : 1) *
+      static_cast<double>(cohort_model_->drafted() ? 4 : 1) *
       (cohort_model_->settings().recompute_ms_per_token.value / 1000.0);
   const double wave_seconds = std::max(measured_wave_seconds, calibrated_wave_seconds);
   for (ChatWork* frame : stepped) {
@@ -933,7 +932,7 @@ Status NodeBackend::AdvancePrefillWave() {
       ages = true;
       calibrated_wave_seconds =
           std::max(calibrated_wave_seconds,
-                   static_cast<double>(cohort_model_->speculative() ? 4 : 1) *
+                   static_cast<double>(cohort_model_->drafted() ? 4 : 1) *
                        (cohort_model_->settings().recompute_ms_per_token.value / 1000.0));
     }
   }

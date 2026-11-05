@@ -1,0 +1,17 @@
+{
+ "id": "m35-history-copy-prereg-v1",
+ "written": "2026-11-04, before any end-to-end arm ran (the offline replay and the first captures preceded it)",
+ "question": "Do history-copy proposals, standing in for the MTP drafter's token where the request's own history says what follows, raise Qwen3.8-27B + MTP decode throughput on agent transcripts?",
+ "model": "qwen3.8-27b-q4_k_m (9bdf990c...) with qwen3.8-27b-mtp-q4_0 (249435ec...), context 8192, 4 slots",
+ "corpus": "corpus.json (make_corpus.py, pinned 1cfe37a2); bench subset: 8 prompts chosen by run.py (one per category in turn), max_tokens 192, greedy, streamed",
+ "arms": {
+  "plain": "--no-speculation",
+  "mtp": "default (MTP adaptive depth)",
+  "mtp_b": "the mtp arm again, for self-variance",
+  "mtp_hist": "LLMP_DIAGNOSTIC_HISTORY_COPY=4 (replace the drafter's token when the last >= 4 tokens of history+proposals occurred earlier; 8-gram down to 4-gram, window 4096)"
+ },
+ "metric": "decode tokens/s aggregate at C1, C2, C4: for each request (completion_tokens - 1) / (last chunk - first chunk); a width's value is the mean per-request rate times the width",
+ "noise_band_N_w": "|mtp_b / mtp - 1| at width w",
+ "adopt_rule": "all of: (1) r_w = mtp_hist / mtp >= 0.98 at every width w; (2) the geometric mean of r_1, r_2, r_4 >= 1.05 and >= 1 + 2 * max_w(N_w); (3) greedy text: prompts whose mtp_hist text differs from mtp's <= prompts whose mtp_b text differs from mtp's, + 2. Otherwise nothing is adopted and the result is recorded.",
+ "also_reported": "history_drafted / history_accepted from the runtime's final stats, accepted tokens per verify with and without, plain arm for the speedup of each over plain."
+}
