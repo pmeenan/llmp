@@ -400,6 +400,20 @@ the commit gate.
       default (D-108, D-085). No bit or format compatibility with v0
       artifacts or retired runners is owed: early development, no users
       (owner, 2026-10-15); judge by the speed gate and reference quality.
+    - *Gates measure quality, not agreement (owner, 2026-11-05).* A gate
+      compares against an independent truth (upstream code, an exact FP32
+      or BF16 forward, a same-format reference) within that truth's own
+      measured variance on the axis tested. It never demands equality to
+      llmpalooza's own solo or unbatched output, nor to one engine's
+      arithmetic (a precision mode, activation quantization or batch
+      behaviour another engine lacks). Where the reference cannot exercise
+      the axis (it does not batch, or batches differently), measure
+      quality against truth rather than borrowing an unrelated spread.
+      Exact checks are for invariants that must hold (no cross-request
+      leak, bit-reproducible at a fixed composition). Before refusing a
+      feature or leaving a quant unqualified on a failed gate, check
+      whether the gate measured agreement or quality, and re-gate on
+      quality if it was agreement.
     - *The importer is permissive and trusts the environment.* Accept any
       input whose tensors can be described correctly (trailing bytes, unscaled
       weights described by dtype, per-tensor mixed encodings); refuse only
