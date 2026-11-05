@@ -49,6 +49,9 @@ schema_version = 2
 # artifact = "<64 hex digits>"
 # A speculative drafter's artifact; speculation is then the default decode.
 # drafter = "<64 hex digits>"
+# A vision encoder's artifact (an mmproj import; D-129): the model takes chat
+# images. Not served yet: a model that names one refuses to start.
+# encoder = "<64 hex digits>"
 # speculation = true
 # With a drafter, the form of waves of two or more concurrent requests
 # (DeepSeek): "auto" chooses per wave from the drafts accepted; the

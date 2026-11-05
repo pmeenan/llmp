@@ -42,7 +42,7 @@ SCHEMA = 1
 # no decision, only the heavy-path review of the change. A copyleft license belongs to an optional module
 # (D-080); unknown, non-permissive or proprietary terms need a decision first.
 CORE_LICENSES = frozenset({"0BSD", "Apache-2.0", "BSD-1-Clause", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "ISC",
-                           "MIT", "MIT-0", "MPL-2.0", "NCSA", "Unicode-3.0", "X11", "Zlib"})
+                           "MIT", "MIT-0", "MIT-CMU", "MPL-2.0", "NCSA", "Unicode-3.0", "X11", "Zlib"})
 CATEGORIES = ("implementation",)  # build tools and generators land with the first one
 TIERS = ("core", "optional")
 USES = ("product", "test")

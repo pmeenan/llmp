@@ -1760,6 +1760,27 @@ Rule 11: BF16 passes (PPL -0.07%, 15 hard of 60) and NVFP4 fails its hard-mismat
 (70-85 against 65 vs vLLM's own spread; mean and PPL pass); both about 36% slower than vLLM at 8K prefill; decode +6.9% (BF16) and parity
 (NVFP4).
 
+## P3a (in progress): Gemma 3 4B SigLIP tower (2026-11-04)
+
+The GGUF mmproj imports by one `clip` mapping (`spec/mappings/vision_siglip.cc`,
+projector type `gemma3`; others refused) into an encoder stage of shared
+components (`image.input`, `conv.spatial`, `embedding.position`, `norm.rms`
+with the shared `norm.layer` (planes, unified with P1's), `projection.spatial` incl. `transposed`,
+`concat.spatial`, `attention.spatial`, `residual.spatial`, `pool.average`),
+artifact `585bf93d…` (re-imported after the S6 unify; first `367bfc52…`). Chat images decode with stb_image (new `stb` lock
+entry) after header-only bounds (bytes, pixels, deflate/JPEG coded-size
+bounds, decode memory) and fit by a port of mtmd's Pillow-compatible resize,
+byte-equal to Pillow on 7 committed PNGs x 2 resizes. On the GPU the
+tower's rows are within mtmd's own setting spread (relative RMS 0.040–0.051)
+and batched equals solo bit for bit. Gate v1 (against mtmd's flash-attention
+encoder) failed narrowly (`p3a-gpu4`); an all-pairs comparison showed that
+golden is mtmd's own outlier and native sits with mtmd's F32 geometries, and
+gate v2 (median geometries, twice mtmd's worst spread, registered first)
+passes (`p3a-gpu5`). `encoder` beside `drafter` is decided (D-129) and
+parses; a model naming one is refused until the adapter lands. After review: a PNG's zlib stream is inflated into exactly its rows before decode (a 1x1 PNG inflating to 64 MiB is refused), a JPEG's scans must be consistent with its frame (empty scans and a sequential component coded twice are refused), Pillow's MIT-CMU notice is carried (`LICENSES/MIT-CMU.txt`, NOTICE, the package's in-tree unit), the tower's approval is pinned (`EncoderApprovals`, `ReadEncoderAdmission`), `transposed` projections refuse block encodings, and the test asserts a strict F32-only bound beside v2. **Open:** the chat route (no served
+LLM runs an encoder: `ModelInfo::vision` stays false); WebP; Gemma 4 and
+Qwen3-VL towers. [Report](experiments/m35-p3a-vision/README.md).
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

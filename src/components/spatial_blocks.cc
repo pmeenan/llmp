@@ -203,6 +203,14 @@ constexpr std::array kProjectionParams{
               .least = 0,
               .most = 1,
               .fallback = 0},
+    // The weight is stored [out_channels, in_channels] (out innermost: a
+    // GGUF mmproj's mm.input_projection), read through its transpose.
+    ParamSpec{.name = "transposed",
+              .type = ParamType::kBool,
+              .required = false,
+              .least = 0,
+              .most = 1,
+              .fallback = 0},
 };
 // MatMul's execution registry owns the format/backend capability boundary.
 // Empty encodings here means this linear role accepts any valid shared format;
@@ -222,9 +230,10 @@ std::expected<std::vector<RoleShape>, std::string> ProjectionRoles(const Instanc
   if (in.site != Site::kLayer || (in.params.Flag("silu") && in.params.Flag("gelu")) ||
       in.params.Flag("bias") != bias_bound)
     return std::unexpected("spatial projection requires a layer and at most one activation");
-  std::vector<RoleShape> roles{
-      Role(0, {static_cast<std::uint64_t>(in.params.Int("in_channels")),
-               static_cast<std::uint64_t>(in.params.Int("out_channels"))})};
+  const auto in_c = static_cast<std::uint64_t>(in.params.Int("in_channels"));
+  const auto out_c = static_cast<std::uint64_t>(in.params.Int("out_channels"));
+  std::vector<RoleShape> roles{in.params.Flag("transposed") ? Role(0, {out_c, in_c})
+                                                            : Role(0, {in_c, out_c})};
   if (ProjectionHasBias(in))
     roles.push_back(Role(1, {static_cast<std::uint64_t>(in.params.Int("out_channels"))}));
   return roles;
@@ -235,7 +244,19 @@ std::expected<FragmentOut, std::string> ProjectionTokenEmit(Fragment& f) {
   if (!f.stream.valid() || (f.instance.params.Flag("silu") && f.instance.params.Flag("gelu")) ||
       f.b.tensor(f.stream).ne(0) != in_channels)
     return std::unexpected("spatial projection input channels or activation flags differ");
-  auto output = f.b.MatMul(f.Weight(0), f.stream);
+  auto weight = f.Weight(0);
+  if (f.instance.params.Flag("transposed")) {
+    // An element-wise encoding only (a block-quantized weight cannot be
+    // transposed across its blocks). The read is a copy of the weight each
+    // invocation (Gemma 3's 2560 x 1152 F16 projection: 5.9 MB an image);
+    // an import-time relayout is the owed alternative.
+    const auto encoding = f.b.tensor(weight).format.encoding;
+    if (encoding != format::Encoding::kF32 && encoding != format::Encoding::kF16 &&
+        encoding != format::Encoding::kBF16)
+      return std::unexpected("a transposed projection's weight is not element-wise");
+    weight = f.b.Cont(f.b.Transpose(weight));
+  }
+  auto output = f.b.MatMul(weight, f.stream);
   if (ProjectionHasBias(f.instance)) {
     auto bias = f.Weight(1);
     if (f.b.tensor(bias).format.encoding != format::Encoding::kF32)
@@ -263,7 +284,8 @@ std::expected<void, std::string> ProjectionTokenReference(RefIO& io) {
     for (std::uint64_t c = 0; c < out_c; ++c) {
       double value = 0;
       for (std::uint64_t k = 0; k < in_c; ++k)
-        value += io.stream[r * in_c + k] * io.weights[0][k + in_c * c];
+        value += io.stream[r * in_c + k] *
+                 io.weights[0][in.params.Flag("transposed") ? c + out_c * k : k + in_c * c];
       if (ProjectionHasBias(in)) value += io.weights[1][c];
       if (in.params.Flag("silu")) value /= 1 + std::exp(-value);
       if (in.params.Flag("gelu"))
@@ -306,7 +328,7 @@ std::expected<SpatialShape, std::string> ResidualSpatialShape(
 const SpatialOps kProjectionSpatial{.infer_shape = ProjectionSpatialShape,
                                     .emit = EmitSpatialStream<SpatialStreamLayout::kChannelRows>,
                                     .reference = RunSpatialStreamReference<>,
-                                    .max_nodes = 10};
+                                    .max_nodes = 12};
 const SpatialOps kResidualSpatial{.infer_shape = ResidualSpatialShape,
                                   .emit = EmitSpatialStream<>,
                                   .reference = RunSpatialStreamReference<false>,

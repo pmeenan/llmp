@@ -669,6 +669,29 @@ std::expected<std::uint32_t, std::string> ApprovedDefaultContext(const Approval&
   return widest != 0 ? std::min(widest, approval.max_context) : approval.max_context;
 }
 
+std::expected<const Approval*, std::string> ReadEncoderAdmission(
+    const artifact::Artifact& artifact) {
+  const Approval* approval = FindEncoderApproval(artifact.model().architecture, artifact.sources());
+  if (approval == nullptr) return Refused("no approved vision encoder names this artifact");
+  auto stored = spec::StoredSpec(artifact);
+  if (!stored) return Refused(stored.error());
+  if (stored->stages.size() != 1 || stored->stages.front().role != spec::StageRole::kEncoder)
+    return Refused("a vision encoder's artifact stores one encoder stage");
+  const auto digest = base::ToHex(stored->Digest());
+  if (digest != approval->spec)
+    return Refused(
+        std::format("the encoder's stored spec differs from its approval (got {}, "
+                    "expected {})",
+                    digest, approval->spec));
+  auto source = spec::SourceOf(artifact);
+  if (!source) return Refused(source.error());
+  if (source->tensors.size() != approval->tensors)
+    return Refused("the encoder's tensor count differs from its approval");
+  if (auto inventory = internal::CheckInventory(*source, *approval); !inventory)
+    return Refused(inventory.error());
+  return approval;
+}
+
 std::expected<ImageAdmission, std::string> ReadImageAdmission(
     const artifact::Composition& composition,
     std::span<const artifact::Artifact* const> components) {

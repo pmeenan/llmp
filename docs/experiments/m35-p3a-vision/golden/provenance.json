@@ -1,0 +1,46 @@
+{
+ "checkpoints": [],
+ "command": "tools/reference/vision_preprocess_golden.sh golden OUT",
+ "date": "2026-11-04T20:42:52Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/vision_preprocess_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+ "inputs": {
+  "alpha.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/alpha.png",
+   "sha256": "f77a8d733c93256b3c80dc29157bde93c33f7db02124533d22231b88b5d298fd"
+  },
+  "gray.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/gray.png",
+   "sha256": "05e13377243bf1f1df026bda9c075236cd20abc6835407d30d6a570b72fc2554"
+  },
+  "palette.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/palette.png",
+   "sha256": "7fb8946e1ee64b647d0adff497857442acf11ec0748f857f11dd790c133764a5"
+  },
+  "shapes.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/shapes.png",
+   "sha256": "3bfe6bffbd12889256f1c143c26de2bf2f41bba5ec62faf48c463998d86df00f"
+  },
+  "small.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/small.png",
+   "sha256": "6aad95eb9978c099ebbbea2555c3d8660bb4f4e7d57e8d470cd1033decb9e80a"
+  },
+  "tall.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/tall.png",
+   "sha256": "c3d3d70c426222207bf81db22942ba702c25333d4a9d5a6a2d4361c3ffc1203b"
+  },
+  "wide.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/wide.png",
+   "sha256": "a09c7d7c53c61b79575ca92fb1116ed10c7dcd514e6a55c3707c0dca8c679645"
+  }
+ },
+ "outputs": {
+  "vision_preprocess.json": {
+   "bytes": 56935,
+   "sha256": "55bd068c3a8ff54a40248589598ed0640762f42f1bd82e26be094098d5fce67f"
+  }
+ },
+ "source_pin": "Pillow 12.3.0 (Image.resize: ImagingResample; Image.convert)"
+}

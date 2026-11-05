@@ -115,8 +115,15 @@ class Check(unittest.TestCase):
         self.assertEqual(len(problems), 2)
         self.assertTrue(all("even if Git ignores it" in p for p in problems))
 
+    def test_binary_inputs_take_a_sidecar_and_are_not_read(self):
+        # Not UTF-8 text, yet not refused as unreadable: only its sidecar is read
+        # (the whole tree's check against REUSE's own report covers the sidecars).
+        binary = "\x89PNG\r\n\x1a\n\x00\x01"
+        self.assertEqual(self.check({"in.png": binary}), ["in.png: cannot hold a comment, so it needs a "
+                                                          "in.png.license sidecar"])
+
     def test_unknown_types_fail_closed(self):
-        problems = self.check({"logo.png": "x", "tools/helper": "echo hi\n"})
+        problems = self.check({"logo.gif": "x", "tools/helper": "echo hi\n"})
         self.assertEqual(len(problems), 2)
         self.assertTrue(all("does not classify" in p for p in problems))
 

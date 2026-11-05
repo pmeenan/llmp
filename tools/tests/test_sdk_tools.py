@@ -182,6 +182,9 @@ class Provenance(unittest.TestCase):
                 if not unit["ships"]:
                     self.assertEqual(unit["notices"], [])
         referenced = {n for unit in self.units.values() for n in unit["notices"]}
+        # llmpalooza's in-tree third-party units (tools/llmp_package.py IN_TREE_UNITS) name theirs too.
+        import llmp_package  # noqa: PLC0415
+        referenced |= {unit["notice"] for unit in llmp_package.IN_TREE_UNITS.values()}
         self.assertEqual(referenced, set(self.records["notices"]))
         for name, notice in self.records["notices"].items():
             with self.subTest(notice=name):

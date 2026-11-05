@@ -1,0 +1,18 @@
+{
+ "format": "llmp-p3a-bounds/1",
+ "tower": "gemma3 (ggml-org/gemma-3-4b-it-qat-GGUF@bbcac0d0 mmproj-model-f16-4B.gguf; text gemma-3-4b-it-qat-Q4_0.gguf)",
+ "rule": "Written from llama.cpp mtmd's own spread before the first native run (variance/gemma3-encoder.json, variance/gemma3-logits.json; job p3a-ref1 and p3a-encvar on spark-b): each bound is twice mtmd's worst spread across its settings, as slice I3's were. Encoder: worst of encoder flash attention off and the CPU backend against the golden run (GPU, flash attention auto), over photo.jpg and tall.png: rel_rms 0.0405723, min row cosine 0.986210988, max |difference| 2.35938. Logits (62 scored rows of the two-image prompt): worst of flash attention off, text decodes of 16 and 7 against the golden run (on, 512): mean |dnll| 0.161984, p99 0.750065, top-32 mean 0.590664, p99 1.345971, 4 hard mismatches.",
+ "encoder": {
+  "max_rel_rms": 0.0811446,
+  "min_row_cosine": 0.972421976,
+  "max_abs": 4.71876
+ },
+ "logits": {
+  "near_tie": 0.05,
+  "mean_abs_nll_diff": 0.323968,
+  "p99_abs_nll_diff": 1.50013,
+  "mean_topk_diff": 1.181329,
+  "p99_topk_diff": 2.691942,
+  "max_hard_mismatches": 8
+ }
+}

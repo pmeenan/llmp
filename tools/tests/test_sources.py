@@ -76,11 +76,12 @@ class CheckedInLock(unittest.TestCase):
 
     def test_core_selection(self):
         self.assertEqual(srclib.select(srclib.load_lock(), []),
-                         ["cutlass", "ggml", "ds4", "exllamav3", "googletest", "humming", "tomlplusplus"])
+                         ["cutlass", "ggml", "ds4", "exllamav3", "googletest", "humming", "stb",
+                          "tomlplusplus"])
         self.assertEqual(srclib.select(srclib.load_lock(), [], cuda=True),
                          srclib.select(srclib.load_lock(), []))
         self.assertEqual(srclib.select(srclib.load_lock(), [], cuda=False),
-                         ["cutlass", "exllamav3", "ggml", "googletest", "tomlplusplus"])
+                         ["cutlass", "exllamav3", "ggml", "googletest", "stb", "tomlplusplus"])
 
     def test_mise_tasks(self):
         tasks = tomllib.loads((REPO / "mise.toml").read_text())["tasks"]

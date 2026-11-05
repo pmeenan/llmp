@@ -148,6 +148,10 @@ struct ServingOptions {
   // gates. Absent from configuration; the service sets it from
   // LLMP_DIAGNOSTIC_SKIP_TURN_CHECKPOINTS=1, as its test hooks.
   bool diagnostic_skip_turn_checkpoints = false;
+  // A test diagnostic (slice P3a): every LLM set up for injected rows
+  // (ComponentBuildOptions::injected_prompts), so Branch::BeginMediaPrompt
+  // takes an encoder's rows; the chat route does not read it.
+  bool diagnostic_injected_prompts = false;
   // The drafter calibration screen's per-verify records
   // (Llm::set_draft_calibration_log; docs/experiments/m35-dspark-confidence-budget):
   // a directory, in which each model with a drafter appends

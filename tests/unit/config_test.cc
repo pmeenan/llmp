@@ -1567,4 +1567,17 @@ TEST_F(Roles, LinksCannotMakeTwoRolesOne) {
                                                        ") overlaps storage.spill")));
 }
 
+// D-129: a vision LLM names its encoder's artifact beside its own.
+TEST(NodeConfigTest, EncoderNamesAnArtifactModelsVisionEncoder) {
+  const std::string text =
+      std::format("schema_version = 2\n[models.m]\nartifact = \"{}\"\nencoder = \"{}\"\n",
+                  std::string(64, 'a'), std::string(64, 'b'));
+  const std::vector<SourceText> files = {{.name = "a.toml", .text = text}};
+  const auto parsed = ParseNodeConfig(files, kAnchor);
+  ASSERT_TRUE(parsed.has_value());
+  ASSERT_THAT(parsed->models, SizeIs(1));
+  EXPECT_EQ(parsed->models[0].encoder, std::string(64, 'b'));
+  EXPECT_FALSE(parsed->models[0].overrides.contains("encoder"));
+}
+
 }  // namespace

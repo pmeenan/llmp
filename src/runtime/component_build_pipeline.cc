@@ -19,6 +19,7 @@
 #include "runtime/component_admission.h"
 #include "runtime/model_settings.h"
 #include "runtime/serving_support.h"
+#include "runtime/vision_input.h"
 #include "spec/decision.h"
 #include "spec/stored.h"
 
@@ -40,14 +41,29 @@ struct TypedModel {
   std::unique_ptr<kernels::DeviceBackend> backend;
 };
 
-// What an initial geometry of one owner of one row stages: the zero
+// The rows of the initial geometry's one owner: one, but for a first
+// typed stage whose input is an image of a fixed size (image.input,
+// runtime/vision_input.h): its pixels.
+std::expected<std::uint32_t, std::string> InitialRows(const spec::PipelineEdge& edge,
+                                                      const spec::ModelSpec& first) {
+  if (edge.kind != spec::PipelineEdgeKind::kRequest) return 1U;
+  auto image = VisionInputOf(first.stages.front());
+  if (!image) return 1U;
+  const std::uint64_t pixels = std::uint64_t{image->width} * image->height;
+  if (pixels > UINT32_MAX) return Error("an image input's pixels exceed a typed owner's rows");
+  return static_cast<std::uint32_t>(pixels);
+}
+
+// What an initial geometry of one owner of `rows` rows stages: the zero
 // request input of the first typed stage's port (none for a tap edge).
-std::vector<std::byte> InitialInput(const spec::PipelineEdge& edge, const spec::ModelSpec& first) {
+std::vector<std::byte> InitialInput(const spec::PipelineEdge& edge, const spec::ModelSpec& first,
+                                    std::uint32_t rows) {
   switch (edge.kind) {
     case spec::PipelineEdgeKind::kTokens:
       return std::vector<std::byte>(sizeof(std::int32_t));
     case spec::PipelineEdgeKind::kRequest:
-      return std::vector<std::byte>(first.stages.front().stream.width * sizeof(float));
+      return std::vector<std::byte>(std::size_t{rows} * first.stages.front().stream.width *
+                                    sizeof(float));
     default:
       return {};
   }
@@ -206,9 +222,12 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
       if (auto funded = held->backend->FundConstruction(source->charge, source->release); !funded)
         return Error(funded.error());
       BindPipelineTyped(source, out);
-      // The first geometry: one owner of one row (the executor grows to a
-      // batch's measured geometry as images do, GrowWorkspace).
-      const auto initial = InitialInput(source->first, source->stages.front());
+      // The first geometry: one owner of one row, or of an image's pixels
+      // (the executor grows to a batch's measured geometry as images do,
+      // GrowWorkspace).
+      const auto rows = InitialRows(source->first, source->stages.front());
+      if (!rows) return Error(rows.error());
+      const auto initial = InitialInput(source->first, source->stages.front(), *rows);
       // A decision head's ports at the smallest geometry (one row,
       // question, option and token), zero: it is measured, not run.
       std::vector<components::SpatialInput> ports;
@@ -223,8 +242,8 @@ EnginePipelineBuild ComponentPipelineBuild(en::PagedNode& node, const config::Ru
         for (const auto& port : ports)
           port_bytes.emplace_back(port.shape.width * port.shape.height * 4);
       }
-      const std::array owners{
-          PipelineOwner{.rows = 1, .staged = initial, .ports = ports, .port_bytes = port_bytes}};
+      const std::array owners{PipelineOwner{
+          .rows = *rows, .staged = initial, .ports = ports, .port_bytes = port_bytes}};
       auto geometry =
           out.batch_geometry(owners, std::make_shared<std::vector<PipelineOutput>>(owners.size()));
       if (!geometry) return Error(geometry.error());

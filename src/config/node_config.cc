@@ -932,6 +932,8 @@ class Validator {
         model.entry.composition = text;
       } else if (spec->key == "drafter") {
         model.entry.drafter = text;
+      } else if (spec->key == "encoder") {
+        model.entry.encoder = text;
       } else if (spec->key == "tokenizer") {
         model.entry.tokenizer = fs::path(text);
       } else if (spec->key == "chat_template") {
@@ -1110,7 +1112,8 @@ class Validator {
       if (m.artifact && m.drafter && *m.artifact == *m.drafter) {
         problem("an artifact cannot be its own drafter");
       }
-      for (const std::optional<std::string>* id : {&m.artifact, &m.composition, &m.drafter}) {
+      for (const std::optional<std::string>* id :
+           {&m.artifact, &m.composition, &m.drafter, &m.encoder}) {
         if (!id->has_value()) {
           continue;
         }
@@ -1409,6 +1412,11 @@ constexpr std::array kModelKeys = std::to_array<ModelKeySpec>({
      .type = ModelKeyType::kId,
      .setting = false,
      .summary = "the speculative drafter's artifact"},
+    {.key = "encoder",
+     .type = ModelKeyType::kId,
+     .kinds = kArtifactModels,
+     .setting = false,
+     .summary = "the vision encoder's artifact (D-129)"},
     {.key = "tokenizer",
      .type = ModelKeyType::kPath,
      .setting = false,

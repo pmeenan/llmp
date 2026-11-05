@@ -33,6 +33,7 @@
 #include "spec/mappings/gemma3.h"
 #include "spec/mappings/gemma4.h"
 #include "spec/mappings/ming_transformer.h"
+#include "spec/mappings/vision_siglip.h"
 #include "spec/mappings/mla.h"
 #include "spec/mappings/nemotron_h.h"
 #include "spec/mappings/qwen35.h"
@@ -1500,6 +1501,7 @@ std::span<const Mapping* const> Mappings() {
                                  &mappings::Mistral4Mapping(),
                                  &mappings::QwenImageVaeMapping(),
                                  &mappings::MingTransformerMapping(),
+                                 &mappings::VisionClipMapping(),
                                  &mappings::NemotronHMapping(),
                                  &mappings::GptOssMapping(),
                                  &mappings::Mimo2Mapping(),
@@ -2032,7 +2034,8 @@ Status ValidateMapping(const Mapping& m) {
       return Refuse(where, "invalid or duplicate mapping container");
   if (m.stage_recipe != nullptr) {
     if (m.pipeline != PipelineKind::kImage || m.containers.empty() || !IsName(m.stage) ||
-        (m.role != StageRole::kDenoiser && m.role != StageRole::kVae) ||
+        (m.role != StageRole::kDenoiser && m.role != StageRole::kVae &&
+         m.role != StageRole::kEncoder) ||
         m.stage_recipe->name != m.stage || m.stage_recipe->role != m.role ||
         !m.context_key.empty() || !m.softcap_key.empty() || !m.layer_types.empty() ||
         !m.layer_type_key.empty() || !m.layer_type_interval_key.empty() ||

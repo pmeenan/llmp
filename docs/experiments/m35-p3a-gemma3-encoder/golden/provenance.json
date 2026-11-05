@@ -1,0 +1,93 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "gemma-3-4b-it-qat-Q4_0.gguf",
+     "sha256": "ee91c3e7a4ab95d8c95672f9fcb58bf236b257e9f217966bcf53a5a6df4ab49a",
+     "size": 2526080992
+    },
+    {
+     "path": "mmproj-model-f16-4B.gguf",
+     "sha256": "c5271cab492e27cd123f808e9115a677b2ecfdb21c8152c1ad45cc455f3b592b",
+     "size": 851251744
+    }
+   ],
+   "repo": "ggml-org/gemma-3-4b-it-qat-GGUF",
+   "revision": "bbcac0d065076c47042838c0675c602411b0dd4c"
+  }
+ ],
+ "command": "tools/reference/vision_mtmd_golden.sh pack-encoder OUT gemma3 gpu_auto (after: encode OUT gemma3 gpu_auto ...)",
+ "date": "2026-11-04T21:08:45Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/vision_mtmd_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "inputs": {
+  "binary": {
+   "sha256": "688856db00d0014cb4e6a315c811939863e7693802d5a60377d7d3c488fbada9",
+   "source": "tools/reference/llamacpp_mtmd_vision.cc"
+  },
+  "photo.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/photo.jpg",
+   "sha256": "fef52b16f027e9b533b58ce3badc94e806b63ded519db095444c12b8ae1d1e34"
+  },
+  "settings": {
+   "chunks": [
+    {
+     "first": 0,
+     "rows": 1,
+     "type": "text"
+    },
+    {
+     "first": 1,
+     "rows": 256,
+     "type": "image"
+    },
+    {
+     "first": 257,
+     "rows": 2,
+     "type": "text"
+    },
+    {
+     "first": 259,
+     "rows": 256,
+     "type": "image"
+    },
+    {
+     "first": 515,
+     "rows": 1,
+     "type": "text"
+    }
+   ],
+   "encoder_flash_attn": "auto",
+   "encoder_gpu": "on",
+   "flash_attn": "auto",
+   "images": 2,
+   "log_softmax": "float64",
+   "n_batch": 0,
+   "n_ctx": 0,
+   "n_embd": 2560,
+   "n_gpu_layers": -1,
+   "n_ubatch": 0,
+   "n_vocab": 262208,
+   "non_causal": true,
+   "placeholder": "",
+   "placeholder_id": -1,
+   "scored": 0,
+   "scored_text": false,
+   "text_batch": 512
+  },
+  "tall.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/tall.png",
+   "sha256": "c3d3d70c426222207bf81db22942ba702c25333d4a9d5a6a2d4361c3ffc1203b"
+  }
+ },
+ "outputs": {
+  "gemma3_encoder.safetensors": {
+   "bytes": 5243720,
+   "sha256": "72548f9ff30c03c2085e409e28fdf7c27009dcf791624c09d8add427a9505b5c"
+  }
+ },
+ "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+}

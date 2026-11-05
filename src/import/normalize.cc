@@ -815,7 +815,8 @@ std::expected<NormalizationCost, Error> SpatialRecipeBound(const Checkpoint& sou
                                                            const spec::Mapping& mapping) {
   if (!mapping.stage_recipe || mapping.stage.empty() ||
       mapping.stage != mapping.stage_recipe->name || mapping.role != mapping.stage_recipe->role ||
-      (mapping.role != spec::StageRole::kDenoiser && mapping.role != spec::StageRole::kVae))
+      (mapping.role != spec::StageRole::kDenoiser && mapping.role != spec::StageRole::kVae &&
+       mapping.role != spec::StageRole::kEncoder))
     return Bad("configured spatial mapping has no matching stage recipe", Rule::kUnsupported);
   if (!spec::SupportsSource(mapping, source.architecture, source.container))
     return Bad("configured spatial mapping does not accept this source", Rule::kUnsupported);

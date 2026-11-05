@@ -1,0 +1,21 @@
+Llmpalooza's build of stb_image (D-017, D-057; slice P3a): adds
+llmp/CMakeLists.txt, interface target llmp_stb_image over the kept
+stb_image.h. No upstream file changes.
+
+diff --git a/llmp/CMakeLists.txt b/llmp/CMakeLists.txt
+new file mode 100644
+index 0000000..0000001
+--- /dev/null
++++ b/llmp/CMakeLists.txt
+@@ -0,0 +1,11 @@
++# SPDX-FileCopyrightText: 2026 llmpalooza contributors
++# SPDX-License-Identifier: Apache-2.0
++
++# Llmpalooza's build of stb_image (D-017, D-057; slice P3a): interface target
++# llmp_stb_image over the kept stb_image.h. The one translation unit that
++# defines its implementation is llmpalooza's (src/chat/image_decode.cc),
++# which fixes the decoders (PNG and JPEG only) and the scalar paths.
++cmake_minimum_required(VERSION 4.4.3)
++project(llmp_stb LANGUAGES C CXX)
++add_library(llmp_stb_image INTERFACE)
++target_include_directories(llmp_stb_image SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/..")

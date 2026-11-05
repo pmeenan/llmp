@@ -28,6 +28,12 @@ target_link_libraries(media_intake_test PRIVATE llmp_chat llmp_base)
 llmp_gtest(media_intake_test TEST_PREFIX unit. PROPERTIES LABELS unit
              ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
+# Chat image decoding and vision preprocessing against Pillow (slice P3a).
+add_executable(image_preprocess_test image_preprocess_test.cc)
+target_include_directories(image_preprocess_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+target_link_libraries(image_preprocess_test PRIVATE llmp_chat llmp_base llmp_json llmp_test_golden)
+llmp_gtest(image_preprocess_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 add_executable(base_test base_test.cc)
 target_link_libraries(base_test PRIVATE llmp_report llmp_base)
 llmp_gtest(base_test TEST_PREFIX unit. PROPERTIES LABELS unit)
@@ -444,6 +450,15 @@ if(LLMP_CUDA)
                                                           llmp_test_v1_frozen
                                                           llmp_test_artifact_writer)
   llmp_gpu_gtest(pipeline_serving_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
+                               "LLMP_TEST_DATA=${tokenizer_data}")
+  # Gemma 3's SigLIP tower on the GPU against llama.cpp mtmd's encoder rows (P3a).
+  add_executable(vision_encoder_gpu_test vision_encoder_gpu_test.cc)
+  target_include_directories(vision_encoder_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(vision_encoder_gpu_test PRIVATE llmp_runtime_serving llmp_chat llmp_json
+                                                        llmp_test_golden llmp_test_v1_frozen
+                                                        llmp_test_artifact_writer)
+  llmp_gpu_gtest(vision_encoder_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch"
                                "LLMP_TEST_DATA=${tokenizer_data}")
   # Gemma 4 with its assistant as the drafter: published v1 artifacts against
@@ -1411,6 +1426,11 @@ target_link_libraries(components_spatial_test PRIVATE llmp_import llmp_engine_co
                      llmp_reference_kernels llmp_fake_device_backend llmp_test_expected)
 llmp_gtest(components_spatial_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
+add_executable(vision_blocks_test vision_blocks_test.cc)
+target_link_libraries(vision_blocks_test PRIVATE llmp_components llmp_reference_kernels
+                     llmp_test_expected)
+llmp_gtest(vision_blocks_test TEST_PREFIX unit. PROPERTIES LABELS unit)
+
 add_executable(affine_scalar_test affine_scalar_test.cc)
 target_link_libraries(affine_scalar_test PRIVATE llmp_engine_core llmp_components
                      llmp_reference_kernels llmp_fake_device_backend llmp_test_expected)
@@ -1772,6 +1792,12 @@ gtest_discover_tests(import_test DISCOVERY_MODE PRE_TEST TEST_PREFIX unit.
                      TEST_FILTER "ImportRealArchivesTest.*"
                      PROPERTIES LABELS "unit\;models"
                      ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+
+# The clip mapping on the archived Gemma 3 mmproj (slice P3a).
+add_executable(vision_mapping_test vision_mapping_test.cc)
+target_link_libraries(vision_mapping_test PRIVATE llmp_import llmp_components llmp_gguf llmp_spec llmp_test_expected
+                      llmp_json)
+llmp_gtest(vision_mapping_test TEST_PREFIX unit. PROPERTIES LABELS "unit\;models")
 
 # Closed native ModelOpt normalization and separately funded source control.
 add_executable(import_modelopt_normalize_test import_modelopt_normalize_test.cc)

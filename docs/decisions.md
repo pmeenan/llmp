@@ -39,6 +39,36 @@ one Spark and on two.
 
 ---
 
+## D-129: A vision LLM is one served model: `encoder` beside `drafter` (2026-11-04, status: decided by the orchestrator for slice P3a, owner review pending; extends D-089 and D-107)
+
+**Decision.** A `[models.<name>]` entry with an `artifact` may name its
+vision encoder's component artifact with `encoder = "<64 hex digits>"`
+(an mmproj imported by the `clip` mapping: one encoder stage of shared
+components). Serving composes the two as one model, as a drafter is
+composed with its target: the Llm and a typed encoder stage (a
+`StagedExecution`, the composite runner's typed half) on the same stream,
+one adapter with `llm() == true`, paged, reclaimed, fenced and swapped as
+one model. A chat request's images are decoded and fitted on the host
+(`chat/image_decode.h`, `chat/image_preprocess.h`, the stage's
+`image.input` contract), encoded by the typed stage, and injected into the
+prompt (`Llm::Branch::BeginMediaPrompt`); the model then reports
+`ModelInfo::vision`. A media prompt's prefill chunk is raised for that
+request to hold its widest bidirectional span whole, rather than refused.
+
+**Why.** The encoder belongs to one model's lifecycle (its weights are
+paged and evicted with the LLM's, its rows feed one prompt), so serving it
+as a second model would swap between them on every image request; a
+composition file per LLM and encoder pair would duplicate what the
+drafter binding already expresses.
+
+**Status.** The key parses and is documented; a model that names one is
+refused at startup until the adapter lands (it needs the composite
+runner's typed half inside the LLM adapter, P1's files), so no model is
+served without its encoder. Configuration surface: a minor version bump
+(D-062) when it is served.
+
+---
+
 ## D-128: Real model execution, reference qualification, and no claim downgrading (2026-11-03, status: proposed; reinforces D-028, D-085, D-107 and D-121)
 
 **Decision.**

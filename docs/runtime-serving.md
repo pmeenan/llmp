@@ -240,6 +240,20 @@ inside the physical budget and can be refused when it no longer fits.
 The 1M DeepSeek ceiling is not a claim that a 1M conversation fits one Spark.
 The widening preserves `schema_version = 2` and the HTTP API version (D-062).
 
+### Vision encoders
+
+A model entry with an `artifact` may name `encoder`, its vision encoder's
+component artifact (D-129): the GGUF mmproj imported by the `clip` mapping
+(`llmp import <mmproj.gguf> --store ...`). Such a model is served as one:
+the Llm and its encoder stage on one stream. **Not served yet:** a model
+naming an encoder refuses to start ("a vision encoder ... is not served
+yet"), and every chat request with images is refused before it reaches a
+model (`ModelInfo::vision` false), until the adapter lands. When it does,
+a request's images are decoded (PNG and JPEG; WebP refused) after their
+header-only bounds, fitted to the encoder's `image.input` geometry, encoded
+as one typed batch, and injected; a media prompt's chunk is raised to hold
+its widest image span.
+
 ## Model settings
 
 `[models.NAME] kv_cache_encoding = "q8_0"` explicitly selects lossy Q8_0 K/V

@@ -101,6 +101,10 @@ struct ComponentBuildOptions {
   // hidden prompt chunks measured at setup (ComponentSetupShapes'
   // hidden_prompts), which Branch::BeginHiddenPrompt requires.
   bool hidden_prompts = false;
+  // A token stage that takes an encoder's rows (Branch::BeginMediaPrompt;
+  // slice I3): its injected prompt chunks measured at setup
+  // (ComponentSetupShapes' injected_prompts), which size their staging.
+  bool injected_prompts = false;
 };
 
 // The parts of `entry`'s model (its artifact and drafter in `store`), made

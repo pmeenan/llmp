@@ -100,6 +100,18 @@ IN_TREE_UNITS = {
                   "from UnicodeData.txt, PropList.txt, DerivedNormalizationProps.txt, SpecialCasing.txt, "
                   "DerivedCoreProperties.txt and CaseFolding.txt (D-088)",
     },
+    "pillow-resample": {
+        "files": ("src/chat/image_preprocess.cc",),
+        "name": "Pillow's resampling (src/libImaging/Resample.c)",
+        "version": "as adapted by llama.cpp v0.6.0 tools/mtmd/mtmd-image.cpp",
+        "license": "MIT-CMU",
+        "copyright": "Copyright (c) 1997-2011 by Secret Labs AB; Copyright (c) 1995-2011 by Fredrik Lundh "
+                     "and contributors; Copyright (c) 2010 by Jeffrey A. Clark and contributors",
+        "download": "https://github.com/python-pillow/Pillow",
+        "notice": "pillow",
+        "enters": "The chat image resize, src/chat/image_preprocess.cc (slice P3a), a port of llama.cpp's "
+                  "resize_pillow, itself adapted from Pillow's ImagingResample",
+    },
 }
 
 

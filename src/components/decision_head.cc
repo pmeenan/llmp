@@ -221,7 +221,14 @@ Vec Gather(std::span<const double> x, std::uint64_t d, std::span<const std::int6
 
 // ------------------------------------------------------------ norm.layer
 
-constexpr std::array kNormParams{Int("width"), Eps(), OptionalFlag("from_channels", false)};
+// The one LayerNorm with a learned scale and bias (shared since slice P3a:
+// the decision head's rows and the vision towers' planes). Its input is
+// rows [width, n] (the default), channel-layout rows {1, n, width, 1}
+// (from_channels, giving rows), or a spatial value WHCN with `width`
+// channels (planes, giving the same layout back: normalized over each
+// pixel's channels).
+constexpr std::array kNormParams{Int("width"), Eps(), OptionalFlag("from_channels", false),
+                                 OptionalFlag("planes", false)};
 constexpr std::array kNormRoles{WeightRole{.name = "bias", .encodings = kNormEncodings},
                                 WeightRole{.name = "weight", .encodings = kNormEncodings}};
 std::expected<std::vector<RoleShape>, std::string> NormShapes(const Instance& in) {
@@ -231,6 +238,11 @@ std::expected<Shape4, std::string> NormShape(const Instance& in, Shape4 x,
                                              std::optional<Shape4> aux) {
   const auto w = P(in, "width");
   if (aux) return Refuse("norm.layer takes one operand");
+  if (in.params.Flag("planes")) {
+    if (in.params.Flag("from_channels") || x.channels != w || !SpatialElements(x))
+      return Refuse("norm.layer's planes have its width of channels");
+    return x;
+  }
   if (in.params.Flag("from_channels")) {
     if (x.width != 1 || x.channels != w || x.images != 1 || !SpatialElements(x))
       return Refuse("norm.layer reads channel-layout rows of its width");
@@ -244,6 +256,20 @@ std::expected<SpatialValue, std::string> NormEmit(SpatialFragment& f) {
                        f.auxiliary ? std::optional(f.auxiliary->shape) : std::nullopt);
   if (!out || f.weights.size() != 2) return Refuse("norm.layer operands differ");
   ir::TensorId x = f.input;
+  if (f.instance.params.Flag("planes")) {
+    // Each pixel's channels as a row, normalized, then the planes again.
+    const auto s4 = f.shape;
+    const auto rows =
+        f.builder.Reshape(f.builder.Cont(f.builder.Permute(x, {1, 2, 0, 3})),
+                          ir::ShapeOf({s4.channels, s4.width * s4.height * s4.images}));
+    const auto y =
+        Affine(f.builder, rows, f.weights[1], f.weights[0], F32(f.instance.params.Real("eps")));
+    return SpatialValue{
+        f.builder.Cont(f.builder.Permute(
+            f.builder.Reshape(y, ir::ShapeOf({s4.channels, s4.width, s4.height, s4.images})),
+            {2, 0, 1, 3})),
+        *out};
+  }
   if (f.instance.params.Flag("from_channels"))
     x = f.builder.Cont(
         f.builder.Transpose(f.builder.Reshape(x, ir::ShapeOf({f.shape.height, f.shape.channels}))));
@@ -256,6 +282,12 @@ std::expected<void, std::string> NormReference(SpatialRefIO& io) {
   auto bias = RoleValues(io, 0);
   if (!out || !scale || !bias) return Refuse("norm.layer reference operands differ");
   const auto w = P(io.instance, "width");
+  if (io.instance.params.Flag("planes")) {
+    const auto rows = ToChannelRows(io.input, io.shape);
+    io.output = FromChannelRows(
+        LayerRowsRef(rows, w, *scale, *bias, F32(io.instance.params.Real("eps"))), io.shape);
+    return {};
+  }
   Vec x(io.input.begin(), io.input.end());
   if (io.instance.params.Flag("from_channels")) {
     // {1, T, w, 1}: x[t + T c] -> [w, T].
@@ -266,8 +298,12 @@ std::expected<void, std::string> NormReference(SpatialRefIO& io) {
   io.output = LayerRowsRef(x, w, *scale, *bias, F32(io.instance.params.Real("eps")));
   return {};
 }
-const SpatialOps kNormOps{
-    .infer_shape = NormShape, .emit = NormEmit, .reference = NormReference, .max_nodes = 8};
+const SpatialOps kNormOps{// Planes: a permute, copy and reshape either side of the affine norm
+                          // (its two possible widenings).
+                          .infer_shape = NormShape,
+                          .emit = NormEmit,
+                          .reference = NormReference,
+                          .max_nodes = 12};
 
 // ----------------------------------------------------------- linear.rows
 

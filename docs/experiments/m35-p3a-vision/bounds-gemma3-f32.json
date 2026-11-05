@@ -1,0 +1,10 @@
+{
+ "encoder": {
+  "max_abs": 3.281848907470703,
+  "max_rel_rms": 0.039164716076692196,
+  "min_row_cosine": 0.9813746986065126,
+  "reference": "all_off"
+ },
+ "format": "llmp-p3a-bounds/2-f32",
+ "rule": "The review's strict check beside v2 (orchestrator, 2026-11-04): twice mtmd's spread between its two F32 encoder geometries only (flash attention off against the CPU backend, variance/gemma3-compare-encoder.json pair cpu_vs_off), governed against the v2 golden (flash attention off). Registered after the native rows were known (as v2 was), with the v2 bound; it adds a strictness v2's all-geometry spread lacks."
+}

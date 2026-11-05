@@ -122,6 +122,13 @@ struct ImageApproval {
 
 std::span<const ImageApproval> ImageApprovals();
 
+// Vision encoders' component artifacts (D-129, slice P3a): an LLM's
+// `encoder`, its mmproj import, pinned as a target is (sources, inventory,
+// stored spec); no envelope of its own.
+std::span<const Approval> EncoderApprovals();
+const Approval* FindEncoderApproval(std::string_view architecture,
+                                    std::span<const artifact::Source> sources);
+
 // Whether `sources` are exactly the receipts: every file, each once.
 bool SourcesMatch(std::span<const SourceReceipt> receipts,
                   std::span<const artifact::Source> sources);

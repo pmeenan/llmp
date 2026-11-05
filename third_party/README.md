@@ -9,7 +9,7 @@ they came from, how its license was classified and how it builds. Nothing
 else enters the build. [source-dependencies.md](../docs/source-dependencies.md)
 explains the mechanism and why it was chosen.
 
-It holds seven core components: GoogleTest, toml++, GGML (D-077),
+It holds eight core components: GoogleTest, toml++, stb_image (chat image decoding), GGML (D-077),
 ExLlamaV3's kernels for the native EXL3 linear, CUTLASS's headers for
 Qwen3.8's NVFP4 grouped GEMM, ds4's MIT D2R and token-tile HCA units, and
 Humming's headers for the M3.5 sm_121a kernel screen. toml++, GGML,

@@ -1,0 +1,19 @@
+{
+ "encoder": {
+  "max_abs": 7.403034210205078,
+  "max_rel_rms": 0.096045539932395,
+  "min_row_cosine": 0.9559826471433883,
+  "reference": "all_off"
+ },
+ "format": "llmp-p3a-bounds/2",
+ "logits": {
+  "max_hard_mismatches": 12,
+  "mean_abs_nll_diff": 0.47259094166201737,
+  "mean_topk_diff": 1.4924547209428913,
+  "near_tie": 0.05,
+  "p99_abs_nll_diff": 3.053296512916262,
+  "p99_topk_diff": 4.090822914130499,
+  "reference": "on16_eoff"
+ },
+ "rule": "Twice mtmd's worst spread over every pair of its geometries (encoder: flash attention auto/on, off, CPU; scores: text flash attention on/off, decodes of 512/16/7, encoder flash attention auto or off), from compare.py's reports before the v2 native run; governed against the median geometry: encoder flash attention off (all_off) for the rows, text on with decodes of 16 and encoder off (on16_eoff) for the scores."
+}

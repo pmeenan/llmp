@@ -3722,6 +3722,42 @@ adapters (`EngineDecision`, `EngineEmbedding`, `EngineSpeech`,
   lookup and one whose typed stage reads its hidden rows) are fixtures of the
   runner, not model claims.
 
+### Vision encoders
+
+A vision tower is an encoder stage of shared components (slice P3a; D-107),
+imported from a GGUF mmproj by one mapping (`spec/mappings/vision_siglip.cc`,
+llama.cpp's `clip` architecture) whose stage recipe selects the topology by
+the checkpoint's `clip.projector_type`; any type it does not map is refused
+at import. The component artifact stores the stage (role `encoder`, a
+configured spatial component, `import/image_pipeline.cc`
+`PlanSpatialComponent`), its weights in their source encodings.
+
+- **The input contract is the first component, `image.input`**
+  (`components/vision_blocks.cc`): its parameters are the reference
+  processor's geometry and resize (filter, aspect-preserving pad and pad
+  color) and the channel mean and std. The host decodes and fits the image
+  (`chat/image_decode.h`: stb_image, every bound checked on the header
+  first; `chat/image_preprocess.h`: llama.cpp mtmd's Pillow-compatible
+  resampling), hands the stage F32 rows `[1, width * height, 3]` of byte /
+  255, and the component reshapes them to planes and normalizes on the
+  device. `runtime::VisionInputOf` reads the contract from the stored spec.
+- **Gemma 3 (SigLIP so400m):** `image.input`, `conv.spatial` (the 14x14
+  patches), `embedding.position` (the learned positions), each block's
+  `norm.layer` (the LayerNorm with bias the decision head shares, over planes), three biased `projection.spatial`,
+  two `concat.spatial` and `attention.spatial` (full bidirectional
+  multi-head attention), the output projection, `residual.spatial`, the
+  MLP's two projections (GELU-tanh), the post-LayerNorm (`norm.layer`), `pool.average`
+  (4x4), `norm.rms` and the projection into the language model's width
+  (`transposed`: the mmproj stores it `[out, in]`). Its output is the
+  image's 256 rows, which a prompt takes as injected rows
+  (engine.md, "Injected rows").
+- **Not yet served.** The chat route does not run an encoder: a served LLM
+  takes no encoder stage, so `ModelInfo::vision` stays false and media is
+  refused before it reaches a model. The tower runs through the composite
+  runner's typed stages, and the rows are injected through
+  `Llm::Branch::BeginMediaPrompt` on an LLM set up for injected rows
+  (`ServingOptions::diagnostic_injected_prompts`, a test diagnostic).
+
 ## Partitioning
 
 Tensor, pipeline and expert parallelism with any number of splits, mixed

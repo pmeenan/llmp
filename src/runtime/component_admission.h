@@ -211,6 +211,12 @@ struct ImageAdmission {
   spec::ModelSpec family;
   model::ImageProfile profile;
 };
+// A vision encoder's component artifact (D-129): its approval
+// (EncoderApprovals), its native inventory and its stored spec the pinned
+// ones, its one stage an encoder.
+std::expected<const Approval*, std::string> ReadEncoderAdmission(
+    const artifact::Artifact& artifact);
+
 std::expected<ImageAdmission, std::string> ReadImageAdmission(
     const artifact::Composition& composition,
     std::span<const artifact::Artifact* const> components);

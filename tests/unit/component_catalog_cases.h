@@ -726,6 +726,48 @@ inline std::vector<CatalogSpatialRecipe> CatalogSpatialRecipes() {
     general("decision.logits", {}, {"gate"}, {1, 3, 1, 1}, {port(0, {1, 3, 1, 1})},
             {.input = 0, .auxiliary_port = 0}, {});
   }
+  // Vision towers (components/vision_blocks.cc, slice P3a).
+  recipes.push_back({
+      .kind = "image.input",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "f32",
+          .ref = MakeRef(
+              "image.input", 1,
+              {P("width", I(2)), P("height", I(3)), P("mean_r", R(0.5)), P("mean_g", R(-0.25)),
+               P("mean_b", R(0.125)), P("std_r", R(0.5)), P("std_g", R(2.0)), P("std_b", R(0.25)),
+               P("filter", N("bilinear")), P("pad", N("ceil"))}),
+          .owner = SpatialOwner{0, {1, 6, 3, 1}},
+          .inputs = {},
+          .links = {},
+          .tensors = {},
+      }},
+  });
+  recipes.push_back({
+      .kind = "pool.average",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "f32",
+          .ref = MakeRef("pool.average", 1, {P("kernel", I(2))}),
+          .owner = SpatialOwner{0, {4, 2, 2, 1}},
+          .inputs = {},
+          .links = {},
+          .tensors = {},
+      }},
+  });
+  recipes.push_back({
+      .kind = "embedding.position",
+      .version = 1,
+      .cases = {CatalogSpatialCase{
+          .label = "f32",
+          .ref = MakeRef("embedding.position", 1, {P("channels", I(2)), P("positions", I(4))},
+                         {{.role = "table", .tensor = "table"}}),
+          .owner = SpatialOwner{0, {2, 2, 2, 1}},
+          .inputs = {},
+          .links = {},
+          .tensors = {{"table", ir::Dense(Encoding::kF32, ir::ShapeOf({2, 4}))}},
+      }},
+  });
 
   return recipes;
 }

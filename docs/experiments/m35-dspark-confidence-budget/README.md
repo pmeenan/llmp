@@ -41,7 +41,7 @@ the negative result is recorded and nothing is adopted.
   token or text is written. It is a diagnostic, absent from configuration.
 - **Prompts.** The `--check greedy` set: the fixed prompts' `decode` and
   `chat` entries (docs/experiments/fast-swap/prompts.json, eight prompts),
-  and four agentic transcripts (`agentic_prompts.json` here: tool-using
+  and four agentic transcripts (`agentic_prompts.json` here; the source text they quote spells its license tags' hyphen as the JSON escape `\u002d`, so REUSE and the header check do not read them as the file's own tags, with the parsed prompts unchanged: tool-using
   coding-agent conversations built from this repository's own sources at
   `096601da`, 6.5K–10K characters each). Greedy (`temperature = 0`), C1 one
   request at a time and C4 four together, every wave speculative

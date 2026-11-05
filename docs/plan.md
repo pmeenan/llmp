@@ -2771,7 +2771,7 @@ TensorFold comparisons report speed, memory and separate quality controls.
   challenge.
   *In progress (M3.5 open):* chat media header/budget intake (`src/chat/media_intake.{h,cc}`) is implemented and the earlier
   audio WAV windowing/log-mel code is test support (`tests/support/audio_pipeline.{h,cc}`, unchecked against HF);
-  the vision-encoder helpers and graphs were removed in slice 0g and no encoder exists, and production serving refuses multimodal content parts (`image_url`, `input_audio`, `video_url`)
+  slice P3a (in progress) imports Gemma 3's SigLIP mmproj as an encoder stage of shared components and decodes and fits chat images (PNG, JPEG) as llama.cpp mtmd does, and passes its gate against mtmd (v2, after v1 against mtmd's flash-attention outlier failed narrowly; [P3a](experiments/m35-p3a-vision/README.md)) and no served model runs an encoder, so production serving refuses multimodal content parts (`image_url`, `input_audio`, `video_url`)
   with `400` until declarative encoder components and GB10 teacher-forced
   multimodal logit verification through them are completed (`C8`; the
   injection of encoder rows is slice I3's)

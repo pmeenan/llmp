@@ -878,6 +878,35 @@ constexpr std::array kImageApprovals{
 }  // namespace
 
 std::span<const Approval> Approvals() { return kApprovals; }
+
+namespace {
+constexpr std::array kGemma3VisionSources{
+    SourceReceipt{"mmproj-model-f16-4B.gguf",
+                  "c5271cab492e27cd123f808e9115a677b2ecfdb21c8152c1ad45cc455f3b592b", 851251744ULL},
+};
+// Gemma 3 4B QAT's SigLIP tower (the clip mapping's gemma3 projector),
+// gated against llama.cpp mtmd (docs/experiments/m35-p3a-vision).
+constexpr std::array kEncoderApprovals{
+    Approval{.name = "gemma-3-4b-it-qat-vision-f16",
+             .label = "Gemma3Vision",
+             .architecture = "clip",
+             .container = "gguf",
+             .sources = kGemma3VisionSources,
+             .tensors = 439,
+             .inventory = "3b77a8cd2336a8c1e2247bd1872f153ad916a5b9da8597ee762229b5ba741787",
+             .spec = "ca34fed0f0d9a87315ad38630026c4a3926ba39d532b80412fdb85c5f8f86f14",
+             .policy = ApprovedPolicy::kNone},
+};
+}  // namespace
+
+std::span<const Approval> EncoderApprovals() { return kEncoderApprovals; }
+
+const Approval* FindEncoderApproval(std::string_view architecture,
+                                    std::span<const artifact::Source> sources) {
+  for (const Approval& a : kEncoderApprovals)
+    if (a.architecture == architecture && SourcesMatch(a.sources, sources)) return &a;
+  return nullptr;
+}
 std::span<const ImageApproval> ImageApprovals() { return kImageApprovals; }
 
 bool SourcesMatch(std::span<const SourceReceipt> receipts,

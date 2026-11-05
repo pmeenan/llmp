@@ -61,7 +61,8 @@ TEST(ApprovalsModels, PublishedArtifactsAndPairsMatchTheirPinnedSpecs) {
   ASSERT_FALSE(names.empty()) << "no pinned v1 IDs at " << pinned;
   ASSERT_TRUE(std::filesystem::is_directory(store))
       << "no published v1 store at " << store << " (LLMP_TEST_V1_STORE)";
-  std::size_t targets = 0, drafters = 0, served = 0, pipelines = 0, image_components = 0;
+  std::size_t targets = 0, drafters = 0, served = 0, pipelines = 0, image_components = 0,
+              encoders = 0;
   for (const auto& [v0, v1] : names) {
     SCOPED_TRACE(v1);
     // An image pipeline's composition: it and its components admitted
@@ -87,6 +88,14 @@ TEST(ApprovalsModels, PublishedArtifactsAndPairsMatchTheirPinnedSpecs) {
     ASSERT_TRUE(artifact) << artifact.error();
     const rt::Approval* approval =
         rt::FindApproval(artifact->model().architecture, artifact->sources());
+    if (approval == nullptr &&
+        rt::FindEncoderApproval(artifact->model().architecture, artifact->sources()) != nullptr) {
+      // A vision encoder (D-129): admitted alone, its pins the approval's.
+      auto encoder = rt::ReadEncoderAdmission(*artifact);
+      EXPECT_TRUE(encoder) << (encoder ? "" : encoder.error());
+      ++encoders;
+      continue;
+    }
     if (approval == nullptr) {
       // An image pipeline's component, admitted with its composition above.
       const bool component = std::ranges::any_of(rt::ImageApprovals(), [&](const auto& p) {
@@ -138,6 +147,7 @@ TEST(ApprovalsModels, PublishedArtifactsAndPairsMatchTheirPinnedSpecs) {
   EXPECT_GE(served, 1U);
   EXPECT_GE(pipelines, 1U);
   EXPECT_EQ(image_components, 3 * pipelines);
+  EXPECT_EQ(encoders, rt::EncoderApprovals().size());
 
   // The pairs: "compositions" holds {name: {target, drafter}}.
   const auto ids = llmp::test_support::ReadWhole(pinned);

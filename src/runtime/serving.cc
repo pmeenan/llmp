@@ -247,6 +247,12 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
   if (!entry.composition) {
     switch (settings.pipeline) {
       case spec::PipelineKind::kLlm: {
+        // D-129's vision LLM (the Llm and its typed encoder stage as one
+        // model) is not served yet: refused rather than served without its
+        // encoder.
+        if (entry.encoder)
+          return Error(std::format("model {}: a vision encoder (encoder = ...) is not served yet",
+                                   entry.name));
         if (AutomaticStartup() && !compiler_)
           compiler_ = std::make_shared<engine::SharedCompilerAllowance>();
         auto llm = std::make_unique<Llm>(
@@ -266,6 +272,7 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
                                   .prepared = std::move(opened),
                                   .chat_assets = true,
                                   .chat_reader = startup_reader_,
+                                  .injected_prompts = options_.diagnostic_injected_prompts,
                               }),
             startup_reader_);
         if (options_.diagnostic_capture_first_verify)
@@ -414,7 +421,7 @@ Status Server::Start(bool snapshot) {
     for (const auto& entry : config_.models) {
       if (!add(sizeof(entry)) || !add(entry.name.capacity() + 1))
         return Error("startup configuration inventory overflows");
-      for (const auto* text : {&entry.artifact, &entry.composition, &entry.drafter})
+      for (const auto* text : {&entry.artifact, &entry.composition, &entry.drafter, &entry.encoder})
         if (*text && !add((*text)->capacity() + 1))
           return Error("startup identity inventory overflows");
       for (const auto* path : {&entry.tokenizer, &entry.chat_template})

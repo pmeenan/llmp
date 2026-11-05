@@ -65,10 +65,14 @@ STYLE_BY_SUFFIX = {
 }
 # Files that take a sidecar: formats without comments, and files whose exact
 # bytes a tool writes (mise rewrites mise.lock) or a test hashes (third-party
-# chat templates, .jinja). Checked after the styles above, so CMakeLists.txt
+# chat templates, .jinja), and binary images and tensors (committed inputs
+# and goldens). Checked after the styles above, so CMakeLists.txt
 # is still commentable.
 SIDECAR_NAMES = ("NOTICE", "mise.lock")
-SIDECAR_SUFFIXES = (".jinja", ".json", ".patch", ".tsv", ".txt")
+SIDECAR_SUFFIXES = (".jinja", ".jpg", ".json", ".patch", ".png", ".safetensors", ".tsv", ".txt")
+# Of those, binary formats: never read as text (their sidecar alone carries the
+# header; REUSE reads only the sidecar for them).
+BINARY_SUFFIXES = (".jpg", ".png", ".safetensors")
 # Names REUSE skips as license texts (reuse 6.2.0, covered_files.py). Such a
 # file escapes lint, so only these suffixes may carry the name.
 LICENSE_TEXT_NAMES = re.compile(r"^(LICEN[CS]E([-.].*)?|COPYING([-.].*)?)$")
@@ -255,7 +259,8 @@ def check(root: pathlib.Path, names: list[str], report: dict) -> tuple[int, list
         except ValueError as e:
             problems.append(str(e))
             continue
-        text = readable(path)
+        binary = style is None and pathlib.PurePosixPath(base).suffix in BINARY_SUFFIXES
+        text = "" if binary else readable(path)
         if text is None:
             problems.append(f"{name}: not UTF-8 text without control characters, so neither REUSE nor this "
                             "check can be trusted to read it as a reader sees it")

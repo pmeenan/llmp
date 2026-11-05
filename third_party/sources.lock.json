@@ -559,6 +559,61 @@
         "obligations": "Linked into benchmark executable llmp_humming_screen only (use: test), which is never shipped."
       },
       "verification": "Pinned to commit 5b500b407a716e9dfcede04a5eba97a6eece0508 (docs/humming-assessment.md). Archive SHA-256 and size verified against codeload.github.com; tree_sha256 computed by tools/llmp_sources.py over the kept LICENSE and humming/include/humming tree with patch 0001 applied."
+    },
+    "stb": {
+      "version": "2.30+git20240531.013ac3b",
+      "kind": "archive",
+      "category": "implementation",
+      "tier": "core",
+      "use": "product",
+      "machine": "target",
+      "upstream": {
+        "repository": "https://github.com/nothings/stb",
+        "release": "https://github.com/nothings/stb/commit/013ac3beddff3dbffafd5177e7972067cd2b5083",
+        "tag": "none: stb has no tags; commit 013ac3beddff3dbffafd5177e7972067cd2b5083 (2024-05-31), the last change to stb_image.h (v2.30)",
+        "commit": "013ac3beddff3dbffafd5177e7972067cd2b5083"
+      },
+      "archive": {
+        "file": "stb-013ac3beddff3dbffafd5177e7972067cd2b5083.tar.gz",
+        "urls": [
+          "https://github.com/nothings/stb/archive/013ac3beddff3dbffafd5177e7972067cd2b5083.tar.gz"
+        ],
+        "sha256": "b01aa93e1a968aed55f43e072c98ee401d2f20e897aabdb1a166c7166886ed11",
+        "size": 1510118,
+        "keep": [
+          "LICENSE",
+          "stb_image.h"
+        ]
+      },
+      "patches": [
+        {
+          "path": "patches/stb/0001-llmp-build.patch",
+          "sha256": "ae7a0d2319cdd550bff1a08d14ce653a0d484cb084c49eef12897c0ee676af0f"
+        }
+      ],
+      "tree_sha256": "b79abf7c9646c26d50d55ac80b3dc7ae7991c28b0c2d09579d97ba046ad1e083",
+      "depends": [],
+      "cmake": {
+        "subdirectory": "llmp",
+        "options": {},
+        "platform_packages": [],
+        "targets": [
+          "llmp_stb_image"
+        ]
+      },
+      "license": {
+        "expression": "MIT",
+        "files": [
+          "LICENSE"
+        ],
+        "notices": [
+          "LICENSE"
+        ],
+        "scope": "Compiled: stb_image.h's PNG and JPEG decoders only, by one llmpalooza translation unit (src/chat/image_decode.cc) with STB_IMAGE_IMPLEMENTATION, STBI_ONLY_PNG, STBI_ONLY_JPEG, STBI_NO_STDIO, STBI_NO_LINEAR, STBI_NO_HDR, STBI_NO_SIMD and STBI_MAX_DIMENSIONS set; llmp/CMakeLists.txt (added by patches/stb/0001-llmp-build.patch) defines interface target llmp_stb_image over the kept tree. Not used: every other stb library, the GIF, BMP, PSD, TGA, HDR, PIC and PNM decoders, tests/, tools/ and docs/ (not kept).",
+        "evidence": "Root LICENSE (SHA-256 bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63) offers two alternatives, A: MIT (Copyright (c) 2017 Sean Barrett) and B: the Unlicense (public domain dedication); stb_image.h ends with the same text. The file's other attributions (its zlib and PNG decoders by Sean Barrett, 'public domain'; the GIF loader by Jean-Marc Lienher, not compiled) carry no other terms. llmpalooza takes alternative A (MIT). The kept stb_image.h (SHA-256 594c2fe35d49488b4382dbfaec8f98366defca819d916ac95becf3e75f4200b3) is byte-identical to the vendor/stb/stb_image.h of the pinned llama.cpp reference (v0.6.0 d8123504), the decoder llama.cpp mtmd uses (checked 2026-11-04).",
+        "obligations": "Linked into the shipped llmp-runtime (chat image intake). Binary redistribution must include stb's MIT notice (alternative A: the copyright and permission notice) in the package's third-party notices. No source offer is owed."
+      },
+      "verification": "Pinned to commit 013ac3beddff3dbffafd5177e7972067cd2b5083 (2024-05-31), the last commit touching stb_image.h (GitHub commits API, 2026-11-04), so the decoder is the one llama.cpp mtmd's reference build vendors byte for byte. GitHub's archive of that commit was downloaded twice on 2026-11-04 with identical SHA-256 and size. tree_sha256 is computed by tools/llmp_sources.py over the kept LICENSE and stb_image.h with patch 0001 applied."
     }
   }
 }

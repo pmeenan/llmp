@@ -251,6 +251,12 @@ source = "https://www.unicode.org/license.txt (not GCC's contrib/unicode/unicode
 when = "Any <format> or <print> use; shipped, as the owner decided on 2026-09-24 (docs/licensing.md, decision 4)"
 extract = { file = "repo:packaging/notices/Unicode-3.0.txt" }
 
+[notices.pillow]
+text = "Pillow's MIT-CMU copyright and permission notice"
+source = "Pillow 12.3.0's LICENSE (pillow-12.3.0.dist-info/licenses/LICENSE in llmp-hf-reference:20261103), lines 1-29"
+when = "Whenever src/chat/image_preprocess.cc is linked (the chat image resize)"
+extract = { file = "repo:packaging/notices/Pillow-MIT-CMU.txt" }
+
 [notices.fast-float]
 text = "fast_float's MIT copyright and permission notice"
 source = "libstdc++-v3/src/c++17/fast_float/fast_float.h, lines 11-38, in the GCC 16.2 source (not in the SDK)"

@@ -36,6 +36,12 @@ src/tokenizer/unicode_data.cc holds data generated from the Unicode
 Character Database 15.1.0, Copyright (c) 1991-2023 Unicode, Inc., under the
 Unicode License V3 (LICENSES/Unicode-3.0.txt).
 
+src/chat/image_preprocess.cc ports llama.cpp's image resize (The ggml
+authors, 2023-2026, MIT), itself adapted from Pillow's resampling:
+Copyright (c) 1997-2011 by Secret Labs AB, Copyright (c) 1995-2011 by
+Fredrik Lundh and contributors, Copyright (c) 2010 by Jeffrey A. Clark and
+contributors, under the MIT-CMU License (LICENSES/MIT-CMU.txt).
+
 The production EXL3 selected-operation source incorporates the audited kept
 ExLlamaV3 kernels, Copyright (c) 2025 Turboderp, under the MIT License.
 The copied GGML float-product routing predicates retain the MIT notices of

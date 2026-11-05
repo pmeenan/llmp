@@ -147,7 +147,7 @@ class InTreeUnits(unittest.TestCase):
                 self.assertIn(unit["notice"], notices)
                 self.assertTrue((package.REPO / "LICENSES" / f"{unit['license']}.txt").is_file())
                 for path in unit["files"]:
-                    header = (package.REPO / path).read_text(encoding="utf-8").splitlines()[:5]
+                    header = (package.REPO / path).read_text(encoding="utf-8").splitlines()[:10]
                     declared = next(line.split(":", 1)[1].strip() for line in header if license_tag in line)
                     self.assertIn(unit["license"], declared.split(" AND "))
 
@@ -164,6 +164,10 @@ class InTreeUnits(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         root = pathlib.Path(scratch.name)
         license_tag = "SPDX-" + "License-Identifier:"  # split, so REUSE does not read it as this file's tag
+        # Every unit's files but the first's (the cases name and vary that one), as the tree holds them.
+        units = list(package.IN_TREE_UNITS.values())
+        files = {**{path: f"Apache-2.0 AND {unit['license']}" for unit in units[1:] for path in unit["files"]},
+                 **files}
         for path, expression in files.items():
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_text(f"// {license_tag} {expression}\nint x;\n" if expression else "int x;\n")

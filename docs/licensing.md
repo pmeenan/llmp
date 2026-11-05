@@ -94,13 +94,23 @@ locked SDK artifact, host prerequisite and mise tool with its D-017
 category, license, what of it reaches a binary and the notices that follow;
 a test fails when any of them lacks a record. Third-party source code is
 recorded in the [source lock](../third_party/README.md) instead: GoogleTest
-and Humming link into tests or benchmarks alone (`use: test`), and toml++ (MIT, D-073) into the shipped binaries,
+and Humming link into tests or benchmarks alone (`use: test`), and toml++ (MIT, D-073) and stb_image (MIT, its alternative A; the decoder of chat images, P3a) into the shipped binaries,
 whose notices then carry its MIT text and Bjoern Hoehrmann's copyright line
 from its UTF-8 decoder. Humming (Apache-2.0, commit `5b500b4`) headers are compiled into
 the `llmp_humming_screen` benchmark only; neither `llmp` nor `llmp-runtime` links it.
 GGML (MIT, D-077) links into the runtime's engine
 as well as tests and benchmarks (D-096); the package carries its MIT text
 and the YaRN attribution from its RoPE kernel.
+`src/chat/image_preprocess.cc` ports llama.cpp mtmd's image resize
+(`tools/mtmd/mtmd-image.cpp`, the ggml authors' MIT), itself adapted from
+Pillow's `src/libImaging/Resample.c` (Secret Labs AB, Fredrik Lundh and
+contributors, Jeffrey A. Clark and contributors; MIT-CMU, permissive, added
+to `CORE_LICENSES` under D-091), and carries `MIT AND MIT-CMU AND
+Apache-2.0`. The MIT-CMU text is in [LICENSES/MIT-CMU.txt](../LICENSES/MIT-CMU.txt);
+packages carry Pillow's notice (`IN_TREE_UNITS` `pillow-resample`,
+provenance.toml's `pillow` notice, `packaging/notices/Pillow-MIT-CMU.txt`);
+NOTICE names the file. llama.cpp's own file omits Pillow's notice
+([upstream](upstream/ggml.md#mtmd-pillows-notice-missing-from-the-ported-resize)).
 `src/tokenizer/presets.cc` incorporates expression/alias data from the same
 locked llama.cpp `src/llama-vocab.cpp`, retaining the 2023–2026 ggml authors'
 copyright and `MIT AND Apache-2.0`. The source member's SHA-256 is

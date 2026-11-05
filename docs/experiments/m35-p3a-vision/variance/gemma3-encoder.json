@@ -1,0 +1,70 @@
+{
+ "format": "llmp-p3a-encoder-variance/1",
+ "pairs": {
+  "cpu_vs_gpu_auto": [
+   {
+    "image": 0,
+    "max_abs": 1.626129150390625,
+    "min_row_cosine": 0.9933746654720649,
+    "reference_rms": 1.2934586684599265,
+    "rel_rms": 0.04022047447808523
+   },
+   {
+    "image": 1,
+    "max_abs": 2.170562744140625,
+    "min_row_cosine": 0.9862109880403127,
+    "reference_rms": 1.3311431945327377,
+    "rel_rms": 0.03972057750149917
+   }
+  ],
+  "gpu_auto2_vs_gpu_auto": [
+   {
+    "image": 0,
+    "max_abs": 0.0,
+    "min_row_cosine": 0.9999999999999998,
+    "reference_rms": 1.2934586684599265,
+    "rel_rms": 0.0
+   },
+   {
+    "image": 1,
+    "max_abs": 0.0,
+    "min_row_cosine": 0.9999999999999998,
+    "reference_rms": 1.3311431945327377,
+    "rel_rms": 0.0
+   }
+  ],
+  "gpu_off_vs_gpu_auto": [
+   {
+    "image": 0,
+    "max_abs": 1.703125,
+    "min_row_cosine": 0.992326898258051,
+    "reference_rms": 1.2934586684599265,
+    "rel_rms": 0.04057225350555815
+   },
+   {
+    "image": 1,
+    "max_abs": 2.359375,
+    "min_row_cosine": 0.9882887681950846,
+    "reference_rms": 1.3311431945327377,
+    "rel_rms": 0.0387787137211542
+   }
+  ],
+  "gpu_on_vs_gpu_auto": [
+   {
+    "image": 0,
+    "max_abs": 0.0,
+    "min_row_cosine": 0.9999999999999998,
+    "reference_rms": 1.2934586684599265,
+    "rel_rms": 0.0
+   },
+   {
+    "image": 1,
+    "max_abs": 0.0,
+    "min_row_cosine": 0.9999999999999998,
+    "reference_rms": 1.3311431945327377,
+    "rel_rms": 0.0
+   }
+  ]
+ },
+ "reference": "gpu_auto"
+}

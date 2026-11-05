@@ -86,6 +86,10 @@ const ComponentDef& DecisionSummary();
 const ComponentDef& DecisionPrior();
 const ComponentDef& DecisionScore();
 const ComponentDef& DecisionLogits();
+// Vision towers (vision_blocks.cc).
+const ComponentDef& ImageInput();
+const ComponentDef& EmbeddingPosition();
+const ComponentDef& PoolAverage();
 
 // Source encodings admitted by the individual parameter-role contracts.
 inline constexpr std::array<format::Encoding, 1> kF32Only{format::Encoding::kF32};

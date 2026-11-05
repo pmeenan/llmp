@@ -1,0 +1,87 @@
+{
+ "format": "llmp-p3a-logits-variance/1",
+ "near_tie": 0.05,
+ "pairs": {
+  "off16_vs_on512": {
+   "abs_nll_diff": {
+    "max": 0.7465213531690651,
+    "mean": 0.08322213943713343,
+    "p99": 0.4322739631894308
+   },
+   "embd_bytes_equal": true,
+   "hard_mismatches": 1,
+   "near_ties": 0,
+   "rows": 62,
+   "topk_max_abs_logprob_diff": {
+    "max": 1.9558483367723412,
+    "mean": 0.3138865033161789,
+    "p99": 1.0018261697263569
+   }
+  },
+  "off512_vs_on512": {
+   "abs_nll_diff": {
+    "max": 0.6301251909246766,
+    "mean": 0.08348103081871154,
+    "p99": 0.4322739631894308
+   },
+   "embd_bytes_equal": true,
+   "hard_mismatches": 2,
+   "near_ties": 0,
+   "rows": 62,
+   "topk_max_abs_logprob_diff": {
+    "max": 1.0018261697263569,
+    "mean": 0.3012365686727018,
+    "p99": 0.9316496389475759
+   }
+  },
+  "on16_vs_on512": {
+   "abs_nll_diff": {
+    "max": 1.3882697783034246,
+    "mean": 0.0696975722559919,
+    "p99": 0.5416355150715333
+   },
+   "embd_bytes_equal": true,
+   "hard_mismatches": 0,
+   "near_ties": 1,
+   "rows": 62,
+   "topk_max_abs_logprob_diff": {
+    "max": 2.601694460920612,
+    "mean": 0.21800858016455532,
+    "p99": 0.6120299123806348
+   }
+  },
+  "on512b_vs_on512": {
+   "abs_nll_diff": {
+    "max": 0.0,
+    "mean": 0.0,
+    "p99": 0.0
+   },
+   "embd_bytes_equal": true,
+   "hard_mismatches": 0,
+   "near_ties": 0,
+   "rows": 62,
+   "topk_max_abs_logprob_diff": {
+    "max": 0.0,
+    "mean": 0.0,
+    "p99": 0.0
+   }
+  },
+  "on7_vs_on512": {
+   "abs_nll_diff": {
+    "max": 2.414094370369561,
+    "mean": 0.16198375586425406,
+    "p99": 0.7500652591433052
+   },
+   "embd_bytes_equal": true,
+   "hard_mismatches": 4,
+   "near_ties": 0,
+   "rows": 62,
+   "topk_max_abs_logprob_diff": {
+    "max": 3.097030085091241,
+    "mean": 0.5906643060219068,
+    "p99": 1.345971085078176
+   }
+  }
+ },
+ "reference": "on512"
+}

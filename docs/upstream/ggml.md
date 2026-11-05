@@ -1086,3 +1086,18 @@ integrated shared/model gates remain pending.
   `json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=False)`, once the
   differing token is isolated (dump both prompts' text for the ledger request).
 - **Links:** [P1 report](../experiments/m35-p1-clef-decision/README.md).
+
+## mtmd: Pillow's notice missing from the ported resize
+
+- **Where:** `tools/mtmd/mtmd-image.cpp` (`img_tool::resize_pillow`) at
+  `d8123504`, whose comment says it is adapted from Pillow's
+  `src/libImaging/Resample.c`.
+- **What:** the file keeps Pillow's structure (per-pixel double weights,
+  22-bit fixed point, horizontal then vertical passes) but carries no Pillow
+  copyright or MIT-CMU permission notice, which Pillow's license requires in
+  all copies.
+- **Llmpalooza's handling:** `src/chat/image_preprocess.cc` (slice P3a)
+  carries both notices (`MIT AND MIT-CMU AND Apache-2.0`, docs/licensing.md).
+- **Suggested change:** add Pillow's copyright lines and the MIT-CMU notice
+  beside the adaptation comment, or a pointer to them in llama.cpp's
+  licenses directory.

@@ -1,0 +1,7 @@
+<start_of_turn>user
+Here are two pictures.
+<__media__>
+<__media__>
+Describe each one briefly.<end_of_turn>
+<start_of_turn>model
+The first picture shows a red circle, a blue square and a green triangle on a white background. The second picture is an abstract pattern of colored rings and stripes over a smooth gradient.<end_of_turn>
