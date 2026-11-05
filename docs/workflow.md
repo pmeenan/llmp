@@ -464,11 +464,14 @@ not a second time from the internet.
   `--gpu` (its build step finds the tree built). A job given neither flag
   takes no lock; use that only for work that loads neither the CPU nor
   the GPU.
-- **Start** with a timeout of at most 600 seconds by default
-  (the process group gets SIGTERM, then SIGKILL); a full shared test set
-  (`-LE 'models|timing'`) may run as one job of up to 900 s (owner,
-  2026-10-26). Split longer batches into
-  separately supervised and waited jobs. D-085's needed-now exception above
+- **Start** with an explicit timeout (the process group gets SIGTERM, then
+  SIGKILL): 600 seconds by default. A longer timeout is fine whenever
+  splitting would repeat work (reloading a model, re-prefilling a long
+  context, rebuilding) or the work is indivisible (owner, 2026-11-05).
+  Size it to the expected time with margin and say why in the job's first
+  log line. Split only where pieces are independent and splitting is free.
+  An exclusive GPU job blocks every other slice on that host, so queue long
+  ones deliberately. D-085's needed-now exception above
   still applies to a justified longer run; state its expected time and why
   it is needed before starting it. An exclusive job waits until no other
   exclusive or shared job runs, and while it waits no new shared job
