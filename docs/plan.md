@@ -1260,6 +1260,10 @@ live LLM step graph) and the remaining open M3.5 items close:
       poison-on-remap and lane delay are off-by-default diagnostics; no served family runs the
       decode-against-prefill or PIT/KS checks on real rollouts, which stays open*
       ([evidence and tests](experiments/m35-quality-tripwires/README.md)).
+      *Foundry Local, 2026-11-05:* add a debug-build invariant pass at each
+      scheduler step boundary (catalog lease and occupancy accounting, KV
+      pool and block-table consistency), run in the sanitizer tier
+      ([assessment](foundry-local-assessment.md#2-a-transactional-step-with-an-invariant-checker)).
 - [x] **Small serving items from Flare** (owner, 2026-10-20,
       [assessment](flare-assessment.md#11-smaller-items)):
       - [x] sampling defaults recorded at import from the model card for
@@ -1367,6 +1371,11 @@ live LLM step graph) and the remaining open M3.5 items close:
       undeclared names returned in auto mode, a truncated call dropped
       with a length finish, parallel tool results reordered into call
       order before rendering, and calls without IDs tolerated.
+      *Foundry Local, 2026-11-05:* the Claude Code acceptance run also
+      requires the stricter coding-agent pass conditions: an exact-byte edit
+      with terminal LF, a real failing tool recovered from, and no invalid
+      calls in the recorded stream
+      ([assessment](foundry-local-assessment.md#5-tool-call-recovery-and-a-coding-agent-gate)).
       Qwen's tool-call and thinking markers are user-defined tokens, which
       match in message content for reference parity, unlike control tokens
       (tokenizer.md); the parser reads only generated output, never rendered
@@ -1575,6 +1584,14 @@ live LLM step graph) and the remaining open M3.5 items close:
       Sparks and are not archived for this. Where a pin is also the
       FP4-Local weights, it doubles as that import's same-checkpoint
       reference.
+      *Foundry Local, 2026-11-05:* before writing the LiLiCorr and
+      DFlash2 drafter mappings, read ONNX Runtime GenAI v0.19.0's
+      block-drafter exporters (`builders/{dflash2,lilicorr,dspark,block_drafter}.py`)
+      and `src/dflash2_drafter.cpp` (MIT) for the tap layers, anchor row,
+      shared embedding and LM head, and lattice walk. Goldens still come from
+      the checkpoint authors' PyTorch in the pinned containers; GenAI is a
+      second implementation, not truth
+      ([assessment](foundry-local-assessment.md#3-dflash2-lilicorr-and-dspark-a-second-implementation-to-read)).
 - [x] **Humming screen** ([evidence](experiments/m35-humming-screen/README.md); owner, 2026-10-21; vLLM's Humming `5b500b4`,
       Apache-2.0, as a build-time kernel source under D-053,
       [assessment](humming-assessment.md)): a coarse D-085 screen before any
@@ -2871,6 +2888,11 @@ TensorFold comparisons report speed, memory and separate quality controls.
   a component, batching, `Server::Make` registration and reference probability parity are open (`C8`)
   ([clef decision head](experiments/m35-clef-decision-head-and-execution/README.md),
   [Jev systemone API](experiments/m35-jev-systemone-api/README.md)).
+  *Foundry Local, 2026-11-05, measure first:* check whether
+  `jaredpalmer/kev-4b`'s request schema is Jev's and whether upstream
+  PyTorch is available as its truth; if both hold, add KEV to this
+  pipeline's models
+  ([assessment](foundry-local-assessment.md#6-kev-on-v1systemone)).
 - **Speech:** with the same inputs, seed and sampling, Breeze's codebook
   logits match its reference's within declared bounds (teacher-forced),
   and its codec turns given codes into the reference's waveform within
@@ -3409,6 +3431,9 @@ M3.
       `plugins`. Numeric intake bounds are fixed before any external input
       is accepted, with the total input limit reconciled with named-client
       tests ([cluster design](cluster-design.md)).
+      *Foundry Local, 2026-11-05:* GitHub Copilot CLI is a client-profile
+      candidate, to be confirmed against its recorded requests
+      ([assessment](foundry-local-assessment.md#5-tool-call-recovery-and-a-coding-agent-gate)).
 - [ ] **Gemini API and fill-in-the-middle** (D-101, the owner,
       2026-10-02):
       - Google's Gemini API (`v1beta/models`, `:generateContent`,
@@ -3506,6 +3531,13 @@ new matched controls ([exl3-bringup.md](exl3-bringup.md)).
       only the tail block; and a prefill chunk may end at a shared prefix's
       end. Continuations keep their exact-position checkpoints
       ([assessment](deepinfer-assessment.md#7-shared-prefix-cache-generic-over-state-contracts)).
+      *Foundry Local, 2026-11-05:* for hybrid state contracts a shared block
+      is adoptable only with an immutable checkpoint of every fixed-state
+      tensor at the same block-aligned, committed boundary. Keep logical
+      identity (tokens) separate from physical ancestry (the KV chain),
+      never mix histories, and prefer reclaiming intermediate checkpoints
+      over separate deep endpoints
+      ([assessment](foundry-local-assessment.md#1-hybrid-prefix-checkpoints-with-a-separate-physical-history)).
 - [ ] **Partial eviction** of a quiescent model, reloading only missing
       dependencies (D-008).
 - [ ] **Swap pipelining and load order** (owner, 2026-10-02): explore
@@ -3954,6 +3986,9 @@ partial-retention benefit workload are pinned before acceptance runs
       decode graphs keyed without context length, and wave costs
       calibrated by context depth
       ([measure first](deepinfer-assessment.md#11-measure-first)).
+      *Foundry Local, 2026-11-05:* screen ORT's `moe_gemv_fp4.cu` (MIT)
+      against the Qwen3.8 NVFP4 decode MoE path at C1 and C4 before any port
+      ([assessment](foundry-local-assessment.md#7-kernel-leads-m9-measure-first)).
       Flare's lead ([assessment](flare-assessment.md#8-overlapping-one-requests-independent-branches)):
       a planner pass that runs one request's independent subgraphs on
       lanes with join edges (the shared expert beside the routed experts,
