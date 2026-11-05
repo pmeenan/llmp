@@ -1,0 +1,21 @@
+{
+ "format": "llmp-j1-chat-bounds/1",
+ "written": "2026-11-05, after llama.cpp's chat cells (job j1-chat-ref, spark, bench.json sha256 044e69d39e657478394439c77446338902ff8ffb94c489f8132f492cb257115d) and before any joined native run",
+ "max_slower": 0.1,
+ "max_slower_why": "D-085: per cell (C1, C2, C4), native's median-of-five aggregate decode not more than 10% below llama.cpp's",
+ "near_tie_margin_nats": 0.5,
+ "greedy_why": "F1's pre-registered rule (../m35-qwen38-27b/prereg.json): every request's 128 tokens equal its solo run's or part at a step whose solo top-1 minus top-2 margin is below 0.5 nats, in every run",
+ "reference_first_delta": {
+  "0": 0.10292232036590576,
+  "1": 0.15509319305419922,
+  "2": 0.13418984413146973,
+  "3": 0.06916165351867676
+ },
+ "per_request_first_delta": {
+  "0": 0.2058,
+  "1": 0.3102,
+  "2": 0.2684,
+  "3": 0.1383
+ },
+ "first_delta_why": "per request, twice llama.cpp's own batched-vs-solo spread: the largest |delta log p| of a first-step top-2 token both runs list (the prompt's last row) over its five C2 and five C4 runs against the same request alone on the same -np 12 server"
+}

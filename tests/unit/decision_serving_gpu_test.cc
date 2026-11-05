@@ -17,8 +17,11 @@
 //   before the first native run; this test prints its SHA-256 first).
 // - Ragged batches of 2 and 4 against each request alone, each batch run
 //   twice in different orders (a replayed step writing stale ports or rows
-//   would show), and an exact contamination gate: one request's logits in
-//   one geometry and position with two different peers are bit-equal.
+//   would show). Exact: each composition again is bit-equal where its head
+//   geometry is the first run's (and twice in a row always); one request's
+//   answers in one geometry and position are bit-equal with two different
+//   peers, and with a peer of the same length and spans but other content
+//   (no cross-owner state; slice J1).
 // - No state outlives a request (the token stage's branches empty, live
 //   state back to its value before); the typed ports are exactly the
 //   geometry's rows; a cancelled request (between units) answers nothing
@@ -369,6 +372,26 @@ class DecisionServingGpu : public ::testing::Test {
     return worst;
   }
 
+  // `requests[i]` decided from `prepared[i]` (a record the test altered).
+  std::expected<std::vector<rt::api::SystemOneResult>, std::string> DecidePrepared(
+      std::span<const std::size_t> which, std::span<const rt::EngineDecision::Prepared> prepared) {
+    std::vector<const rt::api::SystemOneRequest*> batch;
+    std::vector<const rt::EngineDecision::Prepared*> views;
+    for (std::size_t i = 0; i < which.size(); ++i) {
+      batch.push_back(&requests_[which[i]]);
+      views.push_back(&prepared[i]);
+    }
+    auto out = decision_->Decide(batch, views);
+    if (!out) return std::unexpected(out.error().message);
+    return std::move(*out);
+  }
+  static bool BitEqual(const rt::api::SystemOneResult& a, const rt::api::SystemOneResult& b) {
+    if (a.answers.size() != b.answers.size()) return false;
+    for (std::size_t q = 0; q < a.answers.size(); ++q)
+      if (a.answers[q].probabilities != b.answers[q].probabilities) return false;
+    return true;
+  }
+
   void RunAll(std::string_view experiment, std::string_view bounds_key,
               std::string_view bounds_file = "bounds.json") {
     auto bounds = LoadBounds(experiment, bounds_key, bounds_file);
@@ -490,10 +513,14 @@ class DecisionServingGpu : public ::testing::Test {
       std::printf("case %zu: %zu tokens, %.4f s native (median of 5)\n", c, cases_[c].ids.size(),
                   seconds[c]);
 
-    // Ragged batches, each twice in different orders.
+    // Ragged batches, each twice in different orders, and every request
+    // beside a peer.
     const std::vector<std::vector<std::size_t>> batches{
-        {0, 1}, {1, 0}, {1, 2, 3, 4}, {4, 3, 2, 1}, {2, 4, 1, 3}};
+        {0, 1}, {1, 0}, {1, 2, 3, 4}, {4, 3, 2, 1}, {2, 4, 1, 3}, {0, 4}, {0, 5}, {5, 1, 2, 3}};
     double batch_worst = 0;
+    std::vector<double> case_batched(cases_.size(), 0.0);
+    std::map<std::vector<std::size_t>, std::vector<rt::api::SystemOneResult>> first_runs;
+    std::map<std::vector<std::size_t>, std::vector<llmp::components::DecisionGeometry>> first_heads;
     for (const auto& batch : batches) {
       if (batch.size() > decision_->batch_capacity()) continue;
       auto out = Decide(batch);
@@ -501,11 +528,39 @@ class DecisionServingGpu : public ::testing::Test {
       for (std::size_t i = 0; i < batch.size(); ++i) {
         const double d = Worst((*out)[i], solo[batch[i]]);
         batch_worst = std::max(batch_worst, d);
+        case_batched[batch[i]] = std::max(case_batched[batch[i]], d);
         EXPECT_LE(d, bounds->BatchedOf(batch[i]))
             << "case " << batch[i] << " in a batch of " << batch.size();
       }
+      first_runs.emplace(batch, std::move(*out));
+      first_heads.emplace(batch, decision_->head_geometry());
     }
-    std::printf("batched worst |p - solo| %.6g (bound %.6g)\n", batch_worst, bounds->batched);
+    for (std::size_t c = 0; c < cases_.size(); ++c)
+      std::printf("case %zu: batched worst |p - solo| %.6g (bound %.6g)\n", c, case_batched[c],
+                  bounds->BatchedOf(c));
+    std::printf("batched worst |p - solo| %.6g\n", batch_worst);
+
+    // Reproducible: each composition again (after the others ran, in
+    // another order) is bit-equal where its head geometry is the first
+    // run's; and twice in a row (the same geometry) always.
+    for (const auto& [batch, first] : first_runs) {
+      auto again = Decide(batch);
+      ASSERT_TRUE(again) << again.error();
+      const bool same_head = decision_->head_geometry() == first_heads.at(batch);
+      auto twice = Decide(batch);
+      ASSERT_TRUE(twice) << twice.error();
+      for (std::size_t i = 0; i < batch.size(); ++i) {
+        const double d = Worst((*again)[i], first[i]);
+        std::printf("composition %s case %zu: rerun head geometry %s, |p - first| %.6g\n",
+                    testing::PrintToString(batch).c_str(), batch[i],
+                    same_head ? "same" : "other", d);
+        if (same_head)
+          EXPECT_TRUE(BitEqual((*again)[i], first[i]))
+              << "case " << batch[i] << " not reproducible in its composition";
+        EXPECT_TRUE(BitEqual((*twice)[i], (*again)[i]))
+            << "case " << batch[i] << " not reproducible twice in a row";
+      }
+    }
 
     // Whether batching gains (measured, not asserted): cases 0-3 alone in
     // turn, as one batch of 4, as the HTTP route's {1,3} (the first
@@ -546,18 +601,64 @@ class DecisionServingGpu : public ::testing::Test {
     }
 
     // Contamination: case 0 at position 0 of one geometry with two peers.
-    const std::array first{std::size_t{0}, std::size_t{4}};
-    const std::array second{std::size_t{0}, std::size_t{5}};
-    auto a = Decide(first);
-    const auto geometry = decision_->head_geometry();
-    auto b = Decide(second);  // the geometry holds case 5: the same graphs
-    EXPECT_EQ(decision_->head_geometry(), geometry);
-    auto again = Decide(first);
-    EXPECT_EQ(decision_->head_geometry(), geometry);
-    ASSERT_TRUE(a && b && again);
-    for (std::size_t q = 0; q < (*a)[0].answers.size(); ++q) {
-      EXPECT_EQ((*a)[0].answers[q].probabilities, (*b)[0].answers[q].probabilities) << q;
-      EXPECT_EQ((*a)[0].answers[q].probabilities, (*again)[0].answers[q].probabilities) << q;
+    {
+      const std::array first{std::size_t{0}, std::size_t{4}};
+      const std::array second{std::size_t{0}, std::size_t{5}};
+      auto a = Decide(first);
+      const auto geometry = decision_->head_geometry();
+      auto b = Decide(second);  // the geometry holds case 5: the same graphs
+      EXPECT_EQ(decision_->head_geometry(), geometry);
+      ASSERT_TRUE(a && b);
+      EXPECT_TRUE(BitEqual((*a)[0], (*b)[0])) << "case 0 depends on its peer";
+    }
+    // And case 0 at position 0 beside case 4, and beside case
+    // 4's record with other content at the same length and spans (tokens
+    // before its first span swapped pairwise): case 0's answers bit-equal,
+    // the altered peer's own answers not. Either way round (the altered
+    // peer first) as well.
+    {
+      auto p0 = decision_->Prepare(requests_[0]);
+      auto p4 = decision_->Prepare(requests_[4]);
+      ASSERT_TRUE(p0 && p4);
+      rt::EngineDecision::Prepared altered = *p4;
+      auto& tokens = altered.record.tokens;
+      std::uint32_t first_span = static_cast<std::uint32_t>(tokens.size());
+      for (const auto& q : altered.record.spans) {
+        first_span = std::min(first_span, q.span.first);
+        for (const auto& o : q.options) first_span = std::min(first_span, o.first);
+      }
+      std::size_t swapped = 0;
+      for (std::size_t i = 16; i + 1 < first_span; i += 2) {
+        if (tokens[i] == tokens[i + 1]) continue;
+        std::swap(tokens[i], tokens[i + 1]);
+        ++swapped;
+      }
+      std::printf("contamination peer: case 4, %zu token pairs swapped before position %u\n",
+                  swapped, first_span);
+      ASSERT_GT(swapped, 16U);
+      ASSERT_EQ(altered.need, p4->need);
+      const std::array pair{std::size_t{0}, std::size_t{4}};
+      const std::array reversed{std::size_t{4}, std::size_t{0}};
+      const std::array plain{*p0, *p4};
+      const std::array other{*p0, altered};
+      auto a = DecidePrepared(pair, plain);
+      const auto geometry = decision_->head_geometry();
+      auto b = DecidePrepared(pair, other);
+      EXPECT_EQ(decision_->head_geometry(), geometry);
+      auto again = DecidePrepared(pair, plain);
+      ASSERT_TRUE(a && b && again);
+      EXPECT_TRUE(BitEqual((*a)[0], (*b)[0])) << "case 0 depends on its peer's content";
+      EXPECT_TRUE(BitEqual((*a)[0], (*again)[0])) << "case 0 not reproducible";
+      EXPECT_TRUE(BitEqual((*a)[1], (*again)[1])) << "case 4 not reproducible";
+      EXPECT_FALSE(BitEqual((*a)[1], (*b)[1])) << "the altered peer's answers did not change";
+      std::printf("contamination: altered peer moved its own answers by %.6g\n",
+                  Worst((*a)[1], (*b)[1]));
+      const std::array plain_r{*p4, *p0};
+      const std::array other_r{altered, *p0};
+      auto c = DecidePrepared(reversed, plain_r);
+      auto d = DecidePrepared(reversed, other_r);
+      ASSERT_TRUE(c && d);
+      EXPECT_TRUE(BitEqual((*c)[1], (*d)[1])) << "case 0 (second) depends on its peer's content";
     }
 
     // Cancelled between units: nothing answers, then the next is exact.

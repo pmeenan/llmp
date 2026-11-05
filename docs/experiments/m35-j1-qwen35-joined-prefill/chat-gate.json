@@ -1,0 +1,55 @@
+{
+ "cells": {
+  "1": {
+   "native_decode_tok_s": 11.356720534349574,
+   "llama_decode_tok_s": 11.108679634847118,
+   "native_vs_llama": 0.022328567179520586,
+   "native_prefill_wall_s": 1.1412220490165055,
+   "llama_prefill_wall_s": 1.539935071952641,
+   "runs": 5,
+   "pass": true
+  },
+  "2": {
+   "native_decode_tok_s": 20.66882808133429,
+   "llama_decode_tok_s": 19.148194266672043,
+   "native_vs_llama": 0.07941395379035576,
+   "native_prefill_wall_s": 2.237175944959745,
+   "llama_prefill_wall_s": 2.6551975189941004,
+   "runs": 5,
+   "pass": true
+  },
+  "4": {
+   "native_decode_tok_s": 37.9223255798434,
+   "llama_decode_tok_s": 31.781220989580547,
+   "native_vs_llama": 0.19323060596936203,
+   "native_prefill_wall_s": 4.770119168912061,
+   "llama_prefill_wall_s": 5.442670034011826,
+   "runs": 5,
+   "pass": true
+  }
+ },
+ "first_delta": {
+  "0": {
+   "native": 0.10483823103592949,
+   "bound": 0.2058,
+   "pass": true
+  },
+  "1": {
+   "native": 0.07159186763391379,
+   "bound": 0.3102,
+   "pass": true
+  },
+  "2": {
+   "native": 0.10321549472320024,
+   "bound": 0.2684,
+   "pass": true
+  },
+  "3": {
+   "native": 0.06971464044461051,
+   "bound": 0.1383,
+   "pass": true
+  }
+ },
+ "greedy_ok": true,
+ "pass": true
+}

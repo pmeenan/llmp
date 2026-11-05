@@ -343,18 +343,23 @@ batch's records prefill one after another.
   (each wave of 4 as {1, 3}).
 - **Joined prompts, measured and not adopted** (job `p1-diag2`, an
   experiment on Clef-Flash, since reverted): letting the decision token
-  stage's prompt chunks join one prefill wave (`prompts_alone = false` for
-  that stage) made a batch of 4 1.2 to 1.6 times faster than its records in
-  turn (Flash BF16 0.400 s against 0.619 s; Q8_0 0.421 against 0.561;
-  Q4_K_M 0.435 against 0.518). But a record's answer then depends on its
-  peers: batched vs solo grew to 0.0022 (BF16), 0.0220 (Q8_0) and 0.0455
-  (Q4_K_M), within the bounds, and the exact contamination check (the same
-  request bit-equal under other peers) failed. That peer dependence is
-  8 and 1.5 times llama.cpp's FA spread, so a cross-owner leak or a
-  different algorithm on the joined path must be ruled out first. Joined
-  prefill for the qwen35 mapping (which Qwen3.8-27B chat shares) is its own
-  slice (J1), with its gate written from reference variance beforehand;
-  `prompts_alone` stays as it is here.
+  stage's prompt chunks join one prefill wave made a batch of 4 1.2 to 1.6
+  times faster than its records in turn, but a record's answer then
+  depended on its peers. Slice J1
+  ([report](../m35-j1-qwen35-joined-prefill/README.md)) ran it as a gate:
+  - **No cross-owner leak.** A record's answers are bit-equal beside a
+    peer of the same length and spans with other content, on all six
+    compositions.
+  - **It failed the pre-registered per-request bounds on 5 of 6.** The
+    bounds were twice the reference's own batched spread: transformers'
+    batched vs alone, and for the GGUFs llama.cpp's flash-attention
+    spread, since llama.cpp's `-np 4` runs decision records one at a time.
+    Clef BF16 passed.
+  - Example misses: Flash Q8_0 case 3 0.022 against 0.0035; Flash Q4_K_M
+    case 4 0.0147 against 0.0085.
+  - **`prompts_alone` stays set.** A batch of 4 joined took 0.40 to 0.44 s
+    (Flash) and 1.21 s (Clef), against 0.52 to 0.58 s and 1.48 to 1.79 s
+    for its records in turn.
 - **When batching gains**: once records join one prefill (above), for
   records short enough that one does not fill the GPU; the head's own
   batch already runs as one (one typed-stage call per batch). Long records

@@ -13,13 +13,16 @@ probabilities in the record's option order (noul: true, false; choice:
 sorted keys; score: levels). The requests are the upstream golden's as llama.cpp can take
 them (gguf_requests: the same upstream records).
 
-Run only through ``clef_gguf_golden.sh``; its ``pack`` step (host Python,
+With ``--batches`` it then posts compositions of the requests at once
+(slice J1; its ``batched`` step compares an ``-np 4`` server's answers
+with the ``-np 1`` run's). Run only through ``clef_gguf_golden.sh``; its ``pack`` step (host Python,
 standard library) joins the two runs into ``clef_gguf_golden.json`` with
 its provenance.
 """
 import argparse
 import json
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -140,7 +143,67 @@ def variance(args):
     print(json.dumps({"pairs": pairs, "per_case": per_case, "worst": result["worst"]}))
 
 
+def together(port, requests):
+    """Every request posted at once (a barrier releases them), as concurrent
+    clients do: with -np 4 llama.cpp's server batches their prompts."""
+    results = [None] * len(requests)
+    barrier = threading.Barrier(len(requests))
+
+    def one(i):
+        barrier.wait()
+        results[i] = post(port, requests[i])
+
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(len(requests))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return results
+
+
+def batched(args):
+    """llama.cpp's own batched-vs-solo spread (slice J1): OUT/np1.json (the
+    requests alone, -np 1) against OUT/np4.json (the same server flags with
+    -np 4: each request alone on it, then the compositions posted
+    concurrently). Per request (its own record, every option), the largest
+    difference of any -np 4 answer, alone or in any composition, from its
+    -np 1 answer; written to OUT/batched-j1.json."""
+    out = Path(args.out_dir)
+    solo = json.loads((out / "np1.json").read_text())
+    np4 = json.loads((out / "np4.json").read_text())
+    per_case = {}
+    observed = {}
+    for c, base in enumerate(solo["cases"]):
+        answers = [("np4 alone", np4["cases"][c]["probabilities"])]
+        for b in np4.get("batched", []):
+            if c in b["batch"]:
+                answers.append((f"np4 {b['batch']} #{b['repeat']}",
+                                b["probabilities"][b["batch"].index(c)]))
+        worst, where = 0.0, None
+        for name, probs in answers:
+            for pa, pb in zip(probs, base["probabilities"]):
+                d = max(abs(x - y) for x, y in zip(pa, pb))
+                if d > worst:
+                    worst, where = d, name
+        per_case[str(c)] = worst
+        observed[str(c)] = {"answers": len(answers), "worst_at": where}
+    result = {"generator": "tools/reference/clef_gguf_golden.py batched", "repo": args.repo,
+              "file": args.file, "solo": solo["label"], "batched": np4["label"],
+              "per_case": per_case, "observed": observed,
+              "seconds": {"np1": [c["seconds"] for c in solo["cases"]],
+                          "np4_batches": [{"batch": b["batch"], "seconds": b["seconds"]}
+                                          for b in np4.get("batched", [])]}}
+    (out / "batched-j1.json").write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
+    print(json.dumps({"per_case": per_case, "observed": observed}))
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "batched":
+        parser = argparse.ArgumentParser()
+        for flag in ("--repo", "--file", "--out-dir"):
+            parser.add_argument(flag, required=True)
+        batched(parser.parse_args(sys.argv[2:]))
+        return
     if len(sys.argv) > 1 and sys.argv[1] == "variance":
         parser = argparse.ArgumentParser()
         for flag in ("--repo", "--file", "--out-dir"):
@@ -161,8 +224,12 @@ def main():
     parser.add_argument("--out", required=True)
     parser.add_argument("--no-cache-prompt", action="store_true",
                         help="send cache_prompt: false (timing without the slot's prompt cache)")
+    parser.add_argument("--batches", default="",
+                        help="compositions posted concurrently after the solo runs, e.g. "
+                             "'0,1:1,2,3,4' (request indices), each --batch-repeats times")
+    parser.add_argument("--batch-repeats", type=int, default=3)
     args = parser.parse_args()
-    for _ in range(240):  # the server up within 4 minutes, or it failed (its log)
+    for _ in range(540):  # the server up within 9 minutes (a 27B GGUF read from the NAS), or it failed
         try:
             urllib.request.urlopen(f"http://127.0.0.1:{args.port}/health", timeout=2)
             break
@@ -179,7 +246,23 @@ def main():
         cases.append({"request": request, "response": response, "seconds": seconds,
                       "probabilities": [probabilities(request["questions"][q], a)
                                         for q, a in response["answers"].items()]})
-    Path(args.out).write_text(json.dumps({"label": args.label, "cases": cases}, indent=1) + "\n")
+    runs = []
+    requests = [c["request"] for c in cases]
+    for text in filter(None, args.batches.split(":")):
+        batch = [int(i) for i in text.split(",")]
+        together(args.port, [requests[i] for i in batch])  # warm
+        for r in range(args.batch_repeats):
+            start = time.perf_counter()
+            results = together(args.port, [requests[i] for i in batch])
+            seconds = time.perf_counter() - start
+            runs.append({"batch": batch, "repeat": r, "seconds": seconds,
+                         "probabilities": [[probabilities(requests[i]["questions"][q], a)
+                                            for q, a in response["answers"].items()]
+                                           for i, (response, _) in zip(batch, results)]})
+    doc = {"label": args.label, "cases": cases}
+    if runs:
+        doc["batched"] = runs
+    Path(args.out).write_text(json.dumps(doc, indent=1) + "\n")
 
 
 if __name__ == "__main__":

@@ -418,6 +418,10 @@ constexpr Mapping kQwen35Mapping{
     // (true: linear attention); it must agree with the interval schedule.
     .layer_flags_key = "attention.recurrent_layers",
     .layer_flag_type = 'l',
+    // Prompts prefill alone (kDensePolicies): joined prefill was measured
+    // and not adopted (slice J1, docs/experiments/m35-j1-qwen35-joined-prefill:
+    // no cross-owner state, but decision answers move with their peers'
+    // lengths past the references' own batched spread).
     .policies = kDensePolicies,
     .containers = kQwen35Containers,
     .tensor_aliases = kQwen35TensorAliases,

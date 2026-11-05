@@ -317,6 +317,15 @@ aggregate decode = Σ(tokens − 1) / (wall − the same cell's 1-token wall).
 | C8 | 64.71 | 46.02 | +40.6% | 1 / 7 | 0.144 |
 | C12 | 74.12 | 52.08 | +42.3% | 1 / 11 | 0.144 |
 
+Slice J1 reran C1/C2/C4 with joined prompts, as medians of five on `spark`
+(`../m35-j1-qwen35-joined-prefill/`):
+- C1 +2.2%, C2 +7.9% and C4 +19.3% against llama.cpp's same-session
+  11.11, 19.15 and 31.78 tok/s;
+- the greedy rule held in every run.
+
+Joining was not adopted: the qwen35 mapping keeps its solo prompts because
+of the Clef decision results. The table above stands.
+
 Every request's 128 tokens equal its solo run's or part first at a step
 whose solo top-1 − top-2 margin is below the pre-registered 0.5 nats
 (largest 0.144): the greedy rule holds in every cell. Batched rows change

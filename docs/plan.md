@@ -2534,7 +2534,7 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       variance (Clef-Flash's GGUFs against per-request bounds-v4, registered after v2 failed Q8_0: an accepted exception), batches equal solo, and the TypeSafe SDKs work
       unmodified ([P1 report](experiments/m35-p1-clef-decision/README.md)).
       Open: Clef-Omni (P1b); an explicit 262,144 context refuses at setup (the
-      default, twice the record's `max_length`, serves); batches gain nothing at these record lengths because the backbone's prompt chunks run alone (joining them measured 1.2 to 1.6 times faster but not bit-exact across peers: its own slice, J1); Clef-Flash's GGUFs carry a fixed ~11 ms a request (11 to 16% behind llama.cpp at 142 to 258 tokens; `ReleaseIdleState`, the token stage's request and the head), owed*;
+      default, twice the record's `max_length`, serves); batches gain nothing at these record lengths because the backbone's prompt chunks run alone (joining them measured 1.2 to 1.6 times faster; slice J1 found no cross-owner leak but answers moving with their peers' lengths past the references' batched spread on 5 of 6 models, so it was not adopted: docs/experiments/m35-j1-qwen35-joined-prefill); Clef-Flash's GGUFs carry a fixed ~11 ms a request (11 to 16% behind llama.cpp at 142 to 258 tokens; `ReleaseIdleState`, the token stage's request and the head), owed*;
       owed speed debt (D-085): the
       Clef-Flash backbone's D256 attention at 4 query heads a KV head runs
       GGML's vector kernel for prefill until its grouped MMA instance is

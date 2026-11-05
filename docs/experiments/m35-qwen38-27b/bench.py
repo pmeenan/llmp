@@ -119,7 +119,7 @@ def complete(api: str, base: str, model: str, prompt: list[int], gen: int,
         reply = post(base, "/v1/completions", body)
         wall = time.monotonic() - started
         choice = reply["choices"][0]
-        tokens, margins = None, None
+        tokens, margins, first = None, None, None
         if probs:
             lp = choice["logprobs"]
             tokens = [int(t.removeprefix("token_id:")) for t in lp["tokens"]]
@@ -127,23 +127,29 @@ def complete(api: str, base: str, model: str, prompt: list[int], gen: int,
             for top in lp["top_logprobs"]:
                 values = sorted(top.values(), reverse=True)
                 margins.append(values[0] - values[1] if len(values) > 1 else float("inf"))
+            if lp["top_logprobs"]:
+                first = {str(int(k.removeprefix("token_id:"))): v
+                         for k, v in lp["top_logprobs"][0].items()}
         count = reply["usage"]["completion_tokens"]
         return {"wall": wall, "count": count, "tokens": tokens, "margins": margins,
-                "finish": choice.get("finish_reason")}
+                "first": first, "finish": choice.get("finish_reason")}
     body = {"prompt": prompt, "n_predict": gen, "temperature": 0, "top_k": 1,
             "cache_prompt": False, "return_tokens": True}
     if probs:
         body["n_probs"] = 2
     reply = post(base, "/completion", body)
     wall = time.monotonic() - started
-    tokens, margins = reply.get("tokens"), None
+    tokens, margins, first = reply.get("tokens"), None, None
     if probs:
         margins = []
         for step in reply["completion_probabilities"]:
             values = sorted((t["logprob"] for t in step["top_logprobs"]), reverse=True)
             margins.append(values[0] - values[1] if len(values) > 1 else float("inf"))
+        if reply["completion_probabilities"]:
+            first = {str(t["id"]): t["logprob"]
+                     for t in reply["completion_probabilities"][0]["top_logprobs"]}
     return {"wall": wall, "count": reply["tokens_predicted"], "tokens": tokens,
-            "margins": margins, "timings": reply.get("timings"),
+            "margins": margins, "first": first, "timings": reply.get("timings"),
             "finish": reply.get("stop_type")}
 
 
@@ -201,8 +207,14 @@ def batch(args, ids):
             if part is None and len(mine) != len(ref):
                 part = min(len(mine), len(ref))
             margin = solo[i]["margins"][part] if part is not None and part < len(ref) else None
+            # The prompt's own last row (prefill alone or joined): the log
+            # probability of each first-step top-2 token both runs list.
+            shared = set(r["first"] or {}) & set(solo[i]["first"] or {})
+            first_delta = max((abs(r["first"][t] - solo[i]["first"][t]) for t in shared),
+                              default=None)
             greedy.append({"request": i, "equal": part is None, "parts_at": part,
-                           "solo_margin": margin,
+                           "solo_margin": margin, "first_delta": first_delta,
+                           "first_shared": len(shared),
                            "near_tie": part is not None and margin is not None and margin < near})
         row = {"cell": cell, "prefill_wall_s": wall1, "wall_s": wall, "tokens": tokens,
                "decode_tok_s": tokens / (wall - wall1),

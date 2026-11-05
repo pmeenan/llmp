@@ -1,0 +1,39 @@
+{
+ "clef-gguf": {
+  "basis": "slice J1, written before any joined native run: per request max(2 x the reference's own spread, 1e-3); - BF16 (upstream over transformers): the largest per-option |delta p| of   the golden's BF16 batched and reversed-batch runs from BF16 alone   (clef_decision_golden.json); - GGUF (llama.cpp v0.6.0 /v1/systemone): the larger of its -np 4 vs -np 1   spread (golden/batched-j1.json, this slice's run) and its flash-attention   on vs off spread (clef_gguf_golden.json), the only geometry its decision   arch lets vary: -np 4 runs each record alone (one encoder pass a record),   so its batched spread is 0 and does not measure batching.",
+  "spread": {
+   "0": 0.00039104918231280816,
+   "1": 0.0027461182392721772,
+   "2": 0.0030003480940243854,
+   "3": 0.007844714579028134,
+   "4": 0.011135587163210503,
+   "5": 0.00014120199235064315
+  },
+  "parts": {
+   "np4_vs_np1": {
+    "0": 0.0,
+    "1": 0.0,
+    "2": 0.0,
+    "3": 0.0,
+    "4": 0.0,
+    "5": 0.0
+   },
+   "fa_on_vs_off": {
+    "0": 0.00039104918231280816,
+    "1": 0.0027461182392721772,
+    "2": 0.0030003480940243854,
+    "3": 0.007844714579028134,
+    "4": 0.011135587163210503,
+    "5": 0.00014120199235064315
+   }
+  },
+  "per_case_batched_abs": {
+   "0": 0.001,
+   "1": 0.005492,
+   "2": 0.006001,
+   "3": 0.015689,
+   "4": 0.022271,
+   "5": 0.001
+  }
+ }
+}

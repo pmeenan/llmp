@@ -19,6 +19,14 @@
 #                                           cache_prompt false); then the `variance` step
 #                                           (bounds-v3). `-dev none` aborts at
 #                                           load (an op no CPU backend takes)
+#   clef_gguf_golden.sh REPO@REV FILE OUT np1 np4
+#                                           llama.cpp's own batched-vs-solo spread
+#                                           (slice J1): the same server alone
+#                                           (-np 1) and with -np 4, there each
+#                                           request alone and then the J1
+#                                           compositions posted concurrently
+#                                           (BATCHES, 3 repeats each); then the
+#                                           `batched` step (OUT/batched-j1.json)
 set -euo pipefail
 umask 077
 repo="${1:?repo}" file="${2:?file}" out="$(realpath -m "${3:?OUT}")"
@@ -26,16 +34,20 @@ shift 3
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ll_id="sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b"
 mkdir -p "$out"
-run() {  # NAME LABEL [--no-cache-prompt] FLAGS...
+# The compositions slice J1's native test runs (request indices), and two
+# that put each compared request beside a peer.
+BATCHES="0,1:1,0:1,2,3,4:4,3,2,1:2,4,1,3:0,4:0,5:5,1,2,3"
+run() {  # NAME LABEL [--no-cache-prompt] [--batched] FLAGS...  (-np 1 -c 16384 unless NP/CTX)
   local name="$1" label="$2" client=""
   shift 2
   if [ "${1:-}" = --no-cache-prompt ]; then client=--no-cache-prompt; shift; fi
+  if [ "${1:-}" = --batched ]; then client="--batches $BATCHES --batch-repeats 3"; shift; fi
   sudo -n docker run --rm --network none --read-only --user "$(id -u):$(id -g)" \
     --tmpfs /tmp:rw,exec,size=4g -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 --gpus all \
     -v "/mnt/llm/checkpoints/hf/$repo:/model:ro" -v "$here:/gen:ro" -v "$out:/out" \
     --entrypoint /bin/sh "$ll_id" -c "
       cd /app && LD_LIBRARY_PATH=/app ./llama serve -m /model/$file --host 127.0.0.1 --port 8099 \
-        -np 1 -c 16384 $* > /out/server-$name.log 2>&1 &
+        -np ${NP:-1} -c ${CTX:-16384} $* > /out/server-$name.log 2>&1 &
       python3 -I -B /gen/clef_gguf_golden.py --port 8099 --label '$label' --out /out/$name.json $client
       status=\$?; kill %1; exit \$status"
 }
@@ -50,11 +62,18 @@ if [ $# -gt 0 ]; then
       host) run host "fa on, weights in host memory (-ngl 0)" -ngl 0 -fa on -b 16384 -ub 16384 ;;
       nocache) run nocache "fa on, cache_prompt false (timing)" --no-cache-prompt -ngl 999 -fa on \
         -b 16384 -ub 16384 ;;
+      np1) run np1 "fa on, -np 1 (J1 solo)" -ngl 999 -fa on -b 16384 -ub 16384 ;;
+      np4) NP=4 CTX=65536 run np4 "fa on, -np 4, concurrent compositions (J1 batched)" --batched \
+        -ngl 999 -fa on -b 16384 -ub 16384 ;;
       *) echo "unknown variant $variant" >&2; exit 2 ;;
     esac || echo "variant $variant failed: see $out/server-$variant.log"
     [ -s "$out/$variant.json" ] && [ "$variant" != nocache ] && ran+=("$variant")
   done
   [ ${#ran[@]} -gt 0 ] || exit 0  # timing only
+  if [ "${ran[*]}" = "np1 np4" ]; then
+    python3 -I -B "$here/clef_gguf_golden.py" batched --repo "$repo" --file "$file" --out-dir "$out"
+    exit 0
+  fi
   [ ${#ran[@]} -gt 0 ] || exit 1
   python3 -I -B "$here/clef_gguf_golden.py" variance --repo "$repo" --file "$file" \
     --out-dir "$out" --compared 0 1 2 3 5 --variants "${ran[@]}"

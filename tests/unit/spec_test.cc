@@ -46,6 +46,7 @@
 #include "spec/mappings/ming_transformer.h"
 #include "spec/mappings/mla.h"
 #include "spec/mappings/nemotron_h.h"
+#include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
 #include "spec/mappings/qwen_image_vae.h"
 #include "spec/mappings/rules.h"
@@ -1152,6 +1153,25 @@ TEST(MappingTest, Gemma4SpecsFromTheirTablesAndProfiles) {
       EXPECT_EQ((*rule)->prefill_lookahead, 1U);
       EXPECT_FALSE((*rule)->capture_ahead);
     }
+  }
+}
+
+// Slice J1 (docs/experiments/m35-j1-qwen35-joined-prefill): Qwen3.5's
+// mappings (the dense and routed-expert ones, the Clef backbone over its
+// tables, the MTP drafter) keep the generic decoder's solo prompt chunks;
+// joined prefill was measured and not adopted. Joining them changes Clef
+// decision answers past their references' batched spread.
+TEST(MappingTest, Qwen35PromptsPrefillAlone) {
+  for (const Mapping* m : {&mappings::Qwen35Mapping(), &mappings::ClefBackboneMapping(),
+                           &mappings::Qwen35MoeGgufMapping(), &mappings::Qwen35MtpMapping(),
+                           &mappings::Qwen2Mapping()}) {
+    const std::vector<SourceValue> none;
+    auto rule = DefaultRule(*m, none, {.context = 8192, .slots = 4},
+                            {.architecture = m->architecture, .container = "gguf"});
+    ASSERT_TRUE(rule.has_value() && *rule != nullptr) << m->architecture;
+    EXPECT_TRUE((*rule)->prompts_alone) << m->architecture;
+    EXPECT_FALSE((*rule)->owners_alone) << m->architecture;
+    EXPECT_EQ((*rule)->text, "max_decode_rows 16\nvector_rows 16\n") << m->architecture;
   }
 }
 

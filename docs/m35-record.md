@@ -1735,8 +1735,8 @@ The final tree is main `81991e80` plus P1.
 - **Batching:** concurrent requests batch, but the qwen35 backbone's
   policy runs prompt chunks alone, so a batch costs what its records cost
   in turn. Joining them (experiment `p1-diag2`) was 1.2 to 1.6 times
-  faster and broke the exact contamination check; it is its own slice
-  (J1).
+  faster and broke the exact contamination check; slice J1 measured it as
+  a gate and did not adopt it (below).
 - **Not done.** Clef-Omni (P1b); an explicit 262,144 context refuses at
   setup; the grouped MMA D256 instance (speed debt); Clef-Flash's GGUFs
   are 11 to 16% slower than llama.cpp at records of 142 to 258 tokens
@@ -1916,3 +1916,29 @@ finding is explained (slice VQ): its verify equals its decode up to the
 model's measured batch sensitivity, as llama.cpp's does, which is beyond the
 near-tie rule. Evidence:
 `docs/experiments/m35-history-copy-drafts/`.
+
+## J1: joined prefill for the qwen35 mapping (2026-11-05, not adopted)
+
+- **What ran:** a separate `qwen35` policy without `prompts_alone` was run
+  against a gate written from the references' own batched spread before
+  any joined native run
+  ([report](experiments/m35-j1-qwen35-joined-prefill/README.md)).
+  - llama.cpp's `-np 4` serializes decision records (spread 0), so the
+    GGUF bounds use its flash-attention spread, as I2's did.
+  - The BF16 bounds use transformers' batched-vs-alone spread.
+- **No cross-owner leak.** A request's answers are bit-equal under a
+  same-length peer with other content, and bit-reproducible at a fixed head
+  geometry (the head's padded geometry alone changes bits).
+- **Qwen3.8-27B chat passes.** C1/C2/C4 run +2.2% / +7.9% / +19.3% against
+  llama.cpp (median of five), the greedy rule holds, and first-step
+  |Δ log p| is within its bounds. Joining did not speed chat up at
+  1,024-token prompts.
+- **The Q-gate's rows are unchanged.**
+- **Decisions fail on 5 of 6 models.** Their per-request joined-vs-solo
+  bounds are exceeded, for example Flash Q8_0 case 3 (0.022 against
+  0.0035).
+- **Outcome:** `prompts_alone` stays set for `qwen35`, pinned by
+  `MappingTest.Qwen35PromptsPrefillAlone`. `DecisionServingGpu` gained the
+  exact checks: content independence and reproducibility at equal head
+  geometry.
+
