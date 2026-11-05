@@ -15,9 +15,12 @@
    (section 4). The re-measured uncached-prefill rule passes on both models
    (v4, section 5), so `history_rows = 7` is the default for exactly the
    qualified class: the `llama` and `qwen2` mappings, **head size 64, GGUF**.
-3. *Gemma 3 4B is known wrong* (output parts from plain at margins up to 2.7
-   nats even with a 2-row verify), so `history_rows` is **refused** on every
-   recipe or head size that has not been measured (section 5).
+3. *Gemma 3 4B fails the near-tie rule* (output parts from plain at margins
+   up to 2.7 nats even with a 2-row verify). That is not a defect: its verify
+   equals its decode up to the model's measured batch sensitivity, as
+   llama.cpp's does ([VQ](../m35-vq-verify-equivalence/README.md)), but the rule
+   cannot pass, so `history_rows` is **refused** on every recipe or head size
+   that has not been measured (section 5).
 4. The prompt-only `Branch::history()` fallback is removed (section 7).
 
 **Measured, exactly:** Llama 3.2 1B Instruct Q4_K_M (GGUF, head size 64) and
@@ -181,8 +184,10 @@ replaces it with a bound from the engine's own measured noise:
 
 (The Llama v2 captures, scored under v3 after the fact as the v3 file
 declares, give the same.) `analyze_v3.py` prints the table. Gemma 3's `N` is
-beyond rounding on one proposal too (diagnostic arms `h1`, `h2`); the cause was
-not found (an Opus debugger is on it). The check covers each prompt's first
+beyond rounding on one proposal too (diagnostic arms `h1`, `h2`). The cause is
+the model's own sensitivity to arithmetic order, not a defect: over the same
+token IDs llmpalooza's verify against decode and llama.cpp's ubatch 4 against
+ubatch 1 give the same statistics ([VQ](../m35-vq-verify-equivalence/README.md)). The check covers each prompt's first
 parting only and measured the host-choice path over verify rows
 (`need_logits`), while speed ran the device-verify path; both read the same
 rows.
@@ -281,7 +286,7 @@ a unit test: both need a node and an artifact store.
 
 ## 9. Not done
 
-- Why Gemma 3's multi-row verify differs from its decode (an Opus debugger).
+- (Explained by slice VQ: Gemma 3's multi-row verify differs from its decode as llama.cpp's batches do.)
 - Sampled (non-greedy) requests never use history proposals.
 - A history-copy mode beside a drafter for the rows a drafter leaves free
   needs a hook after the drafters; only substitution was tried.

@@ -1,0 +1,73 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "gemma-3-4b-it-qat-Q4_0.gguf",
+     "sha256": "ee91c3e7a4ab95d8c95672f9fcb58bf236b257e9f217966bcf53a5a6df4ab49a",
+     "size": 2526080992
+    }
+   ],
+   "repo": "ggml-org/gemma-3-4b-it-qat-GGUF",
+   "revision": "bbcac0d065076c47042838c0675c602411b0dd4c"
+  },
+  {
+   "files": [
+    {
+     "path": "gemma-4-26B-A4B-it-UD-Q4_K_M.gguf",
+     "sha256": "f2c28b3dc4776931ac6f879e11f203dec637ea0f14267a86ec8f6165f63f293f",
+     "size": 16947541728
+    }
+   ],
+   "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+   "revision": "c099eb48e663fd284577b04978a94ffccb261841"
+  },
+  {
+   "files": [
+    {
+     "path": "gemma-4-31B-it-UD-Q4_K_XL.gguf",
+     "sha256": "9e92cb6236044c6a9870af406029c74a76e0571c157a6f95df724dcc8c7a1575",
+     "size": 18822970304
+    }
+   ],
+   "repo": "unsloth/gemma-4-31B-it-GGUF",
+   "revision": "c1ac76e99d5513b141e8adde7288b85c3f9c32ec"
+  }
+ ],
+ "command": "tools/reference/batch_sensitivity_golden.sh pack OUT (after: tokenize OUT; run OUT gemma3|gemma26|gemma31 window|full); then tools/reference/batch_sensitivity_golden.sh pack-rowcount OUT GOLDEN (after: rowcount OUT gemma3|gemma26|gemma31; GOLDEN from: pack OUT)",
+ "date": "2026-11-05T08:34:41Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/batch_sensitivity_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "inputs": {
+  "dumper": {
+   "sha256": "397d7239b0b1c451e7fd37052e17a5ae492c751a92b997f33ac66e5000841768",
+   "source": "tools/reference/batch_sensitivity.cc"
+  },
+  "ids": {
+   "sha256": "f3686ac5a3e34d4b99995bc683b8bae21714b2b20b6341b3df733f7fa4f19e37",
+   "tokenizer": "ggml-org/gemma-3-4b-it-qat-GGUF@bbcac0d065076c47042838c0675c602411b0dd4c"
+  },
+  "passage": {
+   "path": "docs/experiments/m35-vq-verify-equivalence/inputs/passage.txt",
+   "sha256": "2b27a6412d1dcca2ca8242f893d8f118e507357ed036d87fc68cd0fbba487ec3"
+  },
+  "rowcount_dumper": {
+   "note": "the source that wrote row_count.json; inputs.dumper is the earlier source that wrote batch_sensitivity.json",
+   "sha256": "b76700822683add160411a184525721d7bd2ea12a56a1504036ac6e07b5d2dae",
+   "source": "tools/reference/batch_sensitivity.cc"
+  }
+ },
+ "outputs": {
+  "batch_sensitivity.json": {
+   "bytes": 20881,
+   "sha256": "4680c4f37c53bd6512998e0c452a361d5fcdcd7ab091c2396a50ea5fa1a52087"
+  },
+  "row_count.json": {
+   "bytes": 3054,
+   "sha256": "6dde5c2c777b84caa7f771e8934845e4ee6d7e6a07096490da6194eadbf7c4fe"
+  }
+ },
+ "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+}

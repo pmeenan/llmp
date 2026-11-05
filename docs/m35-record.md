@@ -1912,5 +1912,7 @@ the qualification is keyed on the mapping and the verify kernel class, and head
 128 is refused until a checkpoint passes). The prompt-only `Branch::history()` fallback is removed; unit tests
 cover generated-token visibility, rejection and rollback, the mixed wave,
 history_rows = 0, the setup shapes and the settings. The Gemma 3 multi-row
-finding is open (a separate debugger). Evidence:
+finding is explained (slice VQ): its verify equals its decode up to the
+model's measured batch sensitivity, as llama.cpp's does, which is beyond the
+near-tie rule. Evidence:
 `docs/experiments/m35-history-copy-drafts/`.

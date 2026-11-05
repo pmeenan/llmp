@@ -1716,6 +1716,17 @@ if(LLMP_CUDA)
                                                                  llmp_test_v1_frozen)
   llmp_gpu_gtest(component_runner_gemma4_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+  # A speculative verify's rows against the decodes they stand for, on the
+  # sliding-window Gemma artifacts: llama.cpp's own batch sensitivity as the
+  # bound, and the multi-row path's bit-exact invariants
+  # (docs/experiments/m35-vq-verify-equivalence).
+  add_executable(verify_equivalence_gpu_test verify_equivalence_gpu_test.cc)
+  target_link_libraries(verify_equivalence_gpu_test PRIVATE llmp_engine llmp_runner_kernels
+                                                            llmp_runtime llmp_components
+                                                            llmp_spec llmp_artifact llmp_json
+                                                            llmp_test_golden llmp_test_v1_frozen)
+  llmp_gpu_gtest(verify_equivalence_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   # The Qwen3.8-27B MTP drafter's teacher-forced draft logits against the
   # committed llama.cpp golden (docs/experiments/m35-qwen38-27b-mtp).
   add_executable(qwen35_mtp_golden_gpu_test qwen35_mtp_golden_gpu_test.cc)

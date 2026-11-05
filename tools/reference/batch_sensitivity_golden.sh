@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 llmpalooza contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Slice VQ's golden (batch_sensitivity_golden.py): llama.cpp's own batch
+# sensitivity on the Gemma GGUFs llmpalooza serves, on a Spark under
+# `spark-job --gpu`. Every reference run is offline: --network none, read-only
+# root, the archive and the inputs mounted read-only, the only writable mount
+# the output directory (outside the repository and the archive).
+#
+#   batch_sensitivity_golden.sh tokenize OUT     the passage's first 2,048 IDs by
+#                                                Gemma 3's GGUF tokenizer: OUT/ids.i32
+#   batch_sensitivity_golden.sh run OUT NAME GEOMETRY
+#                                                one model (gemma3, gemma26 or gemma31):
+#                                                ubatch 4 against ubatch 1 with llama.cpp's
+#                                                window-sized sliding cache (GEOMETRY window,
+#                                                --swa-full 0, the cache llmpalooza's ring is)
+#                                                or a cell a position (full, --swa-full 1,
+#                                                this release's default),
+#                                                OUT/runs/NAME.GEOMETRY.json
+#   batch_sensitivity_golden.sh pack OUT         the golden from every run: OUT/golden/
+#   batch_sensitivity_golden.sh rowcount OUT NAME
+#                                                the first two rows of a 2-row and a 4-row
+#                                                probe at the test's probe positions, over
+#                                                prefill-chunk histories, window-sized sliding
+#                                                cache: OUT/runs/NAME.rowcount.json
+#   batch_sensitivity_golden.sh pack-rowcount OUT GOLDEN
+#                                                adds row_count.json to the golden directory
+#                                                GOLDEN (a copy of the committed one) and
+#                                                rewrites its provenance: OUT/golden/
+#
+# Copy OUT/golden/* into docs/experiments/m35-vq-verify-equivalence/golden/.
+set -euo pipefail
+umask 077
+mode="${1:?mode}" out="$(realpath -m "${2:?OUT}")"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo="$(cd "$here/../.." && pwd)"
+inputs="$repo/docs/experiments/m35-vq-verify-equivalence/inputs"
+archive=/mnt/llm/checkpoints/hf
+ll_image="llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b"
+ll_id="sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b"
+ll_pin="llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+rows=2048 ubatch=4 near_tie=0.5
+regions=(--region below_window:0:1024 --region across_window_and_ring:1024:2048)
+# The invariant test's probes for a 1,024-token window and its 1,280-cell ring:
+# 40, 600, window - 4, window + 4, ring - 6, ring + 6, and min(2 ring - 4, 2,044).
+probes=40,600,1020,1028,1274,1286,2044
+
+checkpoint() {
+  case "$1" in
+    gemma3) echo "ggml-org/gemma-3-4b-it-qat-GGUF@bbcac0d065076c47042838c0675c602411b0dd4c gemma-3-4b-it-qat-Q4_0.gguf" ;;
+    gemma26) echo "unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48e663fd284577b04978a94ffccb261841 gemma-4-26B-A4B-it-UD-Q4_K_M.gguf" ;;
+    gemma31) echo "unsloth/gemma-4-31B-it-GGUF@c1ac76e99d5513b141e8adde7288b85c3f9c32ec gemma-4-31B-it-UD-Q4_K_XL.gguf" ;;
+    *) echo "unknown model $1" >&2; exit 2 ;;
+  esac
+}
+
+# One run of the dumper inside the pinned image: compiled there against the
+# release's own llama.h, as the image's llamacpp_logits is (its Dockerfile).
+reference() {
+  local rev="$1" bin_out="$2"
+  shift 2
+  docker run --rm --network none --read-only --user "$(id -u):$(id -g)" \
+    --tmpfs /tmp:rw,exec,size=1g -e HOME=/tmp --gpus all \
+    -v "$archive/$rev:/model:ro" -v "$inputs:/inputs:ro" -v "$here:/src:ro" -v "$bin_out:/out" \
+    --entrypoint /bin/bash "$ll_id" -c '
+      set -e
+      g++ -std=c++20 -O2 -march=armv8-a -Wall -Wextra -Werror \
+        -I/opt/llama-src/include -I/opt/llama-src/ggml/include /src/batch_sensitivity.cc \
+        -L/app -Wl,-rpath,/app -lllama -lggml -lggml-base -o /tmp/batch_sensitivity
+      /tmp/batch_sensitivity "$@" 2>/dev/null' batch_sensitivity "$@"
+}
+
+case "$mode" in
+  tokenize)
+    mkdir -p "$out"
+    read -r rev file <<<"$(checkpoint gemma3)"
+    reference "$rev" "$out" tokenize --model "/model/$file" --text /inputs/passage.txt \
+      --count "$rows" --out /out/ids.i32
+    ;;
+  run)
+    name="${3:?NAME}" geometry="${4:?GEOMETRY}"
+    case "$geometry" in window) swa=0 ;; full) swa=1 ;; *) echo "unknown geometry" >&2; exit 2 ;; esac
+    read -r rev file <<<"$(checkpoint "$name")"
+    mkdir -p "$out/runs"
+    cp "$out/ids.i32" "$out/runs/ids.i32"
+    reference "$rev" "$out/runs" measure --model "/model/$file" --ids /out/ids.i32 \
+      --rows "$rows" --ubatch "$ubatch" --near-tie "$near_tie" --swa-full "$swa" "${regions[@]}" \
+      > "$out/runs/$name.$geometry.json"
+    cat "$out/runs/$name.$geometry.json"
+    ;;
+  pack)
+    mkdir -p "$out/golden"
+    models=()
+    for name in gemma3 gemma26 gemma31; do
+      read -r rev file <<<"$(checkpoint "$name")"
+      models+=(--model "$name=$rev/$file=$out/runs/$name.window.json=$out/runs/$name.full.json")
+    done
+    python3 -I -B "$here/batch_sensitivity_golden.py" pack --hf-root "$archive" \
+      --ids "$out/ids.i32" --passage "$inputs/passage.txt" "${models[@]}" \
+      --out-dir "$out/golden" --image "$ll_image" --source-pin "$ll_pin" \
+      --dumper "$here/batch_sensitivity.cc" \
+      --command "tools/reference/batch_sensitivity_golden.sh pack OUT (after: tokenize OUT; run OUT gemma3|gemma26|gemma31 window|full)"
+    ;;
+  rowcount)
+    name="${3:?NAME}"
+    read -r rev file <<<"$(checkpoint "$name")"
+    mkdir -p "$out/runs"
+    cp "$out/ids.i32" "$out/runs/ids.i32"
+    reference "$rev" "$out/runs" rowcount --model "/model/$file" --ids /out/ids.i32 \
+      --at "$probes" --swa-full 0 > "$out/runs/$name.rowcount.json"
+    cat "$out/runs/$name.rowcount.json"
+    ;;
+  pack-rowcount)
+    golden_in="$(realpath "${3:?GOLDEN}")"
+    mkdir -p "$out/golden"
+    models=()
+    for name in gemma3 gemma26 gemma31; do
+      read -r rev file <<<"$(checkpoint "$name")"
+      models+=(--model "$name=$rev/$file=$out/runs/$name.rowcount.json")
+    done
+    python3 -I -B "$here/batch_sensitivity_golden.py" pack-rowcount --hf-root "$archive" \
+      --golden "$golden_in" --ids "$out/ids.i32" "${models[@]}" --out-dir "$out/golden" \
+      --dumper "$here/batch_sensitivity.cc" \
+      --command "tools/reference/batch_sensitivity_golden.sh pack-rowcount OUT GOLDEN (after: rowcount OUT gemma3|gemma26|gemma31; GOLDEN from: pack OUT)"
+    ;;
+  *) echo "unknown mode $mode" >&2; exit 2 ;;
+esac

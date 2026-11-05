@@ -1,0 +1,20 @@
+{
+ "format": "llmp-verify-equivalence-bounds/2",
+ "written": "2026-11-05, after v1's run (job vq-gpu2) failed and before the golden's geometry runs and the test's next run (slice VQ)",
+ "why": "v1 (bounds.json) failed on gemma26 across_window_and_ring (hard 88 against 82 + 2): past the window llmpalooza's sliding ring and llama.cpp's sliding cache hold cells in different places, so attention sums in another order and the chaotic model lands elsewhere; below the window both engines agreed to every digit. v1 had no measure of the reference's own spread across cache geometries (the F1 lesson). v2 measures it, as llama.cpp's default sliding cache against a cell a position (--swa-full 1), and allows twice it",
+ "ubatch": 4,
+ "near_tie": 0.5,
+ "parity": {
+  "rule": "per region, with spread(x) = |x(regions) - x(swa_full_regions)| of the reference: mean_kl <= ref + max(mean_kl_ratio_extra * ref, spread_factor * spread(mean_kl)); argmax_differs <= ref + argmax_differs_extra_fraction * rows + spread_factor * spread(argmax_differs); hard <= ref + hard_extra + spread_factor * spread(hard)",
+  "mean_kl_ratio_extra": 0.1,
+  "argmax_differs_extra_fraction": 0.02,
+  "hard_extra": 2,
+  "spread_factor": 2
+ },
+ "bit_exact": [
+  "window_zero_below_window",
+  "two_rows_equal_four_rows_prefix",
+  "verify_equals_prefill_with_all_outputs"
+ ],
+ "bit_exact_protocol": "every arm builds its history with the same prefill chunks; a probe step's rows are never committed (a verify is discarded, a prefill probe does not advance), so each probe reads the same state in every arm"
+}

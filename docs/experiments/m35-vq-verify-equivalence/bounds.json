@@ -1,0 +1,17 @@
+{
+ "format": "llmp-verify-equivalence-bounds/1",
+ "written": "2026-11-05, before the golden's runs and the test's first run (slice VQ)",
+ "basis": "llmpalooza's verify-against-decode statistics equalled llama.cpp's ubatch-4-against-ubatch-1 ones to every printed digit on all three Gemma GGUFs (investigation of 2026-11-04, 1,200 rows); these bounds leave room for summation order only",
+ "ubatch": 4,
+ "near_tie": 0.5,
+ "parity": {
+  "mean_kl_ratio": 1.1,
+  "argmax_differs_extra_fraction": 0.02,
+  "hard_extra": 2
+ },
+ "bit_exact": [
+  "window_zero_below_window",
+  "two_rows_equal_four_rows_prefix",
+  "verify_equals_prefill_with_all_outputs"
+ ]
+}

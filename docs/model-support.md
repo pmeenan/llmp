@@ -246,8 +246,10 @@ history. It is **7 by default for GGUF `llama` and `qwen2` models of head size 6
 other recipe or head size. Measured on exactly Llama 3.2 1B Q4_K_M (2.26 times plain, output within 0.17
 nats of plain's) and Qwen2.5 0.5B FP16 (2.10 times, 0.007 nats). Unmeasured and so off or refused: head
 size 128, `mistral`, EXL3 and safetensors containers, recurrent-state and MoE models. Gemma 3 4B QAT is
-faster with it (1.4 to 1.7 times in round 1) but its output parts from plain by up to 2.7 nats even with
-one proposal, so it is refused until that is explained. The other paths are exercised by unit tests, not by a reference
+faster with it (1.4 to 1.7 times in round 1) but its output equals plain only up to the model's measured
+batch sensitivity, as llama.cpp's does (its verify against decode matches llama.cpp's ubatch 4 against
+ubatch 1 statistic for statistic, with partings up to 1.7 nats teacher-forced; [VQ](experiments/m35-vq-verify-equivalence/README.md)), which the
+near-tie rule cannot pass, so it is refused. The other paths are exercised by unit tests, not by a reference
 comparison (while device-native sampled verification without per-pass D2H readback and
 GB10 calibration/speed benchmarks remain open), and EXL3 half-bit support compiles the 3
 upstream ExLlamaV3 `mul1` K=1..3 half-bit rates (`1.5, 2.5, 3.5` bpw) on GPU with CPU
@@ -1381,7 +1383,14 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
 - **Known divergences:** 31B's whole serving cycles 0.73%/1.36% (C1/C4) slower
   than the reference after [gap closing](experiments/gemma-gap-closing/README.md);
   26B-A4B's C1/C4 within 0.6% of stock. Earlier scalar screens' quality
-  failures stay recorded in [gemma4.md](gemma4.md).
+  failures stay recorded in [gemma4.md](gemma4.md). Speculative output with
+  the assistant equals plain only up to the model's measured batch
+  sensitivity, as llama.cpp's does: a verify's rows differ from the decodes
+  they stand for exactly as llama.cpp's ubatch-4 rows differ from its
+  ubatch-1 rows, which on these GGUFs includes argmax changes at margins of
+  several nats (26B-A4B 100, 31B 21 of 1,200 teacher-forced rows above 0.5
+  nats), so greedy speculative and plain replies part
+  ([VQ](experiments/m35-vq-verify-equivalence/README.md)).
 
 ## Llama 3.2 1B Instruct
 

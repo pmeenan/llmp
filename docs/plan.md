@@ -531,7 +531,8 @@ family" guide, and its long-context scaling work.
       mappings, head size 64) and refused elsewhere; it is on by default
       (7 rows) for exactly that class on GGUF, after the re-measured
       uncached-prefill rule passed (median of five runs, 1.048 at worst).
-      Gemma 3's multi-row verify is wrong today (a separate debugging task);
+      Gemma 3's multi-row verify equals plain only up to the model's measured
+      batch sensitivity, as llama.cpp's does (slice VQ), so it stays refused;
       head-128 dense models, other containers and recurrent models are
       follow-ups.
 **M3.6 generality follow-ups (owner, 2026-10-20).** The M3.6 review of

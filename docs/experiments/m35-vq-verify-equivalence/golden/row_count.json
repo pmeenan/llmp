@@ -1,0 +1,159 @@
+{
+ "format": "llmp-row-count/1",
+ "models": {
+  "gemma26": {
+   "checkpoint": "unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48e663fd284577b04978a94ffccb261841",
+   "file": "gemma-4-26B-A4B-it-UD-Q4_K_M.gguf",
+   "positions": [
+    {
+     "at": 40,
+     "bit_identical": false,
+     "kl": 0.06307457123399851,
+     "max_abs": 3.3568339347839355
+    },
+    {
+     "at": 600,
+     "bit_identical": false,
+     "kl": 0.030669151450884103,
+     "max_abs": 1.5855648517608643
+    },
+    {
+     "at": 1020,
+     "bit_identical": false,
+     "kl": 0.007583700961980028,
+     "max_abs": 1.4360942840576172
+    },
+    {
+     "at": 1028,
+     "bit_identical": false,
+     "kl": 0.22746603215332736,
+     "max_abs": 2.1865768432617188
+    },
+    {
+     "at": 1274,
+     "bit_identical": false,
+     "kl": 0.05058802826056794,
+     "max_abs": 3.6836462020874023
+    },
+    {
+     "at": 1286,
+     "bit_identical": false,
+     "kl": 1.07066684069999,
+     "max_abs": 12.621619701385498
+    },
+    {
+     "at": 2044,
+     "bit_identical": false,
+     "kl": 0.38752603758109583,
+     "max_abs": 4.104496955871582
+    }
+   ]
+  },
+  "gemma3": {
+   "checkpoint": "ggml-org/gemma-3-4b-it-qat-GGUF@bbcac0d065076c47042838c0675c602411b0dd4c",
+   "file": "gemma-3-4b-it-qat-Q4_0.gguf",
+   "positions": [
+    {
+     "at": 40,
+     "bit_identical": true,
+     "kl": 0,
+     "max_abs": 0
+    },
+    {
+     "at": 600,
+     "bit_identical": true,
+     "kl": 0,
+     "max_abs": 0
+    },
+    {
+     "at": 1020,
+     "bit_identical": true,
+     "kl": 0,
+     "max_abs": 0
+    },
+    {
+     "at": 1028,
+     "bit_identical": true,
+     "kl": 0,
+     "max_abs": 0
+    },
+    {
+     "at": 1274,
+     "bit_identical": true,
+     "kl": 0,
+     "max_abs": 0
+    },
+    {
+     "at": 1286,
+     "bit_identical": true,
+     "kl": 0,
+     "max_abs": 0
+    },
+    {
+     "at": 2044,
+     "bit_identical": true,
+     "kl": 0,
+     "max_abs": 0
+    }
+   ]
+  },
+  "gemma31": {
+   "checkpoint": "unsloth/gemma-4-31B-it-GGUF@c1ac76e99d5513b141e8adde7288b85c3f9c32ec",
+   "file": "gemma-4-31B-it-UD-Q4_K_XL.gguf",
+   "positions": [
+    {
+     "at": 40,
+     "bit_identical": true,
+     "kl": 0,
+     "max_abs": 0
+    },
+    {
+     "at": 600,
+     "bit_identical": false,
+     "kl": 0.0199642080235432,
+     "max_abs": 1.0539351403713226
+    },
+    {
+     "at": 1020,
+     "bit_identical": false,
+     "kl": 0.010906251730412346,
+     "max_abs": 0.5194025039672852
+    },
+    {
+     "at": 1028,
+     "bit_identical": false,
+     "kl": 0.01837240486079565,
+     "max_abs": 1.4694747924804688
+    },
+    {
+     "at": 1274,
+     "bit_identical": false,
+     "kl": 0.004084302932141433,
+     "max_abs": 1.1186824142932892
+    },
+    {
+     "at": 1286,
+     "bit_identical": false,
+     "kl": 0.03096702115329111,
+     "max_abs": 0.8676197528839111
+    },
+    {
+     "at": 2044,
+     "bit_identical": false,
+     "kl": 0.015109615256293804,
+     "max_abs": 0.8356940746307373
+    }
+   ]
+  }
+ },
+ "probes": [
+  2,
+  4
+ ],
+ "settings": {
+  "chunk": 128,
+  "flash_attn": "on",
+  "n_ctx": 4096,
+  "swa_full": false
+ }
+}

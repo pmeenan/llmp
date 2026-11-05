@@ -984,8 +984,8 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   if (!has_drafter && s.history_rows.value != 0 && !qualified_class) {
     return Error(std::format(
         "history_rows needs a qualified multi-row verify, and {}'s is not{} (Gemma 3's, for one, "
-        "parts from its decode at margins up to 2.7 nats; docs/experiments/"
-        "m35-history-copy-drafts)",
+        "equals its decode only up to the model's batch sensitivity, beyond the near-tie rule; "
+        "docs/experiments/m35-vq-verify-equivalence)",
         arch,
         recipe.multirow_verify_qualified
             ? std::format(" for head size {} (measured: {})", facts.attention_head_dim,

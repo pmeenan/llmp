@@ -1,0 +1,14 @@
+{
+ "format": "llmp-verify-equivalence-bounds/3",
+ "written": "2026-11-05, after the invariant test's two-row check failed on Gemma 4 (jobs vq-gpu3, vq-final-gpu) and before the reference's row-count runs at the probe positions and the test's next run (slice VQ; the orchestrator's decision of 2026-11-05)",
+ "scope": "replaces bounds-v2's two_rows_equal_four_rows_prefix entry only; every other v2 bound is unchanged and still read from bounds-v2.json",
+ "two_rows_against_four_rows": {
+  "rule": "at each probe position, over the same prefill-chunk history (window-sized sliding cache), the first two rows of a 2-row probe against those of a 4-row probe: llmpalooza's largest |logit difference| <= spread_factor * the reference's at that position (golden/row_count.json); where the reference's rows are bit-identical, llmpalooza's must be too",
+  "spread_factor": 2,
+  "models": {
+   "gemma3": "bit_exact",
+   "gemma26": "reference_spread",
+   "gemma31": "reference_spread"
+  }
+ }
+}

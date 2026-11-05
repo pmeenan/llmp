@@ -1,0 +1,735 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// A speculative verify's rows against the one-row decodes they stand for, on
+// the published v1 Gemma artifacts with sliding-window layers (label
+// `models`; docs/experiments/m35-vq-verify-equivalence). A k-row verify runs
+// GGML's multi-row kernels and a decode its one-row ones, so their logits
+// differ by the model's sensitivity to arithmetic order; for these models
+// that sensitivity is large in the reference itself (llama.cpp scores the
+// same IDs in ubatches of 4 and of 1 just as differently). Two tests:
+//
+// - Parity: owner 0 verifies the golden's 2,048 token IDs four rows a step,
+//   owner 1 decodes them one a step; per region (below the window, and
+//   across the window and the sliding ring's wrap), KL(decode || verify),
+//   argmax changes and hard changes (decode's top-1 margin above the near
+//   tie) stay within the bounds of llama.cpp's own ubatch-4 against ubatch-1
+//   statistics (the golden, batch_sensitivity_golden.py; bounds-v2.json, its
+//   SHA-256 printed first). A slip in the multi-row path (a mask, a ring
+//   cell, a rotation position) shows far above the reference.
+// - Invariants, bit for bit: every arm builds its history from the same
+//   prefill chunks and probes it with one multi-row step at positions below
+//   and across the window and the ring's wrap, never committing the probe (a
+//   verify discarded, a prefill not advanced), so each probe reads the same
+//   state in every arm. A verify's rows equal a prefill probe's that keeps
+//   every row's outputs; below the window, every layer's window set to 0
+//   gives the same rows; and a two-row verify's rows against a four-row
+//   verify's first two are held to what the reference does at the same
+//   probes and histories (bounds-v3.json, golden row_count.json): bit for bit
+//   on Gemma 3 and wherever llama.cpp's rows are bit-identical, else within
+//   twice llama.cpp's own largest difference there.
+
+#include <gtest/gtest.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "artifact/artifact.h"
+#include "base/bytes.h"
+#include "base/json.h"
+#include "base/sha256.h"
+#include "components/step.h"
+#include "engine/component_source.h"
+#include "engine/execution_contract.h"
+#include "engine/expert_slab.h"
+#include "engine/model_runner.h"
+#include "engine/paged_node.h"
+#include "engine/paged_weights.h"
+#include "engine/support.h"
+#include "planner/step_shape.h"
+#include "platform/host_probe.h"
+#include "runner_kernels.h"
+#include "runtime/approvals.h"
+#include "runtime/component_admission.h"
+#include "spec/mapping.h"
+#include "spec/stored.h"
+#include "support/golden.h"
+#include "v1_frozen.h"
+
+namespace {
+
+namespace co = llmp::components;
+namespace en = llmp::engine;
+namespace ar = llmp::artifact;
+namespace kn = llmp::kernels;
+namespace md = llmp::model;
+namespace pl = llmp::planner;
+namespace fs = std::filesystem;
+namespace json = llmp::base::json;
+namespace golden = llmp::test_support::golden;
+
+constexpr std::string_view kExperiment = "m35-vq-verify-equivalence";
+constexpr std::uint32_t kMaxRows = 128;
+constexpr std::uint32_t kContext = 4096;
+
+// ------------------------------------------------------------ the script
+
+enum class Kind : std::uint8_t { kState, kSingle, kMulti };
+enum class Multi : std::uint8_t { kVerify, kPrefill };
+struct Wave {
+  std::uint32_t slot = 0;
+  std::uint32_t past = 0;
+  std::uint32_t rows = 0;
+  Kind kind = Kind::kState;
+  std::vector<std::int32_t> tokens;
+};
+
+struct Arm {
+  std::string store;             // the v1 store's name
+  std::uint32_t rows = 4;        // a multi-row step's
+  Multi multi = Multi::kVerify;  // what a multi-row step is
+  bool window_zero = false;      // every attention window set to 0
+  // A probe's rows are never committed (a verify discarded, a prefill not
+  // advanced): the next chunk restarts at its first position, so every arm
+  // over the same script reads the same state at each probe.
+  bool probe = false;
+};
+
+Wave Chunk(std::span<const std::int32_t> ids, std::uint32_t slot, std::uint32_t past,
+           std::uint32_t rows, Kind kind) {
+  Wave w{.slot = slot, .past = past, .rows = rows, .kind = kind, .tokens = {}};
+  for (std::uint32_t i = 0; i < rows; ++i) w.tokens.push_back(ids[past + i]);
+  return w;
+}
+
+// Owner 0 multi-row steps over the first `count` IDs, owner 1 one-row
+// decodes of the same IDs.
+std::vector<Wave> Stream(std::span<const std::int32_t> ids, std::uint32_t count,
+                         std::uint32_t rows) {
+  std::vector<Wave> out;
+  for (std::uint32_t p = 0; p + rows <= count; p += rows) {
+    out.push_back(Chunk(ids, 0, p, rows, Kind::kMulti));
+    for (std::uint32_t i = 0; i < rows; ++i) out.push_back(Chunk(ids, 1, p + i, 1, Kind::kSingle));
+  }
+  return out;
+}
+
+// Owner 0 only: prefill chunks to each p, then one multi-row probe at p
+// (never committed: the chunks go on from p).
+std::vector<Wave> AtPositions(std::span<const std::int32_t> ids, std::span<const std::uint32_t> at,
+                              std::uint32_t rows) {
+  std::vector<Wave> out;
+  std::uint32_t done = 0;
+  for (const std::uint32_t p : at) {
+    while (done < p) {
+      const std::uint32_t n = std::min(kMaxRows, p - done);
+      out.push_back(Chunk(ids, 0, done, n, Kind::kState));
+      done += n;
+    }
+    out.push_back(Chunk(ids, 0, p, rows, Kind::kMulti));
+  }
+  return out;
+}
+
+pl::StepShape ShapeOf(const Arm& r, const Wave& w) {
+  pl::StepShape shape;
+  shape.read_align = 256;
+  shape.phase = w.kind == Kind::kSingle ? pl::Phase::kDecode
+                : w.kind == Kind::kMulti
+                    ? (r.multi == Multi::kPrefill ? pl::Phase::kPrefill : pl::Phase::kVerify)
+                    : (w.rows > 1 ? pl::Phase::kPrefill : pl::Phase::kDecode);
+  const std::uint32_t end = w.past + w.rows;
+  shape.segments.push_back({.slot = static_cast<std::uint8_t>(w.slot),
+                            .rows = w.rows,
+                            .past = w.past,
+                            .read_cells = std::min(kContext, (end + 255) / 256 * 256),
+                            .outputs = w.kind == Kind::kState   ? 0U
+                                       : w.kind == Kind::kMulti ? w.rows
+                                                                : 1U,
+                            .group = 0,
+                            .want_head = w.kind != Kind::kState,
+                            .greedy = false});
+  return shape;
+}
+
+// ------------------------------------------------------------ the runner
+
+class KernelSource final : public en::PagedModel {
+ public:
+  explicit KernelSource(en::PagedNode& node) : kernels(node, 0, 0) {}
+  std::uint32_t stream() const override { return 0; }
+  const llmp::catalog::Closure& fence_closure() const override { return nothing_; }
+  std::vector<llmp::catalog::ExtentId> managed_extents() const override { return {}; }
+  en::Status Release() override {
+    std::vector<std::string> problems;
+    kernels.Release(problems);
+    return en::support::Joined(problems);
+  }
+  llmp::test_support::RunnerKernels kernels;
+
+ private:
+  llmp::catalog::Closure nothing_;
+};
+
+std::uint32_t ArrayIndex(const ar::Artifact& a, std::string_view name) {
+  const auto arrays = a.expert_arrays();
+  return static_cast<std::uint32_t>(std::ranges::find(arrays, name, &ar::ExpertArray::name) -
+                                    arrays.begin());
+}
+
+// The values serving plans the mapping's policy with: the gates the
+// model's approval holds (runtime/component_admission.cc ApprovedRule).
+std::vector<llmp::spec::SourceValue> ApprovedGates(const ar::Artifact& artifact) {
+  std::vector<llmp::spec::SourceValue> gates;
+  const auto* approval =
+      llmp::runtime::FindApproval(artifact.model().architecture, artifact.sources());
+  EXPECT_NE(approval, nullptr) << "no approval for the published artifact";
+  if (approval == nullptr) return gates;
+  for (const std::string_view gate : approval->gates)
+    gates.push_back({.key = std::string(gate), .value = true});
+  return gates;
+}
+
+// The sliding layers' window: the largest an attention component names.
+std::uint32_t Window(const llmp::spec::ModelSpec& spec) {
+  std::int64_t window = 0;
+  for (const llmp::spec::Layer& layer : spec.stages.front().layers) {
+    for (const llmp::spec::ComponentRef& c : layer.components) {
+      const llmp::spec::Param* p = c.Find("window");
+      if (p == nullptr) continue;
+      if (const auto* v = std::get_if<std::int64_t>(&p->value)) window = std::max(window, *v);
+    }
+  }
+  return static_cast<std::uint32_t>(window);
+}
+
+std::optional<fs::path> Installed(std::string_view name) {
+  const auto id = llmp::test_support::V1IdNamed(name);
+  if (!id) return std::nullopt;
+  return fs::path(llmp::test_support::V1Store()) / *id;
+}
+
+// Each wave's logits (empty for a state wave): the model runner over the
+// component source under the mapping's serving policy, two owners, every
+// multi-row verify committed whole by its Accept.
+std::vector<std::vector<float>> RunScript(const Arm& r, std::span<const Wave> script,
+                                          const fs::path& scratch) {
+  std::vector<std::vector<float>> out;
+  const auto target = Installed(r.store);
+  EXPECT_TRUE(target.has_value()) << "no published v1 " << r.store;
+  if (!target) return out;
+  auto ta = ar::Artifact::Open(*target, {.expected_id = {}});
+  EXPECT_TRUE(ta.has_value());
+  if (!ta) return out;
+  const auto* mapping = llmp::spec::FindMapping(ta->model().architecture);
+  EXPECT_NE(mapping, nullptr);
+  if (mapping == nullptr) return out;
+  const auto values = ApprovedGates(*ta);
+  auto stored = llmp::spec::StoredSpec(*ta);
+  EXPECT_TRUE(stored.has_value()) << stored.error();
+  if (!stored) return out;
+  llmp::spec::ModelSpec spec = *stored;
+  if (r.window_zero) {
+    for (auto& layer : spec.stages.front().layers)
+      for (auto& component : layer.components)
+        for (auto& param : component.params)
+          if (param.name == "window") param.value = std::int64_t{0};
+  }
+  const auto ts = llmp::spec::SourceOf(*ta);
+  EXPECT_TRUE(ts.has_value()) << (ts ? "" : ts.error());
+  if (!ts) return out;
+  auto layout = co::StageLayout(spec, 0, kContext, kMaxRows);
+  EXPECT_TRUE(layout.has_value()) << layout.error();
+  if (!layout) return out;
+  std::vector<const md::StateLayoutDerived*> stage_layouts{&*layout};
+  std::vector<std::span<const co::BoundTensor>> artifacts{ts->tensors};
+  std::vector<pl::StepShape> shapes;
+  for (const Wave& w : script) {
+    const pl::StepShape shape = ShapeOf(r, w);
+    if (std::ranges::find(shapes, shape) == shapes.end()) shapes.push_back(shape);
+  }
+  std::map<llmp::ir::WeightRef, std::pair<bool, std::uint32_t>> place;  // (array, index)
+  for (const pl::StepShape& shape : shapes) {
+    auto step = co::BuildStep(spec, 0, shape,
+                              {.tensors = ts->tensors,
+                               .state = &*layout,
+                               .stages = stage_layouts,
+                               .artifacts = artifacts});
+    EXPECT_TRUE(step.has_value()) << step.error();
+    if (!step) return out;
+    for (const co::StepWeight& w : step->weights) {
+      const std::string& name = w.parts.front().first;
+      if (w.ref.expert_array) {
+        place[w.ref] = {true, ArrayIndex(*ta, name)};
+      } else {
+        const auto found = ta->FindResource(name);
+        EXPECT_TRUE(found.has_value()) << name;
+        if (found) place[w.ref] = {false, *found};
+      }
+    }
+  }
+  auto slabs = en::ExpertSlabsOf(*ta, 256);
+  EXPECT_TRUE(slabs.has_value()) << (slabs ? "" : slabs.error());
+  if (!slabs) return out;
+
+  en::PagedNode node{{.slot_bytes = en::kSlabSlotBytes}};
+  auto source = std::make_unique<KernelSource>(node);
+  std::unique_ptr<en::ModelRunner> runner;
+  std::vector<en::PagedModel*> entered;
+  const auto started = [&]() -> en::Status {
+    if (auto x = node.Open(); !x) return x;
+    const auto pitch = slabs->pitch;
+    const auto stride = [&place, pitch](const llmp::ir::WeightRef& ref) -> std::uint64_t {
+      const auto at = place.find(ref);
+      if (at == place.end() || !at->second.first || at->second.second >= pitch.size()) return 0;
+      return pitch[at->second.second];
+    };
+    if (auto x = source->kernels.Create({.lower = {.expert_stride = stride}}); !x) return x;
+    const auto available = llmp::platform::AvailableMemoryBytes();
+    if (!available) return std::unexpected("native construction physical headroom is unknown");
+    auto paid = en::ExecutionMetadataAllowance::Admit(node.catalog(), node.domain(), 128ULL << 20U,
+                                                      *available, 6ULL << 30U);
+    if (!paid) return std::unexpected(paid.error());
+    if (auto funded = source->kernels->FundConstruction(
+            [paid = *paid](std::uint64_t n) { return paid->Charge(n); },
+            [paid = *paid](std::uint64_t n) { paid->Release(n); });
+        !funded)
+      return std::unexpected(funded.error());
+    auto target_weights = std::make_unique<en::PagedWeights>();
+    if (auto x = target_weights->Open(*target); !x) return x;
+    en::PagedWeights* tw = target_weights.get();
+    auto stage0 = en::ComponentStepSource::Create({.spec = &spec,
+                                                   .stage = 0,
+                                                   .bindings = {.tensors = ts->tensors,
+                                                                .state = &*layout,
+                                                                .stages = stage_layouts,
+                                                                .artifacts = artifacts},
+                                                   .bound_digest = spec.Digest(),
+                                                   .mapping = mapping,
+                                                   .values = values,
+                                                   .slots = 2,
+                                                   .policy = std::nullopt,
+                                                   .backend = source->kernels->Backend()});
+    if (!stage0) return std::unexpected(stage0.error());
+    en::RunnerConfig config;
+    config.slots = {.model = "verify-equivalence",
+                    .slots = 2,
+                    .stages = {{.name = "target", .layout = *layout}},
+                    .spec = spec.Digest(),
+                    .read_align = 256,
+                    .spill_place = {},
+                    .spill_directory = scratch,
+                    .invalidate = {},
+                    .drop_plans = {}};
+    config.weights.push_back(
+        {.weights = std::move(target_weights), .places = slabs->places, .slabs = slabs->slabs});
+    config.max_verify_rows = r.rows;
+    config.setup_shapes = shapes;
+    config.launch =
+        [&](std::uint64_t) -> std::expected<std::unique_ptr<kn::StepLaunch>, std::string> {
+      return source->kernels->Launch(
+          {.base = node.pool().base, .size = llmp::base::Bytes(node.pool().bytes)});
+    };
+    llmp::test_support::RunnerKernelConfig(config, source->kernels.backend(), "verify-equivalence");
+    config.weight_address = [&place, tw](const llmp::ir::WeightRef& ref,
+                                         llmp::format::PartRole) -> std::uint64_t {
+      const auto at = place.find(ref);
+      if (at == place.end()) return 0;
+      const auto [array, index] = at->second;
+      return array ? tw->array_address(index) : tw->resource_address(index);
+    };
+    auto created = en::ModelRunner::Create(node, std::move(config), std::move(*stage0), 0, 0);
+    if (!created) return std::unexpected(created.error());
+    runner = std::move(*created);
+    entered.push_back(runner.get());
+    entered.push_back(source.get());  // released after the runner
+    if (auto x = runner->Setup(); !x) return x;
+    if (auto x =
+            node.MapWorkspace(runner->activations_needed(),
+                              std::max<std::uint64_t>(runner->pool_needed(), en::kPagedExtent));
+        !x)
+      return x;
+    const auto fixed = node.catalog().OccupancyOf(node.domain()).Total().value();
+    node.SetHostFloor(runner->host_input_bytes() + runner->plan_floor_bytes() + (16ULL << 20U));
+    if (auto x = node.Start(llmp::base::Bytes(fixed + tw->extents().size() * en::kPagedExtent +
+                                              4 * node.StateCapacity()));
+        !x)
+      return x;
+    if (auto x = runner->Register(); !x) return x;
+    if (auto x = runner->Bind(); !x) return x;
+    node.Run();
+    if (auto x = runner->slots().SelectSlots(std::vector<std::uint32_t>{0, 1}); !x) return x;
+    return node.WithRequest(0, runner->slots().execution(), "verify steps", [&]() -> en::Status {
+      for (const Wave& w : script) {
+        std::vector<en::SegmentWork> work{{.tokens = w.tokens, .bytes = {}}};
+        const bool multi = w.kind == Kind::kMulti;
+        const bool verify = multi && r.multi == Multi::kVerify;
+        auto ran = runner->RunStep({.shape = ShapeOf(r, w),
+                                    .work = work,
+                                    .advance = !verify && !(multi && r.probe),
+                                    .ahead = {}});
+        if (!ran) return std::unexpected(ran.error().what);
+        if (verify) {
+          auto x = r.probe ? runner->slots().DiscardVerify(w.slot)
+                           : runner->slots().Accept(w.slot, w.rows);
+          if (!x) return x;
+        }
+        auto& row = out.emplace_back();
+        if (w.kind == Kind::kState) continue;
+        for (const auto& bytes : ran->outputs) {
+          if (bytes.size() % sizeof(float) != 0) return std::unexpected("logits not F32");
+          const std::size_t at = row.size();
+          row.resize(at + bytes.size() / sizeof(float));
+          std::memcpy(row.data() + at, bytes.data(), bytes.size());
+        }
+      }
+      return {};
+    });
+  }();
+  EXPECT_TRUE(started) << (started ? "" : started.error());
+  if (runner) EXPECT_EQ(runner->coverage().violations, 0U) << runner->coverage().first_violation;
+  const auto retired = node.TearDown(entered);
+  EXPECT_TRUE(retired) << (retired ? "" : retired.error());
+  if (!retired) {
+    std::ignore = runner.release();  // its memory may still be in use
+    std::ignore = source.release();
+    return out;
+  }
+  runner.reset();
+  source.reset();
+  return out;
+}
+
+// ------------------------------------------------------------ statistics
+
+struct Stats {
+  std::uint32_t rows = 0, differs = 0, hard = 0;
+  double kl_sum = 0, kl_max = 0, largest = 0;
+  double mean_kl() const { return rows == 0 ? 0.0 : kl_sum / rows; }
+};
+
+double LogSumExp(std::span<const float> v) {
+  double m = v[0];
+  for (const float x : v) m = std::max(m, double{x});
+  double s = 0;
+  for (const float x : v) s += std::exp(double{x} - m);
+  return m + std::log(s);
+}
+
+// One row: KL(single || multi) over the vocabulary, both argmaxes and the
+// single row's top-1 margin, as batch_sensitivity.cc computes them.
+void Add(Stats& s, std::span<const float> single, std::span<const float> multi, double near_tie) {
+  const double lb = LogSumExp(single), la = LogSumExp(multi);
+  double kl = 0;
+  std::size_t ia = 0, ib = 0;
+  for (std::size_t j = 0; j < single.size(); ++j) {
+    const double pb = double{single[j]} - lb;
+    kl += std::exp(pb) * (pb - (double{multi[j]} - la));
+    if (multi[j] > multi[ia]) ia = j;
+    if (single[j] > single[ib]) ib = j;
+  }
+  double second = -INFINITY;
+  for (std::size_t j = 0; j < single.size(); ++j)
+    if (j != ib) second = std::max(second, double{single[j]});
+  const double margin = double{single[ib]} - second;
+  ++s.rows;
+  s.kl_sum += kl;
+  s.kl_max = std::max(s.kl_max, kl);
+  if (ia != ib) {
+    ++s.differs;
+    if (margin > near_tie) {
+      ++s.hard;
+      s.largest = std::max(s.largest, margin);
+    }
+  }
+}
+
+double Number(const json::Value& v, std::string_view key) {
+  const auto found = v.find(key);
+  EXPECT_TRUE(found.has_value()) << "no " << key;
+  if (!found) return 0;
+  const auto x = found->float64();
+  EXPECT_TRUE(x.has_value()) << key << " is not a number";
+  return x.value_or(0);
+}
+
+std::optional<json::Value> Member(const json::Value& v, std::string_view key) {
+  auto found = v.find(key);
+  EXPECT_TRUE(found.has_value()) << "no " << key;
+  return found;
+}
+
+// The bounds, read from the source tree and their SHA-256 printed before
+// anything they govern runs.
+struct Bounds {
+  double near_tie = 0, mean_kl_ratio_extra = 0, argmax_extra_fraction = 0, hard_extra = 0;
+  double spread_factor = 0;
+  std::uint32_t ubatch = 0;
+};
+std::optional<Bounds> LoadBounds() {
+  const fs::path path = golden::DefaultPaths().experiments / kExperiment / "bounds-v2.json";
+  std::ifstream in(path, std::ios::binary);
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  EXPECT_FALSE(text.empty()) << "no " << path;
+  if (text.empty()) return std::nullopt;
+  std::printf("bounds %s sha256 %s\n", path.c_str(),
+              llmp::base::ToHex(llmp::base::Sha256().Update(text).Finish()).c_str());
+  auto doc = json::Parse(text);
+  EXPECT_TRUE(doc.has_value()) << "bounds-v2.json does not parse";
+  if (!doc) return std::nullopt;
+  const json::Value root = doc->root();
+  const auto parity = Member(root, "parity");
+  if (!parity) return std::nullopt;
+  return Bounds{.near_tie = Number(root, "near_tie"),
+                .mean_kl_ratio_extra = Number(*parity, "mean_kl_ratio_extra"),
+                .argmax_extra_fraction = Number(*parity, "argmax_differs_extra_fraction"),
+                .hard_extra = Number(*parity, "hard_extra"),
+                .spread_factor = Number(*parity, "spread_factor"),
+                .ubatch = static_cast<std::uint32_t>(Number(root, "ubatch"))};
+}
+
+// bounds-v3's two-row check, its SHA-256 printed before what it governs runs.
+struct RowCountBounds {
+  std::string mode;  // "bit_exact" or "reference_spread"
+  double spread_factor = 0;
+};
+std::optional<RowCountBounds> LoadRowCountBounds(std::string_view model) {
+  const fs::path path = golden::DefaultPaths().experiments / kExperiment / "bounds-v3.json";
+  std::ifstream in(path, std::ios::binary);
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  EXPECT_FALSE(text.empty()) << "no " << path;
+  if (text.empty()) return std::nullopt;
+  std::printf("bounds %s sha256 %s\n", path.c_str(),
+              llmp::base::ToHex(llmp::base::Sha256().Update(text).Finish()).c_str());
+  auto doc = json::Parse(text);
+  EXPECT_TRUE(doc.has_value()) << "bounds-v3.json does not parse";
+  if (!doc) return std::nullopt;
+  const auto check = Member(doc->root(), "two_rows_against_four_rows");
+  if (!check) return std::nullopt;
+  const auto models = Member(*check, "models");
+  if (!models) return std::nullopt;
+  const auto mode = Member(*models, model);
+  if (!mode) return std::nullopt;
+  return RowCountBounds{.mode = std::string(mode->string()),
+                        .spread_factor = Number(*check, "spread_factor")};
+}
+
+fs::path Scratch() {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): the test environment is immutable
+  const char* scratch = std::getenv("LLMP_TEST_SCRATCH");
+  const fs::path out = fs::path(scratch != nullptr ? scratch : testing::TempDir()) / "verifyeq";
+  fs::create_directories(out);
+  return out;
+}
+
+struct Case {
+  std::string name;  // the store's v1-ids.json name, and the golden's model key
+};
+
+class VerifyEquivalenceGpu : public testing::TestWithParam<Case> {};
+
+// ------------------------------------------------------------ parity
+
+TEST_P(VerifyEquivalenceGpu, VerifyRowsMatchDecodesAsTheReferenceBatchesMatch) {
+  const Case& c = GetParam();
+  const auto bounds = LoadBounds();
+  ASSERT_TRUE(bounds.has_value());
+  auto doc = golden::LoadJson(kExperiment, "batch_sensitivity.json");
+  ASSERT_TRUE(doc) << doc.error();
+  const json::Value root = doc->root();
+  const auto settings = Member(root, "settings");
+  const auto ids_value = Member(root, "ids");
+  const auto models = Member(root, "models");
+  ASSERT_TRUE(settings && ids_value && models);
+  const auto model = models->find(c.name);
+  ASSERT_TRUE(model.has_value()) << "the golden has no " << c.name;
+  const auto regions = Member(*model, "regions");
+  const auto full_regions = Member(*model, "swa_full_regions");
+  ASSERT_TRUE(regions.has_value() && full_regions.has_value());
+  ASSERT_EQ(static_cast<std::uint32_t>(Number(*settings, "ubatch")), bounds->ubatch);
+  ASSERT_EQ(Number(*settings, "near_tie"), bounds->near_tie);
+  std::vector<std::int32_t> ids;
+  for (std::size_t i = 0; i < ids_value->size(); ++i)
+    ids.push_back(static_cast<std::int32_t>(ids_value->at(i).int64().value_or(-1)));
+  const auto count = static_cast<std::uint32_t>(Number(*settings, "rows"));
+  ASSERT_EQ(ids.size(), count);
+
+  const Arm arm{.store = c.name, .rows = bounds->ubatch};
+  const std::vector<Wave> script = Stream(ids, count, arm.rows);
+  const auto got = RunScript(arm, script, Scratch());
+  ASSERT_EQ(got.size(), script.size());
+  for (std::size_t r = 0; r < regions->size(); ++r) {
+    const std::string name(regions->key(r));
+    const json::Value ref = regions->member(r);
+    const auto first = static_cast<std::uint32_t>(Number(ref, "first"));
+    const auto end = static_cast<std::uint32_t>(Number(ref, "end"));
+    Stats s;
+    for (std::size_t w = 0; w < script.size(); ++w) {
+      if (script[w].kind != Kind::kMulti) continue;
+      const std::size_t vocab = got[w].size() / arm.rows;
+      for (std::uint32_t i = 0; i < arm.rows; ++i) {
+        const std::uint32_t p = script[w].past + i;
+        if (p < first || p >= end) continue;
+        const auto& single = got.at(w + 1 + i);
+        ASSERT_EQ(single.size(), vocab);
+        Add(s, single, std::span<const float>(got[w]).subspan(i * vocab, vocab), bounds->near_tie);
+      }
+    }
+    const double ref_mean = Number(ref, "mean_kl");
+    const double ref_differs = Number(ref, "argmax_differs");
+    const double ref_hard = Number(ref, "hard");
+    // The reference's own spread: the same statistics under its other cache
+    // geometry (a cell a position).
+    const auto other = full_regions->find(name);
+    ASSERT_TRUE(other.has_value()) << "no swa_full " << name;
+    const double spread_mean = std::fabs(Number(*other, "mean_kl") - ref_mean);
+    const double spread_differs = std::fabs(Number(*other, "argmax_differs") - ref_differs);
+    const double spread_hard = std::fabs(Number(*other, "hard") - ref_hard);
+    ASSERT_EQ(s.rows, static_cast<std::uint32_t>(Number(ref, "rows"))) << name;
+    std::printf(
+        "%s %s: %u rows; mean KL %.4e (reference %.4e), max KL %.4e (reference %.4e), argmax "
+        "differs %u (reference %.0f), hard %u (reference %.0f), largest margin %.3f (reference "
+        "%.3f); reference spread %.4e / %.0f / %.0f\n",
+        c.name.c_str(), name.c_str(), s.rows, s.mean_kl(), ref_mean, s.kl_max,
+        Number(ref, "max_kl"), s.differs, ref_differs, s.hard, ref_hard, s.largest,
+        Number(ref, "largest_margin"), spread_mean, spread_differs, spread_hard);
+    const double f = bounds->spread_factor;
+    EXPECT_LE(s.mean_kl(),
+              ref_mean + std::max(bounds->mean_kl_ratio_extra * ref_mean, f * spread_mean))
+        << c.name << " " << name;
+    EXPECT_LE(double(s.differs),
+              ref_differs + bounds->argmax_extra_fraction * s.rows + f * spread_differs)
+        << c.name << " " << name;
+    EXPECT_LE(double(s.hard), ref_hard + bounds->hard_extra + f * spread_hard)
+        << c.name << " " << name;
+  }
+}
+
+// ------------------------------------------------------------ invariants
+
+TEST_P(VerifyEquivalenceGpu, MultiRowStepsAreInvariantBitForBit) {
+  const Case& c = GetParam();
+  const auto row_bounds = LoadRowCountBounds(c.name);
+  ASSERT_TRUE(row_bounds.has_value());
+  ASSERT_TRUE(row_bounds->mode == "bit_exact" || row_bounds->mode == "reference_spread")
+      << row_bounds->mode;
+  // The reference's two-row against four-row probes at the same positions
+  // and histories (row_count.json).
+  auto rc = golden::LoadJson(kExperiment, "row_count.json");
+  ASSERT_TRUE(rc) << rc.error();
+  const auto rc_models = Member(rc->root(), "models");
+  ASSERT_TRUE(rc_models.has_value());
+  const auto rc_model = Member(*rc_models, c.name);
+  ASSERT_TRUE(rc_model.has_value());
+  const auto ref_positions = Member(*rc_model, "positions");
+  ASSERT_TRUE(ref_positions.has_value());
+  auto doc = golden::LoadJson(kExperiment, "batch_sensitivity.json");
+  ASSERT_TRUE(doc) << doc.error();
+  const auto ids_value = Member(doc->root(), "ids");
+  ASSERT_TRUE(ids_value.has_value());
+  std::vector<std::int32_t> ids;
+  for (std::size_t i = 0; i < ids_value->size(); ++i)
+    ids.push_back(static_cast<std::int32_t>(ids_value->at(i).int64().value_or(-1)));
+  const auto target = Installed(c.name);
+  ASSERT_TRUE(target.has_value()) << "no published v1 " << c.name;
+  auto opened = ar::Artifact::Open(*target, {.expected_id = {}});
+  ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+  const auto stored = llmp::spec::StoredSpec(*opened);
+  ASSERT_TRUE(stored.has_value()) << stored.error();
+  const std::uint32_t window = Window(*stored);
+  ASSERT_GT(window, 0U);
+  // The sliding ring: StageLayout's cells for 128-row chunks (the window and
+  // a chunk, padded to 256).
+  const std::uint32_t ring = (std::min(kContext, window + kMaxRows) + 255) / 256 * 256;
+  // Below the window, at its edge, past it, around the ring's end and wrapped.
+  std::vector<std::uint32_t> at = {40, 600, window - 4, window + 4, ring - 6, ring + 6};
+  at.push_back(std::min<std::uint32_t>(2 * ring - 4, static_cast<std::uint32_t>(ids.size()) - 4));
+  ASSERT_LE(at.back() + 4, ids.size());
+  const fs::path scratch = Scratch();
+  const auto four = AtPositions(ids, at, 4);
+  const auto two = AtPositions(ids, at, 2);
+  const auto verify = RunScript({.store = c.name, .rows = 4, .probe = true}, four, scratch);
+  const auto prefill = RunScript(
+      {.store = c.name, .rows = 4, .multi = Multi::kPrefill, .probe = true}, four, scratch);
+  const auto pair = RunScript({.store = c.name, .rows = 2, .probe = true}, two, scratch);
+  const auto global =
+      RunScript({.store = c.name, .rows = 4, .window_zero = true, .probe = true}, four, scratch);
+  ASSERT_EQ(verify.size(), four.size());
+  ASSERT_EQ(prefill.size(), four.size());
+  ASSERT_EQ(global.size(), four.size());
+  ASSERT_EQ(pair.size(), two.size());
+  std::vector<std::size_t> four_at, two_at;
+  for (std::size_t w = 0; w < four.size(); ++w)
+    if (four[w].kind == Kind::kMulti) four_at.push_back(w);
+  for (std::size_t w = 0; w < two.size(); ++w)
+    if (two[w].kind == Kind::kMulti) two_at.push_back(w);
+  ASSERT_EQ(four_at.size(), at.size());
+  ASSERT_EQ(two_at.size(), at.size());
+  std::size_t below = 0;
+  for (std::size_t i = 0; i < at.size(); ++i) {
+    const auto& v = verify[four_at[i]];
+    ASSERT_FALSE(v.empty());
+    const std::size_t vocab = v.size() / 4;
+    const auto same = [](std::span<const float> a, std::span<const float> b) {
+      return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size_bytes()) == 0;
+    };
+    EXPECT_TRUE(same(v, prefill[four_at[i]])) << c.name << " p " << at[i] << ": verify vs prefill";
+    // Two rows against four rows' first two: bit for bit where the model's
+    // bound says so or the reference's are bit-identical, else within the
+    // spread factor of the reference's largest difference there.
+    const std::span<const float> first_two = std::span<const float>(v).first(2 * vocab);
+    const json::Value ref = ref_positions->at(i);
+    ASSERT_EQ(static_cast<std::uint32_t>(Number(ref, "at")), at[i]) << "probe positions differ";
+    const auto ref_same = Member(ref, "bit_identical");
+    ASSERT_TRUE(ref_same.has_value());
+    double max_abs = 0;
+    if (pair[two_at[i]].size() == first_two.size()) {
+      for (std::size_t j = 0; j < first_two.size(); ++j)
+        max_abs = std::max(max_abs, std::fabs(double{first_two[j]} - double{pair[two_at[i]][j]}));
+    }
+    std::printf("%s p %u: two rows vs four rows' first two, max |dlogit| %.6g (reference %.6g%s)\n",
+                c.name.c_str(), at[i], max_abs, Number(ref, "max_abs"),
+                ref_same->boolean() ? ", bit-identical" : "");
+    if (row_bounds->mode == "bit_exact" || ref_same->boolean()) {
+      EXPECT_TRUE(same(first_two, pair[two_at[i]]))
+          << c.name << " p " << at[i] << ": two rows vs four rows' first two (bit for bit)";
+    } else {
+      EXPECT_EQ(pair[two_at[i]].size(), first_two.size());
+      EXPECT_LE(max_abs, row_bounds->spread_factor * Number(ref, "max_abs"))
+          << c.name << " p " << at[i] << ": two rows vs four rows' first two";
+    }
+    if (at[i] + 4 <= window) {
+      EXPECT_TRUE(same(v, global[four_at[i]])) << c.name << " p " << at[i] << ": window 0";
+      ++below;
+    }
+  }
+  EXPECT_GE(below, 3U);
+  std::printf("%s: window %u, ring %u cells, %zu positions compared (%zu below the window)\n",
+              c.name.c_str(), window, ring, at.size(), below);
+}
+
+INSTANTIATE_TEST_SUITE_P(Gemma, VerifyEquivalenceGpu,
+                         testing::Values(Case{.name = "gemma3"}, Case{.name = "gemma26"},
+                                         Case{.name = "gemma31"}),
+                         [](const testing::TestParamInfo<Case>& info) { return info.param.name; });
+
+}  // namespace
