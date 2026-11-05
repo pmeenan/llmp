@@ -1309,7 +1309,7 @@ TEST_F(ImportWriterTest, CliTakesTheMtpComponentAndItsDraftHeadOnlyTogether) {
                                                    "store",  "--draft-head", "ids.txt"};
   EXPECT_EQ(cli::Run(head_alone, output, error), cli::kExitUsage);
   const std::array<std::string_view, 6> other{"import", "model.gguf",  "--store",
-                                              "store",  "--component", "vision"};
+                                              "store",  "--component", "nosuchstage"};
   EXPECT_EQ(cli::Run(other, output, error), cli::kExitUsage);
   const std::array<std::string_view, 8> twice{"import",      "model.gguf", "--store",     "store",
                                               "--component", "mtp",        "--component", "mtp"};
