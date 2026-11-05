@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 llmpalooza contributors
 // SPDX-License-Identifier: Apache-2.0
+#include "base/work_pulse.h"
 #include "base/xxh3.h"
 #include "runtime/service_backend.h"
 
@@ -132,8 +133,13 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
       *request.prepared = std::make_shared<ChatPrepared>(*rendered, literal);
     return std::unique_ptr<api::CooperativeBackend::Work>{};
   };
-  const std::vector<std::int32_t>& wanted =
-      resume != nullptr ? resume->history : rendered->tokens();
+  const std::vector<std::int32_t>& plain = resume != nullptr ? resume->history : rendered->tokens();
+  // A vision LLM's images are compared as its history keys them.
+  const auto* keyed_model = dynamic_cast<const VisionLlm*>(&model);
+  const std::vector<std::int32_t> keyed = keyed_model != nullptr && !rendered->media_first.empty()
+                                              ? KeyedPromptTokens(*keyed_model, *rendered, plain)
+                                              : std::vector<std::int32_t>{};
+  const std::vector<std::int32_t>& wanted = keyed.empty() ? plain : keyed;
   // Choose only an unclaimed model-owned branch. Prefix matching is a
   // reuse preference, never conversation identity or retention policy:
   // the branch whose state this prompt can actually reuse the most of
@@ -236,6 +242,22 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
       frame->retired = true;  // no session or native work borrowed it
       return std::unexpected(*frame->error);
     }
+  }
+  // A vision LLM's images: fitted on the host now (its rows' storage
+  // charged), encoded before its first prompt unit (EncodePendingMedia).
+  if (!frame->rendered.media_first.empty()) {
+    const auto* vision = dynamic_cast<const VisionLlm*>(&model);
+    if (vision == nullptr) {
+      frame->retired = true;
+      return std::unexpected(
+          Failure(400, "this model takes no images", "unsupported_content_type", "messages"));
+    }
+    if (auto refused = FitMedia(*vision, frame->rendered, frame->media_images, frame->media_rows,
+                                frame->media, frame->media_charge)) {
+      frame->retired = true;  // no session or native work borrowed it
+      return std::unexpected(std::move(*refused));
+    }
+    frame->media_pending = true;
   }
   const bool output_only =
       frame->literal == nullptr &&
@@ -578,6 +600,21 @@ std::expected<void, std::string> NodeBackend::Advance(
   // Selection may itself change native ownership before it reports an
   // error. Retirement therefore needs the fence even after refusal here.
   cohort_native_touched_ = true;
+  // A vision LLM's members' images, encoded before any of their prompt
+  // units (one invocation an image, beneath the cohort's lease). A failed encoding fails its
+  // members alone; this unit then runs nothing (the next is chosen without them).
+  if (std::ranges::any_of(cohort_, [](const ChatWork* f) {
+        return f != nullptr && f->media_pending && !f->terminal();
+      })) {
+    if (auto encoded = EncodePendingMedia(); !encoded) {
+      if (server_.node().TakeHangCancelled()) return HangCohort("an image encoding");
+      selected_prompt_ = nullptr;
+      selected_prefill_count_ = 0;
+      selected_decode_.clear();
+      Rebalance();
+      return {};
+    }
+  }
   // All active states stay protected even while just one branch prefills.
   if (auto selected = SelectCohort(); !selected) {
     if (server_.node().TakeHangCancelled()) {
@@ -1058,6 +1095,14 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> NodeBackend::Wor
         },
         frame.literal->prompt_started()));
   }
+  if (!frame.media.empty()) {
+    // A vision LLM's prompt: its images' rows injected (their storage the
+    // frame's, filled before its first unit), keyed by their digests.
+    return budgeted(
+        frame.branch.BeginMediaPrompt(frame.resume ? frame.resume_tokens : frame.rendered.tokens(),
+                                      frame.media, frame.rendered.stable_boundary, false,
+                                      frame.rendered.prefix_boundary, frame.rendered.caller_scope));
+  }
   const bool started = frame.literal != nullptr && frame.literal->prompt_started();
   return budgeted(frame.branch.BeginPrompt(
       frame.resume ? frame.resume_tokens : frame.rendered.tokens(), frame.rendered.stable_boundary,
@@ -1289,6 +1334,64 @@ std::expected<void, std::string> NodeBackend::HangCohort(std::string_view what) 
                         "hung work was cancelled; its {} requests fail, and {} is reset once "
                         "they retire and the cancellation drained",
                         what, members, cohort_model_ != nullptr ? cohort_model_->name() : ""));
+  return {};
+}
+
+std::optional<api::Error> NodeBackend::FitMedia(const VisionLlm& model, const ChatPrompt& rendered,
+                                                std::vector<VisionImage>& images,
+                                                std::vector<std::vector<float>>& rows,
+                                                std::vector<Llm::PromptMedia>& media,
+                                                MemoryCharge& charge) {
+  return FitChatImages(model, rendered, *memory_, images, rows, media, charge);
+}
+
+Status NodeBackend::EncodePendingMedia() {
+  auto* vision = dynamic_cast<VisionLlm*>(cohort_model_);
+  std::vector<ChatWork*> members;
+  std::vector<const VisionImage*> images;
+  for (ChatWork* frame : cohort_) {
+    if (frame == nullptr || !frame->media_pending || frame->terminal()) continue;
+    members.push_back(frame);
+    for (const auto& image : frame->media_images) images.push_back(&image);
+  }
+  if (members.empty()) return {};
+  const auto fail = [&](std::string what, int status = 500) -> Status {
+    for (ChatWork* frame : members) {
+      frame->media_pending = false;
+      frame->error = Failure(status, "the request's images could not be encoded: " + what,
+                             status == 503 ? "capacity_refused" : "");
+    }
+    return std::unexpected(std::move(what));
+  };
+  if (vision == nullptr || server_.resident() != cohort_model_)
+    return fail("the vision model is not resident");
+  // Under the cohort's lease (its peers' state and the LLM's weights kept
+  // leased beside the encoder's stages; VisionLlm::Encode). A refusal for
+  // room is clean: the node's reclaim order frees what the encoder needs and
+  // it runs again once; a second refusal fails these members alone (503: a
+  // retry may fit), never their peers.
+  const auto go_on = [&] {
+    return base::Pulse() && std::ranges::any_of(members, [](const ChatWork* f) {
+             return !f->cancelled && f->exchange.Continue();
+           });
+  };
+  auto encoded = vision->Encode(images, go_on);
+  if (!encoded && vision->capacity_refused() &&
+      server_.RelieveRefusedState(vision->encoder_bytes()) >= vision->encoder_bytes())
+    encoded = vision->Encode(images, go_on);
+  if (!encoded) {
+    if (vision->capacity_refused()) return fail(encoded.error(), 503);
+    return fail(encoded.error());
+  }
+  std::size_t at = 0;
+  for (ChatWork* frame : members) {
+    for (auto& rows : frame->media_rows) {
+      if (at >= encoded->size() || (*encoded)[at].size() != rows.size())
+        return fail("the encoder returned another batch");
+      std::ranges::copy((*encoded)[at++], rows.begin());
+    }
+    frame->media_pending = false;
+  }
   return {};
 }
 

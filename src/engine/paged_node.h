@@ -954,7 +954,10 @@ class PagedNode {
   // Opens a request on `stream` (the header's Requests): returns once its
   // task holds its lease on `closure` (copied). Refused if one is open
   // there already.
-  Status BeginRequest(std::uint32_t stream, const catalog::Closure& closure, std::string_view what);
+  // `over_budget`, if given, says whether a refusal was the budget's (its
+  // task failed with WorkError::kOverBudget before any lease).
+  Status BeginRequest(std::uint32_t stream, const catalog::Closure& closure, std::string_view what,
+                      bool* over_budget = nullptr);
   // If a request is open, replaces its lease between completed steps.
   // Growing state calls this only when its set of initialized extents changes.
   Status RefreshRequest(std::uint32_t stream, const catalog::Closure& closure);

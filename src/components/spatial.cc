@@ -367,6 +367,10 @@ std::expected<std::uint64_t, std::string> MetadataBound(
                                    &name_bytes) ||
             __builtin_mul_overflow(name_bytes, std::uint64_t{2}, &names))
           return std::unexpected("spatial parameter metadata overflows");
+        // A list of integers (image.input's wrap text, its UTF-8 bytes):
+        // at most kParameterChars of them.
+        if (param.type == ParamType::kInts)
+          value_bytes = std::max(value_bytes, kParameterChars * sizeof(std::int64_t) + 1);
         if (param.type == ParamType::kName && !param.choices.empty()) {
           std::uint64_t fallback_bytes = 0;
           if (__builtin_add_overflow(std::uint64_t{param.choices.front().size()}, std::uint64_t{1},
@@ -387,8 +391,11 @@ std::expected<std::uint64_t, std::string> MetadataBound(
              !std::holds_alternative<double>(param.value) &&
              !std::holds_alternative<bool>(param.value) &&
              !(std::holds_alternative<std::string>(param.value) &&
-               std::get<std::string>(param.value).size() <= kParameterChars)))
-          return std::unexpected("spatial parameters are bounded scalar numbers, flags or names");
+               std::get<std::string>(param.value).size() <= kParameterChars) &&
+             !(std::holds_alternative<std::vector<std::int64_t>>(param.value) &&
+               std::get<std::vector<std::int64_t>>(param.value).size() <= kParameterChars)))
+          return std::unexpected(
+              "spatial parameters are bounded scalar numbers, flags, names or integer lists");
       for (const auto& weight : ref.weights)
         if (weight.role.size() > 64 || weight.tensor.size() > 256 ||
             (!weight.stage.empty() &&

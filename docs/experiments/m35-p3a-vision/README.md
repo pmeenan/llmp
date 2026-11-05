@@ -167,3 +167,100 @@ files' hashes first; both tests pass. Native against the median geometries
 0.019, least cosine 0.9995 / 0.9909 / 0.9948; scores mean |Δnll| 0.140, p99
 0.816, top-32 mean 0.637, p99 2.80, 4 hard mismatches; the no-rows control
 mean 1.649. v1's failure stays recorded above.
+
+## P3a-2: served through the chat route (D-129)
+
+`VisionLlm` (`runtime/engine_vision.h`) serves `[models.gemma3v]` with
+`artifact` the published v1 `gemma3` and `encoder` the tower, now
+`f8a1a48e…` (re-imported: `image.input` carries the wrap text,
+`media_begin`/`media_end`, mtmd's `<start_of_image>`/`<end_of_image>` for
+`gemma3`; spec SHA-256 `0990acbb…`, the approval updated; same tensors and
+inventory), at Gemma 3's default chunk of 128 rows (its media chunk raised
+to the image's 256). Test: `tests/unit/vision_serving_gpu_test.cc`.
+
+**The gate (the same pre-registered v2 bounds; no new registration).**
+What it covers, in production code: the request body as each route's
+client sends it, parsed by the route's own parser (OpenAI chat with
+`image_url` data URLs, `api::ParseChatRequest`; Anthropic messages with
+base64 image sources, `api::ParseMessagesRequest`), rendered and bounded
+by `service_detail::PrepareChat`, fitted by `service_detail::FitChatImages`
+(the serial and cohort paths' host fit), encoded by `VisionLlm::Encode`,
+and injected by `Llm::Branch::BeginMediaPrompt`, scored teacher-forced on
+the branch. Not covered by it: the cohort's copy of the encoded rows into
+its sessions (`EncodePendingMedia`, `WorkPrompt`), checked by the cohort's
+exact self-consistency tests below. On both routes the rendered tokens
+equal mtmd's golden ids at every text position (the conversation ends with
+a user turn after mtmd's prompt, which is its rendering's prefix), each
+image's 256 rows where mtmd put them, the turn boundaries at turn starts
+and outside the images. Scores (62 rows; bounds 0.473 / 3.05, 1.49 / 4.09,
+12 hard):
+
+| Route | mean / p99 \|Δnll\| | top-32 mean / p99 | agree / hard | verdict |
+| --- | --- | --- | --- | --- |
+| OpenAI chat | 0.122 / 0.708 | 0.668 / 2.085 | 60 / 2 | pass |
+| Anthropic messages | 0.122 / 0.708 | 0.668 / 2.085 | 60 / 2 | pass |
+| control: no rows | 2.520 / 11.2 | | 25 hard | exceeds the mean bound, as required |
+
+P3a's `VisionEncoderGpu` on the re-imported tower: rows relative RMS
+0.0104 / 0.0160 / 0.0186 (photo / tall / shapes), least cosine 0.9995 /
+0.9909 / 0.9948; both P3a tests pass.
+
+**Intake (review B1).** A vision LLM's images cost exactly the encoder's
+rows each (`chat::DeriveFixedImageIntakeBounds`), not the patch-grid
+estimate, and their pixels are bounded by the request memory their decode
+needs: each decode's whole peak is planned from the header
+(`chat::PlanImageDecode`); a peak the request memory cannot hold is a
+memory refusal (503, or 413 past the whole pool), and the peak is charged
+to the request memory while the image decodes and fits
+(`service_detail::FitChatImages`). A 4032x3024 phone JPEG and three
+1920x1080 screenshots at context 4,096 are taken and answered
+([`inputs/large.jpg`, `screen1-3.png`](inputs/), drawn by
+`vision_preprocess_golden.sh large`).
+
+**Encoding under a cohort (review S1).** One image is one invocation of
+the encoder's first geometry. While a cohort's lease is open, an encoding
+runs beneath it: each typed stage's lease is its closure plus the LLM's
+request closure (`StagedExecution::Run`'s `keep`, `TryRefreshRequest`), so
+a decoding peer's state stays leased (tested). Not tested (reasoned from
+the code only): a refusal for room is clean (at the encoder's one stage the
+cohort's lease is left unchanged; at a later stage of a multi-stage encoder
+it would be the previous stage's closure with the kept one, a superset),
+the reclaim order frees the encoder's bytes and it runs once more, else
+its members fail alone with `503`; on the serial path the same relief runs
+only when the encoder's own request was refused for room
+(`WorkError::kOverBudget`, `PagedNode::BeginRequest`'s `over_budget`), and
+any other failure is answered as it is with nothing evicted. No test forces
+the budget refusal.
+
+**Batching, reuse, swap, cancellation, hangs (exact).** An image prompt's
+logits joined in one prompt wave with either of two other image prompts of
+its layout are bit-equal, and beside either of two text prompts of its
+length bit-equal too; through the cohort an image request and a text
+request each answer what they answer alone, and an image request that
+joins while its peer is already decoding leaves both answers unchanged
+(encoded beneath the cohort's lease). A follow-up turn reuses the whole
+first turn, its image's rows included (275-token prompt, 298 reused):
+branch choice compares the images' media keys, and a vision LLM's images
+no longer scope the prefix cache (their keys do). A swap to Llama 3.2 1B
+and back gives bit-equal logits. A cancellation after the first image's
+invocation ran stops before the next, and the next encoding is exact; a
+serial request cancelled after one prefill chunk leaves the next exact. A
+hung encoding (its weight reads held, the node's patience cancelling it)
+is recovered through rung 2 on the serial path and in a cohort (`503`),
+and the next request is exact.
+
+**OpenAI SDK, unmodified.** `llmp-runtime` serving `gemma3v` on loopback,
+the SDK 3.42.0 (in `llmp-vllm-reference:20261103`) running
+[`openai_vision_check.py`](../../../tools/clients/openai_vision_check.py):
+two images and text, greedy, non-streamed then streamed (equal); job and
+counts in the slice's handoff.
+
+**One timing line (review R2-N5; one sample, not a measurement protocol).**
+Job `p3a2-s2`: with three images pending beside a decoding peer, the
+cohort's longest unit (the three encoder invocations and the unit after
+them, in one `Advance`) took 2.678 s; the peer's decode waits for it.
+
+**Not done here.** The rows reach the prompt through the host, not a
+device port (engine-components.md, "Vision encoders"). An image prompt's
+span-aligned chunks join a text prompt's only where the chunks are equal
+(Gemma 3 joins equal chunks only). Speed of image prompts is not measured.

@@ -96,6 +96,37 @@ def make_images(out: Path) -> None:
     img.save(out / "photo.jpg", format="JPEG", quality=90)
 
 
+def make_large(out: Path) -> None:
+    """Slice P3a-2's client-sized inputs: a 4032x3024 phone-sized JPEG and
+    three 1920x1080 screenshots (smooth fields and flat panels, so the
+    committed files stay small)."""
+    import numpy as np
+    from PIL import Image, ImageDraw  # the reference image's Pillow
+    out.mkdir(parents=True, exist_ok=True)
+    w, h = 4032, 3024
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+    r = 128 + 100 * np.sin(x / 400.0) * np.cos(y / 300.0)
+    g = 255 * x / (w - 1)
+    b = 255 * y / (h - 1)
+    rgb = np.stack([r, g, b], axis=-1).clip(0, 255).astype(np.uint8)
+    img = Image.fromarray(rgb, "RGB")
+    draw = ImageDraw.Draw(img)
+    draw.ellipse((800, 700, 1800, 1700), fill=(220, 30, 30))
+    draw.rectangle((2300, 900, 3200, 1800), fill=(30, 60, 220))
+    img.save(out / "large.jpg", format="JPEG", quality=85)
+    for i, (bg, fg) in enumerate([((245, 245, 245), (40, 40, 40)),
+                                  ((30, 30, 36), (220, 220, 220)),
+                                  ((250, 250, 235), (20, 90, 160))], start=1):
+        shot = Image.new("RGB", (1920, 1080), bg)
+        d = ImageDraw.Draw(shot)
+        d.rectangle((0, 0, 1919, 60), fill=fg)
+        for row in range(8):
+            d.rectangle((120, 140 + row * 100, 120 + 300 + 150 * ((row + i) % 7), 180 + row * 100),
+                        fill=fg)
+        d.ellipse((1400, 300 + 40 * i, 1700, 600 + 40 * i), outline=fg, width=12)
+        shot.save(out / f"screen{i}.png", format="PNG", optimize=True)
+
+
 def fit(image, width: int, height: int, filt: str, pad: str):
     import numpy as np
     from PIL import Image
@@ -156,6 +187,8 @@ def main() -> None:
     sub = parser.add_subparsers(dest="mode", required=True)
     a = sub.add_parser("images")
     a.add_argument("--out-dir", type=Path, required=True)
+    c = sub.add_parser("large")
+    c.add_argument("--out-dir", type=Path, required=True)
     b = sub.add_parser("golden")
     b.add_argument("--inputs", type=Path, required=True)
     b.add_argument("--out-dir", type=Path, required=True)
@@ -164,6 +197,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.mode == "images":
         make_images(args.out_dir)
+    elif args.mode == "large":
+        make_large(args.out_dir)
     else:
         make_golden(args.inputs, args.out_dir, args.container, args.command)
 

@@ -11,6 +11,7 @@
 
 #include "base/check.h"
 #include "runtime/cohort_capacity.h"
+#include "runtime/engine_vision.h"
 #include "runtime/prefill.h"
 #include "runtime/service_request.h"
 #include "scheduler/cohort_schedule.h"
@@ -169,6 +170,16 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
     bool switch_restore = false;  // restore generating peers before resuming their wave
     std::vector<std::int32_t> resume_tokens;
     MemoryCharge token_charge;
+    // A vision LLM's images (D-129): each fitted on the host at Start, their
+    // rows encoded on the device (one invocation an image, beneath the
+    // cohort's lease) before the member's first prompt unit
+    // (EncodePendingMedia: media_pending until then) into `media_rows`, which
+    // its media prompt session reads; all charged to the request memory.
+    std::vector<VisionImage> media_images;
+    std::vector<std::vector<float>> media_rows;
+    std::vector<Llm::PromptMedia> media;
+    bool media_pending = false;
+    MemoryCharge media_charge;
   };
   static_assert(kCohortSlots == Llm::kMaxBranches);
 
@@ -256,6 +267,17 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
 
   static std::expected<std::unique_ptr<Llm::PromptSession>, std::string> WorkPrompt(
       ChatWork& frame);
+
+  // A vision LLM's request (D-129): its images fitted on the host and their
+  // rows' storage charged to the request memory, before its prompt session.
+  std::optional<api::Error> FitMedia(const VisionLlm& model, const ChatPrompt& rendered,
+                                     std::vector<VisionImage>& images,
+                                     std::vector<std::vector<float>>& rows,
+                                     std::vector<Llm::PromptMedia>& media, MemoryCharge& charge);
+  // Every cohort member's images not yet encoded, encoded (one invocation
+  // an image) beneath the cohort's lease before its next device unit. A
+  // failure fails those members alone (503 for room, after one relief).
+  Status EncodePendingMedia();
 
   static Status BeginChatGeneration(ChatWork& frame);
 

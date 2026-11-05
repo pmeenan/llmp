@@ -105,6 +105,13 @@ struct ComponentBuildOptions {
   // slice I3): its injected prompt chunks measured at setup
   // (ComponentSetupShapes' injected_prompts), which size their staging.
   bool injected_prompts = false;
+  // With injected_prompts: the widest bidirectional span a media prompt
+  // takes (a vision LLM's encoder's most rows an image; D-129). The state
+  // layout's chunk rows, and every setup chunk shape, are raised to it when
+  // the configured prefill chunk is narrower, so a media prompt's chunk
+  // holds the span whole (Llm::media_rows); the model's ordinary chunk
+  // (Llm::max_rows) stays the configured one.
+  std::uint32_t media_rows = 0;
 };
 
 // The parts of `entry`'s model (its artifact and drafter in `store`), made

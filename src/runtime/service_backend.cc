@@ -11,6 +11,7 @@
 
 #include "base/json.h"
 #include "base/media.h"
+#include "base/work_pulse.h"
 #include "runtime/engine_pipeline.h"
 
 namespace llmp::runtime::service_detail {
@@ -39,6 +40,8 @@ std::vector<api::ModelInfo> NodeBackend::Models() const {
                         .context = l.usable_context(),
                         .render_bytes = l.render_bytes(),
                         .image = false});
+      // D-129: a vision LLM takes chat images (its encoder set up with it).
+      models.back().vision = dynamic_cast<const VisionLlm*>(&l) != nullptr;
       continue;
     }
     const bool is_image = m != nullptr ? (dynamic_cast<const Image*>(m) != nullptr)
@@ -204,6 +207,50 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
       return so_far(0);
     }
   }
+  // A vision LLM's images (D-129): fitted, then encoded before the request's
+  // lease opens (an encoding takes its own), their rows its prompt's.
+  std::vector<VisionImage> media_images;
+  std::vector<std::vector<float>> media_rows;
+  std::vector<Llm::PromptMedia> media;
+  MemoryCharge media_charge;
+  if (needs_model && !rendered.media_first.empty()) {
+    auto* vision = dynamic_cast<VisionLlm*>(&l);
+    if (vision == nullptr)
+      return std::unexpected(
+          Failure(400, "this model takes no images", "unsupported_content_type", "messages"));
+    if (auto refused = FitMedia(*vision, rendered, media_images, media_rows, media, media_charge))
+      return std::unexpected(std::move(*refused));
+    std::vector<const VisionImage*> images;
+    for (const auto& image : media_images) images.push_back(&image);
+    const auto encode_on = [&exchange] { return base::Pulse() && exchange.Continue(); };
+    auto encoded = vision->Encode(images, encode_on);
+    // A hung encoding (its waits cancelled by the hang ladder's rung 1):
+    // rung 2, as a hung prompt unit (the model reset in place).
+    if (!encoded && server_.node().TakeHangCancelled())
+      return std::unexpected(RecoverFromHang(*m, std::format("{}'s image encoding", m->name())));
+    if (!encoded && !exchange.Continue()) return so_far(0);
+    // Refused for room (its request's page-in over the budget, a clean
+    // refusal): the node's reclaim order frees what the encoder needs and it
+    // runs once more; still refused, the request is answered 503 (a retry
+    // may fit). Any other failure is answered as it is, nothing evicted.
+    if (!encoded && vision->capacity_refused() &&
+        server_.RelieveRefusedState(vision->encoder_bytes()) >= vision->encoder_bytes()) {
+      encoded = vision->Encode(images, encode_on);
+      if (!encoded && server_.node().TakeHangCancelled())
+        return std::unexpected(RecoverFromHang(*m, std::format("{}'s image encoding", m->name())));
+    }
+    if (!encoded) {
+      if (!exchange.Continue()) return so_far(0);
+      if (vision->capacity_refused())
+        return std::unexpected(
+            Failure(503, "the request's images could not be encoded for room: " + encoded.error(),
+                    "capacity_refused"));
+      return std::unexpected(
+          Failure(500, "the request's images could not be encoded: " + encoded.error()));
+    }
+    for (std::size_t i = 0; i < media_rows.size(); ++i)
+      std::ranges::copy((*encoded)[i], media_rows[i].begin());
+  }
   // Idle branches' retained state gives way to this request, the largest
   // first; a refusal it still meets fails the request alone.
   const ScopedReclaim reclaim(l, SerialReclaim(l));
@@ -215,9 +262,12 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     // (serving.h Llm::Prefill).
     if (max_tokens == 0 || generation.stopped) return {};
     std::vector<float> last;
-    if (auto r =
-            l.PreparePrompt(tokens, rendered.stable_boundary, last, reused, go_on, &prefill, false,
-                            resume != nullptr, rendered.prefix_boundary, rendered.caller_scope);
+    if (auto r = media.empty() ? l.PreparePrompt(tokens, rendered.stable_boundary, last, reused,
+                                                 go_on, &prefill, false, resume != nullptr,
+                                                 rendered.prefix_boundary, rendered.caller_scope)
+                               : l.PrepareMediaPrompt(
+                                     tokens, media, rendered.stable_boundary, last, reused, go_on,
+                                     &prefill, rendered.prefix_boundary, rendered.caller_scope);
         !r) {
       return capacity(r, "the prompt could not be processed: ");
     }

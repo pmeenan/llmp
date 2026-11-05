@@ -32,6 +32,7 @@
 #ifndef LLMP_RUNTIME_COMMANDS_H_
 #define LLMP_RUNTIME_COMMANDS_H_
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <expected>
@@ -152,6 +153,10 @@ struct ServingOptions {
   // (ComponentBuildOptions::injected_prompts), so Branch::BeginMediaPrompt
   // takes an encoder's rows; the chat route does not read it.
   bool diagnostic_injected_prompts = false;
+  // A test hook only (NodeSettings::hold_reads, cancellable): while the flag
+  // is set the node's storage reads hang, so a hang test reaches rung 1 at a
+  // chosen read (a vision LLM's encoder page-in). Never set by the service.
+  const std::atomic<bool>* diagnostic_hold_reads = nullptr;
   // The drafter calibration screen's per-verify records
   // (Llm::set_draft_calibration_log; docs/experiments/m35-dspark-confidence-budget):
   // a directory, in which each model with a drafter appends

@@ -22,6 +22,7 @@
 #include "chat/media_intake.h"
 #include "runtime/api_server.h"
 #include "runtime/completion_tokens.h"
+#include "runtime/engine_vision.h"
 #include "runtime/prefix_key.h"
 #include "runtime/serving.h"
 #include "tokenizer/tokenizer.h"
@@ -84,7 +85,28 @@ struct ChatPrompt {
   std::shared_ptr<ChatOutputMemory> output_charge;
   std::vector<chat::ValidatedMediaItem> validated_media = {};
   std::vector<ConditioningInput> media_conditioning = {};
+  // A vision LLM's images (D-129): validated_media[i]'s rows start at
+  // tokens()[media_first[i]] (VisionContract::rows of them, placeholders
+  // the encoder's rows replace).
+  std::vector<std::uint32_t> media_first = {};
 };
+
+// A vision LLM's request (D-129): `rendered`'s images (validated_media,
+// their rows at media_first) decoded and fitted on the host within
+// `memory`'s room (VisionLlm::Fit), their rows' storage (zero until
+// encoded) and fitted pixels charged to `memory` in `charge`, and each
+// one's media span over its rows (`media`, for BeginMediaPrompt).
+std::optional<api::Error> FitChatImages(const VisionLlm& model, const ChatPrompt& rendered,
+                                        RequestMemory& memory, std::vector<VisionImage>& images,
+                                        std::vector<std::vector<float>>& rows,
+                                        std::vector<Llm::PromptMedia>& media, MemoryCharge& charge);
+
+// `tokens` (a vision LLM's rendering, or its continuation) with each
+// image's rows as the history holds them (their media keys,
+// Llm::MediaKey): what a branch's history is compared with to choose the
+// branch whose state a turn reuses.
+std::vector<std::int32_t> KeyedPromptTokens(const VisionLlm& model, const ChatPrompt& rendered,
+                                            std::span<const std::int32_t> tokens);
 
 // The context's refusal, for a conversation that cannot fit before it is
 // rendered or tokenized.

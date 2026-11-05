@@ -660,7 +660,8 @@ Status StagedExecution::BindState(State& s) {
 }
 
 Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
-                                   const std::function<bool()>& should_continue) {
+                                   const std::function<bool()>& should_continue,
+                                   std::span<const catalog::ExtentId> keep) {
   if (!state_ || !state_->bound || state_->released || state_->unproven.active() ||
       end > state_->parts.request.sequence.size() || end <= state_->next)
     return Error("image execution order or completion is invalid");
@@ -673,9 +674,19 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
   // straight to the next stage's closure (unchanged between flow steps)
   // rather than ending or dropping to the fence and growing back each step.
   bool began = false, settled = false;
+  // A caller's lease returns to the common fence, with what the caller
+  // keeps protected through the call (`keep`: another root of this stream's
+  // closure, a vision LLM's request).
   const auto settle = [&]() -> Status {
     settled = true;
-    return began ? node_.EndRequest(stream()) : node_.RefreshRequest(stream(), s.fence);
+    if (began) return node_.EndRequest(stream());
+    if (keep.empty()) return node_.RefreshRequest(stream(), s.fence);
+    std::vector<catalog::ExtentId> kept(keep.begin(), keep.end());
+    for (const auto& [extent, generation] : s.fence.extents) kept.push_back(extent);
+    Unique(kept);
+    auto closure = node_.catalog().ClosureOfExtents(kept);
+    if (!closure) return Error("the kept closure is absent");
+    return node_.RefreshRequest(stream(), *closure);
   };
   // Any other return (a refusal before a stage's work is queued) settles the
   // lease too, and returns an unfinished generation to its start, so it can
@@ -717,15 +728,35 @@ Status StagedExecution::RunThrough(std::size_t end, std::string& sha,
     AddWorkspacePrefix(ids, s.pool_bytes, node_.pool());
     const auto& selected = s.stage_weights[invocation.stage];
     ids.insert(ids.end(), selected.begin(), selected.end());
+    // Under a caller's lease, what it keeps stays leased beside the stage.
+    if (!keep.empty() && node_.InRequest(stream()) && !began)
+      ids.insert(ids.end(), keep.begin(), keep.end());
     Unique(ids);
     auto closure = node_.catalog().ClosureOfExtents(ids);
     if (!closure) return Error("image current stage closure is absent");
     const bool opened = !node_.InRequest(stream());
     // A lease opened here starts the workspace afresh: nothing runs warm.
     if (opened) last_run = 0;
-    auto admitted = opened ? node_.BeginRequest(stream(), *closure, "image stage")
-                           : node_.RefreshRequest(stream(), *closure);
+    // A refusal for room is clean: of a request this call opens, nothing
+    // leased; under a caller's lease that keeps its own extents, that lease
+    // is left as it was before this stage (the caller's own at the first
+    // stage; the previous stage's closure with `keep`, a superset, at a
+    // later one, whose earlier stages have run). Nothing of this stage is
+    // queued, the generation goes back to its start, and the caller hears
+    // it was capacity (capacity_refused).
+    bool over_budget = false;
+    capacity_refused_ = false;
+    auto admitted = opened ? node_.BeginRequest(stream(), *closure, "image stage", &over_budget)
+                    : keep.empty() ? node_.RefreshRequest(stream(), *closure)
+                                   : node_.TryRefreshRequest(stream(), *closure, &over_budget);
     began = began || (opened && admitted);
+    // A request this call opened, refused for room: nothing leased.
+    if (!admitted && opened && over_budget && !node_.InRequest(stream())) capacity_refused_ = true;
+    if (!admitted && !opened && !keep.empty() && over_budget && node_.InRequest(stream())) {
+      settled = true;
+      capacity_refused_ = true;
+      return admitted;
+    }
     if (!admitted) {
       // No lease and nothing of this stage queued (a refused page-in, room
       // the closure could not have): the request's task has ended and
@@ -974,12 +1005,12 @@ Status StagedExecution::CheckRequestBoundary() const {
   return {};
 }
 
-Status StagedExecution::ReplaceRequest(StagedRequest request) {
+Status StagedExecution::ReplaceRequest(StagedRequest request, bool under_caller_lease) {
   if (!state_ || !state_->bound || state_->released || state_->unproven.active() ||
       state_->flight.held() ||
       !(state_->next == 0 ||
         (state_->generation_complete && state_->next == state_->parts.request.sequence.size())) ||
-      node_.InRequest(stream()))
+      (node_.InRequest(stream()) && !under_caller_lease))
     return Error("image request replacement requires a completed, unleased generation");
   auto& s = *state_;
   const auto& current = s.parts.request;
@@ -1118,14 +1149,15 @@ Status StagedExecution::Finish(std::string& sha, std::function<bool()> should_co
   return result;
 }
 
-Status StagedExecution::Run(std::string& sha, std::function<bool()> should_continue) {
+Status StagedExecution::Run(std::string& sha, std::function<bool()> should_continue,
+                            std::span<const catalog::ExtentId> keep) {
   if (state_ && state_->generation_complete && !state_->unproven.active() &&
       !state_->flight.held() && !state_->released) {
     state_->next = 0;
     state_->generation_complete = false;
   }
   if (!state_ || state_->next != 0) return Error("staged run order");
-  auto result = RunThrough(state_->parts.request.sequence.size(), sha, should_continue);
+  auto result = RunThrough(state_->parts.request.sequence.size(), sha, should_continue, keep);
   if (result) state_->generation_complete = true;
   return result;
 }

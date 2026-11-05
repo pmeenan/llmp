@@ -217,8 +217,7 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
 std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::BeginHiddenPrompt(
     std::span<const std::int32_t> tokens, std::span<const engine::RowSpan> select,
     engine::HiddenPort port) & {
-  if (model_.drafted_)
-    return Error("a hidden prompt runs on a target without drafters");
+  if (model_.drafted_) return Error("a hidden prompt runs on a target without drafters");
   if (port.bytes == 0) return Error("a hidden prompt needs its device port");
   // Its chunk shapes were measured at setup (ComponentSetupShapes'
   // hidden_prompts), which sized the output staging for every row's
@@ -267,8 +266,7 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
   if (media.empty()) return Error("a media prompt names no media rows");
   // A drafter's steps read the prompt's tokens (and a placeholder is not
   // what the media holds): refused rather than speculating on them.
-  if (model_.drafted_)
-    return Error("a media prompt runs on a target without drafters");
+  if (model_.drafted_) return Error("a media prompt runs on a target without drafters");
   // Its chunk shapes were measured at setup (ComponentSetupShapes'
   // injected_prompts), which sized the staging of their rows.
   const std::uint64_t row = model_.runner_ ? model_.runner_->embeds_row_bytes() : 0;
@@ -285,9 +283,12 @@ std::expected<std::unique_ptr<Llm::PromptSession>, std::string> Llm::Branch::Beg
           std::format("{} media rows need {} values of width {}, given {} ({} device bytes)",
                       m.rows, std::size_t{m.rows} * width, width, m.values.size(), m.device_bytes));
     end = std::uint64_t{m.first} + m.rows;
-    if (m.bidirectional && m.rows > model_.max_rows_)
+    // The chunk holding a span is raised to it, up to the measured media
+    // chunk (media_rows; D-129): only a wider span is refused.
+    if (const auto widest = std::max(model_.max_rows_, model_.media_rows());
+        m.bidirectional && m.rows > widest)
       return Error(std::format("bidirectional media rows ({}) wider than a prefill chunk ({})",
-                               m.rows, model_.max_rows_));
+                               m.rows, widest));
     for (const std::uint32_t boundary : {stable_boundary, prefix_boundary}) {
       if (m.bidirectional && boundary > m.first && boundary < m.first + m.rows)
         return Error("a turn boundary inside bidirectional media rows");
@@ -521,7 +522,8 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
   // by the model's context (D-102).
   std::vector<tokenizer::TokenId> ids;
   std::vector<std::size_t> span_tokens;
-  const bool want_spans = stable_boundary != nullptr || options.prefix_boundary != nullptr;
+  const bool want_spans = stable_boundary != nullptr || options.prefix_boundary != nullptr ||
+                          options.media != nullptr || !rendered->media.empty();
   if (auto r = tokenizer_->EncodeMarked(rendered->text, rendered->specials,
                                         {.special = tokenizer::SpecialTokens::kUserDefinedOnly,
                                          .add_bos_eos = false,
@@ -536,6 +538,17 @@ std::expected<std::vector<std::int32_t>, std::string> Llm::RenderChat(
       *failure = ChatRenderFailure::kCancelled;
     }
     return Error(r.error().ToString());
+  }
+  // A vision model's images: each one's first row, as its special became
+  // a token (ChatTemplate::Render's media expansion; D-129).
+  if (!rendered->media.empty() || options.media != nullptr) {
+    if (options.media == nullptr) return Error("a media rendering needs its rows' positions");
+    options.media->clear();
+    for (const std::size_t special : rendered->media) {
+      if (special >= span_tokens.size() || span_tokens[special] >= ids.size())
+        return Error("an image's rows were not tokenized where it renders");
+      options.media->push_back(static_cast<std::uint32_t>(span_tokens[special]));
+    }
   }
   if (stable_boundary != nullptr) {
     for (const chat::Boundary& boundary : rendered->boundaries) {

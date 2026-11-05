@@ -69,8 +69,12 @@ std::uint64_t PartBytes(const MessagePart& part, bool storage) {
         } else if constexpr (std::is_same_v<T, ToolResultPart>) {
           return AddBytes(AddBytes(bytes(p.tool_use_id), bytes(p.text)), bytes(p.name));
         } else if constexpr (std::is_same_v<T, AudioPart>) {
+          // A media part's payload is the marker it renders as (its source
+          // is decoded and encoded, never rendered); its storage, its source.
+          if (!storage) return kMediaMarker.size();
           return AddBytes(AddBytes(bytes(p.media_type), bytes(p.source)), bytes(p.format));
         } else {
+          if (!storage) return kMediaMarker.size();
           return AddBytes(bytes(p.media_type), bytes(p.source));
         }
       },
@@ -201,7 +205,7 @@ bool HasStructuredContent(const Conversation& conversation) {
 }
 
 std::expected<Conversation, Error> ProjectContent(const Conversation& conversation,
-                                                  bool supports_tools) {
+                                                  bool supports_tools, bool media) {
   // Bound the projection before copying or parsing. Serving funds its storage
   // from request memory (max_projection_bytes); direct callers retain the
   // render bound.
@@ -306,7 +310,13 @@ std::expected<Conversation, Error> ProjectContent(const Conversation& conversati
         m.tool_result_normalized = false;
         text = result->text;
       } else if (std::holds_alternative<ImagePart>(part)) {
-        return fail("image content requires a multimodal renderer");
+        if (!media) return fail("image content requires a multimodal renderer");
+        if (calls) {
+          return fail("an image after tool use cannot be represented by this template boundary");
+        }
+        if (m.role != Role::kUser) return fail("images are taken in user messages only");
+        has_text = true;
+        text += kMediaMarker;
       } else if (std::holds_alternative<AudioPart>(part)) {
         return fail("audio content requires a multimodal renderer");
       } else if (std::holds_alternative<VideoPart>(part)) {

@@ -9,7 +9,6 @@
   "4ddb360c9ce08f1e984ab304b6af918be44246d52346734066b06443f7c249d3": "a1f1c523b126353f0d186dff0602f91651b05d65118006ed48958ae4f275e9e1",
   "4eb3be32b031e9f338aa94c8484ce8b0f30a7ae1216d05174699f16d804d1efb": "4eb3be32b031e9f338aa94c8484ce8b0f30a7ae1216d05174699f16d804d1efb",
   "5356b5b05fd93d06419cd842c4946e0df9d57ec816916109af5c724cadf25b78": "b31c469e0fc129765fa91ce541cc1639661aa9bcb1ee5b885b8ffc33b6cc21c8",
-  "585bf93d44ac6eaddeb96f0a2d14354df5fcf3359ef0eed1ec7b30bbad3fa2e3": "585bf93d44ac6eaddeb96f0a2d14354df5fcf3359ef0eed1ec7b30bbad3fa2e3",
   "6a83d84f3e80ce4ffeb7d4cbca4564aaf3eb54cca18954113b38c6a7dcb845c8": "48b0b695ec200a48f3f58bd035c6cc279e0749d9c2f324fc2302ed85e2d92976",
   "6e96e499ea9b859ea726327d4f82fb1739cb116ce4e9d3541d1ba67506efb4b4": "e931b03cbb89e98cb913ee86d05a72cb32df638e46c5de17cdb485ab7e69cb2e",
   "8600a99819ce583a719ebfb457de8cac40b4d0bd1ebe557ceb13dff5961aee40": "bb49b7da7edb78202a64f1f9ab049412a10f2a9f73eb4eef66608e81b011f263",
@@ -25,6 +24,7 @@
   "eb18d30d0a7de3a95c7b6994b65a12a057ffbf42866add6f128873de8b7aa870": "151bedf7db2629c33283bfc66fd4c567a1f45492d8bf661758745a4f9928e1de",
   "eca21baad38229e471a44cb2479d392ffcf745fb812e8a41668f336139fa1acd": "62497918eae947b8d4327bf8e0771318118d581c59c2c0574208345ed7cc6518",
   "ed89ed270cf840965565d42eb61220b07399ff147e4f1de9ffcb7cbfd5ae86cf": "32fa6658867f6b8daceba8a01d76d63ed42c43bf232dc3a40c5e61841345756f",
+  "f8a1a48e7c1e16b5c1a6b8ca3390bdbef997dc207064659ce2f9e89d035e3f92": "f8a1a48e7c1e16b5c1a6b8ca3390bdbef997dc207064659ce2f9e89d035e3f92",
   "fae45ab254176070d2a94db8bea65d0049a0dd5f9469a5fabd4b805dbc6c5c41": "e2eec20839477a4b808710adb1994728a88002c0221ca816de8243a3f9e89626"
  },
  "composition_note": "a target and its drafter are two artifacts paired by the model entry's artifact and drafter keys; no llmp-composition document is written for them",
@@ -63,7 +63,6 @@
   "4ddb360c9ce08f1e984ab304b6af918be44246d52346734066b06443f7c249d3": "gemma26",
   "4eb3be32b031e9f338aa94c8484ce8b0f30a7ae1216d05174699f16d804d1efb": "ornith-1.5-35b-a3b-q4_k_m",
   "5356b5b05fd93d06419cd842c4946e0df9d57ec816916109af5c724cadf25b78": "qwen38-gguf",
-  "585bf93d44ac6eaddeb96f0a2d14354df5fcf3359ef0eed1ec7b30bbad3fa2e3": "gemma3-vision",
   "6a83d84f3e80ce4ffeb7d4cbca4564aaf3eb54cca18954113b38c6a7dcb845c8": "llama32-1b-q4_k_m",
   "6e96e499ea9b859ea726327d4f82fb1739cb116ce4e9d3541d1ba67506efb4b4": "qwen2-exl3-4.0",
   "8600a99819ce583a719ebfb457de8cac40b4d0bd1ebe557ceb13dff5961aee40": "qwen38-modelopt-mtp",
@@ -79,6 +78,7 @@
   "eb18d30d0a7de3a95c7b6994b65a12a057ffbf42866add6f128873de8b7aa870": "gemma2",
   "eca21baad38229e471a44cb2479d392ffcf745fb812e8a41668f336139fa1acd": "qwen-image",
   "ed89ed270cf840965565d42eb61220b07399ff147e4f1de9ffcb7cbfd5ae86cf": "qwen-image-text-encoder",
+  "f8a1a48e7c1e16b5c1a6b8ca3390bdbef997dc207064659ce2f9e89d035e3f92": "gemma3-vision",
   "fae45ab254176070d2a94db8bea65d0049a0dd5f9469a5fabd4b805dbc6c5c41": "llama32-1b-q8_0"
  },
  "note": "v0 artifact ID -> current v1 ID. Original imports used staged, manifest-verified sources with importer build unknown (Spark tree without .git). The image transformer/VAE and composition were re-imported on 2026-10-22 for U8 stored geometry bindings; explicit validated reuse retained the unchanged text encoder."

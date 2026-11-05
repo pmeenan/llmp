@@ -12,8 +12,9 @@
 //   normalizes each channel,
 //   (x - mean) / std, in F32 on the device (the reference's arithmetic,
 //   correctly rounded either side). Its parameters also carry the host's
-//   resize (filter, pad, pad color), which the serving adapter reads from
-//   the stored spec.
+//   resize (filter, pad, pad color) and the text that wraps an image's
+//   rows in a prompt (media_begin, media_end), which the serving adapter
+//   reads from the stored spec (runtime/engine_vision.h).
 // - embedding.position: a learned table added to the rows (a ViT's
 //   absolute position embedding), F32 [channels, positions], one row a
 //   position in raster order; the rows must be the table's positions.
@@ -76,6 +77,17 @@ constexpr std::array kInputParams{
     Byte("pad_r"),
     Byte("pad_g"),
     Byte("pad_b"),
+    // The text a prompt places before and after an image's rows (the
+    // reference processor's; each one of the language model's control
+    // tokens), as UTF-8 bytes: data for serving's chat rendering, no
+    // device work.
+    ParamSpec{.name = "media_begin",
+              .type = ParamType::kInts,
+              .required = false,
+              .least = 1,
+              .most = 255},
+    ParamSpec{
+        .name = "media_end", .type = ParamType::kInts, .required = false, .least = 1, .most = 255},
 };
 constexpr std::array<std::string_view, 3> kMean{"mean_r", "mean_g", "mean_b"};
 constexpr std::array<std::string_view, 3> kStd{"std_r", "std_g", "std_b"};

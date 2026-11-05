@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "spec/expr.h"
 #include "spec/stage_recipe.h"
@@ -83,6 +84,14 @@ constexpr auto kThree = I(3);
 constexpr auto kOne = I(1);
 
 // ------------------------------------------------------------ the input
+// The text around an image's rows in a prompt, llama.cpp mtmd's
+// (tools/mtmd/mtmd.cpp, PROJECTOR_TYPE_GEMMA3): <start_of_image> (the
+// image's rows) <end_of_image>, as UTF-8 bytes (a spec string is a name).
+std::vector<std::int64_t> Utf8(std::string_view text) {
+  return std::vector<std::int64_t>(text.begin(), text.end());
+}
+const RecipeValue kBeginText{.literal = Utf8("<start_of_image>")};
+const RecipeValue kEndText{.literal = Utf8("<end_of_image>")};
 const std::array kInputP{P("width", kImageSize),
                          P("height", kImageSize),
                          P("mean_r", ex::At(kMean, 0)),
@@ -95,7 +104,9 @@ const std::array kInputP{P("width", kImageSize),
                          P("pad", S("ceil")),
                          P("pad_r", I(0)),
                          P("pad_g", I(0)),
-                         P("pad_b", I(0))};
+                         P("pad_b", I(0)),
+                         P("media_begin", kBeginText),
+                         P("media_end", kEndText)};
 const RecipeNode kInput{
     .name = "input", .component_kind = "image.input", .params = kInputP, .input = Input()};
 const std::array kPatchP{P("in_channels", kThree), P("out_channels", kWidth), P("kernel", kPatch),

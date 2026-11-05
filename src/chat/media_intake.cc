@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <expected>
 #include <format>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -62,6 +63,22 @@ MediaIntakeBounds DeriveMediaIntakeBounds(std::uint64_t available_memory_bytes,
     bounds.max_video_frames = 0;
   }
 
+  return bounds;
+}
+
+MediaIntakeBounds DeriveFixedImageIntakeBounds(std::uint64_t available_memory_bytes,
+                                               std::uint32_t context_tokens,
+                                               std::uint32_t rows_per_image,
+                                               std::uint32_t used_prompt_tokens) {
+  MediaIntakeBounds bounds =
+      DeriveMediaIntakeBounds(available_memory_bytes, context_tokens, used_prompt_tokens);
+  bounds.image_tokens = std::max<std::uint32_t>(rows_per_image, 1);
+  // Pixels: no header bound here; the decode's planned peak against the
+  // request memory is the bound (a memory refusal, not a bad image).
+  bounds.max_image_pixels = std::numeric_limits<std::uint64_t>::max();
+  // Its encoded bytes: within the memory that holds them (decoded, an
+  // image is far larger), with no fixed cap.
+  bounds.max_image_bytes = std::max<std::uint64_t>(available_memory_bytes / 8, 1ULL << 20);
   return bounds;
 }
 
@@ -168,7 +185,9 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
         const std::uint64_t patch = std::max<std::uint64_t>(1U, bounds.image_patch_merge);
         const std::uint64_t grid_w = (static_cast<std::uint64_t>(geom->width) + patch - 1) / patch;
         const std::uint64_t grid_h = (static_cast<std::uint64_t>(geom->height) + patch - 1) / patch;
-        const std::uint64_t est_tokens64 = std::max<std::uint64_t>(1ULL, grid_w * grid_h);
+        const std::uint64_t est_tokens64 = bounds.image_tokens != 0
+                                               ? std::uint64_t{bounds.image_tokens}
+                                               : std::max<std::uint64_t>(1ULL, grid_w * grid_h);
         const std::uint64_t part_tokens64 =
             std::max<std::uint64_t>(est_tokens64, img->estimated_tokens);
         const auto est_tokens = static_cast<std::uint32_t>(

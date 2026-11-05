@@ -126,9 +126,10 @@ std::uint32_t Llm::PromptSession::PlanRows(std::uint32_t at, std::uint32_t end,
   std::uint32_t rows = PrefillRows(end - at, cap);
   // No chunk splits a bidirectional span: one starting after `at` that the
   // chunk would cut ends the chunk before it; one starting at `at` (or
-  // holding it) is taken whole when it fits the chunk bound and `end`
-  // (PrefillRows' tiling may round below it), else the chunk is left as it
-  // is and RunPrefill refuses it.
+  // holding it) is taken whole when it fits the chunk bound, raised to the
+  // model's media chunk for it (media_rows, D-129), and `end` (PrefillRows'
+  // tiling may round below it), else the chunk is left as it is and
+  // RunPrefill refuses it.
   for (const engine::RowSpan& s : media_spans_) {
     const std::uint64_t span_end = std::uint64_t{s.first} + s.rows;
     if (span_end <= at || s.first >= std::uint64_t{at} + rows ||
@@ -136,7 +137,7 @@ std::uint32_t Llm::PromptSession::PlanRows(std::uint32_t at, std::uint32_t end,
       continue;
     if (s.first > at)
       rows = s.first - at;
-    else if (span_end - at <= cap && span_end <= end)
+    else if (span_end - at <= std::max(cap, model_.media_rows()) && span_end <= end)
       rows = static_cast<std::uint32_t>(span_end - at);
   }
   return rows;

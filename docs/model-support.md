@@ -160,7 +160,7 @@ are recorded separately as they complete.
 | [Qwen3.8 Flash Next MLX 4-bit & Q4_1 MTP](#qwen38-flash-next-mlx-4-bit-and-selected-q41-mtp-drafter) | target, with MTP drafter | Served (M3.5, on the shared engine) | paged-correct; 32/32 Teacher32 argmax match with TensorFold (below) |
 | [Qwen-Image-2.1](#qwen-image-21) BF16 | composition of 3 components | Served (M3), one prompt a process | paged-correct |
 | [Gemma 2 2B](#gemma-2-2b) Q8_0 | target | Served (M3.5, bounded; on the shared engine since M3.6): context 8,192, one or two slots | not verified; bounded controls only (below) |
-| [Gemma 3 4B QAT](#gemma-3-4b-qat) Q4_0 | target | Served (M3.5, bounded; on the shared engine since M3.6): context 4,096 with one or two slots, or 8,448 with one | not verified; bounded controls only (below) |
+| [Gemma 3 4B QAT](#gemma-3-4b-qat) Q4_0 | target, with its SigLIP encoder for images | Served (M3.5, bounded; on the shared engine since M3.6; images since P3a-2): context 4,096 with one or two slots, or 8,448 with one | not verified; bounded controls only (below) |
 | [Gemma 4 26B-A4B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_M and [31B](#gemma-4-26b-a4b-and-31b) UD-Q4_K_XL | target, with its assistant as drafter | Served (M3.5, bounded; on the shared engine since M3.6, with the assistant): optimized recipe at context 8,192 and four slots; scalar route beyond | not verified; bounded controls only (below) |
 | [Gemma 4 assistants](#gemma-4-26b-a4b-and-31b) for 26B-A4B and 31B (Q8_0) | drafter | Served (M3.6, on the shared engine), with its target | not verified; the 31B screen's transactions byte-exact (below) |
 | [Llama 3.2 1B Instruct](#llama-32-1b-instruct) Q8_0 and Q4_K_M | target | Served (M3.5, on the shared engine) | paged-correct; decode faster than llama.cpp v0.6.0 (below) |
@@ -1294,6 +1294,18 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   memory/swap: not verified.
 - **Known divergences:** a short matched C2 cycle 1.49% above stock
   ([gemma3.md](gemma3.md)); no parity claim.
+- **Images (slice P3a-2, D-129):** with `encoder =` the SigLIP tower
+  (`mmproj-model-f16-4B.gguf`, SHA-256 `c5271cab…`, artifact `f8a1a48e…`)
+  the model takes chat images (PNG, JPEG; 256 rows an image; OpenAI and
+  Anthropic routes). Verified against llama.cpp mtmd v0.6.0: the tower's
+  rows (P3a) and a two-image prompt parsed by each route's parser,
+  rendered, fitted, encoded and injected by the serving code (its cohort
+  copy checked by exact self-consistency): tokens equal mtmd's, and
+  teacher-forced scores within the v2 bounds from mtmd's spread (mean
+  |Δnll| 0.122, 2 hard of 62); exact batching, follow-up reuse, swap,
+  cancellation and hang recovery; the OpenAI SDK unmodified
+  ([report](experiments/m35-p3a-vision/README.md#p3a-2-served-through-the-chat-route-d-129)).
+  Speed of image prompts: not measured.
 
 ## Gemma 4 26B-A4B and 31B
 

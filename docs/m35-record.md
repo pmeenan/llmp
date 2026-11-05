@@ -1781,6 +1781,27 @@ parses; a model naming one is refused until the adapter lands. After review: a P
 LLM runs an encoder: `ModelInfo::vision` stays false); WebP; Gemma 4 and
 Qwen3-VL towers. [Report](experiments/m35-p3a-vision/README.md).
 
+## P3a-2 (in progress): vision LLM served (D-129), Gemma 3 4B QAT images (2026-11-05)
+
+`VisionLlm` (`runtime/engine_vision.h`, `runtime/component_build_vision.cc`)
+serves an entry naming `encoder` as one model: the Llm (its one subclass)
+and the encoder as the composite runner's typed half on the same stream;
+paging, reclaim, swap and fences cover both halves. The LLM's layout
+chunk is raised to the encoder's rows an image, so a media prompt's chunk
+holds an image whole while other chunks keep `prefill_chunk`
+(`Llm::media_rows`). The chat routes (OpenAI, Anthropic) render an image as
+the encoder's wrap tokens (stored data: `image.input` `media_begin` /
+`media_end`; tower re-imported as `f8a1a48e…`) around its rows; images
+cost exactly their rows and are bounded by their decode's memory; they
+are encoded one invocation an image, beneath a running cohort's lease
+with its peers' state kept leased, and injected; follow-up turns reuse
+the image prefix; hung encodings go through the hang ladder. The two-image
+prompt, parsed by each route and fitted, encoded and injected by the
+serving code, matches mtmd's tokens and passes the P3a v2 bounds (mean
+|Δnll| 0.122, 2 hard of 62). After the review (not ready: B1, S1-S6, N1-N7)
+all items were addressed. **Open:** Gemma 4 26B/31B vision (part 3, not
+started); rows pass through the host. [Report](experiments/m35-p3a-vision/README.md#p3a-2-served-through-the-chat-route-d-129).
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

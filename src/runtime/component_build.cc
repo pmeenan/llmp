@@ -879,8 +879,13 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     const bool indexed_masks = *indexed && backend_capabilities.indexed_masks;
     // The actual stored/composed contracts and selected emission mode bound
     // every mask and index-score plane's signed int32 stride (RE-037).
+    // A vision LLM's media chunk (D-129): the layout holds its widest span.
+    const std::uint32_t wanted_chunk =
+        options.injected_prompts ? std::max(settings.prefill_chunk.value,
+                                            std::min(options.media_rows, settings.context.value))
+                                 : settings.prefill_chunk.value;
     auto prompt_bound = components::StagePrefillRows(hold->spec, 0, settings.context.value,
-                                                     settings.prefill_chunk.value, indexed_masks);
+                                                     wanted_chunk, indexed_masks);
     if (!prompt_bound) return Error(prompt_bound.error());
     const auto configured_chunk = *prompt_bound;
     // Execution semantics belong to the stored stage. Registry entries only

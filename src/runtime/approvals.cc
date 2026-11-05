@@ -894,7 +894,7 @@ constexpr std::array kEncoderApprovals{
              .sources = kGemma3VisionSources,
              .tensors = 439,
              .inventory = "3b77a8cd2336a8c1e2247bd1872f153ad916a5b9da8597ee762229b5ba741787",
-             .spec = "ca34fed0f0d9a87315ad38630026c4a3926ba39d532b80412fdb85c5f8f86f14",
+             .spec = "0990acbb150bbbabc3605cd2fc2c081ccd48a31b777895c102f30654d4f47d4c",
              .policy = ApprovedPolicy::kNone},
 };
 }  // namespace

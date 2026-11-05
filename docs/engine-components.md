@@ -3751,12 +3751,46 @@ configured spatial component, `import/image_pipeline.cc`
   (`transposed`: the mmproj stores it `[out, in]`). Its output is the
   image's 256 rows, which a prompt takes as injected rows
   (engine.md, "Injected rows").
-- **Not yet served.** The chat route does not run an encoder: a served LLM
-  takes no encoder stage, so `ModelInfo::vision` stays false and media is
-  refused before it reaches a model. The tower runs through the composite
-  runner's typed stages, and the rows are injected through
-  `Llm::Branch::BeginMediaPrompt` on an LLM set up for injected rows
-  (`ServingOptions::diagnostic_injected_prompts`, a test diagnostic).
+- **Served with its LLM (D-129, slice P3a-2).** A model entry naming
+  `encoder` is one served model, `VisionLlm` (`runtime/engine_vision.h`):
+  the Llm (its one subclass) set up for injected rows, and the encoder
+  stage as the composite runner's typed half (`BindPipelineTyped`, a
+  request edge; `runtime/component_build_vision.cc` admits the artifact
+  with `ReadEncoderAdmission` and compiles its stage alone) on the same
+  stream. Its encoder is built first: its first geometry's output gives
+  the rows an image (Gemma 3: 256 of 2,560), and the LLM's layout chunk is
+  raised to them (`ComponentBuildOptions::media_rows`), so a media
+  prompt's chunk holding an image is raised to the whole span
+  (`Llm::media_rows`, `PromptSession::PlanRows`) while every other chunk
+  keeps the configured `prefill_chunk`. `everything()`, `weights()`, the
+  reclaim candidates and the fences are both halves'; a request lease is
+  the LLM's, an encoding takes its own over the encoder's closure. The
+  text that wraps an image's rows in a prompt is stored data too:
+  `image.input`'s `media_begin` and `media_end` (UTF-8 bytes; mtmd's
+  `<start_of_image>` and `<end_of_image>` for the `gemma3` projector).
+  A chat image renders as mtmd's marker in its message's text, which the
+  template rendering (`chat::ChatTemplate::Render`) replaces with the
+  begin token, the image's rows (placeholders) and the end token, all
+  marked control tokens; `Llm::RenderChat` returns each image's first row
+  (`ChatRenderOptions::media`). A request's images are fitted on the host
+  (`service_detail::FitChatImages`, `VisionLlm::Fit`), encoded one
+  invocation an image before their first prompt unit
+  (`NodeBackend::EncodePendingMedia`; the serial path before its lease):
+  under a cohort's open lease the encoder runs beneath it, each stage
+  leased with the LLM's request closure kept (`StagedExecution::Run`'s
+  `keep`), a refusal for room clean. They are injected
+  (`Branch::BeginMediaPrompt`), keyed by a digest of the image's bytes,
+  the decoder and fit's version (`chat::kImagePixelsIdentity`), the
+  encoder's identity (artifact, input contract, output, wrap) and the
+  bidirectional flag (`MediaDigest`); branch choice compares those keys
+  (`KeyedPromptTokens`), so a follow-up turn reuses the image's prefix.
+  The rows reach the prompt through the host (the typed executor's
+  observed output, then the prompt's input staging), not a device port: a
+  port of the installed geometry would be replaced by the next encoding
+  before every chunk reading it has run. A target stage that reads its
+  history by token ID (`ModelRunner::ReadsHistory`) is refused at setup
+  (an image's rows have media keys there), and so is a vision LLM with a
+  drafter (a media prompt runs without one).
 
 ## Partitioning
 

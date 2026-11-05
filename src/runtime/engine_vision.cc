@@ -1,0 +1,482 @@
+// SPDX-FileCopyrightText: 2026 llmpalooza contributors
+// SPDX-License-Identifier: Apache-2.0
+#include "runtime/engine_vision.h"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <format>
+#include <utility>
+#include <variant>
+
+#include "runtime/vision_input.h"
+
+namespace llmp::runtime {
+namespace {
+
+std::unexpected<std::string> Error(std::string what) { return std::unexpected(std::move(what)); }
+
+// A typed candidate's ID: the staged executor's handle with this bit set
+// (the LLM's handles never carry it; one that would is not offered), as
+// the composite runner's (engine_pipeline.cc).
+constexpr std::uint64_t kTypedCandidate = std::uint64_t{1} << 63U;
+
+// image.input's text parameter (UTF-8 bytes, a spec string being a name).
+std::expected<std::string, std::string> Text(const spec::ComponentRef& c, std::string_view name) {
+  const spec::Param* p = c.Find(name);
+  const auto* bytes = p != nullptr ? std::get_if<std::vector<std::int64_t>>(&p->value) : nullptr;
+  if (bytes == nullptr || bytes->empty())
+    return Error(std::format("image.input states no {} (the text around an image's rows)", name));
+  std::string out;
+  for (const std::int64_t b : *bytes) {
+    if (b < 1 || b > 255) return Error(std::format("image.input's {} is not UTF-8 bytes", name));
+    out.push_back(static_cast<char>(static_cast<unsigned char>(b)));
+  }
+  return out;
+}
+
+}  // namespace
+
+std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& stage,
+                                                            std::string_view artifact,
+                                                            std::uint32_t rows,
+                                                            std::uint32_t width) {
+  auto input = VisionInputOf(stage);
+  if (!input) return Error(input.error());
+  const auto& first = stage.layers.front().components.front();
+  auto begin = Text(first, "media_begin");
+  if (!begin) return Error(begin.error());
+  auto end = Text(first, "media_end");
+  if (!end) return Error(end.error());
+  if (rows == 0 || width == 0) return Error("the encoder outputs no rows");
+  VisionContract out{
+      .input = *input, .begin = *begin, .end = *end, .rows = rows, .width = width, .identity = {}};
+  base::Sha256 identity;
+  identity.Update("llmp-vision-encoder-v1");
+  identity.Update(artifact);
+  const std::array<std::uint64_t, 8> fields{out.input.width,
+                                            out.input.height,
+                                            static_cast<std::uint64_t>(out.input.filter),
+                                            static_cast<std::uint64_t>(out.input.pad),
+                                            out.input.pad_color[0],
+                                            out.input.pad_color[1],
+                                            out.input.pad_color[2],
+                                            (std::uint64_t{rows} << 32U) | width};
+  identity.Update(std::as_bytes(std::span(fields)));
+  identity.Update(out.begin);
+  identity.Update(std::string_view("\0", 1));
+  identity.Update(out.end);
+  out.identity = identity.Finish();
+  return out;
+}
+
+base::Sha256Digest MediaDigest(const VisionContract& contract, std::span<const std::uint8_t> bytes,
+                               bool bidirectional) {
+  // The image's bytes (their own digest first, so the key never holds
+  // them), the encoder's identity (its artifact, input contract and
+  // output, which carry its preprocessing) and the mask the rows take.
+  const auto content = base::Sha256().Update(std::as_bytes(bytes)).Finish();
+  base::Sha256 key;
+  key.Update("llmp-media-image-v2");
+  key.Update(chat::kImagePixelsIdentity);
+  key.Update(std::as_bytes(std::span(contract.identity)));
+  key.Update(std::as_bytes(std::span(content)));
+  const std::uint8_t mask = bidirectional ? 1 : 0;
+  key.Update(std::as_bytes(std::span(&mask, 1)));
+  return key.Finish();
+}
+
+// ------------------------------------------------------------ the adapter
+
+VisionLlm::VisionLlm(engine::PagedNode& node, const config::ModelEntry& entry,
+                     const ModelSettings& settings, const config::RuntimeRoles& roles, int index,
+                     LlmBuild build, StartupReaderLoan reader, VisionEncoderBuild encoder,
+                     std::shared_ptr<std::uint32_t> media_rows)
+    : Llm(node, entry, settings, roles, index, std::move(build), std::move(reader)),
+      node_(node),
+      index_(index),
+      build_(std::move(encoder)),
+      media_rows_(std::move(media_rows)) {}
+
+VisionLlm::~VisionLlm() = default;
+
+Status VisionLlm::Setup() {
+  if (!build_ || !media_rows_) return Error(std::format("model {}: no encoder build", name()));
+  if (typed_) return Error(std::format("model {}: its encoder is set up already", name()));
+  // The encoder first: its first geometry's output is its rows an image,
+  // which the LLM's media chunk holds (the build reads media_rows_).
+  auto parts = build_();
+  if (!parts) return Error(std::format("model {}'s encoder: {}", name(), parts.error()));
+  auto& typed = parts->typed;
+  if (!typed.batch_layout || !typed.batch_request || !typed.batch_geometry)
+    return Error(std::format("model {}'s encoder has no batch geometry", name()));
+  for (const auto& source : typed.weights)
+    if (!source.weights)
+      return Error(std::format("model {}'s encoder weights are missing", name()));
+  *media_rows_ = parts->contract.rows;
+  if (auto set = Llm::Setup(); !set) return set;
+  // A media prompt runs on a target without drafters (its drafters read the
+  // placeholder tokens): a vision LLM with one is refused rather than
+  // served without its images' rows.
+  if (drafted())
+    return Error(std::format(
+        "model {}: a vision LLM's media prompts run without a drafter (drafter = ...)", name()));
+  // A target stage that reads its history by token ID (side rows, a
+  // row-read table: ModelRunner::ReadsHistory) would read an image row's
+  // media key (a negative ID, Llm::MediaKey) in its decode steps: refused
+  // until such stages map media keys.
+  if (runner().ReadsHistory(0))
+    return Error(std::format(
+        "model {}: its target reads its history by token ID, which an image's rows do not have",
+        name()));
+  // Its rows are the LLM's injected rows: one an embedding row wide.
+  const std::uint64_t row = runner().embeds_row_bytes();
+  if (row == 0 || row != std::uint64_t{parts->contract.width} * sizeof(float))
+    return Error(std::format(
+        "model {}: its encoder's rows are {} values wide, its injected rows {} bytes (0: the LLM "
+        "was not set up for injected rows)",
+        name(), parts->contract.width, row));
+  if (media_rows() < parts->contract.rows)
+    return Error(std::format("model {}: its media chunk holds {} rows, an image takes {}", name(),
+                             media_rows(), parts->contract.rows));
+  contract_ = std::move(parts->contract);
+  layout_ = std::move(typed.batch_layout);
+  request_ = std::move(typed.batch_request);
+  geometry_ = std::move(typed.batch_geometry);
+  auto owner = engine::StagedExecution::Create(node_, index_);
+  if (!owner) return Error(owner.error());
+  typed_ = std::move(*owner);
+  typed_->SetPlanReportSink(plan_report_sink_);
+  typed.log = log_;
+  if (auto set = typed_->Setup(static_cast<engine::StagedExecutionParts&&>(typed)); !set)
+    return Error(std::format("model {}'s encoder: {}", name(), set.error()));
+  return {};
+}
+
+Status VisionLlm::Register() {
+  if (!typed_) return Error("a vision LLM before its setup");
+  if (auto r = Llm::Register(); !r) return r;
+  return typed_->Register();
+}
+
+Status VisionLlm::Bind() {
+  if (!typed_) return Error("a vision LLM before its setup");
+  if (auto r = Llm::Bind(); !r) return r;
+  if (auto r = typed_->Bind(); !r) return r;
+  return RefreshTypedClosure();
+}
+
+void VisionLlm::set_log(std::function<void(std::string_view)> log) {
+  log_ = log;
+  if (typed_) typed_->SetLog(log_);
+  Llm::set_log(std::move(log));
+}
+
+// The typed half's extents, each with its own bytes (so a union with the
+// LLM's closure counts an extent both hold once).
+Status VisionLlm::RefreshTypedClosure() {
+  const auto refresh = [&]() -> Status {
+    const auto& closure = typed_->everything();
+    std::vector<TypedExtent> extents;
+    extents.reserve(closure.extents.size());
+    for (const auto& [extent, generation] : closure.extents) {
+      const std::array one{extent};
+      auto own = node_.catalog().ClosureOfExtents(one);
+      if (!own) return Error("the encoder's closure is incomplete");
+      extents.push_back(
+          {.extent = extent, .generation = generation, .bytes = std::move(own->bytes_by_domain)});
+    }
+    typed_extents_ = std::move(extents);
+    merged_stale_ = true;
+    return {};
+  };
+  if (node_.budget().value() != 0) return node_.Call(refresh, "binding the encoder's closure");
+  return refresh();
+}
+
+const catalog::Closure& VisionLlm::everything() const {
+  const auto& llm = Llm::everything();
+  // Made again only when the LLM's closure changed (its state grew or
+  // shrank) or the encoder's did: a reference a caller holds stays valid
+  // across calls between those changes.
+  if (!merged_stale_ && merged_from_ == llm.extents) return everything_;
+  catalog::Closure out;
+  out.bytes_by_domain = llm.bytes_by_domain;
+  out.extents.reserve(llm.extents.size() + typed_extents_.size());
+  std::size_t i = 0;
+  for (const auto& typed : typed_extents_) {
+    while (i < llm.extents.size() && llm.extents[i].first < typed.extent)
+      out.extents.push_back(llm.extents[i++]);
+    if (i < llm.extents.size() && llm.extents[i].first == typed.extent) {
+      out.extents.push_back(llm.extents[i++]);  // counted in the LLM's bytes
+      continue;
+    }
+    out.extents.emplace_back(typed.extent, typed.generation);
+    for (const auto& [domain, bytes] : typed.bytes) {
+      auto& total = out.bytes_by_domain[domain];
+      total = total.Plus(bytes).value_or(total);
+    }
+  }
+  while (i < llm.extents.size()) out.extents.push_back(llm.extents[i++]);
+  everything_ = std::move(out);
+  merged_from_ = llm.extents;
+  merged_stale_ = false;
+  return everything_;
+}
+
+std::uint64_t VisionLlm::activations_needed() const {
+  return std::max(Llm::activations_needed(), typed_ ? typed_->activations_needed() : 0);
+}
+std::uint64_t VisionLlm::pool_needed() const {
+  return std::max(Llm::pool_needed(), typed_ ? typed_->pool_needed() : 0);
+}
+// Each half stages through its own pinned buffers and holds its own plans
+// and construction metadata: both at once.
+std::uint64_t VisionLlm::host_input_bytes() const {
+  return Llm::host_input_bytes() + (typed_ ? typed_->host_input_bytes() : 0);
+}
+std::uint64_t VisionLlm::plan_floor_bytes() const {
+  return Llm::plan_floor_bytes() + (typed_ ? typed_->plan_floor_bytes() : 0);
+}
+std::uint64_t VisionLlm::startup_host_bytes() const {
+  return Llm::startup_host_bytes() + (typed_ ? typed_->startup_host_bytes() : 0);
+}
+std::string VisionLlm::plan_report() const {
+  std::string out = Llm::plan_report();
+  if (typed_) {
+    const auto typed = typed_->plan_report();
+    if (!out.empty() && !typed.empty()) out += "; ";
+    out += typed;
+  }
+  return out;
+}
+void VisionLlm::set_plan_report_sink(kernels::PlanRecordSink sink) {
+  plan_report_sink_ = sink;
+  if (typed_) typed_->SetPlanReportSink(plan_report_sink_);
+  Llm::set_plan_report_sink(std::move(sink));
+}
+void VisionLlm::ReportPlans(const kernels::PlanRecordSink& sink) const {
+  Llm::ReportPlans(sink);
+  if (typed_) typed_->ReportPlans(sink);
+}
+
+void VisionLlm::ReclaimCandidates(std::uint32_t owner, bool running,
+                                  std::vector<memory::ReclaimCandidate>& out) {
+  const auto first = out.size();
+  Llm::ReclaimCandidates(owner, running, out);
+  // An LLM handle that would collide with the typed bit is not offered.
+  std::size_t kept = first;
+  for (std::size_t i = first; i < out.size(); ++i)
+    if ((out[i].id & kTypedCandidate) == 0) out[kept++] = out[i];
+  out.resize(kept);
+  if (typed_) {
+    std::vector<memory::ReclaimCandidate> typed;
+    typed_->ReclaimCandidates(owner, running, typed);
+    for (auto& candidate : typed) {
+      if ((candidate.id & kTypedCandidate) != 0) continue;
+      candidate.id |= kTypedCandidate;
+      out.push_back(candidate);
+    }
+  }
+}
+
+std::uint64_t VisionLlm::Reclaim(memory::ReclaimKind kind, std::uint64_t id) {
+  if ((id & kTypedCandidate) != 0) return typed_ ? typed_->Reclaim(kind, id & ~kTypedCandidate) : 0;
+  return Llm::Reclaim(kind, id);
+}
+
+std::vector<catalog::ExtentId> VisionLlm::weights() const {
+  auto out = Llm::weights();
+  if (typed_) {
+    const auto typed = typed_->weights();
+    out.insert(out.end(), typed.begin(), typed.end());
+  }
+  std::ranges::sort(out);
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  return out;
+}
+std::uint64_t VisionLlm::weight_read_bytes() const {
+  return Llm::weight_read_bytes() + (typed_ ? typed_->weight_read_bytes() : 0);
+}
+Status VisionLlm::AfterLoad() {
+  if (auto r = Llm::AfterLoad(); !r) return r;
+  return typed_ ? typed_->AfterLoad() : Status{};
+}
+Status VisionLlm::CheckPlaces() {
+  if (auto r = Llm::CheckPlaces(); !r) return r;
+  return typed_ ? typed_->CheckPlaces() : Error("a vision LLM before its setup");
+}
+void VisionLlm::DropPlans() {
+  Llm::DropPlans();
+  if (typed_) typed_->DropPlans();
+}
+// After the stream's fence (which both halves acknowledged as roots of it):
+// the LLM recovered as an LLM is, the encoder's plans dropped.
+Status VisionLlm::RecoverInPlace() {
+  if (auto r = Llm::RecoverInPlace(); !r) return r;
+  if (typed_) typed_->DropPlans();
+  return {};
+}
+std::string VisionLlm::extra() const {
+  auto llm = Llm::extra();
+  // The LLM's object with the encoder's counts beside it.
+  const auto typed = std::format(
+      R"("vision":{{"images":{},"invocations":{},"under_cohort_lease":{},"rows_per_image":{},"typed":{}}})",
+      images_, batches_, under_lease_, contract_.rows,
+      typed_ ? typed_->extra() : std::string("{}"));
+  if (llm.size() >= 2 && llm.back() == '}')
+    return llm.substr(0, llm.size() - 1) + (llm.size() > 2 ? "," : "") + typed + "}";
+  return "{" + typed + "}";
+}
+
+std::expected<VisionImage, std::string> VisionLlm::Fit(
+    std::span<const std::uint8_t> bytes, const chat::ImageDecodeBounds& bounds) const {
+  if (contract_.rows == 0) return Error("a vision LLM before its setup");
+  auto decoded = chat::DecodeImage(bytes, bounds);
+  if (!decoded) return Error(decoded.error());
+  auto planes = chat::PreprocessImage(*decoded, contract_.input);
+  if (!planes) return Error(planes.error());
+  const std::uint64_t pixels = std::uint64_t{contract_.input.width} * contract_.input.height;
+  if (pixels > UINT32_MAX || planes->size() != pixels * 3)
+    return Error("a fitted image differs from the encoder's input");
+  return VisionImage{.planes = std::move(*planes),
+                     .pixels = static_cast<std::uint32_t>(pixels),
+                     .digest = MediaDigest(contract_, bytes, true)};
+}
+
+// One image an invocation: the encoder's geometry stays its first one (one
+// owner of an image's pixels) for a fixed-size input, so an encoding under
+// a cohort's lease replaces only the request's content, never the geometry
+// (which would allocate and register beneath the lease).
+std::size_t VisionLlm::encode_capacity() const { return 1; }
+
+std::vector<catalog::ExtentId> VisionLlm::encoder_weights() const {
+  return typed_ ? typed_->weights() : std::vector<catalog::ExtentId>{};
+}
+
+std::uint64_t VisionLlm::encoder_bytes() const {
+  return typed_ ? typed_->weight_read_bytes() + typed_->activations_needed() : 0;
+}
+
+// The image's typed request: the installed graphs when its layout is
+// theirs (only the request replaced), new graphs otherwise (only without a
+// lease on the stream). At a completed boundary of the typed executor.
+Status VisionLlm::InstallBatch(std::span<const PipelineOwner> owners) {
+  const bool leased = node_.InRequest(paged().stream());
+  const auto layout = layout_(owners);
+  if (const auto installed = typed_->request_layout(); installed && *installed == layout) {
+    auto request = request_(owners, results_);
+    if (!request) return Error(request.error());
+    return typed_->ReplaceRequest(std::move(*request), leased);
+  }
+  if (leased)
+    return Error(
+        "the image's encoder geometry differs from the installed one under a cohort's "
+        "lease");
+  auto geometry = geometry_(owners, results_);
+  if (!geometry) return Error(geometry.error());
+  if (auto replaced = typed_->ReplaceGeometry(std::move(*geometry)); !replaced) return replaced;
+  return RefreshTypedClosure();
+}
+
+std::expected<std::vector<std::vector<float>>, std::string> VisionLlm::Encode(
+    std::span<const VisionImage* const> images, const std::function<bool()>& go_on) {
+  capacity_refused_ = false;
+  if (!typed_) return Error("a vision LLM before its setup");
+  // Under the LLM's request (a cohort's lease on the stream), the encoder
+  // runs beneath it: each stage's lease is its own closure with the LLM's
+  // request closure kept (StagedExecution::Run's `keep`), so a peer's state
+  // and the LLM's weights stay protected; a refusal for room leaves that
+  // lease as it was.
+  std::vector<catalog::ExtentId> keep;
+  if (node_.InRequest(paged().stream()))
+    for (const auto& [extent, generation] : Llm::request_closure().extents) keep.push_back(extent);
+  std::vector<std::vector<float>> out;
+  out.reserve(images.size());
+  for (const VisionImage* image : images) {
+    if (go_on && !go_on()) return Error("cancelled");
+    if (image == nullptr || image->pixels == 0 ||
+        image->planes.size() != std::size_t{image->pixels} * 3)
+      return Error("an image to encode is not fitted");
+    const std::array owners{
+        PipelineOwner{.rows = image->pixels, .staged = std::as_bytes(std::span(image->planes))}};
+    if (auto installed = InstallBatch(owners); !installed) return Error(installed.error());
+    results_->assign(1, {});
+    std::string digest;
+    if (auto ran = typed_->Run(digest, go_on, keep); !ran) {
+      capacity_refused_ = typed_->capacity_refused();
+      return Error(ran.error());
+    }
+    std::vector<PipelineOutput> outputs = std::move(*results_);
+    results_->clear();
+    if (outputs.size() != 1) return Error("the encoder returned another batch");
+    auto& output = outputs.front();
+    // WHCN [w, h, width, 1] (row t = x + w y, value c at t + rows c) to
+    // the prompt's rows, row-major [rows, width].
+    const std::uint64_t rows = output.shape.width * output.shape.height;
+    const std::uint64_t width = output.shape.channels;
+    if (rows != contract_.rows || width != contract_.width || output.shape.images != 1 ||
+        output.values.size() != rows * width)
+      return Error(std::format("the encoder's output [{}, {}, {}, {}] is not its contract's",
+                               output.shape.width, output.shape.height, output.shape.channels,
+                               output.shape.images));
+    std::vector<float> row_major(output.values.size());
+    for (std::uint64_t r = 0; r < rows; ++r)
+      for (std::uint64_t c = 0; c < width; ++c)
+        row_major[r * width + c] = output.values[r + rows * c];
+    out.push_back(std::move(row_major));
+    ++batches_;
+    ++images_;
+    if (!keep.empty()) ++under_lease_;
+  }
+  return out;
+}
+
+// ------------------------------------------------------------ Llm's part
+
+std::uint32_t Llm::media_rows() const {
+  if (!runner_ || runner_->embeds_row_bytes() == 0) return 0;
+  auto rows = runner_->slots().layout(0).max_rows;
+  if (caps_.max_segment_rows != 0) rows = std::min(rows, caps_.max_segment_rows);
+  if (caps_.max_step_rows != 0) rows = std::min(rows, caps_.max_step_rows);
+  return std::max(rows, max_rows_);
+}
+
+Status Llm::PrepareMediaPrompt(std::span<const std::int32_t> tokens,
+                               std::span<const PromptMedia> media, std::uint32_t stable_boundary,
+                               std::vector<float>& last, std::uint32_t& reused,
+                               const PrefillGoOn& go_on, PrefillRun* run,
+                               std::uint32_t prefix_boundary, std::string_view caller_scope) {
+  Branch& branch = default_branch_;
+  CheckIdleGeneration(branch);
+  branch.capacity_refused_ = false;
+  auto opened =
+      branch.BeginMediaPrompt(tokens, media, stable_boundary, false, prefix_boundary, caller_scope);
+  if (!opened) return std::unexpected(opened.error());
+  auto& session = **opened;
+  std::size_t reclaimed = 0;
+  // As PreparePrompt's loop: the same unit again once capacity was freed.
+  while (!session.done()) {
+    auto advanced = session.Advance(go_on, true);
+    if (advanced) {
+      reclaimed = 0;
+      continue;
+    }
+    if (session.refused()) {
+      if (reclaimed < kMaxBranches && ReclaimFor(branch)) {
+        ++reclaimed;
+        continue;
+      }
+      branch.capacity_refused_ = true;
+      [[maybe_unused]] const auto failed = session.Fail(std::move(advanced.error()));
+    }
+    break;
+  }
+  auto result = session.Finish();
+  last = std::move(session.last_);
+  reused = session.reused();
+  if (run != nullptr) *run = session.run();
+  return result;
+}
+
+}  // namespace llmp::runtime

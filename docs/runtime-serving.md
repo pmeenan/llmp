@@ -244,15 +244,25 @@ The widening preserves `schema_version = 2` and the HTTP API version (D-062).
 
 A model entry with an `artifact` may name `encoder`, its vision encoder's
 component artifact (D-129): the GGUF mmproj imported by the `clip` mapping
-(`llmp import <mmproj.gguf> --store ...`). Such a model is served as one:
-the Llm and its encoder stage on one stream. **Not served yet:** a model
-naming an encoder refuses to start ("a vision encoder ... is not served
-yet"), and every chat request with images is refused before it reaches a
-model (`ModelInfo::vision` false), until the adapter lands. When it does,
-a request's images are decoded (PNG and JPEG; WebP refused) after their
-header-only bounds, fitted to the encoder's `image.input` geometry, encoded
-as one typed batch, and injected; a media prompt's chunk is raised to hold
-its widest image span.
+(`llmp import <mmproj.gguf> --store ...`). Such a model is served as one
+(`VisionLlm`, slice P3a-2): the Llm and its encoder stage on one stream,
+paged, reclaimed, fenced and swapped together, and `/v1/models` lists it
+as taking images (`ModelInfo::vision`). A request's images (OpenAI
+`image_url` data URLs, Anthropic `image` base64 sources; PNG and JPEG,
+WebP refused) are validated from their headers before the conversation
+renders: each costs exactly the encoder's rows (counted as prompt tokens),
+and its pixels are bounded only by the request memory its decode needs.
+Each renders as the encoder's wrap tokens around its rows, is decoded and
+fitted to the encoder's `image.input` geometry and encoded (one invocation
+an image, beneath a running cohort's lease with its peers' state kept
+leased) before its first prompt unit, and injected. A media prompt's chunk
+is raised to hold an image's rows whole; other chunks keep
+`prefill_chunk`. A follow-up turn reuses the turn that showed the image
+(the history keys an image's rows by its digest). Audio and video parts
+are refused (`400`) on a vision model; a vision model with a `drafter`, or
+whose target reads its history by token ID, refuses to start. Served:
+Gemma 3 4B QAT with its SigLIP tower
+([P3a](experiments/m35-p3a-vision/README.md)).
 
 ## Model settings
 

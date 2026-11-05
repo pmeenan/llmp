@@ -715,6 +715,72 @@ TEST(StructuredContent, ToolArgumentsAndIdsSurviveSourceDestruction) {
   EXPECT_EQ(rendered->text, "call-7:Paris:call-7:sunny");
 }
 
+// D-129: a vision model's images render as their wrap tokens around their
+// rows (each row the placeholder begin token), every one a marked special;
+// the template's own specials and boundaries move past them.
+TEST(StructuredContent, VisionImagesRenderAsTheirRowsBetweenWrapTokens) {
+  chat::Conversation c;
+  c.messages.push_back(
+      {.role = chat::Role::kUser,
+       .content = std::vector<chat::MessagePart>{
+           chat::TextPart{"a\n"}, chat::ImagePart{"image/png", "data:,never-decoded"},
+           chat::TextPart{"\nb"}, chat::ImagePart{"image/jpeg", "data:,never-decoded"},
+           chat::TextPart{"c"}}});
+  const chat::Conversation::MediaRender media{.begin = "<si>", .end = "<ei>", .rows = {2, 3}};
+  c.media = &media;
+  auto interpreter = chat::ChatTemplate::ForText(
+      "<s>{{ messages[0].content }}<e>",
+      {.bos = std::nullopt, .eos = std::nullopt, .control = {"<s>", "<e>"}});
+  ASSERT_TRUE(interpreter);
+  auto rendered = interpreter->Render(c);
+  ASSERT_TRUE(rendered) << rendered.error().ToString();
+  EXPECT_EQ(rendered->text, "<s>a\n<si><si><si><ei>\nb<si><si><si><si><ei>c<e>");
+  std::vector<std::string_view> specials;
+  for (const auto& s : rendered->specials)
+    specials.push_back(std::string_view(rendered->text).substr(s.offset, s.length));
+  EXPECT_EQ(specials, (std::vector<std::string_view>{"<s>", "<si>", "<si>", "<si>", "<ei>", "<si>",
+                                                     "<si>", "<si>", "<si>", "<ei>", "<e>"}));
+  // Each image's first row: the special after its begin token.
+  EXPECT_EQ(rendered->media, (std::vector<std::size_t>{2, 6}));
+  // A conversation whose own text holds the marker is refused, as is one
+  // with no vision rendering (no renderer for its images).
+  c.messages[0].content = std::vector<chat::MessagePart>{
+      chat::TextPart{std::string(chat::kMediaMarker)}, chat::ImagePart{"image/png", "data:,x"},
+      chat::ImagePart{"image/png", "data:,y"}};
+  EXPECT_FALSE(interpreter->Render(c));
+  c.media = nullptr;
+  EXPECT_FALSE(interpreter->Render(c));
+  // The marker in a system or an assistant message beside the images is
+  // refused too (never taken for an image's place).
+  c.media = &media;
+  auto all = chat::ChatTemplate::ForText("{% for m in messages %}{{ m.content }}|{% endfor %}",
+                                         {.bos = std::nullopt, .eos = std::nullopt, .control = {}});
+  ASSERT_TRUE(all);
+  c.messages = {
+      {.role = chat::Role::kSystem,
+       .content = chat::Content(std::string("see ") + std::string(chat::kMediaMarker))},
+      {.role = chat::Role::kUser,
+       .content = std::vector<chat::MessagePart>{chat::ImagePart{"image/png", "data:,x"},
+                                                 chat::ImagePart{"image/png", "data:,y"}}}};
+  EXPECT_FALSE(all->Render(c));
+  c.messages[0] = {
+      .role = chat::Role::kAssistant,
+      .content = chat::Content(std::string("quoting ") + std::string(chat::kMediaMarker))};
+  EXPECT_FALSE(all->Render(c));
+  // Without the extra marker the same conversation renders both images.
+  c.messages.erase(c.messages.begin());
+  auto rendered_all = all->Render(c);
+  ASSERT_TRUE(rendered_all) << rendered_all.error().ToString();
+  EXPECT_EQ(rendered_all->media.size(), 2U);
+  // Images only in user messages.
+  c.media = &media;
+  c.messages[0] = {
+      .role = chat::Role::kAssistant,
+      .content = std::vector<chat::MessagePart>{chat::ImagePart{"image/png", "data:,x"},
+                                                chat::ImagePart{"image/png", "data:,y"}}};
+  EXPECT_FALSE(interpreter->Render(c));
+}
+
 TEST(StructuredContent, UnsupportedPartsNeverBecomeSilentText) {
   chat::Conversation c;
   c.messages.push_back(

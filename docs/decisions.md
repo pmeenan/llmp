@@ -61,11 +61,13 @@ as a second model would swap between them on every image request; a
 composition file per LLM and encoder pair would duplicate what the
 drafter binding already expresses.
 
-**Status.** The key parses and is documented; a model that names one is
-refused at startup until the adapter lands (it needs the composite
-runner's typed half inside the LLM adapter, P1's files), so no model is
-served without its encoder. Configuration surface: a minor version bump
-(D-062) when it is served.
+**Status.** Served (slice P3a-2, 2026-11-04): `VisionLlm`
+(`runtime/engine_vision.h`), the Llm's one subclass, with the composite
+runner's typed half as its encoder. The text around an image's rows is
+the encoder stage's stored data (`image.input`'s `media_begin` and
+`media_end`), so the encoder artifact was re-imported. A vision model
+that also names a drafter is refused at startup (media prompts run
+without one). Configuration surface: a minor version bump (D-062).
 
 ---
 

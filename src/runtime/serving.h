@@ -474,6 +474,9 @@ struct ChatRenderOptions {
   // the model may open it itself (its tool format's reasoning_begin).
   bool* may_reason = nullptr;
   std::uint32_t* prefix_boundary = nullptr;
+  // A vision model's images (Conversation::media): each image's first row
+  // in the rendered tokens, in conversation order.
+  std::vector<std::uint32_t>* media = nullptr;
 };
 enum class ChatRenderFailure : std::uint8_t { kOther, kTooLong, kCancelled, kMemory };
 
@@ -497,7 +500,10 @@ struct RenderCharge {
 //   thread mutates branch, slot, or execution state.
 // - All branch, slot, checkpoint, prefix-table, and runner execution methods
 //   are owned exclusively by the serialized driver thread.
-class Llm final : public Served {
+//
+// One subclass only: D-129's vision LLM (runtime/engine_vision.h), the LLM
+// with its typed encoder stage on the same stream, served as this model.
+class Llm : public Served {
   friend struct LlmTestAccess;
 
  private:
@@ -861,7 +867,7 @@ class Llm final : public Served {
   Clock::duration retention() const { return retention_; }
   // Where it reports what the runtime's log should show (a turn
   // checkpoint not captured or not restored); unset, nothing is reported.
-  void set_log(std::function<void(std::string_view)> log) { log_ = std::move(log); }
+  virtual void set_log(std::function<void(std::string_view)> log) { log_ = std::move(log); }
   // A gate-only diagnostic (ServingOptions::diagnostic_skip_turn_checkpoints;
   // temporary): false skips each turn checkpoint's save after the branch
   // settled and its ranges were taken, where the M3 Gemma classes' save
@@ -971,6 +977,13 @@ class Llm final : public Served {
   // The prefill chunk's rows, and the configuration's prefill_chunk if set
   // (max_rows is at most it, capped by the model at its context).
   std::uint32_t max_rows() const { return max_rows_; }
+  // The widest bidirectional media span a media prompt's chunk takes whole
+  // (Branch::BeginMediaPrompt; D-129): the measured layout's chunk rows,
+  // at least max_rows(), when the model was set up for injected rows (its
+  // build raised the layout's rows to its encoder's widest image), else 0.
+  // A media prompt's chunk holding such a span is raised to it for that
+  // request; every other chunk keeps max_rows().
+  std::uint32_t media_rows() const;
   std::optional<std::uint32_t> configured_rows() const { return configured_rows_; }
   std::uint32_t context() const { return context_; }
   // What a conversation may use of the context: its speculative steps may
@@ -1096,6 +1109,14 @@ class Llm final : public Served {
                        const PrefillGoOn& go_on = {}, PrefillRun* run = nullptr, bool fresh = false,
                        bool resume = false, std::uint32_t prefix_boundary = 0,
                        std::string_view caller_scope = {});
+  // PreparePrompt on the default branch with injected media rows
+  // (Branch::BeginMediaPrompt; a vision LLM's serial request, D-129): its
+  // units run as PreparePrompt's do, a capacity refusal reclaiming first.
+  Status PrepareMediaPrompt(std::span<const std::int32_t> tokens,
+                            std::span<const PromptMedia> media, std::uint32_t stable_boundary,
+                            std::vector<float>& last, std::uint32_t& reused,
+                            const PrefillGoOn& go_on = {}, PrefillRun* run = nullptr,
+                            std::uint32_t prefix_boundary = 0, std::string_view caller_scope = {});
   // A prompt on one branch, advanced separately from peer decode steps.
   // NextUnit is host-only; Advance owns native work through its completed
   // boundary. Finish releases host ownership, not proof of GPU retirement.

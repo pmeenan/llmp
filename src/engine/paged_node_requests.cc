@@ -316,7 +316,8 @@ void PagedNode::Signal(std::uint64_t request) {
 }
 
 Status PagedNode::BeginRequest(std::uint32_t stream, const catalog::Closure& closure,
-                               std::string_view what) {
+                               std::string_view what, bool* over_budget) {
+  if (over_budget) *over_budget = false;
   if (supplemental_) return Error("an unretired supplemental operation blocks new requests");
   if (requests_.contains(stream)) {
     return Error(std::format("{}: a request is open on stream {} already", what, stream));
@@ -373,6 +374,10 @@ Status PagedNode::BeginRequest(std::uint32_t stream, const catalog::Closure& clo
       return Error(std::format("{}: no lease: nothing moved, so it was cancelled (a hang){}", what,
                                ended ? "" : ": " + ended.error()));
     }
+    // Its task refused it for room (WorkError::kOverBudget): a clean
+    // refusal, nothing leased.
+    if (over_budget)
+      *over_budget = open->done.error.load() == static_cast<int>(scheduler::WorkError::kOverBudget);
     return Error(std::format("{}: no lease{}", what, ended ? "" : ": " + ended.error()));
   }
   requests_.emplace(stream, std::move(open));

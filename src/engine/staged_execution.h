@@ -184,7 +184,10 @@ class StagedExecution final : public PagedModel {
 
   // Before the first launch or after completed Finish, without a request lease.
   // Content replacement preserves maps; geometry uses measured admission.
-  Status ReplaceRequest(StagedRequest request);
+  // With `under_caller_lease`, while another root of this stream (a vision
+  // LLM's cohort) holds the stream's request: the replacement changes no
+  // extent, allocation or device work, only the request's content.
+  Status ReplaceRequest(StagedRequest request, bool under_caller_lease = false);
   Status ReplaceGeometry(StagedGeometry geometry);
   // The installed geometry's request layout (none before Setup). A
   // recovery may install a replacement whose ReplaceGeometry was refused
@@ -195,13 +198,19 @@ class StagedExecution final : public PagedModel {
   // The whole sequence at once (a composite pipeline's typed stages, whose
   // first output is no separate endpoint), from an idle initial or
   // completed request.
-  Status Run(std::string& sha, std::function<bool()> should_continue = {});
+  // Under a request its caller holds on the stream, `keep` (that caller's
+  // extents) stays leased beside each stage's closure and after the call.
+  Status Run(std::string& sha, std::function<bool()> should_continue = {},
+             std::span<const catalog::ExtentId> keep = {});
   // An external port of the installed geometry as a writer borrows it
   // (engine::HiddenPort, model_runner.h): its device range and this model's
   // owner, whose pinned runtime memory holds it (resident, valid until the
   // next geometry replacement). Refused for any other port.
   std::expected<HiddenPort, std::string> ExternalPort(std::uint32_t port) const;
   Status Abandon();
+  // Whether the last Run under a caller's lease with `keep` was refused for
+  // room, cleanly (the caller's lease unchanged; the run may be tried again).
+  bool capacity_refused() const { return capacity_refused_; }
 
  private:
   StagedExecution(PagedNode& node, int owner);
@@ -216,10 +225,12 @@ class StagedExecution final : public PagedModel {
   struct State;
   std::shared_ptr<State> state_;
   std::vector<std::shared_ptr<State>> transitions_;
+  bool capacity_refused_ = false;
   Status PrepareState(State& state);
   Status BindState(State& state);
   Status RunThrough(std::size_t end, std::string& sha,
-                    const std::function<bool()>& should_continue = {});
+                    const std::function<bool()>& should_continue = {},
+                    std::span<const catalog::ExtentId> keep = {});
   // ReplaceGeometry's last part: `previous` retired and `candidate` (fully
   // prepared and bound) installed; resumed by AcknowledgeFence when the
   // retirement stopped part way.

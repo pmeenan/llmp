@@ -225,7 +225,23 @@ struct Conversation {
   // serving sets it to the projection it charged.
   std::size_t max_projection_bytes = 0;
   std::vector<ValidatedMediaItem> validated_media = {};
+  // A vision model's rendering of its image parts (D-129), when set: each
+  // image renders as `begin`, its rows (each the placeholder `begin` again)
+  // and `end`, all three the model's control tokens; rows[i] is image i's,
+  // in conversation order. Unset, an image part is refused (no renderer).
+  struct MediaRender {
+    std::string begin;
+    std::string end;
+    std::vector<std::uint32_t> rows;
+  };
+  const MediaRender* media = nullptr;
 };
+
+// The text an image part projects to before a vision model's rendering
+// expands it (ChatTemplate::Render): llama.cpp mtmd's default marker
+// (mtmd_default_marker), so a conversation renders as mtmd's chat path
+// renders it. A conversation whose own text holds it is refused.
+inline constexpr std::string_view kMediaMarker = "<__media__>";
 
 // The shared template boundary. Text parts concatenate exactly; tools project
 // to template fields with IDs preserved. Results with complete IDs are reordered;
@@ -234,8 +250,10 @@ struct Conversation {
 // Images and unrepresentable content ordering fail before template rendering.
 // Projection is linear in the conversation's messages, parts and calls.
 bool HasStructuredContent(const Conversation& conversation);
+// With `media`, an image part projects to kMediaMarker in its message's
+// text (a vision model's rendering); otherwise it is refused.
 std::expected<Conversation, Error> ProjectContent(const Conversation& conversation,
-                                                  bool supports_tools = true);
+                                                  bool supports_tools = true, bool media = false);
 // At most what ProjectContent's copy of a conversation and its working
 // tables (parsed tool arguments, association indexes) hold: what a caller
 // funds before projecting, and the bound max_projection_bytes checks.
@@ -248,6 +266,9 @@ struct Rendered {
   std::string text;
   std::vector<tokenizer::SpecialSpan> specials;  // control tokens the template placed
   std::vector<Boundary> boundaries;
+  // A vision model's images (Conversation::media): the index in `specials`
+  // of each image's first row, in conversation order.
+  std::vector<std::size_t> media;
 };
 
 // How generation stops for a template's model: its end-of-turn tokens (by

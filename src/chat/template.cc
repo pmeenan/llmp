@@ -732,15 +732,100 @@ std::string_view ChatTemplate::name() const {
   return native_ != nullptr ? native_->name : std::string_view("interpreted");
 }
 
+namespace {
+
+// A vision model's rendering (Conversation::MediaRender): each image's
+// marker (kMediaMarker, its projection) replaced by its control tokens,
+// `begin`, its rows (`begin` again, a placeholder the prompt's injected rows
+// replace) and `end`, each marked as a special; the template's specials and
+// boundaries after it moved by what it added. Exactly one marker an image:
+// a conversation whose own text holds the marker is refused.
+std::expected<Rendered, Error> ExpandMedia(Rendered in, const Conversation::MediaRender& media) {
+  // Static reasons only (Error::reason).
+  const auto refuse = [](std::string_view reason) {
+    return std::unexpected(Error{.rule = Rule::kUnsupported, .reason = reason});
+  };
+  if (media.begin.empty() || media.end.empty())
+    return refuse("the vision model names no text around an image");
+  std::vector<std::size_t> markers;
+  for (std::size_t at = in.text.find(kMediaMarker); at != std::string::npos;
+       at = in.text.find(kMediaMarker, at + kMediaMarker.size()))
+    markers.push_back(at);
+  if (markers.size() != media.rows.size())
+    return refuse(
+        "the conversation's text holds the media marker <__media__> besides its images' own");
+  for (const std::size_t at : markers)
+    for (const auto& special : in.specials)
+      if (special.offset < at + kMediaMarker.size() && at < special.offset + special.length)
+        return refuse("a media marker inside a control token");
+  Rendered out;
+  out.boundaries = std::move(in.boundaries);
+  std::size_t added = 0;
+  for (std::size_t m = 0; m < markers.size(); ++m) {
+    const std::uint64_t rows = media.rows[m];
+    if (rows == 0) return refuse("an image takes no rows");
+    if (__builtin_add_overflow(added, (rows + 1) * media.begin.size() + media.end.size(), &added))
+      return refuse("the images' rows overflow the rendering");
+  }
+  out.text.reserve(in.text.size() + added);
+  out.specials.reserve(in.specials.size() + added);
+  std::size_t from = 0, next_special = 0;
+  // The template's specials before `end` (of the input), moved to the
+  // output's offsets.
+  const auto copy_specials = [&](std::size_t end) {
+    while (next_special < in.specials.size() && in.specials[next_special].offset < end) {
+      auto special = in.specials[next_special++];
+      special.offset = special.offset - from + out.text.size();
+      out.specials.push_back(special);
+    }
+  };
+  std::vector<std::pair<std::size_t, std::size_t>> moved;  // (input offset, output offset)
+  for (std::size_t m = 0; m < markers.size(); ++m) {
+    const std::size_t at = markers[m];
+    copy_specials(at);
+    moved.emplace_back(from, out.text.size());
+    out.text.append(in.text, from, at - from);
+    const auto mark = [&](std::string_view text) {
+      out.specials.push_back({.offset = out.text.size(), .length = text.size()});
+      out.text.append(text);
+    };
+    mark(media.begin);
+    out.media.push_back(out.specials.size());
+    for (std::uint32_t r = 0; r < media.rows[m]; ++r) mark(media.begin);
+    mark(media.end);
+    from = at + kMediaMarker.size();
+  }
+  copy_specials(in.text.size() + 1);
+  moved.emplace_back(from, out.text.size());
+  out.text.append(in.text, from, std::string::npos);
+  // A boundary at input offset o is at o plus what the images before it
+  // added (none falls inside a marker: a marker is a message's own text).
+  for (auto& boundary : out.boundaries) {
+    std::size_t shift_from = 0, shift_to = 0;
+    for (const auto& [input, output] : moved)
+      if (input <= boundary.offset) {
+        shift_from = input;
+        shift_to = output;
+      }
+    boundary.offset = boundary.offset - shift_from + shift_to;
+  }
+  return out;
+}
+
+}  // namespace
+
 std::expected<Rendered, Error> ChatTemplate::Render(const Conversation& conversation,
                                                     const std::optional<jinja::CivilTime>& now,
                                                     const std::function<bool()>* cancelled) const {
   if (HasStructuredContent(conversation)) {
-    auto projected = ProjectContent(conversation, native_ == nullptr || native_->supports_tools);
+    auto projected = ProjectContent(conversation, native_ == nullptr || native_->supports_tools,
+                                    conversation.media != nullptr);
     if (!projected) {
       return std::unexpected(projected.error());
     }
-    return Render(*projected, now, cancelled);
+    auto rendered = Render(*projected, now, cancelled);
+    if (!rendered || conversation.media == nullptr) return rendered;
+    return ExpandMedia(std::move(*rendered), *conversation.media);
   }
   if (native_ != nullptr) {
     auto rendered = native_->render(conversation);

@@ -8,6 +8,7 @@
 # the output directory, outside the repository.
 #
 #   vision_preprocess_golden.sh images OUT   the committed inputs: OUT/inputs/
+#   vision_preprocess_golden.sh large OUT    P3a-2's client-sized inputs: OUT/inputs/
 #   vision_preprocess_golden.sh golden OUT   Pillow's fitted images: OUT/golden/
 #
 # Copy OUT/inputs/* into docs/experiments/m35-p3a-vision/inputs/ (images)
@@ -31,6 +32,12 @@ run() {
     -v "$here:/gen:ro" "$@"
 }
 case "$mode" in
+  large)
+    mkdir -p "$out/inputs"
+    run -v "$out/inputs:/out" --entrypoint python3 "$IMAGE_ID" \
+      -I -B /gen/vision_preprocess_golden.py large --out-dir /out
+    sha256sum "$out"/inputs/*
+    ;;
   images)
     mkdir -p "$out/inputs"
     cp "$repo/docs/experiments/m35-i3-embedding-injection/inputs/shapes.png" "$out/inputs/"

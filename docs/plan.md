@@ -2493,7 +2493,8 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       - **The other M3.5 encoders** as their pinned files carry them:
         - Gemma 4 26B and 31B, with images and video as frames; their
           image tokens are bidirectional on sliding layers only;
-        - Gemma 3 4B (SigLIP);
+        - Gemma 3 4B (SigLIP; served with its LLM, slice P3a-2,
+          [report](experiments/m35-p3a-vision/README.md#p3a-2-served-through-the-chat-route-d-129));
         - Llama 4 Scout (tiles);
         - Mistral Small 4 (Pixtral);
         - Muse Glimmer (images; its video is unendorsed);
@@ -2775,7 +2776,7 @@ TensorFold comparisons report speed, memory and separate quality controls.
   challenge.
   *In progress (M3.5 open):* chat media header/budget intake (`src/chat/media_intake.{h,cc}`) is implemented and the earlier
   audio WAV windowing/log-mel code is test support (`tests/support/audio_pipeline.{h,cc}`, unchecked against HF);
-  slice P3a (in progress) imports Gemma 3's SigLIP mmproj as an encoder stage of shared components and decodes and fits chat images (PNG, JPEG) as llama.cpp mtmd does, and passes its gate against mtmd (v2, after v1 against mtmd's flash-attention outlier failed narrowly; [P3a](experiments/m35-p3a-vision/README.md)) and no served model runs an encoder, so production serving refuses multimodal content parts (`image_url`, `input_audio`, `video_url`)
+  slice P3a (in progress) imports Gemma 3's SigLIP mmproj as an encoder stage of shared components and decodes and fits chat images (PNG, JPEG) as llama.cpp mtmd does, and passes its gate against mtmd (v2, after v1 against mtmd's flash-attention outlier failed narrowly; [P3a](experiments/m35-p3a-vision/README.md)) and slice P3a-2 serves it with the LLM as one model (D-129, `VisionLlm`): Gemma 3 4B QAT takes chat images (`image_url`), its two-image teacher-forced scores through the chat path within the v2 bounds; every other model refuses multimodal content parts (`image_url`, `input_audio`, `video_url`)
   with `400` until declarative encoder components and GB10 teacher-forced
   multimodal logit verification through them are completed (`C8`; the
   injection of encoder rows is slice I3's)

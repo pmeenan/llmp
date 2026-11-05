@@ -34,7 +34,7 @@ target_link_libraries(llmp_runtime PUBLIC llmp_artifact llmp_base llmp_chat llmp
 # (serving.h, engine_image.h; D-107), in every build profile: they name
 # no kernel library and link no device backend, so the tests run them on
 # the fake one.
-add_library(llmp_runtime_llm STATIC llm.cc service_request.cc llm_prompt.cc llm_generation.cc llm_mixed.cc llm_policy.cc command_support.cc component_domain.cc llm_execution.cc reclaim_policy.cc engine_image.cc engine_pipeline.cc snapshot_store.cc component_bindings.cc)
+add_library(llmp_runtime_llm STATIC llm.cc service_request.cc llm_prompt.cc llm_generation.cc llm_mixed.cc llm_policy.cc command_support.cc component_domain.cc llm_execution.cc reclaim_policy.cc engine_image.cc engine_pipeline.cc engine_vision.cc snapshot_store.cc component_bindings.cc)
 target_include_directories(llmp_runtime_llm PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(llmp_runtime_llm PUBLIC llmp_runtime llmp_engine_core llmp_sampling
                                                 llmp_chat llmp_tokenizer llmp_spec llmp_components
@@ -45,7 +45,7 @@ target_link_libraries(llmp_runtime_llm PUBLIC llmp_runtime llmp_engine_core llmp
 if(LLMP_CUDA)
   add_library(llmp_runtime_serving STATIC serving.cc serving_memory.cc serving_swap.cc
                                           service_backend.cc service_cohort.cc
-                                          component_build.cc component_build_pipeline.cc component_image_build.cc serve_commands.cc
+                                          component_build.cc component_build_pipeline.cc component_build_vision.cc component_image_build.cc serve_commands.cc
                                           serve_api.cc)
   target_link_libraries(llmp_runtime_serving PUBLIC llmp_runtime llmp_runtime_llm llmp_engine
                                                       llmp_sampling

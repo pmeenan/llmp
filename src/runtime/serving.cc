@@ -53,9 +53,11 @@
 #include "providers/device_runtime.h"
 #include "runtime/component_build.h"
 #include "runtime/component_build_pipeline.h"
+#include "runtime/component_build_vision.h"
 #include "runtime/component_image_build.h"
 #include "runtime/engine_image.h"
 #include "runtime/engine_pipeline.h"
+#include "runtime/engine_vision.h"
 #include "runtime/intake_limits.h"
 #include "runtime/memory_guard.h"
 #include "runtime/prefill.h"
@@ -187,7 +189,7 @@ engine::NodeSettings MakeNodeSettings(const config::NodeConfig& config,
   // The dedicated node pool is Start's (engine::NodePool, MemoryPolicy);
   // a handle reserve here is the serving options' internal override.
   const std::size_t reserve = options.handle_reserve.value_or(0);
-  return engine::NodeSettings{
+  engine::NodeSettings settings{
       .compute_streams = std::max<std::size_t>(config.models.size(), 1),
       .slots = engine::kPagedSlots,
       .inline_lanes = false,
@@ -202,6 +204,9 @@ engine::NodeSettings MakeNodeSettings(const config::NodeConfig& config,
       .spin_ahead = std::nullopt,
       .quiet = std::chrono::minutes(10),
   };
+  settings.hold_reads = options.diagnostic_hold_reads;
+  settings.hold_cancellable = true;
+  return settings;
 }
 }  // namespace
 
@@ -247,34 +252,53 @@ Status Server::Make(const config::ModelEntry& entry, const ModelSettings& settin
   if (!entry.composition) {
     switch (settings.pipeline) {
       case spec::PipelineKind::kLlm: {
-        // D-129's vision LLM (the Llm and its typed encoder stage as one
-        // model) is not served yet: refused rather than served without its
-        // encoder.
-        if (entry.encoder)
-          return Error(std::format("model {}: a vision encoder (encoder = ...) is not served yet",
-                                   entry.name));
         if (AutomaticStartup() && !compiler_)
           compiler_ = std::make_shared<engine::SharedCompilerAllowance>();
-        auto llm = std::make_unique<Llm>(
-            node_, entry, settings, roles_, index,
-            ComponentLlmBuild(node_, roles_.installed, entry, index,
-                              {
-                                  .target_policy = options_.diagnostic_target_policy,
-                                  .drafter_policy = options_.diagnostic_drafter_policy,
-                                  .capture_first_verify = options_.diagnostic_capture_first_verify,
-                                  .trial_mixed_outputs = options_.diagnostic_mixed_outputs,
-                                  .trial_mixed_causal = options_.diagnostic_mixed_causal,
-                                  .automatic_startup_cap = AutomaticStartup() ? startup_cap_ : 0,
-                                  .shared_compiler = compiler_,
-                                  .prefill_lookahead = options_.prefill_lookahead,
-                                  .prepare_state = options_.prepare_state,
-                                  .state_only_prefill = options_.state_only_prefill,
-                                  .prepared = std::move(opened),
-                                  .chat_assets = true,
-                                  .chat_reader = startup_reader_,
-                                  .injected_prompts = options_.diagnostic_injected_prompts,
-                              }),
-            startup_reader_);
+        ComponentBuildOptions build_options{
+            .target_policy = options_.diagnostic_target_policy,
+            .drafter_policy = options_.diagnostic_drafter_policy,
+            .capture_first_verify = options_.diagnostic_capture_first_verify,
+            .trial_mixed_outputs = options_.diagnostic_mixed_outputs,
+            .trial_mixed_causal = options_.diagnostic_mixed_causal,
+            .automatic_startup_cap = AutomaticStartup() ? startup_cap_ : 0,
+            .shared_compiler = compiler_,
+            .prefill_lookahead = options_.prefill_lookahead,
+            .prepare_state = options_.prepare_state,
+            .state_only_prefill = options_.state_only_prefill,
+            .prepared = std::move(opened),
+            .chat_assets = true,
+            .chat_reader = startup_reader_,
+            .injected_prompts = options_.diagnostic_injected_prompts,
+        };
+        std::unique_ptr<Llm> llm;
+        if (entry.encoder) {
+          // D-129's vision LLM: the Llm and its typed encoder stage as one
+          // model. Its LLM is set up for injected rows, its media chunk the
+          // encoder's rows an image (known once the encoder's first
+          // geometry compiled, VisionLlm::Setup, before the LLM's build).
+          if (startup_parser_loan_ == 0 || startup_cap_ == 0)
+            return Error(std::format("model {}: a vision encoder requires paid startup host memory",
+                                     entry.name));
+          auto media_rows = std::make_shared<std::uint32_t>(0);
+          build_options.injected_prompts = true;
+          LlmBuild inner_build = [this, entry, index, build_options,
+                                  media_rows](const ModelSettings& resolved) mutable {
+            auto options = build_options;
+            options.media_rows = *media_rows;
+            return ComponentLlmBuild(node_, roles_.installed, entry, index,
+                                     std::move(options))(resolved);
+          };
+          llm = std::make_unique<VisionLlm>(
+              node_, entry, settings, roles_, index, std::move(inner_build), startup_reader_,
+              ComponentVisionEncoderBuild(node_, roles_.installed, *entry.encoder, index,
+                                          startup_cap_),
+              media_rows);
+        } else {
+          llm = std::make_unique<Llm>(
+              node_, entry, settings, roles_, index,
+              ComponentLlmBuild(node_, roles_.installed, entry, index, std::move(build_options)),
+              startup_reader_);
+        }
         if (options_.diagnostic_capture_first_verify)
           Log(std::format("model {}: experimental Verify capture beside first eager run",
                           entry.name));

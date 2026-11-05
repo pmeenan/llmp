@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "runtime/service_request.h"
 
+#include <algorithm>
 #include <limits>
 #include <mutex>
 #include <unordered_map>
@@ -10,8 +11,10 @@
 #include "base/report.h"
 #include "base/sha256.h"
 #include "base/work_pulse.h"
+#include "chat/image_decode.h"
 #include "chat/media_intake.h"
 #include "platform/sockets.h"
+#include "runtime/engine_vision.h"
 #include "tokenizer/unicode.h"
 
 namespace llmp::runtime::service_detail {
@@ -355,6 +358,61 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
     }
   }
   ChatPrompt result;
+  // A vision LLM's images (D-129): validated and bounded from their headers
+  // before the rendering, which places each one's rows (its encoder's rows
+  // an image) between the encoder's wrap tokens.
+  const auto* vision = dynamic_cast<const VisionLlm*>(&model);
+  chat::Conversation::MediaRender media_render;
+  std::vector<std::uint32_t> media_first;
+  if (vision != nullptr && chat::HasStructuredContent(conversation)) {
+    bool images = false;
+    for (const auto& msg : conversation.messages) {
+      if (const auto* parts = msg.content.parts()) {
+        for (const auto& p : *parts) {
+          if (std::holds_alternative<chat::AudioPart>(p) ||
+              std::holds_alternative<chat::VideoPart>(p))
+            return std::unexpected(Failure(400,
+                                           "this vision model takes images; audio and video "
+                                           "content is not served",
+                                           "unsupported_content_type", "messages"));
+          images = images || std::holds_alternative<chat::ImagePart>(p);
+        }
+      }
+    }
+    if (images) {
+      const std::uint64_t avail =
+          memory.capacity() > memory.used() ? memory.capacity() - memory.used() : 0;
+      // A fixed-resolution encoder: each image costs its rows exactly, its
+      // pixels bounded by what decoding it can hold (D-102), not by a
+      // patch-grid estimate of the context.
+      auto validated = chat::InspectAndValidateChatMedia(
+          conversation, chat::DeriveFixedImageIntakeBounds(avail, usable, vision->vision().rows));
+      if (!validated)
+        return std::unexpected(Failure(400, validated.error(), "invalid_media", "messages"));
+      // Each image's decode planned from its header; a peak the request
+      // memory cannot hold now is a memory refusal (503, or 413 past the
+      // whole pool), not a bad image.
+      for (const auto& item : *validated) {
+        auto plan = chat::PlanImageDecode(
+            item.bytes, {.max_bytes = item.bytes.size(),
+                         .max_pixels = std::numeric_limits<std::uint64_t>::max(),
+                         .max_decode_bytes = std::numeric_limits<std::uint64_t>::max()});
+        if (!plan) return std::unexpected(Failure(400, plan.error(), "invalid_media", "messages"));
+        if (plan->peak_bytes > avail)
+          return std::unexpected(api::MemoryRefusal(memory, plan->peak_bytes, "decoding an image"));
+      }
+      media_render.begin = vision->vision().begin;
+      media_render.end = vision->vision().end;
+      for (auto& item : *validated) {
+        // Its rows are the rendered prompt's own (counted as its tokens).
+        item.token_count = 0;
+        item.estimated_tokens = 0;
+        media_render.rows.push_back(vision->vision().rows);
+      }
+      conversation.validated_media = std::move(*validated);
+      conversation.media = &media_render;
+    }
+  }
   // Each check beats the driver's pulse (a long rendering or tokenization
   // is progress, not a hang), and stops it when a confirmed hang's rung 1
   // asks the CPU work under way to stop (D-102).
@@ -365,15 +423,17 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   };
   ChatRenderFailure failure = ChatRenderFailure::kOther;
   std::uint64_t needed = 0;
-  auto rendered = model.RenderChat(conversation, &result.stable_boundary,
-                                   {.max_tokens = usable,
-                                    .cancelled = &cancelled,
-                                    .memory = &memory,
-                                    .memory_needed = &needed,
-                                    .reasoning = &result.reasoning,
-                                    .may_reason = &result.may_reason,
-                                    .prefix_boundary = &result.prefix_boundary},
-                                   &failure);
+  auto rendered =
+      model.RenderChat(conversation, &result.stable_boundary,
+                       {.max_tokens = usable,
+                        .cancelled = &cancelled,
+                        .memory = &memory,
+                        .memory_needed = &needed,
+                        .reasoning = &result.reasoning,
+                        .may_reason = &result.may_reason,
+                        .prefix_boundary = &result.prefix_boundary,
+                        .media = conversation.media != nullptr ? &media_first : nullptr},
+                       &failure);
   if (!rendered && failure == ChatRenderFailure::kTooLong) {
     return std::unexpected(ContextExceeded(usable));
   }
@@ -401,7 +461,31 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
     return std::unexpected(
         Failure(400, "the conversation cannot be rendered: " + rendered.error(), {}, "messages"));
   }
-  {
+  if (conversation.media != nullptr) {
+    // Each image's rows in the tokens: exactly its encoder's rows, each the
+    // placeholder (its begin token), between its wrap tokens.
+    const auto begin = model.tokenizer().Find(media_render.begin);
+    const auto end = model.tokenizer().Find(media_render.end);
+    if (!begin || !end || media_first.size() != media_render.rows.size())
+      return std::unexpected(
+          Failure(500, "the vision model's image wrap tokens are not its vocabulary's"));
+    for (std::size_t i = 0; i < media_first.size(); ++i) {
+      const std::uint64_t first = media_first[i], rows = media_render.rows[i];
+      if (first == 0 || first + rows >= rendered->size() || (*rendered)[first - 1] != *begin ||
+          (*rendered)[first + rows] != *end ||
+          !std::all_of(rendered->begin() + static_cast<std::ptrdiff_t>(first),
+                       rendered->begin() + static_cast<std::ptrdiff_t>(first + rows),
+                       [&](std::int32_t id) { return id == *begin; }))
+        return std::unexpected(
+            Failure(500, "an image's rows did not render between its wrap tokens"));
+      // A turn boundary inside an image's rows would split them.
+      for (std::uint32_t* boundary : {&result.stable_boundary, &result.prefix_boundary})
+        if (*boundary > first && *boundary < first + rows)
+          *boundary = static_cast<std::uint32_t>(first);
+    }
+    result.media_first = std::move(media_first);
+  }
+  if (conversation.media == nullptr) {
     bool has_media = false;
     for (const auto& msg : conversation.messages) {
       if (const auto* parts = msg.content.parts()) {
@@ -466,7 +550,11 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
             // (before the final user turn) scopes prefix KV reuse; prompt text,
             // tools, enable_thinking, effort, and system messages are already
             // compared via rendered prompt tokens (N8).
-            if (i < last_user_idx) {
+            // A vision LLM's images are keyed in the history itself (each
+            // row's media key, Llm::MediaKey), so they scope reuse there;
+            // a scope by them would keep a follow-up turn from reusing the
+            // turn that showed the image.
+            if (i < last_user_idx && conversation.media == nullptr) {
               has_prefix_media = true;
               scope_hasher.Update(std::format(":media[{},{}]={}", i, part_idx, digest));
             }
@@ -866,6 +954,81 @@ std::expected<std::shared_ptr<ChatResume>, api::Error> KeepContinuation(
   }
   return std::make_shared<ChatResume>(prompt, generation, options, std::move(output), reused,
                                       std::move(charge), branch, std::move(literal));
+}
+
+std::optional<api::Error> FitChatImages(const VisionLlm& model, const ChatPrompt& rendered,
+                                        RequestMemory& memory, std::vector<VisionImage>& images,
+                                        std::vector<std::vector<float>>& rows,
+                                        std::vector<Llm::PromptMedia>& media,
+                                        MemoryCharge& charge) {
+  const auto& contract = model.vision();
+  std::vector<const chat::ValidatedMediaItem*> items;
+  for (const auto& item : rendered.validated_media)
+    if (item.kind == chat::MediaKind::kImage) items.push_back(&item);
+  if (items.size() != rendered.media_first.size())
+    return Failure(500, "the request's images and their rows' positions differ");
+  // What its images hold on the host while it runs: each one's fitted
+  // pixels and its rows, beside the decode's own peak (bounded below).
+  const std::uint64_t pixels = std::uint64_t{contract.input.width} * contract.input.height;
+  const std::uint64_t each =
+      (pixels * 3 + std::uint64_t{contract.rows} * contract.width) * sizeof(float);
+  std::uint64_t bytes = 0;
+  if (__builtin_mul_overflow(each, std::uint64_t{items.size()}, &bytes) ||
+      !charge.Add(memory, bytes))
+    return api::MemoryRefusal(memory, bytes, "the request's images");
+  images.clear();
+  rows.clear();
+  media.clear();
+  images.reserve(items.size());
+  rows.reserve(items.size());
+  media.reserve(items.size());
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    // Its decode planned from the header (chat/image_decode.h), and its
+    // whole peak charged to the request memory while it decodes and fits
+    // (refused, as any other charge, when it does not fit: 503, or 413 past
+    // the whole pool), so no concurrent grant overcommits it.
+    auto plan = chat::PlanImageDecode(
+        items[i]->bytes, {.max_bytes = items[i]->bytes.size(),
+                          .max_pixels = std::numeric_limits<std::uint64_t>::max(),
+                          .max_decode_bytes = std::numeric_limits<std::uint64_t>::max()});
+    if (!plan)
+      return Failure(400, std::format("image {}: {}", i, plan.error()), "invalid_media",
+                     "messages");
+    MemoryCharge decode;
+    if (!decode.Add(memory, plan->peak_bytes))
+      return api::MemoryRefusal(memory, plan->peak_bytes, "decoding an image");
+    auto fitted =
+        model.Fit(items[i]->bytes, {.max_bytes = items[i]->bytes.size(),
+                                    .max_pixels = std::uint64_t{plan->width} * plan->height,
+                                    .max_decode_bytes = plan->peak_bytes});
+    if (!fitted)
+      return Failure(400, std::format("image {}: {}", i, fitted.error()), "invalid_media",
+                     "messages");
+    images.push_back(std::move(*fitted));
+    rows.emplace_back(std::size_t{contract.rows} * contract.width, 0.0F);
+  }
+  for (std::size_t i = 0; i < items.size(); ++i)
+    media.push_back({.first = rendered.media_first[i],
+                     .rows = contract.rows,
+                     .values = rows[i],
+                     .digest = images[i].digest,
+                     .bidirectional = true});
+  return std::nullopt;
+}
+
+std::vector<std::int32_t> KeyedPromptTokens(const VisionLlm& model, const ChatPrompt& rendered,
+                                            std::span<const std::int32_t> tokens) {
+  std::vector<std::int32_t> out(tokens.begin(), tokens.end());
+  std::size_t image = 0;
+  for (const auto& item : rendered.validated_media) {
+    if (item.kind != chat::MediaKind::kImage) continue;
+    if (image >= rendered.media_first.size()) break;
+    const auto digest = MediaDigest(model.vision(), item.bytes, true);
+    const std::uint32_t first = rendered.media_first[image++];
+    for (std::uint32_t r = 0; r < model.vision().rows && first + r < out.size(); ++r)
+      out[first + r] = Llm::MediaKey(digest, r);
+  }
+  return out;
 }
 
 }  // namespace llmp::runtime::service_detail

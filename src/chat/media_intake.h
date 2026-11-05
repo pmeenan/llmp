@@ -35,6 +35,10 @@ struct MediaIntakeBounds {
   std::uint32_t image_patch_merge = 32;
   std::uint32_t tokens_per_audio_window = 750;
   std::uint32_t tokens_per_video_frame = 256;
+  // A fixed-resolution encoder's rows an image (a vision LLM's encoder:
+  // every image fits to its one geometry): what each image costs the
+  // context, in place of the patch-grid estimate. 0: the estimate.
+  std::uint32_t image_tokens = 0;
 };
 
 // Derives permissive default byte, pixel, duration, and frame bounds from
@@ -43,6 +47,15 @@ struct MediaIntakeBounds {
 MediaIntakeBounds DeriveMediaIntakeBounds(std::uint64_t available_memory_bytes,
                                           std::uint32_t context_tokens,
                                           std::uint32_t used_prompt_tokens = 0);
+
+// A fixed-resolution vision encoder's intake (D-129): each image costs
+// exactly `rows_per_image` of the context, and its source pixels are not
+// bounded here by the context: the caller plans each decode's whole peak
+// from its header (chat/image_decode.h) against the memory that holds it.
+MediaIntakeBounds DeriveFixedImageIntakeBounds(std::uint64_t available_memory_bytes,
+                                               std::uint32_t context_tokens,
+                                               std::uint32_t rows_per_image,
+                                               std::uint32_t used_prompt_tokens = 0);
 
 struct ParsedMediaSource {
   std::string media_type;

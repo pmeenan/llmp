@@ -47,6 +47,14 @@ struct RgbImage {
 // Every bound is required (D-102: a decode is bounded by the caller's real
 // resources): a zero one is refused, and a designated initializer that
 // omits one does not compile under the build's warnings.
+// The decoder and fit a request's pixels come from, by version: part of a
+// media prompt's key (runtime::MediaDigest), so state kept across an
+// upgrade that decodes or fits differently never aliases. Changed with the
+// `stb` entry of third_party/sources.lock.json or the fit's arithmetic
+// (chat/image_preprocess.h).
+inline constexpr std::string_view kImagePixelsIdentity =
+    "stb_image v2.30 013ac3beddff3dbffafd5177e7972067cd2b5083; llmp fit v1";
+
 struct ImageDecodeBounds {
   std::uint64_t max_bytes;   // the encoded payload
   std::uint64_t max_pixels;  // width * height
