@@ -2486,6 +2486,24 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       of the model's composition (D-089), paged and released like other
       extents ([facts and sources](m35-families.md#media-inputs-decision-models-and-generation-apis),
       [vision towers, 2x2 merge, interleaved M-RoPE, Gemma span masks and DeepSeek N-layout](experiments/m35-vision-towers-and-multimodal-encoders/README.md)).
+      - **Server-side media fitting (owner, 2026-11-05).** Inputs a model
+        can take after conversion are converted, never refused for format
+        or size alone. Each conversion follows the model's own processor,
+        matched to the reference, and the response reports what was
+        applied. Refusal is only for real resource limits, after fitting
+        has been tried.
+        - Images: the processor's pixel limits. Aspect ratio is kept
+          wherever the processor accepts non-square input. OpenAI
+          `detail` is honoured. Images are downscaled to fit the
+          remaining context, never below `min_pixels`. Reduced-scale JPEG
+          decode (libjpeg-turbo DCT scaling) is gated on quality (slice
+          P3a-3).
+        - Audio: resample to the encoder's rate with the processor's own
+          resampler, matched to the reference. Downmix channels as the
+          processor does. Window long audio per the model (slice P4).
+        - Video: scale each frame by the image rules. Resample the frame
+          rate to the processor's fps and frame limits, and cap the frame
+          count to fit context with the applied fps reported (slice P5).
       - **Qwen3-VL vision tower** (27 layers, patch 16, 2×2 merge,
         interleaved M-RoPE): Qwen3.8 Flash Next (from M3), Qwen3.8-27B,
         Ornith 1.5, Bonsai-27B, Clef and Clef-flash. Images and video
