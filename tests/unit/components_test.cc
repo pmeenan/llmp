@@ -4137,6 +4137,46 @@ TEST(ComponentsTest, MlaSplitKvBMatchesReference) {
   Compare(*in, formats, cells, steps, 1e-4);
 }
 
+// A read in the capacity's last partial pad (a context that is not a multiple of 256 caps a step's
+// read there: F5 review B1) is taken as the whole capacity (StepContext::ReadCells), a count the
+// absorbed-MLA kernel accepts; the cells past the read are backed and masked, so the result is the
+// reference's.
+TEST(ComponentsTest, MlaReadsWholePadsAndMatchesReferenceAtARaggedRead) {
+  constexpr std::uint64_t kHeads = 4;
+  constexpr std::uint64_t kQLoraRank = 16;
+  constexpr std::uint64_t kKvLoraRank = 16;
+  constexpr std::uint64_t kQkNopeDim = 16;
+  constexpr std::uint64_t kQkRopeDim = 16;
+  constexpr std::uint64_t kVDim = 16;
+  constexpr std::uint64_t kQkDim = kQkNopeDim + kQkRopeDim;
+  auto in = MakeInstance(
+      C("attention.mla",
+        {P("placement", N("pre")), P("eps", R(1e-6)), P("heads", I(kHeads)),
+         P("q_lora_rank", I(kQLoraRank)), P("kv_lora_rank", I(kKvLoraRank)),
+         P("qk_nope_dim", I(kQkNopeDim)), P("qk_rope_dim", I(kQkRopeDim)), P("v_dim", I(kVDim)),
+         P("rope_base", R(10000.0)), P("split_kv_b", ParamValue(true))}),
+      kFacts, Site::kLayer, 0, 1);
+  ASSERT_TRUE(in.has_value()) << in.error();
+  const auto shapes = in->def->shapes(*in);
+  ASSERT_TRUE(shapes.has_value());
+  std::vector<format::TensorFormat> formats(12);
+  formats[1] = Matrix(Encoding::kF32, kWidth, kQLoraRank);
+  formats[2] = Vector(kQLoraRank);
+  formats[3] = Matrix(Encoding::kF32, kQLoraRank, kHeads * kQkDim);
+  formats[4] = Matrix(Encoding::kF32, kWidth, kKvLoraRank + kQkRopeDim);
+  formats[5] = Vector(kKvLoraRank);
+  formats[7] = Matrix(Encoding::kF32, kHeads * kVDim, kWidth);
+  formats[8] = Vector(kWidth);
+  formats[10] = Matrix3(Encoding::kF32, kQkNopeDim, kKvLoraRank, kHeads);
+  formats[11] = Matrix3(Encoding::kF32, kKvLoraRank, kVDim, kHeads);
+  const std::vector<Step> steps{
+      {.shape = {.segments = {Seg(0, 3, 0, 300, 3)}}},
+      {.shape = {.segments = {Seg(0, 1, 3, 300, 1)}}},
+  };
+  const std::array<std::uint64_t, 1> cells{512};
+  Compare(*in, formats, cells, steps, 1e-4);
+}
+
 TEST(ComponentsTest, MlaSplitKvBNoPeMatchesReference) {
   constexpr std::uint64_t kHeads = 4;
   constexpr std::uint64_t kQLoraRank = 16;

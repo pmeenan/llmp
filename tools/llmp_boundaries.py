@@ -165,8 +165,14 @@ HARDWARE_AND_ALGORITHM_CONSTANTS = frozenset(range(65)) | frozenset({
     255, 256, 288, 320, 511, 512, 700, 800, 870, 890, 900, 1023, 1024,
     1200, 1210, 2048, 4096, 8192, 10000, 16384, 32768, 64512, 65535, 65536,
     88576, 101376, 131072, 16777216,
+    576,  # GGML's compiled absorbed-MLA head, 512 + 64 (fattn-mma-f16.cuh <576, 512, ...>)
+    89,  # CUDA compute capability 8.9 (Ada), upstream fattn.cu's vector-decode guard
     0x5410, 0x7632, 0x08040201, 0x48434131, 0x7fffffff, 0x80402010, 0xffffffff,
 })
+# Compiled kernel shapes above 512 that a capability or launcher may compare
+# with == or !=: GGML's absorbed-MLA head of 576 (the 512-wide latent and the
+# 64-wide rotary part; DeepSeek-V2/V3 and GLM share it), nothing else.
+COMPILED_HEADS_ABOVE_512 = frozenset({576})
 # file -> {value: why}. Derived constants (a CUDA grid limit times a tile, a
 # shared-memory size) that one file legitimately computes. A value allowed
 # here is allowed in that file only, and an entry the file no longer needs is
@@ -474,7 +480,7 @@ def findings(name: str, text: str) -> list[tuple[str, str]]:
                     continue
                 if not allowed_value(val):
                     add(DIMENSION, m.start(1), f"uses integer literal {tok}, which is not an allowed constant")
-                if val > 512:
+                if val > 512 and val not in COMPILED_HEADS_ABOVE_512:
                     before = code[:m.start(1)].rstrip()
                     after = code[m.end(1):].lstrip()
                     if before.endswith("==") or before.endswith("!="):

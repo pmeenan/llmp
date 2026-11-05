@@ -1172,6 +1172,44 @@ bool PrefersVectorDecode128(const ex::CapabilityQuery& q) {
 bool AcceptsCommonAttention(const ex::CapabilityQuery& q) {
   return CommonAttention(q, false) && !PrefersVectorDecode128(q);
 }
+// Absorbed MLA (GLM-4.7-Flash): Q and K of 576, V the first 512 columns of K's own cells,
+// 20 query heads over one KV head, a mask and no sinks. The ratio of 20 is the only one
+// qualified (tests/unit/glm_mla_gpu_test.cc): the tile choice for it is upstream's own rule
+// for GLM-4.7-Flash (fattn.cu `case 576`, gqa_ratio == 20), and the other ratios' partial or
+// exact group tiles are untested paths, so they keep the decomposed form until they have
+// shapes (review S1).
+bool AcceptsMlaAttention(const ex::CapabilityQuery& q) {
+  const auto p = ParamsOf<ir::AttnParams>(q);
+  const auto* query = Operand(q, 0);
+  const auto* key = Operand(q, 1);
+  const auto* value = Operand(q, 2);
+  const auto* mask = Operand(q, 3);
+  if (!Built(q) || q.arch < 75 || q.k != 576 || q.n != 512 || !p || !query || !key || !value ||
+      !mask || Operand(q, 4) != nullptr || p->sparse_any || p->n_kv_max != 0 || p->softcap != 0 ||
+      p->max_bias != 0 || p->accumulate != ir::Accumulate::kF32 || !std::isfinite(p->scale) ||
+      p->scale <= 0)
+    return false;
+  // V reads K's tile: the same cells at the same stride and offset, as views.
+  if (!key->memory || !value->memory || !key->memory->is_view || !value->memory->is_view ||
+      key->memory->nb[1] != value->memory->nb[1] ||
+      key->memory->view_offset != value->memory->view_offset ||
+      (key->ne[2] > 1 && key->memory->nb[2] != value->memory->nb[2]))
+    return false;
+  // Upstream selects this kernel only over cells padded to 256 (fattn.cu's gqa_opt_applies
+  // requires K->ne[1] % FATTN_KQ_STRIDE == 0, and `case 576` is unreachable without it; llama.cpp
+  // pads n_kv); a tail tile read past them gave wrong values in the device test (9 rows over
+  // 1,000 cells).
+  if (key->ne[1] % 256 != 0) return false;
+  if (key->ne[2] != 1 || query->ne[2] != 20) return false;
+  // The mask pre-pass reads whole query tiles of up to 16 rows (group 4).
+  if (query->ne[1] >= 1024 && mask->ne[1] / 16 < (query->ne[1] - 1) / 16 + 1) return false;
+  return query->ne[0] == 576 && key->ne[0] == 576 && value->ne[0] == 512 &&
+         value->ne[1] == key->ne[1] && value->ne[2] == key->ne[2] && value->ne[3] == key->ne[3] &&
+         query->ne[1] > 0 && query->ne[2] > 0 && key->ne[2] > 0 && key->ne[1] > 0 &&
+         query->ne[2] % key->ne[2] == 0 && query->ne[3] == 1 && key->ne[3] == 1 &&
+         mask->ne[0] >= key->ne[1] && mask->ne[1] >= query->ne[1] && mask->ne[2] == 1 &&
+         mask->ne[3] == 1;
+}
 bool AcceptsCommonVectorAttention(const ex::CapabilityQuery& q) {
   if (!CommonAttention(q, true) || !(q.k == 64 || q.k == 128 || q.k == 192) ||
       Operand(q, 0)->ne[1] > VectorRows(q) || Operand(q, 1)->ne[1] % 256 != 0)
@@ -4271,6 +4309,9 @@ const std::array kEntries = {
           Cap(P(Op::kAttention), kCommonF16Attention, &AcceptsCommonAttention, false,
               kAttentionGroup),
           "; compiled D64/80/96/112/128/192 group-one MMA, F16 KV/mask, arbitrary GQA"},
+    Entry{"ggml.flash_attn_ext.mma_mla",
+          Cap(P(Op::kAttention), kCommonF16Attention, &AcceptsMlaAttention, false, kAttentionGroup),
+          "; compiled D576/512 absorbed-MLA MMA, V read from K, F16 KV/mask, any whole GQA ratio"},
     Entry{"ggml.flash_attn_ext.vec_common",
           Cap(P(Op::kAttention), kCommonF16Attention, &AcceptsCommonVectorAttention, false,
               kAttentionGroup),

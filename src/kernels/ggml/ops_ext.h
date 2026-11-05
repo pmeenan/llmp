@@ -294,6 +294,12 @@ std::expected<void, KernelFailure> FlashAttnMmaGqa2(LaunchContext& launch, ggml_
 std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaCommon(const LaunchContext& launch,
                                                                       const ggml_tensor* node);
 std::expected<void, KernelFailure> FlashAttnMmaCommon(LaunchContext& launch, ggml_tensor* node);
+// The absorbed MLA shape (head 576, value 512, V a view of K; fattn_mma_mla.cu,
+// validate_ext.h CheckFlashAttnMmaMla): upstream's `case 576` tiles for any
+// GQA ratio, stream-k over the cells and its fixup buffer from the pool.
+std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMmaMla(const LaunchContext& launch,
+                                                                   const ggml_tensor* node);
+std::expected<void, KernelFailure> FlashAttnMmaMla(LaunchContext& launch, ggml_tensor* node);
 std::expected<FlashAttnMmaPlan, KernelFailure> PlanFlashAttnMma128(const LaunchContext& launch,
                                                                    const ggml_tensor* node);
 std::expected<void, KernelFailure> FlashAttnMma128(LaunchContext& launch, ggml_tensor* node);

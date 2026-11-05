@@ -2175,6 +2175,18 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         shows bit-identical output and −0.12% `generation_s`, accepted by the
         orchestrator (the speed tool's default pixel pin is stale on main).
         Open until the orchestrator's review lands it.
+      - [ ] GLM-4.7-Flash Q8_0 GGUF (slice F5): imported, served and pinned in
+        `approvals.cc` (context 202,752, 12 slots) on the existing `deepseek2`
+        mapping, with absorbed MLA attention on GGML's D576/512 tensor-core
+        kernel (`ggml.flash_attn_ext.mma_mla`; the runtime did not start at its
+        production chunk before it) and GLM's stops pinned
+        ([report](experiments/m35-glm-4-7-flash/README.md)). Correctness passes its
+        pre-registered llama.cpp bounds (10 of 10), speed at 8K/32K (+19–22%
+        prefill, +3% decode), C1–C12 by medians, the swap, 202K context and
+        memory (1.05x) pass, and the template equals transformers'. **Failure
+        recorded:** the C12 greedy rule. No MTP block in the file (P2d); other
+        quantizations and BF16 are not archived. Open until the orchestrator's
+        review lands it.
 - [x] **Concurrent requests with continuous batching** (the owner,
       2026-09-29; [compatible cohort group batching, copy-on-fork and starvation-bounded aging](experiments/m35-concurrent-batching-and-fork-scheduler/README.md), [diffusion phase cohort batching](experiments/m35-ming-image-and-video-diffusion-pipelines/README.md), [shared-prefix checkpoint reuse](experiments/m35-shared-prefix-reuse/README.md)). The primary workload includes an agent plus
       subagents, which is several concurrent requests on the same

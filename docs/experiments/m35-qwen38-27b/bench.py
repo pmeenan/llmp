@@ -10,7 +10,9 @@ literal completions refuse `stream`), greedy, no prompt cache:
                    [--depths 8192,32768] [--gen 128] [--repeats 3]
         Per depth and repeat (each repeat a different window of the IDs):
         a 1-token request (its wall time is the prefill) and a GEN-token
-        request; decode tok/s = (tokens - 1) / (wall_gen - wall_1).
+        request; decode tok/s = (tokens - 1) / (wall_gen - wall_1). With --gen-long N
+        (F5) a third request of N tokens: decode_slope_tok_s =
+        (tokens_N - tokens) / (wall_N - wall_gen).
     bench.py batch --api llmp|llama --base URL --ids IDS.i32 --out FILE
                    [--cells 1,2,4,8,12] [--prompt 1024] [--gen 128]
         For each cell C, C distinct prompts released together, each with
@@ -173,6 +175,10 @@ def together(api, base, model, prompts, gen, probs=False):
 def speed(args, ids):
     rows = []
     for depth in args.depths:
+        if args.warmup:
+            # F5: a throwaway 1-token request at this depth (the last window of the IDs), so the
+            # first measured repeat does not pay the engine's plans or caches.
+            complete(args.api, args.base, args.model, ids[-depth:], 1)
         for r in range(args.repeats):
             prompt = ids[r * STRIDE:r * STRIDE + depth]
             if len(prompt) != depth:
@@ -184,6 +190,16 @@ def speed(args, ids):
                    "prefill_tok_s": depth / one["wall"], "gen_wall_s": full["wall"],
                    "tokens": full["count"], "decode_tok_s": decode,
                    "timings": full.get("timings")}
+            if args.gen_long:
+                # F5: a second, longer generation of the same prompt; the decode rate is the
+                # slope between the two (GEN and GEN_LONG tokens), so one run's prefill
+                # variance (0.1 to 0.4 s at 32K, 10% of 128 tokens' decode) stays a small
+                # part of the span it divides by. The same method for both engines.
+                longer = complete(args.api, args.base, args.model, prompt, args.gen_long)
+                row["decode_slope_tok_s"] = ((longer["count"] - full["count"]) /
+                                             (longer["wall"] - full["wall"]))
+                row["gen_long_wall_s"] = longer["wall"]
+                row["tokens_long"] = longer["count"]
             print(json.dumps(row), flush=True)
             rows.append(row)
     return rows
@@ -251,6 +267,11 @@ def main() -> int:
     parser.add_argument("--prompt", type=int, default=1024)
     parser.add_argument("--gen", type=int, default=128)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--warmup", action="store_true",
+                        help="speed: a throwaway 1-token request at each depth first")
+    parser.add_argument("--gen-long", type=int, default=0,
+                        help="speed: also a GEN_LONG-token request; decode_slope_tok_s is the "
+                             "rate between it and the GEN-token one")
     parser.add_argument("--length", type=int, default=262144 - 64)
     args = parser.parse_args()
     ids = read_ids(args.ids)

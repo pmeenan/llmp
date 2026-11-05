@@ -1235,7 +1235,19 @@ std::uint64_t StepContext::ReadCells(std::size_t segment, const CellKey& cells) 
   // A block tensor's cells are blocks of the read cells.
   if (cells.block != 0)
     return std::min<std::uint64_t>(cells.capacity, Pad(read, cells.block) / cells.block);
-  return std::min<std::uint64_t>(cells.capacity, read);
+  const std::uint64_t cap = std::min<std::uint64_t>(cells.capacity, read);
+  // A per-position tensor's last partial pad: the capacity is the context at the cell padding
+  // (256), the cells past the context are backed and past every position (every mask hides them),
+  // and a read within the final pad of it takes the whole capacity. Without this a context that
+  // is not a multiple of 256 capped the widest read at the bare context, a count a kernel that
+  // takes padded cells only (the absorbed-MLA attention) refuses, so the runtime did not start
+  // (F5 review B1). Aligned reads below the capacity are multiples of the padding already, so
+  // only the read at or just under the context's end changes, for any component.
+  if (!cells.ring && !cells.fixed && !cells.per_row && !cells.recent && cells.cell_pad != 0 &&
+      cells.capacity >= 2 * std::uint64_t{cells.cell_pad} && cap < cells.capacity &&
+      cells.capacity - cap < cells.cell_pad)
+    return cells.capacity;
+  return cap;
 }
 
 std::expected<ir::TensorId, std::string> StepContext::Mask(std::size_t segment,

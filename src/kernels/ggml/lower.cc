@@ -3681,6 +3681,7 @@ std::expected<void, KernelFailure> Lowering::EmitSchedule() {
                      CheckFlashAttnVecCommon(node)
                  ? "ggml.flash_attn_ext.vec_common"
                  : "ggml.flash_attn_ext.mma_common";
+    if (head == 576 && CheckFlashAttnMmaMla(node)) return "ggml.flash_attn_ext.mma_mla";
     if (head != 256 && head != 512) return Refused("unsupported attention group head");
     if (head == 256 && node->src[1]->ne[2] > 0 && node->src[0]->ne[2] == 2 * node->src[1]->ne[2])
       return device_.flash_attn_vec256 && device_.flash_attn_vec256(node) ? kFlashAttnVec256Name

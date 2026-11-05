@@ -1,0 +1,86 @@
+{
+ "format": "llmp-glm-chat-golden/1",
+ "renderer": "transformers 5.22.1 render_jinja_template",
+ "template_sha256": "d63ad536c3c81880043e22ec7fd08db42b4d8fb7c89c7138bc562bfa25281375",
+ "now": "2026-10-02T12:34:56",
+ "bos_token": "[gMASK]",
+ "eos_token": "<|endoftext|>",
+ "cases": [
+  {
+   "name": "single-user",
+   "text": "[gMASK]<sop><|user|>What is 2+2?<|assistant|><think>"
+  },
+  {
+   "name": "system-user",
+   "text": "[gMASK]<sop><|system|>You are a helpful assistant.<|user|>Hello!<|assistant|><think>"
+  },
+  {
+   "name": "multi-turn",
+   "text": "[gMASK]<sop><|system|>Be brief.<|user|>Hi<|assistant|></think>Hello! How can I help?<|user|>Capital of France?<|assistant|><think>"
+  },
+  {
+   "name": "multi-turn-reasoning",
+   "text": "[gMASK]<sop><|user|>Hi<|assistant|></think>Hello!<|user|>Capital of France?<|assistant|><think>"
+  },
+  {
+   "name": "ending-assistant",
+   "text": "[gMASK]<sop><|user|>Hi<|assistant|></think>Hello!"
+  },
+  {
+   "name": "thinking-on",
+   "text": "[gMASK]<sop><|system|>Think first.<|user|>Prove that sqrt(2) is irrational.<|assistant|><think>"
+  },
+  {
+   "name": "thinking-off",
+   "text": "[gMASK]<sop><|user|>Hi<|assistant|></think>Hello!<|user|>Bye<|assistant|></think>"
+  },
+  {
+   "name": "effort-low",
+   "text": "[gMASK]<sop><|user|>Plan a trip.<|assistant|><think>"
+  },
+  {
+   "name": "tools-full-round",
+   "text": "[gMASK]<sop><|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search the web.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}}, \"required\": [\"query\"]}}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|system|>You can call tools.<|user|>Weather in Paris and Tokyo for 3 days, in celsius?<|assistant|></think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value><arg_key>days</arg_key><arg_value>3</arg_value><arg_key>unit</arg_key><arg_value>celsius</arg_value></tool_call><tool_call>get_weather<arg_key>city</arg_key><arg_value>東京</arg_value><arg_key>days</arg_key><arg_value>3</arg_value><arg_key>extra</arg_key><arg_value>{\"nested\": [1, 2.5, null, true]}</arg_value></tool_call><|observation|><tool_response>{\"temp\": 21, \"sky\": \"sunny\"}</tool_response><tool_response>{\"temp\": 18.5, \"sky\": \"rain\"}</tool_response><|assistant|></think>Paris: 21°C, sunny. Tokyo: 18.5°C, rain.<|user|>Thanks!<|assistant|><think>"
+  },
+  {
+   "name": "tools-only",
+   "text": "[gMASK]<sop><|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Search the web.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}}, \"required\": [\"query\"]}}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Find news about tokenizers.<|assistant|><think>"
+  },
+  {
+   "name": "tool-call-then-result",
+   "text": "[gMASK]<sop><|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Weather in Oslo?<|assistant|></think>Let me check.<tool_call>get_weather<arg_key>city</arg_key><arg_value>Oslo</arg_value></tool_call><|observation|><tool_response>cold</tool_response><|assistant|><think>"
+  },
+  {
+   "name": "unicode-content",
+   "text": "[gMASK]<sop><|system|>Réponds en français. 用中文也可以。<|user|>Tiếng Việt 😀 👨‍👩‍👧 \t tabs and  spaces  <|assistant|><think>"
+  },
+  {
+   "name": "whitespace",
+   "text": "[gMASK]<sop><|system|>  \n system with spaces 　<|user|>\n\n  question?  \n<|assistant|><think>"
+  },
+  {
+   "name": "content-with-tags",
+   "text": "[gMASK]<sop><|user|>Explain <think>, </think>, <|im_end|> and <tool_call> tags.<|assistant|><think>"
+  },
+  {
+   "name": "empty-content",
+   "text": "[gMASK]<sop><|user|><|assistant|><think>"
+  },
+  {
+   "name": "two-systems",
+   "text": "[gMASK]<sop><|system|>First.<|system|>Second.<|user|>Go.<|assistant|><think>"
+  },
+  {
+   "name": "user-after-user",
+   "text": "[gMASK]<sop><|user|>one<|user|>two<|assistant|><think>"
+  },
+  {
+   "name": "no-generation-prompt",
+   "text": "[gMASK]<sop><|user|>Hi"
+  },
+  {
+   "name": "long-history",
+   "text": "[gMASK]<sop><|system|>Count with me.<|user|>1<|assistant|></think>2<|user|>3<|assistant|></think>4<|user|>5<|assistant|></think>6<|user|>7<|assistant|><think>"
+  }
+ ]
+}

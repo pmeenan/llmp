@@ -474,9 +474,19 @@ struct PinnedStops {
 // final one) and is not a stop. a4c9919c...: openai/gpt-oss-120b@b5c939de
 // chat_template.jinja, ggml-org/gpt-oss-120b-GGUF@238abdd2 and
 // ggml-org/gpt-oss-20b-GGUF@ef9b12f2 tokenizer.chat_template.
-constexpr std::array<PinnedStops, 1> kPinnedStops{{
+// GLM-4.7-Flash: an assistant turn carries no end token of its own (the next
+// role's header, <|user|> or <|observation|>, closes it), so the probe finds
+// none. The model ends a turn with <|endoftext|>, or by starting the next
+// header: <|user|> (an answer) or <|observation|> (a tool call awaiting its
+// result). They are the GGUF's eos, eot and eom token IDs 154820, 154827 and
+// 154829 (llama.cpp lists exactly these three as end-of-generation tokens).
+// d63ad536...: unsloth/GLM-4.7-Flash-GGUF@0d32489e tokenizer.chat_template,
+// byte for byte zai-org/GLM-4.7-Flash@7dd20894's chat_template.jinja.
+constexpr std::array<PinnedStops, 2> kPinnedStops{{
     {"a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146",
      {"<|return|>", "<|call|>", "<|endoftext|>"}},
+    {"d63ad536c3c81880043e22ec7fd08db42b4d8fb7c89c7138bc562bfa25281375",
+     {"<|endoftext|>", "<|user|>", "<|observation|>"}},
 }};
 
 const PinnedStops* PinnedStopsFor(std::string_view sha256) {

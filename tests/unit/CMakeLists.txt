@@ -558,6 +558,15 @@ target_link_libraries(gpt_oss_chat_test PRIVATE llmp_chat llmp_tokenizer llmp_js
 llmp_gtest(gpt_oss_chat_test TEST_PREFIX unit. PROPERTIES LABELS "unit\\;models"
              ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
 
+# GLM-4.7-Flash's chat template through the interpreter, and the GGUF
+# tokenizer, against transformers (docs/experiments/m35-glm-4-7-flash/golden/).
+add_executable(glm_chat_test glm_chat_test.cc)
+target_include_directories(glm_chat_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+target_link_libraries(glm_chat_test PRIVATE llmp_chat llmp_tokenizer llmp_json llmp_base
+                                            llmp_test_golden)
+llmp_gtest(glm_chat_test TEST_PREFIX unit. PROPERTIES LABELS "unit\\;models"
+             ENVIRONMENT "LLMP_TEST_DATA=${tokenizer_data}")
+
 # The tokenizer and renderers against the references' token IDs on the real
 # vocabularies, and NFC against UCD's NormalizationTest: label `models` too,
 # since the files live on the Sparks.
@@ -1426,6 +1435,16 @@ if(LLMP_CUDA)
                                                       llmp_test_golden)
   target_include_directories(gpt_oss_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests")
   llmp_gpu_gtest(gpt_oss_gpu_test MODELS)
+
+  # GLM-4.7-Flash's absorbed MLA attention (head 576, V a view of K) on the
+  # device, planned and decomposed, against the reference executor (F5).
+  add_executable(glm_mla_gpu_test glm_mla_gpu_test.cc)
+  target_include_directories(glm_mla_gpu_test SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(glm_mla_gpu_test PRIVATE llmp_components llmp_planner
+                                                 llmp_reference_kernels llmp_ggml_kernels
+                                                 llmp_cuda_device_memory llmp_json)
+  llmp_gpu_gtest(glm_mla_gpu_test MODELS)
 endif()
 
 # Typed spatial component fragments use the common planner and CPU reference;
@@ -1835,6 +1854,12 @@ add_executable(gpt_oss_models_test gpt_oss_models_test.cc)
 target_link_libraries(gpt_oss_models_test PRIVATE llmp_import llmp_components llmp_model llmp_artifact
                                                   llmp_runtime llmp_json llmp_chat)
 llmp_gtest(gpt_oss_models_test TEST_PREFIX unit. PROPERTIES LABELS "unit\\;models")
+
+# GLM-4.7-Flash's archived Q8_0 GGUF normalized to its approved spec (F5; models).
+add_executable(glm_models_test glm_models_test.cc)
+target_link_libraries(glm_models_test PRIVATE llmp_import llmp_components llmp_model llmp_artifact
+                                              llmp_runtime llmp_json llmp_chat)
+llmp_gtest(glm_models_test TEST_PREFIX unit. PROPERTIES LABELS "unit\\;models")
 
 add_executable(import_mlx_normalize_test import_mlx_normalize_test.cc)
 target_link_libraries(import_mlx_normalize_test PRIVATE llmp_import llmp_components llmp_model llmp_artifact llmp_runtime llmp_json)

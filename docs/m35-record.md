@@ -1911,6 +1911,27 @@ pre-registration's prose would put at 0. Not done: the HF dialect does not read
 `layer_types`. Backlog: no `chat_template_kwargs`; the checkpoint's and the
 GGUF's templates differ on a system prompt with a reasoning directive; a
 per-role norm fold; the stale image pixel pin.
+## F5: GLM-4.7-Flash Q8_0 GGUF through the Q-gate (2026-11-05)
+
+[Report](experiments/m35-glm-4-7-flash/README.md). The `deepseek2` mapping
+needed no change. Absorbed MLA attention had no flash-attention recipe, so the
+runtime refused to start at its production chunk; `ggml.flash_attn_ext.mma_mla`
+(GGML's `<576, 512, ncols1, ncols2 4/16/32>` cases, V read from K's tile, a
+GQA ratio of 20) fixes it. The scores pass bounds written from llama.cpp's own
+geometry variance in all ten comparisons (both with the decomposed attention
+and with the recipe), speed is +19–22% prefill and +3% decode, and decode is
+now measured by slope because F1/F2/F4's wall-difference formula overstates
+llama.cpp's 32K decode by 11%. Failure recorded: the C12 greedy rule (llama.cpp's
+own breaks in four of five runs). The adversarial review (B1) found the runtime refused to start at any
+configured context that was not a multiple of 256: `StepContext::ReadCells` now reads a
+per-position tensor's whole capacity when the read lands in its last partial 256-cell pad (a
+layout-wide rounding of the context was tried and reverted: it broke DeepSeek's compressed capacities), and the recipe's
+capability is limited to 20 query heads over one KV head. A 12-slot diagnostic shows the
+C12 break is count-dependent (onset at 9 rows, the expert products' kernel switch) and
+independent of the other slots and the slot; the router-id log that would confirm a
+routing flip is a BACKLOG item. A trailing-layers key for a GGUF that keeps the NextN block
+was tried and removed unexplained (README "Not done"); `kv_cache_encoding = "q8_0"` on GLM
+refuses to start (README).
 
 ## S3: history-copy drafts (2026-11-04)
 

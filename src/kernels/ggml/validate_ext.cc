@@ -1660,6 +1660,80 @@ std::expected<void, KernelFailure> CheckFlashAttnMmaCommon(const ggml_tensor* no
   return {};
 }
 
+std::expected<void, KernelFailure> CheckFlashAttnMmaMla(const ggml_tensor* node) {
+  if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || !Bound(node) ||
+      !Bound(node->src[0]) || !Bound(node->src[1]) || !Bound(node->src[2]) ||
+      !Bound(node->src[3])) {
+    return Rejected("not a bound flash_attn_ext node with a mask");
+  }
+  const ggml_tensor* q = node->src[0];
+  const ggml_tensor* k = node->src[1];
+  const ggml_tensor* v = node->src[2];
+  const ggml_tensor* mask = node->src[3];
+  if (!IsF32(q) || !IsF32(node) || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
+      node->src[4] != nullptr) {
+    return Rejected("F32 Q, F16 K and V into F32, without sinks");
+  }
+  if (!std::isfinite(ParamF32(node, 0)) || ParamF32(node, 0) <= 0 || ParamF32(node, 1) != 0.0f ||
+      ParamF32(node, 2) != 0.0f || node->op_params[4] != 0) {
+    return Rejected("no ALiBi, no logit soft-capping and no sparse bound");
+  }
+  if (k->ne[1] % 256 != 0) {
+    return Rejected(
+        "the 576-wide kernel takes cells in multiples of 256 (upstream selects it only over padded "
+        "cells)");
+  }
+  if (q->ne[0] != 576 || k->ne[0] != 576 || v->ne[0] != 512) {
+    return Rejected("absorbed MLA is Q and K of 576 with V of 512");
+  }
+  std::initializer_list<const ggml_tensor*> operands = {node, q, k, v};
+  if (AnyEmpty(operands) || !AllSane(operands)) {
+    return Rejected("flash attention on an empty or unmeasurable tensor");
+  }
+  if ((k->ne[1] != v->ne[1] || k->ne[2] != v->ne[2] || k->ne[3] != v->ne[3]) ||
+      q->ne[2] % k->ne[2] != 0 || q->ne[3] != 1 || k->ne[3] != 1 || node->ne[0] != 512 ||
+      node->ne[1] != q->ne[2] || node->ne[2] != q->ne[1] || node->ne[3] != 1) {
+    return Rejected("multi-head attention whose shapes do not follow ggml_flash_attn_ext's");
+  }
+  // The kernel reads V from K's tile: V is K's first 512 columns, cell for
+  // cell, head for head.
+  if (v->data != k->data || v->nb[0] != k->nb[0] || v->nb[1] != k->nb[1] ||
+      (k->ne[2] > 1 && v->nb[2] != k->nb[2])) {
+    return Rejected("the 576-wide kernel reads V from K: V must be a view of K's cells");
+  }
+  if (q->nb[0] != sizeof(float) || k->nb[0] != sizeof(ggml_fp16_t) || !AlignedEverywhere(q, 16) ||
+      !AlignedEverywhere(k, 16) || !Packed(node) || !Aligned(node, 16)) {
+    return Rejected("contiguous rows at 16-byte strides, and a packed output");
+  }
+  if (Span(node) > kInt32Max || Span(q) > kInt32Max / ggml_type_size(q->type) ||
+      k->nb[2] > kInt32Max / static_cast<std::uint64_t>(std::max<std::int64_t>(1, k->ne[2] - 1))) {
+    return Rejected("flash attention beyond the kernel's output/Q/head 32-bit indexing");
+  }
+  for (const ggml_tensor* tensor : {q, k}) {
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+      if (std::cmp_greater(tensor->ne[i], kInt32Max) ||
+          ((tensor == q || i < 3) && tensor->nb[i] > kInt32Max)) {
+        return Rejected("flash attention beyond the kernel's 32-bit extents and strides");
+      }
+    }
+  }
+  if (!Bound(mask) || mask->type != GGML_TYPE_F16 || !AllSane({mask}) || !AllCurrent({mask}) ||
+      !Packed(mask) || !Aligned(mask, 4) || mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1] ||
+      mask->ne[2] != 1 || mask->ne[3] != 1 || mask->nb[1] % 4 != 0 || Span(mask) > kInt32Max ||
+      !Disjoint(node, mask, false)) {
+    return Rejected("MLA attention needs a current disjoint packed F16 additive mask");
+  }
+  if (!AllCurrent(operands)) {
+    return Rejected("a stale view");
+  }
+  for (const ggml_tensor* tensor : {q, k}) {
+    if (!Disjoint(node, tensor, /*in_place=*/false)) {
+      return Rejected("an output overlapping an operand");
+    }
+  }
+  return {};
+}
+
 std::expected<void, KernelFailure> CheckFlashAttnMma128(const ggml_tensor* node) {
   if (auto checked = CheckFlashAttnMmaCommon(node); !checked) return checked;
   if (node->src[0]->ne[0] != 128 || node->src[0]->ne[2] != node->src[1]->ne[2])

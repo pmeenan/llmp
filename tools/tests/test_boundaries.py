@@ -280,11 +280,19 @@ class Check(unittest.TestCase):
 
     def test_dimension_literals_and_comparison_rules(self):
         # Non-allowlist dimension integer literal in generic kernel file
-        for dim in (448, 576, 3072, 3840, 7918, 25600, 51505, 130800, 4202760):
+        for dim in (448, 577, 1152, 3072, 3840, 7918, 25600, 51505, 130800, 4202760):
             with self.subTest(dim=dim):
                 self.assertEqual(self.check({"src/kernels/ggml/custom.cc": f"int dim = {dim};\n"}), [
                     f"src/kernels/ggml/custom.cc:1: uses integer literal {dim}, which is not an allowed constant",
                 ])
+        # GGML's compiled absorbed-MLA head, 512 + 64, is an allowed constant and may be
+        # compared with == and !=; only it among the values above 512 (slice F5).
+        self.assertEqual(self.check({
+            "src/kernels/ggml/capabilities.cc": "bool f(int k) { return k == 576 || 576 != k; }\n"}), [])
+        self.assertEqual(self.check({"src/kernels/ggml/capabilities.cc": "bool f(int k) { return k == 1152; }\n"}), [
+            "src/kernels/ggml/capabilities.cc:1: uses integer literal 1152, which is not an allowed constant",
+            "src/kernels/ggml/capabilities.cc:1: compares == against integer literal 1152 > 512",
+        ])
         # Allowlist integer literal passes
         self.assertEqual(self.check({"src/kernels/ggml/custom.cc": "int dim = 256;\n"}), [])
 

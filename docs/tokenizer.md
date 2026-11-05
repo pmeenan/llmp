@@ -734,7 +734,10 @@ formats: a format whose turns end in more than one way, or that also
 closes channels inside a turn (harmony's `<|call|>`, `<|return|>` and
 `<|end|>`), needs its family's own stop rules before it serves; those are
 pinned to the template's hash (`chat/template.cc` `kPinnedStops`: gpt-oss's
-harmony template stops at `<|return|>`, `<|call|>` and `<|endoftext|>`).
+harmony template stops at `<|return|>`, `<|call|>` and `<|endoftext|>`;
+GLM-4.7-Flash's, whose turns carry no end token and are closed by the next
+role's header, at `<|endoftext|>`, `<|user|>` and `<|observation|>`, the
+GGUF's eos, eot and eom IDs 154820, 154827 and 154829).
 
 ### The template interpreter
 

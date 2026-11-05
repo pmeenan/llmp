@@ -1671,6 +1671,33 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   Supports Kimi Delta Attention (`attention.kda`), split `k_b`/`v_b` MLA projections
   (`attention.mla`), and unweighted QK-norm with YaRN RoPE scaling.
 
+## GLM-4.7-Flash Q8_0 GGUF
+
+- **Architecture:** `deepseek2` (`spec/mappings/mla.cc` `DeepSeek2Mapping`): 47 layers of
+  `attention.mla` (split `k_b`/`v_b`, 20 heads, q-LoRA 768, latent 512 + rotary 64) over
+  one dense SwiGLU layer and 46 `ffn.moe` (64 experts, 4 used, sigmoid routing with bias, route
+  scale 1.8, one shared expert); no rope scaling, trained context 202,752.
+- **Checkpoint:** `unsloth/GLM-4.7-Flash-GGUF@0d32489e`, `GLM-4.7-Flash-Q8_0.gguf`
+  (31,842,799,968 bytes, SHA-256 `8c0922b03326932a40315ce92bbee01cc836ad18664268019143c898bdd7dd0b`).
+  The other 27 GGUF quantizations and `zai-org/GLM-4.7-Flash` (BF16) are **not archived and not run**.
+  The file carries no NextN (MTP) block, so GLM's drafter has no source here.
+- **Artifact:** v1 `47f677bbed711a27ca1aea91f7879ee30392dfb3bdef7fbb130f93afe070f829` by
+  `llmp import`, pinned in `runtime/approvals.cc` (`glm-4.7-flash-q8_0`: context 202,752, 12 slots).
+- **Chat template:** `d63ad536…`, equal to `zai-org/GLM-4.7-Flash@7dd20894`'s (no divergence);
+  interpreted, stops `<|endoftext|>`, `<|user|>`, `<|observation|>`, tool calls `GlmToolCalls`;
+  renders as transformers does on 19 of 19 conversations and tokenizes as llama.cpp does on 19 of 19.
+  The chat route answers a plain turn, a tool call and a tool result, and returns the model's
+  thinking in the response's `reasoning` field (streamed and not: the template opens `<think>` and
+  the route's `<think>`/`</think>` token pair splits it from `content`); the interpreter's split is
+  held to the template golden (`GlmChat.ThinkingSplitsIntoReasoningAndAnswerAsTheTemplateOpensIt`).
+- **Evidence ([report](experiments/m35-glm-4-7-flash/README.md)):** teacher-forced scores against
+  llama.cpp v0.6.0 pass bounds written from its own variance (short mean |ΔNLL| 0.063–0.068 ≤ 0.086, depth
+  0.067–0.070 ≤ 0.088; 10 of 10). Speed: prefill +21.8%/+18.8% at 8K/32K, decode +3.3%/+2.8%
+  (medians of five, engines alternated); C1–C12 +5.9%, +6.1%, +11.3%, +2.2%, −5.0%; swap exact
+  (slowest row 2.93 s); 202,000 tokens in 827 s against llama.cpp's 881 s; shared-mode memory 1.05x.
+  **Recorded failure:** the C12 greedy rule (llama.cpp's own breaks it in four of five runs).
+  Absorbed MLA attention runs GGML's D576/512 tensor-core kernel (`ggml.flash_attn_ext.mma_mla`).
+
 ## gpt-oss-120b GGUF MXFP4
 
 - **Architecture:** `gpt-oss` (`spec/mappings/frontier.cc`): 36 layers,

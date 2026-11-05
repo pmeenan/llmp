@@ -217,6 +217,7 @@ const std::array kScratchPlanners = std::to_array<ScratchEntry>({
     {"ggml.flash_attn_ext.vec", &Attention<&PlanFlashAttnVec>},
     {"ggml.flash_attn_ext.vec_common", &Attention<&PlanFlashAttnVecCommon>},
     {"ggml.flash_attn_ext.mma_common", &Attention<&PlanFlashAttnMmaCommon>},
+    {"ggml.flash_attn_ext.mma_mla", &Attention<&PlanFlashAttnMmaMla>},
     {kFlashAttnVec256Name, &Attention<&PlanFlashAttnVec256>},
     {kFlashAttnVecQ8Name, &Attention<&PlanFlashAttnVecQuant>},
     {kFlashAttnVecQ4Name, &Attention<&PlanFlashAttnVecQuant>},

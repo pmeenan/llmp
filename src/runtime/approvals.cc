@@ -158,6 +158,15 @@ constexpr std::array kGptOss120bGgufSources{
                   63387346208ULL},
 };
 
+// unsloth/GLM-4.7-Flash-GGUF@0d32489e Q8_0 (F5, docs/experiments/
+// m35-glm-4-7-flash): Q8_0 projections, embedding and head, F32 norms, router
+// and expert bias; no folds, no NextN block in the file.
+constexpr std::array kGlm47FlashQ8Sources{
+    SourceReceipt{"GLM-4.7-Flash-Q8_0.gguf",
+                  "8c0922b03326932a40315ce92bbee01cc836ad18664268019143c898bdd7dd0b",
+                  31842799968ULL},
+};
+
 constexpr std::array kQwen38GgufSources{
     SourceReceipt{"Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00003.gguf",
                   "268f81fdedf3149a538f252308927a4d5d1f6e062c178568a51e3b519744f8a8", 10946624ULL},
@@ -658,6 +667,21 @@ constexpr std::array kApprovals{
              .inventory = "afb25698f15cf33d54ec0f49fdbb184882fa7fba1749e9f9098beb7b58cb3711",
              .spec = "93ebbd1d7f0b329800dab020d6439cc799b09b7f7750924a6689602fce441b60",
              .max_context = 131072,
+             .max_slots = 12},
+    // unsloth's GLM-4.7-Flash Q8_0 GGUF (slice F5, docs/experiments/m35-glm-4-7-flash):
+    // the Q-gate's envelope (context 202,752 as the file states, 12 slots; D-102: no
+    // count cap from a speed cell). Failed cell recorded, 2026-11-05: the C12
+    // greedy rule (request 5 parts at step 24, solo margin 9.232 nats; llama.cpp's own
+    // C12 breaks it in four of five runs); README section 6.
+    Approval{.name = "glm-4.7-flash-q8_0",
+             .label = "GLM-4.7-Flash GGUF",
+             .architecture = "deepseek2",
+             .container = "gguf",
+             .sources = kGlm47FlashQ8Sources,
+             .tensors = 844,
+             .inventory = "ea2a9e2d1d882396c844af505f36618cdb2472daca8031113afc4371f50fbea8",
+             .spec = "a9702eeb8fea5f02d7fae03b90d0663bad70bb9aff4fb531f0570a38335ebca7",
+             .max_context = 202752,
              .max_slots = 12},
     // Three shards, UD-IQ3_XXS. The writer verified their whole streams while
     // publishing; admission checks their receipts and the complete stored

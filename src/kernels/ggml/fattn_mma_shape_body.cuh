@@ -32,7 +32,8 @@ std::expected<::llmp::kernels::ggml::detail::MmaKernelShape, std::string> MmaSha
   const int nwarps = nthreads / warp_size;
   const bool swizzled = ggml_cuda_fattn_mma_get_swizzled(D, V, ncols, cc);
   const int stride_tile_k = swizzled ? nbatch_k2 : nbatch_k2 + 4;
-  const int stride_tile_v = swizzled ? nbatch_v2 : nbatch_v2 + 4;
+  // Head 576 reads V from K's tile (V_is_K_view): one stride for both.
+  const int stride_tile_v = D == 576 ? stride_tile_k : (swizzled ? nbatch_v2 : nbatch_v2 + 4);
   const auto size = [](int value) { return static_cast<std::size_t>(value); };
   const std::size_t half2_size = sizeof(half2);
   const std::size_t kv_1stage =
@@ -47,7 +48,7 @@ std::expected<::llmp::kernels::ggml::detail::MmaKernelShape, std::string> MmaSha
       std::max(combine_bytes, q_in_reg ? std::max(q_bytes, kv_bytes + mask_bytes)
                                        : q_bytes + kv_bytes + mask_bytes);
   const auto kernel = flash_attn_ext_f16<D, V, kColumns, kGroup, /*use_logit_softcap=*/kSoftcap,
-                                         /*V_is_K_view=*/false, kSparse>;
+                                         /*V_is_K_view=*/D == 576, kSparse>;
   // As the case does before launch_fattn queries the occupancy.
   cudaError_t error = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                            static_cast<int>(shared));

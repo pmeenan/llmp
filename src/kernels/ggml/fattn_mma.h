@@ -69,6 +69,10 @@ MmaCase FlashAttnMmaCase128Group8(int columns);
 std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeCommon(int head, int value, int columns,
                                                                    int device, int group = 1);
 MmaCase FlashAttnMmaCaseCommon(int head, int value, int columns, int group = 1);
+// The absorbed-MLA case, head 576 and value 512 (fattn_mma_mla.cu): group
+// (query heads a tile) 4, 16 or 32, and the column tiles upstream picks for it.
+std::expected<MmaKernelShape, std::string> FlashAttnMmaShapeMla(int columns, int group, int device);
+MmaCase FlashAttnMmaCaseMla(int columns, int group);
 
 }  // namespace llmp::kernels::ggml::detail
 
