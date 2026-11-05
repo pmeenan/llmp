@@ -17,17 +17,19 @@
 //   before the first native run; this test prints its SHA-256 first).
 // - Ragged batches of 2 and 4 against each request alone, each batch run
 //   twice in different orders (a replayed step writing stale ports or rows
-//   would show): every member within its batched bound of solo, and within
-//   its own quality bound against the reference truth, the bound it meets
+//   would show): every member within its own quality bound against the
+//   reference truth (|batched - solo| printed, not gated), the bound it meets
 //   alone (slice J1b; a request the reference does not answer: no farther
-//   from upstream's answer than alone by more than the pooled bound).
-//   LLMP_DIAGNOSTIC_PROMPTS_ALONE=0 joins the prompts (J1b's joined arm,
-//   docs/experiments/m35-j1b-qwen35-joined-quality). Exact: each
-//   composition again is bit-equal where its head geometry is the first
-//   run's (and twice in a row always); one request's answers in one
-//   geometry and position are bit-equal with two different peers, and with
-//   a peer of the same length and spans but other content (no cross-owner
-//   state; slice J1).
+//   from upstream's answer than alone by more than the pooled bound), or an
+//   owner-accepted exception (slice J1c). The prompts join (qwen35's policy
+//   since J1c); LLMP_DIAGNOSTIC_PROMPTS_ALONE=1 runs them alone (the A/B
+//   arm, docs/experiments/m35-j1c-qwen35-joined-adopt). One request beside
+//   peers of two other lengths: within its bound against the reference
+//   beside each. Exact: each composition again is bit-equal where its head
+//   geometry is the first run's (and twice in a row always); one request's
+//   answers in one geometry and position are bit-equal beside a peer of the
+//   same length and spans but other content (no cross-owner state; slice
+//   J1).
 // - No state outlives a request (the token stage's branches empty, live
 //   state back to its value before); the typed ports are exactly the
 //   geometry's rows; a cancelled request (between units) answers nothing
@@ -419,8 +421,12 @@ class DecisionServingGpu : public ::testing::Test {
     return true;
   }
 
+  // `accepted`: a case's owner-accepted quality bound against the
+  // reference in a batch, in place of the one it meets alone (slice J1c's
+  // recorded exceptions, docs/experiments/m35-j1c-qwen35-joined-adopt).
   void RunAll(std::string_view experiment, std::string_view bounds_key,
-              std::string_view bounds_file = "bounds.json") {
+              std::string_view bounds_file = "bounds.json",
+              const std::map<std::size_t, double>& accepted = {}) {
     auto bounds = LoadBounds(experiment, bounds_key, bounds_file);
     ASSERT_TRUE(bounds) << bounds.error();
     ASSERT_GT(bounds->probability, 0);
@@ -541,8 +547,8 @@ class DecisionServingGpu : public ::testing::Test {
                   seconds[c]);
 
     // Ragged batches, each twice in different orders, and every request
-    // beside a peer: each member within its batched bound of solo, and
-    // within its own quality bound against the reference truth (the bound
+    // beside a peer: each member within its own quality bound against the
+    // reference truth (the bound
     // it meets alone; J1b's prereg-j1b.json). A request the reference does
     // not answer (llama.cpp's record differs): no farther from upstream's
     // answer than alone, by at most the pooled bound.
@@ -561,11 +567,15 @@ class DecisionServingGpu : public ::testing::Test {
         const double d = Worst((*out)[i], solo[c]);
         batch_worst = std::max(batch_worst, d);
         case_batched[c] = std::max(case_batched[c], d);
-        EXPECT_LE(d, bounds->BatchedOf(c)) << "case " << c << " in a batch of " << batch.size();
+        // |batched - solo| is agreement with this engine's own solo answer,
+        // printed below, not gated (AGENTS.md rule 11; prereg-j1b.json's
+        // joined_vs_solo): a joined step's rows change a product's numerics.
+        // Quality against the reference is the gate.
         if (!cases_[c].truth.empty()) {
           const double q = WorstOf((*out)[i], cases_[c].truth);
           case_quality[c] = std::max(case_quality[c], q);
-          EXPECT_LE(q, bounds->ProbabilityOf(c))
+          const auto exception = accepted.find(c);
+          EXPECT_LE(q, exception != accepted.end() ? exception->second : bounds->ProbabilityOf(c))
               << "case " << c << " in a batch of " << batch.size() << " against the reference";
         } else if (!cases_[c].upstream.empty()) {
           const double alone = WorstOf(solo[c], cases_[c].upstream);
@@ -581,7 +591,12 @@ class DecisionServingGpu : public ::testing::Test {
       first_heads.emplace(batch, decision_->head_geometry());
     }
     for (std::size_t c = 0; c < cases_.size(); ++c) {
-      if (!cases_[c].truth.empty())
+      if (!cases_[c].truth.empty() && accepted.contains(c))
+        std::printf(
+            "case %zu: batched worst |p - truth| %.6g (accepted exception %.6g; alone bound "
+            "%.6g); |p - solo| %.6g\n",
+            c, case_quality[c], accepted.at(c), bounds->ProbabilityOf(c), case_batched[c]);
+      else if (!cases_[c].truth.empty())
         std::printf("case %zu: batched worst |p - truth| %.6g (bound %.6g); |p - solo| %.6g\n", c,
                     case_quality[c], bounds->ProbabilityOf(c), case_batched[c]);
       else
@@ -653,7 +668,12 @@ class DecisionServingGpu : public ::testing::Test {
           static_cast<double>(cases_[4].ids.size()) / one);
     }
 
-    // Contamination: case 0 at position 0 of one geometry with two peers.
+    // Case 0 at position 0 of one geometry beside peers of two other
+    // lengths: within its quality bound against the reference beside each
+    // (slice J1c). Not bit-equal: a joined prompt step's rows are its
+    // owners' together, and a product's numerics follow the step's rows
+    // (J1b). Cross-owner state is the exact check below (same lengths,
+    // other content).
     {
       const std::array first{std::size_t{0}, std::size_t{4}};
       const std::array second{std::size_t{0}, std::size_t{5}};
@@ -662,7 +682,16 @@ class DecisionServingGpu : public ::testing::Test {
       auto b = Decide(second);  // the geometry holds case 5: the same graphs
       EXPECT_EQ(decision_->head_geometry(), geometry);
       ASSERT_TRUE(a && b);
-      EXPECT_TRUE(BitEqual((*a)[0], (*b)[0])) << "case 0 depends on its peer";
+      ASSERT_FALSE(cases_[0].truth.empty());
+      const double qa = WorstOf((*a)[0], cases_[0].truth), qb = WorstOf((*b)[0], cases_[0].truth);
+      const auto exception = accepted.find(0);
+      const double bound0 = exception != accepted.end() ? exception->second : bounds->ProbabilityOf(0);
+      EXPECT_LE(qa, bound0) << "case 0 beside case 4 against the reference";
+      EXPECT_LE(qb, bound0) << "case 0 beside case 5 against the reference";
+      std::printf(
+          "peer lengths: case 0 beside 4 |p - truth| %.6g, beside 5 %.6g (bound %.6g); "
+          "|beside 4 - beside 5| %.6g\n",
+          qa, qb, bound0, Worst((*a)[0], (*b)[0]));
     }
     // And case 0 at position 0 beside case 4, and beside case
     // 4's record with other content at the same length and spans (tokens
@@ -752,7 +781,11 @@ TEST_F(DecisionServingGpu, ClefFlashQ4KmAgainstLlamaCpp) {
   Open("2caec9568e12109437bb9a8820e393697ced66ef52e279ee00c4f683449a79e0", kExperiment, "fp32",
        "m35-p1-clef-decision-gguf-q4-k-m", kGgufCompared);
   if (HasFatalFailure()) return;
-  RunAll("m35-p1-clef-decision-gguf-q4-k-m", "clef-flash-gguf", "bounds-v4.json");
+  // Request 2 joined: 0.00207 and 0.00215 from llama.cpp in two batches of
+  // 4 against its alone bound of 0.00205 (twice llama.cpp's own spread for
+  // it); accepted at 0.00215 (owner, 2026-11-05; slice J1c's README).
+  RunAll("m35-p1-clef-decision-gguf-q4-k-m", "clef-flash-gguf", "bounds-v4.json",
+         {{std::size_t{2}, 0.00215}});
 }
 TEST_F(DecisionServingGpu, ClefFlashQ80AgainstLlamaCpp) {
   Open("b123e24c24a0e68d8076e9f034fef7104e904c2f352c1083eaee62374b4222c6", kExperiment, "fp32",

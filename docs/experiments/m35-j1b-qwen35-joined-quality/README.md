@@ -14,6 +14,11 @@ J1b asks two things:
 - **Part B:** does joining pass on quality?
 
 **Verdict:** **not adopted; `prompts_alone` stays set for `qwen35`.**
+**Superseded by slice J1c** ([report](../m35-j1c-qwen35-joined-adopt/README.md),
+2026-11-05), which adopted this capped design for `qwen35` and `clef`. The
+owner accepted the two failures below as exceptions. J1c also explains
+the C1 slowdown under "Unexplained" below: on first use of each slot, the
+plan cache pays one lowering. Joining itself does not slow C1.
 - **Quality fails on one request.** Clef-Flash Q4_K_M request 2 is 0.00215
   from llama.cpp's answer against its per-request bound of 0.00205. That
   bound is v4's tightest: twice llama.cpp's own spread for that request.

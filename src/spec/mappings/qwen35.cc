@@ -398,6 +398,20 @@ constexpr auto kClefAuxiliary = [] {
       "clef.attention.layer_norm_epsilon", "the decision head's LayerNorm epsilon (its own stage)"};
   return out;
 }();
+// The generic decoder policy (kDensePolicies) with joined prompt chunks, a
+// joined step at most 2,048 rows: GGML's MMQ products lose per-row rate past
+// that width on a GB10 (slice J1b, docs/experiments/m35-j1b-qwen35-joined-quality,
+// which measured the bound and gated joining on quality against the
+// references). Adopted in slice J1c (m35-j1c-qwen35-joined-adopt), with
+// Clef-Flash Q4_K_M request 2's joined 0.00207/0.00215 against its 0.00205
+// bound an accepted exception (owner, 2026-11-05). Nothing crosses owners:
+// answers are bit-equal beside peers of other content at equal lengths.
+// The dense and Clef backbone mappings only: the routed-expert GGUF mapping
+// and the MTP drafter keep the generic policy (not measured joined).
+constexpr std::array kQwen35Policies = {
+    PolicyRule{.text = kDensePolicies[0].text, .prompts_alone = false, .joined_prompt_rows = 2048},
+};
+
 constexpr Mapping kQwen35Mapping{
     .architecture = "qwen35",
     .source_architectures = kQwen35SourceArchitectures,
@@ -418,15 +432,8 @@ constexpr Mapping kQwen35Mapping{
     // (true: linear attention); it must agree with the interval schedule.
     .layer_flags_key = "attention.recurrent_layers",
     .layer_flag_type = 'l',
-    // Prompts prefill alone (kDensePolicies). Joined prefill was measured
-    // twice and not adopted: J1 (docs/experiments/m35-j1-qwen35-joined-prefill)
-    // gated on equality to solo; J1b (m35-j1b-qwen35-joined-quality) gated on
-    // quality against the references, with joined steps held to 2,048 rows
-    // (PolicyRule::joined_prompt_rows), and Clef-Flash Q4_K_M's request 2
-    // missed its per-request bound against llama.cpp (0.00215 vs 0.00205).
-    // Nothing crosses owners: answers are bit-equal beside peers of other
-    // content at equal lengths.
-    .policies = kDensePolicies,
+    // Prompts join, at most 2,048 rows a joined step (kQwen35Policies).
+    .policies = kQwen35Policies,
     .containers = kQwen35Containers,
     .tensor_aliases = kQwen35TensorAliases,
     .key_aliases = kQwen35KeyAliases,
@@ -660,6 +667,7 @@ constexpr Mapping kQwen35MoeGgufMapping = [] {
   m.source_architectures = {};
   m.key_prefix = "qwen35moe";
   m.trailing_layers_key = "nextn_predict_layers";
+  m.policies = kDensePolicies;  // prompts alone: joined prefill not measured here
   m.containers = kQwen35MoeContainers;
   m.auxiliary = kQwen35MoeAuxiliary;
   return m;

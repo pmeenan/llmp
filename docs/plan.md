@@ -2592,8 +2592,19 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
       llama.cpp's own `/v1/systemone` within bounds from the references'
       variance (Clef-Flash's GGUFs against per-request bounds-v4, registered after v2 failed Q8_0: an accepted exception), batches equal solo, and the TypeSafe SDKs work
       unmodified ([P1 report](experiments/m35-p1-clef-decision/README.md)).
+      Batched records' prompt chunks join, at most 2,048 rows a joined step
+      (slice J1c, [report](experiments/m35-j1c-qwen35-joined-adopt/README.md)).
+      A batch of 4 takes 0.69 to 0.85 of the time of its records in turn,
+      and every member is within its quality bound against the reference.
+      Three accepted exceptions (owner and orchestrator, 2026-11-05):
+      - Clef-Flash Q4_K_M request 2 joined at 0.00215, against 0.00205
+        alone;
+      - peer-length bit-equality became a quality check;
+      - `|batched − solo|` is printed, not gated.
+
+      Slices J1 and J1b measured joining and did not adopt it.
       Open: Clef-Omni (P1b); an explicit 262,144 context refuses at setup (the
-      default, twice the record's `max_length`, serves); batches gain nothing at these record lengths because the backbone's prompt chunks run alone (joining them measured 1.2 to 1.6 times faster; slice J1 found no cross-owner leak but answers moving with their peers' lengths past the references' batched spread on 5 of 6 models, so it was not adopted: docs/experiments/m35-j1-qwen35-joined-prefill; J1b's quality gate against the references, with joined steps held to 2,048 rows, made batches of 4 0.69 to 0.85 of the time but missed one Clef-Flash Q4_K_M request's bound, 0.00215 against 0.00205, so it stays unadopted: docs/experiments/m35-j1b-qwen35-joined-quality); Clef-Flash's GGUFs carry a fixed ~11 ms a request (11 to 16% behind llama.cpp at 142 to 258 tokens; `ReleaseIdleState`, the token stage's request and the head), owed*;
+      default, twice the record's `max_length`, serves); Clef-Flash's GGUFs carry a fixed ~11 ms a request (11 to 16% behind llama.cpp at 142 to 258 tokens; `ReleaseIdleState`, the token stage's request and the head), owed*;
       owed speed debt (D-085): the
       Clef-Flash backbone's D256 attention at 4 query heads a KV head runs
       GGML's vector kernel for prefill until its grouped MMA instance is
@@ -3910,7 +3921,12 @@ partial-retention benefit workload are pinned before acceptance runs
       `d3374c67`, against 1.42 GB in M3; the remainder), planning cost (R10
       collapsed the duplicate per-owner step builds of joined prompt batches;
       what remains is the per-new-shape plan build, about 12 against 9 ms,
-      and decode-first lookahead for a new shape), the roughly 0.25 s
+      and decode-first lookahead for a new shape), slot-independent plans
+      (a plan's key holds each segment's slot because lowering binds the
+      owner's state addresses, so the first use of each slot pays its own
+      lowering: about 0.11 s for qwen35's 1,024-row prompt step, every
+      model alike; slice J1c, [report](experiments/m35-j1c-qwen35-joined-adopt/README.md#1-the-c1-slowdown-the-plan-caches-first-use-of-a-slot);
+      binding state addresses per run would plan each shape once), the roughly 0.25 s
       workspace mapping in a Qwen3.8 swap, the decode-template leads (vector
       template register blocking at 16 rows, a grouped warp-per-row decode
       variant, multi-stage tiles), one-shape-per-band probes for the graph

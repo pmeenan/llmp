@@ -1156,22 +1156,29 @@ TEST(MappingTest, Gemma4SpecsFromTheirTablesAndProfiles) {
   }
 }
 
-// Slices J1 and J1b (docs/experiments/m35-j1-qwen35-joined-prefill,
-// m35-j1b-qwen35-joined-quality): Qwen3.5's mappings (the dense and
-// routed-expert ones, the Clef backbone over its tables, the MTP drafter)
-// keep the generic decoder's solo prompt chunks; joined prefill was measured
-// and not adopted. Joined, a Clef-Flash Q4_K_M decision misses its
-// per-request quality bound against llama.cpp. No rule bounds joined rows.
-TEST(MappingTest, Qwen35PromptsPrefillAlone) {
-  for (const Mapping* m : {&mappings::Qwen35Mapping(), &mappings::ClefBackboneMapping(),
-                           &mappings::Qwen35MoeGgufMapping(), &mappings::Qwen35MtpMapping(),
-                           &mappings::Qwen2Mapping()}) {
+// Slices J1b and J1c (docs/experiments/m35-j1b-qwen35-joined-quality,
+// m35-j1c-qwen35-joined-adopt): Qwen3.5's dense mapping and the Clef
+// backbone over its tables join prompt chunks, a joined step at most 2,048
+// rows (the products' measured efficient width on a GB10); the routed-expert
+// GGUF mapping, the MTP drafter and the other generic decoders (Qwen2's
+// here) keep the generic policy's solo prompt chunks.
+TEST(MappingTest, Qwen35PromptsJoinUnder2048) {
+  struct Expected {
+    const Mapping* mapping;
+    bool joins;
+  };
+  for (const Expected e : {Expected{&mappings::Qwen35Mapping(), true},
+                           Expected{&mappings::ClefBackboneMapping(), true},
+                           Expected{&mappings::Qwen35MoeGgufMapping(), false},
+                           Expected{&mappings::Qwen35MtpMapping(), false},
+                           Expected{&mappings::Qwen2Mapping(), false}}) {
+    const Mapping* m = e.mapping;
     const std::vector<SourceValue> none;
     auto rule = DefaultRule(*m, none, {.context = 8192, .slots = 4},
                             {.architecture = m->architecture, .container = "gguf"});
     ASSERT_TRUE(rule.has_value() && *rule != nullptr) << m->architecture;
-    EXPECT_TRUE((*rule)->prompts_alone) << m->architecture;
-    EXPECT_EQ((*rule)->joined_prompt_rows, 0U) << m->architecture;
+    EXPECT_EQ((*rule)->prompts_alone, !e.joins) << m->architecture;
+    EXPECT_EQ((*rule)->joined_prompt_rows, e.joins ? 2048U : 0U) << m->architecture;
     EXPECT_FALSE((*rule)->owners_alone) << m->architecture;
     EXPECT_EQ((*rule)->text, "max_decode_rows 16\nvector_rows 16\n") << m->architecture;
   }

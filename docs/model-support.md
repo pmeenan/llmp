@@ -1590,7 +1590,11 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   on 17 of 18; the exception is a non-NFC input, which the GGUF tokenizer
   does not normalize ([report](experiments/m35-qwen38-27b/README.md#7-chat-template)).
 - **Decoding:** greedy; literal completions and target likelihoods;
-  batched decode across up to 12 requests; speculative with its
+  batched decode across up to 12 requests; prompt chunks of concurrent requests join, at
+  most 2,048 rows a joined step (slice J1c,
+  [report](experiments/m35-j1c-qwen35-joined-adopt/README.md): waves of 8 × 64-ID
+  prompts reach first token in 0.57 of the alone time, 1,024-ID waves within 3%, chat
+  decode unchanged); speculative with its
   [MTP drafter](#qwen38-27b-mtp-drafter-q4_0) when the configuration names
   it (slice P2a). DFlash2 drafting is not wired (slice P2b).
 - **Verified (spark-b, 2026-11-03, against llama.cpp v0.6.0 `d8123504`,
@@ -1855,9 +1859,24 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   llama.cpp v0.6.0's own `/v1/systemone` on the 5 requests it renders as upstream does;
   Clef BF16 0.0074 (0.0137, upstream over transformers BF16; float32 does not fit a
   Spark), Q4_K_M 0.0052 (0.0141) and Q8_0 0.0026 (0.0157) against llama.cpp. Ragged
-  batches of 2 and 4 equal solo within the bounds, a request is bit-equal under other
-  peers, and no state outlives a request. Concurrent HTTP requests to one model run as
-  one batch (each member's record prepared and refused alone), but gain nothing at these lengths: the backbone's policy runs prompt chunks alone, so a batch of 4 costs what its records cost in turn (joining them was 1.2 to 1.6 times faster; slices J1 and J1b did not adopt it: J1b's quality gate, with joined steps held to 2,048 rows, missed one Clef-Flash Q4_K_M request's bound, 0.00215 against 0.00205). TypeSafe's Python 0.7.2 and JS 0.6.0 SDKs work
+  batches of 2 and 4 keep every member within its bound against the reference. A
+  request is bit-equal beside a peer of other content at the same lengths, and no state
+  outlives a request. Concurrent HTTP requests to one model run as one batch, and each
+  member's record is prepared and refused alone.
+  - **Joined prompt chunks** (slice J1c, [report](experiments/m35-j1c-qwen35-joined-adopt/README.md)):
+    the backbone's prompt chunks join, at most 2,048 rows a joined step. A batch of 4
+    takes 0.69 to 0.85 of the time of its records in turn: Flash BF16 0.405 against
+    0.573 s, Clef BF16 1.231 against 1.788 s (medians of five, alternated).
+  - **Three accepted exceptions (2026-11-05):**
+    - Clef-Flash Q4_K_M request 2 joined is 0.00215 from llama.cpp, against 0.00205
+      alone (owner).
+    - A request beside peers of other lengths is no longer required bit-equal: a
+      product's numerics follow the step's rows (owner).
+    - `|batched − solo|` is printed, not gated (orchestrator). Joined, Clef Q4_K_M
+      request 4 is 0.0327 from its solo answer, against the old 0.0141; it is 0.0284
+      from upstream, within its 0.0425 bound.
+
+  TypeSafe's Python 0.7.2 and JS 0.6.0 SDKs work
   unmodified. A decision model's context defaults to twice its record's `max_length`
   (32,768); an explicit 262,144 refuses at setup in the D256 vector attention. Clef-Omni
   needs its own thinker and encoders (P1b); its head code is refused at import. The head

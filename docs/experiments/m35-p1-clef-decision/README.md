@@ -367,7 +367,19 @@ batch's records prefill one after another.
     - One request still missed: Flash Q4_K_M case 2 was 0.00215 against
       its v4 bound of 0.00205.
     - A peer of another length changes a request's bits.
-    - So `prompts_alone` stays set.
+    - So `prompts_alone` stayed set.
+  - **J1c adopted it** ([report](../m35-j1c-qwen35-joined-adopt/README.md),
+    2026-11-05). The qwen35 and Clef backbone mappings join prompt chunks,
+    at most 2,048 rows a joined step.
+    - Three owner-accepted exceptions:
+      - Flash Q4_K_M case 2 is held to 0.00215 joined;
+      - the peer-length bit-equality check became a quality check;
+      - `|batched − solo|` is printed, not gated. Joined, Clef Q4_K_M
+        case 4 is 0.0327 from solo, against 0.0141.
+    - Every request is within its bound against the reference. The
+      content-independence and fixed-geometry exact checks pass.
+    - A batch of 4 takes 0.69 to 0.85 of the alone arm's time (medians of
+      five, alternated).
 - **When batching gains**: once records join one prefill (above), for
   records short enough that one does not fill the GPU; the head's own
   batch already runs as one (one typed-stage call per batch). Long records

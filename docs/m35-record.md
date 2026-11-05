@@ -2026,3 +2026,28 @@ near-tie rule. Evidence:
     one long prompt (one run each);
   - a lone prompt ran 11% slower with joining allowed (unexplained).
 
+
+## J1c: joined prefill for qwen35, adopted (2026-11-05)
+
+[Report](experiments/m35-j1c-qwen35-joined-adopt/README.md). The rules are in
+`prereg-j1c.json`, which every final job hashed into its log.
+
+- **C1 explained.** Plans are keyed by slot, and each slot's first lone
+  prompt step pays one lowering, about 0.10 s. J1b's alone arm had already
+  planned every slot during its C2/C4 cells. Warm, a lone prompt is equal
+  in both arms (1.0073 / 1.0084 s, the median of five jobs). The lead,
+  slot-independent plans, is in plan.md's M9 planning-cost leads.
+- **Adopted.** `kQwen35Policies` (`qwen35` and `clef`; `joined_prompt_rows`
+  2,048).
+- **Results.**
+  - Decision batches of 4 take 0.69 to 0.85 of the alone time, every
+    request within its quality bound.
+  - Prefill waves are within 5% of alone everywhere; 8 × 64 TTFT is 0.57.
+  - Chat decode is within 0.6% (two chat jobs, ten runs an arm).
+  - The Q-gate passes.
+- **Accepted exceptions:**
+  - Clef-Flash Q4_K_M request 2 joined at 0.00215 (owner);
+  - peer-length bit-equality became a quality check (owner);
+  - `|batched − solo|` is printed, not gated (orchestrator).
+- **K1** may remove the need for the cap.
+- **Checks:** the targeted CPU tests and the touched-area GPU tests on `spark`.
