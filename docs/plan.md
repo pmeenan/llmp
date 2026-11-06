@@ -2237,6 +2237,32 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         `vector_rows`/`max_decode_rows` applied to FP4 weights; gpt-oss's
         production prefill chunk of 4,096 (picked under FP4); and K1's
         column-group threshold, never measured for MXFP4/NVFP4.
+        - [ ] **G6a Try MXFP8 activations into mixed FP8 × FP4 block-scaled
+          MMA** (candidate for G6;
+          [Hyperkernel assessment](hyperkernel-assessment.md#1-mxfp8-activations-into-native-mixed-fp8--fp4-mma-for-fp4-weight-products-g6)).
+          Quantize FP4-weight products' activations to MXFP8 (E4M3, UE8M0
+          per 32) and feed `sm_120`'s `mma.sync.kind::mxf8f6f4.block_scale`
+          E4M3 × E2M1 atom, with the MXFP4 scale layout prepared at import.
+          Product A/B on the expert shapes against Q8_1 MMQ first, then
+          gpt-oss-120b MXFP4 prefill at 8K/32K with the own-weights truth and
+          llama.cpp depth gates, then DeepSeek V4 Flash 0731's MXFP4 layers;
+          NVFP4's route recorded separately. Adopt as the default if the gates
+          pass and prefill beats Q8_1; per alias if quality falls between Q8_1
+          and FP4; otherwise record the rejection.
+      - [ ] **T6 Device-side logsumexp and gathered logprobs** (from the G3
+        review, 2026-11-06): scoring and `prompt_logprobs` hold rows × vocab
+        × 4 B twice on the host (about 9.8 GB at 6,144 rows for gpt-oss)
+        when they need only the target logprob and top-k per row.
+        - [ ] **T6a One device pass for sampling and gathered logprobs**
+          ([Hyperkernel assessment](hyperkernel-assessment.md#2-one-device-pass-for-sampling-logsumexp-and-gathered-logprobs-t6)):
+          one kernel per row computes the logsumexp, applies temperature,
+          top-k, top-p and keyed sampling, and writes the sampled id, its
+          logprob and the requested top-k pairs into one fixed record; the
+          host only formats. Measure Qwen3.8 and DeepSeek V4 Flash at C1/C8
+          (`temperature 0.7, top_p 0.95, logprobs 5`) and the literal route's
+          target likelihoods over a 4K prompt; check logprobs against an F32
+          log-softmax and the sampled distribution against the host
+          sampler's on a fixed key.
       - [ ] Muse Glimmer 30B Q4_K_M (slice F3): imported, served and pinned
         in `approvals.cc` (context 131,072, 12 slots, prefill chunk 1,024 by
         its mapping policy), with an unweighted embedding-row norm, the
