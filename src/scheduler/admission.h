@@ -175,7 +175,24 @@ class Admission {
   std::optional<RequestId> PausedRequest() const { return paused_; }
   memory::CommitmentTotals Totals() const;
 
+  // The debug-build invariant pass (docs/architecture.md "Step-boundary
+  // invariant pass"): the ledger's own audit, then this object's requests
+  // against it: exactly the admitted requests hold a grant, each in this
+  // domain with the envelope the request records, the ledger holds no grant
+  // of this domain that no request owns, and the slot, pause and queue
+  // lists agree with the requests' states; an open pause names a paused
+  // request and a running substitute, the ledger promises a resumption
+  // exactly while it is open, and its active cohort is the running set's
+  // grants. The ledger's grants for this domain are this object's alone
+  // (the constructor's contract), so a grant no request owns is a leak.
+  // Read-only; the first violation. Admission::Boundary runs it before and
+  // after its decision. No serving path constructs an Admission yet (the
+  // admission tests and the randomized policy test do), so this audits the
+  // policy where it runs today (docs/architecture.md).
+  std::expected<void, std::string> CheckInvariants() const;
+
  private:
+  friend struct AdmissionTestAccess;  // tests corrupt the books to prove the audit fires
   struct Request {
     RequestSpec spec;
     RequestState state = RequestState::kQueued;
@@ -201,6 +218,8 @@ class Admission {
   std::optional<RequestId> PeekNext() const;
   bool Before(const Request& candidate, const Request& other) const;
   std::optional<RequestId> ChooseNext();
+  // Boundary's decision, between its two audits.
+  std::expected<Decision, AdmissionError> BoundaryAt(RequestId id, Tick done, Tick now);
   Decision GiveSlot(Tick now);
   Decision Drained(Decision decision, Tick now);
   static bool DeadlineAllows(const Request& running, const Request& substitute, Tick now);

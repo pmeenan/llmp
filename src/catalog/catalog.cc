@@ -4,8 +4,11 @@
 #include "catalog/catalog.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <expected>
+#include <format>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -801,6 +804,143 @@ std::vector<std::pair<ExtentId, ExtentView>> Catalog::ExtentsOf(DomainId domain)
     }
   });
   return out;
+}
+
+std::expected<void, std::string> Catalog::CheckInvariants() const {
+  struct Tally {
+    std::uint32_t leases = 0, registrations = 0, resources = 0;
+  };
+  std::map<ExtentId, Tally> tally;
+  std::optional<std::string> bad;
+  const auto fail = [&](std::string message) {
+    if (!bad) bad = std::move(message);
+  };
+  leases_.ForEach([&](LeaseId id, const Lease& lease) {
+    ExtentId previous;
+    for (const ExtentId extent : lease.extents) {
+      if (Extent(extent) == nullptr) {
+        fail(std::format("lease {} names {}, which is not in the catalog", id.ToString(),
+                         extent.ToString()));
+        continue;
+      }
+      if (previous.valid() && !(previous < extent)) {
+        fail(std::format("lease {} lists {} twice or out of order", id.ToString(),
+                         extent.ToString()));
+      }
+      previous = extent;
+      ++tally[extent].leases;
+    }
+  });
+  registrations_.ForEach([&](RegistrationId id, const Registration& registration) {
+    if (Extent(registration.extent) == nullptr) {
+      fail(std::format("registration {} names {}, which is not in the catalog", id.ToString(),
+                       registration.extent.ToString()));
+      return;
+    }
+    ++tally[registration.extent].registrations;
+  });
+  resources_.ForEach([&](ResourceId id, const Resource& resource) {
+    for (const Range& range : resource.ranges) {
+      const ExtentRecord* record = Extent(range.extent);
+      if (record == nullptr) {
+        fail(std::format("resource {} places a range in {}, which is not in the catalog",
+                         id.ToString(), range.extent.ToString()));
+        continue;
+      }
+      const std::optional<Bytes> end = range.offset.Plus(range.length);
+      if (!end || *end > record->view.descriptor.size) {
+        fail(std::format("resource {} range [{}, +{}) leaves {} of {} bytes", id.ToString(),
+                         range.offset.value(), range.length.value(), range.extent.ToString(),
+                         record->view.descriptor.size.value()));
+      }
+      ++tally[range.extent].resources;
+    }
+  });
+
+  struct Sums {
+    std::uint64_t held = 0, idle = 0, pinned = 0, loading = 0, evicting = 0, quarantined = 0,
+                  registered = 0;
+    std::array<std::uint64_t, kMemoryClassCount> by_class{};
+  };
+  std::map<DomainId, Sums> sums;
+  extents_.ForEach([&](ExtentId id, const ExtentRecord& record) {
+    const ExtentView& view = record.view;
+    const Tally seen = tally[id];
+    const std::string name = id.ToString();
+    if (view.leases != seen.leases) {
+      fail(std::format("{} counts {} leases, {} live leases name it", name, view.leases,
+                       seen.leases));
+    }
+    if (view.registrations != seen.registrations) {
+      fail(std::format("{} counts {} registrations, {} live registrations name it", name,
+                       view.registrations, seen.registrations));
+    }
+    if (record.resources != seen.resources) {
+      fail(std::format("{} counts {} resource ranges, {} live ranges are placed in it", name,
+                       record.resources, seen.resources));
+    }
+    if ((view.leases > 0 || view.registrations > 0) && view.state != ExtentState::kResident) {
+      fail(std::format("{} is held ({} leases, {} registrations) but its state is {}", name,
+                       view.leases, view.registrations, static_cast<int>(view.state)));
+    }
+    if (domains_.Find(view.descriptor.domain) == nullptr) {
+      fail(std::format("{} is in {}, which is not a domain", name,
+                       view.descriptor.domain.ToString()));
+      return;
+    }
+    Sums& sum = sums[view.descriptor.domain];
+    const std::uint64_t size = view.descriptor.size.value();
+    sum.registered += size;
+    std::uint64_t* bucket = nullptr;
+    switch (BucketOf(view)) {
+      case Bucket::kNone:
+        break;
+      case Bucket::kHeld:
+        bucket = &sum.held;
+        break;
+      case Bucket::kIdle:
+        bucket = &sum.idle;
+        break;
+      case Bucket::kPinned:
+        bucket = &sum.pinned;
+        break;
+      case Bucket::kLoading:
+        bucket = &sum.loading;
+        break;
+      case Bucket::kEvicting:
+        bucket = &sum.evicting;
+        break;
+      case Bucket::kQuarantined:
+        bucket = &sum.quarantined;
+        break;
+    }
+    if (bucket != nullptr) {
+      *bucket += size;
+      sum.by_class.at(static_cast<std::size_t>(view.descriptor.memory_class)) += size;
+    }
+  });
+  domains_.ForEach([&](DomainId id, const Domain& domain) {
+    const Sums sum = sums[id];
+    const Occupancy& o = domain.occupancy;
+    const auto same = [&](const char* what, Bytes stored, std::uint64_t recomputed) {
+      if (stored.value() != recomputed) {
+        fail(std::format("{} ({}): {} is {} bytes but its extents add up to {}", domain.name,
+                         id.ToString(), what, stored.value(), recomputed));
+      }
+    };
+    same("held", o.held, sum.held);
+    same("idle", o.idle, sum.idle);
+    same("pinned", o.pinned, sum.pinned);
+    same("loading", o.loading, sum.loading);
+    same("evicting", o.evicting, sum.evicting);
+    same("quarantined", o.quarantined, sum.quarantined);
+    same("registered", domain.registered, sum.registered);
+    for (std::size_t c = 0; c < kMemoryClassCount; ++c) {
+      same(std::format("class {}", c).c_str(), o.by_class.at(c), sum.by_class.at(c));
+    }
+  });
+  if (bad) return std::unexpected("catalog invariant: " + *bad);
+  return {};
 }
 
 }  // namespace llmp::catalog

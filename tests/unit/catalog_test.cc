@@ -10,8 +10,10 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -20,9 +22,48 @@
 #include "base/ids.h"
 #include "expected_error.h"
 
+namespace llmp::catalog {
+// Corrupts one piece of the catalog's books at a time, to prove the audit
+// names it.
+struct CatalogTestAccess {
+  static void SetLeases(Catalog& c, ExtentId e, std::uint32_t n) {
+    c.extents_.Find(e)->view.leases = n;
+  }
+  static void SetRegistrations(Catalog& c, ExtentId e, std::uint32_t n) {
+    c.extents_.Find(e)->view.registrations = n;
+  }
+  static void SetResources(Catalog& c, ExtentId e, std::uint32_t n) {
+    c.extents_.Find(e)->resources = n;
+  }
+  static void SetIdle(Catalog& c, DomainId d, Bytes b) { c.domains_.Find(d)->occupancy.idle = b; }
+  static void SetHeldClass(Catalog& c, DomainId d, MemoryClass k, Bytes b) {
+    c.domains_.Find(d)->occupancy.by_class.at(static_cast<std::size_t>(k)) = b;
+  }
+  static void SetRegistered(Catalog& c, DomainId d, Bytes b) { c.domains_.Find(d)->registered = b; }
+  static void EraseLease(Catalog& c, LeaseId l) { (void)c.leases_.Erase(l); }
+  static void SetState(Catalog& c, ExtentId e, ExtentState s) {
+    c.extents_.Find(e)->view.state = s;
+  }
+  static std::vector<ExtentId>& LeaseExtents(Catalog& c, LeaseId l) {
+    return c.leases_.Find(l)->extents;
+  }
+  static std::vector<Range>& Ranges(Catalog& c, ResourceId r) {
+    return c.resources_.Find(r)->ranges;
+  }
+  static void SetPinned(Catalog& c, DomainId d, Bytes b) {
+    c.domains_.Find(d)->occupancy.pinned = b;
+  }
+  static void SetQuarantined(Catalog& c, DomainId d, Bytes b) {
+    c.domains_.Find(d)->occupancy.quarantined = b;
+  }
+};
+}  // namespace llmp::catalog
+
 namespace {
 
 using llmp::base::Bytes;
+using llmp::catalog::CatalogTestAccess;
+using llmp::catalog::LeaseId;
 using llmp::test_support::Failed;
 using llmp::base::operator""_KiB;
 using llmp::base::operator""_MiB;
@@ -709,6 +750,143 @@ TEST_F(CatalogTest, OwnedPinnedRetirementExcludesNewLeasesWithoutBecomingEvictab
   ASSERT_TRUE(catalog_.CompleteEvict(next));
   ASSERT_TRUE(catalog_.RemoveExtent(extent));
   EXPECT_EQ(catalog_.OccupancyOf(domain_).Total(), Bytes());
+}
+
+// The debug-build invariant pass (docs/architecture.md "Step-boundary
+// invariant pass"): a consistent catalog passes, and each book corrupted in
+// turn is named with its values.
+class CatalogInvariantTest : public CatalogTest {
+ protected:
+  void SetUp() override {
+    CatalogTest::SetUp();
+    a_ = Weights(0);
+    b_ = Weights(1);
+    c_ = Weights(2);
+    Load(a_);
+    Load(b_);  // c_ stays nonresident
+    lease_ = catalog_.AcquireLease(Of({a_})).value();
+    registration_ = catalog_.AddRegistration(b_).value();
+    const llmp::catalog::Range range{.extent = a_, .offset = Bytes(), .length = 1_MiB};
+    resource_ = catalog_.AddResource(std::span(&range, 1)).value();
+    ASSERT_TRUE(catalog_.CheckInvariants().has_value());
+  }
+  std::string Violation() {
+    const auto audit = catalog_.CheckInvariants();
+    return audit ? std::string() : audit.error();
+  }
+  ExtentId a_, b_, c_;
+  LeaseId lease_;
+  llmp::catalog::RegistrationId registration_;
+  llmp::catalog::ResourceId resource_;
+};
+
+TEST_F(CatalogInvariantTest, AConsistentCatalogPassesThroughTheWholeLifecycle) {
+  ASSERT_TRUE(catalog_.ReleaseLease(lease_));
+  ASSERT_TRUE(catalog_.RetireRegistration(registration_));
+  ASSERT_TRUE(catalog_.CheckInvariants());
+  auto evict = catalog_.BeginEvict(a_).value();
+  EXPECT_TRUE(catalog_.CheckInvariants());  // evicting
+  ASSERT_TRUE(catalog_.CompleteEvict(evict));
+  auto loading = catalog_.BeginLoad(c_, kBudget).value();
+  EXPECT_TRUE(catalog_.CheckInvariants());  // loading
+  ASSERT_TRUE(catalog_.CompleteLoad(loading));
+  EXPECT_TRUE(catalog_.CheckInvariants());
+}
+
+TEST_F(CatalogInvariantTest, ALeaseCountThatNoLiveLeaseBacksIsNamed) {
+  CatalogTestAccess::SetLeases(catalog_, b_, 1);
+  EXPECT_THAT(Violation(),
+              ::testing::AllOf(::testing::HasSubstr("catalog invariant"),
+                               ::testing::HasSubstr("counts 1 leases, 0 live leases")));
+}
+
+TEST_F(CatalogInvariantTest, ALiveLeaseTheCountsMissIsNamed) {
+  CatalogTestAccess::SetLeases(catalog_, a_, 0);
+  EXPECT_THAT(Violation(), ::testing::HasSubstr("counts 0 leases, 1 live leases name it"));
+}
+
+TEST_F(CatalogInvariantTest, ALeaseOverAnExtentThatIsNotResidentIsNamed) {
+  CatalogTestAccess::SetState(catalog_, a_, ExtentState::kNonresident);
+  EXPECT_THAT(Violation(), ::testing::HasSubstr("is held (1 leases, 0 registrations)"));
+}
+
+TEST_F(CatalogInvariantTest, ARegistrationCountThatNoRegistrationBacksIsNamed) {
+  CatalogTestAccess::SetRegistrations(catalog_, a_, 2);
+  EXPECT_THAT(Violation(), ::testing::HasSubstr("counts 2 registrations, 0 live registrations"));
+}
+
+TEST_F(CatalogInvariantTest, AResourceCountThatNoRangeBacksIsNamed) {
+  CatalogTestAccess::SetResources(catalog_, a_, 3);
+  EXPECT_THAT(Violation(), ::testing::HasSubstr("counts 3 resource ranges, 1 live ranges"));
+}
+
+TEST_F(CatalogInvariantTest, ALeaseErasedWhileItsExtentsStillCountItIsNamed) {
+  CatalogTestAccess::EraseLease(catalog_, lease_);
+  EXPECT_THAT(Violation(), ::testing::HasSubstr("counts 1 leases, 0 live leases"));
+}
+
+TEST_F(CatalogInvariantTest, OccupancyThatDriftsFromItsExtentsIsNamedPerBucket) {
+  CatalogTestAccess::SetIdle(catalog_, domain_, 6_MiB);
+  EXPECT_THAT(Violation(),
+              ::testing::HasSubstr("idle is 6291456 bytes but its extents add up to 0"));
+}
+
+TEST_F(CatalogInvariantTest, ABucketTheClassSumsDisagreeWithIsNamedPerClass) {
+  CatalogTestAccess::SetHeldClass(catalog_, domain_, MemoryClass::kWeights, 2_MiB);
+  EXPECT_THAT(Violation(),
+              ::testing::HasSubstr("class 0 is 2097152 bytes but its extents add up to 4194304"));
+}
+
+TEST_F(CatalogInvariantTest, ALeaseOverAnExtentNoLongerCatalogedIsNamed) {
+  const ExtentId gone = Weights(3);
+  ASSERT_TRUE(catalog_.RemoveExtent(gone));
+  CatalogTestAccess::LeaseExtents(catalog_, lease_).push_back(gone);
+  EXPECT_THAT(Violation(), ::testing::AllOf(::testing::HasSubstr(lease_.ToString()),
+                                            ::testing::HasSubstr("which is not in the catalog")));
+}
+
+TEST_F(CatalogInvariantTest, ALeaseListingAnExtentTwiceIsNamed) {
+  CatalogTestAccess::LeaseExtents(catalog_, lease_).push_back(a_);
+  EXPECT_THAT(Violation(),
+              ::testing::HasSubstr("lists " + a_.ToString() + " twice or out of order"));
+}
+
+TEST_F(CatalogInvariantTest, AResourceRangePastItsExtentIsNamed) {
+  CatalogTestAccess::Ranges(catalog_, resource_).at(0).offset = 2_MiB;
+  EXPECT_THAT(Violation(), ::testing::HasSubstr("range [2097152, +1048576) leaves"));
+}
+
+// The pinned and quarantined buckets hold real extents here: a pinned
+// runtime object, and an eviction whose release did not complete knowably.
+TEST_F(CatalogInvariantTest, PinnedAndQuarantinedExtentsAgreeAndTheirBucketsAreNamed) {
+  const ExtentId pinned = catalog_
+                              .AddExtent({.domain = domain_,
+                                          .memory_class = MemoryClass::kRuntime,
+                                          .recovery = Recovery::kPinned,
+                                          .size = 2_MiB,
+                                          .content = {}},
+                                         /*resident=*/true)
+                              .value();
+  ASSERT_TRUE(catalog_.ReleaseLease(lease_));
+  auto evict = catalog_.BeginEvict(a_).value();
+  ASSERT_TRUE(catalog_.QuarantineEviction(evict));
+  ASSERT_EQ(catalog_.OccupancyOf(domain_).pinned, 2_MiB);
+  ASSERT_EQ(catalog_.OccupancyOf(domain_).quarantined, 2_MiB);
+  EXPECT_EQ(Violation(), "");
+  CatalogTestAccess::SetPinned(catalog_, domain_, 4_MiB);
+  EXPECT_THAT(Violation(),
+              ::testing::HasSubstr("pinned is 4194304 bytes but its extents add up to 2097152"));
+  CatalogTestAccess::SetPinned(catalog_, domain_, 2_MiB);
+  CatalogTestAccess::SetQuarantined(catalog_, domain_, Bytes());
+  EXPECT_THAT(Violation(),
+              ::testing::HasSubstr("quarantined is 0 bytes but its extents add up to 2097152"));
+  (void)pinned;
+}
+
+TEST_F(CatalogInvariantTest, RegisteredBytesThatDriftAreNamed) {
+  CatalogTestAccess::SetRegistered(catalog_, domain_, 2_MiB);
+  EXPECT_THAT(Violation(), ::testing::HasSubstr(
+                               "registered is 2097152 bytes but its extents add up to 6291456"));
 }
 
 }  // namespace

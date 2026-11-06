@@ -167,6 +167,26 @@ class LiveState {
   // Every extent of the virtual reservations, including unused ones:
   // sources and address pins are registered once, at setup.
   std::vector<catalog::ExtentId> reserved_extents() const;
+  // The debug-build invariant pass (docs/architecture.md "Step-boundary
+  // invariant pass"), in two halves by thread.
+  //
+  // The driver's, after a step (SlotLifecycle::SetPositions): no extent is
+  // both used (conversation state) and kept (reclaimable zero backing), the
+  // two tables that Use, Prepare, Retain and Clear move extents between.
+  // Reads only this object; allocates only to report a violation.
+  std::expected<void, std::string> CheckInvariants() const;
+  // The catalog's thread, inside a PagedNode::Call while the driver waits
+  // (SlotLifecycle's residency pass): every extent is a cataloged live-state
+  // extent to preserve, and every used one holds its contents: a
+  // write-back page source, not discarded, and resident, in transit or
+  // nonresident with its contents preserved. A spilled slot's (kSpilled)
+  // also holds no lease or registration; one Spill just completed
+  // (kJustSpilled) is moreover nonresident and preserved. A quarantined
+  // state is skipped: its books may lag the catalog until it is cleared.
+  enum class Residency : std::uint8_t { kActive, kSpilled, kJustSpilled };
+  std::expected<void, std::string> CheckResidency(const catalog::Catalog& catalog,
+                                                  const scheduler::Scheduler& scheduler,
+                                                  Residency residency) const;
   // Used extents in region order, bounded to each layout's bytes.
   std::vector<Range> used_ranges() const;
   std::uint64_t used_bytes() const;
@@ -337,6 +357,7 @@ class LiveState {
   LiveState* next_preparing_ = nullptr;
   PreparationStats preparation_stats_;
   friend struct LiveStatePlacementTestAccess;
+  friend struct LiveStateTestAccess;
   bool CheckPlacesImpl(const scheduler::Scheduler& scheduler, PlaceCheck& check) const;
   // Sixteen inline bytes in the already constructed state object; no
   // per-extent allocation or shared cache.

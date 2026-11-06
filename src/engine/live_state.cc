@@ -391,6 +391,106 @@ std::vector<ExtentId> LiveState::kept_extents() const {
   return all;
 }
 
+std::expected<void, std::string> LiveState::CheckInvariants() const {
+  // No allocation unless something disagrees: SetPositions runs this after a
+  // step's publication, where the step path promises none
+  // (step_transaction.cc).
+  for (std::size_t ri = 0; ri < regions_.size(); ++ri) {
+    const Region& r = regions_[ri];
+    const std::size_t extents = r.mapped.extents.size();
+    const auto where = [&] {
+      return std::format("{} state region {} ({})", model_, ri, r.mapped.name);
+    };
+    // The tables are sized once, with the region; this guards the loop's
+    // indexing rather than claiming anything that could drift.
+    if (r.used.size() != extents || r.kept.size() != extents) {
+      return std::unexpected(
+          std::format("KV state invariant: {} has {} extents but {} used flags and {} kept flags",
+                      where(), extents, r.used.size(), r.kept.size()));
+    }
+    for (std::size_t i = 0; i < extents; ++i) {
+      if (r.used[i] != 0 && r.kept[i] != 0) {
+        return std::unexpected(
+            std::format("KV state invariant: {} extent {} ({}) is both used and kept", where(), i,
+                        r.mapped.extents[i].ToString()));
+      }
+    }
+  }
+  return {};
+}
+
+std::expected<void, std::string> LiveState::CheckResidency(const catalog::Catalog& catalog,
+                                                           const scheduler::Scheduler& scheduler,
+                                                           Residency residency) const {
+  // A quarantined state is unusable until cleared: a failed job, spill or
+  // registration may have left its books and the catalog apart, which is
+  // what the quarantine records. Nothing is claimed about it.
+  if (quarantined_) return {};
+  for (std::size_t ri = 0; ri < regions_.size(); ++ri) {
+    const Region& r = regions_[ri];
+    const auto where = [&](std::size_t i) {
+      return std::format("{} state region {} ({}) extent {} ({})", model_, ri, r.mapped.name, i,
+                         r.mapped.extents[i].ToString());
+    };
+    for (std::size_t i = 0; i < r.mapped.extents.size(); ++i) {
+      const ExtentId id = r.mapped.extents[i];
+      const auto view = catalog.Describe(id);
+      if (!view) {
+        return std::unexpected(
+            std::format("KV state invariant: {} is not in the catalog", where(i)));
+      }
+      if (view->descriptor.memory_class != catalog::MemoryClass::kLiveState ||
+          view->descriptor.recovery != catalog::Recovery::kPreserve) {
+        return std::unexpected(std::format(
+            "KV state invariant: {} is class {} recovery {}, not live state to preserve", where(i),
+            static_cast<int>(view->descriptor.memory_class),
+            static_cast<int>(view->descriptor.recovery)));
+      }
+      // Only the used extents hold conversation state. Kept zero pages and
+      // untouched extents may be reclaimed, prefetched fresh or mid-
+      // preparation at any boundary; their code tolerates each, so nothing
+      // is claimed about them here.
+      if (i >= r.used.size() || r.used[i] == 0) continue;
+      // Its contents are never lost: resident, on their way in or out, or
+      // written back whole by an eviction, and any eviction of them writes
+      // them back (their place is a write-back one).
+      const sc::PageSource* source = scheduler.SourceOf(id);
+      if (source == nullptr || !source->write_back) {
+        return std::unexpected(
+            std::format("KV state invariant: {} is used but its page source {} write-back place",
+                        where(i), source == nullptr ? "is missing, so it has no" : "is not a"));
+      }
+      if (view->discarded) {
+        return std::unexpected(std::format(
+            "KV state invariant: {} is used but the catalog holds its contents discarded",
+            where(i)));
+      }
+      if (view->state == catalog::ExtentState::kNonresident && !view->preserved) {
+        return std::unexpected(std::format(
+            "KV state invariant: {} is used but nonresident with no preserved contents (content "
+            "generation {})",
+            where(i), view->content_generation));
+      }
+      if (residency == Residency::kActive) continue;
+      // A spilled slot's state is out of every closure (RefreshClosures).
+      if (view->leases != 0 || view->registrations != 0) {
+        return std::unexpected(
+            std::format("KV state invariant: {} belongs to a spilled slot but has {} leases and {} "
+                        "registrations",
+                        where(i), view->leases, view->registrations));
+      }
+      // Just spilled: every eviction completed and wrote it back.
+      if (residency == Residency::kJustSpilled &&
+          (view->state != catalog::ExtentState::kNonresident || !view->preserved)) {
+        return std::unexpected(std::format(
+            "KV state invariant: {} was just spilled but its state is {} and it is {}preserved",
+            where(i), static_cast<int>(view->state), view->preserved ? "" : "not "));
+      }
+    }
+  }
+  return {};
+}
+
 std::vector<ExtentId> LiveState::reserved_extents() const {
   std::vector<ExtentId> all;
   for (const Region& r : regions_) {

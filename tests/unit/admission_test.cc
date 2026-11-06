@@ -14,18 +14,47 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "base/bytes.h"
 #include "expected_error.h"
 #include "memory/commitment.h"
 
+namespace llmp::memory {
+// Corrupts the ledger's books, to prove the audit names each violation.
+struct CommitmentLedgerTestAccess {
+  static void SetBudget(CommitmentLedger& l, DomainId d, Bytes b) { l.domains_.at(d).budget = b; }
+  static void SetCohort(CommitmentLedger& l, DomainId d, std::vector<GrantId> cohort) {
+    l.domains_.at(d).cohort = std::move(cohort);
+  }
+  static void SetResumption(CommitmentLedger& l, DomainId d, std::vector<GrantId> cohort,
+                            GrantId substitute) {
+    l.domains_.at(d).resumption =
+        CommitmentLedger::Resumption{.cohort = std::move(cohort), .substitute = substitute};
+  }
+  static void ClearResumption(CommitmentLedger& l, DomainId d) {
+    l.domains_.at(d).resumption.reset();
+  }
+};
+}  // namespace llmp::memory
+namespace llmp::scheduler {
+struct AdmissionTestAccess {
+  static memory::GrantId GrantOf(const Admission& a, RequestId id) { return a.GrantOf(id); }
+  static void Forget(Admission& a, RequestId id) { a.requests_.Find(id)->grant.reset(); }
+  static void Enqueue(Admission& a, RequestId id) { a.queued_.push_back(id); }
+};
+}  // namespace llmp::scheduler
+
 namespace {
 
 using llmp::base::Bytes;
 using llmp::memory::CommitmentError;
+using llmp::memory::CommitmentLedgerTestAccess;
 using llmp::scheduler::Admission;
 using llmp::scheduler::AdmissionError;
+using llmp::scheduler::AdmissionTestAccess;
 using llmp::scheduler::Decision;
 using llmp::scheduler::PolicySettings;
 using llmp::scheduler::RequestClass;
@@ -589,6 +618,8 @@ TEST(Admission, EveryAdmittedRequestMakesProgress) {
       }
       const auto totals = admission.Totals();
       ASSERT_LE(totals.required, totals.budget) << "step " << step;
+      const auto audit = admission.CheckInvariants();
+      ASSERT_TRUE(audit.has_value()) << "step " << step << ": " << Failed(audit).value_or("");
     }
     // Drain: retire whatever runs until nothing is left.
     for (int guard = 0; !live.empty() && guard < 10000; ++guard) {
@@ -607,6 +638,141 @@ TEST(Admission, EveryAdmittedRequestMakesProgress) {
     EXPECT_THAT(live, IsEmpty());
     EXPECT_EQ(admission.Totals().required, Bytes(0));
   }
+}
+
+// The debug-build invariant pass (docs/architecture.md "Step-boundary
+// invariant pass"): a consistent admission passes at every event, and each
+// corrupted book is named with its values.
+TEST(AdmissionInvariants, AConsistentStatePassesThroughRunPauseAndRetire) {
+  Node node(100, PolicySettings{});
+  Admission& admission = node.admission;
+  ASSERT_TRUE(admission.AddFixed(Bytes(10), 0).has_value());
+  EXPECT_TRUE(admission.CheckInvariants());
+  const RequestId a = Admit(admission, Spec(20, 50, RequestClass::kBackground));
+  const RequestId b = Admit(admission, Spec(20, 50, RequestClass::kInteractive));
+  const RequestId queued =
+      Admit(admission, Spec(1, 1));  // deferred: it would not fit beside the others
+  EXPECT_EQ(admission.StateOf(queued), RequestState::kQueued);
+  EXPECT_TRUE(admission.CheckInvariants());
+  const auto paused = admission.Boundary(a, 5, 5);  // pauses a for the interactive b
+  ASSERT_TRUE(paused.has_value());
+  ASSERT_EQ(paused->paused, a);
+  ASSERT_EQ(paused->run, b);
+  EXPECT_TRUE(node.ledger.HasResumption(kSpark));
+  EXPECT_TRUE(admission.CheckInvariants());  // the open pause, with its promised resumption
+  // The pause's books: a resumption the ledger forgot, then one it keeps
+  // after the pause ended, are each named.
+  const auto resumption = [&] {
+    std::vector<llmp::memory::GrantId> cohort{AdmissionTestAccess::GrantOf(admission, a)};
+    return cohort;
+  }();
+  CommitmentLedgerTestAccess::ClearResumption(node.ledger, kSpark);
+  auto audit = admission.CheckInvariants();
+  ASSERT_FALSE(audit.has_value());
+  EXPECT_THAT(
+      audit.error(),
+      ::testing::HasSubstr("the ledger does not hold a promised resumption, but a pause is open"));
+  CommitmentLedgerTestAccess::SetResumption(node.ledger, kSpark, resumption,
+                                            AdmissionTestAccess::GrantOf(admission, b));
+  EXPECT_TRUE(admission.CheckInvariants());
+  const auto resumed = admission.Retire(b, 6);  // the substitute ends: a resumes
+  ASSERT_TRUE(resumed.has_value());
+  EXPECT_EQ(resumed->run, a);
+  EXPECT_FALSE(node.ledger.HasResumption(kSpark));
+  EXPECT_TRUE(admission.CheckInvariants());
+  ASSERT_TRUE(admission.Retire(a, 7).has_value());
+  EXPECT_TRUE(admission.CheckInvariants());
+}
+
+TEST(AdmissionInvariants, ALedgerThatNoLongerFitsItsBudgetIsNamed) {
+  Node node(100, PolicySettings{});
+  Admit(node.admission, Spec(20, 50));
+  CommitmentLedgerTestAccess::SetBudget(node.ledger, kSpark, Bytes(60));
+  const auto audit = node.admission.CheckInvariants();
+  ASSERT_FALSE(audit.has_value());
+  EXPECT_THAT(audit.error(), ::testing::HasSubstr("commitment invariant"));
+  EXPECT_THAT(audit.error(), ::testing::HasSubstr("= 70 exceeds the execution budget 60"));
+}
+
+TEST(AdmissionInvariants, ACohortNamingARetiredGrantIsNamed) {
+  Node node(100, PolicySettings{});
+  const RequestId a = Admit(node.admission, Spec(20, 50));
+  const auto grant = AdmissionTestAccess::GrantOf(node.admission, a);
+  ASSERT_TRUE(node.admission.Retire(a, 1).has_value());
+  CommitmentLedgerTestAccess::SetCohort(node.ledger, kSpark, {grant});
+  const auto audit = node.ledger.CheckInvariants();
+  ASSERT_FALSE(audit.has_value());
+  EXPECT_THAT(audit.error(), ::testing::HasSubstr("the active cohort of"));
+  EXPECT_THAT(audit.error(), ::testing::HasSubstr("not a live grant of the domain"));
+}
+
+// The ledger's resumption half: a promised resumption that would not fit
+// the budget once its substitute ends, and one waiting on a grant that is
+// gone, are each named (the current cohort fits throughout).
+TEST(AdmissionInvariants, AResumptionThatDoesNotFitOrWaitsOnADeadGrantIsNamed) {
+  Node node(200, PolicySettings{});
+  const RequestId a = Admit(node.admission, Spec(20, 50));
+  const RequestId b = Admit(node.admission, Spec(20, 50));
+  const RequestId c = Admit(node.admission, Spec(20, 50));
+  const auto ga = AdmissionTestAccess::GrantOf(node.admission, a);
+  const auto gb = AdmissionTestAccess::GrantOf(node.admission, b);
+  const auto gc = AdmissionTestAccess::GrantOf(node.admission, c);
+  // F 0 + R 60 + E 50 = 110 now; at the resumption a and b run together
+  // with c's grant gone: R 40 + cohort E 100 = 140.
+  CommitmentLedgerTestAccess::SetResumption(node.ledger, kSpark, {ga, gb}, gc);
+  EXPECT_TRUE(node.ledger.CheckInvariants());
+  CommitmentLedgerTestAccess::SetBudget(node.ledger, kSpark, Bytes(120));
+  auto audit = node.ledger.CheckInvariants();
+  ASSERT_FALSE(audit.has_value());
+  EXPECT_THAT(audit.error(),
+              ::testing::HasSubstr("the promised resumption needs 140 against the execution "
+                                   "budget 120"));
+  CommitmentLedgerTestAccess::SetBudget(node.ledger, kSpark, Bytes(200));
+  CommitmentLedgerTestAccess::ClearResumption(node.ledger, kSpark);
+  ASSERT_TRUE(node.admission.Retire(c, 1).has_value());
+  CommitmentLedgerTestAccess::SetResumption(node.ledger, kSpark, {ga}, gc);
+  audit = node.ledger.CheckInvariants();
+  ASSERT_FALSE(audit.has_value());
+  EXPECT_THAT(audit.error(),
+              ::testing::HasSubstr("waits on " + gc.ToString() + ", which is not live"));
+}
+
+TEST(AdmissionInvariants, AGrantNoRequestOwnsIsNamed) {
+  Node node(100, PolicySettings{});
+  Admit(node.admission, Spec(20, 50));
+  ASSERT_TRUE(node.ledger.Grant(kSpark, {.retained = Bytes(1), .phase = Bytes(1)}).has_value());
+  const auto audit = node.admission.CheckInvariants();
+  ASSERT_FALSE(audit.has_value());
+  EXPECT_THAT(audit.error(), ::testing::HasSubstr("the ledger holds 2 grants, the requests own 1"));
+}
+
+TEST(AdmissionInvariants, AnEnvelopeThatDiffersFromTheLedgersIsNamed) {
+  Node node(100, PolicySettings{});
+  const RequestId a = Admit(node.admission, Spec(20, 50));
+  const auto grant = AdmissionTestAccess::GrantOf(node.admission, a);
+  ASSERT_TRUE(node.ledger.Replace(grant, {.retained = Bytes(21), .phase = Bytes(50)}).has_value());
+  const auto audit = node.admission.CheckInvariants();
+  ASSERT_FALSE(audit.has_value());
+  EXPECT_THAT(audit.error(),
+              ::testing::HasSubstr("envelope is R 20 E 50 in the request and R 21 E 50"));
+}
+
+TEST(AdmissionInvariants, AnAdmittedRequestWithoutAGrantIsNamed) {
+  Node node(100, PolicySettings{});
+  const RequestId a = Admit(node.admission, Spec(20, 50));
+  AdmissionTestAccess::Forget(node.admission, a);
+  const auto audit = node.admission.CheckInvariants();
+  ASSERT_FALSE(audit.has_value());
+  EXPECT_THAT(audit.error(), ::testing::HasSubstr("has no grant"));
+}
+
+TEST(AdmissionInvariants, AListThatDisagreesWithTheRequestsStatesIsNamed) {
+  Node node(100, PolicySettings{});
+  const RequestId a = Admit(node.admission, Spec(20, 50));
+  AdmissionTestAccess::Enqueue(node.admission, a);
+  const auto audit = node.admission.CheckInvariants();
+  ASSERT_FALSE(audit.has_value());
+  EXPECT_THAT(audit.error(), ::testing::HasSubstr("lists hold 1 queued"));
 }
 
 }  // namespace

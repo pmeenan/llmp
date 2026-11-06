@@ -2104,3 +2104,65 @@ after F10's clean x86 sanitizer tier, and neither is aarch64-specific.
     `ComponentRunnerQwen38Gpu`; `x1-native`);
   - Qwen3.8 serving, which pages its n-gram rows, passes 15 tests
     (`x1-qwen38`).
+
+## V1: step-boundary invariant pass (2026-11-05)
+
+Plan item from the Foundry Local assessment (§2): modules audit their own
+accounting at step boundaries in the sanitizer tier.
+
+- **Design:** [architecture.md](architecture.md#step-boundary-invariant-pass)
+  has the table. `base/invariant.h` defines `LLMP_INVARIANT_PASS`, evaluated
+  only with `LLMP_INVARIANT_CHECKS` (`CMakeLists.txt`: `AUTO`, decided on
+  each configure, is on with `LLMP_SANITIZE` or in Debug); otherwise the
+  expression is compiled but never evaluated. A violation is `base::Fatal`
+  naming the invariant and the values. Each check runs on the thread that
+  owns what it reads and holds no lock (D-007): the slot-against-catalog
+  check runs in a `PagedNode::Call` on the scheduler's thread, never reading
+  the catalog from the driver.
+- **Where:** `Catalog::CheckInvariants` and `Scheduler::CheckInvariants` at the
+  end of each `Scheduler::Turn` that made progress; the driver half of
+  `SlotLifecycle`/`LiveState` at `SlotLifecycle::SetPositions`, allocation-free
+  unless it reports; their residency half (used state against the catalog's
+  residency, preservation and leases, spilled slots out of every closure,
+  ownership) after each `RefreshClosures` and each completed `Spill`;
+  `CommitmentLedger` and `Admission` before and after `Admission::Boundary`.
+- **Admission's reach:** no serving path constructs an `Admission` or a
+  `CommitmentLedger` yet, so that pair is audited only in the admission
+  tests and the randomized policy test. The serving path's admission is the
+  scheduler's execution-budget test at page-in (D-050) and the runtime's
+  cohort capacity policy; the catalog occupancy that test reads is what the
+  catalog's audit checks.
+- **Deviation from the brief:** there is no KV pool or block table in the
+  tree (live state is per-slot catalog extents), so (b) checks those extents'
+  ownership, used/kept exclusivity, and residency against the catalog. M6's
+  shared blocks need their own check.
+- **Tests:** `catalog_test` (`CatalogInvariantTest`: every count, a lease
+  over a removed extent or listing one twice, a range past its extent, the
+  pinned and quarantined buckets), `admission_test` (`AdmissionInvariants`:
+  a real pause and resumption, the resumption budget and a dead substitute;
+  the randomized run audits every step), `scheduler_test` (quiet, a page-in
+  in flight and completed, pins without a source), `slot_lifecycle_test`
+  (growth, spill, restore, then each residency rule broken in turn); each
+  builds a consistent state, then corrupts one book at a time and expects
+  the named violation.
+- **Checks** (base main `19242de3`, with the hooks on unless said):
+  - `spark-native` CPU set, hooks off: 4,027/4,027 on `spark` (`v1b-cpu`,
+    base `2a313d24`); 4,029/4,029 on `19242de3` with the final tree (`v1b-cpu2`).
+  - `cross-asan` (ASan+UBSan, hooks on), built on the workstation under
+    `hostlock`, run on `spark` over `tools/build test --host` while a
+    `spark-job --gpu` hold kept the GPU: the slot lifecycle, step
+    transaction, model runner, scheduler, catalog, admission, CUDA paged
+    node and live-state suites (296 `unit`, 66 of them `gpu`) plus the Llama 3.2 1B / Qwen2.5
+    0.5B spill-and-restore canaries (11 cases) and Gemma2/Gemma3
+    snapshot-spill-restart (2 cases): 361/362, the one failure this slice's
+    own test, whose corruption reached a hooked `Clear`; fixed, then that
+    suite and the model tests 27/27. 66 `gpu`- and 2 `models`-labelled
+    tests ran, none skipped.
+  - `cross-tsan`, the same set: 362/362 on `spark`, no ThreadSanitizer report.
+  - Not run with the hooks on: the full sanitizer tiers. `spark` replaced
+    `spark-b` for the remote runs, whose GPU queue was 17 exclusive jobs
+    deep.
+  - `ggml_step_program_gpu_test`, which V1 does not touch, does not link
+    under `cross-tsan` (its counting `operator new[]`/`delete[]` duplicate
+    TSan's runtime's), so `check:spark`'s TSan step cannot build the whole
+    preset as it stands.

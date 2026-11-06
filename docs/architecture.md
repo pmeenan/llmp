@@ -202,6 +202,74 @@ Owner-stated; every one gets tests in the simulated backend and on hardware.
 8. An unavailable node or unacknowledged completion is not evidence of
    reclaimed memory.
 
+### Step-boundary invariant pass
+
+Foundry Local's `engine_invariants.cpp` re-checks pool, block-table and
+request accounting after each step; llmpalooza does the same for the books it
+keeps (M3.5 V1). The module that owns the state provides a read-only
+`CheckInvariants() const` (or, for state two threads own, a check that takes
+the other owner's state) returning the first disagreement as a message that
+names the invariant and the values; `LLMP_INVARIANT_PASS` (base/invariant.h)
+runs it at a boundary and ends the process through `Fatal` (D-066) on a
+violation. The hooks compile in only when `LLMP_INVARIANT_CHECKS` is
+defined: its default, `AUTO`, turns it on with `LLMP_SANITIZE` (the
+`cpu-asan`, `cross-asan` and `cross-tsan` presets, hence `check:full` and
+`check:spark`) and in Debug builds, decided afresh on every configure; `ON`
+or `OFF` forces it. Release and the other presets compile the hook
+expressions (so a renamed check breaks every build) but never evaluate them.
+The check functions themselves exist in every build, so unit tests exercise
+them everywhere.
+
+Each check runs on the thread that owns what it reads, holding no lock
+(D-007). A paged node's catalog and scheduler belong to the scheduler's
+thread once the node runs (paged_node.h), while a runner's slot books are
+the driver's; the check comparing them therefore runs inside a
+`PagedNode::Call`, on the scheduler's thread while the driver waits, the
+only moment both hold still. The checks that run on a step's path allocate
+nothing unless they report (the driver half of the slot check, at
+`SlotLifecycle::SetPositions`, inside the step's no-allocation publication);
+the catalog tally and the slot-residency pass allocate their working sets
+and run at turn and closure boundaries instead.
+
+| Check | Boundary (thread) | What it recomputes and compares |
+| --- | --- | --- |
+| `Catalog::CheckInvariants` | end of each `Scheduler::Turn` that made progress (scheduler) | Per extent, the lease, registration and resource counts against the live leases, registrations and resource ranges that name it; each lease lists live extents, sorted and once; each resource range lies within its extent; a held extent is resident; per domain, every occupancy bucket, the by-class sums (physical bytes counted once, invariant 5) and the registered bytes against the extents |
+| `Scheduler::CheckInvariants` | same | The catalog's audit, then each request's held lease is a live catalog lease over exactly the extents recorded, and every pin (D-090) has a positive count on a cataloged extent that has a page source |
+| `SlotLifecycle::CheckInvariants` / `LiveState::CheckInvariants` | `SlotLifecycle::SetPositions`, a completed step (driver; no allocation) | Every slot has one state per stage, and no state extent is both used (conversation state) and kept (reclaimable zero backing) |
+| `SlotLifecycle::CheckResidency` / `LiveState::CheckResidency` | end of each `RefreshClosures` and each completed `Spill` (scheduler, in a `Call`) | Every state extent is a cataloged live-state extent to preserve; every used extent of a usable state keeps its contents: a write-back page source, not discarded, and resident, in transit, or nonresident with its contents preserved; a spilled slot's state holds no lease or registration, and right after its `Spill` is nonresident and preserved; no extent is owned by two states (two slots, or two stages of one) or also by the slots' shared extents |
+| `CommitmentLedger::CheckInvariants` | `Admission::Boundary`, before and after its decision | In every domain F + R(G) + J + max(max E, cohort E) fits the execution budget, and the promised resumption does too; the active cohort and resumption name live, distinct grants of the domain, and the resumption's substitute is live |
+| `Admission::CheckInvariants` | same | The ledger's audit, then exactly the admitted requests hold a grant, in this domain with the envelope the request records, the ledger holds no other grant of the domain, the slot, pause and queue lists agree with the requests' states, an open pause names a paused request and a running substitute, the ledger promises a resumption exactly while it is open, and its active cohort is the running set's grants |
+
+Where each applies, and what it leaves out:
+
+- *Admission and the commitment ledger run only where `Admission` is
+  used:* today that is the admission tests and the randomized policy test;
+  no serving path constructs one yet. The serving path's admission is the
+  scheduler's execution-budget test at each page-in (D-050) and the
+  runtime's cohort capacity policy
+  (runtime/cohort_capacity.h, which waits or sets aside on a refusal). The
+  books that budget test reads are the catalog's occupancy, which the
+  catalog's audit checks at every progressing turn; it keeps no separate
+  ledger to audit. The `Admission` hook audits that policy where it runs,
+  until something serves through it.
+- *Slot state that no boundary pins down is not checked:* a state the
+  quarantine holds (a failed job, spill or registration may leave its books
+  and the catalog apart until it is cleared), a cohort faulted until
+  retirement, and the kept zero pages and untouched extents, which may be
+  reclaimed, prefetched fresh or mid-preparation at any boundary (their code
+  tolerates each). The in-flight page-in and eviction tables (`loads_`,
+  `evictions_`) legitimately lag the catalog between observations. A
+  checkpoint restore in progress (`restoring`) gets only the contents rule.
+- *No shared KV block pool or block table exists yet:* live state is
+  per-slot regions of catalog extents (docs/engine.md), so the "no block
+  owned twice, every table entry live and owned by its owner" checks apply
+  to those extents. Foundry-style shared blocks arrive with M6's sharing,
+  and its pool and block tables get their own checks then.
+- *The D-124 dedicated pool's empty handles are not catalog occupancy,* so
+  no check compares them with the budget; the lazy handoff and retained
+  graphs change residency only through the catalog's own transitions, which
+  the checks above see like any other.
+
 ### Reservation progress gate
 
 D-050 settles question 9's initial [reservation policy](reservation-policy.md).

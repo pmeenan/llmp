@@ -33,6 +33,7 @@
 #include <optional>
 #include <span>
 #include <stop_token>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -64,6 +65,21 @@
 #define LLMP_TEST_TSAN 1
 #endif
 #endif
+
+namespace llmp::scheduler {
+// Corrupts the scheduler's books, to prove its invariant pass names them.
+struct SchedulerInvariantTestAccess {
+  static void Hold(Scheduler& s, catalog::LeaseId lease, std::vector<catalog::ExtentId> extents) {
+    Scheduler::Held& held = s.held_[lease];
+    held.extents = std::move(extents);
+  }
+  static void Unhold(Scheduler& s, catalog::LeaseId lease) { s.held_.erase(lease); }
+  static void Unpin(Scheduler& s, catalog::ExtentId extent) { s.pinned_.erase(extent); }
+  static void Pin(Scheduler& s, catalog::ExtentId extent, std::uint32_t pins) {
+    s.pinned_[extent] = pins;
+  }
+};
+}  // namespace llmp::scheduler
 
 namespace {
 
@@ -107,6 +123,7 @@ using llmp::scheduler::QueueSettings;
 using llmp::scheduler::ReadCommand;
 using llmp::scheduler::Readiness;
 using llmp::scheduler::Scheduler;
+using llmp::scheduler::SchedulerInvariantTestAccess;
 using llmp::scheduler::SchedulerSettings;
 using llmp::scheduler::StartError;
 using llmp::scheduler::StartRequest;
@@ -532,6 +549,56 @@ TEST_F(SchedulerTest, APageInFeedsDeviceWorkAndVerificationThenEverythingRetires
   EXPECT_EQ(scheduler_->tasks().size(), 0U);
   EXPECT_FALSE(scheduler_->fault().has_value());
   EXPECT_EQ(execution_.fences(), 0U);  // seen complete and released
+}
+
+// The debug-build invariant pass (docs/architecture.md "Step-boundary
+// invariant pass"): a quiet scheduler and one with a page-in in flight and
+// then completed agree with the catalog, and a request's lease or a pin the
+// books mis-record is named.
+TEST_F(SchedulerTest, TheInvariantPassAgreesWithTheCatalogAndNamesWhatDisagrees) {
+  Build();
+  EXPECT_TRUE(scheduler_->CheckInvariants());
+  HoldNext(4);
+  ASSERT_TRUE(scheduler_->Start(1, CopyTask(0, 0, 0)).has_value());
+  Settle();
+  ASSERT_EQ(View(sources_[0]).state, ExtentState::kLoading);  // busy: a read in flight
+  EXPECT_TRUE(scheduler_->CheckInvariants());
+  ReleaseReads();
+  ASSERT_TRUE(SettleUntil([&] { return reports_[0].retired; }));
+  ASSERT_EQ(reports_[0].outcome, TaskOutcome::kSucceeded);
+  EXPECT_TRUE(scheduler_->CheckInvariants());
+  SchedulerInvariantTestAccess::Pin(*scheduler_, scratch_[0], 0);
+  const auto zero = scheduler_->CheckInvariants();
+  ASSERT_FALSE(zero.has_value());
+  EXPECT_NE(zero.error().find("is pinned 0 times (D-090)"), std::string::npos) << zero.error();
+  // PinPlaces pins only an extent with a page source; scratch has none.
+  SchedulerInvariantTestAccess::Pin(*scheduler_, scratch_[0], 1);
+  const auto sourceless = scheduler_->CheckInvariants();
+  ASSERT_FALSE(sourceless.has_value());
+  EXPECT_NE(sourceless.error().find("it has no page source"), std::string::npos)
+      << sourceless.error();
+  SchedulerInvariantTestAccess::Unpin(*scheduler_, scratch_[0]);
+  SchedulerInvariantTestAccess::Pin(*scheduler_, sources_[1], 1);
+  EXPECT_TRUE(scheduler_->CheckInvariants());
+  SchedulerInvariantTestAccess::Unpin(*scheduler_, sources_[1]);
+  const Closure closure = catalog_.ClosureOfExtents(std::span(scratch_.data(), 2)).value();
+  const auto lease = catalog_.AcquireLease(closure).value();
+  const std::vector<ExtentId> held = {scratch_[0], scratch_[1]};
+  SchedulerInvariantTestAccess::Hold(*scheduler_, lease, held);
+  EXPECT_TRUE(scheduler_->CheckInvariants());
+  SchedulerInvariantTestAccess::Hold(*scheduler_, lease, {scratch_[0]});
+  auto audit = scheduler_->CheckInvariants();
+  ASSERT_FALSE(audit.has_value());
+  EXPECT_NE(audit.error().find("over 1 extents but the catalog's lease covers 2"),
+            std::string::npos)
+      << audit.error();
+  SchedulerInvariantTestAccess::Hold(*scheduler_, lease, held);
+  ASSERT_TRUE(catalog_.ReleaseLease(lease));  // the scheduler still says it holds it
+  audit = scheduler_->CheckInvariants();
+  ASSERT_FALSE(audit.has_value());
+  EXPECT_NE(audit.error().find("which is not a live catalog lease"), std::string::npos)
+      << audit.error();
+  SchedulerInvariantTestAccess::Unhold(*scheduler_, lease);
 }
 
 // The page-in belongs to the scheduler: the task retires at once, but the

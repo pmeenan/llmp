@@ -566,6 +566,17 @@ class Scheduler {
   // Cancels the request's task tree, or trees if its tag was started again
   // while an earlier start drained; false if no such request is live.
   bool Cancel(std::uint64_t request);
+
+  // The scheduler thread (or a deterministic test): the debug-build
+  // invariant pass at a turn boundary (docs/architecture.md "Step-boundary
+  // invariant pass"). The catalog's own audit (lease, registration,
+  // resource and occupancy accounting against its per-allocation records),
+  // then the scheduler's books against it: every request's held lease is a
+  // live catalog lease over exactly the extents recorded, and every pinned
+  // extent exists, with a positive pin count and a page source. Run at the
+  // end of each turn that made progress. Reads state already in hand; waits
+  // for nothing. The first violation, naming the invariant and the values.
+  std::expected<void, std::string> CheckInvariants() const;
   // Authenticated completed-boundary replacement. Materialization is a
   // separate operation while the old lease stays held. No task/lease identity
   // changes, and cancellation, outstanding or unproven work refuses mutation.
@@ -994,6 +1005,7 @@ class Scheduler {
   std::map<catalog::ExtentId, PageSource> sources_;
   std::map<catalog::ExtentId, std::uint32_t> pinned_;  // D-090: pins per extent
   friend struct SchedulerPlacementTestAccess;
+  friend struct SchedulerInvariantTestAccess;
   static std::uint64_t TakePlacementInstance(std::atomic<std::uint64_t>& next);
   void PlacementChanged() {
     if (placement_stamp_.epoch != UINT64_MAX) ++placement_stamp_.epoch;

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "base/check.h"
+#include "base/invariant.h"
 #include "engine/checkpoint_file.h"
 #include "engine/paged_weights.h"
 #include "engine/plan_account.h"
@@ -532,7 +533,9 @@ Status SlotLifecycle::RefreshClosures(SlotMask protect) {
     cohort_.Fault(states);
     return refreshed;
   }
-  return cohort_.Hold(node_, stream_, execution_, states);
+  auto held = cohort_.Hold(node_, stream_, execution_, states);
+  if (held) LLMP_INVARIANT_PASS(ResidencyPass(std::nullopt));
+  return held;
 }
 
 Status SlotLifecycle::KeepFor(const Slot& slot, catalog::Closure& keep) {
@@ -774,6 +777,7 @@ Status SlotLifecycle::Spill(std::uint32_t index) {
     // An empty stage's file holds nothing either.
     FileHolds(Settled(slot), slot.stages[s].track);
   }
+  LLMP_INVARIANT_PASS(ResidencyPass(index));
   return {};
 }
 
@@ -1399,6 +1403,90 @@ Status SlotLifecycle::CheckPositions(std::uint32_t index, std::uint32_t position
   return {};
 }
 
+std::expected<void, std::string> SlotLifecycle::CheckInvariants() const {
+  // The driver's books only, and no allocation unless something disagrees:
+  // SetPositions runs this after a step's publication.
+  for (const Slot& slot : slots_) {
+    if (slot.stages.size() != options_.stages.size()) {
+      return std::unexpected(
+          std::format("slot invariant: slot {} has {} stage states, the options name {}",
+                      slot.index, slot.stages.size(), options_.stages.size()));
+    }
+    for (std::size_t stage = 0; stage < slot.stages.size(); ++stage) {
+      const LiveState* live = slot.stages[stage].live.get();
+      if (live == nullptr) continue;  // before setup
+      if (auto audit = live->CheckInvariants(); !audit) {
+        return std::unexpected(
+            std::format("slot {} stage {}: {}", slot.index, stage, audit.error()));
+      }
+    }
+  }
+  return {};
+}
+
+std::expected<void, std::string> SlotLifecycle::CheckResidency(
+    const catalog::Catalog& catalog, const scheduler::Scheduler& scheduler,
+    std::optional<std::uint32_t> just_spilled) const {
+  std::vector<std::pair<catalog::ExtentId, std::pair<std::size_t, std::size_t>>> owners;
+  for (const Slot& slot : slots_) {
+    // A checkpoint restore in progress may leave a spilled slot's state
+    // partly in place: only the contents rule applies to it then.
+    const auto residency = !slot.spilled || slot.restoring ? LiveState::Residency::kActive
+                           : just_spilled == slot.index    ? LiveState::Residency::kJustSpilled
+                                                           : LiveState::Residency::kSpilled;
+    for (std::size_t stage = 0; stage < slot.stages.size(); ++stage) {
+      const LiveState* live = slot.stages[stage].live.get();
+      if (live == nullptr) continue;  // before setup
+      if (auto audit = live->CheckResidency(catalog, scheduler, residency); !audit) {
+        return std::unexpected(std::format("slot {} stage {}{}: {}", slot.index, stage,
+                                           slot.spilled ? " (spilled)" : "", audit.error()));
+      }
+      for (const catalog::ExtentId id : live->reserved_extents()) {
+        owners.push_back({id, {slot.index, stage}});
+      }
+    }
+  }
+  std::ranges::sort(owners);
+  const auto twice = std::ranges::adjacent_find(
+      owners, [](const auto& a, const auto& b) { return a.first == b.first; });
+  if (twice != owners.end()) {
+    const auto& second = *(twice + 1);
+    return std::unexpected(
+        std::format("slot invariant: {} is owned by slot {} stage {} and by slot {} stage {}",
+                    twice->first.ToString(), twice->second.first, twice->second.second,
+                    second.second.first, second.second.second));
+  }
+  for (const catalog::ExtentId id : shared_) {
+    const auto at = std::ranges::lower_bound(owners, id, {}, [](const auto& o) { return o.first; });
+    if (at != owners.end() && at->first == id) {
+      return std::unexpected(
+          std::format("slot invariant: {} is shared by every slot and owned by slot {} stage {}",
+                      id.ToString(), at->second.first, at->second.second));
+    }
+  }
+  return {};
+}
+
+std::expected<void, std::string> SlotLifecycle::ResidencyPass(
+    std::optional<std::uint32_t> just_spilled) const {
+  // Bound (so the node runs a scheduler) and healthy: a faulted cohort's
+  // states are quarantined until retired, and say nothing.
+  if (!bound_ || released_ || cohort_.faulted()) return {};
+  std::optional<std::string> violation;
+  // On the catalog's thread, while this driver waits: the only place where
+  // both the slots' books and the catalog hold still (paged_node.h).
+  const auto ran = node_.Call(
+      [&]() -> Status {
+        if (auto audit = CheckResidency(node_.catalog(), node_.scheduler(), just_spilled); !audit)
+          violation = std::move(audit.error());
+        return {};
+      },
+      "the slot state invariant pass");
+  (void)ran;  // a node that cannot run a Call now audits nothing
+  if (violation) return std::unexpected(std::move(*violation));
+  return {};
+}
+
 Status SlotLifecycle::SetPositions(std::uint32_t index, std::uint32_t positions) {
   const std::pair cursor{index, positions};
   return SetPositions(std::span(&cursor, 1));
@@ -1414,6 +1502,7 @@ Status SlotLifecycle::SetPositions(
     if (auto checked = CheckPositions(index, count); !checked) return checked;
   }
   for (const auto [index, count] : positions) slots_[index].positions = count;
+  LLMP_INVARIANT_PASS(CheckInvariants());
   return {};
 }
 

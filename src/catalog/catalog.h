@@ -355,6 +355,14 @@ class Catalog {
   // An eviction whose release did not complete knowably.
   std::expected<void, CatalogError> QuarantineEviction(const Ticket& ticket);
 
+  // The sorted, unique extents a live lease holds; empty for a stale one.
+  // Valid until the next mutation of the catalog.
+  std::span<const ExtentId> LeaseExtents(LeaseId lease) const {
+    const Lease* found = leases_.Find(lease);
+    return found != nullptr ? std::span<const ExtentId>(found->extents)
+                            : std::span<const ExtentId>();
+  }
+  bool HasLease(LeaseId lease) const { return leases_.Find(lease) != nullptr; }
   std::expected<ExtentView, CatalogError> Describe(ExtentId extent) const;
   // Every extent of a domain, in identity order.
   std::vector<std::pair<ExtentId, ExtentView>> ExtentsOf(DomainId domain) const;
@@ -364,7 +372,20 @@ class Catalog {
   // Whether an extent could start eviction now.
   static bool Evictable(const ExtentView& extent);
 
+  // The accounting audit (the debug-build invariant pass, docs/architecture.md
+  // "Step-boundary invariant pass"): recomputes from the per-allocation
+  // records what the running totals claim and returns the first
+  // disagreement, naming the invariant and the values. Checked: each
+  // domain's occupancy buckets and by-class sums against its extents (the
+  // physical bytes counted once), its registered bytes; each extent's
+  // lease, registration and resource counts against the live leases,
+  // registrations and resources that name it; held extents are resident.
+  // Read-only; it tallies every extent (and so allocates), on the thread
+  // that owns the catalog, holding no lock and with no wait of any kind.
+  std::expected<void, std::string> CheckInvariants() const;
+
  private:
+  friend struct CatalogTestAccess;  // tests corrupt the books to prove the audit fires
   std::expected<void, CatalogError> ReplaceLeaseImpl(LeaseId lease, const Closure& closure,
                                                      std::vector<ExtentId>& next,
                                                      bool check_prepared_inventory);

@@ -184,6 +184,22 @@ class SlotLifecycle {
   const catalog::Closure& fence() const { return fence_; }
   const catalog::Closure& execution() const { return execution_; }
   const catalog::Closure& slot_fence(std::uint32_t slot) const;
+  // The debug-build invariant pass (docs/architecture.md "Step-boundary
+  // invariant pass"), in two halves by thread.
+  //
+  // The driver's, after each step (SetPositions runs it): every slot has
+  // one state per stage, and each passes LiveState::CheckInvariants. Reads
+  // only the slots' own books; allocates only to report a violation.
+  std::expected<void, std::string> CheckInvariants() const;
+  // The catalog's thread, while the driver waits in a PagedNode::Call (the
+  // pass issues one after each RefreshClosures and each completed Spill): each
+  // state passes LiveState::CheckResidency for its slot's state (a spilled
+  // one's state out of every closure, a slot `just_spilled` written back
+  // whole), no extent is owned by two states (two slots, or two stages of
+  // one), and none is also one of the slots' shared extents.
+  std::expected<void, std::string> CheckResidency(
+      const catalog::Catalog& catalog, const scheduler::Scheduler& scheduler,
+      std::optional<std::uint32_t> just_spilled = std::nullopt) const;
   std::uint32_t slots() const { return options_.slots; }
   std::size_t stages() const { return options_.stages.size(); }
   const model::StateLayoutDerived& layout(std::size_t stage) const {
@@ -438,6 +454,7 @@ class SlotLifecycle {
 
  private:
   friend class StateBorrow;
+  friend struct SlotLifecycleTestAccess;  // tests corrupt the books to prove the audit fires
   struct Stage {
     std::unique_ptr<LiveState> live;
     SpillTrack track;
@@ -491,6 +508,9 @@ class SlotLifecycle {
   // CheckActive, or within a checkpoint restore (its copies in and its
   // completion).
   Status Ready(std::uint32_t slot, bool within_restore) const;
+  // CheckResidency through a Call, once the slots are bound and healthy
+  // (LLMP_INVARIANT_PASS runs it).
+  std::expected<void, std::string> ResidencyPass(std::optional<std::uint32_t> just_spilled) const;
 
   PagedNode& node_;
   SlotLifecycleOptions options_;

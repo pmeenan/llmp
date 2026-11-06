@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <format>
 #include <optional>
 #include <string>
 #include <utility>
@@ -14,6 +15,7 @@
 
 #include "base/bytes.h"
 #include "base/check.h"
+#include "base/invariant.h"
 #include "memory/commitment.h"
 
 namespace llmp::scheduler {
@@ -345,7 +347,108 @@ bool Admission::DeadlineAllows(const Request& running, const Request& substitute
   return finish && *finish <= *running.spec.deadline;
 }
 
+std::expected<void, std::string> Admission::CheckInvariants() const {
+  if (auto ledger = ledger_.CheckInvariants(); !ledger) return ledger;
+  std::optional<std::string> bad;
+  const auto fail = [&](std::string message) {
+    if (!bad) bad = std::move(message);
+  };
+  std::size_t granted = 0, queued = 0, waiting = 0, running = 0, paused = 0;
+  requests_.ForEach([&](RequestId id, const Request& request) {
+    const bool admitted = request.state != RequestState::kQueued;
+    if (admitted != request.grant.has_value() || request.state == RequestState::kRetired) {
+      fail(std::format("admission {}: {} is in state {} and {}", domain_.ToString(), id.ToString(),
+                       static_cast<int>(request.state),
+                       request.grant ? "holds a grant" : "has no grant"));
+    }
+    switch (request.state) {
+      case RequestState::kQueued:
+        ++queued;
+        break;
+      case RequestState::kWaiting:
+        ++waiting;
+        break;
+      case RequestState::kRunning:
+        ++running;
+        break;
+      case RequestState::kPaused:
+        ++paused;
+        break;
+      case RequestState::kRetired:
+        break;
+    }
+    if (!request.grant) return;
+    ++granted;
+    const std::optional<memory::Envelope> envelope = ledger_.EnvelopeOf(*request.grant);
+    if (!envelope || ledger_.DomainOf(*request.grant) != domain_) {
+      fail(std::format("admission {}: {} holds {}, which is not a live grant of {}",
+                       domain_.ToString(), id.ToString(), request.grant->ToString(),
+                       domain_.ToString()));
+    } else if (envelope->retained != request.spec.envelope.retained ||
+               envelope->phase != request.spec.envelope.phase) {
+      fail(
+          std::format("admission {}: {}'s envelope is R {} E {} in the request and R {} E {} in "
+                      "the ledger",
+                      domain_.ToString(), id.ToString(), request.spec.envelope.retained.value(),
+                      request.spec.envelope.phase.value(), envelope->retained.value(),
+                      envelope->phase.value()));
+    }
+  });
+  if (!bad && ledger_.GrantCount(domain_) != granted) {
+    fail(std::format("admission {}: the ledger holds {} grants, the requests own {}",
+                     domain_.ToString(), ledger_.GrantCount(domain_), granted));
+  }
+  if (!bad && (queued_.size() != queued || waiting_.size() != waiting ||
+               running_.size() != running || (paused_.has_value() ? 1U : 0U) != paused)) {
+    fail(
+        std::format("admission {}: lists hold {} queued, {} waiting, {} running, {} paused; the "
+                    "requests' states count {}, {}, {}, {}",
+                    domain_.ToString(), queued_.size(), waiting_.size(), running_.size(),
+                    paused_.has_value() ? 1 : 0, queued, waiting, running, paused));
+  }
+  if (!bad && paused_.has_value() != substitute_.has_value()) {
+    fail(std::format("admission {}: {} paused request but {} substitute", domain_.ToString(),
+                     paused_ ? "a" : "no", substitute_ ? "a" : "no"));
+  }
+  if (!bad && paused_) {
+    const Request* held = requests_.Find(*paused_);
+    const Request* substitute = requests_.Find(*substitute_);
+    if (held == nullptr || held->state != RequestState::kPaused || substitute == nullptr ||
+        substitute->state != RequestState::kRunning ||
+        std::ranges::find(running_, *substitute_) == running_.end()) {
+      fail(
+          std::format("admission {}: the pause of {} for {} names a request not paused, or a "
+                      "substitute not running",
+                      domain_.ToString(), paused_->ToString(), substitute_->ToString()));
+    }
+  }
+  if (!bad && ledger_.HasResumption(domain_) != paused_.has_value()) {
+    fail(std::format("admission {}: the ledger {} a promised resumption, but {} pause is open",
+                     domain_.ToString(), ledger_.HasResumption(domain_) ? "holds" : "does not hold",
+                     paused_ ? "a" : "no"));
+  }
+  if (!bad) {
+    std::vector<memory::GrantId> cohort = Grants(running_);
+    std::ranges::sort(cohort);
+    if (!std::ranges::equal(cohort, ledger_.CohortOf(domain_))) {
+      fail(std::format("admission {}: {} requests run, the ledger's active cohort holds {} grants",
+                       domain_.ToString(), running_.size(), ledger_.CohortOf(domain_).size()));
+    }
+  }
+  if (bad) return std::unexpected("admission invariant: " + *bad);
+  return {};
+}
+
 std::expected<Decision, AdmissionError> Admission::Boundary(RequestId id, Tick done, Tick now) {
+  // Audited on both sides: what the calls since the last boundary left, and
+  // what this one leaves (a pause opened here).
+  LLMP_INVARIANT_PASS(CheckInvariants());
+  auto decision = BoundaryAt(id, done, now);
+  LLMP_INVARIANT_PASS(CheckInvariants());
+  return decision;
+}
+
+std::expected<Decision, AdmissionError> Admission::BoundaryAt(RequestId id, Tick done, Tick now) {
   Request* request = requests_.Find(id);
   if (request == nullptr) {
     return std::unexpected(AdmissionError::kUnknownRequest);

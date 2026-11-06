@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <format>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -22,6 +23,7 @@
 
 #include "base/bounded_queue.h"
 #include "base/check.h"
+#include "base/invariant.h"
 #include "catalog/catalog.h"
 #include "providers/direct_reader.h"
 #include "scheduler/commands.h"
@@ -1084,7 +1086,41 @@ bool Scheduler::Turn() {
     progress = true;
   }
   RebalancePool();
+  // Only a turn that did something can have changed the books (the pool's
+  // rebalance moves no catalog state): an idle poll is not re-audited.
+  if (progress) LLMP_INVARIANT_PASS(CheckInvariants());
   return progress;
+}
+
+std::expected<void, std::string> Scheduler::CheckInvariants() const {
+  if (auto audit = catalog_.CheckInvariants(); !audit) return audit;
+  for (const auto& [lease, held] : held_) {
+    if (!catalog_.HasLease(lease)) {
+      return std::unexpected(
+          std::format("scheduler invariant: {} holds {}, which is not a live catalog lease",
+                      held.task.ToString(), lease.ToString()));
+    }
+    const std::span<const catalog::ExtentId> extents = catalog_.LeaseExtents(lease);
+    if (!std::ranges::equal(extents, held.extents)) {
+      return std::unexpected(std::format(
+          "scheduler invariant: {} holds {} over {} extents but the catalog's lease covers {}",
+          held.task.ToString(), lease.ToString(), held.extents.size(), extents.size()));
+    }
+  }
+  for (const auto& [extent, pins] : pinned_) {
+    // PinPlaces pins only an extent with a page source, and sources are
+    // never removed.
+    const char* why = pins == 0                    ? "a zero pin count is recorded"
+                      : !catalog_.Describe(extent) ? "the catalog does not hold it"
+                      : !sources_.contains(extent) ? "it has no page source"
+                                                   : nullptr;
+    if (why != nullptr) {
+      return std::unexpected(
+          std::format("scheduler invariant: {} is pinned {} times (D-090) but {}",
+                      extent.ToString(), pins, why));
+    }
+  }
+  return {};
 }
 
 void Scheduler::RebalancePool() {

@@ -20,6 +20,7 @@
 
 #include "engine/slot_lifecycle.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
 
@@ -48,6 +49,25 @@
 #include "model/state_contract.h"
 #include "platform/kept_files.h"
 #include "providers/device_runtime.h"
+
+namespace llmp::engine {
+// Corrupts a state's books, to prove the invariant pass names each violation.
+struct LiveStateTestAccess {
+  static auto& Used(LiveState& live, std::size_t region) { return live.regions_.at(region).used; }
+  static auto& Kept(LiveState& live, std::size_t region) { return live.regions_.at(region).kept; }
+  static auto& Extents(LiveState& live, std::size_t region) {
+    return live.regions_.at(region).mapped.extents;
+  }
+  static auto& Sources(LiveState& live, std::size_t region) {
+    return live.regions_.at(region).sources;
+  }
+};
+struct SlotLifecycleTestAccess {
+  static bool& Spilled(SlotLifecycle& slots, std::uint32_t slot) {
+    return slots.slots_.at(slot).spilled;
+  }
+};
+}  // namespace llmp::engine
 
 namespace {
 
@@ -377,6 +397,160 @@ TEST_F(QualifiedSlotLifecycleTest, UnboundLayoutRefusesBeforeRestoreOrAdoptionCh
   EXPECT_EQ(Occupancy(), occupied);
   EXPECT_FALSE(slots().SealExecutionIdentity(std::nullopt));
   EXPECT_EQ(slots().kept_layout_id(), sealed);
+}
+
+// The debug-build invariant pass (docs/architecture.md "Step-boundary
+// invariant pass"). Its driver half (SetPositions runs it in sanitizer
+// builds) holds through growth, spill and restore and names a used extent
+// that is also kept; its catalog half (after RefreshClosures and Spill, on
+// the scheduler's thread) holds at each of those boundaries and names each
+// disagreement between the slots' books and the catalog.
+TEST_F(SlotLifecycleTest, TheInvariantPassHoldsThroughGrowthSpillAndRestoreAndNamesCorruption) {
+  using Access = en::LiveStateTestAccess;
+  const auto residency = [&](std::optional<std::uint32_t> just_spilled = std::nullopt) {
+    std::string out;
+    EXPECT_TRUE(node_.Call(
+        [&]() -> en::Status {
+          const auto audit =
+              slots().CheckResidency(node_.catalog(), node_.scheduler(), just_spilled);
+          if (!audit) out = audit.error();
+          return {};
+        },
+        "the test's residency audit"));
+    return out;
+  };
+  const auto violation = [&] {
+    const auto audit = slots().CheckInvariants();
+    return audit ? std::string() : audit.error();
+  };
+  Select({0});
+  EXPECT_EQ(violation(), "");
+  EXPECT_EQ(residency(), "");
+  ASSERT_TRUE(slots().ReserveStateThrough(0, 300));
+  ASSERT_TRUE(slots().SetPositions(0, 300));
+  EXPECT_EQ(violation(), "");
+  EXPECT_EQ(residency(), "");
+  ASSERT_TRUE(slots().Spill(0));
+  EXPECT_EQ(violation(), "");
+  EXPECT_EQ(residency(0), "");  // written back whole: nonresident and preserved
+  ASSERT_TRUE(slots().Restore(0));
+  EXPECT_EQ(violation(), "");
+  EXPECT_EQ(residency(), "");
+
+  // The driver half: an extent both in use and kept.
+  auto& used = Access::Used(slots().live(0, 0), 0);
+  auto& kept = Access::Kept(slots().live(0, 0), 0);
+  ASSERT_NE(used.at(0), 0);
+  kept.at(0) = 1;
+  EXPECT_THAT(violation(), ::testing::HasSubstr("extent 0"));
+  EXPECT_THAT(violation(), ::testing::HasSubstr("is both used and kept"));
+  kept.at(0) = 0;
+
+  // The catalog half. A used extent whose page source would not write it
+  // back.
+  auto& sources = Access::Sources(slots().live(0, 0), 0);
+  const auto id0 = Access::Extents(slots().live(0, 0), 0).at(0);
+  const auto set_write_back = [&](bool on) {
+    ASSERT_TRUE(node_.Call(
+        [&]() -> en::Status {
+          sources.at(0).write_back = on;
+          if (!node_.scheduler().SetSource(id0, sources.at(0))) return std::unexpected("source");
+          return {};
+        },
+        "the test's source change"));
+  };
+  set_write_back(false);
+  EXPECT_THAT(residency(), ::testing::HasSubstr("is not a write-back place"));
+  set_write_back(true);
+  EXPECT_EQ(residency(), "");
+  // A slot that says it is spilled while its state is leased and resident.
+  llmp::catalog::LeaseId lease;
+  ASSERT_TRUE(node_.Call(
+      [&]() -> en::Status {
+        const std::array ids{id0};
+        auto closure = node_.catalog().ClosureOfExtents(ids);
+        if (!closure) return std::unexpected("closure");
+        auto acquired = node_.catalog().AcquireLease(*closure);
+        if (!acquired) return std::unexpected("lease");
+        lease = *acquired;
+        return {};
+      },
+      "the test's lease"));
+  en::SlotLifecycleTestAccess::Spilled(slots(), 0) = true;
+  EXPECT_THAT(residency(), ::testing::HasSubstr("belongs to a spilled slot but has"));
+  en::SlotLifecycleTestAccess::Spilled(slots(), 0) = false;
+  ASSERT_TRUE(node_.Call(
+      [&]() -> en::Status {
+        if (!node_.catalog().ReleaseLease(lease)) return std::unexpected("release");
+        return {};
+      },
+      "the test's lease released"));
+  // A state extent that is not live state, then one no longer cataloged:
+  // an unused extent's identity replaced by a runtime extent's.
+  auto& extents = Access::Extents(slots().live(0, 0), 0);
+  const auto unused = static_cast<std::size_t>(std::ranges::find(used, 0) - used.begin());
+  ASSERT_LT(unused, used.size());  // 300 positions leave some of the cache untouched
+  const auto last = extents.at(unused);
+  llmp::catalog::ExtentId runtime;
+  ASSERT_TRUE(node_.Call(
+      [&]() -> en::Status {
+        auto added =
+            node_.catalog().AddExtent({.domain = node_.domain(),
+                                       .memory_class = llmp::catalog::MemoryClass::kRuntime,
+                                       .recovery = llmp::catalog::Recovery::kPinned,
+                                       .size = Bytes(kExtent),
+                                       .content = {}});
+        if (!added) return std::unexpected("add");
+        runtime = *added;
+        return {};
+      },
+      "the test's runtime extent"));
+  extents.at(unused) = runtime;
+  EXPECT_THAT(residency(), ::testing::HasSubstr("not live state to preserve"));
+  ASSERT_TRUE(node_.Call(
+      [&]() -> en::Status {
+        if (!node_.catalog().RemoveExtent(runtime)) return std::unexpected("remove");
+        return {};
+      },
+      "the test's runtime extent removed"));
+  EXPECT_THAT(residency(), ::testing::HasSubstr("is not in the catalog"));
+  extents.at(unused) = last;
+  // The same extent owned by two stages of one slot, then by two slots.
+  auto& other = Access::Extents(slots().live(0, 1), 0);
+  const auto saved = other.at(0);
+  other.at(0) = extents.at(0);
+  EXPECT_THAT(residency(),
+              ::testing::HasSubstr("is owned by slot 0 stage 0 and by slot 0 stage 1"));
+  other.at(0) = saved;
+  auto& peer = Access::Extents(slots().live(1, 0), 0);
+  const auto peer_saved = peer.at(0);
+  peer.at(0) = extents.at(0);
+  EXPECT_THAT(residency(),
+              ::testing::HasSubstr("is owned by slot 0 stage 0 and by slot 1 stage 0"));
+  peer.at(0) = peer_saved;
+  EXPECT_EQ(violation(), "");
+  EXPECT_EQ(residency(), "");
+
+  // Last, since it loses state: spilled, then one extent's saved contents
+  // forgotten while the slot still counts it as used.
+  ASSERT_TRUE(slots().Spill(0));
+  EXPECT_EQ(residency(0), "");
+  ASSERT_TRUE(node_.Call(
+      [&]() -> en::Status {
+        if (!node_.catalog().ForgetPreserved(id0)) return std::unexpected("forget");
+        return {};
+      },
+      "the test's lost contents"));
+  EXPECT_THAT(residency(), ::testing::HasSubstr("is used but nonresident with no preserved"));
+  // Lost contents are what the quarantine is for: quarantined, the state is
+  // no longer claimed (and Clear's own boundaries, which run the pass in
+  // sanitizer builds, accept it); cleared, the slot no longer counts it, and
+  // every boundary agrees again.
+  slots().live(0, 0).Quarantine();
+  EXPECT_EQ(residency(), "");
+  ASSERT_TRUE(slots().Clear(0));
+  EXPECT_EQ(violation(), "");
+  EXPECT_EQ(residency(), "");
 }
 
 TEST_F(SlotLifecycleTest, AllStagesGrowSpillIncrementallyAndRestoreExactly) {

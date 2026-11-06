@@ -28,6 +28,7 @@
 #ifndef LLMP_MEMORY_COMMITMENT_H_
 #define LLMP_MEMORY_COMMITMENT_H_
 
+#include <cstddef>
 #include <expected>
 #include <map>
 #include <optional>
@@ -137,8 +138,23 @@ class CommitmentLedger {
   std::optional<Envelope> EnvelopeOf(GrantId grant) const;
   std::optional<DomainId> DomainOf(GrantId grant) const;
   std::optional<CommitmentTotals> Totals(DomainId domain) const;
+  // Live grants in a domain; 0 for an unknown one.
+  std::size_t GrantCount(DomainId domain) const;
+  // The domain's active cohort, sorted (empty for an unknown domain), and
+  // whether it holds a promised resumption. Valid until the next change.
+  std::span<const GrantId> CohortOf(DomainId domain) const;
+  bool HasResumption(DomainId domain) const;
+
+  // The ledger audit (the debug-build invariant pass, docs/architecture.md
+  // "Step-boundary invariant pass"): in every domain the checked inequality
+  // F + R(G) + J + max(...) <= B holds (and at the promised resumption),
+  // the active cohort and the resumption name live, distinct grants of the
+  // domain, and every grant belongs to a known domain. Returns the first
+  // violation, naming the invariant and the values. Read-only.
+  std::expected<void, std::string> CheckInvariants() const;
 
  private:
+  friend struct CommitmentLedgerTestAccess;  // tests corrupt the books to prove the audit fires
   struct Resumption {
     std::vector<GrantId> cohort;
     GrantId substitute;

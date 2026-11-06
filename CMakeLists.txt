@@ -91,6 +91,30 @@ if(LLMP_SANITIZE)
                       "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fno-sanitize-recover=all,-fno-omit-frame-pointer>")
 endif()
 
+# The debug-build invariant pass (M3.5 V1, base/invariant.h): modules audit
+# their accounting at step boundaries. AUTO (the default) decides on every
+# configure, so adding a sanitizer or switching to Debug in an existing
+# build directory turns it on without --fresh: on with LLMP_SANITIZE (the
+# sanitizer tiers) or in Debug, off otherwise. ON or OFF forces it.
+set(LLMP_INVARIANT_CHECKS "AUTO" CACHE STRING
+    "The step-boundary invariant pass: AUTO (on with LLMP_SANITIZE or in Debug), ON or OFF")
+set_property(CACHE LLMP_INVARIANT_CHECKS PROPERTY STRINGS AUTO ON OFF)
+if(LLMP_INVARIANT_CHECKS STREQUAL "AUTO")
+  if(LLMP_SANITIZE OR CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(_llmp_invariants ON)
+  else()
+    set(_llmp_invariants OFF)
+  endif()
+elseif(LLMP_INVARIANT_CHECKS)
+  set(_llmp_invariants ON)
+else()
+  set(_llmp_invariants OFF)
+endif()
+if(_llmp_invariants)
+  message(STATUS "Invariant pass: on")
+  add_compile_definitions(LLMP_INVARIANT_CHECKS=1)
+endif()
+
 # A build directory keeps the compilers and initial flags of its first
 # configure, whatever the toolchain file now says. If LLMP_SDK names another
 # SDK than that one, the two would mix: require a fresh configure.

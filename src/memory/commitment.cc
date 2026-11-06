@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <expected>
+#include <format>
 #include <optional>
 #include <span>
 #include <string>
@@ -320,6 +321,88 @@ std::optional<DomainId> CommitmentLedger::DomainOf(GrantId grant) const {
 std::optional<CommitmentTotals> CommitmentLedger::Totals(DomainId domain) const {
   auto totals = Evaluate(domain, Change{});
   return totals ? std::optional<CommitmentTotals>(*totals) : std::nullopt;
+}
+
+std::size_t CommitmentLedger::GrantCount(DomainId domain) const {
+  std::size_t count = 0;
+  grants_.ForEach([&](GrantId, const GrantRecord& grant) { count += grant.domain == domain; });
+  return count;
+}
+
+std::span<const GrantId> CommitmentLedger::CohortOf(DomainId domain) const {
+  const auto found = domains_.find(domain);
+  return found != domains_.end() ? std::span<const GrantId>(found->second.cohort)
+                                 : std::span<const GrantId>();
+}
+
+bool CommitmentLedger::HasResumption(DomainId domain) const {
+  const auto found = domains_.find(domain);
+  return found != domains_.end() && found->second.resumption.has_value();
+}
+
+std::expected<void, std::string> CommitmentLedger::CheckInvariants() const {
+  std::optional<std::string> bad;
+  const auto fail = [&](std::string message) {
+    if (!bad) bad = std::move(message);
+  };
+  grants_.ForEach([&](GrantId id, const GrantRecord& grant) {
+    if (!domains_.contains(grant.domain)) {
+      fail(std::format("grant {} belongs to {}, which the ledger does not hold", id.ToString(),
+                       grant.domain.ToString()));
+    }
+  });
+  const auto members = [&](DomainId domain, const std::vector<GrantId>& grants, const char* what) {
+    for (std::size_t i = 0; i < grants.size(); ++i) {
+      const GrantRecord* grant = grants_.Find(grants[i]);
+      if (grant == nullptr || grant->domain != domain) {
+        fail(std::format("{} of {} names {}, which is not a live grant of the domain", what,
+                         domain.ToString(), grants[i].ToString()));
+      }
+      if (std::ranges::find(grants.begin() + static_cast<std::ptrdiff_t>(i) + 1, grants.end(),
+                            grants[i]) != grants.end()) {
+        fail(std::format("{} of {} names {} twice", what, domain.ToString(), grants[i].ToString()));
+      }
+    }
+  };
+  for (const auto& [domain, state] : domains_) {
+    members(domain, state.cohort, "the active cohort");
+    if (state.resumption) {
+      members(domain, state.resumption->cohort, "the promised resumption");
+      if (grants_.Find(state.resumption->substitute) == nullptr) {
+        fail(std::format("the promised resumption of {} waits on {}, which is not live",
+                         domain.ToString(), state.resumption->substitute.ToString()));
+      }
+    }
+    if (bad) break;
+    const auto totals = Evaluate(domain, Change{});
+    if (!totals) {
+      fail(std::format("{}: the commitments cannot be summed ({})", domain.ToString(),
+                       ToString(totals.error())));
+      continue;
+    }
+    if (totals->required > totals->budget) {
+      fail(std::format(
+          "{}: F {} + J {} + R(G) {} + max(max E {}, cohort E {}) = {} exceeds the "
+          "execution budget {}",
+          domain.ToString(), totals->fixed.value(), totals->background.value(),
+          totals->retained.value(), totals->max_phase.value(), totals->cohort_phase.value(),
+          totals->required.value(), totals->budget.value()));
+    }
+    if (state.resumption) {
+      Change resumed;
+      resumed.cohort = state.resumption->cohort;
+      resumed.exclude.push_back(state.resumption->substitute);
+      const auto at_resumption = Evaluate(domain, resumed);
+      if (!at_resumption || at_resumption->required > at_resumption->budget) {
+        fail(std::format("{}: the promised resumption needs {} against the execution budget {}",
+                         domain.ToString(),
+                         at_resumption ? at_resumption->required.value() : UINT64_MAX,
+                         totals->budget.value()));
+      }
+    }
+  }
+  if (bad) return std::unexpected("commitment invariant: " + *bad);
+  return {};
 }
 
 }  // namespace llmp::memory

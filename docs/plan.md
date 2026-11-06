@@ -1260,10 +1260,16 @@ live LLM step graph) and the remaining open M3.5 items close:
       poison-on-remap and lane delay are off-by-default diagnostics; no served family runs the
       decode-against-prefill or PIT/KS checks on real rollouts, which stays open*
       ([evidence and tests](experiments/m35-quality-tripwires/README.md)).
-      *Foundry Local, 2026-11-05:* add a debug-build invariant pass at each
-      scheduler step boundary (catalog lease and occupancy accounting, KV
-      pool and block-table consistency), run in the sanitizer tier
-      ([assessment](foundry-local-assessment.md#2-a-transactional-step-with-an-invariant-checker)).
+      *Foundry Local, 2026-11-05 (V1, done):* a debug-build invariant pass at
+      the scheduler's turn and the runner's step and closure boundaries
+      (catalog lease and occupancy accounting, live-state extent ownership
+      and residency against the catalog; the commitment ledger only where
+      `Admission` runs, which no serving path does yet), run in the
+      sanitizer tier; there is no KV block pool yet, so the "block-table"
+      half checks the per-slot state extents and the pool's own check comes
+      with M6's block sharing
+      ([architecture](architecture.md#step-boundary-invariant-pass),
+      [assessment](foundry-local-assessment.md#2-a-transactional-step-with-an-invariant-checker)).
 - [x] **Small serving items from Flare** (owner, 2026-10-20,
       [assessment](flare-assessment.md#11-smaller-items)):
       - [x] sampling defaults recorded at import from the model card for
