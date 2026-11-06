@@ -35,6 +35,7 @@ Server::Stream::Stream(Server& server, Pending& pending, int wake_fd,
       usage_(pending.usage),
       reasoning_(std::move(pending.reasoning)),
       content_(std::move(pending.content)),
+      reply_(pending.reply),
       tool_calls_(std::move(pending.tool_calls)),
       tool_count_(pending.tool_count),
       tool_charge_(std::move(pending.tool_charge)),
@@ -123,6 +124,7 @@ bool Server::Stream::ToolCall(const chat::ToolUsePart& call) {
     tool_calls_.reserve(capacity);
     tool_calls_.push_back({.id = id, .name = call.name, .input_json = call.input_json});
     tool_charge_ = std::move(replacement);
+    reply_.ToolCall(call.name, call.input_json);  // in the reply the client is handed
     ++tool_count_;
   } else {
     const std::scoped_lock lock(server_.mutex_);
@@ -156,6 +158,9 @@ bool Server::Stream::ToolCall(const chat::ToolUsePart& call) {
     channel_.Encoded(
         channel_.encoder.ToolInput(channel_.identity(), call.input_json, channel_.sink()));
     channel_.Encoded(channel_.encoder.ToolEnd(channel_.sink()));
+    // In the reply's digest only once encoded (a call that failed to encode
+    // never reached the client).
+    if (!channel_.encoding_error) reply_.ToolCall(call.name, call.input_json);
     ++tool_count_;
     if (channel_.out.size() > server_.options_.intake.stream_buffer && !channel_.paused) {
       channel_.paused = true;
@@ -184,6 +189,7 @@ void Server::Stream::Carry(Pending& pending, bool taken_up) {
   pending.usage = usage_;
   pending.reasoning = std::move(reasoning_);
   pending.content = std::move(content_);
+  pending.reply = reply_;
   pending.tool_calls = std::move(tool_calls_);
   pending.tool_count = tool_count_;
   pending.tool_charge = std::move(tool_charge_);
@@ -214,6 +220,7 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
     EmitLocked(text_.Finish());  // non-streaming: only local strings
     usage_.completion_tokens = result->completion_tokens;
     usage_.cached_tokens = result->cached_tokens;
+    usage_.llmp = result->media_fit;
     const Finish finish = FinishReason(text_.stopped(), result->stopped, tool_count_);
     const std::optional<std::string_view> reasoning_view =
         reasoning_.empty() ? std::nullopt : std::optional<std::string_view>(reasoning_);
@@ -227,7 +234,8 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
       const auto bound = MessageJsonBytes(channel_.id, pending_.request.model, content_,
                                           tool_calls_, reasoning_view, stop_seq_view);
       std::uint64_t peak = 0;
-      funded = bound && !__builtin_add_overflow(std::uint64_t{*bound}, std::uint64_t{512}, &peak) &&
+      funded = bound &&
+               !__builtin_add_overflow(std::uint64_t{*bound}, 512 + usage_.llmp.size(), &peak) &&
                body_charge.Add(*server_.memory_, peak);
       if (!funded)
         body = std::unexpected(
@@ -236,7 +244,8 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
       const auto bound = CompletionJsonBytes(channel_.id, pending_.request.model, content_,
                                              reasoning_view, tool_calls_);
       std::uint64_t peak = 0;
-      funded = bound && !__builtin_add_overflow(std::uint64_t{*bound}, std::uint64_t{512}, &peak) &&
+      funded = bound &&
+               !__builtin_add_overflow(std::uint64_t{*bound}, 512 + usage_.llmp.size(), &peak) &&
                body_charge.Add(*server_.memory_, peak);
       if (!funded)
         body = std::unexpected(
@@ -274,6 +283,29 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
     timed_out_ = timed_out_ || Clock::now() > deadline_;
   }
   int status = 200;
+  // A streamed reply's tail (local text only), digested before the lock so
+  // the reply's digest is whole when its fits are remembered (below).
+  std::optional<OutputText::Out> tail;
+  if (pending_.request.stream && result) {
+    tail = text_.Finish();
+    reply_.Text(tail->content);
+  }
+  // Its new images' fits, remembered under the reply the client is handed
+  // now (P3a-3c; runtime::FitMemo): its later turns replay that reply. Made
+  // before the response is handed to the I/O thread, so a client's next
+  // turn finds them, and outside the server's lock, so the memo's insert
+  // and sweep never stall other connections' I/O. A client that goes in
+  // between leaves an entry only an exact replay of that reply matches,
+  // holding the fit the reply used.
+  if (result && result->remember_fits && !result->yielded && !timed_out_ && !stopping_ &&
+      (pending_.request.stream || (body && *body))) {
+    bool live = false;
+    {
+      const std::scoped_lock lock(server_.mutex_);
+      live = !channel_.stalled && !channel_.gone && !channel_.encoding_error;
+    }
+    if (live) result->remember_fits(reply_.Finish(), server_.memory_);
+  }
   {
     const std::scoped_lock lock(server_.mutex_);
     if (channel_.stalled || channel_.gone) {
@@ -285,11 +317,12 @@ int Server::Stream::End(const std::expected<Completion, Error>& result) {
       channel_.PutError(result.error());
       status = result.error().status;
     } else {
-      if (pending_.request.stream) {
-        EmitLocked(text_.Finish());
+      if (tail) {
+        EmitLocked(*tail, /*digested=*/true);
       }
       usage_.completion_tokens = result->completion_tokens;
       usage_.cached_tokens = result->cached_tokens;
+      usage_.llmp = result->media_fit;
       if (timed_out_ || stopping_) {
         const Error error =
             timed_out_ ? Refusal(504, std::format("the request passed its {} s deadline",
@@ -349,7 +382,8 @@ void Server::Stream::Dirty() {
   }
 }
 
-void Server::Stream::EmitLocked(const OutputText::Out& out) {
+void Server::Stream::EmitLocked(const OutputText::Out& out, bool digested) {
+  if (!digested) reply_.Text(out.content);  // what the client will replay of the reply
   if (!pending_.request.stream) {
     reasoning_ += out.reasoning;
     content_ += out.content;

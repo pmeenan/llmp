@@ -30,8 +30,10 @@
 // - A new geometry refused for room is relieved by what its install fell
 //   short and answers as alone; with nothing to reclaim it answers 503.
 // - A swap away and back is bit-equal; a cancelled encoding or prompt
-//   leaves the next exact; client-sized images (a phone JPEG, three 1080p
-//   screenshots) are taken, each costing its own rows.
+//   leaves the next exact, as does a client gone during its image's JPEG
+//   decode (which stops at that poll); client-sized images (a phone JPEG,
+//   three 1080p screenshots) are taken, each costing its own rows. An
+//   image's fit, each image's own, is kept across its conversation's turns.
 // - With its assistant as drafter, the vision model is refused (a media
 //   prompt's drafter would read the placeholders, VisionLlm::Setup).
 
@@ -61,6 +63,7 @@
 #include "base/json.h"
 #include "base/sha256.h"
 #include "chat/chat.h"
+#include "chat/media_intake.h"
 #include "runtime/api.h"
 #include "runtime/engine_vision.h"
 #include "runtime/intake_limits.h"
@@ -256,14 +259,19 @@ struct Tower {
   std::string llm, encoder;  // the published v1 names (v1-ids.json)
   std::string logits_experiment, logits_file, bounds;
   std::string answer_bounds;  // the answer rows' (bounds_gemma4_answer.py)
+  // P3a-3c: the large-image prompt's mtmd golden and its rows' bounds.
+  std::string large_experiment, large_file, large_bounds;
 };
 const Tower& TowerNamed(std::string_view name) {
-  static const std::array kTowers{Tower{"gemma26v", "gemma26", "gemma26-vision",
-                                        "m35-p3a3-gemma4-26-logits", "gemma4-26_logits.safetensors",
-                                        "bounds-gemma4-26.json", "bounds-gemma4-26-answer.json"},
-                                  Tower{"gemma31v", "gemma31", "gemma31-vision",
-                                        "m35-p3a3-gemma4-31-logits", "gemma4-31_logits.safetensors",
-                                        "bounds-gemma4-31.json", "bounds-gemma4-31-answer.json"}};
+  static const std::array kTowers{
+      Tower{"gemma26v", "gemma26", "gemma26-vision", "m35-p3a3-gemma4-26-logits",
+            "gemma4-26_logits.safetensors", "bounds-gemma4-26.json", "bounds-gemma4-26-answer.json",
+            "m35-p3a3c-gemma4-26-logits", "gemma4-26_logits.safetensors",
+            "bounds-gemma4-26-large.json"},
+      Tower{"gemma31v", "gemma31", "gemma31-vision", "m35-p3a3-gemma4-31-logits",
+            "gemma4-31_logits.safetensors", "bounds-gemma4-31.json", "bounds-gemma4-31-answer.json",
+            "m35-p3a3c-gemma4-31-logits", "gemma4-31_logits.safetensors",
+            "bounds-gemma4-31-large.json"}};
   for (const auto& t : kTowers)
     if (t.name == name) return t;
   std::abort();
@@ -427,6 +435,10 @@ class VisionServingGpuGemma4 : public ::testing::TestWithParam<std::string> {
         R"({{"type":"text","text":"\nDescribe each one briefly."}}]}},{{"role":"assistant","content":"{}"}},{{"role":"user","content":"Thanks."}}]}})",
         tower_->name, block("shapes.png"), block("photo.jpg"), block("wide.png"), kAnswer);
   }
+  // inputs/large-image-gemma4.txt's answer.
+  static constexpr std::string_view kLargeAnswer =
+      "A red circle and a blue square sit on a soft, blurry rainbow background of red, green, "
+      "yellow, purple and blue patches.";
   static constexpr std::string_view kAnswer =
       "The first picture shows a red circle, a blue square and a green triangle on a white "
       "background. The second picture is an abstract pattern of colored rings and stripes over a "
@@ -1446,6 +1458,350 @@ TEST_P(VisionServingGpuGemma4, PhonePhotosAndScreenshotsAreTaken) {
     std::printf("screenshots: %s\n", exchange.content.c_str());
     EXPECT_FALSE(exchange.content.empty());
   }
+  EXPECT_TRUE(backend.healthy()) << backend.failure();
+}
+
+// P3a-3c's downstream score of a large image: large.jpg (4032 x 3024,
+// 1,064 rows), decoded and fitted by serving (libjpeg-turbo, as Pillow
+// decodes it), its prompt's rows after the image teacher-forced and scored
+// against llama.cpp mtmd's (inputs/large-image-gemma4.txt) within bounds
+// registered from mtmd's own eight scoring geometries before this ran
+// (bounds_gemma4_answer.py, P3a's v2 rule over those rows).
+TEST_P(VisionServingGpuGemma4, ALargeImagePromptScoresWithinTheBounds) {
+  const fs::path experiment = gd::DefaultPaths().experiments / kExperiment;
+  const fs::path bounds_path = experiment / tower_->large_bounds;
+  const std::string bounds_text = ReadText(bounds_path);
+  ASSERT_FALSE(bounds_text.empty()) << bounds_path;
+  std::printf("bounds %s sha256 %s\n", bounds_path.c_str(),
+              llmp::base::ToHex(llmp::base::Sha256().Update(bounds_text).Finish()).c_str());
+  auto bounds = json::Parse(bounds_text);
+  ASSERT_TRUE(bounds.has_value());
+  const auto lb = *bounds->root().find("logits");
+  const auto num = [&](std::string_view key) { return *lb.find(key)->float64(); };
+  const auto subset = *bounds->root().find("rows");
+  auto golden = LoadLogits(tower_->large_experiment, tower_->large_file);
+  ASSERT_TRUE(golden.has_value()) << golden.error();
+  ASSERT_EQ(golden->images.size(), 1U);
+  ASSERT_EQ(golden->images[0].second, 1064U);
+  const std::string body = std::format(
+      R"({{"model":"{}","temperature":0,"messages":[{{"role":"user","content":[)"
+      R"({{"type":"image_url","image_url":{{"url":"data:image/jpeg;base64,{}"}}}},)"
+      R"({{"type":"text","text":"\nWhat is in this picture?"}}]}},)"
+      R"({{"role":"assistant","content":"{}"}},{{"role":"user","content":"Thanks."}}]}})",
+      tower_->name, Base64(ReadText(Input("large.jpg"))), kLargeAnswer);
+  auto parsed = rt::api::ParseChatRequest(body, memory_.get());
+  ASSERT_TRUE(parsed) << parsed.error().message;
+  auto prompt = Prepare(*parsed);
+  ASSERT_TRUE(prompt) << prompt.error();
+  const auto& tokens = prompt->tokens();
+  ASSERT_EQ(prompt->media_first.size(), 1U);
+  EXPECT_EQ(prompt->media_first[0], golden->images[0].first);
+  ASSERT_GE(tokens.size(), golden->ids.size());
+  const std::uint32_t images_end = golden->images[0].first + golden->images[0].second;
+  std::size_t differ = 0;
+  for (std::size_t i = 0; i < golden->ids.size(); ++i)
+    if ((i < golden->images[0].first || i >= images_end) && tokens[i] != golden->ids[i]) ++differ;
+  EXPECT_EQ(differ, 0U) << "the rendering differs from mtmd's tokenization";
+  EXPECT_NE(prompt->media_fit.find(R"("rows":1064)"), std::string::npos) << prompt->media_fit;
+  std::size_t tail = 0;
+  while (tail < golden->rows.size() && golden->rows[tail].position <= images_end) ++tail;
+  ASSERT_LT(tail, golden->rows.size());
+  const std::uint32_t start = golden->rows[tail].position;
+  const std::size_t n = golden->rows.size() - tail;
+  ASSERT_EQ(*subset.find("first")->float64(), static_cast<double>(start));
+  ASSERT_EQ(*subset.find("count")->float64(), static_cast<double>(n));
+  Activate(*vision_);
+  auto media = Encode(*prompt);
+  ASSERT_TRUE(media) << media.error();
+  ASSERT_EQ(media->spans.size(), 1U);
+  EXPECT_EQ(media->spans[0].rows, 1064U);
+  auto branch = vision_->branch(0);
+  ASSERT_TRUE(branch) << branch.error();
+  const std::array branches{*branch};
+  LogitsGolden answer = *golden;
+  answer.rows.erase(answer.rows.begin(), answer.rows.begin() + static_cast<std::ptrdiff_t>(tail));
+  const auto run = [&](bool inject) {
+    std::vector<std::vector<float>> out(answer.rows.size());
+    EXPECT_TRUE(server_->SelectRequestBranches(*vision_, branches));
+    for (std::size_t i = 0; i < answer.rows.size(); ++i) {
+      EXPECT_TRUE((*branch)->Clear());
+      const auto prefix = std::span(tokens).first(answer.rows[i].position);
+      auto begun = inject ? (*branch)->BeginMediaPrompt(prefix, media->spans)
+                          : (*branch)->BeginPrompt(prefix);
+      EXPECT_TRUE(begun) << (begun ? "" : begun.error());
+      if (!begun) break;
+      auto& session = **begun;
+      while (!session.done()) {
+        auto advanced = session.Advance();
+        EXPECT_TRUE(advanced) << (advanced ? "" : advanced.error());
+        if (!advanced) break;
+      }
+      out[i] = session.last();
+      EXPECT_TRUE(session.Finish());
+    }
+    EXPECT_TRUE(server_->EndRequestBranches(*vision_));
+    return out;
+  };
+  const auto scored = Score(answer, run(true), num("near_tie"));
+  std::printf(
+      "%s large.jpg: %u rows, agree %u, near ties %u, hard %u; |nll| mean %.6g p99 %.6g; top-32 "
+      "mean %.6g p99 %.6g\n",
+      tower_->name.c_str(), scored.rows, scored.agree, scored.ties, scored.hard, scored.mean_nll,
+      scored.p99_nll, scored.mean_topk, scored.p99_topk);
+  EXPECT_EQ(scored.rows, n);
+  EXPECT_LE(scored.mean_nll, num("mean_abs_nll_diff"));
+  EXPECT_LE(scored.p99_nll, num("p99_abs_nll_diff"));
+  EXPECT_LE(scored.mean_topk, num("mean_topk_diff"));
+  EXPECT_LE(scored.p99_topk, num("p99_topk_diff"));
+  EXPECT_LE(scored.hard, static_cast<std::uint32_t>(num("max_hard_mismatches")));
+  // The control: without the image's rows the answer scores far off.
+  const auto control = Score(answer, run(false), num("near_tie"));
+  std::printf("control (no rows): |nll| mean %.6g p99 %.6g, hard %u\n", control.mean_nll,
+              control.p99_nll, control.hard);
+  EXPECT_GT(control.mean_nll, num("mean_abs_nll_diff"));
+}
+
+// P3a-3c's fit: an image whose rows leave the completion no room is scaled
+// down (its aspect kept) to the rows the context leaves, reported in the
+// response's `llmp` object, and encoded at that size; refused only below
+// the encoder's least size. OpenAI's detail low fits to the least budget.
+TEST_P(VisionServingGpuGemma4, ImagesFitTheContextAndTheirDetail) {
+  const auto ask = [&](chat::ImagePart image, std::uint32_t max_tokens) {
+    return Prepare(Ask({image, chat::TextPart{"\nWhat is in this picture?"}}, max_tokens));
+  };
+  auto whole = ask(Image("large.jpg"), 8);
+  ASSERT_TRUE(whole) << whole.error();
+  ASSERT_EQ(whole->media_first.size(), 1U);
+  const std::uint64_t text = whole->tokens().size() - 1064;
+  EXPECT_NE(whole->media_fit.find(R"("fitted":[1824,1344],"rows":1064,"detail":"auto","scale":1)"),
+            std::string::npos)
+      << whole->media_fit;
+  const std::uint32_t usable = vision_->usable_context();
+  ASSERT_GT(usable, text + 600);
+  // 500 rows left for the image: it is fitted to them.
+  auto fitted = ask(Image("large.jpg"), static_cast<std::uint32_t>(usable - text - 500));
+  ASSERT_TRUE(fitted) << fitted.error();
+  const std::uint64_t rows = fitted->tokens().size() - text;
+  std::printf("fitted to the context: %llu rows; %s\n", static_cast<unsigned long long>(rows),
+              fitted->media_fit.c_str());
+  EXPECT_LE(rows, 500U);
+  EXPECT_GE(rows, 400U);
+  EXPECT_EQ(fitted->media_fit.find(R"("scale":1})"), std::string::npos) << fitted->media_fit;
+  ASSERT_EQ(fitted->validated_media.size(), 1U);
+  const auto& item = fitted->validated_media[0];
+  EXPECT_LT(item.fit_scale, 1.0);
+  auto size =
+      chat::FitSizeOf(4032, 3024, chat::WithMostPixels(vision_->vision().input, item.fit_pixels));
+  ASSERT_TRUE(size.has_value());
+  EXPECT_NEAR(static_cast<double>(size->width) / size->height, 4.0 / 3.0, 0.1);
+  Activate(*vision_);
+  auto media = Encode(*fitted);
+  ASSERT_TRUE(media) << media.error();
+  EXPECT_EQ(media->spans[0].rows, rows);
+  EXPECT_EQ(media->images[0].width, size->width);
+  // Below the encoder's least size (63 rows for this image): refused.
+  auto refused = ask(Image("large.jpg"), static_cast<std::uint32_t>(usable - text - 50));
+  ASSERT_FALSE(refused);
+  EXPECT_NE(refused.error().find("least size"), std::string::npos) << refused.error();
+  // detail low: the processor's least budget, 70 cells at most.
+  chat::ImagePart low = Image("large.jpg");
+  low.detail = chat::ImageDetail::kLow;
+  auto small = ask(low, 8);
+  ASSERT_TRUE(small) << small.error();
+  EXPECT_EQ(small->tokens().size() - text, 63U);
+  EXPECT_NE(small->media_fit.find(R"("detail":"low")"), std::string::npos) << small->media_fit;
+  auto low_media = Encode(*small);
+  ASSERT_TRUE(low_media) << low_media.error();
+  EXPECT_EQ(low_media->spans[0].rows, 63U);
+}
+
+// An image's fit is fixed the first time its conversation sends it
+// (docs/runtime-serving.md, "Images fitted to the context keep their fit
+// across a conversation"): a later turn keeps it, with its rows and media
+// keys, even when the context would now hold it whole or would want it
+// smaller, so the turn's history keys equal the first turn's and its state
+// stays reusable. Only the latest turn's images are fitted afresh.
+TEST_P(VisionServingGpuGemma4, AnImagesFitIsKeptAcrossTurns) {
+  const std::vector<chat::MessagePart> first{Image("large.jpg"),
+                                             chat::TextPart{"\nWhat is in this picture?"}};
+  auto whole = Prepare(Ask(first, 8));
+  ASSERT_TRUE(whole) << whole.error();
+  const std::uint64_t text = whole->tokens().size() - 1064;
+  const std::uint32_t usable = vision_->usable_context();
+  ASSERT_GT(usable, text + 600);
+  // Turn 1, near the context's end: fitted down (its latest turn, so a
+  // retry with another budget is fitted afresh, as here).
+  auto turn1 = Prepare(Ask(first, static_cast<std::uint32_t>(usable - text - 500)));
+  ASSERT_TRUE(turn1) << turn1.error();
+  ASSERT_EQ(turn1->validated_media.size(), 1U);
+  const auto& fitted = turn1->validated_media[0];
+  ASSERT_LT(fitted.fit_scale, 1.0);
+  EXPECT_NE(turn1->media_fit.find(R"("kept":false)"), std::string::npos) << turn1->media_fit;
+  const std::uint32_t rows = static_cast<std::uint32_t>(turn1->tokens().size() - text);
+  std::printf("turn 1: %s\n", turn1->media_fit.c_str());
+  // Its fit is remembered once its reply is known (the route calls this
+  // with the digest of the reply it delivered), under that reply.
+  ASSERT_TRUE(turn1->remember_fits);
+  const auto reply = [](std::string_view text) { return chat::ReplyDigest{}.Text(text).Finish(); };
+  // Turn 2: the image is history; a small completion would let it fit
+  // whole, but it keeps turn 1's fit.
+  const auto turn = [&](std::uint32_t max_tokens, std::string_view answer = "A test pattern.") {
+    auto request = Ask(first, max_tokens);
+    request.messages.push_back({.role = rt::api::Role::kAssistant,
+                                .content = chat::Content(std::string(answer)),
+                                .reasoning = std::nullopt});
+    request.messages.push_back({.role = rt::api::Role::kUser,
+                                .content = chat::Content("Which colors does it use?"),
+                                .reasoning = std::nullopt});
+    return Prepare(request);
+  };
+  // Before the completion nothing is remembered: its next turn refits it.
+  {
+    auto early = turn(8);
+    ASSERT_TRUE(early) << early.error();
+    EXPECT_NE(early->media_fit.find(R"("kept":false)"), std::string::npos) << early->media_fit;
+  }
+  turn1->remember_fits(reply("A test pattern."), nullptr);
+  auto turn2 = turn(8);
+  ASSERT_TRUE(turn2) << turn2.error();
+  std::printf("turn 2: %s\n", turn2->media_fit.c_str());
+  ASSERT_EQ(turn2->validated_media.size(), 1U);
+  EXPECT_EQ(turn2->validated_media[0].fit_pixels, fitted.fit_pixels);
+  EXPECT_NE(turn2->media_fit.find(R"("kept":true)"), std::string::npos) << turn2->media_fit;
+  ASSERT_EQ(turn2->media_first.size(), 1U);
+  EXPECT_EQ(turn2->media_first[0], turn1->media_first[0]);
+  // The history's keys through the image are turn 1's: its state is reused.
+  const std::size_t through = turn1->media_first[0] + rows;
+  const auto keys1 = rt::service_detail::KeyedPromptTokens(*vision_, *turn1, turn1->tokens());
+  const auto keys2 = rt::service_detail::KeyedPromptTokens(*vision_, *turn2, turn2->tokens());
+  ASSERT_GE(keys2.size(), through);
+  EXPECT_TRUE(std::equal(keys1.begin(), keys1.begin() + static_cast<std::ptrdiff_t>(through),
+                         keys2.begin()));
+  // Turn 2 with a completion past what the context leaves: the old image
+  // is not shrunk again (the prompt is what it was; the context's limit
+  // applies as for any prompt).
+  auto turn2_long = turn(static_cast<std::uint32_t>(usable));
+  if (turn2_long) {
+    EXPECT_EQ(turn2_long->validated_media[0].fit_pixels, fitted.fit_pixels);
+    EXPECT_NE(turn2_long->media_fit.find(R"("kept":true)"), std::string::npos);
+  } else {
+    EXPECT_EQ(turn2_long.error().find("least size"), std::string::npos) << turn2_long.error();
+  }
+  // A regenerate of turn 1 (its latest turn again) is fitted as new; with
+  // room it takes the whole image, and its other reply is its own branch:
+  // remembered under that reply, it neither shares nor overwrites turn 1's.
+  auto regenerated = Prepare(Ask(first, 8));
+  ASSERT_TRUE(regenerated) << regenerated.error();
+  ASSERT_EQ(regenerated->validated_media.size(), 1U);
+  EXPECT_NE(regenerated->media_fit.find(R"("rows":1064)"), std::string::npos)
+      << regenerated->media_fit;
+  EXPECT_NE(regenerated->media_fit.find(R"("kept":false)"), std::string::npos);
+  {
+    auto diverged = turn(8, "Colored bars.");  // its branch before its completion
+    ASSERT_TRUE(diverged) << diverged.error();
+    EXPECT_NE(diverged->media_fit.find(R"("kept":false)"), std::string::npos);
+  }
+  ASSERT_TRUE(regenerated->remember_fits);
+  regenerated->remember_fits(reply("Colored bars."), nullptr);
+  auto branch = turn(8, "Colored bars.");
+  ASSERT_TRUE(branch) << branch.error();
+  EXPECT_NE(branch->media_fit.find(R"("rows":1064)"), std::string::npos) << branch->media_fit;
+  EXPECT_NE(branch->media_fit.find(R"("kept":true)"), std::string::npos);
+  auto again = turn(8);  // turn 1's conversation still has its own fit
+  ASSERT_TRUE(again) << again.error();
+  EXPECT_EQ(again->validated_media[0].fit_pixels, fitted.fit_pixels);
+  EXPECT_NE(again->media_fit.find(R"("kept":true)"), std::string::npos) << again->media_fit;
+  // A different conversation (other text before the image) is its own:
+  // the same image as history there is not this conversation's entry.
+  auto other = Ask({chat::TextPart{"Look:\n"}, Image("large.jpg")}, 8);
+  other.messages.push_back({.role = rt::api::Role::kAssistant,
+                            .content = chat::Content("A test pattern."),
+                            .reasoning = std::nullopt});
+  other.messages.push_back({.role = rt::api::Role::kUser,
+                            .content = chat::Content("Which colors does it use?"),
+                            .reasoning = std::nullopt});
+  auto elsewhere = Prepare(other);
+  ASSERT_TRUE(elsewhere) << elsewhere.error();
+  EXPECT_NE(elsewhere->media_fit.find(R"("rows":1064)"), std::string::npos) << elsewhere->media_fit;
+  EXPECT_NE(elsewhere->media_fit.find(R"("kept":false)"), std::string::npos);
+
+  // Two images in one message with different details (the same bytes, so
+  // only each one's position tells them apart): each keeps its own fit on
+  // turn 2, the high one its detail's most pixels and the low one its least.
+  auto high = Image("large.jpg");
+  high.detail = chat::ImageDetail::kHigh;
+  auto low = Image("large.jpg");
+  low.detail = chat::ImageDetail::kLow;
+  const std::vector<chat::MessagePart> pair{high, low, chat::TextPart{"\nAre these the same?"}};
+  auto pair1 = Prepare(Ask(pair, 8));
+  ASSERT_TRUE(pair1) << pair1.error();
+  ASSERT_EQ(pair1->validated_media.size(), 2U);
+  std::printf("pair turn 1: %s\n", pair1->media_fit.c_str());
+  const auto high_fit = pair1->validated_media[0].fit_pixels;
+  const auto low_fit = pair1->validated_media[1].fit_pixels;
+  ASSERT_GT(high_fit, low_fit);
+  ASSERT_TRUE(pair1->remember_fits);
+  pair1->remember_fits(reply("The same picture twice."), nullptr);
+  auto pair_request = Ask(pair, 8);
+  pair_request.messages.push_back({.role = rt::api::Role::kAssistant,
+                                   .content = chat::Content("The same picture twice."),
+                                   .reasoning = std::nullopt});
+  pair_request.messages.push_back({.role = rt::api::Role::kUser,
+                                   .content = chat::Content("Which is sharper?"),
+                                   .reasoning = std::nullopt});
+  auto pair2 = Prepare(pair_request);
+  ASSERT_TRUE(pair2) << pair2.error();
+  std::printf("pair turn 2: %s\n", pair2->media_fit.c_str());
+  ASSERT_EQ(pair2->validated_media.size(), 2U);
+  EXPECT_EQ(pair2->validated_media[0].fit_pixels, high_fit);
+  EXPECT_EQ(pair2->validated_media[1].fit_pixels, low_fit);
+  EXPECT_EQ(pair2->media_fit.find(R"("kept":false)"), std::string::npos) << pair2->media_fit;
+  ASSERT_EQ(pair2->media_first.size(), 2U);
+  EXPECT_EQ(pair2->media_first, pair1->media_first);
+}
+
+// A client gone while its image decodes stops the decode (D-102: the
+// request's cancellation is the only bound on a progressive JPEG's scans):
+// the backend's fit polls the request's exchange (Continue, as a
+// disconnect makes it answer false) between rows of every scan.
+TEST_P(VisionServingGpuGemma4, AClientGoneStopsItsImagesDecode) {
+  Activate(*vision_);
+  rt::service_detail::NodeBackend backend(*server_, config_, memory_, log_.get());
+  const auto request =
+      Ask({Image("appscanp.jpg"), chat::TextPart{"\nDescribe this picture in a word."}}, 2);
+  // Uncancelled: how often the request polls its exchange.
+  TestExchange whole;
+  std::uint64_t polls = 0;
+  whole.on_continue = [&] { ++polls; };
+  auto done = backend.Complete(request, whole);
+  ASSERT_TRUE(done) << done.error().message;
+  std::printf("polls: %llu\n", static_cast<unsigned long long>(polls));
+  ASSERT_GT(polls, 0U);
+  // Gone at every 8th of those polls: one that lands in the decode stops it
+  // at that very poll (nothing polls after it), and one before it (the
+  // rendering's) ends the request before any output.
+  std::uint64_t decode_stops = 0;
+  for (std::uint64_t at = 1; at <= polls; at += 8) {
+    TestExchange gone;
+    std::uint64_t seen = 0;
+    gone.on_continue = [&] {
+      if (++seen >= at) gone.cancelled = true;
+    };
+    auto stopped = backend.Complete(request, gone);
+    EXPECT_TRUE(gone.content.empty()) << "gone at poll " << at;
+    if (stopped) continue;
+    EXPECT_NE(stopped.error().message.find("decode was cancelled"), std::string::npos)
+        << "gone at poll " << at << ": " << stopped.error().message;
+    EXPECT_EQ(seen, at) << "the decode polled on after the client was gone";
+    ++decode_stops;
+  }
+  std::printf("decode stopped by %llu of the disconnects\n",
+              static_cast<unsigned long long>(decode_stops));
+  EXPECT_GT(decode_stops, 0U) << "no disconnect reached the image's decode";
+  TestExchange next;
+  auto again = backend.Complete(request, next);
+  ASSERT_TRUE(again) << again.error().message;
+  EXPECT_EQ(next.content, whole.content);
   EXPECT_TRUE(backend.healthy()) << backend.failure();
 }
 

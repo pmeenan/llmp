@@ -54,6 +54,7 @@
 
 #include "base/json.h"
 #include "base/media.h"
+#include "chat/media_intake.h"
 #include "config/node_config.h"
 #include "model/image_pipeline.h"
 #include "platform/interfaces.h"
@@ -66,6 +67,7 @@
 #include "runtime/completion_tokens.h"
 #include "runtime/hang_ladder.h"
 #include "runtime/http.h"
+#include "runtime/fit_memo.h"
 #include "runtime/intake_limits.h"
 #include "runtime/watchdog.h"
 #include "support/audio_pipeline.h"
@@ -2614,6 +2616,21 @@ class FakeBackend final : public api::Backend {
       }
       std::this_thread::sleep_for(std::chrono::seconds(1));
     }
+    if (text == "remember") {
+      // A vision request's new images' fits, remembered by the route under
+      // the reply it delivered (P3a-3c; runtime::FitMemo).
+      (void)exchange.Content("Hel");
+      (void)exchange.Content("lo");
+      (void)exchange.ToolCall({.id = {}, .name = "read", .input_json = R"({"filePath":"a"})"});
+      api::Completion done{.completion_tokens = 3, .cached_tokens = 0, .stopped = true};
+      done.remember_fits = [this](const std::array<std::uint8_t, 32>& reply,
+                                  const std::shared_ptr<llmp::runtime::RequestMemory>& pool) {
+        const std::scoped_lock lock(remembered_mutex);
+        remembered.push_back(reply);
+        remembered_pool = pool.get();
+      };
+      return done;
+    }
     if (text == "tool-then-stop") {
       // A call, then a stop string matched in the text after it.
       (void)exchange.ToolCall({.id = {}, .name = "read", .input_json = R"({"filePath":"a"})"});
@@ -2928,6 +2945,9 @@ class FakeBackend final : public api::Backend {
   // Set before the server starts.
   api::Exchange::Admission admission{
       .prompt_tokens = 10, .max_tokens = 1000, .swap_bytes = 0, .floors = {}};
+  std::mutex remembered_mutex;
+  std::vector<std::array<std::uint8_t, 32>> remembered;  // remember_fits' replies
+  const llmp::runtime::RequestMemory* remembered_pool = nullptr;
   std::atomic<bool> started{false};
   std::atomic<bool> release{false};
   std::atomic<bool> cancelled{false};
@@ -3711,6 +3731,24 @@ TEST_F(ServerTest, ToolCallsUseTheSameNormalizedWholeCallInJsonAndStreaming) {
   EXPECT_THAT(stream, HasSubstr(R"("completion_tokens":12)"));
   EXPECT_TRUE(stream.ends_with("data: [DONE]\n\n"));
 }
+// A completion's new images' fits are remembered under the reply the client
+// received (its text and tool calls, as it will replay them), once it has
+// it, streamed or not (P3a-3c; docs/runtime-serving.md).
+TEST_F(ServerTest, ImageFitsAreRememberedUnderTheDeliveredReply) {
+  const auto expected =
+      llmp::chat::ReplyDigest{}.Text("Hello").ToolCall("read", R"({"filePath": "a"})").Finish();
+  for (const bool stream : {false, true}) {
+    SCOPED_TRACE(stream);
+    const auto body = BodyOf(Exchange(Post(Chat("remember", stream ? R"(,"stream":true)" : ""))));
+    EXPECT_THAT(body, HasSubstr("read"));
+    const std::scoped_lock lock(backend_.remembered_mutex);
+    ASSERT_EQ(backend_.remembered.size(), 1U);
+    EXPECT_EQ(backend_.remembered[0], expected);
+    EXPECT_NE(backend_.remembered_pool, nullptr);
+    backend_.remembered.clear();
+  }
+}
+
 TEST_F(ServerTest, AStopStringAfterAToolCallStillFinishesWithToolCalls) {
   for (const bool stream : {false, true}) {
     SCOPED_TRACE(stream);
@@ -7394,4 +7432,94 @@ TEST_F(ServerTest, QueuedSystemOneDecisionsToOneModelRunAsOneBatch) {
   const std::scoped_lock lock(backend_.batch_mutex);
   EXPECT_EQ(backend_.decision_batches, (std::vector<std::size_t>{1, 3}));
   EXPECT_EQ(backend_.decide_calls.load(), 4U);
+}
+
+// OpenAI's image_url.detail (P3a-3c): auto, low or high, carried on the
+// image part; anything else is refused naming the field. Absent: auto.
+TEST(ApiParse, ImageDetailIsParsedOrRefused) {
+  const auto with = [](std::string_view detail) {
+    return std::format(
+        R"({{"model":"m","messages":[{{"role":"user","content":[{{"type":"image_url",)"
+        R"("image_url":{{"url":"data:image/png;base64,iVBORw0KGgo="{}}}}}]}}]}})",
+        detail);
+  };
+  const auto detail_of = [&](std::string_view detail) {
+    auto parsed = Parse(with(detail));
+    EXPECT_TRUE(parsed.has_value());
+    if (!parsed) return llmp::chat::ImageDetail::kAuto;
+    const auto* parts = parsed->messages.at(0).content.parts();
+    EXPECT_NE(parts, nullptr);
+    if (parts == nullptr) return llmp::chat::ImageDetail::kAuto;
+    const auto* image = std::get_if<llmp::chat::ImagePart>(&parts->at(0));
+    EXPECT_NE(image, nullptr);
+    return image != nullptr ? image->detail : llmp::chat::ImageDetail::kAuto;
+  };
+  EXPECT_EQ(detail_of(""), llmp::chat::ImageDetail::kAuto);
+  EXPECT_EQ(detail_of(R"(,"detail":"auto")"), llmp::chat::ImageDetail::kAuto);
+  EXPECT_EQ(detail_of(R"(,"detail":"low")"), llmp::chat::ImageDetail::kLow);
+  EXPECT_EQ(detail_of(R"(,"detail":"high")"), llmp::chat::ImageDetail::kHigh);
+  EXPECT_THAT(ErrorOf(with(R"(,"detail":"medium")")),
+              HasSubstr("[messages[0].content[0].image_url.detail]"));
+  EXPECT_THAT(ErrorOf(with(R"(,"detail":3)")),
+              HasSubstr("[messages[0].content[0].image_url.detail]"));
+}
+
+// The `llmp` extension object (D-062; P3a-3c's image fit) is the
+// responses' last key, on both protocols, and absent when empty.
+TEST(ApiOutput, TheLlmpObjectRidesTheResponse) {
+  api::Usage usage{.prompt_tokens = 3, .completion_tokens = 1, .cached_tokens = 0};
+  const auto plain = api::CompletionJson("c", 1, "m", "x", std::nullopt, api::Finish::kStop, usage);
+  EXPECT_EQ(plain.find("\"llmp\""), std::string::npos);
+  usage.llmp = R"("images":[{"source":[4032,3024],"fitted":[912,672],"rows":266,)"
+               R"("detail":"auto","scale":0.5}])";
+  for (const auto& body :
+       {api::CompletionJson("c", 1, "m", "x", std::nullopt, api::Finish::kStop, usage),
+        api::MessageJson("c", "m", "x", api::Finish::kStop, usage)}) {
+    auto parsed = llmp::base::json::Parse(body);
+    ASSERT_TRUE(parsed.has_value()) << body;
+    auto images = parsed->root().find("llmp");
+    ASSERT_TRUE(images.has_value()) << body;
+    const auto first = images->find("images")->at(0);
+    EXPECT_EQ(*first.find("rows")->int64(), 266);
+    EXPECT_EQ(*first.find("scale")->float64(), 0.5);
+  }
+  std::string chunk = R"({"a":1})";
+  api::AppendLlmp(chunk, "");
+  EXPECT_EQ(chunk, R"({"a":1})");
+  api::AppendLlmp(chunk, R"("images":[])");
+  EXPECT_EQ(chunk, R"({"a":1,"llmp":{"images":[]}})");
+}
+
+// The fit memo (P3a-3c): entries by their full key (two diverging
+// conversations' keys differ, so neither overwrites the other), dropped
+// past the retention, and charged to the node's request memory while held.
+TEST(FitMemo, KeepsEachKeysFitChargedToTheRequestMemory) {
+  using llmp::runtime::FitMemo;
+  auto pool = std::make_shared<llmp::runtime::RequestMemory>(std::uint64_t{1} << 20U);
+  const auto now = FitMemo::Clock::now();
+  const auto hour = std::chrono::hours(1);
+  FitMemo::Key a{}, b{};
+  a[0] = 1;
+  b[0] = 2;
+  {
+    FitMemo memo;
+    memo.Remember(a, {.most = 100, .scale = 0.5}, hour, pool, now);
+    memo.Remember(b, {.most = 200, .scale = 1.0}, hour, pool, now);
+    EXPECT_EQ(memo.size(), 2U);
+    EXPECT_EQ(memo.charged(), 2 * FitMemo::kEntryBytes);
+    EXPECT_EQ(pool->used(), 2 * FitMemo::kEntryBytes);
+    ASSERT_TRUE(memo.Recall(a, hour, now).has_value());
+    EXPECT_EQ(memo.Recall(a, hour, now)->most, 100U);
+    EXPECT_EQ(memo.Recall(b, hour, now)->most, 200U);
+    // The same key again (a regenerated reply with the same digest): the
+    // latest fit, one entry.
+    memo.Remember(a, {.most = 300, .scale = 0.25}, hour, pool, now);
+    EXPECT_EQ(memo.Recall(a, hour, now)->most, 300U);
+    EXPECT_EQ(pool->used(), 2 * FitMemo::kEntryBytes);
+    // Past the retention: dropped, and its charge released.
+    EXPECT_FALSE(memo.Recall(b, hour, now + 2 * hour).has_value());
+    EXPECT_EQ(memo.size(), 1U);
+    EXPECT_EQ(pool->used(), FitMemo::kEntryBytes);
+  }
+  EXPECT_EQ(pool->used(), 0U);  // the memo's end releases the rest
 }

@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -150,6 +151,63 @@ TEST(StreamEncoder, MessagesThinkingBlocksAndStopSequenceAreStreamed) {
   EXPECT_THAT(output.events[5], HasSubstr("\"type\":\"text_delta\""));
   EXPECT_THAT(output.events[7], HasSubstr("\"stop_reason\":\"stop_sequence\""));
   EXPECT_THAT(output.events[7], HasSubstr("\"stop_sequence\":\"STOP\""));
+}
+
+// A vision model's image fit (P3a-3c; docs/client-api-baseline.md) rides
+// the streamed finish: the OpenAI finish chunk's and Anthropic's
+// message_delta's last key, a top-level `llmp` object; absent without it.
+TEST(StreamEncoder, TheLlmpObjectRidesTheFinishOnBothRoutes) {
+  api::Usage usage = kUsage;
+  usage.llmp = R"("images":[{"source":[4032,3024],"fitted":[1824,1344],"rows":1064,)"
+               R"("detail":"auto","scale":1,"kept":false}])";
+  const auto images = [](std::string_view data) -> std::optional<std::int64_t> {
+    const auto parsed = json::Parse(data);
+    if (!parsed) return std::nullopt;
+    const auto root = parsed->root();
+    const auto llmp = root.find("llmp");
+    if (!llmp) return std::nullopt;
+    EXPECT_EQ(root.key(root.size() - 1), "llmp");  // the last key
+    const auto list = llmp->find("images");
+    if (!list || list->size() != 1) return std::nullopt;
+    return list->at(0).find("rows")->int64();
+  };
+  {
+    api::StreamEncoder encoder;
+    Capture output;
+    ASSERT_TRUE(encoder.Start(kIdentity, {}, output.sink));
+    ASSERT_TRUE(encoder.Text(kIdentity, api::StreamText::kContent, "a cat", output.sink));
+    ASSERT_TRUE(encoder.End(kIdentity, api::StreamStop::kStop, usage, true, output.sink));
+    output.ValidateJson();
+    ASSERT_EQ(output.events.size(), 5U);  // role, content, finish, usage, [DONE]
+    EXPECT_THAT(std::string(output.Data(2)), HasSubstr(R"("finish_reason":"stop")"));
+    EXPECT_EQ(images(output.Data(2)), 1064);
+    EXPECT_FALSE(images(output.Data(1)).has_value());  // only the finish carries it
+  }
+  {
+    api::StreamEncoder encoder(api::StreamRoute::kMessages);
+    Capture output;
+    ASSERT_TRUE(
+        encoder.Start(kIdentity, api::Usage{.prompt_tokens = kUsage.prompt_tokens}, output.sink));
+    ASSERT_TRUE(encoder.Text(kIdentity, api::StreamText::kContent, "a cat", output.sink));
+    ASSERT_TRUE(encoder.End(kIdentity, api::StreamStop::kStop, usage, false, output.sink));
+    output.ValidateJson();
+    bool delta = false;
+    for (std::size_t i = 0; i < output.events.size(); ++i) {
+      if (!output.events[i].starts_with("event: message_delta")) {
+        EXPECT_FALSE(images(output.Data(i)).has_value()) << output.events[i];
+        continue;
+      }
+      delta = true;
+      EXPECT_EQ(images(output.Data(i)), 1064);
+    }
+    EXPECT_TRUE(delta);
+  }
+  // Without images, no `llmp` key.
+  api::StreamEncoder plain;
+  Capture output;
+  ASSERT_TRUE(plain.Start(kIdentity, {}, output.sink));
+  ASSERT_TRUE(plain.End(kIdentity, api::StreamStop::kStop, kUsage, false, output.sink));
+  EXPECT_THAT(output.events.at(1), Not(HasSubstr("llmp")));
 }
 
 TEST(StreamEncoder, MessagesFinalUsageReportsCacheReuseDiscoveredAfterAdmission) {

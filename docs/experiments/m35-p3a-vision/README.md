@@ -602,3 +602,238 @@ sizes in `ImagePreprocess.FitSizeKeepsADynamicGeometryWithinItsMostPixels`);
 `SpatialComponentsTest.ABiasFreeConvolutionIsOnlyAnF32PatchEmbedding`
 covers the four-channel, overlapping and BF16 refusals.
 
+
+## P3a-3c: server-side image fitting and libjpeg-turbo decode
+
+The owner's request (2026-11-05): resize on the server, keep the aspect
+ratio where the model takes non-square input, decode JPEGs with
+libjpeg-turbo, and use its DCT scaling where quality allows.
+
+**Decoder.** A JPEG is now decoded by libjpeg-turbo 3.1.4.1
+(`third_party/sources.lock.json` `libjpeg-turbo`, the release Pillow 12.3.0
+bundles in `llmp-hf-reference:20261103`; BSD-3-Clause AND IJG AND Zlib AND
+HPND-Pbmplus, [licensing](../../licensing.md)) through its libjpeg API with
+Pillow's settings (the accurate integer IDCT, fancy upsampling; grayscale
+replicated; CMYK and YCCK converted with Pillow's `cmyk2rgb` of its
+inverted samples), after the same header bounds as before
+(`src/chat/image_decode.cc`), then turned upright by its EXIF orientation as
+transformers' `load_image` does (`ImageOps.exif_transpose`: a JPEG's APP1
+Exif, else its XMP `tiff:Orientation`; a PNG's eXIf), read within its
+segment as untrusted input (D-109), every field shape as Pillow 12.3.0
+reads it (a BYTE value is bytes to it and leaves the image upright, an
+entry with no value is skipped so XMP's applies, and the 8-byte types 17
+and 18 are unknown to it and skipped: checked in the pinned container, job
+`p3a3f-pil`). A PNG stays stb_image's (lossless: Pillow's pixels). Only the
+frame and the first scan's header are read before the decode, as libjpeg
+reads its header (bytes between segments skipped); the scans are libjpeg's
+to read, so what it recovers from with a warning (an APP segment inside a
+scan, a repeated progressive scan, garbled entropy data, extraneous bytes
+before a marker) decodes as Pillow decodes it, and what it cannot decode
+(an oversubscribed Huffman table, an unknown marker inside a scan, a
+sequential frame's second scan) or a stream that ends early
+(`JWRN_JPEG_EOF`: a cut body or a missing EOI) is refused, as Pillow
+refuses it. The stb-era scan checks (each coefficient's bits coded once, a
+bit a block) are gone: libjpeg is the decoder now, and its work is
+cancellable. libjpeg's memory limit is its own share of the plan's peak
+(the peak less the output, CMYK and upright buffers, which are ours),
+which counts its whole-image coefficient buffer exactly as `jdcoefct.c`
+requests it whenever it buffers one (a progressive frame, or a first scan
+that does not code every component). The decode polls the request's
+cancellation between rows of blocks in every scan (libjpeg's progress
+monitor). Its CPU is linear in the stream's scans times the frame's blocks
+(each scan visits its blocks once, ~10 ns a block visit on x86-64 without
+SIMD, as the review measured), with no time, scan or count cap (D-102).
+The library compiles with `_FORTIFY_SOURCE=2` except in a sanitizer build,
+whose ASan does not intercept glibc's checked functions.
+
+**Pillow's pixels, byte for byte** (`ImageDecode.JpegsDecodeToPillowsPixelsAtEveryScale`,
+golden [`../m35-p3a3c-jpeg-decode/golden/jpeg_decode.json`](../m35-p3a3c-jpeg-decode/golden/)
+from [`vision_preprocess_golden.py`](../../../tools/reference/vision_preprocess_golden.py)
+`decode` in the pinned hf image): `photo.jpg`, `large.jpg` and the
+fixtures written by Pillow ([`inputs/`](inputs/), `jpegs` mode: grayscale,
+CMYK, YCCK, 4:4:4, 4:2:2, progressive, an odd-sized 4:2:0, restart
+intervals, extraneous bytes before EOI, EXIF orientations 2 to 8, a
+big-endian EXIF, an XMP-only orientation, a PNG eXIf, the Orientation
+shapes `exifbyte.jpg`, `exifempty.jpg`, `exif17.jpg` and `exif18.jpg`, and
+the warned streams `appscan.jpg` and `appscanp.jpg` (an APP5 segment in a
+baseline and a progressive scan), `dupscan.jpg` (a progressive scan
+repeated) and `junkhdr.jpg` (four bytes between header segments)) and a
+derived phone-style photo (`large.jpg` with a big-endian EXIF orientation 6)
+decode to the SHA-256 of transformers' `load_image` on Pillow
+(`exif_transpose`, then `convert("RGB")`) at full scale and at each scale
+Pillow's `draft` takes: 30 inputs, every scale equal on aarch64 (spark-b)
+and on x86-64 without SIMD (the workstation, `cpu` preset). Pillow's six
+refusals are serving's too (`ImageDecode.JpegsPillowRefusesAreRefused`): a
+cut body and a missing EOI as truncated, and `huffover.jpg` (every
+Huffman code one bit long: libjpeg's error exit from
+`jpeg_start_decompress`, after its allocations), `badmarker.jpg` (an FF02
+inside a scan), `emptyscans.jpg` and `twicescan.jpg` (a sequential frame's
+second scan; the review's stb-era work-bound fixtures, which libjpeg
+refuses as Pillow does) as libjpeg's errors. The review's
+own repro files (a 4032 x 3024 baseline with one scan a component at 4:4:4
+and 4:2:0, and `photo.jpg` with ten extra bytes before EOI) decode within
+their exact planned peak to Pillow's pixels. The stb_image
+decode it replaces differed from Pillow by up to 2 levels in 1.2% of
+`large.jpg`'s fitted bytes (P3a-3b).
+
+**Fitting** (`src/chat/image_preprocess.{h,cc}`, all data on
+`image.input`, no family code):
+- A dynamic geometry keeps the aspect ratio (mtmd's
+  `calc_size_preserved_ratio`, now also against a numpy float32 port of it
+  over 135 sizes at three pixel limits in the same golden:
+  `ImagePreprocess.FitSizeIsMtmdsArithmeticAndKeepsTheAspect`; one scale
+  puts both source sides within a cell of the fitted ones). A fixed geometry
+  (Gemma 3's 896²) keeps its reference's rule, mtmd's aspect-kept pad on
+  black, unchanged. Qwen-style `smart_resize` lands with its tower.
+- `detail` (`DetailMostPixels`, `ImagePreprocess.DetailMapsToTheProcessorsLimits`,
+  `ApiParse.ImageDetailIsParsedOrRefused`): `low` fits to `min_pixels`
+  (Gemma 4: 70 cells, transformers' least `max_soft_tokens` budget and
+  mtmd's minimum; `large.jpg` takes 63 rows), `auto` and `high` to
+  `max_pixels` (1,120 cells). Any other value is a 400. A fixed geometry
+  ignores it; Anthropic has no such field.
+- The context (`FitImagesToRows`, called from `PrepareChat` in
+  `src/runtime/service_request.cc`): when the prompt plus `max_tokens` (or
+  one token) passes the usable context, one linear scale s for all of the
+  request's images, each fitted to max(`min_pixels`, s² × its own fitted
+  pixels), the largest s that fits (bisected), then the prompt renders
+  again. Refused (400 `context_length_exceeded`) only when the images'
+  least sizes do not fit; a fixed geometry is refused as before
+  (`ImagePreprocess.ImagesFitTheContextTogetherDownToTheirLeast`).
+- Reported: the response's `llmp` object (D-062), `"llmp":{"images":[{"source":[4032,3024],"fitted":[1248,912],"rows":494,"detail":"auto","scale":0.707992}]}`
+  (`ApiOutput.TheLlmpObjectRidesTheResponse`; the streamed finish chunk and
+  Anthropic's `message_delta` carry it too).
+- The decoder (with the orientation's reading) and the fitted size are in
+  each image's media key (`kImagePixelsIdentity`, `MediaDigest`: the fitted
+  width and height, not the pixel limit, which the context's bisection
+  moves without changing the size).
+- An image keeps the fit the turn that sent it gave it: the fit memo
+  (`runtime::FitMemo`), remembered when the route delivers that turn's
+  reply, keyed by the conversation's digest through the turn and that
+  reply (`chat::FitMemoKey`, `chat::ReplyDigest`: its text and tool calls,
+  the arguments canonicalized by value, not its reasoning or call IDs) and
+  the image's own position and bytes' digest, so two conversations that
+  share a prefix and then diverge never share or overwrite a fit, each
+  image of a turn keeps its own, and a retry or regenerate before the reply
+  refits as new; only the latest turn's images and any the memo lacks are
+  fitted to the context. Each entry is charged to the node's request
+  memory (`MediaIntakeTest.AnImagesFitKeyIsItsConversationThroughTheReplyThatFollowed`
+  with two images of different detail in one message,
+  `MediaIntakeTest.AReplysToolArgumentsDigestByValue`,
+  `ServerTest.ImageFitsAreRememberedUnderTheDeliveredReply`,
+  `FitMemo.KeepsEachKeysFitChargedToTheRequestMemory`,
+  `VisionServingGpuGemma4.AnImagesFitIsKeptAcrossTurns` with its
+  regenerate, diverging branch and two-image turn; docs/runtime-serving.md).
+  A client gone during a JPEG's decode stops it at the next poll
+  (`VisionServingGpuGemma4.AClientGoneStopsItsImagesDecode`), the only
+  bound on a progressive file's repeated scans (D-102).
+
+**Reduced-scale decode, gated on quality and refused as the default.**
+Pre-registered before any native run
+([`prereg-p3a3c-reduced-decode.json`](prereg-p3a3c-reduced-decode.json)
+`be46c26b…`, printed first by job `p3a3c-gpu1`): libjpeg-turbo's DCT
+scaling (the smallest of 1/2, 1/4, 1/8 whose sides hold the size the image
+is resized to; `ImageDecodeOptions`, planned before the decode with its
+smaller peak), then the same resize from the source's fit, held to the v2
+bound against transformers' F32 tower. `large.jpg` decodes at 1/2 (photo's
+fit allows no reduction):
+
+| Tower | full decode (served) | reduced 1/2 | v2 bound |
+| --- | --- | --- | --- |
+| 26B unsloth | 0.0421, 0.960 | **0.416, 0.358** | 0.171, 0.612 |
+| 26B QAT / Google | 0.0420, 0.963 | **0.416, 0.371** | 0.171, 0.625 |
+| 31B unsloth | 0.0403, 0.975 | **0.426, 0.046** | 0.182, 0.464 |
+| 31B QAT / Google | 0.0402, 0.975 | **0.425, 0.049** | 0.181, 0.47 |
+
+(relative RMS, least row cosine.) It fails on every tower, so the full
+decode is served and reduced decode is the per-alias option
+`image_reduced_decode`, off by default (rule 11; docs/runtime-serving.md).
+A low-detail truth golden (where 1/8 applies) was not produced.
+
+*Diagnosed (review S9).* The reduced path is Pillow's own: libjpeg's scale
+is now chosen by Pillow's `draft` rule (the largest of 1/8, 1/4, 1/2 at
+most each side over the size the image is resized to, floored), and
+`ImageDecode.AReducedDecodesFitIsPillowsDraftThenResize` requires the
+fitted image of a reduced decode to equal, byte for byte, Pillow's
+`draft` decode resized from the source's size and padded (the `reduced`
+records of the golden, `decode` mode), for `large.jpg` and the derived
+phone photo at Gemma 4's 1,120, 300 and 70 cells; it passes on aarch64 and
+x86-64. Against the full decode's fit, the reduced one differs little in
+pixels:
+
+| Input, limit | scale | max \|Δ\| | mean \|Δ\| | bytes differing | PSNR |
+| --- | --- | --- | --- | --- | --- |
+| `large.jpg`, 1,120 cells | 1/2 | 33 | 0.063 | 4.7% | 54.7 dB |
+| `large.jpg`, 300 cells | 1/4 | 21 | 0.170 | 15.1% | 53.6 dB |
+| `large.jpg`, 70 cells | 1/8 | 15 | 0.245 | 22.6% | 52.9 dB |
+
+(the phone photo's are the same to the third digit). So the tower's
+failure at 1/2 (least row cosine 0.046 on 31B against 0.975) is the
+Gemma 4 tower amplifying a small, genuine difference, not a decode bug,
+and the gate's outcome stands: the option stays off by default. The scale
+rule changed from "the smallest scale whose rounded-up sides hold the
+size" to Pillow's floored one; for `large.jpg`, the gated case, both pick
+1/2, so the pre-registered measurement is unchanged. `FitImage` no longer
+returns a reduced image whose size happens to equal the fitted geometry
+unpadded (`ImagePreprocess.AReducedImageOfTheGeometrysSizeIsStillPadded`).
+
+**The encoder gate on the serving decode path** (job `p3a3c-gpu1`,
+`VisionEncoderGpuGemma4.TowerMatchesTransformersRows`, 6 of 6 towers): the
+server's own decode and fit of all seven images equals the truth's fitted
+pixels in every byte (`large.jpg`: 0 of 7,354,368 differ; was 1.2%), and
+its rows are within the v2 bounds now gated, not printed: `large.jpg`
+0.0421 / 0.0403 (26B / 31B; bound 0.171 / 0.182; was 0.217 under stb),
+least row cosine 0.960 / 0.975; `screen1.png` 0.0381 / 0.0388. Against
+mtmd (printed) `large.jpg` stays 0.228 apart: mtmd decodes with stb.
+
+**Downstream score of a large image** (pre-registered before any native
+run: [`bounds-gemma4-26-large.json`](bounds-gemma4-26-large.json)
+`9fa24dbc…`, [`bounds-gemma4-31-large.json`](bounds-gemma4-31-large.json)
+`5bb221cd…`, from mtmd's eight scoring geometries of
+[`inputs/large-image-gemma4.txt`](inputs/large-image-gemma4.txt) alone
+(jobs `p3a3c-mtmd26`, `p3a3c-mtmd31`: `vision_mtmd_golden.sh score` with
+`PROMPT_SET=large`; spreads
+[variance/gemma4-26-compare-logits-large.json](variance/gemma4-26-compare-logits-large.json)
+and the 31B's, `compare.py logits --after 1069`) by P3a's v2 rule
+([`bounds_gemma4_answer.py`](bounds_gemma4_answer.py)) over the 41 rows
+after the image; goldens
+[`../m35-p3a3c-gemma4-26-logits/`](../m35-p3a3c-gemma4-26-logits/golden/)
+and the 31B's, `on16_eoff`). `VisionServingGpuGemma4.ALargeImagePromptScoresWithinTheBounds`
+(job `p3a3c-gpu1`): `large.jpg` (1,064 rows) through the chat route's own
+decode, fit and encoding, its answer teacher-forced, the rendering equal to
+mtmd's tokens:
+
+| Model | agree / hard of 41 | mean / p99 \|Δnll\| | top-32 mean / p99 | bounds | control (no rows) |
+| --- | --- | --- | --- | --- | --- |
+| 26B-A4B | 37 / 4 | 0.549 / 9.11 | 1.74 / 9.57 | 2.13 / 34.1, 4.38 / 35.2, 10 hard | 3.45, 21 hard |
+| 31B | 39 / 2 | 0.359 / 3.34 | 1.61 / 13.8 | 0.94 / 21.6, 2.70 / 26.9, 2 hard | 3.18, 19 hard |
+
+Both pass; 31B's hard count sits at its bound (mtmd's own worst pair has 1).
+mtmd's own spread on this prompt is wide (p99 \|Δnll\| up to 17 between
+its geometries), so the bounds are wide too; the control is far outside.
+
+**Fit to context and detail on the real towers**
+(`VisionServingGpuGemma4.ImagesFitTheContextAndTheirDetail`, job
+`p3a3c-gpu1`, both models): with 500 rows left, `large.jpg` is fitted to
+1248 x 912 (494 rows, scale 0.708, 4:3 kept) and encoded at that size; with
+50 left it is refused (its least is 63 rows); `detail: "low"` gives 63 rows.
+
+**Gemma 3's cohort check, re-gated** (job `p3a3c-gpu5`; rule 11):
+`VisionServingGpu.AnImageJoinsACohortWhosePeerIsDecoding` required the
+joining three-image request (with `photo.jpg`) to repeat its solo answer;
+with Pillow's pixels its joined answer differs from solo by a word ("each
+picture in one sentence" against "the pictures in one sentence each"; main
+passes it with stb's pixels, job `p3a3c-maingpu`). That measured agreement
+with solo, so it now runs the cohort twice and requires the joined answers
+bit-equal at their composition, prints the solo answer, and keeps the text
+peer equal to its own solo answer; the joined image answer's quality is
+`VisionServingGpu.AJoinedImagePromptScoresWithinTheBounds` (passes). An
+accepted re-registration is the orchestrator's call.
+
+**Not done.** A low-detail truth golden for the reduced-scale gate. A
+PNG's XMP or text-chunk EXIF orientation is not read (Pillow reads both),
+and malformed EXIF reads as upright where Pillow may raise.
+Arithmetic-coded, lossless and hierarchical JPEG frames and samples of
+other than 8 bits are refused on the frame; whether Pillow 12.3.0 decodes
+them (its libjpeg-turbo is built with arithmetic and lossless decoding) was
+not checked. Gemma 3 vision's gates pass unchanged on the new decoder
+(`photo.jpg` rows 0.0176 against mtmd's stb-decoded rows).

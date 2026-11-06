@@ -3,8 +3,11 @@
 #include "runtime/service_request.h"
 
 #include <algorithm>
+#include <array>
+#include <format>
 #include <limits>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 
 #include "base/check.h"
@@ -12,6 +15,7 @@
 #include "base/sha256.h"
 #include "base/work_pulse.h"
 #include "chat/image_decode.h"
+#include "chat/image_preprocess.h"
 #include "chat/media_intake.h"
 #include "platform/sockets.h"
 #include "runtime/engine_vision.h"
@@ -364,6 +368,9 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   const auto* vision = dynamic_cast<const VisionLlm*>(&model);
   chat::Conversation::MediaRender media_render;
   std::vector<std::uint32_t> media_first;
+  // Each image's fit as its conversation first gave it (VisionLlm's fit
+  // memo): kept, never shrunk again by the context's fit.
+  std::vector<bool> fit_kept;
   if (vision != nullptr && chat::HasStructuredContent(conversation)) {
     bool images = false;
     for (const auto& msg : conversation.messages) {
@@ -387,10 +394,16 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
       // by what decoding it can hold (D-102), not by a patch-grid estimate
       // of the context.
       auto bounds = chat::DeriveFixedImageIntakeBounds(avail, usable, vision->vision().rows);
-      if (vision->vision().input.align != 0)
-        bounds.image_rows = [vision](std::uint32_t w, std::uint32_t h) {
-          return vision->RowsOf(w, h);
+      const auto& input = vision->vision().input;
+      if (input.align != 0) {
+        bounds.image_rows = [vision, &input](std::uint32_t w, std::uint32_t h,
+                                             chat::ImageDetail detail) {
+          return vision->RowsOf(w, h, chat::DetailMostPixels(input, detail));
         };
+        // A dynamic geometry's images are fitted to the context after the
+        // rendering (P3a-3c), not refused for it here.
+        bounds.context_tokens = 0;
+      }
       auto validated = chat::InspectAndValidateChatMedia(conversation, bounds);
       if (!validated)
         return std::unexpected(Failure(400, validated.error(), "invalid_media", "messages"));
@@ -398,10 +411,13 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
       // memory cannot hold now is a memory refusal (503, or 413 past the
       // whole pool), not a bad image.
       for (const auto& item : *validated) {
-        auto plan = chat::PlanImageDecode(
-            item.bytes, {.max_bytes = item.bytes.size(),
-                         .max_pixels = std::numeric_limits<std::uint64_t>::max(),
-                         .max_decode_bytes = std::numeric_limits<std::uint64_t>::max()});
+        auto plan =
+            chat::PlanImageDecode(item.bytes,
+                                  {.max_bytes = item.bytes.size(),
+                                   .max_pixels = std::numeric_limits<std::uint64_t>::max(),
+                                   .max_decode_bytes = std::numeric_limits<std::uint64_t>::max()},
+                                  DecodeOptionsOf(vision->vision(), item.width, item.height,
+                                                  chat::DetailMostPixels(input, item.detail)));
         if (!plan) return std::unexpected(Failure(400, plan.error(), "invalid_media", "messages"));
         if (plan->peak_bytes > avail)
           return std::unexpected(api::MemoryRefusal(memory, plan->peak_bytes, "decoding an image"));
@@ -409,8 +425,20 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
       media_render.begin = vision->vision().begin;
       media_render.end = vision->vision().end;
       for (auto& item : *validated) {
-        // Its rows are the rendered prompt's own (counted as its tokens).
-        auto rows = vision->RowsOf(item.width, item.height);
+        // Its rows are the rendered prompt's own (counted as its tokens),
+        // at its detail's limit (P3a-3c), or at the fit its conversation
+        // gave it when an earlier turn sent it (the fit memo, keyed by the
+        // conversation through that turn and the reply that followed it).
+        item.fit_pixels = chat::DetailMostPixels(input, item.detail);
+        const auto kept = input.align != 0 && !item.latest_turn
+                              ? vision->fit_memo()->Recall(item.context, vision->retention())
+                              : std::nullopt;
+        if (kept) {
+          item.fit_pixels = kept->most;
+          item.fit_scale = kept->scale;
+        }
+        fit_kept.push_back(kept.has_value());
+        auto rows = vision->RowsOf(item.width, item.height, item.fit_pixels);
         if (!rows) return std::unexpected(Failure(400, rows.error(), "invalid_media", "messages"));
         item.token_count = 0;
         item.estimated_tokens = 0;
@@ -430,17 +458,95 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
   };
   ChatRenderFailure failure = ChatRenderFailure::kOther;
   std::uint64_t needed = 0;
-  auto rendered =
-      model.RenderChat(conversation, &result.stable_boundary,
-                       {.max_tokens = usable,
-                        .cancelled = &cancelled,
-                        .memory = &memory,
-                        .memory_needed = &needed,
-                        .reasoning = &result.reasoning,
-                        .may_reason = &result.may_reason,
-                        .prefix_boundary = &result.prefix_boundary,
-                        .media = conversation.media != nullptr ? &media_first : nullptr},
-                       &failure);
+  const auto render_chat = [&] {
+    media_first.clear();
+    failure = ChatRenderFailure::kOther;
+    return model.RenderChat(conversation, &result.stable_boundary,
+                            {.max_tokens = usable,
+                             .cancelled = &cancelled,
+                             .memory = &memory,
+                             .memory_needed = &needed,
+                             .reasoning = &result.reasoning,
+                             .may_reason = &result.may_reason,
+                             .prefix_boundary = &result.prefix_boundary,
+                             .media = conversation.media != nullptr ? &media_first : nullptr},
+                            &failure);
+  };
+  auto rendered = render_chat();
+  if (conversation.media != nullptr && vision != nullptr && vision->vision().input.align != 0) {
+    // Fitted to the context (P3a-3c; docs/runtime-serving.md, "Images
+    // fitted to the context"): when the images' rows leave the completion
+    // no room, the images new in this request (its latest turn's, and any
+    // an earlier turn sent that the fit memo does not hold) are scaled down
+    // together, their aspect kept, as far as the encoder's least size.
+    // Images an earlier turn sent keep the fit it gave them (their rows,
+    // their media keys and the conversation's state stay reusable, and the
+    // model sees the image it answered about); past that, the context
+    // overflows as any other prompt does.
+    const std::uint64_t reserve = request.max_tokens.value_or(1);
+    const auto rows_now = [&] {
+      std::uint64_t sum = 0;
+      for (const std::uint32_t r : media_render.rows) sum += r;
+      return sum;
+    };
+    auto& items = conversation.validated_media;
+    std::vector<std::size_t> fresh;  // the new images, by index
+    for (std::size_t i = 0; i < items.size(); ++i)
+      if (i < fit_kept.size() && !fit_kept[i]) fresh.push_back(i);
+    const bool over = (!rendered && failure == ChatRenderFailure::kTooLong) ||
+                      (rendered && rendered->size() + reserve > usable);
+    if (over && !fresh.empty()) {
+      std::vector<chat::FittedSize> sources;
+      std::vector<std::uint64_t> most;
+      for (const std::size_t i : fresh) {
+        sources.push_back({.width = items[i].width, .height = items[i].height});
+        most.push_back(items[i].fit_pixels);
+      }
+      const auto& input = vision->vision().input;
+      const auto rows_at = [vision](std::uint32_t w, std::uint32_t h, std::uint64_t limit) {
+        return vision->RowsOf(w, h, limit);
+      };
+      if (!rendered) {
+        // Its text's tokens, from a rendering at each new image's least
+        // rows.
+        for (const std::size_t i : fresh) {
+          auto least = vision->RowsOf(items[i].width, items[i].height, input.min_pixels);
+          if (!least)
+            return std::unexpected(Failure(400, least.error(), "invalid_media", "messages"));
+          media_render.rows[i] = *least;
+        }
+        rendered = render_chat();
+      }
+      if (rendered) {
+        std::uint64_t kept_rows = 0;
+        for (std::size_t i = 0; i < items.size(); ++i)
+          if (i < fit_kept.size() && fit_kept[i]) kept_rows += media_render.rows[i];
+        const std::uint64_t text_tokens =
+            rendered->size() - std::min<std::uint64_t>(rendered->size(), rows_now());
+        const std::uint64_t taken = text_tokens + kept_rows + reserve;
+        const std::uint64_t budget = usable > taken ? usable - taken : 0;
+        auto fit = chat::FitImagesToRows(input, sources, most, budget, rows_at);
+        if (!fit)
+          return std::unexpected(
+              Failure(400,
+                      std::format("This model's maximum context length is {} tokens; its new "
+                                  "images do not fit in what the text, the completion and the "
+                                  "conversation's earlier images leave: {}",
+                                  usable, fit.error()),
+                      "context_length_exceeded", "messages"));
+        for (std::size_t k = 0; k < fresh.size(); ++k) {
+          auto& item = items[fresh[k]];
+          auto rows = vision->RowsOf(item.width, item.height, fit->most[k]);
+          if (!rows)
+            return std::unexpected(Failure(400, rows.error(), "invalid_media", "messages"));
+          item.fit_pixels = fit->most[k];
+          item.fit_scale = fit->scale;
+          media_render.rows[fresh[k]] = *rows;
+        }
+        rendered = render_chat();
+      }
+    }
+  }
   if (!rendered && failure == ChatRenderFailure::kTooLong) {
     return std::unexpected(ContextExceeded(usable));
   }
@@ -491,6 +597,63 @@ std::expected<ChatPrompt, api::Error> PrepareChat(Llm& model, const api::ChatReq
           *boundary = static_cast<std::uint32_t>(first);
     }
     result.media_first = std::move(media_first);
+    // What each image was fitted to, for the response's `llmp` object
+    // (P3a-3c; docs/client-api-baseline.md): its source and fitted sizes,
+    // its rows, the detail it asked for and the context's scale.
+    if (vision != nullptr) {
+      // Each new image's fit, kept for its conversation's later turns once
+      // the reply is known (the route calls remember_fits with its digest):
+      // a latest-turn image's under FitMemoKey of its prefix, that reply and
+      // its own ordinal and digest, so a regenerated or diverging reply is
+      // its own entry and each image of the turn has its own; an earlier
+      // turn's image the memo lacked, under its key as it stands.
+      if (vision->vision().input.align != 0) {
+        struct Pending {
+          std::array<std::uint8_t, 32> context;
+          bool latest;
+          std::uint32_t ordinal;
+          std::array<std::uint8_t, 32> digest;
+          FitMemo::Fit fit;
+        };
+        std::vector<Pending> pending;
+        for (std::size_t i = 0; i < conversation.validated_media.size(); ++i) {
+          const auto& item = conversation.validated_media[i];
+          if (i < fit_kept.size() && !fit_kept[i])
+            pending.push_back({.context = item.context,
+                               .latest = item.latest_turn,
+                               .ordinal = item.ordinal,
+                               .digest = item.digest,
+                               .fit = {.most = item.fit_pixels, .scale = item.fit_scale}});
+        }
+        if (!pending.empty())
+          result.remember_fits = [memo = vision->fit_memo(), retention = vision->retention(),
+                                  pending = std::move(pending)](
+                                     const std::array<std::uint8_t, 32>& reply,
+                                     const std::shared_ptr<RequestMemory>& pool) {
+            for (const Pending& p : pending)
+              memo->Remember(
+                  p.latest ? chat::FitMemoKey(p.context, reply, p.ordinal, p.digest) : p.context,
+                  p.fit, retention, pool);
+          };
+      }
+      result.media_fit = "\"images\":[";
+      for (std::size_t i = 0; i < conversation.validated_media.size(); ++i) {
+        const auto& item = conversation.validated_media[i];
+        auto fitted = chat::FitSizeOf(
+            item.width, item.height, chat::WithMostPixels(vision->vision().input, item.fit_pixels));
+        if (!fitted)
+          return std::unexpected(Failure(400, fitted.error(), "invalid_media", "messages"));
+        constexpr std::array<std::string_view, 3> kDetail{"auto", "low", "high"};
+        result.media_fit += std::format(
+            R"({}{{"source":[{},{}],"fitted":[{},{}],"rows":{},"detail":"{}","scale":{:.6g},)"
+            R"("kept":{}}})",
+            i == 0 ? "" : ",", item.width, item.height, fitted->width, fitted->height,
+            i < media_render.rows.size() ? media_render.rows[i] : 0U,
+            kDetail[static_cast<std::size_t>(item.detail)], item.fit_scale,
+            i < fit_kept.size() && fit_kept[i] ? "true" : "false");
+      }
+      result.media_fit += "]";
+    }
   }
   if (conversation.media == nullptr) {
     bool has_media = false;
@@ -966,8 +1129,8 @@ std::expected<std::shared_ptr<ChatResume>, api::Error> KeepContinuation(
 std::optional<api::Error> FitChatImages(const VisionLlm& model, const ChatPrompt& rendered,
                                         RequestMemory& memory, std::vector<VisionImage>& images,
                                         std::vector<std::vector<float>>& rows,
-                                        std::vector<Llm::PromptMedia>& media,
-                                        MemoryCharge& charge) {
+                                        std::vector<Llm::PromptMedia>& media, MemoryCharge& charge,
+                                        const std::function<bool()>& cancelled) {
   const auto& contract = model.vision();
   std::vector<const chat::ValidatedMediaItem*> items;
   for (const auto& item : rendered.validated_media)
@@ -978,8 +1141,9 @@ std::optional<api::Error> FitChatImages(const VisionLlm& model, const ChatPrompt
   // pixels and its rows, beside the decode's own peak (bounded below).
   std::uint64_t bytes = 0;
   for (const auto* item : items) {
-    auto fitted = chat::FitSizeOf(item->width, item->height, contract.input);
-    auto image_rows = model.RowsOf(item->width, item->height);
+    auto fitted = chat::FitSizeOf(item->width, item->height,
+                                  chat::WithMostPixels(contract.input, item->fit_pixels));
+    auto image_rows = model.RowsOf(item->width, item->height, item->fit_pixels);
     if (!fitted || !image_rows)
       return Failure(400, !fitted ? fitted.error() : image_rows.error(), "invalid_media",
                      "messages");
@@ -1002,19 +1166,22 @@ std::optional<api::Error> FitChatImages(const VisionLlm& model, const ChatPrompt
     // (refused, as any other charge, when it does not fit: 503, or 413 past
     // the whole pool), so no concurrent grant overcommits it.
     auto plan = chat::PlanImageDecode(
-        items[i]->bytes, {.max_bytes = items[i]->bytes.size(),
-                          .max_pixels = std::numeric_limits<std::uint64_t>::max(),
-                          .max_decode_bytes = std::numeric_limits<std::uint64_t>::max()});
+        items[i]->bytes,
+        {.max_bytes = items[i]->bytes.size(),
+         .max_pixels = std::numeric_limits<std::uint64_t>::max(),
+         .max_decode_bytes = std::numeric_limits<std::uint64_t>::max()},
+        DecodeOptionsOf(contract, items[i]->width, items[i]->height, items[i]->fit_pixels));
     if (!plan)
       return Failure(400, std::format("image {}: {}", i, plan.error()), "invalid_media",
                      "messages");
     MemoryCharge decode;
     if (!decode.Add(memory, plan->peak_bytes))
       return api::MemoryRefusal(memory, plan->peak_bytes, "decoding an image");
-    auto fitted =
-        model.Fit(items[i]->bytes, {.max_bytes = items[i]->bytes.size(),
-                                    .max_pixels = std::uint64_t{plan->width} * plan->height,
-                                    .max_decode_bytes = plan->peak_bytes});
+    auto fitted = model.Fit(items[i]->bytes,
+                            {.max_bytes = items[i]->bytes.size(),
+                             .max_pixels = std::uint64_t{plan->width} * plan->height,
+                             .max_decode_bytes = plan->peak_bytes},
+                            items[i]->fit_pixels, cancelled ? &cancelled : nullptr);
     if (!fitted)
       return Failure(400, std::format("image {}: {}", i, fitted.error()), "invalid_media",
                      "messages");
@@ -1037,11 +1204,14 @@ std::vector<std::int32_t> KeyedPromptTokens(const VisionLlm& model, const ChatPr
   for (const auto& item : rendered.validated_media) {
     if (item.kind != chat::MediaKind::kImage) continue;
     if (image >= rendered.media_first.size()) break;
+    const auto fitted = chat::FitSizeOf(
+        item.width, item.height, chat::WithMostPixels(model.vision().input, item.fit_pixels));
     const auto digest =
-        MediaDigest(model.vision(), item.bytes, model.vision().spans != VisionSpans::kNone);
+        MediaDigest(model.vision(), item.bytes, model.vision().spans != VisionSpans::kNone,
+                    fitted.value_or(chat::FittedSize{}));
     const std::uint32_t first = rendered.media_first[image++];
     // Its rows: the fixed geometry's, or its fitted size's (a dynamic one).
-    const auto rows = model.RowsOf(item.width, item.height);
+    const auto rows = model.RowsOf(item.width, item.height, item.fit_pixels);
     if (!rows) {
       // Unreachable once intake has fitted the image; never keyed by its
       // placeholders (two images would share them): nothing from it on is

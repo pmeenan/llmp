@@ -19,6 +19,8 @@
 #   vision_mtmd_golden.sh pack-hf OUT TOWER NAME      its golden from hf-encode run NAME
 # A Gemma 4 tower's other archived mmproj: VARIANT=qat or VARIANT=google in the
 # environment (encode-all and pack-encoder-all).
+# A Gemma 4 tower's large-image prompt (P3a-3c): PROMPT_SET=large in the environment
+# (score, pack-logits with a suffix, logits-variance).
 #   vision_mtmd_golden.sh score OUT TOWER NAME FA TB [EFA]  the tower's two-image prompt scored,
 #                                                     text flash attention FA, text decodes of TB,
 #                                                     encoder flash attention EFA (default auto)
@@ -112,6 +114,11 @@ tower() {
       encoder_names=(photo tall wide shapes small screen1 large)
       compare_images=("${encoder_images[@]}") compare_names=("${encoder_names[@]}")
       prompt=three-images-gemma4.txt prompt_images=(shapes.png photo.jpg wide.png)
+      # Slice P3a-3c's downstream score of a large image (PROMPT_SET=large):
+      # large.jpg alone (1,064 rows), its answer teacher-forced.
+      if [[ "${PROMPT_SET:-}" == large ]]; then
+        prompt=large-image-gemma4.txt prompt_images=(large.jpg)
+      fi
       ;;
     *) echo "unknown tower $1" >&2; exit 2 ;;
   esac
@@ -262,7 +269,8 @@ case "$mode" in
         --out "$out/variance/$t-encoder.json"
     else
       python3 -I -B "$here/vision_mtmd_golden.py" logits-variance "${runs[@]}" --reference "$ref" \
-        --images "${#prompt_images[@]}" --near-tie "$near_tie" --out "$out/variance/$t-logits.json"
+        --images "${#prompt_images[@]}" --near-tie "$near_tie" \
+        --out "$out/variance/$t-logits${PROMPT_SET:+-$PROMPT_SET}.json"
     fi
     ;;
   *) echo "unknown mode $mode" >&2; exit 2 ;;

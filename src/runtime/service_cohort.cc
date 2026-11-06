@@ -252,8 +252,13 @@ std::expected<std::unique_ptr<api::CooperativeBackend::Work>, api::Error> NodeBa
       return std::unexpected(
           Failure(400, "this model takes no images", "unsupported_content_type", "messages"));
     }
+    // Its decode stops when the request ends or the hang ladder stops CPU
+    // work (each poll beats the driver's pulse, D-102).
+    const std::function<bool()> cancelled = [&exchange] {
+      return !base::Pulse() || !exchange.Continue();
+    };
     if (auto refused = FitMedia(*vision, frame->rendered, frame->media_images, frame->media_rows,
-                                frame->media, frame->media_charge)) {
+                                frame->media, frame->media_charge, cancelled)) {
       frame->retired = true;  // no session or native work borrowed it
       return std::unexpected(std::move(*refused));
     }
@@ -870,7 +875,9 @@ api::CooperativeBackend::Retirement NodeBackend::Retire(api::CooperativeBackend:
       .cached_tokens = frame.literal != nullptr ? 0 : frame.reused,
       .stopped = frame.rendered.max_tokens == 0 || frame.generation.stopped,
       .literal = std::move(literal_result),
-      .yielded = std::move(yielded)};
+      .yielded = std::move(yielded),
+      .media_fit = frame.rendered.media_fit,
+      .remember_fits = frame.rendered.remember_fits};
   cohort_[frame.slot] = nullptr;
   frame.retired = true;
   memory_wait_.MemberRetired();  // its state is idle now, and reclaimable
@@ -1341,8 +1348,9 @@ std::optional<api::Error> NodeBackend::FitMedia(const VisionLlm& model, const Ch
                                                 std::vector<VisionImage>& images,
                                                 std::vector<std::vector<float>>& rows,
                                                 std::vector<Llm::PromptMedia>& media,
-                                                MemoryCharge& charge) {
-  return FitChatImages(model, rendered, *memory_, images, rows, media, charge);
+                                                MemoryCharge& charge,
+                                                const std::function<bool()>& cancelled) {
+  return FitChatImages(model, rendered, *memory_, images, rows, media, charge, cancelled);
 }
 
 Status NodeBackend::EncodePendingMedia() {

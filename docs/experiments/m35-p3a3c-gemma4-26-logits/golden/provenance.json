@@ -1,0 +1,86 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "gemma-4-26B-A4B-it-UD-Q4_K_M.gguf",
+     "sha256": "f2c28b3dc4776931ac6f879e11f203dec637ea0f14267a86ec8f6165f63f293f",
+     "size": 16947541728
+    },
+    {
+     "path": "mmproj-BF16.gguf",
+     "sha256": "41926ed5f1403cf5add23b0684992805ea6f97253096132e769e65646b8cef9d",
+     "size": 1194828256
+    }
+   ],
+   "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+   "revision": "c099eb48e663fd284577b04978a94ffccb261841"
+  }
+ ],
+ "command": "tools/reference/vision_mtmd_golden.sh pack-logits OUT gemma4-26 on16_eoff (after: score OUT gemma4-26 on16_eoff ...)",
+ "date": "2026-11-06T16:22:03Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/vision_mtmd_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "inputs": {
+  "binary": {
+   "sha256": "688856db00d0014cb4e6a315c811939863e7693802d5a60377d7d3c488fbada9",
+   "source": "tools/reference/llamacpp_mtmd_vision.cc"
+  },
+  "large.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/large.jpg",
+   "sha256": "467dcc7685448d67e9013036984900ac81e122c2029bd98a83f56dde519bc5b6"
+  },
+  "prompt": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/large-image-gemma4.txt",
+   "sha256": "c7651b8a6d3fc66a390d0e72185d00d42c9890daadc70270f802d4d0c90fc27d"
+  },
+  "settings": {
+   "chunks": [
+    {
+     "first": 0,
+     "rows": 5,
+     "type": "text"
+    },
+    {
+     "first": 5,
+     "rows": 1064,
+     "type": "image"
+    },
+    {
+     "first": 1069,
+     "rows": 42,
+     "type": "text"
+    }
+   ],
+   "embd_sha256": [
+    "7b4864c9aa40fe28b93047a5e163cd79a954cc3b2ab042d3e5e99017d2afab23"
+   ],
+   "encoder_flash_attn": "off",
+   "encoder_gpu": "on",
+   "flash_attn": "on",
+   "images": 1,
+   "log_softmax": "float64",
+   "n_batch": 1064,
+   "n_ctx": 1280,
+   "n_embd": 2816,
+   "n_gpu_layers": -1,
+   "n_ubatch": 1064,
+   "n_vocab": 262144,
+   "non_causal": true,
+   "placeholder": "<|image|>",
+   "placeholder_id": 258880,
+   "scored": 45,
+   "scored_text": true,
+   "text_batch": 16
+  }
+ },
+ "outputs": {
+  "gemma4-26_logits.safetensors": {
+   "bytes": 23620,
+   "sha256": "5b571d6061ef4cc6fa0ff7a6c37603f44aae8154565a785d0f98fce417c87dda"
+  }
+ },
+ "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+}

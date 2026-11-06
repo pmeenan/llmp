@@ -338,7 +338,16 @@ in a llmpalooza response header and in native discovery and diagnostics. Llmpalo
 extensions travel as namespaced request and response headers on every
 protocol, and as namespaced body fields only where the protocol tolerates
 unknown keys. D-062 sets the lowercase `llmp-` header prefix and a single
-top-level `llmp` body object; M5 fixes the individual names.
+top-level `llmp` body object; M5 fixes the individual names. The first
+member in use (slice P3a-3c) is `llmp.images`: on a vision model's
+response, each image's fit as the server applied it (`source` and
+`fitted` sizes, `rows`, the `detail` asked for, the context's linear
+`scale`, 1 when none applied, and `kept`, true when the image keeps the fit
+an earlier turn of its conversation gave it; docs/runtime-serving.md,
+"Vision encoders"),
+the last key of a chat completion and of an Anthropic message, and of the
+streamed finish chunk and `message_delta`. OpenAI's `image_url.detail`
+(`auto`, `low`, `high`) is honoured; another value is a 400.
 
 ## Shared correctness and limits
 

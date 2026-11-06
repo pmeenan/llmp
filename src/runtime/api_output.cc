@@ -40,6 +40,14 @@ std::string UsageJson(const Usage& u) {
 
 }  // namespace
 
+void AppendLlmp(std::string& json, std::string_view members) {
+  if (members.empty() || json.empty() || json.back() != '}') return;
+  json.pop_back();
+  json += ",\"llmp\":{";
+  json += members;
+  json += "}}";
+}
+
 std::string ErrorJson(const Error& error) {
   return std::format(R"({{"error":{{"message":{},"type":{},"param":{},"code":{}}}}})",
                      Quoted(error.message), Quoted(error.type),
@@ -89,7 +97,7 @@ std::string CompletionJson(std::string_view id, std::int64_t created, std::strin
   const auto bound = CompletionJsonBytes(id, model, content, reasoning, calls, images);
   base::Check(bound.has_value(), "completion serialization exceeds addressable storage");
   std::string out;
-  out.reserve(*bound);
+  out.reserve(*bound + usage.llmp.size() + 16);
   out = "{\"id\":";
   json::AppendQuoted(id, out);
   out += std::format(",\"object\":\"chat.completion\",\"created\":{},\"model\":", created);
@@ -134,7 +142,9 @@ std::string CompletionJson(std::string_view id, std::int64_t created, std::strin
   out += "\"}],\"usage\":";
   out += UsageJson(usage);
   out += '}';
-  base::Check(out.size() <= *bound, "completion serialization exceeded its paid bound");
+  AppendLlmp(out, usage.llmp);
+  base::Check(out.size() <= *bound + usage.llmp.size() + 16,
+              "completion serialization exceeded its paid bound");
   return out;
 }
 
@@ -176,7 +186,7 @@ std::string MessageJson(std::string_view id, std::string_view model, std::string
   const auto bound = MessageJsonBytes(id, model, content, calls, reasoning, stop_sequence);
   base::Check(bound.has_value(), "message serialization exceeds addressable storage");
   std::string out;
-  out.reserve(*bound);
+  out.reserve(*bound + usage.llmp.size() + 16);
   out = "{\"id\":";
   json::AppendQuoted(id, out);
   out += ",\"type\":\"message\",\"role\":\"assistant\",\"model\":";
@@ -233,7 +243,9 @@ std::string MessageJson(std::string_view id, std::string_view model, std::string
       R"({{"input_tokens":{},"cache_creation_input_tokens":0,"cache_read_input_tokens":{},"output_tokens":{}}})",
       input_tokens, cached_tokens, usage.completion_tokens);
   out += '}';
-  base::Check(out.size() <= *bound, "message serialization exceeded its paid bound");
+  AppendLlmp(out, usage.llmp);
+  base::Check(out.size() <= *bound + usage.llmp.size() + 16,
+              "message serialization exceeded its paid bound");
   return out;
 }
 

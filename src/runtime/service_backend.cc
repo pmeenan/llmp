@@ -77,7 +77,14 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(const api::Chat
   if (!rendered) {
     return std::unexpected(rendered.error());
   }
-  return SerialChat(l, request, exchange, std::move(*rendered), nullptr);
+  std::string fit = rendered->media_fit;
+  api::RememberFits remember = rendered->remember_fits;
+  auto done = SerialChat(l, request, exchange, std::move(*rendered), nullptr);
+  if (done) {
+    done->media_fit = std::move(fit);
+    done->remember_fits = std::move(remember);
+  }
+  return done;
 }
 
 std::expected<api::Completion, api::Error> NodeBackend::Resume(const api::ChatRequest& request,
@@ -89,7 +96,12 @@ std::expected<api::Completion, api::Error> NodeBackend::Resume(const api::ChatRe
   }
   // Only this backend yields, so only its continuations come back.
   const auto& resume = static_cast<const ChatResume&>(from);
-  return SerialChat(static_cast<Llm&>(*m), request, exchange, resume.rendered, &resume);
+  auto done = SerialChat(static_cast<Llm&>(*m), request, exchange, resume.rendered, &resume);
+  if (done) {
+    done->media_fit = resume.rendered.media_fit;
+    done->remember_fits = resume.rendered.remember_fits;
+  }
+  return done;
 }
 
 std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
@@ -218,7 +230,11 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     if (vision == nullptr)
       return std::unexpected(
           Failure(400, "this model takes no images", "unsupported_content_type", "messages"));
-    if (auto refused = FitMedia(*vision, rendered, media_images, media_rows, media, media_charge))
+    const std::function<bool()> cancelled = [&exchange] {
+      return !base::Pulse() || !exchange.Continue();
+    };
+    if (auto refused =
+            FitMedia(*vision, rendered, media_images, media_rows, media, media_charge, cancelled))
       return std::unexpected(std::move(*refused));
     std::vector<const VisionImage*> images;
     for (const auto& image : media_images) images.push_back(&image);

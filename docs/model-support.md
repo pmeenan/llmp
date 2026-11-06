@@ -1464,14 +1464,26 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   (the checkpoint states GELU-tanh)
   ([report](experiments/m35-p3a-vision/README.md#p3a-3b-the-large-images-diagnosed-the-encoder-gate-on-quality-v2-the-cohort-re-gated)).
   Video, and the drafter beside images (refused), are not served.
-  *Large images are unqualified on the serving decode path:* images that fit
-  to roughly 900 to 1,120 rows (a 1080p screenshot's 920, a phone photo's
-  1,064) are served, but serving decodes JPEGs with stb_image, whose rows of
-  `large.jpg` sit outside the v2 bound against transformers (relative RMS
-  0.217, least row cosine 0.17; the gate feeds the tower the reference's
-  own pixels), and no downstream score of a large image exists. Follow-up
-  P3a-3c (server-side fitting and libjpeg-turbo decode, matching
-  transformers' Pillow) closes it.
+  *Large images qualified on the serving decode path (P3a-3c):* serving
+  decodes JPEGs with libjpeg-turbo as transformers' Pillow does and turns
+  them upright by their EXIF orientation as its `load_image` does (on every
+  committed and EXIF-rotated fixture, the decoded and fitted pixels equal
+  the reference's byte for byte, on aarch64 and x86-64), so images fitted to roughly
+  900 to 1,120 rows (a 1080p screenshot's 920, a phone photo's 1,064) meet
+  the v2 encoder bound through the server's own decode (`large.jpg` 0.042 /
+  0.040 relative RMS, bound 0.171 / 0.182), and a large image's teacher-
+  forced answer scores within bounds registered from mtmd's own spread
+  ([report](experiments/m35-p3a-vision/README.md#p3a-3c-server-side-image-fitting-and-libjpeg-turbo-decode)).
+  Oversize images are fitted (aspect kept); `detail: "low"` fits to the
+  processor's least budget of 70 cells (`min_pixels`), which mtmd's
+  rounding can leave below 70 (`large.jpg`: 63 rows) or above it (a
+  100 x 100 image: 81); new images are scaled down to fit the remaining
+  context, refused only below that least size, and an image keeps the fit
+  its conversation's first turn gave it. Reduced-scale JPEG decode is
+  Pillow's draft path byte for byte but failed its quality gate: the
+  per-alias `image_reduced_decode`, off by default. Not covered: a PNG's
+  XMP or text-chunk EXIF orientation, and malformed EXIF (read as upright,
+  where Pillow may raise).
   *Batching gap (rule 11):* Gemma 4's serving rules prefill every prompt
   alone (`prompts_alone` in `src/spec/mappings/gemma4.cc`'s `kPolicies`,
   inherited from M3's served recipe: prefill wave capacity 1), so an image

@@ -329,6 +329,9 @@ struct ModelSettings {
   Setting<std::uint32_t> shared_wave_depth;
   Setting<std::uint32_t> draft_wave_max;
   Setting<bool> wave_lanes;
+  // A vision LLM's JPEG decode at a reduced DCT scale (P3a-3c,
+  // chat::ImageDecodeOptions): lossy against the reference's full decode.
+  Setting<bool> image_reduced_decode;
   Setting<std::uint32_t> wave_read_align;
   Setting<std::uint32_t> wave_read_buckets;
   Setting<double> min_draft_confidence;

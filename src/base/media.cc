@@ -301,8 +301,12 @@ std::expected<ImageHeaderInfo, std::string> InspectImageHeader(std::span<const s
     std::size_t offset = 2;
     bool found_sof = false;
     while (offset < bytes.size()) {
+      // Bytes before a marker are discarded, as libjpeg's next_marker and
+      // Pillow's JpegImagePlugin discard them ("extraneous bytes before
+      // marker", a warning both decode past), and so is an 0xFF 0x00.
       if (bytes[offset] != 0xFF) {
-        return Refused(std::format("malformed JPEG: expected 0xFF marker at offset {}", offset));
+        ++offset;
+        continue;
       }
       while (offset < bytes.size() && bytes[offset] == 0xFF) {
         ++offset;
@@ -311,6 +315,7 @@ std::expected<ImageHeaderInfo, std::string> InspectImageHeader(std::span<const s
         return Refused("truncated JPEG: marker prefix without marker code");
       }
       const std::uint8_t marker = bytes[offset++];
+      if (marker == 0x00) continue;
       if (marker == 0xD8) continue;
       if (marker == 0xD9) break;
       if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;

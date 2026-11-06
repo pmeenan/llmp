@@ -10,6 +10,7 @@
 #ifndef LLMP_CHAT_MEDIA_INTAKE_H_
 #define LLMP_CHAT_MEDIA_INTAKE_H_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -19,6 +20,8 @@
 #include <string_view>
 #include <vector>
 
+#include "base/json.h"
+#include "base/sha256.h"
 #include "chat/chat.h"
 
 namespace llmp::chat {
@@ -43,8 +46,9 @@ struct MediaIntakeBounds {
   // A dynamic-resolution encoder's rows an image of its header's size (a
   // vision LLM's encoder that fits each image to its own geometry): what
   // each image costs the context, in place of image_tokens. Empty: unused.
-  std::function<std::expected<std::uint32_t, std::string>(std::uint32_t width,
-                                                          std::uint32_t height)>
+  // Its detail (OpenAI image_url.detail) chooses the fit's most pixels.
+  std::function<std::expected<std::uint32_t, std::string>(std::uint32_t width, std::uint32_t height,
+                                                          ImageDetail detail)>
       image_rows{};
 };
 
@@ -82,6 +86,41 @@ std::expected<ParsedMediaSource, std::string> ParseMediaSource(std::string_view 
 // calculating encoder token costs, and enforcing the aggregate context token budget.
 std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateChatMedia(
     const Conversation& conversation, const MediaIntakeBounds& bounds);
+
+// An assistant reply's digest for the fit memo (P3a-3c;
+// docs/runtime-serving.md, "Images fitted to the context"): what a client
+// replays of it, in one form whichever API carried it: its text in order
+// (plain content and text parts joined), then each tool call's name and
+// arguments (parsed and written in one canonical form: no whitespace,
+// object keys sorted, numbers by value as JavaScript re-serializes them, so
+// 1 and 1.0 match; their raw text when they do not parse). Its reasoning and its tool calls' IDs
+// are not part of it: a client may drop them on replay. Fed as the reply
+// is generated (the response's text and tool calls), or from a replayed
+// message (ReplyDigestOf); both give the same digest for the same reply.
+class ReplyDigest {
+ public:
+  ReplyDigest& Text(std::string_view piece);
+  ReplyDigest& ToolCall(std::string_view name, std::string_view arguments_json);
+  ReplyDigest& ToolCall(std::string_view name, const base::json::Value& arguments);
+  std::array<std::uint8_t, 32> Finish() const;
+
+ private:
+  base::Sha256 text_;
+  base::Sha256 tools_;
+};
+
+// A replayed assistant message's ReplyDigest.
+std::array<std::uint8_t, 32> ReplyDigestOf(const Message& message);
+
+// The fit memo's key: the conversation's digest through the turn that sent
+// an image (`prefix`: a latest-turn image's ValidatedMediaItem::context),
+// the digest of the assistant reply that followed that turn, and the
+// image's own identity (ValidatedMediaItem::ordinal and ::digest), so the
+// images of one turn never share an entry.
+std::array<std::uint8_t, 32> FitMemoKey(const std::array<std::uint8_t, 32>& prefix,
+                                        const std::array<std::uint8_t, 32>& reply,
+                                        std::uint32_t ordinal,
+                                        const std::array<std::uint8_t, 32>& digest);
 
 }  // namespace llmp::chat
 

@@ -86,9 +86,23 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
     } else if (ptype == "image_url") {
       auto img = part.find("image_url");
       std::string_view url_sv;
+      chat::ImageDetail detail = chat::ImageDetail::kAuto;
       if (img && img->is_object()) {
         if (auto u = img->find("url"); u && u->is_string()) {
           url_sv = u->string();
+        }
+        // OpenAI's detail (P3a-3c): the fit the image asks for.
+        if (auto d = img->find("detail"); d && !d->is_null()) {
+          const std::string_view value = d->is_string() ? d->string() : std::string_view();
+          if (value == "low") {
+            detail = chat::ImageDetail::kLow;
+          } else if (value == "high") {
+            detail = chat::ImageDetail::kHigh;
+          } else if (value != "auto") {
+            return Bad(
+                std::format("{}.image_url.detail must be \"auto\", \"low\" or \"high\"", where),
+                where + ".image_url.detail");
+          }
         }
       } else if (img && img->is_string()) {
         url_sv = img->string();
@@ -113,8 +127,8 @@ std::expected<chat::Content, Error> Content(const json::Value& content, const st
           ignored.Add("messages[].content[].", key);
         }
       }
-      text.emplace_back(
-          chat::ImagePart{.media_type = std::move(media_type), .source = std::string(url_sv)});
+      text.emplace_back(chat::ImagePart{
+          .media_type = std::move(media_type), .source = std::string(url_sv), .detail = detail});
     } else if (ptype == "input_audio") {
       auto aud = part.find("input_audio");
       std::string_view data_sv;

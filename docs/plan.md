@@ -2653,7 +2653,12 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           `detail` is honoured. Images are downscaled to fit the
           remaining context, never below `min_pixels`. Reduced-scale JPEG
           decode (libjpeg-turbo DCT scaling) is gated on quality (slice
-          P3a-3).
+          P3a-3c, in review: images done for every served vision model;
+          JPEGs decoded by libjpeg-turbo as Pillow does; reduced-scale
+          decode failed its gate and is the per-alias
+          `image_reduced_decode`, off by default; EXIF orientation
+          applied as transformers' `load_image` does; an image keeps its
+          conversation's first fit on later turns; [report](experiments/m35-p3a-vision/README.md#p3a-3c-server-side-image-fitting-and-libjpeg-turbo-decode)).
         - Audio: resample to the encoder's rate with the processor's own
           resampler, matched to the reference. Downmix channels as the
           processor does. Window long audio per the model (slice P4).
@@ -2670,7 +2675,8 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
           image tokens are bidirectional on sliding layers only (images:
           slice P3a-3, in review, its encoder gate re-registered on
           quality and passed (v2), [report](experiments/m35-p3a-vision/README.md#p3a-3-gemma-4-26b-a4b-and-31b-gemma4v);
-          video not started);
+          large images qualified on the serving decode path with a
+          downstream score in P3a-3c; video not started);
         - Gemma 3 4B (SigLIP; served with its LLM, slice P3a-2,
           [report](experiments/m35-p3a-vision/README.md#p3a-2-served-through-the-chat-route-d-129));
         - Llama 4 Scout (tiles);

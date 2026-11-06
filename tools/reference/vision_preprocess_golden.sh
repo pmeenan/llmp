@@ -10,6 +10,9 @@
 #   vision_preprocess_golden.sh images OUT   the committed inputs: OUT/inputs/
 #   vision_preprocess_golden.sh large OUT    P3a-2's client-sized inputs: OUT/inputs/
 #   vision_preprocess_golden.sh golden OUT   Pillow's fitted images: OUT/golden/
+#   vision_preprocess_golden.sh jpegs OUT    P3a-3c's JPEG fixtures: OUT/inputs/
+#   vision_preprocess_golden.sh decode OUT   P3a-3c's Pillow JPEG decodes and mtmd fits:
+#                                            OUT/golden/ (to m35-p3a3c-jpeg-decode/golden/)
 #
 # Copy OUT/inputs/* into docs/experiments/m35-p3a-vision/inputs/ (images)
 # and OUT/golden/* into its golden/ (golden).
@@ -51,6 +54,19 @@ case "$mode" in
       -I -B /gen/vision_preprocess_golden.py golden --inputs /inputs --out-dir /out \
       --container "$IMAGE_TAG@$IMAGE_ID" \
       --command "tools/reference/vision_preprocess_golden.sh golden OUT"
+    ;;
+  jpegs)
+    mkdir -p "$out/inputs"
+    run -v "$out/inputs:/out" --entrypoint python3 "$IMAGE_ID" \
+      -I -B /gen/vision_preprocess_golden.py jpegs --out-dir /out
+    sha256sum "$out"/inputs/*
+    ;;
+  decode)
+    mkdir -p "$out/golden"
+    run -v "$inputs:/inputs:ro" -v "$out/golden:/out" --entrypoint python3 "$IMAGE_ID" \
+      -I -B /gen/vision_preprocess_golden.py decode --inputs /inputs --out-dir /out \
+      --container "$IMAGE_TAG@$IMAGE_ID" \
+      --command "tools/reference/vision_preprocess_golden.sh decode OUT"
     ;;
   *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac

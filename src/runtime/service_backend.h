@@ -273,7 +273,8 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   std::optional<api::Error> FitMedia(const VisionLlm& model, const ChatPrompt& rendered,
                                      std::vector<VisionImage>& images,
                                      std::vector<std::vector<float>>& rows,
-                                     std::vector<Llm::PromptMedia>& media, MemoryCharge& charge);
+                                     std::vector<Llm::PromptMedia>& media, MemoryCharge& charge,
+                                     const std::function<bool()>& cancelled);
   // Every cohort member's images not yet encoded, encoded (one invocation
   // an image) beneath the cohort's lease before its next device unit. A
   // failure fails those members alone (503 for room, after one relief).

@@ -91,6 +91,12 @@ struct ChatPrompt {
   // tokens()[media_first[i]] (VisionContract::rows of them, placeholders
   // the encoder's rows replace).
   std::vector<std::uint32_t> media_first = {};
+  // A vision LLM's images as fitted (P3a-3c): the `llmp` response object's
+  // members, JSON ("images":[...]); empty without images.
+  std::string media_fit = {};
+  // Its latest turn's images' fits, remembered once the reply is known
+  // (api::Completion::remember_fits); unset without such images.
+  api::RememberFits remember_fits = {};
 };
 
 // A vision LLM's request (D-129): `rendered`'s images (validated_media,
@@ -98,10 +104,13 @@ struct ChatPrompt {
 // `memory`'s room (VisionLlm::Fit), their rows' storage (zero until
 // encoded) and fitted pixels charged to `memory` in `charge`, and each
 // one's media span over its rows (`media`, for BeginMediaPrompt).
+// `cancelled`, when given, is polled during each JPEG's decode (the
+// request ended, or the hang ladder stopped its CPU work: D-102).
 std::optional<api::Error> FitChatImages(const VisionLlm& model, const ChatPrompt& rendered,
                                         RequestMemory& memory, std::vector<VisionImage>& images,
                                         std::vector<std::vector<float>>& rows,
-                                        std::vector<Llm::PromptMedia>& media, MemoryCharge& charge);
+                                        std::vector<Llm::PromptMedia>& media, MemoryCharge& charge,
+                                        const std::function<bool()>& cancelled = {});
 
 // `tokens` (a vision LLM's rendering, or its continuation) with each
 // image's rows as the history holds them (their media keys,

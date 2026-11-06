@@ -1870,6 +1870,41 @@ images of roughly 900 to 1,120 rows unqualified on the serving decode path
 (stb_image; follow-up P3a-3c); Gemma 4 joined prefill.
 [Report](experiments/m35-p3a-vision/README.md#p3a-3b-the-large-images-diagnosed-the-encoder-gate-on-quality-v2-the-cohort-re-gated).
 
+## P3a-3c (in review): server-side image fitting and libjpeg-turbo decode (2026-11-06)
+
+The owner's request of 2026-11-05. JPEGs decode by libjpeg-turbo 3.1.4.1
+(new source-lock component, BSD-3-Clause AND IJG AND Zlib AND HPND-Pbmplus;
+`llmp_turbojpeg`), with Pillow's settings: 36 of 36 decodes (nine JPEGs at
+full, 1/2, 1/4 and 1/8 scale) equal Pillow 12.3.0's bytes. Images fit to
+their processor's limits with the aspect kept (mtmd's arithmetic, checked
+against a numpy port over 135 sizes), OpenAI `detail` maps to
+`min_pixels`/`max_pixels`, and a request's images scale down together to
+the context the text and completion leave, refused only below their
+least size; each image's fit is reported in the response's `llmp` object.
+Gemma 4's encoder gate now runs on the server's own decode: its pixels equal
+transformers' byte for byte and `large.jpg` sits at 0.042 / 0.040 against
+the v2 bound of 0.171 / 0.182 (was 0.217); a large image's teacher-forced
+score passes bounds pre-registered from mtmd's spread on both models.
+Reduced-scale decode failed its pre-registered gate (0.416–0.426 relative
+RMS at 1/2) and is the per-alias `image_reduced_decode`, off by default.
+Gemma 3's gates pass unchanged. Review fixes (P3a-3e): decoding moved to
+libjpeg's own API (warnings decode as Pillow decodes them, a truncated
+stream is refused as Pillow refuses it, the decode is cancellable between
+rows of blocks, and the coefficient buffer of a multi-scan baseline frame
+is charged exactly); round 2 (P3a-3f): the stb-era scan bounds were dropped
+for libjpeg's own reading (an APP segment inside a scan, a repeated
+progressive scan and bytes between header segments decode as Pillow
+decodes them), EXIF Orientation shapes match Pillow 12.3.0, libjpeg's
+memory cap is its own share of the peak, and FORTIFY is off in sanitizer
+builds; EXIF orientation is applied as `exif_transpose` does,
+byte-equal to Pillow on EXIF-rotated fixtures and a derived phone-style
+photo; the reduced decode is shown to be Pillow's draft path byte for byte,
+so its gate failure is the method's loss, not a bug; media keys use the
+fitted size; and an image keeps the fit the turn that sent it gave it,
+remembered once that turn's reply is delivered under the conversation's
+digest through that reply (so diverging conversations never share one, and
+a regenerate refits), only the new images being fitted to the context. Open: a low-detail truth golden. [Report](experiments/m35-p3a-vision/README.md#p3a-3c-server-side-image-fitting-and-libjpeg-turbo-decode).
+
 ## Owner decisions and standing rules so far
 
 - D-124 accepted 2026-10-25 as amended; D-121 (choose the better architecture,

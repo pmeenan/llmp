@@ -4,19 +4,27 @@
 #include "chat/media_intake.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <format>
 #include <limits>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "base/json.h"
 #include "base/media.h"
+#include "base/sha256.h"
+#include "chat/image_decode.h"
 
 namespace llmp::chat {
 namespace {
@@ -160,6 +168,186 @@ std::expected<ParsedMediaSource, std::string> ParseMediaSource(std::string_view 
   };
 }
 
+namespace {
+
+// One length-prefixed, tagged field of a running digest.
+void Field(base::Sha256& running, char tag, std::string_view text) {
+  const std::uint64_t size = text.size();
+  std::array<std::uint8_t, 9> head{static_cast<std::uint8_t>(tag)};
+  for (std::size_t i = 0; i < 8; ++i) head[1 + i] = static_cast<std::uint8_t>(size >> (8 * i));
+  running.Update(std::as_bytes(std::span(head)));
+  running.Update(text);
+}
+
+std::string_view Bytes(const std::array<std::uint8_t, 32>& digest) {
+  return {reinterpret_cast<const char*>(digest.data()), digest.size()};
+}
+
+// A tool call's arguments in the reply digest's canonical form (N3), so a
+// client that re-serializes them replays the same digest: RFC 8259 text
+// without whitespace, each object's members sorted by key (bytewise), and
+// each number by its value as JavaScript's JSON.stringify writes it after
+// JSON.parse (1, 1.0 and 1e0 alike; -0 as 0): an integer that fits in 64
+// signed bits as its digits, any other integral value below 2^63 likewise,
+// anything else as its shortest round-trip double (out of range: null).
+// Recursive: a parsed document's depth is bounded (base::json::Limits).
+void AppendCanonicalJson(base::json::Value value, std::string& out) {
+  using base::json::Kind;
+  switch (value.kind()) {
+    case Kind::kNull:
+      out += "null";
+      return;
+    case Kind::kTrue:
+      out += "true";
+      return;
+    case Kind::kFalse:
+      out += "false";
+      return;
+    case Kind::kNumber: {
+      if (const auto i = value.is_integer() ? value.int64() : std::nullopt) {
+        out += std::to_string(*i);
+        return;
+      }
+      const double x = value.float64().value_or(HUGE_VAL);
+      if (!std::isfinite(x)) {
+        out += "null";
+        return;
+      }
+      constexpr double kInt64Bound = 9223372036854775808.0;  // 2^63
+      if (x == std::trunc(x) && std::fabs(x) < kInt64Bound) {
+        out += std::to_string(static_cast<std::int64_t>(x));
+        return;
+      }
+      std::array<char, 32> text{};
+      const auto written = std::to_chars(text.data(), text.data() + text.size(), x);
+      out.append(text.data(), written.ptr);
+      return;
+    }
+    case Kind::kString:
+      base::json::AppendQuoted(value.string(), out);
+      return;
+    case Kind::kArray:
+      out += '[';
+      for (std::size_t i = 0; i < value.size(); ++i) {
+        if (i != 0) out += ',';
+        AppendCanonicalJson(value.at(i), out);
+      }
+      out += ']';
+      return;
+    case Kind::kObject: {
+      std::vector<std::size_t> order(value.size());
+      for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+      std::ranges::stable_sort(
+          order, [&](std::size_t a, std::size_t b) { return value.key(a) < value.key(b); });
+      out += '{';
+      for (std::size_t n = 0; n < order.size(); ++n) {
+        if (n != 0) out += ',';
+        base::json::AppendQuoted(value.key(order[n]), out);
+        out += ':';
+        AppendCanonicalJson(value.member(order[n]), out);
+      }
+      out += '}';
+      return;
+    }
+  }
+}
+
+// Each media item's context digest (ValidatedMediaItem::context): one
+// running SHA-256 over the conversation's content in order (each field
+// tagged and length-prefixed; an assistant message by its ReplyDigest), read
+// as each media part is passed. An image followed by an assistant reply is
+// keyed by the conversation through the turn that sent it and that reply
+// and its own ordinal and bytes' digest (FitMemoKey, at the reply); one in
+// the latest turn (no reply follows it yet) by the conversation's digest
+// through its last message, the prefix its key takes once the reply is
+// known. Items are in the conversation's order of media parts.
+void DigestMediaContext(const Conversation& conversation, std::vector<ValidatedMediaItem>& items) {
+  base::Sha256 running;
+  const auto field = [&running](char tag, std::string_view text) { Field(running, tag, text); };
+  std::size_t next = 0;
+  std::vector<std::size_t> awaiting;  // items whose turn no reply has followed yet
+  const auto media = [&](char tag, std::uint8_t detail) {
+    if (next >= items.size()) return;
+    auto& item = items[next];
+    item.ordinal = static_cast<std::uint32_t>(next);
+    item.digest = base::Sha256().Update(std::as_bytes(std::span(item.bytes))).Finish();
+    awaiting.push_back(next++);
+    field(tag, Bytes(item.digest));
+    field('d', std::string_view(reinterpret_cast<const char*>(&detail), 1));
+  };
+  for (const Message& message : conversation.messages) {
+    const bool reply = message.role == Role::kAssistant;
+    std::array<std::uint8_t, 32> replied{};
+    if (reply) {
+      // The reply that followed the awaiting images' turn: their keys.
+      replied = ReplyDigestOf(message);
+      const auto prefix = base::Sha256(running).Finish();
+      for (const std::size_t i : awaiting) {
+        items[i].context = FitMemoKey(prefix, replied, items[i].ordinal, items[i].digest);
+        items[i].latest_turn = false;
+      }
+      awaiting.clear();
+    }
+    field('r', std::string(1, static_cast<char>(message.role)));
+    if (reply) field('A', Bytes(replied));
+    if (const auto* parts = message.content.parts()) {
+      for (const MessagePart& part : *parts) {
+        if (const auto* image = std::get_if<ImagePart>(&part)) {
+          media('I', static_cast<std::uint8_t>(image->detail));
+        } else if (std::holds_alternative<AudioPart>(part)) {
+          media('A', 0);
+        } else if (std::holds_alternative<VideoPart>(part)) {
+          media('V', 0);
+        } else if (reply) {
+          continue;  // its text and tool calls are in its ReplyDigest
+        } else if (const auto* text = std::get_if<TextPart>(&part)) {
+          field('t', text->text);
+        } else if (const auto* use = std::get_if<ToolUsePart>(&part)) {
+          field('u', use->id);
+          field('n', use->name);
+          field('i', use->input_json);
+        } else if (const auto* result = std::get_if<ToolResultPart>(&part)) {
+          field('o', result->tool_use_id);
+          field('t', result->text);
+          field('e', result->is_error ? "1" : "0");
+          field('n', result->name);
+        }
+      }
+    } else if (const auto& text = message.content.text(); text && !reply) {
+      field('t', *text);
+    }
+    if (!reply) {
+      if (message.reasoning_content) field('R', *message.reasoning_content);
+      for (const ToolCall& call : message.tool_calls) {
+        field('c', call.name);
+        field('C', call.id);
+        std::string arguments;
+        AppendCanonicalJson(call.arguments, arguments);
+        field('a', arguments);
+      }
+    }
+    field('k', message.tool_call_id);
+    field('.', {});
+  }
+  // The latest turn's images: the conversation's digest through its end.
+  const auto prefix = base::Sha256(running).Finish();
+  for (const std::size_t i : awaiting) {
+    items[i].context = prefix;
+    items[i].latest_turn = true;
+  }
+}
+
+// A field of the reply's tool calls: its length, then its bytes.
+void Framed(base::Sha256& digest, std::string_view text) {
+  const std::uint64_t size = text.size();
+  std::array<std::uint8_t, 8> head{};
+  for (std::size_t i = 0; i < 8; ++i) head[i] = static_cast<std::uint8_t>(size >> (8 * i));
+  digest.Update(std::as_bytes(std::span(head)));
+  digest.Update(text);
+}
+
+}  // namespace
+
 std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateChatMedia(
     const Conversation& conversation, const MediaIntakeBounds& bounds) {
   std::vector<ValidatedMediaItem> items;
@@ -177,8 +365,9 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
         if (!parsed.has_value()) {
           return Refused(std::format("image intake failed: {}", parsed.error()));
         }
-        auto geom = base::InspectImageHeader(parsed->bytes, bounds.max_image_bytes,
-                                             bounds.max_image_pixels);
+        // Its size as shown (its EXIF orientation applied, as the
+        // reference's load_image turns it upright): what it is fitted from.
+        auto geom = InspectImage(parsed->bytes, bounds.max_image_bytes, bounds.max_image_pixels);
         if (!geom.has_value()) {
           return Refused(std::format("image header inspection failed: {}", geom.error()));
         }
@@ -189,7 +378,7 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
                                          ? std::uint64_t{bounds.image_tokens}
                                          : std::max<std::uint64_t>(1ULL, grid_w * grid_h);
         if (bounds.image_rows) {
-          auto rows = bounds.image_rows(geom->width, geom->height);
+          auto rows = bounds.image_rows(geom->width, geom->height, img->detail);
           if (!rows) return Refused(std::format("image intake failed: {}", rows.error()));
           est_tokens64 = *rows;
         }
@@ -209,6 +398,7 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
             .audio_windows = 0,
             .video_frames = 0,
             .estimated_tokens = est_tokens,
+            .detail = img->detail,
         });
       } else if (const auto* aud = std::get_if<AudioPart>(&part)) {
         std::string fallback = aud->media_type;
@@ -313,7 +503,70 @@ std::expected<std::vector<ValidatedMediaItem>, std::string> InspectAndValidateCh
         total_tokens, bounds.used_prompt_tokens, total_media_tokens, bounds.context_tokens));
   }
 
+  DigestMediaContext(conversation, items);
   return items;
+}
+
+ReplyDigest& ReplyDigest::Text(std::string_view piece) {
+  text_.Update(piece);
+  return *this;
+}
+
+ReplyDigest& ReplyDigest::ToolCall(std::string_view name, const base::json::Value& arguments) {
+  std::string canonical;
+  AppendCanonicalJson(arguments, canonical);
+  Framed(tools_, name);
+  Framed(tools_, "j");
+  Framed(tools_, canonical);
+  return *this;
+}
+
+ReplyDigest& ReplyDigest::ToolCall(std::string_view name, std::string_view arguments_json) {
+  if (auto parsed = base::json::Parse(arguments_json)) return ToolCall(name, parsed->root());
+  Framed(tools_, name);
+  Framed(tools_, "r");
+  Framed(tools_, arguments_json);
+  return *this;
+}
+
+std::array<std::uint8_t, 32> ReplyDigest::Finish() const {
+  const auto text = base::Sha256(text_).Finish();
+  const auto tools = base::Sha256(tools_).Finish();
+  base::Sha256 both;
+  both.Update(Bytes(text));
+  both.Update(Bytes(tools));
+  return both.Finish();
+}
+
+std::array<std::uint8_t, 32> ReplyDigestOf(const Message& message) {
+  ReplyDigest digest;
+  if (const auto* parts = message.content.parts()) {
+    for (const MessagePart& part : *parts) {
+      if (const auto* text = std::get_if<TextPart>(&part)) {
+        digest.Text(text->text);
+      } else if (const auto* use = std::get_if<ToolUsePart>(&part)) {
+        digest.ToolCall(use->name, use->input_json);
+      }
+    }
+  } else if (const auto& text = message.content.text()) {
+    digest.Text(*text);
+  }
+  for (const ToolCall& call : message.tool_calls) digest.ToolCall(call.name, call.arguments);
+  return digest.Finish();
+}
+
+std::array<std::uint8_t, 32> FitMemoKey(const std::array<std::uint8_t, 32>& prefix,
+                                        const std::array<std::uint8_t, 32>& reply,
+                                        std::uint32_t ordinal,
+                                        const std::array<std::uint8_t, 32>& digest) {
+  base::Sha256 key;
+  Field(key, 'P', Bytes(prefix));
+  Field(key, 'A', Bytes(reply));
+  std::array<std::uint8_t, 4> at{};
+  for (std::size_t i = 0; i < at.size(); ++i) at[i] = static_cast<std::uint8_t>(ordinal >> (8 * i));
+  Field(key, 'O', {reinterpret_cast<const char*>(at.data()), at.size()});
+  Field(key, 'M', Bytes(digest));
+  return key.Finish();
 }
 
 }  // namespace llmp::chat

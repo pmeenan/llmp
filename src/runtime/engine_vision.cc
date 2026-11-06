@@ -96,10 +96,11 @@ components::SpatialShape EncoderInputShape(const VisionContract& contract, std::
 }
 
 std::expected<std::uint32_t, std::string> EncoderRowsOf(const VisionContract& contract,
-                                                        std::uint32_t width, std::uint32_t height) {
+                                                        std::uint32_t width, std::uint32_t height,
+                                                        std::uint64_t most) {
   if (contract.input.align == 0) return contract.rows;
   if (!contract.stage) return Error("the encoder's contract holds no stage");
-  auto fitted = chat::FitSizeOf(width, height, contract.input);
+  auto fitted = chat::FitSizeOf(width, height, chat::WithMostPixels(contract.input, most));
   if (!fitted) return Error(fitted.error());
   auto out = components::InferSpatialStage(
       *contract.stage, EncoderInputShape(contract, fitted->width, fitted->height));
@@ -113,19 +114,31 @@ std::expected<std::uint32_t, std::string> EncoderRowsOf(const VisionContract& co
   return static_cast<std::uint32_t>(rows);
 }
 
+chat::ImageDecodeOptions DecodeOptionsOf(const VisionContract& contract, std::uint32_t width,
+                                         std::uint32_t height, std::uint64_t most) {
+  if (!contract.reduced_decode) return {};
+  auto plan = chat::PlanFit(width, height, chat::WithMostPixels(contract.input, most));
+  if (!plan) return {};
+  return {.least_width = plan->resized.width, .least_height = plan->resized.height};
+}
+
 base::Sha256Digest MediaDigest(const VisionContract& contract, std::span<const std::uint8_t> bytes,
-                               bool bidirectional) {
+                               bool bidirectional, chat::FittedSize fitted) {
   // The image's bytes (their own digest first, so the key never holds
   // them), the encoder's identity (its artifact, input contract and
   // output, which carry its preprocessing) and the mask the rows take.
   const auto content = base::Sha256().Update(std::as_bytes(bytes)).Finish();
   base::Sha256 key;
-  key.Update("llmp-media-image-v2");
+  key.Update("llmp-media-image-v3");
   key.Update(chat::kImagePixelsIdentity);
   key.Update(std::as_bytes(std::span(contract.identity)));
   key.Update(std::as_bytes(std::span(content)));
   const std::uint8_t mask = bidirectional ? 1 : 0;
   key.Update(std::as_bytes(std::span(&mask, 1)));
+  // Its fit (P3a-3c): the fitted size and whether a JPEG decoded reduced.
+  const std::array<std::uint64_t, 3> fit{fitted.width, fitted.height,
+                                         contract.reduced_decode ? 1U : 0U};
+  key.Update(std::as_bytes(std::span(fit)));
   return key.Finish();
 }
 
@@ -138,6 +151,7 @@ VisionLlm::VisionLlm(engine::PagedNode& node, const config::ModelEntry& entry,
     : Llm(node, entry, settings, roles, index, std::move(build), std::move(reader)),
       node_(node),
       index_(index),
+      reduced_decode_(settings.image_reduced_decode.value),
       build_(std::move(encoder)),
       layout_ptr_(std::move(layout)) {}
 
@@ -184,6 +198,7 @@ Status VisionLlm::Setup() {
     return Error(std::format("model {}: its media chunk holds {} rows, an image takes {}", name(),
                              media_rows(), parts->contract.rows));
   contract_ = std::move(parts->contract);
+  contract_.reduced_decode = reduced_decode_;
   layout_ = std::move(typed.batch_layout);
   request_ = std::move(typed.batch_request);
   geometry_ = std::move(typed.batch_geometry);
@@ -374,32 +389,43 @@ std::string VisionLlm::extra() const {
 }
 
 std::expected<VisionImage, std::string> VisionLlm::Fit(
-    std::span<const std::uint8_t> bytes, const chat::ImageDecodeBounds& bounds) const {
+    std::span<const std::uint8_t> bytes, const chat::ImageDecodeBounds& bounds, std::uint64_t most,
+    const std::function<bool()>* cancelled) const {
   if (contract_.rows == 0) return Error("a vision LLM before its setup");
-  auto decoded = chat::DecodeImage(bytes, bounds);
+  // The source's size from its header, as shown (its EXIF orientation
+  // applied; a reduced decode's pixels are smaller; its fit and rows are
+  // the upright source's).
+  auto plan = chat::InspectImage(bytes, bounds.max_bytes, bounds.max_pixels);
+  if (!plan) return Error(plan.error());
+  const auto spec = chat::WithMostPixels(contract_.input, most);
+  auto options = DecodeOptionsOf(contract_, plan->width, plan->height, most);
+  options.cancelled = cancelled;
+  auto decoded = chat::DecodeImage(bytes, bounds, options);
   if (!decoded) return Error(decoded.error());
-  auto fitted = chat::FitSizeOf(decoded->width, decoded->height, contract_.input);
+  auto fitted = chat::FitSizeOf(plan->width, plan->height, spec);
   if (!fitted) return Error(fitted.error());
-  auto rows = RowsOf(decoded->width, decoded->height);
+  auto rows = RowsOf(plan->width, plan->height, most);
   if (!rows) return Error(rows.error());
-  auto planes = chat::PreprocessImage(*decoded, contract_.input);
-  if (!planes) return Error(planes.error());
+  auto image = chat::FitImage(*decoded, spec, plan->width, plan->height);
+  if (!image) return Error(image.error());
+  auto planes = chat::PlanarUnit(*image);
   const std::uint64_t pixels = std::uint64_t{fitted->width} * fitted->height;
-  if (pixels > UINT32_MAX || planes->size() != pixels * 3)
+  if (pixels > UINT32_MAX || planes.size() != pixels * 3)
     return Error("a fitted image differs from the encoder's input");
   return VisionImage{
-      .planes = std::move(*planes),
+      .planes = std::move(planes),
       .pixels = static_cast<std::uint32_t>(pixels),
       .width = fitted->width,
       .height = fitted->height,
       .rows = *rows,
-      .digest = MediaDigest(contract_, bytes, contract_.spans != VisionSpans::kNone)};
+      .digest = MediaDigest(contract_, bytes, contract_.spans != VisionSpans::kNone, *fitted)};
 }
 
 std::expected<std::uint32_t, std::string> VisionLlm::RowsOf(std::uint32_t width,
-                                                            std::uint32_t height) const {
+                                                            std::uint32_t height,
+                                                            std::uint64_t most) const {
   if (contract_.rows == 0) return Error("a vision LLM before its setup");
-  return EncoderRowsOf(contract_, width, height);
+  return EncoderRowsOf(contract_, width, height, most);
 }
 
 // One image an invocation: the encoder's geometry stays its first one (one

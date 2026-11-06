@@ -105,6 +105,7 @@
 #ifndef LLMP_RUNTIME_API_SERVER_H_
 #define LLMP_RUNTIME_API_SERVER_H_
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -125,6 +126,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "chat/media_intake.h"
 #include "config/node_config.h"
 #include "platform/event_loop.h"
 #include "runtime/api.h"
@@ -207,6 +209,14 @@ class Yielded {
   virtual ~Yielded() = default;
 };
 
+// Remembers a completion's new images' fits in its vision model's fit
+// memo (P3a-3c; runtime::FitMemo) once its reply is known: called by the
+// route with the chat::ReplyDigest of the reply it delivered (the text and
+// tool calls the client will replay) and the node's request memory, which
+// the memo's entries are charged to.
+using RememberFits = std::function<void(const std::array<std::uint8_t, 32>& reply,
+                                        const std::shared_ptr<RequestMemory>& pool)>;
+
 struct Completion {
   std::uint32_t completion_tokens = 0;  // generated, a stop token included
   std::uint32_t cached_tokens = 0;      // the prompt's tokens the state already held
@@ -215,6 +225,13 @@ struct Completion {
   // Set when the request yielded its place (Exchange::Yielding): the
   // counts above are so far, and the response goes on when it continues.
   std::shared_ptr<Yielded> yielded = nullptr;
+  // The `llmp` response object's members (P3a-3c: a vision request's
+  // images as fitted; Usage::llmp). Empty: none.
+  std::string media_fit{};
+  // Set when the request's latest turn sent images: remembers their fits
+  // under their conversation's key once the route knows the reply it
+  // delivered (RememberFits).
+  RememberFits remember_fits{};
 };
 
 // Optional native cooperative execution on the node's one driver. Start
@@ -611,6 +628,7 @@ class Server {
     Usage usage{};
     std::string reasoning;  // a non-streaming response's text so far
     std::string content;
+    chat::ReplyDigest reply;  // its reply's digest so far (Stream)
     std::vector<chat::ToolUsePart> tool_calls;
     std::uint64_t tool_count = 0;
     MemoryCharge tool_charge;

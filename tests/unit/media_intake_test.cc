@@ -295,5 +295,161 @@ TEST(MediaBaseTest, WavAndMp4ParsersRejectNonPcmDeepRecursionAndCorruptTables) {
   EXPECT_FALSE(base::EstimateWavDecodePeakBytes(huge_wav).has_value());
 }
 
+// The fit memo's key (P3a-3c): an image's conversation through the turn
+// that sent it and the assistant reply that followed, so two conversations
+// that share a prefix and then diverge never share an entry, and a
+// regenerated turn (its image in the latest turn again) is fitted as new.
+TEST(MediaIntakeTest, AnImagesFitKeyIsItsConversationThroughTheReplyThatFollowed) {
+  const std::vector<std::uint8_t> rgb(16 * 16 * 3, 128);
+  const auto png = base::EncodePng(rgb, 3, 16, 16);
+  ASSERT_TRUE(png.has_value()) << ErrorOrEmpty(png);
+  const auto image = [&] {
+    return ImagePart{.media_type = "image/png",
+                     .source = "data:image/png;base64," + base::Base64Encode(*png)};
+  };
+  const auto ask = [&](std::string before) {
+    std::vector<MessagePart> parts;
+    if (!before.empty()) parts.push_back(TextPart{.text = std::move(before)});
+    parts.push_back(image());
+    parts.push_back(TextPart{.text = "What is it?"});
+    return Message{.role = Role::kUser, .content = Content(std::move(parts))};
+  };
+  const MediaIntakeBounds bounds = DeriveMediaIntakeBounds(1ULL << 30U, 8192, 64);
+  const auto item = [&](const Conversation& conv) {
+    auto items = InspectAndValidateChatMedia(conv, bounds);
+    EXPECT_TRUE(items.has_value()) << ErrorOrEmpty(items);
+    return items && items->size() == 1 ? (*items)[0] : ValidatedMediaItem{};
+  };
+  // Turn 1: the image is the latest turn's; its context is the prefix of
+  // the key its fit is remembered under once the reply is known.
+  Conversation turn1;
+  turn1.messages.push_back(ask(""));
+  const auto first = item(turn1);
+  ASSERT_TRUE(first.latest_turn);
+  const auto reply = [](std::string_view text) { return ReplyDigest{}.Text(text).Finish(); };
+  const auto key_a = FitMemoKey(first.context, reply("A test pattern."), 0, first.digest);
+  const auto key_b = FitMemoKey(first.context, reply("Colored bars."), 0, first.digest);
+  EXPECT_NE(key_a, key_b);
+  // A regenerate (turn 1 again) is the latest turn again: fitted as new.
+  EXPECT_TRUE(item(turn1).latest_turn);
+  // Turn 2 of each branch: the image is history, keyed by its own reply.
+  const auto turn2 = [&](Message answer, std::string before = "") {
+    Conversation conv;
+    conv.messages.push_back(ask(std::move(before)));
+    conv.messages.push_back(std::move(answer));
+    conv.messages.push_back(Message{.role = Role::kUser, .content = Content("And the colors?")});
+    return item(conv);
+  };
+  const auto said = [](Content content) {
+    return Message{.role = Role::kAssistant, .content = std::move(content)};
+  };
+  const auto a = turn2(said(Content("A test pattern.")));
+  EXPECT_FALSE(a.latest_turn);
+  EXPECT_EQ(a.context, key_a);
+  const auto b = turn2(said(Content("Colored bars.")));
+  EXPECT_EQ(b.context, key_b);
+  // The same reply however the client replays it: as text parts, with or
+  // without its reasoning.
+  std::vector<MessagePart> split;
+  split.push_back(TextPart{.text = "A test "});
+  split.push_back(TextPart{.text = "pattern."});
+  EXPECT_EQ(turn2(said(Content(std::move(split)))).context, key_a);
+  auto reasoned = said(Content("A test pattern."));
+  reasoned.reasoning_content = "It looks like a test card.";
+  EXPECT_EQ(turn2(std::move(reasoned)).context, key_a);
+  // Other text before the image: another conversation, another key.
+  EXPECT_NE(turn2(said(Content("A test pattern.")), "Look:").context, key_a);
+  // A tool call's reply: its name and arguments, as the route digests the
+  // call it delivered, whether replayed as OpenAI's tool_calls (parsed
+  // arguments) or Anthropic's tool_use block (its input's text); its ID is
+  // not part of it.
+  const auto delivered = ReplyDigest{}.ToolCall("look", R"({"x": 1, "y": "z"})").Finish();
+  auto doc = base::json::Parse(R"({"x":1,"y":"z"})");
+  ASSERT_TRUE(doc.has_value());
+  Message openai{.role = Role::kAssistant, .content = Content(std::nullopt)};
+  openai.tool_calls.push_back({.name = "look", .arguments = doc->root(), .id = "call_1"});
+  EXPECT_EQ(turn2(std::move(openai)).context, FitMemoKey(first.context, delivered, 0, first.digest));
+  std::vector<MessagePart> use;
+  use.push_back(
+      ToolUsePart{.id = "toolu_9", .name = "look", .input_json = R"({ "x":1, "y":"z" })"});
+  EXPECT_EQ(turn2(said(Content(std::move(use)))).context, FitMemoKey(first.context, delivered, 0, first.digest));
+  EXPECT_NE(ReplyDigest{}.ToolCall("look", R"({"x": 2})").Finish(), delivered);
+
+  // Two images in one message with different details: each has its own
+  // key, on the remember side (turn 1: the shared prefix with each image's
+  // ordinal and digest) and on the recall side (turn 2), and the two agree.
+  const std::vector<std::uint8_t> wide_rgb(32 * 16 * 3, 64);
+  const auto wide = base::EncodePng(wide_rgb, 3, 32, 16);
+  ASSERT_TRUE(wide.has_value()) << ErrorOrEmpty(wide);
+  const auto pair = [&] {
+    std::vector<MessagePart> parts;
+    auto high = image();
+    high.detail = ImageDetail::kHigh;
+    parts.push_back(std::move(high));
+    parts.push_back(ImagePart{.media_type = "image/png",
+                              .source = "data:image/png;base64," + base::Base64Encode(*wide),
+                              .detail = ImageDetail::kLow});
+    parts.push_back(TextPart{.text = "Compare them."});
+    return Message{.role = Role::kUser, .content = Content(std::move(parts))};
+  };
+  const auto both = [&](const Conversation& conv) {
+    auto items = InspectAndValidateChatMedia(conv, bounds);
+    EXPECT_TRUE(items.has_value()) << ErrorOrEmpty(items);
+    return items && items->size() == 2 ? *items : std::vector<ValidatedMediaItem>(2);
+  };
+  Conversation pair1;
+  pair1.messages.push_back(pair());
+  const auto sent = both(pair1);
+  ASSERT_TRUE(sent[0].latest_turn && sent[1].latest_turn);
+  EXPECT_EQ(sent[0].ordinal, 0U);
+  EXPECT_EQ(sent[1].ordinal, 1U);
+  EXPECT_NE(sent[0].digest, sent[1].digest);
+  const auto answered = reply("The second is wider.");
+  const auto remember0 = FitMemoKey(sent[0].context, answered, sent[0].ordinal, sent[0].digest);
+  const auto remember1 = FitMemoKey(sent[1].context, answered, sent[1].ordinal, sent[1].digest);
+  EXPECT_NE(remember0, remember1);
+  // The same bytes at another position are another image of the turn.
+  EXPECT_NE(FitMemoKey(sent[0].context, answered, 1, sent[0].digest), remember0);
+  Conversation pair2 = pair1;
+  pair2.messages.push_back(said(Content("The second is wider.")));
+  pair2.messages.push_back(Message{.role = Role::kUser, .content = Content("Which is brighter?")});
+  const auto recalled = both(pair2);
+  EXPECT_FALSE(recalled[0].latest_turn || recalled[1].latest_turn);
+  EXPECT_EQ(recalled[0].context, remember0);
+  EXPECT_EQ(recalled[1].context, remember1);
+  EXPECT_EQ(recalled[0].detail, ImageDetail::kHigh);
+  EXPECT_EQ(recalled[1].detail, ImageDetail::kLow);
+}
+
+// A reply's tool-call arguments digest by value (N3), so a client that
+// re-serializes them (sorted keys, or JavaScript's JSON.stringify writing
+// 1.0 as 1) replays the same reply; other values stay apart.
+TEST(MediaIntakeTest, AReplysToolArgumentsDigestByValue) {
+  const auto call = [](std::string_view arguments) {
+    return ReplyDigest{}.ToolCall("look", arguments).Finish();
+  };
+  const auto delivered = call(R"({"b": [1.0, 2.50, -0.0, 1e2], "a": {"y": true, "x": null}})");
+  EXPECT_EQ(call(R"({"a":{"x":null,"y":true},"b":[1,2.5,0,100]})"), delivered);
+  EXPECT_EQ(call(R"({ "a" : { "y" : true , "x" : null } , "b" : [ 1E0, 25e-1, 0, 100.000 ] })"),
+            delivered);
+  EXPECT_NE(call(R"({"a":{"x":null,"y":true},"b":[1,2.5,0,101]})"), delivered);
+  EXPECT_NE(call(R"({"a":{"x":null,"y":false},"b":[1,2.5,0,100]})"), delivered);
+  EXPECT_NE(call(R"({"a":{"x":null,"y":true},"b":[2.5,1,0,100]})"), delivered);  // array order
+  EXPECT_NE(call(R"({"a":{"x":null,"y":true},"b":["1",2.5,0,100]})"), delivered);
+  EXPECT_NE(call(R"({"a":{"x":null,"y":true},"c":[1,2.5,0,100]})"), delivered);
+  // Fractions and large values by their shortest round-trip double.
+  EXPECT_EQ(call(R"({"v": 0.1})"), call(R"({"v": 1e-1})"));
+  EXPECT_EQ(call(R"({"v": 1e300})"), call(R"({"v": 1.0e300})"));
+  EXPECT_NE(call(R"({"v": 0.1})"), call(R"({"v": 0.2})"));
+  // A replayed OpenAI call's parsed arguments (written in another key
+  // order) digest as the delivered text.
+  auto doc = base::json::Parse(R"({"a":{"y":true,"x":null},"b":[1,2.5,0,100]})");
+  ASSERT_TRUE(doc.has_value());
+  EXPECT_EQ(ReplyDigest{}.ToolCall("look", doc->root()).Finish(), delivered);
+  // Arguments that do not parse digest as their raw text.
+  EXPECT_EQ(call("{not json"), call("{not json"));
+  EXPECT_NE(call("{not json"), call("{not  json"));
+}
+
 }  // namespace
 }  // namespace llmp::chat

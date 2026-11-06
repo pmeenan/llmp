@@ -390,10 +390,16 @@ std::expected<Rows, std::string> StandingRows(std::string_view experiment, std::
 // golden's: the tower's rows move with a pixel's last bit on the largest
 // images, so the input is held fixed), within that truth's own precision
 // spread on each image (its BF16 forward against its F32 one). The fit
-// itself is checked exactly (chat::FitSizeOf, the golden's fitted size),
-// and printed beside: the rows of serving's own decode (stb_image) against
-// the truth (the decoders' spread) and against llama.cpp mtmd's rows
-// (diagnostic: mtmd runs GELU-quick where the checkpoint states GELU-tanh).
+// itself is checked exactly (chat::FitSizeOf, the golden's fitted size).
+// Serving's own decode path (P3a-3c: libjpeg-turbo for a JPEG, as Pillow
+// decodes it) is held to the same bounds: its fitted pixels equal the
+// truth's byte for byte, and its rows are within the truth's spread. A
+// reduced-scale JPEG decode (chat::ImageDecodeOptions) is measured under
+// the same bounds and its verdict printed (pre-registered:
+// prereg-p3a3c-reduced-decode.json; it decides the option's default).
+// Printed beside: serving's rows against llama.cpp mtmd's (diagnostic:
+// mtmd decodes with stb_image and runs GELU-quick where the checkpoint
+// states GELU-tanh).
 // A diagnostic copy of the release tower with GELU-quick is held to
 // transformers with quick_gelu under the same per-image bound.
 std::expected<llmp::chat::RgbImage, std::string> StandingPixels(std::string_view experiment,
@@ -544,6 +550,7 @@ TEST_P(VisionEncoderGpuGemma4, TowerMatchesTransformersRows) {
   };
   auto bounds = load(GetParam().bounds);
   ASSERT_TRUE(bounds.has_value());
+  ASSERT_TRUE(load("prereg-p3a3c-reduced-decode.json").has_value());
   ASSERT_EQ(bounds->root().find("format")->string(), "llmp-p3a3-bounds/2");
   const auto truth = *bounds->root().find(GetParam().truth);
   const auto per_image = *truth.find("images");
@@ -559,7 +566,8 @@ TEST_P(VisionEncoderGpuGemma4, TowerMatchesTransformersRows) {
       {"large.jpg", "large"}};
   // Each image twice: the truth's fitted pixels (the gate's input) and
   // serving's own decode and fit (printed).
-  std::vector<rt::PipelineInput> fed(cases.size()), served(cases.size());
+  std::vector<rt::PipelineInput> fed(cases.size()), served(cases.size()), reduced(cases.size());
+  std::vector<std::uint32_t> denominators(cases.size(), 1);
   std::vector<llmp::chat::FittedSize> sizes, sources;
   const auto input_of = [](const llmp::chat::RgbImage& image) {
     rt::PipelineInput in;
@@ -598,7 +606,27 @@ TEST_P(VisionEncoderGpuGemma4, TowerMatchesTransformersRows) {
     std::printf("%s: serving's fitted bytes differ from the truth's in %llu of %zu (worst %u)\n",
                 cases[i].first.c_str(), static_cast<unsigned long long>(differ), pixels->rgb.size(),
                 unsigned{worst});
+    // Serving decodes as the truth's Pillow does: the same pixels.
+    EXPECT_EQ(differ, 0U) << "serving's decode and fit differ from the truth's pixels";
     served[i] = input_of(*fitted);
+    // The reduced-scale decode, fitted from the source's size.
+    auto plan = llmp::chat::PlanFit(decoded->width, decoded->height, *spec);
+    ASSERT_TRUE(plan.has_value()) << plan.error();
+    const llmp::chat::ImageDecodeOptions options{.least_width = plan->resized.width,
+                                                 .least_height = plan->resized.height};
+    auto small = llmp::chat::DecodeImage(
+        std::span(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()),
+        {.max_bytes = 64ULL << 20U, .max_pixels = 1ULL << 26U, .max_decode_bytes = 4ULL << 30U},
+        options);
+    ASSERT_TRUE(small.has_value()) << small.error();
+    if (small->width != decoded->width) {
+      denominators[i] = decoded->width / small->width;
+      auto refit = llmp::chat::FitImage(*small, *spec, decoded->width, decoded->height);
+      ASSERT_TRUE(refit.has_value()) << refit.error();
+      ASSERT_EQ(refit->width, size->width);
+      ASSERT_EQ(refit->height, size->height);
+      reduced[i] = input_of(*refit);
+    }
   }
 
   server_ = std::make_unique<rt::Server>(config_, roles_, options_, log_.get());
@@ -661,6 +689,18 @@ TEST_P(VisionEncoderGpuGemma4, TowerMatchesTransformersRows) {
         "  serving's decode: vs transformers rel_rms %.6g min_row_cosine %.6f; vs mtmd rel_rms "
         "%.6g min_row_cosine %.6f\n",
         decoders.rel_rms, decoders.min_cosine, with_mtmd.rel_rms, with_mtmd.min_cosine);
+    EXPECT_LE(decoders.rel_rms, bound_rms) << "serving's decode against transformers";
+    EXPECT_GE(decoders.min_cosine, bound_cos) << "serving's decode against transformers";
+    if (denominators[i] != 1) {
+      auto scaled = pipeline->Run(std::span(reduced).subspan(i, 1));
+      ASSERT_TRUE(scaled) << scaled.error();
+      const auto r = Compare((*scaled)[0].values, *theirs);
+      const bool within = r.rel_rms <= bound_rms && r.min_cosine >= bound_cos;
+      std::printf(
+          "  reduced decode 1/%u: vs transformers rel_rms %.6g min_row_cosine %.6f: %s the "
+          "bound\n",
+          denominators[i], r.rel_rms, r.min_cosine, within ? "within" : "OUTSIDE");
+    }
   }
 
   // The diagnostic tower (GELU-quick, llama.cpp's activation) against

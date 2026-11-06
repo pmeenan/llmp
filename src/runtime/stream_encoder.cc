@@ -247,12 +247,13 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
               Quote(identity.id), identity.created, Quote(identity.model)),
           sink);
     } else {
-      Event({},
-            ChunkJson(identity.id, identity.created, identity.model, Delta::kFinish, {},
-                      (stop == StreamStop::kStop || stop == StreamStop::kStopSequence)
-                          ? Finish::kStop
-                          : Finish::kLength),
-            sink);
+      std::string finish = ChunkJson(
+          identity.id, identity.created, identity.model, Delta::kFinish, {},
+          (stop == StreamStop::kStop || stop == StreamStop::kStopSequence) ? Finish::kStop
+                                                                           : Finish::kLength);
+      // The `llmp` object rides the finish chunk (P3a-3c's image fit).
+      AppendLlmp(finish, usage.llmp);
+      Event({}, finish, sink);
     }
     if (include_usage) {
       Event({}, UsageChunkJson(identity.id, identity.created, identity.model, usage), sink);
@@ -265,14 +266,14 @@ StreamEncoder::Status StreamEncoder::End(const StreamIdentity& identity, StreamS
         : (stop == StreamStop::kStopSequence || stop_sequence.has_value()) ? "stop_sequence"
                                                                            : "end_turn";
     const std::string stop_seq_json = stop_sequence.has_value() ? Quote(*stop_sequence) : "null";
-    Event("message_delta",
-          std::format(
-              R"({{"type":"message_delta","delta":{{"stop_reason":{},)"
-              R"("stop_sequence":{}}},"usage":{{"input_tokens":{},"cache_read_input_tokens":{},)"
-              R"("output_tokens":{}}}}})",
-              Quote(reason), stop_seq_json, usage.prompt_tokens - usage.cached_tokens,
-              usage.cached_tokens, usage.completion_tokens),
-          sink);
+    std::string delta = std::format(
+        R"({{"type":"message_delta","delta":{{"stop_reason":{},)"
+        R"("stop_sequence":{}}},"usage":{{"input_tokens":{},"cache_read_input_tokens":{},)"
+        R"("output_tokens":{}}}}})",
+        Quote(reason), stop_seq_json, usage.prompt_tokens - usage.cached_tokens,
+        usage.cached_tokens, usage.completion_tokens);
+    AppendLlmp(delta, usage.llmp);
+    Event("message_delta", delta, sink);
     Event("message_stop", R"({"type":"message_stop"})", sink);
   }
   ended_ = true;

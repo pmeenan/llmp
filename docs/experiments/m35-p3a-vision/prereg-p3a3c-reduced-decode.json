@@ -1,0 +1,10 @@
+{
+ "format": "llmp-p3a3c-reduced-decode/1",
+ "written": "2026-11-06, before any native run of a reduced-scale decode",
+ "question": "Is libjpeg-turbo's DCT-scaled JPEG decode (the smallest of 1/2, 1/4, 1/8 whose sides hold the size the image is resized to), then the same resize, of the reference processor's quality?",
+ "truth": "transformers' Gemma4VisionModel in F32 on its own Pillow-decoded, fitted pixels (the v2 goldens m35-p3a3-gemma4-{26,31}-hf2 and -hf2qat), the same truth as the v2 encoder gate",
+ "measured": "VisionEncoderGpuGemma4.TowerMatchesTransformersRows: the served tower's rows of serving's own decode at a reduced scale, fitted from the source's size, against the truth's rows, for every JPEG case whose fit allows a reduced scale (large.jpg at 1/2; photo.jpg's 624 x 480 fit allows none), on all six towers",
+ "bounds": "the v2 bound of that image and truth (bounds-gemma4-26-v2.json, bounds-gemma4-31-v2.json: the truth's own BF16-against-F32 spread; relative RMS at most max_rel_rms, least row cosine at least min_row_cosine), unchanged",
+ "adoption": "Reduced-scale decode becomes the default for every vision model only if every measured case on every tower is within its bound. Otherwise it stays a per-alias option (image_reduced_decode), off by default, and the full decode is served.",
+ "also": "The full decode through serving (libjpeg-turbo, the server's own pixels, not the golden's) is held to the same v2 bounds on all seven images: that is the encoder gate on the serving decode path."
+}

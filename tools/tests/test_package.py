@@ -183,7 +183,7 @@ class InTreeUnits(unittest.TestCase):
                       # Admitted by D-091, but no lock component or shipped unit records them yet, so no notice
                       # would ship: a CUB-derived file waits for the cccl unit's record.
                       {listed: mixed, "src/a/sort.cu": "Apache-2.0 AND BSD-3-Clause AND BSL-1.0"},
-                      {listed: mixed, "src/a/hash.cc": "Apache-2.0 AND Zlib"},
+                      {listed: mixed, "src/a/hash.cc": "Apache-2.0 AND ISC"},  # not Zlib: libjpeg-turbo records it
                       {listed: mixed, "src/a/gpl.cc": "Apache-2.0 AND GPL-2.0-only"},  # copyleft (D-080)
                       {listed: mixed, "src/a/lgpl.cc": "Apache-2.0 AND LGPL-2.1-only"},
                       {listed: mixed, "src/a/nc.cc": "Apache-2.0 AND CC-BY-NC-4.0"},  # non-commercial

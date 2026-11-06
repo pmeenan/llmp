@@ -204,6 +204,77 @@ std::expected<RgbImage, std::string> ResizeImage(const RgbImage& image, std::uin
   return out;
 }
 
+std::uint64_t DetailMostPixels(const ImageInputSpec& spec, ImageDetail detail) {
+  if (spec.align == 0) return 0;
+  return detail == ImageDetail::kLow ? spec.min_pixels : spec.max_pixels;
+}
+
+ImageInputSpec WithMostPixels(const ImageInputSpec& spec, std::uint64_t most) {
+  if (spec.align == 0 || most == 0) return spec;
+  ImageInputSpec out = spec;
+  if (out.max_pixels == 0 || most < out.max_pixels) out.max_pixels = most;
+  out.max_pixels = std::max(out.max_pixels, out.min_pixels);
+  return out;
+}
+
+std::expected<ContextFit, std::string> FitImagesToRows(const ImageInputSpec& spec,
+                                                       std::span<const FittedSize> sources,
+                                                       std::span<const std::uint64_t> most,
+                                                       std::uint64_t budget,
+                                                       const ImageRowsAt& rows) {
+  if (sources.size() != most.size()) return std::unexpected("each image needs its own limit");
+  if (spec.align == 0)
+    return std::unexpected("a fixed-resolution encoder's images have one size and cannot shrink");
+  // Each image's fitted pixels at its own limit (the scale's unit).
+  std::vector<double> own(sources.size());
+  for (std::size_t i = 0; i < sources.size(); ++i) {
+    auto size = FitSizeOf(sources[i].width, sources[i].height, WithMostPixels(spec, most[i]));
+    if (!size) return std::unexpected(size.error());
+    own[i] = static_cast<double>(std::uint64_t{size->width} * size->height);
+  }
+  const auto at = [&](double s) -> std::expected<ContextFit, std::string> {
+    ContextFit fit{.scale = s};
+    fit.most.resize(sources.size());
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+      fit.most[i] =
+          s >= 1.0 ? most[i]
+                   : std::max<std::uint64_t>(
+                         spec.min_pixels, static_cast<std::uint64_t>(std::floor(s * s * own[i])));
+      if (fit.most[i] == 0) fit.most[i] = 1;
+      auto r = rows(sources[i].width, sources[i].height, fit.most[i]);
+      if (!r) return std::unexpected(r.error());
+      fit.rows += *r;
+    }
+    return fit;
+  };
+  auto whole = at(1.0);
+  if (!whole) return whole;
+  if (whole->rows <= budget) return whole;
+  auto least = at(0.0);
+  if (!least) return least;
+  if (least->rows > budget)
+    return std::unexpected(std::format(
+        "the images take {} rows at their encoder's least size, more than the {} the context "
+        "has left",
+        least->rows, budget));
+  // The largest scale that fits (rows grow with it): bisected to well
+  // below a pixel.
+  double lo = 0.0, hi = 1.0;
+  ContextFit best = *least;
+  for (int i = 0; i < 40; ++i) {
+    const double mid = (lo + hi) / 2.0;
+    auto fit = at(mid);
+    if (!fit) return fit;
+    if (fit->rows <= budget) {
+      lo = mid;
+      best = std::move(*fit);
+    } else {
+      hi = mid;
+    }
+  }
+  return best;
+}
+
 std::expected<FittedSize, std::string> FitSizeOf(std::uint32_t width, std::uint32_t height,
                                                  const ImageInputSpec& spec) {
   if (width == 0 || height == 0) return std::unexpected("an empty image cannot be resized");
@@ -259,44 +330,65 @@ std::expected<FittedSize, std::string> FitSizeOf(std::uint32_t width, std::uint3
                     .height = static_cast<std::uint32_t>(h_bar)};
 }
 
-std::expected<RgbImage, std::string> FitImage(const RgbImage& image, const ImageInputSpec& fit) {
-  auto size = FitSizeOf(image.width, image.height, fit);
+std::expected<FitPlan, std::string> PlanFit(std::uint32_t width, std::uint32_t height,
+                                            const ImageInputSpec& spec) {
+  auto size = FitSizeOf(width, height, spec);
   if (!size) return std::unexpected(size.error());
-  ImageInputSpec spec = fit;
-  spec.width = size->width;
-  spec.height = size->height;
-  if (image.width == spec.width && image.height == spec.height) return image;
-  if (spec.pad == ResizePad::kNone) return ResizeImage(image, spec.width, spec.height, spec.filter);
-  if (image.width == 0 || image.height == 0)
-    return std::unexpected("an empty image cannot be resized");
+  FitPlan plan{.fitted = *size, .resized = *size};
+  if ((width == size->width && height == size->height) || spec.pad == ResizePad::kNone) return plan;
   // The reference's float arithmetic: an int side times a float scale.
-  const float scale_w = static_cast<float>(spec.width) / static_cast<float>(image.width);
-  const float scale_h = static_cast<float>(spec.height) / static_cast<float>(image.height);
+  const float scale_w = static_cast<float>(size->width) / static_cast<float>(width);
+  const float scale_h = static_cast<float>(size->height) / static_cast<float>(height);
   const float scale = std::min(scale_w, scale_h);
-  const float sw = static_cast<float>(image.width) * scale;
-  const float sh = static_cast<float>(image.height) * scale;
+  const float sw = static_cast<float>(width) * scale;
+  const float sh = static_cast<float>(height) * scale;
   const bool nearest = spec.pad == ResizePad::kNearest;
-  const int target_w = static_cast<int>(spec.width), target_h = static_cast<int>(spec.height);
+  const int target_w = static_cast<int>(size->width), target_h = static_cast<int>(size->height);
   const int new_w = std::min(static_cast<int>(nearest ? std::round(sw) : std::ceil(sw)), target_w);
   const int new_h = std::min(static_cast<int>(nearest ? std::round(sh) : std::ceil(sh)), target_h);
   if (new_w <= 0 || new_h <= 0) return std::unexpected("the image scales to nothing");
-  auto resized = ResizeImage(image, static_cast<std::uint32_t>(new_w),
-                             static_cast<std::uint32_t>(new_h), spec.filter);
+  plan.resized = {.width = static_cast<std::uint32_t>(new_w),
+                  .height = static_cast<std::uint32_t>(new_h)};
+  plan.x = static_cast<std::uint32_t>(
+      nearest ? static_cast<int>(std::round(static_cast<float>(target_w - new_w) / 2.0F))
+              : (target_w - new_w) / 2);
+  plan.y = static_cast<std::uint32_t>(
+      nearest ? static_cast<int>(std::round(static_cast<float>(target_h - new_h) / 2.0F))
+              : (target_h - new_h) / 2);
+  return plan;
+}
+
+std::expected<RgbImage, std::string> FitImage(const RgbImage& image, const ImageInputSpec& spec,
+                                              std::uint32_t source_width,
+                                              std::uint32_t source_height) {
+  if (image.width == 0 || image.height == 0)
+    return std::unexpected("an empty image cannot be resized");
+  const bool reduced = source_width != 0 || source_height != 0;
+  auto plan =
+      PlanFit(reduced ? source_width : image.width, reduced ? source_height : image.height, spec);
+  if (!plan) return std::unexpected(plan.error());
+  const auto& fitted = plan->fitted;
+  const auto& resized_size = plan->resized;
+  // Resized straight to the geometry when it fills it (unchanged when the
+  // image already is that size); otherwise resized and padded, even when
+  // the image (a reduced decode) happens to have the geometry's size.
+  if (resized_size.width == fitted.width && resized_size.height == fitted.height)
+    return ResizeImage(image, fitted.width, fitted.height, spec.filter);
+  auto resized = ResizeImage(image, resized_size.width, resized_size.height, spec.filter);
   if (!resized) return resized;
-  RgbImage out{.width = spec.width, .height = spec.height};
-  out.rgb.resize(std::size_t{spec.width} * spec.height * 3);
+  RgbImage out{.width = fitted.width, .height = fitted.height};
+  out.rgb.resize(std::size_t{fitted.width} * fitted.height * 3);
   for (std::size_t i = 0; i < out.rgb.size(); i += 3)
     std::copy_n(spec.pad_color.data(), 3, out.rgb.data() + i);
-  const int ox = nearest ? static_cast<int>(std::round(static_cast<float>(target_w - new_w) / 2.0F))
-                         : (target_w - new_w) / 2;
-  const int oy = nearest ? static_cast<int>(std::round(static_cast<float>(target_h - new_h) / 2.0F))
-                         : (target_h - new_h) / 2;
-  for (int y = 0; y < new_h; ++y) {
-    for (int x = 0; x < new_w; ++x) {
-      const int dx = x + ox, dy = y + oy;
-      if (dx < 0 || dy < 0 || dx >= target_w || dy >= target_h) continue;
-      const std::uint8_t* from = resized->rgb.data() + (((Z(y) * Z(new_w)) + Z(x)) * 3);
-      std::uint8_t* to = out.rgb.data() + (((Z(dy) * Z(target_w)) + Z(dx)) * 3);
+  for (std::uint32_t y = 0; y < resized_size.height; ++y) {
+    const std::uint32_t dy = y + plan->y;
+    if (dy >= fitted.height) continue;
+    for (std::uint32_t x = 0; x < resized_size.width; ++x) {
+      const std::uint32_t dx = x + plan->x;
+      if (dx >= fitted.width) continue;
+      const std::uint8_t* from =
+          resized->rgb.data() + (((std::size_t{y} * resized_size.width) + x) * 3);
+      std::uint8_t* to = out.rgb.data() + (((std::size_t{dy} * fitted.width) + dx) * 3);
       std::copy_n(from, 3, to);
     }
   }

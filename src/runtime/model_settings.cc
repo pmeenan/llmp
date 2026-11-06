@@ -1041,6 +1041,9 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   s.wave_lanes = Pick<bool>(entry.Bool("wave_lanes"), basis("wave_lanes"), {}, {}, {}, {},
                             recipe.default_wave_lanes,
                             "enabled when admitted backend lanes and workspace permit");
+  s.image_reduced_decode =
+      Pick<bool>(entry.Bool("image_reduced_decode"), basis("image_reduced_decode"), {}, {}, {}, {},
+                 false, "off: lossy against the reference processor's full decode (P3a-3c's gate)");
   s.wave_read_align =
       Pick<std::uint32_t>(U32(entry.Integer("wave_read_align")), basis("wave_read_align"), {}, {},
                           {}, {}, recipe.default_wave_read_align, "the plans' reuse across depths");
@@ -1190,6 +1193,8 @@ std::vector<ModelSettings::Line> ModelSettings::Lines() const {
       add(k, history_rows);
     } else if (k == "wave_lanes") {
       add(k, wave_lanes);
+    } else if (k == "image_reduced_decode") {
+      add(k, image_reduced_decode);
     } else if (k == "wave_read_align") {
       add(k, wave_read_align);
     } else if (k == "wave_read_buckets") {

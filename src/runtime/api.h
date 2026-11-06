@@ -226,11 +226,13 @@ struct Usage {
   std::uint32_t prompt_tokens = 0;
   std::uint32_t completion_tokens = 0;
   std::uint32_t cached_tokens = 0;  // the prompt's tokens the conversation state already held
+  // The response's `llmp` object's members, JSON (D-062's one top-level
+  // extension object; P3a-3c's "images": each image's fit). Empty: none.
+  std::string llmp{};
 };
 
 // ---------------------------------------------------------------- Jev / SystemOne decision API
 // (D-101)
-
 
 enum class SystemOneQuestionType : std::uint8_t { kNoul, kChoice, kScore };
 
@@ -662,6 +664,9 @@ struct LiteralResult {
 
 // {"error":{...}}
 std::string ErrorJson(const Error& error);
+// `json` (one object) with the `llmp` extension object of `members` added
+// as its last key; unchanged when `members` is empty.
+void AppendLlmp(std::string& json, std::string_view members);
 // A single reserved serialization buffer, including JSON escaping and fixed
 // numeric/envelope fields. No quoted payload or tool-list copies are built.
 std::optional<std::size_t> CompletionJsonBytes(std::string_view id, std::string_view model,

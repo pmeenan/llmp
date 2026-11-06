@@ -56,6 +56,7 @@
 #include "engine/paged_node.h"
 #include "engine/staged_execution.h"
 #include "runtime/engine_pipeline.h"
+#include "runtime/fit_memo.h"
 #include "runtime/serving.h"
 #include "spec/spec.h"
 
@@ -84,6 +85,9 @@ struct VisionContract {
   std::shared_ptr<const spec::ModelSpec> stage{};
   // The encoder's identity: its artifact, its input contract, its output.
   base::Sha256Digest identity{};
+  // A JPEG may decode at a reduced DCT scale (the model's
+  // image_reduced_decode; chat::ImageDecodeOptions): lossy, off by default.
+  bool reduced_decode = false;
 };
 
 // The input contract, wrap texts and identity of `stage` (an encoder
@@ -101,10 +105,18 @@ std::expected<VisionContract, std::string> VisionContractOf(const spec::Stage& s
 components::SpatialShape EncoderInputShape(const VisionContract& contract, std::uint32_t width,
                                            std::uint32_t height);
 // The rows an image of source size `width` x `height` takes: its fitted
-// size's encoder output (width x height of it). The fixed geometry's rows
-// for every image.
+// size's encoder output (width x height of it), fitted to at most `most`
+// pixels when given (its detail or the context's scale, P3a-3c;
+// chat::WithMostPixels). The fixed geometry's rows for every image.
 std::expected<std::uint32_t, std::string> EncoderRowsOf(const VisionContract& contract,
-                                                        std::uint32_t width, std::uint32_t height);
+                                                        std::uint32_t width, std::uint32_t height,
+                                                        std::uint64_t most = 0);
+
+// The decode an image of source size `width` x `height` takes under
+// `contract`, fitted to at most `most` pixels: full scale, or with
+// reduced_decode the least size its fit resizes to (chat::PlanFit).
+chat::ImageDecodeOptions DecodeOptionsOf(const VisionContract& contract, std::uint32_t width,
+                                         std::uint32_t height, std::uint64_t most = 0);
 
 // One image of a request, fitted on the host.
 struct VisionImage {
@@ -116,9 +128,13 @@ struct VisionImage {
 };
 
 // The media digest of an image's encoded `bytes` under `contract`
-// (bidirectional rows: the image's rows see one another).
+// (bidirectional rows: the image's rows see one another), fitted to
+// `fitted` (P3a-3c: its fitted size, which with the bytes, the encoder and
+// whether a JPEG decodes reduced determines its pixels exactly; never the
+// pixel limit it came from, which a context's fit moves without changing
+// the size).
 base::Sha256Digest MediaDigest(const VisionContract& contract, std::span<const std::uint8_t> bytes,
-                               bool bidirectional);
+                               bool bidirectional, chat::FittedSize fitted);
 
 // The encoder half's build, made after the LLM's Setup on the node: its
 // typed executor's parts and the batch geometry functions over them, the
@@ -174,12 +190,20 @@ class VisionLlm final : public Llm {
 
   // Set up: the encoder's contract.
   const VisionContract& vision() const { return contract_; }
-  // An image's encoded bytes decoded within `bounds`, fitted and keyed.
-  std::expected<VisionImage, std::string> Fit(std::span<const std::uint8_t> bytes,
-                                              const chat::ImageDecodeBounds& bounds) const;
+  // An image's encoded bytes decoded within `bounds`, fitted (to at most
+  // `most` pixels when given: its detail or the context's scale) and keyed.
+  // `cancelled`, when given, is polled during a JPEG's decode
+  // (chat::ImageDecodeOptions::cancelled).
+  std::expected<VisionImage, std::string> Fit(
+      std::span<const std::uint8_t> bytes, const chat::ImageDecodeBounds& bounds,
+      std::uint64_t most = 0, const std::function<bool()>* cancelled = nullptr) const;
+  // Its fit memo (fit_memo.h): shared with a completion that remembers its
+  // images' fits once its reply is known.
+  const std::shared_ptr<FitMemo>& fit_memo() const { return fit_memo_; }
   // An image's rows (the contract's for a fixed geometry; its own fitted
-  // size's for a dynamic one).
-  std::expected<std::uint32_t, std::string> RowsOf(std::uint32_t width, std::uint32_t height) const;
+  // size's for a dynamic one, at most `most` pixels when given).
+  std::expected<std::uint32_t, std::string> RowsOf(std::uint32_t width, std::uint32_t height,
+                                                   std::uint64_t most = 0) const;
   // The images one encoder invocation takes: one (encode_capacity, .cc).
   std::size_t encode_capacity() const;
   // Each image's rows, F32 [rows, width] row-major, in order, one invocation
@@ -217,6 +241,8 @@ class VisionLlm final : public Llm {
   Status RefreshTypedClosure();
   engine::PagedNode& node_;
   int index_;
+  bool reduced_decode_ = false;  // its image_reduced_decode setting
+  std::shared_ptr<FitMemo> fit_memo_ = std::make_shared<FitMemo>();
   VisionEncoderBuild build_;
   // Where Setup writes the encoder's rows an image and spans' layers before
   // the LLM's build reads them (its ComponentBuildOptions::media_rows,

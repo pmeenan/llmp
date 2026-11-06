@@ -3736,8 +3736,8 @@ configured spatial component, `import/image_pipeline.cc`
   (`components/vision_blocks.cc`): its parameters are the reference
   processor's geometry and resize (filter, aspect-preserving pad and pad
   color) and the channel mean and std. The host decodes and fits the image
-  (`chat/image_decode.h`: stb_image, every bound checked on the header
-  first; `chat/image_preprocess.h`: llama.cpp mtmd's Pillow-compatible
+  (`chat/image_decode.h`: a PNG by stb_image, a JPEG by libjpeg-turbo with
+  Pillow's settings (P3a-3c), every bound checked on the header first; `chat/image_preprocess.h`: llama.cpp mtmd's Pillow-compatible
   resampling), hands the stage F32 rows `[1, width * height, 3]` of byte /
   255, and the component reshapes them to planes and normalizes on the
   device. `runtime::VisionInputOf` reads the contract from the stored spec.

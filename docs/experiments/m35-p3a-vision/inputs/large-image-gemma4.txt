@@ -1,0 +1,5 @@
+<|turn>user
+<__media__>
+What is in this picture?<turn|>
+<|turn>model
+A red circle and a blue square sit on a soft, blurry rainbow background of red, green, yellow, purple and blue patches.<turn|>

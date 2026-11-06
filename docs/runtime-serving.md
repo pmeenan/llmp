@@ -254,17 +254,112 @@ renders: each costs exactly its rows (counted as prompt tokens: a fixed
 geometry's every image the encoder's rows, a dynamic geometry's its own
 fitted size's, Gemma 4's 70 to 1,120), and its pixels are bounded only by
 the request memory its decode needs. Each renders as the encoder's wrap
-tokens around its rows, is decoded and fitted to the encoder's
+tokens around its rows, is decoded (a PNG by stb_image, a JPEG by
+libjpeg-turbo with Pillow's settings, so serving's pixels are the
+reference processor's byte for byte) and fitted to the encoder's
 `image.input` geometry (a dynamic one: llama.cpp mtmd's fitted size of the
-image, an extreme aspect ratio's long side cut to the cells max_pixels
-leaves, as transformers' Gemma4ImageProcessor cuts it) and encoded (one invocation an image, beneath a running cohort's
+image, its aspect ratio kept, an extreme aspect ratio's long side cut to
+the cells max_pixels leaves, as transformers' Gemma4ImageProcessor cuts it;
+a fixed one: the reference's own resize and pad, Gemma 3's 896² with its
+aspect kept on black) and encoded (one invocation an image, beneath a running cohort's
 lease with its peers' state kept leased; an image whose size the installed
 graphs are not ends the cohort's lease at its completed unit, installs
 them and the cohort is leased again; graphs refused for room are reclaimed
 for, by what the install fell short at the step that refused, and tried
 again while relief makes that room, else answered 503) before its first prompt unit, and
 injected; its rows see one another on the LLM layers the encoder names
-(Gemma 4: the sliding-window layers only). A media prompt's chunk
+(Gemma 4: the sliding-window layers only).
+
+*Server-side fitting (P3a-3c).* An image is never refused for its size
+alone. OpenAI's `image_url.detail` chooses a dynamic geometry's limit:
+`low` fits to the processor's least budget (`image.input`'s `min_pixels`:
+Gemma 4's 70 cells, transformers' least `max_soft_tokens` and mtmd's
+minimum), `auto` (the default) and `high` to its most (`max_pixels`:
+1,120 cells, both references' most); any other value is a 400. A fixed
+geometry has one size and ignores it; Anthropic's image block has no such
+field. When a dynamic geometry's images leave the completion no room (the
+rendered prompt plus `max_tokens`, or one token when it is absent, past the
+usable context), they are scaled down together by one linear factor, each
+fitted to at most max(`min_pixels`, factor² × its own fitted pixels) with
+its aspect kept, the largest factor that fits, and the prompt renders
+again; only when even each image's least size does not fit is the request
+refused (400 `context_length_exceeded`). A fixed geometry cannot shrink and
+is refused for context as before.
+
+*Images fitted to the context keep their fit across a conversation.* An
+image's fitted size is fixed by the turn that sent it, once that turn is
+answered: the model's fit memo (`runtime::FitMemo`, fit_memo.h) keeps the
+limit it was fitted to, keyed by `chat::FitMemoKey` of the conversation's
+digest through that turn (every message and part in order, each media part
+by its bytes' digest and its `detail`), the digest of the assistant
+reply that followed it (`chat::ReplyDigest`: its text and its tool calls'
+names and arguments, in one form whichever API carried them, the arguments
+canonicalized so a client that re-serializes them still matches: keys
+sorted, numbers by value as JavaScript writes them, so `1` and `1.0` are
+one; its reasoning and tool-call IDs, which clients may drop, are not part
+of it), and the image's own identity (its position among the
+conversation's media parts and its bytes' digest), so each image of a turn
+has its own entry. The route
+remembers the turn's new images' fits when it hands the client the reply
+(`api::Completion::remember_fits`), so only that conversation's later
+turns, which replay that reply, find the entry: two conversations that
+share a prefix and then diverge (different questions, `max_tokens` or
+replies) never share or overwrite each other's fit. Until the reply is
+delivered nothing is remembered: a retry or regenerate of the turn, its
+images still the latest turn's, is fitted as new, and its own reply is its
+own branch. The context's fit shrinks only the images new in this request:
+those in its latest turn (the messages no assistant reply follows yet) and
+any earlier image the memo does not hold (a first request carrying a whole
+history, a reply replayed in another form, or one past the retention; such
+an image is remembered under its key as it stands when the reply is
+delivered; two requests in flight at once that continue the same history
+and both miss it share that key, so the later-delivered one's fit is kept
+and the other branch's next turn takes it, its image's size and kept state
+then changing from that image on). An image an earlier turn fitted keeps that size, its rows and
+its media key, so the conversation's state stays reusable (D-019, D-031)
+and the model sees the image it answered about. When the conversation no
+longer fits with those images as they are, the request overflows as any
+other prompt does (400 `context_length_exceeded`); old images are never
+shrunk again. An entry is a key and a limit, charged to the node's request
+memory (`FitMemo::kEntryBytes`, 88 bytes) while it is held, so the
+memo counts in the host memory the reclaim order works within; it is not
+itself reclaimed. An entry unused for `[memory] retention_hours` (the
+state it keeps reusable) is dropped, and nothing else limits it (D-102). It
+lives in the running model: after a restart an old image is new again
+(fitted afresh; its turn's kept state then reuses only up to it if its size
+changes). Two regenerations of a turn whose replies are identical share a
+key; the later one's fit is kept.
+
+Each image's fit is reported in the response's `llmp` object
+(`"llmp":{"images":[{"source":[w,h],"fitted":[w,h],"rows":n,"detail":
+"auto","scale":s,"kept":false}]}`, `source` as shown (its EXIF orientation
+applied) and `kept` true when an earlier turn's fit was kept; the last key
+of a chat completion, an Anthropic message, a streamed chat completion's
+finish chunk and Anthropic's `message_delta`;
+docs/client-api-baseline.md). The decoder and the fitted size are part of
+an image's media key (`chat::kImagePixelsIdentity`, `MediaDigest`: the
+fitted width and height, not the limit that produced them, which a
+context's fit moves without changing the size), so state kept under
+another fit never aliases.
+
+*Decoding (P3a-3c).* A JPEG decodes through libjpeg-turbo's libjpeg API
+with Pillow's settings and is turned upright by its EXIF orientation
+(transformers' `load_image`: `ImageOps.exif_transpose`, then
+`convert("RGB")`), so its pixels equal the reference's byte for byte
+(chat/image_decode.h). Only the frame and the first scan's header are
+read before the decode (bytes between segments skipped, as libjpeg and
+Pillow skip them); the scans are libjpeg's to read, so what it recovers
+from with a warning (garbled or missing entropy data, an APP segment
+inside a scan, a progressive scan repeated, extraneous bytes before a
+marker) decodes as Pillow decodes it, and what it cannot decode, or a
+stream that ends early, is refused as Pillow refuses it. Arithmetic-coded,
+lossless and hierarchical frames and samples of other than 8 bits are
+refused on the frame. The decode polls the request's cancellation (and the
+hang ladder's pulse) between rows of blocks in every scan. Its CPU is
+linear in the stream's scans times the frame's blocks (each scan visits its
+blocks once, about 10 ns a block visit on x86-64 without SIMD, measured by
+the P3a-3c review); no time, scan or count cap applies (D-102). A media
+prompt's chunk
 is raised to hold an image's rows whole; other chunks keep
 `prefill_chunk`. A follow-up turn reuses the turn that showed the image
 (the history keys an image's rows by its digest). Audio and video parts
@@ -370,6 +465,7 @@ artifacts (no process lock, no device), so it runs beside the service.
 | `shared_wave_depth` | stored MTP drafter | positive, below `UINT32_MAX` | known Qwen fallback 2: drafts per request in a multi-request wave; clamped to `draft_rows`, with actual execution/state bounds checked at setup |
 | `draft_wave_max` | Qwen3.8 | requests, 1 to 16 | fallback 2: past it each request drafts alone |
 | `wave_lanes` | LLM | boolean | fallback true: requests concurrent owner lanes when the admitted source and compiled backend support them; their workspace is paid separately |
+| `image_reduced_decode` | LLM with an `encoder` | boolean | fallback false: decodes a JPEG at libjpeg-turbo's reduced DCT scale (1/2, 1/4 or 1/8, the smallest whose sides hold the size the image is resized to) instead of full scale; lossy against the reference processor's full decode, so off by default (P3a-3c's quality gate); other models ignore it |
 | `wave_read_align` | LLM | a power of two, 256 to 65,536 | fallback 2,048: the cells a wave reads, rounded up (coarser keeps plans replayable; GGUF equivalence is qualified at the same alignment) |
 | `wave_read_buckets` | LLM | 0 to 1,024 | fallback 0: every alignment is a read class. B > 0 rounds a step's reads geometrically (`execution::ReadCellsFor`): steps of the alignment through 2B of them, then B classes per doubling, so a 262K context has 36 read classes (decode plans and graphs) at B = 4 and alignment 256 instead of 1,024 (24 instead of 128 at 2,048), each read less than an alignment or a B-th of its end past it. Off by default: one-query decode attention (every flash-attention launcher at the pin) reads a class's masked cells in full, and the state is backed through them |
 | `image_size` | composition | pixels, 64 to 2,048, a multiple of 32 | fallback 1,024 (its latents file must match) |

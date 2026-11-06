@@ -17,10 +17,13 @@
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <functional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "chat/chat.h"
 #include "chat/image_decode.h"
 
 namespace llmp::chat {
@@ -62,14 +65,62 @@ struct FittedSize {
 std::expected<FittedSize, std::string> FitSizeOf(std::uint32_t width, std::uint32_t height,
                                                  const ImageInputSpec& spec);
 
+// The most pixels an image asking for `detail` is fitted to (P3a-3c;
+// OpenAI image_url.detail): a dynamic geometry's max_pixels for auto and
+// high, its min_pixels for low (the processor's least budget: Gemma 4's
+// 70 cells, transformers' least max_soft_tokens and mtmd's minimum); 0 (no
+// limit of its own) for a fixed geometry, which has one size.
+std::uint64_t DetailMostPixels(const ImageInputSpec& spec, ImageDetail detail);
+
+// `spec` with its max_pixels lowered to `most` (an image's own limit:
+// its detail, or the remaining context's scale), never below min_pixels
+// and never above its own; unchanged for a fixed geometry or `most` 0.
+ImageInputSpec WithMostPixels(const ImageInputSpec& spec, std::uint64_t most);
+
+// Images fitted to the rows left in a context (P3a-3c): one linear scale
+// s in [0, 1] for every image of a request, each then fitted to at most
+// max(min_pixels, s^2 x its own fitted pixels) (its aspect kept, FitSizeOf),
+// the largest s whose rows sum to at most `budget`. `sources` are the
+// images' sizes, `most` each one's own limit (its detail; 0: the spec's)
+// and `rows` an image's rows at a limit (the encoder's: EncoderRowsOf).
+// Refused when even each image's minimum does not fit, or for a fixed
+// geometry (one size: it cannot shrink).
+struct ContextFit {
+  double scale = 1.0;
+  std::vector<std::uint64_t> most{};  // each image's limit at `scale`
+  std::uint64_t rows = 0;             // their rows at it
+};
+using ImageRowsAt = std::function<std::expected<std::uint32_t, std::string>(
+    std::uint32_t width, std::uint32_t height, std::uint64_t most)>;
+std::expected<ContextFit, std::string> FitImagesToRows(const ImageInputSpec& spec,
+                                                       std::span<const FittedSize> sources,
+                                                       std::span<const std::uint64_t> most,
+                                                       std::uint64_t budget,
+                                                       const ImageRowsAt& rows);
+
 // `image` resized to (width, height) by `filter`, unchanged when it already
 // is that size. Refused for an empty image or a target past 65536 a side.
 std::expected<RgbImage, std::string> ResizeImage(const RgbImage& image, std::uint32_t width,
                                                  std::uint32_t height, ResizeFilter filter);
 
-// The reference's resize to `spec`'s geometry (FitSizeOf), padding as it
-// says.
-std::expected<RgbImage, std::string> FitImage(const RgbImage& image, const ImageInputSpec& spec);
+// How an image of `width` x `height` is fitted: its fitted geometry
+// (FitSizeOf), the size it is resized to within it (the whole geometry,
+// or for a padded spec its aspect kept, the reference's float arithmetic)
+// and where that sits on the pad.
+struct FitPlan {
+  FittedSize fitted{}, resized{};
+  std::uint32_t x = 0, y = 0;
+};
+std::expected<FitPlan, std::string> PlanFit(std::uint32_t width, std::uint32_t height,
+                                            const ImageInputSpec& spec);
+
+// The reference's resize to `spec`'s geometry (PlanFit), padding as it
+// says. An image decoded at a reduced scale (chat/image_decode.h) states
+// its source's size: its fit is the source's, the reduced pixels resized
+// to it.
+std::expected<RgbImage, std::string> FitImage(const RgbImage& image, const ImageInputSpec& spec,
+                                              std::uint32_t source_width = 0,
+                                              std::uint32_t source_height = 0);
 
 // F32 planes [width, height, 3] (x fastest, then y, then R, G, B) of each
 // byte / 255.

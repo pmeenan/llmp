@@ -1,0 +1,165 @@
+{
+ "checkpoints": [],
+ "command": "tools/reference/vision_preprocess_golden.sh decode OUT",
+ "date": "2026-11-06T20:27:18Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/vision_preprocess_golden.py",
+ "host": "spark-56f5",
+ "image": "llmp-hf-reference:20261103@sha256:0b06d0aea8ce6b6e05d62c34bf6c2e501cba541faa0952d522b75909fa8dc56b",
+ "inputs": {
+  "appscan.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/appscan.jpg",
+   "sha256": "1cff8e359b17f7af821f0fbfc60e567af53e713bcd67590efc055d8d7021a8f3"
+  },
+  "appscanp.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/appscanp.jpg",
+   "sha256": "85df52780e839210854526c2f417619dc357dbf70d8f3a244b845181b3274d8e"
+  },
+  "badmarker.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/badmarker.jpg",
+   "sha256": "7e353e8dbc56ef711acaf866e1071af4fbb04abf7f24f1d821b2726c8d4b065d"
+  },
+  "cmyk.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/cmyk.jpg",
+   "sha256": "9ec5c83055f5b46d7106b180810348a413fb3e447e718381d29f108d5811b551"
+  },
+  "dupscan.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/dupscan.jpg",
+   "sha256": "103794b4d92bec41b4ab3b40ab6de20c16864f3895150967eae7849a52a4d1c8"
+  },
+  "emptyscans.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/emptyscans.jpg",
+   "sha256": "ea8e233b38330d17b3d0cd911844a10e494c907a30430725f7ad9169eb46b7de"
+  },
+  "exif17.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/exif17.jpg",
+   "sha256": "3542e3638e64340430cf29014b430a2a1236e7210051cd0a0e29700ebc4a0be4"
+  },
+  "exif18.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/exif18.jpg",
+   "sha256": "78131d754b69a4205e85f56ec9ac602e68eddc38caa14eb2c331430fba1d6e51"
+  },
+  "exifbyte.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/exifbyte.jpg",
+   "sha256": "24bd1f27f06557448190a8cac5d3767758014695a89e58afbbe14f4ae14c54eb"
+  },
+  "exifempty.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/exifempty.jpg",
+   "sha256": "27351465b813bd1967c4702f9fba6e22aa1c4558c9cf1214ed67d28c59487dc1"
+  },
+  "extraneous.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/extraneous.jpg",
+   "sha256": "678d4a3fea46eb5c5398cfc3ea9f316786733f923c5989cb9c61eed8536817b2"
+  },
+  "gray.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/gray.jpg",
+   "sha256": "6745578c1426dea97b1b6b3cea012d7d5b3c9f01bb58dc4e0ff96548d3837424"
+  },
+  "huffover.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/huffover.jpg",
+   "sha256": "39adabbb8998b0ab2f204a1a603983bc3cc1701525e6a6fd9b558d61cf01bf3c"
+  },
+  "junkhdr.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/junkhdr.jpg",
+   "sha256": "33e3b3027bf2a08272d32fa67e356711e08ed92907cfccdf6dfd5e037940c820"
+  },
+  "large.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/large.jpg",
+   "sha256": "467dcc7685448d67e9013036984900ac81e122c2029bd98a83f56dde519bc5b6"
+  },
+  "noeoi.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/noeoi.jpg",
+   "sha256": "2c9e2a49d717fc326482059f4cd7d235b1179d25d09b1544bf346df00f93a64c"
+  },
+  "odd.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/odd.jpg",
+   "sha256": "9b77e0d7d9ba9c5b982040db691118d92a0fc9a1dab2c0ff48f9261b8fac87f8"
+  },
+  "orient2.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/orient2.jpg",
+   "sha256": "e3253993a75099bfd1353323aaf9f3c05786cdd85cc4bf9593838d858c8b53cf"
+  },
+  "orient3.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/orient3.jpg",
+   "sha256": "52d981b78be4c1b76372ad3fe0b13a826322a8e2715923521bd894141281a133"
+  },
+  "orient4.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/orient4.jpg",
+   "sha256": "5e347be9a25a0af9d3a6c71cb610c290b1ce07e942833f03f798dee0f2970a4a"
+  },
+  "orient5.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/orient5.jpg",
+   "sha256": "30bbb3e37c6c2c4f5e650b4c864aaa0732ea501adfd0579e2f606c8b479cb396"
+  },
+  "orient6.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/orient6.jpg",
+   "sha256": "2520b6638fd3bcc4c917300746b87523e796075862e72c001036e20bbf7d2310"
+  },
+  "orient6be.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/orient6be.jpg",
+   "sha256": "025f697400c7f4ae16510747912d3417648b9acd518e3c2ce983c0359bdd91e2"
+  },
+  "orient7.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/orient7.jpg",
+   "sha256": "a011c9c48d496bded053c51bab18e010a0d85cf51ad30768c2eb01309821f427"
+  },
+  "orient8.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/orient8.jpg",
+   "sha256": "b930eb10c59b9ce36f87e5ae5343e677dcea57176623169e18c92bcb605fc816"
+  },
+  "orient8.png": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/orient8.png",
+   "sha256": "13241d855529a0a421729e7a555b955631baaf93c6f10e4bae099a19b9f57950"
+  },
+  "phone6.jpg": {
+   "derived": {
+    "from": "large.jpg",
+    "insert_after_soi": "ffe1004c4578696600004d4d002a000000080003010f00020000000500000032011000020000000c00000038011200030000000100060000000000006c6c6d70000070686f6e652d7374796c6500"
+   },
+   "sha256": "dc9c60b5693b3f35ce0b450c6d0cb2b9502f8b98e1d80f43590e482bfe66d9c5"
+  },
+  "photo.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/photo.jpg",
+   "sha256": "fef52b16f027e9b533b58ce3badc94e806b63ded519db095444c12b8ae1d1e34"
+  },
+  "progressive.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/progressive.jpg",
+   "sha256": "661431029e06beefae42a043feb3118623cca6f7759d4c8a2f736bab86325c63"
+  },
+  "restart.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/restart.jpg",
+   "sha256": "04b989a406a5bb163a4755a8ff8e622e038830d2895039561ffe4c85ac41746d"
+  },
+  "s422.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/s422.jpg",
+   "sha256": "fed404e4c81115d9e62e9e18a965ca55d49b8796f30884a69e26a5e3c2f88864"
+  },
+  "s444.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/s444.jpg",
+   "sha256": "af9f0ccfcc4c41e48a1c259078712695d5d1021c9afc6abbd0164f9fdb1d29cd"
+  },
+  "truncated.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/truncated.jpg",
+   "sha256": "210af126c91b6938637b72934f2b2b4b34922522b158b2f11fe0bc88008ce436"
+  },
+  "twicescan.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/twicescan.jpg",
+   "sha256": "deb8e588dea75b5342a68d1fecafb0b8cfdd4445946a301fe766947050d78cdd"
+  },
+  "xmp8.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/xmp8.jpg",
+   "sha256": "507fa13644a9e4718ab0ce6904d8768621408ef29698c5f6d69914763f41266e"
+  },
+  "ycck.jpg": {
+   "path": "docs/experiments/m35-p3a-vision/inputs/ycck.jpg",
+   "sha256": "95a6f77448e5120418f36a4b94cd0714d5e2938bf1e45b4365672355c4265e31"
+  }
+ },
+ "outputs": {
+  "jpeg_decode.json": {
+   "bytes": 33046,
+   "sha256": "cf2ec141655084606b5a195822cc56d89854eaf6ab90ed703aff065df5e913c4"
+  }
+ },
+ "source_pin": "Pillow 12.3.0 with libjpeg-turbo 3.1.4.1 (Image.open, draft, ImageOps.exif_transpose, convert('RGB'), resize: transformers' load_image); llama.cpp v0.6.0 d8123504 tools/mtmd/mtmd-image.cpp calc_size_preserved_ratio, ported in numpy float32"
+}

@@ -57,6 +57,7 @@
 #ifndef LLMP_CHAT_CHAT_H_
 #define LLMP_CHAT_CHAT_H_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -117,10 +118,18 @@ struct ToolResultPart {
   bool is_error = false;
   std::string name = {};  // legacy function-result evidence, not a synthetic ID
 };
+// OpenAI's image_url.detail (P3a-3c): the fit an image asks for. A
+// dynamic-resolution encoder fits `low` to its processor's least budget
+// (image.input's min_pixels) and `auto` and `high` to its most
+// (max_pixels); a fixed-resolution encoder has one size and ignores it.
+// Anthropic's image block has no such field (kAuto).
+enum class ImageDetail : std::uint8_t { kAuto, kLow, kHigh };
+
 struct ImagePart {
   std::string media_type;
   std::string source;
   std::uint32_t estimated_tokens = 0;
+  ImageDetail detail = ImageDetail::kAuto;
 };
 struct AudioPart {
   std::string media_type;
@@ -204,6 +213,30 @@ struct ValidatedMediaItem {
   std::uint32_t video_frames = 0;
   std::uint32_t estimated_tokens = 0;
   std::uint32_t token_count = 0;
+  // An image's fit (P3a-3c): the detail it asked for, the most pixels it is
+  // fitted to (0: its encoder's own max_pixels) and the linear scale the
+  // server applied to fit the remaining context (1: none).
+  ImageDetail detail = ImageDetail::kAuto;
+  std::uint64_t fit_pixels = 0;
+  double fit_scale = 1.0;
+  // Its key in the fit memo (runtime::FitMemo; P3a-3c), which keeps an
+  // image's fit stable across its conversation's turns. An item followed by
+  // an assistant reply: FitMemoKey of the conversation's digest through the
+  // turn that sent it (every message and part in order; each media part by
+  // its bytes' digest, each assistant message by its ReplyDigest), that
+  // reply's digest, which only this conversation's later turns carry, and
+  // the item's own identity (`ordinal`, `digest`), so each image of one turn
+  // has its own entry. An item of the latest turn: the conversation's digest
+  // through its last message, the prefix of the key its fit is remembered
+  // under once the reply is known (media_intake.h).
+  std::array<std::uint8_t, 32> context{};
+  // Its identity in its key: its position among the conversation's media
+  // parts (0-based) and its bytes' SHA-256.
+  std::uint32_t ordinal = 0;
+  std::array<std::uint8_t, 32> digest{};
+  // In the request's latest turn: no assistant message follows it (the
+  // user's or tools' new content), so its fit is chosen now.
+  bool latest_turn = false;
 };
 using MediaItem = ValidatedMediaItem;
 

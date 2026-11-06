@@ -1,0 +1,19 @@
+{
+ "format": "llmp-p3a3-answer-bounds/1",
+ "logits": {
+  "max_hard_mismatches": 10,
+  "mean_abs_nll_diff": 2.1251677499708035,
+  "mean_topk_diff": 4.3795812188239225,
+  "near_tie": 0.05,
+  "p99_abs_nll_diff": 34.14205495444401,
+  "p99_topk_diff": 35.172237554405115,
+  "reference": "on16_eoff",
+  "worst_pair_hard_mismatches": 5
+ },
+ "rows": {
+  "count": 41,
+  "first": 1070
+ },
+ "rule": "Written for P3a-3c's large-image prompt (inputs/large-image-gemma4.txt: large.jpg, 1,064 rows) before any native run of it, from mtmd's runs of that prompt alone (p3a3c-mtmd26, p3a3c-mtmd31). The rule is P3a's v2 answer-row rule (bounds_gemma4_answer.py) applied to the 41 rows after the image: twice mtmd's worst spread over every ordered pair of its eight scoring geometries (text flash attention on/off, decodes of 512/16, encoder flash attention auto/off), each statistic over those rows only (``compare.py logits --after``), governed against ``on16_eoff``. ``--first``/``--rows`` state the subset the gate scores (VisionServingGpuGemma4.ALargeImagePromptScoresWithinTheBounds); a report over other rows is refused. The rule has no free parameter. This text was corrected after p3a3c-gpu1 (review N2: it had been copied from the v2 answer-row bounds); the bounds' numbers are unchanged, and the gate was rerun under this file's new hash.",
+ "tower": "gemma4-26"
+}

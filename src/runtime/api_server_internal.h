@@ -622,7 +622,8 @@ class Server::Stream final : public Exchange {
   // With the lock held.
   void Dirty();
 
-  void EmitLocked(const OutputText::Out& out);
+  // `digested`: its content is already in reply_.
+  void EmitLocked(const OutputText::Out& out, bool digested = false);
 
   // With the lock held: paused, and not ended otherwise.
   bool PausedLocked() const;
@@ -655,6 +656,7 @@ class Server::Stream final : public Exchange {
   Usage usage_;
   std::string reasoning_;  // a non-streaming response's text so far
   std::string content_;
+  chat::ReplyDigest reply_;  // the reply as delivered (the fit memo's key)
   std::vector<chat::ToolUsePart> tool_calls_;
   std::uint64_t tool_count_ = 0;
   MemoryCharge tool_charge_;
