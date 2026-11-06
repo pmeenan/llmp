@@ -22,6 +22,7 @@ import http.client
 import json
 import os
 import pathlib
+import shutil
 import signal
 import socket
 import subprocess
@@ -200,11 +201,15 @@ def main():
     ap.add_argument("--salt", action="store_true", help="bench: a nonce opens every request, so no prefix is cached")
     ap.add_argument("--no-speculation", action="store_true")
     ap.add_argument("--extra", action="append", default=[], help="extra [models.m] TOML lines")
+    ap.add_argument("--keep-data", action="store_true",
+                    help="keep the runtime's data directory (its state and spill files) after the run")
     ap.add_argument("mode", choices=["capture", "bench", "logprobs"])
     ap.add_argument("--max-tokens", type=int, default=320)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--capture-threads", type=int, default=4)
     ap.add_argument("--top", type=int, default=0, help="capture: top-k logprobs per generated token")
+    ap.add_argument("--prompt-ids", help="capture: prompts as token IDs, lines `ID N t1 .. tN` "
+                    "(history_quality.py); transcripts.txt then holds `ID N_PROMPT ids..`")
     ap.add_argument("--widths", default="1,2,4")
     ap.add_argument("--subset", type=int, default=12)
     ap.add_argument("--repeats", type=int, default=1)
@@ -248,6 +253,13 @@ def main():
         base = {"model": "m", "temperature": 0, "add_special_tokens": a.template != "gemma"}
         if a.mode == "capture":
             sel = prompts[:a.limit] if a.limit else prompts
+            if a.prompt_ids:
+                sel = []
+                for line in pathlib.Path(a.prompt_ids).read_text().splitlines():
+                    f = line.split()
+                    ids = [int(t) for t in f[2:]]
+                    assert len(ids) == int(f[1]), line[:80]
+                    sel.append({"id": f[0], "category": f[0], "ids": ids})
             lines, errors, tops = [None] * len(sel), [], []
             queue = list(enumerate(sel))
             lock = threading.Lock()
@@ -258,7 +270,8 @@ def main():
                         if not queue:
                             return
                         i, p = queue.pop(0)
-                    body = dict(base, prompt=render(p["messages"], a.template),
+                    prompt = p["ids"] if "ids" in p else render(p["messages"], a.template)
+                    body = dict(base, prompt=prompt,
                                 max_tokens=a.max_tokens, echo=True, logprobs=a.top,
                                 return_tokens_as_token_ids=True)
                     r = post(a.port, body)
@@ -268,6 +281,9 @@ def main():
                     ch = r["reply"]["choices"][0]
                     toks = [int(t.split(":")[1]) for t in ch["logprobs"]["tokens"]]
                     n_prompt = r["reply"]["usage"]["prompt_tokens"]
+                    if "ids" in p and toks[:n_prompt] != p["ids"]:
+                        errors.append((p["id"], "the echoed prompt differs from the sent IDs"))
+                        continue
                     lines[i] = f"{p['category']} {n_prompt} " + " ".join(map(str, toks))
                     if a.top:
                         lp = ch["logprobs"]
@@ -381,6 +397,8 @@ def main():
                 except ValueError:
                     pass
         (out / f"{a.mode}.json").write_text(json.dumps(result, indent=1))
+        if not a.keep_data:
+            shutil.rmtree(data, ignore_errors=True)  # spill and state: gigabytes a run
     return 0
 
 

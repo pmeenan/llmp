@@ -176,6 +176,13 @@ struct ServingOptions {
   // Absent from configuration; the service sets it from
   // LLMP_DIAGNOSTIC_CONFIDENCE_BUDGET.
   std::string diagnostic_confidence_budget;
+  // A measurement diagnostic (slice S3g; docs/experiments/
+  // m35-history-copy-drafts, section 10): an explicit `history_rows` is taken
+  // on a recipe whose multi-row verify is not qualified, so its quality gate
+  // can measure it (ArtifactFacts::diagnostic_unqualified_verify). Never a
+  // default. Absent from configuration; the service sets it from
+  // LLMP_DIAGNOSTIC_UNQUALIFIED_HISTORY_ROWS=1.
+  bool diagnostic_unqualified_history_rows = false;
 };
 
 struct ChatOptions {

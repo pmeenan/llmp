@@ -105,9 +105,14 @@ inline constexpr std::string_view kThinkEnd = "</think>";
 // What a model's artifacts say, read before the model is constructed
 // (ReadArtifactFacts), including the bound spec identity for shared serving.
 struct ArtifactFacts {
-  // The target's first attention component's key dimension (its head size;
-  // 0 where it has none): the verify kernel class `history_rows` is qualified for.
-  std::uint32_t attention_head_dim = 0;
+  // Every distinct key dimension (head size) of the target's attention
+  // components, ascending (empty where it has none): the verify kernel
+  // classes `history_rows` is qualified for.
+  std::vector<std::uint32_t> attention_head_dims;
+  // Set by the server from ServingOptions::diagnostic_unqualified_history_rows
+  // (a measurement diagnostic, never from configuration or the artifact): an
+  // explicit history_rows is taken on an unqualified verify. Never a default.
+  bool diagnostic_unqualified_verify = false;
   // Encoding used to compute target_spec; independent of speed calibration.
   std::string kv_cache_encoding = "f16";
   // Actual spec/artifact identities for current component serving. No parsed

@@ -245,11 +245,22 @@ constexpr std::array kPolicies = {
 // slice its retired M3 class did: thinking off by default and refused on,
 // tool declarations refused, its channel and tool-call openers ending a
 // reply (no parser here reads them).
+// Without a drafter, history-copy speculation (history_rows) is on by default
+// for GGUF at the sliding layers' head size 256 and the global layers' 512:
+// Gemma 4 26B-A4B's and 31B's multi-row verify passed the quality gate
+// against llama.cpp, and 7 rows decode 1.46 and 1.76 times plain (geomean
+// over C1/C2/C4) with uncached prefill within 1.2% (docs/experiments/
+// m35-history-copy-drafts, section 10). With the assistant as drafter the
+// setting is ignored.
 constexpr auto kChatStops = std::to_array<std::string_view>({"<|channel>", "<|tool_call>"});
+constexpr std::array<std::uint32_t, 2> kVerifyHeads{256, 512};
 constexpr ServingRecipe kServing{.family = "Gemma",
                                  .name = "Gemma4",
                                  .bounded = true,
                                  .prefill_rows = 128,
+                                 .default_history_rows = 7,
+                                 .multirow_verify_qualified = true,
+                                 .multirow_verify_head_dims = kVerifyHeads,
                                  .chat_thinking = false,
                                  .chat_tools = false,
                                  .chat_stops = kChatStops};

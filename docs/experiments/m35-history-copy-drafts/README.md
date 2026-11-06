@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 llmpalooza contributors -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# History-copy drafts: no gain beside a drafter; opt-in speed-up without one (M3.5 slice S3, 2026-11-04)
+# History-copy drafts: no gain beside a drafter; a default speed-up without one (M3.5 slices S3, 2026-11-04, and S3g, 2026-11-05)
 
 **Results.**
 1. *With a drafter (Qwen3.8-27B + MTP): negative.* Substituted for the MTP
@@ -15,19 +15,30 @@
    (section 4). The re-measured uncached-prefill rule passes on both models
    (v4, section 5), so `history_rows = 7` is the default for exactly the
    qualified class: the `llama` and `qwen2` mappings, **head size 64, GGUF**.
-3. *Gemma 3 4B fails the near-tie rule* (output parts from plain at margins
-   up to 2.7 nats even with a 2-row verify). That is not a defect: its verify
-   equals its decode up to the model's measured batch sensitivity, as
-   llama.cpp's does ([VQ](../m35-vq-verify-equivalence/README.md)), but the rule
-   cannot pass, so `history_rows` is **refused** on every recipe or head size
-   that has not been measured (section 5).
+3. *Gemma 3 4B: qualified on quality and on by default* (slice S3g,
+   section 10). It failed the near-tie rule (output parts from plain at
+   margins up to 2.7 nats even with a 2-row verify), but that rule measured
+   agreement with llmpalooza's own decode, which no GGML backend can meet on
+   Gemma ([VQ](../m35-vq-verify-equivalence/README.md)). Gated instead on
+   quality against llama.cpp's one-row forward within llama.cpp's own batch
+   sensitivity, it passes every criterion, and 7 rows decode **2.29 times
+   plain** (geomean over C1/C2/C4) with uncached prefill within 0.3%, so
+   `history_rows = 7` is its default (GGUF, head size 256). *Gemma 4 26B-A4B
+   and 31B without their assistant*: failed the first pre-registration by one
+   hard choice whose bound had no noise term; re-registered with a doubled
+   sample and a 2σ bootstrap term, both pass every criterion and decode 1.46
+   and 1.76 times plain, so `history_rows = 7` is the default there too (head
+   sizes 256 and 512, GGUF). Every other unmeasured recipe or head size refuses
+   the setting (section 5).
 4. The prompt-only `Branch::history()` fallback is removed (section 7).
 
-**Measured, exactly:** Llama 3.2 1B Instruct Q4_K_M (GGUF, head size 64) and
-Qwen2.5 0.5B Instruct FP16 (GGUF, head size 64). Not measured, hence refused
-or off: head size 128 (Llama 3.x 8B and up, Qwen2.5 7B and up), `mistral`,
-EXL3 and safetensors containers, other quantizations (K-quant kernels
-differ), recurrent-state and MoE models, Gemma 2/3/4.
+**Measured, exactly:** Llama 3.2 1B Instruct Q4_K_M (GGUF, head size 64),
+Qwen2.5 0.5B Instruct FP16 (GGUF, head size 64), Gemma 3 4B QAT Q4_0 (GGUF,
+head size 256) and Gemma 4 26B-A4B UD-Q4_K_M and 31B UD-Q4_K_XL (GGUF, head
+sizes 256 and 512; section 10). Not measured, hence refused or off: head size 128
+(Llama 3.x 8B and up, Qwen2.5 7B and up), `mistral`, EXL3 and safetensors
+containers, other quantizations (K-quant kernels differ), recurrent-state and
+MoE models (Gemma 4 26B-A4B's MoE aside), Gemma 2.
 
 ## Inputs
 
@@ -194,13 +205,16 @@ rows.
 
 ## 5. Which recipes may run it, and the default
 
-`ServingRecipe::multirow_verify_qualified` and `multirow_verify_head_dim`
-(recipe data, `src/spec/mapping.h`): the dense serving recipe
+`ServingRecipe::multirow_verify_qualified` and `multirow_verify_head_dims`
+(recipe data, `src/spec/mapping.h`; a model qualifies only when every one of
+its attention head sizes is listed): the dense serving recipe
 (`src/spec/mappings/dense.cc`: the `llama` and `qwen2` mappings; `mistral`
 shares the decoder but stays unqualified) marks the verify qualified **for head
 size 64 only**, the attention kernel class of the two measured checkpoints.
-The head size is read from the stored spec's first `attention.dense`
-component (`ArtifactFacts::attention_head_dim`). `ResolveSettings` refuses a
+The head sizes are read from the stored spec's `attention.dense` components
+(`ArtifactFacts::attention_head_dims`). Since slice S3g the Gemma 3 recipe is
+qualified for head size 256 and the Gemma 4 recipe for 256 and 512, with the
+same default (section 10). `ResolveSettings` refuses a
 non-zero `history_rows` on any other recipe or head size, naming the
 architecture, the head size found and the one measured
 (`ModelSettings.HistoryRowsNeedAQualifiedVerifyAndAreIgnoredWithADrafter`),
@@ -280,26 +294,184 @@ proposals wrong: accepted < drafted, output and state equal the plain chain),
 0: no verify shape, no speculation, same chain);
 `ComponentSetupTest.TheHistoryVerifyFrontierIsMeasuredAndAbsentWithoutIt`
 (setup shapes with and without the history mode); the settings test above.
+Slice S3g adds `ModelSettings.Gemma3HistoryRowsAreQualifiedAndOnByDefaultAtHeadSize256`,
+`ModelSettings.AnUnqualifiedVerifyTakesHistoryRowsOnlyUnderTheMeasurementDiagnostic`
+and, on the published artifacts (label `models`),
+`HistoryRowsGemmaGpu.AGreedyOwnersOutputIsIndependentOfItsPeerAndReproducible`
+(gemma3, gemma26, gemma31): a greedy owner whose prompt repeats a passage
+generates with `history_rows = 7` beside a sampled peer, which never proposes,
+so the wave's composition is the greedy owner's alone; its tokens and every
+logits row are bit-identical when the peer's prompt content and seed change at
+the same length, and a repeated run is bit-identical for both owners, with the
+rows kept and (tokens only) without.
 `ComponentLlmBuild`'s and `ComponentServingDomain`'s history branches are
 exercised by the end-to-end jobs on real artifacts (every `s3-*` arm), not by
 a unit test: both need a node and an artifact store.
 
 ## 9. Not done
 
-- (Explained by slice VQ: Gemma 3's multi-row verify differs from its decode as llama.cpp's batches do.)
 - Sampled (non-greedy) requests never use history proposals.
 - A history-copy mode beside a drafter for the rows a drafter leaves free
   needs a hook after the drafters; only substitution was tried.
-- Recurrent-state and MoE models without a drafter, Gemma 2/4 and Mistral:
-  unmeasured, hence refused.
+- Recurrent-state and other MoE models without a drafter, Gemma 2 and
+  Mistral: unmeasured, hence refused. Other Gemma quantizations and
+  containers (EXL3, NVFP4, safetensors) stay off by default (the default is
+  GGUF only) though the recipe's verify is qualified.
 - The search window is the last 4,096 tokens (a speed knob, not a limit);
   long agent contexts lose older matches.
+
+## 10. The Gemmas, gated on quality (slice S3g, 2026-11-05)
+
+Section 4's rule measured agreement with llmpalooza's own plain decode. Under
+AGENTS.md rule 11 (owner, 2026-11-05) a gate compares with an independent
+truth within that truth's own variance, so the Gemmas were re-gated on
+quality. Pre-registered in [`prereg-gemma-quality.json`](prereg-gemma-quality.json)
+(v1, SHA-256 `e25d9da0…7fd2`) and, for Gemma 4 after its v1 result,
+[`prereg-gemma4-quality-v2.json`](prereg-gemma4-quality-v2.json) (v2, `dd41d14c…9faa`);
+every governed job printed the hashes first (`~/scratch/s3g/job.sh` on `spark-b`).
+
+**The truth and the reference.** llama.cpp v0.6.0 (`d8123504`, image
+`llmp-llamacpp-reference:20261103`, CUDA, flash attention, its default cache
+geometry), through [`history_quality.cc`](../../../tools/reference/history_quality.cc)
+and [`history_quality_golden.sh`](../../../tools/reference/history_quality_golden.sh).
+The truth is its rows from decodes of one row each (ub1), the prompt but its
+last token in decodes of 512. Its own spread comes from three greedy arms:
+R1 (prompt in decodes of 512), R2 (of 128, llmpalooza's Gemma prefill chunk)
+and R3 (history-copy lookup: each decode verifies the anchor and up to 7
+drafts from the same proposer as llmpalooza's, rejected rows removed).
+
+**Workload.** The corpus prompts rendered by [`history_quality.py`](history_quality.py)
+`render`, tokenized once by llama.cpp, the same IDs sent to every arm
+(`run.py capture --prompt-ids`, literal route, greedy, one request at a time);
+native arms plain (`history_rows 0`), hist (7) and hist_b (7 again). Gemma 4's
+arms opt in through `LLMP_DIAGNOSTIC_UNQUALIFIED_HISTORY_ROWS=1`
+(`ServingOptions::diagnostic_unqualified_history_rows`, never configuration),
+since its recipe is not qualified.
+
+**Criteria.** Every generated position is scored teacher-forced under the
+truth: regret = log p(truth's argmax) − log p(chosen token), NLL = −log p(chosen).
+Drate is the share of positions with regret > 0, Hrate the share above
+0.5 nats, R the mean regret. The *envelope* is llama.cpp's own batch
+sensitivity: the same statistics for the argmax of its rows from decodes of
+K = 2, 4, 8 rows, on the hist arm's texts.
+- Q1 (teacher-forced): v1: hist ≤ plain + the largest envelope value, for
+  Drate, Hrate and R. v2 (Gemma 4): for Drate and Hrate, rate(hist) − rate(plain)
+  ≤ the largest envelope rate + 2σ, σ from 10,000 paired bootstrap resamples
+  of the prompts; R as v1.
+- Q2 (free generation): |NLL(hist) − NLL(plain)| ≤ max − min NLL over R1–R3.
+- E1: hist_b's tokens equal hist's on every prompt (C1, a fixed composition).
+- E2: `HistoryRowsGemmaGpu` (below): no cross-request leak, bit-reproducible.
+- Speed: S3's rules, medians of 5 strictly alternated runs (each pair in one
+  job): decode geomean over C1/C2/C4 ≥ 1.05, no width below 0.98; uncached
+  prefill ≤ 1.05 at C2 and C4.
+
+### Gemma 3 4B QAT (60 prompts, 320 tokens; v1)
+
+| Text set | Rows | D | H | R | NLL |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| llmpalooza plain | 16,955 | 187 | 33 | 0.00327 | 0.09541 |
+| llmpalooza hist | 17,021 | 184 | 34 | 0.00321 | 0.09266 |
+| R1 | 17,506 | 0 | 0 | 0 | 0.08666 |
+| R2 | 17,310 | 188 | 29 | 0.00326 | 0.09352 |
+| R3 | 17,493 | 169 | 26 | 0.00259 | 0.09398 |
+
+Envelope on the hist texts (D / H / R): ub2 194 / 23 / 0.00268, ub4 189 / 23 /
+0.00259, ub8 205 / 25 / 0.00331. R1's zero regret everywhere confirms that
+llama.cpp's generation and scoring are the same deterministic forward.
+
+- Q1 **pass**: Drate 0.0108 ≤ 0.0231, Hrate 0.0020 ≤ 0.0034, R 0.0032 ≤ 0.0066.
+- Q2 **pass**: −0.0027 within 0.0073.
+- E1 **pass** (60 of 60). E2 **pass**.
+- Speed **pass** (`s3g-g3-dec-*`, `s3g-g3-pre-*`):
+
+| Width | Plain tok/s | 7 rows tok/s | Ratio |
+| --- | ---: | ---: | ---: |
+| C1 | 81.6 | 201.5 | 2.468 |
+| C2 | 144.0 | 282.3 | 1.960 |
+| C4 | 147.5 | 367.4 | 2.491 |
+
+  Geomean 2.293. Uncached prefill (median first-chunk time) 0.996 at C2 and
+  1.003 at C4.
+
+llmpalooza's plain decode differs from the truth (D 187) about as much as
+llama.cpp's own K-row batches do (189–205); the history arm adds nothing
+measurable. These arms ran the tree before main `07677f1d` was merged; on the
+merged trees (`07677f1d`/`5ec3ad9d`, job `s3g-g3-merged-hist`, and the final
+`a97baea8`, `s3g-g3-final-hist`), with the recipe's new default and no
+override or diagnostic, the hist arm's 60 transcripts are byte-identical to
+the measured ones. So the Gemma 3 recipe marks its verify qualified for
+head size 256 and sets `default_history_rows = 7` (GGUF; per-alias
+`history_rows = 0` turns it off).
+
+### Gemma 4 26B-A4B and 31B
+
+**v1 (26B-A4B, 30 prompts × 256 tokens): fail, on record.** Q1's Hrate: 21
+hard choices in 7,187 rows (0.002922) against a bound of 0.002786 (plain's 18
+in 7,179 plus the envelope's largest, 2 in 7,187). Drafterless Drate
+(0.0117 ≤ 0.0195), R (0.00427 ≤ 0.00556), Q2 (−0.00039 within 0.00149), E1
+(30 of 30) and E2 passed. The bound was a raw count sum with no allowance for
+the counts' own sampling noise, where one count of about 20 is well inside it;
+llama.cpp's own R2 arm has 24 hard choices against the same truth. The 31B was
+paused after its reference arms.
+
+**v2** (`prereg-gemma4-quality-v2.json`, written after that result and before
+any v2 native run; 26B-A4B all 60 prompts × 256 tokens, 31B the 40 prompts of
+index i % 3 ≠ 2 × 160 tokens; v1's reference arms reused where the prompts
+overlap, byte-identical prompt IDs checked; every native arm run again on the
+tree with main `07677f1d` and `5ec3ad9d` merged, runtime `f73be79b…` in every
+log). Q1's count criteria allow 2σ of their paired prompt-bootstrap noise:
+
+| Model | Text set | Rows | D | H | R | NLL |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 26B-A4B | llmpalooza plain | 14,781 | 164 | 32 | 0.00350 | 0.06644 |
+| 26B-A4B | llmpalooza hist | 14,789 | 154 | 35 | 0.00339 | 0.06545 |
+| 26B-A4B | R1 / R2 / R3 | 14,879 / 14,757 / 14,807 | 0 / 157 / 72 | 0 / 41 / 2 | 0 / 0.00415 / 0.00084 | 0.06352 / 0.06648 / 0.06324 |
+| 31B | llmpalooza plain | 6,278 | 47 | 7 | 0.00219 | 0.05216 |
+| 31B | llmpalooza hist | 6,273 | 45 | 6 | 0.00213 | 0.05162 |
+| 31B | R1 / R2 / R3 | 6,278 / 6,276 / 6,277 | 0 / 49 / 12 | 0 / 7 / 0 | 0 / 0.00264 / 0.00020 | 0.04956 / 0.05423 / 0.04976 |
+
+Envelope on the hist texts (D / H / R): 26B-A4B ub2 86 / 4 / 0.00098, ub4 98 /
+2 / 0.00103, ub8 97 / 2 / 0.00103; 31B ub2 16 / 0 / 0.00030, ub4 17 / 0 /
+0.00035, ub8 12 / 1 / 0.00025.
+
+| Criterion | 26B-A4B | 31B |
+| --- | --- | --- |
+| Q1 Drate: delta ≤ envelope + 2σ | −0.00068 ≤ 0.00663 + 2 × 0.00104 = 0.00870, pass | −0.00031 ≤ 0.00271 + 2 × 0.00071 = 0.00414, pass |
+| Q1 Hrate: delta ≤ envelope + 2σ | 0.00020 ≤ 0.00027 + 2 × 0.00050 = 0.00128, pass | −0.00016 ≤ 0.00016 + 2 × 0.00028 = 0.00072, pass |
+| Q1 R ≤ plain + envelope | 0.00339 ≤ 0.00453, pass | 0.00213 ≤ 0.00254, pass |
+| Q2 \|ΔNLL\| ≤ spread | 0.00098 ≤ 0.00324, pass | 0.00054 ≤ 0.00468, pass |
+| E1 hist_b = hist | 60 of 60, pass | 40 of 40, pass |
+| E2 | pass | pass |
+
+(v1's own Q1 rule also passes on the v2 data of both models.) Speed, the
+v1 rules, on the same tree (`s3g-v26s-*`, `s3g-v31s-*`, 128 tokens):
+
+| Model | Width | Plain tok/s | 7 rows tok/s | Ratio |
+| --- | --- | ---: | ---: | ---: |
+| 26B-A4B | C1 | 53.7 | 79.7 | 1.483 |
+| 26B-A4B | C2 | 73.5 | 103.6 | 1.409 |
+| 26B-A4B | C4 | 75.7 | 112.9 | 1.492 |
+| 31B | C1 | 10.4 | 21.1 | 2.016 |
+| 31B | C2 | 17.4 | 29.2 | 1.679 |
+| 31B | C4 | 22.7 | 36.5 | 1.613 |
+
+Geomeans 1.461 and 1.761, so both pass; uncached prefill 0.990 / 0.989
+(26B-A4B) and 0.995 / 1.011 (31B) at C2 / C4. Both models pass v2 and the speed
+rules, so the Gemma 4 recipe marks its verify qualified for head sizes 256 and
+512 and sets `default_history_rows = 7` (GGUF, no drafter; with the assistant
+configured the setting is ignored). On the final tree (main `a97baea8`
+merged), with the default and no override or diagnostic, the hist arms'
+transcripts are byte-identical to the measured ones (60 of 60 and 40 of 40;
+`s3g-v26-final-hist`, `s3g-v31-final-hist`).
 
 ## Reproduce
 
 `make_corpus.py REPO corpus.json`; `run.py ... capture|bench|logprobs` (see its
 header; `--extra history_rows=N`, `--no-tools`, `--salt`); `analyze.py`,
 `analyze_drafterless.py`, `analyze_exactness.py`, `analyze_v3.py`;
+section 10: `history_quality.py render|analyze [--v2]|speed` with
+`tools/reference/history_quality_golden.sh tokenize|generate|score` (raw
+output on `spark-b` under `~/scratch/s3g/`);
 `llmp_history_copy_replay transcripts.txt`. The MTP substitution experiment is
 [`wiring-experiment.patch`](wiring-experiment.patch). Raw transcripts, logs and
 bench JSON stay on `spark` under `~/scratch/s3-hc/`.

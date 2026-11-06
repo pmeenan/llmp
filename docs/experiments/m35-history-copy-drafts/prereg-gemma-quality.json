@@ -1,0 +1,59 @@
+{
+ "id": "m35-history-copy-prereg-gemma-quality",
+ "written": "2026-11-05, slice S3g, before any run this file governs (reference or native)",
+ "follows": "S3 refused history_rows on Gemma 3 on prereg_drafterless_v3.json's rule A, which required the arm's output to equal plain's except at near ties: it measured agreement with llmpalooza's own decode, not quality. Slice VQ showed llmpalooza's k-row verify against its 1-row decode on Gemma 3 and Gemma 4 equals llama.cpp's own ubatch-k against ubatch-1 statistics, so no GGML backend can meet that rule. AGENTS.md rule 11 (owner, 2026-11-05): gates measure quality against an independent truth within that truth's own measured variance on the tested axis. This file replaces rule A for the Gemmas; S3's speed rules stand, measured as medians of 5 alternated runs.",
+ "models": {
+  "gemma3": {"artifact": "v1 e6174d3acddbc922af86df7be0b3171b98dbf4d65cd317caf721c75f857ff70b", "checkpoint": "ggml-org/gemma-3-4b-it-qat-GGUF@bbcac0d0 gemma-3-4b-it-qat-Q4_0.gguf", "template": "gemma3", "prompts": 60, "every": 1, "max_tokens": 320, "speed_max_tokens": 192},
+  "gemma26": {"artifact": "v1 a1f1c523b126353f0d186dff0602f91651b05d65118006ed48958ae4f275e9e1", "checkpoint": "unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48 gemma-4-26B-A4B-it-UD-Q4_K_M.gguf", "template": "gemma4", "prompts": 30, "every": 2, "max_tokens": 256, "speed_max_tokens": 128},
+  "gemma31": {"artifact": "v1 090809981d2909085798273e665a0db58351a8e6029b13bc04ced857c9130943", "checkpoint": "unsloth/gemma-4-31B-it-GGUF@c1ac76e9 gemma-4-31B-it-UD-Q4_K_XL.gguf", "template": "gemma4", "prompts": 20, "every": 3, "max_tokens": 160, "speed_max_tokens": 128}
+ },
+ "drafter": "none: the Gemma 4 assistants are not configured for any arm",
+ "prompts": "corpus.json's prompts[::every][:prompts], rendered by history_quality.py render (gemma3: run.py's Gemma 3 format; gemma4: <|turn> turns with tool turns as text and the empty thought channel of the thinking-off generation prompt), tokenized once by the checkpoint's GGUF tokenizer in llama.cpp (history_quality_golden.sh tokenize), and the same IDs sent to every arm, native ones as token-array prompts on the literal route. Every arm ends a generation after an end-of-generation token (kept) or max_tokens.",
+ "native_arms": {
+  "route": "literal completions, greedy, echo, token IDs, one request at a time (run.py capture --prompt-ids --capture-threads 1), context 4096, the built tree's runtime",
+  "plain": "history_rows = 0",
+  "hist": "history_rows = 7 (verify of the anchor and up to 7 drafts)",
+  "hist_b": "hist again, a fresh runtime start"
+ },
+ "reference": {
+  "engine": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429), image llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b, tools/reference/history_quality.cc through history_quality_golden.sh; CUDA, every layer on the GPU, flash attention on, n_ctx 5120, the release's default cache geometry (swa_full), which supports removing rejected rows",
+  "truth": "ub1: llama.cpp's rows from decodes of one row each, after the prompt but its last token in decodes of 512 rows",
+  "arms": {
+   "R1": "greedy, the prompt in decodes of 512 rows, then one row a decode",
+   "R2": "greedy, the prompt in decodes of 128 rows (llmpalooza's Gemma prefill chunk), then one row a decode",
+   "R3": "greedy with history-copy lookup: each decode verifies the anchor and up to 7 drafts from the same proposer as llmpalooza's (n-grams 8 to 4, last 4,096 tokens, most recent match), rejected rows removed; the prompt in decodes of 512"
+  },
+  "order": "for each model, R1, R2 and R3 are generated and scored before any native arm of that model runs"
+ },
+ "quality": {
+  "scores": "every generated position of an arm's texts, teacher-forced under the truth: regret = log p_ub1(ub1 argmax) - log p_ub1(chosen token) (>= 0), NLL = -log p_ub1(chosen token)",
+  "statistics": "over all generated positions of a text set: Drate = share of positions with regret > 0, Hrate = share with regret > hard_regret_nats, R = mean regret, NLL = mean NLL",
+  "hard_regret_nats": 0.5,
+  "ubatches": [2, 4, 8],
+  "envelope": "the reference's own batch sensitivity on the hist arm's texts: for each K in ubatches, the same statistics with the chosen token replaced by the argmax of llama.cpp's rows from decodes of K rows (same prompt handling), scored under the truth",
+  "Q1_teacher_forced": "pass iff for each of Drate, Hrate and R: hist <= plain + max over K of the envelope's value (the arm may be worse than plain by at most the reference's own batch sensitivity at the verify's row counts)",
+  "Q2_free_generation": "pass iff |NLL(hist) - NLL(plain)| <= S, S = max - min of NLL over R1, R2, R3 (the reference's own spread across its ubatch settings), as measured, no floor",
+  "E1_reproducible": "pass iff hist_b's token IDs equal hist's on every prompt (C1: a fixed composition)",
+  "E2_no_leak": "pass iff the GPU test HistoryRowsGemmaGpu (label models) passes for the model: with history_rows 7, a greedy owner beside a sampled peer (which never proposes, so the wave's composition is the greedy owner's alone) gives bit-identical tokens and logits rows when the peer's prompt content and seed change at equal length, and a repeated run is bit-identical for both owners"
+ },
+ "speed": {
+  "workload": "run.py bench --no-tools, the 8-prompt stratified subset, chat route, greedy, streamed, speed_max_tokens, context 4096, prefix cached, one untimed warm pass per width",
+  "decode_widths": [1, 2, 4],
+  "metric": "aggregate decode tokens/s per width (width x mean per-request decode rate)",
+  "prefill_widths": [2, 4],
+  "prefill": "run.py bench --salt --no-tools, max_tokens 16, widths 2 and 4; per run the mean time to the first chunk over the 8 requests",
+  "runs": 5,
+  "alternation": "each run a fresh runtime start, strictly alternating plain (history_rows 0), h7 (history_rows 7), plain, h7, ... in queue order, decode runs and prefill runs as separate sequences",
+  "statistic": "per arm and width, the median of the 5 runs",
+  "geomean_min": 1.05,
+  "width_min": 0.98,
+  "prefill_max": 1.05,
+  "pass": "decode: geometric mean over C1, C2, C4 of median(h7)/median(plain) >= 1.05 and no width below 0.98; uncached prefill: median(h7)/median(plain) <= 1.05 at C2 and C4"
+ },
+ "decision": {
+  "qualify": "a recipe's multi-row verify is qualified for history_rows (ServingRecipe::multirow_verify_qualified, with every attention head size its models use: Gemma 3 256; Gemma 4 256 and 512) iff Q1, Q2, E1 and E2 pass for each of its gated models (Gemma3 recipe: gemma3; Gemma4 recipe: gemma26 and gemma31)",
+  "default": "history_rows = 7 by default (GGUF, no drafter, per-alias history_rows = 0 turns it off) iff the recipe qualifies and the speed rules pass for each of its gated models",
+  "fail": "a model that fails records the criterion and its numbers; its recipe stays refused (or qualified and opt-in when only speed fails)"
+ },
+ "provenance": "every governed job prints sha256sum of this file first; the file is never edited after the first governed job starts"
+}

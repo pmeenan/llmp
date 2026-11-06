@@ -11,13 +11,16 @@
 #include <array>
 #include <cerrno>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <format>
 #include <limits>
 #include <span>
+#include <string>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "artifact/composition.h"
 #include "artifact/gguf_metadata.h"
@@ -42,6 +45,15 @@ namespace ja = llmp::artifact;
 namespace json = llmp::base::json;
 
 std::unexpected<std::string> Error(std::string what) { return std::unexpected(std::move(what)); }
+
+// Head sizes as a message lists them: "256", "256 and 512", "none".
+std::string HeadSizes(std::span<const std::uint32_t> heads) {
+  if (heads.empty()) return "none";
+  std::string out;
+  for (std::size_t i = 0; i < heads.size(); ++i)
+    out += std::format("{}{}", i == 0 ? "" : i + 1 == heads.size() ? " and " : ", ", heads[i]);
+  return out;
+}
 
 std::string Errno(int error) { return std::strerror(error); }  // NOLINT(concurrency-mt-unsafe)
 
@@ -370,12 +382,15 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(const ja::Artifact& ta
   facts.vocabulary = *vocabulary;
   for (const spec::Layer& layer : target_stage.layers) {
     for (const spec::ComponentRef& component : layer.components) {
-      if (component.kind != "attention.dense" || facts.attention_head_dim != 0) continue;
+      if (component.kind != "attention.dense") continue;
       if (const spec::Param* key = component.Find("key_dim"))
         if (const auto* value = std::get_if<std::int64_t>(&key->value); value && *value > 0)
-          facts.attention_head_dim = static_cast<std::uint32_t>(*value);
+          facts.attention_head_dims.push_back(static_cast<std::uint32_t>(*value));
     }
   }
+  std::ranges::sort(facts.attention_head_dims);
+  facts.attention_head_dims.erase(std::ranges::unique(facts.attention_head_dims).begin(),
+                                  facts.attention_head_dims.end());
   if (const auto* mapping = spec::FindMapping(facts.architecture, facts.container))
     facts.policy_gates = spec::PolicyGates(*mapping, admitted->model, facts.container,
                                            admitted->source.architecture);
@@ -974,24 +989,31 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   const bool has_drafter = entry.drafter || !facts.drafter_architecture.empty();
   // The recipe's default holds for the container it was measured on (GGUF:
   // Llama 3.2 1B Q4_K_M, Qwen2.5 0.5B FP16); EXL3 and safetensors need their own.
-  const bool qualified_class = recipe.multirow_verify_qualified &&
-                               (recipe.multirow_verify_head_dim == 0 ||
-                                facts.attention_head_dim == recipe.multirow_verify_head_dim);
+  const bool qualified_class =
+      recipe.multirow_verify_qualified &&
+      (recipe.multirow_verify_head_dims.empty() ||
+       (!facts.attention_head_dims.empty() &&
+        std::ranges::all_of(facts.attention_head_dims, [&](std::uint32_t head) {
+          return std::ranges::contains(recipe.multirow_verify_head_dims, head);
+        })));
   const bool by_default = !has_drafter && recipe.default_history_rows != 0 && qualified_class &&
                           facts.container == "gguf";
   s.history_rows = Pick<std::uint32_t>(
       U32(entry.Integer("history_rows")), basis("history_rows"), {}, {}, {}, {},
       by_default ? recipe.default_history_rows : 0U,
       by_default ? "measured speed gain without a drafter (GGUF)" : "off by default");
-  if (!has_drafter && s.history_rows.value != 0 && !qualified_class) {
+  if (!has_drafter && s.history_rows.value != 0 && !qualified_class &&
+      facts.diagnostic_unqualified_verify) {
+    s.history_rows.basis += " (diagnostic: an unqualified verify, for measurement)";
+  } else if (!has_drafter && s.history_rows.value != 0 && !qualified_class) {
     return Error(std::format(
-        "history_rows needs a qualified multi-row verify, and {}'s is not{} (Gemma 3's, for one, "
-        "equals its decode only up to the model's batch sensitivity, beyond the near-tie rule; "
-        "docs/experiments/m35-vq-verify-equivalence)",
+        "history_rows needs a qualified multi-row verify, and {}'s is not{} (qualified: its "
+        "output's quality against an independent reference measured within that reference's "
+        "own batch sensitivity; docs/experiments/m35-history-copy-drafts)",
         arch,
         recipe.multirow_verify_qualified
-            ? std::format(" for head size {} (measured: {})", facts.attention_head_dim,
-                          recipe.multirow_verify_head_dim)
+            ? std::format(" for head sizes {} (measured: {})", HeadSizes(facts.attention_head_dims),
+                          HeadSizes(recipe.multirow_verify_head_dims))
             : std::string()));
   }
   if (has_drafter && s.history_rows.value != 0) {

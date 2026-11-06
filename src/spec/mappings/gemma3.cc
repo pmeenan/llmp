@@ -108,13 +108,22 @@ constexpr std::array kPolicies = {
 };
 
 // Its bounded serving route: 4,096 tokens by default (a wider context is an
-// explicit opt-in); actual component capabilities bound owners. No drafter.
+// explicit opt-in); actual component capabilities bound owners. No drafter;
+// drafterless history-copy speculation (history_rows) is on by default for
+// GGUF at head size 256: Gemma 3 4B QAT's multi-row verify passed the quality
+// gate against llama.cpp, and 7 rows decode 2.29 times plain (geomean over
+// C1/C2/C4) with uncached prefill within 0.3% (docs/experiments/
+// m35-history-copy-drafts, section 10).
+constexpr std::array<std::uint32_t, 1> kVerifyHeads{256};
 constexpr ServingRecipe kServing{.family = "Gemma",
                                  .name = "Gemma3",
                                  .bounded = true,
                                  .prefill_rows = 128,
                                  .default_context = 4096,
                                  .drafters = false,
+                                 .default_history_rows = 7,
+                                 .multirow_verify_qualified = true,
+                                 .multirow_verify_head_dims = kVerifyHeads,
                                  .wide_context = 4096};
 
 constexpr std::array kGemma3Requirements{ScalarRequirement{

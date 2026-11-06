@@ -87,6 +87,11 @@ class Gemma4ServingGpu : public ::testing::TestWithParam<std::uint32_t> {
     entry.overrides["prefill_chunk"] =
         std::int64_t{Envelope() ? (GetParam() == 26 ? 1024 : 256) : 16};
     entry.overrides["max_slots"] = std::int64_t{Envelope() ? 4 : 12};
+    // These controls count one token a wave and size one-row staging;
+    // drafterless history-copy speculation (the recipe's default since slice
+    // S3g, docs/experiments/m35-history-copy-drafts section 10) is covered by
+    // HistoryRowsGemmaGpu. Beside the assistant the setting is ignored.
+    if (!Assistant()) entry.overrides["history_rows"] = std::int64_t{0};
     config.models.push_back(entry);
     options.keep_conversations = true;
     options.debug_plans = Assistant();

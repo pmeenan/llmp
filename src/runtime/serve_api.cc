@@ -202,6 +202,13 @@ int RunService(const config::NodeConfig& config, const config::RuntimeRoles& rol
       dir != nullptr && dir[0] != '\0') {
     serving.diagnostic_draft_calibration = dir;
   }
+  // The history-copy quality gate's measurement of an unqualified verify
+  // (ServingOptions::diagnostic_unqualified_history_rows; never in configuration).
+  // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread starts
+  if (const char* asked = std::getenv("LLMP_DIAGNOSTIC_UNQUALIFIED_HISTORY_ROWS");
+      asked != nullptr && std::string_view(asked) == "1") {
+    serving.diagnostic_unqualified_history_rows = true;
+  }
   // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread starts
   if (const char* costs = std::getenv("LLMP_DIAGNOSTIC_CONFIDENCE_BUDGET");
       costs != nullptr && costs[0] != '\0') {

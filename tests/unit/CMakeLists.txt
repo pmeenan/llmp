@@ -1746,6 +1746,14 @@ if(LLMP_CUDA)
                                                             llmp_test_golden llmp_test_v1_frozen)
   llmp_gpu_gtest(verify_equivalence_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+  # Drafterless history-copy speculation on the published v1 Gemmas: a greedy
+  # owner's output is independent of its sampled peer's content and
+  # reproducible (docs/experiments/m35-history-copy-drafts, section 10).
+  add_executable(history_rows_gemma_gpu_test history_rows_gemma_gpu_test.cc)
+  target_link_libraries(history_rows_gemma_gpu_test PRIVATE llmp_runtime_serving llmp_json
+                                                            llmp_test_golden llmp_test_v1_frozen)
+  llmp_gpu_gtest(history_rows_gemma_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   # The Qwen3.8-27B MTP drafter's teacher-forced draft logits against the
   # committed llama.cpp golden (docs/experiments/m35-qwen38-27b-mtp).
   add_executable(qwen35_mtp_golden_gpu_test qwen35_mtp_golden_gpu_test.cc)

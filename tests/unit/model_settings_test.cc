@@ -11,6 +11,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -429,13 +430,13 @@ TEST(ModelSettings, HistoryRowsNeedAQualifiedVerifyAndAreIgnoredWithADrafter) {
     auto facts = Facts(arch);
     facts.context_ceiling = 8192;
     facts.container = "gguf";
-    facts.attention_head_dim = 64;  // the measured kernel class
+    facts.attention_head_dims = {64};  // the measured kernel class
     return facts;
   };
   // Another head size on a qualified mapping is refused, and off by default.
   {
     auto wide = dense("llama");
-    wide.attention_head_dim = 128;
+    wide.attention_head_dims = {128};
     const auto unasked = ResolveSettings(entry, wide, nullptr, false);
     ASSERT_TRUE(unasked) << unasked.error();
     EXPECT_EQ(unasked->history_rows.value, 0U);
@@ -443,8 +444,13 @@ TEST(ModelSettings, HistoryRowsNeedAQualifiedVerifyAndAreIgnoredWithADrafter) {
     asked.overrides["history_rows"] = std::int64_t{7};
     const auto refused = ResolveSettings(asked, wide, nullptr, false);
     ASSERT_FALSE(refused);
-    EXPECT_THAT(refused.error(), HasSubstr("head size 128"));
+    EXPECT_THAT(refused.error(), HasSubstr("head sizes 128"));
     EXPECT_THAT(refused.error(), HasSubstr("measured: 64"));
+    // Every head size must be measured, and a model without attention is not.
+    wide.attention_head_dims = {64, 128};
+    EXPECT_FALSE(ResolveSettings(asked, wide, nullptr, false));
+    wide.attention_head_dims = {};
+    EXPECT_FALSE(ResolveSettings(asked, wide, nullptr, false));
   }
   // A container the default was not measured on (EXL3, safetensors) stays off.
   for (const char* container : {"exl3", "safetensors"}) {
@@ -475,9 +481,9 @@ TEST(ModelSettings, HistoryRowsNeedAQualifiedVerifyAndAreIgnoredWithADrafter) {
     EXPECT_EQ(on->history_rows.value, 3U) << arch;
     EXPECT_EQ(on->history_rows.source, SettingSource::kOverride) << arch;
   }
-  // Every other family refuses it by name (Gemma 3's multi-row verify is known wrong).
+  // Every other family refuses it by name.
   entry.overrides["history_rows"] = std::int64_t{7};
-  for (const char* arch : {"gemma3", "deepseek4", "qwen4exp"}) {
+  for (const char* arch : {"gemma2", "deepseek4", "qwen4exp"}) {
     const auto refused = ResolveSettings(entry, Facts(arch), nullptr, false);
     ASSERT_FALSE(refused) << arch;
     EXPECT_THAT(refused.error(), HasSubstr("history_rows needs a qualified multi-row verify"))
@@ -491,6 +497,77 @@ TEST(ModelSettings, HistoryRowsNeedAQualifiedVerifyAndAreIgnoredWithADrafter) {
   ASSERT_TRUE(ignored) << ignored.error();
   EXPECT_EQ(ignored->history_rows.value, 0U);
   EXPECT_THAT(ignored->ignored, ::testing::Contains("history_rows (has a drafter)"));
+}
+
+// The Gemmas' multi-row verify is qualified on quality against llama.cpp
+// (docs/experiments/m35-history-copy-drafts, section 10), with 7 rows by
+// default for GGUF: Gemma 3 for head size 256, Gemma 4 for its sliding layers'
+// 256 and its global layers' 512; another head size is not.
+TEST(ModelSettings, GemmaHistoryRowsAreQualifiedAndOnByDefaultAtTheirMeasuredHeadSizes) {
+  struct Case {
+    const char* arch;
+    std::vector<std::uint32_t> heads;
+    std::vector<std::uint32_t> unmeasured;
+  };
+  const std::array<Case, 2> cases{{{"gemma3", {256}, {128}}, {"gemma4", {256, 512}, {256, 1024}}}};
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.arch);
+    auto entry = Model("gemma");
+    auto facts = Facts(c.arch);
+    facts.container = "gguf";
+    facts.attention_head_dims = c.heads;
+    const auto by_default = ResolveSettings(entry, facts, nullptr, false);
+    ASSERT_TRUE(by_default) << by_default.error();
+    EXPECT_EQ(by_default->history_rows.value, 7U);
+    auto off = entry;
+    off.overrides["history_rows"] = std::int64_t{0};
+    const auto zero = ResolveSettings(off, facts, nullptr, false);
+    ASSERT_TRUE(zero) << zero.error();
+    EXPECT_EQ(zero->history_rows.value, 0U);
+    for (const char* container : {"exl3", "safetensors"}) {
+      auto other = facts;
+      other.container = container;
+      const auto resolved = ResolveSettings(entry, other, nullptr, false);
+      ASSERT_TRUE(resolved) << container << ": " << resolved.error();
+      EXPECT_EQ(resolved->history_rows.value, 0U) << container;
+    }
+    auto wide = facts;
+    wide.attention_head_dims = c.unmeasured;
+    const auto unasked = ResolveSettings(entry, wide, nullptr, false);
+    ASSERT_TRUE(unasked) << unasked.error();
+    EXPECT_EQ(unasked->history_rows.value, 0U);
+    auto asked = entry;
+    asked.overrides["history_rows"] = std::int64_t{7};
+    const auto refused = ResolveSettings(asked, wide, nullptr, false);
+    ASSERT_FALSE(refused);
+    EXPECT_THAT(refused.error(), HasSubstr("history_rows needs a qualified multi-row verify"));
+  }
+}
+
+// An unqualified verify (Gemma 2's, which no quality gate has measured;
+// docs/experiments/m35-history-copy-drafts, section 10) refuses an explicit
+// history_rows, unless the server's measurement diagnostic is set; the
+// diagnostic never turns it on by default.
+TEST(ModelSettings, AnUnqualifiedVerifyTakesHistoryRowsOnlyUnderTheMeasurementDiagnostic) {
+  auto entry = Model("gemma");
+  for (const char* arch : {"gemma2"}) {
+    auto facts = Facts(arch);
+    facts.container = "gguf";
+    facts.attention_head_dims = {256, 512};
+    auto asked = entry;
+    asked.overrides["history_rows"] = std::int64_t{7};
+    const auto refused = ResolveSettings(asked, facts, nullptr, false);
+    ASSERT_FALSE(refused) << arch;
+    EXPECT_THAT(refused.error(), HasSubstr("history_rows needs a qualified multi-row verify"));
+    facts.diagnostic_unqualified_verify = true;
+    const auto unasked = ResolveSettings(entry, facts, nullptr, false);
+    ASSERT_TRUE(unasked) << arch << ": " << unasked.error();
+    EXPECT_EQ(unasked->history_rows.value, 0U) << arch;
+    const auto measured = ResolveSettings(asked, facts, nullptr, false);
+    ASSERT_TRUE(measured) << arch << ": " << measured.error();
+    EXPECT_EQ(measured->history_rows.value, 7U) << arch;
+    EXPECT_THAT(measured->history_rows.basis, HasSubstr("diagnostic"));
+  }
 }
 
 TEST(ModelSettings, DraftVocabularyIdentityRequiresFactsForTheSameOverride) {

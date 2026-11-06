@@ -4,6 +4,7 @@
 #include "spec/mappings/dense.h"
 
 #include <array>
+#include <cstdint>
 #include <span>
 #include <string_view>
 
@@ -294,12 +295,13 @@ constexpr std::array kQwen2Dialects{
 // kernel class only: a model of another head size (Llama 3.x 8B and up, Qwen2.5
 // 7B and up: 128) is refused until one passes the experiment's exactness rule,
 // and the default holds for the GGUF container.
+constexpr std::array<std::uint32_t, 1> kDenseVerifyHeads{64};
 constexpr ServingRecipe kDenseServing{.family = "generic",
                                       .name = "default",
                                       .prefill_rows = 4096,
                                       .default_history_rows = 7,
                                       .multirow_verify_qualified = true,
-                                      .multirow_verify_head_dim = 64};
+                                      .multirow_verify_head_dims = kDenseVerifyHeads};
 
 constexpr Mapping kQwen2Mapping{
     .architecture = "qwen2",

@@ -2166,3 +2166,28 @@ accounting at step boundaries in the sanitizer tier.
     under `cross-tsan` (its counting `operator new[]`/`delete[]` duplicate
     TSan's runtime's), so `check:spark`'s TSan step cannot build the whole
     preset as it stands.
+
+## S3g: drafterless history copies on the Gemmas, gated on quality (2026-11-05)
+
+[Report](experiments/m35-history-copy-drafts/README.md#10-the-gemmas-gated-on-quality-slice-s3g-2026-11-05).
+S3 refused `history_rows` on Gemma 3 under a near-tie rule that measured
+agreement with llmpalooza's own decode; VQ showed no GGML backend meets it on
+Gemma. Re-gated on quality under AGENTS.md rule 11, pre-registered
+(`prereg-gemma-quality.json`, `e25d9da0…`): against llama.cpp v0.6.0's
+one-row forward (`tools/reference/history_quality.cc`), the 7-row arm's
+choices stay within llama.cpp's own K-row (2, 4, 8) batch sensitivity
+(Q1), its free generations' NLL within llama.cpp's spread over three ubatch
+settings (Q2), hist_b equals hist (E1) and `HistoryRowsGemmaGpu` holds content
+independence and reproducibility bit for bit (E2). Gemma 3 4B QAT passes
+everything and decodes 2.29 times plain (prefill 1.003 at worst). Gemma 4
+26B-A4B failed Q1's Hrate by one hard choice (21 against a raw-count bound
+of about 20). The orchestrator ordered a disclosed re-registration
+(`prereg-gemma4-quality-v2.json`, `dd41d14c…`): a doubled sample and a
+2σ paired-bootstrap noise term on the count criteria. Under it, 26B-A4B and
+31B pass every criterion, and they decode 1.46 and 1.76 times plain. The
+Gemma 3 and Gemma 4 recipes now mark their verify qualified for head sizes
+256, and 256 and 512, and default `history_rows = 7` (GGUF). Measured on
+spark-b; on the final tree (main `a97baea8` merged) every model's hist
+transcripts are byte-identical to the measured ones under the new default.
+`Gemma4ServingGpu`'s plain controls pin `history_rows = 0` (they count one
+token a wave); `HistoryRowsGemmaGpu` covers the mode.

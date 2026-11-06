@@ -243,14 +243,18 @@ and history-copy drafting (`ProposeHistoryCopyDrafts`, `src/execution/history_dr
 implemented. History-copy drafting beside a drafter measured 0.97 to 1.00 of Qwen3.8-27B's MTP
 decode and is not wired. Without a drafter, the model setting `history_rows`
 ([S3](experiments/m35-history-copy-drafts/README.md)) makes a model speculate from copies of its own
-history. It is **7 by default for GGUF `llama` and `qwen2` models of head size 64** and refused on every
-other recipe or head size. Measured on exactly Llama 3.2 1B Q4_K_M (2.26 times plain, output within 0.17
+history. It is **7 by default for GGUF `llama` and `qwen2` models of head size 64, Gemma 3 (head size 256)
+and Gemma 4 without its assistant (head sizes 256 and 512)** and refused on every other recipe or head size. Measured on exactly Llama 3.2 1B Q4_K_M (2.26 times plain, output within 0.17
 nats of plain's) and Qwen2.5 0.5B FP16 (2.10 times, 0.007 nats). Unmeasured and so off or refused: head
-size 128, `mistral`, EXL3 and safetensors containers, recurrent-state and MoE models. Gemma 3 4B QAT is
-faster with it (1.4 to 1.7 times in round 1) but its output equals plain only up to the model's measured
-batch sensitivity, as llama.cpp's does (its verify against decode matches llama.cpp's ubatch 4 against
-ubatch 1 statistic for statistic, with partings up to 1.7 nats teacher-forced; [VQ](experiments/m35-vq-verify-equivalence/README.md)), which the
-near-tie rule cannot pass, so it is refused. The other paths are exercised by unit tests, not by a reference
+size 128, Gemma 2, `mistral`, EXL3 and safetensors containers, recurrent-state and other MoE models. The
+Gemmas' output equals plain only up to the model's measured batch sensitivity, as llama.cpp's does
+([VQ](experiments/m35-vq-verify-equivalence/README.md)), so they were gated on quality instead (slice S3g,
+pre-registered, [section 10](experiments/m35-history-copy-drafts/README.md#10-the-gemmas-gated-on-quality-slice-s3g-2026-11-05)):
+their choices, teacher-forced under llama.cpp's one-row forward, stay within llama.cpp's own K-row batch
+sensitivity, and their free generations' NLL under it within its own spread across ubatch settings; no
+cross-request leak and bit-reproducible at C1. Gemma 3 4B QAT decodes 2.29 times plain, Gemma 4 26B-A4B 1.46
+and 31B 1.76 times (Gemma 4 passed a second pre-registration with a doubled sample and a bootstrap noise term
+after failing the first by one hard choice). The other paths are exercised by unit tests, not by a reference
 comparison (while device-native sampled verification without per-pass D2H readback and
 GB10 calibration/speed benchmarks remain open), and EXL3 half-bit support compiles the 3
 upstream ExLlamaV3 `mul1` K=1..3 half-bit rates (`1.5, 2.5, 3.5` bpw) on GPU with CPU
@@ -1281,9 +1285,13 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
 - **Template:** `7de1c58e…` (above), native.
 - **Tokenizer:** classic SentencePiece from the GGUF (262,208 tokens);
   184 of 184 corpus encodings equal pinned llama.cpp's.
-- **Decoding:** greedy (device greedy), plain; chat and literal completions,
-  scoring. Speculation is refused. Seeded sampling: not verified for this
-  model.
+- **Decoding:** greedy (device greedy), plain or, by default since slice
+  S3g, drafterless history-copy speculation for greedy requests
+  (`history_rows = 7`, 2.29 times plain decode at C1/C2/C4; qualified on
+  quality against llama.cpp,
+  [S3 section 10](experiments/m35-history-copy-drafts/README.md#10-the-gemmas-gated-on-quality-slice-s3g-2026-11-05);
+  `history_rows = 0` turns it off); chat and literal completions, scoring.
+  Seeded sampling: not verified for this model.
 - **Envelope:** prompt chunks of at most 128 rows, one or two slots at
   context at most 4,096 (default 4,096/128/1), or one slot at an explicit
   context up to 8,448; larger contexts and more slots refuse
@@ -1344,8 +1352,14 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
   a `drafter` (the profile's assistant, `gemma4-assistant`: `1040a029…` for
   26B-A4B, `447a5c20…` for 31B), speculative (three drafts a unit, each pass
   reading the target's cache and final-norm features, one verify; greedy
-  agreement or seeded speculative sampling); chat and literal completions
-  and target likelihoods. Generated thought and tool calls are refused.
+  agreement or seeded speculative sampling); without a drafter, by default
+  since slice S3g, drafterless history-copy speculation for greedy requests
+  (`history_rows = 7`: 1.46 times plain decode on 26B-A4B and 1.76 times on
+  31B at C1/C2/C4; qualified on quality against llama.cpp,
+  [S3 section 10](experiments/m35-history-copy-drafts/README.md#10-the-gemmas-gated-on-quality-slice-s3g-2026-11-05);
+  `history_rows = 0` turns it off; ignored beside the assistant); chat and
+  literal completions and target likelihoods. Generated thought and tool
+  calls are refused.
 - **Engine:** served by the shared engine (D-107) since M3.6's migration
   (slice G2c): the spec the `gemma4` mapping makes of the artifact (composed
   with the `gemma4-assistant` mapping's drafter stage when it speculates),

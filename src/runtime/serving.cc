@@ -570,6 +570,7 @@ Status Server::Start(bool snapshot) {
     if (!facts) {
       return Error(std::format("model {}: {}", entry.name, facts.error()));
     }
+    facts->diagnostic_unqualified_verify = options_.diagnostic_unqualified_history_rows;
     // Its calibration on this machine, if one is recorded for this device,
     // driver and build (calibration.h); a reading costs a small file.
     Llm::CalibrationRecord record;

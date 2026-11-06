@@ -1,0 +1,19 @@
+{
+ "id": "m35-history-copy-prereg-gemma4-quality-v2",
+ "written": "2026-11-05, slice S3g, after prereg-gemma-quality.json's Gemma 4 26B-A4B result and before any native run this file governs",
+ "follows": "Under prereg-gemma-quality.json (v1, SHA-256 e25d9da0151a2f9589f0ae032d2c52bf9fd234837d1ea9788346f0f7618f7fd2) Gemma 4 26B-A4B FAILED Q1 on Hrate: 21 hard choices in 7,187 rows (0.002922) against a bound of 0.002786 (plain's 18 in 7,179 plus the largest K-row envelope, 2 in 7,187); Drate, mean regret, Q2, E1 and E2 passed. That fail stands on record. v1's count bounds were raw sums with no allowance for the counts' own sampling noise (about 20 hard choices, where one count is well inside it). The orchestrator ordered this re-registration (2026-11-05): a doubled sample and count bounds with a stated noise term. Gemma 3 is not re-gated (it passed v1 and is qualified). The 31B, paused under v1 after its reference arms, is gated here only.",
+ "unchanged_from_v1": "the reference (engine, image, truth, arms R1/R2/R3 and their settings), the native arms (plain, hist, hist_b; literal route, greedy, C1, history_rows 0 / 7 / 7, context 4096) with the measurement diagnostic LLMP_DIAGNOSTIC_UNQUALIFIED_HISTORY_ROWS=1, the prompt rendering and tokenization, the scores and statistics (regret, Drate, Hrate with hard_regret_nats 0.5, R, NLL), the envelope (K in 2, 4, 8 on the hist arm's texts), Q2, E1, E2 and the speed rules (speed_max_tokens 128)",
+ "models": {
+  "gemma26": {"artifact": "v1 a1f1c523b126353f0d186dff0602f91651b05d65118006ed48958ae4f275e9e1", "prompts": "all 60 corpus prompts (v1: the 30 of even index)", "max_tokens": 256},
+  "gemma31": {"artifact": "v1 090809981d2909085798273e665a0db58351a8e6029b13bc04ced857c9130943", "prompts": "the 40 corpus prompts of index i with i % 3 != 2 (v1: the 20 with i % 3 == 0)", "max_tokens": 160}
+ },
+ "reuse": "reference arms already generated under v1 for prompts in this selection are reused as they are (llama.cpp's generation is deterministic at fixed settings: v1's R1 scored with zero regret at every position on all three models); the others are generated. Every native arm is run again, on all of this selection, on the tree with main 07677f1d merged.",
+ "Q1_teacher_forced": {
+  "D_and_H": "for each of Drate and Hrate: delta = rate(hist) - rate(plain); sigma = the standard deviation of delta over 10,000 paired bootstrap resamples of the prompts (prompts drawn with replacement, each resample's rates the pooled counts over its rows, Python random.Random(20261105), history_quality.py v2); pass iff delta <= max over K of the envelope's rate + 2 sigma",
+  "R": "as v1: R(hist) <= R(plain) + max over K of the envelope's R",
+  "pass": "all three"
+ },
+ "Q2_free_generation": "as v1: |NLL(hist) - NLL(plain)| <= max - min of NLL over R1, R2, R3",
+ "decision": "the Gemma4 recipe's multi-row verify is qualified for head sizes 256 and 512 iff Q1, Q2, E1 and E2 pass under this file for BOTH gemma26 and gemma31; history_rows = 7 by default (GGUF, no drafter, per-alias history_rows = 0) iff it qualifies and v1's speed rules pass for both. Otherwise the recipe stays refused and the failing criterion is recorded with its numbers.",
+ "provenance": "every governed job prints sha256sum of this file and of prereg-gemma-quality.json first; this file is never edited after the first governed job starts"
+}

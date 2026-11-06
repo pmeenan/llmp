@@ -532,9 +532,11 @@ family" guide, and its long-context scaling work.
       (7 rows) for exactly that class on GGUF, after the re-measured
       uncached-prefill rule passed (median of five runs, 1.048 at worst).
       Gemma 3's multi-row verify equals plain only up to the model's measured
-      batch sensitivity, as llama.cpp's does (slice VQ), so it stays refused;
-      head-128 dense models, other containers and recurrent models are
-      follow-ups.
+      batch sensitivity, as llama.cpp's does (slice VQ); re-gated on quality
+      against llama.cpp (slice S3g, pre-registered), Gemma 3 4B QAT and
+      Gemma 4 26B-A4B and 31B pass and `history_rows = 7` is their GGUF
+      default too (2.29, 1.46 and 1.76 times plain). Head-128 dense models,
+      Gemma 2, other containers and recurrent models are follow-ups.
 **M3.6 generality follow-ups (owner, 2026-10-20).** The M3.6 review of
 2026-10-20 found the one-engine structure met but much family knowledge
 moved down a layer: kernel capabilities whitelist checkpoint shapes,

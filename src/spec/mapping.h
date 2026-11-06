@@ -368,14 +368,17 @@ struct ServingRecipe {
   // verify and rollback are measured to gain (docs/experiments/
   // m35-history-copy-drafts).
   std::uint32_t default_history_rows = 0;
-  // Whether a multi-row verify of this family's target is qualified against
-  // its own one-row decode (output equal except at the engine's measured
-  // near-tie noise), which `history_rows` needs: a recipe that does not
-  // mark it refuses the setting (docs/experiments/m35-history-copy-drafts).
+  // Whether a multi-row verify of this family's target is qualified for
+  // speculation without a drafter, which `history_rows` needs: its output's
+  // quality measured against an independent reference within that
+  // reference's own batch sensitivity (docs/experiments/
+  // m35-history-copy-drafts). A recipe that does not mark it refuses the
+  // setting.
   bool multirow_verify_qualified = false;
-  // ...and only for this head size (the verify's attention kernel class; the
-  // qualification holds for what was measured). 0: any.
-  std::uint32_t multirow_verify_head_dim = 0;
+  // ...and only for models whose every attention head size is listed (the
+  // verify's attention kernel classes; the qualification holds for what was
+  // measured). Empty: any.
+  std::span<const std::uint32_t> multirow_verify_head_dims{};
   std::span<const double> default_wave_costs{};
   std::uint32_t default_draft_vocab = 0;
   double default_depth_cost_ratio = 0;
