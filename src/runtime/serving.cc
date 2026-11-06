@@ -1532,6 +1532,14 @@ Status Server::TearDown() {
           stats->unchanged_writebacks,
           static_cast<double>(stats->unchanged_writeback_bytes) / (1U << 20U), reclaims_short_,
           reclaims_cut_short_, stats->closed_file_reads));
+      // G3: the charges outside the pool that waited for its shed before
+      // their memory was allocated (counts and times only).
+      const auto& w = stats->shed_waits;
+      Log(std::format(
+          "pool shed waits: {} charges marked, {} blocked ({:.3f} ms in all, longest {:.3f} "
+          "ms), {} refused",
+          w.calls, w.blocked, static_cast<double>(w.blocked_ns) / 1e6,
+          static_cast<double>(w.longest_ns) / 1e6, w.refused));
     }
     // What each model's plans and graphs held at the end, and what bringing
     // them back would have cost (the reclaim order's measured inputs):

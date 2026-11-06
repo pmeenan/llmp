@@ -204,6 +204,11 @@ class Family:
     # template opens every conversation with its date block (26 tokens); any
     # reuse past it would be another request's content.
     template_prefix_tokens: int = 0
+    # With a value, every request samples (temperature 1) with the seed SEED
+    # plus its prompt's index (`run --sample SEED`), so each step returns its
+    # logits to the host and the runtime pays its host outputs (G3; the chat
+    # route takes no logprobs); both arms of a comparison must ask the same.
+    sample_seed: int | None = None
 
 
 # The v1 imports of every family (the `artifacts` store, D-118), by
@@ -234,6 +239,12 @@ IMAGE_V1 = _PUBLISHED["qwen-image"]
 LLAMA32_Q8_V1 = _PUBLISHED["llama32-1b-q8_0"]
 LLAMA32_Q4_V1 = _PUBLISHED["llama32-1b-q4_k_m"]
 QWEN25_FP16_V1 = _PUBLISHED["qwen2-fp16"]
+# F4's import of gpt-oss-120b-MXFP4.gguf (docs/experiments/m35-gpt-oss-120b/env.sh).
+GPTOSS_F4 = "46ce308d643a3e368ca26bdbf2d247c46298f794d901f63330d36879eb85eb7c"
+# Its harmony template's leading system message, were the runtime to keep it as a
+# shared prefix (see template_prefix_tokens): G3's priming run (job g3c-prime,
+# 15 requests at C1/C4) reports no cached prompt tokens, so none is reused.
+GPTOSS_SYSTEM_TOKENS = 0
 V1_STORE = "artifacts"  # under the models directory: the one name every tool and test reads
 
 
@@ -306,6 +317,14 @@ FAMILIES = {f.name: f for f in (
            prompt_chars=26000, cells=(1, 4), template_prefix_tokens=26),
     Family("qwen25", "llm", "qwen25", V1_STORE, _dense("qwen25", QWEN25_FP16_V1),
            prompt_chars=26000, cells=(1, 4)),
+    # gpt-oss-120b MXFP4 (M3.5 F4): its import lives in F4's own store, not
+    # yet the published one, so its runs name that store in LLMP_TEST_V1_STORE
+    # (docs/experiments/m35-gpt-oss-120b); its production chunk, four slots.
+    # No baseline; the protocol's default blocks until a same-binary spread.
+    Family("gptoss", "llm", "gptoss", V1_STORE,
+           f'[models.gptoss]\nartifact = "{GPTOSS_F4}"\ncontext = 10240\n'
+           "prefill_chunk = 4096\nmax_slots = 4\n",
+           prompt_chars=26000, cells=(1, 4), template_prefix_tokens=GPTOSS_SYSTEM_TOKENS),
     Family("image", "image", "image", V1_STORE,
            f'[models.image]\ncomposition = "{IMAGE_V1}"\n',
            min_blocks=6, max_blocks=12),
@@ -422,7 +441,7 @@ def arm_env(runtime_env: dict[str, str]) -> dict[str, str]:
 
 # What makes an arm: its binary, its configuration and its diagnostic switches
 # (a record before switches had none).
-ARM_KEYS = ("runtime_sha256", "config_sha256", "runtime_env", "image_pixels_sha256")
+ARM_KEYS = ("runtime_sha256", "config_sha256", "runtime_env", "image_pixels_sha256", "sample_seed")
 
 
 def arm_identity(record: dict, key: str) -> str:
@@ -541,9 +560,59 @@ class Service:
                 self.proc.kill()
                 self.proc.wait()
                 ended["signal"] = "KILL"
+            if self.proc.returncode != 0:
+                # Told to stop, it did not end as the runtime ends on SIGTERM
+                # (status 0): it crashed or was killed while stopping, or died
+                # just before the signal (N3). A death all the same.
+                ended.update(stopped_abnormally(self.proc.returncode, ended["signal"]))
+                self.log.flush()
+                self.log.write(f"harness: {ended['died']}\n".encode())
+                print(f"harness: {ended['died']}", file=sys.stderr, flush=True)
+        else:
+            # It ended on its own, before it was told to: a death the runtime
+            # may not have been able to log (the kernel's OOM killer sends
+            # SIGKILL, G3). Recorded here and at the end of its log, loudly.
+            ended = died(self.proc.returncode)
+            self.log.flush()
+            self.log.write(f"harness: {ended['died']}\n".encode())
+            print(f"harness: {ended['died']}", file=sys.stderr, flush=True)
         ended["returncode"] = self.proc.returncode
         self.log.close()
         return ended
+
+
+def died(returncode: int) -> dict:
+    """What a runtime that ended before it was stopped is recorded as."""
+    if returncode < 0:
+        try:
+            name = signal.Signals(-returncode).name
+        except ValueError:
+            name = f"signal {-returncode}"
+        cause = (" (SIGKILL from outside: look for the kernel's OOM killer in `journalctl -k`)"
+                 if -returncode == signal.SIGKILL else "")
+        return {"signal": None, "exited": name,
+                "died": f"llmp-runtime ended before it was stopped: killed by {name}{cause}"}
+    return {"signal": None, "exited": returncode,
+            "died": f"llmp-runtime ended before it was stopped: exit status {returncode}"}
+
+
+def stopped_abnormally(returncode: int, sent: str) -> dict:
+    """What a runtime that did not end cleanly on SIGTERM is recorded as."""
+    if sent == "KILL":
+        how = "it did not stop within the timeout and was killed"
+    elif returncode < 0:
+        try:
+            how = f"killed by {signal.Signals(-returncode).name}"
+        except ValueError:
+            how = f"killed by signal {-returncode}"
+    else:
+        how = f"exit status {returncode}"
+    return {"died": f"llmp-runtime did not stop cleanly on SIGTERM: {how}"}
+
+
+def death(stop: dict | None) -> str | None:
+    """The death a Service.stop() record reports, if any: a run with one fails."""
+    return (stop or {}).get("died")
 
 
 def port_open(port: int) -> bool:
@@ -799,6 +868,8 @@ def run_cell(port: int, family: Family, corpus: str, first: int, width: int) -> 
                 "temperature": 0, "max_tokens": family.max_tokens,
                 "messages": [{"role": "user",
                               "content": prompt(corpus, first + i, family.prompt_chars)}]}
+        if family.sample_seed is not None:
+            body.update(temperature=1, seed=family.sample_seed + first + i)
         results[i] = stream_chat(port, body, barrier)
 
     threads = [threading.Thread(target=one, args=(i,)) for i in range(width)]
@@ -885,6 +956,8 @@ def llm_run(family: Family, runtime: pathlib.Path, share: pathlib.Path, corpus: 
     record["metrics"] = run_metrics(record, family)
     record["problems"] = sorted({f"{name}: {problem}" for p in passes
                                  for name, c in p["cells"].items() for problem in c["problems"]})
+    if death(record["stop"]):  # a runtime that died fails the run (G3's S4)
+        record["problems"].append(f"runtime: {death(record['stop'])}")
 
 
 def image_run(family: Family, runtime: pathlib.Path, share: pathlib.Path,
@@ -923,6 +996,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     if getattr(args, "cells", None):
         family = dataclasses.replace(
             family, cells=tuple(int(c.strip()) for c in args.cells.split(",")))
+    if getattr(args, "sample", None) is not None:
+        if family.kind != "llm":
+            raise SystemExit("--sample takes an LLM family")
+        family = dataclasses.replace(family, sample_seed=args.sample)
     pixels_pin = image_pixels_pin(family, args.label, args.image_pixels_sha256)
     out = pathlib.Path(args.out).resolve()
     share = pathlib.Path(args.share).expanduser().resolve()
@@ -951,6 +1028,7 @@ def cmd_run(args: argparse.Namespace) -> int:
               "config_template": template,
               "config_sha256": hashlib.sha256(template.encode()).hexdigest(),
               "runtime_env": runtime_env,
+              "sample_seed": family.sample_seed,
               "image_pixels_sha256": pixels_pin,
               "family_spec": dataclasses.asdict(family), "facts": host_facts(), "error": None}
     began = time.monotonic()
@@ -1051,6 +1129,8 @@ def cmd_quality(args: argparse.Namespace) -> int:
     finally:
         if service is not None:
             record["stop"] = service.stop()
+            if death(record["stop"]) and not record["error"]:
+                record["error"] = death(record["stop"])  # it fails the run (G3's S4)
     (out / "quality" / f"{name}.json").write_text(json.dumps(record, indent=1) + "\n")
     shutil.rmtree(run_dir / "data", ignore_errors=True)
     print(json.dumps({"quality": name, "error": record["error"], "score": record.get("score"),
@@ -1104,7 +1184,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
                 + (f" --corpus {args.corpus}" if family.kind == "llm" else "")
                 + (f" --config-template {template}" if template else "")
                 + (f" --image-pixels-sha256 {pins[label]}" if given[label] is not None else "")
-                + "".join(f" --runtime-env {k}={v}" for k, v in env.items()))
+                + "".join(f" --runtime-env {k}={v}" for k, v in env.items())
+                + (f" --sample {args.sample}" if getattr(args, "sample", None) is not None
+                   else ""))
 
     texts = []
     for mine in sessions:
@@ -1186,9 +1268,12 @@ def judge(values: list[float], margin: float, min_blocks: int, max_blocks: int,
 
 def run_spec(spec: dict) -> dict:
     # template_prefix_tokens is a tolerance applied when a run records its
-    # problems, not a workload constant: runs are compared without it.
+    # problems, not a workload constant: runs are compared without it. A run's
+    # sample_seed is its `--sample` option, which every run of a comparison
+    # must share (checked as an arm key in validity).
     return {k: v for k, v in json.loads(json.dumps(spec)).items()
-            if k not in ("min_blocks", "max_blocks", "cells", "template_prefix_tokens")}
+            if k not in ("min_blocks", "max_blocks", "cells", "template_prefix_tokens",
+                         "sample_seed")}
 
 
 def workload_identity(record: dict) -> dict:
@@ -1305,11 +1390,15 @@ def validity(family: Family, mine: list[dict], primes: dict) -> list[str]:
     for label in ("old", "new"):
         runs = [r for b in mine for r in b.values() if r["label"] == label]
         for key, what in zip(ARM_KEYS, ("runtimes", "configurations", "diagnostic switch sets",
-                                      "image output pins")):
+                                      "image output pins", "sampling seeds")):
             seen = sorted({arm_identity(r, key) for r in runs})
             if len(seen) > 1:
                 reasons.append(f"{label} runs used {len(seen)} {what}: "
                                + ", ".join(x[:12] for x in seen))
+    # Both arms' requests must be the same requests: greedy in both, or sampled with one seed.
+    seeds = sorted({arm_identity(r, "sample_seed") for b in mine for r in b.values()})
+    if len(seeds) > 1:
+        reasons.append(f"the runs used {len(seeds)} sampling seeds: " + ", ".join(seeds))
     return reasons
 
 
@@ -1581,6 +1670,9 @@ def main(argv: list[str] | None = None) -> int:
                            help="the session's priming run, kept out of every statistic")
             p.add_argument("--session", help="the session (job) the run belongs to")
             p.add_argument("--cells", help="comma-separated cell widths (e.g. 1,2,4)")
+            p.add_argument("--sample", type=int, metavar="SEED",
+                           help="every request samples with SEED plus its prompt's index, "
+                           "so the runtime returns logits to the host")
             p.add_argument("--keep-data", action="store_true")
     p = sub.add_parser("plan")
     p.add_argument("--family", required=True, choices=sorted(FAMILIES))
@@ -1600,6 +1692,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--new-env", action="append", metavar="NAME=VALUE",
                    help="the new arm's --runtime-env (repeatable)")
     p.add_argument("--first", type=int, default=1)
+    p.add_argument("--sample", type=int, metavar="SEED",
+                   help="both arms' requests sample with SEED plus the prompt's index")
     p.add_argument("--job-runs", type=int,
                    help="measured runs a job (session) at most, each job after its priming run")
     p.add_argument("--steps", help="write each job's steps to PREFIX-NN.steps")

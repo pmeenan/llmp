@@ -11,9 +11,11 @@ import math
 import os
 import pathlib
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import unittest.mock
 
@@ -974,6 +976,115 @@ class RetainedQualityFailure(unittest.TestCase):
                 self.assertEqual(record["stop"]["returncode"], 0)
 
 
+class HarnessDeath(unittest.TestCase):
+    """G3's S4: a runtime that died fails the run, speed and quality alike."""
+
+    def llm_run(self, stopped: dict) -> dict:
+        record: dict = {}
+        with tempfile.TemporaryDirectory() as directory, \
+                unittest.mock.patch.object(gate, "Service") as service, \
+                unittest.mock.patch.object(gate, "MemorySampler"), \
+                unittest.mock.patch.object(gate, "render_config", return_value=""), \
+                unittest.mock.patch.object(gate, "run_cell", return_value={"problems": []}), \
+                unittest.mock.patch.object(gate, "run_metrics", return_value={}):
+            service.return_value.wait_ready.return_value = 1.0
+            service.return_value.stop.return_value = stopped
+            run_dir = pathlib.Path(directory)
+            gate.llm_run(gate.FAMILIES["gemma2"], run_dir / "runtime", run_dir, "corpus",
+                         run_dir, 18115, "", {}, record)
+        return record
+
+    def test_a_death_is_a_speed_run_problem(self):
+        record = self.llm_run(gate.died(-9) | {"returncode": -9})
+        self.assertEqual(len(record["problems"]), 1)
+        self.assertIn("runtime: llmp-runtime ended before it was stopped: killed by SIGKILL",
+                      record["problems"][0])
+        record = self.llm_run({"signal": "TERM", "returncode": -11}
+                              | gate.stopped_abnormally(-11, "TERM"))
+        self.assertIn("SIGSEGV", record["problems"][0])
+        self.assertEqual(self.llm_run({"signal": "TERM", "returncode": 0})["problems"], [])
+
+    def test_a_death_after_scoring_fails_the_quality_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            runtime = root / "runtime"
+            runtime.write_bytes(b"mock runtime")
+            args = gate.argparse.Namespace(
+                family="gemma2", label="old", runtime=str(runtime), out=str(root / "out"),
+                share=str(root), corpus=str(root / "corpus"), port=18116,
+                config_template=None, runtime_env=None, retain_streams=False)
+            body = json.dumps({"choices": [{"prompt_logprobs": [
+                None, {"5": {"logprob": -1.0}}]}]}).encode()
+            with (unittest.mock.patch.object(gate, "load_corpus", return_value="corpus " * 40000),
+                  unittest.mock.patch.object(gate, "check_runtime_env"),
+                  unittest.mock.patch.object(gate, "host_facts", return_value={}),
+                  unittest.mock.patch.object(gate, "Service") as service,
+                  unittest.mock.patch.object(gate, "collect_quality_replies",
+                                             return_value=([], None)),
+                  unittest.mock.patch.object(gate.http.client, "HTTPConnection") as score,
+                  contextlib.redirect_stdout(io.StringIO())):
+                score.return_value.getresponse.return_value.status = 200
+                score.return_value.getresponse.return_value.read.return_value = body
+                service.return_value.stop.return_value = gate.died(-9) | {"returncode": -9}
+                self.assertEqual(gate.cmd_quality(args), 1)
+            record = json.loads((root / "out/quality/gemma2-quality-old.json").read_text())
+            self.assertEqual(record["score"]["tokens"], 1)
+            self.assertIn("killed by SIGKILL", record["error"])
+
+    def test_an_unclean_stop_on_term_is_a_death(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = pathlib.Path(tmp)
+            service = gate.Service.__new__(gate.Service)
+            service.log = open(run / "runtime.log", "wb")
+            service.proc = subprocess.Popen(
+                ["sh", "-c", "trap 'exit 3' TERM; echo up; while :; do sleep 0.05; done"],
+                stdout=service.log, stderr=subprocess.STDOUT)
+            deadline = time.monotonic() + 5
+            while (run / "runtime.log").read_text() != "up\n" and time.monotonic() < deadline:
+                time.sleep(0.01)
+            with contextlib.redirect_stderr(io.StringIO()):
+                ended = service.stop()
+            self.assertEqual(ended["signal"], "TERM")
+            self.assertEqual(ended["returncode"], 3)
+            self.assertIn("did not stop cleanly on SIGTERM: exit status 3", gate.death(ended))
+            self.assertIn("exit status 3", (run / "runtime.log").read_text())
+        self.assertIn("was killed", gate.stopped_abnormally(-9, "KILL")["died"])
+        self.assertIsNone(gate.death({"signal": "TERM", "returncode": 0}))
+
+
+class Sample(unittest.TestCase):
+    def test_requests_sample_with_a_seed_only_when_the_run_does(self):
+        bodies = []
+
+        def stream(port, body, barrier, raw=None):
+            bodies.append(body)
+            return {"error": "stop here"}
+
+        family = gate.FAMILIES["llama32"]
+        with unittest.mock.patch.object(gate, "stream_chat", side_effect=stream):
+            gate.run_cell(1, family, "line\n" * 4000, 0, 1)
+            gate.run_cell(1, gate.dataclasses.replace(family, sample_seed=7), "line\n" * 4000, 3,
+                          1)
+        self.assertEqual(bodies[0]["temperature"], 0)
+        self.assertNotIn("seed", bodies[0])
+        self.assertEqual(bodies[1]["temperature"], 1)
+        self.assertEqual(bodies[1]["seed"], 10)
+        self.assertNotIn("logprobs", bodies[1])
+        self.assertIn("sample_seed", gate.ARM_KEYS)
+
+    def test_a_sampled_run_keeps_its_family_constants_and_one_seed(self):
+        spec = gate.dataclasses.asdict(gate.FAMILIES["llama32"])
+        self.assertEqual(gate.run_spec(dict(spec, sample_seed=1)), gate.run_spec(spec))
+        family = gate.FAMILIES["llama32"]
+        prime = dict(prime_record("llama32"), sample_seed=1)
+        blocks = [{p: dict(record("llama32", 1, p, {"C1.prefill_s": 1.0}), sample_seed=1,
+                           family_spec=dict(spec, sample_seed=1)) for p in range(4)}]
+        self.assertEqual(gate.validity(family, blocks, {"llama32-s1": prime}), [])
+        blocks[0][1]["sample_seed"] = None  # one new run greedy
+        reasons = gate.validity(family, blocks, {"llama32-s1": prime})
+        self.assertTrue(any("sampling seeds" in reason for reason in reasons), reasons)
+
+
 class QualityConcurrency(unittest.TestCase):
     def test_default_concurrency_runs_serially_and_keeps_prompt_order(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1102,6 +1213,28 @@ class QualityConcurrency(unittest.TestCase):
 
 
 class Service(unittest.TestCase):
+    def test_a_runtime_that_died_on_its_own_is_recorded_loudly(self):
+        # G3: the OOM killer's SIGKILL leaves no line in the runtime's own
+        # log; the harness records it there and in its result.
+        with tempfile.TemporaryDirectory() as tmp:
+            run = pathlib.Path(tmp)
+            service = gate.Service.__new__(gate.Service)
+            service.log = open(run / "runtime.log", "wb")
+            service.proc = subprocess.Popen(["sh", "-c", "echo swap; kill -9 $$"],
+                                            stdout=service.log, stderr=subprocess.STDOUT)
+            service.proc.wait()
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                ended = service.stop()
+            self.assertEqual(ended["returncode"], -9)
+            self.assertEqual(ended["exited"], "SIGKILL")
+            self.assertIsNone(ended["signal"])
+            log = (run / "runtime.log").read_text()
+            self.assertTrue(log.startswith("swap\n"))
+            self.assertIn("killed by SIGKILL", log)
+            self.assertIn("OOM killer", err.getvalue())
+        self.assertEqual(gate.died(3)["exited"], 3)
+        self.assertIn("exit status 3", gate.died(3)["died"])
+
     def test_a_runtime_already_on_the_port_is_refused(self):
         with socket.socket() as listener, tempfile.TemporaryDirectory() as tmp:
             listener.bind(("127.0.0.1", 0))

@@ -36,9 +36,38 @@ bool PagedNode::ChargeRuntime(catalog::ExtentId& held, std::uint64_t& charged, s
     charged = charge;
     return true;
   }
+  // The catalog's charge, `size` (0: none), in place of what `held` books.
+  const auto book = [&](std::uint64_t size) -> Status {
+    if (size != 0) {
+      auto extent = catalog_.AddExtent({.domain = domain_,
+                                        .memory_class = MemoryClass::kRuntime,
+                                        .recovery = catalog::Recovery::kPinned,
+                                        .size = Bytes(size),
+                                        .content = {}},
+                                       true);
+      if (!extent) {
+        return Error(std::format("charging the {}", what));
+      }
+      if (held.valid()) {
+        if (!catalog_.ReleasePinned(held) || !catalog_.RemoveExtent(held)) {
+          (void)catalog_.ReleasePinned(*extent);
+          (void)catalog_.RemoveExtent(*extent);
+          return Error(std::format("forgetting the {}' charge", what));
+        }
+      }
+      held = *extent;
+    } else if (held.valid()) {
+      if (!catalog_.ReleasePinned(held) || !catalog_.RemoveExtent(held)) {
+        return Error(std::format("forgetting the {}' charge", what));
+      }
+      held = {};
+    }
+    return {};
+  };
   bool fits = true;
   auto changed = RegionCatalog(
       [&]() -> Status {
+        ForgetStaleCharges();
         const std::uint64_t occupancy = catalog_.OccupancyOf(domain_).Total().value();
         const std::uint64_t others = occupancy - std::min(occupancy, charged);
         if (charge > charged && !force &&
@@ -49,36 +78,35 @@ bool PagedNode::ChargeRuntime(catalog::ExtentId& held, std::uint64_t& charged, s
           }
           return {};
         }
-        if (charge != 0) {
-          auto extent = catalog_.AddExtent({.domain = domain_,
-                                            .memory_class = MemoryClass::kRuntime,
-                                            .recovery = catalog::Recovery::kPinned,
-                                            .size = Bytes(charge),
-                                            .content = {}},
-                                           true);
-          if (!extent) {
-            return Error(std::format("charging the {}", what));
-          }
-          if (held.valid()) {
-            if (!catalog_.ReleasePinned(held) || !catalog_.RemoveExtent(held)) {
-              (void)catalog_.ReleasePinned(*extent);
-              (void)catalog_.RemoveExtent(*extent);
-              return Error(std::format("forgetting the {}' charge", what));
-            }
-          }
-          held = *extent;
-        } else if (held.valid()) {
-          if (!catalog_.ReleasePinned(held) || !catalog_.RemoveExtent(held)) {
-            return Error(std::format("forgetting the {}' charge", what));
-          }
-          held = {};
-        }
+        if (auto booked = book(charge); !booked) return booked;
+        // A larger charge displaces the pool's empty handles: shed them
+        // now, so the caller's allocation follows their release (below).
+        if (charge > charged) scheduler_->RebalancePool();
         return {};
       },
       std::format("charging {}", what));
   if (!changed) {
     // Only the count is kept; the catalog's charge is what it was.
     return force;
+  }
+  if (fits && charge > charged) {
+    // The caller allocates what it was charged for (host memory, outside
+    // the pool) when this returns: the handles the larger charge displaced
+    // are released first, so physical use stays within the budget at that
+    // allocation, not only once the lane's next turn sheds them (G3). If
+    // the pool could not give them back, the charge is refused (forced, it
+    // stands, counted and logged).
+    std::uint64_t excess = 0;
+    if (!SettleShed(what, &excess) && !force) {
+      if (shortfall != nullptr) *shortfall = excess;
+      if (RegionCatalog([&]() -> Status { return book(charged); },
+                        std::format("returning the refused {}' charge", what))) {
+        return false;
+      }
+      // The larger charge stays booked: its count follows it.
+      charged = charge;
+      return false;
+    }
   }
   if (fits) {
     charged = charge;
@@ -384,6 +412,7 @@ std::expected<sc::SchedulerStats, std::string> PagedNode::Stats() {
     return std::unexpected(r.error());
   }
   stats.backing_creates = backing_create_stats();
+  stats.shed_waits = shed_wait_counts();
   return stats;
 }
 

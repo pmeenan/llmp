@@ -879,6 +879,8 @@ class PagedNode {
     return backing_lane_ != nullptr ? backing_lane_->create_stats()
                                     : scheduler::BackingCreateStats{};
   }
+  // The charges' waits for the pool's sheds (G3; any thread, a snapshot).
+  scheduler::ShedWaitCounts shed_wait_counts() const;
   scheduler::BackingCreateCounts backing_create_counts() const {
     return backing_lane_ != nullptr ? backing_lane_->create_counts()
                                     : scheduler::BackingCreateCounts{};
@@ -1098,6 +1100,17 @@ class PagedNode {
                     bool* over_budget = nullptr);
   Status Region(scheduler::RegionWork work, std::string_view what);
   Status RegionCatalog(std::function<Status()> mutation, std::string_view what);
+  // The driver, after a charge for memory outside the pool (host payments,
+  // pinned staging) shed the pool's empty handles it displaced (G3): waits
+  // until they are released, never for a pool regrowing within its
+  // headroom, under the node's patience. False, with what the pool still
+  // holds past the headroom in `excess_bytes`, when it could not give them
+  // back (a release refused or of unknown outcome, or a hang cancelled):
+  // the caller refuses the charge, or, forced, keeps it (counted, logged).
+  bool SettleShed(std::string_view what, std::uint64_t* excess_bytes);
+  // The scheduler's thread, in a charge's transaction: charges whose
+  // forgetting failed (their transaction never ran), forgotten now.
+  void ForgetStaleCharges();
   struct OpenRequest {
     // Extra closure/catalog/held capacities, destroyed before their refund.
     ~OpenRequest();
@@ -1173,6 +1186,15 @@ class PagedNode {
   QuietPatience own_patience_{settings_.quiet};
   Patience* patience_ = nullptr;
   std::uint64_t hang_cancels_ = 0;
+  // SettleShed's counts (shed_wait_counts), and the charges whose
+  // forgetting failed (ForgetStaleCharges; the driver adds, a transaction
+  // the driver waits for takes).
+  std::atomic<std::uint64_t> shed_calls_{0};
+  std::atomic<std::uint64_t> shed_blocked_{0};
+  std::atomic<std::uint64_t> shed_blocked_ns_{0};
+  std::atomic<std::uint64_t> shed_longest_ns_{0};
+  std::atomic<std::uint64_t> shed_refused_{0};
+  std::vector<catalog::ExtentId> stale_charges_;
   std::atomic<std::uint64_t> waits_ended_{0};  // part of progress()
   std::unique_ptr<providers::VmmProvider> memory_;
   std::unique_ptr<providers::DeviceExecution> execution_;

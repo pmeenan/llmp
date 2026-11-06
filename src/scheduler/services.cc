@@ -728,18 +728,21 @@ bool HandleReserve::EndRefill(std::optional<providers::BackingId> created, bool 
                               bool known_failure) {
   std::lock_guard lock(mutex_);
   --creating_;
+  ++refills_ended_;
   ++version_;
   if (lost) ++lost_;
   // Never raised: a drain's lowered ceiling stays (a shed the provider
   // refused may have left the pool above it).
   if (known_failure && managed_) ceiling_ = std::min(ceiling_, RemainingLocked());
   if (!created) return false;
-  if (drained_ || RemainingLocked() >= ceiling_) {
-    // The ceiling fell, or a drain began, meanwhile: shed, not kept, so
-    // the lane's release accounts for it (a refusal keeps it, an unknown
-    // outcome counts it lost) and a drain waits for it.
+  if (drained_ || RemainingLocked() >= ceiling_ || (managed_ && RemainingLocked() >= allowed_)) {
+    // The ceiling fell, a drain began, or a charge lowered the headroom,
+    // meanwhile: shed, not kept, so the lane's release accounts for it (a
+    // refusal keeps it, an unknown outcome counts it lost) and a drain, or
+    // the charge (Mark), waits for it.
     shed_.push_back(*created);
     ++shedding_;
+    ++shed_total_;
     return false;
   }
   kept_.push_back(*created);
@@ -760,6 +763,7 @@ bool HandleReserve::Rebalance(std::size_t headroom, std::size_t transients, std:
   // Never past its ceiling either: a drain's shed the provider refused is
   // shed again here, after the lane's next command.
   const std::size_t most = std::min(allowed, ceiling_);
+  allowed_ = allowed;
   std::size_t shed = 0;
   if (!shed_refused_ && HeldLocked() > most) {
     shed = std::min(kept_.size(), HeldLocked() - most);
@@ -768,7 +772,13 @@ bool HandleReserve::Rebalance(std::size_t headroom, std::size_t transients, std:
       kept_.pop_back();
     }
     shedding_ += shed;
+    shed_total_ += shed;
   }
+  // What stays past the headroom: a refused shed's handles (skipped until
+  // the lane's next command), or backing lost to unknown outcomes. A create
+  // in flight is not: it is shed when it lands (EndRefill).
+  const std::size_t held = kept_.size() + lost_;
+  unshed_ = held > allowed ? held - allowed : 0;
   // Everything it holds counts here, the handles on their way out too:
   // what it may create is certainly within the headroom.
   const std::size_t pooled = RemainingLocked() + shedding_;
@@ -793,6 +803,7 @@ std::size_t HandleReserve::SetCeiling(std::size_t ceiling) {
       kept_.pop_back();
     }
     shedding_ += shed;
+    shed_total_ += shed;
   }
   grant_ = 0;
   ++version_;
@@ -808,6 +819,8 @@ void HandleReserve::Shed(std::size_t released, std::span<const providers::Backin
                          std::size_t lost) {
   std::lock_guard lock(mutex_);
   shedding_ -= std::min(shedding_, released + refused.size() + lost);
+  settled_total_ += released + refused.size() + lost;
+  refused_total_ += refused.size() + lost;
   lost_ += lost;  // may still exist: counted, never kept again
   if (!refused.empty()) {
     // Still there, still the pool's: released at teardown, or shed again
@@ -823,9 +836,46 @@ std::vector<providers::BackingId> HandleReserve::TakeAll() {
   std::vector<providers::BackingId> all = std::exchange(kept_, {});
   all.insert(all.end(), shed_.begin(), shed_.end());
   shedding_ -= std::min(shedding_, shed_.size());
+  settled_total_ += shed_.size();
   shed_.clear();
   ++version_;
   return all;
+}
+
+HandleReserve::ShedMark HandleReserve::Mark() const {
+  std::lock_guard lock(mutex_);
+  ShedMark mark{.shed = shed_total_, .refills = refills_ended_, .refused = refused_total_};
+  if (creating_ != 0) {
+    // A refill in flight past the headroom (or the ceiling, or any while
+    // drained) is shed when it lands: the mark waits for it to end and be
+    // released. One within the headroom is the pool regrowing: not waited for.
+    const std::size_t most = std::min(allowed_, ceiling_);
+    const std::size_t held = kept_.size() + lost_ + creating_;
+    const std::size_t owed =
+        drained_ ? creating_ : (held > most ? std::min(creating_, held - most) : 0);
+    if (owed != 0) {
+      mark.refills += creating_;
+      mark.shed += owed;
+    }
+  }
+  return mark;
+}
+
+bool HandleReserve::Settled(const ShedMark& mark) const {
+  std::lock_guard lock(mutex_);
+  // An owed create that landed kept after all (the headroom rose
+  // meanwhile) was never shed: what was shed by then is the target.
+  return refills_ended_ >= mark.refills && settled_total_ >= std::min(mark.shed, shed_total_);
+}
+
+bool HandleReserve::Fits(const ShedMark& mark, std::size_t* excess) const {
+  std::lock_guard lock(mutex_);
+  if (!managed_) return true;
+  const std::size_t held = kept_.size() + lost_;
+  const std::size_t past = held > allowed_ ? held - allowed_ : 0;
+  const bool fits = unshed_ == 0 && (refused_total_ == mark.refused || past == 0);
+  if (!fits && excess != nullptr) *excess = std::max<std::size_t>({unshed_, past, 1});
+  return fits;
 }
 
 std::size_t HandleReserve::target() const {
@@ -1532,6 +1582,27 @@ std::size_t BackingService::DrainReserve(std::size_t ceiling) {
   if (memory_ == nullptr) return 0;
   const std::uint64_t before = released_.load(std::memory_order_acquire);
   if (reserve_.SetCeiling(ceiling) == 0 && reserve_.settling() == 0) return 0;
+  return WaitShed(before);
+}
+
+bool BackingService::AwaitShed(const HandleReserve::ShedMark& mark, std::chrono::nanoseconds most) {
+  if (memory_ == nullptr || reserve_.Settled(mark)) return true;
+  std::unique_lock lock(mu_);
+  if (worker_running_) {
+    lock.unlock();
+    Wake();
+    lock.lock();
+    (void)cv_.wait_for(lock, most, [&] { return reserve_.Settled(mark) || !worker_running_; });
+    if (worker_running_) return reserve_.Settled(mark);
+  }
+  // No lane runs (before Run, inline lanes, after the join): the provider
+  // is this thread's to call, and Run starts on no other.
+  lock.unlock();
+  (void)ReleaseShed();
+  return reserve_.Settled(mark);
+}
+
+std::size_t BackingService::WaitShed(std::uint64_t before) {
   std::unique_lock lock(mu_);
   if (worker_running_) {
     lock.unlock();

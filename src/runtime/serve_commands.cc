@@ -980,7 +980,12 @@ std::string Table::Json() const {
   }
   const auto stats = server_.node().Stats();
   std::string creates = "null";
+  std::string shed_waits = "null";
   if (stats) {
+    const auto& w = stats->shed_waits;
+    shed_waits =
+        std::format(R"({{"calls":{},"blocked":{},"blocked_ns":{},"longest_ns":{},"refused":{}}})",
+                    w.calls, w.blocked, w.blocked_ns, w.longest_ns, w.refused);
     const auto& c = stats->backing_creates;
     creates = std::format(
         R"({{"startup_pool_creates":{},"post_init_creates":{},"reserve_attempts":{},"reserve_failures":{},)"
@@ -997,7 +1002,8 @@ std::string Table::Json() const {
       "\"memory_mode\":{},\"created_backings\":{},\"released_backings\":{},\"live_backings\":{},"
       "\"reserve_available\":{},\"reserve_target\":{},"
       "\"native_token_history_bytes\":{},\"native_token_catalog_bytes\":{},"
-      "\"backing_creates\":{},\"mem_available_start\":{},\"mem_available_low\":{},\n "
+      "\"backing_creates\":{},\"shed_waits\":{},\"mem_available_start\":{},\"mem_available_low\":{}"
+      ",\n "
       "\"models\":{{\n  {}}},\n"
       " \"problems\":[{}],\n \"positioning\":[\n  {}],\n \"rows\":[\n  {}]}}\n",
       o_.handoff ? "true" : "false", o_.context_tokens, o_.continue_tokens, o_.cycles,
@@ -1006,8 +1012,8 @@ std::string Table::Json() const {
       server_.node().CreatedBackings(), server_.node().ReleasedBackings(),
       server_.node().LiveBackings(), server_.node().ReserveAvailable(),
       server_.node().ReserveTarget(), server_.token_history_bytes(), server_.token_catalog_bytes(),
-      creates, server_.memory().start(), server_.memory().all(), models, problems, positioning,
-      rows);
+      creates, shed_waits, server_.memory().start(), server_.memory().all(), models, problems,
+      positioning, rows);
 }
 
 }  // namespace

@@ -338,6 +338,19 @@ class Service:
                 self.proc.kill()
                 self.proc.wait()
                 ended["signal"] = "KILL"
+            if self.proc.returncode != 0:
+                # Told to stop, it did not end as the runtime ends on SIGTERM
+                # (status 0): it crashed or was killed while stopping, or died
+                # just before the signal (N3). A death all the same.
+                ended.update(speed_gate.stopped_abnormally(self.proc.returncode, ended["signal"]))
+                self.log.flush()
+                self.log.write(f"harness: {ended['died']}\n".encode())
+                print(f"harness: {ended['died']}", file=sys.stderr, flush=True)
+        else:
+            ended = speed_gate.died(self.proc.returncode)  # loudly, as speed_gate's (G3)
+            self.log.flush()
+            self.log.write(f"harness: {ended['died']}\n".encode())
+            print(f"harness: {ended['died']}", file=sys.stderr, flush=True)
         ended["returncode"] = self.proc.returncode
         self.log.close()
         return ended
@@ -576,6 +589,8 @@ def evaluate_arm(
     finally:
         if service is not None:
             record["stop"] = service.stop()
+            if speed_gate.death(record["stop"]) and not record.get("error"):
+                record["error"] = speed_gate.death(record["stop"])  # it fails the run (G3's S4)
         if not keep_data:
             shutil.rmtree(run_dir / "data", ignore_errors=True)
 

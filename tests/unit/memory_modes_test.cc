@@ -10,6 +10,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -744,9 +745,10 @@ TEST(BackingServicePool, ConcurrentPagingRebalancesAndDrainsLoseNoHandle) {
 
 class PagedNodePool : public ::testing::Test {
  protected:
-  void Open(std::optional<en::NodePool> pool, std::uint64_t extents) {
+  void Open(std::optional<en::NodePool> pool, std::uint64_t extents,
+            std::chrono::milliseconds quiet = std::chrono::minutes(10)) {
     node_ = std::make_unique<en::PagedNode>(
-        en::NodeSettings{.compute_streams = 1, .slots = 1, .slot_bytes = kExtent});
+        en::NodeSettings{.compute_streams = 1, .slots = 1, .slot_bytes = kExtent, .quiet = quiet});
     ASSERT_TRUE(node_->Open());
     fixed_ = node_->catalog().OccupancyOf(node_->domain()).Total().value();
     fixed_backings_ = node_->LiveBackings();
@@ -754,7 +756,10 @@ class PagedNodePool : public ::testing::Test {
     ASSERT_TRUE(node_->Start(Bytes(budget_), pool));
   }
   void TearDown() override {
+    pr::fake::BeforePinnedAllocation(nullptr);
     if (node_ != nullptr) {
+      Fake().Hook(pr::fake::Operation::kCreate, nullptr);
+      Fake().Hook(pr::fake::Operation::kRelease, nullptr);
       EXPECT_TRUE(node_->TearDown({}));
       EXPECT_EQ(node_->LiveBackings(), 0U);
     }
@@ -796,6 +801,12 @@ class PagedNodePool : public ::testing::Test {
     }
     return false;
   }
+
+  pr::fake::FakeDeviceMemory& Fake() {
+    return static_cast<pr::fake::FakeDeviceMemory&>(node_->memory());
+  }
+  // The pool's empty handles the provider holds now (no scheduler turn).
+  std::uint64_t Pooled() { return node_->LiveBackings() - fixed_backings_; }
 
   std::unique_ptr<en::PagedNode> node_;
   std::uint64_t fixed_ = 0;
@@ -863,6 +874,254 @@ TEST_F(PagedNodePool, ChargesOutsideThePoolShrinkItAndPhysicalUseStaysWithinTheB
   EXPECT_TRUE(WithinBudget());
   ASSERT_TRUE(node_->SetRequestCharge(0, &shortfall));
   EXPECT_TRUE(Holds(6));
+}
+
+// G3: a charge outside the pool returns only once the pool's handles it
+// displaced are released, so the memory its caller allocates next (host
+// payments, pinned staging) never sits beside them: physical use is within
+// the budget at that allocation, not only after the lane's next turn. In
+// dedicated mode the pool fills the budget's headroom, and gpt-oss-120b's
+// 6,144-row scoring chunk (several GB of pinned outputs and host results)
+// exhausted the host before the lane shed, and the OOM killer ended the
+// runtime. The provider's live backings are read first, before the
+// occupancy's Call gives the scheduler and the lane another turn.
+TEST_F(PagedNodePool, AChargeOutsideThePoolReleasesTheHandlesItDisplacesBeforeItReturns) {
+  Open(en::NodePool{.ceiling = Bytes(64 * kExtent), .fill = true}, 12);
+  node_->SetHostFloor(0);  // every host byte charged (the runtime sets its plan floor)
+  node_->Run();
+  const auto within_now = [&] {
+    const std::uint64_t pooled = node_->LiveBackings() - fixed_backings_;
+    return Occupancy() + (pooled * kExtent) <= node_->budget().value();
+  };
+  ASSERT_TRUE(within_now());
+  const std::uint64_t before = Occupancy();
+  std::uint64_t shortfall = 0;
+  ASSERT_TRUE(node_->SetTokenCharge(2 * kExtent, &shortfall));
+  EXPECT_TRUE(within_now());
+  ASSERT_TRUE(node_->SetRequestCharge(kExtent, &shortfall));
+  EXPECT_TRUE(within_now());
+  ASSERT_TRUE(node_->ChargeHost(3 * kExtent, false));
+  EXPECT_TRUE(within_now());
+  // At the allocation itself (S3), not only once Pinned returns: the
+  // handles the staging displaced are already gone when the provider
+  // allocates it, and its charge is already booked.
+  std::vector<llmp::catalog::ExtentId> staging;
+  std::optional<std::uint64_t> pooled_at_allocation;
+  pr::fake::BeforePinnedAllocation(
+      [&](std::size_t) {  // the most at any pinned allocation in the call
+        pooled_at_allocation = std::max<std::uint64_t>(pooled_at_allocation.value_or(0),
+                                                       node_->LiveBackings() - fixed_backings_);
+      });
+  const std::uint64_t charged_before = Occupancy();
+  auto pinned = node_->Pinned(3 * kExtent, 0, staging);
+  pr::fake::BeforePinnedAllocation(nullptr);
+  ASSERT_TRUE(pinned) << pinned.error();
+  ASSERT_TRUE(pooled_at_allocation.has_value());
+  EXPECT_LE(charged_before + (3 * kExtent) + (*pooled_at_allocation * kExtent),
+            node_->budget().value());
+  EXPECT_TRUE(within_now());
+  EXPECT_EQ(staging.size(), 1U);
+  const std::uint64_t charged = Occupancy();
+  EXPECT_GE(charged, before + 9 * kExtent);
+  const std::uint64_t left = node_->budget().value() - charged;
+  EXPECT_TRUE(Holds(left / kExtent));
+  // Past the budget's headroom, pinned staging is refused before anything
+  // is allocated or charged, and the pool keeps what it holds.
+  bool over = false;
+  EXPECT_FALSE(node_->Pinned(left + kExtent, 0, staging, &over));
+  EXPECT_TRUE(over);
+  EXPECT_EQ(staging.size(), 1U);
+  EXPECT_EQ(Occupancy(), charged);
+  EXPECT_TRUE(WithinBudget());
+  node_->UnchargeHost(3 * kExtent);
+  ASSERT_TRUE(node_->SetTokenCharge(0, &shortfall));
+  ASSERT_TRUE(node_->SetRequestCharge(0, &shortfall));
+  EXPECT_TRUE(Holds((left / kExtent) + 6));  // the pool grows back, lazily, within the headroom
+  EXPECT_TRUE(WithinBudget());
+}
+
+namespace {
+// Holds a provider call (a hook on the lane's thread) until opened.
+class Gate {
+ public:
+  void Enter() {
+    std::unique_lock lock(mutex_);
+    ++entered_;
+    cv_.notify_all();
+    cv_.wait(lock, [&] { return open_; });
+  }
+  bool WaitEntered(std::chrono::milliseconds most) {
+    std::unique_lock lock(mutex_);
+    return cv_.wait_for(lock, most, [&] { return entered_ != 0; });
+  }
+  void Open() {
+    std::lock_guard lock(mutex_);
+    open_ = true;
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  int entered_ = 0;
+  bool open_ = false;
+};
+}  // namespace
+
+// G3's B1: a charge waits for the sheds it caused, never for the pool
+// regrowing within its headroom. Regrowth here is a create held at the
+// provider: a charge that sheds nothing returns while that create is still
+// in flight (the old wait, for the pool to settle, blocked until it ended).
+TEST_F(PagedNodePool, AChargeDoesNotWaitForThePoolRegrowingWithinItsHeadroom) {
+  Open(en::NodePool{.ceiling = Bytes(64 * kExtent), .fill = true}, 12);
+  node_->SetHostFloor(0);
+  node_->Run();
+  std::uint64_t shortfall = 0;
+  ASSERT_TRUE(node_->SetTokenCharge(8 * kExtent, &shortfall));
+  ASSERT_TRUE(Holds(4));
+  Gate gate;
+  Fake().Hook(pr::fake::Operation::kCreate, [&] { gate.Enter(); });
+  ASSERT_TRUE(node_->SetTokenCharge(0, &shortfall));  // the next turn grants 8 creates
+  (void)Occupancy();                                  // that turn
+  ASSERT_TRUE(gate.WaitEntered(std::chrono::seconds(5)));
+  std::atomic<bool> done = false;
+  bool fits = false;
+  std::thread charge([&] {
+    std::uint64_t missing = 0;
+    fits = node_->SetRequestCharge(kExtent, &missing);
+    done = true;
+  });
+  const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!done && std::chrono::steady_clock::now() < give_up)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  const bool returned_during_regrowth = done;
+  gate.Open();
+  Fake().Hook(pr::fake::Operation::kCreate, nullptr);
+  charge.join();
+  EXPECT_TRUE(returned_during_regrowth);
+  EXPECT_TRUE(fits);
+  EXPECT_TRUE(Holds(11));  // the regrowth ends within the smaller headroom
+  EXPECT_TRUE(WithinBudget());
+  EXPECT_GE(node_->shed_wait_counts().calls, 1U);
+}
+
+// A create in flight while the pool keeps nothing, then a charge that
+// leaves no headroom: the create is shed when it lands (EndRefill), and
+// the charge returns only once it is released.
+TEST_F(PagedNodePool, AChargeWaitsForACreateInFlightPastItsHeadroom) {
+  Open(en::NodePool{.ceiling = Bytes(64 * kExtent), .fill = true}, 12);
+  node_->SetHostFloor(0);
+  node_->Run();
+  std::uint64_t shortfall = 0;
+  ASSERT_TRUE(node_->SetTokenCharge(12 * kExtent, &shortfall));
+  ASSERT_TRUE(Holds(0));
+  Gate gate;
+  Fake().Hook(pr::fake::Operation::kCreate, [&] { gate.Enter(); });
+  ASSERT_TRUE(node_->SetTokenCharge(11 * kExtent, &shortfall));  // a grant of one
+  (void)Occupancy();
+  ASSERT_TRUE(gate.WaitEntered(std::chrono::seconds(5)));
+  std::atomic<bool> done = false;
+  bool fits = false;
+  std::uint64_t pooled_at_return = ~std::uint64_t{0};
+  std::thread charge([&] {
+    std::uint64_t missing = 0;
+    fits = node_->SetRequestCharge(kExtent, &missing);
+    pooled_at_return = Pooled();
+    done = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_FALSE(done);  // the create it displaced is still in flight
+  gate.Open();
+  Fake().Hook(pr::fake::Operation::kCreate, nullptr);
+  charge.join();
+  EXPECT_TRUE(fits);
+  EXPECT_EQ(pooled_at_return, 0U);
+  EXPECT_GE(node_->shed_wait_counts().blocked, 1U);
+  EXPECT_TRUE(WithinBudget());
+}
+
+// G3's S2: a release the provider refuses leaves the handle in the pool, so
+// the charge that displaced it is refused cleanly (its catalog charge
+// returned, a shortfall reported, nothing allocated) instead of letting
+// memory be allocated beside it.
+TEST_F(PagedNodePool, AChargeWhoseShedIsRefusedIsRefusedItself) {
+  Open(en::NodePool{.ceiling = Bytes(64 * kExtent), .fill = true}, 12);
+  node_->SetHostFloor(0);
+  node_->Run();
+  ASSERT_TRUE(Holds(12));
+  const std::uint64_t before = Occupancy();
+  Fake().FailNext(pr::fake::Operation::kRelease, ProviderError::kFailed);
+  std::uint64_t shortfall = 0;
+  EXPECT_FALSE(node_->SetRequestCharge(2 * kExtent, &shortfall));
+  EXPECT_GE(shortfall, kExtent);
+  EXPECT_EQ(Occupancy(), before);
+  EXPECT_EQ(node_->shed_wait_counts().refused, 1U);
+  EXPECT_TRUE(WithinBudget());
+  // Pinned staging the same way: refused before anything is allocated.
+  ASSERT_TRUE(Holds(12));
+  // The refusal stands until the lane's next command: the charge's
+  // Rebalance skips the shed, and the pool is past the headroom at once.
+  int allocations = 0;
+  pr::fake::BeforePinnedAllocation([&](std::size_t) { ++allocations; });
+  std::vector<llmp::catalog::ExtentId> staging;
+  bool over = false;
+  EXPECT_FALSE(node_->Pinned(2 * kExtent, 0, staging, &over));
+  pr::fake::BeforePinnedAllocation(nullptr);
+  EXPECT_TRUE(over);
+  EXPECT_EQ(allocations, 0);
+  EXPECT_TRUE(staging.empty());
+  EXPECT_EQ(Occupancy(), before);
+  EXPECT_EQ(node_->shed_wait_counts().refused, 2U);
+  EXPECT_TRUE(WithinBudget());
+}
+
+// A forced charge past the budget (a required host payment) sheds the
+// whole pool and returns only once every handle is released.
+TEST_F(PagedNodePool, AForcedChargePastTheBudgetReleasesTheWholePoolFirst) {
+  Open(en::NodePool{.ceiling = Bytes(64 * kExtent), .fill = true}, 12);
+  node_->SetHostFloor(0);
+  node_->Run();
+  ASSERT_TRUE(Holds(12));
+  ASSERT_TRUE(node_->ChargeHost(20 * kExtent, true));
+  EXPECT_EQ(Pooled(), 0U);
+  EXPECT_EQ(node_->host_overcharges(), 1U);
+  node_->UnchargeHost(20 * kExtent);
+  EXPECT_TRUE(WithinBudget());
+}
+
+// Inline lanes (no lane threads): the charge's own thread releases what it shed.
+TEST_F(PagedNodePool, InlineLanesReleaseTheShedOnTheChargingThread) {
+  Open(en::NodePool{.ceiling = Bytes(64 * kExtent), .fill = true}, 12);
+  node_->SetHostFloor(0);
+  ASSERT_EQ(Pooled(), 12U);
+  std::uint64_t shortfall = 0;
+  ASSERT_TRUE(node_->SetRequestCharge(3 * kExtent, &shortfall));
+  EXPECT_LE(Pooled(), 9U);
+}
+
+// G3's N4: a lane hung in a provider release never settles the shed; the
+// node's patience cancels the wait and the charge is refused (a hang the
+// runtime's ladder then recovers), instead of hanging the driver.
+TEST_F(PagedNodePool, AChargeWhoseShedHangsIsCancelledByThePatience) {
+  Open(en::NodePool{.ceiling = Bytes(64 * kExtent), .fill = true}, 12,
+       std::chrono::milliseconds(300));
+  node_->SetHostFloor(0);
+  node_->Run();
+  ASSERT_TRUE(Holds(12));
+  Gate gate;
+  Fake().Hook(pr::fake::Operation::kRelease, [&] { gate.Enter(); });
+  std::uint64_t shortfall = 0;
+  const auto began = std::chrono::steady_clock::now();
+  const bool fits = node_->SetRequestCharge(2 * kExtent, &shortfall);
+  const auto waited = std::chrono::steady_clock::now() - began;
+  gate.Open();
+  Fake().Hook(pr::fake::Operation::kRelease, nullptr);
+  EXPECT_FALSE(fits);
+  EXPECT_GE(waited, std::chrono::milliseconds(300));
+  EXPECT_LT(waited, std::chrono::seconds(10));
+  EXPECT_TRUE(node_->TakeHangCancelled());
+  EXPECT_EQ(node_->shed_wait_counts().refused, 1U);
+  EXPECT_TRUE(WithinBudget());
 }
 
 // A lower budget sheds the pool too; the budget never drops below what

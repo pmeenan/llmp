@@ -2413,3 +2413,79 @@ per-alias mode. The slice makes Q8_1 the default and adds
       NodeConfig and ExecutionContract among them.
     - `g2c-shared2`: the shared `-L gpu -LE 'models|timing'` set 559/559,
       plus one disabled timing test not run.
+
+## G3: the silent runtime death past chunk 4,096 (2026-11-06)
+
+[Report](experiments/m35-gpt-oss-120b/README.md#4c-g3-the-silent-death-past-chunk-4096-was-the-node-pools-lag-2026-11-06).
+
+- **Reproduced on main `f7e3f5d4`** (`g3-repro1`, `spark`). gpt-oss-120b's
+  GGUF depth prompt was killed on its first step at 6,144 and 8,192 rows
+  (exit −9). The kernel log shows `Out of memory: Killed process …
+  (llmp-runtime)`. 5,120 rows completed with under 1 GiB free. It was not
+  a TF32 effect, and G1's default math only changed the timing.
+- **Root cause.** The dedicated node pool (D-124) fills the budget's
+  headroom with host-memory handles. A charge outside the pool (pinned
+  staging, host payments) shrinks that headroom. But the pool was shed
+  only at the scheduler's turn end and released later on the backing
+  lane, while the caller allocated at once. A scoring chunk's outputs are
+  4.9 GB at 6,144 rows, allocated pinned and again as host. Physical use
+  passed the budget by that much, beyond what the uncounted margin left.
+  Shared mode, which has no pool, completes both widths (`g3-diag1`).
+- **Fix.** `PagedNode::ChargeRuntime` and `PagedNode::Pinned` (now charge
+  first, allocate after) rebalance the pool inside their catalog
+  transaction. They then wait for the lane's releases
+  (`BackingService::AwaitShed`) before the memory is allocated.
+- **Loud.** `speed_gate.Service.stop` and `k1_quality`'s copy now record a
+  runtime that died before it was stopped. They write its signal into the
+  result, to stderr and at the end of `runtime.log`, and name the OOM
+  killer for SIGKILL.
+- **Checks.**
+  - `g3-fix1`: 4,096, 6,144 and 8,192 rows complete in dedicated mode,
+    with at least 2.78 GiB free. Against llama.cpp under
+    `bounds-depth.json`, for information, the scores are 0.538 / 0.538 /
+    0.560, all passing.
+  - The new `PagedNodePool.AChargeOutsideThePoolReleasesTheHandlesItDisplacesBeforeItReturns`
+    fails three of three runs without the waits (`g3-negctl`).
+  - The final tree (runtime `404e6f88…`, `g3-fix2`) repeats 6,144 and
+    8,192 rows with the same scores.
+  - On the first pass's tree, on `spark`, every set passed:
+    - targeted CPU set, 211/211 (`g3-cpu3`);
+    - gpt-oss `gpu`/`models` tests, 14/14 (`g3-gpu1`);
+    - the shared `-L gpu -LE 'models|timing'` set, 559/559 (`g3-gpu2`),
+      with one disabled timing test not run.
+- **G3b/G3c: the review's fixes** (B1, S1–S4, N1–N4).
+  - A charge waits for its own sheds only, never for a regrowth.
+  - A refused shed refuses the charge.
+  - The wait runs under the node's patience.
+  - A forgotten charge cannot stay booked.
+  - Shed waits are counted.
+  - A harness death fails the run.
+  - `speed_gate --sample` pays host outputs, because the chat route takes
+    no logprobs.
+  - The report's G3b section has the detail.
+- **Depth and N1.** In dedicated mode, 4,096, 6,144 and 8,192 rows complete
+  with the same scores (`g3b-prime2`). Peak use minus the budget is +3.10,
+  +2.28 and +2.77 GiB, within the 6 GiB margin.
+- **Speed** (two ABBA blocks against `f7e3f5d4`, sampled, dedicated mode;
+  `g3c-gate`, `g3c-gate2`). Prefill is within ±0.3%. Decode is slower:
+  - Qwen3.8 GGUF C2 by +1.86% and +2.47%;
+  - gpt-oss C4 by +0.84% and +1.57%;
+  - every other cell is within ±0.84%.
+- **Hysteresis not adopted.** The pre-registered 256 MiB shed slack
+  (`g3-shed-slack.md`) removed every blocked wait, but it did not recover
+  decode. It failed its rule and was reverted. The orchestrator accepted
+  the gap, and follow-up **G7** owns it: the per-step shed-and-refill
+  churn, measured with create and release counters on both arms, and
+  refill hysteresis.
+- **Swap.** The gpt-oss ↔ Gemma 3 table is exact on both arms. The first
+  output after each swap is within noise (`g3c-gate2`).
+- **Final tree.** Speed, depth and swap were measured on base
+  `f7e3f5d4` (gate 1's `efc9381b…` is the same G3 code). G3 is rebased
+  onto main `232dc51c`, with runtime
+  `a6ed51b3…`. All on `spark`:
+  - format clean, and the targeted CPU set passes 222/222
+    (`g3c-final-cpu`, memory_modes' 14 `PagedNodePool` and 13 `BackingServicePool` tests among them);
+  - the gpt-oss `gpu`/`models` tests pass 14/14, and the shared
+    `-L gpu -LE 'models|timing'` set passes 559/559, with one disabled
+    timing test not run (`g3c-final-gpu`).
+- **Not done:** G7 and backlog T6 (the scoring outputs are held twice).

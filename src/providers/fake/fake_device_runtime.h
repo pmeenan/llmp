@@ -77,6 +77,10 @@ void ClearPinnedFreeHook();
 // beyond the ordinary fake's 256-byte alignment is changed.
 void MisalignNextPinned(std::size_t bytes);
 void ClearPinnedMisalignment();
+// Every pinned allocation calls this first, on the allocating thread,
+// with its size (a test reads what else exists at that moment). Cleared by
+// a null callback.
+void BeforePinnedAllocation(std::function<void(std::size_t)> callback);
 
 }  // namespace llmp::providers::fake
 

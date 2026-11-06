@@ -512,6 +512,7 @@ enum class StartError : std::uint8_t {
 struct SchedulerStats {
   std::uint64_t catalog_occupancy_bytes = 0;  // the paged node's domain, at Stats
   BackingCreateStats backing_creates;         // populated by the paged node from its backing lane
+  ShedWaitCounts shed_waits;                  // populated by the paged node (its charges, G3)
   std::uint64_t turns = 0;
   std::uint64_t polls = 0;   // idle turns spent polling for a critical completion
   std::uint64_t sleeps = 0;  // waits on the wake flag
@@ -710,12 +711,15 @@ class Scheduler {
   std::shared_ptr<RegionPoolTransfer> BeginRegionTransfer(catalog::DomainId domain,
                                                           std::size_t allocation_class, Bytes size,
                                                           std::size_t count, bool growing);
+  // The scheduler's thread: the backing lane's pool held to the budget's
+  // headroom (SchedulerSettings::pool_domain). Run at the end of each turn,
+  // and by a charge for memory outside the pool (pinned staging, host
+  // payments) before that memory is allocated, so the lane can release the
+  // handles it sheds first (G3).
+  void RebalancePool();
 
  private:
   std::expected<void, WorkError> CheckRequestLease(std::uint64_t request, catalog::LeaseId lease);
-  // The backing lane's pool held to the budget's headroom (SchedulerSettings::
-  // pool_domain), at the end of each turn.
-  void RebalancePool();
   friend class TaskContext;
 
   // What an operation is: a stage of a page-in, the unmap of an eviction,

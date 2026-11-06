@@ -435,6 +435,71 @@ Status PagedNode::RegionCatalog(std::function<Status()> mutation, std::string_vi
   return completed ? std::move(*completed) : task;
 }
 
+void PagedNode::ForgetStaleCharges() {
+  std::erase_if(stale_charges_, [&](ExtentId extent) {
+    return catalog_.ReleasePinned(extent) && catalog_.RemoveExtent(extent);
+  });
+}
+
+bool PagedNode::SettleShed(std::string_view what, std::uint64_t* excess_bytes) {
+  if (backing_lane_ == nullptr) return true;
+  shed_calls_.fetch_add(1, std::memory_order_relaxed);
+  const auto mark = backing_lane_->MarkShed();
+  bool cancelled = false;
+  if (!backing_lane_->ShedSettled(mark)) {
+    const auto began = std::chrono::steady_clock::now();
+    {
+      // Under the node's patience (D-102): a lane hung in a provider call
+      // never settles, and the hang ladder cancels the wait, which then
+      // refuses the charge; the ladder's later rungs recover the rest.
+      Waiter wait(*this, what);
+      while (!backing_lane_->AwaitShed(mark, kPatienceCheck)) {
+        const WaitVerdict verdict = wait.Poll(std::chrono::steady_clock::now());
+        if (verdict == WaitVerdict::kGiveUp) GiveUp(what);
+        if (verdict == WaitVerdict::kCancel) {
+          cancelled = true;
+          break;
+        }
+        if (threads_.empty()) Round();
+      }
+    }
+    const auto ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                   std::chrono::steady_clock::now() - began)
+                                                   .count());
+    shed_blocked_.fetch_add(1, std::memory_order_relaxed);
+    shed_blocked_ns_.fetch_add(ns, std::memory_order_relaxed);
+    if (ns > shed_longest_ns_.load(std::memory_order_relaxed))
+      shed_longest_ns_.store(ns, std::memory_order_relaxed);
+  }
+  std::size_t excess = 0;
+  if (cancelled) {
+    hang_cancelled_ = true;
+    ++hang_cancels_;
+  } else if (backing_lane_->ShedFits(mark, &excess)) {
+    return true;
+  }
+  shed_refused_.fetch_add(1, std::memory_order_relaxed);
+  if (excess_bytes != nullptr) *excess_bytes = std::max<std::uint64_t>(excess, 1) * kPagedExtent;
+  if (cancelled) {
+    std::println(stderr, "{}: refused: the pool's shed did not finish (nothing moved: a hang)",
+                 what);
+  } else {
+    std::println(stderr,
+                 "{}: refused: the pool still holds {} empty handle(s) past the budget's "
+                 "headroom (a release was refused, or its outcome is unknown)",
+                 what, excess);
+  }
+  return false;
+}
+
+scheduler::ShedWaitCounts PagedNode::shed_wait_counts() const {
+  return {.calls = shed_calls_.load(std::memory_order_relaxed),
+          .blocked = shed_blocked_.load(std::memory_order_relaxed),
+          .blocked_ns = shed_blocked_ns_.load(std::memory_order_relaxed),
+          .longest_ns = shed_longest_ns_.load(std::memory_order_relaxed),
+          .refused = shed_refused_.load(std::memory_order_relaxed)};
+}
+
 Status PagedNode::GrowMapped(Mapped& mapped, std::uint64_t bytes, providers::BackingKind kind,
                              MemoryClass memory_class, catalog::Recovery recovery, int owner,
                              bool* over_budget) {
@@ -729,73 +794,129 @@ std::expected<void*, std::string> PagedNode::Pinned(std::uint64_t bytes, int own
   if (over_budget) *over_budget = false;
   refused_shortfall_ = 0;
   bytes = std::max<std::uint64_t>(bytes, 256);
-  if (scheduler_ != nullptr) {
-    // What does not fit has the reclaim order free it first, then is
-    // checked again (and again when it is registered).
-    for (int attempt = 0;; ++attempt) {
-      std::uint64_t shortfall = 0;
-      auto checked = Call(
-          [&]() -> Status {
-            shortfall = Shortfall(bytes);
-            return {};
-          },
-          "checking pinned staging capacity");
-      if (!checked) {
-        return std::unexpected(checked.error());
-      }
-      if (shortfall == 0) {
-        break;
-      }
-      // In whole extents (what the plans' charge gives back moves in them),
-      // checked again after each reclaim, a few times at most.
-      const std::uint64_t ask = (shortfall + kPagedExtent - 1) / kPagedExtent * kPagedExtent;
-      if (attempt >= 3 || AskReclaim(ask, ReclaimFor::kStaging) == 0) {
-        if (over_budget) *over_budget = true;
-        refused_shortfall_ = shortfall;
-        return Error("pinned staging exceeds the execution budget");
-      }
-    }
-  }
-  auto allocated = providers::AllocatePinned(bytes);
-  if (!allocated) {
-    return Error("pinned memory");
-  }
-  void* const pointer = *allocated;
-  auto register_memory = [&]() -> Status {
-    if (scheduler_ != nullptr) {
-      const auto occupancy = catalog_.OccupancyOf(domain_).Total().value();
-      if (occupancy > budget().value() || bytes > budget().value() - occupancy) {
-        if (over_budget) *over_budget = true;
-        refused_shortfall_ = occupancy + bytes - budget().value();
-        return Error("pinned staging exceeds the execution budget");
-      }
-    }
+  const auto add_extent = [&]() -> std::expected<ExtentId, std::string> {
     auto extent = catalog_.AddExtent({.domain = domain_,
                                       .memory_class = MemoryClass::kStaging,
                                       .recovery = catalog::Recovery::kPinned,
                                       .size = Bytes(bytes),
                                       .content = {}},
                                      true);
-    if (!extent) {
-      return Error("cataloging the staging");
-    }
-    staging.push_back(*extent);
+    if (!extent) return std::unexpected("cataloging the staging");
+    return *extent;
+  };
+  const auto place = [&](ExtentId extent, void* pointer) {
+    staging.push_back(extent);
     AddSpan({.base = Address(pointer),
              .size = bytes,
-             .extent = *extent,
+             .extent = extent,
              .memory_class = MemoryClass::kStaging,
              .device = false,
              .owner = owner});
-    if (scheduler_ != nullptr) {
-      SortSpans();
-    }
-    return {};
   };
-  auto registered =
-      scheduler_ == nullptr ? register_memory() : RegionCatalog(register_memory, "pinned staging");
-  if (!registered) {
+  if (scheduler_ == nullptr) {
+    // Before the scheduler runs there is no budget to charge against.
+    auto allocated = providers::AllocatePinned(bytes);
+    if (!allocated) return Error("pinned memory");
+    auto extent = add_extent();
+    if (!extent) {
+      providers::FreePinned(*allocated);
+      return std::unexpected(extent.error());
+    }
+    place(*extent, *allocated);
+    pinned_.push_back(*allocated);
+    return *allocated;
+  }
+  // What does not fit has the reclaim order free it first, then is
+  // checked again (and again when it is charged).
+  for (int attempt = 0;; ++attempt) {
+    std::uint64_t shortfall = 0;
+    auto checked = Call(
+        [&]() -> Status {
+          shortfall = Shortfall(bytes);
+          return {};
+        },
+        "checking pinned staging capacity");
+    if (!checked) {
+      return std::unexpected(checked.error());
+    }
+    if (shortfall == 0) {
+      break;
+    }
+    // In whole extents (what the plans' charge gives back moves in them),
+    // checked again after each reclaim, a few times at most.
+    const std::uint64_t ask = (shortfall + kPagedExtent - 1) / kPagedExtent * kPagedExtent;
+    if (attempt >= 3 || AskReclaim(ask, ReclaimFor::kStaging) == 0) {
+      if (over_budget) *over_budget = true;
+      refused_shortfall_ = shortfall;
+      return Error("pinned staging exceeds the execution budget");
+    }
+  }
+  // Charged before it is allocated, and the pool's empty handles that the
+  // charge displaces released before the allocation (G3): in dedicated mode
+  // the pool fills the budget's headroom, so pinned memory allocated first
+  // would sit beside handles the lane releases only later, past the budget
+  // and into the uncounted margin (a large staging, a scoring chunk's
+  // outputs, then exhausted the host and the OOM killer ended the runtime).
+  ExtentId extent;
+  auto charged = RegionCatalog(
+      [&]() -> Status {
+        ForgetStaleCharges();
+        const auto occupancy = catalog_.OccupancyOf(domain_).Total().value();
+        if (occupancy > budget().value() || bytes > budget().value() - occupancy) {
+          if (over_budget) *over_budget = true;
+          refused_shortfall_ = occupancy + bytes - budget().value();
+          return Error("pinned staging exceeds the execution budget");
+        }
+        auto added = add_extent();
+        if (!added) return Error(added.error());
+        extent = *added;
+        scheduler_->RebalancePool();
+        return {};
+      },
+      "charging pinned staging");
+  if (!charged) {
+    return std::unexpected(charged.error());
+  }
+  // Forgets the charge of staging that was never placed: if even that
+  // transaction fails (the scheduler stopped or faulted), the next charge's
+  // transaction forgets it (ForgetStaleCharges), so none stays booked (N2).
+  const auto forget = [&](std::string_view why) {
+    auto forgotten = RegionCatalog(
+        [&]() -> Status {
+          if (!catalog_.ReleasePinned(extent) || !catalog_.RemoveExtent(extent))
+            return Error("forgetting the staging's charge");
+          return {};
+        },
+        why);
+    if (!forgotten) {
+      std::println(stderr, "{}: {}; forgotten by the next charge", why, forgotten.error());
+      stale_charges_.push_back(extent);
+    }
+  };
+  std::uint64_t excess = 0;
+  if (!SettleShed("pinned staging", &excess)) {
+    forget("forgetting pinned staging the pool's shed refused");
+    if (over_budget) *over_budget = true;
+    refused_shortfall_ = excess;
+    return Error("pinned staging refused: the pool's empty handles could not be released");
+  }
+  auto allocated = providers::AllocatePinned(bytes);
+  if (!allocated) {
+    forget("forgetting refused pinned staging");
+    return Error("pinned memory");
+  }
+  void* const pointer = *allocated;
+  auto placed = RegionCatalog(
+      [&]() -> Status {
+        place(extent, pointer);
+        SortSpans();
+        return {};
+      },
+      "placing pinned staging");
+  if (!placed) {
     providers::FreePinned(pointer);
-    return std::unexpected(registered.error());
+    forget("forgetting unplaced pinned staging");
+    return std::unexpected(placed.error());
   }
   pinned_.push_back(pointer);
   return pointer;

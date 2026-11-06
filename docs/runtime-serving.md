@@ -771,6 +771,25 @@ availability then reads a few GiB by design: judging it against the margin
 again refused a fresh Gemma 3 plan in the near-8K swap beside Qwen3.8
 (3.7 GB available, 35 GB of the budget free).
 
+Memory outside the pool waits for the pool to give the same amount back
+before it is allocated (G3): host payments, token and request memory, and
+pinned staging, which is now charged before it is allocated. A charge
+that grows rebalances the pool within its catalog transaction, and it
+returns only after the backing lane has released the handles it shed
+(`BackingService::AwaitShed`). It waits for its own sheds alone (and a
+refill landing past the headroom), never for the pool regrowing within
+it, and under the node's patience, so a hung lane cancels the wait. A
+shed the provider refused refuses the charge (a forced charge stands).
+The waits are counted: `pool shed waits:` at teardown and `shed_waits`
+in the swap table's JSON. Before this, the pool was shed only at the
+scheduler's turn end and released later on the lane. A scoring chunk's
+outputs (4.9 GB at gpt-oss's 6,144 rows) then sat beside handles not yet
+released, exhausted the host, and the OOM killer ended the runtime
+([report](experiments/m35-gpt-oss-120b/README.md#4c-g3-the-silent-death-past-chunk-4096-was-the-node-pools-lag-2026-11-06)).
+The fix costs decode 1.6–2.5% at some widths. That cost is not the wait
+itself: removing every wait did not recover it. The likely cause is the
+pool's per-step shed and refill, and follow-up G7 owns the diagnosis.
+
 Owned-region growth charges its loading extents before taking pool backing.
 A paid transfer token tracks only the resulting overlap: a pool take or
 successful creation consumes it, and a successful return during rollback or

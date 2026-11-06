@@ -243,6 +243,39 @@ class TestK1Quality(unittest.TestCase):
                     self.assertIsNone(again["error"])
                     self.assertEqual(again["prompt_sha256"], record["prompt_sha256"])
 
+    def test_a_runtime_death_fails_the_arm(self):
+        # G3's S4: the scores came back, then the runtime died (an OOM kill
+        # in an idle tail): the arm, and so the family, fails.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = pathlib.Path(tmpdir) / "out"
+            out.mkdir()
+            share = pathlib.Path(tmpdir) / "share"
+            share.mkdir()
+            fake_runtime = pathlib.Path(tmpdir) / "llmp-runtime"
+            fake_runtime.write_text("#!/bin/sh\nexit 0\n")
+            with mock.patch.object(k1, "Service") as mock_service_cls, \
+                 mock.patch("http.client.HTTPConnection") as mock_conn_cls, \
+                 mock.patch.object(k1, "stream_chat") as mock_chat:
+                mock_service = mock.MagicMock()
+                mock_service.wait_ready.return_value = 0.5
+                mock_service.stop.return_value = (k1.speed_gate.died(-9)
+                                                  | {"returncode": -9})
+                mock_service_cls.return_value = mock_service
+                logprobs = [None] + [{"7": {"logprob": -1.5}} for _ in range(1500)]
+                resp = mock.MagicMock(status=200)
+                resp.read.return_value = json.dumps(
+                    {"choices": [{"prompt_logprobs": logprobs}],
+                     "usage": {"prompt_tokens": 1501}}).encode()
+                mock_conn_cls.return_value.getresponse.return_value = resp
+                mock_chat.return_value = {"error": None, "reply_sha256": "r",
+                                          "usage": {"completion_tokens": 1}, "chunks": 1}
+                with contextlib.redirect_stdout(io.StringIO()):
+                    record = k1.evaluate_family(
+                        family=k1.FAMILIES["gemma2"], runtime=fake_runtime, share=share,
+                        corpus="Mock corpus text for testing long context scoring.\n" * 100,
+                        out=out, port=18114, runtime_env={}, timeout=10.0, keep_data=False)
+            self.assertIn("killed by SIGKILL", record["error"])
+
     def test_the_v1_store_is_the_env_override_or_the_artifacts_store(self):
         with mock.patch.dict(os.environ, {"LLMP_TEST_V1_STORE": ""}):
             cfg = k1.make_config(k1.FAMILIES["gemma2"], "f16", pathlib.Path("/s"),

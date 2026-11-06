@@ -98,6 +98,19 @@ struct BackingCreateCounts {
   std::uint64_t post_init_creates() const noexcept { return ordinary_attempts + reserve_attempts; }
 };
 
+// The paged node's waits for the pool's sheds before memory outside the
+// pool is allocated (G3): every growing charge that marks a shed, those
+// that had to block, for how long in total, and those refused because the
+// pool could not give the handles back (a refused or lost release, or a
+// hang cancelled by the node's patience).
+struct ShedWaitCounts {
+  std::uint64_t calls = 0;
+  std::uint64_t blocked = 0;
+  std::uint64_t blocked_ns = 0;
+  std::uint64_t longest_ns = 0;
+  std::uint64_t refused = 0;
+};
+
 // Only consumers of the provider's failure text need an allocating snapshot.
 struct BackingCreateStats : BackingCreateCounts {
   std::string last_failure_detail;
@@ -214,6 +227,8 @@ class HandleReserve {
   // ceiling for good. With `known_failure` while managed, the ceiling
   // falls to what it holds: the pool grows no further (the device is
   // short of memory), and loads create their own.
+  // Managed, a create that lands past the latest Rebalance's headroom (a
+  // charge moved it down meanwhile) is shed too, never kept past it.
   bool EndRefill(std::optional<providers::BackingId> created, bool lost, bool known_failure);
   // The scheduler's thread: the budget's headroom beside the domain's
   // occupancy, in handles, and how many page-ins and evictions are in flight
@@ -271,6 +286,25 @@ class HandleReserve {
   }
   // Moves whenever what it holds, or may create, changes (any thread).
   std::uint64_t version() const { return version_.load(std::memory_order_acquire); }
+  // A charge's view of the sheds it must wait for (Mark, Settled): every
+  // handle shed so far, and a refill in flight that lands past the
+  // headroom (EndRefill sheds it), but never the creates of a pool growing
+  // within its headroom (G3's B1: a charge does not wait out a regrowth).
+  struct ShedMark {
+    std::uint64_t shed = 0;     // handles shed before the mark, plus owed creates
+    std::uint64_t refills = 0;  // refills that must have ended
+    std::uint64_t refused = 0;  // refusals and unknown outcomes seen at the mark
+  };
+  ShedMark Mark() const;
+  // Every handle shed before `mark` released (or refused), and the creates it
+  // owed ended.
+  bool Settled(const ShedMark& mark) const;
+  // After Settled(mark): whether what the pool holds is within the latest
+  // Rebalance's headroom. False when a shed was skipped (an earlier refusal)
+  // or a release since the mark was refused or its outcome unknown: the
+  // handles are still there, and memory allocated beside them would exceed
+  // the budget (G3's S2). `excess`: how many handles past it.
+  bool Fits(const ShedMark& mark, std::size_t* excess = nullptr) const;
 
  private:
   std::size_t RemainingLocked() const { return kept_.size() + lost_ + creating_; }
@@ -296,6 +330,16 @@ class HandleReserve {
   bool shed_refused_ = false;
   // SetCeiling's, until RestoreCeiling: no refill.
   bool drained_ = false;
+  // The latest managed Rebalance's headroom, transients counted (none yet:
+  // unbounded), and what it could not shed within it (Fits).
+  std::size_t allowed_ = SIZE_MAX;
+  std::size_t unshed_ = 0;
+  // Monotonic: handles ever shed; shed handles the lane settled (released,
+  // refused or lost); refills ended; releases refused or lost (ShedMark).
+  std::uint64_t shed_total_ = 0;
+  std::uint64_t settled_total_ = 0;
+  std::uint64_t refills_ended_ = 0;
+  std::uint64_t refused_total_ = 0;
   std::atomic<std::uint64_t>& version_ = transfers_->version;
 
   friend class BackingService;
@@ -705,6 +749,25 @@ class BackingService {
   // released. Pressure from outside and the release route give
   // the pool's empty handles back first (D-124 as amended).
   std::size_t DrainReserve(std::size_t ceiling);
+  // A charge for memory outside the pool (G3), any thread but the lane's:
+  // after the charge's Rebalance (on the scheduler's thread) shed the
+  // handles it displaced, the caller marks them (MarkShed) and waits until
+  // the provider released them (AwaitShed) before it allocates that memory,
+  // so physical use stays within the budget at each allocation, not only at
+  // the lane's next turn. The wait is for those sheds (and a refill in
+  // flight past the headroom) only, never for a pool regrowing within its
+  // headroom. AwaitShed waits at most `most` (the caller's patience asks
+  // again, D-102) and releases them here while the lane is not running;
+  // true once settled. ShedFits then says whether the pool is within the
+  // headroom after all (a refused or lost release is not).
+  HandleReserve::ShedMark MarkShed() const { return reserve_.Mark(); }
+  bool AwaitShed(const HandleReserve::ShedMark& mark, std::chrono::nanoseconds most);
+  bool ShedSettled(const HandleReserve::ShedMark& mark) const {
+    return memory_ == nullptr || reserve_.Settled(mark);
+  }
+  bool ShedFits(const HandleReserve::ShedMark& mark, std::size_t* excess = nullptr) const {
+    return memory_ == nullptr || reserve_.Fits(mark, excess);
+  }
   void RestoreReserve();
   std::size_t ReserveAvailable() const { return reserve_.size(); }
   std::size_t ReserveTarget() const { return reserve_.target(); }
@@ -722,6 +785,9 @@ class BackingService {
   bool ReleaseShed();
   // A drain's wait looks again (DrainReserve).
   void NotifyDrain();
+  // DrainReserve's wait: until the pool settles; how many the provider
+  // released since `before` (released_).
+  std::size_t WaitShed(std::uint64_t before);
   // Has the lane look at the pool (a command of no operation, at most one
   // queued at a time; a full queue means the lane is busy and looks anyway).
   void Wake();

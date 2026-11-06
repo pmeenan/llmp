@@ -61,6 +61,8 @@ std::mutex pinned_free_mutex;
 std::optional<PinnedFreeHook> pinned_free_hook;
 std::mutex pinned_alignment_mutex;
 std::optional<std::size_t> pinned_misalignment;
+std::mutex pinned_allocation_mutex;
+std::function<void(std::size_t)> pinned_allocation_hook;
 std::map<void*, void*> misaligned_pinned;
 
 std::function<void()> TakePinnedFreeHook(void* pointer) {
@@ -253,6 +255,14 @@ std::expected<void*, DeviceStatus> AllocatePinned(std::size_t bytes) {
     return std::unexpected(guard);
   }
   {
+    std::function<void(std::size_t)> hook;
+    {
+      const std::lock_guard lock(pinned_allocation_mutex);
+      hook = pinned_allocation_hook;
+    }
+    if (hook) hook(bytes);
+  }
+  {
     const std::lock_guard lock(pinned_alignment_mutex);
     if (pinned_misalignment && *pinned_misalignment == bytes) {
       pinned_misalignment.reset();
@@ -322,6 +332,11 @@ void AfterNextPinnedFree(void* pointer, std::function<void()> callback) {
 void ClearPinnedFreeHook() {
   const std::lock_guard lock(pinned_free_mutex);
   pinned_free_hook.reset();
+}
+
+void BeforePinnedAllocation(std::function<void(std::size_t)> callback) {
+  const std::lock_guard lock(pinned_allocation_mutex);
+  pinned_allocation_hook = std::move(callback);
 }
 
 void ConfigureFakeDevice(FakeDeviceSettings settings) { Settings() = settings; }

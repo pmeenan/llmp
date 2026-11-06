@@ -133,8 +133,18 @@ std::expected<void, Failure> FakeDeviceMemory::DoFree(std::uint64_t base, Bytes 
   return {};
 }
 
+void FakeDeviceMemory::RunHook(Operation operation) {
+  std::function<void()> hook;
+  {
+    const std::lock_guard lock(hooks_mutex_);
+    if (const auto found = hooks_.find(operation); found != hooks_.end()) hook = found->second;
+  }
+  if (hook) hook();
+}
+
 std::expected<FakeDeviceMemory::Handle, Failure> FakeDeviceMemory::DoCreate(
     const AllocationClass& /*allocation_class*/, Bytes size) {
+  RunHook(Operation::kCreate);
   const std::optional<Scripted> script = Take(Operation::kCreate);
   if (script && !script->applied) {
     return std::unexpected(Failure{.error = script->error, .detail = "scripted by the test"});
@@ -175,6 +185,7 @@ std::expected<FakeDeviceMemory::Handle, Failure> FakeDeviceMemory::DoCreate(
 }
 
 std::expected<void, Failure> FakeDeviceMemory::DoRelease(Handle handle, Bytes size) {
+  RunHook(Operation::kRelease);
   const std::optional<Scripted> script = Take(Operation::kRelease);
   if (script && !script->applied) {
     return std::unexpected(Failure{.error = script->error, .detail = "scripted by the test"});

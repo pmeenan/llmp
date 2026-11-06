@@ -26,7 +26,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <vector>
@@ -78,6 +80,14 @@ class FakeDeviceMemory final : public VmmProvider {
     failures_[operation] = Scripted{.error = error, .applied = applied};
   }
 
+  // Calls `hook` first in every Create (kCreate) or Release (kRelease), on
+  // the calling thread (a lane's): a test blocks or times the provider
+  // there. Cleared by a null hook. Set it while nothing calls the provider.
+  void Hook(Operation operation, std::function<void()> hook) {
+    const std::lock_guard lock(hooks_mutex_);
+    hooks_[operation] = std::move(hook);
+  }
+
   Bytes in_use() const { return in_use_; }
 
  protected:
@@ -106,6 +116,9 @@ class FakeDeviceMemory final : public VmmProvider {
   Handle next_unbacked_ = 0;  // handles of address-only backing
   Bytes in_use_;
   std::map<Operation, Scripted> failures_;
+  std::mutex hooks_mutex_;
+  std::map<Operation, std::function<void()>> hooks_;
+  void RunHook(Operation operation);
   // Reservations this fake made, to unmap any left at destruction.
   std::map<std::uint64_t, Bytes> reserved_;
   // Backing by handle: the file descriptor, or with Contents::kNone a

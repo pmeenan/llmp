@@ -553,7 +553,7 @@ score to the digit, `g1b-j2`).
 | 3,584 | 0.387 / +15.3% / 1,069 | 0.362 / +7.1% / 924 |
 | 3,840 | 0.401 / +17.1% / 1,070 | 0.380 / +13.6% / 995 |
 | 4,096 | 0.465 / +30.6% / 1,338 | 0.388 / +11.8% / 1,079 |
-| 6,144 | runtime died (below) | 0.378 / +11.1% / 1,008 |
+| 6,144 | runtime died (below; an OOM kill, fixed in section 4c) | 0.378 / +11.1% / 1,008 |
 
 G1's table had a 4,095-row column (0.468, +30.0%). It is not a second
 point: its dump equals the 4,096-row one at every target up to position
@@ -740,7 +740,9 @@ error (`~/.local/share/llmp/m35-g1/qg/native-depth-gguf-c6144-run/runtime.log`,
 on `spark`; raw outputs, deleted after G1c). The same chunk completes on this tree's default-math
 binary, for a reason not known. It is not investigated here; it is in
 the orchestrator's backlog for another slice. A silent death at a legal
-chunk is a defect whatever its cause.
+chunk is a defect whatever its cause. *Resolved by G3 (section 4c): the
+kernel's OOM killer, after the dedicated node pool lagged behind a large
+pinned allocation; a race, not a numeric effect of TF32.*
 
 **Another affected model: GLM-4.7-Flash Q8_0** (job `g1-glm`). Its
 depth prompt ran at its production chunk of 4,096, on main's runtime
@@ -956,6 +958,261 @@ measures agreement with the solo run's kernel, MMVF at one column. C8's
 router now computes on cuBLAS instead of MMF, and both differ from MMVF
 in summation order. The rule is reported, but it does not qualify or
 disqualify quality; that is the truth gate's job.
+
+## 4c. G3: the silent death past chunk 4,096 was the node pool's lag (2026-11-06)
+
+**Reproduced on main.** Main `f7e3f5d4` (G1's default math; runtime
+`2ee9cb76…`), the gate's runtime launch (`qgate.sh native`, one slot,
+context 10,240, F16 KV, the default dedicated memory mode) on the depth
+prompt, `spark`, job `g3-repro1`, with `MemAvailable` sampled every 0.5 s:
+
+| Chunk | Outcome | Least `MemAvailable` |
+| ---: | --- | ---: |
+| 6,144 | killed on its first step (exit −9, `RemoteDisconnected`) | 0.65 GiB |
+| 8,192 | killed on its first step (exit −9) | 0.90 GiB |
+| 5,120 | completed | 0.94 GiB |
+
+The kernel log names it each time: `Out of memory: Killed process …
+(llmp-runtime)`, after the OOM killer had first taken small user
+processes. `spark`'s kernel log also holds two earlier OOM kills of
+`llmp-runtime`, at 17:24:32 and 21:37:31 on 2026-11-05, the day of
+`g1-diag5` and `g1rev-draws`. The runtime's own log ended at the swap
+line because SIGKILL leaves a process no chance to write anything.
+
+**The cause.** In dedicated mode (D-124 as amended) the node pool fills
+the budget's headroom with empty 2 MiB handles. On a GB10 those handles
+are host memory. After the load, about the guard's reserve stays free
+(the 6 GiB uncounted margin and the startup terms), less what the CUDA
+context and libraries take; with the fix the low point was 2.8–4.5 GiB.
+A charge for memory outside the pool shrinks the headroom, and
+the pool is meant to give back as much (invariant 5). Examples are pinned
+staging and host payments for results, plans and requests. But the
+scheduler shed the pool only at the end of its turn, and the backing
+lane released the shed handles later still, on its own thread. The
+charging caller allocated its memory at once, beside handles not yet
+released. A teacher-forced scoring chunk's outputs are rows × 201,088
+× 4 bytes. That is 4.9 GB at 6,144 rows, allocated twice: once as the
+private batch's pinned outputs (they exceed the runner's output staging)
+and once as the step's paid host outputs. With so little free,
+the host ran out before the lane caught up. So the failure depended on
+timing. 5,120 rows survived with under 1 GiB to spare, and so did G1's
+6,144-row run. TF32 had no part in it.
+
+*Confirmation.* The same binary in shared mode (`[memory] mode =
+"shared"`, no pool; job `g3-diag1`) completes 6,144 and 8,192 rows.
+`MemAvailable` never fell below 40.1 and 34.1 GiB.
+
+**The fix.** A charge outside the pool now returns only after the
+handles it displaced are released. Physical use (the occupancy plus the
+pool) stays within the budget at each allocation, not only after a later
+turn:
+
+- `PagedNode::ChargeRuntime` (`src/engine/paged_node_accounting.cc:27`)
+  serves host payments, token history and request memory. When a charge
+  grows it rebalances the pool inside its catalog transaction (`:84`),
+  then waits for the lane's releases before it returns (`:100`).
+- `PagedNode::Pinned` (`src/engine/paged_node_regions.cc:791`) used to
+  allocate first and catalog after. It now charges the staging first,
+  rebalances (`:873`), waits (`:897`), and only then allocates. It forgets
+  the charge if the allocation or the placement fails.
+- Both wait through `PagedNode::SettleShed` (`paged_node_regions.cc:444`)
+  on `BackingService::AwaitShed` (`src/scheduler/services.cc:1588`), which
+  waits for the charge's own sheds without lowering the ceiling (G3b
+  below). `Scheduler::RebalancePool` (`src/scheduler/scheduler.cc:1126`)
+  is now public for the scheduler-thread callers.
+
+A charge that crosses no extent boundary does not wait. Neither does a
+charge that leaves the pool within its headroom.
+
+**After the fix** (job `g3-fix1`, `spark`, runtime `a4223000…`, the same
+launch). Scores are against llama.cpp's 512-row dump under
+[bounds-depth.json](bounds-depth.json), for information:
+
+| Chunk | Outcome | Least `MemAvailable` | Mean \|ΔNLL\| | PPL | Hard |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4,096 | completed | 2.78 GiB | 0.538 | +36.0% | 1,638 |
+| 6,144 | completed | 4.52 GiB | 0.538 | +35.2% | 1,674 |
+| 8,192 | completed | 3.36 GiB | 0.560 | +40.5% | 1,774 |
+
+All three pass (bounds: 0.563, 49.28%, 4,203). The first pass's final tree (runtime
+`404e6f88…`, `g3-fix2`) changes only a declaration since `g3-fix1`. It
+repeats 6,144 and 8,192 rows with the same scores, and the least
+`MemAvailable` was 4.22 and 2.96 GiB. 8,192 rows sit close to
+the mean bound, and this is agreement with llama.cpp, not quality against
+truth. The 6,144- and 8,192-row scores equal shared mode's to the digit,
+because the memory mode moves no arithmetic. The 4,096-row score is G1's
+0.538.
+
+**Loud deaths.** A process killed by SIGKILL cannot log its own death.
+The harnesses now record it for the runtime:
+`speed_gate.Service.stop` (and `k1_quality`'s copy) reports a runtime
+that ended before it was stopped. It records the signal or exit status
+in its result (`exited`, `died`) and on stderr, and appends it to the
+end of `runtime.log`. For SIGKILL it points at the kernel's OOM killer.
+Before, the result read `{'signal': 'TERM', 'returncode': -9}`, as if the
+harness had stopped the runtime itself. Under systemd, the journal already
+records a unit's OOM kill.
+
+**Tests.** `PagedNodePool.AChargeOutsideThePoolReleasesTheHandlesItDisplacesBeforeItReturns`
+(`tests/unit/memory_modes_test.cc:888`, the fake provider, a running
+lane) reads the provider's live backings as soon as each charge returns:
+token, request, host and pinned. It requires the occupancy plus the
+pooled backings to be within the budget at that moment, then checks a
+refused pinned staging and the pool's lazy regrowth. With the two waits
+removed it fails at every charge in three of three runs (`g3-negctl`).
+On the first pass's tree, on `spark` (G3b's checks are below):
+
+- the targeted CPU set passes 211/211 (`g3-cpu3`);
+- the gpt-oss `gpu`/`models` tests pass 14/14 (`g3-gpu1`);
+- the shared `-L gpu -LE 'models|timing'` set passes 559/559 (`g3-gpu2`).
+  One disabled timing test was not run. A
+GPU test at the failing width would need gpt-oss-120b in the published
+v1 store (it lives only in F4's store on `spark`), so none was added.
+The depth runs above are that check.
+
+### G3b: the review's fixes (2026-11-06)
+
+The adversarial review (B1, S1–S5, N1–N4) found the first fix's wait too
+broad and its failures silent. This pass changes:
+
+- **B1: a charge waits for its own sheds, never a regrowth.** The first
+  wait was for `settling() == 0`, which also counts the pool's refill
+  creates, so a charge made while the pool regrew after a swap or a
+  scoring chunk blocked until the regrowth ended (≈50–76 µs a create,
+  seconds for a large grant). `HandleReserve::Mark` (`src/scheduler/services.cc:845`)
+  now records monotonic counts: every handle shed so far, plus a refill
+  in flight only when it lands past the headroom. `Settled` (`:864`)
+  waits for those alone. `EndRefill` (`:738`) sheds a create that lands
+  past the latest Rebalance's headroom, not only past the ceiling, so a
+  create in flight while the pool keeps nothing cannot be kept beside the
+  charge. `BackingService::AwaitShed` (`:1588`) waits at most a patience
+  interval at a time.
+- **S2: a refused shed refuses the charge.** `HandleReserve::Fits` (`:871`)
+  is false when the last Rebalance could not shed within the headroom
+  (`unshed_`, `:781`: a refusal skipped the shed, or backing was lost) or
+  a release since the mark was refused or its outcome unknown and the pool
+  is past the headroom. `PagedNode::SettleShed`
+  (`src/engine/paged_node_regions.cc:444`) then refuses: `ChargeRuntime`
+  (`src/engine/paged_node_accounting.cc:100`) returns its catalog charge to
+  what it was and reports the handles still held as its shortfall (so the
+  reclaim order can still make room); `Pinned` (`paged_node_regions.cc:897`)
+  forgets the charge, sets `over_budget` and allocates nothing. A forced
+  charge stands. Each refusal is counted and logged on stderr.
+- **N4: a hung lane no longer hangs the driver.** `SettleShed` waits
+  under the node's patience (`Waiter`, as every driver wait does): a
+  lane hung in a provider call is cancelled by the hang ladder's rung 1,
+  the charge is refused and `TakeHangCancelled` reports it; the ladder's
+  later rungs recover the model or restart the process, as for any hang.
+- **N2: no forgotten charge stays booked.** When the transaction that
+  forgets an unplaced staging's charge fails (the scheduler stopped or
+  faulted), the extent is kept (`stale_charges_`, `:893`) and forgotten
+  by the next charge's transaction (`ForgetStaleCharges`, `:438`, called
+  at `:863` and `paged_node_accounting.cc:70`), with a line on stderr.
+- **S1's counter.** `SchedulerStats::shed_waits` (`ShedWaitCounts`: charges
+  marked, blocked, total and longest blocked time, refused), logged at
+  teardown (`pool shed waits: …`, `src/runtime/serving.cc:1539`) and in
+  the swap table's JSON (`shed_waits`).
+- **S4/N3: a harness death fails the run.** `speed_gate.death` is appended
+  to a speed run's `problems` (`tools/speed_gate.py:959`, which makes the
+  family's verdict INVALID) and becomes a quality run's `error` (`:1132`,
+  exit 1); `k1_quality` does the same for an arm (`tools/k1_quality.py:592`).
+  A runtime that does not exit 0 on SIGTERM (it crashed, was killed while
+  stopping, died just before the signal, or had to be killed after the
+  timeout) is a death too (`stopped_abnormally`, `:599`).
+- **S5, backlog T6** (not in this slice): a teacher-forced scoring chunk
+  holds rows × vocabulary × 4 B twice (pinned private outputs and paid host
+  outputs; 4.9 GB each at 6,144 rows), although `prompt_logprobs` needs
+  only the target's logprob and top-k a row. A device-side log-softmax and
+  gather would cut that to about rows × (k + 1) × 8 B, remove ~1 s of D2H
+  and copying a chunk and most of the shed and regrowth around it, for
+  every large-vocabulary model (Qwen ~152K, Gemma ~262K).
+
+**G3b's checks** (`spark`; the old arm is main `f7e3f5d4`, runtime
+`bcc8016e…`; the G3 runtime on that base is `efc9381b…`):
+
+- *Depth runs, dedicated mode* (`g3b-prime2`): chunks 4,096, 6,144 and
+  8,192 all complete with unchanged scores (0.538 / 0.538 / 0.560). Least
+  `MemAvailable` was 2.36, 3.26 and 2.68 GiB. Each run's charges blocked
+  9/6/6 times, for 177–189 ms in all (longest 47–94 ms: the scoring
+  chunk's 4.9 GB), and no charge was refused.
+- *N1, uncounted memory:* peak use (the drop in `MemAvailable` from
+  before the start) minus the budget is +3.10, +2.28 and +2.77 GiB, within
+  the 6 GiB margin. The largest uncounted memory measured is still the
+  other models' 5.4 GiB (docs/experiments/long-context).
+- *Harness:* the chat route takes no `logprobs` (`src/runtime/api_chat.cc:805`),
+  so G3b's `--logprobs` could not run. `speed_gate.py --sample SEED`
+  (`tools/speed_gate.py:211`, `:872`) replaces it. Every request samples
+  at temperature 1 with the seed SEED plus its prompt's index, so each
+  step returns its logits to the host and pays its host outputs. A
+  sampled run keeps its family's constants, and every run of a comparison
+  must share one seed (`validity`). gpt-oss's priming run (`g3c-prime`) reported no
+  cached prompt tokens, so `GPTOSS_SYSTEM_TOKENS` is 0, as measured.
+- *Speed, gate 1* (`g3c-gate`): two ABBA blocks, `--sample 1`, dedicated
+  mode, tiered rule. These are two-block mean slowdowns, positive when G3
+  is slower:
+
+  | Family | C1 decode | C2 decode | C4 decode | C1 prefill | C2 prefill | C4 prefill |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | gpt-oss | −1.66% | | +0.84% | +0.27% | | −0.14% |
+  | Qwen3.8 GGUF | −0.26% | +1.86% | +0.15% | −0.02% | +0.13% | +0.16% |
+
+  Qwen3.8 C2 decode sat beyond noise (sd 0.63%; every G3 run was below
+  every main run). Each run's charges blocked 380–713 times, for 98–222 ms
+  in all, longest 1.4–3.8 ms. Those are a step's small host payments, each
+  waiting for one or two handles' release. Peak memory is unchanged
+  (−0.07 / −0.01 GiB).
+- *Hysteresis, tried and not adopted.* [g3-shed-slack.md](g3-shed-slack.md)
+  (sha256 `de913966…`, printed first in `g3c-gate2`) pre-registered a
+  256 MiB slack. Within it, a charge would not wait for unreleased sheds.
+  The adoption rule required every decode and prefill mean ≤ +1.0%.
+  Gate 2 (`g3c-gate2`, runtime `1c9ede79…`) did cut the blocked waits to 0
+  in every gate run, but decode did not recover:
+
+  | Family | C1 decode | C2 decode | C4 decode | C1 prefill | C2 prefill | C4 prefill |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | gpt-oss | +0.84% | | +1.57% | −0.30% | | +0.05% |
+  | Qwen3.8 GGUF | +0.23% | +2.47% | +0.70% | +0.16% | +0.02% | −0.08% |
+
+  The rule failed, so the slack was reverted. **The decode cost is not the
+  driver's wait.** It probably comes from the per-step shed-and-refill churn
+  on the backing lane (a release, then a create, beside the decode's
+  launches) or from the rebalance now inside each growing charge's
+  transaction. Follow-up **G7** owns it: create and release counters on
+  both arms, and refill hysteresis (regrow lazily or in batches rather
+  than after every step's uncharge). G3 lands with that gap, accepted by
+  the orchestrator: Qwen3.8 GGUF C2 decode about +2.5%, gpt-oss C4 decode
+  about +1.6%, prefill unchanged (within D-085's coarse bound).
+  Gate 2's depth runs (on `1c9ede79…`, so with the slack) also completed,
+  with the same scores, and N1 at +3.12 / +2.75 / +1.99 GiB.
+- *Swap* (`g3c-gate2`): F1's `swap.sh` (gpt-oss ↔ Gemma 3 4B QAT, 8K
+  context, `--continue 16`, a scratch store hard-linking both
+  artifacts) on main `bcc8016e…` and on `1c9ede79…`. All 12 rows are exact
+  on both, with no problems. The first output after the swap is within
+  noise in every row (for example 0.0793 / 0.0777 s and 0.0542 / 0.0533 s;
+  the largest difference is 0.145 / 0.173 s, one sample). The slowest row
+  is 5.074 / 5.070 s. The G3 run's charges marked 298 times and blocked once
+  (8.5 ms).
+
+- *Final tree.* The measurements above ran on the base `f7e3f5d4`.
+  Gate 1's `efc9381b…` is the same G3 code as the final tree, without
+  G2. The final tree was not re-timed, since its old arm would also need
+  G2 (G7 re-times both). The final tree's checks (G3 rebased onto main
+  `232dc51c`, the slack reverted,
+  runtime `a6ed51b3…`, `spark`):
+  - format clean, and the targeted CPU set passes 222/222
+    (`g3c-final-cpu`), with memory_modes' 14 `PagedNodePool` and 13
+    `BackingServicePool` tests among them; those cover G3b's new cases
+    (an assertion at allocation, regrowth not waited for, a create past the
+    headroom waited for, a refused shed refused, a forced charge, inline
+    lanes, a hang cancelled);
+  - the gpt-oss `gpu`/`models` tests pass 14/14;
+  - the shared `-L gpu -LE 'models|timing'` set passes 559/559, with one
+    disabled timing test not run (`g3c-final-gpu`);
+  - the harness tests in `tools/tests` (`test_speed_gate` 78,
+    `test_k1_quality` 13) pass on the workstation.
+
+**Not done in G3:** G7 (the decode gap above) and backlog T6 (the
+scoring outputs held twice, above).
 
 ## 5. Speed
 
@@ -1243,6 +1500,7 @@ analysis span: reasoning and content split exactly) (jobs `f4-cpu6`,
 - [prereg-forward.json](prereg-forward.json), [bounds-forward-short.json](bounds-forward-short.json), [bounds-forward-depth.json](bounds-forward-depth.json): the same-weights gate against the exact forward ([tools/reference/gpt_oss_forward.py](../../../tools/reference/gpt_oss_forward.py)) and its bounds, written from the forward's own precision variants before native was scored.
 - [prereg-g1-ggufw.json](prereg-g1-ggufw.json), [bounds-forward-ggufw-depth.json](bounds-forward-ggufw-depth.json): G1's gate against the exact forward on the GGUF's own weights (section 4b), written before native was scored under it.
 - [prereg-g1c-dsv4-neartie.json](prereg-g1c-dsv4-neartie.json), [prereg-g1c-qwen2-fp16-v2.json](prereg-g1c-qwen2-fp16-v2.json): G1c's accepted re-registrations of DeepSeek V4's near-tie rule and the Qwen2 FP16 control (section 4b); [qwen2_truth.sh](qwen2_truth.sh), [qwen2_truth.py](qwen2_truth.py): the control's exact truth (`tests/unit/data/qwen2_fp16_truth.txt`). [prereg-g1c-qwen2-fp16.json](prereg-g1c-qwen2-fp16.json), [qwen2_oracle_spread.py](qwen2_oracle_spread.py): the superseded first re-gate, kept as the record of its failure.
+- [g3-shed-slack.md](g3-shed-slack.md): G3c's pre-registered shed slack and its adoption rule (section 4c; not adopted).
 - [golden/](golden/): transformers' YaRN frequencies and harmony renderings ([tools/reference/gpt_oss_golden.py](../../../tools/reference/gpt_oss_golden.py), `gpt_oss_golden.sh`).
 
 Tests: `tests/unit/gpt_oss_rope_test.cc` (reference executor vs transformers),
