@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import runpy
+import shutil
 import signal
 import socket
 import subprocess
@@ -17,6 +18,13 @@ import unittest
 
 sys.dont_write_bytecode = True
 TOOL = pathlib.Path(__file__).resolve().parent.parent / "spark-job"
+
+
+def write_atomic(path: pathlib.Path, value: dict) -> None:
+    """As the tool writes its records: a supervisor reading meanwhile sees the old or the new file."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(value))
+    os.replace(tmp, path)
 
 
 def pid_alive(pid: int) -> bool:
@@ -387,7 +395,7 @@ class SparkJobTest(unittest.TestCase):
         # While it waits, no shared job starts, though a slot is free.
         refused = self.run_tool("start", "--name", "eager", "--shared", "--no-wait", "--", "true")
         self.assertEqual(refused.returncode, 1, refused.stdout)
-        self.assertIn("exclusive job(s) waiting: measure", refused.stderr)
+        self.assertIn("waiting ahead in arrival order: measure (exclusive, ticket 2)", refused.stderr)
         self.start("later", "--shared", "--", "bash", "-c", self.mark("later"))
         self.wait_for(lambda: self.state("later").get("gpu_waiting"))
         busy = self.run_tool("busy")
@@ -527,61 +535,192 @@ class SparkJobTest(unittest.TestCase):
         cls = runpy.run_path(str(TOOL))["Admission"]
         made = []
 
-        def make(kind, slots=2):
-            made.append(cls(root, kind, slots))
+        def make(kind, slots=2, ticket=None, name=None):
+            made.append(cls(root, kind, slots, ticket, name))
             return made[-1]
 
         self.addCleanup(lambda: [a.close() for a in made])
         return make, root
 
-    def test_admission_interleavings_keep_an_exclusive_job_alone(self):
-        make, _ = self.admission()
-        build = make("shared")
-        self.assertTrue(build.try_admit())
-        build.release_gate()
-        measure = make("exclusive")
-        self.assertFalse(measure.try_admit())  # the build runs; it keeps the gate while it waits
-        self.assertTrue(measure.gate_held)
-        later = make("shared")
-        self.assertFalse(later.try_admit())  # a slot is free, but an exclusive job waits
-        self.assertIsNone(later.slot_fd)
-        second = make("exclusive")
-        self.assertFalse(second.try_admit())  # the first waiting exclusive job holds the gate
-        self.assertFalse(second.gate_held)
-        build.close()
-        self.assertTrue(measure.try_admit())
-        self.assertFalse(measure.gate_held)
-        self.assertFalse(later.try_admit())  # the exclusive job runs
-        self.assertFalse(second.try_admit())  # it now waits holding the gate
-        self.assertTrue(second.gate_held)
-        measure.close()
-        self.assertFalse(later.try_admit())  # the second exclusive job goes first
-        self.assertTrue(second.try_admit())
-        second.close()
-        self.assertTrue(later.try_admit())
+    def record(self, name, kind, ticket, pid=None, admitted=False, **extra) -> pathlib.Path:
+        """A job record as `start` writes it, its supervisor a live process (this one by default)."""
+        job_dir = self.tmp / "jobs" / name
+        job_dir.mkdir(parents=True, exist_ok=True)
+        pid = pid or os.getpid()
+        ticks = int(pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+        job = {"name": name, "host": socket.gethostname(), "cwd": str(self.tmp), "log": str(job_dir / "log"),
+               "command": ["true"], "class": kind, "gpu": kind == "exclusive", "start": time.time(),
+               "supervisor": {"pid": pid, "start_ticks": ticks}, **extra}
+        if ticket is not None:
+            job["ticket"] = ticket
+        write_atomic(job_dir / "job.json", job)
+        if admitted:
+            self.admitted(name)
+        return job_dir
 
-    def test_a_shared_job_mid_admission_only_defers_an_exclusive_one(self):
-        # A shared job holds the gate shared only while it takes the class lock:
-        # an exclusive job that finds it so gives up this round holding nothing.
+    def admitted(self, name) -> None:
+        (self.tmp / "jobs" / name / "gpu.json").write_text(json.dumps({"acquired": time.time()}))
+
+    def test_admission_interleavings_keep_arrival_order(self):
+        make, _ = self.admission()
+        build = make("shared", ticket=1, name="build")
+        self.assertTrue(build.try_admit())
+        self.record("build", "shared", 1, admitted=True)
+        self.record("measure", "exclusive", 2)
+        measure = make("exclusive", ticket=2, name="measure")
+        self.assertFalse(measure.try_admit())  # the build runs
+        self.assertEqual(measure.ahead, [])  # held by the lock, not by the queue
+        self.record("later", "shared", 3)
+        later = make("shared", ticket=3, name="later")
+        self.assertFalse(later.try_admit())  # a slot is free, but an exclusive job waits ahead
+        self.assertEqual([i["name"] for i in later.ahead], ["measure"])
+        self.assertIsNone(later.slot_fd)
+        self.record("second", "exclusive", 4)
+        second = make("exclusive", ticket=4, name="second")
+        self.assertFalse(second.try_admit())
+        self.assertEqual([i["name"] for i in second.ahead], ["measure", "later"])
+        build.close()
+        shutil.rmtree(self.tmp / "jobs" / "build")
+        self.assertFalse(second.try_admit())  # never past the jobs ahead, though the host is free
+        self.assertFalse(later.try_admit())
+        self.assertTrue(measure.try_admit())
+        self.admitted("measure")
+        self.assertFalse(later.try_admit())  # the exclusive job runs
+        self.assertEqual(later.ahead, [])
+        self.assertFalse(second.try_admit())  # behind the shared job now
+        measure.close()
+        shutil.rmtree(self.tmp / "jobs" / "measure")
+        self.assertFalse(second.try_admit())
+        self.assertTrue(later.try_admit())
+        self.admitted("later")
+        self.assertFalse(second.try_admit())  # the shared job runs
+        later.close()
+        self.assertTrue(second.try_admit())
+
+    def test_consecutive_shared_tickets_are_admitted_together(self):
+        make, _ = self.admission()
+        for name, ticket in (("a", 1), ("b", 2)):
+            self.record(name, "shared", ticket)
+        self.record("e", "exclusive", 3)
+        self.record("c", "shared", 4)
+        a, b = make("shared", ticket=1, name="a"), make("shared", ticket=2, name="b")
+        e, c = make("exclusive", ticket=3, name="e"), make("shared", ticket=4, name="c")
+        self.assertFalse(b.try_admit())  # a first
+        self.assertTrue(a.try_admit())
+        self.admitted("a")
+        self.assertTrue(b.try_admit())  # beside a: no exclusive ticket between them
+        self.admitted("b")
+        self.assertFalse(c.try_admit())  # behind e, though its slot count is not the reason
+        self.assertEqual([i["name"] for i in c.ahead], ["e"])
+        self.assertFalse(e.try_admit())  # held by a and b
+        a.close()
+        b.close()
+        self.assertTrue(e.try_admit())
+
+    def test_a_dead_supervisors_ticket_is_skipped(self):
+        make, _ = self.admission()
+        dead = subprocess.Popen(["sleep", "60"])
+        self.record("dead", "exclusive", 1, pid=dead.pid)
+        self.record("next", "shared", 2)
+        nxt = make("shared", ticket=2, name="next")
+        self.assertFalse(nxt.try_admit())
+        self.assertEqual([i["name"] for i in nxt.ahead], ["dead"])
+        dead.kill()
+        dead.wait()
+        self.assertTrue(nxt.try_admit())  # the lost job no longer holds its place
+
+    def test_an_old_protocol_exclusive_waiter_keeps_new_jobs_out(self):
+        # A waiting exclusive job of the tool before tickets holds .gate.lock
+        # and has no ticket: new jobs of both classes wait for it.
         make, root = self.admission()
         gate = os.open(root / ".gate.lock", os.O_RDWR | os.O_CREAT, 0o644)
         self.addCleanup(os.close, gate)
-        fcntl.flock(gate, fcntl.LOCK_SH)
-        measure = make("exclusive")
-        self.assertFalse(measure.try_admit())
-        self.assertFalse(measure.gate_held)
-        probe = os.open(root / ".gpu.lock", os.O_RDWR)
-        self.addCleanup(os.close, probe)
-        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)  # it did not keep the class lock either
-        fcntl.flock(probe, fcntl.LOCK_UN)
+        fcntl.flock(gate, fcntl.LOCK_EX)
+        self.record("old", "exclusive", None)
+        shared = make("shared", ticket=1, name="new-shared")
+        excl = make("exclusive", ticket=2, name="new-excl")
+        for job in (shared, excl):
+            self.assertFalse(job.try_admit())
+            self.assertEqual([i["name"] for i in job.ahead], ["old"])
+        self.assertIn("old (exclusive, no ticket: old protocol)",
+                      runpy.run_path(str(TOOL))["blockers"](root, "new-shared"))
+        # With its record gone but its gate still held, a shared job still respects the gate;
+        # an exclusive job of this tool never takes the gate at all.
+        shutil.rmtree(root / "old")
+        self.assertFalse(shared.try_admit())
+        self.assertTrue(excl.try_admit())
+        excl.close()
         fcntl.flock(gate, fcntl.LOCK_UN)
-        self.assertTrue(measure.try_admit())
+        self.assertTrue(shared.try_admit())
+
+    def test_the_exclusive_head_holds_the_gate_against_old_protocol_shared_jobs(self):
+        # A stream of shared jobs from a copy of the tool before tickets ignores
+        # the queue; the gate, held by the exclusive head while it waits, keeps
+        # them out, as that copy's own exclusive jobs did.
+        make, root = self.admission()
+        running = os.open(root / ".gpu.lock", os.O_RDWR | os.O_CREAT, 0o644)  # a running shared job
+        self.addCleanup(os.close, running)
+        fcntl.flock(running, fcntl.LOCK_SH)
+        self.record("e", "exclusive", 1)
+        e = make("exclusive", ticket=1, name="e")
+        self.assertFalse(e.try_admit())
+        self.assertIsNotNone(e.gate_fd)
+
+        def old_shared_passes_the_gate() -> bool:
+            gate = os.open(root / ".gate.lock", os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                return runpy.run_path(str(TOOL))["try_flock"](gate, fcntl.LOCK_SH)
+            finally:
+                os.close(gate)
+
+        self.assertFalse(old_shared_passes_the_gate())
+        # A ticketless job started later (a stale copy) does not get ahead of it.
+        self.record("stale", "shared", None, start=time.time() + 1)
+        self.assertFalse(e.try_admit())
+        self.assertEqual(e.ahead, [])
+        self.assertFalse(old_shared_passes_the_gate())
+        # One that waited since before the deployment does: the head lets it through the gate.
+        shutil.rmtree(root / "stale")
+        self.record("before", "shared", None, start=time.time() - 3600)
+        self.assertFalse(e.try_admit())
+        self.assertEqual([i["name"] for i in e.ahead], ["before"])
+        self.assertIsNone(e.gate_fd)
+        self.assertTrue(old_shared_passes_the_gate())
+        shutil.rmtree(root / "before")
+        fcntl.flock(running, fcntl.LOCK_UN)
+        self.assertTrue(e.try_admit())
+        self.assertIsNone(e.gate_fd)  # dropped on admission
+        self.assertTrue(old_shared_passes_the_gate())
+
+    def test_a_shared_job_takes_any_free_slot_within_its_count(self):
+        make, root = self.admission()
+        held = os.open(root / ".shared.0.lock", os.O_RDWR | os.O_CREAT, 0o644)
+        self.addCleanup(os.close, held)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        one = make("shared", 1, 1, "one")
+        self.assertFalse(one.try_admit())  # one slot taken: its count of 1 is used up
+        two = make("shared", 2, 2, "two")
+        self.assertTrue(two.try_admit())
+        self.assertEqual(two.slot, 1)
+        fcntl.flock(held, fcntl.LOCK_UN)
+        two.close()
+        # Slot 1 taken by a job of count 2, slot 0 free: a job of count 2 takes slot 0.
+        other = os.open(root / ".shared.1.lock", os.O_RDWR)
+        self.addCleanup(os.close, other)
+        fcntl.flock(other, fcntl.LOCK_EX)
+        again = make("shared", 2, 3, "again")
+        self.assertTrue(again.try_admit())
+        self.assertEqual(again.slot, 0)
+        third = make("shared", 3, 4, "third")
+        self.assertTrue(third.try_admit())  # a count of 3 sees both taken and a third index
+        self.assertEqual(third.slot, 2)
+        self.assertFalse(make("shared", 3, 5, "fourth").try_admit())
 
     def test_a_shared_job_waiting_for_a_slot_holds_no_lock(self):
         make, root = self.admission()
-        first = make("shared", 1)
+        first = make("shared", 1, 1, "first")
         self.assertTrue(first.try_admit())
-        waiting = make("shared", 1)
+        waiting = make("shared", 1, 2, "waiting")
         self.assertFalse(waiting.try_admit())
         self.assertIsNone(waiting.slot_fd)
         first.close()
@@ -590,6 +729,18 @@ class SparkJobTest(unittest.TestCase):
         fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the waiting job keeps nothing shared
         fcntl.flock(probe, fcntl.LOCK_UN)
         self.assertTrue(waiting.try_admit())
+
+    def test_tickets_grow_and_survive_a_lost_counter(self):
+        tool = runpy.run_path(str(TOOL))
+        root = self.tmp / "jobs"
+        root.mkdir()
+        self.assertEqual([tool["next_ticket"](root) for _ in range(3)], [1, 2, 3])
+        self.record("queued", "shared", 41)
+        (root / ".ticket").unlink()
+        self.assertEqual(tool["next_ticket"](root), 42)  # resumes above every recorded ticket
+        (root / ".ticket").write_text("garbage")
+        self.assertEqual(tool["next_ticket"](root), 42)
+        self.assertEqual(tool["next_ticket"](root), 43)
 
     def overlap_script(self, name: str, hold: float) -> str:
         """A child that lists who runs beside it as it starts and before it ends.
@@ -658,7 +809,7 @@ class SparkJobTest(unittest.TestCase):
                "log": str(job_dir / "log"), "command": ["sleep", "60"], "steps_file": None,
                "gpu": True, "timeout": None, "step_timeout": None, "grace": 1.0,
                "stop_on_fail": False, "start": time.time(), "umask": 0o022, "gpu_fd": fd}
-        (job_dir / "job.json").write_text(json.dumps(job))
+        write_atomic(job_dir / "job.json", job)
         with open(job_dir / "log", "ab") as out:
             sup = subprocess.Popen([sys.executable, "-B", str(TOOL), "_supervise", str(job_dir)],
                                    env=self.env, cwd=self.tmp, stdin=subprocess.DEVNULL, stdout=out,
@@ -666,7 +817,7 @@ class SparkJobTest(unittest.TestCase):
         os.close(fd)
         job["supervisor"] = {"pid": sup.pid, "start_ticks": int(pathlib.Path(f"/proc/{sup.pid}/stat")
                                                               .read_text().rsplit(")", 1)[1].split()[19])}
-        (job_dir / "job.json").write_text(json.dumps(job))
+        write_atomic(job_dir / "job.json", job)
         self.started.append("old")
         self.wait_for(lambda: (job_dir / "child.json").exists())  # never waits on its own lock
         for flag in ("--gpu", "--shared"):
@@ -674,6 +825,228 @@ class SparkJobTest(unittest.TestCase):
             self.assertEqual(refused.returncode, 1, refused.stdout)
         self.assertEqual(self.run_tool("kill", "old").returncode, 0)
         sup.wait(timeout=30)
+
+    def test_a_start_from_before_tickets_gets_its_ticket_from_the_supervisor(self):
+        # A `start` from before tickets, still running as the tool is replaced,
+        # writes no ticket; the new supervisor takes one before it waits.
+        self.start("hold", "--gpu", "--", "bash", "-c", self.until(self.tmp / "release"))
+        self.wait_for(lambda: self.state("hold").get("admitted"))
+        root = self.tmp / "jobs"
+        job_dir = root / "old"
+        job_dir.mkdir()
+        job = {"name": "old", "host": socket.gethostname(), "cwd": str(self.tmp),
+               "log": str(job_dir / "log"), "command": ["bash", "-c", self.mark("old")], "steps_file": None,
+               "class": "shared", "gpu": False, "shared_slots": 2, "timeout": None, "step_timeout": None,
+               "grace": 1.0, "stop_on_fail": False, "start": time.time(), "umask": 0o022,
+               "lock_fds": None, "lock_slot": None}
+        write_atomic(job_dir / "job.json", job)
+        with open(job_dir / "log", "ab") as out:
+            sup = subprocess.Popen([sys.executable, "-B", str(TOOL), "_supervise", str(job_dir)],
+                                   env=self.env, cwd=self.tmp, stdin=subprocess.DEVNULL, stdout=out,
+                                   stderr=out, start_new_session=True)
+        job["supervisor"] = {"pid": sup.pid, "start_ticks": int(pathlib.Path(f"/proc/{sup.pid}/stat")
+                                                              .read_text().rsplit(")", 1)[1].split()[19])}
+        write_atomic(job_dir / "job.json", job)
+        self.started.append("old")
+        self.wait_for(lambda: self.state("old").get("gpu_waiting"))
+        self.assertEqual(self.state("old")["ticket"], 2)  # after hold's ticket 1
+        self.start("new", "--shared", "--", "bash", "-c", self.mark("new"))
+        self.assertEqual(self.state("new")["ticket"], 3)
+        (self.tmp / "release").touch()
+        self.assertEqual(self.wait("old")[0].returncode, 0)
+        self.assertEqual(self.wait("new")[0].returncode, 0)
+        sup.wait(timeout=30)
+
+    def test_a_supervisor_whose_start_died_records_itself(self):
+        # `start` killed between launching the supervisor and recording it:
+        # the supervisor records itself, so the queue and `kill` see it.
+        job_dir = self.tmp / "jobs" / "orphaned-start"
+        job_dir.mkdir(parents=True)
+        write_atomic(job_dir / "job.json", {
+            "name": "orphaned-start", "host": socket.gethostname(), "cwd": str(self.tmp),
+            "log": str(job_dir / "log"), "command": ["sleep", "60"], "steps_file": None, "class": "shared",
+            "gpu": False, "shared_slots": 2, "ticket": 1, "timeout": None, "step_timeout": None,
+            "grace": 1.0, "stop_on_fail": False, "start": time.time(), "umask": 0o022,
+            "lock_fds": None, "lock_slot": None})
+        with open(job_dir / "log", "ab") as out:
+            sup = subprocess.Popen([sys.executable, "-B", str(TOOL), "_supervise", str(job_dir)],
+                                   env=self.env, cwd=self.tmp, stdin=subprocess.DEVNULL, stdout=out,
+                                   stderr=out, start_new_session=True)
+        self.started.append("orphaned-start")
+        self.wait_for(lambda: self.state("orphaned-start").get("admitted"))
+        self.assertEqual(self.state("orphaned-start")["supervisor"]["pid"], sup.pid)
+        self.assertEqual(self.run_tool("kill", "orphaned-start").returncode, 0)
+        sup.wait(timeout=30)
+
+    def test_a_corrupt_record_never_stops_the_queue(self):
+        release = self.tmp / "release"
+        self.start("hold", "--gpu", "--", "bash", "-c", self.until(release))
+        self.wait_for(lambda: self.state("hold").get("admitted"))
+        self.start("queued", "--shared", "--", "bash", "-c", self.mark("queued"))
+        self.wait_for(lambda: self.state("queued").get("gpu_waiting"))
+        for name, data in (("undecodable", b"\xff{not utf-8"), ("array", b"[1]"), ("garbage", b"{")):
+            (self.tmp / "jobs" / name).mkdir()
+            (self.tmp / "jobs" / name / "job.json").write_bytes(data)
+        unreadable = self.tmp / "jobs" / "unreadable"
+        unreadable.mkdir()
+        (unreadable / "job.json").write_text("{}")
+        (unreadable / "job.json").chmod(0)
+        (self.tmp / "jobs" / "queued" / "steps.json").write_bytes(b"[2]")
+        time.sleep(2.5)  # waiting rounds over the bad records
+        status = self.run_tool("status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn("undecodable", status.stdout)
+        self.assertEqual(self.run_tool("busy").returncode, 1)
+        release.touch()
+        result, _ = self.wait("queued")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.marks(), ["queued"])
+
+    def test_kill_ends_a_stopped_waiting_supervisor(self):
+        release = self.tmp / "release"
+        self.start("hold", "--gpu", "--", "bash", "-c", self.until(release))
+        self.wait_for(lambda: self.state("hold").get("admitted"))
+        self.start("stuck", "--gpu", "--grace", "1", "--", "true")
+        self.start("next", "--shared", "--", "bash", "-c", self.mark("next"))
+        self.wait_for(lambda: self.state("next").get("gpu_waiting"))
+        os.kill(self.state("stuck")["supervisor"]["pid"], signal.SIGSTOP)  # a hung head
+        killed = self.run_tool("kill", "stuck")
+        self.assertEqual(killed.returncode, 0, killed.stdout)
+        info = self.state("stuck")
+        self.assertEqual(info["state"], "killed")
+        self.assertIn("SIGKILL", info["reason"])
+        release.touch()
+        self.assertEqual(self.wait("next")[0].returncode, 0)
+        self.assertEqual(self.marks(), ["next"])
+
+    # ------------------------------------------------------------ arrival order
+
+    def ordered_job(self, name: str, cls: str, partner: str | None = None) -> None:
+        """A job that marks its start and end; with a partner, it ends only once the partner started."""
+        meet = f"touch {self.tmp / name}; {self.until(self.tmp / partner)}; " if partner else "sleep 0.3; "
+        self.start(name, cls, "--timeout", "60", "--", "bash", "-c",
+                   f"{self.mark(name + '-start')}; {meet}{self.mark(name + '-end')}")
+
+    def test_jobs_are_admitted_in_arrival_order_across_classes(self):
+        # One exclusive job holds the host while six more queue behind it;
+        # shared jobs with consecutive tickets run together, and nothing overtakes.
+        release = self.tmp / "release"
+        self.start("hold", "--gpu", "--", "bash", "-c", self.until(release))
+        self.wait_for(lambda: self.state("hold").get("admitted"))
+        order = [("s1", "--shared", None), ("e1", "--gpu", None), ("s2", "--shared", "s3"),
+                 ("s3", "--shared", "s2"), ("e2", "--gpu", None), ("s4", "--shared", None)]
+        for name, cls, partner in order:
+            self.ordered_job(name, cls, partner)
+        for name, _, _ in order:
+            self.wait_for(lambda n=name: self.state(n).get("gpu_waiting"))
+        for position, (name, _, _) in enumerate(order, 1):
+            info = self.state(name)
+            self.assertEqual((info["ticket"], info["queue_position"]), (position + 1, position))
+        self.assertIn("ticket 3, #2 in the queue", self.run_tool("status", "e1").stdout)
+        busy = self.run_tool("busy")
+        self.assertEqual(busy.returncode, 1, busy.stdout)
+        waiting = [line.split()[2] for line in busy.stdout.splitlines() if " waiting for " in line]
+        self.assertEqual(waiting, [name for name, _, _ in order])
+        self.assertIn("shared job s1 waiting for a shared slot", busy.stdout)
+        self.assertIn("(#1 in the queue, ticket 2;", busy.stdout)
+        self.assertIn("exclusive: 1 running, 2 waiting; shared: 0 of 2 running, 4 waiting", busy.stdout)
+        time.sleep(1.5)  # a few admission rounds: nothing starts beside the exclusive job
+        self.assertEqual(self.marks(), [])
+        release.touch()
+        for name, _, _ in order:
+            self.assertEqual(self.wait(name, timeout=60)[0].returncode, 0, name)
+        marks = self.marks()
+        # s2 and s3 overlap (each ends only after the other started); everything else is in turn.
+        self.assertEqual(marks[:4], ["s1-start", "s1-end", "e1-start", "e1-end"])
+        self.assertEqual(sorted(marks[4:6]), ["s2-start", "s3-start"])
+        self.assertEqual(sorted(marks[6:8]), ["s2-end", "s3-end"])
+        self.assertEqual(marks[8:], ["e2-start", "e2-end", "s4-start", "s4-end"])
+        admitted = [self.state(name)["admitted"] for name, _, _ in order]
+        self.assertEqual(admitted, sorted(admitted))
+        self.assertIn("waiting ahead in arrival order: s1 (shared, ticket 2)",
+                      pathlib.Path(self.state("e1")["log"]).read_text())
+
+    def test_a_waiting_job_with_a_dead_supervisor_leaves_the_queue(self):
+        release = self.tmp / "release"
+        self.start("hold", "--gpu", "--", "bash", "-c", self.until(release))
+        self.wait_for(lambda: self.state("hold").get("admitted"))
+        self.start("doomed", "--gpu", "--", "bash", "-c", self.mark("doomed"))
+        self.start("next", "--shared", "--", "bash", "-c", self.mark("next"))
+        self.wait_for(lambda: self.state("next").get("gpu_waiting"))
+        self.assertEqual(self.state("next")["queue_position"], 2)
+        self.lose_supervisor("doomed")  # it waited: no child, no orphans
+        self.assertFalse(self.state("doomed").get("orphans"))
+        self.assertEqual(self.state("next")["queue_position"], 1)
+        release.touch()
+        self.assertEqual(self.wait("next")[0].returncode, 0)
+        self.assertEqual(self.marks(), ["next"])
+
+    def test_an_orphaned_group_blocks_the_queue_head(self):
+        self.start("doomed", "--gpu", "--", "sleep", "60")
+        self.wait_for(lambda: (self.tmp / "jobs" / "doomed" / "child.json").exists())
+        self.lose_supervisor("doomed")
+        self.assertTrue(self.state("doomed")["orphans"])
+        self.ordered_job("s1", "--shared")
+        self.ordered_job("e1", "--gpu")
+        for name in ("s1", "e1"):
+            self.wait_for(lambda n=name: self.state(n).get("gpu_waiting"))
+        time.sleep(1.5)
+        self.assertEqual(self.marks(), [])  # neither the head nor the job behind it starts
+        self.assertEqual(self.run_tool("kill", "doomed").returncode, 0)
+        for name in ("s1", "e1"):
+            self.assertEqual(self.wait(name)[0].returncode, 0)
+        self.assertEqual(self.marks(), ["s1-start", "s1-end", "e1-start", "e1-end"])
+
+    def old_exclusive_waiter(self, name: str) -> subprocess.Popen:
+        """A waiting exclusive job of the tool before tickets: it holds .gate.lock while it waits for
+        .gpu.lock, then records its admission and runs; its record has no ticket."""
+        root = self.tmp / "jobs"
+        job_dir = root / name
+        job_dir.mkdir()
+        ready = self.tmp / f"{name}.ready"
+        script = (
+            "import fcntl,json,os,sys,time\n"
+            f"root={str(root)!r}; d={str(job_dir)!r}\n"
+            "gate=os.open(root+'/.gate.lock',os.O_RDWR|os.O_CREAT,0o644); fcntl.flock(gate,fcntl.LOCK_EX)\n"
+            f"open({str(ready)!r},'w').close()\n"
+            "gpu=os.open(root+'/.gpu.lock',os.O_RDWR|os.O_CREAT,0o644)\n"
+            "while True:\n"
+            "    try: fcntl.flock(gpu,fcntl.LOCK_EX|fcntl.LOCK_NB); break\n"
+            "    except OSError: time.sleep(0.1)\n"
+            "os.close(gate)\n"
+            "open(d+'/gpu.json','w').write(json.dumps({'acquired':time.time()}))\n"
+            f"open({str(self.tmp / 'marks')!r},'a').write('{name}-start\\n'); time.sleep(0.5)\n"
+            f"open({str(self.tmp / 'marks')!r},'a').write('{name}-end\\n')\n"
+            "open(d+'/final.json','w').write(json.dumps({'state':'done','rc':0,'end':time.time()}))\n")
+        proc = subprocess.Popen([sys.executable, "-B", "-c", script], start_new_session=True)
+        self.addCleanup(lambda: (proc.kill(), proc.wait()))
+        self.record(name, "exclusive", None, pid=proc.pid)
+        self.wait_for(ready.exists)
+        return proc
+
+    def test_jobs_wait_behind_an_old_protocol_waiter(self):
+        # Deployed while a job of the tool before tickets waits: it keeps its
+        # place ahead of every new job, and nothing overlaps it.
+        release = self.tmp / "release"
+        self.start("hold", "--shared", "--", "bash", "-c", self.until(release))
+        self.wait_for(lambda: self.state("hold").get("admitted"))
+        old = self.old_exclusive_waiter("old")
+        self.ordered_job("s1", "--shared")  # a slot is free, but the old job waits ahead
+        self.ordered_job("e1", "--gpu")
+        for name in ("s1", "e1"):
+            self.wait_for(lambda n=name: self.state(n).get("gpu_waiting"))
+        busy = self.run_tool("busy")
+        self.assertIn("exclusive job old waiting for the GPU", busy.stdout)
+        self.assertIn("(#1 in the queue, ticket none (old protocol);", busy.stdout)
+        self.assertIn("old (exclusive, no ticket: old protocol)",
+                      pathlib.Path(self.state("s1")["log"]).read_text())
+        time.sleep(1.5)
+        self.assertEqual(self.marks(), [])
+        release.touch()
+        old.wait(timeout=30)
+        for name in ("s1", "e1"):
+            self.assertEqual(self.wait(name)[0].returncode, 0)
+        self.assertEqual(self.marks(), ["old-start", "old-end", "s1-start", "s1-end", "e1-start", "e1-end"])
 
 
 if __name__ == "__main__":

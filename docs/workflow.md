@@ -488,14 +488,24 @@ not a second time from the internet.
   An exclusive GPU job blocks every other slice on that host, so queue long
   ones deliberately. D-085's needed-now exception above
   still applies to a justified longer run; state its expected time and why
-  it is needed before starting it. An exclusive job waits until no other
-  exclusive or shared job runs, and while it waits no new shared job
-  starts, so shared work cannot starve it; a shared job waits while an
-  exclusive job runs or waits, or while every shared slot is taken. A
+  it is needed before starting it. Jobs are admitted in arrival order
+  (slice T1): `start` gives each `--gpu` or `--shared` job a ticket, and no
+  job starts while one with an earlier ticket waits, whatever its class.
+  An exclusive job waits until no other exclusive or shared job runs;
+  shared jobs whose tickets follow one another start together, up to the
+  slots; a shared job that arrived after a waiting exclusive job waits for
+  it, and one that arrived before it goes first. Neither class starves the
+  other, and alternated A/B jobs start in the order they were submitted.
+  So submit builds and CPU tests as `--shared`, never as `--gpu` to get
+  ahead. (Until T1's tool is deployed on a host, its installed tool still
+  gives a waiting exclusive job writer preference: no new shared job starts
+  while one waits, and exclusive jobs are not admitted in order.) A
   waiting job shows as "waiting for the GPU" (exclusive) or "waiting for a
-  shared slot" in `status` and `busy`, logs what it waits for, then starts
-  by itself; its `--timeout` counts from its admission, and `--no-wait`
-  refuses at once instead. Checking `busy` first is not enough on its own,
+  shared slot" in `status` and `busy`, with its ticket and place in the
+  queue, logs what it waits for, then starts by itself; a waiting job whose
+  supervisor died drops out of the queue; its `--timeout` counts from its
+  admission, and `--no-wait` refuses at once instead (also when any job
+  already waits). Checking `busy` first is not enough on its own,
   since two agents can both see the host free. A queue is a `--steps`
   file, one command per line; a failed step is recorded and the queue
   moves on (`--stop-on-fail` to stop, `--step-timeout` for a stalled
@@ -506,6 +516,16 @@ not a second time from the internet.
   keeps every job out, a lost shared job's group keeps its slot and keeps
   exclusive jobs out. `busy` reports such orphaned work and waiting jobs;
   `kill` retires a lost job's remaining process group.
+- **Installing a new `tools/spark-job`** on a host replaces
+  `~/.local/bin/spark-job` atomically (copy to a temporary name beside it,
+  then `mv`), so a `start` launching a supervisor never reads half a file.
+  Running supervisors keep the code they started with. Jobs waiting under
+  the gate-lock protocol from before T1 keep their place (ordered by start
+  time), so an idle host is not required; prefer one anyway. Only
+  `~/.local/bin/spark-job` is ever invoked: a source tree's
+  `tools/spark-job` may be older and ignore the queue (the exclusive job at
+  the head still holds the gate against such a copy's shared jobs, but its
+  jobs can overtake one another).
 - **Wait** with `~/.local/bin/spark-job wait NAME` run as a background task;
   it exits 0 only for success and prints the failed steps and the log's
   tail otherwise. `status`, `tail` and `kill` cover the rest.

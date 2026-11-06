@@ -32,26 +32,43 @@ started, where, by which supervisor), gpu.json (its admission), child.json
 
 Two classes of job share a host. An exclusive job (--gpu: measurements,
 gate runs, timing-sensitive and model tests) runs alone: it waits until no
-other exclusive or shared job runs, and while it waits no new shared job
-starts, so a stream of shared jobs cannot starve it. Shared jobs (--shared:
-builds and other functional tests) run up to $LLMP_JOBS_SHARED at a time
-(default 2), never beside an exclusive job. A job given neither flag takes
-no lock and runs at once. The locks are flocks in the state directory:
-.gpu.lock (exclusive for --gpu, shared for --shared), .gate.lock (held by an
-exclusive job while it waits) and .shared.<i>.lock (one per shared slot).
+other exclusive or shared job runs. Shared jobs (--shared: builds and other
+functional tests) run up to $LLMP_JOBS_SHARED at a time (default 2), never
+beside an exclusive job. A job given neither flag takes no lock and runs at
+once. Admission is first come, first served: `start` gives each --gpu or
+--shared job a ticket (a counter in the state directory's .ticket, taken
+under .lock), and no job is admitted while a job with an earlier ticket
+still waits, of either class. So shared jobs that arrive together start
+together, up to the slots; a shared job that arrives after a waiting
+exclusive one waits for it, and one that arrived before it goes first.
+Neither class can starve the other, and jobs start in the order they were
+submitted. A waiting job holds no lock, except that the exclusive job at
+the head of the queue holds .gate.lock, which shared jobs pass through:
+copies of this tool from before tickets ignore the queue but respect the
+gate. A waiting job without a ticket (started by such a copy) is ordered by
+its start time against the others' starts, so jobs waiting when this file
+replaced the old one keep their place and a stale copy cannot jump the
+queue. A waiting job whose supervisor is gone is `lost` and drops out of
+the queue, and `kill` ends a waiting supervisor that ignores SIGTERM with
+SIGKILL. The locks are flocks in the state directory: .gpu.lock
+(exclusive for --gpu, shared for --shared), .shared.<i>.lock (a shared job
+takes the lowest free one while fewer than its $LLMP_JOBS_SHARED are
+taken) and .gate.lock.
 They hold only on a local file system, and only while nobody removes the
-files: a job that opens a recreated file locks a different one. The supervisor and its child hold their locks for the job's whole life, so
+files: a job that opens a recreated file locks a different one. The
+supervisor and its child hold their locks for the job's whole life, so
 the kernel drops them once both have exited, however the job ends: a lost
 supervisor does not admit other work while its child survives. Admission
 also checks lost jobs' surviving process groups, since a wrapper's
 descendants may close the inherited descriptors: a lost exclusive job's
 group keeps out every job, a lost shared job's group keeps its slot and
 keeps out exclusive jobs. A waiting job shows as "waiting for the GPU"
-(exclusive) or "waiting for a shared slot" in `status` and `busy`, logging
-what it waits for once a minute; its --timeout counts from its admission,
-and `kill` ends the wait. With --no-wait, `start` takes the locks itself and
-refuses at once if the job cannot be admitted now. The locks cover spark-job
-jobs only: GPU work started outside spark-job is still visible only through
+(exclusive) or "waiting for a shared slot" in `status` and `busy`, with its
+ticket and place in the queue, logging what it waits for once a minute; its
+--timeout counts from its admission, and `kill` ends the wait. With
+--no-wait, `start` takes the locks itself and refuses at once if the job
+cannot be admitted now (a job already waits, or the host is held). The
+locks cover spark-job jobs only: GPU work started outside spark-job is still visible only through
 `busy`'s nvidia-smi listing.
 """
 
@@ -62,6 +79,7 @@ sys.dont_write_bytecode = True
 import argparse
 import errno
 import fcntl
+import functools
 import json
 import os
 import pathlib
@@ -80,10 +98,6 @@ WAIT_POLL = 1.0  # wait's poll of the job, seconds
 GPU_POLL = 1.0  # a waiting supervisor's retry of its admission, seconds
 GPU_NOTE = 60.0  # how often a waiting supervisor logs what it waits for, seconds
 SHARED_DEFAULT = 2  # concurrent shared jobs per host unless $LLMP_JOBS_SHARED says otherwise
-# An exclusive job's tries of the gate per admission attempt, and the seconds
-# between them: a shared job holds it only while it takes the class lock.
-GATE_TRIES = 5
-GATE_RETRY = 0.01
 BUSY_EXIT = 1  # `busy`: an exclusive job runs, waits or survives, or unattributed GPU work runs
 SHARED_EXIT = 3  # `busy`: only shared jobs run or wait
 
@@ -119,29 +133,41 @@ def slot_lock_path(root: pathlib.Path, slot: int) -> pathlib.Path:
     return root / f".shared.{slot}.lock"
 
 
+def ticket_path(root: pathlib.Path) -> pathlib.Path:
+    return root / ".ticket"
+
+
 def job_class(info: dict) -> str | None:
     """exclusive, shared or None (no lock); a record from before --shared has only `gpu`."""
     return info.get("class") or ("exclusive" if info.get("gpu") else None)
 
 
-def scan_jobs(root: pathlib.Path) -> list[dict]:
-    """Every job's state; an entry removed during the scan is skipped."""
+def scan_jobs(root: pathlib.Path, unfinished: bool = False) -> list[dict]:
+    """Every job's state; an entry removed during the scan is skipped.
+
+    With unfinished, only jobs without a final.json: what admission needs
+    (running, waiting, lost), at one stat per finished job, since a waiting
+    supervisor scans every second.
+    """
     if not root.is_dir():
         return []
     infos = []
     for directory in sorted(d for d in root.iterdir() if d.is_dir()):
+        if unfinished and (directory / "final.json").exists():
+            continue
         try:
             infos.append(job_state(directory))
         except FileNotFoundError:
             # gc and completed-name reuse may remove an entry after the
             # scan. Both already refuse to remove surviving orphan groups.
             continue
-    return infos
+    return annotate_queue(infos)
 
 
 def lock_orphans(root: pathlib.Path) -> list[dict]:
     """Local --gpu and --shared jobs whose supervisor is lost but process group survives."""
-    return [i for i in scan_jobs(root) if i["state"] == "lost" and job_class(i) and i.get("orphans")]
+    return [i for i in scan_jobs(root, unfinished=True)
+            if i["state"] == "lost" and job_class(i) and i.get("orphans")]
 
 
 def try_flock(fd: int, mode: int) -> bool:
@@ -155,90 +181,180 @@ def try_flock(fd: int, mode: int) -> bool:
         raise
 
 
+def is_waiting(info: dict) -> bool:
+    """A local --gpu or --shared job whose live supervisor has not been admitted yet."""
+    return info["state"] == "running" and bool(job_class(info)) and not info.get("admitted")
+
+
+def precedes(a: dict, b: dict) -> bool:
+    """Whether job a comes before job b in the admission queue.
+
+    Two tickets compare as tickets. A job without one (started by a copy of
+    this tool from before tickets, which ignores the queue) compares by its
+    start time: one that waited before a deployment keeps its place, and one
+    started later by a stale copy does not jump ahead of earlier tickets.
+    """
+    if a.get("ticket") is not None and b.get("ticket") is not None:
+        return (a["ticket"], a["name"]) < (b["ticket"], b["name"])
+    return (a.get("start") or 0.0, a["name"]) < (b.get("start") or 0.0, b["name"])
+
+
+def in_queue_order(infos) -> list[dict]:
+    return sorted(infos, key=functools.cmp_to_key(lambda a, b: -1 if precedes(a, b) else
+                                                  (1 if precedes(b, a) else 0)))
+
+
+def annotate_queue(infos: list[dict]) -> list[dict]:
+    """Gives each waiting job its `queue_position` (1 is next) among every waiting job."""
+    for position, info in enumerate(in_queue_order(filter(is_waiting, infos)), 1):
+        info["queue_position"] = position
+    return infos
+
+
+def next_ticket(root: pathlib.Path) -> int:
+    """The next admission ticket; the caller holds root/.lock, so no two starts share one.
+
+    The counter in .ticket is replaced atomically (not synced: a counter
+    lost to a crash is recovered from the records, and every waiter died
+    with the host anyway); tickets only grow. If it is missing or
+    unreadable it resumes above every recorded ticket, so a lost counter
+    never puts a new job ahead of a waiting one.
+    """
+    path = ticket_path(root)
+    try:
+        last = int(path.read_text().strip())
+    except (FileNotFoundError, ValueError):
+        last = max((i.get("ticket") or 0 for i in scan_jobs(root)), default=0)
+    ticket = last + 1
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(f"{ticket}\n")
+    os.replace(tmp, path)
+    return ticket
+
+
 class Admission:
     """One job's locks: tries to admit it without blocking, and keeps what it took.
 
-    An exclusive job holds .gpu.lock exclusively. A shared job holds it shared,
-    plus one .shared.<i>.lock exclusively. An exclusive job holds .gate.lock
-    exclusively while it waits; a shared job takes it shared only while it
-    takes .gpu.lock, so no shared job is admitted while an exclusive one waits.
+    Jobs are admitted in ticket order: a job is never admitted while a job
+    with an earlier ticket waits, whatever either's class. Exclusion itself
+    is the flocks': an exclusive job holds .gpu.lock exclusively; a shared
+    job holds it shared, plus one .shared.<i>.lock exclusively. So shared
+    jobs with consecutive tickets start together, up to the slots, and a
+    shared job behind a waiting exclusive one waits for it. A waiting job
+    holds no lock, except an exclusive job at the head of the queue: it
+    holds .gate.lock exclusively until it is admitted. Shared jobs take the
+    gate shared in passing, as the tool before tickets did; so a stream of
+    shared jobs from an old copy of the tool, which ignores the queue,
+    cannot starve the exclusive job at the head (an exclusive job of the old
+    tool holds the gate the same way while it waits).
     """
 
-    def __init__(self, root: pathlib.Path, cls: str, slots: int):
+    def __init__(self, root: pathlib.Path, cls: str, slots: int, ticket: int | None,
+                 name: str | None = None, start: float | None = None):
         self.root, self.cls, self.slots = root, cls, slots
+        self.me = {"name": name or "", "ticket": ticket, "start": start or time.time()}
         self.gpu_fd = os.open(gpu_lock_path(root), os.O_RDWR | os.O_CREAT, 0o644)
-        self.gate_fd = os.open(gate_lock_path(root), os.O_RDWR | os.O_CREAT, 0o644)
-        self.gate_held = False
+        self.gate_fd = None  # held only by an exclusive job at the head of the queue
         self.slot_fd = None
         self.slot = None
+        self.ahead: list[dict] = []  # the waiting jobs ahead of this one, at the last try
 
     def fds(self) -> tuple[int, ...]:
-        """The descriptors the supervisor and its child inherit (never the gate)."""
+        """The descriptors the supervisor and its child inherit."""
         return tuple(fd for fd in (self.gpu_fd, self.slot_fd) if fd is not None)
 
     def try_admit(self) -> bool:
+        # Ticket order first, before any lock: a job that waits behind
+        # another never takes a lock the one ahead of it needs.
+        self.ahead = in_queue_order(i for i in scan_jobs(self.root, unfinished=True) if is_waiting(i)
+                                    and i["name"] != self.me["name"] and precedes(i, self.me))
+        if self.ahead:
+            self.drop_gate()  # an old-protocol job ahead may need it
+            return False
         return self._exclusive() if self.cls == "exclusive" else self._shared()
 
     def _exclusive(self) -> bool:
-        # The gate first, kept while waiting: it keeps new shared jobs out
-        # (writer preference). Another exclusive job may hold it as it waits.
-        for attempt in range(GATE_TRIES):
-            self.gate_held = self.gate_held or try_flock(self.gate_fd, fcntl.LOCK_EX)
-            if self.gate_held:
-                break
-            if attempt + 1 < GATE_TRIES:
-                time.sleep(GATE_RETRY)
-        if not self.gate_held or not try_flock(self.gpu_fd, fcntl.LOCK_EX):
+        if self.gate_fd is None:  # the head keeps old-protocol shared jobs out while it waits
+            fd = os.open(gate_lock_path(self.root), os.O_RDWR | os.O_CREAT, 0o644)
+            if try_flock(fd, fcntl.LOCK_EX):
+                self.gate_fd = fd
+            else:  # a shared job passing through, or an old exclusive waiter: next round
+                os.close(fd)
+        if not try_flock(self.gpu_fd, fcntl.LOCK_EX):
             return False
         # A wrapper may close descriptors in a subprocess before exiting.
         # Its surviving group must still retire before another job starts.
         if lock_orphans(self.root):
             fcntl.flock(self.gpu_fd, fcntl.LOCK_UN)
             return False
-        self.release_gate()
+        self.drop_gate()
         return True
 
+    def drop_gate(self) -> None:
+        if self.gate_fd is not None:
+            os.close(self.gate_fd)
+            self.gate_fd = None
+
     def _shared(self) -> bool:
-        # The gate only in passing: refused while an exclusive job waits.
-        if not try_flock(self.gate_fd, fcntl.LOCK_SH):
-            return False
-        try:
-            if not try_flock(self.gpu_fd, fcntl.LOCK_SH):
+        gate = os.open(gate_lock_path(self.root), os.O_RDWR | os.O_CREAT, 0o644)
+        try:  # refused while an old-protocol exclusive job waits holding the gate
+            if not try_flock(gate, fcntl.LOCK_SH) or not try_flock(self.gpu_fd, fcntl.LOCK_SH):
                 return False
         finally:
-            fcntl.flock(self.gate_fd, fcntl.LOCK_UN)
+            os.close(gate)
         lost = lock_orphans(self.root)
-        if not any(job_class(i) == "exclusive" for i in lost):
-            kept = {i.get("slot") for i in lost}  # a lost shared job's group keeps its slot
-            for slot in range(self.slots):
-                if slot in kept:
-                    continue
-                fd = os.open(slot_lock_path(self.root, slot), os.O_RDWR | os.O_CREAT, 0o644)
-                if try_flock(fd, fcntl.LOCK_EX):
-                    self.slot_fd, self.slot = fd, slot
-                    return True
-                os.close(fd)
+        if not any(job_class(i) == "exclusive" for i in lost) and self._take_slot(lost):
+            return True
         # Never keep the class lock while waiting for a slot: it would keep
-        # a waiting exclusive job out.
+        # an exclusive job out after this one's turn.
         fcntl.flock(self.gpu_fd, fcntl.LOCK_UN)
         return False
 
-    def release_gate(self) -> None:
-        if self.gate_fd is not None:
-            os.close(self.gate_fd)  # drops the gate if it was held
-            self.gate_fd = None
-            self.gate_held = False
+    def _take_slot(self, lost: list[dict]) -> bool:
+        """Takes the lowest free slot if fewer than this job's count of slots are taken.
+
+        Jobs started with different $LLMP_JOBS_SHARED see every slot any job
+        uses, so none waits for one slot while another is free. The free
+        slot is held while the others are counted: of two jobs counting at
+        once, at least one sees the other's slot taken.
+        """
+        kept = {i.get("slot") for i in lost}  # a lost shared job's group keeps its slot
+        used = {int(m.group(1)) for f in self.root.glob(".shared.*.lock")
+                if (m := re.fullmatch(r"\.shared\.(\d+)\.lock", f.name))}
+        taken, mine = 0, None
+        for slot in sorted(used | set(range(self.slots)) | {s for s in kept if s is not None}):
+            if slot in kept:
+                taken += 1
+                continue
+            fd = os.open(slot_lock_path(self.root, slot), os.O_RDWR | os.O_CREAT, 0o644)
+            if not try_flock(fd, fcntl.LOCK_EX):
+                taken += 1
+            elif mine is None:
+                mine = (fd, slot)
+                continue
+            os.close(fd)  # drops a probe's lock
+        if mine is not None and taken < self.slots:
+            self.slot_fd, self.slot = mine
+            return True
+        if mine is not None:
+            os.close(mine[0])
+        return False
 
     def close(self) -> None:
-        """Gives up every lock (a refused --no-wait start)."""
-        self.release_gate()
+        """Gives up every lock (a refused --no-wait start, a killed wait)."""
+        self.drop_gate()
         for fd in self.fds():
             os.close(fd)
         self.gpu_fd = self.slot_fd = None
 
 
-def blockers(root: pathlib.Path, me: str | None = None) -> str:
-    """What holds the host or waits for it, as far as the jobs recorded it."""
+def waiter_text(info: dict) -> str:
+    ticket = f"ticket {info['ticket']}" if info.get("ticket") is not None else "no ticket: old protocol"
+    return f"{info['name']} ({job_class(info)}, {ticket})"
+
+
+def blockers(root: pathlib.Path, me: str | None = None, ahead: list[dict] | None = None) -> str:
+    """What holds the host, and the waiting jobs ahead (every waiting job if not given)."""
     infos = [i for i in scan_jobs(root) if i["name"] != me]
     parts = []
     for info in infos:
@@ -249,18 +365,24 @@ def blockers(root: pathlib.Path, me: str | None = None) -> str:
             parts.append(f"{info['name']} ({cls}; its supervisor is lost; its process group still runs)")
         elif info["state"] == "running" and info.get("admitted"):
             parts.append(f"{info['name']} ({cls}, running for {span(time.time() - info['admitted'])})")
-    waiting = [i["name"] for i in infos if i["state"] == "running" and job_class(i) == "exclusive"
-               and not i.get("admitted")]
-    if waiting:
-        parts.append(f"exclusive job(s) waiting: {', '.join(waiting)}")
+    if ahead is None:
+        ahead = in_queue_order(filter(is_waiting, infos))
+    if ahead:
+        parts.append(f"waiting ahead in arrival order: {', '.join(map(waiter_text, ahead))}")
     return "; ".join(parts) or "another job"
 
 
 def read_json(path: pathlib.Path) -> dict | None:
+    """The file's object, or None if it is missing, unreadable, undecodable or not an object.
+
+    Every waiting supervisor reads every unfinished job's files each second:
+    one bad file must read as missing, never stop the queue.
+    """
     try:
-        return json.loads(path.read_text())
-    except (FileNotFoundError, json.JSONDecodeError):
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
         return None
+    return value if isinstance(value, dict) else None
 
 
 def write_json(path: pathlib.Path, value: dict) -> None:
@@ -348,9 +470,10 @@ def stop_group(proc: subprocess.Popen | None, pgid: int, grace: float) -> None:
 def job_state(job_dir: pathlib.Path) -> dict:
     """The job's files merged, with `state` one of starting, running, lost, remote or a final state.
 
-    A --gpu or --shared job also has `class`, `admitted` (when it was
-    admitted), `gpu_waiting` (since when it waits, once it has failed a try)
-    and `slot` (a shared job's slot).
+    A --gpu or --shared job also has `class`, `ticket` (its place in the
+    admission queue), `admitted` (when it was admitted), `gpu_waiting`
+    (since when it waits, once it has failed a try) and `slot` (a shared
+    job's slot); scan_jobs adds a waiting job's `queue_position`.
     """
     job = read_json(job_dir / "job.json")
     if job is None or "supervisor" not in job:  # `start` is between its writes, or died in them
@@ -363,6 +486,8 @@ def job_state(job_dir: pathlib.Path) -> dict:
     info["steps"] = (read_json(job_dir / "steps.json") or {}).get("steps")
     if info["class"]:
         gpu = read_json(job_dir / "gpu.json") or {}
+        if info.get("ticket") is None and gpu.get("ticket") is not None:
+            info["ticket"] = gpu["ticket"]  # taken by its supervisor (a `start` from before tickets)
         if gpu.get("acquired"):
             info["admitted"] = gpu["acquired"]
         if gpu.get("slot") is not None:
@@ -396,7 +521,10 @@ def describe(info: dict) -> str:
         return f"{state} (rc {info['rc']})"
     if state == "running" and info.get("gpu_waiting"):
         what = "a shared slot" if job_class(info) == "shared" else "the GPU"
-        return f"waiting for {what} ({span(time.time() - info['gpu_waiting'])})"
+        place = [f"ticket {info['ticket']}"] if info.get("ticket") is not None else []
+        if info.get("queue_position"):
+            place.append(f"#{info['queue_position']} in the queue")
+        return f"waiting for {what} ({', '.join([span(time.time() - info['gpu_waiting'])] + place)})"
     if state == "running" and info.get("steps"):
         done = sum(1 for s in info["steps"] if s["state"] not in ("pending", "running"))
         return f"running (step {min(done + 1, len(info['steps']))}/{len(info['steps'])})"
@@ -472,14 +600,17 @@ def cmd_start(args: argparse.Namespace) -> int:
                 return 1
             shutil.rmtree(job_dir)  # a finished or lost job of that name is replaced
         admission = None
+        # The job's place in the admission queue, taken now, under the lock: arrival order.
+        ticket = next_ticket(root) if cls else None
+        started = now()
         if args.no_wait:  # admit here, so the refusal is immediate; the supervisor inherits the locks
-            admission = Admission(root, cls, slots)
+            admission = Admission(root, cls, slots, ticket, args.name, started)
             if not admission.try_admit():
                 admission.close()
                 what = "the GPU is held by" if cls == "exclusive" else "no shared slot:"
-                print(f"spark-job: {what} {blockers(root)}; not started (--no-wait)", file=sys.stderr)
+                print(f"spark-job: {what} {blockers(root, args.name, admission.ahead)}; "
+                      "not started (--no-wait)", file=sys.stderr)
                 return 1
-            admission.release_gate()
         job_dir.mkdir()
         log = job_dir / "log"
         # Steps run with the caller's umask, never looser than 022, so that what a step creates
@@ -489,16 +620,16 @@ def cmd_start(args: argparse.Namespace) -> int:
         os.umask(caller_umask)
         job = {"name": args.name, "host": socket.gethostname(), "cwd": cwd, "log": str(log),
                "command": command or None, "steps_file": os.path.abspath(args.steps) if steps else None,
-               "class": cls, "gpu": cls == "exclusive", "shared_slots": slots,
+               "class": cls, "gpu": cls == "exclusive", "shared_slots": slots, "ticket": ticket,
                "timeout": args.timeout, "step_timeout": args.step_timeout,
-               "grace": args.grace, "stop_on_fail": args.stop_on_fail, "start": now(),
+               "grace": args.grace, "stop_on_fail": args.stop_on_fail, "start": started,
                "umask": caller_umask | 0o022,
                "lock_fds": list(admission.fds()) if admission else None,
                "lock_slot": admission.slot if admission else None}
         if steps:
             write_json(job_dir / "steps.json", {"steps": [{"cmd": s, "state": "pending"} for s in steps]})
         if admission:  # admitted already: so `status`, `busy` and refusals say so before the supervisor does
-            write_json(job_dir / "gpu.json", {"acquired": now(), "slot": admission.slot})
+            write_json(job_dir / "gpu.json", {"acquired": now(), "slot": admission.slot, "ticket": ticket})
         write_json(job_dir / "job.json", job)
         with open(log, "ab") as out:
             sup = subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), "_supervise",
@@ -512,7 +643,8 @@ def cmd_start(args: argparse.Namespace) -> int:
         # The supervisor is still this process's child here (a zombie at worst), so its pid is its own.
         job["supervisor"] = {"pid": sup.pid, "start_ticks": proc_stat(sup.pid)[1]}
         write_json(job_dir / "job.json", job)
-    print(f"started {args.name} (supervisor pid {sup.pid}{', ' + cls if cls else ''}); log {log}")
+    print(f"started {args.name} (supervisor pid {sup.pid}{', ' + cls if cls else ''}"
+          f"{f', ticket {ticket}' if ticket is not None else ''}); log {log}")
     print(f"wait with: {shlex.join([os.path.abspath(__file__), 'wait', args.name])}")
     return 0
 
@@ -539,30 +671,48 @@ class Supervisor:
         passed = self.job.get("lock_fds")
         if passed is None and self.job.get("gpu_fd") is not None:
             passed = [self.job["gpu_fd"]]  # from a `start` older than --shared, as this file is replaced
+        ticket = self.job.get("ticket")
+        # `start` holds .lock until it has recorded this supervisor; once this
+        # process has it, `start` is done or died before recording it. Then
+        # it records itself, so the job is never invisible to the queue and
+        # to `kill`. A `start` from before tickets, as this file was
+        # replaced, gave no ticket: it takes one here, at the queue's end.
+        with open(root / ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            job = read_json(self.dir / "job.json") or self.job
+            if "supervisor" not in job:
+                job["supervisor"] = {"pid": os.getpid(), "start_ticks": proc_stat(os.getpid())[1]}
+                write_json(self.dir / "job.json", job)
+            if ticket is None and not passed:
+                ticket = next_ticket(root)
+                write_json(self.dir / "gpu.json", {"ticket": ticket})
         if passed:  # `start --no-wait` took them and passed them on
             self.lock_fds = tuple(passed)
             slot = self.job.get("lock_slot")
         else:
-            admission = Admission(root, cls, self.job.get("shared_slots") or SHARED_DEFAULT)
+            admission = Admission(root, cls, self.job.get("shared_slots") or SHARED_DEFAULT, ticket,
+                                  self.job["name"], self.job.get("start"))
             began = time.monotonic()
             last_note = None
             while not admission.try_admit():
                 if self.stop_reason:
+                    admission.close()
                     return {"state": "killed", "reason": f"{self.stop_reason}, waiting for {what}"}
                 if last_note is None:
-                    write_json(self.dir / "gpu.json", {"waiting_since": now()})
+                    write_json(self.dir / "gpu.json", {"waiting_since": now(), "ticket": ticket})
                 if last_note is None or time.monotonic() - last_note >= GPU_NOTE:
-                    self.note(f"waiting for {what}: held by {blockers(root, self.job['name'])}")
+                    self.note(f"waiting for {what}: held by "
+                              f"{blockers(root, self.job['name'], admission.ahead)} (ticket {ticket})")
                     last_note = time.monotonic()
                 time.sleep(GPU_POLL)
             if self.stop_reason:  # killed during the last sleep, as the host came free: never start
+                admission.close()
                 return {"state": "killed", "reason": f"{self.stop_reason}, waiting for {what}"}
             if last_note is not None:
                 self.note(f"got {what} after waiting {span(time.monotonic() - began)}")
-            admission.release_gate()
             self.lock_fds = admission.fds()
             slot = admission.slot
-        write_json(self.dir / "gpu.json", {"acquired": now(), "slot": slot})
+        write_json(self.dir / "gpu.json", {"acquired": now(), "slot": slot, "ticket": ticket})
         if cls == "exclusive":  # what older copies of this tool read
             write_json(root / ".gpu.json", {"name": self.job["name"], "supervisor_pid": os.getpid(),
                                             "since": now()})
@@ -671,6 +821,8 @@ def cmd_supervise(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     if args.name:
         info = job_state(existing_job(args.name))
+        if is_waiting(info):  # its place in the queue needs every job's state
+            info = next((i for i in scan_jobs(jobs_root()) if i["name"] == args.name), info)
         if args.json:
             print(json.dumps(info, indent=1))
             return 0
@@ -755,14 +907,35 @@ def cmd_kill(args: argparse.Namespace) -> int:
     job_dir = existing_job(args.name)
     info = job_state(job_dir)
     if info["state"] == "running":
+        pid = info["supervisor"]["pid"]
+        waiting = is_waiting(info)
         try:
-            os.kill(info["supervisor"]["pid"], signal.SIGTERM)  # it stops the group and records the kill
+            os.kill(pid, signal.SIGTERM)  # it stops the group and records the kill
         except ProcessLookupError:
             pass  # it ended meanwhile; the state read below says how
-        deadline = time.monotonic() + info.get("grace", 10) + 10
-        while time.monotonic() < deadline:
+        # A waiting supervisor has no child and holds no lock: if it does not
+        # end on SIGTERM (stopped, hung), SIGKILL is safe, and the kill is
+        # recorded here, so a hung head never wedges the queue.
+        deadline = time.monotonic() + (info.get("grace", 10) if waiting else info.get("grace", 10) + 10)
+        while True:
             info = job_state(job_dir)
             if info["state"] != "running":
+                break
+            if time.monotonic() > deadline:
+                if waiting and is_waiting(info) and supervisor_alive(info["supervisor"]):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    gone = time.monotonic() + 10
+                    while supervisor_alive(info["supervisor"]) and time.monotonic() < gone:
+                        time.sleep(POLL)
+                    if read_json(job_dir / "final.json") is None and \
+                            not group_alive((read_json(job_dir / "child.json") or {}).get("pgid")):
+                        write_json(job_dir / "final.json", {
+                            "state": "killed", "rc": None, "end": now(),
+                            "reason": "killed while waiting: the supervisor ignored SIGTERM; SIGKILL"})
+                    info = job_state(job_dir)
                 break
             time.sleep(POLL)
     elif info["state"] == "lost" and info.get("orphans"):
@@ -811,18 +984,19 @@ def cmd_busy(args: argparse.Namespace) -> int:
     exclusive, exclusive_lost, exclusive_waiting = of("exclusive")
     shared, shared_lost, shared_waiting = of("shared")
     others = [i for i in infos if i["state"] == "running" and not job_class(i)]
-    for info in exclusive + shared:
+    for info in sorted(exclusive + shared, key=lambda i: i["admitted"]):
         slot = f", slot {info['slot']}" if info.get("slot") is not None else ""
         print(f"{job_class(info)} job {info['name']} running for {span(time.time() - info['admitted'])}"
               f"{slot} (cwd {info['cwd']})")
     for info in exclusive_lost + shared_lost:
         print(f"{job_class(info)} job {info['name']} has a lost supervisor and a running child "
               f"(cwd {info['cwd']})")
-    for info in sorted(exclusive_waiting + shared_waiting, key=lambda i: i.get("gpu_waiting", i["start"])):
+    for info in in_queue_order(exclusive_waiting + shared_waiting):  # in admission order
         what = "the GPU" if job_class(info) == "exclusive" else "a shared slot"
         since = info.get("gpu_waiting", info["start"])
+        ticket = info["ticket"] if info.get("ticket") is not None else "none (old protocol)"
         print(f"{job_class(info)} job {info['name']} waiting for {what} for {span(time.time() - since)}"
-              f" (cwd {info['cwd']})")
+              f" (#{info.get('queue_position')} in the queue, ticket {ticket}; cwd {info['cwd']})")
     if others:
         print(f"also running (no lock): {', '.join(i['name'] for i in others)}")
     procs = gpu_processes()
@@ -872,7 +1046,8 @@ def main() -> int:
                         "alone, waiting for every --gpu and --shared job here to end (see `busy`)")
     p.add_argument("--shared", action="store_true",
                    help="a shared job (builds, other functional tests): up to $LLMP_JOBS_SHARED "
-                        f"(default {SHARED_DEFAULT}) run at once, never beside or ahead of a --gpu job")
+                        f"(default {SHARED_DEFAULT}) run at once, never beside a --gpu job; both classes "
+                        "are admitted in arrival order")
     p.add_argument("--no-wait", action="store_true",
                    help="with --gpu or --shared: refuse at once if the job cannot start now, "
                         "instead of waiting")
