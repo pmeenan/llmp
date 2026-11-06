@@ -1,0 +1,14 @@
+{
+  "format": "llmp-f4-qgate-prereg/1",
+  "name": "gpt-oss-120b GGUF by prefill chunk (G1): native on the MXFP4 GGUF against an exact FP32 forward on the GGUF's own weights, depth phase",
+  "written": "2026-11-05, before the GGUF-weights forward's depth variants run and before any native dump is scored against them. Disclosed beforehand: native GGUF depth at chunk 4,096 fails bounds-depth.json against llama.cpp (K1, runtime 9b6bfd89: PPL +58.8%, mean |dNLL| 0.652, 2,128 hard), passes at 512 (+24.8%, 0.507); native on the safetensors artifact against the BF16-weights forward (job g1-diag3, this tree) passes bounds-forward-depth.json at chunks 128/512/2,048/4,096 (mean |dNLL| 0.145/0.142/0.149/0.162; PPL -0.20/+0.56/-0.27/-3.14%); GptOssAttentionGpuTest.WideChunksMatchADirectEvaluation holds gpt-oss's attention to a direct double evaluation at 1,024 and 4,096 rows",
+  "reference": "tools/reference/gpt_oss_forward.py with --gguf (the GGUF's Q8_0 attention, embedding and head dequantized; its MXFP4 experts, F32 norms, biases, router and sinks, which equal the safetensors', section 4) in llmp-hf-reference:20261103 on openai/gpt-oss-120b@b5c939de and ggml-org/gpt-oss-120b-GGUF@238abdd2's gpt-oss-120b-MXFP4.gguf, variant fp32 governing",
+  "variants": ["fp32", "bf16", "q8 (as prereg-forward.json)"],
+  "bound_derivation": "prereg-forward.json's rule, depth phase only: the bf16 and q8 dumps against the fp32 dump; max_hard_mismatches = max(1, 3 x the worse variant's); max_mean_abs_nll_diff = the worse variant's mean |dNLL| plus 25%, rounded up to 3 decimals; max_abs_ppl_delta_pct = max(2.0, 2 x the worse variant's |PPL change|); near_tie 0.5. Written to bounds-forward-ggufw-depth.json before native is scored under it; the scoring job prints its SHA-256 first",
+  "candidates": {
+    "governing": "native on the GGUF artifact 46ce308d at the production prefill chunk 4,096, one slot, F16 K/V",
+    "also_gated": "the same at chunks 128, 512 and 2,048",
+    "reported": "llama.cpp v0.6.0's 512-row dump (reference-depth.jsonl) under the same bounds"
+  },
+  "outcome": "If native passes at every chunk, the chunk-4,096 failure against llama.cpp is recorded as a disagreement with llama.cpp's arithmetic, not a quality defect (AGENTS.md rule 11, gates measure quality); a failure is a defect to localize"
+}

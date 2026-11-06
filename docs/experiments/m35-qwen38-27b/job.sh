@@ -24,7 +24,8 @@ export LLMP_MEM_BEFORE_KB
 if [[ "$engine" == native ]]; then
   artifact="$1" slots="$2" context="$3"; shift 3; [[ "$1" == -- ]] && shift
   mkdir -p "$(dirname "$out")"
-  python3 "$here/native.py" serve --runtime "$repo/build/spark-native/src/runtime/llmp-runtime" \
+  # F1_RUNTIME: another build's runtime (a matched speed A/B, G1).
+  python3 "$here/native.py" serve --runtime "${F1_RUNTIME:-$repo/build/spark-native/src/runtime/llmp-runtime}" \
     --store "$data/store" --artifact "$artifact" --out "$out" --slots "$slots" \
     --context "$context" --chunk "${F1_CHUNK:-4096}" --alias "${LLMP_QG_ALIAS:-qwen27}" -- \
     bash -c 'exec python3 "$0" "$@" --api llmp --base "$LLMP_BASE"' "$here/bench.py" "$@" \

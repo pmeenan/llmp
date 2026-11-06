@@ -444,7 +444,8 @@ bool F32Output(ggml_type compute, int cc) {
 }
 
 // Whether ggml_cuda_mul_mat routes the node to cuBLAS: none of MMVF (either
-// way round) or MMF takes it. MMVQ and MMQ take quantized weights only.
+// way round) or MMF takes it, except that F32 weights never take MMF. MMVQ and MMQ take quantized
+// weights only.
 bool UpstreamSelectsCublas(const ggml_tensor* node, int cc, int warp_size) {
   const ggml_tensor* src0 = node->src[0];
   const ggml_tensor* src1 = node->src[1];
@@ -458,7 +459,9 @@ bool UpstreamSelectsCublas(const ggml_tensor* node, int cc, int warp_size) {
       ggml_cuda_should_use_mmvf(src1->type, cc, warp_size, src1->ne, src1->nb, /*ne11=*/1)) {
     return false;
   }
-  return !ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb,
+  // F32 weights never take MMF (TF32 MMA): ops.cu SelectMulMat.
+  return src0->type == GGML_TYPE_F32 ||
+         !ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb,
                                    static_cast<int>(ne11), /*mul_mat_id=*/false);
 }
 

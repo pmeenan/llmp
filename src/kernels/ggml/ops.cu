@@ -221,6 +221,9 @@ std::expected<void, KernelFailure> MulMatF(LaunchContext& launch, ggml_tensor* n
   }
   const ggml_tensor* weights = node->src[0];
   const auto& device = Device(launch);
+  if (weights->type == GGML_TYPE_F32) {
+    return Rejected("F32 weights take MMVF or cuBLAS: MMF's F32 tiles run TF32 MMA (G1)");
+  }
   if (!ggml_cuda_should_use_mmf(weights->type, device.cc, device.warp_size, weights->ne,
                                 weights->nb, static_cast<int>(node->src[1]->ne[1]),
                                 /*mul_mat_id=*/false)) {
@@ -261,7 +264,12 @@ std::expected<MulMatPath, KernelFailure> SelectMulMat(const LaunchContext& launc
                                 /*ne11=*/1)) {
     return Rejected("upstream takes the transposed vector product, which is not implemented");
   }
-  if (ggml_cuda_should_use_mmf(src0->type, device.cc, device.warp_size, src0->ne, src0->nb,
+  // Not for F32 weights, unlike upstream: MMF's F32 tiles run TF32 MMA on
+  // raw F32 bits (mma.cuh, m16n8k8 .tf32), a precision trade that is off by
+  // default (AGENTS.md rule 11). cuBLAS computes them in F32 on the handle's
+  // default math (cublas.cc; G1, docs/experiments/m35-gpt-oss-120b/README.md).
+  if (src0->type != GGML_TYPE_F32 &&
+      ggml_cuda_should_use_mmf(src0->type, device.cc, device.warp_size, src0->ne, src0->nb,
                                static_cast<int>(ne11), /*mul_mat_id=*/false)) {
     return MulMatPath::kTensorCore;
   }

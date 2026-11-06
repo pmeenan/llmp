@@ -1,0 +1,10 @@
+{
+  "format": "llmp-g1c-bridge-prereg/1",
+  "name": "G1c: the Qwen2 FP16 control against the frozen P0 bridge, re-gated on quality (ComponentRunnerQwen2Gpu.FrozenFp16ControlIsBitExact, renamed FrozenFp16ControlMatchesTheBridge)",
+  "status": "accepted re-registration (orchestrator, 2026-11-06), on the rule of AGENTS.md rule 11; written before the bridge's spread is computed and before any native-to-bridge distance is read",
+  "written": "2026-11-06. Disclosed beforehand: on G1b's tree (cuBLAS default math) every parameterisation of the control fails its bit-for-bit comparison with the bridge ('FP16 shared logits differ from frozen bridge', G1b job g1b-j4a); no distance was recorded. The G1c tree has the same arithmetic.",
+  "truth": "the frozen P0 bridge: upstream GGML's own graph on the same FP16 Qwen2 fixture, logits sealed in references/qwen2-oracles/fp16-{logits,heldout}-{fused,unfused}.f32le (76 control rows, 577 heldout rows), each test case compared with the arm of its own fusion setting. The bridge's cuBLAS ran TF32 on F32 products, so bit equality measured agreement with that arithmetic.",
+  "reference_variance": "the bridge's two arms differ only in reduction order (fusion). Spread = the largest absolute logit difference between fp16-*-fused and fp16-*-unfused over all 653 rows, as printed by qwen2_oracle_spread.py in job g1c-jA2 before any native run of this tree is read.",
+  "rule": "kBridgeSpread = that spread rounded up to three significant digits. Each compared native row passes when every logit is within kBridgeSpread of the bridge row, and native's argmax differs from the bridge's only where the bridge row's top-two margin is at most kBridgeSpread. The same-plan replay cases stay bit for bit (an invariant), and the checkpoint-state digests (tests/unit/data/v1_frozen/qwen2_fp16.json) are re-recorded only after the quality rule passes on the same binary.",
+  "fixed_after": "This file is not edited after job g1c-jA2 starts; the governing job prints its sha256 first."
+}

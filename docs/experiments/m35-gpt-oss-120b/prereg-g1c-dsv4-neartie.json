@@ -1,0 +1,17 @@
+{
+  "format": "llmp-g1c-neartie-prereg/1",
+  "name": "G1c: DeepSeek V4's FixedPrompt near-tie rule re-gated on quality (Dsv4EngineTarget.FixedPromptHeadAndGreedyTokensMatchTheReferences, kNearTie)",
+  "status": "accepted re-registration (orchestrator, 2026-11-06); written before the G1c tree's run of the test",
+  "written": "2026-11-06. Disclosed beforehand: on G1b's tree (cuBLAS default math, F32 weights never on MMF) row 2 picks 818 where the reference ranks 509 first by 0.69 (20.24 against 19.55), which fails the old 0.5 rule; every other row and every watched logit passed (G1b handback). The G1c tree has the same arithmetic as G1b's.",
+  "truth": "llama.cpp v0.6.0 (d8123504, digest-pinned image), teacher-forced rows of Tokens(0, 1285) on UD-Q2_K_XL, docs/experiments/m35-f12-frozen/reference-rows.json (sha256 7a912cf77e92225f1839be8f2fec45887daff4614d18f10a647849bf96038bf7): the unfused arm is the anchor (kReference), the fused arm is the same engine with a different reduction order",
+  "reference_variance": {
+    "statistic": "largest absolute difference between the fused and unfused arms over the 16 watched logits (two per row, eight rows)",
+    "value": 1.9295,
+    "per_row_max_logit_difference": [0.5148, 1.2511, 0.7794, 1.9295, 1.4451, 0.5022, 1.0509, 0.7231],
+    "per_row_margin_unfused": [10.6716, 16.2917, 0.6922, 2.3497, 1.2829, 7.9633, 7.0208, 3.0382],
+    "per_row_margin_fused": [10.6149, 15.5449, 0.061, 2.9051, 2.2258, 8.1074, 6.8736, 2.8342]
+  },
+  "rule": "Row r passes its argmax check when native's argmax is the reference's top token, or when the reference's margin (top minus runner-up, unfused arm) is at most kNearTie = 1.93 and native's argmax is the reference's runner-up. Each watched logit stays within kReferenceBound = 2.0 of the unfused reference (unchanged). Rows eligible for a flip under this rule: 2 (0.69) and 4 (1.28).",
+  "why": "AGENTS.md rule 11, gates measure quality: a margin smaller than the reference's own spread between two of its arithmetics on the same rows is not resolved by the reference, so the reference cannot call either token wrong there. The old 0.5 was the M3 runner-agreement margin, not a measured variance.",
+  "fixed_after": "This file is not edited after the governing job starts; that job prints its sha256 first."
+}

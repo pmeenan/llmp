@@ -7955,8 +7955,10 @@ TEST_F(GgmlExtOpsTest, PartialPhysicalStreamsMatchOffsetFilteredRealRootGroupsEx
       }
 }
 
+// F32 weights included: they never take MMF (TF32 MMA; G1), in the physical
+// route and in its mirror alike.
 TEST_F(GgmlExtOpsTest, FloatExpansionPredicateMatchesPinnedPhysicalRoute) {
-  for (const auto type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+  for (const auto type : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32}) {
     for (const std::int64_t k : {62, 64, 96}) {
       for (const std::int64_t n : {30, 32, 512, 514}) {
         for (const std::int64_t rows : {1, 3, 7, 8, 9, 16, 17, 64}) {
@@ -7976,9 +7978,9 @@ TEST_F(GgmlExtOpsTest, FloatExpansionPredicateMatchesPinnedPhysicalRoute) {
               const auto* t = i == 0 ? weights : i == 1 ? x : out;
               auto& o = operands[i];
               o.operand = i == 2 ? llmp::execution::kOutputOperand : static_cast<std::uint8_t>(i);
-              o.encoding = i == 0 ? type == GGML_TYPE_F16 ? llmp::format::Encoding::kF16
-                                                          : llmp::format::Encoding::kBF16
-                                  : llmp::format::Encoding::kF32;
+              o.encoding = i == 0 && type == GGML_TYPE_F16    ? llmp::format::Encoding::kF16
+                           : i == 0 && type == GGML_TYPE_BF16 ? llmp::format::Encoding::kBF16
+                                                              : llmp::format::Encoding::kF32;
               o.layout = llmp::format::Layout::kDense;
               for (std::size_t d = 0; d < 4; ++d) o.ne[d] = static_cast<std::uint64_t>(t->ne[d]);
               o.memory = llmp::execution::OperandMemory{};

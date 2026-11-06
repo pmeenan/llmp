@@ -359,13 +359,13 @@ add_executable(json_test json_test.cc)
 target_link_libraries(json_test PRIVATE llmp_json llmp_chat llmp_base)
 llmp_gtest(json_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
-# The tokenizer and chat fixtures and the pinned chat templates
-# (tests/unit/data), copied into the build tree so that remote runs map them
-# (LLMP_TEST_DATA).
+# The tokenizer and chat fixtures, the pinned chat templates and the truth
+# tables (tests/unit/data), copied into the build tree so that remote runs
+# map them (LLMP_TEST_DATA).
 set(tokenizer_data "${CMAKE_CURRENT_BINARY_DIR}/data")
 file(GLOB_RECURSE tokenizer_data_files RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/data"
      CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/data/*.json"
-     "${CMAKE_CURRENT_SOURCE_DIR}/data/*.jinja")
+     "${CMAKE_CURRENT_SOURCE_DIR}/data/*.jinja" "${CMAKE_CURRENT_SOURCE_DIR}/data/*_truth.txt")
 foreach(file IN LISTS tokenizer_data_files)
   configure_file("${CMAKE_CURRENT_SOURCE_DIR}/data/${file}" "${tokenizer_data}/${file}" COPYONLY)
 endforeach()

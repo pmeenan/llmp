@@ -492,6 +492,471 @@ top-level safetensors beside `original/`'s;
 `ImportWriterTest.ArchivedDirectorySelectsTheVariantDirectlyInIt`), the
 first refusal (`f4-import-hf`).
 
+## 4b. G1: the production chunk of 4,096 and cuBLAS's TF32 (2026-11-05)
+
+**The failure.** At the production prefill chunk of 4,096 the GGUF failed
+the depth gate above against llama.cpp. K1's job `k1-qg-gptoss-ab`
+(runtime `9b6bfd89…`) scored PPL +58.8%, mean |ΔNLL| 0.652 > 0.563 and
+2,128 hard mismatches. This tree before the fix reproduces it to the
+digit (`g1-diag4`). The excess was already in positions 0–1,023 of the
+first 4,096-row step.
+
+**Localization.** All runs were on `spark`, on this tree, on the same
+depth prompt.
+
+- *The same weights are fine.* The BF16 artifact `cf7e13df…` against the
+  exact FP32 forward passes [bounds-forward-depth.json](bounds-forward-depth.json)
+  at every chunk (`g1-diag3`):
+
+  | Chunk | Mean \|ΔNLL\| | PPL change |
+  | --- | ---: | ---: |
+  | 128 | 0.145 | −0.20% |
+  | 512 | 0.142 | +0.56% |
+  | 2,048 | 0.149 | −0.27% |
+  | 4,096 | 0.162 | −3.14% |
+
+- *Attention is not width-dependent.* `GptOssAttentionGpuTest.WideChunksMatchADirectEvaluation`
+  holds gpt-oss's attention (sinks, window 128 or none, ring cells) to a
+  direct double evaluation at 1,024 and 4,096 rows. It covers the vector
+  and the tensor-core kernel (`g1-attn3`). At query scale 1 both kernels
+  are within 2e-3. At scale 4 the tensor-core kernel shows its F16 P·V
+  accumulation (RE-068, below).
+- *The plans are the same.* The served 2,048- and 4,096-row plans select
+  the same implementations (`--debug-plans`, `g1-plans`). Every expert
+  product runs `ggml.mul_mat_id.mmq`. The router, an F32
+  `ffn_gate_inp` 2,880 × 128 product, launches `ggml.mul_mat.cublas`. The
+  BF16 artifact has no F32 cuBLAS product.
+- *A quality truth for the GGUF's own weights* ([prereg-g1-ggufw.json](prereg-g1-ggufw.json),
+  written first). The exact forward with `--gguf` scored the depth prompt
+  in fp32, bf16 and q8 (`g1-ggufw`). Its bf16 and q8 variants set
+  [bounds-forward-ggufw-depth.json](bounds-forward-ggufw-depth.json)
+  (`e4ff683b…`: mean ≤ 0.250, hard ≤ 1,068, PPL ≤ 14.08%) by
+  prereg-forward.json's rule.
+
+**GGUF depth against that truth, by chunk.** One draw per cell. Runs
+are deterministic at a fixed binary and chunk, so each cell is one draw
+of a score that moves by about 0.37–0.40 mean |ΔNLL| between any two
+native configurations (the review's pairwise comparison of the dumps).
+TF32 is main's runtime (`82f00eb5`, `7715d3a0…`: `g1-diag4`, `g1-diag5`,
+the review's `g1rev-draws`). Default math is this tree (`g1-final`,
+`g1rev-draws`; the final binary `c3bc5325…` reproduces every `g1-final`
+score to the digit, `g1b-j2`).
+
+| Chunk | TF32 mean \|ΔNLL\| / PPL / hard | Default math mean / PPL / hard |
+| ---: | --- | --- |
+| 128 | 0.374 / +9.9% / 1,025 | 0.384 / +15.0% / 1,043 |
+| 512 | 0.365 / +2.6% / 990 | 0.395 / +13.9% / 1,020 |
+| 2,048 | 0.378 / +8.7% / 993 | 0.353 / −0.6% / 932 |
+| 2,560 | 0.381 / +13.1% / 1,013 | 0.389 / +13.4% / 995 |
+| 3,072 | 0.410 / +21.4% / 1,165 | 0.365 / +7.4% / 975 |
+| 3,328 | 0.454 / +29.6% / 1,293 | 0.367 / +7.8% / 975 |
+| 3,584 | 0.387 / +15.3% / 1,069 | 0.362 / +7.1% / 924 |
+| 3,840 | 0.401 / +17.1% / 1,070 | 0.380 / +13.6% / 995 |
+| 4,096 | 0.465 / +30.6% / 1,338 | 0.388 / +11.8% / 1,079 |
+| 6,144 | runtime died (below) | 0.378 / +11.1% / 1,008 |
+
+G1's table had a 4,095-row column (0.468, +30.0%). It is not a second
+point: its dump equals the 4,096-row one at every target up to position
+4,344. At 128 and 512 rows default math scores worse than TF32 (PPL
++9.9% → +15.0%, +2.6% → +13.9%). Nothing else changed between those
+runs (`cublas.cc` was the only object rebuilt), so these are re-draws:
+exact F32 is not systematically better at small widths. llama.cpp's own
+512-row dump scores 0.483 (PPL −17.8%) against the same truth. Every
+row fails the truth gate's 0.250 mean bound, llama.cpp's included.
+
+**What the evidence shows.** The cuBLAS handle ran TF32 tensor-op math,
+as upstream's does. cuBLAS then rounds both multiplicands of an
+F32 × F32 product to 10-bit mantissas. In gpt-oss the only F32 product
+that reaches cuBLAS at prefill is the router (the BF16 artifact has
+none).
+
+- *The router alone carries the TF32 effect.* A temporary diagnostic
+  turned TF32 on for the router's cuBLAS call only, on an otherwise
+  default-math binary (`g1b-j1b`). It scores 0.376 / +8.6% at 2,048 rows
+  and 0.464 / +30.3% / 1,315 hard at 4,096, against main's all-TF32
+  0.378 / +8.7% and 0.465 / +30.6%. The same binary in F32 scores
+  0.353 and 0.388, equal to `g1-final`.
+- *Expert selections* (S2, the same job). The diagnostic dumped the
+  router's logits for positions 0–2,047 of the first prefill step (36
+  layers), at chunks 2,048 and 4,096, in each mode. It also recomputed
+  each run's logits in F64 from that run's own inputs. Top-4 selections
+  with the router bias, counted over the 73,728 position × layer
+  choices (scratch script `s2_flips.py`, job `g1b-j3b`):
+
+  | Count | F32, c2048 | F32, c4096 | TF32, c2048 | TF32, c4096 |
+  | --- | ---: | ---: | ---: | ---: |
+  | Choices that differ from F64 on the run's own inputs | 2 | 0 | 32 | 40 |
+
+  | Count, c2048 against c4096 | F32 | TF32 |
+  | --- | ---: | ---: |
+  | Choices that differ | 30,877 | 28,750 |
+  | The same, from each run's F64 recomputation | 30,877 | 28,761 |
+  | First layer with a difference | 1 | 1 |
+
+  The two math modes choose alike at layer 0 (0 differences at either
+  width). TF32 changes the router's own choice in 32–40 of 73,728
+  (0.05%), about as often at 4,096 rows as at 2,048. So, for the same
+  inputs, TF32 does not flip more experts at the wider step. Between
+  the two widths about 40% of the choices differ from layer 1 on, and
+  they differ just as much in F32 and in F64 recomputations of the same
+  runs. That is, the router's inputs (the residual stream) differ with
+  the step's width in both modes, and the router follows them. The
+  sample covers the first 2,048 positions only; the rows that only the
+  wide step computes (2,048–4,095) were not dumped.
+- *Width.* Default math spans 0.353–0.395 over 11 draws from 128 to
+  6,144 rows. TF32's wide draws (2,560–4,096) span 0.381–0.465, with PPL
+  +13% to +31%. Default math wins all five matched pairs from 3,072 to 4,096
+  rows. The TF32 score is not monotone in width (3,328 is worse than 3,584
+  or 3,840), and this is one prompt and one document.
+- *The product's own TF32 error does not depend on width on N(0,1) data.*
+  A direct Sgemm at the router's shape (`g1-gpu4`) has mean absolute
+  error 0.0126 at every width from 8 to 4,096 columns, against 1e-5 in
+  F32. TF32's error depends on the inputs, so this does not test the
+  router's real activations.
+- *The plans select the same implementations at 2,048 and 4,096 rows*
+  (`g1-plans`), but the arithmetic still changes with width elsewhere in
+  the forward. TF32 runs at 2,048–4,096 rows are bit-identical for only
+  their first 128 targets, and default-math pairs differ from position 1
+  (MMQ tile and stream-k choices, the flash-attention split).
+
+So TF32 on the router is associated with a positive score bias that
+grows at wide steps on this prompt, and default math removes it at
+4,096 rows. The mechanism, and why the bias grows with width, are not
+established.
+
+**The fix.** It is in the shared kernels, not in a model.
+- *cuBLAS* (`src/kernels/ggml/cublas.cc`): the handle runs default math,
+  so an F32 × F32 product computes in F32. F16 and BF16 products are
+  unaffected. TF32 is a precision trade, and such trades are off by
+  default (AGENTS.md rule 11).
+- *Why not TF32 for bulk products* (G1c, the orchestrator's option (ii),
+  2026-11-06). Option (ii) kept TF32 on the handle and ran exact F32
+  per call where the weights are stored F32 or a node requests F32
+  precision (`GGML_PREC_F32`, the IR's `Accumulate::kF32`, such as
+  DeepSeek V4's `router_f32` on its F16 router). But the launcher
+  reaches the F32 compute type, the only one the math mode touches, in
+  exactly those two cases (`mul_mat_cublas.cu` `ComputeType` and
+  `PlanMulMatCublasQ`). F16 and quantized weights compute in F16 and
+  BF16 weights in BF16, since both supported devices (sm_121, sm_86)
+  have fast F16 and BF16. So no product was left on TF32, and the
+  per-call switch was dead code. It was removed, and the handle runs
+  default math. Every product that cuBLAS computes in F32 does so
+  because the graph or its stored weights declared F32. The speed
+  cost is recorded below. Recovering it is follow-up G5: profile which
+  `PREC_F32` roles carry the cost, measure quality under TF32 against
+  truth for each role other than routers and gates, and, where it is
+  neutral, declare a TF32-allowed precision in the component.
+- *MMF* (G1b; `src/kernels/ggml/ops.cu` `SelectMulMat`,
+  `mul_mat_cublas.cu` `UpstreamSelectsCublas`, `float_route.cc`): upstream
+  sends F32 weights at 4–16 columns to MMF. There `mma.cuh` runs
+  `mma.sync … .tf32` on the raw F32 bits. So with only the handle fixed,
+  gpt-oss's router still ran TF32 at C4–C12 decode, at speculative
+  verify and on short prefill tails. F32 weights now never take MMF: 1–3
+  columns stay on MMVF (F32 FMA), and 4 or more columns go to cuBLAS in
+  F32. No GGML patch is involved. This is the only GGML kernel that feeds
+  F32 operands to TF32 MMA (`mma.cuh`'s only `.tf32` instruction; its
+  callers are MMF's F32 tiles).
+
+`GptOssRouterGpuTest.WideF32ProductRunsInF32` holds the router's product
+at 4, 12, 16 and 4,096 columns to a double evaluation within 1e-3. It
+asserts that each width launched `ggml.mul_mat.cublas` and not MMF, by
+the lowered steps' concrete members. Then a test-only switch puts the
+same operands in a direct `cublasSgemm` on the handle switched to TF32,
+and at 4,096 columns the test requires the bound to fail (G1c: a direct
+call, so the control does not depend on the launcher). TF32's worst there
+is 0.08 against 1.3e-4 in F32 (`g1-gpu4`). The test passes on the final
+tree (`g1c-jA2`).
+`GgmlExtOpsTest.FloatExpansionPredicateMatchesPinnedPhysicalRoute` now
+covers F32 weights, so the route's mirror matches the physical route.
+
+**Governing run on the final tree** (`g1b-j2`: runtime `c3bc5325…`,
+this tree on main `a97baea8`; bounds `d101dcb8…`, `39d88bce…`,
+`137b3b3e…`, `e4ff683b…`, printed first). It reproduces `g1-final`'s
+scores exactly.
+
+| Gate | Chunk | PPL change | Mean \|ΔNLL\| (bound) | Hard (bound) | Verdict |
+| --- | ---: | ---: | ---: | ---: | --- |
+| llama.cpp, short | 4,096 | +2.09% | 0.271 (0.450) | 64 (333) | PASS |
+| llama.cpp, depth | 4,096 | +35.98% | 0.538 (0.563) | 1,638 (4,203) | PASS |
+| llama.cpp, depth | 2,048 | +20.87% | 0.477 | 1,461 | PASS |
+| llama.cpp, depth | 512 | +38.62% | 0.558 | 1,763 | PASS |
+| llama.cpp, depth | 128 | +39.96% | 0.559 | 1,787 | PASS |
+| Exact forward, BF16 artifact, depth | 4,096 | −3.14% | 0.162 (0.249) | 272 (1,137) | **PASS** |
+| GGUF-weights forward, depth | 128–4,096 | above | 0.353–0.395 (0.250) | 932–1,079 (1,068) | **FAIL** (recorded) |
+
+G1c re-ran these gates at chunk 4,096 after rebasing onto K1 (`g1c-jD`:
+runtime `0267f36a…`, this tree on main `739c0530`, with the same bounds
+hashes printed first). Every score reproduces G1b's to the digit: short
+0.271 PASS, depth 0.538 PASS, BF16 depth against the exact forward 0.162
+PASS, and GGUF-weights 0.388 FAIL (recorded).
+
+**The llama.cpp gate partly measures agreement.** Upstream GGML sets TF32
+on every cuBLAS handle (`common.cuh`). llama.cpp's router at 512 rows
+takes cuBLAS Sgemm, so the reference itself routes with TF32. On
+Blackwell it also packs the MXFP4 experts' activations to FP4
+(`GGML_PREC_Q4`). So a PASS or a FAIL against it does not show quality.
+At 512 and 128 rows the depth phase sits at 0.558 and 0.559 against
+0.563. Under TF32 those cells were 0.507 and 0.535. The gate's
+chunk-to-chunk noise is about 0.08 (section 4: 0.51–0.59), so it cannot
+resolve this change, and the next re-draw may fail. The own-weights
+truth gate governs quality, and the GGUF still fails it.
+
+**Recorded failure: the GGUF against its own weights' exact forward.**
+It fails at every chunk, before and after the fix: mean 0.353–0.395
+against 0.250, hard 932–1,079 against 1,068. llama.cpp fails too
+(0.483). By the pre-registration this is a defect to localize, and it is
+not explained here. Both GGML engines quantize more activations than
+the forward's q8 variant does: Q8_0 products' activations to Q8_1, and
+on Blackwell the MXFP4 experts' prefill activations to FP4. That is a
+hypothesis. Slice G2 (activation precision) owns the measurement. The
+BF16 artifact, whose experts keep BF16 activations, passes its own
+truth gate.
+
+**Recorded finding: the tensor-core flash attention accumulates P·V in
+F16** (RE-068, owner slice G4). The IR's attention node asks for
+`Accumulate::kF32`, but `ggml.flash_attn_ext.mma_common` keeps P·V in
+F16 (`fattn-mma-f16.cuh`, `mma_tile_sizes`: `T_C_VKQ` is
+`tile<16, 8, half2>`). `GptOssAttentionGpuTest.WideChunksMatchADirectEvaluation`
+now runs queries at scale 1 and 4. At scale 4 (a sharper softmax), full
+attention, the kernel misses the exact evaluation by 7.4e-3 at 1,024
+rows and 1.1e-2 at 4,096 (`g1b-j1b`). That is above the rule written
+before that run: the 2e-3 bound, or twice the gap that F16 Q and P alone
+open. By the orchestrator's ruling those cases are held to 2e-3 against
+the same double evaluation with the kernel's declared arithmetic: P·V
+accumulated and rescaled in F16 per 16-cell MMA step and 64-cell KV
+tile. So a real bug still fails. The vector kernel and every scale-1 case
+stay against the exact evaluation. At model level the BF16 artifact,
+whose prefill takes this kernel, passes its truth gate at 4,096 rows
+(0.162 against 0.249). G4 will measure F32 accumulators for speed, and
+for quality at 32K–262K.
+
+**Recorded pre-existing defect: a silent runtime death at chunk 6,144 on
+main.** In `g1-diag5` (G1's TF32 tree) and in the review's `g1rev-draws`
+(main `82f00eb5`'s runtime), the depth prompt at a 6,144-row prefill
+chunk killed the runtime on its first step. The client saw
+`RemoteDisconnected`, and the runtime log ends at the swap line with no
+error (`~/.local/share/llmp/m35-g1/qg/native-depth-gguf-c6144-run/runtime.log`,
+`~/.local/share/llmp/review-g1/draws/native-depth-tf32-c6144-run/runtime.log`
+on `spark`; raw outputs, deleted after G1c). The same chunk completes on this tree's default-math
+binary, for a reason not known. It is not investigated here; it is in
+the orchestrator's backlog for another slice. A silent death at a legal
+chunk is a defect whatever its cause.
+
+**Another affected model: GLM-4.7-Flash Q8_0** (job `g1-glm`). Its
+depth prompt ran at its production chunk of 4,096, on main's runtime
+(TF32) and on G1's tree. The two dumps differ (mean |ΔNLL| 0.067 between
+them), so its products reach the changed path. Against llama.cpp's
+512-row dump under F5's `bounds-depth.json`:
+- TF32: mean 0.0697, PPL −0.19%, 4 hard;
+- default math: mean 0.0704, PPL −0.25%, 4 hard.
+
+Both pass, and its quality is neutral to the change. This is agreement
+with llama.cpp; GLM has no own-weights truth run.
+
+**DeepSeek V4 and the Qwen3.8 GGUF: speed** (G1c, `g1c-jC` on `spark`:
+`tools/speed_gate.py`, two ABBA blocks per family, the tiered rule's
+two-block confirmation; old = main `739c0530` (runtime `e1e57a83…`,
+cuBLAS TF32, F32 weights on MMF), new = this tree on `739c0530`
+(`0267f36a…`)). Slowdown of new against old, mean over the two blocks
+(positive is slower):
+
+| Family | Cell | Prefill | Decode | Wall tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| DeepSeek V4 | C1 | +1.99% | +0.43% | +1.53% |
+| DeepSeek V4 | C2 | +2.24% | +0.26% | +1.54% |
+| DeepSeek V4 | C4 | +2.46% | −0.84% | +1.87% |
+| Qwen3.8 GGUF | C1 | +4.15% | +0.03% | +2.57% |
+| Qwen3.8 GGUF | C2 | +3.52% | +0.50% | +2.54% |
+| Qwen3.8 GGUF | C4 | +3.48% | +0.21% | +2.74% |
+
+The gate's 1% margin does not pass at prefill. The per-block sd is
+0.04–0.58%, so the 2–4% prefill cost is real. Decode is within noise. By
+the orchestrator's decision (2026-11-06) the cost of honouring the
+graph's declared F32 precision is accepted within D-085's coarse 10%
+check. Recovering it is follow-up G5. The prefill cost is in F32
+products only: in Qwen3.8 the F32 routers (2,560 × 512), `ssm_alpha`
+and `ssm_beta` (2,560 × 48) and `hc_*_inject` (10,240 × 4), and in
+DeepSeek V4 the F16 router under `router_f32`. This tree has since been
+rebased onto main `84c6375e` (P3a-3, the Gemma 4 vision towers). P3a-3
+does not touch cuBLAS or these families' products, so these numbers were
+not re-measured.
+
+**Quality of the same arms** (`g1c-jC`, `speed_gate.py quality`: the
+fixed scored passage, mean NLL in nats over its targets, lower is better):
+
+| Family | Targets | Main (TF32) | This tree (F32) |
+| --- | ---: | ---: | ---: |
+| DeepSeek V4 | 966 | 2.79371 | 2.78936 |
+| Qwen3.8 GGUF | 996 | 2.84321 | 2.82131 |
+| Gemma 4 26B-A4B | 1,070 | 9.92058 | 9.84957 |
+
+Each family scores the real passage slightly better in F32. The fixed
+greedy replies change, as the moved pins do.
+
+**Pin census** (G1c, recorded on this tree rebased onto main `84c6375e`,
+runtime `d0ccffc3…`; every pin passes unchanged on main `14047a67`,
+runtime `2e1e61af…`, `g1c-jZ2`). Each frozen pin in `tests/unit/data/v1_frozen/`: whether F32
+products moved it, and how a moved pin was re-qualified on quality against
+truth before it was re-recorded. The old pins recorded TF32 behaviour, so
+matching them measured agreement.
+
+| Pin | Moved | Re-qualification | Re-recorded |
+| --- | --- | --- | --- |
+| `dsv4_target`, `dsv4_dspark`, `dsv4_iq2xxs` | yes: every key, the F16 router under `router_f32` among them | `Dsv4EngineTarget.FixedPromptHeadAndGreedyTokensMatchTheReferences` passes against llama.cpp v0.6.0's teacher-forced rows (below; `g1c-jA2`). The scored passage improves: 2.79371 → 2.78936 nats over 966 targets (`g1c-jC`) | `g1c-jG` |
+| `qwen38_gguf` | yes: every key (F32 routers, `ssm_alpha`/`ssm_beta`, `hc_*_inject`) | the scored passage improves: 2.84321 → 2.82131 nats over 996 targets (`g1c-jC`). The test runs no same-weights independent reference | `g1c-jG` |
+| `gemma_Gemma26`, `gemma_assistant_Gemma26` | yes: every key (the F32 `ffn_gate_inp` router) | Gemma 4 26B-A4B has no independent reference (model-support: bounded controls only). Its bounded 1,070-target scored control improves: 9.92058 → 9.84957 nats (`g1c-jC`) | `g1c-jI` |
+| `qwen2_fp16` | yes: the four checkpoint-state keys (the attention scores, `Accumulate::kF32`) | the control is re-gated against transformers' FP32 forward (below; `g1c-jJ`) | `g1c-jJ` |
+| `qwen_image` | in G1b (`a050b87a…`), not again in G1c | 37.12 dB PSNR, SSIM 0.98872 against diffusers (G1b, `g1b-j2b`) | G1b |
+| `gemma_Gemma2`, `gemma_Gemma3`, `gemma_Gemma31`, `gemma_assistant_Gemma31`, `qwen2_exl3` | no (they pass unchanged: `g1c-jA2`, `g1c-jF`) | — | — |
+
+**Gemma 3's image-plus-text cohort, re-gated on quality** ([prereg-g1c-gemma3-joined.json](prereg-g1c-gemma3-joined.json),
+`e39fd30f…`; accepted re-registration, orchestrator 2026-11-06). On this
+tree `VisionServingGpu.ImagePromptsBatchWithTextPromptsExactly` failed
+(`g1c-jZ`) because the cohort's greedy image answer differed from the solo
+answer. Both answers describe the image correctly. F32 math probably
+shifted it: solo and batched decodes take different cuBLAS kernels by
+column count. Requiring the solo answer measures agreement with
+llmpalooza's own unbatched output, so the test now takes the redesign P3a-3b
+gave Gemma 4's version. The solo and cohort answers are printed, not
+gated, and the cohort run twice at one composition must answer
+bit-equally. The new `VisionServingGpu.AJoinedImagePromptScoresWithinTheBounds`
+teacher-forces mtmd's answer (golden positions 527–576, 50 rows) through
+decode steps joined with a decoding text peer and scores it against mtmd's
+golden. The bounds are `bounds-gemma3-v2.json`, the registered whole-prompt
+bounds: Gemma 3 has no answer-only registration, so the gate is loose. It
+passes (`g1c-jK`):
+
+| Arm | Agree / hard of 50 | Mean / p99 \|ΔNLL\| (bound 0.473 / 3.053) | Mean / p99 top-32 (bound 1.492 / 4.091) |
+| --- | --- | --- | --- |
+| Decode alone | 46 / 4 | 0.131 / 0.965 | 0.624 / 2.871 |
+| Decode joined | 48 / 2 | 0.138 / 0.835 | 0.681 / 3.997 |
+
+The joined arm is bit-equal at one composition. Its worst logit
+difference from the solo arm is 5.39, printed and not gated. The same
+numbers hold on main `14047a67` (`g1c-jK4`).
+**Why the first cohort answered differently** (diagnostics `g1c-jL`, `g1c-jM`). Two cohort runs
+straight after the solo requests answered two ways, with every branch
+cleared too (`g1c-jK`, `g1c-jK2`).
+- *Not eager versus replay, and not plan selection.* In a fresh process,
+  five cohorts all answer alike: the first eager, the later ones replayed,
+  one right after `DropPlans()` (`g1c-jL`).
+- *A shared-prefix checkpoint.* Before the first cohort,
+  `Llm::shared_prefix_checkpoints_` holds one checkpoint. The earlier
+  requests captured it under another batch composition. The first cohort
+  restores it twice (`shared_prefix_reuses` 1 → 3), and cohorts after it
+  reuse nothing (3 → 3). With the checkpoints dropped before each cohort,
+  the first cohort answers like the later ones and like solo (`g1c-jM`).
+- *What it is.* Both prompts' prefix boundary is 1, so the checkpoint is
+  the BOS row they share. The restored row holds the same token, so no
+  content leaks between requests. They carry the bits of the composition that
+  computed them, so whether a prompt restores a prefix is part of its
+  composition.
+- *The test now.* The cohort is run first as the earlier requests leave
+  it, and its answer and reuse count are printed. The repeat check then
+  starts each run with the shared-prefix checkpoints dropped (the public
+  `DropOldestSharedPrefixCheckpoint`) and the branches cleared, a fixed
+  composition, with no warm-up. `AJoinedImagePromptScoresWithinTheBounds`
+  adds a last arm: the joined decode after the prompt's rows up to its
+  prefix boundary were restored from a checkpoint captured by a solo
+  prefill. A restored prefix may change the bits, not the quality, so that
+  arm must meet the same bounds. It does, and it scores better than the
+  other arms: one restored row reused twice, 49 of 50 agree, 1 hard, mean
+  |ΔNLL| 0.097, p99 0.518, top-32 mean 0.607 (`g1c-jK4`, on main
+  `14047a67`). One restored row carrying another composition's bits is
+  enough to change a greedy answer.
+- *Backlog T5.* Why the checkpoint is not reused again after the first
+  cohort, although it still exists, is not established
+  (`ReusableSharedPrefix`, the peer-branch rule in `llm.cc`). A missed
+  reuse is a possible performance bug.
+
+Every product left on TF32 would need family coverage (the brief's
+condition 2), but none is left: the handle runs default math.
+
+**DeepSeek V4's near-tie rule, re-gated on quality** ([prereg-g1c-dsv4-neartie.json](prereg-g1c-dsv4-neartie.json),
+`7fe2c3e6…`; accepted re-registration, orchestrator 2026-11-06). In row 2
+llama.cpp ranks 509 over 818 by 0.69, and in its own fused arm by 0.06.
+The old rule allowed a changed argmax only within 0.5, an agreement
+margin from the M3 runner. The rule now takes the reference's own spread:
+the largest fused-to-unfused difference over the 16 watched logits,
+1.9295 (`m35-f12-frozen/reference-rows.json`), as `kNearTie = 1.93`. The
+2.0 bound on every watched logit is unchanged. The test passes on this
+tree (`g1c-jA2`, which printed the prereg's hash first).
+
+**The Qwen2 FP16 control, re-gated on quality** ([prereg-g1c-qwen2-fp16-v2.json](prereg-g1c-qwen2-fp16-v2.json),
+`9a30eb39…`; accepted re-registration, orchestrator 2026-11-06). The
+control compared bit for bit with the frozen P0 bridge, upstream GGML on
+the same fixture, which ran TF32 on F32 products: that is agreement. A
+first re-gate ([prereg-g1c-qwen2-fp16.json](prereg-g1c-qwen2-fp16.json))
+bounded the largest absolute logit difference from the bridge by the
+bridge's own fused-to-unfused spread, 0.157 ([qwen2_oracle_spread.py](qwen2_oracle_spread.py), `g1c-jA2`).
+It failed: 0.203 at control row 7 (`g1c-jE`), and it still measured
+agreement with a TF32 run. It is superseded. The governing gate scores
+the control against an independent exact truth: transformers FP32
+(eager attention, float64 log-softmax) on the same F16 GGUF, in the
+pinned `llmp-hf-reference:20261103` image ([qwen2_truth.sh](qwen2_truth.sh),
+[qwen2_truth.py](qwen2_truth.py); `g1c-jH`; table
+`tests/unit/data/qwen2_fp16_truth.txt`, `de842b4c…`). Metric: d(X), the
+mean |NLL_X − NLL_truth| over the rows a case compares. Rule: d(native)
+≤ d(bridge, the same fusion arm) + spread, where spread is the bridge's
+mean |NLL_fused − NLL_unfused|. Every case passes (`g1c-jJ`):
+
+| Document | d(native) | d(bridge) | Spread |
+| --- | ---: | ---: | ---: |
+| Control (75 targets) | 0.0106–0.0154 | 0.0121–0.0185 | 0.0016 |
+| Heldout (576 targets) | 0.0085–0.0092 | 0.0087–0.0092 | 0.0090 |
+
+Native is as close to the exact truth as the TF32 bridge, or closer. The
+same-plan replay cases still compare bit for bit (an invariant of one
+build). The test is renamed `FrozenFp16ControlMatchesTheBridge` (it was
+`…IsBitExact`).
+
+**Speed** (`g1-speed`: on `spark`, in one job, main's runtime `82f00eb5`
+(TF32, `7715d3a0…`) alternating with G1's tree (`3af3e2f2…`), two rounds,
+`gate.sh speed`). The baseline is main at `82f00eb5`, not this slice's
+base: J1b, J1c and the later main commits do not touch gpt-oss's path.
+Each run has three repeats. Repeat 0 is a warm-up (its 8K decode reads
+negative and its prefill about 1,005 tok/s), so the medians below are
+over repeats 1 and 2. G1b's MMF change cannot touch these widths (8K and
+32K prefill, decode at one column on MMVF).
+
+| Measure | TF32 (two runs) | Default math (two runs) | Change |
+| --- | ---: | ---: | ---: |
+| Prefill 8K (tok/s) | 2,540.4 / 2,529.9 | 2,506.8 / 2,503.0 | −1.2% |
+| Decode at 8K | 50.55 / 50.74 | 50.70 / 50.39 | 0% |
+| Prefill 32K | 2,250.2 / 2,254.3 | 2,235.9 / 2,235.8 | −0.7% |
+| Decode at 32K | 42.25 / 42.09 | 42.35 / 42.11 | 0% |
+
+**Batched decode, C4/C8/C12** (`g1b-j2b`, `gate.sh batch --cells
+4,8,12`, the frozen binaries in the order main, G1, G1b, G1b, G1, main;
+main `7715d3a0…` is TF32 everywhere, G1 `3af3e2f2…` is cuBLAS F32 with
+MMF TF32, G1b `c3bc5325…` has no TF32). Decode tok/s, two runs each,
+then the change of G1b's mean against main's:
+
+| Cell | Main (TF32) | G1 | G1b (final) | G1b vs main |
+| ---: | --- | --- | --- | ---: |
+| C4 | 77.82 / 77.42 | 77.20 / 77.75 | 76.38 / 76.68 | −1.4% |
+| C8 | 85.12 / 85.78 | 85.48 / 79.83 | 80.56 / 84.85 | −3.2% |
+| C12 | 95.55 / 104.18 | 105.87 / 106.09 | 97.94 / 97.72 | −2.0% |
+
+Single runs of these cells vary by up to 9% (section 6), and main's own
+C12 runs differ by 9%. So all three cells are within the 10% check
+against main. G1 and G1b differ only in the router's kernel at 4–16
+columns: MMF's TF32 MMA against cuBLAS Sgemm in F32. On that axis C4 and
+C8 are level (−1.2%, 0%). C12 reads −7.7% (105.98 against 97.83), but
+it is the noisiest cell. The router must be F32 in every mode, so
+TF32 MMF is not an option. If a repeat confirms the C12 cost, the remedy
+is an F32 kernel at 4–16 columns, for example MMVF, which upstream already
+lets take F32 up to 8 columns before Ampere. A per-role TF32 opt-in would
+not be the remedy.
+
+The greedy rule (batched tokens equal to solo, or parting at a near tie)
+held at C4 for all three. At C8 it held for main and G1 and failed in
+both G1b runs. C12 failed for all three, as recorded before. The rule
+measures agreement with the solo run's kernel, MMVF at one column. C8's
+router now computes on cuBLAS instead of MMF, and both differ from MMVF
+in summation order. The rule is reported, but it does not qualify or
+disqualify quality; that is the truth gate's job.
+
 ## 5. Speed
 
 [gate.sh](gate.sh) `speed` (F1's [job.sh](../m35-qwen38-27b/job.sh) and
@@ -776,10 +1241,13 @@ analysis span: reasoning and content split exactly) (jobs `f4-cpu6`,
 - [vllm.sh](vllm.sh): the vLLM v0.33.0 scorer (`--enforce-eager`, optional extra server arguments); [contamination.py](contamination.py): section 6's checks.
 - [vllm_speed.sh](vllm_speed.sh): vLLM's speed cell for the BF16 artifact (section 5); [nsys.sh](nsys.sh): the C4 node-level capture of either engine (section 6).
 - [prereg-forward.json](prereg-forward.json), [bounds-forward-short.json](bounds-forward-short.json), [bounds-forward-depth.json](bounds-forward-depth.json): the same-weights gate against the exact forward ([tools/reference/gpt_oss_forward.py](../../../tools/reference/gpt_oss_forward.py)) and its bounds, written from the forward's own precision variants before native was scored.
+- [prereg-g1-ggufw.json](prereg-g1-ggufw.json), [bounds-forward-ggufw-depth.json](bounds-forward-ggufw-depth.json): G1's gate against the exact forward on the GGUF's own weights (section 4b), written before native was scored under it.
+- [prereg-g1c-dsv4-neartie.json](prereg-g1c-dsv4-neartie.json), [prereg-g1c-qwen2-fp16-v2.json](prereg-g1c-qwen2-fp16-v2.json): G1c's accepted re-registrations of DeepSeek V4's near-tie rule and the Qwen2 FP16 control (section 4b); [qwen2_truth.sh](qwen2_truth.sh), [qwen2_truth.py](qwen2_truth.py): the control's exact truth (`tests/unit/data/qwen2_fp16_truth.txt`). [prereg-g1c-qwen2-fp16.json](prereg-g1c-qwen2-fp16.json), [qwen2_oracle_spread.py](qwen2_oracle_spread.py): the superseded first re-gate, kept as the record of its failure.
 - [golden/](golden/): transformers' YaRN frequencies and harmony renderings ([tools/reference/gpt_oss_golden.py](../../../tools/reference/gpt_oss_golden.py), `gpt_oss_golden.sh`).
 
 Tests: `tests/unit/gpt_oss_rope_test.cc` (reference executor vs transformers),
-`gpt_oss_gpu_test.cc` (the rotation, sinks with the kernel pinned, `swiglu_oai` and
+`gpt_oss_gpu_test.cc` (the rotation, sinks with the kernel pinned, attention at
+1,024 and 4,096 rows, the router's F32 product at 4,096 rows, `swiglu_oai` and
 `add_id` on the GPU), `gpt_oss_chat_test.cc` (harmony, the analysis channel),
 `gpt_oss_models_test.cc` (the archived GGUF's spec and approval),
 `kv_quant_gpu_test.cc` `UnroundedYarnRotatesQueriesAndStoredKeysAlike`,

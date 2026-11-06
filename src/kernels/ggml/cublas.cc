@@ -123,9 +123,20 @@ std::expected<std::unique_ptr<CublasHandle>, KernelFailure> CublasHandle::Create
   if (const cublasStatus_t status = cublasCreate(&handle); status != CUBLAS_STATUS_SUCCESS) {
     return Rejected(std::string("cublasCreate failed: ") + cublasGetStatusString(status));
   }
-  // Upstream's order: setting the stream resets the workspace to cuBLAS's
-  // own, so the workspace comes last.
-  cublasStatus_t status = cublasSetMathMode(handle, CUBLAS_TF32_TENSOR_OP_MATH);
+  // Default math, not upstream's TF32 tensor-op math (G1, 2026-11-06):
+  // an F32 x F32 product computes in F32. Our launcher reaches the F32
+  // compute type only for weights stored F32 (routers, gates, F32
+  // convolution kernels) or for a node that requests F32 precision
+  // (GGML_PREC_F32, the IR's Accumulate::kF32); F16, BF16 and quantized
+  // weights compute in F16 or BF16, which the math mode does not touch. TF32
+  // would round both multiplicands to 10-bit mantissas against the graph's
+  // declared precision; on gpt-oss's F32 router it carried the depth score's
+  // excess at 4,096-row prefill steps (docs/experiments/m35-gpt-oss-120b/
+  // README.md, section 4b). MMF's F32 tiles (TF32 MMA) are not reached:
+  // F32 weights never take MMF (ops.cu SelectMulMat). Upstream's order:
+  // setting the stream resets the workspace to cuBLAS's own, so the
+  // workspace comes last.
+  cublasStatus_t status = cublasSetMathMode(handle, CUBLAS_DEFAULT_MATH);
   if (status == CUBLAS_STATUS_SUCCESS) {
     status = cublasSetStream(handle, static_cast<cudaStream_t>(native->handle));
   }
@@ -173,7 +184,7 @@ std::expected<base::Sha256Digest, KernelFailure> CublasHandle::ConfigurationIden
       cublasGetStream(handle_, &stream) != CUBLAS_STATUS_SUCCESS ||
       cuCtxGetCurrent(&context) != CUDA_SUCCESS || cudaGetDevice(&device) != cudaSuccess ||
       context != owner_ || device != device_ || stream != native_stream_.handle ||
-      math != CUBLAS_TF32_TENSOR_OP_MATH || pointer != CUBLAS_POINTER_MODE_HOST ||
+      math != CUBLAS_DEFAULT_MATH || pointer != CUBLAS_POINTER_MODE_HOST ||
       (atomics != CUBLAS_ATOMICS_ALLOWED && atomics != CUBLAS_ATOMICS_NOT_ALLOWED))
     return Rejected("the actual cuBLAS configuration is unavailable or foreign");
   base::Sha256 hash;

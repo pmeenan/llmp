@@ -2189,7 +2189,16 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         `fused.add_id`, small undeclared-encoding parameters widened at
         import, harmony's stops pinned and its `analysis` channel served as
         `reasoning_content` ([report](experiments/m35-gpt-oss-120b/README.md)).
-        Correctness passes its pre-registered llama.cpp bounds, and the same
+        Correctness passes its pre-registered llama.cpp bounds, at the
+        production chunk of 4,096 since G1/G1b/G1c's F32 products (depth mean
+        0.538 ≤ 0.563; partly agreement, since llama.cpp shares TF32 and
+        FP4 activations). The cost elsewhere is DeepSeek V4 prefill 2.0–2.5%
+        and Qwen3.8 GGUF prefill 3.5–4.2% slower, accepted by the
+        orchestrator (2026-11-06). Follow-up G5 owns recovering it, and the
+        moved frozen pins were re-qualified on quality against truth. The
+        GGUF **fails its own-weights truth gate** (exact forward on the GGUF's weights: 0.353–0.395 against 0.250 at
+        chunks 128–4,096; llama.cpp 0.483). That failure is recorded, and
+        slice G2 (activation precision) is investigating it. The same
         weights (safetensors) pass the gate against an exact FP32 forward
         through transformers' modules (`tools/reference/gpt_oss_forward.py`),
         where vLLM is the outlier (−4.4% to −4.8%). Speed at 8K/32K, 131K

@@ -113,20 +113,25 @@ PY
   bounds-forward)
     # prereg-forward.json's rule: the reference forward's bf16 and q8 dumps
     # against its fp32 dump, per phase (refuses to overwrite).
+    # FWD_WEIGHTS=ggufw (G1, prereg-g1-ggufw.json): the GGUF-weights forward's
+    # dumps (PHASE-ggufw-VARIANT.jsonl) into bounds-forward-ggufw-PHASE.json.
     phase="${1:?PHASE}"
-    python3 -I -B - "$LLMP_QG_DATA/ref" "$here" "$phase" "$here/../../../tools/reference" << 'PY'
+    python3 -I -B - "$LLMP_QG_DATA/ref" "$here" "$phase" "$here/../../../tools/reference" \
+      "${FWD_WEIGHTS:-}" << 'PY'
 import json, math, pathlib, sys
 ref, here, phase = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 sys.path.insert(0, sys.argv[4])
+weights = sys.argv[5]
 import logits
-target = here / f"bounds-forward-{phase}.json"
+target = here / (f"bounds-forward-{weights}-{phase}.json" if weights else f"bounds-forward-{phase}.json")
 if target.exists():
     raise SystemExit(f"{target} exists: bounds are never rewritten")
 expected = {"short": 1023, "depth": 9215}[phase]
-fp32 = logits.Dump(str(ref / f"{phase}-fp32.jsonl"))
+name = f"{phase}-{weights}" if weights else phase
+fp32 = logits.Dump(str(ref / f"{name}-fp32.jsonl"))
 rows = {}
 for v in ("bf16", "q8"):
-    r = logits.compare(logits.Dump(str(ref / f"{phase}-{v}.jsonl")), fp32, 0.5)
+    r = logits.compare(logits.Dump(str(ref / f"{name}-{v}.jsonl")), fp32, 0.5)
     assert r["targets"] == expected
     rows[v] = {"hard": r["hard_mismatches"], "mean": r["mean_abs_nll_diff"],
                "ppl": r["ppl_delta_pct"], "near": r["near_tie_mismatches"]}
@@ -137,8 +142,9 @@ ppl = max(abs(x["ppl"]) for x in rows.values())
 bounds = {"expected_targets": expected, "near_tie": 0.5, "max_hard_mismatches": max(1, 3 * hard),
           "max_abs_ppl_delta_pct": max(2.0, round(2 * ppl, 4)),
           "max_mean_abs_nll_diff": math.ceil(mean * 1.25 * 1000) / 1000}
-note = (f"F4 same-weights gate against the exact FP32 forward (tools/reference/gpt_oss_forward.py), "
-        f"phase {phase}, by prereg-forward.json's rule from the forward's own bf16 and q8 variants "
+note = (f"{'G1 GGUF-weights' if weights else 'F4 same-weights'} gate against the exact FP32 forward "
+        f"(tools/reference/gpt_oss_forward.py{' --gguf' if weights else ''}), "
+        f"phase {phase}, by {'prereg-g1-ggufw.json' if weights else 'prereg-forward.json'}'s rule from the forward's own bf16 and q8 variants "
         f"against its fp32 variant, written before native is scored under it: "
         + "; ".join(f"{v} hard {x['hard']}, mean |dNLL| {x['mean']:.5f}, PPL {x['ppl']:+.4f}%"
                     for v, x in rows.items()))

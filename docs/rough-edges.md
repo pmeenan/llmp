@@ -28,6 +28,54 @@ Environment / Repro or measurement / Observed / Expected / Impact / Links
 
 Newest first. RE-numbers are never reused.
 
+## RE-068: GGML's tensor-core flash attention accumulates P·V in F16  (2026-11-06, status: open, owner slice G4)
+Environment: `spark`, GB10, the pinned GGML's `ggml.flash_attn_ext.mma_common`
+(`fattn-mma-f16.cuh`, `mma_tile_sizes` on Turing-class MMA: `T_C_VKQ` is `tile<16, 8, half2>`),
+which served prefill takes. Observed: the IR's attention node asks for `Accumulate::kF32`, but
+this kernel keeps the P·V accumulator in F16 (and rescales it in F16 at each new running
+maximum); only Q·K and the row sums are F32. Upstream and llama.cpp do the same. With
+queries at scale 4 (a sharper softmax), full attention, its worst error against a direct
+double evaluation is 7.4e-3 at 1,024 rows and 1.1e-2 at 4,096 (`g1b-j1b`), about three times
+what F16 Q and P alone explain; at scale 1 it is within 2e-3, and the vector kernel is within
+the bound at both scales. At model level the BF16 gpt-oss artifact, whose prefill uses this
+kernel, passes its exact-forward truth gate at chunk 4,096 (mean |dNLL| 0.162 against 0.249).
+Expected: F32 accumulation where the node asks for it, or an IR contract that says F16.
+Impact: every model whose prefill attention takes `mma_common`; most likely to matter at long
+context. `GptOssAttentionGpuTest.WideChunksMatchADirectEvaluation` holds the scale-4 tensor-core
+cases to a reference that models the kernel's declared arithmetic. Slice G4 measures F32 VKQ
+accumulators for speed and for quality at 32K-262K.
+[Report](experiments/m35-gpt-oss-120b/README.md#4b-g1-the-production-chunk-of-4096-and-cublass-tf32-2026-11-05).
+
+## RE-067: cuBLAS TF32 tensor-op math and MMF's TF32 MMA round F32 products, a router's included  (2026-11-05, status: worked-around)
+Environment: `spark`, GB10, the pinned cuBLAS 13.8.0 and GGML; GGML's cuBLAS path on
+llmpalooza's handle, which upstream sets to `CUBLAS_TF32_TENSOR_OP_MATH`, and GGML's MMF
+kernel, whose F32 tiles run `mma.sync ... .tf32` on raw F32 bits (`mma.cuh`). Upstream sends an
+F32-weight product to MMF at 4-16 columns and to cuBLAS beyond (slices G1, G1b).
+Observed: gpt-oss-120b's GGUF keeps its router (`ffn_gate_inp`, 2,880 x 128) in F32. At
+prefill the router reaches `cublasSgemm`. With TF32 math on that one product (a test-only
+switch on main's otherwise default-math binary), the depth score against an exact forward on
+the same weights is 0.464 at chunk 4,096 (main's all-TF32 runtime: 0.465) and 0.376 at 2,048,
+against 0.388 and 0.353 in F32. So the router's TF32 accounts for the excess. Over 11 F32 draws
+from 128 to 6,144 rows the score spans 0.353-0.395; TF32's draws at 2,560-4,096 span
+0.381-0.465 (PPL +13% to +31%), not monotonically in width. The product's own TF32 error does
+not depend on width on N(0,1) data (Sgemm at the router's shape: mean 0.0126, against 1e-5 in
+F32), and the plans select the same implementations at every width, but the arithmetic still
+changes with width elsewhere in the forward (from the 129th row on, runs at different chunks
+part). The mechanism is not established; the router's expert selections were counted
+directly (S2 in the report). Expected: an F32 product in F32. Impact: any F32 x F32 product
+that GGML sends to cuBLAS or MMF: MoE routers kept in F32, DeepSeek V4's F32-accumulated
+router and mHC products, the image pipeline's F32 convolutions. Workaround: the handle runs
+`CUBLAS_DEFAULT_MATH` (`src/kernels/ggml/cublas.cc`), and F32 weights never take MMF
+(`src/kernels/ggml/ops.cu` `SelectMulMat`; 4-16 columns go to cuBLAS); F16/BF16 products are
+unchanged. The launcher reaches cuBLAS's F32 compute type only for F32-stored weights or a node
+requesting F32 precision (`GGML_PREC_F32`), so a per-call "TF32 for bulk products" policy leaves
+no product on TF32 (G1c). The cost is prefill 2.0-2.5% slower for DeepSeek V4 and 3.5-4.2%
+slower for the Qwen3.8 GGUF, with decode within noise (accepted by the orchestrator on
+2026-11-06; follow-up G5 owns recovery, by role, through declared precisions). Frozen pins
+recorded TF32 behaviour; the moved ones were re-qualified on quality against truth and
+re-recorded (the report's pin census).
+[Report](experiments/m35-gpt-oss-120b/README.md#4b-g1-the-production-chunk-of-4096-and-cublass-tf32-2026-11-05).
+
 ## RE-066: Two `mise run test` jobs in one build directory leave stale objects  (2026-11-04, status: worked-around)
 Environment: `spark-b`, spark-native preset, Ninja through `mise run build`/`test`, two
 `spark-job` jobs (one `--shared`, one `--gpu`) started together on the same worktree (slice F4).

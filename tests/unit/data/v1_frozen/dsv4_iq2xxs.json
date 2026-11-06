@@ -1,17 +1,17 @@
 {
  "digests": {
-  "heads.0": "294db80b73f033e5bedf7ef29e95cff536583297c1ed9ee90ceed3ae41d926f8",
-  "heads.1": "618180a489c2c80bed8faa7d12b26b88ae157aced68dc551f173daa485b8ed5b",
-  "history.0": "a0632750bfeba11bb80d7889f6cda92bc3ce49c46b17ad62aa34ccfe34161251",
-  "history.1": "efa2d7728c9e5a5f46fb158050b426336290c2243ba38cde14c56bd9274f51f0",
-  "logits.0": "685edad3a3f5f61333ee0a07246bf45a01ff0e7a6bfb7633c7a0e41058995aa5",
-  "logits.1": "cc3895a475f69fefa2e1c1ca62f30b3242e7772a8beb18e74739acc452fada0c",
-  "state.0": "568b7f315de0fd2cfb6ee03557767d0043923491db89b46c465a0c58cb3d6837:2567:35",
-  "state.1": "568b7f315de0fd2cfb6ee03557767d0043923491db89b46c465a0c58cb3d6837:2567:35",
-  "state.2": "2e16a96da5c18c8907c1e650600be7dd85acb98353338a616dc60f13a2669152:2575:35",
-  "tokens.0": "223,22,16,23,16,27,16,19",
-  "tokens.1": "16,20,16,22,16,23,16,27"
+  "heads.0": "b9902ca792a132e9065a899e7328bfa1684a80eddbb4f84ed49080c74634d48b",
+  "heads.1": "e2dc7ec06b98c62ecf0f3920840751502766e1dee97b5acbd5c647cd48eff3bd",
+  "history.0": "77c3e4a82ab395fa0ea4cb398c80ab8d60d85649f7e4d04096965f77ea5faa53",
+  "history.1": "5c17d9f1fd78f28a20516561829c2e48d94b9e2432ea9e5c2942ba2260620b03",
+  "logits.0": "255ddb1c5dc6d6108fa09528f5c26cbf78eb6a98c76367f6d81ec0992940c7bd",
+  "logits.1": "6b598e6b8d14c2302902615cef6c87018284eaf05bd6fedd911dad909f24345c",
+  "state.0": "fbb000a281609528a5400fa0cf24df913e102dedc2f3a5e682cd81edf2e560e3:2567:35",
+  "state.1": "fbb000a281609528a5400fa0cf24df913e102dedc2f3a5e682cd81edf2e560e3:2567:35",
+  "state.2": "eb128a27dbc4847852cc4f1ce97c5b1f4fd627c76fcf4e6554984d9932f0d495:2575:35",
+  "tokens.0": "223,22,16,23,16,27,65,20",
+  "tokens.1": "16,23,16,27,65,20,16,23"
  },
  "family": "dsv4_iq2xxs",
- "provenance": "Re-recorded 2026-10-26 on spark (GB10, spark-native build of main 2e38631c plus slice F12), identical over three runs. The bits moved with the accepted GB10 VecQ reduction schedules: 425ebf23 (scalar Q8_0 one-token rows, DeepSeek target, DSpark and IQ2_XXS), 4533033c (every scalar VecQ encoding, Qwen GGUF) and 2b3452de (multi-column 2..8 schedules), each bisected (docs/experiments/m35-f12-frozen/README.md). Quality: the scored-passage control is unchanged for Qwen GGUF (996 targets, 2.8432114726 nats, same scores digest) and 2.7937082602 against 2.7968790810 nats before the change for DeepSeek (966 targets); U4's head/state/transport controls passed with these schedules. A change that legitimately moves bits re-records these."
+ "provenance": "Re-recorded 2026-11-06 on spark (GB10, spark-native build of the G1c tree on main 84c6375e). The bits moved because cuBLAS computes F32 products in F32 instead of TF32 and F32 weights no longer take MMF's TF32 MMA (G1/G1b/G1c, RE-067; docs/experiments/m35-gpt-oss-120b/README.md section 4b). Quality: Dsv4EngineTarget.FixedPromptHeadAndGreedyTokensMatchTheReferences passes against llama.cpp v0.6.0's teacher-forced rows (near-tie rule re-gated to 1.93, prereg-g1c-dsv4-neartie.json; job g1c-jA2); the scored passage scores 2.78936 nats against 2.79371 on main 739c0530 (966 targets, job g1c-jC)."
 }

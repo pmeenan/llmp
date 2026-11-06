@@ -5,10 +5,12 @@
 // docs/backend-proof.md#dispatch-and-implementations-d-053). GGML's launch
 // context would create a handle on first use, with a cudaMalloc workspace
 // of its own. Llmpalooza creates it instead, set up as upstream does
-// (common.cuh, ggml_backend_cuda_context::cublas_handle): TF32 tensor-op
-// math, bound to one provider stream, with a workspace the caller declared
-// and charged. The FP16 gate's recorded plan takes this state as part of
-// every cuBLAS call's identity (docs/backend-proof.md#tier-e-exact).
+// (common.cuh, ggml_backend_cuda_context::cublas_handle) but for the math
+// mode: default math (an F32 x F32 product in F32, as the graph declared,
+// not upstream's TF32 tensor-op math; G1), bound to one provider stream,
+// with a workspace the caller declared and charged. The FP16 gate's
+// recorded plan takes this state as part of every cuBLAS call's identity
+// (docs/backend-proof.md#tier-e-exact).
 //
 // Create refuses unless the loaded cuBLAS is the pinned one (D-076), since
 // a system cuBLAS found first on the library path would run other kernels,

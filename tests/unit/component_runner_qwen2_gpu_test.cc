@@ -3,8 +3,10 @@
 
 // The real FP16 fixture through the shared model runner. External oracles
 // are the frozen P0 bridge's 76-row control and 577-row heldout outputs,
-// checked by their recorded hashes. Full controls also exercise checkpoint
-// rewind and in-process spill. Repeated controls also evict every weight
+// checked by their recorded hashes. Native rows are scored, as the bridge's
+// are, against transformers' exact FP32 forward of the same weights (Truth,
+// RowNll; G1c). Full controls also exercise checkpoint rewind and in-process
+// spill. Repeated controls also evict every weight
 // extent and reload its backing before continuing. EXL3, address relocation
 // and kept restart adoption remain separate gates.
 #include <fcntl.h>
@@ -18,10 +20,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <expected>
 #include <filesystem>
+#include <format>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -249,6 +254,64 @@ static_assert(kInheritedCompiler + kMetadataOwners + kObservationOwners <= kHost
 constexpr std::uint64_t kDomainCap = std::uint64_t{8} << 30U;
 constexpr std::size_t kTokenLimit = 1024;
 constexpr std::size_t kOracleBytes = std::size_t{76} * 151936 * sizeof(float);
+// The control is held to an independent exact truth (G1c, re-gated on
+// quality, AGENTS.md rule 11; accepted re-registration, orchestrator
+// 2026-11-06, docs/experiments/m35-gpt-oss-120b/prereg-g1c-qwen2-fp16-v2.json).
+// The frozen P0 bridge is upstream GGML's graph on the same fixture, whose
+// cuBLAS ran TF32 on F32 products, so equality with it measured agreement.
+// The truth is transformers' FP32 forward of the same F16 GGUF
+// (tests/unit/data/qwen2_fp16_truth.txt, from qwen2_truth.sh beside the
+// prereg): each target's NLL, and per document the bridge's own spread, the
+// mean |NLL_fused - NLL_unfused| of its two arms. The metric is
+// d(X) = mean |NLL_X - NLL_truth| over the rows a case compares, each NLL
+// from a double log-softmax over the full vocabulary; a case passes when
+// d(native) <= d(bridge, the same fusion arm) + spread.
+struct Truth {
+  double spread = 0;
+  std::vector<std::int32_t> target;  // by position - 1: the ID position scores
+  std::vector<double> nll;
+};
+std::expected<Truth, std::string> ReadTruth(bool heldout) {
+  const char* data = std::getenv("LLMP_TEST_DATA");  // NOLINT(concurrency-mt-unsafe)
+  const std::string path = std::string(data != nullptr ? data : "data") + "/qwen2_fp16_truth.txt";
+  std::ifstream in(path);
+  if (!in) return std::unexpected("cannot read " + path);
+  const std::string want = heldout ? "heldout" : "control";
+  std::string word;
+  while (in >> word) {
+    if (word != "doc") return std::unexpected(path + ": malformed");
+    std::string name;
+    std::size_t count = 0;
+    Truth t;
+    if (!(in >> name >> count >> t.spread) || count == 0 || count > kTokenLimit)
+      return std::unexpected(path + ": malformed document header");
+    for (std::size_t i = 0; i < count; ++i) {
+      std::size_t position = 0;
+      std::int32_t id = 0;
+      double nll = 0;
+      if (!(in >> position >> id >> nll) || position != i + 1 || !std::isfinite(nll))
+        return std::unexpected(path + ": malformed row");
+      t.target.push_back(id);
+      t.nll.push_back(nll);
+    }
+    if (name == want) return t;
+  }
+  return std::unexpected(path + ": no document " + want);
+}
+// The NLL of `target` under one row of logits, by a double log-softmax.
+double RowNll(const void* row, std::int32_t target) {
+  const auto* bytes = static_cast<const unsigned char*>(row);
+  const auto at = [bytes](std::size_t v) {
+    float x = 0;
+    std::memcpy(&x, bytes + (v * sizeof(float)), sizeof(x));
+    return static_cast<double>(x);
+  };
+  double top = -INFINITY;
+  for (std::size_t v = 0; v < kVocab; ++v) top = std::max(top, at(v));
+  double sum = 0;
+  for (std::size_t v = 0; v < kVocab; ++v) sum += std::exp(at(v) - top);
+  return top + std::log(sum) - at(static_cast<std::size_t>(target));
+}
 constexpr std::size_t kHeldoutOracleBytes = std::size_t{577} * 151936 * sizeof(float);
 constexpr std::uint64_t kHeldoutHostAllowance = 8192 * kMiB;
 constexpr std::uint64_t kHeldoutDomainCap = std::uint64_t{16} << 30U;
@@ -564,6 +627,13 @@ void RunQwen2Control(bool fusion, bool full, bool heldout, bool repeated, bool c
     }
   }
   const auto& oracle = life->oracle;
+  Truth truth;
+  if (!corpus && !same_plan) {
+    auto read = ReadTruth(heldout);
+    ASSERT_TRUE(read.has_value()) << read.error();
+    truth = std::move(*read);
+    ASSERT_EQ(truth.nll.size() + 1, token_rows);
+  }
   const std::size_t row_bytes = std::size_t{kVocab} * sizeof(float);
   if (!corpus) ASSERT_EQ(oracle.size(), token_rows * row_bytes);
   // The published v1 import of the fixture's GGUF (LLMP_TEST_V1_STORE and its
@@ -969,6 +1039,9 @@ void RunQwen2Control(bool fusion, bool full, bool heldout, bool repeated, bool c
     std::uint32_t restored_extents = 0;
     std::uint32_t evaluations = 0;
     std::uint64_t compared_rows = 0;
+    double native_gap = 0;
+    double bridge_gap = 0;
+    std::uint64_t scored_rows = 0;
     std::uint64_t reference_rows = 0;
     const auto evaluate = [&](std::uint32_t evaluation) -> en::Status {
       const auto run_step = [&](const pl::StepShape& shape) -> en::Status {
@@ -995,14 +1068,31 @@ void RunQwen2Control(bool fusion, bool full, bool heldout, bool repeated, bool c
         } else {
           compared_rows += segment.rows;
           const char* expected = oracle.data() + segment.past * row_bytes;
-          std::size_t different = 0;
-          for (std::size_t i = 0; i < got.size(); i += sizeof(float))
-            different += std::memcmp(got.data() + i, expected + i, sizeof(float)) != 0;
-          EXPECT_EQ(different, 0U) << "past=" << segment.past << " rows=" << segment.rows;
-          if (different != 0)
-            return std::unexpected(
-                same_plan ? "FP16 replay differs from uninterrupted same-plan reference"
-                          : "FP16 shared logits differ from frozen bridge");
+          if (same_plan) {
+            // An invariant: the same plan replays bit for bit.
+            std::size_t different = 0;
+            for (std::size_t i = 0; i < got.size(); i += sizeof(float))
+              different += std::memcmp(got.data() + i, expected + i, sizeof(float)) != 0;
+            EXPECT_EQ(different, 0U) << "past=" << segment.past << " rows=" << segment.rows;
+            if (different != 0)
+              return std::unexpected("FP16 replay differs from uninterrupted same-plan reference");
+          } else {
+            // Quality against the exact truth, the bridge scored alike.
+            for (std::uint64_t r = 0; r < segment.rows; ++r) {
+              const std::uint64_t position = segment.past + r + 1;  // the ID row r scores
+              if (position >= token_rows) continue;
+              const auto i = static_cast<std::size_t>(position - 1);
+              if (truth.target[i] != tokens[position])
+                return std::unexpected("the truth table's targets are not the control's IDs");
+              const std::size_t offset = r * row_bytes;
+              const double native = RowNll(got.data() + offset, tokens[position]);
+              const double bridge = RowNll(expected + offset, tokens[position]);
+              if (!std::isfinite(native)) return std::unexpected("nonfinite native NLL");
+              native_gap += std::fabs(native - truth.nll[i]);
+              bridge_gap += std::fabs(bridge - truth.nll[i]);
+              ++scored_rows;
+            }
+          }
         }
         if (runner->slots().positions(0) != segment.past + segment.rows)
           return std::unexpected("FP16 completed positions differ from the control");
@@ -1184,6 +1274,19 @@ void RunQwen2Control(bool fusion, bool full, bool heldout, bool repeated, bool c
       testing::Test::RecordProperty("restored_weight_extents", std::to_string(restored_extents));
       testing::Test::RecordProperty("compared_rows", std::to_string(compared_rows));
     }
+    if (!same_plan && !corpus) {
+      if (scored_rows == 0) return std::unexpected("no row was scored against the truth");
+      const double d_native = native_gap / static_cast<double>(scored_rows);
+      const double d_bridge = bridge_gap / static_cast<double>(scored_rows);
+      testing::Test::RecordProperty("truth_d_native", std::format("{:.6f}", d_native));
+      testing::Test::RecordProperty("truth_d_bridge", std::format("{:.6f}", d_bridge));
+      testing::Test::RecordProperty("truth_spread", std::format("{:.6f}", truth.spread));
+      std::printf("truth: d(native) %.6f, d(bridge) %.6f, spread %.6f over %llu scored rows\n",
+                  d_native, d_bridge, truth.spread, static_cast<unsigned long long>(scored_rows));
+      EXPECT_LE(d_native, d_bridge + truth.spread)
+          << "mean |NLL - NLL_truth|: native " << d_native << ", bridge " << d_bridge
+          << ", the bridge's spread " << truth.spread;
+    }
     return {};
   }();
   EXPECT_TRUE(ran.has_value()) << (ran ? "" : ran.error());
@@ -1192,7 +1295,7 @@ void RunQwen2Control(bool fusion, bool full, bool heldout, bool repeated, bool c
   // whole Lifetime, not only the runner and its kernel resources.
   life.reset();
 }
-TEST_P(ComponentRunnerQwen2Gpu, FrozenFp16ControlIsBitExact) {
+TEST_P(ComponentRunnerQwen2Gpu, FrozenFp16ControlMatchesTheBridge) {
   const auto [fusion, full, heldout, repeated] = GetParam();
   RunQwen2Control(fusion, full, heldout, repeated);
 }

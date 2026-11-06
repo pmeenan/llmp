@@ -1,0 +1,11 @@
+{
+  "format": "llmp-g1c-bridge-prereg/2",
+  "name": "G1c: the Qwen2 FP16 control against an independent exact truth (ComponentRunnerQwen2Gpu.FrozenFp16ControlMatchesTheBridge)",
+  "status": "accepted re-registration (orchestrator, 2026-11-06); supersedes prereg-g1c-qwen2-fp16.json, whose max-logit bound against the bridge measured agreement with a TF32 run (and failed: control row 7, 0.203 against 0.157, job g1c-jE). Written before the truth forward runs and before any native NLL is computed.",
+  "truth": "Hugging Face transformers, FP32 (dtype float32), teacher-forced, one forward per document from an empty cache, the GGUF Qwen/Qwen2.5-0.5B-Instruct-GGUF@9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-fp16.gguf loaded through transformers' GGUF reader (F16 weights, exact in FP32), in the pinned image llmp-hf-reference:20261103 (tools/reference/images/hf/receipt.json), log-softmax in float64 (tools/reference/logits_hf.py). Generator: qwen2_truth.sh / qwen2_truth.py beside this file; output tests/unit/data/qwen2_fp16_truth.txt.",
+  "documents": "control: the 76 IDs of references/qwen2-oracles/control-tokens.txt (75 targets); heldout: the first 577 IDs of heldout-ids.i64le (576 targets). Row i's logits predict ID i+1.",
+  "metric": "d(X) = mean over the compared targets of |NLL_X(target) - NLL_truth(target)|, NLL from a float64 log-softmax over the full 151,936-token vocabulary.",
+  "reference_variance": "spread = mean over the document's targets of |NLL_bridge_fused - NLL_bridge_unfused|, the bridge's own reduction-order spread, computed by qwen2_truth.py from the sealed oracles.",
+  "rule": "For each test case (fusion arm, document, schedule), over exactly the rows it compares: d(native) <= d(bridge arm of the same fusion setting) + spread(document). The test prints d(native), d(bridge) and spread. The same-plan replay cases stay bit for bit (an invariant of one build). tests/unit/data/v1_frozen/qwen2_fp16.json's checkpoint-state digests (pins of the build's own state) are re-recorded only after this rule passes on the same binary, with provenance.",
+  "fixed_after": "This file is not edited after the truth job starts; that job and the governing test job print its sha256 first."
+}

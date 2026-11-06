@@ -26,6 +26,42 @@ Suggested order for PRs, one at a time: the mask pre-pass bound (RE-036),
 then ssm_conv's load bound (RE-032), then the null-buffer guard, then the
 sinks bound (RE-030).
 
+## TF32 math on F32 products (RE-067)
+
+- **Status:** llmpalooza deviates; report upstream.
+- **Upstream:** `ggml_backend_cuda_context::cublas_handle` sets
+  `CUBLAS_TF32_TENSOR_OP_MATH`, so cuBLAS rounds the operands of F32 x F32
+  products (`cublasSgemm`, `COMPUTE_32F` GemmEx) to TF32. And
+  `ggml_cuda_should_use_mmf` takes F32 weights at up to 16 columns on Ampere
+  and later, where `mma.cuh` runs `mma.sync ... .f32.tf32.tf32.f32` on the raw
+  F32 bits (truncation, not even round-to-nearest).
+- **Effect found:** gpt-oss-120b's F32 router at wide prefill steps on a GB10.
+  With TF32 on the router alone, the depth score's distance from an exact
+  forward on the same weights is 0.464 mean |dNLL| at 4,096 rows against
+  0.388 in F32 (PPL +30.3% against +11.8%). The mechanism is not established.
+  See the
+  [G1 report](../experiments/m35-gpt-oss-120b/README.md#4b-g1-the-production-chunk-of-4096-and-cublass-tf32-2026-11-05).
+- **Llmpalooza:** its handle uses `CUBLAS_DEFAULT_MATH` (`src/kernels/ggml/cublas.cc`),
+  and F32 weights never take MMF: `SelectMulMat` (`src/kernels/ggml/ops.cu`)
+  sends them to cuBLAS at 4-16 columns. No GGML patch.
+- **Proposed upstream:** keep F32 x F32 products in F32 by default, or at least
+  the products of F32 weights.
+
+## F16 P·V accumulation in the tensor-core flash attention (RE-068)
+
+- **Status:** open in llmpalooza (slice G4); report upstream with G4's numbers.
+- **Upstream:** `fattn-mma-f16.cuh`'s `mma_tile_sizes` on Turing-class MMA
+  declare `T_C_VKQ` as `tile<16, 8, half2>`: the P·V accumulator, and its
+  rescaling at each new running maximum, are F16 whatever precision the node
+  requests (`GGML_PREC_F32` is not honoured by this kernel).
+- **Effect found:** at a sharp softmax (queries at scale 4), full attention,
+  1.1e-2 worst absolute error at 4,096 rows against a direct double
+  evaluation, about three times what F16 Q and P explain
+  (`GptOssAttentionGpuTest.WideChunksMatchADirectEvaluation`). gpt-oss's BF16
+  artifact still passes its model-level truth gate at chunk 4,096.
+- **Proposed upstream:** F32 VKQ accumulators when the node asks for
+  `GGML_PREC_F32` (the AMD paths already have float `T_C_VKQ` variants).
+
 ## Host selector parity in the decode ladder
 
 R6 ports the locked NVIDIA MMVF/MMF selector branches into the vendor-free

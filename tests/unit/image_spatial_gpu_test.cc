@@ -512,8 +512,9 @@ en::Status Reference(Lifetime& life, SpanCase& item) {
       const double gamma = (n * 0x1p-24) / (1 - n * 0x1p-24) * (1 + n * 0x1p-50);
       const bool pointwise =
           instance.params.Int("kernel") == 1 && instance.params.Int("padding") == 0;
-      // Existing F32 cuBLAS may round both multiplicands to TF32. Bound that
-      // source-relative error explicitly, without forcing intermediate casts.
+      // F32 cuBLAS ran TF32 tensor-op math before G1 (now default math,
+      // cublas.cc); the allowance for TF32-rounded multiplicands is kept as
+      // written, so this bound does not tell F32 from TF32.
       const double product_round =
           pointwise ? (2 * 0x1p-11 + 0x1p-22) * (max_input + error) * sum_abs : 0;
       error = error * sum_abs + product_round +

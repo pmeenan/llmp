@@ -28,7 +28,10 @@ bool AlignedRows(const execution::OperandFormat& w, std::uint64_t size) {
   return true;
 }
 bool Mmf(const execution::OperandFormat& w, const execution::CapabilityQuery& q) {
-  const std::uint64_t size = w.encoding == Encoding::kF32 ? 4 : 2;
+  // Llmpalooza's routing, not upstream's: F32 weights never take MMF, whose
+  // F32 tiles run TF32 MMA (ops.cu SelectMulMat; G1).
+  if (w.encoding == Encoding::kF32) return false;
+  const std::uint64_t size = 2;
   if (w.ne[0] % (32 * (4 / size)) || !AlignedRows(w, size) || w.ne[1] % 32 || q.rows > 16)
     return false;
   // The supported NVIDIA builds contain sm_86 and/or sm_121[a] images;

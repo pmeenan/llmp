@@ -55,6 +55,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -682,7 +683,10 @@ TEST_F(VisionServingGpu, ChatImagePromptScoresMatchMtmd) {
 // Exact contamination gates over the batch paths: an image prompt joined
 // in one prompt wave with two different text prompts of one length, and a
 // text prompt beside two different images, are bit-equal; batched images'
-// rows are each bit-equal to their own.
+// rows are each bit-equal to their own. The chat cohort (an image request
+// beside a text request) run twice at one composition answers bit-equally;
+// its answers beside the solo ones are printed, not gated (G1c's rule-11
+// re-gate, docs/experiments/m35-gpt-oss-120b/prereg-g1c-gemma3-joined.json).
 TEST_F(VisionServingGpu, ImagePromptsBatchWithTextPromptsExactly) {
   Activate(*vision_);
   auto shapes = Prepare(Ask(
@@ -811,51 +815,286 @@ TEST_F(VisionServingGpu, ImagePromptsBatchWithTextPromptsExactly) {
   const std::string text_alone = alone(text_request);
   std::printf("image alone: %s\ntext alone: %s\n", image_alone.c_str(), text_alone.c_str());
   EXPECT_FALSE(image_alone.empty());
-  std::array<TestExchange, 2> exchanges;
-  std::vector<std::unique_ptr<rt::api::CooperativeBackend::Work>> works;
-  for (std::size_t i = 0; i < 2; ++i) {
-    const auto& request = i == 0 ? image_request : text_request;
-    auto started = backend.Start({.options = request}, exchanges[i]);
-    ASSERT_TRUE(started) << started.error().message;
-    ASSERT_TRUE(*started) << "the cooperative request was deferred";
-    works.push_back(std::move(*started));
-  }
-  // Every live owner in each unit; a terminal one is retired at once (the
-  // server's contract), the rest go on.
-  std::vector<rt::api::CooperativeBackend::Work*> owners;
-  for (auto& w : works) owners.push_back(w.get());
-  const auto retire = [&](rt::api::CooperativeBackend::Work* w) {
-    const auto retired = backend.Retire(*w);
-    if (!retired.references_retired) std::abort();
-    EXPECT_TRUE(retired.result) << (retired.result ? "" : retired.result.error().message);
+  // The cohort twice at one composition: bit-equal (reproducible). Its
+  // answers beside the solo ones are printed, not gated: batch shapes
+  // change bits (G1c, prereg-g1c-gemma3-joined.json; quality is
+  // AJoinedImagePromptScoresWithinTheBounds').
+  // A run's composition includes what its prompts reuse: a shared-prefix
+  // checkpoint (Llm::shared_prefix_checkpoints_) captured earlier under
+  // another batch composition restores those rows with that composition's
+  // bits, so a cohort that restores one answers otherwise than one that
+  // computes the rows in its joined wave (G1c: g1c-jM; why the checkpoint is
+  // not reused again after one cohort is backlog item T5). The repeat check
+  // therefore starts each run from cleared branches and no shared-prefix
+  // checkpoint, a fixed composition; the restored composition is printed
+  // here and judged on quality by AJoinedImagePromptScoresWithinTheBounds.
+  const auto drop_checkpoints = [&] {
+    while (vision_->shared_prefix_checkpoints() > 0)
+      (void)vision_->DropOldestSharedPrefixCheckpoint();
   };
-  for (std::size_t step = 0; step < 4096 && !owners.empty(); ++step) {
-    std::erase_if(owners, [&](auto* w) {
-      if (!w->terminal()) return false;
-      retire(w);
-      return true;
-    });
-    if (owners.empty()) break;
-    const auto unit = backend.NextUnit(owners);
-    const auto advanced = unit ? backend.Advance(owners)
-                               : std::expected<void, std::string>(std::unexpected(unit.error()));
-    if (!advanced) {
-      ADD_FAILURE() << advanced.error();
-      for (auto* w : owners) {
-        w->Cancel();
-        retire(w);
-      }
-      owners.clear();
+  const auto clear = [&] {
+    auto c0 = vision_->branch(0);
+    auto c1 = vision_->branch(1);
+    EXPECT_TRUE(c0 && c1);
+    if (!c0 || !c1) return;
+    const std::array both{*c0, *c1};
+    EXPECT_TRUE(server_->SelectRequestBranches(*vision_, both));
+    EXPECT_TRUE((*c0)->Clear());
+    EXPECT_TRUE((*c1)->Clear());
+    EXPECT_TRUE(server_->EndRequestBranches(*vision_));
+  };
+  const auto cohort = [&] {
+    clear();
+    std::array<TestExchange, 2> exchanges;
+    std::vector<std::unique_ptr<rt::api::CooperativeBackend::Work>> works;
+    for (std::size_t i = 0; i < 2; ++i) {
+      const auto& request = i == 0 ? image_request : text_request;
+      auto started = backend.Start({.options = request}, exchanges[i]);
+      EXPECT_TRUE(started) << (started ? "" : started.error().message);
+      if (!started) break;
+      EXPECT_TRUE(*started) << "the cooperative request was deferred";
+      if (!*started) break;
+      works.push_back(std::move(*started));
     }
-  }
-  for (auto* w : owners) {
-    w->Cancel();
-    retire(w);
-  }
-  EXPECT_EQ(exchanges[0].content, image_alone);
-  EXPECT_EQ(exchanges[1].content, text_alone);
+    // Every live owner in each unit; a terminal one is retired at once (the
+    // server's contract), the rest go on.
+    std::vector<rt::api::CooperativeBackend::Work*> owners;
+    for (auto& w : works) owners.push_back(w.get());
+    const auto retire = [&](rt::api::CooperativeBackend::Work* w) {
+      const auto retired = backend.Retire(*w);
+      if (!retired.references_retired) std::abort();
+      EXPECT_TRUE(retired.result) << (retired.result ? "" : retired.result.error().message);
+    };
+    for (std::size_t step = 0; step < 4096 && !owners.empty(); ++step) {
+      std::erase_if(owners, [&](auto* w) {
+        if (!w->terminal()) return false;
+        retire(w);
+        return true;
+      });
+      if (owners.empty()) break;
+      const auto unit = backend.NextUnit(owners);
+      const auto advanced = unit ? backend.Advance(owners)
+                                 : std::expected<void, std::string>(std::unexpected(unit.error()));
+      if (!advanced) {
+        ADD_FAILURE() << advanced.error();
+        for (auto* w : owners) {
+          w->Cancel();
+          retire(w);
+        }
+        owners.clear();
+      }
+    }
+    for (auto* w : owners) {
+      w->Cancel();
+      retire(w);
+    }
+    return std::pair{exchanges[0].content, exchanges[1].content};
+  };
+  // With what the earlier requests left (printed, not gated).
+  const std::uint64_t reuses_before = vision_->shared_prefix_reuses();
+  const std::size_t checkpoints = vision_->shared_prefix_checkpoints();
+  const auto restored = cohort();
+  std::printf(
+      "cohort with %zu shared-prefix checkpoint(s), %llu reuse(s): image: %s\ntext: %s\n",
+      checkpoints,
+      static_cast<unsigned long long>(vision_->shared_prefix_reuses() - reuses_before),
+      restored.first.c_str(), restored.second.c_str());
+  // The repeat check at one fixed composition.
+  drop_checkpoints();
+  const auto first = cohort();
+  drop_checkpoints();
+  const auto again = cohort();
+  std::printf("cohort image: %s (solo %s)\ncohort text: %s (solo %s)\n", first.first.c_str(),
+              first.first == image_alone ? "equal" : "differs", first.second.c_str(),
+              first.second == text_alone ? "equal" : "differs");
+  EXPECT_FALSE(first.first.empty());
+  EXPECT_EQ(again, first) << "one cohort composition answered two ways";
   const auto extra = vision_->extra();
   std::printf("vision: %s\n", extra.c_str());
+}
+
+// The quality of a joined image prompt (G1c, as P3a-3b's Gemma 4 test):
+// mtmd's two-image prompt, its answer teacher-forced
+// (GenerateOptions::teacher) through decode steps joined with a decoding
+// text peer, scored at every golden row after the images (positions 527 to
+// 576: the answer) against mtmd's golden under bounds-gemma3-v2.json (the
+// registered whole-prompt bounds; Gemma 3 has no answer-only registration);
+// the same decode alone is scored too. The joined-vs-solo difference is
+// printed, not gated. Exact: the joined arm run twice at its composition is
+// bit-equal (docs/experiments/m35-gpt-oss-120b/prereg-g1c-gemma3-joined.json).
+// Last, the joined arm with the prompt's rows up to its prefix boundary
+// restored from a shared-prefix checkpoint a solo prefill captured is held
+// to the same bounds (the orchestrator's addition, 2026-11-06).
+TEST_F(VisionServingGpu, AJoinedImagePromptScoresWithinTheBounds) {
+  const fs::path bounds_path =
+      gd::DefaultPaths().experiments / kExperiment / "bounds-gemma3-v2.json";
+  const std::string bounds_text = ReadText(bounds_path);
+  ASSERT_FALSE(bounds_text.empty()) << bounds_path;
+  std::printf("bounds %s sha256 %s\n", bounds_path.c_str(),
+              llmp::base::ToHex(llmp::base::Sha256().Update(bounds_text).Finish()).c_str());
+  auto bounds = json::Parse(bounds_text);
+  ASSERT_TRUE(bounds.has_value());
+  const auto lb = *bounds->root().find("logits");
+  const auto num = [&](std::string_view key) { return *lb.find(key)->float64(); };
+  auto golden = LoadLogits();
+  ASSERT_TRUE(golden.has_value()) << golden.error();
+  auto parsed =
+      rt::api::ParseChatRequest(OpenAiBody("shapes.png", "photo.jpg"), memory_.get());
+  ASSERT_TRUE(parsed) << parsed.error().message;
+  auto prompt = Prepare(*parsed);
+  ASSERT_TRUE(prompt) << prompt.error();
+  const auto& tokens = prompt->tokens();
+  std::uint32_t images_end = 0;
+  for (const auto& [first, rows] : golden->images) images_end = std::max(images_end, first + rows);
+  std::size_t tail = 0;
+  while (tail < golden->rows.size() && golden->rows[tail].position <= images_end) ++tail;
+  ASSERT_LT(tail, golden->rows.size());
+  const std::uint32_t start = golden->rows[tail].position;
+  const std::size_t n = golden->rows.size() - tail;
+  for (std::size_t k = 0; k < n; ++k) ASSERT_EQ(golden->rows[tail + k].position, start + k);
+  // The registered subset (prereg-g1c-gemma3-joined.json): positions 527-576.
+  ASSERT_EQ(start, 527U);
+  ASSERT_EQ(n, 50U);
+  ASSERT_GE(tokens.size(), start + n);
+  for (std::size_t k = 0; k < n; ++k) ASSERT_EQ(tokens[start + k], golden->ids[start + k]) << k;
+  const auto teacher_span = std::span(tokens).subspan(start, n);
+  const std::vector<std::int32_t> teacher(teacher_span.begin(), teacher_span.end());
+
+  Activate(*vision_);
+  auto media = Encode(*prompt);
+  ASSERT_TRUE(media) << media.error();
+  auto peer_prompt = Prepare(Ask({chat::TextPart{"Count from one to twenty in words."}}, 8));
+  ASSERT_TRUE(peer_prompt) << peer_prompt.error();
+  const auto& peer_tokens = peer_prompt->tokens();
+  // The peer decodes a fixed continuation (its own prompt again), so every
+  // arm's composition is the same.
+  std::vector<std::int32_t> peer_teacher;
+  while (peer_teacher.size() < n + 8)
+    peer_teacher.insert(peer_teacher.end(), peer_tokens.begin(), peer_tokens.end());
+  peer_teacher.resize(n + 8);
+  auto b0 = vision_->branch(0);
+  auto b1 = vision_->branch(1);
+  ASSERT_TRUE(b0 && b1);
+  const std::array branches{*b0, *b1};
+
+  // One arm: the image prompt's rows after its images, teacher-forced
+  // through decode steps, beside the decoding peer when `joined`.
+  const auto arm = [&](bool joined, std::uint32_t prefix_boundary =
+                                         0) -> std::vector<std::vector<float>> {
+    std::vector<std::vector<float>> scored(golden->rows.size());
+    EXPECT_TRUE(server_->SelectRequestBranches(*vision_, branches));
+    EXPECT_TRUE((*b0)->Clear());
+    EXPECT_TRUE((*b1)->Clear());
+    const auto prefill = [&](rt::Llm::Branch& branch, std::span<const std::int32_t> prefix,
+                             std::span<const rt::Llm::PromptMedia> spans,
+                             std::uint32_t boundary) {
+      auto begun = spans.empty()
+                       ? branch.BeginPrompt(prefix)
+                       : branch.BeginMediaPrompt(prefix, spans, 0, false, boundary);
+      EXPECT_TRUE(begun) << (begun ? "" : begun.error());
+      if (!begun) return std::vector<float>{};
+      auto& session = **begun;
+      while (!session.done()) {
+        auto advanced = session.Advance();
+        EXPECT_TRUE(advanced) << (advanced ? "" : advanced.error());
+        if (!advanced) break;
+      }
+      std::vector<float> last = session.last();
+      EXPECT_TRUE(session.Finish());
+      return last;
+    };
+    rt::GenerateOptions peer_options;
+    peer_options.max_tokens = static_cast<std::uint32_t>(peer_teacher.size());
+    peer_options.stop = false;
+    peer_options.teacher = peer_teacher;
+    rt::Generation peer_out;
+    std::unique_ptr<rt::Llm::GenerationSession> peer;
+    if (joined) {
+      const auto last = prefill(**b1, peer_tokens, {}, 0);
+      auto began = (*b1)->BeginGeneration(last, peer_options, peer_out);
+      EXPECT_TRUE(began) << (began ? "" : began.error());
+      if (began) peer = std::move(*began);
+      // The peer is decoding when the image request joins.
+      for (int step = 0; peer && step < 4; ++step) {
+        const std::array one{peer.get()};
+        EXPECT_TRUE(vision_->RunGenerationWave(one));
+      }
+    }
+    const auto last = prefill(**b0, std::span(tokens).first(start), media->spans, prefix_boundary);
+    rt::GenerateOptions options;
+    options.max_tokens = static_cast<std::uint32_t>(n);
+    options.stop = false;
+    options.keep_logits = true;
+    options.teacher = teacher;
+    rt::Generation out;
+    auto began = (*b0)->BeginGeneration(last, options, out);
+    EXPECT_TRUE(began) << (began ? "" : began.error());
+    if (began) {
+      auto& image = **began;
+      while (!image.done()) {
+        std::vector<rt::Llm::GenerationSession*> wave{&image};
+        if (peer && !peer->done()) wave.push_back(peer.get());
+        auto ran = vision_->RunGenerationWave(wave);
+        EXPECT_TRUE(ran) << (ran ? "" : ran.error());
+        if (!ran) break;
+      }
+      EXPECT_TRUE(image.Finish());
+    }
+    if (peer) {
+      peer->Cancel();
+      EXPECT_TRUE(peer->Finish());
+    }
+    EXPECT_TRUE(server_->EndRequestBranches(*vision_));
+    EXPECT_EQ(out.tokens, teacher);
+    EXPECT_EQ(out.logits.size(), n);
+    for (std::size_t k = 0; k < std::min(n, out.logits.size()); ++k)
+      scored[tail + k] = std::move(out.logits[k]);
+    return scored;
+  };
+  const auto report = [&](std::string_view what, const Scored& s) {
+    std::printf(
+        "gemma3 %.*s: %u rows, agree %u, near ties %u, hard %u; |nll| mean %.6g p99 %.6g; "
+        "top-32 mean %.6g p99 %.6g\n",
+        static_cast<int>(what.size()), what.data(), s.rows, s.agree, s.ties, s.hard, s.mean_nll,
+        s.p99_nll, s.mean_topk, s.p99_topk);
+    EXPECT_EQ(s.rows, n) << what;
+    EXPECT_LE(s.mean_nll, num("mean_abs_nll_diff")) << what;
+    EXPECT_LE(s.p99_nll, num("p99_abs_nll_diff")) << what;
+    EXPECT_LE(s.mean_topk, num("mean_topk_diff")) << what;
+    EXPECT_LE(s.p99_topk, num("p99_topk_diff")) << what;
+    EXPECT_LE(s.hard, static_cast<std::uint32_t>(num("max_hard_mismatches"))) << what;
+  };
+  const auto solo = arm(false);
+  report("decode alone", Score(*golden, solo, num("near_tie")));
+  const auto joined = arm(true);
+  report("decode joined", Score(*golden, joined, num("near_tie")));
+  double worst = 0;
+  for (std::size_t i = tail; i < golden->rows.size(); ++i)
+    for (std::size_t v = 0; v < std::min(solo[i].size(), joined[i].size()); ++v)
+      worst = std::max(worst, std::abs(double{solo[i][v]} - double{joined[i][v]}));
+  std::printf("joined vs alone (printed, not gated): worst logit difference %.6g\n", worst);
+  EXPECT_EQ(arm(true), joined) << "the joined arm answered two ways at one composition";
+
+  // The same joined decode after the prompt's rows up to its prefix
+  // boundary were restored from a shared-prefix checkpoint captured by a
+  // solo prefill (another composition): it may change the bits, not the
+  // quality (G1c; ImagePromptsBatchWithTextPromptsExactly's first cohort).
+  // Gemma 3's prefix boundary here is 1 (the BOS row the requests share),
+  // the same checkpoint the chat cohort restores.
+  const std::uint32_t boundary = prompt->prefix_boundary;
+  ASSERT_GE(boundary, 1U) << "the prompt declares no shared prefix";
+  ASSERT_LE(boundary, start);
+  while (vision_->shared_prefix_checkpoints() > 0)
+    (void)vision_->DropOldestSharedPrefixCheckpoint();
+  (void)arm(false, boundary);  // captures the checkpoint at the boundary
+  ASSERT_EQ(vision_->shared_prefix_checkpoints(), 1U) << "no shared-prefix checkpoint was captured";
+  const std::uint64_t reuses = vision_->shared_prefix_reuses();
+  const auto restored = arm(true, boundary);
+  const std::uint64_t reused = vision_->shared_prefix_reuses() - reuses;
+  std::printf("restored prefix: %llu shared-prefix reuse(s) of %u rows\n",
+              static_cast<unsigned long long>(reused), boundary);
+  EXPECT_GE(reused, 1U) << "the joined arm did not restore the checkpoint";
+  report("decode joined, prefix restored", Score(*golden, restored, num("near_tie")));
 }
 
 // A swap away and back with the vision model resident: both halves page

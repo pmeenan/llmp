@@ -848,8 +848,9 @@ TEST_F(ImageOpsGpu, DupUpAddAndConv1x1MatchTheirDecompositions) {
   ASSERT_TRUE(kg::CheckConv1x1(node));
   auto ran = kg::RunConv1x1(*launch_, node);
   ASSERT_TRUE(ran) << ran.error().detail;
-  // The lent handle's TF32 tensor-op math (cublas.cc, as upstream's and the
-  // F32 products'): operands rounded to 10-bit mantissas.
+  // The lent handle computes F32 products in F32 (cublas.cc, default math
+  // since G1). The bound was written for TF32's 10-bit mantissas, so this is
+  // not a precision test: it catches a misplaced operand or stride, O(1).
   EXPECT_LE(WorstRelative(Read(node), *want, 1.0), 1e-2);
 }
 

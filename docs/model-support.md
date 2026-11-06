@@ -170,7 +170,7 @@ are recorded separately as they complete.
 | [Ternary-Bonsai-27B](#bonsai-27b-and-ternary-bonsai-27b) Q2_0 & PQ2_0 | target | Spec & Importer only, level import-only (graph builds; no reference comparison; not approved in approvals.cc) | not verified (2-bit `kPq2_0` on Qwen3.5, with Q4_1 DSpark drafter; rotated Hadamard Bonsai-2 variants `prism.hadamard.*` refused) |
 | [Qwen3.8-27B GGUF](#qwen38-27b-gguf-q4_k_m) Q4_K_M | target | Served (M3.5, on the shared engine): context 262,144, 12 slots | resident-correct against llama.cpp v0.6.0 on the same GGUF (v1 depth bound failed: 2 hard mismatches, bound 0; passes the v2 bounds from the reference's self-variance); exact across swap paging |
 | [Qwen3.8-27B MTP](#qwen38-27b-mtp-drafter-q4_0) Q4_0 | drafter | Served (M3.5, on the shared engine), with its Q4_K_M target; speculation is the pair's default | draft logits within llama.cpp v0.6.0's own variance (D-gate passes); greedy equal or near-tie; decode 1.96× plain at C1; Q8_0 and BF16 siblings import and pass the short draft-logit gate (not approved) |
-| [gpt-oss-120b GGUF](#gpt-oss-120b-gguf-mxfp4) MXFP4 | target | Served (M3.5, on the shared engine): context 131,072, 12 slots; harmony through the template interpreter, `analysis` as `reasoning_content` | passes its pre-registered bounds against llama.cpp v0.6.0 (loose, and within native's chunk-size noise); the same weights (safetensors) pass the gate against an exact FP32 forward through transformers' modules (short −0.48%, depth +0.56% PPL), where vLLM is −4.4% to −4.8%; unrounded YaRN confirmed by vLLM rounded; prefill +78–81% and 131K 89 s against llama-server's 145 s, decode −1.7%/−6.8%; C2–C8 within 10% by medians; C12 decode −11.5% and its greedy rule failed (accepted by the orchestrator, 2026-11-04); exact across swap paging; the safetensors artifact's correctness is qualified and its speed owed (prefill ~−60% against vLLM) |
+| [gpt-oss-120b GGUF](#gpt-oss-120b-gguf-mxfp4) MXFP4 | target | Served (M3.5, on the shared engine): context 131,072, 12 slots; harmony through the template interpreter, `analysis` as `reasoning_content` | passes its pre-registered bounds against llama.cpp v0.6.0 at the production chunk of 4,096 (depth mean 0.538 ≤ 0.563 since G1's F32 router; loose, within native's chunk-size noise, and partly agreement, since llama.cpp shares TF32 and FP4 activations); **fails its own-weights truth gate** (an exact forward on the GGUF's weights: mean 0.353–0.395 against 0.250 at chunks 128–4,096; llama.cpp 0.483; slice G2, activation precision, investigates); the same weights (safetensors) pass the gate against an exact FP32 forward through transformers' modules (short −0.48%, depth +0.56% PPL), where vLLM is −4.4% to −4.8%; unrounded YaRN confirmed by vLLM rounded; prefill +78–81% and 131K 89 s against llama-server's 145 s, decode −1.7%/−6.8%; C2–C8 within 10% by medians; C12 decode −11.5% and its greedy rule failed (accepted by the orchestrator, 2026-11-04); exact across swap paging; the safetensors artifact's correctness is qualified and its speed owed (prefill ~−60% against vLLM) |
 | [Muse Glimmer 30B GGUF](#muse-glimmer-30b-gguf-q4_k_m) Q4_K_M | target | Served (M3.5, on the shared engine): context 131,072, 12 slots, prefill chunk 1,024; the checkpoint's and the GGUF's chat templates through the interpreter | passes its pre-registered bounds against llama.cpp v0.6.0 in all 10 comparisons (five reference geometries, short and depth); 8K/32K prefill +10.1%/+9.1% and decode +2.7%/+3.6%; C1–C12 medians +1.6%, +0.4%, −1.2%, −1.1%, −8.4%, greedy rule 0 breaks; memory 1.096×; 131K in 150.5 s against 162.8 s; swap 12/12 exact; NVFP4 (ModelOpt) and EXL3 (4.0 bpw) import and pass their short gates against vLLM (on the bound file's floor of 1 hard mismatch, the prose rule gives 0) and ExLlamaV3, with 8K prefill −65.7% and −76.7% (EXL3 decode −20.1%) recorded as failures |
 | [Qwen3.5 Dense & MoE](#qwen35-dense-and-moe) (9B, 27B, 35B-A3B, Ornith-1.5-27B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, safetensors, MLX affine, and EXL3 | import-only (hybrid linear attention schedule `lllf`, 3D expert tensors) |
 | [Nemotron-H / 3.5](#nemotron-h-and-nemotron-35) (120B-A12B, 30B-A3B) | target | Spec & Importer Only (M3.5; reference comparison open) across GGUF, NVFP4, MLX 4-bit, and EXL3 | import-only (hybrid Mamba2 SSD + NoPE attention + squared-ReLU MoE) |
@@ -701,6 +701,13 @@ are in [tokenizer.md](tokenizer.md#chat-templates).
   - The default fast plan against llama.cpp: greedy equal except
     near-ties, perplexity within 0.5%
     ([dsv4-decode](experiments/dsv4-decode/README.md#results)).
+  - Since G1c the router's F32-accumulated product (`router_f32`) runs in
+    F32 instead of TF32. The fixed prompt's teacher-forced rows stay
+    within 2.0 of llama.cpp v0.6.0, with a changed argmax only where
+    llama.cpp's own margin is within its fused-to-unfused spread (1.93,
+    an accepted re-registration). The scored passage improves (2.7937 →
+    2.7894 nats). Prefill is 2.0–2.5% slower than with TF32 (follow-up G5)
+    ([G1c](experiments/m35-gpt-oss-120b/README.md#4b-g1-the-production-chunk-of-4096-and-cublass-tf32-2026-11-05)).
   - Paged, swapped and restored, bit-identical to the unswapped run, with
     decode graphs replayed across swaps
     ([swap](experiments/fast-swap/swap.md), [graphs](experiments/fast-swap/graphs.md)).
@@ -995,6 +1002,10 @@ primitive ([controls](experiments/qwen-device-masks/README.md)).
   ([publication proof](experiments/m35-source-fold/RESULTS.md)); complete index
   and tensor bytes are unchanged. Structural parameters and fold provenance
   come from the stored spec/manifest; kept GGUF bytes retain source provenance.
+- **F32 products (G1c):** the F32 routers, `ssm_alpha`/`ssm_beta` and
+  `hc_*_inject` products run in F32 instead of TF32 (MMF and cuBLAS). The
+  scored passage improves (2.8432 → 2.8213 nats), and prefill is 3.5–4.2%
+  slower (follow-up G5; [G1c](experiments/m35-gpt-oss-120b/README.md#4b-g1-the-production-chunk-of-4096-and-cublass-tf32-2026-11-05)).
 - **Context and slots:** at the approval's 262,144 context, a 230,000-ID
   prompt speculates to completion (11 of 12 drafts accepted), and 12 slots
   at C12 complete with output equal to plain or parted at near ties; a
@@ -1134,9 +1145,13 @@ primitive ([controls](experiments/qwen-device-masks/README.md)).
   since the speed slice (same BF16 numerics; image 41.77 dB PSNR, SSIM
   0.996, pixels `3b7770ca…`) also its pixels, repeatable run to run
   ([speed](experiments/qwen-image-native/README.md#speed)). On the
-  shared engine (M3.6) the pixel pin is `93356574…` (41.26 dB PSNR, SSIM
-  0.99419), the same from the v1 composition and its stored family
-  (frozen in `tests/unit/data/v1_frozen/qwen_image.json`).
+  shared engine (M3.6) the pixel pin was `93356574…` (41.26 dB PSNR, SSIM
+  0.99419). Since G1 computes F32 products in F32 instead of TF32 it is
+  `a050b87a…`, re-qualified at 37.12 dB PSNR, SSIM 0.98872 against
+  diffusers (floors 32 dB / 0.98; diffusers' own BF16 run is 38.77 dB,
+  0.99222 from its FP32-DiT control), the same from the v1 composition
+  and its stored family (frozen in `tests/unit/data/v1_frozen/qwen_image.json`;
+  [G1](experiments/m35-gpt-oss-120b/README.md#4b-g1-the-production-chunk-of-4096-and-cublass-tf32-2026-11-05)).
   Speed headline: full generation 0.64× diffusers' time, weights
   resident. Other sizes, step counts, prompts and seeds: not verified; the
   products' pinned algorithms are the GB10's at this prompt's shapes.
@@ -1323,6 +1338,10 @@ containers (`spec/mappings/qwen35.cc`, Spike 42,
 - **Architecture:** Gemma 4 (`spec/mappings/gemma4.*`): 26B-A4B mixture of
   experts and 31B dense, each pinned by its approval row (the M3 profiles and
   bindings, retired in slice 4b, are recorded in [gemma4.md](gemma4.md)).
+- **F32 router (G1c):** 26B-A4B's F32 `ffn_gate_inp` product runs in F32
+  instead of TF32. Its frozen pins and its assistant's were re-recorded on
+  its bounded 1,070-target scored control (9.9206 → 9.8496 nats); there is
+  no independent reference ([G1c](experiments/m35-gpt-oss-120b/README.md#4b-g1-the-production-chunk-of-4096-and-cublass-tf32-2026-11-05)).
 - **Checkpoints:** `unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48`
   `gemma-4-26B-A4B-it-UD-Q4_K_M.gguf`; `unsloth/gemma-4-31B-it-GGUF@c1ac76e9`
   `gemma-4-31B-it-UD-Q4_K_XL.gguf`. The dense transformers release
@@ -1559,7 +1578,7 @@ in the table below describe the historical implementations.
 | Tokenizer | the GGUF's Qwen2 BPE | `tokenizer.json` |
 | Decoding | greedy, plain; chat and literal completions and target likelihoods (`Llm`) | greedy, plain; chat and literal completions and target likelihoods (`Llm`) |
 | Context | the GGUF declares 8,192 | the config declares 32,768 |
-| Verified | bit-identical to the FP16 bridge (llama.cpp's GGML rebuilt with llmpalooza's SDK) on all four arms, resident and paged, evicted, restored and relocated ([P2](experiments/backend-proof-p2/README.md), [aggregate](experiments/backend-proof/README.md)); served through `rt::Server` (`dense_decoder_serving_gpu_test`: multi-row prompt scoring, greedy decode, idle state spill, zero-step restore, bit-identical state image and continuation) | every linear byte-equal to ExLlamaV3 `6b84a21b` at a forced plan; end to end within Tier C's bounds; paged and restored bit-identical ([P3](experiments/backend-proof-p3/README.md)); served through `rt::Server` (`dense_decoder_serving_gpu_test`: multi-row prompt scoring, greedy decode, idle state spill, zero-step restore, bit-identical state image and continuation) |
+| Verified | since G1c (F32 products in F32), against transformers' exact FP32 forward of the same GGUF: mean absolute ΔNLL 0.0085–0.0154 against the frozen FP16 bridge's 0.0087–0.0185 on the control and heldout rows, within the bridge's own fused/unfused spread ([G1c](experiments/m35-gpt-oss-120b/README.md#4b-g1-the-production-chunk-of-4096-and-cublass-tf32-2026-11-05)); before G1c bit-identical to the FP16 bridge (llama.cpp's GGML rebuilt with llmpalooza's SDK) on all four arms, resident and paged, evicted, restored and relocated ([P2](experiments/backend-proof-p2/README.md), [aggregate](experiments/backend-proof/README.md)); served through `rt::Server` (`dense_decoder_serving_gpu_test`: multi-row prompt scoring, greedy decode, idle state spill, zero-step restore, bit-identical state image and continuation) | every linear byte-equal to ExLlamaV3 `6b84a21b` at a forced plan; end to end within Tier C's bounds; paged and restored bit-identical ([P3](experiments/backend-proof-p3/README.md)); served through `rt::Server` (`dense_decoder_serving_gpu_test`: multi-row prompt scoring, greedy decode, idle state spill, zero-step restore, bit-identical state image and continuation) |
 | Known divergences | the GGUF's template differs from the base checkpoint's, and its context from the base's 32,768 | ExLlamaV3's autotuner is part of its numerical plan; the oracle runs a frozen tuning cache ([P0](experiments/backend-proof-p0/README.md)) |
 
 **Concurrent batching (U7e, 2026-10-30):** all three formats use the shared
@@ -1768,8 +1787,17 @@ policy recorded. No broad speed parity claim follows from the batching gain.
   streams the `analysis` channel as `reasoning_content`, `final` as content.
 - **Evidence ([report](experiments/m35-gpt-oss-120b/README.md)):** teacher-forced
   scores against llama.cpp v0.6.0 pass the bounds pre-registered from its
-  self-variance (final: depth mean |ΔNLL| 0.507 ≤ 0.563; round one's pass
-  was within native's chunk-size jitter of failing). An exact FP32 forward
+  self-variance. Since G1 (F32 router products, section 4b) the depth
+  phase at the production chunk of 4,096 scores mean |ΔNLL| 0.538 ≤ 0.563,
+  and at chunks 2,048, 512 and 128 it scores 0.477, 0.558 and 0.559. The
+  gate partly measures agreement: llama.cpp also runs TF32 on F32 products
+  and FP4 activations on Blackwell, and its chunk-to-chunk noise (about
+  0.08) is as large as the margin. The governing quality measure is an
+  exact forward on the GGUF's own weights (`--gguf`), and the GGUF fails
+  it at every chunk: mean 0.353–0.395 against the 0.250 bound, hard
+  932–1,079 against 1,068. llama.cpp also fails it (0.483). The failure
+  is recorded, not attributed. Slice G2 (activation precision) is
+  investigating it. An exact FP32 forward
   through transformers' own gpt-oss modules
   (`tools/reference/gpt_oss_forward.py`, TF32 off) is the same-weights
   reference: the safetensors artifact passes bounds from its own precision

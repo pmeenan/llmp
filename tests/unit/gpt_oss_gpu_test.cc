@@ -13,14 +13,19 @@
 //   executor (op.h's kAttention definition).
 // The harness is media_ops_gpu_test's.
 
+#include <cublas_v2.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <format>
 #include <limits>
 #include <memory>
 #include <random>
@@ -47,6 +52,7 @@
 #include "kernels/ggml/implementations.h"
 #include "kernels/ggml/launch.h"
 #include "kernels/ggml/lower.h"
+#include "kernels/ggml/plan_step.h"
 #include "kernels/ggml/tensors.h"
 #include "kernels/reference/exec.h"
 #include "planner/plan.h"
@@ -63,7 +69,7 @@ namespace pl = llmp::planner;
 namespace go = llmp::test_gpt_oss;
 using providers::FenceState;
 
-constexpr std::uint64_t kPoolBytes = 64ULL << 20;
+constexpr std::uint64_t kPoolBytes = 512ULL << 20;
 constexpr std::uint64_t kCublasBytes = 32ULL << 20;
 
 struct Bindings {
@@ -79,6 +85,7 @@ class Gpu {
   }
   providers::DeviceExecution& execution() { return *execution_; }
   kg::LaunchContext& launch() { return *launch_; }
+  kg::CublasHandle& cublas() { return *cublas_; }
   const ex::Registry& registry() const { return *registry_; }
   void Finish() {
     const auto fence = execution_->Record(stream_).value();
@@ -146,6 +153,7 @@ std::vector<float> Read(const ggml_tensor* t) {
 // the output's values.
 struct Ran {
   std::set<std::string> implementations;
+  std::set<std::string> launched;  // the lowered steps' concrete members
   std::vector<float> values;
 };
 std::expected<Ran, std::string> RunOnGpu(const ir::Graph& graph, const Bindings& bind,
@@ -189,6 +197,8 @@ std::expected<Ran, std::string> RunOnGpu(const ir::Graph& graph, const Bindings&
   addresses.activation_bytes = bytes;
   auto lowered = kg::LowerStep({*plan, io, addresses}, gpu.registry(), choices);
   if (!lowered) return std::unexpected("lower: " + lowered.error().detail);
+  for (const auto& step : lowered->plan.steps)
+    ran.launched.insert(std::string(step.implementation));
   for (const kn::InputSlot& slot : lowered->inputs) {
     const auto staged_bytes = exec->Bytes(slot.tensor);
     if (staged_bytes.size() != slot.bytes) return std::unexpected("an input slot's size differs");
@@ -340,6 +350,318 @@ TEST(GptOssAttentionGpuTest, SinksMatchTheReferenceOnTheDeviceAndDecomposed) {
         EXPECT_LE(go::WorstGap(flat->values, want), kAttentionBound);
       }
     }
+  }
+}
+
+// gpt-oss's attention at production prefill widths (G1, 2026-11-05): one
+// 1,024- or 4,096-row step from position 0 over its own cells (a sliding
+// layer's ring of window + chunk cells, a full layer's chunk), as planned
+// (the vector kernel) and pinned to the tensor-core kernel (vector_rows 8,
+// which served prefill takes), against a direct double evaluation of op.h's
+// kAttention on sampled rows (the reference executor would score every
+// masked cell). Queries at scale 1 and 4: the sharper softmax at scale 4
+// magnifies the kernels' F16 operands.
+//
+// The bound (G1b, written before the run that restored scale 4): the
+// 64-row case's 2e-3, or twice the gap that F16 operands alone open in the
+// same direct evaluation, whichever is larger. The tensor-core kernel
+// (fattn-mma) multiplies F16 tiles: Q, and the softmax weights P before
+// P·V, are rounded to F16. That rounding is its precision contract with
+// F16 K/V, upstream's as well, so the double evaluation with Q and P
+// rounded to F16 measures how far the truth itself moves at that
+// precision. The vector kernel keeps Q in F32 on NVIDIA and is held to
+// the same rule, as is the tensor-core kernel at scale 1.
+//
+// The tensor-core kernel at scale 4 against its declared numerics (G1b,
+// orchestrator's ruling 2026-11-05): mma_common accumulates P·V in F16
+// although the node asks for Accumulate::kF32 (the pinned GGML's
+// fattn-mma-f16.cuh, mma_tile_sizes on Turing-class MMA: T_C_VKQ is
+// tile<16, 8, half2>). Against the exact truth it misses the rule above
+// there (job g1b-j1b: worst 7.4e-3 at 1,024 rows and 1.1e-2 at 4,096,
+// full attention; the BF16 artifact still passes its model-level truth
+// gate, 0.162 against 0.249). Those cases are held to the 2e-3 bound
+// against the same double evaluation with the kernel's declared
+// arithmetic: Q and P in F16, the row sum in F32, and the P·V accumulator
+// rounded to F16 after each 16-cell MMA step and rescaled in F16 at each
+// 64-cell KV tile's new running maximum (offset by FATTN_KQ_MAX_OFFSET).
+// So a real bug still fails. Slice G4 owns the precision itself (F32 VKQ
+// accumulators, measured for speed and for quality at long context).
+TEST(GptOssAttentionGpuTest, WideChunksMatchADirectEvaluation) {
+  constexpr std::uint64_t kHead = 64;
+  constexpr std::uint64_t kHeads = 64;
+  constexpr std::uint64_t kKvHeads = 8;
+  // Written before the first run: the 64-row case's bound.
+  constexpr double kAttentionBound = 2e-3;
+  for (const std::uint64_t rows : {1024ULL, 4096ULL}) {
+    for (const std::uint32_t window : {128U, 0U}) {
+      for (const float query_scale : {1.0F, 4.0F}) {
+        SCOPED_TRACE(std::to_string(rows) + " rows, window " + std::to_string(window) +
+                     ", query scale " + std::to_string(query_scale));
+        const std::uint64_t cells = window != 0 ? ((rows + window + 255) / 256) * 256 : rows;
+        std::mt19937 random(5);  // NOLINT(bugprone-random-generator-seed): reproducible
+        std::normal_distribution<float> normal(0.0F, 1.0F);
+        const auto values = [&](std::size_t count, float scale) {
+          std::vector<float> out(count);
+          for (float& v : out) v = normal(random) * scale;
+          return out;
+        };
+        // F16 K/V as staged: the evaluation reads the rounded values.
+        const auto half = [](std::vector<float> v) {
+          for (float& x : v) x = __half2float(__float2half(x));
+          return v;
+        };
+        const std::vector<float> qv = values(kHead * rows * kHeads, query_scale);
+        const std::vector<float> qh = half(qv);
+        const std::vector<float> kv = half(values(kHead * cells * kKvHeads, 1.0F));
+        const std::vector<float> vv = half(values(kHead * cells * kKvHeads, 1.0F));
+        const std::vector<float> sv = values(kHeads, 2.0F);
+        std::vector<float> mask(cells * rows, -std::numeric_limits<float>::infinity());
+        for (std::uint64_t r = 0; r < rows; ++r)
+          for (std::uint64_t c = 0; c <= r; ++c)
+            if (window == 0 || r - c < window) mask[(r * cells) + c] = 0.0F;
+        ir::Builder b;
+        b.SetOwner(0);
+        const auto q =
+            b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kHead, rows, kHeads})), "q");
+        const auto k =
+            b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kHead, cells, kKvHeads})), "k");
+        const auto v =
+            b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({kHead, cells, kKvHeads})), "v");
+        const auto m =
+            b.Input(ir::Dense(format::Encoding::kF16, ir::ShapeOf({cells, rows})), "mask");
+        const auto sinks =
+            b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kHeads})), "sinks");
+        b.Output(b.Attention(q, k, v, m, sinks,
+                             {.scale = 0.125F,
+                              .window = window,
+                              .sinks = true,
+                              .accumulate = ir::Accumulate::kF32}));
+        auto graph = std::move(b).Finish();
+        ASSERT_TRUE(graph) << graph.error().detail;
+        Bindings bind;
+        bind.values.emplace_back(q, qv);
+        bind.values.emplace_back(k, kv);
+        bind.values.emplace_back(v, vv);
+        bind.values.emplace_back(m, mask);
+        bind.values.emplace_back(sinks, sv);
+        for (const std::uint32_t vector_rows : {0U, 8U}) {
+          SCOPED_TRACE("vector_rows " + std::to_string(vector_rows));
+          pl::Policy policy;
+          policy.vector_rows = vector_rows;
+          const auto planned = RunOnGpu(*graph, bind, policy);
+          ASSERT_TRUE(planned) << planned.error();
+          std::string ran;
+          for (const auto& name : planned->implementations) ran += " " + name;
+          EXPECT_TRUE(planned->implementations.contains(
+              vector_rows == 0 ? "ggml.flash_attn_ext.vec" : "ggml.flash_attn_ext.mma_common"))
+              << "ran" << ran;
+          ASSERT_EQ(planned->values.size(), kHead * kHeads * rows) << ran;
+          // The tensor-core kernel at scale 4: its declared arithmetic.
+          const bool declared = vector_rows == 8 && query_scale == 4.0F;
+          double worst = 0.0, f16_gap = 0.0, exact_worst = 0.0;
+          std::uint64_t worst_row = 0;
+          std::vector<double> scores(cells), scores16(cells);
+          // Every row of one 8-row tile in each 96, and the last row.
+          for (std::uint64_t r = 0; r < rows; r = (r + 1 == rows || r % 8 != 7) ? r + 1 : r + 89) {
+            for (std::uint64_t h = 0; h < kHeads; ++h) {
+              const std::uint64_t kvh = h / (kHeads / kKvHeads);
+              double top = sv[h], top16 = sv[h];
+              for (std::uint64_t c = 0; c < cells; ++c) {
+                scores[c] = scores16[c] = -INFINITY;
+                if (!std::isfinite(mask[(r * cells) + c])) continue;
+                double dot = 0.0, dot16 = 0.0;
+                for (std::uint64_t d = 0; d < kHead; ++d) {
+                  const double key = kv[((kvh * cells + c) * kHead) + d];
+                  dot += static_cast<double>(qv[((h * rows + r) * kHead) + d]) * key;
+                  dot16 += static_cast<double>(qh[((h * rows + r) * kHead) + d]) * key;
+                }
+                scores[c] = dot * 0.125;
+                scores16[c] = dot16 * 0.125;
+                top = std::max(top, scores[c]);
+                top16 = std::max(top16, scores16[c]);
+              }
+              double sum = std::exp(sv[h] - top), sum16 = std::exp(sv[h] - top16);
+              std::array<double, kHead> acc{}, acc16{};
+              for (std::uint64_t c = 0; c < cells; ++c) {
+                if (!std::isfinite(scores[c])) continue;
+                const double p = std::exp(scores[c] - top);
+                const double p16 = std::exp(scores16[c] - top16);
+                const double p16_rounded = __half2float(__float2half(static_cast<float>(p16)));
+                sum += p;
+                sum16 += p16;
+                for (std::uint64_t d = 0; d < kHead; ++d) {
+                  acc[d] += p * vv[((kvh * cells + c) * kHead) + d];
+                  acc16[d] += p16_rounded * vv[((kvh * cells + c) * kHead) + d];
+                }
+              }
+              std::array<double, kHead> want{};
+              for (std::uint64_t d = 0; d < kHead; ++d) want[d] = acc[d] / sum;
+              if (declared) {
+                constexpr double kMaxOffset = 3.0 * 0.6931;  // fattn-common.cuh
+                constexpr std::uint64_t kTile = 64, kStep = 16;
+                const auto f16 = [](double x) {
+                  return static_cast<double>(__half2float(__float2half(static_cast<float>(x))));
+                };
+                std::array<double, kHead> vkq{};
+                double running = -INFINITY, rowsum = 0.0;
+                for (std::uint64_t t = 0; t < cells; t += kTile) {
+                  const std::uint64_t end = std::min(cells, t + kTile);
+                  double next = running;
+                  for (std::uint64_t c = t; c < end; ++c)
+                    if (std::isfinite(scores16[c])) next = std::max(next, scores16[c] + kMaxOffset);
+                  if (!std::isfinite(next)) continue;
+                  if (std::isfinite(running)) {
+                    const double rescale = std::exp(running - next);
+                    rowsum *= rescale;
+                    for (double& x : vkq) x = f16(x * f16(rescale));
+                  }
+                  running = next;
+                  for (std::uint64_t c0 = t; c0 < end; c0 += kStep) {
+                    std::array<double, kHead> step{};
+                    for (std::uint64_t c = c0; c < std::min(end, c0 + kStep); ++c) {
+                      if (!std::isfinite(scores16[c])) continue;
+                      const double pc = std::exp(scores16[c] - running);
+                      rowsum += pc;
+                      const double ph = f16(pc);
+                      for (std::uint64_t d = 0; d < kHead; ++d)
+                        step[d] += ph * vv[((kvh * cells + c) * kHead) + d];
+                    }
+                    for (std::uint64_t d = 0; d < kHead; ++d) vkq[d] = f16(vkq[d] + step[d]);
+                  }
+                }
+                const double total = rowsum + std::exp(sv[h] - running);
+                for (std::uint64_t d = 0; d < kHead; ++d) want[d] = vkq[d] / total;
+              }
+              for (std::uint64_t d = 0; d < kHead; ++d) {
+                const double got = planned->values[((r * kHeads + h) * kHead) + d];
+                exact_worst = std::max(exact_worst, std::fabs(got - (acc[d] / sum)));
+                const double gap = std::fabs(got - want[d]);
+                f16_gap = std::max(f16_gap, std::fabs((acc16[d] / sum16) - (acc[d] / sum)));
+                if (!(gap <= worst)) {
+                  worst = std::isnan(gap) ? INFINITY : gap;
+                  worst_row = r;
+                }
+              }
+            }
+          }
+          const double bound = declared ? kAttentionBound : std::max(kAttentionBound, 2 * f16_gap);
+          const std::string summary =
+              std::format("worst {:.3g} exact_worst {:.3g} f16_gap {:.3g} bound {:.3g}{}", worst,
+                          exact_worst, f16_gap, bound, declared ? " (declared numerics)" : "");
+          ::testing::Test::RecordProperty(
+              std::format("r{}_w{}_s{}_v{}", rows, window, query_scale, vector_rows), summary);
+          std::printf("wide attention: %s: %s\n",
+                      std::format("{} rows, window {}, query scale {}, vector_rows {}", rows,
+                                  window, query_scale, vector_rows)
+                          .c_str(),
+                      summary.c_str());
+          EXPECT_LE(worst, bound) << "worst row " << worst_row << ", F16 gap " << f16_gap << ", ran"
+                                  << ran;
+        }
+      }
+    }
+  }
+}
+
+// gpt-oss's router (G1, 2026-11-05): its F32 weights (2,880 x 128, the
+// GGUF's ffn_gate_inp) times F32 rows, against a double evaluation, at
+// batched-decode widths (4, 12 and 16 columns, which upstream sends to MMF's
+// TF32 MMA) and at the 4,096-row prefill chunk (cuBLAS Sgemm). Each width
+// must launch cuBLAS, not MMF (ops.cu SelectMulMat), on the handle's default
+// math (cublas.cc), and meet the bound. The control: the same operands in a
+// direct cublasSgemm on the handle switched to upstream's TF32 math (a
+// test-only switch) must miss the bound at 4,096 columns. TF32 rounds both operands to 10-bit
+// mantissas (Sgemm at this shape, measured in G1's g1-gpu4: worst
+// 0.06-0.08, mean 0.013 absolute at every width from 8 to 4,096 columns,
+// against 1e-4 in F32).
+TEST(GptOssRouterGpuTest, WideF32ProductRunsInF32) {
+  constexpr std::uint64_t kWidth = 2880;
+  constexpr std::uint64_t kExperts = 128;
+  // Written before the first run: F32 accumulation over 2,880 unit-variance
+  // terms (sums near 54) is good to a few 1e-5; TF32's rounding is about
+  // 2^-11 of each term.
+  constexpr double kRouterBound = 1e-3;
+  auto& gpu = Gpu::Instance();
+  const cublasHandle_t native = gpu.cublas().native();
+  const auto math = [native] {
+    cublasMath_t mode = CUBLAS_DEFAULT_MATH;
+    EXPECT_EQ(cublasGetMathMode(native, &mode), CUBLAS_STATUS_SUCCESS);
+    return mode;
+  };
+  ASSERT_EQ(math(), CUBLAS_DEFAULT_MATH) << "the shared handle computes F32 products in F32";
+  for (const std::uint64_t rows : {4ULL, 12ULL, 16ULL, 4096ULL}) {
+    SCOPED_TRACE(std::to_string(rows) + " columns");
+    std::mt19937 random(13);  // NOLINT(bugprone-random-generator-seed): reproducible
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::vector<float> wv(kWidth * kExperts), xv(kWidth * rows);
+    for (float& v : wv) v = normal(random);
+    for (float& v : xv) v = normal(random);
+    ir::Builder b;
+    b.SetOwner(0);
+    const auto w = b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kWidth, kExperts})), "w");
+    const auto x = b.Input(ir::Dense(format::Encoding::kF32, ir::ShapeOf({kWidth, rows})), "x");
+    b.Output(b.MatMul(w, x));
+    auto graph = std::move(b).Finish();
+    ASSERT_TRUE(graph) << graph.error().detail;
+    Bindings bind;
+    bind.values.emplace_back(w, wv);
+    bind.values.emplace_back(x, xv);
+    const auto worst = [&](const std::vector<float>& got) {
+      double out = 0.0;
+      for (std::uint64_t r = 0; r < rows; ++r) {
+        for (std::uint64_t e = 0; e < kExperts; ++e) {
+          double want = 0.0;
+          for (std::uint64_t k = 0; k < kWidth; ++k)
+            want += static_cast<double>(wv[(e * kWidth) + k]) * xv[(r * kWidth) + k];
+          const double gap = std::fabs(got[(r * kExperts) + e] - want);
+          out = std::isnan(gap) ? INFINITY : std::max(out, gap);
+        }
+      }
+      return out;
+    };
+    const auto ran = RunOnGpu(*graph, bind);
+    ASSERT_TRUE(ran) << ran.error();
+    std::string names;
+    for (const auto& name : ran->launched) names += " " + name;
+    EXPECT_TRUE(ran->launched.contains(std::string(kg::kMulMatCublas))) << "launched" << names;
+    EXPECT_FALSE(ran->launched.contains(std::string(kg::kMulMatTensorCore))) << "launched" << names;
+    ASSERT_EQ(ran->values.size(), kExperts * rows);
+    EXPECT_LE(worst(ran->values), kRouterBound) << "launched" << names;
+    if (rows != 4096) continue;
+
+    // The control: a direct Sgemm (the launcher's call: weights transposed)
+    // on the handle switched to TF32 math, on the handle's stream.
+    float* dw = nullptr;
+    float* dx = nullptr;
+    float* dy = nullptr;
+    ASSERT_EQ(cudaMalloc(&dw, wv.size() * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dx, xv.size() * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dy, kExperts * rows * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(dw, wv.data(), wv.size() * sizeof(float), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(dx, xv.data(), xv.size() * sizeof(float), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    const float alpha = 1.0F;
+    const float beta = 0.0F;
+    ASSERT_EQ(cublasSetMathMode(native, CUBLAS_TF32_TENSOR_OP_MATH), CUBLAS_STATUS_SUCCESS);
+    const cublasStatus_t control =
+        cublasSgemm(native, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(kExperts),
+                    static_cast<int>(rows), static_cast<int>(kWidth), &alpha, dw,
+                    static_cast<int>(kWidth), dx, static_cast<int>(kWidth), &beta, dy,
+                    static_cast<int>(kExperts));
+    ASSERT_EQ(cublasSetMathMode(native, CUBLAS_DEFAULT_MATH), CUBLAS_STATUS_SUCCESS);
+    ASSERT_EQ(control, CUBLAS_STATUS_SUCCESS);
+    const auto stream = static_cast<cudaStream_t>(gpu.cublas().native_stream().handle);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    std::vector<float> tf32(kExperts * rows);
+    ASSERT_EQ(cudaMemcpy(tf32.data(), dy, tf32.size() * sizeof(float), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    (void)cudaFree(dw);
+    (void)cudaFree(dx);
+    (void)cudaFree(dy);
+    const double tf32_worst = worst(tf32);
+    ::testing::Test::RecordProperty("tf32_worst_4096", std::to_string(tf32_worst));
+    EXPECT_GT(tf32_worst, kRouterBound) << "the bound does not tell TF32 from F32";
   }
 }
 

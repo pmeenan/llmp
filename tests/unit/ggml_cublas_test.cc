@@ -4,7 +4,8 @@
 // GGML's cuBLAS matrix multiplication under llmpalooza's launch context, on
 // llmpalooza's cuBLAS handle, on a GB10 (label `gpu`; docs/backend-proof.md,
 // P1):
-// - the handle carries upstream's state (TF32 math, the provider's stream)
+// - the handle carries upstream's state but default math (F32 products in
+//   F32, as the graph declares, not TF32; G1) and the provider's stream,
 //   and GGML finds it instead of creating its own;
 // - each cuBLAS entry point the Qwen2 shapes use (GemmEx, strided and
 //   pointer-array batched) gives identical results in cudaMalloc memory,
@@ -274,7 +275,7 @@ TEST_F(GgmlCublasTest, TheHandleCarriesUpstreamsStateAndGgmlFindsIt) {
   ASSERT_NE(handle, nullptr);
   cublasMath_t math = CUBLAS_DEFAULT_MATH;
   ASSERT_EQ(cublasGetMathMode(handle->native(), &math), CUBLAS_STATUS_SUCCESS);
-  EXPECT_EQ(math, CUBLAS_TF32_TENSOR_OP_MATH);
+  EXPECT_EQ(math, CUBLAS_DEFAULT_MATH);
   cudaStream_t stream = nullptr;
   ASSERT_EQ(cublasGetStream(handle->native(), &stream), CUBLAS_STATUS_SUCCESS);
   EXPECT_EQ(static_cast<void*>(stream), handle->native_stream().handle);
@@ -372,11 +373,11 @@ TEST_F(GgmlCublasTest, DestructionRestoresTheCallersContext) {
 // One cuBLAS product of each kind the Qwen2 plans use, in one memory.
 struct Products {
   std::vector<float> linear;   // a projection, 32 rows: GemmEx, F16
-  std::vector<float> kq;       // K·Q over grouped heads: batched pointers, F32 (TF32)
+  std::vector<float> kq;       // K·Q over grouped heads: batched pointers, F32
   std::vector<float> kqv;      // V·softmax: batched pointers, F16
   std::vector<float> strided;  // two heads without grouping: strided batched, F16
   std::vector<float> packed;   // K·Q with K gathered from a wider cache: packed conversion
-  std::vector<float> single;   // one F32 matrix: Sgemm (TF32)
+  std::vector<float> single;   // one F32 matrix: Sgemm (F32)
   std::vector<float> bf16;     // BF16 weights: GemmEx, BF16 inputs, F32 output
   std::vector<float> samples;  // grouping within each of two samples: batched pointers
   std::vector<float> loose;    // weights 4-byte aligned: GemmEx on other kernels
@@ -729,7 +730,7 @@ TEST_F(GgmlCublasMemoryTest, HostAndDeviceVmmMatchCudaMallocBitForBit) {
       loose[static_cast<std::size_t>((t * 128) + o)] = sum;
     }
   }
-  // F16 accumulation (COMPUTE_16F) for the F16 products; TF32 for the F32
+  // F16 accumulation (COMPUTE_16F) for the F16 products; F32 for the F32
   // ones. These catch a misplaced operand, head or stride, which is off by
   // O(1).
   EXPECT_LT(Worst(control.linear, linear), 5e-2);

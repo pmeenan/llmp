@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "G1 GGUF-weights gate against the exact FP32 forward (tools/reference/gpt_oss_forward.py --gguf), phase depth, by prereg-g1-ggufw.json's rule from the forward's own bf16 and q8 variants against its fp32 variant, written before native is scored under it: bf16 hard 356, mean |dNLL| 0.19944, PPL +7.0420%; q8 hard 195, mean |dNLL| 0.13793, PPL +1.2067%",
+ "bounds": {
+  "expected_targets": 9215,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 1068,
+  "max_abs_ppl_delta_pct": 14.0841,
+  "max_mean_abs_nll_diff": 0.25
+ }
+}

@@ -1023,12 +1023,18 @@ constexpr std::array<std::array<TopLogit, 2>, 8> kReference{{
     {{{7001, 26.7954F}, {17960, 19.7746F}}},
     {{{42, 26.2153F}, {563, 23.1771F}}},
 }};
-// The M3 comparison's bounds, kept for the reference: at most 2.0 at each
-// watched logit, with the 0.5 margin rule for a changed argmax. Applying
-// these bounds after consuming a different free-generated token would
-// compare different conditional distributions.
+// The bounds: at most 2.0 at each watched logit (the M3 comparison's), and a
+// changed argmax only to the reference's runner-up where the reference's
+// margin is at most 1.93: llama.cpp's own fused-to-unfused spread on these
+// 16 logits (1.9295), below which the reference does not resolve the order
+// (re-gated on quality, AGENTS.md rule 11; accepted re-registration,
+// orchestrator 2026-11-06,
+// docs/experiments/m35-gpt-oss-120b/prereg-g1c-dsv4-neartie.json; the M3
+// rule was 0.5, an agreement margin). Applying these bounds after consuming
+// a different free-generated token would compare different conditional
+// distributions.
 constexpr float kReferenceBound = 2.0F;
-constexpr float kNearTie = 0.5F;
+constexpr float kNearTie = 1.93F;
 
 TEST_F(Dsv4EngineTarget, FixedPromptHeadAndGreedyTokensMatchTheReferences) {
   const auto started = Start({}, 1);
