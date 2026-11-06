@@ -198,6 +198,12 @@ class Family:
     min_blocks: int = 3
     max_blocks: int = 6
     score_chars: int = 4000
+    # Prompt tokens a request may reuse: the chat template's own leading system
+    # segment, which the harness never writes but the runtime keeps as a shared
+    # prefix (docs/retention-policy.md, "Shared-prefix boundaries"). Llama 3.2's
+    # template opens every conversation with its date block (26 tokens); any
+    # reuse past it would be another request's content.
+    template_prefix_tokens: int = 0
 
 
 # The v1 imports of every family (the `artifacts` store, D-118), by
@@ -297,7 +303,7 @@ FAMILIES = {f.name: f for f in (
     # defaults until a same-binary spread sets them. Other quantizations of the same
     # model (Llama Q4_K_M, the Qwen2.5 EXL3 imports) run with --config-template.
     Family("llama32", "llm", "llama32", V1_STORE, _dense("llama32", LLAMA32_Q8_V1),
-           prompt_chars=26000, cells=(1, 4)),
+           prompt_chars=26000, cells=(1, 4), template_prefix_tokens=26),
     Family("qwen25", "llm", "qwen25", V1_STORE, _dense("qwen25", QWEN25_FP16_V1),
            prompt_chars=26000, cells=(1, 4)),
     Family("image", "image", "image", V1_STORE,
@@ -817,8 +823,9 @@ def run_cell(port: int, family: Family, corpus: str, first: int, width: int) -> 
         u = r["usage"]
         if u.get("completion_tokens") != family.max_tokens:
             problems.append(f"{u.get('completion_tokens')} tokens, not {family.max_tokens}")
-        if (u.get("prompt_tokens_details") or {}).get("cached_tokens"):
-            problems.append(f"{u['prompt_tokens_details']['cached_tokens']} cached prompt tokens")
+        cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+        if cached > family.template_prefix_tokens:
+            problems.append(f"{cached} cached prompt tokens")
     if not any(r["error"] for r in results):
         cell["metrics"] = cell_metrics(results)
         cell["prompt_tokens"] = [r["usage"]["prompt_tokens"] for r in results]
@@ -1178,8 +1185,10 @@ def judge(values: list[float], margin: float, min_blocks: int, max_blocks: int,
 
 
 def run_spec(spec: dict) -> dict:
+    # template_prefix_tokens is a tolerance applied when a run records its
+    # problems, not a workload constant: runs are compared without it.
     return {k: v for k, v in json.loads(json.dumps(spec)).items()
-            if k not in ("min_blocks", "max_blocks", "cells")}
+            if k not in ("min_blocks", "max_blocks", "cells", "template_prefix_tokens")}
 
 
 def workload_identity(record: dict) -> dict:

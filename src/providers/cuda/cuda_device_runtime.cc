@@ -142,6 +142,8 @@ std::expected<DeviceFacts, DeviceStatus> QueryDeviceFacts(int ordinal) {
   DeviceFacts facts;
   facts.architecture = static_cast<std::uint32_t>((100 * major) + (10 * minor));
   facts.multiprocessors = properties.multiProcessorCount;
+  facts.l2_cache_bytes =
+      properties.l2CacheSize > 0 ? static_cast<std::uint64_t>(properties.l2CacheSize) : 0;
   facts.unified = properties.integrated != 0;
   std::copy_n(properties.name, facts.name.size(), facts.name.begin());
   facts.name.back() = '\0';

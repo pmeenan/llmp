@@ -27,7 +27,9 @@
 
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <span>
+#include <string_view>
 
 #include "ggml.h"
 #include "kernels/ggml/launch.h"
@@ -64,6 +66,50 @@ std::expected<void, KernelFailure> MulMatVecQ(LaunchContext& launch, ggml_tensor
 std::expected<std::uint64_t, KernelFailure> PlanMmvqPrepared(const LaunchContext& launch,
                                                              const ggml_tensor* node);
 std::expected<void, KernelFailure> MulMatQ(LaunchContext& launch, ggml_tensor* node);
+// The MMQ stream-k launch's column group (third_party/patches/ggml/0014).
+// Dense products whose activation sweep outgrows half the device's L2 take
+// column groups of a third of its SM count in tiles (prereg-k1c.json in
+// docs/experiments/m35-k1-mmq-width); ConfigureMmqDevice records that L2
+// (providers::DeviceFacts) once per device, before the first launch there
+// (LaunchContext's constructor). A device it never ran for keeps upstream's
+// order.
+void ConfigureMmqDevice(int device);
+// The group the launcher takes for a dense product of `column_tiles` dst
+// column tiles of `tile_columns` columns each over `inner` (K) values on
+// `device`, with Q8_1 activations (every type but Blackwell's native FP4
+// path), the override below included: column_tiles or more is upstream's
+// order.
+int MmqDenseColumnGroup(int device, int column_tiles, int tile_columns, std::int64_t inner);
+// The patch's rule itself (mmq_llmp_column_group_rule), a pure function of
+// the device's L2 bytes and SM count, the product and its activation
+// format's bytes per 128 values (144 for Q8_1, 72 for FP4), dense or not,
+// and an override (0 none, -1 upstream's order, N > 0 groups of N).
+int MmqColumnGroupRule(std::int64_t l2_bytes, int multiprocessors, int column_tiles,
+                       int tile_columns, std::int64_t inner, std::int64_t src1_bytes_per_128,
+                       bool dense, int override_group);
+// Q8_1 activations' bytes per 128 values (block_q8_1_mmq), the format of
+// every MMQ launch but Blackwell's native FP4 path.
+inline constexpr std::int64_t kMmqQ81BytesPer128 = 144;
+// LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP, a matched A/B switch for one binary, not
+// configuration: 0 forces upstream's order on every stream-k launch, N in
+// 1..kMaxMmqColumnGroup forces groups of N tiles (expert and batched
+// launches too). ParseMmqColumnGroup gives the override it sets (-1 for 0,
+// else N), nullopt for anything else. ApplyMmqDiagnosticEnvironment reads
+// it once per process (LaunchContext's constructor) and aborts on a value
+// that does not parse, so a mistyped arm never runs the default order.
+// The override is a process-global plain value read on the launching
+// thread, set before the first launch; it reaches only launches made
+// through a LaunchContext's process (a direct GGML launch in a process
+// without one never reads the environment). Set/MmqColumnGroupOverride are
+// for tests and benchmarks: 0 the launcher's choice, -1 upstream's order,
+// N > 0 groups of N.
+// runtime/commands.cc's ApplyServiceDiagnosticEnvironment checks the same
+// bound as a literal (the runtime's CPU build cannot include this header).
+inline constexpr int kMaxMmqColumnGroup = 65535;
+std::optional<int> ParseMmqColumnGroup(std::string_view text);
+void ApplyMmqDiagnosticEnvironment();
+void SetMmqColumnGroupOverride(int group);
+int MmqColumnGroupOverride();
 
 // Upstream's fused quantized gate/up product (ggml-cuda.cu:3950-3975,
 // ggml_cuda_should_fuse_mul_mat_vec_q at 1794-1820): one

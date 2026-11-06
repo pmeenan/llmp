@@ -2191,3 +2191,85 @@ spark-b; on the final tree (main `a97baea8` merged) every model's hist
 transcripts are byte-identical to the measured ones under the new default.
 `Gemma4ServingGpu`'s plain controls pin `history_rows = 0` (they count one
 token a wave); `HistoryRowsGemmaGpu` covers the mode.
+
+## K1: MMQ stream-k tiles in column groups for wide prefill (2026-11-05)
+
+[Report](experiments/m35-k1-mmq-width/README.md). The first rule (groups
+of 8) ran under `prereg-k1.json`. The adopted, derived rule runs under
+`prereg-k1c.json`, which every `k1d-*` job hashed into its log first,
+together with the runtime.
+
+- **Root cause.** GGML's stream-k MMQ visits output tiles with the column
+  tile fastest under each row tile. Once one row tile's sweep of the Q8_1
+  activations outgrows L2, every activation tile is read from DRAM again
+  for each row tile. The pinned llama-bench shows the same slope.
+- **Fix.** Patch 0014 decodes the tile index in column groups, for dense
+  products only. The decode is a bijection, shared with the fixup. A
+  product groups once its sweep exceeds half the device's L2, in groups of
+  a third of the SM count in tiles (16 on a GB10). So up to 2,048 rows on
+  a GB10 the order is upstream's exactly.
+- **Derivation (review S3).** On Q6_K ffn_down (K = 17,408), a fixed 8 lost
+  to upstream's order at 1,536–4,096 rows, and a group sized as a share of
+  L2 at 1,024–4,096, by up to 10%. No sweep threshold separates that case
+  from the K = 5,120 wins at 4,096 rows. Groups of 12–17 tiles were flat
+  across shapes (`k1c-micro1`).
+- **Results (final binary `ae98d3d5`).**
+  - Microbenchmark `k1d-micro`: ten dense Q4_K / Q6_K / Q8_0 shapes, worst
+    cell 1.022, an A/A cell (registered band 1.042). The ten-shape mean is
+    0.885 at 4,096 rows and 0.693 at 8,192.
+  - Qwen3.8-27B and Muse prefill at 4,096-row chunks runs 8.7% and 9.8%
+    faster (917 → 997 and 924 → 1,015 tok/s); 2,048-row chunks are
+    unchanged.
+  - 8,192-row joined steps take 0.75 of the time.
+  - gpt-oss is neutral (first rule).
+- **Quality.** The F1 and F3 Q-gates pass at chunk 4,096 on the final
+  binary. All seven `DecisionServingGpu` tests pass on `spark`.
+  gpt-oss's chunk-4,096 depth failure predates K1 and is G1's.
+- **Cap.** J1c's 2,048-row joined cap stays. With K1, caps of 4,096 and
+  unbounded take 0.999–1.040 of its wave time, not faster (registered:
+  0.97).
+- **Speed gate (final binary, fresh blocks).** DeepSeek and Llama 3.2 1B
+  pass tier 1, every two-block mean ≤ 0.
+  - Qwen3.8 Flash Next GGUF is **NOT PASSED** after the maximum six blocks,
+    on C4 decode alone: +0.77%, upper +1.59%. Its prefill gains 0.3–3.8%,
+    and every other metric passes.
+  - In the decode window, both arms launch identical kernels: 4-row steps
+    take MMVQ on a GB10 (`SelectMulMatQ`), which the patch does not touch.
+  - A Qwen GGUF A/A (`k1d-qaa`, two blocks, both arms at upstream's order)
+    measured C4 decode +0.86% (upper +0.87%), so the A/B's +0.77% lies
+    within the same-binary spread. Llama's A/A showed +2.91%.
+  - NOT PASSED under the registered rule; accepted as an exception by the
+    orchestrator (2026-11-06): C4 decode runs MMVQ in both arms, and the
+    miss lies within the same-binary A/A spread.
+  - S4: the two unhashed blocks of the first gate no longer count.
+- **Formats (review SF3).** Measured: Q4_K, Q6_K and Q8_0 weights with
+  Q8_1 activations. Grouped without their own measurement: the other MMQ
+  types (Q4_0/Q4_1, Q5_0/Q5_1, Q2_K/Q3_K/Q5_K, IQ*, MXFP4, NVFP4). The
+  sweep test counts the launch's activation bytes, so Blackwell's native
+  FP4 activations group at twice the width of Q8_1 ones.
+- **Harness.** `speed_gate.py` allows a family's own chat-template prefix
+  (Llama 3.2: 26 tokens) to be reused.
+- **Checks:**
+  - `spark-b`, `ae98d3d5`, job `k1d-tests`:
+    - GGML gpu 184/184;
+    - targeted CPU 305/305, the S1 parse test and ServiceDiagnostics
+      included;
+    - `tools/tests/test_speed_gate.py`: 72 OK.
+  - `spark-b`, `04bd7b19` (round-2 review fixes: the rule as a pure
+    function sized by the activation format, the L2-plumbing and boundary
+    tests), job `k1d-r2`: GGML gpu 185/185 with the new rule test, targeted
+    CPU 305/305. These fixes leave every Q8_1-activation product's decision
+    unchanged, so the measurements on `ae98d3d5` stand.
+  - `spark-b`, job `k1c-t1` (placeholder build): the column-group GPU
+    tests and S1/S6 tests 12/12. S6's expectation held: groups and
+    upstream's order differ in bits where stream-k splits tiles.
+  - `spark`, `b8e13076` (the same tree built at another path), job
+    `k1d-dec`: `DecisionServingGpu` 7/7.
+  - First rule (S5):
+    - `k1-final-tests` on `spark-b` failed (rc 1). Three
+      `DecisionServingGpu.ClefFlash*` tests found no decision artifacts in
+      `spark-b:~/.local/share/llmp/artifacts`. The rerun on `spark`
+      (`k1-dec`) passed 7/7.
+    - That job's Qwen3.8-27B/Muse `models` tests (4/4) are import tests.
+      They are not kernel coverage: the kernel's model evidence is the
+      Q-gates and the decision tests.

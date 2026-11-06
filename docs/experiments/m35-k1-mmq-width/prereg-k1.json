@@ -1,0 +1,16 @@
+{
+ "slice": "K1 (M3.5), 2026-11-05: GGML MMQ stream-k tiles in column groups (third_party/patches/ggml/0014). Written before the final-tree gate blocks k1-fg-* and the cap study k1-cap-*; each of those jobs prints this file's and the runtime's SHA-256 first.",
+ "speed_gate": {
+  "families": "qwen38-gguf, deepseek, llama32 (tools/speed_gate.py's family constants, unchanged except llama32's template_prefix_tokens = 26, below).",
+  "arms": "One llmp-runtime binary in both arms of a family's blocks: old = LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP=0 (upstream's tile order), new = unset (the launcher's column groups). Every block of a family on one binary; a family with blocks on two binaries is INVALID and is rerun.",
+  "rule": "docs/experiments/m36-final/README.md's tiered rule (registered 2026-10-16), unchanged: tier 1 is two ABBA blocks; a family whose every gated metric (each cell's prefill_s, decode_tok_s, wall_tok_s) has a two-block mean slowdown of at most +0.5% passes. A family with any gated metric above +0.5% runs tier 2, speed_gate.py's full gate (the 1% non-inferiority bound, the family's min_blocks to max_blocks), and passes only on its PASS verdict. peak_gib is reported, not gated.",
+  "llama32_cache": "The 26 cached prompt tokens both arms reported in k1-sg-llama32-02 are Llama 3.2's chat template's own leading system segment (its date block), which the runtime keeps as a shared prefix (docs/retention-policy.md, Shared-prefix boundaries): every request after a process's first reported exactly 26 and its first 0. speed_gate.py allows a family's template_prefix_tokens (26 for llama32, 0 for the rest) and records any reuse past it as a problem."
+ },
+ "cap_study": {
+  "model": "Qwen3.8-27B Q4_K_M (F1's artifact 9bdf990c..., arms.py qwen27), chunk 4,096, 8 slots, context 16,384, kv f16.",
+  "cells": "Wave shapes 2 x 4,096 IDs and 8 x 1,024 IDs (literal completions, max_tokens 1; arms.py: one warm wave, five timed). Composition: joined with LLMP_DIAGNOSTIC_JOINED_PROMPT_ROWS in {2048, 4096, 0 (unbounded)}, and alone (LLMP_DIAGNOSTIC_PROMPTS_ALONE=1). Each cell runs both MMQ arms (grouped first, then upstream) in one job, so the K1 A/B is also reported per cell.",
+  "metric": "Per cell, the grouped (K1 on) arm's median timed wave wall (time to the wave's last first token).",
+  "decision": "kQwen35Policies' joined_prompt_rows stays 2,048 unless another cap's wall is at most 0.97 x the 2,048 cap's on one wave shape and at most 1.01 x on the other; then the cap with the lowest geometric mean of the two shapes' walls among those qualifying is adopted, provided the J1c quality checks pass at it (docs/experiments/m35-j1c-qwen35-joined-adopt/job.sh qgate, and dec for the Flash and Clef decision tests, unchanged bounds). Otherwise 2,048 stays and the numbers are recorded."
+ },
+ "bounds_frozen": "This file is not edited after the first job it governs starts."
+}

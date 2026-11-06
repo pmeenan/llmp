@@ -730,6 +730,34 @@ class Cells(unittest.TestCase):
         b = self.request(0.0, [2.0, 2.5], 2.6, 2)
         self.assertNotIn("decode_tok_s", gate.cell_metrics([a, b]))
 
+    def cell_problems(self, family, cached):
+        def reply(port, body, barrier):
+            r = self.request(0.0, [1.0, 1.5, 2.0], 2.1, family.max_tokens)
+            r.update(error=None, usage={"completion_tokens": family.max_tokens,
+                                        "prompt_tokens": 100,
+                                        "prompt_tokens_details": {"cached_tokens": cached}})
+            return r
+        with unittest.mock.patch.object(gate, "stream_chat", side_effect=reply):
+            return gate.run_cell(1, family, "line\n" * 4000, 0, 1)["problems"]
+
+    def test_only_the_templates_own_prefix_may_be_reused(self):
+        llama = gate.FAMILIES["llama32"]
+        self.assertEqual(self.cell_problems(llama, 0), [])
+        self.assertEqual(self.cell_problems(llama, llama.template_prefix_tokens), [])
+        self.assertEqual(self.cell_problems(llama, llama.template_prefix_tokens + 1),
+                         [f"{llama.template_prefix_tokens + 1} cached prompt tokens"])
+        self.assertEqual(self.cell_problems(gate.FAMILIES["gemma2"], 1),
+                         ["1 cached prompt tokens"])
+
+    def test_the_template_prefix_is_no_workload_constant(self):
+        # A tolerance applied when a run records its problems: records from
+        # before the field existed, or with another tolerance, compare equal.
+        for name in ("gemma2", "llama32"):
+            spec = dataclasses.asdict(gate.FAMILIES[name])
+            older = {k: v for k, v in spec.items() if k != "template_prefix_tokens"}
+            self.assertEqual(gate.run_spec(older), gate.run_spec(spec))
+            self.assertNotIn("template_prefix_tokens", gate.run_spec(spec))
+
 
 class DecodeMeasure(unittest.TestCase):
     """Every run of a family has one decode-rate measure: chunk lengths recorded in all or

@@ -182,9 +182,13 @@
         {
           "path": "patches/ggml/0013-llmp-fattn-post-mma-softcap.patch",
           "sha256": "1013e43f6c941bf3be723a27076b2ed967cdf1976b46a87fc69f76dded692159"
+        },
+        {
+          "path": "patches/ggml/0014-llmp-mmq-column-groups.patch",
+          "sha256": "6530170c8419b26a3e6115c2a76cfeb285b1d4ffc1c61c4724122b1e59cef95a"
         }
       ],
-      "tree_sha256": "3f8f575fd0afbe46d8389b17cacb27de7cbc7d900f43b2eae49e69c70079e516",
+      "tree_sha256": "fd7542239a545efa679ff43dbfeceac0b2e043ba233d6c7c59e551d11b0906c0",
       "depends": [],
       "cmake": {
         "subdirectory": "llmp",

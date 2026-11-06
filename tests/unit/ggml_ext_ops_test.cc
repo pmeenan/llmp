@@ -77,6 +77,7 @@
 #include "planner/plan.h"
 #include "providers/cuda/cuda_device_execution.h"
 #include "providers/cuda/cuda_device_memory.h"
+#include "providers/device_runtime.h"
 #include "providers/device_execution.h"
 #include "providers/device_memory.h"
 
@@ -1156,6 +1157,224 @@ TEST_F(GgmlExtOpsTest, QuantizedProductsMatchTheReferenceAsUpstreamRoutesThem) {
       }
       ExpectNmse(Download(product), want, QuantizedBound(test.type, *path, cc), what);
     }
+  }
+}
+
+// Wide dense tile products take their stream-k tiles in column groups
+// (third_party/patches/ggml/0014): every output tile is still written once,
+// with or without stream-k's split tiles and fixup, for whole and partial
+// row (fallback) and column tiles, alone and as a dense pair, in upstream's
+// order and in groups of 8 and 3 (forced through the A/B override), and as
+// the launcher chooses. Against the FP64 product of GGML's own dequantized
+// weights. The output starts as NaN, so a tile the order skipped fails the
+// finiteness check. The switch must take effect: where stream-k splits
+// tiles, grouped and upstream orders split different tiles and so differ
+// in bits; a group spanning every column tile is upstream's order bit for
+// bit, and the launcher's own choice gives the bits of the group
+// MmqDenseColumnGroup reports, forced.
+TEST_F(GgmlExtOpsTest, WideTileProductsInColumnGroupsMatchTheReference) {
+  struct Case {
+    std::int64_t rows;     // weight rows (output channels); 320 is no whole 128-row tile
+    std::int64_t columns;  // the step's rows
+    bool split;            // stream-k splits tiles (a fixup runs)
+    const char* note;
+  };
+  // 384 x 2,100: 3 x 17 tiles of 128, under 90% of two 48-SM waves, so the
+  // launch splits tiles and runs the fixup; 320 x 4,096: the fallback
+  // configuration, 3 x 32 whole column tiles in two whole waves; 256 x
+  // 2,500: 20 column tiles, the last partial, in groups of 8, 8 and 4.
+  constexpr std::array<Case, 3> kCases = {{{384, 2100, true, "split tiles and fixup"},
+                                           {320, 4096, false, "fallback rows"},
+                                           {256, 2500, true, "partial column tile and group"}}};
+  constexpr std::int64_t kInner = 512;
+  constexpr std::int64_t kTileColumns = 128;
+  struct Restore {
+    ~Restore() { kg::SetMmqColumnGroupOverride(0); }
+  } restore;
+  const auto bits = [](const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+  };
+  for (const ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+    for (const Case& test : kCases) {
+      const std::string what = std::string(ggml_type_name(type)) + " " + std::to_string(test.rows) +
+                               "x" + std::to_string(test.columns) + " (" + test.note + ")";
+      const Quantized weights = Quantize(type, kInner, test.rows, 21);
+      const Quantized other = Quantize(type, kInner, test.rows, 22);
+      const std::vector<float> x = Normal(23, static_cast<std::size_t>(kInner * test.columns));
+      const std::vector<float> nan(static_cast<std::size_t>(test.rows * test.columns),
+                                   std::numeric_limits<float>::quiet_NaN());
+      ggml_tensor* w = Place(ggml_new_tensor_2d(c(), type, kInner, test.rows), weights.bytes);
+      ggml_tensor* w2 = Place(ggml_new_tensor_2d(c(), type, kInner, test.rows), other.bytes);
+      kg::MarkRowPaddingReadable(w);
+      kg::MarkRowPaddingReadable(w2);
+      ggml_tensor* input = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kInner, test.columns), x);
+      const auto reference = [&](const Quantized& q) {
+        std::vector<double> want(static_cast<std::size_t>(test.rows * test.columns));
+        for (std::int64_t j = 0; j < test.columns; ++j) {
+          for (std::int64_t r = 0; r < test.rows; ++r) {
+            double sum = 0.0;
+            for (std::int64_t i = 0; i < kInner; ++i) {
+              sum += q.values[static_cast<std::size_t>((r * kInner) + i)] *
+                     x[static_cast<std::size_t>((j * kInner) + i)];
+            }
+            want[static_cast<std::size_t>((j * test.rows) + r)] = sum;
+          }
+        }
+        return want;
+      };
+      const std::vector<double> want = reference(weights);
+      const std::vector<double> want_other = reference(other);
+      const auto run = [&](int group, const std::string& arm) {
+        kg::SetMmqColumnGroupOverride(group);
+        ggml_tensor* product = Place(ggml_mul_mat(c(), w, input), nan);
+        auto path = kg::SelectMulMatQ(launch(), product);
+        EXPECT_TRUE(path.has_value() && *path == QuantMulMatPath::kTile) << what << " " << arm;
+        Launched(kg::MulMatQ(launch(), product), what + " " + arm);
+        std::vector<float> got = Download(product);
+        ExpectNmse(got, want, kMulMatNmse, what + " " + arm);
+        kg::SetMmqColumnGroupOverride(0);
+        return got;
+      };
+      const std::vector<float> upstream = run(-1, "upstream");
+      const std::vector<float> group8 = run(8, "groups of 8");
+      const std::vector<float> group3 = run(3, "groups of 3");
+      const std::vector<float> whole = run(kg::kMaxMmqColumnGroup, "one group of every tile");
+      const std::vector<float> chosen = run(0, "launcher's choice");
+      const int column_tiles = static_cast<int>((test.columns + kTileColumns - 1) / kTileColumns);
+      const int group =
+          kg::MmqDenseColumnGroup(launch().device(), column_tiles, kTileColumns, kInner);
+      EXPECT_TRUE(bits(whole, upstream)) << what << ": a group of every tile is upstream's order";
+      if (test.split) {
+        EXPECT_FALSE(bits(group8, upstream)) << what << ": groups of 8 did not change the order";
+        EXPECT_FALSE(bits(group3, upstream)) << what << ": groups of 3 did not change the order";
+      }
+      if (group >= column_tiles) {
+        EXPECT_TRUE(bits(chosen, upstream)) << what << ": the launcher chose upstream's order";
+      } else {
+        EXPECT_TRUE(bits(chosen, run(group, "the launcher's group, forced")))
+            << what << ": the launcher did not take group " << group;
+      }
+      if (test.rows % 128 != 0) {
+        continue;  // the dense pair takes whole 128-row tiles only
+      }
+      for (const int pair_group : {-1, 8}) {
+        kg::SetMmqColumnGroupOverride(pair_group);
+        const std::string arm = pair_group < 0 ? " pair upstream" : " pair groups of 8";
+        ggml_tensor* first = Place(ggml_mul_mat(c(), w, input), nan);
+        ggml_tensor* second = Place(ggml_mul_mat(c(), w2, input), nan);
+        ASSERT_TRUE(kg::CheckMulMatQPairDense(first, second).has_value()) << what;
+        Launched(kg::MulMatQPairDense(launch(), first, second), what + arm);
+        ExpectNmse(Download(first), want, kMulMatNmse, what + arm + " first");
+        ExpectNmse(Download(second), want_other, kMulMatNmse, what + arm + " second");
+        kg::SetMmqColumnGroupOverride(0);
+      }
+    }
+  }
+}
+
+// The launcher's own choice on a product wide enough to group on this
+// device: the group the rule gives for the device's own facts (its L2 from
+// QueryDeviceFacts, so plumbing that lost the L2 fails here rather than
+// falling back to upstream's order), the same bits as that group forced,
+// and other bits than upstream's order, whose split tiles differ. Only a
+// device whose facts say the L2 holds the sweep keeps upstream's order.
+TEST_F(GgmlExtOpsTest, TheLauncherGroupsWideDenseProductsByTheDevicesL2) {
+  constexpr std::int64_t kInner = 4096;
+  constexpr std::int64_t kRows = 384;
+  constexpr std::int64_t kColumns = 4200;  // 33 column tiles: stream-k splits tiles
+  constexpr std::int64_t kTileColumns = 128;
+  struct Restore {
+    ~Restore() { kg::SetMmqColumnGroupOverride(0); }
+  } restore;
+  kg::SetMmqColumnGroupOverride(0);
+  const int column_tiles = static_cast<int>((kColumns + kTileColumns - 1) / kTileColumns);
+  const int group = kg::MmqDenseColumnGroup(launch().device(), column_tiles, kTileColumns, kInner);
+  ASSERT_GE(group, 1);
+  ASSERT_LE(group, column_tiles);
+  const auto facts = llmp::providers::QueryDeviceFacts(launch().device());
+  ASSERT_TRUE(facts.has_value());
+  ASSERT_GT(facts->l2_cache_bytes, 0U) << "the device reports no L2";
+  const int expected = kg::MmqColumnGroupRule(
+      static_cast<std::int64_t>(facts->l2_cache_bytes), facts->multiprocessors, column_tiles,
+      kTileColumns, kInner, kg::kMmqQ81BytesPer128, true, 0);
+  EXPECT_EQ(group, expected) << "the launcher's L2 or SM count is not the device's";
+  const std::int64_t sweep = column_tiles * kTileColumns * kInner * kg::kMmqQ81BytesPer128 / 128;
+  if (2 * sweep > static_cast<std::int64_t>(facts->l2_cache_bytes) && facts->multiprocessors >= 6) {
+    EXPECT_LT(group, column_tiles) << "a sweep past half the L2 kept upstream's order";
+  }
+  // No device (no L2 recorded) keeps upstream's order: never a guess.
+  for (const int tiles : {1, 2, 8, 33, 64}) {
+    EXPECT_EQ(kg::MmqDenseColumnGroup(-1, tiles, kTileColumns, kInner), tiles);
+  }
+  const Quantized weights = Quantize(GGML_TYPE_Q4_K, kInner, kRows, 31);
+  const std::vector<float> x = Normal(32, static_cast<std::size_t>(kInner * kColumns));
+  ggml_tensor* w = Place(ggml_new_tensor_2d(c(), GGML_TYPE_Q4_K, kInner, kRows), weights.bytes);
+  kg::MarkRowPaddingReadable(w);
+  ggml_tensor* input = Place(ggml_new_tensor_2d(c(), GGML_TYPE_F32, kInner, kColumns), x);
+  const auto run = [&](int override_group) {
+    kg::SetMmqColumnGroupOverride(override_group);
+    ggml_tensor* product = Place(ggml_mul_mat(c(), w, input));
+    Launched(kg::MulMatQ(launch(), product), "override " + std::to_string(override_group));
+    kg::SetMmqColumnGroupOverride(0);
+    return Download(product);
+  };
+  const std::vector<float> chosen = run(0);
+  const std::vector<float> upstream = run(-1);
+  const std::vector<float> forced = run(group);
+  const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+  };
+  EXPECT_TRUE(same(chosen, forced)) << "the launcher did not take group " << group;
+  if (group < column_tiles) {
+    EXPECT_FALSE(same(chosen, upstream)) << "group " << group << " ran upstream's order";
+  } else {
+    std::cout << "[ INFO ] this device's L2 holds the sweep: upstream's order\n";
+    EXPECT_TRUE(same(chosen, upstream));
+  }
+}
+
+// The rule (patch 0014's mmq_llmp_column_group_rule) at its edges: a GB10
+// (24 MiB L2, 48 SMs) at K = 5,120 keeps upstream's order to 17 column
+// tiles of Q8_1 activations (sweep 12,533,760 bytes, under half the L2) and
+// takes groups of 48 / 3 = 16 from 18; FP4 activations (half the bytes)
+// move the edge to 34 / 35 tiles. No L2, a product that is not dense, a
+// share of the SMs under 2 tiles, or a share at least the column tiles keep
+// upstream's order (ncols); the override replaces the rule.
+TEST(GgmlMmqColumnGroup, TheRuleGroupsPastHalfTheL2InAThirdOfTheSms) {
+  constexpr std::int64_t kL2 = 25165824;
+  constexpr std::int64_t kQ8 = kg::kMmqQ81BytesPer128;
+  constexpr std::int64_t kFp4 = 72;
+  const auto rule = [](std::int64_t l2, int sms, int tiles, std::int64_t bytes, bool dense = true,
+                       int override_group = 0) {
+    return kg::MmqColumnGroupRule(l2, sms, tiles, 128, 5120, bytes, dense, override_group);
+  };
+  EXPECT_EQ(rule(kL2, 48, 16, kQ8), 16);
+  EXPECT_EQ(rule(kL2, 48, 17, kQ8), 17);
+  EXPECT_EQ(rule(kL2, 48, 18, kQ8), 16);
+  EXPECT_EQ(rule(kL2, 48, 64, kQ8), 16);
+  EXPECT_EQ(rule(kL2, 48, 34, kFp4), 34);
+  EXPECT_EQ(rule(kL2, 48, 35, kFp4), 16);
+  EXPECT_EQ(rule(0, 48, 64, kQ8), 64);
+  EXPECT_EQ(rule(kL2, 48, 64, kQ8, false), 64);
+  EXPECT_EQ(rule(kL2, 5, 64, kQ8), 64);   // 5 / 3 = 1 tile: upstream's order
+  EXPECT_EQ(rule(kL2, 6, 64, kQ8), 2);
+  EXPECT_EQ(rule(kL2, 132, 40, kQ8), 40);  // 44 >= 40 tiles: upstream's order
+  EXPECT_EQ(rule(kL2, 132, 45, kQ8), 44);
+  EXPECT_EQ(rule(6291456, 80, 27, kQ8), 26);  // an 80-SM, 6 MiB device: groups of 26
+  EXPECT_EQ(rule(kL2, 48, 1, kQ8), 1);
+  EXPECT_EQ(rule(kL2, 48, 17, kQ8, false, 3), 3);
+  EXPECT_EQ(rule(kL2, 48, 64, kQ8, true, -1), 64);
+}
+
+// LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP's value: 0 is upstream's order (-1), N a
+// group of N tiles, anything else nothing (the environment read aborts).
+TEST(GgmlMmqDiagnostic, ColumnGroupValuesParseStrictly) {
+  EXPECT_EQ(kg::ParseMmqColumnGroup("0"), -1);
+  EXPECT_EQ(kg::ParseMmqColumnGroup("1"), 1);
+  EXPECT_EQ(kg::ParseMmqColumnGroup("8"), 8);
+  EXPECT_EQ(kg::ParseMmqColumnGroup("65535"), kg::kMaxMmqColumnGroup);
+  for (const char* bad : {"", "O", "-1", "0x0", " 0", "0 ", "65536", "8k", "+8"}) {
+    EXPECT_FALSE(kg::ParseMmqColumnGroup(bad).has_value()) << "'" << bad << "'";
   }
 }
 

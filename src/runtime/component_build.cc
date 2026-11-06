@@ -874,6 +874,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
     const bool forced = recipe.serving_rule != nullptr;
     if (forced) composition = *recipe.serving_rule;
     if (options.prompts_alone) composition.prompts_alone = *options.prompts_alone;
+    if (options.joined_prompt_rows)
+      composition.joined_prompt_rows = *options.joined_prompt_rows;
     auto indexed = components::StageIndexedMasks(hold->spec, 0);
     if (!indexed) return Error(indexed.error());
     const auto backend_capabilities = engine::DeviceBackendCapabilities();

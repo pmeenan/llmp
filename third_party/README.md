@@ -43,6 +43,14 @@ indices. It adds no conversion, workspace, or new arithmetic.
 Patch 0012 dispatches F32 + F16 into F32 through the existing typed broadcast
 kernel, including the fused broadcast entry point. It reads half operands with
 their actual two-byte strides instead of interpreting them as F32 bytes.
+Patch 0014 takes the MMQ stream-k kernel's tiles of dense products in
+column groups (its main and fixup kernels decode the same bijection), so a
+wave shares both operands' tiles through L2 at wide steps (slice K1,
+docs/experiments/m35-k1-mmq-width/). A product groups once one row tile's
+activation sweep exceeds half the device's L2, in groups of a third of its
+SM count (16 tiles on a GB10). Each tile's arithmetic is unchanged; up to
+one group of column tiles, for expert and batched products, and on a device
+whose L2 is unknown, the order is upstream's.
 [licensing.md](../docs/licensing.md) records their audits.
 
 | Step | Where | Does |

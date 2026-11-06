@@ -55,6 +55,9 @@ struct ComponentBuildOptions {
   // (false) in place of the admitted rule's `prompts_alone`. Joining still
   // needs the components' own join_prefill; no CLI/settings activation.
   std::optional<bool> prompts_alone{};
+  // Internal matched A/B diagnostic: a joined prompt step's row bound (0:
+  // unbounded) in place of the admitted rule's `joined_prompt_rows`.
+  std::optional<std::uint32_t> joined_prompt_rows{};
   // Nonzero only under the Server's admitted metadata bootstrap loan (its
   // default automatic startup): the node's startup execution cap. Derive and
   // pin this source's construction budget before graph construction.

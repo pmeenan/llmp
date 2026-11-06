@@ -84,6 +84,9 @@ struct DeviceFacts {
   // 1210 on the GB10).
   std::uint32_t architecture = 0;
   int multiprocessors = 0;
+  // The L2 cache's size in bytes (0: unknown), which tiling choices are
+  // derived from (GGML's MMQ column groups, third_party/patches/ggml/0014).
+  std::uint64_t l2_cache_bytes = 0;
   std::array<char, 256> name{};
   bool bf16_mma = false;
   bool int8_mma = false;

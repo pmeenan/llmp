@@ -1492,6 +1492,79 @@ TEST(ServiceDiagnostics, PromptsAloneArmIsZeroOrOne) {
   EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
+// Slice K1's cap study: LLMP_DIAGNOSTIC_JOINED_PROMPT_ROWS is a row count (0:
+// unbounded) and nothing else; unset leaves the admitted rule's bound.
+TEST(ServiceDiagnostics, JoinedPromptRowsArmIsARowCount) {
+  const int status = CrashChild([] {
+    // NOLINTBEGIN(concurrency-mt-unsafe): isolated child before serving threads
+    if (::unsetenv("LLMP_DIAGNOSTIC_STARTUP_HOST_BYTES") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_NODE_CAP_BYTES") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_TARGET_POLICY") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_CAPTURE_FIRST_VERIFY") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_PROMPTS_ALONE") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_JOINED_PROMPT_ROWS") != 0)
+      std::_Exit(2);
+    llmp::runtime::ServingOptions unset;
+    if (!llmp::runtime::ApplyServiceDiagnosticEnvironment(unset) ||
+        unset.diagnostic_joined_prompt_rows.has_value())
+      std::_Exit(3);
+    for (const auto& [text, rows] :
+         {std::pair{"0", std::uint32_t{0}}, std::pair{"2048", std::uint32_t{2048}},
+          std::pair{"4294967295", std::uint32_t{UINT32_MAX}}}) {
+      if (::setenv("LLMP_DIAGNOSTIC_JOINED_PROMPT_ROWS", text, 1) != 0) std::_Exit(4);
+      llmp::runtime::ServingOptions options;
+      if (!llmp::runtime::ApplyServiceDiagnosticEnvironment(options) ||
+          options.diagnostic_joined_prompt_rows != rows)
+        std::_Exit(5);
+    }
+    for (const char* bad : {"", "-1", "4294967296", "2k", " 4096"}) {
+      if (::setenv("LLMP_DIAGNOSTIC_JOINED_PROMPT_ROWS", bad, 1) != 0) std::_Exit(6);
+      llmp::runtime::ServingOptions options;
+      if (llmp::runtime::ApplyServiceDiagnosticEnvironment(options) ||
+          options.diagnostic_joined_prompt_rows.has_value())
+        std::_Exit(7);
+    }
+    // NOLINTEND(concurrency-mt-unsafe)
+    std::_Exit(0);
+  });
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+// Slice K1's MMQ tile-order arm: LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP is 0 or a
+// group of 1-65535 tiles; anything else refuses the service, so a mistyped
+// old arm cannot run the default order and pass a gate as grouped against
+// grouped.
+TEST(ServiceDiagnostics, MmqColumnGroupArmIsRefusedWhenMalformed) {
+  const int status = CrashChild([] {
+    // NOLINTBEGIN(concurrency-mt-unsafe): isolated child before serving threads
+    if (::unsetenv("LLMP_DIAGNOSTIC_STARTUP_HOST_BYTES") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_NODE_CAP_BYTES") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_TARGET_POLICY") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_CAPTURE_FIRST_VERIFY") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_PROMPTS_ALONE") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_JOINED_PROMPT_ROWS") != 0 ||
+        ::unsetenv("LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP") != 0)
+      std::_Exit(2);
+    llmp::runtime::ServingOptions unset;
+    if (!llmp::runtime::ApplyServiceDiagnosticEnvironment(unset)) std::_Exit(3);
+    for (const char* good : {"0", "1", "8", "65535"}) {
+      if (::setenv("LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP", good, 1) != 0) std::_Exit(4);
+      llmp::runtime::ServingOptions options;
+      if (!llmp::runtime::ApplyServiceDiagnosticEnvironment(options)) std::_Exit(5);
+    }
+    for (const char* bad : {"", "O", "-1", "0x0", " 0", "0 ", "65536", "8k"}) {
+      if (::setenv("LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP", bad, 1) != 0) std::_Exit(6);
+      llmp::runtime::ServingOptions options;
+      if (llmp::runtime::ApplyServiceDiagnosticEnvironment(options)) std::_Exit(7);
+    }
+    // NOLINTEND(concurrency-mt-unsafe)
+    std::_Exit(0);
+  });
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
 // The retired per-architecture selector (LLMP_DIAGNOSTIC_COMPONENT_QWEN) no
 // longer narrows or funds anything: the funded pair alone decides.
 TEST(ServiceDiagnostics, TargetNumericalCandidatePolicyNeedsPaymentAndCanonicalText) {

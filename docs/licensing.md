@@ -126,6 +126,8 @@ copy from GGML (`fattn_mma.cu` with `fattn.cu`'s sparse-mask kernel,
 `fattn_mma_d256.cu`, `fattn_mma_d512.cu`, `fattn_mma_shape.cuh` with its
 body `fattn_mma_shape_body.cuh`, `fattn_mma_common.cu`'s instances of GGML's
 group-one MMA cases, patch 0013's opt-in post-MMA softcap policy,
+patch 0014's grouped MMQ stream-k tile order (its sidecar keeps GGML's
+notice beside Apache-2.0),
 `fattn_owner_common.cu`'s owner-root launch and resource
 arithmetic using those shared tiles, `fattn_vec_plan.h`'s recorded copy of `launch_fattn`'s
 host arithmetic, `fattn_vec_quant.cu`'s instances of GGML's quantized vector

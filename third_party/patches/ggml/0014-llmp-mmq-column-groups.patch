@@ -1,0 +1,244 @@
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -956,6 +956,38 @@
+ }
+ 
+ 
++#if defined(GGML_LLMP)
++// llmpalooza: the stream-k kernel's linear tile index in column groups.
++// Upstream's order runs the dst column tiles (jt, then channels and
++// samples) fastest under each row tile it, so one wave of CUDA blocks
++// spans up to a wave's worth of src1 tiles and shares only one src0 tile;
++// once the src1 sweep under one it outgrows L2, each src1 tile is read
++// from DRAM again for every it. Taking the columns `column_group` tiles at
++// a time (it fastest across a group's rows, jt fastest within one) makes a
++// wave cover a patch of both operands. column_group >= the column tiles is
++// upstream's order exactly. Each output tile is computed as before; only
++// which CUDA block computes it, and so where stream-k splits fall, changes.
++static __device__ __forceinline__ void mmq_llmp_tile_coords(
++        const int tile, const int nty, const uint3 ntx, const uint3 nchannels_y, const uint3 nsamples_y,
++        const int column_group, int & it, int & wt, int & zt, int & jt) {
++    const int ncols = ntx.z*nchannels_y.z*nsamples_y.z;
++    const int group = column_group > 0 && column_group < ncols ? column_group : ncols;
++    const int span  = group*nty;
++    const int g     = tile / span;
++    const int r     = tile - g*span;
++    const int first = g*group;
++    const int width = min(group, ncols - first);
++    const int rt    = r / width;
++    int col = first + (r - rt*width);
++    it = rt;
++    uint2 tmp2 = fast_div_modulo(col, ntx);
++    jt = tmp2.y;
++    tmp2 = fast_div_modulo(tmp2.x, nchannels_y);
++    zt = tmp2.y;
++    wt = tmp2.x;
++}
++#endif // defined(GGML_LLMP)
++
+ // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
+ 
+ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_Q8, bool compact = false, bool iq2_occ2 = false>
+@@ -967,7 +999,11 @@
+         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
+         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
+-        const uint3 ntx, const int2 * __restrict__ expert_tiles = nullptr) {
++        const uint3 ntx, const int2 * __restrict__ expert_tiles = nullptr
++#if defined(GGML_LLMP)
++        , const int column_group = 0
++#endif // defined(GGML_LLMP)
++        ) {
+ 
+     static_assert(!iq2_occ2 || (type == GGML_TYPE_IQ2_XXS && J == 64 && !fallback && compact && prec_src1 == GGML_PREC_Q8));
+ 
+@@ -1090,6 +1126,10 @@
+     int kb0_start = fastmodulo(kbc, blocks_per_ne00);
+     int kb0_stop  = min(blocks_per_ne00.z, uint32_t(kb0_start + kbc_stop - kbc));
+     while (kbc < kbc_stop && kb0_stop == int(blocks_per_ne00.z)) {
++#if defined(GGML_LLMP)
++        int it, wt, zt, jt;
++        mmq_llmp_tile_coords(fastdiv(kbc, blocks_per_ne00), nty, ntx, nchannels_y, nsamples_y, column_group, it, wt, zt, jt);
++#else
+         int tmp = fastdiv(kbc, blocks_per_ne00);
+         uint2 tmp2 = fast_div_modulo(tmp, ntx);
+         const int jt = tmp2.y;
+@@ -1100,6 +1140,7 @@
+         tmp2 = fast_div_modulo(tmp, nsamples_y);
+         const int wt = tmp2.y;
+         const int it = tmp2.x;
++#endif // defined(GGML_LLMP)
+ 
+         // Defaults for regular matrix multiplication:
+         int col_low    = 0;
+@@ -1179,6 +1220,10 @@
+         return;
+     }
+ 
++#if defined(GGML_LLMP)
++    int it, wt, zt, jt;
++    mmq_llmp_tile_coords(fastdiv(kbc, blocks_per_ne00), nty, ntx, nchannels_y, nsamples_y, column_group, it, wt, zt, jt);
++#else
+     int tmp = fastdiv(kbc, blocks_per_ne00);
+     uint2 tmp2 = fast_div_modulo(tmp, ntx);
+     const int jt = tmp2.y;
+@@ -1189,6 +1234,7 @@
+     tmp2 = fast_div_modulo(tmp, nsamples_y);
+     const int wt = tmp2.y;
+     const int it = tmp2.x;
++#endif // defined(GGML_LLMP)
+ 
+     // Defaults for regular matrix multiplication:
+     int col_low    = 0;
+@@ -1259,7 +1305,11 @@
+         const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds, float * __restrict__ dst,
+         float * __restrict__ tmp_last_tile, const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst,
+         const int stride_col_dst, const uint3 nchannels_y, const int stride_channel_dst, const uint3 nsamples_y,
+-        const int stride_sample_dst, const uint3 ntx) {
++        const int stride_sample_dst, const uint3 ntx
++#if defined(GGML_LLMP)
++        , const int column_group = 0
++#endif // defined(GGML_LLMP)
++        ) {
+     constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
+     constexpr int nwarps          = (ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / 2) / warp_size;
+     constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
+@@ -1326,6 +1376,10 @@
+         return;
+     }
+ 
++#if defined(GGML_LLMP)
++    int it, wt, zt, jt;
++    mmq_llmp_tile_coords(fastdiv(kbc0, blocks_per_ne00), nty, ntx, nchannels_y, nsamples_y, column_group, it, wt, zt, jt);
++#else
+     int tmp = fastdiv(kbc0, blocks_per_ne00);
+     uint2 tmp2 = fast_div_modulo(tmp, ntx);
+     const int jt = tmp2.y;
+@@ -1336,6 +1390,7 @@
+     tmp2 = fast_div_modulo(tmp, nsamples_y);
+     const int wt = tmp2.y;
+     const int it = tmp2.x;
++#endif // defined(GGML_LLMP)
+ 
+     if (!ids_dst) {
+         const int offset_dst = wt*stride_sample_dst + zt*stride_channel_dst + jt*J*stride_col_dst + it*I;
+@@ -1467,6 +1522,84 @@
+     return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
+ }
+ 
++#if defined(GGML_LLMP)
++// llmpalooza: the stream-k launch's column group (mmq_llmp_tile_coords),
++// derived from the device's L2.
++//
++// ggml_cuda_mmq_llmp_l2_bytes[device] is the device's L2 size in bytes, set
++// by the embedding runtime before its first launch on the device
++// (llmpalooza's LaunchContext, from cudaDevAttrL2CacheSize); 0, unknown,
++// keeps upstream's order. ggml_cuda_mmq_llmp_column_group_override replaces
++// the choice when it is not 0: a positive group, or negative for upstream's
++// order. It exists for benchmarks and the runtime's A/B diagnostic
++// (llmpalooza's LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP), set before any launch.
++inline int64_t ggml_cuda_mmq_llmp_l2_bytes[GGML_CUDA_MAX_DEVICES] = {};
++inline int ggml_cuda_mmq_llmp_column_group_override = 0;
++
++// A dense product takes column groups once one src0 row tile's sweep of the
++// activations (every column tile: ncols*J*K values in the launch's src1
++// format, src1_bytes_per_128 bytes per 128 values) exceeds
++// mmq_llmp_sweep_l2_percent of the L2; below that the sweep stays in L2 and
++// upstream's order is kept. A group is a 1/mmq_llmp_group_sm_divisor share
++// of the device's SM count in column tiles (the stream-k grid is one block
++// per SM), so a product of at most that many column tiles is upstream's
++// order exactly; a device whose share is under 2 tiles keeps upstream's
++// order (groups of 1 measured 2x slower). Both constants were measured on a
++// GB10 (48 SMs, 24 MiB L2) for Q4_K, Q6_K and Q8_0 (Q8_1 activations) at
++// K = 5,120-17,408 and 1,024-8,192 rows (llmpalooza's
++// docs/experiments/m35-k1-mmq-width/, prereg-k1c.json): groups of 12-17
++// tiles (SMs/4 to SMs/3) gave the best rate in every shape past 2,048 rows,
++// while a fixed 8 lost to upstream's order on Q6_K ffn_down (K = 17,408) at
++// 1,536-4,096 rows and a group sized from the L2 (5 tiles there) at
++// 1,024-4,096. Every swept product past 2,048 rows had a sweep of 0.7 L2 or
++// more, so the 50% threshold is bounded by the data from above only. Other
++// weight types, FP4 activations and other devices were not measured.
++// Expert (ids) and batched (channels or samples) products keep upstream's
++// order: their src0 tile changes with the channel, and they were not
++// measured.
++static constexpr int64_t mmq_llmp_sweep_l2_percent = 50;
++static constexpr int mmq_llmp_group_sm_divisor = 3;
++
++// The rule as a pure function of the device (l2 bytes, nsm), the product
++// (ncols column tiles of J columns over K values, dense or not), its src1
++// format and the override. It returns ncols or more for upstream's order.
++static constexpr int mmq_llmp_column_group_rule(
++        const int64_t l2, const int nsm, const int ncols, const int J, const int64_t K,
++        const int64_t src1_bytes_per_128, const bool dense, const int override_group) {
++    if (override_group != 0) {
++        return override_group > 0 ? override_group : ncols;
++    }
++    if (!dense || l2 <= 0 || ncols <= 1 || J <= 0 || K <= 0 || src1_bytes_per_128 <= 0) {
++        return ncols;
++    }
++    const int64_t sweep_bytes = int64_t(ncols)*J*K*src1_bytes_per_128/128;
++    if (100*sweep_bytes <= mmq_llmp_sweep_l2_percent*l2) {
++        return ncols;
++    }
++    const int group = nsm / mmq_llmp_group_sm_divisor;
++    if (group < 2) {
++        return ncols;
++    }
++    return group < ncols ? group : ncols;
++}
++
++// Bytes per 128 values of the launch's src1 copy: block_q8_1_mmq (128 values
++// in 144 bytes), or block_fp4_mmq (256 values in 144 bytes) where Blackwell's
++// native FP4 path quantizes the activations to FP4 (mul_mat_q's ne_block).
++static int64_t mmq_llmp_src1_bytes_per_128(const ggml_type type, const ggml_prec prec_src1, const int cc) {
++    const bool fp4 = (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4) && prec_src1 == GGML_PREC_Q4 &&
++        blackwell_mma_available(cc);
++    return fp4 ? int64_t(sizeof(block_fp4_mmq))*QK8_1_MMQ/QK_FP4_MMQ : int64_t(sizeof(block_q8_1_mmq));
++}
++
++static int mmq_llmp_column_group(const int device, const int ncols, const int J, const int64_t K,
++                                 const int64_t src1_bytes_per_128, const bool dense) {
++    return mmq_llmp_column_group_rule(ggml_cuda_mmq_llmp_l2_bytes[device], ggml_cuda_info().devices[device].nsm,
++                                      ncols, J, K, src1_bytes_per_128, dense,
++                                      ggml_cuda_mmq_llmp_column_group_override);
++}
++#endif // defined(GGML_LLMP)
++
+ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_Q8, bool iq2_occ2 = false>
+ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+     static_assert(!iq2_occ2 || (type == GGML_TYPE_IQ2_XXS && J == 64 && !fallback && prec_src1 == GGML_PREC_Q8));
+@@ -1560,12 +1693,20 @@
+     const dim3 block_nums_fixup(block_nums_stream_k.x, config.I/warp_size, 1);
+     const dim3 block_dims_fixup(block_dims.x, block_dims.y/2, block_dims.z);
+ 
++#if defined(GGML_LLMP)
++    const int column_group = mmq_llmp_column_group(id, ntx*ntzw, config.J, args.ncols_x,
++        mmq_llmp_src1_bytes_per_128(type, prec_src1, cc), args.ids_dst == nullptr && ntzw == 1);
++#endif // defined(GGML_LLMP)
+     mul_mat_q<type, J, fallback, prec_src1><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
+         (args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr, args.y_scale,
+          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+-         ntx_fd);
++         ntx_fd
++#if defined(GGML_LLMP)
++         , nullptr, column_group
++#endif // defined(GGML_LLMP)
++         );
+ 
+     if (!fixup_needed) {
+         return;
+@@ -1575,7 +1716,11 @@
+     mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1><<<block_nums_fixup, block_dims_fixup, 0, stream>>>
+         (args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
+          args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst,
+-         ntx_fd);
++         ntx_fd
++#if defined(GGML_LLMP)
++         , column_group
++#endif // defined(GGML_LLMP)
++         );
+ }
+ 
+ template <ggml_type type, bool fallback, ggml_prec prec_src1 = GGML_PREC_Q8>

@@ -23,6 +23,7 @@
 #include "kernels/ggml/cublas.h"
 #include "kernels/ggml/ggml_support.h"
 #include "kernels/ggml/launch.h"
+#include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/scratch_stack.h"
 #include "providers/device_runtime.h"
 
@@ -261,6 +262,8 @@ LaunchContext::LaunchContext(int device, providers::DeviceExecution& execution,
   if (const char* env = std::getenv("LLMP_LANE_DELAY_CYCLES"); env != nullptr) {
     lane_delay_cycles_ = std::strtoull(env, nullptr, 10);
   }
+  ApplyMmqDiagnosticEnvironment();
+  ConfigureMmqDevice(device);
 }
 
 LaunchContext::~LaunchContext() {

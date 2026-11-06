@@ -92,6 +92,10 @@ struct ServingOptions {
   // rule's; the service's LLMP_DIAGNOSTIC_PROMPTS_ALONE=1|0. Absent from
   // CLI/TOML/HTTP.
   std::optional<bool> diagnostic_prompts_alone{};
+  // Internal matched A/B: every LLM stage's joined prompt step bound in rows
+  // (0: unbounded) in place of its admitted rule's `joined_prompt_rows`; the
+  // service's LLMP_DIAGNOSTIC_JOINED_PROMPT_ROWS=N. Absent from CLI/TOML/HTTP.
+  std::optional<std::uint32_t> diagnostic_joined_prompt_rows{};
   // Internal prepared-image migration route, absent from CLI/TOML/HTTP. Each
   // owner was paid on this Server's stopped node; legacy defaults are unchanged.
   std::vector<std::shared_ptr<const PreparedImageGeneration>> diagnostic_prepared_images;

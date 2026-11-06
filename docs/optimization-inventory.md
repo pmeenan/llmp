@@ -1559,3 +1559,24 @@ A coarse D-085 qualification screen of vLLM's Humming `5b500b4` on GB10 (`sm_121
 - W4A16 grouped decode: lost by 6x to 57x compared to `llmp.decode.grouped.nvfp4.scale_atoms`.
 
 All passed CPU FP32 reference verification (0.0000e+00 error, 1.00000 cosine similarity on unit-scale normalized operands). Under D-085 and `docs/plan.md` line 1424, Humming is rejected and not integrated into `src/kernels/`.
+
+### Stream-k MMQ tiles in column groups — 2026-11-05 (K1)
+
+GGML's stream-k `mul_mat_q` visits output tiles with the column tile
+fastest under each row tile, so one wave of blocks re-reads every Q8_1
+activation tile from DRAM once a row tile's sweep exceeds about half the
+L2 (the per-row cost rises between 3,072 and 4,096 rows at K = 5,120 on a
+GB10). Patch 0014 decodes the same
+index in column groups for dense products whose sweep exceeds half the L2:
+groups of a third of the SM count in tiles (16 on a GB10, so at most 2,048
+rows keep upstream's order exactly; expert and batched products always
+do). A fixed 8 and an L2-sized group both lost to upstream's order on
+Q6_K ffn_down (K = 17,408) at 1,024–4,096 rows; groups of 12–17 were flat
+across shapes. Ten dense Q4_K / Q6_K / Q8_0 shapes take 0.85–0.95 of
+upstream's time at 4,096 rows and 0.61–0.86 at 8,192, and none is slower
+at any width. Qwen3.8-27B and Muse prefill at chunk 4,096 runs 8.7% and
+9.8% faster (917 → 997 and 924 → 1,015 tok/s), at the 2,048-row rate;
+8,192-row joined steps take 0.75 of the time; gpt-oss is neutral.
+Splitting a wide step into 1,024-row launches recovers slightly less. The
+rule was measured only on a GB10
+([report](experiments/m35-k1-mmq-width/README.md)).

@@ -221,6 +221,19 @@ if(LLMP_CUDA)
   target_link_options(llmp_prefill_transfer_bench PRIVATE
                       "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
 
+  # K1: GGML's dense MMQ product across the step's row count, whole against
+  # split launches, and its activation quantization alone
+  # (docs/experiments/m35-k1-mmq-width/).
+  add_executable(llmp_mmq_width_bench mmq_width_bench.cc mmq_width_quant.cu)
+  get_target_property(mmq_width_architectures llmp_ggml_kernels CUDA_ARCHITECTURES)
+  set_target_properties(llmp_mmq_width_bench PROPERTIES CUDA_ARCHITECTURES
+                                                        "${mmq_width_architectures}")
+  target_include_directories(llmp_mmq_width_bench SYSTEM PRIVATE
+                             "${LLMP_SDK}/cuda/targets/${LLMP_CUDA_TARGET_DIR}/include")
+  target_link_libraries(llmp_mmq_width_bench PRIVATE llmp_ggml_kernels llmp_warnings)
+  target_link_options(llmp_mmq_width_bench PRIVATE
+                      "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../cublas")
+
   # BP-F1: GGML kernels with their operands in cudaMalloc, host VMM or device VMM
   # memory, one timing block per process (docs/experiments/backend-proof-p1/).
   # Finds the SDK's cuBLAS in build/<preset>/cublas, as the GPU tests do.

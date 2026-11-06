@@ -725,6 +725,61 @@ and current upstream master has not been checked.
 - **Proposed action:** none upstream; take the full backport with the
   planned pin bump after re-auditing the remaining launch arithmetic.
 
+## Stream-k MMQ tile order loses L2 reuse at wide batches
+
+- **Status:** carried in `0014-llmp-mmq-column-groups.patch` (slice K1,
+  [report](../experiments/m35-k1-mmq-width/README.md)); not reported.
+  Upstream-worthy: the pinned release's own llama-bench shows the slope.
+- **Pin:** `d81235049384534c167caea52b85a694f6103d14`,
+  `ggml/src/ggml-cuda/mmq.cuh`: `mul_mat_q`'s stream-k decode of `kbc`
+  (twice) and `mul_mat_q_stream_k_fixup`'s.
+- **Gap:** the stream-k kernel decodes its linear tile index with the dst
+  column tile `jt` fastest under each src0 row tile `it`. Every NVIDIA
+  Volta-or-later config for these types is stream-k. A wave of `nsm` blocks
+  therefore reads one src0 tile and up to `nsm` different src1 (Q8_1)
+  tiles. Once one `it`'s src1 sweep (`ne11 × ne10 × 1.125` bytes) outgrows
+  L2, every src1 tile is read from DRAM again for every `it`. On a GB10
+  (48 SMs, 24 MiB L2) the cost per row of a dense Q4_K / Q6_K / Q8_0
+  product at K = 5,120–17,408 rises from about 2,048 columns, and is
+  1.5–1.7× the 1,024-column rate at 8,192.
+  - **Repro:** `llama-bench -m Qwen3.8-27B-Q4_K_M.gguf -ngl 99 -fa on
+    -p 8192 -n 0 -b 8192 -ub 512,1024,2048,4096,8192` on v0.6.0 gives
+    820 / 883 / 864 / 792 / 662 tok/s.
+  - **Microbenchmark:** `llmp_mmq_width_bench`.
+  - **Not the cause:** the activation quantize. Its cost per row falls with
+    width.
+- **Repair:** decode the same index in groups of column tiles: `it`
+  fastest across a group's rows, `jt` within a group (a bijection on the
+  tile space). The fixup kernel uses the same decode.
+  - Each tile's arithmetic is unchanged. Output is bit-identical unless
+    stream-k splits a tile, and then only the split points move.
+  - Applied only to dense products. Expert (`ids`) and batched products,
+    whose src0 tile changes with the channel, keep upstream's order.
+  - **The group is derived from the device.** A product groups once one
+    `it`'s src1 sweep (in the launch's activation format: Q8_1, or FP4 on
+    Blackwell's native FP4 path) exceeds half the L2 (`cudaDevAttrL2CacheSize`), in
+    groups of `nsm / 3` column tiles, clamped to the column tiles. A group
+    spanning every column is upstream's order exactly: on a GB10 (48 SMs,
+    groups of 16), every product of ≤ 2,048 columns at J = 128.
+  - **Why `nsm`, not L2 bytes.** The stream-k grid is one block per SM, so
+    `nsm` consecutive tiles in group order are a patch of g × `nsm`/g tiles,
+    whose shape does not depend on K. On Q6_K ffn_down 17,408 × 5,120, a
+    fixed 8 lost to upstream's order at 1,536–4,096 columns, and a group
+    sized as a share of L2 (5 tiles at K = 17,408) at 1,024–4,096, by up to
+    10%. Groups
+    of 12–17 (`nsm`/4 to `nsm`/3) were within noise of the best group in every
+    measured shape past 2,048 columns.
+- **Evidence (GB10):** with the derived rule, ten dense Q4_K / Q6_K / Q8_0
+  shapes are within the noise band of upstream at every width from 1,024
+  to 8,192 columns (worst grouped cell 1.003; worst cell 1.022, an A/A).
+  They are 0.85–0.95 of upstream's time at 4,096 columns and 0.61–0.86 at
+  8,192. Whole-model results and the derivation are in llmpalooza's
+  `docs/experiments/m35-k1-mmq-width/`.
+- **Proposed action:** offer the grouped decode for stream-k, with the
+  group `nsm / 3` and the L2 sweep test, and the repro above. The rule was
+  measured only on a GB10, so the `nsm` scaling (26 tiles on an 80-SM
+  sm_86) needs a check on another device.
+
 ## Compact routed MMQ tiles
 
 - **Status:** carried in `0004-llmp-compact-expert-tiles.patch`;

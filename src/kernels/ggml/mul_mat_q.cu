@@ -13,11 +13,17 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <climits>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <expected>
 #include <initializer_list>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "base/bytes.h"
@@ -28,6 +34,7 @@
 #include "kernels/ggml/ops_ext.h"
 #include "kernels/ggml/validate_ext.h"
 #include "kernels/ggml/validate_util.h"
+#include "providers/device_runtime.h"
 #include "mmid.cuh"
 #include "mmq.cuh"
 #include "mmvq.cuh"
@@ -449,6 +456,66 @@ std::expected<void, KernelFailure> RunMmvqPrepared(LaunchContext& launch, ggml_t
                                static_cast<const char*>(q8->data),
                                static_cast<float*>(original.data), 0, original.ne[0],
                                original.ne[1], padded, context.stream(), true);
+  });
+}
+
+std::optional<int> ParseMmqColumnGroup(std::string_view text) {
+  int group = 0;
+  const auto parsed = std::from_chars(text.data(), text.data() + text.size(), group);
+  if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
+      group < 0 || group > kMaxMmqColumnGroup) {
+    return std::nullopt;
+  }
+  return group == 0 ? -1 : group;
+}
+
+void SetMmqColumnGroupOverride(int group) { ggml_cuda_mmq_llmp_column_group_override = group; }
+
+int MmqColumnGroupOverride() { return ggml_cuda_mmq_llmp_column_group_override; }
+
+static_assert(kMmqQ81BytesPer128 == sizeof(block_q8_1_mmq));
+
+int MmqDenseColumnGroup(int device, int column_tiles, int tile_columns, std::int64_t inner) {
+  if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return column_tiles;
+  return mmq_llmp_column_group(device, column_tiles, tile_columns, inner, kMmqQ81BytesPer128, true);
+}
+
+int MmqColumnGroupRule(std::int64_t l2_bytes, int multiprocessors, int column_tiles,
+                       int tile_columns, std::int64_t inner, std::int64_t src1_bytes_per_128,
+                       bool dense, int override_group) {
+  return mmq_llmp_column_group_rule(l2_bytes, multiprocessors, column_tiles, tile_columns, inner,
+                                    src1_bytes_per_128, dense, override_group);
+}
+
+void ConfigureMmqDevice(int device) {
+  static std::array<std::once_flag, GGML_CUDA_MAX_DEVICES> once;
+  if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return;
+  std::call_once(once[static_cast<std::size_t>(device)], [device] {
+    const auto facts = providers::QueryDeviceFacts(device);
+    // Unknown (a failed query): 0, upstream's order.
+    ggml_cuda_mmq_llmp_l2_bytes[device] =
+        facts ? static_cast<std::int64_t>(
+                    std::min<std::uint64_t>(facts->l2_cache_bytes, INT64_MAX / 100))
+              : 0;
+  });
+}
+
+void ApplyMmqDiagnosticEnvironment() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): once, before this process's first launch
+    const char* text = std::getenv("LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP");
+    if (text == nullptr) return;
+    const auto group = ParseMmqColumnGroup(text);
+    if (!group) {
+      // A mistyped A/B arm must not silently run the default order.
+      std::fprintf(stderr,
+                   "LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP='%s' is not a column group: 0 (upstream's "
+                   "order) or 1-%d tiles\n",
+                   text, kMaxMmqColumnGroup);
+      std::abort();
+    }
+    ggml_cuda_mmq_llmp_column_group_override = *group;
   });
 }
 

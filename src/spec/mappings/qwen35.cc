@@ -399,10 +399,12 @@ constexpr auto kClefAuxiliary = [] {
   return out;
 }();
 // The generic decoder policy (kDensePolicies) with joined prompt chunks, a
-// joined step at most 2,048 rows: GGML's MMQ products lose per-row rate past
+// joined step at most 2,048 rows: GGML's MMQ products lost per-row rate past
 // that width on a GB10 (slice J1b, docs/experiments/m35-j1b-qwen35-joined-quality,
 // which measured the bound and gated joining on quality against the
-// references). Adopted in slice J1c (m35-j1c-qwen35-joined-adopt), with
+// references). Kept at 2,048 with K1's column groups: no wider cap reached
+// the registered 0.97 of its wave time (m35-k1-mmq-width, prereg-k1.json).
+// Adopted in slice J1c (m35-j1c-qwen35-joined-adopt), with
 // Clef-Flash Q4_K_M request 2's joined 0.00207/0.00215 against its 0.00205
 // bound an accepted exception (owner, 2026-11-05). Nothing crosses owners:
 // answers are bit-equal beside peers of other content at equal lengths.

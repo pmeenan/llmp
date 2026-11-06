@@ -117,7 +117,8 @@ token, alone / joined:
   hypothesis: it was not measured with cache counters.
   **A lead outside this slice:** qwen35's 4,096-row `prefill_chunk`
   fallback is about 10% slower than 1,024 for a single long prompt. That
-  is one run each; it is not adopted here.
+  is one run each; it is not adopted here. Slice K1 found the cause, GGML's
+  stream-k tile order, and fixed it ([report](../m35-k1-mmq-width/README.md)).
 - **Per-owner overhead is small.** In `j1b-diag3` (nsys, 4 × 256), the
   GPU time of the joined 1,024-row step is 1,017 ms against 4 × 298 ms
   alone. The GDN recurrence and convolution run once per owner (same

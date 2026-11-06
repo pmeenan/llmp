@@ -2120,8 +2120,10 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         inside each engine's own geometry variance (no defect found); the closing
         run passes the v2 depth bounds set from the reference's self-variance.
         Peak memory in shared mode is 1.06× llama.cpp's; the chat template is
-        the Qwen3.8 template, rendered natively. Open until the orchestrator's
-        review lands it.
+        the Qwen3.8 template, rendered natively. Its 4,096-row chunks no longer
+        lose 8–9% a row to GGML's MMQ tile order (slice K1,
+        [report](experiments/m35-k1-mmq-width/README.md)). Open until the
+        orchestrator's review lands it.
       - [ ] Qwen3.8-27B MTP drafter (slice P2a, the D-gate): ggml-org's
         `mtp-Qwen3.8-27B-Q4_0.gguf` imports onto the F1 target (`qwen35-mtp`:
         the joined `embedding.mtp`, the target's full-attention block, its

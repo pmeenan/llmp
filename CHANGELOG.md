@@ -15,6 +15,14 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 - Two use-after-free bugs found by the aarch64 ASan/UBSan CPU set (slice X1) (`src/engine/{ple_rows.{h,cc},model_runner.cc}`, `src/import/{checkpoint.h,readers/pytorch_zip.cc}`, `tests/unit/{model_runner_test,import_test}.cc`):
   - **Fixed:** a row table's read-ahead kept a pointer to the step's read plan. When the reads stalled, it outlived that plan, and the harvest that ended the stall read the freed plan. It could then submit reads from whatever reused that memory into the landing. The read-ahead now owns its reads, with room reserved at setup.
   - **Fixed:** a PyTorch zip checkpoint's tensor `dtype` pointed into the parser's freed pickle tree. It now names the reader's static storage-type name.
+- Wide MMQ steps keep their rate (slice K1) (`third_party/patches/ggml/0014-llmp-mmq-column-groups.patch`, `src/kernels/ggml/{mul_mat_q.cu,ops_ext.h,launch.cu}`, `src/providers/{device_runtime.h,cuda/cuda_device_runtime.cc}`, `src/runtime/{commands.{h,cc},component_build.{h,cc},serving.cc}`, `benchmarks/mmq_width_bench.cc`, `tools/speed_gate.py`, `tests/unit/{ggml_ext_ops_test,runtime_test}.cc`, `docs/experiments/m35-k1-mmq-width/`):
+  - GGML's stream-k quantized tile product now takes a dense product's tiles in column groups once one row tile's sweep of the activations exceeds half the device's L2, in groups of a third of its SM count (16 tiles on a GB10). Upstream's order re-read the activations from DRAM once per row tile. Expert and batched products, and steps of up to one group (2,048 rows on a GB10), keep upstream's order. The device's L2 size is now a `DeviceFacts` field.
+  - Qwen3.8-27B and Muse Glimmer 30B prefill at 4,096-row chunks runs 8.7% and 9.8% faster (917 → 997 and 924 → 1,015 tok/s), as fast as 2,048-row chunks.
+  - 8,192-row joined steps take 0.75 of the time.
+  - qwen35's 2,048-row joined-step cap stays: wider steps are now about as fast, not faster.
+  - Internal A/B switches `LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP` (0 is upstream's order; a malformed value is refused at startup) and `LLMP_DIAGNOSTIC_JOINED_PROMPT_ROWS` (0 is unbounded).
+  - `speed_gate.py` allows a family's chat-template prefix to be reused (Llama 3.2's 26-token system block), and nothing more.
+
 - Joined prefill for qwen35, adopted (slice J1c) (`src/spec/mappings/qwen35.cc`, `src/spec/mapping.h`, `tests/unit/{spec_test,decision_serving_gpu_test}.cc`, `docs/experiments/m35-j1c-qwen35-joined-adopt/`):
   - Qwen3.5's dense mapping (Qwen3.8-27B) and the Clef backbone now join concurrent requests' prompt chunks, at most 2,048 rows a joined step. The routed-expert GGUF mapping and the MTP drafter still prefill alone.
   - Clef decision batches of 4 take 0.69 to 0.85 of the time of their records in turn.

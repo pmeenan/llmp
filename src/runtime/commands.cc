@@ -87,6 +87,24 @@ std::expected<void, std::string> ApplyServiceDiagnosticEnvironment(ServingOption
     if (*alone != "0" && *alone != "1") return Error("LLMP_DIAGNOSTIC_PROMPTS_ALONE is 0 or 1");
     options.diagnostic_prompts_alone = *alone == "1";
   }
+  if (const auto rows = value("LLMP_DIAGNOSTIC_JOINED_PROMPT_ROWS")) {
+    std::uint32_t parsed = 0;
+    if (!Number(*rows, std::uint32_t{0}, UINT32_MAX, parsed))
+      return Error("LLMP_DIAGNOSTIC_JOINED_PROMPT_ROWS is a row count (0: unbounded)");
+    options.diagnostic_joined_prompt_rows = parsed;
+  }
+  // Read by the kernels themselves (kernels/ggml/ops_ext.h, which aborts on
+  // a malformed value); refused here first so a mistyped A/B arm fails at
+  // startup with a message instead of running the default tile order.
+  if (const auto group = value("LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP")) {
+    std::uint32_t parsed = 0;
+    // 65535: kernels::ggml::kMaxMmqColumnGroup (ops_ext.h), which this CPU
+    // build cannot include.
+    if (!Number(*group, std::uint32_t{0}, std::uint32_t{65535}, parsed))
+      return Error(
+          "LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP is 0 (upstream's tile order) or a column group of "
+          "1-65535 tiles");
+  }
   return {};
 }
 

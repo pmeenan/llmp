@@ -1,0 +1,39 @@
+{
+ "slice": "K1 (M3.5), 2026-11-05, second rule: patch 0014's column group derived from the device instead of a fixed 8 (review S3). Written after the derivation run k1c-micro1 and before every run it governs (the k1d-* jobs); each of those jobs prints this file's and the measured binary's SHA-256 first. prereg-k1.json stays frozen and governs only the k1-* jobs.",
+ "rule": {
+  "where": "third_party/patches/ggml/0014-llmp-mmq-column-groups.patch, mmq_llmp_column_group (dense stream-k products only; expert and batched products, the compact-expert path and the non-stream-k path keep upstream's order).",
+  "formula": "With L2 the device's L2 bytes (cudaDevAttrL2CacheSize via providers::DeviceFacts) and SMs its multiprocessor count: a dense product of ncols column tiles of J columns over K values groups only when 100 * ncols * J * K * 9/8 > mmq_llmp_sweep_l2_percent * L2; its group is SMs / mmq_llmp_group_sm_divisor column tiles, clamped to [1, ncols]. A group of ncols or more is upstream's order exactly. Unknown L2 (0) keeps upstream's order.",
+  "constants": {"mmq_llmp_sweep_l2_percent": 50, "mmq_llmp_group_sm_divisor": 3},
+  "on_gb10": "48 SMs: groups of 16 column tiles, so every product of at most 2,048 rows (16 tiles at J = 128) keeps upstream's order; 3,072 rows takes 16 + 8, 4,096 rows two groups of 16, 8,192 rows four."
+ },
+ "derivation": {
+  "run": "k1c-micro1 (spark-b, bench 6d83b502..., the placeholder build): ten dense shapes (Q4_K, Q6_K, Q8_0; K = 5,120, 6,144, 17,408) x rows 1,024, 1,536, 2,048, 3,072, 4,096, 8,192 x arms upstream, the placeholder rule, and forced groups 1, 2, 3, 4, 5, 7, 8, 10, 12, 14, 17, 21, 25, 28, 34; 31 interleaved samples each, L2 flushed. Summary: derive-k1c-summary.json.",
+  "findings": [
+   "The L2-share group (placeholder: 50% of L2 / one column tile's Q8_1 bytes) is 5 tiles at K = 17,408. Q6_K ffn_down (17,408 x 5,120) is slower than upstream's order with it at every width up to 4,096 rows (1.065, 1.104, 1.104, 1.094, 1.060), and with the fixed 8 at 1,536-4,096 rows (1.058, 1.056, 1.039, 1.024). No group helps it at 2,048 rows (best, 12: 1.032).",
+   "A sweep / L2 threshold cannot separate the cases: Q6_K ffn_down at 2,048 rows (sweep 1.59 L2) must keep upstream's order, while every K = 5,120 shape at 4,096 rows (sweep 0.94 L2) gains 8-26% from groups. No (sweep %, group % of L2) pair in {50..250} x {25..125} keeps every cell within the noise band below and more than a 5% geometric-mean gain at 4,096-8,192 rows (best such pair: sweep > 200%, group 125%, geometric mean 0.951).",
+   "A group counted in column tiles is flat across shapes: groups of 12-17 (SMs/4 to SMs/3 on 48 SMs) are within noise of the best group in every shape past 2,048 rows, including Q6_K ffn_down (3,072 rows: 12 0.997, 14 1.006, 17 1.009; 4,096: 0.981, 1.021, 0.982). Groups of 21 and more give back part of the win at 8,192 rows (Q8_0 ffn_up: 17 0.570, 34 0.709).",
+   "Groups of 17 tiles taken wherever they split the columns (so upstream's order up to 2,048 rows) scored worst cell 1.009 and geometric mean 0.755 over the twenty 4,096- and 8,192-row cells; the fixed 8 (K1's first rule) scored worst cell 1.116 (Q6_K attn_out, 1,536 rows; Q6_K ffn_down 1.056-1.058 at 1,536-2,048) and geometric means 0.883 / 0.681 at 4,096 / 8,192 rows, against 17's 0.856 / 0.666. Groups of 12 and 14 at the same widths: geometric means 0.889 / 0.864 at 4,096 rows. 16 = SMs/3 lies inside the flat range and is measured directly in the adoption run below.",
+   "Sweep threshold: every product past 2,048 rows in the run has a sweep of at least 0.70 L2 and gains from groups there, so the data bound the threshold from above only; 50% keeps upstream's order on a device whose L2 holds the sweep twice over."
+  ]
+ },
+ "noise_band": {
+  "source": "k1c-micro1's A/A pairs: 22 cells where the placeholder rule's arm is upstream's order (rule group >= tiles), and 38 cells where it equals one forced group arm (same order, separate arms). |median ratio - 1| over the 60: p90 2.5%, p95 4.2%, max 13.5% (Q8_0 ssm_out 3,072 rows).",
+  "band": 0.042
+ },
+ "adoption_bar": {
+  "run": "k1d-micro on the final binary: job.sh micro --rows 1024,1536,2048,3072,4096,8192 --splits '' --groups 8,12,16,17 --samples 31, twice in one job (passes A and B, two processes). A cell's value is the geometric mean of the two passes' median whole / upstream ratios.",
+  "no_regression": "Every cell (ten shapes x six widths, the 2,048 column included) <= 1 + band = 1.042.",
+  "wins_kept": "At 4,096 and at 8,192 rows separately, the ten-shape geometric mean of whole / upstream <= 1.02 x that of g8 / upstream (K1's fixed group) in the same run, and <= 0.958 (a win beyond the band).",
+  "decision": "Adopt the rule if both hold. If either fails, the rule is not adopted as is; the failure is reported with the data and no rerun is taken to replace it."
+ },
+ "model_checks": {
+  "ab": "Qwen3.8-27B Q4_K_M (F1, arms.py qwen27) and Muse Glimmer 30B Q4_K_M (F3, arms.py muse): one 8,192-ID prompt at chunks 2,048 and 4,096, both MMQ arms in one job per model (grouped first in one, upstream first in the other, as in K1), five timed waves an arm. Reported, not gated: the speed gate below is the gate. At chunk 2,048 the rule keeps upstream's order on a GB10, so that column is an A/A.",
+  "cap": "job.sh cap (prereg-k1.json's cells and decision rule, unchanged), rerun on the final binary.",
+  "qgates": "F1 (qwen27) and F3 (muse) retained Q-gates at chunk 4,096 (K1_QG_ONLY=1), their unchanged bounds files. Chunk 2,048 is not re-gated: the rule keeps upstream's order there, which the chunk-512 and earlier gates already cover."
+ },
+ "speed_gate": {
+  "families": "deepseek, qwen38-gguf, llama32 (tools/speed_gate.py, unchanged family constants), fresh output directories, both arms the final binary: old = LLMP_DIAGNOSTIC_MMQ_COLUMN_GROUP=0, new = unset. Plus two llama32 A/A blocks (both arms =0) to read the position effect.",
+  "rule": "docs/experiments/m36-final/README.md's tiered rule (registered 2026-10-16), unchanged, as prereg-k1.json states it: tier 1 is two ABBA blocks, passing a family whose every gated metric has a two-block mean slowdown of at most +0.5%; otherwise tier 2, speed_gate.py's full gate in the same directory, passing only on its PASS verdict. peak_gib is reported, not gated."
+ },
+ "bounds_frozen": "This file is not edited after the first job it governs starts."
+}

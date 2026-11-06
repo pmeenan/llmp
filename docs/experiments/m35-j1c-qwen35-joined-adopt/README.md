@@ -90,7 +90,7 @@ The brief's second item (qwen35's 4,096-row default chunk against 1,024)
 was withdrawn by the orchestrator: slice K1 is chasing the per-row slowdown
 of wide `mul_mat_q` launches in the kernel, the same cause as that gap and
 as the 2,048-row cap. **If K1 removes the slowdown, the cap may become
-unnecessary**; it stays until a measurement says so.
+unnecessary**; it stays until a measurement says so. (Slice K1 measured it: with grouped MMQ tiles, wider joined steps are about as fast as 2,048 rows, not faster, so the cap stays; [report](../m35-k1-mmq-width/README.md#the-joined-step-cap-with-k1-j1cs-2048-rows).)
 
 ## 2. Final runs (spark, final tree)
 

@@ -12,6 +12,10 @@ loopback), posts the exact IDs as a literal completion with `max_tokens` 0 and
 `prompt_logprobs` 20, and writes scores.jsonl in collect_reference's format:
 one line a scored position with the target's NLL (the runtime's double
 log-sum-exp over the full row) and the 20 highest log probabilities.
+
+F1_RUNTIME_ENV (NAME=VALUE pairs, comma separated) sets the runtime's own
+diagnostic switches, which speed_gate's Service otherwise strips (slice K1's
+matched A/B, ../m35-k1-mmq-width/).
 """
 from __future__ import annotations
 
@@ -70,8 +74,12 @@ def start(args, out: pathlib.Path, slots: int, context: int, chunk: int) -> Serv
     receipt = {"runtime": str(args.runtime),
                "runtime_sha256": hashlib.sha256(args.runtime.read_bytes()).hexdigest(),
                "artifact": args.artifact, "config": cfg.read_text()}
+    runtime_env = dict(item.split("=", 1)
+                       for item in os.environ.get("F1_RUNTIME_ENV", "").split(",") if item)
+    if runtime_env:
+        receipt["runtime_env"] = runtime_env
     (out / "launch.json").write_text(json.dumps(receipt, indent=2) + "\n")
-    service = Service(args.runtime, cfg, out, PORT, {})
+    service = Service(args.runtime, cfg, out, PORT, runtime_env)
     ready = service.wait_ready(timeout=600)
     print(f"ready in {ready:.1f} s", flush=True)
     return service
