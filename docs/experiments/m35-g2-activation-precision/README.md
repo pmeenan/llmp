@@ -15,8 +15,7 @@ the prefill speed is follow-up [G6](#follow-up-g6). DeepSeek V4 Flash 0731
 changes too (two MXFP4 expert-down layers): it was re-gated on quality in
 G2c, and its moved pins re-recorded
 ([section](#deepseek-v4-and-dspark-g2c)). Drafter stages keep FP4 while the
-key is unset; that clause is the orchestrator's call, pending owner
-review. Other archived FP4 GGUFs change behaviour without a re-gate
+key is unset; the owner accepted that clause (2026-11-06). Other archived FP4 GGUFs change behaviour without a re-gate
 ([list](#other-fp4-checkpoints)). The numbers that
 govern are those of the final tree (main `f7e3f5d4`, with G1's F32
 products, plus this slice; [section](#final-tree-g2b-main-f7e3f5d4)). The

@@ -305,7 +305,7 @@ identity, not state, and is set only on stages with FP4 weights on a device
 with FP4 tensor cores (elsewhere the key is a no-op, and the settings report
 says "no effect"). While the key is unset, drafter stages keep FP4
 activations, since verification decides every token (D-130's drafter
-clause, the orchestrator's call pending owner review); an explicit
+clause, accepted by the owner); an explicit
 `"q8_1"` puts the drafter on Q8_1 too. The settings report's reason names
 what the target and the drafter each take. The vector kernels
 (decode up to eight rows) and llmpalooza's own FP4 kernels (the W4A4 grouped

@@ -39,7 +39,7 @@ one Spark and on two.
 
 ---
 
-## D-130: FP4 weights' products take Q8_1 activations by default; FP4 activations are a per-alias opt-in (2026-11-06, status: the Q8_1 default accepted by the owner 2026-11-06; the drafter clause decided by the orchestrator, owner review pending; slice G2; applies AGENTS.md rule 11)
+## D-130: FP4 weights' products take Q8_1 activations by default; FP4 activations are a per-alias opt-in (2026-11-06, status: the Q8_1 default accepted by the owner 2026-11-06; the drafter clause accepted by the owner 2026-11-06 ("Keep drafter FP4"); slice G2; applies AGENTS.md rule 11)
 
 **Decision.** Products of FP4 weights (MXFP4 and NVFP4 in GGML block
 layouts) that GGML's tile kernel runs pack their activations to Q8_1, as
@@ -55,8 +55,8 @@ choice is set only where it acts (a stage with FP4 weights on a device with
 FP4 tensor cores), so elsewhere it is a no-op that leaves plan identity
 alone, and the settings report says so.
 
-**Drafter clause (the orchestrator's call, pending owner review; the owner's
-decision quoted below covers only the Q8_1 default).** While the alias
+**Drafter clause (proposed by the orchestrator; accepted by the owner
+2026-11-06: "Keep drafter FP4").** While the alias
 leaves the key unset, drafter stages keep FP4 packing: verification decides
 every token, so a drafter's numerics change only acceptance and speed. An
 explicit `"q8_1"` turns it off for the drafter too, so the alias's setting

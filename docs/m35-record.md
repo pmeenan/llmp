@@ -2394,8 +2394,7 @@ per-alias mode. The slice makes Q8_1 the default and adds
     0.9% slower, C4 speculative decode 5.1% faster.
   - DSpark's FP4 against Q8_1: the same C1 acceptance (0.651); at C4,
     0.622 against 0.617 and +1.9% decode.
-  - D-130's drafter clause is marked the orchestrator's call, pending owner
-    review.
+  - D-130's drafter clause was accepted by the owner (2026-11-06).
   - An explicit `"q8_1"` now puts the drafter on Q8_1 too
     (`runtime::Fp4Activations`). The choice is a no-op on stages without
     FP4 weights or devices without FP4 tensor cores. The settings report
