@@ -1985,6 +1985,8 @@ target_link_libraries(fusion_ranks_test PRIVATE llmp_execution llmp_planner llmp
 llmp_gtest(fusion_ranks_test TEST_PREFIX unit. PROPERTIES LABELS unit)
 
 add_executable(m35_qualification_test m35_format_and_kernel_qualification_test.cc)
+# Before its first gtest_discover_tests (the CUDA one below), which reads the emulator.
+llmp_test_executable(m35_qualification_test)
 target_link_libraries(m35_qualification_test PRIVATE
   llmp_ggml_tensors
   llmp_components

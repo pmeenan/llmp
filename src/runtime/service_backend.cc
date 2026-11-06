@@ -311,7 +311,17 @@ std::expected<api::Completion, api::Error> NodeBackend::SerialChat(Llm& l,
     }
     return capacity(std::move(generated), "the generation failed: ");
   };
-  auto ran = needs_model ? server_.InRequest(*m, run) : Status{};
+  bool opening_refused = false;
+  auto ran = needs_model ? InRequestRelieving(l, run, exchange, opening_refused) : Status{};
+  if (!ran && opening_refused) {
+    if (!exchange.Continue()) return so_far(0);
+    Say(log_, std::format("{}'s request could not open for room: refused", m->name()));
+    return std::unexpected(Failure(503,
+                                   "the request's conversation state could not be made resident "
+                                   "for room: " +
+                                       ran.error(),
+                                   "capacity_refused"));
+  }
   if (!ran) {
     if (server_.node().TakeHangCancelled()) {
       return std::unexpected(RecoverFromHang(*m, std::format("{}'s request", m->name())));
@@ -509,38 +519,51 @@ std::expected<api::Completion, api::Error> NodeBackend::Complete(
   // request, and a refusal it still meets fails the request alone.
   const ScopedReclaim reclaim(llm, SerialReclaim(llm));
   SerialCapacity capacity(llm);
-  auto ran = server_.InRequest(*model, [&]() -> Status {
-    if (auto cleared = llm.Clear(); !cleared) {
-      return cleared;
-    }
-    std::vector<float> last;
-    const PrefillGoOn go_on = [&](std::uint32_t rows) {
-      return exchange.Next(Phase::kPrefill, rows);
-    };
-    if (score_prompt) {
-      if (!add_prompt(tokens.front(), {}, true)) {
-        prefill.stopped = true;
-        return {};
-      }
-      if (auto scored = llm.ScorePrompt(
-              tokens, last,
-              [&](std::int32_t id, std::span<const float> row) {
-                return add_prompt(id, row, false);
-              },
-              go_on, &prefill);
-          !scored) {
-        return capacity(scored, "the prompt could not be processed: ");
-      }
-    } else if (auto filled = llm.Prefill(tokens, last, go_on, &prefill); !filled) {
-      return capacity(filled, "the prompt could not be processed: ");
-    }
-    prompt_rows.Finish();  // same boundary flush as prompt_text, never carried into generation
-    if (prefill.stopped || !exchange.Continue() || max_tokens == 0 ||
-        !exchange.Next(Phase::kDecode, 0)) {
-      return {};
-    }
-    return capacity(llm.Generate(last, options, generation), "the generation failed: ");
-  });
+  bool opening_refused = false;
+  auto ran = InRequestRelieving(
+      llm,
+      [&]() -> Status {
+        if (auto cleared = llm.Clear(); !cleared) {
+          return cleared;
+        }
+        std::vector<float> last;
+        const PrefillGoOn go_on = [&](std::uint32_t rows) {
+          return exchange.Next(Phase::kPrefill, rows);
+        };
+        if (score_prompt) {
+          if (!add_prompt(tokens.front(), {}, true)) {
+            prefill.stopped = true;
+            return {};
+          }
+          if (auto scored = llm.ScorePrompt(
+                  tokens, last,
+                  [&](std::int32_t id, std::span<const float> row) {
+                    return add_prompt(id, row, false);
+                  },
+                  go_on, &prefill);
+              !scored) {
+            return capacity(scored, "the prompt could not be processed: ");
+          }
+        } else if (auto filled = llm.Prefill(tokens, last, go_on, &prefill); !filled) {
+          return capacity(filled, "the prompt could not be processed: ");
+        }
+        prompt_rows.Finish();  // same boundary flush as prompt_text, never carried into generation
+        if (prefill.stopped || !exchange.Continue() || max_tokens == 0 ||
+            !exchange.Next(Phase::kDecode, 0)) {
+          return {};
+        }
+        return capacity(llm.Generate(last, options, generation), "the generation failed: ");
+      },
+      exchange, opening_refused);
+  if (!ran && opening_refused) {
+    Say(log_,
+        std::format("{}'s literal completion could not open for room: refused", model->name()));
+    return std::unexpected(Failure(503,
+                                   "the request's conversation state could not be made resident "
+                                   "for room: " +
+                                       ran.error(),
+                                   "capacity_refused"));
+  }
   if (!ran) {
     if (server_.node().TakeHangCancelled()) {
       return std::unexpected(RecoverFromHang(*model, "a literal completion"));
@@ -1006,6 +1029,22 @@ Llm::CapacityReclaim NodeBackend::SerialReclaim(Llm& model) {
     const std::uint64_t needed = std::max<std::uint64_t>(model.RefusedBytes(refused), kExtentBytes);
     return server_.RelieveRefusedState(needed) >= needed;
   };
+}
+
+Status NodeBackend::InRequestRelieving(Llm& model, const std::function<Status()>& body,
+                                       api::Exchange& exchange, bool& refused) {
+  auto ran = server_.InRequest(model, body, &refused);
+  while (!ran && refused && exchange.Continue()) {
+    const std::uint64_t needed =
+        std::max<std::uint64_t>(model.RefusedBytes(model.default_branch()), kExtentBytes);
+    const std::uint64_t relieved = server_.RelieveRefusedState(needed);
+    Say(log_,
+        std::format("{}'s request lease was refused for room: {} of {} bytes relieved{}",
+                    model.name(), relieved, needed, relieved < needed ? "" : ", opening again"));
+    if (relieved < needed) break;
+    ran = server_.InRequest(model, body, &refused);
+  }
+  return ran;
 }
 
 void NodeBackend::RefusedAlone(const Llm& model) {

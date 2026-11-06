@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <expected>
 #include <memory>
@@ -32,6 +33,28 @@
 #include "platform/host_probe.h"
 #include "providers/device_runtime.h"
 
+// ThreadSanitizer's runtime owns the global operator new[]/delete[] (it
+// defines them itself, so a second definition fails to link). Under TSan the
+// counting hook is not built and the allocation-count assertions are skipped
+// (LLMP_ARENA_EXPECT_*); the rest of each test still runs.
+#if defined(__SANITIZE_THREAD__)
+#define LLMP_ARENA_COUNTING 0
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define LLMP_ARENA_COUNTING 0
+#endif
+#endif
+#ifndef LLMP_ARENA_COUNTING
+#define LLMP_ARENA_COUNTING 1
+#endif
+#if LLMP_ARENA_COUNTING
+#define LLMP_ARENA_EXPECT_EQ(a, b) EXPECT_EQ(a, b)
+#define LLMP_ARENA_EXPECT_GT(a, b) EXPECT_GT(a, b)
+#else
+#define LLMP_ARENA_EXPECT_EQ(a, b) static_cast<void>(0)
+#define LLMP_ARENA_EXPECT_GT(a, b) static_cast<void>(0)
+#endif
+
 namespace {
 // Watch only the descriptor arena's exact byte-array request, not diagnostic
 // strings or the test framework's allocations. Fixed slots allocate nothing.
@@ -47,6 +70,7 @@ struct WatchScope {
 };
 }  // namespace
 
+#if LLMP_ARENA_COUNTING
 void* operator new[](std::size_t bytes) {
   void* pointer = std::malloc(bytes == 0 ? 1 : bytes);
   if (!pointer) std::abort();
@@ -78,6 +102,7 @@ void operator delete[](void* pointer) noexcept {
   std::free(pointer);
 }
 void operator delete[](void* pointer, std::size_t) noexcept { ::operator delete[](pointer); }
+#endif  // LLMP_ARENA_COUNTING
 
 namespace {
 namespace co = llmp::components;
@@ -103,7 +128,7 @@ struct Probe {
     if (native_bytes != 0 && bytes == native_bytes) {
       ++native_refunds;
       // Destruction without transfer must free the actual arena first.
-      if (!transferring) EXPECT_EQ(watch->live, retained_arenas);
+      if (!transferring) LLMP_ARENA_EXPECT_EQ(watch->live, retained_arenas);
     }
     paid->Release(bytes);
   }
@@ -193,6 +218,10 @@ struct Retire {
 class GgmlConstructionGpu : public testing::TestWithParam<bool> {
  protected:
   void SetUp() override {
+#if !LLMP_ARENA_COUNTING
+    std::printf(
+        "[  NOTE   ] ThreadSanitizer build: the arena allocation-count assertions are skipped\n");
+#endif
     life.reset(new Life);
     auto opened = life->node.Open();
     ASSERT_TRUE(opened) << (opened ? "" : opened.error());
@@ -269,7 +298,7 @@ TEST_P(GgmlConstructionGpu, MissingPartialAndRefusedFunderCannotAllocateNativeSt
   ASSERT_FALSE(missing);
   EXPECT_NE(missing.error().find("paid backend funder"), std::string::npos);
   EXPECT_EQ(probe->requests, requests);
-  EXPECT_EQ(probe->watch->allocations, 0U);
+  LLMP_ARENA_EXPECT_EQ(probe->watch->allocations, 0U);
   ASSERT_NO_FATAL_FAILURE(Fund(GetParam()));
 }
 
@@ -370,14 +399,15 @@ TEST_P(GgmlConstructionGpu, ReportsUseTheSamePayerWithoutRequiringADeclaration) 
   auto refused = en::BuildComponentProgram(io, independent, {}, addresses, {});
   ASSERT_FALSE(refused);
   EXPECT_NE(refused.error().find("report inventory could not be funded"), std::string::npos);
-  EXPECT_GT(probe->watch->allocations, 0U);  // The separately funded native loan succeeded.
-  EXPECT_EQ(probe->watch->report_allocations, 0U);
-  EXPECT_EQ(probe->watch->live, 0U);
+  LLMP_ARENA_EXPECT_GT(probe->watch->allocations,
+                       0U);  // The separately funded native loan succeeded.
+  LLMP_ARENA_EXPECT_EQ(probe->watch->report_allocations, 0U);
+  LLMP_ARENA_EXPECT_EQ(probe->watch->live, 0U);
   EXPECT_EQ(probe->paid->used(), baseline);
   probe->refuse_report = false;
   auto result = en::BuildComponentProgram(io, independent, {}, addresses, {});
   ASSERT_TRUE(result) << (result ? "" : result.error());
-  EXPECT_EQ(probe->watch->report_allocations, 1U);
+  LLMP_ARENA_EXPECT_EQ(probe->watch->report_allocations, 1U);
   EXPECT_GT(probe->paid->used(), baseline + inventory->bytes);
   const auto retained = (*result)->host_bytes();
   ASSERT_TRUE(probe->paid->Charge(retained));
@@ -387,7 +417,7 @@ TEST_P(GgmlConstructionGpu, ReportsUseTheSamePayerWithoutRequiringADeclaration) 
   (*result)->ConstructionPaid();
   EXPECT_EQ(probe->paid->used(), baseline + retained);
   result->reset();
-  EXPECT_EQ(probe->watch->live, 0U);
+  LLMP_ARENA_EXPECT_EQ(probe->watch->live, 0U);
   probe->paid->Release(retained);
   EXPECT_EQ(probe->paid->used(), baseline);
 }
@@ -439,13 +469,14 @@ TEST_P(GgmlConstructionGpu, LoansSurviveReturnAndTransferOnlyAfterRetainedPaymen
   auto denied = life->backend->Lower({*plan, io, addresses});
   ASSERT_FALSE(denied);
   EXPECT_NE(denied.error().find("not funded"), std::string::npos);
-  EXPECT_EQ(probe->watch->allocations, 0U);  // Admission precedes TensorArena allocation.
+  LLMP_ARENA_EXPECT_EQ(probe->watch->allocations,
+                       0U);  // Admission precedes TensorArena allocation.
   EXPECT_EQ(probe->paid->used(), baseline);
   probe->refuse = false;
   const co::GraphBuildIO wrong_ports{*graph, {}, graph->outputs(), {}};
   EXPECT_FALSE(life->backend->Lower({*plan, wrong_ports, addresses}));
   EXPECT_EQ(probe->paid->used(), baseline);
-  EXPECT_EQ(probe->watch->live, 0U);
+  LLMP_ARENA_EXPECT_EQ(probe->watch->live, 0U);
   auto invalid = en::BuildComponentProgram(
       io, backend, {}, addresses, {}, std::nullopt,
       [](const kn::LowerInput&, const kn::StepProgram&) -> en::Status {
@@ -454,17 +485,17 @@ TEST_P(GgmlConstructionGpu, LoansSurviveReturnAndTransferOnlyAfterRetainedPaymen
       table.owner);
   ASSERT_FALSE(invalid);
   EXPECT_EQ(invalid.error(), "deliberate validator refusal");
-  EXPECT_GT(probe->watch->allocations, 0U);
-  EXPECT_EQ(probe->watch->live, 0U);
+  LLMP_ARENA_EXPECT_GT(probe->watch->allocations, 0U);
+  LLMP_ARENA_EXPECT_EQ(probe->watch->live, 0U);
   EXPECT_EQ(probe->paid->used(), baseline);
   {
     auto abandoned = life->backend->Lower({*plan, io, addresses});
     ASSERT_TRUE(abandoned) << (abandoned ? "" : abandoned.error());
-    EXPECT_EQ(probe->watch->live, 1U);
+    LLMP_ARENA_EXPECT_EQ(probe->watch->live, 1U);
     EXPECT_EQ(probe->paid->used(), baseline + inventory->bytes);
   }
   EXPECT_EQ(probe->paid->used(), baseline);
-  EXPECT_EQ(probe->watch->live, 0U);
+  LLMP_ARENA_EXPECT_EQ(probe->watch->live, 0U);
   // The outer ReportedProgram has its own loan slot; the inner native payment
   // must not consume it. This models the actual ComponentStepSource handoff.
   constexpr std::uint64_t compiler_bytes = kMiB;
@@ -482,13 +513,13 @@ TEST_P(GgmlConstructionGpu, LoansSurviveReturnAndTransferOnlyAfterRetainedPaymen
   probe->transferring = true;
   (*result)->ConstructionPaid();
   EXPECT_EQ(probe->paid->used(), baseline + retained);
-  EXPECT_EQ(probe->watch->live, 1U);  // Native storage is still retained.
+  LLMP_ARENA_EXPECT_EQ(probe->watch->live, 1U);  // Native storage is still retained.
   const auto refunds = probe->native_refunds;
   (*result)->ConstructionPaid();
   EXPECT_EQ(probe->native_refunds, refunds);
   EXPECT_EQ(probe->paid->used(), baseline + retained);
   result->reset();
-  EXPECT_EQ(probe->watch->live, 0U);
+  LLMP_ARENA_EXPECT_EQ(probe->watch->live, 0U);
   probe->paid->Release(retained);
   EXPECT_EQ(probe->paid->used(), baseline);
 }
@@ -530,8 +561,8 @@ TEST_P(GgmlConstructionGpu, PostLowerScratchRefusalDestroysArenaBeforeRefund) {
   ASSERT_FALSE(failed);
   EXPECT_NE(failed.error().find("bitonic kernel's 32-bit indexing"), std::string::npos)
       << failed.error();
-  EXPECT_GT(probe->watch->allocations, 0U);
-  EXPECT_EQ(probe->watch->live, 0U);
+  LLMP_ARENA_EXPECT_GT(probe->watch->allocations, 0U);
+  LLMP_ARENA_EXPECT_EQ(probe->watch->live, 0U);
   EXPECT_EQ(probe->paid->used(), baseline);
   EXPECT_EQ(probe->native_refunds, 1U);
 }
@@ -595,21 +626,21 @@ TEST_P(GgmlConstructionGpu, ImageGeometryReplacementFailureKeepsThePaidCachedPro
       table.owner);
   ASSERT_FALSE(invalid);
   EXPECT_EQ(invalid.error(), "replacement cache admission refused");
-  EXPECT_EQ(probe->watch->live, 1U);
+  LLMP_ARENA_EXPECT_EQ(probe->watch->live, 1U);
   EXPECT_EQ(probe->paid->used(), baseline + retained);
   // A second candidate can also be denied before an arena exists. The old
   // geometry's output ports and retained ownership survive both refusals.
-  const auto allocated = probe->watch->allocations;
+  [[maybe_unused]] const auto allocated = probe->watch->allocations;
   probe->refuse = true;
   EXPECT_FALSE(en::BuildComponentProgram(candidate, backend, {}, addresses, {}, std::nullopt, {},
                                          table.owner));
-  EXPECT_EQ(probe->watch->allocations, allocated);
+  LLMP_ARENA_EXPECT_EQ(probe->watch->allocations, allocated);
   EXPECT_EQ((*cached)->outputs().front().bytes, original_bytes);
   EXPECT_EQ(probe->paid->used(), baseline + retained);
   probe->refuse = false;
   cached->reset();
   probe->retained_arenas = 0;
-  EXPECT_EQ(probe->watch->live, 0U);
+  LLMP_ARENA_EXPECT_EQ(probe->watch->live, 0U);
   probe->paid->Release(retained);
   EXPECT_EQ(probe->paid->used(), baseline);
 }

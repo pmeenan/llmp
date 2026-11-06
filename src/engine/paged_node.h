@@ -1008,8 +1008,10 @@ class PagedNode {
   }
   // `body` run as one request on `stream` over `closure` (BeginRequest,
   // then EndRequest whatever `body` returned): its failure, else the end's.
+  // `over_budget`, if given, is true only when the request was refused for
+  // room before it opened (BeginRequest's): `body` never ran, nothing leased.
   Status WithRequest(std::uint32_t stream, const catalog::Closure& closure, std::string_view what,
-                     const std::function<Status()>& body);
+                     const std::function<Status()>& body, bool* over_budget = nullptr);
   // The stream's StepTimes since the last call, which resets them.
   StepTimes TakeTimes(std::uint32_t stream);
   // Whether a request's steps run directly (NodeSettings::direct_steps), and

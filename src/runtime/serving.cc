@@ -1637,12 +1637,13 @@ Served* Server::Find(std::string_view name) {
   return nullptr;
 }
 
-Status Server::InRequest(Served& m, const std::function<Status()>& body) {
+Status Server::InRequest(Served& m, const std::function<Status()>& body, bool* capacity_refused) {
+  if (capacity_refused) *capacity_refused = false;
   if (auto selected = m.PrepareDefaultRequest(); !selected) {
     return selected;
   }
   auto ran = node_.WithRequest(m.paged().stream(), m.request_closure(),
-                               std::format("{}'s request", m.name()), body);
+                               std::format("{}'s request", m.name()), body, capacity_refused);
   if (ran) return RecordWeightUse(m);
   return ran;
 }

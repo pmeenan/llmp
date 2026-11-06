@@ -2524,3 +2524,49 @@ per-alias mode. The slice makes Q8_1 the default and adds
     `-L gpu -LE 'models|timing'` set passes 559/559, with one disabled
     timing test not run (`g3c-final-gpu`).
 - **Not done:** G7 and backlog T6 (the scoring outputs are held twice).
+
+## T2–T4: TSan link, long-context benchmark artifact, capacity refusal is a 503 (2026-11-06)
+
+Three small backlog items, one slice (worktree `m35/t234`).
+
+- **T2.** `ggml_step_program_gpu_test` defined global `operator new[]`/`delete[]`
+  to count the descriptor arena's allocations, which TSan's runtime also
+  defines, so `cross-tsan` could not link the preset (V1's note above). Under
+  `__SANITIZE_THREAD__` or `__has_feature(thread_sanitizer)` the hook is not
+  built and the allocation-count assertions (`LLMP_ARENA_EXPECT_*`) compile to
+  nothing; the fixture prints a `[  NOTE   ]` line saying so, and every other
+  assertion of each test still runs. Normal builds keep every assertion.
+  Linking was not the only thing between the preset and a remote run:
+  `m35_qualification_test`'s first `gtest_discover_tests` ran before
+  `llmp_test_executable`, so CTest listed its tests with an empty executor and
+  every cross-preset `ctest` died in discovery on the workstation (`qemu-aarch64:
+  Could not open '/lib/ld-linux-aarch64.so.1'`). `tests/unit/CMakeLists.txt` now
+  sets the emulator right after `add_executable`. Shown: `cross-tsan` builds
+  whole (`EXIT 0`) and `tools/build test cross-tsan --host spark-b -R
+  GgmlConstructionGpu` runs the test's 18 cases on `spark-b` (each prints the
+  note), with no ThreadSanitizer report.
+- **T3.** `benchmarks/long_context_tasks.h` `kArtifact` is the current
+  DeepSeek V4 Flash import `01a5e5ba5a91…2043f13` (`tests/unit/data/v1_frozen/v1-ids.json`,
+  `deepseek` target) in place of `d2046349e81d…`. The benchmark checks the
+  artifact's architecture (`deepseek4`) and a `-00001-of-` `.kv.gguf`
+  source-metadata file, both present in the current import's manifest. A
+  prepared receipt written for the old ID names it (`artifact`), so tasks
+  must be prepared again for the new artifact before a run; none was run
+  here. `d2046349e81d` is no longer referenced by code (docs/experiments
+  and model-support.md name it as history), so the copy kept on `spark` can be
+  deleted.
+- **T4.** `Server::InRequest` (and `PagedNode::WithRequest`) now report when
+  the request's lease was refused for room before it opened
+  (`WorkError::kOverBudget`: nothing leased, `body` never ran).
+  `NodeBackend::InRequestRelieving` has `RelieveRefusedState` free what the
+  default slot fell short and opens again while relief makes room; refused
+  still, the chat and literal routes answer 503 `capacity_refused` and log
+  it, instead of `Fail` (a 500 and the runtime stopping). A body that meets a
+  capacity refusal after the lease opened is unchanged: it fails the request
+  alone with a 500 (runtime-serving.md). Test:
+  `WeightFilesServingGpu.ARequestThatCannotOpenForRoomIsRefusedAndTheRuntimeGoesOn`
+  (Gemma 2): the state evicted and the budget lowered below the occupancy, the
+  request is a 503 `capacity_refused` with the backend healthy, and the next
+  request, with the budget restored, is served. Before the fix, a variant of
+  the test with the budget equal to the occupancy ended in `the completion
+  failed; the runtime is stopping` (job `t234-t4c`, spark-b).

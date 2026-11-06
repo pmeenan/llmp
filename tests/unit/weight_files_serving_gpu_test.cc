@@ -260,6 +260,16 @@ class ActivationExchange final : public rt::api::Exchange {
   bool Continue() override { return false; }
 };
 
+// An exchange that lets the request run to its end.
+class RunningExchange final : public rt::api::Exchange {
+ public:
+  bool Admit(const Admission&) override { return true; }
+  bool Next(rt::Phase, std::uint64_t) override { return true; }
+  bool Reasoning(std::string_view) override { return true; }
+  bool Content(std::string_view) override { return true; }
+  bool Continue() override { return true; }
+};
+
 TEST_F(WeightFilesServingGpu, OnlyTheResidentModelsShardsStayOpenAcrossSwitches) {
   // Registered and set up: nothing of either is open.
   EXPECT_EQ(OpenBeneath(gemma2), 0U);
@@ -427,6 +437,50 @@ TEST_F(WeightFilesServingGpu, FinishedMeasurementKeepsItsEndpointAcrossLaterSwap
   EXPECT_EQ(first.handed_off, handed_off);
   EXPECT_EQ(first.released_unused, released_unused);
   EXPECT_EQ(first.occupancy_released, occupancy);
+}
+
+// T4: a serial request whose default slot's initial state cannot be made
+// resident (the execution budget left no room for it) is answered 503
+// capacity_refused, not 500, and the runtime stays healthy: the same request
+// is served once the room exists.
+TEST_F(WeightFilesServingGpu, ARequestThatCannotOpenForRoomIsRefusedAndTheRuntimeGoesOn) {
+  auto memory = std::make_shared<rt::RequestMemory>(rt::kRequestMemoryFloor);
+  rt::service_detail::NodeBackend backend(*server, config, memory, log);
+  RunningExchange exchange;
+  // The slot's state exists after one served request; it is then taken out
+  // of residence, so the next request's lease must make it resident again.
+  ASSERT_TRUE(backend.Complete(Request("gemma2"), exchange));
+  auto* llm = dynamic_cast<rt::Llm*>(g2);
+  ASSERT_NE(llm, nullptr);
+  auto& node = server->node();
+  const auto budget = node.budget();
+  const auto evicted = node.Evict(llm->state());
+  ASSERT_TRUE(evicted) << llmp::test_support::Failed(evicted).value_or("");
+  std::uint64_t occupied = 0;
+  ASSERT_TRUE(node.Call(
+      [&]() -> rt::Status {
+        occupied = node.catalog().OccupancyOf(node.domain()).Total().value();
+        return {};
+      },
+      "reading the occupancy"));
+  // A budget below what is occupied, the state out of residence: no room for
+  // it however much the reclaim order frees of the conversation.
+  auto applied = node.SetBudget(llmp::base::Bytes(occupied - 256 * 1024 * 1024));
+  ASSERT_TRUE(applied) << llmp::test_support::Failed(applied).value_or("");
+  ASSERT_LT(applied->value(), occupied) << "the budget was not lowered below what is occupied";
+  const auto refused = backend.Complete(Request("gemma2"), exchange);
+  // Restore the room before any assertion can end the test.
+  ASSERT_TRUE(node.SetBudget(budget));
+  ASSERT_FALSE(refused) << "the request was served with no room: the test did not reach the refusal"
+                        << Log();
+  EXPECT_EQ(refused.error().status, 503) << refused.error().message << "\n" << Log();
+  EXPECT_EQ(refused.error().code, "capacity_refused");
+  EXPECT_NE(Log().find("could not open for room"), std::string::npos) << Log();
+  EXPECT_TRUE(backend.healthy()) << backend.failure();
+  const auto next = backend.Complete(Request("gemma2"), exchange);
+  ASSERT_TRUE(next) << llmp::test_support::Failed(next, &rt::api::Error::message).value_or("")
+                    << Log();
+  EXPECT_TRUE(backend.healthy()) << backend.failure();
 }
 
 }  // namespace

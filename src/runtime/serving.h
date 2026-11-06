@@ -2139,7 +2139,12 @@ class Server {
   Status FinishSwap(SwapParts& parts);
   // `body` as one request of `m` (D-093): its closure leased once, every
   // job of `body` a step under it.
-  Status InRequest(Served& m, const std::function<Status()>& body);
+  // `capacity_refused`, if given, is true only when the request was refused
+  // for room before it opened (the default slot's initial state could not be
+  // made resident): `body` never ran and nothing is held, so the caller may
+  // relieve (RelieveRefusedState) and call again.
+  Status InRequest(Served& m, const std::function<Status()>& body,
+                   bool* capacity_refused = nullptr);
   // A cooperative cohort retains one stream lease between completed units.
   // The selected branch set can change only at such a boundary. The caller
   // ends this lease before changing models or freeing the cohort owner.

@@ -1130,8 +1130,9 @@ Status PagedNode::EndRequest(std::uint32_t stream) {
 }
 
 Status PagedNode::WithRequest(std::uint32_t stream, const catalog::Closure& closure,
-                              std::string_view what, const std::function<Status()>& body) {
-  if (auto r = BeginRequest(stream, closure, what); !r) {
+                              std::string_view what, const std::function<Status()>& body,
+                              bool* over_budget) {
+  if (auto r = BeginRequest(stream, closure, what, over_budget); !r) {
     return r;
   }
   Status ran = body();

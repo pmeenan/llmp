@@ -301,6 +301,16 @@ class NodeBackend final : public api::Backend, public api::CooperativeBackend {
   // Positions only (D-014).
   void RefusedAlone(const Llm& model);
 
+  // A serial request's lease on `model` (Server::InRequest). Refused for
+  // room before it opened (the default slot's initial state could not be made
+  // resident; `body` never ran, nothing is held), it has the node's reclaim
+  // order free what it fell short and opens again, while relief makes that
+  // room. `refused` is true when it still could not open: a capacity refusal
+  // to answer 503, not a failure of the node. Any other failure is returned
+  // as it is.
+  Status InRequestRelieving(Llm& model, const std::function<Status()>& body,
+                            api::Exchange& exchange, bool& refused);
+
   // Frees a waiting member's state between its completed units: its
   // sessions end at their completed prefix, the host keeps the tokens to
   // rebuild it from, and its state is discarded (Branch::Clear). It begins
