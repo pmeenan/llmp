@@ -2051,3 +2051,56 @@ near-tie rule. Evidence:
   - `|batched − solo|` is printed, not gated (orchestrator).
 - **K1** may remove the need for the cap.
 - **Checks:** the targeted CPU tests and the touched-area GPU tests on `spark`.
+
+## X1: two use-after-free bugs from the aarch64 ASan set (2026-11-05)
+
+V1's aarch64 ASan/UBSan build of the CPU set (`spark-native`,
+`-DLLMP_CUDA=OFF`, `LLMP_SANITIZE=address;undefined`) failed three tests.
+All three reproduce on main `2a313d24`. Both bugs landed on 2026-10-31,
+after F10's clean x86 sanitizer tier, and neither is aarch64-specific.
+
+- **Row read-ahead lifetime (production).** `PleRowReadAhead` kept a
+  pointer to the read plan, which is the step's (`StepTransaction::Frame`).
+  The read-ahead is the row table's. When reads stalled, it stayed active
+  past the frame, and the next harvest (`SettleRowReads`, or a recovery's
+  `AcknowledgeFence`) read the freed plan. Two things went wrong:
+  - it checked completions against the freed plan;
+  - it submitted any "queued" reads the reused memory described into the
+    table's landing.
+
+  `Release` also called `Cancel` on a read-ahead whose plan was long gone.
+  Now the read-ahead owns a copy of its reads, with room for `capacity`
+  reads reserved at setup. A plan has at most one read for each distinct
+  row, so Begin never allocates.
+- **PyTorch zip `dtype` (production).** The pickle tree's `Storage` held
+  the dtype as a `std::string`, and `Tensor::dtype` viewed it. The returned
+  checkpoint then pointed into the freed tree, and the writer's manifest
+  reads that name. `Storage::dtype` is now the reader's static name.
+  `Tensor::dtype`'s comment states that every reader's name is static.
+- **Regression tests that fail without ASan.** Both fail on main's code in
+  a plain build (job `x1-main-plain`).
+  - `RowTableReadAheadTest.StalledReadsNeverReferToTheirStepsPlan` grows
+    the plan after a stall. On main the harvest submits 8 reads instead
+    of 2.
+  - `PytorchZipTest.ParsedDtypesOutliveTheParse` parses again with
+    another storage type. On main the first checkpoint's `F32` becomes
+    `F16`.
+- **Audit of `src/engine`.** No other frame-owned span or pointer
+  outlives its frame:
+  - `RoutedFlight` copies its copy lists, and its `runs` belong to the
+    plan cache;
+  - the retained `StepTransaction` owns its prepared frame;
+  - `meanwhile` captures the frame only while the driver runs;
+  - `CopySink` and the prefix spans are used in place.
+- **Checks**, all on `spark`:
+  - main's ASan tree reproduces all three (`x1-main-asan`);
+  - X1's ASan/UBSan CPU set passes, 3,935 tests (`x1-asan2`). Five of
+    them, M3.5's format qualification tests, are skipped, as in V1's run.
+    Their skip message (`SkipIfCandidateChecksUnavailable`) says the
+    matmul-candidate checks need the CUDA kernel modules, which this build
+    lacks. They run unskipped in the `spark-native` set below;
+  - the `spark-native` CPU set passes, 4,005 tests (`x1-native`);
+  - the row-table `gpu`/`models` tests pass, 20 (`PleRows`,
+    `ComponentRunnerQwen38Gpu`; `x1-native`);
+  - Qwen3.8 serving, which pages its n-gram rows, passes 15 tests
+    (`x1-qwen38`).

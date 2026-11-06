@@ -150,12 +150,23 @@ std::expected<PleRowReuseReport, std::string> MeasurePleRowReuse(
 // Two-phase host-keyed read-ahead for n-gram rows: permits issuing direct
 // reads ahead of the consuming layer or overlapping the previous chunk's GPU
 // execution (docs/plan.md lines 1327-1348, deepinfer-assessment.md §4).
+//
+// Completion-aware lifetime: reads that stall stay in flight past the step
+// that planned them, and the read-ahead (with its ring and landing) outlives
+// that step's plan. So it keeps its own copy of the plan's reads, the
+// descriptors every later submission and completion check uses, and never
+// refers to the caller's plan after Begin returns.
 class PleRowReadAhead {
  public:
   PleRowReadAhead() = default;
 
+  // Reserves room for `reads` reads, so a Begin of no more never allocates.
+  void Reserve(std::size_t reads) { reads_.reserve(reads); }
+
   // Starts asynchronous direct reads for `plan` into `landing` on `storage`,
-  // submitting up to `storage.depth()` initial reads immediately.
+  // submitting up to `storage.depth()` initial reads immediately. The plan's
+  // reads are copied: `plan` may go once Begin returns, reads in flight or
+  // not.
   void Begin(providers::Storage& storage, int fd, const PleRowPlan& plan, std::byte* landing);
 
   // Non-blocking progress pump: harvests any ready completions and submits
@@ -176,7 +187,7 @@ class PleRowReadAhead {
  private:
   providers::Storage* storage_ = nullptr;
   int fd_ = -1;
-  const PleRowPlan* plan_ = nullptr;
+  std::vector<PleRead> reads_;  // Begin's plan's, owned (see above)
   std::byte* landing_ = nullptr;
   std::size_t next_ = 0;
   std::size_t in_flight_ = 0;

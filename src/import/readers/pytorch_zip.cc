@@ -306,7 +306,9 @@ struct PickleValue {
   };
   struct Storage {
     std::uint64_t elem_bytes = 0;
-    std::string dtype{};
+    // StorageInfo's static name: the parsed Tensor::dtype views it, and the
+    // checkpoint outlives this pickle tree.
+    std::string_view dtype{};
     std::uint64_t offset = 0;
     std::uint64_t size = 0;
   };
@@ -330,11 +332,10 @@ struct PickleValue {
     return {.kind = Kind::kGlobal,
             .payload = std::make_unique<Global>(Global{std::move(mod), std::move(name)})};
   }
-  static PickleValue MakeStorage(std::uint64_t elem_bytes, std::string dtype, std::uint64_t offset,
-                                 std::uint64_t size) {
-    return {
-        .kind = Kind::kStorage,
-        .payload = std::make_unique<Storage>(Storage{elem_bytes, std::move(dtype), offset, size})};
+  static PickleValue MakeStorage(std::uint64_t elem_bytes, std::string_view dtype,
+                                 std::uint64_t offset, std::uint64_t size) {
+    return {.kind = Kind::kStorage,
+            .payload = std::make_unique<Storage>(Storage{elem_bytes, dtype, offset, size})};
   }
   static PickleValue MakeTensor(Tensor t) {
     return {.kind = Kind::kTensor, .payload = std::make_unique<Tensor>(std::move(t))};
@@ -937,7 +938,7 @@ std::expected<std::vector<Tensor>, Error> ParsePickleData(
           return Fail(Rule::kContainer, "storage entry size mismatch with numel", file_index);
         }
 
-        auto s = MakeNode(PickleValue::MakeStorage(sinfo->elem_bytes, std::string(sinfo->dtype),
+        auto s = MakeNode(PickleValue::MakeStorage(sinfo->elem_bytes, sinfo->dtype,
                                                    it->second.offset, it->second.size));
         if (!s) return std::unexpected(s.error());
         if (auto ok = Push(std::move(*s)); !ok) return std::unexpected(ok.error());

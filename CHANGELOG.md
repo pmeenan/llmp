@@ -11,6 +11,9 @@ stays at 0.x, where a minor release may break compatibility, until 1.0
 
 ## [Unreleased]
 
+- Two use-after-free bugs found by the aarch64 ASan/UBSan CPU set (slice X1) (`src/engine/{ple_rows.{h,cc},model_runner.cc}`, `src/import/{checkpoint.h,readers/pytorch_zip.cc}`, `tests/unit/{model_runner_test,import_test}.cc`):
+  - **Fixed:** a row table's read-ahead kept a pointer to the step's read plan. When the reads stalled, it outlived that plan, and the harvest that ended the stall read the freed plan. It could then submit reads from whatever reused that memory into the landing. The read-ahead now owns its reads, with room reserved at setup.
+  - **Fixed:** a PyTorch zip checkpoint's tensor `dtype` pointed into the parser's freed pickle tree. It now names the reader's static storage-type name.
 - Joined prefill for qwen35, adopted (slice J1c) (`src/spec/mappings/qwen35.cc`, `src/spec/mapping.h`, `tests/unit/{spec_test,decision_serving_gpu_test}.cc`, `docs/experiments/m35-j1c-qwen35-joined-adopt/`):
   - Qwen3.5's dense mapping (Qwen3.8-27B) and the Clef backbone now join concurrent requests' prompt chunks, at most 2,048 rows a joined step. The routed-expert GGUF mapping and the MTP drafter still prefill alone.
   - Clef decision batches of 4 take 0.69 to 0.85 of the time of their records in turn.

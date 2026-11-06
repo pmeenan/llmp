@@ -1151,6 +1151,10 @@ Status ModelRunner::SetupRowTables() {
       table->capacity =
           std::max(table->capacity, std::uint64_t{shape.rows()} * config.rows_per_token);
     }
+    // A plan reads each distinct row at most once and has at most `capacity`
+    // of them: its reads always fit the read-aheads' own copies.
+    table->read_ahead.Reserve(table->capacity);
+    table->prefetch_ahead.Reserve(table->capacity);
     if (config_.row_storage) {
       auto ring = config_.row_storage(64);
       if (!ring || *ring == nullptr)

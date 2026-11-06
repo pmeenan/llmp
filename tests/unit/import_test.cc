@@ -2662,7 +2662,8 @@ std::vector<std::byte> MakeSyntheticZip(const std::vector<ZipEntry>& entries) {
 
 std::vector<std::byte> MakeSyntheticPickle(std::string_view name,
                                            const std::vector<std::uint64_t>& shape,
-                                           std::string_view storage_key, std::uint64_t numel) {
+                                           std::string_view storage_key, std::uint64_t numel,
+                                           std::string_view storage = "FloatStorage") {
   std::vector<std::byte> p;
   AppendText(p, "\x80\x02");
   AppendText(p, "ccollections\nOrderedDict\n");
@@ -2681,7 +2682,7 @@ std::vector<std::byte> MakeSyntheticPickle(std::string_view name,
   AppendText(p, "X");
   Append(p, 7, 4);
   AppendText(p, "storage");
-  AppendText(p, "ctorch\nFloatStorage\n");
+  AppendText(p, std::string("ctorch\n") + std::string(storage) + "\n");
   AppendText(p, "X");
   Append(p, storage_key.size(), 4);
   AppendText(p, storage_key);
@@ -2771,6 +2772,31 @@ TEST(PytorchZipTest, ParsesSyntheticTensorAndScalar) {
     EXPECT_EQ(ckpt->tensors[0].dtype, "F32");
     EXPECT_EQ(ckpt->tensors[0].extent.bytes, 4U);
   }
+}
+
+// A parsed tensor's dtype views a static name, never the parser's pickle
+// tree, which is gone once ParsePytorchZip returns: a later parse of a
+// different storage type, whose tree takes the freed tree's memory, leaves
+// the first checkpoint's dtypes as they were (ASan sees the dangling view
+// directly; this catches it without ASan wherever the allocator reuses
+// the freed blocks).
+TEST(PytorchZipTest, ParsedDtypesOutliveTheParse) {
+  const auto parse = [](std::string_view storage, std::uint64_t elem_bytes) {
+    const auto pkl = MakeSyntheticPickle("model.dense.weight", {2, 3}, "0", 6, storage);
+    const std::vector<std::byte> data(6 * elem_bytes, std::byte{0x42});
+    return ParsePytorchZip(MakeSyntheticZip({{"archive/data.pkl", pkl}, {"archive/data/0", data}}));
+  };
+  const auto f32 = parse("FloatStorage", 4);
+  ASSERT_TRUE(f32.has_value()) << f32.error().ToString();
+  for (int i = 0; i < 4; ++i) {
+    const auto f16 = parse("HalfStorage", 2);
+    ASSERT_TRUE(f16.has_value()) << f16.error().ToString();
+    ASSERT_EQ(f16->tensors.size(), 1U);
+    EXPECT_EQ(f16->tensors[0].dtype, "F16");
+  }
+  ASSERT_EQ(f32->tensors.size(), 1U);
+  EXPECT_EQ(f32->tensors[0].dtype, "F32");
+  EXPECT_EQ(f32->tensors[0].format.encoding, Encoding::kF32);
 }
 
 TEST(PytorchZipTest, RefusesMaliciousAndUnsupportedInputs) {

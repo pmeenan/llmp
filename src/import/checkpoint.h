@@ -144,7 +144,8 @@ struct Tensor {
   Extent extent{};
   // As the container writes it: a GGML type's encoding name or a
   // safetensors dtype, and its dimensions in the container's order (GGUF's
-  // innermost first, safetensors' outermost first).
+  // innermost first, safetensors' outermost first). The name is static
+  // (a format or reader table's): it outlives every parser's own state.
   std::string_view dtype{};
   std::vector<std::uint64_t> dims{};
   // A small scalar part may have a narrower physical source encoding than

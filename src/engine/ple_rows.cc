@@ -186,14 +186,14 @@ void PleRowReadAhead::Begin(providers::Storage& storage, int fd, const PleRowPla
                             std::byte* landing) {
   storage_ = &storage;
   fd_ = fd;
-  plan_ = &plan;
+  reads_.assign(plan.reads.begin(), plan.reads.end());
   landing_ = landing;
   next_ = 0;
   in_flight_ = 0;
   active_ = true;
   failure_.clear();
   progressed_ = std::chrono::steady_clock::now();
-  if (plan.reads.empty()) {
+  if (reads_.empty()) {
     active_ = false;
     return;
   }
@@ -201,11 +201,11 @@ void PleRowReadAhead::Begin(providers::Storage& storage, int fd, const PleRowPla
 }
 
 void PleRowReadAhead::SubmitQueued() {
-  if (storage_ == nullptr || plan_ == nullptr || !failure_.empty()) {
+  if (storage_ == nullptr || !failure_.empty()) {
     return;
   }
-  while (next_ < plan_->reads.size() && in_flight_ < storage_->depth()) {
-    const PleRead& read = plan_->reads[next_];
+  while (next_ < reads_.size() && in_flight_ < storage_->depth()) {
+    const PleRead& read = reads_[next_];
     const auto submitted = storage_->Submit({.token = next_,
                                              .kind = providers::IoKind::kRead,
                                              .fd = fd_,
@@ -225,7 +225,7 @@ bool PleRowReadAhead::Pump() {
   if (!active_) {
     return true;
   }
-  if (storage_ == nullptr || plan_ == nullptr) {
+  if (storage_ == nullptr) {
     active_ = false;
     return true;
   }
@@ -238,19 +238,18 @@ bool PleRowReadAhead::Pump() {
         --in_flight_;
       }
       const std::uint64_t token = done.at(i).token;
-      if (token >= plan_->reads.size() ||
-          std::cmp_not_equal(done.at(i).result, plan_->reads[token].length)) {
+      if (token >= reads_.size() || std::cmp_not_equal(done.at(i).result, reads_[token].length)) {
         if (failure_.empty()) {
           failure_ = std::format("an n-gram row read returned {}", done.at(i).result);
         }
       }
     }
     if (!failure_.empty()) {
-      next_ = plan_->reads.size();
+      next_ = reads_.size();
     }
   }
   SubmitQueued();
-  if (in_flight_ == 0 && (next_ >= plan_->reads.size() || !failure_.empty())) {
+  if (in_flight_ == 0 && (next_ >= reads_.size() || !failure_.empty())) {
     active_ = false;
     return true;
   }
@@ -258,9 +257,7 @@ bool PleRowReadAhead::Pump() {
 }
 
 void PleRowReadAhead::Cancel() {
-  if (plan_ != nullptr) {
-    next_ = plan_->reads.size();
-  }
+  next_ = reads_.size();
   if (storage_ != nullptr) {
     std::array<providers::IoCompletion, 64> done{};
     while (storage_->Harvest(done, false) != 0) {
@@ -279,15 +276,15 @@ std::expected<void, std::string> PleRowReadAhead::Wait(std::chrono::milliseconds
     }
     return {};
   }
-  if (storage_ == nullptr || plan_ == nullptr) {
+  if (storage_ == nullptr) {
     active_ = false;
     return {};
   }
   std::array<providers::IoCompletion, 64> done{};
-  while (next_ < plan_->reads.size() || in_flight_ > 0) {
+  while (next_ < reads_.size() || in_flight_ > 0) {
     SubmitQueued();
     if (in_flight_ == 0) {
-      if (!failure_.empty() || next_ >= plan_->reads.size()) {
+      if (!failure_.empty() || next_ >= reads_.size()) {
         break;
       }
       failure_ = "no n-gram row read could be submitted";
@@ -306,15 +303,14 @@ std::expected<void, std::string> PleRowReadAhead::Wait(std::chrono::milliseconds
     for (std::size_t i = 0; i < got; ++i) {
       --in_flight_;
       const std::uint64_t token = done.at(i).token;
-      if (token >= plan_->reads.size() ||
-          std::cmp_not_equal(done.at(i).result, plan_->reads[token].length)) {
+      if (token >= reads_.size() || std::cmp_not_equal(done.at(i).result, reads_[token].length)) {
         if (failure_.empty()) {
           failure_ = std::format("an n-gram row read returned {}", done.at(i).result);
         }
       }
     }
     if (!failure_.empty()) {
-      next_ = plan_->reads.size();
+      next_ = reads_.size();
     }
   }
   active_ = false;

@@ -3485,6 +3485,43 @@ TEST_F(RowTableStallTest, ARecoverysFenceHarvestsLandedReadsAndTheNextStepServes
   EXPECT_FALSE(storage_->mixed);
 }
 
+// A row table's read-ahead outlives the step that planned its reads when
+// they stall (the plan is the step's, the read-ahead the table's): it keeps
+// its own copy of the reads, so whatever then takes the plan's place (here
+// a longer plan in the same object) adds no submissions to the stalled
+// ring. Without that copy, the harvest that ends the stall would submit the
+// new plan's tail into the old landing.
+TEST(RowTableReadAheadTest, StalledReadsNeverReferToTheirStepsPlan) {
+  auto shared = std::make_shared<StallingRowStorage::Shared>();
+  StallingRowStorage storage(shared);
+  std::vector<std::byte> landing(8 * en::kPleBlock);
+  const auto read = [](std::uint64_t i) {
+    return en::PleRead{
+        .file_offset = i * en::kPleBlock, .length = en::kPleBlock, .landing = i * en::kPleBlock};
+  };
+  auto plan = std::make_unique<en::PleRowPlan>();
+  for (std::uint64_t i = 0; i < 2; ++i) plan->reads.push_back(read(i));
+  en::PleRowReadAhead ahead;
+  ahead.Reserve(8);
+  shared->hold = true;
+  ahead.Begin(storage, 3, *plan, landing.data());
+  ASSERT_EQ(shared->submitted, 2U);
+  ASSERT_FALSE(ahead.Wait(std::chrono::milliseconds(1)));  // stalled
+  ahead.Cancel();
+  EXPECT_TRUE(ahead.active());
+  // The step ends and its plan's storage is reused for a longer plan.
+  for (std::uint64_t i = 2; i < 8; ++i) plan->reads.push_back(read(i));
+  shared->hold = false;
+  EXPECT_TRUE(ahead.Pump());
+  EXPECT_FALSE(ahead.active());
+  EXPECT_EQ(shared->submitted, 2U);
+  EXPECT_EQ(storage.in_flight(), 0U);
+  EXPECT_TRUE(ahead.Wait(std::chrono::milliseconds(1)));  // both reads were whole
+  plan.reset();
+  ahead.Cancel();  // nothing of the plan is read after it is gone
+  EXPECT_FALSE(ahead.active());
+}
+
 TEST_F(ComponentCommitTest, JoinedSavesSurviveAPeerStepAndLatePreparationFailure) {
   auto verified = Verify();
   ASSERT_TRUE(verified) << verified.error().what;
