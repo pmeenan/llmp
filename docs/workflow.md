@@ -382,7 +382,9 @@ downgrade a heavy-path change to the light loop on their own.
   deleted as soon as they are superseded, not at the slice's end. Then run
   `sudo fstrim -v /` on each Spark so the SSD reclaims the blocks. A slice
   whose dumps could grow past ~100 GB stores per-token scores or top-k
-  rather than full logits where the gate allows.
+  rather than full logits where the gate allows, and a harness deletes
+  each finished runtime's spill and state directory (`data/`, 4–25 GB a
+  start) unless asked to keep it.
 - **Clean up when a milestone closes** (owner, 2026-10-07). Once a
   milestone's exit is accepted, sweep for anything the per-slice cleanup
   missed: delete its work files on every host that
