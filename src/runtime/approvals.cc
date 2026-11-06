@@ -28,6 +28,7 @@
 #include <string_view>
 
 #include "base/sha256.h"
+#include "spec/mappings/drafters.h"
 #include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
 #include "spec/stored.h"
@@ -128,6 +129,14 @@ constexpr std::array kQwen38DenseMtpSources{
     SourceReceipt{"mtp-Qwen3.8-27B-Q4_0.gguf",
                   "c5be331f82fb61f5304adfa00ccd60c6743c8ce52255d66fa863446231d49ba4",
                   1680271776ULL},
+};
+
+// Its DFlash2 drafter (P2b, docs/experiments/m35-qwen38-27b-dflash2): the same
+// revision's dflash-Qwen3.8-27B-Q4_0.gguf.
+constexpr std::array kQwen38DenseDflash2Sources{
+    SourceReceipt{"dflash-Qwen3.8-27B-Q4_0.gguf",
+                  "0a994382adf17c720c9e5d4292f57344f3b445f058d3e9d5b0f601ae7d6ca3c4",
+                  1094346080ULL},
 };
 
 // ornith-ai/Ornith-1.5-35B-A3B-GGUF@12393612fd4f730ff5aadc23e9b8f9648aa49ceb
@@ -625,6 +634,27 @@ constexpr std::array kApprovals{
              .policy = ApprovedPolicy::kNone,
              .target = "qwen3.8-27b-q4_k_m",
              .mapping = &spec::mappings::Qwen35MtpMapping},
+    // Its DFlash2 drafter (P2b, `llmp import --component dflash2 --target`):
+    // five conv-wrapped blocks over the target's injected features and a
+    // candidate selector, composed with the approved target above; the
+    // envelope its gates measured (docs/experiments/m35-qwen38-27b-dflash2,
+    // prereg-long*.json): draft quality against llama.cpp passes at 32K-192K,
+    // and at 262,144 against its F32-K/V, non-flash-attention truth (v4);
+    // greedy equality at twelve owners.
+    Approval{.name = "dflash2-qwen3.8-27b-q4_0",
+             .label = "Qwen3.8 27B DFlash2",
+             .architecture = "dflash2",
+             .drafter = true,
+             .container = "gguf",
+             .sources = kQwen38DenseDflash2Sources,
+             .tensors = 81,
+             .inventory = "1deec45fdacdfb1957d815130e277be9ef740d538cedca8f091bb3943cf87a63",
+             .spec = "57d90820c9eb6ca8259371306b6f40a1ee05befcb164ffbb257ea23843eecb4a",
+             .max_context = 262144,
+             .max_slots = 12,
+             .policy = ApprovedPolicy::kNone,
+             .target = "qwen3.8-27b-q4_k_m",
+             .mapping = &spec::mappings::Dflash2GgufMapping},
     // Ornith 1.5 35B-A3B Q4_K_M, the routed-expert hybrid (F2): the trained
     // context and twelve owners. The Q-gate's pre-registered greedy rule held at
     // C1-C8 but failed at C12 (request 6, step 33, solo margin 0.871 against

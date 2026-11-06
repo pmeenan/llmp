@@ -1,0 +1,30 @@
+{
+  "format": "llmp-p2b-dgate-prereg/1",
+  "name": "Qwen3.8-27B DFlash2 drafter (ggml-org dflash-Qwen3.8-27B-{Q4_0,Q8_0,BF16}.gguf) on the F1 target: the D-gate, native against llama.cpp v0.6.0 draft-dflash",
+  "written": "2026-11-05, after the reference's own variance runs of the short phase and before any native model run of this slice",
+  "target": "ggml-org/Qwen3.8-27B-GGUF@71bc7b627595dc8a91039addd9c791ae548d6747/Qwen3.8-27B-Q4_K_M.gguf (v1 9bdf990c...)",
+  "drafters": "ggml-org/Qwen3.8-27B-GGUF@71bc7b627595dc8a91039addd9c791ae548d6747/dflash-Qwen3.8-27B-{Q4_0,Q8_0,BF16}.gguf (the archive manifest's SHA-256s); the safetensors z-lab/Qwen3.8-27B-DFlash2@50307d4c4cde6860d4eee73e2547cd786fe8e8a4 when its mapping exists",
+  "reference": "llmp-llamacpp-reference:20261103 (sha256:026eefe0...f0044b), llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14, tools/reference/dflash_logits.cc for teacher-forced draft scores and selector walks, llama-server --spec-type draft-dflash for speculation",
+  "greedy_equality": {
+    "rule": "every speculative request's generated IDs (C1, C2, C4; corpus and agentic prompts) equal the same prompt's plain (speculation off) C1 IDs of the same binary; at the first differing step a near tie is allowed when the plain run's top-1 minus top-2 log-probability margin is below near_tie_margin_nats; anything else fails",
+    "near_tie_margin_nats": 0.5
+  },
+  "draft_logits": {
+    "phases": {"short": {"ids": 1024, "anchors": "1..1022", "targets": 7133},
+               "depth": {"ids": 9216, "anchors": "8192..9214", "targets": 7140}},
+    "rows": "each anchor's block (its token, then 7 mask tokens) over the injected features of the positions before it; mask row i (depth i) scores the ID at the anchor's position plus i under a float64 log-softmax of the drafter's logits (the trunk's: the target's head over the drafter's final norm); a dump's document is the depth less one",
+    "derivation": "Bounds are written per phase and drafter from the reference's own variance before the first native run: the governing reference dump (512-row target batches, flash attention on) against each other geometry (64- and 2,048-row target batches, flash attention off; the short Q4_0 phase also single-row target batches, the native harness's own geometry), logits.py compare under the two-way 0.5-nat near-tie rule. max_hard_mismatches = max(1, ceil(1.5 x the worst pair's)); max_mean_abs_nll_diff = the worst pair's x 1.25 (rounded up in the third significant digit); max_abs_ppl_delta_pct = max(2.0, the worst pair's |PPL change| x 1.25). Counts take 1.5x, not P2a's 3x: these counts are tens, not 0 to 3.",
+    "walk": "The selector walks of the same anchors (dflash.py walk): a parting is a near tie when the governing reference's realized score of its own token minus its score of the other's is within 0.5, else hard. max_hard_partings = max(1, ceil(1.5 x the worst reference pair's)).",
+    "never_revised": "A failed bound is recorded as a failure; bounds are not revised after a native run."
+  },
+  "acceptance_and_speed": {
+    "prompts": "P2a's spec-prompts.json (docs/experiments/m35-qwen38-27b-mtp: eight 1,024-ID corpus windows of F1's IDs and the four agentic transcripts), the same IDs on both engines",
+    "cells": [1, 2, 4],
+    "max_tokens": 128,
+    "depth": "seven drafts a verify on both engines (the trained block of 8: llama.cpp --spec-draft-n-max 7; llmpalooza draft_rows = 7)",
+    "acceptance": "per depth d, the share of verifies whose first d drafts were kept (llama.cpp's /metrics accepted-per-position over verification steps; llmpalooza's draft-calibration log), reported side by side",
+    "speed_rule": "aggregate decode tok/s per cell (P2a's spec.py method): llmpalooza speculative with DFlash2 against llama.cpp speculative with the same drafter file on the same prompts and Spark; more than 10% slower fails (D-085)",
+    "against_mtp": "the same cells with the P2a MTP drafter (v1 249435ec..., its default adaptive depth) on the same llmpalooza binary and prompts",
+    "adoption_rule": "DFlash2 becomes the Qwen3.8-27B pair's default drafter (in place of P2a's MTP) only if, on the same binary and prompts, its speculative aggregate decode is at least 5% faster than MTP's at C1 and not slower than MTP's at C2 and C4, and its greedy equality and draft-logit gates pass; otherwise MTP stays the default and DFlash2 is recorded as not adopted"
+  }
+}

@@ -563,7 +563,18 @@ struct ComponentDef {
   // value. Null: none (its shapes and formats are checked as every role's).
   std::expected<void, std::string> (*check_stored)(const Instance& instance,
                                                    const StoredWeight& weight) = nullptr;
+  // A row-local kind's instance that reads other rows after all (one
+  // wrapped in conv.dynamic, whose taps read a block's earlier rows): what
+  // follows a narrowing may not run at the output rows. Null: none does.
+  bool (*mixes_rows)(const Instance& instance) = nullptr;
 };
+
+// Whether an instance's output rows come from its own input rows alone
+// (ComponentDef::row_local, unless its mixes_rows says otherwise).
+inline bool RowLocal(const Instance& instance) {
+  return instance.def->row_local &&
+         (instance.def->mixes_rows == nullptr || !instance.def->mixes_rows(instance));
+}
 
 // The compiled catalog, in kind order, and a lookup.
 std::span<const ComponentDef* const> Catalog();

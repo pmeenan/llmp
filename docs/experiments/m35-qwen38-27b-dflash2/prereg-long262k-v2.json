@@ -1,0 +1,19 @@
+{
+  "format": "llmp-p2b-dgate-prereg/1",
+  "name": "P2b 262K quality re-gate (v2): DFlash2 Q4_0 draft quality at 262K against the true tokens, within llama.cpp's own spread (AGENTS.md rule 11, 'gates measure quality, not agreement'; orchestrator direction 2026-11-05)",
+  "written": "2026-11-05, after v1 (prereg-long262k.json) failed and before any v2 run",
+  "v1_result": "prereg-long262k.json's gate failed at anchors 261,624..261,879 (p2b-lnat2-long262k): hard mismatches 88 against 65 and mean |dNLL| 0.2014 against 0.200, both agreement with llama.cpp's argmax and distribution; PPL against the true tokens +0.04% (bound 2%) and walk hard partings 38 (bound 48) passed. The text there repeats the corpus (depth-1 PPL about 1.05): sharp distributions leave few near ties, so agreement counts grow without a change in quality",
+  "why_a_re_gate": "Rule 11: before refusing on a failed gate, re-gate on quality if the gate measured agreement. This file is a post-hoc re-registration (recorded in the accepted exceptions); v1's numbers stand as recorded",
+  "governing_window": {"phase": "long262kb", "ids": "the same 261,888 IDs as long262k (ids-long262k.i32, 716523b9...)", "anchors": "261368..261623 (256 anchors, the window before v1's, never run)"},
+  "runs": "the reference (dflash_logits, the pinned image) at 512 rows (governing) and 1,024 and 2,048 rows, flash attention on; then llmp_dflash_teacher_forced (chunk 2,048, context 262,144) on the final tree",
+  "quality_metrics": {
+    "ppl": "perplexity of the true next IDs (each row's target is the ID at its position: checked), overall and at each depth 1..7: dflash.py quality",
+    "accepted_prefix": "the selector walks' mean accepted prefix against the true IDs (leading walk tokens equal to the IDs after the anchor): the walk check defined against truth, replacing v1's partings against llama.cpp's realized scores"
+  },
+  "bounds": "written to quality-long262kb.json by dflash.py quality from the three reference runs before the native run: per metric, max(floor, 1.25 x the worst reference pair's |change| against the governing run); floors 2.0% for each PPL (v1's PPL floor) and 0.05 tokens for the accepted prefix",
+  "pass": "every PPL check (overall and per depth) and the accepted-prefix check hold",
+  "also_reported": "v1's window (anchors 261,624..261,879) under the same metrics, with bounds from its own three reference runs, as a post-hoc reading; it does not govern. llama.cpp's v1 agreement metrics are reported unchanged",
+  "higher_precision_truth": "not run: an F32-KV or F32-accumulation truth at 262K needs a dumper with KV type options rebuilt in the image and about 32 GB more KV beside the dumper's 27 GB of features; not affordable in this slice. Stated as a limit of the re-gate",
+  "decision": "pass: the approval's max_context widens to 262,144 (prereg-long.json's rule with 262,144 as its largest candidate); fail: it stays 196,608 and the failure is recorded",
+  "never_revised": "This file is not edited after the first run it governs starts; each governed job prints its SHA-256 first"
+}

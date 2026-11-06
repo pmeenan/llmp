@@ -1,0 +1,11 @@
+{
+  "format": "llmp-p2b-dgate-prereg/1",
+  "name": "P2b long-context extension, the 262K phase (addendum to prereg-long.json, which is unchanged)",
+  "written": "2026-11-05, after the owner's job-timeout change (main 07677f1d: one job per depth, longer timeouts) and before any 262K run; prereg-long.json's 32K, 128K and 192K reference runs had started",
+  "why": "prereg-long.json left 262,144 unrun because a 262K prefill does not fit a 600 s job; the owner's rule now allows one long job per depth",
+  "phase": {"long262k": {"ids": 261888, "anchors": "261624..261879"},
+            "ids_rule": "F1's corpus IDs (in/ids-all.i32, f54abd13...) repeated past their 207,836 (F1's long-run precedent): the last 54,052 IDs repeat the corpus start, so the drafter's 2,048-position window at the anchors holds repeated text the target saw ~207K positions earlier; this is stated with the result",
+            "native_context": 262144},
+  "inherits": "everything else from prereg-long.json: reference governing and variance geometries (512 against 1,024 and 2,048 rows, flash attention on), the bound derivation, the native harness settings, the C1 speed protocol (prompt: the repeated IDs' first 261,120, context 262,144, one slot, gen 512, three alternated runs a drafter) and the decision rules, with 262,144 added as the largest candidate max_context and the largest C1 depth point",
+  "never_revised": "This file is not edited after the first run it governs starts; each governed job prints its SHA-256 and prereg-long.json's first"
+}

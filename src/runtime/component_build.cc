@@ -911,6 +911,17 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
         : contract ? settings.draft_rows.value
                    : 0U;
     const std::int32_t block_fill = block_contract ? block_contract->fill_token : 0;
+    // A candidate selector's head (DFlash2's) proposes its walk's tokens,
+    // which only its device tokens carry.
+    bool selector_head = false;
+    if (speculate) {
+      auto output = spec::DrafterOutput(hold->spec.stages.back());
+      if (!output) return Error(output.error());
+      if (const auto* p = (*output)->Find("selector_top_k"))
+        if (const auto* k = std::get_if<std::int64_t>(&p->value)) selector_head = *k != 0;
+      if (selector_head && !block)
+        return Error("a candidate selector proposes a block drafter's rows only");
+    }
     if (speculate && (depth == 0 || depth == UINT32_MAX))
       return Error("draft depth must leave room for its anchor in uint32 rows");
     if (block_contract && depth > block_contract->max_proposals)
@@ -949,6 +960,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
          .trial_mixed_outputs = options.trial_mixed_outputs,
          .trial_mixed_causal = options.trial_mixed_causal});
     if (!serving_policy) return Error(serving_policy.error());
+    if (selector_head && !serving_policy->device_tokens())
+      return Error("a candidate selector's walk needs its device tokens");
     // A verify's rows: the anchor and every draft.
     // Without a drafter, history copies may speculate (history_rows).
     const std::uint32_t history_rows =
@@ -974,6 +987,8 @@ LlmBuild ComponentLlmBuild(engine::PagedNode& node, fs::path store, const config
                   .draft_wave_max = mtp ? settings.draft_wave_max.value : 0,
                   .catch_up = mtp,
                   .fill = block_fill,
+                  .anchor_row = block_contract != nullptr && block_contract->anchor_row,
+                  .point_mass = selector_head,
                   .borrows_target = !mtp && !block,
                   .anchored = !mtp && !block,
                   .features = !block,

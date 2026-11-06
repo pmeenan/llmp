@@ -250,6 +250,10 @@ struct CellKey {
   std::uint32_t first_row = 0;
   bool positions = false;
   bool recent = false;
+  // A recent ring read whole (its contract's ring_reads_whole: a block
+  // drafter's injected cache in attention.dense): every cell, whatever the
+  // segment's read cells.
+  bool whole = false;
   // Positions-basis block reads follow their contract's padding in cells.
   std::uint32_t cell_pad = 256;
   auto operator<=>(const CellKey&) const = default;

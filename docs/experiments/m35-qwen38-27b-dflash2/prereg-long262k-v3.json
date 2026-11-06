@@ -1,0 +1,12 @@
+{
+  "format": "llmp-p2b-dgate-prereg/1",
+  "name": "P2b 262K higher-precision truth (v3): DFlash2 Q4_0 at 262K against llama.cpp with an F32 K/V cache, one-sided quality (orchestrator, 2026-11-06; an accepted re-registration)",
+  "written": "2026-11-06, after v2 (prereg-long262k-v2.json) failed with native better than every llama.cpp arm at depths 2..7, and before any v3 run",
+  "v2_result": "long262kb (anchors 261,368..261,623): native NLL of the true tokens below ref512/1024/2048 overall and at depths 2..7, inside at depth 1; v2's symmetric bounds failed (overall -4.41%, depths 3, 5, 7)",
+  "truth": "tools/reference/dflash_logits.cc with --cache-type f32 (both contexts' K and V caches F32; the source adds only that option, the default unchanged), compiled by dflash.sh compile into m35-p2b/bin3, run in the pinned image on the same IDs (ids-long262kb.i32, 716523b9...) and anchors, 512-row target batches, --flash-attn auto (llama.cpp chooses; its log records the choice). F32 accumulation: llama.cpp has no flag for it beyond the cache type (its quantized products accumulate as they do); none other is set",
+  "probe": "one timing probe first, not governed and not used in the rule: the same truth settings on long32k (anchors 32504..32759), to estimate the 262K job's length before queuing it (orchestrator: report first if over about 45 min)",
+  "rule": "one-sided quality, per depth d in 1..7 and overall: NLL_native(d) - NLL_truth(d) <= spread(d), spread(d) = max - min of the three default-cache reference arms' NLL at d as measured for v2 (quality-long262kb.json, 495f3572...): all 0.0074, 1 0.0075, 2 0.0813, 3 0.0255, 4 0.0285, 5 0.0171, 6 0.0424, 7 0.0130 (nats, rounded up in the fourth decimal); NLL is the mean -log p of the true next ID over the depth's 256 rows. The walk check is v2's unchanged: |native accepted prefix - ref512's| <= 0.0635 (passed in v2)",
+  "also_reported": "whether llama.cpp's default-cache arms move toward native under F32 K/V (the degradation question): per depth NLL of ref512, ref1024, ref2048, the F32 truth and native",
+  "decision": "pass: the approval's max_context widens to 262,144 and the docs follow; fail: it stays 196,608 and the reason is recorded",
+  "never_revised": "This file is not edited after the first run it governs starts; each v3 job prints its SHA-256 first"
+}

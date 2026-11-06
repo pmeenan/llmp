@@ -1,0 +1,5 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "P2b: a measurement of the reference's own variance, no bound: the draft logits of llama.cpp's DFlash2 drafter, phase depth, 7,140 targets (anchors 8,192..9,214 of F1's first 9,216 IDs), mismatches split by the two-way 0.5-nat near-tie rule; max_hard_mismatches is the target count, so only the target count can fail.",
+ "bounds": {"expected_targets": 7140, "near_tie": 0.5, "max_hard_mismatches": 7140}
+}

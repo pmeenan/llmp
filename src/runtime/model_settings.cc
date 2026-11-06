@@ -446,8 +446,10 @@ std::expected<ArtifactFacts, std::string> ArtifactFactsOf(const ja::Artifact& ta
     facts.drafter_architecture = drafter->model().architecture;
     facts.drafter_approval = drafter_admitted->approval;
     const auto& contract = *drafter_admitted->model->stages.back().drafting;
-    if (const auto* block = std::get_if<spec::BlockDraft>(&contract))
+    if (const auto* block = std::get_if<spec::BlockDraft>(&contract)) {
       facts.drafter_block = block->max_proposals;
+      facts.drafter_anchor_row = block->anchor_row;
+    }
     auto output = spec::DrafterOutput(drafter_admitted->model->stages.back());
     if (!output) return Error(output.error());
     for (const auto& weight : (*output)->weights) {
@@ -887,6 +889,12 @@ std::expected<ModelSettings, std::string> ResolveSettings(const config::ModelEnt
   if (facts.drafter_block && *facts.drafter_block < default_depth) {
     derived = static_cast<std::uint32_t>(*facts.drafter_block);
     derived_basis = "stored block proposal bound";
+  } else if (facts.drafter_block && facts.drafter_anchor_row) {
+    // An anchor-row block drafter (DFlash2) drafts its whole trained block
+    // a pass: its rows are one pass however many it proposes, and its
+    // conv's taps were trained at that block (D-gate, slice P2b).
+    derived = static_cast<std::uint32_t>(*facts.drafter_block);
+    derived_basis = "the drafter's trained block";
   }
   s.draft_rows = Pick<std::uint32_t>(U32(draft_rows), basis("draft_rows"), {}, {}, derived,
                                      derived_basis, default_depth, "serving performance default");

@@ -1595,6 +1595,39 @@ the draft-calibration record for drafters without confidences. Artifact
 | Adoption | Pre-registered rule holds: speculation is the pair's default |
 | Calibration log content | `LLMP_DIAGNOSTIC_DRAFT_CALIBRATION` records now carry `judged`, and drafters without confidences (MTP, EAGLE-3) now write records with an empty `c` list; S1's `calibrate.py` reads only `c` and `accepted`, so its DSpark analysis is unchanged, but a log from another drafter now holds such records |
 
+## P2b: Qwen3.8-27B DFlash2 drafter through the D-gate (2026-11-05)
+
+The DFlash2 block drafter on the F1 target, rebuilt from vLLM's
+`qwen3_dflash2.py` and llama.cpp's `dflash.cpp`
+([report](experiments/m35-qwen38-27b-dflash2/README.md)). Shared pieces, no
+per-family code: conv.dynamic (`components/dynamic_conv.{h,cc}`) as an
+option of `attention.dense` and `ffn.glu` (`ComponentDef::mixes_rows`);
+`attention.dense`'s injected cache (position ring, `Inject`, block mask,
+read whole); `head.linear`'s candidate selector; `BlockDraft::anchor_row`
+and `DrafterSpec::point_mass`; the `dflash2` mappings (GGUF and
+transformers); the CLI's drafter components by mapping stage; an anchor-row
+block drafter's default depth its trained block. Artifacts Q4_0 `da314b5c…`
+(`dflash2-qwen3.8-27b-q4_0`, pair `qwen38-27b+dflash2`), Q8_0 `42afd34c…`,
+BF16 `64cef49e…`, transformers BF16 `bcf803f3…`.
+
+| Check | Result |
+| --- | --- |
+| Reference | llama.cpp v0.6.0 supports it (`dflash.cpp` DFlash2 conv and selector, `draft-dflash`); dumper `tools/reference/dflash_logits.cc` |
+| Bounds | From the reference's own variance (64/2,048/1-row target batches, flash-off), measured first (`p2b-ref-short2`, `p2b-ref-depth2`, `p2b-ref-quants`); hashes printed by the governed jobs |
+| Draft logits and walks, Q4_0 1K (`p2b-nat-short2`) | PPL −0.46%, mean \|ΔNLL\| 0.0921 (≤ 0.126), 9 hard (≤ 30); walks 46 hard partings (≤ 77): pass |
+| Q4_0 8K (`p2b-nat-depth1`) | PPL −0.13%, 0.0978 (≤ 0.133), 6 hard (≤ 20); 41 hard partings (≤ 77): pass |
+| Q8_0, BF16 1K (`p2b-nat-quants1`) | −0.35% / −0.32%, 0.0570 (≤ 0.0805) / 0.0528 (≤ 0.0753), 4 / 3 hard (≤ 12), 32 / 36 hard partings (≤ 68 / 69): pass |
+| Transformers BF16 1K (`p2b-nat-hf2`, final tree) | Against the BF16 GGUF's reference and bounds (the same weights): identical numbers, native dump byte-identical to the BF16 GGUF's: pass. vLLM not run (no transformers BF16 target archived) |
+| Greedy equality (`p2b-nat-spec1` against `p2b-nat-plain1`, runtime `21c1bb2e…`) | 36/36 pass (17 equal, 19 near ties ≤ 0.134 nats); plain C2/C4 against plain C1: 20 equal, 16 near ties |
+| Decode C1 / C2 / C4 | DFlash2 25.92 / 38.84 / 57.44 tok/s, plain 11.17 / 20.08 / 36.52, MTP 22.31 / 38.27 / 51.53 (`p2b-nat-mtp1`), all one binary; llama.cpp DFlash2 26.75 / 32.51 / 53.84 (−3.1% / +19.5% / +6.7%) |
+| Acceptance per depth (C1) | 0.709 / 0.460 / 0.302 / 0.204 / 0.150 / 0.112 / 0.079 against llama.cpp's 0.712 / 0.500 / 0.356 / 0.239 / 0.161 / 0.110 / 0.087; the engines' texts part early (3/12 requests equal), and teacher-forced walks accept equally (1.214 / 1.213) |
+| Adoption (re-run on the merged tree, `p2b-rr-*`, [prereg-rerun.json](experiments/m35-qwen38-27b-dflash2/prereg-rerun.json)) | Medians of three runs: 1.162× MTP at C1 (≥ 1.05), 1.006× at C2 (parity, inside the 1.2% noise band), 1.107× at C4: the pre-registered rule holds. DFlash2 is the pair's default drafter within its approved envelope (widened below); MTP remains the drafter beyond it |
+| Long context and concurrency (owner's extension; [prereg-long.json](experiments/m35-qwen38-27b-dflash2/prereg-long.json), `prereg-long262k.json`, `prereg-long262k-v2.json`) | Draft quality against llama.cpp (256 anchors a depth, bounds from its own 512/1,024/2,048-row spread): 32K, 128K, 192K pass; 262K v1 fails on agreement (88 hard against 65, mean \|ΔNLL\| 0.2014 against 0.200; PPL +0.04%), and the v2 quality re-gate on a fresh window fails too (PPL of the true tokens −4.41% against 2.0%; depths 3, 5, 7 outside llama.cpp's spread; walk accepted prefix passes). C1 decode against MTP, medians of three alternated runs: 1.10× / 1.06× / 1.11× / 1.15× at 32K / 128K / 192K / 262K; C8 1.25×, C12 1.45× at 16K; greedy equality passes at C8/C12. v3's F32-K/V truth was byte-identical to the F16 arm (flash attention casts F32 K/V to F16) and counts as not run; v4's truth (F32 K/V, flash attention off, `p2b-v4-truth`) differs, and native's NLL is no worse than it beyond the arms' spread at any depth (overall −0.030 nats), so 262K passes; llama.cpp's F16 arm sits 0.016 nats above that truth overall (0.042 / 0.058 at depths 2 / 3). Approval widened to 262,144 context and 12 slots; long context with several slots unmeasured. Speed runs on runtime `ebe23111…` (before J1b/J1c/K1) |
+| Accepted exceptions | The 262K re-registrations: v2 (`prereg-long262k-v2.json`, `06b6142e…`), post hoc after v1 failed on agreement counts (rule 11; orchestrator, 2026-11-05), which failed symmetric bounds with native better; v3 (`prereg-long262k-v3.json`, `d9ef60e0…`) and v4 (`prereg-long262k-v4.json`, `b834e2e5…`), the one-sided quality rule against a higher-precision truth (orchestrator, 2026-11-06). v3 counts as not run (its truth equalled the F16 arm), and v4 passed |
+| Regression tests | `ComponentsTest.Dflash2OptionsMatchTheirReferencesOnTheCpuExecutor` and the GPU catalog cases (same-author references); `Qwen38DenseGgufModelsTest.TheDflash2DrafterImportsOntoItsTarget`; `Qwen38Dflash2GoldenGpu` against a committed llama.cpp golden: mean \|ΔNLL\| 0.140 (≤ 0.190), 6 hard (≤ 14), 7 hard walk partings (≤ 15) on the final tree (`p2b-gpu2`) |
+| Review fixes | Whole-ring read scoped to the injected `attention.dense` cache (`ring_reads_whole` on its kPositionRing contract; DSpark's shapes unchanged, its tests pass on the merged tree); ring cells derived from the source's window (`Transform::kPlus`); two-block catalog cases for conv and the selector with walk tokens checked; an injection unit test; the golden test shown to fail with conv sides swapped (mean \|ΔNLL\| 8.77) |
+| Not run | vLLM (no transformers BF16 target archived); Q8_0/BF16 8K and serving; long context with more than one slot; a higher-precision truth at 262K; sampled speculation (point masses, below vLLM's sampled walk in acceptance) |
+
 ## I2: engine hidden-state export (2026-11-04)
 
 A token stage's prefill-only *hidden* program (`execution::Segment::hidden`)

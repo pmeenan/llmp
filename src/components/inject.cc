@@ -54,7 +54,7 @@ constexpr std::array kParams{
 enum : std::uint16_t { kTable, kFc, kNorm };
 constexpr std::array kRoles{WeightRole{.name = "table", .import_transform = {.row_table = true}},
                             WeightRole{.name = "fc"},
-                            WeightRole{.name = "norm", .encodings = kF32Only}};
+                            WeightRole{.name = "norm", .encodings = kNormEncodings}};
 
 std::uint64_t Taps(const Instance& in) { return static_cast<std::uint64_t>(in.params.Int("taps")); }
 
@@ -110,7 +110,9 @@ std::expected<FragmentOut, std::string> Inject(Fragment& f) {
     }
   }
   const float eps = F32(f.instance.params.Real("eps"));
-  return FragmentOut{.stream = b.Mul(b.RmsNorm(b.MatMul(f.Weight(kFc), x), eps), f.Weight(kNorm))};
+  // The norm's weight as F32 (a transformers checkpoint's is BF16).
+  return FragmentOut{
+      .stream = b.Mul(b.RmsNorm(b.MatMul(f.Weight(kFc), x), eps), NormScale(b, f.Weight(kNorm)))};
 }
 
 std::expected<void, std::string> Reference(RefIO& io) {

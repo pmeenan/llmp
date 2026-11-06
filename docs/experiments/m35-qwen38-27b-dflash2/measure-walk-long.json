@@ -1,0 +1,5 @@
+{
+ "format": "llmp-dflash-walk-bounds/1",
+ "note": "P2b long phases: a measurement of the reference's own walk variance, no bound (256 anchors a phase).",
+ "bounds": {"near_tie": 0.5, "max_hard_partings": 256}
+}

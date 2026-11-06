@@ -219,6 +219,11 @@ struct AnchoredDraft {
 struct BlockDraft {
   std::uint32_t max_proposals = 0;
   std::int32_t fill_token = 0;
+  // The block's first row is its anchor and proposes nothing (DFlash's: its
+  // mask rows predict the tokens at their own positions, a block of
+  // max_proposals + 1 rows); false: every row proposes the next position's
+  // token (DSpark's, a block of max_proposals rows).
+  bool anchor_row = false;
   bool operator==(const BlockDraft&) const = default;
 };
 struct MtpDraft {

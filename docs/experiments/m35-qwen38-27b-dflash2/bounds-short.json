@@ -1,0 +1,11 @@
+{
+ "format": "llmp-logit-bounds/1",
+ "note": "P2b draft logits (Q4_0 drafter), phase short (7,133 targets: anchors 1..1,022, depths 1..7), written 2026-11-05 from the reference's own variance before any native run, by prereg.json's derivation. The governing llama.cpp dump (512-row target batches, flash attention on) against 64- and 2,048-row and single-row target batches and flash attention off: hard mismatches 20/13/13/16 (two-way 0.5-nat near-tie rule), mean |dNLL| 0.1004/0.09691/0.09192/0.09773, |PPL change| 0.1435/0.0947/0.4586/0.1934%. Bounds: hard <= max(1, ceil(1.5 x 20)) = 30; mean |dNLL| <= 0.1004 x 1.25 = 0.126 (rounded up); |PPL change| <= max(2.0, 0.4586 x 1.25) = 2.0%.",
+ "bounds": {
+  "expected_targets": 7133,
+  "near_tie": 0.5,
+  "max_hard_mismatches": 30,
+  "max_abs_ppl_delta_pct": 2.0,
+  "max_mean_abs_nll_diff": 0.126
+ }
+}

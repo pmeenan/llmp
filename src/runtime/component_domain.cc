@@ -146,9 +146,9 @@ std::expected<std::vector<planner::StepShape>, std::string> ComponentSetupShapes
       }
       for (const auto& draft : mode.drafters) {
         const bool block = draft.shape == engine::DrafterSpec::Shape::kBlock;
-        const auto rows = block ? draft.max_depth : 1U;
-        if (auto result = add(draft.stage, planner::Phase::kDraft, width, rows, block ? rows : 1U,
-                              draft.device_tokens && greedy);
+        const auto rows = block ? draft.max_depth + (draft.anchor_row ? 1U : 0U) : 1U;
+        if (auto result = add(draft.stage, planner::Phase::kDraft, width, rows,
+                              block ? draft.max_depth : 1U, draft.device_tokens && greedy);
             !result)
           return Error(result.error());
         if (draft.catch_up) {
@@ -298,7 +298,7 @@ std::expected<std::shared_ptr<const engine::NumericalDomain>, std::string> Compo
     } else {
       const auto& draft = mode.drafters[i - 1];
       add(planner::Phase::kDraft, draft.shape == engine::DrafterSpec::Shape::kBlock
-                                      ? draft.max_depth
+                                      ? draft.max_depth + (draft.anchor_row ? 1U : 0U)
                                       : layouts[i].max_rows);
     }
     stages.push_back(std::move(stage));

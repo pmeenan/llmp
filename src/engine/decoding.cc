@@ -740,7 +740,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
         const auto last = static_cast<std::uint32_t>(u.positions + u.proposed.size());
         // An anchored pass stays at the committed positions.
         std::uint32_t past = spec.anchored ? u.positions : last;
-        std::uint32_t rows = block ? u.depth[d] : 1;
+        std::uint32_t rows = block ? u.depth[d] + (spec.anchor_row ? 1U : 0U) : 1;
         std::uint32_t token_first = past;
         std::uint32_t feature_first = past == 0 ? 0 : past - 1;
         if (!block && pass == 0 && spec.catch_up) {
@@ -803,7 +803,7 @@ DecodeReport DecodingOrchestrator::Speculate(std::span<const DecodeWork> work,
                            .phase = pl::Phase::kDraft,
                            .past = past,
                            .rows = rows,
-                           .outputs = block ? rows : 1U,
+                           .outputs = block ? u.depth[d] : 1U,
                            .want_head = true,
                            .greedy = spec.device_tokens,
                            .row_invariant = false,

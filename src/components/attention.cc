@@ -45,6 +45,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -52,6 +53,7 @@
 #include "components/attention_core.h"
 #include "components/component.h"
 #include "components/defs.h"
+#include "components/dynamic_conv.h"
 #include "components/rotation_reference.h"
 #include "components/spatial_stream.h"
 #include "components/step.h"
@@ -237,6 +239,11 @@ constexpr std::array<ParamSpec, kCommon + N> WithCommon(const std::array<ParamSp
 }
 
 constexpr std::array<std::string_view, 2> kKvEncodings{"f16", "q8_0"};
+// A block drafter's cache (DFlash2's): its target's steps write its K and V
+// from its injection (embedding.inject), a ring of `cells` cells by
+// position, and its own steps' rows see every row of their block. The
+// first choice, its own cache, is the default.
+constexpr std::array<std::string_view, 2> kDenseCaches{"own", "injected"};
 constexpr auto kParams = WithCommon(std::array{
     ParamSpec{.name = "kv_encoding",
               .type = ParamType::kName,
@@ -260,6 +267,13 @@ constexpr auto kParams = WithCommon(std::array{
               .most = 4095,
               .fallback = -1},
     Flag("hidden_norm"),
+    ParamSpec{
+        .name = "cache", .type = ParamType::kName, .required = false, .choices = kDenseCaches},
+    OptionalInt("cells", 1 << 24),
+    // conv.dynamic around the attention (components/dynamic_conv.h): its
+    // taps (0: none) and channels a group.
+    OptionalInt("conv_taps", 16),
+    OptionalInt("conv_group", 65536),
 });
 
 constexpr auto kBorrowedParams = WithCommon(std::array{
@@ -291,6 +305,8 @@ enum : std::uint16_t {
   kOutputBias,
   kGate,
   kHiddenNorm,
+  kConvBase,
+  kConvProj,
 };
 constexpr std::array kRoles{
     WeightRole{.name = "norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
@@ -312,6 +328,8 @@ constexpr std::array kRoles{
     WeightRole{.name = "output_bias", .encodings = kBiasEncodings, .small_parameter = true},
     WeightRole{.name = "gate"},
     WeightRole{.name = "hidden_norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
+    WeightRole{.name = "conv_base", .encodings = kF32Only, .small_parameter = true},
+    WeightRole{.name = "conv_proj"},
 };
 
 struct Dims {
@@ -322,7 +340,9 @@ struct Dims {
       stateless;
   bool qkv_bias, scale_scores, explicit_scores, sinks, output_gate, yarn_enabled, llama3_rope;
   bool parallel, longrope, qkv_fused, layer_norm, output_bias, separate_output_gate, padded_v;
-  bool chunked_attention, attn_temp_tuning, hidden_norm;
+  bool chunked_attention, attn_temp_tuning, hidden_norm, injected;
+  std::uint64_t cells;
+  DynamicConv conv;
   std::array<std::uint64_t, 3> rope_axes{};
   std::uint32_t target_layer;
   float eps, post_eps, scale, softcap, base, freq_scale, low_freq_factor, high_freq_factor,
@@ -397,6 +417,9 @@ Dims DimsOf(const Instance& in) {
           .chunked_attention = p.Flag("chunked_attention"),
           .attn_temp_tuning = p.Flag("attn_temp_tuning"),
           .hidden_norm = !borrowed && p.Flag("hidden_norm"),
+          .injected = !borrowed && p.Name("cache") == "injected",
+          .cells = borrowed ? 0 : static_cast<std::uint64_t>(p.Int("cells")),
+          .conv = borrowed ? DynamicConv{.width = in.stage.width} : DynamicConvOf(in),
           .rope_axes = rope_axes,
           .target_layer = borrowed ? static_cast<std::uint32_t>(p.Int("target_layer")) : 0U,
           .eps = F32(p.Real("eps")),
@@ -519,10 +542,31 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
       (d.borrowed || d.bare || d.stateless || d.qkv_fused || d.separate_output_gate)) {
     return std::unexpected("hidden_norm requires owned separate Q/K/V dense attention");
   }
+  if (auto conv = CheckDynamicConv(d.conv); !conv) return std::unexpected(conv.error());
+  if (!d.borrowed && ((d.cells != 0) != d.injected)) {
+    return std::unexpected("an injected cache and its cells come together");
+  }
+  if (d.injected &&
+      (d.window == 0 || d.cells <= d.window || d.stateless || d.qkv_fused || d.kv_tie ||
+       d.padded_v || d.v_norm || d.hidden_norm || d.parallel || d.longrope || d.sinks ||
+       d.chunked_attention || d.attn_temp_tuning || d.qkv_bias || d.output_gate ||
+       d.separate_output_gate || d.kv_encoding != Encoding::kF16)) {
+    return std::unexpected(
+        "an injected cache is a windowed F16 ring of more cells than its window, of plain "
+        "separate Q/K/V attention");
+  }
+  if (d.conv.enabled() &&
+      (d.borrowed || d.stateless || d.parallel || d.hidden_norm || d.bare || d.qkv_fused)) {
+    return std::unexpected("a dynamic convolution wraps owned pre- or sandwich-normed attention");
+  }
   const std::uint64_t qkv_in = d.hidden_norm ? (2 * d.width) : d.width;
   const std::uint64_t q_stride = d.output_gate ? (d.kd + d.vd) : d.kd;
   const std::uint64_t v_proj_dim = d.padded_v ? d.kd : d.vd;
   std::vector<RoleShape> out;
+  if (d.conv.enabled()) {
+    out.push_back(Role(kConvBase, {d.width, d.conv.taps, 2}));
+    out.push_back(Role(kConvProj, {d.width, d.conv.coefficients()}));
+  }
   if (!d.bare) out.push_back(Role(kNorm, {d.width}));
   if (d.hidden_norm) out.push_back(Role(kHiddenNorm, {d.width}));
   if (d.separate_output_gate) out.push_back(Role(kGate, {d.width, d.heads * d.vd}));
@@ -581,6 +625,27 @@ model::StateTensorContract Kv(std::string name, std::uint64_t width, std::uint32
 model::StateContract State(const Instance& in) {
   const Dims d = DimsOf(in);
   if (d.stateless) return {};
+  if (d.injected) {
+    // Its target's steps write every cell its injection keeps (the verify
+    // saves them); its own steps write their block's rows, which a later
+    // injection of those positions overwrites.
+    model::StateContract c;
+    for (const auto& [name, width] :
+         {std::pair{"k", d.kv_heads * d.kd}, std::pair{"v", d.kv_heads * d.vd}}) {
+      const auto cell = model::CellBytes(d.kv_encoding, width);
+      base::Check(cell.has_value(), "validated dense attention cell geometry");
+      c.tensors.push_back({.name = name,
+                           .kind = model::StateKind::kDrafterRing,
+                           .encoding = d.kv_encoding,
+                           .cell_bytes = *cell,
+                           .cells = model::CellRule::kPositionRing,
+                           .fixed_cells = static_cast<std::uint32_t>(d.cells),
+                           .ring_reads_whole = true,
+                           .rollback = model::Rollback::kSnapshot,
+                           .target_writes = true});
+    }
+    return c;
+  }
   model::StateContract c{.tensors = {Kv("k", d.kv_heads * d.kd, d.window, d.kv_encoding),
                                      Kv("v", d.kv_heads * d.vd, d.window, d.kv_encoding)}};
   if (d.borrowed) {
@@ -596,7 +661,7 @@ model::StateContract State(const Instance& in) {
 std::vector<MaskUse> Masks(const Instance& in) {
   const Dims d = DimsOf(in);
   if (d.stateless) return {};
-  return {{.tensor = 0, .window = d.window, .chunked = d.chunked_attention}};
+  return {{.tensor = 0, .window = d.window, .ahead = d.injected, .chunked = d.chunked_attention}};
 }
 
 // By heads: Q, K and V by their output rows (whole heads, a query head's
@@ -680,6 +745,12 @@ ir::RopeParams Rotation(const Instance& in, const Dims& d) {
 CellKey CellsOf(const Fragment& f, std::size_t tensor) {
   const Dims d = DimsOf(f.instance);
   if (d.stateless) return {};
+  if (d.injected) {
+    return {.capacity = f.b.tensor(f.State(0, tensor)).ne(1),
+            .ring = true,
+            .recent = true,
+            .whole = true};
+  }
   return {.capacity = f.b.tensor(f.State(0, tensor)).ne(1),
           .ring = d.window != 0,
           .frozen = d.borrowed};
@@ -793,6 +864,14 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   const ir::TensorId norm_in =
       d.layer_norm ? b.LayerNorm(norm_src, d.eps) : b.RmsNorm(norm_src, d.eps);
   ir::TensorId normalized = b.Mul(norm_in, NormScale(b, w(kNorm)));
+  // conv.dynamic's coefficients from the normed input, and its side 0 of it
+  // (what Q, K and V read).
+  ir::TensorId conv_coefficients{};
+  if (d.conv.enabled()) {
+    conv_coefficients = EmitDynamicConvCoefficients(b, w(kConvProj), normalized);
+    normalized = EmitDynamicConvSide(b, f.step.segments(), d.conv, normalized, conv_coefficients,
+                                     w(kConvBase), 0);
+  }
   if (d.hidden_norm) {
     const ir::TensorId hid_in = d.layer_norm ? b.LayerNorm(x, d.eps) : b.RmsNorm(x, d.eps);
     const ir::TensorId normed_hid = b.Mul(hid_in, NormScale(b, w(kHiddenNorm)));
@@ -979,7 +1058,11 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       continue;
     }
     const std::uint64_t read = f.step.ReadCells(s, cells);
-    auto mask = f.step.Mask(s, cells, d.window, false, false, d.chunked_attention);
+    if (d.injected && std::uint64_t{seg.rows} + d.window > cells.capacity) {
+      return std::unexpected(std::format("{} rows and a window of {} in a ring of {} cells",
+                                         seg.rows, d.window, cells.capacity));
+    }
+    auto mask = f.step.Mask(s, cells, d.window, d.injected, false, d.chunked_attention);
     if (!mask) return std::unexpected(mask.error());
     b.SetOwner(static_cast<std::uint8_t>(s));
     const ir::TensorId queries = EmitSegmentQueries(b, q, d.kd, d.heads, seg);
@@ -998,6 +1081,11 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   }
   ir::TensorId projected = b.MatMul(w(kOutput), joined);
   if (d.output_bias) projected = b.Add(projected, w(kOutputBias));
+  // conv.dynamic's side 1 of the attention's output.
+  if (d.conv.enabled()) {
+    projected = EmitDynamicConvSide(b, f.step.segments(), d.conv, projected, conv_coefficients,
+                                    w(kConvBase), 1);
+  }
   // Narrowed (the head's rows only follow): the projection's and the
   // residual's output rows, gathered after the product (the builders'
   // narrow_final: the last layer's FFN and the head at the outputs' width).
@@ -1014,6 +1102,64 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
       d.layer_norm ? b.LayerNorm(projected, d.post_eps) : b.RmsNorm(projected, d.post_eps);
   const ir::TensorId normed = b.Mul(post_norm, w(kPostNorm));
   return FragmentOut{.stream = b.Add(normed, narrowed(x))};
+}
+
+// An injected cache's injection (a block drafter's, DFlash2's: llama.cpp's
+// dflash.cpp KV cache injection, vLLM's precompute_and_store_context_kv):
+// K and V of the injection's rows (its embedding's input, the segments'
+// last kept rows joined), K normed per head and rotated at the rows'
+// positions, stored at their ring cells.
+std::expected<FragmentOut, std::string> Inject(Fragment& f) {
+  ir::Builder& b = f.b;
+  const Dims d = DimsOf(f.instance);
+  if (!d.injected) return std::unexpected("an injection into no injected cache");
+  F32Parameters<kRoles.size()> parameters(f);
+  const auto segments = f.step.segments();
+  const ir::TensorId input = f.stream;
+  const std::uint64_t injected = Desc(b, input).ne(1);
+  const CellKey ring = CellsOf(f, 0);
+  ir::TensorId positions = f.step.Positions();
+  std::uint64_t total = 0;
+  std::vector<std::uint64_t> kept(segments.size());
+  for (std::size_t s = 0; s < segments.size(); ++s) {
+    kept[s] = std::min<std::uint64_t>(segments[s].rows, ring.capacity);
+    total += kept[s];
+  }
+  if (total != injected) return std::unexpected("an injected input of other rows than its ring's");
+  if (total != f.step.rows()) {
+    ir::TensorId joined{};
+    for (std::size_t s = 0; s < segments.size(); ++s) {
+      const SegmentRows& seg = segments[s];
+      const ir::TensorId one =
+          b.View(f.step.Positions(), Shape({kept[s]}), {4, 4 * kept[s], 4 * kept[s], 4 * kept[s]},
+                 4 * (std::uint64_t{seg.first_row} + seg.rows - kept[s]));
+      joined = joined.valid() ? b.Concat(joined, one, 0) : one;
+    }
+    positions = joined;
+  }
+  const ir::RopeParams rope = Rotation(f.instance, d);
+  ir::TensorId k = b.Reshape(b.MatMul(f.Weight(kK), input), Shape({d.kd, d.kv_heads, injected}));
+  k = EmitHeadNormRope(b, k, d.eps, d.qk_norm ? parameters.Norm(kKNorm) : ir::TensorId{}, positions,
+                       {}, rope, d.qk_norm || d.qk_norm_unweighted, d.layer_norm);
+  ir::TensorId v = b.MatMul(f.Weight(kV), input);
+  if (d.value_scale != 1.0F) v = b.Scale(v, d.value_scale);
+  const ir::TensorId k_rows = b.Reshape(k, Shape({d.kd * d.kv_heads, injected}));
+  std::uint64_t first = 0;
+  for (std::size_t s = 0; s < segments.size(); ++s) {
+    b.SetOwner(static_cast<std::uint8_t>(s));
+    const ir::TensorId cells = f.step.HostInput({.def = &CompressorKeptCellsInput()}, s, ring);
+    for (const auto& [state, values, width] :
+         {std::tuple{0U, k_rows, d.kd * d.kv_heads}, std::tuple{1U, v, d.vd * d.kv_heads}}) {
+      const auto nb = b.tensor(values).nb;
+      const format::Shape shape = Shape({width, kept[s]});
+      EmitKvCacheStore(b, f.State(s, state),
+                       b.View(values, shape, ViewStrides(nb[0], nb[1], 0, shape), first * nb[1]),
+                       cells, d.kv_encoding);
+    }
+    b.SetJoined();
+    first += kept[s];
+  }
+  return FragmentOut{.stream = input};
 }
 
 // ------------------------------------------------------------- reference
@@ -1089,6 +1235,12 @@ std::expected<void, std::string> Reference(RefIO& io) {
   } else {
     normalized = io.stream;
     if (!d.bare) (d.layer_norm ? LayerRows : RmsRows)(normalized, width, d.eps, weight(kNorm));
+  }
+  std::vector<double> conv_coefficients;
+  if (d.conv.enabled()) {
+    conv_coefficients = DynamicConvCoefficients(d.conv, weight(kConvProj), normalized);
+    normalized =
+        DynamicConvSide(d.conv, io.segments, normalized, conv_coefficients, weight(kConvBase), 0);
   }
   const std::uint64_t qkv_in = d.hidden_norm ? (2 * width) : width;
   const std::uint64_t q_stride = d.output_gate ? (d.kd + d.vd) : d.kd;
@@ -1327,6 +1479,9 @@ std::expected<void, std::string> Reference(RefIO& io) {
     auto& vc = io.state[s].at(1);
     const std::uint64_t capacity = io.state_cells[0];
     const bool ring = d.window != 0;
+    if (d.injected && seg.rows + std::uint64_t{d.window} > capacity) {
+      return std::unexpected("attention reference: an injected ring too small for its block");
+    }
     // The positions the cells hold through: the step's rows stored, or
     // (borrowed) the positions before them.
     const std::uint64_t end = std::uint64_t{seg.past} + (d.borrowed ? 0 : seg.rows);
@@ -1364,7 +1519,9 @@ std::expected<void, std::string> Reference(RefIO& io) {
         return stored;
       }
     }
-    const std::uint64_t read = std::min<std::uint64_t>(capacity, seg.read_cells);
+    // An injected cache is read whole (StepContext::ReadCells).
+    const std::uint64_t read =
+        d.injected ? capacity : std::min<std::uint64_t>(capacity, seg.read_cells);
     std::vector<std::uint8_t> visible(read);
     for (std::uint64_t i = 0; i < seg.rows; ++i) {
       const std::uint64_t r = first + i;
@@ -1380,7 +1537,14 @@ std::expected<void, std::string> Reference(RefIO& io) {
             (d.chunked_attention ? (held >= 0 && (static_cast<std::uint64_t>(p) / d.window) ==
                                                      (static_cast<std::uint64_t>(held) / d.window))
                                  : (p - held < d.window));
-        visible[c] = held >= 0 && held <= p && in_win ? 1U : 0U;
+        // An injected cache's rows see every later row of their block too,
+        // and nothing past it: held < end (past + rows), by construction of
+        // these arithmetic held positions (c < end above); the device mask
+        // bounds it explicitly (engine/step_inputs.cc).
+        visible[c] =
+            held >= 0 && (held <= p ? in_win : d.injected && held < static_cast<std::int64_t>(end))
+                ? 1U
+                : 0U;
       }
       AttendCacheRow(
           std::span(q).subspan(r * d.heads * d.kd, d.heads * d.kd), kc, vc, read, visible, d.heads,
@@ -1403,6 +1567,10 @@ std::expected<void, std::string> Reference(RefIO& io) {
     for (std::size_t i = 0; i < projected.size(); ++i) {
       projected[i] += ob[i % width];
     }
+  }
+  if (d.conv.enabled()) {
+    projected =
+        DynamicConvSide(d.conv, io.segments, projected, conv_coefficients, weight(kConvBase), 1);
   }
   if (d.parallel) {
     io.carry = normalized;
@@ -1550,6 +1718,7 @@ const ComponentDef& AttentionDense() {
       .spatial = &kAttentionDenseSpatial,
       .emit = Emit,
       .reference = Reference,
+      .inject = Inject,
       .shape_parameters = ShapeParameters,
       .shape_parameter_intervals = true,
   };

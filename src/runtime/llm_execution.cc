@@ -566,7 +566,7 @@ en::DecodingPolicy Llm::Policy() {
     }
     const bool drafter_supports_sampled_readback = [&]() {
       const auto& d = drafter_specs_[drafter];
-      if (!d.device_tokens) return false;
+      if (!d.device_tokens || d.point_mass) return false;
       const bool identity = !d.head_ids || d.head_ids->empty();
       const bool injective =
           !identity && d.head_ids->size() > 1 && (*d.head_ids)[0] != (*d.head_ids)[1];

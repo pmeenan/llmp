@@ -1,0 +1,37 @@
+{
+  "format": "llmp-p2b-dgate-prereg/1",
+  "name": "P2b long-context and concurrency extension (owner, 2026-11-05): DFlash2 Q4_0 draft-logit quality at depth against llama.cpp, decode and acceptance against MTP at depth (C1) and at C8 and C12, and the approval and default-drafter decision",
+  "written": "2026-11-05, on the merged final tree (main 82f00eb5 plus P2b), before any run it governs",
+  "ids": "F1's corpus IDs (m3-reference-corpus.txt through the GGUF tokenizer, no BOS): in/ids-all.i32, 207,836 IDs, SHA-256 f54abd13709370171be2067879d10fbbf6b28530f4acad4bb5c2aba32ff88398; real text, never repeated (so the deepest phase is 196,608, the largest power-of-two multiple of 64K inside the corpus)",
+  "depth_phases": {
+    "long32k":  {"ids": 32768,  "anchors": "32504..32759"},
+    "long128k": {"ids": 131072, "anchors": "130808..131063"},
+    "long192k": {"ids": 196608, "anchors": "196344..196599"},
+    "anchor_rule": "256 anchors ending 9 before the IDs' end (every anchor's seven mask rows score an ID): 1,792 targets a phase"
+  },
+  "not_run": "262,144 (the trained context): beyond the corpus without repetition, and F1 measured that llama.cpp does not prefill 262,080 IDs inside one 600 s job (f1-ref-long1); neither harness can resume a prefill across jobs. Nothing past 196,608 is claimed.",
+  "draft_logits": {
+    "reference_governing": "dflash_logits (tools/reference/dflash_logits.cc, binary 59dc9fd4...) in the pinned image: 512-row target batches, flash attention on",
+    "reference_variance": "the governing dump against 1,024- and 2,048-row target batches (flash attention on). Flash attention off and 64-row batches are not run at depth (each would exceed a 600 s job at 128K and 192K); this is a narrower variance than the short phase's and is stated as such",
+    "native": "llmp_dflash_teacher_forced on the final tree, prefill chunk 2,048, context ids + 256",
+    "derivation": "prereg.json's, per phase: max_hard_mismatches = max(1, ceil(1.5 x the worst pair's)); max_mean_abs_nll_diff = the worst pair's x 1.25 (rounded up in the third significant digit); max_abs_ppl_delta_pct = max(2.0, the worst pair's |PPL change| x 1.25); walks: max_hard_partings = max(1, ceil(1.5 x the worst pair's)). Written to bounds-long*.json and bounds-walk-long*.json after the variance runs and before any native long run; the native jobs print their SHA-256 first",
+    "never_revised": "A failed bound is recorded as a failure; bounds are not revised after a native run"
+  },
+  "speed_at_depth": {
+    "prompts": "prompts-c1-PHASE.json (dflash.py long-prompts): the first D - 1,024 IDs, one request",
+    "runs": "spec.py serve, context D, one slot, cell 1, gen 512, F16 K/V; DFlash2 (draft_rows = 7) and MTP (its defaults) on one llmp-runtime binary; three runs per drafter and depth, each its own spark-job --gpu job, submitted one at a time in the order D, M, D, M, D, M",
+    "statistic": "median aggregate decode tok/s; noise band per depth = the larger drafter's (max - min) / median; acceptance per depth from the draft-calibration log (deterministic across a drafter's runs: the same greedy text)"
+  },
+  "concurrency": {
+    "prompts": "prompts-c8-16k.json: twelve 8,192-ID corpus windows (stride 16,384)",
+    "runs": "spec.py serve, context 16,384, twelve slots, cells 8 and 12, gen 128; three runs per drafter alternated as above; plus one plain run (no drafter, cell 1, same prompts and binary) for greedy equality",
+    "greedy_equality": "prereg.json's rule (each speculative request equals the same prompt's plain C1 IDs, or parts where the plain margin is below 0.5 nats)"
+  },
+  "decision": {
+    "approval_max_context": "the largest of 16,384 (already measured), 32,768, 131,072 and 196,608 at which the long phase's draft-logit and walk bounds all pass and every smaller measured depth passes",
+    "approval_max_slots": "the largest of 4 (already measured), 8 and 12 at which every speculative request of that cell passes greedy equality in every run, with every smaller cell passing",
+    "default_drafter": "per measured point (C1 at each depth; C8 and C12 at 16,384), ratio = DFlash2 median / MTP median, band = the point's noise band. C1 points: DFlash2 default when ratio >= 1.05; MTP default otherwise (MTP 'wins' when ratio < 1 - band; between, no adoption, MTP stays). C8 and C12: DFlash2 default when ratio >= 1 - band (not slower beyond noise), MTP when ratio < 1 - band",
+    "envelope": "DFlash2 is recorded as the default drafter up to the largest measured context and cell count where it is the default at that point and at every smaller measured point; MTP beyond. Nothing is extrapolated between or past measured points: an unmeasured context between two measured ones takes the smaller point's verdict only if both agree"
+  },
+  "never_revised": "This file is not edited after the first run it governs starts; each governed job prints its SHA-256 first"
+}

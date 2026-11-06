@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "components/component.h"
@@ -115,6 +116,15 @@ struct CatalogTokenCase {
   double tolerance = 2e-2;
   double state_tolerance = 2e-2;
 };
+
+// Whether a case's greedy tokens are compared with its reference's: a
+// candidate selector's walk (head.linear's selector_top_k) at F32 weights,
+// whose near exact arithmetic leaves no argmax near ties.
+inline bool SelectorWalkChecked(const CatalogTokenCase& tc) {
+  const auto* k = tc.ref.Find("selector_top_k");
+  return k != nullptr && std::holds_alternative<std::int64_t>(k->value) &&
+         std::get<std::int64_t>(k->value) != 0 && tc.label == "f32";
+}
 
 struct CatalogTokenRecipe {
   std::string_view kind{};
@@ -262,10 +272,11 @@ inline void AppendFormatCases(CatalogTokenCase proto, std::vector<CatalogTokenCa
 inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
   std::vector<CatalogTokenRecipe> recipes;
 
-  auto add =
+  // A case over joined segments (several owners' rows in one step).
+  auto add_joined =
       [&](std::string_view kind, std::uint16_t version, Site site, StageFacts stage,
           std::vector<Param> params, ComponentInputs inputs, std::vector<std::uint64_t> cells,
-          planner::Segment seg, std::vector<std::int32_t> tokens = {},
+          std::vector<planner::Segment> segments, std::vector<std::int32_t> tokens = {},
           std::map<std::uint16_t, std::pair<float, float>> ranges = {}, bool random_state = false,
           planner::Phase phase = planner::Phase::kPrefill, std::uint64_t table_rows = 40) {
         CatalogTokenCase proto{
@@ -276,7 +287,7 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
             .inputs = inputs,
             .table_rows = table_rows,
             .cells = std::move(cells),
-            .shape = {.phase = phase, .segments = {seg}},
+            .shape = {.phase = phase, .segments = std::move(segments)},
             .tokens = std::move(tokens),
             .formats = {},
             .ranges = std::move(ranges),
@@ -285,6 +296,15 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
         CatalogTokenRecipe recipe{.kind = kind, .version = version, .cases = {}};
         AppendFormatCases(std::move(proto), &recipe.cases);
         recipes.push_back(std::move(recipe));
+      };
+  auto add =
+      [&](std::string_view kind, std::uint16_t version, Site site, StageFacts stage,
+          std::vector<Param> params, ComponentInputs inputs, std::vector<std::uint64_t> cells,
+          planner::Segment seg, std::vector<std::int32_t> tokens = {},
+          std::map<std::uint16_t, std::pair<float, float>> ranges = {}, bool random_state = false,
+          planner::Phase phase = planner::Phase::kPrefill, std::uint64_t table_rows = 40) {
+        add_joined(kind, version, site, stage, std::move(params), inputs, std::move(cells), {seg},
+                   std::move(tokens), std::move(ranges), random_state, phase, table_rows);
       };
 
   // 1. attention.borrowed v1
@@ -304,6 +324,30 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
        P("scale", R(1.0 / std::sqrt(64.0))), P("softcap", R(0.0)), P("value_dim", I(64)),
        P("window", I(8))},
       {}, {256, 256}, Seg(0, 3, 0, 256, 3));
+
+  // 2b. attention.dense v1: a block drafter's injected cache (a ring of 256
+  // cells, the device block mask's step, past which the rows sit, every row
+  // of the block seen) wrapped in conv.dynamic (DFlash2's).
+  add("attention.dense", 1, Site::kLayer, {.width = 64, .context = 4096},
+      {P("cache", N("injected")), P("cells", I(256)), P("conv_group", I(16)), P("conv_taps", I(2)),
+       P("eps", R(1e-6)), P("heads", I(4)), P("key_dim", I(64)), P("kv_heads", I(2)),
+       P("placement", N("pre")), P("qk_norm", B(true)), P("rope_base", R(10000.0)),
+       P("rope_dims", I(64)), P("rope_scale", R(1.0)), P("rotation", N("neox")),
+       P("scale", R(1.0 / std::sqrt(64.0))), P("softcap", R(0.0)), P("value_dim", I(64)),
+       P("window", I(8))},
+      {}, {256, 256}, Seg(0, 4, 300, 512, 4), {}, {}, true, planner::Phase::kDraft);
+  // 2c. The same over two joined blocks (two owners' rings, at other
+  // positions): each block's conv taps start at its own first row (none
+  // reads the other block's rows), and each block's mask is its own ring's.
+  add_joined("attention.dense", 1, Site::kLayer, {.width = 64, .context = 4096},
+             {P("cache", N("injected")), P("cells", I(256)), P("conv_group", I(16)),
+              P("conv_taps", I(2)), P("eps", R(1e-6)), P("heads", I(4)), P("key_dim", I(64)),
+              P("kv_heads", I(2)), P("placement", N("pre")), P("qk_norm", B(true)),
+              P("rope_base", R(10000.0)), P("rope_dims", I(64)), P("rope_scale", R(1.0)),
+              P("rotation", N("neox")), P("scale", R(1.0 / std::sqrt(64.0))), P("softcap", R(0.0)),
+              P("value_dim", I(64)), P("window", I(8))},
+             {}, {256, 256}, {Seg(0, 4, 300, 512, 4), Seg(1, 4, 37, 512, 4)}, {}, {}, true,
+             planner::Phase::kDraft);
 
   // 3. attention.gdn v1
   add("attention.gdn", 1, Site::kLayer,
@@ -386,6 +430,18 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
        P("placement", N("sandwich"))},
       {}, {}, Seg(0, 3, 0, 256, 3));
 
+  // 13b. ffn.glu v1 wrapped in conv.dynamic (DFlash2's mlp_conv).
+  add("ffn.glu", 1, Site::kLayer, {.width = 64, .context = 4096},
+      {P("activation", N("silu")), P("conv_group", I(16)), P("conv_taps", I(2)), P("eps", R(1e-6)),
+       P("hidden", I(96)), P("placement", N("pre"))},
+      {}, {}, Seg(0, 4, 0, 256, 4));
+  // 13c. The same over two joined blocks: each block's taps start at its own
+  // first row.
+  add_joined("ffn.glu", 1, Site::kLayer, {.width = 64, .context = 4096},
+             {P("activation", N("silu")), P("conv_group", I(16)), P("conv_taps", I(2)),
+              P("eps", R(1e-6)), P("hidden", I(96)), P("placement", N("pre"))},
+             {}, {}, {Seg(0, 4, 0, 256, 4), Seg(1, 3, 9, 256, 3)});
+
   // 14. ffn.moe v1
   add("ffn.moe", 1, Site::kLayer, {.width = 64, .context = 4096},
       {P("activation", N("gelu_tanh")), P("eps", R(1e-6)), P("expert_hidden", I(32)),
@@ -406,6 +462,18 @@ inline std::vector<CatalogTokenRecipe> CatalogTokenRecipes() {
   // 17. head.linear v1
   add("head.linear", 1, Site::kOutput, {.width = 64, .context = 4096}, {}, {}, {},
       Seg(0, 3, 0, 256, 1));
+
+  // 17b. head.linear v1 with a candidate selector (DFlash2's): a greedy
+  // block of an anchor and three mask rows, its walk over the mask rows.
+  add("head.linear", 1, Site::kOutput, {.width = 64, .context = 4096},
+      {P("gather", B(true)), P("selector_top_k", I(4))}, {}, {}, Seg(0, 4, 0, 256, 3, true),
+      {5, 1, 2, 3}, {}, false, planner::Phase::kDraft);
+  // 17c. The same over two joined blocks: each block's walk starts from its
+  // own anchor (its first row's token), not the previous block's last pick.
+  add_joined("head.linear", 1, Site::kOutput, {.width = 64, .context = 4096},
+             {P("gather", B(true)), P("selector_top_k", I(4))}, {}, {},
+             {Seg(0, 4, 0, 256, 3, true), Seg(1, 4, 0, 256, 3, true)}, {5, 1, 2, 3, 11, 1, 2, 3},
+             {}, false, planner::Phase::kDraft);
 
   // 17a. modulate.scale v1
   add("modulate.scale", 1, Site::kLayer, {.width = 64, .context = 256}, {P("side", N("scale"))},
@@ -978,6 +1046,14 @@ inline void RunCatalogTokenCpuCase(const CatalogTokenCase& tc) {
     check(graph->carry2_out, io.carry2, "carry2");
   }
   check(graph->step.features, io.features_out, "features");
+  // A candidate selector's walk (its greedy tokens), against the reference's,
+  // where the arithmetic is near exact (F32 weights: no argmax near ties).
+  if (SelectorWalkChecked(tc) && graph->step.greedy.valid()) {
+    auto got = exec->Ints(graph->step.greedy);
+    ASSERT_TRUE(got.has_value());
+    const std::vector<std::int64_t> want(io.tokens_out.begin(), io.tokens_out.end());
+    EXPECT_EQ(*got, want) << tc.ref.kind << " (" << tc.label << ") selector walk";
+  }
   for (const StepState& st : graph->step.state) {
     if (!st.written) continue;
     auto values = exec->Values(st.tensor);

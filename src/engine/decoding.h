@@ -100,6 +100,13 @@ struct DrafterSpec {
   bool catch_up = false;
   // Block: the token of every row after its anchor (DSpark's mask token).
   std::int32_t fill = 0;
+  // Block: its first row is its anchor and proposes nothing (DFlash's: a
+  // pass of depth + 1 rows, its last depth rows the outputs).
+  bool anchor_row = false;
+  // Its proposals are its head's own choice of each row at any sampling
+  // (a candidate selector's walk, as llama.cpp's DFlash2 drafts): point
+  // masses, never a sample of its logits.
+  bool point_mass = false;
   // Reads the target's state, borrowed frozen while it drafts.
   bool borrows_target = false;
   // Autoregressive: every pass at the slot's committed positions (Gemma 4's

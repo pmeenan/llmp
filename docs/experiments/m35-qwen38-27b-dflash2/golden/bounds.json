@@ -1,0 +1,10 @@
+{
+ "format": "llmp-p2b-dflash2-golden-bounds/1",
+ "note": "Bounds of Qwen38Dflash2GoldenGpu (tests/unit/qwen38_dflash2_golden_gpu_test.cc), written 2026-11-05 before the golden or the test ran, from the reference's own variance over the same rows (anchors 1..64 of F1's IDs, their 448 mask rows, top 10; the governing 512-row llama.cpp short dump against 64-, 2,048- and single-row target batches and flash attention off, p2b-ref-short2): mean |dNLL| 0.15196 / 0.14156 / 0.14117 / 0.13168, hard mismatches 9 / 6 / 8 / 7 under the two-way 0.5-nat near-tie rule; selector walks parting hard (one-way 0.5 rule on the reference's realized scores) at 9 / 9 / 10 / 10 anchors. Bounds, by prereg.json's derivation: mean |dNLL| <= 0.15196 x 1.25 = 0.190 (rounded up), hard <= ceil(1.5 x 9) = 14, walk hard partings <= ceil(1.5 x 10) = 15.",
+ "rows": 448,
+ "anchors": 64,
+ "near_tie": 0.5,
+ "max_hard_mismatches": 14,
+ "max_mean_abs_nll_diff": 0.190,
+ "max_hard_partings": 15
+}

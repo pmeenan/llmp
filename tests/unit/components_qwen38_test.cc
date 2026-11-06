@@ -49,6 +49,7 @@
 #include "base/sha256.h"
 #include "components/component.h"
 #include "components/defs.h"
+#include "components/rotation_reference.h"
 #include "components/step.h"
 #include "families/qwen.h"
 #include "format/encoding.h"
@@ -59,6 +60,7 @@
 #include "planner/step_shape.h"
 #include "qwen38_fixture.h"
 #include "spec/mapping.h"
+#include "spec/mappings/drafters.h"
 #include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
 #include "spec/spec.h"
@@ -1905,6 +1907,240 @@ TEST(ComponentsQwen38Test, TheTargetWritesItsMtpDraftersFinalNormEveryRow) {
   ASSERT_FALSE(refused);
   EXPECT_NE(refused.error().find("a final norm's tap of a stage without one"), std::string::npos)
       << refused.error();
+}
+
+// The DFlash2 injection (attention.dense's Inject fragment, slice P2b) on a
+// tiny synthesized pair: a six-layer qwen35 target (width 64, F32 tensors)
+// composed with a one-layer dflash2 drafter (spec/mappings/drafters.cc's
+// GGUF mapping; window 16, so a ring of 16 + 256 cells). A target step of
+// two owners (one of 300 rows, more than the ring keeps: the kept-rows
+// join; one of 5 after 2) writes each drafter ring cell p mod cells of each
+// owner's last kept rows: the K of the injected input (fc of the taps'
+// features, enc.output_norm), per-head K norm and NEOX rotation of the whole
+// head at p, and the V; compared with that same-author arithmetic over the
+// features the step fed fc (a unit test of the fragment's norm, rotation,
+// cells and join; the golden test qualifies the drafter).
+TEST(ComponentsQwen38Test, ATargetsStepInjectsItsDflash2DraftersRing) {
+  constexpr std::uint64_t kW = 64, kFf = 96, kVocab = 40;
+  constexpr std::uint64_t kHeads = 2, kKvHeads = 1, kKd = 128, kRank = 8;
+  constexpr std::uint64_t kWindow = 16, kCells = kWindow + 256;
+  constexpr std::uint32_t kTargetLayers = 6;
+  const auto add = [](spec::Source& source, std::string name, std::vector<std::uint64_t> ne) {
+    source.tensors.push_back({.name = std::move(name),
+                              .format = ne.size() == 1 ? Vector(ne[0])
+                                        : ne.size() == 2
+                                            ? Matrix(Encoding::kF32, ne[0], ne[1])
+                                            : Matrix(Encoding::kF32, ne[0], ne[1], ne[2]),
+                              .part = format::PartRole::kData,
+                              .experts = false});
+  };
+  spec::Source target_source{.architecture = "qwen35", .container = "gguf"};
+  add(target_source, "token_embd.weight", {kW, kVocab});
+  add(target_source, "output_norm.weight", {kW});
+  add(target_source, "output.weight", {kW, kVocab});
+  for (std::uint32_t l = 0; l < kTargetLayers; ++l) {
+    const auto n = [&](std::string_view what) { return std::format("blk.{}.{}", l, what); };
+    add(target_source, n("attn_norm.weight"), {kW});
+    add(target_source, n("attn_q.weight"), {kW, 2 * 2 * 32});
+    add(target_source, n("attn_k.weight"), {kW, 32});
+    add(target_source, n("attn_v.weight"), {kW, 32});
+    add(target_source, n("attn_q_norm.weight"), {32});
+    add(target_source, n("attn_k_norm.weight"), {32});
+    add(target_source, n("attn_output.weight"), {2 * 32, kW});
+    add(target_source, n("ffn_norm.weight"), {kW});
+    add(target_source, n("ffn_gate.weight"), {kW, kFf});
+    add(target_source, n("ffn_up.weight"), {kW, kFf});
+    add(target_source, n("ffn_down.weight"), {kFf, kW});
+  }
+  const std::vector<spec::SourceValue> target_values{
+      {"qwen35.context_length", std::int64_t{4096}},
+      {"qwen35.embedding_length", std::int64_t{kW}},
+      {"qwen35.feed_forward_length", std::int64_t{kFf}},
+      {"qwen35.full_attention_interval", std::int64_t{1}},
+      {"qwen35.attention.layer_norm_rms_epsilon", 1e-6},
+      {"qwen35.attention.head_count", std::int64_t{2}},
+      {"qwen35.attention.head_count_kv", std::int64_t{1}},
+      {"qwen35.attention.key_length", std::int64_t{32}},
+      {"qwen35.attention.value_length", std::int64_t{32}},
+      {"qwen35.rope.dimension_count", std::int64_t{16}},
+      {"qwen35.rope.freq_base", 10000000.0},
+      {"qwen35.block_count", std::int64_t{kTargetLayers}},
+  };
+  auto target = spec::Synthesize(spec::mappings::Qwen35Mapping(), target_source, target_values);
+  ASSERT_TRUE(target) << target.error();
+
+  spec::Source drafter_source{.architecture = "dflash", .container = "gguf"};
+  add(drafter_source, "fc.weight", {5 * kW, kW});
+  add(drafter_source, "enc.output_norm.weight", {kW});
+  add(drafter_source, "output_norm.weight", {kW});
+  add(drafter_source, "selector_hidden.weight", {kW, kRank});
+  add(drafter_source, "selector_predecessor.weight", {kRank, kVocab});
+  add(drafter_source, "selector_successor.weight", {kRank, kVocab});
+  const std::uint64_t conv_coefficients = (kW / 16) * 2 * 2;
+  add(drafter_source, "blk.0.attn_norm.weight", {kW});
+  add(drafter_source, "blk.0.attn_q.weight", {kW, kHeads * kKd});
+  add(drafter_source, "blk.0.attn_k.weight", {kW, kKvHeads * kKd});
+  add(drafter_source, "blk.0.attn_v.weight", {kW, kKvHeads * kKd});
+  add(drafter_source, "blk.0.attn_q_norm.weight", {kKd});
+  add(drafter_source, "blk.0.attn_k_norm.weight", {kKd});
+  add(drafter_source, "blk.0.attn_output.weight", {kHeads * kKd, kW});
+  add(drafter_source, "blk.0.attn_conv_base", {kW, 2, 2});
+  add(drafter_source, "blk.0.attn_conv_proj.weight", {kW, conv_coefficients});
+  add(drafter_source, "blk.0.ffn_norm.weight", {kW});
+  add(drafter_source, "blk.0.ffn_gate.weight", {kW, kFf});
+  add(drafter_source, "blk.0.ffn_up.weight", {kW, kFf});
+  add(drafter_source, "blk.0.ffn_down.weight", {kFf, kW});
+  add(drafter_source, "blk.0.ffn_conv_base", {kW, 2, 2});
+  add(drafter_source, "blk.0.ffn_conv_proj.weight", {kW, conv_coefficients});
+  const std::vector<spec::SourceValue> drafter_values{
+      {"dflash.block_count", std::int64_t{1}},
+      {"dflash.context_length", std::int64_t{4096}},
+      {"dflash.embedding_length", std::int64_t{kW}},
+      {"dflash.feed_forward_length", std::int64_t{kFf}},
+      {"dflash.attention.head_count", std::int64_t{kHeads}},
+      {"dflash.attention.head_count_kv", std::int64_t{kKvHeads}},
+      {"dflash.attention.causal", false},
+      {"dflash.rope.freq_base", 10000000.0},
+      {"dflash.attention.layer_norm_rms_epsilon", 1e-6},
+      {"dflash.attention.key_length", std::int64_t{kKd}},
+      {"dflash.attention.value_length", std::int64_t{kKd}},
+      {"dflash.block_size", std::int64_t{8}},
+      {"dflash.conv_kernel_size", std::int64_t{2}},
+      {"dflash.conv_group_size", std::int64_t{16}},
+      {"dflash.selector_rank", std::int64_t{kRank}},
+      {"dflash.selector_top_k", std::int64_t{4}},
+      {"dflash.target_layers", std::vector<std::int64_t>{1, 2, 3, 4, 5}},
+      {"dflash.attention.sliding_window", std::int64_t{kWindow}},
+      {"dflash.attention.sliding_window_pattern", std::vector<std::int64_t>{1}},
+      {"dflash.rope.dimension_sections",
+       std::vector<std::int64_t>{static_cast<std::int64_t>(kKd / 2), 0, 0, 0}},
+      {"tokenizer.ggml.mask_token_id", std::int64_t{kVocab - 1}},
+  };
+  auto spec =
+      spec::ComposeDrafter(*target, spec::mappings::Qwen35Mapping(),
+                           spec::mappings::Dflash2GgufMapping(), drafter_source, drafter_values);
+  ASSERT_TRUE(spec) << spec.error();
+  const std::array<std::span<const BoundTensor>, 2> artifacts{target_source.tensors,
+                                                              drafter_source.tensors};
+  const auto valid = ValidateSpec(*spec, artifacts);
+  ASSERT_TRUE(valid) << valid.error();
+  ASSERT_EQ(spec->stages.size(), 2U);
+  ASSERT_EQ(spec->stages[1].layers.size(), 1U);
+  const auto& attention = spec->stages[1].layers[0].components.at(0);
+  ASSERT_EQ(attention.kind, "attention.dense");
+  ASSERT_NE(attention.Find("cells"), nullptr);
+  EXPECT_EQ(std::get<std::int64_t>(attention.Find("cells")->value),
+            static_cast<std::int64_t>(kCells));
+
+  const auto t_layout = StageLayout(*spec, 0, 4096, 320);
+  const auto d_layout = StageLayout(*spec, 1, 4096, 320);
+  ASSERT_TRUE(t_layout && d_layout);
+  const std::array<const model::StateLayoutDerived*, 2> layouts{&*t_layout, &*d_layout};
+  const Bindings bindings{.tensors = target_source.tensors,
+                          .state = &*t_layout,
+                          .stages = layouts,
+                          .artifacts = artifacts};
+  const planner::StepShape shape{.phase = planner::Phase::kPrefill,
+                                 .segments = {Seg(0, 300, 0, 512, 1), Seg(1, 5, 2, 512, 2)}};
+  auto step = BuildStep(*spec, 0, shape, bindings);
+  ASSERT_TRUE(step.has_value()) << step.error();
+  auto exec = ref::Executor::Create(step->graph);
+  ASSERT_TRUE(exec.has_value()) << exec.error().detail;
+
+  // Every weight random in its (F32) format, its values kept by stage/name.
+  std::mt19937 rng(23);
+  std::uniform_real_distribution<float> u(-1.0F, 1.0F);
+  std::map<std::string, std::vector<float>> weights;
+  std::map<ir::TensorId, std::string> leaf_names;
+  for (const StepWeight& w : step->weights) {
+    const std::string& name = w.parts.front().first;
+    const auto& table = artifacts[spec->stages.at(w.ref.stage).artifact];
+    const auto found = std::ranges::find(table, name, &BoundTensor::name);
+    ASSERT_NE(found, table.end()) << name;
+    std::vector<float> v(ir::Elements(found->format.shape));
+    const bool norm = name.find("norm") != std::string::npos;
+    for (float& x : v) x = norm ? 1.0F + (0.25F * u(rng)) : 0.3F * u(rng);
+    ASSERT_EQ(found->format.encoding, Encoding::kF32) << name;
+    std::vector<std::byte> bytes(v.size() * sizeof(float));
+    std::memcpy(bytes.data(), v.data(), bytes.size());
+    const ref::PartView part{.role = format::PartRole::kData, .bytes = bytes};
+    ASSERT_TRUE(exec->Bind(w.tensor, std::span(&part, 1))) << name;
+    const std::string key = std::format("{}/{}", w.ref.stage, name);
+    weights[key] = std::move(v);
+    leaf_names[w.tensor] = key;
+  }
+  for (const StepState& st : step->state) {
+    std::vector<float> zeros(ir::Elements(step->graph.tensor(st.tensor).shape()), 0.0F);
+    ASSERT_TRUE(exec->BindValues(st.tensor, zeros));
+  }
+  std::vector<std::int32_t> tokens(shape.rows());
+  for (std::size_t i = 0; i < tokens.size(); ++i)
+    tokens[i] = static_cast<std::int32_t>((i * 7) % kVocab);
+  for (const StepInput& input : step->inputs) {
+    auto values = InputValues(input, shape, tokens);
+    ASSERT_TRUE(values.has_value()) << values.error();
+    ASSERT_TRUE(exec->BindInts(input.tensor, *values));
+  }
+  auto ran = exec->Run();
+  ASSERT_TRUE(ran.has_value()) << ran.error().detail;
+
+  // The features fc reads: the five taps of each owner's kept rows, joined.
+  std::optional<ir::TensorId> features;
+  for (const ir::Node& n : step->graph.nodes()) {
+    if (n.key != ir::Primitive(ir::Op::kMatMul)) continue;
+    const auto weight = leaf_names.find(n.src[0]);
+    if (weight == leaf_names.end() || weight->second != "1/fc.weight") continue;
+    features = n.src[1];
+  }
+  ASSERT_TRUE(features.has_value()) << "no fc product of the injection";
+  const auto x = exec->Values(*features);
+  ASSERT_TRUE(x.has_value());
+  const std::uint64_t kept0 = std::min<std::uint64_t>(300, kCells);
+  ASSERT_EQ(x->size(), 5 * kW * (kept0 + 5));
+  std::vector<double> inp = defs::Product(weights.at("1/fc.weight"), 5 * kW, kW,
+                                          std::vector<double>(x->begin(), x->end()));
+  defs::RmsRows(inp, kW, 1e-6, weights.at("1/enc.output_norm.weight"));
+  std::vector<double> k =
+      defs::Product(weights.at("1/blk.0.attn_k.weight"), kW, kKvHeads * kKd, inp);
+  defs::RmsRows(k, kKd, 1e-6, weights.at("1/blk.0.attn_k_norm.weight"));
+  const std::vector<double> v =
+      defs::Product(weights.at("1/blk.0.attn_v.weight"), kW, kKvHeads * kKd, inp);
+  const ir::RopeParams rope{
+      .mode = ir::RopeMode::kNeox, .dims = static_cast<std::uint32_t>(kKd), .base = 10000000.0F};
+  std::uint64_t row = 0;
+  for (std::size_t s = 0; s < shape.segments.size(); ++s) {
+    const planner::Segment& seg = shape.segments[s];
+    const std::uint64_t kept = std::min<std::uint64_t>(seg.rows, kCells);
+    std::array<std::vector<float>, 2> got;
+    std::array<std::vector<double>, 2> want;
+    for (std::uint16_t tensor = 0; tensor < 2; ++tensor) {
+      const StepState* ring = nullptr;
+      for (const StepState& st : step->state)
+        if (st.ref.stage == 1 && st.ref.segment == s && st.ref.tensor == tensor) ring = &st;
+      ASSERT_NE(ring, nullptr) << s << " " << tensor;
+      EXPECT_TRUE(ring->written);
+      auto cells = exec->Values(ring->tensor);
+      ASSERT_TRUE(cells.has_value());
+      ASSERT_EQ(cells->size(), kCells * kKvHeads * kKd);
+      for (std::uint64_t i = 0; i < kept; ++i) {
+        const std::uint64_t pos = seg.past + seg.rows - kept + i;
+        std::vector<double> expected(kKvHeads * kKd);
+        const auto& from = tensor == 0 ? k : v;
+        for (std::uint64_t j = 0; j < expected.size(); ++j)
+          expected[j] = from[((row + i) * kKvHeads * kKd) + j];
+        if (tensor == 0)
+          defs::RotateHeads(expected, kKvHeads, kKd, rope, static_cast<std::int64_t>(pos));
+        const std::uint64_t cell = pos % kCells;
+        for (std::uint64_t j = 0; j < expected.size(); ++j) {
+          want[tensor].push_back(expected[j]);
+          got[tensor].push_back((*cells)[(cell * kKvHeads * kKd) + j]);
+        }
+      }
+      EXPECT_LE(Gap(got[tensor], want[tensor]), kF16State)
+          << "segment " << s << (tensor == 0 ? " K" : " V");
+    }
+    row += kept;
+  }
 }
 
 // ---------------------------------------------------------------- reads

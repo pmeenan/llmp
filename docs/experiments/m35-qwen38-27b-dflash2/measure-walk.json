@@ -1,0 +1,5 @@
+{
+ "format": "llmp-dflash-walk-bounds/1",
+ "note": "P2b: a measurement of the reference's own variance, no bound: the selector walks of the same anchors, partings split by the one-way 0.5 rule on the governing reference's realized scores (dflash.py walk); max_hard_partings is far above any anchor count, so nothing can fail.",
+ "bounds": {"near_tie": 0.5, "max_hard_partings": 100000}
+}

@@ -1772,6 +1772,15 @@ if(LLMP_CUDA)
                                                            llmp_json llmp_test_v1_frozen)
   llmp_gpu_gtest(qwen35_mtp_golden_gpu_test MODELS
                    ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
+  # The Qwen3.8-27B DFlash2 drafter's teacher-forced draft logits and selector
+  # walks against the committed llama.cpp golden
+  # (docs/experiments/m35-qwen38-27b-dflash2).
+  add_executable(qwen38_dflash2_golden_gpu_test qwen38_dflash2_golden_gpu_test.cc)
+  target_include_directories(qwen38_dflash2_golden_gpu_test PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")
+  target_link_libraries(qwen38_dflash2_golden_gpu_test PRIVATE llmp_runtime_serving llmp_test_golden
+                                                               llmp_json llmp_test_v1_frozen)
+  llmp_gpu_gtest(qwen38_dflash2_golden_gpu_test MODELS
+                   ENVIRONMENT "LLMP_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/scratch")
   # Fixed natural-corpus scoring through the owned shared target source.
   add_executable(qwen38_joined_score_gpu_test qwen38_joined_score_gpu_test.cc)
   target_link_libraries(qwen38_joined_score_gpu_test PRIVATE llmp_ggml_kernels llmp_corpus_score

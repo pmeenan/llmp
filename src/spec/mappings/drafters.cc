@@ -4,6 +4,7 @@
 #include "spec/mappings/drafters.h"
 
 #include <array>
+#include <cstdint>
 #include <string_view>
 
 #include "spec/mappings/names.h"
@@ -349,8 +350,319 @@ constexpr Mapping kEagle3Mapping{
     .null_semantics = kDrafterNulls,
 };
 
+// ---------------------------------------------------------------- dflash2
+//
+// DFlash2 drafters in llama.cpp's GGUF form (convert_hf_to_gguf.py's
+// DFlash2DraftModel: `general.architecture` dflash, keys under `dflash.`,
+// a candidate selector's `selector_*` tables; dflash.cpp at the pin
+// d81235049, vLLM's qwen3_dflash2.py): a block drafter over its target's
+// features. Its target's steps inject the streams entering the layers
+// dflash.target_layers names (llama.cpp's layer_inp), joined, projected by
+// fc and normed by enc.output_norm, into each layer's K and V
+// (embedding.inject, attention.dense's injected cache: its sliding window
+// over a ring of the window and a 256-cell step of block rows). Its own
+// steps run a block (the anchor, then mask tokens) through its target's
+// token table, then each layer: pre-normed non-causal Qwen3 attention (QK
+// norms, NEOX rotation of the whole head: the drafter's degenerate M-RoPE
+// sections [head/2, 0, 0, 0]) and a SiLU FFN, each wrapped in conv.dynamic;
+// the final norm, its target's head, and the candidate selector's walk over
+// the block's mask rows (head.linear's selector_top_k). Composed onto a
+// qwen35 target; imported only with --target (`llmp import --component
+// dflash2`).
+
+// The ring of the drafter's injected cache: the source's window and a step
+// of attention's 256-cell reads for the block rows (rows + window <= cells,
+// which attention.dense checks for each step's block). Any window the
+// source states; attention.dense refuses an inconsistent one (none, or a
+// ring no wider than it).
+constexpr std::int64_t kDflash2BlockCells = 256;
+constexpr ParamRule Dflash2Ring(std::string_view slot) {
+  return {.slot = slot,
+          .param = "cells",
+          .key = "attention.sliding_window",
+          .type = ValueType::kInt,
+          .transform = Transform::kPlus,
+          .value = {.integer = kDflash2BlockCells}};
+}
+
+constexpr std::array kDflash2Slots = {
+    SlotRule{.slot = "embedding", .site = Site::kEmbedding, .kind = "embedding.inject"},
+    SlotRule{.slot = "attention", .site = Site::kLayer, .kind = "attention.dense"},
+    SlotRule{.slot = "ffn", .site = Site::kLayer, .kind = "ffn.glu"},
+    SlotRule{.slot = "final_norm", .site = Site::kFinalNorm, .kind = "norm.rms"},
+    SlotRule{.slot = "output", .site = Site::kOutput, .kind = "head.linear"},
+};
+
+constexpr TensorRule Dflash2Tensor(std::string_view pattern, std::string_view slot,
+                                   std::string_view role) {
+  return {.pattern = pattern, .slot = slot, .role = role};
+}
+
+constexpr std::array kDflash2Tensors = {
+    // The target's token table and head, bound by stage (ComposeDrafter).
+    TensorRule{
+        .pattern = names::kTokenEmbd.gguf, .slot = "embedding", .role = "table", .target = true},
+    Dflash2Tensor("fc.weight", "embedding", "fc"),
+    Dflash2Tensor("enc.output_norm.weight", "embedding", "norm"),
+    Dflash2Tensor(names::kAttnNorm.gguf, "attention", "norm"),
+    Dflash2Tensor(names::kAttnQ.gguf, "attention", "q"),
+    Dflash2Tensor(names::kAttnK.gguf, "attention", "k"),
+    Dflash2Tensor(names::kAttnV.gguf, "attention", "v"),
+    Dflash2Tensor(names::kAttnOutput.gguf, "attention", "output"),
+    Dflash2Tensor("blk.{layer}.attn_q_norm.weight", "attention", "q_norm"),
+    Dflash2Tensor("blk.{layer}.attn_k_norm.weight", "attention", "k_norm"),
+    Dflash2Tensor("blk.{layer}.attn_conv_base", "attention", "conv_base"),
+    Dflash2Tensor("blk.{layer}.attn_conv_proj.weight", "attention", "conv_proj"),
+    Dflash2Tensor(names::kFfnNorm.gguf, "ffn", "norm"),
+    Dflash2Tensor(names::kFfnGate.gguf, "ffn", "gate"),
+    Dflash2Tensor(names::kFfnUp.gguf, "ffn", "up"),
+    Dflash2Tensor(names::kFfnDown.gguf, "ffn", "down"),
+    Dflash2Tensor("blk.{layer}.ffn_conv_base", "ffn", "conv_base"),
+    Dflash2Tensor("blk.{layer}.ffn_conv_proj.weight", "ffn", "conv_proj"),
+    Dflash2Tensor(names::kOutputNorm.gguf, "final_norm", "weight"),
+    TensorRule{.pattern = names::kOutput.gguf, .slot = "output", .role = "weight", .target = true},
+    Dflash2Tensor("selector_hidden.weight", "output", "selector_hidden"),
+    Dflash2Tensor("selector_predecessor.weight", "output", "selector_prev"),
+    Dflash2Tensor("selector_successor.weight", "output", "selector_next"),
+};
+
+constexpr std::array kDflash2Params = {
+    FromKey(kStageSlot, "context", kContext, kInt),
+    FromKey(kStreamSlot, "width", kWidth, kInt),
+    FromKey("embedding", "eps", kEps, kReal),
+    Name("embedding", "tap", "features"),
+    Int("embedding", "taps", 5),
+    Dflash2Ring("embedding"),
+    Name("attention", "placement", "pre"),
+    FromKey("attention", "eps", kEps, kReal),
+    FromKey("attention", "heads", kHeads, kInt),
+    FromKey("attention", "kv_heads", kKvHeads, kInt),
+    FromKey("attention", "key_dim", kKeyDim, kInt),
+    // V's head width is K's where the source states none (the transformers
+    // config's one head_dim).
+    FromKey("attention", "value_dim", kValDim, kInt, Transform::kNone, {}, true),
+    FromKey("attention", "value_dim", kKeyDim, kInt),
+    FromKey("attention", "scale", kKeyDim, kReal, Transform::kRsqrt),
+    FromKey("attention", "window", "attention.sliding_window", kInt),
+    Name("attention", "rotation", "neox"),
+    FromKey("attention", "rope_dims", kKeyDim, kInt),
+    FromKey("attention", "rope_base", kRopeBase, kReal),
+    Real("attention", "rope_scale", 1.0),
+    Flag("attention", "qk_norm", true),
+    Name("attention", "cache", "injected"),
+    Dflash2Ring("attention"),
+    FromKey("attention", "conv_taps", "conv_kernel_size", kInt),
+    FromKey("attention", "conv_group", "conv_group_size", kInt),
+    Name("ffn", "placement", "pre"),
+    FromKey("ffn", "eps", kEps, kReal),
+    Name("ffn", "activation", "silu"),
+    FromKey("ffn", "hidden", kFfn, kInt),
+    FromKey("ffn", "conv_taps", "conv_kernel_size", kInt),
+    FromKey("ffn", "conv_group", "conv_group_size", kInt),
+    FromKey("final_norm", "eps", kEps, kReal),
+    Flag("output", "gather", true),
+    FromKey("output", "selector_top_k", "selector_top_k", kInt),
+    // Non-causal block attention (llama.cpp's llama_set_causal_attn(false),
+    // vLLM's is_causal false); every layer windowed (the layer types).
+    ParamRule{.key = "attention.causal", .type = kBool, .value = {.flag = false}},
+};
+
+// The streams entering the target layers it names (llama.cpp's
+// llama_get_embeddings_layer_inp of each).
+constexpr ReadRule Dflash2Read(std::string_view name, std::uint32_t index) {
+  return {.kind = ReadKind::kTap,
+          .name = name,
+          .point = TapPoint::kLayerOut,
+          .layers_key = "target_layers",
+          .index = index,
+          .entering = true};
+}
+constexpr std::array kDflash2Reads = {Dflash2Read("features_0", 0), Dflash2Read("features_1", 1),
+                                      Dflash2Read("features_2", 2), Dflash2Read("features_3", 3),
+                                      Dflash2Read("features_4", 4)};
+
+// A block of dflash.block_size rows: the anchor, then rows of
+// tokenizer.ggml.mask_token_id, each of which proposes its own position's
+// token.
+constexpr DraftRecipe kDflash2Draft{.shape = DraftRecipe::Shape::kBlock,
+                                    .depth_key = "dflash.block_size",
+                                    .fill_key = "tokenizer.ggml.mask_token_id",
+                                    .anchor_row = true,
+                                    .target_architecture = "qwen35"};
+
+constexpr std::array kDflash2SlidingCodes = {LayerTypeCode{.value = 1, .type = 's'}};
+// The degenerate M-RoPE sections of a draft for an M-RoPE target: the
+// temporal section alone, the whole head (NEOX over the head at the
+// row's position).
+constexpr std::array<std::int64_t, 4> kDflash2Sections{64, 0, 0, 0};
+constexpr std::array kDflash2Lists = {ListRequirement{.key = "target_layers", .size = 5},
+                                      ListRequirement{.key = "rope.dimension_sections",
+                                                      .size = 4,
+                                                      .exact = kDflash2Sections,
+                                                      .sections_of = kKeyDim}};
+constexpr std::array kDflash2Requirements{
+    ScalarRequirement{.key = "block_size", .positive = true},
+    ScalarRequirement{.key = "attention.value_length", .equals_key = "attention.key_length"}};
+constexpr auto kDflash2Auxiliary = Concat(
+    kGgufAuxiliary,
+    std::array{AuxiliaryNamespace{"dflash.selector_rank", "the selector's rank, its tables state",
+                                  "selector_hidden.weight", 1}});
+constexpr std::array<std::string_view, 1> kDflash2SourceArchitectures{"dflash"};
+
+constexpr Mapping kDflash2GgufMapping{
+    .architecture = "dflash2",
+    .source_architectures = kDflash2SourceArchitectures,
+    .version = 1,
+    .pipeline = PipelineKind::kLlm,
+    .key_prefix = "dflash",
+    .layer_count_key = "block_count",
+    .context_key = "context_length",
+    .layer_types = "s",
+    .layer_type_key = "attention.sliding_window_pattern",
+    .layer_type_codes = kDflash2SlidingCodes,
+    .slots = kDflash2Slots,
+    .tensors = kDflash2Tensors,
+    .params = kDflash2Params,
+    .role = StageRole::kDrafter,
+    .stage = "dflash2",
+    .reads = kDflash2Reads,
+    .policies = kDensePolicies,
+    .draft = &kDflash2Draft,
+    .containers = kGgufContainers,
+    .auxiliary = kDflash2Auxiliary,
+    .requirements = kDflash2Requirements,
+    .lists = kDflash2Lists,
+    .extended_components = true,
+};
+
+// The same drafter as its transformers checkpoint (z-lab/Qwen3.8-27B-DFlash2:
+// model_type qwen3, architectures DFlash2DraftModel; vLLM's
+// qwen3_dflash2.py), the same canonical tensors under their transformers
+// spellings: its dflash_config.target_layer_ids name the target layers
+// after which it taps (vLLM's aux hidden states, llama.cpp's converter adds
+// one for the layers they enter), its rotation the default (NEOX over the
+// whole head), its base kernels widened to F32 at import (small per-channel
+// parameters). Selected by naming its component, as the GGUF's.
+constexpr std::array kDflash2HfAliases = {
+    TensorAlias{"hidden_norm.weight", "enc.output_norm.weight"},
+    TensorAlias{"norm.weight", names::kOutputNorm.gguf},
+    TensorAlias{"layers.{layer}.input_layernorm.weight", names::kAttnNorm.gguf},
+    TensorAlias{"layers.{layer}.self_attn.q_proj.weight", names::kAttnQ.gguf},
+    TensorAlias{"layers.{layer}.self_attn.k_proj.weight", names::kAttnK.gguf},
+    TensorAlias{"layers.{layer}.self_attn.v_proj.weight", names::kAttnV.gguf},
+    TensorAlias{"layers.{layer}.self_attn.o_proj.weight", names::kAttnOutput.gguf},
+    TensorAlias{"layers.{layer}.self_attn.q_norm.weight", "blk.{layer}.attn_q_norm.weight"},
+    TensorAlias{"layers.{layer}.self_attn.k_norm.weight", "blk.{layer}.attn_k_norm.weight"},
+    TensorAlias{"layers.{layer}.attention_conv.base_kernel", "blk.{layer}.attn_conv_base"},
+    TensorAlias{"layers.{layer}.attention_conv.kernel_projection.weight",
+                "blk.{layer}.attn_conv_proj.weight"},
+    TensorAlias{"layers.{layer}.post_attention_layernorm.weight", names::kFfnNorm.gguf},
+    TensorAlias{"layers.{layer}.mlp.gate_proj.weight", names::kFfnGate.gguf},
+    TensorAlias{"layers.{layer}.mlp.up_proj.weight", names::kFfnUp.gguf},
+    TensorAlias{"layers.{layer}.mlp.down_proj.weight", names::kFfnDown.gguf},
+    TensorAlias{"layers.{layer}.mlp_conv.base_kernel", "blk.{layer}.ffn_conv_base"},
+    TensorAlias{"layers.{layer}.mlp_conv.kernel_projection.weight",
+                "blk.{layer}.ffn_conv_proj.weight"},
+    TensorAlias{"candidate_selector.hidden_projection.weight", "selector_hidden.weight"},
+    TensorAlias{"candidate_selector.predecessor_codebook", "selector_predecessor.weight"},
+    TensorAlias{"candidate_selector.successor_codebook", "selector_successor.weight"},
+};
+constexpr std::array kDflash2HfKeys = {
+    keys::kLayerCount,
+    keys::kContext,
+    keys::kWidth,
+    keys::kFfnWidth,
+    keys::kRmsEps,
+    keys::kHeads,
+    keys::kKvHeads,
+    keys::kHeadDim,
+    keys::kRopeParametersTheta,
+    keys::kRopeParametersType,
+    keys::kSlidingWindow,
+    keys::kHiddenAct,
+    keys::kAttentionBias,
+    KeyAlias{"is_causal", "attention.causal"},
+    KeyAlias{"use_sliding_window", "use_sliding_window"},
+    KeyAlias{"tie_word_embeddings", "tie_word_embeddings"},
+    KeyAlias{"layer_types", "layer_types"},
+    KeyAlias{"dflash_config.block_size", "dflash.block_size"},
+    KeyAlias{"dflash_config.mask_token_id", "tokenizer.ggml.mask_token_id"},
+    KeyAlias{"dflash_config.conv_kernel_size", "conv_kernel_size"},
+    KeyAlias{"dflash_config.conv_group_size", "conv_group_size"},
+    KeyAlias{"dflash_config.selector_top_k", "selector_top_k"},
+    KeyAlias{"dflash_config.target_layer_ids", "target_layers"},
+};
+constexpr std::array kDflash2HfParams = Concat(
+    kDflash2Params,
+    std::array{Require("rope.scaling.type", "default", false),
+               ParamRule{.key = "use_sliding_window", .type = kBool, .value = {.flag = true}},
+               ParamRule{.key = "tie_word_embeddings", .type = kBool, .value = {.flag = false}},
+               ParamRule{.key = "attention_bias", .type = kBool, .value = {.flag = false}},
+               Require("hidden_act", "silu", false)});
+constexpr ReadRule Dflash2HfRead(std::string_view name, std::uint32_t index) {
+  ReadRule r = Dflash2Read(name, index);
+  r.entering = false;
+  return r;
+}
+constexpr std::array kDflash2HfReads = {
+    Dflash2HfRead("features_0", 0), Dflash2HfRead("features_1", 1), Dflash2HfRead("features_2", 2),
+    Dflash2HfRead("features_3", 3), Dflash2HfRead("features_4", 4)};
+constexpr std::array kDflash2HfLayerCodes = {
+    LayerTypeCode{.value = 1, .type = 's', .label = "sliding_attention"}};
+constexpr std::array kDflash2HfLists = {ListRequirement{.key = "target_layers", .size = 5}};
+constexpr std::array kDflash2HfRequirements{
+    ScalarRequirement{.key = "dflash.block_size", .positive = true}};
+constexpr std::array kDflash2HfAuxiliary{
+    AuxiliaryNamespace{"architectures", "transformers class provenance"},
+    AuxiliaryNamespace{"transformers_version", "transformers writer version provenance"},
+    AuxiliaryNamespace{"attention_dropout", "training dropout configuration"},
+    AuxiliaryNamespace{"bos_token_id", "tokenizer bos token id (its target's tokenizer)"},
+    AuxiliaryNamespace{"eos_token_id", "tokenizer eos token id (its target's tokenizer)"},
+    AuxiliaryNamespace{"pad_token_id", "tokenizer pad token id (its target's tokenizer)"},
+    AuxiliaryNamespace{"initializer_range", "weight initializer scale"},
+    AuxiliaryNamespace{"dtype", "checkpoint nominal dtype"},
+    AuxiliaryNamespace{"torch_dtype", "checkpoint nominal dtype"},
+    AuxiliaryNamespace{"use_cache", "transformers generation cache default"},
+    AuxiliaryNamespace{"max_window_layers", "sliding layers, which layer_types states"},
+    AuxiliaryNamespace{"num_target_layers",
+                       "its target's layer count; target_layer_ids name its taps"},
+    AuxiliaryNamespace{"vocab_size", "the vocabulary its selector tables state",
+                       "candidate_selector.predecessor_codebook", 1},
+    AuxiliaryNamespace{"dflash_config.selector_rank", "the selector's rank, its tables state",
+                       "candidate_selector.hidden_projection.weight", 1},
+};
+constexpr std::array<std::string_view, 1> kDflash2HfNulls{"bos_token_id"};
+constexpr std::array<std::string_view, 1> kDflash2HfContainers{"safetensors"};
+constexpr std::array<std::string_view, 1> kDflash2HfSourceArchitectures{"qwen3"};
+
+// The same canonical architecture as the GGUF mapping (`dflash2`), told
+// apart by container: FindMapping(architecture, container) selects each, and
+// the container-less FindMapping("dflash2") returns the GGUF one, whose
+// draft recipe, policies and serving facts are this one's (the HF mapping
+// differs only in source keys, names, layer types and how its taps' layers
+// are counted; spec/mapping.h).
+constexpr Mapping kDflash2HfMapping = [] {
+  Mapping m = kDflash2GgufMapping;
+  m.source_architectures = kDflash2HfSourceArchitectures;
+  m.key_prefix = {};
+  m.layer_type_key = "layer_types";
+  m.layer_type_codes = kDflash2HfLayerCodes;
+  m.params = kDflash2HfParams;
+  m.reads = kDflash2HfReads;
+  m.containers = kDflash2HfContainers;
+  m.tensor_aliases = kDflash2HfAliases;
+  m.key_aliases = kDflash2HfKeys;
+  m.auxiliary = kDflash2HfAuxiliary;
+  m.requirements = kDflash2HfRequirements;
+  m.lists = kDflash2HfLists;
+  m.null_semantics = kDflash2HfNulls;
+  return m;
+}();
+
 }  // namespace
 
 const Mapping& Eagle3Mapping() { return kEagle3Mapping; }
+const Mapping& Dflash2GgufMapping() { return kDflash2GgufMapping; }
+const Mapping& Dflash2HfMapping() { return kDflash2HfMapping; }
 
 }  // namespace llmp::spec::mappings

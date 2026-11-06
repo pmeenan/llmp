@@ -99,7 +99,9 @@ std::optional<std::string> Invalid(const StateTensorContract& t) {
       t.cell_bytes % *block_bytes != 0) {
     return "a state tensor's cell holds a partial block";
   }
-  if (t.ring_reads_whole && t.cells != CellRule::kRing) return "only a ring reads whole";
+  if (t.ring_reads_whole && t.cells != CellRule::kRing && t.cells != CellRule::kPositionRing) {
+    return "only a ring reads whole";
+  }
   if (t.dummy_last && t.cells != CellRule::kPerBlock) return "only a block tensor has a dummy row";
   if (t.partial_blocks && t.cells != CellRule::kPerBlock) {
     return "only a block tensor writes partial blocks";

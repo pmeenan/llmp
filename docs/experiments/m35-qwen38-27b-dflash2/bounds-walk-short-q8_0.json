@@ -1,0 +1,5 @@
+{
+ "format": "llmp-dflash-walk-bounds/1",
+ "note": "P2b selector walks (Q8_0 drafter), phase short (1,022 anchors), written 2026-11-05 from the reference's own variance before any native run of this drafter: hard partings 37/45/42 (64-, 2,048-row batches, flash attention off). Bound: <= max(1, ceil(1.5 x 45)) = 68.",
+ "bounds": {"near_tie": 0.5, "max_hard_partings": 68}
+}

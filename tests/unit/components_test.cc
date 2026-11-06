@@ -3492,6 +3492,29 @@ TEST(ComponentsTest, EveryCatalogComponentHasAReferenceAndIsTested) {
   }
 }
 
+// DFlash2's component options (conv.dynamic around attention.dense and
+// ffn.glu, attention.dense's injected cache, head.linear's candidate
+// selector): every catalog case that uses one, its IR on the CPU executor
+// against the component's scalar reference (the test above runs each kind's
+// first recipe only).
+TEST(ComponentsTest, Dflash2OptionsMatchTheirReferencesOnTheCpuExecutor) {
+  std::size_t ran = 0;
+  for (const auto& recipe : test_catalog::CatalogTokenRecipes()) {
+    for (const auto& tc : recipe.cases) {
+      if (tc.ref.Find("conv_taps") == nullptr && tc.ref.Find("selector_top_k") == nullptr &&
+          tc.ref.Find("cells") == nullptr)
+        continue;
+      if (tc.ref.kind != "attention.dense" && tc.ref.kind != "ffn.glu" &&
+          tc.ref.kind != "head.linear")
+        continue;
+      SCOPED_TRACE(std::format("{} ({})", tc.ref.kind, tc.label));
+      test_catalog::RunCatalogTokenCpuCase(tc);
+      ++ran;
+    }
+  }
+  EXPECT_GE(ran, 3U);
+}
+
 // A plan key holds each segment's past only through the components'
 // shape_parameters words (past_dependence.h): every catalog component,
 // emitted at the pasts each token case's read cells allow, emits the same

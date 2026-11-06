@@ -33,13 +33,13 @@
 #include "spec/mappings/gemma3.h"
 #include "spec/mappings/gemma4.h"
 #include "spec/mappings/ming_transformer.h"
-#include "spec/mappings/vision_siglip.h"
 #include "spec/mappings/mla.h"
 #include "spec/mappings/nemotron_h.h"
 #include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
 #include "spec/mappings/qwen_image_vae.h"
 #include "spec/mappings/rules.h"
+#include "spec/mappings/vision_siglip.h"
 #include "spec/names.h"
 #include "spec/spec.h"
 #include "spec/stage_recipe.h"
@@ -298,6 +298,7 @@ class LoweredRule {
       case Transform::kNone:
       case Transform::kProduct:
       case Transform::kQuotientRoot:
+      case Transform::kPlus:
         break;
     }
     return Unary(ExprKind::kFinite, x);
@@ -377,6 +378,8 @@ class LoweredRule {
     switch (r.type) {
       case ValueType::kInt:
         x = Unary(ExprKind::kAsInt, x);
+        if (r.transform == Transform::kPlus)
+          x = Binary(ExprKind::kAdd, x, Add({.literal = r.value.integer}));
         break;
       case ValueType::kReal:
         x = Real(Unary(ExprKind::kAsReal, x), r.transform);
@@ -1484,36 +1487,23 @@ std::optional<std::size_t> ProvenanceIndex(std::span<const AuxiliaryNamespace> k
 }
 
 std::span<const Mapping* const> Mappings() {
-  static const std::array all = {&mappings::Gemma2Mapping(),
-                                 &mappings::Gemma3Mapping(),
-                                 &mappings::Gemma4Mapping(),
-                                 &mappings::Gemma4AssistantMapping(),
-                                 &mappings::Qwen38Mapping(),
-                                 &mappings::Qwen38MtpMapping(),
-                                 &mappings::Dsv4Mapping(),
-                                 &mappings::DsparkMapping(),
-                                 &mappings::Qwen2Mapping(),
-                                 &mappings::Qwen35Mapping(),
-                                 &mappings::Qwen35MoeGgufMapping(),
-                                 &mappings::ClefBackboneMapping(),
-                                 &mappings::LlamaMapping(),
-                                 &mappings::MistralMapping(),
-                                 &mappings::Phi3Mapping(),
-                                 &mappings::CommandRMapping(),
-                                 &mappings::Cohere2Mapping(),
-                                 &mappings::KimiLinearMapping(),
-                                 &mappings::DeepSeek2Mapping(),
-                                 &mappings::Mistral4Mapping(),
-                                 &mappings::QwenImageVaeMapping(),
-                                 &mappings::MingTransformerMapping(),
-                                 &mappings::VisionClipMapping(),
-                                 &mappings::NemotronHMapping(),
-                                 &mappings::GptOssMapping(),
-                                 &mappings::Mimo2Mapping(),
-                                 &mappings::Llama4Mapping(),
-                                 &mappings::MuseGlimmerMapping(),
-                                 &mappings::Eagle3Mapping(),
-                                 &mappings::Qwen35MtpMapping()};
+  static const std::array all = {
+      &mappings::Gemma2Mapping(),        &mappings::Gemma3Mapping(),
+      &mappings::Gemma4Mapping(),        &mappings::Gemma4AssistantMapping(),
+      &mappings::Qwen38Mapping(),        &mappings::Qwen38MtpMapping(),
+      &mappings::Dsv4Mapping(),          &mappings::DsparkMapping(),
+      &mappings::Qwen2Mapping(),         &mappings::Qwen35Mapping(),
+      &mappings::Qwen35MoeGgufMapping(), &mappings::ClefBackboneMapping(),
+      &mappings::LlamaMapping(),         &mappings::MistralMapping(),
+      &mappings::Phi3Mapping(),          &mappings::CommandRMapping(),
+      &mappings::Cohere2Mapping(),       &mappings::KimiLinearMapping(),
+      &mappings::DeepSeek2Mapping(),     &mappings::Mistral4Mapping(),
+      &mappings::QwenImageVaeMapping(),  &mappings::MingTransformerMapping(),
+      &mappings::VisionClipMapping(),    &mappings::NemotronHMapping(),
+      &mappings::GptOssMapping(),        &mappings::Mimo2Mapping(),
+      &mappings::Llama4Mapping(),        &mappings::MuseGlimmerMapping(),
+      &mappings::Eagle3Mapping(),        &mappings::Dflash2GgufMapping(),
+      &mappings::Dflash2HfMapping(),     &mappings::Qwen35MtpMapping()};
   return all;
 }
 
@@ -2289,10 +2279,12 @@ Status ValidateMapping(const Mapping& m) {
     const std::string at = std::format("{} parameter {}.{}", where, r.slot, r.param);
     if (static_cast<std::uint8_t>(r.type) > static_cast<std::uint8_t>(ValueType::kInts) ||
         (r.type == ValueType::kInts && (r.key.empty() || r.per_layer)) ||
-        static_cast<std::uint8_t>(r.transform) >
-            static_cast<std::uint8_t>(Transform::kQuotientRoot) ||
+        static_cast<std::uint8_t>(r.transform) > static_cast<std::uint8_t>(Transform::kPlus) ||
         (r.transform != Transform::kNone && r.transform != Transform::kProduct &&
-         r.type != ValueType::kReal) ||
+         r.transform != Transform::kPlus && r.type != ValueType::kReal) ||
+        (r.transform == Transform::kPlus &&
+         (r.type != ValueType::kInt || r.slot.empty() || r.key.empty() ||
+          !r.numerator_key.empty() || r.per_layer)) ||
         (r.transform == Transform::kQuotientRoot &&
          (r.numerator_key.empty() || !r.key.empty() || r.type != ValueType::kReal)) ||
         (r.transform == Transform::kProduct &&
@@ -2627,12 +2619,13 @@ std::expected<ModelSpec, std::string> ComposeDrafter(const ModelSpec& target,
         stage.drafting = AnchoredDraft{};
         break;
       case DraftRecipe::Shape::kBlock: {
-        auto depth = integer(recipe.depth_key, 1, UINT32_MAX - 1);
+        auto depth = integer(recipe.depth_key, recipe.anchor_row ? 2 : 1, UINT32_MAX - 1);
         auto fill = integer(recipe.fill_key, 0, INT32_MAX);
         if (!depth) return std::unexpected(depth.error());
         if (!fill) return std::unexpected(fill.error());
         stage.drafting =
-            BlockDraft{static_cast<std::uint32_t>(*depth), static_cast<std::int32_t>(*fill)};
+            BlockDraft{static_cast<std::uint32_t>(*depth - (recipe.anchor_row ? 1 : 0)),
+                       static_cast<std::int32_t>(*fill), recipe.anchor_row};
         break;
       }
       case DraftRecipe::Shape::kMtp: {

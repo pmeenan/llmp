@@ -546,6 +546,14 @@ void RunCatalogTokenGpuCase(const CatalogTokenCase& tc, bool check_qsa = false) 
     check_gpu(graph->carry2_out, io.carry2, "carry2");
   }
   check_gpu(graph->step.features, io.features_out, "features");
+  // A candidate selector's walk (its greedy tokens) against the reference's
+  // (test_catalog::SelectorWalkChecked: F32 weights).
+  if (test_catalog::SelectorWalkChecked(tc) && graph->step.greedy.valid()) {
+    const ggml_tensor* gt = find_kept(graph->step.greedy);
+    ASSERT_NE(gt, nullptr) << tc.ref.kind << " (" << tc.label << ") greedy";
+    const std::vector<std::int64_t> want(io.tokens_out.begin(), io.tokens_out.end());
+    EXPECT_EQ(mem.ReadTensorInts(gt), want) << tc.ref.kind << " (" << tc.label << ") selector walk";
+  }
 
   for (const StepState& st : graph->step.state) {
     if (!st.written) continue;

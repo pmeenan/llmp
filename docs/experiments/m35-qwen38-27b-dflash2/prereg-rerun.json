@@ -1,0 +1,12 @@
+{
+  "format": "llmp-p2b-dgate-prereg/1",
+  "name": "P2b review S3: DFlash2 against MTP decode on the merged tree (main with F3, F2q), repeated",
+  "written": "2026-11-05, after the review and before any run it governs",
+  "governs": "the adoption verdict of prereg.json's adoption_rule on the merged tree; prereg.json's rule itself is unchanged",
+  "runs": "spec.py serve on the merged tree's llmp-runtime (one binary for every run), the same target, prompts, context 16,384, four slots and settings as p2b-nat-spec1 (DFlash2, draft_rows = 7) and p2b-nat-mtp1 (MTP, its defaults); cells 1, 2 and 4; three runs per drafter, alternated DFlash2, MTP, DFlash2, MTP, DFlash2, MTP, each its own spark-job --gpu job",
+  "statistic": "per drafter and cell, the median of the three runs' aggregate decode tok/s",
+  "noise_band": "per cell, the larger of the two drafters' spreads, a drafter's spread being (max - min) / median of its three runs",
+  "verdict_per_cell": "ratio = DFlash2 median / MTP median. C1: adopted side holds when ratio >= 1.05. C2 and C4: 'faster' when ratio > 1 + noise_band; 'parity' when |ratio - 1| <= noise_band (not measurably slower: the 'not slower' clause holds); 'slower' when ratio < 1 - noise_band (the clause fails)",
+  "adoption": "DFlash2 stays the pair's default drafter (within its approved envelope) only if C1 holds and neither C2 nor C4 is 'slower'; otherwise it is recorded as not adopted and MTP stays the default",
+  "never_revised": "This file is not edited after the first run it governs starts; each run's first step prints its SHA-256"
+}

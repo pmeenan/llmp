@@ -1,0 +1,37 @@
+{
+ "checkpoints": [
+  {
+   "files": [
+    {
+     "path": "Qwen3.8-27B-Q4_K_M.gguf",
+     "sha256": "c600de0300ae8a0eb3a6c0b8b5561b8b96f16bd2c863c2a66c42de29d391a747",
+     "size": 18973870528
+    },
+    {
+     "path": "dflash-Qwen3.8-27B-Q4_0.gguf",
+     "sha256": "0a994382adf17c720c9e5d4292f57344f3b445f058d3e9d5b0f601ae7d6ca3c4",
+     "size": 1094346080
+    }
+   ],
+   "repo": "ggml-org/Qwen3.8-27B-GGUF",
+   "revision": "71bc7b627595dc8a91039addd9c791ae548d6747"
+  }
+ ],
+ "command": "tools/reference/qwen38_dflash2_golden.sh OUT_DIR IDS.i32 /home/pmeenan/.local/share/llmp/models/ggml-org/Qwen3.8-27B-GGUF@71bc7b62",
+ "date": "2026-11-05T11:24:23Z",
+ "format": "llmp-golden-provenance/1",
+ "generator": "tools/reference/qwen38_dflash2_golden.py",
+ "host": "spark-c4e2",
+ "image": "llmp-llamacpp-reference:20261103@sha256:026eefe0816768251e779f52c76dd6bb9d7822e7a17e834a79958cab8ef0044b",
+ "inputs": {
+  "dumper": "tools/reference/dflash_logits.cc (SHA-256 6095c7cbe8c57fe0b25d1de4eefea97697e4e1b12771f26368edd36c1f9f8f9a)",
+  "ids": "the first 72 IDs of F1's ids.i32 (SHA-256 f9b22d93eb798d1ba00d3e61dc59a793df6cadc4bb111ac9138fe4e8a13e603b; docs/experiments/m35-qwen38-27b)"
+ },
+ "outputs": {
+  "dflash2_logits.json": {
+   "bytes": 285089,
+   "sha256": "ddbbf54624e14717f1479d317a64b26992bdf0d06a263fd574090c4d5b1509d1"
+  }
+ },
+ "source_pin": "llama.cpp v0.6.0 d81235049384534c167caea52b85a694f6103d14 (b11429)"
+}

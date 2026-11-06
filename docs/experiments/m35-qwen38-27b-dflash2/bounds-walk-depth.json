@@ -1,0 +1,5 @@
+{
+ "format": "llmp-dflash-walk-bounds/1",
+ "note": "P2b selector walks (Q4_0 drafter), phase depth (1,023 anchors), written 2026-11-05 from the reference's own variance before any native run, by prereg.json's derivation: the governing reference's walks against 64- and 2,048-row target batches and flash attention off part hard at 43/48/51 anchors. Bound: hard partings <= max(1, ceil(1.5 x 51)) = 77.",
+ "bounds": {"near_tie": 0.5, "max_hard_partings": 77}
+}

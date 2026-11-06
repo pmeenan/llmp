@@ -1236,6 +1236,12 @@ std::uint64_t StepContext::ReadCells(std::size_t segment, const CellKey& cells) 
   // A block tensor's cells are blocks of the read cells.
   if (cells.block != 0)
     return std::min<std::uint64_t>(cells.capacity, Pad(read, cells.block) / cells.block);
+  // A ring of recent positions that reads whole (ring_reads_whole: a block
+  // drafter's injected cache in attention.dense) is read whole: its
+  // positions are its segments' last, in any of its cells, and its mask
+  // hides the cells it does not hold. Other recent rings (DSpark's injected
+  // window, compressor rings) keep min(capacity, read cells).
+  if (cells.ring && cells.recent && cells.whole) return cells.capacity;
   const std::uint64_t cap = std::min<std::uint64_t>(cells.capacity, read);
   // A per-position tensor's last partial pad: the capacity is the context at the cell padding
   // (256), the cells past the context are backed and past every position (every mask hides them),
@@ -1547,6 +1553,7 @@ CellKey KeyOf(const model::StateTensorContract& c, std::uint64_t cells) {
     case model::CellRule::kPositionRing:
       key.ring = true;
       key.recent = true;
+      key.whole = c.ring_reads_whole;
       break;
     case model::CellRule::kFixed:
       key.fixed = true;
@@ -1952,7 +1959,7 @@ std::optional<std::pair<std::size_t, std::size_t>> NarrowPoint(const StageInstan
   for (std::size_t l = instances.layers.size(); l-- > 0;) {
     for (std::size_t c = instances.layers[l].size(); c-- > 0;) {
       const ComponentDef& def = *instances.layers[l][c].def;
-      if (def.row_local) continue;
+      if (RowLocal(instances.layers[l][c])) continue;
       if (def.narrows) return std::pair{l, c};
       return std::nullopt;  // the last component that mixes rows cannot narrow
     }

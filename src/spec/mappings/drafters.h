@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Declarative mappings for drafter architectures that compose onto a target
-// (EAGLE-3). DFlash2 and LiLiCorr have none: their math is not implemented, so
-// their checkpoints (model_type qwen3, which no mapping accepts) are refused.
+// (EAGLE-3; DFlash2's GGUF form, llama.cpp's `dflash` architecture with a
+// candidate selector). LiLiCorr has none: its math is not implemented, so its
+// checkpoints (model_type qwen3, which no mapping accepts) are refused. The
+// DFlash2 transformers checkpoint maps to the same canonical drafter.
 
 #ifndef LLMP_SPEC_MAPPINGS_DRAFTERS_H_
 #define LLMP_SPEC_MAPPINGS_DRAFTERS_H_
@@ -13,6 +15,8 @@
 namespace llmp::spec::mappings {
 
 const Mapping& Eagle3Mapping();
+const Mapping& Dflash2GgufMapping();
+const Mapping& Dflash2HfMapping();
 
 }  // namespace llmp::spec::mappings
 

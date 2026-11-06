@@ -5,7 +5,11 @@
 // sandwich-normed; gate and up products of the normalized stream; the GLU
 // (GELU-tanh: Gemma's GeGLU; or SiLU); the down product; the post norm and
 // the residual add. Emitted in today's builders' order: the gate product
-// before the up product (the GLU's first operand is visited first).
+// before the up product (the GLU's first operand is visited first). An
+// optional conv.dynamic wraps it (`conv_taps`, components/dynamic_conv.h:
+// DFlash2's mlp_conv): its side 0 of the normed input, its side 1 of the
+// down product, before the residual add; such an instance reads its block's
+// earlier rows (ComponentDef::mixes_rows).
 
 #include <array>
 #include <cstdint>
@@ -16,6 +20,7 @@
 
 #include "components/component.h"
 #include "components/defs.h"
+#include "components/dynamic_conv.h"
 #include "components/moe.h"
 #include "components/spatial_stream.h"
 #include "components/step.h"
@@ -55,15 +60,29 @@ constexpr std::array kParams{
     Flag("parallel"),
     Flag("gated", 1.0),
     Flag("ungated"),
+    ParamSpec{.name = "conv_taps",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 16,
+              .fallback = 0},
+    ParamSpec{.name = "conv_group",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 65536,
+              .fallback = 0},
 };
 
-enum : std::uint16_t { kNorm, kGate, kUp, kDown, kPostNorm };
+enum : std::uint16_t { kNorm, kGate, kUp, kDown, kPostNorm, kConvBase, kConvProj };
 constexpr std::array kRoles{
     WeightRole{.name = "norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
     WeightRole{.name = "gate"},
     WeightRole{.name = "up"},
     WeightRole{.name = "down"},
     WeightRole{.name = "post_norm", .encodings = kNormEncodings, .derived = kZeroCenteredNorm},
+    WeightRole{.name = "conv_base", .encodings = kF32Only, .small_parameter = true},
+    WeightRole{.name = "conv_proj"},
 };
 
 bool Sandwich(const Instance& in) { return in.params.Name("placement") == "sandwich"; }
@@ -106,8 +125,19 @@ std::expected<std::vector<RoleShape>, std::string> Shapes(const Instance& in) {
   }
   out.push_back(Role(kDown, {h, w}));
   if (Sandwich(in)) out.push_back(Role(kPostNorm, {w}));
+  const DynamicConv conv = DynamicConvOf(in);
+  if (auto checked = CheckDynamicConv(conv); !checked) return std::unexpected(checked.error());
+  if (conv.enabled()) {
+    if (parallel || Bare(in)) {
+      return std::unexpected("a dynamic convolution wraps a pre- or sandwich-normed FFN");
+    }
+    out.push_back(Role(kConvBase, {w, conv.taps, 2}));
+    out.push_back(Role(kConvProj, {w, conv.coefficients()}));
+  }
   return out;
 }
+
+bool MixesRows(const Instance& in) { return DynamicConvOf(in).enabled(); }
 
 // By the hidden columns: the gate and up products by their output rows, the
 // down product by its input columns (whole blocks of its encoding, which the
@@ -157,6 +187,12 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
     const ir::TensorId normed = layer_norm ? b.LayerNorm(x, eps) : b.RmsNorm(x, eps);
     h = b.Mul(normed, NormScale(b, w(kNorm)));
   }
+  const DynamicConv conv = DynamicConvOf(f.instance);
+  ir::TensorId conv_coefficients{};
+  if (conv.enabled()) {
+    conv_coefficients = EmitDynamicConvCoefficients(b, w(kConvProj), h);
+    h = EmitDynamicConvSide(b, f.step.segments(), conv, h, conv_coefficients, w(kConvBase), 0);
+  }
   const bool gated = Gated(f.instance);
   const std::string_view act = f.instance.params.Name("activation");
   const bool ungated = Ungated(f.instance);
@@ -187,6 +223,10 @@ std::expected<FragmentOut, std::string> Emit(Fragment& f) {
   } else {
     const ir::TensorId gate = gated ? w(kGate) : ir::TensorId{};
     down = moe::EmitGlu(b, h, gate, w(kUp), w(kDown), Kind(f.instance));
+  }
+  if (conv.enabled()) {
+    down =
+        EmitDynamicConvSide(b, f.step.segments(), conv, down, conv_coefficients, w(kConvBase), 1);
   }
   if (Bare(f.instance)) return FragmentOut{.stream = down};
   if (parallel) return FragmentOut{.stream = b.Add(down, x)};
@@ -238,6 +278,12 @@ std::expected<void, std::string> Reference(RefIO& io) {
       }
     }
   }
+  const DynamicConv conv = DynamicConvOf(in);
+  std::vector<double> conv_coefficients;
+  if (conv.enabled()) {
+    conv_coefficients = DynamicConvCoefficients(conv, io.weights.at(kConvProj), h);
+    h = DynamicConvSide(conv, io.segments, h, conv_coefficients, io.weights.at(kConvBase), 0);
+  }
   std::vector<double> down;
   const std::string_view act = in.params.Name("activation");
   const bool ungated = Ungated(in);
@@ -279,6 +325,9 @@ std::expected<void, std::string> Reference(RefIO& io) {
     std::span<const float> gate_w = gated ? io.weights.at(kGate) : std::span<const float>{};
     down = moe::GluReference(h, gate_w, io.weights.at(kUp), io.weights.at(kDown), width, hidden,
                              Kind(in));
+  }
+  if (conv.enabled()) {
+    down = DynamicConvSide(conv, io.segments, down, conv_coefficients, io.weights.at(kConvBase), 1);
   }
   if (bare) {
     io.stream = std::move(down);
@@ -364,6 +413,7 @@ const ComponentDef& FfnGlu() {
       .spatial = &kFfnGluSpatial,
       .emit = Emit,
       .reference = Reference,
+      .mixes_rows = MixesRows,
   };
   return def;
 }

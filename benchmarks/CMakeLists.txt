@@ -470,6 +470,10 @@ if(LLMP_CUDA)
   target_link_libraries(llmp_mtp_teacher_forced PRIVATE llmp_runtime_serving llmp_warnings)
   target_include_directories(llmp_mtp_teacher_forced PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")
   target_link_options(llmp_mtp_teacher_forced PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../lib/llmp")
+  add_executable(llmp_dflash_teacher_forced dflash_teacher_forced.cc)
+  target_link_libraries(llmp_dflash_teacher_forced PRIVATE llmp_runtime_serving llmp_warnings)
+  target_include_directories(llmp_dflash_teacher_forced PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")
+  target_link_options(llmp_dflash_teacher_forced PRIVATE "LINKER:--enable-new-dtags,-rpath,$ORIGIN/../lib/llmp")
 
   add_executable(llmp_qwen38_quality_diag qwen38_quality_diag.cc)
   target_include_directories(llmp_qwen38_quality_diag SYSTEM PRIVATE

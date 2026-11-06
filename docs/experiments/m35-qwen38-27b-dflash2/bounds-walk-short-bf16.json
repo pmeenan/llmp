@@ -1,0 +1,5 @@
+{
+ "format": "llmp-dflash-walk-bounds/1",
+ "note": "P2b selector walks (BF16 drafter; also the transformers BF16 checkpoint's), phase short (1,022 anchors), written 2026-11-05 from the reference's own variance before any native run of this drafter: hard partings 36/42/46 (64-, 2,048-row batches, flash attention off). Bound: <= max(1, ceil(1.5 x 46)) = 69.",
+ "bounds": {"near_tie": 0.5, "max_hard_partings": 69}
+}

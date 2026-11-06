@@ -194,7 +194,13 @@ std::expected<void, std::string> WriteComputed(const kn::InputSlot& in, const pl
                                     (static_cast<std::uint64_t>(position) / m.slot.window)
                               : (at - position < std::int64_t{m.slot.window}));
           const auto end = std::int64_t{m.segment.past} + (m.last.empty() ? row : m.last[row]);
-          const bool seen = position >= 0 && (m.slot.ahead || position <= end) && in_win;
+          // An `ahead` mask (a block drafter's block) sees the later rows of
+          // its own step and nothing past them: a held position at or after
+          // the segment's end (none today: held positions are arithmetic,
+          // at most past + rows - 1) would be a stale cell, never a row.
+          const auto block_end = std::int64_t{m.segment.past} + m.segment.rows;
+          const bool seen =
+              position >= 0 && (m.slot.ahead ? position < block_end : position <= end) && in_win;
           if (seen) {
             const std::uint32_t value = 0;
             std::memcpy(m.into.data() + (std::uint64_t{row} * m.slot.read + cell) * m.element_bytes,

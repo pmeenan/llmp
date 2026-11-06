@@ -2140,6 +2140,30 @@ M3.5 is not closed. [Concrete handoff](experiments/ds-qwen-state-only/README.md#
         short draft-logit gate; a models test holds the drafter to a
         committed llama.cpp golden. Open
         until the orchestrator's review lands it.
+      - [ ] Qwen3.8-27B DFlash2 drafter (slice P2b, the D-gate): ggml-org's
+        `dflash-Qwen3.8-27B-{Q4_0,Q8_0,BF16}.gguf` and z-lab's transformers
+        checkpoint import onto the F1 target (`dflash2`: `embedding.inject`
+        of five target taps, `attention.dense`'s injected cache, conv.dynamic
+        around attention and FFN, `head.linear`'s candidate selector; a block
+        whose first row is its anchor), the Q4_0 pinned in `approvals.cc` with
+        the pair in `v1-ids.json`
+        ([report](experiments/m35-qwen38-27b-dflash2/README.md)). Against
+        llama.cpp v0.6.0's `draft-dflash`: teacher-forced draft logits and
+        selector walks pass bounds set from the reference's own variance
+        (Q4_0 at 1K and 8K, Q8_0 and BF16 at 1K); speculative output equals
+        plain greedy or parts at near ties on 36/36 requests; decode
+        2.32×/1.93×/1.57× plain at C1/C2/C4 (−3.1%/+19.5%/+6.7% against
+        llama.cpp's DFlash2); against the MTP drafter on the merged tree
+        (medians of three runs) 1.16×/1.01×/1.11× at C1/C2/C4, C2 parity
+        within noise, so by the pre-registered rule DFlash2 is the pair's
+        default drafter within its approved envelope. The owner's long-context
+        extension widened that envelope to 262,144 context and twelve slots:
+        quality against llama.cpp passes at 32K/128K/192K, and at 262K against
+        its F32-K/V non-flash-attention truth (after the agreement gate and a
+        symmetric re-gate failed with native's perplexity lower); DFlash2 is
+        1.06–1.15× MTP at C1 to 262K and 1.25×/1.45× at C8/C12 (16K). A
+        models test holds it to a committed llama.cpp golden, shown to fail
+        on a broken variant. Open until the orchestrator's review lands it.
       - [ ] Ornith 1.5 35B-A3B Q4_K_M (slice F2): imported through
         `Qwen35MoeGgufMapping` and served on the shared engine, pinned in
         `approvals.cc`, and run through the Q-gate against llama.cpp v0.6.0

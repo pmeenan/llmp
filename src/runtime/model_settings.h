@@ -151,6 +151,8 @@ struct ArtifactFacts {
   // Admitted stored drafting semantics (architecture is only an overlay key).
   std::string drafter_architecture;
   std::optional<std::uint64_t> drafter_block;
+  // Its block's first row is its anchor (BlockDraft::anchor_row: DFlash2's).
+  bool drafter_anchor_row = false;
   bool drafter_mtp = false;
   // Qwen MTP selected-head rows: the packed BF16 matrix and matching I32
   // token map limit every request, even a larger nominal draft_vocab.

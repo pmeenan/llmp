@@ -35,6 +35,8 @@
 #include "runtime/approvals.h"
 #include "runtime/component_admission.h"
 #include "runtime/component_admission_internal.h"
+#include "spec/mappings/drafters.h"
+#include "spec/mappings/dsv4.h"
 #include "spec/mappings/frontier.h"
 #include "spec/mappings/qwen35.h"
 #include "spec/mappings/qwen38.h"
@@ -1203,6 +1205,165 @@ TEST(Qwen38DenseGgufModelsTest, TheMtpDrafterImportsOntoItsTarget) {
   // Two NextN blocks are not graph_mtp's one.
   refused(normalize(with("qwen35.nextn_predict_layers", 2)), Rule::kContainer,
           "source profile requirement disagrees");
+}
+
+// The revision's DFlash2 drafter (dflash-Qwen3.8-27B-Q4_0.gguf, llama.cpp's
+// `dflash` architecture with a candidate selector; slice P2b) imports onto
+// the F1 target by naming its component (`dflash2`; the architecture alone
+// still selects DSpark's mapping): five non-causal sliding-window layers whose
+// attention and FFN conv.dynamic wraps, an injected cache the target's taps
+// entering dflash.target_layers write, the target's token table and head, a
+// candidate selector of 16; a block of 8 rows whose first is its anchor
+// (seven proposals), its ring the source's window and 256 cells. A causal,
+// unwindowed or other-sectioned source is refused; another window is not.
+TEST(Qwen38DenseGgufModelsTest, TheDflash2DrafterImportsOntoItsTarget) {
+  const std::filesystem::path dir =
+      "/mnt/llm/checkpoints/hf/ggml-org/Qwen3.8-27B-GGUF@71bc7b627595dc8a91039addd9c791ae548d6747";
+  std::error_code ec;
+  ASSERT_TRUE(std::filesystem::exists(dir / "dflash-Qwen3.8-27B-Q4_0.gguf", ec)) << dir;
+  auto target_checkpoint = ReadCheckpoint(dir / "Qwen3.8-27B-Q4_K_M.gguf");
+  ASSERT_TRUE(target_checkpoint) << target_checkpoint.error().ToString();
+  auto target_bound = NormalizationBound(*target_checkpoint);
+  ASSERT_TRUE(target_bound) << target_bound.error().ToString();
+  auto target_plan = Normalize(std::move(*target_checkpoint),
+                               {target_bound->metadata_bytes, target_bound->work_units});
+  ASSERT_TRUE(target_plan) << target_plan.error().ToString();
+  const NormalizationTarget target{&spec::mappings::Qwen35Mapping(), target_plan->spec(),
+                                   target_plan->canonical()};
+
+  auto checkpoint = ReadCheckpoint(dir / "dflash-Qwen3.8-27B-Q4_0.gguf");
+  ASSERT_TRUE(checkpoint) << checkpoint.error().ToString();
+  EXPECT_EQ(checkpoint->architecture, "dflash");
+  EXPECT_EQ(FindImportMapping("gguf", "dflash", "dflash2"), &spec::mappings::Dflash2GgufMapping());
+  EXPECT_EQ(FindImportMapping("gguf", "dflash"), &spec::mappings::DsparkMapping());
+  const Checkpoint original = *checkpoint;
+  const NormalizeOptions options{.component = "dflash2"};
+  const auto normalize = [&](Checkpoint source) -> std::expected<NormalizedPlan, Error> {
+    auto bound = NormalizationBound(source, {.component = "dflash2"});
+    if (!bound) return std::unexpected(bound.error());
+    return Normalize(std::move(source), {bound->metadata_bytes, bound->work_units}, &target,
+                     options);
+  };
+  auto plan = normalize(original);
+  ASSERT_TRUE(plan) << plan.error().ToString();
+  EXPECT_EQ(plan->canonical().architecture, "dflash2");
+  EXPECT_TRUE(plan->canonical().folds.empty());
+  // Its own 81 tensors (the target's table and head are bound by stage).
+  std::vector<std::string> names;
+  for (const auto& t : plan->canonical().tensors) names.push_back(t.name);
+  std::ranges::sort(names);
+  EXPECT_EQ(names.size(), 81U);
+  for (const std::string_view name :
+       {"fc.weight", "enc.output_norm.weight", "output_norm.weight", "selector_hidden.weight",
+        "selector_predecessor.weight", "selector_successor.weight", "blk.4.attn_conv_base",
+        "blk.4.attn_conv_proj.weight", "blk.4.ffn_conv_base", "blk.4.ffn_conv_proj.weight"})
+    EXPECT_TRUE(std::ranges::contains(names, name)) << name;
+  const auto& model = plan->spec();
+  ASSERT_EQ(model.stages.size(), 2U);
+  const auto& stage = model.stages[1];
+  EXPECT_EQ(stage.name, "dflash2");
+  ASSERT_TRUE(stage.drafting.has_value());
+  const auto* block = std::get_if<spec::BlockDraft>(&*stage.drafting);
+  ASSERT_NE(block, nullptr);
+  EXPECT_EQ(block->max_proposals, 7U);
+  EXPECT_EQ(block->fill_token, 248070);
+  EXPECT_TRUE(block->anchor_row);
+  ASSERT_EQ(stage.layers.size(), 5U);
+  for (const auto& layer : stage.layers) {
+    std::vector<std::string_view> kinds;
+    for (const auto& c : layer.components) kinds.push_back(c.kind);
+    EXPECT_EQ(kinds, (std::vector<std::string_view>{"attention.dense", "ffn.glu"}));
+    const auto& attention = layer.components[0];
+    EXPECT_EQ(std::get<std::string>(attention.Find("cache")->value), "injected");
+    EXPECT_EQ(std::get<std::int64_t>(attention.Find("window")->value), 2048);
+    EXPECT_EQ(std::get<std::int64_t>(attention.Find("cells")->value), 2048 + 256);
+    EXPECT_EQ(std::get<std::int64_t>(attention.Find("conv_taps")->value), 2);
+    EXPECT_EQ(std::get<std::int64_t>(attention.Find("conv_group")->value), 16);
+    EXPECT_EQ(std::get<std::int64_t>(layer.components[1].Find("conv_taps")->value), 2);
+  }
+  ASSERT_TRUE(stage.embedding.has_value());
+  EXPECT_EQ(stage.embedding->kind, "embedding.inject");
+  EXPECT_EQ(std::get<std::int64_t>(stage.embedding->Find("taps")->value), 5);
+  EXPECT_EQ(std::get<std::int64_t>(stage.embedding->Find("cells")->value), 2048 + 256);
+  ASSERT_TRUE(stage.heads.output.has_value());
+  EXPECT_EQ(std::get<std::int64_t>(stage.heads.output->Find("selector_top_k")->value), 16);
+  // The target writes the injection's taps: the streams entering layers
+  // 6, 20, 34, 48 and 62 (those after 5, 19, 33, 47 and 61).
+  const std::array<std::uint32_t, 5> after{5, 19, 33, 47, 61};
+  for (std::size_t i = 0; i < after.size(); ++i) {
+    const auto tap = std::ranges::find(model.stages[0].taps, std::format("features_{}", i),
+                                       &spec::FeatureTap::name);
+    ASSERT_NE(tap, model.stages[0].taps.end()) << i;
+    EXPECT_EQ(tap->point, spec::TapPoint::kLayerOut);
+    EXPECT_EQ(tap->layer, after[i]);
+  }
+  const std::array<std::span<const spec::SourceTensor>, 2> tables{target_plan->canonical().tensors,
+                                                                  plan->canonical().tensors};
+  auto valid = components::ValidateSpec(model, tables, components::ValidationPurpose::kImport);
+  EXPECT_TRUE(valid) << (valid ? "" : valid.error());
+  // Its approval pins this source, its native inventory and the composition
+  // with the approved target.
+  const auto* approval = runtime::FindApprovalNamed("dflash2-qwen3.8-27b-q4_0");
+  ASSERT_NE(approval, nullptr);
+  EXPECT_TRUE(approval->drafter);
+  EXPECT_EQ(approval->target, "qwen3.8-27b-q4_k_m");
+  EXPECT_EQ(approval->architecture, plan->canonical().architecture);
+  EXPECT_EQ(approval->container, plan->canonical().container);
+  EXPECT_EQ(approval->tensors, plan->canonical().tensors.size());
+  const auto inventory = runtime::internal::CheckInventory(plan->canonical(), *approval);
+  EXPECT_TRUE(inventory) << (inventory ? "" : inventory.error());
+  EXPECT_EQ(base::ToHex(model.Digest()), approval->spec);
+
+  const auto refused = [](const std::expected<NormalizedPlan, Error>& got) {
+    ASSERT_FALSE(got) << "accepted";
+    EXPECT_EQ(got.error().rule, Rule::kContainer) << got.error().ToString();
+  };
+  const auto with = [&](std::string_view key, MetaValue value) {
+    Checkpoint changed = original;
+    auto entry = std::ranges::find(changed.metadata, key, &MetaEntry::key);
+    EXPECT_NE(entry, changed.metadata.end()) << key;
+    if (entry != changed.metadata.end()) entry->value = std::move(value);
+    return changed;
+  };
+  // Causal block attention is another model.
+  refused(normalize(with("dflash.attention.causal", true)));
+  // Another window sizes the ring from the source's key (the window and a
+  // 256-cell step of block rows): not one checkpoint's 2,048.
+  {
+    auto other = normalize(with("dflash.attention.sliding_window", std::int64_t{1024}));
+    ASSERT_TRUE(other) << other.error().ToString();
+    const auto& other_stage = other->spec().stages[1];
+    for (const auto& layer : other_stage.layers) {
+      const auto& attention = layer.components[0];
+      EXPECT_EQ(std::get<std::int64_t>(attention.Find("window")->value), 1024);
+      EXPECT_EQ(std::get<std::int64_t>(attention.Find("cells")->value), 1024 + 256);
+    }
+    ASSERT_TRUE(other_stage.embedding.has_value());
+    EXPECT_EQ(std::get<std::int64_t>(other_stage.embedding->Find("cells")->value), 1024 + 256);
+    const std::array<std::span<const spec::SourceTensor>, 2> other_tables{
+        target_plan->canonical().tensors, other->canonical().tensors};
+    auto other_valid = components::ValidateSpec(other->spec(), other_tables,
+                                                components::ValidationPurpose::kImport);
+    EXPECT_TRUE(other_valid) << (other_valid ? "" : other_valid.error());
+  }
+  // An inconsistent window (none) is refused: at import, or by the injected
+  // attention's validation (a windowed ring of more cells than its window).
+  {
+    auto none = normalize(with("dflash.attention.sliding_window", std::int64_t{0}));
+    if (none) {
+      const std::array<std::span<const spec::SourceTensor>, 2> none_tables{
+          target_plan->canonical().tensors, none->canonical().tensors};
+      EXPECT_FALSE(components::ValidateSpec(none->spec(), none_tables,
+                                            components::ValidationPurpose::kImport))
+          << "a drafter without a window validated";
+    }
+  }
+  // A rotation of two sections is not the whole head's at the row's position.
+  refused(
+      normalize(with("dflash.rope.dimension_sections", std::vector<std::int64_t>{32, 32, 0, 0})));
+  // A layer without the window.
+  refused(normalize(
+      with("dflash.attention.sliding_window_pattern", std::vector<std::int64_t>{1, 1, 0, 1, 1})));
 }
 
 TEST(ImportMlxNormalizeTest, RealStagedNemotronLightningNormalizesCleanly) {

@@ -21,6 +21,7 @@
 #include "components/step.h"
 #include "format/encoding.h"
 #include "import/normalize.h"
+#include "import/reader.h"
 #include "import/readers/safetensors.h"
 #include "spec/mapping.h"
 #include "spec/spec.h"
@@ -655,26 +656,82 @@ TEST(DrafterPipelineTest, ArchivedEagle3RefusesWithoutATarget) {
   EXPECT_FALSE(as_llama.has_value());
 }
 
-// DFlash2 and LiLiCorr math is not implemented: their checkpoints (model_type
-// qwen3, which no mapping accepts) are refused, never imported as a surrogate.
+// LiLiCorr's math is not implemented: its checkpoint (model_type qwen3, which
+// no target mapping accepts) is refused, never imported as a surrogate. The
+// DFlash2 checkpoints are refused too unless their component is named: then
+// the DFlash2 transformers mapping (slice P2b, spec/mappings/drafters.cc)
+// decides. Ripple-65B's is refused at bounding (a config key the mapping
+// neither reads nor classifies); the others bound, are refused without a
+// target, and on the one qwen35 target archived with a DFlash2, Qwen3.8-27B,
+// GLM-5.3-Flash's (whose target is not qwen35) is refused (at import or by
+// the composed spec's validation) and only Qwen3.8-27B's own composes.
 TEST(DrafterPipelineTest, ArchivedDFlash2AndLiLiCorrCheckpointsAreRefused) {
   if (!fs::exists("/mnt/llm/checkpoints")) GTEST_SKIP() << "/mnt/llm/checkpoints not mounted";
-  const std::vector<std::string> dirs = {
+  const std::string glm =
       "/mnt/llm/checkpoints/hf/incoai/"
-      "GLM-5.3-Flash-DFlash2@bf582e4eacc1810f76656d1811693ff6c6737d2a",
-      "/mnt/llm/checkpoints/hf/z-lab/Qwen3.8-27B-DFlash2@50307d4c4cde6860d4eee73e2547cd786fe8e8a4",
+      "GLM-5.3-Flash-DFlash2@bf582e4eacc1810f76656d1811693ff6c6737d2a";
+  const std::string ripple =
+      "/mnt/llm/checkpoints/hf/ricursiveAI/"
+      "Ripple-65B-Preview-DFlash2@35609b3be3dd08a822b3ba1257c1ea5dd6f87632";
+  const std::string qwen =
+      "/mnt/llm/checkpoints/hf/z-lab/Qwen3.8-27B-DFlash2@50307d4c4cde6860d4eee73e2547cd786fe8e8a4";
+  const std::vector<std::string> dirs = {
+      glm, ripple, qwen,
       "/mnt/llm/checkpoints/hf/nvidia/"
       "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr@abd478065678ee83a93821c4b3f512da24e4cecb"};
+  // The qwen35 target a DFlash2 composes onto (F1's Qwen3.8-27B Q4_K_M).
+  const fs::path target_path =
+      "/mnt/llm/checkpoints/hf/ggml-org/Qwen3.8-27B-GGUF@71bc7b627595dc8a91039addd9c791ae548d6747/"
+      "Qwen3.8-27B-Q4_K_M.gguf";
+  ASSERT_TRUE(fs::exists(target_path)) << target_path;
+  auto target_ckpt = import::ReadCheckpoint(target_path);
+  ASSERT_TRUE(target_ckpt.has_value()) << target_ckpt.error().ToString();
+  auto target_plan = import::Normalize(*target_ckpt, kLimits);
+  ASSERT_TRUE(target_plan.has_value()) << target_plan.error().ToString();
+  const auto* target_mapping =
+      spec::FindMapping(target_plan->canonical().architecture, target_plan->canonical().container);
+  ASSERT_NE(target_mapping, nullptr);
+  const import::NormalizationTarget target{target_mapping, target_plan->spec(),
+                                           target_plan->canonical()};
   for (const auto& dir : dirs) {
     ASSERT_TRUE(fs::exists(dir)) << dir;
     auto ckpt = import::ReadSafetensors(dir);
     ASSERT_TRUE(ckpt.has_value()) << dir << ": " << ckpt.error().ToString();
     EXPECT_EQ(ckpt->architecture, "qwen3") << dir;
-    for (const std::string_view component : {"", "dflash2", "lilicorr"}) {
+    for (const std::string_view component : {"", "lilicorr"}) {
       auto bound = import::NormalizationBound(*ckpt, {.component = component});
       ASSERT_FALSE(bound.has_value()) << dir << " " << component;
       EXPECT_EQ(bound.error().rule, import::Rule::kUnsupported) << dir << " " << component;
     }
+    const bool dflash2 = dir.find("DFlash2") != std::string::npos;
+    auto bound = import::NormalizationBound(*ckpt, {.component = "dflash2"});
+    if (!dflash2) {
+      EXPECT_FALSE(bound.has_value()) << dir;
+      continue;
+    }
+    // Qwen3.8-27B's bounds; another may be refused already here (Ripple-65B's
+    // config carries a key the mapping neither reads nor classifies).
+    if (!bound) {
+      EXPECT_NE(dir, qwen) << bound.error().ToString();
+      continue;
+    }
+    // Bounding is not import: without a target the drafter is refused.
+    auto standalone = import::Normalize(*ckpt, kLimits, nullptr, {.component = "dflash2"});
+    ASSERT_FALSE(standalone.has_value()) << dir;
+    EXPECT_EQ(standalone.error().rule, import::Rule::kUnsupported) << dir;
+    // On the qwen35 target: only its own drafter composes into a valid spec.
+    auto composed = import::Normalize(*ckpt, kLimits, &target, {.component = "dflash2"});
+    bool valid = composed.has_value();
+    std::string why = composed ? std::string() : composed.error().ToString();
+    if (composed) {
+      const std::array<std::span<const spec::SourceTensor>, 2> tables{
+          target_plan->canonical().tensors, composed->canonical().tensors};
+      auto validated = components::ValidateSpec(composed->spec(), tables,
+                                                components::ValidationPurpose::kImport);
+      valid = validated.has_value();
+      if (!validated) why = validated.error();
+    }
+    EXPECT_EQ(valid, dir == qwen) << dir << ": " << (valid ? std::string("composed") : why);
   }
 }
 

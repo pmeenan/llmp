@@ -135,7 +135,11 @@ struct StateTensorContract {
   std::uint32_t fixed_cells = 0;  // kFixed's or kPositionRing's cells
   std::uint32_t row_carry = 0;    // kPerRow's leading carry cells
   std::uint32_t cell_pad = 256;
-  bool ring_reads_whole = false;  // kRing: attention reads every cell
+  // kRing: attention reads every cell. kPositionRing: a step reads every
+  // cell whatever its read cells (a block drafter's injected cache read by
+  // attention.dense; DSpark's injected window and compressor rings read
+  // min(cells, read cells)).
+  bool ring_reads_whole = false;
   BlockBasis basis = BlockBasis::kPositions;
   // kPerBlock: the last cell is the scratch row of a chunk that completes
   // fewer blocks than ceil(rows / ratio) (always used, a checkpoint's

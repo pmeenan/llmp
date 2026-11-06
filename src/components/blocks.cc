@@ -32,12 +32,23 @@
 // logits by markov_w2 · markov_w1[previous] (the previous row's highest
 // biased logit's token, the segment's first token for its first row), and
 // a greedy step's tokens are each row's highest biased logit (llmp.argmax's
-// flavor, which ignores NaN).
+// flavor, which ignores NaN). A block drafter's candidate selector
+// (`selector_top_k`: DFlash2's, vLLM's qwen3_dflash2.py CandidateSelector and
+// its greedy walk, llama.cpp's build_dflash2_selector and draft()) leaves
+// the logits as they are and makes a greedy step's tokens a walk over each
+// segment's output rows (a block's mask rows, after its anchor row): row i's
+// top-K candidates c by its logits l, scored l[c] + (prev[t] ⊙ (hidden ·
+// h_i)) · next[c] for t the previous row's chosen token (the segment's first
+// token, its anchor, for its first output row), the row's token the
+// best-scored candidate.
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <expected>
+#include <limits>
+#include <numeric>
 #include <span>
 #include <string>
 #include <string_view>
@@ -416,15 +427,38 @@ constexpr std::array kHeadParams{
               .least = 0.0,
               .most = 1e6,
               .fallback = 1.0},
+    // A candidate selector's candidates a row (roles selector_hidden
+    // [width, rank], selector_prev and selector_next [rank, vocabulary]); 0:
+    // none.
+    ParamSpec{.name = "selector_top_k",
+              .type = ParamType::kInt,
+              .required = false,
+              .least = 0,
+              .most = 64,
+              .fallback = 0},
 };
-enum : std::uint16_t { kHeadWeight, kHeadProjection, kHeadIds, kMarkovW1, kMarkovW2, kConfProj };
+enum : std::uint16_t {
+  kHeadWeight,
+  kHeadProjection,
+  kHeadIds,
+  kMarkovW1,
+  kMarkovW2,
+  kConfProj,
+  kSelectorHidden,
+  kSelectorPrev,
+  kSelectorNext
+};
 constexpr std::array<format::Encoding, 1> kI32Only{format::Encoding::kI32};
-constexpr std::array kHeadRoles{WeightRole{.name = "weight"},
-                                WeightRole{.name = "projection"},
-                                WeightRole{.name = "ids", .encodings = kI32Only},
-                                WeightRole{.name = "markov_w1"},
-                                WeightRole{.name = "markov_w2"},
-                                WeightRole{.name = "conf_proj"}};
+constexpr std::array kHeadRoles{
+    WeightRole{.name = "weight"},
+    WeightRole{.name = "projection"},
+    WeightRole{.name = "ids", .encodings = kI32Only},
+    WeightRole{.name = "markov_w1"},
+    WeightRole{.name = "markov_w2"},
+    WeightRole{.name = "conf_proj"},
+    WeightRole{.name = "selector_hidden"},
+    WeightRole{.name = "selector_prev", .import_transform = {.row_table = true}},
+    WeightRole{.name = "selector_next", .import_transform = {.row_table = true}}};
 
 // By the vocabulary: the output matrix by its rows, the logits gathered
 // (each output row's logits, F32) where something needs them whole.
@@ -468,7 +502,88 @@ std::expected<std::vector<RoleShape>, std::string> HeadShapes(const Instance& in
     }
     out.push_back(Role(kConfProj, {0, 1}));
   }
+  if (in.params.Int("selector_top_k") != 0) {
+    if (in.params.Flag("markov") || in.params.Flag("selected") || in.params.Int("rows") != 0 ||
+        !in.params.Flag("gather") || HeadFeatures(in) != 0) {
+      return std::unexpected(
+          "a candidate selector gathers its output rows of its full, unselected vocabulary");
+    }
+    out.push_back(Role(kSelectorHidden, {in.stage.width, 0}));
+    out.push_back(Role(kSelectorPrev, {0, 0}));
+    out.push_back(Role(kSelectorNext, {0, 0}));
+  }
   return out;
+}
+
+// The candidate selector's walk (HeadShapes' selector_top_k): each output
+// row's realized scores, its top-K candidates' at the walk's previous token,
+// F32 [vocabulary, outputs] (every other entry -inf), whose highest entry
+// is the row's token.
+std::expected<ir::TensorId, std::string> SelectorWalk(Fragment& f, ir::TensorId logits,
+                                                      ir::TensorId rows) {
+  ir::Builder& b = f.b;
+  const auto k = static_cast<std::uint64_t>(f.instance.params.Int("selector_top_k"));
+  const ir::TensorDesc ld = Desc(b, logits);
+  const std::uint64_t vocab = ld.ne(0);
+  const std::uint64_t outputs = ld.ne(1);
+  const ir::TensorDesc hd = Desc(b, f.Weight(kSelectorHidden));
+  const ir::TensorDesc pd = Desc(b, f.Weight(kSelectorPrev));
+  const ir::TensorDesc nd = Desc(b, f.Weight(kSelectorNext));
+  const std::uint64_t rank = hd.ne(1);
+  if (pd.ne(0) != rank || nd.ne(0) != rank || pd.ne(1) != vocab || nd.ne(1) != vocab || k > vocab) {
+    return std::unexpected("a candidate selector's tables are not its rank and vocabulary");
+  }
+  if (ld.nb[1] != vocab * 4) return std::unexpected("a candidate selector's logits are not dense");
+  // Every output row's candidates, their logits and successor codes, and
+  // its hidden code (hidden · h).
+  const ir::TensorId candidates = b.Cont(b.TopK(logits, static_cast<std::uint32_t>(k)));
+  const ir::TensorId unary = b.Reshape(
+      b.GetRows(b.Reshape(logits, Shape({1, vocab, outputs})), candidates), Shape({k, outputs}));
+  const ir::TensorId successors =
+      b.GetRows(f.Weight(kSelectorNext), b.Reshape(candidates, Shape({k * outputs})));
+  const ir::TensorId gates = b.MatMul(f.Weight(kSelectorHidden), rows);
+  const ir::TensorDesc gd = Desc(b, gates);
+  const ir::TensorDesc sd = Desc(b, successors);
+  const ir::TensorDesc ud = Desc(b, unary);
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  ir::TensorId joined{};
+  std::uint64_t col = 0;
+  for (std::size_t s = 0; s < f.step.segments().size(); ++s) {
+    const SegmentRows& seg = f.step.segments()[s];
+    if (seg.outputs == 0) continue;
+    if (seg.outputs >= seg.rows) {
+      return std::unexpected("a candidate selector's outputs follow their block's anchor row");
+    }
+    b.SetOwner(static_cast<std::uint8_t>(s));
+    ir::TensorId prev =
+        b.View(f.step.Tokens(), Shape({1}), {4, 4, 4, 4}, std::uint64_t{seg.first_row} * 4);
+    ir::TensorId walked{};
+    for (std::uint32_t i = 0; i < seg.outputs; ++i, ++col) {
+      const format::Shape one = Shape({rank, 1});
+      const ir::TensorId gate =
+          b.View(gates, one, ViewStrides(gd.nb[0], gd.nb[1], 0, one), col * gd.nb[1]);
+      const ir::TensorId conditioned = b.Mul(b.GetRows(f.Weight(kSelectorPrev), prev), gate);
+      const format::Shape block = Shape({rank, k});
+      const ir::TensorId succ =
+          b.View(successors, block, ViewStrides(sd.nb[0], sd.nb[1], 0, block), col * k * sd.nb[1]);
+      const format::Shape scores_shape = Shape({k, 1});
+      const ir::TensorId unary_i = b.View(
+          unary, scores_shape, ViewStrides(ud.nb[0], ud.nb[1], 0, scores_shape), col * ud.nb[1]);
+      const ir::TensorId scores = b.Add(b.MatMul(succ, conditioned), unary_i);
+      // The scores at the candidates' entries of a row of -inf.
+      const ir::TensorId cand_i =
+          b.View(candidates, Shape({k}), {4, 4 * k, 4 * k, 4 * k}, col * k * 4);
+      const ir::TensorId row = b.CacheStore(b.Fill(Shape({1, vocab, 1, 1}), neg_inf),
+                                            b.Reshape(scores, Shape({1, k, 1, 1})), cand_i);
+      const ir::TensorId realized = b.Reshape(row, Shape({vocab, 1}));
+      prev = b.Argmax(realized, ir::ArgmaxNan::kIgnore);
+      walked = walked.valid() ? b.Concat(walked, realized, 1) : realized;
+    }
+    b.SetJoined();
+    joined = joined.valid() ? b.Concat(joined, walked, 1) : walked;
+  }
+  if (col != outputs) return std::unexpected("a candidate selector's outputs are not its rows'");
+  return joined;
 }
 
 struct MarkovOut {
@@ -579,6 +694,15 @@ std::expected<FragmentOut, std::string> HeadEmit(Fragment& f) {
     logits = b.Unary(logits, ir::UnaryFn::kTanh);
     logits = b.Scale(logits, cap);
   }
+  if (f.instance.params.Int("selector_top_k") != 0) {
+    FragmentOut out{.stream = f.stream, .logits = logits};
+    if (f.step.greedy()) {
+      auto walked = SelectorWalk(f, logits, rows);
+      if (!walked) return std::unexpected(walked.error());
+      out.greedy = b.Argmax(*walked, ir::ArgmaxNan::kIgnore);
+    }
+    return out;
+  }
   if (f.instance.params.Flag("markov")) {
     auto markov = Markov(f, logits, rows);
     if (!markov) return std::unexpected(markov.error());
@@ -673,6 +797,60 @@ std::expected<void, std::string> HeadReference(RefIO& io) {
     }
     return best;
   };
+  if (const auto k = static_cast<std::uint64_t>(in.params.Int("selector_top_k")); k != 0) {
+    // Each segment's walk: its anchor (its first row's token), then each
+    // output row's best-scored candidate.
+    io.tokens_out.clear();
+    io.features_out.clear();
+    if (!io.greedy) return {};
+    const std::span<const float> hidden = io.weights.at(kSelectorHidden);
+    const std::span<const float> prev_table = io.weights.at(kSelectorPrev);
+    const std::span<const float> next_table = io.weights.at(kSelectorNext);
+    const std::uint64_t rank = hidden.size() / width;
+    if (rank == 0 || prev_table.size() != rank * vocab || next_table.size() != rank * vocab ||
+        k > vocab)
+      return std::unexpected("head reference: a candidate selector's tables");
+    const std::vector<double> gates = Product(hidden, width, rank, selected);
+    std::uint64_t row0 = 0, col = 0;
+    std::vector<std::size_t> order(vocab);
+    for (const RefSegment& s : io.segments) {
+      if (s.outputs == 0) {
+        row0 += s.rows;
+        continue;
+      }
+      if (s.outputs >= s.rows) return std::unexpected("head reference: a selector's anchor row");
+      std::int64_t prev = io.tokens.at(row0);
+      for (std::uint32_t i = 0; i < s.outputs; ++i, ++col) {
+        if (prev < 0 || static_cast<std::uint64_t>(prev) >= vocab)
+          return std::unexpected("head reference: a selector token past the vocabulary");
+        const std::span<const double> row = std::span(io.logits).subspan(col * vocab, vocab);
+        std::iota(order.begin(), order.end(), std::size_t{0});
+        std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k),
+                          order.end(), [&](std::size_t a, std::size_t b) {
+                            return row[a] > row[b] || (row[a] == row[b] && a < b);
+                          });
+        double best = -std::numeric_limits<double>::infinity();
+        std::size_t chosen = order[0];
+        for (std::uint64_t c = 0; c < k; ++c) {
+          const std::size_t t = order[c];
+          double score = row[t];
+          for (std::uint64_t j = 0; j < rank; ++j) {
+            score +=
+                static_cast<double>(prev_table[(static_cast<std::uint64_t>(prev) * rank) + j]) *
+                gates[(col * rank) + j] * static_cast<double>(next_table[(t * rank) + j]);
+          }
+          if (score > best || (score == best && t < chosen)) {
+            best = score;
+            chosen = t;
+          }
+        }
+        prev = static_cast<std::int64_t>(chosen);
+        io.tokens_out.push_back(static_cast<std::int32_t>(chosen));
+      }
+      row0 += s.rows;
+    }
+    return {};
+  }
   if (in.params.Flag("markov")) {
     // Each segment's chain: its first token, then each row's best.
     const bool conf = in.params.Flag("confidence");

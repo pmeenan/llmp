@@ -227,6 +227,10 @@ void WriteStage(std::string& out, const Stage& s) {
       Key(out, "kind", field);
       Quoted(out, "anchored");
     } else if (const auto* block = std::get_if<BlockDraft>(&*s.drafting)) {
+      if (block->anchor_row) {
+        Key(out, "anchor_row", field);
+        out += "true";
+      }
       Key(out, "fill_token", field);
       out += std::to_string(block->fill_token);
       Key(out, "kind", field);
@@ -632,12 +636,20 @@ std::expected<Stage, std::string> ReadStage(json::Value v, const std::string& wh
       if (auto keys = Keys(*draft, at, {"kind"}); !keys) return std::unexpected(keys.error());
       s.drafting = AnchoredDraft{};
     } else if (kind.string() == "block") {
-      if (auto keys = Keys(*draft, at, {"fill_token", "kind", "max_proposals"}); !keys)
+      if (auto keys = Keys(*draft, at, {"fill_token", "kind", "max_proposals"}, {"anchor_row"});
+          !keys)
         return std::unexpected(keys.error());
       LLMP_SPEC_TRY(
           depth, Unsigned(Member(*draft, "max_proposals"), at + ".max_proposals", UINT32_MAX - 1));
       LLMP_SPEC_TRY(fill, Unsigned(Member(*draft, "fill_token"), at + ".fill_token", INT32_MAX));
-      s.drafting = BlockDraft{static_cast<std::uint32_t>(*depth), static_cast<std::int32_t>(*fill)};
+      bool anchor_row = false;
+      if (const auto anchor = draft->find("anchor_row")) {
+        if (anchor->kind() != json::Kind::kTrue)
+          return Refuse(at + ".anchor_row", "present only as true");
+        anchor_row = true;
+      }
+      s.drafting = BlockDraft{static_cast<std::uint32_t>(*depth), static_cast<std::int32_t>(*fill),
+                              anchor_row};
     } else if (kind.string() == "mtp") {
       if (auto keys = Keys(*draft, at, {"kind"}); !keys) return std::unexpected(keys.error());
       s.drafting = MtpDraft{};

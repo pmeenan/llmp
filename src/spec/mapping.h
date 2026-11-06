@@ -174,6 +174,10 @@ enum class Transform : std::uint8_t {
   // A ratio's real quotient of the numerator key by the square root of the
   // divisor key (Muse Glimmer's query scale: qk_scale_factor / sqrt(head_dim)).
   kQuotientRoot,
+  // An integer key's value plus the rule's `value.integer` (checked): a
+  // size the source states less a fixed part (a block drafter's ring: its
+  // window and a 256-cell step of block rows).
+  kPlus,
 };
 
 // A rule's constant (when it has no key) or a requirement's value.
@@ -457,6 +461,9 @@ struct DraftRecipe {
   std::uint32_t depth = 0;
   std::string_view depth_key{};
   std::string_view fill_key{};
+  // A block whose first row is its anchor (BlockDraft::anchor_row): depth_key
+  // names the block's rows, its proposals one fewer.
+  bool anchor_row = false;
   std::string_view target_architecture{};
   // Only used when the stored drafter carries no kept metadata (old native
   // artifacts). New imports use the same target-spec extraction rules.
@@ -846,6 +853,11 @@ std::optional<std::size_t> ProvenanceIndex(std::span<const AuxiliaryNamespace> k
 std::span<const Mapping* const> Mappings();
 const Mapping* FindMapping(std::span<const Mapping* const> mappings, std::string_view architecture,
                            std::string_view container, std::uint16_t version = 1);
+// Without a container: the first version-1 mapping of the architecture in
+// Mappings()' order (several containers' mappings may share one, as qwen2,
+// gemma4, muse-glimmer and dflash2 do; they are one canonical model, so the
+// properties its callers read, a serving recipe or a draft recipe, agree).
+// A caller that needs the container's own mapping passes the container.
 const Mapping* FindMapping(std::string_view architecture);
 const Mapping* FindMapping(std::string_view architecture, std::string_view container,
                            std::uint16_t version = 1);

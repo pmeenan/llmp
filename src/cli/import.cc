@@ -48,8 +48,9 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
           "                    spec, inventory and complete archive source identities;\n"
           "                    authenticates metadata, without rehashing payloads\n"
           "  --target ID       validate a drafter against this artifact in --store\n"
-          "  --component NAME select a registered component mapping (mtp for a drafter,\n"
-          "                    transformer or vae for a configured spatial component)\n"
+          "  --component NAME select a registered component mapping (a drafter's stage:\n"
+          "                    mtp, dflash2, eagle3; transformer or vae for a configured\n"
+          "                    spatial component)\n"
           "  --draft-head IDS  give the MTP drafter a selected draft head: IDS lists one\n"
           "                    decimal token ID a line, strictly ascending; their rows\n"
           "                    of the checkpoint's lm_head.weight become its head\n"
@@ -104,7 +105,14 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
   if (store.empty() || (!draft_head.empty() && component != "mtp") ||
       (!reuse.empty() && (!component.empty() || !target_id.empty() || !draft_head.empty())))
     return usage();
-  if (!component.empty() && component != "mtp" &&
+  // A drafter's component (its mapping's stage: mtp, dflash2) or a
+  // configured spatial one.
+  const bool drafter_component =
+      !component.empty() && std::ranges::any_of(spec::Mappings(), [&](const auto* mapping) {
+        return mapping->stage_recipe == nullptr && mapping->role == spec::StageRole::kDrafter &&
+               mapping->stage == component;
+      });
+  if (!component.empty() && !drafter_component &&
       std::ranges::none_of(spec::Mappings(), [&](const auto* mapping) {
         return mapping->stage_recipe != nullptr && mapping->stage == component;
       }))
@@ -313,7 +321,7 @@ int Import(std::span<const std::string_view> args, std::FILE* out, std::FILE* er
   const auto funded = [&](const import::NormalizationCost& bound) {
     return bound.metadata_bytes <= metadata;
   };
-  if (component == "mtp") {
+  if (drafter_component) {
     if (auto locked = take_lock(); !locked) return Failure(err, locked.error());
     if (auto prebound = import::NormalizationBound(*input, {.component = component}); !prebound)
       return Failure(err, prebound.error());
