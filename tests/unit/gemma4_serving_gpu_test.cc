@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -24,10 +25,12 @@
 #include <print>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <tuple>
 #include <vector>
 
+#include "base/json.h"
 #include "base/sha256.h"
 #include "engine/paged_node.h"
 #include "plain_token_serving_checks.h"
@@ -46,6 +49,52 @@ std::string Published(const char* name) { return llmp::test_support::V1IdNamed(n
 // The model's and the other profile's targets.
 const char* TargetName(std::uint32_t profile) { return profile == 26 ? "gemma26" : "gemma31"; }
 const char* OtherName(std::uint32_t profile) { return profile == 26 ? "gemma31" : "gemma26"; }
+
+// One row of llama.cpp's teacher-forced scores of the fixture prompt
+// (tests/unit/data/gemma4/likelihood_rows.json, written by
+// tools/reference/gemma4_likelihood_golden.sh): the target, its
+// log-probability's range over the batch geometries and their argmaxes.
+struct TruthRow {
+  std::int32_t target = 0;
+  double min = 0, max = 0;
+  std::vector<std::int32_t> argmax;
+};
+std::expected<std::vector<TruthRow>, std::string> LikelihoodTruth(std::string_view model) {
+  const char* data = std::getenv("LLMP_TEST_DATA");  // NOLINT(concurrency-mt-unsafe)
+  const std::string path =
+      std::string(data != nullptr ? data : "data") + "/gemma4/likelihood_rows.json";
+  std::ifstream file(path);
+  if (!file) return std::unexpected("no likelihood golden at " + path);
+  const std::string text(std::istreambuf_iterator<char>{file}, {});
+  auto doc = llmp::base::json::Parse(text);
+  if (!doc) return std::unexpected(path + " is not JSON");
+  const auto models = doc->root().find("models");
+  const auto entry = models ? models->find(model) : std::nullopt;
+  const auto rows = entry ? entry->find("rows") : std::nullopt;
+  if (!rows) return std::unexpected(path + " has no rows for " + std::string(model));
+  std::vector<TruthRow> out;
+  for (std::size_t i = 0; i < rows->size(); ++i) {
+    const auto row = rows->at(i);
+    const auto target = row.find("target");
+    const auto lo = row.find("min");
+    const auto hi = row.find("max");
+    const auto argmax = row.find("argmax");
+    if (!target || !lo || !hi || !argmax || !target->int64() || !lo->float64() || !hi->float64() ||
+        argmax->size() == 0)
+      return std::unexpected(path + ": a malformed row");
+    TruthRow t{.target = static_cast<std::int32_t>(*target->int64()),
+               .min = *lo->float64(),
+               .max = *hi->float64(),
+               .argmax = {}};
+    for (std::size_t j = 0; j < argmax->size(); ++j) {
+      const auto id = argmax->at(j).int64();
+      if (!id) return std::unexpected(path + ": a malformed argmax");
+      t.argmax.push_back(static_cast<std::int32_t>(*id));
+    }
+    out.push_back(std::move(t));
+  }
+  return out;
+}
 }  // namespace
 
 class Gemma4ServingGpu : public ::testing::TestWithParam<std::uint32_t> {
@@ -967,7 +1016,7 @@ TEST_P(Gemma4ServingGpu, LargeTopKSamplingCapacityIsFundedAndRetiresOnEveryClose
   EXPECT_TRUE(server->RetireRequestBranches(*model, true).references_retired);
 }
 
-TEST_P(Gemma4ServingGpu, CompleteLikelihoodRowsMatchOwnedOneTokenFrontiersAndStopAtPrefix) {
+TEST_P(Gemma4ServingGpu, CompleteLikelihoodRowsScoreWithinLlamaCppAndStopAtPrefix) {
   ASSERT_TRUE(Select(2));
   HostCopies copies(*this, 6ULL * 262144 * sizeof(float));
   ASSERT_TRUE(copies.funded);
@@ -976,20 +1025,37 @@ TEST_P(Gemma4ServingGpu, CompleteLikelihoodRowsMatchOwnedOneTokenFrontiersAndSto
     ASSERT_TRUE(Branch(1).Prefill(std::span(prompt).subspan(i, 1), rows[i]));
   const auto peer_history = Branch(1).history();
   const auto peer_bytes = model->ResidentStateBytes(Branch(1));
+  // Quality against llama.cpp on the source GGUF, not agreement between
+  // native's two paths (AGENTS.md rule 11; slice X2): each row, scored in
+  // the chunk and as a one-token frontier, within the reference's range
+  // over its batch geometries (n_ubatch 1-6, the axis crossed here) widened
+  // by kMargin, its top 16 holding one geometry's argmax
+  // (docs/experiments/m35-x2-likelihood-rows/prereg.json; the golden from
+  // tools/reference/gemma4_likelihood_golden.sh).
+  constexpr double kMargin = 0.65;
+  const auto truth = LikelihoodTruth(TargetName(GetParam()));
+  ASSERT_TRUE(truth) << truth.error();
+  ASSERT_EQ(truth->size(), prompt.size() - 1);
+  const auto within_truth = [&](std::size_t r, std::span<const float> logits, const char* path) {
+    const auto scored = llmp::execution::ScoreToken(logits, prompt[r + 1], 16);
+    ASSERT_TRUE(scored);
+    const TruthRow& t = (*truth)[r];
+    ASSERT_EQ(t.target, prompt[r + 1]);
+    EXPECT_GE(scored->logprob, t.min - kMargin) << path << " row " << r;
+    EXPECT_LE(scored->logprob, t.max + kMargin) << path << " row " << r;
+    EXPECT_TRUE(std::ranges::any_of(
+        scored->top,
+        [&](const auto& c) { return std::ranges::find(t.argmax, c.id) != t.argmax.end(); }))
+        << path << " row " << r;
+  };
+  for (std::size_t r = 0; r + 1 < prompt.size(); ++r)
+    within_truth(r, rows[r], "one-token frontier");
   std::size_t at = 1;
   bool stop_at_three = true;
   const auto check_row = [&](std::int32_t id, std::span<const float> row) {
     EXPECT_EQ(id, prompt[at]);
     EXPECT_EQ(row.size(), rows[at - 1].size());
-    const auto actual = llmp::execution::ScoreToken(row, id, 16);
-    const auto expected = llmp::execution::ScoreToken(rows[at - 1], prompt[at], 16);
-    EXPECT_TRUE(actual);
-    EXPECT_TRUE(expected);
-    if (actual && expected && !actual->top.empty() && !expected->top.empty()) {
-      EXPECT_TRUE(std::ranges::any_of(actual->top,
-                                      [&](const auto& c) { return c.id == expected->top[0].id; }));
-      EXPECT_NEAR(actual->logprob, expected->logprob, 0.65);
-    }
+    within_truth(at - 1, row, "scored row");
     return ++at < 4 || !stop_at_three;
   };
   rt::PrefillRun run;

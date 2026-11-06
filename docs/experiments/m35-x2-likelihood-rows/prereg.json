@@ -1,0 +1,11 @@
+{
+ "slice": "X2",
+ "written": "2026-11-06",
+ "test": "ApprovedProfiles/Gemma4ServingGpu.CompleteLikelihoodRowsScoreWithinLlamaCppAndStopAtPrefix (Gemma26, Gemma31)",
+ "replaces": "each scored row within 0.65 nats of native's own one-token frontier, and its top 16 holding that frontier's argmax: agreement between two native paths (AGENTS.md rule 11)",
+ "truth": "tests/unit/data/gemma4/likelihood_rows.json, from tools/reference/gemma4_likelihood_golden.sh: llama.cpp (llmp-llamacpp-reference:20261103) on the source GGUF, flash attention on, n_ubatch 1..6 (the tested axis: a six-row chunk against one-row prefills)",
+ "rule": "for every row of both models, native's scored row (ScorePrompt, both the stopped pass and the resumed one) and native's one-token frontier each score the target within [min - 0.65, max + 0.65] of the truth's six geometries, and each one's top 16 holds at least one geometry's argmax",
+ "margin_nats": 0.65,
+ "margin_source": "the test's existing tolerance, kept unchanged; not derived from any native or reference run",
+ "disclosure": "native and llama.cpp Gemma26 rows of this prompt were observed in diagnostics (jobs x2-diag1, x2-ll3 on spark-b) before this file was written; the rule and margin do not depend on them"
+}
