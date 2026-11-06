@@ -308,10 +308,14 @@ the commit gate.
 8. **Scratch files stay out of the tree.** Temporary scripts and outputs go to
    the session scratchpad, not the repo. Delete throw-away diagnostics before
    concluding. Keep aggregate experiment results, analysis, and provenance in
-   Git; raw samples, logs, traces, and telemetry stay outside the repository,
-   and are deleted on every host when their milestone closes (docs/workflow.md):
-   no archive; unused big checkpoints go to the NAS, and a worktree with
-   unmerged work is listed for the owner, never dropped.
+   Git; raw samples, logs, traces, and telemetry stay outside the repository.
+   Each slice or spike cleans up after itself on every host once its change
+   merges (or it is abandoned): its worktrees, Spark source and build copies,
+   raw outputs, dumps, scratch, job records and slice-only artifact stores go
+   the same day (owner, 2026-11-05), then `sudo fstrim -v /` on each Spark;
+   keep only what current or later work uses (docs/workflow.md). No archive;
+   unused big checkpoints go to the NAS, and a worktree with unmerged work is
+   listed for the owner, never dropped.
 9. **Hosts: the workstation stays quiet.** It runs latency-sensitive
    measurements, so locally run only light commands (edits, version control,
    rsync/ssh, grep, short scripts, clang-format on a few files). Builds, test

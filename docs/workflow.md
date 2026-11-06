@@ -371,8 +371,21 @@ downgrade a heavy-path change to the light loop on their own.
   builds, or worse half-builds, against the old tree. Warm a copy by
   syncing sources into the tree that holds the build.
 - **Scratch files stay out of the tree.**
+- **Clean up when a slice merges** (owner, 2026-11-05). When a slice's or
+  spike's change lands on main (or the work is abandoned), the orchestrator
+  deletes that slice's files on every host the same day, and a subagent's
+  handback lists them: its git worktrees and branches, Spark source and
+  build copies, raw outputs, dumps, logs and traces under
+  `~/.local/share/llmp/m*-<slice>` and `~/scratch`, `/tmp` work trees,
+  finished job records, and artifact stores only that slice used. Keep
+  what current or later work uses (the list below). Superseded runs are
+  deleted as soon as they are superseded, not at the slice's end. Then run
+  `sudo fstrim -v /` on each Spark so the SSD reclaims the blocks. A slice
+  whose dumps could grow past ~100 GB stores per-token scores or top-k
+  rather than full logits where the gate allows.
 - **Clean up when a milestone closes** (owner, 2026-10-07). Once a
-  milestone's exit is accepted, delete its work files on every host that
+  milestone's exit is accepted, sweep for anything the per-slice cleanup
+  missed: delete its work files on every host that
   was used (the workstation and both Sparks): raw experiment outputs,
   logs, traces and snapshots under `~/.local/share/llmp`, scratch
   directories (`~/scratch`, `/tmp` work trees, session scratchpads),
